@@ -268,6 +268,26 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         C_2d = fx.make_view(c_iter, fx.make_layout((TILE_M, TILE_N), (N, 1)))
 
         a_num_bytes = a_rows * K
+
+        # KROT_X (N <= 128, K >= 1024): every WG streams its own A rows past
+        # the one L2-resident 128-row B panel. Each XCD (block id % 8) walks
+        # the K tiles rotated by 1/8 of them, so concurrent requests fall on
+        # eight K offsets instead of one, while the WGs of an XCD still share
+        # B in lockstep. 131072x128x1024: ps 1.037x, plain 1.005x.
+        num_k_tiles = K // TILE_K
+        KROT_X = N <= BLOCK_N and K >= 1024 and num_k_tiles % 8 == 0
+        if const_expr(KROT_X):
+            k_rot = fx.Int32(fx.Uint32(fx.block_idx.x) % 8 * (num_k_tiles // 8))
+
+        def kmap(ki):
+            """The K tile read at step ki. Steps past K keep their index."""
+            if const_expr(not KROT_X):
+                return ki
+            ki = fx.Int32(ki)
+            r = ki + k_rot
+            r = (r >= num_k_tiles).select(r - num_k_tiles, r)
+            return (ki < num_k_tiles).select(r, ki)
+
         b_num_bytes = b_rows * K
 
         def dma_resource(src_iter, num_bytes, byte_offset, k_end=None):
@@ -448,8 +468,10 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         # b * 128 + s * 64 + m0 * 32 + wave_m * 16 + lane % 16, so one
         # ds_read_b128 per M slice s gives a lane its four scales (top/bottom
         # half x m0) instead of two ds_read2_b32. K=256 (one trip, bound by the
-        # prologue and epilogue) measured ~1% slower with it.
-        FULL_SA = K > 2 * TILE_K
+        # prologue and epilogue) measured ~1% slower with it. The N <= 128
+        # body keeps the ds_read2_b32 path: without TR / BR phases it has no
+        # DMA-only interval for M slice 1's read.
+        FULL_SA = K > 2 * TILE_K and N > BLOCK_N
         if const_expr(FULL_SA):
             sa_j = tid % TILE_M
             scale_row = (
@@ -466,7 +488,7 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         def async_copy_scale_a(lds_idx, ki):
             scale_dst = _scale_dst_ptr(scale_a_lds[lds_idx], scale_wave_dst_offset)
             rsrc = dma_resource(
-                scaleA_iter, scaleA_num_bytes, scale_src_tile_base + ki * M * 4
+                scaleA_iter, scaleA_num_bytes, scale_src_tile_base + kmap(ki) * M * 4
             )
             rocdl.raw_ptr_buffer_load_lds(
                 rsrc,
@@ -483,8 +505,22 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         # LLVM cannot tell which buffer the load reads and adds waitcnts that
         # cost a lot of performance. Upstream llvm.amdgcn.ptr.s.buffer.load
         # fixes this.
-        def load_scale_b(ki):
-            addr = (bid_y * scaleB_elems + ki) * 4
+        def load_scale_b(ki, left_only=False):
+            addr = (bid_y * scaleB_elems + kmap(ki)) * 4
+            if const_expr(left_only):
+                # The half-N body loads only the left scale. Loading both and
+                # leaving one unused lets LLVM reuse its SGPR while the load is
+                # still in flight.
+                left = fx.Float32(
+                    _llvm.inline_asm(
+                        T.f32,
+                        [scaleB_rsrc, addr.ir_value()],
+                        "s_buffer_load_dword $0, $1, $2",
+                        "=&s,s,s,~{memory}",
+                        has_side_effects=True,
+                    )
+                )
+                return Vec.from_elements([left, left], fx.Float32)
             result_type = ir.Type.parse("!llvm.struct<(f32, f32)>")
             result = _llvm.inline_asm(
                 result_type,
@@ -561,7 +597,10 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             dq_scale_a,
             dq_scale_b,
             dq_m_slice,
+            n_live,
         ):
+            # n_live: the 64-column repeats holding live C columns (N_REP, or 1
+            # on the TAIL_NQ body).
             # Half-M pipeline: M_SLICES=2, PHASE_M_REP=2, N_REP=2.
             # Per-lane fragment shapes for the 256x256x128 WG:
             #   frag_A [Kval, Mrep, Krep]: (32,2,1) fp8 -> 16 dwords
@@ -594,7 +633,7 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             for m0 in range_constexpr(PHASE_M_REP):
                 dq_scale = Vec(dq_scale_a)[m0] * dq_scale_b
                 rocdl.sched_barrier(0)
-                for n0 in range_constexpr(N_REP):
+                for n0 in range_constexpr(n_live):
                     sub_frag_C = frag_C[None, n0, dq_m_slice * PHASE_M_REP + m0]
                     sub_frag_P = frag_P[None, n0, m0]
                     partial = Vec(sub_frag_P.load())
@@ -625,616 +664,678 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         num_tiles = K // BLOCK_K
         assert num_tiles % 2 == 0
 
-        def begin_compute_phase():
-            rocdl.sched_barrier(0)
-            rocdl.s_waitcnt(lgkmcnt=0)
-            rocdl.s_barrier()
-            rocdl.sched_barrier(0)
+        def _body(HALF_N, N_LIVE):
+            """Prologue, K loop and epilogue of one WG.
 
-        def end_compute_phase():
-            rocdl.sched_barrier(0)
-            rocdl.s_barrier()
-            rocdl.sched_barrier(0)
-
-        _s2r_Bl = [s2r_src0_B_l, s2r_src1_B_l]
-        _s2r_Br = [s2r_src0_B_r, s2r_src1_B_r]
-
-        def lds_rd_At(lds_idx, m_slice=0):
-            src = _at_src_cache.get((lds_idx, m_slice))
-            if const_expr(src is None):
-                src = copy_a.partition_S(_a_m_slice_view(ldsA_t_rd[lds_idx], m_slice))
-            fx.copy(lds_copy_atom, src, dest_frag_A_t)
-
-        def lds_rd_Ab(lds_idx, m_slice=0):
-            src = copy_a.partition_S(_a_m_slice_view(ldsA_b_rd[lds_idx], m_slice))
-            fx.copy(lds_copy_atom, src, dest_frag_A_t)
-
-        def lds_rd_Bl(lds_idx):
-            fx.copy(lds_copy_atom, _s2r_Bl[lds_idx], dest_frag_B_l, pred=None)
-
-        def lds_rd_Br(lds_idx):
-            fx.copy(lds_copy_atom, _s2r_Br[lds_idx], dest_frag_B_r, pred=None)
-
-        # Scalar LDS bases plus static chunk offsets avoid per-load address
-        # VGPRs. A and unshuffled B share the grouped-row / dual-padding map.
-
-        def dma_dst_ptr(root_view, byte_offset):
-            # Keep a typed byte pointer until the final raw-DMA boundary,
-            # so subsequent static chunk offsets stay byte-addressed.
-            return fx.add_offset(
-                fx.recast_iter(fx.Uint8, fx.get_iter(root_view)),
-                fx.make_int_tuple(byte_offset),
-            )
-
-        # Global-to-LDS TV layout: 512 threads = 64 rows x 8 K groups; 1x16 FP8 per thread.
-        _g2s_tile, _g2s_tv = fx.make_layout_tv(
-            fx.make_layout((8 * 8, 8), (8, 1)),
-            fx.make_layout((1, elements_per_128b), (1, 1)),
-        )
-        _copy_g2s = fx.make_tiled_copy(buffer_copy_atom, _g2s_tv, _g2s_tile).get_slice(
-            tid
-        )
-        _dst_stride = _copy_g2s.partition_D(ldsA_t_wr[0]).stride[1].to_py_value()
-
-        _b_wave_off_bytes = _a_wave_off_bytes  # Unshuffled B uses the same layout as A.
-
-        dma_aT_dst = [
-            dma_dst_ptr(ldsA_t_wr[0], _a_wave_off_bytes),
-            dma_dst_ptr(ldsA_t_wr[1], _a_wave_off_bytes),
-        ]
-        dma_aB_dst = [
-            dma_dst_ptr(ldsA_b_wr[0], _a_wave_off_bytes),
-            dma_dst_ptr(ldsA_b_wr[1], _a_wave_off_bytes),
-        ]
-        dma_bL_dst = [
-            dma_dst_ptr(ldsB_l_wr[0], _b_wave_off_bytes),
-            dma_dst_ptr(ldsB_l_wr[1], _b_wave_off_bytes),
-        ]
-        dma_bR_dst = [
-            dma_dst_ptr(ldsB_r_wr[0], _b_wave_off_bytes),
-            dma_dst_ptr(ldsB_r_wr[1], _b_wave_off_bytes),
-        ]
-
-        def a_dma_rsrc(ki):
-            return dma_resource(
-                a_iter, a_num_bytes, fx.Int32(ki) * BLOCK_K * _elem_bytes, K
-            )
-
-        def b_dma_rsrc(ki):
-            byte_offset = fx.Int32(ki) * BLOCK_K * _elem_bytes
-            k_end = K * _elem_bytes
-            if const_expr(preshuffle_b):
-                # Each 16-row group stores its K tile as one 16x128-byte block.
-                byte_offset = byte_offset * 16
-                k_end = k_end * 16
-            return dma_resource(b_iter, b_num_bytes, byte_offset, k_end)
-
-        # One N tile (preshuffled B): each A tile is read by one WG only, so
-        # load it non-temporal (aux 2, nt). With plain B the effect changed
-        # sign between processes.
-        a_aux = 2 if N <= TILE_N and preshuffle_b else 0
-
-        def raw_g2s(rsrc, dst_base, half, aux=0):
-            for chunk in range_constexpr(BLOCK_M // 64):
-                dest_lds_m0 = _lds_byte_ptr(
-                    dst_base,
-                    chunk * _dst_stride * _elem_bytes,
-                )
-                rocdl.raw_ptr_buffer_load_lds(
-                    rsrc,
-                    dest_lds_m0,
-                    fx.Int32(16),
-                    slice_chunk_src_offsets[half][chunk],
-                    fx.Int32(0),
-                    fx.Int32(0),
-                    aux,  # a Python int: an fx.Int32 aux is dropped silently
-                )
-
-        if const_expr(preshuffle_b):
-
-            def preshuffle_g2s(b_rsrc, root_view, quadrant):
-                for chunk in range_constexpr(2):
-                    dest_lds_m0 = _lds_byte_ptr(
-                        fx.get_iter(root_view), lds_wave_offset + chunk * 8192
-                    )
-                    rocdl.raw_ptr_buffer_load_lds(
-                        b_rsrc,
-                        dest_lds_m0,
-                        fx.Int32(16),
-                        preshuffle_slice_chunk_src_offsets[quadrant][chunk],
-                        fx.Int32(0),
-                        fx.Int32(0),
-                        fx.Int32(0),
-                    )
-
-        def async_copy_At(lds_idx, ki):
-            raw_g2s(a_dma_rsrc(ki), dma_aT_dst[lds_idx], 0, a_aux)
-
-        def async_copy_Ab(lds_idx, ki):
-            raw_g2s(a_dma_rsrc(ki), dma_aB_dst[lds_idx], 1, a_aux)
-
-        # b_rsrc: a descriptor prebuilt by b_dma_rsrc(ki), built here if None.
-        def async_copy_Bl(lds_idx, ki, b_rsrc=None):
-            if const_expr(b_rsrc is None):
-                b_rsrc = b_dma_rsrc(ki)
-            if const_expr(preshuffle_b):
-                preshuffle_g2s(b_rsrc, ldsB_l_rd[lds_idx], 0)
-            else:
-                raw_g2s(b_rsrc, dma_bL_dst[lds_idx], 0)
-
-        def async_copy_Br(lds_idx, ki, b_rsrc=None):
-            if const_expr(b_rsrc is None):
-                b_rsrc = b_dma_rsrc(ki)
-            if const_expr(preshuffle_b):
-                preshuffle_g2s(b_rsrc, ldsB_r_rd[lds_idx], 1)
-            else:
-                raw_g2s(b_rsrc, dma_bR_dst[lds_idx], 1)
-
-        rocdl.sched_barrier(0)
-        async_copy_scale_a(lds_idx=0, ki=fx.Int32(0))
-        rocdl.sched_barrier(0)
-        async_copy_Bl(lds_idx=0, ki=0)
-        rocdl.sched_barrier(0)
-        async_copy_At(lds_idx=0, ki=0)
-        rocdl.sched_barrier(0)
-        async_copy_Br(lds_idx=0, ki=0)
-        rocdl.sched_barrier(0)
-        async_copy_Ab(lds_idx=0, ki=0)
-        rocdl.sched_barrier(0)
-        _at_src_cache[(0, 0)] = copy_a.partition_S(_a_m_slice_view(ldsA_t_rd[0], 0))
-        if const_expr(not FULL_SA):
-            for m0 in range_constexpr(PHASE_M_REP):
-                _scale_src_cache[(0, 0, 0, m0)] = scale_a_src(0, 0, 0, m0)
-        rocdl.sched_barrier(0)
-
-        # Zero the accumulators and the P FIFO here, under the first DMAs'
-        # latency. LLVM materialises fill(0), a constant, as ~150 v_mov_b32 at
-        # the loop entry after the last prologue barrier; inline-asm zeros are
-        # opaque, so they are issued where they stand.
-        def _zero_frag(frag, n_rep, m_rep):
-            n = 4 * n_rep * m_rep
-            res = _llvm.inline_asm(
-                ir.Type.parse("!llvm.struct<(" + ", ".join(["f32"] * n) + ")>"),
-                [],
-                "\n".join(f"v_mov_b32 ${i}, 0" for i in range(n)),
-                ",".join(["=v"] * n),
-                has_side_effects=True,
-            )
-            for n0 in range_constexpr(n_rep):
-                for m in range_constexpr(m_rep):
-                    base = 4 * (n0 * m_rep + m)
-                    frag[None, n0, m].store(
-                        Vec.from_elements(
-                            [
-                                fx.Float32(_llvm.extractvalue(T.f32, res, [base + e]))
-                                for e in range(4)
-                            ],
-                            fx.Float32,
-                        )
-                    )
-
-        for frag in (frag_C_tl, frag_C_tr, frag_C_bl, frag_C_br):
-            _zero_frag(frag, N_REP, 2 * PHASE_M_REP)
-        _zero_frag(frag_P, N_REP, PHASE_M_REP)
-        rocdl.sched_barrier(0)
-        # Offset the two groups of four waves by one stage. The lower group
-        # closes this unmatched barrier after the final FIFO drain.
-        if wave_id >= 4:
-            rocdl.s_barrier()
-
-        vm_load_cnt_a = 2
-        vm_load_cnt_b = 2
-        vm_load_cnt_scale_a = 1
-
-        vmcnt = vm_load_cnt_a + vm_load_cnt_b
-        rocdl.s_waitcnt(vmcnt=vmcnt)
-        rocdl.s_barrier()
-
-        rocdl.sched_barrier(0)
-        async_copy_scale_a(lds_idx=1, ki=fx.Int32(1))
-        rocdl.sched_barrier(0)
-        async_copy_At(lds_idx=1, ki=1)
-        rocdl.sched_barrier(0)
-        async_copy_Bl(lds_idx=1, ki=1)
-        rocdl.sched_barrier(0)
-        async_copy_Br(lds_idx=1, ki=1)
-        rocdl.sched_barrier(0)
-
-        vmcnt = vm_load_cnt_a + vm_load_cnt_b * 2 + vm_load_cnt_scale_a
-        rocdl.s_waitcnt(vmcnt=vmcnt)
-        rocdl.s_barrier()
-        rocdl.sched_barrier(0)
-
-        lds_rd_Bl(0)
-
-        # Register fragments are promoted to loop-carried SSA automatically;
-        # FP8 register storage uses the compiler's integer representation.
-        # Initialize the pending P scales once, then let range carry updates.
-        fifo_scale_a_1 = Vec.filled(PHASE_M_REP, 0.0, fx.Float32)
-        fifo_scale_b_1 = fx.Float32(0)
-
-        def prefetch_first_phase(ki):
-            """Issue the TL s0 loads of even tile ki early.
-
-            Called before the loop and at the end of each iteration, so the
-            loads overlap the previous phase's MFMAs instead of stalling TL s0.
-            Returns TL s0's ScaleA (VGPRs) and ScaleB (SGPRs).
+            HALF_N: the half-N body (no B_r DMAs, no TR / BR phases).
+            N_LIVE: the 64-column repeats holding live C columns.
             """
-            lds_rd_At(0, 0)
-            if const_expr(FULL_SA):
-                # Placeholder: TL s0's scales are read after TL s0 (see the loop).
-                scale_a = Vec.filled(PHASE_M_REP, 0.0, fx.Float32)
-            else:
-                scale_a = lds_rd_scale_a(0, 0, 0)
-            rocdl.sched_barrier(0)
-            scale_b = load_scale_b(ki=ki)
-            async_copy_Ab(lds_idx=1, ki=ki + 1)
-            return scale_a, scale_b
+            # Each body fills these in its own prologue: a TAIL_HN kernel
+            # traces two bodies in the two regions of one branch.
+            _at_src_cache.clear()
+            _scale_src_cache.clear()
 
-        pre_scale_a, pre_scale_b = prefetch_first_phase(fx.Int32(0))
-        # LLVM counts no lgkmcnt for the inline-asm ScaleB loads; at K=256 it
-        # hoists their first use above every lgkmcnt(0) it emits.
-        rocdl.s_waitcnt(lgkmcnt=0)
-
-        # LLVM flattens a one-iteration loop (K=256), then folds the zero
-        # accumulators and schedules across phases, which needs 256 VGPRs plus
-        # scratch spills. Hiding the trip count in an SGPR keeps the loop at
-        # the K >= 512 register count. Inline asm because no stable FlyDSL op
-        # is opaque to LLVM constant folding.
-        loop_end = num_tiles
-        if const_expr(num_tiles == 2):
-            loop_end = fx.Int32(
-                _llvm.inline_asm(
-                    T.i32, [], "s_mov_b32 $0, 2", "=s", has_side_effects=False
-                )
-            )
-        # One trip (K=256): every k+1 A_b reload and k+2 DMA of the loop lies
-        # past K. Zero-size loads still pay VMEM issue and vmcnt slots, so none
-        # is issued, and BL s1's wait waits for every load.
-        ONE_TRIP = num_tiles == 2
-        for kidx in range(0, loop_end, 2):
-            fifo_scale_a_0 = Vec.filled(PHASE_M_REP, 0.0, fx.Float32)
-            fifo_scale_b_0 = fx.Float32(0)
-            kiter = fx.Int32(kidx)
-
-            # one K128 tile k (repeat for both unroll_idx values).
-            # Ahs = A[half h, M-slice s]; B0/B1 = left/right; SA = ScaleA.
-            # t = tick (k%2), u = tock; operands use tile k unless noted.
-            # Each DOT phase: 4 MFMA + 16 FMA retiring the previous frag_P.
-            # LDS reads / AC below precede that phase's begin barrier.
-            # | Phase | MFMA/DOT | DQ (VALU)   | LDS read (slot) | AC (slot,tile) / wait |
-            # |-------|----------|-------------|-----------------|----------------------|
-            # | TL s0 | A00*B0   | BR s1 (k-1) | A00, SA00 (t)   | A1 (u,k+1)           |
-            # | TR s0 | A00*B1   | TL s0       | B1 (t)          | -                    |
-            # | BL s0 | A10*B0   | TR s0       | A10, SA10 (t)   | B0 (t,k+2)           |
-            # | BR s0 | A10*B1   | BL s0       | -               | B1 (t,k+2)           |
-            # | TL s1 | A01*B0   | BR s0       | A01, SA01 (t)   | -                    |
-            # | TR s1 | A01*B1   | TL s1       | -               | A0 (t,k+2)           |
-            # | BL s1 | A11*B0   | TR s1       | A11, SA11 (t)   | vmcnt(6)             |
-            # | BR s1 | A11*B1   | BL s1       | B0 (u,k+1)      | SA (t,k+2), after LR |
-            # Every phase: LR/AC/wait -> lgkmcnt(0) -> s_barrier -> DOT -> s_barrier.
-            # TL s0 also loads two ScaleB SGPRs (SMEM, not LDS/AC).
-            # For even k, prefetch_first_phase issues TL s0's loads at the end
-            # of the previous iteration (or before the loop for k = 0).
-            # B0(k=0) is read in the prologue; the first DQ retires zero.
-            # BR s1's pending partial is retired by the next TL s0, or the epilogue.
-
-            for unroll_idx in range_constexpr(2):
-                tick = unroll_idx
-                tock = 1 - unroll_idx
-                ki = kiter + unroll_idx
-                # FULL_SA: M slice 1's scales, read during M slice 0.
-                sa4_s1 = None
-                for m_slice in range_constexpr(2):
-                    if const_expr(unroll_idx == 0 and m_slice == 0):
-                        mfma_scaleA = pre_scale_a
-                        mfma_scaleB = pre_scale_b
-                    else:
-                        lds_rd_At(tick, m_slice)
-                        if const_expr(not FULL_SA):
-                            mfma_scaleA = lds_rd_scale_a(tick, 0, m_slice)
-                        elif const_expr(m_slice == 0):
-                            # Placeholder, as in prefetch_first_phase.
-                            mfma_scaleA = Vec.filled(PHASE_M_REP, 0.0, fx.Float32)
-                        else:
-                            sa4 = sa4_s1
-                            mfma_scaleA = sa_half(sa4, 0)
-                    if const_expr(m_slice == 0 and unroll_idx == 1):
-                        mfma_scaleB = load_scale_b(ki=ki)
-                        if const_expr(not ONE_TRIP):
-                            async_copy_Ab(lds_idx=tock, ki=ki + 1)
-                    rocdl.sched_barrier(0)
-
-                    begin_compute_phase()
-                    fifo_scale_a_0, fifo_scale_b_0 = mfma_scaleA, mfma_scaleB[0]
-                    do_gemm(
-                        frag_C_br,
-                        frag_B_l,
-                        frag_A_t,
-                        fifo_scale_a_1,
-                        fifo_scale_b_1,
-                        1 - m_slice,
-                    )
-                    end_compute_phase()
-
-                    if const_expr(m_slice == 0):
-                        lds_rd_Br(tick)
-                        if const_expr(FULL_SA):
-                            # TL s0's partial is first retired in TR s0, so
-                            # M slice 0's scales are read here, in the B_r
-                            # interval, not in TL s0's A interval.
-                            sa4 = lds_rd_scale_a4(tick, 0)
-                            mfma_scaleA = sa_half(sa4, 0)
-                            fifo_scale_a_0 = mfma_scaleA
-                        # Preshuffled B builds k+2's descriptor under this
-                        # phase's LDS reads instead of in the next phase,
-                        # which issues the B DMA. Plain B is no faster with it.
-                        b_rsrc_k2 = None
-                        if const_expr(preshuffle_b and not ONE_TRIP):
-                            b_rsrc_k2 = b_dma_rsrc(ki + 2)
-                    elif const_expr(not ONE_TRIP):
-                        async_copy_At(lds_idx=tick, ki=ki + 2)
-
-                    fifo_scale_a_1, fifo_scale_b_1 = mfma_scaleA, mfma_scaleB[1]
-                    begin_compute_phase()
-                    do_gemm(
-                        frag_C_tl,
-                        frag_B_r,
-                        frag_A_t,
-                        fifo_scale_a_0,
-                        fifo_scale_b_0,
-                        m_slice,
-                    )
-                    end_compute_phase()
-
-                    lds_rd_Ab(lds_idx=tick, m_slice=m_slice)
-                    if const_expr(FULL_SA):
-                        mfma_scaleA = sa_half(sa4, 1)
-                    else:
-                        mfma_scaleA = lds_rd_scale_a(tick, 1, m_slice)
-                    rocdl.sched_barrier(0)
-                    if const_expr(m_slice == 0):
-                        # B survives in registers through slice1; its LDS
-                        # slot is already free after slice0's reads.
-                        if const_expr(not ONE_TRIP):
-                            async_copy_Bl(lds_idx=tick, ki=ki + 2, b_rsrc=b_rsrc_k2)
-                    else:
-                        # Six k+2 A/B loads follow all k+1 loads; ScaleA(k+2)
-                        # has not issued yet. W6 before BL[s1].begin lets
-                        # L.BL[s1].end confirm every producer's completion.
-                        rocdl.s_waitcnt(
-                            vmcnt=0 if ONE_TRIP else vm_load_cnt_a + vm_load_cnt_b * 2
-                        )
-
-                    fifo_scale_a_0, fifo_scale_b_0 = mfma_scaleA, mfma_scaleB[0]
-                    begin_compute_phase()
-                    do_gemm(
-                        frag_C_tr,
-                        frag_B_l,
-                        frag_A_t,
-                        fifo_scale_a_1,
-                        fifo_scale_b_1,
-                        m_slice,
-                    )
-                    end_compute_phase()
-
-                    if const_expr(m_slice == 0):
-                        if const_expr(FULL_SA):
-                            # M slice 1's scales, in BR s0's DMA-only interval.
-                            sa4_s1 = lds_rd_scale_a4(tick, 1)
-                            rocdl.sched_barrier(0)
-                        if const_expr(not ONE_TRIP):
-                            async_copy_Br(lds_idx=tick, ki=ki + 2, b_rsrc=b_rsrc_k2)
-                    else:
-                        lds_rd_Bl(lds_idx=tock)
-                        rocdl.sched_barrier(0)
-                        if const_expr(not ONE_TRIP):
-                            async_copy_scale_a(lds_idx=tick, ki=ki + 2)
-
-                    fifo_scale_a_1, fifo_scale_b_1 = mfma_scaleA, mfma_scaleB[1]
-                    begin_compute_phase()
-                    do_gemm(
-                        frag_C_bl,
-                        frag_B_r,
-                        frag_A_t,
-                        fifo_scale_a_0,
-                        fifo_scale_b_0,
-                        m_slice,
-                    )
-                    end_compute_phase()
-
-            # On the last iteration this prefetch is dead work: it reads stale
-            # A and ScaleA from LDS, loads ScaleB past K, and issues an A DMA
-            # past K that the epilogue must wait for. A single-iteration loop
-            # (K=256) omits it statically. Longer loops keep it: a runtime
-            # branch or a peeled last iteration both spill over 200 VGPRs.
-            if const_expr(num_tiles > 2):
-                pre_scale_a, pre_scale_b = prefetch_first_phase(kiter + 2)
-        # Drain the final BR[s1] partial using the state retained by the loop.
-        for m0 in range_constexpr(PHASE_M_REP):
-            for n0 in range_constexpr(N_REP):
-                cs = frag_C_br[None, n0, (M_SLICES - 1) * PHASE_M_REP + m0]
-                scale = Vec(fifo_scale_a_1)[m0] * fifo_scale_b_1
-                scale_vec = Vec.filled(4, scale, fx.Float32)
-                cs.store(fx.fma(frag_P[None, n0, m0].load(), scale_vec, cs.load()))
-        if wave_id < 4:
-            rocdl.s_barrier()
-
-        # ---- epilogue store ----
-        out_dtype = argC.dtype
-        assert out_dtype in (fx.BFloat16, fx.Float16)
-        N_tail = N % TILE_N != 0
-        # In physical C, lane_id % 16 selects a row within the MFMA tile;
-        # lane_group selects four consecutive columns in that row.
-        pair_type = ir.Type.parse("!llvm.struct<(i32, i32)>")
-        lane_id = tid % 64
-        wave_m = wave_id // 4
-        wave_n = wave_id % 4
-        lane_group = lane_id // 16
-        fragment_mode_0_repeat = TILE_N // 128
-
-        c_stage_copy_atom = fx.make_copy_atom(fx.UniversalCopy128b(), out_dtype)
-        # Non-temporal C stores (aux 2): at K=256 nt beat the default by 3-11%
-        # and nt|sc1 by 5.5%; sc0|nt is neutral. Plain B at K >= 512 gains
-        # 1-3% on most shapes.
-        c_store_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(2), out_dtype)
-
-        # Each staged block: 32 C rows with a padded row pitch, split into
-        # 8-column pieces indexed [row, col // 8].
-        c_stage_pieces = [
-            fx.flat_divide(
-                fx.make_view(
-                    fx.recast_iter(out_dtype, ptr),
-                    fx.make_layout(
-                        (C_ROWS_PER_TILE, TILE_N), (c_stage_pitch_bytes // 2, 1)
-                    ),
-                ),
-                (1, 8),
-            )
-            for ptr in c_rows_ptrs
-        ]
-        # This WG's C tile in 8-column pieces, also indexed [row, col // 8].
-        c_pieces = fx.flat_divide(C, (1, 8))
-
-        def c_stage_view(c_tile, row_in_tile, col):
-            # C[row, col:col+8] staged in LDS; col is a multiple of 8.
-            return c_stage_pieces[c_tile][0, None, row_in_tile, col // 8]
-
-        def stage_c_quadrant(c_frag, quadrant_m, quadrant_n, rr_lo, rr_hi):
-            # Stages the quadrant's row repeats [rr_lo, rr_hi), one 32-row
-            # block each.
-            for row_repeat in range_constexpr(rr_lo, rr_hi):
-                for col_repeat in range_constexpr(0, fragment_mode_0_repeat, 2):
-                    acc_a = Vec(c_frag[None, col_repeat, row_repeat].load())
-                    acc_b = Vec(c_frag[None, col_repeat + 1, row_repeat].load())
-                    # These 4-column slices share a row but are 64 columns apart.
-                    # Round to the output dtype, then pack low/high 16-bit pairs.
-                    packed_a = acc_a.to(out_dtype).bitcast(fx.Int32)
-                    packed_b = acc_b.to(out_dtype).bitcast(fx.Int32)
-                    d0_a, d1_a = packed_a[0].ir_value(), packed_a[1].ir_value()
-                    d0_b, d1_b = packed_b[0].ir_value(), packed_b[1].ir_value()
-
-                    # | lane | d0_a      | d1_a      | d0_b      | d1_b      |
-                    # |------|-----------|-----------|-----------|-----------|
-                    # |    0 | [b0,b1]   | [b2,b3]   | [b64,b65] | [b66,b67] |
-                    # |   16 | [b4,b5]   | [b6,b7]   | [b68,b69] | [b70,b71] |
-                    # |   32 | [b8,b9]   | [b10,b11] | [b72,b73] | [b74,b75] |
-                    # |   48 | [b12,b13] | [b14,b15] | [b76,b77] | [b78,b79] |
-                    # Swap a's odd 16-lane groups with b's even groups
-                    # (partner lane = lane_id ^ 16); keep the other values.
-
-                    swap0 = rocdl.permlane16_swap(
-                        pair_type,
-                        d0_a,
-                        d0_b,
-                        False,
-                        False,
-                    )
-                    # | lane | swap0[0]  | d1_a      | swap0[1]  | d1_b      |
-                    # |------|-----------|-----------|-----------|-----------|
-                    # |    0 | [b0,b1]   | [b2,b3]   | [b4,b5]   | [b66,b67] |
-                    # |   16 | [b64,b65] | [b6,b7]   | [b68,b69] | [b70,b71] |
-                    # |   32 | [b8,b9]   | [b10,b11] | [b12,b13] | [b74,b75] |
-                    # |   48 | [b72,b73] | [b14,b15] | [b76,b77] | [b78,b79] |
-                    swap1 = rocdl.permlane16_swap(
-                        pair_type,
-                        d1_a,
-                        d1_b,
-                        False,
-                        False,
-                    )
-                    # | lane | swap0[0]  | swap1[0]  | swap0[1]  | swap1[1]  | columns |
-                    # |------|-----------|-----------|-----------|-----------|---------|
-                    # |    0 | [b0,b1]   | [b2,b3]   | [b4,b5]   | [b6,b7]   | N0-N7   |
-                    # |   16 | [b64,b65] | [b66,b67] | [b68,b69] | [b70,b71] | N64-N71 |
-                    # |   32 | [b8,b9]   | [b10,b11] | [b12,b13] | [b14,b15] | N8-N15  |
-                    # |   48 | [b72,b73] | [b74,b75] | [b76,b77] | [b78,b79] | N72-N79 |
-                    # repack swap0[0] , swap1[0] , swap0[1]  | swap1[1]
-                    packed = Vec.from_elements(
-                        [
-                            fx.Int32(_llvm.extractvalue(T.i32, swap0, [0])),
-                            fx.Int32(_llvm.extractvalue(T.i32, swap1, [0])),
-                            fx.Int32(_llvm.extractvalue(T.i32, swap0, [1])),
-                            fx.Int32(_llvm.extractvalue(T.i32, swap1, [1])),
-                        ],
-                        fx.Int32,
-                    )
-                    # C row quadrant_m * 128 + row_repeat * 32 + row_in_tile.
-                    c_tile = quadrant_m * (TILE_M // 2 // C_ROWS_PER_TILE) + row_repeat
-                    row_in_tile = wave_m * 16 + lane_id % 16
-                    # Groups 0/1/2/3 now start at columns 0/64/8/72,
-                    # relative to the quadrant/repeat/wave N base.
-                    col = (
-                        quadrant_n * (TILE_N // 2)
-                        + col_repeat * 64
-                        + lane_group % 2 * 64
-                        + wave_n * 16
-                        + lane_group // 2 * 8
-                    )
-                    # One 16-byte LDS store per lane: C[row, col:col+8].
-                    c_dst = c_stage_view(c_tile, row_in_tile, col)
-                    staged = fx.make_fragment_like(c_dst)
-                    staged.store(packed.bitcast(out_dtype))
-                    fx.copy(c_stage_copy_atom, staged, c_dst)
-
-        # Before C overwrites the A/B tiles, every wave must be done
-        # reading them, and the prefetch DMAs past K into them must land.
-        rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
-        fx.barrier()
-        # Each wave store instruction writes two whole 512-byte rows:
-        # lanes 0-31 one row, lanes 32-63 the next, each lane 8
-        # contiguous 16-bit values. Wave w stores rows 4w..4w+3 of every
-        # staged 32-row block.
-        row_of_pair = lane_id // 32
-        lane_col = lane_id % 32 * 8
-        rows_per_wave = C_ROWS_PER_TILE // 8
-
-        def store_c_block(c_tile):
-            for pair in range_constexpr(rows_per_wave // 2):
-                row_in_tile = wave_id * rows_per_wave + pair * 2 + row_of_pair
-                c_row = c_tile * C_ROWS_PER_TILE + row_in_tile
-                c_src = c_stage_view(c_tile, row_in_tile, lane_col)
-                staged = fx.make_fragment_like(c_src)
-                fx.copy(c_stage_copy_atom, c_src, staged)
-                c_dst = c_pieces[0, None, c_row, lane_col // 8]
-                pred = None
-                if const_expr(N_tail):
-                    # N % 8 == 0, so each 8-column piece is wholly in or out.
-                    pred = fx.make_rmem_tensor(1, fx.Boolean)
-                    pred[0] = lane_col < b_rows_left
-                fx.copy(c_store_copy_atom, staged, c_dst, pred=pred)
-
-        # Eight groups, one 32-row block each, every block in its own LDS
-        # tile: block g is stored while block g + 1 is staged, so the store
-        # stream starts after one block's staging instead of the whole tile's.
-        # Groups of two or four blocks measured 0.5% and more behind at K=256.
-        # The hand-off waits on LDS only: fx.barrier would also wait for the
-        # earlier blocks' global stores (vmcnt(0)).
-        blocks_per_half = TILE_M // 2 // C_ROWS_PER_TILE
-        quadrants_m = [(frag_C_tl, frag_C_tr), (frag_C_bl, frag_C_br)]
-
-        def stage_c_block(c_tile):
-            quadrant_m, row_repeat = divmod(c_tile, blocks_per_half)
-            for quadrant_n in range_constexpr(2):
-                stage_c_quadrant(
-                    quadrants_m[quadrant_m][quadrant_n],
-                    quadrant_m,
-                    quadrant_n,
-                    row_repeat,
-                    row_repeat + 1,
-                )
-
-        c_blocks = TILE_M // C_ROWS_PER_TILE
-        stage_c_block(0)
-        fx.barrier()
-        for c_tile in range_constexpr(c_blocks):
-            store_c_block(c_tile)
-            if const_expr(c_tile + 1 < c_blocks):
-                stage_c_block(c_tile + 1)
+            def begin_compute_phase():
                 rocdl.sched_barrier(0)
                 rocdl.s_waitcnt(lgkmcnt=0)
                 rocdl.s_barrier()
                 rocdl.sched_barrier(0)
+
+            def end_compute_phase():
+                rocdl.sched_barrier(0)
+                rocdl.s_barrier()
+                rocdl.sched_barrier(0)
+
+            def compute_phase(pend, frag_C, frag_B, scale_a, scale_b, m_slice):
+                """One DOT phase between its two barriers.
+
+                pend = (C quadrant, M slice, ScaleA, ScaleB) of the partial in
+                frag_P. The phase retires it, then leaves its own partial
+                (frag_C, m_slice, scale_a, scale_b) pending.
+                """
+                begin_compute_phase()
+                do_gemm(pend[0], frag_B, frag_A_t, pend[2], pend[3], pend[1], N_LIVE)
+                end_compute_phase()
+                return (frag_C, m_slice, scale_a, scale_b)
+
+            _s2r_Bl = [s2r_src0_B_l, s2r_src1_B_l]
+            _s2r_Br = [s2r_src0_B_r, s2r_src1_B_r]
+
+            def lds_rd_At(lds_idx, m_slice=0):
+                src = _at_src_cache.get((lds_idx, m_slice))
+                if const_expr(src is None):
+                    src = copy_a.partition_S(
+                        _a_m_slice_view(ldsA_t_rd[lds_idx], m_slice)
+                    )
+                fx.copy(lds_copy_atom, src, dest_frag_A_t)
+
+            def lds_rd_Ab(lds_idx, m_slice=0):
+                src = copy_a.partition_S(_a_m_slice_view(ldsA_b_rd[lds_idx], m_slice))
+                fx.copy(lds_copy_atom, src, dest_frag_A_t)
+
+            def lds_rd_Bl(lds_idx):
+                fx.copy(lds_copy_atom, _s2r_Bl[lds_idx], dest_frag_B_l, pred=None)
+
+            def lds_rd_Br(lds_idx):
+                fx.copy(lds_copy_atom, _s2r_Br[lds_idx], dest_frag_B_r, pred=None)
+
+            # Scalar LDS bases plus static chunk offsets avoid per-load address
+            # VGPRs. A and unshuffled B share the grouped-row / dual-padding map.
+
+            def dma_dst_ptr(root_view, byte_offset):
+                # Keep a typed byte pointer until the final raw-DMA boundary,
+                # so subsequent static chunk offsets stay byte-addressed.
+                return fx.add_offset(
+                    fx.recast_iter(fx.Uint8, fx.get_iter(root_view)),
+                    fx.make_int_tuple(byte_offset),
+                )
+
+            # Global-to-LDS TV layout: 512 threads = 64 rows x 8 K groups; 1x16 FP8 per thread.
+            _g2s_tile, _g2s_tv = fx.make_layout_tv(
+                fx.make_layout((8 * 8, 8), (8, 1)),
+                fx.make_layout((1, elements_per_128b), (1, 1)),
+            )
+            _copy_g2s = fx.make_tiled_copy(
+                buffer_copy_atom, _g2s_tv, _g2s_tile
+            ).get_slice(tid)
+            _dst_stride = _copy_g2s.partition_D(ldsA_t_wr[0]).stride[1].to_py_value()
+
+            _b_wave_off_bytes = (
+                _a_wave_off_bytes  # Unshuffled B uses the same layout as A.
+            )
+
+            dma_aT_dst = [
+                dma_dst_ptr(ldsA_t_wr[0], _a_wave_off_bytes),
+                dma_dst_ptr(ldsA_t_wr[1], _a_wave_off_bytes),
+            ]
+            dma_aB_dst = [
+                dma_dst_ptr(ldsA_b_wr[0], _a_wave_off_bytes),
+                dma_dst_ptr(ldsA_b_wr[1], _a_wave_off_bytes),
+            ]
+            dma_bL_dst = [
+                dma_dst_ptr(ldsB_l_wr[0], _b_wave_off_bytes),
+                dma_dst_ptr(ldsB_l_wr[1], _b_wave_off_bytes),
+            ]
+            dma_bR_dst = [
+                dma_dst_ptr(ldsB_r_wr[0], _b_wave_off_bytes),
+                dma_dst_ptr(ldsB_r_wr[1], _b_wave_off_bytes),
+            ]
+
+            def a_dma_rsrc(ki):
+                return dma_resource(
+                    a_iter, a_num_bytes, fx.Int32(kmap(ki)) * BLOCK_K * _elem_bytes, K
+                )
+
+            def b_dma_rsrc(ki):
+                byte_offset = fx.Int32(kmap(ki)) * BLOCK_K * _elem_bytes
+                k_end = K * _elem_bytes
+                if const_expr(preshuffle_b):
+                    # Each 16-row group stores its K tile as one 16x128-byte block.
+                    byte_offset = byte_offset * 16
+                    k_end = k_end * 16
+                return dma_resource(b_iter, b_num_bytes, byte_offset, k_end)
+
+            # One N tile (preshuffled B): each A tile is read by one WG only, so
+            # load it non-temporal (aux 2, nt). With plain B the effect changed
+            # sign between processes, except at N <= 128 (131072x128x1024:
+            # 38.98 -> 34.70 us with the nt C stores).
+            a_aux = 2 if (N <= TILE_N and preshuffle_b) or N <= BLOCK_N else 0
+
+            def raw_g2s(rsrc, dst_base, half, aux=0):
+                for chunk in range_constexpr(BLOCK_M // 64):
+                    dest_lds_m0 = _lds_byte_ptr(
+                        dst_base,
+                        chunk * _dst_stride * _elem_bytes,
+                    )
+                    rocdl.raw_ptr_buffer_load_lds(
+                        rsrc,
+                        dest_lds_m0,
+                        fx.Int32(16),
+                        slice_chunk_src_offsets[half][chunk],
+                        fx.Int32(0),
+                        fx.Int32(0),
+                        aux,  # a Python int: an fx.Int32 aux is dropped silently
+                    )
+
+            if const_expr(preshuffle_b):
+
+                def preshuffle_g2s(b_rsrc, root_view, quadrant):
+                    for chunk in range_constexpr(2):
+                        dest_lds_m0 = _lds_byte_ptr(
+                            fx.get_iter(root_view), lds_wave_offset + chunk * 8192
+                        )
+                        rocdl.raw_ptr_buffer_load_lds(
+                            b_rsrc,
+                            dest_lds_m0,
+                            fx.Int32(16),
+                            preshuffle_slice_chunk_src_offsets[quadrant][chunk],
+                            fx.Int32(0),
+                            fx.Int32(0),
+                            fx.Int32(0),
+                        )
+
+            def async_copy_At(lds_idx, ki):
+                raw_g2s(a_dma_rsrc(ki), dma_aT_dst[lds_idx], 0, a_aux)
+
+            def async_copy_Ab(lds_idx, ki):
+                raw_g2s(a_dma_rsrc(ki), dma_aB_dst[lds_idx], 1, a_aux)
+
+            # b_rsrc: a descriptor prebuilt by b_dma_rsrc(ki), built here if None.
+            def async_copy_Bl(lds_idx, ki, b_rsrc=None):
+                if const_expr(b_rsrc is None):
+                    b_rsrc = b_dma_rsrc(ki)
+                if const_expr(preshuffle_b):
+                    preshuffle_g2s(b_rsrc, ldsB_l_rd[lds_idx], 0)
+                else:
+                    raw_g2s(b_rsrc, dma_bL_dst[lds_idx], 0)
+
+            def async_copy_Br(lds_idx, ki, b_rsrc=None):
+                if const_expr(HALF_N):
+                    return  # the right B half is padding
+                if const_expr(b_rsrc is None):
+                    b_rsrc = b_dma_rsrc(ki)
+                if const_expr(preshuffle_b):
+                    preshuffle_g2s(b_rsrc, ldsB_r_rd[lds_idx], 1)
+                else:
+                    raw_g2s(b_rsrc, dma_bR_dst[lds_idx], 1)
+
+            rocdl.sched_barrier(0)
+            async_copy_scale_a(lds_idx=0, ki=fx.Int32(0))
+            rocdl.sched_barrier(0)
+            async_copy_Bl(lds_idx=0, ki=0)
+            rocdl.sched_barrier(0)
+            async_copy_At(lds_idx=0, ki=0)
+            rocdl.sched_barrier(0)
+            async_copy_Br(lds_idx=0, ki=0)
+            rocdl.sched_barrier(0)
+            async_copy_Ab(lds_idx=0, ki=0)
+            rocdl.sched_barrier(0)
+            _at_src_cache[(0, 0)] = copy_a.partition_S(_a_m_slice_view(ldsA_t_rd[0], 0))
+            if const_expr(not FULL_SA):
+                for m0 in range_constexpr(PHASE_M_REP):
+                    _scale_src_cache[(0, 0, 0, m0)] = scale_a_src(0, 0, 0, m0)
+            rocdl.sched_barrier(0)
+
+            # Zero the accumulators and the P FIFO here, under the first DMAs'
+            # latency. LLVM materialises fill(0), a constant, as ~150 v_mov_b32 at
+            # the loop entry after the last prologue barrier; inline-asm zeros are
+            # opaque, so they are issued where they stand.
+            def _zero_frag(frag, n_rep, m_rep):
+                n = 4 * n_rep * m_rep
+                res = _llvm.inline_asm(
+                    ir.Type.parse("!llvm.struct<(" + ", ".join(["f32"] * n) + ")>"),
+                    [],
+                    "\n".join(f"v_mov_b32 ${i}, 0" for i in range(n)),
+                    ",".join(["=v"] * n),
+                    has_side_effects=True,
+                )
+                for n0 in range_constexpr(n_rep):
+                    for m in range_constexpr(m_rep):
+                        base = 4 * (n0 * m_rep + m)
+                        frag[None, n0, m].store(
+                            Vec.from_elements(
+                                [
+                                    fx.Float32(
+                                        _llvm.extractvalue(T.f32, res, [base + e])
+                                    )
+                                    for e in range(4)
+                                ],
+                                fx.Float32,
+                            )
+                        )
+
+            for frag in (frag_C_tl, frag_C_tr, frag_C_bl, frag_C_br):
+                _zero_frag(frag, N_REP, 2 * PHASE_M_REP)
+            _zero_frag(frag_P, N_REP, PHASE_M_REP)
+            rocdl.sched_barrier(0)
+            # Offset the two groups of four waves by one stage. The lower group
+            # closes this unmatched barrier after the final FIFO drain.
+            if wave_id >= 4:
+                rocdl.s_barrier()
+
+            vm_load_cnt_a = 2
+            vm_load_cnt_b = 2
+            vm_load_cnt_scale_a = 1
+            # The half-N body issues no B_r DMA.
+            vm_load_cnt_br = 0 if HALF_N else vm_load_cnt_b
+
+            # Tile 0's B_r and A_b DMAs, the last issued, may stay in flight.
+            vmcnt = vm_load_cnt_br + vm_load_cnt_a
+            rocdl.s_waitcnt(vmcnt=vmcnt)
+            rocdl.s_barrier()
+
+            rocdl.sched_barrier(0)
+            async_copy_scale_a(lds_idx=1, ki=fx.Int32(1))
+            rocdl.sched_barrier(0)
+            async_copy_At(lds_idx=1, ki=1)
+            rocdl.sched_barrier(0)
+            async_copy_Bl(lds_idx=1, ki=1)
+            rocdl.sched_barrier(0)
+            async_copy_Br(lds_idx=1, ki=1)
+            rocdl.sched_barrier(0)
+
+            vmcnt = vm_load_cnt_scale_a + vm_load_cnt_a + vm_load_cnt_b + vm_load_cnt_br
+            rocdl.s_waitcnt(vmcnt=vmcnt)
+            rocdl.s_barrier()
+            rocdl.sched_barrier(0)
+
+            lds_rd_Bl(0)
+
+            # Register fragments are promoted to loop-carried SSA automatically;
+            # FP8 register storage uses the compiler's integer representation.
+            # Initialize the pending P scales once, then let range carry updates.
+            fifo_scale_a_1 = Vec.filled(PHASE_M_REP, 0.0, fx.Float32)
+            fifo_scale_b_1 = fx.Float32(0)
+
+            def prefetch_first_phase(ki):
+                """Issue the TL s0 loads of even tile ki early.
+
+                Called before the loop and at the end of each iteration, so the
+                loads overlap the previous phase's MFMAs instead of stalling TL s0.
+                Returns TL s0's ScaleA (VGPRs) and ScaleB (SGPRs).
+                """
+                lds_rd_At(0, 0)
+                if const_expr(FULL_SA):
+                    # Placeholder: TL s0's scales are read after TL s0 (see the loop).
+                    scale_a = Vec.filled(PHASE_M_REP, 0.0, fx.Float32)
+                else:
+                    scale_a = lds_rd_scale_a(0, 0, 0)
+                rocdl.sched_barrier(0)
+                scale_b = load_scale_b(ki=ki, left_only=HALF_N)
+                async_copy_Ab(lds_idx=1, ki=ki + 1)
+                return scale_a, scale_b
+
+            pre_scale_a, pre_scale_b = prefetch_first_phase(fx.Int32(0))
+            # LLVM counts no lgkmcnt for the inline-asm ScaleB loads; at K=256 it
+            # hoists their first use above every lgkmcnt(0) it emits.
+            rocdl.s_waitcnt(lgkmcnt=0)
+
+            # LLVM flattens a one-iteration loop (K=256), then folds the zero
+            # accumulators and schedules across phases, which needs 256 VGPRs plus
+            # scratch spills. Hiding the trip count in an SGPR keeps the loop at
+            # the K >= 512 register count. Inline asm because no stable FlyDSL op
+            # is opaque to LLVM constant folding.
+            loop_end = num_tiles
+            if const_expr(num_tiles == 2):
+                loop_end = fx.Int32(
+                    _llvm.inline_asm(
+                        T.i32, [], "s_mov_b32 $0, 2", "=s", has_side_effects=False
+                    )
+                )
+            # One trip (K=256): every k+1 A_b reload and k+2 DMA of the loop lies
+            # past K. Zero-size loads still pay VMEM issue and vmcnt slots, so none
+            # is issued, and BL s1's wait waits for every load.
+            ONE_TRIP = num_tiles == 2
+            # The last phase of a K tile: its partial crosses the loop edge and
+            # is drained after the loop.
+            LAST_C = frag_C_bl if HALF_N else frag_C_br
+            LAST_M = M_SLICES - 1
+            for kidx in range(0, loop_end, 2):
+                kiter = fx.Int32(kidx)
+
+                # one K128 tile k (repeat for both unroll_idx values).
+                # Ahs = A[half h, M-slice s]; B0/B1 = left/right; SA = ScaleA.
+                # t = tick (k%2), u = tock; operands use tile k unless noted.
+                # Each DOT phase: 4 MFMA + 16 FMA retiring the previous frag_P.
+                # LDS reads / AC below precede that phase's begin barrier.
+                # | Phase | MFMA/DOT | DQ (VALU)   | LDS read (slot) | AC (slot,tile) / wait |
+                # |-------|----------|-------------|-----------------|----------------------|
+                # | TL s0 | A00*B0   | BR s1 (k-1) | A00, SA00 (t)   | A1 (u,k+1)           |
+                # | TR s0 | A00*B1   | TL s0       | B1 (t)          | -                    |
+                # | BL s0 | A10*B0   | TR s0       | A10, SA10 (t)   | B0 (t,k+2)           |
+                # | BR s0 | A10*B1   | BL s0       | -               | B1 (t,k+2)           |
+                # | TL s1 | A01*B0   | BR s0       | A01, SA01 (t)   | -                    |
+                # | TR s1 | A01*B1   | TL s1       | -               | A0 (t,k+2)           |
+                # | BL s1 | A11*B0   | TR s1       | A11, SA11 (t)   | vmcnt(6)             |
+                # | BR s1 | A11*B1   | BL s1       | B0 (u,k+1)      | SA (t,k+2), after LR |
+                # Every phase: LR/AC/wait -> lgkmcnt(0) -> s_barrier -> DOT -> s_barrier.
+                # TL s0 also loads two ScaleB SGPRs (SMEM, not LDS/AC).
+                # For even k, prefetch_first_phase issues TL s0's loads at the end
+                # of the previous iteration (or before the loop for k = 0).
+                # B0(k=0) is read in the prologue; the first DQ retires zero.
+                # BR s1's pending partial is retired by the next TL s0, or the epilogue.
+                # The half-N body has no TR / BR phases: TL retires in BL and BL in
+                # the next TL, so every sum keeps its order.
+
+                pend = (LAST_C, LAST_M, fifo_scale_a_1, fifo_scale_b_1)
+                for unroll_idx in range_constexpr(2):
+                    tick = unroll_idx
+                    tock = 1 - unroll_idx
+                    ki = kiter + unroll_idx
+                    # FULL_SA: M slice 1's scales, read during M slice 0.
+                    sa4_s1 = None
+                    for m_slice in range_constexpr(2):
+                        if const_expr(unroll_idx == 0 and m_slice == 0):
+                            mfma_scaleA = pre_scale_a
+                            mfma_scaleB = pre_scale_b
+                        else:
+                            lds_rd_At(tick, m_slice)
+                            if const_expr(not FULL_SA):
+                                mfma_scaleA = lds_rd_scale_a(tick, 0, m_slice)
+                            elif const_expr(m_slice == 0):
+                                # Placeholder, as in prefetch_first_phase.
+                                mfma_scaleA = Vec.filled(PHASE_M_REP, 0.0, fx.Float32)
+                            else:
+                                sa4 = sa4_s1
+                                mfma_scaleA = sa_half(sa4, 0)
+                        if const_expr(m_slice == 0 and unroll_idx == 1):
+                            mfma_scaleB = load_scale_b(ki=ki, left_only=HALF_N)
+                            if const_expr(not ONE_TRIP):
+                                async_copy_Ab(lds_idx=tock, ki=ki + 1)
+                        rocdl.sched_barrier(0)
+
+                        # TL
+                        pend = compute_phase(
+                            pend,
+                            frag_C_tl,
+                            frag_B_l,
+                            mfma_scaleA,
+                            mfma_scaleB[0],
+                            m_slice,
+                        )
+
+                        if const_expr(m_slice == 0):
+                            if const_expr(not HALF_N):
+                                lds_rd_Br(tick)
+                            if const_expr(FULL_SA):
+                                # TL s0's partial is first retired in TR s0, so
+                                # M slice 0's scales are read here, in the B_r
+                                # interval, not in TL s0's A interval.
+                                sa4 = lds_rd_scale_a4(tick, 0)
+                                mfma_scaleA = sa_half(sa4, 0)
+                                pend = (pend[0], pend[1], mfma_scaleA, pend[3])
+                            # Preshuffled B builds k+2's descriptor under this
+                            # phase's LDS reads instead of in the next phase,
+                            # which issues the B DMA. Plain B is no faster with it.
+                            b_rsrc_k2 = None
+                            if const_expr(preshuffle_b and not ONE_TRIP):
+                                b_rsrc_k2 = b_dma_rsrc(ki + 2)
+                        elif const_expr(not ONE_TRIP):
+                            async_copy_At(lds_idx=tick, ki=ki + 2)
+
+                        if const_expr(not HALF_N):
+                            # TR
+                            pend = compute_phase(
+                                pend,
+                                frag_C_tr,
+                                frag_B_r,
+                                mfma_scaleA,
+                                mfma_scaleB[1],
+                                m_slice,
+                            )
+
+                        lds_rd_Ab(lds_idx=tick, m_slice=m_slice)
+                        if const_expr(FULL_SA):
+                            mfma_scaleA = sa_half(sa4, 1)
+                        else:
+                            mfma_scaleA = lds_rd_scale_a(tick, 1, m_slice)
+                        rocdl.sched_barrier(0)
+                        if const_expr(m_slice == 0):
+                            # B survives in registers through slice1; its LDS
+                            # slot is already free after slice0's reads.
+                            if const_expr(not ONE_TRIP):
+                                async_copy_Bl(lds_idx=tick, ki=ki + 2, b_rsrc=b_rsrc_k2)
+                        else:
+                            # Six k+2 A/B loads follow all k+1 loads (four on the
+                            # half-N body); ScaleA(k+2) has not issued yet. The
+                            # wait before BL[s1].begin lets L.BL[s1].end confirm
+                            # every producer's completion.
+                            rocdl.s_waitcnt(
+                                vmcnt=(
+                                    0
+                                    if ONE_TRIP
+                                    else vm_load_cnt_a + vm_load_cnt_b + vm_load_cnt_br
+                                )
+                            )
+
+                        # BL
+                        pend = compute_phase(
+                            pend,
+                            frag_C_bl,
+                            frag_B_l,
+                            mfma_scaleA,
+                            mfma_scaleB[0],
+                            m_slice,
+                        )
+
+                        if const_expr(m_slice == 0):
+                            if const_expr(FULL_SA):
+                                # M slice 1's scales, in BR s0's DMA-only interval.
+                                sa4_s1 = lds_rd_scale_a4(tick, 1)
+                                rocdl.sched_barrier(0)
+                            if const_expr(not ONE_TRIP):
+                                async_copy_Br(lds_idx=tick, ki=ki + 2, b_rsrc=b_rsrc_k2)
+                        else:
+                            lds_rd_Bl(lds_idx=tock)
+                            rocdl.sched_barrier(0)
+                            if const_expr(not ONE_TRIP):
+                                async_copy_scale_a(lds_idx=tick, ki=ki + 2)
+
+                        if const_expr(not HALF_N):
+                            # BR
+                            pend = compute_phase(
+                                pend,
+                                frag_C_br,
+                                frag_B_r,
+                                mfma_scaleA,
+                                mfma_scaleB[1],
+                                m_slice,
+                            )
+                assert pend[0] is LAST_C and pend[1] == LAST_M
+                fifo_scale_a_1, fifo_scale_b_1 = pend[2], pend[3]
+
+                # On the last iteration this prefetch is dead work: it reads stale
+                # A and ScaleA from LDS, loads ScaleB past K, and issues an A DMA
+                # past K that the epilogue must wait for. A single-iteration loop
+                # (K=256) omits it statically. Longer loops keep it: a runtime
+                # branch or a peeled last iteration both spill over 200 VGPRs.
+                if const_expr(num_tiles > 2):
+                    pre_scale_a, pre_scale_b = prefetch_first_phase(kiter + 2)
+            # Drain the last phase's partial using the state retained by the loop.
+            for m0 in range_constexpr(PHASE_M_REP):
+                for n0 in range_constexpr(N_LIVE):
+                    cs = LAST_C[None, n0, LAST_M * PHASE_M_REP + m0]
+                    scale = Vec(fifo_scale_a_1)[m0] * fifo_scale_b_1
+                    scale_vec = Vec.filled(4, scale, fx.Float32)
+                    cs.store(fx.fma(frag_P[None, n0, m0].load(), scale_vec, cs.load()))
+            if wave_id < 4:
+                rocdl.s_barrier()
+
+            # ---- epilogue store ----
+            out_dtype = argC.dtype
+            assert out_dtype in (fx.BFloat16, fx.Float16)
+            N_tail = N % TILE_N != 0
+            # In physical C, lane_id % 16 selects a row within the MFMA tile;
+            # lane_group selects four consecutive columns in that row.
+            pair_type = ir.Type.parse("!llvm.struct<(i32, i32)>")
+            wave_n = wave_id % 4
+            lane_group = lane_id // 16
+            fragment_mode_0_repeat = TILE_N // 128
+
+            c_stage_copy_atom = fx.make_copy_atom(fx.UniversalCopy128b(), out_dtype)
+            # Non-temporal C stores (aux 2): at K=256 nt beat the default by 3-11%
+            # and nt|sc1 by 5.5%; sc0|nt is neutral. Plain B at K >= 512 gains
+            # 1-3% on most shapes.
+            c_store_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(2), out_dtype)
+
+            # Each staged block: 32 C rows with a padded row pitch, split into
+            # 8-column pieces indexed [row, col // 8].
+            c_stage_pieces = [
+                fx.flat_divide(
+                    fx.make_view(
+                        fx.recast_iter(out_dtype, ptr),
+                        fx.make_layout(
+                            (C_ROWS_PER_TILE, TILE_N), (c_stage_pitch_bytes // 2, 1)
+                        ),
+                    ),
+                    (1, 8),
+                )
+                for ptr in c_rows_ptrs
+            ]
+            # This WG's C tile in 8-column pieces, also indexed [row, col // 8].
+            c_pieces = fx.flat_divide(C, (1, 8))
+
+            def c_stage_view(c_tile, row_in_tile, col):
+                # C[row, col:col+8] staged in LDS; col is a multiple of 8.
+                return c_stage_pieces[c_tile][0, None, row_in_tile, col // 8]
+
+            def stage_c_quadrant(c_frag, quadrant_m, quadrant_n, rr_lo, rr_hi):
+                # Stages the quadrant's row repeats [rr_lo, rr_hi), one 32-row
+                # block each.
+                for row_repeat in range_constexpr(rr_lo, rr_hi):
+                    for col_repeat in range_constexpr(0, fragment_mode_0_repeat, 2):
+                        acc_a = Vec(c_frag[None, col_repeat, row_repeat].load())
+                        acc_b = Vec(c_frag[None, col_repeat + 1, row_repeat].load())
+                        # These 4-column slices share a row but are 64 columns apart.
+                        # Round to the output dtype, then pack low/high 16-bit pairs.
+                        packed_a = acc_a.to(out_dtype).bitcast(fx.Int32)
+                        packed_b = acc_b.to(out_dtype).bitcast(fx.Int32)
+                        d0_a, d1_a = packed_a[0].ir_value(), packed_a[1].ir_value()
+                        d0_b, d1_b = packed_b[0].ir_value(), packed_b[1].ir_value()
+
+                        # | lane | d0_a      | d1_a      | d0_b      | d1_b      |
+                        # |------|-----------|-----------|-----------|-----------|
+                        # |    0 | [b0,b1]   | [b2,b3]   | [b64,b65] | [b66,b67] |
+                        # |   16 | [b4,b5]   | [b6,b7]   | [b68,b69] | [b70,b71] |
+                        # |   32 | [b8,b9]   | [b10,b11] | [b72,b73] | [b74,b75] |
+                        # |   48 | [b12,b13] | [b14,b15] | [b76,b77] | [b78,b79] |
+                        # Swap a's odd 16-lane groups with b's even groups
+                        # (partner lane = lane_id ^ 16); keep the other values.
+
+                        swap0 = rocdl.permlane16_swap(
+                            pair_type,
+                            d0_a,
+                            d0_b,
+                            False,
+                            False,
+                        )
+                        # | lane | swap0[0]  | d1_a      | swap0[1]  | d1_b      |
+                        # |------|-----------|-----------|-----------|-----------|
+                        # |    0 | [b0,b1]   | [b2,b3]   | [b4,b5]   | [b66,b67] |
+                        # |   16 | [b64,b65] | [b6,b7]   | [b68,b69] | [b70,b71] |
+                        # |   32 | [b8,b9]   | [b10,b11] | [b12,b13] | [b74,b75] |
+                        # |   48 | [b72,b73] | [b14,b15] | [b76,b77] | [b78,b79] |
+                        swap1 = rocdl.permlane16_swap(
+                            pair_type,
+                            d1_a,
+                            d1_b,
+                            False,
+                            False,
+                        )
+                        # | lane | swap0[0]  | swap1[0]  | swap0[1]  | swap1[1]  | columns |
+                        # |------|-----------|-----------|-----------|-----------|---------|
+                        # |    0 | [b0,b1]   | [b2,b3]   | [b4,b5]   | [b6,b7]   | N0-N7   |
+                        # |   16 | [b64,b65] | [b66,b67] | [b68,b69] | [b70,b71] | N64-N71 |
+                        # |   32 | [b8,b9]   | [b10,b11] | [b12,b13] | [b14,b15] | N8-N15  |
+                        # |   48 | [b72,b73] | [b74,b75] | [b76,b77] | [b78,b79] | N72-N79 |
+                        # repack swap0[0] , swap1[0] , swap0[1]  | swap1[1]
+                        packed = Vec.from_elements(
+                            [
+                                fx.Int32(_llvm.extractvalue(T.i32, swap0, [0])),
+                                fx.Int32(_llvm.extractvalue(T.i32, swap1, [0])),
+                                fx.Int32(_llvm.extractvalue(T.i32, swap0, [1])),
+                                fx.Int32(_llvm.extractvalue(T.i32, swap1, [1])),
+                            ],
+                            fx.Int32,
+                        )
+                        # C row quadrant_m * 128 + row_repeat * 32 + row_in_tile.
+                        c_tile = (
+                            quadrant_m * (TILE_M // 2 // C_ROWS_PER_TILE) + row_repeat
+                        )
+                        row_in_tile = wave_m * 16 + lane_id % 16
+                        # Groups 0/1/2/3 now start at columns 0/64/8/72,
+                        # relative to the quadrant/repeat/wave N base.
+                        col = (
+                            quadrant_n * (TILE_N // 2)
+                            + col_repeat * 64
+                            + lane_group % 2 * 64
+                            + wave_n * 16
+                            + lane_group // 2 * 8
+                        )
+                        # One 16-byte LDS store per lane: C[row, col:col+8].
+                        c_dst = c_stage_view(c_tile, row_in_tile, col)
+                        staged = fx.make_fragment_like(c_dst)
+                        staged.store(packed.bitcast(out_dtype))
+                        fx.copy(c_stage_copy_atom, staged, c_dst)
+
+            # Before C overwrites the A/B tiles, every wave must be done
+            # reading them, and the prefetch DMAs past K into them must land.
+            rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+            fx.barrier()
+            # Each wave store instruction writes two whole 512-byte rows:
+            # lanes 0-31 one row, lanes 32-63 the next, each lane 8
+            # contiguous 16-bit values. Wave w stores rows 4w..4w+3 of every
+            # staged 32-row block.
+            row_of_pair = lane_id // 32
+            lane_col = lane_id % 32 * 8
+            rows_per_wave = C_ROWS_PER_TILE // 8
+
+            def store_c_block(c_tile):
+                for pair in range_constexpr(rows_per_wave // 2):
+                    row_in_tile = wave_id * rows_per_wave + pair * 2 + row_of_pair
+                    c_row = c_tile * C_ROWS_PER_TILE + row_in_tile
+                    c_src = c_stage_view(c_tile, row_in_tile, lane_col)
+                    staged = fx.make_fragment_like(c_src)
+                    fx.copy(c_stage_copy_atom, c_src, staged)
+                    c_dst = c_pieces[0, None, c_row, lane_col // 8]
+                    pred = None
+                    if const_expr(N_tail):
+                        # N % 8 == 0, so each 8-column piece is wholly in or out.
+                        pred = fx.make_rmem_tensor(1, fx.Boolean)
+                        pred[0] = lane_col < b_rows_left
+                    fx.copy(c_store_copy_atom, staged, c_dst, pred=pred)
+
+            # Eight groups, one 32-row block each, every block in its own LDS
+            # tile: block g is stored while block g + 1 is staged, so the store
+            # stream starts after one block's staging instead of the whole tile's.
+            # Groups of two or four blocks measured 0.5% and more behind at K=256.
+            # The hand-off waits on LDS only: fx.barrier would also wait for the
+            # earlier blocks' global stores (vmcnt(0)).
+            blocks_per_half = TILE_M // 2 // C_ROWS_PER_TILE
+            quadrants_m = [(frag_C_tl, frag_C_tr), (frag_C_bl, frag_C_br)]
+
+            def stage_c_block(c_tile):
+                quadrant_m, row_repeat = divmod(c_tile, blocks_per_half)
+                # The half-N body stages the left half only; the store's column
+                # predicate drops the right half's stale LDS bytes.
+                for quadrant_n in range_constexpr(1 if HALF_N else 2):
+                    stage_c_quadrant(
+                        quadrants_m[quadrant_m][quadrant_n],
+                        quadrant_m,
+                        quadrant_n,
+                        row_repeat,
+                        row_repeat + 1,
+                    )
+
+            c_blocks = TILE_M // C_ROWS_PER_TILE
+            stage_c_block(0)
+            fx.barrier()
+            for c_tile in range_constexpr(c_blocks):
+                store_c_block(c_tile)
+                if const_expr(c_tile + 1 < c_blocks):
+                    stage_c_block(c_tile + 1)
+                    rocdl.sched_barrier(0)
+                    rocdl.s_waitcnt(lgkmcnt=0)
+                    rocdl.s_barrier()
+                    rocdl.sched_barrier(0)
+
+        # N <= 128: the right B half of every tile is padding. The half-N body
+        # drops its DMAs and its phases (TR, BR) with their barriers.
+        HALF_N_STATIC = N <= BLOCK_N
+        # TAIL_HN: when the last N tile holds at most 128 live columns
+        # (N = 3392: 64), its WGs run the half-N body, chosen by a branch on
+        # the WG-uniform live column count; every other WG runs the full
+        # body. TAIL_NQ: at most 64 live columns, so the 64-column repeat
+        # n0 = 1 is padding too (no MFMA, retire or drain for it).
+        TAIL_HN = not HALF_N_STATIC and 0 < N % TILE_N <= BLOCK_N
+        TAIL_NQ = TAIL_HN and N % TILE_N <= BLOCK_N // 2
+        if const_expr(TAIL_HN):
+            if b_rows_left <= BLOCK_N:
+                _body(True, 1 if TAIL_NQ else N_REP)
+            else:
+                _body(False, N_REP)
+        else:
+            _body(HALF_N_STATIC, N_REP)
 
         # Instruction fetch misses at every 4 KiB code boundary (traced: 640
         # cycles at 0x2000 before the 1024^3 loop). A .p2align 12 behind an

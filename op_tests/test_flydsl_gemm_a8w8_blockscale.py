@@ -4,8 +4,10 @@
 """Correctness and resources of the FlyDSL 8-wave FP8 blockscale GEMM (gfx950).
 
 Calls the kernel directly, without tuned-CSV dispatch. The correctness cases
-cover K=256, partial M and N tiles, N below one tile (N <= 128) and plain B's
-N % 16 == 8, each in at least one B layout and output dtype. C sits at the front
+cover K=256, partial M and N tiles, N below one tile (N <= 128, with and
+without the rotated K walk of K >= 1024), last N tiles of 64 and 128 columns
+on the half-N body, and plain B's N % 16 == 8, each in at least one B layout
+and output dtype. C sits at the front
 of a sentinel-filled buffer, so the test also catches unwritten elements and
 stores past the end of C. Launchers are reused across M, as the adapter's cache
 of one launcher per plan does in serving. A K=256 grid that fills the GPU is
@@ -53,6 +55,9 @@ CASES = [
     (256, 512, 256, True, FP16),
     (257, 576, 512, False, BF16),  # one-row M tail, 64-column N tail
     (257, 576, 512, True, BF16),
+    (300, 384, 1024, False, FP16),  # 128-column N tail: half-N body, both repeats
+    (300, 384, 1024, True, BF16),
+    (600, 3392, 1024, True, BF16),  # MiMo QKV N: 64-column tail on the half-N body
     (1, 208, 1024, True, BF16),  # one row; N below one tile and one scale block
     (1, 208, 1024, False, FP16),
     (1000, 1344, 2048, False, FP16),  # M and N tails together
@@ -61,7 +66,7 @@ CASES = [
     (257, 64, 256, False, FP16),  # N <= 128: the right half of every tile is padding
     (257, 128, 256, True, BF16),
     (300, 128, 512, True, BF16),
-    (300, 80, 1024, True, FP16),
+    (300, 80, 1024, True, FP16),  # K >= 1024: K walk rotated per XCD
     (520, 120, 2048, False, BF16),
 ]
 
@@ -198,7 +203,10 @@ def test_flydsl_gemm_a8w8_blockscale_plan(shape, plan):
 
 # Every M up to 1024 and the larger M the 63-shape and MiMo sets use.
 PLAN_MS = (*range(1, 1025), 2048, 4096, 8192, 16384, 19104, 20464, 32768)
-RESOURCE_N = 3392
+# (N, K) of the resource test: the full and half-N bodies of N=3392's tail with
+# both ScaleA layouts (K=256, K=512), and N <= 128 with and without the rotated
+# K walk (K=256, K=1024).
+RESOURCE_NK = ((3392, 256), (3392, 512), (128, 256), (128, 1024))
 
 
 def plan_ms(n, k, preshuffle_b):
@@ -209,9 +217,9 @@ def plan_ms(n, k, preshuffle_b):
     return sorted(first.values())
 
 
-# Compiles each (K, layout, dtype, plan) with the GPUs hidden and dumps its
-# final ISA. argv: dump root, then K:preshuffle_b:M,M,... per (K, layout).
-_DUMP_SCRIPT = textwrap.dedent(f"""
+# Compiles each (N, K, layout, dtype, plan) with the GPUs hidden and dumps its
+# final ISA. argv: dump root, then N:K:preshuffle_b:M,M,... per (N, K, layout).
+_DUMP_SCRIPT = textwrap.dedent("""
     import os, sys, torch
     import flydsl.compiler as flyc
     import flydsl.expr as fx
@@ -221,16 +229,15 @@ _DUMP_SCRIPT = textwrap.dedent(f"""
     )
     from aiter.ops.flydsl.kernels.blockscale_8wave.plan import plan_gemm
 
-    n = {RESOURCE_N}
     root = sys.argv[1]
     for spec in sys.argv[2:]:
-        k, ps, ms = spec.split(":")
-        k, ps = int(k), ps == "1"
+        n, k, ps, ms = spec.split(":")
+        n, k, ps = int(n), int(k), ps == "1"
         for m in map(int, ms.split(",")):
             plan = plan_gemm(m, n, k, ps)
             for dt in (torch.bfloat16, torch.float16):
                 os.environ["FLYDSL_DUMP_DIR"] = os.path.join(
-                    root, f"k{{k}}_ps{{ps}}_{{dt}}_m{{m}}"
+                    root, f"n{n}_k{k}_ps{ps}_{dt}_m{m}"
                 )
                 launch = _compile_gemm(n, k, kernelInstance(ps).name, 0, dt, plan)
                 out_type = fx.BFloat16 if dt == torch.bfloat16 else fx.Float16
@@ -247,7 +254,7 @@ _DUMP_SCRIPT = textwrap.dedent(f"""
 
 
 def test_flydsl_gemm_a8w8_blockscale_resources(tmp_path):
-    specs = {(k, ps): plan_ms(RESOURCE_N, k, ps) for k in (256, 512) for ps in (0, 1)}
+    specs = {(n, k, ps): plan_ms(n, k, ps) for n, k in RESOURCE_NK for ps in (0, 1)}
     env = dict(
         os.environ,
         FLYDSL_GPU_ARCH="gfx950",
@@ -260,7 +267,9 @@ def test_flydsl_gemm_a8w8_blockscale_resources(tmp_path):
     )
     subprocess.run(
         [sys.executable, "-c", _DUMP_SCRIPT, str(tmp_path)]
-        + [f"{k}:{ps}:{','.join(map(str, ms))}" for (k, ps), ms in specs.items()],
+        + [
+            f"{n}:{k}:{ps}:{','.join(map(str, ms))}" for (n, k, ps), ms in specs.items()
+        ],
         env=env,
         check=True,
     )
