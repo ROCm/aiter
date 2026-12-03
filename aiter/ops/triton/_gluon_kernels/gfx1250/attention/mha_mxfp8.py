@@ -282,7 +282,15 @@ def mask_subtiles(
 
 
 _mha_fwd_repr = make_kernel_repr(
-    "_mha_mxfp8_fwd", ["BLOCK_M", "BLOCK_N", "HEAD_DIM", "CAUSAL", "SHORT_SEQ"]
+    "_mha_mxfp8_fwd",
+    [
+        "BLOCK_M",
+        "BLOCK_N",
+        "HEAD_DIM",
+        "CAUSAL",
+        "SHORT_SEQ",
+        "USE_SHORT_SEQ_WARP_STAGES",
+    ],
 )
 
 
@@ -339,15 +347,15 @@ def _mha_fwd_subtiled(
     NUM_BUFFERS: gl.constexpr,
     EVEN_N: gl.constexpr,
     SHORT_SEQ: gl.constexpr,
+    USE_SHORT_SEQ_WARP_STAGES: gl.constexpr,
     PRESHUFFLE_FACTOR_K: gl.constexpr,
     PRESHUFFLE_FACTOR_V: gl.constexpr,
     WMMA_LAYOUT_QK: gl.constexpr,
     WMMA_LAYOUT_O: gl.constexpr,
 ):
     # Long runs use scheduling barriers: fewer registers than the warp pipeline.
-    USE_WARP_PIPELINE: gl.constexpr = SHORT_SEQ
     # Older Triton wheels lack the scheduling hint; skip it there.
-    USE_SCHED_BARRIER: gl.constexpr = not USE_WARP_PIPELINE and _HAS_SCHED_BARRIER
+    USE_SCHED_BARRIER: gl.constexpr = not SHORT_SEQ and _HAS_SCHED_BARRIER
     # Noncausal D128 M256/N128 with two K/V slots: LDS reads may cross the stage
     # hints, and the TDM-wait barriers alone order LDS reuse across waves.
     NC_OPT: gl.constexpr = (
@@ -370,11 +378,11 @@ def _mha_fwd_subtiled(
     )
     SB_MASK: gl.constexpr = 0x100 if NC_OPT or C_OPT else 0
     # Free the full FP32 P tile before the second QK subtile allocates registers.
-    EARLY_P_PREP: gl.constexpr = not USE_WARP_PIPELINE and (
-        not CAUSAL or BLOCK_M > BLOCK_N
-    )
+    EARLY_P_PREP: gl.constexpr = not SHORT_SEQ and (not CAUSAL or BLOCK_M > BLOCK_N)
     EARLY_CAUSAL_MASK: gl.constexpr = CAUSAL and EARLY_P_PREP
-    pipeline_stage: gl.constexpr = _get_pipeline_stage(USE_WARP_PIPELINE)
+    # Short runs use warp pipeline stages unless a tuned shape turns them off;
+    # the wrapper sets this only when SHORT_SEQ.
+    pipeline_stage: gl.constexpr = _get_pipeline_stage(USE_SHORT_SEQ_WARP_STAGES)
     BLOCK_N_MX: gl.constexpr = BLOCK_N // 32
     HEAD_DIM_MX: gl.constexpr = HEAD_DIM // 32
     HEAD_DIM_POW2_MX: gl.constexpr = HEAD_DIM_POW2 // 32

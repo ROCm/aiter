@@ -21,21 +21,22 @@ def get_mha_fwd_config(
     num_k_heads=None,
     head_dim=None,
 ) -> dict:
-    """Select an exact causal shape config, or the shared mode config."""
+    """Merge an exact shape's tuned values over the shared mode config."""
     cfg_dir = resolve_config_dir("attention", "MHA", backend="gluon")
     configs = load_config_json(f"{cfg_dir}/mxfp8.json")
     if causal:
         key = "causal_unequal_seqs" if seqlen_q < seqlen_k else "causal"
-        shape_key = (
-            f"B={batch}-HQ={num_q_heads}-HK={num_k_heads}"
-            f"-SQ={seqlen_q}-SK={seqlen_k}-D={head_dim}"
-        )
-        tuned = configs.get("causal_shapes", {}).get(shape_key)
-        if tuned is not None:
-            return dict(tuned)
+        shapes = "causal_shapes"
     else:
         key = "default"
-    return dict(configs[key])
+        shapes = "noncausal_shapes"
+    shape_key = (
+        f"B={batch}-HQ={num_q_heads}-HK={num_k_heads}"
+        f"-SQ={seqlen_q}-SK={seqlen_k}-D={head_dim}"
+    )
+    config = dict(configs[key])
+    config.update(configs.get(shapes, {}).get(shape_key, {}))
+    return config
 
 
 def get_wmma_layouts(BLOCK_M, head_dim_pow2, num_warps):
@@ -176,6 +177,10 @@ def mha_fwd(
         BLOCK_M, head_dim_pow2, config["num_warps"]
     )
 
+    short_seq = triton.cdiv(seqlen_k, BLOCK_N) < 3
+    # Short runs keep the warp pipeline stages unless a tuned shape turns them off.
+    use_short_seq_warp_stages = short_seq and config["USE_SHORT_SEQ_WARP_STAGES"]
+
     grid_m = triton.cdiv(seqlen_q, BLOCK_M)
     grid = (num_q_heads, grid_m, batch)
     _mha_fwd_subtiled[grid](
@@ -229,7 +234,8 @@ def mha_fwd(
         HEAD_DIM_POW2=head_dim_pow2,
         NUM_BUFFERS=NUM_BUFFERS,
         EVEN_N=seqlen_k % BLOCK_N == 0,
-        SHORT_SEQ=triton.cdiv(seqlen_k, BLOCK_N) < 3,
+        SHORT_SEQ=short_seq,
+        USE_SHORT_SEQ_WARP_STAGES=use_short_seq_warp_stages,
         PRESHUFFLE_FACTOR_K=preshuffle_factor_k,
         PRESHUFFLE_FACTOR_V=preshuffle_factor_v,
         WMMA_LAYOUT_QK=WMMA_LAYOUT_QK,

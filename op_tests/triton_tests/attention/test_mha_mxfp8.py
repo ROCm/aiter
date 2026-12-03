@@ -82,6 +82,8 @@ class Case:
             Case(1, 2, 2, 64, 64, 128),
             Case(1, 1, 1, 128, 128, 128),
             Case(1, 8, 8, 256, 256, 128),
+            # Both modes disable warp pipeline stages on this short D64 shape.
+            Case(32, 8, 8, 192, 192, 64),
             # Partial query tiles at the two/three KV-tile pipeline boundary.
             Case(1, 4, 2, 192, 192, 128),
             Case(1, 4, 2, 320, 320, 128),
