@@ -32,7 +32,13 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     TILE_M,
     TILE_N,
 )
-from aiter.ops.flydsl.kernels.blockscale_8wave.plan import FULL_TILE
+from aiter.ops.flydsl.kernels.blockscale_8wave.plan import (
+    FULL_TILE,
+    MAX_SPLITS,
+    TICKET_HALF,
+    TICKET_STRIDE,
+    split_ws_groups,
+)
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
@@ -107,9 +113,18 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
     [0, r1) (block ids [0, MX_F)), then 256x128 tiles over M tiles [r1, mt)
     (ids [MX_F, MX_F + MX_G)) on the half-N body: the partial last round of
     full tiles runs in narrow tiles.
+    plan.splits (SPLITS > 1, 256-row tiles): each C tile's K tile pairs are
+    dealt to SPLITS WGs. Each publishes its fp32 partial to the workspace and
+    counts in on the tile's ticket; the last arrival folds the partials in
+    split order (deterministic, no spin) and stores C. The launcher then also
+    takes the workspace (split_ws_bytes), the tickets (2 * TICKET_HALF int32,
+    zero before the first launch) and the ticket half to count on, which must
+    alternate between consecutive launches on one ticket buffer.
     """
     m_live, TM, TN = plan.live_rows, plan.tile_m, plan.tile_n
     MIXED = plan.mixed
+    SPLITS = plan.splits
+    SPLIT = SPLITS > 1
     BLOCK_M = TILE_M // 2
     BLOCK_N = TILE_N // 2
     if not (
@@ -119,6 +134,15 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         and (
             MIXED is None
             or (m_live == TM == TILE_M and TN == TILE_N and 0 < MIXED[0] < MIXED[1])
+        )
+        and (
+            SPLITS == 1
+            or (
+                1 < SPLITS <= MAX_SPLITS
+                and SPLITS <= K // TILE_K // 2
+                and TM == TILE_M
+                and MIXED is None
+            )
         )
     ):
         raise ValueError(f"FlyDSL blockscale tile kernel has no variant {plan}")
@@ -154,9 +178,16 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
     # FEWER_BAR (below), one live M slice gains from K = 512 (1024^3
     # 1.07-1.08x, 1024x1536x2048 1.08-1.10x); two live slices from K = 1024
     # (2048^3 1.01-1.03x, 256x16384x4096 1.03x) but lost 1-3% at K = 512.
+    # Split-K when every split's pairs divide evenly and it holds at least
+    # 4 tiles: a split of 4n + 2 tiles runs n + 1 trips, whose last two tiles
+    # read zero-size descriptors (the MFMAs add exact zeros).
     RING4 = (
         HALF_M
         and HALF_N_STATIC
+        and (
+            not SPLIT
+            or ((K // TILE_K // 2) % SPLITS == 0 and K // TILE_K // SPLITS >= 4)
+        )
         and (K // TILE_K) % 4 == 0
         and K >= (512 if SLICES_LIVE == 1 else 1024)
     )
@@ -170,8 +201,13 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
     # j = (wave_m * 16 + lane % 16) * 4 + s * 2 + m0 holding tile row
     # s * 64 + m0 * 32 + wave_m * 16 + lane % 16, so one ds_read_b128 per K
     # tile gives a lane both slices' scales instead of one ds_read2_b32 each.
-    SHORT_BODY2 = HALF_M and HALF_N_STATIC and SLICES_LIVE == 2 and K >= 512
+    SHORT_BODY2 = (
+        HALF_M and HALF_N_STATIC and SLICES_LIVE == 2 and K >= 512 and not SPLIT
+    )
     SHORT_SA = (RING4 or SHORT_BODY2) and SLICES_LIVE == 2 and M0_LIVE == 2
+    # DIRECT_C: the half-N split-K bodies with at most 32 live rows store C
+    # from registers (see the epilogue).
+    DIRECT_C = SPLIT and HALF_N_STATIC and m_live <= 32
     # FAST_GROUP (short tiles): the grouped pid math divides by the runtime
     # group height with one reciprocal multiply.
     FAST_GROUP = HALF_M and TM != TILE_M
@@ -330,15 +366,13 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         scale_a2: fx.Array[Float32, 512, 16]
         scale_a3: fx.Array[Float32, 512, 16]
 
-    @flyc.kernel(known_block_size=[512, 1, 1])
-    def gemm_kernel(
-        argA: fx.Pointer,
-        argB: fx.Pointer,
-        argC: fx.Pointer,
-        argScaleA: fx.Pointer,
-        argScaleB: fx.Pointer,
-        M: fx.Int32,
+    @flyc.jit
+    def gemm_body(
+        argA, argB, argC, argScaleA, argScaleB, M, argWs=None, argTk=None, argPar=None
     ):
+        """The kernel, traced inline from each kernel signature. Split-K:
+        argWs is the fp32 partial workspace, argTk the tickets and argPar the
+        ticket half this launch counts on."""
         rocdl.sched_barrier(0)
         tid = fx.thread_idx.x
         wave_id = tid // 64
@@ -391,7 +425,26 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         # block id is an N tile and the grid is known at compile time. Their pid
         # math (XCD remap by constants, no M, no groups) gives get_pids_950's
         # mapping in a handful of SALU on the path to the first DMA.
-        if const_expr(ONE_M_TILE):
+        k_first = 0
+        if const_expr(SPLIT):
+            # SPLITS consecutive remapped ids share one C tile (and one XCD
+            # when SPLITS divides the XCD run). Split s takes the K tile pairs
+            # [s * pairs // SPLITS, (s + 1) * pairs // SPLITS).
+            if const_expr(ONE_M_TILE):
+                grid_mn = ceildiv(N, TN)
+            else:
+                grid_mn = fx.Int32((fx.Uint32(M) + (TM - 1)) // TM * ceildiv(N, TN))
+            split_pid = xcd_remap(fx.block_idx.x, grid_mn * SPLITS, 8)
+            split_id = split_pid % SPLITS
+            tile_id = split_pid // SPLITS
+            if const_expr(ONE_M_TILE):
+                bid_x, bid_y = fx.Int32(0), fx.Int32(tile_id)
+            else:
+                bid_x, bid_y = get_pids_950(tile_id, M, grid_mn, 1, group_m)
+            split_pairs = K // TILE_K // 2
+            k_first = (split_id * split_pairs // SPLITS) * 2
+            k_last = ((split_id + 1) * split_pairs // SPLITS) * 2
+        elif const_expr(ONE_M_TILE):
             grid_mn = ceildiv(N, TN)
             bid_x, bid_y = fx.Int32(0), xcd_remap(fx.block_idx.x, grid_mn, 8)
         elif const_expr(MIXED is not None):
@@ -457,7 +510,13 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         # eight K offsets instead of one, while the WGs of an XCD still share
         # B in lockstep. 131072x128x1024: ps 1.037x, plain 1.005x.
         num_k_tiles = K // TILE_K
-        KROT_X = not HALF_M and N <= BLOCK_N and K >= 1024 and num_k_tiles % 8 == 0
+        KROT_X = (
+            not SPLIT
+            and not HALF_M
+            and N <= BLOCK_N
+            and K >= 1024
+            and num_k_tiles % 8 == 0
+        )
         # 128-row short tiles at K >= 4096 too: 256x16384x4096 ps 1.03x, plain
         # 1.02x. Not 64-row tiles at K = 2048 (1024x1536x2048 0.99x).
         KROT_X = KROT_X or (TM == BLOCK_M and K >= 4096 and num_k_tiles % 8 == 0)
@@ -466,8 +525,9 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         # time. Each WG walks the K tiles rotated by its N tile instead, so the
         # concurrent requests spread over the K columns. Plain B 1.10-1.12x at
         # 128x28672x4096; preshuffled B (16-row blocks, contiguous per WG)
-        # measured 0.84x with it.
-        KROT = ONE_M_TILE and not preshuffle_b
+        # measured 0.84x with it. Split-K bodies keep the plain walk: rotated,
+        # decode lost 1-2% (64x8192x8192, 1x7168x7168, 16x4096x4096).
+        KROT = ONE_M_TILE and not preshuffle_b and not SPLIT
         if const_expr(KROT):
             k_rot = fx.Int32(fx.Uint32(bid_y) % num_k_tiles)
         if const_expr(KROT_X):
@@ -500,9 +560,14 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                 # (k_end <= K <= a_rows * K; preshuffled 16 * K <= b_rows * K),
                 # and the select below zeroes the rest, so no clamp.
                 remaining = (remaining > 0).select(remaining, fx.Int32(0))
-            if const_expr(k_end is not None and (K <= 2048 or ONE_M_TILE or RING4)):
+            if const_expr(
+                k_end is not None and (K <= 2048 or ONE_M_TILE or RING4 or SPLIT)
+            ):
                 # The last trip's A/B prefetch past K reads nothing: a zero-size
-                # descriptor, same vmcnt. One M tile gains at every K
+                # descriptor, same vmcnt. Split-K: past the split's last tile,
+                # whose next tiles the split epilogue's vmcnt(0) would wait for
+                # (16x4096x4096 S=8: half again the split's own bytes). One M
+                # tile gains at every K
                 # (128x28672x4096 +1-2%), RING4 too (its last trip issues three
                 # tiles past K: 256x16384x4096 short tiles +1-1.5%); full tiles at
                 # K >= 4096 measured neutral to -1%.
@@ -688,7 +753,7 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         # prologue and epilogue) measured ~1% slower with it. The half-N body
         # keeps the ds_read2_b32 path: without TR / BR phases it has no
         # DMA-only interval for M slice 1's read.
-        FULL_SA = not HALF_M and K > 2 * TILE_K and not HALF_N_STATIC
+        FULL_SA = not HALF_M and K > 2 * TILE_K and not HALF_N_STATIC and not SPLIT
         if const_expr(FULL_SA):
             sa_j = tid % TILE_M
             scale_row = (
@@ -1024,14 +1089,19 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                 dma_dst_ptr(ldsB_r_wr[1], _b_wave_off_bytes),
             ]
 
+            k_end_bytes = (k_last * BLOCK_K if SPLIT else K) * _elem_bytes
+
             def a_dma_rsrc(ki):
                 return dma_resource(
-                    a_iter, a_num_bytes, fx.Int32(kmap(ki)) * BLOCK_K * _elem_bytes, K
+                    a_iter,
+                    a_num_bytes,
+                    fx.Int32(kmap(ki)) * BLOCK_K * _elem_bytes,
+                    k_end_bytes,
                 )
 
             def b_dma_rsrc(ki):
                 byte_offset = fx.Int32(kmap(ki)) * BLOCK_K * _elem_bytes
-                k_end = K * _elem_bytes
+                k_end = k_end_bytes
                 if const_expr(preshuffle_b):
                     # Each 16-row group stores its K tile as one 16x128-byte block.
                     byte_offset = byte_offset * 16
@@ -1138,15 +1208,16 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                     raw_g2s(b_rsrc, dma_bR_dst[lds_idx], 1, b_aux)
 
             rocdl.sched_barrier(0)
-            async_copy_scale_a(lds_idx=0, ki=fx.Int32(0))
+            # Split-K: this split's tiles from k_first (even) on.
+            async_copy_scale_a(lds_idx=0, ki=k_first if SPLIT else fx.Int32(0))
             rocdl.sched_barrier(0)
-            async_copy_Bl(lds_idx=0, ki=0)
+            async_copy_Bl(lds_idx=0, ki=k_first)
             rocdl.sched_barrier(0)
-            async_copy_At(lds_idx=0, ki=0)
+            async_copy_At(lds_idx=0, ki=k_first)
             rocdl.sched_barrier(0)
-            async_copy_Br(lds_idx=0, ki=0)
+            async_copy_Br(lds_idx=0, ki=k_first)
             rocdl.sched_barrier(0)
-            async_copy_Ab(lds_idx=0, ki=0)
+            async_copy_Ab(lds_idx=0, ki=k_first)
             rocdl.sched_barrier(0)
             # Live-rows bodies: tile 0's ScaleB s_buffer_load is issued with tile
             # 0's DMAs, so its cold latency hides under theirs instead of under
@@ -1154,7 +1225,9 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             # Full tiles measured neutral to 0.993x with it.
             sb0_early = None
             if const_expr(HALF_M):
-                sb0_early = load_scale_b(ki=fx.Int32(0), left_only=HALF_N)
+                sb0_early = load_scale_b(
+                    ki=k_first if SPLIT else fx.Int32(0), left_only=HALF_N
+                )
                 rocdl.sched_barrier(0)
             _at_src_cache[(0, 0)] = copy_a.partition_S(_a_m_slice_view(ldsA_t_rd[0], 0))
             if const_expr(not FULL_SA):
@@ -1203,23 +1276,25 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
 
             def issue_tile1():
                 rocdl.sched_barrier(0)
-                async_copy_scale_a(lds_idx=1, ki=fx.Int32(1))
+                async_copy_scale_a(lds_idx=1, ki=k_first + 1 if SPLIT else fx.Int32(1))
                 rocdl.sched_barrier(0)
-                async_copy_At(lds_idx=1, ki=1)
+                async_copy_At(lds_idx=1, ki=k_first + 1)
                 rocdl.sched_barrier(0)
-                async_copy_Bl(lds_idx=1, ki=1)
+                async_copy_Bl(lds_idx=1, ki=k_first + 1)
                 rocdl.sched_barrier(0)
-                async_copy_Br(lds_idx=1, ki=1)
+                async_copy_Br(lds_idx=1, ki=k_first + 1)
                 rocdl.sched_barrier(0)
 
             def issue_ring_tiles():
                 # Tiles 2 .. DIST-1 into ring slots nothing has read yet.
                 for slot in range_constexpr(2, DIST):
-                    async_copy_scale_a(lds_idx=slot, ki=fx.Int32(slot))
+                    async_copy_scale_a(
+                        lds_idx=slot, ki=k_first + slot if SPLIT else fx.Int32(slot)
+                    )
                     rocdl.sched_barrier(0)
-                    async_copy_At(lds_idx=slot, ki=slot)
+                    async_copy_At(lds_idx=slot, ki=k_first + slot)
                     rocdl.sched_barrier(0)
-                    async_copy_Bl(lds_idx=slot, ki=slot)
+                    async_copy_Bl(lds_idx=slot, ki=k_first + slot)
                     rocdl.sched_barrier(0)
 
             # RING4: tiles 1 .. DIST-1 (slots nothing reads yet) are issued under
@@ -1296,7 +1371,7 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                 return scale_a, scale_b
 
             pre_scale_a, pre_scale_b = prefetch_first_phase(
-                fx.Int32(0), scale_b=sb0_early
+                k_first if SPLIT else fx.Int32(0), scale_b=sb0_early
             )
             # LLVM counts no lgkmcnt for the inline-asm ScaleB loads; at K=256 it
             # hoists their first use above every lgkmcnt(0) it emits.
@@ -1322,7 +1397,7 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             # DMA of the loop lies past K. Zero-size loads still pay VMEM issue
             # and vmcnt slots, so none is issued, and BL s1's wait waits for
             # every load.
-            ONE_TRIP = num_tiles == SLOTS
+            ONE_TRIP = num_tiles == SLOTS and not SPLIT
             # FEWER_BAR (RING4): each wave waits for tile k+1 before TL s0's end
             # barrier (k+1 was issued DIST-1 tiles earlier; only k+2's DMAs may
             # stay in flight), so BL s1's dead barrier pair becomes one barrier:
@@ -1356,7 +1431,21 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             else:
                 LAST_C = frag_C_bl if HALF_N else frag_C_br
             LAST_M = SLICES_LIVE - 1
-            for kidx in range(0, loop_end, SLOTS):
+            loop_begin = 0
+            if const_expr(SPLIT):
+                loop_begin = k_first
+                # Opaque bound: a split of one trip would otherwise be
+                # flattened as K=256 is.
+                loop_end = fx.Int32(
+                    _llvm.inline_asm(
+                        T.i32,
+                        [k_last.ir_value()],
+                        "s_mov_b32 $0, $1",
+                        "=s,s",
+                        has_side_effects=False,
+                    )
+                )
+            for kidx in range(loop_begin, loop_end, SLOTS):
                 kiter = fx.Int32(kidx)
 
                 # one K128 tile k (repeat for every unroll_idx value).
@@ -1627,6 +1716,209 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             if wave_id < 4:
                 rocdl.s_barrier()
 
+            # C rows this WG stores (the split, narrow and 32 / 64-row short
+            # tiles skip 32-row blocks past it).
+            c_rows_live = a_rows
+            C_out = C
+            if const_expr(SPLIT):
+                # Publish this split's fp32 partial, count in on the tile's
+                # ticket, and let the last arrival fold all partials in split
+                # order (wait-free, deterministic); the others end there.
+                if const_expr(num_tiles > SLOTS):
+                    # The last trip's ScaleB prefetch (inline asm, which LLVM
+                    # does not count) is dead here; LLVM reused its SGPRs for
+                    # the partial-store descriptor while the load could still
+                    # land (N=8, K=2048). As inputs of this wait they stay
+                    # allocated until the load is known complete.
+                    _llvm.inline_asm(
+                        None,
+                        [Vec(pre_scale_b)[i].ir_value() for i in range(2)],
+                        "s_waitcnt lgkmcnt(0)",
+                        "s,s",
+                        has_side_effects=True,
+                    )
+                ws_quads = [0, 2] if HALF_N else [0, 1, 2, 3]
+                # A split's slot holds only its live (quadrant, repeat, n0)
+                # groups of 512 lanes x 16 bytes, so a tile's partials are one
+                # dense run (m_live 64 half-N: 32 KB a split, not 256 KB).
+                ws_groups = split_ws_groups(plan, N)
+                WS_SLOT = len(ws_groups) * 512 * 16
+                ws_base = fx.add_offset(
+                    fx.recast_iter(fx.Uint8, argWs),
+                    fx.Int64(tile_id) * (SPLITS * WS_SLOT),
+                )
+                # sc1 (agent scope): splits on different XCDs agree.
+                WS_AUX = 16
+                ws_aux = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), WS_AUX)
+                soff0 = fx.Int32(0).ir_value()
+                frags_all = [frag_C_tl, frag_C_tr, frag_C_bl, frag_C_br]
+                row_lane = wave_m * 16 + lane_id % 16
+                lane_off = tid * 16
+
+                def ws_offset(s, q, m, n0, skip_own=False):
+                    g = ws_groups.index((q * 4 + m) * 2 + n0)
+                    off = lane_off + (s * WS_SLOT + g * 512 * 16)
+                    row = (q // 2) * BLOCK_M + m * 32 + row_lane
+                    # Rows past M: an out-of-range offset drops the store and
+                    # zeroes the load.
+                    ok = row < a_rows
+                    if const_expr(skip_own):
+                        # The folder's own partial is still in its registers.
+                        ok = ok & (split_id != s)
+                    return ok.select(off, fx.Int32(0x40000000)).ir_value()
+
+                ws_st_rsrc = rocdl.get_buffer_rsrc(
+                    rocdl.make_buffer_ptr(ws_base, num_records_bytes=SPLITS * WS_SLOT)
+                )
+                # A wave holds 16-row slabs (row half qm, repeat m): slabs past
+                # M are skipped whole, slabs at or past m_live statically.
+                wave_m_s = fx.Int32(rocdl.readfirstlane(T.i32, wave_m.ir_value()))
+
+                def slab_live(qm, m):
+                    return qm * BLOCK_M + m * 32 < m_live
+
+                for qm in range_constexpr(2):
+                    for m in range_constexpr(4):
+                        if const_expr(not slab_live(qm, m)):
+                            continue
+                        if qm * BLOCK_M + m * 32 + wave_m_s * 16 < a_rows:
+                            for q in ws_quads:
+                                if const_expr(q // 2 == qm):
+                                    for n0 in range_constexpr(2):
+                                        rocdl.raw_ptr_buffer_store(
+                                            frags_all[q][None, n0, m].load().ir_value(),
+                                            ws_st_rsrc,
+                                            ws_offset(split_id, q, m, n0),
+                                            soff0,
+                                            aux=ws_aux,
+                                        )
+                rocdl.s_waitcnt(vmcnt=0)
+                # C's pointer is a kernarg load (not preloaded) that LLVM sank
+                # to its only use, the last split's C store: ~700 cycles after
+                # the fold. An asm use here keeps it in SGPRs from the
+                # publication on, its latency under the partial-store ack.
+                _c_addr = fx.ptrtoint(argC)
+                _llvm.inline_asm(
+                    None,
+                    [getattr(_c_addr, "ir_value", lambda: _c_addr)()],
+                    "; c ptr $0",
+                    "s",
+                    has_side_effects=True,
+                )
+                rocdl.s_barrier()
+                # One ticket word per 128-byte line: the S splits of a tile hit
+                # one word at about the same time, and adjacent tiles' words on
+                # one line serialized each other's atomics.
+                tk_ptr = fx.add_offset(
+                    argTk, argPar * TICKET_HALF + tile_id * TICKET_STRIDE
+                )
+                flag_ptr = fx.recast_iter(fx.Int32, scale_a_lds_ptrs[0])
+                if tid == 0:
+                    arrived0 = fx.atomic_add(
+                        tk_ptr, fx.Int32(1), syncscope=rocdl.SyncScope.Agent
+                    )
+                    fx.ptr_store(arrived0, flag_ptr)
+                    if arrived0 == SPLITS - 1:
+                        # Last arrival: reset the ticket for the next launch.
+                        fx.atomic_xchg(
+                            tk_ptr, fx.Int32(0), syncscope=rocdl.SyncScope.Agent
+                        )
+                fx.barrier()
+                arrived = fx.Int32(
+                    rocdl.readfirstlane(T.i32, fx.ptr_load(flag_ptr).ir_value())
+                )
+                is_last = arrived == SPLITS - 1
+                # This launch counts on ticket half argPar and zeroes the other,
+                # which the next launch on this buffer counts on (the host
+                # alternates argPar): a ticket an interrupted launch left
+                # non-zero is in the half the following launch zeroes. Tile 0's
+                # non-last splits zero it (one store a lane, idempotent) once
+                # their ticket is in, off every critical path.
+                if (tile_id == 0) & (arrived != SPLITS - 1):
+                    tk_clr_base = fx.add_offset(
+                        fx.recast_iter(fx.Uint8, argTk),
+                        fx.Int64((1 - argPar) * (TICKET_HALF * 4)),
+                    )
+                    tk_clr_rsrc = rocdl.get_buffer_rsrc(
+                        rocdl.make_buffer_ptr(
+                            tk_clr_base, num_records_bytes=TICKET_HALF * 4
+                        )
+                    )
+                    # Lane t < 256 zeroes tile t's word (lanes past the half
+                    # fall outside the descriptor).
+                    rocdl.raw_ptr_buffer_store(
+                        fx.Int32(0).ir_value(),
+                        tk_clr_rsrc,
+                        (tid * (TICKET_STRIDE * 4)).ir_value(),
+                        soff0,
+                        aux=ws_aux,
+                    )
+                # A non-last split has nothing left to do: end the wave here
+                # (WG-uniform branch) instead of walking the fold and C
+                # epilogue against zero-size descriptors.
+                if arrived != SPLITS - 1:
+                    _llvm.inline_asm(None, [], "s_endpgm", "", has_side_effects=True)
+                ws_ld_rsrc = rocdl.get_buffer_rsrc(
+                    rocdl.make_buffer_ptr(ws_base, num_records_bytes=SPLITS * WS_SLOT)
+                )
+                fold_rows = is_last.select(a_rows, fx.Int32(0))
+
+                def fold_slab(qm, m):
+                    if const_expr(not slab_live(qm, m)):
+                        return
+                    for q in ws_quads:
+                        if const_expr(q // 2 == qm):
+                            for n0 in range_constexpr(2):
+                                own = Vec(frags_all[q][None, n0, m].load())
+                                acc = None
+                                for s in range_constexpr(SPLITS):
+                                    part = Vec(
+                                        rocdl.raw_ptr_buffer_load(
+                                            T.vec(4, T.f32),
+                                            ws_ld_rsrc,
+                                            ws_offset(s, q, m, n0, True),
+                                            soff0,
+                                            aux=WS_AUX,
+                                        )
+                                    )
+                                    mine = split_id == s
+                                    part = Vec.from_elements(
+                                        [
+                                            mine.select(own[e], part[e])
+                                            for e in range_constexpr(4)
+                                        ],
+                                        fx.Float32,
+                                    )
+                                    acc = part if s == 0 else acc + part
+                                frags_all[q][None, n0, m].store(acc)
+
+                for qm in range_constexpr(2):
+                    live_m = [m for m in range(4) if slab_live(qm, m)]
+                    if const_expr(not live_m):
+                        continue
+                    half_rows = min(m_live - qm * BLOCK_M, BLOCK_M)
+                    # FOLD_BULK: when a row half's loads (own slot included)
+                    # fit in flight together, one branch covers all its slabs.
+                    FOLD_BULK = (len(ws_quads) // 2) * 2 * len(live_m) * SPLITS <= 16
+                    if const_expr(not FOLD_BULK):
+                        for m in range_constexpr(4):
+                            if qm * BLOCK_M + m * 32 + wave_m_s * 16 < fold_rows:
+                                fold_slab(qm, m)
+                    elif qm * BLOCK_M + half_rows <= fold_rows:
+                        for m in live_m:
+                            fold_slab(qm, m)
+                    else:
+                        for m in range_constexpr(4):
+                            if qm * BLOCK_M + m * 32 + wave_m_s * 16 < fold_rows:
+                                fold_slab(qm, m)
+                c_rows_live = is_last.select(a_rows, fx.Int32(0))
+                C_out = rocdl.make_buffer_tensor(
+                    C_2d,
+                    num_records_bytes=is_last.select(
+                        ((a_rows - 1) * N + b_rows) * 2, fx.Int32(0)
+                    ),
+                )
+
             # ---- epilogue store ----
             out_dtype = argC.dtype
             assert out_dtype in (fx.BFloat16, fx.Float16)
@@ -1660,7 +1952,7 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                 for ptr in c_rows_ptrs
             ]
             # This WG's C tile in 8-column pieces, also indexed [row, col // 8].
-            c_pieces = fx.flat_divide(C, (1, 8))
+            c_pieces = fx.flat_divide(C_out, (1, 8))
 
             def c_stage_view(c_tile, row_in_tile, col):
                 # C[row, col:col+8] staged in LDS; col is a multiple of 8.
@@ -1745,10 +2037,75 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                         staged.store(packed.bitcast(out_dtype))
                         fx.copy(c_stage_copy_atom, staged, c_dst)
 
+            # DIRECT_C (half-N split-K, m_live <= 32: at most 32 live rows of
+            # 128 columns): the last split stores its folded C straight from
+            # registers, 16 bytes a lane, instead of staging it through LDS
+            # behind two barriers. Same values and rounding as the staged
+            # path. 1x7168x7168 1.005-1.013x; at m_live 64 (64x8192x8192,
+            # 32-byte row runs on 64 rows) 0.992x.
+            if const_expr(DIRECT_C):
+                for qm in range_constexpr(2):
+                    for row_repeat in range_constexpr(TILE_M // 64):
+                        if const_expr(
+                            qm * (BLOCK_M // C_ROWS_PER_TILE) + row_repeat
+                            >= ceildiv(m_live, C_ROWS_PER_TILE)
+                        ):
+                            continue
+                        if qm * BLOCK_M + row_repeat * 32 + wave_m_s * 16 < c_rows_live:
+                            c_frag = (frag_C_tl, frag_C_bl)[qm]
+                            acc_a = Vec(c_frag[None, 0, row_repeat].load())
+                            acc_b = Vec(c_frag[None, 1, row_repeat].load())
+                            packed_a = acc_a.to(out_dtype).bitcast(fx.Int32)
+                            packed_b = acc_b.to(out_dtype).bitcast(fx.Int32)
+                            swap0 = rocdl.permlane16_swap(
+                                pair_type,
+                                packed_a[0].ir_value(),
+                                packed_b[0].ir_value(),
+                                False,
+                                False,
+                            )
+                            swap1 = rocdl.permlane16_swap(
+                                pair_type,
+                                packed_a[1].ir_value(),
+                                packed_b[1].ir_value(),
+                                False,
+                                False,
+                            )
+                            packed = Vec.from_elements(
+                                [
+                                    fx.Int32(_llvm.extractvalue(T.i32, swap0, [0])),
+                                    fx.Int32(_llvm.extractvalue(T.i32, swap1, [0])),
+                                    fx.Int32(_llvm.extractvalue(T.i32, swap0, [1])),
+                                    fx.Int32(_llvm.extractvalue(T.i32, swap1, [1])),
+                                ],
+                                fx.Int32,
+                            )
+                            c_row = (
+                                qm * BLOCK_M
+                                + row_repeat * 32
+                                + wave_m * 16
+                                + lane_id % 16
+                            )
+                            col = (
+                                lane_group % 2 * 64 + wave_n * 16 + lane_group // 2 * 8
+                            )
+                            c_dst = c_pieces[0, None, c_row, col // 8]
+                            staged = fx.make_fragment_like(c_dst)
+                            staged.store(packed.bitcast(out_dtype))
+                            pred = None
+                            if const_expr(N_tail):
+                                pred = fx.make_rmem_tensor(1, fx.Boolean)
+                                pred[0] = col < c_cols_live
+                            fx.copy(c_store_copy_atom, staged, c_dst, pred=pred)
+                return
+
             # Before C overwrites the A/B tiles, every wave must be done
             # reading them, and the prefetch DMAs past K into them must land.
-            rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
-            fx.barrier()
+            # Split-K: already so at the ticket's barriers (vmcnt(0) before the
+            # first, the loop's LDS reads consumed by its MFMAs).
+            if const_expr(not SPLIT):
+                rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+                fx.barrier()
             # Each wave store instruction writes two whole 512-byte rows:
             # lanes 0-31 one row, lanes 32-63 the next, each lane 8
             # contiguous 16-bit values. Wave w stores rows 4w..4w+3 of every
@@ -1786,12 +2143,13 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             # Blocks past m_live hold padding rows only: they are neither staged
             # nor stored (their stores would all fall outside C's descriptor).
             c_blocks = ceildiv(m_live, C_ROWS_PER_TILE)
-            # Narrow and the 32 / 64-row short tiles also skip, by a branch on
-            # the WG-uniform live row count, blocks past M. 128-row short tiles
+            # Split, narrow and the 32 / 64-row short tiles also skip, by a
+            # branch on the WG-uniform live row count, blocks past M (a non-last
+            # split: every block). 128-row short tiles
             # (every block below M except in the last M tile) stage and store
             # every block: without the branches the block reads are batched
             # ahead of the stores.
-            SKIP_ROWS = NARROW and TM != BLOCK_M
+            SKIP_ROWS = (SPLIT or NARROW) and TM != BLOCK_M
 
             def store_c_blocks(lo, hi):
                 if const_expr(TM == BLOCK_M):
@@ -1808,7 +2166,7 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                     return
                 for c_tile in range_constexpr(lo, min(hi, c_blocks)):
                     if const_expr(SKIP_ROWS):
-                        if c_tile * C_ROWS_PER_TILE < a_rows:
+                        if c_tile * C_ROWS_PER_TILE < c_rows_live:
                             store_c_rows(c_tile)
                     else:
                         store_c_rows(c_tile)
@@ -1817,15 +2175,15 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
             # group g is stored while group g + 1 is staged, so the store stream
             # starts after one group's staging instead of the whole tile's.
             # Full tiles: one block a group; groups of two or four blocks
-            # measured 0.5% and more behind at K=256. Narrow tiles keep one
-            # group: eight cost 2-6% (the hand-offs outweigh the overlap on
-            # 64 KB of C). 128-row short tiles: two groups of two blocks.
+            # measured 0.5% and more behind at K=256. Narrow and split tiles
+            # keep one group: eight cost 2-6% (the hand-offs outweigh the
+            # overlap on 64 KB of C). 128-row short tiles: two groups of two.
             # The hand-off waits on LDS only: fx.barrier would also wait for the
             # earlier groups' global stores (vmcnt(0)).
             blocks_per_half = TILE_M // 2 // C_ROWS_PER_TILE
             if const_expr(TM == BLOCK_M):
                 blocks_per_group = 2
-            elif const_expr(NARROW):
+            elif const_expr(NARROW or SPLIT):
                 blocks_per_group = 2 * blocks_per_half
             else:
                 blocks_per_group = 1
@@ -1854,7 +2212,7 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
                     # column predicate drops the right half's stale LDS bytes.
                     for quadrant_n in range_constexpr(1 if HALF_N else 2):
                         if const_expr(SKIP_ROWS):
-                            if quadrant_m * BLOCK_M < a_rows:
+                            if quadrant_m * BLOCK_M < c_rows_live:
                                 stage_c_quadrant(
                                     quadrants_m[quadrant_m][quadrant_n],
                                     quadrant_m,
@@ -1897,7 +2255,9 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         # the WG-uniform live column count; every other WG runs the full
         # body. TAIL_NQ: at most 64 live columns, so the 64-column repeat
         # n0 = 1 is padding too (no MFMA, retire or drain for it).
-        TAIL_HN = not HALF_N_STATIC and not HALF_M and 0 < N % TILE_N <= BLOCK_N
+        TAIL_HN = (
+            not HALF_N_STATIC and not HALF_M and not SPLIT and 0 < N % TILE_N <= BLOCK_N
+        )
         TAIL_NQ = TAIL_HN and N % TILE_N <= BLOCK_N // 2
         if const_expr(MIXED is not None):
             # Narrow tiles and the last N tile's full tiles (<= 128 live
@@ -1918,34 +2278,94 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
         # cycles at 0x2000 before the 1024^3 loop). A .p2align 12 behind an
         # s_endpgm no wave reaches raises .text to 4 KiB alignment, so the
         # kernel starts a page. LLVM's own s_endpgm follows, unreached.
-        rocdl.sched_barrier(0)
-        _llvm.inline_asm(None, [], "s_endpgm\n.p2align 12", "", has_side_effects=True)
+        # DIRECT_C bodies were timed without it and keep that code.
+        if const_expr(not DIRECT_C):
+            rocdl.sched_barrier(0)
+            _llvm.inline_asm(
+                None, [], "s_endpgm\n.p2align 12", "", has_side_effects=True
+            )
 
-    @flyc.jit
-    def launch_gemm(
-        A: fx.Pointer,
-        B: fx.Pointer,
-        C: fx.Pointer,
-        scaleA: fx.Pointer,
-        scaleB: fx.Pointer,
-        M: fx.Int32,
-        stream: fx.Stream = fx.Stream(None),
-    ):
-        value_attrs = {"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]}
-        if const_expr(MIXED is None):
-            grid_x = ceildiv(M, TM) * ceildiv(N, TN)
-        else:
-            grid_x = MX_F + MX_G
-        gemm_kernel(A, B, C, scaleA, scaleB, M, value_attrs=value_attrs).launch(
-            grid=(grid_x, 1, 1),
-            block=(512, 1, 1),
-            stream=stream,
-        )
+    value_attrs = {"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]}
+    preload_count = AITER_FLYDSL_KERNARG_PRELOAD_COUNT
+    if not SPLIT:
+
+        @flyc.kernel(known_block_size=[512, 1, 1])
+        def gemm_kernel(
+            argA: fx.Pointer,
+            argB: fx.Pointer,
+            argC: fx.Pointer,
+            argScaleA: fx.Pointer,
+            argScaleB: fx.Pointer,
+            M: fx.Int32,
+        ):
+            gemm_body(argA, argB, argC, argScaleA, argScaleB, M)
+
+        @flyc.jit
+        def launch_gemm(
+            A: fx.Pointer,
+            B: fx.Pointer,
+            C: fx.Pointer,
+            scaleA: fx.Pointer,
+            scaleB: fx.Pointer,
+            M: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),
+        ):
+            if const_expr(MIXED is None):
+                grid_x = ceildiv(M, TM) * ceildiv(N, TN)
+            else:
+                grid_x = MX_F + MX_G
+            gemm_kernel(A, B, C, scaleA, scaleB, M, value_attrs=value_attrs).launch(
+                grid=(grid_x, 1, 1),
+                block=(512, 1, 1),
+                stream=stream,
+            )
+
+    else:
+        # Split-K preloads A, B, ScaleA, ScaleB, Ws, Tk and M (13 SGPRs).
+        # C, needed only by the last split's store, stays a kernarg load;
+        # kernarg loads of Ws and Tk were each waited on right before the
+        # partial stores and the ticket.
+        preload_count = min(preload_count, 7)
+
+        @flyc.kernel(known_block_size=[512, 1, 1])
+        def gemm_kernel(
+            argA: fx.Pointer,
+            argB: fx.Pointer,
+            argScaleA: fx.Pointer,
+            argScaleB: fx.Pointer,
+            argWs: fx.Pointer,
+            argTk: fx.Pointer,
+            M: fx.Int32,
+            argC: fx.Pointer,
+            argPar: fx.Int32,
+        ):
+            gemm_body(argA, argB, argC, argScaleA, argScaleB, M, argWs, argTk, argPar)
+
+        @flyc.jit
+        def launch_gemm(
+            A: fx.Pointer,
+            B: fx.Pointer,
+            C: fx.Pointer,
+            scaleA: fx.Pointer,
+            scaleB: fx.Pointer,
+            M: fx.Int32,
+            Ws: fx.Pointer,
+            Tk: fx.Pointer,
+            Par: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),
+        ):
+            gemm_kernel(
+                A, B, scaleA, scaleB, Ws, Tk, M, C, Par, value_attrs=value_attrs
+            ).launch(
+                grid=(ceildiv(M, TM) * ceildiv(N, TN) * SPLITS, 1, 1),
+                block=(512, 1, 1),
+                stream=stream,
+            )
 
     # Pointer arguments and M preload into SGPRs at wave launch: no kernarg
     # s_load and lgkmcnt(0) round trip before the pid math and the first DMA.
     launch_gemm.compile_hints["llvm_options"] = {
         "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
-        "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+        "amdgpu-kernarg-preload-count": preload_count,
     }
     return launch_gemm

@@ -9,15 +9,20 @@ without the rotated K walk of K >= 1024), last N tiles of 64 and 128 columns
 on the half-N body, plain B's N % 16 == 8, M <= 128 with each of 32, 64 and
 128 live rows, narrow 256x128 tiles (all rows or 128 live rows) and short
 32, 64 and 128-row tiles of 128 columns, the latter with and without the
-four-slot LDS ring, and mixed grids (full tiles, then the last M tiles as
-256x128 tiles), each in at least one B layout and output dtype. Each case
+four-slot LDS ring, mixed grids (full tiles, then the last M tiles as
+256x128 tiles) and split-K (2 to 8 splits, even and uneven, over narrow,
+live-row and full tiles, with and without the ring and the direct C store),
+each in at least one B layout and output dtype. Each case
 pins its plan, so every body runs at the tails whatever the planner picks
 there. C sits at
 the front of a sentinel-filled buffer, so the test also catches unwritten elements and
 stores past the end of C. Launchers are reused across M, as the adapter's cache
-of one launcher per plan does in serving. A K=256 grid that fills the GPU is
-launched 400 times with idle gaps and every launch must match the first, which
-catches intermittent races. The planner test checks the plan of the MiMo shapes.
+of one launcher per plan does in serving. A K=256 grid that fills the GPU and
+two split-K grids are launched 400 times with idle gaps and every launch must
+match the first, which catches intermittent races and a nondeterministic fold.
+Split-K launches also run in CUDA graphs, interleaved with each other and with
+eager launches, and after stale tickets an interrupted launch would leave.
+The planner test checks the plan of the MiMo shapes.
 The resource test compiles every plan without a GPU and requires zero scratch
 at the 8-wave register budget.
 
@@ -43,8 +48,15 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     kernel_fits_shape,
     kernelInstance,
 )
-from aiter.ops.flydsl.kernels.blockscale_8wave.plan import FULL_TILE, Plan, plan_gemm
+from aiter.ops.flydsl.kernels.blockscale_8wave.plan import (
+    FULL_TILE,
+    TICKET_HALF,
+    TICKET_STRIDE,
+    Plan,
+    plan_gemm,
+)
 from aiter.ops.shuffle import shuffle_weight
+from aiter.utility.graph_alloc import ROUTES_INSIDE_CAPTURE
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -65,6 +77,10 @@ def live(rows, tile_n=256):
 
 def short(rows):
     return Plan(tile_m=rows, tile_n=128, live_rows=rows)
+
+
+def split(splits, rows=256, tile_n=128):
+    return Plan(tile_n=tile_n, live_rows=rows, splits=splits)
 
 
 # (M, N, K, preshuffle_b, out dtype, plan).
@@ -152,6 +168,22 @@ CASES = [
     (1000, 1344, 2048, True, BF16, Plan(mixed=(3, 4))),
     (300, 200, 512, False, BF16, Plan(mixed=(1, 2))),  # N % 16 == 8
     (4616, 3392, 6144, False, BF16, Plan(mixed=(18, 19))),  # the planner's choice
+    # Split-K over 256x128 tiles with 32 live rows: C stored from registers
+    (1, 7168, 7168, False, BF16, split(4, 32)),  # ring, 14-tile splits (4n + 2)
+    (1, 3392, 6144, True, BF16, split(8, 32)),  # 64-column N tail
+    (24, 3392, 6144, False, FP16, split(8, 32)),
+    (17, 576, 1024, False, BF16, split(4, 32)),  # two-slot body, one trip a split
+    (16, 4096, 4096, True, FP16, split(8, 32)),  # ring, one trip a split
+    # 64 and 128 live rows, staged C
+    (48, 576, 7168, False, BF16, split(8, 64)),  # uneven: 3 or 4 pairs a split
+    (64, 1344, 4096, True, FP16, split(4, 64)),
+    (100, 1344, 4096, False, BF16, split(2, 128)),  # ring, two live slices
+    (128, 3392, 6144, True, BF16, split(2, 128)),
+    # 256x256 tiles (N <= 128: half-N body), and all four quadrants
+    (32, 120, 8192, False, BF16, split(8, 32, 256)),  # N % 16 == 8
+    (64, 128, 8192, True, BF16, split(8, 256, 256)),
+    (200, 128, 4096, False, FP16, split(2, 256, 256)),
+    (256, 576, 2048, False, BF16, split(2, 256, 256)),
 ]
 
 # About one output rounding step: half a BF16 ulp, one FP16 ulp.
@@ -269,6 +301,118 @@ def test_flydsl_gemm_a8w8_blockscale_k256_repeated(preshuffle_b, m):
     assert int(differ) == 0, f"{int(differ)} of 400 launches differ from the first"
 
 
+@pytest.mark.parametrize(
+    "m,n,k,preshuffle_b", [(1, 7168, 7168, False), (128, 4096, 4096, True)]
+)
+def test_flydsl_gemm_a8w8_blockscale_splitk_repeated(m, n, k, preshuffle_b):
+    # The last arrival folds the partials in split order whichever split
+    # arrives last: every launch must match the first bit for bit.
+    assert plan_gemm(m, n, k, preshuffle_b).splits > 1
+    x, wq, xs, w_scale, ref = prepare(m, n, k, preshuffle_b)
+    name = kernelInstance(preshuffle_b).name
+    first = torch.full((m, n), float("nan"), dtype=BF16, device="cuda")
+    run_gemm_a8w8_blockscale(x, wq, xs, w_scale, first, name, preshuffle_b)
+    torch.testing.assert_close(
+        first.float(), ref, rtol=RTOL[BF16], atol=1e-3 * ref.abs().max().item()
+    )
+    out, differ = torch.empty_like(first), 0
+    for i in range(400):
+        if i % 50 == 0:
+            torch.cuda.synchronize()
+            time.sleep(0.5)
+        out.fill_(float("nan"))
+        run_gemm_a8w8_blockscale(x, wq, xs, w_scale, out, name, preshuffle_b)
+        differ += (out.view(torch.int16) != first.view(torch.int16)).any()
+    assert int(differ) == 0, f"{int(differ)} of 400 launches differ from the first"
+
+
+# Split-K shapes of the graph and ticket tests: 4 splits over 56 tiles, and
+# 2 splits over 32 tiles.
+SPLIT_SHAPES = ((1, 7168, 7168, False), (128, 4096, 4096, True))
+
+
+def _split_runs(stream):
+    """One (run into out, expected C) per SPLIT_SHAPES entry, expected from
+    an eager launch on stream."""
+    runs = []
+    for m, n, k, ps in SPLIT_SHAPES:
+        assert plan_gemm(m, n, k, ps).splits > 1
+        x, wq, xs, w_scale, _ = prepare(m, n, k, ps)
+        name = kernelInstance(ps).name
+
+        def run(out, x=x, wq=wq, xs=xs, w_scale=w_scale, name=name, ps=ps):
+            run_gemm_a8w8_blockscale(x, wq, xs, w_scale, out, name, ps)
+
+        expected = torch.empty(m, n, dtype=BF16, device="cuda")
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run(expected)
+        runs.append((run, expected))
+    stream.synchronize()
+    return runs
+
+
+@pytest.mark.parametrize("eager_first", [True, False])
+def test_flydsl_gemm_a8w8_blockscale_splitk_graphs(eager_first):
+    # Two graphs on one stream, each with split-K launches (two of one shape
+    # in the first), replayed interleaved with each other and with eager
+    # launches. eager_first: the stream's tickets exist before the captures,
+    # which share them; otherwise each capture builds and zeroes its own.
+    if not eager_first and not ROUTES_INSIDE_CAPTURE:
+        pytest.skip("tickets first built in a capture need torch >= 2.10")
+    stream = torch.cuda.Stream()
+    runs = _split_runs(torch.cuda.Stream() if not eager_first else stream)
+    (run_a, want_a), (run_b, want_b) = runs
+    outs = [torch.empty_like(want) for want in (want_a, want_a, want_b)]
+    graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+    with torch.cuda.graph(graphs[0], stream=stream):
+        run_a(outs[0])
+        run_a(outs[1])
+    with torch.cuda.graph(graphs[1], stream=stream):
+        run_b(outs[2])
+    eager = [torch.empty_like(want) for want in (want_a, want_b)]
+
+    def run_eager():
+        run_a(eager[0])
+        run_b(eager[1])
+
+    # (action, its outputs, their expected values)
+    steps = {
+        "g0": (graphs[0].replay, outs[:2], (want_a, want_a)),
+        "g1": (graphs[1].replay, outs[2:], (want_b,)),
+        "eager": (run_eager, eager, (want_a, want_b)),
+    }
+    with torch.cuda.stream(stream):
+        for name in ("g0", "g1", "g1", "g0", "eager", "g0", "eager", "g1"):
+            action, got, wants = steps[name]
+            for out in got:
+                out.fill_(float("nan"))
+            action()
+            stream.synchronize()
+            for out, want in zip(got, wants, strict=True):
+                assert torch.equal(out.view(torch.int16), want.view(torch.int16)), name
+
+
+def test_flydsl_gemm_a8w8_blockscale_splitk_stale_tickets():
+    # A launch interrupted mid-way leaves counts in the ticket half it counted
+    # on. The next launch counts on the other half and zeroes this one, so
+    # neither it nor the one after miscounts.
+    stream = torch.cuda.Stream()
+    runs = _split_runs(stream)
+    tickets = adapter._split_tickets(torch.device("cuda", 0), stream)
+    for run, want in runs:
+        stale = 1 - tickets.par
+        words = tickets.buf.view(2, TICKET_HALF)[stale, ::TICKET_STRIDE]
+        words.copy_(torch.arange(1, words.numel() + 1, device="cuda") % 3 + 1)
+        for _ in range(2):
+            out = torch.full_like(want, float("nan"))
+            with torch.cuda.stream(stream):
+                run(out)
+            stream.synchronize()
+            assert torch.equal(out.view(torch.int16), want.view(torch.int16))
+        assert not tickets.buf.any(), "tickets not zero after complete launches"
+
+
 @pytest.mark.parametrize("cu_num", [128, 192])
 def test_flydsl_gemm_a8w8_blockscale_rejects_unvalidated_cu_count(cu_num):
     ki = kernelInstance(False)
@@ -276,17 +420,19 @@ def test_flydsl_gemm_a8w8_blockscale_rejects_unvalidated_cu_count(cu_num):
     assert not kernel_fits_shape(ki, 256, 512, 256, "gfx950", cu_num)
 
 
-# (N, K) -> {M: (tile_m, tile_n, live_rows) or plan} at the MiMo shapes and
-# the planner's edges: live rows up to M = 128 (narrow from M = 65), short
-# tiles while their grid fits one round of the CUs, then narrow tiles while
-# 256x256 tiles fill at most half the CUs; past that, a mixed grid when the
-# last round of full tiles is partial and fits one round of 256x128 tiles.
+# (N, K) -> {M: (tile_m, tile_n, live_rows[, splits]) or plan} at the MiMo
+# shapes and the planner's edges: up to
+# M = 128 live rows, split-K (narrow tiles whenever they split at M <= 64),
+# short tiles while their grid fits one round of the CUs, then narrow tiles
+# while 256x256 tiles fill at most half the CUs; past that, a mixed grid when
+# the last round of full tiles is partial and fits one round of 256x128 tiles.
 _MS = (1, 16, 17, 32, 33, 64, 65, 128, 129, 256, 512, 1024, 2048, 4096, 20464)
 _PLAN_TABLE = {
     (3392, 6144): (
-        *[(256, 256, 32)] * 4,
-        *[(256, 256, 64)] * 2,
-        *[(256, 128, 128)] * 2,
+        *[(256, 128, 32, 8)] * 4,
+        (256, 128, 64, 8),
+        (256, 128, 64, 4),
+        *[(256, 128, 128, 2)] * 2,
         (32, 128, 32),
         (32, 128, 32),
         (64, 128, 64),
@@ -296,17 +442,17 @@ _PLAN_TABLE = {
         Plan(mixed=(73, 80)),
     ),
     (32768, 6144): (
-        *[(256, 256, 32)] * 4,
-        *[(256, 256, 64)] * 2,
+        *[(256, 256, 32, 2)] * 4,
+        *[(256, 256, 64, 2)] * 2,
         *[(256, 128, 128)] * 2,
         (256, 128, 256),
         (256, 128, 256),
         *[(256, 256, 256)] * 5,
     ),
     (6144, 16384): (
-        *[(256, 256, 32)] * 4,
-        *[(256, 256, 64)] * 2,
-        *[(256, 128, 128)] * 2,
+        *[(256, 128, 32, 4)] * 4,
+        *[(256, 128, 64, 4)] * 2,
+        *[(256, 128, 128, 2)] * 2,
         (32, 128, 32),
         (64, 128, 64),
         (128, 128, 128),
@@ -314,15 +460,28 @@ _PLAN_TABLE = {
         *[(256, 256, 256)] * 3,
     ),
 }
+
+
+def _table_plan(entry):
+    if isinstance(entry, Plan):
+        return entry
+    tm, tn, rows, *splits = entry
+    return Plan(tile_m=tm, tile_n=tn, live_rows=rows, splits=splits[0] if splits else 1)
+
+
 # (M, N, K, preshuffle_b) -> plan
 PLANS = [
-    ((m, n, k, ps), plan if isinstance(plan, Plan) else Plan(*plan))
-    for (n, k), plans in _PLAN_TABLE.items()
-    for m, plan in zip(_MS, plans, strict=True)
+    ((m, n, k, ps), _table_plan(entry))
+    for (n, k), entries in _PLAN_TABLE.items()
+    for m, entry in zip(_MS, entries, strict=True)
     for ps in (False, True)
 ] + [
     ((131072, 128, 1024, False), FULL),  # N <= 128 is never narrow
-    ((64, 128, 1024, True), live(64)),
+    ((64, 128, 1024, True), live(64)),  # one K pair a split at most: no split
+    ((64, 128, 8192, True), split(8, 64, 256)),  # N <= 128: full-width split
+    ((32, 128, 8192, False), split(8, 32, 256)),
+    ((200, 128, 4096, False), split(2, 256, 256)),
+    ((1, 7168, 7168, False), split(4, 32)),  # 28 pairs: 4 splits, not 7 or 8
     ((19104, 3392, 6144, True), Plan(mixed=(73, 75))),
     ((16384, 3392, 6144, False), FULL),  # the narrow part would exceed one round
     ((20464, 3392, 2048, False), FULL),  # K < 4096
@@ -338,9 +497,16 @@ def test_flydsl_gemm_a8w8_blockscale_plan(shape, plan):
 PLAN_MS = (*range(1, 1025), 2048, 4096, 8192, 16384, 19104, 20464, 32768)
 # (N, K) of the resource test: the full and half-N bodies of N=3392's tail with
 # both ScaleA layouts (K=256, K=512), N <= 128 with and without the rotated K
-# walk (K=256, K=1024), and every plan of the MiMo QKV shape (mixed grids
-# included).
-RESOURCE_NK = ((3392, 256), (3392, 512), (128, 256), (128, 1024), (3392, 6144))
+# walk (K=256, K=1024), every plan of the MiMo QKV shape (mixed grids and
+# split-K included), and the full-width split-K bodies (N=128, K=8192).
+RESOURCE_NK = (
+    (3392, 256),
+    (3392, 512),
+    (128, 256),
+    (128, 1024),
+    (3392, 6144),
+    (128, 8192),
+)
 
 
 def plan_ms(n, k, preshuffle_b):
@@ -375,6 +541,13 @@ _DUMP_SCRIPT = textwrap.dedent("""
                 )
                 launch = _compile_gemm(n, k, kernelInstance(ps).name, 0, dt, plan)
                 out_type = fx.BFloat16 if dt == torch.bfloat16 else fx.Float16
+                split_args = []
+                if plan.splits > 1:
+                    split_args = [
+                        flyc.from_c_void_p(fx.Float32, 0),
+                        flyc.from_c_void_p(fx.Int32, 0),
+                        0,
+                    ]
                 launch(
                     flyc.from_c_void_p(fx.Uint8, 0),
                     flyc.from_c_void_p(fx.Uint8, 0),
@@ -382,6 +555,7 @@ _DUMP_SCRIPT = textwrap.dedent("""
                     flyc.from_c_void_p(fx.Float32, 0),
                     flyc.from_c_void_p(fx.Float32, 0),
                     m,
+                    *split_args,
                     fx.Stream(None),
                 )
     """)

@@ -9,12 +9,19 @@ import torch
 from torch import Tensor
 
 from ...jit.utils.build_targets import torch_processor_count_to_cu
+from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     kernel_fits_shape,
     kernelInstance,
     kernels_by_name,
 )
-from .kernels.blockscale_8wave.plan import Plan, plan_gemm
+from .kernels.blockscale_8wave.plan import (
+    NUM_CUS,
+    TICKET_HALF,
+    Plan,
+    plan_gemm,
+    split_ws_bytes,
+)
 
 
 def is_supported(XQ: Tensor, WQ: Tensor, Out: Tensor, preshuffle_b: bool) -> bool:
@@ -76,6 +83,31 @@ def _prepare_scales(
         )
     sa = x_scale.view(-1)
     return sa, w_scale.contiguous().view(-1)
+
+
+class _Tickets:
+    """Split-K tickets of one stream and the half its next launch counts on.
+
+    Every launch leaves the half it counted on zero (the last arrival resets
+    each ticket) and zeroes the other, so a launch interrupted mid-way leaves
+    stale counts only in the half the next launch zeroes.
+    """
+
+    def __init__(self, device: torch.device):
+        self.buf = torch.zeros(2 * TICKET_HALF, dtype=torch.int32, device=device)
+        self.par = 0
+
+    def next_half(self) -> int:
+        par, self.par = self.par, self.par ^ 1
+        return par
+
+
+@capture_scoped_cache
+def _split_tickets(device: torch.device, stream: torch.cuda.Stream) -> _Tickets:
+    # Per stream: launches on one stream are ordered, so they share tickets.
+    # Never evicted: a captured graph may point at them.
+    with persistent_alloc(device):
+        return _Tickets(device)
 
 
 @functools.lru_cache(maxsize=1024)
@@ -140,16 +172,33 @@ def run_gemm_a8w8_blockscale(
         launch = _compile_gemm(N, K, kernel_name, XQ.device.index, Out.dtype, plan)
         out_contiguous = Out.contiguous()
         out_type = fx.BFloat16 if Out.dtype == torch.bfloat16 else fx.Float16
-        _run_compiled(
-            launch,
+        stream = torch.cuda.current_stream(XQ.device)
+        args = [
             ptr_arg(XQ.contiguous()),
             ptr_arg(WQ.contiguous()),
             ptr_arg(out_contiguous, out_type),
             ptr_arg(sa, fx.Float32),
             ptr_arg(sb, fx.Float32),
             M,
-            fx.Stream(torch.cuda.current_stream(XQ.device)),
-        )
+        ]
+        if plan.splits > 1:
+            tiles = -(-M // plan.tile_m) * -(-N // plan.tile_n)
+            if tiles > NUM_CUS:
+                raise ValueError(f"FlyDSL blockscale split-K over {tiles} tiles")
+            # Fully written before it is read: per launch from the caching
+            # allocator (a graph's private pool under capture).
+            ws = torch.empty(
+                split_ws_bytes(plan, M, N) // 4,
+                dtype=torch.float32,
+                device=XQ.device,
+            )
+            tickets = _split_tickets(XQ.device, stream)
+            args += [
+                ptr_arg(ws, fx.Float32),
+                ptr_arg(tickets.buf, fx.Int32),
+                tickets.next_half(),
+            ]
+        _run_compiled(launch, *args, fx.Stream(stream))
         if out_contiguous is not Out:
             Out.copy_(out_contiguous)
     return Out
