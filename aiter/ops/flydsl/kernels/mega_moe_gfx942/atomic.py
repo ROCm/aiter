@@ -10,13 +10,16 @@ import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
 from flydsl.expr.typing import T
 
+from ..communication_ops_utils import atomic_add_global_at as _atomic_add_at
+from ..communication_ops_utils import hw_xcc_id, load_i32_global_agent
+from ..communication_ops_utils import load_i32_global_system as _sys_load_at
+from ..communication_ops_utils import (  # noqa: F401  (re-exported to the kernels)
+    store_i32_global_system_monotonic as _sys_store_at,
+)
 from .hw import _sleep
-from .mem import _pointer
 
-
-def _ptr_i32(addr):
-    """i32 global pointer at the i64 device address ``addr``."""
-    return _pointer(addr, fx.Int32, 4)
+# spin_ge's polling load by scope
+_POLL = {"agent-one-as": load_i32_global_agent, "one-as": _sys_load_at}
 
 
 def _latomic_add(lds_i32, idx, val):
@@ -26,30 +29,6 @@ def _latomic_add(lds_i32, idx, val):
         fx.Int64(lds_i32 + idx * 4),
     )
     return fx.atomic_add(ptr, fx.Int32(val), syncscope="workgroup")
-
-
-def _atomic_add_at(addr, value, scope):
-    """Monotonic i32 fetch-add at an i64 address (scope "agent-one-as" or "one-as")."""
-    return fx.atomic_add(_ptr_i32(addr), fx.Int32(value), syncscope=scope)
-
-
-def _atomic_load_at(addr, scope):
-    """Monotonic i32 load at an i64 address, coherent at ``scope`` (polling)."""
-    return fx.generic_load(
-        _ptr_i32(addr), memory_order=fx.AtomicOrdering.Monotonic, syncscope=scope
-    )
-
-
-def _sys_store_at(addr, value):
-    """System-scope relaxed atomic i32 store (sc0 sc1: written through)."""
-    fx.generic_store(
-        _ptr_i32(addr), fx.Int32(value), memory_order=fx.AtomicOrdering.Monotonic
-    )
-
-
-def _sys_load_at(addr):
-    """System-scope relaxed atomic load (sc0 sc1) of an i32 at an i64 address."""
-    return fx.generic_load(_ptr_i32(addr), memory_order=fx.AtomicOrdering.Monotonic)
 
 
 def _inv_l1():
@@ -65,10 +44,10 @@ def spin_ge(addr, target, scope):
     """Poll the i32 at ``addr`` (monotonic at ``scope``) until it is >= ``target``, then
     invalidate the L1 only: local memory lines are kept coherent by probes, where a
     scoped acquire would also walk the L2 for non-local (MTYPE NC) lines."""
-    seen = _atomic_load_at(addr, scope)
+    seen = _POLL[scope](addr)
     while seen < target:
         _sleep(2)
-        seen = _atomic_load_at(addr, scope)
+        seen = _POLL[scope](addr)
     _inv_l1()
 
 
@@ -89,26 +68,12 @@ def lane0_add(lane, addr, value):
     return taken
 
 
-def _xcc_id():
-    """The XCD this wave runs on: 0..7 on MI300X, 0..3 on MI308X."""
-    # Raw asm: FlyDSL 0.5.3 has no stable hardware-register read (s_getreg).
-    return fx.Int32(
-        llvm.inline_asm(
-            T.i32,
-            [],
-            "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID)",
-            "=s",
-            has_side_effects=True,
-        )
-    ) & fx.Int32(7)
-
-
 def _home_queue(xcds):
     """The one of the 8 per-XCD task queues this workgroup serves first: its XCD's on 8
     XCDs; on 4 (MI308X, round-robin dispatch: workgroup b on XCD b % 4) every other
     dispatch round takes the XCD's second queue, so every queue has workgroups."""
     assert xcds in (4, 8), xcds
-    xcc = _xcc_id()
+    xcc = hw_xcc_id() & fx.Int32(7)
     if xcds == 8:
         return xcc
     rounds = fx.Int32(fx.block_idx.x) // fx.Int32(xcds)

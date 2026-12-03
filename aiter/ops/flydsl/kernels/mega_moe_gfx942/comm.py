@@ -15,13 +15,13 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..communication_ops_utils import _to_ptr_global, load_i64_global
 from .atomic import _atomic_add_at, _sys_load_at, _sys_store_at
 from .cvt import _quant_fp8
 from .hw import _sleep, _u, kernel_launcher
 from .mem import (
     _ld,
     _load_i32,
-    _pointer,
     _rsrc,
     _rsrc_of,
     _store,
@@ -138,15 +138,11 @@ def _addr(ptr, index, elem_bytes=4):
 
 def _gload(addr):
     """i32 at an i64 global address."""
-    return fx.generic_load(_pointer(addr, fx.Int32, 4))
+    return fx.generic_load(_to_ptr_global(addr))
 
 
 def _gstore(addr, value):
-    fx.generic_store(_pointer(addr, fx.Int32, 4), fx.Int32(value))
-
-
-def _load_i64(addr):
-    return fx.generic_load(_pointer(addr, fx.Int64, 8))
+    fx.generic_store(_to_ptr_global(addr), fx.Int32(value))
 
 
 def _lds_ptr(lds, index):
@@ -297,7 +293,7 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m):
         for j in range_constexpr(COUNT_PASSES):
             i = tid + j * PREP_THREADS
             if i < COUNTS:
-                peer_ws = _load_i64(_addr(pPeerWs, i // E_GLOBAL, 8))
+                peer_ws = load_i64_global(_addr(pPeerWs, i // E_GLOBAL, 8))
                 e = i % E_GLOBAL
                 _sys_store_at(
                     peer_ws + fx.Int64(me * E_GLOBAL + e) * 4,
@@ -308,7 +304,7 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m):
         gpu.barrier()
         if tid < NPES:
             # flag[me] = epoch on rank tid, then wait for its flag here
-            peer = _load_i64(_addr(pPeerWs, tid, 8))
+            peer = load_i64_global(_addr(pPeerWs, tid, 8))
             _sys_store_at(peer + fx.Int64(CFLAG + me) * 4, epoch)
             _flag_wait(_addr(pWs, CFLAG + tid), epoch)
         gpu.barrier()

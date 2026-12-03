@@ -29,14 +29,6 @@ from ..mxfp4_gemm_common import (  # noqa: F401  (re-exported to the kernels)
 from ..tensor_shim import _to_raw as _raw
 
 
-def _pointer(address, dtype, alignment=16):
-    """Global fx.Pointer to ``dtype`` (an fx class) over a raw i64 device address."""
-    return fx.inttoptr(
-        fx.PointerType.get(dtype.ir_type, fx.AddressSpace.Global, alignment),
-        fx.Int64(address),
-    )
-
-
 def _store(ptr, idx, value):
     """ptr[idx] = value (a call: inside a dynamic if, the AST rewriter would take a
     subscript store to a closure variable for an assignment of it)."""

@@ -19,11 +19,11 @@ from flydsl.expr.typing import Vector as Vec
 
 from .atomic import (
     _atomic_add_at,
-    _atomic_load_at,
     _home_queue,
     _sys_load_at,
     _sys_store_at,
     lane0_add,
+    load_i32_global_agent,
     spin_ge,
 )
 from .cvt import _quant_fp8
@@ -598,7 +598,7 @@ def ep_mega_small_kernel(
             if wave0 == 0:
                 take = q == 0  # the own slice: no probe
                 if q != 0:
-                    take = _u(_atomic_load_at(head, "agent-one-as")) < nall
+                    take = _u(load_i32_global_agent(head)) < nall
                 if take:
                     got = _u(lane0_add(lane0, head, 1))
             i = to_all(got, 0)

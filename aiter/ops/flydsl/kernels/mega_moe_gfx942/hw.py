@@ -14,6 +14,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
+from ..communication_ops_utils import wave_uniform_i32 as _u  # readfirstlane
 from .mem import _raw
 
 LDS_BYTES_MAX = 65536  # per WG; a kernel over it fails at launch without raising
@@ -21,13 +22,6 @@ LDS_BYTES_MAX = 65536  # per WG; a kernel over it fails at launch without raisin
 # cache policy bits of buffer / global loads and stores (the aux operand)
 CM_SC0, CM_NT, CM_SC1 = 1, 2, 16
 CM_SYS = CM_SC0 | CM_SC1  # system scope: loads bypass, stores write through the XCD L2s
-
-
-def _u(v):
-    """Wave-uniform copy (readfirstlane) of an i32."""
-    # readfirstlane is unstable (not in fx.rocdl.__all__, FlyDSL 0.5.3) and has no stable
-    # counterpart: fx.gpu offers lane_id and the shuffles, whose results are VGPRs.
-    return fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(v))))
 
 
 def _readlane(v, lane):

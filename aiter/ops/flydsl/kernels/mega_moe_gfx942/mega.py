@@ -18,10 +18,10 @@ from flydsl.expr.typing import Vector as Vec
 
 from .atomic import (
     _atomic_add_at,
-    _atomic_load_at,
     _home_queue,
     _latomic_add,
     lane0_add,
+    load_i32_global_agent,
 )
 from .comm import QUEUES, layout, row_bits
 from .hw import _opaque_tx, _readlane, kernel_launcher, reload_kernargs
@@ -158,7 +158,7 @@ def mega_kernel(
                     open_mask = fx.Int32(0)
                     prod_mask = fx.Int32(0)
                     for q in range_constexpr(queues):
-                        seen = _uniform(_atomic_load_at(sched + q * 4, "agent-one-as"))
+                        seen = _uniform(load_i32_global_agent(sched + q * 4))
                         bit = fx.Int32(1 << q)
                         open_mask = open_mask | (
                             seen < queue_tasks(fx.Int32(q))
