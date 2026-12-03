@@ -624,16 +624,30 @@ __device__ __forceinline__ void gemm_a16w16_4wave_body(const opus_gemm_a16w16_4w
                 const int linear = output_thread_id * VEC_OUT + decltype(i)::value * T::BLOCK_SIZE * VEC_OUT;
                 const int r = linear / T::HALF_B_N + half_tile_m * T::HALF_B_M;
                 const int cl = linear % T::HALF_B_N, c = cl + half_tile_n * T::HALF_B_N;
-                const auto value = load<VEC_OUT>(s_c, r * c_lds_stride + (FULL ? c : cl));
-                store<VEC_OUT>(g_c, value, c < c_n_rem ? r * stride_out + c : OOB, 0, opus::number<2>{});
+                if constexpr (T::C_ACC) {   // C += : the previous value (OOB: 0), read and written by this thread only
+                    const int c_ofs = c < c_n_rem ? r * stride_out + c : OOB;
+                    auto value = load<VEC_OUT>(s_c, r * c_lds_stride + (FULL ? c : cl));
+                    const auto prev = load<VEC_OUT>(g_c, c_ofs);
+                    opus::static_for<VEC_OUT>([&](auto e) { value[e.value] += prev[e.value]; });
+                    store<VEC_OUT>(g_c, value, c_ofs, 0, opus::number<2>{});
+                } else {
+                    const auto value = load<VEC_OUT>(s_c, r * c_lds_stride + (FULL ? c : cl));
+                    store<VEC_OUT>(g_c, value, c < c_n_rem ? r * stride_out + c : OOB, 0, opus::number<2>{});
+                }
             });
         } else {
 #pragma clang loop unroll(disable)
             for (int linear = output_thread_id; linear < T::HALF_B_M * T::HALF_B_N; linear += T::BLOCK_SIZE) {
                 const int r = linear / T::HALF_B_N + half_tile_m * T::HALF_B_M;
                 const int cl = linear % T::HALF_B_N, c = cl + half_tile_n * T::HALF_B_N;
-                g_c.template store<1>(load<1>(s_c, r * c_lds_stride + (FULL ? c : cl)),
-                                      c < c_n_rem ? r * stride_out + c : OOB, 0, opus::number<2>{});
+                if constexpr (T::C_ACC) {
+                    const int c_ofs = c < c_n_rem ? r * stride_out + c : OOB;
+                    g_c.template store<1>(load<1>(s_c, r * c_lds_stride + (FULL ? c : cl)) + load<1>(g_c, c_ofs),
+                                          c_ofs, 0, opus::number<2>{});
+                } else {
+                    g_c.template store<1>(load<1>(s_c, r * c_lds_stride + (FULL ? c : cl)),
+                                          c < c_n_rem ? r * stride_out + c : OOB, 0, opus::number<2>{});
+                }
             }
         }
     };

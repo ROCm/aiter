@@ -7,7 +7,7 @@
     "Per-entry fields:",
     "  kid   explicit local a16w16/gfx950 kid (registered for every gfx950 CU namespace);",
     "        kept >= 1000, clear of the JIT-built gfx950 kids.",
-    "  tag   a16w16_4wave    : direct launcher (bf16 Y, no bias, split_k 0/1).",
+    "  tag   a16w16_4wave    : direct launcher (bf16 Y, or fp32 Y += for the TN layout; no bias, split_k 0/1).",
     "        a16w16_4wave_ws : workspace launcher, always fp32 split-K partials + splitk_reduce_kernel",
     "                          (bias folded by the reduce), split_k >= 1.",
     "  tile  [B_M, B_N], each in {64, 128, 256}; B_K = 64, 256 threads. Every tile pins its operands",
@@ -15,7 +15,9 @@
     "",
     "One kid carries every layout as a separate image; the launcher picks one from the tensor",
     "strides at runtime: <kid symbol>_<nt|nn|tt|tn>.co",
-    "(nt = A [M,K], B [N,K]; nn = B stored [K,N]; tt = A stored [K,M]; tn = both)."
+    "(nt = A [M,K], B [N,K]; nn = B stored [K,N]; tt = A stored [K,M]; tn = both).",
+    "Direct kids carry a fifth image, <kid symbol>_tn_f32_acc.co: the TN layout adding its fp32 sums",
+    "into fp32 C (C +=, no rounding to bf16: a weight gradient into an fp32 main_grad)."
   ],
   "gfx950": [
     {

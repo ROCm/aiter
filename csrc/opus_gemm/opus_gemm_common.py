@@ -2878,13 +2878,19 @@ assert not (GFX1250_4WAVE_CO_KIDS & _GFX1250_PRE_CO_KIDS), (
 
 # ---- gfx950 a16w16 4-wave family (pre-built .co device images) ----------
 # gen_co/co_kernels_gfx950_a16w16.json lists the kids (kid, tag, tile). Each kid has
-# one image per layout, gen_co/<A16W16_CO_DIR>/<name>_<nt|nn|tt|tn>.co (built offline by
+# one image per layout, gen_co/<A16W16_CO_DIR>/<name>_<nt|nn|tt|tn>.co, and direct kids one
+# more for the TN layout adding into fp32 C, <name>_tn_f32_acc.co (built offline by
 # gen_co/build_co.py --arch gfx950 --family a16w16); its launcher picks one from the tensor strides.
 A16W16_CO_JSON = os.path.join(
     os.path.dirname(__file__), "gen_co", "co_kernels_gfx950_a16w16.json"
 )
 A16W16_CO_DIR = "gfx950/a16w16"
 A16W16_4WAVE_LAYOUTS = ("nt", "nn", "tt", "tn")  # image index = A_T * 2 + B_T
+# Layouts a direct kid is also built for with fp32 C, accumulated: C += the fp32 sums, without
+# the rounding to bf16 (TN: a weight gradient added into an fp32 main_grad; into a zeroed C,
+# the plain fp32 output). Image <layout>_f32_acc; their indices follow the layouts.
+A16W16_4WAVE_FP32_LAYOUTS = ("tn",)
+A16W16_4WAVE_FP32_SUFFIX = "_f32_acc"
 
 
 def _a16w16_4wave_gfx950(tag, bm, bn):
@@ -2907,8 +2913,9 @@ def _a16w16_4wave_gfx950(tag, bm, bn):
         0,
         tag,
         # The workspace launcher is the <fp32_t> host specialization of the
-        # workspace ABI; both launchers write bf16 Y only.
-        ["fp32_t"] if workspace else ["bf16_t"],
+        # workspace ABI and writes bf16 Y only; the direct launcher writes bf16 Y
+        # or (TN, the tn_f32_acc image) adds into fp32 Y.
+        ["fp32_t"] if workspace else ["bf16_t", "fp32_t"],
         WG_PER_CU=1 if bm * bn > 128 * 128 else 2,
         arch_prefix="gfx950",
         # "splitk_" keeps the reduce-TU arch detection in gen_instances.py
@@ -2919,8 +2926,14 @@ def _a16w16_4wave_gfx950(tag, bm, bn):
 
 
 def a16w16_4wave_co_images(instance):
-    """[(layout, symbol)] of the images of one kid."""
-    return [(layout, f"{instance.name}_{layout}") for layout in A16W16_4WAVE_LAYOUTS]
+    """[(image, symbol)] of the images of one kid: the four layouts (bf16 C), then (direct kids)
+    the fp32-C build of each of A16W16_4WAVE_FP32_LAYOUTS."""
+    images = A16W16_4WAVE_LAYOUTS
+    if instance.kernel_tag == "a16w16_4wave":
+        images += tuple(
+            layout + A16W16_4WAVE_FP32_SUFFIX for layout in A16W16_4WAVE_FP32_LAYOUTS
+        )
+    return [(image, f"{instance.name}_{image}") for image in images]
 
 
 def _a16w16_4wave_images_present(instance) -> bool:
@@ -4523,8 +4536,9 @@ def get_kernel_instance(
         # specialization in ``output_dtypes`` is not the Y dtype contract.
         if family == "a16w16" and instance.splitk_workspace_dtype is not None:
             # The current gfx942 BF16-workspace reducer is exact-N and writes
-            # BF16 only; the gfx950 4wave launchers write BF16 only.  Other
-            # A16 workspace reducers support BF16/FP32 Y.
+            # BF16 only; the gfx950 4wave workspace launchers write BF16 only
+            # (fp32 Y +=: their direct kids, TN).  Other A16 workspace reducers
+            # support BF16/FP32 Y.
             allowed = (
                 {"bf16_t"}
                 if (arch == "gfx942" and instance.splitk_workspace_dtype == "bf16_t")

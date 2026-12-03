@@ -109,6 +109,7 @@ gen_co/
 │   │   └── asm/           # debug listings, .gitignored
 │   └── a16w16/
 │       ├── <kid_name>_<nt|nn|tt|tn>.co
+│       ├── <kid_name>_tn_f32_acc.co   # direct kids: TN, fp32 C +=
 │       ├── build_info.json
 │       └── asm/           # debug listings, .gitignored
 └── gfx1250/

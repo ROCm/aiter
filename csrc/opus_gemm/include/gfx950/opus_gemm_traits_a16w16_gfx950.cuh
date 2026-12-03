@@ -777,7 +777,9 @@ struct opus_gemm_mono_tile_kargs_gfx950 {
 // A / B operands and C are pinned to fixed AGPR / VGPR ranges ([[clang::amdgpu_pin_agpr]]),
 // which needs the AGPR-pinning toolchain; the device code is built offline (gen_co).
 //
-// Output C is bf16. SPLITK: the kernel writes fp32 partial sums into the workspace and
+// Output C is bf16, or (C_ACC) fp32 and accumulated: C += the fp32 sums, without the rounding to bf16
+// (a weight gradient added into an fp32 main_grad; every element is read and written once; into a
+// zeroed C it is the plain fp32 output). SPLITK: the kernel writes fp32 partial sums into the workspace and
 // splitk_reduce_kernel (splitk_reduce_gfx950.cuh) sums them into C and adds the optional bias
 // (a bias is only supported through split-K kids, as for the other gfx950 a16w16 families).
 // Requirements: K % 64 == 0, K / 64 >= 2 per split; leading dimensions (stride_a / stride_b)
@@ -785,15 +787,18 @@ struct opus_gemm_mono_tile_kargs_gfx950 {
 // are masked). Strides are in elements.
 template<int B_M_, int B_N_,
          bool A_T_, bool B_T_,
-         bool SPLITK_ = false>
+         bool SPLITK_ = false,
+         bool C_ACC_ = false>
 struct opus_gemm_a16w16_4wave_traits_gfx950 {
+    static_assert(!(SPLITK_ && C_ACC_), "the split-K reduce writes C (bf16)");
     using D_A = opus::bf16_t;
     using D_B = opus::bf16_t;
-    using D_C = opus::bf16_t;
+    using D_C = std::conditional_t<C_ACC_, opus::fp32_t, opus::bf16_t>;
     using D_ACC = opus::fp32_t;
     static constexpr bool A_T = A_T_;
     static constexpr bool B_T = B_T_;
     static constexpr bool SPLITK = SPLITK_;
+    static constexpr bool C_ACC = C_ACC_;
     // launch_bounds hint: 1 lets the pinned operands / C use the whole AGPR file; the occupancy then
     // follows the real register / LDS use (small tiles still get 2-3 workgroups per CU).
     static constexpr int WG_PER_CU = 1;

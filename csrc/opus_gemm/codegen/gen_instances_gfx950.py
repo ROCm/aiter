@@ -3490,7 +3490,7 @@ _A16W16_4WAVE_LAUNCHER = r"""// SPDX-License-Identifier: MIT
 //
 // Auto-generated. Do not edit. See codegen/gen_instances_gfx950.py:gen_a16w16_4wave_instance.
 // Pre-built gfx950 4-wave kid: host launcher only; the device images are
-// @NAME@_<nt|nn|tt|tn>.co (gen_co/build_co.py --arch gfx950 --family a16w16).
+// @NAME@_<image>.co (gen_co/build_co.py --arch gfx950 --family a16w16).
 #pragma once
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
 #include "aiter_tensor.h"
@@ -3514,8 +3514,8 @@ void
     std::optional<aiter_tensor_t> bias,
     int splitK)
 {
-    static_assert(std::is_same<D_C, @HOST_DTYPE@>::value,
-        "@NAME@: wrong launch specialization (Y is bf16)");
+    static_assert(@HOST_DTYPE_OK@,
+        "@NAME@: wrong launch specialization");
     constexpr int B_M = @B_M@;
     constexpr int B_N = @B_N@;
     constexpr int B_K = 64;
@@ -3529,8 +3529,8 @@ void
         "@NAME@: shapes must be XQ [batch,M,K], WQ [batch,N,K], Y [batch,M,N]");
     AITER_CHECK(XQ.dtype() == AITER_DTYPE_bf16 && WQ.dtype() == AITER_DTYPE_bf16,
         "@NAME@: XQ/WQ must be bf16");
-    AITER_CHECK(Y.dtype() == AITER_DTYPE_bf16,
-        "@NAME@: Y must be bf16, got ", AiterDtype_to_str(Y.dtype()));
+    AITER_CHECK(Y.dtype() == @Y_DTYPE@,
+        "@NAME@: Y must be ", AiterDtype_to_str(@Y_DTYPE@), ", got ", AiterDtype_to_str(Y.dtype()));
     AITER_CHECK(batch >= 1 && M >= 1 && N >= 1, "M, N and batch must be >= 1");
     AITER_CHECK(K % B_K == 0 && K >= 2 * B_K,
         "@NAME@: K=", K, " must be a multiple of 64 and >= 128");
@@ -3570,7 +3570,7 @@ void
         "@NAME@: Y must be contiguous [batch,M,N]");
     // One batch of Y is a single descriptor whose masked columns are stored at byte offset 2^31,
     // so it has to stay below 2^31 bytes; batch offsets are 32-bit element counts.
-    AITER_CHECK(M * N * 2 <= INT_MAX && batch * M * N <= INT_MAX,
+    AITER_CHECK(M * N * @Y_BYTES@ <= INT_MAX && batch * M * N <= INT_MAX,
         "@NAME@: Y exceeds the kernel's 32-bit byte offsets");
 @BIAS_HOST_VALIDATE@
     const int64_t tiles_m = (M + B_M - 1) / B_M;
@@ -3590,7 +3590,7 @@ void
     kargs.stride_a_batch = static_cast<int>(stride_a_batch);
     kargs.stride_b_batch = static_cast<int>(stride_b_batch);
     kargs.stride_c_batch = static_cast<int>(M * N);
-    // Image <symbol>_<layout>; layout index = A_T * 2 + B_T.
+    // Image <symbol>_<layout>; layout index = A_T * 2 + B_T (direct kids: then tn_f32_acc, TN adding into fp32 C).
     static const char* const kImages[@NUM_IMAGES@] = {@IMAGES@};
     const int layout = (a_t ? 2 : 0) + (b_t ? 1 : 0);
     auto stream = aiter::getCurrentHIPStream();
@@ -3607,8 +3607,14 @@ _A16W16_4WAVE_DIRECT_LAUNCH = """
     AITER_CHECK(reinterpret_cast<uintptr_t>(Y.data_ptr()) % 16 == 0,
         "@NAME@: the direct 4wave kernel needs a 16-byte aligned Y");
     kargs.split_k = 1;
+    // fp32 Y: Y += the fp32 sums (no rounding to bf16), every element read and written once. One
+    // image, the TN layout of a weight gradient added into an fp32 main_grad.
+    constexpr bool Y_FP32 = std::is_same<D_C, fp32_t>::value;
+    AITER_CHECK(!Y_FP32 || (a_t && b_t),
+        "@NAME@: fp32 Y (accumulated) is built for the TN layout only (XQ stored [K,M], WQ stored [K,N])");
+    const int image = Y_FP32 ? @FP32_IMAGE@ : layout;
     AiterAsmKernelFast& kernel = opus_gfx950_co::co_kernel(
-        kImages[layout], std::string(kImages[layout]) + ".co", "@CO_DIR@");
+        kImages[image], std::string(kImages[image]) + ".co", "@CO_DIR@");
     opus_co_launch_gfx950<@KARGS_BYTES@>(kernel, dim3(static_cast<unsigned>(tiles_m * tiles_n), 1,
                                                   static_cast<unsigned>(batch)),
                                              dim3(BLOCK_SIZE), kargs, stream);"""
@@ -3669,7 +3675,8 @@ def gen_a16w16_4wave_instance(
 ):
     """Emit the host launcher of one pre-built gfx950 4-wave kid.
 
-    a16w16_4wave uses the five-argument direct ABI (no bias: use the _ws kids),
+    a16w16_4wave uses the five-argument direct ABI (no bias: use the _ws kids;
+    bf16 Y, or fp32 Y += for the TN layout: the tn_f32_acc image),
     a16w16_4wave_ws the workspace ABI (fp32 split-K partials, then the shared
     gfx950 splitk_reduce_kernel adds the bias and writes bf16 Y). No device
     instantiation is emitted: each image is loaded at first use.
@@ -3682,8 +3689,11 @@ def gen_a16w16_4wave_instance(
 
     workspace = k.kernel_tag == "a16w16_4wave_ws"
     images = a16w16_4wave_co_images(k)
-    # The launcher indexes kImages by layout (A_T * 2 + B_T).
-    assert [layout for layout, _ in images] == ["nt", "nn", "tt", "tn"], images
+    # The launcher indexes kImages by layout (A_T * 2 + B_T); the fp32 image of a
+    # direct kid follows them.
+    names = [image for image, _ in images]
+    assert names[:4] == ["nt", "nn", "tt", "tn"], images
+    assert names[4:] == ([] if workspace else ["tn_f32_acc"]), images
     if workspace and k.splitk_workspace_dtype != "fp32_t":
         raise ValueError(f"{k.name}: the 4wave workspace kid needs fp32_t storage")
 
@@ -3693,7 +3703,26 @@ def gen_a16w16_4wave_instance(
             _A16W16_4WAVE_WS_LAUNCH if workspace else _A16W16_4WAVE_DIRECT_LAUNCH,
         )
         .replace("@WS_PARAM@", "\n    aiter_tensor_t &workspace," if workspace else "")
-        .replace("@HOST_DTYPE@", "fp32_t" if workspace else "bf16_t")
+        .replace(
+            "@HOST_DTYPE_OK@",
+            (
+                "std::is_same<D_C, fp32_t>::value"
+                if workspace
+                else "(std::is_same<D_C, bf16_t>::value || std::is_same<D_C, fp32_t>::value)"
+            ),
+        )
+        # The workspace launcher is the <fp32_t> specialization and its reduce
+        # writes bf16 Y; the direct launcher's D_C is Y's dtype.
+        .replace(
+            "@Y_DTYPE@",
+            (
+                "AITER_DTYPE_bf16"
+                if workspace
+                else "(std::is_same<D_C, fp32_t>::value ? AITER_DTYPE_fp32 : AITER_DTYPE_bf16)"
+            ),
+        )
+        .replace("@Y_BYTES@", "2" if workspace else "static_cast<int64_t>(sizeof(D_C))")
+        .replace("@FP32_IMAGE@", str(len(images) - 1))
         .replace("@CO_DIR@", A16W16_CO_DIR)
         .replace("@KARGS_BYTES@", str(A16W16_KARGS_BYTES))
         .replace(

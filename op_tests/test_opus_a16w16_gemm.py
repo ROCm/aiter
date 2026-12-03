@@ -393,8 +393,10 @@ def test_gfx950_layout_api_rejects():
         gemm_a16w16_layout_opus(XQ[:, ::2], WQ[:, ::2])
     with pytest.raises(ValueError, match="4-wave kids"):
         gemm_a16w16_layout_opus(XQ, WQ, kernelId=6)
-    with pytest.raises(ValueError, match="BF16 only"):
+    with pytest.raises(ValueError, match="FP32 for TN operands"):
         gemm_a16w16_layout_opus(XQ, WQ, dtype=torch.float32)
+    with pytest.raises(ValueError, match="BF16 or \\(TN\\) FP32"):
+        gemm_a16w16_layout_opus(XQ, WQ, dtype=torch.float16)
     _, _, XQ, WQ = _gfx950_layout_inputs("NN", 64, 128, 96)
     with pytest.raises(ValueError, match="no NN BF16 4-wave kernel"):
         gemm_a16w16_layout_opus(XQ, WQ)
@@ -417,6 +419,36 @@ def test_gfx950_layout_every_kid_partial_tiles(kid, layout):
     actual = gemm_a16w16_layout_opus(XQ, WQ, kernelId=kid)
     torch.cuda.synchronize()
     _assert_matches_golden(actual, A, B)
+
+
+# FP32 Y of TN (the tn_f32_acc image of every direct kid): Y += the fp32 sums. Partial
+# tiles in M and N, N not a multiple of 16; ``accumulate`` adds into previous values, the
+# plain output goes into a NaN-filled buffer (zeroed by the wrapper, then every element
+# written).
+@pytest.mark.parametrize("accumulate", (False, True))
+@pytest.mark.parametrize("kid", range(1000, 1008))
+def test_gfx950_layout_tn_fp32_every_direct_kid(kid, accumulate):
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    M, N, K = 328, 344, 2112
+    torch.manual_seed(0x4AA0 + kid)
+    A, B, XQ, WQ = _gfx950_layout_inputs("TN", M, N, K)
+    golden = A.float() @ B.float().t()
+    if accumulate:
+        prev = torch.randn((M, N), device="cuda") * K**0.5
+        out = prev.clone()
+        golden = golden + prev
+    else:
+        out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.float32)
+    actual = gemm_a16w16_layout_opus(
+        XQ, WQ, dtype=torch.float32, out=out, kernelId=kid, accumulate=accumulate
+    )
+    torch.cuda.synchronize()
+    assert actual is out
+    # the fp32 sum of exact bf16 products against fp32 torch: summation order only
+    torch.testing.assert_close(actual, golden, rtol=1e-4, atol=4e-4 * K**0.5)
+    if not accumulate:  # and it is not the bf16 result cast up
+        assert (actual != actual.to(torch.bfloat16).float()).float().mean() > 0.9
 
 
 @pytest.mark.parametrize("layout", ("NT", "NN", "TT", "TN"))

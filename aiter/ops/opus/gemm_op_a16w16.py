@@ -627,9 +627,11 @@ def _select_a16w16_4wave_kid(
     arch: str,
     cu_num: int,
     has_bias: bool = False,
+    direct: bool = False,
 ) -> int | None:
     """Pick a gfx950 4-wave kid for the shape (fit to a sweep of every kid and
-    split in all four layouts on MI355X).
+    split in all four layouts on MI355X). ``direct``: among the unsplit kids only
+    (fp32 Y is written by the kernel itself, without a split-K reduce).
 
     Each tile, no wider than the smallest of 64 / 128 / 256 covering M (B_M)
     and N (B_N), runs at the split of :func:`_a16w16_4wave_split`, or unsplit
@@ -696,7 +698,7 @@ def _select_a16w16_4wave_kid(
         )
     if not candidates:
         return None
-    if any(c[2] >= 1.25 * cu_num for c in candidates):
+    if direct or any(c[2] >= 1.25 * cu_num for c in candidates):
         for c in candidates:
             c[5] = 1
     busy = [c for c in candidates if c[2] * c[5] >= 0.55 * cu_num]
@@ -718,6 +720,7 @@ def gemm_a16w16_layout_opus(
     *,
     kernelId: int | None = None,
     out: torch.Tensor | None = None,
+    accumulate: bool = False,
 ) -> torch.Tensor:
     """gfx950 BF16 GEMM for NT / NN / TT / TN operand storage.
 
@@ -727,7 +730,14 @@ def gemm_a16w16_layout_opus(
     padded (a slice of a wider buffer) when the leading dimension is a multiple
     of 8 elements and the data 16-byte aligned. K % 64 == 0
     and K >= 128; A stored [K, M] needs M % 8, B stored [K, N] N % 8. bias is a
-    contiguous bf16 [N] (split-K kids only). Output is BF16.
+    contiguous bf16 [N] (split-K kids only).
+
+    Output: BF16, or for TN FP32 (``dtype=torch.float32``): the fp32 sums
+    without the rounding to bf16 (a weight gradient). ``accumulate`` (FP32,
+    ``out`` required): ``out += XQ @ WQ^T`` in place, e.g. into an fp32
+    ``main_grad``; the kernel reads and writes every element of ``out`` once.
+    The FP32 kernel always adds into Y, so without ``accumulate`` Y is zeroed
+    first. FP32 runs the direct kids (no split-K, no bias) into a contiguous Y.
 
     ``kernelId`` runs that gfx950 4-wave kid (1000-1007 direct, 1008-1015
     split-K, which pick their split). Otherwise NT goes through the tuned
@@ -739,8 +749,8 @@ def gemm_a16w16_layout_opus(
         raise ValueError(
             f"gemm_a16w16_layout_opus reads bf16 XQ / WQ; got {XQ.dtype}/{WQ.dtype}"
         )
-    if dtype != torch.bfloat16:
-        raise ValueError("gemm_a16w16_layout_opus writes BF16 only")
+    if dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("gemm_a16w16_layout_opus writes BF16 or (TN) FP32")
     XQ, WQ = _a16w16_single_row_view(XQ), _a16w16_single_row_view(WQ)
     direction = _a16w16_direction(XQ, WQ)
     if direction is None:
@@ -750,6 +760,18 @@ def gemm_a16w16_layout_opus(
         )
     M, K = map(int, XQ.shape)
     N = int(WQ.shape[0])
+    fp32 = dtype == torch.float32
+    if accumulate and (not fp32 or out is None):
+        raise ValueError(
+            "gemm_a16w16_layout_opus: accumulate adds into an fp32 out "
+            "(dtype=torch.float32, out given)"
+        )
+    if fp32 and (direction != "TN" or bias is not None or M * N * 4 >= 2**31):
+        raise ValueError(
+            "gemm_a16w16_layout_opus writes FP32 for TN operands (XQ stored [K, M], "
+            f"WQ stored [K, N]) without a bias, Y under 2^31 bytes; got {direction}, "
+            f"M={M}, N={N}"
+        )
     if bias is not None and (
         bias.dtype != torch.bfloat16
         or tuple(bias.shape) != (N,)
@@ -759,18 +781,25 @@ def gemm_a16w16_layout_opus(
             f"bias must be a contiguous bf16 [{N}], got {bias.dtype} {tuple(bias.shape)}"
         )
     if out is None:
-        out = torch.empty((M, N), dtype=dtype, device=XQ.device)
+        # the FP32 kernel adds into Y
+        alloc = torch.zeros if fp32 else torch.empty
+        out = alloc((M, N), dtype=dtype, device=XQ.device)
     elif tuple(out.shape) != (M, N) or out.dtype != dtype:
         raise ValueError(
             f"out must be {dtype} [{M}, {N}], got {out.dtype} {tuple(out.shape)}"
         )
+    elif fp32:
+        if not out.is_contiguous():
+            raise ValueError("gemm_a16w16_layout_opus: an fp32 out must be contiguous")
+        if not accumulate:
+            out.zero_()
     if kernelId is None and direction == "NT":
         gemm_a16w16_opus(XQ, WQ, bias, dtype, out=out.unsqueeze(0))
         return out
     arch, cu_num = _device_arch_and_cu(XQ.device)
     if kernelId is None:
         kernelId = _select_a16w16_4wave_kid(
-            direction, M, N, K, arch, cu_num, bias is not None
+            direction, M, N, K, arch, cu_num, bias is not None, direct=fp32
         )
         if kernelId is None:
             raise ValueError(
@@ -782,6 +811,11 @@ def gemm_a16w16_layout_opus(
     if instance is None or instance.kernel_tag not in GFX950_4WAVE_TAGS:
         raise ValueError(
             f"gemm_a16w16_layout_opus runs the gfx950 4-wave kids, got {kernelId}"
+        )
+    if fp32 and instance.kernel_tag == _A16W16_4WAVE_WS_TAG:
+        raise ValueError(
+            f"gemm_a16w16_layout_opus: kid {kernelId} is a split-K kid (its reduce "
+            "writes BF16); FP32 output runs the direct kids (1000-1007)"
         )
     split_k = (
         _a16w16_4wave_split(instance, M, N, K, cu_num)

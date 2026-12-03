@@ -6,6 +6,10 @@ Times ``gemm_a16w16_layout_opus`` on the stored operands (no copy) against what 
 caller without it has to do: ``contiguous()`` on each transposed operand, then
 the tuned NT path ``gemm_a16w16_opus``.
 
+A second table covers the FP32 output of TN (a weight gradient): the fp32 sums without
+the rounding to bf16, written or (``accumulate``) added in place into an fp32 buffer by
+the kernel, against the bf16 output cast and added afterwards.
+
 Usage:
     python3 op_tests/test_opus_a16w16_layout_gemm.py
     python3 op_tests/test_opus_a16w16_layout_gemm.py -l TN -s 64,2048,7168
@@ -90,6 +94,81 @@ def test_layout_gemm(m, n, k, dtype, layout):
     return ret
 
 
+@benchmark()
+def test_layout_gemm_fp32(m, n, k, accumulate):
+    """FP32 output of the TN layout GEMM (the weight-gradient use): the fp32 sums of the exact bf16
+    products, without the rounding to bf16; ``accumulate``: added in place into an fp32 buffer by
+    the kernel (the main_grad +=)."""
+    A = torch.randn((m, k), dtype=dtypes.bf16)
+    B = torch.randn((n, k), dtype=dtypes.bf16)
+    x, w = A.t().contiguous().t(), B.t().contiguous().t()
+    # accumulate: distinct previous values everywhere, so an element that is not read back (or is
+    # added twice) differs from the reference
+    prev = torch.randn((m, n), dtype=dtypes.fp32) * k**0.5
+    ref = run_torch(A, B) + (prev if accumulate else 0)
+
+    def opus_fp32():
+        if accumulate:
+            return gemm_a16w16_layout_opus(
+                x, w, dtype=dtypes.fp32, out=prev.clone(), accumulate=True
+            )
+        # a NaN-filled buffer: an element the kernel does not write fails the comparison
+        y = torch.full((m, n), float("nan"), dtype=dtypes.fp32)
+        return gemm_a16w16_layout_opus(x, w, dtype=dtypes.fp32, out=y)
+
+    def bf16_then_add():
+        # what a caller has without it: bf16 Y (rounded), cast, add
+        y = gemm_a16w16_layout_opus(x, w).to(dtypes.fp32)
+        return prev + y if accumulate else y
+
+    flops = 2 * m * n * k
+    nbytes = (m * k + n * k) * A.element_size() + m * n * 4 * 2
+    ret = {"gfx": get_gfx_runtime()}
+    # fp32 Y against the fp32 reference: summation order only. The bf16 Y cast afterwards keeps
+    # the bf16 tolerance.
+    for name, fn, tol in (
+        ("opus_fp32", opus_fp32, 1e-4),
+        ("opus_bf16+add", bf16_then_add, 1e-2),
+    ):
+        out, us = run_perftest(fn, use_cuda_event=True)
+        err = checkAllclose(
+            ref,
+            out.reshape(m, n),
+            rtol=tol,
+            # an element is a sum of k products of unit normals, and with accumulate the previous
+            # value may cancel it: absolute bound on that scale
+            atol=tol * 4 * k**0.5,
+            msg=f"{name}: a16w16 TN fp32 gemm",
+        )
+        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
+def test_fp32_needs_tn():
+    """FP32 output is built for TN only: the other layouts and a split-K kid are rejected."""
+    A = torch.randn((256, 512), dtype=dtypes.bf16)
+    B = torch.randn((128, 512), dtype=dtypes.bf16)
+    At, Bt = A.t().contiguous().t(), B.t().contiguous().t()
+    for x, w, kwargs in (
+        (A, B, {}),  # NT
+        (A, Bt, {}),  # NN
+        (At, B, {}),  # TT
+        (At, Bt, {"kernelId": 1008}),  # TN on a split-K kid
+        (At, Bt, {"accumulate": True}),  # accumulate without an out
+    ):
+        try:
+            gemm_a16w16_layout_opus(x, w, dtype=dtypes.fp32, **kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(
+            "gemm_a16w16_layout_opus accepted an fp32 output it has no kernel for"
+        )
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
@@ -156,6 +235,19 @@ def main():
         aiter.logger.info(
             "opus a16w16 layout gemm summary (markdown):\n%s",
             df.to_markdown(index=False),
+        )
+
+    # FP32 output (TN only).
+    if "TN" in args.layout:
+        test_fp32_needs_tn()
+        df = [
+            test_layout_gemm_fp32(m, n, k, accumulate)
+            for accumulate, (m, n, k) in itertools.product([False, True], args.mnk)
+            if layout_supported(m, n, k, "TN")
+        ]
+        aiter.logger.info(
+            "opus a16w16 TN gemm, fp32 output summary (markdown):\n%s",
+            pd.DataFrame(df).to_markdown(index=False),
         )
 
 
