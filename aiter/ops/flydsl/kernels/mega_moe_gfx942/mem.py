@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Device-side memory helpers of the kernels: global / LDS pointers, buffer (V#) loads
-and stores, i32 buffer views.
-
-The kernels load and store rows found at run time, a wave-uniform base plus a per-lane
-offset, which has no layout form; those accesses go through aiter's ``buffer_ops``
-(resource descriptor in SGPRs, 32-bit per-lane byte offset, out-of-range lanes read 0
-and drop their stores).
+"""Device-side memory helpers: global / LDS pointers, buffer (V#) loads and stores (rows
+found at run time: a wave-uniform base plus per-lane offsets, out-of-range lanes read 0
+and drop their stores), i32 buffer views.
 """
 
 import flydsl.compiler as flyc
@@ -54,8 +50,8 @@ def _lds_f32_store_masked(lds_f32, idx, val, ok):
 
 
 def _rsrc(addr, nbytes=None):
-    """Buffer resource over the i64 address ``addr``; ``nbytes``: bound of the hardware range
-    check (None: 4 GB)."""
+    """Buffer resource over the i64 ``addr`` (``nbytes``: range-check bound; None: 4
+    GB)."""
     if nbytes is None:
         return create_buffer_resource_from_addr(_raw(fx.Int64(addr)))
     return create_buffer_resource_from_addr(
@@ -72,8 +68,7 @@ def _ld(rsrc, idx, width=1, mask=None):
 
 
 def buffer_rsrc_at(addr, num_bytes):
-    """Buffer resource for ``num_bytes`` at an i64 address (e.g. a peer's buffer from a
-    pointer table)."""
+    """Buffer resource for ``num_bytes`` at an i64 address (e.g. a peer's buffer)."""
     ptr = fx.inttoptr(
         fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 16), fx.Int64(addr)
     )
@@ -104,9 +99,8 @@ def raw_load(ty, rsrc, voffset, soffset=0):
 
 
 def raw_store(value, rsrc, voffset, soffset=0, aux=0):
-    """Store the SSA ``value`` at byte offset voffset (per lane) + soffset (wave
-    uniform) of ``rsrc``; a lane whose offset is past the range stores nothing. aux:
-    cache bits (sc0 1, nt 2, sc1 16)."""
+    """Store the SSA ``value`` at byte offset voffset (per lane) + soffset of ``rsrc``
+    (a lane past the range stores nothing); aux: cache bits (sc0 1, nt 2, sc1 16)."""
     # Raw buffer store: FlyDSL 0.5.3's BufferCopy atoms carry these cache bits, but they
     # store a register tensor through a buffer tensor view at element offsets, while
     # these stores take an SSA value at a byte voffset plus a wave-uniform soffset into
@@ -124,16 +118,9 @@ def _load_i32(rsrc, voffset):
     return fx.Int32(raw_load(T.i32, rsrc, voffset))
 
 
-# --------------------------------------------------------------------------------------
-# i32 buffer views (layout API: BufferCopy atoms)
-# --------------------------------------------------------------------------------------
-
-
 def _buffer_i32_scalar_read(tiles1, idx, atom):
-    """Read one i32 dword at element ``idx`` from a ``_global_i32_buffer_tiles(..., 1)``
-    view via the layout-API BufferCopy atom (buffer_load_dword; OOB-clamped by the
-    buffer resource). ``tiles1`` is 1-dword tiles so the tile index == ``idx``.
-    """
+    """i32 at element ``idx`` of a ``_global_i32_buffer_tiles(..., 1)`` view through the
+    BufferCopy atom (buffer_load_dword, range-checked by the resource)."""
     r = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Int32)
     fx.copy(atom, fx.slice(tiles1, (None, idx)), r)
     return fx.Int32(fx.Vector(fx.memref_load_vec(r))[0])

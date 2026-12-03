@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Atomics between workgroups, and the coherent loads and stores that poll and publish
-what they guard.
-
-Global atomics are monotonic at agent scope (coherent across the XCD L2s) or at system
-scope for another rank's memory, LDS atomics at workgroup scope. The "one-as" scopes
-order the accessed address space only.
+"""Atomics between workgroups and the coherent loads / stores that poll and publish what
+they guard: global ones monotonic at agent scope (across the XCD L2s) or system scope
+(another rank's memory), LDS ones at workgroup scope; "one-as" orders one address space.
 """
 
 import flydsl.compiler as flyc
@@ -32,8 +29,7 @@ def _latomic_add(lds_i32, idx, val):
 
 
 def _atomic_add_at(addr, value, scope):
-    """Monotonic i32 fetch-add at an i64 address ("agent-one-as": device, "one-as":
-    system, e.g. another rank's memory)."""
+    """Monotonic i32 fetch-add at an i64 address (scope "agent-one-as" or "one-as")."""
     return fx.atomic_add(_ptr_i32(addr), fx.Int32(value), syncscope=scope)
 
 
@@ -45,8 +41,7 @@ def _atomic_load_at(addr, scope):
 
 
 def _sys_store_at(addr, value):
-    """System-scope relaxed atomic store (sc0 sc1: written through) of an i32 at an i64
-    address."""
+    """System-scope relaxed atomic i32 store (sc0 sc1: written through)."""
     fx.generic_store(
         _ptr_i32(addr), fx.Int32(value), memory_order=fx.AtomicOrdering.Monotonic
     )
@@ -58,8 +53,7 @@ def _sys_load_at(addr):
 
 
 def _inv_l1():
-    """Invalidate the CU's L1 (data written through, or into the uncached MORI heap,
-    before the flag a wave waited for)."""
+    """Invalidate the CU's L1 (to read data written through before an awaited flag)."""
     # Raw asm: FlyDSL 0.5.3 has no stable L1-only invalidate. fx.memory_fence(Acquire)
     # emits buffer_inv sc1 at agent scope (the L2 too) and nothing at workgroup scope
     # (gfx942 compile-only probe).
@@ -69,9 +63,8 @@ def _inv_l1():
 @flyc.jit
 def spin_ge(addr, target, scope):
     """Poll the i32 at ``addr`` (monotonic at ``scope``) until it is >= ``target``, then
-    invalidate the L1. On gfx942 a scoped acquire also walks the L2 for non-local (MTYPE
-    NC) lines; local memory lines are kept coherent by probes, so data in local memory
-    written through (or back) before the flag needs only the L1 invalidated."""
+    invalidate the L1 only: local memory lines are kept coherent by probes, where a
+    scoped acquire would also walk the L2 for non-local (MTYPE NC) lines."""
     seen = _atomic_load_at(addr, scope)
     while seen < target:
         _sleep(2)
@@ -81,10 +74,9 @@ def spin_ge(addr, target, scope):
 
 @flyc.jit
 def lane0_add(lane, addr, value):
-    """Atomic add of ``value`` at the i64 ``addr`` by lane 0 only (agent scope; its old
-    value in lane 0, 0 elsewhere). The address goes through an opaque VGPR zero: at a
-    uniform address LLVM's atomic optimizer would sum the lanes in a 64-step loop (and
-    read the result back at once to broadcast it)."""
+    """Atomic add (agent scope) by lane 0 only: its old value in lane 0, 0 elsewhere.
+    The address goes through an opaque VGPR zero: at a uniform address LLVM's atomic
+    optimizer would sum the lanes in a 64-step loop and broadcast the result."""
     taken = fx.Int32(0)
     if lane == 0:
         # Raw asm: FlyDSL 0.5.3 has no stable opaque value. Without it the atomic gains
@@ -112,11 +104,9 @@ def _xcc_id():
 
 
 def _home_queue(xcds):
-    """The one of the kernels' 8 per-XCD task queues this workgroup serves first, on
-    a GPU of ``xcds`` XCDs: its XCD's on 8 (MI300X). On 4 (MI308X) each XCD serves two
-    queues: workgroup b runs on XCD b % 4 (round-robin dispatch), and every other
-    round of that dispatch starts on the XCD's second queue, so every queue has
-    workgroups of its own."""
+    """The one of the 8 per-XCD task queues this workgroup serves first: its XCD's on 8
+    XCDs; on 4 (MI308X, round-robin dispatch: workgroup b on XCD b % 4) every other
+    dispatch round takes the XCD's second queue, so every queue has workgroups."""
     assert xcds in (4, 8), xcds
     xcc = _xcc_id()
     if xcds == 8:

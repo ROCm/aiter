@@ -1,32 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The small path's kernel (gfx942): the EP4 / EP8 a8w4 MoE layer for decode-sized
-batches as ONE launch per call (x quant + dispatch, gemm1, gemm2, combine), MegaMoEV2's
-small-input design (``mega_moe/mega_moe_small_m.py``, gfx950) on ``tasks.py``'s GEMMs.
-
-- Fixed slots: every local expert owns TMAX rows (TMAX >= the batch over all ranks; a
-  token sends at most one route to an expert): a source writes a route straight into
-  the row one system-scope atomic on the destination's ``run[expert]`` gives. No count
-  exchange, plan or sort.
-- Producers (workgroups [0, P)): a wave per token quantizes its row to fp8 while its
-  routes take their rows, sends row, scales, weight and source id (written through),
-  then adds DONE_UNIT / P to ``done[me]`` on every rank.
-- Plan: every workgroup waits for ``done`` of all ranks (epoch x DONE_UNIT) and derives
-  the same m-tile list from the ``run`` counts.
-- Units: XCD x takes its eighth of the gemm1 units (m-tile x 128 inter cols), then of
-  the gemm2 units (m-tile x NO out cols), from its own counter, so gemm2 mostly reads a2
-  rows its XCD wrote (``atomic._home_queue``). A gemm2 unit waits for its m-tile's gemm1
-  units and writes each row (times the route weight, bf16) into ``cin[token, slot]`` of
-  the route's source rank.
-- Combine: the last workgroup to finish resets the counters and sets ``cflag[me]`` =
-  epoch on every rank; workgroup b < max(n, 1) waits for all ``cflag`` and sums the topk
-  rows of tokens b, b + GRID, ... into ``out`` (slot order).
-
-Epoch: ``ctl[SC_EPOCH] + 1``, stored back by the last workgroup (right in graph replays).
-A rank enters call N + 1 only after all ranks' rows of call N reached it, i.e. after
-every rank read its slots and reset its ``run``. Peers' data lives in the uncached MORI
-heap, written with system-scope stores before the flag. The grid (``NUM_CU`` x ``WPC``
-workgroups) must be resident at once: the plan and combine waits spin.
+"""small_M (gfx942): the a8w4 MoE layer for decode-sized batches as ONE launch (quant +
+dispatch, gemm1, gemm2, combine), MegaMoEV2's small-input design on ``tasks.py``'s
+GEMMs. Every local expert owns TMAX fixed rows; a route takes one with a system-scope
+atomic on ``run[expert]`` (no count exchange, plan or sort). Producers send rows and add
+to ``done``; every workgroup derives the m-tiles from ``run``; XCD x takes its eighth of
+the gemm1, then gemm2 units, which write into ``cin`` of the source rank; the last
+workgroup sets ``cflag`` on every rank, and the combine sums each token's rows in slot
+order. The epoch is ``ctl[SC_EPOCH] + 1``; the grid (``NUM_CU`` x ``WPC``) must be
+resident at once.
 """
 
 import flydsl.expr as fx
@@ -120,12 +102,10 @@ def ep_mega_small_kernel(
     WPC=1,
     LIMIT=0.0,
 ):
-    """The small megamoe kernel for (H, I, top-k), ``E_LOCAL`` experts on each of ``NPES``
-    ranks (4 or 8) and batches of <= TMAX tokens over all ranks (fixed slots of TMAX
-    rows per expert). ``NUM_CU`` / ``XCDS``: CUs and XCDs of the GPU, 304 / 8 (MI300X)
-    or 80 / 4 (MI308X). ``BM``: rows of an m-tile (row variants 16 .. BM); ``ARB`` /
-    ``PF``: K bytes per A tile / W prefetch distance of both GEMMs; ``WPC``: workgroups
-    per CU; ``LIMIT``: the swiglu limit (0: none)."""
+    """The small kernel for (H, I, top-k), ``E_LOCAL`` experts on each of ``NPES``
+    ranks, batches of <= TMAX tokens over all ranks. ``NUM_CU`` / ``XCDS``: 304 / 8 or
+    80 / 4; ``BM``: m-tile rows; ``ARB`` / ``PF``: K bytes per A tile / W prefetch
+    distance; ``WPC``: workgroups per CU; ``LIMIT``: the swiglu limit (0: none)."""
     NT = 64 * NW
     NG, ND = I // NI, H // NO  # gemm1 / gemm2 units per m-tile
     G1N, G2N = H // 128, I // 128  # 128-K scale groups of gemm1 / gemm2
@@ -145,13 +125,11 @@ def ep_mega_small_kernel(
     O_RUN, O_DONE, O_CIN, O_CFLAG = off["run"], off["done"], off["cin"], off["cflag"]
     assert BM in (16, 32, 64) and CAP % BM == 0 and TMAX <= 1 << 16, (BM, TMAX)
     assert H % 1024 == 0 and G1N == 8 * CH and I % NI == 0 and H % NO == 0
-    # a lane per row scale (producers) in one wave; the plan takes the local experts 64
-    # (a wave) at a time
+    # a lane per row scale (producers); the plan takes 64 local experts at a time
     assert G1N <= 64, G1N
     PLAN_PASSES = -(-E_LOCAL // 64)
     assert 1 <= TOPK <= 8 and WPC in (1, 2), (TOPK, WPC)
-    # done[s] on every rank: each of source s's P producers adds DONE_UNIT / P, so a call
-    # adds DONE_UNIT whatever P (the call with epoch k is complete at k DONE_UNIT)
+    # done[s]: each of source s's P producers adds DONE_UNIT / P (epoch k: k DONE_UNIT)
     DONE_UNIT = 64
     RATIO = (
         2 * BM * ARB
@@ -229,22 +207,15 @@ def ep_mega_small_kernel(
             """bf16 x row t: per lane CH x 2 x 16 B (elements c*1024 + lane*16 .. + 16)."""
             return [
                 [
-                    Vec(
-                        _ld(
-                            x_rs,
-                            t * (H // 2) + (c * 512 + h * 4) + lane * 8,
-                            4,
-                        )
-                    )
+                    Vec(_ld(x_rs, t * (H // 2) + (c * 512 + h * 4) + lane * 8, 4))
                     for h in range(2)
                 ]
                 for c in range(CH)
             ]
 
         def quant_row(raw, lane):
-            """``load_row``'s chunks -> per lane: CH x 16 fp8 (i32x4) and, in lanes
-            [0, H/128), the f32 scale of 128-col group ``lane`` (max(amax, 2^-117) / 240,
-            1 for an all-zero group; as mega_quant_kernel)."""
+            """``load_row``'s chunks -> per lane CH x 16 fp8 (i32x4) and, in lanes [0,
+            H/128), the f32 scale of 128-col group ``lane`` (as mega_quant_kernel)."""
             qs, ss = [], []
             for c in range_constexpr(CH):
                 vals = []
@@ -304,10 +275,7 @@ def ep_mega_small_kernel(
                         rx_rs = _rsrc(db + fx.Int64(O_RX) + rk * H, H)
                         for c in range_constexpr(CH):
                             buffer_store(
-                                qs[c],
-                                rx_rs,
-                                c * 256 + lane * 4,
-                                cache_modifier=P2P,
+                                qs[c], rx_rs, c * 256 + lane * 4, cache_modifier=P2P
                             )
                         buffer_store(
                             sv,
@@ -427,20 +395,15 @@ def ep_mega_small_kernel(
 
             def wait():  # every gemm1 unit of the m-tile done
                 if wave == 0:
-                    spin_ge(
-                        ctl_at(SC_TILE + tile * 16),
-                        fx.Int32(NG),
-                        "agent-one-as",
-                    )
+                    spin_ge(ctl_at(SC_TILE + tile * 16), fx.Int32(NG), "agent-one-as")
                 gpu.barrier()
 
             def weights(R, data, mi):
                 return [data[0][mi][v].bitcast(fx.Float32) for v in range(4)]
 
             def route_loads(R):
-                """Issued before the m-tile wait: the weights of this lane's epilogue rows
-                (L//16)*4 + v of each 16-row block, the source ids of this wave's scatter rows
-                (w, w + NW, ...); producers wrote them before the plan."""
+                """Before the m-tile wait: the route weights of this lane's epilogue
+                rows and the source ids of this wave's scatter rows (w, w + NW, ...)."""
                 sw_tiles = _global_i32_buffer_tiles(
                     a["sym"] + fx.Int64(O_RW), ROWS * 4, 1
                 )
@@ -448,9 +411,7 @@ def ep_mega_small_kernel(
                 wts = [
                     [
                         _buffer_i32_scalar_read(
-                            sw_tiles,
-                            row0 + (mi * 16 + v) + lane_div_16 * 4,
-                            sw_atom,
+                            sw_tiles, row0 + (mi * 16 + v) + lane_div_16 * 4, sw_atom
                         )
                         for v in range(4)
                     ]
@@ -464,19 +425,16 @@ def ep_mega_small_kernel(
                 return wts, sids
 
             def scatter(R, data):
-                """bf16 LDS tile [R, NO] -> row r into cin[token, slot] of its source rank:
-                wave w sends rows w, w + NW, ... (64 lanes x VW i32 per row; a padding row's
-                stores fall outside an empty range)."""
+                """bf16 LDS tile [R, NO] -> row r into cin[token, slot] of its source
+                rank, wave w sending rows w, w + NW, ... (padding rows store out of
+                range)."""
                 sids = data[1]
                 for p in range_constexpr(-(-R // NW)):
                     r = p * NW + wave
                     sid = _u(sids[p])
                     src = (sid >> 16) & (NPES - 1)
                     slot = (sid & 0xFFFF) * TOPK + ((sid >> 24) & 0xFF)
-                    base = _addr(
-                        lds[L_PEER + src * 2],
-                        lds[L_PEER + 1 + src * 2],
-                    )
+                    base = _addr(lds[L_PEER + src * 2], lds[L_PEER + 1 + src * 2])
                     dst = (
                         base
                         + fx.Int64(O_CIN)
@@ -558,10 +516,7 @@ def ep_mega_small_kernel(
                     _sys_store_at(ctl_at(SC_HEAD + tx0 * 16), fx.Int32(0))
                     _sys_store_at(ctl_at(SC_SUB + tx0 * 16), fx.Int32(0))
                 if tx0 < E_LOCAL:
-                    _sys_store_at(
-                        sym0 + O_RUN + fx.Int64(tx0 * LINE),
-                        fx.Int32(0),
-                    )
+                    _sys_store_at(sym0 + O_RUN + fx.Int64(tx0 * LINE), fx.Int32(0))
                 if tx0 == 0:
                     _sys_store_at(ctl_at(SC_TOP), fx.Int32(0))
                     _sys_store_at(ctl_at(SC_EPOCH), epoch)
@@ -570,15 +525,12 @@ def ep_mega_small_kernel(
                 if tx0 < NPES:
                     tab = global_typed_ptr(a["stab"], T.i64, align=8)
                     _sys_store_at(
-                        fx.Int64(tab[tx0]) + O_CFLAG + fx.Int64(a["me"] * LINE),
-                        epoch,
+                        fx.Int64(tab[tx0]) + O_CFLAG + fx.Int64(a["me"] * LINE), epoch
                     )
 
         def combine(a):
-            """this rank's tokens b, b + GRID, ...: out[t] = sum of its valid slots' rows.
-            Workgroup 0 waits for every rank's flag even without tokens: a call must not
-            end before all ranks finished it, or this rank's next call adds to ``done``
-            on a rank whose plan still waits for this call's count."""
+            """out[t] = the sum of token t's valid slots (tokens b, b + GRID, ...);
+            workgroup 0 waits for every rank's flag even without tokens."""
             if bid < fx.max(a["n"], fx.Int32(1)):
                 wait_flags(sym0 + O_CFLAG, epoch)
                 cin_rs = _rsrc(sym0 + O_CIN, TMAX * TOPK * H * 2)
@@ -624,11 +576,7 @@ def ep_mega_small_kernel(
 
         a0 = reload()
         if tx0 < 2 * NPES:  # every rank's heap base -> LDS (gemm2's scatter)
-            _store(
-                lds,
-                L_PEER + tx0,
-                fx.Int32(_ld(_rsrc(a0["stab"], NPES * 8), tx0)),
-            )
+            _store(lds, L_PEER + tx0, fx.Int32(_ld(_rsrc(a0["stab"], NPES * 8), tx0)))
         produce_if(a0)
         wait_flags(sym0 + O_DONE, epoch * DONE_UNIT)
         plan()
@@ -636,10 +584,8 @@ def ep_mega_small_kernel(
         home = _u(_home_queue(XCDS))
         u1 = tiles * NG
         u2 = tiles * ND
-        # slice c (XCD c's on 8 XCDs): gemm1 units [c u1 / 8, (c + 1) u1 / 8), then gemm2
-        # units [c u2 / 8, (c + 1) u2 / 8) on its counter; the own slice first, then the
-        # others' leftovers (a plain load first: an atomic per leftover workgroup slows the
-        # units still running)
+        # slice c: gemm1 units [c u1 / 8, (c + 1) u1 / 8), then gemm2's, on its counter;
+        # the own slice first, then the others' (a plain load first: atomics slow).
         q = fx.Int32(0)
         while q < 8:
             cand = (home + q) & 7
@@ -677,45 +623,31 @@ def ep_mega_small_kernel(
     )
 
 
-# =============================================================================
-# host
-# =============================================================================
-
 # Kernel keys: m-tile rows, A bytes per K tile, W prefetch depth, workgroups per CU.
-# Only BM moves the time beyond +-2% (8x MI300X sweep of each key, and of NO, P and the
-# W cache modifiers).
+# Only BM moves the time beyond +-2% (8x MI300X sweep of each key, NO, P and the W cache
+# modifiers).
 SMALL_KEY = {"BM": 64, "ARB": 256, "PF": 2, "WPC": 1}
-# MI308X (80 CUs on the HBM of MI300X): a CU streams ~4x the W bytes of an MI300X CU, so
-# more loads in flight win: two workgroups per CU, smaller m-tiles and A K tiles, prefetch
-# 1 (EP4 DeepSeek-V4.1-Flash, 2 .. 1024 rows per rank, round-robin and random routing:
-# -4 .. -20% vs SMALL_KEY). Batches of up to SMALL_TINY_ROWS rows per rank (decode) run
-# BM 16. The variants share the buffers: they depend on TMAX only. BM only changes how
-# a rank tiles its own experts' rows (both have the same GRID and producers), so the
-# protocol holds even if ranks picked different variants.
+# MI308X (a CU streams ~4x an MI300X CU's W bytes): two workgroups per CU, smaller
+# m-tiles and A K tiles, prefetch 1 (EP4 DeepSeek-V4.1-Flash, 2 .. 1024 rows per rank:
+# -4 .. -20% vs SMALL_KEY); up to SMALL_TINY_ROWS rows per rank BM 16. The variants
+# share the buffers (TMAX only) and the grid, so ranks may pick different ones.
 SMALL_KEY_CU80 = dict(SMALL_KEY, BM=32, ARB=128, PF=1, WPC=2)
 SMALL_KEY_CU80_TINY = dict(SMALL_KEY, BM=16, PF=1, WPC=2)
 SMALL_TINY_ROWS = 64
 
 
 class SmallMRuntime:
-    """The small path of one rank (``host.Layer``): ONE kernel per call for batches of at
-    most ``tmax`` tokens over all ranks (``tmax`` rows of fixed slots per local expert,
-    the combine ``tmax`` x ``topk`` rows: ~196 MB of the MORI heap at tmax 1024, H 4096,
-    top-8). Negative ids are no routes (their rows stay 0)."""
+    """The small path of one rank: ONE kernel per call for batches of at most ``tmax``
+    tokens over all ranks (~196 MB of the MORI heap at tmax 1024, H 4096, top-8)."""
 
     @staticmethod
     def check_capacity(layer, tmax):
-        """Refuses a ``tmax`` whose buffers the kernel cannot address: its fixed slots
-        (``rx``, gemm1's A through one buffer descriptor), the combine rows (``cin``) and
-        gemm2's A (``a2``) each stay below 2 GiB (i32 byte offsets, and a masked lane's
-        offset 0x7FFFFFFF must be out of range), and tmax <= 2^16."""
+        """Refuses a ``tmax`` past 2^16 or whose fixed slots, combine rows or gemm2 A
+        reach 2 GiB (i32 byte offsets; a masked lane's 0x7FFFFFFF must be out of range).
+        """
         bm = SMALL_KEY["BM"]
-        H, I, topk, e_local = (
-            layer.model_dim,
-            layer.inter_dim,
-            layer.topk,
-            layer.e_local,
-        )
+        H, I = layer.model_dim, layer.inter_dim
+        topk, e_local = layer.topk, layer.e_local
 
         def too_big(tmax):
             a2_rows = max(
@@ -747,17 +679,12 @@ class SmallMRuntime:
         from .protocol import SC_TILE
 
         self.check_capacity(layer, tmax)
-        # An expert's fixed slots are whole m-tiles of BM rows: tmax rounds up to them
-        # (the caller's limit on the tokens of a call stays tmax).
+        # An expert's fixed slots are whole m-tiles (the call limit stays tmax).
         bm = SMALL_KEY["BM"]
         tmax = -(-int(tmax) // bm) * bm
         self.rank, self.topk, self.tmax = layer.rank, layer.topk, tmax
-        H, I, topk, e_local = (
-            layer.model_dim,
-            layer.inter_dim,
-            layer.topk,
-            layer.e_local,
-        )
+        H, I = layer.model_dim, layer.inter_dim
+        topk, e_local = layer.topk, layer.e_local
         npes = layer.world_size
         dev = torch.device("cuda", torch.cuda.current_device())
         self.sym = host.symmetric(
@@ -772,6 +699,8 @@ class SmallMRuntime:
         self.a2 = torch.empty((rows, I), dtype=torch.uint8, device=dev)
         self.a2s = torch.empty((rows, I // 128), dtype=torch.float32, device=dev)
         self.out = torch.empty((tmax, H), dtype=torch.bfloat16, device=dev)
+        # the kernel's buffer arguments (SMALL_PARAMS order)
+        self.bufs = (self.out, self.sym, self.stab, self.ctl, self.a2, self.a2s)
         build = {
             "H": H,
             "I": I,
@@ -799,32 +728,15 @@ class SmallMRuntime:
         )
 
     def forward(self, x, ids, wts, W, max_tokens=None):
-        """x bf16 [T, H], ids int32 [T, topk], wts f32 [T, topk]; ``W`` the weights
-        dict; ``max_tokens``: the most rows of this call on any rank (None: the
-        capacity), which picks the kernel variant. Returns bf16 [T, H], a view of the
-        output buffer (valid until the next call)."""
+        """x bf16 [T, H], ids int32 / wts f32 [T, topk]; ``max_tokens`` (the most rows
+        on any rank, None: the capacity) picks the kernel variant -> bf16 [T, H] (a
+        view).
+        """
         from . import host
 
         T = x.shape[0]
         tiny = max_tokens is not None and int(max_tokens) <= SMALL_TINY_ROWS
-        host.launch(
-            self.kernel_tiny if tiny else self.kernel,
-            x.contiguous(),
-            ids,
-            wts,
-            self.out,
-            self.sym,
-            self.stab,
-            self.ctl,
-            self.a2,
-            self.a2s,
-            W["w1"],
-            W["w1_scale"],
-            W["w1_exp"],
-            W["w2"],
-            W["w2_scale"],
-            W["w2_exp"],
-            T,
-            self.rank,
-        )
+        kernel = self.kernel_tiny if tiny else self.kernel
+        w = [W[n] for n in ("w1", "w1_scale", "w1_exp", "w2", "w2_scale", "w2_exp")]
+        host.launch(kernel, x.contiguous(), ids, wts, *self.bufs, *w, T, self.rank)
         return self.out[:T]

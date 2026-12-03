@@ -1,30 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MegaMoEGfx942's MoE time in sglang's steps: DeepSeek-V4-Flash, EP8 on 8 x MI300X.
+"""MegaMoEGfx942's MoE time in sglang's steps (default DeepSeek-V4-Flash, EP8): the calls
+sglang makes per step (43 MoE layers, the MTP layer's MoE three times per decode step;
+decode on small_M, extend on large_M at max_tok_per_rank 8192), replayed from ``--trace
+DIR`` (a recorded run) or ``--cases`` (synthetic, uniform or ``--routing dist:FILE``).
+Each call is timed alone as in sglang: caches flushed, experts rotated over ``--copies``,
+ranks aligned, the slowest rank's time (median of ``--rounds``); the ``CONFIGS`` run
+back to back, alternating. ``--tune`` times small_M, main and large_M on every case and
+fits a RoutePolicy for ``routes.py`` (small_M within 2% of the fastest path, main the
+thresholds that lose the least time).
 
-sglang (``--moe-a2a-backend megamoe``, 8 DP attention ranks, EAGLE with 4 draft tokens)
-calls the layer once per MoE layer (43) of every step and its MTP layer's MoE three times
-per decode step (draft extend on 4 rows per request, two draft steps on one), once per
-extend step: decode steps on small_M at the decode capacity, the others on large_M at
-max_tok_per_rank 8192 (a rank without tokens brings one padding row). The bench replays
-those calls from ``--trace DIR`` (a recorded sglang run: each rank's token count and top-6
-ids per layer; the MTP layer takes layer 42's) or ``--cases`` (synthetic steps, uniform
-routing or ``--routing dist:FILE``: ids sampled from a recorded expert distribution).
-``--world 4`` / ``--model`` (``--redundant``) bench another layer, as the test does.
-
-Each call is timed alone, as in sglang (attention runs between two MoE layers): L2 and
-MALL flushed by a 512 MiB read, the experts one of ``--copies`` rotated copies, the ranks
-aligned by a GPU spin and an all-reduce, CUDA events around the call, the slowest rank's
-time (median of ``--rounds``). The ``CONFIGS`` run each call back to back, alternating.
-
-``--tune`` times small_M (within ``--decode-mtpr``), main and large_M on every case
-(default: every rank alike, one rank prefilling while the others decode, half or all but
-one prefilling) and fits a RoutePolicy for ``routes.py``: small_max, the most rows on the
-busiest rank up to which small_M stays within 2% of the fastest path, then main_max /
-main_total, the thresholds whose picks lose the least time over the other cases.
-
-To record a trace, serve with the recorder and an admin key (with EAGLE, its per-token
-gatherer must skip the MTP layer, which has no layer index):
+To record a trace (with EAGLE, its per-token gatherer must skip the MTP layer):
 
     SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR=/tmp/edr sglang serve ... \\
         --moe-a2a-backend megamoe --expert-distribution-recorder-mode per_token \\

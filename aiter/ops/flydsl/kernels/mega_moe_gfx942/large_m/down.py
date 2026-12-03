@@ -1,14 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""large_M's Down task: 256 sorted rows of a2 x 256 hidden columns of one expert, every
-route's row times its routing weight added into its token's row of the source rank's out
-[Tcap, H] (BF16, zeroed beforehand) with global_atomic_pk_add_bf16.
-
-A2 is fp8 [blocks * 256, I] in sorted-row order (scales [I/128, blocks * 256]), so a
-block's rows are contiguous; W is a8w4's fd2 w2 [E, H, I/2]. The K loop is
-``kloop.k_loop``'s; each wave transposes its tile through LDS so that one atomic covers
-two rows x 128 contiguous bytes.
+"""large_M's Down task: 256 sorted rows of a2 x 256 hidden columns of one expert, each
+row times its routing weight added into its token's row of the source rank's out [Tcap,
+H] (BF16) with global_atomic_pk_add_bf16; each wave transposes its tile through LDS so
+that one atomic covers two rows x 128 contiguous bytes.
 """
 
 import functools
@@ -38,12 +34,7 @@ from .kloop import (
     sorted_ids,
     threads,
 )
-from .util import (
-    fd2_channel_factors,
-    fd2_lane_offsets,
-    pack_bf16x2_rne,
-    packet_view,
-)
+from .util import fd2_channel_factors, fd2_lane_offsets, pack_bf16x2_rne, packet_view
 
 TILE_N = 256
 # Atomic epilogue transpose tile per wave: 16 rows x 32 dwords; a 34-dword pitch keeps
@@ -55,15 +46,13 @@ TRANSPOSE_PITCH = 34
 def down_task_emitter(
     hidden_dim, inter_dim, topk, e_local, remote_token_shift, wide=False
 ):
-    """One Down task for use inside a kernel. Returns SimpleNamespace(n_tiles, emit);
-    emit(lds, pA, pB, pOut, pScaleA, pScaleB, pSortedIds, pSortedWeights, num_tokens,
-    num_blocks, block, n_tile, expert, tid, epilog_hook, rows) runs N tile ``n_tile`` of
-    ``block`` (rows of ``expert``); ``lds``: a ``kloop.SharedTiles``. pOut is an int64
-    table of the ranks' out bases; a sorted ID's token holds its source rank above bit
-    remote_token_shift. ``epilog_hook()`` runs after the K loop; ``rows``: the block's
-    valid rows (wave uniform), whose 64-row packets past them skip their MFMAs.
-    wide: pA (a2) of 2 GiB or more, read through a descriptor per block (from a 64-bit
-    base)."""
+    """One Down task -> SimpleNamespace(n_tiles, emit); emit(lds, pA, pB, pOut, pScaleA,
+    pScaleB, pSortedIds, pSortedWeights, num_tokens, num_blocks, block, n_tile, expert,
+    tid, epilog_hook, rows) runs N tile ``n_tile`` of ``block``. pOut: the ranks' out
+    bases; a sorted ID holds its source rank above bit remote_token_shift. ``rows``: the
+    block's valid rows. ``wide``: pA (a2) of 2 GiB or more, from a 64-bit base per
+    block.
+    """
     assert remote_token_shift > 0
     H, K = hidden_dim, inter_dim
     KB = K // 128
@@ -129,9 +118,8 @@ def down_task_emitter(
             TILE_N,
             K // 2,
         )
-        # B packet q: 16-row group loader * 4 + q, so that wave n's N slices (packet q's
-        # LDS rows [16 n, 16 n + 16)) are its contiguous columns; its wave-uniform W
-        # offset and the scale dword of its 32-row pair
+        # B packet q: 16-row group loader * 4 + q (wave n's N slices are its contiguous
+        # columns): its wave-uniform W offset and its 32-row pair's scale dword
         loader = wave // 2
         fd2_voffsets = fd2_lane_offsets(wave, lane)
         loader_s = _uniform(loader)
@@ -181,8 +169,7 @@ def down_task_emitter(
         epilog_hook()
 
         def weighted_words(m_slice, n_slice, weight):
-            """BF16 of routing weight * the 4 consecutive columns this lane holds (row
-            lane % 16)."""
+            """BF16 of routing weight * this lane's 4 columns (row lane % 16)."""
             values = Vec(accum[None, acc_index(m_slice, n_slice)].load())
             return pack_bf16x2_rne(
                 [
@@ -191,8 +178,7 @@ def down_task_emitter(
                 ]
             )
 
-        # Output rows are reloaded here (not kept through the K loop) so the loads overlap
-        # the drain.
+        # Output rows are reloaded here so the loads overlap the drain.
         out_ids = route_ids(lane_rows)
         weights = [
             fx.Float32(raw_load(T.f32, weight_rsrc, (block * SORT_BLOCK_M + row) * 4))
@@ -208,8 +194,7 @@ def down_task_emitter(
         row_lo, row_hi = [], []
         for fused in out_ids:
             out_token, out_valid = decode(fused)
-            # 64-bit base of the token's row in its rank's out; -1 offsets still mark
-            # invalid rows.
+            # 64-bit base of the token's row in its rank's out (-1: invalid row).
             table_rsrc = _rsrc_of(pOut, 64 * 8)
             rank_offset = out_valid.select(
                 (out_token >> remote_token_shift) * 8, fx.Int32(OOB_OFFSET)
@@ -230,8 +215,7 @@ def down_task_emitter(
         # wait covers them.
         rocdl.s_waitcnt(vmcnt=0)
         for j in range_constexpr(M_SLICES):
-            # Atomic i of a group covers rows 2i (lanes 0-31) and 2i + 1 (lanes 32-63)
-            # of slice j.
+            # Atomic i covers rows 2i (lanes 0-31) and 2i + 1 (lanes 32-63) of slice j.
             row_offsets = [
                 fx.Int32(fx.gpu.shuffle_idx(token_offsets[j], lane // 32 + 2 * i, 64))
                 for i in range_constexpr(8)

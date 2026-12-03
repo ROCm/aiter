@@ -1,14 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The main path's tasks in the mega kernel (``mega.py``): GEMM1 and GEMM2 of 128-row
-blocks on ``kloop._make_core``'s tiles (fd2 mxfp4 W streamed into VGPRs, fp8 A through
-LDS, ``tasks.py``).
-
-gemm1(b, n) waits until arrived[b] reaches the routes block b receives: 128 rows x 128
-inter cols (gate + up: 256 W rows) of the received fp8 rows, SiLU(gate) (clamped with
-the swiglu limit) * up as fp8 a2 with one f32 scale per (row, 128 cols), written through;
-then done[b] += 1. gemm2(b, n) waits until done[b] = I / 128: 128 rows x 256 out cols of
-a2, times the route weight, added with BF16 atomics into out[token] of the source rank.
+"""The main path's tasks in the mega kernel: GEMM1 and GEMM2 of 128-row blocks on
+``tasks.py`` (W streamed into VGPRs). gemm1(b, n) waits for arrived[b], writes a2
+through and counts done[b]; gemm2(b, n) waits for done[b] = I / 128 and adds its rows
+times the route weight into out[token] of the source rank with BF16 atomics.
 """
 
 import flydsl.compiler as flyc
@@ -52,27 +47,14 @@ _TASK_ARGS = {
 }
 
 
-def build_kernel(
-    *,
-    H,
-    I,
-    topk,
-    e_local,
-    token_shift,
-    producers,
-    lag,
-    xcds,
-    npes,
-    swiglu_limit=0.0,
-    wide=False,
-    bcm1=2,
-    bcm2=2,
-):
-    """The main path's mega kernel launcher for (H, I, top-k), ``e_local`` experts on
-    each of ``npes`` ranks; ``token_shift``: bits of the source token in a row's down id
-    (max tokens per rank <= 1 << token_shift); ``xcds``: XCDs of the GPU. ``bcm1`` /
-    ``bcm2``: gemm1 / gemm2 W load cache modifier (2 = nt). ``wide``: receive rows or a2
-    of 2 GiB or more: A of both GEMMs and the a2 stores from a 64-bit base per block."""
+def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
+    """The main path's mega kernel launcher for inter dim I; ``shape``:
+    ``mega_kernel``'s layer arguments (H, topk, e_local, token_shift, producers, lag,
+    xcds, npes). ``bcm1`` / ``bcm2``: gemm1 / gemm2 W load cache modifier (2 = nt).
+    ``wide``: receive rows or a2 of 2 GiB or more: A of both GEMMs and the a2 stores
+    from a 64-bit base per block."""
+    H, topk, e_local, npes = shape["H"], shape["topk"], shape["e_local"], shape["npes"]
+    token_shift = shape["token_shift"]
     BM = BLOCK_M
     NG, ND = I // NI, H // NO  # gemm1 / gemm2 tiles per block
     G1N, G2N = H // 128, I // 128  # 128-K scale groups of gemm1 / gemm2
@@ -242,10 +224,11 @@ def build_kernel(
     return mega_kernel(
         name=(
             f"a8w4_megamoe_ep_h{H}_i{I}_k{topk}_e{e_local}_t{token_shift}"
-            f"_p{producers}_l{lag}_r{'x'.join(map(str, ROWV))}_ni{NI}_no{NO}_pf{PF}"
+            f"_p{shape['producers']}_l{shape['lag']}_r{'x'.join(map(str, ROWV))}"
+            f"_ni{NI}_no{NO}_pf{PF}"
             + ("" if (bcm1, bcm2) == (2, 2) else f"_bcm{bcm1}{bcm2}")
             + (f"_lim{limit:g}".replace(".", "p") if limit else "")
-            + f"_x{xcds}_n{npes}"
+            + f"_x{shape['xcds']}_n{npes}"
             + ("_wide" if wide else "")
         ),
         params=PARAMS,
@@ -255,15 +238,8 @@ def build_kernel(
         down=gemm2,
         gate_tiles=NG,
         down_tiles=ND,
-        H=H,
-        topk=topk,
-        e_local=e_local,
-        token_shift=token_shift,
-        producers=producers,
-        lag=lag,
-        xcds=xcds,
-        npes=npes,
-        wide=wide,
         setup=setup,
         small_chunks=True,
+        wide=wide,
+        **shape,
     )

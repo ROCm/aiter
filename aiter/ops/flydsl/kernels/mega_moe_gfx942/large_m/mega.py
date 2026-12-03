@@ -1,16 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""large_M's tasks in the mega kernel (``mega.py``): GateUp and Down tiles of 256-row
-blocks, A and W staged through LDS (``gateup.py``, ``down.py``).
-
-Only GateUp(b, 0) waits for arrived[b]: it copies block b's A scales from recv_scale
-[rows, K/128] into recv_scale_t [K/128, rows] (a K block's scale load of 16 rows then
-touches one cache line instead of 16) and sets scaled[b], which the block's other GateUp
-tiles wait for. GateUp writes a2 through to memory (sc1) and both waits invalidate only
-the L1: all data a task waits for is in local memory, whose L2 lines are kept coherent by
-probes, and nothing reads it before it is written within a launch. Both skip the MFMAs of
-a block's 64-row packets past its valid rows and take the next ticket in their epilogue.
+"""large_M's tasks in the mega kernel: GateUp and Down tiles of 256-row blocks
+(``gateup.py``, ``down.py``). GateUp(b, 0) waits for arrived[b], transposes block b's A
+scales into recv_scale_t [K/128, rows] (one cache line per 16 rows' K block) and sets
+scaled[b] for the block's other tiles. Waits invalidate only the L1: every awaited write
+is in local memory, whose L2 lines probes keep coherent.
 """
 
 import flydsl.compiler as flyc
@@ -33,23 +28,11 @@ from .kloop import SORT_BLOCK_M, SharedTiles
 PARAMS = kernel_params(POINTERS[:6] + ["pGuIds"] + POINTERS[6:] + ["pRecvScaleT"])
 
 
-def build_kernel(
-    *,
-    H,
-    I,
-    topk,
-    e_local,
-    token_shift,
-    producers,
-    lag,
-    xcds,
-    npes,
-    swiglu_limit=0.0,
-    wide=False,
-):
-    """large_M's mega kernel launcher (``main.build_kernel``'s arguments): ``wide``
-    addresses the receive rows and a2 from a 64-bit base per block; ``swiglu_limit`` > 0
-    clamps gate and up (``gateup_task_emitter``)."""
+def build_kernel(*, I, swiglu_limit=0.0, wide=False, **shape):
+    """large_M's mega kernel launcher (``main.build_kernel``'s arguments; swiglu_limit >
+    0 clamps gate and up)."""
+    H, topk, e_local, npes = shape["H"], shape["topk"], shape["e_local"], shape["npes"]
+    token_shift = shape["token_shift"]
     KB = H // 128
     ARRIVED = layout(e_local, npes)["ARRIVED"]
     gateup = gateup_task_emitter(I, H, topk, e_local, float(swiglu_limit), wide)
@@ -63,9 +46,8 @@ def build_kernel(
 
     @flyc.jit
     def transpose_block_scales(t, block, expected, flag):
-        """GateUp tile 0: block's A scales from recv_scale [rows, KB] into pRecvScaleT
-        [KB, rows] (padding rows 0), then flag += 1. Thread t copies row t % 256, K
-        blocks [KB/2 (t // 256), +KB/2)."""
+        """GateUp tile 0: block's A scales [rows, KB] -> pRecvScaleT [KB, rows] (padding
+        0), then flag += 1; thread t copies half of row t % 256."""
         # An opaque copy of rows_cap: with rows_cap itself, LLVM merges the products
         # here and the GateUp's equal ones into a VGPR phi after this branch, and wraps
         # the GateUp's row-id and K-loop scale loads (their descriptor and soffset) in
@@ -191,9 +173,9 @@ def build_kernel(
     return mega_kernel(
         name=(
             f"a8w4_megamoe_large_h{H}_i{I}_k{topk}_e{e_local}_t{token_shift}"
-            f"_p{producers}_l{lag}"
+            f"_p{shape['producers']}_l{shape['lag']}"
             + (f"_lim{swiglu_limit:g}".replace(".", "p") if swiglu_limit else "")
-            + f"_x{xcds}_n{npes}"
+            + f"_x{shape['xcds']}_n{npes}"
             + ("_wide" if wide else "")
         ),
         params=PARAMS,
@@ -203,15 +185,6 @@ def build_kernel(
         down=down_task,
         gate_tiles=NG,
         down_tiles=down.n_tiles,
-        H=H,
-        topk=topk,
-        e_local=e_local,
-        token_shift=token_shift,
-        producers=producers,
-        lag=lag,
-        xcds=xcds,
-        npes=npes,
-        wide=wide,
         prefetch=True,
         # No packed FP32 VALU: without it LLVM packs the FP32 math into 421
         # v_pk_{mul,fma,add}_f32 (with 491 more v_mov_b32 and 51 more s_nop around
@@ -221,4 +194,6 @@ def build_kernel(
         # target-feature option (no compile hint carries one): llvm.passthrough
         # forwards the LLVM function attribute.
         attrs={"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]},
+        wide=wide,
+        **shape,
     )

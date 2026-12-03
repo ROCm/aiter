@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The K loop of the a8w4 GEMM tiles, and the dispatch to its row variants.
-
-W is streamed from HBM straight into VGPRs and its fd2 mxfp4 decoded to fp8 there; fp8 A
-goes through LDS.
+"""The K loop of the a8w4 GEMM tiles (W streamed from HBM into VGPRs and decoded there,
+fp8 A through LDS) and the dispatch to its row variants.
 """
 
 import flydsl.compiler as flyc
@@ -13,10 +11,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from .cvt import _fp4x8_to_fp8x8_fast, _fp8_lut_predelta, _perm_u32
 from .hw import _sched_fence
-from .mem import (
-    _global_i32_buffer_tiles,
-    _global_i32_buffer_view,
-)
+from .mem import _global_i32_buffer_tiles, _global_i32_buffer_view
 
 
 def _dispatch_rows(rowv, pads, run_rows):
@@ -54,15 +49,12 @@ def _masked_lds_store(atom, reg, dst, ok):
 
 
 def _make_core(
+    ctx,
     *,
     K,
     W_ROWS,
-    BM,
-    PF,
     bcm,
     cols,
-    lds_ptr,
-    LDS_BYTES,
     lane,
     tx,
     NT,
@@ -70,27 +62,21 @@ def _make_core(
     arg_ws,
     arg_a,
     a_num_bytes,
-    ARB=256,
     TR=False,
 ):
-    """Trace-time builder of the streamed-W K loop: fd2 mxfp4 W, each 32-K group
-    decoded with its scale folded in (the caller applies the per-channel exponent).
-
-    ``cols``: (key, n0, skey) of the 16-col W blocks this wave owns (``n0``: first W
-    row over all experts; ``skey`` groups the blocks sharing a scale dword). Returns
-    ``run(R, row_base16, hook, pre_a, post_a) -> acc[key][mi]`` (rmem f32x4, MFMA C
-    layout: lane L holds rows (L//16)*4 + v, column L%16; ``TR``: W is the MFMA A
-    operand, so lane L holds row L%16 and columns (L//16)*4 + v). ``row_base16(row)``:
-    16 B-unit index of A row ``row`` (past ``a_num_bytes``: reads 0); ``hook(acc, kt,
-    s)``: before MFMA step s of every tile; ``pre_a()``: after the W prefetch is issued,
-    before the first A load; ``post_a()``: after the first A tile's loads are issued.
-    ``ARB``: A bytes per row per K tile (128 / 256).
-
-    Each tile's W prefetch, the next A tile's LDS store and the one after's load go
-    between MFMA steps (``W_STEP`` / ``ST_STEP``); A fragments and B decodes run one step
-    ahead; the MFMAs of a tile's last step issue after the next tile's barrier, so the
-    new tile's A reads overlap MFMA work.
+    """Trace-time builder of the streamed-W K loop (fd2 mxfp4 W, each 32-K group decoded
+    with its scale folded in; the caller applies the per-channel exponent). ``ctx``: the
+    task context (BM, PF, the LDS, ARB A bytes per row per K tile); ``cols``: (key, n0,
+    skey) of the wave's 16-col W blocks (n0: first W row; skey: their scale dword).
+    Returns ``run(R, row_base16, hook, pre_a, post_a) -> acc[key][mi]`` (rmem f32x4 in
+    the MFMA C layout, lane L rows (L//16)*4 + v, column L%16; transposed with ``TR``).
+    ``row_base16(row)``: A row's 16 B-unit index; ``hook(acc, kt, s)``: before MFMA step
+    s; ``pre_a`` / ``post_a``: before the first A load / after its loads are issued.
+    The W prefetch, the next A tile's LDS store and the one after's load go between MFMA
+    steps; A fragments and B decodes run one step ahead.
     """
+    BM, PF, ARB, LDS_BYTES = ctx.BM, ctx.PF, ctx.ARB, ctx.LDS_BYTES
+    lds_ptr = ctx.lds_ptr
     TK = ARB  # K per tile (1 B per fp8 A element)
     KG = TK // 128
     assert KG >= 1, "a K tile holds whole 128-K W chunks"
@@ -142,11 +128,7 @@ def _make_core(
     def load_w(buf, kt):
         k128 = kt * fx.Int32(KG)
         for (k, g), r in buf["w"].items():
-            fx.copy(
-                w_atom,
-                fx.slice(w_tiles, (None, w_base[k] + (k128 + g) * 64)),
-                r,
-            )
+            fx.copy(w_atom, fx.slice(w_tiles, (None, w_base[k] + (k128 + g) * 64)), r)
         s_off = (k128 // 2) * 64  # 256-K scale block
         for sk, r in buf["s"].items():
             fx.copy(ws_atom, fx.slice(ws_tiles, (None, s_base[sk] + s_off)), r)
@@ -276,10 +258,8 @@ def _make_core(
         store_a(0)
         load_a(fx.Int32(1))
 
-        # The MFMAs of every tile's last step are issued after the next tile's barrier
-        # (their operands wait in a_def / b_def), so the A reads of the new tile overlap
-        # MFMA work instead of an idle pipe. Tile 0 "issues" a zero-A deferred step
-        # (adds 0).
+        # The MFMAs of every tile's last step issue after the next tile's barrier, so
+        # the new tile's A reads overlap MFMA work (tile 0 defers a zero-A step).
         a_def = [fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32) for _ in range(MR)]
         b_def = {k: fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32) for k in keys}
         for mi in range_constexpr(MR):

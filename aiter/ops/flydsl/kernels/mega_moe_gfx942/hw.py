@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gfx942 (MI300X, MI308X) facts the kernels rely on, and helpers tied to the wave / XCD
-structure.
-
-Grids sized from the GPU's CU count (persistent kernels, grid barriers) need the whole
-GPU: with fewer free CUs they deadlock instead of slowing down.
+"""gfx942 facts the kernels rely on and helpers tied to the wave / XCD structure. Grids
+sized from the CU count (persistent kernels, grid barriers) need the whole GPU: with
+fewer free CUs they deadlock instead of slowing down.
 """
 
 import inspect
@@ -67,17 +65,12 @@ def _opaque_tx(tx):
             T.i32, [_raw(tx)], "v_mov_b32 $0, $1", "=v,v", has_side_effects=True
         )
     )
-    return (
-        t,
-        t % 64,
-        _u(t // 64),
-    )
+    return t, t % 64, _u(t // 64)
 
 
 def _with_params(fn, params):
-    """``fn`` (taking keyword arguments) with the signature of ``params``: FlyDSL takes a
-    kernel's or a launcher's parameters, their types and their kernarg order from its
-    signature, and passes them by keyword."""
+    """``fn(**kwargs)`` with the signature of ``params``: FlyDSL takes a kernel's or a
+    launcher's parameters, types and kernarg order from it."""
     fn.__signature__ = inspect.Signature(
         [
             inspect.Parameter(n, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=t)
@@ -88,13 +81,10 @@ def _with_params(fn, params):
 
 
 def kernel_launcher(body, *, threads, name=None, params=None, grid=None, attrs=None):
-    """The FlyDSL kernel that runs ``body`` on workgroups of ``threads`` threads -> its
-    launcher, which takes the kernel's arguments, then (``grid`` None) the grid as an
-    i32 and the stream. The arguments are ``body``'s annotated parameters, or
-    ``params`` ((name, fx type) pairs, in kernarg order) for a ``body(**args)``.
-    ``name``: the kernel's (None: FlyDSL's, after ``body``); ``grid``: the workgroups,
-    an int or the name of the argument that holds them; ``attrs``: the kernel call's
-    value_attrs."""
+    """The FlyDSL kernel running ``body`` on workgroups of ``threads`` -> its launcher,
+    taking the kernel's arguments (``body``'s annotated parameters, or ``params`` (name,
+    fx type) pairs for a ``body(**args)``), the grid as an i32 unless ``grid`` (an int
+    or the name of the argument holding it), then the stream. ``attrs``: value_attrs."""
     if params is None:
         params = [
             (p.name, p.annotation) for p in inspect.signature(body).parameters.values()
@@ -113,15 +103,16 @@ def kernel_launcher(body, *, threads, name=None, params=None, grid=None, attrs=N
             grid=(workgroups, 1, 1), block=(threads, 1, 1), stream=a["stream"]
         )
 
-    return flyc.jit(_with_params(launch, params + [("stream", fx.Stream)]))
+    fn = flyc.jit(_with_params(launch, params + [("stream", fx.Stream)]))
+    fn.arg_names = [n for n, _ in params]  # host.launch_named's order
+    return fn
 
 
 def reload_kernargs(params, like=None):
-    """The kernel's arguments ``params`` (as ``kernel_launcher`` took them) read again from
-    the kernarg segment through an opaque base -> {name: value}: with loop-invariant
+    """The kernel's arguments ``params`` read again from the kernarg segment through an
+    opaque base -> {name: value} (pointers typed as in ``like``): with loop-invariant
     arguments LLVM hoists every task kind's address math out of a persistent kernel's
-    task loop and runs out of registers. A pointer argument takes the type of its value
-    in ``like``."""
+    task loop and runs out of registers."""
     # Raw intrinsic, asm and loads: FlyDSL 0.5.3 has no stable way to re-read a kernel
     # argument. Passing the args themselves raises the main kernel's SGPR spills from 9
     # to 151 and its VGPRs from 239 to 250 (gfx942 compile-only, every config).

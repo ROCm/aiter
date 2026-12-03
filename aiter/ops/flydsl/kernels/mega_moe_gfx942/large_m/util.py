@@ -89,8 +89,7 @@ class BufferTensor(fx.Tensor):
 
 
 def packet_view(ptr, count, rows, row_bytes):
-    """BufferTensor packets of ``count`` i32 over ``rows * row_bytes`` bytes from the
-    fx.Pointer ``ptr``."""
+    """BufferTensor packets of ``count`` i32 over ``rows * row_bytes`` B at ``ptr``."""
     tensor = fx.rocdl.make_buffer_tensor(
         fx.make_view(ptr, fx.make_layout(1, 1)),
         max_size=False,
@@ -123,8 +122,8 @@ def _fp8_fragment(word):
 
 
 def mfma_fp8(target, a, b, accumulate):
-    """target (4 x f32 registers) = a x b + (target if accumulate else 0) with one 16x16x32 FP8 MFMA; a and b are
-    i64 words of 8 FP8 values."""
+    """target (4 x f32) = a x b (+ target if accumulate), one 16x16x32 FP8 MFMA; a and b
+    are i64 words of 8 FP8 values."""
     if not accumulate:
         target.store(Vec.filled(4, 0.0, fx.Float32))
     atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.Float8E4M3FNUZ))
@@ -138,17 +137,15 @@ FD2_CHUNK_BYTES = 1024
 
 
 def fd2_lane_offsets(wave, lane):
-    """Byte voffsets (weights, scales) of the fd2 data replacing the 16 B fp8 unit a loader thread
-    loads: row lane % 16 of 32-K group wave % 2 * 2 + lane // 32, half lane // 16 % 2.
-    """
+    """Byte voffsets (weights, scales) of the fd2 data a loader thread loads: row lane %
+    16 of 32-K group wave % 2 * 2 + lane // 32, half lane // 16 % 2."""
     unit_lane = (wave % 2 * 2 + lane // 32) * 16 + lane % 16
     return unit_lane * 16 + lane // 16 % 2 * 8, unit_lane * 4
 
 
 def load_fd2(w_packet, scale_rsrc, voffsets, soffsets, k_block):
-    """[w0, w1, scale dword, scale dword] of a packet in K block `k_block`; soffsets: the packet's
-    wave-uniform (weights, scales) byte offsets. The 4th dword only keeps the stage 4 dwords.
-    """
+    """[w0, w1, scale dword, scale dword] of a packet in K block ``k_block``; soffsets:
+    its wave-uniform (weights, scales) byte offsets."""
     w = Vec(
         w_packet.load(
             voffset_bytes=voffsets[0],

@@ -1,17 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The GEMM tasks of the main and the small kernel, on ``kloop._make_core``'s K loop.
-
-gemm1 (``TR`` MFMA layout: lane L holds row L % 16 of a 16-row block): 128 inter cols
-(gate + up = 256 W rows) of a block's received fp8 rows, the accumulator rescaled at
-every 128-K group by the ratio of the row's consecutive x scales; then SiLU(gate) * up
-(with a swiglu limit: SiLU(min(gate, limit)) * clamp(up, -limit, limit)), quantized to
-fp8 a2 with one f32 scale per (row, 128 cols), written through.
-gemm2: NO out cols of a block's a2 rows, rescaled the same way by the a2 scales; then
-times the route weight, staged as a bf16 tile [R, NO] in LDS for the caller's scatter.
-
-Ratio tables in LDS (bytes from ``RATIO``, after the A double buffer): ratio[g][r] =
-s[r][g-1] / s[r][g] (ratio[0] = 1) and fin[r] = s[r][G-1]; a zero scale acts as 1.
+"""The GEMM tasks of the main and the small kernel on ``kloop._make_core``: gemm1 (128
+inter cols of gate + up, SiLU(gate) * up quantized to fp8 a2 per (row, 128 cols)) and
+gemm2 (NO out cols times the route weight, a bf16 tile in LDS for the caller's scatter);
+the accumulators rescale at each 128-K group by the ratio of consecutive scales (LDS
+tables from ``RATIO``; a zero scale acts as 1).
 """
 
 from types import SimpleNamespace
@@ -45,8 +38,7 @@ WT_AUX = CM_SC1  # a2 written through (a gemm2 task on another XCD may read it)
 
 
 def task_context(lds_ptr, H, I, E_LOCAL, BM, ARB, PF, NO, ROWV, LIMIT, LDS_BYTES):
-    """The trace-time constants (the arguments and the values derived from them) and
-    LDS views of a kernel's GEMM tasks (``LIMIT``: the swiglu limit, 0 for none)."""
+    """The trace-time constants and LDS views of a kernel's GEMM tasks."""
     k = SimpleNamespace(**locals())
     k.NOW, k.NC2 = NO // NW, NO // NW // 16
     k.RATIO, k.G1N, k.G2N = 2 * BM * ARB, H // 128, I // 128
@@ -72,10 +64,7 @@ def _ratio_store(k, item, G, raw=False):
     ratio = (g == 0).select(one, prv / cur_ok)
     _lds_f32_store_masked(k.lds_f32, k.RATIO // 4 + g * k.BM + rr, ratio, ok)
     _lds_f32_store_masked(
-        k.lds_f32,
-        k.RATIO // 4 + G * k.BM + rr,
-        cur,
-        ok & (g == G - 1),
+        k.lds_f32, k.RATIO // 4 + G * k.BM + rr, cur, ok & (g == G - 1)
     )
 
 
@@ -116,8 +105,7 @@ def _ratios(k, split, scale_src, G, R, srow_of, tx, raw=False):
 
 
 def _group_hook(k, acc_rows):
-    """The K loop's hook: at every 128-K group g, acc *= the rows' ratios
-    (``acc_rows(acc, g * BM)`` rescales acc by ratio[g])."""
+    """The K loop's hook: at every 128-K group g, acc *= the rows' ratios[g]."""
 
     def hook(acc, kt, s):
         kk = s * 32  # K offset of MFMA step s in the ARB-K tile
@@ -154,13 +142,11 @@ def gemm1_task(
     done,
     wide=False,
 ):
-    """gemm1 of rows [row0, row0 + n_valid) (a2 / its scales at the same rows; ``wide``:
-    ``a["a2"]`` addressed from row0's 64-bit base) on expert ``e``, inter cols [nb NI,
-    (nb + 1) NI), by ``thread`` (``task_thread``). A: ``a_src()`` -> (address, bytes),
-    row r's 16 B units from ``row_base16(r)``; x scales: ``scale_src()`` -> (address,
-    bytes), row r's from ``srow_of(r)``. ``wait()``: before the A loads (the W prefetch
-    in flight); ``split``: the ratio loads go before and their stores after the first A
-    tile's loads. ``done()``: wave 0 once a2 is written through."""
+    """gemm1 of rows [row0, row0 + n_valid) on expert ``e``, inter cols [nb NI, (nb + 1)
+    NI) (``wide``: a2 from row0's 64-bit base). A: ``a_src()`` -> (address, bytes), row
+    r's 16 B units at ``row_base16(r)``; x scales: ``scale_src()``, row r's at
+    ``srow_of(r)``. ``wait()``: before the A loads; ``split``: ratio loads before, their
+    stores after the first A tile's loads; ``done()``: wave 0 once a2 is written."""
     tx, lane, wave, lane_div_16, lane_mod_16 = thread
     H, I, BM, G1N, G2N = k.H, k.I, k.BM, k.G1N, k.G2N
     N2 = 2 * I
@@ -173,8 +159,7 @@ def gemm1_task(
     exps = {
         (gu, c, v): fx.Int32(
             _global_i32_at(
-                a["w1e"],
-                e * N2 + gu * I + col0 + c * 16 + lane_div_16 * 4 + v,
+                a["w1e"], e * N2 + gu * I + col0 + c * 16 + lane_div_16 * 4 + v
             )
         )
         for gu in range(2)
@@ -183,14 +168,11 @@ def gemm1_task(
     }
     arg_a, a_num_bytes = a_src()
     core = _make_core(
+        k,
         K=H,
         W_ROWS=k.E_LOCAL * N2,
-        BM=BM,
-        PF=k.PF,
         bcm=bcm,
         cols=cols,
-        lds_ptr=k.lds_ptr,
-        LDS_BYTES=k.LDS_BYTES,
         lane=lane,
         tx=tx,
         NT=NT,
@@ -198,7 +180,6 @@ def gemm1_task(
         arg_ws=a["w1s"],
         arg_a=arg_a,
         a_num_bytes=a_num_bytes,
-        ARB=k.ARB,
         TR=True,
     )
 
@@ -212,9 +193,10 @@ def gemm1_task(
                 )
 
     def epilogue(R, acc):
-        """dequant -> act(gate)*up in registers -> row amax over the lane's columns, the
-        4 lane groups and the NW waves (LDS [row][NW]) -> fp8 a2 + f32 scale per (row,
-        128 cols), written through."""
+        """dequant -> act(gate)*up -> row amax over the lane's columns, lane groups and
+        waves (LDS [row][NW]) -> fp8 a2 + f32 scale per (row, 128 cols), written
+        through.
+        """
         GPW = NI // 128  # quant groups per row of the task, waves per group
         WPG = NW // GPW
         MR = R // 16
@@ -328,14 +310,11 @@ def gemm2_task(
     lgkm_wait=False,
     raw_scales=False,
 ):
-    """gemm2 of a2 rows [row0, row0 + n_valid) on expert ``e``, out cols [nb NO, (nb + 1)
-    NO), by ``thread``: A ``a_src()`` -> (address, bytes) (row r's 16 B units from
-    ``row_base16(r)``), scales ``a["a2s"]`` (``a2s_bytes()`` bytes). ``before(R)``: first
-    in pre_a, -> data for ``weights`` / ``scatter``; ``wait()``: then (the W prefetch in
-    flight); ``split``: as gemm1_task's. ``weights(R, data, mi)``: the route weights of
-    this lane's rows (L//16)*4 + v of 16-row block mi; ``scatter(R, data)``: sends the
-    bf16 LDS tile [R, NO] (after a barrier; ``lgkm_wait``: an LDS wait before it).
-    ``raw_scales``: _ratio_store's ``raw``."""
+    """gemm2 of a2 rows [row0, row0 + n_valid) on expert ``e``, out cols [nb NO, (nb +
+    1) NO): A as gemm1_task's, scales ``a["a2s"]``. ``before(R)``: first in pre_a, ->
+    data for ``weights(R, data, mi)`` (the route weights of this lane's rows of 16-row
+    block mi) and ``scatter(R, data)`` (sends the bf16 LDS tile [R, NO]); ``wait`` /
+    ``split``: as gemm1_task's; ``raw_scales``: _ratio_store's ``raw``."""
     tx, lane, wave, lane_div_16, lane_mod_16 = thread
     H, I, BM, G2N, NO, NOW, NC2 = k.H, k.I, k.BM, k.G2N, k.NO, k.NOW, k.NC2
     col0 = nb * NO + wave * NOW
@@ -346,14 +325,11 @@ def gemm2_task(
     ]
     arg_a, a_num_bytes = a_src()
     core = _make_core(
+        k,
         K=I,
         W_ROWS=k.E_LOCAL * H,
-        BM=BM,
-        PF=k.PF,
         bcm=bcm,
         cols=cols,
-        lds_ptr=k.lds_ptr,
-        LDS_BYTES=k.LDS_BYTES,
         lane=lane,
         tx=tx,
         NT=NT,
@@ -361,7 +337,6 @@ def gemm2_task(
         arg_ws=a["w2s"],
         arg_a=arg_a,
         a_num_bytes=a_num_bytes,
-        ARB=k.ARB,
         TR=False,
     )
 

@@ -1,53 +1,21 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""MegaMoEGfx942: the EP4 / EP8 a8w4 MegaMoE layer for gfx942 (MI300X / MI325X,
-MI308X), shaped like MegaMoEV2, with its three paths:
+"""MegaMoEGfx942: the EP4 / EP8 a8w4 MegaMoE layer for gfx942 (MI300X / MI325X, MI308X),
+shaped like MegaMoEV2. main (``main.py``) and large_M (``large_m/``) run quant, prep,
+plan, the persistent mega kernel (``mega.py``) and finish per call, on shared row
+buffers; small_M (``small_m.py``) one kernel per decode-sized call, which needs the
+whole GPU. ``forward(..., counts=)`` takes the path ``route_policy`` (``routes.py``)
+picks for every rank's rows. Every rank builds the same instances in the same order and
+makes the same calls; a rank can receive every route, so none is dropped.
 
-- main (``main.py``) and large_M (``large_m/``), ``forward`` / ``forward_prequant``:
-  five kernels per call, ``comm.py``'s x quant, count exchange and routing plan, the
-  persistent mega kernel (``mega.py``: P2P dispatch, GEMM1 and GEMM2 of each block as its
-  rows arrive, BF16 atomics into the source ranks' outputs) and ``comm.py``'s finish
-  barrier; no co-residency needed. The main path streams W into VGPRs on 128-row blocks;
-  large_M stages A and W through LDS on 256-row blocks and skips the MFMAs of padding
-  rows (faster from about 1000 tokens per rank). An instance with large_M holds both, on
-  the same x, receive rows, output rows and GEMM1 output (``host.RowBuffers``).
-- small_M (``small_m.py``), ``forward_small_m``: one kernel per call for decode-sized
-  batches. Every local expert owns fixed slots, so a route takes its row with one atomic,
-  and the combine sums each token's rows in slot order. It spins on its peers inside the
-  kernel, so it needs the whole GPU: nothing may run on another stream at the same time.
-
-``forward(..., counts=)`` runs a call on the path ``route_policy`` (``routes.py``,
-measured per device and layer) picks for every rank's rows (the same list on every
-rank); ``route()`` tells it beforehand. Without counts a call runs the instance's path
-(``set_large_m_enabled``, as on MegaMoEV2).
-
-Layers (``eligible``): DeepSeek-V4-Flash's (H 4096, I 2048, 256 experts, top-6),
-MiMo-V2.6-Flash's (the same, top-8) and DeepSeek-V4.1-Flash's (H 5120, I 2304, 384
-experts, top-6), over 8 or 4 EP ranks. ``experts`` may count redundant copies of experts
-(sglang's ``--ep-num-redundant-experts``, up to half the layer's, a multiple of
-world_size in all): the kernels see experts per rank only.
-
-Every rank builds the same instances in the same order (after MORI shmem is initialized)
-and makes the same calls, as with MegaMoEV2. A rank receives at most every route of every
-rank, so no route is dropped. The main path's buffers at max_tok_per_rank 2048 / 4096 /
-8192 / 16384 (EP8, top-6; EP4 about half, top-8 about 4/3): 0.42 / 0.82 / 1.63 / 3.24 GiB
-of the MORI heap plus 0.21 / 0.41 / 0.81 / 1.62 GiB of device memory; large_M's are about
-the same, and 16384 is the largest (the plan's slices). Receive rows past 2 GiB get
-kernels that address them from a 64-bit base per block. small_M takes 0.18 GiB of the
-heap at 128 tokens per rank; its fixed slots stay below 2 GiB up to 2040 tokens per rank
-(1088 on DeepSeek-V4.1-Flash). A capacity past these is refused before any symmetric
-allocation.
-
-Weights: the standard aiter a16w4 preshuffle, converted once per layer by
-``prepare_weights`` (``weights.py``); a layer is still ``(w1, w1_scale, w2, w2_scale)``.
-
-Numerics: the main path and small_M keep each GEMM accumulator in units of the current
-128-K group's scale and rescale it by the ratio of consecutive scales, so along K a row's
-x scales must not fall more than about 2^99 below an earlier group's (the accumulator
-would overflow); activations after RMSNorm and the gemm1 outputs are far inside this.
-Every FP8 quantizer scales a group by max(amax, 2^-117) / 240: below the floor, 240 /
-amax would overflow FP32.
+Buffers: the main path at max_tok_per_rank 2048 / 4096 / 8192 / 16384 (EP8, top-6; EP4
+about half, top-8 about 4/3) takes 0.42 / 0.82 / 1.63 / 3.24 GiB of the MORI heap plus
+0.21 / 0.41 / 0.81 / 1.62 GiB of device memory, large_M about the same; small_M 0.18 GiB
+at 128 tokens per rank. A capacity the kernels cannot address is refused before any
+allocation. Numerics: the GEMM accumulators rescale by the ratio of consecutive 128-K
+group scales (a row's x scales must not drop by more than about 2^99 along K); every FP8
+quantizer scales by max(amax, 2^-117) / 240.
 """
 
 from contextlib import nullcontext
@@ -58,33 +26,25 @@ from . import weights as _weights
 from .protocol import BUFFER_BYTES_MAX, EP_SIZES, layer_takes
 from .routes import LARGE_M, MAIN, ROUTES, SMALL_M, RoutePolicy, policy_for
 
-# The gfx942 GPUs this build runs, CUs -> XCDs: MI300X / MI325X (8 XCDs of 38 CUs) and
-# MI308X (4 XCDs of 20 CUs). The kernels size their persistent grids by the CUs and map
-# their 8 per-XCD task queues onto the XCDs (atomic._home_queue).
+# gfx942 GPUs, CUs -> XCDs (the grids and the 8 per-XCD task queues follow them)
 _XCDS = {304: 8, 80: 4}
 
 
 def device_cus():
-    """The current device's CUs (``multi_processor_count``, which the grids get), not
-    ``chip_info.get_cu_num()``: CU_NUM, set to pick tuned configs, may name another
-    GPU, and the XCD count and the route policy must be the device's own."""
+    """The current device's CUs (which the grids get; not CU_NUM, which may name another
+    GPU to pick tuned configs)."""
     return torch.cuda.get_device_properties(
         torch.cuda.current_device()
     ).multi_processor_count
 
 
-# a8w4: mxfp4 experts in the fd2 form (``prepare_weights``)
-
-
 def eligible(
     *, world_size, model_dim, inter_dim, experts, topk, quant="a8w4", act="silu"
 ):
-    """Whether this build runs the layer: gfx942 with 304 CUs (MI300X / MI325X) or 80
-    (MI308X), EP4 or EP8 and the MoE layer of DeepSeek-V4-Flash (H 4096, I 2048, 256
-    experts, top-6), MiMo-V2.6-Flash (the same with top-8) or DeepSeek-V4.1-Flash (H 5120,
-    I 2304, 384 experts, top-6), a8w4 with a rank's w1 below 2 GiB (the GEMM cores address
-    W with i32 offsets). ``experts`` may add redundant copies of experts, up to half the
-    layer's own count, as long as world_size divides the sum."""
+    """Whether this build runs the layer: gfx942 with 304 or 80 CUs, EP4 / EP8, a8w4
+    silu, the MoE layer of DeepSeek-V4-Flash, MiMo-V2.6-Flash or DeepSeek-V4.1-Flash
+    (``protocol.layer_takes``; up to half as many redundant experts, world_size dividing
+    the sum), a rank's w1 below 2 GiB (i32 W offsets)."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     if world_size not in EP_SIZES or experts % world_size or quant != "a8w4":
@@ -105,19 +65,12 @@ def _on(stream):
 
 
 class MegaMoEGfx942:
-    """One rank's EP4 / EP8 a8w4 MoE layer. Construction is collective: every rank
-    builds the same instances in the same order after MORI shmem is initialized.
-    A call runs on the current stream (or ``stream``) of the layer's device: a call made
-    while another device is current is refused.
-
-    ``small_m_enabled`` builds small_M, which takes up to max(``small_m_mtprs``)
-    tokens per rank. ``large_m_enabled`` builds large_M next to the main path, on the
-    same receive rows, output rows and GEMM1 output. Both are off by default.
-    ``forward(..., counts=)`` runs each call on the path ``route_policy`` (default:
-    ``routes.policy_for`` this device and layer) picks for every rank's rows; a call
-    without them runs large_M, or the main path after ``set_large_m_enabled(False)``.
-    ``check_route`` (debugging) has every call compare the ranks' paths first
-    (``_check_route``)."""
+    """One rank's EP4 / EP8 a8w4 MoE layer (construction is collective); a call runs on
+    the current stream (or ``stream``) of the layer's device. ``small_m_enabled`` builds
+    small_M (up to max(``small_m_mtprs``) tokens per rank), ``large_m_enabled`` large_M
+    next to the main path; both off by default. A call without counts runs large_M, or
+    main after ``set_large_m_enabled(False)``. ``check_route`` (debugging) has every
+    call compare the ranks' paths first."""
 
     def __init__(
         self,
@@ -220,10 +173,8 @@ class MegaMoEGfx942:
             self._small = SmallMRuntime(layer, self.world_size * small_mtpr)
 
     def _check_capacities(self, layer, large_on, small_mtpr):
-        """Refuse a capacity whose buffers the kernels cannot address before the first
-        collective allocation: every rank raises, and none keeps symmetric buffers.
-        -> the receive rows the extend paths need (with large_M, the larger of its and
-        the main path's)."""
+        """Refuse a capacity the kernels cannot address before the first collective
+        allocation -> the receive rows the extend paths need."""
         from .host import ExtendRuntime
 
         rows = ExtendRuntime.check_capacity(layer, False)
@@ -239,9 +190,8 @@ class MegaMoEGfx942:
 
     @staticmethod
     def prepare_weights(w1, w1_scale, w2, w2_scale, *, quant="a8w4"):
-        """One layer's local experts in the standard aiter a16w4 preshuffle (w1
-        shuffled with gate_up=False) -> ``(w1, w1_scale, w2, w2_scale)`` in the fd2 form
-        the kernels read. Load time, once per layer."""
+        """One layer's local experts in aiter's a16w4 preshuffle (w1 with gate_up=False)
+        -> ``(w1, w1_scale, w2, w2_scale)`` in the kernels' fd2 form, once per layer."""
         if quant != "a8w4":
             raise ValueError(f"quant={quant!r}: MegaMoEGfx942 runs a8w4")
         return _weights.prepare_weights(w1, w1_scale, w2, w2_scale)
@@ -263,8 +213,8 @@ class MegaMoEGfx942:
         return W
 
     def _check_weights(self, w1, w1_scale, w2, w2_scale):
-        """The kernels read the weights through raw pointers: ``prepare_weights``'
-        output for this rank's experts, contiguous on the layer's device."""
+        """``prepare_weights``' output for this rank's experts, contiguous on its
+        device."""
         E, H, I = self.experts // self.world_size, self.model_dim, self.inter_dim
         want = (
             ("w1", w1, (E, 2 * I, H // 2)),
@@ -300,8 +250,7 @@ class MegaMoEGfx942:
 
     @property
     def small_m_mtpr(self):
-        """Largest per-rank token count ``forward_small_m`` accepts: 0 when the path is
-        off."""
+        """Largest per-rank token count ``forward_small_m`` accepts (0: off)."""
         return self._small_mtpr
 
     @property
@@ -309,24 +258,19 @@ class MegaMoEGfx942:
         return self._large is not None
 
     def set_large_m_enabled(self, enabled):
-        """MegaMoEV2's switch between large_M and the main path for the next
-        ``forward`` / ``forward_prequant`` calls without counts; False also keeps
-        large_M out of ``route``'s picks. Every rank must make the same choice. An
-        instance built with large_M holds both (on the same buffers); one built without
-        it holds the main path only."""
+        """MegaMoEV2's switch between large_M and the main path for calls without counts
+        (False also keeps large_M out of ``route``'s picks); the same on every rank."""
         if enabled and self._large is None:
             raise RuntimeError("the large-input path is not built (large_m_enabled)")
         self._large_on = self._large_choice = bool(enabled)
 
     def route(self, counts=None, *, max_tokens=None, prequant=False):
-        """The path ``forward`` (with ``prequant``: ``forward_prequant``, which has no
-        small_M) runs a call on: ``routes.SMALL_M``, ``MAIN`` or ``LARGE_M``.
-        ``counts``: the rows every EP rank passes in the call (graph padding included),
-        the same list on every rank, so that every rank takes the same path;
-        ``route_policy`` picks it. ``max_tokens`` instead: the busiest rank's rows only
-        (as MegaMoEV2 takes them), every rank counted as passing as many. Neither: the
-        instance's path, large_M unless ``set_large_m_enabled(False)``. small_M takes
-        only calls within its capacity, large_M only once built and not turned off."""
+        """The path (``routes.SMALL_M``, ``MAIN`` or ``LARGE_M``) ``forward`` (with
+        ``prequant``: ``forward_prequant``, no small_M) runs a call on:
+        ``route_policy``'s pick for ``counts``, every EP rank's rows (the same list on
+        every rank), or for ``max_tokens`` on every rank (MegaMoEV2's form); neither:
+        the instance's path.
+        """
         if counts is None and max_tokens is None:
             return LARGE_M if self._large_on else MAIN
         if counts is not None and max_tokens is not None:
@@ -376,9 +320,8 @@ class MegaMoEGfx942:
         return route, busiest
 
     def _check_route(self, route):
-        """``check_route=True`` (debugging): the ranks' paths compared over
-        torch.distributed's default group, when it spans the EP ranks and outside graph
-        capture, so that ranks given different counts raise instead of hanging."""
+        """``check_route=True``: the ranks' paths compared over torch.distributed's
+        default group (outside graph capture), so that differing counts raise."""
         import torch.distributed as dist
 
         if (
@@ -400,8 +343,7 @@ class MegaMoEGfx942:
 
     def _routes(self, x, topk_ids, wts):
         """The routes as int32 ids (out-of-range ids -1) and f32 weights."""
-        # The kernels take raw pointers and launch on the current device's stream: the
-        # current device and every input must be this layer's.
+        # The kernels launch on the current device's stream with raw pointers.
         if torch.cuda.current_device() != self.dev.index:
             raise ValueError(
                 f"the current device is cuda:{torch.cuda.current_device()}, the layer "
@@ -442,11 +384,10 @@ class MegaMoEGfx942:
         slice_output=True,
         mask_invalid_slots=None,
     ):
-        """x bf16 [T, H], wts f32 [T, topk], topk_ids int32 (or int64) [T, topk]. Returns
-        bf16 [T, H], a view of an internal buffer that the next call overwrites. The
-        path: ``route``, else the one ``route(counts, max_tokens=)`` picks (every EP
-        rank's rows, the same on every rank). Invalid ids are always skipped, so
-        ``mask_invalid_slots`` has no effect; the output is always sliced to T rows."""
+        """x bf16 [T, H], wts f32 [T, topk], topk_ids int32 (or int64) [T, topk] -> bf16
+        [T, H], a view of a buffer the next call overwrites, on ``route`` or the path
+        ``route(counts, max_tokens=)`` picks. Invalid ids are always skipped and the
+        output always sliced (``mask_invalid_slots`` / ``slice_output``: no effect)."""
         T = int(x_bf16.shape[0])
         if T > self.mtpr:
             raise ValueError(f"{T} rows: at most max_tok_per_rank={self.mtpr}")
@@ -478,11 +419,8 @@ class MegaMoEGfx942:
         stream=None,
         slice_output=True,
     ):
-        """``forward`` on x already quantized per 1x128: x_q float8_e4m3fnuz [T, H] and
-        x_scale f32 [T, H / 128], on the main path or large_M. A row's scales must stay
-        within the span the module docstring gives (about 2^99 below an earlier group's
-        at most). As ``forward``, the output is always sliced to T rows
-        (``slice_output`` has no effect)."""
+        """``forward`` on x already quantized per 1x128 (x_q float8_e4m3fnuz [T, H],
+        x_scale f32 [T, H / 128]), on the main path or large_M."""
         T, H = x_q.shape
         if T > self.mtpr:
             raise ValueError(f"{T} rows: at most max_tok_per_rank={self.mtpr}")
@@ -506,11 +444,8 @@ class MegaMoEGfx942:
     def forward_small_m(
         self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True
     ):
-        """MegaMoEV2's small-input call: the small kernel. ``max_tokens``: the most rows
-        of this call on any EP rank, the same on every rank; on MI308X (80 CUs) it also
-        picks the small kernel's variant (``small_m.SMALL_KEY_CU80_TINY`` up to
-        ``small_m.SMALL_TINY_ROWS`` rows). As ``forward``, the output is always sliced
-        to this rank's rows (``slice_output`` has no effect)."""
+        """MegaMoEV2's small-input call; ``max_tokens``: the most rows on any rank (the
+        same on every rank), which on MI308X also picks the kernel variant."""
         if self._small is None:
             raise RuntimeError("the small-input path is off (small_m_enabled)")
         if x_bf16.dtype != torch.bfloat16:

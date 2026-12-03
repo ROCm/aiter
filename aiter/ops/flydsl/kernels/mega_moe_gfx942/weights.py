@@ -1,21 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Weights of MegaMoEGfx942: the standard aiter a16w4 preshuffle -> the fd2 form the
-kernels read, once per layer at load time (no rank communication).
-
-Input, this rank's E experts of one layer:
-  w1        [E, 2I, H/2]  fp4x2 / uint8, rows [gate (I); up (I)], preshuffled with
-                          ``shuffle_weight_a16w4(w1, 16, False)``
-  w2        [E, H, I/2]   fp4x2 / uint8, ``shuffle_weight_a16w4(w2, 16, False)``
-  w*_scale  e8m0 per 1x32 K group, ``shuffle_scale_a16w4(s, E, False)``
-Output, still four tensors (``prepare_weights``):
-  w1, w2    the nibbles k0..k7 of each dword as bytes (k_j | k_{j+4} << 4), -0 -> +0
-  w*_scale  per 32-K group min(channel max code - group code, 11) * 8, followed by the
-            per-output-channel max e8m0 codes (int32 [E, 2I] / [E, H]; ``tail_exp``)
-The kernels' FP8 operands are then exactly the input's MXFP4 values: a group within
-2^11 of its output channel's largest scale decodes exactly, and the decode flushes a
-group further below to 0, so such a group must hold only zeros (ValueError otherwise).
-A NaN scale (0xFF) is refused as well: the fd2 form has no NaN.
+"""aiter's a16w4 preshuffle (w1 [E, 2I, H/2] with gate_up=False, w2 [E, H, I/2], e8m0
+scales per 1x32 K group) -> the kernels' fd2 form, once per layer: per dword the nibbles
+k0..k7 as bytes (k_j | k_{j+4} << 4, -0 -> +0); scales min(channel max code - group
+code, 11) * 8, then the per-output-channel max codes (``tail_exp``). A group more than
+2^11 below its channel's largest scale decodes to 0, so it must hold only zeros; NaN
+scales are refused.
 """
 
 import torch
@@ -31,15 +21,10 @@ def _fast_decode(w_u8):
 
 
 def _predelta(w_u8, scale_u8):
-    """-> (fd2 scales, int32 per-output-channel max e8m0 code ``max_code``) from the
-    standard preshuffled W / e8m0 scale bytes: scale byte -> min(max_code - code, 11) * 8.
-    The kernels decode a group with max_code - code > 11 to 0, so its W must be all zero
-    (ValueError otherwise).
-
-    W bytes are (N/16, K/128, klane 4, nlane 16, 16 B): 16 B = the 32-K group
-    kg = k128*4 + klane of column n = n16*16 + nlane. Scale bytes are (N/32, K/256,
-    klane 4, nlane 16, kpack 2, npack 2): column n32*32 + npack*16 + nlane, group
-    k256*8 + kpack*4 + klane."""
+    """-> (fd2 scales, int32 per-output-channel max code ``max_code``) from the
+    preshuffled W / e8m0 scale bytes: scale -> min(max_code - code, 11) * 8 (a group
+    past 11 decodes to 0, so its W must be all zero). W bytes are (N/16, K/128, klane 4,
+    nlane 16, 16 B), scales (N/32, K/256, klane 4, nlane 16, kpack 2, npack 2)."""
     NT = w_u8.shape[0] * w_u8.shape[1]  # all experts' output channels
     K = w_u8.numel() * 2 // NT
     G = K // 32
@@ -62,8 +47,8 @@ def _predelta(w_u8, scale_u8):
 
 
 def prepare_weights(w1, w1_scale, w2, w2_scale):
-    """One layer's experts in the standard preshuffle -> ``(w1, w1_scale, w2, w2_scale)``
-    in fd2 form (see the module docstring). w1 [E, 2I, H/2], w2 [E, H, I/2]."""
+    """One layer's experts in the standard preshuffle -> the fd2 form (module
+    docstring)."""
     E, n2, hk = w1.shape
     if w2.shape[0] != E or w2.shape[1] != hk * 2 or w2.shape[2] * 2 != n2 // 2:
         raise ValueError(f"w1 {tuple(w1.shape)} and w2 {tuple(w2.shape)} do not match")

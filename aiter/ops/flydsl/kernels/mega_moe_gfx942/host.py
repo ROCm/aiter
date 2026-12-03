@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Host side of the MegaMoEGfx942 kernels: compiled launchers (one per builder, device
-and compile-time key, launched on the current stream through
-``tensor_shim._run_compiled``), the MORI symmetric buffers, and ``ExtendRuntime``, the
-main path and large_M of one rank."""
+"""Host side: compiled launchers (one per builder, device and key), MORI symmetric
+buffers, and ``ExtendRuntime``, the main path and large_M of one rank."""
 
 import functools
 from dataclasses import dataclass
@@ -48,9 +46,14 @@ def launch(fn, *args, pointers=False):
     _run_compiled(fn, *map(arg, args), current_stream_arg())
 
 
+def launch_named(fn, values):
+    """Launch ``fn`` with its ``arg_names`` looked up in ``values`` (tensors as
+    pointers)."""
+    launch(fn, *[values[n] for n in fn.arg_names], pointers=True)
+
+
 def symmetric(shape, dtype):
-    """A zeroed tensor in the MORI symmetric heap (collective: every rank allocates the
-    same tensors in the same order)."""
+    """A zeroed tensor in the MORI symmetric heap (collective)."""
     from mori.shmem import mori_shmem_create_tensor
 
     t = mori_shmem_create_tensor(shape, dtype)
@@ -79,9 +82,8 @@ def barrier_all():
 
 @dataclass(frozen=True)
 class Layer:
-    """One rank's MoE layer, as every path builds from it: ``mtpr`` is
-    max_tok_per_rank, ``swiglu_limit`` 0 for none; ``cus`` / ``xcds``: the GPU's CUs
-    and XCDs."""
+    """One rank's MoE layer: ``mtpr`` max_tok_per_rank, ``swiglu_limit`` 0 for none,
+    ``cus`` / ``xcds`` the GPU's."""
 
     rank: int
     world_size: int
@@ -100,19 +102,16 @@ class Layer:
 
     @property
     def token_shift(self):
-        """Bits of a token of this rank (max_tok_per_rank rounded up to a power of
-        two)."""
+        """Bits of a token of this rank (max_tok_per_rank up to a power of two)."""
         return max((self.mtpr - 1).bit_length(), 1)
 
 
 class RowBuffers:
-    """The big buffers of the extend paths, which an instance's main path and large_M
-    share: in the MORI heap the receive rows (fp8 x [rows, H], its f32 scales [rows, H /
-    128], down ids, route weights [rows]) and the bf16 output [tokens, H]; in device
-    memory this rank's fp8 x [tokens, H] and scales, GEMM1's fp8 output [rows, I] and its
-    rows * I / 128 f32 scales (by row for the main path, by group for large_M). Safe to
-    share: a call runs one path, and every call starts with a count exchange all ranks
-    enter and ends with a finish barrier after every rank's mega kernel. Collective."""
+    """The extend paths' big buffers, shared by an instance's main path and large_M (a
+    call runs one path, between a count exchange and a finish barrier all ranks enter):
+    in the MORI heap the receive rows (fp8 x, scales, down ids, route weights) and the
+    bf16 output; in device memory fp8 x, GEMM1's fp8 output and its scales. Collective.
+    """
 
     def __init__(self, rows, tokens, model_dim, inter_dim):
         H, I = model_dim, inter_dim
@@ -129,9 +128,8 @@ class RowBuffers:
         self.a2_scale = torch.empty(rows * self.groups, dtype=torch.float32, device=dev)
 
     def take(self, rows, tokens):
-        """Views of the first ``rows`` receive rows and ``tokens`` output rows: what a
-        path of that capacity would allocate (``a2_scale`` [rows, I / 128] by row,
-        ``a2_scale_t`` [I / 128, rows] by group, the same values)."""
+        """Views of the first ``rows`` receive rows and ``tokens`` output rows (a2_scale
+        by row, a2_scale_t by group: the same values)."""
         if rows > self.rows or tokens > self.tokens:
             raise ValueError(
                 f"{rows} receive rows / {tokens} tokens: the shared buffers hold "
@@ -153,11 +151,9 @@ class RowBuffers:
 
 
 class ExtendRuntime:
-    """The main path (``large`` False) or large_M of one rank: per call, on the current
-    stream, ``comm.py``'s quant, prep and plan, the mega kernel with the path's GEMM
-    tasks (``main.py`` / ``large_m/mega.py``) and ``comm.py``'s finish. ``rows``: a
-    ``RowBuffers`` to use (shared with the other path) instead of its own. Construction
-    is collective (MORI symmetric buffers)."""
+    """The main path (``large`` False) or large_M of one rank: quant, prep, plan, the
+    mega kernel and finish per call on the current stream; ``rows``: a ``RowBuffers``
+    shared with the other path. Construction is collective."""
 
     @staticmethod
     def block_m(large):
@@ -168,9 +164,9 @@ class ExtendRuntime:
 
     @staticmethod
     def check_capacity(layer, large):
-        """-> the worst-case receive rows: every route of every rank to this rank, plus
-        one partial block per local expert. Refuses a max_tok_per_rank whose rows
-        overflow send_info's (wide) row field or whose routes overflow a plan slice."""
+        """-> the worst-case receive rows (every route to this rank, plus a partial
+        block per expert); refuses rows past send_info's row field or routes past the
+        plan."""
         bm = ExtendRuntime.block_m(large)
         tcap = 1 << layer.token_shift
         rows = layer.world_size * tcap * layer.topk + layer.e_local * bm
@@ -195,9 +191,8 @@ class ExtendRuntime:
         self.tcap = tcap = 1 << L.token_shift
         self.s_cap = S = self.check_capacity(L, large)
         self.nblk = S // bm
-        # Receive rows or a2 past the i32 offsets of one descriptor (whose masked lanes
-        # must stay out of range) or send_info's row field: the kernels address them per
-        # block and the plan packs wide rows.
+        # Rows or a2 past one descriptor's i32 offsets or send_info's row field: the
+        # kernels address them per block and the plan packs wide rows.
         self.wide = S > 1 << comm.ROW_BITS or S * max(H, I) >= OOB_OFFSET
         o = comm.layout(L.e_local, L.world_size)
         shared = (rows or RowBuffers(S, tcap, H, I)).take(S, tcap)
@@ -209,18 +204,13 @@ class ExtendRuntime:
             n: peer_table(t, L.rank, L.world_size)
             for n, t in {**peers, "ws": self.ws, "out": self.out}.items()
         }
-        self.ws_table = tab["ws"]
         dev = self.ws.device
 
         def zeros(n):
             return torch.zeros(n, dtype=torch.int32, device=dev)
 
         routes = tcap * L.topk
-        self.route_idx, self.plan = zeros(routes), zeros(o["PLAN_INTS"])
-        self.num_valid, self.calls = zeros(1), zeros(1)
-        self.sched = zeros(comm.SCHED_EXPECTED + 3 * self.nblk)
-        # the mega kernel's arguments of every call (main.PARAMS /
-        # large_m.mega.PARAMS pick theirs)
+        # the kernels' arguments of every call, by name
         self.args = {
             "pRecvA": peers["recv_a"],
             "pRecvScale": peers["recv_scale"],
@@ -235,33 +225,32 @@ class ExtendRuntime:
             "pPeerW": tab["recv_w"],
             "pPeerWs": tab["ws"],
             "pWs": self.ws,
-            "pSched": self.sched,
-            "pNumValid": self.num_valid,
+            "pSched": zeros(comm.SCHED_EXPECTED + 3 * self.nblk),
+            "pNumValid": zeros(1),
             "pExpertIds": zeros(self.nblk),
             "pGuIds": zeros(S),
             "pSendRoute": zeros(routes),
             "pSendInfo": zeros(routes),
+            "pRouteIdx": zeros(routes),
+            "pPlan": zeros(o["PLAN_INTS"]),
+            "pCalls": zeros(1),
             "me": L.rank,
             "num_blocks": self.nblk,
+            "s_cap": S,
+            "num_slices": PRODUCERS * 8,
         }
         if large:
             # GateUp's A scales, transposed block by block from recv_scale
             scale_t = torch.empty((H // 128, S), dtype=torch.float32, device=dev)
             self.args["pRecvScaleT"] = scale_t
         d, npes, e_local = dev.index, L.world_size, L.e_local
+        ep = {"E_LOCAL": e_local, "NPES": npes}
         self.quant_k = launcher(comm.mega_quant_kernel, d, H=H)
-        self.prep_k = launcher(
-            comm.compile_ep_prep, d, E_LOCAL=e_local, NPES=npes, block_m=bm
-        )
+        self.prep_k = launcher(comm.compile_ep_prep, d, **ep, block_m=bm)
         self.plan_k = launcher(
-            comm.compile_ep_plan,
-            d,
-            E_LOCAL=e_local,
-            NPES=npes,
-            block_m=bm,
-            wide=self.wide,
+            comm.compile_ep_plan, d, **ep, block_m=bm, wide=self.wide
         )
-        self.finish_k = launcher(comm.mega_finish_kernel, d, E_LOCAL=e_local, NPES=npes)
+        self.finish_k = launcher(comm.mega_finish_kernel, d, **ep)
         key = {
             "H": H,
             "I": I,
@@ -279,11 +268,9 @@ class ExtendRuntime:
             from .large_m import mega as engine
         else:
             from . import main as engine
-        self.params = [n for n, _ in engine.PARAMS]
         self.mega_k = self.mega_big_k = launcher(engine.build_kernel, d, **key)
-        # main: from BLOCK_M * E_LOCAL / 8 tokens on this rank (uniform routing: an
-        # expert's rows span several blocks) the blocks of an expert re-read its W:
-        # cache gemm1's W, and gemm2's with cache modifier 1.
+        # main: from BLOCK_M * E_LOCAL / 8 tokens (an expert's rows span several blocks,
+        # which re-read its W) cache gemm1's W, and gemm2's with cache modifier 1.
         self.big_tokens = bm * e_local // 8
         if not large:
             self.mega_big_k = launcher(engine.build_kernel, d, **key, bcm1=0, bcm2=1)
@@ -291,9 +278,8 @@ class ExtendRuntime:
         self.grid = min(L.cus, mega_grid(H, I, S, bm, PRODUCERS))
 
     def forward(self, x, ids, wts, W, x_scale=None):
-        """x bf16 [T, H] (or fp8 with ``x_scale``), ids int32 / wts f32 [T, topk]
-        (ids out of [0, experts) are no route); ``W`` the weights dict. Returns bf16 [T,
-        H], a view of the output buffer (valid until the next call)."""
+        """x bf16 [T, H] (or fp8 with ``x_scale``), ids int32 / wts f32 [T, topk] ->
+        bf16 [T, H], a view of the output buffer (valid until the next call)."""
         L, T, H = self.layer, x.shape[0], self.layer.model_dim
         quant = x_scale is None
         if quant:
@@ -307,40 +293,9 @@ class ExtendRuntime:
             src = x.contiguous() if quant else None
             launch(self.quant_k, src, x8, xs, out, T, int(quant), -(-waves // 4))
         routes = T * L.topk
-        a = self.args
-        launch(
-            self.prep_k,
-            ids,
-            self.route_idx,
-            self.ws,
-            self.ws_table,
-            self.num_valid,
-            self.sched,
-            self.plan,
-            self.calls,
-            routes,
-            L.rank,
-            self.s_cap,
-            pointers=True,
-        )
-        launch(
-            self.plan_k,
-            ids,
-            self.route_idx,
-            self.plan,
-            self.ws,
-            a["pSendRoute"],
-            a["pSendInfo"],
-            a["pGuIds"],
-            a["pDownIds"],
-            a["pExpertIds"],
-            self.sched,
-            routes,
-            L.rank,
-            self.s_cap,
-            PRODUCERS * 8,
-            pointers=True,
-        )
+        a = {**self.args, "pTopkIds": ids, "num_routes": routes}
+        launch_named(self.prep_k, a)
+        launch_named(self.plan_k, a)
         call = {
             "pX": x8,
             "pXScale": xs,
@@ -351,11 +306,9 @@ class ExtendRuntime:
             "pW2": W["w2"],
             "pW2Scale": W["w2_scale"],
             "pW2Exp": W["w2_exp"],
-            "num_routes": routes,
             "num_tokens": T,
+            "i32_grid": self.grid,
         }
-        args = [call[n] if n in call else a[n] for n in self.params]
-        mega = self.mega_big_k if T >= self.big_tokens else self.mega_k
-        launch(mega, *args, self.grid, pointers=True)
-        launch(self.finish_k, self.ws, self.ws_table, self.calls, L.rank)
+        launch_named(self.mega_big_k if T >= self.big_tokens else self.mega_k, a | call)
+        launch(self.finish_k, a["pWs"], a["pPeerWs"], a["pCalls"], L.rank)
         return out

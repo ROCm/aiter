@@ -1,18 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MegaMoEGfx942 (the gfx942 EP4 / EP8 a8w4 MegaMoE) accuracy and performance on 8 (or,
-with ``--world 4``, 4) GPUs, every output against an fp32 reference with the clamp.
-
-The layer is DeepSeek-V4-Flash's MoE; ``--model`` takes another of ``MODELS`` and
-``--redundant R`` adds R experts (sglang's ``--ep-num-redundant-experts``); a layer
-``eligible()`` refuses is skipped. The test's instance holds every path (main and large_M
-on the same buffers, small_M), so each path starts on buffers another one wrote; "alone"
-is the main path of an instance without large_M. The test functions' docstrings say what
-each checks; test_mega_moe_gfx942 runs every path (main / large_M also on x quantized
-beforehand: "pq") eagerly and as a CUDA graph, and "auto", the path every rank's rows
-pick, on ranks with different token counts (one none), padding rows, invalid slots and a
-NaN row. The ranks spawn once per configuration (``--world``, ``--model`` and
-``--redundant`` take lists; ``--world 4``: GPUs 0-3 of HIP_VISIBLE_DEVICES).
+"""MegaMoEGfx942 accuracy and performance on 8 (``--world 4``: 4) GPUs, every output
+against an fp32 reference. One instance holds every path (main and large_M on shared
+buffers, small_M; "alone": main without large_M), run eagerly and as a CUDA graph on ranks
+with different token counts, padding rows, invalid slots and a NaN row; the test
+functions' docstrings say what else each checks. ``--world``, ``--model`` and
+``--redundant`` take lists (one spawn per configuration).
 
     python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py
     HIP_VISIBLE_DEVICES=2,3,4,5 python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py \\
@@ -404,7 +397,9 @@ def _expected_route(tokens, mega, prequant):
 @benchmark()
 def test_mega_moe_gfx942(tokens, graph):
     """``tokens``: rows per rank (the same tuple on every rank); ``graph``: replay a
-    captured CUDA graph instead of eager calls."""
+    captured CUDA graph instead of eager calls. Paths: main and large (also on x
+    quantized beforehand: "pq"), small, "auto" (the path the ranks' rows pick), "alone".
+    """
     rank, layers = _STATE["rank"], _STATE["layers"]
     seed = _STATE["case"] = _STATE.get("case", 0) + 2
     inputs = _make_inputs(tokens, rank, seed)
@@ -847,7 +842,7 @@ def _worker(rank, port, args):
         for mtpr in args.mtpr:
             # main and large_M on one instance's buffers
             _STATE["layers"] = {
-                "large": _layer(rank, weights, mtpr, small=False, large=True),
+                "large": _layer(rank, weights, mtpr, small=False, large=True)
             }
             rows += [
                 test_mega_moe_gfx942_capacity(mtpr, routing) for routing in args.routing

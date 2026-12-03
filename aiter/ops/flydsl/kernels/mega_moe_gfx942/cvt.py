@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Number format conversions on registers.
-
-f32 -> fp8 (FNUZ) packing for the epilogues, and the fd2 decode of the mxfp4
-weights into fp8 MFMA operands with its per-channel scale factor.
+"""Register format conversions: f32 -> fp8 (FNUZ) packing, and the fd2 decode of the
+mxfp4 weights into fp8 MFMA operands with its per-channel scale factor.
 """
 
 import flydsl.expr as fx
@@ -75,18 +73,12 @@ def _quant_fp8(vals, lanes):
 
 
 # ---- fp4 -> fp8 decode of the fd2 weights -------------------------------------------
-# W stays E2M1/E8M0. Output channel n is normalized by 2**(max_exp[n]-127-5)
-# (``_channel_factor``, applied in the epilogue); per 32-K group the remaining
-# 2**(5-delta), delta = max_exp - group_exp, is folded into an 8-entry
-# E2M1-magnitude -> FP8-FNUZ byte table (``_fp8_lut_predelta``) so each nibble
-# decodes with one v_perm.
-#
-# W and scales are pre-transformed by ``weights.prepare_weights``: each dword holds
-# (k_j, k_{j+4}) in byte j (low, high nibble) and no -0 nibble, so even nibbles decode
-# straight to K 0..3 and odd nibbles to K 4..7 (no interleave v_perm), and the sign is
-# bit 3 of the nibble moved to bit 7 (no sign-table v_perm). The scale byte already
-# holds min(delta, 11) * 8; groups below 2**-11 of the channel max (delta > 11) hold
-# only zeros (``prepare_weights`` refuses other weights), so they decode to 0.
+# Output channel n is normalized by 2**(max_exp[n]-127-5) (``_channel_factor``, in the
+# epilogue); per 32-K group the remaining 2**(5-delta), delta = max_exp - group_exp, is
+# folded into an 8-entry E2M1 -> FP8-FNUZ byte table (``_fp8_lut_predelta``), one v_perm
+# per 4 nibbles. ``weights.prepare_weights`` puts (k_j, k_{j+4}) in byte j of a dword
+# (no interleave v_perm), moves the sign to bit 7 (no sign-table v_perm) and stores
+# min(delta, 11) * 8 as the scale byte (groups past 11 hold only zeros).
 
 
 def _perm_u32(hi, lo, sel):

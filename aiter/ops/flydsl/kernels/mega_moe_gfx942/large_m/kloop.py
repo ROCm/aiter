@@ -1,17 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The K loop of large_M's GEMM tasks (GateUp and Down): a block of 256 sorted rows times
-256 W rows on a 2x4 wave grid, A and B staged through LDS.
-
-Per K block of 128, A's rows (fp8, 128 B each) fill a 32 KiB LDS tile in four 64-row
-packets, and B's 256 rows (a8w4's fd2 MXFP4, decoded to fp8 with each 32-K group's scale
-folded in on the way into LDS) another 32 KiB. 2 waves along M (128 rows) x 4 along N (64
-W rows: four 16-row N slices); B is read for the whole K block at stage 0 ("held"), A
-streams one 64-row packet per stage, and each packet of the next K block is written to
-LDS one stage after its load. The MFMAs of a pair (an M slice x two N slices) run into
-partial accumulators, which the next pair's MFMAs retire into the accumulators times the
-K block's A scale. The stages past a block's valid rows skip their MFMAs.
+"""The K loop of large_M's GEMM tasks: 256 sorted rows x 256 W rows on a 2x4 wave grid,
+per K block of 128 A (fp8) and B (fd2 MXFP4 decoded to fp8, 32-K group scales folded
+in) staged through 32 KiB LDS tiles each. B is read for the whole K block at stage 0
+("held"), A streams one 64-row packet per stage; each pair's MFMAs run into partial
+accumulators that the next pair's retire times the A scale. Stages past a block's valid
+rows skip their MFMAs.
 """
 
 import flydsl.compiler as flyc
@@ -72,8 +67,7 @@ def stage_pairs(stage):
 
 
 def threads(tid):
-    """(lane, wave, group, wave_m, wave_n) of thread ``tid``: wave_m (= group, wave
-    uniform) along M, wave_n along N."""
+    """(lane, wave, group, wave_m, wave_n) of thread ``tid`` (wave_m = group)."""
     lane = tid % 64
     wave = tid // 64
     group = _uniform(tid // 256)
@@ -81,9 +75,8 @@ def threads(tid):
 
 
 def sorted_ids(p_sorted_ids, num_blocks, block, num_tokens, topk):
-    """(route_ids, decode) of ``block``'s sorted IDs ((slot << 24) | token, padding
-    rows an invalid token or slot): route_ids(rows) loads the IDs of the block's
-    ``rows``, decode(id) -> (token, valid)."""
+    """(route_ids, decode) of ``block``'s sorted IDs ((slot << 24) | token):
+    route_ids(rows) loads the IDs of its ``rows``, decode(id) -> (token, valid)."""
     rsrc = _rsrc_of(p_sorted_ids, num_blocks * (SORT_BLOCK_M * 4))
 
     def route_ids(rows):
@@ -134,18 +127,14 @@ def k_loop(
     b_parity,
     rows,
 ):
-    """The K loop of one task; returns (accum, finish). ``group``: the thread's wave
-    group (``threads``); ``addresses``: its ``lds_addresses``; ``a_packet`` /
-    ``b_packet``: BufferTensor packets of A (16 B) and the fd2 W (8 B); ``a_offsets``:
-    the byte voffsets of the four A rows this thread copies (out of range for padding
-    rows); ``sa_offsets``: of the A scales [K/128, rows_cap] of its eight M slices'
-    rows; ``sb_rsrc``: the fd2 scales of the task's W rows; ``fd2_voffsets``:
-    ``util.fd2_lane_offsets``; ``w_soffsets`` / ``s_soffsets`` / ``b_parity``: the
-    wave-uniform byte offsets of B packet q's 16-row group of W and of its scales, and
-    the group's parity; ``rows``: the block's valid rows (wave uniform). ``accum`` [4,
-    32] holds the f32 accumulators of M slice m and N slice n in column ``acc_index(m,
-    n)`` (lane: row lane % 16, 4 consecutive columns from (lane // 16) * 4) once
-    ``finish()`` ran."""
+    """The K loop of one task -> (accum, finish). ``group`` / ``addresses``: the
+    thread's wave group and ``lds_addresses``; ``a_packet`` / ``b_packet``: BufferTensor
+    packets of A (16 B) and fd2 W (8 B); ``a_offsets``: the voffsets of this thread's
+    four A rows (out of range for padding); ``sa_offsets``: of its M slices' A scales;
+    ``sb_rsrc``: the W scales; ``w_soffsets`` / ``s_soffsets`` / ``b_parity``: B packet
+    q's W and scale offsets and parity; ``rows``: the block's valid rows. Once
+    ``finish()`` ran, ``accum`` [4, 32] holds M slice m x N slice n in column
+    ``acc_index(m, n)``."""
     KB = K // TILE_K
     b_write, a_write, a_read, b_read = addresses
 
@@ -178,8 +167,7 @@ def k_loop(
         gpu.barrier()
         _sched_fence()
 
-    # The streamed operand (A) stages all four packets of the next block, the held one
-    # (B) two slots.
+    # A (streamed) stages all four packets of the next block, B (held) two slots.
     s_stage = fx.make_rmem_tensor(fx.make_layout((4, 4), (1, 4)), fx.Int32)
     h_stage = fx.make_rmem_tensor(fx.make_layout((4, 2), (1, 4)), fx.Int32)
     # held column slice * 2 + half_k for the four held slices of the current block.
@@ -202,8 +190,7 @@ def k_loop(
         )
 
     def write_h(packet, value, k_parity=0):
-        """k_parity: parity of the K block of ``value`` (it picks the scale byte, with
-        the 16-row group's parity)."""
+        """k_parity: the K block's parity (with the group's, picks the scale byte)."""
         lds_view(lds, b_write + (B_BASE + packet * PACKET_DWORDS)).store(
             decode_fd2(value, (k_parity * 2 + b_parity[packet]) * 0x01010101)
         )
@@ -221,8 +208,7 @@ def k_loop(
     last_pair = stage_pairs(3)[3]
 
     def retire_element(pair, slot, index):
-        """Element ``index`` (of 8) of ``pair``'s partials (slots 2 slot + {0, 1}, scale
-        ``slot``) into accum."""
+        """Element ``index`` (of 8) of ``pair``'s partials into accum."""
         target = accum[None, acc_index(pair[0], pair[1][index // 4])]
         element = index % 4
         target[element] = fx.fma(
@@ -234,8 +220,7 @@ def k_loop(
     def issue_pairs(stage, streamed, previous):
         """The MFMAs of a stage's four pairs, each retiring the pair before it."""
         for pair_id, (m_slice, n_pair) in enumerate(stage_pairs(stage)):
-            # Every pair of a stage alternates partial slots: entries
-            # pair_id % 2 * 2 + {0, 1}.
+            # A stage's pairs alternate partial slots pair_id % 2 * 2 + {0, 1}.
             base = pair_id % 2 * 2
             for k_step in range_constexpr(4):
                 half_k, word = divmod(k_step, 2)
@@ -261,9 +246,8 @@ def k_loop(
             previous = (m_slice, n_pair)
 
     def retire(pair, scale=None, active=None):
-        """``pair`` (partial slots 2, 3, scale 1 unless ``scale``) into accum, in no MFMA
-        shadow; with ``active``, only where it holds (the accumulators keep their values
-        elsewhere)."""
+        """``pair`` (partial slots 2, 3, scale 1 unless ``scale``) into accum outside
+        any MFMA shadow; with ``active``, only where it holds."""
         last_m, last_n = pair
         final_scale = Vec(partial_scale[None, 1].load())[0] if scale is None else scale
         for inner in range_constexpr(2):
@@ -277,15 +261,13 @@ def k_loop(
                 )
 
     def retire_tail():
-        """Past the valid rows no MFMA retires the last pair of the last stage with valid
-        rows; retire it, then zero its slots, which the next pair retires as the skipped
-        last pair."""
+        """Retire the last pair of the last stage with valid rows (no MFMA past the rows
+        does), then zero its slots for the next pair."""
         if rows <= 3 * PACKET_ROWS:
-            # Every candidate gets the FMAs: branches that differ only in the target
-            # become a dynamic accum index (scratch) in LLVM. Stages 0 and 1 hold valid
-            # rows when they lie below the tail, so they keep their values by a select: a
-            # scale of 0 would still add a NaN or inf partial (of the tail's rows). Stage
-            # 2 is the tail or holds only padding rows, so a scale of 0 does there.
+            # Every candidate gets the FMAs (branches differing only in the target
+            # become a dynamic accum index, scratch, in LLVM). Stages 0 and 1 keep valid
+            # rows by a select (a scale of 0 would still add a NaN partial); stage 2
+            # takes 0.
             scale = Vec(partial_scale[None, 1].load())[0]
             for stage in range_constexpr(3):
                 tail = (rows > stage * PACKET_ROWS) & (
@@ -304,8 +286,7 @@ def k_loop(
         retire_tail()
         previous = last_pair
         for stage in range_constexpr(4):
-            # packet 3 is this K block's, the others K block k_next's (unused when
-            # clamped)
+            # packet 3 is this K block's, the others K block k_next's
             if const_expr(stage == 0):
                 write_s(3)
             else:
@@ -355,8 +336,7 @@ def k_loop(
         # The last pair has no later MFMA shadow.
         retire_tail()
         retire(last_pair)
-        # Pairs with group 1's last K-loop barrier: after it no wave reads the A/B tiles
-        # any more.
+        # Pairs with group 1's last K-loop barrier (no wave reads the tiles after it).
         if group == 0:
             barrier()
 

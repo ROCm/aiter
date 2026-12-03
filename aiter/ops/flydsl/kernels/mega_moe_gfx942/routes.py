@@ -1,20 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Which path a MegaMoEGfx942 call runs, from the rows every EP rank passes in it.
-
-The paths run different protocols, so every rank must take the same one: the caller
-passes the rows of every rank (the same list on every rank, as sglang's DP counts are)
-and ``RoutePolicy.pick`` decides from them alone: small_M up to ``small_max`` rows on the
-busiest rank (and the small-input capacity); the main path up to ``main_max`` rows on the
-busiest rank and ``main_total`` over all ranks (its time follows the routes it receives);
-large_M above (its time follows the 256-row blocks of the busiest rank, at least one per
-local expert: on MI308X, DeepSeek-V4.1-Flash on 4 ranks, about 4.4 ms per layer from 128
-to 4096 rows per rank, against 3.5 ms on main while one rank prefills: 4096, 2, 2, 2).
-
-The thresholds are measured per (CUs, EP ranks, H, I, experts per rank, top-k) by
-``bench_mega_moe_gfx942.py --tune``. A layer without a row takes the row of the same
-layer with the nearest experts per rank, else its device's default.
+"""Which path a MegaMoEGfx942 call runs, from every EP rank's rows (the same list on
+every rank, as sglang's DP counts are): small_M up to ``small_max`` on the busiest rank,
+main up to ``main_max`` there and ``main_total`` over all ranks, large_M above (on
+MI308X, DeepSeek-V4.1-Flash EP4: about 4.4 ms per layer from 128 to 4096 rows per rank,
+against 3.5 ms on main while one rank prefills: 4096, 2, 2, 2). The thresholds are
+measured per (CUs, EP ranks, H, I, experts per rank, top-k) by
+``bench_mega_moe_gfx942.py --tune``; a layer without a row takes the nearest one's.
 """
 
 from dataclasses import dataclass
@@ -35,9 +28,9 @@ class RoutePolicy:
     main_total: int = UNBOUNDED
 
     def pick(self, counts, *, small_rows=0, large=True):
-        """The path of a call whose EP ranks pass ``counts`` rows (a rank without rows
-        passes one padding row); ``small_rows``: small_M's capacity (0: no small_M);
-        ``large``: whether large_M may run."""
+        """The path of a call whose ranks pass ``counts`` rows (no rows: one padding
+        row); ``small_rows``: small_M's capacity (0: none); ``large``: large_M may run.
+        """
         rows = [max(int(c), 1) for c in counts]
         busiest, total = max(rows), sum(rows)
         if busiest <= min(self.small_max, small_rows):
@@ -55,7 +48,7 @@ _TUNED = {
     # 12290 rows over the ranks (4096 x 3 + 2: 6.0 vs 6.5 ms) and wherever one rank
     # prefills (8192, 2, 2, 2: 5.4 vs 6.2 ms); large_M from 16384 (8192, 8192, 2, 2:
     # 7.9 vs 8.1 ms). Uniform routing would move the bound to about 10.7k rows.
-    (80, 4, 5120, 2304, 96, 6): RoutePolicy(512, UNBOUNDED, 14338),
+    (80, 4, 5120, 2304, 96, 6): RoutePolicy(512, UNBOUNDED, 14338)
 }
 # The devices' defaults (not measured for the layer): on MI300X / MI325X large_M is
 # faster than the main path from about 1000 tokens per rank (DeepSeek-V4-Flash, 8 ranks,
@@ -64,8 +57,7 @@ _DEFAULT = {304: RoutePolicy(main_max=1024), 80: RoutePolicy(512, 2048)}
 
 
 def policy_for(*, cus, world_size, model_dim, inter_dim, experts, topk):
-    """The measured RoutePolicy of a layer, else that of the same layer with the nearest
-    experts per rank, else the device's default."""
+    """The layer's measured RoutePolicy, else its nearest one's, else the device's."""
     local = experts // world_size
     key = (cus, world_size, model_dim, inter_dim, local, topk)
     if key in _TUNED:

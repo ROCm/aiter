@@ -1,20 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The mega kernel of the main path and large_M (gfx942): dispatch, GEMM1 and GEMM2 (with
-the combine) in one persistent launch, after ``comm.py``'s prep and plan.
-
-Workgroups take task tickets from 8 per-XCD queues until all are empty. Each queue holds
-an eighth of the blocks and:
-  [0, producers / 8)  producers: P2P-write this rank's routes in the order the
-                      destinations' queues need them (the plan's send list), then add
-                      each route to arrived[its block] on its destination;
-  then                units of the GEMM1 tiles of block pair u and the GEMM2 tiles of pair
-                      u - lag, so GEMM2 and its combine traffic run under later GEMM1s.
-GEMM1(b) waits until arrived[b] reaches the routes block b receives and counts its tiles
-done; GEMM2(b) waits until all GEMM1 tiles of b are done. A ticket scan takes any queue's
-untaken producer ticket before a compute ticket (so every producer runs), and a task only
-waits for lower tickets of its queue or for producers, which never wait: the grid needs
-no co-residency. The engines (``main.py``, ``large_m/mega.py``) supply the GEMM tasks.
+"""The persistent mega kernel of the main path and large_M: dispatch, GEMM1 and GEMM2
+(with the combine) in one launch. Workgroups take tickets from 8 per-XCD queues, each an
+eighth of the blocks: first producers (P2P-write this rank's routes in the plan's send
+order, then add each to arrived[block] on its destination), then units of GEMM1(pair u)
+and GEMM2(pair u - lag). A task waits only for lower tickets of its queue or producers,
+which never wait, so the grid needs no co-residency. ``main.py`` / ``large_m/mega.py``
+supply the GEMM tasks.
 """
 
 from types import SimpleNamespace
@@ -38,8 +30,7 @@ from .mem import _load_i32, _rsrc_of, buffer_rsrc_at, raw_load, raw_store
 
 # Routes per producer wave between two signals.
 CHUNK = 8
-# sc0 nt sc1: written through to the destination, so a vmcnt wait covers visibility
-# before the signal.
+# sc0 nt sc1: written through, so a vmcnt wait covers visibility before the signal.
 P2P_AUX = 19
 # Past every descriptor used here; stays out of range after adding a tile-local offset.
 OOB_OFFSET = 0x7FFF0000
@@ -54,8 +45,7 @@ SCALARS = ("num_routes", "num_tokens", "me", "num_blocks")
 
 
 def kernel_params(pointers):
-    """The kernel's arguments in kernarg order: ``pointers`` (fx.Pointer), then the
-    i32 scalars."""
+    """The kernel's arguments in kernarg order: ``pointers``, then the i32 scalars."""
     return tuple((n, fx.Pointer) for n in pointers) + tuple(
         (n, fx.Int32) for n in SCALARS
     )
@@ -91,16 +81,12 @@ def mega_kernel(
     attrs=None,
 ):
     """The mega kernel's launcher (512 threads per workgroup, about one per CU).
-
-    ``params``: the kernel's arguments (``kernel_params``); ``shared``: the LDS struct,
-    an i32 array ``ab`` whose words 0 .. 2 the ticket scan and the producers use between
-    tasks; ``block_m``: rows per block. ``gate(t, block, tile, expert)`` / ``down``: the
-    GEMM1 / GEMM2 task of a tile (``gate_tiles`` / ``down_tiles`` per block), ``t`` the
-    task's arguments ``a``, ``tid`` / ``lane`` / ``wave``, ``lds``, ``sched`` (i64),
-    ``rows_cap``, ``state`` (``setup(lds)``, called once) and ``prefetch_hook()``; a task
-    returns the ticket it took in its epilogue with the hook (-1: none), which the next
-    ticket scan uses with ``prefetch``. ``wide``: receive rows or a2 past 2 GiB (a 64-bit
-    base per route row in the producers' x stores, send_info's wide row field).
+    ``shared``: the LDS struct, whose i32 array ``ab`` words 0 .. 2 the ticket scan and
+    the producers use between tasks. ``gate(t, block, tile, expert)`` / ``down``: the
+    GEMM1 / GEMM2 task of a tile (``gate_tiles`` / ``down_tiles`` per block), ``t`` its
+    arguments ``a``, ``tid`` / ``lane`` / ``wave``, ``lds``, ``sched``, ``rows_cap``,
+    ``state`` (``setup(lds)``) and ``prefetch_hook()``; a task returns the ticket it
+    took in its epilogue (-1: none). ``wide``: receive rows or a2 past 2 GiB.
     """
     # A closure value: FlyDSL's cache key holds closure scalars but not the module
     # globals that nested functions read.
@@ -148,27 +134,20 @@ def mega_kernel(
             )
 
         def take_ticket(after_task=False, prefetched=None):
-            """(queue, ticket) of this workgroup's next task; ticket -1 when every queue
-            is empty. ``prefetched``: wave 0's ticket of the home queue taken during the
-            previous task (possibly past its end). Without one, untaken producer tickets
-            of any queue come before compute tickets: a GEMM1 may wait for every
-            producer, so with fewer workgroups than the queues need (a grid on some XCDs
-            only) producers left in another queue would never run. Producer tasks
-            prefetch nothing, so the workgroup that takes the last producer scans again
-            after it, and none is left."""
+            """(queue, ticket) of this workgroup's next task (ticket -1: all queues
+            empty). ``prefetched``: wave 0's home-queue ticket taken during the previous
+            task. Without one, untaken producer tickets of any queue come first: a GEMM1
+            may wait for every producer, which a grid on some XCDs only would otherwise
+            never run."""
             if const_expr(after_task):
-                # The previous task's last LDS reads are done before the slots are
-                # overwritten.
+                # The previous task's last LDS reads are done.
                 gpu.barrier()
             # Wave-uniform branches only around barriers (a lane-divergent one lets LLVM
             # move the barrier).
             if wave == 0:
-                # This XCD's queue first (its blocks then share the XCD's L2), the
-                # others once it is empty. Plain loads find the queues that may still
-                # hold tasks: once all are handed out, the leftover workgroups exit
-                # after one round of loads instead of contending atomics (an atomic per
-                # leftover workgroup, even on the home queue only, slows the tasks
-                # still running).
+                # This XCD's queue first (its blocks share the XCD's L2). Plain loads
+                # find the open queues: once all are handed out, the leftover workgroups
+                # exit without contending atomics, which slow the tasks still running.
                 home = _home_queue(xcds) & (queues - 1)
                 cand = home
                 got = fx.Int32(-1)
@@ -255,20 +234,15 @@ def mega_kernel(
                     return expert >> e_shift
                 return fx.Int32(fx.Uint32(expert) // e_local)
 
-            # The send list is sorted by when the destinations' queues need the routes.
-            # Producer workgroup ``index`` sends its chunks index, index + producers, ...
-            # of CHUNK routes, its waves taking the next one from a counter in LDS word
-            # 2: all producers send the earliest blocks first, and a workgroup's waves
-            # finish together. (One global counter for all 128 producer waves measured
-            # the same, with its atomics on the ticket counters' cache line. Sending
-            # faster, the previous chunk's stores retiring under this chunk's loads,
-            # measured slower overall: the first blocks' GEMM1s then run against more
-            # memory and power contention.)
+            # Producer workgroup ``index`` sends chunks index, index + producers, ... of
+            # the send list (sorted by when the destinations need the routes), its waves
+            # taking the next from LDS word 2. (One global counter measured the same;
+            # retiring a chunk's stores under the next chunk's loads measured slower:
+            # the first GEMM1s then run against more memory and power contention.)
             chunks = (num_routes + (CHUNK - 1)) // CHUNK
             span = CHUNK
             if const_expr(small_chunks):
-                # A call of fewer than CHUNK routes per producer wave sends spans of
-                # that many: every wave sends, each fewer routes.
+                # Fewer than CHUNK routes per producer wave: every wave sends fewer.
                 waves = producers * 8
                 span = _uniform((num_routes + (waves - 1)) // waves)
                 span = (span < CHUNK).select(span, fx.Int32(CHUNK))
@@ -334,8 +308,7 @@ def mega_kernel(
                     row = info & ((1 << info_row_bits) - 1)
                     dest = ok.select(expert_rank(info >> info_row_bits), fx.Int32(0))
                     if const_expr(wide):
-                        # a route not sent: an empty descriptor drops the stores, so
-                        # their offsets are the same for every route
+                        # a route not sent: an empty descriptor drops its stores
                         a_dst = peer_rsrc(
                             0, dest, ok.select(fx.Int32(H), fx.Int32(0)), row=row
                         )
@@ -386,40 +359,36 @@ def mega_kernel(
                 chunk = index + producers * _uniform(claimed)
 
         def prefetch_hook():
-            """Epilog hook taking the next ticket of the home queue while the epilogue
-            runs: the task has no waits left, so holding a ticket cannot delay one it
-            depends on. Returns (hook, holder of wave 0's ticket)."""
+            """Epilog hook taking the home queue's next ticket (the task has no waits
+            left) -> (hook, holder of wave 0's ticket)."""
             holder = []
 
             def hook():
                 queue_addr = sched + fx.Int64((_home_queue(xcds) & (queues - 1)) * 4)
                 taken = fx.Int32(-1)
                 if wave == 0:
-                    # Read back only at the next take_ticket: the epilogue's own loads
-                    # retire it on the way.
+                    # Read back at the next take_ticket (the epilogue's loads retire
+                    # it).
                     taken = lane0_add(lane, queue_addr, 1)
                 holder.append(taken)
 
             return hook, holder
 
         def run_task(queue, ticket):
-            """Runs a task; returns the ticket prefetched during it (wave 0; -1 if
-            none)."""
+            """Runs a task -> the ticket prefetched during it (wave 0; -1: none)."""
             next_ticket = fx.Int32(-1)
             if ticket < queue_producers:
                 produce(queue * queue_producers + ticket)
             else:
                 index = ticket - queue_producers
                 first, stride, own = queue_layout(queue)
-                # Groups of ``pair`` blocks; their GEMM1 (GEMM2) tasks alternate between
-                # the blocks tile by tile, so neighbouring blocks of one expert read each
-                # W tile at about the same time.
+                # Groups of ``pair`` blocks, their tasks alternating tile by tile: both
+                # blocks of a group read each W tile at about the same time.
                 groups = (own + (pair - 1)) // pair
                 gate_tasks, down_tasks = pair * gate_tiles, pair * down_tiles
                 group_tasks = gate_tasks + down_tasks
                 lead = (groups < lag).select(groups, fx.Int32(lag))
-                # GEMM1 of the first ``lead`` groups; then units of GEMM1(group u) and
-                # GEMM2(group u - lead); then the GEMM2 of the last ``lead`` groups.
+                # GEMM1 of the first ``lead`` groups, then GEMM1(u) + GEMM2(u - lead).
                 in_head = index < gate_tasks * lead
                 mid = index - gate_tasks * lead
                 unit_of = mid // group_tasks
@@ -479,10 +448,8 @@ def mega_kernel(
             sched = fx.Int64(fx.ptrtoint(a["pSched"]))
             rows_cap = a["num_blocks"] * block_m
 
-        # A workgroup takes its next ticket in the epilogue of its task (``prefetch``),
-        # when that task waits for nothing more: a task still only waits for tickets
-        # that running workgroups hold (or for producers, which never wait), and the
-        # ticket's atomic latency hides under the epilogue.
+        # ``prefetch``: the next ticket is taken in the task's epilogue, when the task
+        # waits for nothing more (its atomic latency hides under the epilogue).
         queue, ticket = take_ticket()
         while ticket >= 0:
             rebind()

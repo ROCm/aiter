@@ -1,18 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""large_M's GateUp task: 256 sorted rows x 128 gate + 128 up columns of one expert, with
-SiLU(gate) * up (clamped by swiglu_limit) quantized to FP8 per (row, 128 columns), scale
-max(amax, 2^-117) / 240, into a2 [blocks * 256, I] at the sorted row (scales [I/128,
-blocks * 256]): Down's input.
-
-A is the received fp8 rows, gathered by sorted ID ((slot << 24) | token; padding rows
-hold an invalid token or slot), with scales [K/128, rows]; W is a8w4's fd2 w1 [E, 2I,
-K/2] (gate rows, then up rows). The K loop is ``kloop.k_loop``'s, its B packets gate0,
-gate1, up0, up1 (64 rows each), so that every wave's gate (and up) columns are
-contiguous. Row maxima meet in LDS across the waves along N, and the FP8 tile goes
-through LDS so that every dwordx4 store writes 8 full rows x 128 B; the stores are
-written through (sc1), so other XCDs see them after a vmcnt wait.
+"""large_M's GateUp task: 256 sorted rows x 128 gate + 128 up columns of one expert;
+SiLU(gate) * up (clamped by swiglu_limit) quantized to FP8 per (row, 128 columns) into
+a2 [blocks * 256, I] (scales [I/128, blocks * 256]), written through (sc1) from LDS in
+8 full rows x 128 B per dwordx4 store. B packets gate0, gate1, up0, up1 (64 rows each)
+keep every wave's gate (and up) columns contiguous.
 """
 
 import functools
@@ -58,16 +51,12 @@ STORE_AUX = 16
 def gateup_task_emitter(
     inter_dim, hidden_dim, topk, e_local, swiglu_limit=0.0, wide=False
 ):
-    """One GateUp task for use inside a kernel. Returns SimpleNamespace(n_tiles, emit);
-    emit(lds, pA, pB, pC, pScaleC, pScaleA, pScaleB, pSortedIds, num_tokens, num_blocks,
-    block, n_tile, expert, tid, epilog_hook, rows) runs N tile ``n_tile`` of ``block``
-    (rows of ``expert``); ``lds``: a ``kloop.SharedTiles``; ``num_tokens``: the rows of
-    A; ``epilog_hook()`` runs after the K loop; ``rows``: the block's valid rows (wave
-    uniform), whose 64-row packets past them skip their MFMAs.
-    swiglu_limit > 0: SiLU(min(gate, limit)) * clamp(up, -limit, limit), as
-    DeepSeek-V4 and aiter's silu_clamped.
-    wide: pA and pC (a2) of 2 GiB or more, read and written through a descriptor per
-    block (from a 64-bit base); a block's sorted IDs are then its own rows."""
+    """One GateUp task -> SimpleNamespace(n_tiles, emit); emit(lds, pA, pB, pC, pScaleC,
+    pScaleA, pScaleB, pSortedIds, num_tokens, num_blocks, block, n_tile, expert, tid,
+    epilog_hook, rows) runs N tile ``n_tile`` of ``block``; ``rows``: the block's valid
+    rows. swiglu_limit > 0: SiLU(min(gate, limit)) * clamp(up, -limit, limit). ``wide``:
+    pA and pC (a2) of 2 GiB or more, from a 64-bit base per block (sorted IDs = rows).
+    """
     I, K = inter_dim, hidden_dim
     KB = K // 128
     n_tiles = I // TILE_N
@@ -115,9 +104,8 @@ def gateup_task_emitter(
         else:
             fp8_rsrc = _rsrc_of(pC, num_blocks * (SORT_BLOCK_M * I))
         fp8_scale_rsrc = _rsrc_of(pScaleC, num_blocks * (SORT_BLOCK_M * (I // 128) * 4))
-        # B packet q: 16-row group loader * 2 + q % 2 of side q // 2 (gate, up); its
-        # wave-uniform W offset and the scale dword of its 32-row pair (whose byte
-        # (k % 2) * 2 + group % 2 the K loop picks)
+        # B packet q: 16-row group loader * 2 + q % 2 of side q // 2 (gate, up): its
+        # wave-uniform W offset and its 32-row pair's scale dword
         loader = wave // 2
         fd2_voffsets = fd2_lane_offsets(wave, lane)
         loader_s = _uniform(loader)
@@ -209,8 +197,7 @@ def gateup_task_emitter(
                 gate = gate_values[element]
                 up = up_values[element]
                 if const_expr(swiglu_limit > 0):
-                    # Selects, not minnumf / maxnumf, which would turn a NaN into the
-                    # limit.
+                    # Selects: minnumf / maxnumf would turn a NaN into the limit.
                     limit = fx.Float32(swiglu_limit)
                     gate = (gate > limit).select(limit, gate)
                     up = (up > limit).select(limit, (up < -limit).select(-limit, up))
@@ -221,8 +208,7 @@ def gateup_task_emitter(
             return result
 
         def row_max(row):
-            """The row's amax bits, the max of the column waves' partials (``_abs_bits``
-            maxima)."""
+            """The row's amax bits: the max of the column waves' partials."""
             partial = Vec(lds_view(lds, ROW_MAX_BASE + row * 4, col_waves).load())
             peak = fx.Int32(partial[0])
             for wave_col in range_constexpr(1, col_waves):
@@ -278,8 +264,7 @@ def gateup_task_emitter(
                 # 0.5.3 (arith.truncf has no LLVM translation).
                 low = rocdl.cvt_pk_fp8_f32(T.i32, q[0], q[1], fx.Int32(0), False)
                 word = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, q[2], q[3], low, True))
-                # 4 FP8 columns 4 g .. 4 g + 3 of the 16-column chunk; lane group
-                # g = lane // 16.
+                # FP8 columns 4 g .. 4 g + 3 of the 16-column chunk (g = lane // 16).
                 lds_view(
                     lds, lds_dwords(row, wave_n * gate_slices + gate) + lane // 16, 1
                 ).store(Vec.from_elements([word], fx.Int32))
