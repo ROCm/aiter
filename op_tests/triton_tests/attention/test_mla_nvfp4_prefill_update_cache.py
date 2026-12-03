@@ -176,6 +176,19 @@ def test_tiny_blocks_match_update_cache():
     _assert_same_bytes(inputs, ref_nope, ref_aux)
 
 
+def test_tiny_partial_tiles_match_update_cache():
+    """Partial tiles whose NoPE amax / 6 flushes to 0: the rows past the valid
+    tokens keep zero codes."""
+    inputs = generate_inputs([5, 21], seed=9, views=False)
+    k_nope = inputs["k_nope"]
+    k_nope[:5, :16] = 0
+    k_nope[2, 7] = 2.0**-126
+    k_nope[21:26, 32:64] = -(2.0**-126)
+    ref_nope, ref_aux = _reference(inputs)
+    _call(inputs)
+    _assert_same_bytes(inputs, ref_nope, ref_aux)
+
+
 def test_empty_tiles_and_skipped_pages():
     """A tile of 0 valid tokens gets the bytes of an empty tile, and a tile of
     page -1 writes nothing."""

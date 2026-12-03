@@ -122,6 +122,8 @@ def _k_nope_block(
     blocks = _ftz(tl.reshape(x.to(tl.float32), (TILE, BLOCK_C // 16, 16)))
     amax = tl.max(tl.max(tl.abs(blocks), axis=2), axis=0)
     _, codes, scale_code = _fp4(blocks, amax[None, :, None], True, KV_GAIN, KV_RCP)
+    # Rows past valid get zero codes, also when a flushed divisor gives 0 / 0.
+    codes = tl.where((rows < valid)[:, None, None], codes, 0)
     # 16-token x 32-channel bricks: tile, channel group, token, byte.
     b = c0 // 2 + tl.arange(0, BLOCK_C // 2)
     off = (
