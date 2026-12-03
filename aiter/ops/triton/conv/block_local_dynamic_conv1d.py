@@ -129,6 +129,8 @@ def block_local_dynamic_conv1d(
     Accumulation uses FP32. State does not cross a row-block boundary.
     A zero-sized output returns a typed contiguous empty tensor without a
     kernel launch.
+    Unlike stateful ``causal_conv1d``, this op uses row-dynamic weights and
+    does not read or write state.
     """
     _validate_inputs(x, delta, base, block_size, group_size)
     output = torch.empty(x.shape, dtype=x.dtype, device=x.device)
