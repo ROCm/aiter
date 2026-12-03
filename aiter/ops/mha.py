@@ -4398,10 +4398,11 @@ def flash_attn_varlen_func(
         result carries no autograd
         graph, so a provider declines a call whose q, k or v requires grad
         while grad is enabled; AITER's own path keeps the backward.
-        ``how_v3_bf16_cvt`` and ``min_seqlen_q`` tune AITER's kernels and may
-        be ignored; ``q_descale``, ``k_descale`` and ``v_descale`` come
-        together for fp8 inputs; ``block_table`` reads k and v from a paged
-        cache, and ``cu_seqlens_*_padded`` give physical row offsets.
+        ``how_v3_bf16_cvt`` tunes AITER's kernels and may be ignored;
+        ``min_seqlen_q`` is unused; ``q_descale``, ``k_descale`` and
+        ``v_descale`` come together for fp8 inputs; ``block_table`` reads k
+        and v from a paged cache, and ``cu_seqlens_*_padded`` give physical
+        row offsets.
     """
     _reject_sink_autograd(
         "flash_attn_varlen_func",
