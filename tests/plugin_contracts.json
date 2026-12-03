@@ -151,27 +151,32 @@
   "version": 1
  },
  "mla_decode_fwd": {
-  "fingerprint": "c9da1f64c630feaa",
-  "signature": "q:positional, kv_buffer:positional, o:positional, qo_indptr:positional, kv_indptr:positional, kv_indices:positional, kv_last_page_lens:positional, max_seqlen_q:positional, page_size:positional=1, nhead_kv:positional=1, sm_scale:positional=None, logit_cap:positional=0.0, num_kv_splits:positional=None, num_kv_splits_indptr:positional=None, work_meta_data:positional=None, work_indptr:positional=None, work_info_set:positional=None, reduce_indptr:positional=None, reduce_final_map:positional=None, reduce_partial_map:positional=None, q_scale:positional=None, kv_scale:positional=None, intra_batch_mode:positional=False, return_logits:positional=False, return_lse:positional=False, g_kv_indptr:positional=None, cp_world_size:positional=1, cp_rank:positional=0, causal:positional=True, kv_layout:positional='token_major', seq_lens:positional=None, page_table:positional=None, kv_csr_layout:positional='page', fast_mode:positional=True, q_aux:keyword-only=None, kv_aux:keyword-only=None, nvfp4_params:keyword-only=None, nvfp4_lse:keyword-only=None, has_partials:keyword-only=True",
+  "fingerprint": "c7174b90217fda5c",
+  "signature": "q:positional:torch.Tensor, kv_buffer:positional:torch.Tensor, o:positional:torch.Tensor, qo_indptr:positional:torch.Tensor, kv_indptr:positional:torch.Tensor, kv_indices:positional:torch.Tensor, kv_last_page_lens:positional:torch.Tensor, max_seqlen_q:positional:int, page_size:positional:int=1, nhead_kv:positional:int=1, sm_scale:positional:float | None=None, logit_cap:positional:float=0.0, num_kv_splits:positional:int | None=None, num_kv_splits_indptr:positional:torch.Tensor | None=None, work_meta_data:positional:torch.Tensor | None=None, work_indptr:positional:torch.Tensor | None=None, work_info_set:positional:torch.Tensor | None=None, reduce_indptr:positional:torch.Tensor | None=None, reduce_final_map:positional:torch.Tensor | None=None, reduce_partial_map:positional:torch.Tensor | None=None, q_scale:positional:torch.Tensor | None=None, kv_scale:positional:torch.Tensor | None=None, intra_batch_mode:positional:bool=False, return_lse:positional:bool=False, g_kv_indptr:positional:torch.Tensor | None=None, cp_world_size:positional:int=1, cp_rank:positional:int=0, causal:positional:bool=True, kv_layout:positional:str='token_major', seq_lens:positional:torch.Tensor | None=None, page_table:positional:torch.Tensor | None=None, kv_csr_layout:positional:str='page', fast_mode:positional:bool=True, q_aux:keyword-only:torch.Tensor | None=None, kv_aux:keyword-only:torch.Tensor | None=None, nvfp4_params:keyword-only:torch.Tensor | None=None, nvfp4_lse:keyword-only:torch.Tensor | None=None, has_partials:keyword-only:bool=True, -> torch.Tensor",
+  "source": "aiter/mla.py",
+  "supersedes": [
+   1,
+   2
+  ],
+  "version": 3
+ },
+ "mla_decode_fwd_v4_nm": {
+  "fingerprint": "b40539509bcf2f73",
+  "signature": "q:positional:torch.Tensor, qrope:positional:torch.Tensor, kv_buffer:positional:torch.Tensor, kvrope:positional:torch.Tensor, output:positional:torch.Tensor, qo_indptr:positional:torch.Tensor, kv_indptr:positional:torch.Tensor, kv_page_indices:positional:torch.Tensor, max_seqlen_q:positional:int, sink:keyword-only:torch.Tensor, split_indptr:keyword-only:torch.Tensor | None=None, sm_scale:keyword-only:float | None=None, out_16_nosplit:keyword-only:int=0, num_kv_splits:keyword-only:int | None=None, kv_last_page_lens:keyword-only:torch.Tensor | None=None, -> tuple[torch.Tensor, torch.Tensor]",
   "source": "aiter/mla.py",
   "supersedes": [
    1
   ],
   "version": 2
  },
- "mla_decode_fwd_v4_nm": {
-  "fingerprint": "da501459c91a356a",
-  "signature": "q:positional, qrope:positional, kv_buffer:positional, kvrope:positional, output:positional, qo_indptr:positional, kv_indptr:positional, kv_page_indices:positional, max_seqlen_q:positional, sink:keyword-only, split_indptr:keyword-only=None, sm_scale:keyword-only=None, out_16_nosplit:keyword-only=0, num_kv_splits:keyword-only=None, logits:keyword-only=None, attn_lse:keyword-only=None, kv_last_page_lens:keyword-only=None",
-  "source": "aiter/mla.py",
-  "supersedes": [],
-  "version": 1
- },
  "mla_decode_fwd_v4_nm_ps": {
-  "fingerprint": "1fb9fb43fb0838c0",
-  "signature": "q_packed:positional, q_rope:positional, kv_packed:positional, kv_rope:positional, kv_indptr:positional, kv_page_indices:positional, sink:positional, workspace:positional:MlaV4NmPsWorkspace, out:positional=None, return_lse:positional=False, lse:positional=None",
+  "fingerprint": "8b0a8d4597611966",
+  "signature": "q_packed:positional:torch.Tensor, q_rope:positional:torch.Tensor, kv_packed:positional:torch.Tensor, kv_rope:positional:torch.Tensor, kv_indptr:positional:torch.Tensor, kv_page_indices:positional:torch.Tensor, sink:positional:torch.Tensor, return_lse:positional:bool=False, -> tuple[torch.Tensor, torch.Tensor]",
   "source": "aiter/mla.py",
-  "supersedes": [],
-  "version": 1
+  "supersedes": [
+   1
+  ],
+  "version": 2
  },
  "mla_paged_decode": {
   "fingerprint": "bbd0243a6ff93b7e",
