@@ -369,6 +369,69 @@ def _quant_per_tensor(
     return xq, amax[:1]
 
 
+@cache
+def _sort_workspace_bytes(batch, experts, topk, device_index):
+    return aiter.moe_sorting_opus_get_workspace_size(
+        batch, experts, topk, 0, device_index
+    )
+
+
+def _sort_block_scale(topk_ids, topk_weight, problem, block_m, num_local_tokens):
+    """``moe_sorting(..., accumulate=False, output_aux=AUX_SORT_OPUS)`` for a
+    row block other than 16, where that call always takes the Opus sort with
+    its own kernel choice: the same buffers and the same sort launch, with the
+    workspace size asked once per shape."""
+    device = topk_ids.device
+    rows = problem.batch * problem.topk
+    blocks = (rows + problem.experts * block_m - problem.topk + block_m - 1) // block_m
+    sorted_ids = torch.empty(blocks * block_m, dtype=torch.int32, device=device)
+    sorted_weights = torch.empty(blocks * block_m, dtype=torch.float32, device=device)
+    sorted_expert_ids = torch.empty(blocks, dtype=torch.int32, device=device)
+    num_valid_ids = torch.empty(2, dtype=torch.int32, device=device)
+    route_rows = torch.empty(blocks * block_m, dtype=torch.int32, device=device)
+    loc_ids = torch.empty(rows, dtype=torch.int32, device=device)
+    workspace_bytes = _sort_workspace_bytes(
+        problem.batch, problem.experts, problem.topk, topk_ids.get_device()
+    )
+    aiter.moe_sorting_opus_fwd(
+        topk_ids,
+        topk_weight,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        # No output buffer to clear: sorted_sum writes every output row.
+        torch.empty((0, 0), dtype=torch.bfloat16, device=device),
+        problem.experts,
+        block_m,
+        None,
+        num_local_tokens,
+        (
+            torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
+            if workspace_bytes > 0
+            else None
+        ),
+        0,
+        None,
+        route_rows,
+        loc_ids,
+    )
+    return sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, loc_ids
+
+
+def _quant_block_scale(x, scale=None, quant_dtype=None, num_rows=None):
+    """``get_hip_quant(QuantType.per_1x128)(x, quant_dtype=...)``: the same
+    quant kernel, one fp32 scale per 128 elements of a row, launched without
+    the routed ``per_group_quant`` entry around it."""
+    assert scale is None and num_rows is None
+    xq = torch.empty(x.shape, dtype=quant_dtype, device=x.device)
+    scale = torch.empty(
+        (*x.shape[:-1], x.shape[-1] // 128), dtype=torch.float32, device=x.device
+    )
+    aiter.dynamic_per_token_scaled_quant(xq, x.view(-1, 128), scale)
+    return xq, scale
+
+
 def _gateup_output(hidden_states: torch.Tensor, problem: _Problem):
     return torch.empty(
         [problem.batch, problem.topk, problem.inter_dim],
@@ -396,28 +459,43 @@ def _run_prefill(
     doweight_stage1: bool = False,
 ):
     # Opus also returns each route's sorted row; merged repeated expert IDs get -1.
-    (
-        sorted_ids,
-        sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
-        _,
-        _,
-        loc_ids,
-    ) = moe_sorting(
-        topk_ids,
-        topk_weight,
-        problem.experts,
-        problem.model_dim,
-        hidden_states.dtype,
-        config.BLOCK_M,
-        expert_mask,
-        num_local_tokens,
-        moe_sorting_dispatch_policy,
-        # sorted_sum writes every output row, so the sort need not clear one.
-        accumulate=False,
-        output_aux=AUX_SORT_OPUS,
-    )
+    if (
+        quant_type == QuantType.per_1x128
+        and config.BLOCK_M != 16
+        and expert_mask is None
+    ):
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            loc_ids,
+        ) = _sort_block_scale(
+            topk_ids, topk_weight, problem, config.BLOCK_M, num_local_tokens
+        )
+    else:
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            _,
+            _,
+            loc_ids,
+        ) = moe_sorting(
+            topk_ids,
+            topk_weight,
+            problem.experts,
+            problem.model_dim,
+            hidden_states.dtype,
+            config.BLOCK_M,
+            expert_mask,
+            num_local_tokens,
+            moe_sorting_dispatch_policy,
+            # sorted_sum writes every output row, so the sort need not clear one.
+            accumulate=False,
+            output_aux=AUX_SORT_OPUS,
+        )
     cur_out = torch.empty(
         [problem.batch, problem.model_dim],
         dtype=hidden_states.dtype,
@@ -427,11 +505,12 @@ def _run_prefill(
     act_quant_type_str = problem.quant_type
     stream = current_stream_arg()
     launch = launcher_for(problem.quant_type)
-    quant_func = (
-        aiter.get_hip_quant(quant_type)
-        if quant_type in (QuantType.per_Token, QuantType.per_1x128)
-        else partial(_quant_per_tensor, stream=stream)
-    )
+    if quant_type == QuantType.per_1x128:
+        quant_func = _quant_block_scale
+    elif quant_type == QuantType.per_Token:
+        quant_func = aiter.get_hip_quant(quant_type)
+    else:
+        quant_func = partial(_quant_per_tensor, stream=stream)
 
     if weight_dtype_str == "fp8":
         gateup_in, a_scale = quant_func(
