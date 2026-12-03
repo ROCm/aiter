@@ -69,9 +69,12 @@ from .fmha_buffer_managers import (
     QManagerV1,
     QManagerV2,
     VManagerPaged,
+    GATHER_INDEX_BITS,
+    GATHER_ROWS,
     VManagerV1,
     VManagerV2,
     _ir,
+    tdm_issue_views,
 )
 from .fmha_utils import (
     BLOCK_SIZE,
@@ -311,6 +314,12 @@ PVQK_UNFENCE_GEMM = True
 # and OFF: the pipeline solver reschedules the whole region, which costs more in broken
 # VOPD pairs and extra waitcnt than the TDM bubble it removes.
 PVQK_USE_SCHED_GROUPS = True
+# Build each body's TDM descriptor ONE BODY EARLY and carry the finished view across the
+# back edge, so its address SALU rides the producing body's wmma stream instead of landing
+# on the issue's critical path. Only the tensor_load itself must stay behind
+# s_barrier_wait -- the LDS slot is not free before it. Costs no extra paged state: the
+# index prefetch goes one tile deeper, not one generation wider.
+PVQK_TDM_CARRY = True
 
 # NOTE: the remaining tiling constants (chunk sizes, K/V write-tile + V swizzle
 # granularity) live inside fmha_buffer_managers.py — they are intrinsic to the
@@ -1045,6 +1054,17 @@ def _attention_prologue(
         lane_idx=lane_idx,
     )
 
+    # The carry needs a descriptor that can split build from issue. The paged GATHER
+    # transport (page_size < GATHER_ROWS) cannot -- it has no build step to place -- so it
+    # keeps the old shape. Derived here, before the policy is built, because the policy's
+    # index lead MUST agree: a lead of 2 with an in-body build would feed the descriptor
+    # indices for the wrong tile.
+    _tdm_carry = (
+        PVQK_TDM_CARRY
+        and USE_TDM_LOADER
+        and (paged is None or paged.page_size >= GATHER_ROWS[GATHER_INDEX_BITS])
+    )
+
     if paged is None:
         _kv_policy = _ContiguousKVPolicy(
             tile_row0=_tile_row0, kv_valid=_kv_valid, row_base=kv_start
@@ -1061,6 +1081,7 @@ def _attention_prologue(
             producer_warp=_producer_warp,
             num_producer_warps=KV_PRODUCER_WARPS,
             n_block=n_block,
+            index_lead=2 if _tdm_carry else 1,
         )
 
     def _k_desc(slot, row0, valid, page_indices=None):
@@ -1232,6 +1253,7 @@ def _attention_prologue(
         "last_tile_idx": last_tile_idx,
         "start_tile_idx": start_tile_idx,
         "kv_policy": _kv_policy,
+        "tdm_carry": _tdm_carry,
         "slot_base": _k_lds_buf_rt,  # runtime slot index -> its low-half LDS base
         "split_bufs": _split_bufs,  # base -> the two split bases, in this SIMD's order
         "kv_counts": kv_counts,
@@ -1288,7 +1310,7 @@ def _hi_tdm_pipeline(tensorcnt):
     return groups
 
 
-def _gemm_tap(desc=None, signal_bar=None):
+def _gemm_tap(desc=None, signal_bar=None, carry=False):
     """The gemm's free-WMMA-slot scheduler, as ``(tap, user_data)`` for ``_pv_qk_gemm``.
 
     ONE tap owns every inter-wmma gap, and every duty it can place is a PLAN: a list of
@@ -1323,12 +1345,13 @@ def _gemm_tap(desc=None, signal_bar=None):
         for k in range(desc.tensorcnt):
             for step in range(desc.num_build_steps(k)):
                 tdm_entries.append((k, step))
-                if PVQK_USE_SCHED_GROUPS:
+                if PVQK_USE_SCHED_GROUPS and not carry:
                     # Only meaningful with a group description to carry it: on its own a
                     # tail entry just burns a free slot, which MOVES the load for no
                     # reason.
                     tdm_entries.append((k, "tail"))
-            tdm_entries.append((k, None))
+            if not carry:
+                tdm_entries.append((k, None))
 
     def _tdm_thunk(entry):
         copy, step = entry
@@ -1342,7 +1365,12 @@ def _gemm_tap(desc=None, signal_bar=None):
                 # the instruction stream; the group description is what moves it here.
                 user_data["groups"].append((_SG_SALU, _TDM_SALU_SPLIT[1]))
             else:
-                desc.build_step(copy, step)
+                built = desc.build_step(copy, step)
+                if carry and step == desc.num_build_steps(copy) - 1:
+                    # Last step returns the view; stash it for the yield. Being an iter_arg
+                    # is what keeps the whole chain in THIS body -- it cannot sink past the
+                    # back edge the way an unanchored pure value would.
+                    user_data["tdm_views"].append(built)
                 user_data["groups"].append((_SG_SALU, _TDM_SALU_SPLIT[0]))
                 user_data["ready_at"] = user_data["w"] + _TDM_ISSUE_GAP
 
@@ -1425,6 +1453,7 @@ def _gemm_tap(desc=None, signal_bar=None):
     return tap, {
         "refill": {"done_cnt": 0},
         "tdm": {"done_cnt": 0},
+        "tdm_views": [],
         "barrier_signal": {"done_cnt": 0},
         "w": 0,
         "ready_at": 0,
@@ -1513,6 +1542,7 @@ def _attention_core_multi_kv_tiles(
     last_tile_idx = prologue["last_tile_idx"]
     start_tile_idx = prologue["start_tile_idx"]
     kv_policy = prologue["kv_policy"]
+    _tdm_carry = prologue["tdm_carry"]
     _k_lds_buf_rt = prologue["slot_base"]
     _split_bufs = prologue["split_bufs"]
     _tile_row0 = kv_policy.tile_row0
@@ -1700,9 +1730,30 @@ def _attention_core_multi_kv_tiles(
     _init = _init + [
         _raw(v)
         for v in kv_policy.init_state(
-            start_tile_idx + fx.Int32(KV_PREFETCH_DISTANCE)
+            start_tile_idx + fx.Int32(KV_PREFETCH_DISTANCE + (1 if _tdm_carry else 0))
         )
     ]
+
+    # The view body ``start`` issues: tile start+KV_PREFETCH_DISTANCE, which no body built
+    # because there is no body before the first. Thereafter each body builds its successor's
+    # and yields it. Three SSA values -- (atom, g_coord, lds_memref) -- with loop-invariant
+    # types, so the back edge typechecks; see LazyTdmCopyDescriptor.build_view.
+    # Body ``start`` runs at phase 0, so its write slot is logical N_KV_PP-1, the same
+    # physical slot the loop's ``_phys_base(N_KV_PP - 1)`` names there.
+    _tdm_view_idx = len(_init)
+    _tdm_view_slots = 0
+    if _tdm_carry:
+        _seed_tile = start_tile_idx + fx.Int32(KV_PREFETCH_DISTANCE)
+        _seed_views = _get_kv_desc(
+            _k_lds_buf(_PHYSICAL_SLOT[N_KV_PP - 1]),
+            _tile_row0(_seed_tile),
+            _kv_valid(_seed_tile),
+            kv_policy.indices_for(_seed_tile),
+            lazy=USE_TDM_LOADER,
+        ).build_views()
+        _tdm_view_flat = [v for view in _seed_views for v in view]
+        _tdm_view_slots = len(_tdm_view_flat)
+        _init = _init + [_raw(v) for v in _tdm_view_flat]
 
     # ========================================================================
     # Main KV loop -- SOFTWARE-PIPELINED by one tile. The loop variable ``u`` is the
@@ -1771,6 +1822,15 @@ def _attention_core_multi_kv_tiles(
         kv_state_prev = list(
             state[_kv_state_idx : _kv_state_idx + kv_policy.num_state_slots]
         )
+        # The view built a body ago, re-wrapped against the seed's DSL types. Issued after
+        # this body's copy_fence; nothing before it reads the slot it writes.
+        tdm_view_prev = []
+        if _tdm_carry:
+            _flat = fx.as_dsl_value(
+                list(state[_tdm_view_idx : _tdm_view_idx + _tdm_view_slots]),
+                _tdm_view_flat,
+            )
+            tdm_view_prev = [tuple(_flat[i : i + 3]) for i in range(0, len(_flat), 3)]
         # The ring's LDS base pointers: banked with the fragments they feed.
         # Carried V bases, one list per generation: [0] is this body's PV slot, [1] (when
         # a head is carried) the slot this body issues the next body's head from.
@@ -1806,10 +1866,16 @@ def _attention_core_multi_kv_tiles(
         # occupy disjoint chunks of it, and the slot last held tile tile_idx-2, dead since body
         # tile_idx-1 -- so the distance is the same on both and the slot arithmetic has no half
         # to branch on.
-        write_slot = _phys_base(N_KV_PP - 1)
+        # Under the TDM carry this body BUILDS its successor's descriptor, not its own:
+        # one tile further on, into the slot body tile_idx+1 will write. Phase advances by
+        # one across the back edge, so that slot is this body's logical 0 -- already
+        # computed above for v_curr. Its own copy was built a body ago and arrives as
+        # tdm_view_prev.
+        write_slot = _phys_base(0 if _tdm_carry else N_KV_PP - 1)
         prefetch_tile_idx = tile_idx + fx.Int32(KV_PREFETCH_DISTANCE)
-        prefetch_row0 = _tile_row0(prefetch_tile_idx)
-        prefetch_valid = _kv_valid(prefetch_tile_idx)
+        build_tile_idx = prefetch_tile_idx + fx.Int32(1 if _tdm_carry else 0)
+        prefetch_row0 = _tile_row0(build_tile_idx)
+        prefetch_valid = _kv_valid(build_tile_idx)
         prefetch_page_indices = kv_policy.indices(kv_state_prev)
 
         # This half's descriptor for the prefetched tile's K (LO) or V (HI) into the
@@ -1824,7 +1890,7 @@ def _attention_core_multi_kv_tiles(
             prefetch_row0,
             prefetch_valid,
             prefetch_page_indices,
-            lazy=USE_TDM_LOADER and not _is_lagging_softmax,
+            lazy=USE_TDM_LOADER and (_tdm_carry or not _is_lagging_softmax),
         )
 
         def _k_emit(j):
@@ -1964,13 +2030,27 @@ def _attention_core_multi_kv_tiles(
                 _bare_barrier()
             rocdl.sched_barrier(0)
 
+        def _resolve_tdm_views(ud, fallback):
+            """The views the tap built in this body's wmma gaps, else a build emitted
+            here. Either way they cross the back edge and are issued a body later."""
+            if ud is not None and ud.get("tdm_views"):
+                return ud["tdm_views"]
+            return fallback if fallback is not None else prefetch_desc.build_views()
+
+        # The copy built a body ago. Its slot was published by the previous body's
+        # copy_fence barrier, which the back edge has already crossed, so here is the
+        # earliest legal point -- and one shape for both halves.
+        if _tdm_carry:
+            tdm_issue_views(tdm_view_prev)
+
         # GEMM2(tile_idx-1) then GEMM1(tile_idx) on one ring: O += P^T(tile_idx-1) @ V(tile_idx-1), then
         # S^T = K(tile_idx) @ Q^T. The ring issues the per-fragment s_wait_dscnt.
         if _is_lagging_softmax:
             kv_state_next = kv_policy.advance(prefetch_tile_idx)
-            prefetch_desc.async_load()
-            for _mask, _count in _hi_tdm_pipeline(prefetch_desc.tensorcnt):
-                rocdl.sched_group_barrier(_mask, _count, 0)
+            if not _tdm_carry:
+                prefetch_desc.async_load()
+                for _mask, _count in _hi_tdm_pipeline(prefetch_desc.tensorcnt):
+                    rocdl.sched_group_barrier(_mask, _count, 0)
             # Pin the LDS addresses AHEAD of softmax: they are v_add results feeding a
             # ds_load, so they force an `s_wait_alu va_vdst(0)`, and that wait drains the
             # whole VALU counter. Anchored after softmax it waits on softmax's own tail,
@@ -2003,7 +2083,9 @@ def _attention_core_multi_kv_tiles(
                 _keepalive([v for pt in p_list for v in pt])
             _phase_barrier()
             _bar_tap, _bar_ud = _gemm_tap(
-                signal_bar=NBAR_HI_WMMA if _split_bar else None
+                prefetch_desc if _tdm_carry else None,
+                signal_bar=NBAR_HI_WMMA if _split_bar else None,
+                carry=_tdm_carry,
             )
             o_out, s_acc = _pv_qk_gemm(
                 v_emit=_v_emit,
@@ -2025,6 +2107,8 @@ def _attention_core_multi_kv_tiles(
                 # is a hang, not a slowdown -- so guarantee it here.
                 _bar_arrive(NBAR_HI_WMMA)
             carry_next = s_acc
+            if _tdm_carry:
+                tdm_view_next = _resolve_tdm_views(_bar_ud, None)
             _copy_fence(*_kv_drain, num_dscnt=_num_head_carry)
             head_next = []
         else:
@@ -2045,11 +2129,17 @@ def _attention_core_multi_kv_tiles(
             rocdl.sched_barrier(0)
             _copy_fence(*_kv_drain, num_dscnt=_num_head_carry)
             pvqk_head = _pvqk_head()
+            _tdm_fallback = None
             _tap, _tap_data = _gemm_tap(
-                prefetch_desc, NBAR_LO_WMMA if _split_bar else None
+                prefetch_desc,
+                NBAR_LO_WMMA if _split_bar else None,
+                carry=_tdm_carry,
             )
             if _tap_data is None or not _tap_data["has_tdm"]:
-                prefetch_desc.async_load()
+                if _tdm_carry:
+                    _tdm_fallback = prefetch_desc.build_views()
+                else:
+                    prefetch_desc.async_load()
             o_acc, s_list = _pv_qk_gemm(
                 v_emit=_v_emit,
                 k_emit=_k_emit,
@@ -2071,6 +2161,8 @@ def _attention_core_multi_kv_tiles(
                 _tap_data and _tap_data["barrier_signal"]["done_cnt"]
             ):
                 _bar_arrive(NBAR_LO_WMMA)
+            if _tdm_carry:
+                tdm_view_next = _resolve_tdm_views(_tap_data, _tdm_fallback)
             _phase_barrier()
             # Ahead of softmax: nothing here consumes it, so the whole softmax covers
             # the kmcnt wait the next body's descriptor build opens with.
@@ -2116,6 +2208,8 @@ def _attention_core_multi_kv_tiles(
         out += [_raw(a) for a in v_far_addrs]
         out += [_raw(h) for h in head_next]
         out += [_raw(v) for v in kv_state_next]
+        if _tdm_carry:
+            out += [_raw(v) for view in tdm_view_next for v in view]
         return out
 
     # ---- Stream softmax tiles [start_tile_idx, num_tiles] through 3 sub-loops split by the
