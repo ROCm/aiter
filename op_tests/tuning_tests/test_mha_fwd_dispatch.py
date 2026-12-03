@@ -356,6 +356,11 @@ class TestMhaFwdLookup(_Table):
 
 
 class TestMhaVarlenForward(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(mha, "_IS_GFX1250_ASM_DEVICE", False)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def _varlen_forward(self, entry="fmha_v3_varlen_fwd", **overrides):
         """Dispatch once on gfx942 with ``entry`` mocked; return the selections."""
         q, k, v, cu_q, cu_k = _dummy_varlen_tensors()
