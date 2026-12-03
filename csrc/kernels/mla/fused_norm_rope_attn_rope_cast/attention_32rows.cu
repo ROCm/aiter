@@ -732,8 +732,9 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
     constexpr int LDS_ELEMS =
         T::smem_kv_tile_elems > STAGING_ELEMS ? T::smem_kv_tile_elems : STAGING_ELEMS;
     static_assert(PVReuse == 1 || LDS_ELEMS >= T::smem_kv_tile_elems + 8 * 64 * 8 + 128 * 2);
+    // Mutually exclusive whole-query and split calls use the same LDS allocation.
     auto* kv_tile = [&]() {
-        if constexpr(Scheduled && RangePlan)
+        if constexpr(Scheduled)
             return persistent_job_lds<B, LDS_ELEMS, 16>();
         else
         {
@@ -747,7 +748,7 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
     const B* sn       = a.sin + pos * 32;
     constexpr int slot_bytes = SeparateH64Rows ? H64DirectKLayout::slot_bytes : 32 * RawPitch + 128;
     auto* raw_k              = [&]() {
-        if constexpr(Scheduled && RangePlan)
+        if constexpr(Scheduled)
             return persistent_job_lds<uint8_t, 2 * slot_bytes, 32>();
         else
         {
@@ -1214,6 +1215,21 @@ __global__ __launch_bounds__(256, 2) void forward(FusedNormRopeAttnRopeCastArgs 
     {
         int first = w / 48 * 48;
         token     = first + 48 <= Base ? first + w % 8 * 6 + w % 48 / 8 : w;
+        // Keep partial-output addressing out of the first Base workgroups.
+        fp8_qk_decode_64_step<true,
+                              fused_kv_layout::strided_fp8_rows,
+                              true,
+                              false,
+                              true,
+                              64,
+                              true,
+                              Wide,
+                              false,
+                              false,
+                              Base,
+                              Parts,
+                              true>(a, make_int4(token, -1, 0, 0));
+        return;
     }
     else
     {
@@ -1265,25 +1281,13 @@ namespace worklist {
 __device__ __forceinline__ void
 make_items(const int* p, const int* e, int* plan, int t, int base, int parts)
 {
-    if(t <= 256)
-    {
-        int i = threadIdx.x;
-        if(!i)
-        {
-            plan[0] = 0;
-            plan[1] = t;
-        }
-        if(i < t)
-            reinterpret_cast<int2*>(plan + 2)[i] = make_int2(i, -1);
-        return;
-    }
     const int thread = threadIdx.x, tail = base ? t - base : 0, head = tail ? base : t;
     int* count = plan + (tail ? tail : 1);
     int* items = count + 1;
     for(int i = thread; i < head; i += blockDim.x)
     {
         const int first = i / 48 * 48;
-        int token       = t <= 256 || first + 48 > head ? i : first + (i % 8) * 6 + (i % 48) / 8;
+        int token       = first + 48 > head ? i : first + (i % 8) * 6 + (i % 48) / 8;
         items[i]        = token;
     }
     if(!tail)
@@ -1334,8 +1338,6 @@ make_items(const int* p, const int* e, int* plan, int t, int base, int parts)
 __global__ void prepare(const int* p, const int* e, int* plan, int t, int base, int parts)
 {
     make_items(p, e, plan, t, base, parts);
-    if(t <= 256)
-        return;
     int n = base ? t - base : 0, prefix = (n ? n : 1) + 1 + t + n * (parts - 1);
     int4* ranges = reinterpret_cast<int4*>(plan + ((prefix + 3) & ~3));
     for(int q = threadIdx.x; q < t; q += blockDim.x)
@@ -1464,6 +1466,9 @@ launch(const FusedNormRopeAttnRopeCastArgs& a, const int* plan, int limit, hipSt
 } // namespace worklist
 hipError_t prepare_fixed_plan(const int* p, const int* e, int* plan, int t, hipStream_t s)
 {
+    // An identity plan uses blockIdx.x directly and reads the live CSR in forward.
+    if(t <= 256)
+        return hipSuccess;
     if(t >= 257 && t <= 264)
     {
         fixed_two::prepare<<<1, 64, 0, s>>>(p, e, plan, t, 256);

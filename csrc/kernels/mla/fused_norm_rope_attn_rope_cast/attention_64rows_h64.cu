@@ -93,17 +93,13 @@ struct SingleTileH64 : CachedWideH64
     static constexpr bool COMBINE_ROWS = true;
 };
 
-template <bool FixedQuery = false>
 __device__ __forceinline__ void
 run_cached_work_item(FusedNormRopeAttnRopeCastParams args, char* smem, int token)
 {
     namespace fwd = fused_norm_rope_attn_rope_cast_fwd;
     fwd::specialize_heads<64>(args);
-    if constexpr(FixedQuery)
-    {
-        args.stride_kv_prefix = args.stride_kv_extend = 512;
-        args.stride_kv_scale_prefix = args.stride_kv_scale_extend = 16;
-    }
+    args.stride_kv_prefix = args.stride_kv_extend = 512;
+    args.stride_kv_scale_prefix = args.stride_kv_scale_extend = 16;
     args.q_norm                = false;
     args.q_is_rotated          = false;
     args.out_ptr               = nullptr;
@@ -128,10 +124,10 @@ run_cached_work_item(FusedNormRopeAttnRopeCastParams args, char* smem, int token
         __builtin_amdgcn_s_barrier();
         if(!(invalid_wave[0] | invalid_wave[1] | invalid_wave[2] | invalid_wave[3]))
         {
-            if(FixedQuery && e.end - e.begin == 128)
+            if(e.end - e.begin == 128)
                 fused_norm_rope_attn_rope_cast_fwd_impl<FullWindowH64, false, true>(
                     args, smem, token);
-            else if(FixedQuery && (p.end - p.begin) + (e.end - e.begin) <= 64)
+            else if(args.N == 144 && (p.end - p.begin) + (e.end - e.begin) <= 64)
                 fused_norm_rope_attn_rope_cast_fwd_impl<SingleTileH64, false, true>(
                     args, smem, token);
             else
@@ -146,31 +142,13 @@ run_cached_work_item(FusedNormRopeAttnRopeCastParams args, char* smem, int token
     else
         fused_norm_rope_attn_rope_cast_fwd_impl<WideH64, true>(args, smem, token);
 }
-template <bool FixedQuery = false>
 __global__ __launch_bounds__(256,
-                             1) void persistent_kv64_forward(FusedNormRopeAttnRopeCastParams args,
-                                                             const int* plan)
+                             1) void persistent_kv64_forward(FusedNormRopeAttnRopeCastParams args)
 {
 #if defined(__gfx950__)
     constexpr int index_offset = WideH64::smem_bytes() + 2 * 68 * sizeof(int);
     __shared__ __align__(16) char smem[index_offset + (512 + 128) * sizeof(int)];
-    if constexpr(FixedQuery)
-    {
-        run_cached_work_item<true>(args, smem, blockIdx.x);
-        return;
-    }
-    const auto* jobs = reinterpret_cast<const int2*>(plan + 2);
-    int2 task        = jobs[blockIdx.x];
-    if(task.x < 0)
-        return;
-    while(task.y >= 0)
-    {
-        run_cached_work_item(args, smem, task.x);
-        __syncthreads();
-        task = jobs[task.y];
-    }
-    run_cached_work_item(args, smem, task.x);
-
+    run_cached_work_item(args, smem, blockIdx.x);
 #endif
 }
 template <int Splits>
@@ -224,15 +202,8 @@ hipError_t run_fused_norm_rope_attn_rope_cast_fwd(const FusedNormRopeAttnRopeCas
     return hipErrorInvalidValue;
 }
 
-hipError_t launch_workers64(const FusedNormRopeAttnRopeCastParams& a,
-                            const int* plan,
-                            int limit,
-                            hipStream_t stream)
+hipError_t launch_workers64(const FusedNormRopeAttnRopeCastParams& a, hipStream_t stream)
 {
-    int blocks = a.N < limit ? a.N : limit;
-    if(a.N == 144)
-        persistent_kv64_forward<true><<<blocks, 256, 0, stream>>>(a, plan);
-    else
-        persistent_kv64_forward<false><<<blocks, 256, 0, stream>>>(a, plan);
+    persistent_kv64_forward<<<a.N, 256, 0, stream>>>(a);
     return hipGetLastError();
 }

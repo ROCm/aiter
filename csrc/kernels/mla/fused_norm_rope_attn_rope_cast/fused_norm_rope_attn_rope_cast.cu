@@ -514,7 +514,7 @@ static void run_fp8_forward(const aiter_tensor_t* q,
             constexpr int limit = 512;
             if(t <= 256)
             {
-                HIP_CALL(launch_workers64(make_params(a, !q_is_rotated), p, limit, stream));
+                HIP_CALL(launch_workers64(make_params(a, !q_is_rotated), stream));
             }
             else
             {

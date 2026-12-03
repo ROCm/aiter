@@ -91,7 +91,9 @@ inline int planned_tail_base(int t, int splits)
 inline int fixed_words(int t)
 {
     if(t <= 256)
-        return 2 + 4 * t;
+        return 1; // Non-null plan handle for the fixed forward/reduction ABI.
+    if(t <= 264)
+        return t - 256;
     if(t > 640)
         return 5 * t + 5;
     const int parts = fixed_parts(t), base = planned_tail_base(t, parts);
@@ -101,7 +103,7 @@ inline int fixed_words(int t)
 }
 hipError_t launch_workers32(const FusedNormRopeAttnRopeCastArgs&, const int*, int, hipStream_t);
 struct FusedNormRopeAttnRopeCastParams;
-hipError_t launch_workers64(const FusedNormRopeAttnRopeCastParams&, const int*, int, hipStream_t);
+hipError_t launch_workers64(const FusedNormRopeAttnRopeCastParams&, hipStream_t);
 hipError_t prepare_fixed_plan(const int*, const int*, int*, int, hipStream_t);
 hipError_t launch_fixed_empty_reduce(const int*, hipStream_t);
 hipError_t launch_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);

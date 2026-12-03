@@ -274,7 +274,9 @@ class FusedAttentionTailPlan:
     """Prepare GPU work records for fixed forward and reduction graph nodes.
 
     Supports the H64, 512+128 capacity, two-source gfx950 layout
-    at T=144..768. The constructor prepares the initial plan. Update after CSR changes on the consumer stream. Layers
+    at T=144..768. The constructor prepares the initial plan. Identity plans
+    (T <= 256) need no prepare dispatch. Update after CSR changes on the consumer
+    stream. Layers
     with identical CSR boundaries can share read-only records. At T=601..640
     a worker completes a whole query before taking its planned tail task. Split plans
     also own mutable partials and require exclusive or serialized execution.
@@ -296,7 +298,9 @@ class FusedAttentionTailPlan:
         device = kv_indptr_prefix.device
         n = t - (256 if t <= 264 else 512) if splits > 1 else 0
         if t <= 256:
-            words = 2 + 4 * t
+            words = 1  # Identity plan. No GPU work records.
+        elif t <= 264:
+            words = t - 256  # One tile count per tail query.
         elif t > 640:
             words = 5 * t + 5
         else:
