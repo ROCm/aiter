@@ -115,7 +115,7 @@ def check(lengths, q_len, kv_heads, window_left, splits):
 
     print(
         f"{'PASS' if ok else 'FAIL'} q_len={q_len} Hkv={kv_heads} window={window_left:5d} "
-        f"S={splits:2d} lens={lengths} max_err={err.max().item():.3g} "
+        f"S={splits:3d} lens={lengths} max_err={err.max().item():.3g} "
         f"err/tol={(err / tol).max().item():.3f}"
         + ("" if bitwise is None else f" verify==decode bitwise={bitwise}")
     )
@@ -144,7 +144,7 @@ def perf(batch, ctx, q_len, kv_heads, window_left):
     kv_bytes = batch * pages * PAGE * kv_heads * DIM * 2
     mode = ("swa-" if window_left >= 0 else "") + ("verify" if q_len == 8 else "decode")
     print(
-        f"perf {mode:11s} Hkv={kv_heads} B={batch:4d} ctx={ctx:6d} S={splits:2d} | "
+        f"perf {mode:11s} Hkv={kv_heads} B={batch:4d} ctx={ctx:6d} S={splits:3d} | "
         f"{us:8.1f} us  {kv_bytes / us / 1e6:6.2f} TB/s"
     )
 
@@ -160,10 +160,12 @@ def main():
         for kv_heads in (2, 4):
             ok &= check([1, 63, 64, 65, 257], 1, kv_heads, -1, 1)
             ok &= check([1, 65, 32769], 1, kv_heads, -1, 32)
+            ok &= check([1, 65, 4161, 32769], 1, kv_heads, -1, 128)
             ok &= check([2047, 2048, 2049, 2085], 1, kv_heads, 2047, 1)
             ok &= check([2049, 2085], 1, kv_heads, 2047, 8)
             ok &= check([8, 63, 65, 68, 131], 8, kv_heads, -1, 1)
             ok &= check([8, 65, 68], 8, kv_heads, -1, 8)
+            ok &= check([8, 1100, 4100], 8, kv_heads, -1, 64)
             ok &= check([2047, 2048, 2049, 2115], 8, kv_heads, 2047, 4)
             ok &= check([2047, 2115], 8, kv_heads, 2047, 1)
 
@@ -176,6 +178,7 @@ def main():
                 (8, 131072),
                 (64, 131072),
                 (128, 131072),
+                (1024, 16384),
             ):
                 perf(batch, ctx, 1, kv_heads, -1)
             for batch in (8, 64, 128):

@@ -8,7 +8,11 @@
 //   attn   : one workgroup per (sequence, KV split) covering every KV head and query
 //            row; grid (batch, 1, S), 32 * q_len * kv_heads / 2 threads. Wave 0 streams
 //            whole K/V pages into a dynamic-LDS ring of `slots` pages with TDM.
-//   reduce : merges the S > 1 partials (O / l in fp32, LSE in the log2 domain);
+//            Verify uses a software-pipelined page loop (QK of page i + 1 under the
+//            softmax of page i) when there is at most one workgroup per CU; both loops
+//            give bitwise identical results.
+//   reduce : merges the S > 1 partials (O / l in fp32, LSE in the log2 domain) in
+//            chunks of 16 splits; S must be a power of two.
 //            grid (batch * q_len, kv_heads, 1), 128 threads.
 //
 // Contract (fixed by the kernels):
@@ -54,7 +58,7 @@ struct KernelArgs
     uint32_t page_stride_bytes;   // 0x64
     uint32_t token_stride_bytes;  // 0x68
     uint32_t ring_slots;          // 0x6C
-    uint32_t reserved_stride;     // 0x70
+    uint32_t pipelined_verify;    // 0x70 1: software-pipelined verify loop (q_len 8 only)
     uint32_t log2_splits;         // 0x74
     float* partial_o;             // 0x78
     float* partial_lse;           // 0x80
@@ -63,13 +67,16 @@ static_assert(sizeof(KernelArgs) == 136, "pa_muse_fp8: KernelArgs must be 136 B"
 static_assert(offsetof(KernelArgs, unused_sink) == 0x30 && offsetof(KernelArgs, q_len) == 0x38 &&
                   offsetof(KernelArgs, kv_heads) == 0x54 &&
                   offsetof(KernelArgs, output_stride_bytes) == 0x60 &&
-                  offsetof(KernelArgs, ring_slots) == 0x6C && offsetof(KernelArgs, log2_splits) == 0x74 &&
+                  offsetof(KernelArgs, ring_slots) == 0x6C &&
+                  offsetof(KernelArgs, pipelined_verify) == 0x70 &&
+                  offsetof(KernelArgs, log2_splits) == 0x74 &&
                   offsetof(KernelArgs, partial_o) == 0x78 && offsetof(KernelArgs, partial_lse) == 0x80,
               "pa_muse_fp8: KernelArgs offsets");
 
 constexpr int kHeadDim  = 64;
 constexpr int kPageSize = 64;
 constexpr int kGqa      = 8;
+constexpr int kMaxSplits = 128;
 
 const pa_muse_fp8Config& find_kernel(const std::string& arch_id, const char* kind)
 {
@@ -88,9 +95,9 @@ const pa_muse_fp8Config& find_kernel(const std::string& arch_id, const char* kin
 
 AITER_CTYPES_ERROR_DEF
 
-// splits: power of two in [1, 32]; with splits > 1 partial_o (fp32, rows * splits * 64)
+// splits: power of two in [1, 128]; with splits > 1 partial_o (fp32, rows * splits * 64)
 // and partial_lse (fp32, rows * splits) are required, rows = batch * q_len * kv_heads * 8.
-// ring_slots: K/V pages resident in the LDS ring, 2..8 (4 is the tuned default).
+// ring_slots: K/V pages resident in the LDS ring, 3..8 (4 is the tuned default).
 AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     pa_muse_fp8_asm,
     (aiter_tensor_t* Q,
@@ -146,10 +153,11 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                 "pa_muse_fp8_asm: out must have Q's shape");
     AITER_CHECK(window_left == -1 || window_left == 2047,
                 "pa_muse_fp8_asm: window_left must be -1 or 2047, got ", window_left);
-    AITER_CHECK(splits >= 1 && splits <= 32 && (splits & (splits - 1)) == 0,
-                "pa_muse_fp8_asm: splits must be a power of two in [1, 32], got ", splits);
-    AITER_CHECK(ring_slots >= 2 && ring_slots <= 8,
-                "pa_muse_fp8_asm: ring_slots must be in [2, 8], got ", ring_slots);
+    AITER_CHECK(splits >= 1 && splits <= kMaxSplits && (splits & (splits - 1)) == 0,
+                "pa_muse_fp8_asm: splits must be a power of two in [1, ", kMaxSplits, "], got ",
+                splits);
+    AITER_CHECK(ring_slots >= 3 && ring_slots <= 8,
+                "pa_muse_fp8_asm: ring_slots must be in [3, 8], got ", ring_slots);
     const int64_t table_stride = page_table->stride(0);
     AITER_CHECK(table_stride > 0 && table_stride <= INT32_MAX / kPageSize,
                 "pa_muse_fp8_asm: invalid page_table row stride ", table_stride);
@@ -163,8 +171,10 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         AITER_CHECK((int64_t)partial_o->numel() >= rows * splits * kHeadDim &&
                         (int64_t)partial_lse->numel() >= rows * splits,
                     "pa_muse_fp8_asm: partial buffers too small for ", splits, " splits");
-        AITER_CHECK(rows * splits * kHeadDim * 4 <= (int64_t(1) << 32),
-                    "pa_muse_fp8_asm: partial_o exceeds the kernels' 32-bit offsets");
+        // Partial offsets are 32-bit in the kernels; keep a 2x margin (S = 128 with 4 GiB of
+        // partials faulted on gfx1250).
+        AITER_CHECK(rows * splits * kHeadDim * 4 <= (int64_t(1) << 31),
+                    "pa_muse_fp8_asm: partial_o exceeds 2 GiB, use fewer splits");
     }
 
     KernelArgs args{};
@@ -183,6 +193,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     args.query_stride_bytes  = kGqa * args.token_stride_bytes;
     args.output_stride_bytes = 2 * args.query_stride_bytes;
     args.ring_slots          = (uint32_t)ring_slots;
+    args.pipelined_verify    = q_len > 1 && batch * splits <= (int64_t)get_num_cu_func() ? 1 : 0;
     args.log2_splits         = (uint32_t)__builtin_ctz(splits);
     args.partial_o           = splits > 1 ? (float*)partial_o->data_ptr() : nullptr;
     args.partial_lse         = splits > 1 ? (float*)partial_lse->data_ptr() : nullptr;

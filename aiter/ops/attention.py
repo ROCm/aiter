@@ -1170,6 +1170,39 @@ def _pa_muse_fp8_asm(
 ) -> None: ...
 
 
+# Split-count tiers per (q_len, kv_heads, sliding): (resident workgroups per CU,
+# load-balance minimum pages x2 (0: off), tiers). A tier (wgs_per_cu x8, min_pages x2,
+# max_batch x8 (0: any), max_splits (0: cap)) doubles S while batch * S stays below
+# wgs_per_cu workgroups per CU and every split keeps min_pages pages; S is the maximum over
+# tiers. Fitted to an exhaustive power-of-two sweep (batch 1..1024, ctx 2K..1M) on 256 CUs.
+_PA_MUSE_SPLIT_PARAMS = {
+    (1, 2, False): (
+        4,
+        256,
+        ((20, 8, 0, 0), (40, 4, 16, 8), (40, 64, 4, 32), (40, 256, 0, 0)),
+    ),
+    (1, 4, False): (
+        2,
+        64,
+        ((10, 2, 0, 32), (10, 16, 0, 0), (20, 256, 0, 0), (48, 64, 4, 8)),
+    ),
+    (8, 2, False): (
+        1,
+        128,
+        ((10, 4, 0, 32), (10, 16, 0, 0), (20, 16, 8, 64), (20, 64, 0, 0)),
+    ),
+    (8, 4, False): (
+        1,
+        64,
+        ((3, 4, 0, 0), (6, 3, 0, 16), (10, 8, 0, 32), (10, 16, 0, 0)),
+    ),
+    (1, 2, True): (1, 4, ((1, 2, 0, 0), (20, 4, 0, 0), (64, 16, 16, 0))),
+    (1, 4, True): (1, 0, ((10, 8, 0, 0), (48, 4, 2, 0))),
+    (8, 2, True): (1, 0, ((1, 2, 0, 0), (6, 4, 0, 0), (10, 8, 0, 0), (48, 16, 8, 0))),
+    (8, 4, True): (1, 0, ((6, 4, 0, 0), (10, 8, 0, 0))),
+}
+
+
 def pa_muse_fp8_splits(
     batch: int,
     q_len: int,
@@ -1178,25 +1211,53 @@ def pa_muse_fp8_splits(
     window_left: int = -1,
     num_cu: int | None = None,
 ) -> int:
-    """KV split count for :func:`pa_muse_fp8_asm`.
+    """KV split count (power of two <= 128) for :func:`pa_muse_fp8_asm`.
 
-    Doubles S while the grid stays within 4 waves per CU for decode (16 for
-    verify) and every split keeps at least 4 pages, capped at 32. Within 3% of
-    the best power of two on average over the Muse decode/SWA/verify shapes.
+    Tiered occupancy / pages-per-split rule (``_PA_MUSE_SPLIT_PARAMS``), then up to
+    three doublings when they raise the CU slot utilisation by more than 5% for
+    batches that are not power-of-two multiples of the CU count. Partials are kept
+    within 1 GiB.
     """
+    cus = num_cu or get_cu_num()
     pages = -(-max_kv_len // 64)
     if window_left >= 0:
         pages = min(pages, (window_left + q_len + 63) // 64 + 1)
-    waves_per_workgroup = q_len * kv_heads // 2
-    target = (4 if q_len == 1 else 16) * (num_cu or get_cu_num())
+    pages_x2 = 2 * pages
+    rows = batch * q_len * kv_heads * 8
+    cap = 128
+    while cap > 1 and rows * cap * 64 * 4 > 1 << 30:
+        cap //= 2
+    resident, balance_min_x2, tiers = _PA_MUSE_SPLIT_PARAMS[
+        (q_len, kv_heads, window_left >= 0)
+    ]
+
     splits = 1
-    while (
-        splits < 32
-        and batch * 2 * splits * waves_per_workgroup <= target
-        and pages // (2 * splits) >= 4
-    ):
-        splits *= 2
-    return splits
+    for wgs_x8, min_pages_x2, max_batch_x8, max_splits in tiers:
+        if max_batch_x8 and 8 * batch >= max_batch_x8 * cus:
+            continue
+        tier_cap = min(cap, max_splits) if max_splits else cap
+        s = 1
+        while (
+            s < tier_cap
+            and 8 * batch * s * 2 <= wgs_x8 * cus
+            and min_pages_x2 * s * 2 <= pages_x2
+        ):
+            s *= 2
+        splits = max(splits, s)
+    if not balance_min_x2:
+        return splits
+
+    slots = cus * resident
+
+    def rounds(s):
+        return -(-batch * s // slots)
+
+    best, s = splits, splits * 2
+    while s <= splits * 8 and s <= cap and balance_min_x2 * s <= pages_x2:
+        if s * rounds(best) * 100 > best * rounds(s) * 105:
+            best = s
+        s *= 2
+    return best
 
 
 def pa_muse_fp8_asm(
@@ -1219,8 +1280,9 @@ def pa_muse_fp8_asm(
     kv_lens    : [batch] int32, KV length including the q_len new tokens
     q_len      : 1 (decode) or 8 (speculative verify, per-row causal mask)
     window_left: -1 (full attention) or 2047 (2048-token window incl. the query)
-    splits     : KV splits (power of two <= 32); None picks pa_muse_fp8_splits()
+    splits     : KV splits (power of two <= 128); None picks pa_muse_fp8_splits()
                  from the page_table width, without a device sync.
+    ring_slots : K/V pages resident in the LDS ring, 3..8.
     The softmax scale is fixed to 1/sqrt(64); Q/K/V scales are 1. Returns bf16
     [batch * q_len, kv_heads * 8, 64].
     """
