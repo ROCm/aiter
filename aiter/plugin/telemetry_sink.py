@@ -72,12 +72,17 @@ _STOP = object()
 
 
 def _sanitize_text(value: str | None) -> str | None:
-    """Make a free-text field safe to embed as one JSONL line.
+    """Make a self-reported string safe to embed as one JSONL line.
 
-    Collapses embedded newlines (the one thing that would split a record
-    across lines and corrupt the file format) and caps length, so neither an
-    unvalidated ``config_source`` nor an unvalidated ``qualification`` string
-    can break parsing or dominate the file's size.
+    ``json.dumps`` already escapes embedded newlines, so they can't literally
+    split a record across lines; collapsing them here is for a reader
+    scanning the raw file line by line, not for JSONL correctness. The real
+    job is the length cap: every field on ``Decision`` that ultimately comes
+    from a provider's own ``KernelCandidate`` (``provider``, ``kernel_id``,
+    ``artifact_digest``, ``qualification``, ``config_source``,
+    ``selected_over``) is unvalidated beyond truthiness by `aiter.plugin`
+    itself, so a misbehaving provider could otherwise make the file grow
+    without bound, one dispatch call at a time.
     """
 
     if value is None:
@@ -102,14 +107,14 @@ def _decision_to_record(decision: plugin.Decision, timestamp: float) -> dict[str
         "op_version": decision.op.version,
         "route": decision.route,
         "reason": decision.reason,
-        "provider": decision.provider,
-        "kernel_id": decision.kernel_id,
-        "artifact_digest": decision.artifact_digest,
+        "provider": _sanitize_text(decision.provider),
+        "kernel_id": _sanitize_text(decision.kernel_id),
+        "artifact_digest": _sanitize_text(decision.artifact_digest),
         "qualification": _sanitize_text(decision.qualification),
         "config_source": _sanitize_text(decision.config_source),
         "latency_us": decision.latency_us,
         "baseline_us": decision.baseline_us,
-        "selected_over": decision.selected_over,
+        "selected_over": _sanitize_text(decision.selected_over),
     }
 
 
