@@ -39,8 +39,6 @@ from .hw import (
     reload_kernargs,
 )
 from .mem import (
-    _buffer_i32_scalar_read,
-    _global_i32_buffer_tiles,
     _ld,
     _raw,
     _rsrc,
@@ -404,17 +402,9 @@ def ep_mega_small_kernel(
             def route_loads(R):
                 """Before the m-tile wait: the route weights of this lane's epilogue
                 rows and the source ids of this wave's scatter rows (w, w + NW, ...)."""
-                sw_tiles = _global_i32_buffer_tiles(
-                    a["sym"] + fx.Int64(O_RW), ROWS * 4, 1
-                )
-                sw_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
+                sw_rs = _rsrc(a["sym"] + fx.Int64(O_RW), ROWS * 4)
                 wts = [
-                    [
-                        _buffer_i32_scalar_read(
-                            sw_tiles, row0 + (mi * 16 + v) + lane_div_16 * 4, sw_atom
-                        )
-                        for v in range(4)
-                    ]
+                    Vec(_ld(sw_rs, row0 + mi * 16 + lane_div_16 * 4, 4))
                     for mi in range(R // 16)
                 ]
                 rid_rs = _rsrc(a["sym"] + fx.Int64(O_RID), ROWS * 4)

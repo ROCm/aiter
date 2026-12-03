@@ -17,12 +17,12 @@ from .comm import SCHED_EXPECTED, layout
 from .hw import LDS_BYTES_MAX, _u
 from .mega import POINTERS, kernel_params, mega_kernel
 from .mem import (
-    _buffer_i32_scalar_read,
     _global_base_ptr1,
-    _global_i32_buffer_tiles,
+    _rsrc_of,
     get_element_ptr,
     global_typed_ptr,
     lds_vec_load,
+    raw_load,
 )
 from .tasks import NI, NW, gemm1_task, gemm2_task, task_context, task_thread
 
@@ -151,16 +151,10 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
 
         def weights(R, data, mi):
             """the route weights of this lane's rows (L//16)*4 + v of block mi."""
-            rw = fx.Int64(fx.ptrtoint(t.a["pRecvW"]))
-            tiles = _global_i32_buffer_tiles(rw, fx.Int64(rows_cap) * 4, 1)
-            atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
-            rows4 = fx.Int32(mi * 16) + th[3] * 4
-            return [
-                _buffer_i32_scalar_read(tiles, bx_m + rows4 + v, atom).bitcast(
-                    fx.Float32
-                )
-                for v in range(4)
-            ]
+            row = bx_m + fx.Int32(mi * 16) + th[3] * 4
+            rsrc = _rsrc_of(t.a["pRecvW"], rows_cap * 4)
+            w = Vec(raw_load(T.vec(4, T.f32), rsrc, row * 4))
+            return [w[v] for v in range(4)]
 
         def scatter(R, data):
             """rows of the bf16 LDS tile [R, NO] -> BF16x2 atomics into out[token] of
