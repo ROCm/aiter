@@ -344,10 +344,10 @@ def _dispatch_worker(rank, init_method):
                 failures.append(f"rank {rank} plain dispatch tokens {tokens}: wrong")
 
         # all_reduce_rmsnorm_per_token_quant: up to 128 rows where the Lamport
-        # one-shot could take the call, up to 4 MiB where it cannot (6152).
+        # one-shot could take the call, up to 4 MiB where it cannot (12288).
         ar = (tp.cpu_group, *tp.device_communicator.gluon_ar_plain)
         for (tokens, hidden), quant in itertools.product(
-            ((1, PT_HIDDEN), (128, PT_HIDDEN), (340, 6152)), (True, False)
+            ((1, PT_HIDDEN), (128, PT_HIDDEN), (170, 12288)), (True, False)
         ):
             xs, res, w = _pt_inputs(tokens, hidden, 500 + tokens, device)
             with patch.object(
@@ -370,11 +370,13 @@ def _dispatch_worker(rank, init_method):
         # MXFP8: the bytes of the route's AR + RMSNorm, then per_1x32_mx_quant_hip.
         # One Lamport launch wherever Lamport runs (6144 x 1 / 128; 7168: split sends;
         # 6144 x 192 and x 512: 4 and 8 packs a thread; 1024 x 4096: a power-of-2
-        # hidden at the 8 MiB cap); one Gluon launch where it cannot (2880 ends in a
-        # partial chunk).
+        # hidden at the 8 MiB cap; 2880: a row that is not whole waves of packs); one
+        # Gluon launch where it cannot (12288: a row above one 1024-thread block).
         ca = tp.device_communicator.ca_comm
         for tokens, hidden, gluon in (
-            (1, 2880, True),
+            (1, 2880, False),
+            (168, 2880, False),
+            (1, 12288, True),
             (1, PT_HIDDEN, False),
             (64, 7168, False),
             (128, PT_HIDDEN, False),

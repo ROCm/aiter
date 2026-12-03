@@ -1722,10 +1722,15 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
                 q = __builtin_amdgcn_cvt_scalef32_pk8_fp8_bf16(o[k], scale);
             else
                 q = __builtin_amdgcn_cvt_scalef32_pk8_fp8_f16(o[k], scale);
-            reinterpret_cast<u32x2*>(output)[tid[k]] = q;
-            if(tid[k] % 4 == 0)
-                reinterpret_cast<uint8_t*>(scale_out)[tid[k] / 4] =
-                    __builtin_bit_cast(uint32_t, scale) >> 23;
+            // hidden is a multiple of 32, so a group of 4 packs is all live or
+            // all padding.
+            if(live[k])
+            {
+                reinterpret_cast<u32x2*>(output)[mem[k]] = q;
+                if(mem[k] % 4 == 0)
+                    reinterpret_cast<uint8_t*>(scale_out)[mem[k] / 4] =
+                        __builtin_bit_cast(uint32_t, scale) >> 23;
+            }
 #else
             __builtin_trap(); // the Lamport kernels run on gfx1250 only
 #endif
