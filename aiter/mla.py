@@ -2778,16 +2778,19 @@ def _mla_decode_fwd_v4_nm_native(
     max_seqlen_q: int,
     *,
     sink: torch.Tensor,  # REQUIRED [num_heads] FP32 -- attention sink logit
-    split_indptr: torch.Tensor
-    | None = None,  # [num_seqs+1] int32; auto-built by get_meta_param if None
+    split_indptr: (
+        torch.Tensor | None
+    ) = None,  # [num_seqs+1] int32; auto-built by get_meta_param if None
     sm_scale: float | None = None,  # ignored on v4 nm; kernel hardcodes 1/sqrt(512)
     out_16_nosplit: int = 0,  # DEPRECATED/IGNORED: derived internally from num_kv_splits (V3-style)
-    num_kv_splits: int
-    | None = None,  # None -> auto-pick via V3 get_meta_param heuristic
+    num_kv_splits: (
+        int | None
+    ) = None,  # None -> auto-pick via V3 get_meta_param heuristic
     logits: torch.Tensor | None = None,
     attn_lse: torch.Tensor | None = None,
-    kv_last_page_lens: torch.Tensor
-    | None = None,  # [num_seqs] int32; OPTIONAL, defaults None. Unused on
+    kv_last_page_lens: (
+        torch.Tensor | None
+    ) = None,  # [num_seqs] int32; OPTIONAL, defaults None. Unused on
     # the nm path (page_size=1 -> kv_seq_len comes from the token-level kv_indptr).
     # None flows through to a nullptr kernarg; the host guards the deref and the
     # kernel never loads through it, so no buffer is allocated.
@@ -3267,13 +3270,19 @@ def mla_decode_fwd_v4_nm(
     max_seqlen_q: int,
     *,
     sink: torch.Tensor,  # REQUIRED [num_heads] FP32 -- attention sink logit
-    split_indptr: torch.Tensor | None = None,  # [num_seqs+1] int32; auto-built by get_meta_param if None
+    split_indptr: (
+        torch.Tensor | None
+    ) = None,  # [num_seqs+1] int32; auto-built by get_meta_param if None
     sm_scale: float | None = None,  # ignored on v4 nm; kernel hardcodes 1/sqrt(512)
     out_16_nosplit: int = 0,  # DEPRECATED/IGNORED: derived internally from num_kv_splits (V3-style)
-    num_kv_splits: int | None = None,  # None -> auto-pick via V3 get_meta_param heuristic
+    num_kv_splits: (
+        int | None
+    ) = None,  # None -> auto-pick via V3 get_meta_param heuristic
     logits: torch.Tensor | None = None,
     attn_lse: torch.Tensor | None = None,
-    kv_last_page_lens: torch.Tensor | None = None,  # [num_seqs] int32; OPTIONAL, defaults None.
+    kv_last_page_lens: (
+        torch.Tensor | None
+    ) = None,  # [num_seqs] int32; OPTIONAL, defaults None.
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """v4 MLA decode forward -- the neutral name for this op; see
     `_mla_decode_fwd_v4_nm_native` for the math and
