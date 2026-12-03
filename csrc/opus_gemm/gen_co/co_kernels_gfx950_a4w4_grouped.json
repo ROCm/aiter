@@ -1,0 +1,25 @@
+{
+  "_comment": [
+    "gfx950 MXFP4 K-grouped GEMM (weight gradient, TN). READ BY opus_gemm_a4w4_grouped_common.py.",
+    "Built offline: gen_co/build_co.py --arch gfx950 --family a4w4_grouped.",
+    "fp4x2 operands [R, M/2] / [R, N/2], E8M0 scales 32x1 along the rows, fp32 C.",
+    "Pipeline: include/gfx950/opus_gemm_pipeline_a4w4_mxfp4_tn_k_grouped_gfx950.cuh (the MXFP4 NT pipeline's flow:",
+    "K tiles of 256, scale panels in LDS, pinned registers).",
+    "",
+    "Per-entry fields:",
+    "  kid       local kid of opus_gemm_a4w4_k_grouped_launch (opus_gemm.cu).",
+    "  kind      k_grouped : image <name>_tn_f32 with <image>_plan.",
+    "  tile      [B_M, B_N, B_K]: 256 x 256, B_K the rows of A / B per K tile."
+  ],
+  "gfx950": [
+    {
+      "kid": 0,
+      "kind": "k_grouped",
+      "tile": [
+        256,
+        256,
+        256
+      ]
+    }
+  ]
+}
