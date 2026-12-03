@@ -4,9 +4,11 @@
 import pytest
 import torch
 
+import aiter.ops.triton.conv.block_local_dynamic_conv1d as dynamic_conv
 from aiter.ops.triton.conv.block_local_dynamic_conv1d import (
     block_local_dynamic_conv1d,
 )
+from aiter.ops.triton.utils.conv_config_utils import get_conv_config
 
 
 def _reference(x, delta, base, block_size, group_size):
@@ -116,6 +118,23 @@ def test_block_local_dynamic_conv1d_empty_rows():
     assert output.shape == x.shape
     assert output.dtype == x.dtype
     assert output.device == x.device
+
+
+def test_block_local_dynamic_conv1d_gfx950_config_is_a_fresh_copy():
+    config = get_conv_config("BLOCK-LOCAL-DYNAMIC-CONV1D")
+    original = config.copy()
+    assert set(config) == {"BLOCK_SIZE", "num_warps"}
+
+    config.clear()
+    assert get_conv_config("BLOCK-LOCAL-DYNAMIC-CONV1D") == original
+
+
+def test_block_local_dynamic_conv1d_rejects_unsupported_arch(monkeypatch):
+    x, delta, base = _valid_inputs()
+    monkeypatch.setattr(dynamic_conv, "get_arch", lambda: "gfx942", raising=False)
+
+    with pytest.raises(ValueError, match="supports gfx950"):
+        block_local_dynamic_conv1d(x, delta, base, 8, 16)
 
 
 def test_block_local_dynamic_conv1d_torch_compile():
