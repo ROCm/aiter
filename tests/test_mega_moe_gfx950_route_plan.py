@@ -440,12 +440,31 @@ def test_max_tokens_is_the_route_switch():
 
 def test_ep8_h7168_fused_configs():
     """EP8 V4-Pro A8W4 small-input kernels keep every fused knob off and Kimi-K2.6's take the EP8 V4.1-Flash tune's
-    knobs; below MAX_MTPR_CLASS their large-input kernels take one hidden-7168 tune, with dedup rows.
+    knobs without its per-bucket table; below MAX_MTPR_CLASS their large-input kernels take one hidden-7168 tune,
+    with dedup rows.
     """
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
+    k26_cases = {
+        (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
+        for mtpr, tokens in _FUSED_CASES
+    }
+    table = cfg._V41_FLASH_EP8_SMALL_KNOBS
+    cfg._V41_FLASH_EP8_SMALL_KNOBS = {}
+    cfg._fused_config.cache_clear()
+    try:
+        _check_ep8_h7168_fused_configs(k26_cases)
+    finally:
+        cfg._V41_FLASH_EP8_SMALL_KNOBS = table
+        cfg._fused_config.cache_clear()
+
+
+def _check_ep8_h7168_fused_configs(k26_cases):
     for mtpr, tokens in _FUSED_CASES:
         config = select_fused_config(tokens, mtpr)
         knobs = (config.fused_stage1, config.fused_stage2)
-        k26 = select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
+        k26 = k26_cases[(mtpr, tokens)]
+        assert k26 == select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
         if mtpr in LARGE_M_MTPRS:
             assert knobs == (k26.fused_stage1, k26.fused_stage2), (mtpr, tokens)
             assert config.fused_stage1.dedup_rows, (mtpr, tokens)
@@ -485,9 +504,10 @@ def test_kimi_k26_large_m_capacities():
             assert config == tuned, (mtpr, bucket)
 
 
-# Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune): they enter the
-# table only when set, so a pinned digest changes only where a config sets one.
-_LATE_KNOBS = ("stream_w",)
+# Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune, bf16_rows_always
+# and en_order with the V4.1-Flash draft layout and per-bucket tables): they enter the table only when set, so a
+# pinned digest changes only where a config sets one.
+_LATE_KNOBS = ("stream_w", "bf16_rows_always", "en_order")
 
 
 def _knob_table(config):
@@ -509,9 +529,9 @@ def _knob_table(config):
 
 
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
-# small-input configs and on the large-input config at MTPR 8192). On a mismatch the assertion shows the current
-# table.
-_EP4_FUSED_DIGEST = "b1218fbd741d721f7764c6c060675330721539bcc81039b92df71041b76c84a5"
+# small-input configs and on the large-input config at MTPR 8192), with the per-bucket table
+# (_V41_FLASH_EP4_SMALL_KNOBS) at 32, 64 and 128 tokens. On a mismatch the assertion shows the current table.
+_EP4_FUSED_DIGEST = "88a1c2db11149a168dc1258e40be71b2e1953f38a1ff99c703926834f5079a85"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -566,9 +586,10 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 
 
 # The EP8 V4.1-Flash fused configs (_tune_v41_flash_ep8_small / _large). On a mismatch the assertion shows the
-# current table. Pinned with the ring GEMM cores at every small-input bucket.
+# current table. Pinned with the ring GEMM cores at every small-input bucket and the per-bucket table
+# (_V41_FLASH_EP8_SMALL_KNOBS) from 8 to 256 tokens.
 _V41EP8_FUSED_DIGEST = (
-    "38843726c347f475ba42aabc4261d7570236a9e0381429846f7d2a220910b397"
+    "6fae265b4469975ff014076867c69ce90ad868f6f8926441e6527a096ff75458"
 )
 
 
@@ -626,13 +647,19 @@ def test_small_m_ring_geometry(shape, quant):
 
 
 def test_ep4_dispatch_cus_cover_two_expert_waves():
-    """96 experts a rank are two 64-expert waves: twice the EP8 producers, capped at 224."""
+    """96 experts a rank are two 64-expert waves: twice the EP8 producers, capped at 224 (the buckets of the EP4
+    per-bucket table take its producer count)."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        _V41_FLASH_EP4_SMALL_KNOBS,
+    )
+
     for tokens in (1, 4, 8, 16, 32, 64, 128, 256, 512):
         ep8 = select_fused_config(tokens, 512).stage1.num_dispatch_cu
         ep4 = select_fused_config(
             tokens, 512, **V41_FLASH_EP4_SHAPE
         ).stage1.num_dispatch_cu
-        assert ep4 == min(224, 2 * ep8), tokens
+        table = _V41_FLASH_EP4_SMALL_KNOBS.get(tokens, {}).get("stage1", {})
+        assert ep4 == table.get("num_dispatch_cu", min(224, 2 * ep8)), tokens
     assert (
         select_fused_config(8192, 8192, **V41_FLASH_EP4_SHAPE).stage1.num_dispatch_cu
         == 192

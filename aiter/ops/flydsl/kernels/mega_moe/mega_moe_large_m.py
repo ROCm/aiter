@@ -63,6 +63,7 @@ from .mega_moe_config import (
     K26_MODEL_DIM,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
+    SMALL_M_ONLY_LAYOUTS,
     MegaMoEConfig,
     fused_layout_supported,
     fused_quant,
@@ -3872,11 +3873,13 @@ class LargeMRuntime:
         if not fused_layout_supported(
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
             experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit),
-        ) or max_tok_per_rank not in LARGE_M_MTPRS:
+        ) or max_tok_per_rank not in LARGE_M_MTPRS or (
+            world_size, experts // world_size, model_dim, inter_dim
+        ) in SMALL_M_ONLY_LAYOUTS:
             raise ValueError(
                 "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
-                "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 Kimi-K2.6 A8W4 without a SwiGLU clamp) and a "
-                f"max_tok_per_rank in {LARGE_M_MTPRS}"
+                "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 Kimi-K2.6 A8W4 without a SwiGLU clamp; not a "
+                f"small-input-only layout) and a max_tok_per_rank in {LARGE_M_MTPRS}"
             )
         self.rank = int(rank)
         self.world_size = int(world_size)
