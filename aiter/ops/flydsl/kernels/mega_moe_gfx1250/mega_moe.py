@@ -279,6 +279,23 @@ class MegaMoEGfx1250:
             )
         return _cco_alloc_bytes(max(sizes), granularity)
 
+    def _situ_floats(self):
+        """SiTUv2's (beta, linear_beta) as floats for the megakernel, read once
+        (a device tensor read inside a graph capture would sync)."""
+        cached = getattr(self, "_situ_cached", None)
+        if cached is None:
+            from aiter import ActivationType
+
+            if self.recipe.compute.activation == ActivationType.Situv2:
+                cached = tuple(
+                    float(v) if v is not None else d
+                    for v, d in ((self.situ_beta, 1.0), (self.situ_linear_beta, 1.0))
+                )
+            else:
+                cached = (1.0, 1.0)
+            self._situ_cached = cached
+        return cached
+
     def _build(self, recipe, geometry, communicator, situ_beta, situ_linear_beta):
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
         self.recipe = recipe
@@ -375,6 +392,31 @@ class MegaMoEGfx1250:
         )
         self._check_post_norm(hidden_states, post_gemm2_rms_weight, post_gemm2_rms_eps)
         ep = self._ep
+        mk = ep.megakernel_for(recv_token_bound)
+        if (
+            mk is not None
+            and not quant_bits
+            and bias1 is None
+            and bias2 is None
+            # The megakernel's reduce adds nothing to the routed sum: a step
+            # that hands in the shared expert's output runs the staged combine.
+            and shared_add is None
+            and shared_ready is None
+        ):
+            # Every rank passes the same bound, so the ranks agree on the path.
+            # A plan an earlier staged layer started for this step is dropped.
+            ep.drop_pending_plan()
+            return mk.forward(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                w1=w1,
+                w2=w2,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                recv_token_bound=recv_token_bound,
+                situ=self._situ_floats(),
+            )
         step_kw = {}
         s1f = False
         hook = None
@@ -647,8 +689,13 @@ class MegaMoEGfx1250:
         bound's token bucket, so a captured batch whose bucket never ran eagerly
         would reach the JIT inside the capture -- which the plan refuses. A
         caller that captures a ladder of batch sizes warms every rung through
-        here first. A no-op off the compact path.
+        here first. A no-op off the compact path. Bounds a megakernel serves
+        are warmed too: a step with a quantized combine wire or biases still
+        runs the staged path. A megakernel that serves the bound is compiled
+        and lined up across the ranks here as well, so its first launch need
+        not do either inside a capture; every rank warms the same bounds.
         """
+        self._situ_floats()
         self._ep.warmup(recv_token_bound, token_count)
 
     def prefetch_compact_plan(
@@ -659,8 +706,12 @@ class MegaMoEGfx1250:
         """Launch ``tdm_compact_plan`` into the current slot, in stream order.
 
         The plan only needs ``topk_ids``, so the caller may issue it before the
-        first layer's RMSNorm. A no-op off the compact path.
+        first layer's RMSNorm. A no-op off the compact path, and for a bound a
+        megakernel serves (a side-stream plan must not hold CUs while it runs;
+        a step that falls back to the staged path plans in its own forward).
         """
+        if self._ep.megakernel_for(recv_token_bound) is not None:
+            return
         self._ep.prefetch(topk_ids, recv_token_bound)
 
     # -- for callers that drive the transport themselves (ATOM's Triton experts)
