@@ -507,7 +507,7 @@ def _knob_table(config):
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
 # small-input configs and on the large-input config at MTPR 8192). On a mismatch the assertion shows the current
 # table.
-_EP4_FUSED_DIGEST = "4a84791aa773c91ddb9c7141337f7b80343caf22777b7233d5ca46a1932a0cd9"
+_EP4_FUSED_DIGEST = "43673dfa65d7a074377934bf87f52582d9a6d0f12c0ed88db4844aa2d9ceb097"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -564,7 +564,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # The EP8 V4.1-Flash fused configs (_tune_v41_flash_ep8_small / _large). On a mismatch the assertion shows the
 # current table. Pinned with the ring GEMM cores at every small-input bucket.
 _V41EP8_FUSED_DIGEST = (
-    "b1cda4a9caa6d391bea99c5cf3e4df0faaa06f346ea7fed68a77939e306c74e2"
+    "14ded62f36ea0abcbd12625b717cbe3f6ac9bd236d8342ccc50452524190e521"
 )
 
 
@@ -658,10 +658,14 @@ def test_ep4_dispatch_cus_cover_two_expert_waves():
             tokens, 512, **V41_FLASH_EP4_SHAPE
         ).stage1.num_dispatch_cu
         assert ep4 == min(224, 2 * ep8), tokens
-    assert (
-        select_fused_config(8192, 8192, **V41_FLASH_EP4_SHAPE).stage1.num_dispatch_cu
-        == 192
-    )
+    # 96 at the 4096 / 8192 buckets (recorded prefill routing), two waves again from 16384.
+    for tokens, cus in ((2048, 192), (4096, 96), (8192, 96), (16384, 192)):
+        assert (
+            select_fused_config(
+                tokens, 16384, **V41_FLASH_EP4_SHAPE
+            ).stage1.num_dispatch_cu
+            == cus
+        )
 
 
 @pytest.mark.parametrize("mtpr", (256, 512))
@@ -839,7 +843,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "43bad290f2f345710252d18209024483fbddb82f3f648112e55227d9c95fc012"
+_EP2_FUSED_DIGEST = "54c7641b145188383328eeaaa65ea6c1d4c6a5f2873a1d7ad7238def620780bb"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1130,6 +1134,8 @@ _EP4_PREFILL_STAGE1 = (
     "claim_batch",
     "w_early",
     "trim_groups",
+    "skew_den",
+    "shared_fused",
 )
 _EP4_PREFILL_STAGE2 = ("unit128", "unit128_a_look", "ret_merge")
 
@@ -1139,9 +1145,10 @@ _EP4_PREFILL_STAGE2 = ("unit128", "unit128_a_look", "ret_merge")
 def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
     """A large-input call launches the config of its EP-wide max_tokens; the runtime's buffers and the routes'
     shared storage follow the capacity's config, so every bucket keeps its runtime knobs. A8W4 runs one config
-    per capacity but V4-Pro's at 32768 (the V4-Pro A4W4 tune) and the EP4 / EP2 V4.1-Flash tunes, whose buckets up
+    per capacity but V4-Pro's at 32768 (the V4-Pro A4W4 tune), EP8 V4.1-Flash (below) and the EP4 / EP2 V4.1-Flash tunes, whose buckets up
     to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt, fused_stage2.m_group) and which
-    take their prefill knobs (merged return rows among them) from 8192 tokens.
+    take their prefill knobs (merged return rows among them) from 8192 tokens (EP4: from 4096, with 96 producers,
+    its skew threshold and the in-kernel shared expert at the 4096 / 8192 buckets).
     """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
 
@@ -1155,7 +1162,11 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                     k1, k2 = capacity.fused_stage1, capacity.fused_stage2
                     same = replace(
                         config,
-                        stage1=replace(config.stage1, b_nt=capacity.stage1.b_nt),
+                        stage1=replace(
+                            config.stage1,
+                            b_nt=capacity.stage1.b_nt,
+                            num_dispatch_cu=capacity.stage1.num_dispatch_cu,
+                        ),
                         fused_stage1=replace(
                             config.fused_stage1,
                             **{name: getattr(k1, name) for name in _EP4_PREFILL_STAGE1},
@@ -1167,7 +1178,18 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                         ),
                     )
                     assert same == capacity, (mtpr, bucket)
-                    assert config.fused_stage2.ret_merge == (3 if bucket >= 8192 else 0)
+                    prefill_min = 4096 if shape == V41_FLASH_EP4_SHAPE else 8192
+                    assert config.fused_stage2.ret_merge == (
+                        3 if bucket >= prefill_min else 0
+                    )
+                elif shape == V41_FLASH_EP8_SHAPE:
+                    prefill = bucket >= 2048
+                    assert config == select_fused_config(
+                        2048 if prefill else 1024, 16384, quant=quant, **shape
+                    ), (mtpr, bucket)
+                    assert config.fused_stage1.plan_spread == prefill
+                    assert config.fused_stage2.unit128 == (2 if prefill else 0)
+                    assert not config.fused_stage2.ret_merge
                 else:
                     assert config == capacity, (mtpr, bucket)
 
@@ -1183,10 +1205,10 @@ _A4W4_DIGEST_LARGE_MTPRS = {
     "v41_flash_ep2": (8192, 16384),
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "72c51d6d49b2cbacbf7f4b97a342685677b50726031c4c5b3ddc1e059283b3e6",
-    "v41_flash_ep8": "7e99b3387eea780b37ebd5d163f3d8e437ebf3b32b02bb82df7b20ba50eec38c",
-    "v41_flash_ep4": "2ea1a988dcfe07085190013ec4ee799b00008b9e05e57796fc0c5125f352798c",
-    "v41_flash_ep2": "f9bc1798b2aaa3d9f37a07480a753e404c3335340c58edc4bb17fe4280c78b85",
+    "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
+    "v41_flash_ep8": "e840e22d01cee29e5aff44f061ffa7f41e62728b0de28f4f037a63a4c8fceed2",
+    "v41_flash_ep4": "d3c33364b540b106a4e3ebc4dcf828e2951fc618cb0297127b8e7f632c80cc02",
+    "v41_flash_ep2": "005a5f73b96ccbad6c9a0b54436e4c69edf251ce1d5c5128ed9041856ae9abbf",
 }
 
 

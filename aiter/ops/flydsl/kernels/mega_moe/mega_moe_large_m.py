@@ -565,7 +565,8 @@ def _plan_expert_slice(
 
     gate = (min_tiles, big_rows, spare head address) (sched_gate): the plan picks this launch's GEMM1 schedule, word
     1 of a_max_expert_tiles: 1 (claims by XCD and n-tile, a_tile_order's arrival order) when the largest expert holds
-    at least 1/8 of the m-tiles and at least min_tiles of them, or the rank holds at least big_rows rows; else 0 (the
+    at least 1/8 of the m-tiles (1/gate[3] when set) and at least min_tiles of them, or the rank holds at least big_rows
+    rows; else 0 (the
     original claims: a_tile_order is the index order and the spare claim head is set past any work).
 
     a_tile_order (ordered_claim): also writes the m-tile of every claim position. An expert's sorted rows are its
@@ -662,8 +663,9 @@ def _plan_expert_slice(
         )
 
     def _gate_new():
+        den = (gate[3] if len(gate) > 3 else 0) or 8
         return (
-            (max_expert_tiles * fx.Int32(8 * fz_tile_m) >= row_total)
+            (max_expert_tiles * fx.Int32(den * fz_tile_m) >= row_total)
             & (max_expert_tiles >= fx.Int32(gate[0]))
         ) | (row_total >= fx.Int32(gate[1]))
 
@@ -871,7 +873,7 @@ def _plan_expert_slice(
 @flyc.jit
 def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, addr_disp, parity, expected, dispatch_blocks,
     payload_chunk_rows, payload_min_blocks, payload_small, payload_max_blocks, lds_pool_ptr, gate, count_parity=False,
-    broadcast=None, choice=None, exact_chunks=False):
+    broadcast=None, choice=None, exact_chunks=False, skew_den=0):
 # fmt: on
     """The last histogram producer CTA, past the epoch gate (early_counts): the source's histogram is complete, so it
     stores the tagged count words to every destination (emit_dispatch_plan's transposition), sizes the payload
@@ -990,7 +992,7 @@ def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, add
         ordered = (tokens >= fx.Int32(big_tokens)).select(fx.Int32(1), fx.Int32(0))
         for dd in range_constexpr(fz_npes):
             top = (maxima[dd] * fx.Int32(fz_npes) + fx.Int32(_tile_m - 1)) // fx.Int32(_tile_m)
-            skewed = (top * fx.Int32(ORDERED_SKEW_DEN) >= tile_counts[dd]) & (top >= fx.Int32(min_tiles))
+            skewed = (top * fx.Int32(skew_den or ORDERED_SKEW_DEN) >= tile_counts[dd]) & (top >= fx.Int32(min_tiles))
             ordered = skewed.select(fx.Int32(1), ordered)
         if const_expr(presend_all > 0):
             ordered = ((ordered != fx.Int32(0)) & (tokens <= fx.Int32(presend_all))).select(fx.Int32(2), ordered)
@@ -1330,7 +1332,8 @@ def emit_dispatch_plan(
             "count_tag": _count_tag(expected, parity, fz_npes) if tag_counts else None,
             "a_tile_order": dp(DispatchSlot.TILE_ORDER) if ordered_claim else None, "spread": plan_spread,
             "gate": None if sched_gate is None else (
-                sched_gate[0], sched_gate[1], dp(DispatchSlot.WORK_HEAD) + fx.Int64(sched_gate[2] * 4))}
+                sched_gate[0], sched_gate[1], dp(DispatchSlot.WORK_HEAD) + fx.Int64(sched_gate[2] * 4),
+                sched_gate[3] if len(sched_gate) > 3 else 0)}
         if const_expr(bucket_pairs):
             # Warp 1 sized the geometry and published the pair order; the other waves plan, so the barrier below
             # does not wait for warp 1's slice behind its geometry.
@@ -1589,7 +1592,7 @@ ORDERED_SKEW_DEN = 7
 # fmt: off
 @flyc.jit
 def emit_ordered_choice(*, fz_total_experts, fz_npes, fz_tile_m, addr_disp, parity, dispatch_blocks, min_tiles,
-    big_tokens, tokens, presend_all=0):
+    big_tokens, tokens, presend_all=0, skew_den=0):
 # fmt: on
     """One wave of the owner CTA, before the launch gate (sched_gate, early histogram): decide from the bucket counts
     whether this launch's dedup rows go by the ordered senders or by the presend and the payload tasks, and store
@@ -1597,7 +1600,8 @@ def emit_ordered_choice(*, fz_total_experts, fz_npes, fz_tile_m, addr_disp, pari
 
     Ordered when the rank holds at least big_tokens tokens, or some destination looks skewed from here as it does to
     its own plan: with every source sending what this one does, its largest expert would hold at least
-    1/ORDERED_SKEW_DEN of its m-tiles (each expert's rows padded to whole tiles) and at least min_tiles of them.
+    1/ORDERED_SKEW_DEN of its m-tiles (each expert's rows padded to whole tiles; skew_den: 1/skew_den) and at least
+    min_tiles of them.
     presend_all: a rank with at most this many tokens that would be ordered stores 2 instead: its presend sends
     every row."""
     rdisp = AddrBuffer(addr_disp)
@@ -1625,7 +1629,7 @@ def emit_ordered_choice(*, fz_total_experts, fz_npes, fz_tile_m, addr_disp, pari
             lane_tiles = lane_tiles + _tiles(count)
         top = _tiles(_wave_reduce_max_i32(lane_max, lane))
         tiles = fx.Int32(fx.rocdl.readlane(T.i32, _wave_inclusive_scan_i32(lane_tiles, lane), 63))
-        skewed = (top * fx.Int32(ORDERED_SKEW_DEN) >= tiles) & (top >= fx.Int32(min_tiles))
+        skewed = (top * fx.Int32(skew_den or ORDERED_SKEW_DEN) >= tiles) & (top >= fx.Int32(min_tiles))
         ordered = skewed.select(fx.Int32(1), ordered)
     if const_expr(presend_all > 0):
         ordered = ((ordered != fx.Int32(0)) & (tokens <= fx.Int32(presend_all))).select(fx.Int32(2), ordered)
@@ -1798,8 +1802,6 @@ def emit_ordered_rows(
         listed = fx.Int32(fx.rocdl.readfirstlane(T.i32, send_cnt[0]))
         flush = (listed >= fx.Int32(ORDERED_FLUSH_ROWS)) | ~active
         num_sent = flush.select(listed, fx.Int32(0))
-        if flush & (tid == fx.Int32(0)):
-            _put(4, fx.Int32(0))
         for first in range(warp, num_sent, fx.Int32(2 * num_waves)):
             second = first + fx.Int32(num_waves)
             has_second = second < num_sent
@@ -1843,6 +1845,10 @@ def emit_ordered_rows(
                     _stamp_row(entries[1])
         fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
         fx.barrier()
+        # Past the barrier: every wave has read the list's length (a reset next to the read loses the rows of a
+        # wave that reads after it).
+        if flush & (tid == fx.Int32(0)):
+            _put(4, fx.Int32(0))
 
 
 def _ret_merge_bits(addr_in_idx, source_token, topk_slot, expert, rank, rows, *, fz_k, fz_epr, fz_total_experts):
@@ -3041,7 +3047,8 @@ def large_m_kernel_specs(
         s2_spec += (("g1_ord_claim", 1),)
     if k1.skew_gate and k1.ordered_rows and k1.xcd_n:
         assert k1.skew_min_tiles > 0 and k1.big_tokens > 0 and k1.parallel_plan
-        s2_spec += (("sched_gate", (int(k1.skew_min_tiles), int(k1.big_tokens), int(k2.early_p_base or k2.early_p))),)
+        s2_spec += (("sched_gate", (int(k1.skew_min_tiles), int(k1.big_tokens), int(k2.early_p_base or k2.early_p))
+            + ((int(k1.skew_den),) if k1.skew_den else ())),)
     if k1.multi_tile_cached_w:
         assert k1.fold_tail and k1.short_tail_rows and k1.xcd_n
         s2_spec += (("g1_multi_cw", 1),)
@@ -3295,7 +3302,8 @@ def compile_mega_moe_stage1(
     SCHED_GATE = _s2.get("sched_gate")
     assert SCHED_GATE is None or (G1_XCDN and DISP_ORDERED and G2_EARLY_K and G2_EARLY_XCD)
     if SCHED_GATE is not None:
-        GATE_MIN_TILES, GATE_BIG_TOKENS, GATE_EARLY_P = (int(v) for v in SCHED_GATE)
+        GATE_MIN_TILES, GATE_BIG_TOKENS, GATE_EARLY_P = (int(v) for v in SCHED_GATE[:3])
+        GATE_DEN = int(SCHED_GATE[3]) if len(SCHED_GATE) > 3 else 0
     # disp_pmb_small: (blocks, routes): a rank with at most that many routes gives each destination at least blocks
     # payload producers instead of payload_min_blocks.
     # disp_early_presend (early_counts, the skew gate's presend-all choice): the consumers presend from the epoch gate.
@@ -3781,6 +3789,7 @@ def compile_mega_moe_stage1(
                         exact_chunks=DISP_EXACT_CHUNKS,
                         choice=None if SCHED_GATE is None else (
                             fz_tile_m, GATE_MIN_TILES, GATE_BIG_TOKENS, i32_cur_tok, DISP_PRESEND_ALL),
+                        skew_den=0 if SCHED_GATE is None else GATE_DEN,
                         broadcast=(gate_s_addr, gate_epoch) if DISP_SRC_PLAN else None,
                         payload_max_blocks=DISP_PMB_MAX, count_parity=DISP_FREE_LAUNCH)
 
@@ -3970,7 +3979,7 @@ def compile_mega_moe_stage1(
                         addr_disp=addr_disp,
                         parity=parity_rsrc[fx.Int32(0)] ^ fx.Int32(1),
                         dispatch_blocks=dispatch_blocks, min_tiles=GATE_MIN_TILES, big_tokens=GATE_BIG_TOKENS,
-                        tokens=i32_cur_tok, presend_all=DISP_PRESEND_ALL)
+                        tokens=i32_cur_tok, presend_all=DISP_PRESEND_ALL, skew_den=GATE_DEN)
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             if const_expr(not PLAN_EARLY_COUNTS):
                 comm_ops.fence_system_release()
@@ -4009,7 +4018,7 @@ def compile_mega_moe_stage1(
                 g2_skip_bm=S2_BM if G2_SKIP_PAD else 0, g2_fold_mark=G2_FOLD, lean_plan=PLAN_LEAN, tag_counts=PLAN_TAG,
                 bucket_pairs=DISP_BUCKET, ordered_rows=DISP_ORDERED, ordered_claim=G1_ORD_CLAIM,
                 sched_gate=None if SCHED_GATE is None else (
-                    GATE_MIN_TILES, GATE_BIG_TOKENS * fz_k, G2_EARLY_SHARD * 16),
+                    GATE_MIN_TILES, GATE_BIG_TOKENS * fz_k, G2_EARLY_SHARD * 16, GATE_DEN),
                 early_counts=PLAN_EARLY_COUNTS, src_plan=DISP_SRC_PLAN, count_parity=DISP_FREE_LAUNCH,
                 exact_chunks=DISP_EXACT_CHUNKS,
                 plan_spread=PLAN_SPREAD,
