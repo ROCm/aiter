@@ -9,10 +9,11 @@ float16.
 """
 
 import functools
+import os
 
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_for_device
 from aiter.ops.flydsl.kernels.moe_w4a16_rdna import (
     BLOCK_M,
     MAX_REDUCE_ROWS,
@@ -54,24 +55,57 @@ __all__ = [
 ]
 
 
-# gfx115x targets with a known LDS capacity; the kernels are tested on gfx1151.
+# gfx115x targets with a known LDS capacity, both tested.
 _SUPPORTED_GFX = ("gfx1150", "gfx1151")
 
 
+def _target_arch() -> str:
+    """FlyDSL's compile target, which also sizes the LDS budget."""
+    from flydsl.runtime.device import get_rocm_arch
+
+    return get_rocm_arch()
+
+
+def _arches() -> tuple[str, str]:
+    """(arch of the current device, FlyDSL target), "unknown" without a GPU
+    or target; errors of an existing device propagate. In the entry points
+    the current device is that of the inputs."""
+    gfx = target = "unknown"
+    if os.getenv("AITER_AOT_REPLAY") == "1":  # no GPU, GPU_ARCHS stands in
+        try:
+            gfx = get_gfx_runtime()
+        except (RuntimeError, KeyError):
+            pass
+    elif torch.version.hip is not None and torch.cuda.is_available():
+        gfx = get_gfx_runtime_for_device()
+    try:
+        target = _target_arch()
+    except RuntimeError:  # no GPU found and no FLYDSL_GPU_ARCH
+        pass
+    return gfx, target
+
+
 def flydsl_rdna_moe_supported() -> bool:
-    return get_gfx_runtime() in _SUPPORTED_GFX
+    """The current device is supported and FlyDSL compiles for its arch (not
+    so with another GPU first in the system or an override such as
+    FLYDSL_GPU_ARCH). Queries the device, so it initializes the GPU runtime."""
+    gfx, target = _arches()
+    return gfx in _SUPPORTED_GFX and target == gfx
 
 
 # Buffer offsets are 32-bit, so a tensor must span less than this.
 _MAX_SPAN_BYTES = 2**31
 
 
-def _check_arch() -> None:
-    if not flydsl_rdna_moe_supported():
+def _check_arch() -> str:
+    """The current device's arch, after checking it."""
+    gfx, target = _arches()
+    if gfx not in _SUPPORTED_GFX or target != gfx:
         raise ValueError(
-            f"flydsl_rdna_moe needs {' or '.join(_SUPPORTED_GFX)}, not "
-            f"{get_gfx_runtime()}"
+            f"flydsl_rdna_moe needs {' or '.join(_SUPPORTED_GFX)} as the device "
+            f"and FlyDSL target, not {gfx} / {target}"
         )
+    return gfx
 
 
 def _check_act(out: torch.Tensor, x: torch.Tensor) -> None:
@@ -501,14 +535,14 @@ def topk_weighted_sum(
     _topk_sum(out, rows, topk_weights, topk_ids)
 
 
-def _row_path_max_tokens(N: int) -> int:
+def _row_path_max_tokens(N: int, gfx: str | None = None) -> int:
     """Most tokens the row and fused-reduce kernels take before the grouped
     GEMM is faster. Measured on a gfx1150 Radeon 890M at 2.2 GHz (hidden
     2048/2816, top 8): the grouped GEMM wins from 4 tokens at intermediate
     sizes 704 and 768 (3-5% at 4 tokens, 2-10% at 5), while at 512 the row
     path stays 0-17% faster up to 5 tokens. Other sizes above 512 are
     assumed to follow 704/768."""
-    if N > 512 and get_gfx_runtime() == "gfx1150":
+    if N > 512 and (gfx or _arches()[0]) == "gfx1150":
         return 3
     return ROW_PATH_MAX_TOKENS
 
@@ -518,9 +552,14 @@ def flydsl_rdna_moe_path(
 ) -> str:
     """Kernels ``flydsl_rdna_moe`` runs: ``"reduce"`` (row GEMM1, GEMM2 with
     the top-k sum), ``"row"`` (row GEMMs, ``topk_weighted_sum``) or
-    ``"grouped"``. The row and reduce kernels need their operands in LDS."""
+    ``"grouped"``. The row and reduce kernels need their operands in LDS.
+    Decided for the current device."""
+    return _path(M, K, N, top_k, group_size, weights_dtype, _check_arch())
+
+
+def _path(M, K, N, top_k, group_size, weights_dtype, gfx: str) -> str:
     lds = lds_capacity_bytes()
-    if M > _row_path_max_tokens(N) or row_lds_bytes(K, group_size) > lds:
+    if M > _row_path_max_tokens(N, gfx) or row_lds_bytes(K, group_size) > lds:
         return "grouped"
     if (
         top_k <= MAX_REDUCE_ROWS
@@ -564,7 +603,7 @@ def flydsl_rdna_moe(
     same size, and so can small K at different groups, so neither can be checked.
     ``output`` may alias ``x`` but neither may overlap the used workspace.
     """
-    _check_arch()
+    gfx = _check_arch()
     _require(w1_pairs is not None and w2_pairs is not None, "w1/w2_pairs required")
     silu_mul = activation is None
     _require(x.dim() == 2, "x must be [M, K]")
@@ -625,7 +664,7 @@ def flydsl_rdna_moe(
         for t, n in zip(workspace.view(-1)[: sum(sizes)].split(sizes), widths)
     )
     ids = topk_ids.to(torch.int32)
-    path = flydsl_rdna_moe_path(M, K, N, top_k, group_size, topk_weights.dtype)
+    path = _path(M, K, N, top_k, group_size, topk_weights.dtype, gfx)
     if path != "grouped":
         # Few tokens seldom share an expert, so every row is its own block
         # and the alignment kernel is not needed.
