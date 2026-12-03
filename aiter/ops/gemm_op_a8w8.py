@@ -28,7 +28,7 @@ from ..ops.gemm_op_common import (
     find_padded_m_row,
     get_padded_m,
     mxscale_w_scale_block,
-    warm_up_tuned_shape,
+    warm_up_tuned_table,
     with_mxscale_w_scale_block,
 )
 from ..plugin import route as _route
@@ -595,7 +595,7 @@ def get_CKGEMM_config(
 ):
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE
-    warm_up_tuned_shape(tuned_file, N, K)
+    warm_up_tuned_table(tuned_file, gfx, cu_num)
     if tuned_file not in _CKGEMM_CONFIG_CACHE:
         ckgemm_dict = pd.read_csv(f"{tuned_file}").drop_duplicates()
         # Use (gfx, cu_num, M, N, K) key when the CSV has a gfx column (new schema).
@@ -658,7 +658,7 @@ def get_GEMM_config_with_quant_type(
 ):
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
-    warm_up_tuned_shape(tuned_file, N, K)
+    warm_up_tuned_table(tuned_file)
     # Load file if not cached
     if tuned_file not in _GEMM_QUANT_TYPE_CACHE:
         asmGemmDictDf = pd.read_csv(tuned_file).drop_duplicates()
@@ -1620,8 +1620,8 @@ def get_mxscale_bpreshuffle_config(m: int, n: int, k: int, w_scale_block: str):
     """Tuned row of an e8m0 block-scale GEMM on preshuffled weights, at M or a
     padded M; None when untuned. Cached per shape; a miss is reported once per
     (N, K, w_scale_block)."""
-    warm_up_tuned_shape(
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE, n, k
+    warm_up_tuned_table(
+        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE
     )
     gfx, cu_num = get_gfx(), get_cu_num()
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
@@ -3190,7 +3190,7 @@ def _get_mxfp8_bpreshuffle_config(
     tile.
     """
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE
-    warm_up_tuned_shape(tuned_file, N, K)
+    warm_up_tuned_table(tuned_file)
     gfx, cu_num = get_gfx(), get_cu_num()
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if base_gfx_arch(gfx) != gfx and gfx not in {

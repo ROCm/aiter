@@ -186,25 +186,28 @@ another process building the same entry, as a prebuild does. Every shape a
 process meets adds an entry and a lock file: nothing deletes them, so clear
 the directory if it grows too big.
 
-**Warming a shape up.** With `AITER_FLYDSL_AOT_WARM_UP=1` (off by default),
-the first lookup of a tuned GEMM shape (N, K) in a process builds the entries
-of every tuned M of that shape at once, instead of each M's first request
-building its own (`aiter/ops/flydsl/aot_warm_up.py`, called from the tuned
-lookups through `gemm_op_common.warm_up_tuned_shape`). It runs the table's
-replay for this GPU's arch and CU count in a process of its own,
+**Warming a table up.** With `AITER_FLYDSL_AOT_WARM_UP=1` (off by default),
+the first lookup in a tuned GEMM table in a process builds the entries of
+every row of that table for this GPU's arch and CU count, instead of each
+shape and M's first request building its own
+(`aiter/ops/flydsl/aot_warm_up.py`, called from the tuned lookups through
+`gemm_op_common.warm_up_tuned_table`). It runs the table's replay in a
+process of its own, in the worker pool a build's replay uses,
 
 ```
-python -m aiter.aot.flydsl.gemm --csv <table> --rows-only --only cu_num=<cu> n=<N> k=<K>
+python -m aiter.aot.flydsl.gemm --csv <table> --rows-only --only cu_num=<cu>
 ```
 
-and waits for it, so the serving process never enters `COMPILE_ONLY`.
-`--rows-only` replays each row at its tuned M only: a kernel the runtime
-switches to between two tuned M, or below the smallest, is left to the launch
-that misses it. A stamp under `<fingerprint>/warm_up/` (keyed by the table's
-contents and aiter's FlyDSL sources) lets later processes skip a shape, and a
-file lock lets ranks that start together build it once. A replay that fails or
-times out (`AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`, 600 s) only logs a warning.
-The batched GEMM table and the MoE tables have no such hook yet.
+and waits for it, so the serving process never enters `COMPILE_ONLY`. The
+table is the one the runtime reads: the merged table of every model by
+default, or a model's own when `AITER_CONFIG_*` names it. `--rows-only`
+replays each row at its tuned M only: a kernel the runtime switches to between
+two tuned M, or below the smallest, is left to the launch that misses it. A
+stamp under `<fingerprint>/warm_up/` (keyed by the table's contents and
+aiter's FlyDSL sources) lets later processes skip a table, and a file lock
+lets ranks that start together build it once. A replay that fails or times out
+(`AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`, 1800 s) only logs a warning. The batched
+GEMM table and the MoE tables have no such hook yet.
 
 ### 4.1 Keys
 

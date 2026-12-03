@@ -7,23 +7,25 @@ from aiter import logger
 
 from ..jit.core import compile_ops
 
-# (tuned_file, N, K) this process handed to the warm-up, or found to have none.
-_WARMED_SHAPES: set = set()
+# (tuned_file, gfx, cu_num) this process handed to the warm-up, or found to have none.
+_WARMED_TABLES: set = set()
 
 
-def warm_up_tuned_shape(tuned_file: str, n: int, k: int) -> None:
+def warm_up_tuned_table(tuned_file: str, gfx=None, cu_num=None) -> None:
     """With ``AITER_FLYDSL_AOT_WARM_UP=1``, build the FlyDSL AOT entries of
-    every tuned M of the shape (N, K) of a tuned GEMM table the first time
-    this process looks the shape up (``aiter.ops.flydsl.aot_warm_up``). A
-    table with no FlyDSL replay (``aiter.aot.flydsl.gemm.TABLES``) has none.
-    The lookups call this once per M, so a shape seen before returns at once;
-    nothing here raises into a lookup."""
+    every row of a tuned GEMM table the first time this process looks a
+    shape up in it (``aiter.ops.flydsl.aot_warm_up``): the rows of the arch
+    and CU count the lookup reads (``gfx``, ``cu_num``; the current GPU's by
+    default). A table with no FlyDSL replay
+    (``aiter.aot.flydsl.gemm.TABLES``) has none. The lookups call this at
+    every shape and M, so a table seen before returns at once; nothing here
+    raises into a lookup."""
     if os.environ.get("AITER_FLYDSL_AOT_WARM_UP") != "1":
         return
-    shape = (tuned_file, int(n), int(k))
-    if shape in _WARMED_SHAPES:
+    table = (tuned_file, gfx, cu_num)
+    if table in _WARMED_TABLES:
         return
-    _WARMED_SHAPES.add(shape)
+    _WARMED_TABLES.add(table)
     try:
         from aiter.aot.flydsl import gemm
 
@@ -31,10 +33,10 @@ def warm_up_tuned_shape(tuned_file: str, n: int, k: int) -> None:
             return
         from .flydsl.aot_warm_up import warm_up
 
-        warm_up(gemm.__name__, tuned_file, n=shape[1], k=shape[2])
+        warm_up(gemm.__name__, tuned_file, gfx=gfx, cu_num=cu_num)
     except Exception as error:  # noqa: BLE001  e.g. FlyDSL is not installed
         logger.warning(
-            f"FlyDSL AOT warm-up of N={n} K={k} in {tuned_file} skipped: "
+            f"FlyDSL AOT warm-up of {tuned_file} skipped: "
             f"{type(error).__name__}: {error}"
         )
 

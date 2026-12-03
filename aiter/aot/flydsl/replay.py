@@ -652,9 +652,9 @@ def _child_env(module: Any, csv_paths: list[str]) -> dict[str, str] | None:
 def main(module_name: str, description: str) -> None:
     """The command line of a replaying AOT module: ``--csv`` (tuned tables,
     default ``DEFAULT_CSVS``), ``--check`` (compile nothing; fail on any
-    kernel the cache lacks), ``--only`` (the jobs of some shape) and
+    kernel the cache lacks), ``--only`` (the jobs with some cells) and
     ``--rows-only`` (each job at its own size alone), which the runtime's
-    warm-up of one shape runs with (``aiter.ops.flydsl.aot_warm_up``), the
+    warm-up of a table runs with (``aiter.ops.flydsl.aot_warm_up``), the
     module's own options (``configure(parser)``) and the internal ``--arch``
     a per-arch replay process runs with. The per-arch processes get the same
     command line, plus ``--arch``."""

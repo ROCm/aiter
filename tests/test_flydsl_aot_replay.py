@@ -1184,7 +1184,7 @@ def test_rows_only_replays_no_smaller_size(monkeypatch):
     assert sizes[1:3] == [64, 1]
 
 
-def test_warm_up_replays_a_shape_once_and_stamps_it(tmp_path, monkeypatch):
+def test_warm_up_replays_a_table_once_and_stamps_it(tmp_path, monkeypatch):
     from aiter.ops.flydsl import aot_cache, aot_warm_up
 
     table = tmp_path / "a8w8_bpreshuffle_tuned_gemm.csv"
@@ -1204,29 +1204,30 @@ def test_warm_up_replays_a_shape_once_and_stamps_it(tmp_path, monkeypatch):
     module = "aiter.aot.flydsl.gemm"
 
     monkeypatch.delenv(aot_warm_up.ENV, raising=False)
-    aot_warm_up.warm_up(module, str(table), n=64, k=128)
+    aot_warm_up.warm_up(module, str(table))
     assert not commands  # off by default
 
     monkeypatch.setenv(aot_warm_up.ENV, "1")
     monkeypatch.setattr(aot_warm_up, "_done", set())
-    aot_warm_up.warm_up(module, str(table), n=64, k=128)
-    aot_warm_up.warm_up(module, str(table), n=64, k=128)
+    aot_warm_up.warm_up(module, str(table))
+    aot_warm_up.warm_up(module, str(table))
     [(command, env)] = commands
     assert command[1:] == ["-m", module, "--csv", str(table), "--rows-only"] + [
         "--only",
         "cu_num=256",
-        "k=128",
-        "n=64",
     ]
     assert env["GPU_ARCHS"] == "gfx950" and env[aot_warm_up.ENV] == "0"
 
-    # Another process finds the stamp; another shape, or an edited table, does not.
+    # Another process finds the stamp, and so does a lookup that names the
+    # same target; another target, or an edited table, does not.
     monkeypatch.setattr(aot_warm_up, "_done", set())
-    aot_warm_up.warm_up(module, str(table), n=64, k=128)
+    aot_warm_up.warm_up(module, str(table))
+    aot_warm_up.warm_up(module, str(table), gfx="gfx950", cu_num=256)
     assert len(commands) == 1
-    aot_warm_up.warm_up(module, str(table), n=64, k=256)
-    assert len(commands) == 2
+    aot_warm_up.warm_up(module, str(table), gfx="gfx942", cu_num=80)
+    assert commands[-1][0][-1] == "cu_num=80"
+    assert commands[-1][1]["GPU_ARCHS"] == "gfx942"
     table.write_text("gfx,cu_num,M,N,K\ngfx950,256,1,64,128\n")
     monkeypatch.setattr(aot_warm_up, "_done", set())
-    aot_warm_up.warm_up(module, str(table), n=64, k=128)
+    aot_warm_up.warm_up(module, str(table))
     assert len(commands) == 3
