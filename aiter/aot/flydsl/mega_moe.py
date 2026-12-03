@@ -5,14 +5,16 @@
 
 """AOT pre-compilation for the MegaMoE A8W4 and A4W4 deployment profiles.
 
-Each job builds the runtime's own ``MegaMoEV2`` for one rank of a deployment
-profile and calls its ``preload_aot_bundles()``. The runtime derives the bundle
-plan, sizes its buffers and loads every production Stage1/prepare, Stage2 and
-combine variant itself; inside :func:`aiter.aot.flydsl.dry_run.dry_run` those
-kernels are compiled into the cache instead of launched. mori shmem, through
-which the runtime allocates symmetric buffers and exchanges peer pointers, hands
-out FakeTensors and fake addresses, so no GPU or process group is needed. This
-module only owns the deployment profiles.
+Each job builds the runtime's own ``MegaMoEV2`` for a deployment profile and
+calls its ``preload_aot_bundles()``. The kernels take the rank at launch, so
+rank 0's instance builds the kernels of every rank. The runtime derives the
+bundle plan, sizes its buffers and loads every production Stage1/prepare,
+Stage2 and combine variant itself; inside
+:func:`aiter.aot.flydsl.dry_run.dry_run` those kernels are compiled into the
+cache instead of launched. mori shmem, through which the runtime allocates
+symmetric buffers and exchanges peer pointers, hands out FakeTensors and fake
+addresses, so no GPU or process group is needed. This module only owns the
+deployment profiles.
 
 aiter fixes some arch-dependent values at import (e.g. ``dtypes.fp8``), so like
 the MoE replay this one runs in a process of its own, started with
@@ -24,7 +26,8 @@ and large-input kernels where the layout and MTPR support them), and
 ``preload_aot_bundles()`` loads the kernels of all of them.
 
 Usage:
-    # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8)
+    # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8 with their
+    # DSpark draft layers)
     python -m aiter.aot.flydsl.mega_moe
 
     # One custom profile
@@ -78,22 +81,29 @@ K3_INTER_DIM = 3072
 K3_ACT = "situv2"
 K3_SITU_BETA = 4.0
 K3_SITU_LINEAR_BETA = 25.0
-# DeepSeek-V4.1-Flash EP4 deployment profile (epr96, d5120 / i2304, a8w4 only:
-# the fused routes are a8w4). Its MTPRs are those of ATOM's instances: decode
-# (128: staged + small-input 256) and prefill (8192 and 16384: staged +
-# small-input + large-input; the EP4 large-input route exists only there).
+# DeepSeek-V4.1-Flash EP4 deployment profile (epr96, d5120 / i2304). Its MTPRs
+# are those of ATOM's instances: decode (128: staged + small-input 256) and
+# prefill (8192, 16384 and 32768: staged + small-input + large-input, for a8w4
+# and a4w4).
 V41_FLASH_WORLD_SIZE = 4
 V41_FLASH_EXPERTS_PER_RANKS = (96,)
 V41_FLASH_MODEL_DIM = 5120
 V41_FLASH_INTER_DIM = 2304
-V41_FLASH_MTPRS = (128, 8192, 16384)
-V41_FLASH_QUANTS = ("a8w4",)
+V41_FLASH_MTPRS = (128, 8192, 16384, 32768)
 # DeepSeek-V4.1-Flash EP2 deployment profile (epr192, the EP4 shape and MTPRs).
 V41_FLASH_EP2_WORLD_SIZE = 2
 V41_FLASH_EP2_EXPERTS_PER_RANKS = (192,)
 # DeepSeek-V4.1-Flash EP8 deployment profile (epr48, the EP4 shape and MTPRs).
 V41_FLASH_EP8_WORLD_SIZE = 8
 V41_FLASH_EP8_EXPERTS_PER_RANKS = (48,)
+# DeepSeek-V4.1-Flash DSpark draft MoE (128 routed experts, topk 3, the target's
+# d5120 / i2304) on the same EP widths: epr 16 (EP8), 32 (EP4), 64 (EP2). ATOM
+# builds the draft layers' instance at its max_num_tokens (the decode-capacity
+# instance is the target layers' only), so only the prefill MTPRs; the plan adds
+# the small-input runtimes the layout has (EP8).
+V41_FLASH_DRAFT_TOPK = 3
+V41_FLASH_DRAFT_EXPERTS = 128
+V41_FLASH_DRAFT_MTPRS = (8192, 16384, 32768)
 WORLD_SIZE = 8
 TOPK = 6
 MODEL_DIM = 7168
@@ -115,8 +125,8 @@ def default_jobs(
     situ_beta=1.0,
     situ_linear_beta=1.0,
 ):
-    """One job per rank of every (max tokens per rank, experts per rank) pair;
-    rank is a compile-time parameter of the kernels."""
+    """One job per (max tokens per rank, experts per rank, quant); the kernels
+    take the rank at launch, so one job serves every rank."""
     shape_suffix = ""
     if (world_size, topk, model_dim, inter_dim) != (
         WORLD_SIZE,
@@ -130,12 +140,11 @@ def default_jobs(
         {
             "kernel_name": (
                 f"mega_moe_{quant}_mtpr{mtpr}_epr{experts_per_rank}"
-                f"_rank{rank}{shape_suffix}{act_suffix}"
+                f"{shape_suffix}{act_suffix}"
             ),
             "quant": quant,
             "mtpr": mtpr,
             "experts_per_rank": experts_per_rank,
-            "rank": rank,
             "world_size": world_size,
             "topk": topk,
             "model_dim": model_dim,
@@ -148,7 +157,6 @@ def default_jobs(
         for mtpr in mtprs
         for experts_per_rank in experts_per_ranks
         for quant in quants
-        for rank in range(world_size)
     ]
 
 
@@ -161,7 +169,9 @@ def production_jobs(
     v41_flash_mtprs=V41_FLASH_MTPRS,
 ):
     """Every geometry the service ships: V4-Pro (default shape), Kimi-K3 and
-    V4.1-Flash EP4 / EP2 / EP8 (``v41_flash_mtprs``, a8w4 in ``quants`` only).
+    V4.1-Flash EP4 / EP2 / EP8 (``v41_flash_mtprs``), with the DSpark draft
+    layers' topk-3 instances on each of those EP widths
+    (``V41_FLASH_DRAFT_MTPRS``).
 
     Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
@@ -190,8 +200,18 @@ def production_jobs(
         jobs += default_jobs(
             v41_flash_mtprs,
             flash_experts_per_ranks,
-            quants=tuple(q for q in quants if q in V41_FLASH_QUANTS),
+            quants=quants,
             world_size=flash_world_size,
+            model_dim=V41_FLASH_MODEL_DIM,
+            inter_dim=V41_FLASH_INTER_DIM,
+            swiglu_limit=swiglu_limit,
+        )
+        jobs += default_jobs(
+            V41_FLASH_DRAFT_MTPRS,
+            (V41_FLASH_DRAFT_EXPERTS // flash_world_size,),
+            quants=quants,
+            world_size=flash_world_size,
+            topk=V41_FLASH_DRAFT_TOPK,
             model_dim=V41_FLASH_MODEL_DIM,
             inter_dim=V41_FLASH_INTER_DIM,
             swiglu_limit=swiglu_limit,
@@ -257,13 +277,13 @@ def _weights(job: dict, device) -> dict:
 
 
 def compile_one_config(**job):
-    """Build one rank of a profile and leave its production kernels in the cache."""
+    """Build a profile and leave its production kernels in the cache."""
     from aiter.aot.flydsl.dry_run import dry_run
 
     result = {**job, "compile_time": None}
     started = time.time()
     try:
-        device = torch.device("cuda", job["rank"])
+        device = torch.device("cuda", 0)
         with (
             dry_run(ARCH, NUM_CU, name=DEVICE_NAME),
             _fake_shmem(device),
@@ -272,7 +292,7 @@ def compile_one_config(**job):
             from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
             moe = MegaMoEV2(
-                rank=job["rank"],
+                rank=0,
                 world_size=job["world_size"],
                 model_dim=job["model_dim"],
                 inter_dim=job["inter_dim"],
@@ -327,7 +347,10 @@ def main():
     parser.add_argument("--model-dim", type=int, default=MODEL_DIM)
     parser.add_argument("--inter-dim", type=int, default=INTER_DIM)
     parser.add_argument("--swiglu-limit", type=float, default=SWIGLU_LIMIT)
-    parser.add_argument("--act", default="silu", choices=("silu", "situv2"))
+    # swigluoai: SwiGLU-OAI (alpha 1.702, fixed in the kernel), clamped at --swiglu-limit.
+    parser.add_argument(
+        "--act", default="silu", choices=("silu", "situv2", "swigluoai")
+    )
     parser.add_argument("--situ-beta", type=float, default=1.0)
     parser.add_argument("--situ-linear-beta", type=float, default=1.0)
     parser.add_argument(
