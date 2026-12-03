@@ -63,6 +63,14 @@ _S1F_TILE_N, _S1F_TILE_K = 256, 256
 #: consumers inside one launch -- so a variant whose CTAs per CU exceeds what
 #: VGPRs and LDS allow would hang, not just run slow.
 _S1F_VARIANTS = {16: (4, 2), 32: (4, 2), 64: (3, 2), 128: (3, 2), 256: (3, 1)}
+#: GEMM1 LDS arena of each tile_m variant (``lay["arena"]`` in make_s1f_stage1:
+#: 1x4 warps, the same for every model_dim). The producer's slot ring aliases
+#: it, so a variant whose arena is smaller than the ring cannot be built.
+#: Pinned EP4 prefill (tile 256) grows its arena to fit and is not bound by it.
+_S1F_ARENA_BYTES = {16: 149504, 32: 159744, 64: 133632, 128: 162816, 256: 221184}
+#: Producer LDS beside the slot ring: run records, summaries, control words and
+#: the per-CTA counters (MB_END - ring_bytes in make_s1f_stage1).
+_S1F_PRODUCER_META_BYTES = 5248
 #: GEMM1 (m_warp, n_warp) per tile_m (default 1x4). 2x2 at 256 rows takes the
 #: GEMM body's pinned-VGPR / wmma_2x4 prefill schedule (waves_per_eu=1, which
 #: the one-CTA-per-CU 256 variant already implies). Only with packed A (see
@@ -161,6 +169,24 @@ def s1f_packed_a_fits(payload_bytes: int, scale_bytes: int) -> bool:
     caps at the 6-bit s_wait_storecnt limit; see WAIT_STEPS there. Wider rows
     run without packed A."""
     return s1f_packed_a_op_stores(payload_bytes, scale_bytes) <= _S1F_STORECNT_MAX
+
+
+def s1f_producer_lds(wire_row: int) -> int:
+    """LDS the stage-1 producer needs for a wire row of ``wire_row`` bytes."""
+    from .compact_plan import PLAN_RUN_ROWS
+    from .s1f_stage1 import S1F_SLOTS
+
+    return S1F_SLOTS * PLAN_RUN_ROWS * int(wire_row) + _S1F_PRODUCER_META_BYTES
+
+
+def s1f_ring_fits(tile_m: int, wire_row: int) -> bool:
+    """Whether the producer's slot ring fits the GEMM arena of ``tile_m``.
+
+    A wide wire row (hidden 7680 fp4 is 4096 B) overflows the smaller arenas:
+    producer LDS 136320 B against 133632 B at tile 64. Such a tile is not
+    offered, so a step that aligns to it keeps dispatch and GEMM1 separate.
+    """
+    return s1f_producer_lds(wire_row) <= _S1F_ARENA_BYTES[int(tile_m)]
 
 
 def _s1f_packed_a_ok(config) -> bool:
@@ -374,6 +400,7 @@ def blocking_reasons(config) -> list:
         if model_dim // _S1F_TILE_K >= nb
         and (cpc * cu) % N_XCC == 0
         and max(S1F_PRODUCERS) < cpc * cu
+        and s1f_ring_fits(t, wire)
     }
     if not tiles:
         reasons.append(f"no stage-1 variant for model_dim {model_dim} on {cu} CUs")
@@ -442,6 +469,7 @@ class _Stage1Fusion:
             if model_dim // _S1F_TILE_K >= nb
             and (cpc * self.cu) % N_XCC == 0
             and max(S1F_PRODUCERS) < cpc * self.cu
+            and s1f_ring_fits(t, self.d.compact.wire_row)
         }
         rows = int(self.d.compact.cap)
         self.tile_cap = (rows + _S1F_MIN_TILE_M - 1) // _S1F_MIN_TILE_M
@@ -499,7 +527,8 @@ class _Stage1Fusion:
         elif int(align_m) not in self.tiles:
             reasons.append(
                 f"stage-1 tile {align_m} does not fit model_dim "
-                f"{self.d.config.hidden_dim} on {self.cu} CUs"
+                f"{self.d.config.hidden_dim} on {self.cu} CUs or its wire row "
+                f"{self.d.compact.wire_row} B in the GEMM arena"
             )
         elif int(align_m) > s1f_flag_m(align_m) and self.d.config.world_size > 8:
             # An m-tile of several flag tiles keeps its flags in one lane per
