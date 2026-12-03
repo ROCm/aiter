@@ -30,6 +30,8 @@ cannot be validated there.
     python tests/moe_dispatch/gpu_differential.py --path a8w8_pt
     python tests/moe_dispatch/gpu_differential.py --path a16w16 --synth-table
 
+`--path comm_fused` runs the TP8 tests/moe_dispatch/comm_fused_differential.py instead.
+
 Shipped tables have per-tensor rows for gfx942 only (and bf16 rows for gfx942 and a few
 gfx950 shapes). `--synth-table` adds the path's gfx942 CK rows, copied to the running
 arch, to the arch's own rows in a temporary AITER_CONFIG_FMOE, so the tuned CK branch
@@ -1168,6 +1170,10 @@ def main(argv=None):
     front = [str(_HERE.parent), str(_HERE.parents[1])]
     sys.path[:] = front + [p for p in sys.path if p not in front]
     os.environ.setdefault("AITER_MOEV2_CALL_CACHE", "check")
+    if args.path == "comm_fused":
+        from moe_dispatch import comm_fused_differential
+
+        return comm_fused_differential.main()
     if args.child or not args.synth_table:
         return _child(args)
 
