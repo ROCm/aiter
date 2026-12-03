@@ -31,6 +31,7 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     TILE_M,
     TILE_N,
 )
+from aiter.ops.flydsl.kernels.blockscale_8wave.plan import FULL_TILE
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
 
 # Low-level calls kept because no stable FlyDSL API gives the same ISA:
@@ -60,7 +61,7 @@ def _lds_byte_ptr(ptr, byte_offset):
     )
 
 
-def compile_gemm_fp8_8wave(N, K, preshuffle_b=False):
+def compile_gemm_fp8_8wave(N, K, preshuffle_b=False, plan=FULL_TILE):
     """Compile the half-M single-FIFO blockscale kernel with raw A/B DMA.
 
     Scalar B scales, one-phase-ahead B_l reads, and four scalar FMAs per new
@@ -69,6 +70,8 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False):
     Its coalesced raw B DMA retains the plain path's load count and scheduling.
     B scales use scalar buffer loads directly, without LDS staging.
     """
+    if plan != FULL_TILE:
+        raise ValueError(f"FlyDSL blockscale tile kernel has no variant {plan}")
     assert (TILE_M, TILE_N, TILE_K) == (256, 256, 128)
     if preshuffle_b:
         assert N % 16 == 0 and K % 256 == 0

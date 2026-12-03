@@ -14,6 +14,7 @@ from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     kernelInstance,
     kernels_by_name,
 )
+from .kernels.blockscale_8wave.plan import Plan, plan_gemm
 
 
 def is_supported(XQ: Tensor, WQ: Tensor, Out: Tensor, preshuffle_b: bool) -> bool:
@@ -83,16 +84,18 @@ def _compile_gemm(
     K: int,
     kernel_name: str,
     device_index: int,
-    out_dtype: torch.dtype = torch.bfloat16,
+    out_dtype: torch.dtype,
+    plan: Plan,
 ):
-    from .kernels.gemm_a8w8_blockscale_8wave import compile_gemm_fp8_8wave
+    from .kernels.blockscale_8wave.tile import compile_gemm_fp8_8wave
 
     if out_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("FlyDSL blockscale requires BF16 or FP16 output")
-    # The output tensor specializes the epilogue. Keep separate launchers since
-    # _run_compiled caches the first typed CompiledFunction on each launcher.
+    # The output tensor specializes the epilogue and the plan the kernel. Keep
+    # separate launchers since _run_compiled caches the first typed
+    # CompiledFunction on each launcher.
     ki = kernels_by_name[kernel_name]
-    launch = compile_gemm_fp8_8wave(N, K, preshuffle_b=ki.preshuffle_b)
+    launch = compile_gemm_fp8_8wave(N, K, preshuffle_b=ki.preshuffle_b, plan=plan)
     # Match the prototype's flyc.compile[{"opt_level": 2}] without a global knob.
     launch.compile_hints["opt_level"] = 2
     # LLVM's loop strength reduction slows this kernel's K loop by ~1% on MI355X.
@@ -133,7 +136,8 @@ def run_gemm_a8w8_blockscale(
     N = WQ.shape[0]
     with torch.cuda.device(XQ.device):
         sa, sb = _prepare_scales(x_scale, w_scale, M, N, K, preshuffle_b)
-        launch = _compile_gemm(N, K, kernel_name, XQ.device.index, Out.dtype)
+        plan = plan_gemm(M, N, K, preshuffle_b)
+        launch = _compile_gemm(N, K, kernel_name, XQ.device.index, Out.dtype, plan)
         out_contiguous = Out.contiguous()
         # Keep matrix dimensions separate in the launch ABI: flattening a
         # >2**31-element matrix overflows a dynamic i32 FlyDSL extent.

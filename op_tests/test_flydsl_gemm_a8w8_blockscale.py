@@ -7,11 +7,12 @@ Calls the kernel directly, without tuned-CSV dispatch. The correctness cases
 cover K=256, partial M and N tiles, N below one tile (N <= 128) and plain B's
 N % 16 == 8, each in at least one B layout and output dtype. C sits at the front
 of a sentinel-filled buffer, so the test also catches unwritten elements and
-stores past the end of C. One launcher is reused across M, as the M-free compile
-cache does in serving. A K=256 grid that fills the GPU is launched 400 times
-with idle gaps and every launch must match the first, which catches
-intermittent races. The resource test compiles without a GPU and requires zero
-scratch at the 8-wave register budget.
+stores past the end of C. Launchers are reused across M, as the adapter's cache
+of one launcher per plan does in serving. A K=256 grid that fills the GPU is
+launched 400 times with idle gaps and every launch must match the first, which
+catches intermittent races. The planner test checks the plan of the MiMo shapes.
+The resource test compiles every plan without a GPU and requires zero scratch
+at the 8-wave register budget.
 
 Run:
     python op_tests/test_flydsl_gemm_a8w8_blockscale.py
@@ -34,6 +35,7 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     kernel_fits_shape,
     kernelInstance,
 )
+from aiter.ops.flydsl.kernels.blockscale_8wave.plan import FULL_TILE, plan_gemm
 from aiter.ops.shuffle import shuffle_weight
 
 pytestmark = pytest.mark.skipif(
@@ -121,12 +123,13 @@ def test_flydsl_gemm_a8w8_blockscale(m, n, k, preshuffle_b, out_dtype):
 
 
 def test_flydsl_gemm_a8w8_blockscale_reuses_launcher_across_m():
-    # M is a runtime argument: one (N, K, layout, dtype) launcher serves every M.
+    # M is a runtime argument: one (N, K, layout, dtype, plan) launcher serves
+    # every M of its plan.
     for m in (256, 257, 1):
         run_and_check(m, 576, 512, False, BF16)
 
 
-# (N, K, preshuffle_b, out dtype, M in call order) on one cached launcher. The M
+# (N, K, preshuffle_b, out dtype, M in call order) on the cached launchers. The M
 # values go up and down across 1, 2, 4, 16/17, 32-128, 300, 512/513, 2000-2305 and
 # 4000-4616 rows, and at N=7168 K=256 past 256 full tiles.
 REUSE = [
@@ -179,22 +182,56 @@ def test_flydsl_gemm_a8w8_blockscale_rejects_unvalidated_cu_count(cu_num):
     assert not kernel_fits_shape(ki, 256, 512, 256, "gfx950", cu_num)
 
 
-# Compiles each config with the GPUs hidden and dumps its final ISA.
-_DUMP_SCRIPT = textwrap.dedent("""
+# (M, N, K, preshuffle_b) -> plan, at the MiMo shapes and the planner's edges.
+PLANS = [
+    ((m, n, k, ps), FULL_TILE)
+    for m in (1, 16, 17, 128, 129, 2048, 20464, 32768)
+    for n, k in ((3392, 6144), (32768, 6144), (6144, 16384))
+    for ps in (False, True)
+]
+
+
+@pytest.mark.parametrize("shape,plan", PLANS)
+def test_flydsl_gemm_a8w8_blockscale_plan(shape, plan):
+    assert plan_gemm(*shape) == plan
+
+
+# Every M up to 1024 and the larger M the 63-shape and MiMo sets use.
+PLAN_MS = (*range(1, 1025), 2048, 4096, 8192, 16384, 19104, 20464, 32768)
+RESOURCE_N = 3392
+
+
+def plan_ms(n, k, preshuffle_b):
+    """The smallest M of every plan the planner picks over PLAN_MS."""
+    first = {}
+    for m in PLAN_MS:
+        first.setdefault(plan_gemm(m, n, k, preshuffle_b), m)
+    return sorted(first.values())
+
+
+# Compiles each (K, layout, dtype, plan) with the GPUs hidden and dumps its
+# final ISA. argv: dump root, then K:preshuffle_b:M,M,... per (K, layout).
+_DUMP_SCRIPT = textwrap.dedent(f"""
     import os, sys, torch
     import flydsl.expr as fx
     from aiter.ops.flydsl.gemm_a8w8_blockscale import _compile_gemm
     from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
         kernelInstance,
     )
+    from aiter.ops.flydsl.kernels.blockscale_8wave.plan import plan_gemm
 
-    root, m = sys.argv[1], 512
-    for k in (256, 512):
-        for ps in (False, True):
+    n = {RESOURCE_N}
+    root = sys.argv[1]
+    for spec in sys.argv[2:]:
+        k, ps, ms = spec.split(":")
+        k, ps = int(k), ps == "1"
+        for m in map(int, ms.split(",")):
+            plan = plan_gemm(m, n, k, ps)
             for dt in (torch.bfloat16, torch.float16):
-                os.environ["FLYDSL_DUMP_DIR"] = os.path.join(root, f"k{k}_ps{ps}_{dt}")
-                n = 3392
-                launch = _compile_gemm(n, k, kernelInstance(ps).name, 0, dt)
+                os.environ["FLYDSL_DUMP_DIR"] = os.path.join(
+                    root, f"k{{k}}_ps{{ps}}_{{dt}}_m{{m}}"
+                )
+                launch = _compile_gemm(n, k, kernelInstance(ps).name, 0, dt, plan)
                 launch(
                     torch.empty(m, k, dtype=torch.int8),
                     torch.empty(n, k, dtype=torch.int8),
@@ -208,6 +245,7 @@ _DUMP_SCRIPT = textwrap.dedent("""
 
 
 def test_flydsl_gemm_a8w8_blockscale_resources(tmp_path):
+    specs = {(k, ps): plan_ms(RESOURCE_N, k, ps) for k in (256, 512) for ps in (0, 1)}
     env = dict(
         os.environ,
         FLYDSL_GPU_ARCH="gfx950",
@@ -219,10 +257,13 @@ def test_flydsl_gemm_a8w8_blockscale_resources(tmp_path):
         ROCR_VISIBLE_DEVICES="99",
     )
     subprocess.run(
-        [sys.executable, "-c", _DUMP_SCRIPT, str(tmp_path)], env=env, check=True
+        [sys.executable, "-c", _DUMP_SCRIPT, str(tmp_path)]
+        + [f"{k}:{ps}:{','.join(map(str, ms))}" for (k, ps), ms in specs.items()],
+        env=env,
+        check=True,
     )
     configs = sorted(p for p in tmp_path.iterdir() if p.is_dir())
-    assert len(configs) == 8
+    assert len(configs) == 2 * sum(map(len, specs.values()))
     for config in configs:
         (isa,) = config.rglob("*final_isa.s")
         meta = {

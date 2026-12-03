@@ -28,7 +28,7 @@ Run (one process per GPU; aiter's ``gpuq`` hands out GPUs on shared machines):
     python op_tests/op_benchmarks/flydsl/bench_flydsl_gemm_a8w8_blockscale.py \\
         --report run1.csv run2.csv --ref ref --aa aa
 An override replaces files of an arm's tree:
-    --arm other=HEAD+aiter/ops/flydsl/kernels/gemm_a8w8_blockscale_8wave.py=/path/k.py
+    --arm other=HEAD+aiter/ops/flydsl/kernels/blockscale_8wave/tile.py=/path/k.py
 """
 
 import argparse
