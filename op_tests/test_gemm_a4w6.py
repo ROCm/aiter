@@ -389,6 +389,16 @@ def test_a4w6_rejects_unsupported_launch_contracts_before_allocation():
         gemm_a4w6(*args, 1, 1, (1 << 31) - 1)
 
 
+def test_a4w6_returns_empty_result_for_m_zero():
+    """M=0 is a legal no-op (#8984): answered before the tuned lookup, not a
+    kernel launch, so it needs no real gfx950 packed data to exercise."""
+    placeholder = torch.empty(0, dtype=torch.uint8)
+    N, K = 256, 128
+    out = gemm_a4w6(placeholder, placeholder, placeholder, placeholder, 0, N, K)
+    assert out.shape == (0, N)
+    assert out.dtype == torch.bfloat16
+
+
 def main() -> int:
     pytest_result = pytest.main([__file__, "-q"])
     if pytest_result != pytest.ExitCode.OK:
