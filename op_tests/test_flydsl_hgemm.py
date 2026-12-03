@@ -60,6 +60,11 @@ _TUNED = [
     (4096, 4096, 4096, 256, 256, 64, 2, 1, 2, 4, 1, 4, True),
     (4096, 4096, 8192, 256, 256, 64, 2, 1, 2, 4, 1, 4, True),
     (8192, 8192, 8192, 256, 256, 64, 2, 1, 2, 4, 1, 4, True),
+    # C crosses the signed 32-bit element-offset boundary in both policies.
+    (31777, 67584, 512, 128, 128, 64, 2, 1, 2, 2, 1, 4, False),
+    (31777, 67584, 512, 256, 256, 64, 2, 1, 2, 4, 1, 4, True),
+    # The slice-K combine stores C through its own path.
+    (31777, 67712, 512, 128, 128, 64, 2, 1, 2, 2, 2, 4, False),
     (8, 7168, 2048, 16, 16, 64, 8, 1, 1, 1, 1, 4, False),
     (32, 384, 7168, 16, 16, 256, 4, 1, 1, 1, 2, 0, False),
     (32, 14336, 4096, 32, 64, 128, 5, 1, 2, 2, 1, 4, False),
@@ -340,9 +345,18 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
     torch.manual_seed(SEED)
     a = torch.empty((m, k), dtype=dtype, device="cuda").uniform_(-1, 1)
     w = torch.empty((n, k), dtype=dtype, device="cuda").uniform_(-1, 1)
-    # Dirty preallocated C, as the model passes out= a buffer it owns.
-    out = torch.randn((m, n), dtype=dtype, device="cuda")
-    ref = run_torch(a, w, dtype)
+    large_output = m * n > 2**31
+    if large_output:
+        # Sample both sides of the offset boundary without a second full C.
+        row, col = divmod(2**31, n)
+        rows = torch.tensor([0, row - 1, row, m - 1], device=a.device)
+        cols = torch.tensor([0, max(0, col - 1), col, n - 1], device=a.device)
+        out = torch.full((m, n), float("nan"), dtype=dtype, device=a.device)
+        ref = run_torch(a[rows], w[cols], dtype)
+    else:
+        # Dirty preallocated C, as the model passes out= a buffer it owns.
+        out = torch.randn((m, n), dtype=dtype, device=a.device)
+        ref = run_torch(a, w, dtype)
 
     kwargs = {
         "block_m": tile["block_m"],
@@ -396,6 +410,8 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
     for name, fn in candidates.items():
         # Not `out`: `_run_flydsl` closes over the preallocated buffer.
         y, us = run_perftest(fn)
+        if large_output:
+            y = y[rows[:, None], cols]
         err = checkAllclose(
             ref.to(dtypes.fp32),
             y.to(dtypes.fp32),

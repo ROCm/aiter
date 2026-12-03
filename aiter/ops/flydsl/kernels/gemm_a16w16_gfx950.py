@@ -1016,7 +1016,7 @@ def gemm_a16w16_gfx950_kernel(
                     )
                     write_cshuffle_vec_to_global(
                         out,
-                        global_row * n + global_col,
+                        fx.Int64(global_row) * n + global_col,
                         c_vec,
                         param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
                     )
@@ -1042,7 +1042,7 @@ def gemm_a16w16_gfx950_kernel(
         if (global_row < m) and (global_col < n):
             write_cshuffle_vec_to_global(
                 out,
-                global_row * n + global_col,
+                fx.Int64(global_row) * n + global_col,
                 fx.Vector.from_elements(vals, fx.Float32).to(global_output_dtype),
                 False,
             )
@@ -1515,7 +1515,7 @@ def gemm_a16w16_hti_gfx950_kernel(
                     )
                     write_cshuffle_vec_to_global(
                         out,
-                        global_row * n + global_col,
+                        fx.Int64(global_row) * n + global_col,
                         c_vec,
                         param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
                     )
