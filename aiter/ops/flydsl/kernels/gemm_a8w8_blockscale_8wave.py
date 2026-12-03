@@ -751,6 +751,9 @@ def compile_gemm_fp8_8wave(N, K, preshuffle_b=False):
             return scale_a, scale_b
 
         pre_scale_a, pre_scale_b = prefetch_first_phase(fx.Int32(0))
+        # LLVM counts no lgkmcnt for the inline-asm ScaleB loads; at K=256 it
+        # hoists their first use above every lgkmcnt(0) it emits.
+        rocdl.s_waitcnt(lgkmcnt=0)
 
         # LLVM flattens a one-iteration loop (K=256), then folds the zero
         # accumulators and schedules across phases, which needs 256 VGPRs plus

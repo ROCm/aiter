@@ -4,12 +4,14 @@
 """Correctness and resources of the FlyDSL 8-wave FP8 blockscale GEMM (gfx950).
 
 Calls the kernel directly, without tuned-CSV dispatch. The correctness cases
-cover K=256, partial M and N tiles, N below one tile and plain B's N % 16 == 8,
-each in at least one B layout and output dtype. C sits at the front of a
-sentinel-filled buffer, so the test also catches unwritten elements and stores
-past the end of C. One launcher is reused across M, as the M-free compile
-cache does in serving. The resource test compiles without a GPU and requires
-zero scratch at the 8-wave register budget.
+cover K=256, partial M and N tiles, N below one tile (N <= 128) and plain B's
+N % 16 == 8, each in at least one B layout and output dtype. C sits at the front
+of a sentinel-filled buffer, so the test also catches unwritten elements and
+stores past the end of C. One launcher is reused across M, as the M-free compile
+cache does in serving. A K=256 grid that fills the GPU is launched 400 times
+with idle gaps and every launch must match the first, which catches
+intermittent races. The resource test compiles without a GPU and requires zero
+scratch at the 8-wave register budget.
 
 Run:
     python op_tests/test_flydsl_gemm_a8w8_blockscale.py
@@ -20,6 +22,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 import torch
@@ -53,6 +56,11 @@ CASES = [
     (1000, 1344, 2048, False, FP16),  # M and N tails together
     (1000, 1344, 2048, True, BF16),
     (300, 200, 512, False, BF16),  # N % 16 == 8, plain B only
+    (257, 64, 256, False, FP16),  # N <= 128: the right half of every tile is padding
+    (257, 128, 256, True, BF16),
+    (300, 128, 512, True, BF16),
+    (300, 80, 1024, True, FP16),
+    (520, 120, 2048, False, BF16),
 ]
 
 # About one output rounding step: half a BF16 ulp, one FP16 ulp.
@@ -75,7 +83,7 @@ def reference(x, w, x_scale, w_scale):
     return a @ b.T
 
 
-def run_and_check(m, n, k, preshuffle_b, out_dtype):
+def prepare(m, n, k, preshuffle_b):
     x, w, x_scale, w_scale = make_inputs(m, n, k)
     ref = reference(x, w, x_scale, w_scale)
 
@@ -85,6 +93,11 @@ def run_and_check(m, n, k, preshuffle_b, out_dtype):
         xs = x_scale.transpose(0, 1).contiguous().view(m, k // 128)
     else:
         wq, xs = w, x_scale
+    return x, wq, xs, w_scale, ref
+
+
+def run_and_check(m, n, k, preshuffle_b, out_dtype):
+    x, wq, xs, w_scale, ref = prepare(m, n, k, preshuffle_b)
 
     guard = 256 * n
     buf = torch.full((m * n + guard,), float("nan"), dtype=out_dtype, device="cuda")
@@ -111,6 +124,52 @@ def test_flydsl_gemm_a8w8_blockscale_reuses_launcher_across_m():
     # M is a runtime argument: one (N, K, layout, dtype) launcher serves every M.
     for m in (256, 257, 1):
         run_and_check(m, 576, 512, False, BF16)
+
+
+# (N, K, preshuffle_b, out dtype, M in call order) on one cached launcher. The M
+# values go up and down across 1, 2, 4, 16/17, 32-128, 300, 512/513, 2000-2305 and
+# 4000-4616 rows, and at N=7168 K=256 past 256 full tiles.
+REUSE = [
+    (520, 7168, False, FP16, (16, 2000, 100, 300, 48, 4000, 1)),
+    (2048, 512, True, BF16, (1, 300, 3, 17, 2000, 16, 2, 100)),
+    (512, 512, False, BF16, (1, 17, 513, 300, 16, 512)),
+    (3392, 6144, True, BF16, (4616, 1, 2305, 4, 4616)),
+    (7168, 256, False, BF16, (2305, 1, 2048, 32768, 16, 2305)),
+]
+
+
+@pytest.mark.parametrize("n,k,preshuffle_b,out_dtype,ms", REUSE)
+def test_flydsl_gemm_a8w8_blockscale_reuses_launcher_across_variants(
+    n, k, preshuffle_b, out_dtype, ms
+):
+    for m in ms:
+        run_and_check(m, n, k, preshuffle_b, out_dtype)
+
+
+@pytest.mark.parametrize("m", [4096, 4608])
+@pytest.mark.parametrize("preshuffle_b", [False, True])
+def test_flydsl_gemm_a8w8_blockscale_k256_repeated(preshuffle_b, m):
+    # An intermittent race shows only over many launches of a grid that fills the
+    # GPU (256 work-groups at M=4096; 288 tiles at M=4608, more than the CUs), and
+    # most often in a launch that follows an idle GPU. The kernel is deterministic:
+    # every launch must match the first.
+    n, k = 4096, 256
+    x, wq, xs, w_scale, ref = prepare(m, n, k, preshuffle_b)
+    name = kernelInstance(preshuffle_b).name
+    first = torch.full((m, n), float("nan"), dtype=BF16, device="cuda")
+    run_gemm_a8w8_blockscale(x, wq, xs, w_scale, first, name, preshuffle_b)
+    torch.testing.assert_close(
+        first.float(), ref, rtol=RTOL[BF16], atol=1e-3 * ref.abs().max().item()
+    )
+    out, differ = torch.empty_like(first), 0
+    for i in range(400):
+        if i % 50 == 0:
+            torch.cuda.synchronize()
+            time.sleep(0.5)
+        out.fill_(float("nan"))
+        run_gemm_a8w8_blockscale(x, wq, xs, w_scale, out, name, preshuffle_b)
+        differ += (out.view(torch.int16) != first.view(torch.int16)).any()
+    assert int(differ) == 0, f"{int(differ)} of 400 launches differ from the first"
 
 
 @pytest.mark.parametrize("cu_num", [128, 192])
