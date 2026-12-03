@@ -38,6 +38,8 @@
 #include "opus/opus.hpp"
 #include "quant_amax_floor.h"
 #include "warp_sort.h" // aiter::mov_dpp_
+#include <string>
+#include <vector>
 
 namespace aiter {
 namespace msq {
@@ -423,6 +425,15 @@ T* typed_ptr(const aiter_tensor_t& t, AiterDtype expected, const char* name)
     return reinterpret_cast<T*>(t.data_ptr());
 }
 
+bool overlaps(const aiter_tensor_t& a, const aiter_tensor_t& b)
+{
+    if(a.numel() == 0 || b.numel() == 0)
+        return false;
+    const auto a0 = reinterpret_cast<uintptr_t>(a.data_ptr());
+    const auto b0 = reinterpret_cast<uintptr_t>(b.data_ptr());
+    return a0 < b0 + b.numel() * b.element_size() && b0 < a0 + a.numel() * a.element_size();
+}
+
 } // namespace msq
 
 void moe_sort_mx_quant_fwd(aiter_tensor_t& hidden,
@@ -442,64 +453,108 @@ void moe_sort_mx_quant_fwd(aiter_tensor_t& hidden,
     aiter_detail::g_aiter_can_throw = true;
     using namespace aiter::msq;
 
+    // Every input the kernel cannot handle must be rejected here: the kernel
+    // reads and writes through raw pointers, so a wrong dtype, shape, layout
+    // or alias produces corrupted outputs rather than an error.
     AITER_CHECK(hidden.dim() == 2 && topk_ids.dim() == 2,
                 "moe_sort_mx_quant_fwd: hidden and topk_ids must be 2-D");
+    AITER_CHECK(hidden.is_gpu(), "moe_sort_mx_quant_fwd: hidden must be on a GPU");
     const int M    = hidden.size(0);
     const int cols = hidden.size(1);
     const int topk = topk_ids.size(1);
-    const int E    = num_experts;
     AITER_CHECK(M > 0 && topk_ids.size(0) == M,
                 "moe_sort_mx_quant_fwd: topk_ids has ",
                 topk_ids.size(0),
                 " rows, hidden has ",
                 M);
-    AITER_CHECK(topk_weights.numel() == topk_ids.numel(),
-                "moe_sort_mx_quant_fwd: topk_weights must match topk_ids");
+    AITER_CHECK(topk_weights.dim() == 2 && topk_weights.size(0) == M &&
+                    topk_weights.size(1) == topk,
+                "moe_sort_mx_quant_fwd: topk_weights must have topk_ids' shape [",
+                M,
+                ", ",
+                topk,
+                "]");
     AITER_CHECK(topk >= 1 && topk <= kMaxRoutesPerBlock,
                 "moe_sort_mx_quant_fwd: topk must be in 1..",
                 kMaxRoutesPerBlock,
                 ", got ",
                 topk);
-    AITER_CHECK(unit_size > 0 && (unit_size & (unit_size - 1)) == 0,
-                "moe_sort_mx_quant_fwd: unit_size must be a power of two, got ",
+    AITER_CHECK(num_experts >= 1 && num_experts <= 448 * kMaxExpertsPerThread,
+                "moe_sort_mx_quant_fwd: num_experts must be in 1..",
+                448 * kMaxExpertsPerThread,
+                ", got ",
+                num_experts);
+    const int E = num_experts;
+    AITER_CHECK(unit_size > 0 && unit_size <= 1024 && (unit_size & (unit_size - 1)) == 0,
+                "moe_sort_mx_quant_fwd: unit_size must be a power of two up to 1024, got ",
                 unit_size);
     AITER_CHECK(out.dtype() == AITER_DTYPE_fp8,
                 "moe_sort_mx_quant_fwd: only MXFP8 output is supported, got ",
                 AiterDtype_to_str(out.dtype()));
+    AITER_CHECK(out.dim() == 2 && out.size(0) == M && out.size(1) == cols,
+                "moe_sort_mx_quant_fwd: out must be [",
+                M,
+                ", ",
+                cols,
+                "]");
     AITER_CHECK(out_scale.dtype() == AITER_DTYPE_fp8_e8m0 || out_scale.dtype() == AITER_DTYPE_u8,
-                "moe_sort_mx_quant_fwd: out_scale must hold e8m0 bytes");
+                "moe_sort_mx_quant_fwd: out_scale must hold e8m0 bytes, got ",
+                AiterDtype_to_str(out_scale.dtype()));
 
-    for(const auto& p : {std::make_pair(&hidden, "hidden"),
-                         std::make_pair(&topk_ids, "topk_ids"),
-                         std::make_pair(&topk_weights, "topk_weights"),
-                         std::make_pair(&sorted_ids, "sorted_ids"),
-                         std::make_pair(&sorted_weights, "sorted_weights"),
-                         std::make_pair(&sorted_expert_ids, "sorted_expert_ids"),
-                         std::make_pair(&num_valid_ids, "num_valid_ids"),
-                         std::make_pair(&out, "out"),
-                         std::make_pair(&out_scale, "out_scale")})
+    const bool has_moe_buf = moe_buf.has_value() && moe_buf->numel() > 0;
+    std::vector<std::pair<const aiter_tensor_t*, const char*>> tensors = {
+        {&hidden, "hidden"},
+        {&topk_ids, "topk_ids"},
+        {&topk_weights, "topk_weights"},
+        {&sorted_ids, "sorted_ids"},
+        {&sorted_weights, "sorted_weights"},
+        {&sorted_expert_ids, "sorted_expert_ids"},
+        {&num_valid_ids, "num_valid_ids"},
+        {&out, "out"},
+        {&out_scale, "out_scale"}};
+    if(has_moe_buf)
+        tensors.emplace_back(&*moe_buf, "moe_buf");
+    constexpr size_t kNumInputs = 3;
+    for(size_t i = 0; i < tensors.size(); ++i)
     {
-        AITER_CHECK(
-            p.first->is_contiguous(), "moe_sort_mx_quant_fwd: ", p.second, " must be contiguous");
-        AITER_CHECK(p.first->device_id == hidden.device_id,
+        const auto& [t, name] = tensors[i];
+        AITER_CHECK(t->is_contiguous(), "moe_sort_mx_quant_fwd: ", name, " must be contiguous");
+        AITER_CHECK(t->device_id == hidden.device_id,
                     "moe_sort_mx_quant_fwd: ",
-                    p.second,
+                    name,
                     " is on device ",
-                    p.first->device_id,
+                    t->device_id,
                     ", hidden on ",
                     hidden.device_id);
+        // Blocks write outputs while other blocks still read the inputs.
+        for(size_t j = std::max(i + 1, kNumInputs); j < tensors.size(); ++j)
+            AITER_CHECK(!overlaps(*t, *tensors[j].first),
+                        "moe_sort_mx_quant_fwd: ",
+                        name,
+                        " and ",
+                        tensors[j].second,
+                        " overlap in memory");
     }
+    // Row loads and stores are 16-byte vector accesses.
+    for(const auto* t : {&hidden, &out})
+        AITER_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0,
+                    "moe_sort_mx_quant_fwd: hidden and out must be 16-byte aligned");
 
     opus::bf16_t* moe_buf_ptr = nullptr;
     int64_t moe_buf_elems     = 0;
-    if(moe_buf.has_value() && moe_buf->numel() > 0)
+    if(has_moe_buf)
     {
-        AITER_CHECK(moe_buf->is_contiguous() && moe_buf->device_id == hidden.device_id,
-                    "moe_sort_mx_quant_fwd: moe_buf must be contiguous and on hidden's device");
-        moe_buf_ptr   = typed_ptr<opus::bf16_t>(*moe_buf, AITER_DTYPE_bf16, "moe_buf");
+        moe_buf_ptr = typed_ptr<opus::bf16_t>(*moe_buf, AITER_DTYPE_bf16, "moe_buf");
+        // Stage 2 accumulates into all of [M, cols], so all of it must be zeroed.
+        AITER_CHECK(moe_buf->dim() == 2 && moe_buf->size(0) == M && moe_buf->size(1) == cols,
+                    "moe_sort_mx_quant_fwd: moe_buf must be [",
+                    M,
+                    ", ",
+                    cols,
+                    "]");
+        AITER_CHECK(reinterpret_cast<uintptr_t>(moe_buf_ptr) % 16 == 0,
+                    "moe_sort_mx_quant_fwd: moe_buf must be 16-byte aligned");
         moe_buf_elems = moe_buf->numel();
-        AITER_CHECK(moe_buf_elems % 8 == 0,
-                    "moe_sort_mx_quant_fwd: moe_buf element count must be a multiple of 8");
     }
 
     // Sorted outputs are written through the computed offsets, not through
@@ -523,14 +578,22 @@ void moe_sort_mx_quant_fwd(aiter_tensor_t& hidden,
                 ", need ",
                 need_rows,
                 " rows");
+    // The swizzled scale index assumes rows of exactly scaleN_pad bytes.
     const int64_t scaleN_pad = (cols / kGroupSize + 7) / 8 * 8;
-    AITER_CHECK((int64_t)out_scale.numel() >= (max_rows + 31) / 32 * 32 * scaleN_pad,
-                "moe_sort_mx_quant_fwd: out_scale too small");
-    AITER_CHECK((int64_t)out.numel() >= (int64_t)M * cols, "moe_sort_mx_quant_fwd: out too small");
+    AITER_CHECK(out_scale.dim() == 2 && out_scale.size(1) == scaleN_pad &&
+                    out_scale.size(0) >= (max_rows + 31) / 32 * 32,
+                "moe_sort_mx_quant_fwd: out_scale must be [>= ",
+                (max_rows + 31) / 32 * 32,
+                ", ",
+                scaleN_pad,
+                "]");
     AITER_CHECK(num_valid_ids.numel() >= 2, "moe_sort_mx_quant_fwd: num_valid_ids needs 2 slots");
 
     const HipDeviceGuard device_guard(hidden.device_id);
     const hipStream_t stream = getCurrentHIPStream();
+    // The kernel assumes 64-lane waves and is validated on gfx950 only.
+    const std::string arch = get_gpu_arch();
+    AITER_CHECK(arch == "gfx950", "moe_sort_mx_quant_fwd: supported on gfx950 only, got ", arch);
 
     const int num_cu           = get_num_cu_func();
     const int tokens_per_block = (M + num_cu - 1) / num_cu;

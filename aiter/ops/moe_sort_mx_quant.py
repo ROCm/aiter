@@ -44,6 +44,12 @@ def moe_sort_mx_quant_fwd(
     swizzled per sorted row. Padding rows carry the sentinel
     ``(topk << 24) | M`` with weight 0, and the buffers past ``num_valid_ids[0]``
     are filled the same way (expert id 0). Zeroes ``moe_buf`` when given.
+    Routes whose id is outside ``[0, num_experts)``, such as the ``-1`` of
+    padded rows, are not sorted; their tokens are still quantized.
+
+    Raises ``RuntimeError`` for anything the kernel cannot handle: wrong
+    dtypes, shapes or devices, non-contiguous or overlapping tensors,
+    undersized buffers, and GPUs other than gfx950.
     """
 
 

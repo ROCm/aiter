@@ -24,7 +24,7 @@ from aiter.fused_moe import (
     moe_sorting,
 )
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.moe_sort_mx_quant import moe_sort_mx_quant
+from aiter.ops.moe_sort_mx_quant import moe_sort_mx_quant, moe_sort_mx_quant_fwd
 from aiter.ops.quant import fused_dynamic_mxfp8_quant_moe_sort
 from aiter.test_common import benchmark, run_perftest
 
@@ -263,6 +263,195 @@ def _check_fused_moe_wrapper(model_dim=5120, experts=384, topk=6, block_m=32):
     aiter.logger.info("fused_moe wrapper OK")
 
 
+def _valid_fwd_args(tokens=24, model_dim=5120, experts=384, topk=6, block_m=32):
+    hidden, topk_ids, topk_weights = _make_inputs(tokens, model_dim, experts, topk)
+    routes = tokens * topk
+    max_rows = (
+        (routes + min(experts, routes) * (block_m - 1) + block_m - 1)
+        // block_m
+        * block_m
+    )
+    sn_pad = (model_dim // 32 + 7) // 8 * 8
+    return {
+        "hidden": hidden,
+        "topk_ids": topk_ids,
+        "topk_weights": topk_weights,
+        "sorted_ids": torch.empty(max_rows, dtype=dtypes.i32),
+        "sorted_weights": torch.empty(max_rows, dtype=dtypes.fp32),
+        "sorted_expert_ids": torch.empty(max_rows // block_m, dtype=dtypes.i32),
+        "num_valid_ids": torch.empty(2, dtype=dtypes.i32),
+        "out": torch.empty((tokens, model_dim), dtype=dtypes.fp8),
+        "out_scale": torch.empty(
+            ((max_rows + 31) // 32 * 32, sn_pad), dtype=dtypes.fp8_e8m0
+        ),
+        "num_experts": experts,
+        "unit_size": block_m,
+        "moe_buf": torch.empty((tokens, model_dim), dtype=dtypes.bf16),
+    }
+
+
+def _check_rejects_bad_inputs():
+    """Every input the kernel cannot handle raises instead of corrupting the
+    outputs: the kernel works on raw pointers, so the host checks are the only
+    guard against a wrong dtype, shape, layout, size, alias or device."""
+    moe_sort_mx_quant_fwd(**_valid_fwd_args())  # the baseline is accepted
+
+    def misaligned(t):
+        flat = torch.empty(t.numel() + 1, dtype=t.dtype)
+        return flat[1:].view(t.shape)
+
+    other_fp8 = (
+        torch.float8_e4m3fnuz
+        if dtypes.fp8 == torch.float8_e4m3fn
+        else torch.float8_e4m3fn
+    )
+    cases = [
+        # tag, argument overrides (callables get the valid args), expected message
+        ("hidden fp16", {"hidden": lambda a: a["hidden"].half()}, "hidden must be"),
+        ("hidden fp32", {"hidden": lambda a: a["hidden"].float()}, "hidden must be"),
+        (
+            "hidden non-contiguous",
+            {"hidden": lambda a: a["hidden"].t().contiguous().t()},
+            "hidden must be contiguous",
+        ),
+        ("hidden misaligned", {"hidden": lambda a: misaligned(a["hidden"])}, "aligned"),
+        (
+            "hidden on CPU",
+            {
+                k: (lambda a, k=k: a[k].cpu())
+                for k in (
+                    "hidden",
+                    "topk_ids",
+                    "topk_weights",
+                    "sorted_ids",
+                    "sorted_weights",
+                    "sorted_expert_ids",
+                    "num_valid_ids",
+                    "out",
+                    "out_scale",
+                    "moe_buf",
+                )
+            },
+            "GPU",
+        ),
+        (
+            "topk_ids int64",
+            {"topk_ids": lambda a: a["topk_ids"].long()},
+            "topk_ids must be",
+        ),
+        (
+            "topk_ids 1-D",
+            {"topk_ids": lambda a: a["topk_ids"].flatten()},
+            "must be 2-D",
+        ),
+        (
+            "topk_weights bf16",
+            {"topk_weights": lambda a: a["topk_weights"].bfloat16()},
+            "topk_weights must be",
+        ),
+        (
+            "topk_weights transposed",
+            {"topk_weights": lambda a: a["topk_weights"].t().contiguous()},
+            "topk_weights must have",
+        ),
+        (
+            "topk_weights on another device",
+            {"topk_weights": lambda a: a["topk_weights"].cpu()},
+            "is on device",
+        ),
+        ("out bf16", {"out": lambda a: a["out"].bfloat16()}, "only MXFP8"),
+        ("out uint8", {"out": lambda a: a["out"].view(torch.uint8)}, "only MXFP8"),
+        (
+            "out other fp8 flavor",
+            {"out": lambda a: torch.empty(a["out"].shape, dtype=other_fp8)},
+            "Unsupported dtype",
+        ),
+        (
+            "out transposed shape",
+            {"out": lambda a: a["out"].view(a["out"].shape[1], -1)},
+            "out must be",
+        ),
+        (
+            "out_scale fp32",
+            {"out_scale": lambda a: a["out_scale"].float()},
+            "e8m0 bytes",
+        ),
+        (
+            "out_scale flat",
+            {"out_scale": lambda a: a["out_scale"].flatten()},
+            "out_scale must be",
+        ),
+        (
+            "out_scale too few rows",
+            {"out_scale": lambda a: a["out_scale"][:32].contiguous()},
+            "out_scale must be",
+        ),
+        (
+            "sorted_ids int64",
+            {"sorted_ids": lambda a: a["sorted_ids"].long()},
+            "sorted_ids must be",
+        ),
+        (
+            "sorted_ids too small",
+            {"sorted_ids": lambda a: a["sorted_ids"][:-32].contiguous()},
+            "too small",
+        ),
+        (
+            "sorted_weights bf16",
+            {"sorted_weights": lambda a: a["sorted_weights"].bfloat16()},
+            "sorted_weights must be",
+        ),
+        (
+            "sorted_expert_ids int64",
+            {"sorted_expert_ids": lambda a: a["sorted_expert_ids"].long()},
+            "sorted_expert_ids must be",
+        ),
+        (
+            "num_valid_ids int64",
+            {"num_valid_ids": lambda a: a["num_valid_ids"].long()},
+            "num_valid_ids must be",
+        ),
+        (
+            "num_valid_ids one slot",
+            {"num_valid_ids": lambda a: a["num_valid_ids"][:1].contiguous()},
+            "2 slots",
+        ),
+        ("moe_buf fp16", {"moe_buf": lambda a: a["moe_buf"].half()}, "moe_buf must be"),
+        (
+            "moe_buf fp32",
+            {"moe_buf": lambda a: a["moe_buf"].float()},
+            "moe_buf must be",
+        ),
+        (
+            "moe_buf one row short",
+            {"moe_buf": lambda a: a["moe_buf"][:-1].contiguous()},
+            "moe_buf must be",
+        ),
+        ("moe_buf aliases hidden", {"moe_buf": lambda a: a["hidden"]}, "overlap"),
+        (
+            "sorted_ids aliases sorted_weights",
+            {"sorted_ids": lambda a: a["sorted_weights"].view(dtypes.i32)},
+            "overlap",
+        ),
+        ("num_experts 0", {"num_experts": 0}, "num_experts"),
+        ("num_experts -1", {"num_experts": -1}, "num_experts"),
+        ("num_experts wraps to 384", {"num_experts": 2**32 + 384}, "num_experts"),
+        ("unit_size 24", {"unit_size": 24}, "unit_size"),
+        ("unit_size 0", {"unit_size": 0}, "unit_size"),
+        ("unit_size 2^40", {"unit_size": 2**40}, "unit_size"),
+    ]
+    for tag, overrides, expected in cases:
+        args = _valid_fwd_args()
+        args.update({k: v(args) if callable(v) else v for k, v in overrides.items()})
+        try:
+            moe_sort_mx_quant_fwd(**args)
+        except (RuntimeError, AssertionError) as e:
+            assert expected in str(e), f"{tag}: unexpected error {e}"
+        else:
+            raise AssertionError(f"{tag}: accepted")
+    aiter.logger.info("rejects bad inputs OK (%d cases)", len(cases))
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="moe_sort_mx_quant: fused route sort + MXFP8 quant",
@@ -311,6 +500,7 @@ if __name__ == "__main__":
         _check_pad_routes()
         _check_cuda_graph_replay()
         _check_fused_moe_wrapper()
+        _check_rejects_bad_inputs()
         df = []
         for dim, (E, topk), m, bm, skew in itertools.product(
             args.dim, args.expert_topk, args.m, args.block_m, args.skew
