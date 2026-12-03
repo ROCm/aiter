@@ -594,8 +594,8 @@ def make_s1f_stage1(
         raise ValueError("tile_src is an 8-bit source mask")
     if 4 * npes > FLAG_STRIDE:
         raise ValueError("a tile's flag slot holds one i32 per source")
-    # One b128 load covers up to 4 sources' flags; above that, wave 0 polls
-    # them with one lane per source.
+    # One b128 covers 4 sources. npes>4 polls with one lane per source, and
+    # the epilogue pre-check loads two b128s.
     POLL = 1 if npes <= 4 else 0
     if int(producers) % N_XCC or int(workers) % N_XCC:
         raise ValueError(
@@ -1733,22 +1733,35 @@ def make_s1f_stage1(
                 return ok
 
             def flag_load(m, live=None, spin=True):
-                """Lane 0: the tile's 16 B of per-source flags, SCOPE_SYS.
+                """Lane 0: the tile's per-source flags, SCOPE_SYS: one b128
+                per 4 sources (npes <= 4: one, npes <= 8: two).
                 ``spin``: volatile, so a poll loop re-issues it (the memory
                 legalizer then also waits right after it); the pre-check
                 load is not volatile and stays in flight until its use."""
                 on = lane == fx.Int32(0)
                 if const_expr(live is not None):
                     on = on & live
-                return fx.Vector(
-                    buffer_load(
-                        rsrc_flag,
-                        m * fx.Int32(FLAG_STRIDE // 4),
-                        vec_width=4,
-                        dtype=T.i32,
-                        mask=on,
-                        cache_modifier=POLL_SCOPE | (_VOLATILE if spin else 0),
+                base = m * fx.Int32(FLAG_STRIDE // 4)
+
+                def _b128(off):
+                    return fx.Vector(
+                        buffer_load(
+                            rsrc_flag,
+                            off,
+                            vec_width=4,
+                            dtype=T.i32,
+                            mask=on,
+                            cache_modifier=POLL_SCOPE | (_VOLATILE if spin else 0),
+                        )
                     )
+
+                if const_expr(POLL):
+                    return _b128(base)
+                lo = _b128(base)
+                hi = _b128(base + fx.Int32(4))
+                return fx.Vector.from_elements(
+                    [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]],
+                    dtype=fx.Int32,
                 )
 
             def flag_load_sub(m, live=None, spin=True):
