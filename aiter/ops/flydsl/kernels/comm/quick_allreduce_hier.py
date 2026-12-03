@@ -34,22 +34,10 @@ concurrent pair streams, instead of the mesh's fanout to every remote peer or
 the ring's single crossing stream. Laps 1 and 3 move the bytes of a TP``G``
 mesh or ring inside each group. Each lap has its own codec.
 
-Handshakes are per hop and per super-tile group, in a 64 B sector at the tail
-of each inbox slot, as in the ring. The mesh's single-colour argument -- a
-peer cannot write group ``i + 1`` into a slot before we have read group ``i``
--- holds for the local laps of either schedule: every local slot's next write
-needs a send of ours that comes after our read (a group's all-gather needs
-every rank's chunk, and its reduce-scatter every rank's contribution). It
-does not hold for the cross slot: once our partner has our group ``i`` packet
-it can finish group ``i`` and run group ``i + 1``'s local reduce-scatter
-inside its own group without us, and send its next cross packet. The cross
-slots are therefore double-buffered by the parity of the colour; group
-``i + 2`` cannot arrive before we have sent ``i + 1``, which is after we read
-``i``.
-
-Lamport handshake (``handshake="lamport"``)
--------------------------------------------
-No flags and no handshake sectors, on all three laps. An unwritten inbox dword
+Lamport handshake
+-----------------
+The kernel runs the Lamport handshake only (``quick_allreduce_lamport``), on
+all three laps: no flags and no handshake sectors. An unwritten inbox dword
 holds the sentinel (the inbox starts filled with ``LAMPORT_FILL_BYTE``), every
 packet goes through ``lamport_safe_plane_words`` before it is staged, and a
 reader polls the dwords it reads, one sub-tile at a time, until none is the
@@ -79,15 +67,17 @@ Buffers:
   only after it has our all-gather of ``i + 1``, which we push after the cross
   poll of ``i + 1``; that poll's ``vmcnt(0)`` drains our re-arm of ``i``,
   issued after the reduce-scatter of ``i + 1`` landed.
-* Cross slots, three. The partner runs up to a group ahead (above), and our
-  re-arm of ``i`` waits for its packet of ``i + 1``. It writes ``i + 3`` only
+* Cross slots, three. Once our partner has our group ``i`` packet it can
+  finish group ``i`` and run group ``i + 1``'s local reduce-scatter inside its
+  own group without us, and send its next cross packet, so it runs up to a
+  group ahead; and our re-arm of ``i`` waits for its packet of ``i + 1``. It writes ``i + 3`` only
   after it has our ``i + 2``, which we push after the reduce-scatter polls of
   ``i + 2`` have drained the re-arm.
 
 The colour cycles through ``0 .. 5``: its parity is the local buffer, its
-value mod 3 the cross buffer. Our own cross packet goes into our own inbox as
-on the flag handshake; lap 3 reads it after the partner's has landed, by which
-time every wave's poll has drained its stores.
+value mod 3 the cross buffer. Our own cross packet also goes into our own
+inbox; lap 3 reads it after the partner's has landed, by which time every
+wave's poll has drained its stores.
 """
 
 import flydsl.compiler as flyc
@@ -128,33 +118,21 @@ from .transport import (
     _CM_SC1,
     _INBOX_POLICY,
     ATOMS,
-    FLAG_I32_PER_LANE,
-    FLAG_LANES,
     LAMPORT_FILL_BYTE,
     QUAD_LANES,
     QUADS_PER_WAVE,
-    _acquire_inbox,
     _buffer_load,
     _buffer_ptr,
     _color_io,
-    _i32_to_bytes,
     _lds_free,
-    _load_flag,
-    _release_inbox,
-    _store_flag_peer,
     fanout_contiguous,
     fanout_striped,
     fanout_stripes,
     lds_write_packet,
     make_pack_storage,
-    push_base,
 )
 
-# The one 64 B handshake sector at the tail of every slot, in i32.
-_FLAG_SECTOR_I32 = 16
-
-# Inbox buffers and colour cycle of the Lamport handshake; see the module
-# docstring.
+# Inbox buffers and colour cycle; see the module docstring.
 _LAMPORT_LOCAL_BUFFERS = 2
 _LAMPORT_X_BUFFERS = 3
 _LAMPORT_COLORS = 6
@@ -250,7 +228,7 @@ def make_quick_allreduce_hier_kernel(
     block: int,
     local_rs: str = "mesh",
     local_ag: str = "mesh",
-    handshake: str = "flag",
+    handshake: str = "lamport",
 ):
     """Build the hierarchical kernel for one *rank*.
 
@@ -258,9 +236,14 @@ def make_quick_allreduce_hier_kernel(
     sorted groups. The rank, its group, its local peers and its partner are
     all trace-time constants, so this is one binary per rank. *local_rs* and
     *local_ag* pick the schedule of the two local laps, ``"mesh"`` or
-    ``"ring"``. *handshake* is one of ``HANDSHAKES``, for all three laps.
+    ``"ring"``. *handshake* must be ``"lamport"``, the only one the kernel
+    has.
     """
-    lamport = check_handshake(handshake)
+    if not check_handshake(handshake):
+        raise ValueError(
+            f"the hierarchical kernel runs the Lamport handshake only, got "
+            f"handshake={handshake!r}"
+        )
     groups = check_groups(groups, world_size)
     if not 0 <= int(rank) < world_size:
         raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
@@ -298,7 +281,7 @@ def make_quick_allreduce_hier_kernel(
     # The ring successor inside the group, for the local laps that run the ring.
     nxt = local[(li + 1) % G]
     # Local peers in local-index order; every per-destination structure of a
-    # local lap -- pack rows, fanout quads, flag lanes -- is indexed by
+    # local lap -- pack rows, fanout quads -- is indexed by
     # position in this list.
     push_locals = [m for m in range(G) if m != li]
     push_ranks = [local[m] for m in push_locals]
@@ -317,34 +300,28 @@ def make_quick_allreduce_hier_kernel(
 
     policy = _INBOX_POLICY[inbox_memory]
     payload_policy = policy["payload"]
-    flag_policy = policy["flag"]
     release_scope = policy["release"]
-    acquire_scope = policy["acquire"]
-    recv_policy = policy["recv"]
     sector_fastest = policy["fanout"] != "peer"
 
     cs = codecs_for_block(block)
     rs, xc, ag = cs[rs_codec], cs[x_codec], cs[ag_codec]
 
     # Inbox geometry, in i32. Each slot is ST sub-tiles of rank_atoms
-    # rank-tiles, then, on the flag handshake, the 64 B handshake sector.
-    # Every rank-tile is a whole number of sectors, so every slot and region
-    # stays 64 B aligned.
-    flag_sector = 0 if lamport else _FLAG_SECTOR_I32
-
+    # rank-tiles. Every rank-tile is a whole number of sectors, so every slot
+    # and region stays 64 B aligned.
     def _slot(c):
         payload = rank_atoms * c.rank_tile_i32
-        return payload, super_tile * payload, super_tile * payload + flag_sector
+        return payload, super_tile * payload
 
-    rs_payload, rs_release, rs_slot = _slot(rs)
-    x_payload, x_release, x_slot = _slot(xc)
-    ag_payload, ag_release, ag_slot = _slot(ag)
+    rs_payload, rs_slot = _slot(rs)
+    x_payload, x_slot = _slot(xc)
+    ag_payload, ag_slot = _slot(ag)
     # A local lap's slots per block: on the mesh one per source local index,
     # on the ring one per hop, each written only by the ring predecessor.
     rs_n = G - 1 if rs_ring else G
     ag_n = G - 1 if ag_ring else G
-    local_buffers = _LAMPORT_LOCAL_BUFFERS if lamport else 1
-    x_buffers = _LAMPORT_X_BUFFERS if lamport else 2
+    local_buffers = _LAMPORT_LOCAL_BUFFERS
+    x_buffers = _LAMPORT_X_BUFFERS
     # LOCAL_RS [local_buffers][grid][rs_n], CROSS [x_buffers][grid][2 groups],
     # LOCAL_AG [local_buffers][grid][ag_n].
     rs_base = 0
@@ -428,9 +405,6 @@ def make_quick_allreduce_hier_kernel(
         _finish_tile = ep.finish_tile
         _load_color, _store_color = _color_io(colors_ptr, bid)
 
-        def _push_base(j):
-            return push_base(peers, push_ranks, j)
-
         # Slot layouts: (buffer, block, member, sub-tile) -> i32 offset, as the
         # mesh's ``wire_slot_layout``. The member is the source local index on
         # a mesh lap, the hop on a ring lap, the group on the cross lap.
@@ -445,41 +419,38 @@ def make_quick_allreduce_hier_kernel(
         x_layout = _slot_layout(x_buffers, 2, x_slot, x_payload)
 
         def _slot_off(base, layout, buf, member, sub):
-            """*buf* is the Lamport buffer; ``None`` on the flag handshake,
-            which has one local buffer."""
-            buf = fx.Int32(0 if buf is None else buf)
             return fx.Int32(base) + fx.get_scalar(
                 fx.crd2idx((buf, bid, fx.Int32(member), sub), layout)
             )
 
-        def _rs_slot(idx, sub, buf=None):
+        def _rs_slot(idx, sub, buf):
             """Mesh: *idx* is the source local index. Ring: the hop."""
             return _slot_off(rs_base, rs_layout, buf, idx, sub)
 
-        def _ag_slot(idx, sub, buf=None):
+        def _ag_slot(idx, sub, buf):
             return _slot_off(ag_base, ag_layout, buf, idx, sub)
 
-        def _x_slot(parity, grp, sub):
-            return _slot_off(x_base, x_layout, parity, grp, sub)
+        def _x_slot(grp, sub, buf):
+            """The cross slot of group *grp* in buffer *buf*."""
+            return _slot_off(x_base, x_layout, buf, grp, sub)
 
         def _lds_write_packet(c, row, words, scale, is_leader):
             lds_write_packet(
                 packs[c.name], c, row, words, scale, is_leader, tid, scale_slot
             )
 
-        def _recv_raw(c, base):
-            """One packet of codec *c* from our inbox at i32 offset *base*,
-            undecoded, as the ring's all-gather forwards it."""
+        def _recv_own(c, base):
+            """Our own cross packet of codec *c* at i32 offset *base* of our
+            inbox, undecoded. This block stored it there in lap 2: read it
+            from L2 (``sc1``), where its ``nt`` stores may still sit."""
 
             def _get(off):
-                return _buffer_load(inbox, base + off, 1, fx.Int32, recv_policy)[0]
+                return _buffer_load(inbox, base + off, 1, fx.Int32, _CM_SC1)[0]
 
             return _codec_load(c, _get, tid, scale_slot)
 
-        def _recv(c, base):
-            """One packet of codec *c* from our inbox at i32 offset *base*."""
-            words, word = _recv_raw(c, base)
-            return words, _scale_from_word(c, word, pair_in_slot)
+        def _scale(c, word):
+            return _scale_from_word(c, word, pair_in_slot)
 
         def _fanout_local(c, slot_i32):
             """NT-store the staged rank-tiles from LDS into every local
@@ -518,250 +489,12 @@ def make_quick_allreduce_hier_kernel(
                 payload_policy,
             )
 
-        def _drain():
-            """Every wave's stores retired and, on a cacheable inbox, written
-            back from L2, ahead of a flag. See the mesh's ``_publish``."""
-            rocdl.s_waitcnt(vmcnt=0)
-            gpu.barrier()
-            if const_expr(release_scope is not None):
-                _release_inbox(release_scope)
-
-        def _next_subtile(s, n_this):
-            """Between sub-tiles: this wave's LDS reads land before the next
-            sub-tile overwrites the rows; the stores stay in flight."""
-            if (s + fx.Int32(1)) < n_this:
-                rocdl.s_waitcnt(lgkmcnt=0)
-                gpu.barrier()
-
-        def _publish_local(flag_i32, color):
-            """Colour the flag at *flag_i32* in every local destination."""
-            _drain()
-            dest = tid // fx.Int32(FLAG_LANES)
-            safe = (dest < fx.Int32(n_push)).select(dest, fx.Int32(0))
-            if dest < fx.Int32(n_push):
-                elem = flag_i32 + (tid % fx.Int32(FLAG_LANES)) * fx.Int32(
-                    FLAG_I32_PER_LANE
-                )
-                _store_flag_peer(
-                    _push_base(safe) + _i32_to_bytes(elem), color, flag_policy
-                )
-
-        def _publish_one(dest_base, flag_i32, color):
-            """Colour the flag at *flag_i32* in one destination: the partner,
-            or the ring successor."""
-            _drain()
-            if tid < fx.Int32(FLAG_LANES):
-                elem = flag_i32 + tid * fx.Int32(FLAG_I32_PER_LANE)
-                _store_flag_peer(dest_base + _i32_to_bytes(elem), color, flag_policy)
-
-        def _spin(flag_i32, color):
-            flag = self_base + _i32_to_bytes(flag_i32)
-            current = _load_flag(flag)
-            while current != color:
-                current = _load_flag(flag)
-
-        def _acquire():
-            # After the join, for every wave; see the mesh's _wait_release.
-            gpu.barrier()
-            _acquire_inbox(acquire_scope)
-
-        def _wait_one(flag_i32, color):
-            """One source: thread 0 spins on the flag at *flag_i32*."""
-            if tid == fx.Int32(0):
-                _spin(flag_i32, color)
-            _acquire()
-
-        def _wait_local(slot_fn, release_i32, color):
-            """Lane ``t`` spins on the ``t``-th local source's flag."""
-            src = tid
-            if tid >= fx.Int32(li):
-                src = tid + fx.Int32(1)
-            if tid < fx.Int32(n_push):
-                _spin(slot_fn(src, fx.Int32(0)) + fx.Int32(release_i32), color)
-            _acquire()
-
         def _own_share(tile, k):
             return _load_atom(tile, li * rank_atoms + k)
 
-        def _rs_mesh(i, n_this, color):
-            """Lap 1 on the mesh: quantize each local peer's chunk and push
-            it; our own chunk is reloaded in lap 2."""
-            for s in range(fx.Int32(0), n_this, fx.Int32(1)):
-                tile = bid + (i + s) * n_blocks
-                for j in range_constexpr(n_push):
-                    for k in range_constexpr(rank_atoms):
-                        atom = _load_atom(tile, push_locals[j] * rank_atoms + k)
-                        words, scale, is_leader = _codec_quant(rs, atom, lane, tid)
-                        _lds_write_packet(
-                            rs, fx.Int32(j * rank_atoms + k), words, scale, is_leader
-                        )
-                gpu.barrier()
-                _fanout_local(rs, _rs_slot(fx.Int32(li), s))
-                _next_subtile(s, n_this)
-            _publish_local(
-                _rs_slot(fx.Int32(li), fx.Int32(0)) + fx.Int32(rs_release), color
-            )
-            _wait_local(_rs_slot, rs_release, color)
-
-        def _rs_ring(i, n_this, color):
-            """Lap 1 on the ring: hops ``1 .. G-1``. Hop ``h`` adds our share
-            of chunk ``li - h`` to the partial that came in on hop ``h - 1``
-            (hop 1 starts from our share alone) and sends it into slot
-            ``h - 1`` of the successor. The last hop into us carries the
-            partial of our own chunk, which lap 2 completes."""
-            for _h in range_constexpr(G - 1):
-                h = _h + 1
-                chunk = (li - h) % G
-                if const_expr(h >= 2):
-                    _wait_one(
-                        _rs_slot(fx.Int32(h - 2), fx.Int32(0)) + fx.Int32(rs_release),
-                        color,
-                    )
-                else:
-                    pass  # hop 1 is a pure send
-                for s in range(fx.Int32(0), n_this, fx.Int32(1)):
-                    tile = bid + (i + s) * n_blocks
-                    for k in range_constexpr(rank_atoms):
-                        acc = _load_atom(tile, chunk * rank_atoms + k)
-                        if const_expr(h >= 2):
-                            words, scale = _recv(
-                                rs,
-                                _rs_slot(fx.Int32(h - 2), s)
-                                + fx.Int32(k * rs.rank_tile_i32),
-                            )
-                            acc = _codec_dequant(rs, words, scale, tid, acc)
-                        else:
-                            pass
-                        words, scale, is_leader = _codec_quant(rs, acc, lane, tid)
-                        _lds_write_packet(rs, fx.Int32(k), words, scale, is_leader)
-                    gpu.barrier()
-                    _store_rows(rs, next_base, _rs_slot(fx.Int32(h - 1), s))
-                    _next_subtile(s, n_this)
-                _publish_one(
-                    next_base,
-                    _rs_slot(fx.Int32(h - 1), fx.Int32(0)) + fx.Int32(rs_release),
-                    color,
-                )
-            _wait_one(
-                _rs_slot(fx.Int32(G - 2), fx.Int32(0)) + fx.Int32(rs_release), color
-            )
-
-        def _group_partial(tile, s, k, polled=None):
-            """Our group's partial sum of atom *k* of our own chunk.
-
-            *polled* is ``_poll_rs``'s result on the Lamport handshake; on the
-            flag handshake the packets are read here."""
-
-            def _packet(idx):
-                if const_expr(polled is None):
-                    return _recv(
-                        rs, _rs_slot(fx.Int32(idx), s) + fx.Int32(k * rs.rank_tile_i32)
-                    )
-                words, word = polled[(idx, k)]
-                return words, _scale_from_word(rs, word, pair_in_slot)
-
-            if const_expr(rs_ring):
-                # The ring's last hop: the other G - 1 contributions, plus ours.
-                words, scale = _packet(G - 2)
-                acc = _codec_dequant(rs, words, scale, tid, _own_share(tile, k))
-            else:
-                # In local-index order.
-                acc = None
-                for m in range_constexpr(G):
-                    if const_expr(m == li):
-                        own = _own_share(tile, k)
-                        if const_expr(acc is None):
-                            acc = own
-                        else:
-                            acc = add_f16(own, acc)
-                    else:
-                        words, scale = _packet(m)
-                        acc = _codec_dequant(rs, words, scale, tid, acc)
-            return acc
-
-        def _ag_mesh(i, n_this, color):
-            """Lap 3's handshake and the gather on the mesh: our packet is
-            already in every local peer's inbox."""
-            _publish_local(
-                _ag_slot(fx.Int32(li), fx.Int32(0)) + fx.Int32(ag_release), color
-            )
-            _wait_local(_ag_slot, ag_release, color)
-            for s in range(fx.Int32(0), n_this, fx.Int32(1)):
-                tile = bid + (i + s) * n_blocks
-                gathered = []
-                for m in range_constexpr(G):
-                    for k in range_constexpr(rank_atoms):
-                        if const_expr(m == li):
-                            gathered.append(_unstash_own(tile, li * rank_atoms + k))
-                        else:
-                            words, scale = _recv(
-                                ag,
-                                _ag_slot(fx.Int32(m), s)
-                                + fx.Int32(k * ag.rank_tile_i32),
-                            )
-                            gathered.append(_codec_dequant(ag, words, scale, tid))
-                _finish_tile(tile, gathered, None)
-
-        def _ag_ring(i, n_this, color):
-            """Lap 3's handshake and hops ``2 .. G`` on the ring: our packet
-            went into slot 0 of the successor as hop 1. Hop ``h`` brings
-            chunk ``li - h + 1`` into slot ``h - 2``: decode it into the
-            output and forward the bytes untouched into slot ``h - 1`` of
-            the successor, except on the last hop, whose chunk the successor
-            owns."""
-            _publish_one(
-                next_base,
-                _ag_slot(fx.Int32(0), fx.Int32(0)) + fx.Int32(ag_release),
-                color,
-            )
-            is_leader = is_scale_leader(tid)
-            for _h in range_constexpr(G - 1):
-                h = _h + 2
-                chunk = (li - h + 1) % G
-                _wait_one(
-                    _ag_slot(fx.Int32(h - 2), fx.Int32(0)) + fx.Int32(ag_release),
-                    color,
-                )
-                for s in range(fx.Int32(0), n_this, fx.Int32(1)):
-                    tile = bid + (i + s) * n_blocks
-                    for k in range_constexpr(rank_atoms):
-                        words, word = _recv_raw(
-                            ag,
-                            _ag_slot(fx.Int32(h - 2), s)
-                            + fx.Int32(k * ag.rank_tile_i32),
-                        )
-                        _complete(
-                            tile,
-                            chunk * rank_atoms + k,
-                            _codec_dequant(
-                                ag, words, _scale_from_word(ag, word, pair_in_slot), tid
-                            ),
-                            None,
-                        )
-                        if const_expr(h < G):
-                            _lds_write_packet(ag, fx.Int32(k), words, word, is_leader)
-                        else:
-                            pass
-                    if const_expr(h < G):
-                        gpu.barrier()
-                        _store_rows(ag, next_base, _ag_slot(fx.Int32(h - 1), s))
-                        _next_subtile(s, n_this)
-                    else:
-                        pass  # the last hop receives only
-                if const_expr(h < G):
-                    _publish_one(
-                        next_base,
-                        _ag_slot(fx.Int32(h - 1), fx.Int32(0)) + fx.Int32(ag_release),
-                        color,
-                    )
-                else:
-                    pass
-
-        # ---- Lamport handshake; see the module docstring. ----
-
         def _poll(c, bases):
             """``[(words, scale_word)]`` of the packets of codec *c* at the i32
-            offsets *bases* of our inbox, raw as ``_recv_raw`` returns them,
+            offsets *bases* of our inbox, undecoded,
             once none of the dwords this thread reads is the sentinel
             (``lamport_poll``).
             ``vmcnt(0)`` drains every store issued before, the re-arms among
@@ -782,38 +515,27 @@ def make_quick_allreduce_hier_kernel(
 
         def _rearm_cross(buf):
             """The partner's cross slot of this block in buffer *buf*."""
-            _rearm(_x_slot(buf, 1 - my_group, fx.Int32(0)), x_slot)
+            _rearm(_x_slot(1 - my_group, fx.Int32(0), buf), x_slot)
 
-        def _rank_tiles(slot_fn, idxs, s, c, buf):
-            """``(keys, bases)``: ``(idx, k)`` and the i32 offset of rank-tile
-            *k* of sub-tile *s* in slot *idx*, for every *idx* of *idxs*."""
+        def _incoming(c, slot_fn, idxs, s, buf):
+            """``{(idx, k): (words, scale_word)}``: rank-tile *k* of sub-tile
+            *s* in each of our slots *idxs*, undecoded,
+            all polled together (``_poll``)."""
             keys = [(m, k) for m in idxs for k in range_constexpr(rank_atoms)]
             bases = [
                 slot_fn(fx.Int32(m), s, buf) + fx.Int32(k * c.rank_tile_i32)
                 for m, k in keys
             ]
-            return keys, bases
+            return dict(zip(keys, _poll(c, bases)))
 
-        def _poll_rs(s, buf):
-            """The reduce-scatter packets lap 2 reads for sub-tile *s*,
-            ``{(slot, k): (words, scale_word)}``: the ring's last hop, or every
-            other local rank's on the mesh."""
-            idxs = [G - 2] if rs_ring else push_locals
-            keys, bases = _rank_tiles(_rs_slot, idxs, s, rs, buf)
-            return dict(zip(keys, _poll(rs, bases)))
+        # ---- The local laps. *buf* is the buffer of the local slots. A
+        # sub-tile's pack starts with ``_lds_free``: its rows are free once
+        # the pushes of the sub-tile before have read them. A lap's pushes end
+        # with ``lamport_pushed``, which writes them back on a cacheable inbox.
 
-        def _recv_own(c, base):
-            """Our own cross packet, which this block stored into our own
-            inbox in lap 2: from L2 (``sc1``), where its ``nt`` stores may
-            still sit."""
-
-            def _get(off):
-                return _buffer_load(inbox, base + off, 1, fx.Int32, _CM_SC1)[0]
-
-            return _codec_load(c, _get, tid, scale_slot)
-
-        def _rs_mesh_lamport(i, n_this, buf):
-            """Lap 1 on the mesh: as ``_rs_mesh``, without the handshake."""
+        def _rs_mesh(i, n_this, buf):
+            """Lap 1 on the mesh: quantize each local peer's chunk and push
+            it; our own chunk is reloaded in lap 2."""
             for s in range(fx.Int32(0), n_this, fx.Int32(1)):
                 tile = bid + (i + s) * n_blocks
                 _lds_free()
@@ -829,31 +551,29 @@ def make_quick_allreduce_hier_kernel(
                 _fanout_local(rs, _rs_slot(fx.Int32(li), s, buf))
             lamport_pushed(release_scope)
 
-        def _rs_ring_lamport(i, n_this, buf):
-            """Lap 1 on the ring: as ``_rs_ring``, each sub-tile of hop ``h``
-            starting as soon as the same sub-tile of hop ``h - 1`` lands."""
+        def _rs_ring(i, n_this, buf):
+            """Lap 1 on the ring: hops ``1 .. G-1``. Hop ``h`` adds our share
+            of chunk ``li - h`` to the partial that came in on hop ``h - 1``
+            (hop 1 starts from our share alone) and sends it into slot
+            ``h - 1`` of the successor. The last hop into us carries the
+            partial of our own chunk, which lap 2 completes. Each sub-tile of
+            hop ``h`` starts as soon as the same sub-tile of hop ``h - 1``
+            lands."""
             for _h in range_constexpr(G - 1):
                 h = _h + 1
                 chunk = (li - h) % G
                 for s in range(fx.Int32(0), n_this, fx.Int32(1)):
                     tile = bid + (i + s) * n_blocks
                     if const_expr(h >= 2):
-                        _, bases = _rank_tiles(_rs_slot, [h - 2], s, rs, buf)
-                        polled = _poll(rs, bases)
+                        packets = _incoming(rs, _rs_slot, [h - 2], s, buf)
                     else:
                         pass  # hop 1 is a pure send
                     _lds_free()
                     for k in range_constexpr(rank_atoms):
                         acc = _load_atom(tile, chunk * rank_atoms + k)
                         if const_expr(h >= 2):
-                            words, word = polled[k]
-                            acc = _codec_dequant(
-                                rs,
-                                words,
-                                _scale_from_word(rs, word, pair_in_slot),
-                                tid,
-                                acc,
-                            )
+                            words, word = packets[(h - 2, k)]
+                            acc = _codec_dequant(rs, words, _scale(rs, word), tid, acc)
                         else:
                             pass
                         words, scale, is_leader = _codec_quant(rs, acc, lane, tid)
@@ -863,53 +583,72 @@ def make_quick_allreduce_hier_kernel(
                     _store_rows(rs, next_base, _rs_slot(fx.Int32(h - 1), s, buf))
                 lamport_pushed(release_scope)
 
-        def _ag_mesh_lamport(i, n_this, buf):
+        def _group_partial(tile, k, packets):
+            """Our group's partial sum of atom *k* of our own chunk, from the
+            reduce-scatter packets *packets* (``_incoming``) of its sub-tile."""
+            if const_expr(rs_ring):
+                # The ring's last hop: the other G - 1 contributions, plus ours.
+                words, word = packets[(G - 2, k)]
+                acc = _codec_dequant(
+                    rs, words, _scale(rs, word), tid, _own_share(tile, k)
+                )
+            else:
+                # In local-index order.
+                acc = None
+                for m in range_constexpr(G):
+                    if const_expr(m == li):
+                        own = _own_share(tile, k)
+                        if const_expr(acc is None):
+                            acc = own
+                        else:
+                            acc = add_f16(own, acc)
+                    else:
+                        words, word = packets[(m, k)]
+                        acc = _codec_dequant(rs, words, _scale(rs, word), tid, acc)
+            return acc
+
+        def _ag_mesh(i, n_this, buf):
             """The gather on the mesh: every local peer's packet of each
             sub-tile, as soon as it lands."""
             for s in range(fx.Int32(0), n_this, fx.Int32(1)):
                 tile = bid + (i + s) * n_blocks
-                keys, bases = _rank_tiles(_ag_slot, push_locals, s, ag, buf)
-                polled = dict(zip(keys, _poll(ag, bases)))
+                packets = _incoming(ag, _ag_slot, push_locals, s, buf)
                 gathered = []
                 for m in range_constexpr(G):
                     for k in range_constexpr(rank_atoms):
                         if const_expr(m == li):
                             gathered.append(_unstash_own(tile, li * rank_atoms + k))
                         else:
-                            words, word = polled[(m, k)]
+                            words, word = packets[(m, k)]
                             gathered.append(
-                                _codec_dequant(
-                                    ag,
-                                    words,
-                                    _scale_from_word(ag, word, pair_in_slot),
-                                    tid,
-                                )
+                                _codec_dequant(ag, words, _scale(ag, word), tid)
                             )
                 _finish_tile(tile, gathered, None)
 
-        def _ag_ring_lamport(i, n_this, buf):
-            """Hops ``2 .. G`` on the ring: as ``_ag_ring``, sub-tile by
-            sub-tile. The forwarded bytes are already off the sentinel."""
+        def _ag_ring(i, n_this, buf):
+            """Hops ``2 .. G`` of the gather on the ring: our packet went
+            into slot 0 of the successor as hop 1. Hop ``h`` brings chunk
+            ``li - h + 1`` into slot ``h - 2``: decode it into the output and
+            forward the bytes untouched (already off the sentinel) into slot
+            ``h - 1`` of the successor, except on the last hop, whose chunk
+            the successor owns."""
             is_leader = is_scale_leader(tid)
             for _h in range_constexpr(G - 1):
                 h = _h + 2
                 chunk = (li - h + 1) % G
                 for s in range(fx.Int32(0), n_this, fx.Int32(1)):
                     tile = bid + (i + s) * n_blocks
-                    _, bases = _rank_tiles(_ag_slot, [h - 2], s, ag, buf)
-                    polled = _poll(ag, bases)
+                    packets = _incoming(ag, _ag_slot, [h - 2], s, buf)
                     if const_expr(h < G):
                         _lds_free()
                     else:
                         pass
                     for k in range_constexpr(rank_atoms):
-                        words, word = polled[k]
+                        words, word = packets[(h - 2, k)]
                         _complete(
                             tile,
                             chunk * rank_atoms + k,
-                            _codec_dequant(
-                                ag, words, _scale_from_word(ag, word, pair_in_slot), tid
-                            ),
+                            _codec_dequant(ag, words, _scale(ag, word), tid),
                             None,
                         )
                         if const_expr(h < G):
@@ -926,213 +665,102 @@ def make_quick_allreduce_hier_kernel(
                 else:
                     pass
 
-        def _main_lamport():
-            n_block_tiles = (num_tiles - bid + n_blocks - fx.Int32(1)) // n_blocks
-            color = _load_color()
-            st_i = fx.Int32(super_tile)
-            for i in range(fx.Int32(0), n_block_tiles, st_i):
-                remain = n_block_tiles - i
-                n_this = (remain < st_i).select(remain, st_i)
-                lbuf = color & fx.Int32(1)
-                xbuf = color % fx.Int32(_LAMPORT_X_BUFFERS)
+        n_block_tiles = (num_tiles - bid + n_blocks - fx.Int32(1)) // n_blocks
+        color = _load_color()
+        st_i = fx.Int32(super_tile)
+        for i in range(fx.Int32(0), n_block_tiles, st_i):
+            remain = n_block_tiles - i
+            n_this = (remain < st_i).select(remain, st_i)
+            # The buffers of this super-tile group.
+            lbuf = color & fx.Int32(1)
+            xbuf = color % fx.Int32(_LAMPORT_X_BUFFERS)
 
-                # Lap 1: local reduce-scatter.
-                if const_expr(rs_ring):
-                    _rs_ring_lamport(i, n_this, lbuf)
-                else:
-                    _rs_mesh_lamport(i, n_this, lbuf)
+            # Lap 1: local reduce-scatter.
+            if const_expr(rs_ring):
+                _rs_ring(i, n_this, lbuf)
+            else:
+                _rs_mesh(i, n_this, lbuf)
 
-                # Lap 2: each sub-tile's group partial as soon as its
-                # reduce-scatter packets land, to the partner and to our own
-                # cross slot.
-                for s in range(fx.Int32(0), n_this, fx.Int32(1)):
-                    tile = bid + (i + s) * n_blocks
-                    polled = _poll_rs(s, lbuf)
-                    _lds_free()
-                    for k in range_constexpr(rank_atoms):
-                        acc = _group_partial(tile, s, k, polled)
-                        words, scale, is_leader = _codec_quant(xc, acc, lane, tid)
-                        words = lamport_safe_plane_words(xc, words, tid)
-                        _lds_write_packet(xc, fx.Int32(k), words, scale, is_leader)
-                    gpu.barrier()
-                    _store_rows(xc, partner_base, _x_slot(xbuf, my_group, s))
-                    _store_rows(xc, self_base, _x_slot(xbuf, my_group, s))
-                lamport_pushed(release_scope)
-                # This group's reduce-scatter has landed from every local
-                # rank: the previous group's local slots can be re-armed.
-                _rearm_local(fx.Int32(1) - lbuf)
+            # Lap 2: each sub-tile's group partial of our own chunk as soon as
+            # its reduce-scatter packets land, to the partner and to our own
+            # cross slot.
+            for s in range(fx.Int32(0), n_this, fx.Int32(1)):
+                tile = bid + (i + s) * n_blocks
+                packets = _incoming(
+                    rs, _rs_slot, [G - 2] if rs_ring else push_locals, s, lbuf
+                )
+                _lds_free()
+                for k in range_constexpr(rank_atoms):
+                    acc = _group_partial(tile, k, packets)
+                    words, scale, is_leader = _codec_quant(xc, acc, lane, tid)
+                    words = lamport_safe_plane_words(xc, words, tid)
+                    _lds_write_packet(xc, fx.Int32(k), words, scale, is_leader)
+                gpu.barrier()
+                _store_rows(xc, partner_base, _x_slot(my_group, s, xbuf))
+                _store_rows(xc, self_base, _x_slot(my_group, s, xbuf))
+            lamport_pushed(release_scope)
+            # This group's reduce-scatter has landed from every local rank:
+            # the previous group's local slots can be re-armed.
+            _rearm_local(fx.Int32(1) - lbuf)
 
-                # Lap 3: the final sum, group 0's packet first on both
-                # partners, as on the flag handshake. The poll's barrier
-                # (``_lds_free``) follows every wave's ``vmcnt(0)``, so our own
-                # cross packet is in L2 by the time any wave reads it.
-                for s in range(fx.Int32(0), n_this, fx.Int32(1)):
-                    tile = bid + (i + s) * n_blocks
-                    theirs = _poll(
-                        xc,
-                        [
-                            _x_slot(xbuf, 1 - my_group, s)
-                            + fx.Int32(k * xc.rank_tile_i32)
-                            for k in range_constexpr(rank_atoms)
-                        ],
+            # Lap 3: the final sum, group 0's packet first on both partners,
+            # quantized once. Our own chunk is decoded from the same packet
+            # and stored now. The packet goes to every local peer (mesh) or to
+            # the successor as the all-gather's first hop (ring).
+            for s in range(fx.Int32(0), n_this, fx.Int32(1)):
+                tile = bid + (i + s) * n_blocks
+                packets = _incoming(xc, _x_slot, [1 - my_group], s, xbuf)
+                _lds_free()
+                for k in range_constexpr(rank_atoms):
+                    acc = None
+                    for g in range_constexpr(2):
+                        if const_expr(g == my_group):
+                            # The barrier above follows every wave's
+                            # ``vmcnt(0)`` (``_poll``), so our own packet is
+                            # in L2 by now.
+                            words, word = _recv_own(
+                                xc,
+                                _x_slot(g, s, xbuf) + fx.Int32(k * xc.rank_tile_i32),
+                            )
+                        else:
+                            words, word = packets[(g, k)]
+                        acc = _codec_dequant(xc, words, _scale(xc, word), tid, acc)
+                    words, scale, is_leader = _codec_quant(ag, acc, lane, tid)
+                    # Before our own decode below, so it decodes what the
+                    # peers do.
+                    words = lamport_safe_plane_words(ag, words, tid)
+                    for j in range_constexpr(_local_rows(local_ag, G)):
+                        _lds_write_packet(
+                            ag, fx.Int32(j * rank_atoms + k), words, scale, is_leader
+                        )
+                    _stash_own(
+                        tile,
+                        li * rank_atoms + k,
+                        _codec_dequant(ag, words, _scale(ag, scale), tid),
                     )
-                    _lds_free()
-                    for k in range_constexpr(rank_atoms):
-                        acc = None
-                        for g in range_constexpr(2):
-                            if const_expr(g == my_group):
-                                words, word = _recv_own(
-                                    xc,
-                                    _x_slot(xbuf, g, s)
-                                    + fx.Int32(k * xc.rank_tile_i32),
-                                )
-                            else:
-                                words, word = theirs[k]
-                            acc = _codec_dequant(
-                                xc,
-                                words,
-                                _scale_from_word(xc, word, pair_in_slot),
-                                tid,
-                                acc,
-                            )
-                        words, scale, is_leader = _codec_quant(ag, acc, lane, tid)
-                        # Before our own decode below, so it decodes what the
-                        # peers do.
-                        words = lamport_safe_plane_words(ag, words, tid)
-                        for j in range_constexpr(_local_rows(local_ag, G)):
-                            _lds_write_packet(
-                                ag,
-                                fx.Int32(j * rank_atoms + k),
-                                words,
-                                scale,
-                                is_leader,
-                            )
-                        _stash_own(
-                            tile,
-                            li * rank_atoms + k,
-                            _codec_dequant(
-                                ag,
-                                words,
-                                _scale_from_word(ag, scale, pair_in_slot),
-                                tid,
-                            ),
-                        )
-                    gpu.barrier()
-                    if const_expr(ag_ring):
-                        _store_rows(ag, next_base, _ag_slot(fx.Int32(0), s, lbuf))
-                    else:
-                        _fanout_local(ag, _ag_slot(fx.Int32(li), s, lbuf))
-                lamport_pushed(release_scope)
-                # The partner's packet of this group has landed: its previous
-                # cross slot can be re-armed.
-                _rearm_cross(
-                    (xbuf + fx.Int32(_LAMPORT_X_BUFFERS - 1))
-                    % fx.Int32(_LAMPORT_X_BUFFERS)
-                )
-
+                gpu.barrier()
                 if const_expr(ag_ring):
-                    _ag_ring_lamport(i, n_this, lbuf)
+                    _store_rows(ag, next_base, _ag_slot(fx.Int32(0), s, lbuf))
                 else:
-                    _ag_mesh_lamport(i, n_this, lbuf)
+                    _fanout_local(ag, _ag_slot(fx.Int32(li), s, lbuf))
+            lamport_pushed(release_scope)
+            # The partner's packet of this group has landed: its previous
+            # cross slot can be re-armed.
+            _rearm_cross(
+                (xbuf + fx.Int32(_LAMPORT_X_BUFFERS - 1)) % fx.Int32(_LAMPORT_X_BUFFERS)
+            )
 
-                color = color + fx.Int32(1)
-                if color == fx.Int32(_LAMPORT_COLORS):
-                    color = fx.Int32(0)
-            if tid == 0:
-                _store_color(color)
-            gpu.barrier()
+            if const_expr(ag_ring):
+                _ag_ring(i, n_this, lbuf)
+            else:
+                _ag_mesh(i, n_this, lbuf)
 
-        if const_expr(lamport):
-            _main_lamport()
-        else:
-            n_block_tiles = (num_tiles - bid + n_blocks - fx.Int32(1)) // n_blocks
-            color = _load_color()
-            st_i = fx.Int32(super_tile)
-            for i in range(fx.Int32(0), n_block_tiles, st_i):
-                remain = n_block_tiles - i
-                n_this = (remain < st_i).select(remain, st_i)
-                parity = color & fx.Int32(1)
-
-                # Lap 1: local reduce-scatter.
-                if const_expr(rs_ring):
-                    _rs_ring(i, n_this, color)
-                else:
-                    _rs_mesh(i, n_this, color)
-
-                # Lap 2: our group's partial of our own chunk, sent to the partner
-                # and to our own cross slot.
-                for s in range(fx.Int32(0), n_this, fx.Int32(1)):
-                    tile = bid + (i + s) * n_blocks
-                    for k in range_constexpr(rank_atoms):
-                        acc = _group_partial(tile, s, k)
-                        words, scale, is_leader = _codec_quant(xc, acc, lane, tid)
-                        _lds_write_packet(xc, fx.Int32(k), words, scale, is_leader)
-                    gpu.barrier()
-                    _store_rows(xc, partner_base, _x_slot(parity, my_group, s))
-                    _store_rows(xc, self_base, _x_slot(parity, my_group, s))
-                    _next_subtile(s, n_this)
-                _publish_one(
-                    partner_base,
-                    _x_slot(parity, my_group, fx.Int32(0)) + fx.Int32(x_release),
-                    color,
-                )
-                _wait_one(
-                    _x_slot(parity, 1 - my_group, fx.Int32(0)) + fx.Int32(x_release),
-                    color,
-                )
-
-                # Lap 3: the final sum, group 0's packet first on both partners,
-                # quantized once. Our own chunk is decoded from the same packet
-                # and stored now. The packet goes to every local peer (mesh) or to
-                # the successor as the all-gather's first hop (ring).
-                for s in range(fx.Int32(0), n_this, fx.Int32(1)):
-                    tile = bid + (i + s) * n_blocks
-                    for k in range_constexpr(rank_atoms):
-                        acc = None
-                        for g in range_constexpr(2):
-                            words, scale = _recv(
-                                xc,
-                                _x_slot(parity, g, s) + fx.Int32(k * xc.rank_tile_i32),
-                            )
-                            acc = _codec_dequant(xc, words, scale, tid, acc)
-                        words, scale, is_leader = _codec_quant(ag, acc, lane, tid)
-                        for j in range_constexpr(_local_rows(local_ag, G)):
-                            _lds_write_packet(
-                                ag,
-                                fx.Int32(j * rank_atoms + k),
-                                words,
-                                scale,
-                                is_leader,
-                            )
-                        _stash_own(
-                            tile,
-                            li * rank_atoms + k,
-                            _codec_dequant(
-                                ag,
-                                words,
-                                _scale_from_word(ag, scale, pair_in_slot),
-                                tid,
-                            ),
-                        )
-                    gpu.barrier()
-                    if const_expr(ag_ring):
-                        _store_rows(ag, next_base, _ag_slot(fx.Int32(0), s))
-                    else:
-                        _fanout_local(ag, _ag_slot(fx.Int32(li), s))
-                    _next_subtile(s, n_this)
-                if const_expr(ag_ring):
-                    _ag_ring(i, n_this, color)
-                else:
-                    _ag_mesh(i, n_this, color)
-
-                color = color + fx.Int32(1)
-                # 0 is the unset sentinel. Wrap to 2, not 1, so that the parity
-                # keeps alternating and the cross slots stay double-buffered.
-                if color == fx.Int32(0):
-                    color = fx.Int32(2)
-            if tid == 0:
-                _store_color(color)
-            gpu.barrier()
+            color = color + fx.Int32(1)
+            if color == fx.Int32(_LAMPORT_COLORS):
+                color = fx.Int32(0)
+        if tid == 0:
+            _store_color(color)
+        gpu.barrier()
 
     flat_wg = f"{block},{block}"
 
@@ -1185,8 +813,8 @@ def make_quick_allreduce_hier_kernel(
         f"_g{grid}_{inbox_memory}_{rs_codec}_{x_codec}_{ag_codec}_b{block}"
         f"_{local_rs}_{local_ag}"
     )
-    if lamport:
-        tag += "_lamport"
+    # The handshake, which once had a flag alternative; kept in the name.
+    tag += "_lamport"
     launch_quick_allreduce_hier.func.__name__ = f"launch_quick_allreduce_hier_{tag}"
     try:
         quick_allreduce_hier.func.__name__ = f"quick_allreduce_hier_{tag}"
@@ -1194,7 +822,7 @@ def make_quick_allreduce_hier_kernel(
         pass
     return {
         "launch": launch_quick_allreduce_hier,
-        # The flag handshakes ride in each slot's 64 B tail; Lamport has none.
+        # No handshake sectors.
         "flags_bytes": 0,
         "data_bytes": inbox_i32 * 4,
         "lds_bytes": lds_bytes,
@@ -1215,14 +843,13 @@ def make_quick_allreduce_hier_kernel(
         "local_rs": local_rs,
         "local_ag": local_ag,
         "payload_policy": payload_policy,
-        "flag_policy": flag_policy,
         "release_scope": release_scope,
         "rank_atoms": rank_atoms,
         "grid": grid,
         "block": block,
         "rank": self_rank,
         "handshake": handshake,
-        # Byte every inbox byte starts as: the Lamport sentinel, or 0.
-        "inbox_fill": LAMPORT_FILL_BYTE if lamport else 0,
+        # Byte every inbox byte starts as: the Lamport sentinel.
+        "inbox_fill": LAMPORT_FILL_BYTE,
         **epilogue.spec(),
     }

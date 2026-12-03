@@ -2036,10 +2036,11 @@ def test_kfd_link_weights_from_a_fake_tree(tmp_path):
     assert H.kfd_link_weights([2, 3, 5], root=tmp_path) is None
 
 
-def test_hier_rung_takes_a_handshake_but_no_knobs():
+def test_hier_rung_is_lamport_only_and_takes_no_knobs():
     base = {"min_bytes": 0, "super_tile": 1, "grid_cap": 64, "block": 256}
-    for hs in P.HANDSHAKES:
-        assert P.HierRung(**base, handshake=hs).handshake == hs
+    assert P.HierRung(**base).handshake == "lamport"
+    with pytest.raises(ValueError, match="Lamport handshake only"):
+        P.HierRung(**base, handshake="flag")
     with pytest.raises(ValueError, match="knobs"):
         P.HierRung(**base, handshake="lamport", knobs=P.MeshKnobs(stripe="full"))
 

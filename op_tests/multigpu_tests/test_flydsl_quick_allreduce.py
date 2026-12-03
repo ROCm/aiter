@@ -22,7 +22,7 @@ sweep ends in a markdown table:
   every kernel the engine's own ``cfgs_for`` says the window selects.
 * ``test_quick_allreduce_knobs`` -- where the mesh ships on the Lamport
   handshake: every ``MeshKnobs`` value singly (``KNOB_COVERAGE``), and one
-  combination with all of them on, at super-tile 1 and 4. 
+  combination with all of them on, at super-tile 1 and 4.
   Each must give the default-knob build's output bit for bit, the same on
   every rank, over back-to-back calls with fresh inputs. A cold JIT cache takes
   minutes; raise ``FLYDSL_QR_TIMEOUT`` if a spawn times out compiling.
@@ -43,7 +43,7 @@ sweep ends in a markdown table:
   and production runs the hierarchical schedule: every pairing of its local
   laps, on the fp16 wire, on the default codecs, and back to back.
 * ``test_quick_allreduce_hier_forced`` -- elsewhere (xGMI), a minimal
-  hierarchical sweep on each handshake, the split forced through
+  hierarchical sweep, the split forced through
   ``AITER_FLY_AR_GROUPS`` in every rank (``FORCED_HIER_CASES``) on the ladder
   of ``HIER_TEST_LADDER_CELL``. Each row also checks that the engine was built
   on the forced groups.
@@ -420,15 +420,15 @@ HIER_LOCAL_TRANSPORT = (
 HIER_LOCAL_SHAPES = ((64, 7168), (1024, 7168), (8192, 7168))
 
 # The hierarchical schedule where the GPUs do not split (xGMI), a minimal
-# sweep with the split forced through ``AITER_FLY_AR_GROUPS``, on each
-# handshake: ``(tp, split, check, local, super_tile, block, tokens, hidden,
+# sweep with the split forced through ``AITER_FLY_AR_GROUPS``:
+# ``(tp, split, check, local, super_tile, block, tokens, hidden,
 # inbox_memory)``. *split* is ``"halves"`` (``0..G-1`` and ``G..2G-1``, or the
 # exported value when it holds ``tp`` ranks) or ``"interleaved"`` (even and odd
 # ranks). The exact rows pin the fp16 wire and a geometry; ``local`` is the
 # pinned ``(local_rs, local_ag)``. The ``normal`` and ``run_ahead`` rows run
 # ``HIER_TEST_LADDER_CELL``'s ladder at its default codecs: 14 MiB on its
-# mesh/mesh ST=8 rung and 28 MiB on its ring/ring INT5 rung. Lamport also
-# runs back to back on a fine-grained inbox, its late re-arm's reason. The
+# mesh/mesh ST=8 rung and 28 MiB on its ring/ring INT5 rung. The last row
+# runs back to back on a fine-grained inbox, the late re-arm's reason. The
 # ``graph`` row is a ``normal`` one replayed in a CUDA graph, as production
 # serves it.
 FORCED_HIER_CASES = (
@@ -440,8 +440,6 @@ FORCED_HIER_CASES = (
     (8, "halves", "run_ahead", None, None, None, *RUN_AHEAD_SHAPE, None),
     (8, "interleaved", "exact", ("mesh", "ring"), 1, 256, 333, 7168, None),
     (4, "halves", "exact", ("ring", "mesh"), 8, 512, 1031, 7168, None),
-)
-FORCED_HIER_LAMPORT_CASES = (
     (8, "halves", "run_ahead", None, None, None, *RUN_AHEAD_SHAPE, "finegrained"),
 )
 
@@ -1015,8 +1013,10 @@ def _test_ladder(
     link = fly_policy.detect_link()
     pinned = None not in (super_tile, grid_cap, block)
     if pinned and not _ships(world_size, algorithm, link):
+        # A hierarchical rung is on the Lamport handshake, the only one it has.
+        rung_cls = fly_policy.HierRung if algorithm == "hier" else TwoShotRung
         ladder = (
-            TwoShotRung(
+            rung_cls(
                 min_bytes=0,
                 super_tile=int(super_tile),
                 grid_cap=int(grid_cap),
@@ -1724,24 +1724,18 @@ _FAILURES: list[str] = []
 # ``(reps, rounds)`` for every timed graph; set by ``main()``.
 _TIMING = (fab.DEFAULT_REPS, fab.DEFAULT_ROUNDS)
 _BASELINES = "all"
-# ``--hier-handshake``: the handshake of the hierarchical engines of the verify
-# spawns; None is the engine's default. Production-dispatch spawns build the
-# production communicator and always take the default.
-_HIER_HANDSHAKE: str | None = None
-# ``--handshake``: the handshake of every mesh, ring and hier engine of the
-# verify spawns (``--hier-handshake`` first on a hier one); None keeps each
-# engine's ladder's.
+# ``--handshake``: the handshake of every mesh and ring engine of the verify
+# spawns; None keeps each engine's ladder's. The hierarchical engines run the
+# Lamport handshake only.
 _HANDSHAKE: str | None = None
 
 
 def _with_handshake(engine_kw: dict) -> dict:
-    """*engine_kw* with ``--hier-handshake`` / ``--handshake`` on an engine
-    that does not name its own."""
+    """*engine_kw* with ``--handshake`` on a mesh or ring engine that does not
+    name its own."""
     algorithm = engine_kw.get("algorithm")
     handshake = _HANDSHAKE
-    if algorithm == "hier" and _HIER_HANDSHAKE is not None:
-        handshake = _HIER_HANDSHAKE
-    if handshake is not None and algorithm in ("mesh", "ring", "hier"):
+    if handshake is not None and algorithm in ("mesh", "ring"):
         return {"handshake": handshake, **engine_kw}
     return engine_kw
 
@@ -2244,13 +2238,9 @@ def _forced_groups(tp: int, split: str) -> str:
 
 
 def _forced_hier_key(
-    tp, split, handshake, local=None, super_tile=None, block=None, inbox_memory=None
+    tp, split, local=None, super_tile=None, block=None, inbox_memory=None
 ):
-    kw = {
-        "algorithm": "hier",
-        "groups_env": _forced_groups(tp, split),
-        "handshake": handshake,
-    }
+    kw = {"algorithm": "hier", "groups_env": _forced_groups(tp, split)}
     if local is not None:
         kw.update(local_rs=local[0], local_ag=local[1])
     if super_tile is not None:
@@ -2271,7 +2261,6 @@ def _forced_hier_key(
 def test_quick_allreduce_hier_forced(
     tp,
     split,
-    handshake,
     check,
     local,
     super_tile,
@@ -2284,8 +2273,8 @@ def test_quick_allreduce_hier_forced(
     split forced through ``AITER_FLY_AR_GROUPS`` (``FORCED_HIER_CASES``);
     correctness only.
 
-    Every rank must have built its engine on the forced groups and on
-    *handshake*. *check* is ``exact`` (the fp16 wire on an exact-grid input,
+    Every rank must have built its engine on the forced groups and on the
+    Lamport handshake. *check* is ``exact`` (the fp16 wire on an exact-grid input,
     bit-identical to the fp32 reference, on the pinned local laps),
     ``normal`` (the default codecs, held to the SQNR floor, on the expected
     super-tile), ``graph`` (``normal``, replayed in a CUDA graph) or
@@ -2295,17 +2284,17 @@ def test_quick_allreduce_hier_forced(
 
     groups_env = _forced_groups(tp, split)
     label = (
-        f"tp={tp} hier forced {groups_env} {handshake} {check} {tokens}x{hidden} "
+        f"tp={tp} hier forced {groups_env} {check} {tokens}x{hidden} "
         f"local={local} st={super_tile} block={block} inbox={inbox_memory}"
     )
-    key = _forced_hier_key(tp, split, handshake, local, super_tile, block, inbox_memory)
+    key = _forced_hier_key(tp, split, local, super_tile, block, inbox_memory)
     rows = _result(key, _forced_hier_case(tokens, hidden, check))
     want = parse_groups_env(groups_env, tp)
     fails = [
         f"rank {rank}: built on groups {row['groups']}, handshake "
         f"{row['handshake']}"
         for rank, row in enumerate(rows)
-        if row["groups"] != want or row["handshake"] != handshake
+        if row["groups"] != want or row["handshake"] != "lamport"
     ]
     if check == "exact":
         fails += _identity_fails(rows, "hier")
@@ -4779,18 +4768,14 @@ def _verify(args, tps, algos, dts, link) -> None:
     # Elsewhere, a minimal sweep with the split forced.
     hier_forced = []
     if "hier" in algos:
-        for hs in fly_policy.HANDSHAKES:
-            cases = FORCED_HIER_CASES
-            if hs == "lamport":
-                cases += FORCED_HIER_LAMPORT_CASES
-            hier_forced += [
-                (tp, split, hs, check, *rest)
-                for tp, split, check, *rest in cases
-                if tp in tps and not _ships(tp, "hier", link)
-            ]
-    for tp, split, hs, check, local, st, block, tokens, hidden, mem in hier_forced:
+        hier_forced = [
+            case
+            for case in FORCED_HIER_CASES
+            if case[0] in tps and not _ships(case[0], "hier", link)
+        ]
+    for tp, split, check, local, st, block, tokens, hidden, mem in hier_forced:
         _register(
-            _forced_hier_key(tp, split, hs, local, st, block, mem),
+            _forced_hier_key(tp, split, local, st, block, mem),
             _forced_hier_case(tokens, hidden, check),
         )
     lamport_fg = [c for c in LAMPORT_FINEGRAINED_CASES if c[0] in tps and c[1] in algos]
@@ -6072,18 +6057,10 @@ def main():
         "MXFP4-quantizing fused kernel against its unfused path.",
     )
     parser.add_argument(
-        "--hier-handshake",
-        choices=fly_policy.HANDSHAKES,
-        default=None,
-        help="verify: handshake of the hier engines (default: the engine's, flag).\n"
-        "The production-dispatch checks always use the default.\n"
-        "    e.g.: --hier-handshake lamport",
-    )
-    parser.add_argument(
         "--handshake",
         choices=("lamport",),
         default=None,
-        help="verify: run every plain mesh, ring and hier engine on the Lamport\n"
+        help="verify: run every plain mesh and ring engine on the Lamport\n"
         "handshake, e.g. the PCIe ring ladders, which still ship flag (the\n"
         "fine-grained inbox re-arms a round late). The fused and\n"
         "production-dispatch checks keep their ladders' handshakes.\n"
@@ -6100,10 +6077,9 @@ def main():
     if args.list_candidates:
         fab.write_candidates(_list_candidates(args))
         return
-    global _TIMING, _BASELINES, _HIER_HANDSHAKE, _HANDSHAKE
+    global _TIMING, _BASELINES, _HANDSHAKE
     _TIMING = (args.reps, args.rounds)
     _BASELINES = args.baselines
-    _HIER_HANDSHAKE = args.hier_handshake
     _HANDSHAKE = args.handshake
 
     tps = fab.select_world_sizes(

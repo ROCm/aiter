@@ -170,14 +170,13 @@ re-arm right after the poll. The fused builds take the same handshake
 ladder file); their epilogue hooks are unchanged. gfx950 runs Lamport on
 xGMI and PCIe, plain and fused; gfx942 runs flag.
 
-The hierarchical kernel takes either handshake on all three laps, from its
-rungs as the mesh and the ring do (`HierRung` is a `TwoShotRung`; it takes no
-`MeshKnobs`). Its Lamport build re-arms whole slots one super-tile group late,
+The hierarchical kernel runs the Lamport handshake only, on all three laps
+(`HierRung` is a `TwoShotRung` whose `handshake` must be `"lamport"`; it takes
+no `MeshKnobs`). It re-arms whole slots one super-tile group late,
 not each dword right after the poll: on a fine-grained inbox a push can reach
 the reader by eviction before the writer's release, and a sentinel put back at
 once could be overwritten by the same stale line. It keeps two local buffers
-and three exchange buffers (see `quick_allreduce_hier.py`). `HIER_ST_LADDER`
-runs Lamport, like the PCIe mesh ladders.
+and three exchange buffers (see `quick_allreduce_hier.py`).
 
 ### Accuracy limits
 

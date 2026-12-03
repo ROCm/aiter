@@ -351,15 +351,15 @@ def _resolve_codecs(algo, world_size, rs_codec, ag_codec):
 
 def _as_hier_rung(rung: TwoShotRung, local_rs, local_ag) -> HierRung:
     """*rung* as a ``HierRung``. A plain ``TwoShotRung`` runs the mesh on both
-    local laps at the default codecs, on its own handshake; *local_rs* and
-    *local_ag*, when not None, replace the rung's schedules."""
+    local laps at the default codecs, on the Lamport handshake, the only one
+    the hierarchical kernel has; *local_rs* and *local_ag*, when not None,
+    replace the rung's schedules."""
     if not isinstance(rung, HierRung):
         rung = HierRung(
             min_bytes=rung.min_bytes,
             super_tile=rung.super_tile,
             grid_cap=rung.grid_cap,
             block=rung.block,
-            handshake=rung.handshake,
             knobs=rung.knobs,
         )
     return dataclasses.replace(
@@ -440,7 +440,7 @@ class FlyQuickAllReduce:
       the ladder (``HierRung``) picks the mesh or the ring for each local
       lap, and its codecs; ``local_rs`` and ``local_ag`` pin one schedule,
       and ``rs_codec``, ``x_codec`` and ``ag_codec`` one codec, on every
-      rung. The rungs' ``handshake`` runs all three laps.
+      rung. It runs the Lamport handshake only.
 
     ``rs_codec`` and ``ag_codec`` are the wire formats of the ring's two laps.
     The reduce-scatter lap requantizes ``N-1`` times and it defaults to ``"int6"``
@@ -574,6 +574,11 @@ class FlyQuickAllReduce:
                     f"every rung of a ladder must name one handshake, got {named}"
                 )
             (handshake,) = named
+        if algo.hierarchical and handshake != "lamport":
+            raise ValueError(
+                f"algorithm={algorithm!r} runs the Lamport handshake only, got "
+                f"handshake={handshake!r}"
+            )
         ladder = tuple(_pin_handshake(r, handshake) for r in ladder)
         if not algo.has_knobs:
             for r in ladder:

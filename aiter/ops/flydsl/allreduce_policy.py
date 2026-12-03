@@ -183,7 +183,7 @@ AG_CODECS = ("int4", "int6", "fp16")
 # reads until none is the sentinel, then re-arms them.
 HANDSHAKES = ("flag", "lamport")
 
-# Hierarchical algorithm. It takes either of ``HANDSHAKES`` on all three laps.
+# Hierarchical algorithm. It runs the Lamport handshake only, on all three laps.
 HIER_CODECS = ("int4", "int5", "int6", "fp16")
 HIER_SUPER_TILES = (1, 8, 16, 32)
 HIER_LOCAL_SCHEDULES = ("mesh", "ring")
@@ -489,10 +489,12 @@ class HierRung(TwoShotRung):
     ``RS_INT6_MIN_WORLD``). Codecs a caller passes to the engine override
     them.
 
-    ``handshake`` is as on ``TwoShotRung``, for all three laps. The
-    hierarchical kernel has no tuning knobs, so ``knobs`` must be the defaults.
+    The hierarchical kernel runs the Lamport handshake only, on all three
+    laps, so ``handshake`` must be ``"lamport"``, the default here. It has no
+    tuning knobs, so ``knobs`` must be the defaults.
     """
 
+    handshake: str = "lamport"
     local_rs: str = "mesh"
     local_ag: str = "mesh"
     rs_codec: str | None = None
@@ -501,6 +503,11 @@ class HierRung(TwoShotRung):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.handshake != "lamport":
+            raise ValueError(
+                f"HierRung.handshake: the hierarchical kernel runs the Lamport "
+                f"handshake only, got {self.handshake!r}"
+            )
         if not self.knobs.is_default():
             raise ValueError(
                 f"HierRung.knobs: the hierarchical kernel takes no mesh tuning "
