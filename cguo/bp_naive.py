@@ -24,7 +24,8 @@ import math
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
+from flydsl.expr import as_ir_value, const_expr, gpu, ptrtoint, range_constexpr, rocdl
+from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.tensor_shim import (
@@ -39,6 +40,10 @@ NUM_WAVES = 4
 THREADS = NUM_WAVES * WAVE
 VEC = 8  # elements per 16-byte global load / LDS DMA chunk
 LANE_K = 8  # A/B operand elements per lane of gfx950 16x16x32 and 32x32x16 bf16/f16 MFMA
+# Lazy rescale threshold (log2 units). At 0 a tile rescales whenever a row gets a new max,
+# which is bit-identical to eager rescaling: the row's top P is exactly 1.0 in bf16. 8 is
+# 1-3% faster but leaves the top P rounded while l sums it unrounded, up to 1.6x CK's error.
+RESCALE_LOG2 = 0.0
 
 _ELEM = {torch.bfloat16: fx.BFloat16, torch.float16: fx.Float16}
 
@@ -287,8 +292,42 @@ def build_batch_prefill(
             issue_kv(k_lds, k_base, k_s_page, k_s_tok, k_s_head, pages0, fx.Int32(0))
             last_kv0 = (num_tiles - 1) * BLOCK_N
 
-            init = [neg_inf, f_zero] + [zero_acc for _ in range_constexpr(D_TILES)] + pages0
-            for t, state in range(fx.Int32(0), num_tiles, fx.Int32(1), init=init):
+            def v_key_base(c, part):
+                f = c * LANE_K + part * 4
+                kb = (f // ACC) * M + (f % ACC) // 4 * 4 * GROUPS
+                # swz is linear over XOR, and kb carries no bits of y below SWZ.
+                assert (kb % SWZ) % min(SWZ, 4 * GROUPS) == 0
+                return kb
+
+            def v_tr_off(dt, c, part):
+                kb = v_key_base(c, part)
+                chunk = fx.Int32((dt * M // VEC) ^ swz(kb % SWZ)) ^ v_lane
+                return (kb + y) * D + chunk * VEC + v_half
+
+            @flyc.jit
+            def lazy_rescale(o_in, m_in, l_in, tile_max):
+                """Move the row max (and rescale O, l) only when some row of the wave sees a
+                tile max above it by more than RESCALE_LOG2, so P stays below 2**RESCALE_LOG2;
+                a tile that raises no row's max skips the O rescale entirely."""
+                # Raw rocdl op: no stable wave-vote API in FlyDSL 0.5.5 (gpu has no ballot);
+                # the result feeds a scalar branch.
+                grow = rocdl.ballot(T.i64, as_ir_value(tile_max > m_in + fx.Float32(RESCALE_LOG2)))
+                o_out = [as_ir_value(o) for o in o_in]
+                m_out = as_ir_value(m_in)
+                l_out = as_ir_value(l_in)
+                if fx.Int64(grow) == fx.Int64(0):
+                    pass
+                else:
+                    m_new = m_in.maximumf(tile_max)
+                    m_ref = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
+                    alpha = fx.Float32(fx.exp2(m_in - m_ref, fastmath="afn"))
+                    alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
+                    o_out = [as_ir_value(Vec(o) * alpha_acc) for o in o_in]
+                    m_out = as_ir_value(m_new)
+                    l_out = as_ir_value(l_in * alpha)
+                return o_out, m_out, l_out
+
+            def tile_step(state, t, masked):
                 m_old = fx.Float32(state[0])
                 l_old = fx.Float32(state[1])
                 o_acc = [Vec(state[2 + i]) for i in range_constexpr(D_TILES)]
@@ -313,27 +352,34 @@ def build_batch_prefill(
                         k_a = lds_load(k_lds, (lm + b * M) * D + k_chunk * VEC, LANE_K)
                         s = mfma(k_a, q_frag[ks], s)
                     for v in range_constexpr(ACC):
-                        key = kv0 + acc_row(v) + b * M
-                        x.append(fx.Float32((key < row_lim).select(s[v] * c_scale, neg_inf)))
+                        if const_expr(masked):
+                            key = kv0 + acc_row(v) + b * M
+                            x.append(fx.Float32((key < row_lim).select(s[v], neg_inf)))
+                        else:
+                            x.append(fx.Float32(s[v]))
 
                 # Every wave is done reading K(t): stream K(t+1) under the softmax and PV.
                 rocdl.s_barrier()
                 rocdl.sched_barrier(0)
                 issue_kv(k_lds, k_base, k_s_page, k_s_tok, k_s_head, pages_next, kv_next)
 
-                row_max = x[0]
+                # The max is taken on raw scores; the scale (> 0) folds into the exp2 FMA.
+                tile_max = x[0]
                 for i in range_constexpr(len(x) - 1):
-                    row_max = row_max.maximumf(x[i + 1])
-                row_max = row_reduce(row_max, lambda a, b: a.maximumf(b))
-                m_new = m_old.maximumf(row_max)
-                m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
-                alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
+                    tile_max = tile_max.maximumf(x[i + 1])
+                tile_max = row_reduce(tile_max, lambda a, b: a.maximumf(b)) * c_scale
+                o_out, m_out, l_out = lazy_rescale(o_acc, m_old, l_old, tile_max)
+                o_acc = [Vec(o) for o in o_out]
+                m_new = fx.Float32(m_out)
+                l_new = fx.Float32(l_out)
+                neg_m = f_zero - fx.Float32((m_new == neg_inf).select(f_zero, m_new))
 
-                p = [fx.Float32(fx.exp2(xi - m_use, fastmath="afn")) for xi in x]
-                l_new = l_old * alpha
+                p = [
+                    fx.Float32(fx.exp2(fx.math.fma(xi, c_scale, neg_m), fastmath="afn"))
+                    for xi in x
+                ]
                 for pi in p:
                     l_new = l_new + pi
-                alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
 
                 # PV step c takes P values x[8c : 8c + 8]: operand slot e of this lane is the
                 # key of value 8c + e, i.e. the S^T accumulator order. V must read the same keys.
@@ -342,25 +388,13 @@ def build_batch_prefill(
                     for c in range_constexpr(PV_STEPS)
                 ]
 
-                def v_key_base(c, part):
-                    f = c * LANE_K + part * 4
-                    kb = (f // ACC) * M + (f % ACC) // 4 * 4 * GROUPS
-                    # swz is linear over XOR, and kb carries no bits of y below SWZ.
-                    assert (kb % SWZ) % min(SWZ, 4 * GROUPS) == 0
-                    return kb
-
-                def v_tr_off(dt, c, part):
-                    kb = v_key_base(c, part)
-                    chunk = fx.Int32((dt * M // VEC) ^ swz(kb % SWZ)) ^ v_lane
-                    return (kb + y) * D + chunk * VEC + v_half
-
                 # V(t) has landed for every wave; K(t+1) may still be in flight.
                 rocdl.wait_asyncmark(1)
                 rocdl.s_barrier()
                 rocdl.sched_barrier(0)
 
                 for dt in range_constexpr(D_TILES):
-                    acc = o_acc[dt] * alpha_acc
+                    acc = o_acc[dt]
                     for c in range_constexpr(PV_STEPS):
                         parts = [
                             lds_load_tr(v_lds, v_tr_off(dt, c, part))
@@ -371,8 +405,22 @@ def build_batch_prefill(
                         )
                         acc = mfma(v_a, p_b[c], acc)
                     o_acc[dt] = acc
+                return [m_new, l_new] + o_acc + pages_next
 
-                results = yield [m_new, l_new] + o_acc + pages_next
+            # Tiles every row of the workgroup sees whole (all keys below the first row's
+            # limit) skip the mask; the causal diagonal and the kv_len tail run second.
+            if const_expr(causal):
+                lim0 = imax(imin(kv_len, q0 + 1 + kv_len - q_len), fx.Int32(0))
+            else:
+                lim0 = kv_len
+            n_full = imin(lim0 // BLOCK_N, num_tiles)
+
+            init = [neg_inf, f_zero] + [zero_acc for _ in range_constexpr(D_TILES)] + pages0
+            for t, state in range(fx.Int32(0), n_full, fx.Int32(1), init=init):
+                mid = yield tile_step(state, t, masked=False)
+            init_masked = [mid[i] for i in range_constexpr(len(init))]
+            for t, state in range(n_full, num_tiles, fx.Int32(1), init=init_masked):
+                results = yield tile_step(state, t, masked=True)
 
             # Drain the last trip's redundant K reload before the workgroup exits.
             rocdl.wait_asyncmark(0)

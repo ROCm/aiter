@@ -16,9 +16,10 @@ from bench_batch_prefill import acc_suite, run_case  # noqa: E402
 def _case_id(cfg):
     lens = lambda x: str(x[0]) if len(set(x)) == 1 else f"{min(x)}-{max(x)}"  # noqa: E731
     mask = "causal" if cfg["causal"] else "full"
+    extra = "".join(f"-{k}{cfg[k]:g}" for k in ("q_mul", "k_ramp") if k in cfg)
     return (
         f"b{cfg['b']}-q{lens(cfg['qo'])}-k{lens(cfg['kv'])}-h{cfg['hq']}x{cfg['hk']}"
-        f"-d{cfg['d']}-p{cfg['page']}-{cfg['dtype']}-{mask}"
+        f"-d{cfg['d']}-p{cfg['page']}-{cfg['dtype']}-{mask}{extra}"
     )
 
 

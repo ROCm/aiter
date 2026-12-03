@@ -54,7 +54,7 @@ docker exec -w /shared_nfs/cguo/ckattn/aiter cguo-ckattn-gpu1 bash -c \
 docker exec -it -w /shared_nfs/cguo/ckattn/aiter cguo-ckattn-gpu1 bash
 
 python cguo/bench_batch_prefill.py                  # 精度套件 + 性能套件
-python cguo/bench_batch_prefill.py --suite acc      # 只跑精度（20 个用例）
+python cguo/bench_batch_prefill.py --suite acc      # 只跑精度（24 个用例）
 python cguo/bench_batch_prefill.py --suite perf     # 只跑性能（15 个形状）
 python cguo/bench_batch_prefill.py -b 8 -q 512 -k 4096 --hq 32 --hk 8 -d 128 --causal 1
 python cguo/bench_batch_prefill.py ... --no-ref     # 大形状跳过 fp32 参考
@@ -141,8 +141,13 @@ python cguo/debug_ck_page16.py                      # CK page16 问题复现
   - 3 次 `s_barrier`；
   - VGPR 250 个，没有溢出，LDS 64 KB（每个 CU 能放 2 个 workgroup）。
 - **转置形式的好处**：每个 lane 只对应一行 Q，softmax 状态（m、l）和 O 的累加都在同一个 lane 里。跨 lane 的通信只有行 max 的 `shuffle_xor`（M=16 时偏移 16、32 两次，M=32 时偏移 32 一次），以及最后 l 的求和。
-- **softmax**：在线 softmax，以 2 为底（`scale * log2e`），`exp2` 用 `afn` 快速近似。对 `m = -inf` 做了保护，整行被屏蔽时输出 0。
-- **causal**：右下角对齐，第 r 行可见的 key 为 `[0, r + 1 + kv_len - q_len)`。workgroup 级别据此裁掉多余的 KV tile，行级别用 select 屏蔽。
+- **softmax**：在线 softmax，以 2 为底，`exp2` 用 `afn` 快速近似。对 `m = -inf` 做了保护，整行被屏蔽时输出 0。
+  - **行最大值和 p 的计算**：行最大值对未缩放的分数求，再乘一次 `scale·log2e`。p 用一条 `exp2(fma(s, scale·log2e, -m))` 算出，省掉每个分数一次的乘法。
+  - **lazy rescale**：每个 lane 判断自己这一行这一轮的最大值是否超过当前的 m 加阈值 `RESCALE_LOG2`，用 `rocdl.ballot` 汇总成整个 wave 的结果。只要有一行需要，就更新 m 并缩放 O、l；否则整段跳过（标量分支）。
+  - **阈值取 0**：即任何一行出现新的最大值才缩放。这时数值和每轮都更新逐位一致，每行最大的那个 p 恰好是 bf16 里的 1.0，精度和 CK 对齐。取 8 会再快 1–3%，但最大误差会到 CK 的 1.6 倍（第 5 节）。
+- **causal 与 mask**：右下角对齐，第 r 行可见的 key 为 `[0, r + 1 + kv_len - q_len)`。workgroup 级别据此裁掉多余的 KV tile。
+  - **两段主循环**：前一段跑这个 workgroup 所有行都能完整看到的 tile（全部 key 都小于第一行的可见上界），不做 mask；后一段跑 causal 对角线和 kv_len 尾部，按行用 select 屏蔽。
+  - **共用循环体**：两段循环共用同一个循环体 `tile_step(masked=...)`，异步加载的状态直接从第一段传进第二段。
 - **已支持**：
   - bf16 / fp16；hd 64 / 128 / 256；GQA / MQA；
   - 3D linear KV（page 1）和 4D linear KV（任意 page size）；
@@ -150,13 +155,20 @@ python cguo/debug_ck_page16.py                      # CK page16 问题复现
   - 任意 stride 的 Q/K/V，最后一维连续即可，不会拷贝 KV cache。
 - **暂不支持，wrapper 直接报错**：soft cap、滑窗、sink、LSE、fp8 / descale、kv_blockscale、5D vectorized 布局、vLLM 2D `block_table`、dropout、alibi、hd_v ≠ hd_q。
 
-## 5. 当前结果（v5，2026-12-03，MI355X）
+## 5. 当前结果（v6，2026-12-03，MI355X）
 
 ### 精度
 
-FlyDSL 通过 20/20，CK 通过 19/20（CK 失败的那一条见第 6 节）。
+FlyDSL 通过 24/24。CK 的 page 16 + causal 用例时好时坏（第 6 节），其余全部通过。
 
-- **覆盖的用例**：causal 和 non-causal；q = k、q < k、q > k（后者 causal 时有整行被屏蔽）；长前缀 extend（q=128，k=4096）；varlen（b=7）；hd 64 / 256；page 16；fp16；decode 式的 q=1。
+- **覆盖的用例**：
+  - causal 和 non-causal；q = k、q < k、q > k（后者 causal 时有整行被屏蔽）；
+  - 长前缀 extend（q=128，k=4096）；varlen（b=7）；
+  - hd 64 / 256；page 16；fp16；decode 式的 q=1；
+  - v6 新加的两类压力输入，causal 和 non-causal 各一个：
+    - `q_mul=8`：Q 放大 8 倍，softmax 非常尖锐；
+    - `k_ramp=4`：K 沿序列逐渐放大到 5 倍，行最大值在后面的 tile 里持续上涨，用来检验 lazy rescale。
+- **v6 的误差**：每个用例的最大误差都和 CK 逐位相同。唯一的例外是 hd64 non-causal：0.00386 对 CK 的 0.00395，FlyDSL 略好。
 - **误差水平**：FlyDSL 相对 fp32 参考的最大误差和 CK 基本相同，比如 b=1、q=k=1024 causal 时两者都是 0.00787。FlyDSL 与 CK 的输出最多差 1–2 个 bf16 ulp（0.0039–0.0078）。
 
 ### 性能（bf16，warm cache，每个形状 3 组 × 30 次取最快）
@@ -164,6 +176,39 @@ FlyDSL 通过 20/20，CK 通过 19/20（CK 失败的那一条见第 6 节）。
 每个版本的原始数据都在 `cguo/perf_log.csv`，用 `tag` 列区分版本，旧版本通过 `--fly-module` 加载对应 commit 的 kernel 重新测量。v0–v4 是 v4 时用修正后的计时方法连续重测的。CK 整个调用比 CK kernel 多出约 28 µs，表里不再单列。最后两行是 v3 新加的 varlen 用例：
 - 类 SGLang 的混合 extend batch：32 个请求，新 token 和缓存前缀都随机；
 - 1 个 8192 的长序列加 16 个 128 的短请求。
+
+| b | qo | kv | Hq/Hk | D | causal | CK kernel µs | v5 µs | v6 µs | v6 相对 v5 | CK TFLOPS | v6 TFLOPS | v6 / CK |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 8192 | 8192 | 32/8 | 128 | ✓ | 700.3 | 666.4 | 605.8 | 1.10× | 785 | 908 | 0.86× |
+| 4 | 2048 | 2048 | 32/8 | 128 | ✓ | 203.8 | 215 | 199 | 1.08× | 675 | 691 | 0.98× |
+| 16 | 512 | 512 | 32/8 | 128 | ✓ | 101.6 | 87.36 | 81 | 1.08× | 339 | 425 | 0.80× |
+| 8 | 512 | 4096 | 32/8 | 128 | ✓ | 372.1 | 342 | 312.4 | 1.09× | 693 | 825 | 0.84× |
+| 2 | 4096 | 4096 | 32/8 | 128 | ✗ | 711.9 | 652.7 | 611.2 | 1.07× | 772 | 900 | 0.86× |
+| 1 | 8192 | 8192 | 64/8 | 128 | ✓ | 1386 | 1282 | 1194 | 1.07× | 793 | 921 | 0.86× |
+| 4 | 2048 | 2048 | 64/8 | 128 | ✓ | 439.2 | 406.2 | 372.8 | 1.09× | 626 | 738 | 0.85× |
+| 16 | 512 | 512 | 64/8 | 128 | ✓ | 184.1 | 167.4 | 158.4 | 1.06× | 374 | 435 | 0.86× |
+| 8 | 512 | 4096 | 64/8 | 128 | ✓ | 726.8 | 633.3 | 585.7 | 1.08× | 709 | 880 | 0.81× |
+| 2 | 4096 | 4096 | 64/8 | 128 | ✗ | 1440 | 1279 | 1184 | 1.08× | 764 | 929 | 0.82× |
+| 1 | 8192 | 8192 | 16/2 | 256 | ✓ | 902 | 748 | 707.1 | 1.06× | 610 | 778 | 0.78× |
+| 4 | 2048 | 2048 | 16/2 | 256 | ✓ | 257.4 | 237.1 | 223.3 | 1.06× | 534 | 616 | 0.87× |
+| 16 | 512 | 512 | 16/2 | 256 | ✓ | 132.6 | 93.8 | 94.38 | 0.99× | 260 | 365 | 0.71× |
+| 8 | 512 | 4096 | 16/2 | 256 | ✓ | 447.4 | 389.5 | 363.1 | 1.07× | 576 | 710 | 0.81× |
+| 2 | 4096 | 4096 | 16/2 | 256 | ✗ | 890.9 | 748.8 | 715.7 | 1.05× | 617 | 768 | 0.80× |
+| 32 | 79..1970 | 850..5815 | 32/8 | 128 | ✓ | 2996 | 2377 | 2210 | 1.08× | 608 | 824 | 0.74× |
+| 17 | 128..8192 | 128..8192 | 32/8 | 128 | ✓ | 705.9 | 679.6 | 617.2 | 1.10× | 782 | 894 | 0.87× |
+
+v6 在全部 17 个形状上都比 CK 快，FlyDSL/CK 在 0.71–0.98× 之间，v5 时唯一持平的 b4/2048、32/8 现在是 0.98×。相对 v5 提速 1.05–1.10×（hd256 b16/512 持平）。hd128 的峰值达到 908–929 TFLOPS。
+
+#### v6 的 lazy rescale 阈值实验
+
+| 阈值 `RESCALE_LOG2` | 相对 v5 | 最大误差（相对 CK） |
+|---|---|---|
+| 8（p 最大到 256） | 1.03–1.12× | 最多是 CK 的 1.6 倍，例如 `q_mul=8` causal 为 0.0239 对 0.0154 |
+| **0（默认）** | 1.00–1.10× | 和 CK 逐位相同 |
+
+误差变大的原因：每轮都更新最大值时，每行最大的那个 p 恰好是 2⁰ = 1.0，在 bf16 里可以精确表示；阈值为 8 时，主导项的 p 是 37.3 这类值，转成 bf16 会被舍入，而分母 l 是用未舍入的 fp32 p 累加的，分子分母对不上。softmax 越尖锐，这一项的影响越大。阈值 0 仍然能在「整个 wave 都没有出现新最大值」时跳过 O 的缩放，所以保住了大部分收益。
+
+#### v5 的结果（异步流水线，v6 之前）
 
 | b | qo | kv | Hq/Hk | D | causal | CK kernel µs | v4 µs | v5 µs | v5 相对 v4 | CK TFLOPS | v5 TFLOPS | v5 / CK |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -288,11 +333,12 @@ v2 时 causal 和 non-causal 差距很大（hd256 non-causal 1.01×，hd256 caus
    - **还可以试的**：真正的双缓冲（K、V 各两份，每轮只要 1 次 barrier）。hd128 用 128×128 时需要 128 KB LDS，每个 CU 只能放 1 个 workgroup，要实测是否划算。
 5. **页表读取**。部分完成（v5）：下一块的 page id 在本轮开头就读进寄存器，DMA 算地址时不再等。但同一行的 page id 仍被 `D/8` 个线程重复读。可以改成每个 tile 协作读一次放进 LDS 或 SGPR；page ≥ tile 时整个 tile 落在同一页，可以按连续块加载。
 6. **LDS swizzle**。v5 为了配合 DMA 已经改用 XOR swizzle（16 字节块按行做 4 位循环左移），替代了原来的 padding。还没有用 `rocprofv3` 的 `SQ_LDS_BANK_CONFLICT` 实测验证冲突情况。
-7. **softmax 开销**：
-   - lazy rescale：max 增量低于阈值时不缩放 O。`kernels/fmha_gfx950/op_softmax.py` 的 fp8 版本有现成做法。
-   - 用 `fma` 把 `scale` 融进 `exp2`。
-   - 跨 lane 的 max 用 DPP / permlane。
-   - 只在跨对角线的 tile 上做 mask，完全在对角线下方的 tile 跳过 mask 计算。
+7. **softmax 开销**。**已完成（v6）**：相对 v5 提速 1.05–1.10×，精度和 CK 逐位一致。
+   - **mask**：只在跨对角线的 tile 和 kv_len 尾部做。主循环拆成不带 mask 和带 mask 两段，共用同一个循环体。
+   - **fma**：`scale` 融进 `exp2` 的 fma，行最大值对未缩放的分数求。
+   - **lazy rescale**：按 wave 用 `ballot` 统一判断，没有任何一行需要时整段跳过 O、l 的缩放。默认阈值取 0，和每轮都更新逐位一致；阈值 8 会再快 1–3%，但误差会变大（第 5 节）。
+   - **待做**：想用阈值 8 又不损失精度，可以让 l 也用 bf16 舍入后的 p 来累加，使分子分母一致。代价是每轮多一次 bf16→fp32 的拆包，要实测是否划算。
+   - **跨 lane 的 max 不再需要改成 DPP**：M=32 时每轮只有 1 次 `shuffle_xor(32)`。
 8. **调度**。**已完成（v3，提前到第 3 步之前做）**：
    - causal 时先发 key 最多的 q tile，再配合 head 重排和 batch 最慢变化（见第 4 节）。causal 自注意力提速 1.30–1.72×，其余形状持平或略快。
    - varlen 的空 workgroup：加了提前退出，极端情况下的开销从 44 µs 降到 17 µs。persistent kernel 加 work list 暂不做：剩下的收益只有这 17 µs，而且它要包住整个计算循环，等第 3 / 4 步把 tile 和流水线定型后再做更合适。
@@ -337,5 +383,6 @@ v2 时 causal 和 non-causal 差距很大（hd256 non-causal 1.01×，hd256 caus
 | v3 | 调度：q tile 反转 + head 重排 + batch 最慢变化 + 空 tile 提前退出 | 1.33× | 1.11× | 1.34× | 精度 20/20；varlen b32 1.24×；hd256 causal 仍是 1.62–1.76× |
 | v4 | hd128 用 128 行 tile（32x32x16 MFMA），hd256 保持 64 行；kernel 对 M 通用 | 1.03× | 0.92× | 1.01× | 精度 20/20（4 种 tile 配置都验过）；全部形状 0.85–1.20×；varlen b32 0.88× |
 | v5 | K/V 异步 DMA 直写 LDS（XOR swizzle），按 CK `qr_ks_vs_async` 的方式和计算重叠；hd128 默认改为和 CK 相同的 128×128，小 grid 回退规则也和 CK 相同 | 0.95× | 0.86× | 0.92× | 精度 20/20（4 种 tile 配置都验过）；全部形状 0.71–1.02×；varlen b32 0.80× |
+| v6 | softmax：主循环拆成带 / 不带 mask 两段；scale 融进 exp2 的 fma；lazy rescale（按 wave 用 ballot，阈值 0） | 0.86× | 0.80× | 0.84× | 精度 24/24（新增尖锐 / 最大值递增的压力用例），误差和 CK 逐位相同；全部形状 0.71–0.98× |
 
 v0–v4 的数据都是 v4 时用修正后的计时方法（按实际记录到的调用次数求平均）重新测的，所以和更早记录的数字略有不同；修正前 CK 在长形状上被低估约 3%。v5 用的是同一种方法。

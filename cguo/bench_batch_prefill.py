@@ -31,7 +31,9 @@ TOL = {torch.bfloat16: (2e-2, 1e-2), torch.float16: (1e-3, 1e-3)}
 
 
 def make_case(batch, qo_lens, kv_lens, hq, hk, d, page_size, dtype, seed=0,
-              extra_pages=7, shuffle=True):
+              extra_pages=7, shuffle=True, q_mul=1.0, k_ramp=0.0):
+    """``q_mul`` sharpens the softmax; ``k_ramp`` scales K by 1 + k_ramp * pos / kv_len
+    along each sequence, so the row max keeps growing across tiles."""
     torch.manual_seed(seed)
     dev = "cuda"
     qo_lens = torch.tensor(qo_lens, dtype=torch.int32)
@@ -47,12 +49,20 @@ def make_case(batch, qo_lens, kv_lens, hq, hk, d, page_size, dtype, seed=0,
     last_page = ((kv_lens - 1) % page_size + 1).to(torch.int32)
 
     total_q = int(cu_q[-1])
-    q = torch.randn(total_q, hq, d, device=dev, dtype=dtype)
+    q = (torch.randn(total_q, hq, d, device=dev) * q_mul).to(dtype)
     if page_size == 1:
         kv_shape = (num_pages, hk, d)
     else:
         kv_shape = (num_pages, page_size, hk, d)
-    k = torch.randn(kv_shape, device=dev, dtype=dtype)
+    k = torch.randn(kv_shape, device=dev)
+    if k_ramp:
+        k_tok = k.view(num_pages * page_size, hk, d)
+        for b in range(batch):
+            pages = kv_indices[kv_indptr[b] : kv_indptr[b + 1]].long()
+            slots = (pages[:, None] * page_size + torch.arange(page_size)).flatten()[: kv_lens[b]]
+            ramp = 1.0 + k_ramp * torch.arange(len(slots)) / max(len(slots), 1)
+            k_tok[slots.to(dev)] *= ramp.to(dev)[:, None, None]
+    k = k.to(dtype)
     v = torch.randn(kv_shape, device=dev, dtype=dtype)
     return dict(
         q=q,
@@ -201,6 +211,7 @@ def run_case(cfg, check_ref=True, perf=True, iters=30):
     c = make_case(
         cfg["b"], cfg["qo"], cfg["kv"], cfg["hq"], cfg["hk"], cfg["d"],
         cfg["page"], dtype, seed=cfg.get("seed", 0),
+        q_mul=cfg.get("q_mul", 1.0), k_ramp=cfg.get("k_ramp", 0.0),
     )
     causal = cfg["causal"]
     scale = cfg["d"] ** -0.5
@@ -244,10 +255,11 @@ def _lens_str(lens):
     return str(lens[0]) if len(set(lens)) == 1 else f"{min(lens)}..{max(lens)}"
 
 
-def _cfg(b, qo, kv, hq, hk, d, causal, page=1, dtype="bf16", seed=0):
+def _cfg(b, qo, kv, hq, hk, d, causal, page=1, dtype="bf16", seed=0, **extra):
     qo = [qo] * b if isinstance(qo, int) else list(qo)
     kv = [kv] * b if isinstance(kv, int) else list(kv)
-    return dict(b=b, qo=qo, kv=kv, hq=hq, hk=hk, d=d, causal=causal, page=page, dtype=dtype, seed=seed)
+    return dict(b=b, qo=qo, kv=kv, hq=hq, hk=hk, d=d, causal=causal, page=page, dtype=dtype,
+                seed=seed, **extra)
 
 
 def acc_suite():
@@ -271,6 +283,8 @@ def acc_suite():
             _cfg(3, *rand_lens(3, 512, 1024), 8, 2, 128, causal, page=16),
             _cfg(3, *rand_lens(3, 512, 1024), 8, 2, 128, causal, dtype="fp16"),
             _cfg(16, 1, 777, 32, 8, 128, causal),  # decode-like rows
+            _cfg(2, 1024, 2048, 16, 2, 128, causal, q_mul=8.0),  # peaky softmax
+            _cfg(2, 1024, 2048, 16, 2, 128, causal, k_ramp=4.0),  # row max grows across tiles
         ]
     return cases
 
@@ -295,7 +309,7 @@ def perf_suite():
     return cases
 
 
-ACC_COLS = ["b", "qo", "kv", "hq", "hk", "d", "page", "dtype", "causal",
+ACC_COLS = ["b", "qo", "kv", "hq", "hk", "d", "page", "dtype", "causal", "q_mul", "k_ramp",
             "ck_max", "ck_bad", "fly_max", "fly_bad", "fly_vs_ck_max", "ck_ok", "fly_ok"]
 PERF_COLS = ["b", "qo", "kv", "hq", "hk", "d", "causal", "ck_us", "ck_call_us", "fly_us",
              "ck_tflops", "fly_tflops", "fly_over_ck", "fly_vs_ck_max"]
