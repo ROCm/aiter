@@ -143,13 +143,18 @@ def batched_gemm_a8w8_CK(
     m = XQ.shape[1]
     n = WQ.shape[1]
     k = XQ.shape[2]
+    Y = torch.empty(b, m, n, dtype=dtype, device=XQ.device)
+    if b == 0 or m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the kernel launch below.
+        return Y
     ck_config = get_CKBatchedGEMM_config(b, m, n, k)
     if splitK is None:
         if ck_config is not None:
             splitK = ck_config["splitK"]
         else:
             splitK = 0
-    Y = torch.empty(b, m, n, dtype=dtype, device=XQ.device)
     return batched_gemm_a8w8(XQ, WQ, x_scale, w_scale, Y, bias, splitK)
 
 
@@ -251,6 +256,12 @@ def _batched_gemm_a8w8_mxscale_impl(
     # Python int() conversions on every short BMM launch.
     m, g, k = x.shape
     n = wo_a.shape[1]
+    Y = torch.empty((m, g, n), dtype=dtype, device=x.device)
+    if m == 0 or g == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the kernel launch below.
+        return Y
     raw_launch, opus_bmm = _get_mxscale_bmm_launchers()
     w_scale_block = _w_scale_block_of(tuple(w_scale.shape), n, k)
     from .opus._arch import _device_arch_and_cu
@@ -258,7 +269,6 @@ def _batched_gemm_a8w8_mxscale_impl(
     gfx, cu = _device_arch_and_cu(x.device)
     kid, split_k = _get_mxscale_bmm_launch_plan(g, m, n, k, w_scale_block, gfx, cu)
 
-    Y = torch.empty((m, g, n), dtype=dtype, device=x.device)
     if split_k <= 1:
         # The shape resolver already returns a final local kid.
         # Enter the checked C++ launcher directly for the common no-workspace
@@ -363,6 +373,11 @@ def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     """
     m, g, k = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
     n = int(wo_a.shape[1])
+    if m == 0 or g == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the libtype dispatch below.
+        return torch.empty((m, g, n), dtype=dtype, device=x.device)
     w_scale_block = _w_scale_block_of(tuple(w_scale.shape), n, k)
     from .opus._arch import _device_arch_and_cu
 
