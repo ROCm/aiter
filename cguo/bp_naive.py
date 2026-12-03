@@ -9,11 +9,13 @@ default: bf16/fp16, linear KV cache (3D ``[slots, Hk, D]`` page 1, or 4D
 Algorithm (deliberately simple, a baseline to optimize from):
   * one workgroup = 4 waves = block_m query rows of one (batch, head); a wave owns
     M = block_m / 4 rows and runs MxM MFMAs (16x16x32 for M=16, 32x32x16 for M=32);
-  * per block_n-key tile: gather K/V rows through the page table into LDS, barrier;
+  * per block_n-key tile, K and V rows are gathered through the page table straight
+    into LDS by async DMA (one buffer each): V(t) streams in under QK(t) and the
+    softmax, K(t+1) under the softmax and PV(t);
   * S^T = K Q^T and O^T = V^T P^T, so each lane holds the scores / output of
     exactly one query row (lane % M) and the softmax state never moves between
     lanes except for the row max / sum over the 64 / M lanes sharing a row;
-  * online softmax in base 2, no software pipelining, no async copies.
+  * online softmax in base 2.
 """
 
 import functools
@@ -22,7 +24,7 @@ import math
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
+from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.tensor_shim import (
@@ -35,8 +37,7 @@ LOG2E = math.log2(math.e)
 WAVE = 64
 NUM_WAVES = 4
 THREADS = NUM_WAVES * WAVE
-LDS_PAD = 8
-VEC = 8  # elements per 16-byte global load
+VEC = 8  # elements per 16-byte global load / LDS DMA chunk
 LANE_K = 8  # A/B operand elements per lane of gfx950 16x16x32 and 32x32x16 bf16/f16 MFMA
 
 _ELEM = {torch.bfloat16: fx.BFloat16, torch.float16: fx.Float16}
@@ -64,21 +65,31 @@ def build_batch_prefill(
     KD = 512 // M  # MFMA K
     GROUPS = WAVE // M  # lanes sharing one query row
     ACC = M * M // WAVE  # accumulator values per lane
-    LDS_STRIDE = D + LDS_PAD
+    CHUNKS = D // VEC  # 16-byte chunks per K/V row
+    SWZ = min(CHUNKS, 16)
+    SWZ_BITS = SWZ.bit_length() - 1
     K_STEPS = D // KD
     D_TILES = D // M
     N_BLK = BLOCK_N // M
     PV_STEPS = BLOCK_N // KD
-    VECS_PER_ROW = D // VEC
-    LOADS_PER_THREAD = BLOCK_N * VECS_PER_ROW // THREADS
-    assert BLOCK_N % KD == 0 and BLOCK_N * VECS_PER_ROW % THREADS == 0
+    LOADS_PER_THREAD = BLOCK_N * CHUNKS // THREADS
+    assert BLOCK_N % KD == 0 and BLOCK_N * CHUNKS % THREADS == 0
     SCALE_LOG2E = softmax_scale * LOG2E
     RED_SHIFTS = [s for s in (16, 32) if s >= M]
 
+    def swz(x):
+        """XOR key of LDS row x (x < SWZ): x rotated left by one bit."""
+        if isinstance(x, int):
+            return ((x << 1) | (x >> (SWZ_BITS - 1))) & (SWZ - 1)
+        return ((x << fx.Int32(1)) | (x >> fx.Int32(SWZ_BITS - 1))) & fx.Int32(SWZ - 1)
+
+    # LDS DMA lands lane i of a wave at base + 16 * i, so K / V rows are unpadded:
+    # 16-byte chunk s of row r holds global chunk s ^ swz(r % SWZ). The rotation keeps
+    # the 16 rows of a K read and the 4 rows x 2 chunks of a V^T read on distinct banks.
     @fx.struct
     class SharedStorage:
-        k: fx.Array[elem, BLOCK_N * LDS_STRIDE, 16]
-        v: fx.Array[elem, BLOCK_N * LDS_STRIDE, 16]
+        k: fx.Array[elem, BLOCK_N * D, 16]
+        v: fx.Array[elem, BLOCK_N * D, 16]
 
     @flyc.kernel(known_block_size=[THREADS, 1, 1])
     def batch_prefill_kernel(
@@ -143,8 +154,7 @@ def build_batch_prefill(
         k_lds = lds.k.ptr
         v_lds = lds.v.ptr
 
-        def lds_store(base, off, vec):
-            fx.make_view(base + fx.Int32(off), fx.make_layout(vec.numel, 1)).store(vec)
+        dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.GlobalLoadAsyncLDS128b(), elem)
 
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
@@ -179,6 +189,7 @@ def build_batch_prefill(
         batch = fx.Int32(gpu.block_idx.z)
         kv_head = head // GROUP
         wave = tid // WAVE
+        wave_u = fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, wave))
         lane = tid % WAVE
         lm = lane % M  # query row in the wave, MFMA row of A / column of B
         h = lane // M  # operand k slice [8h, 8h + 8)
@@ -223,44 +234,43 @@ def build_batch_prefill(
 
             kv_head64 = fx.Int64(kv_head)
 
-            def load_kv_tile(kv0):
-                for i in range_constexpr(LOADS_PER_THREAD):
-                    c = tid + i * THREADS
-                    r = c // VECS_PER_ROW
-                    col = (c % VECS_PER_ROW) * VEC
-                    key = kv0 + r
-                    key_ok = key < kv_len
-                    key_s = fx.Int32(key_ok.select(key, fx.Int32(0)))
-                    if const_expr(PAGE == 1):
-                        page = load_i32(indices_base, page_beg + key_s)
-                        tok = fx.Int32(0)
-                    else:
-                        page = load_i32(indices_base, page_beg + key_s // PAGE)
-                        tok = key_s % PAGE
-                    page64 = fx.Int64(page)
-                    tok64 = fx.Int64(tok)
-                    k_off = (
-                        page64 * fx.Int64(k_s_page)
-                        + tok64 * fx.Int64(k_s_tok)
-                        + kv_head64 * fx.Int64(k_s_head)
-                        + fx.Int64(col)
-                    )
-                    v_off = (
-                        page64 * fx.Int64(v_s_page)
-                        + tok64 * fx.Int64(v_s_tok)
-                        + kv_head64 * fx.Int64(v_s_head)
-                        + fx.Int64(col)
-                    )
-                    zero = Vec.filled(VEC, 0.0, elem)
-                    k_vec = key_ok.select(gload(k_base, k_off, VEC), zero)
-                    v_vec = key_ok.select(gload(v_base, v_off, VEC), zero)
-                    lds_store(k_lds, r * LDS_STRIDE + col, k_vec)
-                    lds_store(v_lds, r * LDS_STRIDE + col, v_vec)
+            def load_key(kv0, i):
+                """Row of this thread's i-th DMA chunk, clamped to the last key: rows past
+                kv_len then hold finite data, which the mask and P = 0 discard."""
+                r = (tid + i * THREADS) // CHUNKS
+                return r, imax(imin(kv0 + r, kv_len - 1), fx.Int32(0))
 
+            def load_pages(kv0):
+                pages = []
+                for i in range_constexpr(LOADS_PER_THREAD):
+                    _, key = load_key(kv0, i)
+                    idx = page_beg + key // PAGE
+                    pages.append(load_i32(indices_base, (num_pages > 0).select(idx, fx.Int32(0))))
+                return pages
+
+            def issue_kv(lds_buf, base, s_page, s_tok, s_head, pages, kv0):
+                for i in range_constexpr(LOADS_PER_THREAD):
+                    r, key = load_key(kv0, i)
+                    col = (((tid + i * THREADS) % CHUNKS) ^ swz(r % SWZ)) * VEC
+                    off = fx.Int64(pages[i]) * fx.Int64(s_page) + kv_head64 * fx.Int64(s_head)
+                    if const_expr(PAGE > 1):
+                        off = off + fx.Int64(key % PAGE) * fx.Int64(s_tok)
+                    src = fx.make_view(gptr(base, off + fx.Int64(col), elem, 16), fx.make_layout(VEC, 1))
+                    dst = fx.make_view(
+                        lds_buf + fx.Int32((wave_u * WAVE + i * THREADS) * VEC), fx.make_layout(VEC, 1)
+                    )
+                    fx.copy_atom_call(dma_atom, src, dst)
+                rocdl.asyncmark()
+
+            # K read: row lm + b*M, chunk ks*KD/8 + h (disjoint bits), XOR swz(row).
+            k_lane = h ^ swz(lm % SWZ)
             # ds_read_b64_tr_b16 within a 16-lane group: lane l16 addresses row R + l16 // 4,
             # cols C + 4 * (l16 % 4) + [0..3], and receives col C + l16 of rows R + [0..3].
-            # Here R = 4h (+ the key base) and C = the group's 16 of this wave's M V^T rows.
-            tr_off = (h * 4 + l16 // 4) * LDS_STRIDE + (lm // 16) * 16 + (l16 % 4) * 4
+            # Here R = key base + 4h and C = the group's 16 of this wave's M V^T rows, so the
+            # lane reads row key_base + y, chunk (dt*M/8 + v_chunk) ^ swz(row), half v_half.
+            y = h * 4 + l16 // 4
+            v_lane = ((lm // 16) * 2 + (l16 % 4) // 2) ^ swz(y % SWZ)
+            v_half = (l16 % 4) % 2 * 4
 
             neg_inf = fx.Float32(float("-inf"))
             f_zero = fx.Float32(0.0)
@@ -273,29 +283,43 @@ def build_batch_prefill(
                     x = op(x, x.shuffle_xor(fx.Int32(sh), width))
                 return x
 
-            init = [neg_inf, f_zero] + [zero_acc for _ in range_constexpr(D_TILES)]
+            pages0 = load_pages(fx.Int32(0))
+            issue_kv(k_lds, k_base, k_s_page, k_s_tok, k_s_head, pages0, fx.Int32(0))
+            last_kv0 = (num_tiles - 1) * BLOCK_N
+
+            init = [neg_inf, f_zero] + [zero_acc for _ in range_constexpr(D_TILES)] + pages0
             for t, state in range(fx.Int32(0), num_tiles, fx.Int32(1), init=init):
                 m_old = fx.Float32(state[0])
                 l_old = fx.Float32(state[1])
                 o_acc = [Vec(state[2 + i]) for i in range_constexpr(D_TILES)]
+                pages = [fx.Int32(state[2 + D_TILES + i]) for i in range_constexpr(LOADS_PER_THREAD)]
                 kv0 = fx.Int32(t) * BLOCK_N
+                # The last trip reloads its own tile rather than branching around the prefetch.
+                kv_next = imin(kv0 + BLOCK_N, last_kv0)
 
-                gpu.barrier()
-                load_kv_tile(kv0)
-                gpu.barrier()
+                # K(t) has landed for every wave, and every wave is done with V(t-1).
+                rocdl.wait_asyncmark(0)
+                rocdl.s_barrier()
+                rocdl.sched_barrier(0)
+                pages_next = load_pages(kv_next)
+                issue_kv(v_lds, v_base, v_s_page, v_s_tok, v_s_head, pages, kv0)
 
                 # S^T block b: value v of this lane is key kv0 + b*M + acc_row(v) of row q_row.
                 x = []
                 for b in range_constexpr(N_BLK):
                     s = zero_acc
                     for ks in range_constexpr(K_STEPS):
-                        k_a = lds_load(
-                            k_lds, (lm + b * M) * LDS_STRIDE + h * LANE_K + ks * KD, LANE_K
-                        )
+                        k_chunk = fx.Int32(ks * (KD // VEC)) ^ k_lane
+                        k_a = lds_load(k_lds, (lm + b * M) * D + k_chunk * VEC, LANE_K)
                         s = mfma(k_a, q_frag[ks], s)
                     for v in range_constexpr(ACC):
                         key = kv0 + acc_row(v) + b * M
                         x.append(fx.Float32((key < row_lim).select(s[v] * c_scale, neg_inf)))
+
+                # Every wave is done reading K(t): stream K(t+1) under the softmax and PV.
+                rocdl.s_barrier()
+                rocdl.sched_barrier(0)
+                issue_kv(k_lds, k_base, k_s_page, k_s_tok, k_s_head, pages_next, kv_next)
 
                 row_max = x[0]
                 for i in range_constexpr(len(x) - 1):
@@ -320,15 +344,26 @@ def build_batch_prefill(
 
                 def v_key_base(c, part):
                     f = c * LANE_K + part * 4
-                    return (f // ACC) * M + (f % ACC) // 4 * 4 * GROUPS
+                    kb = (f // ACC) * M + (f % ACC) // 4 * 4 * GROUPS
+                    # swz is linear over XOR, and kb carries no bits of y below SWZ.
+                    assert (kb % SWZ) % min(SWZ, 4 * GROUPS) == 0
+                    return kb
+
+                def v_tr_off(dt, c, part):
+                    kb = v_key_base(c, part)
+                    chunk = fx.Int32((dt * M // VEC) ^ swz(kb % SWZ)) ^ v_lane
+                    return (kb + y) * D + chunk * VEC + v_half
+
+                # V(t) has landed for every wave; K(t+1) may still be in flight.
+                rocdl.wait_asyncmark(1)
+                rocdl.s_barrier()
+                rocdl.sched_barrier(0)
 
                 for dt in range_constexpr(D_TILES):
                     acc = o_acc[dt] * alpha_acc
                     for c in range_constexpr(PV_STEPS):
                         parts = [
-                            lds_load_tr(
-                                v_lds, tr_off + v_key_base(c, part) * LDS_STRIDE + dt * M
-                            )
+                            lds_load_tr(v_lds, v_tr_off(dt, c, part))
                             for part in range_constexpr(2)
                         ]
                         v_a = Vec.from_elements(
@@ -337,8 +372,10 @@ def build_batch_prefill(
                         acc = mfma(v_a, p_b[c], acc)
                     o_acc[dt] = acc
 
-                results = yield [m_new, l_new] + o_acc
+                results = yield [m_new, l_new] + o_acc + pages_next
 
+            # Drain the last trip's redundant K reload before the workgroup exits.
+            rocdl.wait_asyncmark(0)
             l_sum = row_reduce(fx.Float32(results[1]), lambda a, b: a + b)
             inv = fx.Float32((l_sum > f_zero).select(fx.Float32(1.0) / l_sum, f_zero))
             inv4 = Vec.from_elements([inv], fx.Float32).broadcast_to(4)
@@ -409,6 +446,11 @@ def build_batch_prefill(
     return launch
 
 
+@functools.lru_cache(maxsize=16)
+def _num_cus(device_index):
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
 def flydsl_batch_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -423,12 +465,13 @@ def flydsl_batch_prefill(
     kv_last_page_lens: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     block_m: int | None = None,
-    block_n: int = 64,
+    block_n: int | None = None,
 ) -> torch.Tensor:
     """FlyDSL counterpart of ``mha_batch_prefill_func`` (no soft cap / window / sink / LSE / fp8).
 
-    ``block_m`` (query rows per workgroup, 64 or 128) defaults to 128 for head_dim <= 128
-    and 64 above; ``block_n`` is the keys per tile.
+    ``block_m`` (query rows per workgroup, 64 or 128) and ``block_n`` (keys per tile)
+    default to 128 x 128 for head_dim <= 128 and to 64 x 64 for head_dim 256 or for
+    grids too small to fill the GPU at 128 rows.
     """
     if q.dtype not in _ELEM or k.dtype != q.dtype or v.dtype != q.dtype:
         raise NotImplementedError(f"dtype {q.dtype}/{k.dtype}/{v.dtype} not supported")
@@ -479,9 +522,14 @@ def flydsl_batch_prefill(
         return out
     last = kv_last_page_lens if kv_last_page_lens is not None else kv_indptr
     if block_m is None:
-        # At head_dim 256 a 128-row workgroup needs 256 VGPRs and 67.5 KiB LDS; the
-        # finer 64-row grid balances causal shapes better there.
-        block_m = 128 if head_dim <= 128 else 64
+        # Same switch as CK's batch prefill dispatch: fewer 128-row blocks than 80% of
+        # the CUs fall back to 64-row tiles. At head_dim 256 a 128-row workgroup needs
+        # 290 registers, and 64 rows is faster on every measured shape.
+        blocks_128 = batch * num_heads * ((max_seqlen_q + 127) // 128)
+        small = blocks_128 < 0.8 * _num_cus(q.device.index)
+        block_m = 128 if head_dim <= 128 and not small else 64
+    if block_n is None:
+        block_n = block_m
 
     exe = build_batch_prefill(
         num_heads,
