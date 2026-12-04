@@ -409,7 +409,7 @@ def maybe_score_split4(
             return None  # the same on every rank: they capture the same graphs
         try:
             buf = Split4Buffers(tp, device, S, width)
-            _warm_up(buf)
+            _warm_up(buf, tp)
             logger.info(
                 "minimax_m3 index split4: four-GPU decode scorer, %d rows a request, "
                 "%d blocks, from %d requests; %.1f MiB of IPC buffers on this GPU",
@@ -418,7 +418,7 @@ def maybe_score_split4(
                 SPLIT4_MIN_REQS,
                 buf.nbytes / 2**20,
             )
-        except RuntimeError as error:  # agreed by every rank
+        except RuntimeError as error:  # agreed by every rank (setup and warm-up)
             logger.warning("minimax_m3 index split4 off: %s", error)
             buf = None
         _BUFFERS[key] = buf
@@ -503,17 +503,42 @@ def _launch(buf, iq, pages, page_stride, block_table, seq_lens, sm_scale, dst):
         )
 
 
-def _warm_up(buf) -> None:
+def _warm_up(buf, tp) -> None:
     """Compile and run both push variants (<= GRID_SMALL_REQS requests and more)
     and the restore once, eagerly, at buffer setup (every rank, the same calls):
-    a later capture of either variant then finds a compiled launcher."""
+    a later capture of either variant then finds a compiled launcher. Its inputs
+    are allocated and its launches made under failure agreements on the TP group,
+    so a rank-local failure (device memory, a launch error) turns the route off on
+    every rank instead of on one; raises RuntimeError then."""
     device, S = buf.device, buf.query_len
-    pages = torch.zeros((1, K.PAGE_BYTES), dtype=torch.uint8, device=device)
-    for batch in (1, K.GRID_SMALL_REQS + 1):
-        rows = batch * S
-        iq = torch.zeros((rows, K.D), dtype=torch.float8_e4m3fn, device=device)
-        table = torch.zeros((batch, 1), dtype=torch.int32, device=device)
-        seq = torch.full((batch,), S, dtype=torch.int32, device=device)
-        dst = torch.empty((rows, 1), dtype=torch.float32, device=device)
-        _launch(buf, iq, pages, K.PAGE_BYTES, table, seq, 1.0, dst)
-    torch.cuda.synchronize(device)
+    failure, calls = None, []
+    try:
+        pages = torch.zeros((1, K.PAGE_BYTES), dtype=torch.uint8, device=device)
+        for batch in (1, K.GRID_SMALL_REQS + 1):
+            rows = batch * S
+            calls.append(
+                (
+                    torch.zeros((rows, K.D), dtype=torch.float8_e4m3fn, device=device),
+                    torch.zeros((batch, 1), dtype=torch.int32, device=device),
+                    torch.full((batch,), S, dtype=torch.int32, device=device),
+                    torch.empty((rows, 1), dtype=torch.float32, device=device),
+                )
+            )
+        # build both launchers and the restore before any launch (FlyDSL compiles
+        # at the first launch itself: a rank whose compile fails there leaves its
+        # peers in the kernel's bounded wait, which traps)
+        for batch in (1, K.GRID_SMALL_REQS + 1):
+            _push_kernel(device.index, S, batch <= K.GRID_SMALL_REQS)
+        _restore_kernel()
+    except Exception as error:  # noqa: BLE001 - agreed below
+        failure = error
+    if not _agree(failure is None, tp.cpu_group):
+        raise RuntimeError(f"split4 warm-up: setup failed ({failure})")
+    try:
+        for iq, table, seq, dst in calls:
+            _launch(buf, iq, pages, K.PAGE_BYTES, table, seq, 1.0, dst)
+        torch.cuda.synchronize(device)
+    except Exception as error:  # noqa: BLE001 - agreed below
+        failure = error
+    if not _agree(failure is None, tp.cpu_group):
+        raise RuntimeError(f"split4 warm-up: launch failed ({failure})")
