@@ -158,7 +158,6 @@ def _p_swizzle_chunk(row, chunk):
     return (r_hi << 5) | (b4 << 4) | (b3 << 3) | (b2 << 2) | (b1 << 1) | b0
 
 
-
 def _swap16_pair(v_f32):
     v_i32 = as_mlir_value(fx.Float32(v_f32).bitcast(fx.Int32))
     pair_ty = ir.Type.parse("!llvm.struct<(i32, i32)>")
@@ -246,13 +245,14 @@ def _exp_pack_stepper(ctx, scores, rm, rf, running_sums, out):
         p3 = _anchor(fx.Float32(rocdl.exp2(T.f32, a3.ir_value())))
         yield
         w = rocdl.cvt_pk_fp8_f32(
-            T.i32, as_mlir_value(p0), as_mlir_value(p1),
-            as_mlir_value(fx.Int32(0)), 0,
+            T.i32,
+            as_mlir_value(p0),
+            as_mlir_value(p1),
+            as_mlir_value(fx.Int32(0)),
+            0,
         )
         w = fx.Int32(
-            rocdl.cvt_pk_fp8_f32(
-                T.i32, as_mlir_value(p2), as_mlir_value(p3), w, 1
-            )
+            rocdl.cvt_pk_fp8_f32(T.i32, as_mlir_value(p2), as_mlir_value(p3), w, 1)
         )
         p_words.append(w)
         with fx.fastmath(ctx.fm_fast):
@@ -463,9 +463,7 @@ def _launch_b2_impl(
         work_info_rsrc = ptr_rsrc(work_info_set)
 
         k_cg_off = (qgrp >> 1) * BLOCK_BYTES + r16 * 64
-        k_c_in = [
-            (((qgrp & 1) * 2 + e) ^ (r16 >> 2)) * 16 for e in range_constexpr(2)
-        ]
+        k_c_in = [(((qgrp & 1) * 2 + e) ^ (r16 >> 2)) * 16 for e in range_constexpr(2)]
 
         tr_block = lane >> 4
         tr_slot = lane & 15
@@ -553,8 +551,7 @@ def _launch_b2_impl(
                 [voff, kv_rsrc]
                 + kv_soffsets
                 + [base + j * BLOCK_BYTES for j in range_constexpr(COLS_PER_WAVE)],
-                ",".join(["v", "s"] + ["s"] * (2 * COLS_PER_WAVE))
-                + ",~{m0},~{memory}",
+                ",".join(["v", "s"] + ["s"] * (2 * COLS_PER_WAVE)) + ",~{m0},~{memory}",
             )
 
         def store_q_lds(ks, mt, packed):
@@ -659,7 +656,9 @@ def _launch_b2_impl(
                         words.extend([chunk[i] for i in range(4)])
                     p_ks = _bf16_pair_amax_bits(words)
                     if const_expr(ks == 0):
-                        amax_pair = Vec.from_elements([p_ks], fx.Int32).bitcast(fx.Int16)
+                        amax_pair = Vec.from_elements([p_ks], fx.Int32).bitcast(
+                            fx.Int16
+                        )
                     else:
                         cur_v = Vec.from_elements([p_ks], fx.Int32).bitcast(fx.Int16)
                         amax_pair = Vec(
@@ -743,7 +742,6 @@ def _launch_b2_impl(
                 scales = [score_scale_log2e for _ in range_constexpr(m_tiles_16)]
             return ops, scales
 
-
         def mfma16(a, b, c):
             return Vec(
                 rocdl.mfma_scale_f32_16x16x128_f8f6f4(
@@ -779,9 +777,6 @@ def _launch_b2_impl(
                     ],
                 )
             )
-
-        is_lo_qgrp = qgrp < fx.Int32(2)
-        zero8_i32 = fx.full(8, 0, fx.Int32)
 
         def wait_lds_v8(operand, reads_after):
             return Vec(
@@ -829,7 +824,9 @@ def _launch_b2_impl(
                         if const_expr(interleave is not None):
                             next(interleave, None)
                             rocdl.sched_barrier(0)
-                        if const_expr(write_m_addr is not None and ks == QK_K_STEPS_128 - 1):
+                        if const_expr(
+                            write_m_addr is not None and ks == QK_K_STEPS_128 - 1
+                        ):
                             s_mt = scores[mt]
                             m01 = fx.Float32(s_mt[0]).maximumf(fx.Float32(s_mt[1]))
                             m23 = fx.Float32(s_mt[2]).maximumf(fx.Float32(s_mt[3]))
@@ -853,7 +850,9 @@ def _launch_b2_impl(
                         if const_expr(interleave is not None):
                             next(interleave, None)
                             rocdl.sched_barrier(0)
-                        if const_expr(write_m_addr is not None and ks == QK_K_STEPS_128 - 1):
+                        if const_expr(
+                            write_m_addr is not None and ks == QK_K_STEPS_128 - 1
+                        ):
                             s_mt = scores[mt]
                             m01 = fx.Float32(s_mt[0]).maximumf(fx.Float32(s_mt[1]))
                             m23 = fx.Float32(s_mt[2]).maximumf(fx.Float32(s_mt[3]))
@@ -1022,7 +1021,9 @@ def _launch_b2_impl(
         ):
             neg_inf = fx.Float32(float("-inf"))
             m = m_tiles_16
-            sctx = types.SimpleNamespace(fm_fast=fm_fast, m_tiles_16=m, score_scales=score_scales)
+            sctx = types.SimpleNamespace(
+                fm_fast=fm_fast, m_tiles_16=m, score_scales=score_scales
+            )
 
             def read_m4s(m_addr):
                 return [
@@ -1034,8 +1035,14 @@ def _launch_b2_impl(
                 out = []
                 for mt in range_constexpr(m):
                     has_sc = rm[mt] != neg_inf
-                    sh = has_sc.select(rm[mt] - rf[mt] - fx.Float32(P_BIAS_LOG2), fx.Float32(0.0))
-                    out.append(sh.maximumf(fx.Float32(-127.0)).minimumf(fx.Float32(MAX_SHIFT_LOG2)))
+                    sh = has_sc.select(
+                        rm[mt] - rf[mt] - fx.Float32(P_BIAS_LOG2), fx.Float32(0.0)
+                    )
+                    out.append(
+                        sh.maximumf(fx.Float32(-127.0)).minimumf(
+                            fx.Float32(MAX_SHIFT_LOG2)
+                        )
+                    )
                 return out
 
             def write_p(p_addr, p_words):
@@ -1052,14 +1059,19 @@ def _launch_b2_impl(
             decided = []
             _drain(
                 _global_max_stepper(
-                    sctx, read_m4s(m_slot_address(fx.Int32(0))),
+                    sctx,
+                    read_m4s(m_slot_address(fx.Int32(0))),
                     [neg_inf for _ in range_constexpr(m)],
-                    [neg_inf for _ in range_constexpr(m)], decided,
+                    [neg_inf for _ in range_constexpr(m)],
+                    decided,
                 )
             )
             rm0, rf0 = decided
             rs0 = [fx.Float32(0.0) for _ in range_constexpr(m)]
-            ot0 = [fx.full(16, 0.0, fx.Float32) for _ in range_constexpr(m_blocks * PV_LOCAL_DC)]
+            ot0 = [
+                fx.full(16, 0.0, fx.Float32)
+                for _ in range_constexpr(m_blocks * PV_LOCAL_DC)
+            ]
             state = [fx.Int32(0), fx.Int32(0)] + rm0 + rf0 + rs0 + first + ot0
             o_rm, o_ref, o_rs, o_sc, o_out = 2, 2 + m, 2 + 2 * m, 2 + 3 * m, 2 + 4 * m
             vmcnt_qk = COLS_PER_WAVE if kv_stages == 4 else 0
@@ -1070,7 +1082,9 @@ def _launch_b2_impl(
                 rf = [fx.Float32(st[o_ref + i]) for i in range_constexpr(m)]
                 rs = [fx.Float32(st[o_rs + i]) for i in range_constexpr(m)]
                 sc = [Vec(st[o_sc + i]) for i in range_constexpr(m)]
-                ot = [Vec(st[o_out + i]) for i in range_constexpr(m_blocks * PV_LOCAL_DC)]
+                ot = [
+                    Vec(st[o_out + i]) for i in range_constexpr(m_blocks * PV_LOCAL_DC)
+                ]
                 _wait_vmcnt(vmcnt_qk)
                 p_par = tile & fx.Int32(1)
                 nm_par = (tile + fx.Int32(1)) & fx.Int32(1)
@@ -1078,7 +1092,9 @@ def _launch_b2_impl(
                 exp_gen = _exp_pack_stepper(sctx, sc, rm, rf, rs, exp_out)
                 if const_expr(not do_mask and not mask_keys):
                     next_sc = compute_qk(
-                        kv_slot_address(kv_slot_after(slot, 1)), q_ops, exp_gen,
+                        kv_slot_address(kv_slot_after(slot, 1)),
+                        q_ops,
+                        exp_gen,
                         write_m_addr=m_slot_address(nm_par),
                     )
                     rs, pw = exp_out
@@ -1090,18 +1106,25 @@ def _launch_b2_impl(
                     write_p(p_slot_address(p_par), pw)
                     if const_expr(mask_keys):
                         next_sc = mask_key_validity(next_sc, next_slot)
-                    if const_expr(do_mask):
+                    # Keep the trace-time guard separate from the device condition.
+                    if const_expr(do_mask):  # noqa: SIM102
                         if tile_start + 2 * KV_TILE_TOKENS > mask_from:
-                            next_sc = mask_scores(next_sc, tile_start + KV_TILE_TOKENS, row_ends)
+                            next_sc = mask_scores(
+                                next_sc, tile_start + KV_TILE_TOKENS, row_ends
+                            )
                     write_local_max(next_sc, m_slot_address(nm_par))
                 _barrier()
                 m4s = read_m4s(m_slot_address(nm_par))
                 dec = []
                 ot = accumulate_pv(
-                    kv_slot_address(slot), p_slot_address(p_par), compute_shifts(rm, rf), ot,
+                    kv_slot_address(slot),
+                    p_slot_address(p_par),
+                    compute_shifts(rm, rf),
+                    ot,
                     _global_max_stepper(sctx, m4s, rm, rf, dec),
                     pre_gather=(
-                        None if const_expr(kv_stages == 2)
+                        None
+                        if const_expr(kv_stages == 2)
                         else (lambda: gather_next(tile, tile_start, slot))
                     ),
                 )
@@ -1109,12 +1132,21 @@ def _launch_b2_impl(
                     _barrier()
                     gather_next(tile, tile_start, slot)
                 rm, rf = dec
-                return [tile + fx.Int32(1), kv_slot_after(slot, 1)] + rm + rf + rs + next_sc + ot
+                return (
+                    [tile + fx.Int32(1), kv_slot_after(slot, 1)]
+                    + rm
+                    + rf
+                    + rs
+                    + next_sc
+                    + ot
+                )
 
             ue = mask_from - fx.Int32(2 * KV_TILE_TOKENS - 1)
             ue = (ue > last_tile_start).select(last_tile_start, ue)
             ue = (ue < kv_start).select(kv_start, ue)
-            full_end = kv_start + ((ue - kv_start) // fx.Int32(KV_TILE_TOKENS)) * fx.Int32(KV_TILE_TOKENS)
+            full_end = kv_start + (
+                (ue - kv_start) // fx.Int32(KV_TILE_TOKENS)
+            ) * fx.Int32(KV_TILE_TOKENS)
             for ts in range(kv_start, full_end, fx.Int32(KV_TILE_TOKENS)):
                 state = pipeline_step(state, fx.Int32(ts), False)
             for ts in range(full_end, last_tile_start, fx.Int32(KV_TILE_TOKENS)):
@@ -1126,19 +1158,21 @@ def _launch_b2_impl(
             lrf = [fx.Float32(state[o_ref + i]) for i in range_constexpr(m)]
             lrs = [fx.Float32(state[o_rs + i]) for i in range_constexpr(m)]
             lsc = [Vec(state[o_sc + i]) for i in range_constexpr(m)]
-            lot = [Vec(state[o_out + i]) for i in range_constexpr(m_blocks * PV_LOCAL_DC)]
+            lot = [
+                Vec(state[o_out + i]) for i in range_constexpr(m_blocks * PV_LOCAL_DC)
+            ]
             exp_out = []
             _drain(_exp_pack_stepper(sctx, lsc, lrm, lrf, lrs, exp_out))
             frs, pw = exp_out
             write_p(p_slot_address(lp), pw)
             _wait_vmcnt_and_barrier(0)
-            lot = accumulate_pv(kv_slot_address(ls), p_slot_address(lp), compute_shifts(lrm, lrf), lot)
+            lot = accumulate_pv(
+                kv_slot_address(ls), p_slot_address(lp), compute_shifts(lrm, lrf), lot
+            )
             return lrf, frs, lot
 
         stage_base = (
-            lds_addr0
-            + (kv_stages - 1) * KV_TILE_BYTES
-            + wave_id * STAGE_BYTES_PER_WAVE
+            lds_addr0 + (kv_stages - 1) * KV_TILE_BYTES + wave_id * STAGE_BYTES_PER_WAVE
         )
 
         def finish_item(
@@ -1147,7 +1181,9 @@ def _launch_b2_impl(
             for mt in range_constexpr(m_tiles_16):
                 sw = _reduce4_sum(running_sums[mt], fm_fast)
                 if qgrp == fx.Int32(0):
-                    lds_write_b32(m_ring + m_write_base + mt * 256, sw.bitcast(fx.Int32))
+                    lds_write_b32(
+                        m_ring + m_write_base + mt * 256, sw.bitcast(fx.Int32)
+                    )
                     if wave_id == fx.Int32(0):
                         lds_write_b32(
                             m_ring + m_slot_bytes + (mt * 16 + r16) * 4,
@@ -1359,11 +1395,32 @@ def launch_mla_pagesize1_fp8_fp8_b2(
     occ: fx.Constexpr[int] = 1,
 ):
     _launch_b2_impl(
-        ptr_r, ptr_lse, ptr_final, ptr_final_lse, ptr_q, ptr_kv,
-        kv_page_indices, work_indptr, work_info_set, q_scale, kv_scale,
-        softmax_scale, num_pages, num_page_indices, total_q, num_split_rows,
-        num_q_heads, max_seqlen_q, causal, write_final_lse, q_bf16, num_cus,
-        stream, split_bf16, mask_keys, occ,
+        ptr_r,
+        ptr_lse,
+        ptr_final,
+        ptr_final_lse,
+        ptr_q,
+        ptr_kv,
+        kv_page_indices,
+        work_indptr,
+        work_info_set,
+        q_scale,
+        kv_scale,
+        softmax_scale,
+        num_pages,
+        num_page_indices,
+        total_q,
+        num_split_rows,
+        num_q_heads,
+        max_seqlen_q,
+        causal,
+        write_final_lse,
+        q_bf16,
+        num_cus,
+        stream,
+        split_bf16,
+        mask_keys,
+        occ,
     )
 
 
@@ -1402,15 +1459,35 @@ def launch_mla_pagesize1_fp8_fp8_b2_occ2(
 ):
     """2-WG/CU (waves_per_eu=2, kv_stages=2, <=80 KB LDS) entry point for M<=32."""
     _launch_b2_impl(
-        ptr_r, ptr_lse, ptr_final, ptr_final_lse, ptr_q, ptr_kv,
-        kv_page_indices, work_indptr, work_info_set, q_scale, kv_scale,
-        softmax_scale, num_pages, num_page_indices, total_q, num_split_rows,
-        num_q_heads, max_seqlen_q, causal, write_final_lse, q_bf16, num_cus,
-        stream, split_bf16, mask_keys, 2,
+        ptr_r,
+        ptr_lse,
+        ptr_final,
+        ptr_final_lse,
+        ptr_q,
+        ptr_kv,
+        kv_page_indices,
+        work_indptr,
+        work_info_set,
+        q_scale,
+        kv_scale,
+        softmax_scale,
+        num_pages,
+        num_page_indices,
+        total_q,
+        num_split_rows,
+        num_q_heads,
+        max_seqlen_q,
+        causal,
+        write_final_lse,
+        q_bf16,
+        num_cus,
+        stream,
+        split_bf16,
+        mask_keys,
+        2,
     )
 
 
 launch_mla_pagesize1_fp8_fp8_b2_occ2.compile_hints = {
     "waves_per_eu": 2,
 }
-

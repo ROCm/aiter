@@ -93,7 +93,6 @@ def _readlane_i32(val, lane_sgpr):
     )
 
 
-
 @flyc.jit
 def launch_even_work_plan(
     kv_indptr: fx.Pointer,
@@ -161,13 +160,19 @@ def launch_even_work_plan(
         nsplit = (nsplit > fx.Int32(256)).select(fx.Int32(256), nsplit)
 
         if tid < bs:
-            b0 = fx.Int32(buffer_ops.buffer_load(kv_rsrc, tid, vec_width=1, dtype=fx.Int32))
+            b0 = fx.Int32(
+                buffer_ops.buffer_load(kv_rsrc, tid, vec_width=1, dtype=fx.Int32)
+            )
             b1 = fx.Int32(
-                buffer_ops.buffer_load(kv_rsrc, tid + fx.Int32(1), vec_width=1, dtype=fx.Int32)
+                buffer_ops.buffer_load(
+                    kv_rsrc, tid + fx.Int32(1), vec_width=1, dtype=fx.Int32
+                )
             )
             L = b1 - b0
             per = (L + nsplit - fx.Int32(1)) // nsplit
-            per = ((per + fx.Int32(block_n - 1)) // fx.Int32(block_n)) * fx.Int32(block_n)
+            per = ((per + fx.Int32(block_n - 1)) // fx.Int32(block_n)) * fx.Int32(
+                block_n
+            )
             ch = (per > fx.Int32(min_chunk)).select(per, fx.Int32(min_chunk))
             na = (L > fx.Int32(0)).select((L + ch - fx.Int32(1)) // ch, fx.Int32(1))
             na = (na > nsplit).select(nsplit, na)
@@ -305,7 +310,11 @@ def launch_mla_reduce_bf16(
         r = fx.Int32(fx.block_idx.y)
         dc = fx.Int32(fx.block_idx.z)
         tid = fx.Int32(fx.thread_idx.x)
-        wave_id = fx.Int32(rocdl.readfirstlane(T.i32, (tid >> 6).ir_value())) if const_expr(split_waves > 1) else fx.Int32(0)
+        wave_id = (
+            fx.Int32(rocdl.readfirstlane(T.i32, (tid >> 6).ir_value()))
+            if const_expr(split_waves > 1)
+            else fx.Int32(0)
+        )
         lane = tid & fx.Int32(WAVE_SIZE - 1)
         q_pos = r // fx.Int32(num_q_heads)
         head = r - q_pos * fx.Int32(num_q_heads)
@@ -450,8 +459,19 @@ def launch_mla_reduce_bf16(
                             )
                         )
                     else:
-                        r0 = Vec(buffer_ops.buffer_load(po_rsrc, base_elem, vec_width=4, dtype=fx.Float32))
-                        r1 = Vec(buffer_ops.buffer_load(po_rsrc, base_elem + fx.Int32(4), vec_width=4, dtype=fx.Float32))
+                        r0 = Vec(
+                            buffer_ops.buffer_load(
+                                po_rsrc, base_elem, vec_width=4, dtype=fx.Float32
+                            )
+                        )
+                        r1 = Vec(
+                            buffer_ops.buffer_load(
+                                po_rsrc,
+                                base_elem + fx.Int32(4),
+                                vec_width=4,
+                                dtype=fx.Float32,
+                            )
+                        )
                         return (r0, r1)
 
                 def fma_split(raw, w_s, cur_acc):
@@ -472,12 +492,19 @@ def launch_mla_reduce_bf16(
                         return new_acc
                     elif const_expr(vec <= 4):
                         with fx.fastmath(fm_fast):
-                            return [cur_acc[i] + fx.Float32(raw[i]) * w_s for i in range_constexpr(vec)]
+                            return [
+                                cur_acc[i] + fx.Float32(raw[i]) * w_s
+                                for i in range_constexpr(vec)
+                            ]
                     else:
                         r0, r1 = raw
                         with fx.fastmath(fm_fast):
-                            return [cur_acc[i] + fx.Float32(r0[i]) * w_s for i in range_constexpr(4)] + [
-                                cur_acc[4 + i] + fx.Float32(r1[i]) * w_s for i in range_constexpr(4)
+                            return [
+                                cur_acc[i] + fx.Float32(r0[i]) * w_s
+                                for i in range_constexpr(4)
+                            ] + [
+                                cur_acc[4 + i] + fx.Float32(r1[i]) * w_s
+                                for i in range_constexpr(4)
                             ]
 
                 rem = n_splits - base_s
@@ -486,8 +513,13 @@ def launch_mla_reduce_bf16(
                 n4 = pass_n & fx.Int32(-4)
                 for s_in in range(fx.Int32(0), n4, fx.Int32(4)):
                     s0 = fx.Int32(rocdl.readfirstlane(T.i32, as_mlir_value(s_in)))
-                    p_rows = [_readlane_i32(pm_k, s0 + fx.Int32(u)) for u in range_constexpr(4)]
-                    ws = [_readlane_f32(w_k, s0 + fx.Int32(u)) for u in range_constexpr(4)]
+                    p_rows = [
+                        _readlane_i32(pm_k, s0 + fx.Int32(u))
+                        for u in range_constexpr(4)
+                    ]
+                    ws = [
+                        _readlane_f32(w_k, s0 + fx.Int32(u)) for u in range_constexpr(4)
+                    ]
                     raws = [load_split(p_rows[u]) for u in range_constexpr(4)]
                     for u in range_constexpr(4):
                         acc = fma_split(raws[u], ws[u], acc)
@@ -502,11 +534,21 @@ def launch_mla_reduce_bf16(
                         sf_st(wave_id, fx.Int32(0), m_max)
                         sf_st(wave_id, fx.Int32(1), wsum)
                     for vi in range_constexpr(vec):
-                        sf_st(wave_id, fx.Int32(2) + lane * fx.Int32(vec) + fx.Int32(vi), acc[vi])
+                        sf_st(
+                            wave_id,
+                            fx.Int32(2) + lane * fx.Int32(vec) + fx.Int32(vi),
+                            acc[vi],
+                        )
                     _barrier()
                     if wave_id == fx.Int32(0):
-                        ms = [sf_ld(fx.Int32(w), fx.Int32(0)) for w in range_constexpr(split_waves)]
-                        ws_all = [sf_ld(fx.Int32(w), fx.Int32(1)) for w in range_constexpr(split_waves)]
+                        ms = [
+                            sf_ld(fx.Int32(w), fx.Int32(0))
+                            for w in range_constexpr(split_waves)
+                        ]
+                        ws_all = [
+                            sf_ld(fx.Int32(w), fx.Int32(1))
+                            for w in range_constexpr(split_waves)
+                        ]
                         gm = ms[0]
                         for w in range_constexpr(1, split_waves):
                             gm = gm.maximumf(ms[w])
@@ -519,27 +561,40 @@ def launch_mla_reduce_bf16(
                                     fx.Float32(
                                         rocdl.exp2(
                                             T.f32,
-                                            ((ms[w] - gm_safe) * fx.Float32(LOG2E)).ir_value(),
+                                            (
+                                                (ms[w] - gm_safe) * fx.Float32(LOG2E)
+                                            ).ir_value(),
                                         )
                                     ),
                                     fx.Float32(0.0),
                                 )
                                 tot_wsum = tot_wsum + ws_all[w] * sc
                                 for vi in range_constexpr(vec):
-                                    av = sf_ld(fx.Int32(w), fx.Int32(2) + lane * fx.Int32(vec) + fx.Int32(vi))
+                                    av = sf_ld(
+                                        fx.Int32(w),
+                                        fx.Int32(2)
+                                        + lane * fx.Int32(vec)
+                                        + fx.Int32(vi),
+                                    )
                                     tot_acc[vi] = tot_acc[vi] + av * sc
                         has_mass = tot_wsum > fx.Float32(0.0)
                         inv_wsum = has_mass.select(
-                            fx.Float32(rocdl.rcp(T.f32, tot_wsum.ir_value())), fx.Float32(0.0)
+                            fx.Float32(rocdl.rcp(T.f32, tot_wsum.ir_value())),
+                            fx.Float32(0.0),
                         )
                         out_words = (
                             Vec.from_elements(
-                                [tot_acc[i] * inv_wsum for i in range_constexpr(vec)], fx.Float32
+                                [tot_acc[i] * inv_wsum for i in range_constexpr(vec)],
+                                fx.Float32,
                             )
                             .to(fx.BFloat16)
                             .bitcast(fx.Int32)
                         )
-                        out_store = fx.Int32(out_words[0]) if const_expr(vec == 2) else out_words
+                        out_store = (
+                            fx.Int32(out_words[0])
+                            if const_expr(vec == 2)
+                            else out_words
+                        )
                         out_elem = (
                             (q_start + q_pos) * fx.Int32(num_q_heads) + head
                         ) * fx.Int32(V_HEAD_DIM) + d_off_elems
@@ -551,7 +606,8 @@ def launch_mla_reduce_bf16(
                     )
                     out_words = (
                         Vec.from_elements(
-                            [acc[i] * inv_wsum for i in range_constexpr(vec)], fx.Float32
+                            [acc[i] * inv_wsum for i in range_constexpr(vec)],
+                            fx.Float32,
                         )
                         .to(fx.BFloat16)
                         .bitcast(fx.Int32)
@@ -578,6 +634,8 @@ def launch_mla_reduce_bf16(
 
 
 launch_mla_reduce_bf16.compile_hints = {"waves_per_eu": 4}
+
+
 def mla_verify_flydsl_bf16(
     q: torch.Tensor,
     kv_buffer: torch.Tensor,
@@ -601,7 +659,9 @@ def mla_verify_flydsl_bf16(
     assert total_q % qlen == 0
     bs = total_q // qlen
     if out is None:
-        out = torch.empty((total_q, nhead, V_HEAD_DIM), dtype=torch.bfloat16, device=dev)
+        out = torch.empty(
+            (total_q, nhead, V_HEAD_DIM), dtype=torch.bfloat16, device=dev
+        )
     split_rows = num_cus * qlen
     p_dtype = torch.bfloat16 if split_bf16 else torch.float32
     if workspace is None:
@@ -702,4 +762,3 @@ def mla_verify_flydsl_bf16(
         specialization_key=(nhead, qlen, d_chunks, int(split_bf16), max_splits_cap),
     )
     return out
-

@@ -3,15 +3,15 @@
 
 """gfx950 page-size-1 persistent MLA decode stage-1 kernel (Split-N 8-Wave Ping-Pong):
 8 waves (2 waves/SIMD) split into two 4-wave groups (even vs odd 64-key tiles),
-overlapping MFMA (s_setprio 1) of one group with Softmax + HBM gather (s_setprio 0)
-of the other group. Supports M <= 32 (1 WG/CU, <= 160 KB LDS, <= 256 regs/wave)."""
+overlapping MFMA (s_setprio 1) of one group with softmax (s_setprio 0) of the
+other group. KV refills run behind QK MFMAs. Supports M <= 32
+(1 WG/CU, <= 160 KB LDS, <= 256 regs/wave)."""
 
 import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import arith as mlir_arith
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import math as fmath
@@ -30,7 +30,6 @@ from .mla_pagesize1_fp8_fp8_b2 import (
     _p_swizzle_chunk,
     _pin,
     _reduce4_max,
-    _reduce4_max_i32,
     _reduce4_sum,
     _scalar_fma,
     _wait_vmcnt,
@@ -96,6 +95,7 @@ def _drip_plan(n_cols, n_pts):
         plan[j * n_pts // n_cols].append(j)
     return plan
 
+
 LDS_CAPACITY = 160 * 1024  # 163840
 STAGE_COLUMNS = 64
 STAGE_BYTES_PER_WAVE = 32 * (STAGE_COLUMNS * 4 + 16)  # 8704
@@ -125,8 +125,11 @@ def _setprio(p):
 def _vadd(a, b):
     return fx.Float32(
         llvm.inline_asm(
-            T.f32, [as_mlir_value(a), as_mlir_value(b)], "v_add_f32 $0, $1, $2",
-            "=v,v,v", has_side_effects=False,
+            T.f32,
+            [as_mlir_value(a), as_mlir_value(b)],
+            "v_add_f32 $0, $1, $2",
+            "=v,v,v",
+            has_side_effects=False,
         )
     )
 
@@ -136,8 +139,11 @@ def _vsub(a, b):
     # while the partner wave's MFMA is in flight
     return fx.Float32(
         llvm.inline_asm(
-            T.f32, [as_mlir_value(a), as_mlir_value(b)], "v_sub_f32 $0, $1, $2",
-            "=v,v,v", has_side_effects=False,
+            T.f32,
+            [as_mlir_value(a), as_mlir_value(b)],
+            "v_sub_f32 $0, $1, $2",
+            "=v,v,v",
+            has_side_effects=False,
         )
     )
 
@@ -174,17 +180,23 @@ def _launch_pp8_impl(
     mask_keys,
     qk_rope_head_dim=64,
 ):
-    assert qk_rope_head_dim in (0, 64), f"qk_rope_head_dim must be 0 or 64, got {qk_rope_head_dim}"
+    assert qk_rope_head_dim in (
+        0,
+        64,
+    ), f"qk_rope_head_dim must be 0 or 64, got {qk_rope_head_dim}"
     qk_head_dim = QK_NOPE_HEAD_DIM + qk_rope_head_dim
     qk_k_steps = 4 + (1 if qk_rope_head_dim > 0 else 0)
     cols_per_wave = qk_head_dim // 64  # 8 (D=512) or 9 (D=576)
     token_group_bytes = cols_per_wave * BLOCK_BYTES  # 8192 or 9216
-    kv_tile_bytes = (KV_TILE_TOKENS // TOKEN_GROUP) * token_group_bytes  # 32768 or 36864
+    kv_tile_bytes = (
+        KV_TILE_TOKENS // TOKEN_GROUP
+    ) * token_group_bytes  # 32768 or 36864
 
     rows_max = num_q_heads * max_seqlen_q
-    assert 1 <= rows_max <= MAX_ROWS, f"pp8 requires rows_max <= {MAX_ROWS}, got {rows_max}"
+    assert (
+        1 <= rows_max <= MAX_ROWS
+    ), f"pp8 requires rows_max <= {MAX_ROWS}, got {rows_max}"
     m_tiles_16 = -(-rows_max // 16)
-    m_blocks = 1
     p_slot_bytes = 32 * 64
     m_slot_bytes = 32 * 16
 
@@ -205,7 +217,9 @@ def _launch_pp8_impl(
     # 16-token x 64 B blocks at ROPE_OFF + tg * 1024.
     tbl_base_off = bias_base_off + NUM_GROUPS * KV_SLOTS_PER_GROUP * KV_TILE_TOKENS * 4
     rtbl_base_off = tbl_base_off + NUM_GROUPS * WAVE_SIZE * 8 * 4
-    lds_bytes = rtbl_base_off + (NUM_GROUPS * GROUP_WAVES * WAVE_SIZE * 4 if qk_rope_head_dim > 0 else 0)
+    lds_bytes = rtbl_base_off + (
+        NUM_GROUPS * GROUP_WAVES * WAVE_SIZE * 4 if qk_rope_head_dim > 0 else 0
+    )
     ROPE_OFF = 8 * 4 * BLOCK_BYTES
     touch_lines = (qk_head_dim + 127) // 128  # 128 B lines per row (5 or 4)
     n_touch = (1 if touch_lines <= 4 else 2) if L2_TOUCH else 0
@@ -309,10 +323,14 @@ def _launch_pp8_impl(
             ],
             fx.Int32,
         )
+
         def _opaque_i32(x):
             return fx.Int32(
                 llvm.inline_asm(
-                    T.i32, [as_mlir_value(fx.Int32(x))], "s_mov_b32 $0, $1", "=s,s",
+                    T.i32,
+                    [as_mlir_value(fx.Int32(x))],
+                    "s_mov_b32 $0, $1",
+                    "=s,s",
                     has_side_effects=True,
                 )
             )
@@ -320,7 +338,9 @@ def _launch_pp8_impl(
         # Built at each use from an opaque row count: as kernel-scope values these
         # descriptors (4 SGPRs each) stay live across the KV loop and spill.
         def _rows_rsrc(ptr, rows, row_bytes):
-            return ptr_rsrc(ptr, num_records_bytes=fx.Int64(_opaque_i32(rows)) * row_bytes)
+            return ptr_rsrc(
+                ptr, num_records_bytes=fx.Int64(_opaque_i32(rows)) * row_bytes
+            )
 
         split_elem_bytes = 2 if split_bf16 else 4
 
@@ -343,21 +363,7 @@ def _launch_pp8_impl(
 
         work_info_rsrc = ptr_rsrc(work_info_set)
 
-        k_cg_off = (qgrp >> 1) * BLOCK_BYTES + r16 * 64
-        k_c_in = [
-            (((qgrp & 1) * 2 + e) ^ (r16 >> 2)) * 16 for e in range_constexpr(2)
-        ]
-
-        tr_block = lane >> 4
-        tr_slot = lane & 15
-        tr_r = tr_slot >> 1
-        tr_lane_offsets = [
-            half * (2 * token_group_bytes)
-            + tr_r * 64
-            + (((dc_parity * 2 + (tr_block & 1)) ^ (tr_r >> 2)) * 16)
-            + (tr_slot & 1) * 8
-            for dc_parity in range_constexpr(2)
-        ]
+        k_c_in = [(((qgrp & 1) * 2 + e) ^ (r16 >> 2)) * 16 for e in range_constexpr(2)]
 
         p_write_base = _p_swizzle_chunk(r16, lw) * 16 + qgrp * 4
         p_read_base = [
@@ -366,15 +372,16 @@ def _launch_pp8_impl(
         m_write_base = r16 * 16 + lw * 4
         m_read_base = r16 * 16
 
-        kv_lane_column_bytes = ((lane & 3) ^ (lane >> 4)) * 16
-
         def lane_consts():
             """Lane-derived offsets, recomputed from an opaque copy of tid at each
             use: as kernel-scope values they stay live across the KV loop and
             spill (2 waves/SIMD leave 176 VGPRs next to Q in AGPRs)."""
             t = fx.Int32(
                 llvm.inline_asm(
-                    T.i32, [as_mlir_value(tid)], "v_mov_b32 $0, $1", "=v,v",
+                    T.i32,
+                    [as_mlir_value(tid)],
+                    "v_mov_b32 $0, $1",
+                    "=v,v",
                     has_side_effects=True,
                 )
             )
@@ -411,6 +418,7 @@ def _launch_pp8_impl(
             c["my_idx_offset"] = (lw * TOKEN_GROUP + (ln >> 2)) * 4
             c["my_tok_in_tile"] = lw * TOKEN_GROUP + (ln >> 2)
             return c
+
         index_ring = lds_addr0 + index_ring_base
         p_ring = lds_addr0 + p_ring_base
         m_ring = lds_addr0 + m_ring_base
@@ -422,7 +430,9 @@ def _launch_pp8_impl(
             return _opaque_i32(lw) * token_group_bytes
 
         def my_kv_base_f():
-            return lds_addr0 + _opaque_i32(group_id) * (KV_SLOTS_PER_GROUP * kv_tile_bytes)
+            return lds_addr0 + _opaque_i32(group_id) * (
+                KV_SLOTS_PER_GROUP * kv_tile_bytes
+            )
 
         _idx_base_s = index_ring + group_id * (IDX_SLOTS_PER_GROUP * INDEX_SLOT_BYTES)
 
@@ -452,19 +462,28 @@ def _launch_pp8_impl(
         _k_row = r16 & 7
         _k_sw = ((_k_row >> 1) & 3) | ((r16 >> 3) << 2)
         HB_K = [
-            _kv0 + (lw * 2 + (r16 >> 3)) * 4096 + _k_row * 128
+            _kv0
+            + (lw * 2 + (r16 >> 3)) * 4096
+            + _k_row * 128
             + ((((qgrp >> 1) * 4 + (qgrp & 1) * 2 + e) ^ _k_sw) * 16)
             for e in range_constexpr(2)
         ]
-        HB_R = [_kv0 + ROPE_OFF + lw * BLOCK_BYTES + r16 * 64 + k_c_in[e] for e in range_constexpr(2)]
+        HB_R = [
+            _kv0 + ROPE_OFF + lw * BLOCK_BYTES + r16 * 64 + k_c_in[e]
+            for e in range_constexpr(2)
+        ]
         # V^T (PV): rows tr_r of blocks g8 = 4 half + 2 tgi + h8 (tgi, h8 and the
         # column half are immediates in load_v_chunk), column pair lw.
         _tr_slot = LC["lane"] & 15
         _tr_r = _tr_slot >> 1
         _tr_blk = LC["lane"] >> 4
         HB_V = [
-            _kv0 + lw * BLOCK_BYTES + (LC["lane"] >> 5) * 16384 + _tr_r * 128
-            + (((e * 2 + (_tr_blk & 1)) ^ ((_tr_r >> 1) & 3)) * 16) + (_tr_slot & 1) * 8
+            _kv0
+            + lw * BLOCK_BYTES
+            + (LC["lane"] >> 5) * 16384
+            + _tr_r * 128
+            + (((e * 2 + (_tr_blk & 1)) ^ ((_tr_r >> 1) & 3)) * 16)
+            + (_tr_slot & 1) * 8
             for e in range_constexpr(2)
         ]
         _p0 = p_ring + group_id * p_slot_bytes
@@ -473,23 +492,23 @@ def _launch_pp8_impl(
         _m0 = m_ring + group_id * m_slot_bytes
         HB_MW = _m0 + m_write_base
         HB_MR = _m0 + m_read_base
-        _bias0 = lds_addr0 + bias_base_off + group_id * (KV_SLOTS_PER_GROUP * KV_TILE_TOKENS * 4)
-        HB_BIAS_R = _bias0 + (lw * TOKEN_GROUP + LC["qgrp"] * 4) * 4  # QK: my 4 keys
+
         def hb_bias_w():
             # gather side (softmax phase): recomputed, not a long-lived VGPR
             return (
-                lds_addr0 + bias_base_off + group_id * (KV_SLOTS_PER_GROUP * KV_TILE_TOKENS * 4)
+                lds_addr0
+                + bias_base_off
+                + group_id * (KV_SLOTS_PER_GROUP * KV_TILE_TOKENS * 4)
                 + lane_consts()["my_tok_in_tile"] * 4
             )
+
         HB_LANE4 = LC["lane"] * 4
         # gather: this lane's token within an 8-token block (index ring byte
         # offset) and its 16 B chunk of the 128 B row (even blocks; odd: ^ 64)
         HB_IDXL = (LC["lane"] >> 3) * 4
-        COLB0 = ((LC["lane"] & 7) ^ (((LC["lane"] >> 4) & 3))) * 16
+        COLB0 = ((LC["lane"] & 7) ^ ((LC["lane"] >> 4) & 3)) * 16
 
         def issue_page_indices(tile_start, idx_slot):
-            _lc = LC
-            lane = _lc["lane"]
             if lw == fx.Int32(0):
                 _asm(
                     "s_mov_b32 m0, $2\nbuffer_load_dword $0, $1, $3 offen lds",
@@ -509,8 +528,6 @@ def _launch_pp8_impl(
                 my_idx_base_f() + idx_slot * INDEX_SLOT_BYTES + my_idx_offset
             )
 
-        my_tok_in_tile = lw * TOKEN_GROUP + (lane >> 2)
-
         def prep_my_kv_voff(page_index, tile_start=None, kv_end=None, bias_slot=None):
             _lc = lane_consts()  # softmax phase only: not long-lived
             kv_lane_column_bytes = _lc["kv_lane_column_bytes"]
@@ -520,7 +537,8 @@ def _launch_pp8_impl(
                 if const_expr(tile_start is not None):
                     valid_key = valid_key & ((tile_start + my_tok_in_tile) < kv_end)
                 voff = valid_key.select(
-                    page_index * qk_head_dim + kv_lane_column_bytes, fx.Int32(KV_OOB_VOFF)
+                    page_index * qk_head_dim + kv_lane_column_bytes,
+                    fx.Int32(KV_OOB_VOFF),
                 )
                 if const_expr(bias_slot is not None):
                     # the 4 lanes of a token write the same value
@@ -548,7 +566,9 @@ def _launch_pp8_impl(
                 # SGPR base instead of 2 SGPRs per column group. The LDS address is
                 # M0 + instruction offset, so M0 drops the column byte offset.
                 j = j_start + k
-                lines.append(f"s_add_u32 m0, $2, {j * BLOCK_BYTES - j * COLUMN_GROUP * 16}")
+                lines.append(
+                    f"s_add_u32 m0, $2, {j * BLOCK_BYTES - j * COLUMN_GROUP * 16}"
+                )
                 lines.append(
                     f"buffer_load_dwordx4 $0, $1, 0 offen offset:{j * COLUMN_GROUP * 16} lds"
                 )
@@ -560,7 +580,9 @@ def _launch_pp8_impl(
             )
 
         def issue_my_kv(slot, page_index, tile_start=None, kv_end=None):
-            voff, vm_lo, vm_hi = prep_my_kv_voff(page_index, tile_start, kv_end, bias_slot=slot)
+            voff, vm_lo, vm_hi = prep_my_kv_voff(
+                page_index, tile_start, kv_end, bias_slot=slot
+            )
             issue_my_kv_range(slot, voff, 0, cols_per_wave)
             return vm_lo, vm_hi
 
@@ -583,13 +605,21 @@ def _launch_pp8_impl(
             a = HB_IDXL + ib
             v2 = T.vec(2, T.i32)
             prs = [
-                Vec(_lds_asm(v2, a, f"ds_read2_b32 $0, $1 offset0:{16 * k} offset1:{16 * k + 8}"))
+                Vec(
+                    _lds_asm(
+                        v2,
+                        a,
+                        f"ds_read2_b32 $0, $1 offset0:{16 * k} offset1:{16 * k + 8}",
+                    )
+                )
                 for k in range_constexpr(4)
             ]
             ids = [fx.Int32(prs[g // 2][g % 2]) for g in range_constexpr(8)]
             id_r = fx.Int32(0)
             if const_expr(qk_rope_head_dim > 0):
-                ar = ib + lw * (TOKEN_GROUP * 4) + ((HB_LANE4 >> 4) << 2)  # token (lane >> 2)
+                ar = (
+                    ib + lw * (TOKEN_GROUP * 4) + ((HB_LANE4 >> 4) << 2)
+                )  # token (lane >> 2)
                 id_r = fx.Int32(_lds_asm(T.i32, ar, "ds_read_b32 $0, $1"))
             # A partial tile: tokens past kv_end hold other rows' ids (or 0 past
             # the list); -1 makes them load zeros. Full tiles skip this (scalar).
@@ -597,7 +627,9 @@ def _launch_pp8_impl(
                 _asm("s_waitcnt lgkmcnt(0)", (), "~{memory}")
                 row8 = HB_IDXL >> 2
                 for g in range_constexpr(8):
-                    ids[g] = (tile_start + row8 + fx.Int32(8 * g) < kv_end).select(ids[g], fx.Int32(-1))
+                    ids[g] = (tile_start + row8 + fx.Int32(8 * g) < kv_end).select(
+                        ids[g], fx.Int32(-1)
+                    )
                 if const_expr(qk_rope_head_dim > 0):
                     tok_r = lw * TOKEN_GROUP + (HB_LANE4 >> 4)
                     id_r = (tile_start + tok_r < kv_end).select(id_r, fx.Int32(-1))
@@ -609,14 +641,25 @@ def _launch_pp8_impl(
             return N_PAIR_DMA + (1 if qk_rope_head_dim > 0 else 0)
 
         def fire_col(cs, i):
-            slot, ids, base, soff, id_r = cs
+            _slot, ids, base, soff, id_r = cs
             if const_expr(i < N_PAIR_DMA):
                 colb = COLB0 if const_expr(i % 2 == 0) else (COLB0 ^ fx.Int32(64))
                 # min_u32 maps -1 / out-of-pool ids to num_pages (past the buffer:
                 # zeros); mad_u32_u24 = id * row bytes + chunk (ids < 2^24)
                 llvm.inline_asm(
                     T.i32,
-                    [as_mlir_value(x) for x in (ids[i], kv_rsrc, base, soff, num_pages, fx.Int32(qk_head_dim), colb)],
+                    [
+                        as_mlir_value(x)
+                        for x in (
+                            ids[i],
+                            kv_rsrc,
+                            base,
+                            soff,
+                            num_pages,
+                            fx.Int32(qk_head_dim),
+                            colb,
+                        )
+                    ],
                     "v_min_u32 $0, $5, $1\n"
                     "v_mad_u32_u24 $0, $0, $6, $7\n"
                     f"s_add_u32 m0, $3, {i * 4096}\n"
@@ -631,7 +674,11 @@ def _launch_pp8_impl(
                 _asm(
                     f"s_add_u32 m0, $2, {ROPE_OFF - QK_NOPE_HEAD_DIM}\n"
                     f"buffer_load_dwordx4 $0, $1, 0 idxen offen offset:{QK_NOPE_HEAD_DIM} lds",
-                    [Vec.from_elements([id_r, colb_r * 16], fx.Int32), kv_rsrc_idx, base],
+                    [
+                        Vec.from_elements([id_r, colb_r * 16], fx.Int32),
+                        kv_rsrc_idx,
+                        base,
+                    ],
                     "v,s,s,~{m0},~{scc},~{memory}",
                 )
 
@@ -656,7 +703,8 @@ def _launch_pp8_impl(
                 return []
             tok = lane & fx.Int32(15)
             pi = lds_read_b32(
-                my_idx_base_f() + idx_slot * INDEX_SLOT_BYTES
+                my_idx_base_f()
+                + idx_slot * INDEX_SLOT_BYTES
                 + (lw * fx.Int32(TOKEN_GROUP) + tok) * fx.Int32(4)
             )
             ok = (tile_start + fx.Int32(KV_TILE_TOKENS)) <= kv_end
@@ -680,6 +728,7 @@ def _launch_pp8_impl(
                     [kv_rsrc, touch_scratch] + voffs,
                     ",".join(["s", "s"] + ["v"] * n_touch) + ",~{m0},~{memory}",
                 )
+
         def load_q_fp8(qo_start, safe_rows):
             q_rsrc = q_rsrc_f()
             is_lo = qgrp < fx.Int32(2)
@@ -751,7 +800,6 @@ def _launch_pp8_impl(
             is_lo = qgrp < fx.Int32(2)
             zero8 = fx.full(8, 0, fx.Int32)
             v2i16 = Vec.make_type(2, fx.Int16)
-            v2i32_ty = Vec.make_type(2, fx.Int32)
 
             coop_row = tid >> 4  # 0..31
             coop_col = lane & 15  # 0..15
@@ -804,7 +852,9 @@ def _launch_pp8_impl(
                 return Vec(dw).bitcast(fx.Int32)[0]
 
             lds_b8_ty = fx.PointerType.get(
-                elem_ty=fx.Int8.ir_type, address_space=fx.AddressSpace.Shared, alignment=8
+                elem_ty=fx.Int8.ir_type,
+                address_space=fx.AddressSpace.Shared,
+                alignment=8,
             )
             lds_row_base = lds_addr0 + coop_row * qk_head_dim
             for ks in range_constexpr(4):
@@ -947,8 +997,11 @@ def _launch_pp8_impl(
                 a, off = (rope_a0, rope_a1)[h], 0
             return Vec(
                 llvm.inline_asm(
-                    v4i32_ty, [as_mlir_value(a)], f"ds_read_b128 $0, $1 offset:{off}",
-                    "=&v,v,~{memory}", has_side_effects=True,
+                    v4i32_ty,
+                    [as_mlir_value(a)],
+                    f"ds_read_b128 $0, $1 offset:{off}",
+                    "=&v,v,~{memory}",
+                    has_side_effects=True,
                 )
             )
 
@@ -961,24 +1014,30 @@ def _launch_pp8_impl(
 
         def k_step_reads(slot_addr, ks):
             a = k_addrs(slot_addr)
-            return [load_k_half(a[0], a[1], a[2], a[3], ks, h) for h in range_constexpr(2)]
+            return [
+                load_k_half(a[0], a[1], a[2], a[3], ks, h) for h in range_constexpr(2)
+            ]
 
         def compute_qk(
-            slot_addr, q_ops, write_m=False, vm_lo=None, vm_hi=None, wait_vm=False,
-            bias_slot=None, bias_now=False, cols=None, kq_pre=None, cols_start=0,
+            slot_addr,
+            q_ops,
+            write_m=False,
+            vm_lo=None,
+            vm_hi=None,
+            wait_vm=False,
+            bias_slot=None,
+            bias_now=False,
+            cols=None,
+            kq_pre=None,
+            cols_start=0,
         ):
-            _lc = LC
-            k_c_in = _lc["k_c_in"]
-            k_cg_off = _lc["k_cg_off"]
-            m_write_base = _lc["m_write_base"]
             qgrp = HB_LANE4 >> 6  # from HB_LANE4: no extra long-lived VGPR
-            r16 = (HB_LANE4 >> 2) & fx.Int32(15)  # from HB_LANE4: no extra long-lived VGPR
             k_a0 = HB_K[0] + slot_addr
             k_a1 = HB_K[1] + slot_addr
             rope_a0 = HB_R[0] + slot_addr if const_expr(qk_rope_head_dim > 0) else k_a0
             rope_a1 = HB_R[1] + slot_addr if const_expr(qk_rope_head_dim > 0) else k_a1
-            neg_inf = fx.Float32(float("-inf"))
             scores = [fx.full(4, 0.0, fx.Float32) for _ in range_constexpr(m_tiles_16)]
+
             # (masked keys: applied by the caller, see qk_and_max / add_bias)
             def ld(ks, h):
                 return load_k_half(k_a0, k_a1, rope_a0, rope_a1, ks, h, wait_vm=wait_vm)
@@ -1007,9 +1066,7 @@ def _launch_pp8_impl(
                 cur_k = cur_h[0].shuffle(cur_h[1], list(range(8)))
                 nk = [None, None]
                 for mt in range_constexpr(m_tiles_16):
-                    scores[mt] = mfma16(
-                        cur_k, q_ops[mt * qk_k_steps + ks], scores[mt]
-                    )
+                    scores[mt] = mfma16(cur_k, q_ops[mt * qk_k_steps + ks], scores[mt])
                     rocdl.sched_barrier(0)
                     if const_expr(ks + 2 < qk_k_steps):
                         for h in range_constexpr(2):
@@ -1019,22 +1076,23 @@ def _launch_pp8_impl(
                         fire_col(cols, di)
                         di += 1
                     rocdl.sched_barrier(0)
-                    if const_expr(ks == qk_k_steps - 1):
-                        if const_expr(write_m):
-                            s_mt = scores[mt]
-                            m01 = fx.Float32(s_mt[0]).maximumf(fx.Float32(s_mt[1]))
-                            m23 = fx.Float32(s_mt[2]).maximumf(fx.Float32(s_mt[3]))
-                            mw = _reduce4_max(m01.maximumf(m23))
-                            if qgrp == fx.Int32(0):
-                                lds_write_b32(
-                                    HB_MW + mt * 256,
-                                    mw.bitcast(fx.Int32),
-                                )
-                            rocdl.sched_barrier(0)
+                    if const_expr(ks == qk_k_steps - 1 and write_m):
+                        s_mt = scores[mt]
+                        m01 = fx.Float32(s_mt[0]).maximumf(fx.Float32(s_mt[1]))
+                        m23 = fx.Float32(s_mt[2]).maximumf(fx.Float32(s_mt[3]))
+                        mw = _reduce4_max(m01.maximumf(m23))
+                        if qgrp == fx.Int32(0):
+                            lds_write_b32(
+                                HB_MW + mt * 256,
+                                mw.bitcast(fx.Int32),
+                            )
+                        rocdl.sched_barrier(0)
                 if const_expr(ks + 2 < qk_k_steps):
                     kq.append(nk)
             if const_expr(cols is not None):
-                for i in range_constexpr(min(cols_start + qk_k_steps * m_tiles_16, N_PAIR_DMA), N_PAIR_DMA):
+                for i in range_constexpr(
+                    min(cols_start + qk_k_steps * m_tiles_16, N_PAIR_DMA), N_PAIR_DMA
+                ):
                     fire_col(cols, i)
             return scores
 
@@ -1077,8 +1135,6 @@ def _launch_pp8_impl(
             return out
 
         def write_local_max(scores):
-            _lc = LC
-            m_write_base = _lc["m_write_base"]
             qgrp = HB_LANE4 >> 6  # from HB_LANE4: no extra long-lived VGPR
             for mt in range_constexpr(m_tiles_16):
                 s_mt = scores[mt]
@@ -1086,17 +1142,14 @@ def _launch_pp8_impl(
                 m23 = fx.Float32(s_mt[2]).maximumf(fx.Float32(s_mt[3]))
                 m_wave = _reduce4_max(m01.maximumf(m23))
                 if qgrp == fx.Int32(0):
-                    lds_write_b32(
-                        HB_MW + mt * 256, m_wave.bitcast(fx.Int32)
-                    )
+                    lds_write_b32(HB_MW + mt * 256, m_wave.bitcast(fx.Int32))
 
         def load_v_chunk(slot_addr, local_dc):
-            _lc = LC
-            tr_lane_offsets = _lc["tr_lane_offsets"]
             ch = local_dc // 2  # column half of the 128 B row
             offs = [
                 tgi * 8192 + h8 * 4096 + ((ch ^ h8) * 64)
-                for tgi in range_constexpr(2) for h8 in range_constexpr(2)
+                for tgi in range_constexpr(2)
+                for h8 in range_constexpr(2)
             ]
             base_even = HB_V[local_dc % 2] + slot_addr
             base_odd = base_even
@@ -1134,10 +1187,15 @@ def _launch_pp8_impl(
             latency overlaps the refill setup and the rollback-flag read (LDS reads
             return in order, so the waits after them cover P too)."""
             ps = [
-                Vec(llvm.inline_asm(
-                    v4i32_ty, [as_mlir_value(HB_PR[e])], "ds_read_b128 $0, $1",
-                    "=&v,v,~{memory}", has_side_effects=True,
-                ))
+                Vec(
+                    llvm.inline_asm(
+                        v4i32_ty,
+                        [as_mlir_value(HB_PR[e])],
+                        "ds_read_b128 $0, $1",
+                        "=&v,v,~{memory}",
+                        has_side_effects=True,
+                    )
+                )
                 for e in range_constexpr(2)
             ]
             return ps[0].shuffle(ps[1], list(range(8)))
@@ -1149,10 +1207,16 @@ def _launch_pp8_impl(
             s = (l32 < fx.Int32(16)).select(shifts[0], shifts[min(1, m_tiles_16 - 1)])
             return fx.Int32(s.to(fx.Int32)) + 127
 
-        def accumulate_pv(slot_addr, shifts, outs, v0_prefetched=None, k_pre_slot=None, cols=None, p_pre=None, p_scale=None):
-            _lc = LC
-            l32 = (HB_LANE4 >> 2) & fx.Int32(31)  # from HB_LANE4: no extra long-lived VGPR
-            p_read_base = _lc["p_read_base"]
+        def accumulate_pv(
+            slot_addr,
+            shifts,
+            outs,
+            v0_prefetched=None,
+            k_pre_slot=None,
+            cols=None,
+            p_pre=None,
+            p_scale=None,
+        ):
             if const_expr(p_pre is not None):
                 p_op = p_pre
             else:
@@ -1164,7 +1228,8 @@ def _launch_pp8_impl(
             updated = list(outs)
             if const_expr(v0_prefetched is not None):
                 pending = [v0_prefetched] + [
-                    load_v_chunk(slot_addr, dc) for dc in range_constexpr(1, PV_PREFETCH)
+                    load_v_chunk(slot_addr, dc)
+                    for dc in range_constexpr(1, PV_PREFETCH)
                 ]
             else:
                 pending = [
@@ -1205,8 +1270,6 @@ def _launch_pp8_impl(
             )
 
         def prefetch_m4s():
-            _lc = LC
-            m_read_base = _lc["m_read_base"]
             base_m = HB_MR
             if const_expr(m_tiles_16 == 2):
                 res = llvm.inline_asm(
@@ -1230,8 +1293,6 @@ def _launch_pp8_impl(
             return [Vec(r0)]
 
         def softmax_and_write_p(scores, rm, rf, rs, score_scales, m4s=None):
-            _lc = LC
-            p_write_base = _lc["p_write_base"]
             neg_inf = fx.Float32(float("-inf"))
             if const_expr(m4s is None):
                 m4s = prefetch_m4s()
@@ -1294,15 +1355,20 @@ def _launch_pp8_impl(
         ov_g1_addr = refs_base + 260
 
         def softmax_frozen_and_write_p(
-            scores, rm, rf, rs, sh, score_scales, ov_addr,
-            gather_slot=None, gather_voff=None, drip_all=False,
+            scores,
+            rm,
+            rf,
+            rs,
+            sh,
+            score_scales,
+            ov_addr,
+            gather_slot=None,
+            gather_voff=None,
+            drip_all=False,
         ):
             """Frozen-max fast softmax (arXiv:2611.09225): skips M LDS read/write,
             permlane max, and ceil on >99.9% of tiles. Optionally drips the second
             half of KV gathers between mt=0 and mt=1 to avoid CU TCP MSHR spikes."""
-            _lc = LC
-            half = _lc["half"]
-            p_write_base = _lc["p_write_base"]
             neg_inf = fx.Float32(float("-inf"))
             ov_thresh = fx.Float32(FROZEN_OVERFLOW_LOG2)
             new_rs = []
@@ -1379,10 +1445,17 @@ def _launch_pp8_impl(
             # Ids of group tiles 0..3 (id slot g & 3), then tiles 0 and 1 (KV slot g).
             for g in range_constexpr(4):
                 if my_t0 + fx.Int32(2 * g * KV_TILE_TOKENS) < kv_end:
-                    issue_page_indices(my_t0 + fx.Int32(2 * g * KV_TILE_TOKENS), fx.Int32(g))
+                    issue_page_indices(
+                        my_t0 + fx.Int32(2 * g * KV_TILE_TOKENS), fx.Int32(g)
+                    )
             _wait_vmcnt_and_barrier(0)
             for g in range_constexpr(2):
-                cs0 = prep_cols(fx.Int32(g), fx.Int32(g), my_t0 + fx.Int32(2 * g * KV_TILE_TOKENS), kv_end)
+                cs0 = prep_cols(
+                    fx.Int32(g),
+                    fx.Int32(g),
+                    my_t0 + fx.Int32(2 * g * KV_TILE_TOKENS),
+                    kv_end,
+                )
                 _asm("s_waitcnt lgkmcnt(0)", (), "~{memory}")
                 issue_cols(cs0)
             _wait_vmcnt_and_barrier(0)
@@ -1431,8 +1504,10 @@ def _launch_pp8_impl(
                 the softmax phase."""
                 if const_expr(mask_keys):
                     return lds_read_b128(
-                        my_idx_base_f() + idx_slot * INDEX_SLOT_BYTES
-                        + lw * (TOKEN_GROUP * 4) + ((HB_LANE4 >> 6) << 4)
+                        my_idx_base_f()
+                        + idx_slot * INDEX_SLOT_BYTES
+                        + lw * (TOKEN_GROUP * 4)
+                        + ((HB_LANE4 >> 6) << 4)
                     )
                 return None
 
@@ -1448,19 +1523,40 @@ def _launch_pp8_impl(
                 ]
                 return [
                     Vec.from_elements(
-                        [ok[i].select(fx.Float32(s[i]), neg_inf) for i in range_constexpr(4)],
+                        [
+                            ok[i].select(fx.Float32(s[i]), neg_inf)
+                            for i in range_constexpr(4)
+                        ],
                         fx.Float32,
                     )
                     for s in sc
                 ]
 
-            def qk_and_max(slot, tile_start, do_mask, vm_lo, vm_hi, wait_vm=False, write_m=True, cols=None, kq_pre=None, cols_start=0, ids_slot=None):
+            def qk_and_max(
+                slot,
+                tile_start,
+                do_mask,
+                vm_lo,
+                vm_hi,
+                wait_vm=False,
+                write_m=True,
+                cols=None,
+                kq_pre=None,
+                cols_start=0,
+                ids_slot=None,
+            ):
                 if const_expr(write_m and mask_keys):
                     # exact steps write the row max during QK: mask the keys first
                     sc = compute_qk(
-                        kv_slot_rel(slot), q_ops, write_m=False,
-                        vm_lo=vm_lo, vm_hi=vm_hi, wait_vm=wait_vm,
-                        cols=cols, kq_pre=kq_pre, cols_start=cols_start,
+                        kv_slot_rel(slot),
+                        q_ops,
+                        write_m=False,
+                        vm_lo=vm_lo,
+                        vm_hi=vm_hi,
+                        wait_vm=wait_vm,
+                        cols=cols,
+                        kq_pre=kq_pre,
+                        cols_start=cols_start,
                     )
                     sc = add_bias(sc, read_bias(ids_slot))
                     if tile_start + fx.Int32(KV_TILE_TOKENS) > mask_from:
@@ -1469,22 +1565,36 @@ def _launch_pp8_impl(
                     return sc
                 if const_expr(not do_mask):
                     return compute_qk(
-                        kv_slot_rel(slot), q_ops, write_m=write_m,
-                        vm_lo=vm_lo, vm_hi=vm_hi, wait_vm=wait_vm, bias_slot=slot,
-                        bias_now=write_m, cols=cols, kq_pre=kq_pre, cols_start=cols_start,
+                        kv_slot_rel(slot),
+                        q_ops,
+                        write_m=write_m,
+                        vm_lo=vm_lo,
+                        vm_hi=vm_hi,
+                        wait_vm=wait_vm,
+                        bias_slot=slot,
+                        bias_now=write_m,
+                        cols=cols,
+                        kq_pre=kq_pre,
+                        cols_start=cols_start,
                     )
                 sc = compute_qk(
-                    kv_slot_rel(slot), q_ops, write_m=False,
-                    vm_lo=vm_lo, vm_hi=vm_hi, wait_vm=wait_vm, bias_slot=slot,
-                    bias_now=write_m, cols=cols, kq_pre=kq_pre, cols_start=cols_start,
+                    kv_slot_rel(slot),
+                    q_ops,
+                    write_m=False,
+                    vm_lo=vm_lo,
+                    vm_hi=vm_hi,
+                    wait_vm=wait_vm,
+                    bias_slot=slot,
+                    bias_now=write_m,
+                    cols=cols,
+                    kq_pre=kq_pre,
+                    cols_start=cols_start,
                 )
                 if tile_start + fx.Int32(KV_TILE_TOKENS) > mask_from:
                     sc = mask_scores(sc, tile_start, row_ends)
                 if const_expr(write_m):
                     write_local_max(sc)
                 return sc
-
-            half_j = cols_per_wave // 2
 
             def slot4(x):
                 return x & fx.Int32(3)
@@ -1509,19 +1619,31 @@ def _launch_pp8_impl(
                     b4 = read_bias(slot4(k))
                     # group 1's rollback check of the previous step (moved here from
                     # its end: same barrier order), after the id read it overlaps
-                    if k >= fx.Int32(2):
+                    # Keep the LDS read inside the step guard.
+                    if k >= fx.Int32(2):  # noqa: SIM102
                         if lds_read_b32(ov_g1_addr) != fx.Int32(0):
                             _barrier()
                             _barrier()
                     rs_prev = list(rs)
                     sc = add_bias(sc, b4)
                     rs = softmax_frozen_and_write_p(
-                        sc, rm, rf, rs, sh, score_scales, ov_g0_addr,
+                        sc,
+                        rm,
+                        rf,
+                        rs,
+                        sh,
+                        score_scales,
+                        ov_g0_addr,
                     )
                 # end of the softmax phase (not the long phase): the refill ids of
                 # tile k+2 (loaded two steps ago), the partial-tile test and PV's
                 # p_scale, so the GEMM phase starts with the P reads
-                cs = prep_cols(cur, slot4(k + fx.Int32(2)), e_start + fx.Int32(4 * KV_TILE_TOKENS), kv_end)
+                cs = prep_cols(
+                    cur,
+                    slot4(k + fx.Int32(2)),
+                    e_start + fx.Int32(4 * KV_TILE_TOKENS),
+                    kv_end,
+                )
                 ps = p_scale_of(sh)
                 v0 = load_v_chunk(kv_slot_rel(cur), 0)
                 _wait_vmcnt(0)
@@ -1531,7 +1653,8 @@ def _launch_pp8_impl(
                 # P); PV(k), ids of tile k+4, QK(k+1) with the refill DMAs of slot
                 # cur behind its MFMAs.
                 p_pre = read_p()
-                if const_expr(not exact_softmax):
+                # The exact step has no rollback state.
+                if const_expr(not exact_softmax):  # noqa: SIM102
                     if lds_read_b32(ov_g0_addr) != fx.Int32(0):
                         write_local_max(sc)
                         _barrier()
@@ -1545,16 +1668,42 @@ def _launch_pp8_impl(
                         p_pre = read_p()
                         ps = p_scale_of(sh)
                 ot, kq = accumulate_pv(
-                    kv_slot_rel(cur), sh, ot, v0_prefetched=v0, k_pre_slot=kv_slot_rel(nxt),
-                    cols=cs, p_pre=p_pre, p_scale=ps,
+                    kv_slot_rel(cur),
+                    sh,
+                    ot,
+                    v0_prefetched=v0,
+                    k_pre_slot=kv_slot_rel(nxt),
+                    cols=cs,
+                    p_pre=p_pre,
+                    p_scale=ps,
                 )
                 if e_ids < kv_end:
                     issue_page_indices(e_ids, slot4(k))
                 if const_expr(fast_path):
-                    sc = qk_and_max(nxt, e_next, False, vm_lo, vm_hi, write_m=False, cols=cs, kq_pre=kq, cols_start=PV_DMA_COUNT)
+                    sc = qk_and_max(
+                        nxt,
+                        e_next,
+                        False,
+                        vm_lo,
+                        vm_hi,
+                        write_m=False,
+                        cols=cs,
+                        kq_pre=kq,
+                        cols_start=PV_DMA_COUNT,
+                    )
                 else:
                     if e_next < kv_end:
-                        sc = qk_and_max(nxt, e_next, True, vm_lo, vm_hi, write_m=False, cols=cs, kq_pre=kq, cols_start=PV_DMA_COUNT)
+                        sc = qk_and_max(
+                            nxt,
+                            e_next,
+                            True,
+                            vm_lo,
+                            vm_hi,
+                            write_m=False,
+                            cols=cs,
+                            kq_pre=kq,
+                            cols_start=PV_DMA_COUNT,
+                        )
                     else:
                         fire_pairs(cs)
                 _setprio(0)
@@ -1566,7 +1715,11 @@ def _launch_pp8_impl(
                 rm, rf, rs, sh, ot, v0, vm_lo, vm_hi = unpack_g1(st)
                 cur = k & fx.Int32(1)
                 nxt = cur ^ fx.Int32(1)
-                o_start = kv_start + fx.Int32(KV_TILE_TOKENS) + k * fx.Int32(2 * KV_TILE_TOKENS)
+                o_start = (
+                    kv_start
+                    + fx.Int32(KV_TILE_TOKENS)
+                    + k * fx.Int32(2 * KV_TILE_TOKENS)
+                )
                 o_next = o_start + fx.Int32(2 * KV_TILE_TOKENS)
                 o_ids = o_start + fx.Int32(4 * KV_TILE_TOKENS)
                 # Phase B (prio=1): PV(k-1), ids of tile k+2, QK(k) with the refill
@@ -1577,19 +1730,42 @@ def _launch_pp8_impl(
                     p_pre = read_p()
                     cs = prep_cols(nxt, slot4(k + fx.Int32(1)), o_next, kv_end)
                     ot, kq = accumulate_pv(
-                        kv_slot_rel(nxt), sh, ot, v0_prefetched=v0, k_pre_slot=kv_slot_rel(cur),
-                        cols=cs, p_pre=p_pre, p_scale=vm_lo,
+                        kv_slot_rel(nxt),
+                        sh,
+                        ot,
+                        v0_prefetched=v0,
+                        k_pre_slot=kv_slot_rel(cur),
+                        cols=cs,
+                        p_pre=p_pre,
+                        p_scale=vm_lo,
                     )
                 if o_ids < kv_end:
                     issue_page_indices(o_ids, slot4(k + fx.Int32(2)))
                 if const_expr(fast_path):
-                    sc = qk_and_max(cur, o_start, False, vm_lo, vm_hi, write_m=False, cols=cs, kq_pre=kq, cols_start=PV_DMA_COUNT)
+                    sc = qk_and_max(
+                        cur,
+                        o_start,
+                        False,
+                        vm_lo,
+                        vm_hi,
+                        write_m=False,
+                        cols=cs,
+                        kq_pre=kq,
+                        cols_start=PV_DMA_COUNT,
+                    )
                 else:
                     if o_start < kv_end:
                         sc = qk_and_max(
-                            cur, o_start, True, vm_lo, vm_hi, write_m=exact_softmax,
-                            cols=cs, kq_pre=None if exact_softmax else kq,
-                            cols_start=PV_DMA_COUNT, ids_slot=slot4(k),
+                            cur,
+                            o_start,
+                            True,
+                            vm_lo,
+                            vm_hi,
+                            write_m=exact_softmax,
+                            cols=cs,
+                            kq_pre=None if exact_softmax else kq,
+                            cols_start=PV_DMA_COUNT,
+                            ids_slot=slot4(k),
                         )
                     else:
                         if const_expr(not exact_softmax):
@@ -1597,7 +1773,8 @@ def _launch_pp8_impl(
                 _setprio(0)
                 _barrier()
                 b4 = read_bias(slot4(k))
-                if const_expr(not exact_softmax):
+                # Keep the flag read inside the trace-time branch.
+                if const_expr(not exact_softmax):  # noqa: SIM102
                     if lds_read_b32(ov_g0_addr) != fx.Int32(0):
                         _barrier()
                         _barrier()
@@ -1622,7 +1799,13 @@ def _launch_pp8_impl(
                     if o_start < kv_end:
                         sc = add_bias(sc, b4)
                         rs = softmax_frozen_and_write_p(
-                            sc, rm, rf, rs, sh, score_scales, ov_g1_addr,
+                            sc,
+                            rm,
+                            rf,
+                            rs,
+                            sh,
+                            score_scales,
+                            ov_g1_addr,
                         )
                         v0 = load_v_chunk(kv_slot_rel(cur), 0)
                         _wait_vmcnt(0)
@@ -1653,16 +1836,34 @@ def _launch_pp8_impl(
             init_rf = [neg_inf for _ in range_constexpr(m)]
             init_rs = [fx.Float32(0.0) for _ in range_constexpr(m)]
             init_sh = [fx.Float32(0.0) for _ in range_constexpr(m)]
-            init_ot = [fx.full(16, 0.0, fx.Float32) for _ in range_constexpr(PV_LOCAL_DC)]
+            init_ot = [
+                fx.full(16, 0.0, fx.Float32) for _ in range_constexpr(PV_LOCAL_DC)
+            ]
             init_v0 = fx.full(8, 0, fx.Int32)
             final_rf, final_rs, final_ot = init_rf, init_rs, init_ot
 
             if is_g0:
                 _setprio(1)
-                sc0 = qk_and_max(fx.Int32(0), kv_start, True, vm0_lo, vm0_hi, write_m=True, ids_slot=fx.Int32(0))
+                sc0 = qk_and_max(
+                    fx.Int32(0),
+                    kv_start,
+                    True,
+                    vm0_lo,
+                    vm0_hi,
+                    write_m=True,
+                    ids_slot=fx.Int32(0),
+                )
                 _setprio(0)
                 _barrier()
-                state0 = init_rm + init_rf + init_rs + init_sh + sc0 + init_ot + [vm0_lo, vm0_hi]
+                state0 = (
+                    init_rm
+                    + init_rf
+                    + init_rs
+                    + init_sh
+                    + sc0
+                    + init_ot
+                    + [vm0_lo, vm0_hi]
+                )
                 state0 = g0_step(state0, fx.Int32(0), False, exact_softmax=True)
                 avail_g0 = mask_from - kv_start - fx.Int32(3 * KV_TILE_TOKENS)
                 raw_g0 = (avail_g0 >= fx.Int32(0)).select(
@@ -1678,7 +1879,8 @@ def _launch_pp8_impl(
                     state0 = g0_step(state0, fx.Int32(k), False, exact_softmax=False)
                 # group 1's rollback check of its last step (the in-step checks
                 # sit at the start of the next step)
-                if n_steps >= fx.Int32(2):
+                # Keep the LDS read inside the step-count guard.
+                if n_steps >= fx.Int32(2):  # noqa: SIM102
                     if lds_read_b32(ov_g1_addr) != fx.Int32(0):
                         _barrier()
                         _barrier()
@@ -1686,7 +1888,14 @@ def _launch_pp8_impl(
             else:
                 _setprio(1)
                 _barrier()
-                state1 = init_rm + init_rf + init_rs + init_sh + init_ot + [init_v0, vm0_lo, vm0_hi]
+                state1 = (
+                    init_rm
+                    + init_rf
+                    + init_rs
+                    + init_sh
+                    + init_ot
+                    + [init_v0, vm0_lo, vm0_hi]
+                )
                 state1 = g1_step(state1, fx.Int32(0), False, exact_softmax=True)
                 hi1 = (n_tiles - fx.Int32(2)) >> 1
                 hi2 = (mask_from - kv_start) >> 7
@@ -1711,7 +1920,6 @@ def _launch_pp8_impl(
                 _, final_rf, final_rs, _, final_ot, _, _, _ = unpack_g1(state1)
 
             return final_rf, final_rs, final_ot
-
 
         merge_lane = lds_addr0 + lw * MERGE_BYTES_PER_WAVE + lane * 16
         stage_base = lds_addr0 + 2 * kv_tile_bytes + lw * STAGE_BYTES_PER_WAVE
@@ -1797,7 +2005,6 @@ def _launch_pp8_impl(
                     (ref_g + fmath.log2(tot_sum)) * fx.Float32(LN2), neg_inf
                 )
 
-
                 def store_output(rsrc, row_base, as_bf16):
                     elem_bytes = 2 if as_bf16 else 4
                     pitch = STAGE_COLUMNS * elem_bytes + 16
@@ -1836,9 +2043,7 @@ def _launch_pp8_impl(
                                     vals = vals.bitcast(fx.Int32)
                                 fx.ptr_store(
                                     vals,
-                                    lds_ptr(
-                                        staging + (c * 32 + quad * 8) * elem_bytes
-                                    ),
+                                    lds_ptr(staging + (c * 32 + quad * 8) * elem_bytes),
                                 )
                         for k in range_constexpr(32 // rows_per_store):
                             row = k * rows_per_store + read_row
@@ -1862,11 +2067,14 @@ def _launch_pp8_impl(
                         rocdl.sched_barrier(0)
 
                 def store_lse(rsrc, row_base):
-                    if (lw == fx.Int32(0)) & (half == fx.Int32(0)):
-                        if l32 < rows_in_item:
-                            buffer_ops.buffer_store(
-                                lse_val, rsrc, row_base * num_q_heads + l32
-                            )
+                    if (
+                        (lw == fx.Int32(0))
+                        & (half == fx.Int32(0))
+                        & (l32 < rows_in_item)
+                    ):
+                        buffer_ops.buffer_store(
+                            lse_val, rsrc, row_base * num_q_heads + l32
+                        )
 
                 if partial_qo_loc >= fx.Int32(0):
                     store_output(split_rsrc_f(), partial_qo_loc, bool(split_bf16))
@@ -1976,15 +2184,35 @@ def launch_mla_pagesize1_fp8_fp8_pp8(
     qk_rope_head_dim: fx.Constexpr[int] = 64,
 ):
     _launch_pp8_impl(
-        ptr_r, ptr_lse, ptr_final, ptr_final_lse, ptr_q, ptr_kv,
-        kv_page_indices, work_indptr, work_info_set, q_scale, kv_scale,
-        softmax_scale, num_pages, num_page_indices, total_q, num_split_rows,
-        num_q_heads, max_seqlen_q, causal, write_final_lse, q_bf16, num_cus,
-        stream, split_bf16, mask_keys, qk_rope_head_dim,
+        ptr_r,
+        ptr_lse,
+        ptr_final,
+        ptr_final_lse,
+        ptr_q,
+        ptr_kv,
+        kv_page_indices,
+        work_indptr,
+        work_info_set,
+        q_scale,
+        kv_scale,
+        softmax_scale,
+        num_pages,
+        num_page_indices,
+        total_q,
+        num_split_rows,
+        num_q_heads,
+        max_seqlen_q,
+        causal,
+        write_final_lse,
+        q_bf16,
+        num_cus,
+        stream,
+        split_bf16,
+        mask_keys,
+        qk_rope_head_dim,
     )
 
 
 launch_mla_pagesize1_fp8_fp8_pp8.compile_hints = {
     "waves_per_eu": 2,
 }
-

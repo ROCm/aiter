@@ -81,12 +81,12 @@ HK: device time from the Gluon PR's table (rocprofv3, sum of kernel medians).
 
 ## Status
 
-- Faster than HK on all ticket shapes from 1 to 16384 queries (0.56-0.77x of
-  HK's time). Against the Gluon fast path (with masks for masked ids): ahead at
+- Faster than HK on the measured 8 MiB ticket shapes from 1 to 16384 queries
+  (0.56-0.77x of HK's time). Against the Gluon fast path (with masks for masked ids): ahead at
   512 queries, 6-10% behind from 2048 queries, behind at 1 query (fixed start
   cost per work item). Pools past 4 GiB (the 5 GiB ticket pool) are not
   supported yet: the gather offsets are 32-bit.
-- K3: faster than HK at 2k context, slower at 128k (3 workgroups per request read
-  the same KV through L2).
+- K3 results use different timing methods for PP8 and HK. They do not establish
+  a speedup over HK. Three workgroups per request read the same KV through L2.
 - Remaining stalls (ATT): P latency after each phase barrier, the PV V^T waits,
   and the work-item prologue.
