@@ -23,6 +23,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.utility import dtypes
 
@@ -3583,7 +3584,6 @@ def compile_mega_moe_stage1(
     G2_CLASS_BYTE = 32
     G2_FAST_NEXT = bool(_s2.get("g2_fast_next", 0))
     G2_FRESH = bool(_s2.get("g2_fresh", 0))
-    assert not G2_SKIP_PAD or G2_CLASS_BYTE + MAX_G2_M_BLOCKS <= n_scale_bytes
     # g2_scale_stage: GEMM2 row scales go through a rank-local staging buffer (16 bytes per row and n-block,
     # s2_scale_stage) and leave once per row from the m-block's closing unit.
     if _s2.get("g2_scale_stage", 0):
@@ -3625,6 +3625,27 @@ def compile_mega_moe_stage1(
     if SH:
         lds_pool_bytes = max(lds_pool_bytes, v41_shared_lds_bytes(
             model_dim=model_dim, inter_dim=inter_dim, bm=SH_BM, g1_cols=SH_G1_COLS, nw=NUM_WAVES))
+    # LDS layout: pool (GEMM1 A double buffer + C-shuffle, dispatch words, the GEMM2 body) and A_scale. By default
+    # A_scale holds the GEMM1 tile's A scales, then the CTL_* words; GEMM2 keeps its claim scratch words and (with
+    # g2_skip_pad) its m-block class bytes in the A-scale bytes, which only GEMM1 tiles use.
+    # g1_as_pool: when that layout passes the LDS (hidden 7168 with g1_fold_tail: a 131,072-byte FP32 GEMM2 C-shuffle
+    # pool plus 160 rows of 224 scale bytes), the GEMM1 A scales live in the pool past the GEMM1 A double buffer,
+    # which is all a GEMM1 K-loop uses of it; the tile's C-shuffle overwrites them only after the barrier ending its
+    # K-loop (no scale read after it), and the next tile stages them after the barrier ending the C-shuffle, the
+    # barrier its A copies already need. A_scale keeps the GEMM2 scratch and class bytes and the control words.
+    G1_AS_ROWS = sort_block_m + (G1_SHORT_ROWS if G1_FOLD else 0)
+    G1_AS_OFF = 2 * G1_AS_ROWS * A_K_STEP_BYTES
+    lds_max = get_lds_capacity_bytes(arch)
+    G1_AS_POOL = lds_pool_bytes + n_scale_bytes + ctl_words * 4 > lds_max
+    if G1_AS_POOL:
+        lds_pool_bytes = max(lds_pool_bytes, G1_AS_OFF + n_scale_bytes)
+        ctl_byte_off = ceildiv(G2_CLASS_BYTE + (MAX_G2_M_BLOCKS if G2_SKIP_PAD else 0), 4) * 4
+    else:
+        ctl_byte_off = n_scale_bytes
+        assert not G2_SKIP_PAD or G2_CLASS_BYTE + MAX_G2_M_BLOCKS <= n_scale_bytes
+    a_scale_bytes = ctl_byte_off + ctl_words * 4
+    if lds_pool_bytes + a_scale_bytes > lds_max:
+        raise ValueError(f"large-input kernel LDS: pool {lds_pool_bytes} + A-scale {a_scale_bytes} B > {lds_max} B")
     G1_OUT_CACHE = 17
     # Every Stage2/Combine spec field is part of the JIT identity.
     S2_KEY = hashlib.sha1(
@@ -3703,7 +3724,7 @@ def compile_mega_moe_stage1(
     @fx.struct
     class SharedStorage:
         pool: fx.Array[fx.Int8, lds_pool_bytes, 16]
-        A_scale: fx.Array[fx.Int8, n_scale_bytes + ctl_words * 4, 16]
+        A_scale: fx.Array[fx.Int8, a_scale_bytes, 16]
 
     swiglu_suffix = "" if swiglu_limit <= 0 else f"_sl{str(float(swiglu_limit)).replace('.', 'p')}"
     kernel_name = (
@@ -3842,7 +3863,11 @@ def compile_mega_moe_stage1(
         a_buf = lds.pool
         a_scale_lds = lds.A_scale
         # Thread-0-private control words past the A-scale bytes (CTL_* word indices).
-        ctl = fx.recast_iter(fx.Int32, a_scale_lds.ptr) + n_scale_bytes // 4
+        ctl = fx.recast_iter(fx.Int32, a_scale_lds.ptr) + ctl_byte_off // 4
+        # The GEMM1 tiles' A scales (g1_as_pool: in the pool past the GEMM1 A double buffer).
+        g1_as_lds = (
+            _LdsF32View(fx.recast_iter(fx.Int8, lds.pool.ptr) + G1_AS_OFF) if const_expr(G1_AS_POOL) else a_scale_lds
+        )
         c_tile = _LdsF32View(fx.recast_iter(fx.Float32, lds.pool.ptr))
         disp_rsrc = ptr_buf_tensor(addr_disp, fx.Int64)
         parity_rsrc = ptr_buf_tensor(addr_parity, fx.Int32)
@@ -4606,7 +4631,7 @@ def compile_mega_moe_stage1(
             x_tensor=x, w_rsrc=w_rsrc,
             sw_rsrc=sw_rsrc, sx_rsrc=sx_rsrc, out_rsrc=out_rsrc, os_rsrc=os_rsrc,
             trb_rsrc=trb_rsrc, tib_rsrc=trb_rsrc, expert_rsrc=expert_rsrc, out_tensor=out,
-            a_buf=a_buf, a_scale_lds=a_scale_lds, c_tile=c_tile,
+            a_buf=a_buf, a_scale_lds=g1_as_lds, c_tile=c_tile,
             model_dim=model_dim, inter_dim=inter_dim, sort_block_m=sort_block_m,
             tile_n=tile_n, num_waves=NUM_WAVES, n_per_wave=n_per_wave, wave_id=wave_id,
             m_repeat=M_REPEAT, num_acc_n=NUM_ACC_N, a_k_step_bytes=A_K_STEP_BYTES,
@@ -4627,7 +4652,7 @@ def compile_mega_moe_stage1(
                     x_tensor=x, w_rsrc=w_rsrc,
                     sw_rsrc=sw_rsrc, sx_rsrc=sx_rsrc, out_rsrc=out_rsrc, os_rsrc=os_rsrc,
                     trb_rsrc=trb_rsrc, tib_rsrc=trb_rsrc, expert_rsrc=expert_rsrc, out_tensor=out,
-                    a_buf=a_buf, a_scale_lds=a_scale_lds, c_tile=c_tile,
+                    a_buf=a_buf, a_scale_lds=g1_as_lds, c_tile=c_tile,
                     model_dim=model_dim, inter_dim=inter_dim, sort_block_m=sort_block_m,
                     tile_n=tile_n, num_waves=NUM_WAVES, n_per_wave=n_per_wave, wave_id=wave_id,
                     m_repeat=M_REPEAT, num_acc_n=NUM_ACC_N, a_k_step_bytes=A_K_STEP_BYTES,
@@ -4650,7 +4675,7 @@ def compile_mega_moe_stage1(
                 x_tensor=x, w_rsrc=w_rsrc,
                 sw_rsrc=sw_rsrc, sx_rsrc=sx_rsrc, out_rsrc=out_rsrc, os_rsrc=os_rsrc,
                 trb_rsrc=trb_rsrc, tib_rsrc=trb_rsrc, expert_rsrc=expert_rsrc, out_tensor=out,
-                a_buf=a_buf, a_scale_lds=a_scale_lds, c_tile=c_tile,
+                a_buf=a_buf, a_scale_lds=g1_as_lds, c_tile=c_tile,
                 model_dim=model_dim, inter_dim=inter_dim, sort_block_m=sort_block_m,
                 tile_n=tile_n, num_waves=NUM_WAVES, n_per_wave=n_per_wave, wave_id=wave_id,
                 m_repeat=M_REPEAT, num_acc_n=NUM_ACC_N, a_k_step_bytes=A_K_STEP_BYTES,
@@ -4670,7 +4695,7 @@ def compile_mega_moe_stage1(
                 x_tensor=x, w_rsrc=w_rsrc,
                 sw_rsrc=sw_rsrc, sx_rsrc=sx_rsrc, out_rsrc=out_rsrc, os_rsrc=os_rsrc,
                 trb_rsrc=trb_rsrc, tib_rsrc=trb_rsrc, expert_rsrc=expert_rsrc, out_tensor=out,
-                a_buf=a_buf, a_scale_lds=a_scale_lds, c_tile=c_tile,
+                a_buf=a_buf, a_scale_lds=g1_as_lds, c_tile=c_tile,
                 model_dim=model_dim, inter_dim=inter_dim, sort_block_m=sort_block_m,
                 tile_n=tile_n, num_waves=NUM_WAVES, n_per_wave=n_per_wave, wave_id=wave_id,
                 m_repeat=M_REPEAT, num_acc_n=NUM_ACC_N, a_k_step_bytes=A_K_STEP_BYTES,
