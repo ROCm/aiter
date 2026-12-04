@@ -877,7 +877,9 @@ def test_decode_mixed_node():
     backends = (None, topk.BACKEND_SINGLE)
     if wave_size_of(torch.cuda.current_device()) == 64:
         backends += (topk.BACKEND_ADAPTIVE,)
-    with mock.patch.object(chip_info, "get_cu_num_custom_op", side_effect=mixed):
+    on_mixed = mock.patch.object(chip_info, "_shared_cu_num", return_value=None)
+    probe = mock.patch.object(chip_info, "get_cu_num_custom_op", side_effect=mixed)
+    with on_mixed, probe as cu_num_probe:
         for backend in backends:
             out = torch.full((rows, top_k), -7, dtype=torch.int32, device="cuda")
             flydsl_decode_host._decode_with_backend(
@@ -896,6 +898,10 @@ def test_decode_mixed_node():
             )
             torch.cuda.synchronize()
             assert torch.equal(out.long(), want), backend
+        assert cu_num_probe.call_count == 0
+        with contextlib.suppress(AssertionError):
+            chip_info.get_cu_num()
+        assert cu_num_probe.call_count == 1
     print("[decode_mixed_node] PASS")
 
 
