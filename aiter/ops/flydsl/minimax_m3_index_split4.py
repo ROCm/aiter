@@ -60,8 +60,8 @@ scorer, plus rows <= TK_MAX_ROWS; its receive buffer (128 x width x 4 B: 0.8 MB
 at a 196K-token bound, 8 MB at 2M) is made, filled and its kernels compiled and
 run once at the first eager call of a shape class (a collective), and a capture
 without it falls back (returns False). That setup runs kernels on the shape
-class's buffers, so it must not overlap another host thread's calls on them (a
-serving engine's single-threaded warm-up).
+class's buffers, holding their lock, so another host thread's calls on them
+wait for it.
 """
 
 import ctypes
@@ -303,7 +303,7 @@ class Split4Buffers:
         # under it, so two threads never interleave on the counter, the flags, the
         # index-q mailbox or the score buffer. Across ranks the calls must still
         # come in the same order (the threads' own schedule, e.g. TBO's yields).
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()  # re-entered by the fused setup
         # the fused top-16's MARKER receive buffer (``_create_marker``): False
         # until a first eager top-16 call makes it, None once refused
         self.mark = False
@@ -977,7 +977,10 @@ def minimax_m3_index_split4_topk(
     if buf.mark is False:
         with _BUFFERS_LOCK:
             if buf.mark is False and not torch.cuda.is_current_stream_capturing():
-                _create_marker(buf, tp)
+                # hold the launches of other host threads on this shape class
+                # until the setup (a collective with launches) is done
+                with buf.lock:
+                    _create_marker(buf, tp)
     if buf.mark is None or buf.mark is False:
         return False  # refused, or a capture before the first eager call
     page_stride = _page_stride(k_data, k_scale, block_table)
