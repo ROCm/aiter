@@ -8,7 +8,9 @@ import torch
 from aiter import logger
 from aiter.ops.triton.rope.q_rope_mxfp4_quant import q_rope_mxfp4_quant
 from aiter.ops.triton.utils._triton.arch_info import get_arch
-from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import RotatingBufferBench
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
+)
 
 
 def make_inputs(tokens):
@@ -17,7 +19,13 @@ def make_inputs(tokens):
     weights = torch.randn(32, 5120, device="cuda", dtype=torch.bfloat16) / 64
     positions = torch.arange(tokens, device="cuda")
     angles = torch.randn(tokens, 32, device="cuda", dtype=torch.float32)
-    return q, hidden, weights, positions, torch.cat((angles.cos(), angles.sin()), dim=-1)
+    return (
+        q,
+        hidden,
+        weights,
+        positions,
+        torch.cat((angles.cos(), angles.sin()), dim=-1),
+    )
 
 
 def main():
@@ -29,7 +37,7 @@ def main():
     bencher = RotatingBufferBench()
     bencher.min_pool_len = bencher.max_pool_len = 8
     keys = ("q", "hidden", "weights_proj", "positions", "cos_sin_cache")
-    for tokens in (8, 128, 256, 512, 1024, 2048, 2560, 3072, 4096, 8192, 16384):
+    for tokens in (8, 16, 32, 64, 96, 128):
         bencher.build_pool([partial(make_inputs, tokens)], [keys])
         base_us = 1000 * bencher.bench(baseline, kernels_per_graph=64)
         tuned_us = 1000 * bencher.bench(tuned, kernels_per_graph=64)

@@ -58,9 +58,7 @@ def q_rope_mxfp4_quant(
         cos_sin_cache: [max_pos, rope_dim], the cos half then the sin half.
         weights: optional pre-projected [T, H] per-head weights.
         weights_scale: multiplied into the weights.
-        hidden: optional [T, K] projection input, unit last stride. The gfx1250
-            BF16 projection with K=5120 and unit scale uses a separate GEMM
-            for large batches.
+        hidden: optional [T, K] projection input, unit last stride.
         weights_proj: optional [H, K] head-major projection, unit last stride.
         proj_block_k: K tile of the in-kernel projection; must divide K.
             Defaults to a shape-specific tile on gfx1250 or 256 otherwise.
@@ -152,9 +150,17 @@ def q_rope_mxfp4_quant(
         dtype=torch.uint8,
         device=q.device,
     )
+    weights_out = None
+    if weights is not None or project:
+        weights_out = torch.empty(
+            (num_tokens, num_heads), dtype=weights_dtype, device=q.device
+        )
+    if num_tokens == 0:
+        return q_fp4, q_scale, weights_out
+
+    block_h, num_warps = _launch_config(num_tokens, num_heads, head_size)
     if (
         project
-        and num_tokens > 0
         and default_proj_block_k
         and num_heads == 32
         and head_size == 128
@@ -170,29 +176,8 @@ def q_rope_mxfp4_quant(
         config = get_q_rope_mxfp4_config(num_tokens)
     else:
         config = {}
-    split_projection = config.get("split_projection", False)
-    weights_out = None
-    if split_projection:
-        from aiter.tuned_gemm import tgemm
-
-        # Return the GEMM output directly. The Triton launch only quantizes Q.
-        weights_out = tgemm.mm(
-            hidden.contiguous(), weights_proj.contiguous(), otype=weights_dtype
-        )
-        project = False
-        proj_in = 0
-        hidden = weights_proj = None
-    elif weights is not None or project:
-        weights_out = torch.empty(
-            (num_tokens, num_heads), dtype=weights_dtype, device=q.device
-        )
-    if num_tokens == 0:
-        return q_fp4, q_scale, weights_out
-
-    block_h, num_warps = _launch_config(num_tokens, num_heads, head_size)
     accumulate_lanes = "block_k" in config
     if accumulate_lanes:
-        block_h = config["block_h"]
         proj_block_k = config["block_k"]
         num_warps = config["num_warps"]
     _q_rope_mxfp4_quant_kernel[(num_tokens, triton.cdiv(num_heads, block_h))](
@@ -211,8 +196,8 @@ def q_rope_mxfp4_quant(
         weights,
         0 if weights is None else weights.stride(0),
         weights_scale,
-        None if split_projection else weights_out,
-        0 if split_projection or weights_out is None else weights_out.stride(0),
+        weights_out,
+        0 if weights_out is None else weights_out.stride(0),
         hidden,
         0 if hidden is None else hidden.stride(0),
         weights_proj,

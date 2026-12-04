@@ -258,7 +258,7 @@ def test_q_quant_weights_dtype(num_tokens, num_heads, weights_dtype, project):
 
 @pytest.mark.parametrize(
     "num_tokens, pad",
-    [(128, 0), (256, 0), (512, 0), (1024, 0), (2560, 0), (3072, 0), (3072, 8)],
+    [(8, 0), (128, 0), (128, 8), (129, 0)],
 )
 @pytest.mark.skipif(arch_info.get_arch() != "gfx1250", reason="gfx1250 only")
 def test_q_quant_tuned_bf16_projection(num_tokens, pad):
@@ -275,7 +275,7 @@ def test_q_quant_tuned_bf16_projection(num_tokens, pad):
         "weights_proj": weights_proj,
         "weights_dtype": torch.bfloat16,
     }
-    q_ref, scale_ref, _ = q_rope_mxfp4_quant(
+    q_ref, scale_ref, weights_ref = q_rope_mxfp4_quant(
         q, positions, cos_sin, proj_block_k=256, **kwargs
     )
     q_out, scale_out, weights = q_rope_mxfp4_quant(q, positions, cos_sin, **kwargs)
@@ -283,6 +283,8 @@ def test_q_quant_tuned_bf16_projection(num_tokens, pad):
     assert torch.equal(scale_out, scale_ref)
     ref = (hidden.float() @ weights_proj.float().T).bfloat16()
     torch.testing.assert_close(weights, ref, rtol=0.008, atol=2e-5)
+    if num_tokens == 129:
+        assert torch.equal(weights, weights_ref)
 
 
 def test_q_quant_rejects_an_unsupported_weights_dtype():
