@@ -560,7 +560,11 @@ def _ring_drive(
             due()
             return True
         user_data["ring_due"] = due
-        user_data["ring_refilling"] = refilling
+        # LIVE, not the fragment's entry value. The burst for this fragment is placed by
+        # the tap in gap 0, so ``issued`` is already final by gap 1; re-reading it lets a
+        # duty gated on "the ring is done refilling" land ONE wmma after the last ds_load
+        # instead of waiting for the next fragment's first gap.
+        user_data["ring_refilling"] = issued < num_ld
         user_data["emitted"] = False
         user_data["groups"] = []
         tap(w, wmma_cycles, wmma_cycles, user_data)
