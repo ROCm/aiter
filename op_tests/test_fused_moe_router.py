@@ -1745,6 +1745,9 @@ def test_shared_supported_gate():
     assert not ask(64, 1)
     assert not ask(0, 0)
     assert not ask(topk, 0, doweight_stage1=True)
+    assert not ask(topk, 0, swiglu_limit=7.0)
+    assert ask(topk, 0, swiglu_limit=0)
+    assert ask(topk, 0, swiglu_limit=float("inf"))
 
 
 @pytest.mark.parametrize("n_shared", [0, 1])

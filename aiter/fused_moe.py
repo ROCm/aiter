@@ -2120,6 +2120,7 @@ def fused_moe_router_supported(
     expert_mask: torch.Tensor | None = None,
     num_fused_shared_experts: int = 0,
     global_num_experts: int | None = None,
+    swiglu_limit: float | None = None,
 ) -> bool:
     """Whether :func:`fused_moe_router` can serve this call.
 
@@ -2133,6 +2134,7 @@ def fused_moe_router_supported(
         global_num_experts: the gating width. Pass it with `expert_mask`; if
             omitted, it is derived assuming the mask holds
             global_expert + num_fused_shared_experts + 1 entries.
+        swiglu_limit: the caller's SiLU clamp; any clamp declines.
     """
     # global_E is the gating row stride. The shape fallbacks below are exact
     # only while num_redundant_experts == 0. The mask spans every emitted id --
@@ -2163,6 +2165,8 @@ def fused_moe_router_supported(
         and num_expert_group == 1
         and topk_group == 1
         and not doweight_stage1
+        # GEMM1 here is picked and launched without the SiLU clamp.
+        and normalize_swiglu_limit(swiglu_limit) is None
         and 1 <= topk
         and topk + n_shared <= FUSED_MOE_ROUTER_MAX_TOPK
         # Mirror the entry's expert-count checks. topk is global, so it goes
@@ -2245,6 +2249,7 @@ def fused_moe_router(
     shared_expert_weight: float = 1.0,
     ep_rank: int = 0,
     ep_size: int = 1,
+    swiglu_limit: float | None = None,
 ) -> torch.Tensor:
     """MoE forward that routes internally, replacing the 4-kernel preamble.
 
@@ -2279,6 +2284,7 @@ def fused_moe_router(
         ep_size: EP world size. Shared weights are replicated per rank, so
             token ownership round-robins over it to keep the post-MoE
             all-reduce from summing ``ep_size`` copies of the shared output.
+        swiglu_limit: SiLU clamp; only None, 0 or inf (no clamp) is supported.
 
     Returns:
         ``[M, model_dim]`` output in ``dtype`` (default ``hidden_states``').
@@ -2392,6 +2398,9 @@ def fused_moe_router(
         dtype == dtypes.bf16
     ), f"fused_moe_router: moe_buf is zero-filled as bf16, got out {dtype=}"
     assert bias1 is None and bias2 is None, "fused_moe_router: swiglu bias is not fused"
+    assert (
+        normalize_swiglu_limit(swiglu_limit) is None
+    ), f"fused_moe_router: {swiglu_limit=} is not applied"
     # The mask spans every id the router can emit; shorter is a real bug.
     assert expert_mask is None or expert_mask.numel() >= E_tot, (
         f"fused_moe_router: expert_mask has {expert_mask.numel()} entries, "
