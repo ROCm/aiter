@@ -80,6 +80,14 @@ writes a row `impl__<backend>__<config>` only where a backend is faster:
   cleared). Its rows also serve expert-parallel calls (`expert_mask`,
   `num_local_tokens`) and FP8 activations that come with their `a1_scale`.
 
+A candidate replaces a shape's row only if its output's calc_diff (1 - cosine
+similarity in float64, as in the op tests) against the torch reference is at
+most `--e2e_max_calc_diff` (default 1e-3) and it is at least
+`--min_improvement_pct` (default 3%) faster than the baseline; a baseline that
+fails the reference check is replaced by the fastest valid candidate. With
+`-o2`, every timed call (baselines included) is written with its `e2e_us`,
+`err_ratio`, `calc_diff` and gain.
+
 With `--ep-size N`, every timed call runs on rank 0 of N-way expert parallelism:
 `token` is the dispatch buffer row count, `expert` the local expert count, and
 only the received rows (`num_local_tokens`) are checked. To compare against
@@ -110,7 +118,7 @@ python3 csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py \
 - **Default**: `""` (empty string)
 - **Description**: Optional output file to store **all** tuning results (not just the best ones). Useful for profiling and analyzing all kernel candidates.
 
-This option applies to ordinary fMoE tuning.
+This option applies to ordinary fMoE tuning and to `--e2e_tune`.
 
 **Example**:
 ```bash

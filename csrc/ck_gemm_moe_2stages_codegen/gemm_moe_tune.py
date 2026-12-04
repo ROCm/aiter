@@ -1050,6 +1050,14 @@ class FmoeTuner(TunerCommon):
             "the same seed, global expert count, topk and token, the routes "
             "equal the bench's when the global expert count is a multiple of topk.",
         )
+        self.parser.add_argument(
+            "--e2e_max_calc_diff",
+            type=float,
+            default=1e-3,
+            help="With --e2e_tune: largest calc_diff (1 - cosine similarity in "
+            "float64, as in the op tests) of a candidate's output against the "
+            "torch reference; candidates above it are not written.",
+        )
 
     def parse_args(self) -> argparse.Namespace:
         args = super().parse_args()
@@ -5708,6 +5716,7 @@ class FmoeTuner(TunerCommon):
                     swiglu_limit=swiglu_limit,
                 )
                 out, ref = out[:valid_rows], ref[:valid_rows]
+                logits_diff = float("nan")
                 if not _all_finite(out) or not _all_finite(ref):
                     diag = tensor_compare_diagnostics(ref, out)
                     status = f"error:nonfinite output or reference; {diag}"
@@ -5727,8 +5736,9 @@ class FmoeTuner(TunerCommon):
                     # judges these paths by cosine similarity (logits_diff) instead,
                     # so accept a shape if either metric passes. A genuinely wrong
                     # (uncorrelated) kernel still has large logits_diff and fails.
-                    _x = out.to(dtypes.fp32)
-                    _y = ref.to(dtypes.fp32)
+                    # calc_diff of the op tests: 1 - cosine similarity in float64.
+                    _x = out.to(torch.float64)
+                    _y = ref.to(torch.float64)
                     _den = (_x * _x + _y * _y).sum()
                     logits_diff = (
                         float(1.0 - (2.0 * (_x * _y).sum() / _den).item())
@@ -5753,6 +5763,7 @@ class FmoeTuner(TunerCommon):
                         "kernel_us": kernel_us,
                         "status": status,
                         "err_ratio": err_ratio,
+                        "calc_diff": logits_diff,
                     }
                 )
             except AssertionError as e:
@@ -7014,6 +7025,9 @@ class FmoeTuner(TunerCommon):
         """
         Choosing best kernels based on (stage1_us + stage2_us) or (single_stage_us)
         may overlook some overheads between stages, and this e2e tune is a complement.
+        A candidate replaces a valid baseline only if its calc_diff against the torch
+        reference is at most --e2e_max_calc_diff and it is at least
+        --min_improvement_pct faster.
         """
         from functools import partial
 
@@ -7024,6 +7038,8 @@ class FmoeTuner(TunerCommon):
             run_flydsl_moe_gfx942,
         )
 
+        min_gain_pct = args.min_improvement_pct
+        max_calc_diff = args.e2e_max_calc_diff
         # Without the output file yet the baseline is what fused_moe runs today:
         # a missing table would fail every baseline and admit any candidate.
         out_file = self.get_out_file(args.tune_file)
@@ -7033,10 +7049,13 @@ class FmoeTuner(TunerCommon):
             config_file=out_file if os.path.exists(out_file) else None,
         )
         better_kernels = {}
+        # Every timed call, the baselines included, for --profile_file.
+        records = []
 
         for i in range(len(self.untunedf)):
             e2e_us = results_base[i]["e2e_us"]
             err_ratio = results_base[i].get("err_ratio", 0)
+            calc_diff = results_base[i].get("calc_diff", float("nan"))
             status = results_base[i].get("status", "")
             row = self.untunedf.iloc[i]
             row_key = tuple(row[col] for col in self.keys)
@@ -7048,10 +7067,24 @@ class FmoeTuner(TunerCommon):
                 "kernel_name": None,
                 "e2e_us": e2e_us if baseline_valid else float("inf"),
                 "err_ratio": err_ratio,
+                "calc_diff": calc_diff,
                 "e2e_us_base": e2e_us,
                 "err_ratio_base": err_ratio,
+                "calc_diff_base": calc_diff,
+                "baseline_valid": baseline_valid,
             }
-            print(keyname, e2e_us, err_ratio)
+            records.append(
+                {
+                    **dict(zip(self.keys, row_key)),
+                    "kernel": "baseline",
+                    "e2e_us": e2e_us,
+                    "err_ratio": err_ratio,
+                    "calc_diff": calc_diff,
+                    "gain_pct": 0.0,
+                    "status": status,
+                }
+            )
+            print(keyname, e2e_us, err_ratio, f"calc_diff={calc_diff:.3g}", status)
 
         def target_fused_moe(
             hidden_states,
@@ -7108,6 +7141,13 @@ class FmoeTuner(TunerCommon):
             def eligible(row, config=config):
                 return (
                     not bool(row["doweight_stage1"])
+                    # run_flydsl_moe_gfx942 serves BF16 and FP8 per-token/per-tensor only.
+                    and str(row["q_type"])
+                    in (
+                        str(QuantType.No),
+                        str(QuantType.per_Token),
+                        str(QuantType.per_Tensor),
+                    )
                     and config.unsupported_reason(
                         _Problem(
                             batch=int(row["token"]),
@@ -7168,18 +7208,44 @@ class FmoeTuner(TunerCommon):
                 e2e_us = results_cur[result_index]["e2e_us"]
                 status = results_cur[result_index]["status"]
                 err_ratio = results_cur[result_index].get("err_ratio", 0)
+                calc_diff = results_cur[result_index].get("calc_diff", float("nan"))
+                gain_pct = (
+                    (k["e2e_us_base"] - e2e_us) / k["e2e_us_base"] * 100
+                    if k["baseline_valid"] and e2e_us > 0
+                    else float("nan")
+                )
+                records.append(
+                    {
+                        **dict(zip(self.keys, k["row"][self.keys])),
+                        "kernel": kernelName1,
+                        "e2e_us": e2e_us,
+                        "err_ratio": err_ratio,
+                        "calc_diff": calc_diff,
+                        "gain_pct": gain_pct,
+                        "status": status,
+                    }
+                )
                 # skip invalid kernel
                 if e2e_us < 0 or status != "ok":
                     print(
                         f"{k['name']} {RED} {e2e_us=:.3f} {status=} {END} {kernelName1}"
                     )
                     continue
+                if not calc_diff <= max_calc_diff:
+                    print(
+                        f"{k['name']} {RED} calc_diff={calc_diff:.3g} > "
+                        f"{max_calc_diff:g} {END} {kernelName1}"
+                    )
+                    continue
                 print(
-                    f"{k['name']} {YELLOW} {float(k['e2e_us_base']):.3f}us -> {float(e2e_us):.3f}us (err: {err_ratio*100:.0f}%) {END} {kernelName1}"
+                    f"{k['name']} {YELLOW} {float(k['e2e_us_base']):.3f}us -> {float(e2e_us):.3f}us ({gain_pct:+.2f}%, err: {err_ratio*100:.0f}%, calc_diff: {k['calc_diff_base']:.3g} -> {calc_diff:.3g}) {END} {kernelName1}"
                 )
+                if k["baseline_valid"] and not gain_pct >= min_gain_pct:
+                    continue
                 if e2e_us < k["e2e_us"]:
                     k["e2e_us"] = e2e_us
                     k["err_ratio"] = err_ratio
+                    k["calc_diff"] = calc_diff
                     k["kernel_name"] = kernelName1
                     row = self.untunedf.iloc[i]
                     try:
@@ -7192,13 +7258,13 @@ class FmoeTuner(TunerCommon):
                     k["results"] = (
                         block_m,
                         ksplit,
-                        e2e_us,
+                        round(e2e_us, 4),
                         kernelName1,
                         f"{err_ratio*100:.2f}%",
                         0.0,
                         kernelName2,
                         err2,
-                        e2e_us,
+                        round(e2e_us, 4),
                         run_1stage,
                         xbf16,
                         0,  # flat
@@ -7207,6 +7273,10 @@ class FmoeTuner(TunerCommon):
                         0,  # nt: flydsl rows do not read the hint
                     )
 
+        if args.profile_file:
+            pd.DataFrame(records).to_csv(args.profile_file, index=False)
+            print(f"{args.profile_file}: {len(records)} timed calls")
+
         tune_results = []
 
         for i, k in better_kernels.items():
@@ -7214,7 +7284,7 @@ class FmoeTuner(TunerCommon):
                 continue
             tune_results.append([*[k["row"][col] for col in self.keys], *k["results"]])
             print(
-                f"{k['name']} {GREEN} {float(k['e2e_us_base']):.3f}us -> {float(k['e2e_us']):.3f}us (err: {k['err_ratio_base']*100:.0f}% -> {k['err_ratio']*100:.0f}%) {END} {k['kernel_name']}"
+                f"{k['name']} {GREEN} {float(k['e2e_us_base']):.3f}us -> {float(k['e2e_us']):.3f}us (err: {k['err_ratio_base']*100:.0f}% -> {k['err_ratio']*100:.0f}%, calc_diff: {k['calc_diff_base']:.3g} -> {k['calc_diff']:.3g}) {END} {k['kernel_name']}"
             )
 
         if tune_results:
