@@ -69,9 +69,6 @@ PEAKS = {
 }
 # CUs of a full device, when the planner cannot read them from the device
 DEFAULT_CU_NUM = {"gfx1250": 256, "gfx950": 256, "gfx942": 304}
-# Only clear cases are classified: compute bound at RIDGE_MARGIN x the ridge or more, memory
-# bound at 1 / RIDGE_MARGIN of it or less. A shape between the two keeps the full space.
-RIDGE_MARGIN = 2.0
 # A compute-bound shape sweeps large tiles, 4 or 8 warps, low waves_per_eu and no split-K. The
 # M/N tile floor is halved while it leaves fewer tiles than the device has CUs.
 COMPUTE_BOUND_MIN_BLOCK_MN = 128
@@ -146,7 +143,7 @@ def default_values(spec, backend, M, keys, buckets, cu_num=None):
 
 
 def bound_class(spec, shape, arch):
-    """'compute' or 'memory' for a shape far from the ridge point, else None.
+    """'compute' at or above the ridge point, 'memory' below it, None without a peak or bytes.
 
     Intensity = GEMM FLOPs / HBM bytes of A, B and C. The peak is the one of the wider operand.
     """
@@ -162,11 +159,7 @@ def bound_class(spec, shape, arch):
         return None  # an empty batch
     intensity = flops / nbytes
     ridge = peaks["tflops"][width] / peaks["hbm_tbps"]
-    if intensity >= RIDGE_MARGIN * ridge:
-        return "compute"
-    if intensity <= ridge / RIDGE_MARGIN:
-        return "memory"
-    return None
+    return "compute" if intensity >= ridge else "memory"
 
 
 def candidate_values(spec, backend, arch, keys, defaults, default_path):

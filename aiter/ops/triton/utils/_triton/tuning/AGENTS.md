@@ -35,14 +35,14 @@ here. Update this file in the same change as any behaviour change.
    `if ...: continue` checks. When the kernel rejects every tile that fits the shape, `build_space`
    allows block sizes above the shape for that M (`oversized_tiles_allowed` in the plan). `gluon_candidates` is only for a key whose meaning differs under
    gluon (gfx950 a8w8 blockscale `num_stages` is `NUM_STAGES`, at least 2).
-   `bound_class` classifies only clear cases (`PEAKS`, `RIDGE_MARGIN` 2), and only a classified
-   shape is narrowed further: compute bound by the `COMPUTE_BOUND_*` constants in the shape
+   `bound_class` classifies every shape against the ridge point of `PEAKS` (compute bound at or
+   above it, memory bound below it), and a classified shape is narrowed further: compute bound by the `COMPUTE_BOUND_*` constants in the shape
    filters, memory bound by the `MEMORY_BOUND_*` constants (num_warps in the shape filters,
    then `drop_shallow_buffers` and the `num_tiles` rule after the per-config rules, so that
    neither empties a space). The intensity uses the HBM widths (`hbm_bits`), and `num_tiles`
    counts the workgroups that do work (cluster CTAs, the wrapper's splits through `split_count`).
    A kernel whose HBM traffic, cluster tiles or split count differ from the defaults declares
-   them in its `@kernel`. A shape near the ridge keeps the full space. Change these rules only
+   them in its `@kernel`. Only an arch without `PEAKS` keeps the full space. Change these rules only
    together with the README table. The BLOCK_SIZE_K cap is next_pow2 of the logical K (the fp4
    kernels count BLOCK_SIZE_K in elements too); the oversized-tile retry lifts it. kpack is
    pinned outside gfx942.

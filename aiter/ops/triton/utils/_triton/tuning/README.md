@@ -83,11 +83,11 @@ is around 10^5 configs per M, a gluon family a few hundred to a few thousand.
 of the arch. The intensity is the GEMM FLOPs divided by the HBM bytes of A, B and C. The element
 widths in HBM are the kernel's `hbm_bits` (for example int4 weights or an fp32 atomic output),
 else its `bits` and a 16-bit C. The ridge point is the peak TFLOPS of the wider operand divided by
-the HBM TB/s (`PEAKS`). Only clear cases get a class:
+the HBM TB/s (`PEAKS`):
 
-- compute bound: the intensity is at least `RIDGE_MARGIN` (2) times the ridge point;
-- memory bound: the intensity is at most the ridge point divided by `RIDGE_MARGIN`;
-- any other shape, an arch without `PEAKS` and a shape without bytes (B=0) keep the full space.
+- compute bound: the intensity is at least the ridge point;
+- memory bound: the intensity is below the ridge point;
+- an arch without `PEAKS` and a shape without bytes (B=0) keep the full space.
 
 The plan prints the class. Each class narrows the space:
 
