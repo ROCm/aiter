@@ -825,7 +825,9 @@ def test_routed_instance_routes(layout, quant, mtpr):
     model_dim, inter_dim = shape["model_dim"], shape["inter_dim"]
     job = {"experts_per_rank": epr, "model_dim": model_dim, "inter_dim": inter_dim}
     device = torch.device("cuda", 0)
-    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
+    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(
+        device, world
+    ):
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
         moe = MegaMoEV2(
