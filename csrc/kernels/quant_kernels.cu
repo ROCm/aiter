@@ -1612,7 +1612,9 @@ __global__ void smooth_per_token_scaled_quant_kernel(DTYPE_O* __restrict__ out,
                                                      const int32_t input_stride1_cols     = 1,
                                                      const int32_t out_stride0_cols       = 1,
                                                      const int32_t out_stride1_cols       = 1,
-                                                     const int32_t smooth_scale_map_hash_size = 256)
+                                                     const int32_t smooth_scale_map_hash_size = 256,
+                                                     const int64_t out_row_stride0        = 1,
+                                                     const int64_t out_row_stride1        = 1)
 {
     __shared__ int32_t smooth_scale_map_hash_shared[1024];
     // const int num_tg = gridDim.x;
@@ -1708,18 +1710,25 @@ __global__ void smooth_per_token_scaled_quant_kernel(DTYPE_O* __restrict__ out,
         float row_scale = std::get<0>(res);
         float* vec_ptr  = reinterpret_cast<float*>(&std::get<1>(res));
 
+        // out_token_idx indexes the row's scale; out_offset is where the row starts in out, in
+        // elements. They differ only when the output rows are padded (see the host function).
         int out_token_idx;
+        int64_t out_offset;
         if constexpr(transpose_out_dim01)
         {   
             int idx_out_dim0 = token_idx / input_dim0;
             int idx_out_dim1 = token_idx % input_dim0;
             out_token_idx = idx_out_dim1 * out_stride1_cols +
                             idx_out_dim0 * out_stride0_cols;
+            out_offset    = idx_out_dim1 * out_row_stride1 +
+                            idx_out_dim0 * out_row_stride0;
         }
         else
         {
             out_token_idx = idx_input_dim1 * out_stride1_cols +
                             idx_input_dim0 * out_stride0_cols;
+            out_offset    = idx_input_dim1 * out_row_stride1 +
+                            idx_input_dim0 * out_row_stride0;
         }
         if(threadIdx.x == 0)
         {
@@ -1735,7 +1744,6 @@ __global__ void smooth_per_token_scaled_quant_kernel(DTYPE_O* __restrict__ out,
             }
         }
 
-        int64_t out_offset = (int64_t)out_token_idx * (int64_t)cols;    
         scaled_quant_vgpr_impl<float, DTYPE_O, thread_data_size>(out, vec_ptr, &row_scale, cols, out_offset);
     }
 }
@@ -2771,7 +2779,9 @@ void dynamic_per_group_scaled_quant_fp4(aiter_tensor_t& out,         // [..., d]
                 input_stride1_cols,                                                                                    \
                 out_stride0_cols,                                                                                      \
                 out_stride1_cols,                                                                                      \
-                smooth_scale_map_hash_size);                                                                           \
+                smooth_scale_map_hash_size,                                                                            \
+                out_row_stride0,                                                                                       \
+                out_row_stride1);                                                                                      \
     });
 
 #define SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL_(quant_kernel, DTYPE_O, THREAD_DATA, BLOCK_SIZE)                             \
@@ -2846,6 +2856,17 @@ void smooth_per_token_scaled_quant(
     int32_t input_stride1_cols = input_stride1 / cols;
     int32_t out_stride0_cols = out_stride0 / cols;
     int32_t out_stride1_cols = out_stride1 / cols;
+    // Where a row starts in out, in elements: by default its scale index times cols.
+    int64_t out_row_stride0 = (int64_t)out_stride0_cols * (int64_t)cols;
+    int64_t out_row_stride1 = (int64_t)out_stride1_cols * (int64_t)cols;
+    // A 2D int8 / fp8 out whose rows are padded (row stride larger than cols): rows start
+    // at their own stride, scales stay one per row.
+    if(out.dim() == 2 && out_stride0 > cols &&
+       (out.dtype() == AITER_DTYPE_fp8 || out.dtype() == AITER_DTYPE_i8))
+    {
+        out_row_stride0  = out_stride0;
+        out_stride0_cols = 1;
+    }
     constexpr int32_t MAX_EXPERT_SIZE = 1024;
     int32_t smooth_scale_map_hash_size =
         smooth_scale_map_hash.has_value() ? smooth_scale_map_hash->numel() : 0;
@@ -3079,7 +3100,25 @@ __global__ void moe_smooth_per_token_scaled_quant_kernel_v1(DTYPE_O* __restrict_
     }
     for(int i = 0; i < m_repeat; i++)
     {
-        int32_t smscale_map_idx = __builtin_amdgcn_readlane(smscale_map_idx_list, i);
+        // One wave holds WARP_SIZE expert ids: load the next batch every WARP_SIZE experts.
+        int i_rem = i & (WARP_SIZE - 1);
+        if(i_rem == 0 && i > 0)
+        {
+            smscale_map_idx_list = buffer_map.load(lane_idx + i)[0];
+#if defined(__gfx1250__) || defined(__gfx1250_strict__)
+            opus::s_wait_loadcnt(opus::number<0>{});
+#else
+            opus::s_waitcnt_vmcnt(opus::number<0>{});
+#endif
+            if constexpr(has_smscale_hash)
+            {
+                if(lane_idx + i < m_repeat && smscale_map_idx_list >= 0 && smscale_map_idx_list < smooth_scale_map_hash_size)
+                {
+                    smscale_map_idx_list = smooth_scale_map_hash_shared[smscale_map_idx_list];
+                }
+            }
+        }
+        int32_t smscale_map_idx = __builtin_amdgcn_readlane(smscale_map_idx_list, i_rem);
         if(smscale_map_idx < 0)
         {
             continue;
