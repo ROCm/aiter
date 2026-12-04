@@ -101,3 +101,47 @@ def _gluon_rms_norm_kernel(
 
     # Drain outstanding prefetches before LDS is released.
     gl.amd.gfx1250.tdm.async_wait(0)
+
+
+_gluon_rms_norm_prefill_repr = make_kernel_repr(
+    "_gluon_rms_norm_prefill",
+    ["BLOCK_ROWS", "BLOCK_COLS", "WARPS_PER_ROW", "num_warps"],
+)
+
+
+@gluon.jit(repr=_gluon_rms_norm_prefill_repr, do_not_specialize=["rows"])
+def _gluon_rms_norm_prefill(
+    x_ptr,
+    weight_ptr,
+    out_ptr,
+    rows,
+    eps,
+    BLOCK_ROWS: gl.constexpr,
+    BLOCK_COLS: gl.constexpr,
+    WARPS_PER_ROW: gl.constexpr,
+):
+    warp_count: gl.constexpr = gl.num_warps()
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 8], [1, 32], [warp_count // WARPS_PER_ROW, WARPS_PER_ROW], [1, 0]
+    )
+    shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
+    tile_shape: gl.constexpr = [BLOCK_ROWS, BLOCK_COLS]
+    smem = gl.allocate_shared_memory(gl.bfloat16, tile_shape, shared)
+    x_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+        x_ptr, [rows, BLOCK_COLS], [BLOCK_COLS, 1], tile_shape, shared
+    )
+    out_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+        out_ptr, [rows, BLOCK_COLS], [BLOCK_COLS, 1], tile_shape, shared
+    )
+    row = gl.program_id(0) * BLOCK_ROWS
+    gl.amd.gfx1250.tdm.async_load(x_desc, [row, 0], smem)
+    col_offsets = gl.arange(0, BLOCK_COLS, layout=gl.SliceLayout(0, layout))
+    weight = gl.amd.gfx1250.buffer_load(weight_ptr, col_offsets).to(gl.float32)
+    gl.amd.gfx1250.tdm.async_wait(0)
+
+    x = smem.load(layout).to(gl.float32)
+    inv_rms = gl.rsqrt(gl.sum(x * x, 1) * (1.0 / BLOCK_COLS) + eps)
+    out = ((x * inv_rms[:, None]) * weight[None, :]).to(gl.bfloat16)
+    smem.store(out)
+    gl.amd.gfx1250.tdm.async_store(out_desc, [row, 0], smem)
+    gl.amd.gfx1250.tdm.async_wait(0)

@@ -5,6 +5,7 @@ import pytest
 import torch
 
 import aiter
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.triton.normalization.rmsnorm import (
     _should_use_large_m_small_n,
     rms_norm,
@@ -22,6 +23,21 @@ def generate_rmsnorm_inputs(M, N, dtype):
     weight = torch.randn(N, dtype=dtype, device="cuda")
 
     return x, weight
+
+
+def test_aiter_rmsnorm_gfx1250_prefill():
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
+        pytest.skip("gfx1250 required")
+
+    x, weight = generate_rmsnorm_inputs(4096, 4096, torch.bfloat16)
+    eps = 1e-5
+    x_float = x.float()
+    inv_rms = torch.rsqrt(x_float.square().mean(dim=-1, keepdim=True) + eps)
+    expected = (x_float * inv_rms * weight.float()).to(x.dtype)
+
+    torch.testing.assert_close(
+        aiter.rms_norm(x, weight, eps), expected, atol=0.01, rtol=0.01
+    )
 
 
 def torch_rmsnorm(x, g, out_dtype=torch.float16, epsilon=1e-6):
