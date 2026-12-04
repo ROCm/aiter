@@ -36,8 +36,9 @@ class OperationTestsEntry(Generic[Input, R, Case]):
     cases: tuple[Case, ...]
     """The inputs to test with; each makes an input with ``make_input``."""
 
-    compare_outputs: Callable[[Case, R, R], None]
-    """Raises unless ``actual`` is acceptable given the reference's ``expected``."""
+    compare_outputs: Callable[[Case, Input, R, R], None]
+    """``compare_outputs(case, op_input, actual, expected)`` raises unless the raw
+    ``actual`` is acceptable given the reference's raw ``expected``."""
 
     kernel_tests: tuple[KernelTest[Any, Case, Input, R], ...]
     """Run against every kernel, once per available instance."""

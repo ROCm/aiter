@@ -13,7 +13,7 @@ hot path reads it.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar
 
 from aiter.catalog.registry._common import Func, _function_name, _key
 from aiter.catalog.registry._operation import (
@@ -40,7 +40,7 @@ def register_operation(
     shape_type: type[Shape],
     input_to_shape: Callable[[Input], Shape],
     reference: Callable[[Input], R],
-    canonical_outputs: Callable[[Input, R], R] | None = None,
+    canonical_outputs: Callable[[Input, R], Any] | None = None,
 ) -> OperationEntry[P, R, Input, Shape]:
     entry = OperationEntry(
         func,

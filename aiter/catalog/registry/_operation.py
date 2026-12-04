@@ -57,10 +57,11 @@ class OperationEntry(Generic[P, R, Input, Shape]):
     reference: Callable[[Input], R]
     """What the operation computes, written independently of its kernels."""
 
-    canonical_outputs: Callable[[Input, R], R] = whole_output
+    canonical_outputs: Callable[[Input, R], Any] = whole_output
     """The output with every region the contract leaves unspecified removed or
-    normalised (padding, capacity past a valid count); compared outputs pass
-    through it."""
+    normalised (padding, capacity past a valid count). Tests that compare an
+    implementation's outputs with each other bit for bit compare these;
+    ``compare_outputs`` receives raw outputs and may call it itself."""
 
     kernels: dict[str, KernelEntry[Any, Input, Shape, R]] = field(default_factory=dict)
     """The registered kernels, by name."""
@@ -107,7 +108,7 @@ class OperationEntry(Generic[P, R, Input, Shape]):
         self,
         *,
         cases: Iterable[Case],
-        compare_outputs: Callable[[Case, R, R], None],
+        compare_outputs: Callable[[Case, Input, R, R], None],
         kernel_tests: Sequence[KernelTest[Any, Case, Input, R]] = (),
         op_tests: Sequence[OpTest[Case, Input, R]] = (),
         max_instances: int | None = None,

@@ -62,13 +62,15 @@ input_to_shape, reference)` registers the public function itself
   say what they can serve;
 - `reference(input) -> R`: what the operation computes, written independently
   of its kernels;
-- `canonical_outputs(input, output) -> R`, optional: the output with every
-  region the operation's contract leaves unspecified removed or normalised,
-  such as padding or capacity past a valid count. The reference's and each
-  implementation's outputs pass through it before they are compared, and
-  every bit-exact standard test (determinism, side stream, compilation)
-  compares canonical outputs. By default the whole output is specified. It
-  takes the input because what is specified can depend on it.
+- `canonical_outputs(input, output)`, optional: the output with every region
+  the operation's contract leaves unspecified removed or normalised, such as
+  padding or capacity past a valid count, in any form `equal` can compare
+  (a dict of named parts, for example). The bit-exact standard tests, which
+  compare an implementation's outputs with each other (determinism, side
+  stream, compilation), compare canonical outputs. `compare_outputs` receives
+  raw outputs, so it can check what canonicalising removes (capacities,
+  shapes) before calling it. By default the whole output is specified. It takes
+  the input because what is specified can depend on it.
 
 **Consequences.** Every implementation, the op and its kernels, is launched the
 same way: on an `Input`. Tests make and copy one value instead of argument
@@ -163,8 +165,9 @@ op_tests=[...], max_instances=)` records an
 `OperationTestsEntry` on the op. An op has at most one; a second declaration
 raises. Only the tests listed run.
 
-- `compare_outputs(case, actual, expected)` raises unless `actual` is
-  acceptable given the op's reference output; tolerances come from the case.
+- `compare_outputs(case, op_input, actual, expected)` raises unless the raw
+  `actual` is acceptable given the op's raw reference output; tolerances come
+  from the case.
 - Each case has `make_input(*, seed, device) -> Input`.
 
 **Consequences.** Which checks apply to an op is visible in one place, and an op

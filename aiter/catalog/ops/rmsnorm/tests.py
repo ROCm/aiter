@@ -52,6 +52,7 @@ cases = (
 
 def compare_outputs(
     case: RmsNorm_Case,
+    op_input: RmsNorm_Input,
     actual: torch.Tensor,
     expected: torch.Tensor,
 ) -> None:

@@ -48,7 +48,7 @@ def scale_reference(i: ScaleInput) -> torch.Tensor:
 
 
 def compare_outputs(
-    case: ScaleCase, actual: torch.Tensor, expected: torch.Tensor
+    case: ScaleCase, op_input: ScaleInput, actual: torch.Tensor, expected: torch.Tensor
 ) -> None:
     torch.testing.assert_close(actual, expected)
 

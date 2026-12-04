@@ -56,9 +56,7 @@ def to_pytest_class(tests: OperationTestsEntry, device: DeviceInfo) -> type:
 
     def verify_outputs_for(case) -> VerifyOutputs:
         def verify_outputs(op_input, actual) -> None:
-            expected = op.canonical_outputs(op_input, op.reference(op_input))
-            actual = op.canonical_outputs(op_input, actual)
-            tests.compare_outputs(case, actual, expected)
+            tests.compare_outputs(case, op_input, actual, op.reference(op_input))
 
         return verify_outputs
 

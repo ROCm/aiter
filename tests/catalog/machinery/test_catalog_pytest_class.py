@@ -205,7 +205,7 @@ op.register_kernel(
     available_instances=lambda shape, device: [NoTunables()],
 )
 tests = op.operation_tests(
-    cases=[Case(4)], compare_outputs=lambda c, a, e: None,
+    cases=[Case(4)], compare_outputs=lambda c, i, a, e: None,
     kernel_tests=[st.matches_reference], timeout=1.0,
 )
 TestHangs = to_pytest_class(tests, DeviceInfo("gfx950", 256))

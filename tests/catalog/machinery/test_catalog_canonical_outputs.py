@@ -42,8 +42,13 @@ def leaves_garbage_in_the_padding(i: PaddedInput, _) -> torch.Tensor:
     return torch.cat([i.x * 2, torch.rand(TAIL)])
 
 
-def compare(case, actual, expected):
-    torch.testing.assert_close(actual, expected)
+received: list[int] = []
+
+
+def compare(case, op_input, actual, expected):
+    received.append(actual.numel())
+    n = op_input.x.numel()
+    torch.testing.assert_close(actual[:n], expected[:n])
 
 
 def register(monkeypatch, canonical_outputs):
@@ -72,15 +77,21 @@ def register(monkeypatch, canonical_outputs):
     return kernel, to_pytest_class(tests, registry.DeviceInfo("gfx950", 256))()
 
 
-def test_unspecified_regions_are_left_out_of_every_comparison(monkeypatch):
+def test_compare_outputs_receives_raw_outputs(monkeypatch):
+    received.clear()
     kernel, suite = register(monkeypatch, lambda i, out: out[: i.x.numel()])
     suite.test_matches_reference(kernel, PaddedCase(8))
+    assert received == [8 + TAIL]
+
+
+def test_bit_exact_tests_compare_canonical_outputs(monkeypatch):
+    kernel, suite = register(monkeypatch, lambda i, out: out[: i.x.numel()])
     suite.test_is_deterministic(kernel, PaddedCase(8))
 
 
-def test_without_canonical_outputs_the_whole_output_is_compared(monkeypatch):
+def test_without_canonical_outputs_bit_exact_tests_compare_the_whole_output(
+    monkeypatch,
+):
     kernel, suite = register(monkeypatch, None)
-    with pytest.raises(AssertionError):
-        suite.test_matches_reference(kernel, PaddedCase(8))
     with pytest.raises(AssertionError, match="two launches"):
         suite.test_is_deterministic(kernel, PaddedCase(8))
