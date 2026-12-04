@@ -25,7 +25,6 @@ from .gemm_common_gfx1250 import (
     fused_silu_swiglu_elem,
     fused_situv2_elem,
     make_lds_copy_ops,
-    prefetch_kernel_code,
     pipeline_fence as default_pipeline_fence,
     situv2_consts,
     workgroup_barrier as default_workgroup_barrier,
@@ -4010,20 +4009,6 @@ def launch_gemm_a8w4_tdm(
         explicit_vgpr_partition=explicit_vgpr_partition,
     )
 
-    # Production G2 prefetch: the validated pinned EP4 T8192/shared1 path.
-    ENTRY_IPF = const_expr(
-        persistent_workers == 4096
-        and enable_ep_scatter == 1
-        and a_is_fp4 == 1
-        and stage1_act == 0
-        and explicit_vgpr_partition
-        and (
-            K, static_n, n_experts, ep_world_size,
-            ep_slot_stride_bytes, ep_destination_stride,
-        ) == (2048, 7168, 65, 4, 14336, 8192 * 9)
-    )
-    _kname += "_ipfentry57344" if ENTRY_IPF else ""
-
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     def kernel(
         arg_c: fx.Pointer,
@@ -4041,9 +4026,6 @@ def launch_gemm_a8w4_tdm(
         f32_situ_beta: fx.Float32,
         f32_situ_linear_beta: fx.Float32,
     ):
-        if const_expr(ENTRY_IPF):
-            prefetch_kernel_code(m_warp * n_warp, 0, 57344, "epg2_entry")
-
         def run_task(task_id, rows):
             # i32_m remains the allocation capacity: the scale buffer's
             # descriptor must include the padding in its shuffled layout.
