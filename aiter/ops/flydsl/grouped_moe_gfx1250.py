@@ -839,6 +839,9 @@ def _grouped_a8w4_tdm_moe(
     tdm_as_in_prologue=0,
     tdm_b_th=0,
     lds_soa_load_interleave=0,
+    defer_output_store_wait2=0,
+    ds_first_n=-1,  # -1: kernel's per-shape IGLP default
+    mma_prio=0,
     rolled_drain=0,
     a_preshuffle=0,
     persistent_workers=0,
@@ -846,6 +849,9 @@ def _grouped_a8w4_tdm_moe(
     k_waves1=1,
     k_waves2=1,
     tiles_configured=False,
+    persistent_contiguous_tasks2=0,
+    packed_expert_map=0,
+    reuse_resident_b2=0,
     data_format="a8w4",
     expert_mask=None,
     num_local_tokens=None,
@@ -907,6 +913,19 @@ def _grouped_a8w4_tdm_moe(
         # gains once its scatter epilogue runs on a narrower tile_m2. Blank
         # keeps gemm2 on gemm1's width, i.e. the historical behaviour.
         cluster_n2 = cluster_n
+    if any(
+        value not in (0, 1)  # check if policy on
+        for value in (
+            defer_output_store_wait2,
+            mma_prio,
+            persistent_contiguous_tasks2,
+            packed_expert_map,
+            reuse_resident_b2,
+        )
+    ):
+        raise ValueError("stage-specific pipeline and task-map values must be 0 or 1")
+    if ds_first_n < -1:
+        raise ValueError("ds_first_n must be nonnegative or -1")
     if _compact:
         # The plan padded every expert's row count up to this alignment, and its
         # psum is what the GEMM binary-searches as its m-tile map. A tile wider
@@ -954,6 +973,14 @@ def _grouped_a8w4_tdm_moe(
     wmma_rep = get_wmma_m_rep(tile_m, tile_n, m_warp, n_warp, "gemm1")
     wmma_rep2 = get_wmma_m_rep(tile_m2, tile_n2, m_warp2, n_warp2, "gemm2")
     _align_m = max(tile_m, tile_m2)
+    # Handling for decode routing activating fewer experts than prefill.
+    # Skips excess padding tiles to avoid computations treating padding as
+    # computable rows and loading dead/unnecessary resources
+    _direct_expert_map = expert_mask is None and not _compact
+    # check policy conditions
+    _packed_expert_map = _direct_expert_map and bool(packed_expert_map)
+    _stage2_contiguous_tasks = bool(persistent_contiguous_tasks2)
+    _stage2_reuse_resident_b = _stage2_contiguous_tasks and bool(reuse_resident_b2)
     # Both GEMMs walk the same contiguous layout, each with its own tile height,
     # so every expert must start on a row that is a multiple of both. Aligning to
     # the larger tile only achieves that when it is a multiple of the smaller one.
@@ -1014,6 +1041,7 @@ def _grouped_a8w4_tdm_moe(
         and not _compact
         and not _is_ep
         and not enable_ep_scatter
+        and not _packed_expert_map
         and token_num * topk <= _FUSED_ROUTE_PSUM_MAX_NUMEL
         and int(E) <= _FUSED_ROUTE_PSUM_MAX_EXPERTS
     )
@@ -1177,6 +1205,7 @@ def _grouped_a8w4_tdm_moe(
         and os.environ.get("AITER_TDM_FUSE_PSUM_QUANT", "1") in ("1", "true", "True")
     )
     ep_psum_params = None
+    _m_expert_tile_map = None
     if _compact:
         psum = stage2_scatter.compact_psum
     elif _fuse_ep_route_quant:
@@ -1184,8 +1213,20 @@ def _grouped_a8w4_tdm_moe(
     elif herd_psum is not None:
         psum = herd_psum
     elif _fused_tp_route:
-        _masked_m, topids_to_rows, psum = fused_route_psum_remap(
-            topk_ids, E, max_m, _align_m
+        # masked_m/starts are not read on this path; AITER_TDM_FUSED_ROUTE_EMIT_AUX=1
+        # writes them anyway for debugging.
+        emit_route_aux = os.environ.get("AITER_TDM_FUSED_ROUTE_EMIT_AUX", "0") in (
+            "1",
+            "true",
+            "True",
+        )
+        _masked_m, topids_to_rows, psum, _m_expert_tile_map = fused_route_psum_remap(
+            topk_ids,
+            E,
+            max_m,
+            _align_m,
+            expert_tile_m=min(tile_m, tile_m2),
+            emit_aux=emit_route_aux,
         )
     elif _fuse_psum_quant:
         # The remapper's scan and ep_rowmap scatter ride the quant kernel:
@@ -1211,18 +1252,22 @@ def _grouped_a8w4_tdm_moe(
         # _align_m, not tile_m: gemm2 may tile M more coarsely than gemm1, and a
         # start aligned only to tile_m would let a gemm2 tile cross an expert
         # boundary (see the divisibility check above).
-        _starts, psum, _ = contiguous_psum_remap(
+        _starts, psum, _, _m_expert_tile_map = contiguous_psum_remap(
             _masked_m,
             topids_to_rows,
             E,
             max_m,
             _align_m,
+            expert_tile_m=(min(tile_m, tile_m2) if _direct_expert_map else None),
+            packed_expert_map=_packed_expert_map,
             num_valid_routes=_ep_nvr,
             ep_scatter_params=ep_scatter_params,
             row_to_token=_apre_row_to_token,
             topk=int(topk),
         )
         psum = psum.to(torch.int32).contiguous()
+    if _compact or _fuse_ep_route_quant or _fuse_psum_quant:
+        _m_expert_tile_map = None
     # Turns the TDM GEMM2 epilogue into the fused P2P scatter-combine.
     _ep_gemm2_kwargs = (
         {
@@ -1497,10 +1542,15 @@ def _grouped_a8w4_tdm_moe(
             bias=_b1,
             swiglu_limit=sl,
             num_buffers=num_buffers,
+            ds_first_n=ds_first_n,
+            mma_prio=mma_prio,
             stage1_quant_out=1,
             quant_scale=a2_scale,
             quant_wmma_rep=wmma_rep2,
             persistent_workers=persistent_workers,
+            m_expert_tile_map=_m_expert_tile_map,
+            expert_tile_m=min(tile_m, tile_m2),
+            packed_expert_map=int(_packed_expert_map),
             cluster_m=cluster_m,
             cluster_n=cluster_n,
             waves_per_tensor_tdm=waves_per_tensor_tdm,
@@ -1545,7 +1595,12 @@ def _grouped_a8w4_tdm_moe(
             bias=_b1,
             swiglu_limit=sl,
             num_buffers=num_buffers,
+            ds_first_n=ds_first_n,
+            mma_prio=mma_prio,
             persistent_workers=persistent_workers,
+            m_expert_tile_map=_m_expert_tile_map,
+            expert_tile_m=min(tile_m, tile_m2),
+            packed_expert_map=int(_packed_expert_map),
             gemm_stage=1,
             cluster_m=cluster_m,
             cluster_n=cluster_n,
@@ -1599,6 +1654,12 @@ def _grouped_a8w4_tdm_moe(
         bias=_b2,
         num_buffers=num_buffers2,
         persistent_workers=persistent_workers2,
+        persistent_contiguous_chunks=int(_stage2_contiguous_tasks),
+        reuse_resident_b=int(_stage2_reuse_resident_b),
+        defer_output_store_wait=defer_output_store_wait2,
+        m_expert_tile_map=_m_expert_tile_map,
+        expert_tile_m=min(tile_m, tile_m2),
+        packed_expert_map=int(_packed_expert_map),
         cluster_m=cluster_m2,
         cluster_n=cluster_n2,
         waves_per_tensor_tdm=waves_per_tensor_tdm2,
@@ -1683,10 +1744,15 @@ def _grouped_a8w4_tdm_moe(
                         bias=_b1,
                         swiglu_limit=sl,
                         num_buffers=num_buffers,
+                        ds_first_n=ds_first_n,
+                        mma_prio=mma_prio,
                         stage1_quant_out=1,
                         quant_scale=a2_scale,
                         quant_wmma_rep=wmma_rep2,
                         persistent_workers=persistent_workers,
+                        m_expert_tile_map=_m_expert_tile_map,
+                        expert_tile_m=min(tile_m, tile_m2),
+                        packed_expert_map=int(_packed_expert_map),
                         cluster_m=cluster_m,
                         cluster_n=cluster_n,
                         waves_per_tensor_tdm=waves_per_tensor_tdm,
@@ -1729,7 +1795,12 @@ def _grouped_a8w4_tdm_moe(
                         bias=_b1,
                         swiglu_limit=sl,
                         num_buffers=num_buffers,
+                        ds_first_n=ds_first_n,
+                        mma_prio=mma_prio,
                         persistent_workers=persistent_workers,
+                        m_expert_tile_map=_m_expert_tile_map,
+                        expert_tile_m=min(tile_m, tile_m2),
+                        packed_expert_map=int(_packed_expert_map),
                         gemm_stage=1,
                         cluster_m=cluster_m,
                         cluster_n=cluster_n,
@@ -1772,6 +1843,12 @@ def _grouped_a8w4_tdm_moe(
                     bias=_b2,
                     num_buffers=num_buffers2,
                     persistent_workers=persistent_workers2,
+                    persistent_contiguous_chunks=int(_stage2_contiguous_tasks),
+                    reuse_resident_b=int(_stage2_reuse_resident_b),
+                    defer_output_store_wait=defer_output_store_wait2,
+                    m_expert_tile_map=_m_expert_tile_map,
+                    expert_tile_m=min(tile_m, tile_m2),
+                    packed_expert_map=int(_packed_expert_map),
                     cluster_m=cluster_m2,
                     cluster_n=cluster_n2,
                     waves_per_tensor_tdm=waves_per_tensor_tdm2,
@@ -2155,6 +2232,16 @@ def grouped_gemm_gfx1250_a8w4(
             _tdm_kw["lds_soa_load_interleave"] = _as_int(
                 cfg_row.get("lds_soa_load_interleave"), 0
             )
+            _tdm_kw["defer_output_store_wait2"] = _as_int(
+                cfg_row.get("defer_output_store_wait2"), 0
+            )
+            _tdm_kw["ds_first_n"] = _as_int(cfg_row.get("ds_first_n1"), -1)
+            _tdm_kw["mma_prio"] = _as_int(cfg_row.get("mma_prio1"), 0)
+            _tdm_kw["persistent_contiguous_tasks2"] = _as_int(
+                cfg_row.get("persistent_contiguous_tasks2"), 0
+            )
+            _tdm_kw["packed_expert_map"] = _as_int(cfg_row.get("packed_expert_map"), 0)
+            _tdm_kw["reuse_resident_b2"] = _as_int(cfg_row.get("reuse_resident_b2"), 0)
             _tdm_kw["rolled_drain"] = _as_int(cfg_row.get("rolled_drain"), 0)
             # split_k1/split_k2 split each GEMM's K across that many wave groups
             # inside one workgroup (k_waves); the grid stays the same. Blank or 0
@@ -2334,23 +2421,25 @@ def _get_compiled_contiguous_psum():
 
 
 @functools.cache
-def _get_compiled_contiguous_psum_remap():
+def _get_compiled_contiguous_psum_remap(packed_expert_map: bool = False):
     """Compile and cache the contiguous prefix-sum + row-remap kernel."""
     from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
         build_moe_contiguous_psum_remap_module,
     )
 
-    return build_moe_contiguous_psum_remap_module()
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_contiguous_psum_remap_module.lazy(packed_expert_map)
 
 
 @functools.cache
-def _get_compiled_route_psum_fused():
+def _get_compiled_route_psum_fused(emit_aux: bool = True):
     """Compile and cache the single-TG fused route+atomic+psum+remap kernel."""
     from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
         build_moe_route_psum_fused_module,
     )
 
-    return build_moe_route_psum_fused_module()
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_route_psum_fused_module.lazy(emit_aux)
 
 
 # One workgroup handles every route. NUMEL is advisory -- the route sweep is
@@ -2367,12 +2456,14 @@ def fused_route_psum_remap(
     experts: int,
     max_m: int,
     tile_m: int,
+    expert_tile_m: int | None = None,  # custom tile size for experts
+    emit_aux: bool = True,
 ):
     """Single-launch route+atomic+psum+remap for small token counts.
 
     Equivalent to ``flydsl_moe_topids_to_rows`` followed by
     ``contiguous_psum_remap``, but fused into one workgroup. Returns
-    (masked_m, topids_to_rows[token_num, topk], psum).
+    (masked_m, topids_to_rows[token_num, topk], psum, expert_tile_map).
     """
     device = topk_ids.device
     token_num, topk = topk_ids.shape
@@ -2389,10 +2480,20 @@ def fused_route_psum_remap(
             f"use flydsl_moe_topids_to_rows + contiguous_psum_remap instead"
         )
     topids_to_rows = torch.empty(numel, dtype=torch.int32, device=device)
-    masked_m = torch.empty(experts, dtype=torch.int32, device=device)
-    starts = torch.empty(experts, dtype=torch.int32, device=device)
+    masked_m = torch.empty(experts if emit_aux else 0, dtype=torch.int32, device=device)
+    starts = torch.empty(experts if emit_aux else 0, dtype=torch.int32, device=device)
     psum = torch.empty(experts, dtype=torch.int32, device=device)
-    launch = _get_compiled_route_psum_fused()
+    expert_tile_map = (
+        torch.empty(
+            (numel + experts * int(tile_m) + int(expert_tile_m) - 1)
+            // int(expert_tile_m),
+            dtype=torch.int32,
+            device=device,
+        )
+        if expert_tile_m is not None
+        else torch.empty(0, dtype=torch.int32, device=device)
+    )
+    launch = _get_compiled_route_psum_fused(emit_aux)
     _run_compiled(
         launch,
         ptr_arg(topk_ids.to(torch.int32).reshape(-1)),
@@ -2400,13 +2501,20 @@ def fused_route_psum_remap(
         ptr_arg(masked_m),
         ptr_arg(starts),
         ptr_arg(psum),
+        ptr_arg(expert_tile_map),
         int(numel),
         experts,
         int(max_m),
         int(tile_m),
+        int(expert_tile_m or tile_m),
         current_stream_arg(),
     )
-    return masked_m, topids_to_rows.view(token_num, topk), psum
+    return (
+        masked_m if emit_aux else None,
+        topids_to_rows.view(token_num, topk),
+        psum,
+        expert_tile_map if expert_tile_m is not None else None,
+    )
 
 
 def contiguous_psum(masked_m: torch.Tensor, experts: int, tile_m: int):
@@ -2447,6 +2555,8 @@ def contiguous_psum_remap(
     experts: int,
     route_max_m: int,
     tile_m: int,
+    expert_tile_m: int | None = None,
+    packed_expert_map: bool = False,
     num_valid_routes: torch.Tensor | None = None,
     ep_scatter_params: dict | None = None,
     row_to_token: torch.Tensor | None = None,
@@ -2465,6 +2575,16 @@ def contiguous_psum_remap(
     psum = torch.empty(experts, dtype=torch.int32, device=device)
     contiguous_m_t = torch.empty(1, dtype=torch.int32, device=device)
     topids_flat = topids_to_rows.reshape(-1)
+    expert_tile_map = (
+        torch.empty(
+            (int(topids_flat.numel()) + experts * int(tile_m) + int(expert_tile_m) - 1)
+            // int(expert_tile_m),
+            dtype=torch.int64 if packed_expert_map else torch.int32,
+            device=device,
+        )
+        if expert_tile_m is not None
+        else None
+    )
     # Only remap the valid routes; dead-tail rows are unwritten and must not be
     # used as a row index. Default (no truncation) covers every route.
     if num_valid_routes is None:
@@ -2506,14 +2626,14 @@ def contiguous_psum_remap(
             ptr_arg(row_to_token_i32),
             current_stream_arg(),
         )
-        return starts, psum, contiguous_m_t
+        return starts, psum, contiguous_m_t, None
     from aiter.ops.flydsl.kernels.moe_contiguous_psum import MAX_REMAP_EXPERTS
 
     assert experts <= MAX_REMAP_EXPERTS, (
         f"contiguous_psum_remap holds one start per expert in LDS: "
         f"experts={experts} exceeds MAX_REMAP_EXPERTS={MAX_REMAP_EXPERTS}"
     )
-    launch = _get_compiled_contiguous_psum_remap()
+    launch = _get_compiled_contiguous_psum_remap(bool(packed_expert_map))
     _run_compiled(
         launch,
         ptr_arg(masked_m_i32),
@@ -2521,16 +2641,22 @@ def contiguous_psum_remap(
         ptr_arg(starts),
         ptr_arg(psum),
         ptr_arg(contiguous_m_t),
+        ptr_arg(
+            expert_tile_map
+            if expert_tile_map is not None
+            else torch.empty(0, dtype=torch.int32, device=device)
+        ),
         int(topids_flat.numel()),
         experts,
         int(route_max_m),
         int(tile_m),
+        int(expert_tile_m or tile_m),
         ptr_arg(num_valid_routes_i32),
         ptr_arg(row_to_token_i32),
         int(topk),
         current_stream_arg(),
     )
-    return starts, psum, contiguous_m_t
+    return starts, psum, contiguous_m_t, expert_tile_map
 
 
 def build_route_maps(topk_ids: torch.Tensor, E: int, max_m: int):
@@ -2871,7 +2997,8 @@ def _get_compiled_scatter_preshuffle_scale(
         build_moe_scatter_copy_preshuffle_scale_module,
     )
 
-    return build_moe_scatter_copy_preshuffle_scale_module(
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_scatter_copy_preshuffle_scale_module.lazy(
         row_bytes, wmma_rep, scale_k_per_tile, gather=gather
     )
 
