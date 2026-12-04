@@ -87,6 +87,11 @@ from aiter.ops.flydsl.kernels.sparse_pa_nvfp4_select import (
     first_window,
     row_top16_prologue,
 )
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
 
 # ---------------------------------------------------------------------------
 # Geometry of the NVFP4 index page and of the four-GPU split
@@ -1005,12 +1010,20 @@ def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = Fa
             """Spin until no score word the request's pushes write holds MARKER:
             rank p writes its slots of the chunks c < cdiv(nb - p, 64) (nb: the
             request's blocks), visible or not, so none lands after the reset.
-            Bounded: traps after MAX_POLLS rounds."""
+            Bounded: a sweep counts as the loads a thread makes in it, so the
+            time to the trap is about that of a flag wait's MAX_POLLS polls."""
             chunks = (nb + 63) // 64
             src_chunks = (nb > src).select((nb - src + 63) // 64, zero)
-            rr = buffer_ops.create_buffer_resource_from_addr(
-                row, num_records_bytes=fx.Int64(chunks) * 256
+            # 16 B units; sc0 sc1 (system-coherent) loads, issued afresh every
+            # sweep: the fence below keeps LLVM from hoisting them (the gfx950
+            # ISA keeps the buffer_load_dwordx4 ... sc0 sc1 inside the loop)
+            rr = ptr_buf_tensor(
+                row,
+                fx.Int32,
+                unit_elems=4,
+                num_records_bytes=fx.Int64(chunks) * 256,
             )
+            per_sweep = _max((chunks * 16 + (64 * NW - 1)) // (64 * NW), fx.Int32(1))
             wsum = smem.wsum.ptr
             miss = fx.Int32(1)
             polls = fx.Int32(0)
@@ -1019,8 +1032,8 @@ def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = Fa
                 qi = fx.Int32(tx)
                 while qi < chunks * 16:
                     v = Vec(
-                        buffer_ops.buffer_load(
-                            rr, qi * 4, vec_width=4, dtype=fx.Int32, cache_modifier=SYS
+                        buf_copy_load(
+                            rr, qi, fx.Int32, unit_elems=4, cache_modifier=SYS
                         )
                     )
                     for e in range_constexpr(4):
@@ -1032,8 +1045,10 @@ def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = Fa
                 any_w = fx.Int64(fx.rocdl.ballot(T.i64, m != 0)) != 0
                 if lane == 0:
                     wsum[wave] = any_w.select(fx.Int32(1), zero)
-                # the fence keeps the loads in the loop
-                _llvm.FenceOp(_llvm.AtomicOrdering.acq_rel, syncscope="workgroup")
+                # the fence keeps the loads in the loop (FlyDSL's typed fence)
+                fx.memory_fence(
+                    syncscope="workgroup", ordering=fx.AtomicOrdering.AcqRel
+                )
                 fx.gpu.barrier()
                 miss = (
                     fx.Int32(wsum[0])
@@ -1042,20 +1057,20 @@ def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = Fa
                     | fx.Int32(wsum[3])
                 )
                 fx.gpu.barrier()
-                polls = polls + 1
+                polls = polls + per_sweep
                 _trap_after(polls)
 
         def reset_row(row, nb):
             """MARKER over the row's words of every chunk its request's pushes can
             write (chunks < cdiv(nb, 64))."""
             n4 = ((nb + 63) // 64) * 16
-            rr = buffer_ops.create_buffer_resource_from_addr(
-                row, num_records_bytes=fx.Int64(n4) * 16
+            rr = ptr_buf_tensor(
+                row, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(n4) * 16
             )
             mk = Vec.from_elements([fx.Int32(MARKER)] * 4, fx.Int32)
             qi = fx.Int32(tx)
             while qi < n4:
-                buffer_ops.buffer_store(mk, rr, qi * 4, cache_modifier=SYS)
+                buf_copy_store(rr, qi, mk, fx.Int32, unit_elems=4, cache_modifier=SYS)
                 qi = qi + 64 * NW
 
         if const_expr(TOPK):

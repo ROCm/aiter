@@ -286,7 +286,10 @@ def rank_main(rank, init_method, cases):
     p17, t17, s17, q17, nb17 = T._case(17, S, 5000, 23, device, mb=600)
     q17 = q17[:, rank : rank + 1].contiguous()
     gate_bad += _fused(p17, t17, s17, q17, nb17, new_ids(17 * S), pins)  # 136 rows
-    gate_bad += _fused(pages, table, seq, q_h, nb, new_ids(), pins, None)  # < 32 reqs
+    p8, t8, s8, q8, nb8 = T._case(8, S, 5000, 24, device, mb=600)
+    q8 = q8[:, rank : rank + 1].contiguous()
+    # the default bound, TK_MAX_ROWS // S = 16 requests
+    gate_bad += _fused(p8, t8, s8, q8, nb8, new_ids(8 * S), pins, None)
     os.environ["AITER_MINIMAX_M3_INDEX_SPLIT4"] = "0"
     gate_bad += _fused(pages, table, seq, q_h, nb, new_ids(), pins)
     del os.environ["AITER_MINIMAX_M3_INDEX_SPLIT4"]
@@ -317,6 +320,34 @@ def rank_main(rank, init_method, cases):
         except ValueError:
             pass
     extra["gate_bad"] = int(gate_bad)
+    # the default bound takes 16 requests
+    o = new_ids()
+    default_bad = int(not _fused(pages, table, seq, q_h, nb, o, pins, None))
+    torch.cuda.synchronize()
+    default_bad += _bad_ids(ref_ids, o)
+    extra["default_min_reqs_bad"] = default_bad
+    # fused and unfused calls interleaved on one buffer set (shared counter, flags
+    # and index-q mailbox)
+    ref_sc = T._reference(pages, table, seq, q_h, S, nb)
+    live = T._live(seq, S, nb)
+    torch.cuda.synchronize()
+    dist.barrier(group=tp.cpu_group)
+    c0 = buf.calls()
+    mixed_bad = 0
+    for i in range(6):
+        if i % 3 == 1:
+            o = torch.full_like(ref_sc, float("nan"))
+            T._score(pages, table, seq, q_h, S, nb, o, min_reqs=1)
+            torch.cuda.synchronize()
+            mixed_bad += T._mismatch(ref_sc, o, live)
+        else:
+            o = new_ids()
+            mixed_bad += not _fused(pages, table, seq, q_h, nb, o, pins)
+            torch.cuda.synchronize()
+            mixed_bad += _bad_ids(ref_ids, o)
+    mixed_bad += buf.calls() != c0 + 6
+    mixed_bad += _marker_bad(M, buf)
+    extra["mixed_bad"] = int(mixed_bad)
     # a capture whose shape class has the scorer's buffers but no top-16 buffer yet,
     # and one without any buffers, both decline (False) and launch nothing
     capture_bad = 0
