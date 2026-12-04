@@ -376,8 +376,6 @@ class _Stage1Fusion:
 
     def tile_reasons(self, align_m: int) -> list:
         """Why a step aligned to ``align_m`` cannot run the stage-1 kernel."""
-        from .s1f_stage1 import s1f_flag_m
-
         reasons = []
         if int(align_m) not in _S1F_VARIANTS:
             reasons.append(f"step tile_m {align_m} not in {sorted(_S1F_VARIANTS)}")
@@ -386,10 +384,9 @@ class _Stage1Fusion:
                 f"stage-1 tile {align_m} does not fit model_dim "
                 f"{self.d.config.hidden_dim} on {self.cu} CUs"
             )
-        elif int(align_m) > s1f_flag_m(align_m) and self.d.config.world_size > 8:
-            # An m-tile of several flag tiles keeps its flags in one lane per
-            # flag tile, up to two b128s (8 sources); tile_info's 16-bit mask
-            # (npes > 8) is not joined across flag tiles.
+        elif int(align_m) > 128 and self.d.config.world_size > 8:
+            # tile_info of more than 8 sources keeps a tile's rows in 8 bits,
+            # which holds an m-tile of two flag tiles (128 rows) and no more.
             reasons.append(
                 f"step tile_m {align_m} with {self.d.config.world_size} ranks > 8"
             )
