@@ -6929,7 +6929,7 @@ class FmoeTuner(TunerCommon):
     def _flydsl_blockscale_e2e_candidates():
         """e2e candidates of the gfx942 FP8 block-scale whole-MoE backend
         (aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942) for per_1x128 FP8
-        SiLU rows with BF16 output."""
+        SiLU or GELU rows with BF16 output."""
         if get_gfx_runtime() != "gfx942":
             return []
         from functools import partial
@@ -6940,7 +6940,7 @@ class FmoeTuner(TunerCommon):
             q_type = eval(str(row["q_type"]))
             return (
                 q_type in (QuantType.per_1x128, QuantType.per_128x128)
-                and eval(str(row["act_type"])) == ActivationType.Silu
+                and eval(str(row["act_type"])) in blockscale.ACTIVATIONS
                 and eval(str(row["dtype"])) == dtypes.bf16
                 and dtypes.normalize_fp8_dtype(eval(str(row["q_dtype_a"])))
                 == dtypes.fp8
@@ -6978,7 +6978,7 @@ class FmoeTuner(TunerCommon):
             beta=None,
             linear_beta=None,
         ):
-            del activation, quant_type, dtype, beta, linear_beta
+            del quant_type, dtype, beta, linear_beta
             if doweight_stage1 or swiglu_limit:
                 raise NotImplementedError(
                     "gfx942 FlyDSL FP8 block-scale tuning does not support "
@@ -6996,6 +6996,7 @@ class FmoeTuner(TunerCommon):
                 num_local_tokens=num_local_tokens,
                 moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
                 config_string=config_string,
+                activation=activation,
             )
 
         return [

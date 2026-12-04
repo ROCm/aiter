@@ -851,7 +851,7 @@ called, and the launches pass `.lazy(...)`:
 
 | Cache | Factory | Key |
 |---|---|---|
-| `moe_gfx942_fp8_blockscale_gateup` | `compile_moe_gateup_a8w8_blockscale_gfx942_lds` | `(inter_dim, hidden_dim, topk, num_experts)` |
+| `moe_gfx942_fp8_blockscale_gateup` | `compile_moe_gateup_a8w8_blockscale_gfx942_lds` | `(inter_dim, hidden_dim, topk, num_experts, activation)` |
 | `moe_gfx942_fp8_blockscale_down` | `compile_moe_down_a8w8_blockscale_gfx942_lds` | `(hidden_dim, inter_dim, topk, num_experts, single_store)` |
 | `moe_gfx942_fp8_blockscale_route_counts` | `compile_moe_route_counts` | `(topk,)` |
 | `moe_gfx942_fp8_blockscale_zero_rows` | `compile_moe_zero_rows` | `(hidden_dim, bounded)` |

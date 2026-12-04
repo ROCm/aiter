@@ -14,11 +14,11 @@ QuantType.per_1x128 (per_128x128) MoE on gfx942:
   [E, 2I/128, H/128] / [E, H/128, I/128];
 - activations: BF16 (quantized here per (token, 128 columns)), or FP8 with an
   FP32 a1_scale [tokens, H/128] (an all-to-all FP8 dispatch);
-- g1u1 SiLU, routing weights applied in Down, BF16 output; H a multiple
-  of 256, I a multiple of 128 up to 8192;
+- g1u1 SiLU or GELU (the erf form, not tanh), routing weights applied in Down,
+  BF16 output; H a multiple of 256, I a multiple of 128 up to 8192;
 - expert parallelism (expert_mask) and num_local_tokens.
 
-The sort and both kernel grids are in 256-row blocks. GateUp writes SiLU(gate) * up
+The sort and both kernel grids are in 256-row blocks. GateUp writes act(gate) * up
 per sorted row as FP8 with one FP32 scale per (row, 128 columns); Down reads
 those rows, accumulates the whole K in FP32 and adds routing weight * row to the
 token's output row in BF16. Each workgroup picks a 256-row LDS pipeline or, for
@@ -65,6 +65,8 @@ from .kernels.moe_a8w8_blockscale_gfx942.moe_gateup_a8w8_blockscale_gfx942_lds i
 
 IMPL_NAME = "flydsl_gfx942_fp8_blockscale"
 OUT_MODES = ("atomic", "sort_clear", "single_store")
+# The activations of act(gate) * up GateUp computes, as the kernels name them.
+ACTIVATIONS = {ActivationType.Silu: "silu", ActivationType.Gelu: "gelu"}
 # Up to this many tokens the default clears out in the sort and adds every
 # route with atomics: the launches that count the routes and clear the other
 # rows cost more than storing the single-route rows saves.
@@ -151,7 +153,7 @@ def dispatch_unsupported_reason(
         return f"{q_type} with {q_dtype_w} weights is not FP8 128x128 block scale"
     if q_dtype_a != dtypes.fp8:
         return f"activation dtype {q_dtype_a}"
-    if not use_g1u1 or activation != ActivationType.Silu:
+    if not use_g1u1 or activation not in ACTIVATIONS:
         return f"activation {activation} (g1u1={use_g1u1})"
     if dtype != dtypes.bf16:
         return f"output dtype {dtype}"
@@ -252,8 +254,9 @@ def fused_moe_a8w8_blockscale_gfx942(
     num_rows=None,
     single_store=None,
     out_cleared=False,
+    activation=ActivationType.Silu,
 ):
-    """out [tokens, H] BF16 = sum over each token's local routes of routing weight * Down(SiLU(gate) * up).
+    """out [tokens, H] BF16 = sum over each token's local routes of routing weight * Down(act(gate) * up).
 
     a1 [tokens, H] FP8 with a1_scale_t [H/128, tokens] FP32; the routes as from
     aiter moe_sorting(block_size=256). single_store=True counts each token's
@@ -263,7 +266,7 @@ def fused_moe_a8w8_blockscale_gfx942(
     num_rows. num_rows: optional device int32 tensor with the valid token
     count; with single_store, rows of out at or past it are left untouched.
     out_cleared: out is zero already (the sort cleared it), so nothing is
-    cleared here and every route is added.
+    cleared here and every route is added. activation: a key of ACTIVATIONS.
     """
     tokens = a1.shape[0]
     if out_cleared:
@@ -298,6 +301,7 @@ def fused_moe_a8w8_blockscale_gfx942(
         a2,
         a2_scale_t,
         topk,
+        activation=ACTIVATIONS[activation],
     )
     moe_down_a8w8_blockscale_gfx942_lds(
         a2,
@@ -332,6 +336,7 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
     config_string: str = "",
     output: torch.Tensor | None = None,
     block_size_m: int | None = None,
+    activation: ActivationType = ActivationType.Silu,
 ) -> torch.Tensor:
     """The whole MoE of one fused_moe call; ``config_string`` "" takes default_config."""
     from aiter.fused_moe import moe_sorting
@@ -347,6 +352,8 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
         num_local_tokens,
         block_size_m,
     )
+    if reason is None and activation not in ACTIVATIONS:
+        reason = f"activation {activation}"
     if reason is not None:
         raise NotImplementedError(f"gfx942 FlyDSL FP8 block-scale MoE: {reason}")
     tokens, topk = topk_ids.shape
@@ -408,6 +415,7 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
         num_rows=num_local_tokens,
         single_store=config.out_mode == "single_store",
         out_cleared=sort_clear,
+        activation=activation,
     )
 
 
@@ -432,7 +440,7 @@ def run_flydsl_moe_fp8_blockscale_gfx942_impl(
         unsupported = "does not support hidden/intermediate padding"
     elif request.gate_mode not in (None, "separated"):
         unsupported = "only supports separated gate weights"
-    elif request.activation != ActivationType.Silu:
+    elif request.activation not in ACTIVATIONS:
         unsupported = f"does not support activation {request.activation}"
     elif request.quant_type != QuantType.per_1x128:
         unsupported = f"does not support {request.quant_type}"
@@ -463,4 +471,5 @@ def run_flydsl_moe_fp8_blockscale_gfx942_impl(
         config_string=config.to_string(),
         output=request.output,
         block_size_m=request.block_size_m,
+        activation=request.activation,
     )

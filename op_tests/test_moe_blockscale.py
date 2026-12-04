@@ -4,9 +4,9 @@
 """FP8 block-scale MoE (activations per 1x128, weights per 128x128 block).
 
 test_fmoe runs the 1-stage asm kernel. On gfx942, test_fmoe_flydsl runs fused_moe
-on the FlyDSL whole-MoE backend (flydsl_gfx942_fp8_blockscale) from an injected
-tuned row, against fused_moe on its default (asm) path, and test_flydsl_dispatch
-checks which calls that row serves.
+on the FlyDSL whole-MoE backend (flydsl_gfx942_fp8_blockscale; SiLU and GELU)
+from an injected tuned row, against fused_moe on its default path (asm for SiLU,
+CK for GELU), and test_flydsl_dispatch checks which calls that row serves.
 """
 
 import argparse
@@ -57,9 +57,11 @@ def torch_moe_blockscale(
     fc2_scale=None,
     expert_mask=None,
     inter_quant_dtype=None,
+    activation=ActivationType.Silu,
 ):
-    """inter_quant_dtype: re-quantize the SiLU output per (row, 128 columns) to
-    this dtype before Down, as the asm and FlyDSL kernels do."""
+    """inter_quant_dtype: re-quantize the activation output per (row, 128 columns)
+    to this dtype before Down, as the asm and FlyDSL kernels do. activation: the
+    act of a g1u1 MoE's act(gate) * up (g1u0 takes GELU)."""
     computeType = dtypes.fp32
     hidden_states = hidden_states.to(computeType)
     w1 = w1.to(computeType)
@@ -118,7 +120,7 @@ def torch_moe_blockscale(
             act_input = sub_tokens @ (w1[E_id].transpose(0, 1))
             if moeType == "g1u1":
                 gate, up = act_input.split([inter_dim, inter_dim], dim=-1)
-                act_out = F.silu(gate) * up
+                act_out = aiter.get_torch_act(activation)(gate) * up
             else:
                 act_out = F.gelu(act_input)
             if inter_quant_dtype is not None:
@@ -295,12 +297,14 @@ TUNED_COLUMNS = (
 )
 
 
-def tuned_row(token, model_dim, inter_dim, expert, topk, mode):
+def tuned_row(
+    token, model_dim, inter_dim, expert, topk, mode, activation=ActivationType.Silu
+):
     """A fused_moe tuned row that selects the FlyDSL backend in ``mode``."""
     kernel = f"impl__{FLYDSL_IMPL}__{mode}"
     return (
         f"gfx942,{get_cu_num()},{token},{model_dim},{inter_dim},{expert},{topk},"
-        f"ActivationType.Silu,torch.bfloat16,{dtypes.fp8},{dtypes.fp8},"
+        f"{activation},torch.bfloat16,{dtypes.fp8},{dtypes.fp8},"
         f"QuantType.per_1x128,1,0,256,0,0,{kernel},0%,0,,0%,0,0,0,0,0,0,0"
     )
 
@@ -329,7 +333,17 @@ def flydsl_backend():
     return fused_moe_fp8_blockscale_gfx942
 
 
-def make_flydsl_case(token, model_dim, inter_dim, E, topk, ep, input_dtype, seed=0):
+def make_flydsl_case(
+    token,
+    model_dim,
+    inter_dim,
+    E,
+    topk,
+    ep,
+    input_dtype,
+    seed=0,
+    activation=ActivationType.Silu,
+):
     """Inputs as fused_moe receives them on one EP rank (ep > 1): a dispatch
     buffer of ``token`` rows whose received tokens come first, num_local_tokens
     and an expert_mask over E * ep experts; rows past the received ones hold
@@ -379,13 +393,14 @@ def make_flydsl_case(token, model_dim, inter_dim, E, topk, ep, input_dtype, seed
         fc1_scale=w1_scale,
         fc2_scale=w2_scale,
         inter_quant_dtype=dtypes.fp8,
+        activation=activation,
     )
     w1_sh, w2_sh = shuffle_weight(w1_q, (16, 16)), shuffle_weight(w2_q, (16, 16))
     w1_sh.is_shuffled = w2_sh.is_shuffled = True
     args = (hidden, w1_sh, w2_sh, topk_weights, topk_ids)
     kwargs = {
         "expert_mask": expert_mask,
-        "activation": ActivationType.Silu,
+        "activation": activation,
         "quant_type": QuantType.per_128x128,
         "w1_scale": w1_scale,
         "w2_scale": w2_scale,
@@ -420,23 +435,38 @@ def check_rows(out, ref, routes, msg):
 
 
 @benchmark()
-def test_fmoe_flydsl(token, model_dim, inter_dim, E, topk, ep, input_dtype):
+def test_fmoe_flydsl(
+    token,
+    model_dim,
+    inter_dim,
+    E,
+    topk,
+    ep,
+    input_dtype,
+    activation=ActivationType.Silu,
+):
     args, kwargs, ref, valid, routes, nbytes = make_flydsl_case(
-        token, model_dim, inter_dim, E, topk, ep, input_dtype
+        token, model_dim, inter_dim, E, topk, ep, input_dtype, activation=activation
     )
     backend = flydsl_backend()
     # GateUp 2 * 2I * H and Down 2 * H * I per route.
     flops = 6 * int(routes.sum().item()) * inter_dim * model_dim
     ret = {"gfx": get_gfx_runtime(), "valid rows": valid}
     candidates = {}
-    # fused_moe's default (asm) path transposes an FP8 input's scales with
-    # partial_transpose, which takes them only with num_local_tokens.
-    if input_dtype != dtypes.fp8 or ep > 1:
-        candidates["asm"] = None
+    # fused_moe's default path: CK for GELU; for SiLU the asm kernel, which
+    # transposes an FP8 input's scales with partial_transpose, which takes them
+    # only with num_local_tokens.
+    silu = activation == ActivationType.Silu
+    if not silu or input_dtype != dtypes.fp8 or ep > 1:
+        candidates["asm" if silu else "ck"] = None
     candidates.update({f"flydsl {mode}": mode for mode in backend.get_tune_space()})
     for name, mode in candidates.items():
         rows = (
-            [tuned_row(get_padded_M(token), model_dim, inter_dim, E, topk, mode)]
+            [
+                tuned_row(
+                    get_padded_M(token), model_dim, inter_dim, E, topk, mode, activation
+                )
+            ]
             if mode
             else []
         )
@@ -450,7 +480,7 @@ def test_fmoe_flydsl(token, model_dim, inter_dim, E, topk, ep, input_dtype):
             assert out is output
             assert flydsl.called == (mode is not None), f"{name}: wrong backend"
             if mode is None:
-                # The asm kernel has its own test (test_fmoe); record only.
+                # The default kernels have their own tests (asm: test_fmoe); record only.
                 err = checkAllclose(
                     ref, out[:valid].float(), rtol=0.05, atol=0.05, printLog=False
                 )
@@ -469,7 +499,6 @@ def test_flydsl_dispatch():
     and FP8 input with its a1_scale do, the features the kernels lack do not,
     and a call the row cannot run falls back to the default path."""
     shape = (4096, 2048, 32, 8)
-    row = tuned_row(256, *shape, "single_store")
     kernel = f"impl__{FLYDSL_IMPL}__single_store"
 
     def chosen(model_dim=4096, **kw):
@@ -481,18 +510,22 @@ def test_flydsl_dispatch():
             "input_dtype": dtypes.bf16,
         }
         flags.update(kw)
-        with tuned_rows(row.replace("4096,2048", f"{model_dim},2048", 1)), patch(
+        activation = flags.pop("activation")
+        # The row of the call's own key, activation included.
+        row = tuned_row(256, model_dim, *shape[1:], "single_store", activation)
+        with tuned_rows(row), patch(
             # Returns the chosen kernel name in place of its implementation.
             "aiter.fused_moe.resolve_fused_moe_impl",
             lambda name: name if name.startswith("impl__") else None,
         ):
             return get_2stage_cfgs(
                 256, model_dim, *shape[1:], dtypes.bf16, dtypes.fp8, dtypes.fp8,
-                flags.pop("q_type"), True, flags.pop("activation"), False, 0, 0,
+                flags.pop("q_type"), True, activation, False, 0, 0,
                 **flags,
             ).full_impl  # fmt: skip
 
     assert chosen() == kernel
+    assert chosen(activation=ActivationType.Gelu) == kernel
     # Any hidden dim the kernels tile (DeepSeek-V3's 7168 > 4096).
     assert chosen(model_dim=7168) == kernel
     assert chosen(is_ep=True, has_num_local_tokens=True) == kernel
@@ -511,6 +544,7 @@ def test_flydsl_dispatch():
         {"gate_mode": "interleave"},
         {"is_shuffled": False, "opus_weights_shuffled": False},
         {"swiglu_limit": 7.0},
+        {"activation": ActivationType.GeluTanh},
         # Down tiles the hidden dim by 256.
         {"model_dim": 4224},
     ):
@@ -618,6 +652,14 @@ def main():
         help="""Activation dtypes fused_moe receives on the FlyDSL backend (fp8 comes
     with its per-1x128 a1_scale). e.g.: --flydsl_input bf16""",
     )
+    parser.add_argument(
+        "--flydsl_activation",
+        type=lambda name: getattr(ActivationType, name.capitalize()),
+        nargs="*",
+        default=[ActivationType.Silu, ActivationType.Gelu],
+        help="""act of act(gate) * up on the FlyDSL backend: silu, gelu.
+    e.g.: --flydsl_activation gelu""",
+    )
     args = parser.parse_args()
 
     rows = []
@@ -643,11 +685,11 @@ def main():
         return
     test_flydsl_dispatch()
     summarize(
-        "fused_moe FP8 block-scale MoE, asm vs FlyDSL",
+        "fused_moe FP8 block-scale MoE, default path vs FlyDSL",
         [
-            test_fmoe_flydsl(*shape, input_dtype)
-            for shape, input_dtype in itertools.product(
-                args.flydsl_shape, args.flydsl_input
+            test_fmoe_flydsl(*shape, input_dtype, activation)
+            for shape, input_dtype, activation in itertools.product(
+                args.flydsl_shape, args.flydsl_input, args.flydsl_activation
             )
         ],
     )

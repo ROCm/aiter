@@ -43,8 +43,8 @@ The slices and the cache policy of the B loads follow the sort table:
   keeps it near the pace of those tasks so that the weights are fetched once (non-temporal loads, or the few slices
   of a short block, cost 2-5% on workloads whose time is set by the BM256 tasks).
 
-GateUp writes SiLU(gate) * up as FP8 per (row, 128 columns) for the rows of the task's slices only (Down, on the
-same sort table, reads no other row). Down adds routing weight * row with BF16 atomics, or stores the rows of
+GateUp writes act(gate) * up (SiLU or GELU) as FP8 per (row, 128 columns) for the rows of the task's slices only (Down,
+on the same sort table, reads no other row). Down adds routing weight * row with BF16 atomics, or stores the rows of
 single-route tokens (single_store).
 """
 
@@ -58,6 +58,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from ..kernels_common import ceildiv
 from .helpers import (
+    ACTIVATION_MULS,
     _buffer_load_dword,
     _buffer_load_dwordx4,
     _buffer_ptr,
@@ -69,7 +70,6 @@ from .helpers import (
     _readfirstlane,
     _s_buffer_load_f32,
     pack_bf16x2_rne,
-    silu_mul,
 )
 from .moe_gateup_a8w8_blockscale_gfx942_lds import (
     FP8_MAX,
@@ -106,9 +106,12 @@ TRANSPOSE_PITCH = 18
 
 
 @functools.cache
-def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False):
+def compile_moe_bm128(
+    mode, n_dim, k_dim, topk, num_experts, single_store=False, activation="silu"
+):
     """emit(ctx): the BM128 pipeline of the task (ctx.block, ctx.n_tile) of the GateUp ("gateup": n_dim = inter_dim,
     k_dim = hidden_dim) or Down ("down": n_dim = hidden_dim, k_dim = inter_dim) kernel; see the module doc.
+    activation: the GateUp's act of act(gate) * up, "silu" or "gelu".
 
     ctx: the kernel's pointers (argA, argB, argC, argScaleA, argScaleB, argSortedIds, argExpertIds; GateUp: argScaleC;
     Down: argSortedWeights and, with single_store, argRouteCounts), num_tokens, num_blocks, k_pairs (k_dim // 256 as a
@@ -118,6 +121,7 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
     assert mode in ("gateup", "down"), mode
     gateup = mode == "gateup"
     assert not (gateup and single_store)
+    act_mul = ACTIVATION_MULS[activation]
     num_k_tiles = k_dim // TILE_K
     if gateup:
         I = n_dim
@@ -593,13 +597,13 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 down_epilogue(S, frag_C, tid)
 
         def gateup_epilogue(S, frag_C, tid):
-            """FP8 per (row, 128 columns) of SiLU(gate) * up, through LDS: every dwordx4 store writes 16 B of a row."""
+            """FP8 per (row, 128 columns) of act(gate) * up, through LDS: every dwordx4 store writes 16 B of a row."""
             lane_id = tid % 64
             half = GROUPS // 2
             # values[s][sub]: the wave's 16-column subtile `sub` of slice s.
             values = [
                 [
-                    silu_mul(
+                    act_mul(
                         Vec(frag_C[None, s * GROUPS + sub].load()),
                         Vec(frag_C[None, s * GROUPS + half + sub].load()),
                     )

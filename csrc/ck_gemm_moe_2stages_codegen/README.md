@@ -72,9 +72,9 @@ configuration of the whole-graph FlyDSL backends that supports the shape, and
 writes a row `impl__<backend>__<config>` only where a backend is faster:
 
 - `flydsl_gfx942`: gfx942 BF16, per-token and per-tensor FP8 MoE;
-- `flydsl_gfx942_fp8_blockscale`: gfx942 FP8 block-scale MoE (`per_1x128`, SiLU,
-  BF16 output, `model_dim` a multiple of 256, `inter_dim` a multiple of 128 up
-  to 8192), FlyDSL GateUp + Down in 256-row sorted blocks. Its configs choose
+- `flydsl_gfx942_fp8_blockscale`: gfx942 FP8 block-scale MoE (`per_1x128`, SiLU
+  or GELU, BF16 output, `model_dim` a multiple of 256, `inter_dim` a multiple
+  of 128 up to 8192), FlyDSL GateUp + Down in 256-row sorted blocks. Its configs choose
   how the output is written: `atomic`, `sort_clear` (moe_sorting clears it) or
   `single_store` (single-route tokens are stored, only the other rows
   cleared). Its rows also serve expert-parallel calls (`expert_mask`,

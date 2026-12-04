@@ -6,9 +6,9 @@
 
 """gfx942 FP8 block-scale MoE GateUp on a 2x4 wave grid, A and B both staged through LDS.
 
-For every sorted row, SiLU(gate) * up (gate and up from one FP8 GEMM) is quantized to FP8 per (row, 128 columns)
-with FP32 scale amax / 240 and written at sorted row block * 256 + row of [blocks * 256, I] (scales
-[I/128, blocks * 256]): the A2 of moe_down_a8w8_blockscale_gfx942_lds. B is aiter shuffle_weight(16,16) of
+For every sorted row, act(gate) * up (act: SiLU or GELU; gate and up from one FP8 GEMM) is quantized to FP8 per
+(row, 128 columns) with FP32 scale amax / 240 and written at sorted row block * 256 + row of [blocks * 256, I]
+(scales [I/128, blocks * 256]): the A2 of moe_down_a8w8_blockscale_gfx942_lds. B is aiter shuffle_weight(16,16) of
 [E, 2I, K] (gate rows, then up rows); scales are FP32: A [K/128, tokens], B [E, 2I/128, K/128]. Sorted IDs are
 (slot << 24) | token as from aiter moe_sorting(256); padding rows use an invalid token or slot, and blocks past
 ceil(num_valid_ids[0] / 256) are never read, so sort buffers may keep spare capacity.
@@ -50,6 +50,7 @@ from aiter.ops.flydsl.aot_launch import aot_factory
 from ..kernels_common import ceildiv
 from ..tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from .helpers import (
+    ACTIVATION_MULS,
     _buffer_load_dword,
     _buffer_load_dwordx4,
     _buffer_ptr,
@@ -57,7 +58,6 @@ from .helpers import (
     _buffer_store,
     _readfirstlane,
     _s_buffer_load_f32,
-    silu_mul,
 )
 
 SORT_BLOCK_M = 256
@@ -108,14 +108,19 @@ def _lds_dwords(row, dwordx4_chunk):
 @aot_factory("moe_gfx942_fp8_blockscale_gateup")
 @functools.cache
 def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
-    inter_dim, hidden_dim, topk, num_experts
+    inter_dim, hidden_dim, topk, num_experts, activation="silu"
 ):
     # Imported here: the BM128 module takes this module's constants.
     from .moe_bm128_a8w8_blockscale_gfx942 import LDS_DWORDS as BM128_LDS_DWORDS
     from .moe_bm128_a8w8_blockscale_gfx942 import compile_moe_bm128
 
     validate_parameters(1, inter_dim, hidden_dim, topk, num_experts)
-    bm128_task = compile_moe_bm128("gateup", inter_dim, hidden_dim, topk, num_experts)
+    if activation not in ACTIVATION_MULS:
+        raise ValueError(f"activation must be one of {tuple(ACTIVATION_MULS)}")
+    act_mul = ACTIVATION_MULS[activation]
+    bm128_task = compile_moe_bm128(
+        "gateup", inter_dim, hidden_dim, topk, num_experts, activation=activation
+    )
     I, K = inter_dim, hidden_dim
     num_k_tiles = K // TILE_K
     n_tiles = I // TILE_N
@@ -601,7 +606,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                 finish_k_loop()
                 values = [
                     [
-                        silu_mul(
+                        act_mul(
                             Vec(frag_C[None, frag_C_col(m_slice, gate)].load()),
                             Vec(
                                 frag_C[
@@ -785,13 +790,14 @@ def moe_gateup_a8w8_blockscale_gfx942_lds(
     out,
     out_scale_t,
     topk,
+    activation="silu",
 ):
     """a[T,K] fp8, w1[E,2I,K] fp8 shuffle_weight(16,16), a_scale_t[K/128,T], w1_scale[E,2I/128,K/128] fp32.
 
     sorted_ids[blocks*256] / expert_ids[blocks] / num_valid_ids[>=1] int32 as from aiter moe_sorting(256);
-    out [blocks * 256, I] FP8 receives SiLU(gate) * up of every sorted row, out_scale_t [I/128, blocks * 256] FP32
-    its scales. A block with no route at row 128 gets rows 0..127 written if it continues the previous block's
-    expert, else only its 16-row slices up to the last route.
+    out [blocks * 256, I] FP8 receives act(gate) * up of every sorted row, out_scale_t [I/128, blocks * 256] FP32
+    its scales; activation: "silu" or "gelu" (erf form). A block with no route at row 128 gets rows 0..127 written
+    if it continues the previous block's expert, else only its 16-row slices up to the last route.
     """
     tokens, hidden_dim = a.shape
     num_experts, two_inter, _ = w1.shape
@@ -810,7 +816,7 @@ def moe_gateup_a8w8_blockscale_gfx942_lds(
     assert sorted_ids.numel() >= capacity
     _run_compiled(
         compile_moe_gateup_a8w8_blockscale_gfx942_lds.lazy(
-            inter_dim, hidden_dim, topk, num_experts
+            inter_dim, hidden_dim, topk, num_experts, activation
         ),
         ptr_arg(a, fx.Int32),
         ptr_arg(w1, fx.Int32),

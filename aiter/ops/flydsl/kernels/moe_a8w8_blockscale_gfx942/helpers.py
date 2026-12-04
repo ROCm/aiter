@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Buffer, lane, load / store and conversion helpers of the gfx942 FP8 block-scale MoE kernels.
+"""Buffer, lane, load / store, activation and conversion helpers of the gfx942 FP8 block-scale MoE kernels.
 
 Names follow the gfx942 FP8 block-scale GEMM (gemm_a8w8_blockscale_8wave_gfx942.py). Offsets are bytes from the
 descriptor base (the scalar load takes a dword index). A load or store prepares no address and inserts no wait: the
@@ -17,6 +17,25 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ..kernels_common import LOG2E
+
+# Numerical Recipes erfcc, fractional error below 1.2e-7:
+# erfc(z) = t exp(-z^2 + sum_i ERFCC[i] t^i), t = 1 / (1 + z / 2).
+ERFCC = (
+    -1.26551223,
+    1.00002368,
+    0.37409196,
+    0.09678418,
+    -0.18628806,
+    0.27886807,
+    -1.13520398,
+    1.48851587,
+    -0.82215223,
+    0.17087277,
+)
+# Phi(-|x|) = erfc(|x| / sqrt 2) / 2 = t exp2(-x^2 LOG2E / 2 + sum_i GELU_TAIL[i] t^i), t = 1 / (1 + |x| / (2 sqrt 2)):
+# the erfcc terms times LOG2E, the 1/2 as -1 in the constant term.
+GELU_TAIL = tuple(c * LOG2E - (i == 0) for i, c in enumerate(ERFCC))
+GELU_T_SCALE = 0.5 / 2**0.5
 
 
 def _buffer_ptr(ptr, num_records_bytes):
@@ -156,6 +175,34 @@ def silu_mul(gate_values, up_values):
         inverse = fx.Float32(rocdl.rcp(T.f32, (exponent + 1.0).ir_value()))
         result.append(gate * inverse * up_values[elem])
     return result
+
+
+def gelu_mul(gate_values, up_values):
+    """GELU(gate) * up of the four values a lane holds: x Phi(x), the erf GELU of torch.nn.functional.gelu (not its
+    tanh form), to a relative error of about 1e-5.
+
+    Phi(-|x|) comes from GELU_TAIL with one v_exp_f32 and one v_rcp_f32, so the tail keeps that accuracy;
+    Phi(x) = 1 - Phi(-x) for x >= 0.
+    """
+    # Not fx.erf: it lowers to a call of __ocml_erf_f32 per value, which the epilogue cannot schedule around.
+    result = []
+    for elem in range(4):
+        gate = gate_values[elem]
+        t = fx.Float32(
+            rocdl.rcp(T.f32, (fx.absf(gate) * GELU_T_SCALE + 1.0).ir_value())
+        )
+        poly = fx.Float32(GELU_TAIL[-1])
+        for coeff in reversed(GELU_TAIL[:-1]):
+            poly = fx.fma(poly, t, fx.Float32(coeff))
+        exponent = fx.fma(gate, gate * (-0.5 * LOG2E), poly)
+        tail = t * fx.exp2(exponent, fastmath="afn")
+        cdf = (gate >= fx.Float32(0.0)).select(fx.Float32(1.0) - tail, tail)
+        result.append(gate * cdf * up_values[elem])
+    return result
+
+
+# GateUp epilogue of each activation, act(gate) * up.
+ACTIVATION_MULS = {"silu": silu_mul, "gelu": gelu_mul}
 
 
 def pack_bf16x2_rne(values):
