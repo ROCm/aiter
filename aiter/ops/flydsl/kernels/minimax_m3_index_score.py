@@ -2312,6 +2312,46 @@ def score_flydsl(
     )
 
 
+def _validate_call(
+    idx_q,
+    cache,
+    S,
+    H,
+    max_block,
+    block_table,
+    seq_lens,
+    out,
+    work_map,
+    k_scale,
+    nvfp4,
+    cp_world,
+    cp_rank,
+    sm_scale,
+):
+    """Every argument check of a scorer call, before any backend launches."""
+    batch, geom = _validate_metadata(
+        idx_q,
+        cache,
+        S,
+        H,
+        max_block,
+        block_table,
+        seq_lens,
+        out,
+        work_map,
+        k_scale=k_scale,
+        nvfp4=nvfp4,
+        cp_world=cp_world,
+        cp_rank=cp_rank,
+    )
+    if block_table is None or seq_lens is None:
+        raise ValueError("block_table and seq_lens are required")
+    scaled = sm_scale * LOG2E
+    if not math.isfinite(scaled) or not 2**-149 <= scaled <= (2 - 2**-23) * 2**127:
+        raise ValueError("sm_scale * LOG2E must be finite and positive in FP32")
+    return batch, geom
+
+
 def _score_impl(
     idx_q,
     cache,
@@ -2343,7 +2383,7 @@ def _score_impl(
     import torch
 
     mxfp4 = k_scale is not None
-    batch, geom = _validate_metadata(
+    batch, geom = _validate_call(
         idx_q,
         cache,
         S,
@@ -2353,16 +2393,13 @@ def _score_impl(
         seq_lens,
         out,
         work_map,
-        k_scale=k_scale,
-        nvfp4=nvfp4,
-        cp_world=cp_world,
-        cp_rank=cp_rank,
+        k_scale,
+        nvfp4,
+        cp_world,
+        cp_rank,
+        sm_scale,
     )
-    if block_table is None or seq_lens is None:
-        raise ValueError("block_table and seq_lens are required")
     scaled = sm_scale * LOG2E
-    if not math.isfinite(scaled) or not 2**-149 <= scaled <= (2 - 2**-23) * 2**127:
-        raise ValueError("sm_scale * LOG2E must be finite and positive in FP32")
     q_fp8 = idx_q.dtype == dtypes.fp8
     if mxfp4:
         geom = {**geom, "nt_k": MXFP4_K_CACHE}
@@ -2456,6 +2493,7 @@ def score_flydsl_nvfp4(
     k_round="e4m3",
     cp_world: int = 1,
     cp_rank: int = 0,
+    split4: bool = False,
 ):
     """`score_flydsl` for an NVFP4 index cache (decode).
 
@@ -2470,9 +2508,56 @@ def score_flydsl_nvfp4(
     (S8H4, batches 5..16), which `work_map=None` also resolves. `cp_world`/`cp_rank`
     shard the blocks round robin as in `score_flydsl` (a map for the shard is built with
     the same `cp_world`/`cp_rank`; the tuned depth table is for the unsharded launch).
+
+    `split4=True` (opt-in; a TP4 long-context decode caller such as MiniMax-M3's)
+    lets the call score on the four GPUs of aiter's TP group instead
+    (`aiter.ops.flydsl.minimax_m3_index_split4`, the same scores in `out`) when it
+    fits that route: gfx950, a four-rank TP group, one index head a rank, an e4m3
+    query, `k_round="e4m3"`, no shard, S = 8, 32..256 requests and a 64K..2M-token
+    bound. The call is then a collective: every rank of the group must make the
+    same calls in the same order, and the index cache must hold the same pages on
+    every rank. The split has a fixed cost, so it is for long contexts, which the
+    host cannot see (a captured graph replays any lengths): the caller opts in.
+    `AITER_MINIMAX_M3_INDEX_SPLIT4=0` turns it off for every caller.
     """
     if k_round not in NVFP4_ROUNDINGS:
         raise ValueError(f"k_round must be one of {NVFP4_ROUNDINGS}, got {k_round!r}")
+    if split4 and k_round == "e4m3" and cp_world == 1:
+        # TP4 gfx950: the same scores from the four GPUs of aiter's TP group, a
+        # collective (`minimax_m3_index_split4`); None keeps this GPU's scorer.
+        # The checks run first, whichever backend then launches.
+        from aiter.ops.flydsl.minimax_m3_index_split4 import maybe_score_split4
+
+        _validate_call(
+            idx_q,
+            k_data,
+            S,
+            H,
+            max_block,
+            block_table,
+            seq_lens,
+            out,
+            work_map,
+            k_scale,
+            k_round,
+            cp_world,
+            cp_rank,
+            sm_scale,
+        )
+        scores = maybe_score_split4(
+            idx_q,
+            k_data,
+            k_scale,
+            block_table,
+            seq_lens,
+            S,
+            H,
+            sm_scale,
+            max_block,
+            out,
+        )
+        if scores is not None:
+            return scores
     return _score_impl(
         idx_q,
         k_data,
