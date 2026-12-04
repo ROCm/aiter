@@ -1020,7 +1020,8 @@ void mla_nvfp4_prefill_update_cache(aiter_tensor_t& k_nope,
         check_shape(*t, name, {tiles});
     }
     const bool gather64 = gather.dtype() == AITER_DTYPE_i64;
-    check_tensor(gather, "gather", gather64 ? AITER_DTYPE_i64 : AITER_DTYPE_i32, dev, 4);
+    check_tensor(
+        gather, "gather", gather64 ? AITER_DTYPE_i64 : AITER_DTYPE_i32, dev, gather64 ? 8 : 4);
     AITER_CHECK(gather.is_contiguous(), "gather must be contiguous");
     check_shape(gather, "gather", {tiles * 16});
 
