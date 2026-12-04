@@ -269,7 +269,15 @@ def _tables_kernel():
 
     @triton.jit
     def kda_fwd_varlen_tables(
-        cu, cbos, clen, offsets, N, nt_bound, BT: tl.constexpr, NP: tl.constexpr, BLK: tl.constexpr
+        cu,
+        cbos,
+        clen,
+        offsets,
+        N,
+        nt_bound,
+        BT: tl.constexpr,
+        NP: tl.constexpr,
+        BLK: tl.constexpr,
     ):
         """One launch for the varlen chunk tables (see ``_device_tables``)."""
         n = tl.arange(0, NP)
@@ -312,15 +320,26 @@ def _device_tables(cu_seqlens, T, nt_bound):
 
         if _TABLES_KERNEL is None:
             _TABLES_KERNEL = _tables_kernel()
-        cu = cu_seqlens if cu_seqlens.dtype == torch.int32 else cu_seqlens.to(torch.int32)
+        cu = (
+            cu_seqlens
+            if cu_seqlens.dtype == torch.int32
+            else cu_seqlens.to(torch.int32)
+        )
         cu = cu.contiguous()
         cbos = torch.empty(nt_bound, device=cu.device, dtype=torch.int32)
         clen = torch.empty_like(cbos)
         offsets = torch.empty_like(cu)
         BLK = 64
         _TABLES_KERNEL[(triton.cdiv(nt_bound, BLK),)](
-            cu, cbos, clen, offsets, N, nt_bound, BT=BT,
-            NP=max(16, triton.next_power_of_2(N)), BLK=BLK,
+            cu,
+            cbos,
+            clen,
+            offsets,
+            N,
+            nt_bound,
+            BT=BT,
+            NP=max(16, triton.next_power_of_2(N)),
+            BLK=BLK,
         )
         return cbos, clen, offsets, cu
     return _device_tables_torch(cu_seqlens, T, nt_bound)
@@ -694,8 +713,22 @@ def kda_fwd_h_flydsl(
 
 
 def _fwd_recurrence(
-    kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
-    state_v_first, chunks, fuse, out_bv=128, bv=64, rsolve=None, rsolve_mode=None,
+    kg,
+    w,
+    u,
+    gc,
+    qg,
+    Aqk,
+    scale,
+    initial_state,
+    output_final_state,
+    state_v_first,
+    chunks,
+    fuse,
+    out_bv=128,
+    bv=64,
+    rsolve=None,
+    rsolve_mode=None,
 ):
     """``(o, final_state)`` from ``compile_recurrence`` (state in registers);
     ``fuse=False`` writes h / v_new and runs ``compile_output`` after it.
@@ -735,13 +768,24 @@ def _fwd_recurrence(
         # needs more than one round (a second barrier per chunk otherwise).
         nbuf = _R16_NBUF or (1 if (V // bv) * N * H > _num_cus(dev) else 2)
         kernel = compile_recurrence16(
-            H, h0 is not None, fs is not None, chunks.varlen, bv, nbuf=nbuf,
+            H,
+            h0 is not None,
+            fs is not None,
+            chunks.varlen,
+            bv,
+            nbuf=nbuf,
             lds_pf=_R16_PF,
         )
     else:
         kernel = compile_recurrence(
-            H, h0 is not None, fs is not None, chunks.varlen, bv, fuse,
-            a_dtype=Aqk.dtype, rsolve=mode,
+            H,
+            h0 is not None,
+            fs is not None,
+            chunks.varlen,
+            bv,
+            fuse,
+            a_dtype=Aqk.dtype,
+            rsolve=mode,
         )
     _run_compiled(
         kernel,
@@ -916,10 +960,21 @@ def chunk_kda_fwd_flydsl(
     timer.mark("intra")
     if rec in ("reg", "fused"):
         o, fs = _fwd_recurrence(
-            kg, w, v if rsolve_out is not None else u, gc, qg, Aqk, scale,
-            initial_state, output_final_state, state_v_first, chunks,
-            fuse=rec == "fused", out_bv=config.get("out_bv", 128),
-            rsolve=rsolve_out, rsolve_mode=rsolve_mode,
+            kg,
+            w,
+            v if rsolve_out is not None else u,
+            gc,
+            qg,
+            Aqk,
+            scale,
+            initial_state,
+            output_final_state,
+            state_v_first,
+            chunks,
+            fuse=rec == "fused",
+            out_bv=config.get("out_bv", 128),
+            rsolve=rsolve_out,
+            rsolve_mode=rsolve_mode,
         )
         timer.mark(rec)
         timer.report(f"B={B} T={T} H={H} N={chunks.N}")
@@ -929,13 +984,34 @@ def chunk_kda_fwd_flydsl(
     if rec == "affine":
         if aff16:
             o, fs = _affine_fused16(
-                kg, w, v, gc, qg, Aqk, scale, initial_state, output_final_state,
-                state_v_first, chunks, seg, rsolve_out,
+                kg,
+                w,
+                v,
+                gc,
+                qg,
+                Aqk,
+                scale,
+                initial_state,
+                output_final_state,
+                state_v_first,
+                chunks,
+                seg,
+                rsolve_out,
             )
         else:
             o, fs = _affine_fused(
-                kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
-                state_v_first, chunks, seg,
+                kg,
+                w,
+                u,
+                gc,
+                qg,
+                Aqk,
+                scale,
+                initial_state,
+                output_final_state,
+                state_v_first,
+                chunks,
+                seg,
             )
         timer.mark(rec)
         timer.report(f"B={B} T={T} H={H} N={chunks.N}")
@@ -1005,8 +1081,18 @@ def register_with_kda_bwd(name: str = "flydsl") -> bool:
 register_with_kda_bwd()
 
 
-def kda_fwd_h_affine(kg, w, u, g_cumsum, initial_state, output_final_state,
-                     state_v_first, chunks, seg_chunks, bv=64):
+def kda_fwd_h_affine(
+    kg,
+    w,
+    u,
+    g_cumsum,
+    initial_state,
+    output_final_state,
+    state_v_first,
+    chunks,
+    seg_chunks,
+    bv=64,
+):
     """Chunk-parallel ("affine context") recurrence, same outputs as ``kda_fwd_h_flydsl``.
 
     Dense batches only. The ``NT`` chunks of each state are cut into segments
@@ -1025,21 +1111,51 @@ def kda_fwd_h_affine(kg, w, u, g_cumsum, initial_state, output_final_state,
     n_seg = (NT + L - 1) // L
     dummy, _ = _placeholder_pair(kg.device)
     b, fs = _affine_entry_states(
-        kg, w, u, g_cumsum, initial_state, output_final_state, state_v_first,
-        L, n_seg, bv,
+        kg,
+        w,
+        u,
+        g_cumsum,
+        initial_state,
+        output_final_state,
+        state_v_first,
+        L,
+        n_seg,
+        bv,
     )
     h = kg.new_empty(B, NT, H, V, K)
     v_new = kg.new_empty(B, H, T, V)
     _run_compiled(
         compile_seg_rec(H, "rec", True, bv),
-        kg, w, u, g_cumsum, b, h, v_new, dummy, dummy, T, L, n_seg, NBH,
+        kg,
+        w,
+        u,
+        g_cumsum,
+        b,
+        h,
+        v_new,
+        dummy,
+        dummy,
+        T,
+        L,
+        n_seg,
+        NBH,
         torch.cuda.current_stream(),
     )
     return h, v_new, fs
 
 
-def _affine_entry_states(kg, w, u, g_cumsum, initial_state, output_final_state,
-                         state_v_first, L, n_seg, bv=64):
+def _affine_entry_states(
+    kg,
+    w,
+    u,
+    g_cumsum,
+    initial_state,
+    output_final_state,
+    state_v_first,
+    L,
+    n_seg,
+    bv=64,
+):
     """``(b, final_state)``: ``b`` fp32 ``[n_seg * B * H, V, K]`` holds each
     segment's entry state (V-first, rows ``[seg][b][h]``)."""
     from .kernels.kda_fwd_affine import compile_seg_rec
@@ -1055,7 +1171,20 @@ def _affine_entry_states(kg, w, u, g_cumsum, initial_state, output_final_state,
     stream = torch.cuda.current_stream()
     _run_compiled(
         compile_seg_rec(H, "ab", False, bv),
-        kg, w, u, g_cumsum, dummy, dummy, dummy, a, b, T, L, n_seg, NBH, stream,
+        kg,
+        w,
+        u,
+        g_cumsum,
+        dummy,
+        dummy,
+        dummy,
+        a,
+        b,
+        T,
+        L,
+        n_seg,
+        NBH,
+        stream,
     )
     return _affine_scan(a, b, h0, output_final_state, state_v_first, n_seg, B, H)
 
@@ -1086,8 +1215,13 @@ def _affine_scan(a, b, h0, output_final_state, state_v_first, n_seg, B, H):
     )
     _run_compiled(
         compile_affine_scan(h0 is not None, fs is not None, *_SCAN_CFG),
-        a, b, h0 if h0 is not None else dummy, fs if fs is not None else dummy,
-        n_seg, NBH, stream,
+        a,
+        b,
+        h0 if h0 is not None else dummy,
+        fs if fs is not None else dummy,
+        n_seg,
+        NBH,
+        stream,
     )
     if fs is not None:
         fs = fs.view(B, H, V, K)
@@ -1106,11 +1240,15 @@ def _segment_table(B, T, L, n_seg, device):
     cu = _SEG_TABLES.get(key)
     if cu is None:
         starts = torch.arange(n_seg, device=device, dtype=torch.int32) * (L * BT)
-        starts = starts[None, :] + torch.arange(
-            B, device=device, dtype=torch.int32
-        )[:, None] * T
+        starts = (
+            starts[None, :]
+            + torch.arange(B, device=device, dtype=torch.int32)[:, None] * T
+        )
         cu = torch.cat(
-            [starts.flatten(), torch.full((1,), B * T, device=device, dtype=torch.int32)]
+            [
+                starts.flatten(),
+                torch.full((1,), B * T, device=device, dtype=torch.int32),
+            ]
         )
         # A table made under capture lives in the graph's pool: not cached.
         if not _capturing():
@@ -1118,8 +1256,21 @@ def _segment_table(B, T, L, n_seg, device):
     return cu
 
 
-def _affine_fused(kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_state,
-                  state_v_first, chunks, seg_chunks, bv=64):
+def _affine_fused(
+    kg,
+    w,
+    u,
+    gc,
+    qg,
+    Aqk,
+    scale,
+    initial_state,
+    output_final_state,
+    state_v_first,
+    chunks,
+    seg_chunks,
+    bv=64,
+):
     """``(o, final_state)`` of the affine route: the entry states of
     ``_affine_entry_states``, then ``compile_recurrence`` replays every
     segment as a varlen sequence from its entry state and computes ``o``
@@ -1142,14 +1293,45 @@ def _affine_fused(kg, w, u, gc, qg, Aqk, scale, initial_state, output_final_stat
     o = torch.empty(B, T, H, V, device=dev, dtype=torch.bfloat16)
     _run_compiled(
         compile_recurrence(H, True, False, True, bv, True, a_dtype=Aqk.dtype),
-        kg, w, u, gc, qg, Aqk, b, dummy, dummy, o, dummy, dummy, dummy, cu, cu, B * T,
-        float(scale), B * n_seg * H, torch.cuda.current_stream(),
+        kg,
+        w,
+        u,
+        gc,
+        qg,
+        Aqk,
+        b,
+        dummy,
+        dummy,
+        o,
+        dummy,
+        dummy,
+        dummy,
+        cu,
+        cu,
+        B * T,
+        float(scale),
+        B * n_seg * H,
+        torch.cuda.current_stream(),
     )
     return o, fs
 
 
-def _affine_fused16(kg, w, v, gc, qg, Aqk, scale, initial_state, output_final_state,
-                    state_v_first, chunks, seg_chunks, rsolve, bv=64):
+def _affine_fused16(
+    kg,
+    w,
+    v,
+    gc,
+    qg,
+    Aqk,
+    scale,
+    initial_state,
+    output_final_state,
+    state_v_first,
+    chunks,
+    seg_chunks,
+    rsolve,
+    bv=64,
+):
     """``_affine_fused`` on the ``rsolve=3`` intra's outputs (one dense
     sequence): ``compile_recurrence16(ab=True)`` builds the segment maps and
     ``compile_recurrence16`` replays the segments, both on the segments as
@@ -1172,18 +1354,58 @@ def _affine_fused16(kg, w, v, gc, qg, Aqk, scale, initial_state, output_final_st
         compile_recurrence16(
             H, False, False, True, bv, nbuf=nbuf, ab=True, lds_pf=_R16_PF
         ),
-        kg, w, v, gc, qg, Aqk, dummy, a, dummy, dummy, b, bt, mx, cu, cu, T,
-        float(scale), NSH, stream,
+        kg,
+        w,
+        v,
+        gc,
+        qg,
+        Aqk,
+        dummy,
+        a,
+        dummy,
+        dummy,
+        b,
+        bt,
+        mx,
+        cu,
+        cu,
+        T,
+        float(scale),
+        NSH,
+        stream,
     )
     b, fs = _affine_scan(
-        a, b, _v_first_h0(initial_state, state_v_first), output_final_state,
-        state_v_first, n_seg, B, H,
+        a,
+        b,
+        _v_first_h0(initial_state, state_v_first),
+        output_final_state,
+        state_v_first,
+        n_seg,
+        B,
+        H,
     )
     o = torch.empty(B, T, H, V, device=dev, dtype=torch.bfloat16)
     _run_compiled(
         compile_recurrence16(H, True, False, True, bv, nbuf=nbuf, lds_pf=_R16_PF),
-        kg, w, v, gc, qg, Aqk, b, dummy, dummy, o, dummy, bt, mx, cu, cu, T,
-        float(scale), NSH, stream,
+        kg,
+        w,
+        v,
+        gc,
+        qg,
+        Aqk,
+        b,
+        dummy,
+        dummy,
+        o,
+        dummy,
+        bt,
+        mx,
+        cu,
+        cu,
+        T,
+        float(scale),
+        NSH,
+        stream,
     )
     return o, fs
 

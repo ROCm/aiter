@@ -724,7 +724,9 @@ def compile_intra(
                     ki = lds_ld4(s_k4, _swz(ia, kc, K), BF)
                     gj = lds_ld4(s_g4, _swz(jb, kc, K))
                     kj = lds_ld4(s_k4, _swz(jb, kc, K), BF)
-                    di = [_exp2(_min(gi[vi] - gr[vi], cap)) for vi in range_constexpr(4)]
+                    di = [
+                        _exp2(_min(gi[vi] - gr[vi], cap)) for vi in range_constexpr(4)
+                    ]
                     bj = _bf4(
                         [
                             kj[vi] * _exp2(_min(gr[vi] - gj[vi], cap))
@@ -787,7 +789,9 @@ def compile_intra(
                 for p in range_constexpr(4):
                     j = wave * 16 + lane % 4 + 4 * p
                     lds_st(
-                        s_l, _swz(di_r, j, BT), _sel(j < di_r, acc[4 + p] * beta_d, _zero())
+                        s_l,
+                        _swz(di_r, j, BT),
+                        _sel(j < di_r, acc[4 + p] * beta_d, _zero()),
                     )
                     if di_r < nvalid:
                         stg(
@@ -855,7 +859,12 @@ def compile_intra(
                 xi = wave * 16 + lr
                 xj = wave * 16 + lk
                 if xi < nvalid:
-                    stg_n(mx_v4, xi * (H * BT) + xj, list(lds_ld4(s_x4, _swz(xi, xj, BT))), BF)
+                    stg_n(
+                        mx_v4,
+                        xi * (H * BT) + xj,
+                        list(lds_ld4(s_x4, _swz(xi, xj, BT))),
+                        BF,
+                    )
             else:
                 s_l4 = _lds4(lds.l, BT * BT)
                 s_t = s_g
@@ -877,13 +886,18 @@ def compile_intra(
                     gpu.barrier()
                     a = lds_ld4(s_x4, _swz(I * 16 + lr, I * 16 + lk, BT))
                     bt_ = fx.Vector.from_elements(
-                        [lds_ld(s_t, tbase + (lk + p) * 16 + lr) for p in range_constexpr(4)],
+                        [
+                            lds_ld(s_t, tbase + (lk + p) * 16 + lr)
+                            for p in range_constexpr(4)
+                        ],
                         dtype=fx.Float32,
                     )
                     acc = _mfma_f32(a, bt_, _zero4())
                     if wave < I:
                         for vi in range_constexpr(4):
-                            lds_st(s_x, _swz(I * 16 + lk + vi, dbase + lr, BT), -acc[vi])
+                            lds_st(
+                                s_x, _swz(I * 16 + lk + vi, dbase + lr, BT), -acc[vi]
+                            )
                     gpu.barrier()
 
                 if const_expr(rsolve == 2):
@@ -910,7 +924,10 @@ def compile_intra(
                             stg_n(
                                 akk_v4,
                                 r * (H * BT) + ja,
-                                [_sel(ja + vi <= r, x4[vi], _zero()) for vi in range_constexpr(4)],
+                                [
+                                    _sel(ja + vi <= r, x4[vi], _zero())
+                                    for vi in range_constexpr(4)
+                                ],
                                 fx.Float32,
                             )
 
@@ -930,10 +947,14 @@ def compile_intra(
                         for jt in range_constexpr(BT // 16):
                             tj = jt * 16 + lk
                             acc_w = _mfma(
-                                _bf4(list(lds_ld4(s_q4, _swz(c, tj, BT), BF))), xa[jt], acc_w
+                                _bf4(list(lds_ld4(s_q4, _swz(c, tj, BT), BF))),
+                                xa[jt],
+                                acc_w,
                             )
                             acc_u = _mfma(
-                                _bf4(list(lds_ld4(s_k4, _swz(c, tj, BT), BF))), xa[jt], acc_u
+                                _bf4(list(lds_ld4(s_k4, _swz(c, tj, BT), BF))),
+                                xa[jt],
+                                acc_u,
                             )
                         accs_w.append(acc_w)
                         accs_u.append(acc_u)
@@ -941,8 +962,12 @@ def compile_intra(
                     gpu.barrier()
                     for nt in range_constexpr(K // 16):
                         o4 = _swz(wave * 16 + lr, nt * 16 + lk, K)
-                        lds_st_n(s_q4, o4, [accs_w[nt][vi] for vi in range_constexpr(4)], BF)
-                        lds_st_n(s_k4, o4, [accs_u[nt][vi] for vi in range_constexpr(4)], BF)
+                        lds_st_n(
+                            s_q4, o4, [accs_w[nt][vi] for vi in range_constexpr(4)], BF
+                        )
+                        lds_st_n(
+                            s_k4, o4, [accs_u[nt][vi] for vi in range_constexpr(4)], BF
+                        )
                     gpu.barrier()
                     if rv:
                         w_v8 = _vflat(w, hk, 8)
@@ -1084,7 +1109,10 @@ def compile_output(
                 x = ldg_n(h_v, i8, 8, HN)
                 for hf in range_constexpr(2):
                     lds_st_n(
-                        s_h4w, _swz(i8 // K, i8 % K + 4 * hf, K), x[4 * hf : 4 * hf + 4], BF
+                        s_h4w,
+                        _swz(i8 // K, i8 % K + 4 * hf, K),
+                        x[4 * hf : 4 * hf + 4],
+                        BF,
                     )
             s_qg4w = _lds4(lds.qg, BT * K)
             qg_v = _vflat(qg, hb * K, 8)
@@ -1368,7 +1396,9 @@ def compile_intra16(
                         fx.copy(
                             gp8,
                             frag,
-                            fx.slice(dv, (((wave * 16 + ro) * (H * K) + lr * 8) // 8, None)),
+                            fx.slice(
+                                dv, (((wave * 16 + ro) * (H * K) + lr * 8) // 8, None)
+                            ),
                         )
 
             def row_of(e, src):
@@ -1383,7 +1413,7 @@ def compile_intra16(
                 stage(t_, outs[t_][1])
                 if const_expr(wave_local):
                     unstage(t_, outs[t_][0])
-            if rv:
+            if rv:  # noqa: SIM102
                 if l4 == 0:
                     stg(
                         _flat(bt, fx.Int64(i_bh) * fx.Int64(T + BT) + fx.Int64(t0)),
@@ -1409,10 +1439,14 @@ def compile_intra16(
                     ]
                 )
                 acc_q = _mfma(
-                    bj, _bf4([q_r[e].to(BF).to(F32) * di[n] for n, e in enumerate(es)]), acc_q
+                    bj,
+                    _bf4([q_r[e].to(BF).to(F32) * di[n] for n, e in enumerate(es)]),
+                    acc_q,
                 )
                 acc_k = _mfma(
-                    bj, _bf4([k_r[e].to(BF).to(F32) * di[n] for n, e in enumerate(es)]), acc_k
+                    bj,
+                    _bf4([k_r[e].to(BF).to(F32) * di[n] for n, e in enumerate(es)]),
+                    acc_k,
                 )
             j0 = l4 * 4
             lbase = wave * 256
@@ -1423,7 +1457,10 @@ def compile_intra16(
             lds_st4(
                 s_l4,
                 lbase + lr * 16 + j0,
-                [_sel(j0 + vi < lr, acc_k[vi] * beta_r, _zero()) for vi in range_constexpr(4)],
+                [
+                    _sel(j0 + vi < lr, acc_k[vi] * beta_r, _zero())
+                    for vi in range_constexpr(4)
+                ],
             )
             # Diagonal blocks head-major ([B * H, T, 16]): a tile is 512
             # contiguous bytes.
@@ -1432,7 +1469,10 @@ def compile_intra16(
                 stg_n(
                     _vflat(Aqk, fx.Int64(0), 4),
                     dg_row * 16 + j0,
-                    [_sel(j0 + vi <= lr, acc_q[vi] * scale, _zero()) for vi in range_constexpr(4)],
+                    [
+                        _sel(j0 + vi <= lr, acc_q[vi] * scale, _zero())
+                        for vi in range_constexpr(4)
+                    ],
                     BF,
                 )
             if const_expr(not wave_local):
@@ -1500,8 +1540,30 @@ def compile_intra16(
         stream: fx.Stream,
     ):
         kernel(
-            q, k, v, g, A_log, dt_bias, gc, beta, qn, kn, bn, qg, kg, w, u,
-            Aqk, Akk, mx, bt, cbos, clen, T, scale, lower_bound,
+            q,
+            k,
+            v,
+            g,
+            A_log,
+            dt_bias,
+            gc,
+            beta,
+            qn,
+            kn,
+            bn,
+            qg,
+            kg,
+            w,
+            u,
+            Aqk,
+            Akk,
+            mx,
+            bt,
+            cbos,
+            clen,
+            T,
+            scale,
+            lower_bound,
         ).launch(grid=(grid_t, NBH, 1), block=(NUM_THREADS, 1, 1), stream=stream)
 
     return launch
@@ -1698,9 +1760,7 @@ def compile_recurrence(
 
         cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
         cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
-        cpa4 = (
-            fx.make_copy_atom(fx.rocdl.BufferCopy64b(), BF) if A_BF else cpf4
-        )
+        cpa4 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), BF) if A_BF else cpf4
         AQT = BF if A_BF else fx.Float32
         tok_base = (bos_s * H + fx.Int64(h)) * K
         w3 = _bview(w, tok_base, (_EXTENT, K // 8, 8), (H * K, 8, 1))
@@ -1720,9 +1780,14 @@ def compile_recurrence(
         if const_expr(rsolve):
             # beta is [B * H, T + 64]: varlen keeps one row per head (B = 1).
             bt_row = (fx.Int64(i_nh) if not varlen else fx.Int64(h)) * fx.Int64(T + BT)
-            bt3 = _bview(bt, bt_row + fx.Int64(bos if varlen else 0), (_EXTENT, 4), (4, 1))
+            bt3 = _bview(
+                bt, bt_row + fx.Int64(bos if varlen else 0), (_EXTENT, 4), (4, 1)
+            )
             m3 = _bview(
-                mx, (bos_s * H + fx.Int64(h)) * BT, (_EXTENT, BT // 4, 4), (H * BT, 4, 1)
+                mx,
+                (bos_s * H + fx.Int64(h)) * BT,
+                (_EXTENT, BT // 4, 4),
+                (H * BT, 4, 1),
             )
             cpm = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), BF)
             b_q = tid % (BT // 4)
@@ -1740,7 +1805,10 @@ def compile_recurrence(
                 t0 = chunk * BT
                 return [
                     _ld_vec(
-                        cpm, fx.slice(v4, (clamp(t0 + mt * 16 + l16), wid * 4 + l4, None)), 4, BF
+                        cpm,
+                        fx.slice(v4, (clamp(t0 + mt * 16 + l16), wid * 4 + l4, None)),
+                        4,
+                        BF,
                     )
                     for mt in range_constexpr(MT)
                 ]
@@ -1778,7 +1846,9 @@ def compile_recurrence(
             rp, ucg = u_rp()
             for r in range_constexpr(NU):
                 out.append(
-                    _ld_vec(cp8, fx.slice(u3, (clamp(t0 + 2 * rp + r), ucg, None)), 8, BF)
+                    _ld_vec(
+                        cp8, fx.slice(u3, (clamp(t0 + 2 * rp + r), ucg, None)), 8, BF
+                    )
                 )
             end = t0 + BT
             # An empty sequence has no last row: clamp(-1) keeps -1 (-1 < 0 == T_loc)
@@ -1804,7 +1874,12 @@ def compile_recurrence(
                     )
                 out += v_regs(chunk)
                 out.append(
-                    _ld_vec(cpf4, fx.slice(bt3, (chunk * (BT // 4) + b_q, None)), 4, fx.Float32)
+                    _ld_vec(
+                        cpf4,
+                        fx.slice(bt3, (chunk * (BT // 4) + b_q, None)),
+                        4,
+                        fx.Float32,
+                    )
                 )
             return out
 
@@ -1833,7 +1908,9 @@ def compile_recurrence(
                     )
             g4 = fx.Vector(regs[o_ + NU], (4,), fx.Float32)
             fx.ptr_store(
-                fx.Vector.from_elements([_exp2(g4[p]) for p in range(4)], dtype=fx.Float32),
+                fx.Vector.from_elements(
+                    [_exp2(g4[p]) for p in range(4)], dtype=fx.Float32
+                ),
                 lptr(buf + G_OFF + g_q * 16, fx.Float32),
             )
             if const_expr(fuse_output):
@@ -1899,7 +1976,9 @@ def compile_recurrence(
             if const_expr(use_h0):
                 h03 = _bview(h0, fx.Int64(i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
                 st0.append(
-                    _ld_vec(cpf4, fx.slice(h03, (col, mt * 4 + l4, None)), 4, fx.Float32)
+                    _ld_vec(
+                        cpf4, fx.slice(h03, (col, mt * 4 + l4, None)), 4, fx.Float32
+                    )
                 )
             else:
                 st0.append(fx.Vector.filled(4, 0.0, fx.Float32))
@@ -2040,7 +2119,11 @@ def compile_recurrence(
                 for bi in range_constexpr(MT):
                     for bj in range_constexpr(bi + 1):
                         mc.append(
-                            lload4(buf + U_OFF + ((bi * 16 + l16) * LT + bj * 16 + l4 * 4) * 2)
+                            lload4(
+                                buf
+                                + U_OFF
+                                + ((bi * 16 + l16) * LT + bj * 16 + l4 * 4) * 2
+                            )
                         )
             if const_expr(rsolve == 2):
                 # r = beta v - w @ h, rounded once; rows past the end are zeroed
@@ -2081,13 +2164,17 @@ def compile_recurrence(
                             fx.ptr_store(
                                 xs[p].to(BF),
                                 lptr(
-                                    buf + VS_OFF + ((mt * 16 + l4 * 4 + p) * LV + cl) * 2,
+                                    buf
+                                    + VS_OFF
+                                    + ((mt * 16 + l4 * 4 + p) * LV + cl) * 2,
                                     BF,
                                 ),
                             )
                         vals.append((row < T_loc).select(xs[p], fx.Float32(0.0)))
                     gated.append(
-                        fx.Vector.from_elements(vals, dtype=fx.Float32).to(BF).bitcast(I16)
+                        fx.Vector.from_elements(vals, dtype=fx.Float32)
+                        .to(BF)
+                        .bitcast(I16)
                     )
             if const_expr(rsolve == 1):
                 # Block I: r_I = beta v - (w @ h)_I, then
@@ -2112,7 +2199,9 @@ def compile_recurrence(
                     # unwritten: zero them before X_II mixes them into valid rows.
                     rr = fx.Vector.from_elements(
                         [
-                            (t0 + mt * 16 + l4 * 4 + p < T_loc).select(rr[p], fx.Float32(0.0))
+                            (t0 + mt * 16 + l4 * 4 + p < T_loc).select(
+                                rr[p], fx.Float32(0.0)
+                            )
                             for p in range(4)
                         ],
                         dtype=fx.Float32,
@@ -2137,13 +2226,17 @@ def compile_recurrence(
                             fx.ptr_store(
                                 xs[p].to(BF),
                                 lptr(
-                                    buf + VS_OFF + ((mt * 16 + l4 * 4 + p) * LV + cl) * 2,
+                                    buf
+                                    + VS_OFF
+                                    + ((mt * 16 + l4 * 4 + p) * LV + cl) * 2,
                                     BF,
                                 ),
                             )
                         vals.append((row < T_loc).select(xs[p], fx.Float32(0.0)))
                     gated.append(
-                        fx.Vector.from_elements(vals, dtype=fx.Float32).to(BF).bitcast(I16)
+                        fx.Vector.from_elements(vals, dtype=fx.Float32)
+                        .to(BF)
+                        .bitcast(I16)
                     )
             for mt in range_constexpr(0 if rsolve else MT):
                 vals = []
@@ -2163,30 +2256,50 @@ def compile_recurrence(
                     fx.Vector.from_elements(vals, dtype=fx.Float32).to(BF).bitcast(I16)
                 )
 
+            # out_part is traced within this iteration of the loop body, so
+            # binding loop variables late is intended (B023).
             def out_part():
                 # o = scale * qg @ h + Aqk @ v_new (compile_output's order).
                 for mt in range_constexpr(MT):
                     acc_h = fx.Vector.filled(4, 0.0, fx.Float32)
                     for ks in range_constexpr(NS):
-                        a_op = lload4(buf + QG_OFF + a_w + (mt * 16 * LQ + ks * 16) * 2)
+                        a_op = lload4(
+                            buf  # noqa: B023
+                            + QG_OFF
+                            + a_w
+                            + (mt * 16 * LQ + ks * 16) * 2
+                        )
                         acc_h = fx.Vector(
                             rocdl.mfma_f32_16x16x16bf16_1k(
-                                TT.f32x4, [a_op, sb[ks].bitcast(I16), acc_h, 0, 0, 0]
+                                TT.f32x4,
+                                [
+                                    a_op,
+                                    sb[ks].bitcast(I16),  # noqa: B023
+                                    acc_h,
+                                    0,
+                                    0,
+                                    0,
+                                ],
                             )
                         )
                     acc_v = fx.Vector.filled(4, 0.0, fx.Float32)
                     for js in range_constexpr(MT):
-                        a_op = lload4(buf + a_a + (mt * 16 * LT + js * 16) * 2)
+                        a_op = lload4(
+                            buf + a_a + (mt * 16 * LT + js * 16) * 2  # noqa: B023
+                        )
                         acc_v = fx.Vector(
                             rocdl.mfma_f32_16x16x16bf16_1k(
-                                TT.f32x4, [a_op, gated[js], acc_v, 0, 0, 0]
+                                TT.f32x4,
+                                [a_op, gated[js], acc_v, 0, 0, 0],  # noqa: B023
                             )
                         )
                     for p in range_constexpr(4):
                         fx.ptr_store(
                             (acc_h[p] * scale + acc_v[p]).to(BF),
                             lptr(
-                                buf + OS_OFF + ((mt * 16 + l4 * 4 + p) * LV + cl) * 2,
+                                buf  # noqa: B023
+                                + OS_OFF
+                                + ((mt * 16 + l4 * 4 + p) * LV + cl) * 2,
                                 BF,
                             ),
                         )
@@ -2239,11 +2352,12 @@ def compile_recurrence(
         NBH: fx.Int32,
         stream: fx.Stream,
     ):
-        kernel(kg, w, u, gk, qg, Aqk, h0, hs, vn, o, fs, bt, mx, cu, co, T, scale).launch(
-            grid=(NV, NBH, 1), block=(NTH, 1, 1), stream=stream
-        )
+        kernel(
+            kg, w, u, gk, qg, Aqk, h0, hs, vn, o, fs, bt, mx, cu, co, T, scale
+        ).launch(grid=(NV, NBH, 1), block=(NTH, 1, 1), stream=stream)
 
     return launch
+
 
 @functools.cache
 def compile_recurrence16(
@@ -2322,7 +2436,9 @@ def compile_recurrence16(
     class Smem:
         buf: fx.Array[fx.Int32, nbuf * BUF // 4, 16]
 
-    @flyc.kernel(name="kda_fwd_seg_ab16_flydsl" if ab else "kda_fwd_recurrence16_flydsl")
+    @flyc.kernel(
+        name="kda_fwd_seg_ab16_flydsl" if ab else "kda_fwd_recurrence16_flydsl"
+    )
     def kernel(
         kg: fx.Tensor,
         w: fx.Tensor,
@@ -2450,7 +2566,9 @@ def compile_recurrence16(
             out = []
             for e in range_constexpr(NAD):
                 t, jq = d_pos(e)
-                out.append(_ld_vec(cpm, fx.slice(src, (clamp(t0 + t), jq, None)), 4, BF))
+                out.append(
+                    _ld_vec(cpm, fx.slice(src, (clamp(t0 + t), jq, None)), 4, BF)
+                )
             return out
 
         def tile_regs(chunk):
@@ -2480,11 +2598,16 @@ def compile_recurrence16(
             for mt in range_constexpr(MT):
                 out.append(
                     _ld_vec(
-                        cpm, fx.slice(v4, (clamp(t0 + mt * 16 + l16), wid * 4 + l4, None)), 4, BF
+                        cpm,
+                        fx.slice(v4, (clamp(t0 + mt * 16 + l16), wid * 4 + l4, None)),
+                        4,
+                        BF,
                     )
                 )
             out.append(
-                _ld_vec(cpf4, fx.slice(bt3, (chunk * (BT // 4) + b_q, None)), 4, fx.Float32)
+                _ld_vec(
+                    cpf4, fx.slice(bt3, (chunk * (BT // 4) + b_q, None)), 4, fx.Float32
+                )
             )
             return out
 
@@ -2513,7 +2636,9 @@ def compile_recurrence16(
                     dtype=fx.Float32,
                 )
                 if const_expr(NGT * NTH == NG):
-                    fx.ptr_store(dec, lptr(buf + G_OFF + (gi * K + gq * 4) * 4, fx.Float32))
+                    fx.ptr_store(
+                        dec, lptr(buf + G_OFF + (gi * K + gq * 4) * 4, fx.Float32)
+                    )
                 else:
                     if v < NG:
                         fx.ptr_store(
@@ -2551,7 +2676,9 @@ def compile_recurrence16(
                 fx.ptr_store(
                     fx.Vector.from_elements(
                         [
-                            (chunk * BT + b_q * 4 + p < T_loc).select(b4[p], fx.Float32(0.0))
+                            (chunk * BT + b_q * 4 + p < T_loc).select(
+                                b4[p], fx.Float32(0.0)
+                            )
                             for p in range(4)
                         ],
                         dtype=fx.Float32,
@@ -2564,7 +2691,9 @@ def compile_recurrence16(
             if const_expr(use_h0):
                 h03 = _bview(h0, fx.Int64(i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1))
                 st0.append(
-                    _ld_vec(cpf4, fx.slice(h03, (col, mt * 4 + l4, None)), 4, fx.Float32)
+                    _ld_vec(
+                        cpf4, fx.slice(h03, (col, mt * 4 + l4, None)), 4, fx.Float32
+                    )
                 )
             else:
                 st0.append(zeros4())
@@ -2628,10 +2757,16 @@ def compile_recurrence16(
         def frags(buf, ti):
             """Tile ti's LDS operands, loaded ahead of their MFMAs."""
             f = {
-                "w": [lload4(buf + a_w + (ti * 16 * LQ + ks * 16) * 2) for ks in range_constexpr(NS)],
+                "w": [
+                    lload4(buf + a_w + (ti * 16 * LQ + ks * 16) * 2)
+                    for ks in range_constexpr(NS)
+                ],
                 "b4": lload(buf + BETA_OFF + (ti * 16 + l4 * 4) * 4, 4, fx.Float32),
                 "mx": lload4(buf + MX_OFF + a_d + ti * 16 * LD * 2),
-                "kt": [lload4(buf + a_k + (mt * 16 * LT + ti * 16) * 2) for mt in range_constexpr(NS)],
+                "kt": [
+                    lload4(buf + a_k + (mt * 16 * LT + ti * 16) * 2)
+                    for mt in range_constexpr(NS)
+                ],
                 "dec": [
                     lload(buf + G_OFF + (ti * K + mt * 16 + l4 * 4) * 4, 4, fx.Float32)
                     for mt in range_constexpr(NS)
@@ -2658,7 +2793,11 @@ def compile_recurrence16(
             rr = fx.Vector.from_elements(
                 [
                     (t0 + ti * 16 + l4 * 4 + p < T_loc).select(
-                        (v_[p] * b4[p] - acc[p]) if const_expr(v_ is not None) else -acc[p],
+                        (
+                            (v_[p] * b4[p] - acc[p])
+                            if const_expr(v_ is not None)
+                            else -acc[p]
+                        ),
                         fx.Float32(0.0),
                     )
                     for p in range(4)
@@ -2670,13 +2809,17 @@ def compile_recurrence16(
                 _pk_bf16x4(rr),
                 zeros4(),
             )
-            gated = _pk_bf16x4(fx.Vector.from_elements(
-                [
-                    (t0 + ti * 16 + l4 * 4 + p < T_loc).select(xs[p], fx.Float32(0.0))
-                    for p in range(4)
-                ],
-                dtype=fx.Float32,
-            ))
+            gated = _pk_bf16x4(
+                fx.Vector.from_elements(
+                    [
+                        (t0 + ti * 16 + l4 * 4 + p < T_loc).select(
+                            xs[p], fx.Float32(0.0)
+                        )
+                        for p in range(4)
+                    ],
+                    dtype=fx.Float32,
+                )
+            )
             return sb, gated
 
         def advance(f, s_, gated):
@@ -2687,7 +2830,10 @@ def compile_recurrence16(
         for i, s in range(0, NT, 1, init=init):
             it = fx.Int32(i)
             st = [fx.Vector(s[j], (4,), fx.Float32) for j in range_constexpr(NS)]
-            sa = [fx.Vector(s[NS + j], (4,), fx.Float32) for j in range_constexpr(NST - NS)]
+            sa = [
+                fx.Vector(s[NS + j], (4,), fx.Float32)
+                for j in range_constexpr(NST - NS)
+            ]
             tr = list(s[NST : NST + NTR])
             vf = [
                 mfma(fx.Vector(s[NST + NTR + mt], (4,), BF).bitcast(I16), eye, zeros4())
@@ -2722,7 +2868,10 @@ def compile_recurrence16(
                     for p in range_constexpr(4):
                         fx.ptr_store(
                             (acc_h[p] * scale + acc_v[p]).to(BF),
-                            lptr(buf + OS_OFF + ((ti * 16 + l4 * 4 + p) * LV + cl) * 2, BF),
+                            lptr(
+                                buf + OS_OFF + ((ti * 16 + l4 * 4 + p) * LV + cl) * 2,
+                                BF,
+                            ),
                         )
             gpu.barrier()
             if const_expr(nbuf == 1):
@@ -2751,7 +2900,9 @@ def compile_recurrence16(
                     frag = fx.make_rmem_tensor(1, BF)
                     frag.store(fx.Vector.from_elements([av[p].to(BF)], dtype=BF))
                     fx.copy(
-                        cpb, frag, fx.slice(a_v, ((mt * 16 + l4 * 4 + p) * K + col, None))
+                        cpb,
+                        frag,
+                        fx.slice(a_v, ((mt * 16 + l4 * 4 + p) * K + col, None)),
                     )
 
     @flyc.jit
@@ -2776,8 +2927,8 @@ def compile_recurrence16(
         NBH: fx.Int32,
         stream: fx.Stream,
     ):
-        kernel(kg, w, u, gk, qg, Aqk, h0, hs, vn, o, fs, bt, mx, cu, co, T, scale).launch(
-            grid=(NV, NBH, 1), block=(NTH, 1, 1), stream=stream
-        )
+        kernel(
+            kg, w, u, gk, qg, Aqk, h0, hs, vn, o, fs, bt, mx, cu, co, T, scale
+        ).launch(grid=(NV, NBH, 1), block=(NTH, 1, 1), stream=stream)
 
     return launch
