@@ -139,10 +139,18 @@ for file in "${sharded_files[@]}"; do
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_mla_sparse_prefill.py)
-            # Correctness and regression cases (including SWA, split-sink, CSR
-            # boundaries, and DMA layout checks) are pytest functions; the CLI
-            # entry point is a benchmark/sweep driver.
-            test_cmd=(timeout 60m python3 -m pytest -q "$file")
+            # Run the pytest correctness/regression suite and a short verified
+            # CLI invocation so both entry points stay covered in CI.
+            test_cmd=(
+                timeout 60m
+                bash -c '
+                    set -euo pipefail
+                    python3 -m pytest -q "$1"
+                    python3 "$1" -n 1024 --h_q 16 --total_pages 4096 --topk 512 \
+                        --window 128 --prec bf16 v4_fp8 --no-bench
+                '
+                _ "$file"
+            )
             ;;
         op_tests/test_mla_nvfp4.py|op_tests/test_mla_nvfp4_decode_prep.py)
             # The test cases are pytest functions; test_mla_nvfp4.py has no script

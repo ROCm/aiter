@@ -15,7 +15,6 @@ from .mla_sparse_prefill import (
     _mla_sparse_prefill_v4_routed,
     _opus_sparse_prefill_v4,
     _v4_auto_tries_asm,
-    fp8_kv_dma_layout_enabled,
 )
 from .opus.mla import (
     opus_mla_v4_prefill_a8w8_gfx950_fwd as pa_sparse_prefill_fp8_gfx950_opus_fwd,
@@ -189,7 +188,6 @@ def pa_sparse_prefill_fp8_opus(
 
 
 __all__ = [
-    "fp8_kv_dma_layout_enabled",
     "pa_sparse_prefill_fp8_gfx950_opus_fwd",
     "pa_sparse_prefill_fp8_gfx1250_opus_fwd",
     "pa_sparse_prefill_fp8_opus",

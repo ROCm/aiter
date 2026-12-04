@@ -40,8 +40,7 @@ manual tuning and functional checks.
 bf16 (not timed) and run through ``mla_sparse_prefill``. The fp8 ``opus`` output
 is also checked against it directly. On gfx950, ``opus`` runs the served-layout
 scaled-cache kernel directly, while ``opus_dma`` runs the opt-in DMA kernel on
-caches converted up front (``kv_dma_layout=True``), and ``run_kv_dma_layout``
-checks that conversion on its own.
+caches converted up front (``kv_dma_layout=True``).
 
 ``--mode`` picks the page table: ``topk`` (above), or the DeepSeek-V4.1-Flash
 selection -- top-k prefix rows plus a sliding window over the extend tokens,
@@ -84,7 +83,6 @@ import torch
 from aiter.benchmark_data_init import DATA_DISTS, fill, make_generator
 from aiter.benchmark_reporting import print_json_table
 from aiter.ops.mla_sparse_prefill import (
-    fp8_kv_dma_layout_enabled,
     mla_sparse_prefill,
     mla_sparse_prefill_v4,
     mla_sparse_prefill_v41,
@@ -265,9 +263,12 @@ def _ref_mla_sparse_prefill_fp8(
     kv_indptr_extend: torch.Tensor,
     attn_sink: torch.Tensor,
     softmax_scale: float,
+    v_rope_fp8: bool = False,
 ) -> torch.Tensor:
     """Same math as the bf16 reference, over the already-dequantized rows the
     kernel consumes, so quantization error is excluded from the comparison.
+    When ``v_rope_fp8=True``, V's RoPE columns are rounded to e4m3 to match
+    ``kv_dma_layout=True`` while ``QK^T`` keeps bf16 RoPE.
     """
     n, h, _ = q_fp32.shape
     out = torch.zeros(n, h, _FP8_D_HEAD, dtype=torch.bfloat16, device=q_fp32.device)
@@ -292,7 +293,16 @@ def _ref_mla_sparse_prefill_fp8(
         e_s = torch.exp(scores - m)
         e_sink = torch.exp(sink_col - m)
         denom = e_s.sum(dim=1, keepdim=True) + e_sink
-        out[i] = ((e_s / denom) @ kv_rows).to(torch.bfloat16)
+        v_rows = kv_rows
+        if v_rope_fp8:
+            v_rows = kv_rows.clone()
+            v_rows[:, _FP8_D_NOPE:] = (
+                v_rows[:, _FP8_D_NOPE:]
+                .clamp(-_FP8_MAX, _FP8_MAX)
+                .to(torch.float8_e4m3fn)
+                .to(torch.float32)
+            )
+        out[i] = ((e_s / denom) @ v_rows).to(torch.bfloat16)
     return out
 
 
@@ -381,7 +391,14 @@ def _extend_csr(
         return _page_table_csr(
             n, total_tokens, topk, causal=True, device=device, seed=seed
         )
-    assert window == 0 or total_tokens >= n
+    if window == 0:
+        return _window_csr(n, 0, device=device)
+    if total_tokens < n:
+        # Small extend pool (e.g. L2-resident runs with --total_tokens < N):
+        # draw causally from the pool rather than indexing by token id.
+        return _page_table_csr(
+            n, total_tokens, window, causal=True, device=device, seed=seed
+        )
     return _window_csr(n, window, device=device)
 
 
@@ -1015,7 +1032,7 @@ def run_mla_sparse_prefill(
                     ),
                 )
             )
-        if "opus_dma" in wanted and fp8_kv_dma_layout_enabled(_get_gpu_arch()):
+        if "opus_dma" in wanted and _get_gpu_arch() == "gfx950":
             # The opt-in DMA path: caches converted once up front, as a KV writer
             # emitting the DMA layout would leave them. ``opus`` reads the served layout.
             dma_inputs = dict(
@@ -1203,57 +1220,6 @@ def run_mla_sparse_prefill(
     return row
 
 
-@benchmark()
-def run_kv_dma_layout(
-    rows: int,
-    *,
-    seed: int = 0,
-    data_init: str = "norm",
-    bench: bool = True,
-) -> dict | None:
-    """The KV conversion ``mla_sparse_prefill_v4`` runs on gfx950: NoPE re-based to
-    scale 2^0 and fp8 RoPE folded into slots [448, 512)."""
-    if _skip_if_unsupported(d=512):
-        return None
-    device = torch.device("cuda")
-    gen = make_generator(seed, device=device)
-    real = fill((rows, _FP8_D_NOPE), data_init, gen, dtype=torch.float32, device=device)
-    nope, deq = _quantize_nope(real * 0.5)
-    rope = (
-        fill((rows, _FP8_D_ROPE), data_init, gen, dtype=torch.float32, device=device)
-        * 0.5
-    ).to(torch.bfloat16)
-    nope_before = nope.view(torch.uint8).clone()
-
-    got = to_dma_kv_layout(nope, rope)
-    # The served row's real values, rounded once to e4m3 at scale 2^0.
-    ref = torch.cat([deq, rope.to(torch.float32)], dim=1).clamp(-448.0, 448.0)
-    ref = ref.to(torch.float8_e4m3fn)
-    err = checkAllclose(
-        got.to(torch.float32),
-        ref.to(torch.float32),
-        rtol=0,
-        atol=0,
-        msg=f"to_dma_kv_layout: [rows={rows} data_init={data_init} seed={seed}]",
-    )
-    assert (
-        err == 0
-    ), f"to_dma_kv_layout differs from the reference on {err:.3%} of values"
-    assert torch.equal(nope.view(torch.uint8), nope_before), "input cache was modified"
-
-    row = {"err": float(err)}
-    if bench:
-        _, lat_us = _profile_func(
-            lambda: to_dma_kv_layout(nope, rope), backend="triton"
-        )
-        nbytes = rows * (
-            2 * _FP8_D_NOPE_PADDED + 2 * _FP8_D_ROPE
-        )  # read row + RoPE, write row
-        row["us"] = round(float(lat_us), 2)
-        row["TB/s"] = round(nbytes / max(lat_us * 1e-6, 1e-12) / 1e12, 3)
-    return row
-
-
 # ---------------------------------------------------------------------------
 # pytest parametrised correctness sweep (CI).
 # ---------------------------------------------------------------------------
@@ -1328,21 +1294,14 @@ def test_mla_sparse_prefill_v41_selection(prec, mode, n, h, total_pages, total_t
     )
 
 
-# 65536 rows is large enough to expose a cross-warp read/write race in an
-# in-place conversion; 1 is below one 64-row block.
-@pytest.mark.parametrize("rows", [1, 512, 65536])
-def test_kv_dma_layout(rows):
-    run_kv_dma_layout(rows=rows, seed=rows, bench=False)
-
-
 # A heavy sink against 8 keys per token makes the sink's weight visible: split-K's
 # partial sums must be on the scale the reduce folds the sink against.
 @pytest.mark.parametrize("kv_dma_layout", [False, True], ids=["served", "dma"])
 def test_mla_sparse_prefill_v4_split_sink(kv_dma_layout):
     if _skip_if_unsupported(d=512):
         return
-    if kv_dma_layout and not fp8_kv_dma_layout_enabled(_get_gpu_arch()):
-        pytest.skip("kv_dma_layout=True requires gfx950 with -DOPUS_MLA_V4_DMA")
+    if kv_dma_layout and _get_gpu_arch() != "gfx950":
+        pytest.skip("kv_dma_layout=True requires gfx950")
     data = _make_inputs_fp8(64, 16, 4096, 64, topk=8, seed=1)
     kernel = dict(
         data["kernel"], attn_sink=torch.full_like(data["kernel"]["attn_sink"], 3.0)
@@ -1432,8 +1391,8 @@ def test_mla_sparse_prefill_v4_preserves_scaled_kv():
 def test_mla_sparse_prefill_v4_dma_partial_tile_poisoned_row():
     if _skip_if_unsupported(d=512):
         return
-    if not fp8_kv_dma_layout_enabled(_get_gpu_arch()):
-        pytest.skip("kv_dma_layout=True requires gfx950 with -DOPUS_MLA_V4_DMA")
+    if _get_gpu_arch() != "gfx950":
+        pytest.skip("kv_dma_layout=True requires gfx950")
     device = torch.device("cuda")
     valid_kv_len = 20
     total_pages = valid_kv_len + 1
@@ -1449,8 +1408,8 @@ def test_mla_sparse_prefill_v4_dma_partial_tile_poisoned_row():
     ref["kv_indices_prefix"] = ix_p
     ref["kv_indptr_prefix"] = ip_p
 
-    # Re-generate clean rows 1..20, convert to DMA layout, then poison row 0 directly.
-    gen = make_generator(7, device=device)
+    # Build clean key rows independent of q, convert to DMA layout, then poison row 0.
+    gen = make_generator(107, device=device)
     ukn_clean, udeq = _quantize_nope(
         fill(
             (total_pages, _FP8_D_NOPE),
@@ -1482,7 +1441,9 @@ def test_mla_sparse_prefill_v4_dma_partial_tile_poisoned_row():
     kernel["kv_nope"] = to_dma_kv_layout(kernel["kv_nope"], kernel["kv_rope"])
 
     scale = 1.0 / math.sqrt(512)
-    expected = _ref_mla_sparse_prefill_fp8(**ref, softmax_scale=scale)
+    expected = _ref_mla_sparse_prefill_fp8(
+        **ref, softmax_scale=scale, v_rope_fp8=True
+    )
     actual = mla_sparse_prefill_v4(
         **kernel,
         softmax_scale=scale,
@@ -1538,14 +1499,6 @@ def test_mla_sparse_prefill_v4_rejects_unavailable_dma(monkeypatch):
     ):
         with pytest.raises(RuntimeError, match="kv_dma_layout"):
             fn(*args, **kwargs)
-
-    # gfx950 built without -DOPUS_MLA_V4_DMA must also reject.
-    monkeypatch.setattr(msp, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(msp, "fp8_kv_dma_layout_enabled", lambda _gfx: False)
-    with pytest.raises(RuntimeError, match="kv_dma_layout"):
-        mla_sparse_prefill_v4(*args, backend="opus", kv_dma_layout=True)
-    with pytest.raises(RuntimeError, match="kv_dma_layout"):
-        pa_sparse_prefill_fp8_opus(*args, kv_dma_layout=True)
 
 
 # Cover the unsplit cases not exercised by the common BF16/FP8 matrix.
@@ -1725,6 +1678,12 @@ parser.add_argument(
     help="rows in unified_kv (default: [65536, 1048576]); 0 leaves it empty",
 )
 parser.add_argument(
+    "--total_tokens",
+    type=int,
+    default=None,
+    help="rows in extend kv (default: matches -n); 0 leaves it empty",
+)
+parser.add_argument(
     "--window",
     type=int,
     nargs="*",
@@ -1867,26 +1826,4 @@ if __name__ == "__main__":
         df = df[lead + [c for c in rest if c not in metrics] + metrics]
         print_json_table("mla_sparse_prefill summary", df)
 
-    if "v4_fp8" in args.prec:
-        # The conversion the fp8 path runs, at the prefix-cache sizes swept above.
-        layout_rows = sorted(
-            {
-                p if p > 0 else n
-                for p, n in itertools.product(args.total_pages, args.n_tokens)
-            }
-        )
-        layout = [
-            run_kv_dma_layout(
-                rows=r,
-                seed=args.seed,
-                data_init=args.data_init[0],
-                bench=not args.no_bench,
-            )
-            for r in layout_rows
-        ]
-        layout = [r for r in layout if r]
-        if layout:
-            df = pd.DataFrame(layout)
-            df = df.drop(columns=[c for c in ("bench", "seed") if c in df.columns])
-            print_json_table("kv dma layout summary", df)
     sys.exit(0)

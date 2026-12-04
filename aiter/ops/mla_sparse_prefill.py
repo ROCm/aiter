@@ -31,7 +31,7 @@ import torch
 
 from .. import logger
 from .. import plugin as _plugin
-from ..jit.core import compile_ops, get_args_of_build
+from ..jit.core import compile_ops
 from ..jit.utils.asm_guard import is_gfx1250_asm_supported, require_gfx1250_asm
 from ..jit.utils.build_targets import is_gfx1250_family
 from ..jit.utils.chip_info import get_cu_num, get_gfx_runtime
@@ -40,7 +40,6 @@ from ..plugin import route as _route
 from ..utility import dtypes
 from .mla_sparse_prefill_v41_asm import _asm_sparse_prefill_v41
 from .opus.mla import (
-    PREFILL_MD_NAME,
     opus_mla_v4_prefill_a8w8_gfx950_fwd,
     opus_mla_v4_prefill_a8w8_gfx1250_fwd,
     opus_mla_v4_prefill_a16w16_gfx950_fwd,
@@ -239,19 +238,6 @@ def mla_sparse_prefill_fp8_asm(
 # opus
 # ---------------------------------------------------------------------------
 
-
-@functools.cache
-def fp8_kv_dma_layout_enabled(gfx: str) -> bool:
-    """Whether the fp8 kernel for ``gfx`` supports the opt-in DMA KV layout.
-
-    Only the gfx950 kernel has the DMA path, and only when the module is built
-    with ``-DOPUS_MLA_V4_DMA`` (its ``flags_extra_hip`` in optCompilerConfig.json),
-    so the wrapper follows that flag rather than assuming it.
-    """
-    if gfx != "gfx950":
-        return False
-    flags = get_args_of_build(PREFILL_MD_NAME)["flags_extra_hip"]
-    return any("-DOPUS_MLA_V4_DMA" in f for f in flags)
 
 
 def _opus_fwd(gfx: str, op_gfx950, op_gfx1250):
@@ -490,10 +476,8 @@ def _opus_sparse_prefill_v4(
         )
     gfx = get_gfx_runtime()
     fwd = _opus_fwd(gfx, *kernels)
-    if kv_dma_layout and not fp8_kv_dma_layout_enabled(gfx):
-        raise RuntimeError(
-            f"kv_dma_layout=True requires gfx950 built with -DOPUS_MLA_V4_DMA, got {gfx}"
-        )
+    if kv_dma_layout and gfx != "gfx950":
+        raise RuntimeError(f"kv_dma_layout=True requires gfx950, got {gfx}")
     if q_rope.dtype != torch.bfloat16:
         raise RuntimeError(f"q_rope must be bf16, got {q_rope.dtype}")
     n, h, _ = q_nope.shape
@@ -1126,15 +1110,30 @@ def mla_sparse_prefill_v4(
     scales, plus bf16 RoPE. Supported NoPE dtypes: fp8.
 
     By default (``kv_dma_layout=False``), the opus kernel consumes the served
-    MXFP8 layout directly and preserves arbitrary E8M0 scales. Where
-    :func:`fp8_kv_dma_layout_enabled` holds, callers whose KV caches are already
-    in the bounded unit-scale DMA layout (one 512 B fp8 row per position: NoPE
-    at scale 2^0 in ``[0, 448)``, fp8 RoPE in ``[448, 512)``, as emitted by
+    MXFP8 layout directly and preserves arbitrary E8M0 scales. Callers whose KV
+    caches are already in the bounded unit-scale DMA layout (one 512 B fp8 row
+    per position: NoPE at scale 2^0 in ``[0, 448)``, fp8 RoPE in ``[448, 512)``,
+    as emitted by
     :func:`aiter.ops.triton.attention.mla_v4_kv_rescale.to_dma_kv_layout` or an
-    upstream KV writer for values within ``[-448, 448]``) can opt in via
-    ``kv_dma_layout=True``. QK^T takes its RoPE in bf16 from ``q_rope`` and
-    ``unified_kv_rope`` / ``kv_rope``, so those must hold the rows' real RoPE;
-    the rows' fp8 RoPE feeds only P*V.
+    upstream KV writer) can opt in via ``kv_dma_layout=True``. QK^T takes its
+    RoPE in bf16 from ``q_rope`` and ``unified_kv_rope`` / ``kv_rope``, so
+    those must hold the rows' real RoPE; the rows' fp8 RoPE feeds only P*V.
+
+    Accuracy, range, and performance contract for ``kv_dma_layout=True`` (not
+    runtime-checked by the kernel):
+
+    * KV values must lie in e4m3's finite range ``[-448, 448]`` (larger
+      magnitudes saturate).
+    * Magnitudes below ``2^-9`` flush to zero because the scale is fixed at
+      ``2^0`` instead of keeping a per-32-element E8M0 exponent.
+    * The output's RoPE columns (``[448, 512)``) carry the e4m3 rounding of V's
+      RoPE, and attention probabilities ``P`` are rounded to e4m3 before
+      ``P * V``.
+    * All head counts dispatch to the ``16mx1_16nx4`` tile (16 heads per
+      workgroup, re-reading keys per 16-head block). This targets ``H <= 32``
+      with low-locality top-k selection; for ``H > 32`` (where the served path
+      uses the ``32mx4_32nx1`` tile) or highly clustered selections,
+      ``kv_dma_layout=False`` is typically faster.
 
     Args:
       q_nope:            ``[T, H, 512]`` NoPE (fp8: 448 values, 14 E8M0 scales, pad).
@@ -1158,9 +1157,10 @@ def mla_sparse_prefill_v4(
         tried first only with ``None`` (and ``kv_dma_layout=False``); they do
         not receive this native pin.
       kv_dma_layout:     opt-in flag indicating the KV caches are in the
-        unit-scale DMA layout (values bounded to e4m3 range ``[-448, 448]``).
-        Raises RuntimeError when the selected backend or build does not support
-        the DMA path.
+        unit-scale DMA layout (``[-448, 448]`` range, ``< 2^-9`` flushed to 0,
+        e4m3 V RoPE and e4m3 ``P``; targets ``H <= 32`` on ``gfx950``). Raises
+        RuntimeError when the selected backend or arch does not support the DMA
+        path.
 
     Returns:
       ``out``.

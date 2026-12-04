@@ -531,7 +531,6 @@ __device__ void attention(
                             [](D_ACC a, D_ACC b) { return a + b; });
 }
 
-#if defined(OPUS_MLA_V4_DMA)
 template<typename T, typename V, typename S>
 __device__ inline typename T::D_ACC attn_row_max(const V& v_s, S& s_m, int warp_id, int lane_id) {
     using D_ACC = typename T::D_ACC;
@@ -816,7 +815,6 @@ __device__ void mla_v4_prefill_accum_dma(
             tile_body(tile_idx + 1, number<1>{});
     }
 }
-#endif // OPUS_MLA_V4_DMA
 
 } // namespace opus_mla_v4_prefill_a8w8_16mx1_16nx4
 
@@ -875,7 +873,6 @@ __global__ __launch_bounds__(Traits::BLOCK_SIZE, 2) void opus_mla_v4_prefill_a8w
 
     const auto [pre, ext] = kv_segments<T>(args, q_token_idx);
     if constexpr (T::DMA) {
-#if defined(OPUS_MLA_V4_DMA)
         if (pre.len > 0 || ext.len > 0) {
             load_q();
             if (pre.len > 0) {
@@ -898,7 +895,6 @@ __global__ __launch_bounds__(Traits::BLOCK_SIZE, 2) void opus_mla_v4_prefill_a8w
                     temperature_scale);
             }
         }
-#endif
     } else if (pre.len > 0 && ext.len > 0) {
         attention<T, true>(kargs, pre, ext, smem_kv, smem_ml, smem_p, load_q, v_q_nope, v_q_rope, scale_q, v_o,
                            m_row, l_row, temperature_scale);

@@ -297,46 +297,21 @@ struct opus_mla_v4_prefill_a8w8_16mx1_16nx4_traits
     static constexpr int VEC_P    = 4;
     static constexpr int VEC_O    = 4;
 
-#if defined(OPUS_MLA_V4_FP8_PV)
-    // V and P are staged in LDS as flat fp8 and P*V runs on the fp8 MFMA.
-    using D_V_BASE  = D_NOPE_;  // LDS V tile
-    using D_P_BASE  = D_NOPE_;  // cross-wave P exchange
-    using D_PV_BASE = D_NOPE_;  // P*V MFMA operands
-    static constexpr int P_PACK_LOG2_BASE = 2;
-#elif defined(OPUS_MLA_V4_FP8_V_ONLY)
-    // Isolation build: fp8 V tile read back with ds_read_b64_tr_b8, converted
-    // to bf16 immediately after the read so P and the P*V MFMA stay exactly as
-    // they are. Exercises the new transposed-read layout and nothing else.
-    using D_V_BASE  = D_NOPE_;
-    using D_P_BASE  = D_ROPE_;
-    using D_PV_BASE = D_ROPE_;
-    static constexpr int P_PACK_LOG2_BASE = 0;
-#else
-    using D_V_BASE  = D_ROPE_;
-    using D_P_BASE  = D_ROPE_;
-    using D_PV_BASE = D_ROPE_;
-    static constexpr int P_PACK_LOG2_BASE = 0;
-#endif
     // When DMA is enabled, V and P are staged in LDS as flat fp8 and P*V runs
-    // on the fp8 MFMA. P <= 1 after the online-softmax max subtraction, so one
-    // constant exponent packs it into e4m3's range. Any gain up to 2^8 measures
-    // identical (a power-of-two scale only moves the underflow floor); 2^2
-    // leaves headroom under the 448 limit should the running max ever be stale.
-    // Folded into the exp2 argument, so l_row carries it too and it cancels in
-    // O/l -- only the sink term has to be scaled to match.
-    using D_V  = std::conditional_t<DMA_, D_NOPE_, D_V_BASE>;
-    using D_P  = std::conditional_t<DMA_, D_NOPE_, D_P_BASE>;
-    using D_PV = std::conditional_t<DMA_, D_NOPE_, D_PV_BASE>;
-    static constexpr int P_PACK_LOG2 = DMA_ ? 2 : P_PACK_LOG2_BASE;
+    // on the fp8 MFMA. P <= 1 after online-softmax max subtraction; scaling by
+    // 2^2 keeps P in e4m3's range with headroom below 448 if the running max is
+    // stale. Folded into the exp2 argument so l_row carries it and it cancels
+    // in O/l (only the sink term is scaled to match).
+    using D_V  = std::conditional_t<DMA_, D_NOPE_, D_ROPE_>;
+    using D_P  = std::conditional_t<DMA_, D_NOPE_, D_ROPE_>;
+    using D_PV = std::conditional_t<DMA_, D_NOPE_, D_ROPE_>;
+    static constexpr int P_PACK_LOG2 = DMA_ ? 2 : 0;
     // DS_READ_B64_TR moves 8 bytes/lane whatever the element width, so an fp8
     // tile yields 8 elements per instruction instead of 4. LANE_LO_V halves to
     // keep make_layout_rv's grp_n = W_N / (LANE_LO_V * VEC_TR_V) equal to 1.
     static constexpr bool V_IS_FP8 = (sizeof(D_V) == 1);
     static constexpr int VEC_TR_V  = V_IS_FP8 ? 8 : 4;
     static constexpr int LANE_LO_V = V_IS_FP8 ? 2 : 4;
-    // Flat exponent the per-32-element MX block scales are collapsed onto for V.
-    // Tunable: the only knob trading V's dynamic range against underflow.
-    static constexpr int V_SCALE_LOG2 = 0;
 
     // Per-token row stride for the KV tile staged in LDS, in D_V elements.
     static constexpr int SMEM_KV_PAD = 8;

@@ -611,10 +611,6 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     const int H = kargs.H;
     const opus_mla_prefill_split_args split =
         opus_mla_prefill_split_buffers(partial_o, partial_max, partial_sum, N, H, num_splits);
-#if !defined(OPUS_MLA_V4_DMA)
-    AITER_CHECK(!kv_dma_layout,
-                "kv_dma_layout=True requires module_mla_prefill_opus built with -DOPUS_MLA_V4_DMA=1");
-#endif
     if(N == 0)
         return;
 
@@ -638,11 +634,11 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 
     if(kv_dma_layout)
     {
-#if defined(OPUS_MLA_V4_DMA)
         // The prebuilt 32mx4_32nx1 code object only consumes the served layout;
-        // route all head counts to the in-tree DMA 16mx1_16nx4 kernel.
+        // route all head counts to the in-tree DMA 16mx1_16nx4 kernel. This
+        // path targets H <= 32 with low-locality key selection; above 32 heads
+        // each 16-head block re-reads the key list, so served layout is faster.
         launch_16mx1(std::true_type{});
-#endif
     }
     else if(H <= 32)
     {
