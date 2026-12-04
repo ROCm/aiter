@@ -51,6 +51,7 @@ from aiter.ops.flydsl.kernels.kernels_common import (
 )
 from aiter.ops.flydsl.kernels.mfma_preshuffle_pipeline import group_m_major
 from aiter.ops.flydsl.kernels.quant_utils import emit_mxfp8_quant_bf16_words
+from aiter.ops.flydsl.kernels.tensor_shim import set_kernarg_preload
 
 WAVE = 64
 MFMA_M = MFMA_N = 16
@@ -1303,3 +1304,6 @@ def launch_bmm_a8w8_mxscale(
 
 
 set_slp_vectorize_once_used(launch_bmm_a8w8_mxscale, False)
+# Decode-size launches are a few microseconds: the first kernarg s_load wait is
+# a measurable part of them (DSv4.1 decode rows -1.6% median, up to -5.5%).
+set_kernarg_preload(launch_bmm_a8w8_mxscale)
