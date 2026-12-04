@@ -27,8 +27,9 @@ A module provides
   runtime's tuned-config lookups at the given tables,
   ``configure(parser)`` for options of its own, ``SCAN_ARCHS``, the archs
   whose jobs have their sizes identified, ``scan_sizes(job, low)``, the
-  sizes of a job's range to identify there (default: every one), and
-  ``REFUSALS``, the limits the runtime meets at sizes inside a row's range
+  sizes of a job's range to identify there (default: every one),
+  ``probe_sizes(job, low)``, sizes of the range other archs replay besides
+  its ends and their bisection, and ``REFUSALS``, the limits the runtime meets at sizes inside a row's range
   (all below).
 
 Its ``python -m`` entry is :func:`main`, and ``setup.py``'s build runs
@@ -435,6 +436,11 @@ def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
         if high and low:
             kernels = {low_m: low, job["m"]: high}
             probes += _bisect(module, job, kernels, low_m, job["m"])
+        # Sizes where the module knows the kernel choice changes, which
+        # bisection misses when the two ends request the same kernels.
+        probe_sizes = getattr(module, "probe_sizes", None)
+        for size in probe_sizes(job, low_m) if probe_sizes else ():
+            probes.append(replay_job(module, {**job, "m": size}, probe=True)[0])
     return {
         "kernel_name": kernel_name,
         "compile_time": 0.0,

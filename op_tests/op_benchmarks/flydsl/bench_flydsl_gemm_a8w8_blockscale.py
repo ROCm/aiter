@@ -145,6 +145,8 @@ sys.meta_path.insert(0, _FINDER)
 
 class Arm:
     def __init__(self, spec, workdir):
+        spec, _, out_dtype = spec.partition("@")
+        self.out_dtype = getattr(torch, out_dtype or "bfloat16")
         self.name, _, rest = spec.partition("=")
         rev, *overrides = rest.split("+")
         self.label = rest
@@ -248,7 +250,6 @@ def bench_case(arms, case, modes, rounds, rng, launches=0):
     ps = layout == "ps"
     x, wq, xs, w_scale, ref = make_inputs(M, N, K, ps)
     n_launch = launches or launches_for(M, N, K)
-    out_dtype = torch.bfloat16
     b_bytes = wq.numel()
     n_b = max(2, min(32, math.ceil((512 << 20) / b_bytes)))
     b_copies = (
@@ -259,7 +260,7 @@ def bench_case(arms, case, modes, rounds, rng, launches=0):
     for arm in arms:
         run, kernel_instance = arm.activate()
         name = kernel_instance(ps).name
-        out = torch.empty(M, N, dtype=out_dtype, device="cuda")
+        out = torch.empty(M, N, dtype=arm.out_dtype, device="cuda")
         outs[arm.name] = out
         graphs[arm.name] = {}
         if "warm" in modes:
@@ -484,7 +485,10 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument(
-        "--arm", action="append", default=[], help="NAME=REV[+RELPATH=FILE...]"
+        "--arm",
+        action="append",
+        default=[],
+        help="NAME=REV[+RELPATH=FILE...][@OUT_DTYPE], e.g. fp16=.@float16",
     )
     p.add_argument(
         "--sets", default="pr63,mimo", help=f"comma list of {', '.join(SETS)}"

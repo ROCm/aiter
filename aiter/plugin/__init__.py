@@ -679,6 +679,10 @@ def _as_custom_op(
     entry = getattr(torch.ops, _CUSTOM_OP_NAMESPACE)
     bound = getattr(entry, name)
     bound.__aiter_plugin_op__ = routed.__aiter_plugin_op__
+    # Under FakeTensorMode the op answers with its fake; callers that must run
+    # the host code (the AOT dry run) call this instead, as torch_compile_guard
+    # ops offer.
+    bound._eager_body = routed
     return bound
 
 

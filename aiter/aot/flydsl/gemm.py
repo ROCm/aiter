@@ -139,8 +139,10 @@ def _a8w8_blockscale(job: dict) -> None:
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
     from aiter.utility import dtypes
 
+    # A plugin-routed custom op: its registered fake would answer the dry run.
+    gemm = getattr(gemm_a8w8_blockscale, "_eager_body", gemm_a8w8_blockscale)
     m, n, k = job["m"], job["n"], job["k"]
-    gemm_a8w8_blockscale(
+    gemm(
         _empty(m, k, dtype=dtypes.fp8),
         _empty(n, k, dtype=dtypes.fp8),
         _empty(m, k // 128, dtype=dtypes.fp32),
@@ -554,6 +556,27 @@ def _tile_sizes(start: int, end: int, tile: int, window: int) -> set[int]:
 
 def replay(job: dict) -> None:
     _TABLES[job["table"]].caller(job)
+
+
+def probe_sizes(job: dict, low: int) -> list[int]:
+    """The smallest M in (low, job's M) of each blockscale plan its ends do not
+    request: the FlyDSL blockscale kernel varies with M (planner.plan_gemm)
+    and can change and change back inside a row's range."""
+    name = job["kernel_name"]
+    if not name.startswith("flydsl_blockscale_8w_"):
+        return []
+    from aiter.ops.flydsl.kernels.blockscale_8wave.plan import plan_gemm
+
+    ps = name.endswith("_ps1")
+    n, k, high = job["n"], job["k"], job["m"]
+    seen = {plan_gemm(low, n, k, ps), plan_gemm(high, n, k, ps)}
+    sizes = []
+    for m in range(low + 1, high):
+        plan = plan_gemm(m, n, k, ps)
+        if plan not in seen:
+            seen.add(plan)
+            sizes.append(m)
+    return sizes
 
 
 def describe(job: dict) -> str:

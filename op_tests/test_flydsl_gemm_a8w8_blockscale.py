@@ -54,6 +54,7 @@ from aiter.ops.flydsl.kernels.blockscale_8wave.plan import (
     TICKET_STRIDE,
     Plan,
     SkinnyPlan,
+    plan_fits,
     plan_gemm,
 )
 from aiter.ops.shuffle import shuffle_weight
@@ -70,6 +71,7 @@ BF16, FP16 = torch.bfloat16, torch.float16
 
 FULL = FULL_TILE
 NARROW = Plan(tile_n=128)
+MIXED = Plan(mixed=True)
 
 
 def live(rows, tile_n=256):
@@ -172,11 +174,12 @@ CASES = [
     (2048, 2048, 2048, False, BF16, short(128)),
     (1024, 3392, 4096, True, BF16, short(128)),  # K walk rotated per XCD
     # Mixed grids: 256x256 tiles on the first M tiles, then 256x128 tiles
-    (600, 576, 512, False, BF16, Plan(mixed=(2, 3))),  # M tail and 64-column N tail
-    (520, 384, 1024, True, FP16, Plan(mixed=(1, 3))),  # 128-column N tail
-    (1000, 1344, 2048, True, BF16, Plan(mixed=(3, 4))),
-    (300, 200, 512, False, BF16, Plan(mixed=(1, 2))),  # N % 16 == 8
-    (4616, 3392, 6144, False, BF16, Plan(mixed=(18, 19))),  # the planner's choice
+    # (the M tiles that fill whole rounds of the CUs)
+    (21848, 576, 512, False, BF16, MIXED),  # M tail and 64-column N tail
+    (32900, 384, 1024, True, FP16, MIXED),  # 128-column N tail
+    (11240, 1344, 2048, True, BF16, MIXED),  # two M tiles of narrow tiles
+    (65700, 200, 512, False, BF16, MIXED),  # N % 16 == 8
+    (4616, 3392, 6144, False, BF16, MIXED),  # the planner's choice
     # Split-K over 256x128 tiles with 32 live rows: C stored from registers
     (1, 7168, 7168, False, BF16, split(4, 32)),  # ring, 14-tile splits (4n + 2)
     (1, 3392, 6144, True, BF16, split(8, 32)),  # 64-column N tail
@@ -470,7 +473,7 @@ _PLAN_TABLE = {
         (128, 128, 128),
         (256, 128, 256),
         (256, 256, 256),
-        Plan(mixed=(73, 80)),
+        MIXED,
     ),
     (32768, 6144): (
         skinny(8, 4, 1),
@@ -535,7 +538,7 @@ PLANS = [
     ((256, 256, 256, True), short(32)),  # preshuffled B under 512x512 C
     ((17, 512, 1024, False), split(4, 32)),  # 8 K blocks: too long
     ((513, 512, 512, False), short(32)),
-    ((19104, 3392, 6144, True), Plan(mixed=(73, 75))),
+    ((19104, 3392, 6144, True), MIXED),
     ((16384, 3392, 6144, False), FULL),  # the narrow part would exceed one round
     ((20464, 3392, 2048, False), FULL),  # K < 4096
 ]
@@ -548,6 +551,41 @@ def test_flydsl_gemm_a8w8_blockscale_plan(shape, plan):
 
 # Every M up to 1024 and the larger M the 63-shape and MiMo sets use.
 PLAN_MS = (*range(1, 1025), 2048, 4096, 8192, 16384, 19104, 20464, 32768)
+
+
+@pytest.mark.parametrize("preshuffle_b", [False, True])
+def test_flydsl_gemm_a8w8_blockscale_plans_fit(preshuffle_b):
+    """The planner keeps every plan within its kernel's variant and launch
+    limits, which kernel_fits_shape checks per variant."""
+    ns = (8, 16, 120, 128, 576, 1344, 2048, 3392, 4096, 6144, 7168, 32768)
+    ks = (256, 512, 1024, 2048, 4096, 6144, 7168, 16384, 36864)
+    for n in ns[preshuffle_b:]:
+        for k in ks:
+            for m in PLAN_MS:
+                plan = plan_gemm(m, n, k, preshuffle_b)
+                assert plan_fits(plan, m, n, k, preshuffle_b), (m, n, k, plan)
+
+
+@pytest.mark.parametrize(
+    "plan,shape",
+    [
+        (Plan(live_rows=64), (65, 4096, 4096)),  # live rows: one M tile
+        (MIXED, (1024, 3392, 6144)),  # 56 tiles: no M tile fills a round
+        (Plan(splits=8), (256, 8192, 256)),  # a K pair a split
+        (Plan(splits=2), (256, 65536 + 256, 4096)),  # 257 tiles, 256 tickets
+        (Plan(tile_m=64, live_rows=64), (64, 4096, 4096)),  # short tiles: 128 wide
+        (skinny(8), (17, 2048, 1024)),  # 16 rows
+        (skinny(8, a_rows=2), (3, 2048, 2048)),  # rows past the slice
+        (skinny(4), (1, 2048, 1024)),  # 8 K blocks over 4 waves: ok ...
+        (skinny(8), (1, 2048, 1536)),  # ... 12 over 8 is not
+        (skinny(8), (16, 2**18, 8192)),  # B past i32
+    ],
+)
+def test_flydsl_gemm_a8w8_blockscale_plan_fits_limits(plan, shape):
+    fits = plan == skinny(4)
+    assert plan_fits(plan, *shape, True) == fits
+
+
 # (N, K) of the resource test: the full and half-N bodies of N=3392's tail with
 # both ScaleA layouts (K=256, K=512), N <= 128 with and without the rotated K
 # walk (K=256, K=1024), every plan of the MiMo QKV shape (mixed grids,
@@ -563,6 +601,7 @@ RESOURCE_NK = (
     (128, 8192),
     (7168, 7168),
     (512, 512),
+    (8, 2048),  # plain B only; split-K's pending ScaleB vs. partial stores
 )
 
 
@@ -618,8 +657,109 @@ _DUMP_SCRIPT = textwrap.dedent("""
     """)
 
 
+_LABEL = re.compile(r"^(\.?L\w+):")
+_SGPRS = re.compile(r"\bs\[(\d+):(\d+)\]|\bs(\d+)\b")
+
+
+def _sgprs(text):
+    regs = set()
+    for lo, hi, one in _SGPRS.findall(text):
+        regs.update(range(int(lo), int(hi) + 1) if lo else (int(one),))
+    return regs
+
+
+def scale_b_hazards(isa):
+    """Uses of an inline-asm s_buffer_load's SGPRs before its lgkmcnt(0).
+
+    LLVM counts no lgkmcnt for the inline-asm ScaleB loads, so the kernel
+    places their waits by hand. Scalar loads can return out of order, so only
+    lgkmcnt(0) retires one. Any mention of a destination SGPR (a read, or a
+    write the load can still overwrite) on some path between the load and that
+    wait is a hazard, loop back edges included. Returns (line, instruction).
+    """
+    blocks, labels, in_asm = [[]], {}, False
+    for no, raw in enumerate(isa.splitlines(), 1):
+        line = raw.strip()
+        if line.startswith(";;#ASMSTART"):
+            in_asm = True
+        elif line.startswith(";;#ASMEND"):
+            in_asm = False
+        label = _LABEL.match(line)
+        if label:
+            labels[label.group(1)] = len(blocks)
+            blocks.append([])
+            continue
+        code = line.split(";", 1)[0].strip()
+        if not code or code.startswith("."):
+            continue
+        blocks[-1].append((no, code, in_asm))
+        op = code.split()[0]
+        if op in ("s_branch", "s_endpgm", "s_setpc_b64") or op.startswith("s_cbranch"):
+            blocks.append([])
+    succs = []
+    for i, block in enumerate(blocks):
+        op, target = (block[-1][1].split() + [""])[:2] if block else ("", "")
+        nxt = [] if op in ("s_branch", "s_endpgm", "s_setpc_b64") else [i + 1]
+        if op.startswith(("s_branch", "s_cbranch")):
+            nxt.append(labels[target])
+        succs.append([s for s in nxt if s < len(blocks)])
+
+    def run(i, pending, found):
+        pending = set(pending)
+        for no, code, in_asm in blocks[i]:
+            op = code.split()[0]
+            if op == "s_waitcnt" and "lgkmcnt(0)" in code:
+                pending.clear()
+                continue
+            regs = _sgprs(code.split(None, 1)[1] if " " in code else "")
+            if regs & pending:
+                found.add((no, code))
+            if in_asm and op.startswith("s_buffer_load"):
+                pending |= _sgprs(code.split(None, 1)[1].split(",")[0])
+        return pending
+
+    entry = [set() for _ in blocks]
+    work, seen, found = [0], {0}, set()
+    while work:
+        i = work.pop()
+        out = run(i, entry[i], found)
+        for s in succs[i]:
+            if s not in seen or not out <= entry[s]:
+                seen.add(s)
+                entry[s] |= out
+                work.append(s)
+    return sorted(found)
+
+
+def test_flydsl_gemm_a8w8_blockscale_scale_b_hazard_screen():
+    load = ";;#ASMSTART\n s_buffer_load_dword s4, s[0:3], s8\n ;;#ASMEND\n"
+    use = " v_mul_f32 v1, s4, v2\n"
+    wait = " s_waitcnt lgkmcnt(0)\n"
+    assert scale_b_hazards(load + wait + use) == []
+    assert scale_b_hazards(load + use) == [(4, "v_mul_f32 v1, s4, v2")]
+    # Only lgkmcnt(0): another scalar load can return first.
+    assert scale_b_hazards(load + " s_waitcnt lgkmcnt(1)\n" + use)
+    # A write of the SGPR before the wait: the load can still land on it.
+    assert scale_b_hazards(load + " s_mov_b32 s4, 0\n" + wait)
+    # s[4:5] covers s4; s40 does not.
+    assert scale_b_hazards(load + " s_add_u32 s[4:5], s[6:7], 1\n")
+    assert scale_b_hazards(load + " s_mov_b32 s40, 0\n") == []
+    # LLVM's own scalar loads are LLVM's to wait for.
+    assert scale_b_hazards(" s_load_dword s4, s[0:1], 0x0\n" + use) == []
+    # A load issued at the end of a loop body reaches the top of the next trip.
+    loop = ".LBB0_1:\n" + use + wait + load + " s_cbranch_scc1 .LBB0_1\n" + wait
+    assert scale_b_hazards(loop) == [(2, "v_mul_f32 v1, s4, v2")]
+    # ... unless the branch is not taken back.
+    assert scale_b_hazards(loop.replace("s_cbranch_scc1 .LBB0_1", "s_nop 0")) == []
+
+
 def test_flydsl_gemm_a8w8_blockscale_resources(tmp_path):
-    specs = {(n, k, ps): plan_ms(n, k, ps) for n, k in RESOURCE_NK for ps in (0, 1)}
+    specs = {
+        (n, k, ps): plan_ms(n, k, ps)
+        for n, k in RESOURCE_NK
+        for ps in (0, 1)
+        if n % 16 == 0 or not ps
+    }
     env = dict(
         os.environ,
         FLYDSL_GPU_ARCH="gfx950",
@@ -642,12 +782,12 @@ def test_flydsl_gemm_a8w8_blockscale_resources(tmp_path):
     assert len(configs) == 2 * sum(map(len, specs.values()))
     for config in configs:
         (isa,) = config.rglob("*final_isa.s")
+        text = isa.read_text()
         meta = {
             key: int(value)
-            for key, value in re.findall(
-                r"^\s+\.(\w+):\s+(\d+)$", isa.read_text(), re.MULTILINE
-            )
+            for key, value in re.findall(r"^\s+\.(\w+):\s+(\d+)$", text, re.MULTILINE)
         }
+        assert scale_b_hazards(text) == [], config.name
         # An 8-wave workgroup puts two waves on each SIMD, leaving each wave at
         # most 256 of the SIMD's 512 VGPRs.
         assert meta["vgpr_count"] <= 256, (config.name, meta)

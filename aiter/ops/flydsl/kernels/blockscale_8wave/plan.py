@@ -41,10 +41,10 @@ class Plan:
     # kernel launches only for M <= live_rows (one M tile) and skips the
     # padding rows' work; short tiles have tile_m == live_rows.
     live_rows: int = TILE_M
-    # Mixed grid (full tiles only): (r1, mt), 256x256 tiles over M tiles
-    # [0, r1), then 256x128 tiles over M tiles [r1, mt). Compiled per M-tile
-    # count, so the grid and its two id ranges are constants.
-    mixed: tuple[int, int] | None = None
+    # Mixed grid (full tiles only): 256x256 tiles over the first
+    # mixed_full_rows M tiles, then 256x128 tiles over the rest. The kernel
+    # derives both parts from M, so one kernel serves every M.
+    mixed: bool = False
     # Split-K degree (256-row tiles only): each tile's K pairs are dealt to
     # this many WGs, whose fp32 partials the last arrival folds in order.
     splits: int = 1
@@ -187,6 +187,12 @@ def _short_rows(M: int, N: int) -> int:
     )
 
 
+def mixed_full_rows(m_tiles, n_tiles: int):
+    """M tiles of a mixed grid's 256x256 part: those that fill whole rounds of
+    the CUs. Host ints or the kernel's runtime M-tile count."""
+    return m_tiles * n_tiles // NUM_CUS * NUM_CUS // n_tiles
+
+
 def _mixed_split(M: int, N: int, K: int) -> int:
     """M tiles of a mixed grid's 256x256 part, or 0 for none.
 
@@ -201,7 +207,7 @@ def _mixed_split(M: int, N: int, K: int) -> int:
     grid = m_tiles * n_tiles
     if K < 4096 or grid <= NUM_CUS or grid % NUM_CUS == 0:
         return 0
-    r1 = grid // NUM_CUS * NUM_CUS // n_tiles
+    r1 = mixed_full_rows(m_tiles, n_tiles)
     if r1 < 1 or r1 >= m_tiles or (m_tiles - r1) * _ceildiv(N, BLOCK_N) > NUM_CUS:
         return 0
     return r1
@@ -259,6 +265,63 @@ def _skinny_plan(M: int, N: int, K: int, preshuffle_b: bool) -> SkinnyPlan | Non
     return SkinnyPlan(waves=waves, depth=depth, a_rows=a_rows)
 
 
+def plan_fits(
+    plan: Plan | SkinnyPlan, M: int, N: int, K: int, preshuffle_b: bool
+) -> bool:
+    """Whether plan's kernel compiles for (N, K) and launches for M: the
+    kernels' variant checks plus the launch limits only the planner keeps."""
+    KB = K // TILE_K
+    if isinstance(plan, SkinnyPlan):
+        W, A_ROWS = plan.waves, plan.a_rows
+        return (
+            W in (1, 2, 4, 8)
+            and KB % W == 0
+            and plan.depth >= 1
+            and N % 16 == 0
+            and A_ROWS in (0, 1, 2, 4)
+            and (A_ROWS == 0 or KB // W * TILE_K <= 1024)
+            and ((W == 1 and A_ROWS == 0) if plan.m_blocks else M <= (A_ROWS or 16))
+            # Whole-matrix descriptors (the 16-row block's with m_blocks).
+            and max(N * K, M * K, M * N * 2, M * KB * 4) < 2**31
+        )
+    tm, tn, live, mixed, splits = (
+        plan.tile_m,
+        plan.tile_n,
+        plan.live_rows,
+        plan.mixed,
+        plan.splits,
+    )
+    tiles = _ceildiv(M, tm) * _ceildiv(N, tn)
+    return (
+        live in (*LIVE_ROWS, TILE_M)
+        and tn in (BLOCK_N, TILE_N)
+        and (tm == TILE_M or (tm == live and tn == BLOCK_N))
+        # Below TILE_M rows of a 256-row tile: one M tile.
+        and (tm != TILE_M or live == TILE_M or M <= live)
+        and (
+            not mixed
+            or (
+                live == tm == TILE_M
+                and tn == TILE_N
+                and 0
+                < mixed_full_rows(_ceildiv(M, TILE_M), _ceildiv(N, TILE_N))
+                < _ceildiv(M, TILE_M)
+            )
+        )
+        and (
+            splits == 1
+            or (
+                1 < splits <= MAX_SPLITS
+                and splits <= KB // 2
+                and tm == TILE_M
+                and not mixed
+                # One ticket a tile in a half of NUM_CUS tickets.
+                and tiles <= NUM_CUS
+            )
+        )
+    )
+
+
 @functools.lru_cache(maxsize=8192)
 def plan_gemm(M: int, N: int, K: int, preshuffle_b: bool) -> Plan | SkinnyPlan:
     """The plan of one launch; memoised, as serving repeats a few M per shape."""
@@ -277,5 +340,5 @@ def plan_gemm(M: int, N: int, K: int, preshuffle_b: bool) -> Plan | SkinnyPlan:
     if live == TILE_M and splits == 1:
         r1 = _mixed_split(M, N, K)
         if r1:
-            return Plan(mixed=(r1, _ceildiv(M, TILE_M)))
+            return Plan(mixed=True)
     return Plan(live_rows=live, splits=splits)

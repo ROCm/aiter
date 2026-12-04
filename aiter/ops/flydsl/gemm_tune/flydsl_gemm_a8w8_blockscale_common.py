@@ -66,7 +66,7 @@ def kernel_fits_shape(
     # Scale bases were not rebased. Keep their full extents/prefetch offsets
     # and the launch-grid arithmetic in range; do not restore a matrix-size cap.
     kb = K // 128
-    return (
+    if (
         max(
             TILE_M * K,
             TILE_N * K,
@@ -74,5 +74,10 @@ def kernel_fits_shape(
             kb * padded_m * 4,
             (padded_n // 128) * kb * 4,
         )
-        < 2**31
-    )
+        >= 2**31
+    ):
+        return False
+    from ..kernels.blockscale_8wave.plan import plan_fits, plan_gemm
+
+    plan = plan_gemm(M, N, K, ki.preshuffle_b)
+    return plan_fits(plan, M, N, K, ki.preshuffle_b)
