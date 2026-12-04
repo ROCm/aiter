@@ -3606,7 +3606,7 @@ def launch_gemm_a8w4_tdm(
                 else:
                     # A cluster spans the last run: the domains take its
                     # m-units in turn, after their own columns.
-                    nu = (cols > 0).select(cols, 1)
+                    nu = max(cols, 1)
                     tasks = n_mu * cols + (n_run & 1) * ((n_mu + 1 - dom) >> 1)
                 for t in range(crank, tasks, persistent_workers // cluster_n // 2):
                     # n fastest: a domain's clusters share each m-unit's A.
