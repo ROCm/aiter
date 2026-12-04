@@ -191,7 +191,8 @@ class MegaMoEV2Template(PlanSource):
     `capture()` loads the instance's kernels once (legacy's `preload_aot_bundles`, no
     GPU dispatch) and compiles the shared route. The weight layout is the one the AOT
     replay shuffles to (`shuffle_weight_a16w4(16)`); `weight_layout()` does not name it
-    yet (4.10). Weights with `bias1` or `bias2` are refused."""
+    yet (4.10). Weights with `bias1` or `bias2` are refused, and counts above
+    `max_tokens_per_rank` are not served (`engine.supports`)."""
 
     weights: MoeWeights
     world_size: int
@@ -311,7 +312,15 @@ class MegaMoEV2Template(PlanSource):
             stateful=(segment,),
             optional_side_inputs=self.optional_side_inputs,
             output_lifetime=segment.output_lifetime,
+            supports=self._supports,
         )
+
+    def _supports(self, tokens: int) -> bool:
+        """The instance takes at most `max_tokens_per_rank` rows (the top bucket also
+        holds larger counts, and `forward` raises above, on that rank alone, while its
+        peers enter the dispatch). The agreed count bounds every rank's, so refusing it
+        refuses on every rank before any transport."""
+        return tokens <= self.max_tokens_per_rank
 
     def check_weights(self, weights: MoeWeights) -> None:
         theirs = _weights_signature(weights)
