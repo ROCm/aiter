@@ -255,8 +255,8 @@ def test_kda_chunk_fwd_intermediates(b, t, h, d, mode, varlen):
     all of Aqk / Akk). The FlyDSL backward fed these intermediates must match
     its own recompute.
     """
-    from aiter.ops.flydsl.kda_chunk_bwd import chunk_kda_bwd_flydsl
     from aiter.ops.flydsl import kda_chunk_fwd as fwd_mod
+    from aiter.ops.flydsl.kda_chunk_bwd import chunk_kda_bwd_flydsl
     from aiter.ops.flydsl.kda_chunk_fwd import chunk_kda_fwd_flydsl
     from aiter.ops.triton._triton_kernels.kimi_delta_attn import chunk_delta_attn_fwd
 
@@ -410,9 +410,9 @@ def test_kda_chunk_fwd_empty_seq(h, d, route, with_state):
     assert s_err <= 1e-3, f"{route}: final state {s_err:.2%} outside rtol/atol"
     for i, ln in enumerate(lens):
         if ln == 0:
-            assert torch.equal(fs[i], s_ref[i]), (
-                f"{route}: empty sequence {i} final state differs from its initial state"
-            )
+            assert torch.equal(
+                fs[i], s_ref[i]
+            ), f"{route}: empty sequence {i} final state differs from its initial state"
     return {"gfx": get_gfx_runtime(), "o err": err, "state err": s_err}
 
 
