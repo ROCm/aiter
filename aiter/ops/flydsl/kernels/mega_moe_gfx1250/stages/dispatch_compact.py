@@ -160,7 +160,8 @@ _LDS_WARNED: set = set()
 
 
 def _s1f_plan_lds_tile(config: "MegaMoEConfig", tile_m: int, bound: int) -> int:
-    """Smallest stage-1 tile >= ``tile_m`` whose ``tdm_compact_plan`` fits in LDS.
+    """``tile_m``, or the smallest stage-1 tile above it that is a multiple of it,
+    whose ``tdm_compact_plan`` fits in LDS.
 
     The S1F plan keeps one t2e entry per flag tile (``s1f_flag_m`` rows) of the
     arena, so at EP16 decode (arena 16 x 16384 rows) a 16-row tile needs ~420 KiB
@@ -201,9 +202,14 @@ def _s1f_plan_lds_tile(config: "MegaMoEConfig", tile_m: int, bound: int) -> int:
     )
     limit = compact_plan_lds_limit()
     need = 0
-    for cand in _S1F_PLAN_TILES:
-        if cand < tile_m:
-            continue
+    # The step's own tile first: it need not be a stage-1 variant (a 96-row
+    # CSV tile) and must stay as it is when its plan fits. A raise only goes
+    # to a multiple of it, which the GEMM2 tile and the plan alignment divide.
+    tile_m = int(tile_m)
+    cands = (tile_m,) + tuple(
+        t for t in _S1F_PLAN_TILES if t > tile_m and t % tile_m == 0
+    )
+    for cand in cands:
         need = max(
             compact_plan_lds_bytes(
                 npes=npes,
