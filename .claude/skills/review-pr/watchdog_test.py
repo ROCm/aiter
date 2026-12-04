@@ -17,6 +17,7 @@ import contextlib
 import os
 import io
 import sys
+import time
 import types
 import urllib.parse
 from pathlib import Path
@@ -224,6 +225,14 @@ MUTANTS = [
      "pages the override owner when the repo sets one"),
 ]
 
+# The retry lives below the _get/_post seam the behaviour fakes replace, so its guards bite at
+# the transport level: break it in the source and a real-socket check must go red.
+TRANSPORT_MUTANTS = [
+    ("the read retry",
+     "attempts = RETRY_ATTEMPTS if method == \"GET\" else 1", "attempts = 1",
+     "a stalled read is retried, not fatal"),
+]
+
 
 def transport_checks(mod):
     """_get/_post are the one seam the fake above replaces -- and they are hand-written, where
@@ -234,6 +243,7 @@ def transport_checks(mod):
     import threading
 
     seen = []
+    stalls = {"stall-once": 0, "stall-forever": 0}
 
     def _lower(headers):   # urllib normalises header names; compare case-insensitively
         return {k.lower(): v for k, v in headers.items()}
@@ -248,12 +258,26 @@ def transport_checks(mod):
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass        # a client that timed out and went away; its thread stays quiet
+
+        def _stall(self, key, every=False):
+            # Sleep past the client's socket timeout (patched small below), so the read the
+            # watchdog is making dies mid-transport -- the exact shape of the 2026-12-04 crash.
+            stalls[key] += 1
+            if every or stalls[key] == 1:
+                time.sleep(1.0)
 
         def do_GET(self):
             seen.append(("GET", self.path, _lower(self.headers), None))
             if self.path.endswith("/boom"):
                 return self._reply(404, {"message": "nope"})
+            if self.path.endswith("/stall-once"):
+                self._stall("stall-once")
+            elif self.path.endswith("/stall-forever"):
+                self._stall("stall-forever", every=True)
             self._reply(200, {"jobs": [{"name": "review", "status": "queued"}]})
 
         def do_POST(self):
@@ -262,7 +286,11 @@ def transport_checks(mod):
                          _json.loads(self.rfile.read(n) or b"{}")))
             self._reply(201, {"id": 1})
 
-    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    # The retry lives below the _get/_post seam, so only a real socket exercises it. Shrink the
+    # socket timeout and the backoff so a stall is provable in tenths of a second.
+    mod.SOCKET_TIMEOUT = 0.3
+    mod.RETRY_BACKOFF = 0.05
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     api = mod.GitHub("read-token", "bot-token")
     api.API = "http://127.0.0.1:%d" % srv.server_address[1]
@@ -286,6 +314,26 @@ def transport_checks(mod):
             out.append(("a failed read raises rather than returning None", False))
         except RuntimeError:
             out.append(("a failed read raises rather than returning None", True))
+        # A 30s socket stall killed the watchdog live (2026-12-04, PR#9178): TimeoutError
+        # straight through _get, the job failed, and the run read as a failure while the
+        # review it was watching published a green card. A stalled read must be retried, and
+        # a read that never comes back must fail as an error that names the path -- not a bare
+        # stack trace.
+        try:
+            data = api._get("/stall-once")
+            out.append(("a stalled read is retried, not fatal",
+                        data == {"jobs": [{"name": "review", "status": "queued"}]}
+                        and stalls["stall-once"] == 2))
+        except RuntimeError:
+            out.append(("a stalled read is retried, not fatal", False))
+        try:
+            api._get("/stall-forever")
+            out.append(("a read that never returns fails as a named error", False))
+        except RuntimeError as e:
+            out.append(("a read that never returns fails as a named error",
+                        "stall-forever" in str(e)))
+        except TimeoutError:
+            out.append(("a read that never returns fails as a named error", False))
     finally:
         srv.shutdown()
     return out
@@ -362,6 +410,15 @@ def main():
         t('breaking %s turns "%s" red' % (why, breaks),
           None if suite(src.replace(find, repl, 1))[breaks]
           else "it stayed green, so that check proves nothing")
+
+    print("[watchdog transport guards bite]")
+    for why, find, repl, breaks in TRANSPORT_MUTANTS:
+        if find not in src:            # the script drifted; the mutation would test nothing
+            t("breaking %s is caught" % why, "watchdog.py no longer contains `%s`" % find)
+            continue
+        results = dict(transport_checks(load(src.replace(find, repl, 1))))
+        t('breaking %s turns "%s" red' % (why, breaks),
+          None if results.get(breaks) is False else "it stayed green, so that check proves nothing")
 
     print("[entry point]")
     try:
