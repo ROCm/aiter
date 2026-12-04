@@ -2363,10 +2363,6 @@ namespace py = pybind11;
           py::arg("cos_cache") = std::nullopt,       \
           py::arg("sin_cache") = std::nullopt);
 
-#define SMOOTHQUANT_PYBIND                      \
-    m.def("smoothquant_fwd", &smoothquant_fwd); \
-    m.def("moe_smoothquant_fwd", &moe_smoothquant_fwd);
-
 #define SAMPLE_PYBIND                                                                \
     AITER_SET_STREAM_PYBIND;                                                         \
     m.def("greedy_sample", &aiter::greedy_sample, py::arg("out"), py::arg("input")); \
