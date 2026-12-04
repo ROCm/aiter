@@ -10,7 +10,6 @@ route's gates (kill switch, request bound, capture without buffers).
 """
 
 import argparse
-import os
 from multiprocessing import Pool, set_start_method
 
 import torch
@@ -40,22 +39,39 @@ def _views(pages):
     return data, scale
 
 
-def _case(batch, S, ctx, seed, device):
+# e4m3 scale bytes of the edge case: zero, every subnormal, the largest finite
+# (0x7E = 448: e2m1 6 x 448 saturates to 448 in the e4m3 table), and normal ones
+EDGE_SCALES = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x7E, 0x38, 0x30, 0x40]
+
+
+def _case(batch, S, ctx, seed, device, mb=None, edge=False):
     """The same inputs on every rank (one generator seed): pages, table, lengths
-    and every rank's index-q rows; this rank takes head ``rank``."""
+    and every rank's index-q rows; this rank takes head ``rank``. ``mb``: a score
+    bound (block-table width) wider than the context; ``edge``: scale bytes from
+    EDGE_SCALES."""
     g = torch.Generator(device=device)
     g.manual_seed(seed)
-    nb = -(-ctx // BLK)
-    pages_n = batch * nb + 3
+    blocks = -(-ctx // BLK)
+    nb = max(blocks, mb or 0)
+    pages_n = batch * blocks + 3
     pages = torch.randint(
         0, 256, (pages_n, PAGE), dtype=torch.uint8, device=device, generator=g
     )
     # non-negative finite e4m3 group scales
-    pages[:, 8192:] = torch.randint(
-        0x28, 0x40, (pages_n, 1024), dtype=torch.uint8, device=device, generator=g
-    )
-    table = torch.randperm(pages_n, device=device, generator=g)[: batch * nb]
-    table = table.to(torch.int32).view(batch, nb).contiguous()
+    if edge:
+        pick = torch.randint(
+            0, len(EDGE_SCALES), (pages_n, 1024), device=device, generator=g
+        )
+        pages[:, 8192:] = torch.tensor(EDGE_SCALES, dtype=torch.uint8, device=device)[
+            pick
+        ]
+    else:
+        pages[:, 8192:] = torch.randint(
+            0x28, 0x40, (pages_n, 1024), dtype=torch.uint8, device=device, generator=g
+        )
+    used = torch.randperm(pages_n, device=device, generator=g)[: batch * blocks]
+    table = torch.zeros((batch, nb), dtype=torch.int32, device=device)
+    table[:, :blocks] = used.to(torch.int32).view(batch, blocks)
     # ragged lengths, including requests shorter than the draft and one block
     lens = torch.randint(1, ctx + 1, (batch,), device=device, generator=g)
     lens[0] = ctx
@@ -77,7 +93,7 @@ def _live(seq, S, width):
     return torch.arange(width, device=seq.device)[None, :] < nlive[:, None]
 
 
-def _score(pages, table, seq, iq_head, S, nb, out, work_map=None):
+def _score(pages, table, seq, iq_head, S, nb, out, work_map=None, split4=True):
     from aiter.ops.flydsl import minimax_m3_index_score_nvfp4_flydsl
 
     data, scale = _views(pages)
@@ -93,16 +109,14 @@ def _score(pages, table, seq, iq_head, S, nb, out, work_map=None):
         nb,
         out=out,
         work_map=work_map,
+        split4=split4,
     )
 
 
 def _reference(pages, table, seq, iq_head, S, nb):
-    os.environ["AITER_MINIMAX_M3_INDEX_SPLIT4"] = "0"
-    try:
-        out = torch.full((1, iq_head.shape[0], nb), float("nan"), device=iq_head.device)
-        _score(pages, table, seq, iq_head, S, nb, out)
-    finally:
-        os.environ["AITER_MINIMAX_M3_INDEX_SPLIT4"] = "1"
+    """The one-GPU scorer (``split4`` off: the default)."""
+    out = torch.full((1, iq_head.shape[0], nb), float("nan"), device=iq_head.device)
+    _score(pages, table, seq, iq_head, S, nb, out, split4=False)
     return out
 
 
@@ -129,12 +143,14 @@ def rank_main(rank, init_method, cases, perf):
     from aiter.ops.flydsl import minimax_m3_index_split4 as M
 
     report = []
-    for batch, S, ctx in cases:
-        pages, table, seq, iq, nb = _case(batch, S, ctx, 1000 + batch * 10 + S, device)
+    for batch, S, ctx, mb, edge in cases:
+        pages, table, seq, iq, nb = _case(
+            batch, S, ctx, 1000 + batch * 10 + S, device, mb, edge
+        )
         iq_head = iq[:, rank : rank + 1].contiguous()
         ref = _reference(pages, table, seq, iq_head, S, nb)
         live = _live(seq, S, nb)
-        takes = M.split4_takes(batch, S, 1, True)
+        takes = M.split4_takes(batch, S, 1, True, nb)
         step = 1 if takes else 0  # split4 calls each scorer call must make
         route_bad = 0
         # eager (makes the buffers on the first call of a shape class)
@@ -150,6 +166,10 @@ def rank_main(rank, init_method, cases, perf):
         _score(pages, table, seq, iq_head, S, nb, feat)
         torch.cuda.synchronize()
         eager_bad += _mismatch(ref, feat, live)
+        route_bad += _calls(M, rank, S, nb) != c0 + 2 * step
+        # the default (no opt-in) never takes the route
+        _reference(pages, table, seq, iq_head, S, nb)
+        torch.cuda.synchronize()
         route_bad += _calls(M, rank, S, nb) != c0 + 2 * step
         # graph replay, the lengths changed between replays (shorter, same table)
         out_g = torch.full_like(ref, float("nan"))
@@ -178,25 +198,32 @@ def rank_main(rank, init_method, cases, perf):
 
             wm = minimax_m3_index_score_work_map(seq, nb, S, 1, nvfp4=True)
             out_b = torch.full_like(ref, float("nan"))
-            os.environ["AITER_MINIMAX_M3_INDEX_SPLIT4"] = "0"
-            try:
-                _score(pages, table, seq, iq_head, S, nb, out_b, wm)
-                torch.cuda.synchronize()
-                base = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(base):
-                    _score(pages, table, seq, iq_head, S, nb, out_b, wm)
-            finally:
-                os.environ["AITER_MINIMAX_M3_INDEX_SPLIT4"] = "1"
+            _score(pages, table, seq, iq_head, S, nb, out_b, wm, split4=False)
+            torch.cuda.synchronize()
+            base = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(base):
+                _score(pages, table, seq, iq_head, S, nb, out_b, wm, split4=False)
             dist.barrier(group=tp.cpu_group)
             _, base_us = run_perftest(base.replay)
             us = (base_us, us)
             del base
-        report.append((batch, S, ctx, takes, eager_bad, graph_bad, route_bad, us))
+        report.append(
+            (
+                batch,
+                S,
+                f"{ctx}/{nb}{'/edge' if edge else ''}",
+                takes,
+                eager_bad,
+                graph_bad,
+                route_bad,
+                us,
+            )
+        )
         del gph
     extra = {}
     # two streams, back to back, no host sync: the second call waits for the first
-    a = _case(32, 8, 50000, 11, device)
-    b = _case(32, 8, 50000, 12, device)
+    a = _case(32, 8, 50000, 11, device, mb=600)
+    b = _case(32, 8, 50000, 12, device, mb=600)
     ins = [
         (x[0], x[1], x[2], x[3][:, rank : rank + 1].contiguous(), x[4]) for x in (a, b)
     ]
@@ -275,13 +302,16 @@ def main():
     # (requests, rows a request, context): below the bound and S 4 (one-GPU scorer),
     # the small (<= 32) and wide kernels, the unit / run splits, the max
     cases = [
-        (16, 8, 142000),
-        (17, 4, 60000),
-        (32, 8, 3000),
-        (32, 8, 142000),
-        (33, 8, 100000),
-        (64, 8, 142000),
-        (256, 8, 9000),
+        # (requests, rows a request, context, score bound or None, edge scales)
+        (16, 8, 142000, None, False),  # below the request bound
+        (17, 4, 60000, None, False),  # S 4
+        (32, 8, 3000, None, False),  # below the score bound
+        (32, 8, 3000, 600, False),  # short contexts under a long bound: unit split
+        (32, 8, 142000, None, False),
+        (33, 8, 100000, None, False),  # the wide kernel
+        (40, 8, 70000, None, True),  # zero / subnormal / saturating scales
+        (64, 8, 142000, None, False),
+        (256, 8, 9000, 600, False),  # the most requests
     ]
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with Pool(WORLD) as pool:

@@ -2493,6 +2493,7 @@ def score_flydsl_nvfp4(
     k_round="e4m3",
     cp_world: int = 1,
     cp_rank: int = 0,
+    split4: bool = False,
 ):
     """`score_flydsl` for an NVFP4 index cache (decode).
 
@@ -2508,16 +2509,20 @@ def score_flydsl_nvfp4(
     shard the blocks round robin as in `score_flydsl` (a map for the shard is built with
     the same `cp_world`/`cp_rank`; the tuned depth table is for the unsharded launch).
 
-    On gfx950 with a four-rank aiter TP group, one index head a rank and an e4m3 query
-    (`k_round="e4m3"`, no shard), the call is scored on the four GPUs instead
-    (`aiter.ops.flydsl.minimax_m3_index_split4`, same scores in `out`): every rank of
-    the group must then make the same calls in the same order, and the index cache
-    must hold the same pages on every rank. `AITER_MINIMAX_M3_INDEX_SPLIT4=0` keeps
-    this GPU's scorer.
+    `split4=True` (opt-in; a TP4 long-context decode caller such as MiniMax-M3's)
+    lets the call score on the four GPUs of aiter's TP group instead
+    (`aiter.ops.flydsl.minimax_m3_index_split4`, the same scores in `out`) when it
+    fits that route: gfx950, a four-rank TP group, one index head a rank, an e4m3
+    query, `k_round="e4m3"`, no shard, S = 8, 32..256 requests and a 64K..2M-token
+    bound. The call is then a collective: every rank of the group must make the
+    same calls in the same order, and the index cache must hold the same pages on
+    every rank. The split has a fixed cost, so it is for long contexts, which the
+    host cannot see (a captured graph replays any lengths): the caller opts in.
+    `AITER_MINIMAX_M3_INDEX_SPLIT4=0` turns it off for every caller.
     """
     if k_round not in NVFP4_ROUNDINGS:
         raise ValueError(f"k_round must be one of {NVFP4_ROUNDINGS}, got {k_round!r}")
-    if k_round == "e4m3" and cp_world == 1:
+    if split4 and k_round == "e4m3" and cp_world == 1:
         # TP4 gfx950: the same scores from the four GPUs of aiter's TP group, a
         # collective (`minimax_m3_index_split4`); None keeps this GPU's scorer.
         # The checks run first, whichever backend then launches.

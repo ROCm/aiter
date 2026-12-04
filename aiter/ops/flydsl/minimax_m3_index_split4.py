@@ -11,20 +11,21 @@
 """Host side of the four-GPU MiniMax-M3 NVFP4 decode index scorer
 (``kernels.minimax_m3_index_score_split4``).
 
-``score_flydsl_nvfp4`` (``minimax_m3_index_score_nvfp4_flydsl``) calls
-``maybe_score_split4`` first and takes its result when it is not None, so a TP4
-caller gets the split with no change: same arguments, the same scores in its
-``out`` (bit for bit on every live block), only faster from SPLIT4_MIN_REQS
-requests.
+``score_flydsl_nvfp4(..., split4=True)`` (``minimax_m3_index_score_nvfp4_flydsl``;
+opt-in, default off) calls ``maybe_score_split4`` first and takes its result
+when it is not None: the same scores in its ``out`` (bit for bit on every live
+block). The split has a fixed cost (the exchange and the restore), so it pays
+on long contexts only, and the host cannot see the contexts (a captured graph
+replays any lengths): a caller whose decode contexts are long (MiniMax-M3 at
+TP4) opts in.
 
-The route depends only on values every rank of the TP group shares: the
-switch, the architecture, the group (aiter's ``parallel_state`` TP group, which
-must have four ranks), the call's shapes (one index head a rank, an e4m3 query,
-``S`` rows a request, the request count), whether the buffers exist, and
-whether the stream is capturing. The scorer is a collective: every rank of the
-group must make the same calls in the same order, with the same request count
-and ``S``; a rank that takes the other route, or skips a call, deadlocks the
-others. The caller's NVFP4 index-K cache must hold the same pages on every rank
+The route depends only on values every rank of the TP group shares: the opt-in,
+the switch, the architecture, the group (aiter's ``parallel_state`` TP group,
+which must have four ranks), the call's shapes (one index head a rank, an e4m3
+query, ``S`` rows a request, the request count, the score bound ``max_block``),
+whether the buffers exist, and whether the stream is capturing. The scorer is a
+collective: every rank of the group must make the same calls in the same order,
+with the same request count and ``S``. The caller's NVFP4 index-K cache must hold the same pages on every rank
 (MiniMax-M3: one index-K head shared by every index head).
 
 The buffers (uncached device memory mapped by the peers) are made on the first
@@ -73,6 +74,16 @@ BLK = K.BLK
 # device), so it starts at 32 requests of 8 rows. S = 4 was not measured cold.
 SUPPORTED_S = (8,)
 SPLIT4_MIN_REQS = 32
+# The score bound the caller passes (``max_block``, its model length in blocks) is
+# rank-invariant, the contexts are not visible on the host: the route needs a
+# bound of at least 64K tokens (where long contexts are possible at all; the
+# routed losses above are 3K / 9K contexts under a 3K / 9K bound) and at most 2M
+# tokens (the 128 MB score buffer at S = 8; every buffer offset stays below 2^31
+# bytes, the masked-store offset of the buffer descriptors). A short context
+# under a long bound still takes the route: the contract is a long-context
+# decode, as MiniMax-M3's.
+SPLIT4_MIN_BLOCKS = 512
+SPLIT4_MAX_BLOCKS = 16384
 MAX_REQS = K.MAX_REQS  # one request per thread in the kernel's prefix sum
 _RESTORE_TILE = 512
 _HIP_DEVICE_MALLOC_UNCACHED = 0x3
@@ -84,30 +95,19 @@ def enabled() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Uncached IPC buffers (ctypes on torch's own HIP runtime: an image can carry
-# several libamdhip64.so). Never freed: they live as long as the process.
+# Uncached IPC buffers, through aiter's HIP runtime handle (the copy torch
+# loaded; versioned sonames of split ROCm layouts too). Never freed: they live
+# as long as the process. The handle is shared, so its functions' argtypes are
+# left alone and every argument is passed as an explicit ctypes value.
 # ---------------------------------------------------------------------------
 class _IpcHandle(ctypes.Structure):
     _fields_ = [("reserved", ctypes.c_byte * 64)]
 
 
-@functools.cache
 def _hip() -> ctypes.CDLL:
-    path = os.path.join(os.path.dirname(torch.__file__), "lib", "libamdhip64.so")
-    lib = ctypes.CDLL(path if os.path.exists(path) else "libamdhip64.so")
-    lib.hipExtMallocWithFlags.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.c_size_t,
-        ctypes.c_uint,
-    ]
-    lib.hipMemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
-    lib.hipIpcGetMemHandle.argtypes = [ctypes.POINTER(_IpcHandle), ctypes.c_void_p]
-    lib.hipIpcOpenMemHandle.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        _IpcHandle,
-        ctypes.c_uint,
-    ]
-    return lib
+    from aiter.jit.utils.hip_runtime import load_hip_runtime
+
+    return load_hip_runtime()
 
 
 def _check(rc: int, what: str) -> None:
@@ -120,11 +120,13 @@ def _alloc_uncached(nbytes: int) -> tuple[int, bytes]:
     ptr = ctypes.c_void_p()
     _check(
         hip.hipExtMallocWithFlags(
-            ctypes.byref(ptr), nbytes, _HIP_DEVICE_MALLOC_UNCACHED
+            ctypes.byref(ptr),
+            ctypes.c_size_t(nbytes),
+            ctypes.c_uint(_HIP_DEVICE_MALLOC_UNCACHED),
         ),
         "hipExtMallocWithFlags",
     )
-    _check(hip.hipMemset(ptr, 0, nbytes), "hipMemset")
+    _check(hip.hipMemset(ptr, ctypes.c_int(0), ctypes.c_size_t(nbytes)), "hipMemset")
     _check(hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
     handle = _IpcHandle()
     _check(hip.hipIpcGetMemHandle(ctypes.byref(handle), ptr), "hipIpcGetMemHandle")
@@ -137,7 +139,7 @@ def _open_handle(raw: bytes) -> int:
     ptr = ctypes.c_void_p()
     _check(
         _hip().hipIpcOpenMemHandle(
-            ctypes.byref(ptr), h, _HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS
+            ctypes.byref(ptr), h, ctypes.c_uint(_HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)
         ),
         "hipIpcOpenMemHandle",
     )
@@ -228,6 +230,8 @@ class Split4Buffers:
         self.max_rows = MAX_REQS * query_len
         sizes = (self.max_rows * width * 4, K.WORLD * self.max_rows * K.D, K.FLAG_BYTES)
         self.nbytes = sum(sizes)
+        # buffer offsets are 32-bit and a masked store's is 0x7FFFFFFF
+        assert sizes[0] < 2**31 - 64, sizes[0]
         failure = None
         mine = []
         # every rank-local step that can fail (device memory included) comes
@@ -346,7 +350,7 @@ def _restore_kernel():
     return _split4_restore
 
 
-def split4_takes(batch: int, S: int, H: int, q_fp8: bool) -> bool:
+def split4_takes(batch: int, S: int, H: int, q_fp8: bool, max_block: int) -> bool:
     """Whether a call of these (rank-invariant) shapes may take the four-GPU route."""
     return (
         enabled()
@@ -354,6 +358,7 @@ def split4_takes(batch: int, S: int, H: int, q_fp8: bool) -> bool:
         and q_fp8
         and S in SUPPORTED_S
         and SPLIT4_MIN_REQS <= batch <= MAX_REQS
+        and SPLIT4_MIN_BLOCKS <= max_block <= SPLIT4_MAX_BLOCKS
         and _arch_ok()
     )
 
@@ -390,7 +395,7 @@ def maybe_score_split4(
     from aiter import dtypes
 
     batch = seq_lens.shape[0]
-    if not split4_takes(batch, S, H, idx_q.dtype == dtypes.fp8):
+    if not split4_takes(batch, S, H, idx_q.dtype == dtypes.fp8, max_block):
         return None
     tp = _tp_group()
     if tp is None:
@@ -404,6 +409,7 @@ def maybe_score_split4(
             return None  # the same on every rank: they capture the same graphs
         try:
             buf = Split4Buffers(tp, device, S, width)
+            _warm_up(buf)
             logger.info(
                 "minimax_m3 index split4: four-GPU decode scorer, %d rows a request, "
                 "%d blocks, from %d requests; %.1f MiB of IPC buffers on this GPU",
@@ -437,22 +443,33 @@ def maybe_score_split4(
         )
 
     from aiter.ops.flydsl.kernels.minimax_m3_index_score import alloc_score
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
-    rows = batch * S
     if out is None:
         out = alloc_score(batch, S, H, max_block, device)
+    rows = batch * S
+    iq = (
+        idx_q.view(rows, K.D)
+        if idx_q.stride(0) == K.D and idx_q.stride(2) == 1
+        else idx_q.reshape(rows, K.D).contiguous()
+    )
+    _launch(buf, iq, k_data, page_stride, block_table, seq_lens, sm_scale, out[0])
+    return out
+
+
+def _launch(buf, iq, pages, page_stride, block_table, seq_lens, sm_scale, dst):
+    """The push kernel, then the restore into ``dst`` [rows, max_block] (any
+    strides), on the current stream of ``buf``'s device."""
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    device = buf.device
+    batch, S, width = seq_lens.shape[0], buf.query_len, buf.width
+    rows = batch * S
     with torch.cuda.device(device):
         _order_after_last(buf, device)
-        iq = (
-            idx_q.view(rows, K.D)
-            if idx_q.stride(0) == K.D and idx_q.stride(2) == 1
-            else idx_q.reshape(rows, K.D).contiguous()
-        )
         exe = _push_kernel(device.index, S, batch <= K.GRID_SMALL_REQS)
         args = (
             iq.data_ptr(),
-            k_data.data_ptr(),
+            pages.data_ptr(),
             buf.lut.data_ptr(),
             *buf.score_ptrs,
             block_table.data_ptr(),
@@ -473,7 +490,6 @@ def maybe_score_split4(
         )
         _run_compiled(exe, *args)
         score = buf.score_rcv[: rows * width].view(rows, width)
-        dst = out[0]
         _restore_kernel()[(rows,)](
             score,
             dst,
@@ -485,4 +501,19 @@ def maybe_score_split4(
             QUERY_LEN=S,
             TILE=_RESTORE_TILE,
         )
-    return out
+
+
+def _warm_up(buf) -> None:
+    """Compile and run both push variants (<= GRID_SMALL_REQS requests and more)
+    and the restore once, eagerly, at buffer setup (every rank, the same calls):
+    a later capture of either variant then finds a compiled launcher."""
+    device, S = buf.device, buf.query_len
+    pages = torch.zeros((1, K.PAGE_BYTES), dtype=torch.uint8, device=device)
+    for batch in (1, K.GRID_SMALL_REQS + 1):
+        rows = batch * S
+        iq = torch.zeros((rows, K.D), dtype=torch.float8_e4m3fn, device=device)
+        table = torch.zeros((batch, 1), dtype=torch.int32, device=device)
+        seq = torch.full((batch,), S, dtype=torch.int32, device=device)
+        dst = torch.empty((rows, 1), dtype=torch.float32, device=device)
+        _launch(buf, iq, pages, K.PAGE_BYTES, table, seq, 1.0, dst)
+    torch.cuda.synchronize(device)
