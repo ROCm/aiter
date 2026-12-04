@@ -593,12 +593,16 @@ def case_a16(shape, wt, ctx, S, mode):
     layer = new_layer(shape, wt, ctx, mode, cap, act_dtype="auto")
     tuned = layer._a16_tuned_max(None)
     if (layer.engine16 is None) != (-(-tuned // tp) <= 1):
-        raise CaseFailure(f"auto default: a16 threshold {tuned}, engine16 {layer.engine16}")
+        raise CaseFailure(
+            f"auto default: a16 threshold {tuned}, engine16 {layer.engine16}"
+        )
     if shape.name == "m3" and tp == 4 and tuned != 0:
         raise CaseFailure(f"auto default: M3.1 TP4 a16 threshold {tuned}, expected 0")
     for t in (8 * tp, 64 // tp * tp):
         c = make_case(shape, wt, ctx, mode, t, "random", SEED + t, a16=tuned > t)
-        worst = max(worst, check(call(layer, c).clone(), c, RTOL, f"auto default M={t}"))
+        worst = max(
+            worst, check(call(layer, c).clone(), c, RTOL, f"auto default M={t}")
+        )
     layer.close()
     return worst
 
