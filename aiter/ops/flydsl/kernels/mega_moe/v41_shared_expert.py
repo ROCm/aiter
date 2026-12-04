@@ -53,10 +53,8 @@ from .gemm_ring import (
 )
 from .mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
-    V41_FLASH_EP2_LAYOUT,
-    V41_FLASH_EP4_LAYOUT,
-    V41_FLASH_EP8_LAYOUT,
     nearest_token_bucket,
+    v41_flash_base_layout,
 )
 
 __all__ = [
@@ -120,11 +118,11 @@ def v41_shared_plan_enabled() -> bool:
 
 
 def v41_shared_in_layout(world_size, experts_per_rank, model_dim, inter_dim) -> bool:
-    """The V4.1-Flash main-model layouts (EP2 / EP4 / EP8, 384 experts): the only ones that compute
+    """The V4.1-Flash main-model layouts (EP2 / EP4 / EP8, 384 + R experts): the only ones that compute
     ``shared_in`` in the MegaMoE kernels. DSpark draft layouts and every other model run it dense.
     """
     layout = (int(world_size), int(experts_per_rank), int(model_dim), int(inter_dim))
-    return layout in (V41_FLASH_EP2_LAYOUT, V41_FLASH_EP4_LAYOUT, V41_FLASH_EP8_LAYOUT)
+    return v41_flash_base_layout(*layout) is not None
 
 
 def v41_shared_units(model_dim, inter_dim, g1_cols=_G1_COLS, g2_cols=_G2_COLS):

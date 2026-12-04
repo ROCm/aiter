@@ -76,19 +76,23 @@ V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
 V41_FLASH_DRAFT_LAYOUTS = frozenset(
     (world, V41_FLASH_DRAFT_EXPERTS // world, 5120, 2304) for world in (1, 2, 4, 8)
 )
+# EPLB redundant experts R the fused routes serve per V4.1-Flash layout: 384 + R experts, replicas taken as more
+# local experts with the R=0 tune (v41_flash_base_layout). The other R take the staged route.
+V41_FLASH_FUSED_REDUNDANT = {
+    V41_FLASH_EP8_LAYOUT: (0, 8, 16, 32),
+    V41_FLASH_EP4_LAYOUT: (0, 8, 16, 32, 64),
+    V41_FLASH_EP2_LAYOUT: (0, 8, 16, 32),
+}
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash and EP8 Kimi-K2.6.
+# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with V41_FLASH_FUSED_REDUNDANT) and EP8 Kimi-K2.6.
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
         K26_FUSED_LAYOUT,
         *(
-            (world, model_dim, inter_dim, world * epr, 6)
-            for world, epr, model_dim, inter_dim in (
-                V41_FLASH_EP4_LAYOUT,
-                V41_FLASH_EP2_LAYOUT,
-                V41_FLASH_EP8_LAYOUT,
-            )
+            (layout[0], *layout[2:], 384 + redundant, 6)
+            for layout, redundants in V41_FLASH_FUSED_REDUNDANT.items()
+            for redundant in redundants
         ),
         (
             V41_FLASH_EP8_DRAFT_LAYOUT[0],
@@ -661,6 +665,16 @@ class MegaMoEBundlePlan:
         raise ValueError(
             f"token bucket {bucket} is not present in the mtpr={self.mtpr} bundle"
         )
+
+
+def v41_flash_base_layout(
+    world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
+) -> tuple[int, int, int, int] | None:
+    """The R=0 V4.1-Flash layout of a layout with 384 + R experts (0 <= R <= 64), else None."""
+    for base in V41_FLASH_FUSED_REDUNDANT:
+        if (world_size, model_dim, inter_dim) == (base[0], *base[2:]):
+            return base if 0 <= world_size * experts_per_rank - 384 <= 64 else None
+    return None
 
 
 def fused_layout_supported(
@@ -1759,7 +1773,8 @@ def _large_m_config(expert_waves: int = 1) -> MegaMoEConfig:
         tile_n=512,
         num_waves=8,
         grid_mult=1,
-        num_dispatch_cu=96 * expert_waves,
+        # 3+ expert waves (EP2 with redundant experts) must leave consumers on a 256-CU grid.
+        num_dispatch_cu=min(96 * expert_waves, 192),
         mfma_amajor=True,
         async_a_copy=True,
         use_tile_resource=True,
@@ -2626,7 +2641,9 @@ def _fused_config(
     inter_dim: int,
     quant: str,
 ) -> MegaMoEConfig:
-    layout = (world_size, experts_per_rank, model_dim, inter_dim)
+    layout = v41_flash_base_layout(
+        world_size, experts_per_rank, model_dim, inter_dim
+    ) or (world_size, experts_per_rank, model_dim, inter_dim)
     expert_waves = (experts_per_rank + 63) // 64
     if mtpr in LARGE_M_MTPRS:
         config = _large_m_config(expert_waves)
