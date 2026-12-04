@@ -1222,6 +1222,145 @@ def test_an_entries_only_replay_builds_every_entry_below_a_row(monkeypatch, swit
     assert len(probes) == len(wanted)
 
 
+def _other_backend_module(limit, switches=(), fails_at=()):
+    """A replay module whose runtime serves the sizes from ``limit`` up with
+    another backend (no AOT entry), requests the entry ``k<n>`` below it (n
+    the number of ``switches`` at or below the size) and raises at the sizes
+    in ``fails_at``."""
+    from aiter.ops.flydsl import aot_cache
+
+    def replay_at(job):
+        if job["m"] in fails_at:
+            raise ValueError(f"no kernel for M={job['m']}")
+        if aot_cache._requested is not None and job["m"] < limit:
+            entry = sum(job["m"] >= s for s in switches)
+            aot_cache._requested.add(("cache", f"k{entry}"))
+
+    return SimpleNamespace(
+        replay=replay_at,
+        AOT_ARCH_DEFAULT="gfx950",
+        describe=lambda job: f"M={job['m']}",
+    )
+
+
+@pytest.mark.parametrize("probe_only", [False, True])
+def test_an_entries_only_replay_visits_the_sizes_below_a_row_that_requests_nothing(
+    monkeypatch, probe_only
+):
+    """A row of another backend, or one the runtime refuses at its own size:
+    a build's replay still replays the smallest size it serves, and the
+    runtime may fall back to a FlyDSL kernel anywhere below it."""
+    module = _other_backend_module(limit=64, switches=(20,))
+    built = []
+
+    def replay_job(module, job, probe=False):
+        built.append((job["m"], probe))
+        return {"compile_time": 0.0}, frozenset()
+
+    monkeypatch.setattr(replay, "replay_job", replay_job)
+    monkeypatch.setattr(replay.importlib, "import_module", lambda name: module)
+    job = {"kernel_name": "launch", "gfx": "gfx950", "cu_num": 256, "m": 64, "m_low": 1}
+    job["probe_only"] = probe_only
+    outcome = replay._replay_batch("a_module", [job], "launch", entries_only=True)
+    # A row of another backend (probe_only) is not replayed at its own size.
+    assert [m for m, probe in built if not probe] == ([] if probe_only else [64])
+    # Both entries below it are built: at the smallest size, and at the switch.
+    assert sorted(m for m, probe in built if probe) == [1, 20]
+    assert len(outcome["probes"]) == 2 and len(outcome["results"]) == 1
+
+
+def test_a_size_that_fails_below_a_row_is_reported_not_failed(monkeypatch):
+    module = _other_backend_module(limit=100, fails_at=(1,))
+    module.REFUSALS = ()
+    monkeypatch.setattr(
+        replay, "replay_job", lambda *a, **k: ({"compile_time": 0.0}, frozenset())
+    )
+    monkeypatch.setattr(replay.importlib, "import_module", lambda name: module)
+    job = {"kernel_name": "launch", "gfx": "gfx950", "cu_num": 256, "m": 64, "m_low": 1}
+    [probe] = replay._replay_batch("a_module", [job], "launch", entries_only=True)[
+        "probes"
+    ]
+    assert probe["compile_time"] == 0.0 and probe["shape"] == "M=1"
+    assert probe["unidentified"] == "ValueError: no kernel for M=N"
+    # A limit the module names is the runtime refusing the size.
+    module.REFUSALS = (r"^ValueError: no kernel for M=",)
+    [probe] = replay._replay_batch("a_module", [job], "launch", entries_only=True)[
+        "probes"
+    ]
+    assert "refused" in probe and "unidentified" not in probe
+    # And so is a NotImplementedError, as at a row's own size.
+    assert "refused" in replay._unidentified(
+        module, job, 1, ("NotImplementedError", "x")
+    )
+
+
+def test_a_size_another_backend_serves_requests_no_entry(monkeypatch):
+    def replay_at(job):
+        raise RuntimeError("no stream")
+
+    module = SimpleNamespace(replay=replay_at, AOT_ARCH_DEFAULT="gfx950")
+    job = {"kernel_name": "launch", "gfx": "gfx950", "cu_num": 256}
+    with replay._entry_identifier(module, job) as identify:
+        assert identify(8) == ("RuntimeError", "no stream")
+        monkeypatch.setattr(replay, "_in_other_backend", lambda error: True)
+        assert identify(8) == frozenset()
+
+
+def test_gemm_probe_jobs_are_the_rows_of_other_backends(tmp_path):
+    from aiter.aot.flydsl import gemm
+
+    table = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    head = "gfx,cu_num,M,N,K,w_scale_block,libtype,kernelId,splitK,us,kernelName"
+    rows = [
+        "gfx950,256,16,1024,4096,128x128,flydsl,mxfp8,1,1.0,flydsl_a",
+        "gfx950,256,64,1024,4096,128x128,opus,3,1,1.0,opus_b",
+        "gfx950,256,128,1024,4096,128x128,flydsl,mxfp8,1,1.0,flydsl_c",
+    ]
+    table.write_text("\n".join([head, *rows]) + "\n")
+    assert [(j["m"], j["m_low"]) for j in gemm.parse_csv(str(table))] == [
+        (16, 1),
+        (128, 65),
+    ]
+    [probe] = gemm.probe_jobs(str(table))
+    # The opus row's own range, with what its caller passes a FlyDSL row.
+    assert (probe["m"], probe["m_low"], probe["kernel_name"]) == (64, 17, "opus_b")
+    assert probe["probe_only"] and probe["x_block"] == 128
+    assert not any(j.get("probe_only") for j in gemm.parse_csv(str(table)))
+
+
+def test_probe_jobs_run_in_full_runs_and_only_when_filling_the_cache(monkeypatch):
+    jobs = [{"kernel_name": f"other{m}", "m": m, "probe_only": True} for m in range(20)]
+    jobs.append({"kernel_name": "flydsl", "m": 1})
+    monkeypatch.setattr(replay, "get_max_workers", lambda count: 64)
+    batches = replay._batches(jobs, True)
+    # Each is of a kind of its own, but builds at most a fallback: no fork each.
+    assert [len(b) for b in batches[:1]] == [1] and batches[0][0][
+        "kernel_name"
+    ] == "flydsl"
+    assert sorted(len(b) for b in batches[1:]) == [4, 16]
+
+    seen = {}
+
+    def replay_arch(module_name, jobs, arch, label, entries_only=False):
+        seen[entries_only] = [job["kernel_name"] for job in jobs]
+        return 0
+
+    row = {"kernel_name": "a", "gfx": "gfx950", "cu_num": 256, "m": 1}
+    module = SimpleNamespace(
+        DEFAULT_CSVS=[__file__],
+        LABEL="t",
+        parse_csv=lambda path: [dict(row)],
+        probe_jobs=lambda path: [{**row, "kernel_name": "b", "probe_only": True}],
+    )
+    monkeypatch.setattr(replay.importlib, "import_module", lambda name: module)
+    monkeypatch.setattr(replay, "replay_arch", replay_arch)
+    for argv in (["--arch", "gfx950"], ["--arch", "gfx950", "--entries-only"]):
+        monkeypatch.setattr(sys, "argv", ["replay", *argv])
+        with pytest.raises(SystemExit):
+            replay.main("a_module", "a replay")
+    assert seen == {False: ["a"], True: ["a", "b"]}
+
+
 def test_a_build_s_replay_bisects_by_replaying(monkeypatch):
     sizes = []
 
@@ -1339,6 +1478,34 @@ def test_warm_up_replays_a_table_once_and_stamps_it(warm_up_env, tmp_path):
     warm_up_env.new_process()
     aot_warm_up.warm_up(_GEMM, table)
     assert len(warm_up_env.commands) == 3
+
+
+@pytest.mark.parametrize(
+    "cpus, env, workers",
+    [
+        (224, {}, 32),  # a quarter of the CPUs, and no more than 32
+        (16, {}, 4),
+        (2, {}, 1),
+        (224, {"AITER_FLYDSL_AOT_WARM_UP_JOBS": "100"}, 100),  # asked for
+        (224, {"AITER_MAX_JOBS": "8"}, 8),  # the host's bound
+        (224, {"AITER_FLYDSL_AOT_WARM_UP_JOBS": "100", "AITER_MAX_JOBS": "8"}, 8),
+        (224, {"AITER_MAX_JOBS": "200"}, 32),  # a bound, not a request
+        (224, {"AITER_FLYDSL_AOT_WARM_UP_JOBS": "many"}, 32),
+    ],
+)
+def test_a_warm_up_takes_few_workers(warm_up_env, monkeypatch, cpus, env, workers):
+    """Not a build's budget: it runs beside the process that waits for it."""
+    from aiter.ops.flydsl import aot_warm_up
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: range(cpus))
+    for name in ("AITER_FLYDSL_AOT_WARM_UP_JOBS", "AITER_MAX_JOBS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert aot_warm_up._workers() == workers
+    aot_warm_up.warm_up(_GEMM, warm_up_env.table)
+    [(_, child_env)] = warm_up_env.commands
+    assert child_env["AITER_MAX_JOBS"] == str(workers)
 
 
 @pytest.mark.parametrize(

@@ -192,7 +192,7 @@ every row of that table for this GPU's arch and CU count, instead of each
 shape and M's first request building its own
 (`aiter/ops/flydsl/aot_warm_up.py`, called from the tuned lookups through
 `gemm_op_common.warm_up_tuned_table`). It runs the table's replay in a
-process of its own, in the worker pool a build's replay uses,
+process of its own,
 
 ```
 python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only --only cu_num=<cu>
@@ -200,21 +200,30 @@ python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only --only
 
 and waits for it, so the serving process never enters `COMPILE_ONLY`. The
 table is the one the runtime reads: the merged table of every model by
-default, or a model's own when `AITER_CONFIG_*` names it. `--entries-only`
-builds what a build's replay of the table builds, each row at its tuned M and
-every kernel the runtime switches to at an M below it, but tells those M apart
-by the AOT entries they request (`aot_cache.requested_entries`: the host code
-runs, nothing is traced) and does not trace a kernel that is built again. A
-stamp under `<fingerprint>/warm_up/` (keyed by the table's contents, the
-aiter sources a replay runs and the variables the AOT caches declare) lets
-later processes skip a table. Processes take one file lock per cache
-directory, so ranks that start together run one replay at a time, each with
-the worker budget of a build (`AITER_MAX_JOBS` bounds it), and a rank that
-waited finds the stamp. A replay that fails or times out
+default, or a model's own when `AITER_CONFIG_*` names it.
+
+`--entries-only` builds what a build's replay of the table builds, each row at
+its tuned M and every kernel the runtime switches to at an M below it, but
+tells those M apart by the AOT entries they request
+(`aot_cache.requested_entries`: the host code runs, nothing is traced) and
+does not trace a kernel that is built again. It also visits the M that rows
+of other backends serve (`gemm.probe_jobs`), which a build's replay has no job
+for: a lookup pads M up to such a row, its kernel does not take that M (an
+OPUS kernel's M alignment), and the runtime falls back to a FlyDSL kernel that
+no FlyDSL row names.
+
+The replay runs beside a process that serves, so it takes a quarter of the
+CPUs, at most 32 workers, not a build's budget
+(`AITER_FLYDSL_AOT_WARM_UP_JOBS` names another count; `AITER_MAX_JOBS` still
+bounds it). A stamp under `<fingerprint>/warm_up/` (keyed by the table's
+contents, the aiter sources a replay runs and the variables the AOT caches
+declare) lets later processes skip a table. Processes take one file lock per
+cache directory, so ranks that start together run one replay at a time, and a
+rank that waited finds the stamp. A replay that fails or times out
 (`AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`, 1800 s) logs a warning and leaves a
 `.failed` file beside the stamp, so that no rank or later run repeats it
-until that file is removed or the stamp's inputs change. The batched
-GEMM table and the MoE tables have no such hook yet.
+until that file is removed or the stamp's inputs change. The batched GEMM
+table and the MoE tables have no such hook yet.
 
 ### 4.1 Keys
 

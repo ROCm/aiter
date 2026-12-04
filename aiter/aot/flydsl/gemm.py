@@ -417,6 +417,21 @@ def parse_csv(csv_path: str) -> list[dict]:
     ``m`` its tuned M, ``m_low`` the smallest M it serves (the previous
     tuned M of its shape, plus one) and ``tuned``, every tuned M of its shape
     with its kernel's (tile_m, cluster_m)."""
+    return _row_jobs(csv_path, probe=False)
+
+
+def probe_jobs(csv_path: str) -> list[dict]:
+    """A job per row of another backend (and variant of its caller), marked
+    ``probe_only``: the row itself launches no FlyDSL kernel, but the M it
+    serves may. A lookup pads M up to such a row, the row's kernel does not
+    take that M (an OPUS kernel's M alignment), and the runtime falls back to
+    a FlyDSL kernel no FlyDSL row names. A replay that only fills the AOT
+    cache asks which entries those M request (``replay._entries_below``); a
+    build's replay has no job for them."""
+    return _row_jobs(csv_path, probe=True)
+
+
+def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
     table = table_of(csv_path)
     if table is None:
         raise ValueError(
@@ -462,7 +477,15 @@ def parse_csv(csv_path: str) -> list[dict]:
             job.setdefault(name, _column(row, name))
         if "b" in table.keys:
             job["b"] = _int(job["b"])
-        jobs += [{**job, **variant} for variant in _variants(table, job, flydsl)]
+        own = _variants(table, job, flydsl)
+        if not probe:
+            jobs += [{**job, **variant} for variant in own]
+            continue
+        jobs += [
+            {**job, **variant, "probe_only": True}
+            for variant in _variants(table, job, True)
+            if variant not in own
+        ]
     return jobs
 
 

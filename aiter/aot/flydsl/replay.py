@@ -414,9 +414,10 @@ def _scan(module: Any, job: dict, low: int, built: frozenset) -> list[dict]:
 @contextmanager
 def _entry_identifier(module: Any, job: dict) -> Iterator:
     """``identify(size)``: the AOT entries the runtime requests for ``job`` at
-    ``size`` (``aot_cache.requested_entries``), or for a size the call fails
-    at its error with the numbers masked. Nothing is traced or compiled, so
-    a size costs the host code alone."""
+    ``size`` (``aot_cache.requested_entries``; none where another backend
+    serves it), or for a size the call fails at its error with the numbers
+    masked. A launch through an AOT cache is not traced or compiled, so a
+    size costs the host code alone."""
     import logging
 
     from aiter.aot.flydsl.dry_run import dry_run
@@ -427,7 +428,12 @@ def _entry_identifier(module: Any, job: dict) -> Iterator:
             try:
                 module.replay({**job, "m": size})
             except Exception as error:  # noqa: BLE001
-                return type(error).__name__, re.sub(r"\d+", "N", str(error))
+                # As in replay_job: a call the runtime handed to another
+                # backend, whose launch the dry run cannot carry out, has no
+                # FlyDSL kernel.
+                handed_on = _in_other_backend(error) and not _in_flydsl(error)
+                if not (handed_on and not entries):
+                    return type(error).__name__, re.sub(r"\d+", "N", str(error))
         return frozenset(entries)
 
     logger = logging.getLogger("aiter")
@@ -461,31 +467,62 @@ def _entries_below(module: Any, job: dict, low: int) -> list[dict]:
     archs the module scans, else the bisection's), identified by the entries
     they request, and one size replayed per set of entries the job's own
     size did not build. That is every kernel a build's replay finds, at the
-    cost of the host code per size instead of a trace."""
+    cost of the host code per size instead of a trace.
+
+    A job whose own size requests no entry (a row of another backend, or one
+    the runtime refuses there) is still visited below it, as a build's replay
+    does: the bisection then ends at the size under the job's own. A size the
+    call fails at builds nothing and is reported, not failed: the launch
+    that meets it fails the same way."""
     arch = job_arch(job, _default_arch(module))
     with _entry_identifier(module, job) as identify:
-        built = identify(job["m"])
-        if not isinstance(built, frozenset) or not built:
-            return []
+        own = identify(job["m"])
         found: dict = {}
         if _scans(module, arch):
             for size in _scan_sizes(module, job, low):
                 found.setdefault(identify(size), size)
         else:
-            entries = {low: identify(low), job["m"]: built}
-            if isinstance(entries[low], frozenset) and entries[low]:
-                _bisect_entries(identify, entries, low, job["m"])
+            high = job["m"]
+            entries = {low: identify(low), high: own}
+            if not (isinstance(own, frozenset) and own) and high - 1 > low:
+                high -= 1
+                entries[high] = identify(high)
+            if all(
+                isinstance(entries[m], frozenset) and entries[m] for m in (low, high)
+            ):
+                _bisect_entries(identify, entries, low, high)
             for size in sorted(entries):
                 found.setdefault(entries[size], size)
-    built = set(built)
+    built = set(own) if isinstance(own, frozenset) else set()
     probes = []
     for outcome, size in found.items():
-        if not isinstance(outcome, frozenset) or outcome <= built:
+        if not isinstance(outcome, frozenset):
+            if size != job["m"]:  # the job's own failure is its row's to report
+                probes.append(_unidentified(module, job, size, outcome))
+            continue
+        if outcome <= built:
             continue
         result, _ = replay_job(module, {**job, "m": size}, probe=True)
         probes.append(result)
         built |= outcome
     return probes
+
+
+def _unidentified(module: Any, job: dict, size: int, error: tuple) -> dict:
+    """The result of a size below a row whose call failed while its entries
+    were identified: ``refused`` where the runtime refuses the call
+    (``NotImplementedError``, or a limit the module names in ``REFUSALS``),
+    else ``unidentified``."""
+    reason = ": ".join(error)
+    refused = error[0] == "NotImplementedError" or _refused(module, reason)
+    kind = "refused" if refused else "unidentified"
+    return {
+        "kernel_name": job["kernel_name"],
+        "shape": module.describe({**job, "m": size}),
+        "compile_time": 0.0,
+        "kernels": 0,
+        kind: reason,
+    }
 
 
 def _scans(module: Any, arch: str) -> bool:
@@ -504,10 +541,16 @@ def _replay_batch(
     module = importlib.import_module(module_name)
     results, probes = [], []
     for job in jobs:
+        low_m = job.get("m_low")
+        if job.get("probe_only"):
+            # A row of another backend: nothing to replay at its own size.
+            results.append({"compile_time": 0.0, "kernels": 0, "probe_only": True})
+            if low_m is not None and low_m < job["m"]:
+                probes += _entries_below(module, job, low_m)
+            continue
         result, high = replay_job(module, job)
         result["row"] = True
         results.append(result)
-        low_m = job.get("m_low")
         if low_m is None or low_m >= job["m"] or high is None:
             continue
         if entries_only:
@@ -567,6 +610,9 @@ def _batches(jobs: list[dict], entries_only: bool = False) -> list[list[dict]]:
     seen: set = set()
     first, others = [], []
     for job in ordered:
+        if job.get("probe_only"):  # builds at most what its range falls back to
+            others.append(job)
+            continue
         kind = (cu_num(job), _kind(job))
         (others if kind in seen else first).append(job)
         seen.add(kind)
@@ -617,12 +663,20 @@ def replay_arch(
         for r in results
         if r.get("kernels") == 0 and not r.get("unsupported") and not entries_only
     ]
+    # Rows of other backends, of which only the sizes they serve are visited.
+    other = sum(1 for r in results if r.get("probe_only"))
     print(
         f"[aiter] FlyDSL {label} replay {arch}: "
-        f"{len(results) - failed - sum(refused.values())} ok, {failed} failed, "
-        f"{sum(refused.values())} refused by the runtime",
+        f"{len(results) - failed - sum(refused.values()) - other} ok, "
+        f"{failed} failed, {sum(refused.values())} refused by the runtime",
         flush=True,
     )
+    if other:
+        print(
+            f"  [OTHER] the sizes that {other} rows of other backends serve "
+            "were visited for a fallback to a FlyDSL kernel",
+            flush=True,
+        )
     for reason, count in refused.most_common(_MAX_REASONS):
         print(f"  [SKIP] {count} x {reason}", flush=True)
     if len(refused) > _MAX_REASONS:
@@ -655,6 +709,12 @@ def replay_arch(
     )
     for reason, count in limits.most_common(_MAX_REASONS):
         print(f"  [REFUSED] {count} sizes inside rows' ranges: {reason}", flush=True)
+    unidentified = Counter(r["unidentified"] for r in probes if r.get("unidentified"))
+    for reason, count in unidentified.most_common(_MAX_REASONS):
+        # A replay that only fills the cache: the launch fails the same way.
+        print(
+            f"  [UNIDENTIFIED] {count} sizes inside rows' ranges: {reason}", flush=True
+        )
     return failed + probes_failed
 
 
@@ -821,7 +881,13 @@ def main(module_name: str, description: str) -> None:
             sys.exit(1)
     if args.check:
         os.environ["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
-    jobs = _only(_jobs(module, csv_paths, args), args.only)
+    jobs = _jobs(module, csv_paths, args)
+    probe_jobs = getattr(module, "probe_jobs", None)
+    if args.entries_only and probe_jobs is not None:
+        # The sizes that rows of other backends serve, which may fall back to
+        # a FlyDSL kernel: a build has no job for them.
+        jobs += collect_aot_jobs(csv_paths, probe_jobs)
+    jobs = _only(jobs, args.only)
 
     if args.arch:
         # args.arch is the exact requested target; keep rows whose tuned arch

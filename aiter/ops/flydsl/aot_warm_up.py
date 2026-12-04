@@ -29,14 +29,18 @@ row at its tuned M, and every kernel the runtime switches to at an M below
 it (a padded-M lookup that finds another row or none, a heuristic's size
 class). Those M are told apart by the AOT entries they request, which takes
 the host code but no trace, and a kernel that is built is not traced again.
+It also visits the M that rows of other backends serve, which a build's
+replay has no job for: the runtime falls back to a FlyDSL kernel where such
+a row's kernel does not take the M a lookup padded up to it.
 
 A stamp in the cache directory records a table that was warmed up, under the
 toolchain fingerprint and a hash of the table, of the aiter sources a replay
 runs and of the variables the AOT caches declare: another process, or a later
 run, skips it until one of them changes. Processes take one file lock per
-cache directory, so ranks that start together run one replay at a time, each
-with the worker budget of a build (``AITER_MAX_JOBS`` bounds it), and a rank
-that waited finds the stamp.
+cache directory, so ranks that start together run one replay at a time, and
+a rank that waited finds the stamp. The replay runs beside a process that
+serves, so it does not take a build's worker budget: a quarter of the CPUs,
+at most 32 workers (``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count).
 
 Nothing here raises: a replay that fails or times out
 (``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`` seconds, default 1800) logs a warning
@@ -63,9 +67,35 @@ logger = logging.getLogger("aiter")
 
 ENV = "AITER_FLYDSL_AOT_WARM_UP"
 _TIMEOUT_ENV = "AITER_FLYDSL_AOT_WARM_UP_TIMEOUT"
+_JOBS_ENV = "AITER_FLYDSL_AOT_WARM_UP_JOBS"
+# Worker processes of a warm-up's replay, unless ``_JOBS_ENV`` names another
+# count: a quarter of the CPUs, and no more than this.
+_MAX_WORKERS = 32
 
 _done: set = set()
 _lock = threading.Lock()
+
+
+def _workers() -> int:
+    """Worker processes of a warm-up's replay. A build's replay takes every
+    CPU it may; this one runs beside the process that waits for it, the other
+    ranks loading their weights and whatever else the host serves, so it
+    takes a quarter of the CPUs this process may use, at most
+    ``_MAX_WORKERS``. ``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count;
+    ``AITER_MAX_JOBS``, where it is lower, still bounds it."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:  # not on this platform
+        cpus = os.cpu_count() or 1
+    workers = min(_MAX_WORKERS, cpus // 4)
+    for name, bound in ((_JOBS_ENV, False), ("AITER_MAX_JOBS", True)):
+        try:
+            value = int(os.environ[name])
+        except (KeyError, ValueError):
+            continue
+        if value > 0:
+            workers = min(workers, value) if bound else value
+    return max(1, workers)
 
 
 def enabled() -> bool:
@@ -155,9 +185,9 @@ def _warm_up(module_name: str, csv_path: str, gfx, cu_num) -> bool:
     stamp = _stamp(module_name, csv_path, [arch, only])
     if _stamped(stamp):
         return True
-    # One lock for every table of this cache directory: the replay takes the
-    # worker budget of a build (``AITER_MAX_JOBS`` bounds it), so ranks that
-    # meet different tables first run their replays in turn, not side by side.
+    # One lock for every table of this cache directory, so that ranks that
+    # meet different tables first run their replays in turn, not side by
+    # side: each replay has its own workers (``_workers``).
     with _file_lock(stamp.parent / "warm_up.lock"):
         if not _stamped(stamp):  # else another process ran it meanwhile
             _replay(module_name, csv_path, arch, only, stamp)
@@ -193,7 +223,7 @@ def _replay(module_name: str, csv_path: str, arch: str, only: str, stamp: Path) 
     # GPUs hidden, and ends with this process.
     command = [sys.executable, "-m", module_name, "--arch", arch]
     command += ["--csv", csv_path, "--entries-only", "--only", only]
-    env = replay_env(arch)
+    env = replay_env(arch, _workers())
     env.update({"AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()), ENV: "0"})
     log = stamp.with_suffix(".log")
     started = time.time()
