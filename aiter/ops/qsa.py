@@ -12,6 +12,7 @@ from collections.abc import Sequence
 
 import torch
 
+from aiter import AITER_TRITON_ONLY
 from aiter.ops.topk import top_k_per_row_prefill
 from aiter.ops.triton.attention.qsa import (
     FP4_GROUP,
@@ -126,6 +127,29 @@ def qsa_paged_mqa_logits(
     )
 
 
+def _stable_top_k_per_row(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    indices: torch.Tensor,
+) -> None:
+    """`top_k_per_row_prefill(..., stable=True)` in torch, for AITER_TRITON_ONLY
+    installs, which build neither its HIP nor its FlyDSL kernel: per row the k
+    largest logits in [row_start, row_end), smallest index first on ties,
+    written in ascending index order and padded with -1."""
+    k = indices.shape[1]
+    cols = torch.arange(logits.shape[1], device=logits.device)
+    inside = (cols >= row_starts[:, None]) & (cols < row_ends[:, None])
+    masked = logits.masked_fill(~inside, float("-inf"))
+    order = torch.sort(masked, dim=1, descending=True, stable=True).indices[:, :k]
+    taken = torch.arange(k, device=logits.device) < (row_ends - row_starts).clamp(
+        min=0
+    )[:, None].clamp(max=k)
+    order = torch.where(taken, order, logits.shape[1])
+    order = order.sort(dim=1).values
+    indices.copy_(torch.where(order < logits.shape[1], order, -1))
+
+
 def qsa_select_paged_tokens(
     q: torch.Tensor,
     compressed_k_cache: torch.Tensor,
@@ -191,18 +215,21 @@ def qsa_select_paged_tokens(
         selected_groups = torch.empty(
             (row_end - row_start, block_topk), dtype=torch.int32, device=q.device
         )
-        top_k_per_row_prefill(
-            logits,
-            row_starts,
-            visible_groups,
-            selected_groups,
-            None,
-            logits.shape[0],
-            logits.stride(0),
-            logits.stride(1),
-            block_topk,
-            stable=True,
-        )
+        if AITER_TRITON_ONLY:
+            _stable_top_k_per_row(logits, row_starts, visible_groups, selected_groups)
+        else:
+            top_k_per_row_prefill(
+                logits,
+                row_starts,
+                visible_groups,
+                selected_groups,
+                None,
+                logits.shape[0],
+                logits.stride(0),
+                logits.stride(1),
+                block_topk,
+                stable=True,
+            )
         qsa_expand_block_indices(
             selected_groups,
             query_positions[row_slice],
