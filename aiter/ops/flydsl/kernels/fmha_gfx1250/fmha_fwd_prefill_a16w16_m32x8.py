@@ -254,7 +254,7 @@ BIG_NEG = -1.0e30
 NBAR_LO_WMMA, NBAR_HI_WMMA = 1, 2
 SOFTMAX_VALU_PER_ELEM = 5
 SOFTMAX_VALU_PER_ROW = 16
-RING_HEAD_BAR_MIN_RATIO = 2.0
+RING_HEAD_BAR_MIN_RATIO = 1.0
 
 
 def _ring_head_bar(qk_hdim, v_hdim, n_block, num_q_tiles):
@@ -321,7 +321,7 @@ PVQK_USE_SCHED_GROUPS = True
 # on the issue's critical path. Only the tensor_load itself must stay behind
 # s_barrier_wait -- the LDS slot is not free before it. Costs no extra paged state: the
 # index prefetch goes one tile deeper, not one generation wider.
-PVQK_TDM_CARRY = False
+PVQK_TDM_CARRY = True
 
 # NOTE: the remaining tiling constants (chunk sizes, K/V write-tile + V swizzle
 # granularity) live inside fmha_buffer_managers.py — they are intrinsic to the
@@ -1312,7 +1312,7 @@ def _hi_tdm_pipeline(tensorcnt):
     return groups
 
 
-def _gemm_tap(desc=None, signal_bar=None, carry=False):
+def _gemm_tap(desc=None, signal_bar=None, carry=False, issue_views=None):
     """The gemm's free-WMMA-slot scheduler, as ``(tap, user_data)`` for ``_pv_qk_gemm``.
 
     ONE tap owns every inter-wmma gap, and every duty it can place is a PLAN: a list of
@@ -1337,7 +1337,7 @@ def _gemm_tap(desc=None, signal_bar=None, carry=False):
     ``user_data["barrier_signal"]["done_cnt"]`` whether the arrive was placed.
     """
     has_tdm = desc is not None and desc.tensorcnt > 0
-    if not has_tdm and signal_bar is None:
+    if not has_tdm and signal_bar is None and not issue_views:
         return None, None
 
     # (copy, step) in issue order. ``step is None`` is the load; ``step == "tail"`` emits
@@ -1385,6 +1385,22 @@ def _gemm_tap(desc=None, signal_bar=None, carry=False):
         user_data["groups"].append((_SG_SALU, 1))
 
     barrier_signal_plan = [_barrier_thunk] if signal_bar is not None else []
+
+    def _issue_thunk(view):
+        """A copy built a BODY ago, issued in a free gap of this half's wmma stream --
+        where the leading half has always issued its TDM.
+
+        Ungated: the copy was built a body ago and its slot was published by the previous
+        body's copy_fence, so any free gap will do."""
+
+        def run(user_data):
+            tdm_issue_views([view])
+            user_data["issue"]["placed"] = True
+            user_data["groups"].append((_SG_LDSDMA, 1))
+
+        return run
+
+    issue_plan = [_issue_thunk(v) for v in (issue_views or [])]
 
     def _tdm_gate(w, user_data):
         """Hold a tensor_load back until its address chain is _TDM_ISSUE_GAP gaps old."""
@@ -1444,6 +1460,16 @@ def _gemm_tap(desc=None, signal_bar=None, carry=False):
         if consumed_cycles < prev_cycles:
             consumed_cycles += do_template(
                 w,
+                "issue",
+                issue_plan,
+                None,
+                prev_cycles - consumed_cycles,
+                next_cycles,
+                user_data,
+            )
+        if consumed_cycles < prev_cycles:
+            consumed_cycles += do_template(
+                w,
                 "barrier_signal",
                 barrier_signal_plan,
                 _barrier_gate,
@@ -1456,6 +1482,7 @@ def _gemm_tap(desc=None, signal_bar=None, carry=False):
         "refill": {"done_cnt": 0},
         "tdm": {"done_cnt": 0},
         "tdm_views": [],
+        "issue": {"done_cnt": 0, "placed": False},
         "barrier_signal": {"done_cnt": 0},
         "w": 0,
         "ready_at": 0,
@@ -2050,7 +2077,10 @@ def _attention_core_multi_kv_tiles(
         # The copy built a body ago. Its slot was published by the previous body's
         # copy_fence barrier, which the back edge has already crossed, so here is the
         # earliest legal point -- and one shape for both halves.
-        if _tdm_carry:
+        if _tdm_carry and _is_lagging_softmax:
+            # The lagging half has no wmma stream before its gemm, so here -- straight off
+            # the back edge, past the previous body's copy_fence -- is its earliest slot.
+            # The leading half issues inside its own gemm instead; see its _gemm_tap.
             tdm_issue_views(tdm_view_prev)
 
         # GEMM2(tile_idx-1) then GEMM1(tile_idx) on one ring: O += P^T(tile_idx-1) @ V(tile_idx-1), then
@@ -2144,6 +2174,7 @@ def _attention_core_multi_kv_tiles(
                 prefetch_desc,
                 NBAR_LO_WMMA if _split_bar else None,
                 carry=_tdm_carry,
+                issue_views=tdm_view_prev if _tdm_carry else None,
             )
             if _tap_data is None or not _tap_data["has_tdm"]:
                 if _tdm_carry:
@@ -2173,6 +2204,8 @@ def _attention_core_multi_kv_tiles(
                 _bar_arrive(NBAR_LO_WMMA)
             if _tdm_carry:
                 tdm_view_next = _resolve_tdm_views(_tap_data, _tdm_fallback)
+                if not (_tap_data and _tap_data["issue"]["placed"]):
+                    tdm_issue_views(tdm_view_prev)  # no free gap took it
             _phase_barrier()
             # Ahead of softmax: nothing here consumes it, so the whole softmax covers
             # the kmcnt wait the next body's descriptor build opens with.
