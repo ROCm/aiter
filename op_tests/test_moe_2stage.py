@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 
 import pandas as pd
 import torch
@@ -26,6 +27,7 @@ from aiter.fused_moe import (
     cktile_moe_stage1,
     cktile_moe_stage2,
     fused_moe,
+    fused_moe_2stages,
     fused_topk,
     get_2stage_cfgs,
     get_padded_M,
@@ -2989,6 +2991,55 @@ def test_swiglu_limit_guards():
     raises(NotImplementedError, asm, *([None] * 9), ksplit=0, **kw)
 
 
+def test_fused_moe_2stages_rejects_run_1stage():
+    """fused_moe_2stages must refuse 1-stage metadata (ROCm/aiter#7888).
+
+    A run_1stage stage1 is a complete kernel with its own argument list and
+    sort; running it as stage 1 of 2 either crashed on its arguments or fed
+    stage2 a finished result. Force the flag through _metadata_transform with
+    stub stages, so the check needs no 1-stage kernel for the probe shape.
+    """
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    dtype = dtypes.bf16
+    i32 = dtypes.i32
+    calls = []
+
+    def stage(name):
+        def stub(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError(f"{name} must not run for run_1stage metadata")
+
+        return stub
+
+    def force_run_1stage(metadata):
+        # replace(), not assignment: get_2stage_cfgs is lru_cached, so mutating
+        # the returned metadata would leak the stubs into later calls.
+        return replace(
+            metadata, run_1stage=True, stage1=stage("stage1"), stage2=stage("stage2")
+        )
+
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim), dtype=dtype),
+            torch.randn((E, inter_dim * 2, model_dim), dtype=dtype),
+            torch.randn((E, model_dim, inter_dim), dtype=dtype),
+            topk,
+            torch.arange(token, dtype=i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=i32),
+            torch.tensor([token], dtype=i32),
+            torch.empty((token, model_dim), dtype=dtype),
+            True,
+            32,
+            _metadata_transform=force_run_1stage,
+        )
+    except NotImplementedError as e:
+        assert "run_1stage" in str(e), e
+    else:
+        raise AssertionError("fused_moe_2stages accepted run_1stage metadata")
+    assert not calls, f"stages ran before the run_1stage check: {calls}"
+
+
 def run_blockscale_limit_cases():
     rows = [
         test_blockscale_swiglu_limit(token, limit)
@@ -3455,6 +3506,7 @@ if args.bm16_scale_boundary:
 else:
     test_output_buffer_contract()
     test_swiglu_limit_guards()
+    test_fused_moe_2stages_rejects_run_1stage()
     if get_gfx() in ("gfx942", "gfx950"):
         run_blockscale_limit_cases()
     run_plain_fp8_limit_cases()
