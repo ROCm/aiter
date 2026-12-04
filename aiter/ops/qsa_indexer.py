@@ -158,30 +158,31 @@ def qsa_prefill_indexer(
     _no_overlap((key_state, rope_state, compressed), metadata)
     if q_out is not None:
         _no_overlap((q_out,), metadata)
-    layout = selection._layout(seq_lens, extends, qk.device, row_range)
-    q, stats = qsa_indexer_prefill_prep(
-        qk,
-        positions=positions,
-        state_slots=state_slots,
-        key_state=key_state,
-        rope_state=rope_state,
-        member_rows=member_rows,
-        write_locs=write_locs,
-        rope_matrix=rope_matrix,
-        compressed=compressed,
-        cos_sin_cache=cos_sin_cache,
-        axis_map=axis_map,
-        q_weight=q_weight,
-        k_weight=k_weight,
-        q_eps=q_eps,
-        k_eps=k_eps,
-        q_out=q_out,
-    )
-    if out is None:
-        out = torch.empty((rows, _WIDTH), dtype=torch.int32, device=qk.device)
-    return selection.select_prefill(
-        q, compressed, token_slot_table, logical_positions, layout, stats, out
-    )
+    with torch.cuda.device(qk.device):
+        layout = selection._layout(seq_lens, extends, qk.device, row_range)
+        q, stats = qsa_indexer_prefill_prep(
+            qk,
+            positions=positions,
+            state_slots=state_slots,
+            key_state=key_state,
+            rope_state=rope_state,
+            member_rows=member_rows,
+            write_locs=write_locs,
+            rope_matrix=rope_matrix,
+            compressed=compressed,
+            cos_sin_cache=cos_sin_cache,
+            axis_map=axis_map,
+            q_weight=q_weight,
+            k_weight=k_weight,
+            q_eps=q_eps,
+            k_eps=k_eps,
+            q_out=q_out,
+        )
+        if out is None:
+            out = torch.empty((rows, _WIDTH), dtype=torch.int32, device=qk.device)
+        return selection.select_prefill(
+            q, compressed, token_slot_table, logical_positions, layout, stats, out
+        )
 
 
 def qsa_decode_indexer(
@@ -278,40 +279,41 @@ def qsa_decode_indexer(
     _no_overlap((key_state, rope_state, compressed), extra)
     if q_out is not None:
         _no_overlap((q_out,), extra)
-    stats = (
-        torch.empty((rows, STAT_SLOTS, 2), dtype=torch.int32, device=qk.device)
-        if width > LONG_KEYS
-        else None
-    )
-    q = qsa_indexer_decode_prep(
-        qk,
-        positions=positions,
-        state_slots=state_slots,
-        key_state=key_state,
-        rope_state=rope_state,
-        group_locs=group_locs,
-        write_locs=write_locs,
-        compressed=compressed,
-        cos_sin_cache=cos_sin_cache,
-        axis_map=axis_map,
-        q_weight=q_weight,
-        k_weight=k_weight,
-        q_eps=q_eps,
-        k_eps=k_eps,
-        verify=verify,
-        q_out=q_out,
-        stats_out=stats,
-    )
-    return selection.select_decode(
-        q,
-        compressed,
-        page_table,
-        lengths,
-        logical_positions,
-        seq_lens,
-        stats=stats,
-        logits_out=logits_out,
-    )
+    with torch.cuda.device(qk.device):
+        stats = (
+            torch.empty((rows, STAT_SLOTS, 2), dtype=torch.int32, device=qk.device)
+            if width > LONG_KEYS
+            else None
+        )
+        q = qsa_indexer_decode_prep(
+            qk,
+            positions=positions,
+            state_slots=state_slots,
+            key_state=key_state,
+            rope_state=rope_state,
+            group_locs=group_locs,
+            write_locs=write_locs,
+            compressed=compressed,
+            cos_sin_cache=cos_sin_cache,
+            axis_map=axis_map,
+            q_weight=q_weight,
+            k_weight=k_weight,
+            q_eps=q_eps,
+            k_eps=k_eps,
+            verify=verify,
+            q_out=q_out,
+            stats_out=stats,
+        )
+        return selection.select_decode(
+            q,
+            compressed,
+            page_table,
+            lengths,
+            logical_positions,
+            seq_lens,
+            stats=stats,
+            logits_out=logits_out,
+        )
 
 
 __all__ = ["MAX_COMPRESSED_KEYS", "qsa_decode_indexer", "qsa_prefill_indexer"]
