@@ -28,8 +28,10 @@ block-scale GEMM 2x4-LDS pf1 pipeline (gemm_a8w8_blockscale_8wave_gfx942.py, who
 helpers this file uses): 2 waves along M (128 rows) x 4 along N (32 gate + 32 up columns); B is read for the whole
 K block at stage 0 (frag_B), A streams one 64-row packet per stage (frag_A), and each packet of the next K block is
 written to LDS one stage after its load. B rows are placed in LDS so that every wave's gate (and up) columns are
-contiguous. The B scales of all K blocks sit in one VGPR and are read with v_readlane, so the K loop issues no
-scalar loads. Row maxima meet in LDS across the waves along N, and the FP8 tile goes through LDS so that every
+contiguous. The B scales of a K block (one gate, one up value) are scalar loads (s_buffer_load_dword) into SGPRs,
+issued one K block ahead at the start of the previous block's last compute phase: the lgkmcnt(0) before the next
+compute phase, a compute and a memory phase later, covers them, so they add no wait and hidden_dim has no bound of
+their own. Row maxima meet in LDS across the waves along N, and the FP8 tile goes through LDS so that every
 dwordx4 store writes 8 full rows x 128 B.
 """
 
@@ -50,9 +52,11 @@ from ..tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from .helpers import (
     _buffer_load_dword,
     _buffer_load_dwordx4,
+    _buffer_ptr,
     _buffer_resource,
     _buffer_store,
     _readfirstlane,
+    _s_buffer_load_f32,
     silu_mul,
 )
 
@@ -114,9 +118,6 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
     bm128_task = compile_moe_bm128("gateup", inter_dim, hidden_dim, topk, num_experts)
     I, K = inter_dim, hidden_dim
     num_k_tiles = K // TILE_K
-    assert (
-        2 * num_k_tiles <= 64
-    ), "B scales of all K blocks must fit in one VGPR (hidden_dim <= 4096)"
     n_tiles = I // TILE_N
     b_tile_k_bytes = TILE_K * 16
     scale_rows_b = 2 * I // 128
@@ -210,29 +211,13 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
 
             a_rsrc = _buffer_resource(argA, num_tokens * K)
             scaleA_rsrc = _buffer_resource(argScaleA, num_tokens * (num_k_tiles * 4))
-            scaleB_rsrc = _buffer_resource(
+            scaleB_ptr = _buffer_ptr(
                 argScaleB, num_experts * scale_rows_b * (num_k_tiles * 4)
             )
             c_store_rsrc = _buffer_resource(argC, num_blocks * (SORT_BLOCK_M * I))
             scaleC_store_rsrc = _buffer_resource(
                 argScaleC, num_blocks * (SORT_BLOCK_M * (I // 128) * 4)
             )
-
-            def load_scale_b(expert, n_tile):
-                """ScaleB of (side, K tile) in lane side * num_k_tiles + K tile, read with readlane_scale_b."""
-                scale_lane = tid % 64
-                gate_scale_row = expert * scale_rows_b + n_tile
-                scale_side = scale_lane // num_k_tiles
-                scale_b_offset = (gate_scale_row + scale_side * (I // 128)) * (
-                    num_k_tiles * 4
-                ) + (scale_lane - scale_side * num_k_tiles) * 4
-                return _buffer_load_dword(
-                    scaleB_rsrc,
-                    (scale_lane < 2 * num_k_tiles).select(
-                        scale_b_offset, fx.Int32(OOB_OFFSET)
-                    ),
-                    dtype=fx.Float32,
-                )
 
             # LDS rows [16 g, 16 g + 16) of B packet q hold this 16-row weight group of side q // 2, so
             # each wave's N slices are adjacent gate (and up) columns.
@@ -288,6 +273,10 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
             fifo_dq_scale = fx.make_rmem_tensor(
                 fx.make_layout((1, 2), (1, 1)), fx.Float32
             )
+            # scale_b_reg column quadrant_n (0 gate, 1 up): the ScaleB of the K tile in compute, wave-uniform (SGPRs).
+            scale_b_reg = fx.make_rmem_tensor(
+                fx.make_layout((1, 2), (1, 1)), fx.Float32
+            )
 
             ### The task's expert, A rows and B tile.
             expert = _readfirstlane(_buffer_load_dword(expert_rsrc, block * 4))
@@ -311,7 +300,24 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
             for fused in scaleA_ids:
                 token, valid = decode(fused)
                 scaleA_src_offsets.append(valid.select(token * 4, fx.Int32(OOB_OFFSET)))
-            scaleB_lanes = load_scale_b(expert, n_tile)
+            # Dword index of the task's gate and up ScaleB rows: one value per K tile.
+            scaleB_rows = [
+                (expert * scale_rows_b + n_tile + side * (I // 128)) * num_k_tiles
+                for side in range_constexpr(2)
+            ]
+
+            def load_scale_b(ki):
+                """The gate and up ScaleB of K tile ki: one s_buffer_load_dword each, into SGPRs."""
+                return [_s_buffer_load_f32(scaleB_ptr, row + ki) for row in scaleB_rows]
+
+            def set_scale_b(values):
+                for quadrant_n in range_constexpr(2):
+                    scale_b_reg[None, quadrant_n].store(
+                        Vec.from_elements([values[quadrant_n]], fx.Float32)
+                    )
+
+            # K tile 0's ScaleB; start_k_loop's lgkmcnt(0) waits for it.
+            set_scale_b(load_scale_b(fx.Int32(0)))
             b_rsrc = _buffer_resource(
                 argB
                 + (
@@ -386,13 +392,6 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                     fx.Float32,
                 )
 
-            def readlane_scale_b(quadrant_n, ki):
-                # Raw readlane: no fx op reads one lane of a VGPR; the ScaleB of every K tile sits in one VGPR.
-                index = fx.Int32(quadrant_n * num_k_tiles) + ki
-                return fx.Float32(
-                    rocdl.readlane(T.f32, scaleB_lanes.ir_value(), index.ir_value())
-                )
-
             def barrier():
                 # A bare s_barrier between scheduling fences: the pipeline issues its own lgkmcnt/vmcnt waits,
                 # and gpu.barrier() adds workgroup-scope memory fences that reschedule this pipeline.
@@ -412,12 +411,13 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                 rocdl.s_setprio(0)
                 barrier()
 
-            def do_gemm(packet, frag_A, ki):
+            def do_gemm(packet, frag_A, under_first_mfma=None):
                 # One compute phase: A packet p against the four B slices, 32 MFMA (2 quadrant_n x PHASE_M_REP x
                 # 4 K steps x N_REP), A and B swapped (D[n][m]); quadrant_n 0 is gate, 1 is up. frag_P holds the
                 # unscaled K128 partials of the pair (quadrant_n, m0); each MFMA is followed by one FP32 FMA that
                 # retires one element of the previous pair into frag_C (for the first pair: the last pair of the
-                # previous stage). The last pair of the K loop is drained in finish_k_loop.
+                # previous stage). The last pair of the K loop is drained in finish_k_loop. under_first_mfma() is
+                # emitted after the first MFMA, which then starts the phase.
                 for quadrant_n in range_constexpr(2):
                     previous_packet = (
                         (packet - 1) % NUM_PACKETS if quadrant_n == 0 else packet
@@ -458,11 +458,20 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                                 )
                                 # Keep MFMA -> FMA order: the FMA's partial then has two MFMAs of XDL latency cover.
                                 rocdl.sched_barrier(0)
+                                if const_expr(
+                                    under_first_mfma is not None
+                                    and quadrant_n == 0
+                                    and m0 == 0
+                                    and mfma_idx == 0
+                                ):
+                                    under_first_mfma()
                                 if const_expr(mfma_idx == 0):
                                     dq_scale_a = Vec(
                                         mfma_scaleA[None, packet % 2 * 2 + m0].load()
                                     )[0]
-                                    dq_scale_b = readlane_scale_b(quadrant_n, ki)
+                                    dq_scale_b = Vec(
+                                        scale_b_reg[None, quadrant_n].load()
+                                    )[0]
                                     fifo_dq_scale[None, m0].store(
                                         Vec.from_elements(
                                             [dq_scale_a * dq_scale_b], fx.Float32
@@ -496,9 +505,16 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                 # | 1     | A0 B0    | A1      | A1     | B1     | SA2        |
                 # | 2     | A1 B1    | A2      | A2     | B2 B3  | SA3        |
                 # | 3     | A2 B2 B3 | A3      | A3     | -      | SA0 (ki+1) |
+                # The ScaleB of tile ki + 1 is loaded under the first MFMA of stage 3: the next wait for it, the
+                # lgkmcnt(0) before stage 0's compute phase, is a compute and a memory phase later.
                 # The last tile re-fetches clamped tiles so it stays inside the loop body.
                 # A select, not fx.min: the min changes this scheduler-tuned loop's ISA.
                 ki_next = (ki + 1 < num_k_tiles).select(ki + 1, num_k_tiles - 1)
+                next_scale_b = []
+
+                def load_next_scale_b():
+                    next_scale_b.extend(load_scale_b(ki_next))
+
                 for packet in range_constexpr(NUM_PACKETS):
                     if const_expr(packet == 0):
                         lds_wr_A(NUM_PACKETS - 1)
@@ -525,8 +541,13 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(
                     if const_expr(packet == 2):
                         load_B(NUM_PACKETS - 1, ki_next)
                     begin_compute_phase()
-                    do_gemm(packet, frag_A, ki)
+                    do_gemm(
+                        packet,
+                        frag_A,
+                        load_next_scale_b if packet == NUM_PACKETS - 1 else None,
+                    )
                     end_compute_phase()
+                set_scale_b(next_scale_b)
 
             def k_loop():
                 # Two K tiles per iteration; an odd num_k_tiles peels tile 0.

@@ -73,12 +73,12 @@ writes a row `impl__<backend>__<config>` only where a backend is faster:
 
 - `flydsl_gfx942`: gfx942 BF16, per-token and per-tensor FP8 MoE;
 - `flydsl_gfx942_fp8_blockscale`: gfx942 FP8 block-scale MoE (`per_1x128`, SiLU,
-  BF16 output, `model_dim <= 4096`), FlyDSL GateUp + Down in 256-row sorted
-  blocks. Its configs choose how the output is written: `atomic`,
-  `sort_clear` (moe_sorting clears it) or `single_store` (single-route tokens
-  are stored, only the other rows cleared). Its rows also serve expert-parallel
-  calls (`expert_mask`, `num_local_tokens`) and FP8 activations that come with
-  their `a1_scale`.
+  BF16 output, `model_dim` a multiple of 256, `inter_dim` a multiple of 128 up
+  to 8192), FlyDSL GateUp + Down in 256-row sorted blocks. Its configs choose
+  how the output is written: `atomic`, `sort_clear` (moe_sorting clears it) or
+  `single_store` (single-route tokens are stored, only the other rows
+  cleared). Its rows also serve expert-parallel calls (`expert_mask`,
+  `num_local_tokens`) and FP8 activations that come with their `a1_scale`.
 
 With `--ep-size N`, every timed call runs on rank 0 of N-way expert parallelism:
 `token` is the dispatch buffer row count, `expert` the local expert count, and

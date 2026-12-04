@@ -4,8 +4,9 @@
 """Buffer, lane, load / store and conversion helpers of the gfx942 FP8 block-scale MoE kernels.
 
 Names follow the gfx942 FP8 block-scale GEMM (gemm_a8w8_blockscale_8wave_gfx942.py). Offsets are bytes from the
-descriptor base. A load or store prepares no address and inserts no wait: the caller owns alignment, the buffer
-range, the wave-uniformity of soffset and the wait / barrier contract of the pipeline.
+descriptor base (the scalar load takes a dword index). A load or store prepares no address and inserts no wait: the
+caller owns alignment, the buffer range, the wave-uniformity of soffset and the wait / barrier contract of the
+pipeline.
 """
 
 import flydsl.expr as fx
@@ -65,6 +66,11 @@ def _buffer_load_dword(rsrc, voffset_bytes, soffset_bytes=0, dtype=fx.Int32):
     )
 
 
+def _s_buffer_load_f32(ptr, dword_index):
+    """One s_buffer_load_dword of the Float32 at dword dword_index (wave-uniform) of _buffer_ptr ptr, into an SGPR."""
+    return rocdl.s_buffer_load(ptr, dword_index).bitcast(fx.Float32)
+
+
 def _buffer_store(vdata, rsrc, voffset_bytes, soffset_bytes=0):
     """One buffer_store_dword{,x4} ... offen of vdata at byte voffset + soffset; stores past the descriptor drop."""
     # Raw store, not fx.copy(BufferCopy*b): the stores take a precomputed voffset (OOB_OFFSET drops a lane's store)
@@ -106,20 +112,27 @@ def _global_atomic_pk_add_bf16(base, offset_bytes, word):
     atomic.attributes["rocdl.no_remote_memory"] = ir.UnitAttr.get()
 
 
-def _opaque_copies(values):
-    """The Int32 values through one empty inline asm: their loads complete together, before it."""
+def _opaque_copies(values, register="v"):
+    """The values (all Int32 or all Float32) through one empty inline asm, in VGPRs ("v") or, wave-uniform, in SGPRs
+    ("s"): their loads complete together, before it."""
     # Inline asm (it emits no instruction): LLVM can sink none of the loads into the branch that uses its value, which
     # in the Down epilogues serializes the LDS round trips. Volatile loads or identity DPP moves keep the loads out of
     # the branches without asm, but measured 0.1-0.2% slower (no ds_read2 pairs, or one more VALU per value).
+    dtype = type(values[0])
     copies = llvm.inline_asm(
-        ir.Type.parse("!llvm.struct<(" + ", ".join(["i32"] * len(values)) + ")>"),
+        ir.Type.parse(
+            "!llvm.struct<(" + ", ".join([str(dtype.ir_type)] * len(values)) + ")>"
+        ),
         [value.ir_value() for value in values],
         "",
-        ",".join(["=v"] * len(values) + [str(index) for index in range(len(values))]),
+        ",".join(
+            [f"={register}"] * len(values)
+            + [str(index) for index in range(len(values))]
+        ),
         has_side_effects=True,
     )
     return [
-        fx.Int32(llvm.extractvalue(T.i32, copies, [index]))
+        dtype(llvm.extractvalue(dtype.ir_type, copies, [index]))
         for index in range(len(values))
     ]
 

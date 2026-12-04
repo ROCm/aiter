@@ -26,7 +26,12 @@ work:
 - Block scales as in the BM256 pipeline: per K block the 4 chained MFMAs of a (slice, weight group) give a K128
   partial, retired as acc += partial * (scale_a[row] * scale_b). The two chains of a pair of weight groups
   alternate, and the pair before retires under them. Every element takes the BM256 pipeline's operations in its
-  order, so GateUp writes the same bytes and Down adds the same values.
+  order, so GateUp writes the same bytes and Down adds the same values. The B scales of every K block sit in one
+  VGPR read with v_readlane (GateUp: lane side * K/128 + k up to 32 K blocks; Down: up to 64). GateUp past 32 K
+  blocks loads a K block's gate and up scales into SGPRs with scalar loads one block ahead, after the last LDS wait
+  of the block before: with a scalar load pending, LLVM turns every lgkmcnt wait of the A reads into lgkmcnt(0).
+  The VGPR table stays where it fits: on MI300X the scalar loads measured 0.1-0.2% slower on shapes that run BM128
+  tasks only (a task's scale lines are cold), while the BM256 pipeline is faster with them.
 
 The slices and the cache policy of the B loads follow the sort table:
 
@@ -55,12 +60,14 @@ from ..kernels_common import ceildiv
 from .helpers import (
     _buffer_load_dword,
     _buffer_load_dwordx4,
+    _buffer_ptr,
     _buffer_resource,
     _buffer_store,
     _global_atomic_pk_add_bf16,
     _global_store_dword,
     _opaque_copies,
     _readfirstlane,
+    _s_buffer_load_f32,
     pack_bf16x2_rne,
     silu_mul,
 )
@@ -129,6 +136,9 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
     scale_groups = expert_rows // 128
     # 16-row weight groups of a side (GateUp: gate or up; Down: all) per compute wave.
     side_groups = GROUPS // sides
+    # The B scales of every K block (GateUp: gate and up) fit one VGPR; else (GateUp past 32 K blocks) scalar loads.
+    scale_table = sides * num_k_tiles <= 64
+    assert gateup or scale_table, "Down keeps one VGPR of B scales: k_dim <= 8192"
 
     @flyc.jit
     def emit(ctx):
@@ -318,43 +328,72 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 (wave_id * (16 * side_groups) + group_rows[g]) * k_dim
                 for g in range(GROUPS)
             ]
-            # The B scales of every K block of the wave in one VGPR, read with readlane_scale_b.
-            if const_expr(gateup):
-                # Lane side * num_k_tiles + k: side 0 gate, 1 up.
-                scale_side = lane_id // num_k_tiles
-                scale_offset = (
-                    (expert * scale_groups + n_tile + scale_side * (I // 128))
-                    * num_k_tiles
-                    + lane_id
-                    - scale_side * num_k_tiles
-                ) * 4
-                scale_valid = lane_id < 2 * num_k_tiles
-            else:
-                # A wave's rows lie in one 128-row scale group; the task's 256 rows span two.
-                scale_offset = (
-                    (
-                        expert * scale_groups
-                        + n_tile * 2
-                        + wave_id * (16 * GROUPS) // 128
-                    )
-                    * num_k_tiles
-                    + lane_id
-                ) * 4
-                scale_valid = lane_id < num_k_tiles
-            scaleB_lanes = _buffer_load_dword(
-                _buffer_resource(
-                    argScaleB, num_experts * scale_groups * (num_k_tiles * 4)
-                ),
-                scale_valid.select(scale_offset, fx.Int32(OOB_OFFSET)),
-                dtype=fx.Float32,
-            )
-
-            def readlane_scale_b(side, ki):
-                # Raw readlane: no fx op reads one lane of a VGPR; the ScaleB of every K tile sits in one VGPR.
-                index = ki + side * num_k_tiles if const_expr(gateup) else ki
-                return fx.Float32(
-                    rocdl.readlane(T.f32, scaleB_lanes.ir_value(), index.ir_value())
+            if const_expr(scale_table):
+                # The B scales of every K block of the wave in one VGPR, read with readlane_scale_b.
+                if const_expr(gateup):
+                    # Lane side * num_k_tiles + k: side 0 gate, 1 up.
+                    scale_side = lane_id // num_k_tiles
+                    scale_offset = (
+                        (expert * scale_groups + n_tile + scale_side * (I // 128))
+                        * num_k_tiles
+                        + lane_id
+                        - scale_side * num_k_tiles
+                    ) * 4
+                    scale_valid = lane_id < 2 * num_k_tiles
+                else:
+                    # A wave's rows lie in one 128-row scale group; the task's 256 rows span two.
+                    scale_offset = (
+                        (
+                            expert * scale_groups
+                            + n_tile * 2
+                            + wave_id * (16 * GROUPS) // 128
+                        )
+                        * num_k_tiles
+                        + lane_id
+                    ) * 4
+                    scale_valid = lane_id < num_k_tiles
+                scaleB_lanes = _buffer_load_dword(
+                    _buffer_resource(
+                        argScaleB, num_experts * scale_groups * (num_k_tiles * 4)
+                    ),
+                    scale_valid.select(scale_offset, fx.Int32(OOB_OFFSET)),
+                    dtype=fx.Float32,
                 )
+
+                def readlane_scale_b(side, ki):
+                    # Raw readlane: no fx op reads one lane of a VGPR; the ScaleB of every K tile sits in one VGPR.
+                    index = ki + side * num_k_tiles if const_expr(gateup) else ki
+                    return fx.Float32(
+                        rocdl.readlane(T.f32, scaleB_lanes.ir_value(), index.ir_value())
+                    )
+
+            else:
+                # GateUp past 32 K blocks: the gate and up B scales of a K block in SGPRs, one s_buffer_load_dword
+                # each, loaded one block ahead (run_k_tile). scale_b_reg column side: those of the K block in compute.
+                scaleB_ptr = _buffer_ptr(
+                    argScaleB, num_experts * scale_groups * (num_k_tiles * 4)
+                )
+                scaleB_rows = [
+                    (expert * scale_groups + n_tile + side * (I // 128)) * num_k_tiles
+                    for side in range_constexpr(sides)
+                ]
+                scale_b_reg = fx.make_rmem_tensor(
+                    fx.make_layout((1, sides), (1, 1)), fx.Float32
+                )
+
+                def load_scale_b(ki):
+                    return [
+                        _s_buffer_load_f32(scaleB_ptr, row + ki) for row in scaleB_rows
+                    ]
+
+                def set_scale_b(values):
+                    for side in range_constexpr(sides):
+                        scale_b_reg[None, side].store(
+                            Vec.from_elements([values[side]], fx.Float32)
+                        )
+
+                # Waited for after the barrier before the K loop.
+                first_scale_b = load_scale_b(fx.Int32(0))
 
             # b_prefetch_reg column (slot * GROUPS + g) * 2 + half_k: weight group g of the K block in slot `slot`
             # (its position in the K loop's body of two blocks); B goes from these VGPRs straight into the MFMAs.
@@ -415,10 +454,11 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                     sub_frag_C[index % 4],
                 )
 
-            def do_gemm(s, frag_A, frag_B, dq_scale_a, dq_scale_b):
+            def do_gemm(s, frag_A, frag_B, dq_scale_a, dq_scale_b, under_pair_1=None):
                 # The MFMAs of slice s: two pairs of weight groups, 16 MFMA (2 pairs x 4 K steps x 2 groups), A and
                 # B swapped (D[n][m]). Each MFMA is followed by one FP32 FMA that retires one element of the pair
-                # before (for pair 0: the last pair of the slice, or K block, before).
+                # before (for pair 0: the last pair of the slice, or K block, before). under_pair_1() is emitted
+                # after the first MFMA of pair 1, past pair 0's scale (dq_scale_a's last use).
                 for pair in range_constexpr(2):
                     old_slice = s if pair == 1 else (s - 1 if s > 0 else S - 1)
                     for k_step in range_constexpr(4):
@@ -450,6 +490,13 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                             )
                             # Keep MFMA -> FMA order: the retired partial has MFMAs of XDL latency cover.
                             rocdl.sched_barrier(0)
+                            if const_expr(
+                                under_pair_1 is not None
+                                and pair == 1
+                                and k_step == 0
+                                and n0 == 0
+                            ):
+                                under_pair_1()
                             retire(old_slice, 1 - pair, k_step * 2 + n0)
                             rocdl.sched_barrier(0)
                     # This pair's scale, for its retirement under the next pair (its slot's last use is over).
@@ -463,9 +510,25 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 """K block ki: its MFMAs and dequant on LDS tile `slot`, and the B loads of the next block."""
                 # B of the next K block goes first: no wait.
                 load_B(ki + 1, 1 - slot)
-                dq_scale_b = [
-                    readlane_scale_b(side, ki) for side in range_constexpr(sides)
-                ]
+                next_scale_b = []
+                if const_expr(scale_table):
+                    dq_scale_b = [
+                        readlane_scale_b(side, ki) for side in range_constexpr(sides)
+                    ]
+                else:
+                    dq_scale_b = [
+                        Vec(scale_b_reg[None, side].load())[0]
+                        for side in range_constexpr(sides)
+                    ]
+
+                    def load_next_scale_b():
+                        # The next block's B scales, issued past the block's last LDS wait (the scale A of its last
+                        # slice): with a scalar load pending, LLVM makes every lgkmcnt wait an lgkmcnt(0), which
+                        # waits for it. The lgkmcnt(0) before the barrier waits for them.
+                        next_scale_b.extend(
+                            load_scale_b(fx.min(ki + 1, num_k_tiles - 1))
+                        )
+
                 frag_B = [
                     [
                         Vec(
@@ -485,13 +548,22 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                         # Slice s + 1 is read before the MFMAs of slice s, which hide its LDS latency.
                         frag_A_next = lds_rd_A(slot, s + 1)
                         dq_scale_a_next = lds_rd_scale_a(slot, s + 1)
-                    do_gemm(s, frag_A, frag_B, dq_scale_a, dq_scale_b)
+                    do_gemm(
+                        s,
+                        frag_A,
+                        frag_B,
+                        dq_scale_a,
+                        dq_scale_b,
+                        load_next_scale_b if not scale_table and s == S - 1 else None,
+                    )
                     frag_A, dq_scale_a = frag_A_next, dq_scale_a_next
                 # One barrier per K block: the feed waves have written tile 1 - slot and every compute wave is done
                 # with tile slot, which the next block overwrites. The LDS reads must have returned by then:
                 # instruction selection may move the MFMAs that consume them past the barrier.
                 rocdl.s_waitcnt(lgkmcnt=0)
                 barrier()
+                if const_expr(not scale_table):
+                    set_scale_b(next_scale_b)
 
             load_B(fx.Int32(0), num_k_tiles % 2)
             rocdl.sched_barrier(0)
@@ -503,6 +575,13 @@ def compile_moe_bm128(mode, n_dim, k_dim, topk, num_experts, single_store=False)
                 fifo_dq_scale[None, index].store(Vec.filled(1, 0.0, fx.Float32))
             # The feed waves have written the first K block's tile.
             barrier()
+            if const_expr(not scale_table):
+                # The first K block's B scales are in. Through an empty asm (_opaque_copies): s_buffer_load has no
+                # memory dependence, and LLVM would sink it past this wait into the K loop's preheader, where,
+                # pending at the loop header, it would turn every lgkmcnt wait of the first block's A reads into
+                # lgkmcnt(0) on each iteration (seen in the ISA without the asm).
+                rocdl.s_waitcnt(lgkmcnt=0)
+                set_scale_b(_opaque_copies(first_scale_b, "s"))
             k_loop(run_k_tile)
             # The last pair has no later MFMA shadow.
             for index in range_constexpr(8):

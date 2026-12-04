@@ -493,6 +493,8 @@ def test_flydsl_dispatch():
             ).full_impl  # fmt: skip
 
     assert chosen() == kernel
+    # Any hidden dim the kernels tile (DeepSeek-V3's 7168 > 4096).
+    assert chosen(model_dim=7168) == kernel
     assert chosen(is_ep=True, has_num_local_tokens=True) == kernel
     fp8_input = {
         "input_dtype": dtypes.fp8,
@@ -509,7 +511,8 @@ def test_flydsl_dispatch():
         {"gate_mode": "interleave"},
         {"is_shuffled": False, "opus_weights_shuffled": False},
         {"swiglu_limit": 7.0},
-        {"model_dim": 7168},
+        # Down tiles the hidden dim by 256.
+        {"model_dim": 4224},
     ):
         assert chosen(**declined) is None, declined
 
@@ -601,6 +604,7 @@ def main():
             (4096, 4096, 2048, 32, 8, 8),
             (2048, 2560, 640, 64, 10, 8),
             (1024, 3584, 384, 16, 8, 4),
+            (2048, 7168, 2048, 16, 8, 8),
         ],
         help="""gfx942 FlyDSL backend shapes: dispatch rows,model_dim,inter_dim,
     local experts,topk,ep (ep > 1: one EP rank with expert_mask and

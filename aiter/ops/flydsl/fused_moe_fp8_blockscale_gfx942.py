@@ -14,7 +14,8 @@ QuantType.per_1x128 (per_128x128) MoE on gfx942:
   [E, 2I/128, H/128] / [E, H/128, I/128];
 - activations: BF16 (quantized here per (token, 128 columns)), or FP8 with an
   FP32 a1_scale [tokens, H/128] (an all-to-all FP8 dispatch);
-- g1u1 SiLU, routing weights applied in Down, BF16 output, H <= 4096;
+- g1u1 SiLU, routing weights applied in Down, BF16 output; H a multiple
+  of 256, I a multiple of 128 up to 8192;
 - expert parallelism (expert_mask) and num_local_tokens.
 
 The sort and both kernel grids are in 256-row blocks. GateUp writes SiLU(gate) * up
@@ -64,8 +65,6 @@ from .kernels.moe_a8w8_blockscale_gfx942.moe_gateup_a8w8_blockscale_gfx942_lds i
 
 IMPL_NAME = "flydsl_gfx942_fp8_blockscale"
 OUT_MODES = ("atomic", "sort_clear", "single_store")
-# GateUp keeps the B scales of all K blocks in one VGPR.
-MAX_HIDDEN_DIM = 4096
 # Up to this many tokens the default clears out in the sort and adds every
 # route with atomics: the launches that count the routes and clear the other
 # rows cost more than storing the single-route rows saves.
@@ -108,8 +107,6 @@ def max_sorted_blocks(tokens, topk, local_experts):
 
 def shape_unsupported_reason(tokens, hidden_dim, inter_dim, topk, local_experts):
     """None when the kernels handle this shape, else the reason they do not."""
-    if hidden_dim > MAX_HIDDEN_DIM:
-        return f"hidden_dim={hidden_dim} > {MAX_HIDDEN_DIM}"
     capacity = max_sorted_blocks(tokens, topk, local_experts) * SORT_BLOCK_M
     try:
         validate_gateup(tokens, inter_dim, hidden_dim, topk, local_experts)
