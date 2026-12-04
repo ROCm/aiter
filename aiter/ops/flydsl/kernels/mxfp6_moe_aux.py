@@ -8,8 +8,10 @@ wrappers are in aiter.ops.flydsl.mxfp6_moe_kernels.
 Row quantizer: bf16 [R, K] -> "A" rows (mxfp6_moe_quant storage, MFMA K order) and
 [R, KQ, 4] int32 scales. One thread per 32-block, one wave per (row, 64 blocks); row
 bases are 64-bit (rebased descriptors), so R * K may exceed 2^31 bytes. Numerics =
-mxfp6_moe_quant.quant_mx (scale 2^ceil(log2(amax/max)), RNE onto the grid, clamp),
-computed with integer bit arithmetic.
+mxfp6_moe_quant.quant_mx (scale 2^ceil(log2(amax/max)), RNE onto the grid, clamp): codes
+by the gfx950 hardware convert, by bit arithmetic for a block holding inf / NaN
+(mx6_quant_store_hw / mx6_quant_store_exact, which the GEMM's stage-1 epilogue also
+uses for h).
 
 Routers: counting sort of the (token, slot) entries by expert into BM-row tiles. An
 entry whose expert id is outside [0, E) is routed nowhere (pos -1).
@@ -37,74 +39,109 @@ def _i64(p):
     return fx.Int64(fx.ptrtoint(p))
 
 
-def _f2i(v):
-    return fx.Float32(v).bitcast(fx.Int32)
-
-
 def _i2f(v):
     return fx.Int32(v).bitcast(fx.Float32)
 
 
-def mx_quant_store(vals, fmt, y_base, y_row_off, kb, s_base, s_row_off, KQ):
-    """Quantize one 32-element block (vals: 32 Float32, already bf16-exact) of a row to
-    MX `fmt` and store it in the "A" layout of mxfp6_moe_quant: codes at byte y_row_off
-    + (block kb position) of the i64 address y_base, E8M0 byte into the [KQ, 4] int32
-    scale row at byte s_row_off of s_base. Numerics = mxfp6_moe_quant.quant_mx: scale
-    2^ceil(log2(amax/max)), RNE onto the grid, clamp (bit arithmetic)."""
-    vmax, mbits, minexp, cmax, bits = QFMT[fmt]
-    amax = fx.Float32(0.0)
-    for v in vals:
-        amax = fx.max(amax, fx.absf(v))
-    # e = ceil(log2(amax / vmax)), clamped to [-126, 127]; amax == 0 -> scale byte 0
-    tb = _f2i(amax / fx.Float32(vmax))
+def _abs_max_bits(words):
+    """Bit pattern (i32) of the largest |bf16| of a block held as 32 bf16 in 16 dwords,
+    by a packed u16 max (v_pk_max_u16, two elements per op)."""
+    acc = None
+    for w in words:
+        a = fx.Vector.from_elements([w & fx.Int32(0x7FFF7FFF)], fx.Int32).bitcast(
+            fx.Uint16
+        )
+        acc = a if acc is None else fx.max(acc, a)
+    m = fx.Int32(acc.bitcast(fx.Int32)[0])
+    return fx.max(m & fx.Int32(0xFFFF), fx.Int32(fx.Uint32(m) >> fx.Uint32(16)))
+
+
+def _store_scale_byte(s_base, s_row_off, kb, sbyte):
+    """E8M0 scale byte of K-block kb into the [R][KQ][4 b][4 j] h-scale layout (K step s
+    = kb // 4 = 4 * quad + j)."""
+    s = kb // fx.Int32(4)
+    b = kb % fx.Int32(4)
+    boff = (
+        s_row_off
+        + ((s // fx.Int32(4)) * fx.Int32(4) + b) * fx.Int32(4)
+        + s % fx.Int32(4)
+    )
+    buf_copy_store(ptr_buf_tensor(s_base, fx.Int8), boff, fx.Int8(sbyte), fx.Int8, 1)
+
+
+def mx6_nonfinite(words):
+    """The block holds inf or NaN (|bf16| bit pattern >= 0x7F80): mx6_quant_store_hw's
+    own maximum, shared by CSE."""
+    return _abs_max_bits(words) >= fx.Int32(0x7F80)
+
+
+def _cvt_fp8(words, scale):
+    """32 bf16 (16 dwords) / scale -> 32 fp8 E4M3 codes (8 dwords):
+    v_cvt_scalef32_pk_fp8_bf16, 2 bf16 into the lo / hi half of a dword per op; word wi
+    = codes 4wi..4wi+3."""
+    # Raw rocdl.cvt_scalef32_pk_fp8_bf16 (the upstream op, outside flydsl.expr.rocdl's
+    # stable list): fx has no scaled convert. The stable form is mx6_quant_store_exact's
+    # per-element arithmetic: 609 instructions per 32-element block against 138 with the
+    # convert (ISA of the 256x256 swiglu_q kernel)
+    out = []
+    for wi in range_constexpr(8):
+        t = fx.as_ir_value(
+            fx.Vector.from_elements([fx.Int32(0)], fx.Int32).bitcast(fx.Int16)
+        )
+        for h in range_constexpr(2):
+            src2 = fx.Vector.from_elements([words[2 * wi + h]], fx.Int32).bitcast(
+                fx.BFloat16
+            )
+            t = rocdl.cvt_scalef32_pk_fp8_bf16(
+                T.vec(2, T.i16), t, fx.as_ir_value(src2), fx.as_ir_value(scale), h == 1
+            )
+        out.append(fx.Int32(fx.Vector(t, (2,), fx.Int16).bitcast(fx.Int32)[0]))
+    return out
+
+
+def _cvt_fp6(words, scale, fmt):
+    """32 bf16 (16 dwords) / scale -> 32 packed 6-bit codes (6 dwords): one
+    v_cvt_scalef32_pk32_{fp6,bf6}_bf16."""
+    # Raw rocdl.cvt_scalef32_pk32_{fp6,bf6}_bf16, as in _cvt_fp8: fx has no scaled
+    # convert; mx6_quant_store_exact's arithmetic is 591 instructions per block, 90-92
+    # (ISA)
+    src = fx.Vector.from_elements(words, fx.Int32).bitcast(fx.BFloat16)
+    cvt = (
+        rocdl.cvt_scalef32_pk32_fp6_bf16
+        if fmt == "e2m3"
+        else rocdl.cvt_scalef32_pk32_bf6_bf16
+    )
+    return fx.Vector(
+        cvt(T.vec(6, T.i32), fx.as_ir_value(src), fx.as_ir_value(scale)), (6,), fx.Int32
+    )
+
+
+def mx6_quant_store_hw(
+    words, fmt, y_base, y_row_off, kb, s_base, s_row_off, y_dw, y_dw_t
+):
+    """One 32-element block held as 32 bf16 in 16 dwords (element 2k in the low half of
+    word k), MX-quantized as mxfp6_moe_quant.quant_mx: scale byte 2^ceil(log2(amax /
+    vmax)), clamped, and codes by the gfx950 hardware convert (divides by 2^e, RNE,
+    saturating) for a block without inf / NaN (mx6_nonfinite). An exactly -0.0 element
+    keeps the sign bit (quant_mx gives it the +0 code). 8-bit codes go to the row at byte
+    y_row_off, 6-bit ones to the dword offsets y_dw (the block's first 16 B) and y_dw_t
+    (its last 8 B)."""
+    vmax = QFMT[fmt][0]
+    amax = (_abs_max_bits(words) << fx.Int32(16)).bitcast(fx.Float32)
+    # multiply by the rounded reciprocal instead of an IEEE divide (~11 VALU per block):
+    # bit-identical scale byte here, since amax is bf16 (8 significant bits) and vmax
+    # has 3-4: amax / vmax is a power of two only at amax = vmax * 2^j, where vmax *
+    # fl(1/vmax) = 1 + (< 2^-24) rounds to 1, and otherwise lies >= 2^-9 away from one
+    tb = (amax * fx.Float32(1.0 / vmax)).bitcast(fx.Int32)
     ex = (tb >> fx.Int32(23)) - fx.Int32(127)
     ex = ((tb & fx.Int32(0x7FFFFF)) != fx.Int32(0)).select(ex + fx.Int32(1), ex)
     ex = fx.max(ex, fx.Int32(-126))
     ex = fx.min(ex, fx.Int32(127))
     sbyte = (amax > fx.Float32(0.0)).select(ex + fx.Int32(127), fx.Int32(0))
-    inv = _i2f((fx.Int32(127) - ex) << fx.Int32(23))  # 2^-e
-    codes = []
-    for v in vals:
-        u = fx.absf(v) * inv
-        ue = (_f2i(u) >> fx.Int32(23)) - fx.Int32(127)
-        ee = fx.max(ue, fx.Int32(minexp))
-        inv_step = _i2f((fx.Int32(127 + mbits) - ee) << fx.Int32(23))
-        qv = fx.Int32(fx.roundeven(u * inv_step))
-        code = (ee - fx.Int32(minexp)) * fx.Int32(1 << mbits) + qv
-        code = fx.min(code, fx.Int32(cmax))
-        sign = (v < fx.Float32(0.0)).select(fx.Int32(1 << (bits - 1)), fx.Int32(0))
-        codes.append(code | sign)
-    if const_expr(bits == 6):
-        words = []
-        for wi in range_constexpr(6):
-            acc = fx.Int32(0)
-            for j in range_constexpr(32):
-                lo = 6 * j
-                if lo // 32 == wi:
-                    acc = acc | (codes[j] << fx.Int32(lo % 32))
-                elif (lo + 5) // 32 == wi:
-                    acc = acc | fx.Int32(fx.Uint32(codes[j]) >> fx.Uint32(32 - lo % 32))
-            words.append(acc)
-        base = y_row_off // fx.Int32(4) + kb * fx.Int32(6)  # dwords
-        y4 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=4, unit_stride=1)
-        y2 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=2, unit_stride=1)
-        buf_copy_store(
-            y4, base, fx.Vector.from_elements(words[:4], fx.Int32), fx.Int32, 4
-        )
-        buf_copy_store(
-            y2,
-            base + fx.Int32(4),
-            fx.Vector.from_elements(words[4:], fx.Int32),
-            fx.Int32,
-            2,
-        )
-    else:
-        words = []
-        for wi in range_constexpr(8):
-            acc = fx.Int32(0)
-            for bi in range_constexpr(4):
-                acc = acc | ((codes[4 * wi + bi] & fx.Int32(0xFF)) << fx.Int32(8 * bi))
-            words.append(acc)
+    # 2^e: the cvt divides by it
+    scale = ((ex + fx.Int32(127)) << fx.Int32(23)).bitcast(fx.Float32)
+    if const_expr(fmt == "e4m3"):
+        out = _cvt_fp8(words, scale)
         s = kb // fx.Int32(4)
         b = kb % fx.Int32(4)
         p0 = (
@@ -117,32 +154,119 @@ def mx_quant_store(vals, fmt, y_base, y_row_off, kb, s_base, s_row_off, KQ):
         buf_copy_store(
             y4,
             p0 // fx.Int32(4),
-            fx.Vector.from_elements(words[:4], fx.Int32),
+            fx.Vector.from_elements(out[:4], fx.Int32),
             fx.Int32,
             4,
         )
         buf_copy_store(
             y4,
             (p0 + fx.Int32(32)) // fx.Int32(4),
-            fx.Vector.from_elements(words[4:], fx.Int32),
+            fx.Vector.from_elements(out[4:], fx.Int32),
             fx.Int32,
             4,
         )
-    # scale byte j of dword (q, b): step s = 4q + j
+        _store_scale_byte(s_base, s_row_off, kb, sbyte)
+        return
+    packed = _cvt_fp6(words, scale, fmt)
+    y4 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=4, unit_stride=1)
+    y2 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=2, unit_stride=1)
+    buf_copy_store(y4, y_dw, packed.shuffle(packed, [0, 1, 2, 3]), fx.Int32, 4)
+    buf_copy_store(y2, y_dw_t, packed.shuffle(packed, [4, 5]), fx.Int32, 2)
+    _store_scale_byte(s_base, s_row_off, kb, sbyte)
+
+
+def mx6_quant_store_exact(
+    words, fmt, y_base, y_row_off, kb, s_base, s_row_off, y_dw, y_dw_t
+):
+    """mx6_quant_store_hw's block by per-element bit arithmetic (the numerics of
+    mxfp6_moe_quant.quant_mx), for blocks holding inf or NaN: there 2^-e is 0 (e clamps
+    at 127), so finite elements get code 0 and inf / NaN the max code, at scale byte 254
+    (inf) / 0 (NaN); the hardware convert keeps inf / NaN (fp8 NaN codes) instead."""
+    vmax, mbits, minexp, cmax, bits = QFMT[fmt]
+    vals = []
+    for w in words:
+        vals += [
+            (w << fx.Int32(16)).bitcast(fx.Float32),
+            (w & fx.Int32(-65536)).bitcast(fx.Float32),
+        ]
+    amax = fx.Float32(0.0)
+    for v in vals:
+        amax = fx.max(amax, fx.absf(v))
+    tb = (amax / fx.Float32(vmax)).bitcast(fx.Int32)
+    ex = (tb >> fx.Int32(23)) - fx.Int32(127)
+    ex = ((tb & fx.Int32(0x7FFFFF)) != fx.Int32(0)).select(ex + fx.Int32(1), ex)
+    ex = fx.max(ex, fx.Int32(-126))
+    ex = fx.min(ex, fx.Int32(127))
+    sbyte = (amax > fx.Float32(0.0)).select(ex + fx.Int32(127), fx.Int32(0))
+    inv = ((fx.Int32(127) - ex) << fx.Int32(23)).bitcast(fx.Float32)  # 2^-e
+    codes = []
+    for v in vals:
+        u = fx.absf(v) * inv
+        ue = (u.bitcast(fx.Int32) >> fx.Int32(23)) - fx.Int32(127)
+        ee = fx.max(ue, fx.Int32(minexp))
+        inv_step = ((fx.Int32(127 + mbits) - ee) << fx.Int32(23)).bitcast(fx.Float32)
+        qv = fx.Int32(fx.roundeven(u * inv_step))
+        code = fx.min(
+            (ee - fx.Int32(minexp)) * fx.Int32(1 << mbits) + qv, fx.Int32(cmax)
+        )
+        codes.append(
+            code | (v < fx.Float32(0.0)).select(fx.Int32(1 << (bits - 1)), fx.Int32(0))
+        )
     s = kb // fx.Int32(4)
     b = kb % fx.Int32(4)
-    # [R][KQ][4 b][4 j]
-    boff = (
-        s_row_off
-        + ((s // fx.Int32(4)) * fx.Int32(4) + b) * fx.Int32(4)
-        + s % fx.Int32(4)
-    )
-    buf_copy_store(ptr_buf_tensor(s_base, fx.Int8), boff, fx.Int8(sbyte), fx.Int8, 1)
+    y4 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=4, unit_stride=1)
+    if const_expr(bits == 8):
+        out = []
+        for wi in range_constexpr(8):
+            acc = fx.Int32(0)
+            for bi in range_constexpr(4):
+                acc = acc | ((codes[4 * wi + bi] & fx.Int32(0xFF)) << fx.Int32(8 * bi))
+            out.append(acc)
+        p0 = (
+            y_row_off
+            + s * fx.Int32(128)
+            + (b % fx.Int32(2)) * fx.Int32(64)
+            + (b // fx.Int32(2)) * fx.Int32(16)
+        )
+        buf_copy_store(
+            y4,
+            p0 // fx.Int32(4),
+            fx.Vector.from_elements(out[:4], fx.Int32),
+            fx.Int32,
+            4,
+        )
+        buf_copy_store(
+            y4,
+            (p0 + fx.Int32(32)) // fx.Int32(4),
+            fx.Vector.from_elements(out[4:], fx.Int32),
+            fx.Int32,
+            4,
+        )
+    else:
+        out = []
+        for wi in range_constexpr(6):
+            acc = fx.Int32(0)
+            for j in range_constexpr(32):
+                lo = 6 * j
+                if lo // 32 == wi:
+                    acc = acc | (codes[j] << fx.Int32(lo % 32))
+                elif (lo + 5) // 32 == wi:
+                    acc = acc | fx.Int32(fx.Uint32(codes[j]) >> fx.Uint32(32 - lo % 32))
+            out.append(acc)
+        y2 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=2, unit_stride=1)
+        buf_copy_store(
+            y4, y_dw, fx.Vector.from_elements(out[:4], fx.Int32), fx.Int32, 4
+        )
+        buf_copy_store(
+            y2, y_dw_t, fx.Vector.from_elements(out[4:], fx.Int32), fx.Int32, 2
+        )
+    _store_scale_byte(s_base, s_row_off, kb, sbyte)
 
 
 def compile_mxfp6_moe_quant_rows(K: int, fmt: str):
     """Row quantizer of K-wide bf16 rows to MX `fmt`: launch(X, Y, S, rows, stream)
-    writes the "A" rows Y and their [KQ, 4] int32 scales S (mx_quant_store)."""
+    writes the "A" rows Y and their [KQ, 4] int32 scales S (mx6_quant_store_hw, or
+    mx6_quant_store_exact for a block holding inf / NaN)."""
     bits = QFMT[fmt][4]
     NB = K // 32
     KS = K // 128
@@ -167,14 +291,28 @@ def compile_mxfp6_moe_quant_rows(K: int, fmt: str):
             )
             y_base = _i64(Y) + fx.Int64(row) * fx.Int64(out_row_bytes)
             s_base = _i64(S) + fx.Int64(row) * fx.Int64(4 * KQ * 4)
-            vals = []
+            words = []
             for c in range_constexpr(4):
                 v = buf_copy_load(xt, kb * fx.Int32(16) + fx.Int32(4 * c), fx.Int32, 4)
-                for i in range_constexpr(4):
-                    wd = fx.Int32(v[i])
-                    vals.append(_i2f(wd << fx.Int32(16)))
-                    vals.append(_i2f(wd & fx.Int32(-65536)))
-            mx_quant_store(vals, fmt, y_base, fx.Int32(0), kb, s_base, fx.Int32(0), KQ)
+                words += [fx.Int32(v[i]) for i in range(4)]
+            y_dw = kb * fx.Int32(6)  # a 6-bit block: 24 B of its row, in dwords
+            args = (y_base, fx.Int32(0), kb, s_base, fx.Int32(0), y_dw, y_dw + 4)
+            if mx6_nonfinite(words):
+                mx6_quant_store_exact(words, fmt, *args)
+            else:
+                # an exactly -0.0 bf16 to +0.0, whose code quant_mx gives it (the
+                # convert keeps the sign bit): a half keeps its sign where its
+                # magnitude + 0x7FFF carries into bit 15 (no carry crosses the halves)
+                keep = [
+                    fx.Int32(0x7FFF7FFF)
+                    | (
+                        ((w & fx.Int32(0x7FFF7FFF)) + fx.Int32(0x7FFF7FFF))
+                        & fx.Int32(-0x7FFF8000)  # 0x80008000: the two sign bits
+                    )
+                    for w in words
+                ]
+                words = [w & m for w, m in zip(words, keep)]
+                mx6_quant_store_hw(words, fmt, *args)
 
     @flyc.jit
     def launch(

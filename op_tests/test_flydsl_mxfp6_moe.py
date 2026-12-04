@@ -429,6 +429,9 @@ def test_quant_rows(rows, k, fmt):
     x = x.to(dtypes.bf16)
     x[min(5, rows - 1), :32] = 0
     x[min(6, rows - 1), 64:96] = 1e-30
+    # -0.0, which quant_mx gives the +0 code: a whole block, and one element of a block
+    x[min(7, rows - 1), 96:128] = -0.0
+    x[min(8, rows - 1), 130] = -0.0
     c, s = q.quant_mx(x, fmt)
     err0 = checkAllclose(
         ref_quant_dequant(x, fmt),

@@ -54,7 +54,12 @@ from flydsl.expr.typing import T
 
 from .act import sigmoid_batch
 from .mxfp4_gemm_common import _lds_ptr3
-from .mxfp6_moe_aux import QFMT, _i64
+from .mxfp6_moe_aux import (
+    _i64,
+    mx6_nonfinite,
+    mx6_quant_store_exact,
+    mx6_quant_store_hw,
+)
 from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 FMT_ELEM = {"e4m3": fx.Float8E4M3FN, "e2m3": fx.Float6E2M3FN, "e3m2": fx.Float6E3M2FN}
@@ -69,226 +74,6 @@ DMA_SLOTS = 4  # DMA issue slots per MFMA group, each right after the slot's fir
 # 2-stage ring: step s+1's first operand DMAs that go in step s's last MFMA group, after
 # its barrier
 N_EARLY_DMA = 8
-
-
-def _abs_max_bits(words):
-    """Bit pattern (i32) of the largest |bf16| of a block held as 32 bf16 in 16 dwords,
-    by a packed u16 max (v_pk_max_u16, two elements per op)."""
-    acc = None
-    for w in words:
-        a = fx.Vector.from_elements([w & fx.Int32(0x7FFF7FFF)], fx.Int32).bitcast(
-            fx.Uint16
-        )
-        acc = a if acc is None else fx.max(acc, a)
-    m = fx.Int32(acc.bitcast(fx.Int32)[0])
-    return fx.max(m & fx.Int32(0xFFFF), fx.Int32(fx.Uint32(m) >> fx.Uint32(16)))
-
-
-def _store_scale_byte(s_base, s_row_off, kb, sbyte):
-    """E8M0 scale byte of K-block kb into the [R][KQ][4 b][4 j] h-scale layout (K step s
-    = kb // 4 = 4 * quad + j)."""
-    s = kb // fx.Int32(4)
-    b = kb % fx.Int32(4)
-    boff = (
-        s_row_off
-        + ((s // fx.Int32(4)) * fx.Int32(4) + b) * fx.Int32(4)
-        + s % fx.Int32(4)
-    )
-    buf_copy_store(ptr_buf_tensor(s_base, fx.Int8), boff, fx.Int8(sbyte), fx.Int8, 1)
-
-
-def mx6_nonfinite(words):
-    """The block holds inf or NaN (|bf16| bit pattern >= 0x7F80): mx6_quant_store_hw's
-    own maximum, shared by CSE."""
-    return _abs_max_bits(words) >= fx.Int32(0x7F80)
-
-
-def _cvt_fp8(words, scale):
-    """32 bf16 (16 dwords) / scale -> 32 fp8 E4M3 codes (8 dwords):
-    v_cvt_scalef32_pk_fp8_bf16, 2 bf16 into the lo / hi half of a dword per op; word wi
-    = codes 4wi..4wi+3."""
-    # Raw rocdl.cvt_scalef32_pk_fp8_bf16 (the upstream op, outside flydsl.expr.rocdl's
-    # stable list): fx has no scaled convert. The stable form is mx_quant_store's
-    # per-element arithmetic: 609 instructions per 32-element block against 138 with the
-    # convert (ISA of the 256x256 swiglu_q kernel)
-    out = []
-    for wi in range_constexpr(8):
-        t = fx.as_ir_value(
-            fx.Vector.from_elements([fx.Int32(0)], fx.Int32).bitcast(fx.Int16)
-        )
-        for h in range_constexpr(2):
-            src2 = fx.Vector.from_elements([words[2 * wi + h]], fx.Int32).bitcast(
-                fx.BFloat16
-            )
-            t = rocdl.cvt_scalef32_pk_fp8_bf16(
-                T.vec(2, T.i16), t, fx.as_ir_value(src2), fx.as_ir_value(scale), h == 1
-            )
-        out.append(fx.Int32(fx.Vector(t, (2,), fx.Int16).bitcast(fx.Int32)[0]))
-    return out
-
-
-def _cvt_fp6(words, scale, fmt):
-    """32 bf16 (16 dwords) / scale -> 32 packed 6-bit codes (6 dwords): one
-    v_cvt_scalef32_pk32_{fp6,bf6}_bf16."""
-    # Raw rocdl.cvt_scalef32_pk32_{fp6,bf6}_bf16, as in _cvt_fp8: fx has no scaled
-    # convert; mx_quant_store's arithmetic is 591 instructions per block against 90-92
-    # (ISA)
-    src = fx.Vector.from_elements(words, fx.Int32).bitcast(fx.BFloat16)
-    cvt = (
-        rocdl.cvt_scalef32_pk32_fp6_bf16
-        if fmt == "e2m3"
-        else rocdl.cvt_scalef32_pk32_bf6_bf16
-    )
-    return fx.Vector(
-        cvt(T.vec(6, T.i32), fx.as_ir_value(src), fx.as_ir_value(scale)), (6,), fx.Int32
-    )
-
-
-def mx6_quant_store_hw(
-    words, fmt, y_base, y_row_off, kb, s_base, s_row_off, y_dw, y_dw_t
-):
-    """mx_quant_store (mxfp6_moe_aux) of one 32-element block of h held as 32 bf16 in 16
-    dwords (element 2k in the low half of word k): the same scale byte (2^ceil(log2(amax
-    / vmax)), clamped), codes by the gfx950 hardware convert (divides by 2^e, RNE,
-    saturating) instead of per-element bit arithmetic. 8-bit codes go to the row at byte
-    y_row_off, 6-bit ones to the dword offsets y_dw (the block's first 16 B) and y_dw_t
-    (its last 8 B)."""
-    vmax = QFMT[fmt][0]
-    amax = (_abs_max_bits(words) << fx.Int32(16)).bitcast(fx.Float32)
-    # multiply by the rounded reciprocal instead of an IEEE divide (~11 VALU per block):
-    # bit-identical scale byte here, since amax is bf16 (8 significant bits) and vmax
-    # has 3-4: amax / vmax is a power of two only at amax = vmax * 2^j, where vmax *
-    # fl(1/vmax) = 1 + (< 2^-24) rounds to 1, and otherwise lies >= 2^-9 away from one
-    tb = (amax * fx.Float32(1.0 / vmax)).bitcast(fx.Int32)
-    ex = (tb >> fx.Int32(23)) - fx.Int32(127)
-    ex = ((tb & fx.Int32(0x7FFFFF)) != fx.Int32(0)).select(ex + fx.Int32(1), ex)
-    ex = fx.max(ex, fx.Int32(-126))
-    ex = fx.min(ex, fx.Int32(127))
-    sbyte = (amax > fx.Float32(0.0)).select(ex + fx.Int32(127), fx.Int32(0))
-    # 2^e: the cvt divides by it
-    scale = ((ex + fx.Int32(127)) << fx.Int32(23)).bitcast(fx.Float32)
-    if const_expr(fmt == "e4m3"):
-        out = _cvt_fp8(words, scale)
-        s = kb // fx.Int32(4)
-        b = kb % fx.Int32(4)
-        p0 = (
-            y_row_off
-            + s * fx.Int32(128)
-            + (b % fx.Int32(2)) * fx.Int32(64)
-            + (b // fx.Int32(2)) * fx.Int32(16)
-        )
-        y4 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=4, unit_stride=1)
-        buf_copy_store(
-            y4,
-            p0 // fx.Int32(4),
-            fx.Vector.from_elements(out[:4], fx.Int32),
-            fx.Int32,
-            4,
-        )
-        buf_copy_store(
-            y4,
-            (p0 + fx.Int32(32)) // fx.Int32(4),
-            fx.Vector.from_elements(out[4:], fx.Int32),
-            fx.Int32,
-            4,
-        )
-        _store_scale_byte(s_base, s_row_off, kb, sbyte)
-        return
-    packed = _cvt_fp6(words, scale, fmt)
-    y4 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=4, unit_stride=1)
-    y2 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=2, unit_stride=1)
-    buf_copy_store(y4, y_dw, packed.shuffle(packed, [0, 1, 2, 3]), fx.Int32, 4)
-    buf_copy_store(y2, y_dw_t, packed.shuffle(packed, [4, 5]), fx.Int32, 2)
-    _store_scale_byte(s_base, s_row_off, kb, sbyte)
-
-
-def mx6_quant_store_exact(
-    words, fmt, y_base, y_row_off, kb, s_base, s_row_off, y_dw, y_dw_t
-):
-    """mx6_quant_store_hw's block with mxfp6_moe_aux.mx_quant_store's own arithmetic,
-    for blocks holding inf or NaN: there its 2^-e is 0 (e clamps at 127), so finite
-    elements get code 0 and inf / NaN the max code, at scale byte 254 (inf) / 0 (NaN);
-    the hardware convert keeps inf / NaN (fp8 NaN codes) instead. mx_quant_store itself
-    cannot be called: it has no store address for the tile-step-major 6-bit h."""
-    vmax, mbits, minexp, cmax, bits = QFMT[fmt]
-    vals = []
-    for w in words:
-        vals += [
-            (w << fx.Int32(16)).bitcast(fx.Float32),
-            (w & fx.Int32(-65536)).bitcast(fx.Float32),
-        ]
-    amax = fx.Float32(0.0)
-    for v in vals:
-        amax = fx.max(amax, fx.absf(v))
-    tb = (amax / fx.Float32(vmax)).bitcast(fx.Int32)
-    ex = (tb >> fx.Int32(23)) - fx.Int32(127)
-    ex = ((tb & fx.Int32(0x7FFFFF)) != fx.Int32(0)).select(ex + fx.Int32(1), ex)
-    ex = fx.max(ex, fx.Int32(-126))
-    ex = fx.min(ex, fx.Int32(127))
-    sbyte = (amax > fx.Float32(0.0)).select(ex + fx.Int32(127), fx.Int32(0))
-    inv = ((fx.Int32(127) - ex) << fx.Int32(23)).bitcast(fx.Float32)  # 2^-e
-    codes = []
-    for v in vals:
-        u = fx.absf(v) * inv
-        ue = (u.bitcast(fx.Int32) >> fx.Int32(23)) - fx.Int32(127)
-        ee = fx.max(ue, fx.Int32(minexp))
-        inv_step = ((fx.Int32(127 + mbits) - ee) << fx.Int32(23)).bitcast(fx.Float32)
-        qv = fx.Int32(fx.roundeven(u * inv_step))
-        code = fx.min(
-            (ee - fx.Int32(minexp)) * fx.Int32(1 << mbits) + qv, fx.Int32(cmax)
-        )
-        codes.append(
-            code | (v < fx.Float32(0.0)).select(fx.Int32(1 << (bits - 1)), fx.Int32(0))
-        )
-    s = kb // fx.Int32(4)
-    b = kb % fx.Int32(4)
-    y4 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=4, unit_stride=1)
-    if const_expr(bits == 8):
-        out = []
-        for wi in range_constexpr(8):
-            acc = fx.Int32(0)
-            for bi in range_constexpr(4):
-                acc = acc | ((codes[4 * wi + bi] & fx.Int32(0xFF)) << fx.Int32(8 * bi))
-            out.append(acc)
-        p0 = (
-            y_row_off
-            + s * fx.Int32(128)
-            + (b % fx.Int32(2)) * fx.Int32(64)
-            + (b // fx.Int32(2)) * fx.Int32(16)
-        )
-        buf_copy_store(
-            y4,
-            p0 // fx.Int32(4),
-            fx.Vector.from_elements(out[:4], fx.Int32),
-            fx.Int32,
-            4,
-        )
-        buf_copy_store(
-            y4,
-            (p0 + fx.Int32(32)) // fx.Int32(4),
-            fx.Vector.from_elements(out[4:], fx.Int32),
-            fx.Int32,
-            4,
-        )
-    else:
-        out = []
-        for wi in range_constexpr(6):
-            acc = fx.Int32(0)
-            for j in range_constexpr(32):
-                lo = 6 * j
-                if lo // 32 == wi:
-                    acc = acc | (codes[j] << fx.Int32(lo % 32))
-                elif (lo + 5) // 32 == wi:
-                    acc = acc | fx.Int32(fx.Uint32(codes[j]) >> fx.Uint32(32 - lo % 32))
-            out.append(acc)
-        y2 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=2, unit_stride=1)
-        buf_copy_store(
-            y4, y_dw, fx.Vector.from_elements(out[:4], fx.Int32), fx.Int32, 4
-        )
-        buf_copy_store(
-            y2, y_dw_t, fx.Vector.from_elements(out[4:], fx.Int32), fx.Int32, 2
-        )
-    _store_scale_byte(s_base, s_row_off, kb, sbyte)
 
 
 def _rsrc(addr_i64):
@@ -1307,7 +1092,7 @@ def compile_mxfp6_moe_gemm(
                         us.append(fx.Vector(accs[mi * FN + 2 * p + 1])[i])
                 # h = silu(g) * u (act.silu_mul_batch). The last product is an fma
                 # with +0.0: the same bits, except that an exactly
-                # -0.0 product becomes +0.0. mx_quant_store gives -0.0 the +0 code (its
+                # -0.0 product becomes +0.0. quant_mx gives -0.0 the +0 code (its
                 # sign is v < 0), the hardware convert keeps the sign bit. Not covered:
                 # a negative product that underflows to -0.0 in bf16 (|h| < 2^-134)
                 # keeps the -0 code; the same value, the same final output bits
@@ -1378,7 +1163,7 @@ def compile_mxfp6_moe_gemm(
             def quant_store_h():
                 """Each lane a 32-element block of a staged h row: MX-quantized into
                 stage 2's A layout (h codes and the [R][KQ][4] scale bytes). A block
-                holding inf / NaN takes mx_quant_store's own arithmetic (rare)."""
+                holding inf / NaN takes mx6_quant_store_exact (rare)."""
                 y_base = _i64(C) + fx.Int64(mb * fx.Int32(BM_)) * fx.Int64(q_row_bytes)
                 s_base = _i64(CS) + fx.Int64(mb * fx.Int32(BM_)) * fx.Int64(16 * KQ2)
                 BPR = BNO // 32  # 32-element blocks per row of the tile
