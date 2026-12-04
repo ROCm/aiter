@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import importlib
 import inspect
+import itertools
 import logging
 import pathlib
 import subprocess
@@ -49,6 +50,7 @@ from aiter.moev2.problem import (
     scale_spec,
 )
 from aiter.moev2.segments.base import Cap, Params, Segment, UntunedFallback
+from aiter.ops.flydsl.moe_common import GateMode
 from aiter.presorted_moe import register_presorted_moe
 
 _HERE = pathlib.Path(__file__).resolve().parent
@@ -224,6 +226,108 @@ def test_a16w4_situv2_predicates_match_the_legacy_expressions():
                     and shuffled
                     and not doweight
                 )
+
+
+def _legacy_runs_a16w4(token, model_dim, inter_dim, activation, gate_mode, dtype):
+    """Whether legacy dispatch sends this preshuffled bf16-activation MXFP4 call to the
+    a16w4 FlyDSL stage 1."""
+    legacy.get_2stage_cfgs.cache_clear()
+    try:
+        meta = legacy.get_2stage_cfgs(
+            token,
+            model_dim,
+            inter_dim,
+            128,
+            8,
+            dtype,
+            dtypes.bf16,
+            dtypes.fp4x2,
+            QuantType.per_1x32,
+            True,
+            activation,
+            False,
+            0,
+            0,
+            is_shuffled=True,
+            gate_mode=gate_mode,
+            gate_up_interleave=gate_mode == GateMode.INTERLEAVE,
+            opus_weights_shuffled=True,
+        )
+    finally:
+        legacy.get_2stage_cfgs.cache_clear()
+    name = getattr(meta.stage1, "keywords", {}).get("kernelName", "")
+    return str(name).startswith("flydsl_moe1_abf16_wfp4_")
+
+
+@pytest.mark.parametrize("arch", ["gfx950", "gfx942", "gfx942_cu80", "gfx1201"])
+def test_supports_a16w4_moe_answers_what_the_legacy_dispatch_runs(monkeypatch, arch):
+    from moe_dispatch import arch_sim
+
+    acts = (
+        ActivationType.Silu,
+        ActivationType.Swiglu,
+        ActivationType.Situv2,
+        ActivationType.Gelu,
+    )
+    supported = 0
+    with arch_sim.simulated_arch(arch) as (gfx, _):
+        monkeypatch.setattr(legacy, "cfg_2stages", ({}, {}))
+        for activation, inter_dim, model_dim, gate_mode, dtype in itertools.product(
+            acts,
+            (192, 256, 384, 512, 768),
+            (2048, 2880),
+            (GateMode.SEPARATED, GateMode.INTERLEAVE),
+            (dtypes.bf16, dtypes.fp16),
+        ):
+            case = (arch, activation, inter_dim, model_dim, gate_mode, dtype)
+            query = functools.partial(
+                legacy.supports_a16w4_moe,
+                activation=activation,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                gate_mode=gate_mode,
+                dtype=dtype,
+            )
+            runs = all(
+                _legacy_runs_a16w4(
+                    t, model_dim, inter_dim, activation, gate_mode, dtype
+                )
+                for t in (1, 64, 4096)
+            )
+            if query():
+                supported += 1
+                assert runs, case
+            # SiTUv2 is answered within the a16w4 kernels' shapes and separated
+            # layout, which its dispatch does not check.
+            elif activation != ActivationType.Situv2 and gfx in ("gfx942", "gfx950"):
+                assert not runs, case
+            assert not query(has_bias=True), case
+            assert not query(has_expert_mask=True), case
+    assert (supported > 0) == (gfx in ("gfx942", "gfx950"))
+
+
+def test_supports_a16w4_moe_is_the_moev2_query():
+    from aiter.moev2.segments import flydsl
+
+    assert legacy.supports_a16w4_moe is flydsl.supports_a16w4_moe
+    params = inspect.signature(flydsl.supports_a16w4_moe).parameters.values()
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in params)
+    # Swiglu with an inter_dim CK-Tile runs is not an a16w4 FlyDSL route.
+    assert not legacy.supports_a16w4_moe(
+        activation=ActivationType.Swiglu, model_dim=2880, inter_dim=512
+    )
+    assert legacy.supports_a16w4_moe(
+        activation=ActivationType.Silu, model_dim=2048, inter_dim=384
+    )
+    assert legacy.supports_a16w4_moe(
+        activation=int(ActivationType.Silu), model_dim=2048, inter_dim=384
+    )
+    assert not legacy.supports_a16w4_moe(
+        activation=ActivationType.Silu, model_dim=2048, inter_dim=360
+    )
+    assert not legacy.supports_a16w4_moe(
+        activation=ActivationType.Silu, model_dim=2048, inter_dim=384, gate_mode="bogus"
+    )
 
 
 def test_scale_spec_keeps_the_group_of_unquantized_dtypes():

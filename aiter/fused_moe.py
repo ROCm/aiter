@@ -101,6 +101,7 @@ from aiter.moev2.segments.defaults import (
 )
 from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
+    _a16w4_flydsl_route,
     _can_reroute_mxfp4_to_flydsl,
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
@@ -121,6 +122,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _stage2_uses_fp8_route_output,
     _validate_flydsl_route_output_nbytes,
     stage2_uses_route_reduce,
+    supports_a16w4_moe,
 )
 from aiter.moev2.segments.mxmoe import (  # noqa: F401
     _is_inline_sort_cfg,
@@ -1330,17 +1332,10 @@ def _fused_moe_impl(
             output=output,
         )
 
-    # a16w4-SiTUv2 (bf16 A x MXFP4 W); SiTUv2 gate distinguishes gpt-oss (Swiglu -> cktile).
-    _is_a16w4_situv2 = (
-        quant_type == QuantType.per_1x32
-        and q_dtype_w == dtypes.fp4x2
-        and q_dtype_a == dtypes.bf16
-        and activation == ActivationType.Situv2
-    )
-    # Validate the Swiglu shapes that get re-routed onto the a16w4 FlyDSL port,
-    # and the gfx950 SiLU calls that always run there, against the runtime-only
-    # constraints that get_2stage_cfgs cannot see.
-    _can_take_a16w4_flydsl = q_dtype_a == dtypes.bf16 and _can_reroute_mxfp4_to_flydsl(
+    # Validate the a16w4 (bf16 A x MXFP4 W) FlyDSL routes -- SiTUv2, Swiglu re-routed
+    # off CK-Tile and SiLU on gfx950 -- against the runtime-only constraints that
+    # get_2stage_cfgs cannot see. supports_a16w4_moe answers from the same route.
+    _a16w4_route = _a16w4_flydsl_route(
         model_dim=model_dim,
         inter_dim=inter_dim,
         dtype=dtype,
@@ -1355,16 +1350,9 @@ def _fused_moe_impl(
         gate_mode=gate_mode,
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
     )
-    _is_a16w4_swiglu_rerouted = (
-        _can_take_a16w4_flydsl
-        and activation == ActivationType.Swiglu
-        and inter_dim % 256 != 0
-    )
-    _is_a16w4_silu = (
-        _can_take_a16w4_flydsl
-        and activation == ActivationType.Silu
-        and get_gfx_runtime() == "gfx950"
-    )
+    _is_a16w4_situv2 = _a16w4_route == "SiTUv2"
+    _is_a16w4_swiglu_rerouted = _a16w4_route == "Swiglu"
+    _is_a16w4_silu = _a16w4_route == "SiLU"
     if _is_a16w4_situv2 or _is_a16w4_swiglu_rerouted or _is_a16w4_silu:
         _a16w4_why = (
             "SiTUv2"

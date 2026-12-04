@@ -24,6 +24,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES, fhmoe_reduce_output_nbytes
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import (
     GateMode,
     _flydsl_stage2_fp8_enabled,
@@ -827,3 +828,111 @@ def _can_reroute_mxfp4_to_flydsl(
         and use_g1u1
         and not doweight_stage1
     )
+
+
+def _a16w4_flydsl_route(
+    *,
+    model_dim,
+    inter_dim,
+    dtype,
+    q_dtype_a,
+    q_dtype_w,
+    q_type,
+    activation,
+    is_shuffled,
+    use_g1u1,
+    doweight_stage1,
+    gate_mode,
+    gate_up_interleave=None,
+):
+    """The a16w4 FlyDSL route `fused_moe` takes for a bf16-activation MXFP4 call, or None.
+
+    "SiTUv2", "Swiglu" (re-routed off CK-Tile for inter_dim % 256 != 0) or "SiLU"
+    (gfx950). The legacy `_fused_moe_impl` and moev2's `a16w4_unsupported` then reject
+    what the kernels cannot run (arch, bias, expert masking, layout).
+    """
+    if (
+        q_type == QuantType.per_1x32
+        and q_dtype_w == dtypes.fp4x2
+        and q_dtype_a == dtypes.bf16
+        and activation == ActivationType.Situv2
+    ):
+        return "SiTUv2"
+    if q_dtype_a != dtypes.bf16 or not _can_reroute_mxfp4_to_flydsl(
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        dtype=dtype,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=q_dtype_w,
+        q_type=q_type,
+        activation=activation,
+        is_shuffled=is_shuffled,
+        use_g1u1=use_g1u1,
+        doweight_stage1=doweight_stage1,
+        gate_mode=gate_mode,
+        gate_up_interleave=gate_up_interleave,
+    ):
+        return None
+    if activation == ActivationType.Swiglu and inter_dim % 256 != 0:
+        return "Swiglu"
+    if activation == ActivationType.Silu and get_gfx_runtime() == "gfx950":
+        return "SiLU"
+    return None
+
+
+def supports_a16w4_moe(
+    *,
+    activation,
+    model_dim,
+    inter_dim,
+    gate_mode=GateMode.SEPARATED,
+    dtype=dtypes.bf16,
+    has_bias=False,
+    has_expert_mask=False,
+) -> bool:
+    """Whether `fused_moe` runs this MXFP4 MoE with bf16 activations (a16w4) on this GPU.
+
+    The call is `fused_moe(..., activation=activation, quant_type=QuantType.per_1x32,
+    quant_dtype_a=dtypes.bf16, gate_mode=gate_mode)` with fp4x2 weights prepared by
+    `shuffle_weight_a16w4` / `shuffle_scale_a16w4` (W1 gate/up-interleaved when
+    `gate_mode` is INTERLEAVE), g1u1 W1, `doweight_stage1=False` and a `dtype` output,
+    `has_bias` for per-expert biases and `has_expert_mask` for an expert mask. True
+    when every token count runs on the a16w4 FlyDSL kernels, with neither operand
+    quantized: SiTUv2, Swiglu with inter_dim % 256 != 0 and, on gfx950, SiLU, within
+    the shapes those kernels take (inter_dim % 128 == 0, model_dim % 256 == 0). False
+    when `fused_moe` would quantize the activations or raise, and for Swiglu with
+    inter_dim % 256 == 0, which runs on CK-Tile. `resolve_activation_dtype` answers
+    which activation dtype `fused_moe` picks when `quant_dtype_a` is not given.
+    """
+    try:
+        activation = ActivationType(activation)
+        gate_mode = GateMode(gate_mode)
+        interleaved = gate_mode == GateMode.INTERLEAVE
+        route = _a16w4_flydsl_route(
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            dtype=dtype,
+            q_dtype_a=dtypes.bf16,
+            q_dtype_w=dtypes.fp4x2,
+            q_type=QuantType.per_1x32,
+            activation=activation,
+            is_shuffled=True,
+            use_g1u1=True,
+            doweight_stage1=False,
+            gate_mode=gate_mode,
+            gate_up_interleave=interleaved,
+        )
+        if route is None or has_bias or has_expert_mask:
+            return False
+        if get_gfx() not in ("gfx942", "gfx950"):
+            return False
+        if route == "SiTUv2":
+            return (
+                dtype in (dtypes.bf16, dtypes.fp16)
+                and not interleaved
+                and inter_dim % 128 == 0
+                and model_dim % 256 == 0
+            )
+        return True
+    except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
