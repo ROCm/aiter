@@ -445,6 +445,10 @@ def test_ep8_h7168_fused_configs():
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
+    # Without K2.6's own per-bucket small-input table (test_kimi_k26_small_m_bucket_knobs covers it).
+    k26_table = cfg._K26_EP8_SMALL_KNOBS
+    cfg._K26_EP8_SMALL_KNOBS = {}
+    cfg._fused_config.cache_clear()
     k26_cases = {
         (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
         for mtpr, tokens in _FUSED_CASES
@@ -456,6 +460,34 @@ def test_ep8_h7168_fused_configs():
         _check_ep8_h7168_fused_configs(k26_cases)
     finally:
         cfg._V41_FLASH_EP8_SMALL_KNOBS = table
+        cfg._K26_EP8_SMALL_KNOBS = k26_table
+        cfg._fused_config.cache_clear()
+
+
+def test_kimi_k26_small_m_bucket_knobs():
+    """EP8 Kimi-K2.6's per-bucket small-input table (_K26_EP8_SMALL_KNOBS) only sets en_order (unit order and
+    weight cache policy), so every bucket keeps the launch protocol of the EP8 V4.1-Flash tune without its table."""
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
+    tuned = {
+        (mtpr, b): select_fused_config(b, mtpr, **KIMI_K26_SHAPE)
+        for mtpr in (256, 512)
+        for b in FUSED_TOKEN_BUCKETS
+        if b <= mtpr
+    }
+    table = cfg._K26_EP8_SMALL_KNOBS
+    cfg._K26_EP8_SMALL_KNOBS = {}
+    cfg._fused_config.cache_clear()
+    try:
+        for (mtpr, b), config in tuned.items():
+            plain = select_fused_config(b, mtpr, **KIMI_K26_SHAPE)
+            en_order = 7 if b >= 16 else 0
+            assert config.fused_stage1.en_order == en_order, (mtpr, b)
+            assert config == replace(
+                plain, fused_stage1=replace(plain.fused_stage1, en_order=en_order)
+            ), (mtpr, b)
+    finally:
+        cfg._K26_EP8_SMALL_KNOBS = table
         cfg._fused_config.cache_clear()
 
 

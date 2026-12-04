@@ -1878,6 +1878,18 @@ _V41_FLASH_EP4_SMALL_KNOBS = {
 }
 
 
+# Per-bucket small-input knobs of EP8 Kimi-K2.6 (A8W4) on top of the EP8 V4.1-Flash tune it takes
+# (_tune_v41_flash_ep8_small, without that layout's table): bucket -> group -> field -> value. en_order 7 from 16
+# tokens: the GEMM units of an expert's m-tiles in one XCD slice go (expert, n)-major and read their weights through
+# the cache. Only the unit order and the weights' cache policy change, so the outputs are those of the tune without
+# the table, bit for bit. Measured on gfx950, 8 ranks, MTPR 512, uniform / zipf 1.0 / one hot expert a rank
+# (CUDA-graph replays): zipf 3-9% faster from 16 to 256 tokens, the hot-expert routes 2-7% from 64 to 512, uniform
+# within noise. grid_mult 1 at 8 / 16 tokens and 32 producer CTAs at 32 tokens (the V4.1-Flash table) lose on
+# uniform routing here.
+_K26_EP8_SMALL_KNOBS = {
+    bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128, 256, 512)
+}
+
 def _with_bucket_knobs(config: MegaMoEConfig, knobs: dict | None) -> MegaMoEConfig:
     """``config`` with one bucket's entry of a per-bucket knob table (group -> field -> value)."""
     if not knobs:
@@ -2153,6 +2165,8 @@ def _fused_config(
         config = _tune_v41_flash_ep8_small(config, bucket)
         if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
+        elif quant == "a8w4" and layout == K26_EP8_LAYOUT:
+            config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
     elif layout == V41_FLASH_EP8_DRAFT_LAYOUT:
         config = _tune_v41_flash_ep8_draft_small(config, bucket)
     elif layout in BF16_RETURN_LAYOUTS:
