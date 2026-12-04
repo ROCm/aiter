@@ -305,8 +305,15 @@ def _down_n_split(config: Config, problem: _Problem) -> int:
     if config.BLOCK_M != 16 or config.down_path != "default":
         return 1
     # Short K: a block's time is its output columns, so spread them widely. A
-    # long K unrolls into a workgroup that fills its CU, where 2 parts do best.
-    split = 8 if problem.inter_dim <= 512 else 2
+    # long K unrolls into a workgroup that fills its CU, where 2 parts do best;
+    # the block-scale Down loops over a long K with one K block in registers,
+    # several workgroups fit a CU, and 128-column parts keep every CU loading.
+    if problem.inter_dim <= 512:
+        split = 8
+    elif problem.quant_type == "per_1x128" and problem.inter_dim % 512 == 0:
+        split = problem.model_dim // 128
+    else:
+        split = 2
     while split > 1 and (problem.model_dim // 64) % (2 * split) != 0:
         split //= 2
     return split
