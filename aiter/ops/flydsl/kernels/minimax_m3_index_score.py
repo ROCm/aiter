@@ -2470,9 +2470,35 @@ def score_flydsl_nvfp4(
     (S8H4, batches 5..16), which `work_map=None` also resolves. `cp_world`/`cp_rank`
     shard the blocks round robin as in `score_flydsl` (a map for the shard is built with
     the same `cp_world`/`cp_rank`; the tuned depth table is for the unsharded launch).
+
+    On gfx950 with a four-rank aiter TP group, one index head a rank and an e4m3 query
+    (`k_round="e4m3"`, no shard), the call is scored on the four GPUs instead
+    (`aiter.ops.flydsl.minimax_m3_index_split4`, same scores in `out`): every rank of
+    the group must then make the same calls in the same order, and the index cache
+    must hold the same pages on every rank. `AITER_MINIMAX_M3_INDEX_SPLIT4=0` keeps
+    this GPU's scorer.
     """
     if k_round not in NVFP4_ROUNDINGS:
         raise ValueError(f"k_round must be one of {NVFP4_ROUNDINGS}, got {k_round!r}")
+    if k_round == "e4m3" and cp_world == 1:
+        # TP4 gfx950: the same scores from the four GPUs of aiter's TP group, a
+        # collective (`minimax_m3_index_split4`); None keeps this GPU's scorer
+        from aiter.ops.flydsl.minimax_m3_index_split4 import maybe_score_split4
+
+        scores = maybe_score_split4(
+            idx_q,
+            k_data,
+            k_scale,
+            block_table,
+            seq_lens,
+            S,
+            H,
+            sm_scale,
+            max_block,
+            out,
+        )
+        if scores is not None:
+            return scores
     return _score_impl(
         idx_q,
         k_data,
