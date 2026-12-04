@@ -22,6 +22,7 @@ from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl import mxfp8_decode_linear as op
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight
+from aiter.test_common import checkAllclose
 
 needs_gfx950 = pytest.mark.skipif(
     not torch.cuda.is_available() or get_gfx_runtime() != "gfx950", reason="gfx950 only"
@@ -60,9 +61,10 @@ def ref_quant(x):
     )  # exact: a bf16 maximum is a bf16 value
     bits = amax.view(torch.int16).to(torch.int32) & 0x7FFF
     t = (bits + 0x1F) >> 7
-    sb = (t.clamp(min=8) - 8).to(torch.uint8)
-    conv = (t.clamp(min=9) - 8).to(torch.float32)
-    scale = torch.exp2(conv - 127)
+    sb = (t.clamp(min=9) - 8).to(
+        torch.uint8
+    )  # never 0: the byte is the conversion's scale
+    scale = torch.exp2(sb.to(torch.float32) - 127)
     codes = (g.float() / scale[..., None]).to(dtypes.fp8).view(m, k)
     return codes, sb
 
@@ -118,6 +120,10 @@ def test_quant_bytes(n, k):
         x = (torch.randn(m, k, generator=g, device="cuda") * 3).to(torch.bfloat16)
         x[0, :64] = 0  # an all-zero group (byte 0)
         x[1, 32:64] *= 1e-30  # a tiny group
+        # a group whose maximum is 2^-120, below the byte-1 boundary: exact powers of two, so the
+        # stored codes and scale must give the inputs back exactly (checked independently below)
+        boundary = torch.tensor([1.0, -0.5, 0.25, -1.0] * 8, device="cuda") * 2.0**-120
+        x[2, :32] = boundary.to(torch.bfloat16)
         codes, scales = run_quant(x, tile_m)
         torch.cuda.synchronize()
         rq, rs = ref_quant(x)
@@ -149,6 +155,26 @@ def test_quant_bytes(n, k):
             .bool()
         )
         assert torch.equal(got_s[live], want_scales.view(-1)[live]), f"scales M={m}"
+        # independent of the reference rule: the boundary group round-trips exactly
+        row2 = codes.view(-1)[
+            torch.tensor(
+                [
+                    (2 // 16) * 16 * k
+                    + (c // 64) * 1024
+                    + ((c % 64) // 16) * 256
+                    + (2 % 16) * 16
+                    + c % 16
+                    for c in range(32)
+                ],
+                device="cuda",
+            )
+        ]
+        sbyte = rs[2, 0].item()  # equal to the kernel's byte (scales checked above)
+        assert (
+            sbyte == 1
+        ), f"boundary group byte {sbyte}, want 1 (clamp of ceil(log2(2^-120 / 448)) + 127)"
+        back = row2.view(dtypes.fp8).float() * 2.0 ** (sbyte - 127)
+        assert torch.equal(back, boundary), f"boundary group M={m}: scale byte {sbyte}"
 
 
 @needs_gfx950
@@ -175,6 +201,18 @@ def test_gemm(n, k):
         assert torch.all(out[m:] == 7.0), f"rows past M written, M={m}"
         rq, rs = ref_quant(x)
         ref = dequant(rq, rs) @ wd.T
+        # elementwise: one bf16 rounding of the output (2^-8 relative) plus fp32 summation order;
+        # outputs are O(10) here, so atol 0.05 covers the near-zero sums. No element may miss.
+        miss = checkAllclose(
+            ref,
+            y.float(),
+            rtol=1e-2,
+            atol=5e-2,
+            tol_err_ratio=0.0,
+            msg=f"M={m}",
+            printLog=False,
+        )
+        assert miss == 0, f"M={m}: {miss:.2%} of the elements outside tolerance"
         err = ((y.float() - ref).norm() / ref.norm()).item()
         assert err < 4e-3, f"M={m}: rel L2 {err:.2e}"  # bf16 output rounding ~2e-3
 
@@ -276,6 +314,11 @@ if __name__ == "__main__":
     )
     args = ap.parse_args()
     rc = pytest.main([__file__, "-q"])
-    if args.perf and rc == 0:
+    if (
+        args.perf
+        and rc == 0
+        and torch.cuda.is_available()
+        and get_gfx_runtime() == "gfx950"
+    ):
         perf()
     sys.exit(rc)

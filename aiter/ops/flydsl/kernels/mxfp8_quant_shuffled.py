@@ -15,8 +15,8 @@ Scales: [ceil(M / 32) * 32, K / 32] bytes, [M/32, K/256, klane 4, mlane 16, kpac
 A workgroup per 32-row x 256-K tile, 16 waves of one row pair each: a load covers 2 rows x 512
 contiguous bytes (lanes 0-31 row 2j, 32-63 row 2j + 1, a lane one 16-byte piece = 8 values, a 32-K
 group = 4 adjacent lanes), then the per-32 maximum on the packed bf16 patterns completed over the quad
-with two DPP shuffles, the scale byte clamp(ceil(log2(amax / 448)) + 127, 0, 254) (the Triton MXFP8
-quantizer's byte) and 8 codes per lane from ``v_cvt_scalef32_pk_fp8_bf16`` (round to nearest even). One
+with two DPP shuffles, the scale byte clamp(ceil(log2(amax / 448)) + 127, 1, 254) (the Triton MXFP8
+quantizer's byte above a block maximum of 1.75 * 2^-119) and 8 codes per lane from ``v_cvt_scalef32_pk_fp8_bf16`` (round to nearest even). One
 lane per group drops its scale byte into the tile's 256-byte chunk of the shuffled layout in LDS; after
 a barrier wave 0 stores the chunk.
 """
@@ -63,15 +63,16 @@ def _amax_bf16(dwords):
 
 def _e8m0_bf16(amax_bits):
     """(scale byte, conversion scale) of a block from the bf16 pattern of its maximum. The
-    byte is clamp(ceil(log2(max(amax, tiny) / 448)) + 127, 0, 254): with amax = 2^e * m,
+    byte is clamp(ceil(log2(amax / 448)) + 127, 1, 254): with amax = 2^e * m,
     ceil(log2(amax / 448)) = e - 8 + [m > 1.75], so it is the exponent field - 8 +
-    [mantissa > 0x60], which (a + 0x1F) >> 7 gives in one carry; zero, denormal and tiny
-    maxima land on 0. The conversion divides by 2^(byte - 127); byte 0 would make that a
-    denormal, so such a block (maximum below 2^-119) is converted with 2^-126 instead.
-    """
+    [mantissa > 0x60], which (a + 0x1F) >> 7 gives in one carry. Zero, denormal and tiny
+    maxima (below 1.75 * 2^-119) take byte 1, never 0, so the conversion scale 2^(byte - 127)
+    is always the scale the byte encodes (a byte-0 block would need 2^-127, a denormal the
+    conversion cannot take). Every block maximum above 1.75 * 2^-119 gets the Triton MXFP8
+    quantizer's byte."""
     t = (fx.Int32(amax_bits) + fx.Int32(0x1F)) >> 7
-    sb = _i32_max(t, fx.Int32(8)) - fx.Int32(8)
-    scale = ((_i32_max(t, fx.Int32(9)) - fx.Int32(8)) << 23).bitcast(fx.Float32)
+    sb = _i32_max(t, fx.Int32(9)) - fx.Int32(8)
+    scale = (sb << 23).bitcast(fx.Float32)
     return sb, scale
 
 

@@ -29,6 +29,7 @@ import functools
 
 import torch
 
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.mxfp8_gemm_decode import compile_mxfp8_gemm_decode
 from aiter.ops.flydsl.kernels.mxfp8_quant_shuffled import compile_mxfp8_quant_shuffled
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
@@ -78,7 +79,8 @@ def config(m: int, n: int, k: int):
 
 
 def supported(m: int, n: int, k: int) -> bool:
-    return config(m, n, k) is not None
+    """Whether ``mxfp8_decode_linear`` serves ``m`` rows of an N x K weight on this GPU (gfx950)."""
+    return get_gfx_runtime() == "gfx950" and config(m, n, k) is not None
 
 
 @functools.cache
@@ -110,7 +112,9 @@ def mxfp8_decode_linear(
     weight_scale: torch.Tensor,  # shuffle_weight_scale(row-major [N, K / 32] e8m0)
     out: torch.Tensor | None = None,  # [M, N] bf16
 ) -> torch.Tensor:
-    """``x @ W^T`` in bf16 for a supported (M, N, K); raises ValueError otherwise."""
+    """``x @ W^T`` in bf16 for a supported (M, N, K) on gfx950; raises ValueError otherwise."""
+    if not (x.is_cuda and get_gfx_runtime() == "gfx950"):
+        raise ValueError("mxfp8_decode_linear: gfx950 CUDA tensors only")
     m, k = x.shape
     n = weight.shape[0]
     cfg = config(m, n, k)
