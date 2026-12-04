@@ -368,6 +368,9 @@ class FusedStage1Knobs:
     # the tile, so they are not hoisted out of the persistent loop and reloaded from scratch between the output stores
     # (each reload's vmcnt(0) waits for the stores before it); all rows' LDS reads go first; the 4-lane max uses DPP.
     # Bit 1: SiLU as v_exp_f32 + v_rcp_f32 (no IEEE divide, no exp2 range fix).
+    # Bit 2: the accumulator staging pass ahead of it takes its lane offsets from the tile as well (64 LDS address
+    # vectors otherwise live across the persistent loop; spilled, each is reloaded with its own wait per tile).
+    # Bit 3: bit 2 in the kernels without the in-kernel shared expert only.
     epi_lean: int = 0
     xcd_n: bool = False
     pair_k: bool = False
@@ -2116,6 +2119,31 @@ def _tune_v41_flash_ep8_a8w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
     )
 
 
+def _tune_v41_flash_ep8_small_256_of_512(
+    config: MegaMoEConfig, config_512: MegaMoEConfig, quant: str
+) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4.1-Flash, the 256 token bucket of the 512-token runtime: 257..383 rows a rank pick it (the
+    nearest bucket) and run the 512-token kernel geometry. Measured on gfx950 at 320 and 376 rows a rank (uniform
+    routing, three hot experts on three ranks and on one rank).
+
+    A8W4: the 512 bucket's config. A4W4: the 512 bucket's shared_in knobs only (its producers on four XCDs and the
+    128-row shared tile); its pair unit, column halves and early GEMM2 lose without shared_in on uniform routing
+    and on hot experts spread over the ranks.
+    """
+    if quant != "a4w4":
+        return config_512
+    shared = config_512.fused_stage1
+    return replace(
+        config,
+        fused_stage1=replace(
+            config.fused_stage1,
+            shared_dispatch_cu=shared.shared_dispatch_cu,
+            shared_dispatch_xcd=shared.shared_dispatch_xcd,
+            shared_tile=shared.shared_tile,
+        ),
+    )
+
+
 def _tune_v41_flash_ep8_a4w4_large(
     config: MegaMoEConfig, bucket: int, mtpr: int
 ) -> MegaMoEConfig:
@@ -2193,6 +2221,19 @@ def _tune_v41_flash_ep8_a4w4_large(
             ),
         )
     return config
+
+
+def _tune_v41_flash_ep8_a8w4_large(
+    config: MegaMoEConfig, bucket: int, mtpr: int
+) -> MegaMoEConfig:
+    """A8W4 EP8 DeepSeek-V4.1-Flash large-input kernel on top of _tune_v41_flash_ep8_large: the smallest capacity
+    takes the A4W4 decode tune of its buckets (_tune_v41_flash_ep8_a4w4_large, its in-kernel shared expert
+    included), measured on gfx950 on recorded decode routing and uniform routing at 630 and 720 rows a rank."""
+    if mtpr > 1024 or bucket >= EP8_PREFILL_MIN_BUCKET:
+        return config
+    config = _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
+    # FP8 A operands take twice the registers: the GEMM1 epilogue's staging addresses stay out of the spill slots.
+    return replace(config, fused_stage1=replace(config.fused_stage1, epi_lean=11))
 
 
 def _tune_v41_flash_ep4_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -2371,6 +2412,8 @@ def _fused_config(
             return _tune_a4w4_large(config, layout, bucket, mtpr)
         if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
             return _tune_v4_pro_large(config, bucket)
+        if layout == V41_FLASH_EP8_LAYOUT:
+            return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
         return config
     block_m = _small_m_block_m(bucket, world_size)
     config = MegaMoEConfig(
@@ -2388,6 +2431,14 @@ def _fused_config(
         config = _tune_a4w4_small(config, layout, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT:
         config = _tune_v41_flash_ep8_a8w4_small(config, bucket)
+    if layout == V41_FLASH_EP8_LAYOUT and (bucket, mtpr) == (256, 512):
+        config = _tune_v41_flash_ep8_small_256_of_512(
+            config,
+            _fused_config(
+                512, mtpr, world_size, experts_per_rank, model_dim, inter_dim, quant
+            ),
+            quant,
+        )
     return config
 
 

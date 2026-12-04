@@ -1001,6 +1001,9 @@ class SiluQuantEpilogue:
         self._fused_v8 = fused_v8
         self._lean = bool(lean & 1)
         self._fast_silu = bool(lean & 2)
+        # bit 2: the accumulator staging pass takes its lane offsets from the tile as well (its 64 LDS address
+        # vectors are otherwise hoisted out of the persistent loop, spilled and reloaded one by one per tile).
+        self._acc_fresh = bool(lean & 4)
         # Default store cache policy; 17 (sc0|sc1) makes the outputs visible to
         # consumers on other CUs of the same kernel.
         self._out_cache_modifier = int(out_cache_modifier)
@@ -1093,6 +1096,9 @@ class SiluQuantEpilogue:
             out_rsrc = self._out_rsrc
 
         tx = fx.thread_idx.x
+        if const_expr(self._acc_fresh):
+            tile_zero = (tile_i32 < fx.Int32(0)).select(tile_i32, fx.Int32(0))
+            tx = (tx + tile_zero) & fx.Int32(self._num_waves * 64 - 1)
         wave = tx // fx.Int32(64)
         lane = tx % fx.Int32(64)
         l16 = lane % fx.Int32(16)
