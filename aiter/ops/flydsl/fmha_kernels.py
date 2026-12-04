@@ -33,7 +33,6 @@ import torch
 import torch.nn.functional as F
 
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_gfx942
-from .kernels.batch_prefill_gfx950 import build_batch_prefill
 from .kernels.fmha_gfx1201.flash_attn_func import (
     build_flash_attn_func_module,
     get_flash_attn_lds_bytes,
@@ -69,7 +68,6 @@ from .kernels.fmha_gfx1250.fmha_fwd_prefill_a16w16_m32x8 import (
 from .kernels.fmha_gfx1250.fmha_fwd_prefill_a16w16_m32x8 import (
     flash_attn_varlen_m32x8 as flash_attn_varlen_a16w16_gfx1250,
 )
-from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
 __all__ = [
     "flydsl_flash_attn_batch_fwd",
@@ -1092,9 +1090,7 @@ def flydsl_mha_batch_prefill(
     qkv_strides = (q.stride(0), q.stride(1)) + k_strides + v_strides
     if any(s % 8 or s > _INT32_MAX for s in qkv_strides):
         return None
-    if out is None:
-        out = q.new_empty((total_q, num_heads, head_dim))
-    elif (
+    if out is not None and (
         out.shape != q.shape
         or out.dtype != q.dtype
         or out.device != q.device
@@ -1120,8 +1116,18 @@ def flydsl_mha_batch_prefill(
         return None
     if page_size > 1 and kv_last_page_lens.numel() < batch:
         return None
+    # A workgroup reads a page id and gathers its first K tile before it checks its
+    # length, so an empty page table would be read out of bounds.
+    if kv_page_indices.numel() == 0:
+        return None
+    if out is None:
+        out = q.new_empty((total_q, num_heads, head_dim))
     if total_q == 0 or batch == 0:
         return out
+    # Imported here, not at module level, so a FlyDSL API change that breaks this
+    # kernel does not also break importing the other FlyDSL attention paths.
+    from .kernels.batch_prefill_gfx950 import build_batch_prefill
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
     # CK's batch prefill switch: fewer 128-row blocks than 80% of the CUs fall back to
     # 64-row tiles. At head_dim 256 a 128-row workgroup needs 290 registers, and 64 rows
