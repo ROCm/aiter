@@ -5,15 +5,16 @@
 every rank, as sglang's DP counts are): small_M up to ``small_max`` on the busiest rank,
 main up to ``main_max`` there and ``main_total`` over all ranks, large_M above (on
 MI308X, DeepSeek-V4.1-Flash EP4: about 4.4 ms per layer from 128 to 4096 rows per rank,
-against 3.5 ms on main while one rank prefills: 4096, 2, 2, 2). The thresholds are
-measured per (CUs, EP ranks, H, I, experts per rank, top-k) by
+against 3.5 ms on main while one rank prefills: 4096, 2, 2, 2). With ``hybrid`` (and an
+instance that has the hybrid path) every call small_M does not take runs the hybrid
+path. The thresholds are measured per (CUs, EP ranks, H, I, experts per rank, top-k) by
 ``bench_mega_moe_gfx942.py --tune``; a layer without a row takes the nearest one's.
 """
 
 from dataclasses import dataclass
 
-SMALL_M, MAIN, LARGE_M = "small_M", "main", "large_M"
-ROUTES = (SMALL_M, MAIN, LARGE_M)
+SMALL_M, MAIN, LARGE_M, HYBRID = "small_M", "main", "large_M", "hybrid"
+ROUTES = (SMALL_M, MAIN, LARGE_M, HYBRID)
 # Above any call: max_tok_per_rank is at most 16384.
 UNBOUNDED = 1 << 30
 
@@ -26,15 +27,19 @@ class RoutePolicy:
     small_max: int = UNBOUNDED
     main_max: int = 0
     main_total: int = UNBOUNDED
+    hybrid: bool = False
 
-    def pick(self, counts, *, small_rows=0, large=True):
+    def pick(self, counts, *, small_rows=0, large=True, hybrid=False):
         """The path of a call whose ranks pass ``counts`` rows (no rows: one padding
-        row); ``small_rows``: small_M's capacity (0: none); ``large``: large_M may run.
+        row); ``small_rows``: small_M's capacity (0: none); ``large`` / ``hybrid``:
+        large_M / the hybrid path may run.
         """
         rows = [max(int(c), 1) for c in counts]
         busiest, total = max(rows), sum(rows)
         if busiest <= min(self.small_max, small_rows):
             return SMALL_M
+        if hybrid and self.hybrid:
+            return HYBRID
         if large and (busiest > self.main_max or total > self.main_total):
             return LARGE_M
         return MAIN
@@ -47,8 +52,13 @@ _TUNED = {
     # documents fit the same), the experts placed by load. The main path wins up to
     # 12290 rows over the ranks (4096 x 3 + 2: 6.0 vs 6.5 ms) and wherever one rank
     # prefills (8192, 2, 2, 2: 5.4 vs 6.2 ms); large_M from 16384 (8192, 8192, 2, 2:
-    # 7.9 vs 8.1 ms). Uniform routing would move the bound to about 10.7k rows.
-    (80, 4, 5120, 2304, 96, 6): RoutePolicy(512, UNBOUNDED, 14338)
+    # 7.9 vs 8.1 ms). Uniform routing would move the bound to about 10.7k rows. The
+    # hybrid path beats both past small_M (bench_mega_moe_gfx942.py, 8 layers, top-6
+    # from the random-token and LongBench-v2 distributions, experts placed by load):
+    # 4096 x 4 by 16-20% (5.9 / 6.0 vs 7.4 / 7.1 ms), 4096 x 3 + 2 by 15-18%, 1024 x 4
+    # by 6-11% and 520 x 4 by 3-8% (against main); 4096, 2, 2, 2 by 1-2% (520, 2, 2, 2:
+    # 0.7% slower).
+    (80, 4, 5120, 2304, 96, 6): RoutePolicy(512, UNBOUNDED, 14338, hybrid=True)
 }
 # The devices' defaults (not measured for the layer): on MI300X / MI325X large_M is
 # faster than the main path from about 1000 tokens per rank (DeepSeek-V4-Flash, 8 ranks,

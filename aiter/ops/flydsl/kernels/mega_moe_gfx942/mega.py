@@ -22,7 +22,7 @@ from .atomic import (
     lane0_add,
     load_i32_global_agent,
 )
-from .comm import QUEUES, layout, row_bits
+from .comm import QUEUES, SCHED_EXPECTED, SCHED_QEND, SCHED_TASKS, layout, row_bits
 from .hw import _opaque_tx, _readlane, kernel_launcher, reload_kernargs
 from .hw import _u as _uniform
 from .mem import _load_i32, _rsrc_of, _store, buffer_rsrc_at, raw_load, raw_store
@@ -77,6 +77,7 @@ def mega_kernel(
     setup=None,
     prefetch=False,
     small_chunks=False,
+    tasks=False,
     attrs=None,
 ):
     """The mega kernel's launcher (512 threads per workgroup, about one per CU).
@@ -86,6 +87,8 @@ def mega_kernel(
     arguments ``a``, ``tid`` / ``lane`` / ``wave``, ``lds``, ``sched``, ``rows_cap``,
     ``state`` (``setup(lds)``) and ``prefetch_hook()``; a task returns the ticket it
     took in its epilogue (-1: none). ``wide``: receive rows or a2 past 2 GiB.
+    ``tasks`` (hybrid): a queue runs the tasks of sched's task list (``comm``) and
+    ``block`` is a task (its first block * 2 + large), ``expert`` its first block's.
     """
     # A closure value: FlyDSL's cache key holds closure scalars but not the module
     # globals that nested functions read.
@@ -115,14 +118,25 @@ def mega_kernel(
         sched = fx.Int64(fx.ptrtoint(a["pSched"]))
         rows_cap = a["num_blocks"] * block_m
 
-        valid_rows = _uniform(_load_i32(_rsrc_of(a["pNumValid"], 4), 0))
-        blocks = (valid_rows + (block_m - 1)) // block_m
-        blocks = (blocks < a["num_blocks"]).select(blocks, a["num_blocks"])
+        if const_expr(tasks):
 
-        def queue_layout(queue):
-            """(first block, block stride, blocks) of a queue."""
-            first = blocks * queue // queues
-            return first, 1, blocks * (queue + 1) // queues - first
+            def queue_layout(queue):
+                """(first task, 1, tasks) of a queue: prep's task ends."""
+                rsrc = _rsrc_of(a["pSched"], (SCHED_QEND + queues) * 4)
+                end = _uniform(_load_i32(rsrc, (SCHED_QEND + queue) * 4))
+                first = _uniform(_load_i32(rsrc, (SCHED_QEND - 1 + queue) * 4))
+                first = (queue > 0).select(first, fx.Int32(0))
+                return first, 1, end - first
+
+        else:
+            valid_rows = _uniform(_load_i32(_rsrc_of(a["pNumValid"], 4), 0))
+            blocks = (valid_rows + (block_m - 1)) // block_m
+            blocks = (blocks < a["num_blocks"]).select(blocks, a["num_blocks"])
+
+            def queue_layout(queue):
+                """(first block, block stride, blocks) of a queue."""
+                first = blocks * queue // queues
+                return first, 1, blocks * (queue + 1) // queues - first
 
         def queue_tasks(queue):
             return queue_producers + unit * pair * (
@@ -422,15 +436,26 @@ def mega_kernel(
                 )
                 # An odd last block leaves its pair partner's tasks empty.
                 if local < own:
+                    task, first_block = block, block
+                    if const_expr(tasks):
+                        # the task list entry: first block * 2 + large
+                        nb = a["num_blocks"]
+                        task_list = _rsrc_of(
+                            a["pSched"], (SCHED_EXPECTED + (SCHED_TASKS + 1) * nb) * 4
+                        )
+                        at = SCHED_EXPECTED + SCHED_TASKS * nb + block
+                        task = _uniform(_load_i32(task_list, at * 4))
+                        first_block = task >> 1
                     expert = _uniform(
                         _load_i32(
-                            _rsrc_of(a["pExpertIds"], a["num_blocks"] * 4), block * 4
+                            _rsrc_of(a["pExpertIds"], a["num_blocks"] * 4),
+                            first_block * 4,
                         )
                     )
                     if is_gate:
-                        next_ticket = gate(t, block, tile, expert)
+                        next_ticket = gate(t, task, tile, expert)
                     else:
-                        next_ticket = down(t, block, tile, expert)
+                        next_ticket = down(t, task, tile, expert)
             return next_ticket
 
         def rebind():

@@ -6,7 +6,10 @@ or lives in the uncached MORI heap; a flag is stored after the stores it guards
 completed and polled with system-scope loads. The epoch is ``calls[0] + 1`` (finish
 advances it). ``ws``: counts [NPES][E_GLOBAL], flags [2][NPES], arrived [blocks];
 ``sched``: 8 ticket counters, then per block its expected routes, GEMM1 tiles done and
-large_M's scale flag.
+large_M's scale flag. The hybrid path (blocks of 128 rows, ``tail_min``) also keeps in
+``sched`` its queues' task ends [8] (at 8) and its task list [blocks] (after the scale
+flags): an expert's rows run as 256-row large_M tasks, two blocks each, and a tail of
+at most ``tail_min`` rows as 128-row main tasks; a task is ``first block * 2 + large``.
 """
 
 import flydsl.compiler as flyc
@@ -32,6 +35,10 @@ from .protocol import ws_layout
 
 QUEUES = 8  # the mega kernel's task queues (one per XCD, two per XCD on MI308X)
 SCHED_EXPECTED = 16
+# hybrid: sched[SCHED_QEND + q] = the end of queue q's tasks; the task list after the
+# expected rows, GEMM1 tiles done and scale flags (SCHED_EXPECTED + SCHED_TASKS * blocks)
+SCHED_QEND = QUEUES
+SCHED_TASKS = 3
 # Send-order keys: a route's block position in its destination's queue (last: later).
 MAX_KEYS = 64
 # Routes per prep thread with their loads issued together; plan routes per thread.
@@ -48,6 +55,16 @@ def row_bits(e_global, wide):
     """send_info's row bits: ROW_BITS, or with wide receive rows (past 2 GiB) every bit
     the global expert and the sign (-1: not sent) leave."""
     return 31 - (e_global - 1).bit_length() if wide else ROW_BITS
+
+
+def hybrid_split(rows, tail_min):
+    """(large_M tasks, main tasks) of an expert's ``rows`` on the hybrid path: a 256-row
+    task per full 256 rows and for a tail past ``tail_min`` rows, else a 128-row task
+    per 128 rows of the tail."""
+    tail = rows & 255
+    big = tail > tail_min
+    one, zero = fx.Int32(1), fx.Int32(0)
+    return (rows >> 8) + big.select(one, zero), big.select(zero, (tail + 127) >> 7)
 
 
 @flyc.jit
@@ -107,7 +124,9 @@ def layout(E_LOCAL, NPES):
     (``protocol.ws_layout``); the plan tables prep writes (PLAN_*: totals, fewest routes
     from one source, expert bases + rows per destination, the destinations' 8 queue
     starts and block count [NPES][9], each send key's first position and cursor); prep's
-    LDS (P_*) and plan's (L_*)."""
+    LDS (P_*) and plan's (L_*). The hybrid path's per local expert first task and
+    large_M tasks follow the plan tables (PLAN_TASK_*, not in plan's LDS) and prep's LDS
+    (P_TBASE, P_NL)."""
     E_GLOBAL, CFLAG, FFLAG, ARRIVED = ws_layout(E_LOCAL, NPES)
     o = {"E_GLOBAL": E_GLOBAL, "CFLAG": CFLAG, "FFLAG": FFLAG, "ARRIVED": ARRIVED}
     o["PLAN_MIN"] = E_GLOBAL
@@ -116,6 +135,9 @@ def layout(E_LOCAL, NPES):
     o["PLAN_KEY_BASE"] = o["PLAN_QSTART"] + NPES * 9
     o["PLAN_KEY_CURSOR"] = o["PLAN_KEY_BASE"] + MAX_KEYS
     o["PLAN_INTS"] = o["PLAN_KEY_CURSOR"] + MAX_KEYS
+    o["PLAN_TASK_BASE"] = o["PLAN_INTS"]
+    o["PLAN_TASK_NL"] = o["PLAN_TASK_BASE"] + E_LOCAL
+    o["PLAN_TASK_INTS"] = o["PLAN_TASK_NL"] + E_LOCAL
     o["P_HIST"] = 0
     o["P_COUNTS"] = E_GLOBAL
     o["P_BASE"] = o["P_COUNTS"] + NPES * E_GLOBAL
@@ -124,6 +146,9 @@ def layout(E_LOCAL, NPES):
     o["P_QSTART"] = o["P_MIN"] + E_GLOBAL
     o["P_KEY_HIST"] = o["P_QSTART"] + NPES * 9
     o["P_INTS"] = o["P_KEY_HIST"] + MAX_KEYS
+    o["P_TBASE"] = o["P_INTS"]
+    o["P_NL"] = o["P_TBASE"] + E_LOCAL
+    o["P_TASK_INTS"] = o["P_NL"] + E_LOCAL
     o["L_KEY_COUNT"] = o["PLAN_INTS"]
     o["L_KEY_NEXT"] = o["L_KEY_COUNT"] + MAX_KEYS
     o["L_COUNTS"] = o["L_KEY_NEXT"] + MAX_KEYS
@@ -194,11 +219,12 @@ def _route_key(g, row, s_cap, lds, qstart, E_LOCAL, block_m):
     return (row >= s_cap).select(fx.Int32(MAX_KEYS - 1), key)
 
 
-def compile_ep_prep(E_LOCAL, NPES, *, block_m):
+def compile_ep_prep(E_LOCAL, NPES, *, block_m, tail_min=None):
     """One workgroup of 1024 threads per rank: route_idx [T*TOPK] (each route's rank
     among this rank's routes to its expert), the count exchange, num_valid [1] (rows
     this rank receives, capped at s_cap) and the plan tables (blocks of ``block_m``
-    rows)."""
+    rows). ``tail_min`` (the hybrid path, 128-row blocks): also this rank's experts'
+    first tasks and large_M tasks (PLAN_TASK_*) and its queues' task ends (sched)."""
     o = layout(E_LOCAL, NPES)
     E_GLOBAL, CFLAG, ARRIVED = o["E_GLOBAL"], o["CFLAG"], o["ARRIVED"]
     PLAN_MIN, PLAN_BASE, PLAN_QSTART = o["PLAN_MIN"], o["PLAN_BASE"], o["PLAN_QSTART"]
@@ -206,10 +232,16 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m):
     P_HIST, P_COUNTS, P_BASE = o["P_HIST"], o["P_COUNTS"], o["P_BASE"]
     P_TOTAL, P_MIN, P_QSTART = o["P_TOTAL"], o["P_MIN"], o["P_QSTART"]
     P_KEY_HIST, P_INTS = o["P_KEY_HIST"], o["P_INTS"]
+    P_TBASE, P_NL = o["P_TBASE"], o["P_NL"]
+    PLAN_TASK_BASE, PLAN_TASK_NL = o["PLAN_TASK_BASE"], o["PLAN_TASK_NL"]
+    tasks = tail_min is not None
+    LDS_INTS = o["P_TASK_INTS"] if tasks else P_INTS
     # A thread per global expert; the count rows in passes of the workgroup.
     COUNTS = NPES * E_GLOBAL
     COUNT_PASSES = (COUNTS + PREP_THREADS - 1) // PREP_THREADS
     assert E_GLOBAL + NPES <= PREP_THREADS and NPES * 9 <= PREP_THREADS
+    # A partial large_M task holds rows of both its blocks.
+    assert not tasks or (block_m == 128 and 128 <= tail_min < 256), (block_m, tail_min)
     _mega_row = _mega_row_fn(E_GLOBAL, P_COUNTS, NPES)
 
     def round_block(rows):
@@ -218,7 +250,7 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m):
 
     @fx.struct
     class Shared:
-        words: fx.Array[fx.Int32, P_INTS, 16]
+        words: fx.Array[fx.Int32, LDS_INTS, 16]
 
     def ep_prep_kernel(
         pTopkIds: fx.Pointer,
@@ -308,7 +340,8 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m):
         for b in range(tid, blocks, PREP_THREADS):
             _store(pSched, SCHED_EXPECTED + blocks + fx.Int32(b), 0)
             _store(pSched, SCHED_EXPECTED + 2 * blocks + fx.Int32(b), 0)
-        if tid < SCHED_EXPECTED:
+        # the ticket counters (the hybrid queue ends are written below)
+        if tid < (QUEUES if tasks else SCHED_EXPECTED):
             _store(pSched, tid, 0)
         gpu.barrier()
         # Plan tables, and each destination's 8 queue starts (its blocks split in
@@ -364,24 +397,55 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m):
         if tid == 0:
             my_rows = lds[P_BASE + E_GLOBAL + me]
             _store(pNumValid, 0, _min(my_rows, s_cap))
+        if const_expr(tasks):
+            # Hybrid: this rank's experts' first tasks and large_M tasks, then each
+            # queue's task end (the tasks whose first block precedes the next queue's).
+            if tid < E_LOCAL:
+                first = fx.Int32(0)
+                for k in range_constexpr(E_LOCAL - 1):
+                    nl, nm = hybrid_split(lds[P_TOTAL + me * E_LOCAL + k], tail_min)
+                    first = first + (tid > k).select(nl + nm, fx.Int32(0))
+                nl, _ = hybrid_split(lds[P_TOTAL + me * E_LOCAL + tid], tail_min)
+                _store(lds, P_TBASE + tid, first)
+                _store(lds, P_NL + tid, nl)
+                _store(pPlan, PLAN_TASK_BASE + tid, first)
+                _store(pPlan, PLAN_TASK_NL + tid, nl)
+            gpu.barrier()
+            if tid < QUEUES:
+                end_row = lds[P_QSTART + me * 9 + tid + 1] * block_m
+                # the last local expert whose rows start at or before end_row
+                e = fx.Int32(0)
+                for k in range_constexpr((E_LOCAL - 1).bit_length() - 1, -1, -1):
+                    step = e + (1 << k)
+                    at = _min(step, fx.Int32(E_LOCAL - 1))
+                    start = lds[P_BASE + me * E_LOCAL + at]
+                    e = ((step < E_LOCAL) & (start <= end_row)).select(step, e)
+                g = me * E_LOCAL + e
+                nl, nm = hybrid_split(lds[P_TOTAL + g], tail_min)
+                j = _div_pow2(end_row - lds[P_BASE + g], block_m)  # e's blocks before
+                ahead = _min(nl, (j + 1) >> 1) + fx.max(
+                    _min(j - 2 * nl, nm), fx.Int32(0)
+                )
+                _store(pSched, SCHED_QEND + tid, lds[P_TBASE + e] + ahead)
 
     return kernel_launcher(ep_prep_kernel, threads=PREP_THREADS, grid=1)
 
 
-def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False):
+def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False, tasks=False):
     """Routing plan, a workgroup of 256 threads per slice of this rank's routes:
     send_route / send_info [T*TOPK] sorted by send key (the block's position in its
     destination's queue), each slice's routes at their key's base plus a range taken
     from the key's cursor; info = row | global expert << row_bits(E_GLOBAL, wide), -1
     for no route or past s_cap. Then this rank's blocks: gu_ids, expert_ids, the
     expected rows (sched) and down_ids -1 for padding rows. An expert's rows interleave
-    the sources (_mega_row)."""
+    the sources (_mega_row). ``tasks``: also the hybrid path's task list (sched)."""
     o = layout(E_LOCAL, NPES)
     E_GLOBAL, PLAN_MIN, PLAN_BASE = o["E_GLOBAL"], o["PLAN_MIN"], o["PLAN_BASE"]
     PLAN_QSTART, PLAN_KEY_BASE = o["PLAN_QSTART"], o["PLAN_KEY_BASE"]
     PLAN_KEY_CURSOR, PLAN_INTS = o["PLAN_KEY_CURSOR"], o["PLAN_INTS"]
     L_KEY_COUNT, L_KEY_NEXT, L_INTS = o["L_KEY_COUNT"], o["L_KEY_NEXT"], o["L_INTS"]
     L_COUNTS, COUNTS = o["L_COUNTS"], NPES * E_GLOBAL
+    PLAN_TASK_BASE, PLAN_TASK_NL = o["PLAN_TASK_BASE"], o["PLAN_TASK_NL"]
     _mega_row = _mega_row_fn(E_GLOBAL, L_COUNTS, NPES)
     # A closure value, in FlyDSL's cache key (module globals are not).
     info_row_bits = row_bits(E_GLOBAL, wide)
@@ -486,6 +550,19 @@ def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False):
             if tid == 0:
                 _store(pExpertIds, block, e)
                 _store(pSched, SCHED_EXPECTED + block, block_n)
+                if const_expr(tasks):
+                    # Hybrid: a block starting a task writes it (prep's PLAN_TASK_*):
+                    # a large_M task per two blocks first, then main tasks.
+                    j = block - _div_pow2(lds[PLAN_BASE + block_g], block_m)
+                    nl = pPlan[PLAN_TASK_NL + e]
+                    at = pPlan[PLAN_TASK_BASE + e] + (
+                        SCHED_EXPECTED + SCHED_TASKS * _div_pow2(s_cap, block_m)
+                    )
+                    if j < 2 * nl:
+                        if (j & 1) == 0:
+                            _store(pSched, at + (j >> 1), block * 2 + 1)
+                    else:
+                        _store(pSched, at + j - nl, block * 2)
             pos = first_row + tid
             if const_expr(block_m < PLAN_THREADS):
                 if tid < block_m:  # the threads past a block's rows write nothing

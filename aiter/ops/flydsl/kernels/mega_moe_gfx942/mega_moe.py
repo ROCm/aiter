@@ -24,7 +24,7 @@ import torch
 
 from . import weights as _weights
 from .protocol import BUFFER_BYTES_MAX, EP_SIZES, layer_takes
-from .routes import LARGE_M, MAIN, ROUTES, SMALL_M, RoutePolicy, policy_for
+from .routes import HYBRID, LARGE_M, MAIN, ROUTES, SMALL_M, RoutePolicy, policy_for
 
 # gfx942 GPUs, CUs -> XCDs (the grids and the 8 per-XCD task queues follow them)
 _XCDS = {304: 8, 80: 4}
@@ -68,9 +68,10 @@ class MegaMoEGfx942:
     """One rank's EP4 / EP8 a8w4 MoE layer (construction is collective); a call runs on
     the current stream (or ``stream``) of the layer's device. ``small_m_enabled`` builds
     small_M (up to max(``small_m_mtprs``) tokens per rank), ``large_m_enabled`` large_M
-    next to the main path; both off by default. A call without counts runs large_M, or
-    main after ``set_large_m_enabled(False)``. ``check_route`` (debugging) has every
-    call compare the ranks' paths first."""
+    next to the main path, ``hybrid_enabled`` the hybrid path (``hybrid.py``; ``route``
+    picks it where ``route_policy.hybrid``); all off by default. A call without counts
+    runs large_M, or main after ``set_large_m_enabled(False)``. ``check_route``
+    (debugging) has every call compare the ranks' paths first."""
 
     def __init__(
         self,
@@ -92,6 +93,7 @@ class MegaMoEGfx942:
         small_m_mtprs=(128,),
         small_m_enabled=False,
         large_m_enabled=False,
+        hybrid_enabled=False,
         route_policy=None,
         check_route=False,
     ):
@@ -157,15 +159,18 @@ class MegaMoEGfx942:
         large_on = bool(large_m_enabled)
         small_mtpr = max(int(m) for m in small_m_mtprs) if small_m_enabled else 0
         rows = self._check_capacities(layer, large_on, small_mtpr)
-        self._large, shared = None, None
-        if large_on:
+        self._large, self._hybrid, shared = None, None, None
+        if large_on or hybrid_enabled:
             tokens = 1 << layer.token_shift
             shared = RowBuffers(rows, tokens, self.model_dim, self.inter_dim)
-            self._large = ExtendRuntime(layer, True, shared)
+        if large_on:
+            self._large = ExtendRuntime(layer, "large", shared)
         # the path of calls without counts; set_large_m_enabled's last choice, if any
         self._large_on, self._large_choice = self._large is not None, None
         # next to large_M on its buffers, else on its own
-        self._main = ExtendRuntime(layer, False, shared)
+        self._main = ExtendRuntime(layer, "main", shared)
+        if hybrid_enabled:
+            self._hybrid = ExtendRuntime(layer, "hybrid", shared)
         self._small, self._small_mtpr = None, small_mtpr
         if small_m_enabled:
             from .small_m import SmallMRuntime
@@ -177,9 +182,9 @@ class MegaMoEGfx942:
         allocation -> the receive rows the extend paths need."""
         from .host import ExtendRuntime
 
-        rows = ExtendRuntime.check_capacity(layer, False)
+        rows = ExtendRuntime.check_capacity(layer, "main")
         if large_on:
-            rows = max(rows, ExtendRuntime.check_capacity(layer, True))
+            rows = max(rows, ExtendRuntime.check_capacity(layer, "large"))
         if small_mtpr:
             from .small_m import SmallMRuntime
 
@@ -257,6 +262,10 @@ class MegaMoEGfx942:
     def large_m_available(self):
         return self._large is not None
 
+    @property
+    def hybrid_available(self):
+        return self._hybrid is not None
+
     def set_large_m_enabled(self, enabled):
         """MegaMoEV2's switch between large_M and the main path for calls without counts
         (False also keeps large_M out of ``route``'s picks); the same on every rank."""
@@ -265,10 +274,10 @@ class MegaMoEGfx942:
         self._large_on = self._large_choice = bool(enabled)
 
     def route(self, counts=None, *, max_tokens=None, prequant=False):
-        """The path (``routes.SMALL_M``, ``MAIN`` or ``LARGE_M``) ``forward`` (with
-        ``prequant``: ``forward_prequant``, no small_M) runs a call on:
-        ``route_policy``'s pick for ``counts``, every EP rank's rows (the same list on
-        every rank), or for ``max_tokens`` on every rank (MegaMoEV2's form); neither:
+        """The path (``routes.SMALL_M``, ``MAIN``, ``LARGE_M`` or ``HYBRID``)
+        ``forward`` (with ``prequant``: ``forward_prequant``, no small_M) runs a call
+        on: ``route_policy``'s pick for ``counts``, every EP rank's rows (the same list
+        on every rank), or for ``max_tokens`` on every rank (MegaMoEV2's form); neither:
         the instance's path.
         """
         if counts is None and max_tokens is None:
@@ -280,7 +289,10 @@ class MegaMoEGfx942:
         counts = self._counts(counts)
         small = 0 if prequant or self._small is None else self._small_mtpr
         large = self._large is not None and self._large_choice is not False
-        return self.route_policy.pick(counts, small_rows=small, large=large)
+        hybrid = self._hybrid is not None
+        return self.route_policy.pick(
+            counts, small_rows=small, large=large, hybrid=hybrid
+        )
 
     def _counts(self, counts):
         counts = [int(c) for c in counts]
@@ -315,6 +327,8 @@ class MegaMoEGfx942:
             )
         if route == LARGE_M and self._large is None:
             raise ValueError("large_M is not built (large_m_enabled)")
+        if route == HYBRID and self._hybrid is None:
+            raise ValueError("the hybrid path is not built (hybrid_enabled)")
         if self._check_routes:
             self._check_route(route)
         return route, busiest
@@ -401,10 +415,13 @@ class MegaMoEGfx942:
             )
         with _on(stream):
             ids, w = self._routes(x_bf16, topk_ids, wts)
-            path = self._large if route == LARGE_M else self._main
-            return path.forward(x_bf16, ids, w, self._W)
+            return self._extend(route).forward(x_bf16, ids, w, self._W)
 
     __call__ = forward
+
+    def _extend(self, route):
+        """The ExtendRuntime of a path other than small_M."""
+        return {LARGE_M: self._large, HYBRID: self._hybrid}.get(route, self._main)
 
     def forward_prequant(
         self,
@@ -438,8 +455,7 @@ class MegaMoEGfx942:
         route, _ = self._pick(T, counts, max_tokens, route, prequant=True)
         with _on(stream):
             ids, w = self._routes(x_q, topk_ids, wts)
-            path = self._large if route == LARGE_M else self._main
-            return path.forward(x_q, ids, w, self._W, x_scale)
+            return self._extend(route).forward(x_q, ids, w, self._W, x_scale)
 
     def forward_small_m(
         self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True

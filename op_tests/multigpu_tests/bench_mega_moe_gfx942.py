@@ -53,6 +53,7 @@ CONFIGS = {
     "small+main": ("small", "main"),
     "main": ("main", "main"),
     "large": ("large", "large"),
+    "hybrid": ("small", "hybrid"),  # extend steps on the hybrid path
     "auto": ("auto", "auto"),  # the path route_policy (or --policy) picks
     "sglang#2": ("small", "large"),  # sglang again: the measurement's noise
 }
@@ -214,16 +215,25 @@ def _bench(rank, args):
         tuple(t.clone() for t in weights) for _ in range(args.copies - 1)
     ]
     policy = RoutePolicy(*args.policy) if args.policy else None
+    if args.hybrid_tail_min is not None:
+        from aiter.ops.flydsl.kernels.mega_moe_gfx942 import host
 
-    def layer(mtpr, small, large):
-        return tm._layer(rank, weights, mtpr, small, large, args.decode_mtpr, policy)
+        host.HYBRID_TAIL_MIN = args.hybrid_tail_min
 
-    # path: (instance, call). small_M, large_M and the main path (on large_M's buffers,
-    # picked per call by set_large_m_enabled) on one instance; main128 on another.
+    def layer(mtpr, small, large, hybrid=False):
+        return tm._layer(
+            rank, weights, mtpr, small, large, args.decode_mtpr, policy, hybrid
+        )
+
+    # path: (instance, call). small_M, large_M, the main path (on large_M's buffers,
+    # picked per call by set_large_m_enabled) and the hybrid path (for auto: where the
+    # policy takes it) on one instance; main128 on another.
     paths = {p for c in args.configs for p in CONFIGS[c]}
     if args.tune:
         paths = {"small", "main", "large"}
-    sl = layer(MTPR, True, True) if paths & {"small", "large", "main", "auto"} else None
+    on_sl = {"small", "large", "main", "auto", "hybrid"}
+    hybrid = bool(paths & {"auto", "hybrid"})
+    sl = layer(MTPR, True, True, hybrid) if paths & on_sl else None
 
     def extend(large):
         def call(m, x, w, i, rows):
@@ -248,6 +258,7 @@ def _bench(rank, args):
         "large": (sl, extend(True)),
         "main": (sl, extend(False)),
         "auto": (sl, auto),
+        "hybrid": (sl, lambda m, x, w, i, rows: m.forward(x, w, i, route="hybrid")),
     }
     if "main128" in paths:
         run_path["main128"] = (
@@ -603,6 +614,13 @@ def main():
         "--tune",
         action="store_true",
         help="time each path on every case and fit a RoutePolicy",
+    )
+    parser.add_argument(
+        "--hybrid-tail-min",
+        type=int,
+        default=None,
+        help="rows of an expert's tail past which the hybrid path runs it as a "
+        "large_M task (default: host.HYBRID_TAIL_MIN)",
     )
     args = parser.parse_args()
     _use_model(args)

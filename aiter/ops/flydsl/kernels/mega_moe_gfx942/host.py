@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Host side: compiled launchers (one per builder, device and key), MORI symmetric
-buffers, and ``ExtendRuntime``, the main path and large_M of one rank."""
+buffers, and ``ExtendRuntime``, the main path, large_M or the hybrid path of one rank.
+"""
 
 import functools
 from dataclasses import dataclass
@@ -19,6 +20,13 @@ from .mega import OOB_OFFSET, mega_grid
 # 512 tokens per rank and 2-4% slower at 8192 and all-to-one; lag 1 or 3 is within 1.5%
 # of 2.
 PRODUCERS, LAG = 16, 2
+# The hybrid path: an expert's tail of more than this many rows (past its full 256s) runs
+# as one large_M task, a shorter one as main tasks. MI308X (EP4 DeepSeek-V4.1-Flash): a
+# 256-row large_M task costs about 42.5 + 0.03 rows us, a main task 32 / 17 / 10 us at
+# 128 / 64 / 32 rows, so main is cheaper up to about 160 rows. Measured on 7 extend steps
+# x 3 routings: 192 within 0.5% of 160, 128 and 224 1-1.5% slower.
+HYBRID_TAIL_MIN = 160
+KINDS = ("main", "large", "hybrid")
 
 
 @functools.cache
@@ -151,23 +159,25 @@ class RowBuffers:
 
 
 class ExtendRuntime:
-    """The main path (``large`` False) or large_M of one rank: quant, prep, plan, the
-    mega kernel and finish per call on the current stream; ``rows``: a ``RowBuffers``
-    shared with the other path. Construction is collective."""
+    """The main path, large_M or the hybrid path (``kind``, one of KINDS) of one rank:
+    quant, prep, plan, the mega kernel and finish per call on the current stream;
+    ``rows``: a ``RowBuffers`` shared with the other paths. Construction is
+    collective."""
 
     @staticmethod
-    def block_m(large):
+    def block_m(kind):
         from .large_m.kloop import SORT_BLOCK_M
         from .main import BLOCK_M
 
-        return SORT_BLOCK_M if large else BLOCK_M
+        assert kind in KINDS, kind
+        return SORT_BLOCK_M if kind == "large" else BLOCK_M
 
     @staticmethod
-    def check_capacity(layer, large):
+    def check_capacity(layer, kind):
         """-> the worst-case receive rows (every route to this rank, plus a partial
         block per expert); refuses rows past send_info's row field or routes past the
         plan."""
-        bm = ExtendRuntime.block_m(large)
+        bm = ExtendRuntime.block_m(kind)
         tcap = 1 << layer.token_shift
         rows = layer.world_size * tcap * layer.topk + layer.e_local * bm
         s_cap = -(-rows // bm) * bm
@@ -184,12 +194,13 @@ class ExtendRuntime:
             )
         return s_cap
 
-    def __init__(self, layer, large, rows=None):
+    def __init__(self, layer, kind, rows=None):
         L, H, I = layer, layer.model_dim, layer.inter_dim
-        self.layer, self.large = L, large
-        bm = self.block_m(large)
+        self.layer, self.kind = L, kind
+        large, hybrid = kind == "large", kind == "hybrid"
+        bm = self.block_m(kind)
         self.tcap = tcap = 1 << L.token_shift
-        self.s_cap = S = self.check_capacity(L, large)
+        self.s_cap = S = self.check_capacity(L, kind)
         self.nblk = S // bm
         # Rows or a2 past one descriptor's i32 offsets or send_info's row field: the
         # kernels address them per block and the plan packs wide rows.
@@ -225,30 +236,42 @@ class ExtendRuntime:
             "pPeerW": tab["recv_w"],
             "pPeerWs": tab["ws"],
             "pWs": self.ws,
-            "pSched": zeros(comm.SCHED_EXPECTED + 3 * self.nblk),
+            # hybrid: also the queues' task ends and the task list
+            "pSched": zeros(comm.SCHED_EXPECTED + (4 if hybrid else 3) * self.nblk),
             "pNumValid": zeros(1),
             "pExpertIds": zeros(self.nblk),
             "pGuIds": zeros(S),
             "pSendRoute": zeros(routes),
             "pSendInfo": zeros(routes),
             "pRouteIdx": zeros(routes),
-            "pPlan": zeros(o["PLAN_INTS"]),
+            "pPlan": zeros(o["PLAN_TASK_INTS" if hybrid else "PLAN_INTS"]),
             "pCalls": zeros(1),
             "me": L.rank,
             "num_blocks": self.nblk,
             "s_cap": S,
             "num_slices": PRODUCERS * 8,
         }
-        if large:
+        if large or hybrid:
             # GateUp's A scales, transposed block by block from recv_scale
             scale_t = torch.empty((H // 128, S), dtype=torch.float32, device=dev)
             self.args["pRecvScaleT"] = scale_t
+        if hybrid:
+            # the large tasks' a2 scales [I/128, rows], beside the main tasks' [rows,
+            # I/128] in pA2Scale
+            a2s_t = torch.empty((I // 128, S), dtype=torch.float32, device=dev)
+            self.args["pA2ScaleT"] = a2s_t
         d, npes, e_local = dev.index, L.world_size, L.e_local
         ep = {"E_LOCAL": e_local, "NPES": npes}
+        tasks = {"tail_min": HYBRID_TAIL_MIN} if hybrid else {}
         self.quant_k = launcher(comm.mega_quant_kernel, d, H=H)
-        self.prep_k = launcher(comm.compile_ep_prep, d, **ep, block_m=bm)
+        self.prep_k = launcher(comm.compile_ep_prep, d, **ep, block_m=bm, **tasks)
         self.plan_k = launcher(
-            comm.compile_ep_plan, d, **ep, block_m=bm, wide=self.wide
+            comm.compile_ep_plan,
+            d,
+            **ep,
+            block_m=bm,
+            wide=self.wide,
+            **({"tasks": True} if hybrid else {}),
         )
         self.finish_k = launcher(comm.mega_finish_kernel, d, **ep)
         key = {
@@ -266,13 +289,15 @@ class ExtendRuntime:
         }
         if large:
             from .large_m import mega as engine
+        elif hybrid:
+            from . import hybrid as engine
         else:
             from . import main as engine
         self.mega_k = self.mega_big_k = launcher(engine.build_kernel, d, **key)
         # main: from BLOCK_M * E_LOCAL / 8 tokens (an expert's rows span several blocks,
         # which re-read its W) cache gemm1's W, and gemm2's with cache modifier 1.
         self.big_tokens = bm * e_local // 8
-        if not large:
+        if kind == "main":
             self.mega_big_k = launcher(engine.build_kernel, d, **key, bcm1=0, bcm2=1)
         # persistent: about one workgroup per CU
         self.grid = min(L.cus, mega_grid(H, I, S, bm, PRODUCERS))
