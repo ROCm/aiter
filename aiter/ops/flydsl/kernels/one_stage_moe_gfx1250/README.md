@@ -1,15 +1,15 @@
-# Completion-counter one-stage MoE on gfx1250
+# Static-scheduled completion-bytemap MoE on gfx1250
 
-本实现采用 DeepGEMM **shared-expert 整行块 completion counter** 的依赖模型。
 独立 TG workers 分别执行 GEMM1 和 GEMM2 tasks，通过 global intermediate
-payload/scales 交换数据。每个 GEMM1 N tile 完成后 release 增加对应 M tile
-的 counter；GEMM2 acquire 等待该行块的所有 producers 完成。无需硬件 cluster。
+payload/scales 交换数据。每个 GEMM1 N tile 独占一个 completion byte，完成后
+发布 `1`；GEMM2 等待该 M tile 的全部 bytes。完成发布不使用 atomic RMW，
+任务按 worker ID 静态分配，不再使用 atomic task head。无需硬件 cluster。
 
-This implementation follows DeepGEMM's **shared-expert whole-row completion
-counter** dependency model. Independent TG workers execute GEMM1 and GEMM2 tasks
-and exchange intermediate payload/scales through global memory. Each completed
-GEMM1 N tile release-increments its M tile's counter; GEMM2 acquire-waits for all
-producers of that row block. Hardware clusters are unnecessary.
+Independent TG workers execute GEMM1 and GEMM2 tasks and exchange intermediate
+payload/scales through global memory. Each GEMM1 N tile owns one completion byte
+and publishes `1`; GEMM2 waits for all bytes of its M tile. Publication requires
+no atomic RMW. Tasks are statically assigned by worker ID; no atomic task head remains.
+Hardware clusters are unnecessary.
 
 融合范围：GEMM1、activation、MX requantization、GEMM2 共用一次计算 kernel
 launch。路由、输入量化、最终 top-k gather/reduce 仍在外部。每次调用还有一次
@@ -25,7 +25,8 @@ more than one GPU operation.
 | Method / 方法 | Dependency / 依赖 | Data and synchronization / 数据与同步 | Tradeoff / 取舍 |
 |---|---|---|---|
 | Previous cluster version / 原 cluster 版本 | Fixed M tile ownership / 固定 M tile 所有权 | Global intermediate; cluster barrier / 全局中间结果；cluster barrier | No global polling; fixed TG participation and tails / 无全局轮询；固定 TG 参与及尾部等待 |
-| DeepGEMM shared experts; this version / DeepGEMM shared experts；本版本 | Whole M block / 整个 M block | Global intermediate; release counter, acquire polling / 全局中间结果；release 计数、acquire 轮询 | Independent stage tasks; whole-row wait / 两阶段任务独立；等待整行 |
+| DeepGEMM shared experts / DeepGEMM shared experts | Whole M block / 整个 M block | Global intermediate; release counter, acquire polling / 全局中间结果；release 计数、acquire 轮询 | Independent stage tasks; whole-row wait / 两阶段任务独立；等待整行 |
+| This version / 本版本 | Whole M block / 整个 M block | Global intermediate; single-writer bytes, device-scope I/O / 全局中间结果；独占 byte、device-scope I/O | No completion RMW; polls multiple bytes / 无 completion RMW；需检查多个 bytes |
 | DeepGEMM routed experts / DeepGEMM routed experts | K-block dependencies / K block 依赖 | Global intermediate; dependency masks and reusable ring slots / 全局中间结果；依赖 mask 和可复用 ring slots | Earlier K consumption; more state and reuse synchronization / 可提前消费 K；状态及复用同步更复杂 |
 | CUTLASS example 13 block-resident fusion / CUTLASS 示例 13 block 内融合 | One CTA owns the dependency / 一个 CTA 拥有依赖 | Register/shared-memory intermediate; CTA-local synchronization / 寄存器或共享内存中间结果；CTA 内同步 | Avoids cross-CTA intermediate exchange under supported tile constraints / 在受支持 tile 约束下避免跨 CTA 中间结果交换 |
 
@@ -40,209 +41,285 @@ refers specifically to example 13, rather than a universal MoE implementation.
 
 ## Task scheduling and progress / 任务调度与前进性
 
-设 `H=hidden`、`I=intermediate`、`L=有效 M tile 总数`：配对 gate/up GEMM1
-为 `N=2I`，GEMM2 为 `N=H, K=I`。因此 producer 数量按 **2I** 计算。
-`T1=2I/BN1`、`T2=H/BN2`，`P=L*T1`、`Q=L*T2`。`L` 由 GPU 上的 expert
-ends 得到，不需要 CPU 读回路由计数。
+所有 workers 使用同一份静态 task 编号，没有固定 producer/consumer 分组。
+设 `L` 为有效 M tiles、`T1=2I/BN1`、`T2=H/BN2`，则
+`P=L*T1`、`Q=L*T2`。`L` 来自 GPU 上的 expert ends。
 
-Let `H=hidden`, `I=intermediate`, and `L=total live M tiles`. Paired gate/up
-GEMM1 has `N=2I`; GEMM2 has `N=H, K=I`. The producer count therefore uses **2I**.
-Define `T1=2I/BN1`, `T2=H/BN2`, `P=L*T1`, and `Q=L*T2`. The GPU derives `L`
-from expert ends without copying routing counts to the CPU.
+All workers use the same static task numbering, with no separate producer and
+consumer pools. Let `L` be live M tiles, `T1=2I/BN1`, `T2=H/BN2`,
+`P=L*T1`, and `Q=L*T2`. The GPU obtains `L` from expert ends.
 
-```text
-One atomic task head, initially zero:
-
-[0, P)      GEMM1: m = ticket // T1;       n = ticket % T1
-[P, P + Q)  GEMM2: m = (ticket-P) // T2;   n = (ticket-P) % T2
-[P + Q, ...)      worker exits
-
-worker:
-    claim ONE ticket using thread 0
-    -> broadcast ticket within this TG through LDS + workgroup barrier
-    -> execute task completely (including publication for GEMM1)
-    -> claim next ticket
+```python
+for ticket in range(worker_id, P + Q, num_workers):
+    if ticket < P:
+        m, n = ticket // T1, ticket % T1
+        gemm1(m, n)
+        publish_byte(m, n)
+    else:
+        m, n = (ticket - P) // T2, (ticket - P) % T2
+        wait_for_all_producer_bytes(m)
+        gemm2(m, n)
 ```
 
-关键前进性规则：**禁止预领下一个任务**。第一个 consumer ticket 被领取时，
-所有 producer tickets 已被领取。尚未发布的 producer 必然仍由正在执行该任务
-的 TG 持有；它不会一边持有未完成 producer，一边等待 consumer。producer
-本身不等待其他 TG，因此等待者不会把未启动的 producer 挡在设备外。不依赖
-block ID 的启动顺序，也不要求整个 worker pool 同时驻留。
+每个 worker 先完成自己的 producer tickets，再进入 consumer 区间；没有
+跨 TG 的 phase barrier，因此可与其他 workers 的 producer 尾部重叠。
+任务分配没有 atomic、LDS ticket 或 ticket 广播 barrier。
 
-The critical progress rule is **no preclaiming the next task**. When the first
-consumer ticket is claimed, all producer tickets have been claimed. Every
-unpublished producer is still owned by a TG executing that task; that TG cannot
-also wait as a consumer. Producers do not wait for other TGs, so waiting
-consumers cannot prevent an unlaunched producer from becoming resident. This
-requires neither block-ID launch order nor simultaneous residency of the pool.
+Each worker finishes its own producer tickets before entering the consumer
+range. There is no cross-TG phase barrier, so consumers can overlap other
+workers' producer tails. Assignment needs no atomic, LDS ticket, or ticket
+broadcast barrier.
 
-没有固定的 producer/consumer TG 角色，也没有跨 TG 的 grid barrier。不过，
-consumer 必须等到**全局所有 producer tasks 都被领取**后才有机会开始；它还需
-等待自身 M tile 的 counter。主要重叠是 GEMM1 的执行尾部与 GEMM2，尚不支持
-每完成一行就立即入队 consumer 或按 K block 提前消费。counter 消除了固定
-cluster ownership，但不能保证完全没有等待或达到峰值利用率。
+静态调度要求整个 worker pool 能驻留：否则等待中的 consumer 可能占满 GPU，
+阻止尚未启动的 producer。host 先 compile-only，再通过编译产物的
+`max_blocks_per_cu()` 查询（含实际 LDS/VGPR 等资源）检查
+`workers <= max_blocks_per_cu * CU_count`，超出则在 launch 前报错。
+此上限不是 GPU 资源预留；测试在 gpu-lock 下独占 GPU 运行，不支持并发启动
+多个依赖全池驻留的 kernels。不能直接沿用原动态调度的 oversubscription 保证。
 
-There are no fixed producer/consumer TG roles and no cross-TG grid barrier.
-However, consumers become eligible only after **all producer tasks globally
-have been claimed**, then wait for their own M tile's counter. Overlap is mainly
-between the GEMM1 execution tail and GEMM2. There is no immediate per-row
-consumer enqueue or early K-block consumption. Counters remove fixed cluster
-ownership but do not guarantee zero waiting or peak utilization.
+Static scheduling requires residency for the entire worker pool. Otherwise,
+waiting consumers can prevent unlaunched producers from running. The host
+compiles without dispatching, queries the artifact's `max_blocks_per_cu()`
+(including actual LDS/register usage), and rejects
+`workers > max_blocks_per_cu * CU_count` before launch. This query does not
+reserve resources. Tests run with exclusive GPU access under gpu-lock;
+concurrent kernels that each require whole-pool residency are unsupported.
+The former dynamic scheduler's oversubscription guarantee no longer applies.
 
-## N=2048 and N=3072 examples / 调度示例
+## Shared mainloop / 共享主循环
 
-下面以 GEMM1 的 `N` 和 `BN1=256` 为例。假设两个有效 M tiles `A/B`、8 个
-workers、tile 耗时相等且领取顺序理想。表中的分组只是便于说明，实际没有分轮
-barrier，TG 完成后立即领取后续任务，TG 编号与 ticket 不绑定。
+当两个阶段的 `GemmTile` 相同、K 都是完整 tile 且足够填满配置的 pipeline 时，
+调度器选择输入/权重指针、N 和 K，然后调用同一份 GEMM prologue/mainloop。
+A/B 和 scale 的地址步长、K-loop 次数都随当前 stage 变化。主循环完成后，
+运行时 stage 分支选择现有 activation+requant epilogue 或普通输出 epilogue。
+不同 tiling、K 残余 tile 或短 K 保留原来的两个 GEMM body。
 
-The examples use GEMM1's `N` and `BN1=256`, with two live M tiles `A/B`, eight
-workers, equal tile durations, and ideal claim order. The groups below are
-illustrative: there is no round barrier, and a TG immediately claims another
-task when finished. TG IDs are not tied to tickets.
+With identical `GemmTile` configurations, full K tiles, and both reductions
+covering the configured pipeline, one prologue/mainloop serves both stages.
+Pointers, N, K, payload/scale strides, and loop bounds follow the selected stage.
+A runtime branch then selects the existing activation+requant or passthrough
+epilogue. Different tilings, ragged K tails, and short reductions retain the
+separate GEMM bodies. Consumer readiness is checked before the shared body;
+producer completion is published only after its epilogue and ending TG barrier.
 
-| GEMM1 N | Producers per M / 每 M 的 producers | Producer tickets / Producer tickets 分组 | Ready threshold / 就绪阈值 |
-|---|---:|---|---:|
-| 2048 (`I=1024`) | 8 | `0..7: A[n0..7]`; `8..15: B[n0..7]` | 8 |
-| 3072 (`I=1536`) | 12 | `0..7: A[n0..7]`; `8..15: A[n8..11], B[n0..3]`; `16..23: B[n4..11]` | 12 |
+`tdm_as_in_prologue=True` 复用独立 GEMM bodies 的完整 K scale 预加载路径；
+当前不与共享 mainloop 组合。默认仍关闭，`tdm_b_th` 默认仍为 0。
+AS 预加载增加 LDS，必须重新检查 worker pool 的驻留上限。
 
-`N=3072` 是 12 个 tiles；原 cluster8 的 `8+4` 尾部不再强制四个 TG
-等待同一个 expert，空出的 workers 可以领取另一个 M tile 的任务。只有一个
-M tile 时仍只有 12 个 producer tasks，因此并行度仍受工作量限制。如果 3072
-指的是 **GEMM2 N=H**，它定义的是 12 个 consumer tiles；ready threshold
-仍由 GEMM1 的 `2I/BN1` 决定。
+`tdm_as_in_prologue=True` uses the separate GEMM bodies' full-K scale preload;
+it does not currently combine with the shared mainloop. It remains disabled
+by default, and `tdm_b_th` still defaults to 0. AS preloading increases LDS,
+so the worker pool must be checked against the new compiled residency bound.
 
-`N=3072` means 12 tiles. The old cluster8 `8+4` tail no longer forces four TGs
-to wait for the same expert; available workers can claim another M tile's work.
-A single M tile still provides only 12 producer tasks, so available work still
-limits parallelism. If 3072 instead means **GEMM2 N=H**, it defines 12 consumer
-tiles; the ready threshold remains GEMM1's `2I/BN1`.
-
-### 32 experts, one M tile each / 32 experts，每个一个 M tile
-
-对于 GEMM1 `N=3072, BN1=256`，共有 `32*12=384` 个独立 producer tasks。
-假设设备能同时执行本 kernel 的 256 个 TG，选择 `WORKERS=256`：
-
-For GEMM1 `N=3072, BN1=256`, there are `32*12=384` independent producer tasks.
-Assume the device can run 256 TGs of this kernel simultaneously and choose
-`WORKERS=256`:
-
-```text
-First 256 tickets:
-    experts 0..20: all 12 N tiles each          (252 tasks)
-    expert 21: N tiles 0..3                    (  4 tasks)
-
-Remaining 128 producer tickets:
-    expert 21: N tiles 4..11                   (  8 tasks)
-    experts 22..31: all 12 N tiles each        (120 tasks)
-
-Once all 384 producers have been claimed:
-    free workers claim GEMM2 tasks
-    each consumer waits only for its row's counter == 12
-    outstanding producers continue on their current workers
-```
-
-| Scheduling / 调度 | Initial useful producer TGs / 初始有效 producer TG | Constraint / 约束 |
-|---|---:|---|
-| Original 32 clusters of 4 / 原 32 个 cluster4 | 128 | Each TG owns three N tiles / 每 TG 固定三个 N tiles |
-| Original 32 clusters of 8 / 原 32 个 cluster8 | 256 | Fixed `8+4` tail within each expert / 每 expert 固定 `8+4` 尾部 |
-| Current independent tasks / 当前独立任务 | Up to 256 / 最多 256 | Workers refill from 384 tasks / 从 384 个 tasks 动态补充工作 |
-
-这里的 256 是驻留能力假设，不代表一个 TG 必然对应一个 SM/CU。默认 worker
-数使用设备报告的 multiprocessor count；可显式设置 256。实际并发度受 LDS、
-寄存器和设备调度影响。此例说明可用并行度，不构成实测性能或加速比结论。
-
-The assumed residency of 256 does not imply one TG per SM/CU. The default worker
-count uses the device-reported multiprocessor count; 256 can be selected
-explicitly. LDS, registers, and device scheduling determine actual concurrency.
-This example illustrates available parallelism, not measured performance or a
-speedup claim.
+For Flash EP4 TPR128 / M32N256K128, kernel function code shrinks from 11,220 to
+8,036 bytes (28.4%); `.text` including padding shrinks from 11,648 to 8,448 bytes.
+VGPR135, SGPR105, scratch0, and LDS60KiB are unchanged. Const/random timing is
+close to the previous version; this does not demonstrate an I-cache bottleneck.
+Both versions pass alternating-input checks for A4W4 M32/M64 and A8W4 M32.
 
 ## Publication and visibility / 发布与可见性
 
 ```text
-Producer: every writer wave
-    GEMM1 complete K reduction -> activation -> MX quantization
+Producer: GEMM1 body, every writer wave
+    K reduction -> activation -> MX quantization
     -> device-scope TDM payload stores + device-scope scale stores
-    -> tensor_wait(0)
-    -> s_wait_storecnt(0)
-    -> agent release fence
-    -> workgroup barrier
-    -> thread 0 only: atomic_add(row_counter, 1, Release, Agent)
+    -> s_wait_storecnt(0) -> tensor_wait(0) -> ending workgroup barrier
+Scheduler:
+    thread 0 only: store_u8(row_flags[n], 1, Monotonic, Agent)
 
 Consumer:
-    thread 0: volatile atomic load(row_counter, Acquire, Agent)
-              repeat with s_sleep(1) until count >= T1
+    first wave: lanes poll distinct bytes using volatile Monotonic/Agent loads
+                repeat with s_sleep(1) until each assigned byte == 1
     -> workgroup barrier
-    -> agent acquire fence in every reader wave
     -> GEMM2 device-scope intermediate payload AND scale loads
 ```
 
-- 每个完整 GEMM1 N tile 只增加一次 counter。payload 与 scales 都完成写回
-  才能发布，不能只等 tensor engine，也不能让 lane 0 早于其他 writer waves
-  发布。release RMW 链与观察最终计数的 acquire 建立所有 producers 的依赖。
-- 消费者只有 thread 0 轮询，TG barrier 传递同步，每个 reader wave 在读取前
-  还执行 acquire fence。这里直接使用真正的 Acquire load，不依赖名字含有
-  acquire、实际却是 Monotonic 的 helper。
-- GEMM bodies 使用逻辑 `cluster_m=cluster_n=1`、`defer_c_wait=0` 和
-  `device_scope_io=1`。没有 physical cluster metadata、cluster barrier
-  或跨 TG multicast。TG 内 LDS 传递 ticket 与跨 TG broadcast 是不同概念。
-- 两个 GEMM 共用按较大需求分配的 LDS arena，额外分配一个 4-byte ticket。
-  下次领取前的 workgroup barrier 防止 ticket 被提前覆盖，也保护 arena 复用。
+- 每个 producer 独占一个 byte；GEMM1 内部完成输出等待及 TG barrier 后，
+  thread 0 才发布。调度器不再重复 wait/barrier，也不调用 release/acquire
+  fence，因此这条交接路径没有额外 `global_wb` / `global_inv`。
+- consumer 第一 wave 按 lane 并行轮询，超过 32 个 producers 时分批检查。
+  保留 TG barrier，保证其他 waves 不会在就绪检查完成前进入 GEMM2。
+- 此实现依赖 gfx1250 的 device-scope payload/scales/flag 访问和显式完成等待，
+  不能直接推广到普通低 scope 的缓存访问。CPU 调度测试不验证硬件可见性；
+  GPU 验证需要交替输入，避免相同输入 replay 掩盖过期数据。
 
-- Each complete GEMM1 N tile increments exactly once. Both payload and scales
-  must finish storing before publication; waiting only for the tensor engine
-  or publishing before other writer waves is insufficient. Release RMW chains
-  and an acquire observing the final count establish all producer dependencies.
-- Only thread 0 polls; the TG barrier transfers synchronization, and every
-  reader wave also executes an acquire fence before reading. This uses a real
-  Acquire load rather than a helper named acquire that actually uses Monotonic.
-- GEMM bodies use logical `cluster_m=cluster_n=1`, `defer_c_wait=0`, and
-  `device_scope_io=1`. There is no physical cluster metadata, cluster barrier,
-  or cross-TG multicast. LDS ticket distribution within a TG is distinct from
-  cross-TG broadcast.
-- Both GEMMs share an LDS arena sized to the larger requirement, plus a four-byte
-  ticket. The workgroup barrier before the next claim prevents premature ticket
-  overwrite and protects arena reuse.
+- Each producer owns one byte. The GEMM1 body completes output stores and a
+  TG rendezvous before thread 0 publishes. The scheduler adds no duplicate
+  waits/barrier or release/acquire fences (`global_wb` / `global_inv`).
+- The first consumer wave polls bytes in batches of 32. Its TG barrier remains
+  necessary to keep other waves from entering GEMM2 before readiness is known.
+- This path relies on gfx1250 device-scope payload/scales/flag accesses and
+  explicit completion waits. It is not a generic replacement for release/acquire
+  with lower-scope cached accesses. CPU schedule tests do not model hardware
+  visibility; GPU validation alternates inputs to expose stale-data reads.
+- By default both GEMM bodies use `cluster_m=cluster_n=1`, `defer_c_wait=0`, and
+  `device_scope_io=1`. Loads and quant-scale stores use device scope bit `16`;
+  TDM output uses `16|3`, as in the existing
+  [split-K exchange](../splitk_fused_epilogue_gfx1250.py).
+- Both GEMMs share an LDS arena sized to the larger requirement. Internal
+  TDM/DS waits and the ending TG barrier still protect LDS reuse between tasks.
 
-基础 TDM builder 保留 device-scope cache policy：loads 和 quant-scale stores
-使用 device scope bit `16`，TDM output 使用 `16|3`。这参考现有
-[split-K exchange](../splitk_fused_epilogue_gfx1250.py)，仍需硬件指令及可见性验证。
+实验选项 `overlap_output_store=True` 复用 GEMM 的 `defer_c_wait`，将两个阶段的
+输出完成等待移到下一任务的 `before_issue` callback。该 callback 先 drain
+上一任务的 tensor/scale stores 并同步所有 waves，再发布上一 producer 的 ready，
+最后检查当前 consumer 的 ready。最后一个任务在退出前显式 drain；没有任务的
+worker 不参与这个等待。C 的 LDS 布局、输入 TDM 发射和 tensor wait count 不变。
 
-The base TDM builder retains the device-scope cache policy: device scope bit
-`16` for loads and quant-scale stores, and `16|3` for TDM output. This follows
-the existing [split-K exchange](../splitk_fused_epilogue_gfx1250.py); emitted
-instructions and hardware visibility still require validation.
+The experimental `overlap_output_store=True` option reuses `defer_c_wait` for
+both stages. The next task's `before_issue` callback drains the previous
+tensor/scale stores and synchronizes writer waves, publishes the previous
+producer's byte, then checks the current consumer's readiness. Each worker
+drains its final task before exit; workers without tasks skip that drain.
+The C layout, input TDM issues, and pipeline tensor wait counts are unchanged.
+The callback follows descriptor construction in the source, but the compiler
+can sink pure descriptor arithmetic after the wait; inspect assembly when
+assessing how much preparation actually overlaps the output store.
+
+Validation on gfx1250 / FlyDSL 0.5.5, Flash EP4 TPR128, M32N256K128,
+NB3, WPT2: workers 512/768/1024 passed constant/random bitwise payload,
+scale, and output comparisons, including 200 alternating-input graph replays
+per configuration. At 1024 workers, full GEMM1+GEMM2 including workspace reset
+fell from 138.11 to 106.92 us (constant) and 143.23 to 109.77 us (random),
+compared with the static scheduler with explicit release/acquire fences.
+Timings are medians of five interleaved runs with warmup5/iters32. This sampled
+validation does not establish correctness for other memory-scope policies.
+
+## Current performance / 当前性能
+
+2026-12-04，gfx1250 / FlyDSL 0.5.5，DSV4.1 Flash EP4 单卡模拟，balanced
+routing。TPR 指每 rank 的源 token 数，全局 token 为 `4 * TPR`。配置为
+384 个全局 / 96 个本地 experts、topk6、H5120/I2304、A4W4，无 shared expert；
+GEMM1 融合 SiLU 和 requantization。
+
+Measured on 2026-12-04 with gfx1250 / FlyDSL 0.5.5, using a single-GPU
+DSV4.1 Flash EP4 simulation with balanced routing. TPR means source tokens
+per rank; global tokens are `4 * TPR`. The workload has 384 global / 96 local
+experts, topk6, H5120/I2304, A4W4, no shared expert, and fused GEMM1 SiLU and
+requantization.
+
+两边均使用 M32/N256/K128、1x4 waves、NB3、WPT2、cluster1x1、BTH1，
+关闭 AS-in-prologue、next-stage prefetch 和 rolled drain。One-stage 使用
+shared mainloop、1280 static workers，`overlap_output_store=False`
+（`defer_c_wait=0`）；普通 two-stage 使用 `persistent_workers=0`，grid
+裁剪到有效 M tiles。这是相同参数的对比，并非生产 CSV 自动选参的性能扫描。
+
+Both paths use M32/N256/K128, 1x4 waves, NB3, WPT2, cluster1x1, and BTH1,
+with AS-in-prologue, next-stage prefetch, and rolled drain disabled. One-stage
+uses the shared mainloop and 1280 static workers with
+`overlap_output_store=False` (`defer_c_wait=0`). Ordinary two-stage uses
+`persistent_workers=0`, with its grid trimmed to live M tiles. This compares
+matching parameters rather than a production-CSV tuning sweep.
+
+下表为 warmup5/iters32、五次交错测量的中位数。One-stage 每次执行 workspace
+reset，但计时排除 reset；两边都不计 dispatch、输入 quant、routing 和最终
+gather/reduce。此口径与上面的历史含 reset 数据不同。
+
+The table reports medians of five interleaved measurements, warmup5/iters32.
+One-stage resets its workspace on every call, but reset time is excluded.
+Both paths exclude dispatch, input quantization, routing, and final
+gather/reduce. This scope differs from the historical reset-inclusive results
+above.
+
+| TPR | Global tokens | Init | One-stage µs | One-stage BW TB/s | Two-stage µs | Two-stage BW TB/s | One-stage latency change / 延迟变化 |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 128 | 512 | constant | 96.154 | 18.89 | 95.313 | 19.06 | +0.88% |
+| 128 | 512 | random | 96.842 | 18.76 | 95.890 | 18.95 | +0.99% |
+| 256 | 1024 | constant | 97.890 | 18.68 | 96.911 | 18.87 | +1.01% |
+| 256 | 1024 | random | 98.706 | 18.53 | 97.412 | 18.77 | +1.33% |
+| 512 | 2048 | constant | 100.463 | 18.44 | 99.066 | 18.70 | +1.41% |
+| 512 | 2048 | random | 104.019 | 17.81 | 100.064 | 18.51 | +3.95% |
+
+One-stage 在前五组慢 0.9%–1.4%，TPR512 random 慢 4.0%；没有确认融合提速。
+TPR128/256/512 分别有 768/1536/3072 条本地 routed rows，即每 expert
+8/16/32 行。三者均为 96 个 M32 tiles，GEMM1/GEMM2 分别有 1728/1920 个
+逻辑 tasks。编译驻留上限为 5 TG/CU，共 1280 workers。
+
+One-stage is 0.9%–1.4% slower in the first five cases and 4.0% slower at
+TPR512 random; these results do not establish a fusion speedup.
+TPR128/256/512 have 768/1536/3072 local routed rows, or 8/16/32 rows per
+expert. All three have 96 M32 tiles, giving 1728 GEMM1 and 1920 GEMM2 logical
+tasks. Compiled residency is at most 5 TGs/CU, or 1280 workers.
+
+普通 two-stage 的独立 GEMM 计时和带宽如下。独立计时不一定相加等于连续执行
+两阶段的测量值。
+
+Separate GEMM timings and bandwidth for ordinary two-stage follow. Their
+independent timings need not sum to the sequential-pair measurement above.
+
+| TPR | Init | GEMM1 µs | GEMM1 BW TB/s | GEMM2 µs | GEMM2 BW TB/s |
+|---:|---|---:|---:|---:|---:|
+| 128 | constant | 60.863 | 19.82 | 31.297 | 19.50 |
+| 128 | random | 61.095 | 19.74 | 31.597 | 19.32 |
+| 256 | constant | 61.412 | 19.69 | 31.737 | 19.51 |
+| 256 | random | 62.091 | 19.48 | 32.007 | 19.35 |
+| 512 | constant | 62.859 | 19.33 | 32.611 | 19.53 |
+| 512 | random | 63.753 | 19.06 | 33.000 | 19.30 |
+
+BW 按有效数据量计算，每个 active expert 的权重只计一次，包括 MXFP4 payload
+和 E8M0 scales；不是实测 HBM counter，不计 padding、重复读取和同步流量。
+
+BW counts useful bytes, including MXFP4 payload and E8M0 scales, with each
+active expert's weights counted once. It is not measured HBM traffic and
+excludes padding, repeated fetches, and synchronization traffic.
+
+```text
+b = 0.5 + 1/32
+GEMM1 bytes = E_active * 2*H*I*b + routed_rows*(H+I)*b
+GEMM2 bytes = E_active * H*I*b + routed_rows*(I*b+2*H)
+Combined BW = (GEMM1 bytes + GEMM2 bytes) / combined_time
+```
+
+六组均通过 payload、scale、输出逐位对比及每组 12 次交替输入检查；测试均持有
+GPU lock，并在连续空闲 10 秒后启动。Const 为 `const_init=0.1`，random
+使用 EP 测试的原生随机初始化。两边使用相同的量化输入和权重。
+
+All six cases passed bitwise payload, scale, and output checks, plus 12
+alternating-input checks per case. Each run held the GPU lock and started
+after 10 idle seconds. Const uses `const_init=0.1`; random uses the EP test's
+native random initializer. Both paths receive identical quantized inputs and
+weights.
+
+本机复现实验和原始日志保存在以下目录；这些文件不随 repository 分发。
+
+The local reproduction runner and raw results are saved below; these artifacts
+are not distributed with the repository.
+
+```text
+/workspace/experiments/counter_flash_ep4/tokens_128_256_512/
+  run.py          # python3 run.py: run all six cases with lock/idle checks
+  bench.py        # --tpr 128|256|512 --init constant|random
+  comparison.md
+  result_*.json
+  tpr*.log
+```
 
 ## Workspace and replay / Workspace 与重复执行
 
-workspace 使用 int32，第 0 个 word 是 task head，第 `(m+1)*32` 个 word 是
-M tile `m` 的 counter，彼此间隔 128 bytes。总大小为
-`(allocated_M_tiles+1)*128` bytes。host 检查总 tickets 加每 worker 的终止
-领取不会溢出 int32。live rows 必须不超过已分配容量。
+workspace 按 int32 分配、按 byte 访问。每个 M tile 分配
+`stride=ceil(T1/128)*128` bytes，producer `(m,n)` 写 byte `m*stride+n`。
+总大小为 `allocated_M_tiles*stride` bytes；不再预留 task-head 区域。
 
-The workspace is int32: word 0 is the task head, and word `(m+1)*32` holds M tile
-`m`'s counter, with 128 bytes between entries. Its size is
-`(allocated_M_tiles+1)*128` bytes. The host checks that total tickets plus one
-terminal claim per worker fit int32. Live rows must fit the allocated capacity.
+The workspace is allocated as int32 and accessed as bytes. Each M tile has
+`stride=ceil(T1/128)*128` bytes; producer `(m,n)` writes byte `m*stride+n`.
+Total storage is `allocated_M_tiles*stride` bytes, without a task-head header.
 
 wrapper 每次在选定 stream 上分配并清零独立 workspace，然后在同一 stream
-launch。graph capture 包含清零，因此 replay 不会沿用旧计数。没有全局缓存或
+launch。graph capture 包含清零，因此 replay 不会沿用旧的就绪标记。没有全局缓存或
 kernel 内 grid 初始化 barrier。调用者提供的 intermediate payload/scales
 同样必须独立，不能被并发调用共享或与输入输出 alias。
 
 Each wrapper invocation allocates and zeros a private workspace on the selected
 stream, then launches on that stream. Graph capture includes the reset, so
-replay cannot retain old counters. There is no global workspace cache or
+replay cannot retain old ready flags. There is no global workspace cache or
 in-kernel grid initialization barrier. Caller-provided intermediate payload and
 scales must likewise be disjoint across concurrent invocations and must not
 alias inputs or outputs.
 
-代价包括全局 task-head 原子竞争、每 producer 一次 counter 原子操作、consumer
+代价包括每 producer 一次 byte store、consumer
 轮询、workspace 清零、全量 intermediate 流量，以及整行等待。尚未通过性能测试
 证明这些代价低于原 cluster 方案。
 
-Costs include global task-head atomic contention, one counter atomic per
+Costs include one byte store per
 producer, consumer polling, workspace reset, full intermediate traffic, and
 whole-row waits. Benchmarks have not established whether these costs are lower
 than the previous cluster implementation.
@@ -292,27 +369,40 @@ they are not checked through CPU readback.
 
 支持 MXFP4/MXFP8 activations 与 MXFP4 weights、配对 gate/up 的
 SiLU/SwiGLU/SiTUv2、可选 bias、BF16/FP16 输出，以及可选 preshuffled MXFP4
-payload。`H` 和 `2I` 为 1024 的倍数，`BN` 为 256 的倍数，`BK` 为 128 的
+payload。`H` 和 `2I` 为 256 的倍数，`BN` 为 256 的倍数，`BK` 为 128 的
 倍数，N 不允许不完整 tile；两个阶段 M tile 相同，每 TG 四个 waves。
 不支持 compact/P2P dispatch 和 scatter-combine，必须启用 GEMM1 融合
-requantization；关闭 full-K scale prologue，使用 preshuffled A scales。
+requantization；默认关闭 full-K scale prologue，使用 preshuffled A scales。
 
 Supported: MXFP4/MXFP8 activations with MXFP4 weights, paired gate/up
 SiLU/SwiGLU/SiTUv2, optional biases, BF16/FP16 output, and optional preshuffled
-MXFP4 payloads. `H` and `2I` must be multiples of 1024, `BN` a multiple of 256,
+MXFP4 payloads. `H` and `2I` must be multiples of 256, `BN` a multiple of 256,
 and `BK` a multiple of 128, with no partial N tiles. Stages share the same M
 tile; each TG has four waves. Compact/P2P dispatch and scatter-combine are
 unsupported. Fused GEMM1 requantization is required; full-K scale prologue is
-disabled and A scales are preshuffled.
+disabled by default and A scales are preshuffled.
 
 ## Validation / 验证
 
-本改动仅在 Windows CPU 上验证，**没有进行 FlyDSL gfx1250 编译、GPU 数值
-验证或性能测试**。CPU 模型不能验证 GPU memory model 或实际 cache 行为。
+静态 bytemap 版本在 gfx1250、FlyDSL 0.5.5 上完成 Flash EP4 单 rank 验证：
+H5120/I2304/E96/topk6，tile32x256x128，global tokens=512/1024/2048/4096，
+workers=512/768/1024，const/random 共 24 组。中间 payload、scale、输出
+均逐位一致，每组通过十次 graph replay。此验证不包含多卡通信。
 
-This change is validated only on a Windows CPU host. **FlyDSL gfx1250
-compilation, GPU numerical validation, and benchmarks have not been run.** The
-CPU model cannot validate the GPU memory model or actual cache behavior.
+The static bytemap version passes Flash EP4 rank-local validation on gfx1250/
+FlyDSL 0.5.5: H5120/I2304/E96/topk6, tile32x256x128, global tokens
+512/1024/2048/4096, workers512/768/1024, constant/random (24 cases).
+Intermediate payload, scale, and output are bitwise equal; each case passes
+ten graph replays. These tests do not validate multi-GPU communication.
+
+静态调度并未普遍提速：global tokens=2048、workers=1024 时，五次交错复测
+中位数144.14/152.10 us（const/random，含 reset），动态 bytemap 为
+141.00/149.81 us。512 workers 部分场景小幅改善，768/1024 通常更慢。
+
+Static scheduling does not consistently improve performance: at global
+tokens2048/workers1024, five interleaved repeats give medians 144.14/152.10 us
+(constant/random, including reset), versus 141.00/149.81 us for dynamic bytemap.
+Some 512-worker cases improve slightly; 768/1024 generally regress.
 
 ```bash
 python op_tests/test_one_stage_moe_config.py
@@ -320,34 +410,19 @@ python -m compileall -q aiter/ops/flydsl/kernels/one_stage_moe_gfx1250 \
     aiter/ops/flydsl/one_stage_moe.py aiter/ops/flydsl/grouped_moe_gfx1250.py
 ```
 
-14 个 CPU tests 覆盖配置/溢出检查、cache key、host workspace 每次清零及
-stream 顺序。调度测试直接解释生产 kernel AST，模拟每 TG 四个独立推进的
-waves、原子 ticket/counter、TG barriers 和受限驻留。36 组配置覆盖单 worker、
-超额启动、不同 N tile 数、空 experts、空 batch 和部分 M tiles；另有
-32 experts、384 producers、256 workers、64 TG 驻留的场景。检查任务恰好
-执行一次、发布前所有 writer waves 完成、消费前整行就绪以及无调度死锁。
+20 个 CPU tests 覆盖配置/溢出、cache key、每次 workspace reset、stream
+顺序、编译后驻留上限检查，以及直接解释 kernel AST 的静态任务所有权和同步。
+调度测试覆盖36组全部驻留的配置、空 experts、部分 M tiles，以及40/130个
+producer 的跨轮询批次/bytemap cache line 情况；另验证 defer C 的发布顺序和
+退出等待，以及超额启动确实可能死锁。
 
-The 14 CPU tests cover configuration/overflow checks, cache keys, per-call host
-workspace reset, and stream ordering. Scheduling tests interpret the production
-kernel AST, modeling four independently advancing waves per TG, atomic
-tickets/counters, TG barriers, and limited residency. Thirty-six configurations
-cover one worker, oversubscription, differing N tile counts, empty experts, an
-empty batch, and partial M tiles. An additional case uses 32 experts, 384
-producers, 256 workers, and residency of 64 TGs. Checks establish exactly-once
-task coverage, all writer waves finishing before publication, whole-row
-readiness before consumption, and absence of scheduling deadlock in the model.
-
-真机上需先与相同输入/布局的两次 launch 路径比较 intermediate payload/scales
-及有效输出，再测 repeated calls、expert ends 改变的 graph replay、独立
-scratch 的并发 stream、不同 worker 数及超额启动。检查 release/acquire
-atomics、device-scope 访问和 waits 的生成指令，再比较包括 reset 的端到端时间。
-
-On hardware, first compare intermediate payload/scales and valid outputs
-against the two-launch path with identical inputs/layouts. Then test repeated
-calls, graph replay with changing expert ends, concurrent streams with disjoint
-scratch, varying worker counts, and oversubscription. Inspect emitted
-release/acquire atomics, device-scope accesses, and waits before comparing
-end-to-end timing including reset.
+The 20 CPU tests cover configuration/overflow, cache keys, per-call reset,
+stream ordering, the prelaunch residency guard, and static ownership and
+synchronization interpreted from the kernel AST. Scheduling checks cover 36
+fully resident configurations, empty experts, partial M tiles, and 40/130
+producers spanning polling batches/cache lines, plus deferred-C publication
+ordering and final drains. A negative test demonstrates
+why an oversubscribed static pool can deadlock.
 
 ## References / 参考
 

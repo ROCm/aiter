@@ -1,30 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Two MoE GEMMs with independent tasks and whole-row completion counters."""
+"""Two MoE GEMMs with independent tasks and single-writer completion bytes."""
 
 import functools
 import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr, rocdl, tdm_ops
+from flydsl.expr import const_expr, range_constexpr, rocdl, tdm_ops
 
-from .. import communication_ops_utils as comm
 from ..gemm_common_gfx1250 import workgroup_barrier
 from ..mxfp4_preshuffle_gfx1250_tdm import (
     build_gemm_a8w4_tdm_task,
     launch_gemm_a8w4_tdm,
 )
 from ..tensor_shim import buf_base_i64
-from .config import COUNTER_STRIDE, OneStageMoeConfig
-
-
-def _counter_ptr(workspace, word):
-    """Return a naturally aligned device-global counter pointer."""
-    address = buf_base_i64(workspace) + fx.Int64(word) * 4
-    pointer_type = fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4)
-    return fx.inttoptr(pointer_type, address)
+from .config import OneStageMoeConfig
 
 
 @functools.lru_cache(maxsize=128)
@@ -32,6 +24,21 @@ def make_one_stage_moe(config: OneStageMoeConfig):
     """Return a cached launcher for a persistent pool of independent TGs."""
     tile_m = config.stage1.tile_m
     n_tiles1, n_tiles2 = config.n_tiles
+    shared_mainloop = (
+        config.stage1 == config.stage2
+        # Full-reduction scale loads currently require a static K per body.
+        and not config.tdm_as_in_prologue
+        and config.hidden % config.stage1.tile_k == 0
+        and config.intermediate % config.stage1.tile_k == 0
+        and min(config.hidden, config.intermediate) // config.stage1.tile_k
+        >= config.stage1.num_buffers
+    )
+
+    def completion_ptr(workspace, m_tile, n_tile):
+        # Each producer owns one byte; no read/modify/write is needed.
+        offset = fx.Int64(m_tile) * config.completion_stride_bytes + fx.Int64(n_tile)
+        pointer_type = fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Global, 1)
+        return fx.inttoptr(pointer_type, buf_base_i64(workspace) + offset)
 
     @flyc.jit
     def launch(
@@ -57,8 +64,20 @@ def make_one_stage_moe(config: OneStageMoeConfig):
     ):
         lds_holder = [None]
         meta_holder = [None]
+        stage_holder = [None]
+        before_issue_holder = [None]
 
-        def build_task(tile, *, first):
+        def set_before_issue(callback):
+            before_issue_holder[0] = callback
+
+        def set_tile_meta(expert, rows):
+            # Bind tracing-time SSA values without carrying a Python list in loops.
+            meta_holder[0] = (expert, rows)
+
+        def set_stage_meta(first, reduction):
+            stage_holder[0] = (first, reduction, config.bias2_mode)
+
+        def build_task(tile, *, first, shared=False):
             reduction = config.hidden if first else config.intermediate
             return build_gemm_a8w4_tdm_task(
                 K=reduction,
@@ -82,7 +101,7 @@ def make_one_stage_moe(config: OneStageMoeConfig):
                 cluster_m=1,
                 next_stage_prefetch=int(config.next_stage_prefetch),
                 num_waves_per_tensor_tdm=tile.waves_per_tensor,
-                tdm_as_in_prologue=0,
+                tdm_as_in_prologue=int(config.tdm_as_in_prologue),
                 tdm_b_th=config.tdm_b_th,
                 enable_ep_scatter=0,
                 ep_arena_handle=0,
@@ -102,19 +121,38 @@ def make_one_stage_moe(config: OneStageMoeConfig):
                 explicit_tile=1,
                 lds_base=lds_holder,
                 tile_meta=meta_holder,
-                defer_c_wait=0,
+                defer_c_wait=int(config.overlap_output_store),
+                before_issue=(
+                    before_issue_holder if config.overlap_output_store else None
+                ),
                 tdm_snop=1,
                 device_scope_io=1,
+                shared_stage=stage_holder if shared else None,
             )
 
-        gemm1, block, name1, _, layout1 = build_task(config.stage1, first=True)
-        gemm2, block2, name2, _, layout2 = build_task(config.stage2, first=False)
+        gemm1, block, name1, _, layout1 = build_task(
+            config.stage1, first=True, shared=shared_mainloop
+        )
+        gemm2, block2, name2, _, layout2 = (
+            (gemm1, block, name1, 1, layout1)
+            if shared_mainloop
+            else build_task(config.stage2, first=False)
+        )
         assert block == block2
         arena_bytes = max(layout1["arena"], layout2["arena"])
         kernel_name = (
-            "one_stage_moe_counter"
+            "one_stage_moe_static_bytemap"
             f"_H{config.hidden}_I{config.intermediate}_{name1}_{name2}"
         )
+
+        def select_ptr(first, producer, consumer):
+            pointer_type = fx.PointerType.get(
+                fx.Int32.ir_type, fx.AddressSpace.Global, 4
+            )
+            return fx.inttoptr(
+                pointer_type,
+                first.select(buf_base_i64(producer), buf_base_i64(consumer)),
+            )
 
         @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
         def kernel(
@@ -131,6 +169,7 @@ def make_one_stage_moe(config: OneStageMoeConfig):
             bias1: fx.Pointer,
             bias2: fx.Pointer,
             workspace: fx.Pointer,
+            workers: fx.Int32,
             capacity: fx.Int32,
             swiglu_limit: fx.Float32,
             situ_beta: fx.Float32,
@@ -138,57 +177,119 @@ def make_one_stage_moe(config: OneStageMoeConfig):
         ):
             smem = fx.SharedAllocator(static=False)
             lds_holder[0] = smem.allocate(arena_bytes, 128)._ptr
-            ticket_lds = fx.recast_iter(fx.Int32, smem.allocate(4, 4)._ptr)
             tid = fx.Int32(fx.thread_idx.x)
             ends = fx.recast_iter(fx.Int32, psum)
             live_tiles = (ends[config.experts - 1] + tile_m - 1) // tile_m
             producer_tasks = live_tiles * n_tiles1
             total_tasks = producer_tasks + live_tiles * n_tiles2
-            active = fx.Int32(1)
 
-            # A worker never reserves a future task while its current task is
-            # unfinished. Thus every producer is completed or executing before
-            # any consumer can wait, including with an oversubscribed grid.
-            while active != 0:
+            def finish_task(completed_ticket):
+                # Every writer must finish before thread zero publishes readiness.
+                rocdl.s_wait_storecnt(0)
+                tdm_ops.tensor_wait(0)
                 workgroup_barrier()
-                if tid == 0:
-                    ticket_lds[0] = fx.atomic_add(
-                        _counter_ptr(workspace, 0),
-                        fx.Int32(1),
-                        ordering=fx.AtomicOrdering.Monotonic,
-                        syncscope=rocdl.SyncScope.Agent,
-                    )
-                workgroup_barrier()
-                ticket = fx.Int32(
-                    rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(ticket_lds[0]))
-                )
-                if ticket < total_tasks:
-                    first = ticket < producer_tasks
-                    consumer_ticket = ticket - producer_tasks
-                    # Keep divisors constant so ticket decoding needs no
-                    # general integer division in the generated scheduler.
-                    m_tile = first.select(
-                        ticket // n_tiles1, consumer_ticket // n_tiles2
-                    )
-                    n_tile = first.select(ticket % n_tiles1, consumer_ticket % n_tiles2)
-                    row = m_tile * tile_m
-                    lo = fx.Int32(0)
-                    hi = fx.Int32(config.experts)
-                    for _ in range_constexpr(
-                        max(1, math.ceil(math.log2(max(2, config.experts))) + 1)
-                    ):
-                        mid = (lo + hi) >> 1
-                        idx = (mid < config.experts - 1).select(mid, config.experts - 1)
-                        right = ends[idx] <= row
-                        lo = right.select(mid + 1, lo)
-                        hi = right.select(hi, mid)
-                    rows = ends[lo] - row
-                    rows = (rows < tile_m).select(rows, tile_m)
-                    meta_holder[0] = (lo, rows)
+                if completed_ticket < producer_tasks:  # noqa: SIM102
+                    if tid == 0:
+                        fx.generic_store(
+                            completion_ptr(
+                                workspace,
+                                completed_ticket // n_tiles1,
+                                completed_ticket % n_tiles1,
+                            ),
+                            fx.Int8(1),
+                            memory_order=fx.AtomicOrdering.Monotonic,
+                            syncscope=rocdl.SyncScope.Agent,
+                        )
 
-                    counter = _counter_ptr(
-                        workspace, (fx.Int64(m_tile) + 1) * COUNTER_STRIDE
+            def prepare_task(ticket, m_tile):
+                if const_expr(config.overlap_output_store):  # noqa: SIM102
+                    if ticket >= workers:
+                        finish_task(ticket - workers)
+                if ticket >= producer_tasks:
+                    # The first wave checks the row's bytes in parallel.
+                    # The TG rendezvous hands readiness to the other waves;
+                    # GEMM2 reads intermediate data with device scope.
+                    if tid < 32:
+                        for offset in range_constexpr(0, n_tiles1, 32):
+                            producer_n = offset + tid
+                            if producer_n < n_tiles1:
+                                ready = fx.Int32(0)
+                                while ready == 0:
+                                    ready = fx.Int32(
+                                        fx.generic_load(
+                                            completion_ptr(
+                                                workspace, m_tile, producer_n
+                                            ),
+                                            dtype=fx.Int8,
+                                            memory_order=fx.AtomicOrdering.Monotonic,
+                                            syncscope=rocdl.SyncScope.Agent,
+                                            volatile=True,
+                                        )
+                                    )
+                                    if ready == 0:
+                                        rocdl.s_sleep(1)
+                    workgroup_barrier()
+
+            completed_ticket = fx.Int32(-1)
+            # Every worker visits its producers before any of its consumers.
+            # The host bounds the pool by compiled residency; an oversized pool
+            # could leave a needed producer behind resident waiting consumers.
+            for ticket in range(fx.block_idx.x, total_tasks, workers):
+                first = ticket < producer_tasks
+                consumer_ticket = ticket - producer_tasks
+                # Keep divisors constant so ticket decoding needs no
+                # general integer division in the generated scheduler.
+                m_tile = first.select(ticket // n_tiles1, consumer_ticket // n_tiles2)
+                n_tile = first.select(ticket % n_tiles1, consumer_ticket % n_tiles2)
+                row = m_tile * tile_m
+                lo = fx.Int32(0)
+                hi = fx.Int32(config.experts)
+                for _ in range_constexpr(
+                    max(1, math.ceil(math.log2(max(2, config.experts))) + 1)
+                ):
+                    mid = (lo + hi) >> 1
+                    idx = (mid < config.experts - 1).select(mid, config.experts - 1)
+                    right = ends[idx] <= row
+                    lo = right.select(mid + 1, lo)
+                    hi = right.select(hi, mid)
+                rows = ends[lo] - row
+                rows = (rows < tile_m).select(rows, tile_m)
+                set_tile_meta(lo, rows)
+
+                if const_expr(config.overlap_output_store):
+                    # The callback is invoked while tracing this loop body.
+                    set_before_issue(lambda: prepare_task(ticket, m_tile))  # noqa: B023
+                else:
+                    prepare_task(ticket, m_tile)
+                if const_expr(shared_mainloop):
+                    # Select descriptors once; both stages execute the same K loop.
+                    set_stage_meta(
+                        first,
+                        first.select(
+                            fx.Int32(config.hidden), fx.Int32(config.intermediate)
+                        ),
                     )
+                    gemm1(
+                        select_ptr(first, a2, out),
+                        select_ptr(first, a1, a2),
+                        select_ptr(first, w1, w2),
+                        select_ptr(first, a1_scale, a2_scale),
+                        select_ptr(first, w1_scale, w2_scale),
+                        psum,
+                        select_ptr(first, bias1, bias2),
+                        a2_scale,
+                        out,
+                        capacity,
+                        first.select(
+                            fx.Int32(2 * config.intermediate), fx.Int32(config.hidden)
+                        ),
+                        swiglu_limit,
+                        situ_beta,
+                        situ_linear_beta,
+                        m_tile,
+                        n_tile,
+                    )
+                else:
                     if first:
                         gemm1(
                             a2,
@@ -208,40 +309,7 @@ def make_one_stage_moe(config: OneStageMoeConfig):
                             m_tile,
                             n_tile,
                         )
-
-                        # Every writer wave drains payload and scale stores
-                        # before thread 0 publishes one complete N tile.
-                        tdm_ops.tensor_wait(0)
-                        rocdl.s_wait_storecnt(0)
-                        comm.fence_agent_release()
-                        workgroup_barrier()
-                        if tid == 0:
-                            fx.atomic_add(
-                                counter,
-                                fx.Int32(1),
-                                ordering=fx.AtomicOrdering.Release,
-                                syncscope=rocdl.SyncScope.Agent,
-                            )
                     else:
-                        # Only one lane polls. Its acquire is carried across
-                        # the TG rendezvous; each reader wave also invalidates
-                        # before issuing device-scope payload/scale loads.
-                        if tid == 0:
-                            ready = fx.Int32(0)
-                            while ready < n_tiles1:
-                                ready = fx.Int32(
-                                    fx.generic_load(
-                                        counter,
-                                        dtype=fx.Int32,
-                                        memory_order=fx.AtomicOrdering.Acquire,
-                                        syncscope=rocdl.SyncScope.Agent,
-                                        volatile=True,
-                                    )
-                                )
-                                if ready < n_tiles1:
-                                    rocdl.s_sleep(1)
-                        workgroup_barrier()
-                        comm.fence_agent_acquire()
                         gemm2(
                             out,
                             a2,
@@ -260,9 +328,25 @@ def make_one_stage_moe(config: OneStageMoeConfig):
                             m_tile,
                             n_tile,
                         )
+                if const_expr(not config.overlap_output_store):  # noqa: SIM102
+                    if first:  # noqa: SIM102 - keep publication wave-uniform
+                        # With defer_c_wait=0, the GEMM body drains device-scope
+                        # payload/scale stores and rendezvous all writer waves
+                        # before returning. Publish only after that hand-off.
+                        if tid == 0:
+                            fx.generic_store(
+                                completion_ptr(workspace, m_tile, n_tile),
+                                fx.Int8(1),
+                                memory_order=fx.AtomicOrdering.Monotonic,
+                                syncscope=rocdl.SyncScope.Agent,
+                            )
 
-                else:
-                    active = fx.Int32(0)
+                if const_expr(config.overlap_output_store):
+                    completed_ticket = ticket
+
+            if const_expr(config.overlap_output_store):  # noqa: SIM102
+                if completed_ticket >= 0:
+                    finish_task(completed_ticket)
 
         kernel(
             out,
@@ -278,6 +362,7 @@ def make_one_stage_moe(config: OneStageMoeConfig):
             bias1,
             bias2,
             workspace,
+            workers,
             capacity,
             swiglu_limit,
             situ_beta,

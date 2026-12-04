@@ -38,6 +38,13 @@ class OneStageMoeConfigTest(unittest.TestCase):
             hidden=3072, intermediate=1024, experts=3, workers=8
         )
 
+    def test_flash_ep4_shape(self):
+        tile = config_module.GemmTile(tile_m=32)
+        config = config_module.OneStageMoeConfig(
+            hidden=5120, intermediate=2304, experts=96, stage1=tile, stage2=tile
+        )
+        self.assertEqual(config.n_tiles, (18, 20))
+
     def test_worker_count_does_not_constrain_n_tiles(self):
         self.assertEqual(self.config.n_tiles, (8, 12))
         config = dataclasses.replace(self.config, hidden=1024, workers=7)
@@ -49,8 +56,8 @@ class OneStageMoeConfigTest(unittest.TestCase):
         config = dataclasses.replace(self.config, intermediate=512)
         self.assertEqual(config.n_tiles, (4, 12))
 
-    def test_workspace_capacity_and_terminal_ticket_overflow(self):
-        self.assertEqual(self.config.workspace_words(384, 256), 7 * 32)
+    def test_workspace_capacity_and_static_task_overflow(self):
+        self.assertEqual(self.config.workspace_words(384, 256), 6 * 32)
         for capacity, workers in ((0, 1), (65, 1), (64, 0), (64, 2**31)):
             with self.subTest(capacity=capacity, workers=workers), self.assertRaises(
                 ValueError
@@ -61,6 +68,13 @@ class OneStageMoeConfigTest(unittest.TestCase):
         wide = dataclasses.replace(self.config, hidden=1024 * 1024)
         with self.assertRaisesRegex(ValueError, "int32"):
             wide.workspace_words(64 * 1024 * 1024, 1)
+
+    def test_bytemap_reserves_one_byte_per_producer(self):
+        for n_tiles in (8, 128, 130, 256):
+            config = dataclasses.replace(self.config, intermediate=n_tiles * 128)
+            stride = ((n_tiles + 127) // 128) * 128
+            self.assertEqual(config.completion_stride_bytes, stride)
+            self.assertEqual(config.workspace_words(384, 256) * 4, 6 * stride)
 
     def test_mismatched_m_ownership_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "same M tile"):
@@ -86,7 +100,7 @@ class OneStageMoeConfigTest(unittest.TestCase):
 
     def test_invalid_launch_configuration(self):
         for changes in (
-            {"hidden": 1536},
+            {"hidden": 1664},
             {"intermediate": 0},
             {"experts": 0},
             {"workers": -1},
@@ -113,6 +127,8 @@ class OneStageMoeConfigTest(unittest.TestCase):
             dataclasses.replace(self.config, a_is_fp4=False),
             dataclasses.replace(self.config, activation=3),
             dataclasses.replace(self.config, bias1_mode=2),
+            dataclasses.replace(self.config, tdm_as_in_prologue=True),
+            dataclasses.replace(self.config, overlap_output_store=True),
             dataclasses.replace(self.config, stage2=config_module.GemmTile(tile_k=256)),
         )
         cache = {config: index for index, config in enumerate(variants)}
@@ -122,8 +138,30 @@ class OneStageMoeConfigTest(unittest.TestCase):
             self.config.workers = 4
 
 
+# Model every polling lane plus one representative of each other wave.
+_THREAD_INDICES = (*range(32), 32, 64, 96)
+_PARTICIPANTS = len(_THREAD_INDICES)
+
+
 class _ScheduleLowering(ast.NodeTransformer):
-    """Turn the production scheduler into per-wave CPU event generators."""
+    """Turn the production scheduler into per-thread CPU event generators."""
+
+    def visit_If(self, node):
+        if ast.unparse(node.test) == "const_expr(shared_mainloop)":
+            self.in_shared_mainloop = True
+            node.body = [
+                item for stmt in node.body for item in self._visit_statements(stmt)
+            ]
+            self.in_shared_mainloop = False
+            node.orelse = [
+                item for stmt in node.orelse for item in self._visit_statements(stmt)
+            ]
+            return node
+        return self.generic_visit(node)
+
+    def _visit_statements(self, node):
+        result = self.visit(node)
+        return result if isinstance(result, list) else [result]
 
     def visit_Attribute(self, node):
         if ast.unparse(node) == "fx.thread_idx.x":
@@ -134,11 +172,15 @@ class _ScheduleLowering(ast.NodeTransformer):
         name = ast.unparse(node.func)
         if name == "rocdl.readfirstlane":
             return self.visit(node.args[1])
-        if name in ("fx.atomic_add", "fx.generic_load"):
+        if name in ("fx.generic_load", "fx.generic_store"):
             fields = [ast.Constant(name), *copy.deepcopy(node.args)]
             fields.extend(copy.deepcopy(kw.value) for kw in node.keywords)
             # dtype is only a type annotation in this simulation.
-            fields = [field for field in fields if ast.unparse(field) != "fx.Int32"]
+            fields = [
+                field
+                for field in fields
+                if ast.unparse(field) not in ("fx.Int32", "fx.Int8")
+            ]
             return ast.copy_location(
                 ast.Yield(value=ast.Tuple(elts=fields, ctx=ast.Load())), node
             )
@@ -157,15 +199,72 @@ class _ScheduleLowering(ast.NodeTransformer):
         if isinstance(node.value, ast.Call):
             call = node.value
             name = ast.unparse(call.func)
+            if name in ("set_stage_meta", "set_before_issue"):
+                return ast.copy_location(ast.Pass(), node)
+            if name == "set_tile_meta":
+                return ast.copy_location(
+                    ast.Assign(
+                        targets=[ast.parse("meta_holder[0] = None").body[0].targets[0]],
+                        value=ast.Tuple(elts=copy.deepcopy(call.args), ctx=ast.Load()),
+                    ),
+                    node,
+                )
+            if name in ("finish_task", "prepare_task"):
+                return ast.copy_location(
+                    ast.Expr(value=ast.YieldFrom(value=self.generic_visit(call))), node
+                )
             if name in ("gemm1", "gemm2"):
-                fields = [ast.Constant(name), *copy.deepcopy(call.args[-2:])]
+                shared = getattr(self, "in_shared_mainloop", False)
+                kind = (
+                    ast.parse("'gemm1' if first else 'gemm2'", mode="eval").body
+                    if shared
+                    else ast.Constant(name)
+                )
+                fields = [kind, *copy.deepcopy(call.args[-2:])]
                 fields.append(ast.parse("meta_holder[0]", mode="eval").body)
+                # The deferred body calls prepare_task before its first input
+                # load and leaves output completion to the next task or exit.
+                body_event = ast.Expr(
+                    value=ast.Yield(value=ast.Tuple(elts=fields, ctx=ast.Load()))
+                )
+                completion = [
+                    ast.Expr(
+                        value=ast.Yield(
+                            value=ast.Tuple(elts=[ast.Constant(event)], ctx=ast.Load())
+                        )
+                    )
+                    for event in (
+                        "rocdl.s_wait_storecnt",
+                        "tdm_ops.tensor_wait",
+                        "workgroup_barrier",
+                    )
+                ]
+                overlap = ast.parse("config.overlap_output_store", mode="eval").body
+                return [
+                    ast.If(
+                        test=overlap,
+                        body=[
+                            ast.Expr(
+                                value=ast.YieldFrom(
+                                    value=ast.parse(
+                                        "prepare_task(ticket, m_tile)", mode="eval"
+                                    ).body
+                                )
+                            )
+                        ],
+                        orelse=[],
+                    ),
+                    body_event,
+                    ast.If(
+                        test=ast.UnaryOp(op=ast.Not(), operand=copy.deepcopy(overlap)),
+                        body=completion,
+                        orelse=[],
+                    ),
+                ]
             elif name in (
                 "workgroup_barrier",
                 "tdm_ops.tensor_wait",
                 "rocdl.s_wait_storecnt",
-                "comm.fence_agent_release",
-                "comm.fence_agent_acquire",
                 "rocdl.s_sleep",
             ):
                 fields = [ast.Constant(name)]
@@ -179,7 +278,7 @@ class _ScheduleLowering(ast.NodeTransformer):
 
 
 def _schedule_generators(config, ends, capacity):
-    """Interpret actual control flow, with four independently progressing waves."""
+    """Interpret actual control flow with independent polling lanes and waves."""
     source = ast.parse(_CONFIG_PATH.with_name("kernel.py").read_text(encoding="utf-8"))
     kernel = copy.deepcopy(
         next(
@@ -201,6 +300,7 @@ def _schedule_generators(config, ends, capacity):
     fx = types.SimpleNamespace(
         Int32=int,
         Int64=int,
+        Int8=int,
         recast_iter=lambda dtype, ptr: ptr,
         AtomicOrdering=types.SimpleNamespace(
             Monotonic="monotonic", Release="release", Acquire="acquire"
@@ -213,11 +313,33 @@ def _schedule_generators(config, ends, capacity):
         "n_tiles1": config.n_tiles[0],
         "n_tiles2": config.n_tiles[1],
         "arena_bytes": 0,
+        "block": 128,
+        "completion_ptr": lambda workspace, m, n: (
+            m * config.completion_stride_bytes + n
+        ),
         "range_constexpr": range,
+        "const_expr": bool,
+        "shared_mainloop": eval(
+            compile(
+                ast.Expression(
+                    next(
+                        node.value
+                        for node in ast.walk(source)
+                        if isinstance(node, ast.Assign)
+                        and any(
+                            isinstance(t, ast.Name) and t.id == "shared_mainloop"
+                            for t in node.targets
+                        )
+                    )
+                ),
+                "<shared_mainloop>",
+                "eval",
+            ),
+            {"config": config},
+        ),
         "math": math,
-        "COUNTER_STRIDE": config_module.COUNTER_STRIDE,
         "workspace": None,
-        "_counter_ptr": lambda workspace, word: word,
+        "workers": config.workers,
         "rocdl": types.SimpleNamespace(SyncScope=types.SimpleNamespace(Agent="agent")),
     }
     module = ast.fix_missing_locations(ast.Module(body=[kernel], type_ignores=[]))
@@ -226,27 +348,32 @@ def _schedule_generators(config, ends, capacity):
         compile(module, str(_CONFIG_PATH.with_name("kernel.py")), "exec"), namespace
     )
     generators = []
-    for _ in range(config.workers):
-        ticket_lds = [None]
+    for block in range(config.workers):
+        arena = [None]
         local_fx = copy.copy(fx)
-        local_fx.SharedAllocator = (
-            lambda ticket=ticket_lds, **kwargs: types.SimpleNamespace(
-                allocate=lambda *args: types.SimpleNamespace(_ptr=ticket)
-            )
+        local_fx.block_idx = types.SimpleNamespace(x=block)
+        local_fx.SharedAllocator = lambda arena=arena, **kwargs: types.SimpleNamespace(
+            allocate=lambda *args: types.SimpleNamespace(_ptr=arena)
         )
-        for wave in range(4):
-            local = dict(namespace, fx=local_fx, meta_holder=[None], lds_holder=[None])
+        for thread_index in _THREAD_INDICES:
+            local = dict(
+                namespace,
+                fx=local_fx,
+                meta_holder=[None],
+                lds_holder=[None],
+                stage_holder=[None],
+            )
             function = types.FunctionType(namespace["kernel"].__code__, local)
-            generators.append(function(wave * 32, ends, capacity))
+            generators.append(function(thread_index, ends, capacity))
     return generators
 
 
 class OneStageMoeScheduleTest(unittest.TestCase):
-    """Model atomic tickets, slow writer waves, barriers, and limited residency."""
+    """Model static ownership, completion bytes, and independently advancing waves."""
 
     def test_schedule_ownership_and_progress(self):
         cases = 0
-        for workers, residency in ((1, 1), (7, 2), (32, 7), (64, 64)):
+        for workers, residency in ((1, 1), (7, 7), (32, 32), (64, 64)):
             for hidden, inter, bn1, bn2 in (
                 (3072, 1536, 256, 256),
                 (1024, 512, 512, 512),
@@ -266,6 +393,21 @@ class OneStageMoeScheduleTest(unittest.TestCase):
                     cases += 1
         self.assertEqual(cases, 36)
 
+    def test_deferred_completion_before_polling_and_exit(self):
+        # Cover empty work, idle workers, producer-only workers, and the
+        # producer-to-consumer transition with independently advancing waves.
+        for workers in (1, 7, 64):
+            for ends in ([0, 0, 0, 0], [0, 64, 64, 129]):
+                config = config_module.OneStageMoeConfig(
+                    hidden=512,
+                    intermediate=256,
+                    experts=4,
+                    workers=workers,
+                    overlap_output_store=True,
+                )
+                with self.subTest(workers=workers, ends=ends):
+                    self._check_schedule(config, ends, workers, seed=workers)
+
     def test_32_experts_384_producers(self):
         config = config_module.OneStageMoeConfig(
             hidden=2048,
@@ -273,7 +415,25 @@ class OneStageMoeScheduleTest(unittest.TestCase):
             experts=32,
             workers=256,
         )
-        self._check_schedule(config, [64 * (i + 1) for i in range(32)], 64, seed=72)
+        self._check_schedule(config, [64 * (i + 1) for i in range(32)], 256, seed=72)
+
+    def test_bytemap_spans_poll_batches_and_cache_lines(self):
+        for n_tiles in (40, 130):
+            config = config_module.OneStageMoeConfig(
+                hidden=1024,
+                intermediate=n_tiles * 128,
+                experts=1,
+                workers=7,
+            )
+            with self.subTest(n_tiles=n_tiles):
+                self._check_schedule(config, [17], 7, seed=n_tiles)
+
+    def test_oversubscribed_static_pool_can_deadlock(self):
+        config = config_module.OneStageMoeConfig(
+            hidden=256, intermediate=256, experts=1, workers=2
+        )
+        with self.assertRaisesRegex(AssertionError, "deadlock"):
+            self._check_schedule(config, [64], 1, seed=1)
 
     def _check_schedule(self, config, ends, residency, seed):
         capacity = max(384, (ends[-1] + 63) // 64 * 64)
@@ -285,30 +445,37 @@ class OneStageMoeScheduleTest(unittest.TestCase):
         barriers, sleepers, poll_rows, replies = {}, {}, {}, {}
         histories = [[] for _ in generators]
         wave_tasks = {}
+        writer_completion = {}
         produced, consumed, published = set(), set(), set()
-        counters = [0] * config.workspace_words(capacity, config.workers)
+        counters = [0] * (4 * config.workspace_words(capacity, config.workers))
         live_tiles = (ends[-1] + 63) // 64
         producer_count = live_tiles * config.n_tiles[0]
-        claims = []
         iterations = 0
         while pending or resident:
             while pending and len(resident) < residency:
                 block = pending.pop()
                 resident.add(block)
-                runnable.update(range(block * 4, block * 4 + 4))
+                runnable.update(
+                    range(block * _PARTICIPANTS, block * _PARTICIPANTS + _PARTICIPANTS)
+                )
             self.assertTrue(
                 runnable, "deadlock: resident consumers or divergent barriers"
             )
             iterations += 1
-            self.assertLess(iterations, 200000, "scheduler failed to terminate")
+            self.assertLess(iterations, 2000000, "scheduler failed to terminate")
             wave = rng.choice(sorted(runnable))
-            block = wave // 4
+            block = wave // _PARTICIPANTS
             try:
                 event = generators[wave].send(replies.pop(wave, None))
             except StopIteration:
                 runnable.remove(wave)
                 finished.add(wave)
-                if all(peer in finished for peer in range(block * 4, block * 4 + 4)):
+                if all(
+                    peer in finished
+                    for peer in range(
+                        block * _PARTICIPANTS, block * _PARTICIPANTS + _PARTICIPANTS
+                    )
+                ):
                     resident.remove(block)
                 continue
             kind = event[0]
@@ -318,55 +485,54 @@ class OneStageMoeScheduleTest(unittest.TestCase):
                 row = m_tile * 64
                 self.assertEqual(expert, bisect.bisect_right(ends, row))
                 self.assertEqual(rows, min(64, ends[expert] - row))
+                task = (
+                    m_tile * config.n_tiles[0] + n_tile
+                    if kind == "gemm1"
+                    else producer_count + m_tile * config.n_tiles[1] + n_tile
+                )
+                self.assertEqual(task % config.workers, block)
                 tiles = produced if kind == "gemm1" else consumed
-                key = (m_tile, n_tile, wave % 4)
+                key = (m_tile, n_tile, wave % _PARTICIPANTS)
                 self.assertNotIn(key, tiles)
                 if kind == "gemm2":
-                    self.assertEqual(counters[(m_tile + 1) * 32], config.n_tiles[0])
                     self.assertEqual(
-                        history[-2:], ["workgroup_barrier", "comm.fence_agent_acquire"]
+                        counters[
+                            m_tile
+                            * config.completion_stride_bytes : m_tile
+                            * config.completion_stride_bytes
+                            + config.n_tiles[0]
+                        ],
+                        [1] * config.n_tiles[0],
                     )
+                    self.assertEqual(history[-1:], ["workgroup_barrier"])
                     self.assertTrue(
                         all((m_tile, n) in published for n in range(config.n_tiles[0]))
                     )
                 wave_tasks[wave] = (m_tile, n_tile)
                 tiles.add(key)
-            elif kind == "fx.atomic_add":
+            elif kind == "fx.generic_store":
                 _, word, value, ordering, scope = event
-                self.assertEqual(wave % 4, 0, "only thread zero may increment")
-                self.assertEqual((value, scope), (1, "agent"))
-                replies[wave] = counters[word]
-                if word == 0:
-                    self.assertEqual(ordering, "monotonic")
-                    claims.append(counters[0])
-                    if counters[0] >= producer_count:
-                        self.assertGreaterEqual(len(claims), producer_count + 1)
-                else:
-                    self.assertEqual(ordering, "release")
-                    m_tile, n_tile = wave_tasks[wave]
-                    self.assertEqual(word, (m_tile + 1) * 32)
-                    self.assertNotIn((m_tile, n_tile), published)
-                    for peer in range(block * 4, block * 4 + 4):
-                        self.assertEqual(wave_tasks[peer], (m_tile, n_tile))
-                        # Other waves may already have entered the next ticket
-                        # barrier, but must first finish their publish barrier.
-                        sequence = histories[peer]
-                        release = (
-                            len(sequence)
-                            - 1
-                            - sequence[::-1].index("comm.fence_agent_release")
-                        )
-                        self.assertEqual(
-                            sequence[release - 2 : release + 2],
-                            [
-                                "tdm_ops.tensor_wait",
-                                "rocdl.s_wait_storecnt",
-                                "comm.fence_agent_release",
-                                "workgroup_barrier",
-                            ],
-                        )
-                    published.add((m_tile, n_tile))
-                counters[word] += value
+                self.assertEqual(
+                    wave % _PARTICIPANTS, 0, "only thread zero may publish"
+                )
+                self.assertEqual((value, ordering, scope), (1, "monotonic", "agent"))
+                m_tile, n_tile = wave_tasks[wave]
+                self.assertEqual(word, m_tile * config.completion_stride_bytes + n_tile)
+                self.assertEqual(counters[word], 0, "each byte has a single writer")
+                self.assertNotIn((m_tile, n_tile), published)
+                for peer in range(
+                    block * _PARTICIPANTS, block * _PARTICIPANTS + _PARTICIPANTS
+                ):
+                    self.assertEqual(
+                        writer_completion[(m_tile, n_tile, peer)],
+                        [
+                            "rocdl.s_wait_storecnt",
+                            "tdm_ops.tensor_wait",
+                            "workgroup_barrier",
+                        ],
+                    )
+                published.add((m_tile, n_tile))
+                counters[word] = value
                 for sleeper, waiting_word in list(sleepers.items()):
                     if waiting_word == word:
                         runnable.add(sleeper)
@@ -374,9 +540,8 @@ class OneStageMoeScheduleTest(unittest.TestCase):
             elif kind == "fx.generic_load":
                 _, word, ordering, scope, volatile = event
                 self.assertEqual(
-                    (ordering, scope, volatile), ("acquire", "agent", True)
+                    (ordering, scope, volatile), ("monotonic", "agent", True)
                 )
-                self.assertEqual(wave % 4, 0)
                 poll_rows[wave] = (word, counters[word])
                 replies[wave] = counters[word]
             elif kind == "rocdl.s_sleep":
@@ -386,18 +551,18 @@ class OneStageMoeScheduleTest(unittest.TestCase):
                     sleepers[wave] = word
                     runnable.remove(wave)
             elif kind == "workgroup_barrier":
+                if history and history[-1] == "tdm_ops.tensor_wait":
+                    m_tile, n_tile = wave_tasks[wave]
+                    writer_completion[(m_tile, n_tile, wave)] = history[-2:] + [kind]
                 waiting = barriers.setdefault(block, set())
                 waiting.add(wave)
                 runnable.remove(wave)
-                if len(waiting) == 4:
+                if len(waiting) == _PARTICIPANTS:
                     runnable.update(waiting)
                     del barriers[block]
             history.append(kind)
         self.assertFalse(barriers)
         self.assertFalse(sleepers)
-        self.assertEqual(
-            claims, list(range(live_tiles * sum(config.n_tiles) + config.workers))
-        )
         self.assertEqual(
             published,
             {(m, n) for m in range(live_tiles) for n in range(config.n_tiles[0])},
@@ -412,13 +577,13 @@ class OneStageMoeScheduleTest(unittest.TestCase):
                     (m, n, w)
                     for m in range(live_tiles)
                     for n in range(count)
-                    for w in range(4)
+                    for w in range(_PARTICIPANTS)
                 },
             )
-        self.assertEqual(
-            counters[32::32][:live_tiles], [config.n_tiles[0]] * live_tiles
-        )
-        self.assertTrue(all(value == 0 for value in counters[32::32][live_tiles:]))
+        expected = [0] * len(counters)
+        for m_tile, n_tile in published:
+            expected[m_tile * config.completion_stride_bytes + n_tile] = 1
+        self.assertEqual(counters, expected)
 
 
 class OneStageMoeHostTest(unittest.TestCase):
@@ -453,6 +618,9 @@ class OneStageMoeHostTest(unittest.TestCase):
 
             def is_contiguous(self):
                 return True
+
+            def data_ptr(self):
+                return 4096
 
         @contextlib.contextmanager
         def stream_context(stream):
@@ -512,11 +680,19 @@ class OneStageMoeHostTest(unittest.TestCase):
         wrapper.body = [
             node for node in wrapper.body if not isinstance(node, ast.ImportFrom)
         ]
+        self.launcher = types.SimpleNamespace()
+
+        def compile_only(launcher, *args, compile_only):
+            self.assertTrue(compile_only, "first compilation must never dispatch")
+            return types.SimpleNamespace(max_blocks_per_cu=lambda: 5)
+
         namespace = {
+            "flyc": types.SimpleNamespace(compile=compile_only),
             "torch": torch,
+            "fx": types.SimpleNamespace(Int32="int32"),
             "OneStageMoeConfig": config_module.OneStageMoeConfig,
-            "make_one_stage_moe": lambda config: config,
-            "ptr_arg": lambda tensor: tensor,
+            "make_one_stage_moe": lambda config: self.launcher,
+            "ptr_arg": lambda tensor, dtype: tensor,
             "_run_compiled": run_compiled,
         }
         module = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
@@ -544,6 +720,12 @@ class OneStageMoeHostTest(unittest.TestCase):
         self.config = dataclasses.replace(self.config, workers=7)
         self.wrapper(*self.args, config=self.config, stream=self.other_stream)
         self.assertEqual(self.events, ["reset", "launch"])
+
+    def test_oversized_worker_pool_rejected_before_dispatch(self):
+        self.config = dataclasses.replace(self.config, workers=641)
+        with self.assertRaisesRegex(ValueError, "compiled residency limit=640"):
+            self.wrapper(*self.args, config=self.config, stream=self.other_stream)
+        self.assertEqual(self.events, ["reset"])
 
     def test_foreign_stream_rejected_before_reset(self):
         stream = types.SimpleNamespace(device="cuda:1")

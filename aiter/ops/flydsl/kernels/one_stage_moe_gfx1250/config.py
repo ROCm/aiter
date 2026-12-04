@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Host-only configuration for completion-counter MoE work.
+"""Host-only configuration for completion-bytemap MoE work.
 
 This module deliberately has no torch/FlyDSL imports so scheduling constraints
 can be checked on a CPU host before compiling or launching a GPU kernel.
 """
 
 import dataclasses
-
-# Keep the task head and each row's counter on separate 128-byte regions.
-COUNTER_STRIDE = 32
 
 
 @dataclasses.dataclass(frozen=True)
@@ -47,12 +44,12 @@ class GemmTile:
 
 @dataclasses.dataclass(frozen=True)
 class OneStageMoeConfig:
-    """Independent workers exchange whole M tiles through completion counters.
+    """Independent workers exchange whole M tiles through completion bytes.
 
     workers=0 selects the device's multiprocessor count on the host. A positive
-    value sets the TG pool size. Workers claim one task at a time, with all
-    producer tickets preceding consumers; correctness does not require the
-    entire pool to reside simultaneously.
+    value sets the TG pool size. Each worker visits statically assigned tasks
+    in producer-before-consumer order. The host rejects pools exceeding the
+    compiled residency bound, since consumers wait for other workers.
     """
 
     hidden: int
@@ -71,12 +68,14 @@ class OneStageMoeConfig:
     tdm_b_th: int = 0
     lds_soa_load_interleave: bool = False
     rolled_drain: bool = False
+    tdm_as_in_prologue: bool = False
+    overlap_output_store: bool = False
 
     def __post_init__(self):
         if min(self.hidden, self.intermediate, self.experts) <= 0:
             raise ValueError("hidden, intermediate, and experts must be positive")
-        if self.hidden % 1024 or (2 * self.intermediate) % 1024:
-            raise ValueError("GEMM1 N=2I and GEMM2 N=H must be multiples of 1024")
+        if self.hidden % 256 or (2 * self.intermediate) % 256:
+            raise ValueError("GEMM1 N=2I and GEMM2 N=H must be multiples of 256")
         if self.stage1.tile_m != self.stage2.tile_m:
             raise ValueError("both stages must use the same M tile")
         if (2 * self.intermediate) % self.stage1.tile_n:
@@ -103,15 +102,20 @@ class OneStageMoeConfig:
         )
 
     def workspace_words(self, capacity: int, workers: int) -> int:
-        """Validate int32 ticket arithmetic and return reset workspace size."""
+        """Validate static task arithmetic and return reset bytemap size."""
         if capacity <= 0 or capacity % self.stage1.tile_m:
             raise ValueError("output capacity must contain complete M tiles")
         if workers <= 0:
             raise ValueError("resolved workers must be positive")
         m_tiles = capacity // self.stage1.tile_m
-        # Every worker claims one terminal ticket before exiting.
+        # Include the final loop increment in the int32 bound.
         if capacity > 2**31 - self.stage1.tile_m or (
             m_tiles * sum(self.n_tiles) + workers > 2**31 - 1
         ):
             raise ValueError("capacity and workers exceed int32 scheduler limits")
-        return (m_tiles + 1) * COUNTER_STRIDE
+        return m_tiles * self.completion_stride_bytes // 4
+
+    @property
+    def completion_stride_bytes(self) -> int:
+        """Return the 128-byte-aligned size of one row's producer flags."""
+        return ((self.n_tiles[0] + 127) // 128) * 128

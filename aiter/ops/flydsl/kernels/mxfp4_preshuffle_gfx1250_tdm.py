@@ -183,6 +183,8 @@ def build_gemm_a8w4_tdm_task(
     defer_c_wait=0,
     tdm_snop=0,
     device_scope_io=0,
+    shared_stage=None,
+    before_issue=None,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -225,22 +227,36 @@ def build_gemm_a8w4_tdm_task(
       wait``) instead of ``gpu.barrier``'s loadcnt/storecnt drain. They order
       only LDS and TDM traffic; nothing in that window hands data through
       global memory.
-    - ``defer_c_wait`` (fp4 stage-1 output, persistent): stage C in the last
-      pipeline stage and skip the waits after its TDM store and the e8m0
-      scale stores. The next tile's first fence retires both (tensor ops
-      retire in issue order and the prologue writes only its first
-      ``prologue_stages`` stages; ``gpu.barrier`` waits storecnt). The caller
-      must drain tensorcnt and storecnt before reusing the arena or exiting.
+    - ``defer_c_wait``: skip the output tensor/scale waits. With ``before_issue``,
+      keep the usual C layout: the callback must drain the previous stores and
+      synchronize all waves before the next task's first input load. Without
+      it (S1F), stage quantized C in the last pipeline slot and retire stores
+      at the next tile's first fence. The caller must drain its final stores.
     - ``tdm_snop``: ``s_nop 0`` after every TDM issue, so no branch or label
       directly follows one (a gfx1250 TDM hazard).
     - ``device_scope_io``: device-scope TDM accesses and quant-scale stores
       for an enclosing kernel that exchanges intermediate data across TGs.
       The caller must still drain stores and synchronize the hardware cluster.
+    - ``shared_stage``: optional holder of ``(is_stage1, reduction, stage2_bias)``
+      for one-stage MoE with identical tile geometry and full K tiles. Reduction
+      and stage are wave-uniform runtime values; stage2_bias is compile-time.
+      One mainloop feeds either the configured stage-1 epilogue or passthrough.
+    - ``before_issue``: optional holder of a callback invoked after input
+      descriptor preparation, before any input TDM issue. May also gate input
+      readiness when tasks exchange intermediate results across workgroups.
     """
+    if shared_stage is not None:
+        assert explicit_tile and persistent_workers
+        assert not tdm_as_in_prologue and not enable_ep_scatter
+        assert not defer_c_wait or before_issue is not None
+        assert K % tile_k == 0 and K // tile_k >= num_buffers
+    if before_issue is not None:
+        assert explicit_tile and persistent_workers and not enable_ep_scatter
     if tile_meta is not None or item_hooks is not None:
         assert explicit_tile and persistent_workers, "S1F hooks need explicit tiles"
     if defer_c_wait:
-        assert stage1_quant_out and stage1_act and persistent_workers
+        assert persistent_workers
+        assert before_issue is not None or (stage1_quant_out and stage1_act)
         assert not enable_ep_scatter
     if a_ready is not None:
         assert explicit_tile and not tdm_as_in_prologue, (
@@ -400,7 +416,6 @@ def build_gemm_a8w4_tdm_task(
     AS_KSTEPS = tile_k // 128
     AS_INNER = AS_KSTEPS * wmma_m_rep * 16
     AS_SUPERS = m_warp
-    AS_FULL_KDW = K // 128
     AS_FULL_INNER = (K // 128) * wmma_m_rep * 16
     # A-scale LDS: one outer row is one wave's M tile, and its inner
     # (k128, wm, lane16) layout gives each WMMA scale operand a contiguous
@@ -475,9 +490,10 @@ def build_gemm_a8w4_tdm_task(
     )
     C_EP_OFF = 0
     # fp4 stage-1 output staging (tile_m x tile_n/4 B): the last pipeline stage
-    # with defer_c_wait, so the next tile's prologue cannot overwrite it.
-    C_Q_OFF = (num_buffers - 1) * PITCH if defer_c_wait else 0
-    if defer_c_wait:
+    # when the next prologue can issue before retiring C (the S1F path).
+    # A before_issue callback instead drains C before any LDS reuse.
+    C_Q_OFF = (num_buffers - 1) * PITCH if defer_c_wait and before_issue is None else 0
+    if defer_c_wait and before_issue is None:
         assert not planar_lds_on and not tdm_as_in_prologue and _mid_compute
         assert _pro_stages * PITCH <= C_Q_OFF, "C staging overlaps the prologue"
         assert C_Q_OFF + tile_m * (tile_n // 4) <= ARENA_B, "C staging past arena"
@@ -533,6 +549,8 @@ def build_gemm_a8w4_tdm_task(
         f"{_explicit_vgpr_partition}{_planar_lds}"
         f"{_interleaved_lds_load}{_persistent}{_drain}{_malign}"
         f"{'_devio' if device_scope_io else ''}"
+        f"{'_sharedk' if shared_stage is not None else ''}"
+        f"{'_deferprep' if defer_c_wait and before_issue is not None else ''}"
     )
 
     # Compile the static path directly, preserving its launch ABI and the
@@ -564,9 +582,15 @@ def build_gemm_a8w4_tdm_task(
         task_id: task_index_type,
         schedule_rows: task_index_type,
     ):
-        A_KROW = K // A_PACK
-        Kp16 = (K // 2) * 16
-        K4 = K // 4
+        reduction = shared_stage[0][1] if const_expr(shared_stage is not None) else K
+        k_tiles = (
+            reduction // tile_k if const_expr(shared_stage is not None) else K_TILES
+        )
+        A_KROW = reduction // A_PACK
+        Kp16 = (reduction // 2) * 16
+        K4 = reduction // 4
+        sa_full_kdw = reduction // 128
+        sa_full_inner = sa_full_kdw * wmma_m_rep * 16
 
         tid = fx.thread_idx.x
         bid_x = task_id if persistent_workers else fx.block_idx.x
@@ -674,7 +698,9 @@ def build_gemm_a8w4_tdm_task(
         A_GROW = a_row_stride_bytes if a_row_stride_bytes else A_KROW
         # row-major: scale dwords per M row
         SA_GROW = (
-            a_scale_row_stride_bytes // 4 if a_scale_row_stride_bytes else K // 128
+            a_scale_row_stride_bytes // 4
+            if a_scale_row_stride_bytes
+            else reduction // 128
         )
 
         c_outer_off, c_inner_off, c_stride = blk_m64, blk_n64, i32_n
@@ -999,12 +1025,12 @@ def build_gemm_a8w4_tdm_task(
                 blk_m64 * SA_GROW,
                 SA_GROW,
                 None,
-                AS_FULL_KDW,
+                sa_full_kdw,
                 tile_m,
                 on_i32=True,
                 lds_off=AS_FULL_OFF // 4,
                 lds_stage=0,
-                lds_row=AS_FULL_KDW,
+                lds_row=sa_full_kdw,
                 k_adv=0,
                 wv=waves[2],
                 target_jobs=as_prologue_jobs,
@@ -1029,15 +1055,15 @@ def build_gemm_a8w4_tdm_task(
         elif const_expr(tdm_as_in_prologue):
             add_tdm_loads(
                 gSA_base,
-                (blk_m64 // (wmma_m_rep * 16)) * AS_FULL_INNER,
-                AS_FULL_INNER,
+                (blk_m64 // (wmma_m_rep * 16)) * sa_full_inner,
+                sa_full_inner,
                 None,
-                AS_FULL_INNER,
+                sa_full_inner,
                 AS_SUPERS,
                 on_i32=True,
                 lds_off=AS_FULL_OFF // 4,
                 lds_stage=0,
-                lds_row=AS_FULL_INNER,
+                lds_row=sa_full_inner,
                 k_adv=0,
                 wv=waves[2],
                 split_inner=AS_SUPERS < len(waves[2]),
@@ -1046,8 +1072,8 @@ def build_gemm_a8w4_tdm_task(
         else:
             add_tdm_loads(
                 gSA_base,
-                (blk_m64 // (wmma_m_rep * 16)) * AS_FULL_INNER,
-                AS_FULL_INNER,
+                (blk_m64 // (wmma_m_rep * 16)) * sa_full_inner,
+                sa_full_inner,
                 None,
                 AS_INNER,
                 AS_SUPERS,
@@ -1073,6 +1099,9 @@ def build_gemm_a8w4_tdm_task(
             k_adv=SC_INNER * 4,
             wv=waves[3],
         )
+
+        if const_expr(before_issue is not None):
+            before_issue[0]()
 
         # Wave ids are runtime, so one stream serves every wave and one test per
         # owner list is the floor. Dispatched bodies receive their jobs directly.
@@ -1243,14 +1272,14 @@ def build_gemm_a8w4_tdm_task(
             if const_expr(row_major_ascale and tdm_as_in_prologue):
                 as_base = ptr_to_idx(base_ptr) + AS_FULL_OFF
                 row = wave_m * warp_tile_m + sa_lane + sm * SA_ROWS_PER_LOAD
-                off = (row * AS_FULL_KDW + kt * SA_KDW + ksl) * 4
+                off = (row * sa_full_kdw + kt * SA_KDW + ksl) * 4
                 return lds_load_b32(as_base, fx.Int32(off))[0]
             if const_expr(row_major_ascale):
                 off = (sm * SA_ROWS_PER_LOAD * SA_KDW + ksl) * 4
                 return lds_load_b32(base, fx.Int32(off))[0]
             if const_expr(tdm_as_in_prologue):
                 as_base = ptr_to_idx(base_ptr) + AS_FULL_OFF
-                off = off + wave_m * AS_FULL_INNER * 4 + sa_lane * 4 + kt * AS_INNER * 4
+                off = off + wave_m * sa_full_inner * 4 + sa_lane * 4 + kt * AS_INNER * 4
                 return lds_load_b32(as_base, fx.Int32(off))[0]
             return lds_load_b32(base, fx.Int32(off))[0]
 
@@ -1695,7 +1724,7 @@ def build_gemm_a8w4_tdm_task(
                     a_ready_gate()
                     for i in range_constexpr(num_buffers):
                         issue(i, i)
-                    n_steady = K_TILES - num_buffers
+                    n_steady = k_tiles - num_buffers
                     if const_expr(next_stage_on):
                         # Every rolled iteration reads the carry, so prime it here --
                         # outside ``dispatch_wave_job``, since every wave runs this once.
@@ -1761,7 +1790,9 @@ def build_gemm_a8w4_tdm_task(
                             next_stage_on,
                             next_stage_buf,
                             interleaved_lds_load=interleaved_lds_load,
-                            kws=KWS_TAIL if kt == K_TILES - 1 else KWS,
+                            kws=(
+                                KWS_TAIL if HAS_K_TAIL and j + 1 == num_buffers else KWS
+                            ),
                         )
                 else:
                     # Mid-compute prefetch: better for prefill. PRE is both the tiles
@@ -1770,7 +1801,7 @@ def build_gemm_a8w4_tdm_task(
                     a_ready_gate()
                     for i in range_constexpr(PRE):
                         issue(i, i)
-                    n_steady = K_TILES - PRE
+                    n_steady = k_tiles - PRE
                     if const_expr(next_stage_on):
                         pipeline_fence(outstanding=TDM_PER * (PRE - 1))
                         first_lds_addr = calc_lds_addr(0)
@@ -1907,616 +1938,637 @@ def build_gemm_a8w4_tdm_task(
             stage_fence(0)
             if const_expr(item_hooks is not None):
                 item_hooks[0]["epi_start"]()
-            is_fp4_quant = bool(stage1_quant_out and a_is_fp4)
-            STORE_N = tile_n // (4 if is_fp4_quant else 2) if stage1_act else tile_n
-            # Unpadded, a row is STORE_N/2 dwords (a multiple of 32), so the 16
-            # rows one b128 writes all hit one bank -- 16-way. +16 cols spreads
-            # them to 4-way, the b128 floor. Pad cols never reach global.
-            STORE_PAD = (
-                c_lds_pad_elems
-                if const_expr(enable_ep_scatter)
-                else (16 if not stage1_act else 0)
-            )
-            STORE_PITCH = STORE_N + STORE_PAD
-            neg_limit = fx.Float32(0.0) - f32_swiglu_limit
-            is_swiglu = stage1_act == 2
-            is_situv2 = stage1_act == 3
-            # Uniform across the tile, so fold the betas once here rather than
-            # per element. Only materialised on the SiTUv2 path.
-            situ_c = (
-                situv2_consts(f32_situ_beta, f32_situ_linear_beta)
-                if const_expr(is_situv2)
-                else None
-            )
-            oc = fx.Float16 if out_is_f16 else fx.BFloat16
 
-            if const_expr(has_bias):
-                bias_elem = {1: T.bf16, 2: T.f32, 3: T.f16}[has_bias]
-                bias_ptr_type = fx.PointerType.get(
-                    elem_ty=bias_elem,
-                    address_space=fx.AddressSpace.Global,
-                    alignment=4 if has_bias == 2 else 2,
+            def emit_epilogue(stage1_act, stage1_quant_out, has_bias):
+                is_fp4_quant = bool(stage1_quant_out and a_is_fp4)
+                STORE_N = tile_n // (4 if is_fp4_quant else 2) if stage1_act else tile_n
+                # Unpadded, a row is STORE_N/2 dwords (a multiple of 32), so the 16
+                # rows one b128 writes all hit one bank -- 16-way. +16 cols spreads
+                # them to 4-way, the b128 floor. Pad cols never reach global.
+                STORE_PAD = (
+                    c_lds_pad_elems
+                    if const_expr(enable_ep_scatter)
+                    else (16 if not stage1_act else 0)
                 )
-                bias_map = fx.recast_iter(bias_ptr_type, arg_bias)
+                STORE_PITCH = STORE_N + STORE_PAD
+                neg_limit = fx.Float32(0.0) - f32_swiglu_limit
+                is_swiglu = stage1_act == 2
+                is_situv2 = stage1_act == 3
+                # Uniform across the tile, so fold the betas once here rather than
+                # per element. Only materialised on the SiTUv2 path.
+                situ_c = (
+                    situv2_consts(f32_situ_beta, f32_situ_linear_beta)
+                    if const_expr(is_situv2)
+                    else None
+                )
+                oc = fx.Float16 if out_is_f16 else fx.BFloat16
 
-            def _biased_acc(wm, wn, col_rel):
-                acc = Vec(accs[wm * output_n_rep + wn])
                 if const_expr(has_bias):
-                    bias_vals = Vec(
-                        fx.ptr_load(
-                            bias_map + expert * i32_n + blk_n + col_rel,
-                            result_type=T.vec(8, bias_elem),
-                        )
+                    bias_elem = {1: T.bf16, 2: T.f32, 3: T.f16}[has_bias]
+                    bias_ptr_type = fx.PointerType.get(
+                        elem_ty=bias_elem,
+                        address_space=fx.AddressSpace.Global,
+                        alignment=4 if has_bias == 2 else 2,
                     )
-                    if const_expr(has_bias != 2):
-                        bias_vals = bias_vals.to(fx.Float32)
-                    acc = acc + bias_vals
-                return acc
+                    bias_map = fx.recast_iter(bias_ptr_type, arg_bias)
 
-            # -- Activate + stage to LDS --
-            if const_expr(stage1_quant_out and stage1_act):
-                # Fused activation + MX quant; payload to LDS, scale to global.
-                i32_ptr_g = fx.PointerType.get(
-                    elem_ty=fx.Int8.ir_type,
-                    address_space=fx.AddressSpace.Global,
-                    alignment=1,
-                )
-                scale_ptr = fx.recast_iter(i32_ptr_g, arg_quant_scale)
-                is_kgrp0 = fx.Int32(kgrp) == 0
-                # i32_n is the pre-activation gate+up width; the quantized
-                # output has half as many columns and one scale dword per K128.
-                q_dst_scale_dwpr = i32_n // 256
-                scale_rsrc = create_buffer_resource_from_addr(
-                    fx.ptrtoint(scale_ptr),
-                    num_records_bytes=(
-                        fx.Int64(i32_m) * fx.Int64(q_dst_scale_dwpr) * 4
-                    ).ir_value(),
-                )
-
-                v2i32_ty = T.vec(2, T.i32)
-                N_MX_BLKS = output_n_rep // WN_PER_MX_BLOCK
-
-                def quant_byte_offset(row, col):
-                    if const_expr(a_preshuffled):
-                        # TDM reads dense LDS tiles. Stage each K32 slab as
-                        # contiguous M16 x 16B, without row padding.
-                        return (
-                            (row // 16) * 16 * STORE_N
-                            + (col // 16) * 256
-                            + (row % 16) * 16
-                            + col % 16
-                        )
-                    return row * STORE_N + col
-
-                for wm in range_constexpr(wmma_m_rep):
-                    # A 16-row block entirely past this expert's valid rows has its
-                    # output OOB-clamped away, so skip its work. Wave-uniform, so
-                    # this costs one scalar branch instead of per-lane masking.
-                    if wmb + wm * 16 < mn_oob:
-                        row_rel = wmb + wm * 16 + lane16
-                        row_i32 = fx.Int32(blk_m + row_rel)
-                        # quant_wmma_rep is tunable, so QUANT_ROWS_PER_TILE is
-                        # not necessarily a power of two (for example, six
-                        # WMMA rows produce a 96-row tile). Derive the common
-                        # equal-warp layout directly; retain exact arithmetic
-                        # for configurations whose GEMM1/GEMM2 row shapes differ.
-                        scale_tile = (
-                            m_tile * m_warp + wave_m
-                            if QUANT_ROWS_PER_TILE == warp_tile_m
-                            else row_i32 // QUANT_ROWS_PER_TILE
-                        )
-                        row_in_tile = (
-                            wm * 16 + lane16
-                            if QUANT_ROWS_PER_TILE == warp_tile_m
-                            else row_i32 - scale_tile * QUANT_ROWS_PER_TILE
-                        )
-                        wmma_row = row_in_tile >> 4
-                        scale_lane = row_in_tile & 15
-                        row_valid = row_rel < mn_oob
-
-                        e8m0_bytes = []
-                        mx_blk_is = []
-                        for mx_blk in range_constexpr(N_MX_BLKS):
-                            # Gather (gate, up) pairs for this MX block.
-                            pairs = []
-                            for sub_wn in range_constexpr(WN_PER_MX_BLOCK):
-                                wn = mx_blk * WN_PER_MX_BLOCK + sub_wn
-                                acc = _biased_acc(wm, wn, wnb + wn * 16 + kgrp * 8)
-                                for p in range_constexpr(4):
-                                    pairs.append((acc[2 * p], acc[2 * p + 1]))
-
-                            if const_expr(is_situv2):
-                                all_vals = batched_situv2(
-                                    pairs,
-                                    consts=situ_c,
-                                    range_constexpr=range_constexpr,
-                                )
-                            else:
-                                all_vals = batched_silu_swiglu(
-                                    pairs,
-                                    swiglu=is_swiglu,
-                                    limit_f32=f32_swiglu_limit,
-                                    neg_limit_f32=neg_limit,
-                                    range_constexpr=range_constexpr,
-                                )
-
-                            scale_f32, e8m0_byte = emit_amax_e8m0_native_scale(
-                                all_vals,
-                                wave_size=WAVE,
-                                dtype=(
-                                    MxDtype.FP4_E2M1
-                                    if is_fp4_quant
-                                    else MxDtype.FP8_E4M3
-                                ),
+                def _biased_acc(wm, wn, col_rel):
+                    acc = Vec(accs[wm * output_n_rep + wn])
+                    if const_expr(has_bias):
+                        bias_vals = Vec(
+                            fx.ptr_load(
+                                bias_map + expert * i32_n + blk_n + col_rel,
+                                result_type=T.vec(8, bias_elem),
                             )
-                            mx_col = blk_n + wnb + mx_blk * WN_PER_MX_BLOCK * 16
-                            mx_blk_i = fx.Int32(mx_col) >> 6
-                            e8m0_bytes.append(e8m0_byte)
-                            mx_blk_is.append(mx_blk_i)
+                        )
+                        if const_expr(has_bias != 2):
+                            bias_vals = bias_vals.to(fx.Float32)
+                        acc = acc + bias_vals
+                    return acc
 
-                            if const_expr(is_fp4_quant):
-                                # Each kgrp owns four activated values per wn.
-                                # Pair two local wn fragments to fill one pk8
-                                # conversion, then store each packed 4-value half
-                                # directly. Only the block amax crosses kgrps.
-                                for half in range_constexpr(WN_PER_MX_BLOCK // 2):
-                                    sub_wn0 = half * 2
-                                    sub_wn1 = sub_wn0 + 1
-                                    wn0 = mx_blk * WN_PER_MX_BLOCK + sub_wn0
-                                    wn1 = wn0 + 1
-                                    src = Vec.from_elements(
-                                        all_vals[sub_wn0 * 4 : sub_wn0 * 4 + 4]
-                                        + all_vals[sub_wn1 * 4 : sub_wn1 * 4 + 4],
-                                        fx.Float32,
-                                    )
-                                    packed_i32 = emit_cvt_scalef32_pk8_fp4_bf16(
-                                        src.to(fx.BFloat16).ir_value(),
-                                        scale_f32,
-                                        i32_ty=T.i32,
-                                    )
-                                    col_fp4_0 = (wnb + wn0 * 16) // 4 + kgrp * 2
-                                    col_fp4_1 = (wnb + wn1 * 16) // 4 + kgrp * 2
-                                    lds_store_b16(
-                                        stC_q_idx,
-                                        quant_byte_offset(row_rel, col_fp4_0),
-                                        packed_i32,
-                                    )
-                                    lds_store_b16(
-                                        stC_q_idx,
-                                        quant_byte_offset(row_rel, col_fp4_1),
-                                        packed_i32 >> fx.Int32(16),
-                                    )
-                            else:
-                                for half in range_constexpr(WN_PER_MX_BLOCK // 2):
-                                    src = Vec.from_elements(
-                                        all_vals[half * 8 : half * 8 + 8],
-                                        fx.Float32,
-                                    )
-                                    packed_v2i32 = emit_cvt_scalef32_pk8_fp8_f32(
-                                        src.ir_value(),
-                                        scale_f32,
-                                        v2i32_ty=v2i32_ty,
-                                        rocdl=rocdl,
-                                    )
-                                    for sub in range_constexpr(2):
-                                        sub_wn = half * 2 + sub
-                                        wn = mx_blk * WN_PER_MX_BLOCK + sub_wn
-                                        packed_i32 = fx.Vector(packed_v2i32)[sub]
-                                        col_fp8 = (wnb + wn * 16 + kgrp * 8) // 2
-                                        lds_store_b32(
-                                            stC_q_idx,
-                                            row_rel * STORE_N + col_fp8,
-                                            Vec.from_elements([packed_i32], fx.Int32),
-                                        )
-
-                        # All lanes execute the store. Non-owner k-groups use the
-                        # buffer instruction's OOB offset and are discarded;
-                        # padding rows write a zero scale to their allocated slot.
-                        for mx_blk in range_constexpr(N_MX_BLKS):
-                            scale_dw = mx_blk_is[mx_blk] >> 2
-                            byte_in_dw = mx_blk_is[mx_blk] & 3
-                            dst_byte = (
-                                (
-                                    (scale_tile * q_dst_scale_dwpr + scale_dw)
-                                    * quant_wmma_rep
-                                    + wmma_row
-                                )
-                                * 16
-                                + scale_lane
-                            ) * 4 + byte_in_dw
-                            scale_value = row_valid.select(
-                                fx.Int8(e8m0_bytes[mx_blk]), fx.Int8(0)
-                            )
-                            buffer_store(
-                                scale_value,
-                                scale_rsrc,
-                                dst_byte,
-                                mask=is_kgrp0,
-                                cache_modifier=16 if device_scope_io else 0,
-                            )
-            else:
-                # bf16/f16 activation (or passthrough) -> stage to LDS.
-                if const_expr(enable_ep_scatter):
-                    _wf_rows = _rm_weight_rows
-
-                if const_expr(ep_quant_bits):
-                    # MX staging. The per-32 block amax is reduced across the kgrp
-                    # lane pair by the shuffle_xor(16) inside
-                    # emit_amax_e8m0_native_scale, so quantization has to happen HERE,
-                    # in registers: once the values reach LDS they are scattered by
-                    # column and can no longer be reduced.
-                    _v2i32_ty = T.vec(2, T.i32)
-                    _mx_dt = (
-                        MxDtype.FP8_E4M3 if ep_quant_bits == 8 else MxDtype.FP4_E2M1
-                    )
-                    _n_mx_blks = output_n_rep // WN_PER_MX_BLOCK_EP
-                    # Whole dwords only: a warp owning a byte count that is not a
-                    # multiple of four starts mid-dword, and a wider store would
-                    # reach into the next warp's scales.
-                    _e8m0_pack_dwords = _n_mx_blks // 4 if _n_mx_blks % 4 == 0 else 0
-                    _is_kgrp0 = fx.Int32(kgrp) == 0
-                    _p8_scale = fx.PointerType.get(
+                # -- Activate + stage to LDS --
+                if const_expr(stage1_quant_out and stage1_act):
+                    # Fused activation + MX quant; payload to LDS, scale to global.
+                    i32_ptr_g = fx.PointerType.get(
                         elem_ty=fx.Int8.ir_type,
-                        address_space=fx.AddressSpace.Shared,
+                        address_space=fx.AddressSpace.Global,
                         alignment=1,
                     )
-                    _scale_lds = fx.recast_iter(_p8_scale, base_ptr)
+                    scale_ptr = fx.recast_iter(i32_ptr_g, arg_quant_scale)
+                    is_kgrp0 = fx.Int32(kgrp) == 0
+                    # i32_n is the pre-activation gate+up width; the quantized
+                    # output has half as many columns and one scale dword per K128.
+                    q_dst_scale_dwpr = i32_n // 256
+                    scale_rsrc = create_buffer_resource_from_addr(
+                        fx.ptrtoint(scale_ptr),
+                        num_records_bytes=(
+                            fx.Int64(i32_m) * fx.Int64(q_dst_scale_dwpr) * 4
+                        ).ir_value(),
+                    )
+
+                    v2i32_ty = T.vec(2, T.i32)
+                    N_MX_BLKS = output_n_rep // WN_PER_MX_BLOCK
+
+                    def quant_byte_offset(row, col):
+                        if const_expr(a_preshuffled):
+                            # TDM reads dense LDS tiles. Stage each K32 slab as
+                            # contiguous M16 x 16B, without row padding.
+                            return (
+                                (row // 16) * 16 * STORE_N
+                                + (col // 16) * 256
+                                + (row % 16) * 16
+                                + col % 16
+                            )
+                        return row * STORE_N + col
+
                     for wm in range_constexpr(wmma_m_rep):
-                        row_rel = wmb + wm * 16 + lane16
-                        _wf = _wf_rows[wm]
-                        _row_byte = row_rel * _lds_row_bytes
-                        _e8m0_blks = []
-                        for mx_blk in range_constexpr(_n_mx_blks):
-                            _vals = []
-                            for sub_wn in range_constexpr(WN_PER_MX_BLOCK_EP):
-                                wn = mx_blk * WN_PER_MX_BLOCK_EP + sub_wn
+                        # A 16-row block entirely past this expert's valid rows has its
+                        # output OOB-clamped away, so skip its work. Wave-uniform, so
+                        # this costs one scalar branch instead of per-lane masking.
+                        if wmb + wm * 16 < mn_oob:
+                            row_rel = wmb + wm * 16 + lane16
+                            row_i32 = fx.Int32(blk_m + row_rel)
+                            # quant_wmma_rep is tunable, so QUANT_ROWS_PER_TILE is
+                            # not necessarily a power of two (for example, six
+                            # WMMA rows produce a 96-row tile). Derive the common
+                            # equal-warp layout directly; retain exact arithmetic
+                            # for configurations whose GEMM1/GEMM2 row shapes differ.
+                            scale_tile = (
+                                m_tile * m_warp + wave_m
+                                if QUANT_ROWS_PER_TILE == warp_tile_m
+                                else row_i32 // QUANT_ROWS_PER_TILE
+                            )
+                            row_in_tile = (
+                                wm * 16 + lane16
+                                if QUANT_ROWS_PER_TILE == warp_tile_m
+                                else row_i32 - scale_tile * QUANT_ROWS_PER_TILE
+                            )
+                            wmma_row = row_in_tile >> 4
+                            scale_lane = row_in_tile & 15
+                            row_valid = row_rel < mn_oob
+
+                            e8m0_bytes = []
+                            mx_blk_is = []
+                            for mx_blk in range_constexpr(N_MX_BLKS):
+                                # Gather (gate, up) pairs for this MX block.
+                                pairs = []
+                                for sub_wn in range_constexpr(WN_PER_MX_BLOCK):
+                                    wn = mx_blk * WN_PER_MX_BLOCK + sub_wn
+                                    acc = _biased_acc(wm, wn, wnb + wn * 16 + kgrp * 8)
+                                    for p in range_constexpr(4):
+                                        pairs.append((acc[2 * p], acc[2 * p + 1]))
+
+                                if const_expr(is_situv2):
+                                    all_vals = batched_situv2(
+                                        pairs,
+                                        consts=situ_c,
+                                        range_constexpr=range_constexpr,
+                                    )
+                                else:
+                                    all_vals = batched_silu_swiglu(
+                                        pairs,
+                                        swiglu=is_swiglu,
+                                        limit_f32=f32_swiglu_limit,
+                                        neg_limit_f32=neg_limit,
+                                        range_constexpr=range_constexpr,
+                                    )
+
+                                scale_f32, e8m0_byte = emit_amax_e8m0_native_scale(
+                                    all_vals,
+                                    wave_size=WAVE,
+                                    dtype=(
+                                        MxDtype.FP4_E2M1
+                                        if is_fp4_quant
+                                        else MxDtype.FP8_E4M3
+                                    ),
+                                )
+                                mx_col = blk_n + wnb + mx_blk * WN_PER_MX_BLOCK * 16
+                                mx_blk_i = fx.Int32(mx_col) >> 6
+                                e8m0_bytes.append(e8m0_byte)
+                                mx_blk_is.append(mx_blk_i)
+
+                                if const_expr(is_fp4_quant):
+                                    # Each kgrp owns four activated values per wn.
+                                    # Pair two local wn fragments to fill one pk8
+                                    # conversion, then store each packed 4-value half
+                                    # directly. Only the block amax crosses kgrps.
+                                    for half in range_constexpr(WN_PER_MX_BLOCK // 2):
+                                        sub_wn0 = half * 2
+                                        sub_wn1 = sub_wn0 + 1
+                                        wn0 = mx_blk * WN_PER_MX_BLOCK + sub_wn0
+                                        wn1 = wn0 + 1
+                                        src = Vec.from_elements(
+                                            all_vals[sub_wn0 * 4 : sub_wn0 * 4 + 4]
+                                            + all_vals[sub_wn1 * 4 : sub_wn1 * 4 + 4],
+                                            fx.Float32,
+                                        )
+                                        packed_i32 = emit_cvt_scalef32_pk8_fp4_bf16(
+                                            src.to(fx.BFloat16).ir_value(),
+                                            scale_f32,
+                                            i32_ty=T.i32,
+                                        )
+                                        col_fp4_0 = (wnb + wn0 * 16) // 4 + kgrp * 2
+                                        col_fp4_1 = (wnb + wn1 * 16) // 4 + kgrp * 2
+                                        lds_store_b16(
+                                            stC_q_idx,
+                                            quant_byte_offset(row_rel, col_fp4_0),
+                                            packed_i32,
+                                        )
+                                        lds_store_b16(
+                                            stC_q_idx,
+                                            quant_byte_offset(row_rel, col_fp4_1),
+                                            packed_i32 >> fx.Int32(16),
+                                        )
+                                else:
+                                    for half in range_constexpr(WN_PER_MX_BLOCK // 2):
+                                        src = Vec.from_elements(
+                                            all_vals[half * 8 : half * 8 + 8],
+                                            fx.Float32,
+                                        )
+                                        packed_v2i32 = emit_cvt_scalef32_pk8_fp8_f32(
+                                            src.ir_value(),
+                                            scale_f32,
+                                            v2i32_ty=v2i32_ty,
+                                            rocdl=rocdl,
+                                        )
+                                        for sub in range_constexpr(2):
+                                            sub_wn = half * 2 + sub
+                                            wn = mx_blk * WN_PER_MX_BLOCK + sub_wn
+                                            packed_i32 = fx.Vector(packed_v2i32)[sub]
+                                            col_fp8 = (wnb + wn * 16 + kgrp * 8) // 2
+                                            lds_store_b32(
+                                                stC_q_idx,
+                                                row_rel * STORE_N + col_fp8,
+                                                Vec.from_elements(
+                                                    [packed_i32], fx.Int32
+                                                ),
+                                            )
+
+                            # All lanes execute the store. Non-owner k-groups use the
+                            # buffer instruction's OOB offset and are discarded;
+                            # padding rows write a zero scale to their allocated slot.
+                            for mx_blk in range_constexpr(N_MX_BLKS):
+                                scale_dw = mx_blk_is[mx_blk] >> 2
+                                byte_in_dw = mx_blk_is[mx_blk] & 3
+                                dst_byte = (
+                                    (
+                                        (scale_tile * q_dst_scale_dwpr + scale_dw)
+                                        * quant_wmma_rep
+                                        + wmma_row
+                                    )
+                                    * 16
+                                    + scale_lane
+                                ) * 4 + byte_in_dw
+                                scale_value = row_valid.select(
+                                    fx.Int8(e8m0_bytes[mx_blk]), fx.Int8(0)
+                                )
+                                buffer_store(
+                                    scale_value,
+                                    scale_rsrc,
+                                    dst_byte,
+                                    mask=is_kgrp0,
+                                    cache_modifier=16 if device_scope_io else 0,
+                                )
+                else:
+                    # bf16/f16 activation (or passthrough) -> stage to LDS.
+                    if const_expr(enable_ep_scatter):
+                        _wf_rows = _rm_weight_rows
+
+                    if const_expr(ep_quant_bits):
+                        # MX staging. The per-32 block amax is reduced across the kgrp
+                        # lane pair by the shuffle_xor(16) inside
+                        # emit_amax_e8m0_native_scale, so quantization has to happen HERE,
+                        # in registers: once the values reach LDS they are scattered by
+                        # column and can no longer be reduced.
+                        _v2i32_ty = T.vec(2, T.i32)
+                        _mx_dt = (
+                            MxDtype.FP8_E4M3 if ep_quant_bits == 8 else MxDtype.FP4_E2M1
+                        )
+                        _n_mx_blks = output_n_rep // WN_PER_MX_BLOCK_EP
+                        # Whole dwords only: a warp owning a byte count that is not a
+                        # multiple of four starts mid-dword, and a wider store would
+                        # reach into the next warp's scales.
+                        _e8m0_pack_dwords = (
+                            _n_mx_blks // 4 if _n_mx_blks % 4 == 0 else 0
+                        )
+                        _is_kgrp0 = fx.Int32(kgrp) == 0
+                        _p8_scale = fx.PointerType.get(
+                            elem_ty=fx.Int8.ir_type,
+                            address_space=fx.AddressSpace.Shared,
+                            alignment=1,
+                        )
+                        _scale_lds = fx.recast_iter(_p8_scale, base_ptr)
+                        for wm in range_constexpr(wmma_m_rep):
+                            row_rel = wmb + wm * 16 + lane16
+                            _wf = _wf_rows[wm]
+                            _row_byte = row_rel * _lds_row_bytes
+                            _e8m0_blks = []
+                            for mx_blk in range_constexpr(_n_mx_blks):
+                                _vals = []
+                                for sub_wn in range_constexpr(WN_PER_MX_BLOCK_EP):
+                                    wn = mx_blk * WN_PER_MX_BLOCK_EP + sub_wn
+                                    col_rel = wnb + wn * 16 + kgrp * 8
+                                    acc = _biased_acc(wm, wn, col_rel)
+                                    # Weight before quantizing: combine sums
+                                    # unweighted. It cannot ride the cvt scale
+                                    # operand instead -- v_cvt_scalef32 takes only
+                                    # the exponent of that f32, so a weight that is
+                                    # not a power of two would be rounded to one.
+                                    # Measured: folding it there costs 0.180 -> 0.292
+                                    # logits_diff over 8 layers at 16k tokens/rank.
+                                    for i in range_constexpr(8):
+                                        _vals.append(acc[i] * _wf)
+                                _scale_f32, _e8m0 = emit_amax_e8m0_native_scale(
+                                    _vals, wave_size=WAVE, dtype=_mx_dt
+                                )
+                                _e8m0_blks.append(_e8m0)
+                                for sub_wn in range_constexpr(WN_PER_MX_BLOCK_EP):
+                                    wn = mx_blk * WN_PER_MX_BLOCK_EP + sub_wn
+                                    col_rel = wnb + wn * 16 + kgrp * 8
+                                    _src8 = Vec.from_elements(
+                                        _vals[sub_wn * 8 : sub_wn * 8 + 8],
+                                        fx.Float32,
+                                    ).ir_value()
+                                    # col_rel is a multiple of 8, so the byte column
+                                    # lands 8-aligned on the fp8 wire and 4-aligned
+                                    # on the fp4 one.
+                                    if const_expr(ep_quant_bits == 8):
+                                        lds_store_b64(
+                                            stC_idx,
+                                            _row_byte + col_rel,
+                                            emit_cvt_scalef32_pk8_fp8_f32(
+                                                _src8,
+                                                _scale_f32,
+                                                v2i32_ty=_v2i32_ty,
+                                                rocdl=rocdl,
+                                            ),
+                                        )
+                                    else:
+                                        lds_store_b32(
+                                            stC_idx,
+                                            _row_byte + col_rel // 2,
+                                            Vec.from_elements(
+                                                [
+                                                    emit_cvt_scalef32_pk8_fp4_f32(
+                                                        _src8,
+                                                        _scale_f32,
+                                                        i32_ty=T.i32,
+                                                        rocdl=rocdl,
+                                                    )
+                                                ],
+                                                fx.Int32,
+                                            ),
+                                        )
+                            # Both kgrp lanes hold the same block scales; one stores.
+                            # This row's e8m0 bytes are contiguous -- block b sits at
+                            # wnb/32 + b -- so they go out as whole dwords instead of
+                            # one masked byte store per block. Each warp owns
+                            # warp_tile_n/32 bytes starting at a multiple of that, so
+                            # a dword store stays inside this warp's own run.
+                            _sc_byte = (
+                                row_rel * _lds_scale_row_bytes
+                                + wnb // EP_SCALE_BLOCK
+                                + _ep_scale_lds_off
+                            )
+                            if _is_kgrp0:
+                                if const_expr(_e8m0_pack_dwords):
+                                    for dw in range_constexpr(_e8m0_pack_dwords):
+                                        _packed = _pack_bytes_i32(
+                                            _e8m0_blks[dw * 4 : dw * 4 + 4]
+                                        )
+                                        lds_store_b32(
+                                            stC_idx,
+                                            _sc_byte + dw * 4,
+                                            Vec.from_elements([_packed], fx.Int32),
+                                        )
+                                else:
+                                    for mx_blk in range_constexpr(_n_mx_blks):
+                                        fx.ptr_store(
+                                            _e8m0_blks[mx_blk],
+                                            _scale_lds + (_sc_byte + mx_blk),
+                                        )
+                    else:
+                        for wm in range_constexpr(wmma_m_rep):
+                            row_rel = wmb + wm * 16 + lane16
+                            for wn in range_constexpr(output_n_rep):
                                 col_rel = wnb + wn * 16 + kgrp * 8
                                 acc = _biased_acc(wm, wn, col_rel)
-                                # Weight before quantizing: combine sums
-                                # unweighted. It cannot ride the cvt scale
-                                # operand instead -- v_cvt_scalef32 takes only
-                                # the exponent of that f32, so a weight that is
-                                # not a power of two would be rounded to one.
-                                # Measured: folding it there costs 0.180 -> 0.292
-                                # logits_diff over 8 layers at 16k tokens/rank.
-                                for i in range_constexpr(8):
-                                    _vals.append(acc[i] * _wf)
-                            _scale_f32, _e8m0 = emit_amax_e8m0_native_scale(
-                                _vals, wave_size=WAVE, dtype=_mx_dt
-                            )
-                            _e8m0_blks.append(_e8m0)
-                            for sub_wn in range_constexpr(WN_PER_MX_BLOCK_EP):
-                                wn = mx_blk * WN_PER_MX_BLOCK_EP + sub_wn
-                                col_rel = wnb + wn * 16 + kgrp * 8
-                                _src8 = Vec.from_elements(
-                                    _vals[sub_wn * 8 : sub_wn * 8 + 8],
-                                    fx.Float32,
-                                ).ir_value()
-                                # col_rel is a multiple of 8, so the byte column
-                                # lands 8-aligned on the fp8 wire and 4-aligned
-                                # on the fp4 one.
-                                if const_expr(ep_quant_bits == 8):
+                                if const_expr(stage1_act):
+                                    if const_expr(is_situv2):
+                                        act_vals = [
+                                            fused_situv2_elem(
+                                                acc[2 * p],
+                                                acc[2 * p + 1],
+                                                consts=situ_c,
+                                            )
+                                            for p in range_constexpr(4)
+                                        ]
+                                    else:
+                                        act_vals = [
+                                            fused_silu_swiglu_elem(
+                                                acc[2 * p],
+                                                acc[2 * p + 1],
+                                                swiglu=is_swiglu,
+                                                limit_f32=f32_swiglu_limit,
+                                                neg_limit_f32=neg_limit,
+                                            )
+                                            for p in range_constexpr(4)
+                                        ]
+                                    hv = Vec.from_elements(act_vals, fx.Float32).to(oc)
                                     lds_store_b64(
                                         stC_idx,
-                                        _row_byte + col_rel,
-                                        emit_cvt_scalef32_pk8_fp8_f32(
-                                            _src8,
-                                            _scale_f32,
-                                            v2i32_ty=_v2i32_ty,
-                                            rocdl=rocdl,
-                                        ),
+                                        (row_rel * STORE_N + col_rel // 2) * 2,
+                                        hv.bitcast(fx.Int32).ir_value(),
                                     )
                                 else:
-                                    lds_store_b32(
-                                        stC_idx,
-                                        _row_byte + col_rel // 2,
-                                        Vec.from_elements(
-                                            [
-                                                emit_cvt_scalef32_pk8_fp4_f32(
-                                                    _src8,
-                                                    _scale_f32,
-                                                    i32_ty=T.i32,
-                                                    rocdl=rocdl,
-                                                )
-                                            ],
-                                            fx.Int32,
-                                        ),
+                                    if const_expr(enable_ep_scatter):
+                                        # Weight the row BEFORE truncating to bf16; the
+                                        # combine kernel does an unweighted sum.
+                                        _wf = _wf_rows[wm]
+                                        hv = Vec.from_elements(
+                                            [acc[i] * _wf for i in range_constexpr(8)],
+                                            fx.Float32,
+                                        ).to(oc)
+                                    else:
+                                        hv = Vec.from_elements(
+                                            [acc[i] for i in range_constexpr(8)],
+                                            fx.Float32,
+                                        ).to(oc)
+                                    hv_i32 = hv.bitcast(fx.Int32).ir_value()
+                                    lds_store_b128(
+                                        stC_ep_idx,
+                                        (row_rel * STORE_PITCH + col_rel) * 2,
+                                        hv_i32,
                                     )
-                        # Both kgrp lanes hold the same block scales; one stores.
-                        # This row's e8m0 bytes are contiguous -- block b sits at
-                        # wnb/32 + b -- so they go out as whole dwords instead of
-                        # one masked byte store per block. Each warp owns
-                        # warp_tile_n/32 bytes starting at a multiple of that, so
-                        # a dword store stays inside this warp's own run.
-                        _sc_byte = (
-                            row_rel * _lds_scale_row_bytes
-                            + wnb // EP_SCALE_BLOCK
-                            + _ep_scale_lds_off
+
+                # -- Shared LDS -> global --
+                # dscnt-only barrier: the store reads LDS, not the e8m0 scales still
+                # in flight, so their storecnt wait moves past the store below.
+                if const_expr(stage1_quant_out and stage1_act):
+                    rocdl.s_wait_dscnt(0)
+                    rocdl.s_barrier_signal(-1)
+                    rocdl.s_barrier_wait(-1)
+                else:
+                    workgroup_barrier()
+                if const_expr(enable_ep_scatter):
+                    # EP gemm2-fused scatter via TDM gather-store. cco's flat symmetric
+                    # VA is peer_va = winBase + pe*perRankSize + off, and comb_inp slots
+                    # are padded to a pow2 so perRankSize divides by the slot stride
+                    # exactly -- which lets (pe, slot) fold into ONE row index
+                    # pe*K + slot over the single base lsa_ptr(0, off). perRankSize is
+                    # measured in-kernel from the lsa_ptr stride. Each wave issues the
+                    # gather-stores for its row groups, 8 rows per instruction.
+                    # Quantized rows are addressed in bytes, so a 4-bit element just
+                    # halves the row length; the scale plane rides a second store.
+                    elem_bytes = 1 if ep_quant_bits else 2
+                    _row_elems = C_ROW_BYTES if ep_quant_bits else STORE_N
+                    _lds_row_elems = _lds_row_bytes if ep_quant_bits else STORE_PITCH
+                    _stride_elems = ep_slot_stride_bytes // elem_bytes
+                    _GRP = SCATTER_GROUP_ROWS
+                    _ngrp = scatter_groups
+                    _pr = _ep_lsa1 - _ep_lsa0
+                    _K = fx.Int32(_pr // fx.Int64(ep_slot_stride_bytes))
+                    # OOB row-index bound: valid idx = pe*K+slot < world*K (world<=256,
+                    # slot<K); dropped/padding rows use this index so the HW drops them.
+                    _oob = _K * fx.Int32(ep_world_size)
+                    _comb_ptr_ty = fx.PointerType.get(
+                        T.i8 if ep_quant_bits else T.i16,
+                        address_space=fx.AddressSpace.Global,
+                        alignment=16,
+                    )
+                    _comb_iter = fx.inttoptr(
+                        _comb_ptr_ty,
+                        _ep_lsa0 + fx.Int64(ep_combine_input_offset),
+                    )
+                    _comb_view = tensor_view(
+                        _comb_iter, (_oob, _row_elems), (_stride_elems, 1)
+                    )
+                    _lds_c = tensor_view(
+                        fx.recast_iter(fx.Int8 if ep_quant_bits else oc, c_ep_base_ptr),
+                        (tile_m, _lds_row_elems),
+                        (_lds_row_elems, 1),
+                    )
+                    if const_expr(ep_quant_bits):
+                        # Byte column of this tile in the payload plane: one byte per
+                        # element on the fp8 wire, half that on fp4.
+                        _elem_div = 8 // ep_quant_bits
+                        _gboff = blk_n64 // _elem_div
+                        # The scale plane starts one payload plane into the slot; blk_n
+                        # is a multiple of tile_n, itself a multiple of the scale block,
+                        # so the tile's scale run starts whole.
+                        _gboff_s = n64 // _elem_div + blk_n64 // EP_SCALE_BLOCK
+                    else:
+                        _gboff = blk_n * elem_bytes
+                    _passes = scatter_passes
+                    # Compute all of this wave's destination indices lane-wise.
+                    # The old LDS path scalarized each row first and consequently
+                    # expanded signed / and % once per descriptor row.
+                    _scatter_idx_lanes = []
+                    for scatter_vector in range_constexpr(scatter_dst_vectors):
+                        _rm_dst_lane = _rm_dst_lanes[scatter_vector]
+                        _dst_pe_lane = _rm_dst_lane // fx.Int32(ep_destination_stride)
+                        _dst_slot_lane = _rm_dst_lane % fx.Int32(ep_destination_stride)
+                        _scatter_idx_lane = _dst_pe_lane * _K + _dst_slot_lane
+                        _scatter_keep_lane = _scatter_lane_valids[scatter_vector] & (
+                            _rm_dst_lane >= fx.Int32(0)
                         )
-                        if _is_kgrp0:
-                            if const_expr(_e8m0_pack_dwords):
-                                for dw in range_constexpr(_e8m0_pack_dwords):
-                                    _packed = _pack_bytes_i32(
-                                        _e8m0_blks[dw * 4 : dw * 4 + 4]
-                                    )
-                                    lds_store_b32(
-                                        stC_idx,
-                                        _sc_byte + dw * 4,
-                                        Vec.from_elements([_packed], fx.Int32),
-                                    )
-                            else:
-                                for mx_blk in range_constexpr(_n_mx_blks):
-                                    fx.ptr_store(
-                                        _e8m0_blks[mx_blk],
-                                        _scale_lds + (_sc_byte + mx_blk),
-                                    )
-                else:
-                    for wm in range_constexpr(wmma_m_rep):
-                        row_rel = wmb + wm * 16 + lane16
-                        for wn in range_constexpr(output_n_rep):
-                            col_rel = wnb + wn * 16 + kgrp * 8
-                            acc = _biased_acc(wm, wn, col_rel)
-                            if const_expr(stage1_act):
-                                if const_expr(is_situv2):
-                                    act_vals = [
-                                        fused_situv2_elem(
-                                            acc[2 * p],
-                                            acc[2 * p + 1],
-                                            consts=situ_c,
-                                        )
-                                        for p in range_constexpr(4)
-                                    ]
-                                else:
-                                    act_vals = [
-                                        fused_silu_swiglu_elem(
-                                            acc[2 * p],
-                                            acc[2 * p + 1],
-                                            swiglu=is_swiglu,
-                                            limit_f32=f32_swiglu_limit,
-                                            neg_limit_f32=neg_limit,
-                                        )
-                                        for p in range_constexpr(4)
-                                    ]
-                                hv = Vec.from_elements(act_vals, fx.Float32).to(oc)
-                                lds_store_b64(
-                                    stC_idx,
-                                    (row_rel * STORE_N + col_rel // 2) * 2,
-                                    hv.bitcast(fx.Int32).ir_value(),
-                                )
-                            else:
-                                if const_expr(enable_ep_scatter):
-                                    # Weight the row BEFORE truncating to bf16; the
-                                    # combine kernel does an unweighted sum.
-                                    _wf = _wf_rows[wm]
-                                    hv = Vec.from_elements(
-                                        [acc[i] * _wf for i in range_constexpr(8)],
-                                        fx.Float32,
-                                    ).to(oc)
-                                else:
-                                    hv = Vec.from_elements(
-                                        [acc[i] for i in range_constexpr(8)], fx.Float32
-                                    ).to(oc)
-                                hv_i32 = hv.bitcast(fx.Int32).ir_value()
-                                lds_store_b128(
-                                    stC_ep_idx,
-                                    (row_rel * STORE_PITCH + col_rel) * 2,
-                                    hv_i32,
-                                )
+                        _scatter_idx_lanes.append(
+                            _scatter_keep_lane.select(_scatter_idx_lane, _oob)
+                        )
 
-            # -- Shared LDS -> global --
-            # dscnt-only barrier: the store reads LDS, not the e8m0 scales still
-            # in flight, so their storecnt wait moves past the store below.
-            if const_expr(stage1_quant_out and stage1_act):
-                rocdl.s_wait_dscnt(0)
-                rocdl.s_barrier_signal(-1)
-                rocdl.s_barrier_wait(-1)
-            else:
-                workgroup_barrier()
-            if const_expr(enable_ep_scatter):
-                # EP gemm2-fused scatter via TDM gather-store. cco's flat symmetric
-                # VA is peer_va = winBase + pe*perRankSize + off, and comb_inp slots
-                # are padded to a pow2 so perRankSize divides by the slot stride
-                # exactly -- which lets (pe, slot) fold into ONE row index
-                # pe*K + slot over the single base lsa_ptr(0, off). perRankSize is
-                # measured in-kernel from the lsa_ptr stride. Each wave issues the
-                # gather-stores for its row groups, 8 rows per instruction.
-                # Quantized rows are addressed in bytes, so a 4-bit element just
-                # halves the row length; the scale plane rides a second store.
-                elem_bytes = 1 if ep_quant_bits else 2
-                _row_elems = C_ROW_BYTES if ep_quant_bits else STORE_N
-                _lds_row_elems = _lds_row_bytes if ep_quant_bits else STORE_PITCH
-                _stride_elems = ep_slot_stride_bytes // elem_bytes
-                _GRP = SCATTER_GROUP_ROWS
-                _ngrp = scatter_groups
-                _pr = _ep_lsa1 - _ep_lsa0
-                _K = fx.Int32(_pr // fx.Int64(ep_slot_stride_bytes))
-                # OOB row-index bound: valid idx = pe*K+slot < world*K (world<=256,
-                # slot<K); dropped/padding rows use this index so the HW drops them.
-                _oob = _K * fx.Int32(ep_world_size)
-                _comb_ptr_ty = fx.PointerType.get(
-                    T.i8 if ep_quant_bits else T.i16,
-                    address_space=fx.AddressSpace.Global,
-                    alignment=16,
-                )
-                _comb_iter = fx.inttoptr(
-                    _comb_ptr_ty,
-                    _ep_lsa0 + fx.Int64(ep_combine_input_offset),
-                )
-                _comb_view = tensor_view(
-                    _comb_iter, (_oob, _row_elems), (_stride_elems, 1)
-                )
-                _lds_c = tensor_view(
-                    fx.recast_iter(fx.Int8 if ep_quant_bits else oc, c_ep_base_ptr),
-                    (tile_m, _lds_row_elems),
-                    (_lds_row_elems, 1),
-                )
-                if const_expr(ep_quant_bits):
-                    # Byte column of this tile in the payload plane: one byte per
-                    # element on the fp8 wire, half that on fp4.
-                    _elem_div = 8 // ep_quant_bits
-                    _gboff = blk_n64 // _elem_div
-                    # The scale plane starts one payload plane into the slot; blk_n
-                    # is a multiple of tile_n, itself a multiple of the scale block,
-                    # so the tile's scale run starts whole.
-                    _gboff_s = n64 // _elem_div + blk_n64 // EP_SCALE_BLOCK
-                else:
-                    _gboff = blk_n * elem_bytes
-                _passes = scatter_passes
-                # Compute all of this wave's destination indices lane-wise.
-                # The old LDS path scalarized each row first and consequently
-                # expanded signed / and % once per descriptor row.
-                _scatter_idx_lanes = []
-                for scatter_vector in range_constexpr(scatter_dst_vectors):
-                    _rm_dst_lane = _rm_dst_lanes[scatter_vector]
-                    _dst_pe_lane = _rm_dst_lane // fx.Int32(ep_destination_stride)
-                    _dst_slot_lane = _rm_dst_lane % fx.Int32(ep_destination_stride)
-                    _scatter_idx_lane = _dst_pe_lane * _K + _dst_slot_lane
-                    _scatter_keep_lane = _scatter_lane_valids[scatter_vector] & (
-                        _rm_dst_lane >= fx.Int32(0)
-                    )
-                    _scatter_idx_lanes.append(
-                        _scatter_keep_lane.select(_scatter_idx_lane, _oob)
-                    )
-
-                def issue_scatter_group(group, scatter_vector, vector_pass):
-                    base_row = group * fx.Int32(_GRP)
-                    row_indices = []
-                    for i in range_constexpr(_GRP):
-                        src_lane = fx.Int32(vector_pass * _GRP + i)
-                        row_indices.append(
-                            fx.Int32(
-                                rocdl.readlane(
-                                    T.i32,
-                                    _raw(_scatter_idx_lanes[scatter_vector]),
-                                    _raw(src_lane),
+                    def issue_scatter_group(group, scatter_vector, vector_pass):
+                        base_row = group * fx.Int32(_GRP)
+                        row_indices = []
+                        for i in range_constexpr(_GRP):
+                            src_lane = fx.Int32(vector_pass * _GRP + i)
+                            row_indices.append(
+                                fx.Int32(
+                                    rocdl.readlane(
+                                        T.i32,
+                                        _raw(_scatter_idx_lanes[scatter_vector]),
+                                        _raw(src_lane),
+                                    )
                                 )
                             )
-                        )
-                    # Geometry is explicit because traced layout leaves are not
-                    # Python integers suitable for the descriptor bitfields.
-                    desc = make_tensor_gather_descriptor(
-                        _comb_view,
-                        _lds_c,
-                        row_indices,
-                        row_width=_lds_row_elems,
-                        tensor_dim0=_row_elems,
-                        tensor_dim1=_oob.ir_value(),
-                        stride=_stride_elems,
-                        elem_bytes=elem_bytes,
-                        index_size=32,
-                        lds_byte_offset=fx.index_cast(
-                            T.index,
-                            base_row * fx.Int32(_lds_row_elems * elem_bytes),
-                        ),
-                        global_byte_offset=_gboff,
-                    )
-                    tensor_store_gather(desc)
-                    if const_expr(ep_quant_bits):
-                        # Same rows and slot stride as the payload store; only the
-                        # plane base and the row width differ.
-                        desc_s = make_tensor_gather_descriptor(
+                        # Geometry is explicit because traced layout leaves are not
+                        # Python integers suitable for the descriptor bitfields.
+                        desc = make_tensor_gather_descriptor(
                             _comb_view,
                             _lds_c,
                             row_indices,
-                            row_width=_lds_scale_row_bytes,
-                            tensor_dim0=EP_SCALE_ROW_BYTES,
+                            row_width=_lds_row_elems,
+                            tensor_dim0=_row_elems,
                             tensor_dim1=_oob.ir_value(),
                             stride=_stride_elems,
-                            elem_bytes=1,
+                            elem_bytes=elem_bytes,
                             index_size=32,
                             lds_byte_offset=fx.index_cast(
                                 T.index,
-                                fx.Int32(_ep_scale_lds_off)
-                                + base_row * fx.Int32(_lds_scale_row_bytes),
+                                base_row * fx.Int32(_lds_row_elems * elem_bytes),
                             ),
-                            global_byte_offset=_gboff_s,
+                            global_byte_offset=_gboff,
                         )
-                        tensor_store_gather(desc_s)
+                        tensor_store_gather(desc)
+                        if const_expr(ep_quant_bits):
+                            # Same rows and slot stride as the payload store; only the
+                            # plane base and the row width differ.
+                            desc_s = make_tensor_gather_descriptor(
+                                _comb_view,
+                                _lds_c,
+                                row_indices,
+                                row_width=_lds_scale_row_bytes,
+                                tensor_dim0=EP_SCALE_ROW_BYTES,
+                                tensor_dim1=_oob.ir_value(),
+                                stride=_stride_elems,
+                                elem_bytes=1,
+                                index_size=32,
+                                lds_byte_offset=fx.index_cast(
+                                    T.index,
+                                    fx.Int32(_ep_scale_lds_off)
+                                    + base_row * fx.Int32(_lds_scale_row_bytes),
+                                ),
+                                global_byte_offset=_gboff_s,
+                            )
+                            tensor_store_gather(desc_s)
 
-                # Let every wave issue its own groups directly. This avoids
-                # cloning every descriptor behind a wave-selection branch.
-                for scatter_pass in range_constexpr(_passes):
-                    group = wave + fx.Int32(scatter_pass * num_waves)
-                    scatter_vector = scatter_pass // SCATTER_PASSES_PER_VECTOR
-                    vector_pass = scatter_pass % SCATTER_PASSES_PER_VECTOR
-                    if const_expr(_ngrp % num_waves):
-                        if group < fx.Int32(_ngrp):
+                    # Let every wave issue its own groups directly. This avoids
+                    # cloning every descriptor behind a wave-selection branch.
+                    for scatter_pass in range_constexpr(_passes):
+                        group = wave + fx.Int32(scatter_pass * num_waves)
+                        scatter_vector = scatter_pass // SCATTER_PASSES_PER_VECTOR
+                        vector_pass = scatter_pass % SCATTER_PASSES_PER_VECTOR
+                        if const_expr(_ngrp % num_waves):
+                            if group < fx.Int32(_ngrp):
+                                issue_scatter_group(group, scatter_vector, vector_pass)
+                        else:
                             issue_scatter_group(group, scatter_vector, vector_pass)
+                    tdm_ops.tensor_wait(0)
+                else:
+                    if const_expr(stage1_act):
+                        out_divisor = 4 if is_fp4_quant else 2
+                        out_stride = i32_n // out_divisor
+                        out_col_off = blk_n64 // out_divisor
                     else:
-                        issue_scatter_group(group, scatter_vector, vector_pass)
-                tdm_ops.tensor_wait(0)
-            else:
-                if const_expr(stage1_act):
-                    out_divisor = 4 if is_fp4_quant else 2
-                    out_stride = i32_n // out_divisor
-                    out_col_off = blk_n64 // out_divisor
-                else:
-                    out_stride = c_stride
-                    out_col_off = c_inner_off
-                if const_expr(stage1_quant_out and stage1_act):
-                    oc_store = fx.Int8
-                    c_iter = fx.recast_iter(fx.Int8, arg_c)
-                else:
-                    oc_store = oc
-                    c_iter = fx.recast_iter(oc, arg_c)
-                if const_expr(a_preshuffled and stage1_quant_out and stage1_act):
-                    # M is allocated in complete M16 blocks. The final block's
-                    # padding rows are unused, so transfer whole K32/M16 slabs.
-                    c_off_rt = blk_m64 * fx.Int64(out_stride) + out_col_off * 16
-                    gtC = tensor_view(
-                        c_iter + c_off_rt,
-                        (tile_m // 16, STORE_N * 16),
-                        (out_stride * 16, 1),
-                    )
-                    atomC = make_tdm_store(gtC, (mn_oob + 15) // 16, out_stride * 16)
-                    src = tensor_view(
-                        fx.recast_iter(oc_store, c_q_base_ptr),
-                        (tile_m // 16, STORE_N * 16),
-                        (STORE_N * 16, 1),
-                    )
-                    fx.copy(atomC, src, gtC)
-                else:
-                    c_off_rt = c_outer_off * fx.Int64(out_stride) + out_col_off
-                    if const_expr(STORE_PAD == 0):
+                        out_stride = c_stride
+                        out_col_off = c_inner_off
+                    if const_expr(stage1_quant_out and stage1_act):
+                        oc_store = fx.Int8
+                        c_iter = fx.recast_iter(fx.Int8, arg_c)
+                    else:
+                        oc_store = oc
+                        c_iter = fx.recast_iter(oc, arg_c)
+                    if const_expr(a_preshuffled and stage1_quant_out and stage1_act):
+                        # M is allocated in complete M16 blocks. The final block's
+                        # padding rows are unused, so transfer whole K32/M16 slabs.
+                        c_off_rt = blk_m64 * fx.Int64(out_stride) + out_col_off * 16
                         gtC = tensor_view(
-                            c_iter + c_off_rt, (tile_m, STORE_N), (STORE_N, 1)
+                            c_iter + c_off_rt,
+                            (tile_m // 16, STORE_N * 16),
+                            (out_stride * 16, 1),
                         )
-                        atomC = make_tdm_store(gtC, mn_oob, out_stride)
+                        atomC = make_tdm_store(
+                            gtC, (mn_oob + 15) // 16, out_stride * 16
+                        )
                         src = tensor_view(
                             fx.recast_iter(oc_store, c_q_base_ptr),
-                            (tile_m, STORE_N),
-                            (STORE_N, 1),
+                            (tile_m // 16, STORE_N * 16),
+                            (STORE_N * 16, 1),
                         )
+                        fx.copy(atomC, src, gtC)
                     else:
-                        # The LDS tile is (tile_m, STORE_PITCH) dense; the per-dim OOB
-                        # extent clamps the inner axis to STORE_N so the pad never lands.
-                        gtC = tensor_view(
-                            c_iter + c_off_rt, (tile_m, STORE_PITCH), (out_stride, 1)
-                        )
-                        atomC = fx.rocdl.make_tdm_atom(
-                            gtC,
-                            [mn_oob, STORE_N],
-                            strides=[out_stride, None],
-                            num_warps=num_waves,
-                            cache_modifier=19 if device_scope_io else 0,
-                        )
-                        src = tensor_view(
-                            fx.recast_iter(oc_store, base_ptr),
-                            (tile_m, STORE_PITCH),
-                            (STORE_PITCH, 1),
-                        )
-                    fx.copy(atomC, src, gtC)
-                if const_expr(tdm_snop):
-                    rocdl.s_nop(0)
-                if const_expr(not defer_c_wait):
-                    if const_expr(stage1_quant_out and stage1_act):
-                        rocdl.s_wait_storecnt(0)
-                    tdm_ops.tensor_wait(0)
-            if const_expr(item_hooks is not None):
-                # Same region as drain_start / epi_start (inside has_work).
-                item_hooks[0]["epi_end"]()
+                        c_off_rt = c_outer_off * fx.Int64(out_stride) + out_col_off
+                        if const_expr(STORE_PAD == 0):
+                            gtC = tensor_view(
+                                c_iter + c_off_rt, (tile_m, STORE_N), (STORE_N, 1)
+                            )
+                            atomC = make_tdm_store(gtC, mn_oob, out_stride)
+                            src = tensor_view(
+                                fx.recast_iter(oc_store, c_q_base_ptr),
+                                (tile_m, STORE_N),
+                                (STORE_N, 1),
+                            )
+                        else:
+                            # The LDS tile is (tile_m, STORE_PITCH) dense; the per-dim OOB
+                            # extent clamps the inner axis to STORE_N so the pad never lands.
+                            gtC = tensor_view(
+                                c_iter + c_off_rt,
+                                (tile_m, STORE_PITCH),
+                                (out_stride, 1),
+                            )
+                            atomC = fx.rocdl.make_tdm_atom(
+                                gtC,
+                                [mn_oob, STORE_N],
+                                strides=[out_stride, None],
+                                num_warps=num_waves,
+                                cache_modifier=19 if device_scope_io else 0,
+                            )
+                            src = tensor_view(
+                                fx.recast_iter(oc_store, base_ptr),
+                                (tile_m, STORE_PITCH),
+                                (STORE_PITCH, 1),
+                            )
+                        fx.copy(atomC, src, gtC)
+                    if const_expr(tdm_snop):
+                        rocdl.s_nop(0)
+                    if const_expr(not defer_c_wait):
+                        if const_expr(stage1_quant_out and stage1_act):
+                            rocdl.s_wait_storecnt(0)
+                        tdm_ops.tensor_wait(0)
+                if const_expr(item_hooks is not None):
+                    # Same region as drain_start / epi_start (inside has_work).
+                    item_hooks[0]["epi_end"]()
 
-        if const_expr(persistent_workers > 0):
+            if const_expr(shared_stage is not None):
+                if shared_stage[0][0]:
+                    emit_epilogue(stage1_act, stage1_quant_out, has_bias)
+                else:
+                    emit_epilogue(0, 0, shared_stage[0][2])
+            else:
+                emit_epilogue(stage1_act, stage1_quant_out, has_bias)
+
+        if const_expr(
+            persistent_workers > 0 and not (defer_c_wait and before_issue is not None)
+        ):
             if const_expr(raw_drain or defer_c_wait):
                 # LDS hand-off only (S1F: the next item's slot). The output
                 # store no longer reads what the next prologue writes: either

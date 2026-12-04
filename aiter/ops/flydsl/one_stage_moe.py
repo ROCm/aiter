@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Host entry point for completion-counter gfx1250 MoE GEMM1 + GEMM2."""
+"""Host entry point for completion-bytemap gfx1250 MoE GEMM1 + GEMM2."""
 
+import flydsl.compiler as flyc
+import flydsl.expr as fx
 import torch
 
 from .kernels.one_stage_moe_gfx1250.config import OneStageMoeConfig
@@ -54,8 +56,8 @@ def flydsl_one_stage_moe(
     Returns:
         The supplied output tensor. Routing and top-k gather/reduce are external.
 
-    A private counter workspace is reset on the launch stream on every call.
-    Graph capture includes this reset, so replay cannot reuse stale counters.
+    A private bytemap is reset on the launch stream on every call.
+    Graph capture includes this reset, so replay cannot reuse stale ready flags.
     The reset precedes the single fused GEMM launch and has a separate cost.
     """
     from .kernels.one_stage_moe_gfx1250.kernel import make_one_stage_moe
@@ -113,6 +115,8 @@ def flydsl_one_stage_moe(
             raise ValueError(f"{name} must be on the same GPU as out")
         if not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous")
+        if tensor.data_ptr() % 4:
+            raise ValueError(f"{name} must have a four-byte-aligned base")
     if config.activation == 3 and (situ_beta <= 0 or situ_linear_beta <= 0):
         raise ValueError("SiTUv2 beta parameters must be positive")
     properties = torch.cuda.get_device_properties(out.device)
@@ -129,10 +133,9 @@ def flydsl_one_stage_moe(
         # Allocate on the execution stream so the caching allocator tracks the
         # asynchronous launch. Never cache this state across concurrent calls.
         workspace = torch.zeros(workspace_words, dtype=torch.int32, device=out.device)
-        _run_compiled(
-            make_one_stage_moe(config),
+        args = (
             *(
-                ptr_arg(tensor)
+                ptr_arg(tensor, fx.Int32)
                 for tensor in (
                     out,
                     a1,
@@ -156,4 +159,21 @@ def flydsl_one_stage_moe(
             float(situ_linear_beta),
             stream,
         )
+        launcher = make_one_stage_moe(config)
+        if getattr(launcher, "_cf", None) is None:
+            # _run_compiled normally launches while compiling. Residency must
+            # be checked before the first launch, not after a possible deadlock.
+            launcher._cf = flyc.compile(launcher, *args, compile_only=True)
+        limits = getattr(launcher, "_resident_limits", {})
+        if out.device not in limits:
+            limits[out.device] = (
+                launcher._cf.max_blocks_per_cu() * properties.multi_processor_count
+            )
+            launcher._resident_limits = limits
+        if workers > limits[out.device]:
+            raise ValueError(
+                f"static one-stage workers={workers} exceeds compiled residency "
+                f"limit={limits[out.device]}; use a smaller worker pool"
+            )
+        _run_compiled(launcher, *args)
     return out
