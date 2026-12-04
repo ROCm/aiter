@@ -9,8 +9,12 @@ Kimi-Linear / Kimi-K3. The chunked op mirrors ``fla.ops.kda.chunk_kda``, backwar
 included.
 """
 
-from aiter.ops.triton.kimi_delta_attn.chunk_delta_attn import chunk_kimi_delta_attn
+from aiter.ops.triton.kimi_delta_attn.chunk_delta_attn import (
+    chunk_kimi_delta_attn,
+    warmup_chunk_kimi_delta_attn,
+)
 
 __all__ = [
     "chunk_kimi_delta_attn",
+    "warmup_chunk_kimi_delta_attn",
 ]

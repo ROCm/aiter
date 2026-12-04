@@ -193,6 +193,20 @@ def test_backward_rejects_inference_only_args():
     x["q"].requires_grad_(True)
     with pytest.raises(ValueError, match="inference-only"):
         chunk_kimi_delta_attn(**x, out=torch.empty_like(x["v"]), **_FLASH)
+    V = x["v"].shape[-1]
+    with pytest.raises(ValueError, match="inference-only.*out_gate, norm_weight"):
+        chunk_kimi_delta_attn(
+            **x,
+            out_gate=torch.ones_like(x["v"]),
+            norm_weight=torch.ones(V, device=x["v"].device),
+            **_FLASH,
+        )
+    with pytest.raises(ValueError, match="inference-only.*checkpoint_offsets"):
+        chunk_kimi_delta_attn(
+            **x,
+            checkpoint_offsets=torch.zeros(1, dtype=torch.int32, device="cuda"),
+            **_FLASH,
+        )
 
 
 def test_backward_matches_fla():
