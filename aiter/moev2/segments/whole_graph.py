@@ -43,7 +43,7 @@ class WholeGraph(Segment):
     def check_row(self, p, row, kernel_name1=""):
         if kernel_name1.startswith("impl__flydsl_"):
             # As in fused_moe.get_2stage_cfgs: the gfx942 backend also runs
-            # doweight_stage1, and GELU on a row tuned for it.
+            # num_local_tokens and doweight_stage1, and GELU on a row tuned for it.
             gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
             gfx942_gelu_row = (
                 gfx942_impl
@@ -63,7 +63,7 @@ class WholeGraph(Segment):
                 unsupported = "stage2_scatter"
             elif "act_scales" in p.features:
                 unsupported = "prequantized activations"
-            elif "num_local_tokens" in p.features:
+            elif "num_local_tokens" in p.features and not gfx942_impl:
                 unsupported = "num_local_tokens"
             elif p.layout.hidden_pad or p.layout.intermediate_pad:
                 unsupported = "hidden/intermediate padding"

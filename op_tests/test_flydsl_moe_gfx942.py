@@ -302,9 +302,9 @@ def test_config_strings():
 
 
 def test_num_local_tokens_dispatch():
-    """With num_local_tokens only a clamped SiLU keeps its FlyDSL row. A clamped
-    SiLU whose inter_dim CK cannot clamp (not a multiple of 128) and no FlyDSL
-    row in use takes the FlyDSL default for its token count."""
+    """A FlyDSL row keeps a call with num_local_tokens. A clamped SiLU whose
+    inter_dim CK cannot clamp (not a multiple of 128) and no FlyDSL row in use
+    takes the FlyDSL default for its token count."""
     configs = Path(aiter.__file__).parent / "configs/model_configs"
     qwen_csv = configs / "qwen3_5_35b_fp8_ptpc_tuned_fmoe.csv"
     qwen, v41 = (2048, 512, 257, 9), (5120, 576, 385, 7)
@@ -337,7 +337,7 @@ def test_num_local_tokens_dispatch():
     # The row differs from the default, so keeping it and falling back differ.
     row = flydsl("64_256_128_True:default:0")
     assert kernel(qwen, 1024, None, False) == row
-    assert kernel(qwen, 1024, None, True) is None
+    assert kernel(qwen, 1024, None, True) == row
     assert kernel(qwen, 1024, 10.0, True) == row
     for token, config in (
         (1, "16_16_16_False:default:0"),
@@ -360,9 +360,10 @@ def test_num_local_tokens_dispatch():
 
 
 def test_gelu_doweight_dispatch():
-    """A FlyDSL row keeps a doweight_stage1 call, and a GELU call only when it
-    is tuned for GELU: a SiLU row found through the act_type-agnostic table
-    keeps the default heuristics. aiter.moev2 makes the same choices."""
+    """A FlyDSL row keeps a doweight_stage1 call, with or without
+    num_local_tokens, and a GELU call only when it is tuned for GELU: a SiLU
+    row found through the act_type-agnostic table keeps the default heuristics.
+    aiter.moev2 makes the same choices."""
     configs = Path(aiter.__file__).parent / "configs/model_configs"
     rows = pd.read_csv(configs / "hunyuan3_fp8_per_tensor_tuned_fmoe.csv")
     rows = rows[rows["token"].isin((1, 2, 4))].copy()
@@ -371,13 +372,14 @@ def test_gelu_doweight_dispatch():
     rows.loc[rows["token"] == 4, "doweight_stage1"] = 1
     shape = (4096, 192, 192, 8)
 
-    def kernel(token, activation, doweight_stage1):
+    def kernel(token, activation, doweight_stage1, has_num_local_tokens=False):
         args = (
             token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
             QuantType.per_Tensor, True, activation, doweight_stage1, 0, 0,
         )  # fmt: skip
-        legacy = get_2stage_cfgs(*args).full_impl
-        problem = MoeProblem.from_legacy_key(*args, arch="gfx942", cu_num=80)
+        kwargs = {"has_num_local_tokens": has_num_local_tokens}
+        legacy = get_2stage_cfgs(*args, **kwargs).full_impl
+        problem = MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx942", cu_num=80)
         row = tuned.lookup(problem)
         name = str(row["kernelName1"])
         kept = WholeGraph().check_row(problem, row, name) is None
@@ -407,6 +409,8 @@ def test_gelu_doweight_dispatch():
                 assert kernel(1, ActivationType.Gelu, False) is None
                 assert kernel(2, ActivationType.Gelu, False) == direct
                 assert kernel(4, ActivationType.Silu, True) == direct
+                assert kernel(4, ActivationType.Silu, True, True) == direct
+                assert kernel(1, ActivationType.Gelu, False, True) is None
             finally:
                 get_2stage_cfgs.cache_clear()
                 AITER_CONFIGS.get_config_file.cache_clear()

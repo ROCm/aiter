@@ -3541,17 +3541,16 @@ def get_2stage_cfgs(
         logger.warning(f"[fused_moe] {error}; using default heuristics.")
         cfg = None
         full_impl = None
-    # Only the clamped SiLU takes num_local_tokens on a FlyDSL row; the other
-    # rows keep the default heuristics for it.
+    # A SiLU the caller clamps at run time, for the gfx942 FlyDSL default below.
     clamped_silu = (
         gfx == "gfx942"
         and _swiglu_limit_is_active(swiglu_limit)
         and activation == ActivationType.Silu
     )
     if full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
-        # The gfx942 backend also runs doweight_stage1, and GELU on a row tuned
-        # for it: a row of another activation, found through the
-        # act_type-agnostic table, keeps the default heuristics.
+        # The gfx942 backend also runs num_local_tokens and doweight_stage1, and
+        # GELU on a row tuned for it: a row of another activation, found through
+        # the act_type-agnostic table, keeps the default heuristics.
         gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
         gfx942_gelu_row = (
             gfx942_impl
@@ -3572,7 +3571,7 @@ def get_2stage_cfgs(
             unsupported = "stage2_scatter"
         elif has_activation_scales:
             unsupported = "prequantized activations"
-        elif has_num_local_tokens and not clamped_silu:
+        elif has_num_local_tokens and not gfx942_impl:
             unsupported = "num_local_tokens"
         elif hidden_pad or intermediate_pad:
             unsupported = "hidden/intermediate padding"
