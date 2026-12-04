@@ -1121,9 +1121,30 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
             "ids on the CPU": {
                 "topk_ids": torch.empty(tokens, topk, dtype=torch.int32, device="cpu")
             },
+            "strided ids": {
+                "topk_ids": _empty(tokens, 2 * topk, dtype=torch.int32)[:, ::2]
+            },
+            "strided weights": {
+                "topk_weight": _empty(tokens, 2 * topk, dtype=dtypes.fp32)[:, ::2]
+            },
         }
         for name, kw in refusals.items():
             got[f"{name} refused"] = _refused(call, **kw)
+        # the launchers read raw pointers: they refuse a view, not copy it
+        got["strided ids refused by the router"] = _raises(
+            ValueError,
+            mk.flydsl_mxfp6_moe_route,
+            _empty(tokens, 2 * topk, dtype=torch.int32)[:, ::2],
+            experts,
+            128,
+        )
+        got["strided weights refused by the combine"] = _raises(
+            ValueError,
+            mk.flydsl_mxfp6_moe_combine,
+            _empty(128, hidden, dtype=dtypes.bf16),
+            _empty(tokens, topk, dtype=torch.int32),
+            _empty(tokens, 2 * topk, dtype=dtypes.fp32)[:, ::2],
+        )
         fields = dataclasses.astuple(st)
         got["weights not a prepared layer refused"] = _raises(
             TypeError, call, weights=fields

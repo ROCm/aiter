@@ -121,8 +121,8 @@ def flydsl_mxfp6_moe_quant_rows(x: torch.Tensor, fmt: str):
 
 
 def flydsl_mxfp6_moe_route(ids: torch.Tensor, experts: int, route_m: int):
-    """Counting sort of ids [T, K] int32 (the expert of each token's slot) by expert,
-    into tiles of route_m rows.
+    """Counting sort of contiguous ids [T, K] int32 (the expert of each token's slot)
+    by expert, into tiles of route_m rows.
 
     Returns ridx [n_tiles * route_m] int32 (the token of each routed row; pad slots ->
     row 0), pos [T, K] int32 (the routed row of each entry; -1 for an id outside
@@ -131,6 +131,9 @@ def flydsl_mxfp6_moe_route(ids: torch.Tensor, experts: int, route_m: int):
     routed rows n_tiles * route_m, with n_tiles = route_tiles(T * K, experts, route_m).
     The slot order within an expert is arbitrary; no output bit of the op depends on
     it."""
+    # the kernel reads the raw pointer: a copy made here would be freed before it runs
+    if not ids.is_contiguous():
+        raise ValueError(f"ids must be contiguous, got strides {ids.stride()}")
     T_, K = ids.shape
     TK = T_ * K
     n_tiles = route_tiles(TK, experts, route_m)
@@ -142,7 +145,7 @@ def flydsl_mxfp6_moe_route(ids: torch.Tensor, experts: int, route_m: int):
         rank = torch.empty(TK, dtype=torch.int32, device=device)
         _run_compiled(
             _get_compiled_route(experts, K, route_m, dev),
-            ptr_arg(ids.contiguous()),
+            ptr_arg(ids),
             ptr_arg(ridx),
             ptr_arg(pos),
             ptr_arg(texp),
@@ -161,7 +164,7 @@ def flydsl_mxfp6_moe_route(ids: torch.Tensor, experts: int, route_m: int):
         tst = ws[2 * NB * experts :]
         _run_compiled(
             _get_compiled_route_mb(experts, K, route_m, dev),
-            ptr_arg(ids.contiguous()),
+            ptr_arg(ids),
             ptr_arg(cnt),
             ptr_arg(boff),
             ptr_arg(tst),
@@ -179,8 +182,15 @@ def flydsl_mxfp6_moe_route(ids: torch.Tensor, experts: int, route_m: int):
 def flydsl_mxfp6_moe_combine(
     o: torch.Tensor, pos: torch.Tensor, w: torch.Tensor
 ) -> torch.Tensor:
-    """o [M, H] bf16, pos [T, K] int32 rows of o, w [T, K] fp32 -> y [T, H] bf16,
-    y[t] = sum_j w[t, j] * o[pos[t, j]] in fixed j order (fp32); pos -1 adds nothing."""
+    """o [M, H] bf16, pos [T, K] int32 rows of o, w [T, K] fp32, all contiguous ->
+    y [T, H] bf16, y[t] = sum_j w[t, j] * o[pos[t, j]] in fixed j order (fp32); pos -1
+    adds nothing."""
+    # the kernel reads raw pointers: a copy made here would be freed before it runs
+    if not (o.is_contiguous() and pos.is_contiguous() and w.is_contiguous()):
+        raise ValueError(
+            f"o, pos and w must be contiguous, got strides {o.stride()}, "
+            f"{pos.stride()} and {w.stride()}"
+        )
     T_, K = w.shape
     H = o.shape[1]
     y = torch.empty(T_, H, dtype=torch.bfloat16, device=o.device)
@@ -188,7 +198,7 @@ def flydsl_mxfp6_moe_combine(
         _get_compiled_combine(H, K, _device_index(o)),
         ptr_arg(o),
         ptr_arg(pos),
-        ptr_arg(w.contiguous()),
+        ptr_arg(w),
         ptr_arg(y),
         T_,
         current_stream_arg(o.device),

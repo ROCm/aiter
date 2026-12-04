@@ -316,15 +316,21 @@ def _check_call(x, weights, topk_weight, topk_ids, config) -> None:
         or ids_shape[0] != shape[0]
         or ids_shape[1] < 1
         or topk_ids.dtype not in _ID_DTYPES
+        or not topk_ids.is_contiguous()
     ):
         raise ValueError(
-            f"topk_ids must be int32 or int64 [{shape[0]}, topk], got "
-            f"{topk_ids.dtype} {tuple(ids_shape)}"
+            f"topk_ids must be contiguous int32 or int64 [{shape[0]}, topk], got "
+            f"{topk_ids.dtype} {tuple(ids_shape)} strides {topk_ids.stride()}"
         )
-    if topk_weight.shape != ids_shape or not topk_weight.is_floating_point():
+    if (
+        topk_weight.shape != ids_shape
+        or not topk_weight.is_floating_point()
+        or not topk_weight.is_contiguous()
+    ):
         raise ValueError(
-            f"topk_weight must be float {tuple(ids_shape)}, got "
-            f"{topk_weight.dtype} {tuple(topk_weight.shape)}"
+            f"topk_weight must be contiguous float {tuple(ids_shape)}, got "
+            f"{topk_weight.dtype} {tuple(topk_weight.shape)} strides "
+            f"{topk_weight.stride()}"
         )
     dev = weights.w1_frags.device
     if not (x.device == topk_weight.device == topk_ids.device == dev):
@@ -348,9 +354,9 @@ def flydsl_mxfp6_moe(
         hidden_states: contiguous bf16 [T, H].
         weights: the layer, from prepare_mxfp6_moe_weights or
             prepare_mxfp6_moe_packed_weights.
-        topk_weight: float [T, topk] routing weights (cast to fp32).
-        topk_ids: int32 or int64 [T, topk] expert ids; a slot of an id outside
-            [0, E), such as -1, adds nothing to its token.
+        topk_weight: contiguous float [T, topk] routing weights (cast to fp32).
+        topk_ids: contiguous int32 or int64 [T, topk] expert ids; a slot of an id
+            outside [0, E), such as -1, adds nothing to its token.
         config: the kernels to run (mxfp6_moe_policy); None = the tuned row of this
             call's shape where the tuned config has one, else the heuristic's
             (select_config).
@@ -362,13 +368,14 @@ def flydsl_mxfp6_moe(
     Raises:
         RuntimeError: not on gfx950; tuned config files that repeat a shape.
         TypeError: weights not a Mxfp6MoeWeights, config not a Mxfp6MoeConfig.
-        ValueError: a tensor of another dtype, shape or device than above; a config
-            whose stages do not run on its routing tiles, or that the kernels cannot
-            run with the layer's activations (mxfp6_moe_policy.check_config); a
-            tuned config file with a malformed row, or a row that does not fit the
-            layer, or that check_config refuses; from the stage wrappers
-            (flydsl_mxfp6_moe_stage1), a config that does not fit the prepared
-            weights, or token / routed rows of 4 GiB - 4 KiB or more.
+        ValueError: a tensor of another dtype, shape or device than above, or not
+            contiguous; a config whose stages do not run on its routing tiles, or
+            that the kernels cannot run with the layer's activations
+            (mxfp6_moe_policy.check_config); a tuned config file with a malformed
+            row, or a row that does not fit the layer, or that check_config
+            refuses; from the stage wrappers (flydsl_mxfp6_moe_stage1), a config
+            that does not fit the prepared weights, or token / routed rows of
+            4 GiB - 4 KiB or more.
     """
     if torch.compiler.is_compiling():
         # the host code below reads raw pointers and the tuned config file
