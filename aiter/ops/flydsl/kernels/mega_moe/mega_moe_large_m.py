@@ -4187,9 +4187,9 @@ class LargeMRuntime:
     def launch_config(self, max_tokens: int | None = None) -> MegaMoEConfig:
         """Config of a call whose largest EP rank has ``max_tokens`` rows. Launch geometry, tile_m and producer
         counts are part of the cross-rank wire protocol, so every rank selects the config of the call's EP-wide
-        max_tokens, at least LARGE_M_MIN_TOKENS (the MTPR config without it)."""
-        tokens = self.mtpr if max_tokens is None else max(int(max_tokens), LARGE_M_MIN_TOKENS)
-        return self._config_for(tokens)
+        max_tokens (the MTPR without it), at least LARGE_M_MIN_TOKENS."""
+        tokens = self.mtpr if max_tokens is None else int(max_tokens)
+        return self._config_for(max(tokens, LARGE_M_MIN_TOKENS))
 
     def _run_fused_stage1(self, x, wts, scales, topk_ids, stream, config: MegaMoEConfig, *, preload=False,
         comb_out=None):

@@ -21,6 +21,7 @@ pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
 pytest.importorskip("mori.cco", reason="MegaMoE's kernels import mori's cco")
 
 from aiter import ActivationType, QuantType, dtypes
+from aiter.jit.utils import chip_info
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
     arena,
     mori_caps,
@@ -1038,6 +1039,7 @@ def test_mori_m_tile_equals_resolve_tdm_tiles_for_the_same_recv_bound(monkeypatc
     row = {"tile_m": "32", "tile_m2": "48"}
     calls = _fake_find_grouped_config(monkeypatch, GM, row)
     monkeypatch.setattr(GM, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
 
     config = _config(D.MORI, C.FUSED_SCATTER, "bf16", ("bf16",), 4, 7168, 8, 16, 8)
     fake = object.__new__(MM.MegaMoEGfx1250)
@@ -1076,6 +1078,7 @@ def test_mori_m_tile_quantizing_wire_skips_resolve_activation_dtype(monkeypatch)
 
     monkeypatch.setattr(policy, "resolve_activation_dtype", _boom)
     monkeypatch.setattr(GM, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
 
     config = _config(D.MORI, C.FUSED_SCATTER, "fp8", ("bf16",), 4, 7168, 8, 16, 8)
     fake = object.__new__(MM.MegaMoEGfx1250)
@@ -1086,3 +1089,100 @@ def test_mori_m_tile_quantizing_wire_skips_resolve_activation_dtype(monkeypatch)
     got = MM.MegaMoEGfx1250.m_tile(fake, 37)
     assert got == 48
     assert calls[0]["q_dtype_a"] == dtypes.fp8
+
+
+# -- coverage the review asked for ----------------------------------------------
+def test_resolve_tdm_tiles_stage2_env_overrides_win(monkeypatch):
+    """AITER_TDM_TILE_M2 / AITER_TDM_M_WARP2 alone win over the CSV's stage-2
+    values and leave the stage-1 ones on the CSV row."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    _fake_find_grouped_config(
+        monkeypatch,
+        GM,
+        {"tile_m": "16", "tile_m2": "32", "m_warp": "2", "m_warp2": "2"},
+    )
+    for name in ("AITER_TDM_TILE_M", "AITER_TDM_M_WARP"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AITER_TDM_TILE_M2", "48")
+    monkeypatch.setenv("AITER_TDM_M_WARP2", "3")
+    _, tdm_kw = GM.resolve_tdm_tiles(
+        csv_token_count=37,
+        split_m=None,
+        model_dim=7168,
+        inter_dim=1024,
+        experts=8,
+        topk=-1,
+        activation=ActivationType.Silu,
+        dtype=dtypes.bf16,
+        q_dtype_a=dtypes.fp4x2,
+        q_dtype_w=dtypes.fp4x2,
+        quant_type=QuantType.per_1x32,
+        ep_fused=True,
+    )
+    assert (tdm_kw["tile_m"], tdm_kw["tile_m2"]) == (16, 48)
+    assert (tdm_kw["m_warp"], tdm_kw["m_warp2"]) == (2, 3)
+
+
+def _fake_mori_moe(config):
+    fake = object.__new__(MM.MegaMoEGfx1250)
+    fake._config = config
+    fake.recipe = config.recipe
+    fake._ep = types.SimpleNamespace(_dispatch=object())  # not a _CompactDispatch
+    return fake
+
+
+def test_mori_m_tile_follows_recv_token_bound(monkeypatch):
+    """The CSV lookup is keyed on the call's recv bound, and on the arena's
+    capacity only when no bound is given."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    calls = _fake_find_grouped_config(monkeypatch, GM, {"tile_m": "32"})
+    monkeypatch.setattr(GM, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
+    config = _config(D.MORI, C.FUSED_SCATTER, "fp8", ("bf16",), 4, 7168, 8, 16, 8)
+    fake = _fake_mori_moe(config)
+    bound = 5
+    assert GM._get_padded_m(bound) != GM._get_padded_m(config.max_recv)
+    MM.MegaMoEGfx1250.m_tile(fake, bound)
+    MM.MegaMoEGfx1250.m_tile(fake)
+    assert calls[0]["token_num"] == GM._get_padded_m(bound)
+    assert calls[1]["token_num"] == GM._get_padded_m(config.max_recv)
+
+
+def test_mori_m_tile_applies_the_strict_a4w4_fallback(monkeypatch):
+    """On gfx1250-strict the bf16 wire's fp4x2 verdict reaches the CSV lookup
+    as fp8, as grouped_gemm_gfx1250_a8w4 looks it up."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    from aiter.moev2 import policy
+
+    calls = _fake_find_grouped_config(monkeypatch, GM, {"tile_m": "32"})
+    monkeypatch.setattr(GM, "get_gfx", lambda: "gfx1250-strict")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250-strict")
+    monkeypatch.setattr(
+        policy, "resolve_activation_dtype", lambda *a, **k: dtypes.fp4x2
+    )
+    config = _config(D.MORI, C.FUSED_SCATTER, "bf16", ("bf16",), 4, 7168, 8, 16, 8)
+    MM.MegaMoEGfx1250.m_tile(_fake_mori_moe(config), 37)
+    assert calls[0]["q_dtype_a"] == dtypes.fp8
+
+
+def test_compact_m_tile_follows_recv_token_bound(mori, monkeypatch):
+    """align_m_for() resolves the tile of the given bound, not the capacity's."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    monkeypatch.delenv("AITER_TDM_TILE_M", raising=False)
+    real = GM.resolve_tdm_tiles
+
+    def by_bound(**kw):
+        _, tdm_kw = real(**kw)
+        tdm_kw["tile_m"] = tdm_kw["tile_m2"] = 16 if kw["csv_token_count"] <= 8 else 64
+        return None, tdm_kw
+
+    _fake_find_grouped_config(monkeypatch, GM, None)
+    monkeypatch.setattr(GM, "resolve_tdm_tiles", by_bound)
+    config = _config(D.COMPACT, C.FUSED_SCATTER, "fp8", ("bf16",), 4, 7168, 8, 16, 8)
+    assert config.max_recv > 8
+    stage = recipe._stage_classes(config.recipe)[0](config, None)
+    assert stage.align_m_for(5) == 16
+    assert stage.align_m_for(None) == 64

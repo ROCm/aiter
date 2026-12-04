@@ -1212,3 +1212,15 @@ def test_a4w4_fused_configs_unchanged(layout):
             )
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
     assert digest == _A4W4_FUSED_DIGESTS[layout], table
+
+
+def test_m_tile_without_max_tokens_is_the_staged_route():
+    """m_tile(None, rows) describes forward(max_tokens=None): the staged route's config of the rank's rows."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    moe = object.__new__(MegaMoEV2)
+    moe.mtpr, moe._bundle_plan = 8192, _plan(8192)
+    for rows in (1, 7, 300, 8192):
+        expected = select_mega_moe_config(rows, 8192).stage1.sort_block_m
+        assert moe.m_tile(None, rows) == expected, rows
+    assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m

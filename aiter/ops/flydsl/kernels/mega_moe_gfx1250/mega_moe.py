@@ -678,19 +678,17 @@ class MegaMoEGfx1250:
         does: the dispatch wire's own quantized dtype; or, on the bf16 wire,
         ``resolve_activation_dtype``'s gfx1250 verdict (M-independent there),
         then ``resolve_strict_q_dtype_a``'s gfx1250-strict a4w4->a8w4 fallback.
-        That fallback assumes no caller-supplied ``a1_scale`` on the bf16 wire
-        (true of every current caller): the fp4/fp8 wires always carry one (the
-        dispatch's own scales), which ``is_quant_dispatch_wire`` reports.
+        The fp4/fp8 wires always carry an ``a1_scale`` (the dispatch's own
+        scales), which ``is_quant_dispatch_wire`` reports. On the bf16 wire a
+        caller-supplied ``a1_scale`` only matters on gfx1250-strict, where the
+        fallback raises and the call never runs, so it never changes the tile.
         """
         disp = self._ep._dispatch
         if isinstance(disp, _CompactDispatch):
             return disp.align_m_for(recv_token_bound)
-        # grouped_moe_gfx1250's own get_gfx is chip_info.get_gfx_runtime (the
-        # live GPU, not this module's build-time get_gfx): the same identity
-        # resolve_strict_q_dtype_a and resolve_tdm_tiles follow internally.
-        from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-            get_gfx as get_gfx_runtime,
-        )
+        # The live GPU, as grouped_gemm_gfx1250_a8w4 reads it (this module's
+        # get_gfx is the build-time one).
+        from aiter.jit.utils.chip_info import get_gfx_runtime
         from aiter.ops.flydsl.grouped_moe_gfx1250 import (
             resolve_strict_q_dtype_a,
             resolve_tdm_tiles,

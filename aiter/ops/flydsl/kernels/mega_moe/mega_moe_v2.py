@@ -289,15 +289,19 @@ class MegaMoEV2:
     def _small_m_runtime(self, capacity):
         return self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
 
-    def m_tile(self, max_tokens: int, run_tokens: int | None = None) -> int:
+    def m_tile(self, max_tokens: int | None = None, run_tokens: int | None = None) -> int:
         """Rows of one expert m-tile (the Stage1 sort_block_m) of the config forward(max_tokens=max_tokens)
-        launches on a rank with ``run_tokens`` rows (default: ``max_tokens``, the call's largest rank).
+        launches on a rank with ``run_tokens`` rows (default: ``max_tokens``, the call's largest rank, or the
+        instance capacity when both are None).
 
         The route and its config are selected as forward() selects them: the large-input route by
-        ``max_tokens`` (the same on every rank), the small-input and staged routes by this rank's rows.
+        ``max_tokens`` (the same on every rank), the small-input and staged routes by this rank's rows;
+        ``max_tokens=None`` keeps forward()'s staged route. Describes forward() only, not forward_prequant().
         """
-        max_tokens = int(max_tokens)
-        run_tokens = max_tokens if run_tokens is None else int(run_tokens)
+        max_tokens = None if max_tokens is None else int(max_tokens)
+        if run_tokens is None:
+            run_tokens = self.mtpr if max_tokens is None else max_tokens
+        run_tokens = int(run_tokens)
         route, capacity = self._route(run_tokens, max_tokens)
         if route == ROUTE_LARGE_M:
             config = self._large_m.launch_config(max_tokens)
