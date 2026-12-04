@@ -1013,9 +1013,10 @@ class FlyQuickAllReduceRMSNorm:
         gemma_norm: bool = False,
         out=None,
         residual_out=None,
+        mxfp8: bool = False,
     ) -> bool:
-        """Whether ``allreduce_rmsnorm`` would serve this call now (``out`` / ``residual_out`` are the
-        caller's destinations, if any). Never raises.
+        """Whether ``allreduce_rmsnorm`` (``mxfp8``: ``allreduce_rmsnorm_mxfp8``) would serve this call now
+        (``out`` / ``residual_out`` are the caller's destinations, if any). Never raises.
 
         The mesh and the ring serve any call their geometry has a build for. A
         registered schedule serves only ``gemma_norm`` calls recorded inside
@@ -1023,9 +1024,9 @@ class FlyQuickAllReduceRMSNorm:
         cover."""
         eng = self._registered_engine
         if eng is None:
-            return True
+            return not mxfp8
         return bool(gemma_norm) and eng.accepts(
-            inp, residual_in, weight, out, residual_out
+            inp, residual_in, weight, out, residual_out, mxfp8=mxfp8
         )
 
     # -- engine construction -------------------------------------------------
@@ -1557,6 +1558,16 @@ class FlyQuickAllReduceRMSNorm:
             gemma_norm,
             stream,
             None,
+        )
+
+    def allreduce_rmsnorm_mxfp8(self, inp, residual_in, weight, eps, *, stream=None):
+        """``(codes, scales, residual_out)``: Gemma ``allreduce_rmsnorm``'s output as group-32 MXFP8 (E4M3 codes,
+        row-major E8M0 scales), in the same launch. The registered (``pull``) schedule only; check ``accepts(...,
+        gemma_norm=True, mxfp8=True)`` first."""
+        if self._registered_engine is None:
+            raise ValueError("only the pull schedule has an MXFP8 output")
+        return self._registered_engine.allreduce_rmsnorm_mxfp8(
+            inp, residual_in, weight, eps, stream=stream
         )
 
     def allreduce_rmsnorm_mxfp4(

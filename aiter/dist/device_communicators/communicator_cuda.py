@@ -966,6 +966,22 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 self.cpu_group,
                 *self.gluon_ar_plain,
             )
+        # Gemma on the exact bf16 pull schedule has the MXFP8 epilogue (gfx950
+        # TP4, graph captures entered through capture() only). Its predicate
+        # (the engine's ``accepts``) is the one source of the shapes, strides
+        # and dtypes it serves, as for the bf16 pull route.
+        if (
+            quant == "mxfp8"
+            and gemma_norm
+            and ca_comm is not None
+            and not ca_comm.disabled
+            and ca_comm.should_fly_pull_rmsnorm_mxfp8(input_, res_inp_, weight_)
+        ):
+            _route(route, "fly_pull_mxfp8", input_, gemma_norm)
+            out, scale, res_out = ca_comm.fly_pull_rmsnorm_mxfp8(
+                input_, res_inp_, weight_, eps
+            )
+            return out, res_out, scale
         # the norm half is routed (and traced) as fused_allreduce_rmsnorm
         _route(route, f"fused_allreduce_rmsnorm+hip_{quant}", input_, gemma_norm)
         out, res_out = self.fused_allreduce_rmsnorm(

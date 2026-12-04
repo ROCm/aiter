@@ -36,6 +36,8 @@ import torch
 import torch.distributed as dist
 from flydsl.expr.typing import Int32, Int64, Stream
 
+from aiter.utility.dtypes import fp8, fp8_e8m0
+
 from . import allreduce_policy as policy
 from .comm_collectives_host_shared import (
     _cuda_index,
@@ -67,18 +69,18 @@ def _f32_bits(v: float) -> int:
 # One launcher object per device: `_run_compiled` keeps a single device-bound handle in the object, so
 # engines of two GPUs in one process must not share one.
 @functools.cache
-def _oneshot_kernel(device: int):
-    return K.make_oneshot_ack_kernel()
+def _oneshot_kernel(device: int, mxfp8: bool = False):
+    return K.make_oneshot_ack_kernel(mxfp8)
 
 
 @functools.cache
-def _pull_kernel(device: int, wave: bool):
-    return K.make_pull_kernel(wave)
+def _pull_kernel(device: int, wave: bool, mxfp8: bool = False):
+    return K.make_pull_kernel(wave, mxfp8)
 
 
 @functools.cache
-def _stream_kernel(device: int, rpw: int, hoist: bool):
-    return K.make_stream_pull_kernel(rpw, hoist)
+def _stream_kernel(device: int, rpw: int, hoist: bool, mxfp8: bool = False):
+    return K.make_stream_pull_kernel(rpw, hoist, mxfp8)
 
 
 def rung_name(rung: policy.FusedPullRung) -> str:
@@ -150,6 +152,10 @@ class PullAllReduceRMSNorm:
             raise ValueError(f"no pull ladder for hidden={HIDDEN}")
         self.window = window
         self.max_rows = min(MAX_ROWS, window.inclusive_range()[1] // ROW_BYTES)
+        # The MXFP8 output's switch: every rank must serve it alike (the
+        # caller clears it on every rank unless all of them built its kernels,
+        # `mxfp8_loaded`).
+        self.mxfp8_enabled = True
         for ladder in self._ladders.values():
             self._check_ladder(ladder)
         if int(world_size) != WORLD:
@@ -305,9 +311,12 @@ class PullAllReduceRMSNorm:
     def supports_hidden(self, hidden: int) -> bool:
         return int(hidden) in self._ladders
 
-    def accepts(self, inp, residual_in, weight, out=None, residual_out=None) -> bool:
+    def accepts(
+        self, inp, residual_in, weight, out=None, residual_out=None, mxfp8=False
+    ) -> bool:
         """Whether this call is served: registered graph capture, bf16 [rows, 6144], a payload inside the window, a contiguous
-        input and residual rows of 16-byte multiples. Never raises."""
+        input and residual rows of 16-byte multiples; ``mxfp8``: by ``allreduce_rmsnorm_mxfp8``. Never raises.
+        """
         if not (self._capturing and torch.cuda.is_current_stream_capturing()):
             return False
         if len(self._inputs) >= MAX_ENTRIES:
@@ -388,7 +397,9 @@ class PullAllReduceRMSNorm:
                 s0, s1 = _extent(s)
                 if d0 < s1 and s0 < d1:
                     return False
-        if not launcher_loaded(self._launcher(rows)[0]):
+        if mxfp8 and not self.mxfp8_enabled:
+            return False
+        if not launcher_loaded(self._launcher(rows, mxfp8)[0]):
             return False  # not preloaded: a capture cannot JIT-compile
         if self.rung(rows).kernel == "oneshot":
             # the one-shot acks after the norm stores start: an output over the input would race the readers
@@ -403,19 +414,23 @@ class PullAllReduceRMSNorm:
 
     # -- launch --------------------------------------------------------------
 
-    def _launcher(self, rows: int):
+    def _launcher(self, rows: int, mxfp8: bool = False):
         key = self.rung(rows).cfg
         if key[0] == "oneshot":
-            return _oneshot_kernel(self._device_index), K.ACK_OFF, 0
+            return _oneshot_kernel(self._device_index, mxfp8), K.ACK_OFF, 0
         if key[0] == "pull":
-            return _pull_kernel(self._device_index, key[1]), K.PULL_OFF, K.MAX_ROWS
+            return (
+                _pull_kernel(self._device_index, key[1], mxfp8),
+                K.PULL_OFF,
+                K.MAX_ROWS,
+            )
         return (
-            _stream_kernel(self._device_index, key[1], key[2]),
+            _stream_kernel(self._device_index, key[1], key[2], mxfp8),
             K.STREAM_OFF,
             2 * K.MAX_ROWS,
         )
 
-    def _args(self, bufoff, cntoff, rows, ptrs, res_stride, eps, stream):
+    def _args(self, bufoff, cntoff, rows, ptrs, res_stride, eps, stream, scale=0):
         x, res_in, w, out, res_out = ptrs
         return (
             Int32(rows),
@@ -430,8 +445,25 @@ class PullAllReduceRMSNorm:
             Int64(res_out),
             Int64(self._counts.data_ptr() + cntoff * 4),
             Int32(_f32_bits(eps)),
+            Int64(scale),
             stream,
         )
+
+    def mxfp8_loaded(self) -> bool:
+        """Whether every MXFP8 kernel the ladder can pick is loaded on this
+        rank (``preload`` loads them beside the bf16 ones). Local, no
+        collective."""
+        rungs = {rung.cfg: rung for rung in self._ladders[HIDDEN]}
+        for cfg in rungs:
+            if cfg[0] == "oneshot":
+                launch = _oneshot_kernel(self._device_index, True)
+            elif cfg[0] == "pull":
+                launch = _pull_kernel(self._device_index, cfg[1], True)
+            else:
+                launch = _stream_kernel(self._device_index, cfg[1], cfg[2], True)
+            if not launcher_loaded(launch):
+                return False
+        return True
 
     def preload(self, hidden: int = HIDDEN, *, payload_range=None) -> None:
         """JIT-compile every tier kernel and load it onto the device without launching (graph capture cannot
@@ -454,13 +486,28 @@ class PullAllReduceRMSNorm:
             if first <= last:
                 seen.setdefault(rung.cfg, first)
         with torch.cuda.device(self._device_index):
-            for rows in seen.values():
-                launch, bufoff, cntoff = self._launcher(rows)
-                args = self._args(
-                    bufoff, cntoff, rows, (0,) * 5, HIDDEN, 0.0,
-                    Stream(torch.cuda.current_stream(self._device_index)),
-                )  # fmt: skip
-                preload_launcher(launch, *args)
+            for mxfp8 in (False, True):
+                for rows in seen.values():
+                    launch, bufoff, cntoff = self._launcher(rows, mxfp8)
+                    args = self._args(
+                        bufoff, cntoff, rows, (0,) * 5, HIDDEN, 0.0,
+                        Stream(torch.cuda.current_stream(self._device_index)),
+                    )  # fmt: skip
+                    if not mxfp8:
+                        preload_launcher(launch, *args)
+                        continue
+                    # The MXFP8 output is an extra: a build that fails leaves
+                    # its kernels unloaded (`accepts(..., mxfp8=True)` declines),
+                    # never the bf16 ones.
+                    try:
+                        preload_launcher(launch, *args)
+                    except Exception:
+                        logger.warning(
+                            "PullAllReduceRMSNorm: MXFP8 output disabled, its "
+                            "kernels failed to build",
+                            exc_info=True,
+                        )
+                        break
 
     def allreduce_rmsnorm(
         self, inp, residual_in, weight, eps, *, out=None, residual_out=None, stream=None
@@ -476,8 +523,32 @@ class PullAllReduceRMSNorm:
             out = torch.empty_like(inp)
         if residual_out is None:
             residual_out = torch.empty_like(residual_in)
+        self._launch(inp, residual_in, weight, eps, out, residual_out, stream)
+        return out, residual_out
+
+    def allreduce_rmsnorm_mxfp8(self, inp, residual_in, weight, eps, *, stream=None):
+        """``(codes, scales, residual_out)``: the group-32 MXFP8 quant of ``allreduce_rmsnorm``'s bf16 output, E4M3
+        ``[rows, 6144]`` and row-major E8M0 ``[rows, 192]``, the bytes of ``per_1x32_mx_quant_hip`` of it, in the same
+        launch; only inside a registered graph capture (``accepts``)."""
+        if not self.accepts(inp, residual_in, weight, mxfp8=True):
+            raise ValueError(
+                f"PullAllReduceRMSNorm serves bf16 [1..{self.max_rows}, {HIDDEN}] calls "
+                "recorded inside capture() on a graph capture"
+            )
         rows = inp.shape[0]
-        launch, bufoff, cntoff = self._launcher(rows)
+        codes = torch.empty(rows, HIDDEN, dtype=fp8, device=inp.device)
+        scales = torch.empty(rows, HIDDEN // 32, dtype=fp8_e8m0, device=inp.device)
+        residual_out = torch.empty_like(residual_in)
+        self._launch(
+            inp, residual_in, weight, eps, codes, residual_out, stream, scales=scales
+        )
+        return codes, scales, residual_out
+
+    def _launch(
+        self, inp, residual_in, weight, eps, out, residual_out, stream, scales=None
+    ):
+        rows = inp.shape[0]
+        launch, bufoff, cntoff = self._launcher(rows, scales is not None)
         check_launch_outside_capture(launch, owner="PullAllReduceRMSNorm")
         if stream is None:
             stream = Stream(torch.cuda.current_stream(self._device_index))
@@ -497,11 +568,11 @@ class PullAllReduceRMSNorm:
             residual_in.stride(0),
             eps,
             stream,
+            0 if scales is None else scales.data_ptr(),
         )
         self._launched = True
         with torch.cuda.device(self._device_index):
             _run_compiled(launch, *args)
-        return out, residual_out
 
     @property
     def buf_bytes(self) -> int:

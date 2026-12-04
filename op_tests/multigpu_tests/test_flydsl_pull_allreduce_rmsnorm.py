@@ -14,6 +14,10 @@ the residual add and the Gemma norm ``y = s * rstd * (1 + w)``:
 * ``out`` may differ by one bf16 ulp where the fp32 sum of squares of the kernel
   (Triton's ``tl.sum`` order) and the reference round differently.
 
+The MXFP8 output (``allreduce_rmsnorm_mxfp8``) is checked against the bf16 launch of
+the same inputs followed by ``per_1x32_mx_quant_hip``: E4M3 codes, E8M0 scales and
+``residual_out`` byte for byte, on every tier.
+
     python3 op_tests/multigpu_tests/test_flydsl_pull_allreduce_rmsnorm.py
 """
 
@@ -311,6 +315,81 @@ def test_pull_allreduce_rmsnorm_back_to_back_tp4():
     if get_gfx_runtime() != "gfx950":
         pytest.skip("the pull schedule needs gfx950")
     mp.spawn(_worker_back_to_back, args=(29900 + os.getpid() % 200,), nprocs=WORLD)
+
+
+def _worker_mxfp8(rank, port):
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group("gloo", rank=rank, world_size=WORLD)
+    group = dist.group.WORLD
+    from aiter import dtypes
+    from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduceRMSNorm
+    from aiter.ops.quant import per_1x32_mx_quant_hip
+
+    eng = FlyQuickAllReduceRMSNorm(
+        group=group, device=device, rank=rank, world_size=WORLD, algorithm="pull"
+    )
+    eng.preload(HIDDEN)
+    weight = (
+        (torch.randn(HIDDEN, generator=torch.Generator().manual_seed(7)) * 0.3)
+        .to(torch.bfloat16)
+        .to(device)
+    )
+    x = _data(8, 1, rank, device)
+    r = _data(8, 2, rank, device)
+    # outside a registered capture the MXFP8 call is declined too
+    assert not eng.accepts(x, r, weight, gemma_norm=True, mxfp8=True)
+    with pytest.raises(ValueError):
+        eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS)
+
+    graphs = []
+    with eng.capture():
+        for rows in ROWS:
+            x = _data(rows, 1, rank, device)
+            r = _data(rows, 2, rank, device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                assert eng.accepts(x, r, weight, gemma_norm=True, mxfp8=True)
+                mx = eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS)
+                out, res = eng.allreduce_rmsnorm(x, r, weight, EPS, gemma_norm=True)
+                q, s = per_1x32_mx_quant_hip(
+                    out, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+                )
+            graphs.append((rows, x, r, graph, mx, (q, s, res)))
+    bad = []
+    for rows, x, r, graph, mx, ref in graphs:
+        for it in range(3):
+            x.copy_(_data(rows, 10 + it, rank, device))
+            r.copy_(_data(rows, 20 + it, rank, device))
+            torch.cuda.synchronize()
+            dist.barrier(group)
+            graph.replay()
+            torch.cuda.synchronize()
+            for name, got, want in zip(("codes", "scales", "residual_out"), mx, ref):
+                d = (got.view(torch.uint8) != want.view(torch.uint8)).sum().item()
+                if d:
+                    bad.append((rows, it, name, d))
+        assert mx[0].dtype == dtypes.fp8 and mx[0].shape == (rows, HIDDEN)
+        assert mx[1].dtype == dtypes.fp8_e8m0 and mx[1].shape == (rows, HIDDEN // 32)
+    eng.close()
+    dist.barrier(group)
+    dist.destroy_process_group()
+    assert not bad, f"rank {rank}: (rows, replay, output, bytes differing) {bad}"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < WORLD,
+    reason="the pull all-reduce check needs 4 gfx950 GPUs",
+)
+def test_pull_allreduce_rmsnorm_mxfp8_tp4():
+    """The MXFP8 output of every tier: the bytes of the bf16 launch then
+    ``per_1x32_mx_quant_hip``."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("the pull schedule needs gfx950")
+    mp.spawn(_worker_mxfp8, args=(29500 + os.getpid() % 200,), nprocs=WORLD)
 
 
 if __name__ == "__main__":
