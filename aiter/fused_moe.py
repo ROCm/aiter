@@ -449,6 +449,7 @@ def fused_moe(
                 "a2_scale": a2_scale,
                 "w1_global_scale": w1_global_scale,
                 "w2_global_scale": w2_global_scale,
+                "post_gemm2_rms_weight": post_gemm2_rms_weight,
                 "linear_beta": linear_beta,
                 "splitk": splitk,
                 "quant_type_a": None if quant_type_a is None else str(quant_type_a),
