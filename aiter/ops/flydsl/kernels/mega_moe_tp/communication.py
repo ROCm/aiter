@@ -840,6 +840,34 @@ def build_communication(kc: KernelCtx) -> dict:
             lane = tid % i32(64)
             poll_zero(lambda: _yag_pending(a, lane, epoch), a, lane, ERR_YAG)
 
+    @flyc.jit
+    def yag_wait_row(tid, a, epoch):
+        """(tn 3) CTA b waits for gathered row b only (rank b // m's row b % m): every
+        output chunk of that sender"""
+        b = i32(gpu.block_id("x"))
+        if (tid < i32(64)) & (b < a["ttot"]):
+            m = fx.max(a["m"], i32(1))
+            src = b // m
+            row = b - src * m
+            rf = own_rs(a, "off_flag")
+
+            def pending():
+                pend = i32(0)
+                for it in range_constexpr(ceildiv(NV, 64)):
+                    c = i32(it * 64) + tid
+                    idx = (
+                        i32(FLAG_YAG)
+                        + (fx.min(c, i32(NV - 1)) * i32(MAX_TP) + src) * i32(NCTA_MAX)
+                        + row
+                    )
+                    f = fx.Int32(bld(rf, idx * i32(4), 0, T.i32, AUX_SYS))
+                    pend = fx.max(
+                        pend, ((c < i32(NV)) & before(f, epoch)).select(i32(1), i32(0))
+                    )
+                return wave_red(pend, tid, fx.max)
+
+            poll_zero(pending, a, tid, ERR_YAG)
+
     def comm_idle(a):
         bid = i32(gpu.block_id("x"))
         ns = push_units(a["ttot"])

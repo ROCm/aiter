@@ -426,7 +426,10 @@ class MegaMoeTP:
         (+ fp32 scales; bf16: + the bf16 rows) of the norm of res_out: returns (y, q,
         scale[, rows]), each [tp * m, ...] with rank r's rows at r * m. engine.tn_local
         (default True): only this rank's rows are written (the others are undefined);
-        False: every rank's."""
+        False: every rank's.
+        ar (tail_ok: the batches of the two-shot bf16 all-reduce): the same of every row
+        of the batch, computed by each rank itself inside the launch from the rows it
+        gathered (res_in / res_out [M, H]; y: the arena's rows unless out is given)."""
         if self._big(self._local(x_local.shape[0])):
             # the small engine's input checks (up to max_local_tokens), then the big-M
             # kernel's input types (int32 ids, f32 weights, contiguous; no-ops if so)
@@ -457,6 +460,8 @@ class MegaMoeTP:
         if self.cfg.comm_mode == "ar" and M % tp and x_local.dim() == 2:
             # (ar: the replicated batch in equal parts per rank) the rows up to a multiple
             # of tp: zero, no route; their outputs dropped
+            if tail is not None:
+                raise ValueError("tail (ar): the rows must be a multiple of world_size")
             x, tw, ids = self._ar_pad(x_local, topk_weights, topk_ids)
             eng._check_out(out, M)
             y = eng(x, tw, ids)[:M]

@@ -554,7 +554,7 @@ def case_shared(shape, wt, ctx, S, mode):
     tokens += [t for t in (256 // tp * tp + tp, 512) if t // tp <= cap]
     if layer.bigm_m and layer.bigm_m <= cap:
         tokens.append(layer.bigm_m * tp)
-    if layer.tail_ok(256 // tp) and not layer._big(256 // tp):
+    if mode == "ag_rs" and layer.tail_ok(256 // tp) and not layer._big(256 // tp):
         raise CaseFailure("tail_ok on the small engine with the MXFP8 shared expert")
     worst = 0.0
     for t in tokens:
@@ -666,6 +666,89 @@ def case_dynamic(shape, wt, ctx, S, mode, lb):
             c = make_case(shape, wt, ctx, mode, t, kind, SEED + 3 * t)
             y = call(layer, c).clone()
             worst = max(worst, check(y, c, RTOL, f"M={t} {kind}"))
+    return worst
+
+
+def case_ar_tail(shape, wt, ctx, S, mode):
+    """ar, bf16 comm: the fused tail on the batches of the two-shot all-reduce (each rank
+    norms and quantizes the rows it gathered): res_out = y + res and the FP8 rows + scales
+    (bf16: + the bf16 rows) of GemmaRMSNorm(res_out) for every row, without and with the
+    MXFP8 shared expert, in place (res_out is res_in) as ATOM calls it."""
+    if mode != "ar":
+        return "skipped (ar only)"
+    tp = ctx.world
+    cap = max_local(mode, shape, wt)
+    fp8 = torch.float8_e4m3fn
+    worst, ran = 0.0, 0
+    for shared in (None, build_shared(shape, wt, ctx, SEED)):
+        layer = new_layer(shape, wt, ctx, mode, cap, "bf16", shared=shared)
+        eps = layer.engine.tn_eps
+        for t in (8 * tp, 64 // tp * tp, 128 // tp * tp, 256 // tp * tp):
+            m = t // tp
+            c = make_case(shape, wt, ctx, mode, t, "random", SEED + t, shared=shared)
+            y0 = call(layer, c).clone()
+            if not ctx.all_ok(layer.tail_ok(m)):
+                # (the one-shot all-reduce: no fused tail)
+                expect_raise(
+                    lambda layer=layer, c=c, y0=y0: layer(
+                        c.x, c.w, c.ids, tail=(y0, y0, y0[0])
+                    ),
+                    f"ar tail M={t}",
+                )
+                continue
+            layer.prepare([m], tail=True, tail_bf16=True)
+            gen = torch.Generator(device=ctx.device).manual_seed(77 + t)
+            res = torch.randn(c.x.shape, generator=gen, device=ctx.device).to(
+                dtypes.bf16
+            )
+            nw = 0.1 * torch.randn((shape.model_dim,), generator=gen, device=ctx.device)
+            nw = nw.to(dtypes.bf16)
+            r_ref, xn, s_ref = ref_tail(y0, res, nw, eps)
+            q_ref = (
+                (xn.to(dtypes.bf16).float() / s_ref[:, None]).clamp(-448, 448).to(fp8)
+            )
+            e_ref = float((q_ref.float() * s_ref[:, None] - xn).norm() / xn.norm())
+            for bf16 in (False, True):
+                r = res.clone()
+                outs = layer(c.x, c.w, c.ids, tail=(r, r, nw), bf16=bf16)
+                torch.cuda.synchronize()
+                y, q, s = outs[:3]
+                e_q = float((q.view(fp8).float() * s[:, None] - xn).norm() / xn.norm())
+                bad = [
+                    what
+                    for what, ok in (
+                        ("watchdog", not layer.poll_errors()),
+                        ("shapes [T, ...]", q.shape[0] == s.shape[0] == t),
+                        # (y differs from call to call in a few elements' last bit)
+                        (
+                            "y",
+                            float((y.float() - y0.float()).norm() / y0.norm()) < 1e-3,
+                        ),
+                        (
+                            "res_out",
+                            float((r.float() - r_ref.float()).norm() / r_ref.norm())
+                            < 1e-3,
+                        ),
+                        (f"q rel {e_q:.4f} (fp8 {e_ref:.4f})", e_q < 1.05 * e_ref),
+                        ("scale", float(((s - s_ref).abs() / s_ref).max()) < 1e-2),
+                        (
+                            "bf16 rows",
+                            not bf16
+                            or float((outs[3].float() - xn).norm() / xn.norm()) < 0.01,
+                        ),
+                    )
+                    if not ok
+                ]
+                if not ctx.all_ok(not bad):
+                    raise CaseFailure(
+                        f"ar tail M={t} shared={shared is not None} bf16={bf16}: "
+                        f"{bad or 'other rank'}"
+                    )
+                worst = max(worst, e_q)
+            ran += 1
+        layer.close()
+    if not ran:
+        return "skipped (no two-shot bf16 all-reduce batch)"
     return worst
 
 
@@ -1010,6 +1093,7 @@ CASES = {
     "varying m": case_varying_m,
     "new / freed layers": case_layers,
     "out=": case_out,
+    "ar fused tail": case_ar_tail,
     "big-M": case_bigm,
     "big-M bf16 comm": lambda *a: case_bigm(*a, comm="bf16"),
     "big-M int8 comm": lambda *a: case_bigm(*a, comm="int8"),
