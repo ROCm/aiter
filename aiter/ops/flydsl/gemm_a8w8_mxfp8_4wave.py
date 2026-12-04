@@ -14,6 +14,7 @@ sub-tiles.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import re
 
@@ -92,6 +93,7 @@ def compile_mxfp8_4wave_gemm(
     a_scale_rowmajor: bool = False,
     fuse_quant: bool = False,
     b_scale_32x32: bool = False,
+    num_xcds: int = 8,
 ):
     """Compile (and memoize) a 4-wave launcher; ``tiles`` = (n_a, n_b) 16-row / 16-column
     MFMA tiles per wave quadrant: (4, 4) the 256x256 tile, (2, 4) / (2, 2) the sub-tiles of
@@ -109,11 +111,12 @@ def compile_mxfp8_4wave_gemm(
         a_scale_rowmajor=bool(a_scale_rowmajor),
         fuse_quant=bool(fuse_quant),
         b_scale_32x32=bool(b_scale_32x32),
+        num_xcds=int(num_xcds),
     )
 
 
 def launch_plan(
-    M: int, N: int, cus: int, xcd_remap: bool
+    M: int, N: int, cus: int, xcd_remap: bool, num_xcds: int = 8
 ) -> list[tuple[tuple, int, int]]:
     """The launches of one GEMM: (tiles, tile_off, n_work) over the 256x256 parent grid's
     index space. One round of ``cus`` parent tiles per launch; a remainder of R <= cus / 2
@@ -125,9 +128,11 @@ def launch_plan(
     if parents > cus and 0 < r <= cus // 2:
         tail = (2, 2) if r <= cus // 4 else (2, 4)
         tail_split = (BLOCK_M // (64 * tail[0])) * (BLOCK_N // (64 * tail[1]))
-        # a sub-tile launch deals its parents out by XCD, 8 at a time; the parents beyond
-        # the grid are dropped by the buffer bounds
-        n_tail = (r + 7) // 8 * 8 * tail_split if xcd_remap else r * tail_split
+        # a sub-tile launch deals its parents out by XCD, num_xcds at a time; the parents
+        # beyond the grid are dropped by the buffer bounds
+        n_tail = (
+            -(-r // num_xcds) * num_xcds * tail_split if xcd_remap else r * tail_split
+        )
         return [((4, 4), 0, parents - r), (tail, parents - r, n_tail)]
     return [((4, 4), 0, parents)]
 
@@ -222,17 +227,23 @@ def _launch(a, w, c, xs, ws, m, n_tot, k, device, *, xcd_remap, store_nt, **vari
     rounds of 256x256 tiles, then the remainder round as sub-tiles) on flat operands and
     scales already in the kernel's layout. ``variant``: ``compile_mxfp8_4wave_gemm``'s
     b_scale_32x32 / batch / n_per_batch / a_scale_rowmajor / fuse_quant."""
-    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.jit.utils.chip_info import get_cu_num, get_num_xcds
 
     from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
-    cus = get_cu_num()
+    # The grid and the XCD remap follow the launch device's CUs and dies; both reads
+    # take the current device, and a compile-only replay (no device) reads the target's.
+    with (
+        torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+    ):
+        cus = get_cu_num()
+        num_xcds = get_num_xcds() if xcd_remap else 8
     stream = current_stream_arg(device)
-    for tiles, tile_off, n_work in launch_plan(m, n_tot, cus, xcd_remap):
+    for tiles, tile_off, n_work in launch_plan(m, n_tot, cus, xcd_remap, num_xcds):
         _run_compiled(
             compile_mxfp8_4wave_gemm.lazy(
                 K=k, xcd_remap=xcd_remap, store_nt=store_nt, tiles=tiles, grid_max=cus,
-                **variant,
+                num_xcds=num_xcds, **variant,
             ),
             a, w, c, xs, ws, m, n_tot, tile_off, n_work, stream,
             specialization_key=device,
