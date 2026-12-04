@@ -27,12 +27,14 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
+    SMALL_M_ONLY_LAYOUTS,
     TOKEN_BUCKETS,
     FusedStage1Knobs,
     FusedStage2Knobs,
     build_mega_moe_bundle_plan,
     fused_layout_supported,
     large_m_buckets,
+    large_m_layout_mtpr,
     nearest_token_bucket,
     select_fused_config,
     small_m_cu_supported,
@@ -90,6 +92,33 @@ def _plan(mtpr, *, small=DEFAULT_SMALL_M_MTPRS, large=None):
         small_m_mtprs=small,
         large_m=mtpr in LARGE_M_MTPRS if large is None else large,
     )
+
+
+def test_m31_fused_layout():
+    """EP4 MiniMax-M3.1: fused with its SwiGLU-OAI at 7 only, both quants, no large-input route, BF16 rows on every rank."""
+    m31 = dict(
+        V4_PRO, world_size=4, model_dim=6144, inter_dim=3072, experts=128, topk=4
+    )
+    m31.update(act="swigluoai", swiglu_limit=7.0)
+    for quant in ("a8w4", "a4w4"):
+        assert fused_layout_supported(**{**m31, "quant": quant})
+    assert not fused_layout_supported(**{**m31, "act": "silu"})
+    assert not fused_layout_supported(**{**m31, "swiglu_limit": 10.0})
+    assert not fused_layout_supported(**{**V41_FLASH_EP4, "act": "swigluoai"})
+    shape = {
+        "world_size": 4,
+        "experts_per_rank": 32,
+        "model_dim": 6144,
+        "inter_dim": 3072,
+    }
+    assert tuple(shape.values()) in SMALL_M_ONLY_LAYOUTS
+    assert not SMALL_M_ONLY_LAYOUTS & {(4, 96, 5120, 2304), (8, 48, 7168, 3072)}
+    assert not any(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
+    for quant in ("a8w4", "a4w4"):
+        for mtpr in (256, 512):
+            for tokens in (1, 104, mtpr):
+                config = select_fused_config(tokens, mtpr, **shape, quant=quant)
+                assert config.fused_stage1.bf16_rows_always
 
 
 def test_fused_layout_gate():

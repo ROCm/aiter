@@ -164,9 +164,9 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         # V4-Pro (3 MTPRs x 3 EPLB profiles x 2 quants), Kimi-K3 (3 x 2),
         # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each), their DSpark
         # draft layers (3 MTPRs x 2 quants each), Kimi-K2.6 (3 MTPRs, a8w4) and
-        # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each); one
-        # job serves every rank.
-        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6)
+        # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each) and
+        # M3.1 EP4 (2 x 2); one job serves every rank.
+        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 4)
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),
             sorted(
@@ -239,6 +239,45 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             {job[3] for job in redundant_jobs(v41_flash_redundant_mtprs=(16384,))},
             {16384},
         )
+
+    def test_m31_ep4_profile(self):
+        from aiter.aot.flydsl import mega_moe
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+            fused_layout_supported,
+        )
+
+        m31 = [job for job in mega_moe.production_jobs() if job["model_dim"] == 6144]
+        # ATOM's M3.1 capacities: max_num_batched_tokens a rank, 512 and 16384.
+        self.assertEqual(
+            sorted((job["quant"], job["mtpr"]) for job in m31),
+            sorted((q, m) for q in ("a8w4", "a4w4") for m in (512, 16384)),
+        )
+        for job in m31:
+            self.assertEqual(
+                (
+                    job["world_size"],
+                    job["experts_per_rank"],
+                    job["topk"],
+                    job["inter_dim"],
+                    job["act"],
+                    job["swiglu_limit"],
+                ),
+                (4, 32, 4, 3072, "swigluoai", 7.0),
+            )
+            # The replay builds the fused small-input route, so its kernels are preloaded.
+            self.assertTrue(
+                fused_layout_supported(
+                    arch="gfx950",
+                    world_size=4,
+                    model_dim=6144,
+                    inter_dim=3072,
+                    experts=128,
+                    topk=4,
+                    quant=job["quant"],
+                    swiglu_limit=job["swiglu_limit"],
+                    act=job["act"],
+                )
+            )
 
     def test_v41_flash_ep2_profile(self):
         from aiter.aot.flydsl import mega_moe
