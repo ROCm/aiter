@@ -432,8 +432,9 @@ class MegaMoeTPEngine:
         self._yall = arena.reserve(
             "yall", (tot, H) if self.ar else (1,), torch.bfloat16
         )
-        # (ar: the fused tail takes small-M batches only, its rows local)
-        tn_tot = tot if comm_mode == "ag_rs" else min(tot, DYN_MAX)
+        # (ar: the fused tail takes small-M batches only, its rows local; the bf16 rows
+        # sit at DYN_MAX * H whatever the capacity)
+        tn_tot = tot if comm_mode == "ag_rs" else DYN_MAX
         self._qall = arena.reserve("qall", (tn_tot * H * 3,), torch.uint8)
         self._sall = arena.reserve("sall", (tn_tot,), torch.float32)
         # the fused tail's norm (compiled in; part of the launcher key)
@@ -1143,9 +1144,12 @@ class MegaMoeTPEngine:
         if not self.ar or not 0 < m <= self.mmax:
             return False
         cfg = self.config(m)
-        # (one gathered row per CTA)
-        return not (self._arll(cfg) or self._ag8(cfg)) and m * self.tp <= (
-            cfg.nc or self.n_cta
+        # (the small-M two-shot launches only; one gathered row per CTA)
+        return (
+            cfg.sm
+            and cfg.ar2
+            and not (self._arll(cfg) or self._ag8(cfg))
+            and m * self.tp <= min(cfg.nc or self.n_cta, DYN_MAX)
         )
 
     def _arm(self, cfg: LaunchCfg, m: int = 0) -> None:
@@ -1244,10 +1248,10 @@ class MegaMoeTPEngine:
             if not self.tail_ok(m):
                 raise ValueError(
                     "tail: ag_rs on the LB schedule (at most TN_MAX local tokens), or "
-                    "ar with the two-shot bf16 gather"
+                    "ar on the small-M two-shot all-reduce with a bf16 gather"
                     + (
-                        " (no fused tail with the MXFP8 shared expert)"
-                        if self.sh8
+                        " (ag_rs: no fused tail with the MXFP8 shared expert)"
+                        if self.sh8 and not self.ar
                         else ""
                     )
                 )

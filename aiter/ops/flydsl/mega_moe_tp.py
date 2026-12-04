@@ -64,7 +64,8 @@ it there (as before; its y then differs in rounding from the plain forward's).
 
 The MXFP8 shared expert (w1_shared ...): small-M up to 256 global tokens, the LB schedule
 above (one GEMM1 column block per A pass, no GEMM2 prefetch), the big-M kernel from its
-threshold; no fused tail on the small engine. bigm_min_tokens unset: big-M from the
+threshold; no fused tail on the small engine in ag_rs (ar: on its small-M two-shot
+all-reduce with a bf16 gather, see forward). bigm_min_tokens unset: big-M from the
 smallest batch the big-M table has a tuned row of for the shape and mode (else the batches
 the small engine cannot hold).
 act_dtype "bf16" (a16w4) is small-M only (<= 256 global tokens); "auto" runs it
