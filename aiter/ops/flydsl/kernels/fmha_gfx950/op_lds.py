@@ -154,7 +154,7 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
             return
         ownership = k_stripe_layout(traits.HEAD_DIM, traits.VEC_KV)
         logical = fx.make_layout((traits.BLOCK_N, traits.HEAD_DIM), (1, traits.BLOCK_N))
-        for pas in range_constexpr(2):
+        for pas in range_constexpr(traits.K_STRIPES // traits.NUM_WAVES):
             stripe = self.wave_id_uni + pas * traits.NUM_WAVES
             element = fx.crd2idx(
                 (
@@ -352,13 +352,14 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8PageIdLoader):
                 self.v_gmem_elem_offset + fx.Index(n) * self.stride_v_n_v + d_block * 16
             )
             if const_expr(traits.KV_SUBPAGES > 1):
-                # One DMA moves 8 tokens of one 16-token group, so its page is wave-uniform.
+                # One DMA moves whole 8-token groups (64 / nbands tokens), so its page is wave-uniform.
+                dmas_per_page = traits.KV_PAGE_SIZE * nbands * 16 // per_dma
                 sub = fx.Int32(
                     rocdl.readfirstlane(
                         T.i32,
                         fx.arith.shrui(
                             fx.Int32(dma_id),
-                            fx.Int32(traits.KV_PAGE_SIZE.bit_length() - 4),
+                            fx.Int32(dmas_per_page.bit_length() - 1),
                         ),
                     )
                 )
@@ -417,9 +418,7 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
         n_lo = self.lane_mod_32
         n_hi = self.lane_mod_32 + 32
 
-        rows_per_line = (
-            8 if traits.BODY_VARIANT == "conventional_bn64" else traits.NUM_WAVES
-        )
+        rows_per_line = traits.K_STRIPES
         if const_expr(self.k_rows_permuted()):
             # Chunk-major slots (see _load_k_bn64_shuffled): a lane's 32 head-dim bytes span two 1 KB chunks.
             page = fx.make_layout(

@@ -441,6 +441,7 @@ class DualwaveSwpFp8Traits:
     K_BAND_CHUNK: tuple[int, ...]
     K_BAND_BASE: tuple[int, ...]
     K_BAND_LINE_STRIDE: tuple[int, ...]
+    K_STRIPES: int
     K_BAND_GLOBAL_D: tuple[int, ...]
     K_WS_BAND: tuple[int, ...]
     K_WS_OFF: tuple[int, ...]
@@ -564,11 +565,12 @@ def _make_dualwave_swp_fp8_traits(
             body_variant != "conventional_bn64"
             or not paged
             or num_kv_splits != 1
-            or head_dim != 128
-            or head_dim_v != 128
+            or head_dim not in (128, 256)
+            or head_dim_v != head_dim
+            or (head_dim == 256 and kv_cache_layout != "linear")
         ):
             raise RuntimeError(
-                "gqa_pack_m requires paged single-pass D128 conventional_bn64"
+                "gqa_pack_m requires paged single-pass conventional_bn64 at D128, or D256 on the linear cache"
             )
         group = num_heads // num_kv_heads
         if group not in (1, 4, 8, 16):
@@ -578,8 +580,10 @@ def _make_dualwave_swp_fp8_traits(
             f"fp8 flash attention needs head_dim % 64 == 0, got head_dim={head_dim}"
         )
     # D_CHUNKS == head_dim_v // 32 must land in [2, 6]: below 2 `_anchor_v_o`
-    # aborts LLVM, above 6 the high D_CHUNKs come back wrong.
-    if head_dim_v % 32 or not 64 <= head_dim_v <= 192:
+    # aborts LLVM, above 6 the high D_CHUNKs come back wrong. Packed BN64 D256 is the exception.
+    if head_dim_v % 32 or not (
+        64 <= head_dim_v <= 192 or (gqa_pack_m and head_dim_v == 256)
+    ):
         raise RuntimeError(
             "fp8 flash attention needs 64 <= head_dim_v <= 192 and head_dim_v % 32 == 0, "
             f"got head_dim_v={head_dim_v} (head_dim={head_dim})"
@@ -595,7 +599,9 @@ def _make_dualwave_swp_fp8_traits(
     if paged:
         if not varlen:
             raise RuntimeError("paged fp8 flash attention requires varlen=True")
-        if head_dim != 128 or head_dim_v != 128:
+        if (head_dim, head_dim_v) != (128, 128) and not (
+            gqa_pack_m and head_dim == head_dim_v == 256
+        ):
             raise RuntimeError(
                 "paged fp8 flash attention requires head_dim == head_dim_v == 128, "
                 f"got head_dim={head_dim}, head_dim_v={head_dim_v}"
@@ -678,12 +684,14 @@ def _make_dualwave_swp_fp8_traits(
     smem_k_pad = 16 // elem_bytes
 
     # Eight padded stripes avoid the BN64 wide K reader's two-way bank conflicts.
-    k_stripes = 8 if body_variant == "conventional_bn64" else num_waves
+    # BN64 keeps one band over the whole head dim: one stripe per 16-byte head-dim chunk (k_stripe_layout).
+    k_stripes = head_dim // 16 if body_variant == "conventional_bn64" else num_waves
+    k_band_width = head_dim if body_variant == "conventional_bn64" else 128
     rows_per_wave_dma = -(-block_n // k_stripes)
     k_band_chunk, k_band_base, k_band_line_stride, k_band_global_d = [], [], [], []
     _off, _cursor = 0, 0
     while _off < head_dim:
-        chunk = min(128, head_dim - _off)
+        chunk = min(k_band_width, head_dim - _off)
         line_stride = rows_per_wave_dma * chunk + smem_k_pad
         k_band_chunk.append(chunk)
         k_band_base.append(_cursor)
@@ -768,6 +776,7 @@ def _make_dualwave_swp_fp8_traits(
         K_BAND_CHUNK=tuple(k_band_chunk),
         K_BAND_BASE=tuple(k_band_base),
         K_BAND_LINE_STRIDE=tuple(k_band_line_stride),
+        K_STRIPES=k_stripes,
         K_BAND_GLOBAL_D=tuple(k_band_global_d),
         K_WS_BAND=tuple(k_ws_band),
         K_WS_OFF=tuple(k_ws_off),

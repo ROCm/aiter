@@ -150,13 +150,18 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
         rocdl.s_waitcnt(lgkmcnt=0)
         # Raw rocdl op (see above): no sched_barrier wrapper in FlyDSL 0.5.0.
         rocdl.sched_barrier(0)
-        # Read map: lane = 16-byte chunk c of the row + 16 * row-in-store hl0, so one dwordx4 store covers 4 rows.
-        read_crd = fx.idx2crd(fx.Int32(self.lane), fx.make_layout((16, 4), (1, 16)))
+        # Read map: lane = 16-byte chunk c of the row + chunks * row-in-store hl0, so one dwordx4 store covers
+        # rows_per_store rows (4 at D128, 2 at D256).
+        chunks = traits.HEAD_DIM_V * 2 // 16
+        rows_per_store = traits.WARP_SIZE // chunks
+        read_crd = fx.idx2crd(
+            fx.Int32(self.lane), fx.make_layout((chunks, rows_per_store), (1, chunks))
+        )
         c = fx.Int32(read_crd[0].unpack())
         hl0 = fx.Int32(read_crd[1].unpack())
         vals = []
-        for i in range_constexpr(traits.ROWS_PER_WAVE // 4):
-            r_row = wave_row0 + fx.Int32(4 * i) + hl0
+        for i in range_constexpr(traits.ROWS_PER_WAVE // rows_per_store):
+            r_row = wave_row0 + fx.Int32(rows_per_store * i) + hl0
             off = fx.Int32(fx.get_scalar(fx.crd2idx((r_row, c), o_stage)))
             vals.append(
                 fx.ptr_load(
@@ -168,8 +173,8 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
         # row 4i and hl0 adds to its head with no carry; the row-4i coordinate is compile-time.
         packed = fx.make_layout((G, traits.ROWS_PER_WAVE // G), (1, G))
         tok0 = self.q_start + self.wave_id_uni * (traits.ROWS_PER_WAVE // G)
-        for i in range_constexpr(traits.ROWS_PER_WAVE // 4):
-            head_tok = fx.idx2crd(4 * i, packed)
+        for i in range_constexpr(traits.ROWS_PER_WAVE // rows_per_store):
+            head_tok = fx.idx2crd(rows_per_store * i, packed)
             head = fx.Index(hl0) + fx.Index(head_tok[0].unpack())
             o_global = (
                 (self.q_tok_base + tok0 + fx.Index(head_tok[1].unpack()))
