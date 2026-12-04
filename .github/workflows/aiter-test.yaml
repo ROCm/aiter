@@ -1342,6 +1342,7 @@ jobs:
           --group-add $(getent group render | cut -d: -f3) \
           --group-add $(getent group video | cut -d: -f3) \
           -e TRITON_WHEEL_DIR=/workspace/triton_wheels \
+          -e MORI_FLUSH_L2_ON_UNCACHED_FREE=1 \
           -v "${{ github.workspace }}:/workspace" \
           -w /workspace \
           --name aiter_test \
@@ -1424,9 +1425,51 @@ jobs:
             pip install tabulate
             pip install '${AITER_WHEEL_PATH}'
             pip show amd-aiter
-            pip install 'amd-mori==1.2.5'
-            pip show amd-mori
+            # Experiment: the mori nightly carries #944 (VF SDMA engines) and #1133
+            # (MORI_FLUSH_L2_ON_UNCACHED_FREE); 1.2.5 has neither. One distribution
+            # owns the mori/ package, so drop the release if the image has it.
+            pip uninstall -y amd-mori || true
+            pip install 'amd-mori-nightly==1.2.6.dev20261203'
+            pip show amd-mori-nightly
           "
+
+      - name: Mori smoke A/B (MORI_FLUSH_L2_ON_UNCACHED_FREE)
+        # Experiment, reports only: cco_window has failed "load from rank N differs"
+        # in about 1 in 5 multi-GPU jobs on 1.2.5. If that is stale L2 lines of the
+        # uncached memory a previous case freed, the flush should remove it.
+        timeout-minutes: 60
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          rounds=10
+          declare -A fails=([0]=0 [1]=0)
+          failed_runs=""
+          for i in $(seq 1 ${rounds}); do
+            for flush in 0 1; do
+              echo "==== A/B round ${i}/${rounds} MORI_FLUSH_L2_ON_UNCACHED_FREE=${flush}"
+              if ! docker exec -w /workspace -e MORI_FLUSH_L2_ON_UNCACHED_FREE=${flush} aiter_test \
+                  timeout 10m python3 op_tests/multigpu_tests/test_mori_smoke.py \
+                  --cases shmem ep cco_sdma cco_window > mori_ab_run.log 2>&1; then
+                fails[${flush}]=$(( fails[${flush}] + 1 ))
+                why=$(grep -hoE "mori smoke FAILED: .*|(load from rank [0-9]+ differs|peer stores did not land)" mori_ab_run.log | sort -u | tr '\n' ' ')
+                failed_runs="${failed_runs}| ${i} | ${flush} | ${why:-exit status only} |"$'\n'
+              fi
+              cat mori_ab_run.log >> mori_ab.log
+            done
+          done
+          {
+            echo "### Mori smoke A/B over ${rounds} rounds (amd-mori-nightly 1.2.6.dev20261203)"
+            echo "| MORI_FLUSH_L2_ON_UNCACHED_FREE | failed runs |"
+            echo "|---|---|"
+            echo "| 0 | ${fails[0]}/${rounds} |"
+            echo "| 1 | ${fails[1]}/${rounds} |"
+            if [ -n "${failed_runs}" ]; then
+              echo
+              echo "| round | flush | failure |"
+              echo "|---|---|---|"
+              printf '%s' "${failed_runs}"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Mori smoke test
         timeout-minutes: 30
