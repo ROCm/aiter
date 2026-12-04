@@ -40,16 +40,127 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-@compile_ops("module_smoothquant")
+# Row lengths the HIP smooth quant kernel serves. Outside them it aborts the
+# process (longer rows) or writes wrong values and past the end of the output
+# (row length not a multiple of 4), so the interfaces refuse first.
+_SMOOTHQUANT_MAX_COLS = 8192
+
+
+def _smoothquant_operands(
+    name: str,
+    out: Tensor,
+    input: Tensor,
+    x_scale: Tensor,
+    y_scale: Tensor,
+    topk_ids: Tensor | None = None,
+) -> tuple[Tensor, Tensor] | None:
+    """Check the arguments of a smoothquant interface and return ``input`` as
+    [tokens, n] and the rows of ``out`` to write as [rows, n] (rows is tokens,
+    times topk when ``topk_ids`` is given); None when there is no row to
+    quantize. Like the CK kernels these interfaces replaced, ``input`` is
+    taken as ``numel / n`` rows whatever its shape, and ``out`` and
+    ``y_scale`` may be larger than what is written."""
+    # The HIP kernel aborts the process on any other input / out dtype (or
+    # takes a uint8 out for fp4), so refuse here.
+    if input.dtype not in (dtypes.fp16, dtypes.bf16):
+        raise RuntimeError(
+            f"{name}: only fp16 and bf16 input is supported, got {input.dtype}"
+        )
+    if out.dtype not in (dtypes.i8, dtypes.fp8):
+        raise RuntimeError(
+            f"{name}: only int8 and fp8 ({dtypes.fp8}) out is supported, "
+            f"got {out.dtype}"
+        )
+    # The kernel reads and writes these as fp32 / int32 whatever their dtype.
+    for arg, t, dtype in (
+        ("x_scale", x_scale, dtypes.fp32),
+        ("y_scale", y_scale, dtypes.fp32),
+        ("topk_ids", topk_ids, dtypes.i32),
+    ):
+        if t is not None and t.dtype != dtype:
+            raise RuntimeError(f"{name}: {arg} must be {dtype}, got {t.dtype}")
+    n = input.shape[-1]
+    if n > _SMOOTHQUANT_MAX_COLS or n % 4 != 0:
+        raise ValueError(
+            f"{name}: unsupported row length {n}: the last dim of input must be "
+            f"a multiple of 4 and at most {_SMOOTHQUANT_MAX_COLS}"
+        )
+    if input.numel() == 0:
+        return None
+    tokens = input.numel() // n
+    rows = tokens
+    if topk_ids is not None:
+        if topk_ids.dim() < 2 or topk_ids.numel() != tokens * topk_ids.shape[1]:
+            raise ValueError(
+                f"{name}: topk_ids must be [{tokens}, topk], "
+                f"got {tuple(topk_ids.shape)}"
+            )
+        rows = topk_ids.numel()
+        if rows == 0:
+            return None
+    try:
+        out_rows = out.view(-1, n)
+    except RuntimeError:
+        out_rows = None
+    if out_rows is None or out_rows.shape[0] < rows:
+        raise ValueError(
+            f"{name}: out must hold {rows} rows of {n} elements, got shape "
+            f"{tuple(out.shape)} with stride {tuple(out.stride())}"
+        )
+    if y_scale.numel() < rows:
+        raise ValueError(
+            f"{name}: y_scale must hold {rows} elements, got {y_scale.numel()}"
+        )
+    return input.reshape(tokens, n), out_rows[:rows]
+
+
 def smoothquant_fwd(
     out: Tensor, input: Tensor, x_scale: Tensor, y_scale: Tensor
-) -> None: ...
+) -> None:
+    """Per-token smooth quant of ``input`` ([m, n], fp16 / bf16) into ``out``:
+    ``input * x_scale`` ([n], fp32) quantized with one fp32 scale per row,
+    written to ``y_scale`` ([m]). ``out`` is int8 or fp8 and may have padded
+    rows. Served by the HIP kernel of ``smooth_per_token_scaled_quant``."""
+    operands = _smoothquant_operands("smoothquant_fwd", out, input, x_scale, y_scale)
+    if operands is None:
+        return
+    rows_in, rows_out = operands
+    smooth_per_token_scaled_quant(rows_out, rows_in, y_scale, x_scale)
 
 
-@compile_ops("module_smoothquant")
 def moe_smoothquant_fwd(
     out: Tensor, input: Tensor, x_scale: Tensor, topk_ids: Tensor, y_scale: Tensor
-) -> None: ...
+) -> None:
+    """Per-token smooth quant of ``input`` ([tokens, n], fp16 / bf16) once per
+    expert slot: row ``k * tokens + t`` of ``out`` ([topk * tokens, n], int8 or
+    fp8) is ``input[t] * x_scale[topk_ids[t, k]]`` quantized, with its fp32
+    scale in ``y_scale``. Served by the HIP kernel of
+    ``smooth_per_token_scaled_quant``, which spreads the output rows over the
+    GPU; ``moe_smooth_per_token_scaled_quant_v1`` writes the same bytes but
+    walks the slots of a token one after the other."""
+    operands = _smoothquant_operands(
+        "moe_smoothquant_fwd", out, input, x_scale, y_scale, topk_ids
+    )
+    if operands is None:
+        return
+    rows_in, rows_out = operands
+    tokens, n = rows_in.shape
+    topk = topk_ids.shape[1]
+    if not rows_out.is_contiguous():
+        raise ValueError(
+            f"moe_smoothquant_fwd: out must be contiguous, got stride "
+            f"{tuple(out.stride())}"
+        )
+    # input as [tokens, topk, n] without a copy, out as the [tokens, topk, n]
+    # view of its [topk, tokens, n] memory: the kernel then writes slot k of
+    # token t, and its scale, at row k * tokens + t.
+    smooth_per_token_scaled_quant(
+        rows_out.view(topk, tokens, n).transpose(0, 1),
+        rows_in.unsqueeze(1).expand(-1, topk, -1),
+        y_scale,
+        x_scale,
+        topk_ids.contiguous(),
+    )
 
 
 # following are pure torch implement
