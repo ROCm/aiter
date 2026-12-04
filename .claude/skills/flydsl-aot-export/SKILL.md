@@ -298,4 +298,7 @@ or `tensor_shim.py`, and after a FlyDSL pin bump.
   workers, not beside inference.
 - A launch builds the entry it misses (see above), so a launcher no replay
   covers pays one build per shape in its first process; add its shapes to a
-  replay under `aiter/aot/flydsl/` when converting it.
+  replay under `aiter/aot/flydsl/` when converting it. Unless a build runs
+  that replay (`common.AOT_MODULES`: MoE and GEMM), list it with the caches it
+  fills in `WARM_UP_MODULES` in `sources.py`, so the first launch that misses
+  an entry runs it for the device.
