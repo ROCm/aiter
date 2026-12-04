@@ -5309,16 +5309,24 @@ def get_2stage_cfgs(
         and activation == ActivationType.Silu
     )
     cfg_name1 = str(cfg.get("kernelName1", "")) if cfg is not None else ""
+    # The block-scaled prefill Gate/Up clamps a SiLU; the block-scaled batch-1
+    # kernels do not.
+    blockscale_prefill_row = False
     if (
         gfx == "gfx942"
         and q_type == QuantType.per_1x128
         and q_dtype_w == dtypes.fp8
         and cfg_name1.startswith("impl__flydsl_gfx942__")
     ):
+        from aiter.ops.flydsl.fused_moe_gfx942 import row_config
+
+        blockscale_prefill_row = row_config(cfg_name1).use_prefill
         # A call the row's FlyDSL kernels cannot run takes the CK block-scale
         # pair as its tuned row, and from here on is a tuned CK call.
         row_unsupported = None
-        if is_ep:
+        if clamp_silu_limit and not blockscale_prefill_row:
+            row_unsupported = "swiglu_limit (the batch-1 kernels do not clamp)"
+        elif is_ep:
             row_unsupported = "expert_mask"
         elif _two_stage_only:
             # fused_moe_prepare_stage2 / fused_moe_run_stage2 need a separate
@@ -5354,18 +5362,12 @@ def get_2stage_cfgs(
             cfg = ck_cfg
             kn1, kn2 = cfg["kernelName1"], cfg["kernelName2"]
             cfg_name1 = kn1
-    # <M>_<N>_<K>_<use_prefill>[_<batch-1>] of a gfx942 FlyDSL row.
-    gfx942_tile = cfg_name1.rpartition("__")[2].partition(":")[0].split("_")
+            blockscale_prefill_row = False
     flydsl_gfx942_row = (
         gfx == "gfx942"
         and q_dtype_w == dtypes.fp8
         and cfg_name1.startswith("impl__flydsl_gfx942__")
-        and (
-            q_type == QuantType.per_Token
-            # The block-scaled prefill Gate/Up clamps too; the block-scaled
-            # batch-1 kernels do not.
-            or (q_type == QuantType.per_1x128 and gfx942_tile[3:] == ["True"])
-        )
+        and (q_type == QuantType.per_Token or blockscale_prefill_row)
     )
     if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)

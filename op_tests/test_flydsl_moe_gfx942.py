@@ -446,6 +446,29 @@ def test_block_scale_dispatch():
         ):
             got = block_scale_dispatch(token, shape, act, doweight, **options)
             assert got == ck, (token, shape, options, got)
+    # A clamped SiLU (swiglu_limit): the prefill pipelines clamp and keep their
+    # row, with or without a row count; the batch-1 / direct rows do not clamp
+    # and take the CK pair, whose stage 1 does. GELU ignores the limit.
+    prefill16 = block_scale_dispatch(512, wide, silu, True)
+    assert Config.from_string(prefill16).use_prefill
+    for options in ({}, {"has_num_local_tokens": True}):
+        assert (
+            block_scale_dispatch(512, wide, silu, True, swiglu_limit=7.0, **options)
+            == prefill16
+        )
+    for token in (1, 2, 8):
+        direct = block_scale_dispatch(token, wide, silu, True)
+        assert not Config.from_string(direct).use_prefill, (token, direct)
+        got = block_scale_dispatch(token, wide, silu, True, swiglu_limit=7.0)
+        assert got == ck_block_scale_pair(16, "silu", True), (token, got)
+        assert block_scale_dispatch(token, wide, silu, True, swiglu_limit=0.0) == direct
+    direct = block_scale_dispatch(1, wider, gelu, True)
+    assert block_scale_dispatch(1, wider, gelu, True, swiglu_limit=7.0) == direct
+    # num_local_tokens alone keeps a block-scale row (see
+    # test_num_local_tokens_dispatch for the other families).
+    assert block_scale_dispatch(1, wide, silu, True, has_num_local_tokens=True) == (
+        block_scale_dispatch(1, wide, silu, True)
+    )
 
 
 def test_gelu_doweight_dispatch():

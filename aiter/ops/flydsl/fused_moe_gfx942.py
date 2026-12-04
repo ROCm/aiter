@@ -216,6 +216,12 @@ _QUANT_TYPE_STR = {
 _parse_config = lru_cache(maxsize=256)(Config.from_string)
 
 
+def row_config(kernel_name: str) -> Config:
+    """The Config of a tuned row's ``impl__flydsl_gfx942__<config>`` kernel
+    name, for dispatch code that asks what the row's pipeline can run."""
+    return _parse_config(kernel_name.rpartition("__")[2])
+
+
 @lru_cache(maxsize=1024)
 def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type):
     """The config and the problem of a call, parsed and checked once per shape."""
