@@ -313,9 +313,10 @@ def test_config_strings():
 
 
 def test_num_local_tokens_dispatch():
-    """A FlyDSL row keeps a call with num_local_tokens. A clamped SiLU whose
-    inter_dim CK cannot clamp (not a multiple of 128) and no FlyDSL row in use
-    takes the FlyDSL default for its token count."""
+    """With num_local_tokens a row of another family than per_1x128 keeps its
+    FlyDSL row only under a clamped SiLU. A clamped SiLU whose inter_dim CK
+    cannot clamp (not a multiple of 128) and no FlyDSL row in use takes the
+    FlyDSL default for its token count."""
     configs = Path(aiter.__file__).parent / "configs/model_configs"
     qwen_csv = configs / "qwen3_5_35b_fp8_ptpc_tuned_fmoe.csv"
     qwen, v41 = (2048, 512, 257, 9), (5120, 576, 385, 7)
@@ -348,7 +349,7 @@ def test_num_local_tokens_dispatch():
     # The row differs from the default, so keeping it and falling back differ.
     row = flydsl("64_256_128_True:default:0")
     assert kernel(qwen, 1024, None, False) == row
-    assert kernel(qwen, 1024, None, True) == row
+    assert kernel(qwen, 1024, None, True) is None
     assert kernel(qwen, 1024, 10.0, True) == row
     for token, config in (
         (1, "16_16_16_False:default:0"),
@@ -371,8 +372,8 @@ def test_num_local_tokens_dispatch():
 
 
 def test_gelu_doweight_dispatch():
-    """A FlyDSL row keeps a doweight_stage1 call, with or without
-    num_local_tokens, and a GELU call only when it is tuned for GELU: a SiLU
+    """A FlyDSL row keeps a doweight_stage1 call (not with num_local_tokens:
+    this is a per-tensor row), and a GELU call only when it is tuned for GELU: a SiLU
     row found through the act_type-agnostic table keeps the default heuristics.
     aiter.moev2 makes the same choices."""
     configs = Path(aiter.__file__).parent / "configs/model_configs"
@@ -420,7 +421,7 @@ def test_gelu_doweight_dispatch():
                 assert kernel(1, ActivationType.Gelu, False) is None
                 assert kernel(2, ActivationType.Gelu, False) == direct
                 assert kernel(4, ActivationType.Silu, True) == direct
-                assert kernel(4, ActivationType.Silu, True, True) == direct
+                assert kernel(4, ActivationType.Silu, True, True) is None
                 assert kernel(1, ActivationType.Gelu, False, True) is None
             finally:
                 get_2stage_cfgs.cache_clear()

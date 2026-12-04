@@ -10,7 +10,7 @@ Please do not modify this code without coordinating with the moev2 owners (@qli8
 aiter/moev2/README.md.
 """
 
-from aiter import ActivationType, dtypes
+from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe_registry import FusedMoeImplResolutionError, resolve_fused_moe_impl
 from aiter.ops.flydsl.moe_common import GateMode
 
@@ -39,7 +39,8 @@ class WholeGraph(Segment):
     def check_row(self, p, row, kernel_name1=""):
         if kernel_name1.startswith("impl__flydsl_"):
             # As in fused_moe.get_2stage_cfgs: the gfx942 backend also runs
-            # num_local_tokens and doweight_stage1, and GELU on a row tuned for it.
+            # doweight_stage1, GELU on a row tuned for it, and num_local_tokens on
+            # its block-scale (per_1x128) rows.
             gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
             gfx942_gelu_row = (
                 gfx942_impl
@@ -59,7 +60,9 @@ class WholeGraph(Segment):
                 unsupported = "stage2_scatter"
             elif "act_scales" in p.features:
                 unsupported = "prequantized activations"
-            elif "num_local_tokens" in p.features and not gfx942_impl:
+            elif "num_local_tokens" in p.features and not (
+                gfx942_impl and p.quant_type == QuantType.per_1x128
+            ):
                 unsupported = "num_local_tokens"
             elif p.layout.hidden_pad or p.layout.intermediate_pad:
                 unsupported = "hidden/intermediate padding"

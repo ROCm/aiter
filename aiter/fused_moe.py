@@ -5328,9 +5328,10 @@ def get_2stage_cfgs(
         and activation == ActivationType.Silu
     )
     if full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
-        # The gfx942 backend also runs num_local_tokens and doweight_stage1, and
-        # GELU on a row tuned for it: a row of another activation, found through
-        # the act_type-agnostic table, keeps the default heuristics.
+        # The gfx942 backend also runs doweight_stage1, and GELU on a row tuned
+        # for it: a row of another activation, found through the act_type-agnostic
+        # table, keeps the default heuristics. It takes num_local_tokens on its
+        # block-scale (per_1x128) rows and under a clamped SiLU.
         gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
         gfx942_gelu_row = (
             gfx942_impl
@@ -5351,7 +5352,9 @@ def get_2stage_cfgs(
             unsupported = "stage2_scatter"
         elif has_activation_scales:
             unsupported = "prequantized activations"
-        elif has_num_local_tokens and not gfx942_impl:
+        elif has_num_local_tokens and not (
+            clamped_silu or (gfx942_impl and q_type == QuantType.per_1x128)
+        ):
             unsupported = "num_local_tokens"
         elif hidden_pad or intermediate_pad:
             unsupported = "hidden/intermediate padding"
