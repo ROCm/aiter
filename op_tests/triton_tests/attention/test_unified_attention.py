@@ -1164,30 +1164,43 @@ def test_triton_unified_attn_sw_split_no_sinks(seq_lens, num_heads, block_size):
 
 
 @pytest.mark.parametrize(
-    "max_seqlen_q, num_queries_per_kv, sliding_window, short_q_max_rows, expected",
+    "max_seqlen_q, num_queries_per_kv, sliding_window, drop_key, expected",
     [
-        (1, 8, 0, 64, 16),  # decode keeps the tuned block
-        (7, 8, 0, 64, 64),  # 56 rows: one 64-row block
-        (8, 8, 0, 64, 64),
-        (9, 8, 0, 64, 16),  # 72 rows exceed the cap
-        (7, 8, 256, 64, 16),  # sliding window keeps the tuned block
-        (7, 8, 0, 0, 16),  # entry without SHORT_Q_MAX_ROWS
-        (3, 2, 0, 64, 16),  # 6 rows already fit the tuned block
-        (4, 32, 0, 64, 32),  # GQA 32 floors at 32; 128 rows exceed the cap
+        (1, 8, 0, False, 16),  # decode keeps the tuned block
+        (7, 8, 0, False, 64),  # 56 rows: one 64-row block
+        (8, 8, 0, False, 64),
+        (9, 8, 0, False, 16),  # 72 rows exceed the cap
+        (7, 8, 256, False, 16),  # sliding window keeps the tuned block
+        (7, 8, 0, True, 16),  # entry without SHORT_Q_MAX_ROWS
+        (3, 2, 0, False, 16),  # 6 rows already fit the tuned block
+        (4, 32, 0, False, 32),  # GQA 32 floors at 32; 128 rows exceed the cap
     ],
 )
 def test_triton_3d_block_m_short_query(
-    max_seqlen_q, num_queries_per_kv, sliding_window, short_q_max_rows, expected
+    max_seqlen_q, num_queries_per_kv, sliding_window, drop_key, expected
 ):
     params = SimpleNamespace(
-        all_decode=max_seqlen_q == 1,
-        sliding_window=sliding_window,
+        head_size=128,
+        head_size_v=128,
         max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=110000,
+        sliding_window=sliding_window,
+        shuffled_kv_cache=False,
+        q_dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        block_size=16,
         num_queries_per_kv=num_queries_per_kv,
+        all_decode=max_seqlen_q == 1,
+        num_2d_prgms=1,
+        num_sms=1,
     )
-    config = {"BLOCK_M": 16}
-    if short_q_max_rows:
-        config["SHORT_Q_MAX_ROWS"] = short_q_max_rows
+    config = get_unified_attention_config(
+        "attn_3d", params, backend="triton", arch="gfx942"
+    )
+    assert config["BLOCK_M"] == 16
+    assert config.get("SHORT_Q_MAX_ROWS") == 64
+    if drop_key:
+        del config["SHORT_Q_MAX_ROWS"]
     assert _triton_3d_block_m(params, config) == expected
 
 
