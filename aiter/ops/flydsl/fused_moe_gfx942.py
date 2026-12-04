@@ -115,7 +115,20 @@ class Config:
             if 2 * self.BLOCK_M * self.BLOCK_K + scale_bytes > 64 * 1024:
                 return "per_1x128 Gate/Up exceeds the 64 KiB LDS capacity"
         elif problem.quant_type == "per_1x128":
-            return "per_1x128 requires the prefill pipeline with BLOCK_K=128"
+            # Without the prefill pipeline only the batch-1 kernels fold them.
+            if problem.batch != 1 and not self.use_batch1_algorithm:
+                return (
+                    "per_1x128 requires the prefill pipeline with BLOCK_K=128 "
+                    "or the batch-1 kernels"
+                )
+            if problem.inter_dim % 128 or problem.model_dim % 128:
+                return "per_1x128 block scales require dimensions divisible by 128"
+            # Down keeps each route's rounded row and its partial result in LDS.
+            chunks = -(-problem.inter_dim // (16 * 64)) * 64
+            groups = -(-problem.inter_dim // (128 * 4)) * 4
+            row = max(problem.inter_dim + 64, 2 * chunks)
+            if problem.topk * (4 * groups + 2 * row + 4 * 64) > 64 * 1024:
+                return "block-scaled batch-1 Down exceeds the 64 KiB LDS capacity"
         if self.down_path != "default":
             if self.BLOCK_M != 64:
                 return "specialized Down paths require unchanged M64 Gate/Up metadata"
@@ -703,6 +716,10 @@ def _run_batch1(
     # unless it takes the routing weights in that argument (doweight_stage1).
     fused_down_clear = problem.model_dim == problem.hidden_dim and not doweight_stage1
     allocate_output = torch.empty if fused_down_clear else torch.zeros
+    if problem.quant_type == "per_1x128":
+        # The block-scaled Down stores every output row; it adds to nothing.
+        fused_down_clear = False
+        allocate_output = torch.empty
     cur_out = allocate_output(
         [problem.batch, problem.model_dim],
         dtype=hidden_states.dtype,
@@ -710,6 +727,9 @@ def _run_batch1(
     )
     route_count = problem.batch * problem.topk
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
+    # The block-scaled kernels compare each id with the expert count and skip
+    # a route at or past it, as the sorted paths' moe_sorting drops it.
+    experts = problem.experts if problem.quant_type == "per_1x128" else None
     gateup_kernel = _get_compiled_kernel.lazy(
         N=problem.gateup_dim,
         K=problem.hidden_dim,
@@ -720,7 +740,7 @@ def _run_batch1(
         BLOCK_TILE_SIZE_N=32,
         stage="gateup",
         alg="batch1",
-        E=None,
+        E=experts,
         activation_str=activation_str,
         swiglu_limit=swiglu_limit,
         fused_down_clear=fused_down_clear,
@@ -751,7 +771,7 @@ def _run_batch1(
         BLOCK_TILE_SIZE_N=64,
         stage="down",
         alg="batch1",
-        E=None,
+        E=experts,
         has_num_local_tokens=has_num_local_tokens,
     )
     launch_compiled(
@@ -969,6 +989,9 @@ def run_flydsl_moe_gfx942(
             w2_scale.shape,
             w2_scale.dtype,
         )
+        if not config.use_prefill and (activation_str == "swiglu" or swiglu_limit):
+            # The block-scaled batch-1 kernels have no clamped SiLU.
+            raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
     if config.use_prefill:
         return _run_prefill(
             hidden_states,

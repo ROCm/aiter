@@ -92,6 +92,23 @@ def compile_moe_gemm2(
         class SharedStorage:
             sorted_lds: fx.Array[fx.Int32, 256, 16]
 
+    if alg == "batch1" and weight_quant_type == "per_1x128":
+        assert N % 128 == 0, "block-scaled Down requires model_dim divisible by 128"
+        assert BLOCK_TILE_SIZE_N == 64 and N % BLOCK_TILE_SIZE_N == 0
+        # One wave per route of a token: each keeps its a2 row in LDS.
+        a_scale_lds_size, a_lds_size = fxh.block_scale_lds_sizes(K, 64, TILE_K)
+        block_scale_lds_bytes = TOPK * (4 * a_scale_lds_size + 2 * a_lds_size + 4 * 64)
+        assert block_scale_lds_bytes <= 64 * 1024, (
+            f"block-scaled batch1 Down needs {block_scale_lds_bytes} B of LDS "
+            f"(K={K}, TOPK={TOPK})"
+        )
+
+        @fx.struct
+        class BlockScaleStorage:
+            a_scale_lds: fx.Array[fx.Float32, TOPK * a_scale_lds_size, 16]
+            a_lds: fx.Array[fx.BFloat16, TOPK * a_lds_size, 16]
+            c_reduce_lds: fx.Array[fx.Float32, TOPK * 64, 16]
+
     if weight_dtype == "bf16":
         weight_dtype = fx.BFloat16
     elif weight_dtype == "fp8":
@@ -318,6 +335,9 @@ def compile_moe_gemm2(
             # Rows at and past the count (CUDA-graph padding) run no route.
             num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
             expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
+        if const_expr(E is not None):
+            # An id at or past the expert count is no route, as sorting drops it.
+            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
         topk_weight = arg_p_topk_weights[route_idx]
         # Routing gives pad rows expert -1, which sorting would drop.
         if expert_id >= 0:
@@ -366,6 +386,122 @@ def compile_moe_gemm2(
                         reg_vec = c_src[None, m, n].load()
                         ptr_base = fx.get_iter(c_dst[None, m, n, 0])
                         fxh.atomic_add_bf16(ptr_base, reg_vec)
+
+    @flyc.kernel
+    def moe_2stage_down_batch1_blockscale(
+        p_input: fx.Pointer,
+        p_weight: fx.Pointer,
+        p_output: fx.Pointer,
+        p_topk_ids: fx.Pointer,
+        p_topk_weights: fx.Pointer,
+        p_w_scale: fx.Pointer,
+        p_num_local_tokens: fx.Pointer,
+    ):
+        # One workgroup per token and 64 output channels, one wave per route:
+        # the routes meet in FP32 and the output is stored once, without
+        # atomics, so the caller need not clear it.
+        tid = gpu.thread_idx.x
+        lane = tid % 64
+        slot = fx.Int32(tid) // 64
+        blk_n = gpu.block_idx.x
+        batch_idx = gpu.block_idx.z
+        route_idx = batch_idx * TOPK + slot
+
+        arg_p_input = fx.make_view(
+            fxh._as_ptr(p_input) + fx.Int64(route_idx) * K,
+            fx.make_layout((BLOCK_TILE_SIZE_M, K), (0, 1)),
+        )
+        p_weight = fx.recast_iter(fx.Uint8, fxh._as_ptr(p_weight))
+        arg_p_topk_ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_topk_ids))
+        arg_p_topk_weights = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weights))
+        expert_id = arg_p_topk_ids[route_idx]
+        if const_expr(has_num_local_tokens):
+            # Rows at and past the count (CUDA-graph padding) run no route.
+            num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
+            expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
+        if const_expr(E is not None):
+            # An id at or past the expert count is no route, as sorting drops it.
+            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
+        # A pad route (expert -1) runs expert 0 and adds zeros: every wave
+        # must reach the barriers.
+        is_route = expert_id >= 0
+        topk_weight = fx.Float32(arg_p_topk_weights[route_idx])
+        expert_id = is_route.select(expert_id, fx.Int32(0))
+        arg_p_weight = _make_down_weight_view(p_weight, expert_id)
+
+        lds = fx.SharedAllocator().allocate(BlockScaleStorage).peek()
+        a_scale_lds = lds.a_scale_lds.ptr + slot * a_scale_lds_size
+        a_lds = lds.a_lds.ptr + slot * a_lds_size
+        # a2 takes its per-1x128 e4m3 rounding here, not in a quant launch.
+        fxh.block_quant_to_lds(arg_p_input, K, a_scale_lds, a_lds, lane, 64)
+        block_scale = fxh.BlockScale(
+            a_lds,
+            a_scale_lds,
+            fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
+            + expert_id * ((N // 128) * (K // 128)),
+            lambda atom: (fx.Int32(blk_n) * BLOCK_TILE_SIZE_N + 16 * atom)
+            // fxh.BLOCK_SCALE_K,
+        )
+        c_frag = gemm_splitk(
+            BLOCK_TILE_SIZE_M,
+            BLOCK_TILE_SIZE_N,
+            TILE_K,
+            blk_n,
+            arg_p_input,
+            arg_p_weight,
+            None,
+            splitk_waves=1,
+            a_with_index=False,
+            block_scale=block_scale,
+            tid=lane,
+        )
+        # Lanes 0, 16, 32, 48 hold tile row 0: channels 16 n + 4 (lane // 16) + v.
+        quad = fx.Int32(lane) // 16
+        cp_atom_lds = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
+        c_lds = fx.logical_divide(
+            fx.make_view(lds.c_reduce_lds.ptr, fx.make_layout(TOPK * 64, 1)),
+            fx.make_layout(4, 1),
+        )
+        if lane % 16 == 0:
+            for n in range_constexpr(BLOCK_TILE_SIZE_N // 16):
+                dst = c_lds[None, slot * 16 + n * 4 + quad]
+                part = fx.make_fragment_like(dst)
+                weighted = c_frag[None, 0, n].load() * topk_weight
+                # A select, not a zero weight: a pad row may hold NaN.
+                part.store(
+                    Vec.from_elements(
+                        [
+                            is_route.select(weighted[i], fx.Float32(0.0))
+                            for i in range_constexpr(weighted.numel)
+                        ],
+                        fx.Float32,
+                    )
+                )
+                fx.copy(cp_atom_lds, part, dst)
+        gpu.barrier()
+        if (fx.Int32(tid) & (0x3FF & ~0x30)) == 0:
+            # Wave 0's four row-0 lanes add the routes up.
+            arg_p_output = fx.make_view(
+                fxh._as_ptr(p_output)
+                + (fx.Int64(batch_idx) * N + fx.Int64(blk_n) * BLOCK_TILE_SIZE_N),
+                fx.make_layout(BLOCK_TILE_SIZE_N, 1),
+            )
+            out_quads = fx.logical_divide(arg_p_output, fx.make_layout(4, 1))
+            cp_atom_w = fx.make_copy_atom(fx.UniversalCopy64b(), fx.BFloat16)
+            for n in range_constexpr(BLOCK_TILE_SIZE_N // 16):
+                src = c_lds[None, n * 4 + quad]
+                part = fx.make_fragment_like(src)
+                fx.copy(cp_atom_lds, src, part)
+                acc = part.load()
+                for route in range_constexpr(1, TOPK):
+                    src = c_lds[None, route * 16 + n * 4 + quad]
+                    part = fx.make_fragment_like(src)
+                    fx.copy(cp_atom_lds, src, part)
+                    acc += part.load()
+                dst = out_quads[None, n * 4 + quad]
+                out_frag = fx.make_fragment_like(dst)
+                out_frag.store(_f32_to_bf16(acc))
+                fx.copy(cp_atom_w, out_frag, dst)
 
     flyobj = fxh.FlyObjCache()
 
@@ -877,6 +1013,21 @@ def compile_moe_gemm2(
         CompilationContext.get_current()
         num_n_blocks = fxh.div_up(N, BLOCK_TILE_SIZE_N)
         batch_size = task_num // TOPK
+        if const_expr(weight_quant_type == "per_1x128"):
+            moe_2stage_down_batch1_blockscale(
+                p_input,
+                p_weight,
+                p_output,
+                p_topk_ids,
+                p_topk_weights,
+                p_w_scale,
+                p_num_local_tokens,
+            ).launch(
+                grid=(num_n_blocks, 1, batch_size),
+                block=(64 * TOPK, 1, 1),
+                stream=stream,
+            )
+            return
         moe_2stage_down_batch1(
             p_input,
             p_weight,
