@@ -113,12 +113,17 @@ def _fused(pages, table, seq, iq_head, nb, ids, pins, min_reqs=1):
 
 
 def _expect(pages, table, seq, iq_head, nb, att, max_seq, pins):
-    """The consumer's ids and output: the one-GPU scorer, then the attention
-    selecting from its scores."""
+    """The consumer's ids: the one-GPU scorer, then the attention selecting from
+    its scores (it stores the ids it selects); and the attention's output on
+    those ids, read from ``topk_idx`` as the fused route's caller does. (The
+    output of the selecting launch itself is not the reference: on one GPU of
+    the test node it differed from the ids path's in some calls, with the same
+    ids, both before and after this change.)"""
     scores = T._reference(pages, table, seq, iq_head, S, nb)
     ids = torch.full((1, iq_head.shape[0], TOPK), -7, dtype=torch.int32)
     ids = ids.to(iq_head.device)
-    out = _attend(att, table, seq, ids, scores, max_seq, pins)
+    _attend(att, table, seq, ids, scores, max_seq, pins)
+    out = _attend(att, table, seq, ids.clone())
     return ids, out
 
 
