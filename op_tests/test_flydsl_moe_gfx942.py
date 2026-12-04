@@ -371,6 +371,81 @@ def test_num_local_tokens_dispatch():
         assert kernel(v41, 1, limit, True) is None
 
 
+def block_scale_dispatch(token, shape, activation, doweight_stage1, **options):
+    """What get_2stage_cfgs resolves for a per_1x128 call of the shipped tuned
+    table at 80 CUs: the FlyDSL config string, or (CK stage-1 kernel, CK
+    stage-2 kernel, block_m)."""
+    env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
+    with patch.dict(os.environ, env, clear=True), patch(
+        "aiter.fused_moe.cfg_2stages", None
+    ), patch("aiter.fused_moe.get_cu_num", return_value=80), patch(
+        # Returns the chosen kernel name in place of its implementation.
+        "aiter.fused_moe.resolve_fused_moe_impl",
+        lambda name: name if name.startswith("impl__") else None,
+    ):
+        AITER_CONFIGS.get_config_file.cache_clear()
+        get_2stage_cfgs.cache_clear()
+        try:
+            metadata = get_2stage_cfgs(
+                token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+                QuantType.per_1x128, True, activation, doweight_stage1, 0, 0,
+                **options,
+            )  # fmt: skip
+        finally:
+            get_2stage_cfgs.cache_clear()
+            AITER_CONFIGS.get_config_file.cache_clear()
+    if metadata.full_impl is not None:
+        return metadata.full_impl.rpartition("__")[2]
+    return (
+        metadata.stage1.keywords["kernelName"],
+        metadata.stage2.keywords["kernelName"],
+        metadata.block_m,
+    )
+
+
+def ck_block_scale_pair(block_m, activation, doweight_stage1):
+    """The CK block-scale kernels the per_1x128 rows were tuned to before."""
+    tile = {16: "256x16x128x256_1x4", 64: "256x64x128x128_1x4"}[block_m]
+    version = {16: "v1", 64: "v3"}[block_m]
+    stem = f"{tile}_MulABScaleExpertWeightA8W8blkscale_{version}_Nswizzle0_Quant4"
+    weight = int(doweight_stage1)
+    return (
+        f"moe_ck2stages_gemm1_{stem}_MulRoutedWeight{weight}_{activation}_F8_F8_B16",
+        f"moe_ck2stages_gemm2_{stem}_MulRoutedWeight{1 - weight}_F8_F8_B16",
+        block_m,
+    )
+
+
+def test_block_scale_dispatch():
+    """A per_1x128 call that its tuned FlyDSL row cannot run resolves to the CK
+    block-scale pair those rows were tuned to (its row block, not the untuned
+    default's), and every other call keeps the FlyDSL row."""
+    wide, wider, narrow = (7168, 256, 256, 8), (7168, 512, 256, 8), (4096, 384, 128, 8)
+    silu, gelu = ActivationType.Silu, ActivationType.Gelu
+    for token, shape, act, doweight in (
+        # Tuned token counts (callers round the batch up to one).
+        (1, wide, silu, True),
+        (512, wide, silu, True),
+        (2048, wide, gelu, False),
+        (256, wider, gelu, True),
+        (1024, narrow, silu, True),
+    ):
+        row = block_scale_dispatch(token, shape, act, doweight)
+        assert isinstance(row, str), (token, shape, row)
+        ck = ck_block_scale_pair(
+            64 if shape == narrow else 16, "silu" if act == silu else "gelu", doweight
+        )
+        # expert_mask (EP), and the options no gfx942 FlyDSL row takes.
+        for options in (
+            {"is_ep": True},
+            {"has_stage2_bias": True},
+            {"has_activation_scales": True},
+            {"is_shuffled": False},
+        ):
+            got = block_scale_dispatch(token, shape, act, doweight, **options)
+            assert got == ck, (token, shape, options, got)
+
+
 def test_gelu_doweight_dispatch():
     """A FlyDSL row keeps a doweight_stage1 call (not with num_local_tokens:
     this is a per-tensor row), and a GELU call only when it is tuned for GELU: a SiLU

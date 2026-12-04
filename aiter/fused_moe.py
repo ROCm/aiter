@@ -4645,6 +4645,31 @@ def _warn_untuned_flydsl(keys, fallback: str) -> None:
     )
 
 
+def _gfx942_blockscale_ck_cfg(cfg, inter_dim, activation, doweight_stage1):
+    """The CK block-scale 2-stage pair for a gfx942 per_1x128 call that its tuned
+    FlyDSL row cannot run, as a tuned config: the kernels these rows were tuned
+    to before they moved to FlyDSL (16-row blocks where the K-256 tile divides
+    inter_dim, else 64-row blocks), not the untuned default (64-row blocks from
+    33 tokens up). None when CK has no instance for the call."""
+    act = {ActivationType.Silu: "silu", ActivationType.Gelu: "gelu"}.get(activation)
+    if act is None or inter_dim % 128 != 0:
+        return None
+    if inter_dim % 256 == 0:
+        tile, block_m = "256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1", 16
+    else:
+        tile, block_m = "256x64x128x128_1x4_MulABScaleExpertWeightA8W8blkscale_v3", 64
+    weight1 = int(bool(doweight_stage1))
+    stem = f"{tile}_Nswizzle0_Quant4_MulRoutedWeight"
+    return dict(
+        cfg,
+        kernelName1=f"moe_ck2stages_gemm1_{stem}{weight1}_{act}_F8_F8_B16",
+        kernelName2=f"moe_ck2stages_gemm2_{stem}{1 - weight1}_F8_F8_B16",
+        block_m=block_m,
+        ksplit=0,
+        run_1stage=False,
+    )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic for
 # the kernel families its paths cover (per-tensor fp8 today): the tuned lookup, row
 # checks and log lines in aiter/moev2/dispatch/resolver.py, each default branch in
@@ -5280,6 +5305,47 @@ def get_2stage_cfgs(
         and activation == ActivationType.Silu
     )
     cfg_name1 = str(cfg.get("kernelName1", "")) if cfg is not None else ""
+    if (
+        gfx == "gfx942"
+        and q_type == QuantType.per_1x128
+        and q_dtype_w == dtypes.fp8
+        and cfg_name1.startswith("impl__flydsl_gfx942__")
+    ):
+        # A call the row's FlyDSL kernels cannot run takes the CK block-scale
+        # pair as its tuned row, and from here on is a tuned CK call.
+        row_unsupported = None
+        if is_ep:
+            row_unsupported = "expert_mask"
+        elif not (
+            is_shuffled if opus_weights_shuffled is None else opus_weights_shuffled
+        ):
+            row_unsupported = "weights not marked is_shuffled=True"
+        elif has_stage1_bias or has_stage2_bias:
+            row_unsupported = "per-expert bias"
+        elif input_dtype is not None and input_dtype != dtypes.bf16:
+            row_unsupported = f"activation dtype {input_dtype}"
+        elif has_stage2_scatter:
+            row_unsupported = "stage2_scatter"
+        elif has_activation_scales:
+            row_unsupported = "prequantized activations"
+        elif hidden_pad or intermediate_pad:
+            row_unsupported = "hidden/intermediate padding"
+        elif gate_mode is not GateMode.SEPARATED:
+            row_unsupported = f"gate mode {gate_mode.value!r}"
+        ck_cfg = (
+            _gfx942_blockscale_ck_cfg(cfg, inter_dim, activation, doweight_stage1)
+            if row_unsupported is not None
+            else None
+        )
+        if ck_cfg is not None:
+            logger.warning(
+                f"[fused_moe] FlyDSL block-scale config {cfg_name1!r} for {keys} "
+                f"does not run {row_unsupported}; using the CK block-scale pair "
+                f"(block_m={ck_cfg['block_m']})"
+            )
+            cfg = ck_cfg
+            kn1, kn2 = cfg["kernelName1"], cfg["kernelName2"]
+            cfg_name1 = kn1
     # <M>_<N>_<K>_<use_prefill>[_<batch-1>] of a gfx942 FlyDSL row.
     gfx942_tile = cfg_name1.rpartition("__")[2].partition(":")[0].split("_")
     flydsl_gfx942_row = (
