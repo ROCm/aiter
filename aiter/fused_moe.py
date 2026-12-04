@@ -119,7 +119,6 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _stage2_runtime_uses_route_reduce,
     _stage2_scratch,
     _stage2_uses_fp8_route_output,
-    _validate_flydsl_route_output_nbytes,
     stage2_uses_route_reduce,
 )
 from aiter.moev2.segments.mxmoe import (  # noqa: F401
@@ -1631,20 +1630,6 @@ def _fused_moe_impl(
         M,
         model_dim,
     )
-    uses_common_route_reduce = (
-        _is_flydsl_stage2(metadata.stage2) and runtime_stage2_reduce
-    )
-    if uses_common_route_reduce:
-        output_element_size = torch.empty((), dtype=dtype).element_size()
-        _validate_flydsl_route_output_nbytes(
-            _flydsl_route_output_nbytes(
-                metadata.stage2,
-                M,
-                topk,
-                model_dim,
-                output_element_size,
-            )
-        )
     prequantized_a1 = None
     prequantized_a1_scale = None
     # The a4w4 aux-sort families already fuse activation quantization into GEMM1,

@@ -40,15 +40,12 @@ from ..segments.ck import ck_moe_stage1
 from ..segments.ck_tile import cktile_moe_stage1, cktile_moe_stage2
 from ..segments.flydsl import (
     _can_reroute_mxfp4_to_flydsl,
-    _flydsl_route_output_nbytes,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_wrapper,
-    _is_flydsl_stage2,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
     _stage2_runtime_uses_route_reduce,
-    _validate_flydsl_route_output_nbytes,
 )
 from ..segments.mxmoe import (
     _is_mxfp4_inline_sort,
@@ -499,13 +496,6 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
     runtime_stage2_reduce = _stage2_runtime_uses_route_reduce(
         metadata.stage2, M, model_dim
     )
-    if _is_flydsl_stage2(metadata.stage2) and runtime_stage2_reduce:
-        output_element_size = torch.empty((), dtype=dtype).element_size()
-        _validate_flydsl_route_output_nbytes(
-            _flydsl_route_output_nbytes(
-                metadata.stage2, M, topk, model_dim, output_element_size
-            )
-        )
     prequantized_a1 = None
     prequantized_a1_scale = None
     m_indices = None

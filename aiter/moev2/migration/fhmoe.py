@@ -25,16 +25,11 @@ import os
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .. import paths
 from ..dispatch import overrides, tuned
-from ..segments.flydsl import (
-    _flydsl_route_output_nbytes,
-    _stage2_runtime_uses_route_reduce,
-)
 from ..segments.flydsl_fhmoe import (
     FlydslFhmoeGemm1,
     FlydslFhmoeGemm1Quant,
@@ -288,26 +283,6 @@ def _supports_mxfp8_fhmoe_config(
                 max_metadata = metadata
         if max_metadata is None:
             return False
-        if _stage2_runtime_uses_route_reduce(
-            max_metadata.stage2,
-            max_tokens,
-            model_dim,
-            force_reduce=force_reduce,
-            stage2_fp8=stage2_fp8,
-        ):
-            output_element_size = torch.empty((), dtype=dtype).element_size()
-            if (
-                _flydsl_route_output_nbytes(
-                    max_metadata.stage2,
-                    max_tokens,
-                    topk,
-                    model_dim,
-                    output_element_size,
-                    stage2_fp8=stage2_fp8,
-                )
-                > FHMOE_BUFFER_MAX_BYTES
-            ):
-                return False
     except _PROBE_ERRORS:
         return False
     return True

@@ -23,7 +23,7 @@ import torch
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes
-from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES, fhmoe_reduce_output_nbytes
+from aiter.fhmoe_contract import fhmoe_reduce_output_nbytes
 from aiter.ops.flydsl.moe_common import (
     GateMode,
     _flydsl_stage2_fp8_enabled,
@@ -165,14 +165,6 @@ def _flydsl_route_output_nbytes(
         model_dim,
         output_element_size,
     )
-
-
-def _validate_flydsl_route_output_nbytes(route_output_nbytes: int) -> None:
-    if route_output_nbytes > FHMOE_BUFFER_MAX_BYTES:
-        raise NotImplementedError(
-            "FlyDSL stage2 reduce output exceeds the current 32-bit "
-            f"buffer-addressing limit: {route_output_nbytes} bytes"
-        )
 
 
 def _normalize_bias_for_kernel(

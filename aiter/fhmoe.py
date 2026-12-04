@@ -27,9 +27,6 @@ from dataclasses import replace
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.fhmoe_contract import (
-    FHMOE_BUFFER_MAX_BYTES,
-)
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
@@ -199,8 +196,6 @@ def _supports_mxfp8_fhmoe_config(
 ) -> bool:
     try:
         from aiter.fused_moe import (
-            _flydsl_route_output_nbytes,
-            _stage2_runtime_uses_route_reduce,
             get_2stage_cfgs,
             get_padded_M,
         )
@@ -245,26 +240,6 @@ def _supports_mxfp8_fhmoe_config(
                 max_metadata = metadata
         if max_metadata is None:
             return False
-        if _stage2_runtime_uses_route_reduce(
-            max_metadata.stage2,
-            max_tokens,
-            model_dim,
-            force_reduce=force_reduce,
-            stage2_fp8=stage2_fp8,
-        ):
-            output_element_size = torch.empty((), dtype=dtype).element_size()
-            if (
-                _flydsl_route_output_nbytes(
-                    max_metadata.stage2,
-                    max_tokens,
-                    topk,
-                    model_dim,
-                    output_element_size,
-                    stage2_fp8=stage2_fp8,
-                )
-                > FHMOE_BUFFER_MAX_BYTES
-            ):
-                return False
     except (
         ImportError,
         KeyError,
