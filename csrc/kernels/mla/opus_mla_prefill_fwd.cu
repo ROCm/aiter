@@ -611,6 +611,9 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     const int H = kargs.H;
     const opus_mla_prefill_split_args split =
         opus_mla_prefill_split_buffers(partial_o, partial_max, partial_sum, N, H, num_splits);
+    AITER_CHECK(!kv_dma_layout || H <= 32,
+                "kv_dma_layout=True requires H <= 32 (only the 16mx1_16nx4 tile "
+                "implements the DMA path; 32mx4_32nx1 has no DMA variant)");
     if(N == 0)
         return;
 
@@ -632,17 +635,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         HIP_CALL_LAUNCH(hipGetLastError());
     };
 
-    if(kv_dma_layout)
+    if(H <= 32)
     {
-        // The prebuilt 32mx4_32nx1 code object only consumes the served layout;
-        // route all head counts to the in-tree DMA 16mx1_16nx4 kernel. This
-        // path targets H <= 32 with low-locality key selection; above 32 heads
-        // each 16-head block re-reads the key list, so served layout is faster.
-        launch_16mx1(std::true_type{});
-    }
-    else if(H <= 32)
-    {
-        launch_16mx1(std::false_type{});
+        // Only the 16mx1_16nx4 tile implements the DMA path; 32mx4_32nx1 only
+        // consumes the served layout, so H > 32 is rejected above.
+        if(kv_dma_layout)
+            launch_16mx1(std::true_type{});
+        else
+            launch_16mx1(std::false_type{});
     }
     else
     {

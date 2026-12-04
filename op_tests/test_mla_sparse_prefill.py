@@ -1032,7 +1032,7 @@ def run_mla_sparse_prefill(
                     ),
                 )
             )
-        if "opus_dma" in wanted and _get_gpu_arch() == "gfx950":
+        if "opus_dma" in wanted and _get_gpu_arch() == "gfx950" and h <= 32:
             # The opt-in DMA path: caches converted once up front, as a KV writer
             # emitting the DMA layout would leave them. ``opus`` reads the served layout.
             dma_inputs = dict(
@@ -1496,6 +1496,16 @@ def test_mla_sparse_prefill_v4_rejects_unavailable_dma(monkeypatch):
         (pa_sparse_prefill_fp8_opus, {"kv_dma_layout": True}),
     ):
         with pytest.raises(RuntimeError, match="kv_dma_layout"):
+            fn(*args, **kwargs)
+
+    # gfx950 only has the 16mx1_16nx4 DMA tile (H <= 32); H > 32 must reject.
+    monkeypatch.setattr(msp, "get_gfx_runtime", lambda: "gfx950")
+    for fn, kwargs in (
+        (mla_sparse_prefill_v4, {"backend": None, "kv_dma_layout": True}),
+        (mla_sparse_prefill_v4, {"backend": "opus", "kv_dma_layout": True}),
+        (pa_sparse_prefill_fp8_opus, {"kv_dma_layout": True}),
+    ):
+        with pytest.raises(RuntimeError, match="H <= 32"):
             fn(*args, **kwargs)
 
 

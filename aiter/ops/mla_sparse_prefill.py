@@ -309,9 +309,7 @@ _KV_SPLIT_FIT = {
 _ASM_V41_INITIAL_SPLIT_FIT = _SplitFit(64, 64, 1, tuple(range(2, 17)), 290, 0.045)
 
 
-def _opus_split_fit(
-    gfx: str, kernel: str, h: int, *, kv_dma_layout: bool = False
-) -> _SplitFit:
+def _opus_split_fit(gfx: str, kernel: str, h: int) -> _SplitFit:
     """The split-K fit of the ``kernel`` (v4_a16w16, v4_a8w8, v41_a8w8, v41_a8w4) variant that
     serves ``h`` heads, as the launcher picks it."""
     if gfx == "gfx1250" and kernel == "v41_a8w8":
@@ -320,8 +318,6 @@ def _opus_split_fit(
         tile = "16mx1_16nx4" if h <= 16 else "32mx1_16nx4" if h <= 32 else "16mx4_64nx1"
     elif kernel in ("v41_a8w8", "v41_a8w4"):
         tile = "16mx1_16nx4" if h <= 16 else "16mx4_64nx1"
-    elif kv_dma_layout:
-        tile = "16mx1_16nx4"
     else:
         tile = "16mx1_16nx4" if h <= 32 else "32mx4_32nx1"
     return _KV_SPLIT_FIT[(gfx, f"{kernel}_{tile}")]
@@ -480,6 +476,11 @@ def _opus_sparse_prefill_v4(
     if q_rope.dtype != torch.bfloat16:
         raise RuntimeError(f"q_rope must be bf16, got {q_rope.dtype}")
     n, h, _ = q_nope.shape
+    if kv_dma_layout and h > 32:
+        raise RuntimeError(
+            "kv_dma_layout=True requires H <= 32 (only the 16mx1_16nx4 tile "
+            f"implements the DMA path; 32mx4_32nx1 has no DMA variant), got H={h}"
+        )
     out = _out_bf16(n, h, q_nope.device, out)
     args = (
         q_nope,
@@ -495,7 +496,7 @@ def _opus_sparse_prefill_v4(
         attn_sink,
     )
     nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
-    fit = _opus_split_fit(gfx, "v4_a8w8", h, kv_dma_layout=kv_dma_layout)
+    fit = _opus_split_fit(gfx, "v4_a8w8", h)
     num_kv_splits = _kv_splits(num_kv_splits, fit, n, h, nnz)
     split_args = _split_args(n, num_kv_splits, h, q_nope.device)
     if kv_dma_layout:
@@ -1128,11 +1129,12 @@ def mla_sparse_prefill_v4(
     * The output's RoPE columns (``[448, 512)``) carry the e4m3 rounding of V's
       RoPE, and attention probabilities ``P`` are rounded to e4m3 before
       ``P * V``.
-    * All head counts dispatch to the ``16mx1_16nx4`` tile (16 heads per
-      workgroup, re-reading keys per 16-head block). This targets ``H <= 32``
-      with low-locality top-k selection; for ``H > 32`` (where the served path
-      uses the ``32mx4_32nx1`` tile) or highly clustered selections,
-      ``kv_dma_layout=False`` is typically faster.
+    * Supported only for ``H <= 32`` on ``gfx950`` (raises ``RuntimeError``
+      for ``H > 32``): only the ``16mx1_16nx4`` tile (16 heads per workgroup)
+      implements the DMA path; ``32mx4_32nx1`` has no DMA variant enabled, and
+      above 32 heads re-reading keys per 16-head block regresses relative to
+      the served ``32mx4_32nx1`` tile. For highly clustered/L2-resident key
+      selections, ``kv_dma_layout=False`` can also match or beat the DMA path.
 
     Args:
       q_nope:            ``[T, H, 512]`` NoPE (fp8: 448 values, 14 E8M0 scales, pad).
@@ -1157,8 +1159,9 @@ def mla_sparse_prefill_v4(
         not receive this native pin.
       kv_dma_layout:     opt-in flag indicating the KV caches are in the
         unit-scale DMA layout (``[-448, 448]`` range, ``< 2^-9`` flushed to 0,
-        e4m3 V RoPE and e4m3 ``P``; targets ``H <= 32`` on ``gfx950``). Raises
-        RuntimeError when the selected backend or arch does not support the DMA
+        e4m3 V RoPE and e4m3 ``P``; requires ``H <= 32`` on ``gfx950`` since
+        only ``16mx1_16nx4`` implements the DMA path). Raises RuntimeError when
+        the selected backend, arch, or head count does not support the DMA
         path.
 
     Returns:
