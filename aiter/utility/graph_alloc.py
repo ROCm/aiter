@@ -49,6 +49,18 @@ def persistent_alloc(device: torch.device):
         yield
 
 
+@contextmanager
+def relaxed_capture_mode():
+    """Allow calls a global-mode capture rejects (e.g. hipHostMalloc for a
+    pinned staging buffer) on this thread; restores the previous mode."""
+    hip, mode = load_hip_runtime(), ctypes.c_int(2)  # hipStreamCaptureModeRelaxed
+    hip.hipThreadExchangeStreamCaptureMode(ctypes.byref(mode))
+    try:
+        yield
+    finally:
+        hip.hipThreadExchangeStreamCaptureMode(ctypes.byref(mode))
+
+
 def _target_stream(args) -> int:
     """Handle of the stream a cached builder's fill runs on: an explicit stream
     argument, else the current stream of its device argument (a torch.device, or
