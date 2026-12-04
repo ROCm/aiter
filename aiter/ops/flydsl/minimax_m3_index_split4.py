@@ -37,9 +37,11 @@ for their graphs' warm-up) has them by capture time.
 ``AITER_MINIMAX_M3_INDEX_SPLIT4=0`` (the rollback switch) turns the route off; it
 is part of the route, so it must be set the same on every rank.
 
-A rank that disagrees anyway (another request count, a skipped or reordered
-call) is caught by the kernel's bounded wait: it traps after
-``MAX_POLLS`` polls (minutes) instead of hanging the GPUs.
+A rank that skips a call, or makes one another rank does not, is caught by the
+kernel's bounded wait: it traps after ``MAX_POLLS`` polls (minutes) instead of
+hanging the GPUs. The waits match calls by epoch only, not by content: calls of
+the same shape that ranks make in different orders are not detected and give
+wrong scores, so the order is the caller's to keep, as for any collective.
 
 Memory: per (S, score width) class, uncached device memory outside torch's
 allocator, kept for the process: 256 * S * width * 4 B of scores + 4 * 256 * S *
