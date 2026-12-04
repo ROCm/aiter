@@ -775,7 +775,7 @@ def moe_route_quant(
     router_weight_lines=None,
 ):
     """Router entry in front of ``fused_moe(shared_folded=True)`` for the MiniMax-M3.1 decode shape (E128 top-4,
-    H6144, 8-128 rows, the rows ``fused_moe(shared_folded=True)`` serves): router GEMM (fp32 gate, bf16x3), biased sigmoid top-4 with the routed scale folded into the
+    H6144, 8-128 and 449-512 rows, the rows ``fused_moe(shared_folded=True)`` serves): router GEMM (fp32 gate, bf16x3), biased sigmoid top-4 with the routed scale folded into the
     weights, and the MXFP4 (routed) / MXFP8 (shared expert) input quant, in one or two launches, with the split-K
     and tile of the tuned ``kernelName2`` row (the default tiers without one).
 
@@ -783,15 +783,31 @@ def moe_route_quant(
     (another row count, gate, dtype or device): a non-None result is a request the folded chain accepts, so a caller
     can select its fallback on None.
     Pass the first as ``hidden_states`` / ``a1_scale`` and the second as ``shared_a1`` of ``fused_moe``.
+    At 449-512 rows the FP8 scales come in the shared GEMMs' tiled layout (``fused_moe_m3_mid``), which only that
+    chain reads.
     ``router_weight_lines`` (``router_line_layout``) is built and cached from ``router_weight`` when omitted.
     """
     from aiter.ops.flydsl.fused_moe_m3_decode import router_lines
+    from aiter.ops.flydsl.fused_moe_m3_mid import ROWS as MID_ROWS
     from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import ROWS, RouterCfg
     from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_chain import (
         route_quant_small,
     )
 
     m = hidden_states.shape[0] if hidden_states.dim() == 2 else 0
+    if MID_ROWS[0] <= m <= MID_ROWS[1]:
+        # the 449-512 row chain (``fused_moe_m3_mid``): its own router tier, the shared scales tiled
+        from aiter.ops.flydsl.fused_moe_m3_mid import route_quant_mid
+
+        if not (
+            router_weight.is_contiguous()
+            and tuple(router_weight.shape) == (128, 6144)
+            and router_weight.dtype == torch.float32
+        ):
+            return None
+        return route_quant_mid(
+            hidden_states, router_weight, correction_bias, routed_scaling_factor
+        )
     if not (ROWS[0] <= m <= ROWS[1]):
         # the internal router covers 1-128 rows, the expert chain behind this entry 8-128
         return None

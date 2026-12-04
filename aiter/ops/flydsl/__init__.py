@@ -385,6 +385,9 @@ register_fused_moe_impl("flydsl_gfx942", _fused_moe_impl_path)
 register_fused_moe_impl(
     "flydsl_m3decode", "aiter.ops.flydsl.fused_moe_m3_decode:run_flydsl_m3decode_impl"
 )
+register_fused_moe_impl(
+    "flydsl_m3mid", "aiter.ops.flydsl.fused_moe_m3_mid:run_flydsl_m3mid_impl"
+)
 
 
 def __getattr__(name: str):
