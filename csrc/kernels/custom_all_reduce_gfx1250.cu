@@ -666,7 +666,7 @@ void init_lamport_ar_rms(fptr_t _fa, const std::vector<int64_t>& all_ptrs, int64
     fa->init_lamport_ar_rms(all_ptrs, max_bytes);
 }
 
-// out is FP8 when scale_out is not null
+// out is FP8 when scale_out is not null, with the `quant` epilogue
 static void _fused_allreduce_rmsnorm_lamport(fptr_t _fa,
                                              const aiter_tensor_t& inp,
                                              const aiter_tensor_t& res_inp,
@@ -676,7 +676,8 @@ static void _fused_allreduce_rmsnorm_lamport(fptr_t _fa,
                                              float* scale_out,
                                              void* bf16_out,
                                              double eps,
-                                             bool gemma_norm)
+                                             bool gemma_norm,
+                                             LamportRmsQuant quant = LamportRmsQuant::kPerToken)
 {
     HipDeviceGuard device_guard(inp.device_id);
     hipStream_t stream = aiter::getCurrentHIPStream();
@@ -684,8 +685,8 @@ static void _fused_allreduce_rmsnorm_lamport(fptr_t _fa,
     const int hidden   = (int)w.numel();
     const int64_t rows = inp.numel() / hidden;
 
-#define RUN_LAMPORT_RMS(T, OutT)                                               \
-    fa->fused_allreduce_rmsnorm_lamport<T, OutT>(                              \
+#define RUN_LAMPORT_RMS(T, OutT, QUANT_KIND)                                   \
+    fa->fused_allreduce_rmsnorm_lamport<T, OutT, QUANT_KIND>(                  \
         stream,                                                                \
         reinterpret_cast<const T*>(inp.data_ptr()),                            \
         reinterpret_cast<const T*>(res_inp.data_ptr()),                        \
@@ -700,9 +701,17 @@ static void _fused_allreduce_rmsnorm_lamport(fptr_t _fa,
         gemma_norm)
 #define LAMPORT_RMS_DISPATCH(T)                                                \
     if(scale_out == nullptr)                                                   \
-        RUN_LAMPORT_RMS(T, T);                                                 \
+        RUN_LAMPORT_RMS(T, T, LamportRmsQuant::kPerToken);                     \
     else                                                                       \
-        RUN_LAMPORT_RMS(T, opus::fp8_t);                                       \
+        switch(quant)                                                          \
+        {                                                                      \
+        case LamportRmsQuant::kPerToken:                                       \
+            RUN_LAMPORT_RMS(T, opus::fp8_t, LamportRmsQuant::kPerToken);       \
+            break;                                                             \
+        case LamportRmsQuant::kMxfp8:                                          \
+            RUN_LAMPORT_RMS(T, opus::fp8_t, LamportRmsQuant::kMxfp8);          \
+            break;                                                             \
+        }                                                                      \
     break
 
     switch(inp.dtype())
@@ -735,6 +744,28 @@ void fused_allreduce_rmsnorm_lamport(fptr_t _fa,
         _fa, inp, res_inp, res_out, out.data_ptr(), w, nullptr, nullptr, eps, gemma_norm);
 }
 
+static constexpr const char* kLamportQuantLayoutError =
+    "fused_allreduce_rmsnorm_quant_lamport requires contiguous FP8 output and "
+    "contiguous scales: one FP32 a row, or one E8M0 a group of 32 (no bf16 output)";
+
+// The epilogue scale_out asks for (see LamportRmsQuant): one FP32 a row is the
+// per-token quant (with the bf16/fp16 output at bf16_out_ptr unless 0), one E8M0
+// (or u8) byte a group of 32 is MXFP8 (no bf16/fp16 output). A new
+// LamportRmsQuant adds its scale layout here.
+static LamportRmsQuant lamport_rms_quant_of(const aiter_tensor_t& inp,
+                                            const aiter_tensor_t& scale_out,
+                                            int64_t hidden,
+                                            int64_t bf16_out_ptr)
+{
+    const auto dtype = scale_out.dtype();
+    if(dtype == AITER_DTYPE_fp32 && scale_out.numel() == inp.numel() / hidden)
+        return LamportRmsQuant::kPerToken;
+    if((dtype == AITER_DTYPE_fp8_e8m0 || dtype == AITER_DTYPE_u8) &&
+       scale_out.numel() == inp.numel() / 32 && bf16_out_ptr == 0)
+        return LamportRmsQuant::kMxfp8;
+    throw std::runtime_error(kLamportQuantLayoutError);
+}
+
 void fused_allreduce_rmsnorm_quant_lamport(fptr_t _fa,
                                            const aiter_tensor_t& inp,
                                            const aiter_tensor_t& res_inp,
@@ -747,14 +778,11 @@ void fused_allreduce_rmsnorm_quant_lamport(fptr_t _fa,
                                            int64_t bf16_out_ptr)
 {
     _validate_fused_allreduce_rmsnorm(inp, res_inp, res_out, w);
-    const int64_t rows = inp.numel() / w.numel();
+    const LamportRmsQuant quant = lamport_rms_quant_of(inp, scale_out, w.numel(), bf16_out_ptr);
     if(out.numel() != inp.numel() || out.dtype() != AITER_DTYPE_fp8 || !out.is_contiguous() ||
-       out.device_id != inp.device_id || scale_out.numel() != rows ||
-       scale_out.dtype() != AITER_DTYPE_fp32 || !scale_out.is_contiguous() ||
+       out.device_id != inp.device_id || !scale_out.is_contiguous() ||
        scale_out.device_id != inp.device_id)
-        throw std::runtime_error(
-            "fused_allreduce_rmsnorm_quant_lamport requires contiguous FP8 output and one "
-            "contiguous FP32 scale per row");
+        throw std::runtime_error(kLamportQuantLayoutError);
     _fused_allreduce_rmsnorm_lamport(_fa,
                                      inp,
                                      res_inp,
@@ -764,7 +792,8 @@ void fused_allreduce_rmsnorm_quant_lamport(fptr_t _fa,
                                      reinterpret_cast<float*>(scale_out.data_ptr()),
                                      reinterpret_cast<void*>(bf16_out_ptr),
                                      eps,
-                                     gemma_norm);
+                                     gemma_norm,
+                                     quant);
 }
 
 void allreduce_add_lamport(fptr_t _fa,
