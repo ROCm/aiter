@@ -254,6 +254,25 @@ def test_optional_side_inputs_and_what_supports_them():
     assert not e.supports(3, side_inputs=("other",))
     assert not e.supports(5) and not e.supports(5, side_inputs=("res",))
     assert not e.supports(9, side_inputs=("res",))
+    runs = len(source.runs)
+    with pytest.raises(ValueError, match="does not serve 5 tokens"):
+        _forward(e, tokens=5, side_inputs={"a1_scale": 1})
+    with pytest.raises(ValueError, match="does not serve 2 tokens with side inputs"):
+        _forward(e, tokens=2, side_inputs={"a1_scale": 1, "res": 2})
+    assert len(source.runs) == runs
+
+
+def test_an_equal_tokens_plan_needs_the_agreed_count_on_this_rank():
+    source = _Source(equal_tokens=True)
+    e = _ep_engine(source)
+    e.prepare()
+    _forward(e, tokens=4, step=StepInfo(4))
+    with pytest.raises(ValueError, match="this rank has 3 tokens"):
+        _forward(e, tokens=3, step=StepInfo(4))
+    assert len(source.runs) == 1
+    e = _ep_engine(_Source())
+    e.prepare()
+    _forward(e, tokens=3, step=StepInfo(4))
 
 
 def test_out_receives_the_result():
@@ -320,6 +339,63 @@ def test_a_failed_health_check_only_allows_abort():
     e.abort()
     assert e.state == EngineState.RELEASED
     assert segment.calls[-1] == "abort" and segment.calls.count("abort") == 1
+
+
+class _Raises(_Stateful):
+    def __init__(self, *methods):
+        super().__init__()
+        self.methods = methods
+
+    def _call(self, method):
+        self.calls.append(method)
+        if method in self.methods:
+            raise RuntimeError(f"{method} failed")
+
+    def prepare(self, ctx):
+        self._call("prepare")
+
+    def release(self):
+        self._call("release")
+
+    def abort(self):
+        self._call("abort")
+
+
+def test_a_failed_release_leaves_its_segments_to_abort():
+    first, failing, last = _Stateful(), _Raises("release"), _Stateful()
+    e = MoeEngine.create(_Source(stateful=(first, failing, last)), max_tokens=8)
+    e.prepare()
+    with pytest.raises(RuntimeError, match="release failed"):
+        e.release()
+    assert e.state == EngineState.FAILED
+    assert not e.health().ok
+    e.abort()
+    assert e.state == EngineState.RELEASED
+    assert first.calls[1:] == ["release"]
+    assert failing.calls[1:] == ["release", "abort"]
+    assert last.calls[1:] == ["abort"]
+
+
+def test_abort_reaches_every_segment_and_raises_the_first_error():
+    segments = (_Raises("abort"), _Stateful(), _Raises("abort"))
+    e = MoeEngine.create(_Source(stateful=segments), max_tokens=8)
+    e.prepare()
+    with pytest.raises(RuntimeError, match="abort failed"):
+        e.abort()
+    assert e.state == EngineState.RELEASED
+    assert [s.calls[1:] for s in segments] == [["abort"]] * 3
+    e.abort()  # released: nothing left to free
+
+
+def test_a_segment_whose_prepare_raises_is_aborted():
+    before, failing, after = _Stateful(), _Raises("prepare"), _Stateful()
+    e = MoeEngine.create(_Source(stateful=(before, failing, after)), max_tokens=8)
+    with pytest.raises(RuntimeError, match="prepare failed"):
+        e.prepare()
+    assert e.state == EngineState.CREATED
+    assert before.calls == [("prepare", 1), "abort"]
+    assert failing.calls == ["prepare", "abort"]
+    assert after.calls == []
 
 
 def test_plan_hash_follows_the_plans():
@@ -531,7 +607,7 @@ def test_a_segment_prepare_failing_on_one_rank_raises_on_every_rank(tmp_path):
         "ValueError",
         "no arena",
         "created",
-        [[prepared, "abort"], [prepared], []],
+        [[prepared, "abort"], [prepared, "abort"], []],
     )
     assert results[0] == (
         "PeerPrepareError",

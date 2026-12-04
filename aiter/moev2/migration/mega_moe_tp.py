@@ -83,7 +83,9 @@ class MegaMoeTPTemplate(PlanSource):
 
     Token counts are `forward`'s rows, as the instance takes them: ag_rs, this rank's
     rows, the same count on every rank (legacy's contract; `StepInfo` is that count); ar,
-    the replicated batch. Each forward binds the layer's weights (legacy's
+    the replicated batch. `forward` refuses a rank whose count is not `StepInfo`'s: the
+    instance picks small or big-M from it, and ranks on different kernels would hang.
+    Each forward binds the layer's weights (legacy's
     `set_weights` when they are not the bound ones; shapes and dtypes of the example
     layer) and runs the instance's own small or big-M kernel. The result is legacy's: a
     view of the instance's buffers, valid until the next forward (`out=` to keep it).
@@ -240,6 +242,7 @@ class MegaMoeTPTemplate(PlanSource):
             graph_capturable=all(s is self.small for s, _, _ in parts),
             supports=self._supports,
             supports_optional=self._supports_tail,
+            equal_tokens=True,
         )
 
     def _small_runs(self, local: int) -> bool:

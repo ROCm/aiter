@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from aiter import ActivationType, dtypes
+from aiter import ActivationType, dtypes, presorted_moe
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .. import api, paths
@@ -191,6 +191,9 @@ def forward(
         batch.num_local_tokens,
         target,
     )
+    # Legacy's nested fused_moe consumes a registered presort (its grouped branch
+    # reads none); left registered, the next fused_moe of this thread could match it.
+    presorted_moe.pop_presorted_moe()
     c = executor.prologue(op, quant_remap)
     out = GROUPED_P2P.launch(
         c,

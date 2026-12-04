@@ -405,6 +405,8 @@ def test_template_plans_split_at_the_switch():
     )
     assert mixed.stateful == (template.small, template.bigm)
     assert not mixed.graph_capturable
+    # Small or big-M is picked from the rank's count: every rank must pass StepInfo's.
+    assert small.equal_tokens and mixed.equal_tokens
     with pytest.raises(NotImplementedError, match="above the instance's 64"):
         template.resolve(128, False)
     assert small.identity != template.resolve(16, False).identity
@@ -629,11 +631,13 @@ def test_engine_serves_the_tail_where_legacy_fuses_it():
     plain = engine.forward(x, ids, wts, weights=w)
     assert isinstance(plain, torch.Tensor)
     x15, wts15, ids15 = _inputs(15)
-    with pytest.raises(ValueError, match="tail: ag_rs, the LB schedule"):
+    calls = len(mtp.log)
+    with pytest.raises(ValueError, match="does not serve 15 tokens with side inputs"):
         engine.forward(
             x15, ids15, wts15, weights=w, side_inputs=dict(zip(TAIL, _tail(15)))
         )
-    with pytest.raises(ValueError, match="the fused tail needs"):
+    assert len(mtp.log) == calls
+    with pytest.raises(ValueError, match="with side inputs \\['res_in'\\]"):
         engine.forward(x, ids, wts, weights=w, side_inputs={"res_in": side["res_in"]})
     untailed = _engine(_Fake(tp=1, lb_min=16), capture=0)
     assert not untailed.supports(16, side_inputs=TAIL)
@@ -653,7 +657,7 @@ def test_engine_picks_the_tail_kind_per_call():
     bf16 = {**side, path.TAIL_BF16: True}
     assert len(engine.forward(x, ids, wts, weights=w, side_inputs=bf16)) == 4
     assert mtp.log[-1][-1] is True
-    with pytest.raises(ValueError, match="the fused tail needs"):
+    with pytest.raises(ValueError, match="does not serve 16 tokens with side inputs"):
         engine.forward(x, ids, wts, weights=w, side_inputs={path.TAIL_BF16: True})
     with pytest.raises(ValueError, match="pass True or omit it"):
         engine.forward(x, ids, wts, weights=w, side_inputs={**side, path.TAIL_BF16: 0})

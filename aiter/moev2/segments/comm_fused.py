@@ -54,11 +54,15 @@ def output_rows_for(configs, bucket: int, input_rows: int) -> int:
     return output_rows
 
 
-def supports(configs, tokens: int) -> bool:
-    """`CommFusedMoeRuntime.supports`."""
+def supports(configs, tokens: int, ragged: bool = False) -> bool:
+    """`CommFusedMoeRuntime.supports`. `ragged`: the calls may pass
+    `reduce_scatter_sizes`, whose runner and rows the sizes decide: only a runner
+    bucket must hold `tokens` (the runtime checks the sizes)."""
     bucket = bucket_for(configs, tokens)
     if bucket < tokens or bucket not in configs:
         return False
+    if ragged:
+        return True
     try:
         output_rows_for(configs, bucket, tokens)
     except ValueError:
@@ -299,7 +303,9 @@ class CommFusedStage2(Segment):
     through `create_flydsl_comm_fused_runners` on the engine's `GroupCoordinator`,
     sharing that function's cache (one arena per group, geometry and MXFP8 fallback).
     `configs`: the runner config per token bucket. The runners have no health, reset or
-    free in legacy, so neither has the segment.
+    free in legacy, so neither has the segment. `workspace_bytes()` is the packed
+    symmetric arena of a set still to be made (nothing for one that exists); each
+    runner's device buffers (its output, a Window runner's routes) are not counted.
     """
 
     name = "comm_fused.stage2_rs"
@@ -346,6 +352,11 @@ class CommFusedStage2(Segment):
 
     def prepare(self, ctx) -> None:
         if self.runners is not None:
+            if self.shape is not None and self.runners.tp_group is not ctx.comm:
+                raise ValueError(
+                    "comm_fused.stage2_rs: the runner set was made on another TP "
+                    "group; an engine on this group needs a template of its own"
+                )
             return
         comm = ctx.comm
         if not hasattr(comm, "cpu_group"):
