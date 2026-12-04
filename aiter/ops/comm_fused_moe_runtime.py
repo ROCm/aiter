@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from aiter.moev2 import paths as moev2_paths
 from aiter.presorted_moe import drop_presort_on_error
 
 _BeforeStage2 = Callable[[], torch.Tensor]
@@ -98,9 +99,6 @@ class CommFusedMoeRuntime:
         runners then define missing contributions as zero using the actual
         sorted work; full-topk calls do not launch this preparation.
         """
-
-        from aiter.moev2 import paths as moev2_paths
-
         if moev2_paths.any_active():
             call = {
                 "runtime": self,

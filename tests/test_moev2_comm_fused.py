@@ -527,6 +527,53 @@ def test_segment_lifecycle(monkeypatch):
         stage2_rs.CommFusedStage2(configs, shape=shape).prepare(wrong_tp)
 
 
+def test_an_aborted_set_is_not_built_again(monkeypatch):
+    """The engine aborts the segment on every rank after a failed prepare, where the
+    set was built and where it was not; a later prepare of that group and geometry
+    then raises on every rank instead of building on some of them."""
+    from aiter.ops.flydsl import comm_fused_moe_host as host
+
+    monkeypatch.setattr(stage2_rs, "_ABORTED", [])
+    configs = {1: _Config(1, 1)}
+    shape = SimpleNamespace(
+        tp=2, model_dim=8, inter_dim=4, experts=8, topk=2, comm="rs", add_shared=False
+    )
+    ctx = engine_mod.EngineContext(SimpleNamespace(cpu_group=1), 0, 2, None, None)
+    made, fail = [], []
+
+    def create(**kw):
+        made.append(kw)
+        if fail:
+            raise RuntimeError("register_communicator failed")
+        return SimpleNamespace(configs=configs, tp_group=kw["tp_group"])
+
+    monkeypatch.setattr(host, "create_flydsl_comm_fused_runners", create)
+    built = stage2_rs.CommFusedStage2(configs, shape=shape)
+    built.prepare(ctx)
+    not_built = stage2_rs.CommFusedStage2(configs, shape=shape)
+    fail.append(True)
+    with pytest.raises(RuntimeError, match="register_communicator"):
+        not_built.prepare(ctx)
+    fail.clear()
+    stage2_rs.CommFusedStage2(configs, shape=shape).abort()  # never prepared
+    assert stage2_rs._ABORTED == []
+    built.abort()
+    not_built.abort()
+    assert built.runners is None
+    for segment in (built, not_built, stage2_rs.CommFusedStage2(configs, shape=shape)):
+        with pytest.raises(RuntimeError, match="restart the process"):
+            segment.prepare(ctx)
+    assert len(made) == 2
+    other = engine_mod.EngineContext(SimpleNamespace(cpu_group=2), 0, 2, None, None)
+    stage2_rs.CommFusedStage2(configs, shape=shape).prepare(other)
+    assert len(made) == 3
+    runners = SimpleNamespace(configs=configs)
+    adopted = stage2_rs.CommFusedStage2.adopt(runners)
+    adopted.abort()  # the runtime's set: neither dropped nor recorded
+    assert adopted.runners is runners
+    adopted.prepare(ctx)
+
+
 # The engine template.
 
 

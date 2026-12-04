@@ -196,12 +196,22 @@ CASES = {
     "engine shared graph M=64": ("shared", (64,), "engine", {"graph": True}),
     "engine plan disagreement": ("routed", None, "disagree", {}),
     "engine output lifetime": ("routed", 100, "lifetime", {}),
-    "memory routed 1024": ("routed", None, "memory", {}),
-    "memory staged 1024": ("routed", None, "memory", {"routed": False}),
-    "memory fixed-slot 128": ("routed", None, "memory", {"capacity": 128}),
-    "memory shared 1024": ("shared", None, "memory", {}),
-    "memory a4w4 routed 1024": ("routed", None, "memory", {"quant": "a4w4"}),
-    "memory flash routed 1024": ("flash", None, "memory", {}),
+    "memory routed 1024": ("routed", None, "memory", {"routed": True}),
+    "memory staged 1024": ("routed", None, "memory", {}),
+    "memory fixed-slot 128": (
+        "routed",
+        None,
+        "memory",
+        {"capacity": 128, "routed": True},
+    ),
+    "memory shared 1024": ("shared", None, "memory", {"routed": True}),
+    "memory a4w4 routed 1024": (
+        "routed",
+        None,
+        "memory",
+        {"quant": "a4w4", "routed": True},
+    ),
+    "memory flash routed 1024": ("flash", None, "memory", {"routed": True}),
 }
 
 
@@ -693,7 +703,7 @@ def _disagree_case(session, name):
     with _allocations() as allocated:
         try:
             mask = True if session.rank == 1 else None
-            _new_engine(session, "routed", mask_invalid_slots=mask)
+            _new_engine(session, "routed", mask_invalid_slots=mask, routed=True)
             outcome = "prepared"
         except eng.PlanDisagreement as exc:
             outcome = f"PlanDisagreement: {exc}"

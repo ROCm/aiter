@@ -341,6 +341,38 @@ def test_a_failed_health_check_only_allows_abort():
     assert segment.calls[-1] == "abort" and segment.calls.count("abort") == 1
 
 
+def test_a_health_check_that_raises_is_a_failure():
+    segment = _Stateful()
+    e = MoeEngine.create(_Source(stateful=(segment,)), max_tokens=8)
+    e.prepare()
+
+    def health():
+        raise TimeoutError("no heartbeat")
+
+    segment.health = health
+    assert e.health() == engine.Health(
+        False, ("test.stateful: health raised TimeoutError: no heartbeat",)
+    )
+    assert e.state == EngineState.FAILED
+
+
+@pytest.mark.parametrize("step", ["capture", "reset"])
+def test_a_failed_capture_or_reset_only_allows_abort(step):
+    segment = _StepFailsOnRank(step, fail_on=0)
+    e = MoeEngine.create(_WarmsUpThrough(segment), max_tokens=8, capture_max_tokens=8)
+    e.prepare()
+    if step == "reset":
+        e.capture()
+    with pytest.raises(RuntimeError, match="failed"):
+        getattr(e, step)()
+    assert e.state == EngineState.FAILED
+    assert e.health().reasons[0].startswith(f"{step} raised RuntimeError")
+    with pytest.raises(EngineStateError, match="only abort"):
+        _forward(e)
+    e.abort()
+    assert e.state == EngineState.RELEASED
+
+
 class _Raises(_Stateful):
     def __init__(self, *methods):
         super().__init__()
@@ -615,6 +647,103 @@ def test_a_segment_prepare_failing_on_one_rank_raises_on_every_rank(tmp_path):
         "created",
         [[prepared, "abort"], [prepared, "abort"], []],
     )
+
+
+class _StepFailsOnRank(_Stateful):
+    """Fails `step` (capture: its plans' warm-up; reset; health) on rank `fail_on`."""
+
+    def __init__(self, step, fail_on):
+        super().__init__()
+        self.step, self.fail_on, self.rank = step, fail_on, None
+
+    def prepare(self, ctx):
+        super().prepare(ctx)
+        self.rank = ctx.rank
+
+    def _fails(self, step):
+        return self.step == step and self.rank == self.fail_on
+
+    def warmup(self):
+        if self._fails("capture"):
+            raise RuntimeError("warm-up failed")
+
+    def reset(self):
+        super().reset()
+        if self._fails("reset"):
+            raise RuntimeError("reset failed")
+
+    def health(self):
+        return "peer 3 timed out" if self._fails("health") else None
+
+
+class _WarmsUpThrough(_Source):
+    def __init__(self, segment):
+        super().__init__(stateful=(segment,))
+        self.segment = segment
+
+    def resolve(self, bucket, graph_capture):
+        plan = super().resolve(bucket, graph_capture)
+        return dataclasses.replace(plan, warmup=self.segment.warmup)
+
+
+def _step_failure_worker(rank, init_file, step, results):
+    import datetime
+
+    import torch.distributed as dist
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=60),
+    )
+    try:
+        segment = _StepFailsOnRank(step, fail_on=1)
+        e = MoeEngine.create(
+            _WarmsUpThrough(segment),
+            max_tokens=8,
+            capture_max_tokens=8,
+            parallel=types.SimpleNamespace(world_size=2, input_replication=1),
+            comm=dist.group.WORLD,
+        )
+        e.prepare()
+        try:
+            if step != "capture":
+                e.capture()
+            outcome = ("ok", getattr(e, step)())
+        except Exception as exc:  # noqa: BLE001
+            outcome = (type(exc).__name__, str(exc))
+        health = e.health()  # FAILED: answered locally, no exchange
+        e.abort()
+        results[rank] = (*outcome, health.ok, health.reasons, e.state.value)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("step", ["capture", "reset", "health"])
+def test_a_step_failing_on_one_rank_fails_every_rank(tmp_path, step):
+    import torch.multiprocessing as mp
+
+    results = mp.get_context("spawn").Manager().dict()
+    mp.spawn(
+        _step_failure_worker, args=(str(tmp_path / "init"), step, results), nprocs=2
+    )
+    if step == "health":
+        reasons = ("rank 1: peer 3 timed out",)
+        assert results[0] == results[1]
+        assert results[0] == (
+            "ok",
+            engine.Health(False, reasons),
+            False,
+            reasons,
+            "released",
+        )
+        return
+    error = f"{step} failed" if step == "reset" else "warm-up failed"
+    reasons = (f"rank 1: {step} raised RuntimeError: {error}",)
+    assert results[1] == ("RuntimeError", error, False, reasons, "released")
+    assert results[0] == ("PeerError", reasons[0], False, reasons, "released")
 
 
 # Local MoE through the migration paths.

@@ -295,6 +295,11 @@ def finish(fused: CommFusedCall, output: torch.Tensor) -> torch.Tensor:
     )
 
 
+# (group, geometry) of each set `CommFusedStage2.abort()` dropped; the groups themselves,
+# as an id can be reused.
+_ABORTED: list = []
+
+
 class CommFusedStage2(Segment):
     """A runner set as a stateful segment: one per TP group and geometry.
 
@@ -303,9 +308,13 @@ class CommFusedStage2(Segment):
     through `create_flydsl_comm_fused_runners` on the engine's `GroupCoordinator`,
     sharing that function's cache (one arena per group, geometry and MXFP8 fallback).
     `configs`: the runner config per token bucket. The runners have no health, reset or
-    free in legacy, so neither has the segment. `workspace_bytes()` is the packed
-    symmetric arena of a set still to be made (nothing for one that exists); each
-    runner's device buffers (its output, a Window runner's routes) are not counted.
+    free in legacy, so neither has the segment. `abort()` of a set it created drops it
+    and records its group and geometry: the build may have failed on some ranks only,
+    which keep no set while the others keep theirs in that cache, so building it again
+    would hang; a later `prepare` of them raises on every rank instead (todo 2.44).
+    `workspace_bytes()` is the packed symmetric arena of a set still to be made (nothing
+    for one that exists); each runner's device buffers (its output, a Window runner's
+    routes) are not counted.
     """
 
     name = "comm_fused.stage2_rs"
@@ -331,6 +340,7 @@ class CommFusedStage2(Segment):
         self.configs = dict(configs)
         self.runners = runners
         self.shape = shape
+        self._comm = None  # the group `prepare` built the set on
 
     @classmethod
     def adopt(cls, runners) -> "CommFusedStage2":
@@ -368,11 +378,18 @@ class CommFusedStage2(Segment):
                 f"the runner set is for TP{self.shape.tp}; the group has "
                 f"{ctx.world_size} ranks"
             )
+        if any(c is comm and s == self.shape for c, s in _ABORTED):
+            raise RuntimeError(
+                "comm_fused.stage2_rs: the runner set of this TP group and geometry "
+                "was aborted in this process, and legacy cannot free or rebuild it; "
+                "restart the process"
+            )
         from aiter.ops.flydsl.comm_fused_moe_host import (
             create_flydsl_comm_fused_runners,
         )
 
         s = self.shape
+        self._comm = comm
         self.runners = create_flydsl_comm_fused_runners(
             tp_group=comm,
             model_dim=s.model_dim,
@@ -382,6 +399,12 @@ class CommFusedStage2(Segment):
             comm=s.comm,
             add_shared=s.add_shared,
         )
+
+    def abort(self) -> None:
+        if self._comm is None:  # adopted (the runtime's set), or never prepared
+            return
+        self.runners = None
+        _ABORTED.append((self._comm, self.shape))
 
     def stage2_launch(self, c):
         return functools.partial(launch, c["comm_fused"])

@@ -10,6 +10,7 @@ import torch
 
 from aiter import logger
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.moev2 import paths as moev2_paths
 from aiter.utility import dtypes
 
 from ..flydsl_dispatch_combine_intranode_op import (
@@ -1357,8 +1358,6 @@ class MegaMoEV2:
         self, prequant, x, scales, wts, topk_ids, stream, slice_output, mask_invalid_slots, max_tokens, shared_in,
     ):
         """The output of the moev2 path that claims this call, or None to run here."""
-        from aiter.moev2 import paths as moev2_paths
-
         if not moev2_paths.any_active("mega_v2"):
             return None
         call = {

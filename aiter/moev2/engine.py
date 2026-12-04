@@ -11,10 +11,11 @@ is an alternative to `fused_moe`.
 
 Lifecycle: CREATED, `prepare()`, PREPARED, `capture()`, READY, `forward()`, ACTIVE, and
 `release()` to RELEASED. Without captured buckets (`capture_max_tokens=0`) `prepare()`
-ends in READY. A failed `health()` check moves the engine to FAILED, where it refuses
-every call but `abort()`. `prepare()`, `capture()`, `reset()` and `release()` are
-collective on the engine's communicator; `abort()` never communicates, so a rank can
-tear down after a peer died.
+ends in READY. A failed `health()` check, or a `capture()` or `reset()` that raises,
+moves the engine to FAILED, where it refuses every call but `abort()`. `prepare()`,
+`capture()`, `health()`, `reset()` and `release()` are collective on the engine's
+communicator, and in each but `release()` a failure on one rank is a failure on every
+rank; `abort()` never communicates, so a rank can tear down after a peer died.
 
 Where the plans come from is the engine's template, a `PlanSource`. `LocalTemplate` is
 the source of local MoE during the migration: each bucket is resolved through the paths
@@ -137,7 +138,12 @@ class MemoryBudgetExceeded(RuntimeError):
     """The stateful segments of the plans need more than `memory_budget`."""
 
 
-class PeerPrepareError(RuntimeError):
+class PeerError(RuntimeError):
+    """`capture()` or `reset()` raised on another rank (that rank raises its own
+    error)."""
+
+
+class PeerPrepareError(PeerError):
     """A stateful segment's `prepare` raised on another rank (that rank raises its own
     error)."""
 
@@ -478,11 +484,17 @@ class MoeEngine:
     def capture(self) -> None:
         """Warm up every captured bucket (compiles and first-call work happen here,
         not inside the caller's graph capture). The caller captures `forward` itself:
-        the weights are per call, so a graph belongs to a layer, not to the engine."""
+        the weights are per call, so a graph belongs to a layer, not to the engine.
+        A failure on any rank moves the engine to FAILED on every rank."""
         self._require("capture", EngineState.PREPARED)
-        for b, plan in self._plans.items():
-            if b in self.captured and plan.warmup is not None:
-                plan.warmup()
+        try:
+            for b, plan in self._plans.items():
+                if b in self.captured and plan.warmup is not None:
+                    plan.warmup()
+            error = None
+        except Exception as exc:  # noqa: BLE001  raised after the exchange
+            error = exc
+        self._settle("capture", error)
         self._state = EngineState.READY
 
     def forward(
@@ -578,21 +590,43 @@ class MoeEngine:
         return result
 
     def health(self) -> Health:
-        """The stateful segments' health; a failure moves the engine to FAILED."""
+        """The stateful segments' health (collective): in EP/TP every rank gets every
+        rank's reasons, each prefixed with its rank, so a failure on any rank moves
+        the engine to FAILED on all of them. A segment whose `health()` raises is
+        unhealthy."""
         self._require("health", *_PREPARED_STATES, EngineState.FAILED)
         if self._state == EngineState.FAILED:
             return Health(False, self._failure)
-        reasons = tuple(r for r in (s.health() for s in self._stateful) if r)
+        reasons = []
+        for segment in self._stateful:
+            try:
+                reason = segment.health()
+            except Exception as exc:  # noqa: BLE001  a reason, exchanged with the rest
+                reason = f"{segment.name}: health raised {type(exc).__name__}: {exc}"
+            if reason:
+                reasons.append(reason)
+        if self._collective():
+            try:
+                gathered = self._gather(reasons)
+            except Exception as exc:
+                self._fail(f"health: the exchange raised {type(exc).__name__}: {exc}")
+                raise
+            reasons = [f"rank {r}: {s}" for r, ss in enumerate(gathered) for s in ss]
         if reasons:
-            self._failure = reasons
-            self._state = EngineState.FAILED
-        return Health(not reasons, reasons)
+            self._fail(*reasons)
+        return Health(not reasons, tuple(reasons))
 
     def reset(self) -> None:
-        """Restart the stateful segments' cross-rank state (collective)."""
+        """Restart the stateful segments' cross-rank state (collective). A failure on
+        any rank moves the engine to FAILED on every rank."""
         self._require("reset", EngineState.READY, EngineState.ACTIVE)
-        for segment in self._stateful:
-            segment.reset()
+        try:
+            for segment in self._stateful:
+                segment.reset()
+            error = None
+        except Exception as exc:  # noqa: BLE001  raised after the exchange
+            error = exc
+        self._settle("reset", error)
 
     def release(self) -> None:
         """Free the stateful segments on a healthy group (collective). A segment whose
@@ -604,10 +638,9 @@ class MoeEngine:
                 segment.release()
             except Exception as exc:
                 self._stateful = self._stateful[i:]
-                self._failure = (
-                    f"{segment.name}: release raised {type(exc).__name__}: {exc}",
+                self._fail(
+                    f"{segment.name}: release raised {type(exc).__name__}: {exc}"
                 )
-                self._state = EngineState.FAILED
                 raise
         self._state = EngineState.RELEASED
 
@@ -637,6 +670,44 @@ class MoeEngine:
             raise EngineStateError(
                 f"{what} needs the engine {allowed}; it is {self._state.value}{only_abort}"
             )
+
+    def _fail(self, *reasons) -> None:
+        self._failure = reasons
+        self._state = EngineState.FAILED
+
+    def _settle(self, what, error) -> None:
+        """After `capture()` or `reset()` ran on this rank (`error`: what it raised, or
+        None): in EP/TP every rank learns every rank's outcome, so a failure on some
+        ranks moves every rank to FAILED and raises there, its own error where it
+        raised, `PeerError` elsewhere. A failure inside a collective of the step hangs
+        the peers there, before this exchange; that one is the segment's to report."""
+        outcome = None if error is None else f"{type(error).__name__}: {error}"
+        if not self._collective():
+            if error is not None:
+                self._fail(f"{what} raised {outcome}")
+                raise error
+            return
+        try:
+            outcomes = self._gather(outcome)
+        except Exception as gather_error:
+            self._fail(
+                f"{what}: the exchange raised {type(gather_error).__name__}: "
+                f"{gather_error}"
+            )
+            if error is not None:
+                raise error from gather_error
+            raise
+        failures = [
+            f"rank {r}: {what} raised {o}"
+            for r, o in enumerate(outcomes)
+            if o is not None
+        ]
+        if not failures:
+            return
+        self._fail(*failures)
+        if error is not None:
+            raise error
+        raise PeerError(failures[0])
 
     def _collective(self) -> bool:
         return self.ctx.comm is not None and self.ctx.world_size > 1
