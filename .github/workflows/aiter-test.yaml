@@ -155,57 +155,26 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   ci-gate:
-    name: Check Heavy CI Gate
-    runs-on: ubuntu-latest
+    uses: ./.github/workflows/heavy-ci-gate.yaml
     permissions:
       contents: read
       pull-requests: read
-    outputs:
-      should_run: ${{ steps.gate.outputs.should_run }}
-      reason: ${{ steps.gate.outputs.reason }}
-      review_decision: ${{ steps.gate.outputs.review_decision }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Checkout trusted gate script
-        uses: actions/checkout@v4
-        continue-on-error: true
-        with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
-          path: trusted-gate
-          sparse-checkout: |
-            .github/scripts/check_heavy_ci_gate.sh
-          sparse-checkout-cone-mode: false
-
-      - name: Check approval gate
-        id: gate
-        env:
-          CI_GATE_PATHS_IGNORE: |
-            **/*.md
-            docs/**
-            LICENSE
-            .gitignore
-            .github/actionlint.yaml
-            .github/scripts/aiter_revert_fast.py
-            .github/scripts/sglang_downstream.py
-            .claude/*
-            op_tests/windows/*
-          CI_GATE_DUPLICATE_JOB_PATTERNS: |
-            build_aiter_wheels
-            Standard Tests (1 GPU)
-            Standard Test Results
-            Aiter Test Gate
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gate_script="trusted-gate/.github/scripts/check_heavy_ci_gate.sh"
-          if [ ! -f "${gate_script}" ]; then
-            echo "::warning::Trusted gate script is not present on the base commit; using the PR copy for this bootstrap run."
-            gate_script=".github/scripts/check_heavy_ci_gate.sh"
-          fi
-          bash "${gate_script}"
+    with:
+      paths-ignore: |
+        **/*.md
+        docs/**
+        LICENSE
+        .gitignore
+        .github/actionlint.yaml
+        .github/scripts/aiter_revert_fast.py
+        .github/scripts/sglang_downstream.py
+        .claude/*
+        op_tests/windows/*
+      duplicate-job-patterns: |
+        build_aiter_wheels
+        Standard Tests (1 GPU)
+        Standard Test Results
+        Aiter Test Gate
 
   ci_config:
     if: >-
