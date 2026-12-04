@@ -80,8 +80,9 @@ def mxfp8_decode_gemm(
     """out[M, N] bf16 = x [M, K] (e4m3, unit column stride, 16-byte row stride) with
     x_scale [M, K / 32] (e8m0, row-major) times w [N, K] ((16, 16)-preshuffled e4m3)
     with w_scale (32x4-shuffled e8m0, shuffle_mxfp8_bpreshuffle_scale)."""
-    from .kernels.tensor_shim import _run_compiled, ptr_arg
     import flydsl.expr as fx
+
+    from .kernels.tensor_shim import _run_compiled, ptr_arg
 
     m, k = x.shape
     n = w.shape[0]

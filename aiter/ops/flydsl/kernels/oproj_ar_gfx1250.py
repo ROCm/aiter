@@ -251,7 +251,9 @@ def launch_oproj_ar(
         )
 
         def stamp(slot):
-            if const_expr(tl):
+            # Kept nested: the outer test is a trace-time const_expr, the inner one
+            # a device branch; `and` would mix the two.
+            if const_expr(tl):  # noqa: SIM102
                 if tid == 0:
                     fx.ptr_store(_now32(), tlp + (bid * 4 + slot))
 

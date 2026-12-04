@@ -10,7 +10,7 @@ gemm = pytest.importorskip("aiter.ops.flydsl.kernels.mxfp8_decode_gemm_gfx1250")
 
 
 def test_oproj_ar_tile():
-    tile_m, nb, kw, wn, wdepth, wcpol, atdm = oproj_ar._CFG
+    tile_m, nb, kw, wn, wdepth, _wcpol, atdm = oproj_ar._CFG
     err = gemm.decode_gemm_config_error(
         kern.HIDDEN, 2048, tile_m, nb, 1, kw, wn, wdepth, atdm
     )
