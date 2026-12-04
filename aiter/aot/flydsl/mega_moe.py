@@ -27,7 +27,7 @@ and large-input kernels where the layout and MTPR support them), and
 
 Usage:
     # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8 with their
-    # DSpark draft layers, Kimi-K2.6)
+    # DSpark draft layers and their prefill with EPLB redundant experts (EP4 R=64, EP2 R=32), Kimi-K2.6)
     python -m aiter.aot.flydsl.mega_moe
 
     # One custom profile
@@ -90,6 +90,10 @@ V41_FLASH_EXPERTS_PER_RANKS = (96,)
 V41_FLASH_MODEL_DIM = 5120
 V41_FLASH_INTER_DIM = 2304
 V41_FLASH_MTPRS = (128, 8192, 16384, 32768)
+# (world_size, experts_per_rank) of the V4.1-Flash redundant-expert layouts ATOM's prefill recipe runs: EP4 R=64
+# and EP2 R=32. Prefill only, so the prefill MTPRs; other R compile on first use.
+V41_FLASH_REDUNDANT_PROFILES = ((4, 112), (2, 208))
+V41_FLASH_REDUNDANT_MTPRS = (8192, 16384, 32768)
 # DeepSeek-V4.1-Flash EP2 deployment profile (epr192, the EP4 shape and MTPRs).
 V41_FLASH_EP2_WORLD_SIZE = 2
 V41_FLASH_EP2_EXPERTS_PER_RANKS = (192,)
@@ -174,11 +178,13 @@ def production_jobs(
     world_size=WORLD_SIZE,
     swiglu_limit=SWIGLU_LIMIT,
     v41_flash_mtprs=V41_FLASH_MTPRS,
+    v41_flash_redundant_mtprs=V41_FLASH_REDUNDANT_MTPRS,
 ):
     """Every geometry the service ships: V4-Pro (default shape), Kimi-K3,
     V4.1-Flash EP4 / EP2 / EP8 (``v41_flash_mtprs``), with the DSpark draft
     layers' topk-3 instances on each of those EP widths
-    (``V41_FLASH_DRAFT_MTPRS``), and Kimi-K2.6 (a8w4 in ``quants`` only).
+    (``V41_FLASH_DRAFT_MTPRS``), V4.1-Flash prefill with redundant experts
+    (``v41_flash_redundant_mtprs``), and Kimi-K2.6 (a8w4 in ``quants`` only).
 
     Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
@@ -219,6 +225,16 @@ def production_jobs(
             quants=quants,
             world_size=flash_world_size,
             topk=V41_FLASH_DRAFT_TOPK,
+            model_dim=V41_FLASH_MODEL_DIM,
+            inter_dim=V41_FLASH_INTER_DIM,
+            swiglu_limit=swiglu_limit,
+        )
+    for flash_world_size, experts_per_rank in V41_FLASH_REDUNDANT_PROFILES:
+        jobs += default_jobs(
+            v41_flash_redundant_mtprs,
+            (experts_per_rank,),
+            quants=quants,
+            world_size=flash_world_size,
             model_dim=V41_FLASH_MODEL_DIM,
             inter_dim=V41_FLASH_INTER_DIM,
             swiglu_limit=swiglu_limit,
@@ -404,6 +420,9 @@ def main():
             world_size=args.world_size,
             swiglu_limit=args.swiglu_limit,
             v41_flash_mtprs=V41_FLASH_MTPRS if default_mtprs else tuple(args.mtpr),
+            v41_flash_redundant_mtprs=(
+                V41_FLASH_REDUNDANT_MTPRS if default_mtprs else tuple(args.mtpr)
+            ),
         )
     else:
         jobs = default_jobs(
