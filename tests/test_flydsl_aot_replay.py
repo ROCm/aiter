@@ -1170,7 +1170,7 @@ def test_only_keeps_the_jobs_with_the_cells():
     assert replay._only(jobs, ["n=64", "w_scale_block=32x32"]) == jobs[:3]
 
 
-def test_an_entries_only_replay_runs_one_job_of_each_kind_alone_first(monkeypatch):
+def test_an_entries_only_replay_runs_one_job_of_each_kind_alone_first():
     kinds = [{"kernel_name": f"k{i}", "n": 64} for i in range(3)]
     jobs = [{**kind, "m": m} for kind in kinds for m in range(1, 21)]
     # A build's runs: neighbours together, whatever the worker count.
@@ -1279,7 +1279,9 @@ def test_an_entries_only_replay_visits_the_sizes_below_a_row_that_requests_nothi
     assert len(outcome["probes"]) == 2 and len(outcome["results"]) == 1
 
 
-def test_a_size_that_fails_below_a_row_is_reported_not_failed(monkeypatch):
+def test_a_size_that_fails_below_a_row_fails_unless_the_runtime_refuses_it(
+    monkeypatch,
+):
     module = _other_backend_module(limit=100, fails_at=(1,))
     module.REFUSALS = ()
     monkeypatch.setattr(
@@ -1290,18 +1292,75 @@ def test_a_size_that_fails_below_a_row_is_reported_not_failed(monkeypatch):
     [probe] = replay._replay_batch("a_module", [job], "launch", entries_only=True)[
         "probes"
     ]
-    assert probe["compile_time"] == 0.0 and probe["shape"] == "M=1"
+    # As at a size a build's replay visits: a stand-in of the dry run that
+    # an upgrade broke must not pass for the runtime refusing the size.
+    assert probe["compile_time"] is None and probe["shape"] == "M=1"
     assert probe["unidentified"] == "ValueError: no kernel for M=N"
     # A limit the module names is the runtime refusing the size.
     module.REFUSALS = (r"^ValueError: no kernel for M=",)
     [probe] = replay._replay_batch("a_module", [job], "launch", entries_only=True)[
         "probes"
     ]
-    assert "refused" in probe and "unidentified" not in probe
+    assert "refused" in probe and probe["compile_time"] == 0.0
     # And so is a NotImplementedError, as at a row's own size.
     assert "refused" in replay._unidentified(
         module, job, 1, ("NotImplementedError", "x")
     )
+
+
+def test_a_probe_only_row_that_falls_back_at_its_own_size_is_built_there(monkeypatch):
+    """Its own size was not replayed, so its entries are not built yet."""
+    module = _switching_module(switches=())  # the same entry at every size
+    built = []
+    monkeypatch.setattr(
+        replay,
+        "replay_job",
+        lambda module, job, probe=False: (
+            built.append(job["m"]) or {"compile_time": 0.0},
+            frozenset(),
+        ),
+    )
+    monkeypatch.setattr(replay.importlib, "import_module", lambda name: module)
+    job = {"kernel_name": "other", "gfx": "gfx950", "cu_num": 256, "m": 64, "m_low": 1}
+    replay._replay_batch(
+        "a_module", [dict(job, probe_only=True)], "x", entries_only=True
+    )
+    assert built == [1]  # one size of the range builds the entry they share
+    built.clear()
+    replay._replay_batch("a_module", [job], "x", entries_only=True)
+    assert built == [64]  # a FlyDSL row built it at its own size
+
+
+def test_an_entries_only_replay_tells_a_row_that_requests_no_kernel(monkeypatch):
+    """A row whose entry is on disk launches nothing there, so launching
+    nothing is not it: the row must name no entry either."""
+    monkeypatch.setattr(
+        replay, "replay_job", lambda *a, **k: ({"compile_time": 0.0}, frozenset())
+    )
+    job = {"kernel_name": "launch", "gfx": "gfx950", "cu_num": 256, "m": 64, "m_low": 1}
+    for module, unreached in (
+        (_switching_module(switches=()), False),  # names an entry: on disk
+        (_other_backend_module(limit=0), True),  # names none at any size
+    ):
+        monkeypatch.setattr(replay.importlib, "import_module", lambda name, m=module: m)
+        [row] = replay._replay_batch("a_module", [job], "x", entries_only=True)[
+            "results"
+        ]
+        assert row["unreached"] is unreached
+
+
+def test_cells_match_as_the_tables_read_them():
+    assert replay.cell_matches(None, "32x32") and replay.cell_matches("", "32x32")
+    assert replay.cell_matches("0", "128x128")  # a merge's cell for a missing column
+    assert replay.cell_matches("nan", "128x128")
+    assert replay.cell_matches("32x32", "32x32") and not replay.cell_matches(
+        "1x32", "32x32"
+    )
+    assert replay.cell_matches("1", "True") and replay.cell_matches("True", "True")
+    assert not replay.cell_matches("False", "True") and not replay.cell_matches(
+        "1", "False"
+    )
+    assert replay.cell_matches("torch.BFloat16", "torch.bfloat16")
 
 
 def test_a_size_another_backend_serves_requests_no_entry(monkeypatch):
@@ -1341,7 +1400,6 @@ def test_gemm_probe_jobs_are_the_rows_of_other_backends(tmp_path):
 def test_probe_jobs_run_in_full_runs_and_only_when_filling_the_cache(monkeypatch):
     jobs = [{"kernel_name": f"other{m}", "m": m, "probe_only": True} for m in range(20)]
     jobs.append({"kernel_name": "flydsl", "m": 1})
-    monkeypatch.setattr(replay, "get_max_workers", lambda count: 64)
     batches = replay._batches(jobs, True)
     # Each is of a kind of its own, but builds at most a fallback: no fork each.
     assert [len(b) for b in batches[:1]] == [1] and batches[0][0][
@@ -1434,7 +1492,8 @@ def warm_up_env(tmp_path, monkeypatch):
     from aiter.ops.flydsl import aot_cache, aot_warm_up
 
     table = tmp_path / "a8w8_bpreshuffle_tuned_gemm.csv"
-    table.write_text("gfx,cu_num,M,N,K\n")
+    rows = ["gfx950,256,1,64,128", "gfx950,256,8,64,128", "gfx950,256,1,64,256"]
+    table.write_text("\n".join(["gfx,cu_num,M,N,K", *rows]) + "\n")
     state = SimpleNamespace(table=str(table), commands=[], returncode=0, path=table)
 
     def run(command, env, **kwargs):
@@ -1464,7 +1523,12 @@ def test_warm_up_replays_a_table_once_and_stamps_it(warm_up_env, tmp_path):
     assert aot_warm_up.warm_up(_GEMM, table)
     assert aot_warm_up.warm_up(_GEMM, table)
     [(command, env)] = warm_up_env.commands
-    assert command[1:] == ["-m", _GEMM, "--arch", "gfx950", "--csv", table] + [
+    # python -c <runner> <aiter's parent directory> <module> <its arguments>
+    assert command[1] == "-c" and command[4] == _GEMM
+    assert (pathlib.Path(command[3]) / "aiter" / "__init__.py").samefile(
+        pathlib.Path(aot_warm_up.__file__).parents[2] / "__init__.py"
+    )
+    assert command[5:] == ["--arch", "gfx950", "--csv", table] + [
         "--entries-only",
         "--only",
         "cu_num=256",
@@ -1483,7 +1547,7 @@ def test_warm_up_replays_a_table_once_and_stamps_it(warm_up_env, tmp_path):
     aot_warm_up.warm_up(_GEMM, table, gfx="gfx942", cu_num=80)
     assert warm_up_env.commands[-1][0][-1] == "cu_num=80"
     assert warm_up_env.commands[-1][1]["GPU_ARCHS"] == "gfx942"
-    assert warm_up_env.commands[-1][0][3:5] == ["--arch", "gfx942"]
+    assert warm_up_env.commands[-1][0][5:7] == ["--arch", "gfx942"]
     warm_up_env.path.write_text("gfx,cu_num,M,N,K\ngfx950,256,1,64,128\n")
     warm_up_env.new_process()
     aot_warm_up.warm_up(_GEMM, table)
@@ -1562,6 +1626,7 @@ def test_a_process_that_waits_goes_on_once_its_shape_is_stamped(
     """Not once every replay queued before it has run: another process holds
     the lock for another shape's replay while this one's stamp appears."""
     import fcntl
+    import time
 
     from aiter.ops.flydsl import aot_warm_up
 
@@ -1582,7 +1647,8 @@ def test_a_process_that_waits_goes_on_once_its_shape_is_stamped(
             stamp.write_text(text)  # the other process's replay of it ended
         assert len(waits) < 10, "the waiting process did not see the stamp"
 
-    monkeypatch.setattr(aot_warm_up.time, "sleep", sleep)
+    clock = SimpleNamespace(sleep=sleep, monotonic=time.monotonic, time=time.time)
+    monkeypatch.setattr(aot_warm_up, "time", clock)  # not the global time.sleep
     with open(lock_path, "a") as held:  # another open file: another process
         fcntl.flock(held, fcntl.LOCK_EX)
         assert aot_warm_up.warm_up(_GEMM, warm_up_env.table, n=64, k=128)
@@ -1620,12 +1686,60 @@ def test_only_a_table_with_a_replay_is_warmed_up(warm_up_env, monkeypatch, tmp_p
     from aiter.ops import gemm_op_common
 
     monkeypatch.setattr(gemm_op_common, "_WARMED_SHAPES", set())
+    rows = "gfx,cu_num,M,N,K\ngfx950,256,1,64,128\n"
     other = tmp_path / "a8w8_tuned_gemm.csv"  # the CK table: no FlyDSL replay
-    other.write_text("gfx,cu_num,M,N,K\n")
+    other.write_text(rows)
     gemm_op_common.warm_up_tuned_shape(str(other), 64, 128)
+    # A table whose replay cannot reach its FlyDSL kernels (Table.warm_up).
+    routed = tmp_path / "a8w8_blockscale_tuned_gemm.csv"
+    routed.write_text(rows)
+    gemm_op_common.warm_up_tuned_shape(str(routed), 64, 128)
+    # And a shape the table has no row of: its first launch builds the
+    # heuristic's kernel, a replay process would only select no job.
+    gemm_op_common.warm_up_tuned_shape(warm_up_env.table, 64, 999)
     assert not warm_up_env.commands
+    assert len(gemm_op_common._WARMED_SHAPES) == 3  # each settled, none asked again
     gemm_op_common.warm_up_tuned_shape(warm_up_env.table, 64, 128, "gfx950", 256)
     assert len(warm_up_env.commands) == 1
+
+
+def test_a_shape_has_rows_as_the_replay_will_select_them(tmp_path):
+    from aiter.ops import gemm_op_common
+
+    table = tmp_path / "bf16_tuned_gemm.csv"
+    table.write_text(
+        "gfx,cu_num,M,N,K,bias,w_scale_block,q_dtype_w\n"
+        "gfx950,256,1,64,128,1,0,torch.float8_e4m3fn\n"  # as a merge writes them
+        "gfx950,256,1,64.0,256.0,False,32x32,torch.float8_e4m3fn\n"
+    )
+    has = lambda n, k, **cells: gemm_op_common._has_tuned_rows(str(table), n, k, cells)
+    assert has(64, 128, bias="True") and not has(64, 128, bias="False")
+    assert has(64, 128, w_scale_block="128x128")  # 0: the column's default
+    assert has(64, 256, bias="False", w_scale_block="32x32")
+    assert not has(64, 256, w_scale_block="1x32") and not has(64, 512)
+    # What gemm_a8w8_ASM asks of every shape: no int8 row, no replay process.
+    assert not has(64, 128, q_dtype_w="torch.int8")
+    assert has(64, 128, q_dtype_w="torch.float8_e4m3fn")
+
+
+def test_a_bad_timeout_is_the_default(monkeypatch):
+    from aiter.ops.flydsl import aot_warm_up
+
+    monkeypatch.setenv("AITER_FLYDSL_AOT_WARM_UP_TIMEOUT", "30m")
+    assert aot_warm_up._timeout() == 1800
+    monkeypatch.setenv("AITER_FLYDSL_AOT_WARM_UP_TIMEOUT", "30")
+    assert aot_warm_up._timeout() == 30
+
+
+def test_a_fork_during_a_warm_up_does_not_inherit_its_lock():
+    from aiter.ops.flydsl import aot_warm_up
+
+    with aot_warm_up._lock:  # another thread's replay, at the fork
+        pid = os.fork()
+        if pid == 0:  # the child: its own lock must be free
+            os._exit(0 if aot_warm_up._lock.acquire(timeout=5) else 1)
+        _, status = os.waitpid(pid, 0)
+    assert os.WEXITSTATUS(status) == 0
 
 
 def test_a_lookup_warms_up_its_own_shape_only(warm_up_env, monkeypatch):

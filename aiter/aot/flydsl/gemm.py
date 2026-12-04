@@ -305,6 +305,9 @@ class Table:
     all_rows: bool = False
     # Some tables select by kernelName rather than a libtype column.
     kernel_prefix: str = ""
+    # Whether a replay of the table's entry reaches its FlyDSL kernels, so
+    # that the runtime's warm-up of a shape builds something.
+    warm_up: bool = True
 
 
 TABLES = (
@@ -326,6 +329,10 @@ TABLES = (
         "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE",
         ("gfx", "cu_num", "N", "K"),
         _a8w8_blockscale,
+        # gemm_a8w8_blockscale is a routed custom op whose fake runs under
+        # the dry run: its replay launches nothing (a build reports the rows
+        # [UNREACHED]), so a warm-up would only make the lookup wait.
+        warm_up=False,
     ),
     Table(
         "a8w8_blockscale_bpreshuffle_tuned_gemm",
@@ -383,8 +390,8 @@ def _runtime_file(table: Table) -> str:
 
 def __getattr__(name: str):
     # Naming a table's runtime file merges its per-model files, so the
-    # defaults are named when a replay asks for them, not at import: the
-    # runtime imports this module to warm one table up.
+    # defaults are named when a replay without ``--csv`` asks for them, not
+    # at import: the runtime imports this module to warm one shape up.
     if name == "DEFAULT_CSVS":
         return [_runtime_file(table) for table in TABLES]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -396,12 +403,15 @@ def table_of(csv_path: str) -> Table | None:
     carry too) the file name holds, the longest that matches:
     ``bf16_tuned_gemm`` must not claim a batched table."""
     path = os.path.realpath(csv_path)
-    for table in TABLES:
-        if os.path.realpath(_runtime_file(table)) == path:
-            return table
     base = os.path.basename(csv_path)
     names = [name for name in _TABLES if name in base]
-    return _TABLES[max(names, key=len)] if names else None
+    named = _TABLES[max(names, key=len)] if names else None
+    # Naming a table's runtime file merges its per-model files: ask the table
+    # the name suggests first, which is the answer for a merged file.
+    for table in sorted(TABLES, key=lambda table: table is not named):
+        if os.path.realpath(_runtime_file(table)) == path:
+            return table
+    return named
 
 
 def _column(row: dict, name: str) -> str:

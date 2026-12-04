@@ -1,11 +1,44 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import os
 
 from aiter import logger
 
 from ..jit.core import compile_ops
+
+
+@functools.lru_cache(maxsize=32)
+def _tuned_shapes(tuned_file: str) -> dict:
+    """{(N, K): the distinct rows of that shape, without M} of a tuned table,
+    read once: a warm-up starts a process, which a shape with no row does not
+    need."""
+    import csv
+
+    shapes: dict = {}
+    with open(tuned_file, newline="") as f:
+        for row in csv.DictReader(line for line in f if not line.startswith("#")):
+            try:
+                n = int(float(row.get("N") or row["n"]))
+                k = int(float(row.get("K") or row["k"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            cells = tuple(sorted((c, v or "") for c, v in row.items() if c != "M"))
+            shapes.setdefault((n, k), set()).add(cells)
+    return shapes
+
+
+def _has_tuned_rows(tuned_file: str, n: int, k: int, cells: dict) -> bool:
+    """Whether the table has a row of the shape, as the replay's ``--only``
+    will select them (``replay.cell_matches``)."""
+    from aiter.aot.flydsl.replay import cell_matches
+
+    return any(
+        all(cell_matches(dict(row).get(name), value) for name, value in cells.items())
+        for row in _tuned_shapes(tuned_file).get((n, k), ())
+    )
+
 
 # (tuned_file, gfx, cu_num, shape) whose warm-up is settled for this process.
 _WARMED_SHAPES: set = set()
@@ -39,8 +72,17 @@ def warm_up_tuned_shape(
         # By name first: table_of() names every table's runtime file, which
         # merges the per-model files of tables this process may never read.
         base = os.path.basename(tuned_file)
-        known = any(t.name in base for t in gemm.TABLES)
-        if not known and gemm.table_of(tuned_file) is None:
+        named = [t for t in gemm.TABLES if t.name in base]
+        table = max(named, key=lambda t: len(t.name), default=None)
+        if table is None:
+            table = gemm.table_of(tuned_file)
+        if (
+            table is None
+            or not table.warm_up
+            or not _has_tuned_rows(tuned_file, shape[1], shape[2], cells)
+        ):
+            # No replay, or no row of the shape: an untuned shape runs a
+            # heuristic's kernel, which its first launch builds.
             settled = True
         else:
             from .flydsl.aot_warm_up import warm_up

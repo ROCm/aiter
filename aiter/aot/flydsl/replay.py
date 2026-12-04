@@ -420,13 +420,15 @@ def _entry_identifier(module: Any, job: dict) -> Iterator:
     size costs the host code alone."""
     import logging
 
-    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.aot.flydsl.dry_run import GpuRuntimeReached, dry_run
     from aiter.ops.flydsl.aot_cache import requested_entries
 
     def identify(size: int):
         with requested_entries() as entries:
             try:
                 module.replay({**job, "m": size})
+            except (GpuRuntimeReached, ReplayHookBroken):
+                raise  # a gap of the dry run, as in replay_job: no outcome
             except Exception as error:  # noqa: BLE001
                 # As in replay_job: a call the runtime handed to another
                 # backend, whose launch the dry run cannot carry out, has no
@@ -461,7 +463,7 @@ def _bisect_entries(identify, entries: dict, low: int, high: int) -> None:
     _bisect_entries(identify, entries, middle, high)
 
 
-def _entries_below(module: Any, job: dict, low: int) -> list[dict]:
+def _entries_below(module: Any, job: dict, low: int) -> tuple[list[dict], bool]:
     """For a replay that only fills the AOT cache: the sizes from ``low`` up
     to the job's own that a build's replay would visit (the scan's on the
     archs the module scans, else the bisection's), identified by the entries
@@ -472,8 +474,11 @@ def _entries_below(module: Any, job: dict, low: int) -> list[dict]:
     A job whose own size requests no entry (a row of another backend, or one
     the runtime refuses there) is still visited below it, as a build's replay
     does: the bisection then ends at the size under the job's own. A size the
-    call fails at builds nothing and is reported, not failed: the launch
-    that meets it fails the same way."""
+    runtime refuses builds nothing and is reported; any other failure there
+    fails the replay, as in a build's.
+
+    Returns the results of those sizes, and whether the job's own size
+    requests an entry."""
     arch = job_arch(job, _default_arch(module))
     with _entry_identifier(module, job) as identify:
         own = identify(job["m"])
@@ -493,7 +498,10 @@ def _entries_below(module: Any, job: dict, low: int) -> list[dict]:
                 _bisect_entries(identify, entries, low, high)
             for size in sorted(entries):
                 found.setdefault(entries[size], size)
-    built = set(own) if isinstance(own, frozenset) else set()
+    reached = isinstance(own, frozenset) and bool(own)
+    # A row of another backend was not replayed at its own size: should the
+    # runtime fall back to FlyDSL there too, that entry is not built yet.
+    built = set(own) if reached and not job.get("probe_only") else set()
     probes = []
     for outcome, size in found.items():
         if not isinstance(outcome, frozenset):
@@ -505,24 +513,27 @@ def _entries_below(module: Any, job: dict, low: int) -> list[dict]:
         result, _ = replay_job(module, {**job, "m": size}, probe=True)
         probes.append(result)
         built |= outcome
-    return probes
+    return probes, reached
 
 
 def _unidentified(module: Any, job: dict, size: int, error: tuple) -> dict:
     """The result of a size below a row whose call failed while its entries
     were identified: ``refused`` where the runtime refuses the call
-    (``NotImplementedError``, or a limit the module names in ``REFUSALS``),
-    else ``unidentified``."""
+    (``NotImplementedError``, or a limit the module names in ``REFUSALS``).
+    Any other error fails, as at a size a build's replay visits: a dry-run
+    stand-in that an upgrade broke must not pass for a refusal."""
     reason = ": ".join(error)
-    refused = error[0] == "NotImplementedError" or _refused(module, reason)
-    kind = "refused" if refused else "unidentified"
-    return {
+    result = {
         "kernel_name": job["kernel_name"],
         "shape": module.describe({**job, "m": size}),
         "compile_time": 0.0,
         "kernels": 0,
-        kind: reason,
     }
+    if error[0] == "NotImplementedError" or _refused(module, reason):
+        result["refused"] = reason
+    else:
+        result.update(compile_time=None, unidentified=reason)
+    return result
 
 
 def _scans(module: Any, arch: str) -> bool:
@@ -546,7 +557,7 @@ def _replay_batch(
             # A row of another backend: nothing to replay at its own size.
             results.append({"compile_time": 0.0, "kernels": 0, "probe_only": True})
             if low_m is not None and low_m < job["m"]:
-                probes += _entries_below(module, job, low_m)
+                probes += _entries_below(module, job, low_m)[0]
             continue
         result, high = replay_job(module, job)
         result["row"] = True
@@ -554,7 +565,11 @@ def _replay_batch(
         if low_m is None or low_m >= job["m"] or high is None:
             continue
         if entries_only:
-            probes += _entries_below(module, job, low_m)
+            below, reached = _entries_below(module, job, low_m)
+            probes += below
+            # An entry on disk launches nothing in such a replay: the row
+            # requests no FlyDSL kernel only if it names no entry either.
+            result["unreached"] = not reached and not high
             continue
         if _scans(module, job_arch(job, _default_arch(module))):
             probes += _scan(module, job, low_m, high)
@@ -657,11 +672,13 @@ def replay_arch(
     refused = Counter(
         re.sub(r"\d+", "N", r["unsupported"]) for r in results if r.get("unsupported")
     )
-    # A row whose entry was on disk launched nothing in such a replay.
+    # A row whose entry was on disk launched nothing in a replay that only
+    # fills the cache: there, a row is unreached if it names no entry either.
     unreached = [
         r
         for r in results
-        if r.get("kernels") == 0 and not r.get("unsupported") and not entries_only
+        if not r.get("unsupported")
+        and (r.get("unreached") if entries_only else r.get("kernels") == 0)
     ]
     # Rows of other backends, of which only the sizes they serve are visited.
     other = sum(1 for r in results if r.get("probe_only"))
@@ -711,10 +728,7 @@ def replay_arch(
         print(f"  [REFUSED] {count} sizes inside rows' ranges: {reason}", flush=True)
     unidentified = Counter(r["unidentified"] for r in probes if r.get("unidentified"))
     for reason, count in unidentified.most_common(_MAX_REASONS):
-        # A replay that only fills the cache: the launch fails the same way.
-        print(
-            f"  [UNIDENTIFIED] {count} sizes inside rows' ranges: {reason}", flush=True
-        )
+        print(f"  [FAIL] {count} sizes inside rows' ranges: {reason}", flush=True)
     return failed + probes_failed
 
 
@@ -808,17 +822,35 @@ def _jobs(module: Any, csv_paths: list[str], args: argparse.Namespace | None) ->
     return collect_aot_jobs(csv_paths, module.parse_csv)
 
 
+# What a merged table holds in a cell of a column one of its files lacks, and
+# a blank cell: a table reads them as the column's default.
+_NO_CELL = frozenset({"", "0", "0.0", "nan", "none"})
+_TRUE = frozenset({"true", "1", "1.0"})
+
+
+def cell_matches(cell, value: str) -> bool:
+    """Whether a job's ``cell`` may be the ``value`` a lookup asks for. A job
+    without the cell, or with one a table reads as its default (blank, or the
+    0 a merge writes for a column one file lacks), may: dropping it would
+    build too little, keeping it builds at most a kernel too many. Booleans
+    compare as the tables write them (``True`` or ``1``)."""
+    if cell is None:
+        return True
+    cell, value = str(cell).strip().lower(), str(value).strip().lower()
+    if cell in _NO_CELL or cell == value:
+        return True
+    return cell in _TRUE and value in _TRUE
+
+
 def _only(jobs: list[dict], only: list[str]) -> list[dict]:
-    """The jobs whose cells have the values ``only`` names (``KEY=VALUE``).
-    A job with no such cell, or a blank one, is kept: a table reads a blank
-    cell as its default, and dropping a job builds too little."""
+    """The jobs whose cells have the values ``only`` names (``KEY=VALUE``),
+    as :func:`cell_matches` compares them."""
     wanted = dict(item.split("=", 1) for item in only)
-
-    def has(job: dict, key: str, value: str) -> bool:
-        cell = job.get(key)
-        return cell is None or str(cell) in ("", value)
-
-    return [job for job in jobs if all(has(job, k, v) for k, v in wanted.items())]
+    return [
+        job
+        for job in jobs
+        if all(cell_matches(job.get(k), v) for k, v in wanted.items())
+    ]
 
 
 def _child_env(module: Any, csv_paths: list[str]) -> dict[str, str] | None:
@@ -849,7 +881,6 @@ def main(module_name: str, description: str) -> None:
         "--csv",
         type=str,
         nargs="+",
-        default=list(module.DEFAULT_CSVS),
         help="Path(s) to tuned CSV config file(s); defaults come from AITER_CONFIGS",
     )
     parser.add_argument(
@@ -877,7 +908,9 @@ def main(module_name: str, description: str) -> None:
     argv = sys.argv[1:]
     args = parser.parse_args(argv)
 
-    csv_paths = [os.path.abspath(p) for p in args.csv]
+    # Naming a module's defaults may merge every table of it: only if asked.
+    tables = list(module.DEFAULT_CSVS) if args.csv is None else args.csv
+    csv_paths = [os.path.abspath(p) for p in tables]
     for csv_path in csv_paths:
         if not os.path.isfile(csv_path):
             print(f"Error: CSV file not found: {csv_path}")

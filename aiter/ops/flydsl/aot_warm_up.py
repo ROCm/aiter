@@ -77,9 +77,34 @@ _JOBS_ENV = "AITER_FLYDSL_AOT_WARM_UP_JOBS"
 _MAX_WORKERS = 64
 # How often a process that waits for another's replay looks for its stamp.
 _LOCK_POLL_SECONDS = 0.2
+# ``python -c _RUNNER <aiter's parent directory> <module> <arguments>``: the
+# module's command line, with that directory first on ``sys.path``.
+_RUNNER = (
+    "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+    "runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)"
+)
 
 _done: set = set()
 _lock = threading.Lock()
+
+
+def _unlock_in_child() -> None:
+    """A fork while another thread warms up (a replay takes seconds to
+    minutes) copies the lock held, and the thread that would release it is
+    not in the child."""
+    global _lock
+    _lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_unlock_in_child)
+
+
+def _timeout() -> float:
+    """Seconds a replay may take; a value that is no number is the default."""
+    try:
+        return float(os.environ[_TIMEOUT_ENV])
+    except (KeyError, ValueError):
+        return 1800.0
 
 
 def _workers() -> int:
@@ -201,11 +226,21 @@ def _warm_up(module_name: str, csv_path: str, gfx, cu_num, shape: tuple) -> bool
     # is warming up is settled when that replay ends, not when every replay
     # queued before this one has.
     stamp.parent.mkdir(parents=True, exist_ok=True)
+    # No replay outlasts the timeout, so a lock held for longer than every
+    # replay queued here could take is not coming back (a process forked from
+    # one that held it): go on without the warm-up.
+    deadline = time.monotonic() + 4 * _timeout()
     with open(stamp.parent / "warm_up.lock", "a") as lock:
         while not _stamped(stamp):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                if time.monotonic() > deadline:
+                    logger.warning(
+                        f"FlyDSL AOT warm-up of {' '.join(only)} skipped: "
+                        f"{lock.name} stayed locked"
+                    )
+                    break
                 time.sleep(_LOCK_POLL_SECONDS)
                 continue
             try:
@@ -218,10 +253,11 @@ def _warm_up(module_name: str, csv_path: str, gfx, cu_num, shape: tuple) -> bool
 
 
 def _stamped(stamp: Path) -> bool:
-    """Whether a replay of this table ran: one that failed is not run again
-    (by this process, a rank waiting for the lock or a later run) until its
-    ``.failed`` file is removed, or the table, the sources or the toolchain
-    change."""
+    """Whether a replay of this shape ran: one that failed is not run again
+    (by this process, a process waiting for the lock or a later run) until
+    its ``.failed`` file is removed, or the table, the sources or the
+    toolchain change. That holds for a failure of the host's too (a timeout
+    under load): the file names the replay's log."""
     if stamp.exists():
         return True
     failed = stamp.with_suffix(".failed")
@@ -245,15 +281,21 @@ def _replay(
     # one per arch: that one imports aiter and reads the table only to start
     # this one, some seconds a waiting lookup need not pay. It reads the
     # tables this process reads (it inherits ``AITER_CONFIG_*``) with the
-    # GPUs hidden, and ends with this process.
-    command = [sys.executable, "-m", module_name, "--arch", arch]
-    command += ["--csv", csv_path, "--entries-only", "--only", *only]
+    # GPUs hidden, and ends with this process. It imports the aiter this
+    # process imported: ``python -m`` would look in the working directory
+    # first, and miss an aiter that a ``sys.path`` entry added at run time
+    # found; entries built from other sources are filed where no launch of
+    # this process looks.
+    package_root = str(Path(__file__).resolve().parents[3])
+    command = [sys.executable, "-c", _RUNNER, package_root, module_name]
+    command += ["--arch", arch, "--csv", csv_path, "--entries-only"]
+    command += ["--only", *only]
     env = replay_env(arch, _workers())
     env.update({"AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()), ENV: "0"})
     log = stamp.with_suffix(".log")
     started = time.time()
-    timeout = float(os.environ.get(_TIMEOUT_ENV, "1800"))
-    logger.info(f"FlyDSL AOT warm-up: {' '.join(command)}")
+    timeout = _timeout()
+    logger.info(f"FlyDSL AOT warm-up: {module_name} {' '.join(command[5:])}")
     with open(log, "w") as out:
         try:
             code = subprocess.run(
@@ -275,5 +317,5 @@ def _replay(
         stamp.with_suffix(".failed").write_text(reason + "\n")
         logger.warning(f"FlyDSL AOT warm-up failed: {reason}")
         return
-    stamp.write_text(" ".join(command) + "\n")
+    stamp.write_text(f"{module_name} {' '.join(command[5:])}\n")
     logger.info(f"FlyDSL AOT warm-up of {what}: {took:.1f} s")
