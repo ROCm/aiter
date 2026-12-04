@@ -379,6 +379,11 @@ def unified_attention_gluon_supported(
             call routes to: the 2D one if sliding_window, else the 3D one if
             all_decode, else both, since the batch decides between them. False on
             other architectures.
+
+    Note:
+        On gfx1250 the answer is conservative, not exact: `unified_attention` picks
+        the 2D or the 3D kernel from the batch, which this function does not see.
+        True means the call runs on a Gluon kernel; False does not mean it cannot.
     """
     if IS_DEVICE_ARCH_GFX12:
         if head_size_v is None:
