@@ -1104,9 +1104,9 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 block_table_stride,
                 batch_size,
                 value_attrs={
-                    # BN64 fits 3 waves/SIMD (<=168 VGPR, 3 WGs of LDS per CU) at D128; D256 doubles the O
-                    # accumulators and the K/V LDS, so 2.
-                    "rocdl.waves_per_eu": 3 if traits.HEAD_DIM <= 128 else 2,
+                    # BN64 fits 3 waves/SIMD (<=168 VGPR, 3 WGs of LDS per CU) at D128. D256 at 2 waves spills 55
+                    # VGPRs; at 1 the allocator gets AGPRs (280 total, no scratch) and runs 9-25% faster.
+                    "rocdl.waves_per_eu": 3 if traits.HEAD_DIM <= 128 else 1,
                     "rocdl.flat_work_group_size": f"{BLOCK_SIZE},{BLOCK_SIZE}",
                     "passthrough": passthrough_entries,
                 },
