@@ -303,8 +303,9 @@ def mla_nvfp4_prefill_update_cache(
     mla_nvfp4_update_cache writes the gathered [T,16,576] tiles (N16 AUX), for
     finite values (a block holding an Inf or a NaN in a valid row may differ, as
     in mla_nvfp4_decode_prep, whose requantization this shares). The tiles are
-    never built. Rows at or past valid_tokens[t] are not read and get
-    zero codes and 0x7F scales; a tile of page -1 writes nothing.
+    never built. Rows at or past valid_tokens[t], and rows whose gather index
+    is outside [0, N), are not read and get zero codes and 0x7F scales; a
+    tile of page -1 writes nothing.
 
     k_nope and k_rope need a unit last stride and 16-byte aligned rows (a
     [N,576] latent's two slices qualify). gather is int32 or int64 [T*16];

@@ -96,7 +96,11 @@ def run_reference(latent, gather, valid):
     fp32 ``latent [N, 576]``, ``gather [T * 16]`` and ``valid [T]`` (numpy)."""
     t = valid.shape[0]
     live = np.arange(TILE)[None, :] < valid[:, None]
-    x = _ftz(np.where(live[..., None], latent[gather.reshape(t, TILE)], 0))
+    rows = gather.reshape(t, TILE)
+    # A row whose index is outside the latent is not read, as one past valid.
+    live &= (rows >= 0) & (rows < latent.shape[0])
+    rows = np.where(live, rows, 0)
+    x = _ftz(np.where(live[..., None], latent[rows], 0))
     # NoPE: one scale per 16 rows x 16 channels.
     blocks = x[..., :NOPE].reshape(t, TILE, NOPE // 16, 16).transpose(0, 2, 1, 3)
     codes, sf = _quant(blocks.reshape(t, NOPE // 16, 256), True)
@@ -314,6 +318,18 @@ def _edge_inputs(case):
         a["gather"].view(-1, TILE)[past] = latent.shape[0] - 1
     elif case == "int32_gather":
         a = make_step([130, 1, 257], 16, gather_dtype=torch.int32, seed=5)
+    elif case == "gather_out_of_range":
+        # Tiles: [16] | [16, 4] | [16, 16, 1] valid rows.
+        a = make_step([16, 20, 33], 8, seed=13)
+        n = a["k_nope"].shape[0]
+        g = a["gather"].view(-1, TILE)
+        # Valid rows outside the latent: not read, written as rows past valid.
+        g[0, 3] = n
+        g[3, 0] = -1
+        g[4, 15] = n + 7
+        # Rows past valid are not read whatever their index.
+        g[2, 10] = n + 100
+        g[5, 7] = -5
     elif case == "empty_plan":
         a = make_step([5], 4, seed=6)
         for k in ("gather", "page_ids", "tile_ids", "valid_tokens"):
@@ -437,6 +453,7 @@ def main():
         "empty_and_skipped_tiles",
         "nan_past_valid",
         "int32_gather",
+        "gather_out_of_range",
         "empty_plan",
     ]
     rows = [test_edge_case(case) for case in cases]

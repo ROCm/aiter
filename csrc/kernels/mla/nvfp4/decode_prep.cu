@@ -600,13 +600,25 @@ struct PrefillArgs
     uint8_t* kv_nope;
     uint8_t* kv_aux;
     int64_t pages;
+    int64_t rows;
 };
 
 #if defined(__gfx1250__)
+// Tile row r's latent row, or -1 if r is at or past valid or its index is
+// outside [0, rows).
+template <typename G>
+__device__ __forceinline__ int64_t
+prefill_row(const PrefillArgs& a, const G* gather, int r, int valid)
+{
+    const int64_t g = r < valid ? int64_t(gather[r]) : -1;
+    return g >= 0 && g < a.rows ? g : -1;
+}
+
 // One tile, 256 threads. NoPE: a thread owns one row's 32 channels (two
 // blocks), and the 16 rows of a block are the 16 lanes of a DPP row. RoPE:
 // threads 0..127, 8 lanes per row. Rows at or past valid get zero codes and
-// scale 0x7F, as the producer writes them.
+// scale 0x7F, as the producer writes them; so do valid rows whose gather
+// index is outside [0, rows), which are not read either.
 template <typename G>
 __device__ __forceinline__ void prefill_tile(const PrefillArgs& a, int64_t u)
 {
@@ -619,13 +631,15 @@ __device__ __forceinline__ void prefill_tile(const PrefillArgs& a, int64_t u)
     const int t        = int(threadIdx.x);
 
     {
-        const int r  = t & 15;
-        const int c0 = (t >> 4) * 32;
-        uint4 v[4]   = {};
-        if(r < valid)
+        const int r     = t & 15;
+        const int c0    = (t >> 4) * 32;
+        const int64_t g = prefill_row(a, gather, r, valid);
+        const bool live = g >= 0;
+        uint4 v[4]      = {};
+        if(live)
         {
-            const uint4* s = reinterpret_cast<const uint4*>(
-                a.k_nope + int64_t(gather[r]) * a.stride_knope + c0);
+            const uint4* s =
+                reinterpret_cast<const uint4*>(a.k_nope + g * a.stride_knope + c0);
 #pragma unroll
             for(int i = 0; i < 4; ++i)
                 v[i] = s[i];
@@ -650,9 +664,9 @@ __device__ __forceinline__ void prefill_tile(const PrefillArgs& a, int64_t u)
             m = fmaxf(m, row_xor<4>(m));
             m = fmaxf(m, row_xor<8>(m));
             const Block<KvGain, true> blk(m);
-            c[2 * k]     = r < valid ? blk.codes(x + 16 * k) : 0u;
-            c[2 * k + 1] = r < valid ? blk.codes(x + 16 * k + 8) : 0u;
-            sc[k]        = r < valid ? blk.scode : 127u;
+            c[2 * k]     = live ? blk.codes(x + 16 * k) : 0u;
+            c[2 * k + 1] = live ? blk.codes(x + 16 * k + 8) : 0u;
+            sc[k]        = live ? blk.scode : 127u;
         }
         const int b0 = c0 / 2, s0 = c0 / 16;
         *reinterpret_cast<uint4*>(nope_tile + (b0 >> 4) * 256 + r * 16 + (b0 & 15)) =
@@ -663,12 +677,14 @@ __device__ __forceinline__ void prefill_tile(const PrefillArgs& a, int64_t u)
 
     if(t < 128)
     {
-        const int rr = t >> 3, j = t & 7;
-        uint32_t w[4] = {0, 0, 0, 0};
-        if(rr < valid)
+        const int rr    = t >> 3, j = t & 7;
+        const int64_t g = prefill_row(a, gather, rr, valid);
+        const bool live = g >= 0;
+        uint32_t w[4]   = {0, 0, 0, 0};
+        if(live)
         {
-            const uint4 kr = *reinterpret_cast<const uint4*>(
-                a.k_rope + int64_t(gather[rr]) * a.stride_krope + 8 * j);
+            const uint4 kr =
+                *reinterpret_cast<const uint4*>(a.k_rope + g * a.stride_krope + 8 * j);
             w[0] = kr.x, w[1] = kr.y, w[2] = kr.z, w[3] = kr.w;
         }
         float x[8];
@@ -677,11 +693,11 @@ __device__ __forceinline__ void prefill_tile(const PrefillArgs& a, int64_t u)
         rope_quant<KvGain>(x, int(__lane_id()) & ~7, j, bc, ec, word);
         // Codes 0 / 512: two 16 x 16-byte bricks each; scales at 1536 + 16 rr.
         const int off                                      = (j >> 2) * 256 + rr * 16 + (j & 3) * 4;
-        *reinterpret_cast<uint32_t*>(aux_tile + off)       = rr < valid ? bc : 0u;
-        *reinterpret_cast<uint32_t*>(aux_tile + 512 + off) = rr < valid ? ec : 0u;
+        *reinterpret_cast<uint32_t*>(aux_tile + off)       = live ? bc : 0u;
+        *reinterpret_cast<uint32_t*>(aux_tile + 512 + off) = live ? ec : 0u;
         if(j < 2)
             *reinterpret_cast<uint32_t*>(aux_tile + 1536 + rr * 16 + 4 * j) =
-                rr < valid ? word : 0x7F7F7F7Fu;
+                live ? word : 0x7F7F7F7Fu;
     }
     else if(t < 144) // each scale row's padding
         *reinterpret_cast<uint2*>(aux_tile + 1536 + (t - 128) * 16 + 8) =
@@ -1048,6 +1064,7 @@ void mla_nvfp4_prefill_update_cache(aiter_tensor_t& k_nope,
     a.kv_nope      = static_cast<uint8_t*>(kv_nope.data_ptr());
     a.kv_aux       = static_cast<uint8_t*>(kv_aux.data_ptr());
     a.pages        = pages;
+    a.rows         = n;
     const hipStream_t stream = getCurrentHIPStream();
     if(gather64)
         mla_nvfp4_prefill_update_cache_kernel<int64_t><<<int(tiles), 256, 0, stream>>>(a);
