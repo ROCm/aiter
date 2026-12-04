@@ -200,6 +200,20 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
         )
         self.assertEqual(len(api.requests), 1)
 
+    def test_workflow_run_resolution_uses_global_search_api(self) -> None:
+        api = RequestAPI(
+            {
+                "https://api.github.com/search/issues?q=repo%3AROCm%2Faiter+is%3Apr+is%3Aopen+abc1230000000000000000000000000000000000&per_page=100": {
+                    "items": [{"number": 42}]
+                }
+            }
+        )
+        number = status.resolve_pr_number(
+            api,
+            {"WORKFLOW_HEAD_SHA": "abc1230000000000000000000000000000000000"},
+        )
+        self.assertEqual(number, 42)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
