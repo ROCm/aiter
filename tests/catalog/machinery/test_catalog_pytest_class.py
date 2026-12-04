@@ -5,6 +5,12 @@
 
 from __future__ import annotations
 
+import os
+import pathlib
+import subprocess
+import sys
+from dataclasses import dataclass
+
 import pytest
 from conftest import requires_built_aiter
 
@@ -21,6 +27,7 @@ from catalog_fakes import (
 
 from aiter.catalog.registry import NoTunables, Unsupported
 from aiter.catalog.testing import standard_tests as st
+from aiter.catalog.testing.pytest_class import case_id
 
 
 def test_opting_into_a_test_twice_raises(monkeypatch):
@@ -131,3 +138,105 @@ def test_every_class_checks_each_case_makes_the_operation_input(monkeypatch):
     suite.test_case_makes_the_operation_input(ScaleCase(4))
     with pytest.raises(AssertionError, match="made a Tensor, not a ScaleInput"):
         suite.test_case_makes_the_operation_input(MakesATensor())
+
+
+@dataclass(frozen=True)
+class Shaped:
+    dims: tuple[int, ...]
+    dtype: torch.dtype
+    strided: bool = False
+    tail: int = 0
+
+
+class Named:
+    def __str__(self) -> str:
+        return "named"
+
+
+def test_case_ids_list_the_fields_that_differ_from_their_defaults():
+    assert case_id(Shaped((64, 8192), torch.bfloat16)) == "dims=64x8192-dtype=bfloat16"
+    assert (
+        case_id(Shaped((2, 8), torch.float16, strided=True))
+        == "dims=2x8-dtype=float16-strided=True"
+    )
+    assert case_id(Named()) == "named"
+
+
+HANGING_TEST = """
+import time
+from dataclasses import dataclass
+
+import torch
+
+from aiter.catalog import registry
+from aiter.catalog.registry import DeviceInfo, NoTunables
+from aiter.catalog.testing import standard_tests as st
+from aiter.catalog.testing.pytest_class import to_pytest_class
+
+
+@dataclass(frozen=True)
+class In:
+    x: torch.Tensor
+
+
+@dataclass(frozen=True)
+class Case:
+    n: int
+
+    def make_input(self, *, seed, device):
+        return In(torch.ones(self.n))
+
+
+def double(x: torch.Tensor) -> torch.Tensor:
+    return x * 2
+
+
+def hangs(i, _):
+    time.sleep(60)
+
+
+op = registry.register_operation(
+    double, lambda i: double(i.x), name="timeout_probe", input_type=In,
+    shape_type=int, input_to_shape=lambda i: i.x.numel(),
+    reference=lambda i: double(i.x),
+)
+op.register_kernel(
+    hangs, hangs, backend="test", instance_type=NoTunables,
+    available_instances=lambda shape, device: [NoTunables()],
+)
+tests = op.operation_tests(
+    cases=[Case(4)], compare_outputs=lambda c, a, e: None,
+    kernel_tests=[st.matches_reference], timeout=1.0,
+)
+TestHangs = to_pytest_class(tests, DeviceInfo("gfx950", 256))
+"""
+
+
+def test_a_test_past_its_time_limit_ends_the_process_and_is_named(tmp_path):
+    test_file = tmp_path / "test_hangs.py"
+    test_file.write_text(HANGING_TEST)
+    repo = pathlib.Path(__file__).resolve().parents[3]
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{repo}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
+    }
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            str(test_file),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "test_matches_reference[hangs-n=4]" in result.stderr
+    assert "exceeded its 1 s time limit" in result.stderr

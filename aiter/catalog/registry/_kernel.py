@@ -24,19 +24,31 @@ Instance = TypeVar("Instance")
 
 @dataclass(frozen=True)
 class KernelEntry(Generic[Instance, Input, Shape, R]):
+    """One backend implementation of an operation, registered with ``op.register_kernel``."""
+
     func: Callable[..., Any]
+    """The kernel's own binding; it gives the kernel its default name."""
+
     # Taking the instance as a parameter pins Instance to instance_type; with
     # Instance only in yielded positions, mismatched available_instances widen it
     # to a union.
     run: Callable[[Input, Instance], R]
+    """Launches the binding on the operation's input with one instance."""
 
     name: str
+    """Unique within the operation; the prefix of stored instance names."""
+
     op: OperationEntry[..., R, Input, Shape]
+    """The operation this kernel implements."""
 
     backend: str
+    """Descriptive only, such as ``"hip"`` or ``"flydsl"``; not part of identity."""
 
     instance_type: type[Instance]
+    """The type of one configuration of the kernel; ``NoTunables`` if there is none."""
+
     available_instances: Callable[[Shape, DeviceInfo], Iterable[Instance]]
+    """The instances the kernel supports for a shape on a device; never compiles, may over-claim."""
 
     def instance_to_str(self, instance: Instance) -> str:
         """The name tuned configuration files store ``instance`` under.

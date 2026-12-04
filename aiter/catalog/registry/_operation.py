@@ -27,21 +27,46 @@ Shape = TypeVar("Shape")
 Instance = TypeVar("Instance")
 
 
+def whole_output(op_input: Any, output: Any) -> Any:
+    """The default ``canonical_outputs``: every part of the output is specified."""
+    return output
+
+
 @dataclass(frozen=True)
 class OperationEntry(Generic[P, R, Input, Shape]):
-    func: Callable[P, R]
-    run: Callable[[Input], R]
-    name: str
+    """A public aiter function, registered with ``register_operation``."""
 
-    # Called with the operation's own arguments, so it shares the signature P.
+    func: Callable[P, R]
+    """The public function itself; its signature is the operation's contract."""
+
+    run: Callable[[Input], R]
+    """Calls ``func`` with the input's fields."""
+
+    name: str
+    """Unique among registered operations."""
+
     input_type: Callable[P, Input]
+    """Builds the input from the operation's own arguments, so it shares the signature P."""
+
     shape_type: type[Shape]
+    """The type of an input's shape, as kernels need it to say what they support."""
+
     input_to_shape: Callable[[Input], Shape]
-    # What the operation computes, written independently of its kernels.
+    """The shape of an input."""
+
     reference: Callable[[Input], R]
+    """What the operation computes, written independently of its kernels."""
+
+    canonical_outputs: Callable[[Input, R], R] = whole_output
+    """The output with every region the contract leaves unspecified removed or
+    normalised (padding, capacity past a valid count); compared outputs pass
+    through it."""
 
     kernels: dict[str, KernelEntry[Any, Input, Shape, R]] = field(default_factory=dict)
+    """The registered kernels, by name."""
+
     tests: OperationTestsEntry[Input, R, Any] | None = None
+    """The tests the operation declared with ``operation_tests``, if any."""
 
     def register_kernel(
         self,
@@ -86,6 +111,7 @@ class OperationEntry(Generic[P, R, Input, Shape]):
         kernel_tests: Sequence[KernelTest[Any, Case, Input, R]] = (),
         op_tests: Sequence[OpTest[Case, Input, R]] = (),
         max_instances: int | None = None,
+        timeout: float | None = 900.0,
     ) -> OperationTestsEntry[Input, R, Case]:
         if self.tests is not None:
             raise ValueError(f"tests are already declared for {self.name}")
@@ -97,6 +123,7 @@ class OperationEntry(Generic[P, R, Input, Shape]):
             tuple(kernel_tests),
             tuple(op_tests),
             max_instances,
+            timeout,
         )
         # The entry is frozen; tests are declared after the operation is registered.
         object.__setattr__(self, "tests", entry)

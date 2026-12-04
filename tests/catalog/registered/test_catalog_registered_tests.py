@@ -13,6 +13,7 @@ from conftest import requires_built_aiter
 requires_built_aiter()
 
 from aiter.catalog import registry
+from aiter.catalog.testing.pytest_class import case_id
 
 DECLARED = [op.tests for op in registry.operations() if op.tests is not None]
 DECLARED_IDS = [tests.op.name for tests in DECLARED]
@@ -29,8 +30,8 @@ def test_has_cases(tests):
 
 @pytest.mark.parametrize("tests", DECLARED, ids=DECLARED_IDS)
 def test_case_ids_are_unique(tests):
-    # pytest builds test IDs from str(case); duplicates make failures ambiguous.
-    ids = [str(case) for case in tests.cases]
+    # Duplicate test IDs make failures ambiguous.
+    ids = [case_id(case) for case in tests.cases]
     duplicates = sorted({i for i in ids if ids.count(i) > 1})
     assert not duplicates
 

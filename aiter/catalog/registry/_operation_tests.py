@@ -31,12 +31,26 @@ class OperationTestsEntry(Generic[Input, R, Case]):
     """The tests an operation opts into and what they judge outputs against."""
 
     op: OperationEntry[..., R, Input, Any]
+    """The operation under test."""
+
     cases: tuple[Case, ...]
-    # Raises unless ``actual`` is acceptable given the reference's ``expected``.
+    """The inputs to test with; each makes an input with ``make_input``."""
+
     compare_outputs: Callable[[Case, R, R], None]
+    """Raises unless ``actual`` is acceptable given the reference's ``expected``."""
+
     kernel_tests: tuple[KernelTest[Any, Case, Input, R], ...]
+    """Run against every kernel, once per available instance."""
+
     op_tests: tuple[OpTest[Case, Input, R], ...]
+    """Run against the public operation."""
+
     max_instances: int | None
+    """How many of a kernel's instances to test per case, evenly spaced; None for all."""
+
+    timeout: float | None
+    """Seconds one test may take, first-call compilation included, before the
+    process is ended; None for no limit."""
 
     def to_pytest_class(self, device: DeviceInfo) -> type:
         """See ``aiter.catalog.testing.pytest_class.to_pytest_class``."""

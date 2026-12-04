@@ -16,7 +16,11 @@ from collections.abc import Callable
 from typing import ParamSpec, TypeVar
 
 from aiter.catalog.registry._common import Func, _function_name, _key
-from aiter.catalog.registry._operation import AnyOperationEntry, OperationEntry
+from aiter.catalog.registry._operation import (
+    AnyOperationEntry,
+    OperationEntry,
+    whole_output,
+)
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -36,6 +40,7 @@ def register_operation(
     shape_type: type[Shape],
     input_to_shape: Callable[[Input], Shape],
     reference: Callable[[Input], R],
+    canonical_outputs: Callable[[Input, R], R] | None = None,
 ) -> OperationEntry[P, R, Input, Shape]:
     entry = OperationEntry(
         func,
@@ -45,6 +50,7 @@ def register_operation(
         shape_type=shape_type,
         input_to_shape=input_to_shape,
         reference=reference,
+        canonical_outputs=canonical_outputs or whole_output,
     )
 
     if entry.name in _operations:

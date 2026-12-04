@@ -58,8 +58,9 @@ def does_not_alias_inputs(
 def is_deterministic(
     kernel: KernelEntry, instance, case, op_input, verify_outputs: VerifyOutputs
 ) -> None:
-    first = kernel.run(clone(op_input), instance)
-    second = kernel.run(clone(op_input), instance)
+    canonical = kernel.op.canonical_outputs
+    first = canonical(op_input, kernel.run(clone(op_input), instance))
+    second = canonical(op_input, kernel.run(clone(op_input), instance))
     assert equal(first, second), "two launches on the same input differ"
 
 
@@ -74,7 +75,9 @@ def graph_capture(
 def on_side_stream(
     kernel: KernelEntry, instance, case, op_input, verify_outputs: VerifyOutputs
 ) -> None:
-    _check_on_side_stream(lambda x: kernel.run(x, instance), op_input)
+    _check_on_side_stream(
+        lambda x: kernel.run(x, instance), op_input, kernel.op.canonical_outputs
+    )
 
 
 # Op tests
@@ -116,8 +119,9 @@ def compiles_without_graph_breaks(
 ) -> None:
     torch._dynamo.reset()
     compiled = torch.compile(op.run, fullgraph=True)
-    expected = op.run(clone(op_input))
-    assert equal(compiled(clone(op_input)), expected)
+    expected = op.canonical_outputs(op_input, op.run(clone(op_input)))
+    actual = op.canonical_outputs(op_input, compiled(clone(op_input)))
+    assert equal(actual, expected)
 
 
 # Graph capture
@@ -211,9 +215,13 @@ def _end_failed_capture() -> None:
 _SIDE_STREAM_DELAY_CYCLES = 50_000_000
 
 
-def _check_on_side_stream(launch: Callable[[Any], Any], op_input) -> None:
+def _check_on_side_stream(
+    launch: Callable[[Any], Any],
+    op_input,
+    canonical: Callable[[Any, Any], Any],
+) -> None:
     """Launched on a side stream right after its inputs are written there, it matches."""
-    expected = launch(clone(op_input))
+    expected = canonical(op_input, launch(clone(op_input)))
 
     # Poisoned first, so a launch that overtakes the write below reads NaN
     # rather than an earlier copy's values left in a reused allocation.
@@ -229,4 +237,5 @@ def _check_on_side_stream(launch: Callable[[Any], Any], op_input) -> None:
         output = launch(side_input)
     default.wait_stream(side)
     torch.cuda.synchronize()
-    assert equal(output, expected), "the result differs when launched on a side stream"
+    actual = canonical(op_input, output)
+    assert equal(actual, expected), "the result differs when launched on a side stream"

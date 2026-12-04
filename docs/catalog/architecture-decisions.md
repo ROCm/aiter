@@ -61,7 +61,14 @@ input_to_shape, reference)` registers the public function itself
 - `input_to_shape(input) -> Shape`: the input's shape, as kernels need it to
   say what they can serve;
 - `reference(input) -> R`: what the operation computes, written independently
-  of its kernels.
+  of its kernels;
+- `canonical_outputs(input, output) -> R`, optional: the output with every
+  region the operation's contract leaves unspecified removed or normalised,
+  such as padding or capacity past a valid count. The reference's and each
+  implementation's outputs pass through it before they are compared, and
+  every bit-exact standard test (determinism, side stream, compilation)
+  compares canonical outputs. By default the whole output is specified. It
+  takes the input because what is specified can depend on it.
 
 **Consequences.** Every implementation, the op and its kernels, is launched the
 same way: on an `Input`. Tests make and copy one value instead of argument
@@ -94,6 +101,10 @@ available_instances)`:
 - `run(input, instance) -> R` adapts the op's input to the binding.
 - An *instance* is one configuration of the kernel, of type `instance_type`;
   `NoTunables` for kernels with nothing to configure.
+- Some operation parameters choose an implementation rather than describe the
+  computation (a dispatch policy, for example). A kernel may ignore them: the
+  catalog expresses that choice as an instance, and the reference ignores it
+  too.
 - `available_instances(shape, device)` yields the instances available for a
   shape on a device. It answers what the kernel supports, not what dispatch
   would choose. It is not checked against dispatch's routing. It must be cheap
@@ -215,6 +226,16 @@ and case, op tests over case. For a kernel the runner:
 - runs the test once per instance, leaving out instances that raise
   `Unsupported` (warning), and skips if none ran;
 - prefixes a failure with `kernel[instance]`.
+
+Every test runs under the declaration's `timeout` (900 seconds by default,
+first-call compilation included). A kernel that hangs cannot be interrupted
+from Python, so past the limit the runner writes the test's ID and the Python
+stack to stderr and ends the process: the rest of that test module does not
+run, but the hung test is named instead of the whole module timing out.
+
+Test IDs come from the cases: a case's own `__str__` if it defines one,
+otherwise its dataclass fields that differ from their defaults
+(`dims=64x8192-dtype=bfloat16`), so a case needs no hand-written name.
 
 The device is passed in, not read by the runner: the test module creates it
 with `DeviceInfo.current()`.
