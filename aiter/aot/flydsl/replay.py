@@ -65,6 +65,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib
+import itertools
 import os
 import re
 import subprocess
@@ -90,6 +91,7 @@ from aiter.aot.flydsl.common import (
     replay_env,
     resolve_target_arch,
     run_jobs_parallel,
+    shared_worker_slots,
     worker_waves,
 )
 
@@ -446,11 +448,15 @@ def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
 def _batches(jobs: list[dict]) -> list[list[dict]]:
     """Jobs in runs of at most ``_JOBS_PER_WORKER``, neighbours (which share
     kernels and tuned-table lookups) together, runs in a stable shuffle so
-    that no two workers start on the same kernels."""
-    ordered = sorted(jobs, key=lambda job: repr(sorted(job.items())))
+    that no two workers start on the same kernels. A run holds one CU count:
+    host code may cache what it reads of the device for the life of the
+    process, which a worker replaying another CU count would then read."""
+    cu_num = lambda job: int(job.get("cu_num") or 0)
+    ordered = sorted(jobs, key=lambda job: (cu_num(job), repr(sorted(job.items()))))
     batches = [
-        ordered[start : start + _JOBS_PER_WORKER]
-        for start in range(0, len(ordered), _JOBS_PER_WORKER)
+        run[start : start + _JOBS_PER_WORKER]
+        for run in (list(g) for _, g in itertools.groupby(ordered, key=cu_num))
+        for start in range(0, len(run), _JOBS_PER_WORKER)
     ]
     batches.sort(key=lambda batch: zlib.crc32(repr(batch[0]).encode()))
     return batches
@@ -566,30 +572,38 @@ def run(
     if not archs:
         return 0
     failed = 0
-    waves = worker_waves(get_max_workers(total), dict(target_of))
-    for wave in waves:
-        replays = []
-        for arch, share in wave.items():
-            command = [sys.executable, "-m", module_name, "--arch", arch, *argv]
-            process_env = replay_env(arch, share)
-            process_env.update(env or {})
-            replays.append(subprocess.Popen(command, env=process_env))
-        failed += sum(replay.wait() != 0 for replay in replays)
+    workers = get_max_workers(total)
+    # The archs' pools share the budget worker by worker, so that an arch that
+    # finishes leaves its workers to the others.
+    with shared_worker_slots(workers):
+        for wave in worker_waves(workers, dict(target_of)):
+            replays = []
+            for arch, share in wave.items():
+                command = [sys.executable, "-m", module_name, "--arch", arch, *argv]
+                process_env = replay_env(arch, share)
+                process_env.update(env or {})
+                replays.append(subprocess.Popen(command, env=process_env))
+            failed += sum(replay.wait() != 0 for replay in replays)
     return failed
 
 
-def run_default(module_name: str) -> int:
-    """Replay a module's default jobs (its ``DEFAULT_CSVS`` that exist, or its
-    ``default_jobs()``), as ``setup.py``'s :func:`~.common.run_aot` does.
-    Returns the number of archs whose replay failed."""
+def default_replay(
+    module_name: str,
+) -> tuple[list, list[str], dict[str, str] | None]:
+    """A module's default jobs (its ``DEFAULT_CSVS`` that exist, or its
+    ``default_jobs()``), with the ``argv`` and ``env`` of :func:`run` that
+    replay them."""
     module = importlib.import_module(module_name)
     csv_paths = [p for p in module.DEFAULT_CSVS if os.path.isfile(p)]
-    return run(
-        module_name,
-        _jobs(module, csv_paths, None),
-        ["--csv", *csv_paths] if csv_paths else [],
-        env=_child_env(module, csv_paths),
-    )
+    argv = ["--csv", *csv_paths] if csv_paths else []
+    return _jobs(module, csv_paths, None), argv, _child_env(module, csv_paths)
+
+
+def run_default(module_name: str) -> int:
+    """Replay a module's default jobs (:func:`default_replay`). Returns the
+    number of archs whose replay failed."""
+    jobs, argv, env = default_replay(module_name)
+    return run(module_name, jobs, argv, env=env)
 
 
 def _default_arch(module: Any) -> str:
@@ -685,7 +699,10 @@ def main(module_name: str, description: str) -> None:
     print("=" * 72)
     for csv_path in csv_paths:
         print(f"  CSV:          {csv_path}")
-    print(f"  Cache dir:    {cache_dir}")
+    from aiter.ops.flydsl.aot_cache import cache_root
+
+    print(f"  Cache dir:    {cache_dir}  (FlyDSL JIT: <kernel>/*.pkl)")
+    print(f"  AOT entries:  {cache_root()}  (export_to_c: <fingerprint>/<cache>/*.o)")
     print("=" * 72, flush=True)
 
     started = time.time()
