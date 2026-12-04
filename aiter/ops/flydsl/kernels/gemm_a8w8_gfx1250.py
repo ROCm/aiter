@@ -312,10 +312,11 @@ def launch_gemm_a8w8(
     # both test it.
     acc_quant = fuse_quant_out and wmma_n_rep % 2 == 0
     # After the input fence, stage C at the tail and reuse the head for flush.
-    # The fused quant from the accumulators also hands its staged e4m3 and
-    # e8m0 bytes to a TDM store, so it uses the same tail slot; the LDS-staged
-    # fused quant reads C back with DS loads and keeps it at the head.
-    tdm_c_out = not fuse_quant_out or acc_quant
+    # The fused quant from the accumulators (and the SwiGLU one) also hands its
+    # staged e4m3 and e8m0 bytes to a TDM store, so it uses the same tail slot;
+    # the LDS-staged fused quant reads C back with DS loads and keeps it at the
+    # head.
+    tdm_c_out = not fuse_quant_out or fuse_act_mul or acc_quant
     FLUSH_BYTES = get_flush_lds_size(num_waves) if tdm_c_out else 0
     ARENA_B = (
         (max(PANEL_OFF + PANEL_A + PANEL_B, FLUSH_BYTES + C_STORE_B) + 127) // 128 * 128
@@ -1513,7 +1514,7 @@ def launch_gemm_a8w8(
             # one row per lane, so a 32-column output group is tiles j=0,1 of
             # lanes l and l^16 -- the same cross-lane max as fuse_quant_out.
             OUT_TN = tile_n // 2
-            lds8 = fx.recast_iter(fx.Int8, base_ptr)
+            lds8 = fx.recast_iter(fx.Int8, c_base_ptr)
             gC8_base = fx.recast_iter(
                 fx.PointerType.get(fx.Int8.ir_type, arg_c.address_space), arg_c
             )
@@ -1567,7 +1568,7 @@ def launch_gemm_a8w8(
                         gn=GN,
                         wave=WAVE,
                     )
-            workgroup_barrier(use_cluster=False)
+            _hand_lds_to_tdm()
             # Scale row stride I // 32; this tile's groups start at blk_n / 64.
             emit_mxfp8_scale_rows_store(
                 lds8,
