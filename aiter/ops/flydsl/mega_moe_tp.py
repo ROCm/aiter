@@ -432,7 +432,9 @@ class MegaMoeTP:
         rows = {}
         for act in ("fp4", "bf16"):
             for mode in modes + [cfg.comm_mode]:
-                rows[act] = tuned_rows(path, {**key, "comm_mode": mode, "act": act}, "tot")
+                rows[act] = tuned_rows(
+                    path, {**key, "comm_mode": mode, "act": act}, "tot"
+                )
                 if rows[act]:
                     break
         if not (rows["fp4"] and rows["bf16"]):
@@ -441,7 +443,9 @@ class MegaMoeTP:
         for tot in sorted(set(rows["fp4"]) | set(rows["bf16"])):
             r4 = nearest(rows["fp4"], tot, clamp=True)
             r16 = nearest(rows["bf16"], tot, clamp=True)
-            if not (r4.get("us") and r16.get("us")) or float(r16["us"]) >= float(r4["us"]):
+            if not (r4.get("us") and r16.get("us")) or float(r16["us"]) >= float(
+                r4["us"]
+            ):
                 break
             a16_max = tot + 1
         return a16_max

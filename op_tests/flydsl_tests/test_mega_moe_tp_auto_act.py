@@ -42,13 +42,16 @@ def _layer(monkeypatch, path, comm_mode="ar", comm_dtype="bf16", experts=129, to
 def _write(path, rows):
     with open(path, "w", newline="") as f:
         f.write(FIELDS + "\n")
-        for mode, act, tot, us in rows:
-            f.write(f"gfx950,256,6144,768,129,5,4,{mode},{act},{tot},1,0,0,,,,{us}\n")
+        f.writelines(
+            f"gfx950,256,6144,768,129,5,4,{mode},{act},{tot},1,0,0,,,,{us}\n"
+            for mode, act, tot, us in rows
+        )
 
 
 def test_shipped_table_m3_runs_a4w4_everywhere(monkeypatch):
     """MiniMax-M3.1 TP4 (128 + shared experts, top-4 + shared): the shipped table's fp4 rows
-    are faster at every tuned batch (ar 8 tokens: 44.0 vs 51.8 us), so no a16w4 batch."""
+    are faster at every tuned batch (ar 8 tokens: 44.0 vs 51.8 us), so no a16w4 batch.
+    """
     path = mtp.AITER_CONFIGS.AITER_CONFIG_MEGA_MOE_TP_SM_FILE
     with open(path) as f:
         have = any(
