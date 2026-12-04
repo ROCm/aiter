@@ -501,7 +501,7 @@ def _check_replica_swap(
             _ret_merge_groups(ids, epr, moe.experts, moe.rank, merge)
             for ids in physical
         ]
-        exact = _all_ranks(all(torch.equal(groups[0], g) for g in groups), x.device)
+        exact = _all_ranks(all(torch.equal(groups[0], g) for g in groups[1:]), x.device)
         regrouped = not exact
     rels = []
     if check_ref:
