@@ -4,7 +4,7 @@ from collections import namedtuple
 
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as llvm_dialect
-from flydsl.expr import as_ir_value, gpu, rocdl
+from flydsl.expr import as_ir_value, gpu, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster, tdm_ops
 from flydsl.expr.typing import T
 
@@ -90,6 +90,79 @@ def make_sgpr_opaque(val_i32):
         is_align_stack=False,
     )
     return op.res
+
+
+# PR7827 uses software prefetch to refill code evicted by alternating kernels.
+# MODE bit24 is wave-local; set only that bit, preserving floating-point modes.
+_HWREG_MODE_SCALAR_PREFETCH_EN = 1 | (24 << 6)
+
+
+def enable_kernel_code_prefetch():
+    """Enable instruction prefetch without draining Tensor/LDS operations."""
+    # FlyDSL 0.5 has no typed s_wait_xcnt/s_setreg interface. CDNA5 ISA
+    # section 8.5 requires XCNT=0 before prefetch (xnack-replay workaround).
+    llvm_dialect.InlineAsmOp(
+        res=None, operands_=[], asm_string="s_wait_xcnt 0", constraints="",
+        has_side_effects=True, is_align_stack=False,
+    )
+    llvm_dialect.call_intrinsic(
+        None, "llvm.amdgcn.s.setreg",
+        [fx.Int32(_HWREG_MODE_SCALAR_PREFETCH_EN).ir_value(),
+         fx.Int32(1).ir_value()], [], [],
+    )
+
+
+def _kernel_code_span(func_index, region):
+    """Return this call site's address and bytes to its own function end."""
+    # FlyDSL exposes no code-PC or function-size query. The assembler binds
+    # .Lfunc_end to the actual outer kernel; temporaries use allocated SGPRs.
+    label = f".Lkprefetch{func_index}_{region}"
+    pc = llvm_dialect.InlineAsmOp(
+        res=T.i64, operands_=[],
+        asm_string=f"{label}:\ns_getpc_b64 $0", constraints="=s",
+        has_side_effects=True, is_align_stack=False,
+    ).res
+    size = llvm_dialect.InlineAsmOp(
+        res=T.i32, operands_=[],
+        asm_string=f"s_mov_b32 $0, .Lfunc_end{func_index}-{label}",
+        constraints="=s", has_side_effects=True, is_align_stack=False,
+    ).res
+    return fx.Int64(pc) - 4, fx.Int32(size)
+
+
+def prefetch_kernel_code(num_waves, func_index=0, max_bytes=56 * 1024,
+                         region="entry"):
+    """Share 4 KiB requests across waves once at the outer kernel entry.
+
+    The budget is software policy, not an ISA limit. Align the first line
+    down and include its bias in the span so a short tail is not omitted.
+    Requests beyond the span repeat the last valid line, as in PR7827.
+    """
+    enable_kernel_code_prefetch()
+    start, size = _kernel_code_span(func_index, region)
+    line_start = start & fx.Int64(-128)
+    bias = (start - line_start).to(fx.Int32)
+    size = size + bias
+    cap = fx.Int32(max_bytes)
+    span = (size < cap).select(size, cap)
+    last_line = ((span - 1) >> 7) << 7
+    wave = fx.Int32(rocdl.wave_id())
+    chunks = (max_bytes + 4095) // 4096
+    for i in range_constexpr((chunks + num_waves - 1) // num_waves):
+        off = (fx.Int32(i * num_waves) + wave) << 12
+        off = (off < last_line).select(off, last_line)
+        lines = (span - off + 127) >> 7
+        lines = (lines < 32).select(lines, fx.Int32(32)) - 1
+        ptr = llvm_dialect.IntToPtrOp(
+            llvm_dialect.PointerType.get(address_space=1),
+            (line_start + fx.Int64(off)).ir_value(),
+        ).result
+        # FlyDSL 0.5 has no instruction-prefetch operation. This intrinsic
+        # lowers to S_PREFETCH_INST; length encodes cache-line count minus 1.
+        llvm_dialect.call_intrinsic(
+            None, "llvm.amdgcn.s.prefetch.inst.p1",
+            [ptr, lines.ir_value()], [], [],
+        )
 
 
 def _lds_ptr(lds_base_idx, byte_offset, element_type, alignment):
