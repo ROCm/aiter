@@ -199,7 +199,7 @@ def test_task_table(scenario, cu_count, buffer_cu_count):
 
 
 @benchmark()
-def test_sorted_sum(token, model_dim, topk, padding, parts=1):
+def test_sorted_sum(token, model_dim, topk, padding, parts=1, count=None):
     dtype = dtypes.bf16
     experts = max(4, topk)
     ids = (torch.arange(token * topk).reshape(token, topk) % experts).to(torch.int32)
@@ -228,10 +228,15 @@ def test_sorted_sum(token, model_dim, topk, padding, parts=1):
     reference = torch.zeros((token, model_dim))
     for route in range(topk):
         reference = reference + routes[:, route].float() * valid[:, route, None]
-    reduce = sorted_sum(topk, model_dim, padding, parts)
+    reduce = sorted_sum(topk, model_dim, padding, parts, count is not None)
+    num_rows = None
+    if count is not None:
+        # Rows at and past a device row count get zeros, whatever their routes.
+        num_rows = torch.tensor([count], dtype=torch.int32)
+        reference[count:] = 0
 
     def run():
-        reduce(loc_ids, down_output, output, token)
+        reduce(loc_ids, down_output, output, token, count=num_rows)
         return output
 
     actual, us = run_perftest(run)
@@ -240,7 +245,7 @@ def test_sorted_sum(token, model_dim, topk, padding, parts=1):
         actual.float(),
         rtol=0,
         atol=0,
-        msg=f"sorted_sum padding={padding} parts={parts}",
+        msg=f"sorted_sum padding={padding} parts={parts} count={count}",
     )
     assert err == 0, "padded sorted reduction is not exact"
     check_guards([storage])
@@ -465,10 +470,24 @@ def test_block_scale_dispatch():
     direct = block_scale_dispatch(1, wider, gelu, True)
     assert block_scale_dispatch(1, wider, gelu, True, swiglu_limit=7.0) == direct
     # num_local_tokens alone keeps a block-scale row (see
-    # test_num_local_tokens_dispatch for the other families).
-    assert block_scale_dispatch(1, wide, silu, True, has_num_local_tokens=True) == (
-        block_scale_dispatch(1, wide, silu, True)
-    )
+    # test_num_local_tokens_dispatch for the other families). Where the row
+    # block is wider than the 16 rows of the CK pair, the call runs the 16-row
+    # pipeline: the live rows may be far fewer than the row's token count,
+    # where a wider block loses to CK.
+    for token, shape, kept in (
+        (1, wide, True),  # batch-1
+        (256, wide, True),  # 16-row tile, CK pair 16
+        (1024, wide, False),  # 32-row tile, CK pair 16
+        (8192, wide, False),  # 64-row tile, CK pair 16
+        (1024, wider, False),
+        (1024, narrow, True),  # 32-row tile, CK pair 64
+        (32768, narrow, True),  # 64-row tile, CK pair 64
+    ):
+        row = block_scale_dispatch(token, shape, silu, True)
+        got = block_scale_dispatch(token, shape, silu, True, has_num_local_tokens=True)
+        expected = row if kept else "16_256_256_True:default:0"
+        assert isinstance(row, str) and got == expected, (token, shape, got)
+        assert kept or Config.from_string(row).BLOCK_M > 16, (token, shape, row)
 
 
 def test_gelu_doweight_dispatch():
@@ -1322,6 +1341,12 @@ def main():
             for token, (model_dim, topk, parts) in itertools.product(
                 (5, 65, 512, 1024), ((7168, 8, 14), (7168, 10, 7), (4096, 8, 8))
             )
+        ]
+        # With a row count (num_local_tokens): zero rows from the count on.
+        + [
+            test_sorted_sum(token, model_dim, topk, 0, parts, count)
+            for token, count in ((65, 1), (1024, 100), (1024, 1024), (2048, 0))
+            for model_dim, topk, parts in ((7168, 8, 1), (7168, 8, 14), (4096, 8, 8))
         ],
     )
     rows = shipped_rows()

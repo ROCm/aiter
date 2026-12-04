@@ -5321,9 +5321,27 @@ def get_2stage_cfgs(
         from aiter.ops.flydsl.fused_moe_gfx942 import row_config
 
         blockscale_prefill_row = row_config(cfg_name1).use_prefill
+        ck_cfg = _gfx942_blockscale_ck_cfg(cfg, inter_dim, activation, doweight_stage1)
         # A call the row's FlyDSL kernels cannot run takes the CK block-scale
         # pair as its tuned row, and from here on is a tuned CK call.
         row_unsupported = None
+        if (
+            has_num_local_tokens
+            and blockscale_prefill_row
+            and ck_cfg is not None
+            and row_config(cfg_name1).BLOCK_M > ck_cfg["block_m"] == 16
+            and model_dim % 512 == 0
+        ):
+            # The row's tile was tuned for its token count, but the count of
+            # live rows is a device value the host cannot read: with few of
+            # them a 32/64-row block pads every expert more than the CK pair's
+            # 16-row block and loses to it. The 16-row pipeline does not, at
+            # any count, so a call with a row count runs that one.
+            kn1 = make_fused_moe_impl_kernel_name(
+                "flydsl_gfx942", "16_256_256_True:default:0"
+            )
+            cfg = dict(cfg, kernelName1=kn1, block_m=16)
+            cfg_name1 = kn1
         if clamp_silu_limit and not blockscale_prefill_row:
             row_unsupported = "swiglu_limit (the batch-1 kernels do not clamp)"
         elif is_ep:
@@ -5348,12 +5366,7 @@ def get_2stage_cfgs(
             row_unsupported = "hidden/intermediate padding"
         elif gate_mode is not GateMode.SEPARATED:
             row_unsupported = f"gate mode {gate_mode.value!r}"
-        ck_cfg = (
-            _gfx942_blockscale_ck_cfg(cfg, inter_dim, activation, doweight_stage1)
-            if row_unsupported is not None
-            else None
-        )
-        if ck_cfg is not None:
+        if row_unsupported is not None and ck_cfg is not None:
             logger.warning(
                 f"[fused_moe] FlyDSL block-scale config {cfg_name1!r} for {keys} "
                 f"does not run {row_unsupported}; using the CK block-scale pair "

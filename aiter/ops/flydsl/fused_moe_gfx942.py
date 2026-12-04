@@ -483,16 +483,30 @@ def _sort_block_scale(topk_ids, topk_weight, problem, block_m, num_local_tokens)
     return sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, loc_ids
 
 
-def _quant_block_scale(x, scale=None, quant_dtype=None, num_rows=None):
+def _quant_block_scale(
+    x, scale=None, quant_dtype=None, num_rows=None, num_rows_factor=1
+):
     """``get_hip_quant(QuantType.per_1x128)(x, quant_dtype=...)``: the same
     quant kernel, one fp32 scale per 128 elements of a row, launched without
-    the routed ``per_group_quant`` entry around it."""
-    assert scale is None and num_rows is None
+    the routed ``per_group_quant`` entry around it. With ``num_rows`` (a
+    device Int32 count) only the first ``num_rows * num_rows_factor`` rows of
+    ``x`` are read and written; the others keep what the allocation held."""
+    assert scale is None
     xq = torch.empty(x.shape, dtype=quant_dtype, device=x.device)
     scale = torch.empty(
         (*x.shape[:-1], x.shape[-1] // 128), dtype=torch.float32, device=x.device
     )
-    aiter.dynamic_per_token_scaled_quant(xq, x.view(-1, 128), scale)
+    if num_rows is None:
+        aiter.dynamic_per_token_scaled_quant(xq, x.view(-1, 128), scale)
+    else:
+        # The kernel counts rows of 128 elements.
+        aiter.dynamic_per_token_scaled_quant(
+            xq,
+            x.view(-1, 128),
+            scale,
+            num_rows=num_rows,
+            num_rows_factor=num_rows_factor * (x.shape[-1] // 128),
+        )
     return xq, scale
 
 
@@ -569,8 +583,17 @@ def _run_prefill(
     act_quant_type_str = problem.quant_type
     stream = current_stream_arg()
     launch = launcher_for(problem.quant_type)
+    # The block-scale pipeline's work follows the count: the two quant kernels
+    # and the routing sum read it on the device and skip the rows past it.
+    block_count = None
     if quant_type == QuantType.per_1x128:
         quant_func = _quant_block_scale
+        if num_local_tokens is not None:
+            block_count = (
+                num_local_tokens
+                if num_local_tokens.dtype == torch.int32
+                else num_local_tokens.to(torch.int32)
+            )
     elif quant_type == QuantType.per_Token:
         quant_func = aiter.get_hip_quant(quant_type)
     else:
@@ -582,7 +605,9 @@ def _run_prefill(
             scale=None,
             quant_dtype=w1.dtype,
             # Per-token scales are row-local; a per-tensor one must skip padding.
-            num_rows=num_local_tokens if quant_type == QuantType.per_Tensor else None,
+            num_rows=(
+                num_local_tokens if quant_type == QuantType.per_Tensor else block_count
+            ),
         )
         a_scale = a_scale.to(torch.float32).contiguous()
     else:
@@ -645,6 +670,14 @@ def _run_prefill(
         down_in = gemm1_out[: quant_bytes // 4].view(w2.dtype)
         down_in = down_in.view(route_rows, problem.inter_dim)
         down_in_scale = gemm1_out[quant_bytes // 4 :]
+    elif block_count is not None:
+        # Gate/Up wrote the routes of the rows below the count only.
+        down_in, down_in_scale = quant_func(
+            gemm1_out.view(problem.batch * problem.topk, -1),
+            quant_dtype=w2.dtype,
+            num_rows=block_count,
+            num_rows_factor=problem.topk,
+        )
     elif weight_dtype_str == "fp8":
         down_in, down_in_scale = quant_func(
             gemm1_out.view(problem.batch * problem.topk, -1),
@@ -728,7 +761,8 @@ def _run_prefill(
         problem.model_dim,
         config.down_output_padding_bytes,
         _sum_parts(config, problem),
-    )(loc_ids, gemm2_out, cur_out, problem.batch, stream, launch)
+        block_count is not None,
+    )(loc_ids, gemm2_out, cur_out, problem.batch, stream, launch, block_count)
     return cur_out
 
 
