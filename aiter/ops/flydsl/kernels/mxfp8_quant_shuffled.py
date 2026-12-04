@@ -67,7 +67,8 @@ def _e8m0_bf16(amax_bits):
     ceil(log2(amax / 448)) = e - 8 + [m > 1.75], so it is the exponent field - 8 +
     [mantissa > 0x60], which (a + 0x1F) >> 7 gives in one carry; zero, denormal and tiny
     maxima land on 0. The conversion divides by 2^(byte - 127); byte 0 would make that a
-    denormal, so such a block (maximum below 2^-119) is converted with 2^-126 instead."""
+    denormal, so such a block (maximum below 2^-119) is converted with 2^-126 instead.
+    """
     t = (fx.Int32(amax_bits) + fx.Int32(0x1F)) >> 7
     sb = _i32_max(t, fx.Int32(8)) - fx.Int32(8)
     scale = ((_i32_max(t, fx.Int32(9)) - fx.Int32(8)) << 23).bitcast(fx.Float32)
@@ -144,11 +145,15 @@ def compile_mxfp8_quant_shuffled(*, K: int):
         s_rsrc = buffer_ops.create_buffer_resource_from_addr(
             arg_s, num_records_bytes=n_tiles * 256
         )
-        row0 = mb * 32 + wrow + half  # this lane's row in its first row pair (pair j: + 2j)
+        row0 = (
+            mb * 32 + wrow + half
+        )  # this lane's row in its first row pair (pair j: + 2j)
         x_dw = (row0 * (2 * K) + kb * 512 + piece * 16) // 4
         # this lane's 8 codes: K-chunk of 64 (kb * 4 + piece // 8), 16-chunk (piece % 8) // 2,
         # byte (piece % 2) * 8; the row part is added per row pair below
-        q_off = (kb * 4 + piece // 8) * 1024 + ((piece % 8) // 2) * 256 + (piece % 2) * 8
+        q_off = (
+            (kb * 4 + piece // 8) * 1024 + ((piece % 8) // 2) * 256 + (piece % 2) * 8
+        )
         lds_base = fx.Int32(fx.ptrtoint(smem.sc.ptr))
         # the scale byte of (group, row): shuffled chunk position
         # ((klane * 16 + mlane) * 2 + kpack) * 2 + mpack
@@ -161,9 +166,13 @@ def compile_mxfp8_quant_shuffled(*, K: int):
 
         raw = [
             buffer_ops.buffer_load(
-                x_rsrc, x_dw, vec_width=4, dtype=fx.Int32,
-                soffset_bytes=j * (2 * 2 * K), cache_modifier=W_CACHE_MOD,
-            )  # fmt: skip
+                x_rsrc,
+                x_dw,
+                vec_width=4,
+                dtype=fx.Int32,
+                soffset_bytes=j * (2 * 2 * K),
+                cache_modifier=W_CACHE_MOD,
+            )
             for j in range_constexpr(JP)
         ]
         for j in range_constexpr(JP):
@@ -178,9 +187,7 @@ def compile_mxfp8_quant_shuffled(*, K: int):
             m_row = wrow + 2 * j + half
             if piece % 4 == 0:
                 llvm.StoreOp(
-                    llvm.TruncOp(
-                        T.i8, _raw(sb), llvm.IntegerOverflowFlags.none
-                    ).result,
+                    llvm.TruncOp(T.i8, _raw(sb), llvm.IntegerOverflowFlags.none).result,
                     lds_ptr(sc_pos + (m_row % 16) * 4 + m_row // 16),
                 )
         fx.rocdl.s_waitcnt(lgkmcnt=0)

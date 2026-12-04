@@ -29,7 +29,24 @@ needs_gfx950 = pytest.mark.skipif(
 SHAPES = ((2560, 6144), (6144, 2048))
 ROWS = {
     (2560, 6144): [129, 150, 192, 255, 288, 300, 384, 449, 512],
-    (6144, 2048): [33, 48, 64, 70, 80, 96, 128, 160, 192, 256, 300, 320, 384, 448, 500, 512],
+    (6144, 2048): [
+        33,
+        48,
+        64,
+        70,
+        80,
+        96,
+        128,
+        160,
+        192,
+        256,
+        300,
+        320,
+        384,
+        448,
+        500,
+        512,
+    ],
 }
 
 
@@ -37,7 +54,9 @@ def ref_quant(x):
     """bf16 [M, K] -> (e4m3 codes [M, K], e8m0 bytes [M, K / 32]) by the kernel's rule."""
     m, k = x.shape
     g = x.view(m, k // 32, 32)
-    amax = g.float().abs().amax(-1).to(torch.bfloat16)  # exact: a bf16 maximum is a bf16 value
+    amax = (
+        g.float().abs().amax(-1).to(torch.bfloat16)
+    )  # exact: a bf16 maximum is a bf16 value
     bits = amax.view(torch.int16).to(torch.int32) & 0x7FFF
     t = (bits + 0x1F) >> 7
     sb = (t.clamp(min=8) - 8).to(torch.uint8)
@@ -56,13 +75,17 @@ def dequant(codes, scale_bytes):
 def make_weight(n, k, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
     w = (torch.randn(n, k, generator=g, device="cuda") * 0.05).to(dtypes.fp8)
-    ws = torch.randint(118, 130, (n, k // 32), generator=g, dtype=torch.uint8, device="cuda")
+    ws = torch.randint(
+        118, 130, (n, k // 32), generator=g, dtype=torch.uint8, device="cuda"
+    )
     return w, ws
 
 
 def run_quant(x, tile_m):
     """The op's quantizer alone (as ``mxfp8_decode_linear`` launches it)."""
-    from aiter.ops.flydsl.kernels.mxfp8_quant_shuffled import compile_mxfp8_quant_shuffled
+    from aiter.ops.flydsl.kernels.mxfp8_quant_shuffled import (
+        compile_mxfp8_quant_shuffled,
+    )
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
     m, k = x.shape
@@ -73,9 +96,15 @@ def run_quant(x, tile_m):
     n_tiles = (srows // 32) * (k // 256)
     _run_compiled(
         compile_mxfp8_quant_shuffled(K=k),
-        x.data_ptr(), codes.data_ptr(), scales.data_ptr(), m, rows, n_tiles, n_tiles,
+        x.data_ptr(),
+        codes.data_ptr(),
+        scales.data_ptr(),
+        m,
+        rows,
+        n_tiles,
+        n_tiles,
         torch.cuda.current_stream(),
-    )  # fmt: skip
+    )
     return codes, scales
 
 
@@ -96,15 +125,28 @@ def test_quant_bytes(n, k):
         rq_pad[:m] = rq.view(torch.uint8)
         rs_pad = torch.zeros((srows, k // 32), dtype=torch.uint8, device="cuda")
         rs_pad[:m] = rs
-        want_codes = shuffle_weight(rq_pad.view(dtypes.fp8), layout=(16, 16)).view(torch.uint8)
-        want_scales = shuffle_scale_a16w4(rs_pad.view(dtypes.fp8_e8m0), 1, False).view(torch.uint8)
+        want_codes = shuffle_weight(rq_pad.view(dtypes.fp8), layout=(16, 16)).view(
+            torch.uint8
+        )
+        want_scales = shuffle_scale_a16w4(rs_pad.view(dtypes.fp8_e8m0), 1, False).view(
+            torch.uint8
+        )
         assert torch.equal(codes.view(-1), want_codes.view(-1)), f"codes M={m}"
         # scale rows past M are don't-care for the GEMM (their codes are zero); compare the real rows' bytes
         got_s = scales.view(-1)[: want_scales.numel()]
-        live = shuffle_scale_a16w4(
-            (torch.arange(srows, device="cuda")[:, None] < m).expand(srows, k // 32).to(torch.uint8).view(dtypes.fp8_e8m0),
-            1, False,
-        ).view(torch.uint8).view(-1).bool()  # fmt: skip
+        live = (
+            shuffle_scale_a16w4(
+                (torch.arange(srows, device="cuda")[:, None] < m)
+                .expand(srows, k // 32)
+                .to(torch.uint8)
+                .view(dtypes.fp8_e8m0),
+                1,
+                False,
+            )
+            .view(torch.uint8)
+            .view(-1)
+            .bool()
+        )
         assert torch.equal(got_s[live], want_scales.view(-1)[live]), f"scales M={m}"
 
 
@@ -136,7 +178,9 @@ def test_unsupported():
     assert op.config(32, 6144, 2048) is None and op.config(64, 4096, 4096) is None
     w, ws = make_weight(6144, 2048)
     with pytest.raises(ValueError):
-        op.mxfp8_decode_linear(torch.zeros(16, 2048, dtype=torch.bfloat16, device="cuda"), w, ws)
+        op.mxfp8_decode_linear(
+            torch.zeros(16, 2048, dtype=torch.bfloat16, device="cuda"), w, ws
+        )
 
 
 def perf(shapes=SHAPES, rows=(64, 128, 256, 384, 512), copies=24):
@@ -156,7 +200,9 @@ def perf(shapes=SHAPES, rows=(64, 128, 256, 384, 512), copies=24):
             fn()
         graph.replay()
         torch.cuda.synchronize()
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as p:
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as p:
             for _ in range(10):
                 graph.replay()
             torch.cuda.synchronize()
@@ -166,33 +212,54 @@ def perf(shapes=SHAPES, rows=(64, 128, 256, 384, 512), copies=24):
                 tot[e.name] += e.device_time_total
         return sum(tot.values()) / (10 * copies)
 
-    print("| N x K | M | quant + bmm (us) | this op (us) | change |\n|---|---|---|---|---|")
+    print(
+        "| N x K | M | quant + bmm (us) | this op (us) | change |\n|---|---|---|---|---|"
+    )
     for n, k in shapes:
         ws_list = []
         for i in range(copies):
             w, ws = make_weight(n, k, seed=i)
-            ws_list.append((shuffle_weight(w, layout=(16, 16)), ws, op.shuffle_weight_scale(ws)))
+            ws_list.append(
+                (shuffle_weight(w, layout=(16, 16)), ws, op.shuffle_weight_scale(ws))
+            )
         for m in rows:
             if not op.supported(m, n, k):
                 continue
             x = torch.randn(m, k, device="cuda").to(torch.bfloat16)
 
-            def base():
+            def base(ws_list=ws_list, x=x):
                 for wsh, ws, _ in ws_list:
-                    xq, xs = per_group_quant_hip(x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0)
-                    gemm_a8w8_blockscale(xq, wsh, xs, ws.view(dtypes.fp8_e8m0), dtype=torch.bfloat16, isBpreshuffled=True)
+                    xq, xs = per_group_quant_hip(
+                        x,
+                        quant_dtype=dtypes.fp8,
+                        group_size=32,
+                        scale_type=dtypes.fp8_e8m0,
+                    )
+                    gemm_a8w8_blockscale(
+                        xq,
+                        wsh,
+                        xs,
+                        ws.view(dtypes.fp8_e8m0),
+                        dtype=torch.bfloat16,
+                        isBpreshuffled=True,
+                    )
 
-            def new():
+            def new(ws_list=ws_list, x=x):
                 for wsh, _, wss in ws_list:
                     op.mxfp8_decode_linear(x, wsh, wss)
 
             b, t = device_us(base), device_us(new)
-            print(f"| {n} x {k} | {m} | {b:.2f} | {t:.2f} | {100 * (t - b) / b:+.1f}% |", flush=True)
+            print(
+                f"| {n} x {k} | {m} | {b:.2f} | {t:.2f} | {100 * (t - b) / b:+.1f}% |",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--perf", action="store_true", help="also time the op against quant + bmm")
+    ap.add_argument(
+        "--perf", action="store_true", help="also time the op against quant + bmm"
+    )
     args = ap.parse_args()
     rc = pytest.main([__file__, "-q"])
     if args.perf and rc == 0:

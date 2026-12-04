@@ -80,8 +80,12 @@ PRELOAD_HINTS = {
 _PARK_ALL_ROWS = frozenset(
     [(2560, 6144, rt, 2, kw, 1) for rt, kw in ((4, 3), (4, 4), (6, 4))]
     + [(2560, 6144, rt, 5, 3, 1) for rt in (6, 7, 8, 9, 10)]
-    + [(2560, 6144, 3, 4, 3, 2), (2560, 6144, 4, 4, 3, 2), (2560, 6144, 4, 5, 4, 2),
-       (2560, 6144, 6, 4, 4, 2)]
+    + [
+        (2560, 6144, 3, 4, 3, 2),
+        (2560, 6144, 4, 4, 3, 2),
+        (2560, 6144, 4, 5, 4, 2),
+        (2560, 6144, 6, 4, 4, 2),
+    ]
     + [(6144, 2048, 5, 3, 4, 1), (6144, 2048, 6, 3, 4, 1), (6144, 2048, 5, 6, 4, 1)]
 )
 
@@ -98,19 +102,28 @@ _OWNER_READ_ROWS = frozenset((6144, 2048, rt, 6, 2, 1) for rt in (4, 6, 7, 8))
 # slab written long before ran 0.5 us faster). Chain -1.7..-4.2% at
 # 81-288 rows (3 x 5 rounds, all faster), bitwise; the 16x32 .. 80x32 rows (1-80) lose 0.2-3.1%
 # with them, and the bf16 standalone rows 0.1-1.5% (96x32 four K-waves mixed at 193-288).
-_NT_OUT_ROWS = frozenset([
-    (2560, 6144, 3, 4, 1, 3), (2560, 6144, 4, 4, 1, 3),  # 81-96 48x64, 97-128 64x64, split 3
-    (2560, 6144, 3, 4, 3, 2), (2560, 6144, 4, 4, 3, 2),  # 129-144 48x64, 145-192 64x64, split 2
-    (2560, 6144, 4, 5, 4, 2), (2560, 6144, 6, 4, 4, 2),  # 193-256 64x80, 257-288 96x64, split 2
-])
+_NT_OUT_ROWS = frozenset(
+    [
+        (2560, 6144, 3, 4, 1, 3),
+        (2560, 6144, 4, 4, 1, 3),  # 81-96 48x64, 97-128 64x64, split 3
+        (2560, 6144, 3, 4, 3, 2),
+        (2560, 6144, 4, 4, 3, 2),  # 129-144 48x64, 145-192 64x64, split 2
+        (2560, 6144, 4, 5, 4, 2),
+        (2560, 6144, 6, 4, 4, 2),  # 193-256 64x80, 257-288 96x64, split 2
+    ]
+)
 
 
 # At the same lookahead, interleave one W step with its A fragments; A first for o_proj.
 # Deferred QKV M97-128 chain -2.3..-2.4%; o_proj M257-320 -1.6..-1.9%,
 # M385-448 -4.2..-4.7%. Other rows keep the W-first burst.
-_INTERLEAVED_PRIME_ROWS = frozenset((
-    (2560, 6144, 4, 4, 1, 3), (6144, 2048, 5, 6, 4, 1), (6144, 2048, 7, 6, 2, 1),
-))
+_INTERLEAVED_PRIME_ROWS = frozenset(
+    (
+        (2560, 6144, 4, 4, 1, 3),
+        (6144, 2048, 5, 6, 4, 1),
+        (6144, 2048, 7, 6, 2, 1),
+    )
+)
 
 
 def _lookahead(SW, RT, NI, RP, CP, vgpr_budget=None, a_vgprs=8):
@@ -149,7 +162,8 @@ def _pack8(h0, h1):
 def _mfma(w_op, a_op, acc, sw, sa, jw, ia, k2):
     """One scaled 16x16x128 fp8 MFMA, accumulator pinned in AGPR (``=a`` / tied ``0``).
     Operand order (W, A): lane (q, r) accumulates out[row r, columns 4q .. 4q+3].
-    Scale byte of a dword = op_sel + 2 * op_sel_hi (16-row / 16-col half, 128-K half)."""
+    Scale byte of a dword = op_sel + 2 * op_sel_hi (16-row / 16-col half, 128-K half).
+    """
     src2 = "$0" if acc is not None else "0"
     asm = (
         f"v_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, {src2}, $3, $4 "
@@ -256,11 +270,13 @@ def compile_mxfp8_gemm_decode(
     its first store; the tile's part of the store offset in the scalar offset) -- the sums
     of the owner form below, bit for bit, without its per-wave code copies and the
     AGPR-to-VGPR copies of the owned tiles. ``False``: the owner form (the owner of tile
-    i = K-wave i % KW keeps its own partial in registers and adds the others' from LDS)."""
-    interleave_auto = ((N, K, RT, NI, KW, KS) in _INTERLEAVED_PRIME_ROWS
-                       and LA is None)
+    i = K-wave i % KW keeps its own partial in registers and adds the others' from LDS).
+    """
+    interleave_auto = (N, K, RT, NI, KW, KS) in _INTERLEAVED_PRIME_ROWS and LA is None
     a_first_prime = (N, K) == (6144, 2048)
-    interleave_prime = interleave_auto if INTERLEAVE_PRIME is None else bool(INTERLEAVE_PRIME)
+    interleave_prime = (
+        interleave_auto if INTERLEAVE_PRIME is None else bool(INTERLEAVE_PRIME)
+    )
     w_cm = W_CACHE_MOD if W_CM is None else W_CM
     assert w_cm in (0, 1, 2), w_cm
     assert K % 256 == 0 and N % (16 * NI) == 0
@@ -276,9 +292,7 @@ def compile_mxfp8_gemm_decode(
     # W scale dwords per step: one per 32-column group, or one per 16-column tile when
     # NI is odd (a group can then straddle two workgroups: each tile shifts its half down)
     CP = NI if NI % 2 else NI // 2
-    LA_W, LA_A = LA or _lookahead(
-        SW, RT, NI, RP, CP, vgpr_budget
-    )
+    LA_W, LA_A = LA or _lookahead(SW, RT, NI, RP, CP, vgpr_budget)
     NA = SW * RT  # A blocks per K-wave
     assert 1 <= LA_W <= SW and 1 <= LA_A <= NA, (LA_W, LA_A, SW, RT)
     RED_SLOT = RT * NI * 64 * 16  # bytes parked per K-wave
@@ -286,10 +300,18 @@ def compile_mxfp8_gemm_decode(
     park_auto = (N, K, RT, NI, KW, KS) in _PARK_ALL_ROWS and KW * RED_SLOT <= 160 * 1024
     park_all = park_auto if PARK_ALL is None else (bool(PARK_ALL) and KW > 1)
     owner_auto = not park_all and (N, K, RT, NI, KW, KS) in _OWNER_READ_ROWS
-    owner_read = owner_auto if OWNER_READ is None else (bool(OWNER_READ) and KW > 1 and not park_all)
-    out_cm = (W_CACHE_MOD if (N, K, RT, NI, KW, KS) in _NT_OUT_ROWS else 0) if OUT_CM is None else OUT_CM
+    owner_read = (
+        owner_auto
+        if OWNER_READ is None
+        else (bool(OWNER_READ) and KW > 1 and not park_all)
+    )
+    out_cm = (
+        (W_CACHE_MOD if (N, K, RT, NI, KW, KS) in _NT_OUT_ROWS else 0)
+        if OUT_CM is None
+        else OUT_CM
+    )
     assert out_cm in (0, 1, 2, 16, 17, 18), out_cm
-    out_kw = dict(cache_modifier=out_cm) if out_cm else {}
+    out_kw = {"cache_modifier": out_cm} if out_cm else {}
     LDS_BYTES = KW * RED_SLOT if park_all else max(16, (KW - 1) * RED_SLOT)
     assert LDS_BYTES <= 160 * 1024, "K-reduce scratch exceeds the LDS"
     assert N * K <= 0xFFFFFFFF
@@ -298,12 +320,21 @@ def compile_mxfp8_gemm_decode(
     # its contiguous eighth of a column-major, four-row group is a 2D tile block.
     # The same four-row order improves N6144 K2048's 96-column, two-K-wave
     # rows at M385-512. Keep the preceding rows and the four-K-wave QKV tile.
-    grouped = (
-        KS == 1 and (
-            (N == 2560 and K == 6144 and NI == 5
-             and RT in (4, 6, 7, 8, 9, 10, 11, 12) and KW == 3)
-            or (N == 6144 and K == 2048 and NI == 6
-                and RT in (7, 8) and KW == 2 and w_cm == W_CACHE_MOD)
+    grouped = KS == 1 and (
+        (
+            N == 2560
+            and K == 6144
+            and NI == 5
+            and RT in (4, 6, 7, 8, 9, 10, 11, 12)
+            and KW == 3
+        )
+        or (
+            N == 6144
+            and K == 2048
+            and NI == 6
+            and RT in (7, 8)
+            and KW == 2
+            and w_cm == W_CACHE_MOD
         )
     )
 
@@ -412,7 +443,7 @@ def compile_mxfp8_gemm_decode(
         a_shift = (r16[0] % 2) * 8 if RT == 1 else None
 
         def load_pair(rsrc, dw, s, nt):
-            kw = dict(vec_width=4, dtype=fx.Int32)
+            kw = {"vec_width": 4, "dtype": fx.Int32}
             if const_expr(nt):
                 kw["cache_modifier"] = w_cm
             return _pack8(
@@ -486,6 +517,7 @@ def compile_mxfp8_gemm_decode(
                     ),
                     alignment=16,
                 )
+
         if const_expr(interleave_prime):
             for p in range_constexpr(max(LA_W, (LA_A + RT - 1) // RT)):
                 if const_expr(not a_first_prime and p < LA_W):
@@ -575,14 +607,17 @@ def compile_mxfp8_gemm_decode(
 
         def store_tile_dyn(i, v, live):
             """store_tile for a wave-uniform runtime tile index (``live``: i < RT * NI): the
-            lane's part of the offset is fixed, the tile's part goes in the scalar offset"""
+            lane's part of the offset is fixed, the tile's part goes in the scalar offset
+            """
             rt_d, ni_d = i // NI, i % NI
             esz = 2 if KS == 1 else 4
             # rows past M: the lane offset is masked out of the buffer (as store_tile's)
             valid = l16 < i32_m - (mb * BM + rt_d * 16)
             if const_expr(live is not None):
                 valid = valid & live
-            data = v.to(fx.BFloat16).bitcast(fx.Int32) if KS == 1 else v.bitcast(fx.Int32)
+            data = (
+                v.to(fx.BFloat16).bitcast(fx.Int32) if KS == 1 else v.bitcast(fx.Int32)
+            )
             buffer_ops.buffer_store(
                 data,
                 out_rsrc,
@@ -602,10 +637,16 @@ def compile_mxfp8_gemm_decode(
             if const_expr(KS == 1):
                 lane_out = ((mb * BM + l16) * N + nb * (NI * 16) + q16 * 4) * 2
             else:
-                lane_out = (((kz * i32_m) + mb * BM + l16) * N + nb * (NI * 16) + q16 * 4) * 4
+                lane_out = (
+                    ((kz * i32_m) + mb * BM + l16) * N + nb * (NI * 16) + q16 * 4
+                ) * 4
             n_t = RT * NI
-            n_j = -(-n_t // KW)  # tiles per wave (the last one only for waves < n_t % KW)
-            red_base = park_base + wave * 1024  # this wave's first tile, K-wave 0's slot
+            n_j = -(
+                -n_t // KW
+            )  # tiles per wave (the last one only for waves < n_t % KW)
+            red_base = (
+                park_base + wave * 1024
+            )  # this wave's first tile, K-wave 0's slot
             # a wave whose last tile index runs past the tiles reads tile n_t - 1 instead
             # and masks the store
             last_i = (wave + (n_j - 1) * KW < n_t).select(
@@ -616,7 +657,9 @@ def compile_mxfp8_gemm_decode(
                 return Vec(
                     llvm.load(
                         T.vec(4, T.i32),
-                        llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(addr))),
+                        llvm.inttoptr(
+                            ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(addr))
+                        ),
                         alignment=16,
                     )
                 ).bitcast(fx.Float32)
@@ -632,7 +675,9 @@ def compile_mxfp8_gemm_decode(
                         base = red_base + j * KW * 1024
                     else:
                         base = park_base + last_i * 1024
-                    parts.append([lds_vec(base + w * n_t * 1024) for w in range_constexpr(KW)])
+                    parts.append(
+                        [lds_vec(base + w * n_t * 1024) for w in range_constexpr(KW)]
+                    )
                 for j, ps in zip(js, parts):
                     v = ps[0]
                     for w in range_constexpr(1, KW):
@@ -644,7 +689,9 @@ def compile_mxfp8_gemm_decode(
                         None if full else (wave + j * KW < n_t),
                     )
         else:
-            flat = _pin_accumulators([acc[rt][ni] for rt in range(RT) for ni in range(NI)])
+            flat = _pin_accumulators(
+                [acc[rt][ni] for rt in range(RT) for ni in range(NI)]
+            )
             if const_expr(KW > 1):
                 # K-reduce: tile i belongs to K-wave i % KW; the other K-waves park their
                 # partial sums of it in LDS, the owner adds the KW partials in wave order
@@ -673,7 +720,9 @@ def compile_mxfp8_gemm_decode(
                     if const_expr(owner_read):
                         # Side-effecting AGPR reads stay after the ownership branch.
                         # Other rows retain their compiler-selected copies and ISA.
-                        return Vec.from_elements([_acc_read(v, z) for z in range(4)], fx.Float32)
+                        return Vec.from_elements(
+                            [_acc_read(v, z) for z in range(4)], fx.Float32
+                        )
                     return Vec(v)
 
                 def reduce_store(o):
@@ -721,8 +770,15 @@ def compile_mxfp8_gemm_decode(
         stream: fx.Stream,
     ):
         kernel(
-            i32_m, a_scale_bytes, n_mb, arg_w, arg_ws, arg_as, arg_a, arg_out,
-        ).launch(grid=(fx.Int64(grid), 1, 1), block=(64 * KW, 1, 1), stream=stream)  # fmt: skip
+            i32_m,
+            a_scale_bytes,
+            n_mb,
+            arg_w,
+            arg_ws,
+            arg_as,
+            arg_a,
+            arg_out,
+        ).launch(grid=(fx.Int64(grid), 1, 1), block=(64 * KW, 1, 1), stream=stream)
 
     launch.kernel_name = name
     launch.compile_hints = PRELOAD_HINTS

@@ -84,7 +84,14 @@ def supported(m: int, n: int, k: int) -> bool:
 @functools.cache
 def _gemm(n: int, k: int, cfg):
     tile_m, tile_n, kw, w_cm = cfg
-    kwargs = dict(N=n, K=k, RT=tile_m // 16, NI=tile_n // 16, KW=kw, sched_barriers=False)
+    kwargs = {
+        "N": n,
+        "K": k,
+        "RT": tile_m // 16,
+        "NI": tile_n // 16,
+        "KW": kw,
+        "sched_barriers": False,
+    }
     if w_cm is not None:
         kwargs["W_CM"] = w_cm
     return compile_mxfp8_gemm_decode(**kwargs)
@@ -118,10 +125,14 @@ def mxfp8_decode_linear(
         and weight_scale.numel() == n * (k // 32)
         and weight_scale.is_contiguous()
     ):
-        raise ValueError("mxfp8_decode_linear: needs contiguous bf16 x [M, K], e4m3 W [N, K], N * K / 32 scales")
+        raise ValueError(
+            "mxfp8_decode_linear: needs contiguous bf16 x [M, K], e4m3 W [N, K], N * K / 32 scales"
+        )
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-    elif not (out.shape == (m, n) and out.dtype == torch.bfloat16 and out.is_contiguous()):
+    elif not (
+        out.shape == (m, n) and out.dtype == torch.bfloat16 and out.is_contiguous()
+    ):
         raise ValueError("mxfp8_decode_linear: out must be contiguous bf16 [M, N]")
     tile_m = cfg[0]
     rows = -(-m // tile_m) * tile_m
@@ -133,19 +144,36 @@ def mxfp8_decode_linear(
     with torch.cuda.device(x.device):
         _run_compiled(
             compile_mxfp8_quant_shuffled(K=k),
-            x.data_ptr(), codes.data_ptr(), scales.data_ptr(), m, rows, n_tiles, n_tiles, stream,
-        )  # fmt: skip
+            x.data_ptr(),
+            codes.data_ptr(),
+            scales.data_ptr(),
+            m,
+            rows,
+            n_tiles,
+            n_tiles,
+            stream,
+        )
         exe = _gemm(n, k, cfg)
         n_mb = rows // tile_m
         _run_compiled(
             exe,
-            codes.data_ptr(), weight.data_ptr(), out.data_ptr(), scales.data_ptr(), weight_scale.data_ptr(),
-            m, scales.numel(), n_mb, n_mb * (n // cfg[1]), stream,
-        )  # fmt: skip
+            codes.data_ptr(),
+            weight.data_ptr(),
+            out.data_ptr(),
+            scales.data_ptr(),
+            weight_scale.data_ptr(),
+            m,
+            scales.numel(),
+            n_mb,
+            n_mb * (n // cfg[1]),
+            stream,
+        )
     return out
 
 
-def warmup(weight: torch.Tensor, weight_scale: torch.Tensor, max_rows: int = MAX_ROWS) -> None:
+def warmup(
+    weight: torch.Tensor, weight_scale: torch.Tensor, max_rows: int = MAX_ROWS
+) -> None:
     """Compile (and run once) every row of this weight's shape up to ``max_rows`` rows: a CUDA graph capture
     must not compile."""
     n, k = weight.shape
