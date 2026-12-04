@@ -36,8 +36,7 @@ def test_case_ids_are_unique(tests):
 
 
 @pytest.mark.parametrize("tests", DECLARED, ids=DECLARED_IDS)
-def test_reference_and_compare_outputs_take_the_right_arguments(tests):
-    assert _arity(tests.reference) == 1, "reference(op_input)"
+def test_compare_outputs_takes_the_right_arguments(tests):
     assert _arity(tests.compare_outputs) == 3, "compare_outputs(case, actual, expected)"
 
 

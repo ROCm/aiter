@@ -32,7 +32,6 @@ class OperationTestsEntry(Generic[Input, R, Case]):
 
     op: OperationEntry[..., R, Input, Any]
     cases: tuple[Case, ...]
-    reference: Callable[[Input], R]
     # Raises unless ``actual`` is acceptable given the reference's ``expected``.
     compare_outputs: Callable[[Case, R, R], None]
     kernel_tests: tuple[KernelTest[Any, Case, Input, R], ...]

@@ -62,6 +62,7 @@ def register_scale_op(monkeypatch) -> AnyOperationEntry:
         input_type=ScaleInput,
         shape_type=ScaleShape,
         input_to_shape=lambda i: ScaleShape(i.x.numel(), i.factor),
+        reference=scale_reference,
     )
 
 
@@ -89,7 +90,6 @@ def make_suite(
     """An instance of ``op``'s pytest class on a fake gfx950; its test methods can be called directly."""
     tests = op.operation_tests(
         cases=cases,
-        reference=scale_reference,
         compare_outputs=compare_outputs,
         kernel_tests=kernel_tests,
         op_tests=op_tests,

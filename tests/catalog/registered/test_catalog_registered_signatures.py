@@ -54,3 +54,8 @@ def test_input_type_annotations_match_the_operation(op):
         if name != "return" and input_hints.get(name) != hint
     }
     assert not mismatched, f"(input type, operation) annotations: {mismatched}"
+
+
+@pytest.mark.parametrize("op", OPS, ids=[op.name for op in OPS])
+def test_reference_takes_the_input(op):
+    assert len(inspect.signature(op.reference).parameters) == 1, "reference(op_input)"

@@ -40,7 +40,7 @@ def to_pytest_class(tests: OperationTestsEntry, device: DeviceInfo) -> type:
 
     def verify_outputs_for(case) -> VerifyOutputs:
         def verify_outputs(op_input, actual) -> None:
-            tests.compare_outputs(case, actual, tests.reference(op_input))
+            tests.compare_outputs(case, actual, op.reference(op_input))
 
         return verify_outputs
 

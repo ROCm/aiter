@@ -56,6 +56,15 @@ def run_rms_norm(x: RmsNorm_Input) -> torch.Tensor:
     return rms_norm(x.input, x.weight, x.epsilon, x.use_model_sensitive_rmsnorm)
 
 
+def rms_norm_reference(op_input: RmsNorm_Input) -> torch.Tensor:
+    x = op_input.input.float()
+    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + op_input.epsilon)
+    if op_input.use_model_sensitive_rmsnorm:
+        # T5: round to the input dtype before applying the weight.
+        normed = normed.to(op_input.input.dtype).float()
+    return (normed * op_input.weight.float()).to(op_input.input.dtype)
+
+
 rmsnorm_op = register_operation(
     rms_norm,
     run_rms_norm,
@@ -63,4 +72,5 @@ rmsnorm_op = register_operation(
     input_type=RmsNorm_Input,
     shape_type=RmsNorm_Shape,
     input_to_shape=input_to_shape,
+    reference=rms_norm_reference,
 )

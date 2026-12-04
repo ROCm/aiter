@@ -36,6 +36,8 @@ class OperationEntry(Generic[P, R, Input, Shape]):
     input_type: Callable[P, Input]
     shape_type: type[Shape]
     input_to_shape: Callable[[Input], Shape]
+    # What the operation computes, written independently of its kernels.
+    reference: Callable[[Input], R]
 
     kernels: dict[str, KernelEntry[Any, Input, Shape, R]] = field(default_factory=dict)
     tests: OperationTestsEntry[Input, R, Any] | None = None
@@ -72,7 +74,6 @@ class OperationEntry(Generic[P, R, Input, Shape]):
         self,
         *,
         cases: Iterable[Case],
-        reference: Callable[[Input], R],
         compare_outputs: Callable[[Case, R, R], None],
         kernel_tests: Sequence[KernelTest[Any, Case, Input, R]] = (),
         op_tests: Sequence[OpTest[Case, Input, R]] = (),
@@ -84,7 +85,6 @@ class OperationEntry(Generic[P, R, Input, Shape]):
         entry = OperationTestsEntry(
             self,
             tuple(cases),
-            reference,
             compare_outputs,
             tuple(kernel_tests),
             tuple(op_tests),

@@ -35,6 +35,7 @@ def register_operation(
     input_type: Callable[P, Input],
     shape_type: type[Shape],
     input_to_shape: Callable[[Input], Shape],
+    reference: Callable[[Input], R],
 ) -> OperationEntry[P, R, Input, Shape]:
     entry = OperationEntry(
         func,
@@ -43,6 +44,7 @@ def register_operation(
         input_type=input_type,
         shape_type=shape_type,
         input_to_shape=input_to_shape,
+        reference=reference,
     )
 
     if entry.name in _operations:

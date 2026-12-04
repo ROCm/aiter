@@ -20,9 +20,9 @@ What an op's author writes is declarations and small adapters:
 
 | For | Code |
 | --- | --- |
-| the operation | an `Input` dataclass mirroring the public signature, a `Shape` dataclass and `input_to_shape`, a `run` that unpacks the input, one `register_operation` call |
+| the operation | an `Input` dataclass mirroring the public signature, a `Shape` dataclass and `input_to_shape`, a `run` that unpacks the input, a `reference`, one `register_operation` call |
 | each kernel | a `run(input, instance)` adapter over its binding, `available_instances`, one `register_kernel` call |
-| its tests | a case class with `make_input`, the cases, `reference`, `compare_outputs`, and the list of tests it opts into |
+| its tests | a case class with `make_input`, the cases, `compare_outputs`, and the list of tests it opts into |
 | its test file | one line in `op_tests/catalog/test_<op>.py` |
 
 What the code behind the catalog handles, once for every op: discovering and
@@ -52,18 +52,27 @@ their own package rather than inside `aiter/ops/`.
 ## 2. An operation is the existing public function
 
 **Decision.** `register_operation(func, run, *, input_type, shape_type,
-input_to_shape)` registers the public function itself (`aiter.rms_norm`), with:
+input_to_shape, reference)` registers the public function itself
+(`aiter.rms_norm`), with:
 
 - `input_type`: a frozen dataclass whose fields are the function's parameters,
   in order, with the same kinds, defaults and annotations;
 - `run(input) -> R`: calls the function with the input's fields;
 - `input_to_shape(input) -> Shape`: the input's shape, as kernels need it to
-  say what they can serve.
+  say what they can serve;
+- `reference(input) -> R`: what the operation computes, written independently
+  of its kernels.
 
 **Consequences.** Every implementation, the op and its kernels, is launched the
 same way: on an `Input`. Tests make and copy one value instead of argument
 lists. The match between `input_type` and the function signature is checked for
 every registered op (`tests/catalog/registered/test_catalog_registered_signatures.py`).
+
+The reference belongs to the operation rather than to its tests: it describes
+what the op computes, and anything that checks an output needs it, including
+tuning and benchmarks as well as tests. It is required: collectives, the
+likeliest exception, are already tested against a reference each rank computes
+from every rank's input, rebuilt from a shared seed.
 
 `torch_compile_guard` is annotated to return a function with the guarded
 function's signature, so the type checker sees the op's real parameters through
@@ -112,14 +121,13 @@ the catalog imports the test declarations too, which need torch but not pytest.
 
 ## 5. Tests are declared per op and opted into explicitly
 
-**Decision.** `op.operation_tests(cases=, reference=, compare_outputs=,
-kernel_tests=[...], op_tests=[...], max_instances=)` records an
+**Decision.** `op.operation_tests(cases=, compare_outputs=, kernel_tests=[...],
+op_tests=[...], max_instances=)` records an
 `OperationTestsEntry` on the op. An op has at most one; a second declaration
 raises. Only the tests listed run.
 
-- `reference(input) -> R` is what the op should compute.
 - `compare_outputs(case, actual, expected)` raises unless `actual` is
-  acceptable; tolerances come from the case.
+  acceptable given the op's reference output; tolerances come from the case.
 - Each case has `make_input(*, seed, device) -> Input`.
 
 **Consequences.** Which checks apply to an op is visible in one place, and an op
@@ -140,8 +148,9 @@ mostly re-tests whichever kernel dispatch picked.
 - an **op test** `(op, case, op_input, verify_outputs)` checks what the public
   op adds: routing, its wrapper, and its torch registration.
 
-`verify_outputs(op_input, actual)` is built by the runner from the declaration's
-`reference` and `compare_outputs`, so tests that judge an output need neither.
+`verify_outputs(op_input, actual)` is built by the runner from the op's
+`reference` and the declaration's `compare_outputs`, so tests that judge an
+output need neither.
 The signatures are protocols with positional-only parameters: the names document
 each argument and tests may name their own. A test's function name is its
 pytest name.
@@ -225,7 +234,7 @@ stale data.
 
 | Path | Contents |
 | --- | --- |
-| `aiter/catalog/ops/<op>/tests.py` | the op's test declaration: cases, reference, comparison, opted-in tests |
+| `aiter/catalog/ops/<op>/tests.py` | the op's test declaration: cases, comparison, opted-in tests |
 | `op_tests/catalog/test_<op>.py` | the pytest class for the op: `Test<Op> = <op>_tests.to_pytest_class(DeviceInfo.current())` |
 | `tests/catalog/machinery/` | the catalog's own behaviour, on a fake op on the CPU |
 | `tests/catalog/registered/` | checks over everything registered: kernels, declared tests, signatures, declarations |

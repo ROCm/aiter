@@ -50,15 +50,6 @@ cases = (
 )
 
 
-def reference(op_input: RmsNorm_Input) -> torch.Tensor:
-    x = op_input.input.float()
-    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + op_input.epsilon)
-    if op_input.use_model_sensitive_rmsnorm:
-        # T5: round to the input dtype before applying the weight.
-        normed = normed.to(op_input.input.dtype).float()
-    return (normed * op_input.weight.float()).to(op_input.input.dtype)
-
-
 def compare_outputs(
     case: RmsNorm_Case,
     actual: torch.Tensor,
@@ -75,7 +66,6 @@ def compare_outputs(
 
 rmsnorm_tests = rmsnorm_op.operation_tests(
     cases=cases,
-    reference=reference,
     compare_outputs=compare_outputs,
     kernel_tests=[
         st.matches_reference,
