@@ -25,16 +25,17 @@ from aiter.ops.flydsl.moe_common import (
 from aiter.utility import dtypes
 
 _SWIGLU_MXFP4_BF16_BOUND = int(os.environ.get("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "256"))
-# (expert, inter_dim) shapes where the Swiglu MXFP4 FP4-activation (A4W4) path
-# above _SWIGLU_MXFP4_BF16_BOUND tokens is measured numerically broken, not
-# just slower. MiniMax-M3-MXFP4 TP8 (fused shared expert: 128 routed + 1
-# shared = 129, inter_dim=512 per-rank) via aiter's own test_fmoe harness:
-# logits_diff ~2e-5 (correct) at token<256, jumping to ~0.073 (project's own
-# correctness bound is 0.01) at token>=256 -- exactly where this dispatch
-# switches activations to fp4x2. The bound mechanism predates MiniMax-M3 and
-# was validated against GPT-OSS's shapes, not this one; stay on bf16
-# activations here regardless of token count until the A4W4 kernel itself is
-# fixed for this shape.
+# (expert, inter_dim) shapes kept on bf16 activations at every token count,
+# i.e. never switched to fp4x2 (A4W4) at _SWIGLU_MXFP4_BF16_BOUND.
+# This is a workaround, and its cause is not yet known. MiniMax-M3-MXFP4 at
+# TP8 (128 routed + 1 fused shared expert = 129, inter_dim 512 per rank) lost
+# GSM8K accuracy (~0.05-0.10 vs ~0.95 at TP2/TP4); keeping bf16 activations
+# for this shape restored it (0.97-0.98) on one build. TP2/TP4 also switch to
+# fp4x2 from the bound and stay correct. The test_fmoe logits_diff of ~0.073
+# first quoted for this shape compared the A4W4 kernel against an a16w4
+# (bf16-activation) reference, so it does not show a kernel bug. An
+# A4W4-reference rerun, including the 384 -> 512 padded case, is pending
+# (ROCm/aiter#7558); drop or re-key this entry once it settles the cause.
 _SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES = {(129, 512)}
 quant_remap = {QuantType.per_128x128: QuantType.per_1x128}
 
@@ -75,10 +76,10 @@ def resolve_activation_dtype(
     `q_dtype_w` is `w1.dtype`; `hidden_dtype` / `has_a1_scale` only matter for
     the per_1x128 fp8 passthrough.
 
-    `expert` / `inter_dim` gate the Swiglu MXFP4 BF16->FP4 activation switch
-    (see `_SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES`) against shapes measured to be
-    numerically broken in that path. Omit them only when the caller cannot
-    know the shape yet (matches the `M is None` deferral above).
+    `expert` / `inter_dim` let the Swiglu MXFP4 BF16->FP4 activation switch
+    skip the shapes in `_SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES`, which stay on bf16
+    as a workaround (see the comment there). Omit them only when the caller
+    cannot know the shape yet (matches the `M is None` deferral above).
     """
     quant_type = QuantType(quant_type)
     quant_type = quant_remap.get(quant_type, quant_type)

@@ -1321,8 +1321,8 @@ def _runtime_swiglu_mxfp4_q_dtype_a(
 
     gate_mode = GateMode(gate_mode)
     if gate_mode == GateMode.SEPARATED:
-        # Shapes measured numerically broken in the fp4-activation path
-        # regardless of token count -- see moev2.policy._SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES.
+        # Shapes kept on bf16 activations at every token count (a workaround,
+        # see moev2.policy._SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES); mirror fused_moe.
         if (expert, inter_dim) in aiter.fused_moe._SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES:
             return dtypes.bf16
         bound = int(os.environ.get("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "256"))

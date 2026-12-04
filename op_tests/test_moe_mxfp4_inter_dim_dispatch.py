@@ -568,56 +568,47 @@ def test_shuffle_scale_standard_layout_initializes_padding(dtype, src_value, pad
     assert torch.all(padded == pad_value)
 
 
-def test_swiglu_mxfp4_a4w4_unsafe_shapes_stay_bf16_past_the_bound():
-    """MiniMax-M3-MXFP4 TP8 (expert=129 fused shared expert, inter_dim=512):
-    the fp4-activation path past GPTOSS_SWIGLU_MXFP4_BF16_BOUND tokens is
-    measured numerically broken for this shape (test_fmoe logits_diff ~2e-5
-    at token<256 vs ~0.073 at token>=256, well past the project's 0.01 bound).
-    Regression guard for that silent corruption: this exact (expert, inter_dim)
-    must stay on bf16 activations regardless of token count.
+def _pin_swiglu_mxfp4_bound(monkeypatch, bound=256):
+    """Pin the token bound so the checks below do not depend on the caller's
+    GPTOSS_SWIGLU_MXFP4_BF16_BOUND; the policy reads this global per call."""
+    from aiter.moev2 import policy
+
+    monkeypatch.setattr(policy, "_SWIGLU_MXFP4_BF16_BOUND", bound)
+
+
+def _swiglu_mxfp4_activation_dtype(token, expert, inter_dim):
+    # gfx pinned to gfx950: on gfx1250 the policy's final A4W4/A8W4 override
+    # applies to every shape by design, which is not what these tests check.
+    return fused_moe_module.resolve_activation_dtype(
+        QuantType.per_1x32,
+        dtypes.fp4x2,
+        activation=ActivationType.Swiglu,
+        gate_mode=GateMode.SEPARATED,
+        M=token,
+        gfx="gfx950",
+        expert=expert,
+        inter_dim=inter_dim,
+    )
+
+
+def test_swiglu_mxfp4_a4w4_unsafe_shapes_stay_bf16_past_the_bound(monkeypatch):
+    """A shape in _SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES (MiniMax-M3-MXFP4 TP8:
+    expert=129 with the fused shared expert, inter_dim=512) stays on bf16
+    activations at every token count, past the bf16 -> fp4x2 bound. The entry
+    is a workaround for a TP8 accuracy loss whose cause is not yet known; see
+    the comment on the table in aiter/moev2/policy.py.
     """
+    _pin_swiglu_mxfp4_bound(monkeypatch)
     for token in (1, 255, 256, 1024, 4096):
-        assert (
-            fused_moe_module.resolve_activation_dtype(
-                QuantType.per_1x32,
-                dtypes.fp4x2,
-                activation=ActivationType.Swiglu,
-                gate_mode=GateMode.SEPARATED,
-                M=token,
-                expert=129,
-                inter_dim=512,
-            )
-            == dtypes.bf16
-        )
+        assert _swiglu_mxfp4_activation_dtype(token, 129, 512) == dtypes.bf16
 
 
-def test_swiglu_mxfp4_bf16_bound_still_applies_outside_unsafe_shapes():
-    """Negative control: the general token-count bound is untouched for a
-    shape not in the unsafe set."""
-    assert (
-        fused_moe_module.resolve_activation_dtype(
-            QuantType.per_1x32,
-            dtypes.fp4x2,
-            activation=ActivationType.Swiglu,
-            gate_mode=GateMode.SEPARATED,
-            M=255,
-            expert=257,
-            inter_dim=512,
-        )
-        == dtypes.bf16
-    )
-    assert (
-        fused_moe_module.resolve_activation_dtype(
-            QuantType.per_1x32,
-            dtypes.fp4x2,
-            activation=ActivationType.Swiglu,
-            gate_mode=GateMode.SEPARATED,
-            M=256,
-            expert=257,
-            inter_dim=512,
-        )
-        == dtypes.fp4x2
-    )
+def test_swiglu_mxfp4_bf16_bound_still_applies_outside_unsafe_shapes(monkeypatch):
+    """Negative control: the token-count bound is untouched for a shape not in
+    the table."""
+    _pin_swiglu_mxfp4_bound(monkeypatch)
+    assert _swiglu_mxfp4_activation_dtype(255, 257, 512) == dtypes.bf16
+    assert _swiglu_mxfp4_activation_dtype(256, 257, 512) == dtypes.fp4x2
 
 
 def _load_fallback_tables(monkeypatch, csv_name):
