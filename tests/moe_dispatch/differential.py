@@ -165,9 +165,30 @@ def legacy_decline(path, key, declined=None):
         legacy = reason.split(": ", 1)[1].removesuffix(" is not ported")
         if legacy.startswith("1-stage "):
             return reason, None
+        if legacy == "CK 2-stage a16w4" and _relu2_raises_not_ck(declined[0]):
+            # #7139: legacy raises `NotImplementedError` for this Relu2 config
+            # instead of running `ck_moe_stage1`, unlike every other call this
+            # branch name covers. None here reads as "legacy does not run a
+            # named 2-stage branch", which `compare()` checks against the
+            # golden record's own "error" field instead.
+            return None
         # An unlisted branch matches no stage 1: compare() reports it.
         return reason, _LEGACY_2STAGE.get(legacy, ())
     return None
+
+
+def _relu2_raises_not_ck(problem) -> bool:
+    """Whether `aiter/fused_moe.py`'s per_1x32 Relu2 guard (#7139) raises for
+    `problem` instead of reaching the CK 2-stage a16w4 branch `legacy_decline`
+    otherwise assumes for an `a16w4_relu2` ranking decline."""
+    from aiter import ActivationType, QuantType
+    from aiter.moev2.segments.ck_tile import cktile_relu2_instance_exists
+
+    return (
+        problem.activation.activation == ActivationType.Relu2
+        and problem.quant_type == QuantType.per_1x32
+        and not cktile_relu2_instance_exists(problem)
+    )
 
 
 def legacy_fhmoe(key):
