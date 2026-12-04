@@ -2672,6 +2672,56 @@ def test_relu2_rejects_unsupported_quant_configs():
     )
 
 
+def test_relu2_fp8_per_tensor_regression():
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Relu2 FP8 per-tensor regression on %s", get_gfx_runtime()
+        )
+        return
+    model_dim, inter_dim, E, topk = 1024, 2688, 512, 22
+    dispatched = []
+    orig_ck_moe_stage1 = ck_moe_stage1
+
+    def _tracking_ck_moe_stage1(*args, **kwargs):
+        dispatched.append(True)
+        return orig_ck_moe_stage1(*args, **kwargs)
+
+    import aiter.fused_moe as _fused_moe_mod
+
+    for token in (1, 16, 32, 64, 128):
+        dispatched.clear()
+        _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
+        try:
+            torch.manual_seed(0)
+            test_fmoe(
+                dtype=torch.bfloat16,
+                token=token,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                E=E,
+                topk=topk,
+                actType=aiter.ActivationType.Relu2,
+                gateMode=GateMode.SEPARATED.value,
+                qType=aiter.QuantType.per_Tensor,
+                AQDType=dtypes.fp8,
+                WQDType=dtypes.fp8,
+                use_g1u1=False,
+                doweight_stage1=False,
+                strict_accuracy=True,
+                check_aot_cache=False,
+            )
+        finally:
+            _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
+        assert dispatched, (
+            f"{token=}: expected ck_moe_stage1 to be dispatched for static "
+            f"per-tensor FP8 Relu2 at the production NemotronH-120B-A12B-FP8 "
+            f"shape, but it was never dispatched"
+        )
+    aiter.logger.info(
+        "moe_2stage: Relu2 FP8 per-tensor regression test passed"
+    )
+
+
 def test_relu2_stage1_rejects_unsafe_args():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     E, model_dim, inter_dim, topk, token = 4, 128, 64, 2, 8
@@ -3460,6 +3510,7 @@ else:
     run_plain_fp8_limit_cases()
     test_relu2_gate_only_regression()
     test_relu2_rejects_unsupported_quant_configs()
+    test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
     test_swiglu_mxfp4_untagged_layout_dispatch()
