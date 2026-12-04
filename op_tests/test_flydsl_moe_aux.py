@@ -323,6 +323,8 @@ def test_psum_remap(numel, E, tile_m):
     rows0[::101] = -1  # DROPPED_ROUTE_ROW must be left untouched
     masked = counts.clone()
     nvr = torch.tensor([numel], dtype=I32)
+    null_expert_tile_map = torch.empty(0, dtype=I32)
+    expert_tile_m = tile_m
     null_row_to_token = torch.empty(0, dtype=I32)
 
     ref_starts = run_torch_psum(masked, tile_m)[0]
@@ -343,10 +345,12 @@ def test_psum_remap(numel, E, tile_m):
             ptr_arg(starts),
             ptr_arg(psum),
             ptr_arg(cm),
+            ptr_arg(null_expert_tile_map),
             numel,
             E,
             route_max_m,
             tile_m,
+            expert_tile_m,
             ptr_arg(nvr),
             ptr_arg(null_row_to_token),
             1,  # topk, unused while row_to_token is null.
@@ -664,7 +668,7 @@ def test_gather_reduce(
     bytes of the plain reduce followed by those two torch ops."""
     out_dtype = "bf16" if dtype == torch.bfloat16 else "f16"
     launch = build_moe_gather_reduce_module(
-        model_dim, topk, out_dtype, 1, vec_dwords, w_dtype, addend_scale
+        model_dim, topk, out_dtype, 1, vec_dwords, w_dtype, addend_scale=addend_scale
     )
     wdt = {"f32": torch.float32, "bf16": torch.bfloat16, "f16": torch.float16}[w_dtype]
     rows_total = max(64, tokens * topk)
@@ -1081,6 +1085,11 @@ def test_route_psum_fused(numel, E, tile_m, topk=0):
     masked = torch.full((E,), -99, dtype=I32)
     starts = torch.full((E,), -99, dtype=I32)
     psum = torch.full((E,), -99, dtype=I32)
+    expert_tile_map = torch.full(
+        ((numel + E * tile_m + tile_m - 1) // tile_m,),
+        -99,
+        dtype=I32,
+    )
 
     def fn():
         launch(
@@ -1089,9 +1098,11 @@ def test_route_psum_fused(numel, E, tile_m, topk=0):
             ptr_arg(masked),
             ptr_arg(starts),
             ptr_arg(psum),
+            ptr_arg(expert_tile_map),
             numel,
             E,
             max_m,
+            tile_m,
             tile_m,
             stream=torch.cuda.current_stream().cuda_stream,
         )
@@ -1121,6 +1132,10 @@ def test_route_psum_fused(numel, E, tile_m, topk=0):
         assert bool(
             ((r >= lo) & (r < lo + counts.cpu().long()[ids])).all()
         ), f"{name}: row outside its expert's contiguous band"
+        tile_experts = expert_tile_map.cpu().long()[r // tile_m]
+        assert bool(
+            (tile_experts == ids).all()
+        ), f"{name}: expert tile map disagrees with routed rows"
         assert len(set(r.tolist())) == numel, f"{name}: rows not a bijection"
         ret[f"{name} us"] = us
         ret[f"{name} TB/s"] = nbytes / us / 1e6
