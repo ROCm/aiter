@@ -506,6 +506,8 @@ def build_flash_attn_dualwave_swp_fp8_module(
             if const_expr(not masked):
                 # Without the general loop's full-tile branch the V reads would hoist into the softmax and spill.
                 rocdl.sched_barrier(0)
+            if const_expr(V_HALVES):
+                return [nsm, l_row] + _pv_v_halves(buf, v_p, v_o)
             # A fast tile is full, so its V needs no invalid-token masking.
             v_v = kv_lds_to_regs.load_v(
                 buf,
@@ -529,6 +531,20 @@ def build_flash_attn_dualwave_swp_fp8_module(
             t_full = fx.Int64(fx.arith.shrui(diag_first, fx.Int32(BN.bit_length() - 1)))
             t_main = (t_main < t_full).select(t_main, t_full)
         t_main = (t_main > t0).select(t_main, t0)
+
+        def _pv_v_halves(buf, v_p, v_o):
+            # D256 linear: V read and PV per half of the D chunks, so only half of V's operands are live at once.
+            half = D_CHUNKS // 2
+            for h in range_constexpr(2):
+                dcs = tuple(range(h * half, (h + 1) * half))
+                v_v = kv_lds_to_regs.load_v(buf, dcs=dcs)
+                rocdl.s_waitcnt(lgkmcnt=0)
+                v_o = gemm_helper.pv(v_p, v_v, v_o, dcs)
+                rocdl.sched_barrier(0)
+            return v_o
+
+        # Without the halves D256 still fits 2 waves (253 VGPR) but measured 10-20% slower.
+        V_HALVES = traits.HEAD_DIM_V > 128 and not traits.V_SHUFFLED
 
         def _fast_softmax_pv(j, loop_args, buf, v_s, first):
             """Max-free softmax (softmax_helper.merged_test_rebase): no row max unless a tile fails the bound test."""
@@ -564,6 +580,10 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 v_p = gemm_helper.join_p_fp8_halves(
                     p_lo8, gemm_helper.cast_p_fp8_half(p_lists, 1)
                 )
+            elif const_expr(V_HALVES):
+                v_p = gemm_helper.cast_p_fp8_direct(p_lists)
+                rocdl.sched_barrier(0)
+                return [nsm, l_row] + _pv_v_halves(buf, v_p, v_o)
             else:
                 v_p = gemm_helper.cast_p_fp8_direct(p_lists)
                 # Raw rocdl op: no sched_barrier wrapper in FlyDSL 0.5.0.
@@ -1104,9 +1124,9 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 block_table_stride,
                 batch_size,
                 value_attrs={
-                    # BN64 fits 3 waves/SIMD (<=168 VGPR, 3 WGs of LDS per CU) at D128. D256 at 2 waves spills 55
-                    # VGPRs; at 1 the allocator gets AGPRs (280 total, no scratch) and runs 9-25% faster.
-                    "rocdl.waves_per_eu": 3 if traits.HEAD_DIM <= 128 else 1,
+                    # BN64 fits 3 waves/SIMD (<=168 VGPR, 3 WGs of LDS per CU) at D128. D256 fits 2 (253 VGPR, no
+                    # spill) only with K reads paced through QK (op_gemm.qk) and V read per half (_pv_v_halves).
+                    "rocdl.waves_per_eu": 3 if traits.HEAD_DIM <= 128 else 2,
                     "rocdl.flat_work_group_size": f"{BLOCK_SIZE},{BLOCK_SIZE}",
                     "passthrough": passthrough_entries,
                 },

@@ -450,7 +450,10 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
 
         return _read_strip(n_hi if strip else n_lo)
 
-    def load_v(self, buf_id, tile_start=None, full=False):
+    def load_v(self, buf_id, tile_start=None, full=False, dcs=None):
+        """``dcs`` (linear V only) reads just those D chunks; None reads all."""
+        if const_expr(dcs is not None):
+            return self._load_v_fp8_block(buf_id, dcs)
         if const_expr(
             self.traits.BODY_VARIANT == "conventional_bn64" and self.traits.V_SHUFFLED
         ):
@@ -560,8 +563,9 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
                     )
         return packs
 
-    def _load_v_fp8_block(self, buf_id):
+    def _load_v_fp8_block(self, buf_id, dcs=None):
         traits = self.traits
+        dcs = tuple(range(traits.D_CHUNKS)) if dcs is None else dcs
         v_tile_bytes = (traits.BLOCK_N // 8) * (traits.HEAD_DIM_V // 16) * 128
         buf_off = buf_id * v_tile_bytes
         nbands = traits.HEAD_DIM_V // 16
@@ -578,7 +582,7 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
             return Vec(r).bitcast(fx.Int64)[0].ir_value()
 
         packs = [[None] * traits.D_CHUNKS for _ in range(4)]
-        for dc in range_constexpr(traits.D_CHUNKS):
+        for dc in dcs:
             for ks in range_constexpr(4):
                 imm0 = (2 * ks * nbands + dc * 2) * 128
                 packs[ks][dc] = _tr8(imm0)
