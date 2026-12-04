@@ -696,8 +696,8 @@ def case_ar_tail(shape, wt, ctx, S, mode):
     fp8 = torch.float8_e4m3fn
     worst = 0.0
     sh = build_shared(shape, wt, ctx, SEED)
-    # (the last layer holds 64 tokens only: the tail's arena rows do not shrink with it)
-    for shared, lcap in ((None, cap), (sh, cap), (None, 64 // tp)):
+    # (the last layer holds 128 tokens only: the tail's arena rows do not shrink with it)
+    for shared, lcap in ((None, cap), (sh, cap), (None, 128 // tp)):
         layer = new_layer(shape, wt, ctx, mode, lcap, "bf16", shared=shared)
         eps = layer.engine.tn_eps
         for t in (8 * tp, 64 // tp * tp, 128 // tp * tp, 256 // tp * tp):
@@ -706,12 +706,18 @@ def case_ar_tail(shape, wt, ctx, S, mode):
                 continue
             c = make_case(shape, wt, ctx, mode, t, "random", SEED + t, shared=shared)
             y0 = call(layer, c).clone()
-            if t < 64:
+            # the tail follows the all-reduce the tuned row launches: two-shot from 64
+            # tokens for most shapes, later for some; always at DYN_MAX tokens
+            two_shot = bool(layer._eng(m).config(m).ar2)
+            if t >= 256 and not two_shot:
+                raise CaseFailure(f"ar tail M={t}: no two-shot all-reduce")
+            if not ctx.all_ok(layer.tail_ok(m) == two_shot):
+                raise CaseFailure(
+                    f"ar tail M={t} shared={shared is not None}: tail_ok "
+                    f"{layer.tail_ok(m)}, two-shot {two_shot}"
+                )
+            if not two_shot:
                 # (the one-shot all-reduce: no fused tail)
-                if not ctx.all_ok(not layer.tail_ok(m)):
-                    raise CaseFailure(
-                        f"ar tail M={t}: tail_ok on the one-shot all-reduce"
-                    )
                 expect_raise(
                     lambda layer=layer, c=c, y0=y0: layer(
                         c.x, c.w, c.ids, tail=(y0, y0, y0[0])
@@ -719,11 +725,6 @@ def case_ar_tail(shape, wt, ctx, S, mode):
                     f"ar tail M={t}",
                 )
                 continue
-            # (the two-shot all-reduce of the tuned tables, from 64 tokens: must take it)
-            if not ctx.all_ok(layer.tail_ok(m)):
-                raise CaseFailure(
-                    f"ar tail M={t} shared={shared is not None}: no tail_ok"
-                )
             layer.prepare([m], tail=True, tail_bf16=True)
             gen = torch.Generator(device=ctx.device).manual_seed(77 + t)
             res = torch.randn(c.x.shape, generator=gen, device=ctx.device).to(
