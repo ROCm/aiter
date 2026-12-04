@@ -6,6 +6,8 @@ A new `torch.cuda.Stream()` per capture left what is cached per stream behind (t
 are the stream's handle and are never dropped), once for every re-capture of an engine.
 """
 
+import sys
+
 import pytest
 import torch
 
@@ -37,7 +39,8 @@ def test_two_consecutive_captures_get_the_same_stream():
 def test_a_cache_keyed_by_the_streams_handle_does_not_grow_with_the_captures():
     ps, group = _group()
     ps._CAPTURE_STREAMS.clear()
-    cache = {}  # what aiter's scratch caches do: one entry per stream handle, never dropped
+    # What aiter's scratch caches do: one entry per stream handle, never dropped.
+    cache = {}
 
     for _ in range(5):
         with group.graph_capture() as context:
@@ -61,12 +64,15 @@ def test_each_device_has_its_own_stream():
     ps._CAPTURE_STREAMS.clear()
     streams = []
     for device in (0, 1):
-        with torch.cuda.device(device):
-            with group.graph_capture() as context:
-                streams.append(context.stream)
-    with torch.cuda.device(0):
-        with group.graph_capture() as again:
-            pass
+        with torch.cuda.device(device), group.graph_capture() as context:
+            streams.append(context.stream)
+    with torch.cuda.device(0), group.graph_capture() as again:
+        pass
 
     assert streams[0] is not streams[1]
     assert again.stream is streams[0]
+
+
+if __name__ == "__main__":
+    # aiter_test.sh runs op tests as `python3 <file>`: run the cases through pytest.
+    sys.exit(pytest.main([__file__, "-q"]))
