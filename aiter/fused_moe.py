@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import contextvars
 import functools
 import math
 import os
@@ -1386,8 +1387,8 @@ def _fused_moe_impl(
         activation, beta, linear_beta, swiglu_limit
     )
 
-    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False):
-        metadata = get_2stage_cfgs(
+    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        metadata = (resolve or get_2stage_cfgs)(
             get_padded_M(config_M),
             model_dim,
             inter_dim,
@@ -1425,6 +1426,16 @@ def _fused_moe_impl(
             has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
             block_size_M=block_size_M,
         )
+        if (
+            _stage2_override is not None
+            and metadata.full_impl is not None
+            and resolve is None
+        ):
+            # A staged call cannot run a whole-MoE row: ask for the two-stage
+            # config such a row gives it, if it has one.
+            return _resolve_metadata(
+                disable_inline_sort, exclude_mxmoe, _staged_2stage_cfgs
+            )
         return (
             metadata if _metadata_transform is None else _metadata_transform(metadata)
         )
@@ -2834,6 +2845,52 @@ def _warn_untuned_flydsl(keys, fallback: str) -> None:
     )
 
 
+# Set while a staged call (fused_moe_prepare_stage2, i.e. a stage-2 override)
+# resolves its config on a row that names a whole-MoE implementation. It is
+# not an argument of get_2stage_cfgs: aiter.moev2 mirrors that argument list
+# and never sees a staged call. _staged_2stage_cfgs is its only writer and has
+# its own cache, so the cache of get_2stage_cfgs never holds a staged result.
+_staged_lookup = contextvars.ContextVar("aiter_moe_staged_lookup", default=False)
+
+
+@functools.lru_cache(maxsize=256)
+def _staged_2stage_cfgs(*args, **kwargs):
+    """get_2stage_cfgs for a staged call. A whole-MoE implementation has no
+    separate stage 2: a gfx942 per_1x128 row gives the call its CK block-scale
+    pair, and every other such row resolves as in get_2stage_cfgs."""
+    token = _staged_lookup.set(True)
+    try:
+        return _get_2stage_cfgs_uncached(*args, **kwargs)
+    finally:
+        _staged_lookup.reset(token)
+
+
+def _gfx942_blockscale_ck_cfg(cfg, model_dim, inter_dim, activation, doweight_stage1):
+    """The CK block-scale 2-stage pair for a gfx942 per_1x128 call that its tuned
+    FlyDSL row cannot run, as a tuned config: the CK kernels of these shapes'
+    tuned rows before they named FlyDSL (16-row blocks where the K-256 tile
+    divides model_dim and inter_dim, else 64-row blocks), not the untuned
+    default (64-row blocks from 33 tokens up). None when CK has no instance for
+    the call."""
+    act = {ActivationType.Silu: "silu", ActivationType.Gelu: "gelu"}.get(activation)
+    if act is None or model_dim % 128 != 0 or inter_dim % 128 != 0:
+        return None
+    if model_dim % 256 == 0 and inter_dim % 256 == 0:
+        tile, block_m = "256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1", 16
+    else:
+        tile, block_m = "256x64x128x128_1x4_MulABScaleExpertWeightA8W8blkscale_v3", 64
+    weight1 = int(bool(doweight_stage1))
+    stem = f"{tile}_Nswizzle0_Quant4_MulRoutedWeight"
+    return dict(
+        cfg,
+        kernelName1=f"moe_ck2stages_gemm1_{stem}{weight1}_{act}_F8_F8_B16",
+        kernelName2=f"moe_ck2stages_gemm2_{stem}{1 - weight1}_F8_F8_B16",
+        block_m=block_m,
+        ksplit=0,
+        run_1stage=False,
+    )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic for
 # the kernel families its paths cover (listed in aiter/moev2/README.md): the tuned
 # lookup, row checks and log lines in aiter/moev2/dispatch/resolver.py, each default
@@ -3506,12 +3563,97 @@ def get_2stage_cfgs(
         and q_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
         and activation == ActivationType.Silu
     )
+    bypass_tuned_config = int(os.environ.get("AITER_BYPASS_TUNE_CONFIG", "0"))
+    cfg_name1 = str(cfg.get("kernelName1", "")) if cfg is not None else ""
+    # The block-scaled prefill Gate/Up clamps a SiLU; the block-scaled batch-1
+    # kernels do not.
+    blockscale_prefill_row = False
+    # The CK block-scale pair a gfx942 per_1x128 FlyDSL row falls back to, as a
+    # tuned row, for a call its kernels cannot run.
+    blockscale_ck_cfg = None
+    blockscale_impl_row = (
+        gfx == "gfx942"
+        and q_type == QuantType.per_1x128
+        and q_dtype_w == dtypes.fp8
+        and cfg_name1.startswith("impl__flydsl_gfx942__")
+        and not bypass_tuned_config
+    )
+    if blockscale_impl_row and not (
+        active_cfg_2stages
+        and keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
+        in active_cfg_2stages[0]
+    ):
+        # A row of another activation, found through the act_type-agnostic
+        # table. The CK rows these rows replace were never in that table (a CK
+        # kernel name carries its activation), so such a call had no tuned row:
+        # it keeps the default heuristics.
+        logger.info(
+            f"[fused_moe] FlyDSL block-scale config {cfg_name1!r} is tuned for "
+            f"another activation than {keys}; using default heuristics"
+        )
+        cfg = None
+        cfg_name1 = ""
+        blockscale_impl_row = False
+    if blockscale_impl_row:
+        from aiter.ops.flydsl.fused_moe_gfx942 import (
+            BLOCK_SCALE_SORTED_CONFIG,
+            row_config,
+        )
+
+        blockscale_prefill_row = row_config(cfg_name1).use_prefill
+        blockscale_ck_cfg = _gfx942_blockscale_ck_cfg(
+            cfg, model_dim, inter_dim, activation, doweight_stage1
+        )
+        if (
+            has_num_local_tokens
+            and blockscale_prefill_row
+            and blockscale_ck_cfg is not None
+            and row_config(cfg_name1).BLOCK_M > blockscale_ck_cfg["block_m"] == 16
+            and model_dim % 512 == 0
+        ):
+            # The row's tile was tuned for its token count, but the count of
+            # live rows is a device value the host cannot read: with few of
+            # them a 32/64-row block pads every expert more than the CK pair's
+            # 16-row block and loses to it. The 16-row pipeline does not, at
+            # any count, so a call with a row count runs that one.
+            kn1 = make_fused_moe_impl_kernel_name(
+                "flydsl_gfx942", BLOCK_SCALE_SORTED_CONFIG
+            )
+            cfg = dict(cfg, kernelName1=kn1, block_m=16)
+            cfg_name1 = kn1
+        # What only these rows cannot run; the whole-graph checks below send
+        # every other unsupported call to the same pair.
+        row_unsupported = None
+        if clamp_silu_limit and not blockscale_prefill_row:
+            row_unsupported = "swiglu_limit (the batch-1 kernels do not clamp)"
+        elif activation == ActivationType.Swiglu and not blockscale_prefill_row:
+            row_unsupported = "SwiGLU (the batch-1 kernels do not clamp)"
+        elif _staged_lookup.get():
+            # fused_moe_prepare_stage2 / fused_moe_run_stage2 need a separate
+            # stage 2, which a whole-graph implementation does not have.
+            row_unsupported = "a staged call (separate stage 2)"
+        if row_unsupported is not None:
+            logger.warning(
+                f"[fused_moe] FlyDSL block-scale config {cfg_name1!r} for {keys} "
+                f"does not run {row_unsupported}; using "
+                + (
+                    "default heuristics"
+                    if blockscale_ck_cfg is None
+                    else "the CK block-scale pair "
+                    f"(block_m={blockscale_ck_cfg['block_m']})"
+                )
+            )
+            cfg, blockscale_ck_cfg = blockscale_ck_cfg, None
+            cfg_name1 = ""
+            if cfg is not None:
+                kn1, kn2 = cfg["kernelName1"], cfg["kernelName2"]
+                cfg_name1 = kn1
+            blockscale_prefill_row = False
     flydsl_gfx942_row = (
         gfx == "gfx942"
-        and q_type == QuantType.per_Token
         and q_dtype_w == dtypes.fp8
-        and cfg is not None
-        and str(cfg.get("kernelName1", "")).startswith("impl__flydsl_gfx942__")
+        and cfg_name1.startswith("impl__flydsl_gfx942__")
+        and (q_type == QuantType.per_Token or blockscale_prefill_row)
     )
     if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)
@@ -3528,7 +3670,6 @@ def get_2stage_cfgs(
             )
             cfg = None
 
-    bypass_tuned_config = int(os.environ.get("AITER_BYPASS_TUNE_CONFIG", "0"))
     kernel_name1 = kn1 if cfg is not None else ""
     weights_shuffled = (
         is_shuffled if opus_weights_shuffled is None else opus_weights_shuffled
@@ -3583,11 +3724,16 @@ def get_2stage_cfgs(
         ):
             unsupported = f"activation {activation}"
         if unsupported is not None:
-            cfg = None
+            cfg = blockscale_ck_cfg
             full_impl = None
             logger.warning(
                 f"[fused_moe] discarding FlyDSL whole-graph config for {keys}: "
-                f"unsupported {unsupported}; using default heuristics"
+                f"unsupported {unsupported}; using "
+                + (
+                    "default heuristics"
+                    if cfg is None
+                    else f"the CK block-scale pair (block_m={cfg['block_m']})"
+                )
             )
     # Calls CK's runtime-limit stage-1 can clamp stay on it: the whole-graph
     # default clamps the BF16 activations it reads and reports stage1=None.
@@ -3622,7 +3768,7 @@ def get_2stage_cfgs(
         full_impl = resolve_fused_moe_impl(kernel_name1)
         cfg = {"block_m": int(flydsl_config.split("_", 1)[0]), "ksplit": 0}
     if is_ep and full_impl is not None:
-        cfg = None
+        cfg = blockscale_ck_cfg
         full_impl = None
     if full_impl is not None:
         block_m = int(cfg.get("block_m", BLOCK_SIZE_M))
@@ -4591,11 +4737,13 @@ def _stage2_fp8_cfg_2stages():
 
 moev2_tuned.share_stage2_fp8_table(_stage2_fp8_cfg_2stages)
 _get_2stage_cfgs_cache_clear = get_2stage_cfgs.cache_clear
+_get_2stage_cfgs_uncached = get_2stage_cfgs.__wrapped__
 
 
 def _clear_dispatch_caches():
     # aiter.moev2 caches the same decisions for the calls it runs.
     _get_2stage_cfgs_cache_clear()
+    _staged_2stage_cfgs.cache_clear()
     moev2_tuned.clear_cache()
 
 
