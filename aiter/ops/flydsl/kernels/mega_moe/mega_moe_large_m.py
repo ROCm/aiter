@@ -5289,6 +5289,7 @@ def compile_mega_moe_stage1(
         "rocdl.flat_work_group_size": f"{TOTAL_THREADS},{TOTAL_THREADS}",
     }
     if SH:
+        value_attrs["llvm.passthrough"] = [["amdgpu-agpr-alloc", "0"]]
 
         @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
         def kernel_sh(
