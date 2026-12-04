@@ -32,14 +32,14 @@ from dataclasses import dataclass
 
 import torch
 
-from aiter.catalog.registry import register_operation
+from aiter.catalog.registry import op_input_dataclass, register_operation, tensor_field
 from aiter.fused_moe import moe_sorting
 from aiter.moev2.execute.metadata import AsmMoeMode
 
 MoeSorting_Output = tuple[torch.Tensor, ...]
 
 
-@dataclass(frozen=True)
+@op_input_dataclass
 class MoeSorting_Input:
     topk_ids: torch.Tensor
     topk_weights: torch.Tensor
@@ -54,7 +54,7 @@ class MoeSorting_Input:
     accumulate: bool = True
     flat: AsmMoeMode | int = AsmMoeMode.SORTED
     output_aux: bool | str = False
-    output: torch.Tensor | None = None
+    output: torch.Tensor | None = tensor_field("out", default=None)
     unordered: bool = False
 
 

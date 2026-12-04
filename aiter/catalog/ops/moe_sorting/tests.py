@@ -16,7 +16,7 @@ from aiter.catalog.ops.moe_sorting.api import (
     MoeSorting_Output,
     moe_sorting_op,
 )
-from aiter.catalog.registry import KernelEntry, OperationEntry
+from aiter.catalog.registry import OperationEntry
 from aiter.catalog.testing import standard_tests as st
 from aiter.catalog.testing.signatures import VerifyOutputs
 from aiter.catalog.testing.tensors import equal
@@ -179,25 +179,6 @@ def compare_outputs(
     assert not wrong, f"{', '.join(wrong)} differ from the reference"
 
 
-def _no_output(case: MoeSorting_Case) -> None:
-    if case.output:
-        raise unittest.SkipTest("moe_buf is the caller's output")
-
-
-def leaves_inputs_unchanged(
-    kernel: KernelEntry, instance, case, op_input, verify_outputs: VerifyOutputs
-) -> None:
-    _no_output(case)
-    st.leaves_inputs_unchanged(kernel, instance, case, op_input, verify_outputs)
-
-
-def does_not_alias_inputs(
-    kernel: KernelEntry, instance, case, op_input, verify_outputs: VerifyOutputs
-) -> None:
-    _no_output(case)
-    st.does_not_alias_inputs(kernel, instance, case, op_input, verify_outputs)
-
-
 def op_graph_capture(
     op: OperationEntry, case, op_input, verify_outputs: VerifyOutputs
 ) -> None:
@@ -211,14 +192,16 @@ moe_sorting_tests = moe_sorting_op.operation_tests(
     compare_outputs=compare_outputs,
     kernel_tests=[
         st.matches_reference,
-        leaves_inputs_unchanged,
-        does_not_alias_inputs,
+        st.leaves_inputs_unchanged,
+        st.does_not_alias_inputs,
+        st.writes_into_given_outputs,
         st.is_deterministic,
         st.graph_capture,
         st.on_side_stream,
     ],
     op_tests=[
         st.op_matches_reference,
+        st.op_writes_into_given_outputs,
         op_graph_capture,
     ],
 )
