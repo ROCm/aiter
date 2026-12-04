@@ -4,11 +4,13 @@ import math
 import torch
 import triton
 
+from aiter import logger
 from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4 as triton_gemm_afp4wfp4,
 )
 from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4_preshuffle,
+    gemm_afp4wfp4_preshuffled_scales,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from op_tests.op_benchmarks.triton.utils.argparse import (
@@ -31,6 +33,40 @@ from op_tests.triton_tests.gemm.basic.test_gemm_afp4wfp4 import (
 )
 
 
+def _scale_only_supported(M: int, K: int) -> bool:
+    return M >= 32 and K % 256 == 0
+
+
+def _drop_unsupported_scale_only_shapes(benchmark, shape_mks):
+    """Remove the generated shapes that --preshuffle-scales cannot run."""
+    supported, skipped = [], []
+    for shape in benchmark.x_vals:
+        if all(_scale_only_supported(M, K) for M, K in shape_mks(shape)):
+            supported.append(shape)
+        else:
+            skipped.append(shape)
+    if skipped and not supported:
+        raise ValueError(
+            "--preshuffle-scales requires M >= 32 and K divisible by 256; "
+            f"no shape is supported: {skipped}"
+        )
+    if skipped:
+        logger.warning(
+            "--preshuffle-scales skips shapes with M < 32 or K not divisible by 256: %s",
+            skipped,
+        )
+    benchmark.x_vals = supported
+
+
+def _model_layer_nk(layer, hidden_dim, intermediate_dim, args):
+    if layer == "fc1":
+        N = intermediate_dim if args.no_glu else intermediate_dim * 2
+        # Divide N by tensor parallel
+        return math.ceil(N / args.tp), hidden_dim
+    # fc2: divide K by tensor parallel
+    return hidden_dim, math.ceil(intermediate_dim / args.tp)
+
+
 def bench_gemm_fn(
     bencher: RotatingBufferBench,
     M: int,
@@ -39,8 +75,14 @@ def bench_gemm_fn(
     metric: str,
     layout: str,
     preshuffle: bool,
+    preshuffle_scales: bool,
     gluon: bool,
 ):
+    if preshuffle_scales and not _scale_only_supported(M, K):
+        raise ValueError(
+            "--preshuffle-scales requires M >= 32 and K divisible by 256; "
+            f"got M={M}, N={N}, K={K}"
+        )
     c_dtype = torch.bfloat16
 
     _p_gen = functools.partial(
@@ -51,13 +93,11 @@ def bench_gemm_fn(
         c_dtype,
         layout=layout,
         output=True,
-        shuffle_scales_fg=preshuffle,
+        shuffle_scales_fg=preshuffle or preshuffle_scales,
         shuffle_weight_fg=preshuffle,
     )
-    # (x, w, w_shuffed, x_scales, w_scales, x_scales_shuffled, w_scales_shuffled, out_dtype, y)
-    # gemm_afp4wfp4_preshuffle names its activation/weight kwargs x_fp4/w_preshuf;
-    # the non-preshuffle kernel uses x/w. w_shuffed/*_shuffled already collapse to the
-    # unshuffled tensors when preshuffle is False, so one mapping covers both kernels.
+    # The generator aliases each unshuffled tensor when its shuffle flag is false.
+    # Only the weight-and-scale wrapper uses the x_fp4/w_preshuf argument names.
     x_key = "x_fp4" if preshuffle else "x"
     w_key = "w_preshuf" if preshuffle else "w"
     _out_vals_keys = [x_key, "_", w_key, "_", "_", "x_scales", "w_scales", "_", "y"]
@@ -66,6 +106,8 @@ def bench_gemm_fn(
 
     if preshuffle:
         kernel_fn = functools.partial(gemm_afp4wfp4_preshuffle, dtype=c_dtype)
+    elif preshuffle_scales:
+        kernel_fn = functools.partial(gemm_afp4wfp4_preshuffled_scales, dtype=c_dtype)
     elif gluon:
         kernel_fn = functools.partial(
             triton_gemm_afp4wfp4, dtype=c_dtype, backend="gluon"
@@ -130,6 +172,14 @@ def run_benchmark(args, defaults):
 
 def run_model_benchmark(args):
     benchmark = get_model_benchmark_object("GEMM MXFP4 x MXFP4 Benchmark", args)
+    if args.preshuffle_scales:
+        _drop_unsupported_scale_only_shapes(
+            benchmark,
+            lambda shape: [
+                (shape[0], _model_layer_nk(layer, shape[1], shape[2], args)[1])
+                for layer in benchmark.line_vals
+            ],
+        )
 
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
@@ -139,18 +189,7 @@ def run_model_benchmark(args):
     def bench_gemm_afp4wfp4(
         M, hidden_dim, intermediate_dim, metric, layer, model_name=None, **kwargs
     ):
-        if layer == "fc1":
-            if args.no_glu:
-                N, K = intermediate_dim, hidden_dim
-            else:
-                N, K = intermediate_dim * 2, hidden_dim
-            # Divide N by tensor parallel
-            N = math.ceil(N / args.tp)
-        elif layer == "fc2":
-            N, K = hidden_dim, intermediate_dim
-            # Divide K by tensor parallel
-            K = math.ceil(K / args.tp)
-
+        N, K = _model_layer_nk(layer, hidden_dim, intermediate_dim, args)
         return bench_gemm_fn(
             bencher,
             M,
@@ -159,6 +198,7 @@ def run_model_benchmark(args):
             metric,
             args.layout,
             args.preshuffle,
+            args.preshuffle_scales,
             args.gluon,
         )
 
@@ -167,6 +207,11 @@ def run_model_benchmark(args):
 
 def run_shape_benchmark(args):
     benchmark = get_shape_benchmark_object("GEMM MXFP4 x MXFP4 Benchmark", args)
+    # bench_gemm_fn rejects an unsupported --shape or -M.
+    if args.preshuffle_scales and args.M is None:
+        _drop_unsupported_scale_only_shapes(
+            benchmark, lambda shape: [(shape[0], shape[2])]
+        )
 
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
@@ -182,6 +227,7 @@ def run_shape_benchmark(args):
             metric,
             args.layout,
             args.preshuffle,
+            args.preshuffle_scales,
             args.gluon,
         )
 
@@ -191,19 +237,35 @@ def run_shape_benchmark(args):
 def parse_args(args: list[str] | None = None):
     parser = get_parser("MXFP4 x MXFP4 GEMM")
     parser = add_argparse_ff(parser)
-    parser.add_argument(
+    shuffle_group = parser.add_mutually_exclusive_group()
+    shuffle_group.add_argument(
         "--shuffle",
         "--preshuffle",
         action="store_true",
         dest="preshuffle",
         help="Preshuffle weight and scales (gfx1250: Gluon gemm_mxfp4_preshuffle_gfx1250; else Triton).",
     )
+    shuffle_group.add_argument(
+        "--shuffle-s",
+        "--preshuffle-scales",
+        action="store_true",
+        dest="preshuffle_scales",
+        default=False,
+        help="Preshuffle scales only, with unshuffled weights (Triton; M >= 32, K divisible by 256).",
+    )
     parser.add_argument(
         "--gluon",
         action="store_true",
         help="Use Gluon non-preshuffle kernel (ignored if --shuffle/--preshuffle is set).",
     )
-    return get_ff_args(parser, args=args)
+    parsed_args, defaults = get_ff_args(parser, args=args)
+    if parsed_args.preshuffle_scales and (
+        parsed_args.gluon or parsed_args.backend == "gluon"
+    ):
+        parser.error(
+            "--preshuffle-scales uses the Triton kernel; Gluon is not supported"
+        )
+    return parsed_args, defaults
 
 
 def main(args: list[str] | None = None) -> None:

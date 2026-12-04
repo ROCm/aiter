@@ -15,6 +15,7 @@ from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
 )
 from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4_preshuffle,
+    gemm_afp4wfp4_preshuffled_scales,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.types import str_to_torch_dtype
@@ -320,6 +321,55 @@ def test_gemm_afp4_wfp4_preshuffle_splitk(M: int, N: int, K: int):
     torch_out = run_torch(x, w, x_scales, w_scales, dtype).to(dtype)
 
     triton.testing.assert_close(torch_out, triton_out)
+
+
+# gfx950 configs: the scale-only shapes get BLOCK_SIZE_M=16 and BLOCK_SIZE_K=128.
+# N=106496 runs the weight-and-scale M_LEQ_512 bucket and the "any" bucket.
+@pytest.mark.parametrize(
+    "M, N, K, shuffle_weight",
+    [
+        (32, 1280, 8192, False),
+        (512, 7168, 256, False),
+        (512, 106496, 16384, True),
+        (513, 106496, 16384, True),
+    ],
+)
+def test_gemm_afp4_wfp4_preshuffled_scales(
+    M: int, N: int, K: int, shuffle_weight: bool
+):
+    if UNSHUFFLED_TRITON_ONLY:
+        pytest.skip(f"Preshuffled MXFP4 scales are not supported on {DEVICE_ARCH}.")
+    dtype = torch.bfloat16
+    (
+        x,
+        w,
+        w_triton,
+        x_scales,
+        w_scales,
+        x_scales_shuffled,
+        w_scales_shuffled,
+        _out_dtype,
+        y,
+    ) = generate_gemm_afp4wfp4_inputs(
+        M,
+        N,
+        K,
+        dtype,
+        layout="TN",
+        output=True,
+        shuffle_scales_fg=True,
+        shuffle_weight_fg=shuffle_weight,
+    )
+
+    if shuffle_weight:
+        fn = gemm_afp4wfp4_preshuffle
+    else:
+        fn = gemm_afp4wfp4_preshuffled_scales
+    triton_out = fn(x, w_triton, x_scales_shuffled, w_scales_shuffled, dtype, y)
+
+    torch_out = run_torch(x, w, x_scales, w_scales, dtype)
+
+    torch.testing.assert_close(triton_out, torch_out)
 
 
 @pytest.mark.parametrize("M, N, K", get_shapes(k_mult=32))
