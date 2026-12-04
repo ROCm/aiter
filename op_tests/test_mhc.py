@@ -690,8 +690,18 @@ def mhc_post_ref(
     post_layer_mix: torch.Tensor,
     comb_res_mix: torch.Tensor,
 ) -> torch.Tensor:
+    return mhc_post_ref_fp32(x, residual, post_layer_mix, comb_res_mix).to(x.dtype)
+
+
+def mhc_post_ref_fp32(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+) -> torch.Tensor:
+    """`mhc_post_ref` before its cast to the output dtype."""
     term2 = torch.bmm(comb_res_mix.mT, residual.float())
-    return (x.float().unsqueeze(-2) * post_layer_mix + term2).to(x.dtype)
+    return x.float().unsqueeze(-2) * post_layer_mix + term2
 
 
 @benchmark()
@@ -716,8 +726,30 @@ def test_mhc_post(m, hidden_size, hc_mult, dtype=dtypes.bf16, data_init="norm", 
         f"mhc_post m={m} hidden={hidden_size} {dtype}: {hip_err:.2%} of "
         "elements outside tolerance"
     )
+    # The output must be rounded to nearest, not toward zero: truncation stays inside
+    # the tolerance above but shrinks every output by half an ulp on average, which
+    # compounds over the residual stream of a deep model. Signed error toward the
+    # magnitude, relative to the mean magnitude: about -2.8e-3 for BF16 truncation;
+    # rounding to nearest gives 0 with a spread of 5e-5 at the smallest case
+    # (m=1, hidden=512), so 5e-4 is 10 sigma there. Checked for BF16 only (FP16 is
+    # converted in hardware), and not when the module was built to truncate on
+    # purpose (OPUS_FP32_to_BF16_DEFAULT 1 or 2).
+    out_ref32 = mhc_post_ref_fp32(x, residual, post_layer_mix, comb_res_mix)
+    scale = out_ref32.abs().mean().item() if out_ref32.numel() else 0.0
+    bias = (
+        ((out_hip.float() - out_ref32) * out_ref32.sign()).mean().item() / scale
+        if scale > 0
+        else 0.0
+    )
+    truncating_build = os.environ.get("OPUS_FP32_to_BF16_DEFAULT") in ("1", "2")
+    if dtype == dtypes.bf16 and not truncating_build:
+        assert abs(bias) <= 5e-4, (
+            f"mhc_post m={m} hidden={hidden_size} {dtype}: rounding bias {bias:.2e} "
+            "(outputs rounded toward zero?)"
+        )
     ret = {}
     ret["hip_err"] = hip_err
+    ret["round_bias"] = bias
     ret["hip_us"] = hip_us
     ret["TB/s"] = (
         (
@@ -1572,8 +1604,10 @@ def test_mhc_post_pre_prefill_dispatch(
 
     Inside the row range of ``aiter.ops.mhc`` (MHC_FUSED_PREFILL_*_GFX950) the call
     must launch the fused GEMM once, with 32-row, 64-wide tiles; outside it must not
-    launch it. Weights and mixes are random, so a projection or a mix read from the
-    wrong row fails the comparison with the reference.
+    launch it. For hidden size 7168 the two-kernel route takes the row counts from
+    MHC_GFX950_PREFILL_M_MIN to MHC_GFX950_PREFILL_M_MAX instead. Weights and mixes
+    are random, so a projection or a mix read from the wrong row fails the comparison
+    with the reference.
     """
     from aiter.ops import mhc as mhc_ops
 
@@ -1607,14 +1641,23 @@ def test_mhc_post_pre_prefill_dispatch(
     )
 
     launches = []
+    routed = []
     fused_gemm = mhc_ops.mhc_fused_post_pre_gemm_sqrsum
+    post_project = mhc_ops.mhc_post_project_gfx950
 
     def record(*args, **kwargs):
         # (split_k, tile_m, tile_n, tile_k) of the launch
         launches.append((args[1].size(0), *args[8:11]))
         return fused_gemm(*args, **kwargs)
 
-    with patch.object(mhc_ops, "mhc_fused_post_pre_gemm_sqrsum", record):
+    def record_route(*args, **kwargs):
+        routed.append(args[3].size(0))
+        return post_project(*args, **kwargs)
+
+    with (
+        patch.object(mhc_ops, "mhc_fused_post_pre_gemm_sqrsum", record),
+        patch.object(mhc_ops, "mhc_post_project_gfx950", record_route),
+    ):
         outs = aiter.mhc_fused_post_pre(
             layer_input,
             residual_in,
@@ -1632,11 +1675,21 @@ def test_mhc_post_pre_prefill_dispatch(
         <= m
         <= mhc_ops.MHC_FUSED_PREFILL_M_MAX_GFX950
     )
-    if in_range:
+    two_kernel = (
+        hidden_size == 7168
+        and mhc_ops.MHC_GFX950_PREFILL_M_MIN <= m <= mhc_ops.MHC_GFX950_PREFILL_M_MAX
+    )
+    if two_kernel:
+        assert routed == [m] and not launches, (routed, launches)
+    elif in_range:
+        assert not routed, routed
         assert len(launches) == 1 and launches[0][1:] == (32, 32, 64), launches
     else:
-        assert not launches, launches
-    ret = {"fused_gemm": str(launches[0]) if launches else "not launched"}
+        assert not routed and not launches, (routed, launches)
+    ret = {
+        "fused_gemm": str(launches[0]) if launches else "not launched",
+        "two_kernel": "launched" if routed else "not launched",
+    }
     for what, ref, out in zip(
         ("post_mix", "comb_mix", "layer_input", "next_residual"), refs, outs
     ):
@@ -1647,6 +1700,34 @@ def test_mhc_post_pre_prefill_dispatch(
         if what == "layer_input":
             ret["err"] = err
     return ret
+
+
+def test_mhc_prefill_launchers_raise():
+    """The two launchers of the gfx950 packed prefill route answer a tensor they
+    cannot take with RuntimeError. They are exported, so a direct call with a
+    wrong shape must not end the process."""
+    from aiter.ops import mhc as mhc_ops
+
+    m, eps = 4096, 1e-6
+    f32, b16, i32 = dtypes.fp32, dtypes.bf16, torch.int32
+
+    def z(dtype, *shape):
+        return torch.zeros(shape, dtype=dtype, device="cuda")
+
+    # hidden 4096 where the producer takes 7168, and a (m, 4, 2) post mix
+    producer = [z(f32, 4, m, 32), z(f32, 4, m, 4), z(b16, m, 4, 4096), z(b16, m, 4096)]
+    producer += [z(b16, m, 4, 4096), z(i32, 24, 16384), z(f32, m, 4), z(f32, m, 4, 4)]
+    finisher = [z(f32, m, 4, 2), z(f32, m, 4, 4), z(b16, m, 7168), z(f32, 4, m, 32)]
+    finisher += [z(f32, 4, m, 4), z(f32, 3), z(f32, 24), z(b16, m, 4, 7168)]
+    finisher += [z(b16, 7168), eps, eps, eps, eps, 2.0, 20]
+    calls = {"mhc_post_project_gfx950": producer, "mhc_finalize_gfx950": finisher}
+    for name, args in calls.items():
+        try:
+            getattr(mhc_ops, name)(*args)
+        except RuntimeError as e:
+            assert "mHC gfx950" in str(e), str(e)
+        else:
+            raise AssertionError(f"{name} accepted a tensor of the wrong shape")
 
 
 @benchmark()
@@ -2117,17 +2198,20 @@ if not args.hc_head:
             name in os.environ for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
         )
     ):
-        # Just below the range, its first row count (odd, partial row tile), a
-        # partial row tile at the other split count, and a full grid.
+        # Just below the range, its first row count (odd, partial row tile), the
+        # row counts around the two-kernel route of hidden size 7168 (4095 and
+        # 16385 outside, 4099 with a partial row tile and an odd last row inside),
+        # and a full grid.
         df = [
             test_mhc_post_pre_prefill_dispatch(
                 m=m, hidden_size=hidden_size, hc_mult=4, seed=args.seed
             )
             for hidden_size, m in itertools.product(
-                args.hidden_size, (2048, 2049, 4099, 8192)
+                args.hidden_size, (2048, 2049, 4095, 4099, 8192, 16385)
             )
         ]
         print_json_table("mhc_post_pre prefill dispatch summary", df)
+        test_mhc_prefill_launchers_raise()
     else:
         aiter.logger.warning(
             "skip mhc_post_pre prefill dispatch cases: unmasked 256-CU gfx950 only"

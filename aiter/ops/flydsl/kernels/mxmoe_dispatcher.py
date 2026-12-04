@@ -721,24 +721,7 @@ def compile_gemm2_a4w4_port(
 
 # ---- launcher cache + dispatch (compile once per config, fast-dispatch after) ----
 G2_CACHE = {}
-_G2_AOT_CACHE = FlyDSLAotCache(
-    "mxmoe_gemm2",
-    sources=[
-        "kernels/mxmoe_gemm_v2.py",
-        "kernels/mxfp4_gemm_common.py",
-        "kernels/dpp_utils.py",
-        "kernels/act.py",
-        "kernels/layout_utils.py",
-    ],
-    # Read below; their values are also in get_g2's key.
-    env=[
-        "MXFP4_G2_ASCALE_PF",
-        "MXFP4_G2_BF16_LDS",
-        "MXFP4_G2_BHOIST",
-        "MXFP4_G2_PREFETCH_IDS",
-        "MXFP4_G2_SPART",
-    ],
-)
+_G2_AOT_CACHE = FlyDSLAotCache("mxmoe_gemm2")
 
 
 def get_g2(
@@ -909,6 +892,11 @@ def mxfp4_moe_gemm2(
     if D_HIDDEN > HIDDEN_MAX:
         raise AssertionError(
             f"D_HIDDEN ({D_HIDDEN}) exceeds compile cap HIDDEN_MAX ({HIDDEN_MAX})"
+        )
+    # bq_view's i32 dword offset reaches only the first 8 GiB of w2.
+    if w2_u8.nbytes > 1 << 33:
+        raise NotImplementedError(
+            f"w2 past 8 GiB ({w2_u8.nbytes} bytes) is not re-based per expert"
         )
     # fp4 reduce writes fp8-style route rows (scales inline), like out_dtype='fp8'.
     if str(out_dtype).strip().lower() == "fp4" and epilog != "reduce":
