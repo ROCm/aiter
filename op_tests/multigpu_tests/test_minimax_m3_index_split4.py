@@ -114,7 +114,7 @@ def _mismatch(ref, got, live):
 
 def _calls(M, rank, S, nb):
     """Calls made on the split4 buffers of this shape class (0 without them)."""
-    buf = M._BUFFERS.get((rank, S, -(-nb // 64) * 64))
+    buf = M.buffers_for(rank, S, nb)
     return buf.calls() if buf else 0
 
 
@@ -172,6 +172,25 @@ def rank_main(rank, init_method, cases, perf):
 
             dist.barrier(group=tp.cpu_group)
             _, us = run_perftest(gph.replay)
+            # the one-GPU scorer on the same inputs (the base), captured with the
+            # route off; the work map is built outside the capture, as a caller does
+            from aiter.ops.flydsl import minimax_m3_index_score_work_map
+
+            wm = minimax_m3_index_score_work_map(seq, nb, S, 1, nvfp4=True)
+            out_b = torch.full_like(ref, float("nan"))
+            os.environ["AITER_MINIMAX_M3_INDEX_SPLIT4"] = "0"
+            try:
+                _score(pages, table, seq, iq_head, S, nb, out_b, wm)
+                torch.cuda.synchronize()
+                base = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(base):
+                    _score(pages, table, seq, iq_head, S, nb, out_b, wm)
+            finally:
+                os.environ["AITER_MINIMAX_M3_INDEX_SPLIT4"] = "1"
+            dist.barrier(group=tp.cpu_group)
+            _, base_us = run_perftest(base.replay)
+            us = (base_us, us)
+            del base
         report.append((batch, S, ctx, takes, eager_bad, graph_bad, route_bad, us))
         del gph
     extra = {}
@@ -197,7 +216,7 @@ def rank_main(rank, init_method, cases, perf):
     extra["streams_route_bad"] = int(_calls(M, rank, 8, ins[0][4]) != c0 + 2)
     # the int32 call epoch across its wrap (2^31 - 3 .. -2^31 + 2)
     p_, t_, s_, q_, n_ = ins[0]
-    buf = M._BUFFERS[(rank, 8, -(-n_ // 64) * 64)]
+    buf = M.buffers_for(rank, 8, n_)
     torch.cuda.synchronize()
     dist.barrier(group=tp.cpu_group)
     buf.set_epoch(2**31 - 3)
@@ -212,28 +231,29 @@ def rank_main(rank, init_method, cases, perf):
     extra["wrap_mismatch"] = wrap_bad
     extra["wrap_route_bad"] = int(buf.calls() != -(2**31) + 2)
     # a capture with no buffers for its shape class keeps the one-GPU scorer
-    pages, table, seq, iq, nb = _case(16, 4, 3000, 7, device)
+    pages, table, seq, iq, nb = _case(32, 8, 3000, 7, device)
     iq_head = iq[:, rank : rank + 1].contiguous()
     mb = 900  # a score width no case above used
     wide = torch.zeros((table.shape[0], mb), dtype=torch.int32, device=device)
     wide[:, : table.shape[1]] = table
     table = wide
-    width_key = (rank, 4, -(-mb // 64) * 64)
-    assert width_key not in M._BUFFERS
-    out_c = torch.full((1, 64, mb), float("nan"), device=device)
+    assert M.buffers_for(rank, 8, mb) is None
+    out_c = torch.full((1, 256, mb), float("nan"), device=device)
     from aiter.ops.flydsl import minimax_m3_index_score_work_map
 
-    wm = minimax_m3_index_score_work_map(seq, mb, 4, 1, nvfp4=True)
-    _reference(pages, table, seq, iq_head, 4, mb)  # compiles the one-GPU scorer
+    wm = minimax_m3_index_score_work_map(seq, mb, 8, 1, nvfp4=True)
+    _reference(pages, table, seq, iq_head, 8, mb)  # compiles the one-GPU scorer
     torch.cuda.synchronize()
     gph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(gph):
-        _score(pages, table, seq, iq_head, 4, mb, out_c, wm)
+        _score(pages, table, seq, iq_head, 8, mb, out_c, wm)
+    c_before = sum(b.calls() for b in M._BUFFERS.values() if b)
     gph.replay()
     torch.cuda.synchronize()
-    assert width_key not in M._BUFFERS, "a capture must not make the buffers"
-    ref = _reference(pages, table, seq, iq_head, 4, mb)
-    capture_bad = _mismatch(ref, out_c, _live(seq, 4, mb))
+    assert M.buffers_for(rank, 8, mb) is None, "a capture must not make the buffers"
+    assert c_before == sum(b.calls() for b in M._BUFFERS.values() if b)
+    ref = _reference(pages, table, seq, iq_head, 8, mb)
+    capture_bad = _mismatch(ref, out_c, _live(seq, 8, mb))
     dist.barrier(group=tp.cpu_group)
     destroy_model_parallel()
     destroy_distributed_environment()
@@ -252,17 +272,16 @@ def main():
     if get_gfx_runtime() != "gfx950":
         print("skip: gfx950 only")
         return
-    # (requests, rows a request, context): below the bound (one-GPU scorer), the
-    # small (<= 32) and wide kernels, the unit / run splits, S 4 and 8, the max
+    # (requests, rows a request, context): below the bound and S 4 (one-GPU scorer),
+    # the small (<= 32) and wide kernels, the unit / run splits, the max
     cases = [
-        (8, 8, 20000),
-        (16, 8, 3000),
         (16, 8, 142000),
         (17, 4, 60000),
+        (32, 8, 3000),
         (32, 8, 142000),
         (33, 8, 100000),
         (64, 8, 142000),
-        (256, 4, 9000),
+        (256, 8, 9000),
     ]
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with Pool(WORLD) as pool:
@@ -278,7 +297,7 @@ def main():
                 f"route_mismatch={route_bad}"
             )
             if us is not None:
-                line += f" us={us:.2f}"
+                line += f" one_gpu_us={us[0]:.2f} split4_us={us[1]:.2f}"
             print(line)
             ok &= eager_bad == 0 and graph_bad == 0 and route_bad == 0
         print(f"rank {rank} capture-without-buffers mismatch={capture_bad}")

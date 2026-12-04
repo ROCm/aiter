@@ -33,8 +33,19 @@ CPU (gloo) group. A capturing call without buffers takes the one-GPU scorer, so
 a caller that runs a step eagerly before capturing it (as serving engines do
 for their graphs' warm-up) has them by capture time.
 
-``AITER_MINIMAX_M3_INDEX_SPLIT4=0`` turns the route off;
-``AITER_MINIMAX_M3_INDEX_SPLIT4_MIN_REQS`` moves its lower request bound.
+``AITER_MINIMAX_M3_INDEX_SPLIT4=0`` (the rollback switch) turns the route off; it
+is part of the route, so it must be set the same on every rank.
+
+A rank that disagrees anyway (another request count, a skipped or reordered
+call) is caught by the kernel's bounded wait: it traps after
+``MAX_POLLS`` polls (minutes) instead of hanging the GPUs.
+
+Memory: per (S, score width) class, uncached device memory outside torch's
+allocator, kept for the process: 256 * S * width * 4 B of scores + 4 * 256 * S *
+128 B of index-q + 12 KB of flags (S = 8: 12.6 MB at a 196K-token model length,
+64 MB at 1M). It is allocated at the first eager call, i.e. in a serving
+engine's graph warm-up after the KV cache was sized, so it comes out of the
+non-KV headroom (as the graph pools do); the size is logged.
 """
 
 import ctypes
@@ -51,11 +62,17 @@ logger = logging.getLogger("aiter")
 LOG2E = 1.4426950409
 BLK = K.BLK
 # rows per request the route takes, and from how many requests. MI355X, 4 GPUs,
-# 142K contexts, S = 8, cold caches, graph replay, us per layer of scorer +
-# sparse_pa_nvfp4_decode selecting from the scores (one-GPU scorer -> split4):
-# 8 requests 29.2 -> 29.7, 16: 45.1 -> 35.8, 32: 82.1 -> 47.6, 64: 147.3 -> 79.7
-SUPPORTED_S = (4, 8)
-SPLIT4_MIN_REQS = int(os.environ.get("AITER_MINIMAX_M3_INDEX_SPLIT4_MIN_REQS", "16"))
+# S = 8, graph replay, us. Scorer + sparse_pa_nvfp4_decode selecting from the
+# scores, 142K contexts, 4 layers of distinct caches (cold), one-GPU -> split4:
+# 8 requests 29.2 -> 29.7, 16: 45.1 -> 35.8, 32: 82.1 -> 47.6, 64: 147.3 -> 79.7.
+# Scorer alone, one layer replayed (warm caches; op test --perf): 16 requests at
+# 142K 11.7 -> 17.9, at 3K 4.1 -> 19.4; 32 at 142K 27.4 -> 22.5; 33 at 100K
+# 21.3 -> 19.3; 64 at 142K 55.5 -> 33.4. The split's fixed cost (the exchange
+# and the restore) loses where the one-GPU scorer is short (few requests, short
+# or cached contexts), and the route cannot see the contexts (they are on the
+# device), so it starts at 32 requests of 8 rows. S = 4 was not measured cold.
+SUPPORTED_S = (8,)
+SPLIT4_MIN_REQS = 32
 MAX_REQS = K.MAX_REQS  # one request per thread in the kernel's prefix sum
 _RESTORE_TILE = 512
 _HIP_DEVICE_MALLOC_UNCACHED = 0x3
@@ -210,11 +227,16 @@ class Split4Buffers:
         self.width = width
         self.max_rows = MAX_REQS * query_len
         sizes = (self.max_rows * width * 4, K.WORLD * self.max_rows * K.D, K.FLAG_BYTES)
+        self.nbytes = sum(sizes)
         failure = None
         mine = []
+        # every rank-local step that can fail (device memory included) comes
+        # before an agreement, so a failure turns split4 off on every rank
         try:
             with torch.cuda.device(device):
                 mine = [_alloc_uncached(n) for n in sizes]
+                self.counts = torch.zeros(K.CNT_WORDS, dtype=torch.int32, device=device)
+                self.lut = nvfp4_e4m3_lut(device)
         except Exception as error:  # noqa: BLE001 - agreed below
             failure = error
         if not _agree(failure is None, tp.cpu_group):
@@ -230,24 +252,22 @@ class Split4Buffers:
                     ]
                     for k, (p, _) in enumerate(mine)
                 ]
+            self.score_ptrs, self.iq_ptrs, self.flag_ptrs = self.ptrs
+            self.score_rcv = torch.as_tensor(
+                _DevicePointer(self.score_ptrs[self.rank], sizes[0]), device=device
+            ).view(torch.float32)
+            self.flags = torch.as_tensor(
+                _DevicePointer(self.flag_ptrs[self.rank], K.FLAG_BYTES), device=device
+            ).view(torch.int32)
+            torch.cuda.synchronize(device)
         except Exception as error:  # noqa: BLE001 - agreed below
             failure = error
         if not _agree(failure is None, tp.cpu_group):
             raise RuntimeError(f"split4 buffers: peer mapping failed ({failure})")
-        self.score_ptrs, self.iq_ptrs, self.flag_ptrs = self.ptrs
-        self.score_rcv = torch.as_tensor(
-            _DevicePointer(self.score_ptrs[self.rank], sizes[0]), device=device
-        ).view(torch.float32)
-        self.flags = torch.as_tensor(
-            _DevicePointer(self.flag_ptrs[self.rank], K.FLAG_BYTES), device=device
-        ).view(torch.int32)
-        self.counts = torch.zeros(K.CNT_WORDS, dtype=torch.int32, device=device)
-        self.lut = nvfp4_e4m3_lut(device)
         # the stream (and its capture state) of the last call: a call on another
         # stream is ordered after it (`_order_after_last`)
         self.last_stream = None
         self.last_capturing = False
-        torch.cuda.synchronize(device)
         dist.barrier(group=tp.cpu_group)
 
     def calls(self) -> int:
@@ -261,7 +281,22 @@ class Split4Buffers:
         self.flags.fill_(value)
 
 
-_BUFFERS: dict = {}  # (device index, S, width) -> Split4Buffers, or None once refused
+# (group name, group ranks, device index, S, width) -> Split4Buffers, or None once
+# refused. The group is part of the key: a replaced TP group (other ranks) maps its
+# own peers' buffers in a collective of its own.
+_BUFFERS: dict = {}
+
+
+def buffers_key(tp, device_index: int, S: int, width: int) -> tuple:
+    return (tp.unique_name, tuple(tp.ranks), device_index, S, width)
+
+
+def buffers_for(device_index: int, S: int, max_block: int):
+    """The current TP group's buffers of this shape class, or None (tests)."""
+    tp = _tp_group()
+    if tp is None:
+        return None
+    return _BUFFERS.get(buffers_key(tp, device_index, S, -(-max_block // 64) * 64))
 
 
 @functools.cache
@@ -318,7 +353,7 @@ def split4_takes(batch: int, S: int, H: int, q_fp8: bool) -> bool:
         and H == 1
         and q_fp8
         and S in SUPPORTED_S
-        and max(SPLIT4_MIN_REQS, 1) <= batch <= MAX_REQS
+        and SPLIT4_MIN_REQS <= batch <= MAX_REQS
         and _arch_ok()
     )
 
@@ -362,7 +397,7 @@ def maybe_score_split4(
         return None
     width = -(-max_block // 64) * 64
     device = idx_q.device
-    key = (device.index, S, width)
+    key = buffers_key(tp, device.index, S, width)
     buf = _BUFFERS.get(key, False)
     if buf is False:
         if torch.cuda.is_current_stream_capturing():
@@ -371,10 +406,11 @@ def maybe_score_split4(
             buf = Split4Buffers(tp, device, S, width)
             logger.info(
                 "minimax_m3 index split4: four-GPU decode scorer, %d rows a request, "
-                "%d blocks, from %d requests",
+                "%d blocks, from %d requests; %.1f MiB of IPC buffers on this GPU",
                 S,
                 width,
                 SPLIT4_MIN_REQS,
+                buf.nbytes / 2**20,
             )
         except RuntimeError as error:  # agreed by every rank
             logger.warning("minimax_m3 index split4 off: %s", error)

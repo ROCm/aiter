@@ -44,7 +44,8 @@ No tickets and no atomics on a shared word: a workgroup stores its call count
 into its own flag word on every receiver once its stores are drained, and the
 waiters spin on the words they need. Call counts live on the device, so the
 handshake replays in CUDA graphs. Every rank must issue the same calls in the
-same order: a rank that skips one deadlocks the others. A peer's scores of call
+same order: a rank that skips one leaves the others waiting, until the
+bounded wait (MAX_POLLS) traps. A peer's scores of call
 n + 1 land in this rank's receive buffer only after this rank's index-q rows of
 call n + 1, i.e. after everything this rank queued before that call on its
 stream (the restore of call n included).
@@ -56,6 +57,7 @@ from flydsl._mlir import ir as _mlir_ir
 from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
+from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
@@ -213,11 +215,30 @@ def _flag_read(addr):
     )
 
 
+# Polls of a flag after which a wait is given up: a peer will not make the
+# matching call (ranks that disagree on the route, the request count or the call
+# order). The kernel then traps, so the dispatch fails with an error instead of
+# hanging the four GPUs. A poll is a system-scope atomic on uncached memory (about
+# a microsecond), so this is minutes; a served call polls a handful of times. A
+# register count, not the device timer: reading the timer in the polls slowed the
+# served calls.
+MAX_POLLS = 1 << 27
+
+
+@ASTRewriter.transform
+def _trap_after(polls):
+    """``s_trap 2`` (what llvm.trap lowers to; aborts the dispatch; FlyDSL has no
+    trap API) once ``polls`` reaches MAX_POLLS."""
+    if polls >= fx.Int32(MAX_POLLS):
+        _llvm.InlineAsmOp(None, [], "s_trap 2", "", has_side_effects=True)
+
+
 def _sel4(p, a0, a1, a2, a3):
     return (p == 0).select(a0, (p == 1).select(a1, (p == 2).select(a2, a3)))
 
 
-# grid by rows per request and request count (graphs fix both): benchmark_rank_owned.py sweeps, 4 GPUs
+# grid by rows per request and request count (graphs fix both): from amd-kernels'
+# benchmarks/indexer benchmark_rank_owned.py sweeps (4 GPUs, MI355X), not part of aiter
 GRID_SMALL, GRID = 512, 1024
 GRID_SMALL_REQS = 32
 GRID_BY_QL = {4: ((40, 512), (64, 768))}
@@ -701,9 +722,12 @@ def compile_score_push(ql: int, small: bool):
                 f = zero
                 if want:
                     f = poll()
+                polls = fx.Int32(0)
                 while fx.Int64(fx.rocdl.ballot(T.i64, want & (f < zero))) != 0:
                     if want & (f < zero):
                         f = poll()
+                    polls = polls + 1
+                    _trap_after(polls)
                 qr0 = q_load(r_0, n > 0)
                 # the loop head merges this path with the back edge: nothing pending
                 fx.rocdl.s_waitcnt(vmcnt=0)
@@ -885,8 +909,11 @@ def compile_score_push(ql: int, small: bool):
                 return lo
 
             lo = done_min()
+            polls = fx.Int32(0)
             while fx.Int64(fx.rocdl.ballot(T.i64, lo < zero)) != 0:
                 lo = done_min()
+                polls = polls + 1
+                _trap_after(polls)
             fx.gpu.barrier()
 
         def collect_and_signal():
@@ -910,8 +937,11 @@ def compile_score_push(ql: int, small: bool):
             """Every rank's flag: this rank's receive buffer is complete."""
             if tx < WORLD:
                 f = lag(_flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4)))
+                polls = fx.Int32(0)
                 while f < zero:
                     f = lag(_flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4)))
+                    polls = polls + 1
+                    _trap_after(polls)
             fx.gpu.barrier()
             # workgroup scope: the receive buffer is uncached memory, no stale L2 lines to invalidate
             _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
