@@ -30,6 +30,7 @@ from .kernels.flash_attn_func_fp8_gfx950 import (
 from .kernels.fmha_gfx950.flash_attn_fp8_gfx950 import (
     build_flash_attn_dualwave_swp_fp8_module,
 )
+from .kernels.fmha_gfx950.op_combine import dualwave_splitk_workspace_elems
 
 __all__ = ["flydsl_unified_attention"]
 
@@ -69,6 +70,25 @@ _PACKED_BN64_GROUPS = (4, 8, 16)
 # KV head count of the AOT-built keys (Qwen3-VL); aiter/aot/flydsl/unified_attention.py
 # enrolls GQA groups _PACKED_BN64_GROUPS at this count.
 _AOT_NUM_KV_HEADS = 4
+
+# Packed BN64 split-KV (bf16 output, query rows > 1). A launch whose workgroups fill fewer than
+# _SPLIT_TARGET_WGS_PER_CU per CU splits each q-block's KV tiles evenly, keeping at least _SPLIT_MIN_TILES
+# 64-token tiles per split. Prefill and other full grids keep the single-pass body.
+_SPLIT_TARGET_WGS_PER_CU = 4
+_SPLIT_MIN_TILES = 32
+_SPLIT_MAX = 16
+
+
+def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, num_cu: int) -> int:
+    """Splits so num_wgs * splits reaches the target, capped by the per-split tile floor."""
+    target = _SPLIT_TARGET_WGS_PER_CU * num_cu
+    if num_wgs >= target // 2:
+        return 1
+    want = -(-target // num_wgs)
+    tiles = -(-max_seqlen_k // _PAGE_SIZE)
+    cap = max(1, tiles // _SPLIT_MIN_TILES)
+    return max(1, min(want, cap, _SPLIT_MAX))
+
 
 # Lanes per wave in packed BN64's cu_seqlens_q scan.
 _SCAN_LANES = 64
@@ -117,6 +137,7 @@ def _get_kernel(
     kv_strides: tuple | None = None,
     kv_page_size: int = _PAGE_SIZE,
     head_dim: int = _HEAD_DIM,
+    num_kv_splits: int = 1,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -149,7 +170,7 @@ def _get_kernel(
         rescale_threshold=rescale_threshold,
         block_m=block_m,
         batch_interleave_group=1,
-        num_kv_splits=1,
+        num_kv_splits=num_kv_splits,
         kv_strides=kv_strides,
         kv_page_size=kv_page_size,
         **variant,
@@ -878,6 +899,23 @@ def flydsl_unified_attention(
             "interleaved": bool(causal) and q.shape[0] == int(max_seqlen_q) * num_seqs,
         }
         bn64_args = {"total_q": int(q.shape[0])}
+        # AOT builds only the single-pass keys.
+        if (
+            out_dtype_str == "bf16"
+            and max_seqlen_q > 1
+            and not _flydsl_runtime.run_only
+        ):
+            num_wgs = num_kv_heads * (int(q.shape[0]) // (128 // group) + num_seqs)
+            splits = _packed_kv_splits(num_wgs, int(max_seqlen_k), target_num_prgms)
+            if splits > 1:
+                bn64_key["num_kv_splits"] = splits
+                bn64_args["workspace"] = torch.empty(
+                    dualwave_splitk_workspace_elems(
+                        num_seqs, num_query_heads, int(max_seqlen_q), splits, head_size
+                    ),
+                    dtype=torch.float32,
+                    device=q.device,
+                )
 
     with torch.cuda.device(q.device.index):
         kernel = _get_kernel(

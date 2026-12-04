@@ -257,6 +257,44 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
 
         _store_splitk_partial_if_qrow()
 
+    def store_bn64_partial(self, v_o, q_row, nsm, l_row):
+        """conventional_bn64 split-KV partial: normalized O (bf16 pairs), m = -nsm and l, in the layout
+        op_combine reads ([B * splits][Hq][seq_len] rows, seq_len = max_seqlen_q, sequence-local token).
+
+        l is the sum of P = exp2(scale * s + nsm), so -nsm (fp8 headroom included) is l's log2 reference and the
+        combine's exp2(m_s - m_max) * l_s weights splits on one scale. An empty split leaves l = 0, which the
+        combine skips; its finite -nsm (-3e38) never wins the max.
+        """
+        traits = self.traits
+        dv2 = traits.HEAD_DIM_V // 2
+        split_z = self.batch_idx * traits.NUM_KV_SPLITS + fx.Int64(self.split_idx)
+        rows_per_z = traits.NUM_HEADS_Q * self.seq_len_v
+        # Helpers copy the context before init_q_row sets the packed row's head.
+        q_head = self.ctx_ref.q_head_row
+        ml_row = (split_z * traits.NUM_HEADS_Q + q_head) * self.seq_len_v + q_row
+        o_row_base = ml_row * dv2
+        z_total = fx.Index(self.batch_size) * traits.NUM_KV_SPLITS
+        mrow_base = z_total * rows_per_z * dv2
+        lrow_base = mrow_base + z_total * rows_per_z
+        m_ref = fx.Float32(0.0) - fx.Float32(nsm)
+
+        @flyc.jit
+        def _store_if_row():
+            if q_row < self.seq_len_v:
+                for dc in range_constexpr(traits.D_CHUNKS):
+                    for g in range_constexpr(2):
+                        dw_col = (
+                            dc * (traits.D_CHUNK // 2) + (2 * g + self.lane_div_32) * 4
+                        )
+                        self.ws_store_quad_i32(
+                            self._packed_o_128_dwords(v_o, dc, g), o_row_base + dw_col
+                        )
+                if self.lane < 32:
+                    self.ws_store_f32(m_ref, mrow_base + ml_row)
+                    self.ws_store_f32(l_row, lrow_base + ml_row)
+
+        _store_if_row()
+
     def store_empty_split(self):
         @flyc.jit
         def _store_empty_split():
