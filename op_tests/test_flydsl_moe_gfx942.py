@@ -435,9 +435,11 @@ def test_block_scale_dispatch():
         ck = ck_block_scale_pair(
             64 if shape == narrow else 16, "silu" if act == silu else "gelu", doweight
         )
-        # expert_mask (EP), and the options no gfx942 FlyDSL row takes.
+        # expert_mask (EP), a staged call (fused_moe_prepare_stage2), and the
+        # options no gfx942 FlyDSL row takes.
         for options in (
             {"is_ep": True},
+            {"_two_stage_only": True},
             {"has_stage2_bias": True},
             {"has_activation_scales": True},
             {"is_shuffled": False},

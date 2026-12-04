@@ -1727,6 +1727,9 @@ def _fused_moe_impl(
             has_num_local_tokens=num_local_tokens is not None,
             has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
             block_size_M=block_size_M,
+            # Only a staged call (prepare_stage2 / a stage-2 override) passes
+            # it, so every other call keeps its cache key.
+            **({"_two_stage_only": True} if _stage2_override is not None else {}),
         )
         return (
             metadata if _metadata_transform is None else _metadata_transform(metadata)
@@ -4712,6 +4715,7 @@ def get_2stage_cfgs(
     _has_input_activation_scales=False,
     has_global_scale=False,
     block_size_M=None,
+    _two_stage_only=False,
 ):
     gate_mode = GateMode(gate_mode)
     if q_dtype_w == dtypes.fp4x2 and has_global_scale:
@@ -5316,6 +5320,10 @@ def get_2stage_cfgs(
         row_unsupported = None
         if is_ep:
             row_unsupported = "expert_mask"
+        elif _two_stage_only:
+            # fused_moe_prepare_stage2 / fused_moe_run_stage2 need a separate
+            # stage 2, which a whole-graph implementation does not have.
+            row_unsupported = "a staged call (separate stage 2)"
         elif not (
             is_shuffled if opus_weights_shuffled is None else opus_weights_shuffled
         ):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """fused_moe_prepare_stage2 / fused_moe_run_stage2 against fused_moe on MXFP4
-experts."""
+experts (gfx950), and on the gfx942 block-scale (per_1x128) FP8 rows."""
 
 import dataclasses
 import inspect
@@ -24,10 +24,20 @@ from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.shuffle import shuffle_weight
 from aiter.utility import fp4_utils
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_gfx() != "gfx950",
-    reason="MXFP4 MoE requires gfx950",
-)
+# The tests that run on gfx942; every other test is an MXFP4 one for gfx950.
+_GFX942_TESTS = {"test_block_scale_staged_matches_fused_moe"}
+
+
+@pytest.fixture(autouse=True)
+def _required_arch(request):
+    gfx942 = request.function.__name__ in _GFX942_TESTS
+    if not torch.cuda.is_available() or get_gfx() != ("gfx942" if gfx942 else "gfx950"):
+        pytest.skip(
+            "per_1x128 FlyDSL rows are gfx942"
+            if gfx942
+            else "MXFP4 MoE requires gfx950"
+        )
+
 
 # One TP8 rank of a 256-expert top-8 model, hidden 4096. The repeated-input
 # call (topk 1) has tuned FlyDSL rows for this shape.
@@ -394,3 +404,52 @@ def test_bf16_default_and_rejected_overrides(token):
     with pytest.raises(NotImplementedError):
         fused_moe_run_stage2(inputs, per_slot=True)
     _check(fused_moe(x, w1, w2, topk_weights, topk_ids), fused_moe_run_stage2(inputs))
+
+
+def _block_scale_quant(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """[E, rows, cols] bf16 -> shuffled FP8 weight and one fp32 scale per
+    128x128 block, [E, rows/128 * cols/128] row-major."""
+    e, n, k = w.shape
+    blocks = w.view(e, n // 128, 128, k // 128, 128).permute(0, 1, 3, 2, 4)
+    wq, scale = aiter.pertoken_quant(
+        blocks.reshape(e, n // 128, k // 128, 128 * 128), quant_dtype=dtypes.fp8
+    )
+    wq = wq.view(e, n // 128, k // 128, 128, 128).permute(0, 1, 3, 2, 4)
+    wq = shuffle_weight(wq.reshape(e, n, k).contiguous(), layout=(16, 16))
+    return wq, scale.view(e, -1).contiguous()
+
+
+@pytest.mark.parametrize("token", [1, 300, 1500])
+@pytest.mark.parametrize("model_dim,inter_dim,experts_n", [(7168, 256, 256)])
+def test_block_scale_staged_matches_fused_moe(token, model_dim, inter_dim, experts_n):
+    """The gfx942 per_1x128 tuned rows run FlyDSL whole-graph kernels, which
+    have no separate stage 2: a staged call takes the CK block-scale pair
+    instead and must agree with fused_moe (batch-1, 16-row and 64-row rows)."""
+    torch.manual_seed(token)
+    w1 = torch.randn(experts_n, 2 * inter_dim, model_dim, dtype=dtypes.bf16)
+    w2 = torch.randn(experts_n, model_dim, inter_dim, dtype=dtypes.bf16)
+    (w1, w1_scale), (w2, w2_scale) = (
+        _block_scale_quant((w1 * model_dim**-0.5).cuda()),
+        _block_scale_quant((w2 * inter_dim**-0.5).cuda()),
+    )
+    x = torch.randn(token, model_dim, dtype=dtypes.bf16, device="cuda")
+    score = torch.randn(token, experts_n, dtype=dtypes.bf16, device="cuda")
+    topk_weights, topk_ids = fused_topk(x, score, 8, True)
+    kwargs = {
+        "w1": w1,
+        "w2": w2,
+        "w1_scale": w1_scale,
+        "w2_scale": w2_scale,
+        "activation": ActivationType.Silu,
+        "quant_type": QuantType.per_1x128,
+        "doweight_stage1": True,
+    }
+    # No skip on RuntimeError here: the staged call must run.
+    inputs = fused_moe_prepare_stage2(
+        x, topk_weight=topk_weights, topk_ids=topk_ids, **kwargs
+    )
+    staged = fused_moe_run_stage2(inputs).float()
+    whole = fused_moe(x, topk_weight=topk_weights, topk_ids=topk_ids, **kwargs).float()
+    assert bool(torch.isfinite(staged).all())
+    error = ((staged - whole).norm(dim=-1) / whole.norm(dim=-1).clamp_min(1e-6)).max()
+    assert float(error) < 0.05, float(error)
