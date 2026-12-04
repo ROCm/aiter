@@ -53,6 +53,7 @@ import ctypes
 import functools
 import logging
 import os
+import threading
 
 import torch
 
@@ -272,6 +273,12 @@ class Split4Buffers:
         # stream is ordered after it (`_order_after_last`)
         self.last_stream = None
         self.last_capturing = False
+        # one call at a time from this process's threads (TBO / DBO micro-batches):
+        # the stream ordering and the enqueue of the push and the restore happen
+        # under it, so two threads never interleave on the counter, the flags, the
+        # index-q mailbox or the score buffer. Across ranks the calls must still
+        # come in the same order (the threads' own schedule, e.g. TBO's yields).
+        self.lock = threading.Lock()
         dist.barrier(group=tp.cpu_group)
 
     def calls(self) -> int:
@@ -289,6 +296,10 @@ class Split4Buffers:
 # refused. The group is part of the key: a replaced TP group (other ranks) maps its
 # own peers' buffers in a collective of its own.
 _BUFFERS: dict = {}
+# Guards _BUFFERS' check / create / publish: one setup collective at a time in a
+# process (two threads could otherwise enter two setups and pair them differently
+# across ranks), and a thread that finds a setup under way waits for its result.
+_BUFFERS_LOCK = threading.RLock()
 
 
 def buffers_key(tp, device_index: int, S: int, width: int) -> tuple:
@@ -417,6 +428,31 @@ def maybe_score_split4(
     key = buffers_key(tp, device.index, S, width)
     buf = _BUFFERS.get(key, False)
     if buf is False:
+        buf = _create_buffers(key, tp, device, S, width)
+    if buf is None:
+        return None
+    return _score_with(
+        buf,
+        idx_q,
+        k_data,
+        k_scale,
+        block_table,
+        seq_lens,
+        S,
+        H,
+        sm_scale,
+        max_block,
+        out,
+        batch,
+    )
+
+
+def _create_buffers(key, tp, device, S, width):
+    """The buffers of ``key``, made once (a collective, eager only), or None."""
+    with _BUFFERS_LOCK:
+        buf = _BUFFERS.get(key, False)
+        if buf is not False:
+            return buf
         if torch.cuda.is_current_stream_capturing():
             return None  # the same on every rank: they capture the same graphs
         try:
@@ -434,9 +470,24 @@ def maybe_score_split4(
             logger.warning("minimax_m3 index split4 off: %s", error)
             buf = None
         _BUFFERS[key] = buf
-    if buf is None:
-        return None
+        return buf
 
+
+def _score_with(
+    buf,
+    idx_q,
+    k_data,
+    k_scale,
+    block_table,
+    seq_lens,
+    S,
+    H,
+    sm_scale,
+    max_block,
+    out,
+    batch,
+):
+    """One routed call on ``buf`` (see ``maybe_score_split4``)."""
     # the page views: data [pages, 128, 64] then scale [pages, 128, 8] of one page
     page_stride = k_data.stride(0)
     if (
@@ -457,7 +508,7 @@ def maybe_score_split4(
     from aiter.ops.flydsl.kernels.minimax_m3_index_score import alloc_score
 
     if out is None:
-        out = alloc_score(batch, S, H, max_block, device)
+        out = alloc_score(batch, S, H, max_block, idx_q.device)
     rows = batch * S
     iq = (
         idx_q.view(rows, K.D)
@@ -520,7 +571,7 @@ def _launch(buf, iq, pages, page_stride, block_table, seq_lens, sm_scale, dst):
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
     device = buf.device
-    with torch.cuda.device(device):
+    with buf.lock, torch.cuda.device(device):
         _order_after_last(buf, device)
         exe, args = _push_args(buf, iq, pages, page_stride, block_table, seq_lens)
         _run_compiled(exe, *args)

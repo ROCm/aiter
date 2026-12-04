@@ -262,6 +262,38 @@ def rank_main(rank, init_method, cases, perf):
         wrap_bad += _mismatch(refs[0], o, _live(s_, 8, n_))
     extra["wrap_mismatch"] = wrap_bad
     extra["wrap_route_bad"] = int(buf.calls() != -(2**31) + 2)
+    # two host threads (as TBO / DBO micro-batches), each on its own stream, making
+    # the same calls concurrently: identical inputs, so how the ranks pair the two
+    # threads' calls cannot change a result; checks the host lock (no interleaving
+    # on the counter, flags, index-q mailbox or score buffer)
+    import threading
+
+    nper = 4
+    touts = [
+        [torch.full_like(refs[0], float("nan")) for _ in range(nper)] for _ in range(2)
+    ]
+    torch.cuda.synchronize()
+    dist.barrier(group=tp.cpu_group)
+    c0 = buf.calls()
+
+    def caller(k):
+        torch.cuda.set_device(device)
+        st = torch.cuda.Stream(device)
+        with torch.cuda.stream(st):
+            for o in touts[k]:
+                _score(p_, t_, s_, q_, 8, n_, o)
+        st.synchronize()
+
+    threads = [threading.Thread(target=caller, args=(k,)) for k in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    torch.cuda.synchronize()
+    extra["threads_mismatch"] = sum(
+        _mismatch(refs[0], o, _live(s_, 8, n_)) for ts in touts for o in ts
+    )
+    extra["threads_route_bad"] = int(buf.calls() != c0 + 2 * nper)
     # a capture with no buffers for its shape class keeps the one-GPU scorer
     pages, table, seq, iq, nb = _case(32, 8, 3000, 7, device)
     iq_head = iq[:, rank : rank + 1].contiguous()
