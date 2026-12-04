@@ -12,8 +12,7 @@ preshuffled into MFMA fragments; activation rows in MFMA K order; scales packed 
 K-steps per dword) and by the row quantizer of mxfp6_moe_aux. The op runs two of these
 GEMMs: stage 1, epilogue "swiglu_q" (gathered x rows @ W1^T, SwiGLU, h MX-quantized
 into stage 2's A layout; B N-fragments gate/up interleaved), and stage 2, epilogue
-"store" (h @ W2^T to bf16 rows). Epilogue "swiglu" stores the bf16 SwiGLU result
-unquantized.
+"store" (h @ W2^T to bf16 rows).
 
 One block of compile_mxfp6_moe_gemm's kernel computes one BM x BN tile on 4 waves
 (2 x 2; wave tile 128x128 / 128x64 / 64x128 / 64x64, FM x FN 16x16 fragments), by these
@@ -429,12 +428,12 @@ def compile_mxfp6_moe_gemm(
     # contiguous run of SLB bytes per K step
     BN_SLAB = BN_SLAB or BN_
     abits = BITS[a_fmt]
-    # SwiGLU epilogues: N/2 output columns (B N-fragments gate / up interleaved)
-    SWI = epi in ("swiglu", "swiglu_q")
+    # the SwiGLU epilogue: N/2 output columns (B N-fragments gate / up interleaved)
+    SWI = epi == "swiglu_q"
     # this kernel reads its A tile-step-major
     A_TILE_STEP = bool(H_TILE_STEP) and epi == "store"
     if (
-        epi not in ("store", "swiglu", "swiglu_q")
+        epi not in ("store", "swiglu_q")
         or GM < 1
         or NSTAGE not in (2, 3)
         or N % BN_
@@ -443,13 +442,13 @@ def compile_mxfp6_moe_gemm(
         or (SWI and FN % 2)
     ):
         raise ValueError(
-            f"mxfp6_moe_gemm: epi {epi!r} must be 'store', 'swiglu' or 'swiglu_q', "
+            f"mxfp6_moe_gemm: epi {epi!r} must be 'store' or 'swiglu_q', "
             f"GM {GM} >= 1, NSTAGE {NSTAGE} 2 or 3, N {N} a multiple of the "
             f"{BN_}-column tile, K {K} of 128, the tile of the {BN_SLAB}-column weight "
             "slabs"
         )
     if (
-        (H_TILE_STEP and (abits != 6 or epi == "swiglu" or (epi == "store" and gather)))
+        (H_TILE_STEP and (abits != 6 or (epi == "store" and gather)))
         or (H_TILE_STEP and HALF_TILES)
         or (PAD_A and (abits != 6 or not gather))
         or (WARM and not A_TILE_STEP)
@@ -1306,19 +1305,15 @@ def compile_mxfp6_moe_gemm(
                     for i in range_constexpr(4):
                         gs.append(fx.Vector(accs[mi * FN + 2 * p])[i])
                         us.append(fx.Vector(accs[mi * FN + 2 * p + 1])[i])
-                # h = silu(g) * u (act.silu_mul_batch). For the quantized h the last
-                # product is an fma with +0.0: the same bits, except that an exactly
+                # h = silu(g) * u (act.silu_mul_batch). The last product is an fma
+                # with +0.0: the same bits, except that an exactly
                 # -0.0 product becomes +0.0. mx_quant_store gives -0.0 the +0 code (its
                 # sign is v < 0), the hardware convert keeps the sign bit. Not covered:
                 # a negative product that underflows to -0.0 in bf16 (|h| < 2^-134)
                 # keeps the -0 code; the same value, the same final output bits
                 sig = sigmoid_batch(gs)
                 hs = [
-                    (
-                        fx.fma(gs[i] * sig[i], us[i], fx.Float32(0.0))
-                        if epi == "swiglu_q"
-                        else gs[i] * sig[i] * us[i]
-                    )
+                    fx.fma(gs[i] * sig[i], us[i], fx.Float32(0.0))
                     for i in range(len(gs))
                 ]
                 rl = _at(TILE_ROWS, wm, mi, r)

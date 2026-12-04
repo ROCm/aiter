@@ -175,6 +175,59 @@ def _qd(x, fmt):
     return ref_quant_dequant(x, fmt)
 
 
+def _dequant_mx(codes, sexp, fmt):
+    """Inverse of mxfp6_moe_quant.quant_mx: codes [..., K] and E8M0 scale exponents
+    [..., K/32] -> fp32."""
+    _, mbits, bias, nbits = q.FORMATS[fmt]
+    c = codes.to(torch.int32)
+    s = (c >> (nbits - 1)) & 1
+    ef = (c >> mbits) & ((1 << (nbits - 1 - mbits)) - 1)
+    mf = c & ((1 << mbits) - 1)
+    v = torch.where(
+        ef == 0,
+        mf.float() * 2.0 ** (1 - bias - mbits),
+        (1.0 + mf.float() / 2**mbits) * torch.exp2(ef.float() - bias),
+    )
+    v = torch.where(s == 1, -v, v)
+    sc = torch.exp2(sexp.float() - 127.0).repeat_interleave(q.BLOCK, -1)
+    return v * sc.reshape(codes.shape)
+
+
+def _pack_rows(codes, fmt):
+    """codes [R, K] -> the row quantizer's "A" rows [R, K*bits/8] uint8 in MFMA K
+    order: FP6 packed, FP8 with each 128-block in split-half lane order."""
+    if q.FORMATS[fmt][3] == 6:
+        return q.pack6(codes)
+    R, K = codes.shape
+    perm = [
+        i
+        for g in range(4)
+        for i in (*range(16 * g, 16 * g + 16), *range(64 + 16 * g, 64 + 16 * g + 16))
+    ]
+    return codes.reshape(R, K // 128, 128)[:, :, perm].reshape(R, K).contiguous()
+
+
+def _pack_a_scales(sexp):
+    """sexp [R, K/32] uint8 -> the row quantizer's [R, KQ, 4] int32: dword (q, b) byte
+    j = E8M0 of block 4*(4q+j)+b."""
+    R, nb = sexp.shape
+    KS = nb // 4
+    KQ = (KS + 3) // 4
+    s = torch.full((R, KQ * 4, 4), 127, dtype=torch.uint8, device=sexp.device)
+    s[:, :KS, :] = sexp.reshape(R, KS, 4)  # [R, step, b]
+    s = s.reshape(R, KQ, 4, 4).permute(0, 1, 3, 2).contiguous()  # [R, q, b, j]
+    return s.view(torch.int32).reshape(R, KQ, 4)
+
+
+def _unpack_a_scales(packed, KS):
+    """Inverse of _pack_a_scales for the KS valid steps: [R, KQ, 4] int32 ->
+    [R, KS, 4 b] uint8."""
+    R, KQ = packed.shape[0], packed.shape[1]
+    s = packed.contiguous().view(torch.uint8).reshape(R, KQ, 4, 4)
+    s = s.permute(0, 1, 3, 2)  # [R, q, j, b]
+    return s.reshape(R, KQ * 4, 4)[:, :KS, :]
+
+
 def run_torch_mx(x, ids, w, w1, w2, wfmt, afmt):
     """MoE with the op's numerics: weights in wfmt, x and the SwiGLU output in afmt
     (dequantized per expert)."""
@@ -379,14 +432,14 @@ def test_quant_rows(rows, k, fmt):
     c, s = q.quant_mx(x, fmt)
     err0 = checkAllclose(
         ref_quant_dequant(x, fmt),
-        q.dequant_mx(c, s, fmt),
+        _dequant_mx(c, s, fmt),
         rtol=0,
         atol=0,
         tol_err_ratio=0.0,
         msg=f"quant_mx {fmt} vs recipe: ",
     )
     assert err0 == 0, f"the host quantizer differs from the {fmt} recipe"
-    ref_codes, ref_scales = q.pack_rows(c, fmt), q.pack_a_scales(s)
+    ref_codes, ref_scales = _pack_rows(c, fmt), _pack_a_scales(s)
     (codes, scales), us = run_perftest(mk.flydsl_mxfp6_moe_quant_rows, x, fmt, **TIMING)
     ks = k // 128
     err = checkAllclose(
@@ -399,8 +452,8 @@ def test_quant_rows(rows, k, fmt):
     )
     # only the scale bytes of the row's K steps are written
     err_s = checkAllclose(
-        q.unpack_a_scales(ref_scales, ks).int(),
-        q.unpack_a_scales(scales, ks).int(),
+        _unpack_a_scales(ref_scales, ks).int(),
+        _unpack_a_scales(scales, ks).int(),
         rtol=0,
         atol=0,
         tol_err_ratio=0.0,
