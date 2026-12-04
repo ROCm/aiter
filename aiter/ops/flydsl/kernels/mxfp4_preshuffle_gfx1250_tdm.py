@@ -248,6 +248,8 @@ def build_gemm_a8w4_tdm_task(
     tdm_native_coordinates=0,
     tdm_native_scale_output_pack=0,
     native_live_m_half=0,
+    native_bulk_deep_pipeline=0,
+    native_bulk_split_output=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -337,13 +339,31 @@ def build_gemm_a8w4_tdm_task(
       mode 2 stages four e8m0 bytes per row in LDS and drains contiguous
       dwords with TDM. It shares the quant payload's retirement wait.
     """
+    assert native_bulk_split_output in (0, 1)
+    if native_bulk_split_output:
+        assert native_bulk_deep_pipeline and native_live_m_half
+        assert ep_scatter_sdma_bulk is not None and enable_ep_scatter
+        assert not stage1_act and not stage1_quant_out and not ep_quant_bits
+        assert (K, n_experts, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) == (2048, 65, 128, 256, 256, 1, 4, 3)
+        assert not defer_ep_wait and not defer_c_wait and raw_drain
+    assert native_bulk_deep_pipeline in (0, 1)
+    if native_bulk_deep_pipeline:
+        assert native_live_m_half and ep_scatter_sdma_bulk is not None
+        assert enable_ep_scatter and not stage1_act and not stage1_quant_out
+        assert a_is_fp4 and a_preshuffled and explicit_tile and raw_drain
+        assert tile_meta is not None and persistent_workers == 512
+        assert not defer_ep_wait and not defer_c_wait and not ep_quant_bits
+        assert not ep_scatter_async and ep_scatter_sdma is None
+        assert (K, n_experts, tile_m, tile_n, m_warp, n_warp) == (2048, 65, 128, 256, 1, 4)
+        assert (tile_k, num_buffers) == (256, 3)
     if native_live_m_half not in (0, 1):
         raise ValueError("native live-M half selection must be 0 or 1")
     if native_live_m_half and not (
         a_is_fp4 and explicit_tile and tile_meta is not None and raw_drain
         and persistent_workers == 512 and cluster_m == cluster_n == k_waves == 1
         and next_stage_prefetch == 0 and not lds_soa_load_interleave
-        and (tile_m, tile_n, m_warp, n_warp, num_buffers) == (128, 256, 1, 4, 3)
+        and (tile_m, tile_n, m_warp, n_warp) == (128, 256, 1, 4)
+        and num_buffers == 3
         and tile_k in (128, 256) and K in (7168, 2048)
     ):
         raise ValueError("live-M half selection requires live M128 native metadata")
@@ -759,6 +779,7 @@ def build_gemm_a8w4_tdm_task(
     _drain = "_rolleddrain" if rolled_drain else ""
     _wmma_2x4 = "_wmma2x4_order" if wmma_2x4 else ""
     _wmma_2x4 += "_live_m_half" if native_live_m_half else ""
+    _wmma_2x4 += "_bulk_split64" if native_bulk_split_output else ""
     _prefence = f"_prebarrier{ksl1_prefence_mma}_barrier{wmma_in_barrier}"
     _prefence += f"_ksl0tail_{ksl0_fence_mma}"
     if a_is_fp4 and KWS > 1 and ksl0_prefix_mma:
@@ -2776,6 +2797,41 @@ def build_gemm_a8w4_tdm_task(
                 if const_expr(enable_ep_scatter):
                     _wf_rows = _rm_weight_rows
 
+                if const_expr(native_bulk_split_output):
+                    _bulk_state = ep_scatter_sdma_bulk[0]
+                    _bulk_ptr = fx.inttoptr(
+                        fx.PointerType.get(oc.ir_type, fx.AddressSpace.Global, 16),
+                        _bulk_state["send"],
+                    )
+                    _bulk_view = tensor_view(_bulk_ptr,
+                        (_bulk_state["send_rows"], STORE_N), (_bulk_state["row_elems"], 1))
+                    _bulk_lds = tensor_view(fx.recast_iter(oc, c_ep_base_ptr),
+                        (tile_m, STORE_PITCH), (STORE_PITCH, 1))
+                    def store_bulk_range(first, stop):
+                        for scatter_pass in range_constexpr(first, stop):
+                            group = wave + fx.Int32(scatter_pass * num_waves)
+                            vector_no = scatter_pass // SCATTER_PASSES_PER_VECTOR
+                            vector_pass = scatter_pass % SCATTER_PASSES_PER_VECTOR
+                            row_indices = []
+                            for ri in range_constexpr(SCATTER_GROUP_ROWS):
+                                row_indices.append(fx.Int32(rocdl.readlane(
+                                    T.i32, _raw(_bulk_idx_lanes[vector_no]),
+                                    _raw(fx.Int32(vector_pass * SCATTER_GROUP_ROWS + ri)),
+                                )))
+                            desc = make_tensor_gather_descriptor(
+                                _bulk_view, _bulk_lds, row_indices,
+                                row_width=STORE_PITCH, tensor_dim0=STORE_N,
+                                tensor_dim1=_bulk_state["send_rows"],
+                                stride=_bulk_state["row_elems"], elem_bytes=2,
+                                index_size=32,
+                                lds_byte_offset=fx.index_cast(T.index,
+                                    group * fx.Int32(SCATTER_GROUP_ROWS * STORE_PITCH * 2)),
+                                global_byte_offset=blk_n * 2,
+                            )
+                            tensor_store_gather(desc, cache_policy=scatter_cache_policy)
+                            if const_expr(tdm_snop):
+                                rocdl.s_nop(0)
+
                 if const_expr(ep_quant_bits):
                     # MX staging. The per-32 block amax is reduced across the kgrp
                     # lane pair by the shuffle_xor(16) inside
@@ -2895,6 +2951,17 @@ def build_gemm_a8w4_tdm_task(
                                     )
                 else:
                     for wm in range_constexpr(wmma_m_rep):
+                        if const_expr(native_bulk_split_output and wm == 4):
+                            # The front 64 rows are complete in every wave.
+                            # Back-half C writes use disjoint LDS addresses;
+                            # CDNA5 ISA 10.11 permits Tensor movement alongside
+                            # shader conversion. Keep the final Tensor/WG join.
+                            rocdl.s_wait_dscnt(0)
+                            rocdl.s_barrier_signal(-1)
+                            rocdl.s_barrier_wait(-1)
+                            rocdl.sched_barrier(0)
+                            store_bulk_range(0, 2)
+                            rocdl.sched_barrier(0)
                         row_rel = wmb + wm * 16 + lane16
                         for wn in range_constexpr(output_n_rep):
                             col_rel = wnb + wn * 16 + kgrp * 8
@@ -2975,36 +3042,39 @@ def build_gemm_a8w4_tdm_task(
                 # Keep the row-weighted BF16 arithmetic above unchanged. The
                 # gather writes N slices into exact peer-major S rows locally;
                 # a chunk is publishable only once every N slice has retired.
-                _bulk_state = ep_scatter_sdma_bulk[0]
-                _bulk_ptr = fx.inttoptr(
-                    fx.PointerType.get(oc.ir_type, fx.AddressSpace.Global, 16),
-                    _bulk_state["send"],
-                )
-                _bulk_view = tensor_view(_bulk_ptr,
-                    (_bulk_state["send_rows"], STORE_N), (_bulk_state["row_elems"], 1))
-                _bulk_lds = tensor_view(fx.recast_iter(oc, c_ep_base_ptr),
-                    (tile_m, STORE_PITCH), (STORE_PITCH, 1))
-                for scatter_pass in range_constexpr(scatter_passes):
-                    group = wave + fx.Int32(scatter_pass * num_waves)
-                    vector_no = scatter_pass // SCATTER_PASSES_PER_VECTOR
-                    vector_pass = scatter_pass % SCATTER_PASSES_PER_VECTOR
-                    row_indices = []
-                    for ri in range_constexpr(SCATTER_GROUP_ROWS):
-                        row_indices.append(fx.Int32(rocdl.readlane(
-                            T.i32, _raw(_bulk_idx_lanes[vector_no]),
-                            _raw(fx.Int32(vector_pass * SCATTER_GROUP_ROWS + ri)),
-                        )))
-                    desc = make_tensor_gather_descriptor(
-                        _bulk_view, _bulk_lds, row_indices,
-                        row_width=STORE_PITCH, tensor_dim0=STORE_N,
-                        tensor_dim1=_bulk_state["send_rows"],
-                        stride=_bulk_state["row_elems"], elem_bytes=2,
-                        index_size=32,
-                        lds_byte_offset=fx.index_cast(T.index,
-                            group * fx.Int32(SCATTER_GROUP_ROWS * STORE_PITCH * 2)),
-                        global_byte_offset=blk_n * 2,
+                if const_expr(native_bulk_split_output):
+                    store_bulk_range(2, 4)
+                else:
+                    _bulk_state = ep_scatter_sdma_bulk[0]
+                    _bulk_ptr = fx.inttoptr(
+                        fx.PointerType.get(oc.ir_type, fx.AddressSpace.Global, 16),
+                        _bulk_state["send"],
                     )
-                    tensor_store_gather(desc, cache_policy=scatter_cache_policy)
+                    _bulk_view = tensor_view(_bulk_ptr,
+                        (_bulk_state["send_rows"], STORE_N), (_bulk_state["row_elems"], 1))
+                    _bulk_lds = tensor_view(fx.recast_iter(oc, c_ep_base_ptr),
+                        (tile_m, STORE_PITCH), (STORE_PITCH, 1))
+                    for scatter_pass in range_constexpr(scatter_passes):
+                        group = wave + fx.Int32(scatter_pass * num_waves)
+                        vector_no = scatter_pass // SCATTER_PASSES_PER_VECTOR
+                        vector_pass = scatter_pass % SCATTER_PASSES_PER_VECTOR
+                        row_indices = []
+                        for ri in range_constexpr(SCATTER_GROUP_ROWS):
+                            row_indices.append(fx.Int32(rocdl.readlane(
+                                T.i32, _raw(_bulk_idx_lanes[vector_no]),
+                                _raw(fx.Int32(vector_pass * SCATTER_GROUP_ROWS + ri)),
+                            )))
+                        desc = make_tensor_gather_descriptor(
+                            _bulk_view, _bulk_lds, row_indices,
+                            row_width=STORE_PITCH, tensor_dim0=STORE_N,
+                            tensor_dim1=_bulk_state["send_rows"],
+                            stride=_bulk_state["row_elems"], elem_bytes=2,
+                            index_size=32,
+                            lds_byte_offset=fx.index_cast(T.index,
+                                group * fx.Int32(SCATTER_GROUP_ROWS * STORE_PITCH * 2)),
+                            global_byte_offset=blk_n * 2,
+                        )
+                        tensor_store_gather(desc, cache_policy=scatter_cache_policy)
                 # CDNA5 ISA 10.11.1: TENSORcnt is wave-local. Retire every
                 # wave's store, including idx's ordinary VMEM stores, before
                 # the task's final WG barrier and the caller's ready atomic.

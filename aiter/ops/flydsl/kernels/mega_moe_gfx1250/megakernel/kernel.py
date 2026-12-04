@@ -471,6 +471,25 @@ def make_megakernel(
         assert H == 7168 and I == 2048 and EPR == 65 and npes == 4
         assert int(max_tok_per_rank) == 8192 and st_kw.get("QB2", 0)
         knob_sfx += "_g2fr1"
+    # Formally retained for this exact native STREAM SDMA profile.
+    # Resolve the default here; do not require an experimental env override.
+    G2_DEEP = int(
+        native_sdma_defaults and LIVE_M_HALF and G2_FRONT_READY
+        and bulk_lay.addrprep and bulk_lay.inv_g2 and not bulk_lay.dispatch
+        and st_kw.get("QB2", 0) and scale_pack == 2
+    )
+    assert G2_DEEP in (0, 1)
+    if G2_DEEP:
+        assert native_sdma_defaults and LIVE_M_HALF
+        assert bulk_lay.addrprep and bulk_lay.inv_g2 and not bulk_lay.dispatch
+        assert G2_FRONT_READY and st_kw.get("QB2", 0) and scale_pack == 2
+        # The bulk body retires all local S Tensor/VMEM stores and joins the
+        # WG before returning. Its following task has no live C LDS reader.
+        # Keep RED_ROW2/default selectors resolved above, then alias G2 C
+        # with its completely drained input arena. G1 keeps its own b3 body.
+        DEFER_SC = 0
+        knob_sfx += f"_g2deep{G2_DEEP}"
+    G2_TK = 256 if G2_DEEP else tile_k2
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
         CAP=CAP,
@@ -629,12 +648,14 @@ def make_megakernel(
             **common,
         )
         g2_task, block2, g2_name, _, lay2 = build_gemm_a8w4_tdm_task(
+            native_bulk_split_output=int(native_sdma_defaults and LIVE_M_HALF),
+            native_bulk_deep_pipeline=G2_DEEP,
             K=I,
             native_live_m_half=LIVE_M_HALF,
             tile_m=TM,
             tile_n=tile_n2,
-            tile_k=tile_k2,
-            num_buffers=min(num_buffers2, max(1, I // tile_k2)),
+            tile_k=G2_TK,
+            num_buffers=min(num_buffers2, max(1, I // G2_TK)),
             stage1_act=0,
             stage1_quant_out=0,
             quant_wmma_rep=1,
