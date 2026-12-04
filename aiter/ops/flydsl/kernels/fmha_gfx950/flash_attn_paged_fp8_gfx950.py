@@ -73,18 +73,15 @@ def build_flash_attn_paged_fp8_module(
 
     if not gpu_arch.startswith("gfx950"):
         raise RuntimeError(f"paged FP8 flash attention requires gfx950, got {gpu_arch}")
-    if kv_cache_layout == "linear" and page_size == 64:
-        # The page-64 K/V loads (paged_op_lds.py) only address the vectorized
-        # 5D layout; NHD needs its own K address and V transpose first.
-        raise NotImplementedError(
-            "paged FP8 NHD (linear) caches with page size 64 are not implemented yet"
-        )
     native_cache_layout = (
-        page_size == 1 and kv_cache_layout in ("linear", "linear3d")
-    ) or (page_size in (16, 64, 1024) and kv_cache_layout == "vectorized")
+        (page_size == 1 and kv_cache_layout in ("linear", "linear3d"))
+        or (page_size == 64 and kv_cache_layout == "linear")
+        or (page_size in (16, 64, 1024) and kv_cache_layout == "vectorized")
+    )
     if (head_dim, value_head_dim) not in PAGED_FP8_HEAD_DIMS or not native_cache_layout:
         raise ValueError(
-            "paged FP8 requires page-1 linear/linear3d or page-16/64/1024 vectorized KV "
+            "paged FP8 requires page-1 linear/linear3d, page-64 linear (NHD) or "
+            "page-16/64/1024 vectorized KV "
             "and (head_dim, value_head_dim) in {(128,128),(192,128),(192,192)}"
         )
 
@@ -410,7 +407,7 @@ def build_flash_attn_paged_fp8_module(
 
         # V128 stores packets j+2/j+3; segmented V stores j+4/j+5. Keep
         # byte masking out of iterations whose furthest packet is fully valid.
-        if const_expr(traits.PAGE_SIZE == 1):
+        if const_expr(traits.ROW_MAJOR_KV):
             v_prefix_end = fx.Int64(t_end)
         else:
             v_ahead = 4 if traits.FP8_PV_SEGMENTED else 2

@@ -277,6 +277,38 @@ def check_lse(actual, expected):
         assert err == 0
 
 
+# NHD (rank-4 linear) caches at page 64, each width with both metadata forms.
+NHD_PAGE64_CASES = [(d, dv, csr) for d, dv in DIMS for csr in (False, True)]
+
+
+def _poison_last_page_tails(case):
+    """Fill the unwritten slots of each request's last page with FP8 NaN (NHD only)."""
+    assert case.layout == "linear"
+    k_bytes, v_bytes = case.k.view(torch.uint8), case.v.view(torch.uint8)
+    for b, klen in enumerate(case.klens):
+        used = klen % case.page
+        if used == 0:
+            continue
+        last = int(case.table[b, (klen - 1) // case.page])
+        k_bytes[last, used:] = 0x7F  # e4m3fn NaN
+        v_bytes[last, used:] = 0x7F
+
+
+@gfx950
+@pytest.mark.parametrize("d,dv,csr", NHD_PAGE64_CASES)
+def test_nhd_page64_matches_vectorized(d, dv, csr):
+    # Same seed and shapes give the same logical K/V, page table and queries in
+    # both layouts. Partial last pages (129, 65, 200 tokens), two KV heads and a
+    # shuffled page table; the NHD tails are NaN-poisoned, the 5D ones are not.
+    shape = {"qlens": (33, 17, 1), "klens": (129, 65, 200), "heads": (6, 2)}
+    vectorized = make_case(64, "vectorized", d, dv, **shape)
+    nhd = make_case(64, "linear", d, dv, **shape)
+    _poison_last_page_tails(nhd)
+    expected = check_case(vectorized, **(csr_metadata(vectorized) if csr else {}))
+    actual = check_case(nhd, **(csr_metadata(nhd) if csr else {}))
+    assert torch.equal(actual, expected), "NHD output must match 5D bit for bit"
+
+
 @gfx950
 @pytest.mark.parametrize("page,layout,d,dv,csr", LAYOUT_CASES)
 def test_lse_ragged_and_output_buffers(page, layout, d, dv, csr):

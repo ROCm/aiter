@@ -219,9 +219,14 @@ class PagedDualwaveSwpFp8Traits:
         return self.PAGE_SIZE == 16 and self.HEAD_DIM_V == 192
 
     @property
+    def ROW_MAJOR_KV(self):
+        """K/V rows are whole tokens: page-1 linear/linear3d and NHD pages."""
+        return self.KV_CACHE_LAYOUT in ("linear", "linear3d")
+
+    @property
     def V_LOAD_LAYOUT(self):
         """Producer word order; the matching store and byte mask must agree."""
-        if self.PAGE_SIZE == 1:
+        if self.ROW_MAJOR_KV:
             return (
                 "token_transpose"
                 if (self.HEAD_DIM, self.HEAD_DIM_V) == (192, 128)

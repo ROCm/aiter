@@ -38,8 +38,8 @@ def _cache_geometry(q, k, v):
         value_dim = v.shape[3]
         if v.shape[:3] != (pages, page_size, heads):
             raise ValueError("paged FP8 linear K/V page and head counts must match")
-        # Rank-4 linear is the NHD layout [pages, page, H, D]. Page 64 is
-        # validated here and gated in the kernel builder until its load paths exist.
+        # Rank-4 linear is the NHD layout [pages, page, H, D]: page 1, or page 64
+        # read through the row-major K/V paths.
         if page_size not in (1, 64):
             raise NotImplementedError(
                 "paged FP8 linear (NHD) caches require page size 1 or 64"

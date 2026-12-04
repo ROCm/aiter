@@ -138,10 +138,19 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
                     if const_expr(traits.PAGE_SIZE != traits.BLOCK_N):
                         token = fx.Int64(tile_start) % traits.PAGE_SIZE + token
                     dim_group = oct_idx // traits.BLOCK_N
-                    src_elem = (
-                        self.kv_head_idx * traits.HEAD_DIM * traits.PAGE_SIZE
-                        + (dim_group * traits.PAGE_SIZE + token) * traits.KV_VEC_SIZE
-                    )
+                    if const_expr(traits.ROW_MAJOR_KV):
+                        # NHD [page, H, D]: one token's heads form a contiguous row.
+                        src_elem = (
+                            token * traits.NUM_HEADS_KV * traits.HEAD_DIM
+                            + self.kv_head_idx * traits.HEAD_DIM
+                            + dim_group * traits.KV_VEC_SIZE
+                        )
+                    else:
+                        src_elem = (
+                            self.kv_head_idx * traits.HEAD_DIM * traits.PAGE_SIZE
+                            + (dim_group * traits.PAGE_SIZE + token)
+                            * traits.KV_VEC_SIZE
+                        )
                 if const_expr(traits.PAGE_SIZE >= traits.BLOCK_N):
                     lds_addr = (
                         k_lds_byte_base
@@ -320,6 +329,9 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
         traits = self.traits
         if const_expr(traits.PAGE_SIZE < traits.BLOCK_N):
             return self._load_v_fp8_small_pages_source(tile_start, page_id=page_id)
+        if const_expr(traits.ROW_MAJOR_KV):
+            # NHD pages store token rows like page 1, so reuse its register transpose.
+            return self._load_v_fp8_page1_source(tile_start, page_id=page_id)
         if page_id is None:
             page_id = self.load_page_id(tile_start)
         src_div = self.make_page_view(self.v_base_iter, page_id, is_value=True)
@@ -388,6 +400,11 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
         byte_offset = (
             page_id * self.v_page_bytes + self.kv_head_idx * traits.HEAD_DIM_V + d_base
         )
+        if const_expr(traits.PAGE_SIZE > 1):
+            # NHD pages hold PAGE_SIZE token rows of NUM_HEADS_KV * HEAD_DIM_V bytes.
+            byte_offset += (
+                (token % traits.PAGE_SIZE) * traits.NUM_HEADS_KV * traits.HEAD_DIM_V
+            )
         valid = token < self.seqlen_kv_v
         prefix = self.global_load_fp8x16(
             self.v_base_iter, byte_offset, valid, is_value=True
@@ -412,7 +429,8 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
             return
         page16_scatter = self.traits.V_LOAD_LAYOUT == "page_waves"
 
-        if const_expr(mask_padding and self.traits.PAGE_SIZE != 1):
+        # Row-major loads already zero invalid tokens; only 5D packets need masking.
+        if const_expr(mask_padding and not self.traits.ROW_MAJOR_KV):
             group = self.wave_id_uni % 4 if page16_scatter else self.lane_in_warp // 16
             token = fx.Int64(tile_start) + fx.Int64(group) * 16
             src_i32x4 = self._mask_v_fp8_group(src_i32x4, token)
