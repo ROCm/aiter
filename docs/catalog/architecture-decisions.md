@@ -288,6 +288,15 @@ depth for other directories, and run both through pytest.
   where results would live relative to the existing tuned configuration
   files; and how dispatch would consume them without the catalog becoming a
   dispatcher (decision 1).
+- **Tuned rows feeding dispatch through the catalog** is out of scope for the
+  initial catalog. It would make the public operations route through catalog
+  lookups, which changes behaviour their consumers depend on; so far the
+  catalog only registers existing functions and kernels without touching them.
+  Instance names (decision 3) give a later change a stored form to read, and
+  the fallback when no tuned row exists belongs with that change. Until then,
+  tuning can enumerate or search instances, launch them through the catalog
+  and check them against the reference, while dispatch keeps reading the tuned
+  files through its existing lookups.
 - **An optional instance, and which instances tests cover.** A kernel's `run`
   could accept `instance=None`, meaning the kernel's own default (its tuned
   lookup or heuristic, as when dispatch calls it). Tests could then cover, per
