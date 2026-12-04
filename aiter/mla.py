@@ -1384,13 +1384,15 @@ def mla_decode_fwd(
             and get_gfx() == "gfx950"
         ):
             mgc = 32
-        # gfx950 bf16 gqa128 kernel (a16w16_qh128_qseqlen4, non-persistent) does
-        # the same with SUB_KV=32 tiles. The subQ128 kernel it replaced used 16.
+        # gfx950 bf16 gqa128 kernels (a16w16_qh128_qseqlen4 and its msk0 build) do
+        # the same with SUB_KV=32 tiles. Causal qlen > 1 runs the masked subQ128
+        # prefill build instead, which uses 16-token tiles like gfx942.
         # Stage 1 picks the kernel from the live device, so match it here.
         if (
             nhead == 128
             and q.dtype == dtypes.bf16
             and kv_buffer.dtype == dtypes.bf16
+            and not (causal and max_seqlen_q > 1)
             and get_gfx_runtime() == "gfx950"
         ):
             mgc = 32
