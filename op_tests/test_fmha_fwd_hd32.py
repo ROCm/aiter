@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.mha_hd32 import fmha_hd32_num_splits
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -338,8 +338,8 @@ def main():
     perf_shapes = _PERF_SHAPES
     if args.shapes:
         perf_shapes = [(*map(int, t.split(",")), 8) for t in args.shapes.split(";")]
-    if get_gfx() not in SUPPORTED_GFX:
-        print(f"skip: fmha_fwd_hd32 needs {SUPPORTED_GFX}, got {get_gfx()}")
+    if get_gfx_runtime() not in SUPPORTED_GFX:
+        print(f"skip: fmha_fwd_hd32 needs {SUPPORTED_GFX}, got {get_gfx_runtime()}")
         return 0
     fails = 0 if args.no_correctness else check_correctness()
     if not args.no_perf:

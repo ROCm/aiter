@@ -15,7 +15,7 @@
 //    that every LDS fragment is one contiguous 32 B read per lane. V is stored transposed in LDS.
 //  * Online softmax in the log2 domain; the O rescale is skipped when no row maximum changed; P is
 //  converted to bf16 by
-//    truncation (v_perm only; set AITER_FMHA_HD32_ROUND_P=1 for round-to-nearest).
+//    truncation (v_perm only).
 //  * Split-KV: blockIdx.z selects a contiguous range of kv tiles; partial (O, lse) go to fp32
 //  scratch and a small merge
 //    kernel combines them. The caller picks the split count (aiter/ops/mha_hd32.py).
@@ -25,14 +25,11 @@
 #include "aiter_stream.h"
 #include "fmha_fwd_hd32.h"
 #include <cmath>
-#include <cstdlib>
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
-// P is converted to bf16 by truncation (v_perm only) by default. Round-to-nearest (RNE-like,
-// +0x8000 before truncation) is selected at run time with the environment variable
-// AITER_FMHA_HD32_ROUND_P=1; both variants are always compiled.
+// P is converted to bf16 by truncation (a single v_perm per pair), not by rounding to nearest.
 
 namespace {
 
@@ -54,12 +51,10 @@ constexpr int BM       = BM_WAVES * 32; // queries per block
 constexpr int KSTR     = 40; // bf16 elements per K row in LDS (padding against bank conflicts)
 constexpr int VSTR     = 80; // bf16 elements per V^T row in LDS
 
-template <bool ROUND_P>
 __device__ __forceinline__ uint32_t pack_bf16(float a, float b)
 {
-    constexpr uint32_t rnd = ROUND_P ? 0x8000u : 0u;
-    const uint32_t ua = __float_as_uint(a) + rnd, ub = __float_as_uint(b) + rnd;
-    return __builtin_amdgcn_perm(ub, ua, 0x07060302u); // high halves of (a, b)
+    return __builtin_amdgcn_perm(
+        __float_as_uint(b), __float_as_uint(a), 0x07060302u); // high halves of (a, b)
 }
 
 __device__ __forceinline__ uint32_t rot_pair(uint32_t w, float c, float s)
@@ -94,12 +89,9 @@ struct Params
     const float* kmax; // [B*H, kmax_n] per-block partial max_k |k|_2 (fp32) for the static softmax
                        // reference, or nullptr (online max)
     int kmax_n;
-    int xcd_remap; // 1: remap workgroup ids so each of the 8 XCDs gets contiguous workgroups (same
-                   // head -> shared L2)
-    float c;       // softmax_scale * log2(e)
+    float c; // softmax_scale * log2(e)
 };
 
-template <bool ROUND_P>
 __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
 {
 #if FMHA_HD32_HAS_MFMA
@@ -107,7 +99,6 @@ __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
     __shared__ __align__(16) uint16_t Vt[2][D * VSTR];
     const int tid = threadIdx.x, w = tid >> 6, l = tid & 63, lq = l & 31, h = l >> 5;
     int bx = blockIdx.x, by = blockIdx.y, bz = blockIdx.z;
-    if(p.xcd_remap)
     {
         // Workgroups are dispatched round-robin to the 8 XCDs: give each XCD a contiguous range of
         // the linear id so that the q-blocks of one head (which stream the same K / V) run on the
@@ -309,8 +300,7 @@ __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
                 float2v e1 = {__builtin_amdgcn_exp2f(x1.x), __builtin_amdgcn_exp2f(x1.y)};
                 ps2 += e0;
                 ps2 += e1;
-                uint2 pp =
-                    make_uint2(pack_bf16<ROUND_P>(e0.x, e0.y), pack_bf16<ROUND_P>(e1.x, e1.y));
+                uint2 pp = make_uint2(pack_bf16(e0.x, e0.y), pack_bf16(e1.x, e1.y));
                 if(g & 1)
                     o1 = __builtin_amdgcn_mfma_f32_32x32x8bf16_1k(
                         va[g], *(short4_t*)&pp, o1, 0, 0, 0);
@@ -557,14 +547,8 @@ void fmha_fwd_hd32(aiter_tensor_t& q,
     p.NK   = (int)k.size(1);
     p.c    = 1.4426950408889634f * (float)softmax_scale;
 
-    p.kmax                     = nullptr;
-    p.kmax_n                   = 0;
-    static const int xcd_remap = [] {
-        const char* e = std::getenv(
-            "AITER_FMHA_HD32_XCD"); // on by default; AITER_FMHA_HD32_XCD=0 disables the remap
-        return (e != nullptr && e[0] == '0') ? 0 : 1;
-    }();
-    p.xcd_remap = xcd_remap;
+    p.kmax   = nullptr;
+    p.kmax_n = 0;
     if(kmax.numel() > 0)
     {
         const size_t bh_n = (size_t)(q.size(0) * q.size(2));
@@ -620,14 +604,7 @@ void fmha_fwd_hd32(aiter_tensor_t& q,
     }
     hipStream_t stream = aiter::getCurrentHIPStream();
     dim3 grid(qblocks, bhn, p.nsplit);
-    static const bool round_p = [] {
-        const char* e = std::getenv("AITER_FMHA_HD32_ROUND_P");
-        return e != nullptr && e[0] == '1';
-    }();
-    if(round_p)
-        hipLaunchKernelGGL((fmha_fwd_hd32_kernel<true>), grid, dim3(NT), 0, stream, p);
-    else
-        hipLaunchKernelGGL((fmha_fwd_hd32_kernel<false>), grid, dim3(NT), 0, stream, p);
+    hipLaunchKernelGGL(fmha_fwd_hd32_kernel, grid, dim3(NT), 0, stream, p);
     if(p.nsplit > 1)
         hipLaunchKernelGGL(
             fmha_fwd_hd32_merge_kernel, dim3((p.rows + 255) / 256), dim3(256), 0, stream, p);

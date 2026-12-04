@@ -10,9 +10,9 @@ Scope: bf16, head dim 32, non-causal, no mask / bias / dropout / sink, MHA (same
 Layout: q [B, Sq, H, 32], k / v [B, Sk, H, 32] with unit stride on the last dim (any other strides, k and v identical),
 16-byte aligned. Output [B, Sq, H, 32].
 
-Numerics: softmax in fp32 with exp2; P is converted to bf16 by truncation by default (AITER_FMHA_HD32_ROUND_P=1 selects
-round-to-nearest). With AITER_FMHA_HD32_STATIC_MAX (default on) the softmax reference is a per-row upper bound instead of the
-running maximum, with a per-wave fallback to the running maximum when that bound is too loose.
+Numerics: softmax in fp32 with exp2; P is converted to bf16 by truncation. With AITER_FMHA_HD32_STATIC_MAX (default on)
+the softmax reference is a per-row upper bound instead of the running maximum, with a per-wave fallback to the running
+maximum when that bound is too loose.
 
 Optional RoPE (adjacent-pair rotation in fp32, bf16 result, as ``apply_rotary_enc`` of SAM3): pass ``rope_freqs`` (complex
 [L, 16] or real [L, 16, 2] cos/sin). q token i uses row i and is rotated inside the kernel. K tokens < ``rope_k`` are rotated
@@ -125,9 +125,9 @@ def _unsupported_reason(q: Tensor, k: Tensor, v: Tensor) -> str | None:
 
 def can_use_fmha_hd32(q: Tensor, k: Tensor, v: Tensor) -> bool:
     """True when (q, k, v) satisfy the kernel's constraints and the device is gfx942."""
-    from ..jit.utils.chip_info import get_gfx
+    from ..jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx() == "gfx942" and _unsupported_reason(q, k, v) is None
+    return get_gfx_runtime() == "gfx942" and _unsupported_reason(q, k, v) is None
 
 
 def _rope_table(freqs: Tensor) -> Tensor:
@@ -172,11 +172,13 @@ def fmha_fwd_hd32_op(
 
 
 def _check_args(q, k, v, softmax_scale, rope_tab, rope_k) -> None:
-    from ..jit.utils.chip_info import get_gfx
+    from ..jit.utils.chip_info import get_gfx_runtime
 
     # the kernel body is compiled out on archs without MFMA: it would return uninitialized memory
-    if get_gfx() != "gfx942":
-        raise RuntimeError(f"fmha_fwd_hd32 supports gfx942 only, got {get_gfx()}")
+    if get_gfx_runtime() != "gfx942":
+        raise RuntimeError(
+            f"fmha_fwd_hd32 supports gfx942 only, got {get_gfx_runtime()}"
+        )
     reason = _unsupported_reason(q, k, v)
     if reason is not None:
         raise ValueError(f"fmha_fwd_hd32: {reason}")
