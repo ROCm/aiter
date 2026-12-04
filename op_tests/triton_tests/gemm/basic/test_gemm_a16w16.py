@@ -57,8 +57,24 @@ def generate_gemm_a16w16_inputs(M, N, K, dtype, layout="TN", output=True, bias=F
     return x, weight, bias_tensor, out_dtype, y
 
 
+# gfx1250 M buckets whose TN configs run a workgroup cluster with SLICED_K (DSv4 K=7168, and
+# 4096x4096 at small M), at the bucket's M and at a partial M tile.
+_SLICED_K_SHAPES = [
+    (64, 1024, 7168),
+    (257, 1024, 7168),
+    (512, 1024, 7168),
+    (128, 2048, 7168),
+    (257, 2048, 7168),
+    (512, 2048, 7168),
+    (257, 384, 7168),
+    (512, 384, 7168),
+    (64, 4096, 4096),
+    (128, 4096, 4096),
+]
+
+
 # Test plain BF16 GEMMs - the most common types.
-@pytest.mark.parametrize("M, N, K", get_shapes())
+@pytest.mark.parametrize("M, N, K", get_shapes() + _SLICED_K_SHAPES)
 @pytest.mark.parametrize("backend", ["triton", "gluon"])
 @pytest.mark.parametrize("kernel_type", ["bandwidth_bound", "compute_bound"])
 def test_gemm_a16_w16(M: int, N: int, K: int, backend, kernel_type):
@@ -154,7 +170,7 @@ def test_gemm_a16_w16_activation(
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-2)
 
 
-@pytest.mark.parametrize("M, N, K", get_shapes())
+@pytest.mark.parametrize("M, N, K", get_shapes() + _SLICED_K_SHAPES)
 @pytest.mark.parametrize("layout", ["TT", "NN", "NT"])
 @pytest.mark.parametrize("backend", ["triton", "gluon"])
 @pytest.mark.parametrize("kernel_type", ["bandwidth_bound", "compute_bound"])
