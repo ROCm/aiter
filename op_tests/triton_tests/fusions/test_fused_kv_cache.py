@@ -9,6 +9,7 @@ from aiter.ops.triton.fusions.fused_kv_cache import (
     fused_qk_rope_reshape_and_cache,
     q_nope_prestored_supported,
     reshape_and_cache_k4v8,
+    reshape_and_cache_nvfp4_token_blocked_v,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.types import e4m3_dtype
@@ -1818,3 +1819,324 @@ def test_store_mla_kv_cache_multi_warp_matches_one_warp(
         caches[warps] = cache.view(torch.uint8)
     assert not torch.equal(caches[1], fill)
     assert torch.equal(caches[num_warps], caches[1])
+
+
+def _token_blocked_v_ref_cache(v_full_bf16: torch.Tensor) -> torch.Tensor:
+    """Token-blocked NVFP4 V cache [num_blocks, KH, block_size, D // 2 + D // 16] from a bf16
+    [num_blocks, block_size, KH, D] cache: every page is quantized as an NVFP4 K page of its transposed
+    matrix (D rows of block_size values), by the attention tests' builders."""
+    from op_tests.op_benchmarks.triton.bench_unified_attention import (
+        nvfp4_quant_shuffle_cache,
+    )
+
+    nb, bs, kh, d = v_full_bf16.shape
+    v_t = v_full_bf16.permute(
+        0, 3, 2, 1
+    ).contiguous()  # [num_blocks, D, KH, block_size]
+    return nvfp4_quant_shuffle_cache(v_t, min(128, d)).view(
+        nb, kh, bs, d // 2 + d // 16
+    )
+
+
+def _token_blocked_v_dequant(cache: torch.Tensor) -> torch.Tensor:
+    """fp32 [num_blocks, block_size, KH, D] values of a token-blocked NVFP4 V cache."""
+    nb, kh, bs, d_cache = cache.shape
+    D = d_cache * 16 // 9
+    half, S = bs // 2, bs // 16
+    SW, P = min(16, S), min(128, D)
+    dd = torch.arange(D, device=cache.device)[:, None]
+    b = torch.arange(half, device=cache.device)[None, :]
+    blk = torch.arange(S, device=cache.device)[None, :]
+    idx_data = (dd // 16) * half * 16 + (dd % 16) * 16 + (b // 16) * 256 + b % 16
+    ds = dd % P
+    idx_scale = (
+        D * half
+        + (dd // P) * S * P
+        + (blk // SW) * SW * P
+        + (ds % (P // 4)) * 4 * SW
+        + (ds // (P // 4)) * SW
+        + blk % SW
+    )
+    flat = cache.reshape(nb, kh, -1)
+    data = flat[:, :, idx_data.flatten()].reshape(nb, kh, D, half)
+    codes = torch.stack([data & 0xF, data >> 4], dim=-1).reshape(nb, kh, D, bs).long()
+    mags = torch.tensor(_E2M1_MAGNITUDES, device=cache.device)
+    vals = torch.where(codes >= 8, -mags[codes & 7], mags[codes & 7])
+    scales = (
+        flat[:, :, idx_scale.flatten()]
+        .reshape(nb, kh, D, S)
+        .contiguous()
+        .view(e4m3_dtype)
+        .float()
+    )
+    return (
+        (vals * scales.repeat_interleave(16, dim=-1)).permute(0, 3, 1, 2).contiguous()
+    )
+
+
+def _token_blocked_v_setup(kv_lens, KH, D, block_size=128, seed=0):
+    """Random bf16 K / V caches and a page table for sequences of the given lengths."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    max_pages = max((kv + block_size - 1) // block_size for kv in kv_lens)
+    num_blocks = len(kv_lens) * max_pages + 4
+    block_tables = (
+        torch.randperm(len(kv_lens) * max_pages, generator=g)
+        .int()
+        .view(len(kv_lens), max_pages)
+        .cuda()
+    )
+    k_full = (
+        torch.randn(num_blocks, block_size, KH, D, generator=g)
+        .to(torch.bfloat16)
+        .cuda()
+    )
+    v_full = (
+        torch.randn(num_blocks, block_size, KH, D, generator=g)
+        .to(torch.bfloat16)
+        .cuda()
+    )
+
+    def slots(seq, start, end):
+        pos = torch.arange(start, end, device="cuda")
+        return (
+            block_tables[seq, pos // block_size].long() * block_size + pos % block_size
+        )
+
+    return k_full, v_full, block_tables, slots
+
+
+@pytest.mark.parametrize("D", [64, 128])
+@pytest.mark.parametrize("KH", [1, 4])
+@pytest.mark.parametrize("k_fp8", [False, True])
+@torch.inference_mode()
+def test_reshape_and_cache_nvfp4_token_blocked_v(D, KH, k_fp8):
+    """The token-blocked NVFP4 V write against the page quantizer, for whole sequences in one call and for
+    a prefill chunk followed by single-token decode steps. K is the NVFP4 row store of the A8K4V8 write,
+    or with k_fp8 the row of a shuffled FP8 K cache.
+    """
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("NVFP4 KV cache is only supported on GFX1250")
+    block_size = 128
+    kv_lens = [1500, 1337, 2048, 700]
+    k_full, v_full, _block_tables, slots = _token_blocked_v_setup(kv_lens, KH, D)
+    num_blocks = k_full.shape[0]
+
+    def rows(cache, slot_mapping):
+        return cache.reshape(-1, KH, D)[slot_mapping]
+
+    def new_caches():
+        shape = (num_blocks, KH, block_size, D // 2 + D // 16)
+        k_cache = (
+            torch.zeros(
+                (num_blocks, KH, D // 16, block_size, 16),
+                dtype=e4m3_dtype,
+                device="cuda",
+            )
+            if k_fp8
+            else torch.zeros(shape, dtype=torch.uint8, device="cuda")
+        )
+        return k_cache, torch.zeros(shape, dtype=torch.uint8, device="cuda")
+
+    # every sequence written whole in one call, with a padded slot
+    key_cache, value_cache = new_caches()
+    slot_mapping = torch.cat([slots(i, 0, kv) for i, kv in enumerate(kv_lens)])
+    pad = torch.full((1,), -1, dtype=torch.int64, device="cuda")
+    k_in = torch.cat([rows(k_full, slot_mapping), k_full.new_zeros(1, KH, D)])
+    v_in = torch.cat([rows(v_full, slot_mapping), v_full.new_zeros(1, KH, D)])
+    reshape_and_cache_nvfp4_token_blocked_v(
+        k_in, v_in, key_cache, value_cache, torch.cat([slot_mapping, pad])
+    )
+    written = torch.zeros(num_blocks * block_size, dtype=torch.bool, device="cuda")
+    written[slot_mapping] = True
+    written = written.view(num_blocks, block_size)
+    full_pages = written.all(dim=1)
+    untouched = ~written.any(dim=1)
+    assert not key_cache.view(torch.uint8)[untouched].any()
+    assert not value_cache[untouched].any()
+    if k_fp8:
+        assert torch.equal(
+            key_cache.view(torch.uint8)[full_pages],
+            shuffle_kv_cache(k_full.to(e4m3_dtype), k_full.to(e4m3_dtype))[0].view(
+                torch.uint8
+            )[full_pages],
+        ), "FP8 K differs from the cast of K"
+    else:
+        _assert_nvfp4_cache_equal_up_to_ties(
+            key_cache[full_pages],
+            _k4v8_ref_k_cache(k_full)[full_pages],
+            k_full[full_pages],
+        )
+    # the V of a full page is the page quantizer's, up to e2m1 codes at rounding ties
+    ref_value_cache = _token_blocked_v_ref_cache(v_full)
+    differ = (
+        (value_cache[full_pages] != ref_value_cache[full_pages]).float().mean().item()
+    )
+    assert differ < 0.01, f"{differ:.4f} of the V bytes differ from the page quantizer"
+    mask = written[:, :, None, None].expand_as(v_full)
+    rel_bulk = (
+        (_token_blocked_v_dequant(value_cache)[mask] - v_full[mask].float()).norm()
+        / v_full[mask].float().norm()
+    ).item()
+    assert rel_bulk < 0.12, f"dequantized V error {rel_bulk:.4f}"
+
+    # a prefill chunk that ends inside a 16-token block, then one token per sequence per step
+    key_cache2, value_cache2 = new_caches()
+    prefill = [kv - 100 - 7 * i for i, kv in enumerate(kv_lens)]
+    slot0 = torch.cat([slots(i, 0, n) for i, n in enumerate(prefill)])
+    reshape_and_cache_nvfp4_token_blocked_v(
+        rows(k_full, slot0), rows(v_full, slot0), key_cache2, value_cache2, slot0
+    )
+    for step in range(max(kv - n for kv, n in zip(kv_lens, prefill))):
+        cur = [i for i, kv in enumerate(kv_lens) if prefill[i] + step < kv]
+        slot_step = torch.cat(
+            [slots(i, prefill[i] + step, prefill[i] + step + 1) for i in cur]
+        )
+        reshape_and_cache_nvfp4_token_blocked_v(
+            rows(k_full, slot_step),
+            rows(v_full, slot_step),
+            key_cache2,
+            value_cache2,
+            slot_step,
+        )
+    assert torch.equal(
+        key_cache2.view(torch.uint8), key_cache.view(torch.uint8)
+    ), "K differs between the two write orders"
+    rel_incr = (
+        (_token_blocked_v_dequant(value_cache2)[mask] - v_full[mask].float()).norm()
+        / v_full[mask].float().norm()
+    ).item()
+    # a block whose scale grows is quantized again: a little more error than one pass
+    assert (
+        rel_incr < 0.12
+    ), f"dequantized V error after incremental writes {rel_incr:.4f}"
+    assert rel_incr < rel_bulk * 1.15
+
+
+@pytest.mark.parametrize("QH, KH", [(8, 1), (32, 4)])
+@pytest.mark.parametrize("D", [64, 128])
+@pytest.mark.parametrize("k_fp8", [False, True])
+@torch.inference_mode()
+def test_nvfp4_token_blocked_v_cache_write_unified_attention(QH, KH, D, k_fp8):
+    """Write an NVFP4 or FP8 K / token-blocked NVFP4 V cache (prefill chunk, then decode steps) and run
+    unified_attention on it, decode and prefill with a cached prefix, against ref_paged_attn on the
+    dequantized K and the dequantized cache V."""
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("NVFP4 KV cache attention is only supported on GFX1250")
+    from aiter.ops.triton.attention.unified_attention import unified_attention
+    from op_tests.op_benchmarks.triton.bench_unified_attention import (
+        nvfp4_quant_dequant,
+        quantize_to_fp8,
+    )
+    from op_tests.triton_tests.attention.test_unified_attention import (
+        ref_paged_attn,
+    )
+
+    block_size = 128
+    kv_lens = [1328, 523, 300, 37, 4100]
+    k_full, v_full, block_tables, slots = _token_blocked_v_setup(kv_lens, KH, D, seed=2)
+    num_blocks = k_full.shape[0]
+    shape = (num_blocks, KH, block_size, D // 2 + D // 16)
+    key_cache = (
+        torch.zeros(
+            (num_blocks, KH, D // 16, block_size, 16), dtype=e4m3_dtype, device="cuda"
+        )
+        if k_fp8
+        else torch.zeros(shape, dtype=torch.uint8, device="cuda")
+    )
+    value_cache = torch.zeros(shape, dtype=torch.uint8, device="cuda")
+
+    def rows(cache, slot_mapping):
+        return cache.reshape(-1, KH, D)[slot_mapping]
+
+    decode_steps = 20
+    slot0 = torch.cat(
+        [slots(i, 0, max(kv - decode_steps, 1)) for i, kv in enumerate(kv_lens)]
+    )
+    reshape_and_cache_nvfp4_token_blocked_v(
+        rows(k_full, slot0), rows(v_full, slot0), key_cache, value_cache, slot0
+    )
+    for step in range(decode_steps):
+        cur = [
+            i for i, kv in enumerate(kv_lens) if max(kv - decode_steps, 1) + step < kv
+        ]
+        if not cur:
+            break
+        slot_step = torch.cat(
+            [
+                slots(
+                    i,
+                    max(kv_lens[i] - decode_steps, 1) + step,
+                    max(kv_lens[i] - decode_steps, 1) + step + 1,
+                )
+                for i in cur
+            ]
+        )
+        reshape_and_cache_nvfp4_token_blocked_v(
+            rows(k_full, slot_step),
+            rows(v_full, slot_step),
+            key_cache,
+            value_cache,
+            slot_step,
+        )
+
+    k_ref = k_full.to(e4m3_dtype).float() if k_fp8 else nvfp4_quant_dequant(k_full)
+    v_ref = _token_blocked_v_dequant(value_cache)
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    scale = D**-0.5
+    kv_lens_t = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
+    for query_lens in ([1] * len(kv_lens), [64, 7, 300, 1, 512]):
+        query = torch.randn(sum(query_lens), QH, D, dtype=torch.bfloat16, device="cuda")
+        q_fp8, q_descale = quantize_to_fp8(query)
+        cu_q = torch.tensor([0] + query_lens, dtype=torch.int32, device="cuda").cumsum(
+            0, dtype=torch.int32
+        )
+        out = torch.full(
+            (sum(query_lens), QH, D), float("nan"), dtype=torch.bfloat16, device="cuda"
+        )
+        unified_attention(
+            q=q_fp8,
+            k=key_cache,
+            v=value_cache,
+            out=out,
+            cu_seqlens_q=cu_q,
+            max_seqlen_q=max(query_lens),
+            seqused_k=kv_lens_t,
+            max_seqlen_k=max(kv_lens),
+            softmax_scale=scale,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=block_tables,
+            softcap=0,
+            q_descale=q_descale,
+            k_descale=one,
+            v_descale=one,
+            shuffled_kv_cache=True,
+            nvfp4_v_token_blocks=True,
+        )
+
+        def ref(value_ref, q_fp8=q_fp8, q_descale=q_descale, query_lens=query_lens):
+            return ref_paged_attn(
+                query=q_fp8.to(torch.float32) * q_descale,
+                key_cache=k_ref,
+                value_cache=value_ref,
+                query_lens=query_lens,
+                kv_lens=kv_lens,
+                block_tables=block_tables,
+                scale=scale,
+                out_dtype=torch.bfloat16,
+                k_descale=one,
+                v_descale=one,
+            ).float()
+
+        expect = ref(v_ref)
+        assert not out.isnan().any()
+        rel_l2 = ((out.float() - expect).norm() / expect.norm()).item()
+        # P is fp8 in the PV WMMA, as for A8W8 and A8K4V8: the bound is on the relative L2
+        assert (
+            rel_l2 < 0.04
+        ), f"relative L2 error {rel_l2:.4f} for query_lens {query_lens}"
+        # control: the same attention on a V with the pages' rows rotated must miss
+        rel_bad = (
+            (out.float() - ref(v_ref.roll(1, dims=1))).norm() / expect.norm()
+        ).item()
+        assert rel_bad > 5 * rel_l2, f"rotated-V control {rel_bad:.4f} vs {rel_l2:.4f}"

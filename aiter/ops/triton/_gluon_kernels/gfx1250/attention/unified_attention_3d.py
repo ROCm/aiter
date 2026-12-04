@@ -113,6 +113,12 @@ class AttentionConfig:
 
     HEAD_SIZE_SPLIT: gl.constexpr
 
+    # token-blocked NVFP4 V: PV as a scaled FP8 x FP4 WMMA
+    V_TOKEN_BLOCKS: gl.constexpr
+    PV_WMMA_UNPACKED_LAYOUT: gl.constexpr
+    P_SCALES_DOT_LAYOUT: gl.constexpr
+    V_SCALES_DOT_LAYOUT: gl.constexpr
+
     @gluon.constexpr_function
     def __init__(
         self,
@@ -147,6 +153,7 @@ class AttentionConfig:
         FP8_PV=False,
         HEAD_SIZE_SPLIT=1,
         V_CACHE_DTYPE="",
+        V_TOKEN_BLOCKS=False,
     ):
         # Constants
         self.HEAD_SIZE = gl.constexpr(HEAD_SIZE)
@@ -164,10 +171,16 @@ class AttentionConfig:
         # KV_CACHE_DTYPE is the K cache's; V_CACHE_DTYPE the V cache's (A8K4V8: nvfp4 K, fp8 V)
         self.KV_CACHE_DTYPE = gl.constexpr(KV_CACHE_DTYPE)
         V_CACHE_DTYPE = V_CACHE_DTYPE or KV_CACHE_DTYPE
-        assert V_CACHE_DTYPE == KV_CACHE_DTYPE or (
-            KV_CACHE_DTYPE == "nvfp4" and V_CACHE_DTYPE == "fp8"
+        # mixed caches: A8K4V8 (nvfp4 K, fp8 V), and fp8 K with a token-blocked nvfp4 V
+        assert (
+            V_CACHE_DTYPE == KV_CACHE_DTYPE
+            or (KV_CACHE_DTYPE == "nvfp4" and V_CACHE_DTYPE == "fp8")
+            or (KV_CACHE_DTYPE == "fp8" and V_CACHE_DTYPE == "nvfp4" and V_TOKEN_BLOCKS)
         )
         self.V_CACHE_DTYPE = gl.constexpr(V_CACHE_DTYPE)
+        self.V_TOKEN_BLOCKS = gl.constexpr(
+            bool(V_TOKEN_BLOCKS) and V_CACHE_DTYPE == "nvfp4"
+        )
         # NVFP4 scales are preshuffled in groups of this many page rows (128, or the page when shorter)
         self.SCALE_PRESHUFFLE = gl.constexpr(min(128, BLOCK_SIZE))
         self.ALL_DECODE = gl.constexpr(ALL_DECODE)
@@ -257,7 +270,7 @@ class AttentionConfig:
             else:
                 # A8W4
                 instr_width_qk = 128 // 2  # packed
-                instr_width_pv = 64 if self.FP8_PV else 32
+                instr_width_pv = 64 if (self.FP8_PV or self.V_TOKEN_BLOCKS) else 32
         else:
             # A4W4
             assert self.QUERY_DTYPE == "nvfp4"
@@ -364,6 +377,51 @@ class AttentionConfig:
                 k_width=self.K_WIDTH * 2 if self.FP8_PV else self.K_WIDTH,
             )
         )
+
+        if self.V_TOKEN_BLOCKS:
+            assert (
+                HEAD_SIZE_SPLIT == 1
+                and NUM_BLOCKS_GATHER_PER_TILE == 1
+                and TILE_SIZE == 128
+            )
+            # P is the fp8 operand (unpacked parent), V the packed e2m1 operand, as Q and K are for QK
+            self.PV_WMMA_UNPACKED_LAYOUT = gl.constexpr(
+                gl.amd.AMDWMMALayout(
+                    version=3,
+                    transposed=True,
+                    warp_bases=warp_bases_pv,
+                    reg_bases=[],
+                    instr_shape=[16, 16, 128],
+                )
+            )
+            self.P_DOT_LAYOUT = gl.constexpr(
+                gl.DotOperandLayout(
+                    operand_index=0,
+                    parent=self.PV_WMMA_UNPACKED_LAYOUT,
+                    k_width=self.K_WIDTH,
+                )
+            )
+            self.V_DOT_LAYOUT = gl.constexpr(
+                gl.DotOperandLayout(
+                    operand_index=1, parent=self.PV_WMMA_LAYOUT, k_width=self.K_WIDTH
+                )
+            )
+            self.P_SCALES_DOT_LAYOUT = gl.constexpr(
+                gl.amd.gfx1250.get_wmma_scale_layout(
+                    self.P_DOT_LAYOUT, [self.BLOCK_M, TILE_SIZE // 16], scale_factor=16
+                )
+            )
+            self.V_SCALES_DOT_LAYOUT = gl.constexpr(
+                gl.amd.gfx1250.get_wmma_scale_layout(
+                    self.V_DOT_LAYOUT,
+                    [self.HEAD_SIZE, TILE_SIZE // 16],
+                    scale_factor=16,
+                )
+            )
+        else:
+            self.PV_WMMA_UNPACKED_LAYOUT = self.PV_WMMA_LAYOUT
+            self.P_SCALES_DOT_LAYOUT = gl.constexpr(None)
+            self.V_SCALES_DOT_LAYOUT = gl.constexpr(None)
 
         if self.KV_CACHE_DTYPE == "nvfp4":
             self.Q_SCALES_DOT_LAYOUT = gl.constexpr(
@@ -1259,6 +1317,69 @@ class AttentionProgram:
         )
 
     @gluon.jit
+    def lds_unshuffle_v_scales_tok(self, buffer_id):
+        # scales of the transposed page: (dims, 16-token blocks), shuffled as K scales are
+        V_ROWS: gl.constexpr = self.cfg.HEAD_SIZE
+        V_PRE: gl.constexpr = min(128, self.cfg.HEAD_SIZE)
+        V_SC: gl.constexpr = self.cfg.TILE_SIZE // 16
+        V_SCW: gl.constexpr = min(16, V_SC)
+        return (
+            self.v_scales_shared.index(buffer_id)
+            .reshape((1, V_ROWS // V_PRE, V_SC // V_SCW, V_PRE // 4, 4, V_SCW))
+            .permute((0, 1, 4, 3, 2, 5))
+            .reshape((V_ROWS, V_SC))
+        )
+
+    @gluon.jit
+    def lds_unshuffle_v_tok(self, buffer_id):
+        # the page as a K page of the transposed matrix: (dims, packed tokens) -> (packed tokens, dims)
+        return (
+            self.v_shared.index(buffer_id)
+            .reshape(
+                (
+                    1,
+                    self.cfg.HEAD_SIZE // 16,
+                    (self.cfg.TILE_SIZE // 2) // (2 * self.cfg.K_WIDTH),
+                    2,
+                    16,
+                    self.cfg.K_WIDTH,
+                )
+            )
+            .permute((0, 1, 4, 2, 3, 5))
+            .reshape((self.cfg.HEAD_SIZE, self.cfg.TILE_SIZE // 2))
+            .permute((1, 0))
+        )
+
+    @gluon.jit
+    def tdm_shared_load_v_tok(self, wait_count, buffer_id):
+        gl.amd.gfx1250.tdm.async_wait(wait_count)
+        return self.lds_unshuffle_v_tok(buffer_id).load(layout=self.cfg.V_DOT_LAYOUT)
+
+    @gluon.jit
+    def tdm_shared_load_v_scales_tok(self, wait_count, buffer_id):
+        gl.amd.gfx1250.tdm.async_wait(wait_count)
+        return self.lds_unshuffle_v_scales_tok(buffer_id).load(
+            layout=self.cfg.V_SCALES_DOT_LAYOUT
+        )
+
+    @gluon.jit
+    def compute_pv_tok(self, p, v, v_scales, acc):
+        # P in fp8 with unit scales, V in e2m1 with its per-(dim, 16 tokens) e4m3 scales
+        p_scales = gl.full(
+            (self.cfg.BLOCK_M, self.cfg.TILE_SIZE // 16),
+            127,
+            dtype=tl.uint8,
+            layout=self.cfg.P_SCALES_DOT_LAYOUT,
+        )  # 1.0 in e8m0
+        p = p.to(gl.float8e4nv)
+        p = gl.convert_layout(p, self.cfg.P_DOT_LAYOUT)
+        acc_u = gl.convert_layout(acc, self.cfg.PV_WMMA_UNPACKED_LAYOUT)
+        acc_u = gl.amd.gfx1250.wmma_scaled(
+            p, p_scales, "e4m3", v, v_scales, "e2m1", acc_u
+        )
+        return gl.convert_layout(acc_u, self.cfg.PV_WMMA_LAYOUT)
+
+    @gluon.jit
     def lds_unshuffle_k(self, buffer_id):
         if self.cfg.KV_CACHE_DTYPE == "nvfp4":
             return (
@@ -2052,6 +2173,7 @@ unified_attention_gluon_kernel_3d_repr = make_kernel_repr(
         "V_CACHE_DTYPE",
         "HEAD_SIZE_SPLIT",
         "USE_STORE_TDM",
+        "V_TOKEN_BLOCKS",
     ],
 )
 
@@ -2131,6 +2253,8 @@ def _unified_attention_gluon_kernel_3d(
     V_CACHE_DTYPE: gl.constexpr = "",  # V cache dtype when it differs from KV_CACHE_DTYPE (the K's): A8K4V8
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
+    # an NVFP4 V cache in the token-blocked layout: one scale per (head dim, 16 tokens)
+    V_TOKEN_BLOCKS: gl.constexpr = False,
 ):
     gl.static_assert(
         num_stages == 2,
@@ -2169,6 +2293,7 @@ def _unified_attention_gluon_kernel_3d(
         FP8_PV,
         HEAD_SIZE_SPLIT,
         V_CACHE_DTYPE,
+        V_TOKEN_BLOCKS,
     )
     V_NVFP4: gl.constexpr = cfg.V_CACHE_DTYPE == "nvfp4"
     # TDM loads per page: data, plus the scales of an NVFP4 cache. A wait lets the loads issued after the awaited
@@ -2524,6 +2649,14 @@ def _unified_attention_gluon_kernel_3d(
                     buffer_id=buffer_id,
                     scales_dtype=e4m3_dtype,
                 )
+            elif cfg.V_TOKEN_BLOCKS:
+                v = pgm.tdm_shared_load_v_tok(
+                    wait_count=K_OPS + V_OPS + 1, buffer_id=buffer_id
+                )
+                v_scales = pgm.tdm_shared_load_v_scales_tok(
+                    wait_count=K_OPS + V_OPS, buffer_id=buffer_id
+                ).to(e4m3_dtype, bitcast=True)
+                acc = pgm.compute_pv_tok(p, v, v_scales, acc)
             else:
                 v = pgm.tdm_shared_load_v(
                     wait_count=K_OPS + V_OPS + 1, buffer_id=buffer_id

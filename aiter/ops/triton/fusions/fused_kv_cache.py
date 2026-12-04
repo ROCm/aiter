@@ -1061,6 +1061,122 @@ def reshape_and_cache_k4v8(
     )
 
 
+def reshape_and_cache_nvfp4_token_blocked_v(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+) -> None:
+    """Write K and V into an FP8 or NVFP4 K cache with a token-blocked NVFP4 V cache, in place: the
+    cache that ``unified_attention(..., nvfp4_v_token_blocks=True)`` reads.
+
+    - k, v: (T, KH, D), any strides. K is already normed and roped.
+    - key_cache: FP8 (T_cache, KH, D // X, block_size, X), the shuffled FP8 K layout; or uint8
+      (T_cache, KH, block_size, D // 2 + D // 16), the shuffled NVFP4 K layout.
+    - value_cache: uint8 (T_cache, KH, block_size, D // 2 + D // 16). A page holds, per head dim, its block_size token values as
+      e2m1 packed in pairs along the token axis and one e4m3 scale per 16 tokens: the bytes of an NVFP4
+      K page of the transposed matrix (D rows of block_size values).
+    - slot_mapping: (T,) int, page * block_size + row; negative slots are skipped. The new tokens of a
+      sequence must be consecutive, in order, in the batch.
+    - k_scale / v_scale: optional 1-element fp32. K is quantized from K / k_scale (an FP8 K
+      saturates to the FP8 range) and V from V / v_scale; the attention side reads
+      k_descale = k_scale and v_descale = v_scale.
+
+    A V scale covers 16 tokens. A write into a block that already holds tokens dequantizes them and
+    quantizes the block again with the new tokens; a head dim whose maximum does not grow keeps its
+    scale and its codes.
+    block_size 128; D a power of 2, >= 64.
+    """
+    from aiter.ops.triton._triton_kernels.fusions.fused_kv_cache import (
+        _reshape_and_cache_nvfp4_token_blocked_v_kernel,
+    )
+
+    t, kh, d = k.shape
+    assert v.shape == (t, kh, d), f"v {tuple(v.shape)} must match k {tuple(k.shape)}"
+    k_fp8 = key_cache.dtype != torch.uint8
+    assert value_cache.dtype == torch.uint8 and value_cache.ndim == 4, (
+        f"value_cache must be uint8 (T_cache, KH, block_size, D // 2 + D // 16), "
+        f"got {value_cache.dtype} {tuple(value_cache.shape)}"
+    )
+    assert (
+        value_cache.stride(3) == 1 and value_cache.stride(2) == value_cache.shape[3]
+    ), "value_cache's pages must be contiguous"
+    t_cache, kh_cache, block_size, d_cache = value_cache.shape
+    if k_fp8:
+        assert key_cache.dtype.itemsize == 1 and key_cache.ndim == 5, (
+            f"key_cache must be FP8 (T_cache, KH, D // X, block_size, X) or NVFP4 uint8, "
+            f"got {key_cache.dtype} {tuple(key_cache.shape)}"
+        )
+        x_size = key_cache.shape[4]
+        assert key_cache.shape == (t_cache, kh_cache, d // x_size, block_size, x_size)
+        assert (
+            key_cache.stride(4) == 1
+            and key_cache.stride(3) == x_size
+            and key_cache.stride(2) == block_size * x_size
+        ), "key_cache's pages must be contiguous"
+    else:
+        x_size = 1
+        assert (
+            key_cache.shape == value_cache.shape
+        ), f"an NVFP4 key_cache must have value_cache's shape, got {tuple(key_cache.shape)}"
+        assert (
+            key_cache.stride(3) == 1 and key_cache.stride(2) == key_cache.shape[3]
+        ), "key_cache's pages must be contiguous"
+    assert kh == kh_cache
+    assert d >= 64 and d == triton.next_power_of_2(
+        d
+    ), f"head size {d} must be a power of 2 >= 64"
+    assert (
+        d_cache == d // 2 + d // 16
+    ), f"cache last dim {d_cache} != {d // 2 + d // 16}"
+    assert (
+        block_size == 128
+    ), f"token-blocked NVFP4 V needs block_size 128, got {block_size}"
+    (t_slot,) = slot_mapping.shape
+    assert t <= t_slot, f"{t=} tokens but {t_slot=} slots"
+    _LOGGER.info(
+        "RESHAPE_AND_CACHE_NVFP4_TOKEN_BLOCKED_V: k=%s v=%s key_cache=%s value_cache=%s",
+        tuple(k.shape),
+        tuple(v.shape),
+        tuple(key_cache.shape),
+        tuple(value_cache.shape),
+    )
+    if t == 0:
+        return
+    scale_k = d // 16
+    _reshape_and_cache_nvfp4_token_blocked_v_kernel[(t * kh,)](
+        k,
+        v,
+        key_cache,
+        value_cache,
+        slot_mapping,
+        k_scale,
+        v_scale,
+        t,
+        *k.stride(),
+        *v.stride(),
+        key_cache.stride(0),
+        key_cache.stride(1),
+        value_cache.stride(0),
+        value_cache.stride(1),
+        KH=kh,
+        BLOCK_D=d,
+        BLOCK_SIZE=block_size,
+        SCALE_K_WIDTH=(
+            min(16, triton.next_power_of_2(scale_k)) if scale_k >= 4 else scale_k
+        ),
+        HAVE_K_SCALE=k_scale is not None,
+        HAVE_V_SCALE=v_scale is not None,
+        K_FP8=k_fp8,
+        X_SIZE=x_size,
+        FP8_MAX=float(torch.finfo(key_cache.dtype).max) if k_fp8 else 0.0,
+        num_warps=1,
+    )
+
+
 def fused_qk_rope_cosine_cache_llama(
     q: torch.Tensor,
     k: torch.Tensor,
