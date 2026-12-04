@@ -220,12 +220,19 @@ def launch_gemm_a8w8(
     C_LDS_ROW = tile_n + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128
     # After the input fence, stage C at the tail and reuse the head for flush.
-    FLUSH_BYTES = get_flush_lds_size(num_waves) if not fuse_quant_out else 0
+    # The fused quant from the accumulators also hands its staged e4m3 and
+    # e8m0 bytes to a TDM store, so it uses the same tail slot; the LDS-staged
+    # fused quant reads C back with DS loads and keeps it at the head.
+    tdm_c_out = not fuse_quant_out or wmma_n_rep % 2 == 0
+    FLUSH_BYTES = get_flush_lds_size(num_waves) if tdm_c_out else 0
     ARENA_B = (
         (max(PANEL_OFF + PANEL_A + PANEL_B, FLUSH_BYTES + C_STORE_B) + 127) // 128 * 128
     )
-    C_OFF = ARENA_B - C_STORE_B if not fuse_quant_out else 0
+    C_OFF = ARENA_B - C_STORE_B if tdm_c_out else 0
     assert C_OFF >= FLUSH_BYTES
+    # The accumulator quant's e4m3 rows (tile_n + 16 bytes) and e8m0 bytes fit
+    # in the bf16 C slot.
+    assert not fuse_quant_out or tile_m * (tile_n + 16 + tile_n // 32) <= C_STORE_B
     # The compile target, not the host: AOT cross-compiles these gfx1250
     # kernels under FLYDSL_GPU_ARCH, which get_rocm_arch() honours.
     arch = get_rocm_arch().split(":", 1)[0]
@@ -981,7 +988,8 @@ def launch_gemm_a8w8(
                         c_base_ptr + (row_rel * C_LDS_ROW + col_rel) * c_bytes,
                     )
             if const_expr(not fuse_quant_out):
-                # Fused quant reads LDS via DS loads; only this path hands it to TDM.
+                # The LDS-staged fused quant reads C via DS loads; this path
+                # hands it to TDM.
                 flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
             workgroup_barrier(use_cluster=False)
 
@@ -1043,7 +1051,7 @@ def launch_gemm_a8w8(
             # barrier) so the global writes are the tile's TDM store and one
             # small store per scale row. The per-group step and the scale-row
             # store are shared with the 256x256 compute kernel's epilogue.
-            lds8 = fx.recast_iter(fx.Int8, base_ptr)
+            lds8 = fx.recast_iter(fx.Int8, c_base_ptr)
             gC8_base = fx.recast_iter(
                 fx.PointerType.get(fx.Int8.ir_type, arg_c.address_space), arg_c
             )
@@ -1065,6 +1073,8 @@ def launch_gemm_a8w8(
                         gn=GN,
                         wave=WAVE,
                     )
+            # The staged bytes go out with a TDM store, as in the bf16 path.
+            flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
             workgroup_barrier(use_cluster=False)
             # Each thread copies whole scale rows (rows tid, tid + block, ...);
             # a row's GN bytes are contiguous in the row-major [M, (B*N)//32]
