@@ -69,6 +69,8 @@ _LEGACY_SWEEP = ("--no-flydsl-csv",)
 
 SHARED = (
     _py("op_tests/test_moe_sorting.py"),
+    _pytest("op_tests/catalog/test_moe_sorting.py"),
+    _py("op_tests/test_moe_slots_shared_reduce.py"),
     _py("op_tests/test_moe_ep.py"),
     _pytest("op_tests/test_moe_local_expert_ids.py"),
     _py("op_tests/test_moe_dp_share_expert.py"),

@@ -1,4 +1,4 @@
-# MI450/gfx1250 P0 operator selectors: 38 nodes.
+# MI450/gfx1250 P0 operator selectors: 48 nodes.
 #
 # Selected by the AITER team against ROCm/aiter main @ 1834ee16974f and
 # collected on gfx1250 hardware. The routing
@@ -7,7 +7,7 @@
 # added, removed, or modified before editing a count; never edit a count to
 # restore a green result.
 #
-# The P0 selection is 42 nodes. Four are not gating yet:
+# The P0 selection is 52 nodes. Four are not gating yet:
 #   test_flydsl_grouped_gemm.py (3 nodes) fails until #7536 is fixed and is
 #     tracked in mi450-gfx1250-known-failures.txt; move it back here when that
 #     run reports it fixed.
@@ -35,7 +35,17 @@ op_tests/test_opus_a16w16_gemm.py::test_gfx1250_split_k_reducer_row_limit 1
 op_tests/triton_tests/moe/moe_routing/test_moe_routing.py::test_topk_in_range 12
 
 # Invalid routing input contract.
-op_tests/test_moe_sorting.py::test_moe_sorting_invalid_topk_ids 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_matches_reference[moe_sorting_opus_fwd-M8-E256-k6-bs32-routing=mixed] 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_matches_reference[moe_sorting_opus_fwd-M8-E256-k6-bs32-routing=mixed-expert_mask=True] 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_matches_reference[moe_sorting_opus_fwd-M2048-E256-k6-bs32-routing=mixed] 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_matches_reference[moe_sorting_opus_fwd-M2048-E256-k6-bs32-routing=all_empty] 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_matches_reference[moe_sorting_opus_fwd-M16384-E256-k6-bs32-model_dim=1024-routing=mixed] 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_matches_reference[flydsl_moe_sorting_fwd-M8-E256-k6-bs32-routing=mixed] 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_matches_reference[flydsl_moe_sorting_fwd-M8-E256-k6-bs32-routing=mixed-expert_mask=True] 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_matches_reference[flydsl_moe_sorting_fwd-M2048-E256-k6-bs32-routing=mixed] 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_matches_reference[flydsl_moe_sorting_fwd-M2048-E256-k6-bs32-routing=all_empty] 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_matches_reference[flydsl_moe_sorting_fwd-M16384-E256-k6-bs32-model_dim=1024-routing=mixed] 1
+op_tests/catalog/test_moe_sorting.py::TestMoeSorting::test_graph_capture[flydsl_moe_sorting_fwd-M2048-E256-k6-bs32-routing=mixed-expert_mask=True-local_tokens=1024] 1
 
 # DeepSeek-V4 fused QK norm/RoPE input-layout contract.
 op_tests/test_flydsl_qk_norm_rope_quant.py::test_flydsl_qk_norm_rope_quant_cos_sin_4d 1
