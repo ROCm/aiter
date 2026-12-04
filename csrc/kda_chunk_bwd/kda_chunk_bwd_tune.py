@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import itertools
+import math
 import os
 
 import pandas as pd
@@ -129,7 +130,7 @@ def tune_row(row, args, prepares):
         logger.info(
             "N=%d T=%d H=%d varlen=%d %s: %.1f us, err %.2e", n, t, h, vl, cfg, us, err
         )
-        if err > args.max_err:
+        if not math.isfinite(err) or err > args.max_err:
             continue
         if best is None or us < best["us"]:
             best = {**cfg, "fwd_h_bv": fwd_h_bv, "us": us}

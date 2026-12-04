@@ -343,6 +343,10 @@ def test_chunk_bwd_contract_flydsl(l2norm, gate, sigmoid):
 def test_flydsl_fwd_prepare_hook(monkeypatch):
     """A registered prepare runs only when selected, by argument or environment."""
     pytest.importorskip("flydsl")
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("the FlyDSL backward kernels need gfx950 (LDS)")
     from aiter.ops.flydsl import kda_chunk_bwd as fb
     from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_fwd import (
         chunk_delta_attn_fwd_prepare,
@@ -377,6 +381,26 @@ def test_flydsl_fwd_prepare_hook(monkeypatch):
     assert calls == [64, 64]
     with pytest.raises(ValueError, match="not registered"):
         fb.chunk_kda_bwd_flydsl(*args, prepare="missing", **kw)
+
+
+def test_backward_flydsl_short_cu_seqlens(monkeypatch):
+    """Sequences ending before T (cu_seqlens[-1] < T) take the Triton backward."""
+    pytest.importorskip("flydsl")
+    from aiter.ops.flydsl import kda_chunk_bwd as fb
+
+    def no_flydsl(*args, **kwargs):
+        raise AssertionError("the FlyDSL backward ran with cu_seqlens[-1] < T")
+
+    monkeypatch.setattr(fb, "chunk_kda_bwd_flydsl_full", no_flydsl)
+    x, _ = _inputs(1, 1000, 96, 96, 128, 128, False, "none", precomputed_gate=False)
+    cu = torch.tensor([0, 400, 900], dtype=torch.int32, device="cuda")
+    leaves = {n: t.detach().clone().requires_grad_(True) for n, t in x.items()}
+    o, _ = chunk_kimi_delta_attn(
+        **leaves, cu_seqlens=cu, bwd_backend="flydsl", **_FLASH, chunk_size=64
+    )
+    o[:, :900].float().sum().backward()
+    for n in ("q", "k", "v", "g", "beta"):
+        assert torch.isfinite(leaves[n].grad[:, :900]).all(), n
 
 
 _K3_CONTRACT = {

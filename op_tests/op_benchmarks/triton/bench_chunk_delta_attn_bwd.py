@@ -8,6 +8,10 @@ Runs ``chunk_kimi_delta_attn`` with inputs that require grad and times the
 forward (autograd path) and the backward separately. The backward always
 recomputes the forward intermediates, so its time includes that recompute.
 
+Both are timed with ``RotatingBufferBench`` (CUDA graph replay over a rotating
+pool of inputs). The backward is captured together with its forward, so it
+runs on the capture stream, and is reported as (forward + backward) - forward.
+
 Usage examples
 --------------
 # Sweep default shapes
@@ -38,11 +42,18 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import torch
-import triton
 
 from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
-from op_tests.op_benchmarks.triton.utils.argparse import get_parser
+from op_tests.op_benchmarks.triton.utils.argparse import (
+    get_do_bench_graph_kwargs,
+    get_parser,
+    get_rot_bufs_kwargs,
+    override_parser_action,
+)
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import get_caller_name_no_ext
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
+)
 
 # (B, T, H, K, V)  – representative training shapes
 DEFAULT_SHAPES = [
@@ -64,7 +75,6 @@ DEVICE = "cuda"
 
 def _make_inputs(B, T, H, K, V):
     """Raw leaf inputs that require grad (gate, l2norm and beta sigmoid in kernel)."""
-    torch.manual_seed(0)
     x = {
         "q": torch.randn(B, T, H, K, device=DEVICE, dtype=DTYPE),
         "k": torch.randn(B, T, H, K, device=DEVICE, dtype=DTYPE),
@@ -77,24 +87,15 @@ def _make_inputs(B, T, H, K, V):
     return {n: t.requires_grad_(True) for n, t in x.items()}
 
 
-def _warmup(fn, warmup_ms):
-    """Run ``fn`` until ``warmup_ms`` elapsed, so JIT compiles complete."""
-    elapsed = 0.0
-    while elapsed < warmup_ms:
-        t0 = torch.cuda.Event(enable_timing=True)
-        t1 = torch.cuda.Event(enable_timing=True)
-        t0.record()
-        fn()
-        t1.record()
-        torch.cuda.synchronize()
-        elapsed += t0.elapsed_time(t1)
-
-
 def run_benchmark(args):
     if args.shape is not None:
         x_vals_list = [tuple(args.shape)]
     else:
         x_vals_list = DEFAULT_SHAPES
+
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
 
     header = f"{'B':>4} {'T':>6} {'H':>4} {'K':>4} {'V':>4}  {'Fwd(ms)':>10}  {'Bwd(ms)':>10}"
     print(header)
@@ -102,7 +103,7 @@ def run_benchmark(args):
 
     rows = []
     for B, T, H, K, V in x_vals_list:
-        leaves = _make_inputs(B, T, H, K, V)
+        torch.manual_seed(0)
         kwargs = {
             "scale": 1.0 / math.sqrt(K),
             "use_gate_in_kernel": True,
@@ -112,20 +113,23 @@ def run_benchmark(args):
             "lower_bound": None if args.no_safe_gate else -5.0,
         }
 
-        def fwd(leaves=leaves, kwargs=kwargs):
+        def gen(B=B, T=T, H=H, K=K, V=V):
+            leaves = _make_inputs(B, T, H, K, V)
+            do = torch.randn(B, T, H, V, device=DEVICE, dtype=DTYPE)
+            return leaves, do
+
+        bencher.build_pool([gen], [("leaves", "do")])
+
+        def fwd(leaves, do, kwargs=kwargs):
             return chunk_kimi_delta_attn(**leaves, **kwargs)[0]
 
-        o = fwd()
-        do = torch.randn_like(o)
-        inputs = tuple(leaves.values())
+        def fwd_bwd(leaves, do, kwargs=kwargs):
+            o = chunk_kimi_delta_attn(**leaves, **kwargs)[0]
+            return torch.autograd.grad(o, tuple(leaves.values()), do)
 
-        def bwd(o=o, do=do, inputs=inputs):
-            return torch.autograd.grad(o, inputs, do, retain_graph=True)
-
-        _warmup(fwd, args.warmup_ms)
-        _warmup(bwd, args.warmup_ms)
-        fwd_ms = triton.testing.do_bench(fwd, warmup=0, rep=args.rep_ms)
-        bwd_ms = triton.testing.do_bench(bwd, warmup=0, rep=args.rep_ms)
+        fwd_ms = bencher.bench(fwd)
+        bwd_ms = bencher.bench(fwd_bwd) - fwd_ms
+        bencher.rot_bufs = None
 
         print(f"{B:>4} {T:>6} {H:>4} {K:>4} {V:>4}  {fwd_ms:>10.4f}  {bwd_ms:>10.4f}")
         rows.append((B, T, H, K, V, fwd_ms, bwd_ms))
@@ -143,6 +147,12 @@ def run_benchmark(args):
 
 def parse_args(args=None):
     parser = get_parser(kernel_name="chunk_delta_attn backward")
+    # A K=V=128 entry is 0.3-1 GB with its autograd graph, so keep the pool and
+    # each captured graph small (as bench_mha.py does for its backward).
+    override_parser_action(parser, action="--rot-bufs-min-pool-len", default=2)
+    override_parser_action(parser, action="--graph-kernels-per-graph", default=20)
+    override_parser_action(parser, action="--graph-warmup-replays", default=1)
+    override_parser_action(parser, action="--graph-num-replays", default=3)
     parser.add_argument(
         "--shape",
         type=int,
@@ -159,18 +169,6 @@ def parse_args(args=None):
         "-o",
         action="store_true",
         help="Write results to a CSV file in the current directory.",
-    )
-    parser.add_argument(
-        "--warmup-ms",
-        type=float,
-        default=300.0,
-        help="Warmup budget in ms (time-based, ensures JIT compile completes).",
-    )
-    parser.add_argument(
-        "--rep-ms",
-        type=float,
-        default=500.0,
-        help="Measurement budget in ms passed to triton.testing.do_bench.",
     )
     return parser.parse_args(args=args)
 

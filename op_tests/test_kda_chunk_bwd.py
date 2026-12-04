@@ -42,8 +42,6 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
-torch.set_default_device("cuda")
-
 SUPPORTED_GFX = ["gfx942", "gfx950"]
 HAS_FLYDSL = importlib.util.find_spec("flydsl") is not None
 CHUNK = 64
@@ -82,13 +80,13 @@ def run_torch(q, k, v, g, beta, scale, chunk_size=CHUNK):
 
     q, k, v, g, beta = map(chunks, (q, k, v, g, beta))
     G = g.cumsum(-2)
-    strict = torch.ones(C, C, dtype=torch.bool).tril(-1)
-    incl = torch.ones(C, C, dtype=torch.bool).tril()
+    strict = torch.ones(C, C, dtype=torch.bool, device=q.device).tril(-1)
+    incl = torch.ones(C, C, dtype=torch.bool, device=q.device).tril()
     dG = G.unsqueeze(-2) - G.unsqueeze(-3)
     decay = dG.masked_fill(~incl[..., None], float("-inf")).exp()
     A_kk = torch.einsum("bhnik,bhnjk,bhnijk->bhnij", k, k, decay) * strict
     A_qk = torch.einsum("bhnik,bhnjk,bhnijk->bhnij", q, k, decay)
-    L = torch.eye(C) + beta.unsqueeze(-1) * A_kk
+    L = torch.eye(C, device=q.device) + beta.unsqueeze(-1) * A_kk
     k_end = k * (G[..., -1:, :] - G).exp()
     q_g = q * G.exp()
     k_g = k * G.exp()
@@ -151,7 +149,7 @@ def make_inputs(b, t, h, d, dtype, mode, seed=0):
     gen = torch.Generator(device="cuda").manual_seed(seed)
 
     def r(*shape):
-        return torch.randn(*shape, generator=gen, dtype=dtypes.fp32)
+        return torch.randn(*shape, generator=gen, dtype=dtypes.fp32, device="cuda")
 
     if mode == "kimi":
         return {
@@ -181,11 +179,16 @@ def test_kda_chunk_bwd(b, t, varlen, h, d, mode, dtype):
     rows, tokens = (1, b * t) if varlen else (b, t)
     x = make_inputs(rows, tokens, h, d, dtype, mode)
     do = torch.randn(
-        rows, tokens, h, d, generator=torch.Generator(device="cuda").manual_seed(7)
+        rows,
+        tokens,
+        h,
+        d,
+        generator=torch.Generator(device="cuda").manual_seed(7),
+        device="cuda",
     )
     cu_seqlens = None
     if varlen:
-        cu_seqlens = torch.arange(0, b * t + 1, t, dtype=torch.int32)
+        cu_seqlens = torch.arange(0, b * t + 1, t, dtype=torch.int32, device="cuda")
         segments = [(0, i * t, (i + 1) * t) for i in range(b)]
     else:
         segments = [(i, 0, t) for i in range(b)]

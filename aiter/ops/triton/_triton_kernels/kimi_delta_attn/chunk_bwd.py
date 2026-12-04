@@ -1886,6 +1886,8 @@ def chunk_delta_attn_bwd(
             is_varlen=is_varlen,
             dtype=q.dtype,
             B=B,
+            cu_seqlens=cu_seqlens,
+            T=T,
         ):
             return chunk_kda_bwd_flydsl_full(
                 do,

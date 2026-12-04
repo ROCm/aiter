@@ -30,6 +30,7 @@ from __future__ import annotations
 import csv
 import functools
 import os
+import threading
 
 import torch
 
@@ -143,7 +144,7 @@ _CONC_MIN_ROWS = 32768
 # (``compile_fwd_h_dhu``): no side stream, so no host cost, and the same
 # kernel bodies. AITER_KDA_FLYDSL_FUSED_REC=0 keeps the side stream.
 _FUSED_REC = os.environ.get("AITER_KDA_FLYDSL_FUSED_REC", "1") == "1"
-_SIDE_STREAMS = {}
+_SIDE_STREAMS = threading.local()
 
 
 @functools.cache
@@ -169,16 +170,21 @@ def _auto_dhu_bv(n_states: int, device) -> int:
 
 
 def _side_stream(device):
-    """A side stream and two reusable events (fork, join) for the device.
-    A wait takes the event's last record at enqueue time, so reuse is safe."""
+    """A side stream and two reusable events (fork, join) for the device and
+    the calling thread. A wait takes the event's last record at enqueue time,
+    so reuse within one thread is safe; concurrent callers must not share the
+    events, or one call's wait could take another call's record."""
+    cache = getattr(_SIDE_STREAMS, "by_device", None)
+    if cache is None:
+        cache = _SIDE_STREAMS.by_device = {}
     key = torch.device(device).index
-    if key not in _SIDE_STREAMS:
-        _SIDE_STREAMS[key] = (
+    if key not in cache:
+        cache[key] = (
             torch.cuda.Stream(device=device),
             torch.cuda.Event(),
             torch.cuda.Event(),
         )
-    return _SIDE_STREAMS[key]
+    return cache[key]
 
 
 def _tuned_table():
@@ -326,8 +332,15 @@ def kda_bwd_flydsl_supported(
     is_varlen: bool,
     dtype,
     B: int = 1,
+    cu_seqlens=None,
+    T: int | None = None,
 ) -> bool:
-    """Calls the FlyDSL backward takes; everything else stays on Triton."""
+    """Calls the FlyDSL backward takes; everything else stays on Triton.
+
+    With ``cu_seqlens`` and ``T``, an eager call whose sequences do not cover
+    all ``T`` tokens (``cu_seqlens[-1] != T``) stays on Triton too. Nothing
+    is read back under graph capture, where ``cu_seqlens[-1]`` must be ``T``.
+    """
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     # The stage kernels stage up to ~147 KB of LDS per workgroup (gfx950 has
@@ -340,7 +353,23 @@ def kda_bwd_flydsl_supported(
         and H == HV
         and (B == 1 or not is_varlen)
         and dtype == torch.bfloat16
+        and _covers_all_tokens(cu_seqlens, T)
     )
+
+
+def _covers_all_tokens(cu_seqlens, T) -> bool:
+    """``cu_seqlens[-1] == T`` (and starts at 0, nondecreasing), read once per
+    ``cu_seqlens`` tensor: fwd_h's ``_resolve_prologue`` caches the same
+    lookup, so the backward reuses it. True when unknown (no ``T``, capture)."""
+    if cu_seqlens is None or T is None or _capturing():
+        return True
+    from .linear_attention_prefill_kernels import _resolve_prologue
+
+    try:
+        _resolve_prologue(cu_seqlens, BT, 0, 0, T)
+    except ValueError:
+        return False
+    return True
 
 
 def _capturing() -> bool:
@@ -667,6 +696,7 @@ def kda_bwd_fwd_h_flydsl(
             T,
             N * H,
             torch.cuda.current_stream(),
+            specialization_key=kg.device.index,
         )
         return h, v_new
     launch_fn = _compile_fwd_h(
@@ -701,6 +731,7 @@ def kda_bwd_fwd_h_flydsl(
         V // BV,
         N * H,
         torch.cuda.current_stream(),
+        specialization_key=kg.device.index,
     )
     return h, v_new
 
@@ -736,8 +767,8 @@ def chunk_kda_bwd_flydsl_full(
     Same arguments as the Triton ``chunk_delta_attn_bwd``; the caller checks
     ``kda_bwd_flydsl_supported`` first. With ``cu_seqlens`` (``B = 1``), chunks
     stop at sequence edges, every sequence has its own state (``initial_state``
-    / ``dht`` / ``dh0`` are ``[N, H, *, *]``), and tokens past
-    ``cu_seqlens[-1]`` get zero gradients, as in the Triton backward.
+    / ``dht`` / ``dh0`` are ``[N, H, *, *]``), and ``cu_seqlens[-1]`` must
+    be ``T`` (``kda_bwd_flydsl_supported`` sends other eager calls to Triton).
     Varlen calls can be captured in a CUDA / HIP graph (see ``_Varlen``): the
     replay is bit-exact vs eager for any ``cu_seqlens`` contents with the same
     N and T. ``prepare`` names the forward-recompute backend (see
@@ -905,6 +936,7 @@ def chunk_kda_bwd_flydsl_full(
             NT,
             NBH,
             stream,
+            specialization_key=dev.index,
         )
     else:
         _run_compiled(
@@ -921,6 +953,7 @@ def chunk_kda_bwd_flydsl_full(
             NT,
             NBH,
             stream,
+            specialization_key=dev.index,
         )
         _check("dav", dAqk=dAqk, dv=dv)
         timer.mark("dav")
@@ -967,6 +1000,7 @@ def chunk_kda_bwd_flydsl_full(
             N * H,
             fwd_h_dhu_workgroups(N * H, dhu_bv, _NUM_XCDS),
             stream,
+            specialization_key=dev.index,
         )
     else:
         _run_compiled(
@@ -1012,6 +1046,7 @@ def chunk_kda_bwd_flydsl_full(
             float(scale),
             N * H,
             stream,
+            specialization_key=dev.index,
         )
     _check("dhu", dh=dh, dh0=dh0, dv2=dv2)
     timer.mark("dhu")
@@ -1032,6 +1067,7 @@ def chunk_kda_bwd_flydsl_full(
             NT,
             NBH,
             stream,
+            specialization_key=dev.index,
         )
 
     dq = alloc(B, T, H, K, **f32)
@@ -1074,6 +1110,7 @@ def chunk_kda_bwd_flydsl_full(
         NT,
         NBH,
         stream,
+        specialization_key=dev.index,
     )
     _check("wy_dqkg", dq=dq, dk=dk, dv=dv, dg=dg, db=db, dAkk=dAkk)
     timer.mark("wy_dqkg")
@@ -1125,6 +1162,7 @@ def chunk_kda_bwd_flydsl_full(
         NT,
         NBH,
         stream,
+        specialization_key=dev.index,
     )
     _check("intra", dq=dq2, dk=dk2, dg=dg2, db=db2)
     timer.mark("intra")
@@ -1158,6 +1196,7 @@ def chunk_kda_bwd_flydsl_full(
         NT,
         NBH,
         stream,
+        specialization_key=dev.index,
     )
     _check("gate_cumsum", dg=dg_out, dA_part=dA_part, db_part=db_part)
     timer.mark("gate_cumsum")
@@ -1244,6 +1283,8 @@ def chunk_kda_bwd_flydsl(
         is_varlen=cu_seqlens is not None,
         dtype=q.dtype,
         B=B,
+        cu_seqlens=cu_seqlens,
+        T=q.shape[1],
     ):
         out = chunk_kda_bwd_flydsl_full(
             do,
