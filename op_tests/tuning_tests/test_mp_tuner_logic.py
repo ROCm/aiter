@@ -568,7 +568,7 @@ class TestWorkerErrorRatio(unittest.TestCase):
             return 0.25
 
         values = torch.ones(4, device="cuda")
-        _, _, err, *_ = tuner.worker(
+        result = tuner.worker(
             0,
             "info",
             lambda x: (x * 2, x * 3),
@@ -577,8 +577,12 @@ class TestWorkerErrorRatio(unittest.TestCase):
             ref=(values, values),
             compare_fn=compare,
         )
-        self.assertEqual(err, 0.25)
         self.assertEqual(calls, [(2, 2)])
+        # Its error goes through the worker's usual result: above the default
+        # tolerance of 0.05 the candidate is a mismatch.
+        self.assertIsInstance(result, tuner._Candidate)
+        self.assertEqual(result.err_ratio, 0.25)
+        self.assertEqual(result.status, "mismatch")
         self.assertTrue(
             tuner._compares_whole_output(functools.partial(compare, msg="m"))
         )

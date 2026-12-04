@@ -326,9 +326,9 @@ def _v2_gen_ep(
 ):
     """mxfp4_v2_tune_utils.gen() with EP routing (see _ep_route).
 
-    Builds only the fields the flydslv2 tasks read. ``topk_ids`` holds global
-    expert ids for the sort; the torch references use ``local_topk_ids``, where
-    remote routes and padding rows are -1.
+    Builds the fields the flydslv2 tasks read, with the same references as gen().
+    ``topk_ids`` holds global expert ids for the sort; the torch references use
+    ``local_topk_ids``, where remote routes and padding rows are -1.
     """
     torch.manual_seed(0)
     inp = torch.randn((token, model_dim), dtype=dtypes.bf16) / 10
@@ -372,16 +372,6 @@ def _v2_gen_ep(
         situ_linear_beta=situ_linear_beta,
     )
     ref1 = ref1_fp32.to(dtypes.bf16)
-    ref2 = torch_moe_stage2(
-        ref1,
-        w1_deq,
-        w2_deq,
-        topk_weights,
-        local_topk_ids,
-        dtype=dtypes.bf16,
-        quant_type=QuantType.No,
-        doweight=True,
-    )
     # Stage 2 reads the quantized intermediate (populate_v2_intermediate_from_ref).
     a2_ref_q, a2_ref_scale = _v2u.quant_a(
         ref1.contiguous().view(token * topk, inter_dim), adtype
@@ -414,7 +404,6 @@ def _v2_gen_ep(
     return {
         "ref1": ref1,
         "ref1_fp32": ref1_fp32,
-        "ref2": ref2,
         "ref2_quantized": ref2_quantized,
         "topk_ids": topk_ids,
         "topk_weights": topk_weights,
