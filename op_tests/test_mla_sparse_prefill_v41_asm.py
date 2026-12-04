@@ -997,14 +997,22 @@ class TestV41Capability:
 
 def _attention_case(n=3, csa_rows=65, swa_rows=128, no_sink=False):
     data = _make_inputs_v41(
-        n, 64, csa_rows, swa_rows, topk=0, window=128, prefix_fp4=True, seed=17
+        n,
+        64,
+        csa_rows,
+        swa_rows,
+        topk=0,
+        window=128 if swa_rows else 0,
+        prefix_fp4=True,
+        seed=17,
     )
     inputs = {
         key: value.contiguous() if isinstance(value, torch.Tensor) else value
         for key, value in data["kernel"].items()
     }
     if no_sink:
-        inputs["attn_sink"] = data["ref"]["attn_sink"] = None
+        inputs["attn_sink"] = None
+        data["ref"]["attn_sink"] = torch.full_like(data["ref"]["attn_sink"], -math.inf)
     reference = _ref_mla_sparse_prefill_fp8(**data["ref"], softmax_scale=_SCALE)
     return inputs, reference
 
