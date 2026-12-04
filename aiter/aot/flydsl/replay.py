@@ -97,11 +97,6 @@ from aiter.aot.flydsl.common import (
 
 # Jobs one worker replays in turn: they share tuned-table loads and kernels.
 _JOBS_PER_WORKER = 16
-# The same for a replay of the rows alone (``--rows-only``), which a process
-# waits for: a run is replayed in turn, and a trace takes from under a second
-# to over ten, so a run of 16 slow rows outlasts every other one. Short runs
-# leave more of them than workers, which the pool hands out as workers finish.
-_ROWS_ONLY_JOBS_PER_WORKER = 2
 _MAX_REASONS = 10
 
 
@@ -452,27 +447,48 @@ def _replay_batch(
     }
 
 
+def _kind(job: dict) -> str:
+    """What a job replays besides its size: rows of one kind are one shape
+    under one kernelName, and mostly request the same kernels."""
+    cells = {k: v for k, v in job.items() if k not in ("m", "m_low", "tuned")}
+    return repr(sorted(cells.items()))
+
+
 def _batches(jobs: list[dict], rows_only: bool = False) -> list[list[dict]]:
     """Jobs in runs of at most ``_JOBS_PER_WORKER``, neighbours (which share
     kernels and tuned-table lookups) together, runs in a stable shuffle so
     that no two workers start on the same kernels. A run holds one CU count:
     host code may cache what it reads of the device for the life of the
-    process, which a worker replaying another CU count would then read. A
-    replay of the rows alone makes runs of ``_ROWS_ONLY_JOBS_PER_WORKER``,
-    and of one job where that leaves workers idle."""
+    process, which a worker replaying another CU count would then read.
+
+    A replay of the rows alone, which a process waits for, first runs one
+    job of each kind (:func:`_kind`) on its own: those build nearly every
+    entry, a build takes from under a second to over twenty, and a run is
+    replayed in turn, so two slow ones in a run would set the time of the
+    whole replay. The other rows mostly find their entry built and take
+    milliseconds each; they follow in full runs, as each run costs a fork of
+    this process."""
     cu_num = lambda job: int(job.get("cu_num") or 0)
     ordered = sorted(jobs, key=lambda job: (cu_num(job), repr(sorted(job.items()))))
-    size = _JOBS_PER_WORKER
-    if rows_only:
-        workers = get_max_workers(len(jobs))
-        size = max(1, min(_ROWS_ONLY_JOBS_PER_WORKER, -(-len(jobs) // workers)))
-    batches = [
-        run[start : start + size]
-        for run in (list(g) for _, g in itertools.groupby(ordered, key=cu_num))
-        for start in range(0, len(run), size)
-    ]
-    batches.sort(key=lambda batch: zlib.crc32(repr(batch[0]).encode()))
-    return batches
+
+    def runs(some: list[dict], size: int) -> list[list[dict]]:
+        found = [
+            run[start : start + size]
+            for run in (list(g) for _, g in itertools.groupby(some, key=cu_num))
+            for start in range(0, len(run), size)
+        ]
+        found.sort(key=lambda batch: zlib.crc32(repr(batch[0]).encode()))
+        return found
+
+    if not rows_only:
+        return runs(ordered, _JOBS_PER_WORKER)
+    seen: set = set()
+    first, others = [], []
+    for job in ordered:
+        kind = (cu_num(job), _kind(job))
+        (others if kind in seen else first).append(job)
+        seen.add(kind)
+    return runs(first, 1) + runs(others, _JOBS_PER_WORKER)
 
 
 def replay_arch(

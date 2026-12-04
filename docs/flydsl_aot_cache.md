@@ -195,7 +195,7 @@ shape and M's first request building its own
 process of its own, in the worker pool a build's replay uses,
 
 ```
-python -m aiter.aot.flydsl.gemm --csv <table> --rows-only --only cu_num=<cu>
+python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --rows-only --only cu_num=<cu>
 ```
 
 and waits for it, so the serving process never enters `COMPILE_ONLY`. The

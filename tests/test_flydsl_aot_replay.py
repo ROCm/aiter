@@ -1160,18 +1160,28 @@ def test_only_keeps_the_jobs_with_the_cells():
     assert replay._only(jobs, ["n=64", "k=128", "cu_num=256"]) == jobs[:1]
 
 
-def test_only_a_rows_only_replay_makes_short_runs(monkeypatch):
-    jobs = [{"kernel_name": "launch", "m": m} for m in range(40)]
-    # A build's runs do not follow the worker count.
-    for workers in (2, 64):
-        monkeypatch.setattr(replay, "get_max_workers", lambda count: workers)
-        assert sorted(len(batch) for batch in replay._batches(jobs)) == [8, 16, 16]
-    # A replay of the rows alone, which a process waits for: runs of 2, and
-    # of 1 where that would leave workers idle.
-    monkeypatch.setattr(replay, "get_max_workers", lambda count: 8)
-    assert {len(batch) for batch in replay._batches(jobs, True)} == {2}
-    monkeypatch.setattr(replay, "get_max_workers", lambda count: 64)
-    assert {len(batch) for batch in replay._batches(jobs, True)} == {1}
+def test_a_rows_only_replay_runs_one_job_of_each_kind_alone_first(monkeypatch):
+    kinds = [{"kernel_name": f"k{i}", "n": 64} for i in range(3)]
+    jobs = [{**kind, "m": m} for kind in kinds for m in range(1, 21)]
+    # A build's runs: neighbours together, whatever the worker count.
+    assert sorted(len(batch) for batch in replay._batches(jobs)) == [12, 16, 16, 16]
+    # A replay of the rows alone, which a process waits for: the jobs that
+    # build the entries each on their own and first, the other rows of their
+    # kinds, which find them built, in full runs.
+    batches = replay._batches(jobs, True)
+    assert [len(batch) for batch in batches[:3]] == [1, 1, 1]
+    assert {batch[0]["kernel_name"] for batch in batches[:3]} == {"k0", "k1", "k2"}
+    assert sorted(len(batch) for batch in batches[3:]) == [9, 16, 16, 16]
+    assert sorted(j["m"] for batch in batches for j in batch) == sorted(
+        j["m"] for j in jobs
+    )
+    # A kind is of one CU count: host code may cache what it reads of it.
+    mixed = [
+        {"kernel_name": "k", "cu_num": cu, "m": m} for cu in (80, 256) for m in (1, 2)
+    ]
+    batches = replay._batches(mixed, True)
+    assert [len(batch) for batch in batches] == [1, 1, 1, 1]
+    assert all(len({j["cu_num"] for j in batch}) == 1 for batch in batches)
 
 
 def test_rows_only_replays_no_smaller_size(monkeypatch):
@@ -1251,11 +1261,14 @@ def test_warm_up_replays_a_table_once_and_stamps_it(warm_up_env, tmp_path):
     assert aot_warm_up.warm_up(_GEMM, table)
     assert aot_warm_up.warm_up(_GEMM, table)
     [(command, env)] = warm_up_env.commands
-    assert command[1:] == ["-m", _GEMM, "--csv", table, "--rows-only"] + [
+    assert command[1:] == ["-m", _GEMM, "--arch", "gfx950", "--csv", table] + [
+        "--rows-only",
         "--only",
         "cu_num=256",
     ]
-    assert env["GPU_ARCHS"] == "gfx950" and env[aot_warm_up.ENV] == "0"
+    # The replay process of the arch: aiter imported for it, the GPUs hidden.
+    assert env["GPU_ARCHS"] == "gfx950" and env["AITER_AOT_REPLAY"] == "1"
+    assert env["HIP_VISIBLE_DEVICES"] == "" and env[aot_warm_up.ENV] == "0"
     assert env["AITER_FLYDSL_AOT_CACHE_DIR"] == str(tmp_path / "aot")
 
     # Another process finds the stamp, and so does a lookup that names the
@@ -1267,6 +1280,7 @@ def test_warm_up_replays_a_table_once_and_stamps_it(warm_up_env, tmp_path):
     aot_warm_up.warm_up(_GEMM, table, gfx="gfx942", cu_num=80)
     assert warm_up_env.commands[-1][0][-1] == "cu_num=80"
     assert warm_up_env.commands[-1][1]["GPU_ARCHS"] == "gfx942"
+    assert warm_up_env.commands[-1][0][3:5] == ["--arch", "gfx942"]
     warm_up_env.path.write_text("gfx,cu_num,M,N,K\ngfx950,256,1,64,128\n")
     warm_up_env.new_process()
     aot_warm_up.warm_up(_GEMM, table)

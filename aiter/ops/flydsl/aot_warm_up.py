@@ -8,7 +8,8 @@ calls :func:`warm_up` with its replay module (``aiter.aot.flydsl.gemm``) and
 the table it reads. The first call for a table runs that module's replay of
 the table's rows of this GPU's arch and CU count, in a process of its own::
 
-    python -m aiter.aot.flydsl.gemm --csv <table> --rows-only --only cu_num=<cu>
+    python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --rows-only \\
+        --only cu_num=<cu>
 
 and waits for it. The replay runs the op's own host code on FakeTensors under
 ``COMPILE_ONLY`` with the GPUs hidden, in the worker pool a build's replay
@@ -179,18 +180,19 @@ def _stamped(stamp: Path) -> bool:
 
 
 def _replay(module_name: str, csv_path: str, arch: str, only: str, stamp: Path) -> None:
+    from aiter.aot.flydsl.common import replay_env
+
     from .aot_cache import cache_root
 
-    command = [sys.executable, "-m", module_name, "--csv", csv_path]
-    command += ["--rows-only", "--only", only]
-    env = dict(os.environ)
-    env.update(
-        {
-            "GPU_ARCHS": arch,
-            "AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()),
-            ENV: "0",
-        }
-    )
+    # The replay process of the arch itself, not the command line that starts
+    # one per arch: that one imports aiter and reads the table only to start
+    # this one, some seconds a waiting lookup need not pay. It reads the
+    # tables this process reads (it inherits ``AITER_CONFIG_*``) with the
+    # GPUs hidden, and ends with this process.
+    command = [sys.executable, "-m", module_name, "--arch", arch]
+    command += ["--csv", csv_path, "--rows-only", "--only", only]
+    env = replay_env(arch)
+    env.update({"AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()), ENV: "0"})
     log = stamp.with_suffix(".log")
     started = time.time()
     timeout = float(os.environ.get(_TIMEOUT_ENV, "1800"))
