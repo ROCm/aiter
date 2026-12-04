@@ -1,10 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import sys as _sys
+
+if __name__ == "__main__" and "--sim-gemm12" in _sys.argv[1:]:
+    from mega_gemm12_fuse_sim.bench import main as _sim_gemm12_main
+
+    raise SystemExit(
+        _sim_gemm12_main([arg for arg in _sys.argv[1:] if arg != "--sim-gemm12"])
+    )
+
 import argparse
 import csv
 import math
 import os
+from collections import Counter
 from functools import partial
 from itertools import product
 from pathlib import Path
@@ -1507,6 +1517,786 @@ def test_fmoe_ep_mxfp4(
     return ret
 
 
+def _check_local_compute(ref, out, msg):
+    """Account for the BF16 reference's rounding before the second MX quant."""
+    ref, out = ref.float(), out.float()
+    assert torch.isfinite(ref).all() and torch.isfinite(out).all(), msg
+    row_rel_l2 = (ref - out).norm(dim=1) / ref.norm(dim=1).clamp_min(1e-12)
+    err = checkAllclose(
+        torch.zeros_like(row_rel_l2),
+        row_rel_l2,
+        atol=0.1,
+        rtol=0,
+        tol_err_ratio=0,
+        msg=f"{msg}: per-token relative L2",
+    )
+    assert err == 0, f"{msg}: max row relative L2={row_rel_l2.max().item()}"
+    diff = _calc_diff(ref, out)
+    assert diff < 0.01, f"{msg}: logits_diff={diff} exceeds 0.01"
+    return diff
+
+
+def _megamoe_local_geometry(token, model_dim, inter_dim, E, topk, ep, shared_E, rank):
+    """`token` is global; shared experts are local replicas, not global routes."""
+    counts = _ep_token_counts(token, ep)
+    if E < 1 or E % ep or not 1 <= topk <= E or shared_E < 0:
+        raise ValueError("E must be divisible by ep, 1 <= topk <= E, shared_E >= 0")
+    if min(counts) < 1:
+        raise ValueError("megamoe_local_compute requires at least one token per rank")
+    if min(model_dim, inter_dim) < 1 or model_dim % 128 or inter_dim % 128:
+        raise ValueError("hidden/inter dimensions must be positive multiples of 128")
+    if not 0 <= rank < ep:
+        raise ValueError(f"rank={rank} out of range [0,{ep})")
+    return counts, E // ep, E // ep + shared_E
+
+
+def _make_local_token_route(grouped, recv_ids, recv_wts, expert_mask, g1, g2, quant_a1):
+    """Replay the production LUT, bucket route and psum/remap into fixed buffers."""
+    from aiter.ops.flydsl import moe_kernels
+    from aiter.ops.flydsl.kernels.moe_route_maps import MAX_ROUTE_BUCKETS
+    from aiter.ops.flydsl.kernels.tensor_shim import (
+        _run_compiled,
+        current_stream_arg,
+        ptr_arg,
+    )
+
+    device = recv_ids.device
+    E = int(g1.keywords["n_experts"])
+    align = max(g1.keywords["tile_m"], g2.keywords["tile_m"])
+    numel = recv_ids.numel()
+    max_m = max(align, (numel + align - 1) // align * align)
+    if expert_mask.numel() > 1024:
+        raise ValueError("local token route supports at most 1024 global expert slots")
+    lut = torch.empty_like(expert_mask)
+    counter = torch.empty(E, dtype=torch.int32, device=device)
+    nvt = torch.full((1,), recv_ids.shape[0], dtype=torch.int32, device=device)
+    nvr = quant_a1.keywords["num_valid_routes"]
+    if nvr is None:
+        nvr = torch.full((1,), numel, dtype=torch.int32, device=device)
+    gather_w = torch.empty_like(recv_wts, dtype=dtypes.bf16)
+    topids = quant_a1.keywords["topids_to_rows"]
+    psum = g1.args[5]
+    assert psum.data_ptr() == g2.args[5].data_ptr(), "GEMMs must share the route psum"
+    starts = torch.empty_like(counter)
+    total = torch.empty_like(nvt)
+    row_to_token = quant_a1.keywords.get("row_to_token")
+    if row_to_token is None:
+        row_to_token = torch.empty(0, dtype=torch.int32, device=device)
+    empty = torch.empty(0, dtype=torch.int32, device=device)
+    lut_exe = grouped._get_compiled_g2l_lut(
+        max_experts=512 if expert_mask.numel() <= 512 else 1024, clear_counter=True
+    )
+    use_lds = (
+        os.environ.get("AITER_FLYDSL_ROUTE_G2L_LDS", "1") in ("1", "true", "True")
+        and E <= MAX_ROUTE_BUCKETS
+    )
+    route_exe = (
+        moe_kernels._get_compiled_route_g2l_lds("bf16", direct_mask=False)
+        if use_lds
+        else moe_kernels._get_compiled_topids_to_rows_g2l("bf16")
+    )
+    remap_exe = grouped._get_compiled_contiguous_psum_remap()
+
+    def route():
+        # LUT build also resets the route counter and computes nvt * topk.
+        _run_compiled(
+            lut_exe,
+            ptr_arg(expert_mask),
+            ptr_arg(lut),
+            ptr_arg(counter),
+            ptr_arg(nvt),
+            ptr_arg(nvr),
+            expert_mask.numel(),
+            E,
+            recv_ids.shape[1],
+            current_stream_arg(),
+        )
+        args = [
+            ptr_arg(recv_ids),
+            ptr_arg(lut),
+            ptr_arg(counter),
+            ptr_arg(topids),
+            ptr_arg(recv_wts),
+            ptr_arg(gather_w),
+            ptr_arg(nvr),
+            numel,
+            max_m,
+            E,
+            (numel + 255) // 256,
+        ]
+        if use_lds:
+            args.extend((ptr_arg(empty), 0))
+        _run_compiled(route_exe, *args, current_stream_arg())
+        _run_compiled(
+            remap_exe,
+            ptr_arg(counter),
+            ptr_arg(topids),
+            ptr_arg(starts),
+            ptr_arg(psum),
+            ptr_arg(total),
+            numel,
+            E,
+            max_m,
+            align,
+            ptr_arg(nvr),
+            ptr_arg(row_to_token),
+            recv_ids.shape[1],
+            current_stream_arg(),
+        )
+
+    return route, counter
+
+
+def _identify_local_moe_kernels(stages):
+    """Probe names/counts only; reported times come from the whole-MoE perftest."""
+    symbols = {}
+    for stage, work in stages.items():
+        with torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                torch.profiler.ProfilerActivity.CUDA,
+            ]
+        ) as prof:
+            for fn in work[0]:
+                fn()
+            torch.cuda.synchronize()
+        symbols[stage] = Counter(e.name for e in _gpu_events(prof))
+        for name, count in symbols[stage].items():
+            print(
+                f"[megamoe-local-kernel-name] {stage} calls={count}: {name}", flush=True
+            )
+    flat = [name for names in symbols.values() for name in names]
+    if len(flat) != len(set(flat)):
+        raise RuntimeError(
+            "GPU kernel names overlap across stages; attribution is ambiguous"
+        )
+    return symbols
+
+
+def _perftest_local_moe(call, symbols, num_warmup, num_iters):
+    """Collect the profiler used inside run_perftest, with identical sample filtering."""
+    import aiter.test_common as test_common
+    import pandas as pd
+
+    original = test_common.get_trace_perf
+    records = []
+
+    def collect(prof, iterations, warm_iter=1):
+        us = float(original(prof, iterations, warm_iter=warm_iter))
+        columns = [
+            "name",
+            "self_cpu_time_total",
+            "self_device_time_total",
+            "device_type",
+            "device_index",
+        ]
+        df = pd.DataFrame(
+            [[getattr(e, key, None) for key in columns] for e in prof.events()],
+            columns=columns,
+        )
+        gpu = df[df.device_type.astype(str).str.contains("DeviceType.CUDA")]
+        expected = Counter(
+            {name: n for names in symbols.values() for name, n in names.items()}
+        )
+        counts = Counter(gpu.name)
+        if counts != Counter({name: n * iterations for name, n in expected.items()}):
+            raise RuntimeError(
+                f"Incomplete/unexpected profiler kernels: {counts}; expected {expected}"
+            )
+        dropped, dropped_num = test_common.post_process_data(df, iterations, warm_iter)
+        valid_iters = iterations - dropped_num
+        if valid_iters <= 0:
+            raise RuntimeError("run_perftest retained no complete iterations")
+        kept = df.drop(dropped)
+        kept = kept[kept.device_type.astype(str).str.contains("DeviceType.CUDA")]
+        durations = kept.groupby("name").self_device_time_total.sum() / valid_iters
+        sample = {
+            stage: float(durations[list(names)].sum())
+            for stage, names in symbols.items()
+        }
+        sample["compute_total"] = us
+        if not math.isclose(
+            sum(sample[s] for s in symbols), us, rel_tol=1e-8, abs_tol=1e-6
+        ):
+            raise RuntimeError("Per-kernel totals disagree with run_perftest")
+        records.append((sample, durations.to_dict(), valid_iters))
+        return us
+
+    # The benchmark is single-threaded. Restore this test-process-only observer
+    # even when timing or kernel-count validation fails; production files are untouched.
+    test_common.get_trace_perf = collect
+    try:
+        out, _ = run_perftest(
+            call,
+            num_warmup=num_warmup,
+            num_iters=num_iters,
+            num_rotate_args=1,
+            use_cuda_event=False,
+            testGraph=False,
+        )
+    finally:
+        test_common.get_trace_perf = original
+    if len(records) != 1:
+        raise RuntimeError(f"Expected one run_perftest profiler, got {len(records)}")
+    return out, records[0]
+
+
+@benchmark()
+def test_megamoe_local_compute(
+    token,
+    model_dim,
+    inter_dim,
+    E,
+    topk,
+    ep=4,
+    shared_E=1,
+    ep_rank=0,
+    layers=1,
+    seed=0,
+    num_warmup=5,
+    num_iters=20,
+    repeats=3,
+    acc_verify=1,
+    bench_mode="graph",
+):
+    """Single-GPU, stage-wise compute workload of one rank of MegaMoE.
+
+    Reuse the multi-GPU benchmark's routing generator and source-rank seeds.
+    Quantize only this rank's source tokens in the measured workload; remote
+    quantization and deduplicated receive are prepared outside timing. Token
+    route and A preshuffle run inside the measured MoE. Reuse grouped GEMM launchers, including GEMM1's
+    activation/requantization, and the BF16 slot-reduce kernel. Combine consumes
+    all source-token slots, including simulated remote contributions.
+
+    Activations, local weights and remote contributions are frozen fixtures.
+    This is not the native STREAM scheduler, a residual/RMSNorm layer chain,
+    a communication benchmark, or an exact numerical replay of four ranks.
+    """
+    from aiter.benchmark_data_init import fill, make_generator
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.combine import (
+        _make_combine_direct_reduce,
+        combine_direct_reduce_blocks,
+    )
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+    from aiter.ops.quant import dynamic_per_group_scaled_quant
+    from op_tests.multigpu_tests.bench_mega_moe import (
+        make_routings,
+        make_shared_weights,
+        shared_dispatch_routings,
+    )
+
+    counts, routed_E, local_E = _megamoe_local_geometry(
+        token, model_dim, inter_dim, E, topk, ep, shared_E, ep_rank
+    )
+    if layers != 1:
+        raise ValueError("megamoe_local_compute simulates one layer; use --layers 1")
+    if num_warmup < 0 or num_iters < 2 or repeats < 1:
+        raise ValueError("repeats >= 1, warmup >= 0 and iters >= 2 are required")
+    if bench_mode not in ("kernel", "graph"):
+        raise ValueError("megamoe_local_compute supports kernel or graph timing")
+    if os.environ.get("AITER_MOE_EXPERT_BALANCE", "false").lower() == "true":
+        raise ValueError(
+            "megamoe_local_compute reproduces non-balanced uniform routing"
+        )
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    dtype = dtypes.bf16
+    source_tokens = counts[ep_rank]
+    source_offset = sum(counts[:ep_rank])
+    slots_per_token = topk + shared_E
+    first_expert = ep_rank * local_E
+    last_expert = first_expert + local_E
+    expert_mask = torch.zeros(E + ep * shared_E, dtype=dtypes.i32, device=dev)
+    expert_mask[first_expert:last_expert] = 1
+
+    # These are independently seeded source fixtures, not 4x this rank's tokens.
+    src = torch.cat(
+        [
+            fill(
+                (ct, model_dim),
+                "norm",
+                make_generator(1000 + rank + seed, dev),
+                dtype=dtype,
+                device=dev,
+            )
+            for rank, ct in enumerate(counts)
+        ]
+    )
+    src_q = torch.empty((token, model_dim // 2), dtype=dtypes.fp4x2, device=dev)
+    src_s = torch.empty((token, model_dim // 32), dtype=dtypes.fp8_e8m0, device=dev)
+    source_quant = []
+    all_routes = []
+    offset = 0
+    for rank, ct in enumerate(counts):
+        quant = partial(
+            dynamic_per_group_scaled_quant,
+            src_q[offset : offset + ct],
+            src[offset : offset + ct],
+            src_s[offset : offset + ct],
+            32,
+            shuffle_scale=False,
+        )
+        quant()  # Remote A quant is setup only; timed quant is source_quant[ep_rank].
+        source_quant.append(quant)
+        all_routes.append(
+            shared_dispatch_routings(
+                make_routings(
+                    layers,
+                    ct,
+                    E,
+                    topk,
+                    dev,
+                    4242 + 100 * rank + seed,
+                    expert_balance=False,
+                    routing="uniform",
+                ),
+                routed_E,
+                rank,
+                shared_E,
+            )
+        )
+        offset += ct
+
+    if acc_verify:
+        q_ref, s_ref = per_1x32_f4_quant(
+            src[source_offset : source_offset + source_tokens], shuffle=False
+        )
+        for label, ref, got in (
+            ("payload", q_ref, src_q[source_offset : source_offset + source_tokens]),
+            ("scale", s_ref, src_s[source_offset : source_offset + source_tokens]),
+        ):
+            err = checkAllclose(
+                ref.view(torch.uint8).float(),
+                got.view(torch.uint8).float(),
+                rtol=0,
+                atol=0,
+                tol_err_ratio=0,
+                msg=f"source A quant {label}",
+            )
+            assert err == 0, f"source A quant {label}: {err:.2%} mismatched bytes"
+        del q_ref, s_ref
+
+    # Only local weights are needed. Same distribution and amplitude as MegaMoE;
+    # local weight bits need not equal a slice of its global random weight set.
+    w1, w2, sw1, sw2 = make_shared_weights(
+        routed_E,
+        model_dim,
+        inter_dim,
+        dtype,
+        dev,
+        n_shared=shared_E,
+        seed=70000 + seed,
+        data_dist="norm",
+    )
+    if shared_E:
+        w1 = torch.cat((w1, sw1))
+        w2 = torch.cat((w2, sw2))
+    w1_q, w1_s = _per_1x32_mxfp4_quant(w1)
+    w2_q, w2_s = _per_1x32_mxfp4_quant(w2)
+    del w1, w2, sw1, sw2
+    w1_a = moe_shuffle_weight(
+        w1_q.view(torch.uint8), experts_cnt=local_E, is_guinterleave=True, gate_up=True
+    )
+    w2_a = shuffle_weight(w2_q.view(torch.uint8), layout=(16, 16))
+    w1_as = moe_shuffle_scale(
+        w1_s.contiguous(), experts_cnt=local_E, is_guinterleave=True, gate_up=True
+    )
+    w2_as = moe_shuffle_scale(w2_s.contiguous(), experts_cnt=local_E)
+    reduce = _make_combine_direct_reduce(
+        experts_per_token=slots_per_token,
+        hidden_dim=model_dim,
+        slot_stride_nbytes=model_dim * 2,
+        add_shared=False,
+    )
+
+    def combine(slots, out):
+        _run_compiled(
+            reduce,
+            slots.data_ptr(),
+            out.data_ptr(),
+            source_tokens,
+            0,
+            combine_direct_reduce_blocks(model_dim, source_tokens),
+            current_stream_arg(),
+        )
+
+    stages = {
+        name: []
+        for name in (
+            "quant_a",
+            "token_route",
+            "a_preshuffle",
+            "gemm1",
+            "gemm2",
+            "combine",
+        )
+    }
+    layer_checks, loads, gemm_configs, route_checks = [], [], [], []
+    for layer in range(layers):
+        ids = torch.cat([routes[layer][0] for routes in all_routes])
+        wts = torch.cat([routes[layer][1] for routes in all_routes])
+        valid = (ids >= first_expert) & (ids < last_expert)
+        keep = valid.any(dim=1)
+        recv_ids, recv_wts = ids[keep].contiguous(), wts[keep].contiguous()
+        # Index packed storage as bytes: torch's sub-byte/scale dtypes need not
+        # implement boolean indexing even though their storage is one byte.
+        recv_q = src_q.view(torch.uint8)[keep].contiguous().view(dtypes.fp4x2)
+        recv_s = src_s.view(torch.uint8)[keep].contiguous().view(dtypes.fp8_e8m0)
+        local_ids = torch.where(valid[keep], recv_ids - first_expert, -1)
+        rows = torch.bincount((ids[valid] - first_expert).long(), minlength=local_E)
+        row_counts = rows.tolist()
+        routed_rows, shared_rows = sum(row_counts[:routed_E]), sum(
+            row_counts[routed_E:]
+        )
+        assert row_counts[routed_E:] == [source_tokens] * shared_E
+        loads.append(
+            dict(
+                recv_tokens=int(keep.sum()),
+                routed_rows=routed_rows,
+                shared_rows=shared_rows,
+                expert_rows=row_counts,
+            )
+        )
+        print(
+            f"[megamoe-local-load] layer={layer + 1} rank={ep_rank} "
+            f"source_tokens={source_tokens} recv_tokens={loads[-1]['recv_tokens']} "
+            f"routed_rows={routed_rows} shared_rows={shared_rows} "
+            f"routed_expert_rows_min/max={min(row_counts[:routed_E])}/"
+            f"{max(row_counts[:routed_E])}",
+            flush=True,
+        )
+        launches = []
+        previous = grouped.kernel_bench_callable
+        grouped.kernel_bench_callable = launches
+        try:
+            local_out = fused_moe(
+                recv_q,
+                w1_a,
+                w2_a,
+                recv_wts,
+                recv_ids,
+                expert_mask=expert_mask,
+                activation=ActivationType.Silu,
+                gate_mode=GateMode.INTERLEAVE.value,
+                quant_type=QuantType.per_1x32,
+                quant_dtype_a=dtypes.fp4x2,
+                dtype=dtype,
+                w1_scale=w1_as,
+                w2_scale=w2_as,
+                a1_scale=recv_s,
+                doweight_stage1=False,
+                stage2_scatter=None,
+            )
+        finally:
+            grouped.kernel_bench_callable = previous
+        launchers = dict(launches)
+        if not {"quant_a1", "gemm1", "gemm2"} <= launchers.keys():
+            raise RuntimeError(f"Missing grouped A4W4 launchers: {list(launchers)}")
+        g1, g2 = launchers["gemm1"], launchers["gemm2"]
+        if g1.keywords.get("stage1_act", 0) == 0:
+            raise RuntimeError("GEMM1 activation must be enabled for this workload")
+        if not g1.keywords.get("stage1_quant_out", 0) and "quant_a2" not in launchers:
+            raise RuntimeError(
+                "GEMM1 must include the intermediate activation quantization"
+            )
+        g1_work = [g1] + ([launchers["quant_a2"]] if "quant_a2" in launchers else [])
+        token_route, route_counter = _make_local_token_route(
+            grouped, recv_ids, recv_wts, expert_mask, g1, g2, launchers["quant_a1"]
+        )
+        route_checks.append((route_counter, row_counts))
+        config = {
+            stage: {
+                key: fn.keywords.get(key)
+                for key in (
+                    "tile_m",
+                    "tile_n",
+                    "tile_k",
+                    "num_buffers",
+                    "persistent_workers",
+                    "cluster_m",
+                    "cluster_n",
+                    "a_preshuffled",
+                    "stage1_quant_out",
+                )
+            }
+            for stage, fn in (("gemm1", g1), ("gemm2", g2))
+        }
+        gemm_configs.append(config)
+        if layer == 0:
+            print(f"[megamoe-local-kernels] standalone grouped: {config}", flush=True)
+
+        # Gather is verification only. It must not replace the source rank's
+        # full combine: this GPU computes only a subset of those source routes.
+        gather = partial(
+            grouped.flydsl_moe_gather_reduce,
+            g2.args[0],
+            launchers["quant_a1"].keywords["topids_to_rows"],
+            torch.where(valid[keep], recv_wts, 0).to(dtype).contiguous(),
+            out=local_out,
+        )
+        ref = None
+        if acc_verify:
+            a2 = torch_moe_stage1(
+                recv_q,
+                w1_q,
+                w2_q,
+                recv_wts,
+                local_ids,
+                dtype=dtype,
+                activation=ActivationType.Silu,
+                quant_type=QuantType.per_1x32,
+                a1_scale=recv_s,
+                w1_scale=w1_s,
+            )
+            a2_q, a2_s = per_1x32_f4_quant(a2.reshape(-1, inter_dim), shuffle=False)
+            ref = torch_moe_stage2(
+                a2_q.view(recv_ids.shape[0], slots_per_token, inter_dim // 2),
+                w1_q,
+                w2_q,
+                recv_wts,
+                local_ids,
+                dtype=dtype,
+                quant_type=QuantType.per_1x32,
+                w2_scale=w2_s,
+                a2_scale=a2_s,
+            )
+            del a2, a2_q, a2_s
+            _check_local_compute(ref, local_out, f"layer {layer + 1} GEMM1+GEMM2")
+
+        # Fill all nine source slots, not just routes computed on this GPU.
+        # Remote contributions are frozen synthetic BF16 values, weighted once.
+        slots = fill(
+            (source_tokens * slots_per_token, model_dim),
+            "norm",
+            make_generator(90000 + seed + layer, dev),
+            dtype=dtype,
+            device=dev,
+        ).view(source_tokens, slots_per_token, model_dim)
+        source_wts = wts[source_offset : source_offset + source_tokens]
+        for k in range(slots_per_token):
+            slots[:, k] = (slots[:, k].float() * source_wts[:, k, None]).to(dtype)
+        combined = torch.empty((source_tokens, model_dim), dtype=dtype, device=dev)
+        combine_call = partial(combine, slots, combined)
+        combine_call()  # Compile before graph capture.
+        stages["quant_a"].append([source_quant[ep_rank]])
+        stages["token_route"].append([token_route])
+        stages["a_preshuffle"].append([launchers["quant_a1"]])
+        stages["gemm1"].append(g1_work)
+        stages["gemm2"].append([g2])
+        stages["combine"].append([combine_call])
+        layer_checks.append((gather, ref, slots, combined))
+
+    def replay_all():
+        for layer in range(layers):
+            for work in stages.values():
+                for fn in work[layer]:
+                    fn()
+
+    replay_all()
+    torch.cuda.synchronize()
+    symbols = _identify_local_moe_kernels(stages)
+    # Name probes reroute the inputs; restore the complete chain before capture.
+    replay_all()
+    torch.cuda.synchronize()
+    call = replay_all
+    graph = None
+    if bench_mode == "graph":
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replay_all()
+        call = graph.replay
+    samples = []
+    kernel_samples = []
+    for repeat in range(repeats):
+        _, (sample, kernel_us, valid_iters) = _perftest_local_moe(
+            call, symbols, num_warmup, num_iters
+        )
+        for name, us in sample.items():
+            if not math.isfinite(us) or us <= 0:
+                raise RuntimeError(f"Invalid {name} time: {us}")
+        print(
+            f"[megamoe-local-bench] repeat={repeat + 1}/{repeats} us/layer={sample}",
+            flush=True,
+        )
+        samples.append(sample)
+        kernel_samples.append(kernel_us)
+
+    # Select by whole-MoE latency so the displayed breakdown and its total come
+    # from the same run. For even repeat counts, average the two middle runs.
+    order = sorted(range(repeats), key=lambda i: samples[i]["compute_total"])
+    selected = order[(repeats - 1) // 2 : repeats // 2 + 1]
+    summary = {
+        name: sum(samples[i][name] for i in selected) / len(selected)
+        for name in samples[0]
+    }
+    kernel_summary = {
+        name: sum(kernel_samples[i][name] for i in selected) / len(selected)
+        for name in kernel_samples[0]
+    }
+
+    max_diff = 0.0
+    if acc_verify:
+        for counter, expected_counts in route_checks:
+            err = checkAllclose(
+                torch.tensor(expected_counts, dtype=torch.float32, device=dev),
+                counter.float(),
+                rtol=0,
+                atol=0,
+                tol_err_ratio=0,
+                msg="token route expert counts",
+            )
+            assert err == 0, "token route changed the effective expert workload"
+        for layer, (gather, ref, slots, combined) in enumerate(layer_checks):
+            max_diff = max(
+                max_diff,
+                _check_local_compute(
+                    ref, gather(), f"layer {layer + 1} replay GEMM1+GEMM2"
+                ),
+            )
+            # Match the production combine's FP32 addition order and BF16 cast.
+            combine_ref = torch.zeros(
+                (source_tokens, model_dim), dtype=torch.float32, device=dev
+            )
+            for k in range(slots_per_token):
+                combine_ref.add_(slots[:, k].float())
+            err = checkAllclose(
+                combine_ref.to(dtype).float(),
+                combined.float(),
+                rtol=0,
+                atol=0,
+                tol_err_ratio=0,
+                msg=f"layer {layer + 1} BF16 combine",
+            )
+            assert err == 0, f"layer {layer + 1} combine: {err:.2%} mismatches"
+    rows_mean = (
+        sum(load["routed_rows"] + load["shared_rows"] for load in loads) / layers
+    )
+    # Useful GEMM FLOPs plus combine additions; quant/activation arithmetic is
+    # excluded. Logical tensor bytes are not measured HBM traffic.
+    weight_bytes = local_E * (3 * model_dim * inter_dim) * (0.5 + 1 / 32)
+    flops = {
+        "quant_a": 0,
+        "gemm1": 4 * rows_mean * model_dim * inter_dim,
+        "gemm2": 2 * rows_mean * model_dim * inter_dim,
+        "combine": source_tokens * model_dim * slots_per_token,
+    }
+    traffic = {
+        "quant_a": source_tokens * model_dim * (2 + 0.5 + 1 / 32),
+        "gemm1": weight_bytes * 2 / 3
+        + rows_mean * (model_dim * (0.5 + 1 / 32) + inter_dim * (0.5 + 1 / 32)),
+        "gemm2": weight_bytes / 3
+        + rows_mean * (inter_dim * (0.5 + 1 / 32) + model_dim * 2),
+        "combine": source_tokens * model_dim * (slots_per_token + 1) * 2,
+    }
+    flops["compute_total"], traffic["compute_total"] = sum(flops.values()), sum(
+        traffic.values()
+    )
+    ret = dict(
+        gfx=get_gfx_runtime(),
+        source_tokens=source_tokens,
+        global_dispatch_E=E + ep * shared_E,
+        local_E=local_E,
+        combine_topk=slots_per_token,
+        expert_rows_mean=rows_mean,
+        logits_diff=max_diff if acc_verify else None,
+        accuracy="passed" if acc_verify else "disabled",
+        timing_scope="whole single-layer MoE; route/preshuffle included; no communication/norm/residual",
+        samples=samples,
+        summary_repeats=[i + 1 for i in selected],
+        layer_loads=loads,
+        gemm_configs=gemm_configs,
+        kernel_timings=[
+            dict(
+                stage=stage,
+                kernel=name,
+                calls=count,
+                us=kernel_summary[name],
+            )
+            for stage, names in symbols.items()
+            for name, count in names.items()
+        ],
+        valid_profile_iters=valid_iters,
+    )
+    for name in (*stages, "compute_total"):
+        us = summary[name]
+        ret[f"{name} us/layer"] = us
+        ret[f"{name} TFLOPS"] = flops[name] / us / 1e6 if name in flops else None
+        # Metadata routing and A layout traffic are not modelled by the old
+        # four-stage byte formula; do not report a misleading whole-MoE TB/s.
+        ret[f"{name} TB/s"] = (
+            traffic[name] / us / 1e6
+            if name in traffic and name != "compute_total"
+            else None
+        )
+        ret[f"{name} err"] = 0 if acc_verify else None
+    return ret
+
+
+def _print_megamoe_local_summary(rows):
+    """Keep configuration out of the stage table; preserve full-precision results."""
+    stages = (
+        ("A quant", "quant_a"),
+        ("Token route", "token_route"),
+        ("A preshuffle", "a_preshuffle"),
+        ("GEMM1", "gemm1"),
+        ("GEMM2", "gemm2"),
+        ("combine", "combine"),
+        ("Compute total", "compute_total"),
+    )
+    for case, row in enumerate(rows, 1):
+        diff = row.get("logits_diff")
+        accuracy = row["accuracy"].upper()
+        if diff is not None:
+            accuracy += f" (max logits_diff={diff:.3e})"
+        lines = [
+            f"MegaMoE local compute: case {case}/{len(rows)}",
+            f"  {row['gfx']} | EP={row['ep']} rank={row['ep_rank']} | "
+            f"T/rank={row['source_tokens']} global_T={row['token']}",
+            f"  H={row['model_dim']} I={row['inter_dim']} | "
+            f"routed E={row['E']} topk={row['topk']} shared/rank={row['shared_E']} | "
+            f"local E={row['local_E']} combine topk={row['combine_topk']}",
+            f"  layers={row['layers']} warmup={row['num_warmup']} iters={row['num_iters']} "
+            f"repeats={row['repeats']} seed={row['seed']} mode={row['bench_mode']}",
+            f"  Effective expert rows/layer (mean): {row['expert_rows_mean']:.3f}",
+            f"  Accuracy: {accuracy}",
+            "",
+            "| Stage         | us/layer |    TFLOPS |   TB/s |",
+            "|:--------------|---------:|----------:|-------:|",
+        ]
+        for label, name in stages:
+            us = row[f"{name} us/layer"]
+            tflops = row[f"{name} TFLOPS"]
+            bandwidth = row[f"{name} TB/s"]
+            tflops_text = (
+                "-" if name == "quant_a" or tflops is None else f"{tflops:.3f}"
+            )
+            bandwidth_text = "-" if bandwidth is None else f"{bandwidth:.3f}"
+            lines.append(
+                f"| {label:<13} | {us:8.3f} | {tflops_text:>9} | {bandwidth_text:>6} |"
+            )
+        lines.extend(
+            [
+                "",
+                "GEMM1 includes activation + A2 quant.",
+                "Timing: aiter.run_perftest / torch.profiler; one layer per invocation.",
+                "Breakdown uses the run(s) selected by the median whole-MoE latency: "
+                + ", ".join(map(str, row["summary_repeats"]))
+                + ". All stages use the same retained iterations.",
+                "Token route includes global-to-local LUT, expert buckets and psum/remap.",
+                "Scope: frozen fixtures; receive/communication and norm/residual excluded.",
+                "TFLOPS: useful GEMM FLOPs + combine additions; TB/s: logical tensor bytes.",
+            ]
+        )
+        lines.append("\nPer-kernel breakdown (us/layer, calls/layer):")
+        for kernel in row.get("kernel_timings", []):
+            lines.append(
+                f"  {kernel['stage']}: {kernel['us']:.3f} us, {kernel['calls']} call(s): "
+                f"{kernel['kernel']}"
+            )
+        logger.info("\n%s", "\n".join(lines))
+
+
 def _print_ep_summary(name, rows):
     if not rows:
         return
@@ -1515,7 +2305,14 @@ def _print_ep_summary(name, rows):
 
         # Symbols and individual samples are already printed above the table.
         df = pd.DataFrame(rows).drop(
-            columns=["samples", "gemm1_kernel", "gemm2_kernel"], errors="ignore"
+            columns=[
+                "samples",
+                "gemm1_kernel",
+                "gemm2_kernel",
+                "layer_loads",
+                "gemm_configs",
+            ],
+            errors="ignore",
         )
         logger.info("%s summary (markdown):\n%s", name, df.to_markdown(index=False))
     except ImportError:
@@ -1544,7 +2341,7 @@ def main(argv=None):
             "g1u1_a8w4_mxfp4",
             "g1u1_a4w4_mxfp4",
         ],
-        help="Select test names, or ep_csv to sweep grouped EP CSV rows.",
+        help="Select test names, ep_csv, or megamoe_local_compute (single-GPU compute).",
     )
     parser.add_argument(
         "-d", "--dtype", type=dtypes.str2Dtype, nargs="*", default=[dtypes.bf16]
@@ -1629,10 +2426,35 @@ def main(argv=None):
         nargs="+",
         default=None,
         help="kernel: isolated GEMMs; fused: eager MOE; graph: replay one complete MOE capture.\n"
-        "Default: graph for atom; legacy follows AITER_EP_KERNEL_BENCH.",
+        "Default: graph for atom; legacy follows AITER_EP_KERNEL_BENCH.\n"
+        "megamoe_local_compute: graph captures one layer; all timings use run_perftest/profiler.",
     )
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--iters", type=int, default=101)
+    parser.add_argument(
+        "--fused-shared-experts",
+        "--fused_shared_experts",
+        type=int,
+        nargs="+",
+        default=[1],
+        help="Local shared replicas per rank, for megamoe_local_compute.",
+    )
+    parser.add_argument(
+        "--layers",
+        type=int,
+        nargs="+",
+        choices=[1],
+        default=[1],
+        help="megamoe_local_compute simulates one layer (no residual/RMSNorm).",
+    )
+    parser.add_argument(
+        "--acc-verify",
+        "--acc_verify",
+        type=int,
+        choices=[0, 1],
+        default=1,
+        help="Validate all stages of megamoe_local_compute; default: 1.",
+    )
     parser.add_argument(
         "--repeats",
         type=int,
@@ -1704,6 +2526,60 @@ def main(argv=None):
             return
         run_ep_csv(args)
         _print_ep_summary("EP MXFP4", summary_table)
+        return
+
+    if "megamoe_local_compute" in args.test:
+        if len(args.test) != 1:
+            parser.error("megamoe_local_compute must be selected alone")
+        if gpu_arch != "gfx1250":
+            logger.warning(
+                "megamoe_local_compute requires gfx1250, got %s; skipping", gpu_arch
+            )
+            return
+        if (
+            args.ep_mode != "real"
+            or args.running_tokens_across_dp is not None
+            or args.arena_rows is not None
+            or args.const_init is not None
+            or args.swiglu_limit is not None
+            or args.trace_dir is not None
+            or args.input_mode != ["legacy"]
+        ):
+            parser.error(
+                "megamoe_local_compute uses evenly split, random uniform MegaMoE fixtures"
+            )
+        if args.bench_mode and "fused" in args.bench_mode:
+            parser.error("megamoe_local_compute supports --bench-mode kernel or graph")
+        rows = [
+            test_megamoe_local_compute(
+                m,
+                hdim,
+                idim,
+                args.expert,
+                args.topk,
+                ep=ep,
+                shared_E=shared,
+                ep_rank=0 if rank is None else rank,
+                layers=layers,
+                seed=args.seed,
+                num_warmup=args.warmup,
+                num_iters=args.iters,
+                repeats=args.repeats,
+                acc_verify=args.acc_verify,
+                bench_mode=mode,
+            )
+            for m, hdim, idim, ep, shared, rank, layers, mode in product(
+                args.token,
+                args.hidden_dim,
+                args.inter_dim,
+                args.expert_parallelism,
+                args.fused_shared_experts,
+                args.ep_rank,
+                args.layers,
+                args.bench_mode or ["graph"],
+            )
+        ]
+        _print_megamoe_local_summary(rows)
         return
 
     legacy_tests = {
