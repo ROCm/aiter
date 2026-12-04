@@ -2535,6 +2535,7 @@ def test_relu2_gate_only_regression():
 
     for token in (1, 16, 32, 64, 128):
         dispatched.clear()
+        get_2stage_cfgs.cache_clear()
         _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
         try:
             torch.manual_seed(0)
@@ -2556,6 +2557,7 @@ def test_relu2_gate_only_regression():
             )
         finally:
             _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
+            get_2stage_cfgs.cache_clear()
         assert dispatched, (
             f"{token=}: expected the legacy ck_moe_stage1 path to be used for "
             f"gate-only no-quant BF16 Relu2, but it was never dispatched"
@@ -2690,6 +2692,11 @@ def test_relu2_fp8_per_tensor_regression():
 
     for token in (1, 16, 32, 64, 128):
         dispatched.clear()
+        # get_2stage_cfgs is lru_cache'd and returns a stage1 functools.partial
+        # bound to whichever ck_moe_stage1 symbol was live when that cache key
+        # was first populated. Clear it before patching so a cache hit cannot
+        # carry a stale (or stale-tracking) partial across test runs.
+        get_2stage_cfgs.cache_clear()
         _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
         try:
             torch.manual_seed(0)
@@ -2712,6 +2719,9 @@ def test_relu2_fp8_per_tensor_regression():
             )
         finally:
             _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
+            # Clear again so a later caller's cache lookup re-resolves against
+            # the real ck_moe_stage1, not our tracking wrapper.
+            get_2stage_cfgs.cache_clear()
         assert dispatched, (
             f"{token=}: expected ck_moe_stage1 to be dispatched for static "
             f"per-tensor FP8 Relu2 at the production NemotronH-120B-A12B-FP8 "
