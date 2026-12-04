@@ -62,8 +62,11 @@ from .gemm2 import (
 )
 from .mega_moe_config import (
     FUSED_QUANTS,
+    K26_INTER_DIM,
+    K26_MODEL_DIM,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
+    SMALL_M_ONLY_LAYOUTS,
     MegaMoEConfig,
     fused_layout_supported,
     fused_quant,
@@ -2814,9 +2817,11 @@ _SH_HEAD1, _SH_HEAD2, _SH_CNT = 16, 16 + 8 * 16, 16 + 16 * 16
 _SH_TILE_ROWS = (32, 64, 128)
 
 
-# Chunks of 3 n-major GEMM2 units keep consecutive m-blocks of one n-block together for W2 reuse while short
+# Chunks of n-major GEMM2 units keep consecutive m-blocks of one n-block together for W2 reuse while short
 # enough to narrow the per-CTA drain tail; the kernel takes them only when the received rows warrant it.
-LARGE_M_G2_CHUNK = 3
+# Keyed by (model_dim, inter_dim); other layouts take LARGE_M_G2_CHUNK_DEFAULT.
+LARGE_M_G2_CHUNK = {(K26_MODEL_DIM, K26_INTER_DIM): 2}
+LARGE_M_G2_CHUNK_DEFAULT = 3
 
 
 def large_m_kernel_specs(
@@ -3931,11 +3936,10 @@ def compile_mega_moe_stage1(
                         buf_copy_store(work_head_rsrc, fx.Int32(shard * 16),
                             fx.Int32(1 << 28 if G2_EARLY_K and shard == G2_EARLY_SHARD and not G1_XCDN else 0))
                     buf_copy_store(ptr_buf_tensor(a_work_tail, fx.Int32), fx.Int32(0), fx.Int32(0))
-                if const_expr(G1_TEAM or G1_XCDN):
-                    if tid < fx.Int32(8 * 16):
-                        buf_copy_store(ptr_buf_tensor(a_work_head, fx.Int32), tid, fx.Int32(0))
                     if const_expr(not DISP_EARLY_HIST):
                         buf_copy_store(ptr_buf_tensor(a_group_done, fx.Int32), fx.Int32(0), fx.Int32(0))
+                if const_expr(G1_TEAM or G1_XCDN) and tid < fx.Int32(8 * 16):
+                    buf_copy_store(ptr_buf_tensor(a_work_head, fx.Int32), tid, fx.Int32(0))
                 # Rank-local G1 completion entries and G2 claim heads restart every launch; they are
                 # cleared before the gate so no CTA of this launch can observe stale values.
                 ctr_rsrc = ptr_buf_tensor(addr_mtile_ctr, fx.Int32)
@@ -5575,10 +5579,13 @@ class LargeMRuntime:
         if not fused_layout_supported(
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
             experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit),
-        ) or max_tok_per_rank not in LARGE_M_MTPRS:
+        ) or max_tok_per_rank not in LARGE_M_MTPRS or (
+            world_size, experts // world_size, model_dim, inter_dim
+        ) in SMALL_M_ONLY_LAYOUTS:
             raise ValueError(
                 "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
-                f"DeepSeek-V4.1-Flash, swiglu_limit=10) and a max_tok_per_rank in {LARGE_M_MTPRS}"
+                "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 Kimi-K2.6 A8W4 without a SwiGLU clamp; not a "
+                f"small-input-only layout) and a max_tok_per_rank in {LARGE_M_MTPRS}"
             )
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -6159,7 +6166,7 @@ class LargeMRuntime:
             "fused_args": (self._fused_mtile_ctr.data_ptr(), *s2_args),
             "fused_combine": c_spec,
             "fused_combine_args": c_args,
-            "fused_g2_chunk": LARGE_M_G2_CHUNK,
+            "fused_g2_chunk": LARGE_M_G2_CHUNK.get((self.model_dim, self.inter_dim), LARGE_M_G2_CHUNK_DEFAULT),
         }
         return s1, kw
 

@@ -172,8 +172,15 @@ def kernel_name_ksplit(name):
 
     flydsl_mxpsh_* / flydsl_bmm_mxfp8_mfma_*: their ``_sk<N>``. flydsl_mxfp8_8w_*: 1 without ``_ns<N>``; with it
     (N > 1) the tail columns' K is split through an FP32 workspace and a reduce, another order: 0.
+    flydsl_mxfp8_4w_*: 1 (the kernel has no K split).
     """
     name = str(name)
+    if name.startswith("flydsl_mxfp8_4w_"):
+        from aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave import (
+            parse_mxfp8_4wave_kernel_name,
+        )
+
+        return 1 if parse_mxfp8_4wave_kernel_name(name) is not None else 0
     if name.startswith("flydsl_mxfp8_8w_"):
         from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import (
             parse_mxfp8_8wave_kernel_name,

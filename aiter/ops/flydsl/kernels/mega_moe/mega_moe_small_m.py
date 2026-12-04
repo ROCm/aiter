@@ -590,13 +590,13 @@ def _plan_counts(a_running, lane, fz_epr, fz_cap, fz_tile_m, count_cm=0, sources
     return chunks, total_tiles, routed_rows, max_count, overflow_count, no_overflow
 
 
-def _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, stream_w=False):
+def _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, fz_k, stream_w=False):
     """Low 32 bits of the plan word: num_valid, plus the row-count bits of _PLAN_CACHED_W_BIT /
     _PLAN_FP8_ROWS_BIT (``stream_w``: the routed rows never pick the cached-weight bodies, only a hot expert does)."""
     nv_flag = no_overflow.select(total_tiles * fx.Int32(fz_tile_m), fx.Int32(0))
     cached_w = hot_expert if stream_w else hot_expert | (routed_rows >= fx.Int32(_CACHED_W_MIN_ROWS))
     nv_flag = nv_flag | cached_w.select(fx.Int32(1 << _PLAN_CACHED_W_BIT), fx.Int32(0))
-    return nv_flag | (hot_expert | (routed_rows >= fx.Int32(_FP8_ROWS_MIN_ROWS))).select(
+    return nv_flag | (hot_expert | (routed_rows >= fx.Int32(_fp8_rows_min_rows(fz_k)))).select(
         fx.Int32(1 << _PLAN_FP8_ROWS_BIT), fx.Int32(0)
     )
 
@@ -610,8 +610,8 @@ def _interleaved_rows(count, num_tiles):
 
 @flyc.jit
 def emit_direct_fixed_slot_finalize(
-    *, fz_npes, fz_epr, fz_cap, fz_tile_m, addr_disp, parity, expected, plan_nv, uniform=False, running_half=None,
-    stream_w=False, local_counts=False, fz_mtpr=0,
+    *, fz_npes, fz_epr, fz_cap, fz_tile_m, fz_k, addr_disp, parity, expected, plan_nv, uniform=False,
+    running_half=None, stream_w=False, local_counts=False, fz_mtpr=0,
 ):
     """Publish this rank's plan flag as soon as every source published to it.
 
@@ -645,7 +645,7 @@ def emit_direct_fixed_slot_finalize(
             a_running, lane, fz_epr, fz_cap, fz_tile_m, sources=fz_npes if local_counts else 0, fz_mtpr=fz_mtpr)
         hot_expert = max_count >= fx.Int32(_HOT_EXPERT_MIN_ROWS)
         if lane == fx.Int32(0):
-            nv_flag = _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, stream_w)
+            nv_flag = _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, fz_k, stream_w)
             comm_ops.store_i64_global_system(
                 plan_nv[0], (fx.Int64(plan_nv[1]) << fx.Int64(32)) | fx.Int64(nv_flag))
     fx.barrier()
@@ -924,7 +924,9 @@ def _use_direct_fixed_slot(npes, experts_per_rank, max_tokens_per_rank, cap, til
     if tile_m <= 0 or max_tokens_per_rank <= 0:
         return False
     required_cap = ((npes * max_tokens_per_rank + tile_m - 1) // tile_m) * tile_m
-    return (npes, experts_per_rank) in ((8, 48), (4, 96), (2, 192)) and cap == required_cap
+    return (npes, experts_per_rank) in (
+        (8, 48), (8, 16), (4, 96), (2, 192)
+    ) and cap == required_cap
 
 
 # fmt: off
@@ -934,6 +936,7 @@ def compile_mega_moe_stage1(
     *, model_dim: int, inter_dim: int, experts_per_rank: int, fuse_npes: int, fuse_topk: int,
     fuse_cap: int, fuse_mtpr: int, fuse_scale_dim: int, fused: tuple, sort_block_m: int = 64,
     tile_n: int = 256, num_waves: int = 4, grid_mult: int = 2, waves_per_eu_hint: int = 2, num_cu: int = 256,
+    bf16_rows_always: bool = False, en_order: int = 0,
     num_dispatch_cu: int = 32, b_nt: int = 3, swiglu_limit: float = 0.0,
     g2_early: tuple = (0, 0), head_uniform: bool = False, g2_epi_lean: int = 0, direct_done: int = 0,
     tok_done: bool = False, tok_counters: bool = False, bf16_head_tokens: int = 0, stream_w: bool = False,
@@ -999,7 +1002,9 @@ def compile_mega_moe_stage1(
     fz_tile_m = int(sort_block_m)
     assert fz_cap % fz_tile_m == 0, f"fuse_cap({fz_cap}) % tile_m({fz_tile_m}) != 0"
     if not _use_direct_fixed_slot(fz_npes, fz_epr, fz_mtpr, fz_cap, fz_tile_m):
-        raise ValueError("small-input stage1 needs the EP8/48-, EP4/96- or EP2/192-expert fixed-slot layout")
+        raise ValueError(
+            "small-input stage1 needs the EP8/48-, EP8/16-, EP4/96- or EP2/192-expert fixed-slot layout"
+        )
     fz_total_experts = fz_npes * fz_epr
     # local_counts: see emit_direct_fixed_slot_payload's send_cnt. An expert's slots are then grouped by source rank.
     LOCAL_COUNTS = bool(local_counts)
@@ -1105,6 +1110,12 @@ def compile_mega_moe_stage1(
     G1_PAIR = bool(g1_pair)
     assert not G1_PAIR or (N_MAJOR and G2_EARLY_K > 0 and sort_block_m == 64)
     assert G2_EARLY_K == 0 or (G2_EARLY_K >= 2 and 0 < G2_EARLY_P < 16)
+    # en_order (FusedStage1Knobs.en_order): bit 1 runs the GEMM1 units, bit 2 the GEMM2 units, of the run of one
+    # expert's m-tiles that lies wholly inside an XCD's slice in (expert, n)-major order, so the m-tiles of the run
+    # read each weight tile at about the same time (same L2) instead of a row of n-tiles apart; bit 4 reads the
+    # weights of such grouped units through the cache. A reordering of the units: every tile computes as before.
+    # bf16_rows_always (FusedStage1Knobs.bf16_rows_always): every rank sends BF16 GEMM2 rows.
+    assert 0 <= en_order < 8, "en_order takes bits 1, 2 and 4"
 
     @fx.struct
     class SharedStorage:
@@ -1126,6 +1137,7 @@ def compile_mega_moe_stage1(
         f"{f'_g2l{g2_epi_lean}' if g2_epi_lean else ''}"
         f"{'_hu' if head_uniform else ''}{f'_dn{direct_done}' if direct_done else ''}"
         f"{'_td' if tok_done else ''}"
+        f"{'_b16ra' if bf16_rows_always else ''}{f'_en{en_order}' if en_order else ''}"
         f"{f'_ek{G2_EARLY_K}p{G2_EARLY_P}' if G2_EARLY_K else ''}"
         f"{'_stw' if stream_w else ''}"
         f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
@@ -1247,7 +1259,7 @@ def compile_mega_moe_stage1(
             )
         if owner:
             emit_direct_fixed_slot_finalize(
-                fz_npes=fz_npes, fz_epr=fz_epr, fz_cap=fz_cap, fz_tile_m=fz_tile_m, addr_disp=addr_disp,
+                fz_npes=fz_npes, fz_epr=fz_epr, fz_cap=fz_cap, fz_tile_m=fz_tile_m, fz_k=fz_k, addr_disp=addr_disp,
                 parity=payload_parity, expected=payload_expected,
                 plan_nv=(_disp_ptr(DispatchSlot.PLAN_NV), launch_epoch), uniform=head_uniform,
                 running_half=running_half, stream_w=stream_w, local_counts=LOCAL_COUNTS, fz_mtpr=fz_mtpr,
@@ -1325,6 +1337,34 @@ def compile_mega_moe_stage1(
 
                 pair = (pair_slot, pair_ok, m_tile + fx.Int32(1) < incl_e)
             return expert, expert * fx.Int32(fz_cap) + tile, rows, tiles_e, slot_of, pair
+
+        def expert_span(m_tile):
+            # [first m-tile, end m-tile) of the expert holding m_tile (the plan_lookup ballot).
+            expert = expert_ballot(incl_base, m_tile)
+            incl_e = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(plan_ptr(incl_base, expert))))
+            count_e = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(plan_ptr(count_base, expert))))
+            tiles_e = (count_e + fx.Int32(fz_tile_m - 1)) // fx.Int32(fz_tile_m)
+            return incl_e - tiles_e, incl_e
+
+        def en_remap(w, lo_flat, hi_flat, n_per_m):
+            # en_order: (expert, n)-major order inside the run of one expert's m-tiles that lies wholly in the
+            # slice [lo_flat, hi_flat) of the m-major unit space (n_per_m units an m-tile). A bijection on the
+            # run's units: the slice owns the same units and the m-tiles its ends cut keep their place.
+            # Returns (unit, m-tiles in the run or 1 outside one).
+            m = w // fx.Int32(n_per_m)
+            e_lo, e_hi = expert_span(m)
+            full_lo = (lo_flat + fx.Int32(n_per_m - 1)) // fx.Int32(n_per_m)
+            full_hi = hi_flat // fx.Int32(n_per_m)
+            a = (e_lo > full_lo).select(e_lo, full_lo)
+            b = (e_hi < full_hi).select(e_hi, full_hi)
+            g = b - a
+            inside = (m >= a) & (m < b) & (g >= fx.Int32(2))
+            gs = inside.select(g, fx.Int32(1))
+            ab = inside.select(a, m)
+            p = w - ab * fx.Int32(n_per_m)
+            n2 = p // gs
+            m2 = ab + p - n2 * gs
+            return inside.select(m2 * fx.Int32(n_per_m) + n2, w), gs
 
         ring_g1 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
@@ -1462,7 +1502,7 @@ def compile_mega_moe_stage1(
                 a_running, lane, fz_epr, fz_cap, fz_tile_m, count_cm=_SC0_SC1_CACHE,
                 sources=fz_npes if LOCAL_COUNTS else 0, fz_mtpr=fz_mtpr)
             hot_expert = max_count >= fx.Int32(_HOT_EXPERT_MIN_ROWS)
-            plan_low = _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, stream_w)
+            plan_low = _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, fz_k, stream_w)
             if const_expr(N_MAJOR):
                 plan_low = plan_low | hot_expert.select(fx.Int32(1 << _PLAN_SKEW_BIT), fx.Int32(0))
             for chunk in range_constexpr(plan_chunks):
@@ -1586,10 +1626,12 @@ def compile_mega_moe_stage1(
                     # All counts of this launch are in: rewind to 0 for the next launch.
                     comm_ops.atomic_add_agent(cnt_addr, fx.Int32(-N_TILES))
 
-        def _run_tile(work, mate=None):
+        def _run_tile(work, mate=None, use_cached=None):
             # A GEMM1 unit of one m-tile: the half-height body (at most half the rows), else the streamed or
-            # (cached_w) the cached-weight body. ``mate`` (g1_pair): the CTA also holds the next m-tile's unit of
-            # this column; when both are one expert's, one pair unit runs them (returns 1).
+            # (cached_w; en_order bit 4: use_cached) the cached-weight body. ``mate`` (g1_pair): the CTA also holds
+            # the next m-tile's unit of this column; when both are one expert's, one pair unit runs them (returns 1).
+            if const_expr(use_cached is None):
+                use_cached = cached_w
             m_tile = fx.Int32(rocdl.readfirstlane(T.i32, work // fx.Int32(N_TILES)))
             n_tile = fx.Int32(rocdl.readfirstlane(T.i32, work)) - m_tile * fx.Int32(N_TILES)
             expert, tile_row_base, rows, row_stride, slot_of, pair = plan_lookup(m_tile)
@@ -1602,7 +1644,7 @@ def compile_mega_moe_stage1(
 
             def run_full():
                 if const_expr(b_cache_modifier != 0):
-                    if cached_w != fx.Int32(0):
+                    if use_cached != fx.Int32(0):
                         run(ring_g1[0])
                     else:
                         run(ring_g1[b_cache_modifier])
@@ -1682,20 +1724,32 @@ def compile_mega_moe_stage1(
             fx.barrier()
             work = Vec(work_scratch_view.load())[0]
             has_work = (work < total_work).select(fx.Int32(1), fx.Int32(0))
+            g1_cached = None
+            if const_expr(en_order & 1):
+                # (A CTA without work looks up a unit of its slice and keeps its own.)
+                work_r, g1_grp = en_remap((has_work != fx.Int32(0)).select(work, shard_base), shard_base,
+                    shard_end, N_TILES)
+                en_work = has_work != fx.Int32(0)
+                if const_expr(N_MAJOR):
+                    # A rank with a hot expert keeps its n_major order.
+                    en_work = en_work & (skew == fx.Int32(0))
+                work = en_work.select(work_r, work)
+                if const_expr(en_order & 4):
+                    g1_cached = cached_w | (g1_grp >= fx.Int32(2)).select(fx.Int32(1), fx.Int32(0))
             # Same-XCD handoff: store completion puts the tile in the shared L2; the next work fetch
             # counts it and the last of the m-tile's N_TILES CTAs raises its ready epoch.
             if const_expr(G1_PAIR):
                 paired = fx.Int32(0)
                 work2 = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(work2_ptr).ir_value()))
                 if has_work != fx.Int32(0):
-                    paired = _run_tile(work, work2 == work + fx.Int32(N_TILES))
+                    paired = _run_tile(work, work2 == work + fx.Int32(N_TILES), g1_cached)
                     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     fx.barrier()
                 pend_m2 = (paired != fx.Int32(0)).select(work // fx.Int32(N_TILES) + fx.Int32(1), fx.Int32(-1))
                 carry = ((has_work != fx.Int32(0)) & (paired == fx.Int32(0))).select(work2, fx.Int32(-1))
             else:
                 if has_work != fx.Int32(0):
-                    _run_tile(work)
+                    _run_tile(work, use_cached=g1_cached)
                     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     fx.barrier()
             pend_m = (has_work != fx.Int32(0)).select(work // fx.Int32(N_TILES), fx.Int32(-1))
@@ -1725,7 +1779,8 @@ def compile_mega_moe_stage1(
         # A rank that receives many rows sends its GEMM2 rows as FP8: they halve the traffic it would otherwise
         # spend most of its GEMM2 sending; the other ranks keep BF16 rows.
         fp8_rows = (plan_low >> fx.Int32(_PLAN_FP8_ROWS_BIT)) & fx.Int32(1)
-        if const_expr(tok_done):
+        if const_expr(tok_done or bf16_rows_always):
+            # bf16_rows_always: every rank returns BF16 rows (the layout's staged route's return).
             fp8_rows = fx.Int32(0)
         tok_off = tok_reset = fx.Int64(0)
         if const_expr(tok_counters):
@@ -1761,7 +1816,9 @@ def compile_mega_moe_stage1(
                 wide_fp8=g2_wide_fp8)
             # fmt: on
 
-        def _run_g2(g2_m, g2_n):
+        def _run_g2(g2_m, g2_n, g2_cw=None):
+            if const_expr(g2_cw is None):
+                g2_cw = cached_w
             g2_m = fx.Int32(rocdl.readfirstlane(T.i32, g2_m))
             g2_n = fx.Int32(rocdl.readfirstlane(T.i32, g2_n))
             expert, tile_row_base, rows, row_stride, slot_of, _pair = plan_lookup(g2_m)
@@ -1787,7 +1844,7 @@ def compile_mega_moe_stage1(
             fx.barrier()
             # As in GEMM1, a rank that receives many rows reads W2 through the cache.
             def run_full():
-                if cached_w != fx.Int32(0):
+                if g2_cw != fx.Int32(0):
                     _g2_tail(g2_m, g2_n, ctx, w_ring, rows, packed, weight, 0)
                 else:
                     _g2_tail(g2_m, g2_n, ctx, w_ring, rows, packed, weight, 2)
@@ -1817,11 +1874,22 @@ def compile_mega_moe_stage1(
             g2_local = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(g2_scratch).ir_value()))
             if g2_local < g2_units:
                 g2_u = g2_base + g2_local
+                g2_cw = None
+                g2_pos = g2_u
                 if const_expr(N_MAJOR > 1):
                     if skew != fx.Int32(0):
-                        g2_u = _n_major_unit(g2_u, g2_base, g2_base + g2_units, g2_n_blocks)
+                        g2_u = _n_major_unit(g2_pos, g2_base, g2_base + g2_units, g2_n_blocks)
+                if const_expr(en_order & 2):
+                    g2_en, g2_grp = en_remap(g2_pos, g2_base, g2_base + g2_units, g2_n_blocks)
+                    if const_expr(N_MAJOR > 1):
+                        # A rank with a hot expert keeps its n_major order.
+                        g2_u = (skew != fx.Int32(0)).select(g2_u, g2_en)
+                    else:
+                        g2_u = g2_en
+                    if const_expr(en_order & 4):
+                        g2_cw = cached_w | (g2_grp >= fx.Int32(2)).select(fx.Int32(1), fx.Int32(0))
                 g2_m = g2_u // fx.Int32(g2_n_blocks)
-                _run_g2(g2_m, g2_u - g2_m * fx.Int32(g2_n_blocks))
+                _run_g2(g2_m, g2_u - g2_m * fx.Int32(g2_n_blocks), g2_cw)
             g2_active = g2_local < g2_units
             g2_fetch = fx.Int32(1)
 
@@ -1915,9 +1983,14 @@ _COMBINE_REDUCERS = 256
 # cached-weight ones, whose experts then span enough m-tiles to reuse their weights. Measured: cached loads
 # cost uniform routing at 384 tokens (2304 rows) and gain from 448 (2688).
 _CACHED_W_MIN_ROWS = 2560
+
+
 # Routed rows a rank receives from which its GEMM2 sends FP8 rows (1x32 E8M0 scales, the numerics of the main
-# path) to the combine instead of BF16: above the 3072 rows of uniform routing at 512 tokens.
-_FP8_ROWS_MIN_ROWS = 3584
+# path) to the combine instead of BF16: 512 rows above uniform routing at 512 tokens.
+def _fp8_rows_min_rows(topk: int) -> int:
+    return 512 * (int(topk) + 1)
+
+
 # Rows of a rank's largest expert from which the rank also takes both of the above: its rows sit in a few experts
 # (skewed routing), far above the 64-row average of uniform routing at 512 tokens.
 _HOT_EXPERT_MIN_ROWS = 256
@@ -1936,12 +2009,15 @@ def _kernel_knobs(config: MegaMoEConfig) -> dict:
     """compile_mega_moe_stage1's fused-kernel knobs of a config."""
     k1, k2 = config.fused_stage1, config.fused_stage2
     # fmt: off
-    return dict(  # noqa: C408
+    return dict(
         g2_early=(k2.early_k, k2.early_p if k2.early_k else 0), head_uniform=k1.head_uniform,
         g2_epi_lean=k1.g2_epi_lean, direct_done=k1.direct_done, tok_done=k1.tok_done, tok_counters=k1.tok_counters,
         bf16_head_tokens=k1.bf16_head_tokens, stream_w=k1.stream_w, n_major=k1.n_major,
         comb_fp8_flat=k2.comb_fp8_flat, local_counts=k1.local_counts, g1_pair=k1.g1_pair,
         g2_wide_fp8=k2.wide_fp8, n_major_halves=k1.n_major_halves, comb_hot_reducers=k2.comb_hot_reducers,
+        # (Passed only when set: the other configs keep their kernels' cache keys.)
+        **({"bf16_rows_always": True} if k1.bf16_rows_always else {}),
+        **({"en_order": k1.en_order} if k1.en_order else {}),
     )
     # fmt: on
 

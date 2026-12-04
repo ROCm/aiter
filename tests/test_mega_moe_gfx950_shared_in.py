@@ -143,6 +143,9 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, down, expecte
         # The 8-wave kernel's K split of its tail columns (an FP32 workspace and a reduce): another order.
         ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_2x8_ns4", 0),
         ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_4x4_ks2", 0),  # not an 8-wave name
+        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_nt", 1),
+        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd0", 1),
+        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_sk2", 0),  # not a 4-wave name
         (
             "flydsl_newfamily_t16x32x128_sk1",
             0,
