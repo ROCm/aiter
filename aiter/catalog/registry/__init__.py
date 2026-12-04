@@ -8,6 +8,13 @@ Importing ``aiter.catalog`` registers every declaration module listed here.
 """
 
 from ._common import DeviceInfo, NoTunables, Unsupported
+from ._input import (
+    TensorRole,
+    fields_with_roles,
+    op_input_dataclass,
+    tensor_field,
+    tensor_roles,
+)
 from ._instance_names import InstanceNames, instance_names
 from ._kernel import AnyKernelEntry, KernelEntry
 from ._operation import AnyOperationEntry, OperationEntry
@@ -28,9 +35,14 @@ __all__ = [
     "OperationCase",
     "OperationEntry",
     "OperationTestsEntry",
+    "TensorRole",
     "Unsupported",
+    "fields_with_roles",
     "get_operation",
     "instance_names",
+    "op_input_dataclass",
     "operations",
     "register_operation",
+    "tensor_field",
+    "tensor_roles",
 ]

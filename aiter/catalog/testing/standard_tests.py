@@ -13,7 +13,7 @@ from typing import Any
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from aiter.catalog.registry import KernelEntry, OperationEntry
+from aiter.catalog.registry import KernelEntry, OperationEntry, fields_with_roles
 from aiter.catalog.testing.signatures import VerifyOutputs
 from aiter.catalog.testing.tensors import (
     assign,
@@ -40,19 +40,33 @@ def matches_reference(
 def leaves_inputs_unchanged(
     kernel: KernelEntry, instance, case, op_input, verify_outputs: VerifyOutputs
 ) -> None:
+    """Fields with the ``"in"`` role are bit-identical after the launch."""
     copy = clone(op_input)
     kernel.run(copy, instance)
-    assert equal(copy, op_input), "the kernel wrote to its input"
+    after = fields_with_roles(copy, ["in"])
+    assert equal(
+        after, fields_with_roles(op_input, ["in"])
+    ), "the kernel wrote to its input"
 
 
 def does_not_alias_inputs(
     kernel: KernelEntry, instance, case, op_input, verify_outputs: VerifyOutputs
 ) -> None:
+    """No output shares memory with an input or scratch field; output buffers may."""
     copy = clone(op_input)
     output = kernel.run(copy, instance)
-    input_storages = {storage(t) for t in tensors(copy)}
+    read_only = fields_with_roles(copy, ["in", "scratch"])
+    input_storages = {storage(t) for t in tensors(read_only)}
     aliased = [t for t in tensors(output) if storage(t) in input_storages]
     assert not aliased, "an output shares memory with an input"
+
+
+def writes_into_given_outputs(
+    kernel: KernelEntry, instance, case, op_input, verify_outputs: VerifyOutputs
+) -> None:
+    _check_writes_into_given_outputs(
+        lambda x: kernel.run(x, instance), op_input, verify_outputs
+    )
 
 
 def is_deterministic(
@@ -89,6 +103,12 @@ def op_matches_reference(
     verify_outputs(op_input, op.run(clone(op_input)))
 
 
+def op_writes_into_given_outputs(
+    op: OperationEntry, case, op_input, verify_outputs: VerifyOutputs
+) -> None:
+    _check_writes_into_given_outputs(op.run, op_input, verify_outputs)
+
+
 def op_graph_capture(
     op: OperationEntry, case, op_input, verify_outputs: VerifyOutputs
 ) -> None:
@@ -122,6 +142,37 @@ def compiles_without_graph_breaks(
     expected = op.canonical_outputs(op_input, op.run(clone(op_input)))
     actual = op.canonical_outputs(op_input, compiled(clone(op_input)))
     assert equal(actual, expected)
+
+
+# Output buffers
+
+
+def _check_writes_into_given_outputs(
+    launch: Callable[[Any], Any], op_input, verify_outputs: VerifyOutputs
+) -> None:
+    """Given NaN-filled output buffers, the launch writes the right output into them.
+
+    Scratch fields are filled with NaN too, since their contents are
+    unspecified. Each given output buffer must be part of what the launch
+    returns, so a launch that allocates its own output and leaves the buffer
+    untouched fails.
+    """
+    given = [t for t in tensors(fields_with_roles(op_input, ["out"]))]
+    if not given:
+        raise unittest.SkipTest("the case passes no output buffer")
+
+    copy = clone(op_input)
+    poison(fields_with_roles(copy, ["out", "scratch"]))
+    output = launch(copy)
+    verify_outputs(op_input, output)
+
+    returned = {storage(t) for t in tensors(output)}
+    ignored = [
+        t
+        for t in tensors(fields_with_roles(copy, ["out"]))
+        if storage(t) not in returned
+    ]
+    assert not ignored, "an output buffer the caller gave is not the output returned"
 
 
 # Graph capture

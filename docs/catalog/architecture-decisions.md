@@ -56,7 +56,15 @@ input_to_shape, reference)` registers the public function itself
 (`aiter.rms_norm`), with:
 
 - `input_type`: a frozen dataclass whose fields are the function's parameters,
-  in order, with the same kinds, defaults and annotations;
+  in order, with the same kinds, defaults and annotations. A tensor field is
+  read-only unless `tensor_field(role)` gives it another role: `"out"`, a
+  caller's buffer the op writes, whose prior contents are unspecified;
+  `"in_out"`, read then written; or `"scratch"`, a workspace unspecified before
+  and after. A class with roles is declared with `@op_input_dataclass` rather than
+  `@dataclass(frozen=True)`: it checks that roles sit on tensor fields, and,
+  being a dataclass transform, keeps type checkers aware of which fields are
+  required. A fifth role, `"state"`, is reserved for bookkeeping and
+  synchronization buffers (see the open questions); it is not accepted yet;
 - `run(input) -> R`: calls the function with the input's fields;
 - `input_to_shape(input) -> Shape`: the input's shape, as kernels need it to
   say what they can serve;
@@ -253,12 +261,14 @@ cannot be detected fails at collection.
 | Test | Kind | Checks |
 | --- | --- | --- |
 | `matches_reference` | kernel | output passes `verify_outputs` |
-| `leaves_inputs_unchanged` | kernel | the input copy is bit-identical after the launch |
-| `does_not_alias_inputs` | kernel | no output tensor shares storage with an input tensor |
+| `leaves_inputs_unchanged` | kernel | the input fields (role `"in"`) are bit-identical after the launch |
+| `does_not_alias_inputs` | kernel | no output tensor shares storage with an input or scratch field; output buffers may |
+| `writes_into_given_outputs` | kernel | given NaN-filled output buffers, the output is right and is those buffers; skipped when a case passes none |
 | `is_deterministic` | kernel | two launches give bit-identical outputs |
 | `graph_capture` | kernel | a captured launch replayed on new input values is right for them |
 | `on_side_stream` | kernel | a launch on a side stream right after its inputs are written there matches |
 | `op_matches_reference` | op | the public op's output passes `verify_outputs` |
+| `op_writes_into_given_outputs` | op | as `writes_into_given_outputs`, through the public op |
 | `op_graph_capture` | op | as `graph_capture`, through the public op |
 | `fake_matches_real` | op | the fake implementation predicts shape, dtype, device and stride |
 | `compiles_without_graph_breaks` | op | `torch.compile(fullgraph=True)` matches eager |
@@ -370,9 +380,23 @@ depth for other directories, and run both through pytest.
 - **Meta-device checks.** Checking `input_to_shape`, instance types and that
   every case is served by some kernel needs inputs; cases that use a
   `torch.Generator` cannot build them on the meta device.
-- **Per-field input metadata** (which fields are outputs, which may be
-  re-laid out) would allow standard tests for poisoned output buffers and
-  strided inputs.
+- **The `"state"` tensor role** is reserved for buffers that hold
+  bookkeeping or synchronization state: semaphores, tile counters, tickets,
+  epoch flags. They must be initialised in a specific way before a launch
+  (usually zero-filled, so tests must not fill them with NaN, which would make
+  a kernel waiting on them spin forever), and their contents after the launch
+  are not part of the result. Kernels use them in two ways that a role has to
+  tell apart: most restore the buffer to its initial value at the end of the
+  launch (split-K semaphores and tile counters), which tests can check; others
+  advance it on every launch and never reset it (epoch counters), where a reset
+  between launches is itself a bug. The details (how initialisation is
+  declared, how restoration is declared and checked) are to be decided when the
+  first operation that exposes such a buffer as a parameter enters the catalog;
+  most such buffers are hidden inside the wrappers today.
+- **More per-field input metadata.** Tensor roles (decision 2) say which
+  fields are outputs, scratch or read and written. Which fields may be re-laid
+  out, or which values are in range, would allow standard tests for strided
+  and out-of-range inputs.
 - **Per-kernel opt-out** of a single test (a kernel with a shared workspace and
   the side-stream test, for example) has no mechanism yet.
 - **The reference is not cached** across the tests of a case.
