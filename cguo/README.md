@@ -320,7 +320,7 @@ v2 时 causal 和 non-causal 差距很大（hd256 non-causal 1.01×，hd256 caus
    - QK：每个 lane 持有 8 个连续的 d 元素，K 用 16 字节的 LDS 读，MFMA 指令数减半。
    - PV：k 维是 key。Sᵀ 累加器给出的是 `{g*4..+3} ∪ {16+g*4..+3}` 这 8 个 key，V 侧按同样的 key 排列读取即可（对 key 求和与顺序无关），P 仍然不需要重排。
 2. **Vᵀ 操作数改用 `ds_read_b64_tr_b16`**（FlyDSL 中为 `fx.rocdl.cdna4.LDSReadTrans16_64b`），替换每条 MFMA 的 8 次 `ds_read_u16`。**已完成（v2）**：每轮 V 的 LDS 读从 128 次标量读变成 32 次转置读，V 写进 LDS 的方式不变。相对 v1 提速 1.10–1.28×，hd256 non-causal 提速 1.88× 并追平 CK。
-   - 还没验证的猜想：转置读时，相邻行在 bank 上有重叠。把 V 的行 padding 从 8 改成 16 个元素，可能让每半个 wave 的读取不再冲突，留到第 6 步一起做。
+   - 当时的猜想（转置读时相邻行在 bank 上有重叠）已在第 6 步实测确认：v5 之后的 XOR swizzle 下，V 的转置读有 2 路冲突。
 3. **放大 tile，对齐 CK**。**已完成（v4）**：hd128 默认 `block_m=128`，即 4 个 wave × 32 行、32x32x16 MFMA；hd256 默认 `block_m=64`；`block_n=64`。
    - **为什么选 4 个 wave × 32 行，而不是 8 个 wave × 16 行**：v3 时每个 wave 每轮要从 LDS 读 32 KB 的 K/V，却只服务 16 行 Q，按估算 LDS 读带宽是 MFMA 时间的 2 倍。8 个 wave × 16 行时每个 wave 的读量不变；32 行时单位计算量的 LDS 读减半。
    - **结果**：相对 v3 提速 1.16–1.66×，和 CK 基本打平（第 5 节）。
@@ -332,7 +332,12 @@ v2 时 causal 和 non-causal 差距很大（hd256 non-causal 1.01×，hd256 caus
    - **结果**：相对 v4 提速 1.05–1.19×。而且 CK 的 128×128 变成了 hd128 上的最优配置，现在 hd128 的 tile 和 CK 完全相同（见第 4、5 节）。
    - **还可以试的**：真正的双缓冲（K、V 各两份，每轮只要 1 次 barrier）。hd128 用 128×128 时需要 128 KB LDS，每个 CU 只能放 1 个 workgroup，要实测是否划算。
 5. **页表读取**。部分完成（v5）：下一块的 page id 在本轮开头就读进寄存器，DMA 算地址时不再等。但同一行的 page id 仍被 `D/8` 个线程重复读。可以改成每个 tile 协作读一次放进 LDS 或 SGPR；page ≥ tile 时整个 tile 落在同一页，可以按连续块加载。
-6. **LDS swizzle**。v5 为了配合 DMA 已经改用 XOR swizzle（16 字节块按行做 4 位循环左移），替代了原来的 padding。还没有用 `rocprofv3` 的 `SQ_LDS_BANK_CONFLICT` 实测验证冲突情况。
+6. **LDS swizzle**。v5 为了配合 DMA 已经改用 XOR swizzle（16 字节块按行做 4 位循环左移），替代了原来的 padding。**第 9 步实验时实测过，修法已验证但未合入（2026-12-03）**：
+   - **实测**（hd128，b2/4096 non-causal，`rocprofv3` 的 `SQ_LDS_BANK_CONFLICT`）：K 的 `ds_read_b128` 没有冲突；冲突全部来自 V 的 `ds_read_b64_tr_b16`，平均每条多 2 个周期，是 2 路冲突。
+   - **原因**：M=32 时，一次转置读每拍服务 32 个 lane，覆盖 4 行，每行用 `swz(行) ^ {0..3}` 这 4 个块。循环左移下，第 0、1 行分别是 `0 ^ {0..3}` 和 `2 ^ {0..3}`，是同一组块；第 2、3 行也一样。
+   - **修法**：每行 16 个块且 M=32 时，改成交换 4 位行号的高低两组 2 位，即 `((r & 3) << 2) | (r >> 2)`。16 行仍然两两不同（K 读的要求），每 4 行的高 2 位各不相同（V 读的要求）。它也是按位置换，对 XOR 线性，`swz(key 基址) ^ swz(lane)` 的拆法不用改。
+   - **结果**：冲突降到 0，精度 24/24，输出和 v6 逐位相同。但在当前结构下速度不变（几何平均 1.000×），说明 kernel 现在不受 LDS 带宽限制，所以没有合入。代码在 `../bp_variants/bp_v7d.py`。
+   - M=16（hd256 和小 grid 的 64 行 tile）时，每拍服务 8 行、每行 2 块，循环左移正好满足要求，按分析不需要改，但没有实测。
 7. **softmax 开销**。**已完成（v6）**：相对 v5 提速 1.05–1.10×，精度和 CK 逐位一致。
    - **mask**：只在跨对角线的 tile 和 kv_len 尾部做。主循环拆成不带 mask 和带 mask 两段，共用同一个循环体。
    - **fma**：`scale` 融进 `exp2` 的 fma，行最大值对未缩放的分数求。
@@ -343,7 +348,32 @@ v2 时 causal 和 non-causal 差距很大（hd256 non-causal 1.01×，hd256 caus
    - causal 时先发 key 最多的 q tile，再配合 head 重排和 batch 最慢变化（见第 4 节）。causal 自注意力提速 1.30–1.72×，其余形状持平或略快。
    - varlen 的空 workgroup：加了提前退出，极端情况下的开销从 44 µs 降到 17 µs。persistent kernel 加 work list 暂不做：剩下的收益只有这 17 µs，而且它要包住整个计算循环，等第 3 / 4 步把 tile 和流水线定型后再做更合适。
    - 新发现、待做：q 很短、前缀很长的 decode 式请求（例如 q=1、kv=4096），整个 KV 只靠一个 workgroup 串行扫完，CK 和 FlyDSL 都很慢。可以考虑沿 KV 切分并行（split-KV），最后再合并，留作单独的一项。
-9. **指令级调度**：用 `sched_group_barrier` 交错 MFMA、`ds_read` 和 `v_exp`，加上 `s_setprio`，必要时做 ping-pong wave（参考 fp8 的 dualwave pipeline，`kernels/fmha_gfx950/pipeline.py`）。
+9. **指令级调度**：用 `sched_group_barrier` 交错 MFMA、`ds_read` 和 `v_exp`，加上 `s_setprio`，必要时做 ping-pong wave（参考 fp8 的 dualwave pipeline，`kernels/fmha_gfx950/pipeline.py`）。**已实验，未合入（2026-12-03）**：小改动只有约 2% 的收益，ping-pong 改动大、收益不稳定，所以暂不采用。
+   - **测法**：实验代码都在 `../bp_variants/`。每个变体都和 v6 在同一进程里对同一组输入交替测（`ab.py`，17 个性能形状，每个形状取 3 轮里最好的一轮）。
+   - **v6 的瓶颈**：每轮 MFMA 约 2048 个周期，softmax 的 VALU（含 64 个 `v_exp`）也约 2000 个周期，但两者基本串行。`rocprofv3` 计数（`prof.sh`）显示，MFMA 与 VALU 同时执行的周期（`SQ_VALU_MFMA_COEXEC_CYCLES`）只占 MFMA 忙碌周期的 7%，wave 有 46% 的时间停在 `s_waitcnt` 上。
+   - **ISA 里看到的排布**（`dump_isa.py`、`isa_timeline.py`）：编译器把 softmax 的 exp 全部挪到了 PV 之前的 barrier 之后，然后才开始 PV；PV 每组先发 8 次转置读、等完，再跑 4 条 MFMA，读取没有提前量。
+   - **各项结果**（耗时比 < 1 表示更快）：
+
+     | 改动 | 文件 | 相对 v6 改动行数 | 耗时比 | 精度 |
+     |---|---|---|---|---|
+     | 只加 `s_setprio`（MFMA 段为 1，softmax 段为 0） | `bp_v7a.py` | 9 | 相对 v6 几何平均 1.006× | 逐位相同 |
+     | PV 改成 key 块 c 在外层、D 块在内层，第 c 块的 exp 在用之前才算 | `bp_v7b.py` | 32 | 相对 v6：hd128 0.961–0.983×，hd256 持平 | 逐位相同 |
+     | 上一项，再在 PV 段加 `sched_group_barrier`（每条 MFMA 配 2 次 V 读、4 条 VALU） | `bp_v7c_v4.py` | 50 | 相对 v6：0.965–0.997×，几何平均 0.981× | 逐位相同 |
+     | 上一项，再加第 6 步的新 swizzle | `bp_v7d.py` | 61 | 相对 v7c_v4 持平 | 24/24，逐位相同 |
+     | 行和改成每 8 个一组的树形 packed 加法 | `bp_v7e.py` | 66 | 相对 v7d 慢约 1% | 不再和 CK 逐位相同 |
+     | 8-wave ping-pong（hd128，256 行，K/V 双缓冲） | `bp_v8c.py` | 595 | 相对 v7d：长形状 0.95–0.99×（b2/4096 non-causal 970 TFLOPS），中短形状 1.02–1.22× | 24/24 |
+
+   - **小改动为什么有效**：PV 换了循环顺序以后，第 c+1 块的 exp 可以和第 c 块的 PV MFMA 交错，MFMA 与 VALU 同时执行的周期升到 MFMA 忙碌周期的 22%。PV 段加 `sched_group_barrier` 只多拿到约 1%，hd256 多 1.5–2%。
+   - **ping-pong 的设计**：一个 workgroup 8 个 wave，分成两组，每组 4 个 wave、128 行，共用 128 个 key 的 K/V tile。B 组开头多走一次 barrier，落后一个阶段，于是同一个 SIMD 上（已用 `HW_ID` 确认 wave w 和 w+4 同 SIMD，`probe_simd.py`）一组做「PV(t-1) + QK(t)」时，另一组做 softmax。K、V 各两块缓冲，共 128 KB，只有 A 组发 DMA，提前两个阶段。
+   - **ping-pong 为什么不行**：在每个 barrier 前后用 `s_memtime` 打点（`make_trace.py`、`trace_run.py`）测阶段时长：
+     - 同一个 SIMD 上，一个 wave 的 MFMA 阶段和另一个 wave 的 softmax 阶段几乎不重叠。给 softmax 优先级时，它只要约 1630 个周期，MFMA 阶段却被拖到约 4290；给 MFMA 阶段优先级时，MFMA 阶段约 3600，softmax 被拖到约 4000。两边加起来都接近两者单独跑的时长之和。ping-pong 的收益全靠这种重叠，所以前提不成立。
+     - v8c 在长形状上那一点收益，来自 MFMA 阶段里 QK 的 K 读被 `sched_group_barrier` 提前流水，不是来自两组重叠。
+     - 每个 CU 只放 1 个 256 行的 workgroup，短序列的首尾开销和 causal 对角线浪费都被放大，所以中短形状明显更慢。
+   - **踩过的坑**（以后改调度时有用）：
+     - `MachineSink` 会把 softmax 的 exp 跨基本块沉到 barrier 之后。`sched_barrier` 只约束块内调度，挡不住；要用一条空的、带副作用的 inline asm（约束 `=v,0`）把 P 钉住，做法同 fp8 kernel 的 `_anchor_*`。
+     - 双缓冲的缓冲区号是动态的（`t % 2`）时，LDS 读地址没法折进 `ds_read` 的立即数偏移，地址寄存器翻倍。VGPR 用满 256 以后，QK 的每次 K 读都紧跟 `lgkmcnt(0)`，读取被完全串行化。
+     - FlyDSL 会把 kernel 里的 Python `while` 改写成 `scf.while`，编译期展开要用 `range_constexpr` 或手写。
+   - **如果以后继续**：小改动可以直接取 `bp_v7c_v4.py`（约 50 行）。ping-pong 要先弄清楚同一 SIMD 上跨 wave 的 MFMA 和 VALU 为什么不能并行，否则不值得做。一个没验证过的方向是让 MFMA 用 AGPR 形式的累加器：现在 FlyDSL 和 CK 的 kernel 都是 `agpr_count: 0`。
 10. **复用现有代码**：gfx950 fp8 FlyDSL FMHA（`aiter/ops/flydsl/kernels/fmha_gfx950/*`）已经把 gemm / softmax / lds / epilog 拆开了，评估能否直接复用它的 bf16 化版本，只替换 K/V 的 gather 部分。
 
 每一步都看三个代表形状的 `fly_over_ck`：b=1/8192 causal、b=16/512 causal、b=8 q512/k4096 extend。目标是 hd128 ≤ 1.05×，再推进到 hd256。
