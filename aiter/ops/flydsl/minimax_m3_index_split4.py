@@ -321,7 +321,19 @@ def _restore_kernel():
     import triton
     import triton.language as tl
 
-    @triton.jit
+    # one compiled variant for every stride and alignment (no "== 1" or
+    # divisibility specialization): a capture never meets an uncompiled variant
+    @triton.jit(
+        do_not_specialize=[
+            "Src",
+            "Dst",
+            "Lengths",
+            "SRC_STRIDE",
+            "DST_STRIDE",
+            "DST_COL_STRIDE",
+            "SCALE",
+        ]
+    )
     def _split4_restore(
         Src,
         Dst,
@@ -456,89 +468,112 @@ def maybe_score_split4(
     return out
 
 
+def _push_args(buf, iq, pages, page_stride, block_table, seq_lens):
+    """The push kernel's launcher and its arguments for this call."""
+    device = buf.device
+    batch, S, width = seq_lens.shape[0], buf.query_len, buf.width
+    rows = batch * S
+    exe = _push_kernel(device.index, S, batch <= K.GRID_SMALL_REQS)
+    args = (
+        iq.data_ptr(),
+        pages.data_ptr(),
+        buf.lut.data_ptr(),
+        *buf.score_ptrs,
+        block_table.data_ptr(),
+        seq_lens.data_ptr(),
+        buf.counts.data_ptr(),
+        *buf.flag_ptrs,
+        *buf.iq_ptrs,
+        int(buf.max_rows),
+        int(page_stride),
+        int(width),
+        int(rows * width * 4),
+        int(block_table.stride(0)),
+        _end_bytes(block_table),
+        int(batch),
+        int(buf.rank),
+        int(K.grid_for(batch, S)),
+        torch.cuda.current_stream(device).cuda_stream,
+    )
+    return exe, args
+
+
+def _restore(buf, seq_lens, sm_scale, dst):
+    rows = seq_lens.shape[0] * buf.query_len
+    score = buf.score_rcv[: rows * buf.width].view(rows, buf.width)
+    _restore_kernel()[(rows,)](
+        score,
+        dst,
+        seq_lens,
+        score.stride(0),
+        dst.stride(0),
+        dst.stride(1),
+        float(sm_scale * LOG2E),
+        QUERY_LEN=buf.query_len,
+        TILE=_RESTORE_TILE,
+    )
+
+
 def _launch(buf, iq, pages, page_stride, block_table, seq_lens, sm_scale, dst):
     """The push kernel, then the restore into ``dst`` [rows, max_block] (any
     strides), on the current stream of ``buf``'s device."""
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
     device = buf.device
-    batch, S, width = seq_lens.shape[0], buf.query_len, buf.width
-    rows = batch * S
     with torch.cuda.device(device):
         _order_after_last(buf, device)
-        exe = _push_kernel(device.index, S, batch <= K.GRID_SMALL_REQS)
-        args = (
-            iq.data_ptr(),
-            pages.data_ptr(),
-            buf.lut.data_ptr(),
-            *buf.score_ptrs,
-            block_table.data_ptr(),
-            seq_lens.data_ptr(),
-            buf.counts.data_ptr(),
-            *buf.flag_ptrs,
-            *buf.iq_ptrs,
-            int(buf.max_rows),
-            int(page_stride),
-            int(width),
-            int(rows * width * 4),
-            int(block_table.stride(0)),
-            _end_bytes(block_table),
-            int(batch),
-            int(buf.rank),
-            int(K.grid_for(batch, S)),
-            torch.cuda.current_stream(device).cuda_stream,
-        )
+        exe, args = _push_args(buf, iq, pages, page_stride, block_table, seq_lens)
         _run_compiled(exe, *args)
-        score = buf.score_rcv[: rows * width].view(rows, width)
-        _restore_kernel()[(rows,)](
-            score,
-            dst,
-            seq_lens,
-            score.stride(0),
-            dst.stride(0),
-            dst.stride(1),
-            float(sm_scale * LOG2E),
-            QUERY_LEN=S,
-            TILE=_RESTORE_TILE,
-        )
+        _restore(buf, seq_lens, sm_scale, dst)
 
 
 def _warm_up(buf, tp) -> None:
-    """Compile and run both push variants (<= GRID_SMALL_REQS requests and more)
-    and the restore once, eagerly, at buffer setup (every rank, the same calls):
-    a later capture of either variant then finds a compiled launcher. Its inputs
-    are allocated and its launches made under failure agreements on the TP group,
-    so a rank-local failure (device memory, a launch error) turns the route off on
-    every rank instead of on one; raises RuntimeError then."""
+    """Compile both push variants (<= GRID_SMALL_REQS requests and more) and run
+    them once, then the restore on both score layouts, eagerly, at buffer setup
+    (every rank, the same calls): a later capture of either variant finds a
+    compiled launcher. The inputs are allocated and both launchers compiled
+    without a launch (``_preload_compiled``) before a failure agreement on the TP
+    group, and the launches are agreed too, so a rank-local failure (device
+    memory, compilation, a launch error) turns the route off on every rank and
+    no rank is left waiting in the kernel; raises RuntimeError then."""
+    from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled
+
     device, S = buf.device, buf.query_len
     failure, calls = None, []
     try:
-        pages = torch.zeros((1, K.PAGE_BYTES), dtype=torch.uint8, device=device)
-        for batch in (1, K.GRID_SMALL_REQS + 1):
-            rows = batch * S
-            calls.append(
-                (
-                    torch.zeros((rows, K.D), dtype=torch.float8_e4m3fn, device=device),
-                    torch.zeros((batch, 1), dtype=torch.int32, device=device),
-                    torch.full((batch,), S, dtype=torch.int32, device=device),
-                    torch.empty((rows, 1), dtype=torch.float32, device=device),
+        with torch.cuda.device(device):
+            pages = torch.zeros((1, K.PAGE_BYTES), dtype=torch.uint8, device=device)
+            for batch in (1, K.GRID_SMALL_REQS + 1):
+                rows = batch * S
+                iq = torch.zeros((rows, K.D), dtype=torch.float8_e4m3fn, device=device)
+                table = torch.zeros((batch, 1), dtype=torch.int32, device=device)
+                seq = torch.full((batch,), S, dtype=torch.int32, device=device)
+                # page-contiguous [rows, 64] and feature-contiguous [64, rows].T
+                dsts = (
+                    torch.empty((rows, 64), dtype=torch.float32, device=device),
+                    torch.empty((64, rows), dtype=torch.float32, device=device).t(),
                 )
-            )
-        # build both launchers and the restore before any launch (FlyDSL compiles
-        # at the first launch itself: a rank whose compile fails there leaves its
-        # peers in the kernel's bounded wait, which traps)
-        for batch in (1, K.GRID_SMALL_REQS + 1):
-            _push_kernel(device.index, S, batch <= K.GRID_SMALL_REQS)
-        _restore_kernel()
+                calls.append((iq, table, seq, dsts))
+                _preload_compiled(
+                    *_flat(_push_args(buf, iq, pages, K.PAGE_BYTES, table, seq))
+                )
+            _restore_kernel()
     except Exception as error:  # noqa: BLE001 - agreed below
         failure = error
     if not _agree(failure is None, tp.cpu_group):
         raise RuntimeError(f"split4 warm-up: setup failed ({failure})")
     try:
-        for iq, table, seq, dst in calls:
-            _launch(buf, iq, pages, K.PAGE_BYTES, table, seq, 1.0, dst)
+        for iq, table, seq, dsts in calls:
+            _launch(buf, iq, pages, K.PAGE_BYTES, table, seq, 1.0, dsts[0])
+            with torch.cuda.device(device):
+                _restore(buf, seq, 1.0, dsts[1])
         torch.cuda.synchronize(device)
     except Exception as error:  # noqa: BLE001 - agreed below
         failure = error
     if not _agree(failure is None, tp.cpu_group):
         raise RuntimeError(f"split4 warm-up: launch failed ({failure})")
+
+
+def _flat(exe_args):
+    exe, args = exe_args
+    return (exe, *args)
