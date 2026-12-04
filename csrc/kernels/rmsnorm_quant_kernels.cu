@@ -750,10 +750,16 @@ __global__ void add_rmsnorm_quant_kernel(
 
         const HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
-        const int cu_num = get_num_cu_func();
 
         if(out.dtype() == AITER_DTYPE_bf16)
         {
+            // More data per thread reduces the waves and LDS reduction traffic per row.
+            if(n == 4096 && m >= 4096 && input.dtype() == AITER_DTYPE_bf16 && !gemma_norm &&
+               get_gpu_arch() == "gfx1250")
+            {
+                ADD_RMSNORM_QUANT_KERNEL_IMPL(opus::bf16_t, 128, 32, false, false);
+                return;
+            }
             RMSNORM_KERNEL_DISPATCH(opus::bf16_t, false, false);
         }
         else if(out.dtype() == AITER_DTYPE_fp16)

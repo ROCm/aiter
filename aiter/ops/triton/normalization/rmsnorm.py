@@ -6,7 +6,6 @@ import triton
 
 from aiter.ops.triton._gluon_kernels.gfx1250.normalization.rmsnorm import (
     _gluon_rms_norm_kernel,
-    _gluon_rms_norm_prefill,
 )
 from aiter.ops.triton._triton_kernels.normalization.rmsnorm import (
     _fused_add_rmsnorm_kernel,
@@ -126,19 +125,6 @@ def _rmsnorm_forward_gluon(x: torch.Tensor, weight: torch.Tensor, epsilon: float
         num_warps=num_warps,
     )
     return y, rsigma
-
-
-def _rmsnorm_prefill_gfx1250(
-    x: torch.Tensor, weight: torch.Tensor, epsilon: float, out: torch.Tensor
-) -> None:
-    path = resolve_config_dir("normalization", "RMSNORM", backend="gluon")
-    config = select_leq_config(
-        load_config_json(f"{path}/DEFAULT.json", required=True), x.shape[1]
-    )["PREFILL"]
-    grid = (triton.cdiv(x.shape[0], config["BLOCK_ROWS"]),)
-    _gluon_rms_norm_prefill[grid](
-        x, weight, out, x.shape[0], epsilon, BLOCK_COLS=x.shape[1], **config
-    )
 
 
 def _rmsnorm_forward(x: torch.Tensor, weight: torch.Tensor, epsilon: float):
