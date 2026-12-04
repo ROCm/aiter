@@ -192,16 +192,18 @@ def _gptr(addr):
 
 
 def _flag_read(addr):
-    """An atomic add of 0 at system scope (never hoisted out of a spin loop)."""
+    """A volatile monotonic system-scope load of a flag word (never hoisted out
+    of a spin loop; lowers to ``global_load_dword ... sc0 sc1``). Not an atomic
+    add of 0: LLVM used to fold that into this load, newer FlyDSL/LLVM (0.5.5)
+    keep it a system-scope RMW, which serialized the pollers (split4 9-14 us
+    slower per call at 32-64 requests)."""
     return fx.Int32(
-        _llvm.AtomicRMWOp(
-            _llvm.AtomicBinOp.add,
-            _gptr(addr).llvm_ptr,
-            fx.Int32(0).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
+        fx.generic_load(
+            _gptr(addr),
+            volatile=True,
+            memory_order=fx.AtomicOrdering.Monotonic,
             syncscope="",
-            alignment=4,
-        ).result
+        )
     )
 
 
