@@ -125,6 +125,42 @@ def prepare_decode_weights(w1_scale, shared_w1_scale, shared_w2_scale):
 
 _FP4_DTYPES = (dtypes.fp4x2, torch.uint8)
 _E8M0_DTYPES = (dtypes.fp8_e8m0, torch.uint8)
+_SHUFFLE_LAYOUT = (16, 16)
+
+
+def _weight_layout_conflict(w: torch.Tensor) -> str | None:
+    """The tag of ``aiter.ops.shuffle`` on a preshuffled weight that names another layout than the one the tiles
+    read (``shuffle_weight(w, (16, 16))``: gate rows then up rows), or None. An untagged ``is_shuffled`` weight is
+    taken as that layout."""
+    layout = getattr(w, "aiter_shuffle_layout", None)
+    if layout is not None and tuple(layout) != _SHUFFLE_LAYOUT:
+        return f"aiter_shuffle_layout={tuple(layout)}"
+    for tag in ("aiter_shuffle_is_guinterleave", "gate_up_interleave"):
+        if getattr(w, tag, False):
+            return f"{tag}=True"
+    if getattr(w, "a8w4_gfx942_layout", False):
+        return "a8w4_gfx942_layout=True"
+    return None
+
+
+def _layout_conflict(req: FusedMoeRequest) -> str | None:
+    """Why a layout tag of the weights / scales contradicts the layouts the kernels read, or None."""
+    for name in ("w1", "w2", "shared_w1", "shared_w2"):
+        why = _weight_layout_conflict(getattr(req, name))
+        if why is not None:
+            return f"{name} is tagged {why}: needs the {_SHUFFLE_LAYOUT} preshuffle with separated gate / up rows"
+    # shuffle_scale(..., is_guinterleave=True) tags its result ``gate_up_interleave`` (the gate / up order of the
+    # scale). The routed scales are read in the plain ``shuffle_scale`` layout, which the non-gate/up interleaved
+    # form (tag False) equals; the shared scales are row-major, so any shuffle tag is another layout.
+    for name in ("w1_scale", "w2_scale"):
+        if getattr(getattr(req, name), "gate_up_interleave", False):
+            return f"{name} is tagged gate_up_interleave=True: needs the separated shuffle_scale layout"
+    for name in ("shared_w1_scale", "shared_w2_scale"):
+        if getattr(getattr(req, name), "gate_up_interleave", None) is not None:
+            return (
+                f"{name} carries a shuffle_scale tag: the shared scales are row-major"
+            )
+    return None
 
 
 def check_request(req: FusedMoeRequest) -> str | None:
@@ -174,6 +210,9 @@ def check_request(req: FusedMoeRequest) -> str | None:
         return "shared_w1_scale shape"
     if req.shared_w2_scale.numel() != H * I // 32:
         return "shared_w2_scale shape"
+    why = _layout_conflict(req)
+    if why is not None:
+        return why
     if req.swiglu_limit not in (None, SWIGLU_LIMIT) or req.beta not in (None, 1.0):
         return "kernels hard-code SwiGLU-OAI alpha=1.702 limit=7 beta=1"
     if req.expert_mask is not None or req.bias1 is not None or req.bias2 is not None:

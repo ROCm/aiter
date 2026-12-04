@@ -14,8 +14,6 @@ bit-identical across tilings.
 
 import torch
 
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
 from .decode_expert_tiles import (
     E,
     H,
@@ -24,7 +22,7 @@ from .decode_expert_tiles import (
     compile_gemm2_shared_first,
 )
 from .decode_id_routing import TOPK
-from .decode_router_common import SUPPORTED_ARCH, on_supported_device
+from .decode_router_common import SUPPORTED_ARCH, on_supported_device, run_on_device
 from .decode_tile_primitives import (
     id_pairs_for,
     max_sorted_rows,
@@ -191,8 +189,6 @@ def decode_expert_gemms(plan, xq, xs, q8, s8, w, shared, topk_ids, topk_w):
         n, xq, xs, q8, s8, w, shared, topk_ids, topk_w
     )
     rows = plan.rows
-    # the compiled handle is bound to the device it was first launched on: key it per device
-    key = ("dev", dev.index)
     # GEMM1 reads topk_ids and publishes the block -> expert map (+ block count) and the rows
     eids = torch.empty(rows // 16 + 1, device=dev, dtype=torch.int32)
     nv = torch.empty(rows, device=dev, dtype=torch.int32)
@@ -204,10 +200,11 @@ def decode_expert_gemms(plan, xq, xs, q8, s8, w, shared, topk_ids, topk_w):
     hq = torch.empty((n, 768), device=dev, dtype=torch.uint8)
     hs = torch.empty((n, 24), device=dev, dtype=torch.uint8)
     sh_out = torch.empty((n, H), device=dev, dtype=torch.bfloat16)
-    stream = torch.cuda.current_stream(dev)
     ids = topk_ids.view(-1)
-    _run_compiled(
+    # one launcher (JIT state and compiled handle) per GPU, built and launched with the operands' device current
+    run_on_device(
         plan.k1,
+        dev,
         xq,
         xs,
         w13,
@@ -226,11 +223,10 @@ def decode_expert_gemms(plan, xq, xs, q8, s8, w, shared, topk_ids, topk_w):
         n,
         rows,
         plan.nsh1,
-        stream,
-        specialization_key=key,
     )
-    _run_compiled(
+    run_on_device(
         plan.k2,
+        dev,
         q.view(-1),
         s.view(-1),
         w2,
@@ -248,7 +244,5 @@ def decode_expert_gemms(plan, xq, xs, q8, s8, w, shared, topk_ids, topk_w):
         n,
         rows,
         plan.nsh2,
-        stream,
-        specialization_key=key,
     )
     return out, sh_out

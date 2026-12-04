@@ -362,11 +362,12 @@ def fused_moe(
     # NVFP4 weights: fp32 1 / weight_global_scale, [E, 2] (gate, up) and [E]
     w1_global_scale: torch.Tensor | None = None,
     w2_global_scale: torch.Tensor | None = None,
-    shared_folded: bool = False,
-    shared_a1: tuple[torch.Tensor, torch.Tensor] | None = None,
     post_gemm2_rms_weight: torch.Tensor | None = None,
     post_gemm2_rms_eps: float = 1e-6,
     post_gemm2_rms_zero_centered: bool = False,
+    # appended after every earlier argument: positional callers keep their binding
+    shared_folded: bool = False,
+    shared_a1: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Run fused MoE, dispatching to FHMoE when shared-expert tensors are present.
 
@@ -774,21 +775,26 @@ def moe_route_quant(
     router_weight_lines=None,
 ):
     """Router entry in front of ``fused_moe(shared_folded=True)`` for the MiniMax-M3.1 decode shape (E128 top-4,
-    H6144, 1-128 rows): router GEMM (fp32 gate, bf16x3), biased sigmoid top-4 with the routed scale folded into the
+    H6144, 8-128 rows, the rows ``fused_moe(shared_folded=True)`` serves): router GEMM (fp32 gate, bf16x3), biased sigmoid top-4 with the routed scale folded into the
     weights, and the MXFP4 (routed) / MXFP8 (shared expert) input quant, in one or two launches, with the split-K
     and tile of the tuned ``kernelName2`` row (the default tiers without one).
 
-    Returns ``((fp4 codes, e8m0), (fp8 codes, e8m0), topk_weight, topk_ids)``, or None outside the covered inputs.
+    Returns ``((fp4 codes, e8m0), (fp8 codes, e8m0), topk_weight, topk_ids)``, or None outside the covered inputs
+    (another row count, gate, dtype or device): a non-None result is a request the folded chain accepts, so a caller
+    can select its fallback on None.
     Pass the first as ``hidden_states`` / ``a1_scale`` and the second as ``shared_a1`` of ``fused_moe``.
     ``router_weight_lines`` (``router_line_layout``) is built and cached from ``router_weight`` when omitted.
     """
     from aiter.ops.flydsl.fused_moe_m3_decode import router_lines
-    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import RouterCfg
+    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import ROWS, RouterCfg
     from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_chain import (
         route_quant_small,
     )
 
-    m = hidden_states.shape[0]
+    m = hidden_states.shape[0] if hidden_states.dim() == 2 else 0
+    if not (ROWS[0] <= m <= ROWS[1]):
+        # the internal router covers 1-128 rows, the expert chain behind this entry 8-128
+        return None
     cfg = None
     name = _decode_route_cfg_names(AITER_CONFIGS.AITER_CONFIG_SHARED_FMOE_FILE).get(
         (get_gfx_runtime(), get_cu_num(), get_padded_M(m), 6144, 768, 128, 4)
@@ -3114,8 +3120,8 @@ def get_2stage_cfgs(
     _exclude_mxmoe=False,
     _has_input_activation_scales=False,
     has_global_scale=False,
-    shared_expert_id=None,
     block_size_M=None,
+    shared_expert_id=None,
 ):
     gate_mode = GateMode(gate_mode)
     if q_dtype_w == dtypes.fp4x2 and has_global_scale:

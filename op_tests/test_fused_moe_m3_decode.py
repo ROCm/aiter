@@ -7,6 +7,9 @@ public ``fused_moe`` interface (``shared_folded=True``, the ``flydsl_m3decode`` 
 * tests: the integrated path is bit-identical to calling the chain ops directly (``route_quant_small`` +
   ``decode_expert_gemms`` + ``moe_slots_shared_reduce``) for every row count and for the tiling configs the tuner
   enumerates; the re-laid scales match a logical reference; a missing row and an out-of-contract request fail closed.
+  ``test_matches_logical_reference`` is the independent end-to-end check: weights and scales (non-constant, routed
+  and shared) go through the production shuffle helpers and the output is compared with an fp32 torch model of the
+  logical tensors, so a wrong scale re-layout or weight interpretation fails it.
 * ``python op_tests/test_fused_moe_m3_decode.py``: the layer timing table (CUDA-graph replay median, cold weights,
   ABAB) of the public path (gate GEMM + topk_gating + 2-stage fused_moe + shared MXFP8 MLP), the integrated path with
   the public router, with the fused router entry, and the chain ops called directly.
@@ -58,6 +61,7 @@ from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import (
 )
 from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_chain import route_quant_small
 from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_gemm import router_line_layout
+from op_tests import test_mega_moe_tp_decode_expert_gemms as R
 
 # ---------------------------------------------------------------- tests
 
@@ -135,6 +139,197 @@ def test_scale_relayout_matches_logical():
         raw.view(E * 2 * I, H // 32), E, is_guinterleave=True, gate_up=True
     ).view(torch.uint8)
     assert torch.equal(m3.routed_w13_scale_layout(atom_layout), want)
+
+
+# ---- independent end-to-end reference: logical tensors -> production shuffle helpers -> fused_moe
+
+
+def _logical_layer(seed):
+    """Row-major logical operands: packed MXFP4 routed weights, MXFP8 shared weights, and e8m0 scales that differ
+    per output row and K group (routed and shared)."""
+    g = torch.Generator(device=dev).manual_seed(seed)
+    f8 = lambda *shape: (torch.randn(*shape, generator=g, device=dev) * 0.15).to(
+        torch.float8_e4m3fn
+    )
+    return {
+        "w1": _u8((E, 2 * I, H // 2), g),
+        "w2": _u8((E, H, I // 2), g),
+        "w1_scale": _u8((E, 2 * I, H // 32), g, 121, 124),
+        "w2_scale": _u8((E, H, I // 32), g, 121, 124),
+        "shared_w1": f8(2 * I, H),
+        "shared_w2": f8(H, I),
+        "shared_w1_scale": _u8((2 * I, H // 32), g, 126, 129),
+        "shared_w2_scale": _u8((H, I // 32), g, 126, 129),
+    }
+
+
+def _production_layer(lg):
+    """The logical layer as a model holds it: weights through ``shuffle_weight`` (16, 16), routed scales through
+    ``shuffle_scale``, shared scales row-major. No decode-chain code."""
+    from aiter import dtypes
+    from aiter.ops.shuffle import shuffle_scale, shuffle_weight
+
+    e8 = dtypes.fp8_e8m0
+    return {
+        "w1": shuffle_weight(lg["w1"].view(dtypes.fp4x2), (16, 16)),
+        "w2": shuffle_weight(lg["w2"].view(dtypes.fp4x2), (16, 16)),
+        "w1_scale": shuffle_scale(lg["w1_scale"].view(E * 2 * I, H // 32)).view(e8),
+        "w2_scale": shuffle_scale(lg["w2_scale"].view(E * H, I // 32)).view(e8),
+        "shared_w1": shuffle_weight(lg["shared_w1"].view(1, 2 * I, H), (16, 16)),
+        "shared_w2": shuffle_weight(lg["shared_w2"].view(1, H, I), (16, 16)),
+        "shared_w1_scale": lg["shared_w1_scale"].view(e8),
+        "shared_w2_scale": lg["shared_w2_scale"].view(e8),
+    }
+
+
+def _logical_inputs(n):
+    """bf16 rows, their MXFP4 / MXFP8 codes (the router-side quant) and the fp32 values those codes hold."""
+    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_topk_quant import (
+        quant_mxfp4_mxfp8,
+    )
+
+    g = torch.Generator(device=dev).manual_seed(77 + n)
+    x = (torch.randn(n, H, generator=g, device=dev) * 0.1).bfloat16()
+    (xq, xs), (q8, s8) = quant_mxfp4_mxfp8(x)
+    x4 = R._fp4_to_f32(xq) * R._e8m0(xs).repeat_interleave(32, dim=-1)
+    x8 = q8.view(torch.float8_e4m3fn).float() * R._e8m0(s8).repeat_interleave(
+        32, dim=-1
+    )
+    # the codes decode to the rows they quantize (FP4 / FP8 rounding)
+    assert R._rel(x4, x.float()) < 0.3 and R._rel(x8, x.float()) < 0.05
+    ids = torch.stack(
+        [torch.randperm(E, generator=g, device=dev)[:4] for _ in range(n)]
+    ).to(torch.int32)
+    wt = torch.rand((n, 4), generator=g, device=dev)
+    return x, (xq, xs, q8, s8), (x4, x8), ids, wt
+
+
+def _logical_reference(lg, x4, x8, ids, wt):
+    """fp32 routed (GEMM1, SwiGLU-OAI, MXFP4 requant, GEMM2, top-k weight) + shared (MXFP8) output from the
+    logical tensors: each weight row scaled by its own [row, K / 32] e8m0 scale."""
+    deq4 = lambda w, s: R._fp4_to_f32(w) * R._e8m0(s).repeat_interleave(32, dim=-1)
+    deq8 = lambda w, s: w.float() * R._e8m0(s).repeat_interleave(32, dim=-1)
+    out = torch.zeros((x4.shape[0], H), device=x4.device)
+    for e in ids.unique().tolist():
+        tok, slot = (ids == e).nonzero(as_tuple=True)
+        w13 = deq4(lg["w1"][e], lg["w1_scale"][e])  # (2I, H): gate rows, up rows
+        h = R._fp4_quant_dequant(R._swiglu(x4[tok] @ w13[:I].T, x4[tok] @ w13[I:].T))
+        y = h @ deq4(lg["w2"][e], lg["w2_scale"][e]).T
+        out.index_put_((tok,), y * wt[tok, slot].unsqueeze(-1), accumulate=True)
+    s13 = deq8(lg["shared_w1"], lg["shared_w1_scale"])
+    h8 = R._fp8_quant_dequant(R._swiglu(x8 @ s13[:I].T, x8 @ s13[I:].T))
+    return out + h8 @ deq8(lg["shared_w2"], lg["shared_w2_scale"]).T
+
+
+def _prequantized(L, codes, ids, wt):
+    from aiter import dtypes
+
+    xq, xs, q8, s8 = codes
+    return _fmoe16(
+        L, wt, ids, xq.view(dtypes.fp4x2), a1_scale=xs, shared_a1=(q8, s8)
+    ).float()
+
+
+@pytest.mark.parametrize("n", [8, 16, 64, 128])
+def test_matches_logical_reference(n):
+    """End to end against an independent fp32 model (no decode-chain layout code on the reference side)."""
+    m3.clear_derived_weight_cache()
+    lg = _logical_layer(11 + n)
+    L = _production_layer(lg)
+    x, codes, (x4, x8), ids, wt = _logical_inputs(n)
+    ref = _logical_reference(lg, x4, x8, ids, wt)
+    assert 0.05 < ref.pow(2).mean().sqrt() < 500, ref.pow(2).mean().sqrt()
+    got = _prequantized(L, codes, ids, wt)
+    err, err_row = R._rel(got, ref), R._rel_rows(got, ref)
+    print(f"n={n}: rel err {err:.4f}, worst row {err_row:.4f}")
+    assert err < R.TOL and err_row < R.TOL_ROW, (err, err_row)
+    # bf16 rows: the same quant runs inside the implementation
+    assert torch.equal(_fmoe16(L, wt, ids, x).float(), got)
+
+
+@pytest.mark.parametrize("which", ["s13", "ss13", "ss2"])
+def test_logical_reference_detects_a_wrong_scale_relayout(which, monkeypatch):
+    """The reference above is sensitive to each scale re-layout: with one of them replaced by a size-preserving
+    wrong layout (the source bytes, not re-laid) the output leaves the tolerance by far.
+    """
+    n = 16
+    lg = _logical_layer(11 + n)
+    L = _production_layer(lg)
+    _, codes, (x4, x8), ids, wt = _logical_inputs(n)
+    ref = _logical_reference(lg, x4, x8, ids, wt)
+    name = {
+        "s13": "routed_w13_scale_layout",
+        "ss13": "_shared_s13_layout",
+        "ss2": "_shared_s2_layout",
+    }[which]
+    monkeypatch.setattr(m3, name, lambda s: s.view(torch.uint8).contiguous().clone())
+    m3.clear_derived_weight_cache()
+    try:
+        err = R._rel(_prequantized(L, codes, ids, wt), ref)
+    finally:
+        m3.clear_derived_weight_cache()  # drop the wrong layout
+    print(f"{which} not re-laid: rel err {err:.4f}")
+    assert err > 10 * R.TOL, err
+
+
+def _retag(t, **tags):
+    """A new tensor object over the same storage carrying ``is_shuffled`` and ``tags``."""
+    v = t.view(t.shape)
+    v.is_shuffled = True
+    for k, val in tags.items():
+        setattr(v, k, val)
+    return v
+
+
+@pytest.mark.parametrize(
+    "key,tags",
+    [
+        ("w1", {"aiter_shuffle_layout": (32, 16)}),
+        ("w1", {"gate_up_interleave": True}),
+        ("w2", {"aiter_shuffle_is_guinterleave": True}),
+        ("w2", {"a8w4_gfx942_layout": True}),
+        ("shared_w1", {"aiter_shuffle_layout": (16, 32)}),
+        ("shared_w1", {"aiter_shuffle_is_guinterleave": True}),
+        ("shared_w2", {"aiter_shuffle_layout": (32, 32)}),
+        ("w1_scale", {"gate_up_interleave": True}),
+        ("shared_w1_scale", {"gate_up_interleave": True}),
+        ("shared_w2_scale", {"gate_up_interleave": False}),
+    ],
+)
+def test_conflicting_layout_tags_fail_closed(key, tags):
+    """``is_shuffled`` alone does not name the layout: a tag of ``aiter.ops.shuffle`` for another shuffle tile, an
+    interleaved gate / up order or a re-laid scale is refused, not read as the (16, 16) separated layout.
+    """
+    L, (gate, bias), x = make_layer(), make_router(), make_x(16)
+    _, w, ids = chain_direct(x, L, gate, router_line_layout(gate), bias)
+    with pytest.raises(NotImplementedError, match=key):
+        _fmoe16(dict(L, **{key: _retag(L[key], **tags)}), w, ids, x)
+
+
+def test_matching_layout_tags_are_accepted():
+    """The tags ``shuffle_weight(w, (16, 16))`` sets (and an explicit separated gate / up tag) are the served layout."""
+    L, (gate, bias), x = make_layer(), make_router(), make_x(16)
+    _, w, ids = chain_direct(x, L, gate, router_line_layout(gate), bias)
+    ok = {"aiter_shuffle_layout": (16, 16), "aiter_shuffle_is_guinterleave": False}
+    tagged = dict(L)
+    for k in ("w1", "w2", "shared_w1", "shared_w2"):
+        tagged[k] = _retag(L[k], gate_up_interleave=False, **ok)
+    assert torch.equal(_fmoe16(tagged, w, ids, x), _fmoe16(L, w, ids, x))
+
+
+@pytest.mark.parametrize("n", [1, 4, 7, 129])
+def test_route_quant_serves_only_the_folded_rows(n):
+    """The router entry returns None for a row count ``fused_moe(shared_folded=True)`` refuses (the internal router
+    covers 1-128 rows), so a caller selecting the chain on a non-None result keeps its fallback.
+    """
+    gate, bias = make_router()
+    assert moe_route_quant(make_x(n), gate, bias) is None
+
+
+@pytest.mark.parametrize("n", [8, 128])
+def test_route_quant_result_is_accepted_by_fused_moe(n):
+    L, (gate, bias) = make_layer(), make_router()
+    assert integrated_router(make_x(n), L, gate, bias).shape == (n, H)
 
 
 def test_fails_closed():

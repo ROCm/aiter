@@ -365,11 +365,12 @@ def fused_moe(
     deterministic: bool = False,
     w1_global_scale: torch.Tensor | None = None,
     w2_global_scale: torch.Tensor | None = None,
-    shared_folded: bool = False,
-    shared_a1: tuple[torch.Tensor, torch.Tensor] | None = None,
     post_gemm2_rms_weight: torch.Tensor | None = None,
     post_gemm2_rms_eps: float = 1e-6,
     post_gemm2_rms_zero_centered: bool = False,
+    # appended after every earlier argument: positional callers keep their binding
+    shared_folded: bool = False,
+    shared_a1: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Same contract as `aiter.fused_moe.fused_moe`, served by aiter.moev2."""
     if shared_folded:

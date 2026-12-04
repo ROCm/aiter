@@ -1782,7 +1782,7 @@ def test_clamp_shared_preserves_existing_positional_argument_order():
 
     parameters = list(inspect.signature(fused_moe).parameters)
     start = parameters.index("quant_type_a")
-    assert parameters[start:] == [
+    existing = [
         "quant_type_a",
         "quant_dtype_a",
         "quant_dtype_a2",
@@ -1792,12 +1792,25 @@ def test_clamp_shared_preserves_existing_positional_argument_order():
         "deterministic",
         "w1_global_scale",
         "w2_global_scale",
-        "shared_folded",
-        "shared_a1",
         "post_gemm2_rms_weight",
         "post_gemm2_rms_eps",
         "post_gemm2_rms_zero_centered",
     ]
+    assert parameters[start : start + len(existing)] == existing
+    # later arguments are appended after the existing ones, in the moev2 entry too
+    assert parameters[start + len(existing) :] == ["shared_folded", "shared_a1"]
+    import aiter.moev2.api as moev2_api
+    from aiter.fused_moe import get_2stage_cfgs
+    from aiter.moev2.problem import MoeProblem
+
+    assert list(inspect.signature(moev2_api.fused_moe).parameters) == parameters
+    for fn in (get_2stage_cfgs, MoeProblem.from_legacy_key):
+        names = [
+            n
+            for n, p in inspect.signature(fn).parameters.items()
+            if p.kind is p.POSITIONAL_OR_KEYWORD
+        ]
+        assert names[-2:] == ["block_size_M", "shared_expert_id"]
     assert list(inspect.signature(fhmoe_module.fhmoe_fake).parameters)[-2:] == [
         "output",
         "clamp_shared",
