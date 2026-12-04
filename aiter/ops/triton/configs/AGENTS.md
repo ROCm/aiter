@@ -138,7 +138,7 @@ that matches selects the config.
 
 ```python
 get_gemm_config(config_name, M, N=None, K=None, bounds=None,
-                specialized_filename=None, backend="triton", B=None, layout=None)
+                specialized_filename=None, backend="triton", B=None)
     -> (config, is_tuned)
 ```
 
@@ -150,16 +150,13 @@ get_gemm_config(config_name, M, N=None, K=None, bounds=None,
    then `<CONFIG_NAME>-N=..-K=..`, or `<CONFIG_NAME>-<specialized_filename>`.
    A specialized file with `"DEFAULT_FALLBACK": true` gets the buckets that
    it does not have from `DEFAULT.json`.
-   With `layout`, it then reads `<CONFIG_NAME>-<suffix>-layout=<layout>.json`
-   for the same suffixes, if one exists. Its buckets replace the buckets of
-   the same name.
 3. In the file it tries the `M_LEQ_<x>` keys in increasing order, then
    `"any"`.
 
 `is_tuned` is `True` only when the bucket that matched comes from the
-specialized file or a layout file. It is `False` for `"any"` and for a
-bucket from `DEFAULT.json`. Keep it in the return value. The config is a new
-copy, so you can change it.
+specialized file. It is `False` for `"any"` and for a bucket from
+`DEFAULT.json`. Keep it in the return value. The config is a new copy, so you
+can change it.
 
 Keep `_get_config()` thin. Set the `backend` default to `"triton"`, never
 `None`:
@@ -204,7 +201,6 @@ Names:
 | ---- | ------- |
 | Default | `gemm_a16w16/DEFAULT.json` |
 | N and K | `gemm_a16w16/GEMM-A16W16-N=256-K=7168.json` |
-| Layout | `gemm_a16w16/GEMM-A16W16-N=8192-K=8192-layout=TT.json` |
 | Batched | `batched_gemm_a16w16/BATCHED_GEMM-A16W16-B=4-N=1024-K=4096.json` |
 | Custom suffix | `fused_gemm_afp4wfp4_a16w16/FUSED-GEMM-AFP4WFP4-A16W16-N4=512-N16=256-K=7168.json` |
 
@@ -334,7 +330,8 @@ table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
 4. Move tuning values that are still in Python into the JSON.
 5. Test on the target arch. Make sure that the config loads, that `is_tuned`
    is `True` for each tuned M and that the results do not change. For GEMM,
-   `verify_configs.py --expect-tuned` checks `is_tuned`.
+   `verify_configs.py --expect-tuned` checks `is_tuned`, and then times the
+   config with the kernel's benchmark.
 
 ## Seed a new arch
 

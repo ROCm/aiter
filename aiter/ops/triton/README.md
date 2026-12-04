@@ -57,7 +57,10 @@ rules are in [`configs/AGENTS.md`](configs/AGENTS.md).
 17. Add a benchmark: `op_tests/op_benchmarks/triton/bench_<op>.py`.
     Benchmarks obey the
     [device and dtype rules](../../../op_tests/triton_tests/README.md#device-and-dtype)
-    of the tests.
+    of the tests. A GEMM benchmark that the tuning scripts use has a
+    `make_bench_case` that takes a config (see `bench_gemm_a16w16.py`). The
+    tuner times configs only through it, so do not add a second timer or
+    launch for the tuner.
 
 ### Comments and docs
 
@@ -192,11 +195,6 @@ kernel loads its config with one call:
 def _get_config(M: int, N: int, K: int):
     return get_gemm_config("GEMM-A16W16", M, N, K)  # returns (config, is_tuned)
 ```
-
-`get_gemm_config` can also take `layout` (for example `"TT"`). It then also
-reads `<CONFIG_NAME>-<suffix>-layout=<layout>.json` if it exists, and the
-buckets of that file replace those of the same name. See
-[GEMM](configs/AGENTS.md#gemm).
 
 Unified attention keys have only the axes that they need, for example
 `D_LEQ_128.Q_LEQ_1.DT_fp8_fp8`. The dtype key is `DT_<q>_<k>` (query, K
