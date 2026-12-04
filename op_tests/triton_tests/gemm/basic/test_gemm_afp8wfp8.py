@@ -763,7 +763,9 @@ def test_row_scaled_fp8_projection_with_token_and_column_tails(dtype):
 def test_public_group32_dispatch(m, n, k, group_n, configured, raw_views, monkeypatch):
     if configured:
         monkeypatch.setattr(
-            gemm_op_a8w8, "get_CKGEMM_config", lambda *args: {"libtype": "triton"}
+            gemm_op_a8w8,
+            "get_CKGEMM_config",
+            lambda *args, **kwargs: {"libtype": "triton"},
         )
     x, w, xs, ws = generate_group32_inputs(m, n, k)
     if group_n == 1:
@@ -820,7 +822,9 @@ def test_public_group32_compile_dynamic_rows(split_k):
 def test_public_group32_graph_replay(configured, split_k, monkeypatch):
     if configured:
         monkeypatch.setattr(
-            gemm_op_a8w8, "get_CKGEMM_config", lambda *args: {"libtype": "triton"}
+            gemm_op_a8w8,
+            "get_CKGEMM_config",
+            lambda *args, **kwargs: {"libtype": "triton"},
         )
     x, w, xs, ws = generate_group32_inputs(3, 4096, 1280)
     gemm_a8w8_blockscale(x, w, xs, ws, split_k=split_k)

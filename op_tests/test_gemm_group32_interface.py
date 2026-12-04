@@ -103,7 +103,7 @@ def test_public_native_group32_route(
         calls.append(kwargs)
         return expected
 
-    def lookup(m, n, k, tuned_file):
+    def lookup(m, n, k, tuned_file, device=None):
         assert (m, n, k) == (3, 65, 64)
         assert tuned_file.endswith("a8w8_blockscale_group32_tuned_gemm.csv")
         calls.append("lookup")
@@ -144,7 +144,11 @@ def test_public_legacy_ck_route_and_readonly_schema(monkeypatch, libtype):
     monkeypatch.setattr(
         gemm_op_a8w8,
         "get_CKGEMM_config",
-        lambda *args: {"libtype": libtype, "splitK": 2, "kernelName": "existing"},
+        lambda *args, **kwargs: {
+            "libtype": libtype,
+            "splitK": 2,
+            "kernelName": "existing",
+        },
     )
     monkeypatch.setattr(gemm_op_a8w8, f"gemm_a8w8_blockscale_{libtype}", ck)
     x = torch.empty((3, 128), dtype=torch.float8_e4m3fn)
@@ -221,7 +225,7 @@ def test_scale_formats_have_independent_backend_configs(
 def test_legacy_triton_config_and_fallback(monkeypatch, configured):
     calls = []
 
-    def lookup(*args):
+    def lookup(*args, **kwargs):
         calls.append("lookup")
         return {"libtype": "triton"} if configured else None
 
@@ -258,7 +262,7 @@ def test_legacy_scale_format_rejects_native_split_override():
     "invalid", ["activation_groups", "weight_groups", "mixed_formats"]
 )
 def test_invalid_byte_scales_never_reach_legacy_dispatch(monkeypatch, invalid):
-    def lookup(*args):
+    def lookup(*args, **kwargs):
         pytest.fail("Invalid byte scales reached backend configuration lookup")
 
     monkeypatch.setattr(gemm_op_a8w8, "get_CKGEMM_config", lookup)
