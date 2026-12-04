@@ -72,6 +72,7 @@ ENV_NOT_CODE = frozenset(
         # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
         # its own factory arguments (v41_shared, its tile, shared_add).
         "AITER_MEGA_SHARED_IN",
+        "AITER_MEGA_SHARED_PLAN",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -377,10 +378,18 @@ AOT_CACHES = {
     "moe_topids_to_rows": {},
     "moe_topids_to_rows_lds": {},
     "moe_contiguous_psum_remap": {
-        "sources": ("kernels/moe_route_maps.py",),
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
     },
     "moe_route_psum_fused": {
-        "sources": ("kernels/moe_route_maps.py",),
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
     },
     "moe_scatter_copy_preshuffle_scale": {},
     # Attention, GDN, conv3d
