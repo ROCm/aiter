@@ -7,9 +7,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 # You may obtain a copy of the Apache License at
 # http://www.apache.org/licenses/LICENSE-2.0
-# Changes: push-only (the fused top-k tail and its tie rule removed), every
-# block scored (no forced-block sentinels), replicated cache only, aiter's
-# legacy buffer_ops, no amd-kernels package dependencies.
+# Changes: every block scored (no forced-block sentinels), replicated cache
+# only, aiter's legacy buffer_ops, no amd-kernels package dependencies; the fused
+# top-16 tail (``topk``) scales the scores before the push and selects with
+# aiter's ``sparse_pa_nvfp4_select`` (the decode attention's own selection, pins
+# included) instead of amd-kernels' ``row_top16_w4``.
 
 """MiniMax-M3 decode index scorer split over four GPUs by context (FlyDSL, gfx950, TP4).
 
@@ -49,6 +51,21 @@ bounded wait (MAX_POLLS) traps. A peer's scores of call
 n + 1 land in this rank's receive buffer only after this rank's index-q rows of
 call n + 1, i.e. after everything this rank queued before that call on its
 stream (the restore of call n included).
+
+The fused top-16 (``compile_score_push(..., topk=True)``, up to TK_MAX_ROWS rows)
+pushes the scores, times the score scale, into a receive buffer of its own that
+is all MARKER between calls, and raises no flags: the last min(rows, grid - 1)
+workgroups select, one row each. A selector spins (bounded, as every wait here)
+until no score word its request's pushes write (all four ranks', its own too)
+holds MARKER, picks the row's top 16 block ids exactly as
+``sparse_pa_nvfp4_decode(index_score=...)`` does (``sparse_pa_nvfp4_select``:
+descending score, ties to the larger block, NaN on top, the init / local pins,
+-1 past the live count), stores them and writes MARKER back over those words.
+No peer pushes call n + 1's scores before this rank's index-q rows of call
+n + 1, so the reset lands first. The workgroup before the selectors collects
+the done words and bumps the call count. The selectors are the last workgroups
+dispatched, so their spinning never keeps a scoring workgroup off a CU, and few
+enough (<= TK_MAX_ROWS) to stay resident beside the rest.
 """
 
 import flydsl.compiler as flyc
@@ -63,6 +80,13 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels import buffer_ops
+from aiter.ops.flydsl.kernels.sparse_pa_nvfp4_select import (
+    CAND_DWORDS,
+    SEL_DWORDS,
+    TMP_DWORDS,
+    first_window,
+    row_top16_prologue,
+)
 
 # ---------------------------------------------------------------------------
 # Geometry of the NVFP4 index page and of the four-GPU split
@@ -255,6 +279,14 @@ SC1 = 0x10  # load cache policy: coherent across the XCDs' L2s
 # units of 4 blocks (one page per wave) up to this many: more workgroups shorten a wave's page chain; above it their
 # 16 B peer stores lose (M 8 at 32K 17.2 -> 13.3 us; 512 units at 512K +6.5%)
 UNIT_MAX = 256
+# the fused top-16 (one spinning selector workgroup per row, the last ones) up to
+# this many rows: the selectors must stay resident beside the scoring workgroups,
+# and they slow the call as their count grows (amd-kernels: 128K, 40-128 rows
+# -0.7..-1.0 us vs two launches)
+TK_MAX_ROWS = 128
+# the fused top-16's empty score word: a signaling-NaN payload, which no scorer
+# arithmetic writes (MFMA, max and multiply give quiet NaNs at most)
+MARKER = 0x7FA5A5A5
 
 
 def _uni(x):
@@ -277,15 +309,24 @@ def _wave_scan(x, lane, steps):
     return x
 
 
-def compile_score_push(ql: int, small: bool):
+def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = False):
     """``ql`` rows per request (1 .. MAX_QL). ``small``: at most 32 requests; one wave
-    builds their prefixes."""
+    builds their prefixes. ``topk``: the fused top-16 (scaled scores into a MARKER
+    receive buffer, the last workgroups select; see the module docstring);
+    ``pins``: its init / local pins are live (``sparse_pa_nvfp4_decode``'s
+    ``init_blocks`` / ``local_blocks``)."""
     assert 1 <= ql <= MAX_QL, ql
+    assert topk or not pins
     QL = ql
     NR = 32 if small else MAX_REQS
     NR_LOG = NR.bit_length() - 1
     NG = (HEADS * QL + 15) // 16  # 16-column MFMA groups
-    name = f"minimax_m3_index_score_split4_push_d128_p128_r{HEADS * QL}h4"
+    TOPK, PINS = topk, pins
+    if topk:
+        name = f"minimax_m3_index_score_split4_top16_d128_p128_r{HEADS * QL}h4"
+        name += "_pins" if pins else ""
+    else:
+        name = f"minimax_m3_index_score_split4_push_d128_p128_r{HEADS * QL}h4"
     if small:
         name += "_n32"
 
@@ -299,6 +340,11 @@ def compile_score_push(ql: int, small: bool):
         incl: fx.Array[fx.Int32, NR]  # inclusive prefix of the run counts
         seq: fx.Array[fx.Int32, NR]
         wsum: fx.Array[fx.Int32, NW]
+        if topk:
+            # the fused selection's candidates, running top 16 and scratch
+            cand: fx.Array[fx.Int32, CAND_DWORDS, 16]
+            sel: fx.Array[fx.Int32, SEL_DWORDS, 16]
+            tmp: fx.Array[fx.Int32, TMP_DWORDS, 16]
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
     def kernel(
@@ -329,6 +375,12 @@ def compile_score_push(ql: int, small: bool):
         i32_num_reqs: fx.Int32,
         i32_me: fx.Int32,
         i32_nwg: fx.Int32,  # workgroups (the grid)
+        arg_topk: fx.Int64,  # topk: this head's ids [rows, 16] i32 (row stride below)
+        i64_t_row: fx.Int64,
+        i32_tk_width: fx.Int32,  # topk: readable blocks of a score row (multiple of 64)
+        i32_scale: fx.Int32,  # topk: the score scale's fp32 bits (after the max)
+        i32_init: fx.Int32,  # topk with pins: leading / trailing blocks forced in
+        i32_local: fx.Int32,
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         tx, pid = fx.thread_idx.x, fx.block_idx.x
@@ -562,6 +614,7 @@ def compile_score_push(ql: int, small: bool):
 
         zero4 = fx.Vector.filled(4, 0.0, fx.Float32)
         neg_inf = fx.Float32(float("-inf"))
+        scale = _as_f32(i32_scale)
 
         def reduce(v, t, run, masked, lim):
             for e in range_constexpr(4):
@@ -781,12 +834,17 @@ def compile_score_push(ql: int, small: bool):
                     c7, s7 = res[2][7]
                     e = fx.Int32(0) if UNIT else (w0 + j) & 3
                     ov0 = res[0]
+                    if const_expr(TOPK):
+                        # the restore's fp32 product, applied before the push
+                        ov0 = ov0 * scale
                     v00 = (e == 0).select(ov0, v00)
                     v01 = (e == 1).select(ov0, v01)
                     v02 = (e == 2).select(ov0, v02)
                     v03 = (e == 3).select(ov0, v03)
                     if const_expr(NG == 2):
                         ov1 = res[1]
+                        if const_expr(TOPK):
+                            ov1 = ov1 * scale
                         v10 = (e == 0).select(ov1, v10)
                         v11 = (e == 1).select(ov1, v11)
                         v12 = (e == 2).select(ov1, v12)
@@ -938,9 +996,114 @@ def compile_score_push(ql: int, small: bool):
             # workgroup scope: the receive buffer is uncached memory, no stale L2 lines to invalidate
             _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
 
-        if pid == i32_nwg - 1:
-            collect_and_signal()
-            wait_all()
+        # a row's score words: thread tx reads 16 B (positions 4 q .. 4 q + 3) of
+        # quad q = tx, tx + 256, ...; the four are rank (tx % 16) // 4's slots of
+        # their chunk
+        src = (tx % 16) // 4
+
+        def wait_row(row, nb):
+            """Spin until no score word the request's pushes write holds MARKER:
+            rank p writes its slots of the chunks c < cdiv(nb - p, 64) (nb: the
+            request's blocks), visible or not, so none lands after the reset.
+            Bounded: traps after MAX_POLLS rounds."""
+            chunks = (nb + 63) // 64
+            src_chunks = (nb > src).select((nb - src + 63) // 64, zero)
+            rr = buffer_ops.create_buffer_resource_from_addr(
+                row, num_records_bytes=fx.Int64(chunks) * 256
+            )
+            wsum = smem.wsum.ptr
+            miss = fx.Int32(1)
+            polls = fx.Int32(0)
+            while miss != 0:
+                m = zero
+                qi = fx.Int32(tx)
+                while qi < chunks * 16:
+                    v = Vec(
+                        buffer_ops.buffer_load(
+                            rr, qi * 4, vec_width=4, dtype=fx.Int32, cache_modifier=SYS
+                        )
+                    )
+                    for e in range_constexpr(4):
+                        hole = (fx.Int32(v[e]) == fx.Int32(MARKER)) & (
+                            qi // 16 < src_chunks
+                        )
+                        m = m | hole.select(fx.Int32(1), zero)
+                    qi = qi + 64 * NW
+                any_w = fx.Int64(fx.rocdl.ballot(T.i64, m != 0)) != 0
+                if lane == 0:
+                    wsum[wave] = any_w.select(fx.Int32(1), zero)
+                # the fence keeps the loads in the loop
+                _llvm.FenceOp(_llvm.AtomicOrdering.acq_rel, syncscope="workgroup")
+                fx.gpu.barrier()
+                miss = (
+                    fx.Int32(wsum[0])
+                    | fx.Int32(wsum[1])
+                    | fx.Int32(wsum[2])
+                    | fx.Int32(wsum[3])
+                )
+                fx.gpu.barrier()
+                polls = polls + 1
+                _trap_after(polls)
+
+        def reset_row(row, nb):
+            """MARKER over the row's words of every chunk its request's pushes can
+            write (chunks < cdiv(nb, 64))."""
+            n4 = ((nb + 63) // 64) * 16
+            rr = buffer_ops.create_buffer_resource_from_addr(
+                row, num_records_bytes=fx.Int64(n4) * 16
+            )
+            mk = Vec.from_elements([fx.Int32(MARKER)] * 4, fx.Int32)
+            qi = fx.Int32(tx)
+            while qi < n4:
+                buffer_ops.buffer_store(mk, rr, qi * 4, cache_modifier=SYS)
+                qi = qi + 64 * NW
+
+        if const_expr(TOPK):
+            # the last min(rows, grid - 1) workgroups select, one row each (a
+            # smaller grid continues at row + their count); the one before them
+            # collects the done words and bumps the call count
+            rows = i32_num_reqs * QL
+            ktk = _min(i32_nwg - 1, rows)
+            first = i32_nwg - ktk
+            if pid == first - 1:
+                collect()
+                buffer_ops.buffer_store(
+                    calls, cr, CNT_SC, mask=tx == 0, cache_modifier=SYS
+                )
+            if pid >= first:
+                t = pid - first
+                while t < rows:
+                    seq = fx.Int32(seq_l[t // QL])
+                    # the row's live blocks, as the attention counts them
+                    kv0 = seq - QL + t % QL + 1
+                    nblk = ((kv0 < 0).select(zero, kv0) + (BLK - 1)) // BLK
+                    row = _sel4(i32_me, arg_d0, arg_d1, arg_d2, arg_d3) + fx.Int64(
+                        t
+                    ) * fx.Int64(i32_s) * fx.Int64(4)
+                    nb = (seq + (BLK - 1)) // BLK
+                    wait_row(row, nb)
+                    pre = first_window(tx, row, i32_tk_width, True)
+                    row_top16_prologue(
+                        tx,
+                        row,
+                        i32_tk_width,
+                        pre,
+                        nblk,
+                        i32_init,
+                        i32_local,
+                        PINS,
+                        smem.cand.ptr,
+                        smem.sel.ptr,
+                        smem.tmp.ptr,
+                        arg_topk + fx.Int64(t) * i64_t_row * fx.Int64(4),
+                        True,
+                    )
+                    reset_row(row, nb)
+                    t = t + ktk
+        else:
+            if pid == i32_nwg - 1:
+                collect_and_signal()
+                wait_all()
 
     @flyc.jit
     def launch(
@@ -971,6 +1134,12 @@ def compile_score_push(ql: int, small: bool):
         i32_num_reqs: fx.Int32,
         i32_me: fx.Int32,
         i32_nwg: fx.Int32,
+        arg_topk: fx.Int64,
+        i64_t_row: fx.Int64,
+        i32_tk_width: fx.Int32,
+        i32_scale: fx.Int32,
+        i32_init: fx.Int32,
+        i32_local: fx.Int32,
         stream: fx.Stream,
     ):
         kernel(
@@ -1001,6 +1170,12 @@ def compile_score_push(ql: int, small: bool):
             i32_num_reqs,
             i32_me,
             i32_nwg,
+            arg_topk,
+            i64_t_row,
+            i32_tk_width,
+            i32_scale,
+            i32_init,
+            i32_local,
         ).launch(grid=(fx.Int64(i32_nwg), 1, 1), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name

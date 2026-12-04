@@ -47,12 +47,28 @@ allocator, kept for the process: 256 * S * width * 4 B of scores + 4 * 256 * S *
 64 MB at 1M). It is allocated at the first eager call, i.e. in a serving
 engine's graph warm-up after the KV cache was sized, so it comes out of the
 non-KV headroom (as the graph pools do); the size is logged.
+
+Fused top-16 (``minimax_m3_index_split4_topk``; opt-in, a separate entry): up to
+TK_MAX_ROWS (128) rows, one launch scores on the four GPUs, pushes the scaled
+scores into a receive buffer of its own (all MARKER between calls), and its last
+workgroups select each row's top 16 block ids into the caller's ``topk_idx``,
+exactly the ids ``sparse_pa_nvfp4_decode(index_score=..., init_blocks=...,
+local_blocks=...)`` would pick from the scorer's ``out`` (no restore, no score
+tensor, no selection in the attention: the caller then runs the attention on
+``topk_idx``). Same route, gates, collective contract and fallbacks as the
+scorer, plus rows <= TK_MAX_ROWS; its receive buffer (128 x width x 4 B: 0.8 MB
+at a 196K-token bound, 8 MB at 2M) is made, filled and its kernels compiled and
+run once at the first eager call of a shape class (a collective), and a capture
+without it falls back (returns False). That setup runs kernels on the shape
+class's buffers, so it must not overlap another host thread's calls on them (a
+serving engine's single-threaded warm-up).
 """
 
 import ctypes
 import functools
 import logging
 import os
+import struct
 import threading
 
 import torch
@@ -91,6 +107,10 @@ SPLIT4_MIN_REQS = 32
 SPLIT4_MIN_BLOCKS = 512
 SPLIT4_MAX_BLOCKS = 16384
 MAX_REQS = K.MAX_REQS  # one request per thread in the kernel's prefix sum
+# rows (requests x S) the fused top-16 takes: its selector workgroups spin and
+# must stay resident beside the scoring ones
+TK_MAX_ROWS = K.TK_MAX_ROWS
+TOPK = 16
 _RESTORE_TILE = 512
 _HIP_DEVICE_MALLOC_UNCACHED = 0x3
 _HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 0x1
@@ -284,6 +304,10 @@ class Split4Buffers:
         # index-q mailbox or the score buffer. Across ranks the calls must still
         # come in the same order (the threads' own schedule, e.g. TBO's yields).
         self.lock = threading.Lock()
+        # the fused top-16's MARKER receive buffer (``_create_marker``): False
+        # until a first eager top-16 call makes it, None once refused
+        self.mark = False
+        self.mark_ptrs = None
         dist.barrier(group=tp.cpu_group)
 
     def calls(self) -> int:
@@ -324,6 +348,12 @@ def _push_kernel(device_index: int, query_len: int, small: bool):
     """One launcher per device: a compiled FlyDSL handle is bound to the device
     it was compiled on (``_run_compiled`` keeps one handle a launcher)."""
     return K.compile_score_push(query_len, small)
+
+
+@functools.cache
+def _topk_kernel(device_index: int, query_len: int, small: bool, pins: bool):
+    """The fused top-16 launcher of a device (``_push_kernel``)."""
+    return K.compile_score_push(query_len, small, topk=True, pins=pins)
 
 
 def _end_bytes(t: torch.Tensor) -> int:
@@ -499,22 +529,9 @@ def _create_buffers(key, tp, device, S, width):
         return buf
 
 
-def _score_with(
-    buf,
-    idx_q,
-    k_data,
-    k_scale,
-    block_table,
-    seq_lens,
-    S,
-    H,
-    sm_scale,
-    max_block,
-    out,
-    batch,
-):
-    """One routed call on ``buf`` (see ``maybe_score_split4``)."""
-    # the page views: data [pages, 128, 64] then scale [pages, 128, 8] of one page
+def _page_stride(k_data, k_scale, block_table) -> int:
+    """The page stride of the NVFP4 index cache views (data [pages, 128, 64], then
+    scale [pages, 128, 8] of one page); raises for layouts the route cannot read."""
     page_stride = k_data.stride(0)
     if (
         k_scale.stride(0) != page_stride
@@ -530,6 +547,25 @@ def _score_with(
             f"{K.PAGE_BYTES}) and a row-major block table; set "
             "AITER_MINIMAX_M3_INDEX_SPLIT4=0 on every rank for other layouts"
         )
+    return page_stride
+
+
+def _score_with(
+    buf,
+    idx_q,
+    k_data,
+    k_scale,
+    block_table,
+    seq_lens,
+    S,
+    H,
+    sm_scale,
+    max_block,
+    out,
+    batch,
+):
+    """One routed call on ``buf`` (see ``maybe_score_split4``)."""
+    page_stride = _page_stride(k_data, k_scale, block_table)
 
     from aiter.ops.flydsl.kernels.minimax_m3_index_score import alloc_score
 
@@ -570,6 +606,12 @@ def _push_args(buf, iq, pages, page_stride, block_table, seq_lens):
         int(batch),
         int(buf.rank),
         int(K.grid_for(batch, S)),
+        0,  # the fused top-16's arguments, unused here
+        0,
+        0,
+        0,
+        0,
+        0,
         torch.cuda.current_stream(device).cuda_stream,
     )
     return exe, args
@@ -654,3 +696,306 @@ def _warm_up(buf, tp) -> None:
 def _flat(exe_args):
     exe, args = exe_args
     return (exe, *args)
+
+
+# ---------------------------------------------------------------------------
+# The fused top-16 (``minimax_m3_index_split4_topk``)
+# ---------------------------------------------------------------------------
+def _f32_bits(x: float) -> int:
+    """The int32 bits of ``x`` rounded to fp32 (as a Triton fp32 argument is)."""
+    return struct.unpack("<i", struct.pack("<f", x))[0]
+
+
+def _topk_small_variants(S: int) -> tuple:
+    """The ``small`` push variants the fused top-16 reaches at S rows a request."""
+    max_batch = TK_MAX_ROWS // S
+    return (True, False) if max_batch > K.GRID_SMALL_REQS else (True,)
+
+
+def _topk_args(
+    buf, iq, pages, page_stride, block_table, seq_lens, scale_bits, ids, init, local
+):
+    """The fused top-16 launcher and its arguments for this call."""
+    device = buf.device
+    batch, S, width = seq_lens.shape[0], buf.query_len, buf.width
+    rows = batch * S
+    grid = K.grid_for(batch, S)
+    # one collector and one selector a row; the selectors stay few enough to be
+    # resident beside the scoring workgroups
+    assert grid >= 2 and min(grid - 1, rows) <= TK_MAX_ROWS, (grid, rows)
+    assert rows <= buf.mark_rows, rows
+    exe = _topk_kernel(device.index, S, batch <= K.GRID_SMALL_REQS, bool(init or local))
+    args = (
+        iq.data_ptr(),
+        pages.data_ptr(),
+        buf.lut.data_ptr(),
+        *buf.mark_ptrs,
+        block_table.data_ptr(),
+        seq_lens.data_ptr(),
+        buf.counts.data_ptr(),
+        *buf.flag_ptrs,
+        *buf.iq_ptrs,
+        int(buf.max_rows),
+        int(page_stride),
+        int(width),
+        int(rows * width * 4),
+        int(block_table.stride(0)),
+        _end_bytes(block_table),
+        int(batch),
+        int(buf.rank),
+        int(grid),
+        ids.data_ptr(),
+        int(ids.stride(1)),
+        int(width),
+        int(scale_bits),
+        int(init),
+        int(local),
+        torch.cuda.current_stream(device).cuda_stream,
+    )
+    return exe, args
+
+
+def _launch_topk(
+    buf, iq, pages, page_stride, block_table, seq_lens, sm_scale, ids, init, local
+):
+    """The fused top-16 into ``ids`` [1, >= rows, 16] on the current stream."""
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    device = buf.device
+    scale_bits = _f32_bits(float(sm_scale * LOG2E))
+    with buf.lock, torch.cuda.device(device):
+        _order_after_last(buf, device)
+        exe, args = _topk_args(
+            buf,
+            iq,
+            pages,
+            page_stride,
+            block_table,
+            seq_lens,
+            scale_bits,
+            ids,
+            init,
+            local,
+        )
+        _run_compiled(exe, *args)
+
+
+def _create_marker(buf, tp) -> None:
+    """``buf``'s MARKER receive buffer [min(max_rows, TK_MAX_ROWS), width] fp32
+    (uncached, mapped by the peers, all MARKER), then the fused kernels' warm-up:
+    a collective on the TP CPU group, eager only, every rank-local failure agreed
+    (``buf.mark`` None then: the fused route stays off for this shape class).
+    Caller holds _BUFFERS_LOCK."""
+    import torch.distributed as dist
+
+    device = buf.device
+    rows = min(buf.max_rows, TK_MAX_ROWS)
+    nbytes = rows * buf.width * 4
+    failure, mine = None, (0, b"")
+    try:
+        with torch.cuda.device(device):
+            mine = _alloc_uncached(nbytes)
+    except Exception as error:  # noqa: BLE001 - agreed below
+        failure = error
+    try:
+        if not _agree(failure is None, tp.cpu_group):
+            raise RuntimeError(f"allocation failed ({failure})")
+        handles = [None] * K.WORLD
+        dist.all_gather_object(handles, mine[1], group=tp.cpu_group)
+        try:
+            with torch.cuda.device(device):
+                ptrs = [
+                    mine[0] if r == buf.rank else _open_handle(handles[r])
+                    for r in range(K.WORLD)
+                ]
+                mark = torch.as_tensor(
+                    _DevicePointer(mine[0], nbytes), device=device
+                ).view(torch.int32)
+                mark.fill_(K.MARKER)
+            torch.cuda.synchronize(device)
+        except Exception as error:  # noqa: BLE001 - agreed below
+            failure = error
+        if not _agree(failure is None, tp.cpu_group):
+            raise RuntimeError(f"peer mapping failed ({failure})")
+        # every rank's buffer is all MARKER before any rank pushes into it
+        dist.barrier(group=tp.cpu_group)
+        buf.mark_ptrs, buf.mark_rows, buf.mark = ptrs, rows, mark
+        _warm_up_topk(buf, tp)
+        logger.info(
+            "minimax_m3 index split4: fused top-16 up to %d rows, %.1f MiB more "
+            "IPC buffer here",
+            TK_MAX_ROWS,
+            nbytes / 2**20,
+        )
+    except RuntimeError as error:  # agreed by every rank
+        logger.warning("minimax_m3 index split4 top-16 off: %s", error)
+        buf.mark, buf.mark_ptrs = None, None
+
+
+def _warm_up_topk(buf, tp) -> None:
+    """Compile every fused variant the shape class reaches (``small``, pins) and
+    run each once, eagerly, at setup (every rank, the same calls), as
+    ``_warm_up`` does for the push: compile failures and launch failures are
+    agreed, so the route turns off on every rank; raises RuntimeError then."""
+    from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled
+
+    device, S = buf.device, buf.query_len
+    failure, calls = None, []
+    try:
+        with torch.cuda.device(device):
+            pages = torch.zeros((1, K.PAGE_BYTES), dtype=torch.uint8, device=device)
+            for small in _topk_small_variants(S):
+                batch = 1 if small else K.GRID_SMALL_REQS + 1
+                rows = batch * S
+                iq = torch.zeros((rows, K.D), dtype=torch.float8_e4m3fn, device=device)
+                table = torch.zeros((batch, 1), dtype=torch.int32, device=device)
+                seq = torch.full((batch,), S, dtype=torch.int32, device=device)
+                ids = torch.empty((1, rows, TOPK), dtype=torch.int32, device=device)
+                for pins in (False, True):
+                    init, local = (1, 1) if pins else (0, 0)
+                    calls.append((iq, table, seq, ids, init, local))
+                    exe, args = _topk_args(
+                        buf, iq, pages, K.PAGE_BYTES, table, seq, 0, ids, init, local
+                    )
+                    _preload_compiled(exe, *args)
+    except Exception as error:  # noqa: BLE001 - agreed below
+        failure = error
+    if not _agree(failure is None, tp.cpu_group):
+        raise RuntimeError(f"warm-up: setup failed ({failure})")
+    try:
+        for iq, table, seq, ids, init, local in calls:
+            _launch_topk(
+                buf, iq, pages, K.PAGE_BYTES, table, seq, 1.0, ids, init, local
+            )
+        torch.cuda.synchronize(device)
+    except Exception as error:  # noqa: BLE001 - agreed below
+        failure = error
+    if not _agree(failure is None, tp.cpu_group):
+        raise RuntimeError(f"warm-up: launch failed ({failure})")
+
+
+def topk_warm_up_calls(S: int) -> int:
+    """Calls the fused top-16's setup makes on the buffers (tests)."""
+    return 2 * len(_topk_small_variants(S))
+
+
+def _check_topk_out(topk_idx, rows, device) -> None:
+    if not (
+        isinstance(topk_idx, torch.Tensor)
+        and topk_idx.dtype == torch.int32
+        and topk_idx.dim() == 3
+        and topk_idx.shape[0] == 1
+        and topk_idx.shape[1] >= rows
+        and topk_idx.shape[2] == TOPK
+        and topk_idx.stride(2) == 1
+        and (rows <= 1 or topk_idx.stride(1) >= TOPK)
+        and topk_idx.device == device
+    ):
+        raise ValueError(
+            "topk_idx must be int32 [1, >= rows, 16] (unit last stride, rows not "
+            "overlapping) on idx_q's device"
+        )
+
+
+def minimax_m3_index_split4_topk(
+    idx_q,
+    k_data,
+    k_scale,
+    block_table,
+    seq_lens,
+    S,
+    H,
+    sm_scale,
+    max_block,
+    topk_idx,
+    init_blocks: int = 0,
+    local_blocks: int = 0,
+    min_reqs: int | None = None,
+) -> bool:
+    """The MiniMax-M3 NVFP4 decode index scorer and its top-16 selection in one
+    launch on the four GPUs of aiter's TP group (opt-in; see the module
+    docstring). Arguments as ``score_flydsl_nvfp4`` (``k_round="e4m3"``, no CP
+    shard, no ``out``) plus ``topk_idx`` [1, >= rows, 16] int32 and the pins
+    ``init_blocks`` / ``local_blocks`` of ``sparse_pa_nvfp4_decode``.
+
+    Returns True when the fused route took the call: ``topk_idx[0, :rows]`` then
+    holds, per row, exactly the ids ``sparse_pa_nvfp4_decode(..., index_score=
+    <the scorer's out>, init_blocks=init_blocks, local_blocks=local_blocks)``
+    would select and store (descending score, ties to the larger block, NaN on
+    top, the pins, -1 past the row's live blocks), ready for the attention's
+    ``topk_idx`` path. Returns False when the caller must use its usual path
+    (scorer plus selection), which is the case for anything outside the split4
+    route (``split4_takes`` with ``min_reqs``), above TK_MAX_ROWS rows, without
+    a four-rank TP group, after an agreed setup failure, and in a capture before
+    an eager call made the buffers. Every rank of the group must make the same
+    calls in the same order, with the same shapes, ``min_reqs`` and pins; the
+    route is rank-invariant. Invalid arguments raise ValueError."""
+    if min_reqs is not None and (
+        isinstance(min_reqs, bool) or not isinstance(min_reqs, int) or min_reqs < 1
+    ):
+        raise ValueError(f"min_reqs must be a positive int or None, got {min_reqs!r}")
+    for name, v in (("init_blocks", init_blocks), ("local_blocks", local_blocks)):
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < 2**31:
+            raise ValueError(f"{name} must be a non-negative int, got {v!r}")
+    from aiter import dtypes
+    from aiter.ops.flydsl.kernels.minimax_m3_index_score import _validate_call
+
+    _validate_call(
+        idx_q,
+        k_data,
+        S,
+        H,
+        max_block,
+        block_table,
+        seq_lens,
+        None,
+        None,
+        k_scale,
+        "e4m3",
+        1,
+        0,
+        sm_scale,
+    )
+    batch = seq_lens.shape[0]
+    rows = batch * S
+    _check_topk_out(topk_idx, rows, idx_q.device)
+    if rows > TK_MAX_ROWS or not split4_takes(
+        batch, S, H, idx_q.dtype == dtypes.fp8, max_block, min_reqs
+    ):
+        return False
+    tp = _tp_group()
+    if tp is None:
+        return False
+    width = -(-max_block // 64) * 64
+    device = idx_q.device
+    key = buffers_key(tp, device.index, S, width)
+    buf = _BUFFERS.get(key, False)
+    if buf is False:
+        buf = _create_buffers(key, tp, device, S, width)
+    if buf is None:
+        return False
+    if buf.mark is False:
+        with _BUFFERS_LOCK:
+            if buf.mark is False and not torch.cuda.is_current_stream_capturing():
+                _create_marker(buf, tp)
+    if buf.mark is None or buf.mark is False:
+        return False  # refused, or a capture before the first eager call
+    page_stride = _page_stride(k_data, k_scale, block_table)
+    iq = (
+        idx_q.view(rows, K.D)
+        if idx_q.stride(0) == K.D and idx_q.stride(2) == 1
+        else idx_q.reshape(rows, K.D).contiguous()
+    )
+    _launch_topk(
+        buf,
+        iq,
+        k_data,
+        page_stride,
+        block_table,
+        seq_lens,
+        sm_scale,
+        topk_idx,
+        init_blocks,
+        local_blocks,
+    )
+    return True
