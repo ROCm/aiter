@@ -41,7 +41,7 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
 
 --suite norm: the post-GEMM2 RMSNorm, sum_k w_k * rms_norm((1 + weight) * y_k), on the
 staged and large-input routes against the fp32 reference, with -1 slots carrying NaN
-weights and the norm weight and eps changing between calls (default --mtpr 2048), on
+weights and the norm weight and eps changing between calls, eps also alone (default --mtpr 2048), on
 the separated gate/up W1 Muse Spark serves (--w1-gate-up interleaved for the other).
 An instance without the large-input route at a LARGE_M_MTPRS capacity fails:
 
@@ -2028,7 +2028,8 @@ def _run_routes(args, rank, world, device):
 def _run_norm(args, rank, world, device):
     """Post-GEMM2 RMSNorm: the staged and large-input routes against the fp32 reference
     sum_k w_k * rms_norm((1 + weight) * y_k), with -1 slots carrying NaN weights and the
-    norm weight and eps changing between calls as a layer switch does."""
+    norm weight and eps changing between calls as a layer switch does, eps also alone.
+    """
     net = NETWORKS[args.network]
     packed = _quantize_weights(
         net["model_dim"],
@@ -2041,21 +2042,22 @@ def _run_norm(args, rank, world, device):
     )
     # The same norms on every rank, as one layer's weights are: zero-centered bf16 weights.
     generator = torch.Generator(device=device).manual_seed(args.seed)
-    norms = [
+    gains = [
         (
-            (
-                0.25
-                * torch.randn(
-                    net["model_dim"],
-                    dtype=torch.float32,
-                    device=device,
-                    generator=generator,
-                )
-            ).to(torch.bfloat16),
-            eps,
-        )
-        for eps in (1e-6, 1e-5)
+            0.25
+            * torch.randn(
+                net["model_dim"],
+                dtype=torch.float32,
+                device=device,
+                generator=generator,
+            )
+        ).to(torch.bfloat16)
+        for _ in range(2)
     ]
+    # A route's mean square is about 1.3e5 here, so only an eps of that order changes the
+    # output: norm1 is norm0's weight with such an eps, which a call that ignored eps or
+    # kept norm0's would fail.
+    norms = [(gains[0], 1e-6), (gains[0], 3e5), (gains[1], 1e-5)]
     moe = MegaMoEV2(
         rank=rank,
         world_size=world,
