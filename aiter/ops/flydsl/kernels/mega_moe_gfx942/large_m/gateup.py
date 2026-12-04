@@ -51,10 +51,11 @@ def gateup_task_emitter(
     inter_dim, hidden_dim, topk, e_local, swiglu_limit=0.0, wide=False
 ):
     """One GateUp task -> SimpleNamespace(n_tiles, emit); emit(lds, pA, pB, pC, pScaleC,
-    pScaleA, pScaleB, pSortedIds, num_tokens, num_blocks, block, n_tile, expert, tid,
-    epilog_hook, rows) runs N tile ``n_tile`` of ``block``; ``rows``: the block's valid
-    rows. swiglu_limit > 0: SiLU(min(gate, limit)) * clamp(up, -limit, limit). ``wide``:
-    pA and pC (a2) of 2 GiB or more, from a 64-bit base per block (sorted IDs = rows).
+    pScaleA, pScaleB, pSortedIds, num_tokens, rows_cap, row0, n_tile, expert, tid,
+    epilog_hook, rows) runs N tile ``n_tile`` of the 256-row block from sorted row
+    ``row0`` on (of ``rows_cap``); ``rows``: the block's valid rows. swiglu_limit > 0:
+    SiLU(min(gate, limit)) * clamp(up, -limit, limit). ``wide``: pA and pC (a2) of 2 GiB
+    or more, from a 64-bit base per block (sorted IDs = rows).
     """
     I, K = inter_dim, hidden_dim
     KB = K // 128
@@ -76,8 +77,8 @@ def gateup_task_emitter(
         pScaleB,
         pSortedIds,
         num_tokens,
-        num_blocks,
-        block,
+        rows_cap,
+        row0,
         n_tile,
         expert,
         tid,
@@ -85,24 +86,22 @@ def gateup_task_emitter(
         rows,
     ):
         lane, wave, group, wave_m, wave_n = threads(tid)
-        route_ids, decode = sorted_ids(pSortedIds, num_blocks, block, num_tokens, topk)
+        route_ids, decode = sorted_ids(pSortedIds, rows_cap, row0, num_tokens, topk)
         # M slice j covers block rows m_rows[j] + lane % 16.
         m_rows = slice_rows(wave_m)
         copy_row, copy_col = tid // 8, tid % 8  # this thread's A copy (with + 64 p)
         if const_expr(wide):
             # A from the block's first row on (pA holds i32 words)
-            a_row0 = block * SORT_BLOCK_M
+            a_row0 = row0
             a_rsrc = _rsrc_of(pA + fx.Int64(a_row0) * (K // 4), SORT_BLOCK_M * K)
         else:
             a_rsrc = _rsrc_of(pA, num_tokens * K)
         scale_a_rsrc = _rsrc_of(pScaleA, num_tokens * (KB * 4))
         if const_expr(wide):
-            fp8_rsrc = _rsrc_of(
-                pC + fx.Int64(block * SORT_BLOCK_M) * (I // 4), SORT_BLOCK_M * I
-            )
+            fp8_rsrc = _rsrc_of(pC + fx.Int64(row0) * (I // 4), SORT_BLOCK_M * I)
         else:
-            fp8_rsrc = _rsrc_of(pC, num_blocks * (SORT_BLOCK_M * I))
-        fp8_scale_rsrc = _rsrc_of(pScaleC, num_blocks * (SORT_BLOCK_M * (I // 128) * 4))
+            fp8_rsrc = _rsrc_of(pC, rows_cap * I)
+        fp8_scale_rsrc = _rsrc_of(pScaleC, rows_cap * ((I // 128) * 4))
         # B packet q: 16-row group loader * 2 + q % 2 of side q // 2 (gate, up): its
         # wave-uniform W offset and its 32-row pair's scale dword
         loader = wave // 2
@@ -273,14 +272,14 @@ def gateup_task_emitter(
                     (lds.ab.ptr + lds_dwords(out_row, tid % 8)).load(T.i32x4)
                 ).ir_value(),
                 fp8_rsrc,
-                (out_row if wide else block * SORT_BLOCK_M + out_row) * I
+                (out_row if wide else row0 + out_row) * I
                 + n_tile * TILE_N
                 + tid % 8 * 16,
                 aux=STORE_AUX,
             )
         scale_row = tid % SORT_BLOCK_M
         scale_bits = row_max(scale_row)
-        scale_offset = ((n_tile * num_blocks + block) * SORT_BLOCK_M + scale_row) * 4
+        scale_offset = (n_tile * rows_cap + row0 + scale_row) * 4
         raw_store(
             (
                 (scale_bits == 0).select(fx.Float32(0.0), _amax_floor(scale_bits))

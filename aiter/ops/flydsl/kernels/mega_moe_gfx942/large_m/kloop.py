@@ -70,13 +70,14 @@ def threads(tid):
     return lane, wave, group, group, _uniform(wave % 4)
 
 
-def sorted_ids(p_sorted_ids, num_blocks, block, num_tokens, topk):
-    """(route_ids, decode) of ``block``'s sorted IDs ((slot << 24) | token):
-    route_ids(rows) loads the IDs of its ``rows``, decode(id) -> (token, valid)."""
-    rsrc = _rsrc_of(p_sorted_ids, num_blocks * (SORT_BLOCK_M * 4))
+def sorted_ids(p_sorted_ids, rows_cap, row0, num_tokens, topk):
+    """(route_ids, decode) of the sorted IDs ((slot << 24) | token) of the block from
+    sorted row ``row0`` on (``rows_cap`` rows in all): route_ids(rows) loads the IDs of
+    its ``rows``, decode(id) -> (token, valid)."""
+    rsrc = _rsrc_of(p_sorted_ids, rows_cap * 4)
 
     def route_ids(rows):
-        return [_load_i32(rsrc, (block * SORT_BLOCK_M + row) * 4) for row in rows]
+        return [_load_i32(rsrc, (row0 + row) * 4) for row in rows]
 
     def decode(fused):
         token = fused & TOKEN_MASK

@@ -6,6 +6,8 @@ through and counts done[b]; gemm2(b, n) waits for done[b] = I / 128 and adds its
 times the route weight into out[token] of the source rank with BF16 atomics.
 """
 
+from types import SimpleNamespace
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
@@ -46,8 +48,9 @@ _TASK_ARGS = {
 }
 
 
-def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
-    """The main path's mega kernel launcher for inter dim I; ``shape``:
+def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
+    """The main path's GEMM tasks for inter dim I -> SimpleNamespace(name, shared,
+    setup, gemm1, gemm2, gate_tiles, down_tiles) for ``mega_kernel``; ``shape``:
     ``mega_kernel``'s layer arguments (H, topk, e_local, token_shift, producers, lag,
     xcds, npes). ``bcm1`` / ``bcm2``: gemm1 / gemm2 W load cache modifier (2 = nt).
     ``wide``: receive rows or a2 of 2 GiB or more: A of both GEMMs and the a2 stores
@@ -214,7 +217,7 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
         )
         return fx.Int32(-1)
 
-    return mega_kernel(
+    return SimpleNamespace(
         name=(
             f"a8w4_megamoe_ep_h{H}_i{I}_k{topk}_e{e_local}_t{token_shift}"
             f"_p{shape['producers']}_l{shape['lag']}_r{'x'.join(map(str, ROWV))}"
@@ -224,14 +227,28 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
             + f"_x{shape['xcds']}_n{npes}"
             + ("_wide" if wide else "")
         ),
-        params=PARAMS,
         shared=Shared,
-        block_m=BM,
-        gate=gemm1,
-        down=gemm2,
+        setup=setup,
+        gemm1=gemm1,
+        gemm2=gemm2,
         gate_tiles=NG,
         down_tiles=ND,
-        setup=setup,
+    )
+
+
+def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
+    """The main path's mega kernel launcher (``tasks``' arguments)."""
+    m = tasks(I=I, swiglu_limit=swiglu_limit, wide=wide, bcm1=bcm1, bcm2=bcm2, **shape)
+    return mega_kernel(
+        name=m.name,
+        params=PARAMS,
+        shared=m.shared,
+        block_m=BLOCK_M,
+        gate=m.gemm1,
+        down=m.gemm2,
+        gate_tiles=m.gate_tiles,
+        down_tiles=m.down_tiles,
+        setup=m.setup,
         small_chunks=True,
         wide=wide,
         **shape,

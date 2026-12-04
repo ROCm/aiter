@@ -46,11 +46,11 @@ def down_task_emitter(
     hidden_dim, inter_dim, topk, e_local, remote_token_shift, wide=False
 ):
     """One Down task -> SimpleNamespace(n_tiles, emit); emit(lds, pA, pB, pOut, pScaleA,
-    pScaleB, pSortedIds, pSortedWeights, num_tokens, num_blocks, block, n_tile, expert,
-    tid, epilog_hook, rows) runs N tile ``n_tile`` of ``block``. pOut: the ranks' out
-    bases; a sorted ID holds its source rank above bit remote_token_shift. ``rows``: the
-    block's valid rows. ``wide``: pA (a2) of 2 GiB or more, from a 64-bit base per
-    block.
+    pScaleB, pSortedIds, pSortedWeights, num_tokens, rows_cap, row0, n_tile, expert,
+    tid, epilog_hook, rows) runs N tile ``n_tile`` of the 256-row block from sorted row
+    ``row0`` on (of ``rows_cap``). pOut: the ranks' out bases; a sorted ID holds its
+    source rank above bit remote_token_shift. ``rows``: the block's valid rows.
+    ``wide``: pA (a2) of 2 GiB or more, from a 64-bit base per block.
     """
     assert remote_token_shift > 0
     H, K = hidden_dim, inter_dim
@@ -71,8 +71,8 @@ def down_task_emitter(
         pSortedIds,
         pSortedWeights,
         num_tokens,
-        num_blocks,
-        block,
+        rows_cap,
+        row0,
         n_tile,
         expert,
         tid,
@@ -80,9 +80,9 @@ def down_task_emitter(
         rows,
     ):
         lane, wave, group, wave_m, wave_n = threads(tid)
-        route_ids, decode = sorted_ids(pSortedIds, num_blocks, block, num_tokens, topk)
-        weight_rsrc = _rsrc_of(pSortedWeights, num_blocks * (SORT_BLOCK_M * 4))
-        a2_rows = num_blocks * SORT_BLOCK_M
+        route_ids, decode = sorted_ids(pSortedIds, rows_cap, row0, num_tokens, topk)
+        weight_rsrc = _rsrc_of(pSortedWeights, rows_cap * 4)
+        a2_rows = rows_cap
         # M slice j covers block rows lane_rows[j].
         lane_rows = [row + lane % 16 for row in slice_rows(wave_m)]
         copy_row, copy_col = tid // 8, tid % 8  # this thread's A copy (with + 64 p)
@@ -90,18 +90,18 @@ def down_task_emitter(
         copy_rows = [copy_row + p * PACKET_ROWS for p in range_constexpr(4)]
         for row, fused in zip(copy_rows, route_ids(copy_rows)):
             _, a_valid = decode(fused)
-            a_row = row if wide else block * SORT_BLOCK_M + row
+            a_row = row if wide else row0 + row
             a_offsets.append(
                 a_valid.select(a_row * K + copy_col * 16, fx.Int32(OOB_OFFSET))
             )
         for row, fused in zip(lane_rows, route_ids(lane_rows)):
             _, sa_valid = decode(fused)
-            sa_row = block * SORT_BLOCK_M + row
+            sa_row = row0 + row
             sa_offsets.append(sa_valid.select(sa_row * 4, fx.Int32(OOB_OFFSET)))
 
         if const_expr(wide):
             # a2 from the block's first row on (pA holds i32 words)
-            a_row0 = fx.Int64(block * SORT_BLOCK_M)
+            a_row0 = fx.Int64(row0)
             a_rsrc = _rsrc_of(pA + a_row0 * (K // 4), SORT_BLOCK_M * K)
         else:
             a_rsrc = _rsrc_of(pA, a2_rows * K)
@@ -178,7 +178,7 @@ def down_task_emitter(
         # Output rows are reloaded here so the loads overlap the drain.
         out_ids = route_ids(lane_rows)
         weights = [
-            fx.Float32(raw_load(T.f32, weight_rsrc, (block * SORT_BLOCK_M + row) * 4))
+            fx.Float32(raw_load(T.f32, weight_rsrc, (row0 + row) * 4))
             for row in lane_rows
         ]
 
