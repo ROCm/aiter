@@ -21,6 +21,7 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep
 
 # RTA can be enabled if accuracy is acceptable. Simplified RTA may reverse NaNs although it should not
 #  occur in practice, so use with caution.
@@ -86,6 +87,33 @@ _TORCH_TO_FX = {
 
 def _ptr(t):
     return flyc.from_c_void_p(_TORCH_TO_FX[t.dtype], t.data_ptr())
+
+
+# A Float32 pointer argument for a scale the kernel never reads.
+UNREAD_SCALE = flyc.from_c_void_p(fx.Float32, 0)
+
+# The function each launcher's first launch compiled or loaded.
+_COMPILED = {}
+
+
+def launch_compiled(exe, stream, *args):
+    """Launch ``exe`` on ``stream``, passing each tensor argument by address.
+
+    The first launch compiles ``exe``, or loads its AOT entry, from typed
+    pointers and keeps the function it gets. Later launches call that function
+    with the tensors' addresses, which builds no argument object. Under
+    COMPILE_ONLY nothing is launched and nothing is kept."""
+    compiled = _COMPILED.get(exe)
+    if compiled is None:
+        typed = [_ptr(arg) if isinstance(arg, torch.Tensor) else arg for arg in args]
+        compiled = _compile_and_keep(exe, *typed, stream)
+        if compiled is not None:
+            _COMPILED[exe] = compiled
+        return
+    compiled(
+        *[arg.data_ptr() if isinstance(arg, torch.Tensor) else arg for arg in args],
+        stream,
+    )
 
 
 def get_down_device_config():
