@@ -76,8 +76,11 @@ V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
 V41_FLASH_DRAFT_LAYOUTS = frozenset(
     (world, V41_FLASH_DRAFT_EXPERTS // world, 5120, 2304) for world in (1, 2, 4, 8)
 )
+# EP4 MiniMax-M3.1: (world_size, experts_per_rank, model_dim, inter_dim), top-4, SwiGLU-OAI clamped at 7.
+M31_EP4_LAYOUT = (4, 32, 6144, 3072)
+M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash and EP8 Kimi-K2.6.
+# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash, EP8 Kimi-K2.6 and EP4 MiniMax-M3.1.
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
@@ -96,13 +99,15 @@ FUSED_LAYOUTS = frozenset(
             V41_FLASH_DRAFT_EXPERTS,
             V41_FLASH_DRAFT_TOPK,
         ),
+        M31_FUSED_LAYOUT,
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
-# (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel.
-SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT})
+# (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
+# (M3.1: its epilogue is SiLU only, its combine wire FP8 only): a call the small-input route cannot take goes staged.
+SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT, M31_EP4_LAYOUT})
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route: the staged route's p2p_quant "auto" resolves to "none" at every MTPR, and the
 # small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is that of
@@ -132,10 +137,11 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
-# SwiGLU clamp and quants each FUSED_LAYOUTS layout is served with (10.0 and FUSED_QUANTS unless listed): EP8
-# Kimi-K2.6 runs SiLU without a clamp, A8W4 only.
-_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0}
+# SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
+# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
+_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0}
 _FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
+_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -509,11 +515,13 @@ def fused_layout_supported(
     act: str = "silu",
     fanout_masks: tuple[int, ...] = (),
 ) -> bool:
-    """Whether the fused kernels support this layout: one of FUSED_LAYOUTS with a quant and SwiGLU clamp it is
-    served with (FUSED_QUANTS and 10.0 unless _FUSED_LAYOUT_QUANTS / _FUSED_SWIGLU_LIMITS list it), on gfx950.
+    """Whether the fused kernels support this layout: one of FUSED_LAYOUTS with a quant, SwiGLU clamp and act it is
+    served with (FUSED_QUANTS, 10.0 and SiLU unless _FUSED_LAYOUT_QUANTS / _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list
+    it), on gfx950.
 
     The small-input kernel serves every such layout up to SMALL_M_MAX_MTPR rows a
-    rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS.
+    rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS
+    of the layouts outside SMALL_M_ONLY_LAYOUTS.
     """
     layout = (world_size, model_dim, inter_dim, experts, topk)
     return (
@@ -521,7 +529,7 @@ def fused_layout_supported(
         and layout in FUSED_LAYOUTS
         and quant in _FUSED_LAYOUT_QUANTS.get(layout, FUSED_QUANTS)
         and swiglu_limit == _FUSED_SWIGLU_LIMITS.get(layout, 10.0)
-        and act == "silu"
+        and act == _FUSED_ACTS.get(layout, "silu")
         and not fanout_masks
     )
 
@@ -2097,6 +2105,26 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP4 MiniMax-M3.1 small-input kernel (32 experts per rank, top-4), measured on gfx950 with captured routing:
+    the EP4 DeepSeek-V4.1-Flash tune (_tune_v41_flash_ep4_small), both quants, with a BF16 combine wire at any
+    row count (the M3.1 numerics). Other buckets than 128 keep that tune unmeasured on M3.1.
+    """
+    config = _tune_v41_flash_ep4_small(config, bucket)
+    config = replace(
+        config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+    )
+    if bucket == 128:
+        # The decode points (96-152 rows a rank): cached W1, and GEMM2 CTAs leaving GEMM1 after 2/16 of its work
+        # so the GEMM2 scatter overlaps it: 1-8% at the c140 / c150 points.
+        config = replace(
+            config,
+            stage1=replace(config.stage1, b_nt=0),
+            fused_stage2=replace(config.fused_stage2, early_k=2, early_p=2),
+        )
+    return config
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -2159,6 +2187,8 @@ def _fused_config(
         config = replace(
             config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
         )
+    elif layout == M31_EP4_LAYOUT:
+        config = _tune_m31_ep4_small(config, bucket)
     if quant == "a4w4":
         config = _tune_a4w4_small(config, layout, bucket)
     return config
