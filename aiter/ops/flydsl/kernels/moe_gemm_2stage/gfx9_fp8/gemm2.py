@@ -36,6 +36,7 @@ def compile_moe_gemm2(
     down_path="default",
     down_output_padding_bytes=0,
     has_num_local_tokens=False,
+    down_n_split=1,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -57,6 +58,11 @@ def compile_moe_gemm2(
             f"down prefill requires N to be divisible by 256 for paired "
             f"128-wide tiles, got N={N}"
         )
+    assert down_n_split == 1 or (
+        alg == "prefill_1x4"
+        and down_path == "default"
+        and (N // 64) % (2 * down_n_split) == 0
+    ), f"Down N split {down_n_split} needs an even count of 64-wide tiles per part"
     if weight_quant_type == "per_1x128":
         assert down_path == "default", "per_1x128 uses the default Down path"
         assert K % 128 == 0, f"per_1x128 Down requires K divisible by 128, got K={K}"
@@ -558,6 +564,22 @@ def compile_moe_gemm2(
 
             arg_p_weight = fx.rocdl.make_buffer_tensor(arg_p_weight, max_size=False)
             arg_p_output = fx.rocdl.make_buffer_tensor(arg_p_output, max_size=False)
+            if fx.const_expr(BLOCK_TILE_SIZE_M == 16):
+                # sorted_sum reads only routed rows, and at 16 rows most of a
+                # block is padding: a thread whose row is padding stores out of
+                # the buffer's range, which drops the store. (The coalesced
+                # 16-row copy gives each thread one row, tid >> 4.)
+                row_id = arg_p_sorted_ids[fx.gpu.thread_idx.x >> 4]
+                pad_shift = ((row_id & 0xFFFFFF) < M).select(
+                    (((row_id >> 24) & 0xFF) < TOPK).select(
+                        fx.Int32(0), fx.Int32(1 << 30)
+                    ),
+                    fx.Int32(1 << 30),
+                )
+                arg_p_output = fx.make_view(
+                    fx.get_iter(arg_p_output) + pad_shift,
+                    fxh.torch_layout(BLOCK_TILE_SIZE_M, N),
+                )
 
             fx.rocdl.make_buffer_tensor(arg_p_sorted_ids, max_size=False)
 
@@ -622,8 +644,19 @@ def compile_moe_gemm2(
             weight = fx.flat_divide(arg_p_weight, (BLOCK_N, BLOCK_K))
             ldsA = fx.flat_divide(ldsA0, (BLOCK_M, BLOCK_K))
 
-            nBN = fxh.div_up(N, BLOCK_N)
+            # Each workgroup of a block's row runs one part of the N tiles.
+            nBN = fxh.div_up(N, BLOCK_N) // down_n_split
             nBK = fxh.div_up(K, BLOCK_K)
+            if fx.const_expr(down_n_split > 1):
+                n_base = fx.gpu.block_idx.x * nBN
+
+                def n_tile(i):
+                    return n_base + i
+
+            else:
+
+                def n_tile(i):
+                    return i
 
             mm = flyobj.create_thr_mma(weight_dtype, (4, 1, 1))
 
@@ -832,8 +865,10 @@ def compile_moe_gemm2(
             )
             col_tensor = fx.flat_divide(col_tensor, (BLOCK_M, BLOCK_N))
 
+            # 256 threads cover a 16-row tile with 64-bit atoms (32 rows with 128-bit).
+            out_atom_bits = 64 if BLOCK_M == 16 else 128
             tcopyLDS, cp_ldsc = flyobj.get_tiled_copy_coalesced_mn(
-                ldsC[None, None, 0], copy_atom_bits=128, num_threads=256
+                ldsC[None, None, 0], copy_atom_bits=out_atom_bits, num_threads=256
             )
 
             thrv_ldsC = tcopyLDS.partition_S(ldsC)
@@ -852,7 +887,7 @@ def compile_moe_gemm2(
                 fx.copy(copy_atom_, fragC_bf16r, thrv_ldsCt[None, None, None, ldsc_idx])
 
             arg_p_output = fx.flat_divide(arg_p_output, (BLOCK_M, BLOCK_N))
-            cp_atom_out_128b = flyobj.get_buffer_copy_atom(fx.BFloat16, 128)
+            cp_atom_out_128b = flyobj.get_buffer_copy_atom(fx.BFloat16, out_atom_bits)
             thrv_out = tcopyLDS.partition_D(arg_p_output)
             fragOut = fx.make_fragment_like(thrv_ldsC[None, None, None, 0])
 
@@ -864,7 +899,7 @@ def compile_moe_gemm2(
                 num_mfma_inst = (BLOCK_M // 16) * (
                     K // (16 if weight_dtype.width == 16 else 32)
                 )
-                num_stores = BLOCK_M // (256 // (BLOCK_N // 8))
+                num_stores = max(1, BLOCK_M // (256 // (BLOCK_N // 8)))
                 num_loads = K // ((4 * 8) if weight_dtype.width == 16 else (4 * 16))
 
                 nloads = num_loads
@@ -888,36 +923,37 @@ def compile_moe_gemm2(
             frag_weights = [None, None]
             frag_pc_scales = [None, None]
             frag_weights[0] = flyobj.load_tiled_mma_fragA(
-                mm, weight, [None, None, 0, None]
+                mm, weight, [None, None, n_tile(0), None]
             )
             if fx.const_expr(arg_w_scale is not None):
                 frag_pc_scales[0] = flyobj.load_tiled_mma_fragC(
                     mm,
                     arg_w_scale,
-                    [None, None, 0, 0],
+                    [None, None, n_tile(0), 0],
                     copy_atom_bits=32 if weight_quant_type == "per_tensor" else 128,
                 )
 
             if fx.const_expr(block_scale):
                 frag_pc_scales = frag_block_scales
-                load_block_scales(fx.Int32(0), frag_pc_scales[0])
-                load_block_scales(fx.Int32(1), frag_pc_scales[1])
+                load_block_scales(n_tile(fx.Int32(0)), frag_pc_scales[0])
+                load_block_scales(n_tile(fx.Int32(1)), frag_pc_scales[1])
 
             gemm_compute(frag_weights[0], frag_pc_scales[0], fragC[0])
             frag_weights[1] = flyobj.load_tiled_mma_fragA(
-                mm, weight, [None, None, 1, None]
+                mm, weight, [None, None, n_tile(1), None]
             )
             if fx.const_expr(arg_w_scale is not None):
                 frag_pc_scales[1] = flyobj.load_tiled_mma_fragC(
                     mm,
                     arg_w_scale,
-                    [None, None, 1, 0],
+                    [None, None, n_tile(1), 0],
                     copy_atom_bits=32 if weight_quant_type == "per_tensor" else 128,
                 )
 
             postprocess_store2lds(fragC[0], 0)
             fx.gpu.barrier()
-            for n, state in range(0, nBN - 2, 2, init=[]):
+            for n_local, state in range(0, nBN - 2, 2, init=[]):
+                n = n_tile(n_local)
                 fxh.asm_mark("aaa")
                 postprocess_store2vmem(n, 0)
                 flyobj.load_tiled_mma_fragA(
@@ -958,11 +994,11 @@ def compile_moe_gemm2(
                 hot_loop_scheduler()
                 fx.gpu.barrier()
 
-            postprocess_store2vmem(nBN - 2, 0)
+            postprocess_store2vmem(n_tile(nBN - 2), 0)
             gemm_compute(frag_weights[1], frag_pc_scales[1], fragC[1])
             postprocess_store2lds(fragC[1], 1)
             fx.gpu.barrier()
-            postprocess_store2vmem(nBN - 1, 1)
+            postprocess_store2vmem(n_tile(nBN - 1), 1)
 
     @flyc.jit
     def launch_splitk(
@@ -1072,7 +1108,7 @@ def compile_moe_gemm2(
             p_a_scale,
             M,
         ).launch(
-            grid=(1, task_num, 1),
+            grid=(down_n_split, task_num, 1),
             block=(256, 1, 1),
             stream=stream,
         )

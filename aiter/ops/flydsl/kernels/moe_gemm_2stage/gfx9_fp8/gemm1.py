@@ -37,6 +37,7 @@ def compile_moe_gemm1(
     fused_down_clear=False,
     has_num_local_tokens=False,
     mul_routed_weight=False,
+    fuse_quant=False,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -121,22 +122,35 @@ def compile_moe_gemm1(
         )
         _val_per_thr = 16 if weight_dtype == "fp8" else 8
         _thrs_m_aload = 256 // (TILE_K // _val_per_thr)
-        assert 32 <= BLOCK_TILE_SIZE_M <= 256 and BLOCK_TILE_SIZE_M % 32 == 0, (
+        # 16 rows: one 128-bit A atom per thread spans TILE_K=256, and the 256
+        # threads of the CShuffle read cover a 16x128 tile (BLOCK_N=256).
+        _is_m16 = (
+            BLOCK_TILE_SIZE_M == 16
+            and weight_dtype == "fp8"
+            and TILE_K == 256
+            and BLOCK_TILE_SIZE_N == 256
+        )
+        assert _is_m16 or (
+            32 <= BLOCK_TILE_SIZE_M <= 256 and BLOCK_TILE_SIZE_M % 32 == 0
+        ), (
             f"For prefill_1x4 alg, BLOCK_TILE_SIZE_M must be a multiple of 32 in [32, 256] "
             f"(A g2r load needs BM >= {_thrs_m_aload}; the CShuffle 32-token read tile forces a "
-            f"32-multiple, so 32 is the effective minimum). got BM={BLOCK_TILE_SIZE_M}"
+            f"32-multiple), or 16 with fp8 weights, TILE_K=256 and BLOCK_TILE_SIZE_N=256. "
+            f"got BM={BLOCK_TILE_SIZE_M}"
         )
         if weight_quant_type == "per_1x128":
-            # One pipeline stage is one 128-wide scale block of K, and each wave's
-            # gate (or up) rows lie in one 128-row scale block of N.
-            assert weight_dtype == "fp8" and TILE_K == 128, (
-                f"per_1x128 Gate/Up requires FP8 weights and TILE_K=128, got "
-                f"TILE_K={TILE_K}"
+            # One pipeline stage is one 128-wide scale block of K (two with
+            # the 16-row tile's TILE_K=256), and each wave's gate (or up) rows
+            # lie in one 128-row scale block of N.
+            assert weight_dtype == "fp8" and TILE_K == (256 if _is_m16 else 128), (
+                f"per_1x128 Gate/Up requires FP8 weights and TILE_K=128 (256 "
+                f"with 16 rows), got TILE_K={TILE_K}"
             )
             assert (N // 2) % 128 == 0, (
                 f"per_1x128 Gate/Up requires inter_dim divisible by 128, got " f"N={N}"
             )
-            assert BLOCK_TILE_SIZE_M in (32, 64, 128, 256) and K // 128 <= 256, (
+            assert not fuse_quant or (_is_m16 and (N // 2) % 128 == 0)
+            assert BLOCK_TILE_SIZE_M in (16, 32, 64, 128, 256) and K // 128 <= 256, (
                 f"per_1x128 Gate/Up requires a power-of-two BLOCK_M and K <= 32768, "
                 f"got BM={BLOCK_TILE_SIZE_M}, K={K}"
             )
@@ -556,14 +570,31 @@ def compile_moe_gemm1(
             # K loop has no scale load from memory.
             scale_tab_a, scale_tab_w, scale_lane_slot = block_scales
             n_scales = _n_reps + 2
+            # Scale blocks per pipeline stage: 2 with the 16-row tile.
+            stage_blocks = TILE_K // 128
             scale_st = [
-                fx.make_rmem_tensor(fx.make_layout(n_scales, 1), fx.Float32),
-                fx.make_rmem_tensor(fx.make_layout(n_scales, 1), fx.Float32),
+                fx.make_rmem_tensor(
+                    fx.make_layout(n_scales * stage_blocks, 1), fx.Float32
+                ),
+                fx.make_rmem_tensor(
+                    fx.make_layout(n_scales * stage_blocks, 1), fx.Float32
+                ),
             ]
             scale_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
 
-            def load_block_factors(k_blk, dst):
+            def load_block_factors(k_tile, dst, last=False):
                 items = []
+                if const_expr(last):
+                    # The row after the last block: its plain scales.
+                    block_factors(k_tile, items)
+                    for _ in range_constexpr(n_scales * (stage_blocks - 1)):
+                        items.append(items[0])
+                else:
+                    for b in range_constexpr(stage_blocks):
+                        block_factors(k_tile * stage_blocks + b, items)
+                dst.store(Vec.from_elements(items, fx.Float32))
+
+            def block_factors(k_blk, items):
                 a_idx0 = k_blk * TILE_M + scale_lane_slot
                 if const_expr(_n_reps % 4 == 0):
                     for c in range_constexpr(_n_reps // 4):
@@ -584,14 +615,14 @@ def compile_moe_gemm1(
                         items.append(scale_tab_a[a_idx0 + n])
                 items.append(scale_tab_w[k_blk * 2])
                 items.append(scale_tab_w[k_blk * 2 + 1])
-                dst.store(Vec.from_elements(items, fx.Float32))
 
-            def scale_accumulators(read_i):
+            def scale_accumulators(read_i, blk=0):
                 # Factors: one per token group, then gate and up.
                 factors = scale_st[read_i].load()
+                base = blk * n_scales
                 for n in range_constexpr(_n_reps):
                     for j, acc in ((0, c_gate), (1, c_up)):
-                        factor = factors[n] * factors[_n_reps + j]
+                        factor = factors[base + n] * factors[base + _n_reps + j]
                         for m in range_constexpr(_m_reps):
                             acc[None, m, n].store(acc[None, m, n].load() * factor)
 
@@ -637,6 +668,12 @@ def compile_moe_gemm1(
                     buf_cp_atom_r, br_g2r[None, None, None, k_next], br_ret_st[write_i]
                 )
             for ki in range_constexpr(k_iters):
+                if const_expr(
+                    block_scales is not None
+                    and ki > 0
+                    and (ki * 2 * k_per_mma) % 128 == 0
+                ):
+                    scale_accumulators(read_i, ki * 2 * k_per_mma // 128)
                 fx.copy(
                     uni_cp_atom,
                     a_lds_r[read_i][None, None, ki],
@@ -690,7 +727,7 @@ def compile_moe_gemm1(
         pipeline_stage(0, kb + 1, True)
         pipeline_stage(1, fx.Int32(0), False)
         if const_expr(block_scales is not None):
-            load_block_factors(fx.Int32(bs_rows), scale_st[0])
+            load_block_factors(fx.Int32(bs_rows), scale_st[0], last=True)
             scale_accumulators(0)
         return c_gate, c_up
 
@@ -1115,17 +1152,51 @@ def compile_moe_gemm1(
                 * (TOPK * N // 2 * fx.BFloat16.width // 8),
             )
             buf_atom_w128 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
-            c_rw_copy = fx.make_tiled_copy(
-                buf_atom_w128,
-                fx.make_layout(((4, 16, 2, 2), 8), ((256, 1, 16, 1024), 32)),
-                fx.make_tile(32, 64),
-            )
-            c_index_copy = fx.make_tiled_copy(
-                fx.make_copy_atom(fx.UniversalCopy32b(), fx.Int32),
-                fx.make_layout(((4, 16, 2, 2), 1), ((0, 1, 16, 0), 0)),
-                fx.make_tile(32),
-            )
+            if const_expr(BLOCK_TILE_SIZE_M == 16):
+                # One wave per 32 output channels; every wave reads all 16 rows.
+                c_rw_copy = fx.make_tiled_copy(
+                    buf_atom_w128,
+                    fx.make_layout(((4, 16, 4), 8), ((128, 1, 512), 16)),
+                    fx.make_tile(16, 128),
+                )
+                c_index_copy = fx.make_tiled_copy(
+                    fx.make_copy_atom(fx.UniversalCopy32b(), fx.Int32),
+                    fx.make_layout(((4, 16, 4), 1), ((0, 1, 0), 0)),
+                    fx.make_tile(16),
+                )
+            else:
+                c_rw_copy = fx.make_tiled_copy(
+                    buf_atom_w128,
+                    fx.make_layout(((4, 16, 2, 2), 8), ((256, 1, 16, 1024), 32)),
+                    fx.make_tile(32, 64),
+                )
+                c_index_copy = fx.make_tiled_copy(
+                    fx.make_copy_atom(fx.UniversalCopy32b(), fx.Int32),
+                    fx.make_layout(((4, 16, 2, 2), 1), ((0, 1, 16, 0), 0)),
+                    fx.make_tile(32),
+                )
             c_out_index_frag = _read_sorted_index(c_index_copy, tid, lds.sorted_lds)
+            if const_expr(fuse_quant):
+                # The output is the Down's input: FP8 [M, TOPK, N/2], then its
+                # Float32 per-1x128 scales [M * TOPK, N/2/128] in the same buffer.
+                q_blocks = (N // 2) // 128
+                q_words = fx.rocdl.make_buffer_tensor(
+                    fx.make_view(
+                        fx.recast_iter(fx.Int32, fxh._as_ptr(p_output)),
+                        fx.make_layout(M * (TOPK * (N // 8)), 1),
+                    ),
+                    max_size=False,
+                    num_records_bytes=fx.Int64(M) * (TOPK * (N // 2)),
+                )
+                q_scales = fx.rocdl.make_buffer_tensor(
+                    fx.make_view(
+                        fx.recast_iter(fx.Float32, fxh._as_ptr(p_output))
+                        + fx.Int64(M) * (TOPK * (N // 8)),
+                        fx.make_layout(M * (TOPK * q_blocks), 1),
+                    ),
+                    max_size=False,
+                    num_records_bytes=fx.Int64(M) * (TOPK * q_blocks * 4),
+                )
             c_out = TensorWithIndex(
                 out_tensor,
                 BLOCK_TILE_SIZE_M,
@@ -1309,7 +1380,69 @@ def compile_moe_gemm1(
             gpu.barrier()
             rd = fx.make_fragment_like(c_rw_copy.get_slice(tid).partition_S(lds_c))
             fx.copy(cshuf_atom_r, c_rw_copy.get_slice(tid).partition_S(lds_c), rd)
-            c_out.copy(buf_atom_w128, blk_n, rd)
+            if const_expr(fuse_quant):
+                # Per-1x128 FP8 quantization of this tile's 16 x 128 BF16 values,
+                # as the HIP per-group quant does it: scale = max(amax, floor) /
+                # 240 and an exact reciprocal. A row's 128 values are held by 16
+                # threads (4 lanes in each wave), 8 values each.
+                rd_layout = fx.get_layout(rd)
+                rd_vals = [
+                    rd[fx.idx2crd(i, rd_layout)].to(fx.Float32)
+                    for i in range_constexpr(8)
+                ]
+                q_row = (tid >> 2) & 15
+                chunk_max = fx.Float32(0.0)
+                for i in range_constexpr(8):
+                    chunk_max = chunk_max.maximumf(rd_vals[i]).maximumf(-rd_vals[i])
+                # a_pong is free: the K loop is done and the CShuffle uses a_ping.
+                # (The array is 16-byte aligned, whatever its FP8 pointer says.)
+                q_lds = lds.gemm.a_pong.ptr
+                q_maxima = fx.make_view(
+                    fx.recast_iter(
+                        fx.PointerType.get(fx.Float32.ir_type, q_lds.memspace, 16),
+                        q_lds,
+                    ),
+                    fx.make_layout(256, 1),
+                )
+                q_maxima[q_row * 16 + (tid >> 6) * 4 + (tid & 3)] = chunk_max
+                gpu.barrier()
+                q_amax = fx.Float32(q_maxima[q_row * 16])
+                for i in range_constexpr(1, 16):
+                    q_amax = q_amax.maximumf(fx.Float32(q_maxima[q_row * 16 + i]))
+                q_scale = fxh.block_scale_of(q_amax)
+                # v_rcp_f32 is 1 ulp off, enough to move a value on a rounding tie.
+                q_inv = fx.Float32(1.0) / q_scale
+                q_packed = [
+                    fx.Int32(fxh.pack_e4m3(rd_vals[4 * half : 4 * half + 4], q_inv))
+                    for half in range_constexpr(2)
+                ]
+                q_frag = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
+                q_frag.store(Vec.from_elements(q_packed, fx.Int32))
+                q_sid = c_out_index_frag[0, 0]
+                q_out_row = (q_sid & 0xFFFFFF) * TOPK + (q_sid >> 24)
+                q_word = (
+                    q_out_row * (N // 8)
+                    + blk_n * (contiguous_n // 4)
+                    + ((tid >> 6) * 8 + (tid & 3) * 2)
+                )
+                fx.copy(
+                    fx.make_copy_atom(fx.rocdl.BufferCopy(64), fx.Int32),
+                    q_frag,
+                    fx.make_view(fx.get_iter(q_words) + q_word, fx.make_layout(2, 1)),
+                )
+                if (tid & 0xC3) == 0:
+                    q_scale_frag = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Float32)
+                    q_scale_frag.store(Vec.from_elements([q_scale], fx.Float32))
+                    fx.copy(
+                        fx.make_copy_atom(fx.rocdl.BufferCopy(32), fx.Float32),
+                        q_scale_frag,
+                        fx.make_view(
+                            fx.get_iter(q_scales) + (q_out_row * q_blocks + blk_n),
+                            fx.make_layout(1, 1),
+                        ),
+                    )
+            else:
+                c_out.copy(buf_atom_w128, blk_n, rd)
 
     @flyc.jit
     def launch_splitk(

@@ -98,9 +98,13 @@ class Config:
             return "batch 1 uses the 16_16_16 config"
         if problem.quant_type == "per_1x128" and self.use_prefill:
             # Block scales are folded once per 128 of K: of the sorted pipelines
-            # only the prefill Gate/Up with BLOCK_K=128 and the default Down do.
-            if self.BLOCK_K != 128:
-                return "per_1x128 requires the prefill pipeline with BLOCK_K=128"
+            # only the prefill Gate/Up with BLOCK_K=128 (256 on the 16-row tile,
+            # whose stage spans two scale blocks) and the default Down do.
+            if self.BLOCK_K != (256 if self.BLOCK_M == 16 else 128):
+                return (
+                    "per_1x128 requires the prefill pipeline with BLOCK_K=128 "
+                    "(256 with BLOCK_M=16)"
+                )
             if self.down_path != "default":
                 return "per_1x128 requires the default Down path"
             if self.BLOCK_M & (self.BLOCK_M - 1):
@@ -146,6 +150,18 @@ class Config:
             scale_bytes = 0 if problem.quant_type == "per_tensor" else 256 * 4
             if 64 * problem.inter_dim + scale_bytes + 4 * 16 * 64 * 2 > 64 * 1024:
                 return "specialized M64 Down exceeds the 64 KiB LDS capacity"
+        if self.use_prefill and self.BLOCK_M == 16:
+            # The 16-row prefill tile exists for FP8 weights on the default Down.
+            if problem.quant_type not in ("", "ptpc", "per_tensor", "per_1x128"):
+                return "M16 prefill requires FP8 weights"
+            if (self.BLOCK_N, self.BLOCK_K) != (256, 256):
+                return "M16 prefill requires BLOCK_N=256 and BLOCK_K=256"
+            if problem.inter_dim % 256 != 0:
+                return "M16 prefill requires inter_dim divisible by 256"
+        elif self.use_prefill and (
+            self.BLOCK_M % 32 != 0 or not 32 <= self.BLOCK_M <= 256
+        ):
+            return "prefill requires BLOCK_M=16 or a multiple of 32 up to 256"
         if self.use_prefill and problem.quant_type == "no":
             if self.BLOCK_K not in (64, 128):
                 return "BF16 prefill requires Gate/Up BLOCK_K=64 or 128"
@@ -205,6 +221,11 @@ _QUANT_TYPE_STR = {
 
 # Config strings come from tuned rows, so a few hundred cover a process.
 _parse_config = lru_cache(maxsize=256)(Config.from_string)
+
+
+# The 16-row sorted block-scale pipeline: what dispatch runs for a call with a
+# row count on a row whose block is wider.
+BLOCK_SCALE_SORTED_CONFIG = "16_256_256_True:default:0"
 
 
 def row_config(kernel_name: str) -> Config:
@@ -296,6 +317,19 @@ def get_tune_space():
     return [config.to_string() for config in configs]
 
 
+def _down_n_split(config: Config, problem: _Problem) -> int:
+    """Workgroups that share one 16-row block of the prefill Down, each on its
+    own part of the output columns (every part an even count of 64-wide tiles)."""
+    if config.BLOCK_M != 16 or config.down_path != "default":
+        return 1
+    # Short K: a block's time is its output columns, so spread them widely. A
+    # long K unrolls into a workgroup that fills its CU, where 2 parts do best.
+    split = 8 if problem.inter_dim <= 512 else 2
+    while split > 1 and (problem.model_dim // 64) % (2 * split) != 0:
+        split //= 2
+    return split
+
+
 @aot_factory("moe_gfx942_gemm")
 @cache
 def _get_compiled_kernel(
@@ -318,6 +352,8 @@ def _get_compiled_kernel(
     fused_down_clear=False,
     has_num_local_tokens=False,
     mul_routed_weight=False,
+    fuse_quant=False,
+    down_n_split=1,
 ):
     from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import compile_gemm
 
@@ -342,6 +378,8 @@ def _get_compiled_kernel(
         fused_down_clear=fused_down_clear,
         has_num_local_tokens=has_num_local_tokens,
         mul_routed_weight=mul_routed_weight,
+        fuse_quant=fuse_quant,
+        down_n_split=down_n_split,
     )
 
 
@@ -469,6 +507,17 @@ def _gateup_output(hidden_states: torch.Tensor, problem: _Problem):
     )
 
 
+def _fused_gateup_output(hidden_states: torch.Tensor, problem: _Problem):
+    """Output of a Gate/Up that quantizes for the Down: the FP8 values
+    [batch * topk, inter_dim], then one Float32 scale per 128 of them."""
+    route_rows = problem.batch * problem.topk
+    return torch.empty(
+        route_rows * problem.inter_dim // 4 + route_rows * (problem.inter_dim // 128),
+        dtype=torch.float32,
+        device=hidden_states.device,
+    )
+
+
 def _run_prefill(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -488,7 +537,7 @@ def _run_prefill(
     doweight_stage1: bool = False,
 ):
     # Opus also returns each route's sorted row; merged repeated expert IDs get -1.
-    if quant_type == QuantType.per_1x128:
+    if quant_type == QuantType.per_1x128 and config.BLOCK_M != 16:
         (
             sorted_ids,
             sorted_weights,
@@ -561,7 +610,14 @@ def _run_prefill(
         gateup_in = hidden_states
         a_scale = w1_scale
 
-    gemm1_out = _gateup_output(hidden_states, problem)
+    # The 16-row block-scale Gate/Up quantizes its own output for the Down.
+    fuse_quant = quant_type == QuantType.per_1x128 and config.BLOCK_M == 16
+    if fuse_quant:
+        route_rows = problem.batch * problem.topk
+        quant_bytes = route_rows * problem.inter_dim
+        gemm1_out = _fused_gateup_output(hidden_states, problem)
+    else:
+        gemm1_out = _gateup_output(hidden_states, problem)
     if quant_type == QuantType.per_Tensor:
         # Gate/Up skips routes sorting drops, but the Down absmax reads every row.
         gemm1_out.zero_()
@@ -581,6 +637,7 @@ def _run_prefill(
         activation_str=activation_str,
         swiglu_limit=swiglu_limit,
         mul_routed_weight=doweight_stage1,
+        fuse_quant=fuse_quant,
     )
     task_num = int(sorted_expert_ids.shape[0])
     launch_compiled(
@@ -599,7 +656,11 @@ def _run_prefill(
         task_num,
     )
 
-    if block_count is not None:
+    if fuse_quant:
+        down_in = gemm1_out[: quant_bytes // 4].view(w2.dtype)
+        down_in = down_in.view(route_rows, problem.inter_dim)
+        down_in_scale = gemm1_out[quant_bytes // 4 :]
+    elif block_count is not None:
         # Gate/Up wrote the routes of the rows below the count only.
         down_in, down_in_scale = quant_func(
             gemm1_out.view(problem.batch * problem.topk, -1),
@@ -646,6 +707,7 @@ def _run_prefill(
         act_quant_type_str=act_quant_type_str,
         down_path=config.down_path,
         down_output_padding_bytes=config.down_output_padding_bytes,
+        down_n_split=_down_n_split(config, problem),
     )
     down_args = (
         down_in,

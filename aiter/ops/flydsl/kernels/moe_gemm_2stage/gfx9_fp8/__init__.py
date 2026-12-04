@@ -44,6 +44,8 @@ def compile_gemm(
     fused_down_clear=False,
     has_num_local_tokens=False,
     mul_routed_weight=False,
+    fuse_quant=False,
+    down_n_split=1,
 ):
     if stage == "gateup":
         if down_path != "default" or down_output_padding_bytes != 0:
@@ -65,6 +67,7 @@ def compile_gemm(
             fused_down_clear=fused_down_clear,
             has_num_local_tokens=has_num_local_tokens,
             mul_routed_weight=mul_routed_weight,
+            fuse_quant=fuse_quant,
         )
     if mul_routed_weight:
         raise ValueError("mul_routed_weight is a Gate/Up option")
@@ -86,4 +89,5 @@ def compile_gemm(
         down_path=down_path,
         down_output_padding_bytes=down_output_padding_bytes,
         has_num_local_tokens=has_num_local_tokens,
+        down_n_split=down_n_split,
     )
