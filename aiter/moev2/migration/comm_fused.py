@@ -168,6 +168,12 @@ class CommFusedTemplate(LocalTemplate):
     bucket holds the count: the sizes pick the runner, and `run` raises as the runtime
     does). `capture()` warms up nothing: a warm-up would
     be a collective with a shared partial the caller owns.
+
+    Every rank passes the same rows (the TP batch; with `reduce_scatter_sizes`, their
+    sum), and `StepInfo` is that count: `forward` refuses a rank whose count differs. The
+    runner comes from the rank's own rows, and runners of different buckets use
+    different peer-visible workspace, so unequal counts would pair incompatible
+    collectives.
     """
 
     tp_size: int = 1
@@ -249,15 +255,21 @@ class CommFusedTemplate(LocalTemplate):
                 configs,
                 ragged="reduce_scatter_sizes" in self.side_inputs,
             ),
+            equal_tokens=True,
         )
 
     def _describe(self, segment, runner_bucket) -> tuple:
         """`(description, identity)` of the plan of a runner bucket."""
         if runner_bucket is None:
             return "not served (no comm_fused runner)", "not served"
-        resolution = a8w4.LOCAL.resolve_call(
-            api.op_call(self._meta_call(runner_bucket))
-        )
+        op = api.op_call(self._meta_call(runner_bucket))
+        reason = "not a fused_moe_ call" if op is None else a8w4.why_not(op)
+        if reason is not None:
+            raise NotImplementedError(
+                f"{NAME}: the a8w4 path does not claim the {runner_bucket}-token "
+                f"call: {reason}"
+            )
+        resolution = a8w4.LOCAL.resolve_call(op)
         if resolution is None or resolution.plan is None:
             raise NotImplementedError(
                 f"{NAME}: the a8w4 path declines the {runner_bucket}-token call"

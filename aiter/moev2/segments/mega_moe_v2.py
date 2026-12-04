@@ -318,6 +318,11 @@ class MegaMoEV2Segment(Segment):
             self.mega = None
             self._preloaded = False
 
+    def abort(self) -> None:
+        # No collective here: drop a built instance, so that a prepare after a peer's
+        # failure builds it again on every rank (the constructor's MORI collectives).
+        self.release()
+
     def preload(self) -> bool:
         """Load the instance's kernels (`preload_aot_bundles`: stage 1 and stage 2, and
         the small- and large-input runtimes', no GPU dispatch) once; False if already

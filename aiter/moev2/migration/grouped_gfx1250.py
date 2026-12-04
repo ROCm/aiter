@@ -84,8 +84,9 @@ def claims(call) -> bool:
 
 
 def run(call):
-    # The route is cached per call signature, which the dispatch context is not in.
-    if dispatch_context() is not None:
+    # The route is cached per call signature, which the dispatch context is not in,
+    # nor the post-norm eps, the norm weight's layout or topk_weight's shape.
+    if dispatch_context() is not None or _legacy_refuses_herd_or_norm(call):
         return paths.DECLINED
     c = executor.prologue(call, quant_remap)
     q_dtype_a = local.activation_dtype(call)
