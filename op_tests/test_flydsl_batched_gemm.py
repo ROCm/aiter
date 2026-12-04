@@ -18,6 +18,8 @@ block the arch runs: 1x32 / 32x32 and 1x128 / 128x128 on gfx950 and gfx1250,
 plus gfx1250's 1x32 (n32k4-shuffled) weight scale. gfx950 also runs 1x32 /
 1x32 on FlyDSL's ``run_bmm_a8w8_mxfp8``, since the public entry runs it on
 opus untuned.
+The fp8-output entry ``batched_gemm_a8w8_mxscale_bpreshuffle_quant`` must
+match that entry + ``per_group_quant_hip`` byte for byte.
 
 On gfx1250 (the mxfp8_32 GEMM) and gfx950 (the bmm) this file also checks
 the fused quant epilogue: ``y_scale_out`` must be byte-identical to
@@ -54,13 +56,17 @@ import aiter
 from aiter import dtypes
 from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.batched_gemm_op_a8w8 import batched_gemm_a8w8_mxscale_bpreshuffle
+from aiter.ops.batched_gemm_op_a8w8 import (
+    batched_gemm_a8w8_mxscale_bpreshuffle,
+    batched_gemm_a8w8_mxscale_bpreshuffle_quant,
+)
 from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
 from aiter.ops.flydsl.batched_gemm_mxfp4 import (
     flydsl_batched_gemm_a8w4_v2,
     preshuffle_a8w4_weight_mbn,
     quant_act_mxfp8_mbn,
 )
+from aiter.ops.quant import per_group_quant_hip
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import assertAllclose, benchmark, checkAllclose, run_perftest
 
@@ -77,6 +83,14 @@ A8W8_BLOCKS = {
 }
 # Archs whose a8w8 GEMM also reads a 1x32 weight scale (n32k4-shuffled).
 A8W8_1X32_GFX = ["gfx1250"]
+# (b, m, n, k) for the fp8-output entry. On gfx1250 the tuned rows send M 256 and 1024
+# to flydsl (GEMM, then quant) and M 512 and 4096 to the gluon kernel (fused quant).
+QUANT_OUT_SHAPES = [
+    (16, 256, 1024, 4096),
+    (16, 512, 1024, 4096),
+    (16, 1024, 1024, 4096),
+    (16, 4096, 1024, 4096),
+]
 # (rows, block) of the a8w8 weight scales whose GEMM runs a ragged last k-tile
 # (K not a multiple of 128), per arch.
 RAGGED_K_BLOCKS = {"gfx1250": ((32, 32),), "gfx950": ((32, 32), (1, 32))}
@@ -424,6 +438,48 @@ def test_batched_gemm(b, m, n, k, dtype, layout):
         ret[f"{name} mre"] = mre
         ret[f"{name} err"] = err
     return ret
+
+
+@benchmark()
+def test_batched_gemm_quant(b, m, n, k, transpose_scale):
+    """The fp8-output entry must equal the bf16 entry + per_group_quant_hip exactly."""
+    torch.manual_seed(SEED)
+    x8, xs8 = quant_act_e8m0(blockwise_randn(m, b, k, dtype=dtypes.bf16), 128)
+    w8, ws8 = quant_weight_e8m0(blockwise_randn(b, n, k, dtype=dtypes.bf16), 128, 128)
+    w8 = shuffle_weight(w8)
+    y = batched_gemm_a8w8_mxscale_bpreshuffle(x8, w8, xs8, ws8, dtype=dtypes.bf16)
+    ref, ref_scale = per_group_quant_hip(
+        y.view(m, b * n),
+        quant_dtype=dtypes.fp8,
+        group_size=128,
+        transpose_scale=transpose_scale,
+        scale_type=dtypes.fp8_e8m0,
+    )
+    (out, out_scale), us = run_perftest(
+        batched_gemm_a8w8_mxscale_bpreshuffle_quant,
+        x8,
+        w8,
+        xs8,
+        ws8,
+        transpose_scale,
+    )
+    err = checkAllclose(
+        ref.view(torch.uint8).to(dtypes.fp32),
+        out.view(torch.uint8).to(dtypes.fp32),
+        rtol=0,
+        atol=0,
+        tol_err_ratio=0.0,
+        msg="fp8 y",
+    )
+    err_scale = checkAllclose(
+        ref_scale.view(torch.uint8).to(dtypes.fp32),
+        out_scale.view(torch.uint8).to(dtypes.fp32),
+        rtol=0,
+        atol=0,
+        tol_err_ratio=0.0,
+        msg="e8m0 scale",
+    )
+    return {"gfx": get_gfx_runtime(), "us": us, "fp8 err": err, "scale err": err_scale}
 
 
 def bmm_dequant_reference(x8, xs8, w8, ws8):
@@ -794,6 +850,16 @@ def main():
         ):
             gemm_rows.append(test_batched_gemm(b, m, n, k, dtype, layout))
         summarize("batched_gemm (a8w4 and a8w8, each vs its BF16 reference)", gemm_rows)
+
+    quant_out_rows = []
+    for (b, m, n, k), transpose_scale in itertools.product(
+        QUANT_OUT_SHAPES, (True, False)
+    ):
+        quant_out_rows.append(test_batched_gemm_quant(b, m, n, k, transpose_scale))
+    summarize(
+        "batched_gemm_a8w8_mxscale_bpreshuffle_quant (vs bf16 + per_group_quant_hip)",
+        quant_out_rows,
+    )
 
     if arch == "gfx950" and not custom_shape:
         summarize(
