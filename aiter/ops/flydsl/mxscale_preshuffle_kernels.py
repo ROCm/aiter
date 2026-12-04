@@ -594,11 +594,12 @@ def run_gemm_a8w8_mxfp8_gfx950(
     padding): the kernel stages them through LDS itself. w_scale is
     [N, K // 32] for a 1x32 ``w_scale_block`` or [N // 32, K // 32] for 32x32;
     None reads the block off its shape. ``kernel_name`` is a tuned
-    row's mxpsh, 8-wave or 4-wave kernelName, else the heuristic picks an mxpsh tile.
+    row's mxpsh, 8-wave, 4-wave or K-wave kernelName, else the heuristic picks an mxpsh tile.
     """
     from ..gemm_op_common import mxscale_w_scale_block
     from .gemm_a8w8_mxfp8_4wave import NAME_PREFIX as MXFP8_4WAVE_PREFIX
     from .gemm_a8w8_mxfp8_8wave import NAME_PREFIX as MXFP8_8WAVE_PREFIX
+    from .gemm_a8w8_mxfp8_kwave import NAME_PREFIX as MXFP8_KWAVE_PREFIX
     from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import parse_kernel_name
 
     if w_scale_block is None:
@@ -613,7 +614,26 @@ def run_gemm_a8w8_mxfp8_gfx950(
         )
 
     warn_untuned = False
-    if kernel_name is not None and kernel_name.startswith(f"{MXFP8_4WAVE_PREFIX}_"):
+    if kernel_name is not None and kernel_name.startswith(f"{MXFP8_KWAVE_PREFIX}_"):
+        from .gemm_a8w8_mxfp8_kwave import fits_shape as fits_kwave
+        from .gemm_a8w8_mxfp8_kwave import parse_mxfp8_kwave_kernel_name
+
+        # The K-wave kernel writes bf16 and reads 1x32 / 32x32 w_scales; a padded-M lookup
+        # can hand its row to an M it does not take: that call runs the heuristic tile.
+        kw_cfg = parse_mxfp8_kwave_kernel_name(kernel_name)
+        if (
+            kw_cfg is not None
+            and Out.dtype == torch.bfloat16
+            and w_scale_block in ("1x32", "32x32")
+            and fits_kwave(int(XQ.shape[0]), int(WQ.shape[0]), int(XQ.shape[1]), kw_cfg)
+        ):
+            from .gemm_a8w8_mxfp8_kwave import run_gemm_a8w8_mxfp8_kwave
+
+            return run_gemm_a8w8_mxfp8_kwave(
+                XQ, WQ, x_scale, w_scale, Out, kernel_name, w_scale_block
+            )
+        kernel_name = None
+    elif kernel_name is not None and kernel_name.startswith(f"{MXFP8_4WAVE_PREFIX}_"):
         from .gemm_a8w8_mxfp8_4wave import fits_shape as fits_4wave
 
         # A padded-M lookup can hand a row to an M the kernel does not take (32-bit
