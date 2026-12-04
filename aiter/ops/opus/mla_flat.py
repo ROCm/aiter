@@ -40,8 +40,10 @@ the two ``mla_decode_fwd`` paths (default asm or ``AITER_MLA_USE_OPUS=1``), on M
   rows per request (0.97-3.54x from batch 8, 0.91-2.90x at batch 1-4), without CP at 48 or 96
   heads at any batch (1.03-2.23x) and at 12 or 16 heads from batch 4 (0.99-1.32x).
 - Keep ``mla_decode_fwd`` with CP under 96 rows per request (0.59-1.22x), without CP at 12 or 16
-  heads at batch 1-2 (0.90-1.32x at 8k, 0.73-1.08x at 131k), and with one token per request,
-  except from batch 8 at 96 or more heads with CP and at 48 or more heads without (1.02-2.77x).
+  heads at batch 1-2 (0.90-1.32x at 8k, 0.73-1.08x at 131k) and at 16 heads with 3-4 tokens
+  below batch 8 (0.92-1.00x of the default path at batch 4, 1.05-1.11x at batch 8), and with one
+  token per request, except from batch 8 at 96 or more heads with CP and at 48 or more heads
+  without (1.02-2.77x).
 
 Toolchain: the kernel keeps O in all 256 AccVGPRs and issues its PV MFMAs as inline asm, so the
 module is built with ``--amdgpu-mfma-vgpr-form`` to keep the compiler's own MFMA results out of
@@ -61,6 +63,7 @@ MAX_CHUNKS = 8
 KV_DIM = 576  # 512 latent + 64 rope lanes
 KV_BYTES_LIMIT = 1 << 32  # KV is addressed through one 32-bit buffer descriptor
 CP_MIN_ROWS = 96
+ONE_TOKEN_MIN_BATCH = 8
 
 
 def unsupported_reason(
@@ -102,15 +105,21 @@ def min_batch(num_heads: int, q_len: int, cp_world_size: int = 1) -> int | None:
     ``q_len`` query tokens per request over ``num_heads`` heads, or None where
     ``mla_decode_fwd`` stays the choice at every batch ("When to use it" above). The answer
     depends on the shape only, so a caller that captures CUDA graphs per batch can ask it once
-    per graph."""
-    if q_len < 2:
+    per graph.
+
+    The boundaries were measured on MI355X; on other gfx950 parts they are unmeasured.
+    """
+    if q_len < 1:
         return None
+    if q_len == 1:
+        wide = num_heads >= (96 if cp_world_size > 1 else 48)
+        return ONE_TOKEN_MIN_BATCH if wide else None
     if cp_world_size > 1:
         return 1 if q_len * num_heads >= CP_MIN_ROWS else None
     if num_heads in (48, 96):
         return 1
     if num_heads in (12, 16):
-        return 4
+        return 8 if num_heads == 16 and q_len in (3, 4) else 4
     return None
 
 
@@ -125,10 +134,11 @@ def supports(
     kv_dim: int = KV_DIM,
     page_size: int = 1,
     kv_bytes: int = 0,
+    max_chunks: int = MAX_CHUNKS,
 ) -> bool:
     """Whether to run a decode step of ``batch`` requests of up to ``q_len`` query tokens through
-    this kernel instead of ``mla_decode_fwd``: it can (``unsupported_reason``) and is the faster
-    one there (``min_batch``)."""
+    this kernel instead of ``mla_decode_fwd``: it can (``unsupported_reason``, for a decoder of
+    ``max_chunks``) and is the faster one there (``min_batch``)."""
     least = min_batch(num_heads, q_len, cp_world_size)
     return (
         least is not None
@@ -141,6 +151,7 @@ def supports(
             kv_dim=kv_dim,
             page_size=page_size,
             kv_bytes=kv_bytes,
+            max_chunks=max_chunks,
         )
         is None
     )

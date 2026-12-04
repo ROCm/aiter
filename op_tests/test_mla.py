@@ -1134,6 +1134,11 @@ _OF_SHAPES = [
     *[(96, True, q) for q in (2, 4, 5, 6, 8)],
     *[(96, False, q) for q in (4, 6)],
     *[(h, False, q) for h in (12, 16) for q in (2, 4, 6, 8)],
+    # one token per request, where min_batch takes it
+    (96, True, 1),
+    (128, True, 1),
+    (48, False, 1),
+    (96, False, 1),
 ]
 
 
@@ -1166,7 +1171,14 @@ def check_opus_flat_supports():
 
     fp8 = dtypes.fp8
     for (nhead, q_len, cp), least in {
-        (96, 1, 8): None,
+        # one token per request: from batch 8 at 96+ heads with CP, 48+ without
+        (96, 1, 8): 8,
+        (128, 1, 8): 8,
+        (48, 1, 8): None,
+        (48, 1, 1): 8,
+        (96, 1, 1): 8,
+        (16, 1, 1): None,
+        (96, 0, 8): None,
         (96, 2, 8): 1,
         (48, 2, 8): 1,
         (16, 6, 8): 1,
@@ -1175,12 +1187,16 @@ def check_opus_flat_supports():
         (96, 4, 1): 1,
         (48, 2, 1): 1,
         (16, 2, 1): 4,
+        (16, 3, 1): 8,
+        (16, 4, 1): 8,
+        (16, 5, 1): 4,
+        (12, 4, 1): 4,
         (12, 6, 1): 4,
         (32, 6, 1): None,
         (128, 6, 1): None,
     }.items():
         assert min_batch(nhead, q_len, cp) == least, (nhead, q_len, cp)
-        for bs in (1, 3, 4, 128):
+        for bs in (1, 3, 4, 7, 8, 128):
             want = least is not None and bs >= least
             assert supports(nhead, q_len, cp, bs, kv_dtype=fp8) == want
     assert unsupported_reason(96, 6, kv_dtype=fp8, kv_bytes=KV_BYTES_LIMIT - 1) is None
@@ -1194,6 +1210,9 @@ def check_opus_flat_supports():
         assert unsupported_reason(96, 6, **kwargs) is not None, kwargs
         assert not supports(96, 6, 8, 32, **kwargs), kwargs
     assert unsupported_reason(128, 9, kv_dtype=fp8) is not None
+    # 9 tokens x 96 heads fits the default 8 chunks, not a decoder of 4
+    assert supports(96, 9, 8, 32, kv_dtype=fp8)
+    assert not supports(96, 9, 8, 32, kv_dtype=fp8, max_chunks=4)
     try:
         OpusMlaFlatDecode(max_batch=8, max_q_len=9, num_heads=128)
         raise AssertionError("a decoder past 1024 rows per request")
