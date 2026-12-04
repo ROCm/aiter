@@ -256,13 +256,13 @@ def test_q_quant_weights_dtype(num_tokens, num_heads, weights_dtype, project):
     torch.testing.assert_close(w_out, w_ref.to(weights_dtype), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("num_tokens", [128, 256, 511, 512])
+@pytest.mark.parametrize("num_tokens", [128, 256, 512, 1024, 2560, 3072])
 @pytest.mark.skipif(arch_info.get_arch() != "gfx1250", reason="gfx1250 only")
 def test_q_quant_tuned_bf16_projection(num_tokens):
     torch.manual_seed(466)
     q = torch.randn(num_tokens, 32, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
-    hidden = torch.randn(num_tokens, 4096, device="cuda", dtype=torch.bfloat16)
-    weights_proj = torch.randn(32, 4096, device="cuda", dtype=torch.bfloat16) / 64
+    hidden = torch.randn(num_tokens, 5120, device="cuda", dtype=torch.bfloat16)
+    weights_proj = torch.randn(32, 5120, device="cuda", dtype=torch.bfloat16) / 64
     positions = torch.arange(num_tokens, device="cuda")
     cos_sin = _cos_sin(num_tokens)
     kwargs = {

@@ -58,8 +58,9 @@ def q_rope_mxfp4_quant(
         cos_sin_cache: [max_pos, rope_dim], the cos half then the sin half.
         weights: optional pre-projected [T, H] per-head weights.
         weights_scale: multiplied into the weights.
-        hidden: optional [T, K] projection input, unit last stride. Large
-            gfx1250 BF16 batches can project with a separate GEMM.
+        hidden: optional [T, K] projection input, unit last stride. The gfx1250
+            BF16 projection with K=5120 and unit scale uses a separate GEMM
+            for large batches.
         weights_proj: optional [H, K] head-major projection, unit last stride.
         proj_block_k: K tile of the in-kernel projection; must divide K.
             Defaults to a shape-specific tile on gfx1250 or 256 otherwise.
@@ -158,17 +159,18 @@ def q_rope_mxfp4_quant(
         and num_heads == 32
         and head_size == 128
         and rope_dim == 64
-        and proj_in == 4096
+        and proj_in == 5120
         and q.dtype == torch.bfloat16
         and hidden.dtype == torch.bfloat16
         and weights_proj.dtype == torch.bfloat16
         and weights_dtype == torch.bfloat16
+        and weights_scale == 1.0
         and get_arch() == "gfx1250"
     ):
         config = get_q_rope_mxfp4_config(num_tokens)
     else:
         config = {}
-    split_projection = config.get("split_projection", False) and weights_scale == 1.0
+    split_projection = config.get("split_projection", False)
     weights_out = None
     if split_projection:
         # Return the GEMM output directly. The Triton launch only quantizes Q.
@@ -186,6 +188,7 @@ def q_rope_mxfp4_quant(
     block_h, num_warps = _launch_config(num_tokens, num_heads, head_size)
     accumulate_lanes = "block_k" in config
     if accumulate_lanes:
+        block_h = config["block_h"]
         proj_block_k = config["block_k"]
         num_warps = config["num_warps"]
     _q_rope_mxfp4_quant_kernel[(num_tokens, triton.cdiv(num_heads, block_h))](
