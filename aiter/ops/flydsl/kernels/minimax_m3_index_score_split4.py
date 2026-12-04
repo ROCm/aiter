@@ -56,7 +56,6 @@ import flydsl.expr as fx
 from flydsl._mlir import ir as _mlir_ir
 from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
-from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import rocdl as _rocdl
@@ -123,25 +122,16 @@ def _pack8(h0, h1):
 
 
 def _mfma_fp8_16x16x128(a8, b8, acc4):
-    """``v_mfma_f32_16x16x128_f8f6f4`` (e4m3 x e4m3, f32 accumulate) through the ROCDL
-    scaled op with zero block scales (an intrinsic, so LLVM sees the MFMA -> VALU
-    hazard). Lane L gets D[4 * (L // 16) + i][L % 16]."""
-    zero = fx.as_ir_value(fx.Int32(0))
-    e4m3 = _mlir_ir.Attribute.parse("#rocdl<matrix_format fp8_e4m3>")
-    opsel0 = _mlir_ir.IntegerAttr.get(_mlir_ir.IntegerType.get_signless(32), 0)
-    res = _rocdl_ops.mfma_scale_f32_16x16x128_f8f6f4(
-        Vec.make_type(4, fx.Float32),
-        fx.as_ir_value(a8),
-        fx.as_ir_value(b8),
-        fx.as_ir_value(acc4),
-        e4m3,
-        e4m3,
-        opsel0,
-        zero,
-        opsel0,
-        zero,
-    ).result
-    return Vec(res)
+    """``v_mfma_f32_16x16x128_f8f6f4`` (e4m3 x e4m3, f32 accumulate): the scaled
+    op with formats 0 (fp8 e4m3) and zero block scales, which LLVM lowers to the
+    unscaled MFMA (as ``minimax_m3_index_score``'s fp8 arm and the a8w8 GEMMs call
+    it). Lane L gets D[4 * (L // 16) + i][L % 16]."""
+    return Vec(
+        fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+            T.f32x4,
+            [a8, b8, acc4, 0, 0, 0, fx.Int32(0), 0, fx.Int32(0)],
+        )
+    )
 
 
 def _permlane_swap(op, d_a, d_b):

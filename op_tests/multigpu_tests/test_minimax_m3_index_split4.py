@@ -155,11 +155,14 @@ def rank_main(rank, init_method, cases, perf):
         route_bad = 0
         # eager (makes the buffers on the first call of a shape class)
         c0 = _calls(M, rank, S, nb)
+        # buffer setup runs two warm-up calls (both push variants)
+        warm = 2 if takes and M.buffers_for(rank, S, nb) is None else 0
         out = torch.full_like(ref, float("nan"))
         _score(pages, table, seq, iq_head, S, nb, out)
         torch.cuda.synchronize()
         eager_bad = _mismatch(ref, out, live)
-        route_bad += _calls(M, rank, S, nb) != c0 + step
+        route_bad += _calls(M, rank, S, nb) != c0 + warm + step
+        c0 += warm
         # the feature-contiguous score layout (alloc_score's other layout)
         feat = torch.full((nb, batch * S, 1), float("nan"), device=device)
         feat = feat.permute(2, 1, 0)
@@ -232,6 +235,8 @@ def rank_main(rank, init_method, cases, perf):
     torch.cuda.synchronize()
     dist.barrier(group=tp.cpu_group)
     c0 = _calls(M, rank, 8, ins[0][4])
+    if M.buffers_for(rank, 8, ins[0][4]) is None:
+        c0 += 2  # the buffer setup's warm-up calls
     streams = [torch.cuda.Stream(device), torch.cuda.Stream(device)]
     for st, (p_, t_, s_, q_, n_), o in zip(streams, ins, outs):
         with torch.cuda.stream(st):
