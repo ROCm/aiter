@@ -794,6 +794,73 @@ def int8_4wave_reference(case):
     return (accum * (case["x_scale"] * case["w_scale"])).to(torch.bfloat16)
 
 
+@torch.no_grad()
+def run_ptpc_fused_splitk_ci_correctness():
+    """gfx1250 PTPC fused split-K: one launch, FP32 reference, bytes of the unfused twin, graph replay,
+    and the unfused partials of a caller's buffer (partials=) for a fused kernel name.
+    """
+    if get_gfx() != "gfx1250":
+        aiter.logger.info("PTPC fused split-K correctness: skipped, requires gfx1250")
+        return
+    from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
+        parse_wmma_kernel_name,
+        reduce_splitk_partials_gfx1250,
+    )
+    from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
+        run_gemm_a8w8_bpreshuffle_gfx1250 as run,
+    )
+    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import splitk_reduce_launcher
+
+    n, k = 1536, 4096
+    torch.manual_seed(0)
+    weight, w_scale = aiter.pertoken_quant(
+        torch.randn(n, k, device="cuda"), quant_dtype=dtypes.fp8
+    )
+    wq = shuffle_weight(weight, layout=(16, 16))
+    for tile in ("t32x64x256_mw1_nw4_nb3_sk4", "t64x128x128_mw2_nw2_nb4_sk2"):
+        name = f"flydsl_bpreshuffle_wmma_{tile}_cm1_cn1"
+        for m in (1, 7, 33, 300):
+            x, x_scale = aiter.pertoken_quant(
+                torch.randn(m, k, device="cuda"), quant_dtype=dtypes.fp8
+            )
+            ref = F.linear(x.float(), weight.float()) * x_scale * w_scale.view(1, n)
+            out, twin = (
+                torch.full((m, n), float("nan"), dtype=dtypes.bf16, device="cuda")
+                for _ in range(2)
+            )
+            with mock.patch.object(
+                splitk_reduce_launcher, "lazy", wraps=splitk_reduce_launcher.lazy
+            ) as reduce:
+                run(x, wq, x_scale, w_scale, out, name + "_fsk")
+            assert reduce.call_count == 0, f"{name}_fsk launched a reduce kernel"
+            assert not out.isnan().any(), f"{name}_fsk left rows unwritten at M={m}"
+            assertAllclose(ref, out.float(), msg=f"{name}_fsk M={m}:")
+            run(x, wq, x_scale, w_scale, twin, name)
+            assert torch.equal(out, twin), f"{name}: fused != unfused at M={m}"
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run(x, wq, x_scale, w_scale, twin, name + "_fsk")
+            twin.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out, twin), f"{name}_fsk: graph replay differs at M={m}"
+            # partials=: the unfused (split_k, M, N) layout, Out untouched until the reduce
+            held = torch.full_like(out, float("nan"))
+            split_k = parse_wmma_kernel_name(name)["split_k"]
+            part = torch.zeros((split_k, m, n), dtype=torch.float32, device="cuda")
+            with mock.patch.object(
+                splitk_reduce_launcher, "lazy", wraps=splitk_reduce_launcher.lazy
+            ) as reduce:
+                run(x, wq, x_scale, w_scale, held, name + "_fsk", partials=part)
+            assert (
+                reduce.call_count == 0 and held.isnan().all()
+            ), f"{name}_fsk: partials= launch reduced"
+            reduce_splitk_partials_gfx1250(part, held)
+            assert torch.equal(
+                held, out
+            ), f"{name}_fsk: partials= + reduce != fused at M={m}"
+
+
 def _expect_value_error(message, launch, *args, **kwargs):
     try:
         launch(*args, **kwargs)
@@ -1329,6 +1396,7 @@ args = parser.parse_args()
 
 run_int8_4wave_ci_correctness()
 run_int8_4wave_dispatch_checks()
+run_ptpc_fused_splitk_ci_correctness()
 
 if not args.no_flydsl_csv:
     bench_csv = os.environ.get("AITER_TUNED_OP_BENCH_CSV", "tuned_op_bench.csv")

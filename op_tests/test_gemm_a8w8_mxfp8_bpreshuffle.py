@@ -17,6 +17,13 @@ rows of a partial 32-row scale group included.
 """
 
 import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 from unittest import mock
 
 import pandas as pd
@@ -31,7 +38,13 @@ from aiter.ops import shuffle
 from aiter.ops.gemm_op_a8w8 import _get_mxfp8_bpreshuffle_config
 from aiter.ops.quant import per_group_quant_hip
 from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_weight
-from aiter.test_common import benchmark, checkAllclose, perftest, run_perftest
+from aiter.test_common import (
+    assertAllclose,
+    benchmark,
+    checkAllclose,
+    perftest,
+    run_perftest,
+)
 
 # Shapes for a gfx950 without tuned rows: DeepSeek-V3 dense projections, ragged M included.
 DEFAULT_MNK_GFX950 = [
@@ -53,12 +66,12 @@ PRESHUFFLED_MNK = [
 RAGGED_K_MNK_GFX950 = [(6, 5120, 288), (2048, 5120, 288)]
 
 
-def run_torch(x, x_scale, weight, w_scale, w_block=(128, 128)):
-    """fp32 reference from row-major 1x32 A-scales and w_block B-scales."""
+def run_torch(x, x_scale, weight, w_scale, w_block=(128, 128), x_block=32):
+    """fp32 reference from row-major 1 x x_block A-scales and w_block B-scales."""
     m, k = x.shape
     n = weight.shape[0]
     x_scale = torch.exp2(x_scale.view(torch.uint8).float() - 127)
-    x = (x.float().view(m, k // 32, 32) * x_scale[..., None]).view(m, k)
+    x = (x.float().view(m, k // x_block, x_block) * x_scale[..., None]).view(m, k)
     w_scale = torch.exp2(w_scale.view(torch.uint8).float() - 127)
     w_scale = w_scale.repeat_interleave(w_block[0], 0)[:n]
     w_scale = w_scale.repeat_interleave(w_block[1], 1)
@@ -161,6 +174,297 @@ def test_w_scale_layout(n=64, kb=16):
     aiter.logger.info("shuffle_mxfp8_bpreshuffle_scale layout: OK")
 
 
+# (scale block, kernelName without _fsk, N, K): the generic kernel at split_k 2/4/8,
+# a one-row tile, clusters along M and N next to the K-split cluster, and the _cp4
+# and _qe_nlb modes of the K3 rows. The last eight have no row-stripe launch (split_k
+# 3/5/6/7, a 16-row tile at 8, two waves, and a 32-row tile at 8 that fits the epilogue
+# but whose 28 K tiles do not divide) and reduce on split 0; K tiles that split_k does
+# not divide (28 over 5, 8 or 6, 33 over 5, 14 over 3) split unevenly and have no
+# unfused twin. In the clustered ones (33 over 5, 14 over 3) the shorter splits shift
+# their loop cluster barriers so that every split takes the same number.
+FUSED_SPLITK_CASES = (
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb3_sk2_cm1_cn1",
+        1536,
+        7168,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t16x128x256_mw1_nw4_nb3_sk4_cm1_cn1",
+        2176,
+        7168,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw2_nw2_nb4_sk8_cm1_cn1",
+        6400,
+        7168,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x256_mw2_nw2_nb3_sk2_cm2_cn1",
+        1536,
+        4096,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb3_sk4_cm1_cn2",
+        1536,
+        4096,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t64x64x256_mw2_nw2_nb4_sk4_cm2_cn2_cp4",
+        1536,
+        7168,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x256_mw1_nw4_nb4_sk4_cm1_cn1_qe_nlb",
+        1536,
+        7168,
+    ),
+    (
+        32,
+        "flydsl_mxfp8_32_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb3_sk4_cm1_cn1",
+        1536,
+        7168,
+    ),
+    (
+        32,
+        "flydsl_mxfp8_32_bpreshuffle_wmma_t64x128x128_mw2_nw2_nb4_sk2_cm2_cn1",
+        1536,
+        4096,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t16x64x256_mw1_nw4_nb4_sk7_cm1_cn1",
+        1536,
+        7168,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t16x64x256_mw1_nw4_nb4_sk5_cm1_cn1",
+        1536,
+        7168,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t64x32x128_mw2_nw2_nb4_sk5_cm1_cn2",
+        7168,
+        4224,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t32x32x512_mw2_nw2_nb3_sk3_cm1_cn4",
+        2048,
+        7168,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t16x64x256_mw1_nw4_nb3_sk8_cm1_cn1",
+        1536,
+        7168,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t32x64x256_mw1_nw2_nb4_sk2_cm1_cn1",
+        1536,
+        7168,
+    ),
+    (
+        32,
+        "flydsl_mxfp8_32_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb3_sk6_cm1_cn1",
+        1536,
+        7168,
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb3_sk8_cm1_cn1",
+        1536,
+        7168,
+    ),
+)
+# M of each case: a single row, ragged tiles, and a tile count cluster_m divides or not.
+FUSED_SPLITK_M = (1, 7, 33, 300, 640)
+# (kernelName, N, K): the sk1 _qe kernels of the K3 rows.
+MX128_DIRECT_CASES = (
+    (
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1_qe",
+        2176,
+        7168,
+    ),
+    (
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t128x128x256_mw2_nw2_nb4_sk1_cm1_cn2_qe",
+        7168,
+        1536,
+    ),
+)
+
+
+def _fused_splitk_operands(block, m, n, k):
+    """(xq, x_scale, weight, w_scale) with a 1 x block A scale, and a 128 x 128
+    (block 128) or 32 x 32 (block 32) weight scale."""
+    x = torch.randn(m, k, dtype=dtypes.bf16)
+    xq, x_scale = per_group_quant_hip(
+        x, quant_dtype=dtypes.fp8, group_size=block, scale_type=dtypes.fp8_e8m0
+    )
+    weight = (torch.randn(n, k) * 0.02).to(dtypes.fp8)
+    w_scale = torch.randint(122, 127, (n // block, k // block), dtype=torch.uint8)
+    return xq, x_scale, weight, w_scale.view(dtypes.fp8_e8m0)
+
+
+@perftest()
+def run_flydsl(entry, xq, x_scale, weight_shuffle, w_scale, out, kernel_name, **kw):
+    return entry(xq, weight_shuffle, x_scale, w_scale, out, kernel_name, **kw)
+
+
+@benchmark()
+def test_fused_splitk(block, kernel_name, m, n, k):
+    """The generic kernel's fused split-K gives the bytes of its unfused twin (where K
+    divides evenly), and really skips the reduce kernel, eagerly and under graph replay.
+    """
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as flydsl_gemm
+
+    flydsl_gemm._lazy_import()
+    mx128 = block == 128
+    entry = (
+        flydsl_gemm.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250
+        if mx128
+        else flydsl_gemm.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250
+    )
+    kw = {} if mx128 else {"w_scale_32x32": True}
+    xq, x_scale, weight, w_scale = _fused_splitk_operands(block, m, n, k)
+    ref = run_torch(xq, x_scale, weight, w_scale, (block, block), x_block=block)
+    if mx128:  # the kernel reads the A scale as K-major storage of an (M, K/128) view
+        x_scale = x_scale.t().contiguous().view(*x_scale.shape)
+    w_shuf = shuffle_weight(weight, layout=(16, 16))
+    reduces = {}
+
+    def launch(name):
+        out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+        with mock.patch.object(
+            flydsl_gemm.splitk_reduce_launcher,
+            "lazy",
+            wraps=flydsl_gemm.splitk_reduce_launcher.lazy,
+        ) as reduce:
+            res, us = run_flydsl(entry, xq, x_scale, w_shuf, w_scale, out, name, **kw)
+        reduces[name] = reduce.call_count
+        return res, us
+
+    fused, us_fused = launch(kernel_name + "_fsk")
+    assert reduces[kernel_name + "_fsk"] == 0, reduces
+    err = assertAllclose(
+        ref, fused.float(), tol_err_ratio=0, msg=f"M={m} N={n} K={k} fused: "
+    )
+    tile_k, split_k = map(int, re.search(r"x(\d+)_mw.*_sk(\d+)_", kernel_name).groups())
+    us_unfused = None
+    if k % (split_k * tile_k) == 0:
+        unfused, us_unfused = launch(kernel_name)
+        assert reduces[kernel_name] > 0, reduces
+        assert torch.equal(fused, unfused), f"{kernel_name}: fused != unfused at M={m}"
+
+    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+    entry(xq, w_shuf, x_scale, w_scale, out, kernel_name + "_fsk", **kw)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        entry(xq, w_shuf, x_scale, w_scale, out, kernel_name + "_fsk", **kw)
+    out.fill_(float("nan"))
+    graph.replay()
+    assert torch.equal(out, fused), f"{kernel_name}: graph replay differs at M={m}"
+    flops, nbytes = 2 * m * n * k, m * k + n * k + m * n * 2
+    return {
+        "unfused us": us_unfused and round(us_unfused, 2),
+        "fused us": round(us_fused, 2),
+        "fused TFLOPS": round(flops / us_fused / 1e6, 1),
+        "fused TB/s": round(nbytes / us_fused / 1e6, 2),
+        "fused err": err,
+    }
+
+
+def test_mx128_kernel_direct(kernel_name, m, n, k):
+    """An explicitly named sk1 generic mx128 kernel matches the reference, launches no
+    reduce kernel, and replays bitwise under a CUDA graph."""
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as flydsl_gemm
+
+    flydsl_gemm._lazy_import()
+    entry = flydsl_gemm.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250
+    xq, x_scale, weight, w_scale = _fused_splitk_operands(128, m, n, k)
+    ref = run_torch(xq, x_scale, weight, w_scale, (128, 128), x_block=128)
+    x_scale = x_scale.t().contiguous().view(*x_scale.shape)
+    w_shuf = shuffle_weight(weight, layout=(16, 16))
+
+    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+    with mock.patch.object(
+        flydsl_gemm.splitk_reduce_launcher,
+        "lazy",
+        wraps=flydsl_gemm.splitk_reduce_launcher.lazy,
+    ) as reduce:
+        entry(xq, w_shuf, x_scale, w_scale, out, kernel_name)
+    assert reduce.call_count == 0, f"{kernel_name}: sk1 launched a reduce kernel"
+    err = assertAllclose(
+        ref, out.float(), tol_err_ratio=0, msg=f"M={m} N={n} K={k} {kernel_name}: "
+    )
+
+    eager = out.clone()
+    out.fill_(float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        entry(xq, w_shuf, x_scale, w_scale, out, kernel_name)
+    graph.replay()
+    assert torch.equal(out, eager), f"{kernel_name}: graph replay differs at M={m}"
+    return {"err": err}
+
+
+def test_fused_splitk_whole_row_passes():
+    """The epilogue stores whole passes of rows_per_iter * unroll rows: a 192x256 tile with
+    two splits would leave 32 of 96 rows of every stripe unwritten, so it must not take
+    the row-stripe epilogue (the 96 rows of a split are not a whole number of 64-row
+    passes); split 0 sums the tile instead.
+    """
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as flydsl_gemm
+    from aiter.ops.flydsl.kernels import splitk_fused_epilogue_gfx1250 as epilogue
+
+    flydsl_gemm._lazy_import()
+    assert (flydsl_gemm._FUSED_UNROLL, flydsl_gemm._FUSED_MAX_PARTIAL_VECTORS) == (
+        epilogue.UNROLL,
+        epilogue.MAX_PARTIAL_VECTORS,
+    )
+    assert not flydsl_gemm.fused_splitk_ok(192, 256, 2, 2, 1, 1, 2)
+    # The epilogue sizes its load batch per 128 threads: two waves must not fuse.
+    assert not flydsl_gemm.fused_splitk_ok(32, 64, 1, 2, 1, 1, 2)
+    m, n, k = 192, 256, 1024
+    name = "flydsl_mxfp8_128_bpreshuffle_wmma_t192x256x128_mw2_nw2_nb2_sk2_cm1_cn1_fsk"
+    xq, x_scale, weight, w_scale = _fused_splitk_operands(128, m, n, k)
+    ref = run_torch(xq, x_scale, weight, w_scale, (128, 128), x_block=128)
+    x_scale = x_scale.t().contiguous().view(*x_scale.shape)
+    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+    flydsl_gemm.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+        xq, shuffle_weight(weight, layout=(16, 16)), x_scale, w_scale, out, name
+    )
+    assertAllclose(ref, out.float(), tol_err_ratio=0, msg=f"{name}: ")
+
+
+def test_fused_splitk_large_row_stride():
+    """A split_k 2 stripe past 4 GiB of Out takes rank0, not the 32-bit lean epilogue."""
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as flydsl_gemm
+
+    flydsl_gemm._lazy_import()
+    m, n, k, ldc = 8, 128, 1024, 1 << 29
+    assert not flydsl_gemm.lean_stripe_fits(32, 2, ldc)
+    name = "flydsl_mxfp8_128_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb2_sk2_cm1_cn1_fsk"
+    xq, x_scale, weight, w_scale = _fused_splitk_operands(128, m, n, k)
+    ref = run_torch(xq, x_scale, weight, w_scale, (128, 128), x_block=128)
+    x_scale = x_scale.t().contiguous().view(*x_scale.shape)
+    out = torch.full(((m - 1) * ldc + n,), float("nan"), dtype=dtypes.bf16)
+    out = out.as_strided((m, n), (ldc, 1))
+    flydsl_gemm.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+        xq, shuffle_weight(weight, layout=(16, 16)), x_scale, w_scale, out, name
+    )
+    assertAllclose(ref, out.float(), tol_err_ratio=0, msg=f"{name} ldc={ldc}: ")
+
+
 def tuned_shapes():
     table = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE)
     table = table[(table["gfx"] == get_gfx()) & (table["cu_num"] == get_cu_num())]
@@ -168,6 +472,143 @@ def tuned_shapes():
     if not shapes and get_gfx() == "gfx950":
         return DEFAULT_MNK_GFX950  # not tuned on this machine yet
     return shapes
+
+
+# (M, N, K, kernelName after flydsl_mxfp8_128_bpreshuffle_): the fallback pick, which is
+# main's rule over main's kernels, so a catalog change that moves an untuned pick fails.
+FALLBACK_PICKS = (
+    (1, 1536, 7168, "wmma_t16x512x256_mw1_nw4_nb2_sk1_cm1_cn1"),
+    (48, 6400, 7168, "wmma_t64x256x256_mw1_nw4_nb2_sk1_cm1_cn1"),
+    (333, 4096, 1536, "compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm2_cn4"),
+    (16384, 7168, 2048, "compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn4"),
+)
+
+
+def test_untuned_fallback_pick():
+    """The pick for a shape without a tuned row is one of the original kernels (never a
+    fused or widened tuner candidate), fits the shape, and is the pinned kernel."""
+    from aiter.ops.flydsl.gemm_tune import (
+        flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common as catalog,
+    )
+    from aiter.ops.gemm_op_a8w8 import _flydsl_mxfp8_fallback_kernel as pick
+
+    original = catalog.fallback_kernels()
+    assert original == list(catalog.kernels_list.values())[: len(original)]
+    assert not any(ki.fused_splitk for ki in original)
+    for m, n, k, name in FALLBACK_PICKS:
+        got = pick.__wrapped__(m, n, k).name
+        assert got == "flydsl_mxfp8_128_bpreshuffle_" + name, (m, n, k, got)
+
+    for m, n, k in (
+        (1, 1536, 7168),
+        (48, 6400, 7168),
+        (333, 4096, 1536),
+        (4097, 7168, 4224),
+    ):
+        ki = pick(m, n, k)
+        assert ki is not None and catalog.kernel_fits_shape(ki, m, n, k), (m, n, k)
+        assert any(ki is o for o in original), ki.name
+        # mx32 needs 32-aligned tiles and plain A; an odd M has no A-preshuffle pairing.
+        k32 = pick(m, n, k, mx32=True)
+        assert k32 is None or (not k32.a_preshuffle and k32.tile_n % 32 == 0), (m, n, k)
+        assert pick(m | 1, n, k, a_preshuffle=True) is None
+
+
+K3_TABLE = "kimik3_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+
+
+def test_tuner_catalog():
+    """Fused split-K candidates fit by the row-stripe or the rank0 epilogue, rank0 only
+    needs K % tile_k == 0, a cluster along N needs no second M tile, and the K3 table's
+    kernelIds are the catalog's."""
+    from aiter.ops.flydsl.gemm_tune import (
+        flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common as catalog,
+    )
+
+    kernel = {ki.name: ki for ki in catalog.kernels_list.values()}
+    prefix = "flydsl_mxfp8_128_bpreshuffle_wmma_"
+    ki = kernel[prefix + "t16x64x256_mw1_nw4_nb4_sk5_cm1_cn1_fsk"]
+    fits = lambda k: catalog.kernel_fits_shape(ki, 16, 1536, k)
+    # 28 K tiles split unevenly over 5; not a tile_k multiple; one K tile per split
+    assert fits(7168) and not fits(7168 + 128) and not fits(5 * 256)
+    # A geometry the row-stripe epilogue fits takes it only when K tiles split evenly
+    # (32 over 8), else rank0 (28 over 8).
+    stripe = kernel[prefix + "t32x64x256_mw1_nw4_nb3_sk8_cm1_cn1_fsk"]
+    assert catalog.kernel_fits_shape(stripe, 1, 1536, 8192)
+    assert catalog.kernel_fits_shape(stripe, 1, 1536, 7168)
+    n_cluster = kernel[prefix + "t16x64x128_mw1_nw4_nb4_sk6_cm1_cn2_fsk"]
+    m_cluster = kernel[prefix + "t16x64x256_mw1_nw4_nb4_sk4_cm2_cn1_fsk"]
+    assert catalog.kernel_fits_shape(n_cluster, 1, 7168, 4224)
+    assert not catalog.kernel_fits_shape(m_cluster, 16, 7168, 4224)
+    table = Path(aiter.__file__).parent / "configs/model_configs" / K3_TABLE
+    for row in pd.read_csv(table).query("gfx == 'gfx1250'").itertuples():
+        assert catalog.kernels_list[row.kernelId].name == row.kernelName, row
+
+
+# Child of test_row_kernel_spills: compiles (COMPILE_ONLY) every tuned generic row-path
+# kernel with three or more A rows and prints its kernel descriptor's scratch size.
+ROW_KERNEL_CHILD = r"""
+import glob, json, os, re, shutil
+import aiter
+import aiter.aot.flydsl.gemm as A
+
+root, dump = os.path.dirname(aiter.__file__), os.environ["FLYDSL_DUMP_DIR"]
+seen, scratch = set(), {}
+for f in sorted(glob.glob(root + "/configs/*.csv") + glob.glob(root + "/configs/model_configs/*.csv")):
+    try:
+        jobs = A.parse_csv(f)
+    except Exception:  # a CSV that is no FlyDSL GEMM table
+        continue
+    for job in jobs:
+        name = str(job.get("kernel_name", ""))
+        m = re.search(r"_wmma_t(\d+)x(\d+)x\d+_mw(\d+)_nw(\d+)", name)
+        if not (m and name.startswith(("flydsl_mxfp8", "flydsl_bpreshuffle", "flydsl_bmm"))):
+            continue
+        if "compute" in name or not str(job.get("gfx", "gfx1250")).startswith("gfx1250"):
+            continue
+        rows, cols = int(m[1]) // int(m[3]) // 16, int(m[2]) // int(m[4]) // 16
+        if rows < 3 or (rows % 2 == 0 and cols % 2 == 0 and rows * cols >= 8):
+            continue  # not the row path with three or more A rows
+        key = (name, job.get("w_scale_block"), job.get("x_block"))
+        if key in seen:
+            continue
+        seen.add(key)
+        shutil.rmtree(dump, ignore_errors=True)
+        os.makedirs(dump)
+        A.replay(job)
+        for isa in glob.glob(dump + "/**/*final_isa.s", recursive=True):
+            text = open(isa).read()
+            scratch[os.path.basename(os.path.dirname(isa))] = int(
+                re.search(r"\.private_segment_fixed_size:\s+(\d+)", text)[1]
+            )
+print("SCRATCH" + json.dumps(scratch))
+"""
+
+
+def test_row_kernel_spills():
+    """A tuned generic row-path kernel with three or more A rows does not spill: the
+    next-sub-step lookahead is for one or two A rows, since with more it holds a second
+    B and scale set past the VGPR budget (spills, one wave per SIMD)."""
+    with tempfile.TemporaryDirectory() as dump:
+        env = {
+            **os.environ,
+            "COMPILE_ONLY": "1",
+            "FLYDSL_DEBUG_DUMP_ASM": "1",
+            "FLYDSL_DUMP_DIR": dump,
+            "FLYDSL_RUNTIME_ENABLE_CACHE": "0",
+            "AITER_FLYDSL_AOT_CACHE": "0",
+        }
+        out = subprocess.run(
+            [sys.executable, "-c", ROW_KERNEL_CHILD],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    scratch = json.loads(out.rsplit("SCRATCH", 1)[1])
+    assert scratch, "no row-path kernel with three or more A rows was compiled"
+    spilled = {name: size for name, size in scratch.items() if size}
+    assert not spilled, f"spilling kernels (scratch bytes): {spilled}"
 
 
 if __name__ == "__main__":
@@ -202,6 +643,23 @@ if __name__ == "__main__":
             shapes = shapes + RAGGED_K_MNK_GFX950
         df = pd.DataFrame([test_gemm(*mnk) for mnk in shapes])
         aiter.logger.info(f"gemm_a8w8_mxfp8_bpreshuffle summary:\n{df.to_markdown()}")
+    if get_gfx() == "gfx1250":
+        test_untuned_fallback_pick()
+        test_tuner_catalog()
+        test_row_kernel_spills()
+        test_fused_splitk_whole_row_passes()
+        test_fused_splitk_large_row_stride()
+        df = pd.DataFrame(
+            [
+                test_fused_splitk(block, name, m, n, k)
+                for block, name, n, k in FUSED_SPLITK_CASES
+                for m in FUSED_SPLITK_M
+            ]
+        )
+        aiter.logger.info(f"fused split-K summary:\n{df.to_markdown(index=False)}")
+        for name, n, k in MX128_DIRECT_CASES:
+            for m in FUSED_SPLITK_M:
+                test_mx128_kernel_direct(name, m, n, k)
     if get_gfx() == "gfx950":
         df = pd.DataFrame(
             [test_gemm_8wave_preshuffled_scales(*mnk) for mnk in args.mnk_preshuffled]
