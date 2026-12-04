@@ -1221,6 +1221,72 @@ EDGE_CASES = [
         "64_256_128_True:default:0",
         3.0,
     ),
+    # The 16-row block-scale Down with K as its outer loop (inter_dim > 512, a
+    # multiple of 512; the host splits the columns into 128-wide parts):
+    # padding routes, zero-scale blocks, a row count, GELU with the routing
+    # weight in Gate/Up, at a small model_dim and at the shipped shape.
+    *(
+        (300, 2560, 1024, 257, 9, "per_1x128", act, routing, cfg, None, doweight)
+        for cfg in ("16_256_256_True:default:0",)
+        for act, routing, doweight in (
+            ("silu", "random", False),
+            ("silu", "padding", False),
+            ("silu", "zero_blocks", False),
+            ("silu", "local_tokens", False),
+            ("gelu", "padding", True),
+            ("gelu", "zero_blocks", True),
+        )
+    ),
+    *(
+        (token, 7168, 2048, 33, 10, "per_1x128", act, routing, cfg, limit, doweight)
+        for cfg in ("16_256_256_True:default:0",)
+        for token, act, routing, limit, doweight in (
+            (300, "silu", "padding", None, False),
+            (300, "gelu", "zero_blocks", None, True),
+            (300, "silu", "local_tokens", None, False),
+            (40, "silu", "local_tokens", 3.0, False),
+        )
+    ),
+    # ... its unrolled form with two column parts: a long K that is not a
+    # multiple of 512 on per_1x128, and any long K on the other FP8 scale modes.
+    *(
+        (300, 2560, inter, 257, 9, quant, act, routing, cfg, None, doweight)
+        for cfg in ("16_256_256_True:default:0",)
+        for inter, quant, act, routing, doweight in (
+            (768, "per_1x128", "silu", "padding", False),
+            (1536, "per_1x128", "gelu", "zero_blocks", True),
+            (1024, "ptpc", "silu", "padding", False),
+            (1024, "ptpc", "silu", "local_tokens", False),
+            (1024, "per_tensor", "silu", "pad_rows", False),
+        )
+    ),
+    # per_1x128 on the 32-row prefill tile (Gate/Up fills its scale table in 8
+    # parts), which most of the shipped block-scale prefill rows use.
+    *(
+        (2048, 2560, 384, 257, 9, "per_1x128", act, routing, cfg, limit, doweight)
+        for cfg in ("32_256_128_True:default:0",)
+        for act, routing, limit, doweight in (
+            ("silu", "random", None, False),
+            ("silu", "padding", None, False),
+            ("silu", "zero_blocks", None, False),
+            ("silu", "local_tokens", None, False),
+            ("gelu", "padding", None, True),
+            ("silu", "local_tokens", 3.0, False),
+        )
+    ),
+    (
+        2048,
+        7168,
+        512,
+        257,
+        8,
+        "per_1x128",
+        "gelu",
+        "zero_blocks",
+        "32_256_128_True:default:0",
+        None,
+        True,
+    ),
     # V4.1-Flash TP4's MoE, clamped with a row count, on the batch-1, decode and
     # default prefill paths; experts from 365 need 64-bit weight offsets.
     *(
