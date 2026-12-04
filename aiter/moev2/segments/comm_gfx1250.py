@@ -190,6 +190,14 @@ class CommDispatchGfx1250(Segment):
     def release(self) -> None:
         if self.mega is not None:
             self.mega.close()
+            if self.spec is not None:
+                self.mega = None
+
+    def abort(self) -> None:
+        # The pipeline's close may be collective: drop a built one unclosed, so that
+        # a prepare after a peer's failure builds it again on every rank.
+        if self.spec is not None:
+            self.mega = None
 
     # `MegaMoEGfx1250.forward`, in its order.
 

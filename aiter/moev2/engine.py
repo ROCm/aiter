@@ -163,8 +163,10 @@ class BucketPlan:
     `side_inputs`: the names `forward` must pass; `optional_side_inputs`: the names it
     may pass; `hints`: the hints the plan can use. `supports(tokens)`: whether `run`
     serves that count of the bucket (None: every one); `supports_optional(tokens,
-    names)`: whether it serves it with those optional side inputs (None: always). A
-    result may be a tuple whose first element is the output (e.g. a fused tail's).
+    names)`: whether it serves it with those optional side inputs (None: always);
+    `forward` refuses the others. `equal_tokens`: every rank must pass the agreed count
+    (`StepInfo`), as the plan's collective takes the same rows on every rank. A result
+    may be a tuple whose first element is the output (e.g. a fused tail's).
     """
 
     bucket: int
@@ -181,6 +183,7 @@ class BucketPlan:
     graph_capturable: bool = True
     supports: Callable | None = None
     supports_optional: Callable | None = None
+    equal_tokens: bool = False
 
 
 class PlanSource:
@@ -368,8 +371,8 @@ class MoeEngine:
         prepare the stateful segments (compile, allocate; may be collective). Their
         memory (`memory()`) is checked against `memory_budget` before any allocates. A
         segment whose `prepare` raises on some ranks raises on all (the others:
-        `PeerPrepareError`); the segments prepared until then are aborted and the
-        engine stays CREATED."""
+        `PeerPrepareError`); that segment and the ones prepared until then are aborted
+        and the engine stays CREATED."""
         self._require("prepare", EngineState.CREATED)
         try:
             plans = self._resolve_buckets()
@@ -420,13 +423,15 @@ class MoeEngine:
     def _prepare_segment(self, segment) -> None:
         """`segment.prepare`; in EP/TP every rank then learns every rank's outcome, so a
         failure on some ranks raises on all of them before any runs on (a failure inside
-        the segment's own collective is the segment's to report). A rank whose prepare
-        succeeded aborts the segment before raising."""
+        the segment's own collective is the segment's to report). Every rank aborts the
+        segment before raising, the ones whose prepare raised too (it may have allocated
+        before raising)."""
         try:
             segment.prepare(self.ctx)
             error = None
         except Exception as exc:
             if not self._collective():
+                _abort_quietly(segment)
                 raise
             error = exc
         if not self._collective():
@@ -436,11 +441,12 @@ class MoeEngine:
                 None if error is None else f"{type(error).__name__}: {error}"
             )
         except Exception as gather_error:
+            _abort_quietly(segment)
             if error is not None:
                 raise error from gather_error
-            _abort_quietly(segment)
             raise
         if error is not None:
+            _abort_quietly(segment)
             raise error
         for rank, outcome in enumerate(outcomes):
             if outcome is not None:
@@ -525,6 +531,11 @@ class MoeEngine:
         if agreed > self.max_tokens:
             raise ValueError(f"{agreed} tokens exceed max_tokens={self.max_tokens}")
         plan = self._plans[bucket_of(agreed)]
+        if plan.equal_tokens and tokens != agreed:
+            raise ValueError(
+                f"this rank has {tokens} tokens, step.max_tokens_across_ranks={agreed}: "
+                f"the plan needs the same count on every rank ({plan.description})"
+            )
         side = dict(side_inputs or {})
         unknown = sorted(set(side) - plan.side_inputs - plan.optional_side_inputs)
         missing = sorted(plan.side_inputs - set(side))
@@ -537,6 +548,20 @@ class MoeEngine:
             raise ValueError(
                 f"side_inputs: the plan reads {sorted(plan.side_inputs)}{optional}; "
                 f"missing {missing}, not read {unknown}"
+            )
+        if plan.supports is not None and not plan.supports(agreed):
+            raise ValueError(
+                f"the plan does not serve {agreed} tokens: {plan.description}"
+            )
+        optional = frozenset(side) & plan.optional_side_inputs
+        if (
+            optional
+            and plan.supports_optional is not None
+            and not plan.supports_optional(agreed, optional)
+        ):
+            raise ValueError(
+                f"the plan does not serve {agreed} tokens with side inputs "
+                f"{sorted(optional)}: {plan.description}"
             )
         used = {k: v for k, v in (hints or {}).items() if k in plan.hints}
         self.template.check_weights(weights)
@@ -570,19 +595,36 @@ class MoeEngine:
             segment.reset()
 
     def release(self) -> None:
-        """Free the stateful segments on a healthy group (collective)."""
+        """Free the stateful segments on a healthy group (collective). A segment whose
+        release raises moves the engine to FAILED; `abort()` then frees it and the
+        segments after it."""
         self._require("release", EngineState.CREATED, *_PREPARED_STATES)
-        for segment in self._stateful:
-            segment.release()
+        for i, segment in enumerate(self._stateful):
+            try:
+                segment.release()
+            except Exception as exc:
+                self._stateful = self._stateful[i:]
+                self._failure = (
+                    f"{segment.name}: release raised {type(exc).__name__}: {exc}",
+                )
+                self._state = EngineState.FAILED
+                raise
         self._state = EngineState.RELEASED
 
     def abort(self) -> None:
-        """Free this rank's state without communicating (after a peer failure)."""
+        """Free this rank's state without communicating (after a peer failure). Every
+        segment is aborted; the first error is raised after the last."""
         if self._state == EngineState.RELEASED:
             return
+        errors = []
         for segment in self._stateful:
-            segment.abort()
+            try:
+                segment.abort()
+            except Exception as exc:  # noqa: BLE001  raised after the last segment
+                errors.append(exc)
         self._state = EngineState.RELEASED
+        if errors:
+            raise errors[0]
 
     # Internals.
 

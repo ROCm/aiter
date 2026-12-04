@@ -270,8 +270,10 @@ def _engine_fn(session, comm, tokens, moe_args, run_kw):
         template, max_tokens=max(rows, 64), parallel=parallel, comm=session.tp
     )
     engine.prepare()  # no captured buckets: READY
+    runtime = CommFusedMoeRuntime(runners=session.runners[comm])
+    supports = runtime.supports if sizes is None else runtime.supports_ragged_m
     for count in sorted({tokens, rows}):
-        legacy = CommFusedMoeRuntime(runners=session.runners[comm]).supports(count)
+        legacy = supports(count)
         if engine.supports(count) != legacy:
             raise AssertionError(
                 f"engine.supports({count}) is {not legacy}, legacy says {legacy}"

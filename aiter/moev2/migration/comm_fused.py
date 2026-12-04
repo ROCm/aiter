@@ -164,7 +164,9 @@ class CommFusedTemplate(LocalTemplate):
 
     A bucket's plan names the runner and a8w4 plan of each runner bucket its counts
     pad to; counts no runner takes are not served (`engine.supports`), as
-    `CommFusedMoeRuntime.supports` says. `capture()` warms up nothing: a warm-up would
+    `CommFusedMoeRuntime.supports` says (with `reduce_scatter_sizes`, only that a runner
+    bucket holds the count: the sizes pick the runner, and `run` raises as the runtime
+    does). `capture()` warms up nothing: a warm-up would
     be a collective with a shared partial the caller owns.
     """
 
@@ -242,7 +244,11 @@ class CommFusedTemplate(LocalTemplate):
             identity=identity,
             stateful=(segment,),
             side_inputs=self.side_inputs,
-            supports=functools.partial(stage2_rs.supports, configs),
+            supports=functools.partial(
+                stage2_rs.supports,
+                configs,
+                ragged="reduce_scatter_sizes" in self.side_inputs,
+            ),
         )
 
     def _describe(self, segment, runner_bucket) -> tuple:

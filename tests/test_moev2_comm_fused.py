@@ -497,7 +497,8 @@ def test_segment_lifecycle(monkeypatch):
     monkeypatch.setattr(
         host,
         "create_flydsl_comm_fused_runners",
-        lambda **kw: made.append(kw) or SimpleNamespace(configs=configs),
+        lambda **kw: made.append(kw)
+        or SimpleNamespace(configs=configs, tp_group=kw["tp_group"]),
     )
     created.prepare(ctx)
     assert made == [
@@ -512,6 +513,11 @@ def test_segment_lifecycle(monkeypatch):
         }
     ]
     assert created.workspace_bytes() == MemoryNeed()
+    created.prepare(ctx)  # a second engine on the group shares the set
+    assert len(made) == 1
+    other = engine_mod.EngineContext(SimpleNamespace(cpu_group=2), 0, 2, None, None)
+    with pytest.raises(ValueError, match="another TP group"):
+        created.prepare(other)
     torch_group = engine_mod.EngineContext(object(), 0, 2, None, None)
     with pytest.raises(ValueError, match="GroupCoordinator"):
         stage2_rs.CommFusedStage2(configs, shape=shape).prepare(torch_group)
@@ -604,3 +610,22 @@ def test_engine_supports_reports_unserved_counts(monkeypatch):
     supported = [eng.supports(t) for t in (1, 2, 3, 4, 5, 8, 9)]
     assert supported == [True, True, True, True, False, False, False]
     assert "not served" in eng.explain()
+
+
+def test_ragged_calls_need_only_a_runner_bucket(monkeypatch):
+    # A uniform 3-row call cannot map onto the 4-row runner's 2 output rows; ragged
+    # sizes pick the runner and rows themselves.
+    configs = {4: _Config(4, 2)}
+    assert not stage2_rs.supports(configs, 3)
+    assert stage2_rs.supports(configs, 3, ragged=True)
+    assert not stage2_rs.supports(configs, 5, ragged=True)
+    template, _, _ = _template(
+        monkeypatch, configs, side_inputs=("shared_partial", "reduce_scatter_sizes")
+    )
+    eng = engine_mod.MoeEngine.create(template, max_tokens=4)
+    eng.prepare()
+    assert eng.supports(3, side_inputs=("shared_partial", "reduce_scatter_sizes"))
+    uniform, _, _ = _template(monkeypatch, configs)
+    eng = engine_mod.MoeEngine.create(uniform, max_tokens=4)
+    eng.prepare()
+    assert not eng.supports(3)

@@ -655,6 +655,22 @@ def test_forward_matches_legacy(h, monkeypatch, name):
     assert v2[4] == int(legacy_served == [True])
 
 
+def test_forward_consumes_a_registered_presort_as_legacy(h):
+    """Legacy's nested fused_moe pops a registered presort (unread): v2 does too."""
+    mega, args, _, _ = _case("mori fp8")
+    with simulated_arch("gfx1250"):
+        for mode in ("off", path.NAME):
+            with moev2_mode(mode):
+                fm.register_presorted_moe({"M": args["topk_ids"].shape[0]})
+                try:
+                    outcome = _outcome(h, mega, args)
+                finally:
+                    left = fm.pop_presorted_moe()
+            assert outcome[0][0] == "out", (mode, outcome[0])
+            assert outcome[4] == int(mode == path.NAME)
+            assert left is None, mode
+
+
 def test_off_gfx1250_stays_legacy(h):
     mega, args, _, _ = _case("mori fp8")
     with simulated_arch("gfx950"), moev2_mode(path.NAME):
@@ -924,6 +940,38 @@ def test_prepare_checks_the_group(h, monkeypatch):
     template = dataclasses.replace(_template(), world_size=4)
     with simulated_arch("gfx1250"), pytest.raises(Exception, match="4 ranks"):
         _engine(template, monkeypatch)
+
+
+class _Pipeline:
+    def __init__(self, log):
+        self.log = log
+
+    def close(self):
+        self.log.append(("close", self))
+
+
+def test_dispatch_segment_lifecycle(monkeypatch):
+    log = []
+
+    def from_recipe(recipe, geometry, **kw):
+        log.append(("build", geometry.rank))
+        return _Pipeline(log)
+
+    monkeypatch.setattr(mm.MegaMoEGfx1250, "from_recipe", staticmethod(from_recipe))
+    ctx = eng.EngineContext(_Group(), RANK, WORLD, None, None)
+    segment = CommDispatchGfx1250.for_spec(_template().spec())
+    segment.prepare(ctx)
+    built = segment.mega
+    segment.release()
+    assert log == [("build", RANK), ("close", built)] and segment.mega is None
+    segment.prepare(ctx)  # an engine prepared after a release builds it again
+    segment.abort()  # the close may be collective: dropped, not closed
+    assert segment.mega is None and log[2:] == [("build", RANK)]
+    adopted = _Pipeline(log)
+    segment = CommDispatchGfx1250.adopt(adopted)
+    segment.abort()
+    segment.release()
+    assert segment.mega is adopted and log[-1] == ("close", adopted)
 
 
 def test_path_registration(monkeypatch):
