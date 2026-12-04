@@ -2092,12 +2092,18 @@ def _tune_a4w4_large(
 
 
 def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """A4W4 EP8 Muse Spark: V4-Pro's large-input knobs without the per-token combine wait.
+    """A4W4 EP8 Muse Spark: V4-Pro's large-input knobs without the per-token combine wait, plus the
+    GEMM1 fold_tail V4-Pro's hidden 7168 cannot fit in LDS.
     xcd_n stays off: it needs 8..15 GEMM1 n-tiles and GEMM2 n-blocks, and Muse has 16 of each.
     """
+    # Measured (8 ranks, norm instance): GEMM1 fold_tail gains 4-7% at MTPR 2048 and 2-3% at 16384.
+    # GEMM2 fold_tail does not fit a 4096 inter dim's A-scale LDS rounds; comb_tok_wait (1-4%) would
+    # need the runtime's own payload arena.
     config = _tune_v4_pro_large(config, bucket)
     return replace(
-        config, fused_stage2=replace(config.fused_stage2, comb_tok_wait=False)
+        config,
+        fused_stage1=replace(config.fused_stage1, fold_tail=16, mid_tail_rows=64),
+        fused_stage2=replace(config.fused_stage2, comb_tok_wait=False),
     )
 
 
@@ -2132,7 +2138,7 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
 
 # skip_pad keeps one claim byte a GEMM2 m-block in the A-scale LDS bytes GEMM2 leaves unused (sort_block_m rows of
 # model_dim / 32 bytes without a GEMM1 fold_tail): top-8 layouts give more m-blocks than that above these MTPRs.
-_SKIP_PAD_MAX_MTPR = {K26_EP8_LAYOUT: 16384, MUSE_SPARK_EP8_LAYOUT: 8192}
+_SKIP_PAD_MAX_MTPR = {K26_EP8_LAYOUT: 16384, MUSE_SPARK_EP8_LAYOUT: 16384}
 
 
 def _fit_skip_pad(config: MegaMoEConfig, layout, mtpr: int) -> MegaMoEConfig:

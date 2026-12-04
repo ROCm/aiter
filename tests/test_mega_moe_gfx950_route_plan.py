@@ -167,7 +167,7 @@ def test_muse_spark_large_m_tune(mtpr):
 
 
 def test_muse_spark_large_m_specs():
-    """Muse's buffers stay inside 32-bit offsets at top-8, it keeps g2_skip_pad up to MTPR 8192
+    """Muse's buffers stay inside 32-bit offsets at top-8, it keeps g2_skip_pad up to MTPR 16384
     (test_skip_pad_fits_ascale_lds), and only a post-GEMM2 RMSNorm instance's Combine spec (its
     compile key) carries the norm."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
@@ -198,7 +198,7 @@ def test_muse_spark_large_m_specs():
         s2_spec, c_spec = large_m_kernel_specs(config, **kw)
         s2 = dict(s2_spec)
         assert s2["comb_inp_nbytes"] < 1 << 31, mtpr
-        assert bool(s2.get("g2_skip_pad")) == (mtpr < 16384), mtpr
+        assert bool(s2.get("g2_skip_pad")) == (mtpr < 32768), mtpr
         assert "post_norm" not in dict(c_spec)
         s2_norm, c_norm = large_m_kernel_specs(
             config, **kw, post_norm=True, post_norm_zero_centered=True
@@ -1392,7 +1392,7 @@ def test_a4w4_fused_configs_unchanged(layout):
 # EP8 Muse Spark's large-input A4W4 configs at every capacity and token bucket (it has no
 # small-input ones). On a mismatch the assertion shows the current table.
 _MUSE_SPARK_FUSED_DIGEST = (
-    "89260b1f56f07b9a72e7049e2cef5fed8f4078f87b1ab55888224dd43e921fe3"
+    "274ea562f7e479e9aaadccab632a65f06909d8b9efa3bd93a0c7399fdc9b2221"
 )
 
 
