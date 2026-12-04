@@ -10,6 +10,7 @@ import torch
 
 from ..jit.core import compile_ops
 from ..jit.utils.chip_info import get_gfx, get_gfx_runtime
+from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
@@ -405,6 +406,7 @@ def biased_grouped_topk_hip(
     need_renorm: bool,
     routed_scaling_factor: float = 1.0,
     num_valid_rows: torch.Tensor | None = None,
+    split_input_scale: float | None = None,
 ) -> None: ...
 
 
@@ -594,6 +596,55 @@ def biased_grouped_topk(
         routed_scaling_factor,
         num_valid_rows,
     )
+
+
+def _biased_grouped_topk_split_fake(
+    parts: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    input_scale: float,
+    routed_scaling_factor: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    shape = (parts.shape[0], topk)
+    return (
+        parts.new_empty(shape, dtype=torch.float32),
+        parts.new_empty(shape, dtype=torch.int32),
+    )
+
+
+@torch_compile_guard(
+    mutates_args=[], device="cuda", gen_fake=_biased_grouped_topk_split_fake
+)
+def biased_grouped_topk_split(
+    parts: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    input_scale: float,
+    routed_scaling_factor: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Route 256 experts from packed FP32 ``[tokens, 512]`` logits on wave32.
+
+    Add the two halves and apply ``input_scale`` before sigmoid. Use the FP32
+    bias for selection only and return normalized weights and int32 expert IDs.
+    Logits and bias must be 32-byte aligned, with dense columns and a logit
+    row stride divisible by eight. ``routed_scaling_factor`` scales the
+    normalized weights.
+    """
+    weights, ids = _biased_grouped_topk_split_fake(
+        parts, correction_bias, topk, input_scale, routed_scaling_factor
+    )
+    biased_grouped_topk_hip(
+        parts,
+        correction_bias,
+        weights,
+        ids,
+        1,
+        1,
+        True,
+        routed_scaling_factor,
+        split_input_scale=input_scale,
+    )
+    return weights, ids
 
 
 # this one copied from sglang
