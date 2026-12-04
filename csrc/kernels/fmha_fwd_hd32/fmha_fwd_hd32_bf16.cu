@@ -51,6 +51,14 @@ constexpr int BM       = BM_WAVES * 32; // queries per block
 constexpr int KSTR     = 40; // bf16 elements per K row in LDS (padding against bank conflicts)
 constexpr int VSTR     = 80; // bf16 elements per V^T row in LDS
 
+// Static reference Mb = c * |q| * max_k|k| * kBoundGuard (log2 domain) bounds every logit by
+// Cauchy-Schwarz, so p <= 1; the guard only covers fp32 rounding of the bound.
+constexpr float kBoundGuard = 1.001f;
+
+// Static mode needs the first tile's max logit within kStaticMaxGap (log2) of Mb: fp32 normals end
+// at 2^-126, so 96 leaves 30 binary orders before p underflows (NaN from a gap of 126).
+constexpr float kStaticMaxGap = 96.f;
+
 __device__ __forceinline__ uint32_t pack_bf16(float a, float b)
 {
     return __builtin_amdgcn_perm(
@@ -152,7 +160,7 @@ __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
 #pragma unroll
             for(int off = 32; off > 0; off >>= 1)
                 km = fmaxf(km, __shfl_xor(km, off));
-            Mb = p.c * __builtin_sqrtf(ss) * km * 1.001f + 1e-6f;
+            Mb = p.c * __builtin_sqrtf(ss) * km * kBoundGuard;
         }
         qf[0] = *(short4_t*)&q0.x;
         qf[1] = *(short4_t*)&q0.z;
@@ -257,10 +265,9 @@ __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
         if(t == t0)
         {
             const float mx2 = tile_max2();
-            // static mode needs a K-norm bound and a tight enough first tile: the true max stays
-            // within 2^-96 of the reference
+            // a NaN bound (0 * inf from |q|^2 and |k|) also fails this test: running max
             static_mode =
-                p.kmax != nullptr && __builtin_amdgcn_ballot_w64(Mb - mx2 < 96.f) == ~0ull;
+                p.kmax != nullptr && __builtin_amdgcn_ballot_w64(Mb - mx2 < kStaticMaxGap) == ~0ull;
             m2 = static_mode ? Mb : mx2; // o and lsum are still zero: nothing to rescale
         }
         else if(!static_mode)

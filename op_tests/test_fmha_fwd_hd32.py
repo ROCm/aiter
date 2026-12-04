@@ -159,6 +159,9 @@ def check_correctness():
         ka[:, 17 : 17 + 1].expand(1, 700, 8, D).contiguous() * 3
     )  # every query is aligned with key 17: very peaked
     adversarial("peaked (queries aligned with one key)", q_peak, ka, va)
+    # |q|^2 underflows to 0 (q below 2^-75) while |k|^2 overflows to inf (k above 2^64), so the static bound
+    # is 0 * inf = NaN and the first-tile check must fail and fall back to the online max, not propagate NaN
+    adversarial("tiny q, huge k (NaN bound)", qa * 2.0**-80, ka * 2.0**86, va)
     adversarial(
         "ragged kv, large logits",
         (qa[:, :130] * 5).contiguous(),
