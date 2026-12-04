@@ -315,13 +315,17 @@ def _down_n_split(config: Config, problem: _Problem) -> int:
 def _sum_parts(config: Config, problem: _Problem) -> int:
     """Workgroups that share one token of the routing sum, each on its own
     part of the output columns."""
-    if config.BLOCK_M != 16 or problem.quant_type != "per_1x128":
+    if problem.quant_type != "per_1x128" or problem.model_dim % 512 != 0:
         return 1
     # One wave sums 512 columns per round of loads and waits for each round,
     # so a token's rounds run side by side: one workgroup per round.
-    if problem.model_dim % 512 != 0:
-        return 1
-    return problem.model_dim // 512
+    parts = problem.model_dim // 512
+    if config.BLOCK_M == 16:
+        return parts
+    # The wider tiles serve more tokens. Up to 256 the launch itself is the
+    # sum's time with or without the split, and past 1024 the sum is bound by
+    # the memory it reads, where more workgroups only add dispatch.
+    return parts if 512 <= problem.batch <= 1024 else 1
 
 
 @aot_factory("moe_gfx942_gemm")

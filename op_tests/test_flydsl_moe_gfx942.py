@@ -1157,11 +1157,12 @@ def main():
                 (0, 32, 64, 128),
             )
         ]
-        # A token's columns split over workgroups, as the 16-row rows launch it.
+        # A token's columns split over workgroups, as the block-scale rows
+        # launch it.
         + [
             test_sorted_sum(token, model_dim, topk, 0, parts)
             for token, (model_dim, topk, parts) in itertools.product(
-                (5, 65, 512), ((7168, 8, 14), (7168, 10, 7), (4096, 8, 8))
+                (5, 65, 512, 1024), ((7168, 8, 14), (7168, 10, 7), (4096, 8, 8))
             )
         ],
     )
