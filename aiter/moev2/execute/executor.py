@@ -18,14 +18,14 @@ from dataclasses import dataclass, field, replace
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import kernel_swiglu_limit
 
 from ..dispatch import call_cache
 from ..dispatch.plan import MoePlan
 from ..problem import CallFacts
-from ..segments.flydsl import _can_reroute_mxfp4_to_flydsl
+from ..segments.flydsl import _a16w4_flydsl_route
 from ..segments.mxmoe import _is_mxfp4_inline_sort
 from ..shapes import _is_row_major_2d, get_inter_dim
 from .metadata import MOEMetadata
@@ -273,13 +273,7 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     activations into MXFP4 weights, SiTUv2, Swiglu re-routed to FlyDSL or SiLU on
     gfx950) before the dispatch, or None."""
     w1, w2 = c["w1"], c["w2"]
-    is_situv2 = (
-        c.quant_type == QuantType.per_1x32
-        and w1.dtype == dtypes.fp4x2
-        and q_dtype_a == dtypes.bf16
-        and c.activation == ActivationType.Situv2
-    )
-    can_take_flydsl = q_dtype_a == dtypes.bf16 and _can_reroute_mxfp4_to_flydsl(
+    route = _a16w4_flydsl_route(
         model_dim=c.model_dim,
         inter_dim=c.inter_dim,
         dtype=c.dtype,
@@ -294,17 +288,7 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
         gate_mode=c.gate_mode,
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
     )
-    is_swiglu_rerouted = (
-        can_take_flydsl
-        and c.activation == ActivationType.Swiglu
-        and c.inter_dim % 256 != 0
-    )
-    is_silu = (
-        can_take_flydsl
-        and c.activation == ActivationType.Silu
-        and get_gfx_runtime() == "gfx950"
-    )
-    if not (is_situv2 or is_swiglu_rerouted or is_silu):
+    if route is None:
         return None
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     for bad, why in (
