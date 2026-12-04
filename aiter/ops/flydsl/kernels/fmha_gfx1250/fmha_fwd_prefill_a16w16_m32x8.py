@@ -103,6 +103,7 @@ from .fmha_utils import (
     _epi_state,
     _is_paged_layout_supported,
     _keepalive,
+    _fake_use,
     _keepalive_sgpr,
     _kv_drain_depths,
     _lane_id,
@@ -2112,7 +2113,7 @@ def _attention_core_multi_kv_tiles(
             # last thing before the barrier and do not sit across the v_cvt run.
             if _is_wmma_bound:
                 p_list = _convert_vectors(p_f32, elem_dtype)
-                _keepalive([v for pt in p_list for v in pt])
+                _fake_use([v for pt in p_list for v in pt])
                 pvqk_head = _pvqk_head()
             else:
                 pvqk_head = _pvqk_head()
@@ -2120,7 +2121,7 @@ def _attention_core_multi_kv_tiles(
                 # Anchor the conversion in THIS block. Its only real use is past the
                 # barrier, so MachineSink (which ignores sched_barrier) would otherwise
                 # sink every v_cvt_pk_bf16_f32 into the gemm and interleave it with WMMA.
-                _keepalive([v for pt in p_list for v in pt])
+                _fake_use([v for pt in p_list for v in pt])
             _phase_barrier()
             _bar_tap, _bar_ud = _gemm_tap(
                 prefetch_desc if _tdm_carry else None,
@@ -2165,7 +2166,7 @@ def _attention_core_multi_kv_tiles(
                 # anchors it ahead of the drain -- MachineSink would otherwise push it
                 # into the gemm.
                 carry_prev = _convert_vectors(carry_prev, elem_dtype)
-                _keepalive([v for pt in carry_prev for v in pt])
+                _fake_use([v for pt in carry_prev for v in pt])
             rocdl.sched_barrier(0)
             _copy_fence(*_kv_drain, num_dscnt=_num_head_carry)
             pvqk_head = _pvqk_head()
@@ -2220,7 +2221,7 @@ def _attention_core_multi_kv_tiles(
                 # in THIS block -- its only use is past the edge, so MachineSink would
                 # push it into the next body's gemm.
                 carry_next = _convert_vectors(carry_f32, elem_dtype)
-                _keepalive([v for pt in carry_next for v in pt])
+                _fake_use([v for pt in carry_next for v in pt])
             else:
                 carry_next = carry_f32
             # Next body's ring head, issued here only when it is carried. wmma-bound
