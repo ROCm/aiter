@@ -471,22 +471,22 @@ def _flydsl_moe_sorting_onewg(topk_ids, topk_weights, num_experts, block_size):
 
 
 def moe_sorting(
-    topk_ids,
-    topk_weights,
-    num_experts,
-    model_dim,
-    moebuf_dtype,
-    block_size=BLOCK_SIZE_M,
-    expert_mask=None,
-    num_local_tokens=None,
-    dispatch_policy=0,
-    return_local_topk_ids=False,
-    accumulate=True,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_experts: int,
+    model_dim: int,
+    moebuf_dtype: torch.dtype,
+    block_size: int = BLOCK_SIZE_M,
+    expert_mask: torch.Tensor | None = None,
+    num_local_tokens: torch.Tensor | None = None,
+    dispatch_policy: int = 0,
+    return_local_topk_ids: bool = False,
+    accumulate: bool = True,
     flat: AsmMoeMode | int = AsmMoeMode.SORTED,
-    output_aux=False,
-    output=None,
-    unordered=False,
-):
+    output_aux: bool | str = False,
+    output: torch.Tensor | None = None,
+    unordered: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Sort ``topk_ids`` into the padded per-expert layout the MoE GEMMs consume.
 
     ``unordered=True`` (with ``accumulate=False``, no EP mask, E == 128, M <= 512, gfx950) lets the sort use the
