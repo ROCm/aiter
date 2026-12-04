@@ -12,10 +12,10 @@ from torch import Tensor
 from aiter import logger
 
 from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, compile_ops
-from ..jit.utils.chip_info import get_cu_num
+from ..jit.utils.chip_info import find_tuned_cu_row, get_cu_num
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..utility import dtypes
-from .gemm_op_mixed_mxfp import _get_device_gfx_cu
+from .gemm_op_mixed_mxfp import _get_device_gfx_cu, _tuned_rows_snapshot
 
 # The mxfp6 (E2M3, per-1x32 blockscale) asm gemm shares the a4w4 kernarg ABI.
 # Its packed operand/scale layouts are produced by the helpers below and must
@@ -729,7 +729,7 @@ def _load_gemm_a6w6_configs(
 def clear_gemm_a6w6_config_cache() -> None:
     """Clear cached tuning data after a tuner updates the CSV."""
     _load_gemm_a6w6_configs.cache_clear()
-    get_GEMM_A6W6_config.cache_clear()
+    _get_GEMM_A6W6_config_cached.cache_clear()
     _get_device_gfx_cu.cache_clear()
 
 
@@ -752,21 +752,30 @@ def _default_gemm_a6w6_kernel(M: int, N: int, K: int) -> str:
 
 
 @functools.lru_cache(maxsize=1024)
-def get_GEMM_A6W6_config(
-    M: int, N: int, K: int, tuned_file: str | None = None
+def _get_GEMM_A6W6_config_cached(
+    M: int,
+    N: int,
+    K: int,
+    tuned_file: str,
+    gfx: str,
+    cu_num: int,
+    device_index: int | None = None,
 ) -> dict[str, object] | None:
-    """Return an exact or physical-shape A6W6 tuning record."""
-    tuned_file = tuned_file or AITER_CONFIGS.AITER_CONFIG_GEMM_A6W6_FILE
-    tuned_file = os.path.abspath(tuned_file)
     configs = _load_gemm_a6w6_configs(tuned_file)
-    gfx, cu_num = get_gfx(), get_cu_num()
     candidates = [(M, N, K, "exact")]
     padded = (_ceil(M, _TILE), _ceil(N, _TILE), _ceil(K, _K_TILE))
     if padded != (M, N, K):
         candidates.append((*padded, "padded"))
 
     for candidate_M, candidate_N, candidate_K, match_kind in candidates:
-        config = configs.get((gfx, cu_num, candidate_M, candidate_N, candidate_K))
+        config = find_tuned_cu_row(
+            configs,
+            lambda cu, shape=(candidate_M, candidate_N, candidate_K): (gfx, cu, *shape),
+            gfx,
+            cu_num,
+            tuned_file,
+            device_index,
+        )
         if config is not None:
             if AITER_LOG_TUNED_CONFIG:
                 logger.info(
@@ -798,6 +807,32 @@ def get_GEMM_A6W6_config(
     return None
 
 
+def get_GEMM_A6W6_config(
+    M: int,
+    N: int,
+    K: int,
+    tuned_file: str | None = None,
+    *,
+    device: torch.device | None = None,
+) -> dict[str, object] | None:
+    """Return an exact or physical-shape A6W6 tuning record."""
+    tuned_file = os.path.abspath(
+        tuned_file or AITER_CONFIGS.AITER_CONFIG_GEMM_A6W6_FILE
+    )
+    device_index = None
+    try:
+        if device is None:
+            gfx, cu_num = get_gfx(), get_cu_num()
+        else:
+            device_index = (
+                torch.cuda.current_device() if device.index is None else device.index
+            )
+            gfx, cu_num = _get_device_gfx_cu(device_index)
+    except (AssertionError, IndexError, KeyError, RuntimeError):
+        return None
+    return _get_GEMM_A6W6_config_cached(M, N, K, tuned_file, gfx, cu_num, device_index)
+
+
 @torch.compiler.assume_constant_result
 def _compiled_gemm_a6w6_configs(
     device_index: int,
@@ -809,11 +844,7 @@ def _compiled_gemm_a6w6_configs(
         gfx, cu_num = _get_device_gfx_cu(device_index)
     except (AssertionError, IndexError, KeyError, RuntimeError):
         return ()
-    return tuple(
-        (M, N, K, str(config["kernelName"]))
-        for (config_gfx, config_cu, M, N, K), config in configs.items()
-        if config_gfx == gfx and config_cu == cu_num
-    )
+    return _tuned_rows_snapshot(configs, gfx, cu_num, device_index)
 
 
 def _select_gemm_a6w6_kernel(
@@ -844,7 +875,7 @@ def _select_gemm_a6w6_kernel(
             if padM == tuned_M and padN == tuned_N and padK == tuned_K:
                 return tuned_kernel
         return _default_gemm_a6w6_kernel(M, N, K)
-    config = get_GEMM_A6W6_config(M, N, K)
+    config = get_GEMM_A6W6_config(M, N, K, device=device)
     if config is not None:
         return str(config["kernelName"])
     return _default_gemm_a6w6_kernel(M, N, K)
