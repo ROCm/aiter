@@ -7,7 +7,9 @@ import triton
 from aiter.ops.triton._triton_kernels.rope.q_rope_mxfp4_quant import (
     _q_rope_mxfp4_quant_kernel,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.logger import AiterTritonLogger
+from aiter.ops.triton.utils.rope_config_utils import get_q_rope_mxfp4_config
 
 _LOGGER = AiterTritonLogger()
 
@@ -36,7 +38,7 @@ def q_rope_mxfp4_quant(
     weights_scale: float = 1.0,
     hidden: torch.Tensor | None = None,
     weights_proj: torch.Tensor | None = None,
-    proj_block_k: int = 256,
+    proj_block_k: int | None = None,
     weights_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """GPT-J RoPE on the last rope_dim dims -> MXFP4 query, plus scaled weights.
@@ -59,6 +61,7 @@ def q_rope_mxfp4_quant(
         hidden: optional [T, K] projection input, unit last stride.
         weights_proj: optional [H, K] head-major projection, unit last stride.
         proj_block_k: K tile of the in-kernel projection; must divide K.
+            Defaults to a shape-specific tile on gfx1250 or 256 otherwise.
         weights_dtype: dtype of the returned weights: float32 (default),
             bfloat16 or float16. A projected weight is already rounded through
             bf16 in-kernel, so bfloat16 stores it as is, with no separate cast
@@ -109,6 +112,9 @@ def q_rope_mxfp4_quant(
             f"H={num_heads}] with unit head stride"
         )
     proj_in = 0
+    default_proj_block_k = proj_block_k is None
+    if proj_block_k is None:
+        proj_block_k = 256
     if project:
         proj_in = hidden.shape[-1]
         if hidden.ndim != 2 or hidden.shape[0] != num_tokens or hidden.stride(1) != 1:
@@ -153,6 +159,27 @@ def q_rope_mxfp4_quant(
         return q_fp4, q_scale, weights_out
 
     block_h, num_warps = _launch_config(num_tokens, num_heads, head_size)
+    if (
+        project
+        and default_proj_block_k
+        and num_heads == 32
+        and head_size == 128
+        and rope_dim == 64
+        and proj_in == 4096
+        and block_h == 4
+        and q.dtype == torch.bfloat16
+        and hidden.dtype == torch.bfloat16
+        and weights_proj.dtype == torch.bfloat16
+        and weights_dtype == torch.bfloat16
+        and get_arch() == "gfx1250"
+    ):
+        config = get_q_rope_mxfp4_config(num_tokens)
+    else:
+        config = {}
+    accumulate_lanes = "block_k" in config
+    if accumulate_lanes:
+        proj_block_k = config["block_k"]
+        num_warps = config["num_warps"]
     _q_rope_mxfp4_quant_kernel[(num_tokens, triton.cdiv(num_heads, block_h))](
         q,
         q.stride(0),
@@ -183,6 +210,7 @@ def q_rope_mxfp4_quant(
         PROJECT=project,
         PROJ_IN=proj_in,
         BLOCK_K=proj_block_k,
+        PROJECT_ACCUMULATE_LANES=accumulate_lanes,
         num_warps=num_warps,
     )
     return q_fp4, q_scale, weights_out

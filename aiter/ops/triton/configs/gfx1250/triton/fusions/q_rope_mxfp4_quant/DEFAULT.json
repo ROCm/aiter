@@ -1,0 +1,5 @@
+{
+    "M_LEQ_128": {"block_k": 1024, "num_warps": 4},
+    "M_LEQ_256": {"block_k": 512, "num_warps": 1},
+    "any": {}
+}
