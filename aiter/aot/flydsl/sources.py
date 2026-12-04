@@ -398,10 +398,18 @@ AOT_CACHES = {
     "moe_topids_to_rows": {},
     "moe_topids_to_rows_lds": {},
     "moe_contiguous_psum_remap": {
-        "sources": ("kernels/moe_route_maps.py",),
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
     },
     "moe_route_psum_fused": {
-        "sources": ("kernels/moe_route_maps.py",),
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
     },
     "moe_scatter_copy_preshuffle_scale": {},
     # Attention, GDN, conv3d
