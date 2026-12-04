@@ -4,7 +4,7 @@ from collections import namedtuple
 
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as llvm_dialect
-from flydsl.expr import as_ir_value, gpu, rocdl
+from flydsl.expr import as_ir_value, gpu, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster, tdm_ops
 from flydsl.expr.typing import T
 
@@ -90,6 +90,96 @@ def make_sgpr_opaque(val_i32):
         is_align_stack=False,
     )
     return op.res
+
+
+# A scalar instruction prefetch covers at most 32 lines of 128 B. Leave room
+# in the 64 KiB instruction cache for the launch/prologue code.
+KERNEL_PREFETCH_MAX_BYTES = 56 * 1024
+_PREFETCH_CHUNK_SHIFT = 12
+_HWREG_MODE_SCALAR_PREFETCH_EN = 1 | (24 << 6)
+
+
+def _kernel_code_span(func_index):
+    """Return this call site's address and its span to the function end."""
+
+    def asm(result_type, text):
+        return llvm_dialect.InlineAsmOp(
+            res=result_type,
+            operands_=[],
+            asm_string=text,
+            constraints="=s",
+            has_side_effects=True,
+            is_align_stack=False,
+        ).res
+
+    # FlyDSL has no code-address/size query. LLVM's assembler provides the
+    # function-end label, numbered by definition order within the GPU module.
+    label = f".Lkprefetch{func_index}"
+    pc = asm(T.i64, f"{label}:\ns_getpc_b64 $0")
+    size = asm(T.i32, f"s_mov_b32 $0, .Lfunc_end{func_index}-{label}")
+    return fx.Int64(pc) - 4, fx.Int32(size)
+
+
+def prefetch_kernel_code(num_waves, func_index=0, prefetch_prologue=False):
+    """Prefetch up to 56 KiB of code, distributing 4 KiB chunks over waves.
+
+    Call once at a kernel entry, never inside a persistent task loop.
+    ``func_index`` is the function's definition-order index in its GPU module.
+    """
+    assert num_waves > 0
+    # FlyDSL has no s_setreg or instruction-prefetch wrapper. The intrinsics
+    # implement PR #7827's explicit MODE.SCALAR_PREFETCH_EN and SQC-I$ prefetch.
+    llvm_dialect.call_intrinsic(
+        None,
+        "llvm.amdgcn.s.setreg",
+        [fx.Int32(_HWREG_MODE_SCALAR_PREFETCH_EN).ir_value(), fx.Int32(1).ir_value()],
+        [],
+        [],
+    )
+    if prefetch_prologue:
+        # FlyDSL has no PC-relative instruction-prefetch wrapper. The caller
+        # enables this only for large clustered GEMMs with more than 4 KiB
+        # of code. Fetch their cold prologue before computing the full span.
+        llvm_dialect.InlineAsmOp(
+            res=None,
+            operands_=[],
+            asm_string="s_wait_xcnt 0\ns_prefetch_inst_pc_rel 0x0, null, 31",
+            constraints="~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+        )
+    start, size = _kernel_code_span(func_index)
+    # S_PREFETCH_INST rounds its address down to 128 B. Include that prefix
+    # in the span so an unaligned call site does not omit the final code line.
+    size = size + fx.Int32(start & 127)
+    start = start & -128
+    cap = fx.Int32(KERNEL_PREFETCH_MAX_BYTES)
+    span = (size < cap).select(size, cap)
+    last_line = ((span - 1) >> 7) << 7
+    wave = fx.Int32(rocdl.wave_id())
+    chunks = KERNEL_PREFETCH_MAX_BYTES >> _PREFETCH_CHUNK_SHIFT
+    for i in range_constexpr(-(-chunks // num_waves)):
+        off = (fx.Int32(i * num_waves) + wave) << _PREFETCH_CHUNK_SHIFT
+        off = (off < last_line).select(off, last_line)
+        lines = (span - off + 127) >> 7
+        lines = (lines < 32).select(lines, fx.Int32(32)) - 1
+        ptr = llvm_dialect.IntToPtrOp(
+            llvm_dialect.PointerType.get(address_space=1),
+            (start + fx.Int64(off)).ir_value(),
+        ).result
+        # ISA 8.5 requires translated memory addresses before scalar prefetch.
+        # FlyDSL has no s_wait_xcnt wrapper in the supported release.
+        llvm_dialect.InlineAsmOp(
+            res=None,
+            operands_=[],
+            asm_string="s_wait_xcnt 0",
+            constraints="~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+        )
+        llvm_dialect.call_intrinsic(
+            None, "llvm.amdgcn.s.prefetch.inst.p1", [ptr, lines.ir_value()], [], []
+        )
 
 
 def _lds_ptr(lds_base_idx, byte_offset, element_type, alignment):

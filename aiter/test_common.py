@@ -122,6 +122,8 @@ def perftest(
                     with_modules=True,
                 ) as prof:
                     run_iters(1, graph.replay)
+                    # Keep all replayed kernels inside the profiler window.
+                    torch.cuda.synchronize()
                 avg = get_trace_perf(prof, num_iters, warm_iter=profile_warm_iters)
                 logger.info(f"avg: {avg} us/iter with hipgraph")
 

@@ -24,6 +24,7 @@ from .gemm_common_gfx1250 import (
     fused_silu_swiglu_elem,
     fused_situv2_elem,
     make_lds_copy_ops,
+    prefetch_kernel_code,
     situv2_consts,
 )
 from .gemm_common_gfx1250 import workgroup_barrier as _workgroup_barrier
@@ -3989,6 +3990,12 @@ def launch_gemm_a8w4_tdm(
         f32_situ_beta: fx.Float32,
         f32_situ_linear_beta: fx.Float32,
     ):
+        # Large clustered FP4 kernels suffer code-cache eviction when G1/G2
+        # alternate. This module launches one kernel; prefetch once per entry,
+        # not on every iteration of the inlined persistent task.
+        if const_expr(clustered):
+            prefetch_kernel_code(block // 32, prefetch_prologue=True)
+
         def run_task(task_id, rows, *owner_state):
             # i32_m remains the allocation capacity: the scale buffer's
             # descriptor must include the padding in its shuffled layout.
