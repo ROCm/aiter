@@ -452,19 +452,20 @@ def _replay_batch(
     }
 
 
-def _batches(jobs: list[dict], run_size: int = _JOBS_PER_WORKER) -> list[list[dict]]:
-    """Jobs in runs of at most ``run_size``, neighbours (which share
+def _batches(jobs: list[dict], rows_only: bool = False) -> list[list[dict]]:
+    """Jobs in runs of at most ``_JOBS_PER_WORKER``, neighbours (which share
     kernels and tuned-table lookups) together, runs in a stable shuffle so
     that no two workers start on the same kernels. A run holds one CU count:
     host code may cache what it reads of the device for the life of the
-    process, which a worker replaying another CU count would then read. Fewer
-    jobs than fill the workers' runs are spread over the workers instead: a
-    run is replayed in turn, so the replay of one shape would otherwise take
-    one worker."""
+    process, which a worker replaying another CU count would then read. A
+    replay of the rows alone makes runs of ``_ROWS_ONLY_JOBS_PER_WORKER``,
+    and of one job where that leaves workers idle."""
     cu_num = lambda job: int(job.get("cu_num") or 0)
     ordered = sorted(jobs, key=lambda job: (cu_num(job), repr(sorted(job.items()))))
-    workers = get_max_workers(len(jobs))
-    size = max(1, min(run_size, -(-len(jobs) // workers)))
+    size = _JOBS_PER_WORKER
+    if rows_only:
+        workers = get_max_workers(len(jobs))
+        size = max(1, min(_ROWS_ONLY_JOBS_PER_WORKER, -(-len(jobs) // workers)))
     batches = [
         run[start : start + size]
         for run in (list(g) for _, g in itertools.groupby(ordered, key=cu_num))
@@ -488,9 +489,14 @@ def replay_arch(
     prepare = getattr(module, "prepare", None)
     if prepare is not None:
         prepare(jobs)
-    batches = _batches(
-        jobs, _ROWS_ONLY_JOBS_PER_WORKER if rows_only else _JOBS_PER_WORKER
-    )
+    if rows_only:
+        # The workers fork from here. Such a replay is not asked which
+        # kernels a row requests, so a row whose entry another row built
+        # need not trace it again.
+        from aiter.ops.flydsl.aot_cache import ENTRIES_ONLY_ENV
+
+        os.environ[ENTRIES_ONLY_ENV] = "1"
+    batches = _batches(jobs, rows_only)
     outcomes = run_jobs_parallel(
         lambda **kwargs: _replay_batch(module_name, rows_only=rows_only, **kwargs),
         [{"jobs": batch, "kernel_name": batch[0]["kernel_name"]} for batch in batches],
@@ -505,8 +511,11 @@ def replay_arch(
     refused = Counter(
         re.sub(r"\d+", "N", r["unsupported"]) for r in results if r.get("unsupported")
     )
+    # A row whose entry was on disk launched nothing in a rows-only replay.
     unreached = [
-        r for r in results if r.get("kernels") == 0 and not r.get("unsupported")
+        r
+        for r in results
+        if r.get("kernels") == 0 and not r.get("unsupported") and not rows_only
     ]
     print(
         f"[aiter] FlyDSL {label} replay {arch}: "

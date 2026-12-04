@@ -544,6 +544,34 @@ def test_launch_without_an_entry_builds_it_unless_a_source_changed(
     assert len(list(tmp_path.glob("*.o"))) == 1
 
 
+def test_an_entries_only_prebuild_leaves_an_entry_on_disk_alone(monkeypatch, tmp_path):
+    """A replay that only fills the cache (a table's warm-up) does not trace
+    a kernel again for every row that requests it."""
+    from aiter.ops.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_entries_only")
+    cache._resolve(("k",), _make_exe, ())  # a launch built it
+    launched = []
+
+    class Jit:
+        def __init__(self, exe, key):
+            pass
+
+        def __call__(self, *args):
+            launched.append(args)
+
+    monkeypatch.setattr(aot_cache, "_JitKernel", Jit)
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    cache._prebuild(("k",), _make_exe, ())
+    assert len(launched) == 1  # FlyDSL's compile-only launch, for a replay
+    monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    cache._prebuild(("k",), _make_exe, ())
+    assert len(launched) == 1
+    # An entry that is not there is still built.
+    cache._prebuild(("k2",), _make_exe, ())
+    assert len(list(tmp_path.glob("*.o"))) == 2 and len(launched) == 1
+
+
 def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
     import importlib
     import importlib.machinery

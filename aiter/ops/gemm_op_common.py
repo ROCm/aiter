@@ -7,7 +7,7 @@ from aiter import logger
 
 from ..jit.core import compile_ops
 
-# (tuned_file, gfx, cu_num) this process handed to the warm-up, or found to have none.
+# (tuned_file, gfx, cu_num) whose warm-up is settled for this process.
 _WARMED_TABLES: set = set()
 
 
@@ -18,27 +18,35 @@ def warm_up_tuned_table(tuned_file: str, gfx=None, cu_num=None) -> None:
     and CU count the lookup reads (``gfx``, ``cu_num``; the current GPU's by
     default). A table with no FlyDSL replay
     (``aiter.aot.flydsl.gemm.TABLES``) has none. The lookups call this at
-    every shape and M, so a table seen before returns at once; nothing here
-    raises into a lookup."""
+    every shape and M, so a settled table returns at once, and a thread that
+    meets a table being warmed up waits for it; nothing here raises into a
+    lookup."""
     if os.environ.get("AITER_FLYDSL_AOT_WARM_UP") != "1":
         return
     table = (tuned_file, gfx, cu_num)
     if table in _WARMED_TABLES:
         return
-    _WARMED_TABLES.add(table)
     try:
         from aiter.aot.flydsl import gemm
 
-        if gemm.table_of(tuned_file) is None:
-            return
-        from .flydsl.aot_warm_up import warm_up
+        # By name first: table_of() names every table's runtime file, which
+        # merges the per-model files of tables this process may never read.
+        base = os.path.basename(tuned_file)
+        known = any(t.name in base for t in gemm.TABLES)
+        if not known and gemm.table_of(tuned_file) is None:
+            settled = True
+        else:
+            from .flydsl.aot_warm_up import warm_up
 
-        warm_up(gemm.__name__, tuned_file, gfx=gfx, cu_num=cu_num)
+            settled = warm_up(gemm.__name__, tuned_file, gfx=gfx, cu_num=cu_num)
     except Exception as error:  # noqa: BLE001  e.g. FlyDSL is not installed
         logger.warning(
             f"FlyDSL AOT warm-up of {tuned_file} skipped: "
             f"{type(error).__name__}: {error}"
         )
+        settled = True
+    if settled:
+        _WARMED_TABLES.add(table)
 
 
 @compile_ops("module_gemm_common", fc_name="getPaddedM", ffi_type="ctypes")

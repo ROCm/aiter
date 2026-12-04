@@ -381,7 +381,13 @@ def _runtime_file(table: Table) -> str:
     return getattr(AITER_CONFIGS, f"{table.env}_FILE")
 
 
-DEFAULT_CSVS = [_runtime_file(table) for table in TABLES]
+def __getattr__(name: str):
+    # Naming a table's runtime file merges its per-model files, so the
+    # defaults are named when a replay asks for them, not at import: the
+    # runtime imports this module to warm one table up.
+    if name == "DEFAULT_CSVS":
+        return [_runtime_file(table) for table in TABLES]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def table_of(csv_path: str) -> Table | None:

@@ -171,6 +171,11 @@ _ENV_IGNORED = frozenset(
 )
 
 
+# Set by a replay that only fills this cache (``replay.py --rows-only``): a
+# prebuild then leaves an entry it finds on disk as it is (``_prebuild``).
+ENTRIES_ONLY_ENV = "AITER_FLYDSL_AOT_ENTRIES_ONLY"
+
+
 def aot_cache_mode() -> str:
     return _MODE
 
@@ -1145,13 +1150,22 @@ class FlyDSLAotCache:
         kernel the call requests, which an entry already on disk would
         otherwise hide, and it fills FlyDSL's cache for mode ``0`` and the
         fallback. The export's compile does both for a new entry.
+
+        A replay that only fills this cache (``ENTRIES_ONLY_ENV``, the
+        runtime's warm-up of a table) skips that launch for an entry already
+        on disk: most rows of a tuned table request a kernel another row
+        built, and the launch would trace it again.
         """
         with self._lock:
             # The export first: its compile is also the compile-only launch.
             if _MODE != "0" and _load_module is not None and not self._jit_only:
                 builds = self._builds
-                self._kernel(key, make_exe, args)
+                kernel = self._kernel(key, make_exe, args)
                 if self._builds != builds:
+                    return
+                if os.environ.get(ENTRIES_ONLY_ENV) == "1" and not isinstance(
+                    kernel, _JitKernel
+                ):
                     return
             jit = self._jit.get(key)
             if jit is None:

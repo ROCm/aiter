@@ -28,13 +28,18 @@ switches to at an M between two rows, or below the smallest one, is not
 built here: the launch that misses it builds it, as before.
 
 A stamp in the cache directory records a table that was warmed up, under the
-toolchain fingerprint and a hash of the table and of aiter's FlyDSL sources:
-another process, or a later run, skips it until one of them changes. Ranks
-that start together take a file lock, so one builds and the others wait.
+toolchain fingerprint and a hash of the table, of the aiter sources a replay
+runs and of the variables the AOT caches declare: another process, or a later
+run, skips it until one of them changes. Processes take one file lock per
+cache directory, so ranks that start together run one replay at a time, each
+with the worker budget of a build (``AITER_MAX_JOBS`` bounds it), and a rank
+that waited finds the stamp.
 
 Nothing here raises: a replay that fails or times out
 (``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`` seconds, default 1800) logs a warning
-naming its log file, and launches build what they miss. A prebuild, a replay
+naming its log file and leaves a ``.failed`` file beside the stamp, so that
+no rank or later run repeats it until the file is removed or the stamp's
+inputs change; launches build what they miss. A prebuild, a replay
 process and a process that may not build at run time
 (``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``, the tuners) do not warm up.
 """
@@ -64,103 +69,152 @@ def enabled() -> bool:
     return (
         os.environ.get(ENV) == "1"
         and os.environ.get("AITER_FLYDSL_AOT_RUNTIME_BUILD") != "0"
+        and os.environ.get("AITER_FLYDSL_AOT_CACHE", "1").strip() != "0"
         and os.environ.get("AITER_AOT_REPLAY") != "1"
     )
 
 
 @functools.cache
 def _sources_digest() -> str:
-    """Hash of every FlyDSL source of aiter: the ops and their replays."""
+    """Hash of the aiter sources a replay runs: the ops and their host code
+    (which picks the kernels), the replays, and the arch and tuned-table
+    helpers."""
     from .aot_cache import _hash_tree
 
     h = hashlib.sha256()
     root = Path(__file__).resolve().parents[2]
-    for part in ("ops/flydsl", "aot/flydsl"):
+    for part in ("ops", "aot/flydsl", "jit/utils"):
         _hash_tree(h, root / part, ("*.py",), contents=True)
+    h.update((root / "tuned_gemm.py").read_bytes())
     return h.hexdigest()
 
 
-def _stamp(module_name: str, csv_path: str, only: list[str]) -> Path:
+def _declared_env() -> list:
+    """The variables the AOT caches declare with their values: an entry is
+    filed under them, so another value of one leaves a warmed table cold."""
+    from aiter.aot.flydsl.sources import AOT_CACHES, COMMON_ENV
+
+    names = set(COMMON_ENV)
+    for cache in AOT_CACHES.values():
+        names.update(cache.get("env", ()))
+    return [(n, os.environ.get(n)) for n in sorted(names) if "(" not in n]
+
+
+def _stamp(module_name: str, csv_path: str, target: list[str]) -> Path:
     from .aot_cache import cache_root, fingerprint
 
-    h = hashlib.sha256(repr((module_name, only, _sources_digest())).encode())
+    ident = (module_name, target, _sources_digest(), _declared_env())
+    h = hashlib.sha256(repr(ident).encode())
     with open(csv_path, "rb") as f:
         h.update(f.read())
     return cache_root() / fingerprint() / "warm_up" / f"{h.hexdigest()[:24]}.done"
 
 
-def warm_up(module_name: str, csv_path: str, gfx=None, cu_num=None) -> None:
+def warm_up(module_name: str, csv_path: str, gfx=None, cu_num=None) -> bool:
     """Build the AOT entries of the rows of ``csv_path`` for the arch ``gfx``
     and CU count ``cu_num`` (the current GPU's by default; module doc), once
-    per process. ``module_name`` is the replay module of the table."""
+    per process. ``module_name`` is the replay module of the table. Returns
+    whether the table is settled for this process: warmed up, found warmed up
+    or failed, or the warm-up is off. False under ``COMPILE_ONLY``, where a
+    later call may still warm it up."""
     if not enabled():
-        return
+        return True
     key = (module_name, csv_path, gfx, cu_num)
     if key in _done:
-        return
-    with _lock:
+        return True
+    with _lock:  # a thread that meets a table being warmed up waits for it
         if key in _done:
-            return
+            return True
         try:
-            _warm_up(module_name, csv_path, gfx, cu_num)
+            settled = _warm_up(module_name, csv_path, gfx, cu_num)
         except Exception as error:  # noqa: BLE001  launches build what they miss
             logger.warning(
                 f"FlyDSL AOT warm-up of {csv_path} failed: "
                 f"{type(error).__name__}: {error}"
             )
-        _done.add(key)
+            settled = True
+        if settled:
+            _done.add(key)
+        return settled
 
 
-def _warm_up(module_name: str, csv_path: str, gfx, cu_num) -> None:
+def _warm_up(module_name: str, csv_path: str, gfx, cu_num) -> bool:
     from flydsl.utils import env as fly_env
 
-    from .aot_cache import _cu_num, _file_lock, _target_arch, cache_root
+    from .aot_cache import _cu_num, _file_lock, _target_arch
 
-    if fly_env.compile.compile_only or not os.path.isfile(csv_path):
-        return
+    if fly_env.compile.compile_only:
+        return False
+    if not os.path.isfile(csv_path):
+        return True
     arch = gfx or _target_arch()
-    only = [f"cu_num={_cu_num() if cu_num is None else int(cu_num)}"]
-    stamp = _stamp(module_name, csv_path, [arch, *only])
+    only = f"cu_num={_cu_num() if cu_num is None else int(cu_num)}"
+    stamp = _stamp(module_name, csv_path, [arch, only])
+    if _stamped(stamp):
+        return True
+    # One lock for every table of this cache directory: the replay takes the
+    # worker budget of a build (``AITER_MAX_JOBS`` bounds it), so ranks that
+    # meet different tables first run their replays in turn, not side by side.
+    with _file_lock(stamp.parent / "warm_up.lock"):
+        if not _stamped(stamp):  # else another process ran it meanwhile
+            _replay(module_name, csv_path, arch, only, stamp)
+    return True
+
+
+def _stamped(stamp: Path) -> bool:
+    """Whether a replay of this table ran: one that failed is not run again
+    (by this process, a rank waiting for the lock or a later run) until its
+    ``.failed`` file is removed, or the table, the sources or the toolchain
+    change."""
     if stamp.exists():
+        return True
+    failed = stamp.with_suffix(".failed")
+    if not failed.exists():
+        return False
+    logger.warning(
+        f"FlyDSL AOT warm-up skipped, an earlier one failed: "
+        f"{failed.read_text().strip()}. Remove {failed} to run it again."
+    )
+    return True
+
+
+def _replay(module_name: str, csv_path: str, arch: str, only: str, stamp: Path) -> None:
+    from .aot_cache import cache_root
+
+    command = [sys.executable, "-m", module_name, "--csv", csv_path]
+    command += ["--rows-only", "--only", only]
+    env = dict(os.environ)
+    env.update(
+        {
+            "GPU_ARCHS": arch,
+            "AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()),
+            ENV: "0",
+        }
+    )
+    log = stamp.with_suffix(".log")
+    started = time.time()
+    timeout = float(os.environ.get(_TIMEOUT_ENV, "1800"))
+    logger.info(f"FlyDSL AOT warm-up: {' '.join(command)}")
+    with open(log, "w") as out:
+        try:
+            code = subprocess.run(
+                command,
+                env=env,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            code = f"timed out after {timeout:.0f} s"
+    took = time.time() - started
+    what = f"{csv_path} for {arch} {only}"
+    if code != 0:
+        # The rows that replayed have their entries; launches build the rest.
+        reason = f"{what}: exit {code} after {took:.1f} s, see {log}"
+        stamp.with_suffix(".failed").write_text(reason + "\n")
+        logger.warning(f"FlyDSL AOT warm-up failed: {reason}")
         return
-    with _file_lock(stamp.with_suffix(".lock")):
-        if stamp.exists():  # another process built it while this one waited
-            return
-        command = [sys.executable, "-m", module_name, "--csv", csv_path]
-        command += ["--rows-only", "--only", *only]
-        env = dict(os.environ)
-        env.update(
-            {
-                "GPU_ARCHS": arch,
-                "AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()),
-                ENV: "0",
-            }
-        )
-        log = stamp.with_suffix(".log")
-        started = time.time()
-        timeout = float(os.environ.get(_TIMEOUT_ENV, "1800"))
-        logger.info(f"FlyDSL AOT warm-up: {' '.join(command)}")
-        with open(log, "w") as out:
-            try:
-                code = subprocess.run(
-                    command,
-                    env=env,
-                    stdout=out,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    timeout=timeout,
-                    check=False,
-                ).returncode
-            except subprocess.TimeoutExpired:
-                code = f"timed out after {timeout:.0f} s"
-        took = time.time() - started
-        if code != 0:
-            logger.warning(
-                f"FlyDSL AOT warm-up of {csv_path} for {arch} {only[0]} failed "
-                f"({code}) after {took:.1f} s, see {log}"
-            )
-            return
-        stamp.write_text(" ".join(command) + "\n")
-        logger.info(
-            f"FlyDSL AOT warm-up of {csv_path} for {arch} {only[0]}: {took:.1f} s"
-        )
+    stamp.write_text(" ".join(command) + "\n")
+    logger.info(f"FlyDSL AOT warm-up of {what}: {took:.1f} s")

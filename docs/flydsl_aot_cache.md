@@ -203,10 +203,15 @@ table is the one the runtime reads: the merged table of every model by
 default, or a model's own when `AITER_CONFIG_*` names it. `--rows-only`
 replays each row at its tuned M only: a kernel the runtime switches to between
 two tuned M, or below the smallest, is left to the launch that misses it. A
-stamp under `<fingerprint>/warm_up/` (keyed by the table's contents and
-aiter's FlyDSL sources) lets later processes skip a table, and a file lock
-lets ranks that start together build it once. A replay that fails or times out
-(`AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`, 1800 s) only logs a warning. The batched
+stamp under `<fingerprint>/warm_up/` (keyed by the table's contents, the
+aiter sources a replay runs and the variables the AOT caches declare) lets
+later processes skip a table. Processes take one file lock per cache
+directory, so ranks that start together run one replay at a time, each with
+the worker budget of a build (`AITER_MAX_JOBS` bounds it), and a rank that
+waited finds the stamp. A replay that fails or times out
+(`AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`, 1800 s) logs a warning and leaves a
+`.failed` file beside the stamp, so that no rank or later run repeats it
+until that file is removed or the stamp's inputs change. The batched
 GEMM table and the MoE tables have no such hook yet.
 
 ### 4.1 Keys

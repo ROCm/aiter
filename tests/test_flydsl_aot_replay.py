@@ -1149,26 +1149,29 @@ def test_run_aot_reports_a_module_whose_jobs_could_not_be_collected(
     assert isinstance(error.__cause__, ValueError)
 
 
-def test_only_keeps_the_jobs_of_a_shape():
+def test_only_keeps_the_jobs_with_the_cells():
     jobs = [
         {"n": 64, "k": 128, "cu_num": 256, "m": 1},
         {"n": 64, "k": 256, "cu_num": 256, "m": 1},
         {"n": 64, "k": 128, "cu_num": 80, "m": 2},
     ]
     assert replay._only(jobs, []) == jobs
+    assert replay._only(jobs, ["cu_num=256"]) == jobs[:2]  # what a warm-up asks
     assert replay._only(jobs, ["n=64", "k=128", "cu_num=256"]) == jobs[:1]
 
 
-def test_few_jobs_are_spread_over_the_workers(monkeypatch):
+def test_only_a_rows_only_replay_makes_short_runs(monkeypatch):
     jobs = [{"kernel_name": "launch", "m": m} for m in range(40)]
+    # A build's runs do not follow the worker count.
+    for workers in (2, 64):
+        monkeypatch.setattr(replay, "get_max_workers", lambda count: workers)
+        assert sorted(len(batch) for batch in replay._batches(jobs)) == [8, 16, 16]
+    # A replay of the rows alone, which a process waits for: runs of 2, and
+    # of 1 where that would leave workers idle.
+    monkeypatch.setattr(replay, "get_max_workers", lambda count: 8)
+    assert {len(batch) for batch in replay._batches(jobs, True)} == {2}
     monkeypatch.setattr(replay, "get_max_workers", lambda count: 64)
-    assert [len(batch) for batch in replay._batches(jobs)] == [1] * 40
-    # More jobs than fill the workers' runs keep the runs.
-    monkeypatch.setattr(replay, "get_max_workers", lambda count: 2)
-    assert sorted(len(batch) for batch in replay._batches(jobs)) == [8, 16, 16]
-    # A replay of the rows alone, which a process waits for, makes short runs.
-    sizes = {len(batch) for batch in replay._batches(jobs, 2)}
-    assert sizes == {2}
+    assert {len(batch) for batch in replay._batches(jobs, True)} == {1}
 
 
 def test_rows_only_replays_no_smaller_size(monkeypatch):
@@ -1187,50 +1190,161 @@ def test_rows_only_replays_no_smaller_size(monkeypatch):
     assert sizes[1:3] == [64, 1]
 
 
-def test_warm_up_replays_a_table_once_and_stamps_it(tmp_path, monkeypatch):
+def test_only_and_rows_only_reach_the_per_arch_replay(monkeypatch):
+    seen = {}
+
+    def replay_arch(module_name, jobs, arch, label, rows_only=False):
+        seen.update(jobs=jobs, arch=arch, rows_only=rows_only)
+        return 0
+
+    jobs = [
+        {"kernel_name": "a", "gfx": "gfx950", "cu_num": 256, "m": 1},
+        {"kernel_name": "b", "gfx": "gfx950", "cu_num": 80, "m": 1},
+    ]
+    module = SimpleNamespace(
+        DEFAULT_CSVS=[], LABEL="t", collect_jobs=lambda paths, args: list(jobs)
+    )
+    argv = ["--rows-only", "--only", "cu_num=80", "--arch", "gfx950"]
+    monkeypatch.setattr(sys, "argv", ["replay", *argv])
+    monkeypatch.setattr(replay.importlib, "import_module", lambda name: module)
+    monkeypatch.setattr(replay, "replay_arch", replay_arch)
+    with pytest.raises(SystemExit) as exited:
+        replay.main("a_module", "a replay")
+    assert exited.value.code == 0
+    assert seen == {"jobs": jobs[1:], "arch": "gfx950", "rows_only": True}
+
+
+@pytest.fixture
+def warm_up_env(tmp_path, monkeypatch):
+    """A warm-up whose replay process is recorded instead of started, for
+    gfx950 with 256 CUs and an empty cache directory."""
     from aiter.ops.flydsl import aot_cache, aot_warm_up
 
     table = tmp_path / "a8w8_bpreshuffle_tuned_gemm.csv"
     table.write_text("gfx,cu_num,M,N,K\n")
-    commands = []
+    state = SimpleNamespace(table=str(table), commands=[], returncode=0, path=table)
 
     def run(command, env, **kwargs):
-        commands.append((command, env))
-        return SimpleNamespace(returncode=0)
+        state.commands.append((command, env))
+        return SimpleNamespace(returncode=state.returncode)
 
     monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "aot"))
-    monkeypatch.delenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", raising=False)
-    monkeypatch.delenv("COMPILE_ONLY", raising=False)
+    for name in ("AITER_FLYDSL_AOT_RUNTIME_BUILD", "COMPILE_ONLY", "AITER_AOT_REPLAY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("AITER_FLYDSL_AOT_CACHE", raising=False)
+    monkeypatch.setenv(aot_warm_up.ENV, "1")
     monkeypatch.setattr(aot_cache, "_target_arch", lambda: "gfx950")
     monkeypatch.setattr(aot_cache, "_cu_num", lambda: 256)
     monkeypatch.setattr(aot_warm_up.subprocess, "run", run)
-    module = "aiter.aot.flydsl.gemm"
-
-    monkeypatch.delenv(aot_warm_up.ENV, raising=False)
-    aot_warm_up.warm_up(module, str(table))
-    assert not commands  # off by default
-
-    monkeypatch.setenv(aot_warm_up.ENV, "1")
     monkeypatch.setattr(aot_warm_up, "_done", set())
-    aot_warm_up.warm_up(module, str(table))
-    aot_warm_up.warm_up(module, str(table))
-    [(command, env)] = commands
-    assert command[1:] == ["-m", module, "--csv", str(table), "--rows-only"] + [
+    state.new_process = lambda: monkeypatch.setattr(aot_warm_up, "_done", set())
+    return state
+
+
+_GEMM = "aiter.aot.flydsl.gemm"
+
+
+def test_warm_up_replays_a_table_once_and_stamps_it(warm_up_env, tmp_path):
+    from aiter.ops.flydsl import aot_warm_up
+
+    table = warm_up_env.table
+    assert aot_warm_up.warm_up(_GEMM, table)
+    assert aot_warm_up.warm_up(_GEMM, table)
+    [(command, env)] = warm_up_env.commands
+    assert command[1:] == ["-m", _GEMM, "--csv", table, "--rows-only"] + [
         "--only",
         "cu_num=256",
     ]
     assert env["GPU_ARCHS"] == "gfx950" and env[aot_warm_up.ENV] == "0"
+    assert env["AITER_FLYDSL_AOT_CACHE_DIR"] == str(tmp_path / "aot")
 
     # Another process finds the stamp, and so does a lookup that names the
     # same target; another target, or an edited table, does not.
-    monkeypatch.setattr(aot_warm_up, "_done", set())
-    aot_warm_up.warm_up(module, str(table))
-    aot_warm_up.warm_up(module, str(table), gfx="gfx950", cu_num=256)
-    assert len(commands) == 1
-    aot_warm_up.warm_up(module, str(table), gfx="gfx942", cu_num=80)
-    assert commands[-1][0][-1] == "cu_num=80"
-    assert commands[-1][1]["GPU_ARCHS"] == "gfx942"
-    table.write_text("gfx,cu_num,M,N,K\ngfx950,256,1,64,128\n")
-    monkeypatch.setattr(aot_warm_up, "_done", set())
-    aot_warm_up.warm_up(module, str(table))
-    assert len(commands) == 3
+    warm_up_env.new_process()
+    aot_warm_up.warm_up(_GEMM, table)
+    aot_warm_up.warm_up(_GEMM, table, gfx="gfx950", cu_num=256)
+    assert len(warm_up_env.commands) == 1
+    aot_warm_up.warm_up(_GEMM, table, gfx="gfx942", cu_num=80)
+    assert warm_up_env.commands[-1][0][-1] == "cu_num=80"
+    assert warm_up_env.commands[-1][1]["GPU_ARCHS"] == "gfx942"
+    warm_up_env.path.write_text("gfx,cu_num,M,N,K\ngfx950,256,1,64,128\n")
+    warm_up_env.new_process()
+    aot_warm_up.warm_up(_GEMM, table)
+    assert len(warm_up_env.commands) == 3
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("AITER_FLYDSL_AOT_WARM_UP", "0"),
+        ("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0"),  # the tuners
+        ("AITER_FLYDSL_AOT_CACHE", "0"),  # nothing would be exported
+        ("AITER_AOT_REPLAY", "1"),  # a replay process itself
+    ],
+)
+def test_warm_up_is_off(warm_up_env, monkeypatch, name, value):
+    from aiter.ops.flydsl import aot_warm_up
+
+    monkeypatch.setenv(name, value)
+    assert aot_warm_up.warm_up(_GEMM, warm_up_env.table)
+    assert not warm_up_env.commands
+
+
+def test_a_failed_warm_up_is_not_repeated(warm_up_env):
+    """Else every rank waiting for the lock, and every later run, would
+    replay a table one of whose rows cannot be replayed."""
+    from aiter.ops.flydsl import aot_warm_up
+
+    warm_up_env.returncode = 1
+    assert aot_warm_up.warm_up(_GEMM, warm_up_env.table)
+    assert len(warm_up_env.commands) == 1
+    warm_up_env.new_process()
+    warm_up_env.returncode = 0
+    assert aot_warm_up.warm_up(_GEMM, warm_up_env.table)
+    assert len(warm_up_env.commands) == 1
+    # Removing the .failed file, which names the log, runs it again.
+    [failed] = (warm_up_env.path.parent / "aot").rglob("*.failed")
+    assert "exit 1" in failed.read_text() and ".log" in failed.read_text()
+    failed.unlink()
+    warm_up_env.new_process()
+    aot_warm_up.warm_up(_GEMM, warm_up_env.table)
+    assert len(warm_up_env.commands) == 2
+
+
+def test_a_declared_variable_warms_the_table_up_again(warm_up_env, monkeypatch):
+    """Entries are filed under the variables their caches declare."""
+    from aiter.aot.flydsl.sources import COMMON_ENV
+    from aiter.ops.flydsl import aot_warm_up
+
+    aot_warm_up.warm_up(_GEMM, warm_up_env.table)
+    monkeypatch.setenv(COMMON_ENV[0], "another value")
+    warm_up_env.new_process()
+    aot_warm_up.warm_up(_GEMM, warm_up_env.table)
+    assert len(warm_up_env.commands) == 2
+
+
+def test_a_compile_only_lookup_leaves_the_warm_up_for_later(warm_up_env, monkeypatch):
+    from aiter.ops import gemm_op_common
+    from aiter.ops.flydsl import aot_warm_up
+
+    monkeypatch.setattr(gemm_op_common, "_WARMED_TABLES", set())
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    assert not aot_warm_up.warm_up(_GEMM, warm_up_env.table)
+    gemm_op_common.warm_up_tuned_table(warm_up_env.table)
+    assert not warm_up_env.commands and not gemm_op_common._WARMED_TABLES
+    monkeypatch.delenv("COMPILE_ONLY")
+    gemm_op_common.warm_up_tuned_table(warm_up_env.table)
+    gemm_op_common.warm_up_tuned_table(warm_up_env.table)
+    assert len(warm_up_env.commands) == 1
+
+
+def test_only_a_table_with_a_replay_is_warmed_up(warm_up_env, monkeypatch, tmp_path):
+    from aiter.ops import gemm_op_common
+
+    monkeypatch.setattr(gemm_op_common, "_WARMED_TABLES", set())
+    other = tmp_path / "a8w8_tuned_gemm.csv"  # the CK table: no FlyDSL replay
+    other.write_text("gfx,cu_num,M,N,K\n")
+    gemm_op_common.warm_up_tuned_table(str(other))
+    assert not warm_up_env.commands
+    gemm_op_common.warm_up_tuned_table(warm_up_env.table, "gfx950", 256)
+    assert len(warm_up_env.commands) == 1
