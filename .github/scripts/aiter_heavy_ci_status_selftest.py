@@ -122,6 +122,152 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
         self.assertIn("running", description)
         self.assertEqual(target_url, "https://example/run/101")
 
+    def test_running_duplicate_run_overrides_older_cancelled_run(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/6": pull(),
+                "pulls/6/files": [{"filename": "aiter/ops/matmul.py"}],
+                "pulls/6/reviews": [
+                    {
+                        "commit_id": "head0000000",
+                        "state": "APPROVED",
+                        "user": {"login": "bob"},
+                    }
+                ],
+                "actions/runs?head_sha=head0000000&per_page=100": {
+                    "workflow_runs": [
+                        {
+                            "id": 201,
+                            "name": "Aiter Test",
+                            "event": "pull_request",
+                            "status": "completed",
+                            "html_url": "https://example/run/201",
+                            "created_at": "2026-01-01T00:00:01Z",
+                        },
+                        {
+                            "id": 202,
+                            "name": "Aiter Test",
+                            "event": "pull_request",
+                            "status": "in_progress",
+                            "html_url": "https://example/run/202",
+                            "created_at": "2026-01-01T00:00:02Z",
+                        },
+                    ]
+                },
+                "actions/runs/201/jobs?per_page=100&page=1": {
+                    "jobs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "cancelled",
+                        }
+                    ]
+                },
+                "actions/runs/202/jobs?per_page=100&page=1": {"jobs": []},
+            }
+        )
+        state, description, target_url, _ = status.evaluate_status(api, 6)
+        self.assertEqual(state, "pending")
+        self.assertIn("running", description)
+        self.assertEqual(target_url, "https://example/run/202")
+
+    def test_successful_sibling_run_overrides_duplicate_cancelled_run(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/7": pull(),
+                "pulls/7/files": [{"filename": "aiter/ops/matmul.py"}],
+                "pulls/7/reviews": [
+                    {
+                        "commit_id": "head0000000",
+                        "state": "APPROVED",
+                        "user": {"login": "bob"},
+                    }
+                ],
+                "actions/runs?head_sha=head0000000&per_page=100": {
+                    "workflow_runs": [
+                        {
+                            "id": 301,
+                            "name": "Aiter Test",
+                            "event": "pull_request",
+                            "status": "completed",
+                            "html_url": "https://example/run/301",
+                            "created_at": "2026-01-01T00:00:02Z",
+                        },
+                        {
+                            "id": 302,
+                            "name": "Aiter Test",
+                            "event": "pull_request",
+                            "status": "completed",
+                            "html_url": "https://example/run/302",
+                            "created_at": "2026-01-01T00:00:01Z",
+                        },
+                    ]
+                },
+                "actions/runs/301/jobs?per_page=100&page=1": {
+                    "jobs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "cancelled",
+                        }
+                    ]
+                },
+                "actions/runs/302/jobs?per_page=100&page=1": {
+                    "jobs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                },
+            }
+        )
+        state, description, target_url, _ = status.evaluate_status(api, 7)
+        self.assertEqual(state, "success")
+        self.assertIn("passed", description)
+        self.assertEqual(target_url, "https://example/run/302")
+
+    def test_cancelled_gate_fails_when_no_other_run_can_authorize(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/8": pull(),
+                "pulls/8/files": [{"filename": "aiter/ops/matmul.py"}],
+                "pulls/8/reviews": [
+                    {
+                        "commit_id": "head0000000",
+                        "state": "APPROVED",
+                        "user": {"login": "bob"},
+                    }
+                ],
+                "actions/runs?head_sha=head0000000&per_page=100": {
+                    "workflow_runs": [
+                        {
+                            "id": 401,
+                            "name": "Aiter Test",
+                            "event": "pull_request",
+                            "status": "completed",
+                            "html_url": "https://example/run/401",
+                            "created_at": "2026-01-01T00:00:01Z",
+                        }
+                    ]
+                },
+                "actions/runs/401/jobs?per_page=100&page=1": {
+                    "jobs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "cancelled",
+                        }
+                    ]
+                },
+            }
+        )
+        state, description, target_url, _ = status.evaluate_status(api, 8)
+        self.assertEqual(state, "failure")
+        self.assertIn("cancelled", description)
+        self.assertEqual(target_url, "https://example/run/401")
+
     def test_gate_result_sets_success_or_failure(self) -> None:
         base = {
             "pulls/5": pull(),
@@ -199,6 +345,20 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
             "https://example/pr",
         )
         self.assertEqual(len(api.requests), 1)
+
+    def test_workflow_run_resolution_uses_global_search_api(self) -> None:
+        api = RequestAPI(
+            {
+                "https://api.github.com/search/issues?q=repo%3AROCm%2Faiter+is%3Apr+is%3Aopen+abc1230000000000000000000000000000000000&per_page=100": {
+                    "items": [{"number": 42}]
+                }
+            }
+        )
+        number = status.resolve_pr_number(
+            api,
+            {"WORKFLOW_HEAD_SHA": "abc1230000000000000000000000000000000000"},
+        )
+        self.assertEqual(number, 42)
 
 
 if __name__ == "__main__":
