@@ -8,7 +8,7 @@
         "num_stages": 1,
         "waves_per_eu": 2,
         "matrix_instr_nonkdim": 16,
-        "cache_modifier": ".cg",
+        "cache_modifier": null,
         "NUM_KSPLIT": 1
     },
     "M_LEQ_128": {
