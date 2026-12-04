@@ -168,7 +168,9 @@ def validate_gemm_options(
     assert activation in [
         "silu",
         "swiglu",
-    ], "activation must be either 'silu' or 'swiglu'"
+        "gelu",
+    ], "activation must be 'silu', 'swiglu' or 'gelu'"
+    assert not (activation == "gelu" and swiglu_limit), "gelu takes no swiglu_limit"
     if activation == "swiglu":
         swiglu_limit = float(swiglu_limit) if swiglu_limit else 7.0
     if weight_dtype == "fp8" and alg == "prefill_1x4":

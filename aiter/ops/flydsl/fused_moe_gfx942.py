@@ -116,6 +116,13 @@ class Config:
                 return "BF16 Gate/Up ping-pong exceeds the 64 KiB LDS capacity"
             if self.BLOCK_M * problem.inter_dim * 2 > 64 * 1024:
                 return "BF16 default Down exceeds the 64 KiB LDS capacity"
+        if (
+            self.use_prefill
+            and self.down_path == "default"
+            and problem.quant_type != "no"
+            and self.BLOCK_M * problem.inter_dim % 4096 != 0
+        ):
+            return "FP8 default Down requires BLOCK_M*inter_dim divisible by 4096"
         if self.use_prefill and problem.gateup_dim % self.BLOCK_N != 0:
             return (
                 f"gateup_dim={problem.gateup_dim} is not divisible by "
@@ -199,6 +206,10 @@ def get_tune_space():
         Config(16, 128, 64, False),
     ]
     configs.extend(Config(64, block_n, block_k, True) for block_n, block_k in prefill)
+    # A 32-row prefill tile halves the padded rows of sparse experts, and its
+    # BF16 Down tile fits the 64 KiB LDS up to inter_dim 1024 (M64: 512). With
+    # FP8 weights its Down tile needs inter_dim divisible by 128.
+    configs.append(Config(32, 128, 128, True))
     configs.extend(
         Config(
             64, block_n, block_k, True, down_path=path, down_output_padding_bytes=128
@@ -230,6 +241,7 @@ def _get_compiled_kernel(
     down_output_padding_bytes=0,
     fused_down_clear=False,
     has_num_local_tokens=False,
+    mul_routed_weight=False,
 ):
     from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import compile_gemm
 
@@ -253,7 +265,29 @@ def _get_compiled_kernel(
         down_output_padding_bytes=down_output_padding_bytes,
         fused_down_clear=fused_down_clear,
         has_num_local_tokens=has_num_local_tokens,
+        mul_routed_weight=mul_routed_weight,
     )
+
+
+# Kernel activation names; any other activation is unsupported.
+_ACTIVATION_STR = {
+    ActivationType.Silu: "silu",
+    ActivationType.Swiglu: "swiglu",
+    ActivationType.Gelu: "gelu",
+}
+
+
+@cache
+def _ones(size, device):
+    return torch.ones(size, dtype=torch.float32, device=device)
+
+
+def _unit_weights(weights: torch.Tensor):
+    """Ones in place of ``weights`` for the Down kernels: with doweight_stage1
+    Gate/Up has applied the routing weights. The buffers have power-of-two
+    sizes and are never freed, so a captured graph's address stays valid."""
+    size = max(4096, 1 << (weights.numel() - 1).bit_length())
+    return _ones(size, weights.device)
 
 
 def _launch(kernel_fn, *args):
@@ -311,6 +345,7 @@ def _run_prefill(
     problem: _Problem,
     activation_str: str,
     swiglu_limit: float | None,
+    doweight_stage1: bool = False,
 ):
     # Opus also returns each route's sorted row; merged repeated expert IDs get -1.
     (
@@ -380,6 +415,7 @@ def _run_prefill(
         act_quant_type_str=act_quant_type_str,
         activation_str=activation_str,
         swiglu_limit=swiglu_limit,
+        mul_routed_weight=doweight_stage1,
     )
     task_num = int(sorted_expert_ids.shape[0])
     _launch(
@@ -442,7 +478,7 @@ def _run_prefill(
         w2,
         gemm2_out,
         sorted_ids,
-        sorted_weights,
+        _unit_weights(sorted_weights) if doweight_stage1 else sorted_weights,
         sorted_expert_ids,
         num_valid_ids,
         w2_scale if w2_scale is not None else _empty_scale(hidden_states.device),
@@ -491,6 +527,7 @@ def _run_batch1(
     activation_str: str,
     swiglu_limit: float | None,
     num_local_tokens: torch.Tensor | None = None,
+    doweight_stage1: bool = False,
 ):
     # No sort reads the count here: both kernels take it and skip the rows at
     # and past it, as they skip caller-marked (-1) pad rows.
@@ -503,8 +540,9 @@ def _run_batch1(
         topk_weight if topk_weight.dtype == torch.float32 else topk_weight.float()
     )
     gemm1_out = _gateup_output(hidden_states, problem)
-    # Gate/Up zeroes the output itself when the output row matches its input row.
-    fused_down_clear = problem.model_dim == problem.hidden_dim
+    # Gate/Up zeroes the output itself when the output row matches its input row,
+    # unless it takes the routing weights in that argument (doweight_stage1).
+    fused_down_clear = problem.model_dim == problem.hidden_dim and not doweight_stage1
     allocate_output = torch.empty if fused_down_clear else torch.zeros
     cur_out = allocate_output(
         [problem.batch, problem.model_dim],
@@ -528,6 +566,7 @@ def _run_batch1(
         swiglu_limit=swiglu_limit,
         fused_down_clear=fused_down_clear,
         has_num_local_tokens=has_num_local_tokens,
+        mul_routed_weight=doweight_stage1,
     )
     _launch(
         gateup_kernel,
@@ -535,7 +574,7 @@ def _run_batch1(
         w1,
         gemm1_out,
         topk_ids,
-        cur_out,
+        topk_weight if doweight_stage1 else cur_out,
         w1_scale if w1_scale is not None else _empty_scale(hidden_states.device),
         count_arg,
         route_count,
@@ -560,7 +599,7 @@ def _run_batch1(
         w2,
         cur_out,
         topk_ids,
-        topk_weight,
+        _unit_weights(topk_weight) if doweight_stage1 else topk_weight,
         w2_scale if w2_scale is not None else _empty_scale(hidden_states.device),
         count_arg,
         route_count,
@@ -583,6 +622,7 @@ def _run_decode(
     problem: _Problem,
     activation_str: str,
     swiglu_limit: float | None,
+    doweight_stage1: bool = False,
 ):
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, cur_out = moe_sorting(
         topk_ids,
@@ -615,6 +655,7 @@ def _run_decode(
         E=problem.experts,
         activation_str=activation_str,
         swiglu_limit=swiglu_limit,
+        mul_routed_weight=doweight_stage1,
     )
     _launch(
         gateup_kernel,
@@ -648,7 +689,7 @@ def _run_decode(
         w2,
         cur_out,
         sorted_ids,
-        sorted_weights,
+        _unit_weights(sorted_weights) if doweight_stage1 else sorted_weights,
         sorted_expert_ids,
         num_valid_ids,
         w2_scale if w2_scale is not None else _empty_scale(hidden_states.device),
@@ -673,7 +714,10 @@ def run_flydsl_moe_gfx942(
     moe_sorting_dispatch_policy: int,
     config_string: str,
     swiglu_limit: float | None = None,
+    doweight_stage1: bool = False,
 ) -> torch.Tensor:
+    # doweight_stage1: Gate/Up scales each route's gate and up by its routing
+    # weight before the activation, as the CK stage 1 does, and Down applies none.
     # num_local_tokens: rows at and past it (CUDA-graph padding) run no route
     # and their output rows are unspecified, as in fused_moe. The sorted paths
     # hand it to moe_sorting; the batch-1 kernels read it themselves.
@@ -707,10 +751,11 @@ def run_flydsl_moe_gfx942(
         and w2.dtype == torch.float8_e4m3fnuz
         and quant_type in (QuantType.per_Token, QuantType.per_Tensor)
     )
+    activation_str = _ACTIVATION_STR.get(activation)
     if (
         hidden_states.dtype != torch.bfloat16
         or expert_mask is not None
-        or activation not in (ActivationType.Silu, ActivationType.Swiglu)
+        or activation_str is None
         or not (is_bf16 or is_fp8)
     ):
         raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
@@ -719,7 +764,9 @@ def run_flydsl_moe_gfx942(
     if is_bf16 and (w1_scale is not None or w2_scale is not None):
         raise NotImplementedError("BF16 weights do not support weight scales")
 
-    activation_str = "swiglu" if activation == ActivationType.Swiglu else "silu"
+    if activation_str == "gelu":
+        # The clamp is a SiLU/SwiGLU option.
+        swiglu_limit = None
     problem = _Problem.from_inputs(hidden_states, w1, w2, topk_ids, quant_type)
     unsupported_reason = config.unsupported_reason(problem)
     if unsupported_reason is not None:
@@ -744,6 +791,7 @@ def run_flydsl_moe_gfx942(
             problem,
             activation_str,
             swiglu_limit,
+            doweight_stage1,
         )
     if problem.batch == 1 or config.use_batch1_algorithm:
         return _run_batch1(
@@ -758,6 +806,7 @@ def run_flydsl_moe_gfx942(
             activation_str,
             swiglu_limit,
             num_local_tokens,
+            doweight_stage1,
         )
     if 2 <= problem.batch <= 256:
         return _run_decode(
@@ -775,6 +824,7 @@ def run_flydsl_moe_gfx942(
             problem,
             activation_str,
             swiglu_limit,
+            doweight_stage1,
         )
     raise RuntimeError(f"Unsupported batch-size {problem.batch}")
 
@@ -794,10 +844,6 @@ def run_flydsl_moe_gfx942_impl(
     if request.bias1 is not None or request.bias2 is not None:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support per-expert bias"
-        )
-    if request.doweight_stage1:
-        raise NotImplementedError(
-            "gfx942 FlyDSL whole-graph backend does not support doweight_stage1=True"
         )
     if request.a1_scale is not None or request.a2_scale is not None:
         raise NotImplementedError(
@@ -849,4 +895,5 @@ def run_flydsl_moe_gfx942_impl(
         request.moe_sorting_dispatch_policy,
         config.to_string(),
         request.swiglu_limit,
+        bool(request.doweight_stage1),
     )

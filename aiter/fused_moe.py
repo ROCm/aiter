@@ -3549,12 +3549,22 @@ def get_2stage_cfgs(
         and activation == ActivationType.Silu
     )
     if full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
+        # The gfx942 backend also runs doweight_stage1, and GELU on a row tuned
+        # for it: a row of another activation, found through the
+        # act_type-agnostic table, keeps the default heuristics.
+        gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
+        gfx942_gelu_row = (
+            gfx942_impl
+            and activation == ActivationType.Gelu
+            and keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
+            in active_cfg_2stages[0]
+        )
         unsupported = None
         if not weights_shuffled:
             unsupported = "both w1 and w2 must be marked is_shuffled=True"
         elif has_stage1_bias or has_stage2_bias:
             unsupported = "per-expert bias"
-        elif doweight_stage1:
+        elif doweight_stage1 and not gfx942_impl:
             unsupported = "doweight_stage1=True"
         elif input_dtype is not None and input_dtype != dtypes.bf16:
             unsupported = f"activation dtype {input_dtype}"
@@ -3568,7 +3578,10 @@ def get_2stage_cfgs(
             unsupported = "hidden/intermediate padding"
         elif gate_mode is not GateMode.SEPARATED:
             unsupported = f"gate mode {gate_mode.value!r}"
-        elif activation not in (ActivationType.Silu, ActivationType.Swiglu):
+        elif (
+            activation not in (ActivationType.Silu, ActivationType.Swiglu)
+            and not gfx942_gelu_row
+        ):
             unsupported = f"activation {activation}"
         if unsupported is not None:
             cfg = None
