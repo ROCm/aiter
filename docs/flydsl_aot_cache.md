@@ -195,14 +195,16 @@ shape and M's first request building its own
 process of its own, in the worker pool a build's replay uses,
 
 ```
-python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --rows-only --only cu_num=<cu>
+python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only --only cu_num=<cu>
 ```
 
 and waits for it, so the serving process never enters `COMPILE_ONLY`. The
 table is the one the runtime reads: the merged table of every model by
-default, or a model's own when `AITER_CONFIG_*` names it. `--rows-only`
-replays each row at its tuned M only: a kernel the runtime switches to between
-two tuned M, or below the smallest, is left to the launch that misses it. A
+default, or a model's own when `AITER_CONFIG_*` names it. `--entries-only`
+builds what a build's replay of the table builds, each row at its tuned M and
+every kernel the runtime switches to at an M below it, but tells those M apart
+by the AOT entries they request (`aot_cache.requested_entries`: the host code
+runs, nothing is traced) and does not trace a kernel that is built again. A
 stamp under `<fingerprint>/warm_up/` (keyed by the table's contents, the
 aiter sources a replay runs and the variables the AOT caches declare) lets
 later processes skip a table. Processes take one file lock per cache

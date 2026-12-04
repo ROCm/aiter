@@ -1160,7 +1160,7 @@ def test_only_keeps_the_jobs_with_the_cells():
     assert replay._only(jobs, ["n=64", "k=128", "cu_num=256"]) == jobs[:1]
 
 
-def test_a_rows_only_replay_runs_one_job_of_each_kind_alone_first(monkeypatch):
+def test_an_entries_only_replay_runs_one_job_of_each_kind_alone_first(monkeypatch):
     kinds = [{"kernel_name": f"k{i}", "n": 64} for i in range(3)]
     jobs = [{**kind, "m": m} for kind in kinds for m in range(1, 21)]
     # A build's runs: neighbours together, whatever the worker count.
@@ -1184,27 +1184,81 @@ def test_a_rows_only_replay_runs_one_job_of_each_kind_alone_first(monkeypatch):
     assert all(len({j["cu_num"] for j in batch}) == 1 for batch in batches)
 
 
-def test_rows_only_replays_no_smaller_size(monkeypatch):
+def _switching_module(switches):
+    """A replay module whose runtime requests the AOT entry ``k<n>`` at a
+    size, n the number of ``switches`` at or below it, and replays recorded."""
+    from aiter.ops.flydsl import aot_cache
+
+    def replay_at(job):
+        if aot_cache._requested is not None:
+            entry = sum(job["m"] >= s for s in switches)
+            aot_cache._requested.add(("cache", f"k{entry}"))
+
+    return SimpleNamespace(replay=replay_at, AOT_ARCH_DEFAULT="gfx950")
+
+
+@pytest.mark.parametrize("switches", [(), (2,), (33, 34, 100), (5, 64)])
+def test_an_entries_only_replay_builds_every_entry_below_a_row(monkeypatch, switches):
+    """As a build's bisection does, without replaying the sizes it visits."""
+    module = _switching_module(switches)
+    built = []
+
+    def replay_job(module, job, probe=False):
+        built.append(job["m"])
+        return {"compile_time": 0.0}, frozenset()  # entries on disk launch nothing
+
+    monkeypatch.setattr(replay, "replay_job", replay_job)
+    monkeypatch.setattr(replay.importlib, "import_module", lambda name: module)
+    job = {"kernel_name": "launch", "gfx": "gfx950", "cu_num": 256, "m": 64, "m_low": 1}
+    probes = replay._replay_batch("a_module", [job], "launch", entries_only=True)[
+        "probes"
+    ]
+    # The row itself, then one size per entry the row did not build: the
+    # smallest size of each run below a switch.
+    below = sorted({1, *switches} - {s for s in switches if s > 64})
+    row_entry = sum(64 >= s for s in switches)
+    wanted = [m for m in below if sum(m >= s for s in switches) != row_entry]
+    assert built[0] == 64 and sorted(built[1:]) == wanted
+    assert len(probes) == len(wanted)
+
+
+def test_a_build_s_replay_bisects_by_replaying(monkeypatch):
     sizes = []
 
     def replay_job(module, job, probe=False):
         sizes.append(job["m"])
-        return {"compile_time": 0.0}, frozenset({job["m"]})
+        return {"compile_time": 0.0}, frozenset({job["m"] >= 2})
 
     monkeypatch.setattr(replay, "replay_job", replay_job)
     job = {"kernel_name": "launch", "gfx": "gfx950", "m": 64, "m_low": 1}
     name = "aiter.aot.flydsl.fmha_fp8"
-    assert not replay._replay_batch(name, [job], "launch", rows_only=True)["probes"]
-    assert sizes == [64]
     assert replay._replay_batch(name, [job], "launch")["probes"]
-    assert sizes[1:3] == [64, 1]
+    assert sizes[:2] == [64, 1] and 2 in sizes
 
 
-def test_only_and_rows_only_reach_the_per_arch_replay(monkeypatch):
+def test_requested_entries_names_an_entry_without_building_it(monkeypatch, tmp_path):
+    from aiter.ops.flydsl import aot_cache
+
+    monkeypatch.setattr(aot_cache.FlyDSLAotCache, "directory", lambda self: tmp_path)
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    cache = aot_cache.FlyDSLAotCache("test_requested_entries")
+    made = []
+    with aot_cache.requested_entries() as entries:
+        cache.launch(("a", 1), lambda: made.append(1), 3)
+        cache.launch(("a", 1), lambda: made.append(1), 3)
+        cache.launch(("a", 2), lambda: made.append(1), 3)
+    assert not made and not list(tmp_path.iterdir())
+    assert len(entries) == 2 and {name for name, _ in entries} == {cache.name}
+    with pytest.raises(RuntimeError, match="does not nest"):
+        with aot_cache.requested_entries(), aot_cache.requested_entries():
+            pass
+
+
+def test_only_and_entries_only_reach_the_per_arch_replay(monkeypatch):
     seen = {}
 
-    def replay_arch(module_name, jobs, arch, label, rows_only=False):
-        seen.update(jobs=jobs, arch=arch, rows_only=rows_only)
+    def replay_arch(module_name, jobs, arch, label, entries_only=False):
+        seen.update(jobs=jobs, arch=arch, entries_only=entries_only)
         return 0
 
     jobs = [
@@ -1214,14 +1268,14 @@ def test_only_and_rows_only_reach_the_per_arch_replay(monkeypatch):
     module = SimpleNamespace(
         DEFAULT_CSVS=[], LABEL="t", collect_jobs=lambda paths, args: list(jobs)
     )
-    argv = ["--rows-only", "--only", "cu_num=80", "--arch", "gfx950"]
+    argv = ["--entries-only", "--only", "cu_num=80", "--arch", "gfx950"]
     monkeypatch.setattr(sys, "argv", ["replay", *argv])
     monkeypatch.setattr(replay.importlib, "import_module", lambda name: module)
     monkeypatch.setattr(replay, "replay_arch", replay_arch)
     with pytest.raises(SystemExit) as exited:
         replay.main("a_module", "a replay")
     assert exited.value.code == 0
-    assert seen == {"jobs": jobs[1:], "arch": "gfx950", "rows_only": True}
+    assert seen == {"jobs": jobs[1:], "arch": "gfx950", "entries_only": True}
 
 
 @pytest.fixture
@@ -1262,7 +1316,7 @@ def test_warm_up_replays_a_table_once_and_stamps_it(warm_up_env, tmp_path):
     assert aot_warm_up.warm_up(_GEMM, table)
     [(command, env)] = warm_up_env.commands
     assert command[1:] == ["-m", _GEMM, "--arch", "gfx950", "--csv", table] + [
-        "--rows-only",
+        "--entries-only",
         "--only",
         "cu_num=256",
     ]

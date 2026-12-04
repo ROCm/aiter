@@ -171,9 +171,32 @@ _ENV_IGNORED = frozenset(
 )
 
 
-# Set by a replay that only fills this cache (``replay.py --rows-only``): a
+# Set by a replay that only fills this cache (``replay.py --entries-only``): a
 # prebuild then leaves an entry it finds on disk as it is (``_prebuild``).
 ENTRIES_ONLY_ENV = "AITER_FLYDSL_AOT_ENTRIES_ONLY"
+
+
+# While a replay asks which entries a call requests (``requested_entries``):
+# the (cache name, entry digest) pairs, which a prebuild then records instead
+# of building, loading or launching anything.
+_requested: set | None = None
+
+
+@contextlib.contextmanager
+def requested_entries():
+    """Collect the entries the prebuilds under it request, as (cache name,
+    digest) pairs, building nothing: an entry's digest is made from the
+    launcher's key, its argument signature and its declared sources, so
+    naming it needs no trace. A replay asks this at the sizes between two
+    tuned rows, to find those at which the runtime switches kernels."""
+    global _requested
+    if _requested is not None:
+        raise RuntimeError("requested_entries() does not nest")
+    _requested = found = set()
+    try:
+        yield found
+    finally:
+        _requested = None
 
 
 def aot_cache_mode() -> str:
@@ -1154,8 +1177,16 @@ class FlyDSLAotCache:
         A replay that only fills this cache (``ENTRIES_ONLY_ENV``, the
         runtime's warm-up of a table) skips that launch for an entry already
         on disk: most rows of a tuned table request a kernel another row
-        built, and the launch would trace it again.
+        built, and the launch would trace it again. Under
+        ``requested_entries`` the entry is only named.
         """
+        if _requested is not None:
+            try:
+                entry = self._disk_key(key, args)
+            except (TypeError, ValueError):  # a key the cache cannot file
+                entry = repr(key)
+            _requested.add((self.name, entry))
+            return
         with self._lock:
             # The export first: its compile is also the compile-only launch.
             if _MODE != "0" and _load_module is not None and not self._jit_only:

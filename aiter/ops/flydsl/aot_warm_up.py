@@ -8,7 +8,7 @@ calls :func:`warm_up` with its replay module (``aiter.aot.flydsl.gemm``) and
 the table it reads. The first call for a table runs that module's replay of
 the table's rows of this GPU's arch and CU count, in a process of its own::
 
-    python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --rows-only \\
+    python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only \\
         --only cu_num=<cu>
 
 and waits for it. The replay runs the op's own host code on FakeTensors under
@@ -24,9 +24,11 @@ The table is the one the runtime reads: the merged table of every model by
 default, or the files ``AITER_CONFIG_*`` names. Point that variable at a
 model's own table to warm up that model only.
 
-``--rows-only`` replays each row at its tuned M only. A kernel the runtime
-switches to at an M between two rows, or below the smallest one, is not
-built here: the launch that misses it builds it, as before.
+``--entries-only`` builds what a build's replay of the table builds: each
+row at its tuned M, and every kernel the runtime switches to at an M below
+it (a padded-M lookup that finds another row or none, a heuristic's size
+class). Those M are told apart by the AOT entries they request, which takes
+the host code but no trace, and a kernel that is built is not traced again.
 
 A stamp in the cache directory records a table that was warmed up, under the
 toolchain fingerprint and a hash of the table, of the aiter sources a replay
@@ -190,7 +192,7 @@ def _replay(module_name: str, csv_path: str, arch: str, only: str, stamp: Path) 
     # tables this process reads (it inherits ``AITER_CONFIG_*``) with the
     # GPUs hidden, and ends with this process.
     command = [sys.executable, "-m", module_name, "--arch", arch]
-    command += ["--csv", csv_path, "--rows-only", "--only", only]
+    command += ["--csv", csv_path, "--entries-only", "--only", only]
     env = replay_env(arch)
     env.update({"AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()), ENV: "0"})
     log = stamp.with_suffix(".log")
