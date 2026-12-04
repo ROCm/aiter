@@ -62,7 +62,8 @@ Launch (4x gfx1250; every env knob below is already the script's default):
 
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
            --stage1_fused --stage2_fused --dispatch_wire --combine --combine_quant
-           -tpr -hd -id -e -k --fused_shared_experts --routing --zipf_s -q
+           -tpr --max_tokens_per_rank -hd -id -e -k --fused_shared_experts
+           --routing --zipf_s -q
            --data-init --seed --warmup --iters --prof_replays
 
 ``--data-init`` / ``--scale-init`` / ``--seed`` are the shared ubench knobs from
@@ -678,6 +679,7 @@ class DeviceMoEPipeline:
         stage1_fused=False,
         stage2_fused=True,
         combine_quant="none",
+        capacity=None,
     ):
         self.dist_ctx = dist_ctx
         self.E, self.hdim, self.idim, self.topk = E, hdim, idim, topk
@@ -687,6 +689,15 @@ class DeviceMoEPipeline:
         self.sw1, self.sw2 = sw1, sw2
         self.routings = routings
         self.ct = ct
+        # max_tokens_per_rank the op is built for (an arena of `capacity` rows a
+        # rank, as a model's server sizes it), while each step sends ct. Above
+        # ct, every forward names the group's real rows as its recv bound, the
+        # way ATOM does (sum of the ranks' tokens), so the step's geometry and
+        # the stage-1 verdict follow ct and the plan keeps the build's sizes.
+        self.capacity = ct if capacity is None else int(capacity)
+        if self.capacity < ct:
+            raise ValueError(f"capacity={self.capacity} < tokens per rank {ct}")
+        self.recv_bound = dist_ctx.world * ct if self.capacity > ct else None
         self.stage1_fused = stage1_fused
         self.stage2_fused = stage2_fused
         self.combine_quant = combine_quant
@@ -726,7 +737,7 @@ class DeviceMoEPipeline:
 
         # The recipe + geometry are per-model, so they are fixed here; the
         # weights are per-layer and go to each forward() call. ONE op, reused by
-        # every layer. max_tokens_per_rank = ct.
+        # every layer. max_tokens_per_rank = capacity (ct unless asked).
         recipe = MegaMoERecipe.from_legacy(
             stage1_fused=self.stage1_fused,
             stage2_fused=self.stage2_fused,
@@ -744,7 +755,7 @@ class DeviceMoEPipeline:
             inter_dim=self.idim,
             experts=self.E + self.n_shared * self.dist_ctx.world,
             topk=self.topk + self.n_shared,
-            max_tokens_per_rank=self.ct,
+            max_tokens_per_rank=self.capacity,
         )
         # The communicator carries nothing but this op's arena.
         uid = Communicator.get_unique_id() if r == 0 else None
@@ -776,6 +787,8 @@ class DeviceMoEPipeline:
             w1_scale=self.w1_s,
             w2_scale=self.w2_s,
             next_topk_ids=next_ids,
+            recv_token_bound=self.recv_bound,
+            next_recv_token_bound=self.recv_bound,
             # Named per step, not inherited from construction: building the
             # reduce and running it are separate decisions now.
             combine_quant=self.combine_quant,
@@ -785,7 +798,7 @@ class DeviceMoEPipeline:
     def _pipeline(self, x0):
         x = x0
         if _PLAN_PREFETCH:
-            self.mega.prefetch_compact_plan(self.routings[0][0])
+            self.mega.prefetch_compact_plan(self.routings[0][0], self.recv_bound)
         for layer_idx in range(self.n_layers):
             x = self._layer_step(x, layer_idx)
         return x
@@ -1418,6 +1431,7 @@ def main():
             stage1_fused=stage1_fused,
             stage2_fused=stage2_fused,
             combine_quant=combine_quant,
+            capacity=args.max_tokens_per_rank,
         )
         pipe.setup(x0)
         pipe.capture(x0)
@@ -1504,6 +1518,7 @@ def main():
                     "seed": args.seed,
                     "world_size": dist_ctx.world,
                     "tokens_per_rank": ct,
+                    "max_tokens_per_rank": args.max_tokens_per_rank or ct,
                     "experts": E,
                     "topk": topk,
                     "fused_shared_experts": n_shared,
@@ -1616,6 +1631,15 @@ def _parse_args():
     )
     p.add_argument(
         "-tpr", "--token_per_rank", type=int, default=128, help="tokens per rank"
+    )
+    p.add_argument(
+        "--max_tokens_per_rank",
+        type=int,
+        default=None,
+        help="max_tokens_per_rank the MegaMoE is built for (default: -tpr). A "
+        "server sizes it from --max-num-batched-tokens (ATOM's MiniMax-M3.1 D: "
+        "32768), which sizes the compact plan's arena; each step then names "
+        "world * tpr as its recv bound, as ATOM does",
     )
     p.add_argument("-hd", "--hidden", type=int, default=7168, help="model/hidden dim")
     p.add_argument("-id", "--inter", type=int, default=3072, help="intermediate dim")
