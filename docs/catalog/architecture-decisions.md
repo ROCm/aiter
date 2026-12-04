@@ -100,12 +100,38 @@ available_instances)`:
   and must not compile anything, so it may claim instances that only turn out
   to be unsupported when compiled or launched; the kernel then raises
   `Unsupported`.
+- Every instance has a name, so tuned configuration files can store it.
+  `kernel.instance_to_str(i)` writes the kernel's name and the instance's,
+  `kernel:tile=64x32;waves=4`, or the kernel's name alone for an instance
+  without one (`NoTunables`), so a stored name shows what it configures.
+  `kernel.instance_from_str` reads it back, and `op.instance_from_str(name)`
+  finds the kernel and instance a name refers to.
+- The instance part comes from the instance type. A type that defines a
+  `to_str()` method and a `from_str()` classmethod names itself; otherwise the
+  name is derived from the type: a dataclass of simple fields becomes
+  `field=value;field=value`, and an `int`, `str` or `Enum` is its value.
+  Registering a kernel whose instance type has neither fails, as does a kernel
+  name containing the `:` separator.
+- A family whose existing tuned files already use names that identify the
+  kernel sets `names_identify_kernel = True` on its instance type. Its names are
+  then stored as they are, without the kernel prefix, so those files stay valid
+  without a migration; `op.instance_from_str` finds such a kernel by trying the
+  names, and requires exactly one to match.
+
+A kernel is identified by its operation and its name, which is unique within the
+operation; a tuned configuration by the kernel and the instance. The backend is
+descriptive and plays no part in identity. Kernel names are unique only within
+an operation, so a file holding several operations' rows would also need the
+operation's name.
 
 **Consequences.** There is no signature contract between kernels and ops to
 maintain. A kernel with no instance available for a shape yields none, and
 tests skip it for that shape. Because `run` takes the instance as a parameter,
 the type checker rejects `available_instances` whose instances do not match
-`instance_type`.
+`instance_type`. That instance names round-trip, through the kernel and through
+the operation, and are distinct across an operation's kernels is checked for
+every instance a registered kernel offers for its cases, on every known
+architecture (`tests/catalog/registered/test_catalog_registered_instances.py`).
 
 ## 4. Declarations are discovered, one package per op
 

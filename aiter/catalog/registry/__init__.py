@@ -8,6 +8,7 @@ Importing ``aiter.catalog`` registers every declaration module listed here.
 """
 
 from ._common import DeviceInfo, NoTunables, Unsupported
+from ._instance_names import InstanceNames, instance_names
 from ._kernel import AnyKernelEntry, KernelEntry
 from ._operation import AnyOperationEntry, OperationEntry
 from ._operation_tests import OperationCase, OperationTestsEntry
@@ -21,6 +22,7 @@ __all__ = [
     "AnyKernelEntry",
     "AnyOperationEntry",
     "DeviceInfo",
+    "InstanceNames",
     "KernelEntry",
     "NoTunables",
     "OperationCase",
@@ -28,6 +30,7 @@ __all__ = [
     "OperationTestsEntry",
     "Unsupported",
     "get_operation",
+    "instance_names",
     "operations",
     "register_operation",
 ]

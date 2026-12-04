@@ -13,7 +13,8 @@ from aiter.catalog.registry._common import (
     _function_name,
     _key,
 )
-from aiter.catalog.registry._kernel import KernelEntry
+from aiter.catalog.registry._instance_names import instance_names
+from aiter.catalog.registry._kernel import KERNEL_SEPARATOR, KernelEntry
 from aiter.catalog.registry._operation_tests import Case, OperationTestsEntry
 
 if TYPE_CHECKING:
@@ -53,6 +54,8 @@ class OperationEntry(Generic[P, R, Input, Shape]):
         instance_type: type[Instance],
         available_instances: Callable[[Shape, DeviceInfo], Iterable[Instance]],
     ) -> KernelEntry[Instance, Input, Shape, R]:
+        # Fails here, at declaration, for an instance type without names.
+        instance_names(instance_type)
         entry = KernelEntry(
             func,
             run,
@@ -65,6 +68,11 @@ class OperationEntry(Generic[P, R, Input, Shape]):
         if entry.name in self.kernels:
             raise ValueError(
                 f"kernel {entry.name} is already registered for {self.name}"
+            )
+        if KERNEL_SEPARATOR in entry.name:
+            raise ValueError(
+                f"kernel name {entry.name!r} contains {KERNEL_SEPARATOR!r}, "
+                "which separates it from instance names"
             )
 
         self.kernels[entry.name] = entry
@@ -93,6 +101,31 @@ class OperationEntry(Generic[P, R, Input, Shape]):
         # The entry is frozen; tests are declared after the operation is registered.
         object.__setattr__(self, "tests", entry)
         return entry
+
+    def instance_from_str(
+        self, name: str
+    ) -> tuple[KernelEntry[Any, Input, Shape, R], Any]:
+        """The kernel and instance a stored instance name refers to."""
+        prefix = name.partition(KERNEL_SEPARATOR)[0]
+        kernel = self.kernels.get(prefix)
+        if (
+            kernel is not None
+            and not instance_names(kernel.instance_type).identifies_kernel
+        ):
+            return kernel, kernel.instance_from_str(name)
+
+        matches = []
+        for candidate in self.kernels.values():
+            if not instance_names(candidate.instance_type).identifies_kernel:
+                continue
+            try:
+                matches.append((candidate, candidate.instance_from_str(name)))
+            except (ValueError, KeyError):
+                continue
+        if len(matches) != 1:
+            found = [k.name for k, _ in matches] or "no kernel"
+            raise ValueError(f"{name!r} names an instance of {found} in {self.name}")
+        return matches[0]
 
     def get_kernel(self, kernel: str | Func, /) -> KernelEntry[Any, Input, Shape, R]:
         key = _key(kernel)
