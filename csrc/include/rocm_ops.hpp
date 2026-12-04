@@ -132,6 +132,14 @@ namespace py = pybind11;
           py::arg("out"),                                \
           py::arg("input"),                              \
           py::arg("scale"));                             \
+    m.def("silu_and_mul_mxfp8",                          \
+          &aiter::silu_and_mul_mxfp8,                    \
+          "silu_and_mul with a group-32 MXFP8 output "   \
+          "(E4M3 codes, E8M0 scales). gfx950 only.",     \
+          py::arg("out"),                                \
+          py::arg("input"),                              \
+          py::arg("scale"),                              \
+          py::arg("limit") = 0.0f);                      \
     m.def("silu_and_mul_quant",                          \
           &aiter::silu_and_mul_quant,                    \
           "Fused silu_and_mul with per-group "           \
@@ -182,7 +190,8 @@ namespace py = pybind11;
     m.def("add_", &aiter_add_, "apply for add_ with transpose and broadcast."); \
     m.def("mul_", &aiter_mul_, "apply for mul_ with transpose and broadcast."); \
     m.def("sub_", &aiter_sub_, "apply for sub_ with transpose and broadcast."); \
-    m.def("div_", &aiter_div_, "apply for div_ with transpose and broadcast.");
+    m.def("div_", &aiter_div_, "apply for div_ with transpose and broadcast."); \
+    m.def("binary_host_scalar", &binary_host_scalar, "apply add / sub / mul with a host scalar.");
 #define AITER_UNARY_PYBIND                                                        \
     AITER_SET_STREAM_PYBIND;                                                      \
     m.def(                                                                        \
@@ -756,6 +765,13 @@ namespace py = pybind11;
           &aiter::lamportAllReduce,                                                  \
           py::arg("_fa"),                                                            \
           py::arg("inp"),                                                            \
+          py::arg("out"),                                                            \
+          py::arg("kernel"));                                                        \
+    m.def("lamportAllReduceAdd",                                                     \
+          &aiter::lamportAllReduceAdd,                                               \
+          py::arg("_fa"),                                                            \
+          py::arg("inp"),                                                            \
+          py::arg("other"),                                                          \
           py::arg("out"),                                                            \
           py::arg("kernel"));                                                        \
     m.def("register_input_buffer",                                                   \
@@ -1498,6 +1514,13 @@ namespace py = pybind11;
           py::arg("routed_scaling_factor") = 1.0f,                             \
           py::arg("num_valid_rows")        = std::nullopt,                     \
           "Apply biased grouped topk softmax to the gating outputs.");         \
+    m.def("topk_reg_mw_supports",                                              \
+          &topk_reg_mw_supports,                                               \
+          py::arg("num_experts"),                                              \
+          py::arg("topk"),                                                     \
+          py::arg("gating_dtype"),                                             \
+          py::arg("bias_dtype"),                                               \
+          py::arg("device_id") = -1);                                          \
     m.def("moe_fused_gate",                                                    \
           &moe_fused_gate,                                                     \
           py::arg("input"),                                                    \
@@ -2447,7 +2470,22 @@ namespace py = pybind11;
           py::arg("lambd")         = 1.0,                                            \
           py::arg("philox_seed")   = 0,                                              \
           py::arg("philox_offset") = 0,                                              \
-          py::arg("eps")           = 1e-10);
+          py::arg("eps")           = 1e-10);                                         \
+    m.def("spec_verify_pick",                                                        \
+          &aiter::spec_verify_pick,                                                  \
+          py::arg("out_t"),                                                          \
+          py::arg("out_b"),                                                          \
+          py::arg("input"),                                                          \
+          py::arg("expo_t"),                                                         \
+          py::arg("expo_b"),                                                         \
+          py::arg("temps"),                                                          \
+          py::arg("target_idx"),                                                     \
+          py::arg("bonus_idx"),                                                      \
+          py::arg("cu_draft"),                                                       \
+          py::arg("workspace"),                                                      \
+          py::arg("split_rows") = false,                                             \
+          py::arg("eps")        = 1e-10,                                             \
+          py::arg("greedy_eps") = 1e-10);
 
 #define HIPBSOLGEMM_PYBIND                                                         \
     m.def("hipb_create_extension", &hipb_create_extension, "create_extension");    \
@@ -2542,7 +2580,8 @@ namespace py = pybind11;
           py::arg("k")         = 2048,           \
           py::arg("workspace") = std::nullopt,   \
           py::arg("ragged")    = true,           \
-          py::arg("nan_high")  = false);         \
+          py::arg("nan_high")  = false,          \
+          py::arg("stable")    = false);         \
     m.def("topk_sampled_workspace_size",         \
           &topk_sampled_workspace_size,          \
           py::arg("numRows"),                    \
@@ -2725,6 +2764,9 @@ namespace py = pybind11;
           &topk_plain_reads_pitch,                \
           py::arg("numRows"),                     \
           py::arg("width"),                       \
+          py::arg("k"));                          \
+    m.def("topk_plain_merge_workspace_size",      \
+          &topk_plain_merge_workspace_size,       \
           py::arg("k"));
 
 #define RMSNORM_QUANT_PYBIND                 \
@@ -3188,3 +3230,13 @@ namespace py = pybind11;
           py::arg("decode_gate")               = py::none(),                                  \
           py::arg("decode_slot_mapping")       = py::none(),                                  \
           py::arg("decode_positions")          = py::none());
+
+#define FUSED_INDEXED_GATED_RESIDUAL_PYBIND        \
+    m.def("fused_indexed_gated_residual_hip",      \
+          &fused_indexed_gated_residual,           \
+          py::arg("residual"),                     \
+          py::arg("x"),                            \
+          py::arg("gate"),                         \
+          py::arg("indices"),                      \
+          py::arg("out"),                          \
+          py::arg("round_intermediate"));
