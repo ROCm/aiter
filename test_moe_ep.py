@@ -1768,6 +1768,9 @@ def test_megamoe_local_compute(
     activation/requantization, and the BF16 slot-reduce kernel. Combine consumes
     all source-token slots, including simulated remote contributions.
 
+    CSV tuning uses ceil(recv_tokens / ep), while routing and GEMMs retain
+    all received input rows.
+
     Activations, local weights and remote contributions are frozen fixtures.
     This is not the native STREAM scheduler, a residual/RMSNorm layer chain,
     a communication benchmark, or an exact numerical replay of four ranks.
@@ -1961,6 +1964,7 @@ def test_megamoe_local_compute(
         print(
             f"[megamoe-local-load] layer={layer + 1} rank={ep_rank} "
             f"source_tokens={source_tokens} recv_tokens={loads[-1]['recv_tokens']} "
+            f"csv_tokens={(loads[-1]['recv_tokens'] + ep - 1) // ep} "
             f"routed_rows={routed_rows} shared_rows={shared_rows} "
             f"routed_expert_rows_min/max={min(row_counts[:routed_E])}/"
             f"{max(row_counts[:routed_E])}",
@@ -1968,6 +1972,7 @@ def test_megamoe_local_compute(
         )
         launches = []
         previous = grouped.kernel_bench_callable
+        token_scope = grouped._GROUPED_CONFIG_TOKEN_DIVISOR.set(ep)
         grouped.kernel_bench_callable = launches
         try:
             local_out = fused_moe(
@@ -1990,6 +1995,7 @@ def test_megamoe_local_compute(
             )
         finally:
             grouped.kernel_bench_callable = previous
+            grouped._GROUPED_CONFIG_TOKEN_DIVISOR.reset(token_scope)
         launchers = dict(launches)
         if not {"quant_a1", "gemm1", "gemm2"} <= launchers.keys():
             raise RuntimeError(f"Missing grouped A4W4 launchers: {list(launchers)}")

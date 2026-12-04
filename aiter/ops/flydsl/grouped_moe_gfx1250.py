@@ -16,6 +16,7 @@ import csv
 import functools
 import os
 import threading
+from contextvars import ContextVar
 
 import flydsl.expr as fx
 import torch
@@ -33,6 +34,9 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 # Opt-in switch for the gfx1250 FlyDSL grouped-GEMM path.
 _TRUTHY_ENV = ("1", "true", "True", "yes", "YES")
 _GROUPED_CONFIG_CACHE = {}
+# Benchmarks may normalize dispatched tokens to the CSV's per-rank token key.
+# Apply this before the cached lookup so different divisors cannot share a key.
+_GROUPED_CONFIG_TOKEN_DIVISOR = ContextVar("grouped_config_token_divisor", default=1)
 _WARNED_NAIVE_EPILOGUE = False
 # Cache the contiguous uint8 view of static MoE weights so a non-contiguous
 # weight is materialized at most once (not re-copied on every fused_moe call).
@@ -134,6 +138,11 @@ def _get_padded_m(m):
     return min(_next_pow2(m), 131072)
 
 
+def _grouped_config_lookup_tokens(token_num: int) -> int:
+    divisor = _GROUPED_CONFIG_TOKEN_DIVISOR.get()
+    return (int(token_num) + divisor - 1) // divisor
+
+
 @functools.lru_cache(maxsize=1024)
 def _find_grouped_config(
     *,
@@ -201,10 +210,9 @@ def _find_grouped_config(
             pass
         return value
 
-    max_token = 0
+    compatible_tokens = set()
 
     def _matches(row, *, require_cu_num: bool):
-        nonlocal max_token
         for k, v in keys.items():
             if k == "token" or (k == "cu_num" and not require_cu_num):
                 continue
@@ -212,8 +220,8 @@ def _find_grouped_config(
             if cell and cell != v:
                 return False
         token = _cell(row, "token")
-        if token.isdigit():
-            max_token = max(max_token, int(token))
+        if token.isdigit() and int(token) > 0:
+            compatible_tokens.add(int(token))
         return not token or token == keys["token"]
 
     def _find_matches():
@@ -223,9 +231,12 @@ def _find_grouped_config(
         return matches
 
     matches = _find_matches()
-    if not matches and 0 < max_token < token_num:
-        # Cap lookup at the largest compatible tuned token, not gaps.
-        keys["token"] = str(max_token)
+    if not matches and compatible_tokens:
+        # Exact matches win. Fill gaps with the nearest larger compatible
+        # bucket, retaining the largest-bucket fallback above the tuned range.
+        larger_tokens = [token for token in compatible_tokens if token > token_num]
+        bucket = min(larger_tokens) if larger_tokens else max(compatible_tokens)
+        keys["token"] = str(bucket)
         matches = _find_matches()
     # A row that names ep_fused explicitly was tuned for that path, so it wins
     # over an otherwise equal row that serves both. Measuring the fused path
@@ -272,10 +283,12 @@ def _find_grouped_config(
     # Once per shape: lru_cache runs this body a single time for each key, and
     # a serving step looks the same bucket up on every forward.
     logger.info(
-        "grouped CSV config selected token=%s model_dim=%s inter_dim=%s "
+        "grouped CSV config selected token=%s requested_token=%d "
+        "model_dim=%s inter_dim=%s "
         "experts=%s topk=%s ep_fused=%s tile=%sx%sx%s tile2=%sx%sx%s "
         "buffers=%s/%s",
         keys["token"],
+        token_num,
         keys["model_dim"],
         keys["inter_dim"],
         keys["expert"],
@@ -1890,6 +1903,7 @@ def grouped_gemm_gfx1250_a8w4(
         _csv_tokens = int(getattr(_cctx, "compact_recv_bound", 0) or 0) or (
             int(_cctx.max_tokens_per_rank) * int(_cctx.world_size)
         )
+    _csv_tokens = _grouped_config_lookup_tokens(_csv_tokens)
     if token_num == 0:
         # No tokens to compute (common in EP when a rank receives 0 dispatched
         # tokens). The grouped route/GEMM kernels would launch with a zero-sized
@@ -1925,7 +1939,7 @@ def grouped_gemm_gfx1250_a8w4(
             "experts=%d topk=%d ep_fused=%s act=%s dtype=%s q_dtype_a=%s "
             "q_dtype_w=%s quant_type=%s); using defaults tile_m=%d n_warp=%d "
             "num_buffers=%d",
-            _get_padded_m(_csv_tokens),
+            _csv_tokens,
             model_dim,
             inter_dim,
             E,
