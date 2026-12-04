@@ -77,8 +77,7 @@ V41_FLASH_DRAFT_LAYOUTS = frozenset(
     (world, V41_FLASH_DRAFT_EXPERTS // world, 5120, 2304) for world in (1, 2, 4, 8)
 )
 # EPLB redundant experts R the fused routes serve per V4.1-Flash layout: 384 + R experts, replicas taken as more
-# local experts with the R=0 tune (v41_flash_base_layout; large-input: _tune_v41_flash_large_schedule on top). The
-# other R take the staged route.
+# local experts with the R=0 tune (v41_flash_base_layout). The other R take the staged route.
 V41_FLASH_FUSED_REDUNDANT = {
     V41_FLASH_EP8_LAYOUT: (0, 8, 16, 32),
     V41_FLASH_EP4_LAYOUT: (0, 8, 16, 32, 64),
@@ -2664,11 +2663,14 @@ def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
 def _tune_v41_flash_large_schedule(
     config: MegaMoEConfig, world_size: int, quant: str, bucket: int, mtpr: int
 ) -> MegaMoEConfig:
-    """V4.1-Flash large-input kernel with R > 0 redundant experts: GEMM2 hand-over, claim and payload knobs on top
-    of the R=0 tune, measured on gfx950 at MTPR 16384 (EP4 R 16 / 64, EP2 R 16 / 32, EP8 R 16; uniform, zipf and
-    hot-expert routing). Gains are geomean(uniform, zipf) end to end; 32768 takes the 16384 set. Schedule knobs
-    only (outputs bitwise unchanged), none of large_m_runtime_knobs. The MTPR-1024 EP8 tunes are their own.
+    """V4.1-Flash large-input kernel (R >= 0 redundant experts): GEMM2 hand-over, claim and payload knobs on top of
+    the layout's tune, measured on gfx950 at MTPR 16384 (EP4 R 16 / 64, EP2 R 16 / 32, EP8 R 16, confirmed at R=0;
+    uniform, zipf and hot-expert routing). Gains are geomean(uniform, zipf) end to end at R > 0; 32768 takes the
+    16384 set. Schedule knobs only (outputs bitwise unchanged), none of large_m_runtime_knobs. The MTPR-1024 EP8
+    tunes are their own.
     """
+    # Fewer rows launch the first large-input bucket's config (large_m_buckets).
+    bucket = max(bucket, large_m_buckets(mtpr)[0])
     stage1, k1, k2 = {}, {}, {}
     a4w4 = quant == "a4w4"
     if world_size == 4 and bucket >= 2048:
@@ -2697,7 +2699,7 @@ def _tune_v41_flash_large_schedule(
             if a4w4:
                 k1["payload_min_blocks"] = 4
                 k2["xcd_chunk"] = 16
-    elif world_size == 8 and mtpr > 1024 and not a4w4 and 512 <= bucket <= 2048:
+    elif world_size == 8 and mtpr > 1024 and not a4w4 and bucket <= 2048:
         # Streamed W1 up to 1024 rows, GEMM2 CTAs leaving GEMM1 earlier: 512 +3.6%, 1024 +2.1%, 2048 +2.5%.
         if bucket < 2048:
             stage1["b_nt"] = 3
@@ -2759,7 +2761,7 @@ def _fused_config(
             return _tune_v4_pro_large(config, bucket)
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
-        if base is not None and base[1] != experts_per_rank:
+        if base is not None:
             config = _tune_v41_flash_large_schedule(
                 config, world_size, quant, bucket, mtpr
             )
