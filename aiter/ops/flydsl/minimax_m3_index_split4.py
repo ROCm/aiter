@@ -715,15 +715,26 @@ def _warm_up(buf, tp) -> None:
     if not _agree(failure is None, tp.cpu_group):
         raise RuntimeError(f"split4 warm-up: setup failed ({failure})")
     try:
+        before = buf.calls()
         for iq, table, seq, dsts in calls:
             _launch(buf, iq, pages, K.PAGE_BYTES, table, seq, 1.0, dsts[0])
             with torch.cuda.device(device):
                 _restore(buf, seq, 1.0, dsts[1])
         torch.cuda.synchronize(device)
+        if not _advanced(before, buf.calls(), len(calls)):
+            raise RuntimeError("a warm-up launch did not run (call counter)")
     except Exception as error:  # noqa: BLE001 - agreed below
         failure = error
     if not _agree(failure is None, tp.cpu_group):
         raise RuntimeError(f"split4 warm-up: launch failed ({failure})")
+
+
+def _advanced(before: int, after: int, n: int) -> bool:
+    """Whether the int32 call counter went from ``before`` to ``after`` by ``n``
+    (wrap-safe): every launch of a warm-up ran. A launch wrapper that rejects a
+    submission may log instead of raising, so a clean synchronize alone does not
+    show it."""
+    return (after - before) & 0xFFFFFFFF == n
 
 
 def _flat(exe_args):
@@ -961,9 +972,12 @@ def _warm_up_topk(buf, tp, mark) -> None:
     if not _agree(failure is None, tp.cpu_group):
         raise RuntimeError(f"warm-up: setup failed ({failure})")
     try:
+        before = buf.calls()
         for call in calls:
             _launch_topk_locked(buf, mark, *call)
         torch.cuda.synchronize(device)
+        if not _advanced(before, buf.calls(), len(calls)):
+            raise RuntimeError("a warm-up launch did not run (call counter)")
         if _TEST_FAIL_TOPK_WARM_UP:
             raise RuntimeError("injected (test)")
     except Exception as error:  # noqa: BLE001 - agreed below
