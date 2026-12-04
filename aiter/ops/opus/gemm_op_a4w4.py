@@ -18,17 +18,27 @@
   ``e8m0_shuffle``), 2D [batch * rows, K/32] or 3D [batch, rows, K/32] with
   rows >= M / N (no padding needed).
 
-Any M; N % 8 == 0; K % 256 == 0. Output bf16 [M, N] (or [batch, M, N]).
+Any M >= 1; N % 8 == 0; K % 256 == 0; M, N, K below 2^31 - 255 (the kernels
+index with int32). Output bf16 [M, N] (or [batch, M, N]). Python rejects any other
+shape before a kid is selected or launched (:func:`_check_a4w4_shape`).
 
 Local kids (``a4w4/gfx950/256``, plain; the CU128 table is empty, the heuristic
 is calibrated on CU256 only): 100-105 persistent, 110-115 one
 tile per block, 130 persistent without M/N boundary handling (the pre-compiled
 2x2 pipeline, ``gen_co/gfx950/a4w4``), 500-504 the JIT-built 1x4 small-tile pipeline
-(split-K through ``split_k`` and a Torch workspace). Launched through
-``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``, ``layout="plain"``) or
-:func:`gemm_afp4wfp4_opus`, which takes the arguments of Triton ``gemm_afp4wfp4``.
+(split-K through ``split_k`` and a Torch workspace; the fp32 partials must stay
+below 4 GiB, the range the shared split-K reduce kernel addresses). Launched
+through ``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``, ``layout="plain"``) or
+:func:`gemm_afp4wfp4_opus`.
+
+:func:`gemm_afp4wfp4_opus` is one more backend for the row-major A4W4 GEMM, next
+to Triton ``gemm_afp4wfp4``, not a replacement of it: it takes the same operands
+(``x, w, x_scales, w_scales, dtype, y``), writes bf16 only, and has no ``config``
+/ ``skip_reduce`` / ``backend`` argument (those select and drive the Triton /
+Gluon kernel).
 """
 
+import operator
 from functools import lru_cache
 
 import torch
@@ -43,6 +53,13 @@ from ._arch import _device_arch_and_cu
 A4W4_FAMILY = "a4w4"
 # Small-tile split-K workspace: [256 B handle][S][batch][padded_M][padded_N] fp32.
 _SMALL_WS_HEADER_NUMEL = 64
+# M / N / K limit: the launchers and kernels hold them (and M / N rounded up to a
+# tile of at most 256) in int32. Also the largest K % 256 == 0 below 2^31.
+_A4W4_DIM_MAX = 2**31 - 256
+_INT32_MAX = 2**31 - 1
+# splitk_reduce_kernel (splitk_reduce_gfx950.cuh) addresses the fp32 partials
+# through one 32-bit buffer range.
+_SPLITK_PARTIAL_BYTES_MAX = 2**32 - 1
 
 
 # ---- Low-level backend -------------------------------------------------------
@@ -83,11 +100,31 @@ def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
+def _check_a4w4_shape(M: int, N: int, K: int, batch: int) -> None:
+    """Reject a shape no a4w4 plain kid runs (the C++ entry repeats these checks)."""
+    if M < 1 or batch < 1:
+        raise ValueError(
+            f"OPUS a4w4 needs M >= 1 and batch >= 1, got M={M} batch={batch}"
+        )
+    if N < 8 or N % 8:
+        raise ValueError(f"OPUS a4w4 needs N to be a positive multiple of 8, got N={N}")
+    if K < 256 or K % 256:
+        raise ValueError(
+            f"OPUS a4w4 needs K to be a positive multiple of 256, got K={K}"
+        )
+    if max(M, N, K) > _A4W4_DIM_MAX or batch > _INT32_MAX:
+        raise ValueError(
+            f"OPUS a4w4 needs M, N, K <= {_A4W4_DIM_MAX} and batch <= {_INT32_MAX} "
+            f"(int32 kernel arguments), got M={M} N={N} K={K} batch={batch}"
+        )
+
+
 @lru_cache(maxsize=4096)
 def _a4w4_plan(
     arch: str, cu_num: int, kid: int, M: int, N: int, K: int, batch: int, split_k: int
 ) -> tuple[int, int]:
     """Return (ABI split_k, fp32 workspace elements; 0 = none) for one launch."""
+    _check_a4w4_shape(M, N, K, batch)
     inst = get_kernel_instance(arch, A4W4_FAMILY, kid, torch.bfloat16, cu_num=cu_num)
     if inst is None:
         raise ValueError(
@@ -105,6 +142,12 @@ def _a4w4_plan(
         if S == 1:
             return 1, 0
         padded = _cdiv(M, inst.B_M) * inst.B_M * _cdiv(N, inst.B_N) * inst.B_N
+        if 4 * S * batch * padded > _SPLITK_PARTIAL_BYTES_MAX:
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: split_k={S} needs {4 * S * batch * padded} "
+                f"bytes of fp32 partials, over the {_SPLITK_PARTIAL_BYTES_MAX} the "
+                "split-K reduce kernel addresses; lower split_k or do not split K"
+            )
         return S, _SMALL_WS_HEADER_NUMEL + S * batch * padded
     if inst.co_variant == "nob" and (M % inst.B_M or N % inst.B_N):
         raise ValueError(
@@ -112,6 +155,11 @@ def _a4w4_plan(
         )
     if split_k > 1:
         raise ValueError(f"OPUS a4w4 kid {kid} does not split K (split_k={split_k})")
+    if _cdiv(M, inst.B_M) * _cdiv(N, inst.B_N) * batch > _INT32_MAX:
+        raise ValueError(
+            f"OPUS a4w4 kid {kid}: M={M} N={N} batch={batch} is more than "
+            f"{_INT32_MAX} tiles"
+        )
     return 1, 0
 
 
@@ -212,6 +260,16 @@ def _validate_a4w4_public_contract(
         raise ValueError("OPUS family a4w4 does not support bias")
 
 
+def _as_int(name: str, value) -> int:
+    """``value`` as an int; a float (which int() would truncate) is an error."""
+    try:
+        return operator.index(value)
+    except TypeError:
+        raise ValueError(
+            f"OPUS a4w4 {name} must be an integer, got {value!r}"
+        ) from None
+
+
 def gemm_afp4wfp4_opus(
     x: Tensor,
     w: Tensor,
@@ -222,38 +280,60 @@ def gemm_afp4wfp4_opus(
     kernelId: int | None = None,
     splitK: int | None = None,
 ) -> Tensor:
-    """OPUS counterpart of Triton ``gemm_afp4wfp4``: ``y = x @ w^T`` (gfx950).
+    """OPUS backend of the row-major A4W4 GEMM: ``y = x @ w^T`` (gfx950 CU256).
 
-    Same arguments as ``gemm_afp4wfp4`` (row-major ``x`` [M, K/2] / ``w``
-    [N, K/2] fp4x2 or uint8, row-major 1x32 e8m0 ``x_scales`` / ``w_scales``),
-    bf16 output only. ``kernelId=None`` picks
-    :func:`aiter.ops.opus.policy.a4w4_heuristic_kid`; ``splitK``
-    (small-tile kids 500-504 only): None / 0 / 1 = no split, S >= 2 splits K S
-    ways. 3D (batched) ``x`` / ``w`` / ``y`` are accepted too. Returns ``y``,
-    allocated when omitted.
+    One more backend next to Triton ``gemm_afp4wfp4``, not a replacement of it. It
+    takes the same operands: row-major ``x`` [M, K/2] / ``w`` [N, K/2] (fp4x2 or
+    uint8) and row-major 1x32 e8m0 ``x_scales`` / ``w_scales``; 3D (batched)
+    ``x`` / ``w`` / ``y`` are accepted too. What it does not take from the Triton
+    entry: ``dtype`` must be bf16 (or None), and there is no ``config``,
+    ``skip_reduce`` or ``backend`` -- the kernel is chosen by ``kernelId`` /
+    ``splitK`` instead.
+
+    ``kernelId=None`` picks :func:`aiter.ops.opus.policy.a4w4_heuristic_kid`
+    (among the kids that split K when ``splitK`` > 1). ``splitK`` (small-tile
+    kids 500-504 only): None / 0 / 1 = no split, S >= 2 splits K S ways. Both
+    must be integers. Returns ``y``, allocated when omitted.
     """
     if dtype not in (None, torch.bfloat16):
         raise ValueError(f"OPUS a4w4 GEMM supports bf16 output, got {dtype}")
+    for name, t in (("x", x), ("w", w)):
+        # .view(fp4x2) of a wider dtype would silently multiply K.
+        if t.dtype not in (dtypes.fp4x2, torch.uint8):
+            raise ValueError(
+                f"OPUS a4w4 GEMM needs fp4x2 or uint8 {name}, got {t.dtype}"
+            )
+        if t.dim() not in (2, 3):
+            raise ValueError(
+                f"OPUS a4w4 GEMM needs 2D or 3D {name}, got {tuple(t.shape)}"
+            )
+    kid = None if kernelId is None else _as_int("kernelId", kernelId)
+    split_k = 0 if splitK is None else _as_int("splitK", splitK)
+    if split_k < 0:
+        raise ValueError(f"OPUS a4w4 splitK must be >= 0, got {split_k}")
     x3 = (x if x.dim() == 3 else x.unsqueeze(0)).view(dtypes.fp4x2)
     w3 = (w if w.dim() == 3 else w.unsqueeze(0)).view(dtypes.fp4x2)
     batch, M, K2 = map(int, x3.shape)
     N = int(w3.shape[1])
+    _check_a4w4_shape(M, N, 2 * K2, batch)
     if y is None:
         shape = (M, N) if x.dim() == 2 else (batch, M, N)
         y = torch.empty(shape, device=x.device, dtype=torch.bfloat16)
-    if kernelId is None:
+    if kid is None:
         from .policy import a4w4_heuristic_kid
 
         gfx, cu_num = _device_arch_and_cu(x.device)
-        kernelId = a4w4_heuristic_kid(M, N, 2 * K2, batch, gfx=gfx, cu_num=cu_num)
+        kid = a4w4_heuristic_kid(
+            M, N, 2 * K2, batch, gfx=gfx, cu_num=cu_num, split_k=split_k
+        )
     _launch_a4w4_bmm(
         x3,
         w3,
         y if y.dim() == 3 else y.unsqueeze(0),
         x_scales,
         w_scales,
-        kid=int(kernelId),
-        split_k=int(splitK or 0),
+        kid=kid,
+        split_k=split_k,
     )
     return y
 

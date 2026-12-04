@@ -676,17 +676,28 @@ def check_plain_large_offset(kid=100, M=65792, N=32768, K=256):
 
 def check_plain_co_images():
     """The committed a4w4 .co images are the ones gen_co/gfx950/a4w4/build_info.json
-    records: same kids and entry symbols as co_kernels_gfx950_a4w4.json, same sha256."""
+    records (same kids and entry symbols as co_kernels_gfx950_a4w4.json, same sha256),
+    and they were built from the pipeline headers of this tree (source_sha256)."""
     from csrc.opus_gemm.opus_gemm_common import (
         A4W4_CO_DIR,
         A4W4_CO_JSON,
+        A4W4_CO_PIPELINE_HEADER,
         a4w4_co_kernels_declared,
         a4w4_co_kernels_list,
+        co_source_sha256,
     )
 
     image_dir = os.path.join(os.path.dirname(A4W4_CO_JSON), A4W4_CO_DIR)
     with open(os.path.join(image_dir, "build_info.json")) as f:
-        built = {entry["kid"]: entry for entry in json.load(f)["kernels"]}
+        info = json.load(f)
+    built = {entry["kid"]: entry for entry in info["kernels"]}
+    # The image hashes below only compare two committed files; this ties them to the
+    # source: a pipeline / traits header edit without a rebuild changes the hash.
+    assert co_source_sha256(A4W4_CO_PIPELINE_HEADER) == info["source_sha256"], (
+        f"{A4W4_CO_PIPELINE_HEADER} (or a header it includes) changed since the a4w4 "
+        ".co images were built; rebuild with gen_co/build_co.py --arch gfx950 "
+        "--family a4w4"
+    )
     declared = {kid: k.name for kid, k in a4w4_co_kernels_declared.items()}
     assert {kid: entry["symbol"] for kid, entry in built.items()} == declared
     assert set(a4w4_co_kernels_list) == set(declared), "a declared .co image is missing"
@@ -697,6 +708,116 @@ def check_plain_co_images():
             f"kid {kid}: {entry['symbol']}.co does not match build_info.json; "
             "rebuild with gen_co/build_co.py --arch gfx950 --family a4w4"
         )
+
+
+def _raises(match, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except ValueError as e:
+        assert match in str(e), f"expected {match!r} in the error, got: {e}"
+        return
+    raise AssertionError(f"expected a ValueError with {match!r}")
+
+
+def check_plain_python_contract():
+    """What gemm_afp4wfp4_opus and a4w4_heuristic_kid reject or select before any
+    launch: illegal shapes, operand dtypes, non-integer ids, split-K candidates and
+    the 32-bit limits of the split-K reduce path. Nothing here runs a kernel."""
+    from aiter.ops.opus.gemm_op_a4w4 import _a4w4_plan, gemm_afp4wfp4_opus
+    from aiter.ops.opus.policy import a4w4_heuristic_kid
+    from csrc.opus_gemm.opus_gemm_common import get_registry
+
+    gfx, cu = get_gfx(), get_cu_num()
+    pick = functools.partial(a4w4_heuristic_kid, gfx=gfx, cu_num=cu)
+    plan = functools.partial(_a4w4_plan, gfx, cu)
+    kids = get_registry("a4w4", gfx, cu)
+    small = "a4w4_mxfp4_nt_small"
+
+    # The heuristic picks a kid that splits K whenever split_k > 1, and the plan
+    # accepts its pick (the unsplit pick of the first shape is a .co kid).
+    assert kids[pick(1000, 7168, 1024, 1)].kernel_tag != small
+    for M, N, K, S in [
+        (1000, 7168, 1024, 2),
+        (1000, 7168, 1024, 4),
+        (7, 264, 4096, 16),
+        (300, 264, 512, 2),
+        (4096, 4096, 8192, 3),
+    ]:
+        kid = pick(M, N, K, 1, split_k=S)
+        assert kids[kid].kernel_tag == small, f"kid {kid} does not split K"
+        assert plan(kid, M, N, K, 1, S)[0] == S
+    _raises("splits K=512 3 ways", pick, 100, 64, 512, 1, split_k=3)
+
+    # Illegal shapes fail in Python, in the heuristic and for an explicit kid.
+    for M, N, K, match in [
+        (1, 8, 257, "multiple of 256"),
+        (1, 1, 256, "multiple of 8"),
+        (1, 12, 256, "multiple of 8"),
+        (0, 8, 256, "M >= 1"),
+        (1, 8, 0, "multiple of 256"),
+        (1, 8, 2**31, "int32"),
+        (2**31, 8, 256, "int32"),
+    ]:
+        _raises(match, pick, M, N, K, 1)
+        _raises(match, plan, 500, M, N, K, 1, 0)
+
+    # Split-K partials the reduce kernel cannot address (4 * S * M * N >= 2^32).
+    _raises("split-K reduce", plan, 503, 32768, 16384, 512, 1, 2)
+    _raises("split-K reduce", plan, 503, 32769, 65536, 512, 1, 2)
+    assert plan(503, 16384, 16384, 512, 1, 2)[0] == 2
+
+    # Operand dtype and id types, checked before the fp4x2 view / int().
+    M, N, K = 32, 64, 256
+    xq, xs = _quant_plain(1, M, K, dtypes.bf16)
+    wq, ws = _quant_plain(1, N, K, dtypes.bf16)
+    args = (xq[0], wq[0], xs[0], ws[0])
+    bf16_x = torch.zeros((M, K // 2), dtype=torch.bfloat16)
+    _raises("fp4x2 or uint8 x", gemm_afp4wfp4_opus, bf16_x, *args[1:])
+    _raises("fp4x2 or uint8 w", gemm_afp4wfp4_opus, xq[0], bf16_x, xs[0], ws[0])
+    _raises("kernelId must be an integer", gemm_afp4wfp4_opus, *args, kernelId=500.5)
+    _raises("splitK must be an integer", gemm_afp4wfp4_opus, *args, splitK=2.7)
+    _raises("bf16 output", gemm_afp4wfp4_opus, *args, dtype=torch.float16)
+    # uint8 operands are the same bytes as fp4x2.
+    ref = gemm_afp4wfp4_opus(*args)
+    out = gemm_afp4wfp4_opus(
+        xq[0].view(torch.uint8), wq[0].view(torch.uint8), xs[0], ws[0]
+    )
+    assert torch.equal(ref, out)
+
+    # CU128 keeps an empty table on purpose; the error says so.
+    _raises(
+        "CU256 only", a4w4_heuristic_kid, 256, 256, 256, 1, gfx="gfx950", cu_num=128
+    )
+
+
+@benchmark()
+def test_gemm_plain_splitk_heuristic(M, N, K, split_k):
+    """gemm_afp4wfp4_opus with splitK and no kernelId: the heuristic's split-capable
+    pick, against the torch reference."""
+    from aiter.ops.opus.gemm_op_a4w4 import gemm_afp4wfp4_opus
+    from aiter.ops.opus.policy import a4w4_heuristic_kid
+
+    dtype = dtypes.bf16
+    xq, xs = _quant_plain(1, M, K, dtype)
+    wq, ws = _quant_plain(1, N, K, dtype)
+    ref = _ref_plain(xq, wq, xs, ws, dtype)
+    y = torch.full((M, N), float("nan"), dtype=dtype)
+    _, us = run_perftest(
+        lambda: gemm_afp4wfp4_opus(xq[0], wq[0], xs[0], ws[0], y=y, splitK=split_k)
+    )
+    kid = a4w4_heuristic_kid(
+        M, N, K, 1, gfx=get_gfx(), cu_num=get_cu_num(), split_k=split_k
+    )
+    err = _check_plain(f"heuristic kid {kid} splitK {split_k}", ref[0], y)
+    return {"kid": kid, "us": us, "err": err}
+
+
+# gemm_afp4wfp4_opus(splitK=S) without a kernelId: (M, N, K, S).
+PLAIN_SPLITK_HEURISTIC_CASES = [
+    (1000, 7168, 1024, 2),  # unsplit, the heuristic picks a .co kid here
+    (7, 264, 4096, 4),
+    (300, 264, 1280, 3),
+]
 
 
 def tuned_shapes():
@@ -928,6 +1049,17 @@ def main():
         df = pd.DataFrame([test_gemm_plain_kid(*case) for case in PLAIN_KID_CASES])
         aiter.logger.info(
             "gemm_a4w4 plain kids summary (markdown):\n%s", df.to_markdown(index=False)
+        )
+        check_plain_python_contract()
+        df = pd.DataFrame(
+            [
+                test_gemm_plain_splitk_heuristic(*case)
+                for case in PLAIN_SPLITK_HEURISTIC_CASES
+            ]
+        )
+        aiter.logger.info(
+            "gemm_a4w4 plain split-K heuristic summary (markdown):\n%s",
+            df.to_markdown(index=False),
         )
         check_plain_large_offset()
         df = pd.DataFrame(

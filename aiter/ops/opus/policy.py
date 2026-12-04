@@ -40,6 +40,7 @@ from ..gemm_op_common import (
     with_mxscale_w_scale_block,
 )
 from ._arch import GFX942, GFX950, GFX1250
+from .gemm_op_a4w4 import _check_a4w4_shape
 from .launch_plan import (
     A16W16LaunchPlan,
     _get_cached_a8w8_mxscale_bmm_plan,
@@ -1064,9 +1065,12 @@ def resolve_a8w8_mxscale_bmm_plan(
 
 @lru_cache(maxsize=4096)
 def a4w4_heuristic_kid(
-    M: int, N: int, K: int, batch: int, *, gfx: str, cu_num: int
+    M: int, N: int, K: int, batch: int, *, gfx: str, cu_num: int, split_k: int = 0
 ) -> int:
     """Kid the OPUS a4w4 layout="plain" (row-major MXFP4) GEMM runs for a shape.
+
+    The shape must be one the family runs (M >= 1, N % 8 == 0, K % 256 == 0):
+    anything else raises here, before a kid is picked.
 
     M <= 64: the small-tile pipeline (B_M need not cover M; more M blocks beat a
     taller tile): 16x32 KS2 (500) for M <= 32, else 32x32 KS2 (501).
@@ -1081,22 +1085,40 @@ def a4w4_heuristic_kid(
       The .co model underestimates by ~30-40% at one round, so the small-tile
       estimate is compared against 1.4x the .co one (fit over M = 80..1024 and
       six (N, K): regret vs the fastest kid mean 1.003, max 1.06).
+
+    ``split_k`` > 1 (the caller splits K that many ways): only the small-tile kids
+    split K, so the .co kids are not candidates. Their estimate then counts
+    split_k blocks per tile, each over K / split_k; this extension of the model is
+    not calibrated (the fit above is for unsplit launches).
     """
+    _check_a4w4_shape(M, N, K, batch)
     kids = get_registry("a4w4", gfx, cu_num)
     if not kids:
-        raise ValueError(f"no OPUS a4w4 kernels for {gfx}/{cu_num}")
-    if M <= 64:
-        smalls = sorted(
-            k for k, i in kids.items() if i.kernel_tag == "a4w4_mxfp4_nt_small"
+        raise ValueError(
+            f"no OPUS a4w4 kernels are registered for {gfx} with {cu_num} CUs: the "
+            "family is built and its heuristic calibrated for gfx950 CU256 only"
         )
+    S = max(1, split_k)
+    # A small-tile kid splits K at most K / B_K ways.
+    smalls = {
+        k: i
+        for k, i in kids.items()
+        if i.kernel_tag == "a4w4_mxfp4_nt_small" and K // i.B_K >= S
+    }
+    if S > 1 and not smalls:
+        raise ValueError(
+            f"no OPUS a4w4 kid splits K={K} {S} ways on {gfx}/{cu_num} "
+            "(a kid splits K at most K / 256 ways)"
+        )
+    if M <= 64:
         want = 500 if M <= 32 else 501
         if want in smalls:
             return want
         if smalls:
-            return smalls[0]
+            return min(smalls)
     best, best_cost = None, float("inf")
     for kid, inst in sorted(kids.items()):
-        if inst.kernel_tag != "a4w4_mxfp4_nt_co":
+        if inst.kernel_tag != "a4w4_mxfp4_nt_co" or S > 1:
             continue
         # "np": one tile per block; "" / "nob": persistent ("nob": no M/N boundary).
         boundary = inst.co_variant != "nob"
@@ -1123,16 +1145,19 @@ def a4w4_heuristic_kid(
         if cost < best_cost:
             best, best_cost = kid, cost
     best_cost *= _A4W4_PLAIN_CO_COST_SCALE
-    for kid, inst in sorted(kids.items()):
+    for kid, inst in sorted(smalls.items()):
         slope = _A4W4_PLAIN_SMALL_SLOPE.get((inst.B_M, inst.B_N))
-        if inst.kernel_tag != "a4w4_mxfp4_nt_small" or slope is None:
+        if slope is None:
             continue
-        tiles = -(-M // inst.B_M) * -(-N // inst.B_N) * batch
-        cost = 2.0 + -(-tiles // cu_num) * (inst.B_M + inst.B_N) * K * slope
+        blocks = -(-M // inst.B_M) * -(-N // inst.B_N) * batch * S
+        k_per = -(-(K // inst.B_K) // S) * inst.B_K  # K of one block
+        cost = 2.0 + -(-blocks // cu_num) * (inst.B_M + inst.B_N) * k_per * slope
         if cost < best_cost:
             best, best_cost = kid, cost
     if best is None:
-        raise ValueError(f"no OPUS a4w4 plain kernel applies to M={M} N={N} K={K}")
+        raise ValueError(
+            f"no OPUS a4w4 plain kernel applies to M={M} N={N} K={K} split_k={split_k}"
+        )
     return best
 
 

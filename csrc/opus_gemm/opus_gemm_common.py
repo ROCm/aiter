@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import sys
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -2700,6 +2701,47 @@ A4W4_CO_JSON = os.path.join(
     os.path.dirname(__file__), "gen_co", "co_kernels_gfx950_a4w4.json"
 )
 A4W4_CO_DIR = "gfx950/a4w4"
+# Device source of those images, relative to include/ (the stub build_co.py
+# compiles includes it; codegen's PIPELINE_HEADER_MAP names it for the tag).
+A4W4_CO_PIPELINE_HEADER = "gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_gfx950.cuh"
+
+_CXX_COMMENT_OR_LITERAL = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""", re.DOTALL
+)
+_QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
+
+
+def co_source_sha256(header):
+    """sha256 of a pipeline's device source: ``header`` (relative to include/) and
+    every header it includes by quotes, with comments and whitespace removed so
+    that only a code change alters it. The <opus/...> headers are not covered.
+    build_co.py records it in build_info.json; op_tests/test_gemm_a4w4.py
+    recomputes it, so images older than their headers fail the test.
+    """
+    import hashlib
+
+    include = os.path.join(os.path.dirname(os.path.abspath(__file__)), "include")
+    texts, todo = {}, [os.path.normpath(header)]
+    while todo:
+        rel = todo.pop()
+        if rel in texts:
+            continue
+        with open(os.path.join(include, rel)) as f:
+            text = f.read()
+        for name in _QUOTED_INCLUDE.findall(text):
+            # Quoted includes resolve next to the including file, then in include/.
+            beside = os.path.normpath(os.path.join(os.path.dirname(rel), name))
+            todo.append(
+                beside if os.path.exists(os.path.join(include, beside)) else name
+            )
+        code = _CXX_COMMENT_OR_LITERAL.sub(
+            lambda m: " " if m.group(0).startswith("/") else m.group(0), text
+        )
+        texts[rel] = "".join(code.split())
+    digest = hashlib.sha256()
+    for rel in sorted(texts):
+        digest.update(f"{rel}\0{texts[rel]}\0".encode())
+    return digest.hexdigest()
 
 _CO_DTYPE_BYTES = {
     "bf16_t": 2,

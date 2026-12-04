@@ -147,8 +147,10 @@ toolchain path and the ROCm install, so the file hash differs between machines.
 `build_info.json` also records `source_sha256`: the hash of
 `include/gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_gfx950.cuh` and the headers it
 includes by quotes, with comments and whitespace removed. It tells which headers
-the images were built from; nothing checks it automatically, and the `<opus/...>`
-headers are not part of it.
+the images were built from: `op_tests/test_gemm_a4w4.py` (`check_plain_co_images`)
+recomputes it with `opus_gemm_common.co_source_sha256` and fails when it differs,
+so a code change in those headers needs a rebuild of the images. The
+`<opus/...>` headers are not part of it.
 
 `<launcher_name>` is the same string three times over — the `.co` filename, the
 `extern "C"` kernel symbol inside it, and the host launcher symbol — because all

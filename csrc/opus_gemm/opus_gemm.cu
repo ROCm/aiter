@@ -19,6 +19,7 @@
 #include "opus_gemm_manifest.h"                    // a8w8 launcher symbols
 #include "opus_gemm_utils.cuh"                     // bf16_t / fp32_t
 
+#include <cstdint>
 #include <optional>
 
 #ifndef OPUS_A8W8_DISPATCH_KERNEL_TYPES_DEFINED
@@ -542,6 +543,12 @@ void opus_gemm_a4w4_launch(
               entry, ": K must be a multiple of 256 (got K=", K, ")");
   AITER_CHECK(N % 8 == 0 && N > 0,
               entry, ": N must be a multiple of 8 (got N=", N, ")");
+  // The launchers and kernels hold M / N / K (and M / N rounded up to a tile of at
+  // most 256) and batch in int.
+  constexpr int64_t dim_max = INT32_MAX - 255;
+  AITER_CHECK(M <= dim_max && N <= dim_max && K <= dim_max && batch <= INT32_MAX,
+              entry, ": M, N, K must be <= ", dim_max, " and batch <= ", INT32_MAX,
+              " (got M=", M, " N=", N, " K=", K, " batch=", batch, ")");
   auto check_scale = [&](const aiter_tensor_t& s, int64_t rows, const char* name) {
     AITER_CHECK(s.element_size() == 1, entry, ": ", name, " must be e8m0 (1 byte)");
     AITER_CHECK(s.dim() == 2 || (s.dim() == 3 && s.size(0) == batch),

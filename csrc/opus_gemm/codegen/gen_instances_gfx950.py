@@ -4,7 +4,7 @@
 
 import os
 
-from opus_gemm_common import OpusGemmInstance
+from opus_gemm_common import A4W4_CO_PIPELINE_HEADER, OpusGemmInstance
 
 from codegen.common import (
     WARP_SIZE,
@@ -17,7 +17,7 @@ from codegen.common import (
 # ---------------- gfx950 arch-override maps ----------------
 
 PIPELINE_HEADER_MAP = {
-    "a4w4_mxfp4_nt_co": "gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_gfx950.cuh",
+    "a4w4_mxfp4_nt_co": A4W4_CO_PIPELINE_HEADER,
     "a4w4_mxfp4_nt_small": "gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_small_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "gfx950/opus_bmm_pipeline_mxscale_compact_gfx950.cuh",
@@ -3223,7 +3223,8 @@ _A4W4_KARGS = """
     static_assert(std::is_same<D_C, bf16_t>::value, "a4w4 writes bf16");
     const int batch = XQ.size(0);
     const int M = XQ.size(1);
-    const int K = XQ.size(2) * 2;  // fp4x2: two elements per byte
+    // fp4x2: two elements per byte. opus_gemm_a4w4_launch bounds M / N / K to int.
+    const int K = (int)(XQ.size(2) * 2);
     const int N = WQ.size(1);
     const int sf_cols_a = x_scale.size(-1), sf_cols_b = w_scale.size(-1);
     const int sf_rows_a = x_scale.dim() == 3 ? x_scale.size(1) : x_scale.size(0) / batch;
@@ -3294,6 +3295,7 @@ def gen_a4w4_co_instance(
 #include "{traits_header}"
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
 #include <algorithm>
+#include <cstdint>
 #include "opus_gemm_common.cuh"
 #include "gfx950/opus_co_launch_gfx950.cuh"
 template <typename D_C>
@@ -3301,7 +3303,9 @@ void
 {k.name}{_A4W4_PARAMS}
 {{{kargs_code}
     AITER_CHECK(splitK <= 1, "{k.name} does not split K (splitK=", splitK, ")");{nob_check}
-    const int tiles = ((M + {k.B_M} - 1) / {k.B_M}) * ((N + {k.B_N} - 1) / {k.B_N}) * batch;
+    const int64_t tiles64 = (int64_t)((M + {k.B_M} - 1) / {k.B_M}) * ((N + {k.B_N} - 1) / {k.B_N}) * batch;
+    AITER_CHECK(tiles64 <= INT32_MAX, "{k.name}: ", tiles64, " tiles exceed int32 (M=", M, " N=", N, " batch=", batch, ")");
+    const int tiles = (int)tiles64;
     const int grid_x = {grid};
     kargs.grid_blocks = grid_x;
     static AiterAsmKernelFast& kernel = opus_gfx950_co::co_kernel("{k.name}", "{k.name}.co", "{A4W4_CO_DIR}");
@@ -3362,6 +3366,11 @@ void
     AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
     const int padded_m = tm * {bm}, padded_n = tn * {bn};
     const size_t partial_numel = (size_t)S * batch * padded_m * padded_n;
+    // splitk_reduce_kernel addresses the partials (and, smaller, Y) through 32-bit
+    // buffer ranges and int element indices.
+    AITER_CHECK(partial_numel * sizeof(float) <= UINT32_MAX,
+                "{k.name}: splitK=", S, " needs ", partial_numel * sizeof(float),
+                " bytes of fp32 partials, over the 4 GiB the split-K reduce kernel addresses");
     char* ws = static_cast<char*>(opus_validate_workspace(
         workspace.value(), XQ, AITER_DTYPE_fp32, 64 + partial_numel, 256, "{k.name}"));
     // opus_splitk_ws_handle::ptr (the kernel does not read .bytes), as two dword

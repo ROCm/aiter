@@ -69,7 +69,8 @@ toolchain and ROCm install, differs between machines); ``--opus-include`` select
 it builds against (default: this tree's ``csrc/include``). ``build_info.json``
 records ``source_sha256``, the comment- and whitespace-insensitive hash of the
 pipeline header and the headers it includes by quotes, i.e. which headers the
-images were built from::
+images were built from; ``op_tests/test_gemm_a4w4.py`` recomputes it, so a header
+change without a rebuild fails the test::
 
     python3 csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a4w4 \\
         --llvm-bin /path/to/pin-toolchain/bin --opus-include /path/to/csrc/include
@@ -107,8 +108,10 @@ from codegen.gen_instances_gfx1250 import (
 # kid), and this script exists to create exactly those files.
 from opus_gemm_common import (
     A4W4_CO_DIR,
+    A4W4_CO_PIPELINE_HEADER,
     a4w4_co_kernels_declared,
     a4w4_co_traits_args,
+    co_source_sha256,
     gfx950_co_kernels_declared,
     gfx1250_4wave_co_kernels_declared,
 )
@@ -862,42 +865,6 @@ extern "C" __global__ __launch_bounds__({lb_threads}, {lb_waves}) void {symbol}(
 """
 
 
-_CXX_COMMENT_OR_LITERAL = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""", re.DOTALL
-)
-_QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
-
-
-def _source_sha256(header):
-    """sha256 of a pipeline's device source: ``header`` (relative to include/) and
-    every header it includes by quotes, with comments and whitespace removed so
-    that only a code change alters it. The <opus/...> headers are not covered.
-    Recorded in build_info.json to tell which headers the images were built from.
-    """
-    include = os.path.join(_OPUS_GEMM_DIR, "include")
-    texts, todo = {}, [os.path.normpath(header)]
-    while todo:
-        rel = todo.pop()
-        if rel in texts:
-            continue
-        with open(os.path.join(include, rel)) as f:
-            text = f.read()
-        for name in _QUOTED_INCLUDE.findall(text):
-            # Quoted includes resolve next to the including file, then in include/.
-            beside = os.path.normpath(os.path.join(os.path.dirname(rel), name))
-            todo.append(
-                beside if os.path.exists(os.path.join(include, beside)) else name
-            )
-        code = _CXX_COMMENT_OR_LITERAL.sub(
-            lambda m: " " if m.group(0).startswith("/") else m.group(0), text
-        )
-        texts[rel] = "".join(code.split())
-    digest = hashlib.sha256()
-    for rel in sorted(texts):
-        digest.update(f"{rel}\0{texts[rel]}\0".encode())
-    return digest.hexdigest()
-
-
 def build_one_a4w4(k, args, llvm_bin, workdir):
     """Build one gfx950 a4w4 entry: device-only clang++ on the pin toolchain."""
     from codegen import gen_instances_gfx950 as gfx950
@@ -1195,9 +1162,8 @@ def main():
         del info["hipcc"]
         info["common_flags"] = [*_A4W4_FLAGS, "-cuid=<symbol>"]
         info["opus_include"] = os.path.abspath(args.opus_include)
-        from codegen.gen_instances_gfx950 import PIPELINE_HEADER_MAP
-
-        info["source_sha256"] = _source_sha256(PIPELINE_HEADER_MAP["a4w4_mxfp4_nt_co"])
+        # op_tests/test_gemm_a4w4.py fails once the headers no longer hash to this.
+        info["source_sha256"] = co_source_sha256(A4W4_CO_PIPELINE_HEADER)
     info_path = os.path.join(args.out_dir, "build_info.json")
     with open(info_path, "w") as f:
         json.dump(info, f, indent=2, sort_keys=True)
