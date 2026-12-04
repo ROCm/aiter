@@ -1418,6 +1418,7 @@ def _moe_gemm_a4w4_prefill(
     repr=_moe_gemm_a4w4_decode_repr,
 )
 def _moe_gemm_a4w4_decode(
+    ExptData,
     Y,
     stride_y_m,
     stride_y_n,
@@ -1448,7 +1449,6 @@ def _moe_gemm_a4w4_decode(
     ExptHist,
     ExptOffs,
     ExptOffsSum,
-    ExptData,
     # true grid size
     grid_m,
     grid_n,
