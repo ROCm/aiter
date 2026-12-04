@@ -2423,7 +2423,17 @@ namespace py = pybind11;
           py::arg("kv_nope"),                        \
           py::arg("kv_aux"),                         \
           py::arg("cos_cache") = std::nullopt,       \
-          py::arg("sin_cache") = std::nullopt);
+          py::arg("sin_cache") = std::nullopt);      \
+    m.def("mla_nvfp4_prefill_update_cache",          \
+          &aiter::mla_nvfp4_prefill_update_cache,    \
+          py::arg("k_nope"),                         \
+          py::arg("k_rope"),                         \
+          py::arg("gather"),                         \
+          py::arg("page_ids"),                       \
+          py::arg("tile_ids"),                       \
+          py::arg("valid_tokens"),                   \
+          py::arg("kv_nope"),                        \
+          py::arg("kv_aux"));
 
 #define SMOOTHQUANT_PYBIND                      \
     m.def("smoothquant_fwd", &smoothquant_fwd); \
