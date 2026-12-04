@@ -666,11 +666,12 @@ def make_combine_kernel(
         addr_inp_packed_recv_x: fx.Int64,  # expert-major token buffer
         addr_inp_disp_tok_map: fx.Int64,  # dispTokToEpSlotMap (i64[max_recv * top_k])
         addr_inp_disp_wts: fx.Int64,  # dispatch output weights (f32[max_recv * top_k])
+        cur_rank_num_token: fx.Int32,  # local token count m_local; Stage-3 loop bound
+        i32_rank: fx.Int32,
+        # Last, so the other arguments keep their offsets in kernels without the norm.
         addr_route_wts: fx.Int64,  # post_norm route weights (f32[cur_tok * k])
         addr_norm_gain: fx.Int64,  # post_norm weight (bf16[hidden_dim])
         norm_eps: fx.Float32,  # post_norm epsilon
-        cur_rank_num_token: fx.Int32,  # local token count m_local; Stage-3 loop bound
-        i32_rank: fx.Int32,
     ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -1463,11 +1464,11 @@ def make_combine_jit(
         addr_inp_packed_recv_x: fx.Int64,
         addr_inp_disp_tok_map: fx.Int64,
         addr_inp_disp_wts: fx.Int64,
+        cur_rank_num_token: fx.Int32,
+        i32_rank: fx.Int32,
         addr_route_wts: fx.Int64,
         addr_norm_gain: fx.Int64,
         norm_eps: fx.Float32,
-        cur_rank_num_token: fx.Int32,
-        i32_rank: fx.Int32,
         stream: Stream = Stream(None),  # noqa: B008
     ):
         kernel(
@@ -1489,11 +1490,11 @@ def make_combine_jit(
             addr_inp_packed_recv_x,
             addr_inp_disp_tok_map,
             addr_inp_disp_wts,
+            cur_rank_num_token,
+            i32_rank,
             addr_route_wts,
             addr_norm_gain,
             norm_eps,
-            cur_rank_num_token,
-            i32_rank,
         ).launch(
             grid=(block_num, 1, 1),
             block=(warp_num_per_block * 64, 1, 1),

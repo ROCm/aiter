@@ -2681,9 +2681,9 @@ def compile_mega_moe_stage1(
         s2_cumsum: fx.Int64, s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64,
         s2_trb: fx.Int64, s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64,
         c_comb_inp: fx.Int64, c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64,
-        s2_scale_stage: fx.Int64, c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, c_cur_tok: fx.Int32,
-        c_row_nbytes: fx.Int32,
-        i32_rank: fx.Int32,
+        s2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32,
+        # Last, so the other arguments keep their offsets in kernels without the norm.
+        c_norm_gain: fx.Int64, c_norm_eps: fx.Float32,
     ):
         tid = fx.thread_idx.x
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
@@ -3771,17 +3771,16 @@ def compile_mega_moe_stage1(
         s2_cumsum: fx.Int64, s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64,
         s2_trb: fx.Int64, s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64,
         c_comb_inp: fx.Int64, c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64,
-        s2_scale_stage: fx.Int64, c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, c_cur_tok: fx.Int32,
-        c_row_nbytes: fx.Int32,
-        i32_rank: fx.Int32, stream: fx.Stream,
+        s2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32,
+        c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, stream: fx.Stream,
     ):
         kernel(
             out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
             addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc, addr_parity, addr_expected,
             addr_mtile_ctr, s2_aq, s2_ascale, s2_bq, s2_bscale, s2_eids, s2_cumsum, s2_max_expert_tiles,
             s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready,
-            c_comb_inp, c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_norm_gain, c_norm_eps, c_cur_tok,
-            c_row_nbytes, i32_rank, value_attrs={
+            c_comb_inp, c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
+            c_norm_gain, c_norm_eps, value_attrs={
                 "rocdl.waves_per_eu": waves_per_eu_hint,
                 "rocdl.flat_work_group_size": f"{TOTAL_THREADS},{TOTAL_THREADS}",
             },
@@ -3799,8 +3798,9 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
     w1_gate_up_separated=False):
     """The persistent kernel's launcher and its fused Stage2/Combine launch arguments.
 
-    Returns ``(launch, fused, combine_cur_tok, combine_row_nbytes)``: ``fused`` are the i64 addresses that
-    follow ``addr_expected`` and the f32 post-norm epsilon; the two Combine i32 follow them. ``launch`` is
+    Returns ``(launch, fused, combine_cur_tok, combine_row_nbytes, norm)``: ``fused`` are the i64 addresses
+    that follow ``addr_expected``, the two Combine i32 and the rank follow them, and ``norm`` (the post-norm
+    weight address and epsilon) comes last, so other kernels' arguments keep their offsets. ``launch`` is
     compile_mega_moe_stage1's ``lazy`` handle: pass it to ``_run_compiled`` or ``_preload_compiled`` only.
     """
     if len(fused_args) != 14:
@@ -3822,23 +3822,21 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
         a_dtype=a_dtype, w1_gate_up_separated=bool(w1_gate_up_separated),
         **({"shared_add": True} if shared_add else {}),
     )
-    fused = (
-        fx.Int64(int(mtile_ctr)), *[fx.Int64(int(v)) for v in s2_args], *[fx.Int64(int(v)) for v in c_args[:6]],
-        fx.Float32(float(c_args[6])),
-    )
-    return launch, fused, int(c_args[7]), fx.Int32(int(c_args[8]))
+    fused = (fx.Int64(int(mtile_ctr)), *[fx.Int64(int(v)) for v in s2_args], *[fx.Int64(int(v)) for v in c_args[:5]])
+    norm = (fx.Int64(int(c_args[5])), fx.Float32(float(c_args[6])))
+    return launch, fused, int(c_args[7]), fx.Int32(int(c_args[8])), norm
 
 
 def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale,
     tokens, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc,
     addr_parity, addr_expected, stream, *, rank, preload=False, **config):
     """Compile (cached) and launch the persistent kernel; ``config`` is bind_mega_moe_stage1's."""
-    launch, fused, c_cur_tok, c_row_nbytes = bind_mega_moe_stage1(**config)
+    launch, fused, c_cur_tok, c_row_nbytes, norm = bind_mega_moe_stage1(**config)
     # preload: compile and load without dispatching (AOT bundles).
     (_preload_compiled if preload else _run_compiled)(
         launch, out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale,
         tokens, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc,
-        addr_parity, addr_expected, *fused, fx.Int32(c_cur_tok), c_row_nbytes, fx.Int32(rank), stream,
+        addr_parity, addr_expected, *fused, fx.Int32(c_cur_tok), c_row_nbytes, fx.Int32(rank), *norm, stream,
     )
 # fmt: on
 
@@ -4344,13 +4342,13 @@ class LargeMRuntime:
                 bound = self._launch_cache[key] = self._bind_fused_launch(
                     config, shared_add=comb_out is not None, norm_args=norm_args
                 )
-            launch, head, tail, c_row_nbytes, tile_m = bound
+            launch, head, tail, c_row_nbytes, norm, tile_m = bound
             if comb_out is not None:
                 tail = (*tail[:_TAIL_COMB_OUT], fx.Int64(comb_out.data_ptr()), *tail[_TAIL_COMB_OUT + 1:])
             _run_compiled(
                 launch, *head, fx.Int32(cur_tok), fx.Int64(x.data_ptr()), fx.Int64(topk_ids.data_ptr()),
                 fx.Int64(wts.data_ptr()), fx.Int64(scales.data_ptr()), *tail, fx.Int32(cur_tok), c_row_nbytes,
-                fx.Int32(self.rank), stream,
+                fx.Int32(self.rank), *norm, stream,
             )
             self._s1_active_tile_m = tile_m
             return
@@ -4383,13 +4381,13 @@ class LargeMRuntime:
         self._s1_active_tile_m = s1.sort_block_m
 
     def _bind_fused_launch(self, config, shared_add=False, norm_args=(0, 0.0)):
-        """(launch, leading args, args after the inputs, combine row stride, tile_m) of the active slot,
-        weights and post-GEMM2 RMSNorm (weight address, eps); the same arguments the _s1_mega call below passes."""
+        """(launch, leading args, args after the inputs, combine row stride, norm args, tile_m) of the active
+        slot, weights and post-GEMM2 RMSNorm (weight address, eps); the same arguments the _s1_mega call passes."""
         s1, fused_kw = self._fused_all_kwargs(0, config, norm_args)
         if shared_add:
             fused_kw["shared_add"] = True
         # fmt: off
-        launch, fused, _, c_row_nbytes = bind_mega_moe_stage1(
+        launch, fused, _, c_row_nbytes, norm = bind_mega_moe_stage1(
             model_dim=self.model_dim, inter_dim=self.inter_dim,
             experts_per_rank=self.epr, fuse_npes=self.world_size, fuse_topk=self.topk,
             fuse_cap=self._s1_cap, fuse_mtpr=self.mtpr, fuse_scale_dim=self._s1_scale_dim, num_cu=self._s1_num_cu,
@@ -4410,7 +4408,7 @@ class LargeMRuntime:
             fx.Int64(self._s1_disp.data_ptr()),
         )
         tail = (fx.Int64(self._s1_epoch_parity.data_ptr()), fx.Int64(self._s1_epoch_expected.data_ptr()), *fused)
-        return launch, head, tail, c_row_nbytes, s1.sort_block_m
+        return launch, head, tail, c_row_nbytes, norm, s1.sort_block_m
 
     def quantize(self, x_bf16):
         if x_bf16.shape[0] == 0:

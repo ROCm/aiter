@@ -1426,11 +1426,11 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 *tail,
                 fx.Int64(prx_ptr),
                 *std,
+                cur_tok,
+                self._fx_rank,
                 fx.Int64(route_wts_ptr),
                 fx.Int64(norm_gain_ptr),
                 fx.Float32(norm_eps),
-                cur_tok,
-                self._fx_rank,
                 stream,
             )
         else:
@@ -1441,11 +1441,11 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 *tail,
                 prx_ptr,
                 *std,
+                cur_tok,
+                self._fx_rank,
                 route_wts_ptr,
                 norm_gain_ptr,
                 fx.Float32(norm_eps),
-                cur_tok,
-                self._fx_rank,
                 stream,
             )
 
@@ -1803,11 +1803,11 @@ class FlyDSLDispatchCombineIntraNodeOp:
             *tail,
             fx.Int64(0),
             *std,
+            _cur_tok,
+            self._fx_rank,
             fx.Int64(0),
             fx.Int64(0),
             fx.Float32(0.0),
-            _cur_tok,
-            self._fx_rank,
             torch.cuda.current_stream(),
         )
         self._comb_compiled_cache[key] = compiled
