@@ -367,7 +367,7 @@ gemm2_kernels_dict = {
 bit8_list = ["F8", "I8", "f8", "i8"]
 bit16_list = ["B16", "F16", "b16", "f16"]
 bit4_list = ["I4", "i4", "FP4X2", "fp4x2"]
-QuantType_list = [3, 4]
+QuantType_list = [4]
 
 
 def get_kernels_tag(
@@ -390,6 +390,9 @@ def get_kernels_tag(
             tag = "a16w16_gfx950"
         else:
             tag = "a16w16"
+    elif Adtype in bit8_list and Bdtype in bit8_list and QuantType == 3:
+        # per_1x32 (one e8m0 scale per 32 values): no 8-bit table reads these scales.
+        tag = None
     elif (
         Adtype in bit8_list
         and Bdtype in bit8_list
@@ -436,7 +439,9 @@ def get_gemm1_kernels_list(
 ) -> list:
     tag = get_kernels_tag(Adtype, Bdtype, QuantType, preshuffle, arch)
     if tag is None:
-        raise ValueError(f"Unsupported data type combination: {Adtype}, {Bdtype}")
+        raise ValueError(
+            f"Unsupported data type combination: {Adtype}, {Bdtype}, quant {QuantType}"
+        )
     kernels_list = {k: copy.deepcopy(v) for k, v in gemm1_kernels_dict[tag].items()}
     for kernel in kernels_list.values():
         kernel.MulRoutedWeight = MulRoutedWeight
@@ -478,7 +483,9 @@ def get_gemm2_kernels_list(
 ) -> list:
     tag = get_kernels_tag(Adtype, Bdtype, QuantType, preshuffle, arch)
     if tag is None:
-        raise ValueError(f"Unsupported data type combination: {Adtype}, {Bdtype}")
+        raise ValueError(
+            f"Unsupported data type combination: {Adtype}, {Bdtype}, quant {QuantType}"
+        )
     kernels_list = {k: copy.deepcopy(v) for k, v in gemm2_kernels_dict[tag].items()}
     for kernel in kernels_list.values():
         kernel.MulRoutedWeight = MulRoutedWeight
