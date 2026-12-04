@@ -110,13 +110,46 @@ def compile_moe_gemm1(
             f"(A g2r load needs BM >= {_thrs_m_aload}; the CShuffle 32-token read tile forces a "
             f"32-multiple, so 32 is the effective minimum). got BM={BLOCK_TILE_SIZE_M}"
         )
+        if weight_quant_type == "per_1x128":
+            # One pipeline stage is one 128-wide scale block of K, and each wave's
+            # gate (or up) rows lie in one 128-row scale block of N.
+            assert weight_dtype == "fp8" and TILE_K == 128, (
+                f"per_1x128 Gate/Up requires FP8 weights and TILE_K=128, got "
+                f"TILE_K={TILE_K}"
+            )
+            assert (N // 2) % 128 == 0, (
+                f"per_1x128 Gate/Up requires inter_dim divisible by 128, got " f"N={N}"
+            )
+            assert BLOCK_TILE_SIZE_M in (32, 64, 128, 256) and K // 128 <= 256, (
+                f"per_1x128 Gate/Up requires a power-of-two BLOCK_M and K <= 32768, "
+                f"got BM={BLOCK_TILE_SIZE_M}, K={K}"
+            )
         a_lds_size = BLOCK_TILE_SIZE_M * TILE_K
         lds_elem = fx.Float8E4M3FNUZ if weight_dtype == "fp8" else fx.BFloat16
+        # per_1x128 scale tables, filled once per workgroup: one row of per-token
+        # activation factors per K block plus a last row, then gate and up
+        # weight factors per K block. K blocks are split over 256 // BM threads
+        # per token, so the row count is padded to that.
+        bs_fill_split = 256 // BLOCK_TILE_SIZE_M
+        bs_rows = -(-(K // 128) // bs_fill_split) * bs_fill_split
+        bs_a_elems = (bs_rows + 1) * BLOCK_TILE_SIZE_M
+        bs_elems = bs_a_elems + 2 * (bs_rows + 1)
 
-        @fx.struct
-        class GemmBuffers:
-            a_ping: fx.Array[lds_elem, a_lds_size, 16]
-            a_pong: fx.Array[lds_elem, a_lds_size, 16]
+        if weight_quant_type == "per_1x128":
+
+            @fx.struct
+            class GemmBuffers:
+                a_ping: fx.Array[lds_elem, a_lds_size, 16]
+                a_pong: fx.Array[lds_elem, a_lds_size, 16]
+                scales: fx.Array[fx.Float32, bs_elems, 16]
+
+        else:
+            bs_elems = 0
+
+            @fx.struct
+            class GemmBuffers:
+                a_ping: fx.Array[lds_elem, a_lds_size, 16]
+                a_pong: fx.Array[lds_elem, a_lds_size, 16]
 
         @fx.union
         class SharedStorage:
@@ -125,13 +158,14 @@ def compile_moe_gemm1(
 
         _cshuffle_elem_bytes = 1 if weight_dtype == "fp8" else 2
         _gemm_lds_bytes = 2 * a_lds_size * _cshuffle_elem_bytes
+        _lds_bytes = _gemm_lds_bytes + 4 * bs_elems
         _cshuffle_bytes = BLOCK_TILE_SIZE_M * (BLOCK_TILE_SIZE_N // 2) * 2
         assert _cshuffle_bytes <= _gemm_lds_bytes, (
             f"CShuffle needs {_cshuffle_bytes} B of LDS but GemmBuffers only allocates "
             f"{_gemm_lds_bytes} B (BM={BLOCK_TILE_SIZE_M}, BN={BLOCK_TILE_SIZE_N})"
         )
-        assert _gemm_lds_bytes <= 64 * 1024, (
-            f"prefill_1x4 A ping-pong needs {_gemm_lds_bytes} B of LDS but gfx942 allows "
+        assert _lds_bytes <= 64 * 1024, (
+            f"prefill_1x4 A ping-pong needs {_lds_bytes} B of LDS but gfx942 allows "
             f"{64 * 1024} B (BM={BLOCK_TILE_SIZE_M}, TILE_K={TILE_K}, "
             f"dtype={'fp8' if weight_dtype == 'fp8' else 'bf16'})"
         )
@@ -358,6 +392,7 @@ def compile_moe_gemm1(
         arg_p_input: fx.Tensor,
         arg_p_weight: fx.Tensor,
         lds,
+        block_scales=None,
     ):
         tid = gpu.thread_idx.x
         contiguous_n = TILE_N // 2
@@ -494,6 +529,56 @@ def compile_moe_gemm1(
         k_iters = TILE_K // (2 * k_per_mma)
         lds_a_cnt = a_frag.load().numel * weight_dtype.width // 8 // 16
 
+        if const_expr(block_scales is not None):
+            # per_1x128: every 128-wide K block has its own scale per token
+            # (activations) and per 128 rows (weights). The accumulators hold the
+            # running sum divided by the current block's scale, so the MFMAs add
+            # each block in place: entering a block the sum is multiplied by
+            # scale[previous] / scale[current], and the last block's scale is
+            # applied after the loop. The factors come from the LDS tables the
+            # kernel filled, one 128-bit and two 32-bit reads per block, so the
+            # K loop has no scale load from memory.
+            scale_tab_a, scale_tab_w, scale_lane_slot = block_scales
+            n_scales = _n_reps + 2
+            scale_st = [
+                fx.make_rmem_tensor(fx.make_layout(n_scales, 1), fx.Float32),
+                fx.make_rmem_tensor(fx.make_layout(n_scales, 1), fx.Float32),
+            ]
+            scale_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
+
+            def load_block_factors(k_blk, dst):
+                items = []
+                a_idx0 = k_blk * TILE_M + scale_lane_slot
+                if const_expr(_n_reps % 4 == 0):
+                    for c in range_constexpr(_n_reps // 4):
+                        quad = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Float32)
+                        fx.copy(
+                            scale_atom,
+                            fx.make_view(
+                                fx.get_iter(scale_tab_a) + (a_idx0 + 4 * c),
+                                fx.make_layout(4, 1),
+                            ),
+                            quad,
+                        )
+                        quad_v = quad.load()
+                        for i in range_constexpr(4):
+                            items.append(quad_v[i])
+                else:
+                    for n in range_constexpr(_n_reps):
+                        items.append(scale_tab_a[a_idx0 + n])
+                items.append(scale_tab_w[k_blk * 2])
+                items.append(scale_tab_w[k_blk * 2 + 1])
+                dst.store(Vec.from_elements(items, fx.Float32))
+
+            def scale_accumulators(read_i):
+                # Factors: one per token group, then gate and up.
+                factors = scale_st[read_i].load()
+                for n in range_constexpr(_n_reps):
+                    for j, acc in ((0, c_gate), (1, c_up)):
+                        factor = factors[n] * factors[_n_reps + j]
+                        for m in range_constexpr(_m_reps):
+                            acc[None, m, n].store(acc[None, m, n].load() * factor)
+
         def hot_loop_scheduler():
             mfma_cnt = 2 * mfma_per_gemm
             n_vmem = mem_a_cnt + 2 * mem_b_cnt
@@ -523,7 +608,11 @@ def compile_moe_gemm1(
 
         def pipeline_stage(read_i, k_next, do_prefetch):
             write_i = read_i ^ 1
+            if const_expr(block_scales is not None):
+                scale_accumulators(read_i)
             if const_expr(do_prefetch):
+                if const_expr(block_scales is not None):
+                    load_block_factors(k_next, scale_st[write_i])
                 a_idx.copy(buf_cp_atom_r, k_next, a_cp_frag)
                 fx.copy(
                     buf_cp_atom_r, bl_g2r[None, None, None, k_next], bl_ret_st[write_i]
@@ -566,6 +655,9 @@ def compile_moe_gemm1(
         rocdl.s_waitcnt(vmcnt=0)
         fx.copy(uni_cp_atom, a_cp_frag_retile, a_lds_w[0])
         gpu.barrier()
+        if const_expr(block_scales is not None):
+            # Block 0's factors are 1.
+            load_block_factors(fx.Int32(0), scale_st[0])
 
         acc_init = [c_gate.load(), c_up.load()]
         results = acc_init
@@ -581,6 +673,9 @@ def compile_moe_gemm1(
         kb = fx.Int32(num_tiles - 2)
         pipeline_stage(0, kb + 1, True)
         pipeline_stage(1, fx.Int32(0), False)
+        if const_expr(block_scales is not None):
+            load_block_factors(fx.Int32(bs_rows), scale_st[0])
+            scale_accumulators(0)
         return c_gate, c_up
 
     def _apply_1x4_fp8_dequant(
@@ -1011,6 +1106,83 @@ def compile_moe_gemm1(
                 asc_idx = fx.make_fragment_like(asc_thr)
                 fx.copy(cp_atom_idx, asc_thr, asc_idx)
 
+            block_scales = None
+            if const_expr(weight_quant_type == "per_1x128"):
+                # Activation scales are [M, K/128]; weight scales are
+                # [E, N/128, K/128] over the unshuffled gate-then-up rows.
+                k_blocks = K // 128
+                n_blocks = N // 128
+                bm_shift = BLOCK_TILE_SIZE_M.bit_length() - 1
+                a_scale_tensor = fx.rocdl.make_buffer_tensor(
+                    fx.make_view(
+                        fx.recast_iter(fx.Float32, fxh._as_ptr(p_a_scale)),
+                        fx.make_layout(M * k_blocks, 1),
+                    ),
+                    max_size=False,
+                )
+                gate_blk = blk_n if const_expr(contiguous_n == 128) else blk_n >> 1
+                w_scale = fx.make_view(
+                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
+                    + expert_id * (n_blocks * k_blocks),
+                    fx.make_layout(n_blocks * k_blocks, 1),
+                )
+                scale_tab_a = fx.make_view(
+                    lds.gemm.scales.ptr, fx.make_layout(bs_a_elems, 1)
+                )
+                scale_tab_w = fx.make_view(
+                    lds.gemm.scales.ptr + bs_a_elems,
+                    fx.make_layout(2 * (bs_rows + 1), 1),
+                )
+                # Floors keep the factors finite for all-zero blocks and pad
+                # rows, whose products are zero. They are far below any FP8
+                # block scale of BF16 data, and sum / (floor * floor) stays
+                # inside fp32.
+                scale_floor = fx.Float32(1e-12)
+
+                def floored(value):
+                    # maxnumf is one v_max_f32; maximumf adds a NaN compare.
+                    return fx.Float32(fx.arith.maxnumf(value, scale_floor))
+
+                def table_slot(token):
+                    # Each lane reads its token groups' factors as one row chunk.
+                    return (token & 15) * (BLOCK_TILE_SIZE_M // 16) + (token >> 4)
+
+                sorted_view = fx.make_view(
+                    lds.sorted_lds.ptr, fx.make_layout(BLOCK_TILE_SIZE_M, 1)
+                )
+                fill_token = tid & (BLOCK_TILE_SIZE_M - 1)
+                fill_base = (sorted_view[fill_token] & 0xFFFFFF) * k_blocks
+                fill_slot = table_slot(fill_token)
+                fill_first = tid >> bm_shift
+                # Block 0 has no previous block: its factor is 1 (the sums are
+                # zero there). Rows past K/128 are padding and never read.
+                for i in range_constexpr(bs_rows // bs_fill_split):
+                    k_blk = fill_first + bs_fill_split * i
+                    prev_blk = (k_blk > 0).select(k_blk - 1, k_blk)
+                    cur = floored(a_scale_tensor[fill_base + k_blk])
+                    prev = floored(a_scale_tensor[fill_base + prev_blk])
+                    scale_tab_a[k_blk * BLOCK_TILE_SIZE_M + fill_slot] = (
+                        prev * rocdl.rcp(T.f32, _raw(cur))
+                    )
+                if tid < BLOCK_TILE_SIZE_M:
+                    last_scale = floored(a_scale_tensor[fill_base + (k_blocks - 1)])
+                    scale_tab_a[bs_rows * BLOCK_TILE_SIZE_M + fill_slot] = last_scale
+                if tid < k_blocks:
+                    w_prev_blk = (tid > 0).select(tid - 1, 0)
+                    for j in range_constexpr(2):
+                        row = (gate_blk + j * (n_blocks // 2)) * k_blocks
+                        scale_tab_w[tid * 2 + j] = floored(
+                            w_scale[row + w_prev_blk]
+                        ) * rocdl.rcp(T.f32, _raw(floored(w_scale[row + tid])))
+                if tid < 2:
+                    scale_tab_w[tid + 2 * bs_rows] = floored(
+                        w_scale[
+                            (gate_blk + tid * (n_blocks // 2)) * k_blocks
+                            + (k_blocks - 1)
+                        ]
+                    )
+                block_scales = (scale_tab_a, scale_tab_w, table_slot(tid & 15))
+
             c_gate_frag, c_up_frag = gemm_1x4(
                 BLOCK_TILE_SIZE_M,
                 BLOCK_TILE_SIZE_N,
@@ -1019,6 +1191,7 @@ def compile_moe_gemm1(
                 arg_p_input,
                 arg_p_weight,
                 lds,
+                block_scales=block_scales,
             )
 
             if const_expr(weight_dtype != fx.BFloat16):

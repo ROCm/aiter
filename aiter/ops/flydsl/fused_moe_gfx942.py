@@ -96,6 +96,26 @@ class Config:
         tile = (self.BLOCK_M, self.BLOCK_N, self.BLOCK_K)
         if not self.use_prefill and problem.batch == 1 and tile != (16, 16, 16):
             return "batch 1 uses the 16_16_16 config"
+        if problem.quant_type == "per_1x128" and self.use_prefill:
+            # Block scales are folded once per 128 of K: of the sorted pipelines
+            # only the prefill Gate/Up with BLOCK_K=128 and the default Down do.
+            if self.BLOCK_K != 128:
+                return "per_1x128 requires the prefill pipeline with BLOCK_K=128"
+            if self.down_path != "default":
+                return "per_1x128 requires the default Down path"
+            if self.BLOCK_M & (self.BLOCK_M - 1):
+                return "per_1x128 requires a power-of-two BLOCK_M"
+            if problem.inter_dim % 128 != 0 or problem.hidden_dim % 128 != 0:
+                return "per_1x128 requires hidden_dim and inter_dim divisible by 128"
+            # Gate/Up keeps its A ping-pong and one table of scale factors per
+            # 128 of K (rows padded to the threads that fill it) in LDS.
+            fill_split = max(1, 256 // self.BLOCK_M)
+            rows = -(-(problem.hidden_dim // 128) // fill_split) * fill_split
+            scale_bytes = 4 * (rows + 1) * (self.BLOCK_M + 2)
+            if 2 * self.BLOCK_M * self.BLOCK_K + scale_bytes > 64 * 1024:
+                return "per_1x128 Gate/Up exceeds the 64 KiB LDS capacity"
+        elif problem.quant_type == "per_1x128":
+            return "per_1x128 requires the prefill pipeline with BLOCK_K=128"
         if self.down_path != "default":
             if self.BLOCK_M != 64:
                 return "specialized Down paths require unchanged M64 Gate/Up metadata"
@@ -166,11 +186,18 @@ _QUANT_TYPE_STR = {
     QuantType.No: "no",
     QuantType.per_Token: "ptpc",
     QuantType.per_Tensor: "per_tensor",
+    QuantType.per_1x128: "per_1x128",
 }
 
 
 # Config strings come from tuned rows, so a few hundred cover a process.
 _parse_config = lru_cache(maxsize=256)(Config.from_string)
+
+
+def row_config(kernel_name: str) -> Config:
+    """The Config of a tuned row's ``impl__flydsl_gfx942__<config>`` kernel
+    name, for dispatch code that asks what the row's pipeline can run."""
+    return _parse_config(kernel_name.rpartition("__")[2])
 
 
 @lru_cache(maxsize=1024)
@@ -197,6 +224,28 @@ def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type):
             f"{unsupported_reason}"
         )
     return config, problem
+
+
+@lru_cache(maxsize=256)
+def _check_block_scales(w1_shape, s1_shape, s1_dtype, w2_shape, s2_shape, s2_dtype):
+    """per_1x128 weights carry one fp32 scale per 128x128 block, [E, N/128,
+    K/128] row-major. Checked once per set of shapes; a failure is not kept."""
+    for name, shape, scale_shape, scale_dtype in (
+        ("w1", w1_shape, s1_shape, s1_dtype),
+        ("w2", w2_shape, s2_shape, s2_dtype),
+    ):
+        blocks = shape[0] * (shape[1] // 128) * (shape[2] // 128)
+        if (
+            scale_dtype != torch.float32
+            or scale_shape.numel() != blocks
+            or shape[1] % 128
+            or shape[2] % 128
+        ):
+            raise RuntimeError(
+                f"Unsupported {name}_scale for the gfx942 FlyDSL per_1x128 "
+                f"backend: expected {blocks} float32 block scales, got "
+                f"{tuple(scale_shape)} {scale_dtype}"
+            )
 
 
 def default_config(token: int) -> str:
@@ -322,6 +371,83 @@ def _quant_per_tensor(
     return xq, amax[:1]
 
 
+@cache
+def _sort_workspace_bytes(batch, experts, topk, device_index):
+    return aiter.moe_sorting_opus_get_workspace_size(
+        batch, experts, topk, 0, device_index
+    )
+
+
+def _sort_block_scale(topk_ids, topk_weight, problem, block_m, num_local_tokens):
+    """``moe_sorting(..., accumulate=False, output_aux=AUX_SORT_OPUS)`` for a
+    row block other than 16, where that call always takes the Opus sort with
+    its own kernel choice: the same buffers and the same sort launch, with the
+    workspace size asked once per shape."""
+    device = topk_ids.device
+    rows = problem.batch * problem.topk
+    blocks = (rows + problem.experts * block_m - problem.topk + block_m - 1) // block_m
+    sorted_ids = torch.empty(blocks * block_m, dtype=torch.int32, device=device)
+    sorted_weights = torch.empty(blocks * block_m, dtype=torch.float32, device=device)
+    sorted_expert_ids = torch.empty(blocks, dtype=torch.int32, device=device)
+    num_valid_ids = torch.empty(2, dtype=torch.int32, device=device)
+    route_rows = torch.empty(blocks * block_m, dtype=torch.int32, device=device)
+    loc_ids = torch.empty(rows, dtype=torch.int32, device=device)
+    workspace_bytes = _sort_workspace_bytes(
+        problem.batch, problem.experts, problem.topk, topk_ids.get_device()
+    )
+    aiter.moe_sorting_opus_fwd(
+        topk_ids,
+        topk_weight,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        # No output buffer to clear: sorted_sum writes every output row.
+        torch.empty((0, 0), dtype=torch.bfloat16, device=device),
+        problem.experts,
+        block_m,
+        None,
+        num_local_tokens,
+        (
+            torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
+            if workspace_bytes > 0
+            else None
+        ),
+        0,
+        None,
+        route_rows,
+        loc_ids,
+    )
+    return sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, loc_ids
+
+
+def _quant_block_scale(
+    x, scale=None, quant_dtype=None, num_rows=None, num_rows_factor=1
+):
+    """``get_hip_quant(QuantType.per_1x128)(x, quant_dtype=...)``: the same
+    quant kernel, one fp32 scale per 128 elements of a row, launched without
+    the routed ``per_group_quant`` entry around it. With ``num_rows`` (a
+    device Int32 count) only the first ``num_rows * num_rows_factor`` rows of
+    ``x`` are read and written; the others keep what the allocation held."""
+    assert scale is None
+    xq = torch.empty(x.shape, dtype=quant_dtype, device=x.device)
+    scale = torch.empty(
+        (*x.shape[:-1], x.shape[-1] // 128), dtype=torch.float32, device=x.device
+    )
+    if num_rows is None:
+        aiter.dynamic_per_token_scaled_quant(xq, x.view(-1, 128), scale)
+    else:
+        # The kernel counts rows of ``xq``, not of the 128-wide view.
+        aiter.dynamic_per_token_scaled_quant(
+            xq,
+            x.view(-1, 128),
+            scale,
+            num_rows=num_rows,
+            num_rows_factor=num_rows_factor,
+        )
+    return xq, scale
+
+
 def _gateup_output(hidden_states: torch.Tensor, problem: _Problem):
     return torch.empty(
         [problem.batch, problem.topk, problem.inter_dim],
@@ -349,28 +475,39 @@ def _run_prefill(
     doweight_stage1: bool = False,
 ):
     # Opus also returns each route's sorted row; merged repeated expert IDs get -1.
-    (
-        sorted_ids,
-        sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
-        _,
-        _,
-        loc_ids,
-    ) = moe_sorting(
-        topk_ids,
-        topk_weight,
-        problem.experts,
-        problem.model_dim,
-        hidden_states.dtype,
-        config.BLOCK_M,
-        expert_mask,
-        num_local_tokens,
-        moe_sorting_dispatch_policy,
-        # sorted_sum writes every output row, so the sort need not clear one.
-        accumulate=False,
-        output_aux=AUX_SORT_OPUS,
-    )
+    if quant_type == QuantType.per_1x128:
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            loc_ids,
+        ) = _sort_block_scale(
+            topk_ids, topk_weight, problem, config.BLOCK_M, num_local_tokens
+        )
+    else:
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            _,
+            _,
+            loc_ids,
+        ) = moe_sorting(
+            topk_ids,
+            topk_weight,
+            problem.experts,
+            problem.model_dim,
+            hidden_states.dtype,
+            config.BLOCK_M,
+            expert_mask,
+            num_local_tokens,
+            moe_sorting_dispatch_policy,
+            # sorted_sum writes every output row, so the sort need not clear one.
+            accumulate=False,
+            output_aux=AUX_SORT_OPUS,
+        )
     cur_out = torch.empty(
         [problem.batch, problem.model_dim],
         dtype=hidden_states.dtype,
@@ -379,11 +516,21 @@ def _run_prefill(
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
     act_quant_type_str = problem.quant_type
     stream = current_stream_arg()
-    quant_func = (
-        aiter.get_hip_quant(aiter.QuantType.per_Token)
-        if quant_type == QuantType.per_Token
-        else partial(_quant_per_tensor, stream=stream)
-    )
+    # The block-scale pipeline's work follows the count: the two quant kernels
+    # read it on the device and skip the rows past it.
+    block_count = None
+    if quant_type == QuantType.per_1x128:
+        quant_func = _quant_block_scale
+        if num_local_tokens is not None:
+            block_count = (
+                num_local_tokens
+                if num_local_tokens.dtype == torch.int32
+                else num_local_tokens.to(torch.int32)
+            )
+    elif quant_type == QuantType.per_Token:
+        quant_func = aiter.get_hip_quant(quant_type)
+    else:
+        quant_func = partial(_quant_per_tensor, stream=stream)
 
     if weight_dtype_str == "fp8":
         gateup_in, a_scale = quant_func(
@@ -391,7 +538,9 @@ def _run_prefill(
             scale=None,
             quant_dtype=w1.dtype,
             # Per-token scales are row-local; a per-tensor one must skip padding.
-            num_rows=num_local_tokens if quant_type == QuantType.per_Tensor else None,
+            num_rows=(
+                num_local_tokens if quant_type == QuantType.per_Tensor else block_count
+            ),
         )
         a_scale = a_scale.to(torch.float32).contiguous()
     else:
@@ -437,7 +586,15 @@ def _run_prefill(
         task_num,
     )
 
-    if weight_dtype_str == "fp8":
+    if block_count is not None:
+        # Gate/Up wrote the routes of the rows below the count only.
+        down_in, down_in_scale = quant_func(
+            gemm1_out.view(problem.batch * problem.topk, -1),
+            quant_dtype=w2.dtype,
+            num_rows=block_count,
+            num_rows_factor=problem.topk,
+        )
+    elif weight_dtype_str == "fp8":
         down_in, down_in_scale = quant_func(
             gemm1_out.view(problem.batch * problem.topk, -1),
             scale=None,
@@ -541,9 +698,6 @@ def _run_batch1(
         num_local_tokens = num_local_tokens.to(torch.int32)
     # Without a count the kernels never read this slot.
     count_arg = num_local_tokens if has_num_local_tokens else topk_ids
-    topk_weight = (
-        topk_weight if topk_weight.dtype == torch.float32 else topk_weight.float()
-    )
     gemm1_out = _gateup_output(hidden_states, problem)
     # Gate/Up zeroes the output itself when the output row matches its input row,
     # unless it takes the routing weights in that argument (doweight_stage1).
@@ -771,7 +925,8 @@ def run_flydsl_moe_gfx942(
     is_fp8 = not is_bf16 and (
         w1.dtype == torch.float8_e4m3fnuz
         and w2.dtype == torch.float8_e4m3fnuz
-        and quant_type in (QuantType.per_Token, QuantType.per_Tensor)
+        and quant_type
+        in (QuantType.per_Token, QuantType.per_Tensor, QuantType.per_1x128)
     )
     activation_str = _ACTIVATION_STR.get(activation)
     if (
@@ -789,6 +944,11 @@ def run_flydsl_moe_gfx942(
         # The BF16 kernels never read the weight scales.
         w1_scale = w2_scale = UNREAD_SCALE
 
+    # Every path reads int32 expert ids and FP32 routing weights.
+    if topk_ids.dtype != torch.int32:
+        topk_ids = topk_ids.to(torch.int32)
+    if topk_weight.dtype != torch.float32:
+        topk_weight = topk_weight.float()
     if activation_str == "gelu":
         # The clamp is a SiLU/SwiGLU option.
         swiglu_limit = None
@@ -800,6 +960,15 @@ def run_flydsl_moe_gfx942(
         topk_ids.shape[1],
         quant_type,
     )
+    if quant_type == QuantType.per_1x128:
+        _check_block_scales(
+            w1.shape,
+            w1_scale.shape,
+            w1_scale.dtype,
+            w2.shape,
+            w2_scale.shape,
+            w2_scale.dtype,
+        )
     if config.use_prefill:
         return _run_prefill(
             hidden_states,
@@ -887,7 +1056,13 @@ def run_flydsl_moe_gfx942_impl(
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support output dtype conversion"
         )
-    if request.block_size_m not in (None, config.BLOCK_M):
+    # The row block of a block-scale (per_1x128) config is internal: the
+    # batch-1 kernels run one token row per workgroup and have none, and the
+    # sorted pipeline sizes its own sort, both kernels and the routing sum from
+    # the config and reads no caller buffer laid out by it. A caller's
+    # block_size_M (the block_m such a row had on CK) therefore changes nothing.
+    internal_row_block = request.quant_type == QuantType.per_1x128
+    if request.block_size_m not in (None, config.BLOCK_M) and not internal_row_block:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support overriding block_size_m"
         )

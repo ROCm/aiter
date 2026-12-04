@@ -7,6 +7,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr.typing import Vector as Vec
 
 from . import common as fxh
 from .common import (
@@ -56,6 +57,9 @@ def compile_moe_gemm2(
             f"down prefill requires N to be divisible by 256 for paired "
             f"128-wide tiles, got N={N}"
         )
+    if weight_quant_type == "per_1x128":
+        assert down_path == "default", "per_1x128 uses the default Down path"
+        assert K % 128 == 0, f"per_1x128 Down requires K divisible by 128, got K={K}"
     if down_path != "default":
         assert alg == "prefill_1x4" and BLOCK_TILE_SIZE_M == 64
         assert weight_dtype == "fp8"
@@ -578,7 +582,98 @@ def compile_moe_gemm2(
 
                 frag_sorted_weight = frag_pt_scales
 
+            block_scale = weight_quant_type == "per_1x128"
+            if fx.const_expr(block_scale):
+                # per_1x128: activation scales are [M * TOPK, K/128] and weight
+                # scales [E, N/128, K/128], so each 128-wide K block is summed
+                # from zero and folded into the output by one fma. The routing
+                # weight rides on the per-token scale, unless Gate/Up applied it.
+                k_blocks = K // 128
+                a_scale_buf = fx.rocdl.make_buffer_tensor(
+                    fx.make_view(
+                        fx.recast_iter(fx.Float32, fxh._as_ptr(p_a_scale)),
+                        fx.make_layout(M * (TOPK * k_blocks), 1),
+                    ),
+                    max_size=False,
+                    num_records_bytes=fx.Int64(M) * (TOPK * k_blocks * 4),
+                )
+                coord_tensor = fx.make_view(
+                    fx.get_iter(arg_p_sorted_ids),
+                    fx.make_layout((BLOCK_N, BLOCK_M), (0, 1)),
+                )
+                frag_coord = flyobj.load_tiled_mma_fragC(
+                    mm, coord_tensor, copy_atom_bits=32
+                )
+                bs_m_reps = fx.size(fx.get_shape(fragC[0])[1]).to_py_value()
+                bs_n_reps = fx.size(fx.get_shape(fragC[0])[2]).to_py_value()
+                token_scales = []
+                for n in fx.range_constexpr(bs_n_reps):
+                    sorted_id = frag_coord[None, 0, n].load()[0].bitcast(fx.Int32)
+                    route_weight = frag_sorted_weight[None, 0, n].load()[0]
+                    scale_base = (
+                        (sorted_id & 0xFFFFFF) * TOPK + ((sorted_id >> 24) & 0xFF)
+                    ) * k_blocks
+                    route_scales = [
+                        a_scale_buf[scale_base + kb]
+                        for kb in fx.range_constexpr(k_blocks)
+                    ]
+                    route_scales = [sc * route_weight for sc in route_scales]
+                    token_scales.append(route_scales)
+                w_scale_ptr = fx.recast_iter(
+                    fx.Float32, fxh._as_ptr(p_w_scale)
+                ) + expert_id * ((N // 128) * k_blocks)
+                w_scale_layout = fx.make_layout(max(k_blocks, 2), 1)
+                frag_block_scales = [
+                    fx.make_rmem_tensor(w_scale_layout, fx.Float32),
+                    fx.make_rmem_tensor(w_scale_layout, fx.Float32),
+                ]
+                fragP = mm.make_fragment_C(c_fake_tensor)
+
+                def load_block_scales(n_tile, dst):
+                    # A 64-wide output tile lies in the 128-row scale block n_tile // 2.
+                    view = fx.make_view(
+                        w_scale_ptr + (n_tile >> 1) * k_blocks,
+                        fx.make_layout(k_blocks, 1),
+                    )
+                    items = [view[kb] for kb in fx.range_constexpr(k_blocks)]
+                    if fx.const_expr(k_blocks == 1):
+                        items.append(items[0])
+                    dst.store(Vec.from_elements(items, fx.Float32))
+
             def gemm_compute(fragW, fragPCS, fragC):
+                if fx.const_expr(block_scale):
+                    w_scales = fragPCS.load()
+                    for kb in fx.range_constexpr(k_blocks):
+                        fragP.fill(0)
+                        for k in fx.range_constexpr(128 // BLOCK_K):
+                            k_tile = kb * (128 // BLOCK_K) + k
+                            fx.gemm(
+                                mm,
+                                fragP,
+                                fragW[None, None, None, k_tile],
+                                frag_act[None, None, None, 0, k_tile],
+                                fragP,
+                            )
+                        for n in fx.range_constexpr(bs_n_reps):
+                            sc = token_scales[n][kb] * w_scales[kb]
+                            for m in fx.range_constexpr(bs_m_reps):
+                                part_v = fragP[None, m, n].load()
+                                if fx.const_expr(kb == 0):
+                                    fragC[None, m, n].store(part_v * sc)
+                                else:
+                                    acc_v = fragC[None, m, n].load()
+                                    fragC[None, m, n].store(
+                                        Vec.from_elements(
+                                            [
+                                                fx.Float32(
+                                                    fx.fma(part_v[v], sc, acc_v[v])
+                                                )
+                                                for v in fx.range_constexpr(4)
+                                            ],
+                                            fx.Float32,
+                                        )
+                                    )
+                    return
                 fragC.fill(0)
                 for k in fx.range_constexpr(nBK):
                     fx.gemm(
@@ -614,8 +709,9 @@ def compile_moe_gemm2(
             thrv_ldsCt = flyobj.get_partition_D(tcopy, ldsCt)
 
             def postprocess_store2lds(fragC, ldsc_idx):
-                for fc, fsw in fxh.all_elements(fragC, frag_sorted_weight):
-                    fc.store(fc.load() * fsw.load())
+                if fx.const_expr(not block_scale):
+                    for fc, fsw in fxh.all_elements(fragC, frag_sorted_weight):
+                        fc.store(fc.load() * fsw.load())
                 _cvt_f32_to_bf16(fragC, fragC_bf16)
                 fx.copy(copy_atom_, fragC_bf16r, thrv_ldsCt[None, None, None, ldsc_idx])
 
@@ -666,6 +762,11 @@ def compile_moe_gemm2(
                     copy_atom_bits=32 if weight_quant_type == "per_tensor" else 128,
                 )
 
+            if fx.const_expr(block_scale):
+                frag_pc_scales = frag_block_scales
+                load_block_scales(fx.Int32(0), frag_pc_scales[0])
+                load_block_scales(fx.Int32(1), frag_pc_scales[1])
+
             gemm_compute(frag_weights[0], frag_pc_scales[0], fragC[0])
             frag_weights[1] = flyobj.load_tiled_mma_fragA(
                 mm, weight, [None, None, 1, None]
@@ -692,6 +793,8 @@ def compile_moe_gemm2(
                     flyobj.load_tiled_mma_fragC(
                         mm, arg_w_scale, [None, None, n + 2, 0], frag_pc_scales[0]
                     )
+                if fx.const_expr(block_scale):
+                    load_block_scales(n + 2, frag_pc_scales[0])
                 gemm_compute(frag_weights[1], frag_pc_scales[1], fragC[1])
                 postprocess_store2lds(fragC[1], 1)
 
@@ -711,6 +814,8 @@ def compile_moe_gemm2(
                     flyobj.load_tiled_mma_fragC(
                         mm, arg_w_scale, [None, None, n + 3, 0], frag_pc_scales[1]
                     )
+                if fx.const_expr(block_scale):
+                    load_block_scales(n + 3, frag_pc_scales[1])
                 gemm_compute(frag_weights[0], frag_pc_scales[0], fragC[0])
                 postprocess_store2lds(fragC[0], 0)
 

@@ -183,15 +183,29 @@ def validate_gemm_options(
         "no",
         "ptpc",
         "per_tensor",
-    ], "weight_quant_type must be either 'no', 'ptpc' or 'per_tensor'"
+        "per_1x128",
+    ], "weight_quant_type must be 'no', 'ptpc', 'per_tensor' or 'per_1x128'"
     assert act_quant_type in [
         "no",
         "ptpc",
         "per_tensor",
-    ], "act_quant_type must be either 'no', 'ptpc' or 'per_tensor'"
+        "per_1x128",
+    ], "act_quant_type must be 'no', 'ptpc', 'per_tensor' or 'per_1x128'"
     if weight_dtype == "bf16" and (weight_quant_type != "no" or act_quant_type != "no"):
         raise ValueError(
             "BF16 kernels require weight_quant_type='no' and act_quant_type='no'"
+        )
+    if "per_1x128" in (weight_quant_type, act_quant_type):
+        # Block scales (128x128 weight blocks, 1x128 activation groups) exist in
+        # the FP8 prefill pipeline, on both operands.
+        assert (
+            weight_dtype == "fp8"
+            and alg == "prefill_1x4"
+            and weight_quant_type == act_quant_type
+        ), (
+            f"per_1x128 requires the FP8 prefill kernels with block scales on "
+            f"weights and activations (alg={alg}, weight={weight_quant_type}, "
+            f"act={act_quant_type})"
         )
     assert activation in [
         "silu",
@@ -202,9 +216,13 @@ def validate_gemm_options(
     if activation == "swiglu":
         swiglu_limit = float(swiglu_limit) if swiglu_limit else 7.0
     if weight_dtype == "fp8" and alg == "prefill_1x4":
-        assert (weight_quant_type == "ptpc" and act_quant_type == "ptpc") or (
-            weight_quant_type == "per_tensor"
-            and act_quant_type in ("ptpc", "per_tensor")
+        assert (
+            (weight_quant_type == "ptpc" and act_quant_type == "ptpc")
+            or (
+                weight_quant_type == "per_tensor"
+                and act_quant_type in ("ptpc", "per_tensor")
+            )
+            or (weight_quant_type == "per_1x128" and act_quant_type == "per_1x128")
         ), (
             f"unsupported prefill quant combo (weight={weight_quant_type}, "
             f"act={act_quant_type})"
