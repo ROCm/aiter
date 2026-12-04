@@ -26,7 +26,9 @@ sweep ends in a markdown table:
   which a Lamport build must return from rather than spin on (completion only).
   ``BOUNDARY_FILL`` rows hold the Lamport sentinel's collision inputs in bands
   of rows (``+Inf``, ``-Inf``, the all-ones NaN, zeros, a constant at each
-  end of the code range) next to ordinary ones: the call must return, every
+  end of the code range, and 0.99 with one -1.0 per group, which leaves the
+  other half of the group with INT4's top code in every nibble) next to
+  ordinary ones: the call must return, every
   rank must hold the same bits, and the finite rows must still be accurate.
 * ``test_quick_allreduce_divisor`` -- the mesh's shared divisor at TP8: an
   outlier fill must reach the SQNR floor at divisor 1 (the E5M2 scale does not
@@ -537,10 +539,20 @@ BOUNDARY_BANDS = (
     "zeros",
     "pos",
     "neg",
+    "nibble_lo",
+    "nibble_hi",
     "normal",
     "normal",
 )
 BOUNDARY_VALUE = 0.5
+# The ``nibble_*`` bands: every value but one per 16-value group is
+# ``NIBBLE_VALUE``, and that one is ``NIBBLE_EXTREME``, the group's bottom, in
+# the first (``nibble_lo``) or the second (``nibble_hi``) half of the group. The
+# half without it quantizes to the top code in all eight nibbles, which is the
+# one INT4 packet word that equals the sentinel.
+NIBBLE_VALUE = 0.99
+NIBBLE_EXTREME = -1.0
+NIBBLE_GROUP = 16
 
 # Fills with Inf or NaN. Only completion is asserted: a Lamport build must not
 # spin on a scale dword that four -Inf pairs make equal to the sentinel.
@@ -608,9 +620,11 @@ def _make_inp(
         # on, a band of rows each (``BOUNDARY_BANDS``): both infinities, whose
         # scale byte is the overflow byte; the NaN whose bf16 bits are all
         # ones, which the fp16 wire would pass through as the sentinel itself;
-        # zero groups; and constant groups, where every value is its group's
+        # zero groups; constant groups, where every value is its group's
         # extremum, so every code of a packet word is the top or the bottom
-        # one. Ordinary rows sit next to them and must come out as usual.
+        # one; and groups with one bottom value, whose other half is all top
+        # codes (the INT4 nibble word). Ordinary rows sit next to them and must
+        # come out as usual.
         src = torch.randn(shape, generator=gen, dtype=torch.float32) * 0.1
         out = src.to(torch.bfloat16)
         fills = {
@@ -624,6 +638,12 @@ def _make_inp(
             rows = slice(band, None, len(BOUNDARY_BANDS))
             if kind == "nan":
                 out.view(torch.int16)[rows] = -1  # 0xFFFF
+            elif kind.startswith("nibble"):
+                groups = out[rows].view(-1, hidden // NIBBLE_GROUP, NIBBLE_GROUP)
+                groups[:] = NIBBLE_VALUE
+                groups[:, :, 0 if kind == "nibble_lo" else NIBBLE_GROUP // 2] = (
+                    NIBBLE_EXTREME
+                )
             elif kind != "normal":
                 out[rows] = fills[kind]
         return out.to(device)
@@ -986,7 +1006,7 @@ def _boundary_metrics(out: torch.Tensor, ref: torch.Tensor) -> dict:
     got = out.to(torch.float32)
     kinds = [BOUNDARY_BANDS[r % len(BOUNDARY_BANDS)] for r in range(out.shape[0])]
     finite = torch.tensor(
-        [k in ("zeros", "pos", "neg", "normal") for k in kinds], device=out.device
+        [k not in ("pos_inf", "neg_inf", "nan") for k in kinds], device=out.device
     )
     zeros = torch.tensor([k == "zeros" for k in kinds], device=out.device)
     return {

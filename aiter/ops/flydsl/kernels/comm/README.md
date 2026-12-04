@@ -260,8 +260,8 @@ each GPU:
 
 | Link | TP | Schedules | Inbox |
 |---|---|---|--:|
-| xGMI | 2 | mesh | 128 MiB |
-| xGMI | 4 | mesh | 223 MiB |
+| xGMI | 2 | mesh | 20 MiB |
+| xGMI | 4 | mesh | 61 MiB |
 | xGMI | 8 | mesh | 35 MiB |
 | PCIe | 2 | mesh | 29 MiB |
 | PCIe | 4 | mesh, ring | 164 MiB |

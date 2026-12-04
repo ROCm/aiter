@@ -1043,9 +1043,12 @@ _STRIPE_FULL = MeshKnobs(stripe="full")
 #
 #   xGMI, gfx950 (Lamport handshake: no publish to batch)
 #
-#     TP2  ST=8 with stripe=full to 12 MiB, then ST=1.
-#     TP4  ST=1 with stripe=full, except an ST=8 band from 4.5 to 10 MiB;
-#          default knobs from 32 MiB.
+#     TP2  ST=1 with stripe=full to 12 MiB, then default knobs.
+#     TP4  ST=1 with stripe=full; default knobs from 32 MiB.
+#
+#     No rung sets ST>1 below TP8: without publish batching the super-tile
+#     only runs once the tiles outnumber the grid, and no payload of the TP2
+#     and TP4 rungs does, so an ST>1 engine would be built and never selected.
 #     TP8  ST=1 to 4 MiB, then ST=2 with fanout=peer and prio=1.
 #
 #     Block 128 at the small end of each ladder, block 256 at the large end.
@@ -1074,7 +1077,7 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
     ("gfx950", "xgmi", 2): (
         TwoShotRung(
             min_bytes=0,
-            super_tile=8,
+            super_tile=1,
             grid_cap=256,
             block=128,
             handshake="lamport",
@@ -1082,7 +1085,7 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
         ),
         TwoShotRung(
             min_bytes=4 * MiB,
-            super_tile=8,
+            super_tile=1,
             grid_cap=384,
             block=256,
             handshake="lamport",
@@ -1107,7 +1110,7 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
         ),
         TwoShotRung(
             min_bytes=4 * MiB + 512 * KiB,
-            super_tile=8,
+            super_tile=1,
             grid_cap=768,
             block=256,
             handshake="lamport",

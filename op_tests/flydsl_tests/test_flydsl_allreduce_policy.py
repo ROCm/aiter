@@ -9,6 +9,7 @@ Run with ``pytest op_tests/flydsl_tests/test_flydsl_allreduce_policy.py``.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -1780,39 +1781,33 @@ def test_quick_allreduce_loads_a_binary_whose_grid_is_resident(
         assert loads.call_count == (1 if not want else 2)
 
 
-def _build_plain_engines(
-    link, world_size, *, cu_count, split, windowed, only=None, **engine_kw
-):
-    """``{algorithm: FlyQuickAllReduce}`` as ``FlyDSLQuickAllReduce`` builds
-    them on gfx950, with the IPC setup and the device stubbed out: the real
-    ladders, grid clamps and kernel specs, and so the real inbox sizes."""
-    import contextlib
+class _StubEngine:
+    """The size-bearing part of an ``_StEngine``, without the IPC heap."""
 
+    def __init__(self, *, spec, **_):
+        self.spec, self.grid = spec, spec["grid"]
+        self.buf_bytes = spec["flags_bytes"] + spec["data_bytes"]
+        self.block, self.super_tile = spec["block"], spec["super_tile"]
+        self.lds_bytes = self.tile_bytes = self.tile_fp16 = None
+        self.rank_tile_bytes = self.wire_tile_bytes = None
+
+    def close(self):
+        pass
+
+
+@contextlib.contextmanager
+def _stubbed_ipc(cu_count):
+    """The IPC setup and the device of ``quick_allreduce`` stubbed out, so a
+    host class builds its engines with the real ladders, grid clamps and
+    kernel specs, and so the real inbox sizes."""
     import torch
 
     from aiter.ops.flydsl import quick_allreduce as QA
 
-    class Engine:
-        def __init__(self, *, spec, **_):
-            self.spec, self.grid = spec, spec["grid"]
-            self.buf_bytes = spec["flags_bytes"] + spec["data_bytes"]
-            self.block, self.super_tile = spec["block"], spec["super_tile"]
-            self.lds_bytes = self.tile_bytes = self.tile_fp16 = None
-            self.rank_tile_bytes = self.wire_tile_bytes = None
-
-        def close(self):
-            pass
-
-    half = world_size // 2
-    groups = (tuple(range(half)), tuple(range(half, world_size)))
-    policy = P.family_policy(
-        arch="gfx950", link=link, world_size=world_size
-    ).with_topology(hierarchical=split)
     props = SimpleNamespace(multi_processor_count=cu_count)
-    engines = {}
     with contextlib.ExitStack() as stack:
         for name, stub in (
-            ("_StEngine", Engine),
+            ("_StEngine", _StubEngine),
             ("_validate_ipc_process_group", lambda *a, **k: None),
             ("require_arch", lambda **k: "gfx950"),
             ("_cuda_index", lambda *a, **k: 0),
@@ -1826,6 +1821,23 @@ def _build_plain_engines(
         stack.enter_context(
             mock.patch.object(torch.cuda, "device", lambda i: contextlib.nullcontext())
         )
+        yield
+
+
+def _build_plain_engines(
+    link, world_size, *, cu_count, split, windowed, only=None, **engine_kw
+):
+    """``{algorithm: FlyQuickAllReduce}`` as ``FlyDSLQuickAllReduce`` builds
+    them on gfx950."""
+    from aiter.ops.flydsl import quick_allreduce as QA
+
+    half = world_size // 2
+    groups = (tuple(range(half)), tuple(range(half, world_size)))
+    policy = P.family_policy(
+        arch="gfx950", link=link, world_size=world_size
+    ).with_topology(hierarchical=split)
+    engines = {}
+    with _stubbed_ipc(cu_count):
         for alg in policy.algorithms(quantized=True):
             if alg == P.AllReduceAlgorithm.OneShot or only not in (None, alg):
                 continue
@@ -1878,6 +1890,64 @@ def test_quick_allreduce_builds_only_the_engines_its_window_selects():
         assert eng.cfgs_for(0, P.MAX_PAYLOAD_BYTES) == list(eng._by_cfg), alg
         for e in (eng, full[alg]):
             e._by_cfg = {}
+
+
+@pytest.mark.parametrize(
+    "link,world_size,cu_count",
+    [
+        (link, ws, 256 if link == "xgmi" else 128)
+        for link in ("xgmi", "pcie")
+        for ws in WORLDS
+    ],
+)
+def test_plain_ladders_build_no_engine_the_window_never_selects(
+    link, world_size, cu_count
+):
+    """Without publish batching a rung's super-tile only runs once the tiles
+    outnumber its grid. A rung that no payload of its window gets there still
+    builds the ST>1 engine, and its inbox, for nothing: it must say ST=1."""
+    for split in (False, True) if (link, world_size) == ("pcie", 8) else (False,):
+        policy, engines = _build_plain_engines(
+            link, world_size, cu_count=cu_count, split=split, windowed=True
+        )
+        for alg, eng in engines.items():
+            lo, hi = policy.window(alg, quantized=True).inclusive_range()
+            assert eng.cfgs_for(lo, hi) == list(eng._by_cfg), (alg, split)
+            eng._by_cfg = {}
+
+
+@pytest.mark.parametrize("algorithm", ("mesh", "ring"))
+@pytest.mark.parametrize("world_size", WORLDS)
+@pytest.mark.parametrize("link", ("xgmi", "pcie"))
+def test_fused_ladders_build_no_super_tile_the_window_never_selects(
+    link, world_size, algorithm
+):
+    """The fused counterpart: the fused engine builds every rung of a
+    width's ladder, and a rung's ST>1 engine runs only past its grid. Over
+    the window above the fused floor, every ST>1 engine it builds is one a
+    payload selects."""
+    from aiter.ops.flydsl import quick_allreduce as QA
+
+    with _stubbed_ipc(256 if link == "xgmi" else 128):
+        eng = QA.FlyQuickAllReduceRMSNorm(
+            group=None,
+            device=None,
+            rank=0,
+            world_size=world_size,
+            algorithm=algorithm,
+            link=link,
+            min_bytes=None,
+        )
+        for hidden in (4096, 6144, 7168, 8192):
+            eng._build_hidden(hidden)
+            picked = set(eng.cfgs_for(hidden, eng.min_bytes, P.MAX_PAYLOAD_BYTES))
+            idle = [
+                key[1:]
+                for key in eng._by_cfg
+                if key[0] == hidden and key not in picked and key[1] > 1
+            ]
+            assert not idle, (hidden, idle)
+        eng._by_cfg = {}
 
 
 def test_hier_engine_resolves_its_laps_and_codecs():
