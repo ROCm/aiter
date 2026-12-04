@@ -445,25 +445,7 @@ def _rms_norm_fwd_dispatch(
     # module_rmsnorm_quant; opus generic otherwise. rms_norm and rmsnorm2d_fwd both call this
     # directly (not each other) so the vLLM no-add path pays a single torch_compile_guard.
     out = torch.empty_like(input)
-    if (
-        use_model_sensitive_rmsnorm == 0
-        and input.ndim == 2
-        and input.shape[0] >= 4096
-        and input.shape[1] == 4096
-        and input.dtype == weight.dtype == torch.bfloat16
-        and input.is_cuda
-        and input.is_contiguous()
-        and weight.ndim == 1
-        and weight.shape[0] == 4096
-        and weight.is_contiguous()
-        and input.device == weight.device
-        and get_gfx_runtime() == "gfx1250"
-        and input.data_ptr() % 16 == weight.data_ptr() % 16 == 0
-    ):
-        from .triton.normalization.rmsnorm import _rmsnorm_prefill_gfx1250
-
-        _rmsnorm_prefill_gfx1250(input, weight, epsilon, out)
-    elif _use_hip_common(input, use_model_sensitive_rmsnorm):
+    if _use_hip_common(input, use_model_sensitive_rmsnorm):
         rmsnorm(out, input, weight, epsilon)
     else:
         rms_norm_opus(out, input, weight, epsilon, use_model_sensitive_rmsnorm)
