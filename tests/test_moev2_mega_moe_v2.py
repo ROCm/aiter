@@ -728,9 +728,20 @@ def _fake_module(built, small=None):
 NEED = MemoryNeed(device=1000, symmetric=24)
 
 
-def _engine(template, built, world=8, rank=3, needs=None, memory_budget=None, **kw):
-    """An engine over fake instances (`needs`: the `instance_need` calls)."""
-    parallel = ParallelSpec("ep", world, "a2a", "mori", template.max_tokens_per_rank, 1)
+def _engine(
+    template,
+    built,
+    world=8,
+    rank=3,
+    needs=None,
+    memory_budget=None,
+    max_tokens=None,
+    **kw,
+):
+    """An engine over fake instances (`needs`: the `instance_need` calls; `max_tokens`:
+    the engine's, the template's capacity by default)."""
+    max_tokens = max_tokens or template.max_tokens_per_rank
+    parallel = ParallelSpec("ep", world, "a2a", "mori", max_tokens, 1)
     needs = [] if needs is None else needs
 
     def need(spec, weights, device):
@@ -742,7 +753,7 @@ def _engine(template, built, world=8, rank=3, needs=None, memory_budget=None, **
     ), mock.patch.object(seg_mod, "instance_need", need):
         engine = eng.MoeEngine.create(
             template,
-            max_tokens=template.max_tokens_per_rank,
+            max_tokens=max_tokens,
             parallel=parallel,
             comm=_Group(rank, world),
             capture_max_tokens=16,
@@ -881,6 +892,39 @@ def test_engine_rejects_an_instance_for_another_world(device):
     ctx = eng.EngineContext(None, 0, 4, None, None)
     with pytest.raises(ValueError, match="for 8 ranks; the group has 4"):
         segment.prepare(ctx)
+
+
+def test_engine_refuses_counts_above_the_instance_capacity(
+    streams, device, monkeypatch
+):
+    """Bucket 32768 holds counts up to 131071: an engine above the capacity resolves
+    the capacity's plan, but refuses the agreed count before any launch."""
+    monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
+    weights = _cpu_weights(4, MODEL)
+    template = path.MegaMoEV2Template(
+        weights,
+        world_size=8,
+        model_dim=MODEL,
+        inter_dim=INTER,
+        experts=32,
+        topk=TOPK,
+        max_tokens_per_rank=32768,
+    )
+    built = []
+    engine = _engine(template, built, max_tokens=32769)
+    (mega,) = built
+    assert engine.supports(32768) and not engine.supports(32769)
+    engine.capture()
+    mega.log.clear()
+    with pytest.raises(ValueError, match="does not serve 32769 tokens"):
+        engine.forward(
+            torch.zeros(1, MODEL, dtype=torch.bfloat16),
+            torch.zeros(1, TOPK, dtype=torch.int32),
+            torch.ones(1, TOPK),
+            weights=weights,
+            step=eng.StepInfo(max_tokens_across_ranks=32769),
+        )
+    assert mega.log == []
 
 
 def test_abort_drops_a_built_instance(streams, device):
