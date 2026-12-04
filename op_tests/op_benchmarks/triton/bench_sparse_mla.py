@@ -205,6 +205,8 @@ def run_benchmark(args):
         q, kv, kv_fp8, kv_scale, indices, indptr = build_case(
             num_seqs, num_tokens, num_heads, context, topk, d_qk=d_qk
         )
+        if args.has_invalid:
+            indices[::7] = -1
         sm_scale = d_qk**-0.5
         out = torch.empty(
             q.shape[0],
@@ -240,6 +242,7 @@ def run_benchmark(args):
                 q_scale=q_scale,
                 dot_precision=precision,
                 out=out,
+                has_invalid=args.has_invalid,
             )
 
         time_ms = device_time_ms(func, flush=not args.no_flush_l2)
@@ -286,6 +289,11 @@ def main():
     parser.add_argument("--num_heads", type=int, default=16, help="q heads (TP4=16)")
     parser.add_argument("--context", type=int, default=8192, help="context length")
     parser.add_argument("--topk", type=int, default=2048, help="indexer top-k")
+    parser.add_argument(
+        "--has_invalid",
+        action="store_true",
+        help="mask every seventh selected key",
+    )
     parser.add_argument(
         "--qk_rope_head_dim",
         type=int,

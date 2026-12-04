@@ -562,15 +562,161 @@ def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
     assert e < 0.1, f"{one_alloc=} {mxfp8=} {splits=}: rel-err {e:.3e}"
 
 
-def test_fp8_dots_keep_the_softmax_tail():
-    """Tail probabilities near 1e-4 must survive fp8 PV dots on the generic kernel.
+@pytest.mark.parametrize(
+    "H,rope,q_fp8", [(8, 0, False), (32, 0, True), (64, 0, True), (16, 64, False)]
+)
+@pytest.mark.parametrize("topk", [37, 2051])
+@pytest.mark.parametrize("splits", [1, 3])
+def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
+    _skip_unless_fp8_kernel()
+    C, pool = 5, 4096
+    q, cache, ks, _, _, truth = _build("tensor", C, H, 1, pool, False, rope=rope)
+    cache[0].fill_(0x7F)  # Masked gathers must not read the NaN row.
+    padded = (topk + 127) // 128 * 128
+    idx = torch.randint(1, pool, (C - 1, padded), dtype=torch.int32, device="cuda")
+    idx[:, topk:] = -1
+    idx[:, :topk:7] = -1
+    idx[0, 1:4] = torch.tensor(
+        [-2147483648, pool, pool + 7], dtype=torch.int32, device="cuda"
+    )
+    idx[1] = -1
+    idx[2, : min(128, topk)] = -1
+    rows = [r[(r >= 0) & (r < pool)] for r in idx] + [idx.new_empty(0)]
+    counts = torch.tensor([r.numel() for r in rows], dtype=torch.int32, device="cuda")
+    ref_ptr = torch.cat([counts.new_zeros(1), counts.cumsum(0)]).to(torch.int32)
+    ptr = torch.arange(C + 1, dtype=torch.int32, device="cuda").clamp_max(C - 1)
+    ptr *= padded
+    q_scale = None
+    if q_fp8:
+        q_scale = (q.float().abs().amax() / FP8_MAX).reshape(1)
+        q = (q.float() / q_scale).to(FP8_DTYPE)
+    ref = reference(
+        q.float() * q_scale if q_fp8 else q,
+        truth,
+        torch.cat(rows),
+        ref_ptr,
+        (KV_LORA + rope) ** -0.5,
+    )
+    fast_path = smd._sparse_mla_fwd_gfx950_fp8
+    calls = []
 
-    has_invalid keeps gfx950 off its custom fp8 kernel.
-    """
+    def checked_fast_path(*args, **kwargs):
+        result = fast_path(*args, **kwargs)
+        assert result is not None
+        calls.append(True)
+        return result
+
+    monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", checked_fast_path)
+    out, _ = sparse_mla_fwd(
+        q,
+        cache,
+        ptr,
+        idx.flatten(),
+        (KV_LORA + rope) ** -0.5,
+        kv_scale=ks,
+        q_scale=q_scale,
+        qk_rope_head_dim=rope,
+        dot_precision="fp8",
+        has_invalid=True,
+        kv_splits=splits,
+    )
+    assert calls, "masked flat pools must use the fp8 fast path"
+    assert torch.isfinite(out).all()
+    assert (out[1] == 0).all()
+    assert (out[-1] == 0).all()
+    error = torch.linalg.vector_norm(out.float() - ref) / torch.linalg.vector_norm(ref)
+    assert error < 0.04, f"relative L2: {error.item()}"
+    if H == 32 and topk == 2051 and splits == 3:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replayed, _ = sparse_mla_fwd(
+                q,
+                cache,
+                ptr,
+                idx.flatten(),
+                (KV_LORA + rope) ** -0.5,
+                kv_scale=ks,
+                q_scale=q_scale,
+                qk_rope_head_dim=rope,
+                dot_precision="fp8",
+                has_invalid=True,
+                kv_splits=splits,
+            )
+        saved = idx.clone()
+        idx.fill_(-1)
+        graph.replay()
+        assert (replayed == 0).all()
+        idx.copy_(saved)
+        graph.replay()
+        torch.testing.assert_close(replayed, out, rtol=0, atol=0)
+
+
+def test_sparse_mla_fp8_masked_large_pool():
+    _skip_unless_fp8_kernel()
+    size = 5 << 30
+    free, _ = torch.cuda.mem_get_info()
+    if free < size + (256 << 20):
+        pytest.skip("needs 5 GiB for the KV pool")
+    slots = size // KV_LORA
+    cache = torch.empty((slots, KV_LORA), dtype=torch.uint8, device="cuda")
+    pages = torch.tensor(
+        [1, slots // 2, (1 << 32) // KV_LORA - 1, (1 << 32) // KV_LORA, slots - 1],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    values = (torch.randn(5, KV_LORA, dtype=torch.float32, device="cuda") * 0.4).to(
+        FP8_DTYPE
+    )
+    cache[pages.long()] = values.view(torch.uint8)
+    cache[0].fill_(0x7F)
+    q = (torch.randn(2, 32, KV_LORA, dtype=torch.float32, device="cuda") * 0.4).to(
+        FP8_DTYPE
+    )
+    idx = torch.cat(
+        [
+            pages,
+            torch.tensor(
+                [-1, -2147483648, slots, slots + 7], dtype=torch.int32, device="cuda"
+            ),
+            torch.full((9,), -1, dtype=torch.int32, device="cuda"),
+        ]
+    )
+    ptr = torch.tensor([0, 9, 18], dtype=torch.int32, device="cuda")
+    scale = torch.ones(1, dtype=torch.float32, device="cuda")
+    out, _ = sparse_mla_fwd(
+        q,
+        cache,
+        ptr,
+        idx,
+        KV_LORA**-0.5,
+        kv_scale=scale,
+        q_scale=scale,
+        qk_rope_head_dim=0,
+        dot_precision="fp8",
+        has_invalid=True,
+        kv_splits=1,
+    )
+    ref = reference(
+        q[:1],
+        values.float(),
+        torch.arange(5, dtype=torch.int32, device="cuda"),
+        torch.tensor([0, 5], dtype=torch.int32, device="cuda"),
+        KV_LORA**-0.5,
+    )
+    assert torch.isfinite(out).all()
+    assert (out[1] == 0).all()
+    error = torch.linalg.vector_norm(out[:1].float() - ref) / torch.linalg.vector_norm(
+        ref
+    )
+    assert error < 0.04, f"relative L2: {error.item()}"
+
+
+def test_fp8_dots_keep_the_softmax_tail():
+    """Tail probabilities near 1e-4 must survive fp8 PV dots on the generic kernel."""
     arch = arch_info.get_arch()
     if arch not in FP8_SCALAR_ARCHS:
         pytest.skip(f"no fp8 dots on {arch}")
-    C, H, topk, pool = 4, 16, 2048, 1 << 13
+    C, H, topk, pool = 4, 12, 2048, 1 << 13
     sm = KV_LORA**-0.5
     g = torch.Generator(device="cuda").manual_seed(0)
     # Head h reads axis h alone, where the dominant key is 1 (score 9) and the
