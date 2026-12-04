@@ -1,28 +1,28 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Build the AOT entries of a tuned table the first time a process reads it.
+"""Build the AOT entries of a tuned shape the first time a process meets it.
 
 ``AITER_FLYDSL_AOT_WARM_UP=1`` turns it on. An op's tuned-config lookup then
-calls :func:`warm_up` with its replay module (``aiter.aot.flydsl.gemm``) and
-the table it reads. The first call for a table runs that module's replay of
-the table's rows of this GPU's arch and CU count, in a process of its own::
+calls :func:`warm_up` with its replay module (``aiter.aot.flydsl.gemm``), the
+table it reads and the shape it looks up: N, K and the table's other key
+columns (a weight dtype, a scale block, bias, the output dtype). The first
+call for a shape runs that module's replay of the table's rows of the shape,
+at every tuned M, for this GPU's arch and CU count, in a process of its own::
 
     python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only \\
-        --only cu_num=<cu>
+        --only cu_num=<cu> n=<N> k=<K> ...
 
 and waits for it. The replay runs the op's own host code on FakeTensors under
-``COMPILE_ONLY`` with the GPUs hidden, in the worker pool a build's replay
-uses, so it finds the kernels of every tuned shape and M as the runtime picks
-them, and builds their entries in this process's AOT cache directory
-(``FlyDSLAotCache``). This process never enters ``COMPILE_ONLY`` and launches
-nothing for it; its launches then load the entries. The table's first lookup
-therefore pays for all of it at once, instead of each shape and M's first
-request paying for its own.
+``COMPILE_ONLY`` with the GPUs hidden, so it finds the kernels of the shape
+as the runtime picks them, and builds their entries in this process's AOT
+cache directory (``FlyDSLAotCache``). This process never enters
+``COMPILE_ONLY`` and launches nothing for it; its launches then load the
+entries. The shape's first call therefore pays for every M at once, instead
+of each M's first request paying for its own.
 
-The table is the one the runtime reads: the merged table of every model by
-default, or the files ``AITER_CONFIG_*`` names. Point that variable at a
-model's own table to warm up that model only.
+Only the shape that is looked up: by default the runtime reads the merged
+table of every model, most of whose shapes a process never meets.
 
 ``--entries-only`` builds what a build's replay of the table builds: each
 row at its tuned M, and every kernel the runtime switches to at an M below
@@ -33,7 +33,7 @@ It also visits the M that rows of other backends serve, which a build's
 replay has no job for: the runtime falls back to a FlyDSL kernel where such
 a row's kernel does not take the M a lookup padded up to it.
 
-A stamp in the cache directory records a table that was warmed up, under the
+A stamp in the cache directory records a shape that was warmed up, under the
 toolchain fingerprint and a hash of the table, of the aiter sources a replay
 runs and of the variables the AOT caches declare: another process, or a later
 run, skips it until one of them changes. Processes take one file lock per
@@ -143,26 +143,29 @@ def _stamp(module_name: str, csv_path: str, target: list[str]) -> Path:
     return cache_root() / fingerprint() / "warm_up" / f"{h.hexdigest()[:24]}.done"
 
 
-def warm_up(module_name: str, csv_path: str, gfx=None, cu_num=None) -> bool:
-    """Build the AOT entries of the rows of ``csv_path`` for the arch ``gfx``
-    and CU count ``cu_num`` (the current GPU's by default; module doc), once
-    per process. ``module_name`` is the replay module of the table. Returns
-    whether the table is settled for this process: warmed up, found warmed up
-    or failed, or the warm-up is off. False under ``COMPILE_ONLY``, where a
-    later call may still warm it up."""
+def warm_up(module_name: str, csv_path: str, gfx=None, cu_num=None, **cells) -> bool:
+    """Build the AOT entries of the rows of ``csv_path`` that have ``cells``
+    (the shape a lookup asks for: ``n``, ``k`` and the table's other key
+    columns), for the arch ``gfx`` and CU count ``cu_num`` (the current GPU's
+    by default; module doc), once per process and shape. ``module_name`` is
+    the replay module of the table. Returns whether the shape is settled for
+    this process: warmed up, found warmed up or failed, or the warm-up is
+    off. False under ``COMPILE_ONLY``, where a later call may still warm it
+    up."""
     if not enabled():
         return True
-    key = (module_name, csv_path, gfx, cu_num)
+    shape = tuple(sorted((name, str(value)) for name, value in cells.items()))
+    key = (module_name, csv_path, gfx, cu_num, shape)
     if key in _done:
         return True
-    with _lock:  # a thread that meets a table being warmed up waits for it
+    with _lock:  # a thread that meets a shape being warmed up waits for it
         if key in _done:
             return True
         try:
-            settled = _warm_up(module_name, csv_path, gfx, cu_num)
+            settled = _warm_up(module_name, csv_path, gfx, cu_num, shape)
         except Exception as error:  # noqa: BLE001  launches build what they miss
             logger.warning(
-                f"FlyDSL AOT warm-up of {csv_path} failed: "
+                f"FlyDSL AOT warm-up of {dict(shape)} in {csv_path} failed: "
                 f"{type(error).__name__}: {error}"
             )
             settled = True
@@ -171,7 +174,7 @@ def warm_up(module_name: str, csv_path: str, gfx=None, cu_num=None) -> bool:
         return settled
 
 
-def _warm_up(module_name: str, csv_path: str, gfx, cu_num) -> bool:
+def _warm_up(module_name: str, csv_path: str, gfx, cu_num, shape: tuple) -> bool:
     from flydsl.utils import env as fly_env
 
     from .aot_cache import _cu_num, _file_lock, _target_arch
@@ -181,12 +184,13 @@ def _warm_up(module_name: str, csv_path: str, gfx, cu_num) -> bool:
     if not os.path.isfile(csv_path):
         return True
     arch = gfx or _target_arch()
-    only = f"cu_num={_cu_num() if cu_num is None else int(cu_num)}"
-    stamp = _stamp(module_name, csv_path, [arch, only])
+    only = [f"cu_num={_cu_num() if cu_num is None else int(cu_num)}"]
+    only += [f"{name}={value}" for name, value in shape]
+    stamp = _stamp(module_name, csv_path, [arch, *only])
     if _stamped(stamp):
         return True
-    # One lock for every table of this cache directory, so that ranks that
-    # meet different tables first run their replays in turn, not side by
+    # One lock for every warm-up of this cache directory, so that ranks that
+    # meet different shapes first run their replays in turn, not side by
     # side: each replay has its own workers (``_workers``).
     with _file_lock(stamp.parent / "warm_up.lock"):
         if not _stamped(stamp):  # else another process ran it meanwhile
@@ -211,7 +215,9 @@ def _stamped(stamp: Path) -> bool:
     return True
 
 
-def _replay(module_name: str, csv_path: str, arch: str, only: str, stamp: Path) -> None:
+def _replay(
+    module_name: str, csv_path: str, arch: str, only: list, stamp: Path
+) -> None:
     from aiter.aot.flydsl.common import replay_env
 
     from .aot_cache import cache_root
@@ -222,7 +228,7 @@ def _replay(module_name: str, csv_path: str, arch: str, only: str, stamp: Path) 
     # tables this process reads (it inherits ``AITER_CONFIG_*``) with the
     # GPUs hidden, and ends with this process.
     command = [sys.executable, "-m", module_name, "--arch", arch]
-    command += ["--csv", csv_path, "--entries-only", "--only", only]
+    command += ["--csv", csv_path, "--entries-only", "--only", *only]
     env = replay_env(arch, _workers())
     env.update({"AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()), ENV: "0"})
     log = stamp.with_suffix(".log")
@@ -243,7 +249,7 @@ def _replay(module_name: str, csv_path: str, arch: str, only: str, stamp: Path) 
         except subprocess.TimeoutExpired:
             code = f"timed out after {timeout:.0f} s"
     took = time.time() - started
-    what = f"{csv_path} for {arch} {only}"
+    what = f"{' '.join(only)} of {csv_path} for {arch}"
     if code != 0:
         # The rows that replayed have their entries; launches build the rest.
         reason = f"{what}: exit {code} after {took:.1f} s, see {log}"

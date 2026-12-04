@@ -1156,8 +1156,18 @@ def test_only_keeps_the_jobs_with_the_cells():
         {"n": 64, "k": 128, "cu_num": 80, "m": 2},
     ]
     assert replay._only(jobs, []) == jobs
-    assert replay._only(jobs, ["cu_num=256"]) == jobs[:2]  # what a warm-up asks
+    assert replay._only(jobs, ["cu_num=256"]) == jobs[:2]
+    # What a warm-up asks: the shape of a lookup, on this device.
     assert replay._only(jobs, ["n=64", "k=128", "cu_num=256"]) == jobs[:1]
+    # A job without the cell, or with a blank one (a table reads it as its
+    # default), is kept: dropping it would build too little.
+    jobs = [
+        {"n": 64, "w_scale_block": "32x32"},
+        {"n": 64, "w_scale_block": ""},
+        {"n": 64},
+        {"n": 64, "w_scale_block": "1x32"},
+    ]
+    assert replay._only(jobs, ["n=64", "w_scale_block=32x32"]) == jobs[:3]
 
 
 def test_an_entries_only_replay_runs_one_job_of_each_kind_alone_first(monkeypatch):
@@ -1562,24 +1572,57 @@ def test_a_compile_only_lookup_leaves_the_warm_up_for_later(warm_up_env, monkeyp
     from aiter.ops import gemm_op_common
     from aiter.ops.flydsl import aot_warm_up
 
-    monkeypatch.setattr(gemm_op_common, "_WARMED_TABLES", set())
+    monkeypatch.setattr(gemm_op_common, "_WARMED_SHAPES", set())
     monkeypatch.setenv("COMPILE_ONLY", "1")
-    assert not aot_warm_up.warm_up(_GEMM, warm_up_env.table)
-    gemm_op_common.warm_up_tuned_table(warm_up_env.table)
-    assert not warm_up_env.commands and not gemm_op_common._WARMED_TABLES
+    assert not aot_warm_up.warm_up(_GEMM, warm_up_env.table, n=64, k=128)
+    gemm_op_common.warm_up_tuned_shape(warm_up_env.table, 64, 128)
+    assert not warm_up_env.commands and not gemm_op_common._WARMED_SHAPES
     monkeypatch.delenv("COMPILE_ONLY")
-    gemm_op_common.warm_up_tuned_table(warm_up_env.table)
-    gemm_op_common.warm_up_tuned_table(warm_up_env.table)
+    gemm_op_common.warm_up_tuned_shape(warm_up_env.table, 64, 128)
+    gemm_op_common.warm_up_tuned_shape(warm_up_env.table, 64, 128)
     assert len(warm_up_env.commands) == 1
 
 
 def test_only_a_table_with_a_replay_is_warmed_up(warm_up_env, monkeypatch, tmp_path):
     from aiter.ops import gemm_op_common
 
-    monkeypatch.setattr(gemm_op_common, "_WARMED_TABLES", set())
+    monkeypatch.setattr(gemm_op_common, "_WARMED_SHAPES", set())
     other = tmp_path / "a8w8_tuned_gemm.csv"  # the CK table: no FlyDSL replay
     other.write_text("gfx,cu_num,M,N,K\n")
-    gemm_op_common.warm_up_tuned_table(str(other))
+    gemm_op_common.warm_up_tuned_shape(str(other), 64, 128)
     assert not warm_up_env.commands
-    gemm_op_common.warm_up_tuned_table(warm_up_env.table, "gfx950", 256)
+    gemm_op_common.warm_up_tuned_shape(warm_up_env.table, 64, 128, "gfx950", 256)
     assert len(warm_up_env.commands) == 1
+
+
+def test_a_lookup_warms_up_its_own_shape_only(warm_up_env, monkeypatch):
+    """Not the table: by default the runtime reads the merged table of every
+    model, most of whose shapes a process never meets."""
+    import torch
+
+    from aiter.ops import gemm_op_common
+
+    monkeypatch.setattr(gemm_op_common, "_WARMED_SHAPES", set())
+    table = warm_up_env.table
+    shape = dict(bias=False, dtype="torch.bfloat16", outdtype=torch.bfloat16)
+    gemm_op_common.warm_up_tuned_shape(table, 64, 128, **shape)
+    gemm_op_common.warm_up_tuned_shape(table, 64, 128, **shape)  # every M asks
+    [(command, _)] = warm_up_env.commands
+    assert command[command.index("--only") + 1 :] == [
+        "cu_num=256",
+        "bias=False",
+        "dtype=torch.bfloat16",
+        "k=128",
+        "n=64",
+        "outdtype=torch.bfloat16",
+    ]
+    # Another shape of the table, or another value of a key column, is its own.
+    gemm_op_common.warm_up_tuned_shape(table, 64, 256, **shape)
+    gemm_op_common.warm_up_tuned_shape(table, 64, 128, **{**shape, "bias": True})
+    assert len(warm_up_env.commands) == 3
+    # And a later process finds each one's stamp.
+    monkeypatch.setattr(gemm_op_common, "_WARMED_SHAPES", set())
+    warm_up_env.new_process()
+    gemm_op_common.warm_up_tuned_shape(table, 64, 128, **shape)
+    gemm_op_common.warm_up_tuned_shape(table, 64, 256, **shape)
+    assert len(warm_up_env.commands) == 3

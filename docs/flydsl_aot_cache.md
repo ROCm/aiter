@@ -186,23 +186,24 @@ another process building the same entry, as a prebuild does. Every shape a
 process meets adds an entry and a lock file: nothing deletes them, so clear
 the directory if it grows too big.
 
-**Warming a table up.** With `AITER_FLYDSL_AOT_WARM_UP=1` (off by default),
-the first lookup in a tuned GEMM table in a process builds the entries of
-every row of that table for this GPU's arch and CU count, instead of each
-shape and M's first request building its own
+**Warming a shape up.** With `AITER_FLYDSL_AOT_WARM_UP=1` (off by default),
+the first lookup of a tuned GEMM shape in a process builds the entries of that
+shape at every tuned M, instead of each M's first request building its own
 (`aiter/ops/flydsl/aot_warm_up.py`, called from the tuned lookups through
-`gemm_op_common.warm_up_tuned_table`). It runs the table's replay in a
-process of its own,
+`gemm_op_common.warm_up_tuned_shape`). The shape is what the lookup asks
+for: N, K and the table's other key columns (the weight dtype, the scale
+block, bias and the dtypes of a BF16 GEMM), on this GPU's arch and CU count.
+It runs the replay of those rows in a process of its own,
 
 ```
-python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only --only cu_num=<cu>
+python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only --only cu_num=<cu> n=<N> k=<K> ...
 ```
 
-and waits for it, so the serving process never enters `COMPILE_ONLY`. The
-table is the one the runtime reads: the merged table of every model by
-default, or a model's own when `AITER_CONFIG_*` names it.
+and waits for it, so the serving process never enters `COMPILE_ONLY`. Only
+that shape is built: by default the runtime reads the merged table of every
+model, most of whose shapes a process never meets.
 
-`--entries-only` builds what a build's replay of the table builds, each row at
+`--entries-only` builds what a build's replay of those rows builds, each row at
 its tuned M and every kernel the runtime switches to at an M below it, but
 tells those M apart by the AOT entries they request
 (`aot_cache.requested_entries`: the host code runs, nothing is traced) and
@@ -217,7 +218,7 @@ CPUs, at most 32 workers, not a build's budget
 (`AITER_FLYDSL_AOT_WARM_UP_JOBS` names another count; `AITER_MAX_JOBS` still
 bounds it). A stamp under `<fingerprint>/warm_up/` (keyed by the table's
 contents, the aiter sources a replay runs and the variables the AOT caches
-declare) lets later processes skip a table. Processes take one file lock per
+declare) lets later processes skip a shape. Processes take one file lock per
 cache directory, so ranks that start together run one replay at a time, and a
 rank that waited finds the stamp. A replay that fails or times out
 (`AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`, 1800 s) logs a warning and leaves a

@@ -809,13 +809,16 @@ def _jobs(module: Any, csv_paths: list[str], args: argparse.Namespace | None) ->
 
 
 def _only(jobs: list[dict], only: list[str]) -> list[dict]:
-    """The jobs whose cells have the values ``only`` names (``KEY=VALUE``)."""
+    """The jobs whose cells have the values ``only`` names (``KEY=VALUE``).
+    A job with no such cell, or a blank one, is kept: a table reads a blank
+    cell as its default, and dropping a job builds too little."""
     wanted = dict(item.split("=", 1) for item in only)
-    return [
-        job
-        for job in jobs
-        if all(str(job.get(key)) == value for key, value in wanted.items())
-    ]
+
+    def has(job: dict, key: str, value: str) -> bool:
+        cell = job.get(key)
+        return cell is None or str(cell) in ("", value)
+
+    return [job for job in jobs if all(has(job, k, v) for k, v in wanted.items())]
 
 
 def _child_env(module: Any, csv_paths: list[str]) -> dict[str, str] | None:

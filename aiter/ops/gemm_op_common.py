@@ -7,24 +7,31 @@ from aiter import logger
 
 from ..jit.core import compile_ops
 
-# (tuned_file, gfx, cu_num) whose warm-up is settled for this process.
-_WARMED_TABLES: set = set()
+# (tuned_file, gfx, cu_num, shape) whose warm-up is settled for this process.
+_WARMED_SHAPES: set = set()
 
 
-def warm_up_tuned_table(tuned_file: str, gfx=None, cu_num=None) -> None:
+def warm_up_tuned_shape(
+    tuned_file: str, n: int, k: int, gfx=None, cu_num=None, **cells
+) -> None:
     """With ``AITER_FLYDSL_AOT_WARM_UP=1``, build the FlyDSL AOT entries of
-    every row of a tuned GEMM table the first time this process looks a
-    shape up in it (``aiter.ops.flydsl.aot_warm_up``): the rows of the arch
-    and CU count the lookup reads (``gfx``, ``cu_num``; the current GPU's by
-    default). A table with no FlyDSL replay
-    (``aiter.aot.flydsl.gemm.TABLES``) has none. The lookups call this at
-    every shape and M, so a settled table returns at once, and a thread that
-    meets a table being warmed up waits for it; nothing here raises into a
-    lookup."""
+    the shape a tuned GEMM lookup asks for the first time this process looks
+    it up (``aiter.ops.flydsl.aot_warm_up``): the table's rows of that N and
+    K and of the other key columns the lookup has (``cells``: ``q_dtype_w``,
+    ``w_scale_block``, ``bias``, ...), at every tuned M, for the arch and CU
+    count the lookup reads (``gfx``, ``cu_num``; the current GPU's by
+    default). Not the table's other shapes: by default the runtime reads the
+    merged table of every model.
+
+    A table with no FlyDSL replay (``aiter.aot.flydsl.gemm.TABLES``) has
+    none. The lookups call this at every M, so a settled shape returns at
+    once, and a thread that meets a shape being warmed up waits for it;
+    nothing here raises into a lookup."""
     if os.environ.get("AITER_FLYDSL_AOT_WARM_UP") != "1":
         return
-    table = (tuned_file, gfx, cu_num)
-    if table in _WARMED_TABLES:
+    cells = {name: str(value) for name, value in cells.items()}
+    shape = (tuned_file, int(n), int(k), gfx, cu_num, tuple(sorted(cells.items())))
+    if shape in _WARMED_SHAPES:
         return
     try:
         from aiter.aot.flydsl import gemm
@@ -38,15 +45,23 @@ def warm_up_tuned_table(tuned_file: str, gfx=None, cu_num=None) -> None:
         else:
             from .flydsl.aot_warm_up import warm_up
 
-            settled = warm_up(gemm.__name__, tuned_file, gfx=gfx, cu_num=cu_num)
+            settled = warm_up(
+                gemm.__name__,
+                tuned_file,
+                gfx=gfx,
+                cu_num=cu_num,
+                n=shape[1],
+                k=shape[2],
+                **cells,
+            )
     except Exception as error:  # noqa: BLE001  e.g. FlyDSL is not installed
         logger.warning(
-            f"FlyDSL AOT warm-up of {tuned_file} skipped: "
+            f"FlyDSL AOT warm-up of N={n} K={k} in {tuned_file} skipped: "
             f"{type(error).__name__}: {error}"
         )
         settled = True
     if settled:
-        _WARMED_TABLES.add(table)
+        _WARMED_SHAPES.add(shape)
 
 
 @compile_ops("module_gemm_common", fc_name="getPaddedM", ffi_type="ctypes")
