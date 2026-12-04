@@ -663,6 +663,73 @@ class MegaMoEGfx1250:
         """
         self._ep.prefetch(topk_ids, recv_token_bound)
 
+    def m_tile(self, recv_token_bound: int | None = None) -> int:
+        """Rows each local expert's routed rows are padded to by
+        ``forward(recv_token_bound=recv_token_bound)``: an expert's tile count is
+        ``ceil(rows / m_tile())``. Pure: resolves the same config forward() would
+        launch without touching dispatch state or the GPU.
+
+        On the compact dispatch this is the plan's row alignment
+        (``_CompactDispatch.align_m_for``). On mori's, dispatch does not group
+        rows by expert; ``forward``'s GEMM (``fused_moe`` -> the gfx1250 grouped
+        EP TDM path, ``grouped_gemm_gfx1250_a8w4``) picks this bound's row
+        alignment off the grouped-GEMM CSV itself (``resolve_tdm_tiles``), with
+        no further clamp. ``q_dtype_a`` follows the same two rules that path
+        does: the dispatch wire's own quantized dtype; or, on the bf16 wire,
+        ``resolve_activation_dtype``'s gfx1250 verdict (M-independent there),
+        then ``resolve_strict_q_dtype_a``'s gfx1250-strict a4w4->a8w4 fallback.
+        The fp4/fp8 wires always carry an ``a1_scale`` (the dispatch's own
+        scales), which ``is_quant_dispatch_wire`` reports. On the bf16 wire a
+        caller-supplied ``a1_scale`` only matters on gfx1250-strict, where the
+        fallback raises and the call never runs, so it never changes the tile.
+        """
+        disp = self._ep._dispatch
+        if isinstance(disp, _CompactDispatch):
+            return disp.align_m_for(recv_token_bound)
+        # The live GPU, as grouped_gemm_gfx1250_a8w4 reads it (this module's
+        # get_gfx is the build-time one).
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+            resolve_strict_q_dtype_a,
+            resolve_tdm_tiles,
+        )
+
+        config = self._config
+        bound = config.max_recv if recv_token_bound is None else int(recv_token_bound)
+        gfx = get_gfx_runtime()
+        q_dtype_a = config.dispatch_wire_spec.quant_dtype
+        if q_dtype_a is None:
+            from aiter.moev2.policy import resolve_activation_dtype
+
+            q_dtype_a = resolve_activation_dtype(
+                self.compute.quant_type,
+                dtypes.fp4x2,
+                activation=self.compute.activation,
+                gate_mode=GateMode.INTERLEAVE,
+                M=bound,
+                hidden_dtype=torch.bfloat16,
+                gfx=gfx,
+            )
+        q_dtype_a = resolve_strict_q_dtype_a(
+            q_dtype_a, gfx=gfx, a1_scale_given=config.is_quant_dispatch_wire
+        )
+        _, tdm_kw = resolve_tdm_tiles(
+            csv_token_count=bound,
+            split_m=None,
+            model_dim=config.hidden_dim,
+            inter_dim=config.geometry.inter_dim,
+            experts=config.experts_per_rank,
+            topk=-1,
+            activation=self.compute.activation,
+            dtype=dtypes.bf16,
+            q_dtype_a=q_dtype_a,
+            q_dtype_w=dtypes.fp4x2,
+            quant_type=self.compute.quant_type,
+            ep_fused=self.recipe.combine == CombineKind.FUSED_SCATTER,
+        )
+        tile_m = tdm_kw.get("tile_m", 64)
+        return max(tile_m, tdm_kw.get("tile_m2", tile_m))
+
     # -- for callers that drive the transport themselves (ATOM's Triton experts)
     @property
     def _arena(self) -> SymmetricArena:

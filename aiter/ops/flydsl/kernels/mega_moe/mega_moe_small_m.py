@@ -1994,8 +1994,12 @@ class SmallMRuntime:
         self.w2_scale = w2_scale
         self._s1_disp = disp
 
+    def launch_config(self, run_tokens: int) -> MegaMoEConfig:
+        """Config of a call with ``run_tokens`` rows on this rank; an idle rank takes the 1-token bucket's."""
+        return self._configs[nearest_token_bucket(max(run_tokens, 1), FUSED_TOKEN_BUCKETS)]
+
     def _select_config(self, tokens: int) -> MegaMoEConfig:
-        config = self._configs[nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS)]
+        config = self.launch_config(tokens)
         self._active_config = config
         return config
 

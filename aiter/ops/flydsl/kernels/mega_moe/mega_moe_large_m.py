@@ -4173,13 +4173,23 @@ class LargeMRuntime:
         self.bind_weights(w1, w1_scale, w2, w2_scale)
         self.select_layer_state(layer_slot)
 
-    def _select_config(self, tokens: int) -> MegaMoEConfig:
-        config = select_fused_config(
+    def _config_for(self, tokens: int) -> MegaMoEConfig:
+        return select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
             model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
         )
+
+    def _select_config(self, tokens: int) -> MegaMoEConfig:
+        config = self._config_for(tokens)
         self._active_config = config
         return config
+
+    def launch_config(self, max_tokens: int | None = None) -> MegaMoEConfig:
+        """Config of a call whose largest EP rank has ``max_tokens`` rows. Launch geometry, tile_m and producer
+        counts are part of the cross-rank wire protocol, so every rank selects the config of the call's EP-wide
+        max_tokens (the MTPR without it), at least LARGE_M_MIN_TOKENS."""
+        tokens = self.mtpr if max_tokens is None else int(max_tokens)
+        return self._config_for(max(tokens, LARGE_M_MIN_TOKENS))
 
     def _run_fused_stage1(self, x, wts, scales, topk_ids, stream, config: MegaMoEConfig, *, preload=False,
         comb_out=None):
@@ -4311,14 +4321,10 @@ class LargeMRuntime:
     def _run_joint(self, x, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens, comb_out=None):
         if not 0 <= run_tokens <= self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} outside [0, {self.mtpr}]")
-        if max_tokens is None:
-            max_tokens = self.mtpr
-        elif not run_tokens <= max_tokens <= self.mtpr:
+        if max_tokens is not None and not run_tokens <= max_tokens <= self.mtpr:
             raise ValueError(f"max_tokens={max_tokens} must be in [{run_tokens}, {self.mtpr}]")
-        # Launch geometry, tile_m and producer counts are part of the cross-rank wire protocol, so every rank
-        # selects the config of the call's EP-wide max_tokens, at least LARGE_M_MIN_TOKENS (the MTPR config
-        # without it).
-        config = self._select_config(max(int(max_tokens), LARGE_M_MIN_TOKENS))
+        config = self.launch_config(max_tokens)
+        self._active_config = config
         self._run_fused_stage1(x, wts, scales, topk_ids, stream, config, comb_out=comb_out)
         if comb_out is not None:
             return comb_out
