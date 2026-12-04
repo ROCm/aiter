@@ -314,6 +314,13 @@ def _setprio_inc_wg(amount):
     )
 
 
+def _fake_use(vals):
+    """Keep ``vals`` live to this point via ``llvm.fake.use``, not empty inline asm."""
+    for v in vals:
+        op = _ir(fx.ptrtoint(v) if hasattr(v, "address_space") else v)
+        llvm_dialect.call_intrinsic(None, "llvm.fake.use", [op], [], [])
+
+
 def _keepalive_sgpr(vals):
     """``_keepalive`` for uniform values. The wait the SMEM result needs lands HERE, not
     at the load, so placing this late is what buys the issue-to-wait distance."""
