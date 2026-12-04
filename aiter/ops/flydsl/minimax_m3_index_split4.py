@@ -341,6 +341,14 @@ _BUFFERS: dict = {}
 # process (two threads could otherwise enter two setups and pair them differently
 # across ranks), and a thread that finds a setup under way waits for its result.
 _BUFFERS_LOCK = threading.RLock()
+# Buffer sets a failed fused setup retired: kept alive for the process, since a
+# graph captured before the failure still holds their raw addresses (the device
+# counter and the LUT are torch allocations). Replaying such a graph after a real
+# launch failure may meet peers whose counters disagree; the kernel's bounded
+# waits then trap instead of hanging the GPUs.
+_RETIRED: list = []
+# Test hook: fail the fused warm-up after its launches (every rank sets it).
+_TEST_FAIL_TOPK_WARM_UP = False
 
 
 def buffers_key(tp, device_index: int, S: int, width: int) -> tuple:
@@ -905,6 +913,7 @@ def _create_marker(buf, tp, key) -> None:
             error,
         )
         buf.mark, buf.retired = None, True
+        _RETIRED.append(buf)
         _BUFFERS[key] = None
         return
     except RuntimeError as error:  # agreed by every rank, before any launch
@@ -955,6 +964,8 @@ def _warm_up_topk(buf, tp, mark) -> None:
         for call in calls:
             _launch_topk_locked(buf, mark, *call)
         torch.cuda.synchronize(device)
+        if _TEST_FAIL_TOPK_WARM_UP:
+            raise RuntimeError("injected (test)")
     except Exception as error:  # noqa: BLE001 - agreed below
         failure = error
     if not _agree(failure is None, tp.cpu_group):
@@ -1017,7 +1028,10 @@ def minimax_m3_index_split4_topk(
     an eager call made the buffers. ``min_reqs`` None: TK_MAX_ROWS // S requests
     (16 at S = 8; the split4 scorer's own default, 32, never fits 128 rows). Every rank of the group must make the same
     calls in the same order, with the same shapes, ``min_reqs`` and pins; the
-    route is rank-invariant. Invalid arguments raise ValueError."""
+    route is rank-invariant. Invalid arguments raise ValueError (with the route
+    switched on, on gfx950; elsewhere the call returns False first)."""
+    if not enabled() or not _arch_ok():
+        return False  # the caller's path, before the scorer's arch validation
     if min_reqs is not None and (
         isinstance(min_reqs, bool) or not isinstance(min_reqs, int) or min_reqs < 1
     ):

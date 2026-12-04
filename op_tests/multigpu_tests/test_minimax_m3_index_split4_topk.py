@@ -30,16 +30,16 @@ import torch
 import torch.distributed as dist
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import test_minimax_m3_index_split4 as T  # noqa: E402
+import test_minimax_m3_index_split4 as T
 
-from aiter.dist.parallel_state import (  # noqa: E402
+from aiter.dist.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
     ensure_model_parallel_initialized,
     get_tp_group,
     init_distributed_environment,
 )
-from aiter.dist.utils import (  # noqa: E402
+from aiter.dist.utils import (
     get_distributed_init_method,
     get_ip,
     get_open_port,
@@ -79,12 +79,12 @@ def _attend(att, table, seq, ids, scores=None, max_seq=None, pins=(0, 0), splits
     out = torch.empty_like(q)
     kw = {}
     if scores is not None:
-        kw = dict(
-            index_score=scores,
-            index_max_seq_len=max_seq,
-            init_blocks=pins[0],
-            local_blocks=pins[1],
-        )
+        kw = {
+            "index_score": scores,
+            "index_max_seq_len": max_seq,
+            "init_blocks": pins[0],
+            "local_blocks": pins[1],
+        }
     sparse_pa_nvfp4_decode(
         q, kv, ids, table, seq, SM, out, query_len=S, splits=splits, **kw
     )
@@ -304,11 +304,11 @@ def rank_main(rank, init_method, cases):
     torch.cuda.synchronize()
     gate_bad += buf.calls() != c0
     for bad in (
-        dict(min_reqs=0),
-        dict(min_reqs=True),
-        dict(ids=new_ids()[:, :, :8]),
-        dict(ids=new_ids().to(torch.int64)),
-        dict(pins=(-1, 0)),
+        {"min_reqs": 0},
+        {"min_reqs": True},
+        {"ids": new_ids()[:, :, :8]},
+        {"ids": new_ids().to(torch.int64)},
+        {"pins": (-1, 0)},
     ):
         try:
             _fused(
@@ -353,6 +353,43 @@ def rank_main(rank, init_method, cases):
     mixed_bad += buf.calls() != c0 + 6
     mixed_bad += _marker_bad(M, buf)
     extra["mixed_bad"] = int(mixed_bad)
+    # a fused setup that fails after its launches (injected on every rank) retires
+    # the shape class's buffer set: the fused call declines, the unfused route
+    # falls back to the one-GPU scorer, and a graph captured on the set before
+    # still replays on the retained buffers
+    mb_f = 900
+    wide = torch.zeros((table.shape[0], mb_f), dtype=torch.int32, device=device)
+    wide[:, : table.shape[1]] = table
+    ref_f = T._reference(pages, wide, seq, q_h, S, mb_f)
+    live_f = T._live(seq, S, mb_f)
+    o_g = torch.full_like(ref_f, float("nan"))
+    T._score(pages, wide, seq, q_h, S, mb_f, o_g, min_reqs=1)  # makes the set
+    torch.cuda.synchronize()
+    b_f = M.buffers_for(rank, S, mb_f)
+    gph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gph):
+        T._score(pages, wide, seq, q_h, S, mb_f, o_g, min_reqs=1)
+    dist.barrier(group=tp.cpu_group)
+    M._TEST_FAIL_TOPK_WARM_UP = True
+    retire_bad = int(bool(_fused(pages, wide, seq, q_h, mb_f, new_ids(), pins)))
+    M._TEST_FAIL_TOPK_WARM_UP = False
+    retire_bad += M.buffers_for(rank, S, mb_f) is not None
+    retire_bad += not (b_f.retired and b_f.mark is None and b_f in M._RETIRED)
+    c_f = b_f.calls()
+    o = torch.full_like(ref_f, float("nan"))
+    T._score(pages, wide, seq, q_h, S, mb_f, o, min_reqs=1)  # the one-GPU scorer
+    torch.cuda.synchronize()
+    retire_bad += T._mismatch(ref_f, o, live_f)
+    retire_bad += b_f.calls() != c_f
+    retire_bad += bool(_fused(pages, wide, seq, q_h, mb_f, new_ids(), pins))
+    o_g.fill_(float("nan"))
+    dist.barrier(group=tp.cpu_group)
+    gph.replay()
+    torch.cuda.synchronize()
+    retire_bad += T._mismatch(ref_f, o_g, live_f)
+    retire_bad += b_f.calls() != c_f + 1
+    del gph
+    extra["retire_bad"] = int(retire_bad)
     # a capture whose shape class has the scorer's buffers but no top-16 buffer yet,
     # and one without any buffers, both decline (False) and launch nothing
     capture_bad = 0
@@ -414,6 +451,94 @@ def _timed(g, tp, iters=50):
     return a.elapsed_time(b) * 1000 / iters
 
 
+def _perf_batch(rank, tp, dev, batch, ctx, L):
+    """One request count of ``--perf``: (ids mismatches, us per layer per arm)."""
+    from aiter.ops.flydsl import minimax_m3_index_score_work_map
+
+    rows = batch * S
+    layers = []
+    for layer in range(L):
+        pages, table, seq, iq, nb = T._case(
+            batch, S, ctx, 7000 + 100 * layer + batch, dev, mb=PERF_MB
+        )
+        seq.fill_(ctx)
+        att = _attn_inputs(pages.shape[0], rows, dev, 9000 + layer)
+        layers.append((pages, table, seq, iq[:, rank : rank + 1].contiguous(), att))
+    nb = PERF_MB
+    wm = minimax_m3_index_score_work_map(layers[0][2], nb, S, 1, nvfp4=True)
+    sc = [torch.empty((1, rows, nb), device=dev) for _ in range(L)]
+    ids = [
+        torch.full((1, rows, TOPK), -7, dtype=torch.int32, device=dev) for _ in range(L)
+    ]
+    outs = [torch.empty_like(x[4][1]) for x in layers]
+
+    def attend(layer, k, use_scores):
+        from aiter.ops.flydsl import sparse_pa_nvfp4_decode
+
+        _, table, seq, _, (kv, q) = layer
+        kw = {}
+        if use_scores:
+            kw = {
+                "index_score": sc[k],
+                "index_max_seq_len": ctx,
+                "init_blocks": PERF_PINS[0],
+                "local_blocks": PERF_PINS[1],
+            }
+        sparse_pa_nvfp4_decode(
+            q, kv, ids[k], table, seq, SM, outs[k], query_len=S, **kw
+        )
+
+    def arm_one_gpu(attn=True):
+        for k, x in enumerate(layers):
+            T._score(x[0], x[1], x[2], x[3], S, nb, sc[k], wm, split4=False)
+            if attn:
+                attend(x, k, True)
+
+    def arm_split4(attn=True):
+        for k, x in enumerate(layers):
+            T._score(x[0], x[1], x[2], x[3], S, nb, sc[k], min_reqs=1)
+            if attn:
+                attend(x, k, True)
+
+    def arm_fused(attn=True):
+        for k, x in enumerate(layers):
+            took = _fused(x[0], x[1], x[2], x[3], nb, ids[k], PERF_PINS)
+            assert took
+            if attn:
+                attend(x, k, False)
+
+    # eager first (buffers, compiles, workspaces), checking the three agree
+    bad = 0
+    arm_one_gpu()
+    torch.cuda.synchronize()
+    ids_a = [i.clone() for i in ids]
+    arm_split4()
+    torch.cuda.synchronize()
+    bad += sum(_bad_ids(a, b) for a, b in zip(ids_a, ids))
+    arm_fused()
+    torch.cuda.synchronize()
+    bad += sum(_bad_ids(a, b) for a, b in zip(ids_a, ids))
+    arms = (
+        ("a_1gpu+attn", lambda: arm_one_gpu(True)),
+        ("b_split4+attn", lambda: arm_split4(True)),
+        ("c_fused+attn", lambda: arm_fused(True)),
+        ("1gpu_scorer", lambda: arm_one_gpu(False)),
+        ("split4_scorer", lambda: arm_split4(False)),
+        ("fused_top16", lambda: arm_fused(False)),
+    )
+    graphs = []
+    for name, fn in arms:
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            fn()
+        graphs.append((name, g))
+    times = {name: _timed(g, tp) / L for name, g in graphs}
+    # a second pass, best of two (the first arms warm the clocks)
+    for name, g in graphs:
+        times[name] = min(times[name], _timed(g, tp) / L)
+    return bad, {k: round(v, 1) for k, v in times.items()}
+
+
 def perf_main(rank, init_method, reqs, ctx, L):
     torch.cuda.set_device(rank)
     init_distributed_environment(
@@ -422,94 +547,10 @@ def perf_main(rank, init_method, reqs, ctx, L):
     ensure_model_parallel_initialized(WORLD, 1)
     tp = get_tp_group()
     dev = torch.device("cuda", rank)
-    from aiter.ops.flydsl import minimax_m3_index_score_work_map
-
     res = []
     for batch in reqs:
-        rows = batch * S
-        layers = []
-        for layer in range(L):
-            pages, table, seq, iq, nb = T._case(
-                batch, S, ctx, 7000 + 100 * layer + batch, dev, mb=PERF_MB
-            )
-            seq.fill_(ctx)
-            att = _attn_inputs(pages.shape[0], rows, dev, 9000 + layer)
-            layers.append((pages, table, seq, iq[:, rank : rank + 1].contiguous(), att))
-        nb = PERF_MB
-        wm = minimax_m3_index_score_work_map(layers[0][2], nb, S, 1, nvfp4=True)
-        sc = [torch.empty((1, rows, nb), device=dev) for _ in range(L)]
-        ids = [
-            torch.full((1, rows, TOPK), -7, dtype=torch.int32, device=dev)
-            for _ in range(L)
-        ]
-        outs = [torch.empty_like(x[4][1]) for x in layers]
-
-        def attend(layer, k, use_scores):
-            from aiter.ops.flydsl import sparse_pa_nvfp4_decode
-
-            _, table, seq, _, (kv, q) = layer
-            kw = {}
-            if use_scores:
-                kw = dict(
-                    index_score=sc[k],
-                    index_max_seq_len=ctx,
-                    init_blocks=PERF_PINS[0],
-                    local_blocks=PERF_PINS[1],
-                )
-            sparse_pa_nvfp4_decode(
-                q, kv, ids[k], table, seq, SM, outs[k], query_len=S, **kw
-            )
-
-        def arm_one_gpu(attn=True):
-            for k, x in enumerate(layers):
-                T._score(x[0], x[1], x[2], x[3], S, nb, sc[k], wm, split4=False)
-                if attn:
-                    attend(x, k, True)
-
-        def arm_split4(attn=True):
-            for k, x in enumerate(layers):
-                T._score(x[0], x[1], x[2], x[3], S, nb, sc[k], min_reqs=1)
-                if attn:
-                    attend(x, k, True)
-
-        def arm_fused(attn=True):
-            for k, x in enumerate(layers):
-                took = _fused(x[0], x[1], x[2], x[3], nb, ids[k], PERF_PINS)
-                assert took
-                if attn:
-                    attend(x, k, False)
-
-        # eager first (buffers, compiles, workspaces), checking the three agree
-        bad = 0
-        arm_one_gpu()
-        torch.cuda.synchronize()
-        ids_a = [i.clone() for i in ids]
-        arm_split4()
-        torch.cuda.synchronize()
-        bad += sum(_bad_ids(a, b) for a, b in zip(ids_a, ids))
-        arm_fused()
-        torch.cuda.synchronize()
-        bad += sum(_bad_ids(a, b) for a, b in zip(ids_a, ids))
-        arms = (
-            ("a_1gpu+attn", lambda: arm_one_gpu(True)),
-            ("b_split4+attn", lambda: arm_split4(True)),
-            ("c_fused+attn", lambda: arm_fused(True)),
-            ("1gpu_scorer", lambda: arm_one_gpu(False)),
-            ("split4_scorer", lambda: arm_split4(False)),
-            ("fused_top16", lambda: arm_fused(False)),
-        )
-        graphs = []
-        for name, fn in arms:
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
-                fn()
-            graphs.append((name, g))
-        times = {name: _timed(g, tp) / L for name, g in graphs}
-        # a second pass, best of two (the first arms warm the clocks)
-        for name, g in graphs:
-            times[name] = min(times[name], _timed(g, tp) / L)
-        res.append((batch, bad, {k: round(v, 1) for k, v in times.items()}))
-        graphs = layers = sc = ids = outs = None  # free before the next batch
+        bad, times = _perf_batch(rank, tp, dev, batch, ctx, L)
+        res.append((batch, bad, times))
         torch.cuda.empty_cache()
     dist.barrier(group=tp.cpu_group)
     destroy_model_parallel()
