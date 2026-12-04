@@ -29,7 +29,7 @@ def main():
     bencher = RotatingBufferBench()
     bencher.min_pool_len = bencher.max_pool_len = 8
     keys = ("q", "hidden", "weights_proj", "positions", "cos_sin_cache")
-    for tokens in (8, 64, 128, 256):
+    for tokens in (8, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384):
         bencher.build_pool([partial(make_inputs, tokens)], [keys])
         base_us = 1000 * bencher.bench(baseline, kernels_per_graph=64)
         tuned_us = 1000 * bencher.bench(tuned, kernels_per_graph=64)
