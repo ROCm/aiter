@@ -60,9 +60,9 @@ def swiglu(g, u, limit=SWIGLU_LIMIT):
     return g * torch.sigmoid(1.702 * g) * (u + 1.0)
 
 
-def run_torch(x, w1, w2, topk_weight, topk_ids, fmt):
-    """fp32 reference: x [T, D], w1 [E, 2I, D] (gate rows first), w2 [E, D, I]."""
-    _, two_i, _ = w1.shape
+def run_torch(x, w1, w2, topk_weight, topk_ids, fmt, limit=SWIGLU_LIMIT):
+    """fp32 reference: x [T, D], w1 [E, 2I, D] (gate rows first), w2 [E, D, I]; routes outside [0, E) dropped."""
+    E, two_i, _ = w1.shape
     inter = two_i // 2
     xq = fake_mx(x, fmt)
     w1q = fake_mx(w1, fmt)
@@ -73,12 +73,36 @@ def run_torch(x, w1, w2, topk_weight, topk_ids, fmt):
     rows = torch.arange(T).repeat_interleave(K)
     wts = topk_weight.reshape(-1).float()
     for e in torch.unique(flat).tolist():
+        if not 0 <= e < E:
+            continue
         sel = (flat == e).nonzero().squeeze(1)
         r = rows[sel]
         gu = xq[r] @ w1q[e].T
-        h = fake_mx(swiglu(gu[:, :inter], gu[:, inter:]), fmt)
+        h = fake_mx(swiglu(gu[:, :inter], gu[:, inter:], limit), fmt)
         out.index_add_(0, r, (h @ w2q[e].T) * wts[sel, None])
     return out
+
+
+def check_close(got, ref, fmt):
+    """Per-row-scaled elementwise bound plus a relative L2 bound; returns (err ratio, rel)."""
+    # bf16 output after fp32 accumulation, plus MX rounding ties the reference and the kernel may break apart;
+    # the per-element bound is scaled by each row's own magnitude, not the batch maximum
+    row_scale = ref.abs().amax(1, keepdim=True).clamp_min(1e-6)
+    err = checkAllclose(
+        (ref / row_scale),
+        (got.float() / row_scale),
+        rtol=2e-2,
+        atol=2e-2 if fmt == "bf16" else 6e-2,
+        tol_err_ratio=1e-3,
+        msg=f"fused_moe_onestage {fmt}",
+    )
+    assert err <= 1e-3, f"{fmt}: {err:.3%} of elements outside tolerance"
+    assert torch.isfinite(got).all(), f"{fmt}: unwritten or non-finite output"
+    rel = ((got.float() - ref).norm() / ref.norm()).item()
+    assert rel < (
+        5e-3 if fmt == "bf16" else 1e-2
+    ), f"{fmt}: relative L2 error {rel:.4f}"
+    return err, rel
 
 
 def make_inputs(tokens, experts, inter, topk, seed=0):
@@ -119,23 +143,7 @@ def test_fused_moe_onestage(tokens, experts, inter, topk, fmt):
         )
 
     got, us = run_perftest(run)
-    # bf16 output after fp32 accumulation, plus MX rounding ties the reference and the kernel may break apart;
-    # the per-element bound is scaled by each row's own magnitude, not the batch maximum
-    row_scale = ref.abs().amax(1, keepdim=True).clamp_min(1e-6)
-    err = checkAllclose(
-        (ref / row_scale),
-        (got.float() / row_scale),
-        rtol=2e-2,
-        atol=2e-2 if fmt == "bf16" else 6e-2,
-        tol_err_ratio=1e-3,
-        msg=f"fused_moe_onestage {fmt}",
-    )
-    assert err <= 1e-3, f"{fmt}: {err:.3%} of elements outside tolerance"
-    assert torch.isfinite(got).all(), f"{fmt}: unwritten or non-finite output"
-    rel = ((got.float() - ref).norm() / ref.norm()).item()
-    assert rel < (
-        5e-3 if fmt == "bf16" else 1e-2
-    ), f"{fmt}: relative L2 error {rel:.4f}"
+    err, rel = check_close(got, ref, fmt)
 
     routes = tokens * topk
     flops = 2 * routes * (D * 2 * inter + inter * D)
@@ -149,6 +157,45 @@ def test_fused_moe_onestage(tokens, experts, inter, topk, fmt):
         "err": err,
         "rel": rel,
     }
+
+
+def test_edge_cases(fmt):
+    """The paths the sweep does not take: more than 1024 experts (aiter moe_sorting), out=None, a non-default
+    SwiGLU limit, expert ids outside [0, E) (dropped), no tokens, and the shapes the op refuses.
+    """
+    tokens, experts, inter, topk, limit = 257, 1025, 128, 4, 5.0
+    x, w1, w2, topk_weight, topk_ids = make_inputs(tokens, experts, inter, topk, seed=1)
+    topk_ids[::7, 0] = -1
+    topk_ids[3::11, 1] = experts
+    weights = prepare_fused_moe_onestage_weights(w1, w2, fmt=fmt)
+    got = flydsl_fused_moe_onestage(
+        x, weights, topk_weight, topk_ids, swiglu_limit=limit
+    )
+    check_close(got, run_torch(x, w1, w2, topk_weight, topk_ids, fmt, limit), fmt)
+
+    empty = flydsl_fused_moe_onestage(x[:0], weights, topk_weight[:0], topk_ids[:0])
+    assert empty.shape == (0, D)
+
+    def refused(fn):
+        try:
+            fn()
+        except ValueError:
+            return
+        raise AssertionError("expected ValueError")
+
+    refused(
+        lambda: flydsl_fused_moe_onestage(
+            x, weights, topk_weight[:, :0], topk_ids[:, :0]
+        )
+    )
+    wide = torch.zeros(tokens, 65, dtype=torch.int32)
+    refused(lambda: flydsl_fused_moe_onestage(x, weights, wide.float(), wide))
+    refused(lambda: flydsl_fused_moe_onestage(x.cpu(), weights, topk_weight, topk_ids))
+    refused(lambda: prepare_fused_moe_onestage_weights(w1[:0], w2[:0], fmt=fmt))
+    refused(
+        lambda: prepare_fused_moe_onestage_weights(w1[:, :128], w2[:, :, :64], fmt=fmt)
+    )
+    aiter.logger.info("fused_moe_onestage %s: edge cases pass", fmt)
 
 
 def main():
@@ -165,7 +212,7 @@ def main():
         type=int,
         nargs="*",
         default=[17, 4096, 173520],
-        help="173520 = MAGI-2-preview's expert-parallel call (57840 tokens x 3 heads)",
+        help="173520: a large expert-parallel call (D 256, I 1280, 768 experts, top-6)",
     )
     parser.add_argument(
         "-e",
@@ -177,8 +224,13 @@ def main():
     )
     parser.add_argument("-i", "--inter", type=int, nargs="*", default=[1280])
     parser.add_argument("-k", "--topk", type=int, nargs="*", default=[6])
+    parser.add_argument(
+        "--no-edge", action="store_true", help="skip the edge-case checks"
+    )
     args = parser.parse_args()
     for fmt in args.fmt:
+        if not args.no_edge:
+            test_edge_cases(fmt)
         rows = [
             test_fused_moe_onestage(t, e, i, k, fmt)
             for t, e, i, k in itertools.product(

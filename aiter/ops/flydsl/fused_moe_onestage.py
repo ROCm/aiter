@@ -8,18 +8,18 @@
 with the gpt-oss clamped SwiGLU (aiter ActivationType.Swiglu: alpha 1.702, gate and up clamped to the limit, +1
 on the up half). One workgroup per 64-row block of one expert runs both GEMMs: the [rows * topk, I]
 intermediate never reaches HBM, which is what makes this faster than the two-stage fused_moe when experts are
-small (model dim 256). Measured at 173520 rows x top-6 over 768 experts, I 1280 (MAGI-2-preview's expert-parallel
-call) on MI355X: bf16 2.09 ms, MXFP8 1.36 ms, MXFP6 1.03 ms.
+small (model dim 256). See op_tests/test_flydsl_fused_moe_onestage.py for timings.
 
 Usage:
     weights = prepare_fused_moe_onestage_weights(w1, w2, fmt="mxfp6")   # once per layer
     y = flydsl_fused_moe_onestage(x, weights, topk_weight, topk_ids)     # per call
 
 Formats ("bf16", "mxfp8", "mxfp6"): the MX ones quantize weights, x and the SwiGLU output per 32 values along
-each GEMM's K, E8M0 scale 2^ceil(log2(amax / max)) (448 for E4M3, 7.5 for E2M3), round-half-even. Each kernel
-runs its own routing sort (aiter moe_sorting above 1024 experts for the MX kernels).
+each GEMM's K, E8M0 scale 2^ceil(log2(amax / max)) (448 for E4M3, 7.5 for E2M3), round-half-even. All three
+share one routing sort (kernels/fused_moe_onestage_common.py; aiter moe_sorting above 1024 experts).
 
-Constraints: gfx950; model dim 256; inter dim a multiple of 128; topk_ids int32 in [0, E).
+Constraints: gfx950; model dim 256; inter dim a multiple of 128; 1 <= topk <= min(E, 64); fewer than 2^22 tokens;
+every tensor on one GPU. Routes whose expert id is outside [0, E) are dropped.
 """
 
 from dataclasses import dataclass
@@ -29,6 +29,11 @@ import torch
 FORMATS = ("bf16", "mxfp8", "mxfp6")
 MODEL_DIM = 256
 PREPARE_CHUNK = 64  # experts quantized at a time: bounds the fp32 temporaries of the MX quantization
+# The kernels address with 32-bit offsets: weights below 2^31 elements, activations below 2^22 rows of D.
+MAX_EXPERTS = 32766
+MAX_WEIGHT_ELEMS = 2**31
+MAX_TOKENS = 2**22
+MAX_TOPK = 64
 
 
 def _kernel(fmt: str):
@@ -77,15 +82,22 @@ def prepare_fused_moe_onestage_weights(
         raise ValueError(
             f"w1 must be [E, 2I, D] and w2 [E, D, I], got {tuple(w1.shape)} and {tuple(w2.shape)}"
         )
-    if D != MODEL_DIM or inter % 128:
+    if D != MODEL_DIM or inter < 128 or inter % 128:
         raise ValueError(
-            f"model dim must be {MODEL_DIM} and inter dim a multiple of 128, got D {D}, I {inter}"
+            f"model dim must be {MODEL_DIM} and inter dim a positive multiple of 128, got D {D}, I {inter}"
+        )
+    if not 1 <= E <= MAX_EXPERTS:
+        raise ValueError(f"expert count must be in [1, {MAX_EXPERTS}], got {E}")
+    if w1.numel() >= MAX_WEIGHT_ELEMS:
+        raise ValueError(
+            f"w1 has {w1.numel()} elements; the kernels' 32-bit offsets take fewer than {MAX_WEIGHT_ELEMS}"
         )
     if (
         not (w1.is_floating_point() and w2.is_floating_point())
+        or not w1.is_cuda
         or w1.device != w2.device
     ):
-        raise ValueError("w1 and w2 must be float tensors on one device")
+        raise ValueError("w1 and w2 must be float tensors on one GPU")
     with torch.no_grad():
         if fmt == "bf16":
             tensors = kernel.prepare_w(w1, w2)
@@ -114,12 +126,15 @@ def flydsl_fused_moe_onestage(
     """The routed-expert sum of one MoE layer.
 
     Args:
-        hidden_states: contiguous bf16 [T, D].
-        weights: from prepare_fused_moe_onestage_weights.
+        hidden_states: contiguous bf16 [T, D], T < 2^22.
+        weights: from prepare_fused_moe_onestage_weights, on the hidden_states device.
         topk_weight: float [T, topk] routing weights (cast to fp32).
-        topk_ids: int32 [T, topk] expert ids in [0, E).
+        topk_ids: integer [T, topk] expert ids in [0, E) (cast to int32); routes outside it are dropped.
+            1 <= topk <= min(E, 64).
         swiglu_limit: the SwiGLU clamp (7 for gpt-oss-style experts).
         out: optional contiguous bf16 [T, D] destination (overwritten).
+
+    Runs on the current stream of the hidden_states device.
 
     Returns:
         bf16 [T, D].
@@ -135,7 +150,6 @@ def flydsl_fused_moe_onestage(
             f"weights must be FusedMoeOnestageWeights, got {type(weights).__name__}"
         )
     x = hidden_states
-    T = x.shape[0]
     if (
         x.dtype != torch.bfloat16
         or x.dim() != 2
@@ -145,6 +159,9 @@ def flydsl_fused_moe_onestage(
         raise ValueError(
             f"hidden_states must be contiguous bf16 [T, {weights.model_dim}], got {x.dtype} {tuple(x.shape)}"
         )
+    T = x.shape[0]
+    if T >= MAX_TOKENS:
+        raise ValueError(f"hidden_states has {T} rows; at most {MAX_TOKENS - 1}")
     if (
         topk_ids.dim() != 2
         or topk_ids.shape[0] != T
@@ -153,11 +170,27 @@ def flydsl_fused_moe_onestage(
         raise ValueError(
             f"topk_ids / topk_weight must be [T, topk], got {tuple(topk_ids.shape)} / {tuple(topk_weight.shape)}"
         )
-    if topk_ids.dtype != torch.int32:
-        topk_ids = topk_ids.to(torch.int32)
+    topk = topk_ids.shape[1]
+    if not 1 <= topk <= min(weights.experts, MAX_TOPK):
+        raise ValueError(
+            f"topk must be in [1, min(E, {MAX_TOPK})] = [1, {min(weights.experts, MAX_TOPK)}], got {topk}"
+        )
+    if topk_ids.is_floating_point() or topk_ids.is_complex():
+        raise ValueError(f"topk_ids must be integer, got {topk_ids.dtype}")
+    dev = x.device
+    tensors = [("topk_ids", topk_ids), ("topk_weight", topk_weight)]
+    tensors += [(f"weights.tensors[{i}]", t) for i, t in enumerate(weights.tensors)]
+    if out is not None:
+        tensors.append(("out", out))
+    if not x.is_cuda or any(t.device != dev for _, t in tensors):
+        bad = [f"{n} on {t.device}" for n, t in tensors if t.device != dev]
+        raise ValueError(
+            f"every tensor must be on the hidden_states GPU ({dev}): {', '.join(bad) or 'not a GPU'}"
+        )
+    topk_ids = topk_ids.to(torch.int32).contiguous()
     topk_weight = topk_weight.float().contiguous()
     if out is None:
-        out = torch.empty(T, weights.model_dim, dtype=torch.bfloat16, device=x.device)
+        out = torch.empty(T, weights.model_dim, dtype=torch.bfloat16, device=dev)
     elif (
         out.shape != (T, weights.model_dim)
         or out.dtype != torch.bfloat16
@@ -169,8 +202,9 @@ def flydsl_fused_moe_onestage(
             x,
             weights.tensors,
             topk_weight,
-            topk_ids.contiguous(),
+            topk_ids,
             out,
-            swiglu_limit=swiglu_limit,
+            float(swiglu_limit),
+            torch.cuda.current_stream(dev),
         )
     return out
