@@ -120,20 +120,29 @@ def mxfp8_decode_linear(
         x.dtype == torch.bfloat16
         and x.is_contiguous()
         and weight.shape == (n, k)
-        and weight.element_size() == 1
+        and weight.dtype == torch.float8_e4m3fn
         and weight.is_contiguous()
+        and weight_scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
         and weight_scale.numel() == n * (k // 32)
         and weight_scale.is_contiguous()
+        and weight.device == x.device
+        and weight_scale.device == x.device
     ):
         raise ValueError(
-            "mxfp8_decode_linear: needs contiguous bf16 x [M, K], e4m3 W [N, K], N * K / 32 scales"
+            "mxfp8_decode_linear: needs contiguous bf16 x [M, K], float8_e4m3fn W [N, K] and "
+            "N * K / 32 e8m0 (or uint8) scales, all on x's device"
         )
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
     elif not (
-        out.shape == (m, n) and out.dtype == torch.bfloat16 and out.is_contiguous()
+        out.shape == (m, n)
+        and out.dtype == torch.bfloat16
+        and out.is_contiguous()
+        and out.device == x.device
     ):
-        raise ValueError("mxfp8_decode_linear: out must be contiguous bf16 [M, N]")
+        raise ValueError(
+            "mxfp8_decode_linear: out must be contiguous bf16 [M, N] on x's device"
+        )
     tile_m = cfg[0]
     rows = -(-m // tile_m) * tile_m
     srows = -(-rows // 32) * 32
@@ -152,6 +161,7 @@ def mxfp8_decode_linear(
             n_tiles,
             n_tiles,
             stream,
+            specialization_key=x.device,
         )
         exe = _gemm(n, k, cfg)
         n_mb = rows // tile_m
@@ -167,6 +177,7 @@ def mxfp8_decode_linear(
             n_mb,
             n_mb * (n // cfg[1]),
             stream,
+            specialization_key=x.device,
         )
     return out
 

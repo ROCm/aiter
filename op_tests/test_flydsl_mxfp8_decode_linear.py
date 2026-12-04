@@ -27,6 +27,7 @@ needs_gfx950 = pytest.mark.skipif(
     not torch.cuda.is_available() or get_gfx_runtime() != "gfx950", reason="gfx950 only"
 )
 SHAPES = ((2560, 6144), (6144, 2048))
+REPEATS = 50
 ROWS = {
     (2560, 6144): [129, 150, 192, 255, 288, 300, 384, 449, 512],
     (6144, 2048): [
@@ -165,6 +166,12 @@ def test_gemm(n, k):
         y2 = op.mxfp8_decode_linear(x, wsh, wss)
         torch.cuda.synchronize()
         assert torch.equal(y.view(torch.int16), y2.view(torch.int16)), f"repeat M={m}"
+        # many launches of the same row: a register race would show up as an occasional mismatch
+        for _ in range(REPEATS):
+            y3 = op.mxfp8_decode_linear(x, wsh, wss)
+            assert torch.equal(
+                y.view(torch.int16), y3.view(torch.int16)
+            ), f"repeat M={m}"
         assert torch.all(out[m:] == 7.0), f"rows past M written, M={m}"
         rq, rs = ref_quant(x)
         ref = dequant(rq, rs) @ wd.T
@@ -177,10 +184,17 @@ def test_unsupported():
     assert op.config(128, 2560, 6144) is None and op.config(513, 6144, 2048) is None
     assert op.config(32, 6144, 2048) is None and op.config(64, 4096, 4096) is None
     w, ws = make_weight(6144, 2048)
-    with pytest.raises(ValueError):
-        op.mxfp8_decode_linear(
-            torch.zeros(16, 2048, dtype=torch.bfloat16, device="cuda"), w, ws
-        )
+    wsh, wss = shuffle_weight(w, layout=(16, 16)), op.shuffle_weight_scale(ws)
+    x = torch.zeros(64, 2048, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError):  # no row for 16 rows
+        op.mxfp8_decode_linear(x[:16], wsh, wss)
+    with pytest.raises(ValueError):  # a weight that is not e4m3
+        op.mxfp8_decode_linear(x, wsh.view(torch.uint8), wss)
+    with pytest.raises(ValueError):  # the right count of scales, but not one byte each
+        bad = torch.zeros(6144 * 64, dtype=torch.float32, device="cuda")
+        op.mxfp8_decode_linear(x, wsh, bad)
+    with pytest.raises(ValueError):  # an fp16 activation
+        op.mxfp8_decode_linear(x.half(), wsh, wss)
 
 
 def perf(shapes=SHAPES, rows=(64, 128, 256, 384, 512), copies=24):
