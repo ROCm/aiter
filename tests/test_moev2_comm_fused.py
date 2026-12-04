@@ -17,6 +17,7 @@ import torch
 from moe_dispatch.differential import moev2_mode
 
 import aiter.fused_moe as legacy_fused_moe
+from aiter import QuantType
 from aiter.moev2 import engine as engine_mod
 from aiter.moev2.dispatch.ops import Op
 from aiter.moev2.dispatch.plan import MoePlan, SegmentChoice
@@ -529,10 +530,16 @@ def test_segment_lifecycle(monkeypatch):
 # The engine template.
 
 
-def _template(monkeypatch, configs, side_inputs=("shared_partial",)):
-    from aiter import QuantType, dtypes
+def _template(
+    monkeypatch, configs, side_inputs=("shared_partial",), options=(), claimed=True
+):
+    """A template over stub runners and a stub a8w4 dispatch; `claimed`: the a8w4
+    claim passes (else it is the real one, which these meta weights fail)."""
+    from aiter import dtypes
 
     resolved = []
+    if claimed:
+        monkeypatch.setattr(comm_fused.a8w4, "why_not", lambda op: None)
 
     class _Local:
         def resolve_call(self, op):
@@ -555,7 +562,7 @@ def _template(monkeypatch, configs, side_inputs=("shared_partial",)):
     template = comm_fused.CommFusedTemplate(
         weights,
         topk=TOPK,
-        options={"quant_type": QuantType.per_1x32},
+        options={"quant_type": QuantType.per_1x32, **dict(options)},
         side_inputs=frozenset(side_inputs),
         tp_size=TP,
     )
@@ -577,6 +584,8 @@ def test_template_plans_name_each_runner_bucket(monkeypatch):
         "; 32769-131071 tokens: not served (no comm_fused runner)"
     )
     assert top.supports(32768) and not top.supports(32769)
+    # The runner is picked from the rank's rows: every rank must pass StepInfo's.
+    assert one.equal_tokens and top.equal_tokens
     assert resolved == [1, 32768]
 
 
@@ -592,6 +601,24 @@ def test_template_plans_split_the_top_tier_at_each_runner(monkeypatch):
     top = template.resolve(131072, False).description
     assert top.startswith("131072 tokens: comm_fused M=131072: ")
     assert top.endswith("; 131073+ tokens: not served (no comm_fused runner)")
+
+
+@pytest.mark.parametrize(
+    "options, reason",
+    [
+        ({"deterministic": True}, "deterministic=True"),
+        ({"quant_type_a": QuantType.per_Token}, "quant_type_a QuantType.per_Token"),
+    ],
+)
+def test_template_refuses_calls_the_a8w4_path_does_not_claim(
+    monkeypatch, options, reason
+):
+    template, _, resolved = _template(
+        monkeypatch, {1: _Config(1, 1)}, options=options, claimed=False
+    )
+    with pytest.raises(NotImplementedError, match=f"does not claim .*: {reason}"):
+        template.resolve(1, False)
+    assert resolved == []  # refused before the a8w4 plan is resolved
 
 
 def test_template_side_inputs_are_checked(monkeypatch):
@@ -612,6 +639,29 @@ def test_engine_supports_reports_unserved_counts(monkeypatch):
     assert "not served" in eng.explain()
 
 
+def test_engine_refuses_a_rank_without_the_agreed_count(monkeypatch):
+    # With 1 and 3 rows, two ranks would pick the M=1 and M=4 runners, whose
+    # peer-visible workspaces differ.
+    template, _, _ = _template(monkeypatch, {1: _Config(1, 1), 4: _Config(4, 4)})
+    ctx = engine_mod.EngineContext(None, 0, 1, None, None)
+    parallel = SimpleNamespace(world_size=1, input_replication=1)
+    eng = engine_mod.MoeEngine(template, ctx, parallel, 4, 0)
+    eng.prepare()
+    prepared = []
+    monkeypatch.setattr(stage2_rs, "prepare_call", lambda *a, **kw: prepared.append(a))
+    x, ids = torch.ones(1, 256), torch.zeros(1, TOPK, dtype=torch.int32)
+    with pytest.raises(ValueError, match="this rank has 1 tokens"):
+        eng.forward(
+            x,
+            ids,
+            torch.ones(1, TOPK),
+            weights=template.weights,
+            step=engine_mod.StepInfo(max_tokens_across_ranks=3),
+            side_inputs={"shared_partial": None},
+        )
+    assert prepared == []
+
+
 def test_ragged_calls_need_only_a_runner_bucket(monkeypatch):
     # A uniform 3-row call cannot map onto the 4-row runner's 2 output rows; ragged
     # sizes pick the runner and rows themselves.
@@ -622,6 +672,8 @@ def test_ragged_calls_need_only_a_runner_bucket(monkeypatch):
     template, _, _ = _template(
         monkeypatch, configs, side_inputs=("shared_partial", "reduce_scatter_sizes")
     )
+    # Ragged ranks also pass the same rows, sum(reduce_scatter_sizes).
+    assert template.resolve(4, False).equal_tokens
     eng = engine_mod.MoeEngine.create(template, max_tokens=4)
     eng.prepare()
     assert eng.supports(3, side_inputs=("shared_partial", "reduce_scatter_sizes"))

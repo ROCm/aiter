@@ -768,7 +768,7 @@ def _template(recipe=None, **kw):
     return path.MegaMoEGfx1250Template(**{**fields, **kw})
 
 
-def _engine(template, monkeypatch, capture=0, s1f=False):
+def _engine(template, monkeypatch, capture=0, s1f=False, max_tokens=MAXT):
     built = []
 
     def from_recipe(recipe, geometry, *, communicator, situ_beta, situ_linear_beta):
@@ -786,7 +786,7 @@ def _engine(template, monkeypatch, capture=0, s1f=False):
     parallel = ParallelSpec("ep", WORLD, "a2a", "cco", MAXT, LOCAL)
     engine = eng.MoeEngine.create(
         template,
-        max_tokens=MAXT,
+        max_tokens=max_tokens,
         parallel=parallel,
         comm=_Group(),
         capture_max_tokens=capture,
@@ -871,6 +871,28 @@ def test_engine_raises_for_a_forward_the_grouped_branch_does_not_serve(h, monkey
                     args["w1"], args["w2"], args["w1_scale"], args["w2_scale"]
                 ),
                 step=eng.StepInfo(max_tokens_across_ranks=4),
+            )
+    assert mega._ep.log == []
+
+
+def test_engine_refuses_counts_above_the_pipeline_capacity(h, monkeypatch):
+    # An engine larger than the pipeline: an agreed count above max_tokens_per_rank is
+    # refused on every rank (each has it), even one whose own rows fit, before dispatch.
+    template = _template()
+    with simulated_arch("gfx1250"):
+        engine, mega = _engine(template, monkeypatch, max_tokens=2 * MAXT)
+        assert engine.supports(MAXT) and not engine.supports(MAXT + 1)
+        assert not engine.supports(2 * MAXT)
+        args = _args(m=4)
+        with pytest.raises(ValueError, match=f"does not serve {2 * MAXT} tokens"):
+            engine.forward(
+                args["hidden_states"],
+                args["topk_ids"],
+                args["topk_weights"],
+                weights=eng.MoeWeights(
+                    args["w1"], args["w2"], args["w1_scale"], args["w2_scale"]
+                ),
+                step=eng.StepInfo(max_tokens_across_ranks=2 * MAXT),
             )
     assert mega._ep.log == []
 

@@ -844,11 +844,36 @@ def test_engine_rejects_an_instance_for_another_world(device):
         segment.prepare(ctx)
 
 
+def test_abort_drops_a_built_instance(streams, device):
+    # After a peer's prepare failure every rank aborts; a retry must build the instance
+    # on every rank, as the constructor's collectives need.
+    template = path.MegaMoEV2Template(
+        _cpu_weights(4),
+        world_size=2,
+        model_dim=MODEL,
+        inter_dim=INTER,
+        experts=8,
+        topk=TOPK,
+        max_tokens_per_rank=16,
+    )
+    segment = template.segment()
+    ctx = eng.EngineContext(None, 1, 2, None, None)
+    built = []
+    with mock.patch.object(seg_mod, "_mega", lambda: _fake_module(built)):
+        segment.prepare(ctx)
+        segment.abort()
+        assert segment.mega is None
+        segment.prepare(ctx)
+    assert len(built) == 2 and segment.mega is built[1]
+
+
 def test_adopted_instance_is_not_released():
     mega = INSTANCES["fixed"]()
     segment = MegaMoEV2Segment.adopt(mega)
     segment.prepare(eng.EngineContext(None, 0, 1, None, None))
     segment.release()
+    assert segment.mega is mega
+    segment.abort()
     assert segment.mega is mega
     assert seg_mod.structure(mega._bundle_plan).dispatch == "fixed_slot"
     assert segment.workspace_bytes() == MemoryNeed()

@@ -257,8 +257,9 @@ class MegaMoEGfx1250Template(PlanSource):
     eps is `post_gemm2_rms_eps`); optional side input `shared_add`, which the combine
     adds; hint `next_topk_ids` (the next layer's plan, with this bucket's bound). The
     result is a view of the pipeline's output buffer, which the next forward overwrites.
-    `capture()` compiles the compact plans of the captured buckets (it cannot run a
-    forward: that is a collective, and the weights are the caller's)."""
+    Counts above `max_tokens_per_rank` are not served (`engine.supports`). `capture()`
+    compiles the compact plans of the captured buckets (it cannot run a forward: that is
+    a collective, and the weights are the caller's)."""
 
     communicator: object
     recipe: object
@@ -379,7 +380,14 @@ class MegaMoEGfx1250Template(PlanSource):
             optional_side_inputs=self.optional_side_inputs,
             hints=dispatch.hints,
             output_lifetime=combine.output_lifetime,
+            supports=self._supports,
         )
+
+    def _supports(self, tokens: int) -> bool:
+        """The pipeline takes at most `max_tokens_per_rank` rows (`forward` raises above,
+        on that rank alone, while its peers enter the dispatch). The agreed count bounds
+        every rank's, so refusing it refuses on every rank before any transport."""
+        return tokens <= self.max_tokens_per_rank
 
     def _warmup(self, bucket, bound):
         """The compact plans the bucket's steps compile (`warmup_compact_plan`): its

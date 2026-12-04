@@ -374,6 +374,41 @@ def test_call_matches_legacy(rec, monkeypatch, name):
     assert v2[3] == int(bool(served) and name not in LEGACY_ONLY)
 
 
+_RMS = {"post_gemm2_rms_weight": "rms", "post_gemm2_rms_eps": 1e-5}
+# name: (a call v2 serves, changes legacy refuses that keep its call signature)
+WARM_CACHE_CASES = {
+    "post-norm eps 0": (_RMS, {"post_gemm2_rms_eps": 0.0}),
+    "post-norm weight shape": (_RMS, {"post_gemm2_rms_weight": "rms short"}),
+    "post-norm weight dtype": (_RMS, {"post_gemm2_rms_weight": torch.ones(MODEL)}),
+    "post-norm weight strided": (
+        _RMS,
+        {"post_gemm2_rms_weight": torch.ones(2 * MODEL, dtype=torch.bfloat16)[::2]},
+    ),
+    "herd topk_weight shape": (
+        {"herd_topk": TOPK - 1},
+        {"topk_weight": torch.rand(5, TOPK + 1)},
+    ),
+}
+
+
+@pytest.mark.parametrize("name", WARM_CACHE_CASES)
+def test_a_cached_route_still_refuses_what_legacy_refuses(rec, monkeypatch, name):
+    # The route is cached per call signature, which these arguments are not in: the
+    # second call hits the first one's route, and must still raise as legacy does.
+    valid, invalid = WARM_CACHE_CASES[name]
+    monkeypatch.setenv("AITER_MOEV2_CALL_CACHE", "1")
+    first, second = _materialize(valid), _materialize({**valid, **invalid})
+    with simulated_arch("gfx1250"):
+        legacy = _outcome(rec, second, False)
+        with moev2_mode(path.NAME):
+            paths.reload()
+            assert _outcome(rec, first, False)[3] == 1
+            v2 = _outcome(rec, second, False)
+    assert legacy[0][0] == "raised", legacy[0]
+    assert _same(v2[0], legacy[0]), (v2[0], legacy[0])
+    assert v2[3] == 0 and v2[4] == legacy[4]
+
+
 def test_v2_api_runs_a_served_call(rec):
     call = _materialize({})
     with simulated_arch("gfx1250"):
