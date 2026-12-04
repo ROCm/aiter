@@ -1,4 +1,4 @@
-# MI450/gfx1250 P0 operator selectors: 38 nodes.
+# MI450/gfx1250 P0 operator selectors: 39 nodes.
 #
 # Selected by the AITER team against ROCm/aiter main @ 1834ee16974f and
 # collected on gfx1250 hardware. The routing
@@ -7,17 +7,18 @@
 # added, removed, or modified before editing a count; never edit a count to
 # restore a green result.
 #
-# The P0 selection is 42 nodes. Four are not gating yet:
+# The P0 selection is 42 nodes. Three are not gating yet:
 #   test_flydsl_grouped_gemm.py (3 nodes) fails until #7536 is fixed and is
 #     tracked in mi450-gfx1250-known-failures.txt; move it back here when that
 #     run reports it fixed.
-#   test_mla_flydsl.py::test_mla_flydsl page-faults in about one run in four,
-#     even as the first GPU user in its process (#7781).
 
 # Architecture and stepping guards.
 op_tests/test_asm_guard.py::test_rocminfo_reports_the_running_gpu 1
 op_tests/test_asm_guard.py::test_stepping_is_the_node_minimum 1
 op_tests/test_asm_guard.py::test_gate_follows_detected_stepping 1
+
+# gfx1250 A0 runs the persistent FlyDSL MLA PS1 kernel through JIT (#7781).
+op_tests/test_mla_flydsl.py::test_mla_flydsl 1
 
 # gfx1250 code-object registry/assets, bounded numerical loading, and dispatch.
 # Do not select test_gfx1250_co_kernel_matches_torch at function scope: it
