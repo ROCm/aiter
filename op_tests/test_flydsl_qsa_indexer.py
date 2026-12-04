@@ -18,6 +18,9 @@ import pandas as pd
 import pytest
 import torch
 
+# CI runs this file directly; make the checkout importable without PYTHONPATH.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl import qsa_indexer as selection
