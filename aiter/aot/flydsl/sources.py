@@ -68,6 +68,10 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
+        # MegaMoEV2.forward(shared_in=)'s dispatch: whether V4.1-Flash's shared
+        # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
+        # its own factory arguments (v41_shared, its tile, shared_add).
+        "AITER_MEGA_SHARED_IN",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -190,7 +194,13 @@ AOT_CACHES = {
         ),
     },
     "gemm_a8w8_mxfp8_4wave": {
-        "sources": ("kernels/mxfp8_gemm_4wave.py",),
+        "sources": (
+            "kernels/mxfp8_gemm_4wave.py",
+            # the fused-quant epilogue (batched wo_a)
+            "kernels/dpp_utils.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
+        ),
     },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
@@ -296,6 +306,7 @@ AOT_CACHES = {
     },
     "mxmoe_gemm2": {
         "sources": (
+            "kernels/mxmoe_dispatcher.py",
             "kernels/mxmoe_gemm_v2.py",
             "kernels/mxfp4_gemm_common.py",
             "kernels/dpp_utils.py",
@@ -366,10 +377,18 @@ AOT_CACHES = {
     "moe_topids_to_rows": {},
     "moe_topids_to_rows_lds": {},
     "moe_contiguous_psum_remap": {
-        "sources": ("kernels/moe_route_maps.py",),
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
     },
     "moe_route_psum_fused": {
-        "sources": ("kernels/moe_route_maps.py",),
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
     },
     "moe_scatter_copy_preshuffle_scale": {},
     # Attention, GDN, conv3d
@@ -442,6 +461,7 @@ AOT_CACHES = {
             "kernels/mega_moe/mega_moe_stage1.py",
             "kernels/mega_moe/mega_moe_stage2.py",
             "kernels/mega_moe/quant.py",
+            "kernels/mega_moe/v41_shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
         "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
@@ -459,12 +479,14 @@ AOT_CACHES = {
             "kernels/mega_moe/dispatch.py",
             "kernels/mega_moe/gemm1.py",
             "kernels/mega_moe/gemm2.py",
+            "kernels/mega_moe/gemm_ring.py",
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
             "kernels/mega_moe/mega_moe_fused_gemm.py",
             "kernels/mega_moe/mega_moe_stage1.py",
             "kernels/mega_moe/mega_moe_stage2.py",
             "kernels/mega_moe/quant.py",
+            "kernels/mega_moe/v41_shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
         "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
