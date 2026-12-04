@@ -22,13 +22,18 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.ops.flydsl import linear_attention_kernels as linear_attention
 from aiter.ops.flydsl.kernels.gdn_decode_verify import (
     create_gdn_decode_verify_kernel,
 )
 from aiter.ops.flydsl.linear_attention_kernels import (
+    _GDN_VARLEN_GEOMETRY,
+    _GDN_VARLEN_LADDER_TARGET,
+    _gdn_varlen_geometry,
     flydsl_gdn_decode_varlen,
     flydsl_gdr_decode,
 )
+from aiter.ops.triton.utils.device_info import get_num_sms
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -774,14 +779,15 @@ def test_flydsl_gdn_decode_varlen_reuses_kernel_across_batch_sizes():
     build a new kernel nor reuse a stale bound.
 
     Starts at two tokens: torch reports a size-1 token axis with its own
-    stride, so a single-token batch builds its own kernel once.
+    stride, so a single-token batch builds its own kernel once. The geometry
+    is pinned, since the automatic choice changes with the batch size.
     """
     misses = None
     for batch in (2, 3, 7):
         inputs = make_gdn_varlen_inputs(batch, 1, 16, 48, 128, torch.bfloat16)
         reference_state = inputs["state"].clone()
         reference_out = ref_gdn_decode_varlen(**{**inputs, "state": reference_state})
-        out = flydsl_gdn_decode_varlen(**inputs, viter=1)
+        out = flydsl_gdn_decode_varlen(**inputs, ksplit=16, viter=1)
         err = checkAllclose(
             reference_out, out.float(), rtol=1e-2, atol=1e-2, msg=f"{batch=} "
         )
@@ -790,6 +796,165 @@ def test_flydsl_gdn_decode_varlen_reuses_kernel_across_batch_sizes():
         if misses is None:
             misses = info.misses
         assert info.misses == misses, f"batch {batch} built a new kernel"
+
+
+def _gdn_varlen_on_ladder_target():
+    return (
+        linear_attention._gdr_gpu_arch(),
+        get_num_sms(),
+        256,
+    ) == _GDN_VARLEN_LADDER_TARGET
+
+
+def _gdn_varlen_rung_batches(draft, rung, num_v_heads=48):
+    """First and last batch whose rows per CU fall in this rung of the ladder.
+
+    The open-ended last rung gets its first batch only.
+    """
+    num_cus = get_num_sms()
+    ladder = _GDN_VARLEN_GEOMETRY[draft]
+    lower = ladder[rung - 1][0] if rung else 0
+    upper = ladder[rung][0]
+    first = int(lower * num_cus // num_v_heads) + 1
+    if upper == float("inf"):
+        return [first]
+    return sorted({first, int(upper * num_cus // num_v_heads)})
+
+
+def _check_gdn_varlen(monkeypatch, batch, tps, **launch):
+    """One packed launch against the reference: decode with write-back at one
+    token, verify with snapshots and no write-back above.
+
+    Returns the (KSPLIT, VITER, non-temporal) the launch built its kernel with.
+    """
+    inputs = make_gdn_varlen_inputs(batch, tps, 16, 48, 128, torch.bfloat16)
+    reference_state = inputs["state"].clone()
+    verify = tps > 1
+    kw = {}
+    inter = reference_inter = None
+    if verify:
+        inter = torch.zeros(batch + 1, tps, 48, 128, GDN_HEAD_K_DIM)
+        inter = inter.to(torch.bfloat16)
+        reference_inter = inter.clone()
+        kw = {
+            "disable_state_update": True,
+            "intermediate_state_indices": torch.arange(batch, 0, -1, dtype=torch.int32),
+        }
+    reference_out = ref_gdn_decode_varlen(
+        **{**inputs, "state": reference_state},
+        intermediate_states=reference_inter,
+        **kw,
+    )
+    built = []
+
+    def record(*args, **kwargs):
+        built.append(args[18:])  # KSPLIT, BLOCK, VITER, nontemporal_cache
+        return create_gdn_decode_verify_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(linear_attention, "create_gdn_decode_verify_kernel", record)
+    out = flydsl_gdn_decode_varlen(**inputs, intermediate_states=inter, **kw, **launch)
+    checks = [
+        ("output", reference_out, out),
+        ("state pool", reference_state, inputs["state"]),
+    ]
+    if verify:
+        checks.append(("snapshots", reference_inter, inter))
+    for label, ref, got in checks:
+        err = checkAllclose(
+            ref.float(),
+            got.float(),
+            rtol=1e-2,
+            atol=1e-2,
+            msg=f"{batch=} {tps=} {label} ",
+        )
+        assert err <= _TOL_ERR_RATIO, (batch, tps, label)
+    ksplit, _, viter, nontemporal = built[-1]
+    return ksplit, viter, nontemporal
+
+
+@_gdn_varlen_only
+@pytest.mark.parametrize(
+    "draft,rung",
+    [
+        (draft, rung)
+        for draft, ladder in sorted(_GDN_VARLEN_GEOMETRY.items())
+        for rung in range(len(ladder))
+    ],
+)
+def test_flydsl_gdn_decode_varlen_ladder_rungs(draft, rung, monkeypatch):
+    """Each rung of the ladder launches its tile at its first and last batch,
+    and matches the reference there."""
+    if not _gdn_varlen_on_ladder_target():
+        pytest.skip("the geometry ladder applies on gfx950 with 256 CUs only")
+    _, ksplit, viter = _GDN_VARLEN_GEOMETRY[draft][rung]
+    for batch in _gdn_varlen_rung_batches(draft, rung):
+        launched = _check_gdn_varlen(monkeypatch, batch, draft)
+        assert launched[:2] == (ksplit, viter), (batch, launched)
+
+
+@_gdn_varlen_only
+@pytest.mark.parametrize("nontemporal_cache", [False, True])
+def test_flydsl_gdn_decode_varlen_snapshot_store(nontemporal_cache, monkeypatch):
+    """Snapshots match the reference whether they are stored through the cache
+    or streamed past it."""
+    launched = _check_gdn_varlen(
+        monkeypatch, 43, 4, nontemporal_cache=nontemporal_cache
+    )
+    assert launched[2] == nontemporal_cache
+
+
+@_gdn_varlen_only
+@pytest.mark.parametrize("batch", [1, 11, 53])
+def test_flydsl_gdn_decode_varlen_explicit_ksplit(batch, monkeypatch):
+    """A caller's ksplit gets a VITER the kernel accepts at that ksplit (KSPLIT
+    4 at 11 sequences x 4 tokens used to launch VITER 4 and fail)."""
+    ksplit, viter, _ = _check_gdn_varlen(monkeypatch, batch, 4, ksplit=4)
+    assert ksplit == 4
+    assert 128 % (256 // ksplit * viter) == 0, viter
+
+
+@_gdn_varlen_only
+def test_flydsl_gdn_decode_varlen_explicit_viter(monkeypatch):
+    """A caller's viter alone keeps KSPLIT 16, where every VITER up to 8 fits,
+    and stores the snapshots through the cache (the ladder does not apply)."""
+    assert _check_gdn_varlen(monkeypatch, 11, 4, viter=8) == (16, 8, False)
+
+
+@pytest.mark.parametrize(
+    "arch,num_cus,block",
+    [("gfx942", 304, 256), ("gfx950", 304, 256), ("gfx950", 256, 128)],
+)
+def test_gdn_decode_varlen_geometry_off_target(arch, num_cus, block, monkeypatch):
+    """Off the measured target the launch keeps the earlier choice: KSPLIT 16,
+    the widest VITER that leaves three blocks per CU, cached snapshots."""
+    monkeypatch.setattr(linear_attention, "_gdr_gpu_arch", lambda: arch)
+    monkeypatch.setattr(linear_attention, "get_num_sms", lambda: num_cus)
+    for batch, tps in ((1, 1), (11, 4), (43, 4), (103, 4), (11, 8)):
+        geometry = _gdn_varlen_geometry(batch, tps, 48, 128, block, tps > 1)
+        viter = linear_attention._gdn_varlen_viter(batch, 48, 128, 16, block)
+        assert geometry == (16, viter, False), (batch, tps, geometry)
+    assert _gdn_varlen_geometry(11, 4, 48, 128, block, True, ksplit=8)[0] == 8
+
+
+def test_gdn_decode_varlen_geometry_streaming_and_drafts(monkeypatch):
+    """On the target, which launches stream their snapshots, and which ladder a
+    draft length between or above the measured ones takes."""
+    monkeypatch.setattr(linear_attention, "_gdr_gpu_arch", lambda: "gfx950")
+    monkeypatch.setattr(linear_attention, "get_num_sms", lambda: 256)
+
+    def streams(batch, tps, cache_states=True):
+        return _gdn_varlen_geometry(batch, tps, 48, 128, 256, cache_states)[2]
+
+    # 48 v-heads on 256 CUs: 0.1875 rows per CU per sequence.
+    assert streams(2, 8)  # 0.375 rows per CU: a short grid
+    assert not streams(3, 8)  # 0.56 rows, 4.5 snapshot rows per CU
+    assert streams(5, 2)  # 1.9 snapshot rows per CU
+    assert not streams(6, 2)  # 2.25 snapshot rows per CU
+    assert not streams(42, 4)  # 31.5 snapshot rows per CU
+    assert streams(43, 4)  # 32.25 snapshot rows per CU: past the cache
+    assert not streams(43, 4, cache_states=False)
+    for tps, draft in ((0, 1), (1, 1), (2, 2), (3, 4), (4, 4), (5, 8), (16, 8)):
+        assert linear_attention._gdn_varlen_ladder(tps) is _GDN_VARLEN_GEOMETRY[draft]
 
 
 @_gdn_varlen_only
@@ -802,6 +967,21 @@ def test_flydsl_gdn_decode_varlen_rejects_short_snapshot_buffer():
             intermediate_states=inter,
             intermediate_state_indices=torch.tensor([0, 2], dtype=torch.int32),
         )
+
+
+@_gdn_varlen_only
+@pytest.mark.parametrize(
+    "launch,match",
+    [
+        ({"ksplit": 0}, "ksplit must be in"),
+        ({"ksplit": 512}, "ksplit must be in"),
+        ({"viter": 0}, "viter must be >= 1"),
+    ],
+)
+def test_flydsl_gdn_decode_varlen_rejects_bad_geometry(launch, match):
+    inputs = make_gdn_varlen_inputs(2, 1, 16, 48, 128, torch.bfloat16)
+    with pytest.raises(ValueError, match=match):
+        flydsl_gdn_decode_varlen(**inputs, **launch)
 
 
 @_gdn_varlen_only

@@ -76,11 +76,14 @@ def create_gdn_decode_verify_kernel(
     VTILE = VLANES * VITER
     KLOCAL = KDIM // KSPLIT
     NHALF = KLOCAL // HALF
-    # Lane kpart owns the HALF-wide K chunks kpart*HALF + j*KSTRIDE, so each
-    # 16-byte access is contiguous across the wave rather than every other chunk.
+    # Lane kpart owns the HALF-wide K chunks kpart*HALF + j*KSTRIDE, so the
+    # KSPLIT lanes of a row read one contiguous span per j instead of each
+    # lane reading its own block of KLOCAL. At KSPLIT 16 (one chunk per lane)
+    # the layout is unchanged.
     KSTRIDE = KSPLIT * HALF
     # The snapshots are not read back by this kernel; streaming them past the
     # cache frees it for the state and inputs once the batch outgrows it.
+    # BufferCopy cache modifier 2 is the non-temporal (streaming) store.
     CACHE_CM = 2 if nontemporal_cache else 0
     if KLOCAL % HALF or VLANES * KSPLIT != BLOCK or V % VTILE or VITER < 1:
         raise ValueError(
