@@ -1110,6 +1110,101 @@ def test_triton_unified_attn_sw_verify_split(
         torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("batch, seed", [(8, 0), (30, 1), (43, 2)])
+@pytest.mark.parametrize("max_query_len", [2, 8, 16])
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, e4m3_dtype])
+@torch.inference_mode()
+def test_triton_unified_attn_verify_split_gfx950(
+    batch, seed, max_query_len, kv_dtype, monkeypatch
+):
+    """Short multi-token queries (speculative-decode verify) over full attention
+    on the gfx950 Triton kernels take the 3D grid with a fixed split, also where
+    the 2D grid's program count is past the 4 x CUs gate."""
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("gfx950 Triton verify split")
+    module = sys.modules[unified_attention.__module__]
+    taken = []
+    stock_use_2d = module.use_2d_kernel
+
+    def use_2d_kernel(params, backend="triton"):
+        taken.append(stock_use_2d(params, backend))
+        return taken[-1]
+
+    monkeypatch.setattr(module, "use_2d_kernel", use_2d_kernel)
+    rng = random.Random(seed)
+    seq_lens = [
+        (max_query_len, rng.randint(max_query_len + 1, 6000)) for _ in range(batch)
+    ]
+    block_size = 16
+    (
+        query,
+        key_cache_orig,
+        value_cache_orig,
+        key_cache,
+        value_cache,
+        _sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _maybe_quant_query,
+        _query_scales,
+        q_descale,
+        k_descale,
+        v_descale,
+        _output_scale,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=batch * (6000 // block_size + 1) + 64,
+        block_size=block_size,
+        head_size=64,
+        num_heads=(32, 4),
+        kv_dtype=kv_dtype,
+        device="cuda",
+    )
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        backend="triton",
+    )
+    assert taken == [False]
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache_orig,
+        value_cache=value_cache_orig,
+        query_lens=[q for q, _ in seq_lens],
+        kv_lens=[kv for _, kv in seq_lens],
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    atol, rtol = (1.5e-1, 1.5e-1) if kv_dtype.itemsize == 1 else (1.5e-2, 1e-2)
+    torch.testing.assert_close(
+        output.float(), ref_output.float(), atol=atol, rtol=rtol
+    )
+
+
 @pytest.mark.parametrize(
     "seq_lens, num_heads, block_size",
     [
