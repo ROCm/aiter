@@ -819,6 +819,7 @@ class _CompactDispatch(_Dispatch):
             compact_plan_waves,
             compile_tdm_compact_plan,
         )
+        from ..config import compact_plan_route_cap
 
         align_m = int(align_m)
         slot = int(slot)
@@ -838,9 +839,20 @@ class _CompactDispatch(_Dispatch):
                 else int(token_count) * int(self.config.topk)
             )
             blocks = compact_plan_blocks(routes)
-            key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb)
+            # A one-block launch carries at most _LDS_ROUTE_CAP routes, so its
+            # routes and send list stay in LDS even when the arena was sized for
+            # far more (decode at max_tokens_per_rank 32768: max_routes 131072).
+            route_cap = compact_plan_route_cap(blocks)
+            if route_cap is not None and route_cap >= self.compact.max_routes:
+                route_cap = None  # binds nothing: max_routes sizes the table
+            if route_cap is not None and routes > route_cap:
+                raise RuntimeError(
+                    f"compact plan: {routes} routes in a launch built for at "
+                    f"most {route_cap} (blocks={blocks})"
+                )
+            key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb, route_cap)
         else:
-            waves, blocks = None, None
+            waves, blocks, route_cap = None, None, None
             key = (align_m, slot)
         launch = self._plan_launches.get(key)
         if launch is None:
@@ -866,6 +878,8 @@ class _CompactDispatch(_Dispatch):
                 }
                 if plan_s1f:
                     extra.update(s1f=True, write_tok_map=write_tok_map, align_m=align_m)
+                if route_cap is not None:
+                    extra["route_cap"] = route_cap
             # Stage-1: runs and tile_info per producer flag tile; experts are
             # still padded to the step's GEMM1 tile (align_m).
             tile_m = align_m

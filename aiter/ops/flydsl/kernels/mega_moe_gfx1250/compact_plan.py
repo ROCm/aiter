@@ -44,7 +44,15 @@ _MX_FP4_E2M1 = _MxDtype.FP4_E2M1
 
 from . import tdm_prims as TDM
 from .config import _LANE_MASK as LANE_MASK
+
+# The launch geometry is pure Python in config (CPU-testable); re-exported here.
+from .config import (
+    _LDS_ROUTE_CAP,  # noqa: F401
+    compact_plan_blocks,  # noqa: F401
+    compact_plan_route_table,
+)
 from .config import _LOG2_WAVE_SIZE as LOG2_WAVE
+from .config import _PLAN_MAX_BLOCKS as PLAN_MAX_BLOCKS
 from .config import _WAVE_SIZE as WAVE
 
 #: S1F plan: the runs of the last AITER_S1F_SHARED_FIRST local experts (the
@@ -59,24 +67,8 @@ S1F_SHARED_FIRST = int(os.environ.get("AITER_S1F_SHARED_FIRST", "1"))
 PLAN_SHAGG = os.environ.get("AITER_PLAN_SHAGG", "1") == "1"
 
 PLAN_BLOCKS = 1
-PLAN_MAX_BLOCKS = 16
 PLAN_WAVES = 32
 PLAN_THREADS = PLAN_WAVES * WAVE
-_LDS_ROUTE_CAP = 8192
-
-
-def compact_plan_blocks(routes: int) -> int:
-    """Workgroups for ``tdm_compact_plan``: one per ``_LDS_ROUTE_CAP`` routes.
-
-    A single workgroup keeps decode on the one-CU path; past the LDS route cap
-    the tally and the tok_map rewrite are bound by one CU's memory throughput,
-    so prefill splits the routes across blocks.
-    """
-    env = os.environ.get("AITER_TDM_COMPACT_PLAN_BLOCKS")
-    if env:
-        return max(1, min(PLAN_MAX_BLOCKS, int(env)))
-    routes = max(1, int(routes))
-    return max(1, min(PLAN_MAX_BLOCKS, -(-routes // _LDS_ROUTE_CAP)))
 
 
 def compact_plan_waves(*, npes: int, max_routes: int) -> int:
@@ -299,6 +291,7 @@ def compile_tdm_compact_plan(
     s1f: bool = False,
     write_tok_map: bool = True,
     align_m: int | None = None,
+    route_cap: int | None = None,
 ):
     """Compile the compact-plan kernel. ``hist_stride`` is ``npes * row_dwords``.
 
@@ -359,6 +352,14 @@ def compile_tdm_compact_plan(
     the runs and the tile_info m-tiles, so a stage-1 kernel whose GEMM1 tile is
     ``align_m`` keeps its producers' ``tile_m``-row pieces and reads ``align_m
     // tile_m`` tile_info words (and flags) per GEMM1 m-tile.
+
+    ``route_cap``: the most routes any launch of this build carries
+    (``config.compact_plan_route_cap``), when below ``max_routes``. It only
+    sizes the LDS route table, so a decode launch of an arena sized for a large
+    ``max_tokens_per_rank`` keeps its routes and its staged send list in LDS
+    instead of tallying through tok_map (two global round trips fewer). The
+    caller must never launch more routes than this: the table has no room for
+    them. The histogram layout and the run table still follow ``max_routes``.
 
     """
     if WAVE != 32:
@@ -453,17 +454,17 @@ def compile_tdm_compact_plan(
         and row_dwords % 32 == 0
         and max_routes // max(1, int(topk)) < (1 << 16)
     )
-    if max_routes % 4 == 0:
-        route_vec = 4
-    elif max_routes % 2 == 0:
-        route_vec = 2
-    else:
-        route_vec = 1
-    # Upper bound on one block's chunk; chunks stay route_vec aligned so the
-    # vector loads of every block start on an aligned route.
-    per_block = -(-max_routes // plan_blocks)
-    chunk_cap = -(-per_block // route_vec) * route_vec
-    merge_routes = chunk_cap <= _LDS_ROUTE_CAP
+    # Upper bound on one block's chunk (of max_routes, or of route_cap when the
+    # launch carries fewer); chunks stay route_vec aligned so the vector loads
+    # of every block start on an aligned route.
+    if route_cap is not None and int(route_cap) < 1:
+        raise ValueError(f"route_cap={route_cap} must be positive")
+    route_vec, chunk_cap, merge_routes = compact_plan_route_table(
+        max_routes=max_routes, plan_blocks=plan_blocks, route_cap=route_cap
+    )
+    if route_cap is not None and int(route_cap) < max_routes:
+        # A build of its own: same key otherwise, different LDS route table.
+        kernel_name += f"_rc{int(route_cap)}"
     dropped = -1
     write_tok_map = bool(write_tok_map)
     if not write_tok_map and not emit_runs:
