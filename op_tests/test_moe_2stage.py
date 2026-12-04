@@ -2717,9 +2717,7 @@ def test_relu2_fp8_per_tensor_regression():
             f"per-tensor FP8 Relu2 at the production NemotronH-120B-A12B-FP8 "
             f"shape, but it was never dispatched"
         )
-    aiter.logger.info(
-        "moe_2stage: Relu2 FP8 per-tensor regression test passed"
-    )
+    aiter.logger.info("moe_2stage: Relu2 FP8 per-tensor regression test passed")
 
 
 def test_relu2_stage1_rejects_unsafe_args():
