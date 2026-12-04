@@ -297,6 +297,17 @@ depth for other directories, and run both through pytest.
   tuning can enumerate or search instances, launch them through the catalog
   and check them against the reference, while dispatch keeps reading the tuned
   files through its existing lookups.
+- **A build step apart from `run`** is left to a follow-up. Tuning wants to
+  compile many candidates in parallel and time them later; every backend keeps
+  its artifacts in an on-disk cache shared across processes, so a build needs
+  no handle, only the cache filled. A build that just launches once adds
+  nothing over calling `run` once, which tuners can already do. A build step is
+  worth adding only if it works without a live device and without allocating
+  inputs (for example from meta or fake tensors, with the target architecture
+  given explicitly); otherwise there is none. Today only FlyDSL can compile
+  that way (`COMPILE_ONLY`, `aot/flydsl/dry_run.py`); the JIT, CK and OPUS
+  modules could build by name from the input's dtypes, and Triton would need
+  each wrapper to compile for an explicit target without launching.
 - **An optional instance, and which instances tests cover.** A kernel's `run`
   could accept `instance=None`, meaning the kernel's own default (its tuned
   lookup or heuristic, as when dispatch calls it). Tests could then cover, per
