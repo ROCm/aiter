@@ -581,7 +581,7 @@ def gemm_a16w16_rows_of(
     property, not this function's; the caller's tests check it for the shapes it serves.
     """
     assert A.dim() == 2 and A.is_contiguous()
-    m, k = A.shape
+    _m, k = A.shape
     n = B.shape[0]
     bpreshuffle = bool(getattr(B, "is_shuffled", False))
     otype = otype if otype is not None else A.dtype
