@@ -169,9 +169,11 @@ def _v41_flash_shape(world, redundant):
 
 @pytest.mark.parametrize("world", (8, 4, 2))
 def test_v41_flash_redundant_experts(world):
-    """384 + R experts take the fused routes for the served R only, with the R=0 layout's configs."""
+    """384 + R experts take the fused routes for the served R only, with the R=0 layout's configs (large-input:
+    with the R > 0 schedule on top)."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
+        _tune_v41_flash_large_schedule,
         v41_flash_base_layout,
     )
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
@@ -195,12 +197,105 @@ def test_v41_flash_redundant_experts(world):
             for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
                 for quant in FUSED_QUANTS:
                     config = select_fused_config(bucket, mtpr, quant=quant, **shape)
-                    assert config == select_fused_config(
-                        bucket, mtpr, quant=quant, **base
-                    ), (redundant, mtpr, bucket, quant)
+                    expected = select_fused_config(bucket, mtpr, quant=quant, **base)
+                    if mtpr in LARGE_M_MTPRS:
+                        expected = _tune_v41_flash_large_schedule(
+                            expected, world, quant, bucket, mtpr
+                        )
+                    assert config == expected, (redundant, mtpr, bucket, quant)
                     # The large-input plan's waves each take at most 64 of the (now more) local experts.
                     if config.fused_stage1.bucket_pairs:
                         assert -(-epr // (config.stage1.num_waves - 1)) <= 64
+
+
+# _tune_v41_flash_large_schedule per (world, quant) and bucket (MTPR > 1024): {knob: (without, with)}.
+_V41_FLASH_LARGE_SCHEDULE = {
+    (4, "a8w4"): {
+        2048: {"early_p": (7, 5)},
+        **{b: {"early_p": (7, 5), "m_group": (16, 32)} for b in (4096, 8192, 16384)},
+    },
+    (4, "a4w4"): {
+        2048: {"early_p": (7, 5), "early_p_base": (4, 1)},
+        **{
+            b: {"early_p": (5, 3), "early_p_base": (2, 1), "m_group": (16, 32)}
+            for b in (4096, 8192, 16384)
+        },
+    },
+    (2, "a8w4"): {
+        2048: {"early_p_mid": (6, 3)},
+        4096: {"early_p": (7, 5), "early_p_base": (4, 1), "payload_min_blocks": (8, 4)},
+        8192: {"early_p_base": (4, 1), "payload_min_blocks": (8, 4)},
+        16384: {
+            "early_p_base": (4, 1),
+            "payload_min_blocks": (8, 4),
+            "big_tokens": (12288, 24576),
+        },
+    },
+    (2, "a4w4"): {
+        2048: {"early_p_mid": (6, 3)},
+        4096: {"early_p_base": (4, 1), "presend_experts": (16, 8)},
+        8192: {"early_p": (7, 2), "early_p_base": (4, 1), "presend_experts": (16, 8)},
+        16384: {
+            "early_p": (7, 2),
+            "early_p_base": (4, 1),
+            "presend_experts": (16, 8),
+            "big_tokens": (12288, 24576),
+            "payload_min_blocks": (8, 4),
+            "xcd_chunk": (32, 16),
+        },
+    },
+    (8, "a8w4"): {
+        512: {"b_nt": (0, 3)},
+        1024: {"b_nt": (0, 3), "early_p": (7, 5), "early_p_base": (16, 8)},
+        2048: {"early_p_base": (16, 6)},
+    },
+    (8, "a4w4"): {
+        512: {"early_p": (7, 3), "early_p_base": (16, 1), "m_group": (16, 8)},
+        2048: {
+            "early_p": (5, 4),
+            "early_p_base": (16, 6),
+            "payload_min_blocks": (4, 8),
+        },
+    },
+}
+
+
+def _knob_changes(old, new):
+    return {
+        f.name: (getattr(a, f.name), getattr(b, f.name))
+        for a, b in (
+            (getattr(old, s), getattr(new, s))
+            for s in ("stage1", "stage2", "fused_stage1", "fused_stage2")
+        )
+        for f in fields(a)
+        if getattr(a, f.name) != getattr(b, f.name)
+    }
+
+
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+@pytest.mark.parametrize("world", (8, 4, 2))
+def test_v41_flash_large_schedule(world, quant):
+    """The schedule changes exactly _V41_FLASH_LARGE_SCHEDULE's knobs, none of the runtime's shared knobs or the
+    producer counts the shared_in plans assume."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        _tune_v41_flash_large_schedule,
+        large_m_runtime_knobs,
+    )
+
+    table = _V41_FLASH_LARGE_SCHEDULE[(world, quant)]
+    for mtpr in LARGE_M_MTPRS:
+        for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
+            r0 = select_fused_config(bucket, mtpr, quant=quant, **_V41_FLASH[world][1])
+            config = _tune_v41_flash_large_schedule(r0, world, quant, bucket, mtpr)
+            expected = table.get(min(bucket, 16384), {}) if bucket >= 512 else {}
+            if world == 8 and mtpr <= 1024:
+                expected = {}
+            assert _knob_changes(r0, config) == expected, (mtpr, bucket)
+            assert large_m_runtime_knobs(config) == large_m_runtime_knobs(r0)
+            assert config.stage1.num_dispatch_cu == r0.stage1.num_dispatch_cu
+            assert (
+                config.fused_stage1.ordered_senders == r0.fused_stage1.ordered_senders
+            )
 
 
 def test_small_m_capacities_pruned_to_reachable():
