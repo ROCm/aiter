@@ -93,7 +93,9 @@ def _live(seq, S, width):
     return torch.arange(width, device=seq.device)[None, :] < nlive[:, None]
 
 
-def _score(pages, table, seq, iq_head, S, nb, out, work_map=None, split4=True):
+def _score(
+    pages, table, seq, iq_head, S, nb, out, work_map=None, split4=True, min_reqs=None
+):
     from aiter.ops.flydsl import minimax_m3_index_score_nvfp4_flydsl
 
     data, scale = _views(pages)
@@ -110,6 +112,7 @@ def _score(pages, table, seq, iq_head, S, nb, out, work_map=None, split4=True):
         out=out,
         work_map=work_map,
         split4=split4,
+        split4_min_reqs=min_reqs,
     )
 
 
@@ -294,6 +297,41 @@ def rank_main(rank, init_method, cases, perf):
         _mismatch(refs[0], o, _live(s_, 8, n_)) for ts in touts for o in ts
     )
     extra["threads_route_bad"] = int(buf.calls() != c0 + 2 * nper)
+    # a caller's lower request bound (split4_min_reqs): 16 requests take the route
+    # with it, and keep the one-GPU scorer without it (the default bound, 32)
+    pages, table, seq, iq, nb = _case(16, 8, 50000, 13, device, mb=600)
+    iq_head = iq[:, rank : rank + 1].contiguous()
+    ref = _reference(pages, table, seq, iq_head, 8, nb)
+    live = _live(seq, 8, nb)
+    torch.cuda.synchronize()
+    dist.barrier(group=tp.cpu_group)
+    c0 = buf.calls()
+    o16 = torch.full_like(ref, float("nan"))
+    _score(pages, table, seq, iq_head, 8, nb, o16, min_reqs=16)
+    torch.cuda.synchronize()
+    min_bad = _mismatch(ref, o16, live)
+    min_route_bad = int(buf.calls() != c0 + 1)
+    _score(pages, table, seq, iq_head, 8, nb, o16)
+    _score(pages, table, seq, iq_head, 8, nb, o16, min_reqs=17)
+    torch.cuda.synchronize()
+    min_route_bad += int(buf.calls() != c0 + 1)
+    gph = torch.cuda.CUDAGraph()
+    o16.fill_(float("nan"))
+    with torch.cuda.graph(gph):
+        _score(pages, table, seq, iq_head, 8, nb, o16, min_reqs=16)
+    gph.replay()
+    torch.cuda.synchronize()
+    min_bad += _mismatch(ref, o16, live)
+    min_route_bad += int(buf.calls() != c0 + 2)
+    del gph
+    for bad_value in (0, True, 16.0):
+        try:
+            _score(pages, table, seq, iq_head, 8, nb, o16, min_reqs=bad_value)
+            min_route_bad += 1
+        except ValueError:
+            pass
+    extra["min_reqs_mismatch"] = min_bad
+    extra["min_reqs_route_bad"] = min_route_bad
     # a capture with no buffers for its shape class keeps the one-GPU scorer
     pages, table, seq, iq, nb = _case(32, 8, 3000, 7, device)
     iq_head = iq[:, rank : rank + 1].contiguous()

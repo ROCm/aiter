@@ -73,6 +73,11 @@ BLK = K.BLK
 # and the restore) loses where the one-GPU scorer is short (few requests, short
 # or cached contexts), and the route cannot see the contexts (they are on the
 # device), so it starts at 32 requests of 8 rows. S = 4 was not measured cold.
+# A caller that knows its contexts are long may start it earlier
+# (``split4_min_reqs``). Scorer alone, 8 layers of distinct caches (cold), every
+# request at the full context, a 196K bound, one-GPU -> split4: at 142K, 4
+# requests 10.2 -> 16.9, 8: 16.8 -> 17.5, 16: 28.9 -> 21.8, 32: 54.6 -> 28.5; 16
+# requests at 64K 15.5 -> 16.7, at 32K 9.3 -> 13.4, at 16K 7.0 -> 11.8.
 SUPPORTED_S = (8,)
 SPLIT4_MIN_REQS = 32
 # The score bound the caller passes (``max_block``, its model length in blocks) is
@@ -373,14 +378,24 @@ def _restore_kernel():
     return _split4_restore
 
 
-def split4_takes(batch: int, S: int, H: int, q_fp8: bool, max_block: int) -> bool:
-    """Whether a call of these (rank-invariant) shapes may take the four-GPU route."""
+def split4_takes(
+    batch: int,
+    S: int,
+    H: int,
+    q_fp8: bool,
+    max_block: int,
+    min_reqs: int | None = None,
+) -> bool:
+    """Whether a call of these (rank-invariant) shapes may take the four-GPU route,
+    from ``min_reqs`` requests (None: ``SPLIT4_MIN_REQS``)."""
+    if min_reqs is None:
+        min_reqs = SPLIT4_MIN_REQS
     return (
         enabled()
         and H == 1
         and q_fp8
         and S in SUPPORTED_S
-        and SPLIT4_MIN_REQS <= batch <= MAX_REQS
+        and min_reqs <= batch <= MAX_REQS
         and SPLIT4_MIN_BLOCKS <= max_block <= SPLIT4_MAX_BLOCKS
         and _arch_ok()
     )
@@ -402,13 +417,24 @@ def _order_after_last(buf: Split4Buffers, device) -> None:
 
 
 def maybe_score_split4(
-    idx_q, k_data, k_scale, block_table, seq_lens, S, H, sm_scale, max_block, out
+    idx_q,
+    k_data,
+    k_scale,
+    block_table,
+    seq_lens,
+    S,
+    H,
+    sm_scale,
+    max_block,
+    out,
+    min_reqs=None,
 ):
     """The scores of ``score_flydsl_nvfp4`` (k_round "e4m3", no CP shard) on four
     GPUs, written into ``out`` (allocated as ``alloc_score`` does when None), or
     None when the call takes the one-GPU scorer. Only the live blocks of each row
     are written, as the one-GPU scorer does. The caller has validated the
-    arguments (``_validate_metadata``).
+    arguments (``_validate_metadata``). ``min_reqs``: the route's request bound
+    (None: ``SPLIT4_MIN_REQS``); it must be the same on every rank.
 
     The route is a function of rank-invariant values only (see the module
     docstring). A call that takes it but whose tensors this route cannot read
@@ -418,7 +444,7 @@ def maybe_score_split4(
     from aiter import dtypes
 
     batch = seq_lens.shape[0]
-    if not split4_takes(batch, S, H, idx_q.dtype == dtypes.fp8, max_block):
+    if not split4_takes(batch, S, H, idx_q.dtype == dtypes.fp8, max_block, min_reqs):
         return None
     tp = _tp_group()
     if tp is None:
@@ -460,7 +486,7 @@ def _create_buffers(key, tp, device, S, width):
             _warm_up(buf, tp)
             logger.info(
                 "minimax_m3 index split4: four-GPU decode scorer, %d rows a request, "
-                "%d blocks, from %d requests; %.1f MiB of IPC buffers on this GPU",
+                "%d blocks, from %d requests by default; %.1f MiB of IPC buffers here",
                 S,
                 width,
                 SPLIT4_MIN_REQS,
