@@ -352,6 +352,7 @@ class MoeProblem:
         _has_input_activation_scales=False,
         has_global_scale=False,
         shared_expert_id=None,
+        block_size_M=None,
         *,
         arch: str,
         cu_num: int,
@@ -381,6 +382,8 @@ class MoeProblem:
             extras["exclude_mxmoe"] = True
         if shared_expert_id is not None:
             extras["shared_expert_id"] = shared_expert_id
+        if block_size_M is not None:
+            extras["block_size_M"] = int(block_size_M)
         q_type = QuantType(q_type)
         return cls(
             arch=arch,
@@ -450,6 +453,7 @@ class MoeProblem:
             "_exclude_mxmoe": bool(self.extras.get("exclude_mxmoe")),
             "_has_input_activation_scales": "a1_scale" in self.features,
             "has_global_scale": "global_scale" in self.features,
+            "block_size_M": self.extras.get("block_size_M"),
         }
         if "shared_expert_id" in self.extras:
             kwargs["shared_expert_id"] = self.extras["shared_expert_id"]
