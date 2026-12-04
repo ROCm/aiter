@@ -157,7 +157,7 @@ def pa_sparse_prefill_fp8_opus(
     out: torch.Tensor | None = None,
     kv_dma_layout: bool = False,
 ) -> torch.Tensor:
-    """ :func:`aiter.ops.mla_sparse_prefill.mla_sparse_prefill_v4` on the opus backend,
+    """:func:`aiter.ops.mla_sparse_prefill.mla_sparse_prefill_v4` on the opus backend,
     ``kv_dma_layout`` included.
 
     Writes ``out`` when given and returns it either way. Where the default
