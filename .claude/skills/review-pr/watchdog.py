@@ -19,6 +19,7 @@ Actions sets for every step.
 """
 
 import datetime
+import http.client
 import json
 import math
 import os
@@ -34,7 +35,7 @@ SOCKET_TIMEOUT = 30
 # A read that stalls must not kill the watchdog: a 30s socket timeout did exactly that live
 # (2026-12-04, PR#9178) -- TimeoutError straight through _get, the job failed, and the run
 # read as a failure while the review it was watching published a green card. Retry a stalled
-# read; a POST is never retried, because a retried comment can land twice.
+# or truncated read; a POST is never retried, because a retried comment can land twice.
 RETRY_ATTEMPTS = 3
 RETRY_BACKOFF = 5
 
@@ -73,9 +74,11 @@ class GitHub:
                     return r.status, json.load(r) if r.status != 204 else None
             except urllib.error.HTTPError as e:
                 return e.code, None
-            except OSError as e:
+            except (OSError, http.client.HTTPException) as e:
                 # HTTPError is an OSError too, so it is caught above; what lands here is a
-                # transport failure (URLError, a socket timeout, a reset connection).
+                # transport failure (URLError, a socket timeout, a reset connection) or a
+                # response that dies mid-body (IncompleteRead is an HTTPException, not an
+                # OSError, so it reaches a retry only by being named here).
                 if n + 1 >= attempts:
                     raise RuntimeError("%s %s failed after %d attempt(s): %s"
                                        % (method, path, attempts, e)) from e

@@ -14,6 +14,7 @@ Usage: python3 .claude/skills/review-pr/watchdog_test.py
 """
 
 import contextlib
+import http.client
 import os
 import io
 import sys
@@ -231,6 +232,9 @@ TRANSPORT_MUTANTS = [
     ("the read retry",
      "attempts = RETRY_ATTEMPTS if method == \"GET\" else 1", "attempts = 1",
      "a stalled read is retried, not fatal"),
+    ("the truncated-body catch",
+     "except (OSError, http.client.HTTPException) as e:", "except OSError as e:",
+     "a truncated body is retried, not fatal"),
 ]
 
 
@@ -243,7 +247,7 @@ def transport_checks(mod):
     import threading
 
     seen = []
-    stalls = {"stall-once": 0, "stall-forever": 0}
+    stalls = {"stall-once": 0, "stall-forever": 0, "truncate": 0}
 
     def _lower(headers):   # urllib normalises header names; compare case-insensitively
         return {k.lower(): v for k, v in headers.items()}
@@ -274,6 +278,18 @@ def transport_checks(mod):
             seen.append(("GET", self.path, _lower(self.headers), None))
             if self.path.endswith("/boom"):
                 return self._reply(404, {"message": "nope"})
+            if self.path.endswith("/truncate"):
+                # Promise more body than we send, then close: the client's read dies
+                # mid-body with http.client.IncompleteRead -- an HTTPException, not an
+                # OSError -- the same bare-traceback crash as a stall, one layer up.
+                stalls["truncate"] += 1
+                partial = b'{"jobs": [{"name"'
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(partial) + 60))
+                self.end_headers()
+                self.wfile.write(partial)
+                return
             if self.path.endswith("/stall-once"):
                 self._stall("stall-once")
             elif self.path.endswith("/stall-forever"):
@@ -282,8 +298,18 @@ def transport_checks(mod):
 
         def do_POST(self):
             n = int(self.headers.get("content-length", 0))
-            seen.append(("POST", self.path, _lower(self.headers),
-                         _json.loads(self.rfile.read(n) or b"{}")))
+            body = _json.loads(self.rfile.read(n) or b"{}")
+            seen.append(("POST", self.path, _lower(self.headers), body))
+            if body.get("body") == "truncate":
+                # A response to a POST can die mid-body too, and _post's guard must
+                # degrade that to 0 rather than let it escape as a bare traceback.
+                partial = b'{"id"'
+                self.send_response(201)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(partial) + 40))
+                self.end_headers()
+                self.wfile.write(partial)
+                return
             self._reply(201, {"id": 1})
 
     # The retry lives below the _get/_post seam, so only a real socket exercises it. Shrink the
@@ -334,6 +360,22 @@ def transport_checks(mod):
                         "stall-forever" in str(e)))
         except TimeoutError:
             out.append(("a read that never returns fails as a named error", False))
+        # A response that dies mid-body raises http.client.IncompleteRead -- an
+        # HTTPException, not an OSError -- so an OSError-only net lets it escape
+        # unretried and unnamed, and _post's RuntimeError guard cannot degrade it.
+        try:
+            api._get("/truncate")
+            out.append(("a truncated body is retried, not fatal", False))
+        except RuntimeError as e:
+            out.append(("a truncated body is retried, not fatal",
+                        "truncate" in str(e) and stalls["truncate"] == mod.RETRY_ATTEMPTS))
+        except http.client.HTTPException:
+            out.append(("a truncated body is retried, not fatal", False))
+        try:
+            status = api.comment(REPO, 42, "truncate")
+            out.append(("a truncated POST degrades to 0 rather than crashing", status == 0))
+        except Exception:                              # noqa: BLE001 - report, not raise
+            out.append(("a truncated POST degrades to 0 rather than crashing", False))
     finally:
         srv.shutdown()
     return out
