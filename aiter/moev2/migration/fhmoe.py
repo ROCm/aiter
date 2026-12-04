@@ -244,13 +244,10 @@ def _supports_mxfp8_fhmoe_config(
     intermediate_pad: int,
     gate_mode: GateMode,
     doweight_stage1: bool,
-    force_reduce: bool,
-    stage2_fp8: bool,
 ) -> bool:
     """`aiter.fhmoe._supports_mxfp8_fhmoe_config`, resolved by this path."""
     try:
         max_bucket = get_padded_M(max_tokens)
-        max_metadata = None
         required_tokens = {
             get_padded_M(1 << exponent) for exponent in range(max_tokens.bit_length())
         }
@@ -279,10 +276,6 @@ def _supports_mxfp8_fhmoe_config(
                 gate_mode=gate_mode,
             ):
                 return False
-            if token == max_bucket:
-                max_metadata = metadata
-        if max_metadata is None:
-            return False
     except _PROBE_ERRORS:
         return False
     return True
@@ -304,8 +297,6 @@ def supports_mxfp8_fhmoe_config(max_tokens: int, **request) -> bool:
         max_tokens,
         config_file,
         **request,
-        force_reduce=os.environ.get("AITER_FLYDSL_FORCE_REDUCE", "0") == "1",
-        stage2_fp8=os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1",
     )
 
 

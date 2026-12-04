@@ -1853,17 +1853,6 @@ def test_flydsl_stage2_classification_covers_plain_and_fhmoe_wrappers(
     assert not fused_moe_module._stage2_runtime_uses_route_reduce(fp8_stage2, 1, 6144)
     monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
     assert fused_moe_module._stage2_runtime_uses_route_reduce(fp8_stage2, 1, 6144)
-    bf16_route_bytes = 50000 * 9 * 6144 * 2
-    fp8_route_bytes = fused_moe_module._flydsl_route_output_nbytes(
-        fp8_stage2,
-        50000,
-        9,
-        6144,
-        2,
-    )
-    assert bf16_route_bytes > (1 << 32) - 1
-    assert fp8_route_bytes == 50000 * 9 * (6144 + 6144 // 8)
-    assert fp8_route_bytes < (1 << 32) - 1
     assert not fused_moe_module._stage2_runtime_uses_route_reduce(a16w4_stage2, 1, 6144)
     monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8")
     monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", "1")

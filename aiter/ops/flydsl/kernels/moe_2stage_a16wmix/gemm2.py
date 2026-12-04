@@ -170,11 +170,11 @@ def _reduce_bf16_epilog(
 ):
     """Unique-row store into [token*topk+slot, N] for a follow-up moe_reduce.
 
-    Same 4-wave N-split / MFMA acc layout and BufferCopy loads/stores as
+    Same 4-wave N-split / MFMA acc layout and BufferCopy loads as
     ``_atomic_bf16_epilog``. Writes routing-weighted bf16 into LDS, remaps to
-    (MLane=8, NLane=32), and buffer-stores — no atomics. Invalid/padded rows
-    are skipped; every valid (token, slot) is unique so a later topk sum is
-    race-free.
+    (MLane=8, NLane=32), and emits 64-bit global pointer stores — no atomics.
+    Invalid/padded rows are skipped; every valid (token, slot) is unique so a
+    later topk sum is race-free.
     """
     _kMChunks = BM // 16
     M_REPS = BM // 8
@@ -234,7 +234,7 @@ def _reduce_bf16_epilog(
     for mr in range_constexpr(M_REPS):
         row_in_block = fx.Int32(mr * 8) + m_lane
         token_id = packed[mr] & fx.Int32(0x00FFFFFF)
-        slot = packed[mr] >> fx.Int32(24)
+        slot = (packed[mr] >> fx.Int32(24)) & fx.Int32(0xFF)
         if (token_id < i32_M) & (slot < fx.Int32(TOPK)):
             row_base_addr = (
                 fx.Int64(token_id) * fx.Int64(TOPK) + fx.Int64(slot)

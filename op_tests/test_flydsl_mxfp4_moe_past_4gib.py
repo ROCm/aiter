@@ -411,7 +411,7 @@ def test_a16wi4_stage2_reduce_output_past_4gib():
         sorted_token_ids=sorted_ids,
         sorted_expert_ids=sorted_expert_ids,
         num_valid_ids=num_valid_ids,
-        out=torch.empty((token, model_dim), dtype=bf16, device=dev),
+        out=torch.full((token, model_dim), float("nan"), dtype=bf16, device=dev),
         topk=topk,
         tile_m=block_m,
         tile_n=128,
