@@ -1383,6 +1383,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
             xcd_swizzle=cfg["xcd_swizzle"],
             num_waves=cfg["num_waves"],
             k_wave=cfg["k_wave"],
+            bf16_act_quant=cfg["bf16_act_quant"],
             interleave=cfg["a_dtype"] == "fp8",
             a_dtype=cfg["a_dtype"],
             out_dtype=cfg["out_dtype"],

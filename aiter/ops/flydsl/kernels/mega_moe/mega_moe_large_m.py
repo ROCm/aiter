@@ -59,8 +59,11 @@ from .gemm2 import (
 )
 from .mega_moe_config import (
     FUSED_QUANTS,
+    K26_INTER_DIM,
+    K26_MODEL_DIM,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
+    SMALL_M_ONLY_LAYOUTS,
     MegaMoEConfig,
     fused_layout_supported,
     fused_quant,
@@ -89,6 +92,7 @@ from .mega_moe_stage2 import (
 __all__ = ["LargeMRuntime"]
 from .quant import _get_launcher as _get_quant_launcher
 from .quant import per_1x32_mx_quant
+from .v41_shared_expert import v41_shared_in_layout
 from .weights import (
     check_bindable,
     check_forward_inputs,
@@ -2038,9 +2042,11 @@ CTL_TEAM_LEAVE = 7
 CTL_WORDS = 8
 
 
-# Chunks of 3 n-major GEMM2 units keep consecutive m-blocks of one n-block together for W2 reuse while short
+# Chunks of n-major GEMM2 units keep consecutive m-blocks of one n-block together for W2 reuse while short
 # enough to narrow the per-CTA drain tail; the kernel takes them only when the received rows warrant it.
-LARGE_M_G2_CHUNK = 3
+# Keyed by (model_dim, inter_dim); other layouts take LARGE_M_G2_CHUNK_DEFAULT.
+LARGE_M_G2_CHUNK = {(K26_MODEL_DIM, K26_INTER_DIM): 2}
+LARGE_M_G2_CHUNK_DEFAULT = 3
 
 
 def large_m_kernel_specs(
@@ -2236,9 +2242,12 @@ def compile_mega_moe_stage1(
     async_a_copy: bool = False, use_tile_resource: bool = True,
     waves_per_eu_hint: int = 2, num_cu: int = 256, num_dispatch_cu: int = 32, b_nt: int = -1,
     work_shards: int = 4, payload_chunk_rows: int = 384, swiglu_limit: float = 0.0, fused_g2_chunk: int = 1,
-    payload_min_blocks: int = 0, a_dtype: str = "fp8",
+    payload_min_blocks: int = 0, a_dtype: str = "fp8", shared_add: bool = False,
 ):
     # fused_stage2 / fused_combine are hashable (key, value) specs and part of the compile key.
+    # shared_add (V4.1-Flash shared_in): the combine output rows already hold the shared expert's BF16 rows, written
+    # there by the dense launches ahead of the kernel on its stream; the reducers add the routed sum to them,
+    # bf16(f32(bf16(sum)) + f32(shared)), bit for bit ``routed + shared`` on BF16 tensors.
     # a_dtype: the dispatched rows and GEMM1 A are FP8 or packed FP4 (MXFP4); the GEMM1 output is FP8 for both.
     arch = get_gfx_runtime()
     if arch != "gfx950":
@@ -2497,6 +2506,7 @@ def compile_mega_moe_stage1(
         f"{swiglu_suffix}"
         f"_s2bm{S2_BM}bn{S2_BN}nw{S2_NW}c{G2_CHUNK}_{S2_KEY}_combu{C_U}"
         f"{'_afp4' if a_fp4 else ''}"
+        f"{'_sha' if shared_add else ''}"
     )
 
     def _g2_decode(unit, total_m):
@@ -2577,7 +2587,11 @@ def compile_mega_moe_stage1(
                 c_off = fx.Float32(128.0) * c_sc_sum
                 c_acc = Vec.from_elements([fx.Float32(c_acc[e]) - c_off for e in range_constexpr(4)], fx.Float32)
             skw = {"soffset_bytes": u * 512} if u > 0 else {}
-            buffer_store(c_acc.to(fx.BFloat16).bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
+            c_res = c_acc.to(fx.BFloat16)
+            if const_expr(shared_add):
+                c_mine = buffer_load(c_out_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, **skw)
+                c_res = (c_res.to(fx.Float32) + Vec(c_mine).bitcast(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
+            buffer_store(c_res.bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
                 cache_modifier=C_STORE_CACHE, **skw)
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
     def kernel(
@@ -2695,11 +2709,10 @@ def compile_mega_moe_stage1(
                         buf_copy_store(work_head_rsrc, fx.Int32(shard * 16),
                             fx.Int32(1 << 28 if G2_EARLY_K and shard == G2_EARLY_SHARD and not G1_XCDN else 0))
                     buf_copy_store(ptr_buf_tensor(a_work_tail, fx.Int32), fx.Int32(0), fx.Int32(0))
-                if const_expr(G1_TEAM or G1_XCDN):
-                    if tid < fx.Int32(8 * 16):
-                        buf_copy_store(ptr_buf_tensor(a_work_head, fx.Int32), tid, fx.Int32(0))
                     if const_expr(not DISP_EARLY_HIST):
                         buf_copy_store(ptr_buf_tensor(a_group_done, fx.Int32), fx.Int32(0), fx.Int32(0))
+                if const_expr(G1_TEAM or G1_XCDN) and tid < fx.Int32(8 * 16):
+                    buf_copy_store(ptr_buf_tensor(a_work_head, fx.Int32), tid, fx.Int32(0))
                 # Rank-local G1 completion entries and G2 claim heads restart every launch; they are
                 # cleared before the gate so no CTA of this launch can observe stale values.
                 ctr_rsrc = ptr_buf_tensor(addr_mtile_ctr, fx.Int32)
@@ -3693,7 +3706,7 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
     fused_combine_args, sort_block_m=32, tile_n=256, tile_k=256, num_waves=4, grid_mult=4, pipe_weights=True,
     mfma_amajor=False, swizzle_a=True, async_a_copy=False, num_dispatch_cu=32,
     use_tile_resource=True, waves_per_eu_hint=2, b_nt=-1, work_shards=4, payload_chunk_rows=384,
-    swiglu_limit=0.0, fused_g2_chunk=1, payload_min_blocks=0, a_dtype="fp8"):
+    swiglu_limit=0.0, fused_g2_chunk=1, payload_min_blocks=0, a_dtype="fp8", shared_add=False):
     """The persistent kernel's launcher and its fused Stage2/Combine launch arguments.
 
     Returns ``(launch, fused, combine_cur_tok, combine_row_nbytes)``: ``fused`` are the i64 addresses that
@@ -3716,7 +3729,7 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
         waves_per_eu_hint=waves_per_eu_hint, num_cu=num_cu, num_dispatch_cu=num_dispatch_cu,
         b_nt=b_nt, work_shards=int(work_shards), payload_chunk_rows=payload_chunk_rows,
         swiglu_limit=swiglu_limit, fused_g2_chunk=int(fused_g2_chunk), payload_min_blocks=int(payload_min_blocks),
-        a_dtype=a_dtype,
+        a_dtype=a_dtype, **({"shared_add": True} if shared_add else {}),
     )
     fused = (fx.Int64(int(mtile_ctr)), *[fx.Int64(int(v)) for v in s2_args], *[fx.Int64(int(v)) for v in c_args[:5]])
     return launch, fused, int(c_args[5]), fx.Int32(int(c_args[6]))
@@ -3738,6 +3751,9 @@ def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_id
 
 # Bound launches kept per runtime: every (config, layer slot, weights) a model cycles through.
 _LAUNCH_CACHE_MAX = 1024
+# Index of the combine output address in a bound launch's args after the inputs (_bind_fused_launch's tail: parity,
+# expected, the m-tile counter, 13 Stage2 addresses, the combine input, the combine output, ...).
+_TAIL_COMB_OUT = 2 + 1 + 13 + 1
 
 
 class LargeMRuntime:
@@ -3857,10 +3873,13 @@ class LargeMRuntime:
         if not fused_layout_supported(
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
             experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit),
-        ) or max_tok_per_rank not in LARGE_M_MTPRS:
+        ) or max_tok_per_rank not in LARGE_M_MTPRS or (
+            world_size, experts // world_size, model_dim, inter_dim
+        ) in SMALL_M_ONLY_LAYOUTS:
             raise ValueError(
                 "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
-                f"DeepSeek-V4.1-Flash, swiglu_limit=10) and a max_tok_per_rank in {LARGE_M_MTPRS}"
+                "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 Kimi-K2.6 A8W4 without a SwiGLU clamp; not a "
+                f"small-input-only layout) and a max_tok_per_rank in {LARGE_M_MTPRS}"
             )
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -3888,6 +3907,10 @@ class LargeMRuntime:
         self.swiglu_limit = float(swiglu_limit)
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
+        # shared_in (V4.1-Flash main-model layouts only): the combine adds the routed sum to the shared expert.
+        self._v41_shared = self.swiglu_limit > 0 and v41_shared_in_layout(
+            self.world_size, self.epr, self.model_dim, self.inter_dim
+        )
         self.dev = torch.device("cuda", rank)
         self.max_recv = self.world_size * self.mtpr
         self._s1_scale_dim = self.model_dim // 32
@@ -4158,7 +4181,10 @@ class LargeMRuntime:
         self._active_config = config
         return config
 
-    def _run_fused_stage1(self, x, wts, scales, topk_ids, stream, config: MegaMoEConfig, *, preload=False):
+    def _run_fused_stage1(self, x, wts, scales, topk_ids, stream, config: MegaMoEConfig, *, preload=False,
+        comb_out=None):
+        """``comb_out``: the BF16 rows of the call's own output, holding the shared expert's rows, to which the
+        shared_add kernel's combine adds the routed sum (None: the routed kernel, into the combine buffer)."""
         if stream is None:
             stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
         elif hasattr(stream, "cuda_stream"):
@@ -4196,15 +4222,17 @@ class LargeMRuntime:
             # (see MegaMoEV2's weight attributes), so the pointers are part of the key.
             key = (
                 config, self._active_layer_slot, self._s1_w1.data_ptr(), self._s1_w1_scale.data_ptr(),
-                self.w2.data_ptr(), self.w2_scale.data_ptr(),
+                self.w2.data_ptr(), self.w2_scale.data_ptr(), comb_out is not None,
             )
             bound = self._launch_cache.get(key)
             if bound is None:
                 if len(self._launch_cache) >= _LAUNCH_CACHE_MAX:
                     # Cached launches hold their W1 tensors; drop the old bindings.
                     self._launch_cache.clear()
-                bound = self._launch_cache[key] = self._bind_fused_launch(config)
+                bound = self._launch_cache[key] = self._bind_fused_launch(config, shared_add=comb_out is not None)
             launch, head, tail, c_row_nbytes, tile_m = bound
+            if comb_out is not None:
+                tail = (*tail[:_TAIL_COMB_OUT], fx.Int64(comb_out.data_ptr()), *tail[_TAIL_COMB_OUT + 1:])
             _run_compiled(
                 launch, *head, fx.Int32(cur_tok), fx.Int64(x.data_ptr()), fx.Int64(topk_ids.data_ptr()),
                 fx.Int64(wts.data_ptr()), fx.Int64(scales.data_ptr()), *tail, fx.Int32(cur_tok), c_row_nbytes,
@@ -4214,6 +4242,10 @@ class LargeMRuntime:
             return
         op = self._s1_op
         s1, fused_kw = self._fused_all_kwargs(cur_tok, config)
+        if comb_out is not None:
+            c_args = list(fused_kw["fused_combine_args"])
+            c_args[1] = comb_out.data_ptr()
+            fused_kw.update(shared_add=True, fused_combine_args=tuple(c_args))
         # fmt: off
         self._s1_mega(
             self._s1_out, self._s1_rx, self._s1_w1, self._s1_scale_i32, self._s1_w1_scale,
@@ -4236,10 +4268,12 @@ class LargeMRuntime:
         # fmt: on
         self._s1_active_tile_m = s1.sort_block_m
 
-    def _bind_fused_launch(self, config):
+    def _bind_fused_launch(self, config, shared_add=False):
         """(launch, leading args, args after the inputs, combine row stride, tile_m) of the active slot and
         weights; the same arguments the _s1_mega call below passes."""
         s1, fused_kw = self._fused_all_kwargs(0, config)
+        if shared_add:
+            fused_kw["shared_add"] = True
         # fmt: off
         launch, fused, _, c_row_nbytes = bind_mega_moe_stage1(
             model_dim=self.model_dim, inter_dim=self.inter_dim,
@@ -4274,7 +4308,7 @@ class LargeMRuntime:
             )
         return per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype)
 
-    def _run_joint(self, x, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens):
+    def _run_joint(self, x, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens, comb_out=None):
         if not 0 <= run_tokens <= self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} outside [0, {self.mtpr}]")
         if max_tokens is None:
@@ -4285,7 +4319,9 @@ class LargeMRuntime:
         # selects the config of the call's EP-wide max_tokens, at least LARGE_M_MIN_TOKENS (the MTPR config
         # without it).
         config = self._select_config(max(int(max_tokens), LARGE_M_MIN_TOKENS))
-        self._run_fused_stage1(x, wts, scales, topk_ids, stream, config)
+        self._run_fused_stage1(x, wts, scales, topk_ids, stream, config, comb_out=comb_out)
+        if comb_out is not None:
+            return comb_out
         out_tok = self.comb_op.combine_output(self.mtpr)
         return out_tok[:run_tokens] if slice_output else out_tok
 
@@ -4372,7 +4408,7 @@ class LargeMRuntime:
             "fused_args": (self._fused_mtile_ctr.data_ptr(), *s2_args),
             "fused_combine": c_spec,
             "fused_combine_args": c_args,
-            "fused_g2_chunk": LARGE_M_G2_CHUNK,
+            "fused_g2_chunk": LARGE_M_G2_CHUNK.get((self.model_dim, self.inter_dim), LARGE_M_G2_CHUNK_DEFAULT),
         }
         return s1, kw
 
@@ -4390,15 +4426,47 @@ class LargeMRuntime:
         )
         wts = torch.empty((rows, self.topk), dtype=torch.float32, device=self.dev)
         topk_ids = torch.empty((rows, self.topk), dtype=torch.int32, device=self.dev)
+        shared = self._v41_shared
+        if shared:
+            # The MXFP8 quant of the shared expert's SiLU-mul rows (shared_in's dense launches).
+            mid = torch.empty((rows, self.inter_dim), dtype=torch.bfloat16, device=self.dev)
+            mid_q = torch.empty((rows, self.inter_dim), dtype=torch.float8_e4m3fn, device=self.dev)
+            mid_scales = torch.empty((rows, self.inter_dim // 32), dtype=torch.uint8, device=self.dev)
+            _preload_compiled(
+                _get_quant_launcher(self.inter_dim, "fp8"), mid, mid_q, mid_scales, rows,
+                (rows * self.inter_dim // 32 + 63) // 64, stream,
+            )
         for config in self._bucket_configs:
             self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True)
+            if shared:
+                # The shared_in calls' kernel (shared_add).
+                self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True, comb_out=x_bf16)
 
-    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, max_tokens=None):
+    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, max_tokens=None, shared_in=None):
         """``max_tokens``: the call's row count on its largest EP rank, identical on every rank; it selects the
-        launch config (None: the capacity's)."""
+        launch config (None: the capacity's).
+
+        ``shared_in``: a weights.SharedExpertInput for which ``shared_in_ready`` holds. The output is then a new
+        ``[rows, model_dim]`` tensor, ``routed + shared`` bit for bit ``routed + shared_in.dense()``: the shared
+        expert's dense launches (the model's own) write their BF16 rows into it on the launch stream and the
+        persistent kernel's combine adds the routed sum. With an FP8 route the kernel reads ``shared_in``'s MXFP8
+        rows of x (the same bits as its own quant) instead of quantizing x again."""
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim, topk=self.topk, device=self.dev
         )
+        if shared_in is not None:
+            if not self.shared_in_ready(run_tokens, shared_in):
+                raise ValueError("shared_in: this call cannot take the shared expert (see shared_in_ready)")
+            with torch.cuda.stream(torch_stream(stream)):
+                out = self._shared_dense(shared_in, run_tokens)
+                if self._a_dtype == "fp8":
+                    x_q = shared_in.x_fp8.view(torch.float8_e4m3fn).view(run_tokens, self.model_dim)
+                    scales = shared_in.x_scale.view(torch.uint8).view(run_tokens, self._s1_scale_dim)
+                else:
+                    x_q = self._quant_x[:run_tokens]
+                    scales = self._quant_scale[:run_tokens]
+                    per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x_q, scales))
+            return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, True, max_tokens, comb_out=out)
         # The quant kernel runs on the launch stream, ahead of the persistent kernel
         # that reads its output, into the runtime's own buffers (no allocation).
         x_q = self._quant_x[:run_tokens]
@@ -4407,6 +4475,37 @@ class LargeMRuntime:
             with torch.cuda.stream(torch_stream(stream)):
                 per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x_q, scales))
         return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens)
+
+    def shared_in_ready(self, tokens: int, shared) -> bool:
+        """Whether a ``tokens``-row call takes ``shared`` (a weights.SharedExpertInput) in its combine: a V4.1-Flash
+        main-model layout and the tensors in the layout the dense launches read (AITER_MEGA_SHARED_IN is MegaMoEV2's
+        switch, not read here)."""
+        return (
+            self._v41_shared
+            and 0 < tokens <= self.mtpr
+            and shared.fits(tokens, self.model_dim, self.inter_dim, self.dev)
+        )
+
+    def _shared_dense(self, shared, rows):
+        """The shared expert's dense launches, the model's own: group-32 MXFP8 gate_up GEMM on (16, 16)-
+        preshuffled weights, clamped SiLU-mul, MXFP8 quant, down GEMM; returns the BF16 rows."""
+        from aiter import silu_and_mul
+        from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
+
+        f8, e8 = torch.float8_e4m3fn, dtypes.fp8_e8m0
+        x_q = shared.x_fp8.view(f8).view(rows, self.model_dim)
+        x_scale = shared.x_scale.view(e8).view(rows, self.model_dim // 32)
+        gate_up = gemm_a8w8_blockscale(
+            x_q, shared.gate_up.view(f8).view(2 * self.inter_dim, self.model_dim), x_scale,
+            shared.gate_up_scale.view(e8).view(2 * self.inter_dim // 32, self.model_dim // 32),
+            dtype=torch.bfloat16, isBpreshuffled=True)
+        mid = torch.empty((rows, self.inter_dim), dtype=torch.bfloat16, device=self.dev)
+        silu_and_mul(mid, gate_up, self.swiglu_limit)
+        mid_q, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
+        return gemm_a8w8_blockscale(
+            mid_q, shared.down.view(f8).view(self.model_dim, self.inter_dim), mid_scale.view(e8),
+            shared.down_scale.view(e8).view(self.model_dim // 32, self.inter_dim // 32),
+            dtype=torch.bfloat16, isBpreshuffled=True)
 
     def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True, max_tokens=None):
         run_tokens = int(x_q.shape[0])
