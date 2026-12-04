@@ -46,11 +46,15 @@ so the operand reads hit all 64 banks. A row has one owner, so the epilogue
 scales and stores without a cross-wave merge.
 
 Numerics: QK is v2's (FP32 over the exact NVFP4 K and the query's two FP8
-terms); a row's pages accumulate in A-then-B order. PV takes FP16 operands
-where v2 takes BF16: NVFP4 V is exact in both, P rounds 8x finer. That margin
+terms); a row's pages accumulate in A-then-B order. Each lane sums P over its
+16 tokens of a head, and the head's two lanes add their sums once, at the end,
+instead of every quarter as v2 does. PV takes FP16 operands where v2 takes
+BF16: NVFP4 V is exact in both, P rounds 8x finer. That margin
 pays for a lazy softmax reference: a row's moves only when a head's maximum
 passes it by ``2**REBASE_LOG2``, so the accumulator rescale (64 FP32 products a
-row) runs on a few of a row's quarters instead of about half of them. P is
+row) runs on a few of a row's quarters instead of about half of them. A paired
+A step computes P from the reference before that test and recomputes it in the
+rare branch that moves the reference (see run_rows), bit for bit. P is
 computed ``2**P_SHIFT`` above the reference: at most ``2**P_MAX_LOG2``, and
 FP16-normal down to ``2**-(14 + P_SHIFT)`` of a head's running maximum. The
 error vs FP32 is below v2's.
@@ -184,16 +188,22 @@ def _bound_mask(bound, warp, half):
     return fx.Vector.from_elements(out, dtype=fx.Float32)
 
 
+def _qk_tile(q, k_tile):
+    """One 16-token tile's raw scores (8 a lane: tokens 8 half + r)."""
+    k_rows, k_scale = k_tile
+    s = fx.Vector.filled(8, 0.0, fx.Float32)
+    for operand, qscale in q:
+        s = _wmma_scale16(
+            k_rows, operand, s, k_scale, qscale, "fp4_e2m1", "fp8_e4m3", "e8"
+        )
+    return s
+
+
 def _qk(q, k_tiles):
     """Raw scores (16 a lane: tokens 8 half + r of both 16-token tiles)."""
     raw = []
     for n in range_constexpr(2):
-        k_rows, k_scale = k_tiles[n]
-        s = fx.Vector.filled(8, 0.0, fx.Float32)
-        for operand, qscale in q:
-            s = _wmma_scale16(
-                k_rows, operand, s, k_scale, qscale, "fp4_e2m1", "fp8_e4m3", "e8"
-            )
+        s = _qk_tile(q, k_tiles[n])
         raw.extend([s[r] for r in range_constexpr(8)])
     return fx.Vector.from_elements(raw, dtype=fx.Float32)
 
@@ -211,8 +221,10 @@ def _rescale(acc, corr):
     ]
 
 
-def _probs(raw, ref, unit, dtype=fx.BFloat16):
-    """(P operand in ``dtype``, its lane sum over both halves) relative to ``ref``."""
+def _probs(raw, ref, unit, dtype=fx.BFloat16, exchange=True):
+    """(P operand in ``dtype``, its lane sum over both halves) relative to ``ref``.
+    ``exchange=False``: the sum over this lane's tokens only (the caller adds
+    the ``lane ^ 16`` half's)."""
     safe = (ref > fx.Float32(float("-inf"))).select(ref, fx.Float32(0.0))
     p = fx.Vector(
         fx.exp2(
@@ -234,7 +246,8 @@ def _probs(raw, ref, unit, dtype=fx.BFloat16):
             [part[width + i] for i in range_constexpr(width)], dtype=fx.Float32
         )
     total = part[0] + part[1]
-    total = total + total.shuffle_xor(16, WAVE)
+    if const_expr(exchange):
+        total = total + total.shuffle_xor(16, WAVE)
     return p.to(dtype), total
 
 
@@ -263,6 +276,26 @@ A_PLANE_V = QUARTERS * _QPLANE
 A_PLANE_KS = 2 * A_PLANE_V
 A_PLANE_VS = A_PLANE_KS + PAGE * _SROW
 A_SLOT = A_PLANE_VS + PAGE * _SROW
+# Fields of the A ring's tensor DMA descriptors (see ``stage_a``; CDNA5 ISA
+# guide, section 10.11.4, Tables 62-63): group 0 word 0 count 1 (a valid
+# tensor), word 3 type 2 (bits 127:126).
+_TDM_VALID = 1
+_TDM_IMAGE = -(1 << 31)
+
+
+def _tdm_config(padded):
+    """Group 1 word 0 of a BF16-element plane DMA: data_size 2 B and, for a
+    code plane (``padded``), the LDS padding (_PAD_BYTES every _PAD_ROWS token
+    rows); no multicast, atomic barrier or iteration."""
+    word = 1 << 16
+    if padded:
+        interval, amount = tdm_ops.compute_padding_encoding(
+            _PAD_ROWS * _ROW // 2, _PAD_BYTES // 2, 16
+        )
+        word |= (1 << 20) | (interval << 22) | (amount << 25)
+    return word
+
+
 # The shared V of an A page: FP16 in the PV A operand's VGPR order, quarter q
 # (32 tokens, dequantized by wave q), dims block b, lane half j at
 # q * V_QUARTER + b * 1024 + j * 512, 16 B a lane.
@@ -496,7 +529,51 @@ def _rare(cond):
     return _expect(cond, False)
 
 
-def _head_max_v3(raw, unit):
+def _tied(value, reg, after=()):
+    """``value`` (an i32 or f32 scalar) unchanged, through an empty inline asm
+    that keeps it in a ``reg`` ("s" or "v") register and also reads each
+    (operand, register class) of ``after``: LLVM can neither prove the result
+    equal to ``value`` (a load at an offset made from it is not merged with one
+    made from ``value``) nor compute it before the ``after`` operands. No
+    instruction of its own: the result takes the operand's register (a copy
+    only where the operand stays live)."""
+    # Raw LLVM inline asm: FlyDSL (0.5.2, 0.5.3) has no optimization barrier.
+    value = fx.as_ir_value(value)
+    return _llvm.inline_asm(
+        value.type,
+        [value] + [fx.as_ir_value(x) for x, _ in after],
+        "",
+        f"={reg},0" + "".join(f",{r}" for _, r in after),
+        has_side_effects=False,
+    )
+
+
+def _held(p):
+    """The FP16 P operand ``p`` unchanged, each dword through an empty inline
+    asm LLVM must keep: P converts to FP16 before it. A P that a rare branch
+    may recompute meets the recomputed one in a phi, and LLVM folds the two
+    FP16 conversions into one after the phi, so the FP32 values (twice the
+    VGPRs) would live across the branch instead (v3 tq8: 33 spilled VGPRs)."""
+    words = p.bitcast(fx.Int32)
+    out = []
+    for e in range_constexpr(8):
+        # Raw LLVM inline asm: FlyDSL (0.5.2, 0.5.3) has no optimization
+        # barrier.
+        out.append(
+            fx.Int32(
+                _llvm.inline_asm(
+                    T.i32,
+                    [fx.as_ir_value(fx.Int32(words[e]))],
+                    "",
+                    "=v,0",
+                    has_side_effects=True,
+                )
+            )
+        )
+    return fx.Vector.from_elements(out, dtype=fx.Int32).bitcast(fx.Float16)
+
+
+def _head_max_v3(raw, unit, xor16=True):
     """``_head_max`` of pa_sparse_prefill_nvfp4_v2 bit for bit (this lane's head
     maximum over the wave's 32 tokens, in log2 units) on a shorter chain. It is
     the first consumer of the QK WMMA results, so every row quarter waits on it.
@@ -504,7 +581,9 @@ def _head_max_v3(raw, unit):
     a pairwise maxnum tree is 3 levels deep, and ``nnan`` drops the
     canonicalizes: the scores are never NaN (the DMA zero-fills tokens past a
     page's extent, so a score is finite or the tail mask's -inf). A maximum is
-    exact in any order (x1.017 on the M3.1 chunks, paired A/B)."""
+    exact in any order (x1.017 on the M3.1 chunks, paired A/B).
+    ``xor16=False``: the maximum over this lane's 16 tokens only (no exchange
+    with the head's other lane, ``lane ^ 16``), as ``rebase`` tests it."""
     v16 = [raw[e] for e in range_constexpr(16)]
     v8 = [
         fx.maxnumf(v16[2 * e], v16[2 * e + 1], fastmath="nnan")
@@ -519,7 +598,8 @@ def _head_max_v3(raw, unit):
         for e in range_constexpr(2)
     ]
     m = fx.Float32(fx.maxnumf(v2[0], v2[1], fastmath="nnan"))
-    m = fx.Float32(fx.maxnumf(m, m.shuffle_xor(16, WAVE), fastmath="nnan"))
+    if const_expr(xor16):
+        m = fx.Float32(fx.maxnumf(m, m.shuffle_xor(16, WAVE), fastmath="nnan"))
     return m * fx.Float32(unit)
 
 
@@ -752,6 +832,11 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         buf: fx.Array[fx.Int32, lds_words, 16]
 
     unit = scale * LOG2E
+    # rebase's lane test is exact for a finite positive scale only (see rebase).
+    lane_max = 0.0 < unit < float("inf")
+    # The A walk's next item word is made uniform in a step's body (see the A
+    # walk): on two rows a wave, whose run_item sets it on every path.
+    word_in_body = rpw == 2 and dbg != 1
     # The query rows pass through the shared V buffer (see load_q).
     assert tq * Q_ROW_BYTES <= QUARTERS * V_QUARTER
 
@@ -1151,42 +1236,86 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         else:
             q_loaded = q_fixed
 
+        def a_desc(page, top, frame, count=_TDM_VALID):
+            """The tensor DMA descriptor of this wave's plane of A page
+            (``page``, its largest bound ``top``) into the ring frame at LDS
+            offset ``frame``: the plane's tokens past ``top`` zero-filled
+            (``count`` 0: a NULL tensor, which copies nothing)."""
+            addr = a_ptr + fx.Int64(page) * a_page_bytes
+            group0 = [
+                fx.Int32(count),
+                a_lds + frame,
+                fx.Int32(addr),
+                fx.Int32(addr >> 32) | _TDM_IMAGE,
+            ]
+            # tensor_dim0 = top * (row // 2) BF16 elements in bits 79:48;
+            # ``top`` is a byte (a maximum of row bounds), so it fits word 1's
+            # upper half and word 2 is zero.
+            group1 = [a_config, top << a_extent_shift, fx.Int32(0), a_tile]
+            group1 += [fx.Int32(0)] * 4
+            return tdm_ops.TDMDescriptor2D(
+                fx.Vector.from_elements(group0, dtype=fx.Int32),
+                fx.Vector.from_elements(group1, dtype=fx.Int32),
+            )
+
         def stage_a(i, entry=None):
             """Wave w DMAs plane w of A page ``i`` (tokens past the page's
             largest bound zero-filled)."""
             if const_expr(entry is None):
                 entry = lds_load(lay["alist"] + i * 8, fx.Int32, 2)
-            page, top = uniform(entry[0]), uniform(entry[1])
-            base = (i % nb_a) * A_SLOT
-            for w, (ptr, plane, row) in enumerate(
-                (
-                    (key, 0, _ROW),
-                    (value, A_PLANE_V, _ROW),
-                    (ks, A_PLANE_KS, _SROW),
-                    (vs, A_PLANE_VS, _SROW),
-                )
-            ):
-                src = (
-                    fx.Int64(page) * (PAGE * _ROW // 2)
-                    if row == _ROW
-                    else fx.Int64(page) * scale_page
-                )
-                if warp == w:
-                    (tdm_codes if row == _ROW else tdm)(
-                        _gptr(ptr, fx.BFloat16, 16),
-                        src,
-                        base + plane,
-                        (PAGE * row // 2,),
-                        (1,),
-                        (top * (row // 2),),
-                        8,
-                        8,
-                    )
+            desc = a_desc(uniform(entry[0]), uniform(entry[1]), (i % nb_a) * A_SLOT)
+            tdm_ops.tensor_load_2d(desc)
 
         # A page of a scale plane in BF16 elements (the DMA's unit). The caller
         # keeps the stride a multiple of 16 B, so halving it first is exact and
         # spares the page DMAs a 64-bit signed division.
         scale_page = fx.Int64(sk_block >> 1)
+
+        # ---- the A ring's page DMAs: wave w loads plane w of every A page ----
+        # The plane's constants are chosen here once, by selects on the
+        # wave-uniform wave index (SGPRs): its global base and bytes a page,
+        # LDS plane and the descriptor fields that tell a code plane (padded
+        # rows, see _PAD_ROWS) from a scale plane (packed). Staging a page is
+        # then one short SALU chain into one tensor DMA, the same descriptor
+        # words as the tiled TDM atom gives each plane (``_tdm_padded``, the
+        # codes; ``tdm``, the scales), where four ``if warp == w`` compare
+        # and branch pairs ran on the A page head's lockstep path. The tiled
+        # atom and tdm_ops.make_tensor_descriptor_2d fix the tile shape and
+        # the LDS padding at trace time, so the descriptor words are packed
+        # here (tdm_ops.tensor_load_2d issues them).
+        a_planes = (
+            (key, 0, _ROW),
+            (value, A_PLANE_V, _ROW),
+            (ks, A_PLANE_KS, _SROW),
+            (vs, A_PLANE_VS, _SROW),
+        )
+
+        def wave_pick(values):
+            """values[warp] (wave-uniform: s_cselect, no branch)."""
+            mine = values[0]
+            for w in range_constexpr(1, NWARP):
+                mine = (warp == w).select(values[w], mine)
+            return mine
+
+        a_ptr = wave_pick([fx.Int64(fx.ptrtoint(ptr)) for ptr, _, _ in a_planes])
+        a_page_bytes = wave_pick(
+            [
+                fx.Int64(PAGE * _ROW) if row == _ROW else scale_page * 2
+                for _, _, row in a_planes
+            ]
+        )
+        a_lds = fx.Int32(fx.ptrtoint(mem.base)) + wave_pick(
+            [fx.Int32(plane) for _, plane, _ in a_planes]
+        )
+        a_config = wave_pick(
+            [fx.Int32(_tdm_config(row == _ROW)) for _, _, row in a_planes]
+        )
+        a_tile = wave_pick(
+            [fx.Int32((PAGE * row // 2) << 16) for _, _, row in a_planes]
+        )
+        a_extent_shift = wave_pick(
+            [fx.Int32(16 + (row // 2).bit_length() - 1) for _, _, row in a_planes]
+        )
         # A pages that chunk 0's list build staged (see chunk_lists).
         a_early = []
 
@@ -1445,11 +1574,20 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                         8,
                     )
 
-        def stage_b_head():
+        def stage_b_head(first=False):
+            """The DMAs of the B items the first B step stages ahead (``first``:
+            item n_ai is known to exist)."""
+
+            def stage_item(at):
+                entry = lds_load(items_w + at * 8, fx.Int32, 2)
+                stage_b(uniform(entry[0]), uniform(entry[1]))
+
             for ahead in range_constexpr(nb_b - 1):
-                if n_ai + ahead < n_items:
-                    entry = lds_load(items_w + (n_ai + ahead) * 8, fx.Int32, 2)
-                    stage_b(uniform(entry[0]), uniform(entry[1]))
+                if const_expr(first and ahead == 0):
+                    stage_item(n_ai)
+                else:
+                    if n_ai + ahead < n_items:
+                        stage_item(n_ai + ahead)
 
         if const_expr(dbg != 3):
             for ahead in range_constexpr(nb_a - 1):
@@ -1470,22 +1608,60 @@ def compile_pa_sparse_prefill_nvfp4_v3(
             )
 
         def rebase(ref, l, acc, m):
-            """Move the reference when a head's maximum ``m`` passed it by
+            """Move the reference when a head's maximum passed it by
             2**REBASE_LOG2 (v2's ``rebase_log2`` rule). ``ref`` carries the
             reference minus P_SHIFT, so P = 2**(score - ref) needs no shift;
-            ``l`` is the softmax sum (P's scale cancels in the epilogue)."""
+            ``l`` is this lane's part of the softmax sum (P's scale cancels in
+            the epilogue): P over the lane's 16 tokens of each quarter, the
+            head's other 16 being on ``lane ^ 16``. Both lanes take the same
+            ``corr``, and the epilogue adds the two parts once, so no step
+            pays the exchange and the add v2 makes for every quarter's sum
+            (x1.009 on the M3.1 chunks, paired A/B). The sum rounds in another
+            order than v2's, which moves output last bits only.
+            With ``lane_max``, ``m`` is this lane's maximum, not the head's
+            (see _head_max_v3), so the test needs no exchange: a head's two
+            lanes (``lane ^ 16``) hold the same ``ref``, its maximum times
+            ``unit`` is the larger lane's (``unit`` > 0: the product is
+            monotone), and max(a, b) > c == (a > c) | (b > c), so the ballot
+            is nonzero for the same quarters. The body, taken on ~2% of them, takes the
+            head's maximum and its test, and moves the reference as before
+            (bit for bit). The exchange left the path from the QK results to
+            the ballot's branch, which every row quarter waits on: x1.010 on
+            the M3.1 chunks, paired A/B (phase B's steps: x1.002 of it there,
+            x1.008-1.011 on less correlated picks)."""
             grow = m > ref + fx.Float32(float(P_MAX_LOG2))
             moved = ballot(grow)
             if _rare(moved != fx.Int32(0)):
-                new_ref = grow.select(m - fx.Float32(float(P_SHIFT)), ref)
-                safe = (new_ref > fx.Float32(float("-inf"))).select(
-                    new_ref, fx.Float32(0.0)
-                )
-                corr = fx.Float32(fx.exp2(ref - safe, fastmath="afn"))
-                acc = _rescale(acc, corr)
-                l = l * corr
-                ref = new_ref
+                ref, l, acc = move_ref(ref, l, acc, m, grow)
             return ref, l, acc
+
+        def move_ref(ref, l, acc, m, grow):
+            """``rebase``'s body: the reference moved and l and acc scaled."""
+            if const_expr(lane_max):
+                m = fx.Float32(fx.maxnumf(m, m.shuffle_xor(16, WAVE), fastmath="nnan"))
+                grow = m > ref + fx.Float32(float(P_MAX_LOG2))
+            new_ref = grow.select(m - fx.Float32(float(P_SHIFT)), ref)
+            safe = (new_ref > fx.Float32(float("-inf"))).select(
+                new_ref, fx.Float32(0.0)
+            )
+            corr = fx.Float32(fx.exp2(ref - safe, fastmath="afn"))
+            acc = _rescale(acc, corr)
+            l = l * corr
+            return new_ref, l, acc
+
+        def rebase_ahead(ref, l, acc, m, test, probs):
+            """``rebase`` with its test made by the caller (``test``: the
+            lane's grow and the wave's ballot of it) and P with its lane sum
+            already computed from the reference before it (``probs``: P, the
+            sum and ``redo``, which recomputes both from a moved reference):
+            the body also recomputes P, so P need not wait for the test's
+            branch (see run_rows). Returns (ref, l, acc, P, sum)."""
+            grow, moved = test
+            p, total, redo = probs
+            if _rare(moved != fx.Int32(0)):
+                ref, l, acc = move_ref(ref, l, acc, m, grow)
+                p, total = redo(ref)
+            return ref, l, acc, p, total
 
         def v_tile(v_raw, b, lane_zero):
             """PV A operand of dims 16 b..: V^T dequantized by the selector WMMA."""
@@ -1525,22 +1701,23 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 dtype=fx.Int32,
             ).bitcast(fx.Float16)
 
-        def v_quarter(idx):
-            """This wave's quarter of A page ``idx``'s V planes."""
-            frame = (idx % nb_a) * A_SLOT
+        def v_quarter(frame):
+            """This wave's quarter of the V planes of the A page in the ring
+            frame at LDS offset ``frame``."""
             return v_private(
                 frame + A_PLANE_V + warp * _QPLANE,
                 frame + A_PLANE_VS + warp * (_TOKENS * _SROW),
             )
 
-        def share_v(idx, k, v_raw=None):
-            """Dequantize quarter ``warp`` of A page ``idx``'s V into the shared
-            V (the operands ``v_tile`` gives each wave in the private walk)."""
+        def share_v(frame, k, v_raw=None):
+            """Dequantize quarter ``warp`` of the V of the A page in the ring
+            frame at ``frame`` into the shared V (the operands ``v_tile`` gives
+            each wave in the private walk)."""
             if const_expr(dbg == 1):
                 # Debug: no attention math, the shared V included.
                 return
             if const_expr(v_raw is None):
-                v_raw = v_quarter(idx)
+                v_raw = v_quarter(frame)
             lane_zero = fx.Int64((lane + k) >> 31)
             dst = lay["vbuf"] + warp * V_QUARTER + lane * 16
             for b in range_constexpr(8):
@@ -1586,12 +1763,32 @@ def compile_pa_sparse_prefill_nvfp4_v3(
             fx.rocdl.sched_mfma(2 * (8 - V_AHEAD))
             return accs
 
-        def run_rows(rows_state, ts, at):
+        def run_rows(rows_state, ts, at, word=None):
             """One quarter of rows ``ts`` (all selected it): v2's [QK, maxima] |
             per row a rare rebase branch | [V operand, P, PV]. rows_state: per
-            row [ref, l, acc x 8]; ``at``: the quarter's operands and bounds;
-            its V source is ("private", p_v, p_vs, lane_zero) or ("lds", vq)."""
-            k_tiles, v_src, bounds, quarter = at
+            row [ref, l, acc x 8]; ``at``: the quarter's operands and bounds,
+            the item's word; its V source is ("private", p_v, p_vs, lane_zero)
+            or ("lds", vq).
+            A paired A step (the A walk's common step) computes P before its
+            rebase tests' branches instead: [QK, maxima, tests, P from the
+            reference before them] | per row a rare rebase branch that also
+            recomputes the row's P | [PV]. Its exps no longer wait for the
+            branches (x1.007 on the M3.1 chunks, paired A/B). Not on B's steps,
+            whose exps co-issue with the V dequant's WMMAs after the branch
+            (x0.991 with them), nor on A's single-row steps (x0.996 with
+            them). Only FP16 P crosses a branch:
+            ``_held`` keeps it converted, the rare body reads the quarter's K
+            tiles again (its LDS slot holds them through the step), the first
+            at an offset made through ``_tied`` (LLVM would reuse the step's
+            K tile registers, live across the branches then) and the second
+            after the first's QK (both at once spill), and redoes QK and
+            ``_probs``, bit for bit. The exps take the reference through
+            ``_tied`` after both tests' ballots, so the compares issue before
+            them, not next to the branch (x1.005 of the x1.007).
+            ``word`` (a paired A step's): the A walk's next item word, made
+            uniform after the QK and returned after the rows (see run_item)."""
+            k_tiles, v_src, bounds, quarter, _ = at
+            pair = v_src[0] == "lds" and len(ts) == 2
             # Issued first: the LDS latency hides under QK.
             if const_expr(v_src[0] == "private"):
                 v_raw = v_private(v_src[1], v_src[2])
@@ -1601,21 +1798,50 @@ def compile_pa_sparse_prefill_nvfp4_v3(
             for t in ts:
                 raw = tail_mask(_qk(q_resident[t], k_tiles), bounds[t], quarter)
                 raws.append(raw)
-                maxes.append(_head_max_v3(raw, unit))
-            cur, refs_p = [], []
-            for i in range_constexpr(len(ts)):
-                ref, l = rows_state[i * 10], rows_state[i * 10 + 1]
-                acc = list(rows_state[i * 10 + 2 : i * 10 + 10])
-                ref, l, acc = rebase(ref, l, acc, maxes[i])
-                refs_p.append(ref)
-                cur.append([ref, l, acc])
-            ps, totals = [], []
-            for i in range_constexpr(len(ts)):
-                p, total = _probs(raws[i], refs_p[i], unit, fx.Float16)
-                ps.append(p)
-                totals.append(total)
+                maxes.append(_head_max_v3(raw, unit, xor16=not lane_max))
+            cur, refs_p, ps, totals = [], [], [], []
+            if const_expr(word is not None):
+                word = uniform(word)
+            if const_expr(pair):
+                tests = []
+                for i in range_constexpr(len(ts)):
+                    grow = maxes[i] > rows_state[i * 10] + fx.Float32(float(P_MAX_LOG2))
+                    tests.append((grow, ballot(grow)))
+                for i in range_constexpr(len(ts)):
+                    ref = fx.Float32(
+                        _tied(rows_state[i * 10], "v", [(t[1], "s") for t in tests])
+                    )
+                    # This lane's part of the row sum (see rebase).
+                    p, total = _probs(raws[i], ref, unit, fx.Float16, exchange=False)
+                    ps.append(_held(p))
+                    totals.append(total)
+                for i in range_constexpr(len(ts)):
+                    ref, l = rows_state[i * 10], rows_state[i * 10 + 1]
+                    acc = list(rows_state[i * 10 + 2 : i * 10 + 10])
+                    ref, l, acc, ps[i], totals[i] = rebase_ahead(
+                        ref,
+                        l,
+                        acc,
+                        maxes[i],
+                        tests[i],
+                        (ps[i], totals[i], redo_probs(ts[i], at)),
+                    )
+                    cur.append([ref, l, acc])
+            else:
+                for i in range_constexpr(len(ts)):
+                    ref, l = rows_state[i * 10], rows_state[i * 10 + 1]
+                    acc = list(rows_state[i * 10 + 2 : i * 10 + 10])
+                    ref, l, acc = rebase(ref, l, acc, maxes[i])
+                    refs_p.append(ref)
+                    cur.append([ref, l, acc])
+                for i in range_constexpr(len(ts)):
+                    # This lane's part of the row sum (see rebase).
+                    p, total = _probs(
+                        raws[i], refs_p[i], unit, fx.Float16, exchange=False
+                    )
+                    ps.append(p)
+                    totals.append(total)
             accs = [cur[i][2] for i in range_constexpr(len(ts))]
-            pair = v_src[0] == "lds" and len(ts) == 2
             if const_expr(pair):
                 accs = pv_pair(vts, v_src[1], ps, accs)
             for b in range_constexpr(0 if pair else 8):
@@ -1632,11 +1858,46 @@ def compile_pa_sparse_prefill_nvfp4_v3(
             for i in range_constexpr(len(ts)):
                 res.extend([cur[i][0], cur[i][1] + totals[i]])
                 res.extend(accs[i])
+            if const_expr(word is not None):
+                res.append(word)
             return res
 
-        def run_item(grp, info, k, shared, k_tiles=None):
+        def redo_probs(t, at):
+            """P of row ``t`` on A item ``at``'s quarter from reference ``ref``
+            (``rebase_ahead``'s ``redo``): its K tiles read from LDS again,
+            QK, the tail mask, ``_probs`` (see run_rows)."""
+            _, _, bounds, quarter, info = at
+
+            def redo(ref):
+                halves = []
+                for n in range_constexpr(2):
+                    if const_expr(n == 0):
+                        word = fx.Int32(_tied(info, "s"))
+                    else:
+                        # The second tile's reads wait for the first's QK.
+                        word = fx.Int32(_tied(info, "s", [(halves[7], "v")]))
+                    rows_k = planes(word)
+                    s = _qk_tile(
+                        q_resident[t],
+                        _rows_operand_v3(
+                            mem, rows_k[0], rows_k[2], n, lane16, code_lane
+                        ),
+                    )
+                    halves.extend([s[r] for r in range_constexpr(8)])
+                raw = tail_mask(
+                    fx.Vector.from_elements(halves, dtype=fx.Float32),
+                    bounds[t],
+                    quarter,
+                )
+                return _probs(raw, ref, unit, fx.Float16, exchange=False)
+
+            return redo
+
+        def run_item(grp, info, k, shared, k_tiles=None, word=None):
             """The rows of this wave that reach item (info)'s quarter
-            (``k_tiles``: its K operand tiles if already read)."""
+            (``k_tiles``: its K operand tiles if already read). With ``word``
+            (the A walk's next item word, as loaded), the rows' state comes
+            back with that word made uniform appended."""
             quarter = (info >> _Q_SHIFT) & (QUARTERS - 1)
             if const_expr(shared):
                 p_k, p_v, p_ks, p_vs = planes(info)
@@ -1654,7 +1915,7 @@ def compile_pa_sparse_prefill_nvfp4_v3(
             else:
                 # VGPR block scales of the selector (see pa_sparse_prefill_nvfp4_v2).
                 v_src = ("private", p_v, p_vs, fx.Int64((lane + k) >> 31))
-            at = (k_tiles, v_src, bounds, quarter)
+            at = (k_tiles, v_src, bounds, quarter, info)
             if const_expr(dbg == 1):
                 # Debug: the walk and its DMA only (no attention math).
                 pass
@@ -1664,26 +1925,60 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 # shared, so both rows usually reach the quarter; phase B's are
                 # one row's, so one row usually does. The hints let block
                 # placement keep the common body on the step's fall-through
-                # path and lay the uncommon one out of line: row 0's body in A,
-                # the paired body in B (row 1's body ends at each loop's latch,
-                # so the common path passes it on the back edge either way).
-                # Row 0's hint is made after the paired ``if`` (see _expect).
-                # Each test is one integer compare: both rows, min(b0, b1) >
-                # lo; one row, b0 > lo >= b1 as a sign test (the bounds and lo
-                # are 0..255, no overflow). An ``&`` of two compares lowers
-                # through lane masks (s_cselect, s_and with exec, a vcc
-                # branch): up to 8 dependent SALU ops ahead of each of the
-                # step's three branches.
+                # path and lay the uncommon one out of line: in A both
+                # single-row bodies, under one rare "not both rows" test made
+                # after the paired ``if`` (see _expect), in B the paired body
+                # (row 1's body ends at the B loop's latch, so the common path
+                # passes it on the back edge either way). Each test is one
+                # integer compare: both rows, min(b0, b1) > lo; one row, b0 >
+                # lo >= b1 as a sign test (the bounds and lo are 0..255, no
+                # overflow). An ``&`` of two compares lowers through lane
+                # masks (s_cselect, s_and with exec, a vcc branch): up to 8
+                # dependent SALU ops ahead of each of the step's branches.
                 b0, b1 = bounds[0], bounds[1]
-                if _expect(fx.min(b0, b1) > lo, shared):
-                    grp = run_rows(grp, (0, 1), at)
-                row0 = ((b0 - lo - 1) | (lo - b1)) >= 0
-                if const_expr(shared):
-                    row0 = _rare(row0)
-                if row0:
-                    grp = run_rows(grp[:10], (0,), at) + grp[10:]
-                if ((b1 - lo - 1) | (lo - b0)) >= 0:
-                    grp = grp[:10] + run_rows(grp[10:], (1,), at)
+                if const_expr(word is not None):
+                    # The next item word made uniform in this step's body (see
+                    # the A walk): in the paired body after its QK, in the
+                    # rare other body from a second read of it issued at that
+                    # body's start (paired A/B on the quick cases: x1.005,
+                    # x0.999 with the read at its end; the latency hides
+                    # under the single-row body). Reading the word
+                    # loaded at the step's top there instead keeps that VGPR
+                    # live through the paired body, and the tq8 build spills
+                    # (2-6 VGPRs in every placement tried). The two tests are
+                    # complements, so one of them sets ``nw``.
+                    nw = fx.Int32(0)
+                    if _expect(fx.min(b0, b1) > lo, shared):
+                        out = run_rows(grp, (0, 1), at, word)
+                        grp = out[:20]
+                        nw = out[20]
+                    if _rare(fx.min(b0, b1) <= lo):
+                        # An offset LLVM cannot merge with the step's read.
+                        again = item_info(fx.Int32(_tied(k, "s")) + 1)
+                        if ((b0 - lo - 1) | (lo - b1)) >= 0:
+                            grp = run_rows(grp[:10], (0,), at) + grp[10:]
+                        if ((b1 - lo - 1) | (lo - b0)) >= 0:
+                            grp = grp[:10] + run_rows(grp[10:], (1,), at)
+                        nw = uniform(again)
+                    grp = grp + [nw]
+                else:
+                    if _expect(fx.min(b0, b1) > lo, shared):
+                        grp = run_rows(grp, (0, 1), at)
+                if const_expr(word is not None):
+                    pass
+                elif const_expr(shared):
+                    # The common path passes one branch after the paired body,
+                    # not two (x1.020 on the M3.1 chunks, paired A/B).
+                    if _rare(fx.min(b0, b1) <= lo):
+                        if ((b0 - lo - 1) | (lo - b1)) >= 0:
+                            grp = run_rows(grp[:10], (0,), at) + grp[10:]
+                        if ((b1 - lo - 1) | (lo - b0)) >= 0:
+                            grp = grp[:10] + run_rows(grp[10:], (1,), at)
+                else:
+                    if ((b0 - lo - 1) | (lo - b1)) >= 0:
+                        grp = run_rows(grp[:10], (0,), at) + grp[10:]
+                    if ((b1 - lo - 1) | (lo - b0)) >= 0:
+                        grp = grp[:10] + run_rows(grp[10:], (1,), at)
             else:
                 if bounds[0] > lo:
                     grp = run_rows(grp, (0,), at)
@@ -1731,15 +2026,26 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         # Outside the walk's loops and branches: an s_setprio in a step would
         # sit on the lockstep path.
         fx.rocdl.s_setprio(PRIO_A)
+        if const_expr(word_in_body):
+            # Here, not at the load: there the read's wait and readfirstlane
+            # re-allocate the prologue (the tq8 build spills 3 VGPRs more).
+            a_init[ng] = uniform(a_init[ng])
 
         for k_i, state in range(fx.Int32(0), n_ai, fx.Int32(1), init=a_init):
             k = fx.Int32(k_i)
             st = list(state)
-            # Made uniform here, after the loop's exit test, not as the
-            # previous step's yield: a SALU op waits for the VALU SGPR writes
-            # issued before it, so the readfirstlane at the end of a step
-            # held up the loop counter and exit test (17 cycles a step).
-            info = uniform(st[ng])
+            # A SALU op waits for the VALU SGPR writes issued before it, so
+            # the item word's readfirstlane held up the loop counter and exit
+            # test as the previous step's yield (17 cycles a step), and the
+            # word's decode, which the step's K reads wait for, at the step's
+            # top (19 cycles a step, ATT). On two rows a wave the previous
+            # step's body makes it uniform instead, where no SALU op follows
+            # it for a while (see run_item): x1.008 on the M3.1 chunks,
+            # paired A/B.
+            if const_expr(word_in_body):
+                info = st[ng]
+            else:
+                info = uniform(st[ng])
             nxt = item_info(k + 1)
             # With early V the item's K tiles are published (a page head's at
             # the previous page's first barrier), so a head step's reads land
@@ -1760,11 +2066,36 @@ def compile_pa_sparse_prefill_nvfp4_v3(
             # item instead of jumping over it (the head steps wait at its
             # barriers anyway).
             if _rare(((info >> _HEAD_SHIFT) & 1) != 0):
-                idx = (info >> _IDX_SHIFT) & 0x7F
+                # The A walk carries the item word as a raw i32 (see run_item):
+                # typed here, so the selects below can take Python ints.
+                idx = fx.Int32((info >> _IDX_SHIFT) & 0x7F)
+                # Page idx's ring frame, off the item word as in ``planes``.
+                frame = ((info >> _FRAME_SHIFT) & 7) * A_SLOT
                 a_entry = lds_load(lay["alist"] + (idx + (nb_a - 1)) * 8, fx.Int32, 2)
                 v_early = None
                 if const_expr(early_v):
-                    v_early = v_quarter(idx)
+                    v_early = v_quarter(frame)
+                if const_expr(dbg != 3):
+                    # Page idx + nb_a - 1's DMA (its frame nb_a - 1 frames on)
+                    # is built here and only issued after the barrier, which
+                    # frees that frame: the ring entry's uniform reads and the
+                    # descriptor's fields land between the barrier's signal
+                    # and wait (only the page address's 64-bit multiply chain
+                    # follows the wait), not after it, where every wave of
+                    # the CTA ran them in lockstep before the shared V. Past
+                    # the A list's end it is a NULL tensor (count 0): with a
+                    # branch around the DMA, LLVM sinks the whole descriptor
+                    # into the branch, after the barrier.
+                    ahead = frame + (nb_a - 1) * A_SLOT
+                    ahead = (ahead >= nb_a * A_SLOT).select(
+                        ahead - nb_a * A_SLOT, ahead
+                    )
+                    a_next = a_desc(
+                        uniform(a_entry[0]),
+                        uniform(a_entry[1]),
+                        ahead,
+                        (idx + (nb_a - 1) < n_a).select(_TDM_VALID, 0),
+                    )
                 # Page idx: this wave's plane landed (only later A pages' DMAs
                 # may be in flight; B's start after the last wait), the barrier
                 # publishes every plane and frees page idx - 1's slot (and the
@@ -1772,23 +2103,33 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 # idx + 1's plane, which the barrier publishes.
                 # No fence: the LDS loads in flight at it are this step's item
                 # word, K tiles, ring entry and page idx's V quarter (slot idx,
-                # not the slot stage_a(idx + 2) overwrites); every read of page
-                # idx - 1 or the shared V that feeds the math completed at its
-                # WMMA, and the second barrier drained the rest.
+                # not the slot page idx + 2's DMA overwrites); every read of
+                # page idx - 1 or the shared V that feeds the math completed at
+                # its WMMA, and the second barrier drained the rest.
                 if const_expr(dbg != 3):
                     tdm_ops.tensor_wait(0)
                 plane_barrier()
                 if const_expr(dbg != 3):
-                    if idx + (nb_a - 1) < n_a:
-                        stage_a(idx + (nb_a - 1), a_entry)
-                    if idx + 1 == n_a:
-                        stage_b_head()
+                    tdm_ops.tensor_load_2d(a_next)
+                    # The B rings' first items, after the last A page's
+                    # barrier (once a CTA: rare). "Page idx is the last and
+                    # this wave has B items" as one sign test (n_a - 2 - idx
+                    # is -1 on the last page, >= 0 before it): the two
+                    # compares ``&``-ed lowered through lane masks, 8
+                    # dependent SALU ops after the barrier, and the body was
+                    # laid out inline, a taken branch on every page head.
+                    last_a = (n_a - 2) - idx
+                    if _rare((last_a & (n_ai - n_items)) < 0):
+                        stage_b_head(first=True)
                 if ((info >> _DQ_SHIFT) & 1) != 0:
-                    share_v(idx, k, v_early)
+                    share_v(frame, k, v_early)
                 # Publishes page idx's V quarters.
                 gpu.barrier()
-            grp_a = run_item(st[:ng], info, k, True, k_tiles)
-            final_a = yield grp_a + [nxt]
+            if const_expr(word_in_body):
+                grp_a = run_item(st[:ng], info, k, True, k_tiles, nxt)
+            else:
+                grp_a = run_item(st[:ng], info, k, True, k_tiles) + [nxt]
+            final_a = yield grp_a
 
         # Item n_ai's word came with the A walk; then (page, word) of the items
         # the first B step stages ahead.
@@ -1881,7 +2222,9 @@ def compile_pa_sparse_prefill_nvfp4_v3(
 
         for r in range_constexpr(rpw):
             row = tile * tq + my_rows[r]
+            # The row's sum: this lane's part and its head's other lane's.
             l_sum = final[r * 10 + 1]
+            l_sum = l_sum + l_sum.shuffle_xor(16, WAVE)
             # A row without a visible key keeps O = 0: store zeros.
             inv = fx.Float32(rcp_f32((l_sum > 0.0).select(l_sum, fx.Float32(1.0))))
             if const_expr(quant_mx):
