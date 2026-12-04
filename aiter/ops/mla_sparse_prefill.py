@@ -239,7 +239,6 @@ def mla_sparse_prefill_fp8_asm(
 # ---------------------------------------------------------------------------
 
 
-
 def _opus_fwd(gfx: str, op_gfx950, op_gfx1250):
     """gfx950 compiles the kernel from source; gfx1250 loads a prebuilt code object,
     as its kernel needs a scheduler that release toolchains do not ship."""
