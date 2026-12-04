@@ -144,6 +144,11 @@ def _record_fmoe_g1u1_launches(launches):
         aiter.fmoe_g1u1 = real
 
 
+# One fp32 scale per 128x128 weight block and per 1x128 activation block. A tuned
+# FlyDSL row names per_1x128; per_128x128 is the same data under the test's name.
+_BLOCK_SCALE_QUANTS = (aiter.QuantType.per_128x128, aiter.QuantType.per_1x128)
+
+
 @benchmark()
 def test_fmoe(
     dtype,
@@ -260,7 +265,7 @@ def test_fmoe(
         w2_qt, w2_scale = per_1x32_f8_scale_f8_quant(
             w2, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
         )
-    elif qType == aiter.QuantType.per_128x128:
+    elif qType in _BLOCK_SCALE_QUANTS:
 
         def weight_per_128x128_quant(weight, quant_dtype):
             E, dim1, dim2 = weight.shape
@@ -315,7 +320,7 @@ def test_fmoe(
             reference_aq_dtype = runtime_aq_dtype
 
     # Quant-ing a
-    if qType == aiter.QuantType.per_128x128:
+    if qType in _BLOCK_SCALE_QUANTS:
         a1_qt, a1_scale = aiter.pertoken_quant(
             input.view(token, -1, 128), quant_dtype=AQDType
         )
@@ -542,7 +547,7 @@ def test_fmoe(
     )
 
     # ######################## stage 2 start ###########
-    if qType == aiter.QuantType.per_128x128:
+    if qType in _BLOCK_SCALE_QUANTS:
         a2_qt, a2_scale = aiter.pertoken_quant(
             out1_ref.view(token, -1, 128), quant_dtype=AQDType
         )
