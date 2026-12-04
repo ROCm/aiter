@@ -2783,3 +2783,50 @@ def test_unified_attn_split_rebalance_reduce_configs_k4v8(
     )
     assert not new[live].isnan().any()
     assert torch.equal(old[live].view(torch.int16), new[live].view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    ("max_seqlen_k", "num_2d_prgms", "expected_2d"),
+    [
+        (2048, 4, True),
+        (2048, 16, True),
+        (2049, 15, False),
+        (2049, 16, False),
+        (2049, 17, True),
+    ],
+)
+def test_use_2d_kernel_gfx1201_config_boundaries(
+    monkeypatch, max_seqlen_k, num_2d_prgms, expected_2d
+):
+    from types import SimpleNamespace
+
+    from aiter.ops.triton.attention import unified_attention as ua_mod
+    from aiter.ops.triton.utils import unified_attention_utils as uau
+
+    monkeypatch.setattr(ua_mod, "DEVICE_ARCH", "gfx1201")
+    monkeypatch.setattr(ua_mod, "IS_DEVICE_ARCH_GFX12", False)
+    monkeypatch.setattr(uau.arch_info, "get_arch", lambda: "gfx1201")
+    uau._get_unified_attention_config_cached.cache_clear()
+    try:
+        # 64 CUs -> target_num_prgms = 256; USE_2D_PRGM_GATE_DIV = 16 -> gate = 16
+        params = SimpleNamespace(
+            sliding_window=0,
+            max_seqlen_q=1,
+            max_seqlen_k=max_seqlen_k,
+            head_size=256,
+            head_size_v=256,
+            all_decode=True,
+            shuffled_kv_cache=False,
+            block_size=64,
+            q_dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            v_cache_dtype=torch.bfloat16,
+            num_seqs=1,
+            num_queries_per_kv=4,
+            num_sms=64,
+            target_num_prgms=256,
+            num_2d_prgms=num_2d_prgms,
+        )
+        assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
+    finally:
+        uau._get_unified_attention_config_cached.cache_clear()
