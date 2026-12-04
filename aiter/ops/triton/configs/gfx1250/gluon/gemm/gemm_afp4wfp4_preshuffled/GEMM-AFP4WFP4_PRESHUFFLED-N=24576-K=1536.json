@@ -109,10 +109,6 @@
         "BLOCK_SIZE_K": 256,
         "num_warps": 4,
         "NUM_BUFFERS": 4,
-        "num_ctas": 8,
-        "GROUP_SIZE_M": 8,
-        "B2B_WMMA": 1,
-        "NUM_KSUB": 2,
-        "EPI_SPLIT": 2
+        "num_ctas": 8
     }
 }
