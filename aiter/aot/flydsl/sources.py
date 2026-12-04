@@ -406,6 +406,13 @@ AOT_CACHES = {
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
     },
+    "chunk_gdn_carry": {
+        "sources": (
+            "kernels/gdr_prefill/chunk_gdn_carry_gfx950.py",
+            "kernels/gdr_common.py",
+        ),
+        "env": ("FLYDSL_K5_OPT_BV",),
+    },
     "gdn_fused_prefill": {},
     "flash_attn_fp8_gfx950": {
         "sources": ("kernels/fmha_gfx950",),

@@ -1284,3 +1284,21 @@ def test_chunk_gated_delta_h_disk_key_ignores_aiter_num_xcds(monkeypatch):
     with_env = cache._disk_key(key, ())
     monkeypatch.delenv("AITER_NUM_XCDS")
     assert cache._disk_key(key, ()) == with_env
+
+
+def test_blocked_replay_exports_the_carry_kernel(monkeypatch, tmp_path):
+    from aiter.aot.flydsl import chunk_gdn_blocked
+    from aiter.ops.flydsl import aot_cache
+
+    seen = []
+    real = aot_cache.FlyDSLAotCache._prebuild
+
+    def spy(self, key, make_exe, args):
+        seen.append(self.name)
+        return real(self, key, make_exe, args)
+
+    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(aot_cache.FlyDSLAotCache, "_prebuild", spy)
+    _replayed_kernels(chunk_gdn_blocked, _blocked_job(), monkeypatch)
+    assert seen.count("chunk_gdn_carry") == 1
+    assert seen.count("chunk_gated_delta_h") == 2  # build_map and emit

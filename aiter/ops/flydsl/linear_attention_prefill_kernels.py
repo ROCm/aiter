@@ -1181,7 +1181,8 @@ def _build_chunk_gdn_block_maps(
     return maps
 
 
-@functools.lru_cache(maxsize=32)
+@aot_factory("chunk_gdn_carry")
+@functools.cache
 def _get_or_compile_chunk_gdn_carry(
     heads: int, use_initial_state: bool, state_bf16: bool = False, num_xcds: int = 1
 ):
@@ -1233,7 +1234,7 @@ def _carry_chunk_gdn_block_maps(
     entry = out
     if blocks != schedule.total_blocks or schedule.block_prefix.device != maps.device:
         raise ValueError("Carry maps must match the block schedule.")
-    launch = _get_or_compile_chunk_gdn_carry(
+    launch = _get_or_compile_chunk_gdn_carry.lazy(
         heads,
         initial_state is not None,
         initial_state is not None and initial_state.dtype is torch.bfloat16,
