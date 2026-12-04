@@ -35,9 +35,13 @@ config, the bf16 weights and the per-layer routings):
     layers). Uses NO mori/cco/fused_moe kernel. This is the ground truth
     (mirrors test_moe_ep.py's torch_moe idea).
   * ``DeviceMoEPipeline`` -- the device path: cco Communicator + MegaMoEGfx1250.
-    The whole N-layer dispatch->gemm->combine chain is captured into a SINGLE
-    CUDA graph; perf is measured with torch.profiler over graph replays (not
-    cuda.Event). Contains no fp32-reference logic.
+    The whole N-layer chain is captured into one CUDA graph, and a second graph
+    captures only the first layer's MegaMoE forward on a fixed normalized input.
+    The MegaMoE-only graph is timed first, then the full chain, using host
+    wall-clock time with a GPU sync after each timed sample. MegaMoE-only samples
+    contain N replays; their mean divided by N is reported as per-layer time.
+    Contains no fp32-reference logic; torch.profiler supplies the optional
+    per-kernel breakdown.
 
 Launcher: torchrun (one process per rank / GPU), mirroring test_moe_layer_ep.py.
 
@@ -129,6 +133,13 @@ _DEFAULT_SCALE_INIT = "constant"
 # and where rank 0 of the profiling pass left its kernel tables.
 _PASS_ENV = "_BENCH_MEGA_MOE_PASS"
 _PROFILE_FILE_ENV = "_BENCH_MEGA_MOE_PROFILE_FILE"
+
+# On HIP's classic graph path the ROCm torch profiler segfaults in stopTrace
+# (kineto RoctracerActivityApi::processActivities) once one graph holds a few
+# dozen stage1_fused layers, and already drops kernel records at 16. The
+# profiling pass only builds the kernel table, and a kernel's per-call time does
+# not depend on how long the chain is, so it captures at most this many layers.
+_PROFILE_PASS_MAX_LAYERS = int(os.environ.get("AITER_BENCH_PROFILE_LAYERS", "8"))
 
 
 def _import_mori_comm():
@@ -650,8 +661,10 @@ class DeviceMoEPipeline:
     rank's routed experts followed by its copies of the fused shared ones, the
     layout ``routings`` (already in dispatch space) points into.
     Each layer recomputes its own routing inside dispatch (e2e-faithful), and the
-    whole N-layer chain is captured into ONE CUDA graph and timed with
-    torch.profiler. No fp32-reference logic here."""
+    whole N-layer chain is captured into ONE CUDA graph. A separate graph runs
+    just the first layer's MegaMoE forward, without RMSNorm or residual add.
+    Both graphs use the same replay timing mechanism. No fp32-reference logic
+    here."""
 
     def __init__(
         self,
@@ -689,8 +702,11 @@ class DeviceMoEPipeline:
         self.comm = None
         self.mega = None
         self.graph = None
+        self.graph_megamoe = None
         self.x0_static = None
         self.out_static = None
+        self.xn_megamoe_static = None
+        self.out_megamoe_static = None
 
     # ---- initialization (grouped together) ---- #
     def setup(self, x0):
@@ -751,16 +767,10 @@ class DeviceMoEPipeline:
         self.mega = MegaMoEGfx1250.from_recipe(recipe, geometry, communicator=self.comm)
         self.comm.barrier()
 
-    # ---- one graph-capturable layer + full chain (calls grouped together) ---- #
-    def _layer_step(self, x, layer_idx):
+    # ---- graph-capturable MoE, layer and full chain ---- #
+    def _moe_step(self, xn, layer_idx, next_ids=None):
         ids, wts = self.routings[layer_idx]
-        xn = _rmsnorm(x)  # keep the quantized activations in range across 61 layers
-        next_ids = (
-            self.routings[layer_idx + 1][0]
-            if _PLAN_PREFETCH and layer_idx + 1 < self.n_layers
-            else None
-        )
-        y = self.mega(
+        return self.mega(
             xn,
             wts,
             ids,
@@ -773,6 +783,15 @@ class DeviceMoEPipeline:
             # reduce and running it are separate decisions now.
             combine_quant=self.combine_quant,
         )
+
+    def _layer_step(self, x, layer_idx):
+        xn = _rmsnorm(x)  # keep the quantized activations in range across 61 layers
+        next_ids = (
+            self.routings[layer_idx + 1][0]
+            if _PLAN_PREFETCH and layer_idx + 1 < self.n_layers
+            else None
+        )
+        y = self._moe_step(xn, layer_idx, next_ids)
         return x + y  # residual
 
     def _pipeline(self, x0):
@@ -808,6 +827,24 @@ class DeviceMoEPipeline:
         torch.cuda.synchronize()
         self.comm.barrier()
 
+    def capture_megamoe(self, x0):
+        """Capture one MoE call using layer 0's input/routing; normalize outside."""
+        self.xn_megamoe_static = _rmsnorm(x0)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for _ in range(self._CAPTURE_WARMUP):
+                self._moe_step(self.xn_megamoe_static, 0)
+        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.synchronize()
+        self.comm.barrier()
+
+        self.graph_megamoe = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph_megamoe):
+            self.out_megamoe_static = self._moe_step(self.xn_megamoe_static, 0)
+        torch.cuda.synchronize()
+        self.comm.barrier()
+
     # ---- perf: graph-replay wall-clock + torch.profiler breakdown ---- #
     def bench(self, warmup=5, iters=10):
         """Time the ONE-graph N-layer dispatch->gemm->combine chain. The graph
@@ -820,18 +857,31 @@ class DeviceMoEPipeline:
         - min is the closest to an undisturbed replay, median to the steady state
           of a GPU held at full load; the two drifting apart is what a straggler
           rank or a throttled clock looks like, hence both are reported."""
-        assert iters >= 1, f"--iters must time at least one replay, got {iters}"
+        return self._bench_graph(self.graph, warmup, iters)
+
+    def bench_megamoe(self, warmup=5, iters=10):
+        """Time groups of N MegaMoE-only replays; returned stats are per group."""
+        return self._bench_graph(
+            self.graph_megamoe, warmup, iters, replays_per_sample=self.n_layers
+        )
+
+    def _bench_graph(self, graph, warmup, iters, replays_per_sample=1):
+        assert graph is not None, "capture the graph before benchmarking it"
+        assert iters >= 1, f"--iters must time at least one sample, got {iters}"
+        assert replays_per_sample >= 1, "each sample must replay the graph at least once"
 
         for _ in range(warmup):
-            self.graph.replay()
+            for _ in range(replays_per_sample):
+                graph.replay()
         torch.cuda.synchronize()
         self.comm.barrier()
 
-        # each full N-layer graph replay is one measurement.
+        # Synchronize once after each timed group of graph replays.
         samples = []
         for _ in range(iters):
             t0 = time.perf_counter()
-            self.graph.replay()
+            for _ in range(replays_per_sample):
+                graph.replay()
             torch.cuda.synchronize()
             samples.append((time.perf_counter() - t0) * 1e6)
         self.comm.barrier()
@@ -883,6 +933,9 @@ class DeviceMoEPipeline:
         self.graph = None
         self.x0_static = None
         self.out_static = None
+        self.graph_megamoe = None
+        self.xn_megamoe_static = None
+        self.out_megamoe_static = None
         self._prof = None
         if self.mega is not None:
             self.mega.close()
@@ -1270,6 +1323,13 @@ def main():
                 "path in a fresh process",
                 flush=True,
             )
+            if n_layers > _PROFILE_PASS_MAX_LAYERS:
+                print(
+                    f"# note: the profiling pass captures {_PROFILE_PASS_MAX_LAYERS} "
+                    f"of the {n_layers} layers (AITER_BENCH_PROFILE_LAYERS); the "
+                    "timing pass runs all of them",
+                    flush=True,
+                )
         elif classic_graph:
             print(
                 "# note: HIP classic graph path (DEBUG_HIP_GRAPH_CLASSIC_PATH=1) "
@@ -1384,6 +1444,9 @@ def main():
                 f"{args.combine_quant} wire -- running it on bf16",
                 flush=True,
             )
+        pipe_layers = (
+            min(n_layers, _PROFILE_PASS_MAX_LAYERS) if profile_pass else n_layers
+        )
         pipe = DeviceMoEPipeline(
             dist_ctx,
             E,
@@ -1391,7 +1454,7 @@ def main():
             idim,
             topk,
             spec,
-            n_layers,
+            pipe_layers,
             w1_bf,
             w2_bf,
             sw1,
@@ -1403,6 +1466,14 @@ def main():
             combine_quant=combine_quant,
         )
         pipe.setup(x0)
+        if not profile_pass:
+            pipe.capture_megamoe(x0)
+            megamoe_stats = pipe.bench_megamoe(warmup=args.warmup, iters=args.iters)
+            megamoe_stats = {
+                k: dist_ctx.allreduce_avg_float(v) for k, v in megamoe_stats.items()
+            }
+            # Each sample contains n_layers standalone MegaMoE replays.
+            per_layer_megamoe_us = megamoe_stats["mean"] / n_layers
         pipe.capture(x0)
         if not profile_pass:
             stats = pipe.bench(warmup=args.warmup, iters=args.iters)
@@ -1422,12 +1493,15 @@ def main():
                 warmup=args.warmup if profile_pass else 0,
                 prof_replays=args.prof_replays,
             )
-            prof_us_by_mode[mode] = dist_ctx.allreduce_avg_float(prof_us)
+            # Scaled to the full chain when the profiling pass captured fewer layers.
+            prof_us_by_mode[mode] = dist_ctx.allreduce_avg_float(
+                prof_us * n_layers / pipe_layers
+            )
             # Collective, so every rank calls it; only rank 0 gets the table.
             tbl = _aggregate_prof_table(
                 pipe._prof,
                 dist_ctx,
-                per_layer_denom=args.prof_replays * n_layers,
+                per_layer_denom=args.prof_replays * pipe_layers,
             )
             if dist_ctx.rank == 0 and tbl is not None:
                 kernel_rows[mode] = tbl["rows"]
@@ -1499,6 +1573,7 @@ def main():
                     "mean_us": stats["mean"],
                     "median_us": stats["median"],
                     "max_us": stats["max"],
+                    "per_layer_megamoe_us": per_layer_megamoe_us,
                     "per_layer_us": per_layer_us,
                     "prof_device_us": prof_us_by_mode.get(mode) or None,
                 }

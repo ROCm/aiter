@@ -600,6 +600,12 @@ def make_s1f_stage1(
         raise ValueError("S1F requires gfx1250 wave32")
     if pair_cluster_n not in (1, 2):
         raise ValueError("pair_cluster_n must be 1 or 2")
+    if (max_tok_per_rank == 8192 and a_preshuffled
+            and (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) ==
+            (256, 256, 256, 2, 2, 3)
+            and (model_dim, inter_dim, experts_per_rank, topk, npes) ==
+            (7168, 2048, 65, 9, 4)):
+        num_buffers = 4
     # Pinned EP4 prefill consumes row-major wire and writes APRE A2. Keep its
     # accepted eight-slot, three-store pipeline and smaller variants' defaults.
     pinned_prefill = bool(
@@ -607,7 +613,7 @@ def make_s1f_stage1(
         and (tile_m, tile_n, tile_k, m_warp, n_warp) == (256, 256, 256, 2, 2)
         and (model_dim, inter_dim, experts_per_rank, topk, npes)
         in ((5120, 2304, 96, 6, 4), (7168, 2048, 65, 9, 4))
-        and num_buffers == 3
+        and num_buffers in (3, 4)
         and os.environ.get("AITER_FLYDSL_EXPLICIT_VGPR_PARTITION", "0") == "1"
     )
     R, S, D = int(run_rows), (8 if pinned_prefill else S1F_SLOTS), int(depth)
@@ -679,7 +685,7 @@ def make_s1f_stage1(
                 G == 256,
                 P % (2 * N_XCC) == 0,
                 tile_m == tile_n == tile_k == 256,
-                num_buffers == 3,
+                num_buffers in (3, 4),
                 m_warp == n_warp == 2,
                 a_preshuffled == 1,
                 (model_dim, inter_dim, epr, topk, npes)

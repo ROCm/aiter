@@ -25,9 +25,9 @@ from .gemm_common_gfx1250 import (
     fused_silu_swiglu_elem,
     fused_situv2_elem,
     make_lds_copy_ops,
-    pipeline_fence,
+    pipeline_fence as default_pipeline_fence,
     situv2_consts,
-    workgroup_barrier,
+    workgroup_barrier as default_workgroup_barrier,
 )
 from .kernels_common import ceildiv
 from .mega_moe_gfx1250.tdm_gather_shim import (
@@ -354,7 +354,7 @@ def build_gemm_a8w4_tdm_task(
                 row_major_ascale,
                 tile_m == tile_n == tile_k == 256,
                 m_warp == n_warp == 2,
-                num_buffers == 3,
+                num_buffers in (3, 4),
                 tile_meta is not None,
                 a_ready is not None,
                 item_hooks is not None,
@@ -491,6 +491,7 @@ def build_gemm_a8w4_tdm_task(
     )
     assert static_n >= 0 and (not static_n or fixed_n_ep)
     streaming_ep_rows = fixed_n_ep
+    ep_publish_one_row = bool(fixed_n_ep and (static_n, K, n_experts, ep_slot_stride_bytes, ep_destination_stride, persistent_workers) == (7168, 2048, 65, 14336, 8192 * 9, 4096))
     if persistent_workers:
         assert cluster_m == 1
         assert persistent_workers % (cluster_n * cluster_m) == 0
@@ -846,6 +847,9 @@ def build_gemm_a8w4_tdm_task(
     _g1opt += "_epidxscale2" if s1f_packed_payload else ""
     _g1opt += "_g1arb_stagebases" if s1f_pinned_prefill else ""
     _g1opt += "_g1lds_stagebases" if row_major_mma_reuse else ""
+    _g1opt += "_c27rawsteadyb4" if s1f_pinned_prefill and (K, n_experts, num_buffers) == (7168, 65, 4) else ""
+    _g1opt += "_g2Mgroup64" if fixed_n_ep and (static_n, K, n_experts, ep_slot_stride_bytes, ep_destination_stride, persistent_workers) == (7168, 2048, 65, 14336, 8192 * 9, 4096) else ""
+    _g1opt += "_g2publishwm1" if ep_publish_one_row else ""
     _early_timeout = "_et0" if not tdm_early_timeout else ""
     _kwaves = f"_kw{k_waves}" if k_waves > 1 else ""
     _malign = f"_ma{m_align}" if m_align else ""
@@ -900,6 +904,23 @@ def build_gemm_a8w4_tdm_task(
         # The host includes this extent in the specialization key. Hoist
         # constant descriptor strides without preserving runtime N across tasks.
         i32_n = fx.Int32(static_n) if static_n else i32_n
+        def workgroup_barrier():
+            if const_expr(raw_drain and s1f_pinned_prefill and (K, n_experts, num_buffers) == (7168, 65, 4)):
+                # S1F exchanges only LDS here. TDM waits precede reuse;
+                # the enclosing S1F kernel drains global output on exit.
+                rocdl.s_wait_dscnt(0)
+                rocdl.s_barrier_signal(-1)
+                rocdl.s_barrier_wait(-1)
+            else:
+                default_workgroup_barrier()
+
+        def pipeline_fence(outstanding=0):
+            if const_expr(raw_drain and s1f_pinned_prefill and (K, n_experts, num_buffers) == (7168, 65, 4)):
+                tdm_ops.tensor_wait(outstanding)
+                workgroup_barrier()
+            else:
+                default_pipeline_fence(outstanding=outstanding)
+
         bid_x = task_id if persistent_workers else fx.block_idx.x
         wave = rocdl.readfirstlane(T.i32, tid // WAVE)
         k_group = 0
@@ -916,7 +937,7 @@ def build_gemm_a8w4_tdm_task(
         # DeepGEMM contiguous-M swizzle, run at physical-cluster granularity.
         TILES_PER_GROUP = 16
         if const_expr(use_spec_prefill_opt):
-            TILES_PER_GROUP = 32
+            TILES_PER_GROUP = 64 if fixed_n_ep and (static_n, K, n_experts, ep_slot_stride_bytes, ep_destination_stride, persistent_workers) == (7168, 2048, 65, 14336, 8192 * 9, 4096) else 32
         assert TILES_PER_GROUP % cluster_m == 0
         total_n_tiles = ceildiv(i32_n, tile_n)
         total_m_tiles = ceildiv(schedule_rows if persistent_workers else i32_m, tile_m)
@@ -2572,9 +2593,16 @@ def build_gemm_a8w4_tdm_task(
                     _scatter_pass_lane = lane // fx.Int32(
                         SCATTER_GROUP_ROWS
                     ) + fx.Int32(scatter_vector * SCATTER_PASSES_PER_VECTOR)
-                    _scatter_group_lane = wave + _scatter_pass_lane * fx.Int32(
-                        num_waves
-                    )
+                    if const_expr(ep_publish_one_row):
+                        # Waves 0/1 own the two eight-row halves in
+                        # each lower M128 row; waves 2/3 own the upper.
+                        _scatter_group_lane = (wave // fx.Int32(2)) * fx.Int32(16)
+                        _scatter_group_lane = _scatter_group_lane + wave % fx.Int32(2)
+                        _scatter_group_lane = _scatter_group_lane + _scatter_pass_lane * fx.Int32(2)
+                    else:
+                        _scatter_group_lane = wave + _scatter_pass_lane * fx.Int32(
+                            num_waves
+                        )
                     _scatter_row_lane = _scatter_group_lane * fx.Int32(
                         SCATTER_GROUP_ROWS
                     ) + lane % fx.Int32(SCATTER_GROUP_ROWS)
@@ -3585,42 +3613,57 @@ def build_gemm_a8w4_tdm_task(
                                     hv_i32,
                                 )
 
-                    if const_expr(streaming_ep_rows):
-                        assert wmma_m_rep == 8 and m_warp == n_warp == 2
-                        assert M_ROW_STEP == 16 and num_waves == 4
-                        assert scatter_passes == 8 and SCATTER_GROUP_ROWS == 8
-                        for wm_start in range_constexpr(0, wmma_m_rep, 4):
-                            for wm in range_constexpr(wm_start, wm_start + 4):
-                                stage_passthrough_row(wm)
-                            # gpu.barrier() has no LDS-only wait selector. Reuse
-                            # the explicit sequence in the coalesced epilogue;
-                            # the production G2 ELF emits this same LDS fence.
-                            # Pending TDM reads only earlier, disjoint rows.
-                            # CDNA5 ISA 10.11: final TENSORcnt wait is still below.
+                    if const_expr(ep_publish_one_row):
+                        assert (wmma_m_rep, m_warp, n_warp, num_waves) == (8, 2, 2, 4)
+                        assert M_ROW_STEP == 16 and SCATTER_GROUP_ROWS == 8
+                        for wm in range_constexpr(wmma_m_rep):
+                            stage_passthrough_row(wm)
+                            # Each descriptor consumes all N256 columns in
+                            # its eight rows. All math waves publish those
+                            # columns before issue; subsequent rows are disjoint.
                             rocdl.s_wait_dscnt(0)
                             rocdl.s_barrier_signal(-1)
                             rocdl.s_barrier_wait(-1)
-                            # Actual M16 rows occupy two contiguous M128 halves.
-                            # Publish the same original descriptors for each
-                            # ready pair of WMMA rows in both halves.
-                            for half_offset in range_constexpr(0, 8, 4):
-                                for pass_in_half in range_constexpr(
-                                    wm_start // 2, (wm_start + 4) // 2
-                                ):
-                                    scatter_pass = pass_in_half + half_offset
-                                    group = wave + fx.Int32(scatter_pass * num_waves)
-                                    scatter_vector = (
-                                        scatter_pass // SCATTER_PASSES_PER_VECTOR
-                                    )
-                                    vector_pass = (
-                                        scatter_pass % SCATTER_PASSES_PER_VECTOR
-                                    )
-                                    issue_stream_scatter_group(
-                                        group, scatter_vector, vector_pass
-                                    )
+                            group = (wave // fx.Int32(2)) * fx.Int32(16)
+                            group = group + wave % fx.Int32(2) + fx.Int32(2 * wm)
+                            issue_stream_scatter_group(group, wm // 4, wm % 4)
                     else:
-                        for wm in range_constexpr(wmma_m_rep):
-                            stage_passthrough_row(wm)
+                        if const_expr(streaming_ep_rows):
+                            assert wmma_m_rep == 8 and m_warp == n_warp == 2
+                            assert M_ROW_STEP == 16 and num_waves == 4
+                            assert scatter_passes == 8 and SCATTER_GROUP_ROWS == 8
+                            for wm_start in range_constexpr(0, wmma_m_rep, 4):
+                                for wm in range_constexpr(wm_start, wm_start + 4):
+                                    stage_passthrough_row(wm)
+                                # gpu.barrier() has no LDS-only wait selector. Reuse
+                                # the explicit sequence in the coalesced epilogue;
+                                # the production G2 ELF emits this same LDS fence.
+                                # Pending TDM reads only earlier, disjoint rows.
+                                # CDNA5 ISA 10.11: final TENSORcnt wait is still below.
+                                rocdl.s_wait_dscnt(0)
+                                rocdl.s_barrier_signal(-1)
+                                rocdl.s_barrier_wait(-1)
+                                # Actual M16 rows occupy two contiguous M128 halves.
+                                # Publish the same original descriptors for each
+                                # ready pair of WMMA rows in both halves.
+                                for half_offset in range_constexpr(0, 8, 4):
+                                    for pass_in_half in range_constexpr(
+                                        wm_start // 2, (wm_start + 4) // 2
+                                    ):
+                                        scatter_pass = pass_in_half + half_offset
+                                        group = wave + fx.Int32(scatter_pass * num_waves)
+                                        scatter_vector = (
+                                            scatter_pass // SCATTER_PASSES_PER_VECTOR
+                                        )
+                                        vector_pass = (
+                                            scatter_pass % SCATTER_PASSES_PER_VECTOR
+                                        )
+                                        issue_stream_scatter_group(
+                                            group, scatter_vector, vector_pass
+                                        )
+                        else:
+                            for wm in range_constexpr(wmma_m_rep):
+                                stage_passthrough_row(wm)
 
             # -- Shared LDS -> global --
             # dscnt-only barrier: the store reads LDS, not the e8m0 scales still
