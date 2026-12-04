@@ -336,6 +336,28 @@ def test_large_route_shared_fused(monkeypatch):
     assert split(stub, off, 648) == 0
     assert split(stub, config(on.fused_stage1.shared_fused, 4), 648) == 0
     assert split(types.SimpleNamespace(_sh_workspace=None), on, 648) == 0
+
+    # shared_kernel_16ths: the kernel takes whole leading m-tiles, the dense launches the rest in the same K split.
+    def part(k):
+        return types.SimpleNamespace(
+            fused_stage1=types.SimpleNamespace(
+                shared_fused=on.fused_stage1.shared_fused, shared_kernel_16ths=k
+            )
+        )
+
+    kernel_rows = LargeMRuntime._shared_kernel_rows
+    monkeypatch.setattr(
+        large, "dense_gate_up_ksplit", lambda rows, *a: 2 if rows == 8192 else 1
+    )
+    assert [kernel_rows(stub, part(k), 16384, 1) for k in (16, 6, 4, 8)] == [
+        16384,
+        6144,
+        4096,
+        16384,
+    ]
+    assert kernel_rows(stub, part(8), 16384, 2) == 8192
+    assert kernel_rows(stub, part(6), 1000, 1) == 320
+    assert kernel_rows(stub, part(1), 600, 1) == 600
     # A workgroup (8 waves) a unit, in the pool.
     for bm, g1_cols, g2_cols in ((64, 256, 512), (64, 128, 256), (32, 128, 256)):
         assert bm in large._SH_TILE_ROWS

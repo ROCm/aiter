@@ -72,6 +72,7 @@ ENV_NOT_CODE = frozenset(
         # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
         # its own factory arguments (v41_shared, its tile, shared_add).
         "AITER_MEGA_SHARED_IN",
+        "AITER_MEGA_SHARED_PLAN",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",

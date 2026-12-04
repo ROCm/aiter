@@ -663,7 +663,7 @@ def _fc_store_row(acc, out_rsrc, index, shared):
 
 def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, experts_per_rank, N_OUT,
     flag_is_value=False, l1_acquire=False, row_format=False, reset_running=0, reset_tok=0, tok_done=False,
-    n_blocks=1, bf16_head_tokens=0, fp8_flat=False, shared_add=False):
+    n_blocks=1, bf16_head_tokens=0, fp8_flat=False, shared_add=False, hot_reducers=0):
     """Combine after this WG's P2P scatter: grid ticket, cross-device flag, reduce by the last WGs.
 
     ``flag_is_value``: ``arg_flag`` is this launch's flag itself (identical on every rank) instead of the address
@@ -684,6 +684,7 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     ``fp8_flat`` (row_format): a token with FP8 rows loads every route's row in both formats at once and selects
     by its sender's format, instead of one branch and load a route.
     ``retire(tx_i32)``: run by the last WG after it publishes (every CTA has taken its ticket).
+    ``hot_reducers`` (row_format): the reducer count of a rank that sends FP8 rows.
     ``shared_add`` (not with tok_done): ``arg_out`` already holds this rank's shared-expert rows, written by its CTAs
     before their tickets; a reducer loads them with the routes' rows and adds the routed sum (see _fc_store_row).
 
@@ -696,6 +697,7 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     assert flag_is_value or not row_format
     assert not bf16_head_tokens or row_format
     assert not (shared_add and tok_done), "shared_add needs the reducers to wait for every flag"
+    assert not hot_reducers or (row_format and not tok_done)
 
     # fmt: off
     @flyc.jit
@@ -764,6 +766,9 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
             if const_expr(retire is not None):
                 retire(tx_i32)
         nred = (i32_grid < fx.Int32(reducers)).select(i32_grid, fx.Int32(reducers))
+        if const_expr(hot_reducers):
+            nred_hot = (i32_grid < fx.Int32(hot_reducers)).select(i32_grid, fx.Int32(hot_reducers))
+            nred = (i32_fp8_rows != fx.Int32(0)).select(nred_hot, nred)
         first = i32_grid - nred
         if fx.Int32(ticket) >= first:
             # tok_done: each reducer wave waits for its own token below instead.
@@ -935,7 +940,7 @@ def compile_mega_moe_stage1(
     a_dtype: str = "fp8", act: str = "silu", v41_shared: int = 0, v41_shared_tile: tuple = (32, 128, 256),
     n_major: int = 0, comb_fp8_flat: bool = False,
     local_counts: bool = False, g1_pair: bool = False, g2_wide_fp8: bool = False,
-    n_major_halves: bool = False,
+    n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False,
 ):
     arch = get_gfx_runtime()
     if arch != "gfx950":
@@ -975,7 +980,15 @@ def compile_mega_moe_stage1(
         assert swiglu_limit > 0 and not tok_done and NUM_WAVES == 4, "v41_shared: clamped SwiGLU, no tok_done"
         assert v41_shared_in_layout(fuse_npes, experts_per_rank, model_dim, inter_dim), "v41_shared: V4.1 layouts"
     sh_bm, sh_g1_cols, sh_g2_cols = (int(v) for v in v41_shared_tile)
+    # 128-row m-tiles: the GEMM1 ring one weight step ahead over three stages, which fits the CTA's LDS.
+    sh_ring = (1, 3, 2, 4) if sh_bm == 128 else None
     sh_n1, sh_n2 = v41_shared_units(model_dim, inter_dim, sh_g1_cols, sh_g2_cols)
+    # sh_prod_xcd (v41_shared): the producers are the first-half workgroups of XCDs 1 .. sh_prod_xcds (workgroup b
+    # runs on XCD b % 8, CU b // 8 of it), so the other XCDs' CUs, where the shared GEMM1 units run, hold none.
+    SH_PROD_XCD = bool(sh_prod_xcd)
+    sh_prod_xcds = int(num_dispatch_cu) // (num_cu // 8) if SH_PROD_XCD else 0
+    assert not SH_PROD_XCD or (v41_shared and grid_mult == 2 and num_cu % 8 == 0 and 0 < sh_prod_xcds < 8
+        and sh_prod_xcds * (num_cu // 8) == int(num_dispatch_cu))
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
@@ -1046,14 +1059,14 @@ def compile_mega_moe_stage1(
         experts_per_rank=fz_epr, N_OUT=model_dim, flag_is_value=True, l1_acquire=True, row_format=True,
         reset_running=half_counts, reset_tok=fz_mtpr if tok_counters else 0, tok_done=tok_done,
         n_blocks=g2_n_blocks, bf16_head_tokens=bf16_head_tokens, fp8_flat=comb_fp8_flat,
-        shared_add=bool(v41_shared))
+        shared_add=bool(v41_shared), hot_reducers=int(comb_hot_reducers))
     # The GEMM2 scratch words (the claim result, the plan word) are written while GEMM1 runs: past its A buffers.
     g2_scratch_off = max(g2_lay["bytes"], g1_a_bytes)
     lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + 16 + 15) // 16 * 16)
     # The shared units run before and after the routed work, in the pool.
     if v41_shared:
         lds_pool_bytes = max(lds_pool_bytes, v41_shared_lds_bytes(model_dim=model_dim, inter_dim=inter_dim,
-            bm=sh_bm, g1_cols=sh_g1_cols))
+            bm=sh_bm, g1_cols=sh_g1_cols, ring=sh_ring))
     # The combine reducers spin until every CTA has taken its ticket, so no CTA may still be waiting for a
     # slot: the whole grid must be co-resident (2 CTAs per CU: <= 256 VGPRs and half the 160 KiB LDS, the
     # SharedStorage below).
@@ -1116,7 +1129,9 @@ def compile_mega_moe_stage1(
         f"{f'_ek{G2_EARLY_K}p{G2_EARLY_P}' if G2_EARLY_K else ''}"
         f"{'_stw' if stream_w else ''}"
         f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
+        f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}"
         f"{'_afp4' if a_fp4 else ''}"
+        f"{'_px' if sh_prod_xcd else ''}"
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
     )
 
@@ -1166,6 +1181,10 @@ def compile_mega_moe_stage1(
         owner = cta == fx.Int32(0)
         producer = (cta > fx.Int32(0)) & (cta <= fx.Int32(dispatch_blocks))
         producer_slot = cta - fx.Int32(1)
+        if const_expr(SH_PROD_XCD):
+            prod_xcd = cta & fx.Int32(7)
+            producer = (cta < fx.Int32(num_cu)) & (prod_xcd >= fx.Int32(1)) & (prod_xcd <= fx.Int32(sh_prod_xcds))
+            producer_slot = (cta >> fx.Int32(3)) * fx.Int32(sh_prod_xcds) + prod_xcd - fx.Int32(1)
         # tok_counters: this launch's half of the expert counters (every rank's launch has the same entry epoch).
         running_half = launch_epoch & fx.Int32(1) if const_expr(tok_counters) else None
         # tok_counters: byte offset of this launch's half of the srcmap and weight slots.
@@ -1342,8 +1361,10 @@ def compile_mega_moe_stage1(
             # unit waits for that epoch and writes its BF16 rows into the combine output, past L2, before the CTA's
             # combine ticket (the reducers add the routed sum after every flag, this rank's last).
             sh_g1 = make_v41_shared_gemm1(model_dim=model_dim, inter_dim=inter_dim, ksplit=v41_shared,
-                swiglu_limit=swiglu_limit, bm=sh_bm, g1_cols=sh_g1_cols, out_cm=_SC0_SC1_CACHE)
-            sh_g2 = make_v41_shared_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sh_bm, g2_cols=sh_g2_cols)
+                swiglu_limit=swiglu_limit, bm=sh_bm, g1_cols=sh_g1_cols, out_cm=_SC0_SC1_CACHE,
+                **({"pf": sh_ring[0], "nbuf": sh_ring[1]} if sh_ring else {}))
+            sh_g2 = make_v41_shared_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sh_bm, g2_cols=sh_g2_cols,
+                **({"pf": sh_ring[2], "nbuf": sh_ring[3]} if sh_ring else {}))
             lds_f32 = fx.recast_iter(fx.Float32, lds.pool.ptr)
             sh_tiles = (i32_cur_tok + fx.Int32(sh_bm - 1)) // fx.Int32(sh_bm)
             sh_g1_units = sh_tiles * fx.Int32(sh_n1)
@@ -1415,6 +1436,10 @@ def compile_mega_moe_stage1(
             if const_expr(sh_free_ctas > 0):
                 sh_mate = (cta < fx.Int32(sh_half)).select(cta + fx.Int32(sh_half), cta - fx.Int32(sh_half))
                 sh_free = (cta > fx.Int32(dispatch_blocks)) & (sh_mate > fx.Int32(dispatch_blocks))
+                if const_expr(SH_PROD_XCD):
+                    sh_lo = (cta < fx.Int32(sh_half)).select(cta, sh_mate)
+                    sh_xcd = sh_lo & fx.Int32(7)
+                    sh_free = ((sh_xcd == fx.Int32(0)) | (sh_xcd > fx.Int32(sh_prod_xcds))) & (sh_lo != fx.Int32(0))
                 if sh_free | (sh_g1_units > fx.Int32(_SH_FREE_ROUNDS * sh_free_ctas)):
                     _sh_gemm1()
             else:
@@ -1916,7 +1941,7 @@ def _kernel_knobs(config: MegaMoEConfig) -> dict:
         g2_epi_lean=k1.g2_epi_lean, direct_done=k1.direct_done, tok_done=k1.tok_done, tok_counters=k1.tok_counters,
         bf16_head_tokens=k1.bf16_head_tokens, stream_w=k1.stream_w, n_major=k1.n_major,
         comb_fp8_flat=k2.comb_fp8_flat, local_counts=k1.local_counts, g1_pair=k1.g1_pair,
-        g2_wide_fp8=k2.wide_fp8, n_major_halves=k1.n_major_halves,
+        g2_wide_fp8=k2.wide_fp8, n_major_halves=k1.n_major_halves, comb_hot_reducers=k2.comb_hot_reducers,
     )
     # fmt: on
 
@@ -2303,10 +2328,25 @@ class SmallMRuntime:
                 (v41_shared and config.fused_stage1.shared_dispatch_cu) or stage1.num_dispatch_cu),
             waves_per_eu_hint=stage1.waves_per_eu_hint, b_nt=stage1.b_nt, swiglu_limit=self.swiglu_limit,
             a_dtype=self._a_dtype, act=self.act, **_kernel_knobs(config),
-            **({"v41_shared": v41_shared, "v41_shared_tile": tuple(v41_shared_tile)} if v41_shared else {}))
+            **({"v41_shared": v41_shared, "v41_shared_tile": tuple(v41_shared_tile),
+                "sh_prod_xcd": self._shared_prod_xcd(config)} if v41_shared else {}))
         # fmt: on
         self._launchers[key] = launch
         return launch
+
+    def _shared_prod_xcd(self, config: MegaMoEConfig) -> bool:
+        """Whether the shared_in kernel's producers fill whole XCDs (shared_dispatch_xcd, when its producer count is
+        a number of XCDs' CUs)."""
+        k1, per_xcd = config.fused_stage1, self._s1_num_cu // 8
+        producers = min(config.stage1.num_dispatch_cu, k1.shared_dispatch_cu or config.stage1.num_dispatch_cu)
+        return bool(k1.shared_dispatch_xcd and k1.shared_dispatch_cu and min(config.stage1.grid_mult, 2) == 2
+            and self._s1_num_cu % 8 == 0 and producers % per_xcd == 0 and 0 < producers // per_xcd < 8)
+
+    @staticmethod
+    def _shared_tile(config: MegaMoEConfig, rows: int) -> tuple:
+        """The shared expert's tile of a ``rows``-row call: the config's shared_tile from a tile's rows."""
+        tile = config.fused_stage1.shared_tile
+        return tuple(tile) if tile and rows >= tile[0] else v41_shared_tile(rows)
 
     def _launch(self, config: MegaMoEConfig, run_tokens, x_bf16, topk_ids, wts, stream, *, preload=False,
         shared=None, v41_shared=0, v41_shared_tile=()):
@@ -2341,6 +2381,9 @@ class SmallMRuntime:
             if self._v41_shared and not config.fused_stage1.tok_done:
                 # Buckets that share a config may still take different shared_in tiles (by their rows).
                 variants += v41_shared_variants(bucket, self.mtpr)
+                tile = tuple(config.fused_stage1.shared_tile)
+                if tile:
+                    variants += [(split, tile) for split in (1, 2)]
             for v41_shared, tile in variants:
                 if (key, v41_shared, tile) in seen:
                     continue
@@ -2383,7 +2426,7 @@ class SmallMRuntime:
         # Ranks may use different token buckets in one call; an idle rank uses the 1-token bucket.
         config = self._select_config(max(run_tokens, 1))
         self._launch(config, run_tokens, x_bf16, topk_ids, wts, stream, shared=shared_in, v41_shared=v41_shared,
-            v41_shared_tile=v41_shared_tile(run_tokens) if v41_shared else ())
+            v41_shared_tile=self._shared_tile(config, run_tokens) if v41_shared else ())
         out_tok = self.comb_op.combine_output(self.mtpr)
         return out_tok[:run_tokens] if slice_output else out_tok
 

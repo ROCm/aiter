@@ -70,6 +70,7 @@ __all__ = [
     "v41_shared_enabled",
     "v41_shared_in_layout",
     "v41_shared_lds_bytes",
+    "v41_shared_plan_enabled",
     "v41_shared_tile",
     "v41_shared_units",
     "v41_shared_variants",
@@ -109,6 +110,13 @@ _OOB_UNIT8 = 1 << 27
 def v41_shared_enabled() -> bool:
     """AITER_MEGA_SHARED_IN (default 1); read per call by MegaMoEV2.forward(shared_in=)."""
     return os.environ.get("AITER_MEGA_SHARED_IN", "1") != "0"
+
+
+def v41_shared_plan_enabled() -> bool:
+    """AITER_MEGA_SHARED_PLAN (default 1); 0: the large-input route runs the shared expert's dense launches into the
+    output (its combine adds the routed sum) where a config has a shared_fused plan. Selects kernels, changes none.
+    """
+    return os.environ.get("AITER_MEGA_SHARED_PLAN", "1") != "0"
 
 
 def v41_shared_in_layout(world_size, experts_per_rank, model_dim, inter_dim) -> bool:
@@ -256,6 +264,19 @@ def _pinned(words):
     ty = ir.VectorType.get([2], ir.IntegerType.get_signless(32))
     return Vec(
         llvm_ops.inline_asm(ty, [_raw(words)], "", "=v,0", has_side_effects=True)
+    )
+
+
+def _opaque_i32(value):
+    """``value`` (i32) through an empty inline asm: one register the compiler does not fold constants into."""
+    return fx.Int32(
+        llvm_ops.inline_asm(
+            ir.IntegerType.get_signless(32),
+            [_raw(value)],
+            "",
+            "=v,0",
+            has_side_effects=True,
+        )
     )
 
 
@@ -487,6 +508,12 @@ def make_v41_shared_gemm1(
             ) * 16
             sc_src.append((fx.Int32(nw * qr) + wave, ok.select(off, xs_bytes)))
 
+        # A scale tile past the 16-bit LDS offset: its reads go through one base register (per-read addresses
+        # otherwise each take a register for the whole unit).
+        sc_far = sc_base + bm * sc_row > 0xFFFF
+        if sc_far:
+            sc_reg = _opaque_i32(l16 * sc_row + fx.Int32(sc_base))
+
         def run_half(k0):
             load_w = _w_loader(
                 wbuf=wbuf,
@@ -524,6 +551,18 @@ def make_v41_shared_gemm1(
                 rocdl.asyncmark()
 
             def read_sa(k):
+                if sc_far:
+                    return [
+                        _scale_byte(
+                            _lds_i32(
+                                lds_base,
+                                sc_reg + fx.Int32(mi * 16 * sc_row + (k0 + k) * 4),
+                                1,
+                            ),
+                            q16,
+                        )
+                        for mi in range(ring.mr)
+                    ]
                 return [
                     _scale_byte(
                         _lds_i32(
@@ -762,7 +801,19 @@ def make_v41_shared_gemm2(
                     )
             rocdl.asyncmark()
 
+        sc_far = sc_base + ring.mr * kt * 64 > 0xFFFF
+        if sc_far:
+            sc_reg = _opaque_i32(l16 * 4 + fx.Int32(sc_base))
+
         def read_sa(k):
+            if sc_far:
+                return [
+                    _scale_byte(
+                        _lds_i32(lds_base, sc_reg + fx.Int32((mi * kt + k) * 64), 1),
+                        q16,
+                    )
+                    for mi in range(ring.mr)
+                ]
             return [
                 _scale_byte(
                     _lds_i32(

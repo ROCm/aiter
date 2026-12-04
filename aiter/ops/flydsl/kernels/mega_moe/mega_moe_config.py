@@ -240,6 +240,14 @@ class FusedStage1Knobs:
     # num_dispatch_cu). Fewer producers leave more CUs without one, where the shared GEMM1 units run during the
     # dispatch wait. Rank-local, as num_dispatch_cu.
     shared_dispatch_cu: int = 0
+    # With shared_dispatch_cu: those producers fill the CUs of whole XCDs (workgroup b runs on XCD b % 8), so the
+    # XCDs whose CUs run the shared GEMM1 units hold no producer: the units' weight stream otherwise shares an
+    # XCD's memory path with the producers' sends and slows the dispatch. Rank-local.
+    shared_dispatch_xcd: bool = False
+    # Small-input fused kernel computing the V4.1-Flash shared expert: its (m-tile rows, activation columns of a
+    # GEMM1 unit, hidden columns of a GEMM2 unit) for calls of at least a tile's rows (() or fewer rows:
+    # v41_shared_expert.v41_shared_tile). 128-row m-tiles read the shared weights half as often.
+    shared_tile: tuple = ()
     # Small-input fused kernel: a route takes its place among its own rank's routes to its expert from a rank-local
     # counter (no remote fetch-add per route), an expert's slots are grouped by source rank, and each source adds
     # its count of every expert to the destination once. Changes what the ranks exchange: every bucket of a
@@ -414,6 +422,10 @@ class FusedStage1Knobs:
     # routed GEMM2 units once every GEMM1 unit is done, and the mid claims take GEMM2 units only then (no workgroup
     # waits for a GEMM1 unit there). Rank-local.
     shared_fused: tuple = ()
+    # With shared_fused: sixteenths of a shared_in call's rows whose shared expert the kernel computes (the first
+    # ones, whole m-tiles); the dense launches ahead of the kernel compute the rest. The kernel's share costs its
+    # workgroups' time, free only while they would wait for rows; the dense launches' cost a row is lower.
+    shared_kernel_16ths: int = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,6 +453,9 @@ class FusedStage2Knobs:
     # Small-input fused kernel: the combine of a token with FP8 rows loads each route's row in both formats at
     # once and selects by the sender's format (False: one branch and load a route).
     comb_fp8_flat: bool = False
+    # Small-input fused combine: reducer CTAs of a rank that sends FP8 rows (it has a hot expert and ends the
+    # launch; 0: the runtime's reducer count, as on every other rank).
+    comb_hot_reducers: int = 0
     # Small-input fused kernel: a rank that sends FP8 rows stores them with every lane, two rows a store, as it
     # does BF16 rows (False: one row a wave and store).
     wide_fp8: bool = False
@@ -1767,8 +1782,11 @@ EP4_SHARED_PLANS = {
     4096: (64, 256, 512, 119, 1, 0, 95, 3, 119, 4, 0, 0, 0),
     8192: (64, 256, 512, 119, 2, 0, 95, 4, 119, 5, 0, 0, 0),
     16384: (64, 256, 512, 119, 2, 0, 95, 0, 119, 0, 0, 0, 0),
+    32768: (64, 256, 512, 119, 2, 0, 95, 0, 119, 0, 0, 0, 0),
 }
 EP4_A4W4_SHARED_PLANS = {4096: (64, 256, 512, 151, 1, 0, 63, 2, 151, 2, 0, 0, 0)}
+# FusedStage1Knobs.shared_kernel_16ths per bucket (16: the kernel computes every row's shared expert).
+EP4_SHARED_KERNEL_16THS = {16384: 6, 32768: 6}
 
 
 def _tune_v41_flash_ep4_large(
@@ -1843,8 +1861,9 @@ def _tune_v41_flash_ep4_large(
         # big_tokens rows, so the threshold changes nothing there). shared_in: the kernel computes the shared expert
         # itself in 64-row units of 256 activation / 512 hidden columns, ahead of the first routed GEMM1 tile: the
         # consumers that are not ordered senders take units before the launch gate and before the plan wait, the
-        # producers after their histogram (0: all that are left), while the senders' rows cross the links. At 32768
-        # the dense launches ahead of the kernel are faster under uniform routing.
+        # producers after their histogram (0: all that are left), while the senders' rows cross the links. From 16384
+        # the kernel takes 6/16 of the rows and the dense launches ahead of it the rest (EP4_SHARED_KERNEL_16THS): its
+        # units are free only while the workgroups would wait for rows, the dense launches cost less a row beyond that.
         config = replace(
             config,
             stage1=replace(config.stage1, num_dispatch_cu=96),
@@ -1852,6 +1871,7 @@ def _tune_v41_flash_ep4_large(
                 config.fused_stage1,
                 skew_den=32,
                 shared_fused=EP4_SHARED_PLANS.get(bucket, ()),
+                shared_kernel_16ths=EP4_SHARED_KERNEL_16THS.get(bucket, 16),
             ),
         )
     return config
@@ -1923,7 +1943,12 @@ def _tune_v41_flash_ep2_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
         shared = (64, 256, 512, 119, front, 0, 95, prod, 119, plan, mid, mid_units, 0)
         config = replace(
             config,
-            fused_stage1=replace(config.fused_stage1, skew_den=32, shared_fused=shared),
+            fused_stage1=replace(
+                config.fused_stage1,
+                skew_den=32,
+                shared_fused=shared,
+                shared_kernel_16ths=16,
+            ),
         )
     return config
 
@@ -2020,6 +2045,8 @@ def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
         fused_stage1=replace(
             config.fused_stage1,
             shared_fused=_ep8_shared_fused(bucket, (2048, 4096, 8192)),
+            # At 8192 the kernel computes 4/16 of the rows' shared expert, the dense launches the rest (1%).
+            shared_kernel_16ths=4 if bucket == 8192 else 16,
         ),
     )
 
@@ -2039,8 +2066,10 @@ def _tune_v41_flash_ep8_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
         # route at once. The 512 bucket (it has the early GEMM2 claim word) also runs two tiles of a GEMM1 column
         # as one unit and the columns over two halves of a slice, so GEMM2 does not wait for the last column.
         pair = bucket == 512
-        # shared_in at the 512 bucket: 128 producers (one round still sends 512 tokens) instead of 224 leave 127
-        # CUs for the shared GEMM1 units.
+        # shared_in at the 512 bucket: 128 producers (one round still sends 512 tokens) instead of 224, on the CUs
+        # of four XCDs, leave 127 CUs of the other XCDs for the shared GEMM1 units, whose 128-row m-tiles pass the
+        # shared weights 3 times at 384 rows, not 6.
+        # A rank with a hot expert reduces on its whole grid: it ends the launch, and its FP8 combine is the longest.
         return replace(
             config,
             fused_stage1=replace(
@@ -2049,12 +2078,42 @@ def _tune_v41_flash_ep8_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
                 g1_pair=pair,
                 n_major_halves=pair,
                 shared_dispatch_cu=128 if pair else 0,
+                shared_dispatch_xcd=pair,
+                shared_tile=(128, 64, 128) if pair else (),
             ),
             fused_stage2=replace(
-                config.fused_stage2, comb_fp8_flat=True, wide_fp8=True
+                config.fused_stage2,
+                comb_fp8_flat=True,
+                wide_fp8=True,
+                comb_hot_reducers=512 if pair else 0,
             ),
         )
     return config
+
+
+def _tune_v41_flash_ep8_a8w4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """A8W4 EP8 DeepSeek-V4.1-Flash small-input kernel on top of _tune_v41_flash_ep8_small: the 512 bucket takes the
+    A4W4 512 bucket's decode knobs (_tune_v41_flash_ep8_a4w4_small) except the pair unit, measured on gfx950 on
+    recorded decode routing and uniform routing at 384 rows a rank."""
+    if bucket != 512:
+        return config
+    return replace(
+        config,
+        fused_stage1=replace(
+            config.fused_stage1,
+            n_major=2,
+            n_major_halves=True,
+            shared_dispatch_cu=128,
+            shared_dispatch_xcd=True,
+            shared_tile=(128, 64, 128),
+        ),
+        fused_stage2=replace(
+            config.fused_stage2,
+            comb_fp8_flat=True,
+            wide_fp8=True,
+            comb_hot_reducers=512,
+        ),
+    )
 
 
 def _tune_v41_flash_ep8_a4w4_large(
@@ -2074,6 +2133,7 @@ def _tune_v41_flash_ep8_a4w4_large(
                 payload_min_blocks=4,
                 hist_wave_groups=True,
                 shared_fused=_ep8_shared_fused(bucket, (4096,)),
+                shared_kernel_16ths=16,
             ),
             fused_stage2=replace(config.fused_stage2, early_p=5),
         )
@@ -2161,6 +2221,7 @@ def _tune_v41_flash_ep4_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMo
             fused_stage1=replace(
                 config.fused_stage1,
                 shared_fused=EP4_A4W4_SHARED_PLANS.get(bucket, ()),
+                shared_kernel_16ths=16,
             ),
             fused_stage2=replace(
                 config.fused_stage2,
@@ -2196,6 +2257,12 @@ def _tune_v41_flash_ep2_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMo
     if bucket == 32768:
         config = replace(
             config, fused_stage1=replace(config.fused_stage1, shared_fused=())
+        )
+    if bucket == 16384:
+        # The kernel computes 6/16 of a shared_in call's rows, the dense launches the rest: 0-2% of such a call
+        # (uniform routing lost 1-2% to the dense launches with every row in the kernel).
+        config = replace(
+            config, fused_stage1=replace(config.fused_stage1, shared_kernel_16ths=6)
         )
     return config
 
@@ -2319,6 +2386,8 @@ def _fused_config(
         config = _tune_v41_flash_ep8_small(config, bucket)
     if quant == "a4w4":
         config = _tune_a4w4_small(config, layout, bucket)
+    elif layout == V41_FLASH_EP8_LAYOUT:
+        config = _tune_v41_flash_ep8_a8w4_small(config, bucket)
     return config
 
 

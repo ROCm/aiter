@@ -98,6 +98,7 @@ from .v41_shared_expert import (
     make_v41_shared_gemm2,
     v41_shared_in_layout,
     v41_shared_lds_bytes,
+    v41_shared_plan_enabled,
 )
 from .weights import (
     check_bindable,
@@ -3579,7 +3580,8 @@ def compile_mega_moe_stage1(
         s2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, sh_args,
     ):
         # The kernel body; sh_args: v41_shared's nine addresses (x's MXFP8 pair, gate_up and its scales, down and
-        # its scales, the sync words, the activation and its scales), None without it.
+        # its scales, the sync words, the activation and its scales) and the rows it computes (the first ones of the
+        # call; the dense launches wrote the others), None without it.
         tid = fx.thread_idx.x
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         a_buf = lds.pool
@@ -3632,7 +3634,8 @@ def compile_mega_moe_stage1(
 
         if const_expr(SH):
             sh_x, sh_xs, sh_gu, sh_gus, sh_dn, sh_dns, sh_sync, sh_act, sh_act_scale = (
-                fx.Int64(comm_ops.wave_uniform_i64(a)) for a in sh_args)
+                fx.Int64(comm_ops.wave_uniform_i64(a)) for a in sh_args[:9])
+            sh_rows = sh_args[9]
             sh_g1 = make_v41_shared_gemm1(model_dim=model_dim, inter_dim=inter_dim, ksplit=SH,
                 swiglu_limit=swiglu_limit, bm=SH_BM, g1_cols=SH_G1_COLS, out_cm=_SC0_SC1_CACHE, nw=NUM_WAVES)
             sh_g2 = make_v41_shared_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=SH_BM, g2_cols=SH_G2_COLS,
@@ -3641,7 +3644,7 @@ def compile_mega_moe_stage1(
             sh_lds_i8 = fx.recast_iter(fx.Int8, lds.pool.ptr)
             sh_lds_f32 = fx.recast_iter(fx.Float32, lds.pool.ptr)
             sh_word = ctl + CTL_SH
-            sh_tiles = (i32_cur_tok + fx.Int32(SH_BM - 1)) // fx.Int32(SH_BM)
+            sh_tiles = (sh_rows + fx.Int32(SH_BM - 1)) // fx.Int32(SH_BM)
             sh_g2_units = sh_tiles * fx.Int32(SH_N2)
             sh_out = fx.Int64(comm_ops.wave_uniform_i64(c_comb_out))
 
@@ -3709,7 +3712,7 @@ def compile_mega_moe_stage1(
                         sh_m1 = sh_u // fx.Int32(SH_N1)
                         sh_g1(lds_base=sh_lds_base, lds_i8=sh_lds_i8, lds_f32=sh_lds_f32, x=sh_x, xs=sh_xs, w=sh_gu,
                             sw=sh_gus, q=sh_act, qs=sh_act_scale, m_tile=sh_m1, n_tile=sh_u - sh_m1 * fx.Int32(SH_N1),
-                            rows=i32_cur_tok)
+                            rows=sh_rows)
                         fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                         fx.barrier()
                         if tid == fx.Int32(0):
@@ -3733,7 +3736,7 @@ def compile_mega_moe_stage1(
                             fx.barrier()
                             comm_ops.invalidate_l1()
                             sh_g2(lds_base=sh_lds_base, lds_i8=sh_lds_i8, q=sh_act, qs=sh_act_scale, w=sh_dn, sw=sh_dns,
-                                out=sh_out, m_tile=sh_m2, n_tile=sh_v - sh_m2 * fx.Int32(SH_N2), rows=i32_cur_tok,
+                                out=sh_out, m_tile=sh_m2, n_tile=sh_v - sh_m2 * fx.Int32(SH_N2), rows=sh_rows,
                                 out_cm=_SC0_SC1_CACHE)
                             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                             fx.barrier()
@@ -5275,13 +5278,15 @@ def compile_mega_moe_stage1(
             if const_expr(SH):  # noqa: SIM102
                 # Every workgroup ends on one claim past the blocks: the one that draws the last of them (every
                 # other workgroup made its last shared claim and combined) rewinds the shared heads and flags for
-                # the next launch.
+                # the next launch. Plain stores and one release: the kernel ends on this workgroup, and a release
+                # store each (an L2 write-back and a wait) cost the launch 6 us.
                 if (tid == fx.Int32(0)) & (c_claim_b == c_blocks + fx.Int32(launch_grid_x - 1)):
                     for sh_h in range_constexpr(8):
-                        comm_ops.store_i32_global_agent_release(_sh_word(_SH_HEAD1 + sh_h * 16), fx.Int32(0))
-                        comm_ops.store_i32_global_agent_release(_sh_word(_SH_HEAD2 + sh_h * 16), fx.Int32(0))
-                    comm_ops.store_i32_global_agent_release(_sh_word(_SH_ALL), fx.Int32(0))
-                    comm_ops.store_i32_global_agent_release(_sh_word(_SH_OPEN), fx.Int32(0))
+                        comm_ops.store_i32_global(_sh_word(_SH_HEAD1 + sh_h * 16), fx.Int32(0))
+                        comm_ops.store_i32_global(_sh_word(_SH_HEAD2 + sh_h * 16), fx.Int32(0))
+                    comm_ops.store_i32_global(_sh_word(_SH_ALL), fx.Int32(0))
+                    comm_ops.store_i32_global(_sh_word(_SH_OPEN), fx.Int32(0))
+                    comm_ops.fence_agent_release()
             c_active = c_claim_b < c_blocks
 
     value_attrs = {
@@ -5305,7 +5310,7 @@ def compile_mega_moe_stage1(
             s2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32,
             addr_sh_x: fx.Int64, addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64, addr_sh_gus: fx.Int64,
             addr_sh_dn: fx.Int64, addr_sh_dns: fx.Int64, addr_sh_sync: fx.Int64, addr_sh_act: fx.Int64,
-            addr_sh_act_scale: fx.Int64,
+            addr_sh_act_scale: fx.Int64, sh_rows: fx.Int32,
         ):
             stage1_body(
                 out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
@@ -5314,7 +5319,7 @@ def compile_mega_moe_stage1(
                 s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready,
                 c_comb_inp, c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
                 (addr_sh_x, addr_sh_xs, addr_sh_gu, addr_sh_gus, addr_sh_dn, addr_sh_dns, addr_sh_sync, addr_sh_act,
-                addr_sh_act_scale),
+                addr_sh_act_scale, sh_rows),
             )
 
         @flyc.jit
@@ -5331,7 +5336,7 @@ def compile_mega_moe_stage1(
             s2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32,
             addr_sh_x: fx.Int64, addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64, addr_sh_gus: fx.Int64,
             addr_sh_dn: fx.Int64, addr_sh_dns: fx.Int64, addr_sh_sync: fx.Int64, addr_sh_act: fx.Int64,
-            addr_sh_act_scale: fx.Int64,
+            addr_sh_act_scale: fx.Int64, sh_rows: fx.Int32,
             stream: fx.Stream,
         ):
             kernel_sh(
@@ -5341,7 +5346,7 @@ def compile_mega_moe_stage1(
                 s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready,
                 c_comb_inp, c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
                 addr_sh_x, addr_sh_xs, addr_sh_gu, addr_sh_gus, addr_sh_dn, addr_sh_dns, addr_sh_sync, addr_sh_act,
-                addr_sh_act_scale, value_attrs=value_attrs,
+                addr_sh_act_scale, sh_rows, value_attrs=value_attrs,
             ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
 
         return launch_sh
@@ -5433,7 +5438,7 @@ def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_id
     tokens, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc,
     addr_parity, addr_expected, stream, *, rank, preload=False, sh_args=(), **config):
     """Compile (cached) and launch the persistent kernel; ``config`` is bind_mega_moe_stage1's (``sh_args``: the
-    v41_shared kernel's nine addresses)."""
+    v41_shared kernel's nine addresses and its row count)."""
     launch, fused, c_cur_tok, c_row_nbytes = bind_mega_moe_stage1(**config)
     # preload: compile and load without dispatching (AOT bundles).
     (_preload_compiled if preload else _run_compiled)(
@@ -5893,16 +5898,16 @@ class LargeMRuntime:
         comb_out=None, shared=None):
         """``comb_out``: the BF16 rows of the call's own output, holding the shared expert's rows, to which the
         shared_add kernel's combine adds the routed sum (None: the routed kernel, into the combine buffer).
-        ``shared`` (with comb_out): (GEMM1 K split, SharedExpertInput or None for a preload) of a call whose kernel
-        computes those rows itself (FusedStage1Knobs.shared_fused)."""
+        ``shared`` (with comb_out): (GEMM1 K split, SharedExpertInput or None for a preload, the first rows the
+        kernel computes) of a call whose kernel computes those rows itself (FusedStage1Knobs.shared_fused)."""
         sh_kw, sh_args, sh_split = {}, (), 0
         if shared is not None:
-            sh_split, sh_in = shared
+            sh_split, sh_in, sh_rows = shared
             sh_kw = {"v41_shared": sh_split, "v41_shared_plan": tuple(config.fused_stage1.shared_fused)}
             sh_tensors = () if sh_in is None else (
                 sh_in.x_fp8, sh_in.x_scale, sh_in.gate_up, sh_in.gate_up_scale, sh_in.down, sh_in.down_scale,
                 *self._sh_workspace)
-            sh_args = tuple(fx.Int64(t.data_ptr()) for t in sh_tensors) or (fx.Int64(0),) * 9
+            sh_args = (*(tuple(fx.Int64(t.data_ptr()) for t in sh_tensors) or (fx.Int64(0),) * 9), fx.Int32(sh_rows))
         if stream is None:
             stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
         elif hasattr(stream, "cuda_stream"):
@@ -6046,7 +6051,11 @@ class LargeMRuntime:
             sh_split = self._shared_fused_split(config, run_tokens)
             if sh_split:
                 comb_out = torch.empty((run_tokens, self.model_dim), dtype=torch.bfloat16, device=self.dev)
-                shared = (sh_split, shared)
+                sh_rows = self._shared_kernel_rows(config, run_tokens, sh_split)
+                if sh_rows < run_tokens:
+                    with torch.cuda.stream(torch_stream(stream)):
+                        self._shared_dense(shared, run_tokens, sh_rows, comb_out)
+                shared = (sh_split, shared, sh_rows)
             else:
                 with torch.cuda.stream(torch_stream(stream)):
                     comb_out = self._shared_dense(shared, run_tokens)
@@ -6184,7 +6193,7 @@ class LargeMRuntime:
                 if config.fused_stage1.shared_fused:
                     for sh_split in (1, 2):
                         self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True,
-                            comb_out=x_bf16, shared=(sh_split, None))
+                            comb_out=x_bf16, shared=(sh_split, None, 0))
 
     def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, max_tokens=None, shared_in=None):
         """``max_tokens``: the call's row count on its largest EP rank, identical on every rank; it selects the
@@ -6237,17 +6246,35 @@ class LargeMRuntime:
         at that row count)."""
         if not config.fused_stage1.shared_fused or self._sh_workspace is None or config.stage1.num_waves != 8:
             return 0
+        if not v41_shared_plan_enabled():
+            return 0
         return dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim)
 
-    def _shared_dense(self, shared, rows):
+    def _shared_kernel_rows(self, config, tokens: int, split: int) -> int:
+        """The first rows of a ``tokens``-row shared_in call whose shared expert the kernel computes (whole m-tiles,
+        FusedStage1Knobs.shared_kernel_16ths of the call); the dense launches compute the others, in the same
+        summation order (else the kernel takes every row)."""
+        part = int(config.fused_stage1.shared_kernel_16ths)
+        tile = int(config.fused_stage1.shared_fused[0])
+        rows = (tokens * part // 16) // tile * tile
+        if part >= 16 or rows <= 0 or dense_gate_up_ksplit(tokens - rows, self.model_dim, self.inter_dim) != split:
+            return tokens
+        return rows
+
+    def _shared_dense(self, shared, rows, start=0, out=None):
         """The shared expert's dense launches, the model's own: group-32 MXFP8 gate_up GEMM on (16, 16)-
-        preshuffled weights, clamped SiLU-mul, MXFP8 quant, down GEMM; returns the BF16 rows."""
+        preshuffled weights, clamped SiLU-mul, MXFP8 quant, down GEMM; returns the BF16 rows. ``start`` / ``out``:
+        only the rows from ``start``, into those rows of ``out``."""
         from aiter import silu_and_mul
-        from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
+        from aiter.ops.gemm_op_a8w8 import (
+            gemm_a8w8_blockscale,
+            gemm_a8w8_blockscale_bpreshuffle,
+        )
 
         f8, e8 = torch.float8_e4m3fn, dtypes.fp8_e8m0
-        x_q = shared.x_fp8.view(f8).view(rows, self.model_dim)
-        x_scale = shared.x_scale.view(e8).view(rows, self.model_dim // 32)
+        x_q = shared.x_fp8.view(f8).view(rows, self.model_dim)[start:]
+        x_scale = shared.x_scale.view(e8).view(rows, self.model_dim // 32)[start:]
+        rows -= start
         gate_up = gemm_a8w8_blockscale(
             x_q, shared.gate_up.view(f8).view(2 * self.inter_dim, self.model_dim), x_scale,
             shared.gate_up_scale.view(e8).view(2 * self.inter_dim // 32, self.model_dim // 32),
@@ -6255,6 +6282,11 @@ class LargeMRuntime:
         mid = torch.empty((rows, self.inter_dim), dtype=torch.bfloat16, device=self.dev)
         silu_and_mul(mid, gate_up, self.swiglu_limit)
         mid_q, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
+        if out is not None:
+            return gemm_a8w8_blockscale_bpreshuffle(
+                mid_q, shared.down.view(f8).view(self.model_dim, self.inter_dim), mid_scale.view(e8),
+                shared.down_scale.view(e8).view(self.model_dim // 32, self.inter_dim // 32),
+                dtype=torch.bfloat16, out=out[start:])
         return gemm_a8w8_blockscale(
             mid_q, shared.down.view(f8).view(self.model_dim, self.inter_dim), mid_scale.view(e8),
             shared.down_scale.view(e8).view(self.model_dim // 32, self.inter_dim // 32),

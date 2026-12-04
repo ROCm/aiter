@@ -226,14 +226,8 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                     fused_stage1=replace(
                         config.fused_stage1,
                         shared_fused=reference.fused_stage1.shared_fused,
+                        shared_kernel_16ths=reference.fused_stage1.shared_kernel_16ths,
                     ),
-                )
-            if bucket > 16384 and layout == "v41_flash_ep4" and quant == "a8w4":
-                # The 32768 bucket keeps the shared expert's dense launches (EP4_SHARED_PLANS ends at 16384).
-                assert not config.fused_stage1.shared_fused
-                reference = replace(
-                    reference,
-                    fused_stage1=replace(reference.fused_stage1, shared_fused=()),
                 )
             assert config == reference, (mtpr, bucket)
     with pytest.raises(ValueError):
@@ -500,6 +494,10 @@ _LATE_KNOBS = (
     "wide_fp8",
     "n_major_halves",
     "shared_dispatch_cu",
+    "shared_tile",
+    "shared_dispatch_xcd",
+    "comb_hot_reducers",
+    "shared_kernel_16ths",
 )
 
 
@@ -583,7 +581,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # The EP8 V4.1-Flash fused configs (_tune_v41_flash_ep8_small / _large). On a mismatch the assertion shows the
 # current table. Pinned with the ring GEMM cores at every small-input bucket.
 _V41EP8_FUSED_DIGEST = (
-    "dc3b57a6f7bed67b8d323da12a286421a1dea74045bfeb64bb67a653bfb50aee"
+    "e505a2d950994862088a2b5c15670d25bb9e897666ade1874d6fa983f91d35dd"
 )
 
 
@@ -623,7 +621,8 @@ def test_v41ep8_small_m_buckets_share_one_protocol(mtpr, quant):
 def test_v41ep8_a4w4_small_decode_knobs(mtpr):
     """The EP8 V4.1-Flash A4W4 256 and 512 buckets run a hot expert's units column by column, store FP8 rows two
     a store and combine them with one load round; the 512 bucket also pairs m-tiles in GEMM1 and runs the columns
-    in two halves. The other buckets and A8W4 do not."""
+    in two halves. The A8W4 512 bucket takes the same knobs without the pair unit; the other buckets do not.
+    """
     for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
         a4 = select_fused_config(bucket, mtpr, quant="a4w4", **V41_FLASH_EP8_SHAPE)
         k1, k2 = a4.fused_stage1, a4.fused_stage2
@@ -633,18 +632,25 @@ def test_v41ep8_a4w4_small_decode_knobs(mtpr):
         assert (k1.g1_pair, k1.n_major_halves) == (bucket == 512, bucket == 512), bucket
         # shared_in at the 512 bucket: fewer producers, so its GEMM1 units find CUs without one.
         assert k1.shared_dispatch_cu == (128 if bucket == 512 else 0), bucket
+        assert k1.shared_dispatch_xcd == (bucket == 512), bucket
+        # ... in 128-row m-tiles, and a rank with a hot expert reduces on its whole grid.
+        assert k1.shared_tile == ((128, 64, 128) if bucket == 512 else ()), bucket
+        assert k2.comb_hot_reducers == (512 if bucket == 512 else 0), bucket
         # A pair claim leaves GEMM2 its own claim word.
         assert not k1.g1_pair or k2.early_k > 0
         assert not k1.local_counts
         a8 = select_fused_config(bucket, mtpr, quant="a8w4", **V41_FLASH_EP8_SHAPE)
         k1, k2 = a8.fused_stage1, a8.fused_stage2
-        assert (k1.n_major, k1.g1_pair, k2.comb_fp8_flat, k2.wide_fp8) == (
-            0,
-            False,
-            False,
-            False,
-        )
-        assert k1.shared_dispatch_cu == 0
+        on = bucket == 512
+        knobs = (k1.n_major, k1.n_major_halves, k2.comb_fp8_flat, k2.wide_fp8)
+        assert knobs == (
+            (2, True, True, True) if on else (0, False, False, False)
+        ), bucket
+        assert not k1.g1_pair and not k1.local_counts
+        assert k1.shared_dispatch_cu == (128 if on else 0), bucket
+        assert k1.shared_dispatch_xcd == on, bucket
+        assert k1.shared_tile == ((128, 64, 128) if on else ()), bucket
+        assert k2.comb_hot_reducers == (512 if on else 0), bucket
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
@@ -1155,6 +1161,7 @@ _EP4_PREFILL_STAGE1 = (
     "trim_groups",
     "skew_den",
     "shared_fused",
+    "shared_kernel_16ths",
 )
 _EP4_PREFILL_STAGE2 = ("unit128", "unit128_a_look", "ret_merge")
 
@@ -1213,6 +1220,10 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                     plan = config.fused_stage1.shared_fused
                     assert bool(plan) == (bucket in (2048, 4096, 8192)), bucket
                     assert not plan or plan[:4] == (64, 256, 512, 96)
+                    # At 8192 the dense launches compute 12/16 of the rows.
+                    assert config.fused_stage1.shared_kernel_16ths == (
+                        4 if bucket == 8192 else 16
+                    )
                     reference = select_fused_config(
                         2048 if prefill else 1024, 16384, quant=quant, **shape
                     )
@@ -1222,6 +1233,7 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                             fused_stage1=replace(
                                 config.fused_stage1,
                                 shared_fused=reference.fused_stage1.shared_fused,
+                                shared_kernel_16ths=16,
                             ),
                         )
                         == reference
@@ -1245,9 +1257,9 @@ _A4W4_DIGEST_LARGE_MTPRS = {
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
-    "v41_flash_ep8": "212084a336c2318b1ee020e665a727704bcc1af5eb851198370a3f192437b97b",
+    "v41_flash_ep8": "6e31e75a0a102b233ecb495cdc528e75807bacc358f3750db48c8aa87ba8b245",
     "v41_flash_ep4": "a441a186fb2737b0ca90af412263ba5c9bd3ba7d845e999f4a2563540137442d",
-    "v41_flash_ep2": "926996c40845f5b163406513ac8fe1460be5b34346b73a78210c668a3686de14",
+    "v41_flash_ep2": "a1ee16d373b2a1a9e70a5762bce19ff928e78e0442f2e2d934161bc73955b001",
 }
 
 
