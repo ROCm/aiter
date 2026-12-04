@@ -575,8 +575,9 @@ def _make_dualwave_swp_fp8_traits(
                 "gqa_pack_m requires paged conventional_bn64 at D128, or D256 on the linear cache"
             )
         group = num_heads // num_kv_heads
-        if group not in (1, 4, 8, 16):
-            raise RuntimeError("gqa_pack_m supports GQA groups 1, 4, 8, and 16")
+        # 3 and 6 do not divide the 128-row tile: they take floor(128 / group) tokens and mask the tail rows.
+        if group not in (1, 3, 4, 6, 8, 16):
+            raise RuntimeError("gqa_pack_m supports GQA groups 1, 3, 4, 6, 8, and 16")
     if head_dim % 64:
         raise RuntimeError(
             f"fp8 flash attention needs head_dim % 64 == 0, got head_dim={head_dim}"
@@ -930,13 +931,32 @@ def _init_dualwave_q_row(ctx):
             (traits.BLOCK_M // traits.GQA_GROUP_SIZE, traits.GQA_GROUP_SIZE),
             (traits.GQA_GROUP_SIZE, 1),
         )
-        coord = fx.idx2crd(fx.Int64(ctx.q_row_in_block), packed_rows)
-        ctx.q_row = ctx.q_start + fx.Int64(coord[0].unpack())
-        ctx.q_head_row = ctx.q_head_idx + fx.Int64(coord[1].unpack())
-        ctx.q_start_pos_i32 = fx.Int32(
-            ctx.q_start
-            + ctx.wave_id_uni * traits.ROWS_PER_WAVE // traits.GQA_GROUP_SIZE
-        )
+        G = traits.GQA_GROUP_SIZE
+        if const_expr(traits.BLOCK_M % G == 0):
+            coord = fx.idx2crd(fx.Int64(ctx.q_row_in_block), packed_rows)
+            ctx.q_row = ctx.q_start + fx.Int64(coord[0].unpack())
+            ctx.q_head_row = ctx.q_head_idx + fx.Int64(coord[1].unpack())
+            ctx.q_start_pos_i32 = fx.Int32(
+                ctx.q_start + ctx.wave_id_uni * traits.ROWS_PER_WAVE // G
+            )
+        else:
+            # Flattened rows r -> (token r // G, head r % G) over floor(BLOCK_M / G) tokens. The tail rows
+            # (BLOCK_M % G) alias the last valid row: they compute and store the same bytes, so they need no
+            # predicate and never touch the next q-block's tokens. Unbounded outer mode: no wrap to fold away.
+            last = (traits.BLOCK_M // G) * G - 1
+            r = fx.Int32(ctx.q_row_in_block)
+            r = (r < fx.Int32(last)).select(r, fx.Int32(last))
+            flat_rows = fx.make_layout((_UNBOUNDED, G), (G, 1))
+            coord = fx.idx2crd(r, flat_rows)
+            ctx.q_row = ctx.q_start + fx.Int64(fx.Int32(coord[0].unpack()))
+            ctx.q_head_row = ctx.q_head_idx + fx.Int64(fx.Int32(coord[1].unpack()))
+            # Wave-uniform first and last token of the wave's rows, for the causal skip tests.
+            w_row0 = fx.Int32(ctx.wave_id_uni) * fx.Int32(traits.ROWS_PER_WAVE)
+            w_last = w_row0 + fx.Int32(traits.ROWS_PER_WAVE - 1)
+            w_last = (w_last < fx.Int32(last)).select(w_last, fx.Int32(last))
+            q_start_i32 = fx.Int32(ctx.q_start)
+            ctx.q_start_pos_i32 = q_start_i32 + w_row0 // fx.Int32(G)
+            ctx.q_last_pos_i32 = q_start_i32 + w_last // fx.Int32(G)
     ctx.q_row_i32 = fx.Int32(ctx.q_row)
 
 
@@ -1084,7 +1104,17 @@ class DualwaveFp8KernelContext:
         """
         traits = self.traits
         block_q = traits.BLOCK_M // traits.GQA_GROUP_SIZE
-        q_shift = fx.Int32(block_q.bit_length() - 1)
+
+        def _q_blocks(n):
+            # ceil(n / block_q): a shift for power-of-two block_q, else a constant divide (magic multiply).
+            if const_expr(block_q & (block_q - 1) == 0):
+                return fx.Int32(
+                    fx.arith.shrui(
+                        n + fx.Int32(block_q - 1), fx.Int32(block_q.bit_length() - 1)
+                    )
+                )
+            return (n + fx.Int32(block_q - 1)) // fx.Int32(block_q)
+
         warp = traits.WARP_SIZE
         nb = fx.Int32(self.batch_size)
         slot = self.slot_i32
@@ -1127,9 +1157,7 @@ class DualwaveFp8KernelContext:
             cu_prev = (lane == fx.Int32(0)).select(
                 prev_last, fx.shuffle_up(cu_l, 1, warp)
             )
-            start_l = fx.Int32(
-                fx.arith.shrui(cu_l - cu_prev + fx.Int32(block_q - 1), q_shift)
-            )
+            start_l = _q_blocks(cu_l - cu_prev)
             # Inclusive log-step scan of the previous sequences' block counts.
             for k in range_constexpr(warp.bit_length() - 1):
                 off = 1 << k
@@ -1196,9 +1224,7 @@ class DualwaveFp8KernelContext:
         # A sequence's q-blocks run longest-first (causal work grows with the block index, and workgroups
         # dispatch in id order); ranks past its blocks stay past its end. i32: SALU has no 64-bit ordered compare.
         seqlen_q_i32 = fx.Int32(self.seqlen_q_v)
-        num_q_blocks = fx.Int32(
-            fx.arith.shrui(seqlen_q_i32 + fx.Int32(block_q - 1), q_shift)
-        )
+        num_q_blocks = _q_blocks(seqlen_q_i32)
         q_block = (rank < num_q_blocks).select(num_q_blocks - fx.Int32(1) - rank, rank)
         self.q_block_idx = fx.Int64(q_block)
         self.q_start = fx.Index(q_block * fx.Int32(block_q))

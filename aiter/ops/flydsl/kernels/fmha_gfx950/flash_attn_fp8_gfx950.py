@@ -674,9 +674,13 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 wave_tokens = traits.ROWS_PER_WAVE
                 if const_expr(traits.GQA_PACK_M):
                     wave_tokens = traits.ROWS_PER_WAVE // traits.GQA_GROUP_SIZE
-                hi_vis = ctx.q_start_pos_i32 + ctx.delta_i32 + fx.Int32(
-                    wave_tokens - 1
-                ) >= fx.Int32(j * BN) + fx.Int32(BN // 2)
+                if const_expr(BLOCK_M % traits.GQA_GROUP_SIZE == 0):
+                    q_last_pos = ctx.q_start_pos_i32 + fx.Int32(wave_tokens - 1)
+                else:
+                    q_last_pos = ctx.q_last_pos_i32
+                hi_vis = q_last_pos + ctx.delta_i32 >= fx.Int32(j * BN) + fx.Int32(
+                    BN // 2
+                )
                 v_s_lo = gemm_helper.qk_strip(
                     kv_lds_to_regs.load_k_strip(buf, 0), q_wide
                 )

@@ -65,7 +65,7 @@ _FP8_DTYPE = torch.float8_e4m3fn
 
 # GQA group sizes routed to the packed BN64 body. Group 1 is deliberately absent:
 # packing one head per group is a no-op, so it keeps the unpacked body.
-_PACKED_BN64_GROUPS = (4, 8, 16)
+_PACKED_BN64_GROUPS = (3, 4, 6, 8, 16)
 
 # KV head count of the AOT-built keys (Qwen3-VL); aiter/aot/flydsl/unified_attention.py
 # enrolls GQA groups _PACKED_BN64_GROUPS at this count.
@@ -814,12 +814,13 @@ def flydsl_unified_attention(
         None if shuffled_kv_cache else _linear_kv_strides(k, v, num_kv_heads, head_size)
     )
     page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
-    # AOT builds only the dense-layout keys at 64-token pages.
-    if _flydsl_runtime.run_only and (kv_strides is not None or page_size != _PAGE_SIZE):
-        return None
-
     num_query_heads = q.shape[1]
     group = num_query_heads // num_kv_heads
+    # AOT builds only the dense-layout keys at 64-token pages, and only groups 4/8/16 of the packed body.
+    if _flydsl_runtime.run_only and (
+        kv_strides is not None or page_size != _PAGE_SIZE or group in (3, 6)
+    ):
+        return None
     packed_bn64 = group in _PACKED_BN64_GROUPS
     if page_size != _PAGE_SIZE and not packed_bn64:
         return None
@@ -874,9 +875,9 @@ def flydsl_unified_attention(
         int(max_seqlen_k),
         target_num_prgms,
     )
-    # Packed BN64 (paged, single-pass, D128; pipeline.py allows groups 1/4/8/16,
-    # only the packing groups 4/8/16 are routed) folds the GQA group into the
-    # 128-row M tile: one workgroup per KV head and 128 // group query tokens.
+    # Packed BN64 (paged; pipeline.py allows groups 1/3/4/6/8/16, only the packing
+    # groups 3/4/6/8/16 are routed) folds the GQA group into the 128-row M tile:
+    # one workgroup per KV head and 128 // group query tokens.
     # Everything else keeps one query head per workgroup.
     bn64_key = {}
     bn64_args = {}

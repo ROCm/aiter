@@ -277,6 +277,14 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
         mrow_base = z_total * rows_per_z * dv2
         lrow_base = mrow_base + z_total * rows_per_z
         m_ref = fx.Float32(0.0) - fx.Float32(nsm)
+        if const_expr(traits.CAUSAL and traits.BLOCK_M % traits.GQA_GROUP_SIZE):
+            # A q-block that does not divide BLOCK_N straddles a key tile, so a split may hold only keys past a
+            # row's diagonal. Such a row's skipped high strip keeps floor scores whose P is 2**headroom, not 0;
+            # l = 0 makes the combine drop the row's partial.
+            sees_key = fx.Int32(q_row) + self.delta_i32 >= fx.Int32(
+                self.split_t0 * traits.BLOCK_N
+            )
+            l_row = sees_key.select(fx.Float32(l_row), self.c_zero_f)
 
         @flyc.jit
         def _store_if_row():
