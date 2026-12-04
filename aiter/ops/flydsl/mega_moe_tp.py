@@ -100,6 +100,7 @@ import torch
 
 from aiter import ActivationType
 from aiter.jit.core import AITER_CONFIGS
+from aiter.moev2 import paths as moev2_paths
 
 from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy
 from .kernels.mega_moe_tp.common import device_key, tuned_rows
@@ -468,8 +469,6 @@ class MegaMoeTP:
 
     def _moev2(self, x_local, topk_weights, topk_ids, out, tail, bf16):
         """The output of the moev2 path that claims this call, or None to run here."""
-        from aiter.moev2 import paths as moev2_paths
-
         if not moev2_paths.any_active():
             return None
         call = {

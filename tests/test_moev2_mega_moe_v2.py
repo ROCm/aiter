@@ -553,7 +553,7 @@ def device(monkeypatch):
 
 
 def test_template_plans(device):
-    template = _v4_template(8192)
+    template = _v4_template(8192, routed=True)
     plan = template.bundle_plan()
     assert plan.small_m_mtprs == (256, 512) and plan.large_m
     assert not plan.fixed_slot_dispatch
@@ -573,18 +573,22 @@ def test_template_plans(device):
     assert plans[1].zero_tokens_ok and plans[1].graph_capturable
     with pytest.raises(NotImplementedError, match="above max_tokens_per_rank=8192"):
         template.resolve(16384, False)
-    assert _v4_template(8192).resolve(1, False).identity == plans[1].identity
-    masked = _v4_template(8192, mask_invalid_slots=True).resolve(1, False)
+    assert _v4_template(8192, routed=True).resolve(1, False).identity == (
+        plans[1].identity
+    )
+    masked = _v4_template(8192, routed=True, mask_invalid_slots=True)
+    masked = masked.resolve(1, False)
     assert masked.identity != plans[1].identity
 
 
 @pytest.mark.parametrize(
     "kw, route, dispatch",
     [
-        ({"routed": False}, "staged:8192", "compact"),
-        ({"shared": True}, "staged:8192", "compact"),  # 49 experts a rank: not fused
-        ({"max_tokens": 128, "routed": False}, "staged:128", "fixed_slot"),
-        ({"max_tokens": 128}, "small_m:256", "fixed_slot"),
+        ({}, "staged:8192", "compact"),  # not routed: legacy's default
+        # 49 experts a rank: not fused
+        ({"shared": True, "routed": True}, "staged:8192", "compact"),
+        ({"max_tokens": 128}, "staged:128", "fixed_slot"),
+        ({"max_tokens": 128, "routed": True}, "small_m:256", "fixed_slot"),
     ],
 )
 def test_template_routes(device, kw, route, dispatch):
@@ -618,6 +622,7 @@ def test_template_builds_no_large_input_route_on_a_small_input_only_layout(
         topk=topk,
         max_tokens_per_rank=8192,
         swiglu_limit=10.0,
+        routed=True,
     )
     plan = template.bundle_plan()
     assert plan.small_m_mtprs == (256, 512) and plan.large_m == large
@@ -781,6 +786,7 @@ def test_routed_engine_runs_the_buckets_route(
         topk=6,
         max_tokens_per_rank=1024,
         swiglu_limit=10.0,
+        routed=True,
     )
     built = []
     engine = _engine(template, built)

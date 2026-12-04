@@ -18,6 +18,7 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.moev2 import paths as moev2_paths
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .arena import (
@@ -447,8 +448,6 @@ class MegaMoEGfx1250:
     def _moev2(self, args):
         """The output of the moev2 path that claims this forward (`args`: its
         arguments by name), or None to run here."""
-        from aiter.moev2 import paths as moev2_paths
-
         if not moev2_paths.any_active("mega_gfx1250"):
             return None
         call = {"mega": self, **{k: v for k, v in args.items() if k != "self"}}

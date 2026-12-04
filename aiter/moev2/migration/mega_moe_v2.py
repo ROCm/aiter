@@ -7,9 +7,10 @@ legacy's order (the call's route, the shared expert's handling, the launch strea
 then the route's runtime or the staged steps), with the instance's own kernels and
 bundle entries. `claims`: a gfx950 device; elsewhere the call stays legacy.
 
-`MegaMoEV2Template` serves the segment to `MoeEngine` with a routed instance (as the
-AOT replay builds it) and a caller's per-layer handling: the shared-expert route, then
-the layer's weights bound, then the forward with the bucket's `max_tokens`.
+`MegaMoEV2Template` serves the segment to `MoeEngine` with one instance (staged, as
+legacy's constructor and vLLM build it, or routed) and a caller's per-layer handling:
+the shared-expert route, then the layer's weights bound, then the forward with the
+bucket's `max_tokens` (routed only).
 """
 
 import functools
@@ -178,7 +179,7 @@ class MegaMoEV2Template(PlanSource):
     last) and each token one more route, appended by the engine
     (`routing.shared_route`). `max_tokens_per_rank`: the instance's capacity, the
     largest `StepInfo.max_tokens_across_ranks` (a power of two). The other fields are
-    the constructor's; `routed` (default True, as the AOT replay builds instances)
+    the constructor's; `routed` (default False, as the constructor's; todo 2.43)
     builds the small- and large-input routes the layout supports.
     `mask_invalid_slots`: the forward argument (None or False: off).
 
@@ -210,7 +211,7 @@ class MegaMoEV2Template(PlanSource):
     situ_beta: float = 1.0
     situ_linear_beta: float = 1.0
     small_m_mtprs: tuple | None = None
-    routed: bool = True
+    routed: bool = False
     fuse_shared_expert: bool = False
     mask_invalid_slots: bool | None = None
 
