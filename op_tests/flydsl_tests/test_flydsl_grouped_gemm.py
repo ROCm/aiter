@@ -1027,6 +1027,9 @@ def test_grouped_skips_pad_rows_routed_to_minus_one(data_format, compact, monkey
         return original(*args, **kwargs)
 
     monkeypatch.setattr(moe_kernels, getter, counted)
+    if data_format == "a8w4":
+        # fused_moe takes the a8w4 path on gfx1250 only with this set.
+        monkeypatch.setenv("AITER_FORCE_A8W4", "1")
     if compact:
         # The compact-scale variant otherwise starts at 1024+ tokens.
         monkeypatch.setenv("AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS", "64")
