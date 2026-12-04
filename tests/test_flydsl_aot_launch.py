@@ -1521,13 +1521,13 @@ def child():
 
     picked = {}
     for row in t.shipped_rows():
-        if row[5] in QUANTS and Config.from_string(row[-1]).use_prefill:
+        if row[5] in QUANTS and Config.from_string(row[7]).use_prefill:
             picked.setdefault(row[5], row)
     prebuild = "COMPILE_ONLY" in os.environ
-    for token, md, inter, e, topk, quant, act, config in picked.values():
+    for token, md, inter, e, topk, quant, act, config, doweight in picked.values():
         try:
             impl, request, _, _ = t.check_moe(
-                token, md, inter, e, topk, quant, act, "random", config
+                token, md, inter, e, topk, quant, act, "random", config, None, doweight
             )
         except AssertionError:
             if not prebuild:
