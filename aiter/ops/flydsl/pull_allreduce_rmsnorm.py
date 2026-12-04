@@ -156,6 +156,7 @@ class PullAllReduceRMSNorm:
         # caller clears it on every rank unless all of them built its kernels,
         # `mxfp8_loaded`).
         self.mxfp8_enabled = True
+        self._preloaded = ()
         for ladder in self._ladders.values():
             self._check_ladder(ladder)
         if int(world_size) != WORLD:
@@ -450,18 +451,13 @@ class PullAllReduceRMSNorm:
         )
 
     def mxfp8_loaded(self) -> bool:
-        """Whether every MXFP8 kernel the ladder can pick is loaded on this
-        rank (``preload`` loads them beside the bf16 ones). Local, no
-        collective."""
-        rungs = {rung.cfg: rung for rung in self._ladders[HIDDEN]}
-        for cfg in rungs:
-            if cfg[0] == "oneshot":
-                launch = _oneshot_kernel(self._device_index, True)
-            elif cfg[0] == "pull":
-                launch = _pull_kernel(self._device_index, cfg[1], True)
-            else:
-                launch = _stream_kernel(self._device_index, cfg[1], cfg[2], True)
-            if not launcher_loaded(launch):
+        """Whether the MXFP8 variant of every kernel ``preload`` loaded is
+        loaded too (the rungs its window and payload range reach; ``accepts``
+        serves no other). Local, no collective."""
+        if not self._preloaded:
+            return False
+        for rows in self._preloaded:
+            if not launcher_loaded(self._launcher(rows, True)[0]):
                 return False
         return True
 
@@ -485,6 +481,8 @@ class PullAllReduceRMSNorm:
                 last = min(last, -(-ladder[i + 1].min_bytes // ROW_BYTES) - 1)
             if first <= last:
                 seen.setdefault(rung.cfg, first)
+        # the first row of each reachable rung (`mxfp8_loaded`)
+        self._preloaded = tuple(seen.values())
         with torch.cuda.device(self._device_index):
             for mxfp8 in (False, True):
                 for rows in seen.values():
