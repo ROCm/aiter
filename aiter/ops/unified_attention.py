@@ -8,48 +8,57 @@ import os
 
 import torch
 
+from ..jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
+
 # Causal packed-GQA calls (group 4/8/16) launch one workgroup per KV head and
-# 128 // group query rows, with no KV split. Below this many workgroups per CU
-# the Triton/Gluon kernel is faster (gfx950: 1.02-2.6x slower below it, mostly
-# 0.70-0.90x at or above it).
+# compact q-block slot, with no KV split. Below this many workgroups per CU the
+# Triton/Gluon kernel is faster (gfx950: 1.02-2.6x slower below it, mostly
+# 0.70-0.90x at or above it). Known residual: Hq/Hkv 8/1 at one 8k prefill
+# launches 513 workgroups (2.0 per CU on 256 CUs) and is about 1.15-1.2x Gluon;
+# no workgroup-count, imbalance or tile-count threshold separates it without
+# misrouting other cells.
 _FLYDSL_MIN_WGS_PER_CU = 2
-_FLYDSL_PACKED_GROUPS = (4, 8, 16)
-_FLYDSL_BLOCK_M = 128
 
 
 @functools.lru_cache(maxsize=16)
 def _device_info(index: int) -> tuple[str, int]:
-    props = torch.cuda.get_device_properties(index)
-    return props.gcnArchName.split(":")[0], int(props.multi_processor_count)
+    return get_gfx_runtime_for_device(index), get_cu_num_device(index)
 
 
-def _flydsl_auto_worthwhile(q, k, causal, max_seqlen_q, seqused_k) -> bool:
-    """Host-only pre-check for auto routing, before FlyDSL's import and full gate.
+def _device_of(q) -> tuple[str, int]:
+    index = q.device.index
+    return _device_info(torch.cuda.current_device() if index is None else index)
+
+
+def _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k) -> bool:
+    """Host-only pre-check for auto routing, before FlyDSL is imported.
 
     FlyDSL serves only fp8 e4m3fn on gfx950, so every other call skips it here.
-    Non-causal calls have no Triton/Gluon path and always try FlyDSL; causal
-    decode follows AITER_UNIFIED_ATTN_PA_DECODE instead of the occupancy rule.
+    Its gate also declines a causal batch that may hold decode rows.
     """
     if not q.is_cuda or q.dtype != torch.float8_e4m3fn or q.dim() != 3:
         return False
-    arch, num_cu = _device_info(q.device.index)
-    if arch != "gfx950":
+    if _device_of(q)[0] != "gfx950":
         return False
     if not causal or max_seqlen_q == 1:
         return True
-    # FlyDSL's gate declines a causal batch that may hold decode rows: one
-    # length-1 row caps the total at (B - 1) * max_seqlen_q + 1.
+    # One length-1 row caps the total at (B - 1) * max_seqlen_q + 1.
     num_seqs = seqused_k.shape[0]
-    if num_seqs > 1 and q.shape[0] <= (num_seqs - 1) * max_seqlen_q + 1:
-        return False
-    num_kv_heads = k.shape[1] if k.dim() == 5 else k.shape[2]
-    if num_kv_heads <= 0 or q.shape[1] % num_kv_heads:
-        return True  # the FlyDSL gate declines it
-    group = q.shape[1] // num_kv_heads
-    if group not in _FLYDSL_PACKED_GROUPS:
+    return num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1
+
+
+def _flydsl_fills_device(workgroups, q, k, causal, max_seqlen_q, seqused_k) -> bool:
+    """Auto routing's occupancy rule, given the adapter's ``packed_bn64_workgroups``.
+
+    Non-causal calls have no Triton/Gluon path and always run FlyDSL; causal
+    decode follows AITER_UNIFIED_ATTN_PA_DECODE instead.
+    """
+    if not causal or max_seqlen_q == 1:
         return True
-    wgs = num_kv_heads * -(-q.shape[0] // (_FLYDSL_BLOCK_M // group))
-    return wgs >= _FLYDSL_MIN_WGS_PER_CU * num_cu
+    num_kv_heads = k.shape[1] if k.dim() == 5 else k.shape[2]
+    wgs = workgroups(q.shape[0], q.shape[1], num_kv_heads, seqused_k.shape[0])
+    # None: not a packed-GQA call; the occupancy rule does not apply.
+    return wgs is None or wgs >= _FLYDSL_MIN_WGS_PER_CU * _device_of(q)[1]
 
 
 def _pa_decode_env() -> bool | None:
@@ -124,10 +133,12 @@ def unified_attention(
     contiguous with equal row stride; the block table is int32 with stride-1
     last dim; K/V use the shuffled layout or a linear one whose last dim is
     contiguous, with K and V sharing 16-byte-aligned page/token/head strides
-    (e.g. K|V packed in one page). AOT covers the dense linear layout, bf16 and
-    f16 outputs for Hkv=4 with GQA group 4, 8 and 16 (both cache layouts, causal
-    and non-causal; decode calls share the prefill keys). Other shapes JIT-compile
-    on first call, and under FLYDSL_RUNTIME_RUN_ONLY=1 raise on a cache miss.
+    (e.g. K|V packed in one page). AOT covers bf16 and f16 outputs for Hkv=4 with
+    GQA group 4, 8 and 16 on the shuffled layout and on the dense and vLLM
+    K|V-packed linear layouts (causal and non-causal; decode calls share the
+    prefill keys). Other shapes JIT-compile on first call; under
+    FLYDSL_RUNTIME_RUN_ONLY=1 other linear strides decline and other shapes raise
+    on a cache miss.
 
     Triton/Gluon-only arguments: ``equal_seqlen_q`` (every sequence has query
     length ``max_seqlen_q``), ``attn_work`` (host-computed causal query-key pair
@@ -198,16 +209,24 @@ def unified_attention(
         or (
             backend is None
             and not auto_decode_to_triton
-            and _flydsl_auto_worthwhile(q, k, causal, max_seqlen_q, seqused_k)
+            and _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k)
         )
     ) and not flydsl_unsupported:
         # FlyDSL is absent in AITER_TRITON_ONLY and Windows installs, where this
         # op ran Triton; only an explicit backend="flydsl" may fail on it.
         try:
             from aiter.ops.flydsl.unified_attention import unified_attention_flydsl
+            from aiter.ops.flydsl.unified_attention_kernels import (
+                packed_bn64_workgroups,
+            )
         except ModuleNotFoundError as e:
             if e.name != "flydsl" or backend == "flydsl":
                 raise
+        else:
+            if backend is None and not _flydsl_fills_device(
+                packed_bn64_workgroups, q, k, causal, max_seqlen_q, seqused_k
+            ):
+                unified_attention_flydsl = None
     if unified_attention_flydsl is not None:
         flydsl_out = unified_attention_flydsl(
             q,

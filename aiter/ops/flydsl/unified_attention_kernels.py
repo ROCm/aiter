@@ -14,6 +14,9 @@ from __future__ import annotations
 from functools import lru_cache
 
 import torch
+
+# Not in FlyDSL's stable API list, and no stable replacement exists at the pinned
+# FlyDSL; see the run_only note in flydsl_unified_attention.
 from flydsl.utils.env import runtime as _flydsl_runtime
 
 from aiter import logger
@@ -30,8 +33,13 @@ from .kernels.flash_attn_func_fp8_gfx950 import (
 from .kernels.fmha_gfx950.flash_attn_fp8_gfx950 import (
     build_flash_attn_dualwave_swp_fp8_module,
 )
+from .kernels.fmha_gfx950.pipeline import (
+    BN64_BLOCK_M,
+    bn64_num_workgroups,
+    paged_kv_strides_error,
+)
 
-__all__ = ["flydsl_unified_attention"]
+__all__ = ["flydsl_unified_attention", "packed_bn64_workgroups"]
 
 
 def is_flydsl_available(device_index: int) -> bool:
@@ -80,6 +88,18 @@ _MAX_BATCH_NONCAUSAL = _BATCH_CHUNK_BUCKETS[-1] * _SCAN_LANES - 1
 # Causal batches past this chunk count decline to the Triton wrapper (it has a
 # causal path), so only non-causal enrolls the larger buckets.
 _CAUSAL_MAX_BATCH_CHUNKS = 8
+
+
+def packed_bn64_workgroups(total_q, num_query_heads, num_kv_heads, num_seqs):
+    """Workgroups the packed BN64 launch runs for this call, or None when the GQA
+    group does not take the packed body. Host ints; the router's occupancy rule
+    reads it before the full gate."""
+    if num_kv_heads <= 0 or num_query_heads % num_kv_heads:
+        return None
+    group = num_query_heads // num_kv_heads
+    if group not in _PACKED_BN64_GROUPS:
+        return None
+    return bn64_num_workgroups(num_kv_heads, group, total_q, num_seqs)
 
 
 def _buckets_for(causal: bool) -> tuple:
@@ -435,12 +455,14 @@ def _strides_ok(
     num_kv_heads,
     head_size,
     shuffled_kv_cache,
+    kv_strides,
 ) -> bool:
     """Check the exact layout the kernel's two scalar strides imply.
 
     The launcher takes one ``stride_q_n`` and one ``stride_kv_n`` and derives
     every offset from them, so anything else must be declined rather than
-    silently mis-addressed.
+    silently mis-addressed. ``kv_strides`` is ``_linear_kv_strides`` of a
+    linear cache.
     """
     if q.stride(2) != 1 or q.stride(1) != head_size:
         return False
@@ -470,9 +492,7 @@ def _strides_ok(
         if k.dim() != 5 or v.dim() != 5:
             return False
         return _kv_strides_ok_5d(k, v, num_kv_heads, head_size)
-    if k.dim() != 4 or v.dim() != 4:
-        return False
-    return _linear_kv_strides(k, v, num_kv_heads, head_size) is not False
+    return kv_strides is not False
 
 
 def _linear_kv_strides(k, v, num_kv_heads, head_size):
@@ -482,23 +502,32 @@ def _linear_kv_strides(k, v, num_kv_heads, head_size):
     it. K and V share one set of compile-time strides, so they must agree; a
     K|V-packed page (vLLM's LBHNC views) qualifies.
     """
-    strides = k.stride()
-    if v.stride() != strides or strides[3] != 1:
+    if k.dim() != 4 or v.dim() != 4:
         return False
+    k_strides, v_strides = list(k.stride()), list(v.stride())
+    if num_kv_heads == 1:
+        # One KV head never steps the head stride (0 after expand), so it must not
+        # split the dense key.
+        k_strides[2] = v_strides[2] = head_size
+    if k_strides != v_strides or k_strides[3] != 1:
+        return False
+    strides = tuple(k_strides[:3])
     page_row = num_kv_heads * head_size
-    if strides[:3] == (_PAGE_SIZE * page_row, page_row, head_size):
+    if strides == (_PAGE_SIZE * page_row, page_row, head_size):
         return None
-    page, token, head = strides[:3]
-    # Mirrors the traits check: 16-byte vectors, and each head's page tile inside
-    # its page, since the partial-tile bound is page-relative.
-    if (
-        any(s <= 0 or s % _KV_VEC_SIZE for s in (page, token, head))
-        or token < head_size
-        or (num_kv_heads - 1) * head + (_PAGE_SIZE - 1) * token + head_size > page
-        or page >= _FP8_MAX_FLAT_ELEMS
-    ):
+    if paged_kv_strides_error(strides, num_kv_heads, head_size, _PAGE_SIZE):
         return False
-    return page, token, head
+    return strides
+
+
+def _packed_kv_strides(num_kv_heads, head_size):
+    """Strides of vLLM's K|V-packed page: K and V are the halves of each head's
+    [page, 2 * D] block of a [pages, Hkv, page, 2 * D] buffer."""
+    return (
+        num_kv_heads * _PAGE_SIZE * 2 * head_size,
+        2 * head_size,
+        _PAGE_SIZE * 2 * head_size,
+    )
 
 
 def _page_view(t, kv_strides):
@@ -621,9 +650,11 @@ def _supported(
     shuffled_kv_cache,
     skip_reduce,
     softmax_scale,
+    kv_strides,
 ) -> bool:
     """Return whether the configuration satisfies the FlyDSL device, dtype, feature,
-    and layout requirements."""
+    and layout requirements. ``kv_strides`` is ``_linear_kv_strides`` of a linear
+    cache (None when shuffled)."""
     if not is_flydsl_available(q.device.index):
         return False
     # FMHA softmax masks in the unscaled domain; scale <= 0 or non-finite breaks it.
@@ -672,6 +703,7 @@ def _supported(
             num_kv_heads,
             head_size,
             shuffled_kv_cache,
+            kv_strides,
         )
     )
 
@@ -726,6 +758,11 @@ def flydsl_unified_attention(
     k_descale = _as_1d_descale(k_descale)
     v_descale = _as_1d_descale(v_descale)
 
+    kv_strides = (
+        None
+        if shuffled_kv_cache
+        else _linear_kv_strides(k, v, num_kv_heads, q.shape[-1])
+    )
     # vLLM may pad the table with extra rows; launchers take exactly num_seqs rows.
     # A short table is declined by _supported, so slice only after it passes.
     if not _supported(
@@ -753,16 +790,20 @@ def flydsl_unified_attention(
         shuffled_kv_cache,
         skip_reduce,
         softmax_scale,
+        kv_strides,
     ):
         return None
     block_table = block_table[:num_seqs]
-    kv_strides = (
-        None
-        if shuffled_kv_cache
-        else _linear_kv_strides(k, v, num_kv_heads, q.shape[-1])
-    )
-    # AOT builds only the dense-layout keys.
-    if kv_strides is not None and _flydsl_runtime.run_only:
+    # Of the strided keys AOT builds only vLLM's K|V-packed page at _AOT_NUM_KV_HEADS;
+    # other strides decline rather than miss the cache. See the run_only note below.
+    if (
+        kv_strides is not None
+        and _flydsl_runtime.run_only
+        and not (
+            num_kv_heads == _AOT_NUM_KV_HEADS
+            and kv_strides == _packed_kv_strides(num_kv_heads, q.shape[-1])
+        )
+    ):
         return None
 
     num_query_heads = q.shape[1]
@@ -826,7 +867,9 @@ def flydsl_unified_attention(
     bn64_key = {}
     bn64_args = {}
     if packed_bn64:
-        block_m = 128  # fixed by the body; keeps the cache key equal to the AOT job
+        block_m = (
+            BN64_BLOCK_M  # fixed by the body; keeps the cache key equal to the AOT job
+        )
         # cu_seqlens_q has num_seqs + 1 entries, one per scan lane.
         batch_chunks = _bucket_batch_chunks(num_seqs, bool(causal))
         if batch_chunks is None:

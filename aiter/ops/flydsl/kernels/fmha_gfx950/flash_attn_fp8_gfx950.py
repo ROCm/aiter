@@ -28,6 +28,7 @@ from aiter.ops.flydsl.kernels.fmha_gfx950.pipeline import (
     _s_setprio,
     _stagger_extra_barrier_if_one,
     _waitcnt_vm_n,
+    bn64_num_workgroups,
     dualwave_fp8_dma_per_iter,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
@@ -1066,13 +1067,17 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 else None
             )
             # Compact 1D grid over (slot, KV head): total_q // block_q + batch slots cover every sequence's
-            # q-blocks (pipeline._init_compact_sequence). It depends only on total_q and the batch size, so a
+            # q-blocks (pipeline._init_compact_sequence); the router's occupancy rule counts the same grid. It depends only on total_q and the batch size, so a
             # captured graph stays valid for any cu_seqlens_q with the same totals. Grid x avoids y's 65535 cap.
             # No XCD remap: the K/V a q-block reuses is its sequence's page set, which on a prefill is far larger
             # than L2 per XCD, so co-locating sibling q-blocks was not expected to cut HBM traffic; a remap would
             # also break the longest-first dispatch order the slot order encodes. Not A/B measured.
-            block_q = BLOCK_M // traits.GQA_GROUP_SIZE
-            num_slots = fx.Index(total_q) // block_q + fx.Index(batch_size)
+            num_workgroups = bn64_num_workgroups(
+                traits.NUM_HEADS_KV,
+                traits.GQA_GROUP_SIZE,
+                fx.Index(total_q),
+                fx.Index(batch_size),
+            )
             flash_attn_dualwave_swp_fp8_paged_bn64_kernel(
                 Q,
                 K,
@@ -1101,7 +1106,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
                     "passthrough": passthrough_entries,
                 },
             ).launch(
-                grid=(traits.NUM_HEADS_KV * num_slots, 1, 1),
+                grid=(num_workgroups, 1, 1),
                 block=(BLOCK_SIZE, 1, 1),
                 stream=stream,
             )
