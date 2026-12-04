@@ -72,7 +72,7 @@ class _Timer:
 
 # Tunables, by name: ``k5_bv`` -- the K5 recurrence's V block (16 / 32 / 64);
 # ``diag_mfma`` -- the intra diagonal tiles on MFMA (only honoured for the
-# ``lower_bound`` gate, whose bounded decay it needs).
+# ``lower_bound`` gate in [-5, 0), whose bounded decay it needs).
 # ``out_bv`` -- V columns per output program (64 doubles the program count;
 # measured slower from T = 2048 at H = 96, so 128 is the default).
 # ``rec`` -- the recurrence + output kernels: ``k5`` (GDN K5, then
@@ -93,6 +93,14 @@ _TUNED_TABLE = None
 
 def _truthy(x) -> bool:
     return str(x).strip().lower() in ("1", "true")
+
+
+def _bounded_gate(use_gate_in_kernel, lower_bound) -> bool:
+    """The ``lower_bound`` gate in K3's safe range [-5, 0): its per-token decay
+    is bounded as the MFMA diagonal tiles and the 16-token path assume."""
+    return bool(
+        use_gate_in_kernel and lower_bound is not None and -5.0 <= lower_bound < 0
+    )
 
 
 def _load_tuned_table() -> dict:
@@ -535,10 +543,8 @@ def chunk_kda_fwd_prepare_flydsl(
     u = None if rsolve else torch.empty(B, T, H, V, device=dev, dtype=bf)
     # The lower_bound gate bounds the per-token decay, which the MFMA
     # diagonal tiles need; any other gate keeps them in fp32.
-    diag = bool(
-        use_gate_in_kernel
-        and lower_bound is not None
-        and (diag_mfma is None or bool(diag_mfma))
+    diag = _bounded_gate(use_gate_in_kernel, lower_bound) and (
+        diag_mfma is None or bool(diag_mfma)
     )
     mode = (rsolve_mode or _RSOLVE) if rsolve else 0
     if mode == 3 and not diag:
@@ -548,7 +554,10 @@ def chunk_kda_fwd_prepare_flydsl(
     mx = bt = None
     if rsolve:
         mx = torch.empty(a_shape, device=dev, dtype=bf)
-        bt = torch.empty(B * H, T + BT, **f32)
+        # The recurrences prefetch beta up to two chunks ahead, unclamped:
+        # the last row is read up to 2 * BT - 1 floats past its end, which
+        # the two spare rows cover. The kernels take only the base pointer.
+        bt = torch.empty(B * H + 2, T + BT, **f32)
         rsolve_out += [mx, bt]
     if compact:
         Aqk = torch.empty(a_shape, device=dev, dtype=bf)
@@ -617,6 +626,7 @@ def chunk_kda_fwd_prepare_flydsl(
         chunks.grid_t,
         B * H,
         stream,
+        specialization_key=dev.index,
     )
     return qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk
 
@@ -808,6 +818,8 @@ def _fwd_recurrence(
         float(scale),
         N * H,
         stream,
+        # The affine routes pass this launcher 3-D states, here 4-D.
+        specialization_key=(dev.index, h0.dim() if h0 is not None else 0),
     )
     if not fuse:
         _run_compiled(
@@ -826,6 +838,7 @@ def _fwd_recurrence(
             chunks.grid_t,
             B * H,
             stream,
+            specialization_key=dev.index,
         )
     if fs is not None and not state_v_first:
         fs = fs.transpose(-1, -2).contiguous()
@@ -893,11 +906,30 @@ def chunk_kda_fwd_flydsl(
             f"H==HV; got q={tuple(q.shape)} {q.dtype}, "
             f"v={tuple(v.shape)} {v.dtype}, chunk_size={chunk_size}."
         )
+    # The kernels read every operand at q's [B, T, H] and K = V = 128.
+    for name, t in (("k", k), ("v", v), ("g", g)):
+        if t.shape != (B, T, H, K):
+            raise ValueError(
+                f"{name} must have shape {(B, T, H, K)}, got {tuple(t.shape)}."
+            )
+    if beta.shape != (B, T, H):
+        raise ValueError(f"beta must have shape {(B, T, H)}, got {tuple(beta.shape)}.")
     if use_gate_in_kernel and A_log is None:
         raise ValueError("`A_log` must be provided when `use_gate_in_kernel=True`.")
+    if use_gate_in_kernel and A_log.numel() != H:
+        raise ValueError(f"A_log must have {H} elements, got {A_log.numel()}.")
+    if use_gate_in_kernel and dt_bias is not None and dt_bias.numel() != H * K:
+        raise ValueError(f"dt_bias must have {H * K} elements, got {dt_bias.numel()}.")
     if not use_gate_in_kernel:
         lower_bound = None
     chunks = _Chunks(B, T, q.device, cu_seqlens, max_seqlen)
+    # One state per sequence; K == V, so both state layouts share the shape.
+    h0_shape = (chunks.N, H, K, K)
+    if initial_state is not None and initial_state.shape != h0_shape:
+        raise ValueError(
+            f"initial_state must have shape {h0_shape}, "
+            f"got {tuple(initial_state.shape)}."
+        )
     # The kernels index token-major [B, T, H, D]; channel-major views (a
     # fused layer's projections) must be packed first.
     q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
@@ -923,7 +955,7 @@ def chunk_kda_fwd_flydsl(
     # it runs the fused route and (one dense sequence) the affine one.
     r16 = (
         _RSOLVE == 3
-        and lb_gate
+        and _bounded_gate(use_gate_in_kernel, lower_bound)
         and (config.get("diag_mfma") is None or bool(config.get("diag_mfma")))
         and _INTRA16
         and not return_intermediates
@@ -1055,6 +1087,7 @@ def chunk_kda_fwd_flydsl(
         chunks.grid_t,
         B * H,
         torch.cuda.current_stream(),
+        specialization_key=o.device.index,
     )
     timer.mark("output")
     timer.report(f"B={B} T={T} H={H} N={chunks.N}")
@@ -1140,6 +1173,7 @@ def kda_fwd_h_affine(
         n_seg,
         NBH,
         torch.cuda.current_stream(),
+        specialization_key=kg.device.index,
     )
     return h, v_new, fs
 
@@ -1185,6 +1219,7 @@ def _affine_entry_states(
         n_seg,
         NBH,
         stream,
+        specialization_key=dev.index,
     )
     return _affine_scan(a, b, h0, output_final_state, state_v_first, n_seg, B, H)
 
@@ -1222,6 +1257,7 @@ def _affine_scan(a, b, h0, output_final_state, state_v_first, n_seg, B, H):
         n_seg,
         NBH,
         stream,
+        specialization_key=dev.index,
     )
     if fs is not None:
         fs = fs.view(B, H, V, K)
@@ -1312,6 +1348,7 @@ def _affine_fused(
         float(scale),
         B * n_seg * H,
         torch.cuda.current_stream(),
+        specialization_key=(dev.index, b.dim()),
     )
     return o, fs
 
@@ -1373,6 +1410,7 @@ def _affine_fused16(
         float(scale),
         NSH,
         stream,
+        specialization_key=dev.index,
     )
     b, fs = _affine_scan(
         a,
@@ -1406,6 +1444,7 @@ def _affine_fused16(
         float(scale),
         NSH,
         stream,
+        specialization_key=(dev.index, b.dim()),
     )
     return o, fs
 

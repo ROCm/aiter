@@ -199,7 +199,8 @@ def test_kda_chunk_fwd(b, t, h, d, dtype, mode, varlen, layout):
         except Exception as exc:
             # The Triton baseline is optional: a toolchain it does not build
             # under must not block grading FlyDSL against the fp32 reference.
-            if name != "triton":
+            # Without a FlyDSL candidate it is the only output graded.
+            if name != "triton" or "flydsl" not in candidates:
                 raise
             aiter.logger.warning("triton baseline unavailable, skipped: %s", exc)
             continue
@@ -250,7 +251,8 @@ INTERMEDIATES = ("g_cumsum", "w", "u", "qg", "kg", "Aqk", "Akk")
 def test_kda_chunk_fwd_intermediates(b, t, h, d, mode, varlen):
     """``return_intermediates`` (save_fwd) vs Triton's ``disable_recompute`` ones.
 
-    Each is graded by max |diff| / max |triton|, since their scales differ.
+    Each is graded element-wise with ``checkAllclose`` (Aqk / Akk on their
+    defined lower triangle only).
     Every FlyDSL intermediate must be finite everywhere (the backward reads
     all of Aqk / Akk). The FlyDSL backward fed these intermediates must match
     its own recompute.
@@ -312,12 +314,17 @@ def test_kda_chunk_fwd_intermediates(b, t, h, d, mode, varlen):
     for n in INTERMEDIATES:
         a, r = got[n].float(), ref[n].float()
         assert a.shape == r.shape, f"{n}: {tuple(a.shape)} vs {tuple(r.shape)}"
-        if n in ("Aqk", "Akk"):
-            # where, not *: Triton leaves the rest uninitialized (NaN * 0 = NaN).
-            a, r = torch.where(tri, a, 0.0), torch.where(tri, r, 0.0)
-        rel = ((a - r).abs().max() / r.abs().max().clamp_min(1e-6)).item()
-        assert rel < 2e-2, f"{n}: max rel err {rel:.3g}"
-        ret[f"{n} rel"] = rel
+        err = checkAllclose(
+            r,
+            a,
+            rtol=2e-2,
+            atol=2e-2,
+            tol_err_ratio=1e-3,
+            msg=f"flydsl vs triton {n} [t={t} h={h} {mode} varlen={varlen}]",
+            mask=tri if n in ("Aqk", "Akk") else None,
+        )
+        assert err <= 1e-3, f"{n}: {err:.2%} outside rtol/atol"
+        ret[f"{n} err"] = err
 
     do = torch.randn(x["v"].shape, generator=torch.Generator("cuda").manual_seed(3))
     do = do.to(x["v"].dtype)
@@ -331,9 +338,16 @@ def test_kda_chunk_fwd_intermediates(b, t, h, d, mode, varlen):
             continue
         a, r = a.float(), r.float()
         assert torch.isfinite(a).all(), f"save_fwd {n} not finite"
-        rel = ((a - r).abs().max() / r.abs().max().clamp_min(1e-6)).item()
-        assert rel < 2e-2, f"save_fwd {n} vs recompute: max rel err {rel:.3g}"
-        ret[f"bwd {n} rel"] = rel
+        err = checkAllclose(
+            r,
+            a,
+            rtol=2e-2,
+            atol=2e-2,
+            tol_err_ratio=1e-3,
+            msg=f"save_fwd vs recompute {n} [t={t} h={h} {mode} varlen={varlen}]",
+        )
+        assert err <= 1e-3, f"save_fwd {n} vs recompute: {err:.2%} outside rtol/atol"
+        ret[f"bwd {n} err"] = err
     return ret
 
 
