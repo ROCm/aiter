@@ -2968,6 +2968,14 @@ def get_2stage_cfgs(
                     "q_dtype_w=fp4x2) has no validated kernel instance for this "
                     f"configuration: {', '.join(_unsupported_reasons)}."
                 )
+        elif q_type == QuantType.per_Tensor:
+            _gfx = get_gfx_runtime()
+            if _gfx != "gfx950":
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) is "
+                    f"only validated on gfx950; current arch={_gfx!r} has no "
+                    "validated ReLU2 per-tensor FP8 kernel instance."
+                )
     # Configs are keyed on (gfx, cu_num, ...) so archs that share a cu_num
     # (e.g. gfx950 vs gfx1250, both report 256 CU) don't collide. Legacy CSVs
     # without a `gfx` column are backfilled from cu_num at load time via
