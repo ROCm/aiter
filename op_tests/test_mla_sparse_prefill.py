@@ -1381,9 +1381,9 @@ def test_mla_sparse_prefill_v4_preserves_scaled_kv():
     expected[..., :_FP8_D_NOPE] = 896.0
     assert torch.isfinite(out).all()
     err = checkAllclose(out, expected, rtol=_RTOL, atol=_ATOL, tol_err_ratio=0.0)
-    assert err == 0.0, (
-        f"scaled KV values clipped/mismatched ({err:.3%}): max={out.max().item()}"
-    )
+    assert (
+        err == 0.0
+    ), f"scaled KV values clipped/mismatched ({err:.3%}): max={out.max().item()}"
 
 
 # Partial DMA tile (< 64 keys) with an unreferenced fallback row 0 poisoned with
@@ -1441,9 +1441,7 @@ def test_mla_sparse_prefill_v4_dma_partial_tile_poisoned_row():
     kernel["kv_nope"] = to_dma_kv_layout(kernel["kv_nope"], kernel["kv_rope"])
 
     scale = 1.0 / math.sqrt(512)
-    expected = _ref_mla_sparse_prefill_fp8(
-        **ref, softmax_scale=scale, v_rope_fp8=True
-    )
+    expected = _ref_mla_sparse_prefill_fp8(**ref, softmax_scale=scale, v_rope_fp8=True)
     actual = mla_sparse_prefill_v4(
         **kernel,
         softmax_scale=scale,
@@ -1455,9 +1453,9 @@ def test_mla_sparse_prefill_v4_dma_partial_tile_poisoned_row():
     err = checkAllclose(
         actual, expected, rtol=_RTOL, atol=_ATOL, tol_err_ratio=_ERR_TOL
     )
-    assert err <= _ERR_TOL, (
-        f"partial DMA tile mismatch ratio {err:.3%} exceeds {_ERR_TOL:.1%}"
-    )
+    assert (
+        err <= _ERR_TOL
+    ), f"partial DMA tile mismatch ratio {err:.3%} exceeds {_ERR_TOL:.1%}"
 
 
 def test_mla_sparse_prefill_v4_rejects_unavailable_dma(monkeypatch):
