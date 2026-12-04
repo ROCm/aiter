@@ -601,6 +601,31 @@ def test_template_routes(device, kw, route, dispatch):
 
 
 @pytest.mark.parametrize(
+    "experts, topk, large, route",
+    [(128, 3, False, "staged:8192"), (384, 6, True, "large_m:8192")],
+)
+def test_template_builds_no_large_input_route_on_a_small_input_only_layout(
+    device, experts, topk, large, route
+):
+    """The V4.1-Flash draft EP8 layout (16 experts a rank) has the fused small-input
+    kernel only; the target's (48 a rank, same dims) has both."""
+    template = path.MegaMoEV2Template(
+        _meta_weights(experts // 8, model=5120, inter=2304),
+        world_size=8,
+        model_dim=5120,
+        inter_dim=2304,
+        experts=experts,
+        topk=topk,
+        max_tokens_per_rank=8192,
+        swiglu_limit=10.0,
+    )
+    plan = template.bundle_plan()
+    assert plan.small_m_mtprs == (256, 512) and plan.large_m == large
+    assert f"route={route}" in template.resolve(8192, False).description
+    assert "route=small_m:256" in template.resolve(1, False).description
+
+
+@pytest.mark.parametrize(
     "kw, match",
     [
         ({"max_tokens_per_rank": 1000}, "power of two"),
