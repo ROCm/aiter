@@ -559,9 +559,12 @@ def _make_dualwave_swp_fp8_traits(
     if body_variant not in ("default", "conventional_bn64"):
         raise RuntimeError(f"unsupported body_variant={body_variant!r}")
     if body_variant == "conventional_bn64":
-        if not paged or num_kv_splits != 1:
+        if not paged:
+            raise RuntimeError("conventional_bn64 requires paged=True")
+        if num_kv_splits != 1 and (not gqa_pack_m or out_dtype != "bf16"):
+            # The split partials and op_combine use the packed row map and bf16 output.
             raise RuntimeError(
-                "conventional_bn64 requires paged=True and num_kv_splits=1"
+                "conventional_bn64 split-KV needs gqa_pack_m and bf16 output"
             )
         block_m = BN64_BLOCK_M
         dualwave_swp_enable_stagger = False
@@ -593,13 +596,10 @@ def _make_dualwave_swp_fp8_traits(
         if (
             body_variant != "conventional_bn64"
             or not paged
-            or num_kv_splits != 1
             or head_dim != 128
             or head_dim_v != 128
         ):
-            raise RuntimeError(
-                "gqa_pack_m requires paged single-pass D128 conventional_bn64"
-            )
+            raise RuntimeError("gqa_pack_m requires paged conventional_bn64 at D128")
         group = num_heads // num_kv_heads
         if group not in (1, 4, 8, 16):
             raise RuntimeError("gqa_pack_m supports GQA groups 1, 4, 8, and 16")
@@ -890,7 +890,10 @@ def _init_dualwave_thread_mapping(ctx):
     else:
         ctx.h_idx = fx.Int64(fx.block_idx.x)
         ctx.q_block_idx = fx.Int64(fx.block_idx.y)
-    if const_expr(traits.SPLITK):
+    if const_expr(traits.SPLITK and compact):
+        # The compact grid's y axis is the KV split.
+        ctx.split_idx = fx.Int32(fx.block_idx.y)
+    elif const_expr(traits.SPLITK):
         ctx.bz_idx = fx.Int64(fx.block_idx.z)
         ctx.batch_idx = ctx.bz_idx // traits.NUM_KV_SPLITS
         ctx.split_idx = ctx.bz_idx % traits.NUM_KV_SPLITS
@@ -1569,7 +1572,19 @@ class DualwaveFp8KernelContext:
             max_num_tiles = ((max_num_tiles + 1) // 2) * 2
             max_num_tiles = (max_num_tiles < 4).select(4, max_num_tiles)
         self.max_num_tiles = max_num_tiles
-        if const_expr(traits.SPLITK):
+        if const_expr(traits.SPLITK and _bn64_compact_grid(traits)):
+            # Even split of this q-block's tiles; bn64 takes any tile count, so splits past the end stay empty.
+            n_split = fx.Int32(traits.NUM_KV_SPLITS)
+            tiles_i32 = fx.Int32(max_num_tiles)
+            chunk = (tiles_i32 + n_split - fx.Int32(1)) // n_split
+            lo = self.split_idx * chunk
+            hi = lo + chunk
+            lo = (lo < tiles_i32).select(lo, tiles_i32)
+            hi = (hi < tiles_i32).select(hi, tiles_i32)
+            split_t0 = fx.Index(lo)
+            split_t_end = fx.Index(hi)
+            self.split_nonempty = None
+        elif const_expr(traits.SPLITK):
             chunk = (
                 (
                     (max_num_tiles + (traits.NUM_KV_SPLITS - 1)) // traits.NUM_KV_SPLITS
@@ -1605,12 +1620,16 @@ class DualwaveFp8KernelContext:
         self.split_t0 = split_t0
         self.split_t_end = split_t_end
         if const_expr(_bn64_compact_grid(traits) and traits.KV_SUBPAGES == 1):
-            # Tile 0's page list. An empty segment keeps page 0: tile 0's unconditional DMA then has an in-range base.
-            self.page0 = [
-                (fx.Int32(split_t_end) > fx.Int32(0)).select(
-                    self.page0_raw, fx.Int32(0)
-                )
-            ]
+            # An empty segment keeps page 0: tile 0's unconditional DMA then has an in-range base.
+            if const_expr(traits.SPLITK):
+                # A split's first tile is t0, not tile 0; the clamp keeps an empty split on page entry 0.
+                self.page0 = [self.page_id_smem(split_t0)]
+            else:
+                self.page0 = [
+                    (fx.Int32(split_t_end) > fx.Int32(0)).select(
+                        self.page0_raw, fx.Int32(0)
+                    )
+                ]
         elif const_expr(_bn64_compact_grid(traits)):
             self.page0 = self.page_ids(split_t0)
 

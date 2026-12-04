@@ -84,8 +84,8 @@ def build_flash_attn_dualwave_swp_fp8_module(
         )
     if head_dim_v is None:
         head_dim_v = head_dim
-    if paged and int(num_kv_splits) > 1:
-        raise NotImplementedError("paged split-K is not supported")
+    if paged and int(num_kv_splits) > 1 and body_variant != "conventional_bn64":
+        raise NotImplementedError("paged split-K is conventional_bn64 only")
     if out_dtype == "f16" and int(num_kv_splits) > 1:
         # The split-K combine packs and decodes bf16 partials.
         raise NotImplementedError("f16 output with split-K is not built yet")
@@ -202,7 +202,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         if const_expr(not BN64_SCALAR_SOFTMAX):
             ctx.init_descale()
         ctx.init_tile_bounds()
-        if const_expr(traits.BODY_VARIANT == "default"):
+        if const_expr(traits.BODY_VARIANT == "default" or SPLITK):
             ctx.init_workspace_io()
 
         return (
@@ -599,20 +599,34 @@ def build_flash_attn_dualwave_swp_fp8_module(
 
         # Unrolled by two over a unit-step pair counter: t0 is 0 (bn64 has no split-K), so pair halves read the
         # fixed LDS buffers 0 and 1. An odd leftover tile runs the dynamic body once.
-        n_pairs = fx.Int64(fx.arith.shrui(fx.Int32(t_main), fx.Int32(1)))
+        if const_expr(SPLITK):
+            # A split starts at t0 in LDS buffer 0, so the pair counter and buffer parity count from t0.
+            n_pairs = fx.Int64(fx.arith.shrui(fx.Int32(t_main - t0), fx.Int32(1)))
+            pair_lo = fx.Int64(0)
+            tail_lo = t0 + n_pairs * fx.Int64(2)
+        else:
+            n_pairs = fx.Int64(fx.arith.shrui(fx.Int32(t_main), fx.Int32(1)))
+            pair_lo = t0
+            tail_lo = n_pairs * fx.Int64(2)
+
+        def _buf_of(j):
+            if const_expr(SPLITK):
+                return fx.Int32(j - t0) % fx.Int32(2)
+            return fx.Int32(j) % fx.Int32(2)
+
         pair_results = init_args
-        for p, loop_args in range(t0, n_pairs, fx.Int64(1), init=init_args):
+        for p, loop_args in range(pair_lo, n_pairs, fx.Int64(1), init=init_args):
             j = fx.Int64(p) * fx.Int64(2)
+            if const_expr(SPLITK):
+                j = j + t0
             args = _fast_tile(j, list(loop_args), 0, 1, j == t0)
             args = _fast_tile(j + fx.Int64(1), args, 1, 0)
             pair_results = yield args
         init_args = list(pair_results)
         fast_results = init_args
-        for j, loop_args in range(
-            n_pairs * fx.Int64(2), t_main, fx.Int64(1), init=init_args
-        ):
+        for j, loop_args in range(tail_lo, t_main, fx.Int64(1), init=init_args):
             j = fx.Int64(j)
-            buf = fx.Int32(j) % fx.Int32(2)
+            buf = _buf_of(j)
             fast_results = yield _fast_tile(
                 j, loop_args, buf, fx.Int32(1) - buf, j == t0
             )
@@ -621,7 +635,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         loop_results = init_args
         for j, loop_args in range(t_main, t_end, fx.Int64(1), init=init_args):
             j = fx.Int64(j)
-            buf = fx.Int32(j) % fx.Int32(2)
+            buf = _buf_of(j)
             next_buf = fx.Int32(1) - buf
             _tile_top()
             pf = j + fx.Int64(1)
@@ -664,8 +678,12 @@ def build_flash_attn_dualwave_swp_fp8_module(
             (fx.Float32(l_row) > ctx.c_zero_f).select(inv_l_rcp, ctx.c_zero_f)
         )
         softmax_helper.scale_o(v_o, inv_l * ctx.vd_fp8)
-        # Paged has no LSE, so the epilogue needs neither m nor l.
-        output_store.store_final_o(v_o, q_row)
+        if const_expr(SPLITK):
+            # P = exp2(scale * s + nsm) folds the fp8 headroom into nsm, so -nsm is the split's log2 reference.
+            output_store.store_bn64_partial(v_o, q_row, loop_results[0], l_row)
+        else:
+            # Paged has no LSE, so the epilogue needs neither m nor l.
+            output_store.store_final_o(v_o, q_row)
 
     # BN128: two BLOCK_N=64 KV tiles per iteration, one merged softmax correction.
     @flyc.kernel(known_block_size=[BLOCK_SIZE, 1, 1])
@@ -1110,10 +1128,29 @@ def build_flash_attn_dualwave_swp_fp8_module(
                     "passthrough": passthrough_entries,
                 },
             ).launch(
-                grid=(num_workgroups, 1, 1),
+                grid=(num_workgroups, NUM_KV_SPLITS, 1),
                 block=(BLOCK_SIZE, 1, 1),
                 stream=stream,
             )
+            if const_expr(SPLITK):
+                # Rows are (token, head) of each sequence up to seq_len (max_seqlen_q); one sequence per y block.
+                combine_blocks = (
+                    NUM_HEADS_Q * fx.Index(seq_len) + (COMBINE_ROWS_PER_BLOCK - 1)
+                ) // COMBINE_ROWS_PER_BLOCK
+                flash_attn_splitk_combine_kernel(
+                    O,
+                    Workspace,
+                    CuSeqQ,
+                    LSE,
+                    batch_size,
+                    seq_len,
+                    stride_q_n,
+                    lse_stride_h,
+                ).launch(
+                    grid=(combine_blocks, fx.Index(batch_size), 1),
+                    block=(COMBINE_BLOCK, 1, 1),
+                    stream=stream,
+                )
 
         launch_flash_attn_dualwave_swp = launch_flash_attn_dualwave_swp_paged_bn64
 
