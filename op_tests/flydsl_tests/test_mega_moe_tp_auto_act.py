@@ -81,7 +81,8 @@ def test_bf16_faster_prefix(monkeypatch, tmp_path):
 
 
 def test_bf16_comm_rows_first(monkeypatch, tmp_path):
-    """bf16 comm reads the <mode>_bf16 rows first, as the small engine does."""
+    """bf16 comm reads each format's <mode>_bf16 rows first, as its engine does, and falls
+    back to the <mode> rows per format."""
     path = tmp_path / "sm.csv"
     _write(
         path,
@@ -94,6 +95,17 @@ def test_bf16_comm_rows_first(monkeypatch, tmp_path):
     )
     assert _layer(monkeypatch, path)._a16_tuned_max(None) == 0
     assert _layer(monkeypatch, path, comm_dtype="fp8")._a16_tuned_max(None) == 9
+    # ar_bf16 holds fp4 rows only: bf16 from ar (40.0) against ar_bf16 fp4 (45.0)
+    path2 = tmp_path / "sm2.csv"
+    _write(
+        path2,
+        [
+            ("ar", "fp4", 8, 50.0),
+            ("ar", "bf16", 8, 40.0),
+            ("ar_bf16", "fp4", 8, 45.0),
+        ],
+    )
+    assert _layer(monkeypatch, path2)._a16_tuned_max(None) == 9
 
 
 def test_no_rows_keeps_256(monkeypatch, tmp_path):

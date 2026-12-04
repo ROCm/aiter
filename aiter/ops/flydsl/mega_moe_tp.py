@@ -412,8 +412,8 @@ class MegaMoeTP:
     def _a16_tuned_max(self, device) -> int:
         """(act_dtype "auto", a16_max_tokens None) the global tokens below which a16w4 runs:
         past the largest tuned batch up to which every tuned batch of the small-M table
-        (this shape and comm mode, the bf16-comm rows first) has its bf16 row faster than
-        its fp4 one (a batch between two tuned ones takes the larger one's row); 256 when
+        (this shape and comm mode, each format's rows as its engine reads them) has its
+        bf16 row faster than its fp4 one (a batch between two tuned ones takes the larger one's row); 256 when
         the table has no fp4 or no bf16 rows of them. E.g. MiniMax-M3.1 TP4 ar: fp4 is
         faster from 8 tokens on (44.0 vs 51.8 us), so 0: a4w4 for every batch."""
         cfg = self.cfg
@@ -426,16 +426,16 @@ class MegaMoeTP:
             "tp": cfg.world_size,
         }
         path = AITER_CONFIGS.AITER_CONFIG_MEGA_MOE_TP_SM_FILE
-        # (as the small engine looks its rows up: bf16 comm's own rows first)
+        # each engine's rows as it looks them up itself (_sm_tuned_row): with bf16 comm
+        # the <mode>_bf16 rows of its activation format first, else the <mode> ones
         modes = [cfg.comm_mode + "_bf16"] if cfg.comm_dtype == "bf16" else []
-        for mode in modes + [cfg.comm_mode]:
-            rows = {
-                act: tuned_rows(path, {**key, "comm_mode": mode, "act": act}, "tot")
-                for act in ("fp4", "bf16")
-            }
-            if rows["fp4"] and rows["bf16"]:
-                break
-        else:
+        rows = {}
+        for act in ("fp4", "bf16"):
+            for mode in modes + [cfg.comm_mode]:
+                rows[act] = tuned_rows(path, {**key, "comm_mode": mode, "act": act}, "tot")
+                if rows[act]:
+                    break
+        if not (rows["fp4"] and rows["bf16"]):
             return 256
         a16_max = 0
         for tot in sorted(set(rows["fp4"]) | set(rows["bf16"])):
