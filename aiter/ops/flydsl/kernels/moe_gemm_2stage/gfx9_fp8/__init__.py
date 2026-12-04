@@ -7,11 +7,13 @@ from .gemm1 import compile_moe_gemm1
 from .gemm2 import compile_moe_gemm2
 from .moe_reduce import sorted_sum
 from .quant import (
+    absmax_workgroups,
     flydsl_absmax,
     flydsl_quant_per_tensor,
 )
 
 __all__ = [
+    "absmax_workgroups",
     "compile_gemm",
     "compile_moe_gemm1",
     "compile_moe_gemm2",

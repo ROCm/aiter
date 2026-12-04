@@ -45,6 +45,7 @@ from aiter.ops.flydsl.fused_moe_gfx942 import (
     Config,
     _gateup_output,
     _Problem,
+    _quant_per_tensor,
     get_tune_space,
 )
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
@@ -414,6 +415,30 @@ def test_gelu_doweight_dispatch():
             finally:
                 get_2stage_cfgs.cache_clear()
                 AITER_CONFIGS.get_config_file.cache_clear()
+
+
+def test_quant_per_tensor():
+    """The per-tensor quantization of the prefill path against torch: the scale
+    bit for bit, and codes that dequantize to the input within one FP8 step,
+    for one workgroup and many, with and without a row count."""
+    dtype = dtypes.fp8
+    fmax = torch.finfo(dtype).max
+    torch.manual_seed(0)
+    for rows, cols, magnitude in (
+        (1, 2048, 1.0),
+        (7, 4096, 30.0),
+        (513, 320, 1e-3),
+        (2048, 7168, 2.0),
+        (5, 8, 0.0),
+    ):
+        x = (torch.randn(rows, cols) * magnitude).to(dtypes.bf16)
+        for num_rows in (None, torch.tensor([max(1, rows // 2)], dtype=torch.int32)):
+            valid = x if num_rows is None else x[: int(num_rows)]
+            expected = valid.float().abs().amax().reshape(1) / fmax
+            codes, scale = _quant_per_tensor(x, quant_dtype=dtype, num_rows=num_rows)
+            assert torch.equal(scale, expected), (rows, cols, magnitude)
+            error = (codes[: valid.shape[0]].float() * scale - valid.float()).abs()
+            assert bool((error <= valid.float().abs() / 16 + scale).all())
 
 
 def route(hidden, experts, topk, routing):
@@ -964,6 +989,7 @@ def main():
     test_config_strings()
     test_num_local_tokens_dispatch()
     test_gelu_doweight_dispatch()
+    test_quant_per_tensor()
     summarize(
         "Compact task table",
         [
