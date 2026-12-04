@@ -3,6 +3,7 @@
 
 import argparse
 import itertools
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -142,18 +143,33 @@ def check_supported():
 def check_router_topk_gating():
     """``aiter.router_topk_gating`` is the fused launch where it takes the call,
     else ``tgemm.mm`` + ``topk_gating`` (another expert count, fp32 logits,
-    another GPU): bit for bit either way."""
+    another GPU): bit for bit either way.
+
+    The unfused side is checked on one GEMM launch's logits, handed to both
+    sides: a tuned split-K GEMM can add its partial sums with atomics, so two
+    launches of it need not agree bit for bit (gfx950, N=128 K=6144 at M=33:
+    the M=48 row, a FlyDSL hgemm with ks8 and bf16 packed atomic adds). The
+    GEMM call itself is checked: its operands and its logits dtype."""
     for n, otype in ((E, None), (96, None), (E, torch.float32)):
         x, w, bias, _ = make_inputs(33, n, 6144, "rand")
         tw = torch.empty(33, 4, dtype=torch.float32)
         ti = torch.empty(33, 4, dtype=torch.int32)
-        aiter.router_topk_gating(
-            tw, ti, x, w, bias, True, 1.0, "sigmoid", logits_dtype=otype
-        )
         if otype is None and flydsl_moe_router_topk_supported(x, w, 4, bias):
+            aiter.router_topk_gating(
+                tw, ti, x, w, bias, True, 1.0, "sigmoid", logits_dtype=otype
+            )
             want = flydsl_moe_router_topk(x, w, 4, bias)
         else:
-            want = run_unfused(x, w, 4, bias, None, True, 1.0, otype or x.dtype)
+            ltype = otype or x.dtype
+            logits = tgemm.mm(x, w, None, otype=ltype)
+            with mock.patch.object(tgemm, "mm", return_value=logits) as mm:
+                aiter.router_topk_gating(
+                    tw, ti, x, w, bias, True, 1.0, "sigmoid", logits_dtype=otype
+                )
+                ((args, kwargs),) = mm.call_args_list
+                assert args[0] is x and args[1] is w, (n, otype)
+                assert kwargs.get("otype") == ltype, (n, otype, kwargs)
+                want = run_unfused(x, w, 4, bias, None, True, 1.0, ltype)
         assert torch.equal(tw, want[0]) and torch.equal(ti, want[1]), (n, otype)
 
 
