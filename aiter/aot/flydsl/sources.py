@@ -60,6 +60,12 @@ ENV_NOT_CODE = frozenset(
         "AITER_GPU_ARCHS",
         "CU_NUM",
         "AITER_AOT_REPLAY",
+        # chip_info.get_num_xcds' replay override, read through chip_info.py
+        # (a common source). A kernel that sizes itself by the XCD count takes
+        # it as a factory argument (NUM_XCDS), which is its key; the variable
+        # stays here and is not declared in the cache's env, since replay sets
+        # it and inference leaves it unset, which would split the disk key.
+        "AITER_NUM_XCDS",
         # Read by dispatch helpers of moe_common.py (which kernels import
         # for GateMode): what they choose reaches a kernel as a factory
         # argument (the output dtype, the SwiGLU limit), which is its key.
@@ -397,6 +403,13 @@ AOT_CACHES = {
     "chunk_gated_delta_h": {
         "sources": (
             "kernels/gdr_prefill/chunk_gated_delta_h.py",
+            "kernels/gdr_common.py",
+        ),
+        "env": ("FLYDSL_K5_OPT_BV",),
+    },
+    "chunk_gdn_carry": {
+        "sources": (
+            "kernels/gdr_prefill/chunk_gdn_carry_gfx950.py",
             "kernels/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
