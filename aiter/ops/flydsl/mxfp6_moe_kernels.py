@@ -271,12 +271,16 @@ def _launch_gemm(
         )
     # A rows and one expert's weights are addressed by 32-bit buffer offsets (descriptor
     # range 2^32 - 1, grouped-DMA bases up to 3 KB lower): past that they wrap and read
-    # wrong rows, so refuse
-    if a_rows.nbytes + 4096 > 2**32 or b_frags.nbytes // E + 4096 > 2**32:
+    # wrong rows, so refuse. Padded rows are read as _pad_rows lays them out: 128 B per
+    # K step instead of 96 B
+    a_bytes = a_rows.nbytes
+    if config.pad_rows:
+        a_bytes = a_rows.nbytes // (K * 3 // 4) * K
+    if a_bytes + 4096 > 2**32 or b_frags.nbytes // E + 4096 > 2**32:
         raise ValueError(
-            f"A rows ({a_rows.nbytes} B) and one expert's weights "
-            f"({b_frags.nbytes // E} B) must stay below 4 GiB - 4 KiB: the kernel "
-            "addresses them with 32-bit buffer offsets"
+            f"A rows ({a_bytes} B{' padded' if config.pad_rows else ''}) and one "
+            f"expert's weights ({b_frags.nbytes // E} B) must stay below "
+            "4 GiB - 4 KiB: the kernel addresses them with 32-bit buffer offsets"
         )
     # every tile of the grid is written whole
     rows, n_out = m_tiles * config.route_m, N // 2 if stage1 else N

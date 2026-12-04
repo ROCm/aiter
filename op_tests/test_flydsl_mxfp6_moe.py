@@ -910,15 +910,33 @@ def test_h_layout(hidden, inter, experts, topk, tokens, afmt):
         odd = dataclasses.replace(config.stage2, tile_m=config.stage2.tile_m + 16)
         got["tile of 16 rows more refused"] = _refused(s2, **{**stage2, "config": odd})
         # 32-bit buffer offsets: the rows must stay below 4 GiB - 4 KiB
-        big = {**stage1, "x_rows": _empty(2**32 - 4095)}
+        unpadded = {
+            **stage1,
+            "config": dataclasses.replace(stage1["config"], pad_rows=False),
+        }
+        big = {**unpadded, "x_rows": _empty(2**32 - 4095)}
         got["rows of 4 GiB - 4 KiB + 1 refused"] = _refused(s1, **big)
+        # padded 6-bit rows are read as 128 B per K step, 4/3 of the gathered rows
+        padded = {
+            **stage1,
+            "config": dataclasses.replace(stage1["config"], pad_rows=True),
+        }
+        limit = (2**32 - 4096) // hidden
+        if six:
+            big = {**padded, "x_rows": _empty((limit + 1) * (hidden * 3 // 4))}
+            got["rows padded past 4 GiB - 4 KiB refused"] = _refused(s1, **big)
         # both stages run on the routing tiles of the config
         other = dataclasses.replace(config, route_m=384 - m)
         got["stages on other routing tiles refused"] = _refused(op, other)
         got["no kernel picked by a refused call"] = not calls
         # ... and the largest rows are taken
-        big = {**stage1, "x_rows": _empty(2**32 - 4096)}
+        big = {**unpadded, "x_rows": _empty(2**32 - 4096)}
         got["rows of 4 GiB - 4 KiB taken"] = not _refused(s1, **big) and len(calls) == 1
+        if six:
+            big = {**padded, "x_rows": _empty(limit * (hidden * 3 // 4))}
+            got["rows padded to 4 GiB - 4 KiB taken"] = (
+                not _refused(s1, **big) and len(calls) == 2
+            )
     bad = [k for k, v in got.items() if not v]
     assert not bad, f"h layout contract, {afmt}: {bad}"
     return {"gfx": SUPPORTED_GFX[0], "checks": len(got), "err": float(len(bad))}
