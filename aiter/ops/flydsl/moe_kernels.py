@@ -2173,6 +2173,9 @@ def _flydsl_moe_stage1_impl(
             _grid_y,
         )
 
+    # get_num_xcds reads the current device; the launch uses a's.
+    with torch.cuda.device(a.device):
+        num_xcds = get_num_xcds()
     compile_kwargs = {
         "model_dim": model_dim,
         "inter_dim": inter_dim,
@@ -2197,7 +2200,7 @@ def _flydsl_moe_stage1_impl(
         "enable_bias": kernel_bias is not None,
         "a_scale_one": a_scale_one,
         "xcd_swizzle": xcd_swizzle,
-        "num_xcds": get_num_xcds(),
+        "num_xcds": num_xcds,
         "k_wave": k_wave,
     }
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
@@ -2754,8 +2757,11 @@ def _flydsl_moe_stage2_impl(
             m_blocks,
         )
 
+    # get_num_xcds reads the current device; the launch uses inter_states'.
+    with torch.cuda.device(inter_states.device):
+        num_xcds = get_num_xcds()
     exe = _compile_kernel(
-        num_xcds=get_num_xcds(),
+        num_xcds=num_xcds,
         model_dim=model_dim,
         inter_dim=inter_dim,
         experts=E,

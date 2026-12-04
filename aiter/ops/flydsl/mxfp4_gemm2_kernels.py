@@ -152,6 +152,10 @@ def flydsl_mxfp4_gemm2(
         BK=BK,
     )
     epilog = _epilog_of(atomic, mxfp4out, cshuffle)
+    if num_xcds is None:
+        # get_num_xcds reads the current device; the launch uses flat_out's.
+        with torch.cuda.device(flat_out.device):
+            num_xcds = get_num_xcds()
     launch = _get_compiled_mxfp4_gemm2_port(
         BM,
         use_nt,
@@ -163,7 +167,7 @@ def flydsl_mxfp4_gemm2(
         BN,
         BK,
         xcd_swizzle,
-        get_num_xcds() if num_xcds is None else num_xcds,
+        num_xcds,
         get_cu_num() if num_cu is None else num_cu,
         use_valid_token_count,
     )

@@ -267,6 +267,10 @@ def flydsl_mxfp4_gemm1(
     if hidden_row_stride_bytes is None:
         hidden_row_stride_bytes = hidden_states.stride(0) * hidden_states.element_size()
 
+    if num_xcds is None:
+        # get_num_xcds reads the current device; the launch uses a_quant's.
+        with torch.cuda.device(a_quant.device):
+            num_xcds = get_num_xcds()
     launch = _get_compiled_mxfp4_gemm1_port(
         BM,
         use_nt,
@@ -290,7 +294,7 @@ def flydsl_mxfp4_gemm1(
         num_waves,
         k_wave,
         bf16_act_quant,
-        get_num_xcds() if num_xcds is None else num_xcds,
+        num_xcds,
     )
     grid = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)
     _moe_kernels._run_compiled(

@@ -394,7 +394,7 @@ def _as_i8(t: Tensor) -> Tensor:
     return t.view(torch.int8) if "float8" in str(t.dtype) else t
 
 
-def _default_xcd(m_rows: int, block_m: int, head_tiles: int) -> int:
+def _default_xcd(m_rows: int, block_m: int, head_tiles: int, num_xcds: int) -> int:
     """Pick xcd_swizzle -- the ``wgm`` of the XCD tile remap -- from the row count."""
     # The ladder below is calibrated for one tile per head. A split head puts
     # several workgroups on every gathered row, so the remap has to hold a row's
@@ -408,7 +408,7 @@ def _default_xcd(m_rows: int, block_m: int, head_tiles: int) -> int:
         return 2
     if num_pid_m <= 64:
         return 4
-    return get_num_xcds()
+    return num_xcds
 
 
 def gather_kv_b_proj_flydsl(
@@ -524,13 +524,16 @@ def gather_kv_b_proj_flydsl(
     if scale.dtype != torch.float32:
         scale = scale.to(torch.float32)
 
+    # get_num_xcds reads the current device; the launch uses k_buffer's.
+    with torch.cuda.device(k_buffer.device):
+        num_xcds = get_num_xcds()
     head_tiles = _default_head_tiles(nope, v_dim)
     if block_m is None:
         block_m = _default_block_m(
             block_n_of(nope, v_dim, head_tiles), n_heads * head_tiles, m_rows
         )
     if xcd_swizzle is None:
-        xcd_swizzle = _default_xcd(m_rows, block_m, head_tiles)
+        xcd_swizzle = _default_xcd(m_rows, block_m, head_tiles, num_xcds)
 
     # The config half already ran in `_unsupported_reason`; this is here for
     # `m_rows`, which only exists once `num_tokens` is resolved.
@@ -553,7 +556,7 @@ def gather_kv_b_proj_flydsl(
         head_tiles=int(head_tiles),
         waves_per_eu=int(waves_per_eu),
         xcd_swizzle=int(xcd_swizzle),
-        num_xcds=get_num_xcds(),
+        num_xcds=num_xcds,
         weight_preshuffle=bool(weight_preshuffle),
         per_row_scale=bool(per_row_scale),
         # This cache's own extent, as its own compile-time variant. The two

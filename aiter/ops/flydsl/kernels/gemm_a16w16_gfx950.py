@@ -1752,7 +1752,10 @@ def gemm_a16w16(
         assert bias.shape[0] == n
         assert bias.dtype == a.dtype
 
-    kwargs.setdefault("num_xcds", get_num_xcds())
+    if "num_xcds" not in kwargs:
+        # get_num_xcds reads the current device; the launch uses a's.
+        with torch.cuda.device(a.device):
+            kwargs["num_xcds"] = get_num_xcds()
     param = make_gemm_a16w16_param_and_validate(m, n, k, kwargs)
     assert param is not None, "unsupported gemm_a16w16_gfx950 shape/config"
     semaphore, signal = get_split_k_buffers(stream, device, split_k)
