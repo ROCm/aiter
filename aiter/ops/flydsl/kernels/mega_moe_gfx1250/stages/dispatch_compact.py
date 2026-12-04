@@ -148,20 +148,40 @@ def _compact_gemm_tiles(
         bound = config.max_recv if recv_bound is None else int(recv_bound)
         tile_m = max(tile_m, s1f_prefill_tile(config, bound))
         if lds_cap:
-            tile_m = _s1f_plan_lds_tile(config, tile_m, bound)
+            tile_m = _s1f_plan_lds_tile(config, tile_m, tile_m2, bound)
     return int(tile_m), int(tile_m2), int(m_warp2), _select_tdm_b_th(b_th)
 
 
 _OVERRIDE_LOGGED: set = set()
 
-#: Stage-1 GEMM1 tiles (``s1f_ctl._S1F_VARIANTS``) the LDS cap may raise to.
-_S1F_PLAN_TILES = (16, 32, 64, 128, 256)
 _LDS_WARNED: set = set()
 
 
-def _s1f_plan_lds_tile(config: "MegaMoEConfig", tile_m: int, bound: int) -> int:
-    """``tile_m``, or the smallest stage-1 tile above it that is a multiple of it,
-    whose ``tdm_compact_plan`` fits in LDS.
+def _lds_raise_candidates(tile_m: int, tile_m2: int, variants) -> tuple:
+    """GEMM1 tiles the LDS cap may resolve a step to, in the order it tries them.
+
+    The step's own tile comes first and is never dropped: a tile whose plan fits
+    stays as the CSV row (or the prefill widening) gave it, whether or not it is
+    a stage-1 variant. After it come the stage-1 tiles above it, and only those
+    that keep the step consistent: fused_moe clamps the row's ``tile_m`` /
+    ``tile_m2`` to the plan alignment ``max(GEMM1 tile, tile_m2)`` and rejects
+    an alignment either does not divide, so a candidate has to leave that
+    alignment a multiple of both.
+    """
+    tile_m, tile_m2 = int(tile_m), int(tile_m2)
+    out = [tile_m]
+    for cand in sorted(int(v) for v in variants):
+        align = max(cand, tile_m2)
+        if cand > tile_m and align % tile_m == 0 and align % tile_m2 == 0:
+            out.append(cand)
+    return tuple(out)
+
+
+def _s1f_plan_lds_tile(
+    config: "MegaMoEConfig", tile_m: int, tile_m2: int, bound: int
+) -> int:
+    """``tile_m``, or the smallest stage-1 tile above it (see
+    ``_lds_raise_candidates``) whose ``tdm_compact_plan`` fits in LDS.
 
     The S1F plan keeps one t2e entry per flag tile (``s1f_flag_m`` rows) of the
     arena, so at EP16 decode (arena 16 x 16384 rows) a 16-row tile needs ~420 KiB
@@ -178,7 +198,7 @@ def _s1f_plan_lds_tile(config: "MegaMoEConfig", tile_m: int, bound: int) -> int:
         compact_plan_lds_limit,
         compact_row_capacity,
     )
-    from ..s1f_ctl import read_s1f_mode
+    from ..s1f_ctl import _S1F_VARIANTS, read_s1f_mode
     from ..s1f_stage1 import s1f_flag_m
 
     if not read_s1f_mode():
@@ -198,18 +218,12 @@ def _s1f_plan_lds_tile(config: "MegaMoEConfig", tile_m: int, bound: int) -> int:
         max_recv=config.max_recv,
         topk=topk,
         experts_per_rank=epr,
-        tile_m=max(_S1F_PLAN_TILES),
+        tile_m=max(_S1F_VARIANTS),
     )
     limit = compact_plan_lds_limit()
     need = 0
-    # The step's own tile first: it need not be a stage-1 variant (a 96-row
-    # CSV tile) and must stay as it is when its plan fits. A raise only goes
-    # to a multiple of it, which the GEMM2 tile and the plan alignment divide.
     tile_m = int(tile_m)
-    cands = (tile_m,) + tuple(
-        t for t in _S1F_PLAN_TILES if t > tile_m and t % tile_m == 0
-    )
-    for cand in cands:
+    for cand in _lds_raise_candidates(tile_m, tile_m2, _S1F_VARIANTS):
         need = max(
             compact_plan_lds_bytes(
                 npes=npes,
