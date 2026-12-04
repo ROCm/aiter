@@ -316,7 +316,17 @@ class PullAllReduceRMSNorm:
           * The device is synchronized first, so replays still in flight finish before their mappings go away.
           * Kept: this rank's flag buffer, the peers' flag buffers (``_peer_bases``) and the call counts
             (``_counts``). They are the cross-rank handshake state, which must keep counting in step with the peers
-            across captures; resetting them on one rank would desynchronize it from the others.
+            across captures; resetting them on one rank would desynchronize it from the others. The counts are indexed
+            by flag domain and payload row (``rw < MAX_ROWS``), not by table row. Every call updates the same entries
+            on every rank, and a wait compares the flag word a peer wrote with a target derived from this rank's
+            count + 1 (signed difference, so the counts may wrap). Zeroing the counts,
+            even on every rank, while the flag words still hold the values of earlier calls would let a wait pass
+            before the peer arrives. Kept as they are, they are in the same state as for a second capture without a
+            release, the path ``capture()`` has always allowed.
+          * Restarting the table at row 0 needs no agreement between ranks: the table is local to this rank (a peer
+            never reads it), a kernel reads only the row whose address its launch recorded at capture, and
+            ``register_graph_buffers`` pairs the ranks' calls by their order within one capture, not by row number.
+            The rows only have to be free of live graphs, which the first point above requires.
           * A no-op when nothing is registered and after ``close()``.
         """
         if self._capturing:
