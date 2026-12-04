@@ -23,6 +23,12 @@ from typing import Any
 CONTEXT = "Aiter Heavy CI Status"
 AITER_TEST_WORKFLOW = "Aiter Test"
 AITER_TEST_GATE_JOB = "Aiter Test Gate"
+HEAVY_SUCCESS_JOB_NAMES = {"Standard Test Results"}
+HEAVY_SUCCESS_JOB_PREFIXES = (
+    "build_aiter_wheels",
+    "Standard Tests (1 GPU)",
+    "Multi-GPU Tests (8 GPU)",
+)
 PR_EVENTS = {"pull_request", "pull_request_review"}
 BLOCKED_REVIEW_STATES = {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}
 MAX_PAGES = 30
@@ -169,6 +175,18 @@ def aiter_test_runs(api: GitHub, head_sha: str) -> list[dict[str, Any]]:
     )
 
 
+def has_successful_heavy_job(jobs: list[dict[str, Any]]) -> bool:
+    for job in jobs:
+        if job.get("status") != "completed" or job.get("conclusion") != "success":
+            continue
+        name = job.get("name") or ""
+        if name in HEAVY_SUCCESS_JOB_NAMES or name.startswith(
+            HEAVY_SUCCESS_JOB_PREFIXES
+        ):
+            return True
+    return False
+
+
 def evaluate_status(api: GitHub, number: int) -> tuple[str, str, str, str]:
     pr = api.request(f"pulls/{number}")
     files = api.pages(f"pulls/{number}/files")
@@ -206,7 +224,9 @@ def evaluate_status(api: GitHub, number: int) -> tuple[str, str, str, str]:
                 return "pending", "Aiter heavy CI is running", run_url, head_sha
             conclusion = job.get("conclusion")
             if conclusion == "success":
-                return "success", "Aiter heavy CI passed", run_url, head_sha
+                if has_successful_heavy_job(jobs):
+                    return "success", "Aiter heavy CI passed", run_url, head_sha
+                continue
             if conclusion == "cancelled":
                 cancelled_url = cancelled_url or run_url
                 continue
