@@ -814,33 +814,13 @@ def test_gfx950_staged_b_capacity_matches_torch(kid, m, k, _gfx950_device):
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "kid,n,k",
-    [
-        (0, 256, 384),  # 4wave_pin_agpr CO: an x_scale of three bytes at M = 1
-        (0, 256, 2176),  # ... and a second scale panel
-        (6, 512, 384),  # 4wave_pin_agpr CO, grouped-M tile order
-        (8, 256, 2176),
-        (13, 256, 384),  # b_vgpr CO, short-K kernel
-        (13, 256, 2176),  # b_vgpr CO, normal kernel
-        (2566, 256, 384),  # m_repeat
-        (2566, 256, 2048),
-        (6979, 128, 768),  # direct_b, 4-row scale vectors
-        (6979, 128, 2304),
-        (7918, 128, 384),  # direct_b, 16-row scale vectors
-        (7918, 128, 1536),
-    ],
-)
-@pytest.mark.parametrize("m", (1, 2, 3, 5, 97, 255, 257, 260))
-def test_gfx950_padded_m_kids_match_torch_at_any_m(kid, n, k, m, _gfx950_device):
-    """A padded-M pipeline is exact at an M that is not a multiple of its tile, of its
-    16-row x_scale vector or of four. The column-major x_scale ends inside a dword
-    when M % 4 != 0; poison follows every tensor so that neither a row past M nor a
-    byte past the x_scale reaches a valid row, and nothing is written past Y."""
+def _exact_mxscale_case(m, n, k, seed, device):
+    """Operands whose GEMM is exact in fp32 (signs times powers of two), each in a
+    backing buffer with poison behind it: fp8 A, shuffled B, the column-major 1 x 128
+    x_scale bytes, the 128 x 128 w_scale bytes, Y, Y's backing and the reference."""
     from aiter.ops.shuffle import shuffle_weight
 
-    device = _gfx950_device
-    generator = torch.Generator(device=device).manual_seed(kid + m + k)
+    generator = torch.Generator(device=device).manual_seed(seed)
     groups = k // 128
     x = (torch.randint(0, 2, (m, k), device=device, generator=generator) * 2 - 1).to(
         torch.float32
@@ -868,21 +848,110 @@ def test_gfx950_padded_m_kids_match_torch_at_any_m(kid, n, k, m, _gfx950_device)
         (m * n + 4096,), float("nan"), device=device, dtype=torch.bfloat16
     )
     y_backing[m * n :] = -7.0
-    y = y_backing[: m * n].view(m, n)
-    actual = opus_gemm(
+    return (
         x_backing[: m * k].view(m, k),
         shuffle_weight(w.to(torch.float8_e4m3fn), layout=(16, 16)),
+        scale_backing[: m * groups],
+        (b_exp + 127).to(torch.uint8),
+        y_backing[: m * n].view(m, n),
+        y_backing,
+        reference,
+    )
+
+
+@pytest.mark.parametrize(
+    "kid,n,k",
+    [
+        (0, 256, 384),  # 4wave_pin_agpr CO: an x_scale of three bytes at M = 1
+        (0, 256, 2176),  # ... and a second scale panel
+        (6, 512, 384),  # 4wave_pin_agpr CO, grouped-M tile order
+        (8, 256, 2176),
+        (13, 256, 384),  # b_vgpr CO, short-K kernel
+        (13, 256, 2176),  # b_vgpr CO, normal kernel
+        (2566, 256, 384),  # m_repeat
+        (2566, 256, 2048),
+        (6979, 128, 768),  # direct_b, 4-row scale vectors
+        (6979, 128, 2304),
+        (7918, 128, 384),  # direct_b, 16-row scale vectors
+        (7918, 128, 1536),
+    ],
+)
+@pytest.mark.parametrize("m", (1, 2, 3, 5, 97, 255, 257, 260))
+def test_gfx950_padded_m_kids_match_torch_at_any_m(kid, n, k, m, _gfx950_device):
+    """A padded-M pipeline is exact at an M that is not a multiple of its tile, of its
+    16-row x_scale vector or of four. The column-major x_scale ends inside a dword
+    when M % 4 != 0; poison follows every tensor so that neither a row past M nor a
+    byte past the x_scale reaches a valid row, and nothing is written past Y."""
+    x, w, x_scale, w_scale, y, y_backing, reference = _exact_mxscale_case(
+        m, n, k, kid + m + k, _gfx950_device
+    )
+    actual = opus_gemm(
+        x,
+        w,
         y,
         family="a8w8_blockscale_bpreshuffle",
         layout="bpreshuffle",
         kid=kid,
-        x_scale=scale_backing[: m * groups].view(groups, m).T,
-        w_scale=(b_exp + 127).to(torch.uint8),
+        x_scale=x_scale.view(k // 128, m).T,
+        w_scale=w_scale,
     )
-    torch.cuda.synchronize(device)
+    torch.cuda.synchronize(_gfx950_device)
     assert actual is y
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     assert (y_backing[m * n :] == -7.0).all().item(), "wrote past the last row of Y"
+
+
+@pytest.mark.parametrize(
+    "kid,row_m,n,k,ms",
+    [
+        # A row's kernel runs every M the padded-M lookup sends it: above the row
+        # below, odd, and one off its tile and 16-row boundaries.
+        (0, 16384, 256, 384, (8193, 9217, 12287, 16369, 16383)),  # 4wave_pin_agpr
+        (6, 16384, 512, 384, (8193, 12289, 16367, 16383)),  # ... grouped-M order
+        (13, 16384, 256, 2176, (8193, 8255, 12001, 16383)),  # b_vgpr CO
+        (2566, 16384, 256, 2048, (8193, 9215, 16371, 16383)),  # m_repeat
+        (3547, 4096, 128, 768, (2049, 3007, 4081, 4095)),  # b_vgpr_overlap
+        (6979, 1024, 128, 768, (513, 767, 1009, 1023)),  # direct_b
+        (8279, 1024, 128, 384, (513, 801, 1007, 1023)),  # staged_b
+    ],
+)
+def test_gfx950_tuned_row_runs_its_padded_m_range(
+    kid, row_m, n, k, ms, _gfx950_device, _mxscale_csv, monkeypatch
+):
+    """The public GEMM looks an untuned M up at the next tuned M. The row's OPUS
+    kernel must then run the real M, exactly, rather than fall back to FlyDSL."""
+    from aiter import dtypes
+    from aiter.ops import gemm_op_a8w8 as op
+    from aiter.ops import opus
+
+    cu_num = torch.cuda.get_device_properties(_gfx950_device).multi_processor_count
+    _mxscale_csv((row_m, n, k), kid, cu_num)
+    calls = []
+    original = opus.opus_gemm
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs["kid"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(opus, "opus_gemm", capture)
+    for m in ms:
+        assert op.get_mxscale_bpreshuffle_config(m, n, k, "128x128")["kernelId"] == kid
+        x, w, x_scale, w_scale, y, y_backing, reference = _exact_mxscale_case(
+            m, n, k, kid + m, _gfx950_device
+        )
+        calls.clear()
+        actual = op.gemm_a8w8_blockscale_bpreshuffle(
+            x,
+            w,
+            x_scale.view(m, k // 128).view(dtypes.fp8_e8m0),
+            w_scale.view(dtypes.fp8_e8m0),
+            dtype=dtypes.bf16,
+            out=y,
+        )
+        torch.cuda.synchronize(_gfx950_device)
+        assert calls == [kid], (m, calls)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0, msg=f"M={m}")
+        assert (y_backing[m * n :] == -7.0).all().item(), f"M={m} wrote past Y"
 
 
 @pytest.mark.parametrize(
