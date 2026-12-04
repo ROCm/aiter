@@ -17,6 +17,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8 import (
 )
 from aiter.ops.triton.attention.pa_decode_sparse import (
     _PREFILL_MIN_ROWS,
+    _TRITON_GE_38,
     _as_int32_contiguous_1d,
     _check_epilogue,
     _launch_splits,
@@ -800,8 +801,9 @@ def sparse_mla_fwd(
         skip_reduce: with split-K active, return (part_acc, part_m, part_l)
             instead of launching the combine.
         has_invalid: index stream carries masked slot ids. Default False.
-            Flat fp8_scalar pools on gfx950 mask negative and out-of-pool ids
-            in the fp8 fast path. Other layouts keep the generic path.
+            Flat fp8_scalar pools on gfx950 with Triton >= 3.8 mask negative
+            and out-of-pool ids in the fp8 fast path. Other layouts and older
+            Triton versions keep the generic path.
         attn_sink: optional [H] f32 per-head sink: exp(sink) joins the softmax
             denominator (and the LSE) as a virtual key. None means no sink,
             which is not the same as a zero sink.
@@ -988,6 +990,7 @@ def sparse_mla_fwd(
     # Custom kernel for better performance
     if (
         arch == "gfx950"
+        and _TRITON_GE_38
         and fmt == "fp8_scalar"
         and fp8_dots
         and not skip_reduce

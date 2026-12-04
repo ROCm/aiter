@@ -442,7 +442,16 @@ def qk_halves(cfg, kvt, qc):
 
 
 @gluon.jit
-def tile_scores(cfg, kvt, ropet, q, k0, end, bias):
+def scale_masked_scores(scores, scale, bias):
+    scale = gl.broadcast(scale[:, None], scores)[0]
+    bias = bias.load(gl.SliceLayout(0, scores.type.layout))
+    bias = gl.broadcast(bias[None, :], scores)[0]
+    # Keep the MFMA result dependency visible to LLVM.
+    return gl.fma(scores, scale, bias)
+
+
+@gluon.jit
+def tile_scores(cfg, kvt, ropet, q, k0, end, bias, scale):
     """(S0, S1, row max): the two 32-key halves with WHOLE_ROWS, else the whole
     tile in S0 (S1 = S0)."""
     if cfg.WHOLE_ROWS:
@@ -450,9 +459,8 @@ def tile_scores(cfg, kvt, ropet, q, k0, end, bias):
         HB: gl.constexpr = BN // 2
         S0, S1 = qk_halves(cfg, kvt, q[0])
         if cfg.MASK_KEYS:
-            layout: gl.constexpr = gl.SliceLayout(0, S0.type.layout)
-            S0 += bias.slice(0, HB).load(layout)[None, :]
-            S1 += bias.slice(HB, HB).load(layout)[None, :]
+            S0 = scale_masked_scores(S0, scale, bias.slice(0, HB))
+            S1 = scale_masked_scores(S1, scale, bias.slice(HB, HB))
         S0 = mask_tail(S0, k0, end)
         S1 = mask_tail(S1, k0 + HB, end)
         mx = gl.maximum(gl.max(S0, axis=1), gl.max(S1, axis=1))
@@ -469,7 +477,7 @@ def tile_scores(cfg, kvt, ropet, q, k0, end, bias):
             )
             S0 = S0 + gl.convert_layout(sr, cfg.QK_MFMA)
         if cfg.MASK_KEYS:
-            S0 += bias.load(gl.SliceLayout(0, S0.type.layout))[None, :]
+            S0 = scale_masked_scores(S0, scale, bias)
         S0 = mask_tail(S0, k0, end)
         S1 = S0
         mx = gl.max(S0, axis=1)
@@ -480,6 +488,9 @@ def tile_scores(cfg, kvt, ropet, q, k0, end, bias):
 def softmax_to_lds(cfg, S0, S1, mx, c, m_i, l_i, p_smem, alpha_smem):
     """Writes P (e4m3) and the rescale alpha to LDS, returns (m, l). l is
     [BLOCK_M], or with key waves a [BLOCK_M, 64] sum reduced at the end."""
+    if cfg.MASK_KEYS:
+        # Masked scores already include the scale; never multiply -inf by zero.
+        c = gl.full(c.shape, 1.0, gl.float32, c.type.layout)
     # c > 0, so the max of the scaled scores is the scaled max
     m_cand = gl.maximum(m_i, mx * c)
     m_new = gl.where(m_cand > m_i + cfg.LAZY_LOG2, m_cand, m_i)
@@ -531,7 +542,7 @@ def attend_tile(
     cfg, kvt, ropet, p_smem, alpha_smem, q, c, acc, m_i, l_i, k0, end, bias
 ):
     """One tile: keys k0 .. k0 + 64 of a row ending at end."""
-    S0, S1, mx = tile_scores(cfg, kvt, ropet, q, k0, end, bias)
+    S0, S1, mx = tile_scores(cfg, kvt, ropet, q, k0, end, bias, c)
     m_i, l_i = softmax_to_lds(cfg, S0, S1, mx, c, m_i, l_i, p_smem, alpha_smem)
     gl.barrier()
     acc = tile_pv(cfg, kvt, p_smem, alpha_smem, acc)

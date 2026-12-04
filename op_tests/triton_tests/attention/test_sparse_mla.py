@@ -7,6 +7,8 @@ Covers both geometries: separated rope (DSV3.2, GLM-5.1, GLM-5.2) and
 rope-free (GLM-5.3-Flash), where the query is the latent alone.
 """
 
+import math
+
 import pytest
 import torch
 
@@ -20,6 +22,7 @@ from aiter.ops.triton.attention.sparse_mla import (
     sparse_mla_fwd,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.device_info import get_num_sms
 from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 from op_tests.triton_tests.attention.test_pa_decode_sparse import _inv_rope_ref
 
@@ -52,6 +55,8 @@ def _skip_unless_fp8_kernel():
     arch = arch_info.get_arch()
     if arch not in FP8_ARCHS:
         pytest.skip(f"the custom fp8 kernel is {'/'.join(FP8_ARCHS)}-only")
+    if not smd._TRITON_GE_38:
+        pytest.skip("the custom fp8 kernel needs Triton 3.8 or newer")
 
 
 def quantize_flat_fp8(kv):
@@ -569,7 +574,8 @@ def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
 @pytest.mark.parametrize("splits", [1, 3])
 def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
     _skip_unless_fp8_kernel()
-    C, pool = 5, 4096
+    C = max(5, get_num_sms()) if H == 64 and rope == 0 else 5
+    pool = 4096
     q, cache, ks, _, _, truth = _build("tensor", C, H, 1, pool, False, rope=rope)
     cache[0].fill_(0x7F)  # Masked gathers must not read the NaN row.
     padded = (topk + 127) // 128 * 128
@@ -598,7 +604,14 @@ def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
         (KV_LORA + rope) ** -0.5,
     )
     fast_path = smd._sparse_mla_fwd_gfx950_fp8
+    plan = smd._fp8_plan
     calls = []
+
+    def checked_plan(*args, **kwargs):
+        result = plan(*args, **kwargs)
+        if H == 64 and rope == 0:
+            assert result[0] == 64, "this case must exercise WHOLE_ROWS"
+        return result
 
     def checked_fast_path(*args, **kwargs):
         result = fast_path(*args, **kwargs)
@@ -607,6 +620,7 @@ def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
         return result
 
     monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", checked_fast_path)
+    monkeypatch.setattr(smd, "_fp8_plan", checked_plan)
     out, _ = sparse_mla_fwd(
         q,
         cache,
@@ -649,6 +663,76 @@ def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
         idx.copy_(saved)
         graph.replay()
         torch.testing.assert_close(replayed, out, rtol=0, atol=0)
+
+
+def _check_masked_zero(with_sink, valid_tail=True):
+    q = torch.zeros(2, 32, KV_LORA, dtype=torch.bfloat16, device="cuda")
+    cache, scale = quantize_flat_fp8(
+        torch.zeros(128, KV_LORA, dtype=torch.bfloat16, device="cuda")
+    )
+    ids = torch.full((2, 129), -1, dtype=torch.int32, device="cuda")
+    if valid_tail:
+        ids[1, -1] = 0
+    ptr = torch.tensor([0, 129, 258], dtype=torch.int32, device="cuda")
+    sink = (
+        torch.full((32,), 0.25, dtype=torch.float32, device="cuda")
+        if with_sink
+        else None
+    )
+    out, lse = sparse_mla_fwd(
+        q,
+        cache,
+        ptr,
+        ids.flatten(),
+        KV_LORA**-0.5,
+        kv_scale=scale,
+        qk_rope_head_dim=0,
+        dot_precision="fp8",
+        has_invalid=True,
+        kv_splits=1,
+        attn_sink=sink,
+        return_lse=True,
+    )
+    torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
+    expected = torch.empty(2, 32, dtype=torch.float32, device="cuda")
+    expected[0] = 0.25 if with_sink else float("-inf")
+    expected[1] = expected[0]
+    if valid_tail:
+        expected[1] = math.log1p(math.exp(0.25)) if with_sink else 0.0
+    torch.testing.assert_close(lse, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("with_sink", [False, True])
+def test_sparse_mla_fp8_masked_zero(with_sink):
+    _skip_unless_fp8_kernel()
+    _check_masked_zero(with_sink)
+
+
+def test_sparse_mla_fp8_legacy_triton(monkeypatch):
+    _skip_unless_supported("fp8", "tensor")
+    if arch_info.get_arch() not in FP8_ARCHS:
+        pytest.skip("this test checks the gfx950 fallback")
+    monkeypatch.setattr(smd, "_TRITON_GE_38", False, raising=False)
+
+    def reject_fast_path(*args, **kwargs):
+        pytest.fail("Triton below 3.8 must use the generic kernel")
+
+    monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", reject_fast_path)
+    _run_and_check(
+        "tensor",
+        C=4,
+        H=32,
+        topk=65,
+        ragged=True,
+        pool=256,
+        rope=0,
+        q_fp8=True,
+        dot_precision="fp8",
+        has_invalid=True,
+        kv_splits=1,
+        tol=7e-2,
+    )
+    _check_masked_zero(with_sink=True, valid_tail=False)
 
 
 def test_sparse_mla_fp8_masked_large_pool():
