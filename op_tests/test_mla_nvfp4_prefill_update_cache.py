@@ -20,10 +20,11 @@ unwritten byte fails the check. A second table runs the edge cases.
 import argparse
 import itertools
 
-import aiter
 import numpy as np
 import pandas as pd
 import torch
+
+import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.mla_nvfp4 import mla_nvfp4_prefill_update_cache
@@ -132,9 +133,10 @@ def make_step(lengths, pages, gather_dtype=torch.int64, seed=0):
     scale = torch.exp(
         torch.randn(DIM, dtype=torch.float32, device="cuda", generator=gen) * 2
     )
-    latent = torch.randn(
-        (total, DIM), dtype=torch.float32, device="cuda", generator=gen
-    ) * scale
+    latent = (
+        torch.randn((total, DIM), dtype=torch.float32, device="cuda", generator=gen)
+        * scale
+    )
     latent = latent.to(torch.bfloat16)
     latent[:, :NOPE:37] = 0
     latent[:, NOPE + 5 :: 17] = -0.0
@@ -166,11 +168,19 @@ def make_step(lengths, pages, gather_dtype=torch.int64, seed=0):
         "tile_ids": dev(tile_ids, torch.int32),
         "valid_tokens": dev(valid, torch.int32),
         "kv_nope": torch.randint(
-            0, 256, (pages, NOPE_PAGE_BYTES), dtype=torch.uint8, generator=gen,
+            0,
+            256,
+            (pages, NOPE_PAGE_BYTES),
+            dtype=torch.uint8,
+            generator=gen,
             device="cuda",
         ),
         "kv_aux": torch.randint(
-            0, 256, (pages, AUX_PAGE_BYTES), dtype=torch.uint8, generator=gen,
+            0,
+            256,
+            (pages, AUX_PAGE_BYTES),
+            dtype=torch.uint8,
+            generator=gen,
             device="cuda",
         ),
     }
@@ -219,9 +229,13 @@ def _check(a, expected, name):
         (exp_nope.view(-1, 4, 4096)[page, tile], exp_aux.view(-1, 4, 2048)[page, tile]),
         dim=-1,
     )
-    err = checkAllclose(
-        want.to(dtypes.fp32), written.to(dtypes.fp32), rtol=0, atol=0, msg=name
-    ) if want.numel() else 0
+    err = (
+        checkAllclose(
+            want.to(dtypes.fp32), written.to(dtypes.fp32), rtol=0, atol=0, msg=name
+        )
+        if want.numel()
+        else 0
+    )
     assert err == 0, f"{name}: {err:.2%} of the written bytes differ"
     bad = int((a["kv_nope"] != exp_nope).sum()) + int((a["kv_aux"] != exp_aux).sum())
     assert bad == 0, f"{name}: {bad} cache bytes differ (written or untouched)"
@@ -275,7 +289,9 @@ def _edge_inputs(case):
         a = make_step([48], 8, seed=8)
         a["k_nope"][:16, :16] = 0
         a["k_nope"][3, 5] = tiny[1]
-        a["k_nope"][:16, 16:32] = tiny[torch.arange(256, device="cuda") % 6].view(16, 16)
+        a["k_nope"][:16, 16:32] = tiny[torch.arange(256, device="cuda") % 6].view(
+            16, 16
+        )
         a["k_nope"][16:32, 32:48] = tiny[3]
         a["k_nope"][32:48, 64:80] = tiny[1] * 3
         a["k_rope"][:8] = tiny[torch.arange(8 * ROPE, device="cuda") % 6].view(8, ROPE)
@@ -338,7 +354,9 @@ def _bad_inputs():
         "fp32 k_nope": lambda d: d.update(k_nope=d["k_nope"].float()),
         "narrow k_rope": lambda d: d.update(k_rope=d["k_rope"][:, :32]),
         "row mismatch": lambda d: d.update(k_nope=d["k_nope"][:-1]),
-        "column-major k_nope": lambda d: d.update(k_nope=d["k_nope"].t().contiguous().t()),
+        "column-major k_nope": lambda d: d.update(
+            k_nope=d["k_nope"].t().contiguous().t()
+        ),
         "short gather": lambda d: d.update(gather=d["gather"][:-1]),
         "2-D gather": lambda d: d.update(gather=d["gather"].view(-1, TILE)),
         "int64 page_ids": lambda d: d.update(page_ids=d["page_ids"].long()),
