@@ -60,7 +60,11 @@ from aiter.jit.core import (
     AITER_ROOT_DIR,
     get_asm_dir,
 )
-from aiter.jit.utils.chip_info import get_gfx, gfx_from_cu_num
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime, gfx_from_cu_num
+from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+    GFX942_LDS_BYTES,
+    a8w4_gfx942_stage1_lds_bytes,
+)
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
@@ -68,16 +72,20 @@ from aiter.ops.flydsl.moe_common import (
     resolve_swiglu_limit,
 )
 from aiter.ops.flydsl.moe_kernels import (
+    A8W4_GFX942_QI_MAX_TOKEN,
     _run_moe_reduction,
+    a8w4_gfx942_supported,
     flydsl_moe_stage1,
     flydsl_moe_stage2,
     get_flydsl_stage1_kernels,
+    get_flydsl_stage1_kernels_a8w4_gfx942,
     get_flydsl_stage1_kernels_a16w16,
     get_flydsl_stage1_kernels_int4_bf16,
     get_flydsl_stage2_kernels,
     get_flydsl_stage2_kernels_a16w16,
     get_flydsl_stage2_kernels_int4_bf16,
     get_flydsl_stage2_v2_kernels,
+    is_a8w4_gfx942_kernel,
     runtime_swiglu_limit,
 )
 from aiter.ops.flydsl.mxfp4_kname import (
@@ -90,6 +98,7 @@ from aiter.ops.moe_limits import (
     normalize_swiglu_limit,
 )
 from aiter.ops.quant import (
+    fused_dynamic_mxfp8_quant_moe_sort,
     per_1x32_f8_scale_f8_quant,
     per_1x32_i4_quant,
     per_1x32_mx_quant_hip,
@@ -97,15 +106,17 @@ from aiter.ops.quant import (
 from aiter.ops.shuffle import (
     pack_int8_to_packed_int4,
     shuffle_scale,
+    shuffle_scale_a8w4_gfx942,
     shuffle_scale_a16w4,
     shuffle_scale_for_int4,
     shuffle_weight,
+    shuffle_weight_a8w4_gfx942,
     shuffle_weight_a16w4,
 )
 from aiter.utility import fp4_utils
 from aiter.utility.base_tuner import TunerCommon
 from aiter.utility.dtypes import str2ActivationType, str2Dtype
-from aiter.utility.fp4_utils import moe_mxfp4_sort
+from aiter.utility.fp4_utils import gfx942_mxfp8_block_exponent, moe_mxfp4_sort
 from aiter.utility.mp_tuner import (
     _is_accelerator_error,
     clear_inherited_rocprofiler_env,
@@ -456,6 +467,16 @@ def _parse_tuning_type(value):
     return parsed
 
 
+def _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w) -> bool:
+    """gfx942 a8w4 (MXFP8 A x MXFP4 W): `_g942` stage 1 + a16w4 stage 2."""
+    return (
+        get_gfx_runtime() == "gfx942"
+        and q_type == QuantType.per_1x32
+        and q_dtype_a == dtypes.fp8
+        and q_dtype_w == dtypes.fp4x2
+    )
+
+
 def _a16w_sorted_cos(ref, res, msg="", printLog=True):
     """compare_fn for a16w-mix stage1/stage2 in SORTED layout: ref is the sorted bf16
     reference ([max_sorted, inter], padding rows all-zero), res the kernel's sorted
@@ -716,21 +737,25 @@ def _numeric_column(frame, name, default=float("nan")):
     return pd.to_numeric(frame[name], errors="coerce")
 
 
+def _text_column(frame, name):
+    if name not in frame.columns:
+        return pd.Series("", index=frame.index, dtype="object")
+    return frame[name].fillna("").astype(str)
+
+
 def _frame_keeping_watts(columns, results):
     """Build the tuned frame without dropping a power measurement.
 
     ``DataFrame(..., columns=self.columns)`` keeps only the latency schema.
-    Grouped and MXFP4 winners carry ``watts`` on the dict, and dropping it
-    made the following stamp publish ``select=power`` with a null reading.
+    Grouped and MXFP4 winners carry ``watts`` (and ``power_sample``) on the
+    dict, and dropping it made the following stamp publish ``select=power``
+    with a null reading.
     """
     kept = list(columns)
-    if (
-        results
-        and isinstance(results[0], dict)
-        and "watts" in results[0]
-        and "watts" not in kept
-    ):
-        kept.append("watts")
+    if results and isinstance(results[0], dict):
+        for name in ("watts", "power_sample"):
+            if name in results[0] and name not in kept:
+                kept.append(name)
     return pd.DataFrame(results, columns=kept)
 
 
@@ -756,6 +781,13 @@ def rank_moe_pairs(profile_df, policy):
         for a, b, c, d in zip(us1, watts1, us2, watts2, strict=True)
     ]
     frame["energy"] = pd.Series(energy, index=frame.index).round(1)
+    # A pair ranks with eager readings when either stage that ran was eager.
+    sample1 = _text_column(frame, "power_sample1")
+    sample2 = _text_column(frame, "power_sample2").where(us2 > 0, "")
+    frame["power_sample"] = [
+        "eager" if "eager" in (a, b) else ("graph" if "graph" in (a, b) else "")
+        for a, b in zip(sample1, sample2, strict=True)
+    ]
     us = _numeric_column(frame, "us")
     if us.isna().all() and "us1" in frame.columns:
         us = us1
@@ -1435,8 +1467,11 @@ class FmoeTuner(TunerCommon):
         _out_dtype = kparams["out_dtype"]
         token_num = a1_qt.shape[0]
         inter_dim = w1_qt_shffle_ck.shape[1] // 2
+        # gfx942 a8w4 x is already MXFP8 (moe_sort) or the bf16 x its `_qi` kernels
+        # quantise themselves
+        _g942 = is_a8w4_gfx942_kernel(kparams)
         result = flydsl_moe_stage1(
-            a=a1_qt.to(dtypes.fp8) if q_dtype_a == dtypes.fp8 else a1_qt,
+            a=a1_qt.to(dtypes.fp8) if q_dtype_a == dtypes.fp8 and not _g942 else a1_qt,
             w1=w1_qt_shffle_ck,
             sorted_token_ids=sorted_ids,
             sorted_expert_ids=sorted_expert_ids,
@@ -1463,6 +1498,8 @@ class FmoeTuner(TunerCommon):
             xcd_swizzle=kparams.get("xcd_swizzle", 0),
             bias=bias,
             k_wave=kparams.get("k_wave", 1),
+            in_dtype=kparams.get("in_dtype"),
+            x_layout=kparams.get("x_layout"),
         )
         if isinstance(result, tuple):
             out_raw = result[0]
@@ -2504,6 +2541,13 @@ class FmoeTuner(TunerCommon):
         elif q_dtype_w == dtypes.fp4x2 and q_dtype_a == dtypes.fp4x2:
             w1_qt_shffle_ck = shuffle_weight(w1_qt, (16, 16))
             w2_qt_shffle_ck = shuffle_weight(w2_qt, (16, 16))
+        elif _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w):
+            w1_a16w4 = shuffle_weight_a16w4(w1_qt, 16, False)
+            w1_qt_shffle_ck = shuffle_weight_a8w4_gfx942(w1_a16w4)
+            w1_sc_a16w4 = shuffle_scale_a16w4(w1_scale, expert, False)
+            w1_scale_aiter = shuffle_scale_a8w4_gfx942(w1_sc_a16w4)
+            w2_qt_shffle_ck = shuffle_weight_a16w4(w2_qt, 16, False)
+            w2_scale_aiter = fp4_utils.e8m0_shuffle(w2_scale)
         elif q_dtype_w == dtypes.fp4x2 and q_dtype_a == dtypes.fp8:
             # a8w4 per_1x32 stage1 just support tune a1_cast now.
             w1_qt_shffle_ck = shuffle_weight_a16w4(w1_qt, 16, True)
@@ -2617,7 +2661,33 @@ class FmoeTuner(TunerCommon):
                         block_size=max(32, blockM),
                     )
 
+            a1_qt_mxfp8_ms = a1_scale_mxfp8_ms = a1_qt_mxfp8_deq = None
+            if _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w):
+                a1_qt_mxfp8_ms, a1_scale_mxfp8_ms = fused_dynamic_mxfp8_quant_moe_sort(
+                    input,
+                    sorted_ids=sorted_ids,
+                    num_valid_ids=num_valid_ids,
+                    token_num=token,
+                    topk=topk,
+                    block_size=blockM,
+                    sorted_weights=_data["sorted_weights"],
+                    num_experts_upper_bound=expert,
+                )
+                xb = input.float().view(token, model_dim // 32, 32)
+                e = gfx942_mxfp8_block_exponent(xb.abs().amax(-1, keepdim=True)).float()
+                a1_qt_mxfp8_deq = (
+                    ((xb * torch.exp2(-e)).to(dtypes.fp8).float() * torch.exp2(e))
+                    .view(token, model_dim)
+                    .to(dtype)
+                )
+
             return {
+                # gfx942 a8w4: `moe_sort` kernels read the HIP quant's sorted MXFP8 x,
+                # `_qi` kernels the bf16 x (quantised in-kernel, no scale)
+                "a1_qt_mxfp8_ms": a1_qt_mxfp8_ms,
+                "a1_x_bf16": input,
+                "a1_scale_mxfp8_ms": a1_scale_mxfp8_ms,
+                "a1_qt_mxfp8_deq": a1_qt_mxfp8_deq,
                 "a1_qt": a1_qt,
                 "w1_qt_shffle_ck": w1_qt_shffle_ck,
                 "w2_qt_shffle_ck": w2_qt_shffle_ck,
@@ -2704,17 +2774,21 @@ class FmoeTuner(TunerCommon):
                     block_size=blockM,
                 )
             elif (
-                q_type == QuantType.per_1x32
-                and q_dtype_a in (dtypes.bf16, dtypes.fp16)
-                and q_dtype_w in (dtypes.fp4x2, dtypes.i4x2)
-            ) or (
-                q_type == QuantType.No
-                and q_dtype_a == dtypes.bf16
-                and q_dtype_w == dtypes.bf16
+                (
+                    q_type == QuantType.per_1x32
+                    and q_dtype_a in (dtypes.bf16, dtypes.fp16)
+                    and q_dtype_w in (dtypes.fp4x2, dtypes.i4x2)
+                )
+                or (
+                    q_type == QuantType.No
+                    and q_dtype_a == dtypes.bf16
+                    and q_dtype_w == dtypes.bf16
+                )
+                or _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w)
             ):
-                # a16w-mix (mxfp4 a16w4 / int4 a16wi4 / bf16 a16w16): the abf16
-                # stage2 consumes the bf16 intermediate directly -- no inter-stage
-                # activation quant
+                # a16w-mix (mxfp4 a16w4 / int4 a16wi4 / bf16 a16w16) and the gfx942
+                # a8w4 stage 1: the abf16 stage2 consumes the bf16 intermediate
+                # directly -- no inter-stage activation quant
                 # (a2_scale=None). The kernel wants it in SORTED [max_sorted, inter]
                 # layout; build that once here (untimed) so run_flydsl_stage2_out stays
                 # kernel-only. Without this a16wi4 falls through to the generic
@@ -4373,6 +4447,10 @@ class FmoeTuner(TunerCommon):
         a_dtype_str = _a_dtype_map.get(q_dtype_a, "fp8")
         b_dtype_str = "fp8" if q_dtype_w == dtypes.fp8 else "fp4"
         out_dtype_str = "bf16" if dtype == dtypes.bf16 else "f16"
+        g942 = _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w)
+        # the gfx942 a8w4 stage 1 writes the bf16 intermediate, so its stage 2 is the
+        # abf16 (a16w4) kernel
+        s2_a_dtype_str = "bf16" if g942 else a_dtype_str
 
         if is_a16w16:
             b_dtype_str = "bf16"
@@ -4387,6 +4465,11 @@ class FmoeTuner(TunerCommon):
                 for k, v in get_flydsl_stage1_kernels_a16w16(out_dtype_str).items()
             }
             flydsl_s2_kernels = get_flydsl_stage2_kernels_a16w16(out_dtype_str)
+        elif g942:
+            flydsl_s1_kernels = get_flydsl_stage1_kernels_a8w4_gfx942()
+            flydsl_s2_kernels = get_flydsl_stage2_kernels(
+                s2_a_dtype_str, b_dtype_str, out_dtype_str
+            )
         else:
             flydsl_s1_kernels = get_flydsl_stage1_kernels(
                 a_dtype_str, b_dtype_str, out_dtype_str
@@ -4400,6 +4483,24 @@ class FmoeTuner(TunerCommon):
             if blockM not in [16, 32, 64, 128] or not use_g1u1:
                 continue
             for kname, kparams in flydsl_s1_kernels.items():
+                if (
+                    g942
+                    and kparams.get("x_layout") == "bf16"
+                    and token > A8W4_GFX942_QI_MAX_TOKEN
+                ):
+                    continue  # `_qi` only where no pre-quantised x must be taken
+                if g942 and (
+                    a8w4_gfx942_stage1_lds_bytes(
+                        kparams["tile_m"],
+                        kparams["tile_n"],
+                        kparams["tile_k"],
+                        kparams.get("k_wave", 1),
+                        model_dim,
+                        kparams["x_layout"],
+                    )
+                    > GFX942_LDS_BYTES
+                ):
+                    continue  # compile_gemm1_a8w4_gfx942 refuses it at this K
                 is_splitk = kparams.get("k_batch", 1) > 1
 
                 # Drop k_batch/k_wave splits that do not divide the K axis.
@@ -4438,7 +4539,10 @@ class FmoeTuner(TunerCommon):
                 s1_tile_m = kparams["tile_m"]
                 if s1_tile_m != blockM:
                     continue
-                if a_dtype_str == "fp8":
+                if g942:
+                    # bf16 output only (no fused requant, no k_batch split).
+                    s1_variants = [(kname, kparams, False, False)]
+                elif a_dtype_str == "fp8":
                     fp8_params = {
                         **kparams,
                         "out_dtype": "fp8",
@@ -4472,7 +4576,7 @@ class FmoeTuner(TunerCommon):
 
                 for s1_name, s1_params, is_fp4, is_fp8 in s1_variants:
                     s1_compare_fn = None
-                    if is_fp8 or is_fp4 or a_dtype_str in ("fp8", "fp4"):
+                    if (is_fp8 or is_fp4 or a_dtype_str in ("fp8", "fp4")) and not g942:
                         # Fused stage1 emits packed mx values; the default
                         # comparison reads fp4x2 as raw bytes (two e2m1 codes
                         # each), which rejects >99% code-identical candidates.
@@ -4503,14 +4607,14 @@ class FmoeTuner(TunerCommon):
                         ref_args_extra = ref_args_extra + (False, True)
                     s1_ref_func = FmoeTuner.run_torch_moe_stage1
                     s1_ref_args = ref_args_extra
-                    if a_dtype_str == "bf16":
+                    if a_dtype_str == "bf16" or g942:
                         # a16w-mix: kernel returns SORTED output; compare against a
                         # SORTED torch ref (sorting done here in the untimed ref, not
                         # in run_flydsl_stage1_out) so the tuned latency is kernel-only.
                         s1_ref_func = FmoeTuner.run_a16w_stage1_sorted_ref
                         s1_ref_args = (
                             [
-                                "a1_qt",
+                                "a1_qt_mxfp8_deq" if g942 else "a1_qt",
                                 "w1_qt",
                                 "w2_qt",
                                 "topk_weights",
@@ -4533,6 +4637,11 @@ class FmoeTuner(TunerCommon):
                     s1_ref = None
 
                     a1_key = "a1_qt_fp8_cast" if is_fp8 else "a1_qt"
+                    a1_scale_key = "a1_scale_fp4_sort"
+                    if g942 and s1_params.get("x_layout") == "bf16":
+                        a1_key, a1_scale_key = "a1_x_bf16", "a1_scale_none"
+                    elif g942:
+                        a1_key, a1_scale_key = "a1_qt_mxfp8_ms", "a1_scale_mxfp8_ms"
                     tasks_flydsl.append(
                         (
                             (info, "stage1", s1_name, blockM),
@@ -4563,7 +4672,7 @@ class FmoeTuner(TunerCommon):
                                     "sorted_weights",
                                     "num_valid_ids",
                                     "w1_scale_aiter",
-                                    "a1_scale_fp4_sort",
+                                    a1_scale_key,
                                     "bias",
                                 ],
                                 dtype,
@@ -4599,7 +4708,7 @@ class FmoeTuner(TunerCommon):
                 #  - tile_k must divide inter_dim (K); tile_k=256 on non-256 inter
                 #    (e.g. 384) is parsed verbatim by the wrapper -> OOB/wrong out.
                 _s2_lds = s2_tile_m * (kparams["tile_k"] * 2 + kparams["tile_n"] * 4)
-                if a_dtype_str == "bf16" and (
+                if s2_a_dtype_str == "bf16" and (
                     s2_tile_m != blockM
                     or _s2_lds > 160 * 1024
                     or inter_dim % kparams["tile_k"] != 0
@@ -4619,7 +4728,7 @@ class FmoeTuner(TunerCommon):
 
                 s2_ref_kwargs = {}
                 s2_compare_fn = None
-                if a_dtype_str == "fp8":
+                if s2_a_dtype_str == "fp8":
                     s2_compare_fn = cosine_diff_compare
                     s2_ref_args = (
                         [
@@ -4679,7 +4788,7 @@ class FmoeTuner(TunerCommon):
                             [
                                 (
                                     "a2_a16w_sorted"
-                                    if a_dtype_str == "bf16"
+                                    if s2_a_dtype_str == "bf16"
                                     else "a2_qt"
                                 ),
                                 "w2_qt_shffle_flydsl",
@@ -5879,7 +5988,11 @@ class FmoeTuner(TunerCommon):
             q_type = eval(q_type)
             q_type = QuantType.per_1x128 if q_type == QuantType.per_128x128 else q_type
             print("\nStart tuning", line)
-            if get_gfx() not in ["gfx950"] and q_type in [aiter.QuantType.per_1x32]:
+            if (
+                get_gfx() not in ["gfx950"]
+                and q_type in [aiter.QuantType.per_1x32]
+                and not _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w)
+            ):
                 print(f"{q_type} is not supported on {get_gfx()}")
                 return []
             if not use_g1u1:
@@ -5932,9 +6045,16 @@ class FmoeTuner(TunerCommon):
             # unset = flydslv2 if available, otherwise all (OPUS_ONLY applies);
             # empty = all (subject to OPUS_ONLY / OPUS_SKIP_CKTILE).
             tune_only = os.environ.get("TUNE_ONLY")
+            a8w4_g942 = _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w)
             v2_tasks = None
             if tune_only is None:
-                v2_tasks = self.gen_flydsl_v2_2stages_task(info, blockMs)
+                # The flydslv2 generator has no arch check and would claim gfx942
+                # a8w4 rows, whose only kernels are the `_g942` FlyDSL stage 1.
+                v2_tasks = (
+                    None
+                    if a8w4_g942
+                    else self.gen_flydsl_v2_2stages_task(info, blockMs)
+                )
                 tune_only = "flydslv2" if v2_tasks else ""
             _tune_only = {s for s in tune_only.split(",") if s}
             if self.swiglu_limit is not None:
@@ -5959,6 +6079,23 @@ class FmoeTuner(TunerCommon):
                     return name == "opus"
                 return True
 
+            if a8w4_g942:
+                if not a8w4_gfx942_supported():
+                    # Say so once, instead of every `_g942` candidate failing alone.
+                    raise NotImplementedError(
+                        "gfx942 a8w4 stage 1 is enabled on MI325X only (on MI300X it "
+                        f"is slower than a16w4); tune it on an MI325X: {line}"
+                    )
+                # gfx942 a8w4 has FlyDSL `_g942` stage-1 kernels only (TUNE_ONLY unset,
+                # empty or flydsl); the other sources are gfx950-only.
+                if not _want("flydsl"):
+                    raise ValueError(
+                        f"gfx942 a8w4 is tuned over FlyDSL `_g942` kernels only, but "
+                        f"TUNE_ONLY={tune_only!r} / OPUS_ONLY={int(_opus_only)} exclude "
+                        f"flydsl: {line}"
+                    )
+                tasks_ck.extend(self.gen_flydsl_2stages_task(info, blockMs))
+                continue
             if _want("asm"):
                 tasks.extend(self.gen_2stages_asm1_task(info, blockMs))
             if _want("cktile") and os.environ.get("OPUS_SKIP_CKTILE", "0") != "1":
@@ -6142,7 +6279,13 @@ class FmoeTuner(TunerCommon):
         for el in results:
             info, us, max_err_ratio = el
             grouped_rets[tuple(info[0])].append(
-                (info[1:], us, max_err_ratio, getattr(el, "watts", float("nan")))
+                (
+                    info[1:],
+                    us,
+                    max_err_ratio,
+                    getattr(el, "watts", float("nan")),
+                    getattr(el, "power_sample", ""),
+                )
             )
         grouped_results = grouped_rets.items()
         for key, rets in grouped_results:
@@ -6166,7 +6309,7 @@ class FmoeTuner(TunerCommon):
             import re
 
             profileDF = []
-            for tail, us, err, watts in rets:
+            for tail, us, err, watts, power_sample in rets:
                 stage = tail[0]
                 kernelName = tail[1]
                 block_m = tail[2]
@@ -6207,6 +6350,7 @@ class FmoeTuner(TunerCommon):
                         v2_flag,
                         nt_flag,
                         watts,
+                        power_sample,
                     ]
                 )
 
@@ -6227,12 +6371,13 @@ class FmoeTuner(TunerCommon):
                     "v2",
                     "nt",
                     "watts",
+                    "power_sample",
                 ],
             )
             # Stage watts are a power-tune column; the latency profile files
             # keep main's schema.
             if not policy.measures_power:
-                profileDF = profileDF.drop(columns="watts")
+                profileDF = profileDF.drop(columns=["watts", "power_sample"])
             prorfiles.append(profileDF)
 
             dump_tag = _candidate_dump_tag(
@@ -6305,6 +6450,7 @@ class FmoeTuner(TunerCommon):
                     "tflops": "tflops1",
                     "bw": "bw1",
                     "watts": "watts1",
+                    "power_sample": "power_sample1",
                 }
             )
             stage1_profileDF = self._pair_nt_agnostic(stage1_profileDF, "kernelName1")
@@ -6319,6 +6465,7 @@ class FmoeTuner(TunerCommon):
                     "tflops": "tflops2",
                     "bw": "bw2",
                     "watts": "watts2",
+                    "power_sample": "power_sample2",
                 }
             )
             stage2_profileDF = self._pair_nt_agnostic(stage2_profileDF, "kernelName2")
@@ -6344,6 +6491,7 @@ class FmoeTuner(TunerCommon):
                     "tflops": "tflops1",
                     "bw": "bw1",
                     "watts": "watts1",
+                    "power_sample": "power_sample1",
                 }
             )
             empty_1stage_profileDF = pd.DataFrame(index=asm_1stage_profileDF.index)
@@ -6355,6 +6503,7 @@ class FmoeTuner(TunerCommon):
             empty_1stage_profileDF["bw2"] = 0
             if "watts1" in asm_1stage_profileDF.columns:
                 empty_1stage_profileDF["watts2"] = float("nan")
+                empty_1stage_profileDF["power_sample2"] = ""
             asm_1stage_profileDF = pd.concat(
                 [asm_1stage_profileDF, empty_1stage_profileDF], axis=1
             )
@@ -6498,6 +6647,48 @@ class FmoeTuner(TunerCommon):
                         + profileDF.loc[add_qs, "us_quant_sort"]
                     )
                     profileDF.drop(columns=["us_quant_sort"], inplace=True)
+                elif _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w):
+                    # gfx942 a8w4: stage 2 reads the bf16 intermediate, so there is no
+                    # inter-stage cast; instead x is quantised to MXFP8 before stage 1,
+                    # by a separate fused_moe launch for the moe_sort kernels and inside
+                    # stage 1 for the `_qi` ones. Add that launch to the former and mark
+                    # the latter xbf16, as the per_1x128 xbf16 branch below does.
+                    from aiter.fused_moe import moe_sorting
+                    from aiter.test_common import run_perftest
+
+                    dummy_x = torch.randn(token, model_dim, dtype=dtype, device="cuda")
+                    dummy_ids = torch.randint(
+                        0, expert, (token, topk), dtype=torch.int32, device="cuda"
+                    )
+                    dummy_w = torch.rand(
+                        token, topk, dtype=torch.float32, device="cuda"
+                    )
+                    us_xq_cache = {}
+                    for bm in profileDF["block_m"].unique():
+                        s_ids, s_w, _, s_valid, _ = moe_sorting(
+                            dummy_ids, dummy_w, expert, model_dim, dtype, int(bm)
+                        )
+                        _, us_xq = run_perftest(
+                            fused_dynamic_mxfp8_quant_moe_sort,
+                            dummy_x,
+                            sorted_ids=s_ids,
+                            num_valid_ids=s_valid,
+                            token_num=token,
+                            topk=topk,
+                            block_size=int(bm),
+                            sorted_weights=s_w,
+                            num_experts_upper_bound=expert,
+                        )
+                        us_xq_cache[bm] = round(us_xq, 4)
+                        print(
+                            f"  mxfp8 x quant benchmark: blockM={int(bm)}, "
+                            f"us={us_xq_cache[bm]}"
+                        )
+                    is_qi = profileDF["kernelName1"].astype(str).str.endswith("_qi")
+                    profileDF.loc[is_qi, "xbf16"] = 1
+                    profileDF.loc[~is_qi, "us1"] = profileDF.loc[
+                        ~is_qi, "us1"
+                    ] + profileDF.loc[~is_qi, "block_m"].map(us_xq_cache)
                 elif q_dtype_a == dtypes.fp8:
                     from aiter.test_common import run_perftest
 
@@ -8740,6 +8931,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
             xcd_swizzle=cfg["xcd_swizzle"],
             num_waves=cfg["num_waves"],
             k_wave=cfg["k_wave"],
+            bf16_act_quant=cfg["bf16_act_quant"],
             interleave=cfg["a_dtype"] == "fp8",
             a_dtype=cfg["a_dtype"],
             out_dtype=cfg["out_dtype"],
