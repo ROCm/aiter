@@ -323,11 +323,34 @@ def _down_n_split(config: Config, problem: _Problem) -> int:
     if config.BLOCK_M != 16 or config.down_path != "default":
         return 1
     # Short K: a block's time is its output columns, so spread them widely. A
-    # long K unrolls into a workgroup that fills its CU, where 2 parts do best.
-    split = 8 if problem.inter_dim <= 512 else 2
+    # long K unrolls into a workgroup that fills its CU, where 2 parts do best;
+    # the block-scale Down loops over a long K with one K block in registers,
+    # several workgroups fit a CU, and 128-column parts keep every CU loading.
+    if problem.inter_dim <= 512:
+        split = 8
+    elif problem.quant_type == "per_1x128" and problem.inter_dim % 512 == 0:
+        split = problem.model_dim // 128
+    else:
+        split = 2
     while split > 1 and (problem.model_dim // 64) % (2 * split) != 0:
         split //= 2
     return split
+
+
+def _sum_parts(config: Config, problem: _Problem) -> int:
+    """Workgroups that share one token of the routing sum, each on its own
+    part of the output columns."""
+    if problem.quant_type != "per_1x128" or problem.model_dim % 512 != 0:
+        return 1
+    # One wave sums 512 columns per round of loads and waits for each round,
+    # so a token's rounds run side by side: one workgroup per round.
+    parts = problem.model_dim // 512
+    if config.BLOCK_M == 16:
+        return parts
+    # The wider tiles serve more tokens. Up to 256 the launch itself is the
+    # sum's time with or without the split, and past 1024 the sum is bound by
+    # the memory it reads, where more workgroups only add dispatch.
+    return parts if 512 <= problem.batch <= 1024 else 1
 
 
 @aot_factory("moe_gfx942_gemm")
@@ -579,7 +602,7 @@ def _run_prefill(
     act_quant_type_str = problem.quant_type
     stream = current_stream_arg()
     # The block-scale pipeline's work follows the count: the two quant kernels
-    # read it on the device and skip the rows past it.
+    # and the routing sum read it on the device and skip the rows past it.
     block_count = None
     if quant_type == QuantType.per_1x128:
         quant_func = _quant_block_scale
@@ -746,9 +769,13 @@ def _run_prefill(
     else:
         launch_compiled(down_kernel, stream, *down_args)
 
-    sorted_sum(problem.topk, problem.model_dim, config.down_output_padding_bytes)(
-        loc_ids, gemm2_out, cur_out, problem.batch, stream
-    )
+    sorted_sum(
+        problem.topk,
+        problem.model_dim,
+        config.down_output_padding_bytes,
+        _sum_parts(config, problem),
+        block_count is not None,
+    )(loc_ids, gemm2_out, cur_out, problem.batch, stream, block_count)
     return cur_out
 
 
