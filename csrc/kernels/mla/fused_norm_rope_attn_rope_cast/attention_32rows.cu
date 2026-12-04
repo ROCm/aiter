@@ -1193,6 +1193,15 @@ __global__ void build_direct(const int* p, const int* e, int* work, int t)
 } // namespace persistent_tail
 
 namespace fixed_two {
+// A fixed-tail plan stores one tile count per tail query.
+constexpr int tail_base(int tokens)
+{
+    if(tokens >= 257 && tokens <= 264)
+        return 256;
+    if(tokens >= 513 && tokens <= 520)
+        return 512;
+    return 0;
+}
 __global__ void prepare(const int* p, const int* e, int* plan, int t, int base)
 {
     int i = threadIdx.x;
@@ -1469,9 +1478,9 @@ hipError_t prepare_fixed_plan(const int* p, const int* e, int* plan, int t, hipS
     // An identity plan uses blockIdx.x directly and reads the live CSR in forward.
     if(t <= 256)
         return hipSuccess;
-    if(t >= 257 && t <= 264)
+    if(const int base = fixed_two::tail_base(t))
     {
-        fixed_two::prepare<<<1, 64, 0, s>>>(p, e, plan, t, 256);
+        fixed_two::prepare<<<1, 64, 0, s>>>(p, e, plan, t, base);
         return hipGetLastError();
     }
     if(t > 640)
@@ -1616,10 +1625,11 @@ launch_workers32(const FusedNormRopeAttnRopeCastArgs& a, const int* p, int limit
     int parts = a.num_splits;
     if(parts == 1)
         return worklist::launch<256, 1>(a, p, limit, s);
-    if(a.tokens >= 257 && a.tokens <= 264)
+    const int base = fixed_two::tail_base(a.tokens);
+    if(base == 256)
         return fixed_two::launch<256, 4>(a, p, s);
-    if(parts == 8)
-        return worklist::launch<512, 8>(a, p, limit, s);
+    if(base == 512)
+        return fixed_two::launch<512, 8>(a, p, s);
     if(parts == 4)
         return worklist::launch<512, 4>(a, p, limit, s);
     return worklist::launch<512, 2>(a, p, limit, s);
