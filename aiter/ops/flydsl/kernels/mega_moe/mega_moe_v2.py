@@ -75,12 +75,15 @@ class MegaMoEV2:
         ``w1_gate_up``: the order of each expert's W1 stripes. "interleaved" (g0, u0, g1, u1, ...) or
         "separated" (all gate stripes then all up stripes, AITER's 16x16 ``shuffle_weight`` of the
         ``[gate; up]`` rows, as the staged MoE kernels hold them). The small-input route reads
-        "interleaved" only."""
+        "interleaved" only. ``w1_scale`` is the gate/up-interleaved scale shuffle
+        (``shuffle_scale_a16w4(..., gate_up=True)``) with either order; a W1 or W1 scale whose AITER
+        ``gate_up_interleave`` tag says otherwise is refused."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         if w1_gate_up not in ("interleaved", "separated"):
             raise ValueError(f"MegaMoEV2 w1_gate_up must be 'interleaved' or 'separated', got {w1_gate_up!r}")
         self.w1_gate_up_separated = w1_gate_up == "separated"
+        self._check_w1_tags(w1, w1_scale)
         if experts % world_size != 0:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
@@ -388,11 +391,28 @@ class MegaMoEV2:
         if self._large_m is not None:
             self._large_m.select_layer_state(layer_slot)
 
+    def _check_w1_tags(self, w1, w1_scale) -> None:
+        """Refuse a W1 tagged with the other gate/up order, or a W1 scale tagged as not
+        gate/up-interleaved (untagged tensors pass)."""
+        interleaved = not self.w1_gate_up_separated
+        w1_tag = getattr(w1, "gate_up_interleave", None)
+        if w1_tag is not None and w1_tag != interleaved:
+            raise ValueError(
+                f"w1 is tagged gate_up_interleave={w1_tag}, but w1_gate_up="
+                f"{'interleaved' if interleaved else 'separated'}"
+            )
+        if getattr(w1_scale, "gate_up_interleave", None) is False:
+            raise ValueError(
+                "w1_scale must be the gate/up-interleaved scale shuffle "
+                "(shuffle_scale_a16w4(..., gate_up=True)) with either w1_gate_up"
+            )
+
     def bind_weights(self, w1, w1_scale, w2, w2_scale) -> None:
         """Bind weights for the main path and the optional small- and large-input runtimes."""
         weights = (w1, w1_scale, w2, w2_scale)
         # Everything that can refuse runs before any binding changes, so a refusal leaves the main,
         # small- and large-input paths on the previous weights together.
+        self._check_w1_tags(w1, w1_scale)
         check_bindable(weights, self._weight_spec)
         for runtime in self._small_m_runtimes:
             runtime.w2_dispatch_table(w2, w2_scale)

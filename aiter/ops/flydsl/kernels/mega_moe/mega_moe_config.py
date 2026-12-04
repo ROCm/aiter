@@ -64,10 +64,23 @@ K26_FUSED_LAYOUT = (8, K26_MODEL_DIM, K26_INTER_DIM, 8 * KIMI_K26_EXPERTS_PER_RA
 K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
-# EP8 Muse Spark: 256 experts, top-8, SiLU without a SwiGLU clamp, A4W4; the large-input kernel only
-# (LARGE_M_ONLY_LAYOUTS).
-MUSE_SPARK_FUSED_LAYOUT = (8, 4096, 4096, 256, 8)
-MUSE_SPARK_EP8_LAYOUT = (8, 32, 4096, 4096)
+# EP8 Muse Spark: 256 experts (32 per rank), top-8, 4096x4096, SiLU without a SwiGLU clamp, A4W4; the large-input
+# kernel only (LARGE_M_ONLY_LAYOUTS).
+MUSE_SPARK_EXPERTS_PER_RANK = 32
+MUSE_SPARK_MODEL_DIM, MUSE_SPARK_INTER_DIM = 4096, 4096
+MUSE_SPARK_FUSED_LAYOUT = (
+    8,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+    8 * MUSE_SPARK_EXPERTS_PER_RANK,
+    8,
+)
+MUSE_SPARK_EP8_LAYOUT = (
+    8,
+    MUSE_SPARK_EXPERTS_PER_RANK,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+)
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
@@ -2117,6 +2130,18 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+# skip_pad keeps one claim byte a GEMM2 m-block in the A-scale LDS bytes GEMM2 leaves unused (sort_block_m rows of
+# model_dim / 32 bytes without a GEMM1 fold_tail): top-8 layouts give more m-blocks than that above these MTPRs.
+_SKIP_PAD_MAX_MTPR = {K26_EP8_LAYOUT: 16384, MUSE_SPARK_EP8_LAYOUT: 8192}
+
+
+def _fit_skip_pad(config: MegaMoEConfig, layout, mtpr: int) -> MegaMoEConfig:
+    """``config`` without skip_pad above its layout's _SKIP_PAD_MAX_MTPR."""
+    if mtpr <= _SKIP_PAD_MAX_MTPR.get(layout, mtpr):
+        return config
+    return replace(config, fused_stage2=replace(config.fused_stage2, skip_pad=False))
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -2139,29 +2164,13 @@ def _fused_config(
             config = _tune_v41_flash_ep8_large(config)
         if quant == "a4w4":
             config = _tune_a4w4_large(config, layout, bucket)
-            if layout == MUSE_SPARK_EP8_LAYOUT and mtpr >= 16384:
-                # As Kimi-K2.6 at MTPR 32768 below: Muse's 4096-wide A-scale LDS rows hold fewer skip_pad
-                # bytes than top-8 routes give GEMM2 m-blocks from MTPR 16384.
-                config = replace(
-                    config,
-                    fused_stage2=replace(config.fused_stage2, skip_pad=False),
-                )
-            return config
-        if layout == K26_EP8_LAYOUT or (
+        elif layout == K26_EP8_LAYOUT or (
             layout == V4_PRO_EP8_LAYOUT and mtpr < MAX_MTPR_CLASS
         ):
             config = _tune_ep8_h7168_large(config, expert_waves)
-            if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
-                # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
-                # give more m-blocks than those bytes hold.
-                config = replace(
-                    config,
-                    fused_stage2=replace(config.fused_stage2, skip_pad=False),
-                )
-            return config
-        if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
-            return _tune_v4_pro_large(config, bucket)
-        return config
+        elif layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
+            config = _tune_v4_pro_large(config, bucket)
+        return _fit_skip_pad(config, layout, mtpr)
     block_m = _small_m_block_m(bucket, world_size)
     config = MegaMoEConfig(
         stage1=_small_m_stage1(bucket, block_m, expert_waves),

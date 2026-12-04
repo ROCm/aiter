@@ -42,7 +42,8 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
 --suite norm: the post-GEMM2 RMSNorm, sum_k w_k * rms_norm((1 + weight) * y_k), on the
 staged and large-input routes against the fp32 reference, with -1 slots carrying NaN
 weights and the norm weight and eps changing between calls (default --mtpr 2048), on
-the separated gate/up W1 Muse Spark serves (--w1-gate-up interleaved for the other):
+the separated gate/up W1 Muse Spark serves (--w1-gate-up interleaved for the other).
+An instance without the large-input route at a LARGE_M_MTPRS capacity fails:
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4
 
@@ -71,6 +72,7 @@ from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
+    LARGE_M_MTPRS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
@@ -2078,6 +2080,11 @@ def _run_norm(args, rank, world, device):
             f"w1_gate_up={args.w1_gate_up} large_m={large_m} world={world}",
             flush=True,
         )
+    if not large_m and moe.mtpr in LARGE_M_MTPRS:
+        raise AssertionError(
+            f"no large-input route for {args.network} {args.quant} at mtpr={moe.mtpr}: "
+            "the suite would test the staged route only"
+        )
     if large_m:
         # Every bucket's large-input kernel of the norm instance builds (V4.1-Flash layouts also
         # preload their shared_in kernel unless the norm rules it out).
@@ -2313,7 +2320,11 @@ def main():
         "(Muse Spark) on the staged and large-input routes",
     )
     parser.add_argument("--network", choices=NETWORKS, default="v4_pro")
-    parser.add_argument("--quant", choices=("a4w4", "a8w4"), default="a8w4")
+    parser.add_argument(
+        "--quant",
+        choices=("a4w4", "a8w4"),
+        help="default a4w4 for muse_spark (its fused routes' only quant), a8w4 otherwise",
+    )
     parser.add_argument(
         "--seed", type=int, help="default 123 (size suite), 7 (routes suite)"
     )
@@ -2406,6 +2417,8 @@ def main():
         help="MegaMoEV2 w1_gate_up; separated is the staged MoE's W1, as Muse Spark serves it",
     )
     args = parser.parse_args()
+    if args.quant is None:
+        args.quant = "a4w4" if args.network == "muse_spark" else "a8w4"
 
     if args.suite == "routes":
         if get_gfx() != "gfx950":

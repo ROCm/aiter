@@ -4325,15 +4325,8 @@ class LargeMRuntime:
             raise ValueError(f"scales must have shape ({cur_tok}, {self._s1_scale_dim})")
         norm_args = (0, 0.0)
         if self.post_gemm2_rmsnorm and not preload:
-            if post_norm is None:
-                raise ValueError("post_gemm2_rmsnorm needs post_norm=(weight, eps)")
+            # MegaMoEV2._post_norm checked (weight, eps) before the call's first launch.
             weight, eps = post_norm
-            if weight.dtype != torch.bfloat16 or not weight.is_contiguous():
-                raise ValueError("the post_norm weight must be contiguous bfloat16")
-            if tuple(weight.shape) != (self.model_dim,) or weight.device != self.dev:
-                raise ValueError(f"the post_norm weight must have shape ({self.model_dim},) on {self.dev}")
-            if not eps > 0:
-                raise ValueError("the post_norm eps must be positive")
             norm_args = (weight.data_ptr(), float(eps))
         if not preload and self._s1_mega is run_mega_moe_stage1:
             # Launch fast path: the launcher and every argument but the inputs and the token count are fixed
