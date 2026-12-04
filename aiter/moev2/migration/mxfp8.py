@@ -4,13 +4,12 @@
 
 Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp8 weights on gfx950 whose
 activations are fp8 (the `policy.py` choice or `quant_dtype_a`), Silu or Swiglu,
-separated or interleaved gate/up, outside AITER_ONLINE_TUNE, without `quant_dtype_a2`,
-global scales, scatter, HERD routing, deterministic mode or registered presort. Today
-these resolve to the FlyDSL heuristic (gate/up interleaved, or separated with w1 tagged
-`gate_up_interleave=False`), CK 2-stage otherwise (unpadded), or a tuned FlyDSL row
-(FlyDSL or layout-v2 stage 2). Interleaved keys outside the FlyDSL heuristic, the padded
-CK default (legacy's CK ignores the padding) and any other tuned row are declined back to the legacy
-code.
+`gate_mode="interleave"`, outside AITER_ONLINE_TUNE, without `quant_dtype_a2`, global
+scales, scatter, HERD routing, deterministic mode or registered presort. Today these
+resolve to the FlyDSL heuristic or a tuned FlyDSL row (FlyDSL or layout-v2 stage 2).
+Keys outside the FlyDSL heuristic and any other tuned row are declined back to the
+legacy code, which raises on separated gate/up and on w1 tagged
+`gate_up_interleave=False` (the FlyDSL stage 1 reads w1 interleaved).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -54,7 +53,7 @@ SEGMENTS = (
 )
 
 ACTIVATIONS = (ActivationType.Silu, ActivationType.Swiglu)
-GATE_MODES = (GateMode.SEPARATED, GateMode.INTERLEAVE)
+GATE_MODES = (GateMode.INTERLEAVE,)
 
 
 def why_not(call):
@@ -93,7 +92,7 @@ def takes(problem) -> bool:
         and problem.quant_type == QuantType.per_1x32
         and problem.w1 == mxfp8()
         and problem.act_in == mxfp8()
-        and (problem.gate_mode == GateMode.SEPARATED or flydsl_mxfp4(problem))
+        and flydsl_mxfp4(problem)
     )
 
 

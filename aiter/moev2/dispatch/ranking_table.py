@@ -346,19 +346,12 @@ RANKING = (
         otherwise=[CKTILE_2STAGE],
     ),
     # get_2stage_cfgs without a tuned row, mxfp8 activations and weights: the heuristic
-    # FlyDSL fallback (gate/up interleaved, or w1 tagged `gate_up_interleave=False`);
-    # else the CK branch (fp8 weights, empty kernelName1), which ignores the padding.
+    # FlyDSL fallback (gate/up interleaved). Legacy raises for every other call, and
+    # the mxfp8 path takes none of them.
     Entry(
         "mxfp8",
         match(quant_type=QuantType.per_1x32, act_dtype=FP8, w1_dtype=FP8),
-        regions=[
-            Region(when(flydsl_mxfp4=True), prefer=[FLYDSL_2STAGE]),
-            Region(
-                when(flydsl_mxfp4=False, padded=True),
-                legacy="CK 2-stage, padding ignored",
-            ),
-        ],
-        otherwise=[CK_2STAGE],
+        regions=[Region(when(flydsl_mxfp4=True), prefer=[FLYDSL_2STAGE])],
     ),
     # get_2stage_cfgs without a tuned row, bf16 activations into int4 weights (a16wi4):
     # the untuned a16wi4 FlyDSL fallback, ahead of every other heuristic.
