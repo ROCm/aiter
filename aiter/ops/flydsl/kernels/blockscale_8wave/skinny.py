@@ -19,16 +19,36 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
-from flydsl.expr.typing import Float32, T
+from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import TILE_K
-from aiter.ops.flydsl.kernels.blockscale_8wave.plan import SkinnyPlan
+from aiter.ops.flydsl.kernels.blockscale_8wave.plan import SkinnyPlan, skinny_plan_ok
+from aiter.ops.flydsl.kernels.blockscale_8wave.tile import OOB_OFFSET
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 )
+
+# Low-level calls (unstable rocdl ops and upstream MLIR) kept because no
+# stable FlyDSL API gives the same ISA:
+# - rocdl.raw_ptr_buffer_load / raw_ptr_buffer_store, with an ir.IntegerAttr
+#   cache-policy operand: per-lane voffset plus a constant soffset per K block
+#   on one whole-matrix descriptor, and an out-of-range offset select for rows
+#   past M. A copy atom over a layout view recomputes the address per load.
+#   rocdl.make_buffer_ptr / get_buffer_rsrc build those descriptors, with a
+#   row-offset base for the M-block plans.
+# - rocdl.ds_bpermute: lane permutes of B / A fragments and ScaleA without an
+#   LDS round trip; fx has no cross-lane permute by address.
+# - rocdl.readlane / rocdl.readfirstlane: one ScaleB value per K block from a
+#   VGPR (lane = K block), and the wave index as an SGPR.
+# - rocdl.mfma_scale_f32_16x16x128_f8f6f4: each MFMA starts from a zero
+#   accumulator so its K-block product can be scaled before accumulation.
+# - rocdl.sched_barrier: keeps the scale and A-slice loads ahead of the B
+#   loads, and each K block's loads behind its MFMA.
+# - _llvm.inline_asm: the 4 KiB code alignment (FlyDSL sets no function
+#   alignment).
 
 
 def compile_gemm_fp8_skinny(N, K, preshuffle_b, plan: SkinnyPlan):
@@ -41,19 +61,11 @@ def compile_gemm_fp8_skinny(N, K, preshuffle_b, plan: SkinnyPlan):
     from global.
     plan.m_blocks: one WG per 16x16 C block (M > 16), W = 1.
     """
+    if not skinny_plan_ok(plan, N, K):
+        raise ValueError(f"FlyDSL blockscale skinny kernel has no variant {plan}")
     W, D, A_ROWS, MBLK = plan.waves, plan.depth, plan.a_rows, plan.m_blocks
     KB = K // TILE_K
-    A_PITCH = KB // W * TILE_K if W in (1, 2, 4, 8) else 0
-    if not (
-        W in (1, 2, 4, 8)
-        and KB % W == 0
-        and D >= 1
-        and N % 16 == 0
-        and A_ROWS in (0, 1, 2, 4)
-        and (A_ROWS == 0 or A_PITCH <= 1024)
-        and (not MBLK or (W == 1 and A_ROWS == 0))
-    ):
-        raise ValueError(f"FlyDSL blockscale skinny kernel has no variant {plan}")
+    A_PITCH = KB // W * TILE_K
     assert N * K < 2**31
     KPW = KB // W
     D = min(D, KPW)
@@ -70,14 +82,13 @@ def compile_gemm_fp8_skinny(N, K, preshuffle_b, plan: SkinnyPlan):
     # KSTRIDE (A from global): K blocks strided over the waves and rotated by
     # tile (see kb_of).
     KSTRIDE = not A_LDS
-    # B is read once: non-temporal loads on preshuffled B (1x7168x7168 1.160x
-    # against 1.113-1.142x). Plain B lost with nt (each wave load reads half of
-    # a 128 B line).
+    # B is read once: non-temporal loads on preshuffled B. Plain B is slower
+    # with nt (each wave load reads half of a 128 B line).
     B_AUX = 2 if preshuffle_b else 0
 
     @fx.struct
     class SkLDS:
-        red: fx.Array[Float32, W * 256, 16]
+        red: fx.Array[fx.Float32, W * 256, 16]
         # A_LDS: per wave a 1 KB zero block, then its A slice (A_ROWS rows x
         # KPW K blocks, row pitch KPW * 128 B).
         asl: fx.Array[fx.Int32, max(W * (1 + A_NI) * 256, 4), 16]
@@ -126,7 +137,7 @@ def compile_gemm_fp8_skinny(N, K, preshuffle_b, plan: SkinnyPlan):
                 return kb0 + kk
 
         soff0 = fx.Int32(0).ir_value()
-        OOB = fx.Int32(0x40000000)
+        OOB = fx.Int32(OOB_OFFSET)
 
         def rsrc(arg, nbytes):
             base = fx.recast_iter(fx.Uint8, arg)
@@ -390,8 +401,9 @@ def compile_gemm_fp8_skinny(N, K, preshuffle_b, plan: SkinnyPlan):
         if wave == 0:
             store_c(red_sum() if const_expr(W > 1) else acc)
 
-        # 4 KiB-aligned kernel text, as the tile kernel's: an s_endpgm no wave
-        # reaches, then the padding. Must stay the last thing traced.
+        # 4 KiB-aligned kernel text (see the end of tile.py's gemm_body): an
+        # s_endpgm no wave reaches, then the padding. Must stay the last thing
+        # traced.
         rocdl.sched_barrier(0)
         _llvm.inline_asm(None, [], "s_endpgm\n.p2align 12", "", has_side_effects=True)
 

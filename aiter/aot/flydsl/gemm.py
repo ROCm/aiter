@@ -560,7 +560,7 @@ def replay(job: dict) -> None:
 
 def probe_sizes(job: dict, low: int) -> list[int]:
     """The smallest M in (low, job's M) of each blockscale plan its ends do not
-    request: the FlyDSL blockscale kernel varies with M (planner.plan_gemm)
+    request: the FlyDSL blockscale kernel varies with M (plan.plan_gemm)
     and can change and change back inside a row's range."""
     name = job["kernel_name"]
     if not name.startswith("flydsl_blockscale_8w_"):

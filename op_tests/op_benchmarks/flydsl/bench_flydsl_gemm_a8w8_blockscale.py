@@ -17,12 +17,13 @@ Modes (each launch in a CUDA graph, replayed back to back):
           weights never stay cached. GEMM time = (graph time - time of the same
           graph without the GEMMs) / launches.
 
-Shape sets: pr63 (the PR description's 63 shapes), mimo_prefill, b200 (the other
-two FP8 GEMMs of the B200 MiMo trace), decode (MiMo's three N x K at small M),
-mimo (the last three together). Every arm's output is checked against an fp32
-reference and against the reference arm.
+Shape sets: pr63 (63 shapes: MiMo QKV prefill plus small square, small and
+large rectangular shapes), mimo_prefill, mimo_4k (MiMo's other two FP8 GEMMs at
+M = 4074 and 4096), decode (MiMo's three N x K at small M), mimo (the last
+three together). Every arm's output is checked against an fp32 reference and
+against the reference arm.
 
-Run (one process per GPU; aiter's ``gpuq`` hands out GPUs on shared machines):
+Run (one process per GPU, each on a GPU of its own):
     python op_tests/op_benchmarks/flydsl/bench_flydsl_gemm_a8w8_blockscale.py \\
         --arm ref=HEAD --arm aa=HEAD --arm new=. --sets pr63,mimo -o run1.csv
     python op_tests/op_benchmarks/flydsl/bench_flydsl_gemm_a8w8_blockscale.py \\
@@ -49,6 +50,8 @@ import torch
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 # Modules each arm brings itself; the rest of aiter is shared by all arms.
+# kernels.gemm_a8w8_blockscale_8wave is the kernel module of revisions before
+# kernels/blockscale_8wave, so older arms can still be timed.
 SWAPPED = (
     "aiter.ops.flydsl.gemm_a8w8_blockscale",
     "aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common",
@@ -103,7 +106,7 @@ SETS = {
         ("MiMo QKV prefill", m, 3392, 6144, _BOTH)
         for m in (19104, 20464, 22928, 26984, 31896, 31944, 32536, 32768)
     ],
-    "b200": [
+    "mimo_4k": [
         (f"MiMo {n}x{k}", m, n, k, _BOTH) for n, k in _MIMO_NK[1:] for m in (4074, 4096)
     ],
     "decode": [
@@ -112,7 +115,7 @@ SETS = {
         for m in (1, 2, 4, 8, 16, 32, 64, 128, 256)
     ],
 }
-SETS["mimo"] = SETS["mimo_prefill"] + SETS["b200"] + SETS["decode"]
+SETS["mimo"] = SETS["mimo_prefill"] + SETS["mimo_4k"] + SETS["decode"]
 
 
 def _swapped(name):

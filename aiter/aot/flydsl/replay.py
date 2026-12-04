@@ -29,8 +29,8 @@ A module provides
   whose jobs have their sizes identified, ``scan_sizes(job, low)``, the
   sizes of a job's range to identify there (default: every one),
   ``probe_sizes(job, low)``, sizes of the range other archs replay besides
-  its ends and their bisection, and ``REFUSALS``, the limits the runtime meets at sizes inside a row's range
-  (all below).
+  its ends and their bisection, and ``REFUSALS``, the limits the runtime
+  meets at sizes inside a row's range (all below).
 
 Its ``python -m`` entry is :func:`main`, and ``setup.py``'s build runs
 :func:`run_default`. Both run one process per target arch (``replay_env``),

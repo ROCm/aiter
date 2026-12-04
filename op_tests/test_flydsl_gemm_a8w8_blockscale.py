@@ -3,8 +3,8 @@
 
 """Correctness and resources of the FlyDSL 8-wave FP8 blockscale GEMM (gfx950).
 
-Calls the kernel directly, without tuned-CSV dispatch. The correctness cases
-cover K=256, partial M and N tiles, N below one tile (N <= 128, with and
+The correctness cases call the kernel directly, without tuned-CSV dispatch.
+They cover K=256, partial M and N tiles, N below one tile (N <= 128, with and
 without the rotated K walk of K >= 1024), last N tiles of 64 and 128 columns
 on the half-N body, plain B's N % 16 == 8, M <= 128 with each of 32, 64 and
 128 live rows, narrow 256x128 tiles (all rows or 128 live rows) and short
@@ -12,24 +12,29 @@ on the half-N body, plain B's N % 16 == 8, M <= 128 with each of 32, 64 and
 four-slot LDS ring, mixed grids (full tiles, then the last M tiles as
 256x128 tiles) and split-K (2 to 8 splits, even and uneven, over narrow,
 live-row and full tiles, with and without the ring and the direct C store),
-each in at least one B layout and output dtype. Each case
-pins its plan, so every body runs at the tails whatever the planner picks
-there. C sits at
-the front of a sentinel-filled buffer, so the test also catches unwritten elements and
-stores past the end of C. Launchers are reused across M, as the adapter's cache
-of one launcher per plan does in serving. A K=256 grid that fills the GPU and
-two split-K grids are launched 400 times with idle gaps and every launch must
-match the first, which catches intermittent races and a nondeterministic fold.
-Split-K launches also run in CUDA graphs, interleaved with each other and with
-eager launches, and after stale tickets an interrupted launch would leave.
-The planner test checks the plan of the MiMo shapes.
-The resource test compiles every plan without a GPU and requires zero scratch
-at the 8-wave register budget.
+each in at least one B layout and output dtype. Each case pins its plan, so
+every body runs at the tails whatever the planner picks there; the coverage
+test checks that every kernel variant the tuned CSVs reach is one of them.
+C sits inside a sentinel-filled buffer, so the test also catches unwritten
+elements and stores outside C. Launchers are reused across M, as the
+adapter's cache of one launcher per plan does in serving. A K=256 grid that
+fills the GPU and two split-K grids are launched 400 times with idle gaps and
+every launch must match the first, which catches intermittent races and a
+nondeterministic fold. Split-K launches also run in CUDA graphs, interleaved
+with each other and with eager launches, after stale tickets an interrupted
+launch would leave, and with their first compile inside a capture. The
+routing test checks that the tuned ops reach FlyDSL exactly where a row says
+flydsl.
+
+The planner, coverage, AOT probe and resource tests need no GPU and run on
+any runner: the resource test compiles every plan for gfx950 with the GPUs
+hidden and requires zero scratch at the 8-wave register budget.
 
 Run:
     python op_tests/test_flydsl_gemm_a8w8_blockscale.py
 """
 
+import glob
 import os
 import re
 import subprocess
@@ -38,11 +43,15 @@ import textwrap
 import time
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
+import aiter
 import aiter.ops.flydsl.gemm_a8w8_blockscale as adapter
-from aiter.jit.utils.chip_info import get_gfx_runtime
+import aiter.ops.gemm_op_a8w8 as gemm_op
+from aiter.jit.core import AITER_CONFIGS
+from aiter.jit.utils.build_targets import torch_processor_count_to_cu
 from aiter.ops.flydsl.gemm_a8w8_blockscale import run_gemm_a8w8_blockscale
 from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     VALIDATED_CU_NUM,
@@ -58,13 +67,23 @@ from aiter.ops.flydsl.kernels.blockscale_8wave.plan import (
     plan_fits,
     plan_gemm,
 )
+from aiter.ops.flydsl.kernels.blockscale_8wave.variant import tile_variant
 from aiter.ops.shuffle import shuffle_weight
 from aiter.utility.graph_alloc import ROUTES_INSIDE_CAPTURE
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or get_gfx_runtime() != "gfx950"
-    or torch.cuda.get_device_properties(0).multi_processor_count != VALIDATED_CU_NUM,
+
+def _on_validated_gpu():
+    if not torch.cuda.is_available():
+        return False
+    props = torch.cuda.get_device_properties(0)
+    gfx = props.gcnArchName.split(":", 1)[0]
+    cu_num = torch_processor_count_to_cu(gfx, props.multi_processor_count)
+    return gfx == "gfx950" and cu_num == VALIDATED_CU_NUM
+
+
+# The planner, coverage, AOT probe and resource tests run without it.
+gpu = pytest.mark.skipif(
+    not _on_validated_gpu(),
     reason="FlyDSL blockscale GEMM requires a 256-CU gfx950 (MI350X/MI355X)",
 )
 
@@ -102,49 +121,26 @@ CASES = [
     (256, 512, 256, True, FP16, FULL),
     (257, 576, 512, False, BF16, FULL),  # one-row M tail, 64-column N tail
     (257, 576, 512, True, BF16, FULL),
-    (300, 384, 1024, False, FP16, FULL),  # 128-column N tail: half-N body, both repeats
+    # 128-column N tail: half-N body, both repeats
+    (300, 384, 1024, False, FP16, FULL),
     (300, 384, 1024, True, BF16, FULL),
-    (
-        600,
-        3392,
-        1024,
-        True,
-        BF16,
-        FULL,
-    ),  # MiMo QKV N: 64-column tail on the half-N body
+    # MiMo QKV N: 64-column tail on the half-N body
+    (600, 3392, 1024, True, BF16, FULL),
     (1000, 1344, 2048, False, FP16, FULL),  # M and N tails together
     (1000, 1344, 2048, True, BF16, FULL),
     (300, 200, 512, False, BF16, FULL),  # N % 16 == 8, plain B only
-    (
-        257,
-        64,
-        256,
-        False,
-        FP16,
-        FULL,
-    ),  # N <= 128: the right half of every tile is padding
+    # N <= 128: the right half of every tile is padding
+    (257, 64, 256, False, FP16, FULL),
     (257, 128, 256, True, BF16, FULL),
     (300, 128, 512, True, BF16, FULL),
     (300, 80, 1024, True, FP16, FULL),  # K >= 1024: K walk rotated per XCD
     (520, 120, 2048, False, BF16, FULL),
     # M <= 128: one M tile with 32, 64 or 128 live rows
-    (
-        1,
-        208,
-        1024,
-        True,
-        BF16,
-        live(32),
-    ),  # one row; N below one tile and one scale block
+    # One row; N below one tile and one scale block
+    (1, 208, 1024, True, BF16, live(32)),
     (1, 208, 1024, False, FP16, live(32)),
-    (
-        32,
-        576,
-        256,
-        True,
-        BF16,
-        live(32),
-    ),  # 32 rows: dword A loads; single-iteration K loop
+    # 32 rows: dword A loads; single-iteration K loop
+    (32, 576, 256, True, BF16, live(32)),
     (17, 384, 512, False, FP16, live(32)),
     (33, 1344, 1024, True, FP16, live(64)),  # 64 rows: one live M slice
     (64, 1344, 2048, False, BF16, live(64)),  # plain B: K walk rotated per N tile
@@ -217,6 +213,26 @@ CASES = [
     (100, 384, 512, False, BF16, m_blocks(4)),  # 4-row M tail
     (17, 48, 256, True, FP16, m_blocks(2)),  # one-row M tail
     (300, 208, 512, False, BF16, m_blocks(4)),  # 80-column ScaleB tail
+    # Variants of tuned rows, at fewer rows than the rows' M: the MiMo decode
+    # rows, the 36864- and 9216-wide plain-B rows, the preshuffled-B rows whose
+    # N is no multiple of 256, and MiMo's short and narrow live-row tiles
+    (1, 3392, 6144, True, BF16, skinny(8, 4, 1)),
+    (2, 3392, 6144, True, FP16, skinny(8, 4, 2)),
+    (4, 3392, 6144, True, BF16, skinny(8, 4, 4)),
+    (100, 36864, 7168, False, BF16, FULL),
+    (96, 36864, 7168, False, FP16, live(128)),
+    (300, 128, 7168, False, BF16, FULL),
+    (300, 9216, 7168, False, FP16, NARROW),
+    (200, 9216, 7168, False, BF16, short(128)),
+    (300, 3072, 1536, True, BF16, FULL),
+    (300, 2240, 7168, True, FP16, FULL),
+    (300, 2176, 4096, True, BF16, FULL),
+    (300, 2112, 7168, True, BF16, FULL),
+    (300, 2112, 7168, True, FP16, NARROW),
+    (300, 16, 4096, True, BF16, FULL),
+    (100, 3392, 6144, True, BF16, short(32)),
+    (200, 3392, 6144, True, FP16, short(64)),
+    (6, 32768, 6144, True, BF16, live(32, 128)),
 ]
 
 # About one output rounding step: half a BF16 ulp, one FP16 ulp.
@@ -252,40 +268,34 @@ def prepare(m, n, k, preshuffle_b):
     return x, wq, xs, w_scale, ref
 
 
-def run_and_check(m, n, k, preshuffle_b, out_dtype, plan=None, monkeypatch=None):
-    """plan: the plan to run instead of the planner's (needs monkeypatch)."""
-    if plan is not None:
-        monkeypatch.setattr(adapter, "plan_gemm", lambda *shape: plan)
+def assert_matches(out, ref):
+    rtol = RTOL[out.dtype]
+    atol = 1e-3 * ref.abs().max().item()
+    torch.testing.assert_close(out.float(), ref, rtol=rtol, atol=atol)
+
+
+def run_and_check(m, n, k, preshuffle_b, out_dtype, plan=None):
+    """plan: the plan to run instead of the planner's."""
     x, wq, xs, w_scale, ref = prepare(m, n, k, preshuffle_b)
 
     guard = 256 * n
-    buf = torch.full((m * n + guard,), float("nan"), dtype=out_dtype, device="cuda")
-    out = buf[: m * n].view(m, n)
+    buf = torch.full(
+        (guard + m * n + guard,), float("nan"), dtype=out_dtype, device="cuda"
+    )
+    out = buf[guard : guard + m * n].view(m, n)
     name = kernelInstance(preshuffle_b).name
-    run_gemm_a8w8_blockscale(x, wq, xs, w_scale, out, name, preshuffle_b)
+    run_gemm_a8w8_blockscale(x, wq, xs, w_scale, out, name, preshuffle_b, plan)
     torch.cuda.synchronize()
 
-    assert buf[m * n :].isnan().all(), "kernel stored past the end of C"
-    torch.testing.assert_close(
-        out.float(),
-        ref,
-        rtol=RTOL[out_dtype],
-        atol=1e-3 * ref.abs().max().item(),
-    )
+    assert buf[:guard].isnan().all(), "kernel stored before the start of C"
+    assert buf[guard + m * n :].isnan().all(), "kernel stored past the end of C"
+    assert_matches(out, ref)
 
 
+@gpu
 @pytest.mark.parametrize("m,n,k,preshuffle_b,out_dtype,plan", CASES)
-def test_flydsl_gemm_a8w8_blockscale(
-    m, n, k, preshuffle_b, out_dtype, plan, monkeypatch
-):
-    run_and_check(m, n, k, preshuffle_b, out_dtype, plan, monkeypatch)
-
-
-def test_flydsl_gemm_a8w8_blockscale_reuses_launcher_across_m():
-    # M is a runtime argument: one (N, K, layout, dtype, plan) launcher serves
-    # every M of its plan.
-    for m in (256, 257, 1):
-        run_and_check(m, 576, 512, False, BF16)
+def test_flydsl_gemm_a8w8_blockscale(m, n, k, preshuffle_b, out_dtype, plan):
+    run_and_check(m, n, k, preshuffle_b, out_dtype, plan)
 
 
 # (N, K, preshuffle_b, out dtype, M in call order) on the cached launchers. The M
@@ -300,6 +310,7 @@ REUSE = [
 ]
 
 
+@gpu
 @pytest.mark.parametrize("n,k,preshuffle_b,out_dtype,ms", REUSE)
 def test_flydsl_gemm_a8w8_blockscale_reuses_launcher_across_variants(
     n, k, preshuffle_b, out_dtype, ms
@@ -308,55 +319,43 @@ def test_flydsl_gemm_a8w8_blockscale_reuses_launcher_across_variants(
         run_and_check(m, n, k, preshuffle_b, out_dtype)
 
 
+def assert_repeats(m, n, k, preshuffle_b):
+    """400 launches, with idle gaps, must each match the first bit for bit."""
+    x, wq, xs, w_scale, ref = prepare(m, n, k, preshuffle_b)
+    name = kernelInstance(preshuffle_b).name
+    first = torch.full((m, n), float("nan"), dtype=BF16, device="cuda")
+    run_gemm_a8w8_blockscale(x, wq, xs, w_scale, first, name, preshuffle_b)
+    assert_matches(first, ref)
+    out, differ = torch.empty_like(first), 0
+    for i in range(400):
+        if i % 50 == 0:
+            torch.cuda.synchronize()
+            time.sleep(0.5)
+        out.fill_(float("nan"))
+        run_gemm_a8w8_blockscale(x, wq, xs, w_scale, out, name, preshuffle_b)
+        differ += (out.view(torch.int16) != first.view(torch.int16)).any()
+    assert int(differ) == 0, f"{int(differ)} of 400 launches differ from the first"
+
+
+@gpu
 @pytest.mark.parametrize("m", [4096, 4608])
 @pytest.mark.parametrize("preshuffle_b", [False, True])
 def test_flydsl_gemm_a8w8_blockscale_k256_repeated(preshuffle_b, m):
     # An intermittent race shows only over many launches of a grid that fills the
     # GPU (256 work-groups at M=4096; 288 tiles at M=4608, more than the CUs), and
-    # most often in a launch that follows an idle GPU. The kernel is deterministic:
-    # every launch must match the first.
-    n, k = 4096, 256
-    x, wq, xs, w_scale, ref = prepare(m, n, k, preshuffle_b)
-    name = kernelInstance(preshuffle_b).name
-    first = torch.full((m, n), float("nan"), dtype=BF16, device="cuda")
-    run_gemm_a8w8_blockscale(x, wq, xs, w_scale, first, name, preshuffle_b)
-    torch.testing.assert_close(
-        first.float(), ref, rtol=RTOL[BF16], atol=1e-3 * ref.abs().max().item()
-    )
-    out, differ = torch.empty_like(first), 0
-    for i in range(400):
-        if i % 50 == 0:
-            torch.cuda.synchronize()
-            time.sleep(0.5)
-        out.fill_(float("nan"))
-        run_gemm_a8w8_blockscale(x, wq, xs, w_scale, out, name, preshuffle_b)
-        differ += (out.view(torch.int16) != first.view(torch.int16)).any()
-    assert int(differ) == 0, f"{int(differ)} of 400 launches differ from the first"
+    # most often in a launch that follows an idle GPU.
+    assert_repeats(m, 4096, 256, preshuffle_b)
 
 
+@gpu
 @pytest.mark.parametrize(
     "m,n,k,preshuffle_b", [(17, 7168, 7168, False), (128, 4096, 4096, True)]
 )
 def test_flydsl_gemm_a8w8_blockscale_splitk_repeated(m, n, k, preshuffle_b):
     # The last arrival folds the partials in split order whichever split
-    # arrives last: every launch must match the first bit for bit.
+    # arrives last.
     assert plan_gemm(m, n, k, preshuffle_b).splits > 1
-    x, wq, xs, w_scale, ref = prepare(m, n, k, preshuffle_b)
-    name = kernelInstance(preshuffle_b).name
-    first = torch.full((m, n), float("nan"), dtype=BF16, device="cuda")
-    run_gemm_a8w8_blockscale(x, wq, xs, w_scale, first, name, preshuffle_b)
-    torch.testing.assert_close(
-        first.float(), ref, rtol=RTOL[BF16], atol=1e-3 * ref.abs().max().item()
-    )
-    out, differ = torch.empty_like(first), 0
-    for i in range(400):
-        if i % 50 == 0:
-            torch.cuda.synchronize()
-            time.sleep(0.5)
-        out.fill_(float("nan"))
-        run_gemm_a8w8_blockscale(x, wq, xs, w_scale, out, name, preshuffle_b)
-        differ += (out.view(torch.int16) != first.view(torch.int16)).any()
-    assert int(differ) == 0, f"{int(differ)} of 400 launches differ from the first"
+    assert_repeats(m, n, k, preshuffle_b)
 
 
 # Split-K shapes of the graph and ticket tests: 4 splits over 56 tiles, and
@@ -385,6 +384,7 @@ def _split_runs(stream):
     return runs
 
 
+@gpu
 @pytest.mark.parametrize("eager_first", [True, False])
 def test_flydsl_gemm_a8w8_blockscale_splitk_graphs(eager_first):
     # Two graphs on one stream, each with split-K launches (two of one shape
@@ -426,6 +426,7 @@ def test_flydsl_gemm_a8w8_blockscale_splitk_graphs(eager_first):
                 assert torch.equal(out.view(torch.int16), want.view(torch.int16)), name
 
 
+@gpu
 def test_flydsl_gemm_a8w8_blockscale_splitk_stale_tickets():
     # A launch interrupted mid-way leaves counts in the ticket half it counted
     # on. The next launch counts on the other half and zeroes this one, so
@@ -444,6 +445,147 @@ def test_flydsl_gemm_a8w8_blockscale_splitk_stale_tickets():
             stream.synchronize()
             assert torch.equal(out.view(torch.int16), want.view(torch.int16))
         assert not tickets.buf.any(), "tickets not zero after complete launches"
+
+
+@gpu
+def test_flydsl_gemm_a8w8_blockscale_compiles_in_capture():
+    # A split-K shape no other test compiles: its launcher is compiled, and its
+    # stream's tickets built, inside the capture.
+    if not ROUTES_INSIDE_CAPTURE:
+        pytest.skip("tickets first built in a capture need torch >= 2.10")
+    m, n, k, ps, plan = 20, 1088, 2048, False, split(4, 32)
+    x, wq, xs, w_scale, ref = prepare(m, n, k, ps)
+    name = kernelInstance(ps).name
+    out = torch.full((m, n), float("nan"), dtype=BF16, device="cuda")
+    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    with torch.cuda.graph(graph, stream=stream):
+        run_gemm_a8w8_blockscale(x, wq, xs, w_scale, out, name, ps, plan)
+    for _ in range(2):
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert_matches(out, ref)
+
+
+@gpu
+@pytest.mark.parametrize("preshuffle_b", [False, True])
+def test_flydsl_gemm_a8w8_blockscale_empty_batch(preshuffle_b):
+    # M = 0 (an idle data-parallel rank) is supported and launches nothing,
+    # directly and through the tuned op.
+    n, k = 3392, 6144
+    x = torch.empty(0, k, dtype=torch.float8_e4m3fn, device="cuda")
+    w = torch.empty(n, k, dtype=torch.float8_e4m3fn, device="cuda")
+    x_scale = torch.empty(0, k // 128, device="cuda")
+    w_scale = torch.empty(-(-n // 128), k // 128, device="cuda")
+    out = torch.empty(0, n, dtype=BF16, device="cuda")
+    assert adapter.is_supported(x, w, out, preshuffle_b)
+    name = kernelInstance(preshuffle_b).name
+    got = run_gemm_a8w8_blockscale(x, w, x_scale, w_scale, out, name, preshuffle_b)
+    assert got is out
+    if preshuffle_b:
+        got = aiter.gemm_a8w8_blockscale_bpreshuffle(x, w, x_scale, w_scale, BF16)
+        assert got.shape == (0, n)
+
+
+@gpu
+def test_flydsl_gemm_a8w8_blockscale_x_scale_views():
+    # Preshuffled B takes x_scale's [K/128, M] memory as contiguous bytes, or
+    # as SGLang's (M, K/128) view with stride (1, M); other strided views fail.
+    m, n, k = 100, 1344, 1024
+    x, wq, xs, w_scale, ref = prepare(m, n, k, True)
+    name = kernelInstance(True).name
+    sglang_view = xs.view(k // 128, m).T
+    assert sglang_view.stride() == (1, m)
+    out = torch.empty(m, n, dtype=BF16, device="cuda")
+    run_gemm_a8w8_blockscale(x, wq, sglang_view, w_scale, out, name, True)
+    assert_matches(out, ref)
+    strided = torch.empty(m, 2 * (k // 128), device="cuda")[:, ::2]
+    with pytest.raises(ValueError, match="preshuffle x_scale"):
+        run_gemm_a8w8_blockscale(x, wq, strided, w_scale, out, name, True)
+
+
+@gpu
+@pytest.mark.parametrize("preshuffle_b", [False, True])
+def test_flydsl_gemm_a8w8_blockscale_strided_out(preshuffle_b):
+    # A non-contiguous Out is written through a copy: its own columns only.
+    m, n, k = 100, 1344, 1024
+    x, wq, xs, w_scale, ref = prepare(m, n, k, preshuffle_b)
+    name = kernelInstance(preshuffle_b).name
+    buf = torch.full((m, n + 64), float("nan"), dtype=FP16, device="cuda")
+    out = buf[:, :n]
+    assert not out.is_contiguous()
+    assert run_gemm_a8w8_blockscale(x, wq, xs, w_scale, out, name, preshuffle_b) is out
+    assert buf[:, n:].isnan().all()
+    assert_matches(out, ref)
+
+
+# (tuned op, N, K, M values): MiMo's preshuffled QKV shape on its M grid
+# (1, 4096, 65536), off it (3, 100, 4097, 20000), empty and past its last row;
+# plain B at a tuned 5120x5120 shape, on and off its grid.
+ROUTES = [
+    (True, 3392, 6144, (0, 1, 3, 100, 4096, 4097, 20000, 65536, 65537)),
+    (False, 5120, 5120, (100, 8000, 8192, 8193)),
+]
+# Rows of the MiMo and 5120x5120 tables that must stay FlyDSL, and the M past
+# MiMo's last row, which has none.
+ROUTE_FLYDSL = {(True, 1), (True, 4096), (True, 65536), (False, 8192)}
+ROUTE_UNTUNED = {(True, 65537)}
+
+
+@gpu
+@pytest.mark.parametrize("preshuffle_b,n,k,ms", ROUTES)
+def test_flydsl_gemm_a8w8_blockscale_tuned_routing(monkeypatch, preshuffle_b, n, k, ms):
+    """The tuned ops run FlyDSL exactly where the shape's row says flydsl.
+
+    The backends are replaced by recorders, so the test launches no kernel.
+    FlyDSL's is_supported gate still runs."""
+    calls = []
+
+    def flydsl(XQ, WQ, x_scale, w_scale, Out, *args, **kwargs):
+        calls.append("flydsl")
+        return Out
+
+    def other(XQ, WQ, *args, **kwargs):
+        calls.append("other")
+        return torch.empty(XQ.shape[0], WQ.shape[0], dtype=BF16, device=XQ.device)
+
+    monkeypatch.setattr(adapter, "run_gemm_a8w8_blockscale", flydsl)
+    for backend in (
+        "gemm_a8w8_blockscale_ck",
+        "gemm_a8w8_blockscale_cktile",
+        "gemm_a8w8_blockscale_bpreshuffle_ck",
+        "gemm_a8w8_blockscale_bpreshuffle_cktile",
+        "gemm_a8w8_blockscale_bpreshuffle_asm",
+        "_blockscale_triton",
+    ):
+        monkeypatch.setattr(gemm_op, backend, other)
+
+    tuned_file = (
+        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE
+        if preshuffle_b
+        else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
+    )
+    w = torch.empty(n, k, dtype=torch.float8_e4m3fn, device="cuda")
+    w_scale = torch.ones(-(-n // 128), k // 128, device="cuda")
+    for m in ms:
+        x = torch.empty(m, k, dtype=torch.float8_e4m3fn, device="cuda")
+        x_scale = torch.ones(m, k // 128, device="cuda")
+        if preshuffle_b:
+            x_scale = x_scale.T.contiguous().view(m, k // 128)
+            op = aiter.gemm_a8w8_blockscale_bpreshuffle
+        else:
+            op = aiter.gemm_a8w8_blockscale
+        calls.clear()
+        op(x, w, x_scale, w_scale, BF16)
+        row = gemm_op.get_CKGEMM_config(
+            m, n, k, tuned_file, gfx="gfx950", cu_num=VALIDATED_CU_NUM
+        )
+        if (preshuffle_b, m) in ROUTE_FLYDSL:
+            assert row is not None and row["libtype"] == "flydsl", (m, n, k)
+        if (preshuffle_b, m) in ROUTE_UNTUNED:
+            assert row is None, (m, n, k)
+        want = row is not None and row["libtype"] == "flydsl"
+        assert calls == ["flydsl" if want else "other"], (m, n, k, calls)
 
 
 @pytest.mark.parametrize("cu_num", [128, 192])
@@ -603,6 +745,64 @@ def test_flydsl_gemm_a8w8_blockscale_plans_fit(preshuffle_b):
 def test_flydsl_gemm_a8w8_blockscale_plan_fits_limits(plan, shape):
     fits = plan == skinny(4)
     assert plan_fits(plan, *shape, True) == fits
+
+
+def _variant(n, k, preshuffle_b, plan):
+    """The compiled kernel a plan selects: it depends on N, K and B, not on M."""
+    if isinstance(plan, SkinnyPlan):
+        return ("skinny", preshuffle_b, plan)
+    return ("tile", preshuffle_b, tile_variant(n, k, preshuffle_b, plan))
+
+
+def _tuned_flydsl_rows():
+    """(M, N, K, preshuffle_b) of every FlyDSL blockscale row in the tuned CSVs."""
+    configs = os.path.join(os.path.dirname(aiter.__file__), "configs")
+    rows = set()
+    for path in glob.glob(os.path.join(configs, "**", "*.csv"), recursive=True):
+        df = pd.read_csv(path)
+        if not {"M", "N", "K", "kernelName"} <= set(df.columns):
+            continue
+        df = df[df["kernelName"].astype(str).str.startswith("flydsl_blockscale_8w_")]
+        for m, n, k, name in zip(df.M, df.N, df.K, df.kernelName):
+            rows.add((int(m), int(n), int(k), name.endswith("_ps1")))
+    return rows
+
+
+def test_flydsl_gemm_a8w8_blockscale_cases_cover_tuned_variants():
+    """Every kernel variant a tuned row runs is one CASES checks."""
+    tested = {_variant(n, k, ps, plan) for _, n, k, ps, _, plan in CASES}
+    missing = {}
+    for m, n, k, ps in sorted(_tuned_flydsl_rows()):
+        variant = _variant(n, k, ps, plan_gemm(m, n, k, ps))
+        if variant not in tested:
+            missing.setdefault(variant, (m, n, k, ps))
+    assert not missing, f"untested variants of tuned rows: {list(missing.values())}"
+
+
+@pytest.mark.parametrize(
+    "n,k,ps,low,high",
+    [
+        (3392, 6144, True, 1, 600),
+        (3392, 6144, False, 16, 20464),
+        (32768, 6144, True, 1, 4096),
+        (6144, 16384, True, 2, 512),
+    ],
+)
+def test_flydsl_gemm_a8w8_blockscale_aot_probe_sizes(n, k, ps, low, high):
+    """AOT replay compiles a row's ends and probe_sizes(): every plan over
+    (low, high], each at its first M."""
+    # Importing the AOT module merges every tuned-config table.
+    from aiter.aot.flydsl.gemm import probe_sizes
+
+    job = {"kernel_name": kernelInstance(ps).name, "n": n, "k": k, "m": high}
+    sizes = probe_sizes(job, low)
+    first = {}
+    for m in range(low, high + 1):
+        first.setdefault(plan_gemm(m, n, k, ps), m)
+    ends = {plan_gemm(low, n, k, ps), plan_gemm(high, n, k, ps)}
+    assert sizes == sorted(m for plan, m in first.items() if plan not in ends)
+    assert len(sizes) >= 2
+    assert probe_sizes({**job, "kernel_name": "a8w8_blockscale_ck"}, low) == []
 
 
 # (N, K) of the resource test: the full and half-N bodies of N=3392's tail with
@@ -773,6 +973,7 @@ def test_flydsl_gemm_a8w8_blockscale_scale_b_hazard_screen():
 
 
 def test_flydsl_gemm_a8w8_blockscale_resources(tmp_path):
+    pytest.importorskip("flydsl")
     specs = {
         (n, k, ps): plan_ms(n, k, ps)
         for n, k in RESOURCE_NK
