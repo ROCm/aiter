@@ -6,7 +6,7 @@ line is a pytest selector (a test file, ``file::test``, ``file::Class::test``,
 or one exact parametrized node ID), optionally followed by the exact number of
 nodes it must collect::
 
-    op_tests/test_moe_sorting.py::test_moe_sorting_invalid_topk_ids 1
+    op_tests/test_moe_local_expert_ids.py::test_moe_sorting_return_local_topk_ids 1
     op_tests/triton_tests/moe/moe_routing/test_moe_routing.py::test_topk_in_range 12
 
 The contract:
