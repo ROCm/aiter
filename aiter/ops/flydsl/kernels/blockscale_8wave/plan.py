@@ -117,16 +117,25 @@ def _split_degree(grid: int, M: int, N: int, K: int, s_max: int, budget: float):
 
 
 def _decode_narrow_splits(M: int, N: int, K: int) -> int:
-    """M <= 64: split-K over 256x128 tiles whenever it splits at all, else 0.
+    """M <= 64: split-K over 256x128 tiles whenever it splits at all, 1 for
+    unsplit 256x128 tiles, else 0.
 
     It beat the full-width split on every timed decode shape (64x8192x8192
     S=4 21.4 against 26.6 us, 1x7168x7168 S=4 16.3 against 18.2): more WGs
     stream B, and the folder reads half-width partials. One WG per CU:
     1x7168x7168 at S=7 on 392 WGs ran 17.3 us.
+
+    Unsplit when a split grid would pass one round but the 256x128 grid fills
+    more than half of it: it beat 256x256 tiles split twice (the same WG
+    count, plus a fold) or unsplit at N 17408-32768, M 16-64, K 256-16384 by
+    1.02-1.80x, except 64x24576x16384 ps (0.97x).
     """
     if M > 64 or N <= BLOCK_N:
         return 0
-    s = _split_degree(_ceildiv(N, BLOCK_N), M, N, K, MAX_SPLITS, 0.3)
+    grid = _ceildiv(N, BLOCK_N)
+    s = _split_degree(grid, M, N, K, MAX_SPLITS, 0.3)
+    if s == 1 and NUM_CUS // 2 < grid <= NUM_CUS:
+        return 1
     return s if s > 1 else 0
 
 
@@ -220,7 +229,7 @@ SKINNY_TABLE = {
 }
 # preshuffle_b -> MiB of A reads up to which the skinny kernel runs, with at
 # most / more than 8 K blocks a wave.
-SKINNY_A_MIB = {False: (24, 0), True: (48, 16)}
+SKINNY_A_MIB = {False: (24, 0), True: (56, 16)}
 
 
 def _skinny_plan(M: int, N: int, K: int, preshuffle_b: bool) -> SkinnyPlan | None:
@@ -255,10 +264,15 @@ def _skinny_plan(M: int, N: int, K: int, preshuffle_b: bool) -> SkinnyPlan | Non
         cfg = (waves, 4)
     waves, depth = cfg
     # Each of the N / 16 WGs reads all of A. Past SKINNY_A_MIB of A reads the
-    # split-K tiles ran faster (M 1-16, N 2048-32768, K 1024-16384, B rotated
-    # out of cache): 16x32768x6144 0.83x, 1x6144x16384 plain 0.92x,
-    # 4x6144x16384 ps 0.92x.
+    # tile plans ran faster (M 1-16, N 2048-32768, K 1024-16384, B rotated
+    # out of cache): 16x32768x6144 ps 0.85x, 1x6144x16384 plain 0.92x,
+    # 16x7168x16384 ps 0.88x. With plain B the unsplit 256x128 grid over more
+    # than half the CUs also beat it at small A reads (1x32768x6144 0.91x).
+    # Skinny won 1.04-1.20x on preshuffled B at K = 16384 up to 128 MiB, but
+    # 4-8x6144x16384 lost 0.82-0.96x to its 4-split plan, hence 16 MiB there.
     if N // 16 * M * K > SKINNY_A_MIB[preshuffle_b][KB // waves > 8] * 2**20:
+        return None
+    if not preshuffle_b and _ceildiv(N, BLOCK_N) > NUM_CUS // 2:
         return None
     # M <= 4: A through an LDS slice, ceil(KPW / 2) loads instead of 2 * KPW.
     a_rows = next((m for m in (1, 2, 4) if M <= m), 0) if KB // waves <= 8 else 0

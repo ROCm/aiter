@@ -454,7 +454,8 @@ def test_flydsl_gemm_a8w8_blockscale_rejects_unvalidated_cu_count(cu_num):
 
 # (N, K) -> {M: (tile_m, tile_n, live_rows[, splits]), a plan, or a plan per
 # preshuffle_b} at the MiMo shapes and the planner's edges: the skinny kernel
-# up to M = 16 while its A reads stay small, then up to M = 128 live rows, split-K (narrow tiles whenever they split at M <= 64),
+# up to M = 16 while its A reads stay small, then up to M = 128 live rows, split-K (narrow tiles whenever they split at M <= 64,
+# or fill over half the CUs unsplit),
 # short tiles while their grid fits one round of the CUs, then narrow tiles
 # while 256x256 tiles fill at most half the CUs; past that, a mixed grid when
 # the last round of full tiles is partial and fits one round of 256x128 tiles.
@@ -476,9 +477,10 @@ _PLAN_TABLE = {
         MIXED,
     ),
     (32768, 6144): (
-        skinny(8, 4, 1),
-        *[(256, 256, 32, 2)] * 3,  # M = 16: 192 MiB of skinny A reads
-        *[(256, 256, 64, 2)] * 2,
+        # Unsplit 256x128 tiles over all CUs; skinny on preshuffled B only
+        {False: (256, 128, 32), True: skinny(8, 4, 1)},
+        *[(256, 128, 32)] * 3,  # M = 16: 192 MiB of skinny A reads
+        *[(256, 128, 64)] * 2,
         *[(256, 128, 128)] * 2,
         (256, 128, 256),
         (256, 128, 256),
@@ -528,11 +530,16 @@ PLANS = [
     ((1, 2048, 36864, False), split(8, 32)),  # 36 K blocks a wave: too long
     ((4, 16384, 6144, False), skinny(8, 4, 4)),  # 24 MiB of A reads
     ((5, 16384, 6144, False), split(2, 32)),  # 30 MiB
-    ((12, 16384, 4096, True), skinny(8)),  # 48 MiB
-    ((13, 16384, 4096, True), split(2, 32)),  # 52 MiB
+    ((14, 16384, 4096, True), skinny(8)),  # 56 MiB
+    ((15, 16384, 4096, True), split(2, 32)),  # 60 MiB
     ((8, 2048, 16384, True), skinny(8)),  # 16 MiB, 16 K blocks a wave
     ((9, 2048, 16384, True), split(8, 32)),  # 18 MiB
     ((1, 2048, 16384, False), split(8, 32)),  # plain B: over 8 K blocks a wave
+    ((1, 16384, 1024, False), skinny(8, 4, 1)),  # 128 256x128 tiles
+    ((1, 16512, 1024, False), split(1, 32)),  # plain B: 129, unsplit
+    ((64, 17408, 4096, True), split(1, 64)),  # 136 256x128 tiles: unsplit
+    ((64, 16384, 4096, True), split(2, 64)),  # 128: split
+    ((64, 32896, 4096, True), live(64)),  # 257: not narrow
     ((256, 256, 256, False), m_blocks(2)),
     ((512, 512, 512, True), m_blocks(4)),
     ((256, 256, 256, True), short(32)),  # preshuffled B under 512x512 C
