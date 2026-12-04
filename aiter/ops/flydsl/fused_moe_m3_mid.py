@@ -31,9 +31,14 @@ from aiter.ops.flydsl.fused_moe_m3_decode import (
     _layout_conflict,
     prepare_decode_weights,
 )
+from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_common import (
+    on_supported_device,
+)
 from aiter.utility import dtypes
 
 ROWS = (449, 512)
+# the registry name of this implementation in ``tuned_shared_fmoe.csv`` rows
+IMPL_PREFIX = "impl__flydsl_m3mid__"
 SWIGLU_LIMIT = 7.0
 
 
@@ -49,10 +54,18 @@ def _tile_scales(s8: torch.Tensor) -> torch.Tensor:
     return tiled.contiguous().view(m32, H // 32)
 
 
-def route_quant_mid(x, router_weight, correction_bias, routed_scaling_factor=2.0):
+def route_quant_mid(
+    x,
+    router_weight,
+    correction_bias,
+    routed_scaling_factor=2.0,
+    num_valid_rows=None,
+):
     """449-512 rows: the split-K router GEMM (fp32 gate as three bf16 terms), then the biased sigmoid top-4 with the
     MXFP4 + MXFP8 input quant in one launch -> ((q4, s4), (q8, tiled s8), topk weights, topk ids); None outside the
-    covered inputs."""
+    covered inputs. ``num_valid_rows`` (int32 / int64 [1] or scalar tensor on x's device, e.g. a CUDA-graph bucket's
+    real row count): the rows from it on route and quantize exactly as all-zero rows, whatever they hold.
+    """
     from aiter.ops.flydsl.kernels.m3_moe_mid.router_gemm import router_gemm_partials
     from aiter.ops.flydsl.kernels.m3_moe_mid.router_topk_mxfp4_mxfp8_quant import (
         splitk_biased_topk_mxfp4_mxfp8_quant,
@@ -61,14 +74,21 @@ def route_quant_mid(x, router_weight, correction_bias, routed_scaling_factor=2.0
     n = x.shape[0] if x.dim() == 2 else 0
     if not (
         ROWS[0] <= n <= ROWS[1]
+        and correction_bias is not None
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
-        and x.is_cuda
         and correction_bias.shape == (E,)
         and correction_bias.dtype == torch.float32
         and correction_bias.is_contiguous()
-        and router_weight.device == x.device
-        and correction_bias.device == x.device
+        and on_supported_device(x, router_weight, correction_bias)
+        and (
+            num_valid_rows is None
+            or (
+                num_valid_rows.numel() == 1
+                and num_valid_rows.dtype in (torch.int32, torch.int64)
+                and num_valid_rows.device == x.device
+            )
+        )
     ):
         return None
     with torch.cuda.device(x.device):
@@ -77,8 +97,17 @@ def route_quant_mid(x, router_weight, correction_bias, routed_scaling_factor=2.0
             return None
         ids = torch.empty((n, TOPK), dtype=torch.int32, device=x.device)
         wt = torch.empty((n, TOPK), dtype=torch.float32, device=x.device)
+        if num_valid_rows is not None and num_valid_rows.dtype == torch.int64:
+            # the kernel reads one int32: the low word (row counts < 2**31)
+            num_valid_rows = num_valid_rows.reshape(1).view(torch.int32)[:1]
         q4, q8 = splitk_biased_topk_mxfp4_mxfp8_quant(
-            parts, correction_bias, wt, ids, routed_scaling_factor, x
+            parts,
+            correction_bias,
+            wt,
+            ids,
+            routed_scaling_factor,
+            x,
+            num_valid_rows,
         )
     return q4, q8, wt, ids
 
@@ -95,6 +124,8 @@ def check_request(req: FusedMoeRequest) -> str | None:
         TOPK,
     ):
         return "topk_weight must be float32 [rows, 4]"
+    if not (req.topk_ids.is_contiguous() and req.topk_weight.is_contiguous()):
+        return "topk_ids / topk_weight must be contiguous"
     w1, w2 = req.w1, req.w2
     if w1.numel() != E * 2 * I * H // 2 or w2.numel() != E * H * I // 2:
         return "routed weights are not E128 H6144 I768 MXFP4"
@@ -140,8 +171,14 @@ def check_request(req: FusedMoeRequest) -> str | None:
         if x.dtype != torch.bfloat16 or tuple(x.shape) != (n, H):
             return "hidden_states must be bf16 [rows, 6144]"
     else:
-        if x.numel() != n * H // 2 or req.a1_scale is None:
-            return "prequantized input needs fp4 codes [rows, 3072] and a1_scale"
+        if (
+            x.numel() != n * H // 2
+            or req.a1_scale is None
+            or req.a1_scale.numel() != n * H // 32
+        ):
+            return "prequantized input needs fp4 codes [rows, 3072] and e8m0 a1_scale [rows, 192]"
+        if not all(t.is_contiguous() for t in (x, req.a1_scale, *req.shared_a1)):
+            return "prequantized codes and scales must be contiguous"
         if x.dtype not in (torch.uint8, dtypes.fp4x2):
             return "prequantized routed codes must be uint8 or float4_e2m1fn_x2 (MXFP4)"
         q8, s8 = req.shared_a1
@@ -187,8 +224,8 @@ def run_m3_mid(req: FusedMoeRequest) -> torch.Tensor:
         slots, shared = a4w4_experts_shared(
             (u8(xq).view(-1, H // 2), u8(xs).view(-1, H // 32)),
             (u8(q8), u8(s8)),
-            req.topk_weight.contiguous(),
-            req.topk_ids.contiguous(),
+            req.topk_weight,
+            req.topk_ids,
             u8(req.w1),
             s13,
             u8(req.w2),

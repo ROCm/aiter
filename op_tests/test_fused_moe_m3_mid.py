@@ -150,6 +150,74 @@ def test_prequantized_scales_must_be_tiled():
         _fmoe(L, wt, ids, xq.view(dtypes.fp4x2), a1_scale=xs, shared_a1=(q8, s8[:-1]))
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_pad_rows_route_as_zero_rows(dtype):
+    """``num_valid_rows``: the rows from it on (here stale values, NaN and Inf included) give exactly what zeroed rows
+    give, codes, routes and the MoE output."""
+    gate, bias = D.make_router()
+    _, L = _layer(9)
+    n, valid = 512, 300
+    x = D.make_x(n)
+    stale = x.clone()
+    stale[valid:] = torch.randn_like(stale[valid:]) * 50
+    stale[valid + 3, 7] = float("nan")
+    stale[valid + 5, 9] = float("inf")
+    zeroed = x.clone()
+    zeroed[valid:] = 0
+    nv = torch.tensor([valid], dtype=dtype, device=dev)
+    got = moe_route_quant(stale, gate, bias, D.SCALE, num_valid_rows=nv)
+    want = moe_route_quant(zeroed, gate, bias, D.SCALE)
+    for g, w in zip(got[:2], want[:2]):
+        assert torch.equal(g[0], w[0]) and torch.equal(g[1], w[1])
+    assert torch.equal(got[2], want[2]) and torch.equal(got[3], want[3])
+
+    def run(r):
+        (q4, s4), (q8, s8), wt, ids = r
+        return _fmoe(L, wt, ids, q4.view(dtypes.fp4x2), a1_scale=s4, shared_a1=(q8, s8))
+
+    assert torch.equal(run(got), run(want))
+    # the 8-128 row tier gives the same contract
+    got16 = moe_route_quant(
+        stale[:16], gate, bias, D.SCALE, num_valid_rows=torch.tensor([9], device=dev)
+    )
+    z16 = zeroed[:16].clone()
+    z16[9:] = 0
+    want16 = moe_route_quant(z16, gate, bias, D.SCALE)
+    assert torch.equal(got16[3], want16[3]) and torch.equal(got16[0][0], want16[0][0])
+
+
+def test_route_quant_needs_the_tuned_row(monkeypatch):
+    """The 449-512 row codes (FP8 scales tiled) are only valid input of this chain: without its tuned row for the
+    device the router entry declines."""
+    import aiter.fused_moe as fm
+
+    gate, bias = D.make_router()
+    monkeypatch.setattr(fm, "_shared_fmoe_impl_names", lambda path: {})
+    assert moe_route_quant(D.make_x(512), gate, bias) is None
+    assert moe_route_quant(D.make_x(512), gate, None) is None
+
+
+def test_bad_routes_and_scales_fail_closed():
+    _, L = _layer(7)
+    n = 512
+    x = D.make_x(n)
+    xq, xs, q8, s8 = _quant(x)
+    ids8 = torch.zeros((n, 8), dtype=torch.int32, device=dev)
+    ids8[:, 1:] = torch.arange(1, 8, device=dev, dtype=torch.int32)
+    wt = torch.full((n, 4), 0.25, device=dev)
+    with pytest.raises(NotImplementedError, match="contiguous"):
+        _fmoe(L, wt, ids8[:, :4], x)
+    with pytest.raises(NotImplementedError, match="a1_scale"):
+        _fmoe(
+            L,
+            wt,
+            ids8[:, :4].contiguous(),
+            xq.view(dtypes.fp4x2),
+            a1_scale=xs[:-1],
+            shared_a1=(q8, mid._tile_scales(s8)),
+        )
+
+
 def main():
     gate, bias = D.make_router()
     _, L = _layer(1)

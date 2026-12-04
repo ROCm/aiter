@@ -62,14 +62,22 @@ assert BLOCKS % 64 == 0
 
 @launcher
 def compile_router_topk_mxfp4_mxfp8_quant(
-    num_experts: int, topk: int, split_k: int, s8_tiles: bool = False
+    num_experts: int,
+    topk: int,
+    split_k: int,
+    s8_tiles: bool = False,
+    masked: bool = False,
 ):
     """``s8_tiles``: the FP8 scales in ``shared_dense._shuffle_scales``'s 32-row / 256-K tiled layout; the padding
-    rows' waves write their zeros."""
+    rows' waves write their zeros. ``masked``: rows from ``*arg_valid`` (int32 on the device) on read zero partials
+    and zero x, so they route and quantize exactly as all-zero rows (a CUDA-graph bucket's pad rows hold stale
+    activations; this replaces zeroing them before the router)."""
     assert num_experts % 4 == 0 and num_experts <= 256 and 1 <= topk <= 64
     E, K, S = num_experts, topk, split_k
-    name = f"router_splitk_biased_top{K}_mxfp4_mxfp8_quant_h{H}_e{E}_s{S}" + (
-        "_s8tiles" if s8_tiles else ""
+    name = (
+        f"router_splitk_biased_top{K}_mxfp4_mxfp8_quant_h{H}_e{E}_s{S}"
+        + ("_s8tiles" if s8_tiles else "")
+        + ("_masked" if masked else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
@@ -89,6 +97,7 @@ def compile_router_topk_mxfp4_mxfp8_quant(
         arg_s: fx.Int64,  # routed e8m0 [M,H/32]
         arg_q8: fx.Int64,
         arg_s8: fx.Int64,
+        arg_valid: fx.Int64,  # (masked) int32 [1]: the rows from it on read as zero
     ):
         tx, pid = fx.thread_idx.x, fx.block_idx.x
         lane = tx % 64
@@ -123,11 +132,24 @@ def compile_router_topk_mxfp4_mxfp8_quant(
                 arg_ids, num_records_bytes=out_bytes
             )
             has = lane < E // 4
+            live = None
+            if const_expr(masked):
+                vr = buffer_ops.create_buffer_resource_from_addr(
+                    arg_valid, num_records_bytes=4
+                )
+                valid = fx.Int32(
+                    buffer_ops.buffer_load(vr, 0, vec_width=1, dtype=fx.Int32)
+                )
+                live = t < valid
             base = t * i32_sm + lane * 4
             parts = [
                 Vec(
                     buffer_ops.buffer_load(
-                        pr, base + k * i32_sk, vec_width=4, dtype=fx.Float32, mask=has
+                        pr,
+                        base + k * i32_sk,
+                        vec_width=4,
+                        dtype=fx.Float32,
+                        mask=has if live is None else has & live,
                     )
                 )
                 for k in range_constexpr(S)
@@ -145,6 +167,7 @@ def compile_router_topk_mxfp4_mxfp8_quant(
                             (t * BLOCKS + lane + 64 * b) * 16 + j * 4,
                             vec_width=4,
                             dtype=fx.Int32,
+                            mask=live,
                         )
                     )
                     for j in range_constexpr(4)
@@ -290,6 +313,7 @@ def compile_router_topk_mxfp4_mxfp8_quant(
         arg_s: fx.Int64,
         arg_q8: fx.Int64,
         arg_s8: fx.Int64,
+        arg_valid: fx.Int64,
         stream: fx.Stream,
     ):
         rows = i32_m
@@ -311,6 +335,7 @@ def compile_router_topk_mxfp4_mxfp8_quant(
             arg_s,
             arg_q8,
             arg_s8,
+            arg_valid,
         ).launch(
             grid=(fx.Int64((rows + (NW - 1)) // NW), 1, 1),
             block=(64 * NW, 1, 1),
@@ -323,8 +348,16 @@ def compile_router_topk_mxfp4_mxfp8_quant(
 
 
 @functools.cache
-def _get_kernel(num_experts: int, topk: int, split_k: int, s8_tiles: bool = False):
-    return compile_router_topk_mxfp4_mxfp8_quant(num_experts, topk, split_k, s8_tiles)
+def _get_kernel(
+    num_experts: int,
+    topk: int,
+    split_k: int,
+    s8_tiles: bool = False,
+    masked: bool = False,
+):
+    return compile_router_topk_mxfp4_mxfp8_quant(
+        num_experts, topk, split_k, s8_tiles, masked
+    )
 
 
 def splitk_biased_topk_mxfp4_mxfp8_quant(
@@ -334,10 +367,11 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
     topk_ids: torch.Tensor,  # [M, topk] int32, same row stride
     routed_scaling_factor: float,
     x: torch.Tensor,  # bf16 [M, H] contiguous
+    num_valid_rows: torch.Tensor | None = None,  # int32 [1] on the device
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Top-k and both input quants from one bf16 read -> ((FP4 codes, e8m0 scales), (FP8 codes, e8m0 scales)), the
     FP8 scales [ceil32(M), H/32] in the shared GEMMs' tiled layout (``mxfp8.shared_dense_4wave._scale_off``), padding
-    zero."""
+    zero. Rows from ``num_valid_rows`` on route and quantize as all-zero rows."""
     m, split_k, num_experts = partials.shape
     assert x.dtype == torch.bfloat16 and x.is_contiguous() and x.shape == (m, H)
     assert partials.dtype == torch.float32 and partials.stride(2) == 1
@@ -352,7 +386,9 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
         (m - 1) * partials.stride(0) + (split_k - 1) * partials.stride(1) + num_experts
     )
     _run_compiled(
-        _get_kernel(num_experts, topk_ids.shape[1], split_k, True),
+        _get_kernel(
+            num_experts, topk_ids.shape[1], split_k, True, num_valid_rows is not None
+        ),
         partials.data_ptr(),
         correction_bias.data_ptr(),
         topk_weights.data_ptr(),
@@ -368,6 +404,7 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
         s.data_ptr(),
         q8.data_ptr(),
         s8.data_ptr(),
+        0 if num_valid_rows is None else num_valid_rows.data_ptr(),
         torch.cuda.current_stream(),
     )
     return (q, s), (q8, s8)

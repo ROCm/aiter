@@ -767,12 +767,40 @@ def _decode_route_cfg_names(path: str) -> dict:
     return out
 
 
+@functools.lru_cache(maxsize=8)
+def _shared_fmoe_impl_names(path: str) -> dict:
+    """{(gfx, cu_num, token, model_dim, inter_dim, expert, topk): kernelName1} of a shared-folded table's
+    whole-graph (``impl__...``) rows."""
+    import pandas as pd
+
+    df = pd.read_csv(path)
+    out = {}
+    for r in df.to_dict("records"):
+        name = str(r.get("kernelName1", "") or "")
+        if name.startswith("impl__"):
+            key = tuple(
+                r[k]
+                for k in (
+                    "gfx",
+                    "cu_num",
+                    "token",
+                    "model_dim",
+                    "inter_dim",
+                    "expert",
+                    "topk",
+                )
+            )
+            out[key] = name
+    return out
+
+
 def moe_route_quant(
     hidden_states,
     router_weight,
     correction_bias,
     routed_scaling_factor=2.0,
     router_weight_lines=None,
+    num_valid_rows=None,
 ):
     """Router entry in front of ``fused_moe(shared_folded=True)`` for the MiniMax-M3.1 decode shape (E128 top-4,
     H6144, 8-128 and 449-512 rows, the rows ``fused_moe(shared_folded=True)`` serves): router GEMM (fp32 gate, bf16x3), biased sigmoid top-4 with the routed scale folded into the
@@ -786,6 +814,9 @@ def moe_route_quant(
     At 449-512 rows the FP8 scales come in the shared GEMMs' tiled layout (``fused_moe_m3_mid``), which only that
     chain reads.
     ``router_weight_lines`` (``router_line_layout``) is built and cached from ``router_weight`` when omitted.
+    ``num_valid_rows`` (a device int tensor of one element, e.g. a CUDA-graph bucket's real row count): the rows
+    from it on route and quantize as all-zero rows, whatever they hold (stale pad rows); at 449-512 rows inside the
+    router launch, at 8-128 rows by zeroing them first.
     """
     from aiter.ops.flydsl.fused_moe_m3_decode import router_lines
     from aiter.ops.flydsl.fused_moe_m3_mid import ROWS as MID_ROWS
@@ -796,21 +827,38 @@ def moe_route_quant(
 
     m = hidden_states.shape[0] if hidden_states.dim() == 2 else 0
     if MID_ROWS[0] <= m <= MID_ROWS[1]:
-        # the 449-512 row chain (``fused_moe_m3_mid``): its own router tier, the shared scales tiled
-        from aiter.ops.flydsl.fused_moe_m3_mid import route_quant_mid
+        # the 449-512 row chain (``fused_moe_m3_mid``): its own router tier, the shared scales tiled. Its codes
+        # are only valid input of that chain: route only where the table selects it for this device.
+        from aiter.ops.flydsl.fused_moe_m3_mid import IMPL_PREFIX, route_quant_mid
 
+        impl = _shared_fmoe_impl_names(AITER_CONFIGS.AITER_CONFIG_SHARED_FMOE_FILE).get(
+            (get_gfx_runtime(), get_cu_num(), get_padded_M(m), 6144, 768, 128, 4)
+        )
         if not (
-            router_weight.is_contiguous()
+            impl is not None
+            and impl.startswith(IMPL_PREFIX)
+            and router_weight.is_contiguous()
             and tuple(router_weight.shape) == (128, 6144)
             and router_weight.dtype == torch.float32
         ):
             return None
         return route_quant_mid(
-            hidden_states, router_weight, correction_bias, routed_scaling_factor
+            hidden_states,
+            router_weight,
+            correction_bias,
+            routed_scaling_factor,
+            num_valid_rows,
         )
     if not (ROWS[0] <= m <= ROWS[1]):
         # the internal router covers 1-128 rows, the expert chain behind this entry 8-128
         return None
+    if num_valid_rows is not None:
+        rows = torch.arange(m, device=hidden_states.device).view(m, 1)
+        hidden_states = torch.where(
+            rows < num_valid_rows.reshape(1, 1),
+            hidden_states,
+            torch.zeros((), dtype=hidden_states.dtype, device=hidden_states.device),
+        )
     cfg = None
     name = _decode_route_cfg_names(AITER_CONFIGS.AITER_CONFIG_SHARED_FMOE_FILE).get(
         (get_gfx_runtime(), get_cu_num(), get_padded_M(m), 6144, 768, 128, 4)

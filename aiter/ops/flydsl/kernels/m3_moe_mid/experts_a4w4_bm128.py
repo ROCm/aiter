@@ -25,14 +25,15 @@ H, I, BM, E, TOPK = 6144, 768, 128, 128, 4
 # adaptive-chunk GEMM2 to 704
 MIN_TOKENS, MAX_TOKENS = 449, 704
 
-# m-block ready counters (ready + consumer count per block, 256 B apart), zeroed once per device; every call leaves
-# them at zero. The shared expert borrows the last slot.
+# m-block ready counters (ready + consumer count per block, 256 B apart), zeroed once per (device, stream); every
+# call leaves them at zero. The persistent launch's GEMM1 -> GEMM2 and shared-expert handshakes count on them, so
+# launches that may run concurrently (other streams) take their own set. The shared expert borrows the last slot.
 _MAX_BLOCKS = 2048
 _ready: dict = {}
 
 
 def ready_counters(device: torch.device) -> torch.Tensor:
-    key = torch.device(device).index
+    key = (torch.device(device).index, torch.cuda.current_stream(device).cuda_stream)
     if key not in _ready:
         _ready[key] = torch.zeros(
             (_MAX_BLOCKS * READY_STRIDE // 4,), dtype=torch.int32, device=device
