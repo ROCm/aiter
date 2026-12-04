@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""CPU unit tests for ``MegaMoEInternode.prepare_weights``.
+"""CPU unit tests for ``MegaMoEInternode.prepare_weights`` and
+``MegaMoEInternode.required_vmm_bytes``.
 
 ``op_tests/multigpu_tests/test_megamoe_internode.py`` requires two nodes and is
 skipped by standard CI; this file exercises ``prepare_weights`` directly on CPU
@@ -239,6 +240,56 @@ def test_row_halves_and_experts_stay_separate():
     ):
         assert torch.equal(a[0], b[0]), f"{name} expert 0 changed when expert 1 mutated"
         assert not torch.equal(a[1], b[1]), f"{name} expert 1 did not reflect mutation"
+
+
+_MI = sys.modules[MegaMoEInternode.__module__]
+_GRANULE = _MI._CCO_VMM_GRANULARITY
+_V41_FLASH = {
+    "world_size": 16,
+    "model_dim": 5120,
+    "inter_dim": 2304,
+    "experts": 384,
+    "topk": 6,
+    "quant": "a8w4",
+}
+
+
+@pytest.fixture
+def pinned_tile(monkeypatch):
+    """The Stage1 tile group comes from the chip's tune table; pin it."""
+    monkeypatch.setattr(
+        _MI,
+        "select_stage1_tile",
+        lambda **_: {"tile_group": 4, "split_local": True, "fanout_ctas_per_dest": 1},
+    )
+
+
+def _layout(mtpr):
+    return _MI.build_window_layout(**_V41_FLASH, max_tok_per_rank=mtpr, tile_group=4)
+
+
+@pytest.mark.parametrize("mtpr", [32, 128, 1024])
+def test_required_vmm_one_window(pinned_tile, mtpr):
+    window = -(-_layout(mtpr).total_bytes // _GRANULE) * _GRANULE
+    need = MegaMoEInternode.required_vmm_bytes(**_V41_FLASH, max_tok_per_rank=mtpr)
+    assert need == window + _GRANULE
+
+
+@pytest.mark.parametrize("mtpr", [2048, 4096])
+def test_required_vmm_counts_only_rail_windows(pinned_tile, mtpr):
+    layout = _layout(mtpr)
+    plan = _MI.CcoBufferPlan.create(layout.stage1, layout.stage2)
+    rail = sum(w.allocation_bytes for w in plan.windows if w.cco and w.rdma_register)
+    need = MegaMoEInternode.required_vmm_bytes(**_V41_FLASH, max_tok_per_rank=mtpr)
+    assert need == rail + _GRANULE
+    assert need < layout.total_bytes
+
+
+def test_required_vmm_rejects_what_the_constructor_rejects(pinned_tile):
+    with pytest.raises(ValueError, match="quant"):
+        MegaMoEInternode.required_vmm_bytes(
+            **{**_V41_FLASH, "quant": "fp8"}, max_tok_per_rank=128
+        )
 
 
 if __name__ == "__main__":
