@@ -146,6 +146,67 @@ def test_mha_mxfp8(b, hq, hk, sq, sk, d, causal, device="cuda"):
     torch.testing.assert_close(o_tri, o_ref, atol=0.02, rtol=0.02)
 
 
+def init_signs(shape, exponent):
+    """FP8 +/-1 in column 0, zeros elsewhere, and E8M0 scales of 2**exponent.
+
+    The reference tensor is unscaled; the caller folds 2**exponent into sm_scale.
+    """
+    signs = torch.randint(0, 2, shape[:-1], device="cuda") * 2 - 1
+    x = torch.zeros(shape, dtype=torch.float32, device="cuda")
+    x[..., 0] = signs
+    scale_shape = (*shape[:-1], shape[-1] // 32)
+    scale = torch.full(scale_shape, 127 + exponent, dtype=torch.uint8, device="cuda")
+    return x, x.to(torch.float8_e4m3fn), scale
+
+
+@pytest.mark.parametrize(
+    "sq, sk, causal, sm_scale, scores",
+    [
+        # Zero scores and a tiny scale: only the causal mask selects keys.
+        (512, 512, True, 1e-30, "zero"),
+        # Zero, FP32-zero and negative scales on a partial bottom-right tile.
+        (600, 700, True, 0.0, "random"),
+        (600, 700, False, 0.0, "random"),
+        (600, 700, True, 1e-300, "random"),
+        (600, 700, True, -0.125, "random"),
+        (600, 700, False, -0.125, "random"),
+        # Scores of +/-2**127 and a subnormal scale give logits of +/-0.5.
+        (512, 512, True, 2.0**-128, "large"),
+        (600, 700, False, -(2.0**-128), "large"),
+    ],
+)
+def test_mha_mxfp8_exceptional_scale(sq, sk, causal, sm_scale, scores):
+    """Masks and softmax stay exact for tiny, subnormal, zero and negative scales."""
+    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("Only supported on gfx1250")
+    torch.manual_seed(0)
+    b, h, d = 1, 2, 128
+    ref_scale = sm_scale
+    if scores == "large":
+        q_ref, q, q_scale = init_signs((b, h, sq, d), 63)
+        k_ref, k, k_scale = init_signs((b, h, sk, d), 64)
+        # Scores are +/-2**127; a normal reference scale avoids FP32 subnormals.
+        ref_scale = sm_scale * 2.0**127
+    else:
+        q_ref, q, q_scale = init_qkv((b, h, sq, d), -1)
+        k_ref, k, k_scale = init_qkv((b, h, sk, d), -1)
+    if scores == "zero":
+        q_ref.zero_()
+        k_ref.zero_()
+        q.view(torch.uint8).zero_()
+        k.view(torch.uint8).zero_()
+    v_ref, v, v_scale = init_qkv((b, h, sk, d), -2)
+
+    out = mha_fwd(q, k, v, q_scale, k_scale, v_scale, sm_scale=sm_scale, causal=causal)
+
+    assert torch.isfinite(out).all()
+    if scores == "zero":
+        # Query 0 sees key 0 only, so its output is exactly V[0].
+        assert torch.equal(out[:, :, 0].float(), v_ref[:, :, 0])
+    o_ref = mha_torch(q_ref, k_ref, v_ref, ref_scale, causal=causal)
+    torch.testing.assert_close(out.float(), o_ref, atol=0.02, rtol=0.02)
+
+
 def test_mha_mxfp8_batched_causal():
     if get_arch() != "gfx1250":
         pytest.skip("Only supported on gfx1250")

@@ -12,6 +12,8 @@ _HAS_SCHED_BARRIER = gl.constexpr(
 
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
+FLT_MAX = gl.constexpr(3.4028234663852886e38)
+
 
 @gluon.constexpr_function
 def _get_pipeline_stage(enabled):
@@ -24,6 +26,15 @@ def _get_pipeline_stage(enabled):
 @gluon.jit
 def fast_maximum(a, b):
     return gl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@gluon.constexpr_function
+def _scale_split(sm_scale):
+    # Returns the Q sign and a positive log2 scale. FP32 rounds a scale with
+    # magnitude up to 2**-150 to zero: Q is then cleared and the scale is 1.
+    if abs(sm_scale) <= 2.0**-150:
+        return 0.0, 1.0
+    return (-1.0 if sm_scale < 0 else 1.0), abs(sm_scale) * 1.44269504
 
 
 @gluon.jit
@@ -211,10 +222,20 @@ def apply_mask(
         mask = mask_causal & mask_oob
         qk = tl.where(mask, qk, float("-inf"))
     elif CAUSAL:
-        # Use an arithmetic mask. A select keeps one SGPR lane mask per element
-        # and spills at BLOCK_M=256. Key 0 is in the first tile, so m_i is finite.
-        diff = offs_m.to(gl.float32)[:, None] - offs_n.to(gl.float32)[None, :]
-        qk = gl.fma(gl.minimum(diff, 0.0), 1.0e30, qk)
+        # A select spills SGPR lane masks at BLOCK_M=256. The min with a +inf
+        # (visible) or -inf (future) bound replaces any future score.
+        # Tile-relative offsets keep the FP32 values exact.
+        row0 = tile_m * BLOCK_M - tile_n * BLOCK_N - subtile * (BLOCK_N // 2)
+        if USE_CAUSAL_OFFSET:
+            row0 += CAUSAL_OFFSET
+        rows = row0 + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, LAYOUT))
+        rows = rows.to(gl.float32) * 8.0 + 4.0
+        cols = gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(0, LAYOUT))
+        cols = cols.to(gl.float32) * 8.0
+        # 8 * (row - col) + 4 is >= 4 if visible and <= -4 if future. Clamped
+        # to 1, the FMA overflows to +inf (2 * FLT_MAX) or -inf (<= -3 * FLT_MAX).
+        diff = gl.minimum(rows[:, None] - cols[None, :], 1.0)
+        qk = gl.minimum(qk, gl.fma(diff, FLT_MAX, FLT_MAX))
     else:
         mask = offs_n[None, :] < SEQLEN_K
         qk = tl.where(mask, qk, float("-inf"))
@@ -451,7 +472,10 @@ def _mha_fwd_subtiled(
     v_scale_ptr += z * stride_v_scale_z + h_k * stride_v_scale_h
     o_ptr += z * stride_o_z + h_q * stride_o_h
 
-    qk_scale: gl.constexpr = SM_SCALE * 1.44269504
+    # -inf masks need a positive scale, so the sign or a zero scale goes into Q.
+    Q_SIGN: gl.constexpr = _scale_split(SM_SCALE)[0]
+    # FP32 keeps a subnormal scale from promoting the softmax state to FP64.
+    qk_scale = gl.to_tensor(_scale_split(SM_SCALE)[1]).to(gl.float32)
 
     q_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
         base=q_ptr,
@@ -591,6 +615,8 @@ def _mha_fwd_subtiled(
 
     gl.amd.gfx1250.tdm.async_wait(4)
     q = q_buffer.load(layout=DOT_LAYOUT_Q)
+    if Q_SIGN != 1.0:
+        q = (q.to(gl.float32) * Q_SIGN).to(gl.float8e4nv)
     q_scale = q_scale_buffer.load(layout=DOT_LAYOUT_Q_SCALE)
 
     k0 = local_load_k(
@@ -693,8 +719,9 @@ def _mha_fwd_subtiled(
             if EARLY_P_PREP:
                 p_quant, l_i = prepare_p(p0, p1, l_i, alpha, DOT_LAYOUT_P)
             m_i = m_ij
-            acc0 = acc0 * alpha[:, None]
-            acc1 = acc1 * alpha[:, None]
+            if not C_OPT:
+                acc0 = acc0 * alpha[:, None]
+                acc1 = acc1 * alpha[:, None]
             v_desc = tdm_load_v(
                 v_desc,
                 v_buffer,
@@ -734,6 +761,10 @@ def _mha_fwd_subtiled(
         if not (NC_OPT or C_OPT):
             gl.barrier()
         with pipeline_stage("stage2"):
+            if C_OPT:
+                # Keeping the packed multiplies near their PV WMMAs gives the
+                # scheduler room to interleave vector and matrix work.
+                acc0 = acc0 * alpha[:, None]
             acc0 = gl.amd.cdna5.wmma_scaled(
                 p_quant, 0, "e4m3", v0, v0_scale, "e4m3", acc0
             )
@@ -769,6 +800,8 @@ def _mha_fwd_subtiled(
             gl.amd.hint.sched_barrier(SB_MASK)
         gl.amd.gfx1250.tdm.async_wait(4)
         with pipeline_stage("stage3"):
+            if C_OPT:
+                acc1 = acc1 * alpha[:, None]
             acc1 = gl.amd.cdna5.wmma_scaled(
                 p_quant, 0, "e4m3", v1, v1_scale, "e4m3", acc1
             )
