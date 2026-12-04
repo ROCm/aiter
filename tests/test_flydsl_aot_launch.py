@@ -730,6 +730,22 @@ def test_failed_launch_build_logs_each_key(monkeypatch, tmp_path):
     assert len(errors) == 1 and "_UndeclaredSourceError" in errors[0], errors
 
 
+def test_entries_share_flydsls_cache_directory(monkeypatch, tmp_path):
+    from aiter.ops.flydsl import aot_cache
+
+    # By default under FlyDSL's own cache directory, read at each call.
+    monkeypatch.delenv("AITER_FLYDSL_AOT_CACHE_DIR", raising=False)
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "fly"))
+    assert aot_cache.cache_root() == tmp_path / "fly" / "aot"
+    cache = aot_cache.FlyDSLAotCache("test_cache_root")
+    assert cache.directory().parent.parent == tmp_path / "fly" / "aot"
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "late"))
+    assert aot_cache.cache_root() == tmp_path / "late" / "aot"
+    # AITER_FLYDSL_AOT_CACHE_DIR still overrides it.
+    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "own"))
+    assert aot_cache.cache_root() == tmp_path / "own"
+
+
 def test_a_miss_says_why_the_cache_has_no_entry(monkeypatch, tmp_path):
     from aiter.ops.flydsl import aot_cache
 
@@ -1066,6 +1082,108 @@ def test_preload_of_a_bound_launcher_without_an_entry(monkeypatch, tmp_path):
     kept()
     assert events == ["jit launch", "jit function"]
     assert not list(tmp_path.iterdir())
+
+
+def test_lazy_launcher_builds_only_without_an_entry(monkeypatch, tmp_path):
+    import inspect
+
+    from aiter.ops.flydsl.aot_launch import lazy_launcher
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    def handle(name, key, device):
+        factory, events, errors = _bound_preload_setup(monkeypatch, tmp_path, name)
+        builds = []
+
+        def lazy(device):
+            def build():
+                builds.append((key, device))
+                return inspect.unwrap(factory)(key)  # the launcher, unbound
+
+            return lazy_launcher(factory.aot_cache, ("k", key), build, device=device)
+
+        return lazy(device), lazy, events, errors, builds
+
+    # A prebuild builds the launcher once, for the entry.
+    exe, _, events, errors, builds = handle("test_lazy_launcher", 4, 0)
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    tensor_shim._run_compiled(exe, 1, 2)
+    assert events == ["export"] and builds == [(4, 0)]
+    monkeypatch.delenv("COMPILE_ONLY")
+
+    # A process that has the entry loads it, on any device, and never builds
+    # the launcher.
+    exe, _, events, errors, builds = handle("test_lazy_launcher", 4, 1)
+    tensor_shim._run_compiled(exe, 3, 4)
+    tensor_shim._run_compiled(exe, 5, 6)
+    assert events == ["load", ("loaded function", (3, 4)), ("loaded function", (5, 6))]
+    assert not builds
+
+    # Without an entry a launch builds the launcher once, for the entry, and
+    # loads it; the cache's first build says why there was no entry.
+    exe, _, events, errors, builds = handle("test_lazy_launcher", 6, 0)
+    tensor_shim._run_compiled(exe, 1, 2)
+    tensor_shim._run_compiled(exe, 3, 4)
+    assert events == [
+        "export",
+        "load",
+        ("loaded function", (1, 2)),
+        ("loaded function", (3, 4)),
+    ]
+    assert builds == [(6, 0)]
+    assert len(errors) == 1 and "built" in errors[0], errors
+
+    # Told not to build: one warning, and one launcher for every JIT launch of
+    # a device; another device's handle has its own.
+    exe, lazy, events, errors, builds = handle("test_lazy_launcher", 5, 0)
+    monkeypatch.setenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+    tensor_shim._run_compiled(exe, 1, 2)
+    tensor_shim._run_compiled(exe, 3, 4)
+    assert events == ["jit launch", "jit function"] and builds == [(5, 0)]
+    assert len(errors) == 1 and "no prebuilt entry" in errors[0], errors
+    other = lazy(1)
+    tensor_shim._run_compiled(other, 5, 6)
+    assert builds == [(5, 0), (5, 1)]
+    # A second handle of a key and device launches the first's launcher,
+    # without building its own; later misses are logged at INFO.
+    tensor_shim._run_compiled(lazy(0), 7, 8)
+    assert builds == [(5, 0), (5, 1)] and len(errors) == 1
+
+
+def test_lazy_launcher_retries_a_failed_build_and_is_plain_in_mode_0(
+    monkeypatch, tmp_path
+):
+    import inspect
+
+    from aiter.ops.flydsl import aot_cache
+    from aiter.ops.flydsl.aot_launch import lazy_launcher
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    factory, events, errors = _bound_preload_setup(
+        monkeypatch, tmp_path, "test_lazy_launcher_retry"
+    )
+    launch = inspect.unwrap(factory)(0)
+    calls = []
+
+    def build():
+        calls.append(None)
+        if len(calls) == 1:
+            raise RuntimeError("trace failed")
+        return launch
+
+    # On the JIT path, where a miss calls build() for the launch.
+    monkeypatch.setenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+    exe = lazy_launcher(factory.aot_cache, ("k",), build, device=0)
+    with pytest.raises(RuntimeError, match="trace failed"):
+        tensor_shim._run_compiled(exe, 1, 2)
+    tensor_shim._run_compiled(exe, 3, 4)
+    assert len(calls) == 2
+    # The failed miss is not kept: the retry looks the entry up again (its
+    # miss logged at INFO).
+    assert events == ["jit launch"] and len(errors) == 1
+
+    # Mode 0: the launcher itself, built at once.
+    monkeypatch.setattr(aot_cache, "_MODE", "0")
+    assert lazy_launcher(factory.aot_cache, ("k",), lambda: launch) is launch
 
 
 def test_deleted_source_is_not_hashed(tmp_path):

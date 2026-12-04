@@ -40,6 +40,13 @@ OPERATOR_MAP = {
     "div": "aiter::DivOp",
 }
 
+# binary_host_scalar's op values (aiter_operator.h); div has none, it runs as mul by the reciprocal
+SCALAR_OP_MAP = {
+    "add": "BINARY_SCALAR_ADD",
+    "sub": "BINARY_SCALAR_SUB",
+    "mul": "BINARY_SCALAR_MUL",
+}
+
 
 class BinaryOpCodegen:
     API_COMMON_HEADER = """
@@ -49,11 +56,44 @@ class BinaryOpCodegen:
 #include "aiter_tensor.h"
 #include "aiter_stream.h"
 #include "aiter_dispatch.h"
+#include "aiter_operator.h"
 #include "binary_operator.cuh"
+
+// A same-shape contiguous pair runs the flat kernel when it applies, including 1-D operands that aren't whole
+// 128-element rows, which no pattern takes. binary_op_impl tries it before it chooses a pattern, and no pattern
+// launches it: a kernel instantiated between pattern 3's kernels and pattern 4's, where a launch from
+// BinaryOperationPattern<4> puts the flat kernels, changes the code generated for some broadcast kernels of
+// patterns 5 to 7 (84 instances on gfx90a, 156 on gfx942 and 156 on gfx950). They recompute the reciprocal setup
+// of their index divisions in each branch; no data arithmetic, memory access or branch differs. Why isn't
+// established.
+// A build that flushes fp32 denormals (AITER_BINARY_KEEP_DENORMALS unset; aiter/jit/optCompilerConfig.json
+// sets it with -fno-gpu-flush-denormals-to-zero) has no flat kernel: it would flush the subnormal inputs and
+// results of pairs that main runs in torch, which keeps them, so every pair runs as on main.
+template <typename Op, typename T0, typename T1>
+bool binary_flat_try(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_t &output)
+{
+#if defined(AITER_BINARY_KEEP_DENORMALS)
+  bool same_shape = input.dim() == other.dim() && input.is_contiguous() && other.is_contiguous() &&
+                    output.is_contiguous() && output.dtype() == input.dtype() &&
+                    output.numel() == input.numel();
+  for (int i = 0; i < input.dim() && same_shape; ++i)
+  {
+    same_shape &= input.size(i) == other.size(i);
+  }
+  return same_shape &&
+         aiter::binary_flat_launch<Op, T0, T1>(input.data_ptr(), other.data_ptr(), output.data_ptr(),
+                                               output.numel(), input.device_id, aiter::getCurrentHIPStream());
+#else
+  return false;
+#endif
+}
 
 template <typename Op, typename T0, typename T1>
 bool binary_op_impl(aiter_tensor_t &input, aiter_tensor_t &other, aiter_tensor_t &output)
 {
+  // ahead of the device guard: the flat kernels run only on the current device (binary_flat_arch)
+  if (binary_flat_try<Op, T0, T1>(input, other, output))
+    return true;
   HipDeviceGuard device_guard(input.device_id);
   int dim = input.dim();
 
@@ -263,9 +303,33 @@ bool binary_op_dispatch(const std::string& op_type,
                        aiter_tensor_t &input,
                        aiter_tensor_t &other,
                        aiter_tensor_t &output) {{
+    // the operands and the output must be on one GPU: a tensor on the CPU or on another GPU never reaches a GPU
+    // kernel, and the caller falls back to torch
+    if (!input.is_gpu() || other.device_id != input.device_id || output.device_id != input.device_id)
+        return false;
     // Dispatch based on operator and input types
 {F_dispatch}
     return false;
+}}
+
+// output = input (op) a host scalar for this module's add / sub / mul: BINARY_SCALAR_DONE, or
+// BINARY_SCALAR_DECLINED when this call doesn't apply. A build that flushes fp32 denormals answers
+// BINARY_SCALAR_BUILD_FLUSHES to every call, so that the caller stops asking: its kernel would read
+// subnormal inputs and results as zero, where torch keeps them.
+int binary_host_scalar(aiter_tensor_t &input,
+                       int op,
+                       double other,
+                       aiter_tensor_t &output) {{
+#if defined(AITER_BINARY_KEEP_DENORMALS)
+    // the output must be on the input's GPU; a CPU output has device_id -1. No device guard: the
+    // kernel runs only on the current device (binary_flat_arch)
+    if (!input.is_gpu() || output.device_id != input.device_id)
+        return BINARY_SCALAR_DECLINED;
+{F_scalar_dispatch}
+    return BINARY_SCALAR_DECLINED;
+#else
+    return BINARY_SCALAR_BUILD_FLUSHES;
+#endif
 }}
 """
 
@@ -276,6 +340,18 @@ bool binary_op_dispatch(const std::string& op_type,
 
     API_PER_DTYPE = """        {F_if}(input.dtype() == {F_in0_type} && other.dtype() == {F_in1_type}) {{
             return binary_op_impl<{F_op_cpp}, {F_in0_cpp}, {F_in1_cpp}>(input, other, output);
+        }}
+"""
+
+    API_PER_SCALAR_OPERATOR = """    {F_if}(op == {F_op_const}) {{
+{F_per_dtype}
+    }}
+"""
+
+    API_PER_SCALAR_DTYPE = """        {F_if}(input.dtype() == {F_in0_type}) {{
+            return binary_scalar_process<{F_op_cpp}, {F_in0_cpp}>(input, static_cast<float>(other), output)
+                       ? BINARY_SCALAR_DONE
+                       : BINARY_SCALAR_DECLINED;
         }}
 """
 
@@ -343,6 +419,9 @@ bool binary_op_dispatch(const std::string& op_type,
                 op_dict[blob.F_op_type][blob.F_dtype_pair] = blob
 
         dispatch_str = ""
+        scalar_dispatch_str = ""
+        # div by a host scalar runs as a multiply by its reciprocal, through the mul module
+        scalar_ops = [op for op in op_dict if op != "div"]
         for i_op, (op_type, dtype_blobs) in enumerate(op_dict.items()):
             dtype_str = ""
             for i_dtype, (dtype_key, blob) in enumerate(dtype_blobs.items()):
@@ -362,7 +441,28 @@ bool binary_op_dispatch(const std::string& op_type,
                 F_per_dtype=dtype_str,
             )
 
-        return self.API_BASE.format(F_traits_define="", F_dispatch=dispatch_str)
+            if op_type not in scalar_ops:
+                continue
+            in0_types = list(dict.fromkeys(k.split(",")[0] for k in dtype_blobs))
+            scalar_dtype_str = ""
+            for i_dtype, in0 in enumerate(in0_types):
+                scalar_dtype_str += self.API_PER_SCALAR_DTYPE.format(
+                    F_if=get_if_str(i_dtype, len(in0_types)),
+                    F_in0_type=AITER_DTYPE_MAP[in0],
+                    F_op_cpp=OPERATOR_MAP[op_type],
+                    F_in0_cpp=DATA_TYPE_MAP[in0],
+                )
+            scalar_dispatch_str += self.API_PER_SCALAR_OPERATOR.format(
+                F_if=get_if_str(scalar_ops.index(op_type), len(scalar_ops)),
+                F_op_const=SCALAR_OP_MAP[op_type],
+                F_per_dtype=scalar_dtype_str,
+            )
+
+        return self.API_BASE.format(
+            F_traits_define="",
+            F_dispatch=dispatch_str,
+            F_scalar_dispatch=scalar_dispatch_str,
+        )
 
     def get_blobs(self):
         operators = self.op_type
