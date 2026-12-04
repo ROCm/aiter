@@ -1145,6 +1145,9 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
             "strided weights": {
                 "topk_weight": _empty(tokens, 2 * topk, dtype=dtypes.fp32)[:, ::2]
             },
+            "a layer of 1025 experts": {
+                "weights": _empty_layer(hidden, inter, mk.MAX_EXPERTS + 1, afmt)
+            },
         }
         for name, kw in refusals.items():
             got[f"{name} refused"] = _refused(call, **kw)
@@ -1265,6 +1268,12 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
     got["integer w1 refused"] = _refused(prep, w1.int(), w2)
     got["unknown a_fmt refused"] = _refused(prep, w1, w2, a_fmt="e2m1")
     got["e4m3 weights refused"] = _refused(prep, w1, w2, w_fmt="e4m3")
+    # the routers give each expert one thread of a 1024-thread block; views of one
+    # expert: the expert count is checked before the data is read
+    many = mk.MAX_EXPERTS + 1
+    got["1025 experts refused"] = _refused(
+        prep, w1[:1].expand(many, -1, -1), w2[:1].expand(many, -1, -1)
+    )
 
     # weights that are MXFP6 already: the stored bytes and scales, only preshuffled
     packed = prepare_mxfp6_moe_packed_weights
@@ -1288,6 +1297,7 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
         "an odd row count": (p1[:, :-1], s1[:, :-1], p2, s2),
         "hidden of 192": (p1[..., :144], s1[..., :6], p2[:, :192], s2[:, :192]),
         "2-D w1": (p1[0], s1, p2, s2),
+        "1025 experts": tuple(t[:1].expand(many, -1, -1) for t in stored),
     }
     for name, tensors in refusals.items():
         got[f"packed: {name} refused"] = _refused(packed, *tensors)
@@ -1736,6 +1746,7 @@ def main():
             (300, 8, 160, 256),
             (32768, 8, 64, 256),
             (5000, 4, 192, 128),
+            (4096, 8, 1024, 256),
         ],
         help="tokens,topk,experts,route_m",
     )

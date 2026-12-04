@@ -24,6 +24,8 @@ from .mxfp6_moe_quant import FORMATS, kq
 # entries (tokens x top-k) above which the router runs multi-block (histogram / scan /
 # scatter): one block has the fewest launches, multi-block is ~5x faster at 128k
 ROUTE_ONE_BLOCK_MAX = 32768
+# both routers give each expert one thread of a 1024-thread block
+MAX_EXPERTS = 1024
 
 
 def _device_index(t: torch.Tensor) -> int:

@@ -31,8 +31,8 @@ no host syncs, bitwise deterministic):
      h in the epilogue
   4. stage 2 (grouped GEMM, "store"): h @ W2^T -> bf16 rows
   5. combine: y[t] = sum_j w[t, j] * o[pos[t, j]] in fixed j order (fp32), no atomics
-Constraints: hidden and inter multiples of 128; any expert count, top-k and token
-count; weights > 4 GiB ok.
+Constraints: hidden and inter multiples of 128; 1 to 1024 experts (MAX_EXPERTS: one
+routing thread each); any top-k and token count; weights > 4 GiB ok.
 """
 
 import functools
@@ -49,6 +49,7 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from . import mxfp6_moe_quant as q
 from .mxfp6_moe_kernels import (
+    MAX_EXPERTS,
     flydsl_mxfp6_moe_combine,
     flydsl_mxfp6_moe_quant_rows,
     flydsl_mxfp6_moe_route,
@@ -121,6 +122,11 @@ def _layer_shapes(E: int, H: int, I: int, a_fmt: str):
     return shapes, bn1, bn2
 
 
+def _check_experts(E: int) -> None:
+    if E > MAX_EXPERTS:
+        raise ValueError(f"{E} experts: the MXFP6 MoE routes at most {MAX_EXPERTS}")
+
+
 def _check_formats(a_fmt: str, w_fmt: str) -> None:
     if a_fmt not in q.FORMATS or w_fmt not in _W_FMTS:
         raise ValueError(
@@ -178,7 +184,7 @@ def prepare_mxfp6_moe_weights(
 
     Raises:
         ValueError: w1 / w2 not float tensors of these shapes on one device, with H
-            and I multiples of 128; an unknown format.
+            and I multiples of 128; more than 1024 experts; an unknown format.
     """
     shapes_ok = w1.dim() == 3 and w2.dim() == 3
     if shapes_ok:
@@ -191,6 +197,7 @@ def prepare_mxfp6_moe_weights(
             "w1 must be [E, 2I, H] and w2 [E, H, I] with H and I multiples of 128, "
             f"got {tuple(w1.shape)} and {tuple(w2.shape)}"
         )
+    _check_experts(E)
     if not (w1.is_floating_point() and w2.is_floating_point()):
         raise ValueError(f"w1 and w2 must be float, got {w1.dtype} and {w2.dtype}")
     if w1.device != w2.device:
@@ -235,7 +242,7 @@ def prepare_mxfp6_moe_packed_weights(
 
     Raises:
         ValueError: tensors that are not uint8 of these shapes on one device, with H
-            and I multiples of 128; an unknown format.
+            and I multiples of 128; more than 1024 experts; an unknown format.
     """
     tensors = (w1, w1_scale, w2, w2_scale)
     shapes_ok = all(t.dim() == 3 for t in tensors)
@@ -256,6 +263,7 @@ def prepare_mxfp6_moe_packed_weights(
             "[E, H, I * 3 / 4] and w2_scale [E, H, I / 32] with H and I multiples of "
             "128, got " + ", ".join(str(tuple(t.shape)) for t in tensors)
         )
+    _check_experts(E)
     if any(t.dtype != torch.uint8 for t in tensors):
         raise ValueError(
             "w1, w1_scale, w2 and w2_scale must be uint8 (packed 6-bit codes and "
@@ -296,6 +304,7 @@ def _check_call(x, weights, topk_weight, topk_ids, config) -> None:
             f"flydsl_mxfp6_moe needs {' or '.join(SUPPORTED_GFX)}, got {gfx}"
         )
     _check_types(weights, config)
+    _check_experts(weights.experts)
     H = weights.model_dim
     shape = x.shape
     if (
@@ -369,13 +378,13 @@ def flydsl_mxfp6_moe(
         RuntimeError: not on gfx950; tuned config files that repeat a shape.
         TypeError: weights not a Mxfp6MoeWeights, config not a Mxfp6MoeConfig.
         ValueError: a tensor of another dtype, shape or device than above, or not
-            contiguous; a config whose stages do not run on its routing tiles, or
-            that the kernels cannot run with the layer's activations
-            (mxfp6_moe_policy.check_config); a tuned config file with a malformed
-            row, or a row that does not fit the layer, or that check_config
-            refuses; from the stage wrappers (flydsl_mxfp6_moe_stage1), a config
-            that does not fit the prepared weights, or token / routed rows of
-            4 GiB - 4 KiB or more.
+            contiguous; a layer of more than 1024 experts (MAX_EXPERTS); a config
+            whose stages do not run on its routing tiles, or that the kernels
+            cannot run with the layer's activations (mxfp6_moe_policy.check_config);
+            a tuned config file with a malformed row, or a row that does not fit
+            the layer, or that check_config refuses; from the stage wrappers
+            (flydsl_mxfp6_moe_stage1), a config that does not fit the prepared
+            weights, or token / routed rows of 4 GiB - 4 KiB or more.
     """
     if torch.compiler.is_compiling():
         # the host code below reads raw pointers and the tuned config file

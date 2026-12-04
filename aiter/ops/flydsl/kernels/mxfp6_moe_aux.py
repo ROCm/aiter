@@ -262,6 +262,28 @@ def compile_mxfp6_moe_combine(H: int, K: int):
     return launch
 
 
+def _tile_scan(tid, counts, sc, E: int, BM: int):
+    """Routing tiles before each expert, by every thread of a 1024-thread block: thread
+    e < E puts ceil(counts[e] / BM) in sc (1024 int32 of LDS, 0 past E), and a
+    Hillis-Steele inclusive scan over ceil(log2 E) rounds sums it. Returns (tiles of
+    expert tid, tiles of the experts up to tid, tiles of all E experts); the caller
+    writes them out. Integer sums: the same tile starts as a serial loop."""
+    on = tid < fx.Int32(E)
+    c = fx.ptr_load(fx.add_offset(counts, on.select(tid, fx.Int32(0))))
+    own = on.select((c + fx.Int32(BM - 1)) // fx.Int32(BM), fx.Int32(0))
+    fx.ptr_store(own, fx.add_offset(sc, tid))
+    fx.barrier()
+    for k in range_constexpr(max(1, (E - 1).bit_length())):
+        far = tid >= fx.Int32(1 << k)
+        back = fx.ptr_load(fx.add_offset(sc, far.select(tid - fx.Int32(1 << k), tid)))
+        upto = fx.ptr_load(fx.add_offset(sc, tid)) + far.select(back, fx.Int32(0))
+        fx.barrier()
+        fx.ptr_store(upto, fx.add_offset(sc, tid))
+        fx.barrier()
+    upto = fx.ptr_load(fx.add_offset(sc, tid))
+    return own, upto, fx.ptr_load(fx.add_offset(sc, fx.Int32(E - 1)))
+
+
 def compile_mxfp6_moe_route(E: int, K: int, BM: int):
     """Routing in one kernel (one 1024-thread block): counting sort by expert with LDS
     atomics. The slot of a token inside its expert block is arbitrary, but every output
@@ -280,6 +302,7 @@ def compile_mxfp6_moe_route(E: int, K: int, BM: int):
     class SS:
         cnt: fx.Array[fx.Int32, E, 4]
         tst: fx.Array[fx.Int32, E + 1, 4]
+        sc: fx.Array[fx.Int32, NTH, 4]
 
     @flyc.kernel(name=name, known_block_size=[NTH, 1, 1])
     def rk(
@@ -294,6 +317,7 @@ def compile_mxfp6_moe_route(E: int, K: int, BM: int):
         ss = fx.SharedAllocator().allocate(SS).peek()
         cnt = fx.recast_iter(fx.Int32, ss.cnt.ptr)
         tst = fx.recast_iter(fx.Int32, ss.tst.ptr)
+        sc = fx.recast_iter(fx.Int32, ss.sc.ptr)
         tid = fx.thread_idx.x
         i32pt = fx.PointerType.get(
             T.i32, address_space=fx.AddressSpace.Global, alignment=4
@@ -315,16 +339,13 @@ def compile_mxfp6_moe_route(E: int, K: int, BM: int):
                     syncscope=fx.rocdl.SyncScope.Workgroup,
                 )
         fx.barrier()
+        own, upto, total = _tile_scan(tid, cnt, sc, E, BM)
+        if tid < fx.Int32(E):
+            fx.ptr_store(upto - own, fx.add_offset(tst, tid))
         if tid == fx.Int32(0):
-            acc = fx.Int32(0)
-            for e in range_constexpr(E):
-                fx.ptr_store(acc, fx.add_offset(tst, fx.Int32(e)))
-                c = fx.ptr_load(fx.add_offset(cnt, fx.Int32(e)))
-                acc = acc + (c + fx.Int32(BM - 1)) // fx.Int32(BM)
-            fx.ptr_store(acc, fx.add_offset(tst, fx.Int32(E)))
-            texp[NTILES] = acc
+            fx.ptr_store(total, fx.add_offset(tst, fx.Int32(E)))
+            texp[NTILES] = total
         fx.barrier()
-        total = fx.ptr_load(fx.add_offset(tst, fx.Int32(E)))
         if tid < fx.Int32(E):
             t0 = fx.ptr_load(fx.add_offset(tst, tid))
             t1 = fx.ptr_load(fx.add_offset(tst, tid + fx.Int32(1)))
@@ -416,6 +437,7 @@ def compile_mxfp6_moe_route_mb(E: int, K: int, BM: int):
     class SS:
         tst: fx.Array[fx.Int32, E + 1, 4]
         tot: fx.Array[fx.Int32, E, 4]
+        sc: fx.Array[fx.Int32, 1024, 4]
 
     @flyc.kernel(
         name=f"mxfp6_moe_route_scan_e{E}_bm{BM}", known_block_size=[1024, 1, 1]
@@ -432,6 +454,7 @@ def compile_mxfp6_moe_route_mb(E: int, K: int, BM: int):
         sp = fx.SharedAllocator().allocate(SS).peek()
         tst = fx.recast_iter(fx.Int32, sp.tst.ptr)
         tot = fx.recast_iter(fx.Int32, sp.tot.ptr)
+        sc = fx.recast_iter(fx.Int32, sp.sc.ptr)
         tid = fx.thread_idx.x
         i32pt = fx.PointerType.get(
             T.i32, address_space=fx.AddressSpace.Global, alignment=4
@@ -452,18 +475,15 @@ def compile_mxfp6_moe_route_mb(E: int, K: int, BM: int):
                 fx.add_offset(tot, tid),
             )
         fx.barrier()
+        own, upto, total = _tile_scan(tid, tot, sc, E, BM)
+        if tid < fx.Int32(E):
+            fx.ptr_store(upto - own, fx.add_offset(tst, tid))
+            tg[tid] = upto - own
         if tid == fx.Int32(0):
-            acc = fx.Int32(0)
-            for e in range_constexpr(E):
-                fx.ptr_store(acc, fx.add_offset(tst, fx.Int32(e)))
-                tg[fx.Int32(e)] = acc
-                c = fx.ptr_load(fx.add_offset(tot, fx.Int32(e)))
-                acc = acc + (c + fx.Int32(BM - 1)) // fx.Int32(BM)
-            fx.ptr_store(acc, fx.add_offset(tst, fx.Int32(E)))
-            tg[fx.Int32(E)] = acc
-            texp[NTILES] = acc
+            fx.ptr_store(total, fx.add_offset(tst, fx.Int32(E)))
+            tg[fx.Int32(E)] = total
+            texp[NTILES] = total
         fx.barrier()
-        total = fx.ptr_load(fx.add_offset(tst, fx.Int32(E)))
         if tid < fx.Int32(E):
             t0 = fx.ptr_load(fx.add_offset(tst, tid))
             t1 = fx.ptr_load(fx.add_offset(tst, tid + fx.Int32(1)))
