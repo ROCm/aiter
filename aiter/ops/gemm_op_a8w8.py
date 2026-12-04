@@ -1722,6 +1722,15 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
             )
         # A padded-M lookup can select a kernel that does not support the original M.
         config = None
+    if config is not None and str(config["kernelId"]) == MXSCALE_MXFP8_KERNEL_ID:
+        from .flydsl.gemm_a8w8_mxfp8_8wave import NAME_PREFIX, fits_shape
+
+        # A padded-M lookup (any M above 8192 can take the 8192 row) can hand an
+        # 8-wave row an M past its 32-bit bound: run bmm's heuristic, as untuned.
+        if str(config["kernelName"]).startswith(f"{NAME_PREFIX}_") and not fits_shape(
+            m, n, k
+        ):
+            config = None
     backend = None if config is None else str(config["kernelId"])
     if config is not None and (
         config["libtype"] != "flydsl" or backend not in _MXSCALE_RAW_KERNEL_IDS
