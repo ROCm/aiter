@@ -583,6 +583,11 @@ def s1f_produce(pc):
     )
     tid, topk, wave, win_base = pc.tid, pc.topk, pc.wave, pc.win_base
     win_stride, wts_cap = pc.win_stride, pc.wts_cap
+    CONTIG_R = bool(getattr(pc, 'CONTIG_R', False))
+    if const_expr(CONTIG_R):
+        from ..tensor_shim import buf_copy_load, buf_copy_store
+        compactr_inv, compactr_rbase, SEGCAP = pc.compactr_inv, pc.compactr_rbase, pc.SEGCAP
+        assert not APRE and R == 8 and topk == 9 and npes == 4
     slot_bytes = R * row_stride
     mb = s1f_producer_lds(run_rows=R, row_stride=row_stride)
     MB_REC, MB_SM, MB_FULL, MB_FREE = mb["REC"], mb["SM"], mb["FULL"], mb["FREE"]
@@ -801,6 +806,18 @@ def s1f_produce(pc):
                     )
                 )
                 routes.append(fx.Int32(live.select(rk, fx.Int32(0))))
+            rowmap_routes = routes
+            if const_expr(CONTIG_R):
+                sg_r = soff_l // fx.Int32(SEGCAP)
+                seg_offset_r = soff_l - sg_r * fx.Int32(SEGCAP)
+                base_r = fx.Int32(buf_copy_load(compactr_rbase,
+                    fx.Int32(owned.select(sg_r, fx.Int32(_OOB))), cache_modifier=SCOPE_DEV))
+                rowmap_routes = [base_r + seg_offset_r + fx.Int32(kk) for kk in range_constexpr(R)]
+                for kk in range_constexpr(R):
+                    live_r = owned & (fx.Int32(kk) < n_l)
+                    buf_copy_store(compactr_inv,
+                        fx.Int32(live_r.select(routes[kk], fx.Int32(_OOB))),
+                        rowmap_routes[kk], cache_modifier=SCOPE_DEV)
             # All-false mask of owned's type (no typed false literal).
             bad = owned != owned  # noqa: PLR0124
             for kk in range_constexpr(R):
@@ -892,12 +909,16 @@ def s1f_produce(pc):
                     _vst4(
                         rec + fx.Int32(32 + 16 * h4),
                         [
-                            meta0 + routes[2 * h4],
+                            meta0 + rowmap_routes[2 * h4],
                             wts[2 * h4],
-                            meta0 + routes[2 * h4 + 1],
+                            meta0 + rowmap_routes[2 * h4 + 1],
                             wts[2 * h4 + 1],
                         ],
                     )
+            if const_expr(CONTIG_R):
+                # inv must land before W0 can observe WSEQ and forward the
+                # matching rowmap to W2/W3's original SYS publication path.
+                fx.rocdl.s_wait_storecnt(0)
             if lane == fx.Int32(0):
                 _vst(ring + fx.Int32(MB_WSEQ), kb + m_ops)
             ps = ps + n_pc

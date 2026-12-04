@@ -302,7 +302,7 @@ def stream_table_lds(config) -> int:
     return (4 * stream_npos(config) + 32) * 4
 
 
-def stream_layout(*, npes, experts_per_rank, max_tok_per_rank, row, tile_cap):
+def stream_layout(*, npes, experts_per_rank, max_tok_per_rank, row, tile_cap, inverse_rows=0):
     """Byte offsets of STREAM's local scratch: the send list (route ids,
     segment s at s * max_tok_per_rank), the segment table (run starts, row
     starts, rows and segment per run-order position, then the run count),
@@ -317,6 +317,10 @@ def stream_layout(*, npes, experts_per_rank, max_tok_per_rank, row, tile_cap):
     segt = al(send + nseg * int(max_tok_per_rank) * 4)
     tsrc = al(segt + (4 * npos + 32) * 4)
     wire = al(tsrc + int(tile_cap) * 4)
+    end = al(wire + int(max_tok_per_rank) * int(row))
+    rbase = end
+    inv = al(rbase + (nseg * 4 if inverse_rows else 0))
+    end = al(inv + int(inverse_rows) * 4)
     return {
         "send": send,
         "send_n": nseg * int(max_tok_per_rank),
@@ -324,7 +328,10 @@ def stream_layout(*, npes, experts_per_rank, max_tok_per_rank, row, tile_cap):
         "npos": npos,
         "tsrc": tsrc,
         "wire": wire,
-        "bytes": al(wire + int(max_tok_per_rank) * int(row)),
+        "rbase": rbase,
+        "inv": inv,
+        "inverse_rows": int(inverse_rows),
+        "bytes": end,
     }
 
 

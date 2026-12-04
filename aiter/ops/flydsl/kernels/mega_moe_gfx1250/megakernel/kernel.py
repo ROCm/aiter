@@ -219,6 +219,7 @@ def make_megakernel(
             max_tok_per_rank=max_tok_per_rank,
             row=ROW,
             tile_cap=TILE_CAP,
+            inverse_rows=int(max_tok_per_rank) * K if NATIVE_TDM_DEFAULTS else 0,
         )
         mb = s1f_producer_lds(run_rows=STREAM_RUN_ROWS, row_stride=ROW)
         TBL_OFF = (mb["end"] + 127) // 128 * 128
@@ -372,6 +373,7 @@ def make_megakernel(
         CAP=CAP,
         CF_OFF=CF_OFF,
         COMPACT=COMPACT,
+        CONTIG_R=NATIVE_TDM_DEFAULTS,
         SCATTER_ASYNC=SCATTER_ASYNC,
         DEFER_SC=DEFER_SC,
         DEST_STRIDE=DEST_STRIDE,
@@ -589,13 +591,19 @@ def make_megakernel(
             )
             + ("_g2bootg1once" if NATIVE_TDM_DEFAULTS else "")
             + ("_g2nq4" if NATIVE_TDM_DEFAULTS else "")
+            + ("_compactr" if NATIVE_TDM_DEFAULTS else "")
+            + ("_g2expert32" if NATIVE_TDM_DEFAULTS else "")
+            + '_g2firstpoll8'
             + f"__{g1_name}__{g2_name}"
         )
+        kname += '_c30g2pollfirst8'
         # Keep the separate-kernel launcher in this cache key's dependency set.
         _ = launch_gemm_a8w4_tdm
 
         lctx = KCtx(
             static,
+            G1_EXPERT_ORDER=False,
+            G2_EXPERT_ORDER=NATIVE_TDM_DEFAULTS,
             G2_BOOTSTRAP_G1=NATIVE_TDM_DEFAULTS,
             G2_NQUEUES=4 if NATIVE_TDM_DEFAULTS else 1,
             G2_ROWMAP_AFTER_READY=NATIVE_TDM_DEFAULTS,
@@ -730,6 +738,14 @@ def make_megakernel(
                 kc.addr_segt = addr_route + fx.Int64(lay_s["segt"])
                 kc.addr_tsrc = addr_route + fx.Int64(lay_s["tsrc"])
                 kc.addr_wire = addr_route + fx.Int64(lay_s["wire"])
+                if const_expr(NATIVE_TDM_DEFAULTS):
+                    from ...tensor_shim import ptr_buf_tensor
+                    kc.compactr_inv = ptr_buf_tensor(
+                        addr_route + fx.Int64(lay_s["inv"]), fx.Int32,
+                        n=lay_s["inverse_rows"], num_records_bytes=lay_s["inverse_rows"] * 4)
+                    kc.compactr_rbase = ptr_buf_tensor(
+                        addr_route + fx.Int64(lay_s["rbase"]), fx.Int32,
+                        n=npes * EPR, num_records_bytes=npes * EPR * 4)
                 kc.is_prod = (bid >= fx.Int32(1)) & (bid <= fx.Int32(st_kw["P"]))
             if const_expr(COMPACT):
                 n_mine = dispatch_compact.produce(kc, n_mine, n_routes)

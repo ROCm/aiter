@@ -111,6 +111,11 @@ def produce(kc, n_mine, n_routes):
         _rawbar()
         for i in range(tid, nloc, 4 * WAVE):
             gid = fx.Int32(buffer_load(rsrc_ids, r0 + i, vec_width=1, dtype=T.i32))
+            if const_expr(bool(getattr(kc, 'CONTIG_R', False))):
+                from ...tensor_shim import buf_copy_store
+                # CTL_QDONE's existing store wait retires all initializers
+                # before GATE_R lets a producer overwrite valid inv entries.
+                buf_copy_store(kc.compactr_inv, r0 + i, fx.Int32(-1), cache_modifier=SCOPE_DEV)
             ok = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
             g_s = fx.Int32(ok.select(gid, fx.Int32(0)))
             loc = fx.Int32(
@@ -347,6 +352,28 @@ def produce(kc, n_mine, n_routes):
         if const_expr(STREAM):
             # The producers need only the segment table and the wire rows:
             # their gate (GATE_R) opens before the plan and the masks.
+            if const_expr(bool(getattr(kc, 'CONTIG_R', False))):
+                from ...tensor_shim import buf_copy_store
+                if wave == fx.Int32(0):
+                    # X1 is the complete [origin][destination,expert] matrix.
+                    # This origin's unpadded R prefix follows numeric segment
+                    # order, independent of producer run scheduling.
+                    carry_r = fx.Int32(0)
+                    for ch in range_constexpr((npes * EPR + WAVE - 1) // WAVE):
+                        sg_r = lane + fx.Int32(ch * WAVE)
+                        live_r = sg_r < fx.Int32(npes * EPR)
+                        count_r = fx.Int32(comm_ops.load_i32_lds(fx.Int64(
+                            l_m + (fx.Int32(rank * SEGS_PAD) + sg_r) * fx.Int32(4))))
+                        count_r = fx.Int32(live_r.select(count_r, fx.Int32(0)))
+                        incl_r = _wave32_inclusive_scan_i32(count_r, lane) + carry_r
+                        carry_r = _uniform(readlane(T.i32, arith.unwrap(incl_r), WAVE - 1))
+                        buf_copy_store(kc.compactr_rbase,
+                            fx.Int32(live_r.select(sg_r, fx.Int32(_OOB))),
+                            incl_r - count_r, cache_modifier=SCOPE_DEV)
+                    if carry_r > n_routes:
+                        spin_fail(12)
+                rocdl.s_wait_storecnt(0)
+                _rawbar()
             stream_segtable(kc)
             rocdl.s_wait_storecnt(0)
             _rawbar()
@@ -770,6 +797,10 @@ def stream_produce(kc):
     s1f_produce(
         _PCtx(
             APRE=False,
+            CONTIG_R=bool(getattr(kc, 'CONTIG_R', False)),
+            compactr_inv=getattr(kc, 'compactr_inv', None),
+            compactr_rbase=getattr(kc, 'compactr_rbase', None),
+            SEGCAP=SEGCAP,
             APRE_SCALE_OFF=0,
             FSH=FSH,
             OP_STORES=1,

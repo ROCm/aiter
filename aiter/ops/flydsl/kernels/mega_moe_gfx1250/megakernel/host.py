@@ -72,6 +72,13 @@ class MegaKernel:
                     max_tok_per_rank=geo.max_tokens_per_rank,
                     row=self.row,
                     tile_cap=stream_tile_cap(rows, t["tile_m"]),
+                    # The factory selects R/inv only within this native
+                    # profile. Extra scratch is harmless on opt-out paths.
+                    inverse_rows=(int(geo.max_tokens_per_rank) * config.topk
+                        if config.world_size == 4 and epr == 65
+                        and config.topk == 9 and config.hidden_dim == 7168
+                        and geo.inter_dim == 2048 and geo.max_tokens_per_rank == 8192
+                        and t["tile_m"] == 128 else 0),
                 )
                 self.route = torch.zeros(
                     lay["bytes"] // 4, dtype=torch.int32, device=device

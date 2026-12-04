@@ -835,7 +835,7 @@ def gemm_queue(kc, n_mt):
         if bad != fx.Int32(0):
             spin_fail(7)
 
-    def decode_mtile(i):
+    def decode_mtile(i, queue_item=None, item_nt=1, item_group=1):
         """(expert, GEMM m-tile index, valid rows) of plan m-tile i: the
         expert is the number of inclusive m-tile ends <= i."""
         e_ = fx.Int32(0)
@@ -858,6 +858,19 @@ def gemm_queue(kc, n_mt):
             pk = _uniform(
                 fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_end + e_ * fx.Int32(4))))
             )
+            if const_expr(queue_item is not None):
+                # One existing inclusive-end scan selects the expert. The
+                # linear queue interval of that expert has item_nt entries
+                # per M tile; no empty expert can contain a legal item.
+                assert STREAM and COMPACT and item_nt in (2, 7) and item_group == 32
+                relative = queue_item - prev * fx.Int32(item_nt)
+                block = relative // fx.Int32(item_group * item_nt)
+                base = prev + block * fx.Int32(item_group)
+                size = (pk >> fx.Int32(PSH)) - base
+                size = fx.Int32((size > fx.Int32(item_group)).select(fx.Int32(item_group), size))
+                remainder = relative - block * fx.Int32(item_group * item_nt)
+                item_n = remainder // size
+                i = base + remainder - item_n * size
             rows = fx.Int32(
                 (i == (pk >> fx.Int32(PSH)) - fx.Int32(1)).select(
                     (pk & fx.Int32(TM - 1)) + fx.Int32(1), fx.Int32(TM)
@@ -872,6 +885,8 @@ def gemm_queue(kc, n_mt):
         # Compact: experts start on a tile, so plan m-tile i is GEMM
         # m-tile i; slots: expert e's tiles start at e * MT_PER_E.
         gidx = i if COMPACT else e_ * fx.Int32(MT_PER_E) + jt
+        if const_expr(queue_item is not None):
+            return e_, gidx, rows, item_n
         return e_, gidx, rows
 
     def set_meta1(meta, ready_fn=None):
@@ -937,7 +952,27 @@ def gemm_queue(kc, n_mt):
             return fx.Int32((j >= n_mt).select(j - n_mt, j))
         return i
 
+    def order_expert(w, NT, GM):
+        # Rotate queue coordinates at the same shared-expert boundary as
+        # rot(). Reorder only inside each nonempty expert's own interval.
+        assert NT in (2, 7) and GM == 32
+        physical = w
+        if const_expr(STREAM and kc.SF):
+            physical = w + m_sh * fx.Int32(NT)
+            bound = n_mt * fx.Int32(NT)
+            physical = fx.Int32((physical >= bound).select(physical - bound, physical))
+        seed_m = physical // fx.Int32(NT)
+        return decode_mtile(seed_m, queue_item=physical, item_nt=NT, item_group=GM)
+
     XQ = bool(STREAM and kc.XQ)
+    G1_EXPERT_ORDER = bool(getattr(kc, 'G1_EXPERT_ORDER', False))
+    G2_EXPERT_ORDER = bool(getattr(kc, 'G2_EXPERT_ORDER', False))
+    if const_expr(G1_EXPERT_ORDER or G2_EXPERT_ORDER):
+        assert XQ and STREAM and COMPACT and TM == 128 and EPR == 65
+        assert G == 512 and NT1 == 16 and NT2 == 28 and kc.GMX == kc.GM2 == 32
+        assert int(getattr(kc, 'G2_NQUEUES', 1)) == 4
+        assert bool(getattr(kc, 'G2_BOOTSTRAP_G1', False))
+        assert kc.READY_MIX == 0 and DEFER_SC and not SCATTER_ASYNC
     ROLE_G2_PER_XCC = int(getattr(kc, "ROLE_G2_PER_XCC", 0))
     ROLE_G1_HELP_G2 = int(getattr(kc, "ROLE_G1_HELP_G2", 0))
     G2_BOOTSTRAP_G1 = bool(getattr(kc, 'G2_BOOTSTRAP_G1', False))
@@ -1078,9 +1113,14 @@ def gemm_queue(kc, n_mt):
             SCOPE_DEV,
         )
         if u < U1:
-            i, n = order_x(u) if XQ else order(u, NT1, kc.GM1 if STREAM else 1)
-            i = rot(i)
-            e_, mt_idx, rows = decode_mtile(i)
+            if const_expr(G1_EXPERT_ORDER):
+                e_, mt_idx, rows, local_n = order_expert(u, NTX, GMX)
+                i = mt_idx
+                n = xcc + local_n * fx.Int32(NXCC)
+            else:
+                i, n = order_x(u) if XQ else order(u, NT1, kc.GM1 if STREAM else 1)
+                i = rot(i)
+                e_, mt_idx, rows = decode_mtile(i)
             if const_expr(STREAM):
                 first_item = n_items == fx.Int32(1)
 
@@ -1156,11 +1196,15 @@ def gemm_queue(kc, n_mt):
                     stamp(TR_FIRST_G2)
             n2_done = n2_done + fx.Int32(1)
             v = u - U1
-            i, n = order(v, G2_ITEMS_PER_M, kc.GM2 if STREAM else 1)
+            if const_expr(G2_EXPERT_ORDER):
+                e_, mt_idx, rows, n = order_expert(v, G2_ITEMS_PER_M, kc.GM2)
+                i = mt_idx
+            else:
+                i, n = order(v, G2_ITEMS_PER_M, kc.GM2 if STREAM else 1)
+                i = rot(i)
+                e_, mt_idx, rows = decode_mtile(i)
             if const_expr(G2_NQUEUES == 4):
                 n = g2_queue + n * fx.Int32(4)
-            i = rot(i)
-            e_, mt_idx, rows = decode_mtile(i)
             if const_expr(STREAM):
                 # GEMM2's epilogue loads its rows' rowmap pairs before
                 # a_ready: every wave waits for the m-tile's flags first
@@ -1183,10 +1227,23 @@ def gemm_queue(kc, n_mt):
                 cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
                 t_end = spin_end()
                 live = fx.Int32(1)
-                while (cur != gen) & (live != fx.Int32(0)):
-                    fx.rocdl.s_sleep(POLL_SL)
-                    cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
-                    live = alive(t_end)
+                if const_expr(G2_ROWMAP_AFTER_READY and G2_BOOTSTRAP_G1 and G2_NQUEUES == 4):
+                    # Stable s_sleep wrapper: shorten just the first failed G2
+                    # generation poll. Later polls retain the original backoff.
+                    first_poll = fx.Int32(1)
+                    while (cur != gen) & (live != fx.Int32(0)):
+                        if first_poll != fx.Int32(0):
+                            fx.rocdl.s_sleep(8)
+                        else:
+                            fx.rocdl.s_sleep(POLL_SL)
+                        first_poll = fx.Int32(0)
+                        cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
+                        live = alive(t_end)
+                else:
+                    while (cur != gen) & (live != fx.Int32(0)):
+                        fx.rocdl.s_sleep(POLL_SL)
+                        cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
+                        live = alive(t_end)
                 if cur != gen:
                     spin_fail(4)
                 stamp(13)
@@ -1321,6 +1378,15 @@ def reduce(kc):
     open_gates, peer_va, poll_peer_flags = kc.open_gates, kc.peer_va, kc.poll_peer_flags
     rank, rsrc_ids, stamp, tok = kc.rank, kc.rsrc_ids, kc.stamp, kc.tok
     wait_gate, wave, wave_gid = kc.wait_gate, kc.wave, kc.wave_gid
+    CONTIG_R = bool(getattr(kc, 'CONTIG_R', False))
+    rsrc_index = rsrc_ids
+    if const_expr(CONTIG_R):
+        assert not RED_B64 and kc.STREAM and H == 7168 and K == 9
+        # Reuse the reducer's existing scalar buffer-load contract for
+        # inv. Typed generic copies need not preserve scalar dispatch.
+        rsrc_index = create_buffer_resource_from_addr(
+            kc.addr_route + fx.Int64(kc.ST_LAY['inv']),
+            num_records_bytes=kc.ST_LAY['inverse_rows'] * 4)
     # ======================== 5. REDUCE ========================
     # CTA 0 alone polls the peers' comb_flag, then opens the gates.
     if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):
@@ -1358,7 +1424,7 @@ def reduce(kc):
             row_gids = []
             for rk in range_constexpr(K):
                 row_gids.append(fx.Int32(buffer_load(
-                    rsrc_ids, row_t * fx.Int32(K) + fx.Int32(rk),
+                    rsrc_index, row_t * fx.Int32(K) + fx.Int32(rk),
                     vec_width=1, dtype=T.i32, is_scalar=True)))
         # Every item's loads first, then each item's sum in k order (the
         # staged reduce's arithmetic). An item past the end reloads the
@@ -1390,13 +1456,19 @@ def reduce(kc):
                 else:
                     gid = fx.Int32(
                         buffer_load(
-                            rsrc_ids,
+                            rsrc_index,
                             t * fx.Int32(K) + fx.Int32(k),
                             vec_width=1, dtype=T.i32, is_scalar=True,
                         )
                     )
-                valid = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
-                slot_b = tok_b + fx.Int32(k * int(comb_slot_stride))
+                if const_expr(CONTIG_R):
+                    valid = (gid >= fx.Int32(0)) & (gid < tok * fx.Int32(K))
+                    # Invalid inv=-1 still reads an allocated row before
+                    # the unchanged numeric mask zeros its contribution.
+                    slot_b = fx.Int32(valid.select(gid, fx.Int32(0))) * fx.Int32(comb_slot_stride)
+                else:
+                    valid = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
+                    slot_b = tok_b + fx.Int32(k * int(comb_slot_stride))
                 for j in range_constexpr(2):
                     raw = buffer_load(
                         rsrc_comb,
