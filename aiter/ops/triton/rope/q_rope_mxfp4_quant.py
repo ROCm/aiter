@@ -173,8 +173,12 @@ def q_rope_mxfp4_quant(
     split_projection = config.get("split_projection", False)
     weights_out = None
     if split_projection:
+        from aiter.tuned_gemm import tgemm
+
         # Return the GEMM output directly. The Triton launch only quantizes Q.
-        weights_out = torch.mm(hidden, weights_proj.T)
+        weights_out = tgemm.mm(
+            hidden.contiguous(), weights_proj.contiguous(), otype=weights_dtype
+        )
         project = False
         proj_in = 0
         hidden = weights_proj = None
