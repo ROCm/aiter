@@ -173,6 +173,8 @@ def test_fmoe(
     ref_dtype="bf16",
     gate_up_layout: bool | None = None,
     expected_kernel1: str | None = None,
+    static_a1_scale: torch.Tensor | None = None,
+    static_a2_scale: torch.Tensor | None = None,
 ):
     if get_gfx() not in ["gfx950"] and qType in [aiter.QuantType.per_1x32]:
         return
@@ -342,7 +344,7 @@ def test_fmoe(
         a1_qt = input.to(dtypes.bf16)
         a1_scale = None
     else:
-        a1_qt, a1_scale = torch_quant(input, quant_dtype=AQDType)
+        a1_qt, a1_scale = torch_quant(input, scale=static_a1_scale, quant_dtype=AQDType)
 
     # bias dtype convert
     if (
@@ -570,7 +572,9 @@ def test_fmoe(
         a2_qt = out1_ref
         a2_scale = None
     else:
-        a2_qt, a2_scale = torch_quant(out1_ref, quant_dtype=AQDType)
+        a2_qt, a2_scale = torch_quant(
+            out1_ref, scale=static_a2_scale, quant_dtype=AQDType
+        )
     a2_qt = a2_qt.view(token, topk, -1)
 
     out2_ref = torch_moe_stage2(
@@ -591,6 +595,8 @@ def test_fmoe(
     _fused_moe_kwargs = {
         "w1_scale": w1_scale_aiter,
         "w2_scale": w2_scale_aiter,
+        "a1_scale": a1_scale if static_a1_scale is not None else None,
+        "a2_scale": a2_scale if static_a2_scale is not None else None,
         "quant_type": qType,
         "activation": actType,
         "doweight_stage1": doweight_stage1,
@@ -2690,43 +2696,47 @@ def test_relu2_fp8_per_tensor_regression():
 
     import aiter.fused_moe as _fused_moe_mod
 
-    for token in (1, 16, 32, 64, 128):
-        dispatched.clear()
-        # get_2stage_cfgs is lru_cache'd and returns a stage1 functools.partial
-        # bound to whichever ck_moe_stage1 symbol was live when that cache key
-        # was first populated. Clear it before patching so a cache hit cannot
-        # carry a stale (or stale-tracking) partial across test runs.
-        get_2stage_cfgs.cache_clear()
-        _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
-        try:
-            torch.manual_seed(0)
-            test_fmoe(
-                dtype=torch.bfloat16,
-                token=token,
-                model_dim=model_dim,
-                inter_dim=inter_dim,
-                E=E,
-                topk=topk,
-                actType=aiter.ActivationType.Relu2,
-                gateMode=GateMode.SEPARATED.value,
-                qType=aiter.QuantType.per_Tensor,
-                AQDType=dtypes.fp8,
-                WQDType=dtypes.fp8,
-                use_g1u1=False,
-                doweight_stage1=False,
-                strict_accuracy=True,
-                check_aot_cache=False,
-            )
-        finally:
-            _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
-            # Clear again so a later caller's cache lookup re-resolves against
-            # the real ck_moe_stage1, not our tracking wrapper.
+    scale_modes = {
+        "dynamic": {},
+        "static": {
+            "static_a1_scale": torch.tensor([0.5], dtype=torch.float32),
+            "static_a2_scale": torch.tensor([0.3], dtype=torch.float32),
+        },
+    }
+
+    for scale_mode, scale_kwargs in scale_modes.items():
+        for token in (1, 16, 32, 64, 128):
+            dispatched.clear()
             get_2stage_cfgs.cache_clear()
-        assert dispatched, (
-            f"{token=}: expected ck_moe_stage1 to be dispatched for static "
-            f"per-tensor FP8 Relu2 at the production NemotronH-120B-A12B-FP8 "
-            f"shape, but it was never dispatched"
-        )
+            _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
+            try:
+                torch.manual_seed(0)
+                test_fmoe(
+                    dtype=torch.bfloat16,
+                    token=token,
+                    model_dim=model_dim,
+                    inter_dim=inter_dim,
+                    E=E,
+                    topk=topk,
+                    actType=aiter.ActivationType.Relu2,
+                    gateMode=GateMode.SEPARATED.value,
+                    qType=aiter.QuantType.per_Tensor,
+                    AQDType=dtypes.fp8,
+                    WQDType=dtypes.fp8,
+                    use_g1u1=False,
+                    doweight_stage1=False,
+                    strict_accuracy=True,
+                    check_aot_cache=False,
+                    **scale_kwargs,
+                )
+            finally:
+                _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
+                get_2stage_cfgs.cache_clear()
+            assert dispatched, (
+                f"{scale_mode=} {token=}: expected ck_moe_stage1 to be dispatched "
+                f"for static per-tensor FP8 Relu2 at the production "
+                f"NemotronH-120B-A12B-FP8 shape, but it was never dispatched"
+            )
     aiter.logger.info("moe_2stage: Relu2 FP8 per-tensor regression test passed")
 
 
