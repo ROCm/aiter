@@ -14,6 +14,9 @@
 //   (per token, plus a residual) into the N16 AUX tile. A thread owns one tile
 //   row's 32 channels (two blocks); the 16 rows of a block are 16 lanes of a
 //   wave, and a wave's 64 channels of the older rows come in as one tensor load.
+// Prefill tiles (mla_nvfp4_prefill_update_cache, one block per tile): the
+//   same requantization of a 16-token tile, its rows gathered from the step's
+//   split latent instead of a tail tile.
 //
 // The bytes are those of mla_nvfp4_quantize_q (bytes 0..63, 96..127) and
 // mla_nvfp4_update_cache on the tail tile. RoPE (optional) rounds as aiter's
@@ -583,6 +586,114 @@ __device__ __forceinline__ void q_block_joint(const Args& a,int qb,uint16_t* lds
 
 #endif
 
+// Prefill: the tiles of a prefill step, each row gathered from the split
+// latent, requantized into the page as k_block does for a tail tile.
+struct PrefillArgs
+{
+    const uint16_t* k_nope;
+    const uint16_t* k_rope;
+    int64_t stride_knope, stride_krope;
+    const void* gather;
+    const int32_t* page_ids;
+    const int32_t* tile_ids;
+    const int32_t* valid;
+    uint8_t* kv_nope;
+    uint8_t* kv_aux;
+    int64_t pages;
+};
+
+#if defined(__gfx1250__)
+// One tile, 256 threads. NoPE: a thread owns one row's 32 channels (two
+// blocks), and the 16 rows of a block are the 16 lanes of a DPP row. RoPE:
+// threads 0..127, 8 lanes per row. Rows at or past valid get zero codes and
+// scale 0x7F, as the producer writes them.
+template <typename G>
+__device__ __forceinline__ void prefill_tile(const PrefillArgs& a, int64_t u)
+{
+    const int page = a.page_ids[u], tile = a.tile_ids[u], valid = a.valid[u];
+    if(page < 0 || page >= a.pages || tile < 0 || tile >= 4 || valid < 0 || valid > 16)
+        return;
+    const G* gather    = static_cast<const G*>(a.gather) + u * 16;
+    uint8_t* nope_tile = a.kv_nope + int64_t(page) * 16384 + tile * 4096;
+    uint8_t* aux_tile  = a.kv_aux + int64_t(page) * 8192 + tile * 2048;
+    const int t        = int(threadIdx.x);
+
+    {
+        const int r  = t & 15;
+        const int c0 = (t >> 4) * 32;
+        uint4 v[4]   = {};
+        if(r < valid)
+        {
+            const uint4* s = reinterpret_cast<const uint4*>(
+                a.k_nope + int64_t(gather[r]) * a.stride_knope + c0);
+#pragma unroll
+            for(int i = 0; i < 4; ++i)
+                v[i] = s[i];
+        }
+        float x[32];
+#pragma unroll
+        for(int i = 0; i < 4; ++i)
+        {
+            const uint32_t w[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+            unpack8(w, x + 8 * i);
+        }
+        uint32_t c[4], sc[2];
+#pragma unroll
+        for(int k = 0; k < 2; ++k)
+        {
+            float m = 0.0f;
+#pragma unroll
+            for(int i = 0; i < 16; ++i)
+                m = fmaxf(m, fabsf(x[16 * k + i]));
+            m = fmaxf(m, row_xor<1>(m));
+            m = fmaxf(m, row_xor<2>(m));
+            m = fmaxf(m, row_xor<4>(m));
+            m = fmaxf(m, row_xor<8>(m));
+            const Block<KvGain, true> blk(m);
+            c[2 * k]     = r < valid ? blk.codes(x + 16 * k) : 0u;
+            c[2 * k + 1] = r < valid ? blk.codes(x + 16 * k + 8) : 0u;
+            sc[k]        = r < valid ? blk.scode : 127u;
+        }
+        const int b0 = c0 / 2, s0 = c0 / 16;
+        *reinterpret_cast<uint4*>(nope_tile + (b0 >> 4) * 256 + r * 16 + (b0 & 15)) =
+            make_uint4(c[0], c[1], c[2], c[3]);
+        *reinterpret_cast<uint16_t*>(aux_tile + 1024 + (s0 >> 4) * 256 + r * 16 + (s0 & 15)) =
+            uint16_t(sc[0] | (sc[1] << 8));
+    }
+
+    if(t < 128)
+    {
+        const int rr = t >> 3, j = t & 7;
+        uint32_t w[4] = {0, 0, 0, 0};
+        if(rr < valid)
+        {
+            const uint4 kr = *reinterpret_cast<const uint4*>(
+                a.k_rope + int64_t(gather[rr]) * a.stride_krope + 8 * j);
+            w[0] = kr.x, w[1] = kr.y, w[2] = kr.z, w[3] = kr.w;
+        }
+        float x[8];
+        unpack8(w, x);
+        uint32_t bc, ec, word;
+        rope_quant<KvGain>(x, int(__lane_id()) & ~7, j, bc, ec, word);
+        // Codes 0 / 512: two 16 x 16-byte bricks each; scales at 1536 + 16 rr.
+        const int off                                      = (j >> 2) * 256 + rr * 16 + (j & 3) * 4;
+        *reinterpret_cast<uint32_t*>(aux_tile + off)       = rr < valid ? bc : 0u;
+        *reinterpret_cast<uint32_t*>(aux_tile + 512 + off) = rr < valid ? ec : 0u;
+        if(j < 2)
+            *reinterpret_cast<uint32_t*>(aux_tile + 1536 + rr * 16 + 4 * j) =
+                rr < valid ? word : 0x7F7F7F7Fu;
+    }
+    else if(t < 144) // each scale row's padding
+        *reinterpret_cast<uint2*>(aux_tile + 1536 + (t - 128) * 16 + 8) =
+            make_uint2(0x7F7F7F7Fu, 0x7F7F7F7Fu);
+    else if(t < 160) // 1792 .. 2047
+    {
+        const uint32_t f7 = 0x7F7F7F7Fu;
+        *reinterpret_cast<uint4*>(aux_tile + 1792 + (t - 144) * 16) = make_uint4(f7, f7, f7, f7);
+    }
+}
+#endif
+
 } // namespace mla_nvfp4_prep
 
 // The K blocks (one per token) first, then the Q blocks (two per row).
@@ -666,6 +777,15 @@ a.kv_aux = p_kv_aux;
 a.pages = p_pages;
 __shared__ uint16_t lds[16384];
 const int bid=blockIdx.x; if(threadIdx.x<128) q_block_joint<ROPE,PACKED_ROPE>(a,bid,lds); else k_block<ROPE,128,true>(a,bid,lds+8192);
+#endif
+}
+
+template <typename G>
+__global__ __launch_bounds__(256) void
+mla_nvfp4_prefill_update_cache_kernel(mla_nvfp4_prep::PrefillArgs a)
+{
+#if defined(__gfx1250__)
+    mla_nvfp4_prep::prefill_tile<G>(a, int64_t(blockIdx.x));
 #endif
 }
 
@@ -860,6 +980,78 @@ void mla_nvfp4_decode_prep(aiter_tensor_t& q_rope,
     {
         mla_nvfp4_decode_prep_kernel<false><<<blocks, 256, 0, stream>>>(a);
     }
+    HIP_CALL_LAUNCH(hipGetLastError());
+}
+
+void mla_nvfp4_prefill_update_cache(aiter_tensor_t& k_nope,
+                                    aiter_tensor_t& k_rope,
+                                    aiter_tensor_t& gather,
+                                    aiter_tensor_t& page_ids,
+                                    aiter_tensor_t& tile_ids,
+                                    aiter_tensor_t& valid_tokens,
+                                    aiter_tensor_t& kv_nope,
+                                    aiter_tensor_t& kv_aux)
+{
+    aiter_detail::AiterThrowGuard throw_guard;
+    AITER_CHECK(k_nope.is_gpu(), "k_nope must be a GPU tensor");
+    const int dev = k_nope.device_id;
+    HipDeviceGuard device_guard(dev);
+    AITER_CHECK(get_gpu_arch() == "gfx1250",
+                "the NVFP4 MLA prefill cache write requires gfx1250");
+
+    check_tensor(k_nope, "k_nope", AITER_DTYPE_bf16, dev, 16);
+    AITER_CHECK(k_nope.dim() == 2, "k_nope must be [N,512]");
+    const int64_t n = k_nope.size(0);
+    check_shape(k_nope, "k_nope", {n, 512});
+    check_rows16(k_nope, "k_nope");
+    check_tensor(k_rope, "k_rope", AITER_DTYPE_bf16, dev, 16);
+    check_shape(k_rope, "k_rope", {n, 64});
+    check_rows16(k_rope, "k_rope");
+
+    AITER_CHECK(page_ids.dim() == 1, "page_ids must be [T]");
+    const int64_t tiles = page_ids.size(0);
+    AITER_CHECK(tiles < (1LL << 31), "too many tiles for one launch");
+    for(auto [t, name] : {std::pair<aiter_tensor_t*, const char*>{&page_ids, "page_ids"},
+                          std::pair<aiter_tensor_t*, const char*>{&tile_ids, "tile_ids"},
+                          std::pair<aiter_tensor_t*, const char*>{&valid_tokens, "valid_tokens"}})
+    {
+        check_tensor(*t, name, AITER_DTYPE_i32, dev, 4);
+        AITER_CHECK(t->is_contiguous(), name, " must be contiguous");
+        check_shape(*t, name, {tiles});
+    }
+    const bool gather64 = gather.dtype() == AITER_DTYPE_i64;
+    check_tensor(gather, "gather", gather64 ? AITER_DTYPE_i64 : AITER_DTYPE_i32, dev, 4);
+    AITER_CHECK(gather.is_contiguous(), "gather must be contiguous");
+    check_shape(gather, "gather", {tiles * 16});
+
+    check_tensor(kv_nope, "kv_nope", AITER_DTYPE_u8, dev, 16);
+    check_tensor(kv_aux, "kv_aux", AITER_DTYPE_u8, dev, 16);
+    AITER_CHECK(kv_nope.is_contiguous() && kv_aux.is_contiguous(),
+                "cache planes must be contiguous");
+    AITER_CHECK(kv_nope.dim() == 2, "kv_nope must be [P,16384]");
+    const int64_t pages = kv_nope.size(0);
+    check_shape(kv_nope, "kv_nope", {pages, 16384});
+    check_shape(kv_aux, "kv_aux", {pages, 8192});
+    if(!tiles)
+        return;
+
+    mla_nvfp4_prep::PrefillArgs a{};
+    a.k_nope       = static_cast<const uint16_t*>(k_nope.data_ptr());
+    a.k_rope       = static_cast<const uint16_t*>(k_rope.data_ptr());
+    a.stride_knope = k_nope.stride(0);
+    a.stride_krope = k_rope.stride(0);
+    a.gather       = gather.data_ptr();
+    a.page_ids     = static_cast<const int32_t*>(page_ids.data_ptr());
+    a.tile_ids     = static_cast<const int32_t*>(tile_ids.data_ptr());
+    a.valid        = static_cast<const int32_t*>(valid_tokens.data_ptr());
+    a.kv_nope      = static_cast<uint8_t*>(kv_nope.data_ptr());
+    a.kv_aux       = static_cast<uint8_t*>(kv_aux.data_ptr());
+    a.pages        = pages;
+    const hipStream_t stream = getCurrentHIPStream();
+    if(gather64)
+        mla_nvfp4_prefill_update_cache_kernel<int64_t><<<int(tiles), 256, 0, stream>>>(a);
+    else
+        mla_nvfp4_prefill_update_cache_kernel<int32_t><<<int(tiles), 256, 0, stream>>>(a);
     HIP_CALL_LAUNCH(hipGetLastError());
 }
 

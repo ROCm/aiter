@@ -1,6 +1,0 @@
-{
-    "any": {
-        "BLOCK_C": 256,
-        "num_warps": 4
-    }
-}

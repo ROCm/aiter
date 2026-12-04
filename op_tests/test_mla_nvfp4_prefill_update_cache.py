@@ -1,27 +1,34 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Run on gfx1250:
+
+python op_tests/test_mla_nvfp4_prefill_update_cache.py --tokens 1024 16384
+python -m pytest op_tests/test_mla_nvfp4_prefill_update_cache.py -q
+
+mla_nvfp4_prefill_update_cache against mla_nvfp4_update_cache on the gathered
+BF16 tiles, byte for byte, over prefill plans of several shapes.
+"""
 
 import pytest
 import torch
 
-import aiter
-from aiter.ops.triton.attention.mla_nvfp4_prefill_update_cache import (
-    AUX_PAGE_BYTES,
-    NOPE,
-    NOPE_PAGE_BYTES,
-    ROPE,
-    TILE,
-    mla_nvfp4_prefill_update_cache,
-)
-from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.mla_nvfp4 import mla_nvfp4_prefill_update_cache
+from aiter.test_common import benchmark
 
-pytestmark = pytest.mark.skipif(
-    get_arch() not in ("gfx1250", "gfx1250-strict")
-    or not aiter.is_gfx1250_asm_supported(),
-    reason="the reference, mla_nvfp4_update_cache, is gfx1250 B0+ only",
-)
-
+NOPE, ROPE, TILE = 512, 64, 16
+NOPE_PAGE_BYTES, AUX_PAGE_BYTES = 16384, 8192
 DIM = NOPE + ROPE
+
+
+@pytest.fixture(scope="module", autouse=True)
+def require_gpu():
+    import aiter
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
+        pytest.skip("requires gfx1250")
+    if not aiter.is_gfx1250_asm_supported():
+        pytest.skip("the reference, mla_nvfp4_update_cache, requires gfx1250 B0+")
 
 
 def generate_inputs(lengths, seed=0, gather_dtype=torch.int64, views=True):
@@ -244,5 +251,58 @@ def test_graph_replay_matches_update_cache():
 def test_rejects_bad_inputs(change):
     inputs = generate_inputs([20], seed=7)
     change(inputs)
-    with pytest.raises(ValueError):
+    with pytest.raises((RuntimeError, ValueError)):
         _call(inputs)
+
+
+@benchmark()
+def bench_prefill_update_cache(tokens, req_len):
+    from aiter.test_common import run_perftest
+
+    lengths = [req_len] * (tokens // req_len) + (
+        [tokens % req_len] if tokens % req_len else []
+    )
+    inputs = generate_inputs(lengths)
+    ref_nope, ref_aux = _reference(inputs)
+    _, us = run_perftest(_call, inputs)
+    _assert_same_bytes(inputs, ref_nope, ref_aux)
+    tiles = inputs["page_ids"].numel()
+    # Latent reads and the tiles' 4096 NoPE + 2048 AUX bytes written.
+    nbytes = tokens * DIM * 2 + tiles * (4096 + 2048)
+    return {"tiles": tiles, "us": us, "TB/s": nbytes / us / 1e6}
+
+
+# Keep imports and GPU initialization inside main for collection on other hosts.
+def main():
+    import argparse
+
+    import pandas as pd
+
+    import aiter
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx1250":
+        aiter.logger.warning(
+            "prefill_update_cache unsupported on %s; skipping", get_gfx_runtime()
+        )
+        return
+    parser = argparse.ArgumentParser(description="NVFP4 MLA prefill cache write")
+    parser.add_argument(
+        "-t",
+        "--tokens",
+        type=int,
+        nargs="+",
+        default=[16, 256, 1024, 4096, 8192, 16384, 32768],
+    )
+    parser.add_argument("--req-len", type=int, default=1024)
+    args = parser.parse_args()
+    if args.req_len <= 0:
+        parser.error("--req-len must be positive")
+    rows = [bench_prefill_update_cache(t, args.req_len) for t in args.tokens]
+    aiter.logger.info(
+        "prefill_update_cache summary:\n%s", pd.DataFrame(rows).to_markdown(index=False)
+    )
+
+
+if __name__ == "__main__":
+    main()
