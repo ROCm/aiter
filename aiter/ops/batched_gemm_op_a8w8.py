@@ -437,6 +437,23 @@ def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
             kernel_name=str(cfg["kernelName"]) if cfg is not None else None,
         )
 
+    if libtype == "triton" and str(cfg["kernelName"]) == "gluon":
+        from .triton.gemm.batched.batched_gemm_afp8wfp8 import (
+            batched_gemm_afp8wfp8_preshuffle,
+        )
+
+        y = torch.empty((m, g, n), dtype=dtype, device=x.device)
+        batched_gemm_afp8wfp8_preshuffle(
+            x.transpose(0, 1),
+            wo_a.view(g, n // 16, k * 16),
+            x_scale.transpose(0, 1),
+            w_scale,
+            dtype=dtype,
+            y=y.transpose(0, 1),
+            is_x_scale_transposed=False,
+        )
+        return y
+
     raise NotImplementedError(
         f"tuned row for B:{g}, M:{m}, N:{n}, K:{k} wants libtype {libtype!r}, "
         "which has no preshuffled-B batched GEMM; row-major rows are served by "
@@ -590,7 +607,8 @@ def batched_gemm_a8w8_mxscale_bpreshuffle(
     * gfx950, any block: flydsl writes bf16 only, so another output runs
       OPUS (bf16 or fp32 out), even over a tuned flydsl row, and raises
       NotImplementedError where no OPUS kid runs the shape.
-    * gfx1250, 128x128: flydsl.
+    * gfx1250, 128x128: the tuned row's libtype, flydsl or triton (kernelName
+      "gluon"); flydsl's heuristic off the table.
     * gfx1250, 32x32 or 1x32: flydsl's batched mxfp8_32 GEMM. A 32x32
       w_scale is read raw; a 1x32 one is [G, N, K/32] holding
       ``shuffle_scale_n32k4(w_scale, experts_cnt=G)`` bytes, the layout
