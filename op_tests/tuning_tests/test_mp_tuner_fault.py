@@ -13,10 +13,12 @@ Run: HIP_VISIBLE_DEVICES=0 python3 -m unittest op_tests.tuning_tests.test_mp_tun
 """
 
 import contextlib
+import json
 import math
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -327,6 +329,124 @@ class TestStuckBuild(_FaultCase, unittest.TestCase):
             pid_file.unlink(missing_ok=True)
         self.assertFalse(_running(compiler), "the stuck compiler outlived its build")
         return results
+
+
+def _compiler_process(path):
+    """Return only the exact subprocess recorded by this test."""
+    pid, created = json.loads(path.read_text())
+    try:
+        process = psutil.Process(pid)
+        if process.create_time() == created:
+            return process
+    except psutil.NoSuchProcess:
+        pass
+    return None
+
+
+def _compiler_cleanup_work_group(
+    gpu_map, fast_mode, err_ratio, in_data, tasks, verbose, policy, queue
+):
+    """Real worker/build lifecycle, with CPU-only candidates and compilers."""
+    from aiter.utility import mp_tuner as tuner
+
+    root, mode = in_data[1]
+    root = Path(root)
+    name = tasks[0][0][1]
+    if name in ("trigger", "peer") and not (root / f"{name}.json").exists():
+
+        def compile_stub(module_name, sources, *, build_directory, **kwargs):
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(120)"]
+            )
+            identity = [child.pid, psutil.Process(child.pid).create_time()]
+            (root / f"{name}.json").write_text(json.dumps(identity))
+            # Both workers must own a compiler before the first one fails.
+            deadline = time.monotonic() + 30
+            while len(list(root.glob("*.json"))) != 2:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("peer compiler did not start")
+                time.sleep(0.01)
+            if name == "trigger" and mode == "fault":
+                raise AcceleratorError("injected fault with a compiling peer")
+            if name == "trigger" and mode == "death":
+                os._exit(1)
+            if name == "trigger" and mode == "interrupt":
+                os.kill(os.getppid(), signal.SIGINT)
+            child.wait()
+
+        _build_with_compiler(compile_stub)
+
+    # Check at resubmission, not just at test teardown: no old compiler may
+    # write the build directory a resumed candidate is about to reuse.
+    for path in root.glob("*.json"):
+        compiler = _compiler_process(path)
+        if compiler is not None and _running(compiler.pid):
+            raise AssertionError("a previous pool's compiler survived resubmission")
+    results = []
+    for task in tasks:
+        result = tuner._format_worker_result(task[0], 1.0, 0.0, "ok")
+        queue.put(result)
+        results.append(result)
+    return results
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX worker process groups")
+class TestPoolCompilerCleanup(unittest.TestCase):
+    """Two real workers/build scopes, without GPU allocations or kernels."""
+
+    def test_restart_cleans_compilers_of_every_interrupted_worker(self):
+        from aiter.utility import mp_tuner as tuner
+
+        for mode in ("timeout", "fault", "death", "interrupt"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                tasks = [
+                    (("shape-a", "trigger"),),
+                    (("shape-a", "after-trigger"),),
+                    (("shape-b", "peer"),),
+                    (("shape-b", "after-peer"),),
+                ]
+                data = [(2, (tmp, mode)), (2, (tmp, mode))]
+                try:
+                    with (
+                        _deadline(90),
+                        patch.object(tuner.torch.cuda, "device_count", return_value=2),
+                        patch.object(tuner, "work_group", _compiler_cleanup_work_group),
+                        (
+                            self.assertRaises(KeyboardInterrupt)
+                            if mode == "interrupt"
+                            else contextlib.nullcontext()
+                        ),
+                    ):
+                        results, statuses = tuner.mp_tuner(
+                            tasks,
+                            data,
+                            2,
+                            False,
+                            True,
+                            timeout=60,
+                            build_timeout=5 if mode == "timeout" else 60,
+                            return_status=True,
+                        )
+                    if mode != "interrupt":
+                        self.assertEqual([r[0] for r in results], [t[0] for t in tasks])
+                        expected = "timeout" if mode == "timeout" else "crash"
+                        self.assertEqual(
+                            [status for status, _ in statuses],
+                            [expected, "ok", "ok", "ok"],
+                        )
+                    paths = list(Path(tmp).glob("*.json"))
+                    self.assertEqual(len(paths), 2)
+                    for path in paths:
+                        compiler = _compiler_process(path)
+                        self.assertTrue(compiler is None or not _running(compiler.pid))
+                finally:
+                    # A regression must fail without leaving its simulated
+                    # compilers behind on the test runner.
+                    for path in Path(tmp).glob("*.json"):
+                        compiler = _compiler_process(path)
+                        if compiler is not None:
+                            with contextlib.suppress(psutil.NoSuchProcess):
+                                compiler.kill()
 
 
 if __name__ == "__main__":

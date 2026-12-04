@@ -807,6 +807,7 @@ class _FakePool:
 
     def __init__(self, submissions):
         self.submissions = submissions
+        self._pool = []
 
     def apply_async(self, func, args=()):
         if func.__name__ == "_run_with_start_tracking":
@@ -830,6 +831,7 @@ class _BuildingAsync:
         tuner = importlib.import_module("aiter.utility.mp_tuner")
         k = args[0]
         tuner._TASK_START_TIMES[k] = -(time.monotonic() - age)
+        assert tuner._TASK_START_TIMES[k] < 0, "fake clock must exceed build age"
         tuner._TASK_PIDS[k] = _BUILDER_PID
         self.func, self.args, self.polls = func, args, polls
 
@@ -1002,7 +1004,8 @@ class TestMpTunerResubmission(unittest.TestCase):
         tuner = importlib.import_module("aiter.utility.mp_tuner")
         with (
             patch.object(tuner, "_task_worker_exited", return_value=False),
-            patch.object(tuner, "_kill_worker_tree") as kill,
+            patch.object(tuner, "_terminate_pool") as terminate,
+            patch.object(time, "monotonic", return_value=2e6),
         ):
             out = self.run_tuner(
                 names,
@@ -1010,22 +1013,22 @@ class TestMpTunerResubmission(unittest.TestCase):
                 return_status=True,
                 **kwargs,
             )
-        return out, kill
+        return out, terminate
 
-    def test_a_build_past_its_limit_fails_its_candidate_and_kills_the_worker(self):
-        ((_, statuses), submissions), kill = self.run_building(
+    def test_a_build_past_its_limit_fails_its_candidate_and_restarts_the_pool(self):
+        ((_, statuses), submissions), terminate = self.run_building(
             ["stuck", "b", "c"], [(100.0, None)], timeout=1, build_timeout=50
         )
         self.assertEqual([status for status, _ in statuses], ["timeout", "ok", "ok"])
         self.assertIn("JIT build exceeded 50s", statuses[0][1])
         self.assertEqual(submissions, [["stuck", "b", "c"], ["b", "c"]])
-        kill.assert_called_once_with(_BUILDER_PID)
+        self.assertEqual(terminate.call_count, 2)  # restart and final cleanup
 
     def test_a_build_within_its_limit_has_no_execution_timeout(self):
         # An old build with the limit disabled, or a young one under it.
         for build_timeout, age in ((50, 10.0), (0, 1e6), (None, 1e6)):
             with self.subTest(build_timeout=build_timeout):
-                ((_, statuses), submissions), kill = self.run_building(
+                ((_, statuses), submissions), terminate = self.run_building(
                     ["building", "b"],
                     [(age, 3)],
                     timeout=1,
@@ -1033,7 +1036,7 @@ class TestMpTunerResubmission(unittest.TestCase):
                 )
                 self.assertEqual([status for status, _ in statuses], ["ok", "ok"])
                 self.assertEqual(submissions, [["building", "b"]])
-                kill.assert_not_called()
+                self.assertEqual(terminate.call_count, 1)  # final cleanup only
 
 
 if __name__ == "__main__":

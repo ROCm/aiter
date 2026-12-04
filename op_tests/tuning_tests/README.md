@@ -11,7 +11,7 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_arch_resolution.py` | 1 | No | GPU SKU resolution: `get_device_name` (MI300X/MI300A/MI308X), `_get_pci_chip_id`, `gfx_from_cu_num`, `get_build_targets` CU-count handling, `normalize_fp8_dtype` |
 | `test_compare_logic.py` | 1 | No | Compare/update_improved: `_build_compare_update_plan`, `_merge_compare_filtered_results`, auto-select removal, stale rows retuned |
 | `test_mp_tuner_logic.py` | 1 | No | `mp_tuner` polling: timeout, AcceleratorError, KeyError, pool restart, resubmitting a faulted group's remaining candidates, fault detection by type or failing synchronize |
-| `test_mp_tuner_fault.py` | 2 | Yes | `mp_tuner` when a candidate faults, kills its worker, or fails preparing inputs: only that candidate fails, for untyped and `return_status` callers |
+| `test_mp_tuner_fault.py` | 1+2 | CPU/GPU | Two-worker compiler cleanup on CPU; GPU candidate faults, worker death and input failures preserve the other candidates |
 | `test_dispatch_verification.py` | 1 | No | `dispatch_verification` against a stub family: verified, wrong selection, wrong output, unchecked, other-GPU rows; `TunerCommon.run_config` against the config file's row, unchecked-row warning, model_configs merge |
 | `test_online_tune.py` | 1 | No | `AITER_ONLINE_TUNE` decision logic, `mp_lock` synchronization, MainFunc CSV write, cfg_2stages reload |
 | `test_tune_pipeline.py` | 2 | Yes | End-to-end: run each tuner on small shapes (mp=1 + mp=default), verify output CSV; `--compare --update_improved`; `AITER_ONLINE_TUNE` e2e |
@@ -71,7 +71,10 @@ toward the same budget; kernel warmup, timing and validation are still bounded.
 Each build has its own limit instead, `AITER_TUNE_BUILD_TIMEOUT` (default
 7200 s, `0` disables), so a hung compiler or a live peer that never releases
 the build lock cannot stall the run. A build past it fails its candidate; the
-worker and its compiler processes are killed and the pool restarts. Compilation
+pool stops and all interrupted workers' compiler processes are killed before
+tasks are resubmitted, including on fault-driven restarts. On POSIX each
+worker has its own process group, so compilers remain reachable after their
+worker exits; Pool itself still owns worker termination and reaping. Compilation
 performed outside AITER's `build_module` (for example Triton compilation) is
 not excluded from the execution budget. Dead workers are detected and
 recovered even if they died during a build.
@@ -84,7 +87,10 @@ runs real spawned workers and GPU tensor operations. Its slow-build,
 post-build-hang and stuck-build cases call the real `build_module` with an
 isolated output directory and a stub compiler, connecting the build observer to
 the tuner's parent timeout loop; the stuck build's compiler is a child process
-that must not outlive the limit. It also injects builder death. The build tests
+that must not outlive the limit. A CPU-only two-worker regression uses real
+`build_module` calls and compiler subprocesses to verify cleanup before
+resubmission after a build timeout, a fault, or worker death, and on a parent
+interrupt. The build tests validate
 control flow, not actual CKTile compilation. These tests cover synchronous
 builds in the tuner worker; they do not establish observer propagation to a new
 OS thread.
