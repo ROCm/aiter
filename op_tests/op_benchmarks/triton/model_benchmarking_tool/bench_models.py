@@ -1,4 +1,5 @@
 import argparse
+import gc
 import io
 import json
 import logging
@@ -14,9 +15,22 @@ from typing import TypeAlias
 
 import matplotlib.pyplot as plt
 import pandas as pd
+import torch
 from triton.runtime.errors import OutOfResources
 
+# Import the constants from the submodule by its dotted path. Importing the module
+# object from the package (``from ...gated_delta_net import fused_gdn_prefill_qkvz``)
+# returns the function of the same name that the package ``__init__`` re-exports.
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
+    _HEAD_DIM as GDN_PREFILL_HEAD_DIM,
+    _K_HEADS as GDN_PREFILL_K_HEADS,
+    _MAX_BATCH as GDN_PREFILL_MAX_BATCH,
+    _MAX_TOKENS as GDN_PREFILL_MAX_TOKENS,
+    _MIN_TOKENS as GDN_PREFILL_MIN_TOKENS,
+    _V_HEADS as GDN_PREFILL_V_HEADS,
+)
 from aiter.ops.triton.utils._triton import arch_info
+from op_tests.op_benchmarks.triton.bench_attn_res import main as bench_attn_res_main
 from op_tests.op_benchmarks.triton.bench_batched_gemm_a8w8 import (
     main as bench_batched_gemm_a8w8_main,
 )
@@ -25,6 +39,18 @@ from op_tests.op_benchmarks.triton.bench_batched_gemm_a16wfp4 import (
 )
 from op_tests.op_benchmarks.triton.bench_batched_gemm_afp4wfp4 import (
     main as bench_batched_gemm_afp4wfp4_main,
+)
+from op_tests.op_benchmarks.triton.bench_chunk_kda import (
+    K3_HEAD_DIM as KDA_PREFILL_HEAD_DIM,
+)
+from op_tests.op_benchmarks.triton.bench_chunk_kda import (
+    main as bench_chunk_kda_main,
+)
+from op_tests.op_benchmarks.triton.bench_fused_gdn_decode_qkvz import (
+    main as bench_fused_gdn_decode_main,
+)
+from op_tests.op_benchmarks.triton.bench_fused_gdn_prefill_qkvz import (
+    main as bench_fused_gdn_prefill_main,
 )
 from op_tests.op_benchmarks.triton.bench_gemm_a8w8_blockscale import (
     main as bench_gemm_a8w8_blockscale_main,
@@ -38,7 +64,9 @@ from op_tests.op_benchmarks.triton.bench_gemm_a16w16 import (
 from op_tests.op_benchmarks.triton.bench_gemm_afp4wfp4 import (
     main as bench_gemm_afp4wfp4_main,
 )
+from op_tests.op_benchmarks.triton.bench_kda import main as bench_kda_main
 from op_tests.op_benchmarks.triton.bench_mha import main as bench_mha_main
+from op_tests.op_benchmarks.triton.bench_mhc_dsv4 import main as bench_mhc_dsv4_main
 from op_tests.op_benchmarks.triton.bench_mla_decode import main as bench_mla_main
 from op_tests.op_benchmarks.triton.bench_moe_gemm_a4w4 import (
     main as bench_moe_gemm_a4w4_main,
@@ -51,6 +79,10 @@ from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8 import (
 )
 from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8_blockscale import (
     main as bench_moe_gemm_a8w8_blockscale_main,
+)
+from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
+    _INPUT_CACHE as SPARSE_MQA_INPUT_CACHE,
+    main as bench_pa_decode_sparse_main,
 )
 from op_tests.op_benchmarks.triton.bench_rmsnorm import main as bench_rmsnorm_main
 from op_tests.op_benchmarks.triton.bench_rope import main as bench_rope_main
@@ -85,6 +117,13 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "rope": bench_rope_main,
     "mha": bench_mha_main,
     "mla": bench_mla_main,
+    "mhc": bench_mhc_dsv4_main,
+    "kda_attention_prefill": bench_chunk_kda_main,
+    "kda_attention_decode": bench_kda_main,
+    "attn_res": bench_attn_res_main,
+    "gated_delta_net_prefill": bench_fused_gdn_prefill_main,
+    "gated_delta_net_decode": bench_fused_gdn_decode_main,
+    "sparse_mqa": bench_pa_decode_sparse_main,
     "unified_attention": bench_unified_attention_main,
 }
 
@@ -103,13 +142,31 @@ ROPE_METRIC_NOTE = (
 
 MLA_METRIC_NOTE = "Note: MLA benchmark only reports time (ms)."
 
+# Decode kernels that use batch_size as token concurrency and take their
+# context or state size from the shape, so only the first seq_len runs.
+DECODE_ONLY_KERNELS = ("gated_delta_net_decode", "kda_attention_decode")
+
 # model_shapes.json model name -> bench_mla_decode.py --model value
 # (<family>-<size> from utils/model_configs.json). The MLA benchmark is skipped
 # for models that aren't in this mapping.
 MLA_BENCH_MODELS: dict[str, str] = {
     "DeepSeek-R1": "deepseek-V3",
     "Kimi-K2 Thinking": "kimik25-tp4",
+    "Kimi-K3": "kimik3-tp1",
 }
+
+
+def _last_number(stdout: str, label: str) -> float:
+    """Return the last number on the last non-empty line of a bench's stdout."""
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    # Reject nan and inf. A failed shape prints them.
+    values = []
+    if lines and not re.search(r"\b(nan|inf)\b", lines[-1], re.IGNORECASE):
+        values = re.findall(r"-?\d+(?:\.\d+)?", lines[-1])
+    if not values:
+        last_line = lines[-1] if lines else ""
+        raise ValueError(f"Unexpected {label} bench output format: {last_line!r}")
+    return float(values[-1])
 
 
 class KernelHandler(ABC):
@@ -176,6 +233,21 @@ class KernelHandler(ABC):
     def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
         """Return shapes adjusted for tensor parallelism."""
         ...
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        """Return why the bench can't run this TP-adjusted shape, or None."""
+        return None
+
+    def seq_lens_for(self, shape: ShapeDict, seq_lens: list[int]) -> list[int]:
+        """Return the seq_lens to run for this shape."""
+        return seq_lens[:1] if self._kernel in DECODE_ONLY_KERNELS else seq_lens
+
+    def release(self) -> None:
+        """Free state that a bench script keeps between calls.
+
+        Called once per (model, kernel), before release_gpu_memory().
+        """
+        return None
 
     @abstractmethod
     def build_args(self) -> str:
@@ -256,11 +328,33 @@ _MOE_TOTAL_RE = re.compile(
 )
 
 
+# The a4w4 and a8w4 benches need about 20 bytes per element of the first
+# projection. Calibrated on a 288 GiB gfx950 device: Kimi-K2 Thinking runs.
+# DeepSeek-V4-Pro and Kimi-K3 at TP=1 do not.
+MOE_FP32_INIT_KERNELS = ("moe_op_gemm_a4w4", "moe_op_gemm_a8w4")
+MOE_BENCH_BYTES_PER_WEIGHT = 20
+
+
 class MoeKernelHandler(KernelHandler):
     """Handler for MoE benchmarks."""
 
     def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
         return [{**s, "Dim2": self._shard(s["Dim2"])} for s in shapes]
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        if self._kernel not in MOE_FP32_INIT_KERNELS:
+            return None
+        gib = 2**30
+        # Dim2 is already divided by TP.
+        weights = int(shape["E"]) * int(shape["Dim1"]) * int(shape["Dim2"])
+        needed = weights * MOE_BENCH_BYTES_PER_WEIGHT
+        total = torch.cuda.get_device_properties(0).total_memory
+        if needed <= total:
+            return None
+        return (
+            f"needs about {needed / gib:.0f} GiB at TP={self._tp}, and the "
+            f"device has {total / gib:.0f} GiB. Use a larger --TP"
+        )
 
     def build_args(self) -> str:
         shape = self._shape
@@ -317,12 +411,7 @@ class RmsnormKernelHandler(KernelHandler):
         return f"--shape {M} {N} --metric {self._metric}"
 
     def parse_stdout(self, stdout: str) -> float:
-        lines = [line for line in stdout.splitlines() if line.strip()]
-        data_line = lines[-1]
-        last_row_values = list(map(float, re.findall(r"-?\d+(?:\.\d+)?", data_line)))
-        if not last_row_values:
-            raise ValueError(f"Unexpected RMSNorm bench output format: {data_line}")
-        return last_row_values[-1]
+        return _last_number(stdout, "RMSNorm")
 
     def build_result_row(self, bench_result: float | str) -> ResultRow:
         shape = self._shape
@@ -399,6 +488,7 @@ class RopeKernelHandler(KernelHandler):
             "hkv": shape["num_kv_heads"],
             "dqk": None,
             "dv": None,
+            # The shape "head_dim" is the rotated width.
             "rotary_dim": shape["head_dim"],
             "rotate_style": shape["rotate_style"],
             "rope_total_flops": bench_result,
@@ -531,6 +621,330 @@ class MlaKernelHandler(KernelHandler):
         }
 
 
+class SparseMqaKernelHandler(KernelHandler):
+    """Handler for DeepSeek-V4 sparse MQA decode benchmarks."""
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["hq"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        hkv = int(shape.get("hkv", 1))
+        dqk = int(shape["dqk"])
+        dv = int(shape.get("dv", dqk))
+        if hkv != 1 or dv != dqk:
+            return (
+                "the sparse MQA bench runs one shared KV head with one head "
+                f"dimension; this shape has hkv={hkv}, dqk={dqk}, dv={dv}"
+            )
+        return None
+
+    def seq_lens_for(self, shape: ShapeDict, seq_lens: list[int]) -> list[int]:
+        # Only a shape with compress_ratio depends on seq_len.
+        return seq_lens if "compress_ratio" in shape else seq_lens[:1]
+
+    def _key_lens(self) -> tuple[int, int]:
+        """Return the window and compressed key counts for this seq_len."""
+        shape = self._shape
+        if "compress_ratio" not in shape:
+            return int(shape["kv_len"]), int(shape["extra_len"])
+        extra = self._seq_len // int(shape["compress_ratio"])
+        # extra_len, if set, is the top-k cap.
+        if "extra_len" in shape:
+            extra = min(extra, int(shape["extra_len"]))
+        return min(self._seq_len, int(shape["kv_len"])), extra
+
+    def release(self) -> None:
+        # The bench script caches the tensors of all shapes here.
+        SPARSE_MQA_INPUT_CACHE.clear()
+
+    def build_args(self) -> str:
+        shape = self._shape
+        kv_len, extra_len = self._key_lens()
+        return (
+            f"--shape {self._batch_size} {shape['hq']} {shape['dqk']} {kv_len} "
+            "--providers v4_a8w8 --pool paged "
+            f"--page {shape.get('page', 64)} --extra-len {extra_len} "
+            f"--extra-page {shape.get('extra_page', 64)} "
+            f"--metric {self._metric} --timer profiler"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        result = _last_number(stdout, "sparse_mqa")
+        if self._metric == "time":
+            return result * 1e-3  # us -> ms
+        if self._metric == "bandwidth":
+            return result * 1e3  # TB/s -> GB/s
+        return result
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        kv_len, extra_len = self._key_lens()
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": (
+                self._seq_len if "compress_ratio" in shape else kv_len + extra_len
+            ),
+            "hq": shape["hq"],
+            "hkv": shape.get("hkv", 1),
+            "dqk": shape["dqk"],
+            "dv": shape.get("dv", shape["dqk"]),
+            "compress_ratio": shape.get("compress_ratio"),
+            "kv_len": kv_len,
+            "extra_len": extra_len,
+            "page": shape.get("page", 64),
+            "extra_page": shape.get("extra_page", 64),
+            self._metric: bench_result,
+        }
+
+
+class MhcKernelHandler(KernelHandler):
+    """Handler for DeepSeek-V4 manifold-constrained hyper-connections."""
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        return [shape.copy() for shape in shapes]
+
+    def build_args(self) -> str:
+        shape = self._shape
+        return (
+            f"-M {self._M} -n {shape['n']} -C {shape['C']} "
+            f"--op {shape['op']} --dtype bf16 --metric {self._metric}"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "mhc")
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": self._M,
+            "n": shape["n"],
+            "C": shape["C"],
+            "mhc_op": shape["op"],
+            self._metric: bench_result,
+        }
+
+
+class KdaAttentionKernelHandler(KernelHandler):
+    """Handler for Kimi Delta Attention prefill and decode benchmarks."""
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["hq"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        dqk = int(shape["dqk"])
+        dv = int(shape["dv"])
+        if self._kernel == "kda_attention_prefill":
+            if dqk == dv == KDA_PREFILL_HEAD_DIM:
+                return None
+            return (
+                "the KDA prefill bench supports only "
+                f"dqk=dv={KDA_PREFILL_HEAD_DIM}; this shape has dqk={dqk}, dv={dv}"
+            )
+        if dv != dqk:
+            return (
+                "the KDA decode bench uses one head dimension for keys and "
+                f"values; this shape has dqk={dqk}, dv={dv}"
+            )
+        return None
+
+    def _tokens(self) -> int:
+        """Prefill sequence length, or decode tokens per sequence per step."""
+        if self._kernel == "kda_attention_prefill":
+            return self._seq_len
+        return int(self._shape.get("tokens_per_seq", 1))
+
+    def build_args(self) -> str:
+        shape = self._shape
+        common = (
+            f"--batch_sizes {self._batch_size} --seq_lens {self._tokens()} "
+            f"--num_heads {shape['hq']} --backends gluon"
+        )
+        if self._kernel == "kda_attention_prefill":
+            metric = "throughput" if self._metric == "bandwidth" else self._metric
+            return f"{common} --metric {metric} --forward-only"
+        return (
+            f"{common} --head_dim {shape['dqk']} -metric {self._metric} "
+            "--gate --paged --state_dtype fp32 --dtype bf16 --no-spread"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        result = _last_number(stdout, "KDA")
+        if self._metric == "time":
+            return result * 1e-3  # us -> ms
+        return result * 1e3  # TB/s -> GB/s
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._tokens(),
+            "hq": shape["hq"],
+            "dqk": shape["dqk"],
+            "dv": shape["dv"],
+            self._metric: bench_result,
+        }
+
+
+class AttnResKernelHandler(KernelHandler):
+    """Handler for Kimi attention-residual benchmarks."""
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        return [shape.copy() for shape in shapes]
+
+    def build_args(self) -> str:
+        shape = self._shape
+        op = str(shape.get("op", "gate"))
+        args = (
+            f"-N {self._M} -D {shape['D']} -L {shape['L']} "
+            f"--op {op} --metric {self._metric} --dtype bf16"
+        )
+        if op == "fwd":
+            args += f" --layout {shape.get('layout', 'packed')}"
+        for field, flag in (
+            ("add_hidden", "--add-hidden"),
+            ("add_hidden2", "--add-hidden2"),
+            ("close_block", "--close-block"),
+            ("onorm", "--onorm"),
+        ):
+            if shape.get(field):
+                args += f" {flag}"
+        return args
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "attn_res")
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": self._M,
+            "D": shape["D"],
+            "L": shape["L"],
+            "attn_res_op": shape.get("op", "gate"),
+            self._metric: bench_result,
+        }
+
+
+class GatedDeltaNetKernelHandler(KernelHandler):
+    """Handler for fused Qwen Gated DeltaNet prefill and decode benchmarks."""
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["hk"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        hk = int(shape["hk"])
+        hv = hk * int(shape.get("ratio", 2))
+        dqk = int(shape["dqk"])
+        dv = int(shape.get("dv", dqk))
+        if self._kernel == "gated_delta_net_decode":
+            if dv == dqk:
+                return None
+            return (
+                "the decode bench uses one head dimension for keys and values; "
+                f"this shape has dqk={dqk}, dv={dv}"
+            )
+        supported = (
+            GDN_PREFILL_K_HEADS,
+            GDN_PREFILL_V_HEADS,
+            GDN_PREFILL_HEAD_DIM,
+            GDN_PREFILL_HEAD_DIM,
+        )
+        if (hk, hv, dqk, dv) == supported:
+            return None
+        return (
+            "the fused prefill kernel supports only "
+            f"hk={supported[0]}, hv={supported[1]}, dqk=dv={supported[2]} per GPU; "
+            f"this shape has hk={hk}, hv={hv}, dqk={dqk}, dv={dv} at TP={self._tp}"
+        )
+
+    def build_args(self) -> str:
+        shape = self._shape
+        common = f"--num-k-heads {shape['hk']} --head-dim {shape['dqk']}"
+        if self._kernel == "gated_delta_net_prefill":
+            return f"--shapes {self._batch_size}x{self._seq_len} {common}"
+
+        args = (
+            f"--batch {self._batch_size} {common} "
+            f"--ratio {shape.get('ratio', 2)} "
+            f"--layout {shape.get('layout', 'flat')} "
+            f"--slots {shape.get('slots', 512)} "
+            f"--state-dtype {shape.get('state_dtype', 'fp32')}"
+        )
+        if not shape.get("fp8", False):
+            args += " --no-fp8"
+        return args
+
+    def parse_stdout(self, stdout: str) -> float:
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        is_prefill = self._kernel == "gated_delta_net_prefill"
+        if is_prefill and "(uncovered)" in lines[-1]:
+            raise ValueError(
+                "The fused prefill kernel has no tile for "
+                f"batch={self._batch_size}, tokens={self._M}. It covers "
+                f"{GDN_PREFILL_MIN_TOKENS}-{GDN_PREFILL_MAX_TOKENS} tokens "
+                f"and batch <= {GDN_PREFILL_MAX_BATCH}."
+            )
+        values = lines[-1].split()
+        # Prefill rows: batch, seqlen, tokens, tile, us, Mtok/s, TB/s, %peak.
+        # Decode rows: batch, us, GB moved, TB/s, %peak.
+        if len(values) != (8 if is_prefill else 5):
+            raise ValueError(f"Unexpected Gated DeltaNet bench output: {lines[-1]!r}")
+        try:
+            if self._metric == "time":
+                return float(values[-4]) * 1e-3  # us -> ms
+            return float(values[-2]) * 1e3  # TB/s -> GB/s
+        except (IndexError, ValueError) as error:
+            raise ValueError(
+                f"Unexpected Gated DeltaNet bench output: {lines[-1]!r}"
+            ) from error
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        ratio = int(shape.get("ratio", 2))
+        is_decode = self._kernel == "gated_delta_net_decode"
+        row: ResultRow = {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": 1 if is_decode else self._seq_len,
+            "hk": shape["hk"],
+            "hv": int(shape["hk"]) * ratio,
+            "dqk": shape["dqk"],
+            "dv": shape.get("dv", shape["dqk"]),
+        }
+        # The prefill kernel has one fixed (interleaved) QKVZ layout.
+        if is_decode:
+            row["layout"] = shape.get("layout", "flat")
+        row[self._metric] = bench_result
+        return row
+
+
 class UnifiedAttnKernelHandler(KernelHandler):
     """Handler for unified attention benchmarks (bench_unified_attention.py)."""
 
@@ -556,6 +970,8 @@ class UnifiedAttnKernelHandler(KernelHandler):
             args += f" -block_size {int(block_size)}"
         if sliding_window is not None:
             args += f" -sliding_window {sliding_window}"
+        if shape.get("output_gate", False):
+            args += " -output_gate"
         return args
 
     def parse_stdout(self, stdout: str) -> float:
@@ -585,6 +1001,7 @@ class UnifiedAttnKernelHandler(KernelHandler):
             "block_size": (
                 int(block_size) if block_size is not None else DEFAULT_BLOCK_SIZE
             ),
+            "output_gate": shape.get("output_gate", False),
             self._metric: bench_result,
         }
 
@@ -597,6 +1014,11 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "rope", RopeKernelHandler),
     (lambda k: k == "mha", MhaKernelHandler),
     (lambda k: k == "mla", MlaKernelHandler),
+    (lambda k: k == "mhc", MhcKernelHandler),
+    (lambda k: k.startswith("kda_attention_"), KdaAttentionKernelHandler),
+    (lambda k: k == "attn_res", AttnResKernelHandler),
+    (lambda k: k.startswith("gated_delta_net_"), GatedDeltaNetKernelHandler),
+    (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
     (lambda k: k == "unified_attention", UnifiedAttnKernelHandler),
 ]
 
@@ -636,6 +1058,16 @@ def validate_result(value: float | str, handler: KernelHandler) -> float | str:
     return value
 
 
+def release_gpu_memory() -> None:
+    """Free GPU memory that one kernel left behind.
+
+    Caches in bench scripts are not freed here. Use KernelHandler.release().
+    """
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+
 def call_function(
     bench_fn: Callable[[list[str]], None], handler: KernelHandler
 ) -> float | str:
@@ -663,11 +1095,16 @@ def call_function(
         if warning_output:
             # TODO: Replace this print statement with proper logging - warning.
             print(f"Warnings stream isn't empty: [{warning_output}]")
-        if stderr.getvalue():
+        stderr_output = stderr.getvalue()
+        if stderr_output:
             # TODO: Replace this print statement with proper logging - error.
-            print(f"Standard error stream isn't empty: [{stderr.getvalue()}]")
-        else:
+            print(f"Standard error stream isn't empty: [{stderr_output}]")
+        # Stderr alone does not fail the call. Parse stdout first.
+        try:
             result = validate_result(handler.parse_stdout(stdout.getvalue()), handler)
+        except (ValueError, IndexError):
+            if not stderr_output:
+                raise
     except OutOfResources as e:
         # Parse the error message to extract required LDS and hardware limit.
         # Expected format: "out of resource: shared memory, Required: XXXX, Hardware limit: XXXX..."
@@ -780,6 +1217,53 @@ def run_benchmarks(
                 )
                 continue
 
+            if kernel == "mhc" and metric == "throughput":
+                print(
+                    "Skipping mhc: throughput is not supported; "
+                    "use --metric time or bandwidth."
+                )
+                continue
+
+            # The v4_a8w8 provider supports gfx1250 only.
+            if kernel == "sparse_mqa" and arch_info.get_arch() not in (
+                "gfx1250",
+                "gfx1250-strict",
+            ):
+                print(f"{kernel} runs on gfx1250 only. Skipping {kernel}.")
+                continue
+
+            if kernel.startswith("kda_attention_"):
+                if arch_info.get_arch() not in ("gfx950", "gfx1250"):
+                    print(f"KDA is not supported on this device. Skipping {kernel}.")
+                    continue
+                if metric == "throughput":
+                    print(
+                        f"Skipping {kernel}: TFLOPS throughput is not supported; "
+                        "use --metric time or bandwidth."
+                    )
+                    continue
+
+            if kernel == "attn_res" and metric == "throughput":
+                print(
+                    "Skipping attn_res: throughput is not supported; "
+                    "use --metric time or bandwidth."
+                )
+                continue
+
+            if kernel.startswith("gated_delta_net_"):
+                if arch_info.get_arch() != "gfx950":
+                    print(
+                        "Fused Gated DeltaNet is not supported on this device. "
+                        f"Skipping {kernel}."
+                    )
+                    continue
+                if metric == "throughput":
+                    print(
+                        f"Skipping {kernel}: TFLOPS throughput is not supported; "
+                        "use --metric time or bandwidth."
+                    )
+                    continue
+
             # MLA only reports time (ms)
             run_metric = "time" if kernel == "mla" else metric
 
@@ -788,12 +1272,22 @@ def run_benchmarks(
 
             handler.set_run(model, kernel, run_metric, gemm_layout, mha_layout, TP)
             tp_shapes = handler.get_tp_shapes(shapes)
-            for shape in tp_shapes:
-                for batch_size in batch_sizes:
-                    for seq_len in seq_lens:
-                        handler.set_iteration(shape, batch_size, seq_len)
-                        bench_result = call_function(bench_fn, handler)
-                        results.append(handler.build_result_row(bench_result))
+            try:
+                for shape in tp_shapes:
+                    reason = handler.unsupported_reason(shape)
+                    if reason is not None:
+                        print(f"Skipping {kernel} for model '{model}': {reason}.")
+                        continue
+                    for batch_size in batch_sizes:
+                        for seq_len in handler.seq_lens_for(shape, seq_lens):
+                            handler.set_iteration(shape, batch_size, seq_len)
+                            bench_result = call_function(bench_fn, handler)
+                            results.append(handler.build_result_row(bench_result))
+            finally:
+                # Once per (model, kernel), not per call: a collection and a
+                # cache flush after every shape slow a long sweep down.
+                handler.release()
+                release_gpu_memory()
     return results
 
 
@@ -883,11 +1377,12 @@ def parse_args(
         "--metric",
         type=str,
         choices=["throughput", "bandwidth", "time"],
-        default="throughput",
+        default="time",
         help=(
-            "Metric to report (throughput=TFLOPS, bandwidth=GB/s, time=ms). Default: throughput. "
-            "RoPE reports total flops (total floating-point operations) in a separate column (see note in output)."
-            "MLA benchmark only reports time (ms)."
+            "Metric to report (throughput=TFLOPS, bandwidth=GB/s, time=ms). Default: time. "
+            "RoPE reports total flops (total floating-point operations) in a separate column (see note in output). "
+            "MLA benchmark only reports time (ms). "
+            "mhc, attn_res, KDA and Gated DeltaNet skip throughput."
         ),
     )
     parser.add_argument(

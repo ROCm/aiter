@@ -30,6 +30,20 @@ For a new kernel to be run by the script, the corresponding benchmark must be im
 | `K`      | int    | Inner dimension K. |
 | `TP_dim` | string \| null | `"N"`, `"K"`, or `null`. |
 
+Every model lists its LM head GEMM (`N` = `vocab_size`, `K` = `hidden_size`,
+`TP_dim` = `"N"` for the vocab-parallel head) under `gemm_a16w16`, because
+checkpoints keep `lm_head` in BF16. It is the entry with the largest `N`.
+
+DeepSeek-V4's `wq_a` and `wkv` are one fused GEMM (`wqkv_a`). It has
+N = `q_lora_rank` + `head_dim`. vLLM does this too. Do not list the two
+GEMMs again as separate shapes.
+
+The DeepSeek-V4 compressor GEMM is BF16 (`gemm_a16w16`). N = 2 x `coff` x
+`head_dim`, where `coff` is 2 for compress ratio 4 and 1 otherwise. On ROCm,
+vLLM runs the CSA compressor and the indexer compressor as one GEMM
+(N = 2048 + 512). The HCA compressor has N = 1024. vLLM writes FP32 output,
+but the bench writes BF16.
+
 ### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`)
 
 | Field     | Type   | Description |
@@ -38,6 +52,11 @@ For a new kernel to be run by the script, the corresponding benchmark must be im
 | `N`      | int    | Dimension N. |
 | `K`      | int    | Dimension K. |
 | `TP_dim` | string \| null | `"B"`, `"N"`, `"K"`, or `"null"`. |
+
+DeepSeek-V4's grouped low-rank output projection (`wo_a`) is listed under
+`batched_gemm_a8w8` as a stand-in. vLLM, SGLang and ATOM run it as
+`batched_gemm_bf16` or as an FP8 mxscale batched GEMM, and neither is in
+`KERNEL_DICT` yet. Move the shapes to `batched_gemm_bf16` once it is wired.
 
 ### MoE GEMM kernels (e.g. `moe_op_gemm_a8w8`, `moe_op_gemm_a8w8_blockscale`, `moe_op_gemm_a8w4`, `moe_op_gemm_a4w4`)
 
@@ -48,6 +67,17 @@ For a new kernel to be run by the script, the corresponding benchmark must be im
 | `Dim2`  | int | Second dimension (i.e. moe_intermediate_size*2). |
 | `TopK`  | int | Number of experts per token (top-k). |
 
+The tool skips a `moe_op_gemm_a4w4` or `moe_op_gemm_a8w4` shape that needs
+more device memory than the GPU has. Use a larger `--TP` for such shapes.
+
+Known issue: on gfx950, `moe_op_gemm_a4w4` for DeepSeek-V4.1-Flash at TP 8 and
+M = 4096 stops the process with a GPU memory access fault. This is the default
+run of `bench_models.py` (batch 1, seq 4096, TP 8). The fault is in the first
+GEMM kernel (`_moe_gemm_a4w4`, `BLOCK_M=64`, `BLOCK_N=512`), not in the tool.
+The same shape passes at M = 128, 256, 512, 1024 and 32768. DeepSeek-V4-Flash
+and DeepSeek-V4-Pro pass at M = 4096. Kimi-K3 was not run at M = 4096. Until the kernel is fixed, exclude the kernel for this run, for example
+`--kernel '^(?!moe_op_gemm_a4w4$)'`.
+
 ### RMSNorm (`rmsnorm`)
 
 | Field | Type | Description |
@@ -56,14 +86,14 @@ For a new kernel to be run by the script, the corresponding benchmark must be im
 
 ### RoPE (`rope`)
 
-| Field          | Type   | Description |
-|---------------|--------|-------------|
-| `num_heads`   | int    | Total number of query heads. |
-| `num_kv_heads`| int    | Number of key/value heads. |
-| `head_dim`    | int    | Head dimension. |
-| `two_inputs`  | string | `"true"` or `"false"`. |
-| `positions`   | string | `"true"` or `"false"`. |
-| `rotate_style`| string | `"neox"` or `"gptj"`. |
+| Field         | Type   | Description                                                                                  |
+|---------------|--------|----------------------------------------------------------------------------------------------|
+| `num_heads`   | int    | Total number of query heads.                                                                 |
+| `num_kv_heads`| int    | Number of key/value heads.                                                                   |
+| `head_dim`    | int    | Rotated width (rotary dim), not the full head width. Use 64 for DeepSeek-style partial rope. |
+| `two_inputs`  | string | `"true"` or `"false"`.                                                                       |
+| `positions`   | string | `"true"` or `"false"`.                                                                       |
+| `rotate_style`| string | `"neox"` or `"gptj"`.                                                                        |
 
 ### MHA — Multi-Head Attention (`mha`)
 
@@ -96,6 +126,9 @@ MLA dimensions (`kv_lora_rank=512`, `qk_rope_head_dim=64`). To bench a new MLA m
 the DeepSeek-V3 MLA dimensions. Models without a mapping are skipped. The scripts check the head
 count reported by the benchmark against `hq`.
 
+Kimi-K3 uses no RoPE (`mla_use_nope`), but the benchmark still applies it. The
+`mla` result for Kimi-K3 is slightly too high.
+
 ### Unified Attention (`unified_attention`)
 
 | Field            | Type        | Description                                                                                                |
@@ -106,6 +139,117 @@ count reported by the benchmark against `hq`.
 | `dv`             | int         | Value head dimension.                                                                                      |
 | `block_size`     | int         | Optional. KV cache block size. Omit the key to use `DEFAULT_BLOCK_SIZE` from `bench_unified_attention.py`. |
 | `sliding_window` | int \| null | Optional. Sliding-window size for unified attention; omit when not used.                                   |
+
+Set the optional boolean `output_gate` field to benchmark the Qwen3.5
+`output * sigmoid(gate)` attention epilogue.
+
+### Sparse MQA decode (`sparse_mqa`)
+
+| Field            | Type | Description                                                                        |
+|------------------|------|------------------------------------------------------------------------------------|
+| `hq`             | int  | Total number of query heads. The tool divides this value by TP.                    |
+| `hkv`            | int  | Number of key/value heads.                                                         |
+| `dqk`            | int  | Query/key head dimension.                                                          |
+| `dv`             | int  | Value head dimension.                                                              |
+| `kv_len`         | int  | Number of keys in the main sliding-window cache.                                   |
+| `extra_len`      | int  | Number of keys in the compressed cache. With `compress_ratio`, optional top-k cap. |
+| `compress_ratio` | int  |  Optional. Context length divided by compressed keys.                              |
+| `page`           | int  | Optional. Page size of the main cache. The default is 64.                          |
+| `extra_page`     | int  | Optional. Page size of the compressed cache. The default is 64.                    |
+
+The tool runs `sparse_mqa` on gfx1250 only. Other architectures are skipped.
+
+The sparse MQA benchmark uses `batch_size` as decode token concurrency.
+A shape without `compress_ratio` has fixed key counts, so the tool runs
+only the first requested `seq_len` value for it.
+
+A shape with `compress_ratio` follows `seq_len`. The tool uses
+`min(seq_len, kv_len)` window keys and `min(seq_len // compress_ratio,
+extra_len)` compressed keys. Without `extra_len`, there is no cap.
+
+The benchmark runs one shared KV head with one head dimension, so the tool
+skips shapes with `hkv` other than 1 or `dv` other than `dqk`.
+
+For DeepSeek-V4, `kv_len` is the 128-key sliding window. CSA layers
+use `compress_ratio` 4 and `extra_len` set to the indexer top-k
+(`index_topk` in the model config). HCA layers use `compress_ratio` 128
+and read all compressed keys. DeepSeek-V4.1 layers use `compress_ratio` 2 or
+1 with top-k 512. V4.1 stores compressed keys as FP4, but the bench reads
+FP8 keys. Treat the V4.1 results as a stand-in.
+
+### Manifold-constrained hyper-connections (`mhc`)
+
+| Field | Type   | Description                                     |
+|-------|--------|-------------------------------------------------|
+| `n`   | int    | Number of residual streams.                     |
+| `C`   | int    | Hidden size per residual stream.                |
+| `op`  | string | DSV4 operation: `"pre"`, `"post"`, or `"head"`. |
+
+MHC shapes are replicated and are not divided by TP. The benchmark supports
+the `time` and `bandwidth` metrics.
+
+### Kimi Delta Attention (`kda_attention_prefill`, `kda_attention_decode`)
+
+| Field            | Type | Description                                                      |
+|------------------|------|------------------------------------------------------------------|
+| `hq`             | int  | Total number of KDA heads. The tool divides this value by TP.    |
+| `dqk`            | int  | Query/key head dimension.                                        |
+| `dv`             | int  | Value head dimension.                                            |
+| `tokens_per_seq` | int  | Optional. Decode tokens per sequence per step. The default is 1. |
+
+Prefill uses `bench_chunk_kda.py`. Decode uses `bench_kda.py`. Both keys
+support the `time` and `bandwidth` metrics on gfx950 and gfx1250. The
+benchmarks report memory throughput, so the tool does not run them for the
+TFLOPS `throughput` metric.
+
+Prefill uses `batch_size` and `seq_len`. Decode keeps a fixed-size recurrent
+state, so its cost does not depend on the context length. Decode uses
+`batch_size` as the number of sequences, runs only the first requested
+`seq_len` value, and reports `tokens_per_seq` in the `seq_len` column. Set
+`tokens_per_seq` above 1 to model speculative decoding.
+
+Prefill supports only `dqk` = `dv` = 128. Decode needs `dv` = `dqk`. The tool
+skips shapes that do not match.
+
+### Attention residuals (`attn_res`)
+
+| Field         | Type   | Description                                                           |
+|---------------|--------|-----------------------------------------------------------------------|
+| `D`           | int    | Hidden size.                                                          |
+| `L`           | int    | Number of residual candidates, including the prefix.                  |
+| `op`          | string | Optional. `"gate"` for inference or `"fwd"`. The default is `"gate"`. |
+| `layout`      | string | Optional. Layout for `"fwd"`: `"packed"` or `"sequence"`.             |
+| `add_hidden`  | bool   | Optional. Fuse the first hidden-state add.                            |
+| `add_hidden2` | bool   | Optional. Fuse a second hidden-state add.                             |
+| `close_block` | bool   | Optional. Fuse the block close operation.                             |
+| `onorm`       | bool   | Optional. Enable output RMSNorm.                                      |
+
+Attention-residual shapes are replicated and are not divided by TP. The
+benchmark supports the `time` and `bandwidth` metrics.
+
+### Gated DeltaNet (`gated_delta_net_prefill`, `gated_delta_net_decode`)
+
+| Field         | Type   | Description                                                     |
+|---------------|--------|-----------------------------------------------------------------|
+| `hk`          | int    | Total number of key heads. The tool divides this value by TP.   |
+| `dqk`         | int    | Query/key head dimension.                                       |
+| `dv`          | int    | Value head dimension.                                           |
+| `ratio`       | int    | Optional. Number of value heads per key head. The default is 2. |
+| `layout`      | string | Optional. Decode packed QKVZ layout. The default is `"flat"`.   |
+| `slots`       | int    | Optional. Decode state-pool size. The default is 512.           |
+| `state_dtype` | string | Optional. Decode state dtype: `"fp32"` or `"bf16"`.             |
+| `fp8`         | bool   | Optional. Enable the decode FP8 output. The default is false.   |
+
+The fused Gated DeltaNet benchmarks run on gfx950. Prefill uses `batch_size`
+and `seq_len`. Decode uses `batch_size` and runs only the first requested
+`seq_len` value. Both keys support the `time` and `bandwidth` metrics.
+
+The fused prefill kernel has one fixed topology: 4 key heads, 8 value heads
+and head dimension 128 per GPU, with the interleaved (Qwen3-Next) QKVZ layout.
+The tool skips prefill shapes that do not match it after the TP split. For
+example, Qwen3.5-35B-A3B (16 key heads) runs only with `--TP 4`. The kernel
+also needs 1024 to 16384 tokens (`batch_size` x `seq_len`) and `batch_size`
+<= 64. Other combinations report `N/A`. Decode needs `dv` = `dqk`.
 
 ## Example
 

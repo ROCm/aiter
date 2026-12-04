@@ -44,6 +44,13 @@
                 "TP_dim": "K"
             }
         ],
+        "gemm_a16w16": [
+            {
+                "N": 128256,
+                "K": 16384,
+                "TP_dim": "N"
+            }
+        ],
 	    "rmsnorm": [
             {
                 "N": 16384
@@ -124,6 +131,13 @@
                 "N": 8192,
                 "K": 8192,
                 "TP_dim": "K"
+            }
+        ],
+        "gemm_a16w16": [
+            {
+                "N": 128256,
+                "K": 8192,
+                "TP_dim": "N"
             }
         ],
 	    "rmsnorm": [
@@ -208,6 +222,13 @@
                 "TP_dim": "K"
             }
         ],
+        "gemm_a16w16": [
+            {
+                "N": 128256,
+                "K": 4096,
+                "TP_dim": "N"
+            }
+        ],
 	    "rmsnorm": [
             {
                 "N": 4096
@@ -261,6 +282,11 @@
                 "N": 2880,
                 "K": 4096,
                 "TP_dim": "K"
+            },
+            {
+                "N": 201088,
+                "K": 2880,
+                "TP_dim": "N"
             }
         ],
         "moe_op_gemm_a8w4": [
@@ -401,6 +427,11 @@
                 "N": 256,
                 "K": 7168,
                 "TP_dim": null
+            },
+            {
+                "N": 129280,
+                "K": 7168,
+                "TP_dim": "N"
             }
         ],
         "batched_gemm_a16wfp4": [
@@ -558,6 +589,11 @@
                 "N": 128,
                 "K": 5120,
                 "TP_dim": null
+            },
+            {
+                "N": 202048,
+                "K": 5120,
+                "TP_dim": "N"
             }
         ],
         "moe_op_gemm_a8w8": [
@@ -631,6 +667,11 @@
                 "N": 128,
                 "K": 4096,
                 "TP_dim": null
+            },
+            {
+                "N": 151936,
+                "K": 4096,
+                "TP_dim": "N"
             }
         ],
         "moe_op_gemm_a8w8": [
@@ -774,6 +815,11 @@
                 "N": 256,
                 "K": 7168,
                 "TP_dim": null
+            },
+            {
+                "N": 163840,
+                "K": 7168,
+                "TP_dim": "N"
             }
         ],
         "batched_gemm_a16wfp4": [
@@ -908,6 +954,815 @@
                 "dv": 256,
                 "sliding_window": 1024,
                 "block_size": 32
+            }
+        ]
+    },
+    "DeepSeek-V4-Flash": {
+        "gemm_a8w8_blockscale": [
+            {
+                "N": 1536,
+                "K": 4096,
+                "TP_dim": null
+            },
+            {
+                "N": 32768,
+                "K": 1024,
+                "TP_dim": "N"
+            },
+            {
+                "N": 4096,
+                "K": 8192,
+                "TP_dim": "K"
+            },
+            {
+                "N": 8192,
+                "K": 1024,
+                "TP_dim": null
+            },
+            {
+                "N": 4096,
+                "K": 4096,
+                "TP_dim": "N"
+            },
+            {
+                "N": 4096,
+                "K": 2048,
+                "TP_dim": "K"
+            },
+            {
+                "N": 4096,
+                "K": 4096,
+                "TP_dim": null
+            }
+        ],
+        "gemm_a16w16": [
+            {
+                "N": 256,
+                "K": 4096,
+                "TP_dim": null
+            },
+            {
+                "N": 64,
+                "K": 4096,
+                "TP_dim": null
+            },
+            {
+                "N": 129280,
+                "K": 4096,
+                "TP_dim": "N"
+            },
+            {
+                "N": 2560,
+                "K": 4096,
+                "TP_dim": null
+            },
+            {
+                "N": 1024,
+                "K": 4096,
+                "TP_dim": null
+            }
+        ],
+        "batched_gemm_a8w8": [
+            {
+                "B": 8,
+                "N": 1024,
+                "K": 4096,
+                "TP_dim": "B"
+            }
+        ],
+        "moe_op_gemm_a8w4": [
+            {
+                "E": 256,
+                "Dim1": 4096,
+                "Dim2": 4096,
+                "TopK": 6
+            }
+        ],
+        "moe_op_gemm_a4w4": [
+            {
+                "E": 256,
+                "Dim1": 4096,
+                "Dim2": 4096,
+                "TopK": 6
+            }
+        ],
+        "rmsnorm": [
+            {
+                "N": 4096
+            },
+            {
+                "N": 1024
+            },
+            {
+                "N": 512
+            },
+            {
+                "N": 128
+            }
+        ],
+        "rope": [
+            {
+                "num_heads": 64,
+                "num_kv_heads": 1,
+                "head_dim": 64,
+                "two_inputs": "true",
+                "positions": "true",
+                "rotate_style": "gptj"
+            }
+        ],
+        "sparse_mqa": [
+            {
+                "comment": "SWA",
+                "hq": 64,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "extra_len": 0,
+                "page": 64
+            },
+            {
+                "comment": "CSA, index top-k 512",
+                "hq": 64,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "compress_ratio": 4,
+                "extra_len": 512,
+                "page": 64,
+                "extra_page": 64
+            },
+            {
+                "comment": "HCA",
+                "hq": 64,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "compress_ratio": 128,
+                "page": 64,
+                "extra_page": 2
+            }
+        ],
+        "mhc": [
+            {
+                "n": 4,
+                "C": 4096,
+                "op": "pre"
+            },
+            {
+                "n": 4,
+                "C": 4096,
+                "op": "post"
+            },
+            {
+                "n": 4,
+                "C": 4096,
+                "op": "head"
+            }
+        ]
+    },
+    "DeepSeek-V4-Pro": {
+        "gemm_a8w8_blockscale": [
+            {
+                "N": 2048,
+                "K": 7168,
+                "TP_dim": null
+            },
+            {
+                "N": 65536,
+                "K": 1536,
+                "TP_dim": "N"
+            },
+            {
+                "N": 7168,
+                "K": 16384,
+                "TP_dim": "K"
+            },
+            {
+                "N": 6144,
+                "K": 7168,
+                "TP_dim": "N"
+            },
+            {
+                "N": 7168,
+                "K": 3072,
+                "TP_dim": "K"
+            },
+            {
+                "N": 8192,
+                "K": 1536,
+                "TP_dim": null
+            },
+            {
+                "N": 7168,
+                "K": 7168,
+                "TP_dim": null
+            }
+        ],
+        "gemm_a16w16": [
+            {
+                "N": 64,
+                "K": 7168,
+                "TP_dim": null
+            },
+            {
+                "N": 384,
+                "K": 7168,
+                "TP_dim": null
+            },
+            {
+                "N": 129280,
+                "K": 7168,
+                "TP_dim": "N"
+            },
+            {
+                "N": 2560,
+                "K": 7168,
+                "TP_dim": null
+            },
+            {
+                "N": 1024,
+                "K": 7168,
+                "TP_dim": null
+            }
+        ],
+        "batched_gemm_a8w8": [
+            {
+                "B": 16,
+                "N": 1024,
+                "K": 4096,
+                "TP_dim": "B"
+            }
+        ],
+        "moe_op_gemm_a8w4": [
+            {
+                "E": 384,
+                "Dim1": 7168,
+                "Dim2": 6144,
+                "TopK": 6
+            }
+        ],
+        "moe_op_gemm_a4w4": [
+            {
+                "E": 384,
+                "Dim1": 7168,
+                "Dim2": 6144,
+                "TopK": 6
+            }
+        ],
+        "rmsnorm": [
+            {
+                "N": 7168
+            },
+            {
+                "N": 1536
+            },
+            {
+                "N": 512
+            },
+            {
+                "N": 128
+            }
+        ],
+        "rope": [
+            {
+                "num_heads": 128,
+                "num_kv_heads": 1,
+                "head_dim": 64,
+                "two_inputs": "true",
+                "positions": "true",
+                "rotate_style": "gptj"
+            }
+        ],
+        "sparse_mqa": [
+            {
+                "comment": "SWA",
+                "hq": 128,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "extra_len": 0,
+                "page": 64
+            },
+            {
+                "comment": "CSA, index top-k 1024",
+                "hq": 128,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "compress_ratio": 4,
+                "extra_len": 1024,
+                "page": 64,
+                "extra_page": 64
+            },
+            {
+                "comment": "HCA",
+                "hq": 128,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "compress_ratio": 128,
+                "page": 64,
+                "extra_page": 2
+            }
+        ],
+        "mhc": [
+            {
+                "n": 4,
+                "C": 7168,
+                "op": "pre"
+            },
+            {
+                "n": 4,
+                "C": 7168,
+                "op": "post"
+            },
+            {
+                "n": 4,
+                "C": 7168,
+                "op": "head"
+            }
+        ]
+    },
+    "DeepSeek-V4.1-Flash": {
+        "gemm_a8w8_blockscale": [
+            {
+                "N": 1792,
+                "K": 5120,
+                "TP_dim": null
+            },
+            {
+                "N": 32768,
+                "K": 1280,
+                "TP_dim": "N"
+            },
+            {
+                "N": 5120,
+                "K": 8192,
+                "TP_dim": "K"
+            },
+            {
+                "N": 4096,
+                "K": 1280,
+                "TP_dim": null
+            },
+            {
+                "N": 4608,
+                "K": 5120,
+                "TP_dim": "N"
+            },
+            {
+                "N": 5120,
+                "K": 2304,
+                "TP_dim": "K"
+            }
+        ],
+        "gemm_a16w16": [
+            {
+                "N": 32,
+                "K": 5120,
+                "TP_dim": null
+            },
+            {
+                "N": 128,
+                "K": 512,
+                "TP_dim": null
+            },
+            {
+                "N": 129280,
+                "K": 5120,
+                "TP_dim": "N"
+            },
+            {
+                "N": 384,
+                "K": 5120,
+                "TP_dim": null
+            },
+            {
+                "N": 1024,
+                "K": 5120,
+                "TP_dim": null
+            },
+            {
+                "N": 512,
+                "K": 5120,
+                "TP_dim": null
+            }
+        ],
+        "batched_gemm_a8w8": [
+            {
+                "B": 8,
+                "N": 1024,
+                "K": 4096,
+                "TP_dim": "B"
+            }
+        ],
+        "moe_op_gemm_a8w4": [
+            {
+                "E": 384,
+                "Dim1": 5120,
+                "Dim2": 4608,
+                "TopK": 6
+            }
+        ],
+        "moe_op_gemm_a4w4": [
+            {
+                "E": 384,
+                "Dim1": 5120,
+                "Dim2": 4608,
+                "TopK": 6
+            }
+        ],
+        "rmsnorm": [
+            {
+                "N": 5120
+            },
+            {
+                "N": 1280
+            },
+            {
+                "N": 512
+            },
+            {
+                "N": 128
+            }
+        ],
+        "rope": [
+            {
+                "num_heads": 64,
+                "num_kv_heads": 1,
+                "head_dim": 64,
+                "two_inputs": "true",
+                "positions": "true",
+                "rotate_style": "gptj"
+            }
+        ],
+        "sparse_mqa": [
+            {
+                "comment": "SWA",
+                "hq": 64,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "extra_len": 0,
+                "page": 64
+            },
+            {
+                "comment": "Compress ratio 2, index top-k 512",
+                "hq": 64,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "compress_ratio": 2,
+                "extra_len": 512,
+                "page": 64,
+                "extra_page": 64
+            },
+            {
+                "comment": "Compress ratio 1, index top-k 512",
+                "hq": 64,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "compress_ratio": 1,
+                "extra_len": 512,
+                "page": 64,
+                "extra_page": 64
+            }
+        ],
+        "mhc": [
+            {
+                "n": 4,
+                "C": 5120,
+                "op": "pre"
+            },
+            {
+                "n": 4,
+                "C": 5120,
+                "op": "post"
+            },
+            {
+                "n": 4,
+                "C": 5120,
+                "op": "head"
+            }
+        ]
+    },
+    "Kimi-K3": {
+        "gemm_a16w16": [
+            {
+                "N": 96,
+                "K": 7168,
+                "TP_dim": "N"
+            },
+            {
+                "N": 128,
+                "K": 7168,
+                "TP_dim": null
+            },
+            {
+                "N": 896,
+                "K": 7168,
+                "TP_dim": null
+            },
+            {
+                "N": 2112,
+                "K": 7168,
+                "TP_dim": null
+            },
+            {
+                "N": 3584,
+                "K": 7168,
+                "TP_dim": null
+            },
+            {
+                "N": 12288,
+                "K": 128,
+                "TP_dim": "N"
+            },
+            {
+                "N": 12288,
+                "K": 7168,
+                "TP_dim": "N"
+            },
+            {
+                "N": 18432,
+                "K": 1536,
+                "TP_dim": "N"
+            },
+            {
+                "N": 24576,
+                "K": 512,
+                "TP_dim": "N"
+            },
+            {
+                "N": 49152,
+                "K": 7168,
+                "TP_dim": "N"
+            },
+            {
+                "N": 67584,
+                "K": 7168,
+                "TP_dim": "N"
+            },
+            {
+                "N": 7168,
+                "K": 3584,
+                "TP_dim": null
+            },
+            {
+                "N": 7168,
+                "K": 6144,
+                "TP_dim": "K"
+            },
+            {
+                "N": 7168,
+                "K": 12288,
+                "TP_dim": "K"
+            },
+            {
+                "N": 7168,
+                "K": 33792,
+                "TP_dim": "K"
+            },
+            {
+                "N": 163840,
+                "K": 7168,
+                "TP_dim": "N"
+            }
+        ],
+        "batched_gemm_a16wfp4": [
+            {
+                "B": 96,
+                "N": 512,
+                "K": 128,
+                "TP_dim": "B"
+            },
+            {
+                "B": 96,
+                "N": 128,
+                "K": 512,
+                "TP_dim": "B"
+            }
+        ],
+        "batched_gemm_a8w8": [
+            {
+                "B": 96,
+                "N": 512,
+                "K": 128,
+                "TP_dim": "B"
+            },
+            {
+                "B": 96,
+                "N": 128,
+                "K": 512,
+                "TP_dim": "B"
+            }
+        ],
+        "batched_gemm_afp4wfp4": [
+            {
+                "B": 96,
+                "N": 512,
+                "K": 128,
+                "TP_dim": "B"
+            },
+            {
+                "B": 96,
+                "N": 128,
+                "K": 512,
+                "TP_dim": "B"
+            }
+        ],
+        "moe_op_gemm_a8w4": [
+            {
+                "E": 896,
+                "Dim1": 3584,
+                "Dim2": 6144,
+                "TopK": 16
+            }
+        ],
+        "moe_op_gemm_a4w4": [
+            {
+                "E": 896,
+                "Dim1": 3584,
+                "Dim2": 6144,
+                "TopK": 16
+            }
+        ],
+        "rmsnorm": [
+            {
+                "N": 512
+            },
+            {
+                "N": 1536
+            },
+            {
+                "N": 3584
+            },
+            {
+                "N": 7168
+            }
+        ],
+        "mha": [
+            {
+                "comment": "Prefill",
+                "hq": 96,
+                "hkv": 96,
+                "dqk": 192,
+                "dv": 128
+            }
+        ],
+        "mla": [
+            {
+                "comment": "Decode",
+                "hq": 96,
+                "hkv": 1,
+                "dqk": 576,
+                "dv": 512
+            }
+        ],
+        "kda_attention_prefill": [
+            {
+                "hq": 96,
+                "dqk": 128,
+                "dv": 128
+            }
+        ],
+        "kda_attention_decode": [
+            {
+                "hq": 96,
+                "dqk": 128,
+                "dv": 128
+            }
+        ],
+        "attn_res": [
+            {
+                "D": 7168,
+                "L": 9,
+                "op": "gate"
+            }
+        ]
+    },
+    "Qwen3.5-35B-A3B-MXFP4": {
+        "gemm_a16w16": [
+            {
+                "N": 9216,
+                "K": 2048,
+                "TP_dim": "N"
+            },
+            {
+                "N": 2048,
+                "K": 4096,
+                "TP_dim": "K"
+            },
+            {
+                "N": 12288,
+                "K": 2048,
+                "TP_dim": "N"
+            },
+            {
+                "N": 64,
+                "K": 2048,
+                "TP_dim": "N"
+            },
+            {
+                "N": 1024,
+                "K": 2048,
+                "TP_dim": "N"
+            },
+            {
+                "N": 2048,
+                "K": 512,
+                "TP_dim": "K"
+            },
+            {
+                "N": 256,
+                "K": 2048,
+                "TP_dim": null
+            },
+            {
+                "N": 248320,
+                "K": 2048,
+                "TP_dim": "N"
+            }
+        ],
+        "moe_op_gemm_a4w4": [
+            {
+                "E": 256,
+                "Dim1": 2048,
+                "Dim2": 1024,
+                "TopK": 8
+            }
+        ],
+        "rmsnorm": [
+            {
+                "N": 2048
+            },
+            {
+                "N": 256
+            },
+            {
+                "N": 128
+            }
+        ],
+        "rope": [
+            {
+                "num_heads": 16,
+                "num_kv_heads": 2,
+                "head_dim": 64,
+                "two_inputs": "true",
+                "positions": "true",
+                "rotate_style": "neox"
+            }
+        ],
+        "fused_rms_mxfp4_quant": [
+            {
+                "N": 2048
+            }
+        ],
+        "mha": [
+            {
+                "hq": 16,
+                "hkv": 2,
+                "dqk": 256,
+                "dv": 256
+            }
+        ],
+        "unified_attention": [
+            {
+                "hq": 16,
+                "hkv": 2,
+                "dqk": 256,
+                "dv": 256,
+                "output_gate": true
+            }
+        ],
+        "gated_delta_net_prefill": [
+            {
+                "hk": 16,
+                "dqk": 128,
+                "dv": 128,
+                "ratio": 2
+            }
+        ],
+        "gated_delta_net_decode": [
+            {
+                "hk": 16,
+                "dqk": 128,
+                "dv": 128,
+                "ratio": 2,
+                "layout": "flat",
+                "slots": 512,
+                "state_dtype": "fp32",
+                "fp8": false
             }
         ]
     }
