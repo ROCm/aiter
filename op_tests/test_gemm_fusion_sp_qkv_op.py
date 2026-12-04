@@ -66,8 +66,7 @@ def _install_fake_provider(tmp_path, monkeypatch, *, behavior="serve"):
     declared_version = 3 if behavior == "wrong-version" else 2
     module = tmp_path / f"{module_name}.py"
     module.write_text(
-        textwrap.dedent(
-            f"""
+        textwrap.dedent(f"""
             from aiter.plugin import KernelCandidate
 
             CALLED = []
@@ -92,8 +91,7 @@ def _install_fake_provider(tmp_path, monkeypatch, *, behavior="serve"):
                     )
 
             provider = Provider()
-            """
-        ),
+            """),
         encoding="utf-8",
     )
     dist = tmp_path / f"{module_name}-0.1.0.dist-info"
