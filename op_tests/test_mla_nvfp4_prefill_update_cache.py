@@ -286,6 +286,10 @@ def main():
             "prefill_update_cache unsupported on %s; skipping", get_gfx_runtime()
         )
         return
+    if not aiter.is_gfx1250_asm_supported():
+        # The benchmark checks against mla_nvfp4_update_cache, which needs it.
+        aiter.logger.warning("gfx1250 without ASM support (A0); skipping")
+        return
     parser = argparse.ArgumentParser(description="NVFP4 MLA prefill cache write")
     parser.add_argument(
         "-t",
