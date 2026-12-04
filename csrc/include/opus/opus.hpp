@@ -1307,24 +1307,42 @@ template<> struct finfo<e8m0_t> {
 #pragma clang diagnostic ignored "-Wc++20-extensions"
 template<typename S, index_t sel = 0, std::enable_if_t<std::is_same_v<S, fp32x2_t>, bool> = true>
 OPUS_D constexpr decltype(auto) fp32_to_fp8_packed_x2(const S& s, number<sel> = {}) {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__) || defined(__gfx1250_strict__))
+    // Pre-CDNA3 (gfx908/gfx90a) and RDNA3/3.5 (gfx1100/gfx115x) lack fp8-conversion-insts;
+    // compile-only stub so headers build. FP8 code paths never execute on these arches.
+    (void)s; return fp8x2_t{};
+#else
     int w ; w = __builtin_amdgcn_cvt_pk_fp8_f32(s[0], s[1], w, sel);
     return __builtin_bit_cast(fp8x2_t, static_cast<short>(w));
+#endif
 }
 template<typename S, std::enable_if_t<std::is_same_v<S, fp32x4_t>, bool> = true>
 OPUS_D constexpr decltype(auto) fp32_to_fp8_packed_x4(const S& s) {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__) || defined(__gfx1250_strict__))
+    (void)s; return fp8x4_t{};
+#else
     int w ; w = __builtin_amdgcn_cvt_pk_fp8_f32(s[0], s[1], w, 0); w = __builtin_amdgcn_cvt_pk_fp8_f32(s[2], s[3], w, 1);
     return __builtin_bit_cast(fp8x4_t, w);
+#endif
 }
 template<typename S, index_t sel = 0, std::enable_if_t<std::is_same_v<S, fp8x2_t>, bool> = true>
 OPUS_D constexpr decltype(auto) fp8_to_fp32_packed_x2(const S& s, number<sel> = {}) {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__) || defined(__gfx1250_strict__))
+    (void)s; return fp32x2_t{};
+#else
     union { int bitwise; S f8_packs[2]; } value; value.f8_packs[0] = s;
     return __builtin_amdgcn_cvt_pk_f32_fp8(value.bitwise, sel);
+#endif
 }
 template<typename S, std::enable_if_t<std::is_same_v<S, fp8x4_t>, bool> = true>
 OPUS_D constexpr decltype(auto) fp8_to_fp32_packed_x4(const S& s) {
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__) || defined(__gfx1250_strict__))
+    (void)s; return fp32x4_t{};
+#else
     int bitwise = __builtin_bit_cast(int, s);
     auto x = __builtin_amdgcn_cvt_pk_f32_fp8(bitwise, 0); auto y = __builtin_amdgcn_cvt_pk_f32_fp8(bitwise, 1);
     return fp32x4_t{x[0], x[1], y[0], y[1]};
+#endif
 }
 
 namespace impl {
