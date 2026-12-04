@@ -65,6 +65,10 @@ def _shared(rows, *, dense=None, model_dim=MODEL_DIM, inter_dim=INTER_DIM, devic
         ((8, 48, 5120, 2304), True),  # EP8 V4.1-Flash
         ((4, 96, 5120, 2304), True),  # EP4
         ((2, 192, 5120, 2304), True),  # EP2
+        ((8, 52, 5120, 2304), True),  # EP8, R=32 redundant experts
+        ((4, 112, 5120, 2304), True),  # EP4, R=64
+        ((2, 208, 5120, 2304), True),  # EP2, R=32
+        ((8, 52, 7168, 3072), False),  # V4-Pro, R=32
         ((8, 16, 5120, 2304), False),  # EP8 DSpark draft MoE (128 experts)
         ((4, 32, 5120, 2304), False),  # EP4 draft
         ((8, 48, 7168, 3072), False),  # V4-Pro

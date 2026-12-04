@@ -123,6 +123,55 @@ def test_fused_layout_gate():
     assert small_m_cu_supported(256) and not small_m_cu_supported(128)
 
 
+# DeepSeek-V4.1-Flash (world_size, R) with R EPLB redundant experts the fused routes serve.
+V41_FLASH_REDUNDANT = {8: (8, 16, 32), 4: (8, 16, 32, 64), 2: (8, 16, 32)}
+_V41_FLASH = {
+    8: (V41_FLASH_EP8, V41_FLASH_EP8_SHAPE),
+    4: (V41_FLASH_EP4, V41_FLASH_EP4_SHAPE),
+    2: (V41_FLASH_EP2, V41_FLASH_EP2_SHAPE),
+}
+
+
+def _v41_flash_shape(world, redundant):
+    return dict(_V41_FLASH[world][1], experts_per_rank=(384 + redundant) // world)
+
+
+@pytest.mark.parametrize("world", (8, 4, 2))
+def test_v41_flash_redundant_experts(world):
+    """384 + R experts take the fused routes for the served R only, with the R=0 layout's configs."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        FUSED_QUANTS,
+        v41_flash_base_layout,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+        _use_direct_fixed_slot,
+    )
+
+    layout, base = _V41_FLASH[world]
+    served = {0, *V41_FLASH_REDUNDANT[world]}
+    for redundant in range(-8, 80):
+        for quant in FUSED_QUANTS:
+            kwargs = {**layout, "experts": 384 + redundant, "quant": quant}
+            supported = fused_layout_supported(**kwargs)
+            assert supported == (redundant in served), (redundant, quant)
+    # V4-Pro EP8 epr52 (its own EPLB profile, 416 experts like V4.1-Flash R=32) is not in the family.
+    assert v41_flash_base_layout(8, 52, 7168, 3072) is None
+    for redundant in served - {0}:
+        shape = _v41_flash_shape(world, redundant)
+        epr = shape["experts_per_rank"]
+        assert _use_direct_fixed_slot(world, epr, 512, world * 512, 64)
+        for mtpr in (128, 256, 512, *LARGE_M_MTPRS):
+            for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
+                for quant in FUSED_QUANTS:
+                    config = select_fused_config(bucket, mtpr, quant=quant, **shape)
+                    assert config == select_fused_config(
+                        bucket, mtpr, quant=quant, **base
+                    ), (redundant, mtpr, bucket, quant)
+                    # The large-input plan's waves each take at most 64 of the (now more) local experts.
+                    if config.fused_stage1.bucket_pairs:
+                        assert -(-epr // (config.stage1.num_waves - 1)) <= 64
+
+
 def test_small_m_capacities_pruned_to_reachable():
     assert small_m_mtprs_for(8192) == (256, 512)
     assert small_m_mtprs_for(512) == (256, 512)
@@ -303,7 +352,9 @@ def test_ep4_route_for_every_max_tokens(mtpr):
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-@pytest.mark.parametrize("layout", ("ep8", "ep4", "ep2", "ep8f"))
+@pytest.mark.parametrize(
+    "layout", ("ep8", "ep4", "ep2", "ep8f", "ep8r32", "ep4r64", "ep2r32")
+)
 def test_large_m_buffers_fit_32bit_offsets(layout, quant):
     """Every large-input capacity keeps its buffer-resource views inside 32-bit offsets and its encodings in
     their bit fields (the kernel and LargeMRuntime raise past them; this pins the margin).
@@ -318,6 +369,10 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
         "ep4": (4, 96, 5120, 2304),
         "ep2": (2, 192, 5120, 2304),
         "ep8f": (8, 48, 5120, 2304),
+        # V4.1-Flash with the most redundant experts each world size serves.
+        "ep8r32": (8, 52, 5120, 2304),
+        "ep4r64": (4, 112, 5120, 2304),
+        "ep2r32": (2, 208, 5120, 2304),
     }[layout]
     a_dtype = "fp4" if quant == "a4w4" else "fp8"
     # Packed FP4 payload rows hold two values a byte.
@@ -376,6 +431,11 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
                 spec["max_g2_m_blocks"] * (model_dim // spec["BN"]) * spec["BM"] * 16
             )
             assert nbytes < 1 << 31, (layout, mtpr)
+        if k2.skip_pad:
+            # GEMM2's claim-outcome bytes (one an m-block) fit in the A-scale LDS; m-blocks grow with the experts.
+            short_rows = spec.get("g1_short_rows", 0) if spec.get("g1_fold_tail") else 0
+            scale_bytes = (config.stage1.sort_block_m + short_rows) * (model_dim // 32)
+            assert 32 + spec["max_g2_m_blocks"] <= scale_bytes, (layout, mtpr)
 
 
 @pytest.mark.parametrize("mtpr", MTPRS)
@@ -1008,6 +1068,11 @@ _ROUTED_LAYOUTS = {
     "v41_flash_ep8": V41_FLASH_EP8_SHAPE,
     "v41_flash_ep4": V41_FLASH_EP4_SHAPE,
     "v41_flash_ep2": V41_FLASH_EP2_SHAPE,
+    **{
+        f"v41_flash_ep{world}_r{redundant}": _v41_flash_shape(world, redundant)
+        for world, redundants in V41_FLASH_REDUNDANT.items()
+        for redundant in redundants
+    },
 }
 
 
