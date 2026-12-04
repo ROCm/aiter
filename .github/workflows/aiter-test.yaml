@@ -174,7 +174,6 @@ jobs:
         build_aiter_wheels
         Standard Tests (1 GPU)
         Standard Test Results
-        Aiter Test Gate
 
   ci_config:
     if: >-
