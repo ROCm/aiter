@@ -947,8 +947,9 @@ def _get_config(
     max_seqlen_q: int | None = None,
     max_seqlen_k: int | None = None,
     batch_heads: int | None = None,
+    backend: str = "triton",
 ):
-    cfg_dir = resolve_config_dir("attention", "MHA", backend="triton")
+    cfg_dir = resolve_config_dir("attention", "MHA", backend=backend)
     config = load_config_json(f"{cfg_dir}/DEFAULT.json")
     fwd_cfg = config["fwd"]
     has_dropout_or_fp32 = enable_dropout or dtype == torch.float32

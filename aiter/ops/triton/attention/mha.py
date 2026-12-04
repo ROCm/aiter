@@ -60,9 +60,6 @@ if get_arch() == "gfx1250":
     except Exception:  # noqa: BLE001 - any import/compile issue falls back to Triton
         _gluon_gfx1250_attn_fwd = None
 
-# Escape hatch for benchmarking/debugging: 0 forces the Triton kernel.
-_MHA_GLUON_ENV = os.environ.get("AITER_TRITON_MHA_GLUON")
-
 _USE_FUSED_BWD_KERNEL = False
 
 
@@ -134,7 +131,7 @@ def mha_set_impl(impl: Literal["default", "dao_ai"]):
     _MHA_IMPL = _resolve_implementation(impl)
 
 
-def _use_gluon_fwd(q, k, v, IS_FP8, config, sm_scale) -> bool:
+def _use_gluon_fwd(q, k, v, IS_FP8, sm_scale) -> bool:
     """Whether the gfx1250 gluon forward can serve this call.
 
     The kernel implements every forward feature of `_attn_fwd`: causal / varlen
@@ -142,7 +139,7 @@ def _use_gluon_fwd(q, k, v, IS_FP8, config, sm_scale) -> bool:
     return_scores / dropout, in bf16 and fp8. What is left below are the
     kernel's structural preconditions, not feature gaps.
     """
-    if _gluon_gfx1250_attn_fwd is None or _MHA_GLUON_ENV == "0":
+    if _gluon_gfx1250_attn_fwd is None:
         return False
     if _MHA_SWIZZLE != "default":
         return False
@@ -156,9 +153,6 @@ def _use_gluon_fwd(q, k, v, IS_FP8, config, sm_scale) -> bool:
     # (`strides=[stride_kn, 1]`). Q and O are indexed with explicit strides, so
     # only K/V are constrained.
     if not all(t.stride(-1) == 1 for t in (k, v)):
-        return False
-    # Each warp needs at least one 16-row WMMA M-tile.
-    if config["BLOCK_M"] // 16 < config["num_warps"]:
         return False
     return sm_scale > 0
 
@@ -876,8 +870,9 @@ def _flash_attn_forward(
                 softmax_lse.shape[0] == batch and softmax_lse.shape[1] == num_q_heads
             ), f"dao_ai softmax_lse shape {softmax_lse.shape} != expected (batch={batch}, nheads={num_q_heads}, ...)"
     else:
-        if config is None:
-            config = _get_config(
+
+        def fwd_config(backend):
+            return _get_config(
                 enable_dropout,
                 q.dtype,
                 has_pe=pe_head_dim > 0,
@@ -886,7 +881,13 @@ def _flash_attn_forward(
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_k=max_seqlen_k,
                 batch_heads=batch * num_q_heads,
+                backend=backend,
             )
+
+        gluon_fwd = _use_gluon_fwd(q, k, v, IS_FP8, softmax_scale)
+        auto_config = config is None
+        if auto_config:
+            config = fwd_config("gluon" if gluon_fwd else "triton")
 
         use_int64_strides = _USE_INT64_STRIDES
         if (
@@ -990,7 +991,8 @@ def _flash_attn_forward(
                 enable_fp_fusion=True,
             )
 
-        use_gluon = _use_gluon_fwd(q, k, v, IS_FP8, config, softmax_scale)
+        # Each warp needs at least one 16-row WMMA M-tile.
+        use_gluon = gluon_fwd and config["BLOCK_M"] // 16 >= config["num_warps"]
         if use_gluon:
             # A Triton without the gfx1250 warp-pipeline support fails to compile it.
             try:
@@ -999,6 +1001,8 @@ def _flash_attn_forward(
                 _disable_gluon_fwd(err)
                 use_gluon = False
         if not use_gluon:
+            if auto_config and gluon_fwd:
+                config = fwd_config("triton")
             launch(_attn_fwd)
 
     return o, softmax_lse, s_dmask, philox_seed, philox_offset, rng_state

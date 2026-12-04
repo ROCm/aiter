@@ -1212,19 +1212,19 @@ def _attn_fwd(
         )
         gl.store(softmax_lse_ptr + offs_lse, softmax_lse, mask=offs_m < seqlen_q)
 
-    # write back O
-    offs_out = (
+    # write back O: the tile base goes in the scalar pointer, so the buffer
+    # store offsets stay within int32.
+    o_tile_ptr = out_ptr + (
         off_z * stride_oz
         + off_q_head * stride_oh
-        + cu_seqlens_q_start * stride_om
-        + offs_m[:, None] * stride_om
-        + offs_d_mma[None, :] * stride_on
+        + (cu_seqlens_q_start + start_m_idx) * stride_om
     )
+    offs_out = (
+        offs_m_mma[:, None] * stride_om_in + offs_d_mma[None, :] * stride_on_in
+    ).to(gl.int32)
     out_mask = (offs_m < seqlen_q)[:, None]
     if PADDED_HEAD:
         out_mask = out_mask & (offs_d_mma < BLOCK_DMODEL)[None, :]
-    gl.store(
-        out_ptr + offs_out,
-        acc.to(out_ptr.type.element_ty),
-        mask=out_mask,
+    gl.amd.gfx1250.buffer_store(
+        acc.to(out_ptr.type.element_ty), o_tile_ptr, offs_out, mask=out_mask
     )
