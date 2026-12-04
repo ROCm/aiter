@@ -88,6 +88,7 @@ _A16WMIX_MOE = (
     "kernels/mxfp4_gemm_common.py",
 )
 _GFX942_MOE = ("kernels/moe_gemm_2stage/gfx9_fp8",)
+_LAYERNORM = ("kernels/layernorm.py",)
 _MXSCALE_GEMM = (
     "gemm_a8w8_mxfp8_8wave.py",
     "gemm_tune/flydsl_gemm_mxscale_preshuffle_common.py",
@@ -378,9 +379,10 @@ AOT_CACHES = {
     },
     "moe_scatter_copy_preshuffle_scale": {},
     # Norm
-    "layernorm": {
-        "sources": ("kernels/layernorm.py",),
-    },
+    "layernorm": {"sources": _LAYERNORM},
+    "layernorm_add": {"sources": _LAYERNORM},
+    "layernorm_smoothquant": {"sources": _LAYERNORM},
+    "layernorm_add_smoothquant": {"sources": _LAYERNORM},
     # Attention, GDN, conv3d
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {
