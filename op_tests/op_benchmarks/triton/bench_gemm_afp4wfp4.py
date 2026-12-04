@@ -4,7 +4,6 @@ import math
 import torch
 import triton
 
-from aiter.ops.shuffle import shuffle_mxfp8fp4_scale, shuffle_weight
 from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4 as triton_gemm_afp4wfp4,
 )
@@ -12,7 +11,6 @@ from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4_preshuffle,
 )
 from aiter.ops.triton.utils._triton import arch_info
-from aiter.ops.triton.utils.shuffle import shuffle_scale_gemm_128row
 from op_tests.op_benchmarks.triton.utils.argparse import (
     add_argparse_ff,
     get_do_bench_graph_kwargs,
@@ -33,30 +31,6 @@ from op_tests.triton_tests.gemm.basic.test_gemm_afp4wfp4 import (
 )
 
 
-def _layout_scale(s: torch.Tensor, scale_layout: str) -> torch.Tensor:
-    """(rows, K//32) e8m0 -> the gfx1250 gluon kernel's scale_layout ("n32k4" / "128row")."""
-    if scale_layout == "n32k4":
-        return shuffle_mxfp8fp4_scale(s.contiguous()).view(-1, s.shape[1] * 32)
-    return shuffle_scale_gemm_128row(s.contiguous())
-
-
-def _generate_gluon_inputs(M, *args, x_preshuffled, scale_layout, **kwargs):
-    """generate_gemm_afp4wfp4_inputs, then the gfx1250 gluon input layouts (prepared
-    outside the timed region): x_scales / w_scales in scale_layout, x shuffled."""
-    x, w, w_shuffled, x_scales, w_scales, x_scales_sh, w_scales_sh, out_dtype, y = (
-        generate_gemm_afp4wfp4_inputs(M, *args, **kwargs)
-    )
-    if scale_layout != "aiter":
-        # x_scales of a CTA with fewer than 32 rows stay un-shuffled
-        x_scales_sh = (
-            _layout_scale(x_scales, scale_layout) if M >= 32 else x_scales.contiguous()
-        )
-        w_scales_sh = _layout_scale(w_scales, scale_layout)
-    if x_preshuffled:
-        x = shuffle_weight(x)
-    return x, w, w_shuffled, x_scales, w_scales, x_scales_sh, w_scales_sh, out_dtype, y
-
-
 def bench_gemm_fn(
     bencher: RotatingBufferBench,
     M: int,
@@ -66,14 +40,11 @@ def bench_gemm_fn(
     layout: str,
     preshuffle: bool,
     gluon: bool,
-    x_preshuffled: bool = False,
-    scale_layout: str = "aiter",
 ):
     c_dtype = torch.bfloat16
 
-    gluon_layouts = x_preshuffled or scale_layout != "aiter"
     _p_gen = functools.partial(
-        _generate_gluon_inputs if gluon_layouts else generate_gemm_afp4wfp4_inputs,
+        generate_gemm_afp4wfp4_inputs,
         M,
         N,
         K,
@@ -82,11 +53,6 @@ def bench_gemm_fn(
         output=True,
         shuffle_scales_fg=preshuffle,
         shuffle_weight_fg=preshuffle,
-        **(
-            {"x_preshuffled": x_preshuffled, "scale_layout": scale_layout}
-            if gluon_layouts
-            else {}
-        ),
     )
     # (x, w, w_shuffed, x_scales, w_scales, x_scales_shuffled, w_scales_shuffled, out_dtype, y)
     # gemm_afp4wfp4_preshuffle names its activation/weight kwargs x_fp4/w_preshuf;
@@ -99,12 +65,7 @@ def bench_gemm_fn(
     rot_bufs = bencher.build_pool([_p_gen], [_out_vals_keys])
 
     if preshuffle:
-        kernel_fn = functools.partial(
-            gemm_afp4wfp4_preshuffle,
-            dtype=c_dtype,
-            x_preshuffled=x_preshuffled,
-            scale_layout=scale_layout,
-        )
+        kernel_fn = functools.partial(gemm_afp4wfp4_preshuffle, dtype=c_dtype)
     elif gluon:
         kernel_fn = functools.partial(
             triton_gemm_afp4wfp4, dtype=c_dtype, backend="gluon"
@@ -199,8 +160,6 @@ def run_model_benchmark(args):
             args.layout,
             args.preshuffle,
             args.gluon,
-            args.x_preshuffled,
-            args.scale_layout,
         )
 
     bench_gemm_afp4wfp4.run(save_path="." if args.o else None, print_data=True)
@@ -224,8 +183,6 @@ def run_shape_benchmark(args):
             args.layout,
             args.preshuffle,
             args.gluon,
-            args.x_preshuffled,
-            args.scale_layout,
         )
 
     bench_gemm_afp4wfp4.run(save_path="." if args.o else None, print_data=True)
@@ -246,23 +203,7 @@ def parse_args(args: list[str] | None = None):
         action="store_true",
         help="Use Gluon non-preshuffle kernel (ignored if --shuffle/--preshuffle is set).",
     )
-    parser.add_argument(
-        "--x-preshuffled",
-        action="store_true",
-        help="gfx1250 gluon --preshuffle only: pass x through shuffle_weight (x_preshuffled=True).",
-    )
-    parser.add_argument(
-        "--scale-layout",
-        choices=["aiter", "n32k4", "128row"],
-        default="aiter",
-        help="gfx1250 gluon --preshuffle only: scale layout of x and w scales (scale_layout=).",
-    )
-    parsed, defaults = get_ff_args(parser, args=args)
-    if (
-        parsed.x_preshuffled or parsed.scale_layout != "aiter"
-    ) and not parsed.preshuffle:
-        parser.error("--x-preshuffled / --scale-layout need --preshuffle")
-    return parsed, defaults
+    return get_ff_args(parser, args=args)
 
 
 def main(args: list[str] | None = None) -> None:
