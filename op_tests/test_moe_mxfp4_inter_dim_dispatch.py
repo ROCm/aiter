@@ -12,12 +12,12 @@ import aiter
 import aiter.fused_moe as fused_moe_module
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import cktile_moe_stage2, get_2stage_cfgs
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import shuffle_scale
 
 _SKIP = pytest.mark.skipif(
-    get_gfx() not in ("gfx942", "gfx950"),
+    get_gfx_runtime() not in ("gfx942", "gfx950"),
     reason="CDNA (gfx942/gfx950) required for MXFP4 MoE dispatch",
 )
 
@@ -43,6 +43,7 @@ def _tuned_key(
     activation=ActivationType.Swiglu,
     q_dtype_a=dtypes.bf16,
     *,
+    token=TOKEN,
     model_dim=MODEL_DIM,
     experts=E,
     topk=TOPK,
@@ -50,7 +51,7 @@ def _tuned_key(
     return (
         fused_moe_module.get_gfx_runtime(),
         fused_moe_module.get_cu_num(),
-        TOKEN,
+        token,
         model_dim,
         inter_dim,
         experts,
@@ -67,32 +68,38 @@ def _tuned_key(
 
 def _dispatch(
     *,
+    token=TOKEN,
     model_dim=MODEL_DIM,
     inter_dim=INTER_DIM,
+    expert=E,
+    topk=TOPK,
     gate_mode=GateMode.SEPARATED,
     q_dtype_a=dtypes.bf16,
     both_weights_shuffled=True,
     dtype=dtypes.bf16,
     activation=ActivationType.Swiglu,
+    use_g1u1=True,
+    doweight_stage1=False,
     has_stage1_bias=False,
     has_stage2_bias=False,
     gate_up_interleave=None,
     block_size_M=None,
+    **extra_kwargs,
 ):
     get_2stage_cfgs.cache_clear()
     return get_2stage_cfgs(
-        TOKEN,
+        token,
         model_dim,
         inter_dim,
-        E,
-        TOPK,
+        expert,
+        topk,
         dtype,
         q_dtype_a,
         dtypes.fp4x2,
         QuantType.per_1x32,
-        True,
+        use_g1u1,
         activation,
-        False,
+        doweight_stage1,
         0,
         0,
         is_shuffled=True,
@@ -102,6 +109,7 @@ def _dispatch(
         gate_up_interleave=gate_up_interleave,
         opus_weights_shuffled=both_weights_shuffled,
         block_size_M=block_size_M,
+        **extra_kwargs,
     )
 
 
@@ -120,6 +128,12 @@ def _dispatch(
     ],
 )
 def test_mxfp4_swiglu_dispatch_by_inter_dim_alignment(inter_dim, want):
+    if get_gfx_runtime() == "gfx942":
+        if inter_dim % 128 != 0:
+            with pytest.raises(NotImplementedError, match="inter_dim"):
+                _dispatch(inter_dim=inter_dim)
+            return
+        want = "flydsl"
     meta = _dispatch(inter_dim=inter_dim)
     got = (_stage_backend(meta.stage1), _stage_backend(meta.stage2))
     assert got == (want, want)
@@ -134,6 +148,10 @@ def test_mxfp4_swiglu_dispatch_by_inter_dim_alignment(inter_dim, want):
     ],
 )
 def test_mxfp4_swiglu_does_not_reroute_to_unsupported_a16w4(kwargs):
+    if get_gfx_runtime() == "gfx942":
+        with pytest.raises(NotImplementedError):
+            _dispatch(**kwargs)
+        return
     meta = _dispatch(**kwargs)
     assert _stage_backend(meta.stage2) == "cktile"
 
@@ -151,12 +169,22 @@ def test_mxfp4_swiglu_does_not_reroute_to_unsupported_a16w4(kwargs):
     ],
 )
 def test_mxfp4_swiglu_fallback_matches_weight_layout(q_dtype_a, gate_mode, want):
+    if get_gfx_runtime() == "gfx942" and (
+        q_dtype_a != dtypes.bf16 or gate_mode != GateMode.SEPARATED
+    ):
+        with pytest.raises(NotImplementedError):
+            _dispatch(q_dtype_a=q_dtype_a, gate_mode=gate_mode)
+        return
     meta = _dispatch(q_dtype_a=q_dtype_a, gate_mode=gate_mode)
     assert _stage_backend(meta.stage2) == want
 
 
 @_SKIP
 def test_mxfp4_swiglu_fp16_output_does_not_use_a16w4():
+    if get_gfx_runtime() == "gfx942":
+        with pytest.raises(NotImplementedError, match="dtype"):
+            _dispatch(dtype=dtypes.fp16)
+        return
     meta = _dispatch(dtype=dtypes.fp16)
     assert _stage_backend(meta.stage2) == "cktile"
 
@@ -177,6 +205,10 @@ def test_mxfp4_swiglu_split_k_does_not_bypass_reroute(monkeypatch):
 
 @_SKIP
 def test_mxfp4_takeover_requires_both_weights_shuffled():
+    if get_gfx_runtime() == "gfx942":
+        with pytest.raises(NotImplementedError, match="preshuffled"):
+            _dispatch(both_weights_shuffled=False)
+        return
     meta = _dispatch(both_weights_shuffled=False)
     assert _stage_backend(meta.stage2) == "cktile"
 
@@ -244,18 +276,24 @@ def _a16w4_discards(warnings):
     return [w for w in warnings if "discarding a16w4 FlyDSL tuned config" in w]
 
 
-def _a16w4_call_tensors(tokens=TOKEN, experts=4, topk=2, model_dim=256, inter_dim=256):
-    """Uninitialized CPU inputs of a small a16w4 MoE call: bf16 activations and
+def _a16w4_call_tensors(
+    tokens=TOKEN, experts=4, topk=2, model_dim=256, inter_dim=256, device="cpu"
+):
+    """Uninitialized inputs of a small a16w4 MoE call: bf16 activations and
     preshuffled fp4x2 weights, enough to reach the tuned-row lookup."""
-    w1 = torch.empty((experts, 2 * inter_dim, model_dim // 2), dtype=dtypes.fp4x2)
-    w2 = torch.empty((experts, model_dim, inter_dim // 2), dtype=dtypes.fp4x2)
+    w1 = torch.empty(
+        (experts, 2 * inter_dim, model_dim // 2), dtype=dtypes.fp4x2, device=device
+    )
+    w2 = torch.empty(
+        (experts, model_dim, inter_dim // 2), dtype=dtypes.fp4x2, device=device
+    )
     w1.is_shuffled = w2.is_shuffled = True
     return (
-        torch.empty((tokens, model_dim), dtype=dtypes.bf16),
+        torch.empty((tokens, model_dim), dtype=dtypes.bf16, device=device),
         w1,
         w2,
-        torch.ones((tokens, topk), dtype=torch.float32),
-        torch.zeros((tokens, topk), dtype=torch.int32),
+        torch.ones((tokens, topk), dtype=torch.float32, device=device),
+        torch.zeros((tokens, topk), dtype=torch.int32, device=device),
     )
 
 
@@ -339,6 +377,10 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
 def test_a16w4_flydsl_tuned_row_is_discarded_for_bias_or_interleave(
     monkeypatch, call, want_bias, want_backend
 ):
+    if get_gfx_runtime() == "gfx942":
+        with pytest.raises(NotImplementedError):
+            _dispatch_tuned(monkeypatch, A16W4_ROW, **call)
+        return
     meta, discarded = _dispatch_tuned(monkeypatch, A16W4_ROW, **call)
     assert len(discarded) == 1
     assert (_stage_backend(meta.stage1), _stage_backend(meta.stage2)) == want_backend
@@ -362,6 +404,12 @@ def test_a16w4_flydsl_tuned_row_is_discarded_for_bias_or_interleave(
 def test_flydsl_tuned_row_outside_guarded_a16w4_prefix_is_kept(
     monkeypatch, row, activation, q_dtype_a, call
 ):
+    if get_gfx_runtime() == "gfx942":
+        with pytest.raises(NotImplementedError):
+            _dispatch_tuned(
+                monkeypatch, row, activation=activation, q_dtype_a=q_dtype_a, **call
+            )
+        return
     meta, discarded = _dispatch_tuned(
         monkeypatch, row, activation=activation, q_dtype_a=q_dtype_a, **call
     )
@@ -384,6 +432,8 @@ def test_flydsl_tuned_row_outside_guarded_a16w4_prefix_is_kept(
 def test_a16w4_flydsl_tuned_row_is_discarded_for_other_block_size(
     monkeypatch, activation, want_backend
 ):
+    if get_gfx_runtime() == "gfx942":
+        want_backend = ("flydsl", "flydsl")
     meta, discarded = _dispatch_tuned(
         monkeypatch, A16W4_ROW, activation=activation, block_size_M=32
     )
@@ -437,6 +487,8 @@ def test_fused_moe_impl_passes_block_size_to_the_row_lookup(
 def test_fused_moe_2stages_selects_by_block_size(
     monkeypatch, block_size_M, want, n_discards
 ):
+    if get_gfx_runtime() == "gfx942":
+        want = "flydsl"
     experts, topk, model_dim, inter_dim = 4, 2, 256, 256
     key = _tuned_key(
         inter_dim,
@@ -738,6 +790,276 @@ def test_fallback_cross_activation_match_validates_layout(
             "flydsl",
         )
         assert meta.block_m == 16
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"has_stage1_bias": True}, "per-expert bias"),
+        ({"is_ep": True}, "expert-parallel"),
+        ({"has_stage2_scatter": True}, "stage2_scatter"),
+        ({"q_dtype_a2": dtypes.fp8}, "intermediate quant dtype"),
+        (
+            {
+                "input_dtype": dtypes.fp8,
+                "has_activation_scales": True,
+                "_has_input_activation_scales": True,
+            },
+            "input_dtype",
+        ),
+        (
+            {"has_activation_scales": True, "_has_input_activation_scales": True},
+            "activation scales",
+        ),
+        (
+            {"expert": 256, "model_dim": 6144, "inter_dim": 4096},
+            "32-bit buffer limit",
+        ),
+        ({"inter_dim": 192}, "inter_dim"),
+        ({"model_dim": 384}, "model_dim"),
+        ({"activation": ActivationType.Gelu}, "activation"),
+        ({"activation": ActivationType.Relu2, "use_g1u1": False}, "use_g1u1|Relu2"),
+        ({"gate_mode": GateMode.INTERLEAVE}, "gate_mode"),
+        ({"dtype": dtypes.fp16}, "dtype"),
+        ({"doweight_stage1": True}, "doweight_stage1"),
+        ({"both_weights_shuffled": False}, "preshuffled"),
+    ],
+)
+def test_gfx942_mxfp4_a16w4_guard_rejects_unsupported_inputs(
+    monkeypatch, overrides, match
+):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
+    kw = {"model_dim": 256, "inter_dim": 128, "expert": 8, "topk": 2, **overrides}
+    try:
+        with pytest.raises(NotImplementedError, match=match):
+            _dispatch(**kw)
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+
+def test_gfx942_tuned_rows_validated_and_a8w4_preserved(monkeypatch):
+    """Validate gfx942 tuned a16w4, mixed CK2stages discard, and tuned a8w4 rows."""
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(fused_moe_module, "get_cu_num", lambda: 304)
+    a16_kn1 = "flydsl_moe1_abf16_wfp4_bf16_t32x128x128"
+    a16_kn2 = "flydsl_moe2_abf16_wfp4_bf16_t32x128x256_atomic"
+    g942_kn1 = "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_g942_kw2"
+    g942_kn2 = "flydsl_moe2_abf16_wfp4_bf16_t32x256x128_atomic"
+    asm_kn1 = "_ZN5aiter50fmoe_bf16_pertokenMXfp4Fp8_g1u1_novs_situv2_32x256E"
+
+    def _row(kn1, kn2="", run_1stage=False):
+        return {
+            "block_m": 32,
+            "ksplit": 0,
+            "kernelName1": kn1,
+            "kernelName2": kn2,
+            "run_1stage": run_1stage,
+        }
+
+    sk = {"model_dim": 3584, "experts": 896, "topk": 16}
+    table = {
+        _tuned_key(512, ActivationType.Silu, dtypes.bf16, token=1024, **sk): _row(
+            a16_kn1, a16_kn2
+        ),
+        _tuned_key(512, ActivationType.Silu, dtypes.bf16, token=2048, **sk): _row(
+            a16_kn1, "moe_ck2stages_gemm2_test"
+        ),
+        _tuned_key(512, ActivationType.Situv2, dtypes.fp8, token=128, **sk): _row(
+            g942_kn1, g942_kn2
+        ),
+        _tuned_key(512, ActivationType.Situv2, dtypes.fp8, token=1024, **sk): _row(
+            asm_kn1, run_1stage=True
+        ),
+    }
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", (table, {}))
+    warnings = _collect_warnings(monkeypatch)
+    shape = {"model_dim": 3584, "inter_dim": 512, "expert": 896, "topk": 16}
+    a8_kw = {
+        **shape,
+        "q_dtype_a": dtypes.fp8,
+        "activation": ActivationType.Situv2,
+        "situ_beta": 4.0,
+        "situ_linear_beta": 25.0,
+        "input_dtype": dtypes.fp8,
+        "has_activation_scales": True,
+        "_has_input_activation_scales": True,
+    }
+    try:
+        with pytest.raises(NotImplementedError, match="per-expert bias"):
+            _dispatch(
+                token=1024,
+                activation=ActivationType.Silu,
+                has_stage1_bias=True,
+                **shape,
+            )
+        meta = _dispatch(token=1024, activation=ActivationType.Silu, **shape)
+        assert meta.stage1.keywords["kernelName"] == a16_kn1
+        assert meta.stage2.keywords["kernelName"] == a16_kn2
+
+        meta_ck = _dispatch(token=2048, activation=ActivationType.Silu, **shape)
+        assert any("CK2stages" in w for w in warnings)
+        assert _stage_backend(meta_ck.stage2) == "flydsl"
+
+        assert _dispatch(token=128, **a8_kw).stage1.keywords["kernelName"] == g942_kn1
+        assert _dispatch(token=1024, **a8_kw).stage1.keywords["kernelName"] == asm_kn1
+        with pytest.raises(NotImplementedError):
+            _dispatch(token=1024, has_stage1_bias=True, **a8_kw)
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("M", "model_dim", "inter_dim", "topk", "block_size_M", "exc", "match"),
+    [
+        (16, 256, 128, 2, 32, ValueError, "does not match kernel tile"),
+        (262144, 9216, 256, 2, None, NotImplementedError, "input tensor.*0x7FFFFFFF"),
+        (
+            262144,
+            256,
+            512,
+            16,
+            None,
+            NotImplementedError,
+            "intermediate tensor.*0x7FFFFFFF",
+        ),
+    ],
+)
+def test_a16wmix_runtime_guards_before_sorting(
+    monkeypatch, M, model_dim, inter_dim, topk, block_size_M, exc, match
+):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(fused_moe_module, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    monkeypatch.setattr(
+        fused_moe_module,
+        "moe_sorting",
+        lambda *a, **kw: pytest.fail("moe_sorting should not be called"),
+    )
+    args = _a16w4_call_tensors(M, 4, topk, model_dim, inter_dim, device="meta")
+    get_2stage_cfgs.cache_clear()
+    try:
+        with pytest.raises(exc, match=match):
+            fused_moe_module._fused_moe_impl(
+                *args,
+                activation=ActivationType.Silu,
+                quant_type=QuantType.per_1x32,
+                block_size_M=block_size_M,
+                dtype=dtypes.bf16,
+            )
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+
+def test_atomic_bf16_unaligned_output_uses_aligned_scratch(monkeypatch):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(fused_moe_module, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    M, model_dim = 4, 256
+    args = _a16w4_call_tensors(M, 4, 2, model_dim, 128, device="cpu")
+    output = torch.zeros(M * model_dim + 1, dtype=dtypes.bf16)[1:].view(M, model_dim)
+    assert output.data_ptr() % 4 != 0
+    expected = torch.full((M, model_dim), 3.5, dtype=dtypes.bf16)
+    sort_outputs_seen = []
+
+    def fake_moe_sorting(*a, **kw):
+        sort_outputs_seen.append(kw.get("output"))
+        z = torch.zeros(1, dtype=torch.int32)
+        return z, torch.zeros(1), z, z, expected.clone()
+
+    def fake_fused_moe_2stages(*a, **kw):
+        assert a[8].data_ptr() % 4 == 0
+        return a[8]
+
+    monkeypatch.setattr(fused_moe_module, "moe_sorting", fake_moe_sorting)
+    monkeypatch.setattr(fused_moe_module, "fused_moe_2stages", fake_fused_moe_2stages)
+    get_2stage_cfgs.cache_clear()
+    try:
+        ret = fused_moe_module._fused_moe_impl(
+            *args,
+            activation=ActivationType.Silu,
+            quant_type=QuantType.per_1x32,
+            dtype=dtypes.bf16,
+            output=output,
+        )
+    finally:
+        get_2stage_cfgs.cache_clear()
+    assert (
+        sort_outputs_seen == [None] and ret is output and torch.equal(output, expected)
+    )
+
+
+def test_a16w4_missing_weight_scales_rejected():
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+
+    z = torch.zeros(16, dtype=torch.int32)
+    with pytest.raises(ValueError, match="requires w1_scale"):
+        flydsl_moe_stage1(
+            torch.empty((1, 256), dtype=dtypes.bf16),
+            torch.empty((2, 256, 128), dtype=torch.uint8),
+            z,
+            torch.zeros(1, dtype=torch.int32),
+            torch.ones(1, dtype=torch.int32),
+            a_dtype="bf16",
+            b_dtype="fp4",
+        )
+    with pytest.raises(ValueError, match="requires w2_scale"):
+        flydsl_moe_stage2(
+            torch.empty((16, 128), dtype=dtypes.bf16),
+            torch.empty((2, 256, 64), dtype=torch.uint8),
+            z,
+            torch.zeros(1, dtype=torch.int32),
+            torch.ones(1, dtype=torch.int32),
+            out=torch.empty((1, 256), dtype=dtypes.bf16),
+            a_dtype="bf16",
+            b_dtype="fp4",
+        )
+
+
+def test_gfx950_fp8_splitk_stage2_quant_bypass_preserved(monkeypatch):
+    """gfx950 FP8 A8W4 split-K calls must keep bypassing stage-2 mxfp8 quant."""
+    hidden_states, w1, w2, _, _ = _a16w4_call_tensors(4, 4, 2, 256, 256)
+    z, moe_out = torch.zeros(16, dtype=torch.int32), torch.zeros_like(hidden_states)
+    quant_calls, stage2_a2_scales = [], []
+
+    def fake_mxfp8_quant(inp, *a, **kw):
+        quant_calls.append(inp.shape)
+        return (
+            torch.empty(inp.shape, dtype=dtypes.fp8),
+            torch.empty((16, 8), dtype=dtypes.fp8_e8m0),
+        )
+
+    meta = fused_moe_module.MOEMetadata(
+        functools.partial(lambda *a, **kw: None),
+        functools.partial(
+            lambda *a, **kw: stage2_a2_scales.append(kw.get("a2_scale")) or moe_out
+        ),
+        block_m=16,
+        ksplit=2,
+        run_1stage=False,
+    )
+    monkeypatch.setattr(fused_moe_module, "get_2stage_cfgs", lambda *a, **kw: meta)
+    monkeypatch.setattr(
+        fused_moe_module, "fused_dynamic_mxfp8_quant_moe_sort", fake_mxfp8_quant
+    )
+    fused_moe_module.fused_moe_2stages(
+        hidden_states,
+        w1,
+        w2,
+        2,
+        z,
+        torch.zeros(16, dtype=torch.float32),
+        z[:1],
+        z[:2],
+        moe_out,
+        True,
+        16,
+        activation=ActivationType.Swiglu,
+        quant_type=QuantType.per_1x32,
+        q_dtype_a=dtypes.fp8,
+        q_dtype_w=dtypes.fp4x2,
+        _metadata_transform=lambda _: meta,
+    )
+    assert len(quant_calls) == 1 and stage2_a2_scales == [None]
 
 
 if __name__ == "__main__":

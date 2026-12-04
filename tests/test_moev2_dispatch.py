@@ -2031,7 +2031,7 @@ def test_a16w4_defaults(monkeypatch):
     res = _a16w4_resolve(monkeypatch, interleaved)
     assert res.metadata.stage1.func.__name__ == "cktile_moe_stage1"
     assert res.metadata.stage1.keywords["split_k"] == 1
-    # Relu2 with a gate-only w1: CK-Tile on gfx950, legacy CK on gfx942.
+    # Relu2 with a gate-only w1: CK-Tile on gfx950, rejected on gfx942.
     relu2 = functools.partial(
         _a16w4_problem, activation=ActivationType.Relu2, g1u1=False
     )
@@ -2039,7 +2039,17 @@ def test_a16w4_defaults(monkeypatch):
     assert res.metadata.stage1.func.__name__ == "cktile_moe_stage1"
     assert res.metadata.stage1.keywords["split_k"] == 1
     res = _a16w4_resolve(monkeypatch, relu2(arch="gfx942"))
-    assert "CK 2-stage a16w4 is not ported" in res.declined
+    assert res.declined == "no feasible plan"
+    # gfx942 a16w4 (Silu, Swiglu, Situv2): 64 KiB LDS-safe FlyDSL tiles.
+    for act in (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2):
+        for token, tile_m in ((64, 16), (2048, 32), (16384, 64)):
+            res = _a16w4_resolve(
+                monkeypatch,
+                _a16w4_problem(activation=act, token=token, arch="gfx942"),
+            )
+            assert res.plan.structure()[0][2] == "flydsl.gemm1"
+            kn1 = res.metadata.stage1.keywords["kernelName"]
+            assert kn1 == f"flydsl_moe1_abf16_wfp4_bf16_t{tile_m}x128x128"
     # Half-prepacked (opus_weights_shuffled=False): cktile_relu2 does not cover
     # this. Without `cktile_split_k`'s own Relu2 exclusion, a shape whose default
     # split-K is above 1 falls through to it regardless (it only excludes fp4x2
@@ -2754,14 +2764,13 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
         assert not any("using the stage2 FP8 row" in m for _, m in logs)
         assert (v2, v2_logs) == (ref, logs)
     with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
-        # A gfx942 MXFP8 x MXFP4 1-stage row with per-expert bias: discarded.
+        # A gfx942 MXFP8 x MXFP4 1-stage row matched for Silu: discarded, and
+        # both legacy and v2 fall back to the gfx942 a16w4 FlyDSL heuristic.
         monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
         args, kwargs = _a16w4_problem(
+            activation=ActivationType.Silu,
             token=1024,
             shape=(7168, 512, 896, 16),
-            has_stage1_bias=True,
-            situ_beta=4.0,
-            situ_linear_beta=25.0,
         ).legacy_key()
         p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
         keys, _ = tuned.lookup_keys(p)
@@ -2779,6 +2788,28 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
         (ref, logs), (v2, v2_logs) = _legacy_and_v2(a16w4, args, kwargs)
         assert any("discarding gfx942 MXFP8" in m for _, m in logs)
         assert (v2, v2_logs) == (ref, logs)
+        # Mixed FlyDSL + CK2stages row on gfx942 MXFP4: discarded by both sides.
+        ck_row = {
+            "block_m": 32,
+            "ksplit": 0,
+            "run_1stage": 0,
+            "kernelName1": "flydsl_moe1_abf16_wfp4_bf16_t32x128x128",
+            "kernelName2": "moe_ck2stages_gemm2_256x32x128x128_1x4_MulABScaleExpertWeightShuffled_v3_Nswizzle0_Quant3_MulRoutedWeight1_FP4X2_FP4X2_B16",
+        }
+        monkeypatch.setattr(legacy, "cfg_2stages", ({key: ck_row}, {}))
+        (ref, logs), (v2, v2_logs) = _legacy_and_v2(a16w4, args, kwargs)
+        assert any("CK2stages" in m for _, m in logs)
+        assert (v2, v2_logs) == (ref, logs)
+        # With per-expert bias on gfx942 MXFP4, legacy raises and v2 declines.
+        bias_args, bias_kwargs = _a16w4_problem(
+            token=1024,
+            shape=(7168, 512, 896, 16),
+            has_stage1_bias=True,
+        ).legacy_key()
+        legacy.get_2stage_cfgs.cache_clear()
+        with pytest.raises(NotImplementedError, match="per-expert bias"):
+            legacy.get_2stage_cfgs.__wrapped__(*bias_args, **bias_kwargs)
+        assert a16w4.LOCAL.dispatch_record(bias_args, bias_kwargs) is None
 
 
 def test_prologue_normalizes_a_silu_limit_as_legacy():

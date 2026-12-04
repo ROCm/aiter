@@ -302,6 +302,16 @@ def run_two_stage(c: Call, metadata, plan, q_dtype_a, after_sort=None):
     num_local_tokens = c["num_local_tokens"]
     output = c["output"]
     doweight_stage1 = c["doweight_stage1"]
+    sort_output = (
+        None
+        if (
+            _is_flydsl_stage2(metadata.stage2)
+            and not _stage2_runtime_uses_route_reduce(metadata.stage2, c.M, c.model_dim)
+            and output is not None
+            and output.data_ptr() % 4 != 0
+        )
+        else output
+    )
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_out = sort.run(
         topk_ids,
         topk_weight,
@@ -312,7 +322,7 @@ def run_two_stage(c: Call, metadata, plan, q_dtype_a, after_sort=None):
         c["expert_mask"],
         num_local_tokens,
         c["moe_sorting_dispatch_policy"],
-        output,
+        sort_output,
     )
     if after_sort is not None:
         after_sort()
@@ -541,6 +551,16 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
                 "use a flydsl_moe2_layout_ GEMM2."
             )
         atomic = g2["atomic"]
+        aux_sort_output = (
+            None
+            if (
+                atomic
+                and not runtime_stage2_reduce
+                and output is not None
+                and output.data_ptr() % 4 != 0
+            )
+            else output
+        )
         sorting_ret = sort.run(
             topk_ids,
             topk_weight,
@@ -552,7 +572,7 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
             num_local_tokens,
             output_aux=metadata.output_aux,
             accumulate=atomic and not runtime_stage2_reduce,
-            output=output,
+            output=aux_sort_output,
             return_local_topk_ids=need_local_topk_ids,
         )
         (
@@ -587,6 +607,16 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
             num_local_tokens=num_local_tokens,
         )
     else:
+        sort_output = (
+            None
+            if (
+                not runtime_stage2_reduce
+                and _is_flydsl_stage2(metadata.stage2)
+                and output is not None
+                and output.data_ptr() % 4 != 0
+            )
+            else output
+        )
         sorting_ret = sort.run(
             topk_ids,
             topk_weight,
@@ -597,7 +627,7 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
             expert_mask,
             num_local_tokens,
             c["moe_sorting_dispatch_policy"],
-            output,
+            sort_output,
             accumulate=not runtime_stage2_reduce,
             return_local_topk_ids=need_local_topk_ids,
         )

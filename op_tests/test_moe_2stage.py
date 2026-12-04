@@ -3306,6 +3306,135 @@ def run_plain_fp8_limit_cases():
     )
 
 
+_GFX942_MXFP4_A16W4_MODEL_DIM = 512
+_GFX942_MXFP4_A16W4_EXPERTS = 8
+_GFX942_MXFP4_A16W4_TOPK = 2
+
+
+@benchmark()
+def test_gfx942_mxfp4_a16w4(activation, inter_dim, token, swiglu_limit):
+    model_dim = _GFX942_MXFP4_A16W4_MODEL_DIM
+    E = _GFX942_MXFP4_A16W4_EXPERTS
+    topk = _GFX942_MXFP4_A16W4_TOPK
+    dtype = dtypes.bf16
+
+    torch.manual_seed(token + inter_dim)
+    inp = torch.randn((token, model_dim), dtype=dtype)
+    # Gate/up pre-activations of std ~4 exercise both swiglu_limit=1.0 and 7.0
+    # while keeping stage-2 outputs O(1..10) so bf16 rounding stays bounded.
+    w1 = torch.randn((E, inter_dim * 2, model_dim), dtype=dtype) * (
+        4.0 / model_dim**0.5
+    )
+    w2 = torch.randn((E, model_dim, inter_dim), dtype=dtype) / inter_dim**0.5
+    score = torch.randn((token, E), dtype=dtype)
+    topk_weights, topk_ids = fused_topk(inp, score, topk, True)
+
+    tq = aiter.get_torch_quant(aiter.QuantType.per_1x32)
+    w1_qt, w1_scale = tq(w1, quant_dtype=dtypes.fp4x2)
+    w2_qt, w2_scale = tq(w2, quant_dtype=dtypes.fp4x2)
+    w1_qt = w1_qt.view(E, inter_dim * 2, model_dim // 2)
+    w2_qt = w2_qt.view(E, model_dim, inter_dim // 2)
+    w1_scale_e = w1_scale.view(E, inter_dim * 2, model_dim // 32)
+    w2_scale_e = w2_scale.view(E, model_dim, inter_dim // 32)
+
+    o1_ref = torch_moe_stage1(
+        inp,
+        w1_qt.view(dtypes.fp4x2),
+        w2_qt.view(dtypes.fp4x2),
+        topk_weights,
+        topk_ids,
+        dtype=dtype,
+        activation=activation,
+        quant_type=aiter.QuantType.per_1x32,
+        w1_scale=w1_scale_e,
+        doweight=False,
+        swiglu_limit=swiglu_limit,
+    )
+    ref = torch_moe_stage2(
+        o1_ref.view(token, topk, inter_dim),
+        w1_qt.view(dtypes.fp4x2),
+        w2_qt.view(dtypes.fp4x2),
+        topk_weights,
+        topk_ids,
+        dtype=dtype,
+        quant_type=aiter.QuantType.per_1x32,
+        w2_scale=w2_scale_e,
+        doweight=True,
+    ).to(dtypes.fp32)
+
+    w1_sh = shuffle_weight_a16w4(w1_qt, 16, False)
+    w2_sh = shuffle_weight_a16w4(w2_qt, 16, False)
+    w1_scale_sh = shuffle_scale_a16w4(w1_scale, E, False)
+    w2_scale_sh = shuffle_scale_a16w4(w2_scale, E, False)
+
+    out = torch.full((token, model_dim), float("nan"), dtype=dtype)
+    candidates = {
+        "fused_moe": lambda: fused_moe(
+            inp,
+            w1_sh,
+            w2_sh,
+            topk_weights,
+            topk_ids,
+            w1_scale=w1_scale_sh,
+            w2_scale=w2_scale_sh,
+            quant_type=aiter.QuantType.per_1x32,
+            activation=activation,
+            doweight_stage1=False,
+            gate_mode=GateMode.SEPARATED.value,
+            swiglu_limit=swiglu_limit,
+            output=out,
+        ),
+    }
+
+    flops = 6 * token * topk * model_dim * inter_dim
+    active_e = int(topk_ids.unique().numel())
+    nbytes = (
+        active_e * 3 * inter_dim * (model_dim // 2)
+        + 2 * token * model_dim * inp.element_size()
+    )
+    ret = {"gfx": get_gfx_runtime()}
+    for name, fn in candidates.items():
+        actual, us = run_perftest(fn, num_iters=10, num_warmup=2)
+        msg = (
+            f"{name} gfx942 a16w4 {activation.name} "
+            f"inter_dim={inter_dim} M={token} limit={swiglu_limit}"
+        )
+        assert torch.isfinite(actual).all(), f"{msg}: non-finite output"
+        err = checkAllclose(ref, actual.to(dtypes.fp32), rtol=0.05, atol=0.05, msg=msg)
+        assert err <= 0.005, f"{msg}: {err:.2%} of elements outside rtol/atol"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
+def run_gfx942_mxfp4_a16w4_cases():
+    if get_gfx_runtime() != "gfx942":
+        aiter.logger.warning(
+            "%s: skipping gfx942 MXFP4 a16w4 end-to-end cases",
+            get_gfx_runtime(),
+        )
+        return
+    act_limits = (
+        (aiter.ActivationType.Swiglu, None),
+        (aiter.ActivationType.Swiglu, 1.0),
+        (aiter.ActivationType.Silu, None),
+    )
+    rows = [
+        test_gfx942_mxfp4_a16w4(act, inter_dim, token, limit)
+        for (act, limit), inter_dim, token in itertools.product(
+            act_limits,
+            (256, 384),
+            (16, 512, 2048),
+        )
+    ]
+    aiter.logger.info(
+        "gfx942 MXFP4 a16w4 summary (markdown):\n%s",
+        pd.DataFrame(rows).to_markdown(index=False),
+    )
+
+
 def test_swiglu_oai_flat_dispatch():
     """MiniMax-M3 TP4 a16w4 decode (6144/768/129/top-5): tokens 1/2/4 -> asm
     16x32, 8 -> asm 16x128 (SwiGLU OAI FLAT), 16 -> FlyDSL 2-stage. The asm
@@ -3461,6 +3590,7 @@ else:
     test_relu2_gate_only_regression()
     test_relu2_rejects_unsupported_quant_configs()
     test_relu2_stage1_rejects_unsafe_args()
+    run_gfx942_mxfp4_a16w4_cases()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
     test_swiglu_mxfp4_untagged_layout_dispatch()
     test_swiglu_oai_flat_dispatch()
