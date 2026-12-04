@@ -20,6 +20,8 @@ from dataclasses import astuple, fields, replace
 
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
+    FUSED_LAYOUTS,
+    FUSED_QUANTS,
     FUSED_TOKEN_BUCKETS,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
@@ -33,6 +35,8 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     build_mega_moe_bundle_plan,
     fused_layout_supported,
     large_m_buckets,
+    large_m_layout_mtpr,
+    large_m_runtime_knobs,
     nearest_token_bucket,
     select_fused_config,
     small_m_cu_supported,
@@ -81,6 +85,22 @@ KIMI_K26_SHAPE = {
     "model_dim": 7168,
     "inter_dim": 2048,
 }
+# EP8 Muse Spark: 32 experts a rank, top-8, unclamped SwiGLU; A4W4 and the large-input kernel only.
+MUSE_SPARK = dict(
+    V4_PRO,
+    model_dim=4096,
+    inter_dim=4096,
+    experts=256,
+    topk=8,
+    quant="a4w4",
+    swiglu_limit=0.0,
+)
+MUSE_SPARK_SHAPE = {
+    "world_size": 8,
+    "experts_per_rank": 32,
+    "model_dim": 4096,
+    "inter_dim": 4096,
+}
 MTPRS = tuple(b for b in TOKEN_BUCKETS if b >= 16)
 
 
@@ -121,6 +141,188 @@ def test_fused_layout_gate():
     assert not fused_layout_supported(**V4_PRO, act="situv2")
     assert not fused_layout_supported(**V4_PRO, fanout_masks=(3,) * 8)
     assert small_m_cu_supported(256) and not small_m_cu_supported(128)
+
+
+def test_muse_spark_fused_layout():
+    """EP8 Muse Spark takes the large-input route with A4W4 and no SwiGLU clamp only."""
+    assert fused_layout_supported(**MUSE_SPARK)
+    assert not fused_layout_supported(**dict(MUSE_SPARK, quant="a8w4"))
+    assert not fused_layout_supported(**dict(MUSE_SPARK, swiglu_limit=10.0))
+    with pytest.raises(ValueError, match="large-input-only"):
+        select_fused_config(256, 256, quant="a4w4", **MUSE_SPARK_SHAPE)
+
+
+@pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
+def test_muse_spark_large_m_tune(mtpr):
+    configs = [
+        select_fused_config(b, mtpr, quant="a4w4", **MUSE_SPARK_SHAPE)
+        for b in large_m_buckets(mtpr)
+    ]
+    assert len({large_m_runtime_knobs(c) for c in configs}) == 1
+    for config in configs:
+        k1, k2 = config.fused_stage1, config.fused_stage2
+        assert k2.route_i8 and not k2.comb_tok_wait
+        # xcd_n needs 8..15 GEMM1 n-tiles / GEMM2 n-blocks; 4096 x 4096 gives 16.
+        assert not k1.xcd_n and not k2.xcd_n
+
+
+def test_muse_spark_large_m_specs():
+    """Muse's buffers stay inside 32-bit offsets at top-8, it keeps g2_skip_pad up to MTPR 16384
+    (test_skip_pad_fits_ascale_lds), and only a post-GEMM2 RMSNorm instance's Combine spec (its
+    compile key) carries the norm."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        LargeMRuntime,
+        large_m_kernel_specs,
+    )
+
+    for mtpr in LARGE_M_MTPRS:
+        config = select_fused_config(mtpr, mtpr, quant="a4w4", **MUSE_SPARK_SHAPE)
+        num_valid_max, _, _, _ = LargeMRuntime.payload_capacity(
+            world_size=8,
+            model_dim=4096,
+            inter_dim=4096,
+            experts=256,
+            topk=8,
+            max_tok_per_rank=mtpr,
+            a_dtype="fp4",
+        )
+        kw = {
+            "model_dim": 4096,
+            "inter_dim": 4096,
+            "topk": 8,
+            "npes": 8,
+            "mtpr": mtpr,
+            "experts_per_rank": 32,
+            "num_valid_max": num_valid_max,
+        }
+        s2_spec, c_spec = large_m_kernel_specs(config, **kw)
+        s2 = dict(s2_spec)
+        assert s2["comb_inp_nbytes"] < 1 << 31, mtpr
+        assert bool(s2.get("g2_skip_pad")) == (mtpr < 32768), mtpr
+        assert "post_norm" not in dict(c_spec)
+        s2_norm, c_norm = large_m_kernel_specs(
+            config, **kw, post_norm=True, post_norm_zero_centered=True
+        )
+        assert s2_norm == s2_spec
+        assert dict(c_norm)["post_norm"] and dict(c_norm)["post_norm_zero_centered"]
+
+
+def test_mega_moe_v2_refuses_w1_tags_against_its_layout():
+    """MegaMoEV2 reads W1 in its w1_gate_up order and the W1 scale gate/up-interleaved with
+    either order, so a W1 or W1 scale whose AITER gate_up_interleave tag says otherwise is
+    refused before anything is built."""
+    import torch
+
+    from aiter import dtypes
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops.shuffle import shuffle_scale_a16w4
+
+    job = {
+        "experts_per_rank": 32,
+        "model_dim": 4096,
+        "inter_dim": 4096,
+        "w1_gate_up": "separated",
+    }
+    kw = {
+        "rank": 0,
+        "world_size": 8,
+        "model_dim": 4096,
+        "inter_dim": 4096,
+        "experts": 256,
+        "topk": 8,
+        "quant": "a4w4",
+        "max_tok_per_rank": 2048,
+        "routed": True,
+        "w1_gate_up": "separated",
+    }
+    device = torch.device("cuda", 0)
+    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+        interleaved = aot._weights(dict(job, w1_gate_up="interleaved"), device)
+        with pytest.raises(ValueError, match="w1 is tagged gate_up_interleave=True"):
+            MegaMoEV2(**kw, **interleaved)
+        stage2_style_scale = shuffle_scale_a16w4(
+            torch.empty(
+                32 * 2 * 4096, 4096 // 32, dtype=dtypes.fp8_e8m0, device=device
+            ),
+            32,
+            False,
+        )
+        with pytest.raises(ValueError, match="w1_scale must be"):
+            MegaMoEV2(
+                **kw, **dict(aot._weights(job, device), w1_scale=stage2_style_scale)
+            )
+
+
+def test_skip_pad_fits_ascale_lds():
+    """Every large-input config with g2_skip_pad, on every fused layout, quant, capacity and
+    bucket, keeps one claim byte a GEMM2 m-block after 32 bytes of the A-scale LDS bytes
+    (asserted where the kernel compiles): SBM rows, plus the GEMM1 fold_tail's short rows, of
+    model_dim / 32 bytes."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        LargeMRuntime,
+        large_m_kernel_specs,
+    )
+
+    checked = 0
+    for world, model_dim, inter_dim, experts, topk in sorted(FUSED_LAYOUTS):
+        epr = experts // world
+        shape = {"world_size": world, "model_dim": model_dim, "inter_dim": inter_dim}
+        for quant in FUSED_QUANTS:
+            if not any(
+                fused_layout_supported(
+                    arch=V4_PRO["arch"],
+                    experts=experts,
+                    topk=topk,
+                    quant=quant,
+                    swiglu_limit=limit,
+                    **shape,
+                )
+                for limit in (0.0, 10.0)
+            ):
+                continue
+            for mtpr in LARGE_M_MTPRS:
+                if not large_m_layout_mtpr(mtpr, experts_per_rank=epr, **shape):
+                    continue
+                num_valid_max = LargeMRuntime.payload_capacity(
+                    experts=experts,
+                    topk=topk,
+                    max_tok_per_rank=mtpr,
+                    a_dtype="fp4" if quant == "a4w4" else "fp8",
+                    **shape,
+                )[0]
+                for bucket in large_m_buckets(mtpr):
+                    config = select_fused_config(
+                        bucket, mtpr, experts_per_rank=epr, quant=quant, **shape
+                    )
+                    s2_spec, _ = large_m_kernel_specs(
+                        config,
+                        model_dim=model_dim,
+                        inter_dim=inter_dim,
+                        topk=topk,
+                        npes=world,
+                        mtpr=mtpr,
+                        experts_per_rank=epr,
+                        num_valid_max=num_valid_max,
+                    )
+                    s2 = dict(s2_spec)
+                    if not s2.get("g2_skip_pad"):
+                        continue
+                    rows = s2["SBM"] + (
+                        s2["g1_short_rows"] if s2.get("g1_fold_tail") else 0
+                    )
+                    assert 32 + s2["max_g2_m_blocks"] <= rows * model_dim // 32, (
+                        world,
+                        epr,
+                        model_dim,
+                        quant,
+                        mtpr,
+                        bucket,
+                    )
+                    checked += 1
+    assert checked
 
 
 def test_small_m_capacities_pruned_to_reachable():
@@ -894,7 +1096,12 @@ def test_routed_instance_routes(layout, quant, mtpr):
     shape = _ROUTED_LAYOUTS[layout]
     world, epr = shape["world_size"], shape["experts_per_rank"]
     model_dim, inter_dim = shape["model_dim"], shape["inter_dim"]
-    job = {"experts_per_rank": epr, "model_dim": model_dim, "inter_dim": inter_dim}
+    job = {
+        "experts_per_rank": epr,
+        "model_dim": model_dim,
+        "inter_dim": inter_dim,
+        "w1_gate_up": "interleaved",
+    }
     device = torch.device("cuda", 0)
     with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
@@ -1180,3 +1387,22 @@ def test_a4w4_fused_configs_unchanged(layout):
             )
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
     assert digest == _A4W4_FUSED_DIGESTS[layout], table
+
+
+# EP8 Muse Spark's large-input A4W4 configs at every capacity and token bucket (it has no
+# small-input ones). On a mismatch the assertion shows the current table.
+_MUSE_SPARK_FUSED_DIGEST = (
+    "274ea562f7e479e9aaadccab632a65f06909d8b9efa3bd93a0c7399fdc9b2221"
+)
+
+
+def test_muse_spark_fused_configs_unchanged():
+    table = {
+        (mtpr, bucket): _knob_table(
+            select_fused_config(bucket, mtpr, quant="a4w4", **MUSE_SPARK_SHAPE)
+        )
+        for mtpr in LARGE_M_MTPRS
+        for bucket in large_m_buckets(mtpr)
+    }
+    digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
+    assert digest == _MUSE_SPARK_FUSED_DIGEST, table

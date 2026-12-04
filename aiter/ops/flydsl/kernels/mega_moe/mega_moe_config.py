@@ -64,6 +64,23 @@ K26_FUSED_LAYOUT = (8, K26_MODEL_DIM, K26_INTER_DIM, 8 * KIMI_K26_EXPERTS_PER_RA
 K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
+# EP8 Muse Spark: 256 experts (32 per rank), top-8, 4096x4096, SiLU without a SwiGLU clamp, A4W4; the large-input
+# kernel only (LARGE_M_ONLY_LAYOUTS).
+MUSE_SPARK_EXPERTS_PER_RANK = 32
+MUSE_SPARK_MODEL_DIM, MUSE_SPARK_INTER_DIM = 4096, 4096
+MUSE_SPARK_FUSED_LAYOUT = (
+    8,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+    8 * MUSE_SPARK_EXPERTS_PER_RANK,
+    8,
+)
+MUSE_SPARK_EP8_LAYOUT = (
+    8,
+    MUSE_SPARK_EXPERTS_PER_RANK,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+)
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
@@ -77,11 +94,12 @@ V41_FLASH_DRAFT_LAYOUTS = frozenset(
     (world, V41_FLASH_DRAFT_EXPERTS // world, 5120, 2304) for world in (1, 2, 4, 8)
 )
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash and EP8 Kimi-K2.6.
+# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash, EP8 Kimi-K2.6 and EP8 Muse Spark.
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
         K26_FUSED_LAYOUT,
+        MUSE_SPARK_FUSED_LAYOUT,
         *(
             (world, model_dim, inter_dim, world * epr, 6)
             for world, epr, model_dim, inter_dim in (
@@ -103,6 +121,8 @@ FUSED_LAYOUTS = frozenset(
 FUSED_QUANTS = ("a8w4", "a4w4")
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel.
 SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT})
+# (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a small-input kernel.
+LARGE_M_ONLY_LAYOUTS = frozenset({MUSE_SPARK_EP8_LAYOUT})
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route: the staged route's p2p_quant "auto" resolves to "none" at every MTPR, and the
 # small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is that of
@@ -133,9 +153,9 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # SwiGLU clamp and quants each FUSED_LAYOUTS layout is served with (10.0 and FUSED_QUANTS unless listed): EP8
-# Kimi-K2.6 runs SiLU without a clamp, A8W4 only.
-_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0}
-_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
+# Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP8 Muse Spark without a clamp, A4W4 only.
+_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, MUSE_SPARK_FUSED_LAYOUT: 0.0}
+_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",), MUSE_SPARK_FUSED_LAYOUT: ("a4w4",)}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -512,8 +532,9 @@ def fused_layout_supported(
     """Whether the fused kernels support this layout: one of FUSED_LAYOUTS with a quant and SwiGLU clamp it is
     served with (FUSED_QUANTS and 10.0 unless _FUSED_LAYOUT_QUANTS / _FUSED_SWIGLU_LIMITS list it), on gfx950.
 
-    The small-input kernel serves every such layout up to SMALL_M_MAX_MTPR rows a
-    rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS.
+    The small-input kernel serves every such layout but the LARGE_M_ONLY_LAYOUTS ones up to
+    SMALL_M_MAX_MTPR rows a rank on 256-CU parts, the large-input kernel the capacities in
+    LARGE_M_MTPRS (large_m_layout_mtpr).
     """
     layout = (world_size, model_dim, inter_dim, experts, topk)
     return (
@@ -2065,7 +2086,25 @@ def _tune_a4w4_large(
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket)
+    if layout == MUSE_SPARK_EP8_LAYOUT:
+        return _tune_muse_spark_large(config, bucket)
     return config
+
+
+def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """A4W4 EP8 Muse Spark: V4-Pro's large-input knobs without the per-token combine wait, plus the
+    GEMM1 fold_tail V4-Pro's hidden 7168 cannot fit in LDS.
+    xcd_n stays off: it needs 8..15 GEMM1 n-tiles and GEMM2 n-blocks, and Muse has 16 of each.
+    """
+    # Measured (8 ranks, norm instance): GEMM1 fold_tail gains 4-7% at MTPR 2048 and 2-3% at 16384.
+    # GEMM2 fold_tail does not fit a 4096 inter dim's A-scale LDS rounds; comb_tok_wait (1-4%) would
+    # need the runtime's own payload arena.
+    config = _tune_v4_pro_large(config, bucket)
+    return replace(
+        config,
+        fused_stage1=replace(config.fused_stage1, fold_tail=16, mid_tail_rows=64),
+        fused_stage2=replace(config.fused_stage2, comb_tok_wait=False),
+    )
 
 
 def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -2097,6 +2136,18 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+# skip_pad keeps one claim byte a GEMM2 m-block in the A-scale LDS bytes GEMM2 leaves unused (sort_block_m rows of
+# model_dim / 32 bytes without a GEMM1 fold_tail): top-8 layouts give more m-blocks than that above these MTPRs.
+_SKIP_PAD_MAX_MTPR = {K26_EP8_LAYOUT: 16384, MUSE_SPARK_EP8_LAYOUT: 16384}
+
+
+def _fit_skip_pad(config: MegaMoEConfig, layout, mtpr: int) -> MegaMoEConfig:
+    """``config`` without skip_pad above its layout's _SKIP_PAD_MAX_MTPR."""
+    if mtpr <= _SKIP_PAD_MAX_MTPR.get(layout, mtpr):
+        return config
+    return replace(config, fused_stage2=replace(config.fused_stage2, skip_pad=False))
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -2118,22 +2169,14 @@ def _fused_config(
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config)
         if quant == "a4w4":
-            return _tune_a4w4_large(config, layout, bucket)
-        if layout == K26_EP8_LAYOUT or (
+            config = _tune_a4w4_large(config, layout, bucket)
+        elif layout == K26_EP8_LAYOUT or (
             layout == V4_PRO_EP8_LAYOUT and mtpr < MAX_MTPR_CLASS
         ):
             config = _tune_ep8_h7168_large(config, expert_waves)
-            if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
-                # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
-                # give more m-blocks than those bytes hold.
-                config = replace(
-                    config,
-                    fused_stage2=replace(config.fused_stage2, skip_pad=False),
-                )
-            return config
-        if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
-            return _tune_v4_pro_large(config, bucket)
-        return config
+        elif layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
+            config = _tune_v4_pro_large(config, bucket)
+        return _fit_skip_pad(config, layout, mtpr)
     block_m = _small_m_block_m(bucket, world_size)
     config = MegaMoEConfig(
         stage1=_small_m_stage1(bucket, block_m, expert_waves),
@@ -2192,6 +2235,13 @@ def select_fused_config(
         inter_dim=inter_dim,
     ):
         raise ValueError(f"no small- or large-input config for mtpr={mtpr}")
+    if (
+        mtpr <= SMALL_M_MAX_MTPR
+        and (world_size, experts_per_rank, model_dim, inter_dim) in LARGE_M_ONLY_LAYOUTS
+    ):
+        raise ValueError(
+            f"no small-input config for mtpr={mtpr}: a large-input-only layout"
+        )
     if not 0 <= tokens <= mtpr:
         raise ValueError(f"tokens={tokens} must be in [0, {mtpr}]")
     if not 0 < experts_per_rank <= 256:

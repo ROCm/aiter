@@ -131,6 +131,7 @@ def compile_mega_moe_stage1(
     tile_state_stride: int = 0, a_dtype: str = "fp8", out_dtype: str = "fp8",
     swiglu_limit: float = 0.0,
     act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+    w1_gate_up_separated: bool = False,
     _return_kernel_spec: bool = False,
 ):
     arch = str(get_rocm_arch() or "")
@@ -554,6 +555,7 @@ def compile_mega_moe_stage1(
             narrow_final_a=NARROW_FINAL_A,
             swiglu_limit=swiglu_limit,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
+            w1_gate_up_separated=w1_gate_up_separated,
         )
 
         if tid == fx.Int32(0):
@@ -760,6 +762,7 @@ def compile_mega_moe_stage1_bundle(
     situ_linear_beta: float = 1.0,
     a_dtype: str = "fp8",
     out_dtype: str = "fp8",
+    w1_gate_up_separated: bool = False,
 ):
     """Compile every production Stage1 variant into one profile module."""
     if not variants:
@@ -798,6 +801,7 @@ def compile_mega_moe_stage1_bundle(
             situ_linear_beta=situ_linear_beta,
             a_dtype=a_dtype,
             out_dtype=out_dtype,
+            w1_gate_up_separated=w1_gate_up_separated,
             _return_kernel_spec=True,
         )
         for config in variants
@@ -903,7 +907,7 @@ def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_id
     b_nt=-1, work_shards=None,
     payload_chunk_rows=0, tile_state_stride=0,
     a_dtype="fp8", out_dtype="fp8",
-    swiglu_limit=0.0, act="silu", situ_beta=1.0, situ_linear_beta=1.0):
+    swiglu_limit=0.0, act="silu", situ_beta=1.0, situ_linear_beta=1.0, w1_gate_up_separated=False):
     launch = compile_mega_moe_stage1(
         model_dim=model_dim, inter_dim=inter_dim, experts_per_rank=experts_per_rank,
         fuse_npes=fuse_npes, fuse_topk=fuse_topk, fuse_cap=fuse_cap, fuse_mtpr=fuse_mtpr,
@@ -915,6 +919,7 @@ def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_id
         b_nt=b_nt, work_shards=work_shards, payload_chunk_rows=payload_chunk_rows,
         tile_state_stride=tile_state_stride, a_dtype=a_dtype, out_dtype=out_dtype,
         swiglu_limit=swiglu_limit, act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
+        w1_gate_up_separated=w1_gate_up_separated,
     )
     _run_compiled(
         launch, out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale,
