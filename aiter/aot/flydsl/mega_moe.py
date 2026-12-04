@@ -27,7 +27,8 @@ and large-input kernels where the layout and MTPR support them), and
 
 Usage:
     # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8 with their
-    # DSpark draft layers, Kimi-K2.6)
+    # DSpark draft layers and their prefill with EPLB redundant experts (EP4 R=64, EP2 R=32), Kimi-K2.6,
+    # MiniMax-M3.1 EP4)
     python -m aiter.aot.flydsl.mega_moe
 
     # One custom profile
@@ -90,6 +91,10 @@ V41_FLASH_EXPERTS_PER_RANKS = (96,)
 V41_FLASH_MODEL_DIM = 5120
 V41_FLASH_INTER_DIM = 2304
 V41_FLASH_MTPRS = (128, 8192, 16384, 32768)
+# (world_size, experts_per_rank) of the V4.1-Flash redundant-expert layouts ATOM's prefill recipe runs: EP4 R=64
+# and EP2 R=32. Prefill only, so the prefill MTPRs; other R compile on first use.
+V41_FLASH_REDUNDANT_PROFILES = ((4, 112), (2, 208))
+V41_FLASH_REDUNDANT_MTPRS = (8192, 16384, 32768)
 # DeepSeek-V4.1-Flash EP2 deployment profile (epr192, the EP4 shape and MTPRs).
 V41_FLASH_EP2_WORLD_SIZE = 2
 V41_FLASH_EP2_EXPERTS_PER_RANKS = (192,)
@@ -111,6 +116,18 @@ K26_QUANTS = ("a8w4",)
 V41_FLASH_DRAFT_TOPK = 3
 V41_FLASH_DRAFT_EXPERTS = 128
 V41_FLASH_DRAFT_MTPRS = (8192, 16384, 32768)
+# MiniMax-M3.1 EP4 deployment profile (epr32, top-4, d6144 / i3072, SwiGLU-OAI
+# clamped at 7). ATOM builds its capacity as max_num_batched_tokens a rank:
+# 512 (decode) and 16384 (the staged route plus the small-input route; M3.1 has
+# no large-input route).
+M31_WORLD_SIZE = 4
+M31_EXPERTS_PER_RANKS = (32,)
+M31_TOPK = 4
+M31_MODEL_DIM = 6144
+M31_INTER_DIM = 3072
+M31_ACT = "swigluoai"
+M31_SWIGLU_LIMIT = 7.0
+M31_MTPRS = (512, 16384)
 WORLD_SIZE = 8
 TOPK = 6
 MODEL_DIM = 7168
@@ -174,11 +191,15 @@ def production_jobs(
     world_size=WORLD_SIZE,
     swiglu_limit=SWIGLU_LIMIT,
     v41_flash_mtprs=V41_FLASH_MTPRS,
+    v41_flash_redundant_mtprs=V41_FLASH_REDUNDANT_MTPRS,
+    m31_mtprs=M31_MTPRS,
 ):
     """Every geometry the service ships: V4-Pro (default shape), Kimi-K3,
     V4.1-Flash EP4 / EP2 / EP8 (``v41_flash_mtprs``), with the DSpark draft
     layers' topk-3 instances on each of those EP widths
-    (``V41_FLASH_DRAFT_MTPRS``), and Kimi-K2.6 (a8w4 in ``quants`` only).
+    (``V41_FLASH_DRAFT_MTPRS``), V4.1-Flash prefill with redundant experts
+    (``v41_flash_redundant_mtprs``), Kimi-K2.6 (a8w4 in ``quants`` only) and
+    MiniMax-M3.1 EP4 (``m31_mtprs``).
 
     Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
@@ -223,6 +244,16 @@ def production_jobs(
             inter_dim=V41_FLASH_INTER_DIM,
             swiglu_limit=swiglu_limit,
         )
+    for flash_world_size, experts_per_rank in V41_FLASH_REDUNDANT_PROFILES:
+        jobs += default_jobs(
+            v41_flash_redundant_mtprs,
+            (experts_per_rank,),
+            quants=quants,
+            world_size=flash_world_size,
+            model_dim=V41_FLASH_MODEL_DIM,
+            inter_dim=V41_FLASH_INTER_DIM,
+            swiglu_limit=swiglu_limit,
+        )
     jobs += default_jobs(
         mtprs,
         K26_EXPERTS_PER_RANKS,
@@ -232,6 +263,17 @@ def production_jobs(
         model_dim=K26_MODEL_DIM,
         inter_dim=K26_INTER_DIM,
         swiglu_limit=0.0,
+    )
+    jobs += default_jobs(
+        m31_mtprs,
+        M31_EXPERTS_PER_RANKS,
+        quants=quants,
+        world_size=M31_WORLD_SIZE,
+        topk=M31_TOPK,
+        model_dim=M31_MODEL_DIM,
+        inter_dim=M31_INTER_DIM,
+        swiglu_limit=M31_SWIGLU_LIMIT,
+        act=M31_ACT,
     )
     return jobs
 
@@ -395,8 +437,8 @@ def main():
         and args.inter_dim == INTER_DIM
     )
     if default_shape:
-        # Default build ships V4-Pro, Kimi-K3 and V4.1-Flash EP4 / EP2 / EP8 so none
-        # JITs online. An explicit --mtpr applies to the V4.1-Flash profiles as well.
+        # Default build ships V4-Pro, Kimi-K3, V4.1-Flash EP4 / EP2 / EP8 and M3.1 EP4 so
+        # none JITs online. An explicit --mtpr applies to the V4.1-Flash and M3.1 profiles too.
         default_mtprs = list(args.mtpr) == list(DEFAULT_MTPRS)
         jobs = production_jobs(
             tuple(args.mtpr),
@@ -404,6 +446,10 @@ def main():
             world_size=args.world_size,
             swiglu_limit=args.swiglu_limit,
             v41_flash_mtprs=V41_FLASH_MTPRS if default_mtprs else tuple(args.mtpr),
+            v41_flash_redundant_mtprs=(
+                V41_FLASH_REDUNDANT_MTPRS if default_mtprs else tuple(args.mtpr)
+            ),
+            m31_mtprs=M31_MTPRS if default_mtprs else tuple(args.mtpr),
         )
     else:
         jobs = default_jobs(
