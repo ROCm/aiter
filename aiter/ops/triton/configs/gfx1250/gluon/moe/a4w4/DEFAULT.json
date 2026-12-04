@@ -240,9 +240,9 @@
         "num_warps": 4
     },
     "bm16_n7168_k512_large": {
-        "block_n": 128,
-        "block_k": 512,
-        "num_buffers": 1,
+        "block_n": 256,
+        "block_k": 128,
+        "num_buffers": 2,
         "num_warps": 4
     },
     "bm16_n7168_k512_xlarge": {
