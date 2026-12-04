@@ -130,7 +130,7 @@ import sys
 sys.path.insert(0, sys.argv[3])
 sys.path.insert(0, sys.argv[1])
 from opus_gemm_tune import _ensure_kids_compiled
-_ensure_kids_compiled((0, 20, 3547, 7504, 7987, 7991, 7997, 8279), family="a8w8_blockscale_bpreshuffle",
+_ensure_kids_compiled((0, 6, 8, 13, 2566, 3547, 6979, 7504, 7918, 7987, 7991, 7997, 8279), family="a8w8_blockscale_bpreshuffle",
                       gfx="gfx950", cu_num=int(sys.argv[2]))
 """
     subprocess.run(
@@ -170,51 +170,11 @@ def _gfx950_mxscale_co_inputs(M, N, K, device):
     return X, W, x_scale, w_scale, Y, backing
 
 
-@pytest.mark.parametrize("entry", ("opus_gemm", "raw"))
-@pytest.mark.parametrize(
-    "shape",
-    (
-        (256, 1024, 128),  # Original out-of-bounds write reproducer.
-        (256, 1536, 7168),  # Aligned but unlisted M.
-        (10240, 1024, 7168),  # Aligned but unlisted N.
-        (10240, 1536, 128),  # Aligned but unlisted K.
-    ),
-)
-def test_gfx950_mxscale_co_rejects_unlisted_shape(shape, entry, _gfx950_device):
-    from aiter.ops.opus.gemm_op_a8w8 import (
-        _opus_gemm_a8w8_blockscale_bpreshuffle_launch_raw,
-    )
-
-    X, W, x_scale, w_scale, Y, backing = _gfx950_mxscale_co_inputs(
-        *shape, _gfx950_device
-    )
-    # kid 20 declares only (10240, 1536, 7168). The C++ host check must
-    # reject before launch even when the Python adapter is bypassed.
-    with pytest.raises(RuntimeError, match="shape is not declared for this CO"):
-        if entry == "raw":
-            _opus_gemm_a8w8_blockscale_bpreshuffle_launch_raw(
-                X.unsqueeze(0), W.unsqueeze(0), x_scale, w_scale, Y.unsqueeze(0), 20
-            )
-        else:
-            opus_gemm(
-                X,
-                W,
-                Y,
-                family="a8w8_blockscale_bpreshuffle",
-                kid=20,
-                layout="bpreshuffle",
-                x_scale=x_scale,
-                w_scale=w_scale,
-            )
-    torch.cuda.synchronize(_gfx950_device)
-    assert (backing == -7.0).all().item(), "rejected CO modified output or canary"
-
-
 @pytest.mark.parametrize(
     ("kid", "shape"),
     (
-        (0, (256, 1024, 128)),  # CO without a shape whitelist stays usable.
-        (20, (10240, 1536, 7168)),
+        (0, (256, 1024, 128)),  # Original out-of-bounds write reproducer.
+        (6, (10240, 1536, 7168)),  # Grouped-M tile order.
     ),
 )
 def test_gfx950_mxscale_co_accepts_supported_shape(kid, shape, _gfx950_device):
@@ -291,10 +251,10 @@ def _mxscale_csv(tmp_path, monkeypatch):
     ("case", "shape", "kid", "expected_backend"),
     (
         ("jit", (1344, 768, 7168), 3547, "opus"),
-        ("co", (10240, 1536, 7168), 20, "opus"),
-        ("padded_m", (10239, 1536, 7168), 20, "bmm"),
+        ("co", (10240, 1536, 7168), 6, "opus"),
+        ("padded_m", (10239, 1536, 7168), 6, "opus"),
+        ("padded_m_opus", (1343, 768, 7168), 3547, "opus"),
         ("fp16", (256, 1024, 256), 0, "mxpsh"),
-        ("unlisted_shape", (256, 1024, 128), 20, "bmm"),
     ),
 )
 def test_gfx950_mxscale_production_csv_dispatch(
@@ -311,7 +271,9 @@ def test_gfx950_mxscale_production_csv_dispatch(
     )
 
     m, n, k = shape
-    csv_shape = (10240, n, k) if case == "padded_m" else shape
+    # A padded-M lookup: the row is tuned at the next M the table rounds to, and
+    # its kernel runs the real M.
+    csv_shape = ({"padded_m": 10240, "padded_m_opus": 1344}.get(case, m), n, k)
     cu_num = torch.cuda.get_device_properties(_gfx950_device).multi_processor_count
     _mxscale_csv(csv_shape, kid, cu_num)
     # Exercise the real CSV loader and padded-M lookup, without replacing it.
@@ -850,6 +812,77 @@ def test_gfx950_staged_b_capacity_matches_torch(kid, m, k, _gfx950_device):
     )
     assert actual is y
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "kid,n,k",
+    [
+        (0, 256, 384),  # 4wave_pin_agpr CO: an x_scale of three bytes at M = 1
+        (0, 256, 2176),  # ... and a second scale panel
+        (6, 512, 384),  # 4wave_pin_agpr CO, grouped-M tile order
+        (8, 256, 2176),
+        (13, 256, 384),  # b_vgpr CO, short-K kernel
+        (13, 256, 2176),  # b_vgpr CO, normal kernel
+        (2566, 256, 384),  # m_repeat
+        (2566, 256, 2048),
+        (6979, 128, 768),  # direct_b, 4-row scale vectors
+        (6979, 128, 2304),
+        (7918, 128, 384),  # direct_b, 16-row scale vectors
+        (7918, 128, 1536),
+    ],
+)
+@pytest.mark.parametrize("m", (1, 2, 3, 5, 97, 255, 257, 260))
+def test_gfx950_padded_m_kids_match_torch_at_any_m(kid, n, k, m, _gfx950_device):
+    """A padded-M pipeline is exact at an M that is not a multiple of its tile, of its
+    16-row x_scale vector or of four. The column-major x_scale ends inside a dword
+    when M % 4 != 0; poison follows every tensor so that neither a row past M nor a
+    byte past the x_scale reaches a valid row, and nothing is written past Y."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    device = _gfx950_device
+    generator = torch.Generator(device=device).manual_seed(kid + m + k)
+    groups = k // 128
+    x = (torch.randint(0, 2, (m, k), device=device, generator=generator) * 2 - 1).to(
+        torch.float32
+    ) * 0.125
+    w = (torch.randint(0, 2, (n, k), device=device, generator=generator) * 2 - 1).to(
+        torch.float32
+    ) * 0.25
+    a_exp = torch.randint(-1, 2, (m, groups), device=device, generator=generator)
+    b_exp = torch.randint(-1, 2, (n // 128, groups), device=device, generator=generator)
+    a_scale = torch.exp2(a_exp.float()).repeat_interleave(128, 1)
+    b_scale = (
+        torch.exp2(b_exp.float()).repeat_interleave(128, 0).repeat_interleave(128, 1)
+    )
+    reference = ((x * a_scale) @ (w * b_scale).T).to(torch.bfloat16)
+
+    x_backing = torch.full((m * k + 4096,), 448.0, device=device).to(
+        torch.float8_e4m3fn
+    )
+    x_backing[: m * k] = x.to(torch.float8_e4m3fn).flatten()
+    scale_backing = torch.full(
+        (m * groups + 4096,), 187, device=device, dtype=torch.uint8
+    )
+    scale_backing[: m * groups] = (a_exp.T.contiguous() + 127).to(torch.uint8).flatten()
+    y_backing = torch.full(
+        (m * n + 4096,), float("nan"), device=device, dtype=torch.bfloat16
+    )
+    y_backing[m * n :] = -7.0
+    y = y_backing[: m * n].view(m, n)
+    actual = opus_gemm(
+        x_backing[: m * k].view(m, k),
+        shuffle_weight(w.to(torch.float8_e4m3fn), layout=(16, 16)),
+        y,
+        family="a8w8_blockscale_bpreshuffle",
+        layout="bpreshuffle",
+        kid=kid,
+        x_scale=scale_backing[: m * groups].view(groups, m).T,
+        w_scale=(b_exp + 127).to(torch.uint8),
+    )
+    torch.cuda.synchronize(device)
+    assert actual is y
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    assert (y_backing[m * n :] == -7.0).all().item(), "wrote past the last row of Y"
 
 
 @pytest.mark.parametrize(

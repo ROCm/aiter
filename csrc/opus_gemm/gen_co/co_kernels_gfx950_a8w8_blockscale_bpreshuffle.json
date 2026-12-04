@@ -11,7 +11,7 @@
         2,
         2
       ],
-      "variant": "pm1_sp16_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "variant": "sp16_u2_gm0_wide1_sl0_sched0_vf1",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -36,8 +36,7 @@
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
           "16",
-          "2",
-          "true"
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
@@ -47,7 +46,6 @@
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 16,
       "kid": 0
     },
     {
@@ -61,7 +59,7 @@
         2,
         2
       ],
-      "variant": "pm1_sp16_u2_gm0_wide0_sn0_sl0_sched0_vf1",
+      "variant": "sp16_u2_gm0_wide0_sl0_sched0_vf1",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -86,8 +84,7 @@
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
           "16",
-          "2",
-          "true"
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
@@ -97,7 +94,6 @@
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 16,
       "kid": 1
     },
     {
@@ -111,7 +107,7 @@
         2,
         2
       ],
-      "variant": "pm1_sp32_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "variant": "sp32_u2_gm0_wide1_sl0_sched0_vf1",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -136,8 +132,7 @@
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
           "32",
-          "2",
-          "true"
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
@@ -147,7 +142,6 @@
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 16,
       "kid": 2
     },
     {
@@ -161,7 +155,7 @@
         2,
         2
       ],
-      "variant": "pm1_sp32_u2_gm0_wide0_sn0_sl0_sched0_vf1",
+      "variant": "sp32_u2_gm0_wide0_sl0_sched0_vf1",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -186,8 +180,7 @@
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
           "32",
-          "2",
-          "true"
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
@@ -197,7 +190,6 @@
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 16,
       "kid": 3
     },
     {
@@ -211,7 +203,7 @@
         2,
         2
       ],
-      "variant": "pm1_sp64_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "variant": "sp64_u2_gm0_wide1_sl0_sched0_vf1",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -236,8 +228,7 @@
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
           "64",
-          "2",
-          "true"
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
@@ -247,7 +238,6 @@
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 16,
       "kid": 4
     },
     {
@@ -261,7 +251,7 @@
         2,
         2
       ],
-      "variant": "pm1_sp64_u2_gm0_wide0_sn0_sl0_sched0_vf1",
+      "variant": "sp64_u2_gm0_wide0_sl0_sched0_vf1",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -286,8 +276,7 @@
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
           "64",
-          "2",
-          "true"
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
@@ -297,7 +286,6 @@
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 16,
       "kid": 5
     },
     {
@@ -311,7 +299,7 @@
         2,
         2
       ],
-      "variant": "pm0_sp16_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "variant": "sp64_u2_gm16_wide1_sl0_sched0_vf1",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -331,24 +319,21 @@
         "-mllvm",
         "-enable-post-misched=0"
       ],
-      "pad_m": false,
       "wide_output": true,
       "traits": {
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
-          "16",
-          "2",
-          "false"
+          "64",
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
       "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 0>"
+        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>"
       ],
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 256,
       "kid": 6
     },
     {
@@ -362,7 +347,7 @@
         2,
         2
       ],
-      "variant": "pm0_sp16_u2_gm0_wide0_sn0_sl0_sched0_vf1",
+      "variant": "sp64_u2_gm16_wide0_sl0_sched0_vf1",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -382,24 +367,21 @@
         "-mllvm",
         "-enable-post-misched=0"
       ],
-      "pad_m": false,
       "max_k": null,
       "traits": {
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
-          "16",
-          "2",
-          "false"
+          "64",
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
       "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits>"
+        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, false, 16>"
       ],
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 256,
       "kid": 7
     },
     {
@@ -413,7 +395,7 @@
         2,
         2
       ],
-      "variant": "pm0_sp32_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "variant": "sp32_u2_gm4_wide0_sl0_sched0_vf1",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -433,24 +415,21 @@
         "-mllvm",
         "-enable-post-misched=0"
       ],
-      "pad_m": false,
-      "wide_output": true,
+      "max_k": null,
       "traits": {
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
           "32",
-          "2",
-          "false"
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
       "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 0>"
+        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, false, 4>"
       ],
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 256,
       "kid": 8
     },
     {
@@ -464,7 +443,7 @@
         2,
         2
       ],
-      "variant": "pm0_sp32_u2_gm0_wide0_sn0_sl0_sched0_vf1",
+      "variant": "sp64_u2_gm16_wide1_sl0_sched0_vf0",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -474,8 +453,6 @@
         "-mllvm",
         "--amdgpu-kernarg-preload-count=32",
         "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
         "--lsr-drop-solution=1",
         "-mllvm",
         "-amdgpu-early-inline-all=true",
@@ -484,24 +461,21 @@
         "-mllvm",
         "-enable-post-misched=0"
       ],
-      "pad_m": false,
-      "max_k": null,
+      "wide_output": true,
       "traits": {
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
-          "32",
-          "2",
-          "false"
+          "64",
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
       "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits>"
+        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>"
       ],
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 256,
       "kid": 9
     },
     {
@@ -515,7 +489,7 @@
         2,
         2
       ],
-      "variant": "pm0_sp64_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "variant": "sp32_u8_gm16_wide1_sl1_sched0_vf0",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -525,8 +499,6 @@
         "-mllvm",
         "--amdgpu-kernarg-preload-count=32",
         "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
         "--lsr-drop-solution=1",
         "-mllvm",
         "-amdgpu-early-inline-all=true",
@@ -535,1890 +507,12 @@
         "-mllvm",
         "-enable-post-misched=0"
       ],
-      "pad_m": false,
       "wide_output": true,
       "traits": {
         "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
         "args": [
           "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 0>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 10
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u2_gm0_wide0_sn0_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "max_k": null,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 11
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u2_gm16_wide1_sn0_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 12,
-      "supported_shapes": [
-        [
-          1280,
-          6144,
-          7168
-        ],
-        [
-          1280,
-          7168,
-          7168
-        ],
-        [
-          1280,
-          7168,
-          16384
-        ],
-        [
-          1536,
-          6144,
-          7168
-        ],
-        [
-          1536,
-          7168,
-          7168
-        ],
-        [
-          1536,
-          7168,
-          16384
-        ],
-        [
-          1792,
-          6144,
-          7168
-        ],
-        [
-          1792,
-          7168,
-          7168
-        ],
-        [
-          1792,
-          7168,
-          16384
-        ],
-        [
-          2048,
-          6144,
-          7168
-        ],
-        [
-          2048,
-          7168,
-          7168
-        ],
-        [
-          2048,
-          7168,
-          16384
-        ],
-        [
-          4096,
-          6144,
-          7168
-        ],
-        [
-          4096,
-          7168,
-          7168
-        ],
-        [
-          4096,
-          7168,
-          16384
-        ],
-        [
-          6144,
-          7168,
-          7168
-        ],
-        [
-          6144,
-          7168,
-          16384
-        ],
-        [
-          8192,
-          6144,
-          7168
-        ],
-        [
-          8192,
-          7168,
-          7168
-        ],
-        [
-          8192,
-          7168,
-          16384
-        ],
-        [
-          10240,
-          6144,
-          7168
-        ],
-        [
-          10240,
-          7168,
-          7168
-        ],
-        [
-          10240,
-          7168,
-          16384
-        ],
-        [
-          12288,
-          6144,
-          7168
-        ],
-        [
-          12288,
-          7168,
-          7168
-        ],
-        [
-          12288,
-          7168,
-          16384
-        ],
-        [
-          14336,
-          6144,
-          7168
-        ],
-        [
-          14336,
-          7168,
-          7168
-        ],
-        [
-          14336,
-          7168,
-          16384
-        ],
-        [
-          16384,
-          6144,
-          7168
-        ],
-        [
-          16384,
-          7168,
-          7168
-        ],
-        [
-          16384,
-          7168,
-          16384
-        ],
-        [
-          20480,
-          6144,
-          7168
-        ],
-        [
-          20480,
-          7168,
-          7168
-        ],
-        [
-          20480,
-          7168,
-          16384
-        ],
-        [
-          24576,
-          6144,
-          7168
-        ],
-        [
-          24576,
-          7168,
-          7168
-        ],
-        [
-          24576,
-          7168,
-          16384
-        ],
-        [
-          28672,
-          6144,
-          7168
-        ],
-        [
-          28672,
-          7168,
-          7168
-        ],
-        [
-          28672,
-          7168,
-          16384
-        ],
-        [
-          32768,
-          6144,
-          7168
-        ],
-        [
-          32768,
-          7168,
-          7168
-        ],
-        [
-          40960,
-          6144,
-          7168
-        ],
-        [
-          40960,
-          7168,
-          7168
-        ],
-        [
-          40960,
-          7168,
-          16384
-        ],
-        [
-          49152,
-          6144,
-          7168
-        ],
-        [
-          49152,
-          7168,
-          7168
-        ],
-        [
-          49152,
-          7168,
-          16384
-        ],
-        [
-          57344,
-          6144,
-          7168
-        ],
-        [
-          57344,
-          7168,
-          7168
-        ],
-        [
-          57344,
-          7168,
-          16384
-        ],
-        [
-          65536,
-          6144,
-          7168
-        ],
-        [
-          65536,
-          7168,
-          7168
-        ],
-        [
-          65536,
-          7168,
-          16384
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u2_gm16_wide0_sn0_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "max_k": null,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, false, 16>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 13,
-      "supported_shapes": [
-        [
-          1280,
-          6144,
-          7168
-        ],
-        [
-          1280,
-          7168,
-          7168
-        ],
-        [
-          1280,
-          7168,
-          16384
-        ],
-        [
-          1536,
-          6144,
-          7168
-        ],
-        [
-          1536,
-          7168,
-          7168
-        ],
-        [
-          1536,
-          7168,
-          16384
-        ],
-        [
-          1792,
-          6144,
-          7168
-        ],
-        [
-          1792,
-          7168,
-          7168
-        ],
-        [
-          1792,
-          7168,
-          16384
-        ],
-        [
-          2048,
-          6144,
-          7168
-        ],
-        [
-          2048,
-          7168,
-          7168
-        ],
-        [
-          2048,
-          7168,
-          16384
-        ],
-        [
-          4096,
-          6144,
-          7168
-        ],
-        [
-          4096,
-          7168,
-          7168
-        ],
-        [
-          4096,
-          7168,
-          16384
-        ],
-        [
-          6144,
-          7168,
-          7168
-        ],
-        [
-          6144,
-          7168,
-          16384
-        ],
-        [
-          8192,
-          6144,
-          7168
-        ],
-        [
-          8192,
-          7168,
-          7168
-        ],
-        [
-          8192,
-          7168,
-          16384
-        ],
-        [
-          10240,
-          6144,
-          7168
-        ],
-        [
-          10240,
-          7168,
-          7168
-        ],
-        [
-          10240,
-          7168,
-          16384
-        ],
-        [
-          12288,
-          6144,
-          7168
-        ],
-        [
-          12288,
-          7168,
-          7168
-        ],
-        [
-          12288,
-          7168,
-          16384
-        ],
-        [
-          14336,
-          6144,
-          7168
-        ],
-        [
-          14336,
-          7168,
-          7168
-        ],
-        [
-          14336,
-          7168,
-          16384
-        ],
-        [
-          16384,
-          6144,
-          7168
-        ],
-        [
-          16384,
-          7168,
-          7168
-        ],
-        [
-          16384,
-          7168,
-          16384
-        ],
-        [
-          20480,
-          6144,
-          7168
-        ],
-        [
-          20480,
-          7168,
-          7168
-        ],
-        [
-          20480,
-          7168,
-          16384
-        ],
-        [
-          24576,
-          6144,
-          7168
-        ],
-        [
-          24576,
-          7168,
-          7168
-        ],
-        [
-          24576,
-          7168,
-          16384
-        ],
-        [
-          28672,
-          6144,
-          7168
-        ],
-        [
-          28672,
-          7168,
-          7168
-        ],
-        [
-          28672,
-          7168,
-          16384
-        ],
-        [
-          32768,
-          6144,
-          7168
-        ],
-        [
-          32768,
-          7168,
-          7168
-        ],
-        [
-          40960,
-          6144,
-          7168
-        ],
-        [
-          40960,
-          7168,
-          7168
-        ],
-        [
-          40960,
-          7168,
-          16384
-        ],
-        [
-          49152,
-          6144,
-          7168
-        ],
-        [
-          49152,
-          7168,
-          7168
-        ],
-        [
-          49152,
-          7168,
-          16384
-        ],
-        [
-          57344,
-          6144,
-          7168
-        ],
-        [
-          57344,
-          7168,
-          7168
-        ],
-        [
-          57344,
-          7168,
-          16384
-        ],
-        [
-          65536,
-          6144,
-          7168
-        ],
-        [
-          65536,
-          7168,
-          7168
-        ],
-        [
-          65536,
-          7168,
-          16384
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u4_gm4_wide1_sn0_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "4",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 4>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 14,
-      "supported_shapes": [
-        [
-          14336,
-          2048,
-          7168
-        ],
-        [
-          16384,
-          2048,
-          7168
-        ],
-        [
-          40960,
-          1536,
-          7168
-        ],
-        [
-          49152,
-          1536,
-          7168
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u4_gm4_wide0_sn0_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "max_k": null,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "4",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, false, 4>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 15,
-      "supported_shapes": [
-        [
-          3072,
-          7168,
-          21504
-        ],
-        [
-          10240,
-          1536,
-          7168
-        ],
-        [
-          28672,
-          1536,
-          7168
-        ],
-        [
-          65536,
-          1536,
-          7168
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u4_gm16_wide1_sn0_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "4",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 16,
-      "supported_shapes": [
-        [
-          6144,
-          7168,
-          3072
-        ],
-        [
-          8192,
-          7168,
-          4096
-        ],
-        [
-          10240,
-          7168,
-          3072
-        ],
-        [
-          32768,
-          7168,
-          16384
-        ],
-        [
-          57344,
-          1536,
-          7168
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u4_gm16_wide0_sn0_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "max_k": null,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "4",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, false, 16>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 17,
-      "supported_shapes": [
-        [
-          8192,
-          7168,
-          2048
-        ],
-        [
-          8192,
-          7168,
-          3072
-        ],
-        [
-          16384,
-          7168,
-          4096
-        ],
-        [
-          28672,
-          7168,
-          3072
-        ],
-        [
-          32768,
-          7168,
-          4096
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm1_sp32_u2_gm4_wide0_sn0_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "max_k": null,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "32",
-          "2",
-          "true"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, false, 4>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 16,
-      "kid": 18,
-      "supported_shapes": [
-        [
-          1088,
-          7168,
-          4096
-        ],
-        [
-          1152,
-          7168,
-          4096
-        ],
-        [
-          1216,
-          7168,
-          4096
-        ],
-        [
-          1280,
-          7168,
-          4096
-        ],
-        [
-          1344,
-          7168,
-          4096
-        ],
-        [
-          1408,
-          7168,
-          4096
-        ],
-        [
-          1472,
-          7168,
-          4096
-        ],
-        [
-          1536,
-          7168,
-          4096
-        ],
-        [
-          1600,
-          7168,
-          4096
-        ],
-        [
-          1664,
-          7168,
-          4096
-        ],
-        [
-          1728,
-          7168,
-          4096
-        ],
-        [
-          1792,
-          7168,
-          4096
-        ],
-        [
-          1856,
-          7168,
-          4096
-        ],
-        [
-          1920,
-          7168,
-          4096
-        ],
-        [
-          1984,
-          7168,
-          4096
-        ],
-        [
-          2048,
-          7168,
-          4096
-        ],
-        [
-          4096,
-          7168,
-          4096
-        ],
-        [
-          6144,
-          7168,
-          4096
-        ],
-        [
-          8192,
-          7168,
-          4096
-        ],
-        [
-          10240,
-          7168,
-          4096
-        ],
-        [
-          12288,
-          7168,
-          4096
-        ],
-        [
-          14336,
-          7168,
-          4096
-        ],
-        [
-          16384,
-          7168,
-          4096
-        ],
-        [
-          20480,
-          7168,
-          4096
-        ],
-        [
-          24576,
-          7168,
-          4096
-        ],
-        [
-          28672,
-          7168,
-          4096
-        ],
-        [
-          40960,
-          7168,
-          4096
-        ],
-        [
-          49152,
-          7168,
-          4096
-        ],
-        [
-          57344,
-          7168,
-          4096
-        ],
-        [
-          65536,
-          7168,
-          4096
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm1_sp64_u4_gm4_wide0_sn0_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "max_k": null,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "4",
-          "true"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, false, 4>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 16,
-      "kid": 19,
-      "supported_shapes": [
-        [
-          1984,
-          7168,
-          16384
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u4_gm4_wide1_sn1536_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "4",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_static_shape_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 4>, 0, 1536>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 20,
-      "supported_shapes": [
-        [
-          10240,
-          1536,
-          7168
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u4_gm4_wide1_sn2048_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "4",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_static_shape_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 4>, 0, 2048>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 21,
-      "supported_shapes": [
-        [
-          14336,
-          2048,
-          7168
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u4_gm4_wide0_sn1536_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "max_k": null,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "4",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_static_shape_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, false, 4>, 0, 1536>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 22,
-      "supported_shapes": [
-        [
-          20480,
-          1536,
-          7168
-        ],
-        [
-          32768,
-          1536,
-          7168
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u2_gm0_wide0_sn7168_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "max_k": null,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_static_shape_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits>, 0, 7168>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 23,
-      "supported_shapes": [
-        [
-          1792,
-          7168,
-          3072
-        ],
-        [
-          2048,
-          7168,
-          2048
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u2_gm16_wide1_sn0_sl0_sched0_vf0",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 24,
-      "supported_shapes": [
-        [
-          6144,
-          7168,
-          2048
-        ],
-        [
-          6144,
-          7168,
-          3072
-        ],
-        [
-          6144,
-          7168,
-          4096
-        ],
-        [
-          8192,
-          7168,
-          4096
-        ],
-        [
-          10240,
-          7168,
-          3072
-        ],
-        [
-          10240,
-          7168,
-          4096
-        ],
-        [
-          16384,
-          7168,
-          3072
-        ],
-        [
-          20480,
-          7168,
-          4096
-        ],
-        [
-          24576,
-          1536,
-          7168
-        ],
-        [
-          24576,
-          7168,
-          4096
-        ],
-        [
-          28672,
-          7168,
-          4096
-        ],
-        [
-          32768,
-          7168,
-          3072
-        ],
-        [
-          32768,
-          7168,
-          4096
-        ],
-        [
-          40960,
-          7168,
-          4096
-        ],
-        [
-          49152,
-          7168,
-          4096
-        ],
-        [
-          57344,
-          1536,
-          7168
-        ],
-        [
-          57344,
-          7168,
-          4096
-        ],
-        [
-          65536,
-          7168,
-          4096
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm1_sp64_u2_gm0_wide0_sn0_sl0_sched2_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "max_k": null,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "true"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_pin_schedule_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits>, 2, 2>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 0,
-      "m_align": 16,
-      "kid": 25,
-      "supported_shapes": [
-        [
-          1920,
-          7168,
-          16384
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u8_gm16_wide1_sn0_sl0_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_pin_schedule_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>, 8, 0>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 26,
-      "supported_shapes": [
-        [
-          16384,
-          6144,
-          7168
-        ],
-        [
-          65536,
-          7168,
-          3072
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u8_gm16_wide1_sn0_sl0_sched0_vf0",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_pin_schedule_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>, 8, 0>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 27,
-      "supported_shapes": [
-        [
-          20480,
-          7168,
-          3072
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp32_u8_gm16_wide1_sn0_sl1_sched0_vf0",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
+          "2"
         ]
       },
       "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
@@ -2428,313 +522,7 @@
       "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
       "pin_variant": true,
       "pin_mask": 3,
-      "m_align": 256,
-      "kid": 28,
-      "supported_shapes": [
-        [
-          32768,
-          6144,
-          7168
-        ],
-        [
-          40960,
-          7168,
-          3072
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp32_u8_gm16_wide1_sn0_sl2_sched0_vf0",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_pin_scale_traits<opus_gemm_bpreshuffle_pin_schedule_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>, 8, 0>, 32, 2>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 29,
-      "supported_shapes": [
-        [
-          16384,
-          7168,
-          4096
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u8_gm16_wide1_sn0_sl2_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_pin_scale_traits<opus_gemm_bpreshuffle_pin_schedule_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>, 8, 0>, 64, 2>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 30,
-      "supported_shapes": [
-        [
-          10240,
-          7168,
-          4096
-        ],
-        [
-          40960,
-          6144,
-          7168
-        ],
-        [
-          57344,
-          6144,
-          7168
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp64_u8_gm16_wide1_sn0_sl2_sched0_vf0",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_pin_scale_traits<opus_gemm_bpreshuffle_pin_schedule_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>, 8, 0>, 64, 2>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 31,
-      "supported_shapes": [
-        [
-          32768,
-          6144,
-          7168
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm1_sp64_u2_gm0_wide0_sn0_sl2_sched0_vf1",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "max_k": null,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "true"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_pin_scale_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits>, 64, 2, 2>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 16,
-      "kid": 32,
-      "supported_shapes": [
-        [
-          1920,
-          7168,
-          3072
-        ]
-      ]
-    },
-    {
-      "pipeline": "pin_agpr",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "variant": "pm0_sp32_u2_gm16_wide1_sn0_sl2_sched0_vf0",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "pad_m": false,
-      "wide_output": true,
-      "traits": {
-        "name": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits",
-        "args": [
-          "64",
-          "2",
-          "false"
-        ]
-      },
-      "body_func": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr",
-      "body_args": [
-        "opus_gemm_bpreshuffle_pin_scale_traits<opus_gemm_bpreshuffle_pin_scale_traits<opus_gemm_bpreshuffle_pin_schedule_traits<opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits<CoTraits, opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile, opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds, false, true, 16>, 8, 0>, 64, 2>, 32, 2, 2>"
-      ],
-      "pipeline_header": "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
-      "pin_variant": true,
-      "pin_mask": 3,
-      "m_align": 256,
-      "kid": 33,
-      "supported_shapes": [
-        [
-          12288,
-          7168,
-          4096
-        ]
-      ]
+      "kid": 10
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -2797,7 +585,7 @@
       "grid_layout": "xcd",
       "pin_variant": true,
       "pin_mask": 1,
-      "kid": 34
+      "kid": 11
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -2860,7 +648,7 @@
       "grid_layout": "linear",
       "pin_variant": true,
       "pin_mask": 1,
-      "kid": 35
+      "kid": 12
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -2923,7 +711,7 @@
       "grid_layout": "linear",
       "pin_variant": true,
       "pin_mask": 1,
-      "kid": 36
+      "kid": 13
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -2986,7 +774,7 @@
       "grid_layout": "linear",
       "pin_variant": true,
       "pin_mask": 4,
-      "kid": 37
+      "kid": 14
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -3049,7 +837,7 @@
       "grid_layout": "linear",
       "pin_variant": true,
       "pin_mask": 1,
-      "kid": 38
+      "kid": 15
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -3112,7 +900,7 @@
       "grid_layout": "linear",
       "pin_variant": true,
       "pin_mask": 4,
-      "kid": 39
+      "kid": 16
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -3175,7 +963,7 @@
       "grid_layout": "linear",
       "pin_variant": true,
       "pin_mask": 5,
-      "kid": 40
+      "kid": 17
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -3238,7 +1026,7 @@
       "grid_layout": "linear",
       "pin_variant": true,
       "pin_mask": 1,
-      "kid": 41
+      "kid": 18
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -3301,7 +1089,7 @@
       "grid_layout": "linear",
       "pin_variant": true,
       "pin_mask": 5,
-      "kid": 42
+      "kid": 19
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -3364,7 +1152,7 @@
       "grid_layout": "linear",
       "pin_variant": true,
       "pin_mask": 1,
-      "kid": 43
+      "kid": 20
     },
     {
       "pipeline": "prefetch_b_vgpr",
@@ -3427,7 +1215,7 @@
       "grid_layout": "xcd",
       "pin_variant": true,
       "pin_mask": 0,
-      "kid": 44
+      "kid": 21
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -3492,7 +1280,7 @@
       "pin_variant": true,
       "pin_mask": 4,
       "traits_header": "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh",
-      "kid": 45
+      "kid": 22
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -3557,7 +1345,7 @@
       "pin_variant": true,
       "pin_mask": 1,
       "traits_header": "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh",
-      "kid": 46
+      "kid": 23
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -3623,7 +1411,7 @@
       "pin_variant": true,
       "pin_mask": 1,
       "traits_header": "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh",
-      "kid": 47
+      "kid": 24
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -3689,7 +1477,7 @@
       "pin_variant": true,
       "pin_mask": 1,
       "traits_header": "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh",
-      "kid": 48
+      "kid": 25
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -3755,7 +1543,7 @@
       "pin_variant": true,
       "pin_mask": 4,
       "traits_header": "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh",
-      "kid": 49
+      "kid": 26
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -3821,7 +1609,7 @@
       "pin_variant": true,
       "pin_mask": 1,
       "traits_header": "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh",
-      "kid": 50
+      "kid": 27
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -3887,7 +1675,7 @@
       "pin_variant": true,
       "pin_mask": 4,
       "traits_header": "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh",
-      "kid": 51
+      "kid": 28
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -3953,7 +1741,7 @@
       "pin_variant": true,
       "pin_mask": 5,
       "traits_header": "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh",
-      "kid": 52
+      "kid": 29
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -4018,7 +1806,7 @@
       "pin_variant": true,
       "pin_mask": 1,
       "traits_header": "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh",
-      "kid": 53
+      "kid": 30
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -4086,7 +1874,7 @@
       "grid_layout": "xcd",
       "pin_variant": true,
       "pin_mask": 0,
-      "kid": 54
+      "kid": 31
     },
     {
       "pipeline": "prefetch_b_vgpr_overlap",
@@ -4150,7 +1938,7 @@
       "grid_layout": "xcd",
       "pin_variant": true,
       "pin_mask": 0,
-      "kid": 55
+      "kid": 32
     }
   ]
 }

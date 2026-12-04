@@ -601,6 +601,11 @@ __device__ __forceinline__ void bulk_panel_body(opus_gemm_blockscale_mxscale_bpr
                 ? scale_col * args.stride_sfa + row + scale_row
                 : (SC - 1) * args.stride_sfa + M;
             sfa_panel_raw[pass] = load<T::VEC_SCALE_A>(g_sfa, offset);
+            if (M & 3) {
+                const int end = (SC - 1) * args.stride_sfa + M;
+                patch_x_scale_tail<T::VEC_SCALE_A>(sfa_panel_raw[pass], offset, end,
+                    load_x_scale_last_bytes(g_sfa, end));
+            }
         });
         auto* sbdst = arena + T::OFF_SB + u_ssfb(wave_id, 0, 0);
         if constexpr (T::SB_SLOTS) {

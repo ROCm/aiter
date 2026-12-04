@@ -480,9 +480,6 @@ class OpusGemmInstance:
     @property
     def m_align(self) -> int:
         """M multiple enforced by the generated launcher (1 means tail-safe)."""
-        if self.kernel_tag == "a8w8_blockscale_mxscale_gemm_bpreshuffle":
-            entry = self.bpreshuffle_co or self.bpreshuffle_entry or {}
-            return entry.get("m_align", 64 if self.pad_m else self.B_M)
         mult = _BMM_M_ALIGN_TILES.get(self.kernel_tag)
         if mult is not None:
             return self.B_M * mult if mult else 1
@@ -2905,7 +2902,7 @@ a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list = {}
 
 def _bpreshuffle_name(config_name):
     # Omit only these default tail fields; keep geometry and nondefault policies.
-    defaults = {"sn0", "sl0", "sched0", "compact0", "aheadauto", "out0"}
+    defaults = {"sl0", "sched0", "compact0", "aheadauto", "out0"}
     return "_".join(part for part in config_name.split("_") if part not in defaults)
 
 
@@ -2986,8 +2983,8 @@ def _bpreshuffle_instance(
         cachectl_b=cb if co is None else -1,
         arch_prefix="gfx950",
         direct_only=split == 1,
-        pad_m=co.get("pad_m", True) if co is not None else True,
-        has_oob=co.get("pad_m", True) if co is not None else True,
+        pad_m=True,
+        has_oob=True,
         max_k=co.get("max_k", 16384) if co is not None else max_k,
         max_m=max_m,
         max_tensor_bytes=(
@@ -3044,17 +3041,12 @@ def _load_gfx950_co_kernels(path, require_image=True):
         )
         entry.setdefault("launch_bounds", [entry["block_size"], 1])
         entry["device_flags"] = list(entry["device_flags"])
-        if "launches" in entry:
-            entry["supported_shapes"] = sorted(
-                list(map(int, shape.split(","))) for shape in entry["launches"]
-            )
         entries[kid] = entry
     image_configs = {}
     families = {
         "pin_agpr": "4wave_pin_agpr_co",
         "prefetch_b_vgpr": "b_vgpr_co",
         "prefetch_b_vgpr_overlap": "b_vgpr_overlap_co",
-        "pingpong_lds": "m_repeat_co",
     }
     for entry in entries.values():
         fields = (
@@ -3255,7 +3247,6 @@ def _bpreshuffle_b_jit_instance(bk, config, publish=None):
         entry["traits_header"] = (
             "gfx950/opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh"
         )
-    entry["m_align"] = 16
     return _bpreshuffle_instance(bm, bn, bk, 1, wn, wg, ca, cb, entry=entry)
 
 
@@ -3581,11 +3572,6 @@ def _direct_b_jit_instances():
         entry = {
             "traits": _bpreshuffle_cpp_traits(_B_PREFIX + "direct_b_traits", args),
             "pipeline": "direct_b",
-            "m_align": (
-                16
-                if vec == 4 and (cb == 2 or (bm >= 96 and (ca, cb) == (17, 1)))
-                else max(4, vec)
-            ),
             "pad_n": False,
             "split_k": split,
         }
@@ -3702,7 +3688,6 @@ def _staged_b_jit_instances():
         entry = {
             "traits": _bpreshuffle_cpp_traits(_B_PREFIX + "staged_b_traits", values),
             "pipeline": "staged_b",
-            "m_align": 1,
             "pad_n": False,
             "split_k": split,
         }
@@ -3852,7 +3837,6 @@ def _bpreshuffle_jit_instances():
                 f"sp{panel}_gm{gm}_gn{gn}_ca{ca}cb{cb}_frag{int(fragments)}_bound{int(bounded)}",
             ),
             "grid_layout": "n_m",
-            "m_align": 16,
         }
         yield kid, _bpreshuffle_instance(
             bm, bn, 128, wm, 2, ca=ca, cb=cb, entry=entry, max_k=panel * 128
@@ -3902,10 +3886,6 @@ def bpreshuffle_workspace_bytes(instance, m, n, k):
 def a8w8_mxscale_bpreshuffle_supports_shape(instance, m, n, k):
     entry = instance.bpreshuffle_entry or {}
     split = entry.get("split_k", 1)
-    if instance.bpreshuffle_co is not None:
-        shapes = instance.bpreshuffle_co.get("supported_shapes")
-        if shapes is not None:
-            return [m, n, k] in shapes
     if (
         min(m, n, k) <= 0
         or m % instance.m_align
