@@ -122,20 +122,28 @@ def gemm_a16w16_tdm(
     all_activated = swiglu and swiglu_col == 0
     out_n = swiglu_col if swiglu else n
     if swiglu:
-        if (
-            not interleave
-            or split_k != 1
-            or bias is not None
-            or swiglu_col % block_n
-            or n % block_n
-            or not 0 <= swiglu_col < n
-            or (out is None) != all_activated
-            or out2 is None
-            or out2.shape != (m, (n - swiglu_col) // 2)
-            or out2.dtype != a.dtype
-            or out2.device != a.device
-        ):
-            raise ValueError("unsupported swiglu epilogue configuration")
+        if not interleave:
+            raise ValueError("swiglu epilogue requires interleave=True")
+        if split_k != 1:
+            raise ValueError("swiglu epilogue requires split_k == 1")
+        if bias is not None:
+            raise ValueError("swiglu epilogue does not support bias")
+        if n % block_n:
+            raise ValueError("swiglu epilogue requires N to be a multiple of block_n")
+        if not 0 <= swiglu_col < n:
+            raise ValueError("swiglu_col out of range")
+        if swiglu_col % block_n:
+            raise ValueError("swiglu_col must be a multiple of block_n")
+        if (out is None) != all_activated:
+            raise ValueError(
+                "out must be None at swiglu_col == 0 and required otherwise"
+            )
+        if out2 is None:
+            raise ValueError("swiglu epilogue requires out2")
+        if out2.shape != (m, (n - swiglu_col) // 2):
+            raise ValueError("out2 must be [M, (N - swiglu_col) / 2]")
+        if out2.dtype != a.dtype or out2.device != a.device:
+            raise ValueError("out2 must match the input dtype and device")
     elif out2 is not None:
         raise ValueError("out2 requires swiglu_col")
     if all_activated:
