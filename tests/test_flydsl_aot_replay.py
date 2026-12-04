@@ -648,6 +648,127 @@ def test_4wave_mxfp8_csv_rows_reach_flydsl_through_public_replay(tmp_path):
     assert result.returncode == 0, result.stderr[-4000:]
 
 
+def test_opus_mxscale_bpreshuffle_rows_prebuild_flydsl_fallback_at_unaligned_m(
+    tmp_path,
+):
+    """An OPUS row in a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm (e.g.
+    M=16384 with pm0/m_align=256) runs OPUS at M=16384 (0 FlyDSL kernels), but
+    a padded-M lookup at an unaligned M such as 8193 hits that row, fails the
+    OPUS shape check, and falls back to FlyDSL bmm_a8w8_mxscale_gfx950. AOT
+    must emit the OPUS row and scan its [m_low, M) range so that fallback
+    kernel is prebuilt."""
+    from aiter.aot.flydsl.common import replay_env
+
+    source = (
+        _REPO_ROOT
+        / "aiter/configs/model_configs/dsv4_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    )
+    with source.open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        rows = [
+            row
+            for row in reader
+            if row["gfx"] == "gfx950"
+            and row["N"] == "2048"
+            and row["K"] == "7168"
+            and row["M"] in ("8192", "16384")
+        ]
+        fieldnames = reader.fieldnames
+    assert [row["M"] for row in rows] == ["8192", "16384"]
+    assert all(row["libtype"] == "opus" for row in rows)
+
+    path = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    code = (
+        "import sys\n"
+        "from aiter.aot.flydsl import gemm, replay\n"
+        "from aiter.aot.flydsl.dry_run import dry_run\n"
+        "jobs = gemm.parse_csv(sys.argv[1])\n"
+        "assert [j['m'] for j in jobs] == [8192, 16384], jobs\n"
+        "job = jobs[1]\n"
+        "assert job['m_low'] == 8193, job\n"
+        "assert job['x_block'] == 128, job\n"
+        "assert gemm.scans(job) is True\n"
+        "assert replay._scans(gemm, job) is True\n"
+        "assert gemm.scans({'table': 'a8w8_bpreshuffle_tuned_gemm', 'gfx': 'gfx950'}) is False\n"
+        "with dry_run('gfx950', 256, python_ops=True):\n"
+        "    with replay.identified_kernels() as at_16384:\n"
+        "        gemm.replay(job)\n"
+        "    assert at_16384 == set(), f'expected OPUS at M=16384, got {at_16384}'\n"
+        "    with replay.identified_kernels() as at_8193:\n"
+        "        gemm.replay({**job, 'm': 8193})\n"
+        "    assert at_8193, 'expected FlyDSL bmm fallback at M=8193'\n"
+        "    sizes = list(replay._scan_sizes(gemm, job, job['m_low']))\n"
+        "    found = replay._kernel_sets(gemm, job, sizes)\n"
+        "    assert frozenset(at_8193) in found, (\n"
+        "        f'scan missed M=8193 fallback {at_8193}; found={found}'\n"
+        "    )\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(path)],
+        cwd=_REPO_ROOT,
+        env={
+            **replay_env("gfx950"),
+            "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE": str(path),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+
+
+def test_replay_batch_scans_when_module_declares_scans_for_all_rows_job(monkeypatch):
+    """A job whose high M runs another backend (empty FlyDSL kernel set) and
+    whose interior oscillates with a FlyDSL fallback (e.g. aligned M -> OPUS,
+    unaligned M -> FlyDSL bmm, low M -> FlyDSL 8-wave) must be scanned rather
+    than bisected, because bisection stops when high is empty."""
+    replayed_ms = []
+
+    def fake_replay_job(module, job, probe=False):
+        m = job["m"]
+        replayed_ms.append(m)
+        if m == 10240 or m % 16 == 0:
+            return {"m": m, "kernels": 0}, frozenset()
+        if m < 10113:
+            return {"m": m, "kernels": 1}, frozenset({"k_8wave"})
+        return {"m": m, "kernels": 1}, frozenset({"k_bmm_fallback"})
+
+    def fake_kernel_sets(module, job, sizes):
+        out = {}
+        for m in sizes:
+            _, ks = fake_replay_job(module, {**job, "m": m}, probe=True)
+            out.setdefault(ks, m)
+        return out
+
+    fake_mod = SimpleNamespace(
+        AOT_ARCH_DEFAULT="gfx950",
+        SCAN_ARCHS=("gfx1250",),
+        scans=lambda job: True,
+        scan_sizes=lambda job, low: [8193, 10112, 10113, 10128, 10239],
+    )
+    monkeypatch.setattr(replay.importlib, "import_module", lambda _name: fake_mod)
+    monkeypatch.setattr(replay, "replay_job", fake_replay_job)
+    monkeypatch.setattr(replay, "_kernel_sets", fake_kernel_sets)
+
+    job = {
+        "kernel_name": "opus",
+        "gfx": "gfx950",
+        "cu_num": 256,
+        "m": 10240,
+        "m_low": 8193,
+    }
+    batch = replay._replay_batch("fake_mod", [job], "opus")
+    probed_ms = {p["m"] for p in batch["probes"]}
+    # Both the gl=1 8-wave kernel (8193) and the OPUS-rejection bmm fallback (10113)
+    # are replayed; aligned OPUS M (10128) has empty kernel set and is skipped.
+    assert probed_ms == {8193, 10113}, probed_ms
+
+
 def test_gemm_jobs_of_a_shape_share_its_tuned_sizes():
     """A table of n rows per shape must not hold n**2 tuned sizes: every
     replay process holds the jobs, and every worker forked from it."""

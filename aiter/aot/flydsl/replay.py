@@ -411,14 +411,17 @@ def _scan(module: Any, job: dict, low: int, built: frozenset) -> list[dict]:
     return probes
 
 
-def _scans(module: Any, arch: str) -> bool:
-    return arch in getattr(module, "SCAN_ARCHS", ())
+def _scans(module: Any, job: dict) -> bool:
+    scans = getattr(module, "scans", None)
+    if scans is not None:
+        return bool(scans(job))
+    return job_arch(job, _default_arch(module)) in getattr(module, "SCAN_ARCHS", ())
 
 
 def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
     """Replay each job at its size, then the smaller sizes it serves: every
-    one of them identified where the module scans the job's arch
-    (``SCAN_ARCHS``), else the smallest, bisecting between the two where they
+    one of them identified where the module scans the job (``scans(job)`` or
+    ``SCAN_ARCHS``), else the smallest, bisecting between the two where they
     request different kernels."""
     module = importlib.import_module(module_name)
     results, probes = [], []
@@ -429,7 +432,7 @@ def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
         low_m = job.get("m_low")
         if low_m is None or low_m >= job["m"] or high is None:
             continue
-        if _scans(module, job_arch(job, _default_arch(module))):
+        if _scans(module, job):
             probes += _scan(module, job, low_m, high)
             continue
         low_result, low = replay_job(module, {**job, "m": low_m}, probe=True)

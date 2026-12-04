@@ -350,6 +350,7 @@ TABLES = (
         "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE",
         ("gfx", "cu_num", "N", "K", "w_scale_block"),
         _a8w8_blockscale_mxscale_bpreshuffle,
+        all_rows=True,
     ),
     Table(
         "batched_gemm_a8w8_blockscale_mxscale_bpreshuffle_tuned",
@@ -495,6 +496,17 @@ def _tiling(kernel_name: str) -> tuple[int, int]:
     return (int(match[1]), int(match[2])) if match else (0, 0)
 
 
+def scans(job: dict) -> bool:
+    """Whether ``job``'s M range is scanned at :func:`scan_sizes` instead of
+    bisected: archs in ``SCAN_ARCHS``, and ``all_rows`` tables whose
+    non-FlyDSL rows (e.g. OPUS with ``m_align > 1``) alternate with FlyDSL
+    fallback kernels as M varies, breaking bisection's monotonicity assumption."""
+    return (
+        _replay.job_arch(job, AOT_ARCH_DEFAULT) in SCAN_ARCHS
+        or _TABLES[job["table"]].all_rows
+    )
+
+
 def scan_sizes(job: dict, low: int) -> list[int]:
     """The M in [low, job's M) where the runtime's kernel choice can change."""
     from aiter.ops.gemm_op_common import get_padded_m
@@ -519,8 +531,17 @@ def scan_sizes(job: dict, low: int) -> list[int]:
             if tile_m:
                 window = math.lcm(*range(1, cluster_m + 1))
                 sizes |= _tile_sizes(start, end, tile_m, window)
-        # The heuristics pick where no row is found, or a found row may not launch.
-        if not hits or _TABLES[job["table"]].all_rows:
+        # The heuristics pick where no row is found, or a found row may not launch
+        # (e.g. an OPUS row rejecting unaligned M, or an a4w4 row). A gfx1250
+        # WMMA row already carries its own (tile_m, cluster_m) above and does not
+        # need the heuristic sweep when present.
+        if not hits or (
+            _TABLES[job["table"]].all_rows
+            and (
+                not all(tile_m for tile_m, _ in hits)
+                or job["table"] == "a4w4_mxscale_bpreshuffle_tuned_gemm"
+            )
+        ):
             sizes |= _heuristic_sizes(start, end)
     return sorted(size for size in sizes if low <= size < high)
 
