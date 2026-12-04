@@ -1,4 +1,5 @@
-#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """ar2s MXFP8 output vs per_1x32_mx_quant_hip of its bf16 output, with an all-zero row, on 4x
 gfx1250 (TP4, hidden 6144): the E4M3 and E8M0 bytes must agree, the all-zero row's scale bytes
 being 85 (the quantizers' amax floor, aiter::kAmaxFloor), replicated and sequence-parallel.

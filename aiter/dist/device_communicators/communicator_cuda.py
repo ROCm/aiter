@@ -90,13 +90,17 @@ _AR2S_RMS_MAX_TOTAL_BYTES = 288 << 20
 try:
     from aiter.ops.flydsl.moe_deferred_tail import (
         has_deferred_moe_tail as _has_deferred_tail,
+    )
+    from aiter.ops.flydsl.moe_deferred_tail import (
         materialize_deferred_moe_tail as _materialize_deferred_tail,
+    )
+    from aiter.ops.flydsl.moe_deferred_tail import (
         take_deferred_moe_tail as _take_deferred_tail,
     )
 except ImportError:  # pragma: no cover - no FlyDSL
-    _has_deferred_tail = lambda: False  # noqa: E731
-    _materialize_deferred_tail = lambda x=None: None  # noqa: E731
-    _take_deferred_tail = lambda x: None  # noqa: E731
+    _has_deferred_tail = lambda: False
+    _materialize_deferred_tail = lambda x=None: None
+    _take_deferred_tail = lambda x: None
 
 
 def _take_tail(input_):

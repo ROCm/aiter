@@ -30,10 +30,10 @@ import torch
 
 __all__ = [
     "MoeDeferredTail",
+    "has_deferred_moe_tail",
+    "materialize_deferred_moe_tail",
     "moe_defer_tail",
     "take_deferred_moe_tail",
-    "materialize_deferred_moe_tail",
-    "has_deferred_moe_tail",
 ]
 
 
@@ -44,13 +44,13 @@ class MoeDeferredTail:
     the stream producing ``addend``) must run before any launch that reads it."""
 
     __slots__ = (
-        "out",
-        "grouped_out",
-        "topids_to_rows",
-        "gather_w",
         "addend",
-        "scale",
         "before",
+        "gather_w",
+        "grouped_out",
+        "out",
+        "scale",
+        "topids_to_rows",
     )
 
     def __init__(
@@ -71,9 +71,9 @@ class MoeDeferredTail:
 
     def materialize(self) -> torch.Tensor:
         """Run the skipped gather-reduce into ``out`` (on the current stream)."""
-        from aiter.ops.flydsl.grouped_moe_gfx1250 import flydsl_moe_gather_reduce
-
         import traceback
+
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import flydsl_moe_gather_reduce
 
         caller = " <- ".join(
             f"{fr.name}" for fr in traceback.extract_stack(limit=6)[:-1][::-1]

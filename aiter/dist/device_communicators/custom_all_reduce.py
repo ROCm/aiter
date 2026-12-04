@@ -2225,9 +2225,8 @@ class CustomAllreduce:
         gather-reduce launch it skips) instead of reading them. Same returns; None when the
         tail's operands do not fit the kernel (the caller materializes it). Runs tail.before
         first (the join of the stream producing its addend)."""
-        from aiter.utility.dtypes import fp8_e8m0
-
         from aiter.ops.flydsl.moe_deferred_tail import _log_once
+        from aiter.utility.dtypes import fp8_e8m0
 
         operands = tail.k5_operands()
         if operands is None:

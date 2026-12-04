@@ -1,4 +1,5 @@
-#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """TP4 test + benchmark of the gfx1250 pushed two-shot AR + RMSNorm (ar2s_rms_ex), hidden 6144, Gemma norm.
 
 Modes against the bf16 path (ar2s AR + residual add + RMSNorm, then per_1x32_mx_quant_hip for the
@@ -22,6 +23,7 @@ usage (4 GPUs): python3 test_ar2s_rms_gfx1250.py \
 import argparse
 import os
 import statistics
+from functools import partial
 
 import torch
 import torch.distributed as dist
@@ -123,10 +125,9 @@ def worker(rank, port, args, q):
         g = torch.cuda.CUDAGraph()
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
-            with torch.cuda.graph(g, stream=s):
-                for _ in range(iters):
-                    fn()
+        with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+            for _ in range(iters):
+                fn()
         torch.cuda.current_stream().wait_stream(s)
         torch.cuda.synchronize()
         ts = []
@@ -197,7 +198,7 @@ def worker(rank, port, args, q):
             o_api, r_api = tensor_model_parallel_sp_fused_allreduce_rmsnorm(
                 x, rin, w, EPS, gemma_norm=True
             )
-            q_api, r_api8, s_api = (
+            q_api, _r_api8, s_api = (
                 tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant(
                     x, rin, w, EPS, gemma_norm=True
                 )
@@ -214,16 +215,18 @@ def worker(rank, port, args, q):
                 )
             else:  # the replicated ops: whole residual; compare against themselves called directly
                 from aiter.dist.communication_op import (
+                    tensor_model_parallel_all_reduce,
                     tensor_model_parallel_fused_allreduce_rmsnorm,
                     tensor_model_parallel_fused_allreduce_rmsnorm_mxfp8_quant,
-                    tensor_model_parallel_all_reduce,
                 )
 
                 o2, r2 = tensor_model_parallel_fused_allreduce_rmsnorm(
                     x, res, w, EPS, gemma_norm=True
                 )
-                q2, r28, s2 = tensor_model_parallel_fused_allreduce_rmsnorm_mxfp8_quant(
-                    x, res, w, EPS, gemma_norm=True
+                q2, _r28, s2 = (
+                    tensor_model_parallel_fused_allreduce_rmsnorm_mxfp8_quant(
+                        x, res, w, EPS, gemma_norm=True
+                    )
                 )
                 a2 = tensor_model_parallel_all_reduce(x) + res
                 chk["api"] = (
@@ -246,10 +249,10 @@ def worker(rank, port, args, q):
             nbytes = n * H * 2
             iters = max(3, min(50, int(2e8 // max(nbytes, 1))))
             for name in names:
-                row[name] = round(time_eager(lambda: modes[name](x, res), iters), 1)
+                row[name] = round(time_eager(partial(modes[name], x, res), iters), 1)
                 if args.graph:
                     row[name + "_g"] = round(
-                        time_graph(lambda: modes[name](x, res), min(iters, 10)), 1
+                        time_graph(partial(modes[name], x, res), min(iters, 10)), 1
                     )
         results.append(row)
         if rank == 0:
