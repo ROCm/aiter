@@ -37,10 +37,11 @@ A stamp in the cache directory records a shape that was warmed up, under the
 toolchain fingerprint and a hash of the table, of the aiter sources a replay
 runs and of the variables the AOT caches declare: another process, or a later
 run, skips it until one of them changes. Processes take one file lock per
-cache directory, so ranks that start together run one replay at a time, and
-a rank that waited finds the stamp. The replay runs beside a process that
-serves, so it does not take a build's worker budget: a quarter of the CPUs,
-at most 32 workers (``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count).
+cache directory, so ranks that start together run one replay at a time: a
+shape is replayed by one of them, and the others go on as soon as its stamp
+is there. The replay runs beside a process that
+serves, so it does not take a build's worker budget: half of the CPUs, at
+most 64 workers (``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count).
 
 Nothing here raises: a replay that fails or times out
 (``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`` seconds, default 1800) logs a warning
@@ -53,6 +54,7 @@ process and a process that may not build at run time
 
 from __future__ import annotations
 
+import fcntl
 import functools
 import hashlib
 import logging
@@ -69,8 +71,12 @@ ENV = "AITER_FLYDSL_AOT_WARM_UP"
 _TIMEOUT_ENV = "AITER_FLYDSL_AOT_WARM_UP_TIMEOUT"
 _JOBS_ENV = "AITER_FLYDSL_AOT_WARM_UP_JOBS"
 # Worker processes of a warm-up's replay, unless ``_JOBS_ENV`` names another
-# count: a quarter of the CPUs, and no more than this.
-_MAX_WORKERS = 32
+# count: half of the CPUs, and no more than this. A shape has some tens of
+# kernels, so more would idle: its replay is a few seconds of starting and
+# then as long as its slowest kernel takes to build.
+_MAX_WORKERS = 64
+# How often a process that waits for another's replay looks for its stamp.
+_LOCK_POLL_SECONDS = 0.2
 
 _done: set = set()
 _lock = threading.Lock()
@@ -80,14 +86,13 @@ def _workers() -> int:
     """Worker processes of a warm-up's replay. A build's replay takes every
     CPU it may; this one runs beside the process that waits for it, the other
     ranks loading their weights and whatever else the host serves, so it
-    takes a quarter of the CPUs this process may use, at most
-    ``_MAX_WORKERS``. ``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count;
+    takes half of the CPUs this process may use, at most ``_MAX_WORKERS``. ``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count;
     ``AITER_MAX_JOBS``, where it is lower, still bounds it."""
     try:
         cpus = len(os.sched_getaffinity(0))
     except AttributeError:  # not on this platform
         cpus = os.cpu_count() or 1
-    workers = min(_MAX_WORKERS, cpus // 4)
+    workers = min(_MAX_WORKERS, cpus // 2)
     for name, bound in ((_JOBS_ENV, False), ("AITER_MAX_JOBS", True)):
         try:
             value = int(os.environ[name])
@@ -177,7 +182,7 @@ def warm_up(module_name: str, csv_path: str, gfx=None, cu_num=None, **cells) -> 
 def _warm_up(module_name: str, csv_path: str, gfx, cu_num, shape: tuple) -> bool:
     from flydsl.utils import env as fly_env
 
-    from .aot_cache import _cu_num, _file_lock, _target_arch
+    from .aot_cache import _cu_num, _target_arch
 
     if fly_env.compile.compile_only:
         return False
@@ -191,10 +196,24 @@ def _warm_up(module_name: str, csv_path: str, gfx, cu_num, shape: tuple) -> bool
         return True
     # One lock for every warm-up of this cache directory, so that ranks that
     # meet different shapes first run their replays in turn, not side by
-    # side: each replay has its own workers (``_workers``).
-    with _file_lock(stamp.parent / "warm_up.lock"):
-        if not _stamped(stamp):  # else another process ran it meanwhile
-            _replay(module_name, csv_path, arch, only, stamp)
+    # side: each replay has its own workers (``_workers``). A process that
+    # waits looks for its shape's stamp meanwhile: the shape another process
+    # is warming up is settled when that replay ends, not when every replay
+    # queued before this one has.
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    with open(stamp.parent / "warm_up.lock", "a") as lock:
+        while not _stamped(stamp):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(_LOCK_POLL_SECONDS)
+                continue
+            try:
+                if not _stamped(stamp):  # else it ran since the last look
+                    _replay(module_name, csv_path, arch, only, stamp)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            break
     return True
 
 

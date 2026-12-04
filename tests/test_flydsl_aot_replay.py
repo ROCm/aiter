@@ -1493,14 +1493,14 @@ def test_warm_up_replays_a_table_once_and_stamps_it(warm_up_env, tmp_path):
 @pytest.mark.parametrize(
     "cpus, env, workers",
     [
-        (224, {}, 32),  # a quarter of the CPUs, and no more than 32
-        (16, {}, 4),
-        (2, {}, 1),
+        (224, {}, 64),  # half of the CPUs, and no more than 64
+        (16, {}, 8),
+        (1, {}, 1),
         (224, {"AITER_FLYDSL_AOT_WARM_UP_JOBS": "100"}, 100),  # asked for
         (224, {"AITER_MAX_JOBS": "8"}, 8),  # the host's bound
         (224, {"AITER_FLYDSL_AOT_WARM_UP_JOBS": "100", "AITER_MAX_JOBS": "8"}, 8),
-        (224, {"AITER_MAX_JOBS": "200"}, 32),  # a bound, not a request
-        (224, {"AITER_FLYDSL_AOT_WARM_UP_JOBS": "many"}, 32),
+        (224, {"AITER_MAX_JOBS": "200"}, 64),  # a bound, not a request
+        (224, {"AITER_FLYDSL_AOT_WARM_UP_JOBS": "many"}, 64),
     ],
 )
 def test_a_warm_up_takes_few_workers(warm_up_env, monkeypatch, cpus, env, workers):
@@ -1554,6 +1554,39 @@ def test_a_failed_warm_up_is_not_repeated(warm_up_env):
     warm_up_env.new_process()
     aot_warm_up.warm_up(_GEMM, warm_up_env.table)
     assert len(warm_up_env.commands) == 2
+
+
+def test_a_process_that_waits_goes_on_once_its_shape_is_stamped(
+    warm_up_env, monkeypatch
+):
+    """Not once every replay queued before it has run: another process holds
+    the lock for another shape's replay while this one's stamp appears."""
+    import fcntl
+
+    from aiter.ops.flydsl import aot_warm_up
+
+    aot_warm_up.warm_up(_GEMM, warm_up_env.table, n=1, k=1)  # makes the lock file
+    [lock_path] = (warm_up_env.path.parent / "aot").rglob("warm_up.lock")
+    stamps = lambda: set((warm_up_env.path.parent / "aot").rglob("*.done"))
+    before = stamps()
+    aot_warm_up.warm_up(_GEMM, warm_up_env.table, n=64, k=128)
+    [stamp] = stamps() - before
+    text = stamp.read_text()
+    stamp.unlink()
+    warm_up_env.new_process()
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 3:
+            stamp.write_text(text)  # the other process's replay of it ended
+        assert len(waits) < 10, "the waiting process did not see the stamp"
+
+    monkeypatch.setattr(aot_warm_up.time, "sleep", sleep)
+    with open(lock_path, "a") as held:  # another open file: another process
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert aot_warm_up.warm_up(_GEMM, warm_up_env.table, n=64, k=128)
+    assert len(waits) == 3 and len(warm_up_env.commands) == 2  # no replay of its own
 
 
 def test_a_declared_variable_warms_the_table_up_again(warm_up_env, monkeypatch):

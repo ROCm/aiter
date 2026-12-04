@@ -213,14 +213,15 @@ for: a lookup pads M up to such a row, its kernel does not take that M (an
 OPUS kernel's M alignment), and the runtime falls back to a FlyDSL kernel that
 no FlyDSL row names.
 
-The replay runs beside a process that serves, so it takes a quarter of the
-CPUs, at most 32 workers, not a build's budget
+The replay runs beside a process that serves, so it takes half of the CPUs,
+at most 64 workers, not a build's budget
 (`AITER_FLYDSL_AOT_WARM_UP_JOBS` names another count; `AITER_MAX_JOBS` still
 bounds it). A stamp under `<fingerprint>/warm_up/` (keyed by the table's
 contents, the aiter sources a replay runs and the variables the AOT caches
 declare) lets later processes skip a shape. Processes take one file lock per
-cache directory, so ranks that start together run one replay at a time, and a
-rank that waited finds the stamp. A replay that fails or times out
+cache directory, so ranks that start together run one replay at a time: a
+shape is replayed by one of them, and the others go on as soon as its stamp
+is there. A replay that fails or times out
 (`AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`, 1800 s) logs a warning and leaves a
 `.failed` file beside the stamp, so that no rank or later run repeats it
 until that file is removed or the stamp's inputs change. The batched GEMM
