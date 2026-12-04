@@ -3,6 +3,8 @@
 
 """gfx1250-only launch geometry for Stage2-fused MegaMoE."""
 
+import os
+
 _WAVE_SIZE = 32
 _LANE_MASK = _WAVE_SIZE - 1
 _LOG2_WAVE_SIZE = 5
@@ -64,6 +66,67 @@ _DISPATCH_COMPACT = (
 # on MI455X, MLPerf Endpoints agentic c512.
 _COMPACT_ROUTE_UPTO = 1024
 _COMPACT_ROUTE_SPEC = (384, 16)
+
+#: Routes one compact-plan workgroup keeps in LDS (the route table and the
+#: staged send list). A launch whose workgroups can carry more tallies them
+#: through tok_map in global memory instead.
+_LDS_ROUTE_CAP = 8192
+#: Most workgroups one compact-plan launch runs the plan on.
+_PLAN_MAX_BLOCKS = 16
+
+
+def compact_plan_blocks(routes: int) -> int:
+    """Workgroups for ``tdm_compact_plan``: one per ``_LDS_ROUTE_CAP`` routes.
+
+    A single workgroup keeps decode on the one-CU path; past the LDS route cap
+    the tally and the tok_map rewrite are bound by one CU's memory throughput,
+    so prefill splits the routes across blocks.
+    """
+    env = os.environ.get("AITER_TDM_COMPACT_PLAN_BLOCKS")
+    if env:
+        return max(1, min(_PLAN_MAX_BLOCKS, int(env)))
+    routes = max(1, int(routes))
+    return max(1, min(_PLAN_MAX_BLOCKS, -(-routes // _LDS_ROUTE_CAP)))
+
+
+def compact_plan_route_cap(plan_blocks: int) -> int | None:
+    """The most routes a compact-plan launch of ``plan_blocks`` workgroups can
+    carry, when the block count itself proves it; else None.
+
+    ``compact_plan_blocks`` gives a single workgroup only to a launch of at most
+    ``_LDS_ROUTE_CAP`` routes, so such a launch never needs the global route
+    path, whatever ``max_routes`` the arena was sized for. Every decode step is
+    one. With $AITER_TDM_COMPACT_PLAN_BLOCKS set the block count no longer
+    follows the routes, and nothing is proven.
+    """
+    if os.environ.get("AITER_TDM_COMPACT_PLAN_BLOCKS") or int(plan_blocks) != 1:
+        return None
+    return _LDS_ROUTE_CAP
+
+
+def compact_plan_route_table(
+    *, max_routes: int, plan_blocks: int, route_cap: int | None = None
+) -> tuple[int, int, bool]:
+    """``(route_vec, chunk_cap, merge_routes)`` of a compact-plan build.
+
+    ``route_vec`` is the tally's vector width and follows ``max_routes`` alone.
+    ``chunk_cap`` bounds one workgroup's routes: ``max_routes`` (or
+    ``route_cap``, the launch's own bound, when smaller) split over
+    ``plan_blocks``, rounded up to ``route_vec``. ``merge_routes``: the chunk fits
+    the LDS route table.
+    """
+    max_routes = max(1, int(max_routes))
+    if max_routes % 4 == 0:
+        route_vec = 4
+    elif max_routes % 2 == 0:
+        route_vec = 2
+    else:
+        route_vec = 1
+    bound = max_routes if route_cap is None else min(max_routes, int(route_cap))
+    per_block = -(-bound // int(plan_blocks))
+    chunk_cap = -(-per_block // route_vec) * route_vec
+    return route_vec, chunk_cap, chunk_cap <= _LDS_ROUTE_CAP
+
 
 _DISPATCH_TDM_SCHEDULES = {
     (4, 7168, 8): _DISPATCH_EP4_TDM,
