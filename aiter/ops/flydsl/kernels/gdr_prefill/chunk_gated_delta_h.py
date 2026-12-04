@@ -84,9 +84,9 @@ def compile_chunk_gated_delta_h(
     Both default off, which leaves the GDN callers' code unchanged.
     """
     assert not PREFETCH_WK2 or PREFETCH_NEXT, "PREFETCH_WK2 needs PREFETCH_NEXT"
-    assert not PREFETCH_NEXT or (USE_GK and not USE_G and not WU_CONTIGUOUS), (
-        "PREFETCH_NEXT covers the KDA path only (USE_GK, token-major u)"
-    )
+    assert not PREFETCH_NEXT or (
+        USE_GK and not USE_G and not WU_CONTIGUOUS
+    ), "PREFETCH_NEXT covers the KDA path only (USE_GK, token-major u)"
     # BT=64 is baked into the wave mapping / load batching / BT_STEPS, gated_v
     # alias-reuses h_state panel 1, and the LDS layout is validated at K=V=128.
     assert BT == 64, f"chunk_gated_delta_h only supports BT=64, got BT={BT}"
@@ -601,7 +601,10 @@ def compile_chunk_gated_delta_h(
                 v_tensor, bos_pf64 * (H * V) + i_h64 * V, (T_local, V, 1), (H * V, 1, 1)
             )
             gk_pf_view = _gview(
-                gk_tensor, bos_pf64 * (H * K) + i_h64 * K, (T_local, K, 1), (H * K, 1, 1)
+                gk_tensor,
+                bos_pf64 * (H * K) + i_h64 * K,
+                (T_local, K, 1),
+                (H * K, 1, 1),
             )
 
             def _prefetch(chunk):
@@ -643,7 +646,9 @@ def compile_chunk_gated_delta_h(
             # iteration i (loaded one iteration earlier), so its LDS publish
             # at the end of iteration i does not wait on HBM.
             w_pf_view = _gview(
-                w_tensor, bos_pf64 * (H * K) + i_h64 * K, (T_local, K // VEC, VEC),
+                w_tensor,
+                bos_pf64 * (H * K) + i_h64 * K,
+                (T_local, K // VEC, VEC),
                 (stride_w, VEC, 1),
             )
             k_pf_view = _gview(

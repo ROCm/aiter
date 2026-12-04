@@ -1486,7 +1486,9 @@ def _flat_bounded(tensor, base, n, num):
     """``_flat`` from element ``base`` with hardware range checking: accesses at
     element ``>= n`` read 0 / are dropped."""
     nb = num.width // 8
-    pt = fx.PointerType.get(num.ir_type, address_space=fx.AddressSpace.Global, alignment=nb)
+    pt = fx.PointerType.get(
+        num.ir_type, address_space=fx.AddressSpace.Global, alignment=nb
+    )
     addr = fx.Int64(ptrtoint(fx.get_iter(tensor))) + fx.Int64(base) * nb
     view = fx.make_view(fx.inttoptr(pt, addr), fx.make_layout((_EXTENT, 1), (1, 1)))
     it = fx.get_iter(
@@ -1633,18 +1635,18 @@ def compile_wy_dqkg_mfma(
                 i_c = i_t
             else:
                 i_c = b * ((T + (BT - 1)) // BT) + i_t
-            return dict(
-                i_bh=i_bh,
-                h=h,
-                t0=t0,
-                nvalid=nvalid,
-                tok=tok,
-                hk=(tok * H + fx.Int64(h)) * K,
-                hv=(tok * H + fx.Int64(h)) * V,
-                state=(fx.Int64(i_c) * H + fx.Int64(h)) * (K * V),
-                a_off=(tok * H + fx.Int64(h)) * BT,
-                vn_off=(fx.Int64(i_bh) * fx.Int64(T) + fx.Int64(t0)) * V,
-            )
+            return {
+                "i_bh": i_bh,
+                "h": h,
+                "t0": t0,
+                "nvalid": nvalid,
+                "tok": tok,
+                "hk": (tok * H + fx.Int64(h)) * K,
+                "hv": (tok * H + fx.Int64(h)) * V,
+                "state": (fx.Int64(i_c) * H + fx.Int64(h)) * (K * V),
+                "a_off": (tok * H + fx.Int64(h)) * BT,
+                "vn_off": (fx.Int64(i_bh) * fx.Int64(T) + fx.Int64(t0)) * V,
+            }
 
         # The next item's h, do, v_new, dv, Akk and beta are loaded into
         # registers (16-byte vectors) during this item's dAkk phase and written
@@ -1677,6 +1679,7 @@ def compile_wy_dqkg_mfma(
 
         def mk(tid):
             """Staging closures for thread id ``tid`` (fetch: global -> registers, put: -> LDS)."""
+
             def row_coord(e, cols, vec):
                 i = tid + e * NTH
                 return i // (cols // vec), i % (cols // vec)
@@ -1698,24 +1701,41 @@ def compile_wy_dqkg_mfma(
                         t_, c_ = row_coord(e, V, VVEC)
                         out.append(
                             _load_vec(
-                                cp_v, fx.slice(v3_, (_sel(t_ < nv_, t_, 0), c_, None)), VVEC, VN
+                                cp_v,
+                                fx.slice(v3_, (_sel(t_ < nv_, t_, 0), c_, None)),
+                                VVEC,
+                                VN,
                             )
                         )
                 dv3 = _view3(dv, it_["hv"], BT, H * V, V, VN)
                 for e in range_constexpr(NVV):
                     t_, c_ = _tcoord(tid + e * NTH, BT, V // VVEC)
                     out.append(
-                        _load_vec(cp_v, fx.slice(dv3, (_sel(t_ < nv_, t_, 0), c_, None)), VVEC, VN)
+                        _load_vec(
+                            cp_v,
+                            fx.slice(dv3, (_sel(t_ < nv_, t_, 0), c_, None)),
+                            VVEC,
+                            VN,
+                        )
                     )
                 a3 = _view3(A, it_["a_off"], BT, H * BT, BT, AN)
                 for e in range_constexpr(NAV):
                     t_, c_ = _tcoord(tid + e * NTH, BT, BT // AVEC)
                     out.append(
-                        _load_vec(cp_a, fx.slice(a3, (_sel(t_ < nv_, t_, 0), c_, None)), AVEC, AN)
+                        _load_vec(
+                            cp_a,
+                            fx.slice(a3, (_sel(t_ < nv_, t_, 0), c_, None)),
+                            AVEC,
+                            AN,
+                        )
                     )
                 tb = tid % BT
                 out.append(
-                    ldg(_flat(beta, it_["tok"] * H + fx.Int64(it_["h"])), _sel(tb < nv_, tb, 0) * H, BN)
+                    ldg(
+                        _flat(beta, it_["tok"] * H + fx.Int64(it_["h"])),
+                        _sel(tb < nv_, tb, 0) * H,
+                        BN,
+                    )
                 )
                 return out
 
@@ -1729,16 +1749,25 @@ def compile_wy_dqkg_mfma(
                     t_, c_ = _tcoord(tid + e * NTH, V, K // HVEC)
                     vals = fx.Vector(pf[o + e])
                     for p in range_constexpr(HVEC):
-                        lds_st(s_hd, (c_ * HVEC + p) * LDK + t_, _tof32(vals[p], HN), BF)
+                        lds_st(
+                            s_hd, (c_ * HVEC + p) * LDK + t_, _tof32(vals[p], HN), BF
+                        )
                 o += NHV
                 for dst in (s_do, s_vn):
                     for e in range_constexpr(NVV):
                         t_, c_ = row_coord(e, V, VVEC)
                         ok = t_ < nvalid
                         vals = fx.Vector(pf[o + e])
-                        xs = [_sel(ok, _tof32(vals[p], VN), _zero()) for p in range(VVEC)]
+                        xs = [
+                            _sel(ok, _tof32(vals[p], VN), _zero()) for p in range(VVEC)
+                        ]
                         for j in range_constexpr(VVEC // 4):
-                            _lds_st_vec(dst, t_ * LDK + c_ * VVEC + 4 * j, xs[4 * j : 4 * j + 4], BF)
+                            _lds_st_vec(
+                                dst,
+                                t_ * LDK + c_ * VVEC + 4 * j,
+                                xs[4 * j : 4 * j + 4],
+                                BF,
+                            )
                     o += NVV
                 for e in range_constexpr(NVV):
                     t_, c_ = _tcoord(tid + e * NTH, BT, V // VVEC)
@@ -1746,7 +1775,12 @@ def compile_wy_dqkg_mfma(
                     vals = fx.Vector(pf[o + e])
                     xs = [_sel(ok, _tof32(vals[p], VN), _zero()) for p in range(VVEC)]
                     for j in range_constexpr(VVEC // 4):
-                        _lds_st_vec(s_dv, t_ * LDK + c_ * VVEC + 4 * j, xs[4 * j : 4 * j + 4], BF)
+                        _lds_st_vec(
+                            s_dv,
+                            t_ * LDK + c_ * VVEC + 4 * j,
+                            xs[4 * j : 4 * j + 4],
+                            BF,
+                        )
                     for p in range_constexpr(VVEC):
                         lds_st(s_dvT, (c_ * VVEC + p) * LDT + t_, xs[p], BF)
                 o += NVV
@@ -1761,7 +1795,9 @@ def compile_wy_dqkg_mfma(
                         for p in range(AVEC)
                     ]
                     for j in range_constexpr(AVEC // 4):
-                        _lds_st_vec(s_a, t_ * LDT + c_ * AVEC + 4 * j, xs[4 * j : 4 * j + 4], BF)
+                        _lds_st_vec(
+                            s_a, t_ * LDT + c_ * AVEC + 4 * j, xs[4 * j : 4 * j + 4], BF
+                        )
                     for p in range_constexpr(AVEC):
                         lds_st(s_aT, (c_ * AVEC + p) * LDT + t_, xs[p], BF)
                 o += NAV
@@ -1784,11 +1820,13 @@ def compile_wy_dqkg_mfma(
             fetch, put = mk(tid)
             mma = _Mma(tid, waves=NWAVE)
 
+            # The closures below are traced within this iteration of the
+            # scf.for body, so binding loop variables late is intended (B023).
             def run(a, lda, b_, ldb, kd, acc=None):
                 """One [64, 64] product into ``acc`` (a fresh one if None)."""
                 if const_expr(acc is None):
-                    acc = mma.acc(c_tile)
-                mma.gemm(acc, a, lda, b_, ldb, 64, kd)
+                    acc = mma.acc(c_tile)  # noqa: B023
+                mma.gemm(acc, a, lda, b_, ldb, 64, kd)  # noqa: B023
                 return acc
 
             cbase = (seg % (RL // 2)) * CPT
@@ -1797,10 +1835,10 @@ def compile_wy_dqkg_mfma(
                 """A [64, 128] product (two N = 64 halves) -> columns ``seg * CPT + e``."""
                 out = [_zero()] * CPT
                 for half in range_constexpr(2):
-                    mma.store(run(a, lda, b_half(half), ldb, kd), c_tile)
+                    mma.store(run(a, lda, b_half(half), ldb, kd), c_tile)  # noqa: B023
                     gpu.barrier()
-                    mine = (seg // (RL // 2)) == half
-                    row = _lds_row(s_c, r * LDC + cbase, CPT, fx.Float32)
+                    mine = (seg // (RL // 2)) == half  # noqa: B023
+                    row = _lds_row(s_c, r * LDC + cbase, CPT, fx.Float32)  # noqa: B023
                     for e in range_constexpr(CPT):
                         out[e] = _sel(mine, row[e], out[e])
                     gpu.barrier()
@@ -1814,14 +1852,16 @@ def compile_wy_dqkg_mfma(
 
             def to_regs(acc):
                 """Stage a [64, 64] ``acc``; read this thread's columns ``seg + RL e``."""
-                mma.store(acc, c_tile)
+                mma.store(acc, c_tile)  # noqa: B023
                 gpu.barrier()
-                out = [lds_ld(s_c, r * LDC + seg + RL * e) for e in range(DCOLS)]
+                out = [
+                    lds_ld(s_c, r * LDC + seg + RL * e)  # noqa: B023
+                    for e in range(DCOLS)
+                ]
                 gpu.barrier()
                 return out
 
             it_c = item(wi)
-            i_bh = it_c["i_bh"]
             h = it_c["h"]
             nvalid = it_c["nvalid"]
             tok = it_c["tok"]
@@ -1840,7 +1880,9 @@ def compile_wy_dqkg_mfma(
             it_dh = fx.add_offset(
                 fx.get_iter(fx.rocdl.make_buffer_tensor(dh, max_size=True)), state
             )
-            dh3 = fx.Tensor(fx.make_view(it_dh, fx.make_layout((K, V // 8, 8), (V, 8, 1))))
+            dh3 = fx.Tensor(
+                fx.make_view(it_dh, fx.make_layout((K, V // 8, 8), (V, 8, 1)))
+            )
             cp_dh = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), HN)
             kr = tid // 4
             v_base = (tid % 4) * (V // 4)
@@ -1971,7 +2013,9 @@ def compile_wy_dqkg_mfma(
 
             is_last = r == last
             o_dg = []
-            cols = [_lds_row(s_col, w_ * K + c0, CPT, fx.Float32) for w_ in range(NWAVE)]
+            cols = [
+                _lds_row(s_col, w_ * K + c0, CPT, fx.Float32) for w_ in range(NWAVE)
+            ]
             dgk_raw = _lds_row(s_dgk, c0, CPT, fx.Float32)
             for e in range_constexpr(CPT):
                 col = cols[0][e]
@@ -2000,7 +2044,10 @@ def compile_wy_dqkg_mfma(
                 s = seg + RL * e
                 m_a = (s < r) & rv
                 lds_st(
-                    s_m, r * LDT + s, _sel(m_a, b_da[e] * lds_ld(s_beta, s), _zero()), BF
+                    s_m,
+                    r * LDT + s,
+                    _sel(m_a, b_da[e] * lds_ld(s_beta, s), _zero()),
+                    BF,
                 )
             gpu.barrier()
             m1 = to_regs(run(s_m, LDT, s_a, LDT, BT))
@@ -2012,9 +2059,10 @@ def compile_wy_dqkg_mfma(
             if rv:
                 for e in range_constexpr(DCOLS):
                     s = seg + RL * e
-                    stg(da_v, r * (H * BT) + s, _sel(s < r, -m2[e], _zero()), fx.Float32)
-            res = yield pf_next
-
+                    stg(
+                        da_v, r * (H * BT) + s, _sel(s < r, -m2[e], _zero()), fx.Float32
+                    )
+            res = yield pf_next  # noqa: F841
 
     @flyc.jit
     def launch(
@@ -2333,10 +2381,6 @@ def compile_dhu_mfma(
         b = i_bh // H
         h = i_bh % H
         tid = fx.thread_idx.x
-        kr = tid // 2  # state row (K)
-        sc = tid % 2
-        r = tid // 4  # chunk row for dv2
-        seg = tid % 4
         if const_expr(varlen):
             cu_v = _flat(cu, None)
             bos = ldi(cu_v, b)
@@ -2377,12 +2421,8 @@ def compile_dhu_mfma(
         # halves of the update products: cell e of half hf is state row
         # 64 * hf + st_row[e], column st_col[e]. The update then needs no LDS
         # round trip.
-        c_rows = mma.thr.partition_C(
-            fx.make_view(0, fx.make_layout((64, bv), (1, 0)))
-        )
-        c_cols = mma.thr.partition_C(
-            fx.make_view(0, fx.make_layout((64, bv), (0, 1)))
-        )
+        c_rows = mma.thr.partition_C(fx.make_view(0, fx.make_layout((64, bv), (1, 0))))
+        c_cols = mma.thr.partition_C(fx.make_view(0, fx.make_layout((64, bv), (0, 1))))
         NC = NE // 2
         st_row = [fx.get_scalar(c_rows[e]) for e in range_constexpr(NC)]
         st_col = [fx.get_scalar(c_cols[e]) for e in range_constexpr(NC)]
@@ -2450,7 +2490,9 @@ def compile_dhu_mfma(
             if const_expr(transpose):
                 for p in range_constexpr(8):
                     _lds_st_bf16(
-                        dst, (cv_ * 8 + p) * ld_dst + t_, [vals[e][p] for e in range(NVT)]
+                        dst,
+                        (cv_ * 8 + p) * ld_dst + t_,
+                        [vals[e][p] for e in range(NVT)],
                     )
             else:
                 for e in range_constexpr(NVT):
@@ -2484,7 +2526,9 @@ def compile_dhu_mfma(
             for e in range_constexpr(NDV):
                 t_, cv_ = vt_coord(e)
                 out.append(
-                    _load_vec(cpv, fx.slice(v3, (_sel(t_ < nv_, t_, 0), cv_, None)), VEC, VN)
+                    _load_vec(
+                        cpv, fx.slice(v3, (_sel(t_ < nv_, t_, 0), cv_, None)), VEC, VN
+                    )
                 )
             return out
 
@@ -2802,10 +2846,7 @@ def compile_dhu_mfma_wcol(
             ln addresses X[t0_ + 4 lg + ln // 4][k0 + 4 (ln % 4) ...] and
             receives X[t0_ + 4 lg + p][k0 + ln] (p < 4)."""
             v2 = fx.make_view(
-                fx.get_iter(view)
-                + (t0_ + 4 * lg + ln // 4) * LDQ
-                + k0
-                + 4 * (ln % 4),
+                fx.get_iter(view) + (t0_ + 4 * lg + ln // 4) * LDQ + k0 + 4 * (ln % 4),
                 fx.make_layout((1, 4), (4, 1)),
             )
             frag = fx.make_rmem_tensor(4, fx.BFloat16)
@@ -2831,7 +2872,9 @@ def compile_dhu_mfma_wcol(
         for m in range_constexpr(MK):
             for j in range_constexpr(4):
                 if const_expr(use_final_state_gradient):
-                    init.append(ldg(st_v, state_idx(16 * m + 4 * lg + j, col), fx.Float32))
+                    init.append(
+                        ldg(st_v, state_idx(16 * m + 4 * lg + j, col), fx.Float32)
+                    )
                 else:
                     init.append(_zero())
 
@@ -2862,7 +2905,9 @@ def compile_dhu_mfma_wcol(
             for e in range_constexpr(NVT):
                 t_, cv_ = tile_coord(e, transpose)
                 out.append(
-                    _load_vec(cp8, fx.slice(v3, (_sel(nv_ > t_, t_, 0), cv_, None)), 8, BF)
+                    _load_vec(
+                        cp8, fx.slice(v3, (_sel(nv_ > t_, t_, 0), cv_, None)), 8, BF
+                    )
                 )
             return out
 
@@ -2872,7 +2917,9 @@ def compile_dhu_mfma_wcol(
             if const_expr(transpose):
                 for p in range_constexpr(8):
                     _lds_st_bf16(
-                        dst, (cv_ * 8 + p) * ld_dst + t_, [vals[e][p] for e in range(NVT)]
+                        dst,
+                        (cv_ * 8 + p) * ld_dst + t_,
+                        [vals[e][p] for e in range(NVT)],
                     )
             else:
                 for e in range_constexpr(NVT):
@@ -2883,7 +2930,8 @@ def compile_dhu_mfma_wcol(
         # do / dv in B-fragment order: tile n holds token rows 16 n + 4 lg + j
         # (j < 4) of column col; rows past the chunk read as 0.
         cps = fx.make_copy_atom(
-            fx.rocdl.BufferCopy16b() if VN is fx.BFloat16 else fx.rocdl.BufferCopy32b(), VN
+            fx.rocdl.BufferCopy16b() if VN is fx.BFloat16 else fx.rocdl.BufferCopy32b(),
+            VN,
         )
 
         def col_regs(tensor, it_):
@@ -2968,7 +3016,9 @@ def compile_dhu_mfma_wcol(
                 for j in range_constexpr(4):
                     t_ = 16 * n + 4 * lg + j
                     dv2_c.append(
-                        _sel(nvalid > t_, accs[n][j] + col_f32(dv_c[4 * n + j]), _zero())
+                        _sel(
+                            nvalid > t_, accs[n][j] + col_f32(dv_c[4 * n + j]), _zero()
+                        )
                     )
             # Rows past the chunk fall outside the descriptor's range and are
             # dropped by the hardware: no branches.
@@ -3015,7 +3065,12 @@ def compile_dhu_mfma_wcol(
             h0_v = _flat(dh0, fx.Int64(i_bh) * (K * V))
             for m in range_constexpr(MK):
                 for j in range_constexpr(4):
-                    stg(h0_v, state_idx(16 * m + 4 * lg + j, col), final[4 * m + j], fx.Float32)
+                    stg(
+                        h0_v,
+                        state_idx(16 * m + 4 * lg + j, col),
+                        final[4 * m + j],
+                        fx.Float32,
+                    )
 
     @flyc.jit
     def launch(
@@ -3044,8 +3099,6 @@ def compile_dhu_mfma_wcol(
     # once the programs outnumber the CUs.
     launch.compile_hints = {"waves_per_eu": 2}
     return launch
-
-
 
 
 def _mfma16_f32(a_f32x4, b_f32x4, c_f32x4):
@@ -3210,7 +3263,12 @@ def compile_intra_mfma(
                     i = tid + e * NTH
                     t = i // cv
                     out.append(
-                        _load_vec(atom, fx.slice(v3, (_sel(t < nvalid, t, 0), i % cv, None)), vec, num)
+                        _load_vec(
+                            atom,
+                            fx.slice(v3, (_sel(t < nvalid, t, 0), i % cv, None)),
+                            vec,
+                            num,
+                        )
                     )
             bb = ldg(_flat(beta, hb), _sel(tid < nvalid, tid, 0) * H, BN)
             return out, bb
@@ -3285,7 +3343,8 @@ def compile_intra_mfma(
 
             def kidx(p):
                 """K index of 16x16x4 MFMA step ``p`` in this lane, ``4 p + lane // 16``:
-                the K order of Triton's fp32 ``tl.dot``, so the partial sums round alike."""
+                the K order of Triton's fp32 ``tl.dot``, so the partial sums round alike.
+                """
                 return 4 * p + kq
 
             # Triton's compiler contracts ``a * b + c`` into one FMA; doing the same
@@ -3375,7 +3434,9 @@ def compile_intra_mfma(
 
             def off_upper():
                 """s_s[m] = sum over later sub-chunks of (dAqk[j, m] q[j] + dAkk[j, m] beta[j] k[j]) exp2(g[j] - g[m])."""
-                g_row = _min(m0 + 15, nvalid - 1)  # pivot: last valid row of the sub-chunk
+                g_row = _min(
+                    m0 + 15, nvalid - 1
+                )  # pivot: last valid row of the sub-chunk
                 for ktl in range_constexpr(K // 32):
                     c = (kt0 + ktl) * 16 + n16
                     gn = lds_ld(s_g, g_row * LDG + c)
@@ -3391,7 +3452,9 @@ def compile_intra_mfma(
                                 bq.append(lds_ld(s_q, j * LDQ + c, fx.BFloat16) * dec)
                                 # beta scales k before the decay, as Triton's kbg.
                                 ak.append(lds_ld(s_ak, j * LDA + m0 + pc16))
-                                kb = lds_ld(s_k, j * LDQ + c, fx.BFloat16) * lds_ld(s_b, j)
+                                kb = lds_ld(s_k, j * LDQ + c, fx.BFloat16) * lds_ld(
+                                    s_b, j
+                                )
                                 bk.append(kb * dec)
                             acc = _mfma16_f32(fx.Float32x4(aq), fx.Float32x4(bq), acc)
                             acc = _mfma16_f32(fx.Float32x4(ak), fx.Float32x4(bk), acc)
@@ -3402,10 +3465,14 @@ def compile_intra_mfma(
                         for p in range_constexpr(4):
                             j = m0 + kidx(p)
                             ok = (kidx(p) >= n16) & (j < nvalid)
-                            aq.append(_sel(ok, lds_ld(s_aq, j * LDA + m0 + pc16), _zero()))
+                            aq.append(
+                                _sel(ok, lds_ld(s_aq, j * LDA + m0 + pc16), _zero())
+                            )
                             # Padded rows (g = 0) could overflow and poison the product.
                             dec = _sel(
-                                j < nvalid, _exp2(lds_ld(s_g, j * LDG + c) - gm), _zero()
+                                j < nvalid,
+                                _exp2(lds_ld(s_g, j * LDG + c) - gm),
+                                _zero(),
                             )
                             bq.append(lds_ld(s_q, j * LDQ + c, fx.BFloat16) * dec)
                             ak.append(
@@ -3522,7 +3589,9 @@ def compile_intra_mfma(
                 # Triton's order: dg2 = q * dq2 + ((dk2 - dkt) * k + dg), both
                 # contracted to FMAs.
                 b_dg2.append(
-                    fma_(q_r[e], b_dq2_pre[e], fma_(b_dk2[e] - dkt[e], k_r[e], dg_row[e]))
+                    fma_(
+                        q_r[e], b_dq2_pre[e], fma_(b_dk2[e] - dkt[e], k_r[e], dg_row[e])
+                    )
                 )
                 dk_out.append(b_dk2[e] + dk_row[e] + dkt[e])
             if const_expr(l2norm_qk):
@@ -3534,8 +3603,9 @@ def compile_intra_mfma(
         def run_tiles():
             pos0 = tile_pos(0)
             loaded = tile_load(pos0[0], pos0[1])
+            pos_n = pos0
             for u in range_constexpr(TPW):
-                t0_u, nv_u, live_u = pos0 if u == 0 else pos_n
+                t0_u, nv_u, _live_u = pos_n
                 if const_expr(u > 0):
                     # The previous tile's last LDS reads finish before the overwrite.
                     gpu.barrier()
@@ -3553,7 +3623,6 @@ def compile_intra_mfma(
                 run_tiles()
         else:
             run_tiles()
-
 
     @flyc.jit
     def launch(
@@ -3745,7 +3814,6 @@ def compile_fwd_h_mfma(
 
         cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
         cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
-        cp4 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), BF)
         tok_base = (bos_s * H + fx.Int64(h)) * K
         w3 = _bview(w, tok_base, (_EXTENT, K // 8, 8), (H * K, 8, 1))
         k3 = _bview(kg, tok_base, (_EXTENT, K // 8, 8), (H * K, 8, 1))
@@ -3757,7 +3825,6 @@ def compile_fwd_h_mfma(
             (H * V, 8, 1),
         )
         g_q = tid % (K // 4)
-        vn_v = _flat(vn, vn_base)
 
         # w: thread vector e is row (tid // 16) * NVT + e, 8-column group
         # tid % 16 (row-major b128 LDS writes). kg: vector q * 4 + r is row
@@ -3791,7 +3858,10 @@ def compile_fwd_h_mfma(
                 for r in range_constexpr(2):
                     out.append(
                         _load_vec(
-                            cp8, fx.slice(u3, (clamp(t0 + 2 * rp + r), ucg, None)), 8, BF
+                            cp8,
+                            fx.slice(u3, (clamp(t0 + 2 * rp + r), ucg, None)),
+                            8,
+                            BF,
                         )
                     )
             end = t0 + BT
@@ -3810,9 +3880,7 @@ def compile_fwd_h_mfma(
                 row0, cg = k_pos(q, 0)
                 for j in range_constexpr(8):
                     fx.ptr_store(
-                        fx.Vector.from_elements(
-                            [kv[r][j] for r in range(4)], dtype=BF
-                        ),
+                        fx.Vector.from_elements([kv[r][j] for r in range(4)], dtype=BF),
                         lptr(buf + W_BYTES + ((cg * 8 + j) * LT + row0) * 2, BF),
                     )
             o = 2 * NVT
@@ -3967,7 +4035,7 @@ def compile_fwd_h_mfma(
                         )
                     )
             gpu.barrier()
-            res = yield acc2 + nxt
+            res = yield acc2 + nxt  # noqa: F841
         last_c = NT - 1
         flush(last_c, (last_c % 2) * BUF, NT > 0)
 
