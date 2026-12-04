@@ -455,7 +455,7 @@ def test_quant_per_tensor():
 def route(hidden, experts, topk, routing):
     token = hidden.shape[0]
     # "local_tokens" routes every row; num_local_tokens drops the tail.
-    if routing in ("random", "padding", "pad_rows", "local_tokens"):
+    if routing in ("random", "padding", "pad_rows", "local_tokens", "oor_ids"):
         weights, ids = fused_topk(
             hidden, torch.randn((token, experts), dtype=hidden.dtype), topk, True
         )
@@ -552,6 +552,16 @@ def make_case(
     w1 = torch.randn((experts, 2 * inter_dim, model_dim), dtype=dtypes.bf16)
     w2 = torch.randn((experts, model_dim, inter_dim), dtype=dtypes.bf16)
     topk_weights, topk_ids = route(hidden, experts, topk, routing)
+    request_weights, request_ids = topk_weights, topk_ids
+    if routing == "oor_ids":
+        # The last route of every token names an expert past the last one and
+        # keeps its weight: it must run nothing, as moe_sorting drops it. The
+        # reference sees a pad route (-1, weight 0) in its place.
+        request_ids = topk_ids.clone()
+        request_ids[:, -1] = experts
+        topk_weights, topk_ids = topk_weights.clone(), topk_ids.clone()
+        topk_weights[:, -1] = 0
+        topk_ids[:, -1] = -1
     if q_type == QuantType.per_Tensor:
         w1_q, w1_scale = aiter.pertoken_quant(w1.view(experts, -1), quant_dtype=q_dtype)
         w2_q, w2_scale = aiter.pertoken_quant(w2.view(experts, -1), quant_dtype=q_dtype)
@@ -612,8 +622,8 @@ def make_case(
         hidden_states=hidden,
         w1=behind_nan_expert(shuffle_weight(w1_q, layout=(16, 16))),
         w2=behind_nan_expert(shuffle_weight(w2_q, layout=(16, 16))),
-        topk_weight=topk_weights,
-        topk_ids=topk_ids,
+        topk_weight=request_weights,
+        topk_ids=request_ids,
         activation=act_type,
         quant_type=q_type,
         w1_scale=behind_nan_expert(w1_scale),
@@ -853,6 +863,21 @@ EDGE_CASES = [
     (5, 512, 256, 8, 4, "per_1x128", "gelu", "random", "16_16_16_False_True"),
     # Direct decoding at the 16 tokens the block-scaled kernels reach.
     (16, 512, 256, 8, 4, "per_1x128", "silu", "random", "16_16_16_False_True"),
+    # An expert id at or past the expert count runs no route on the
+    # block-scaled batch-1 kernels (they read topk_ids without a sort that
+    # would drop it), with and without the routing weight in Gate/Up; the
+    # sorted 16-row pipeline for comparison.
+    *(
+        (token, 512, 256, 8, 4, "per_1x128", act, "oor_ids", config, None, doweight)
+        for token, act, config, doweight in (
+            (1, "silu", "16_16_16_False:default:0", False),
+            (1, "gelu", "16_16_16_False:default:0", True),
+            (2, "gelu", "16_16_16_False_True:default:0", False),
+            (7, "silu", "16_16_16_False_True:default:0", True),
+            (16, "gelu", "16_16_16_False_True:default:0", False),
+        )
+    ),
+    (300, 2560, 512, 257, 9, "per_1x128", "silu", "oor_ids", "16_256_256_True"),
     # The 2048-expert limit of the compact task table, with all or 8 experts active.
     *(
         (

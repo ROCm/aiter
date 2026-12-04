@@ -966,6 +966,9 @@ def compile_moe_gemm1(
             # Rows at and past the count (CUDA-graph padding) run no route.
             num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
             expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
+        if const_expr(E is not None):
+            # An id at or past the expert count is no route, as sorting drops it.
+            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
         if const_expr(weight_quant_type == "per_1x128"):
             lds = fx.SharedAllocator().allocate(SharedStorage)
             lds.c_reduce_lds = lds.c_reduce_lds.peek()

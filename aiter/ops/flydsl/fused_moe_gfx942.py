@@ -766,6 +766,9 @@ def _run_batch1(
     )
     route_count = problem.batch * problem.topk
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
+    # The block-scaled kernels compare each id with the expert count and skip
+    # a route at or past it, as the sorted paths' moe_sorting drops it.
+    experts = problem.experts if problem.quant_type == "per_1x128" else None
     gateup_kernel = _get_compiled_kernel.lazy(
         N=problem.gateup_dim,
         K=problem.hidden_dim,
@@ -776,7 +779,7 @@ def _run_batch1(
         BLOCK_TILE_SIZE_N=32,
         stage="gateup",
         alg="batch1",
-        E=None,
+        E=experts,
         activation_str=activation_str,
         swiglu_limit=swiglu_limit,
         fused_down_clear=fused_down_clear,
@@ -808,7 +811,7 @@ def _run_batch1(
         BLOCK_TILE_SIZE_N=64,
         stage="down",
         alg="batch1",
-        E=None,
+        E=experts,
         has_num_local_tokens=has_num_local_tokens,
     )
     launch(
