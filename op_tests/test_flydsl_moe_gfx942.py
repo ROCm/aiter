@@ -528,6 +528,36 @@ def test_gelu_doweight_dispatch():
                 AITER_CONFIGS.get_config_file.cache_clear()
 
 
+def test_block_scale_block_size_m():
+    """A caller's block_size_M (the block_m a per_1x128 row had on CK) is not
+    an error on the block-scale pipelines and does not change their output;
+    the other quant types still reject a row block that is not the tile's."""
+    for token, inter_dim, config in (
+        (300, 512, "16_256_256_True:default:0"),
+        (600, 384, "32_256_128_True:default:0"),
+        (600, 384, "64_256_128_True:default:0"),
+    ):
+        request, reference, _ = make_case(
+            token, 2560, inter_dim, 257, 9, "per_1x128", "silu", "random", True
+        )
+        impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+        expected = impl(request)
+        check_output(reference, expected, config)
+        for block_size_m in (16, 32, 64):
+            output = impl(dataclasses.replace(request, block_size_m=block_size_m))
+            assert torch.equal(output, expected), (config, block_size_m)
+    request, _, _ = make_case(600, 2560, 384, 257, 9, "ptpc", "silu", "random", True)
+    impl = resolve_fused_moe_impl(
+        make_fused_moe_impl_kernel_name(IMPL, "64_128_128_True:default:0")
+    )
+    try:
+        impl(dataclasses.replace(request, block_size_m=16))
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError("a per-token row accepted another row block")
+
+
 def test_quant_per_tensor():
     """The per-tensor quantization of the prefill path against torch: the scale
     bit for bit, and codes that dequantize to the input within one FP8 step,
@@ -1262,6 +1292,8 @@ def main():
     test_config_strings()
     test_num_local_tokens_dispatch()
     test_gelu_doweight_dispatch()
+    test_block_scale_dispatch()
+    test_block_scale_block_size_m()
     test_quant_per_tensor()
     summarize(
         "Compact task table",

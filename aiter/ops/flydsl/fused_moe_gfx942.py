@@ -1121,14 +1121,13 @@ def run_flydsl_moe_gfx942_impl(
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support output dtype conversion"
         )
-    # The block-scaled batch-1 kernels run one token row per workgroup: they
-    # have no row block, so a flipped row keeps the block_m it was tuned with.
-    no_row_block = (
-        request.quant_type == QuantType.per_1x128
-        and not config.use_prefill
-        and (config.use_batch1_algorithm or request.hidden_states.shape[0] == 1)
-    )
-    if request.block_size_m not in (None, config.BLOCK_M) and not no_row_block:
+    # The row block of a block-scale (per_1x128) config is internal: the
+    # batch-1 kernels run one token row per workgroup and have none, and the
+    # sorted pipeline sizes its own sort, both kernels and the routing sum from
+    # the config and reads no caller buffer laid out by it. A caller's
+    # block_size_M (the block_m such a row had on CK) therefore changes nothing.
+    internal_row_block = request.quant_type == QuantType.per_1x128
+    if request.block_size_m not in (None, config.BLOCK_M) and not internal_row_block:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support overriding block_size_m"
         )
