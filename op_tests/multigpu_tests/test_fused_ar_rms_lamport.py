@@ -42,6 +42,7 @@ import torch.distributed as dist
 
 import aiter
 from aiter import dtypes
+from aiter.dist.ar_rms_quant import GROUP_QUANTS
 from aiter.dist.communication_op import (
     tensor_model_parallel_fused_allreduce_rmsnorm,
     tensor_model_parallel_fused_allreduce_rmsnorm_quant,
@@ -57,6 +58,7 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.ops.quant import per_1x32_mx_quant_hip
 from aiter.test_common import checkAllclose
 
 SUPPORTED_GFX = ["gfx1250"]
@@ -68,6 +70,8 @@ REPLAYS = 20
 STRESS_NS = [2048, 7168, 256, 4096, 6144, 8192, 5120]
 STRESS_MS = [1, 300, 3, 255, 256, 17, 1]
 GRAPH_CASES = [(7168, 4), (4096, 300), (2048, 64)]
+# (n, m) of the MXFP8 check: 2880 is a row that is not whole waves of packs
+MXFP8_CASES = [(2880, 1), (2880, 168), (2880, 513), (7168, 64), (6144, 192)]
 
 
 def make_inputs(tp, rank, seed, m, n, dtype, nan=False):
@@ -170,6 +174,19 @@ def make_candidates(ca, x, residual, weight, rccl_buf, quant):
             )
         else:
             cands["lamport"] = lambda: ca.lamport_fused_ar_rms(x, residual, weight, EPS)
+    # the Gluon kernel the route takes with AITER_GLUON_FUSED_AR=1 (4 ranks)
+    comm = get_tp_group().device_communicator
+    if comm.gluon_ar_plain is not None and x.dtype == torch.bfloat16:
+        from aiter.ops.triton.comms.all_reduce import (
+            all_reduce_rmsnorm_per_token_quant,
+            norm_fits,
+        )
+
+        if norm_fits(*x.shape, comm.gluon_ar_plain[1]):
+            ar = (get_tp_group().cpu_group, *comm.gluon_ar_plain)
+            cands["gluon"] = lambda: all_reduce_rmsnorm_per_token_quant(
+                x, residual, weight, EPS, False, quant, *ar
+            )
     cands["car_fused"] = lambda: car_fused(ca, x, residual, weight, quant)
     cands["car_ar+norm"] = lambda: norm_with_add(
         ca.custom_all_reduce(x), residual, weight, quant
@@ -273,6 +290,31 @@ def check_mixed_sequence(ca, tp, rank, dtype):
     for i, (n, m) in enumerate(cases * 2):
         check(i, m, n, (i + i // len(cases)) % 2 == 1, nan=i % 3 == 0)
 
+    # MXFP8 out: the bytes of the bf16 Lamport output, then per_1x32_mx_quant_hip
+    for n, m in MXFP8_CASES:
+        x, _, residual, weight = make_inputs(tp, rank, 5000 + n + m, m, n, dtype)
+        assert ca.should_lamport_ar_rms(x, residual, weight, n), (m, n)
+        got = ca.lamport_fused_ar_rms_quant(
+            x, residual, weight, EPS, quant=GROUP_QUANTS["mxfp8"]
+        )
+        y, res_out = ca.lamport_fused_ar_rms(x, residual, weight, EPS)
+        q, scale = per_1x32_mx_quant_hip(
+            y, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+        )
+        worst = max(worst, pair_mismatch(got, (q, res_out, scale)))
+        calls += 1
+
+    # MXFP8 needs whole groups of 32: hidden 40 is rejected before a launch
+    x, _, residual, weight = make_inputs(tp, rank, 5040, 1, 40, dtype)
+    try:
+        ca.lamport_fused_ar_rms_quant(
+            x, residual, weight, EPS, quant=GROUP_QUANTS["mxfp8"]
+        )
+    except RuntimeError as e:
+        assert "multiple of 32" in str(e), e
+    else:
+        raise AssertionError("MXFP8 took hidden 40")
+
     # the odd ranks' operands one element into their storage: every rank must
     # still take the Lamport kernel, the odd ones copying them first; car_fused
     # gets the aligned originals
@@ -331,8 +373,13 @@ def worker(tp, rank, ms, ns, dtype, quants, init_method):
         test_case(ca, tp, rank, m, n, dtype, quant)
         for quant, n, m in itertools.product(quants, ns, ms)
     ]
+    # not with AITER_GLUON_FUSED_AR=1: the Gluon kernel of the power-of-2 hidden
+    # sizes serves one hidden size a process
+    gluon = get_tp_group().device_communicator.gluon_ar is not None
     mixed = (
-        check_mixed_sequence(ca, tp, rank, dtype) if ca._lamport_max_bytes > 0 else {}
+        check_mixed_sequence(ca, tp, rank, dtype)
+        if ca._lamport_max_bytes > 0 and not gluon
+        else {}
     )
 
     torch.cuda.synchronize()
@@ -384,7 +431,10 @@ def main():
     parser.add_argument(
         "-m", type=int, nargs="*", default=[1, 4, 16, 64, 128, 256, 512, 1024]
     )
-    parser.add_argument("-n", type=int, nargs="*", default=[2048, 4096, 7168, 8192])
+    # 2880: a row that is not whole waves of 16B packs (360 packs)
+    parser.add_argument(
+        "-n", type=int, nargs="*", default=[2048, 2880, 4096, 7168, 8192]
+    )
     parser.add_argument(
         "-d", "--dtype", type=dtypes.str2Dtype, nargs="*", default=[dtypes.bf16]
     )
