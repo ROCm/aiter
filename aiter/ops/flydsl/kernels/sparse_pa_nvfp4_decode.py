@@ -1205,7 +1205,9 @@ def sparse_pa_nvfp4_decode(
     return None if quant else out
 
 
-SELECT_MAX_ROWS = 256  # decode rows the in-kernel selection was measured to pay at
+# decode rows the in-kernel selection was measured to pay at: 8..256 rows (#8575), and 512 rows
+# (64 requests x 8 query rows, MiniMax-M3.1 TP4 k7 verify, 142K context: -2.6 us a layer)
+SELECT_MAX_ROWS = 512
 
 
 def decode_select_supported(rows: int, topk: int = 16) -> bool:

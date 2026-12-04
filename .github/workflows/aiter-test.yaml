@@ -89,7 +89,9 @@ jobs:
             exit 0
           fi
 
-          if [ "${EVENT_ACTION}" = "labeled" ]; then
+          # ci:extended-test is handled by Extended Test, but Aiter Test should
+          # still use normal changed-file scope instead of creating an empty run.
+          if [ "${EVENT_ACTION}" = "labeled" ] && [ "${LABEL_NAME}" != "ci:extended-test" ]; then
             if [ "${LABEL_NAME}" = "ci:mi300x" ]; then
               echo "run_tests=true" >> "$GITHUB_OUTPUT"
               echo "run_multigpu_tests=false" >> "$GITHUB_OUTPUT"
@@ -174,7 +176,6 @@ jobs:
         build_aiter_wheels
         Standard Tests (1 GPU)
         Standard Test Results
-        Aiter Test Gate
 
   ci_config:
     if: >-
