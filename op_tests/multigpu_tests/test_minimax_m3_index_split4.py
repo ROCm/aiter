@@ -112,6 +112,12 @@ def _mismatch(ref, got, live):
     return int((a != b).sum())
 
 
+def _calls(M, rank, S, nb):
+    """Calls made on the split4 buffers of this shape class (0 without them)."""
+    buf = M._BUFFERS.get((rank, S, -(-nb // 64) * 64))
+    return buf.calls() if buf else 0
+
+
 def rank_main(rank, init_method, cases, perf):
     torch.cuda.set_device(rank)
     init_distributed_environment(
@@ -129,22 +135,35 @@ def rank_main(rank, init_method, cases, perf):
         ref = _reference(pages, table, seq, iq_head, S, nb)
         live = _live(seq, S, nb)
         takes = M.split4_takes(batch, S, 1, True)
+        step = 1 if takes else 0  # split4 calls each scorer call must make
+        route_bad = 0
         # eager (makes the buffers on the first call of a shape class)
+        c0 = _calls(M, rank, S, nb)
         out = torch.full_like(ref, float("nan"))
         _score(pages, table, seq, iq_head, S, nb, out)
         torch.cuda.synchronize()
         eager_bad = _mismatch(ref, out, live)
+        route_bad += _calls(M, rank, S, nb) != c0 + step
+        # the feature-contiguous score layout (alloc_score's other layout)
+        feat = torch.full((nb, batch * S, 1), float("nan"), device=device)
+        feat = feat.permute(2, 1, 0)
+        _score(pages, table, seq, iq_head, S, nb, feat)
+        torch.cuda.synchronize()
+        eager_bad += _mismatch(ref, feat, live)
+        route_bad += _calls(M, rank, S, nb) != c0 + 2 * step
         # graph replay, the lengths changed between replays (shorter, same table)
         out_g = torch.full_like(ref, float("nan"))
         gph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(gph):
             _score(pages, table, seq, iq_head, S, nb, out_g)
         graph_bad = 0
-        for step in range(3):
-            if step:
-                seq.copy_(torch.clamp(seq - 37 * step, min=1))
+        for i in range(3):
+            if i:
+                seq.copy_(torch.clamp(seq - 37 * i, min=1))
+            c0 = _calls(M, rank, S, nb)
             gph.replay()
             torch.cuda.synchronize()
+            route_bad += _calls(M, rank, S, nb) != c0 + step
             ref_s = _reference(pages, table, seq, iq_head, S, nb)
             graph_bad += _mismatch(ref_s, out_g, _live(seq, S, nb))
         us = None
@@ -153,8 +172,45 @@ def rank_main(rank, init_method, cases, perf):
 
             dist.barrier(group=tp.cpu_group)
             _, us = run_perftest(gph.replay)
-        report.append((batch, S, ctx, takes, eager_bad, graph_bad, us))
+        report.append((batch, S, ctx, takes, eager_bad, graph_bad, route_bad, us))
         del gph
+    extra = {}
+    # two streams, back to back, no host sync: the second call waits for the first
+    a = _case(32, 8, 50000, 11, device)
+    b = _case(32, 8, 50000, 12, device)
+    ins = [
+        (x[0], x[1], x[2], x[3][:, rank : rank + 1].contiguous(), x[4]) for x in (a, b)
+    ]
+    refs = [_reference(p_, t_, s_, q_, 8, n_) for p_, t_, s_, q_, n_ in ins]
+    outs = [torch.full_like(r, float("nan")) for r in refs]
+    torch.cuda.synchronize()
+    dist.barrier(group=tp.cpu_group)
+    c0 = _calls(M, rank, 8, ins[0][4])
+    streams = [torch.cuda.Stream(device), torch.cuda.Stream(device)]
+    for st, (p_, t_, s_, q_, n_), o in zip(streams, ins, outs):
+        with torch.cuda.stream(st):
+            _score(p_, t_, s_, q_, 8, n_, o)
+    torch.cuda.synchronize()
+    extra["streams_mismatch"] = sum(
+        _mismatch(r, o, _live(x[2], 8, x[4])) for r, o, x in zip(refs, outs, ins)
+    )
+    extra["streams_route_bad"] = int(_calls(M, rank, 8, ins[0][4]) != c0 + 2)
+    # the int32 call epoch across its wrap (2^31 - 3 .. -2^31 + 2)
+    p_, t_, s_, q_, n_ = ins[0]
+    buf = M._BUFFERS[(rank, 8, -(-n_ // 64) * 64)]
+    torch.cuda.synchronize()
+    dist.barrier(group=tp.cpu_group)
+    buf.set_epoch(2**31 - 3)
+    torch.cuda.synchronize()
+    dist.barrier(group=tp.cpu_group)
+    wrap_bad = 0
+    for _ in range(5):
+        o = torch.full_like(refs[0], float("nan"))
+        _score(p_, t_, s_, q_, 8, n_, o)
+        torch.cuda.synchronize()
+        wrap_bad += _mismatch(refs[0], o, _live(s_, 8, n_))
+    extra["wrap_mismatch"] = wrap_bad
+    extra["wrap_route_bad"] = int(buf.calls() != -(2**31) + 2)
     # a capture with no buffers for its shape class keeps the one-GPU scorer
     pages, table, seq, iq, nb = _case(16, 4, 3000, 7, device)
     iq_head = iq[:, rank : rank + 1].contiguous()
@@ -181,7 +237,7 @@ def rank_main(rank, init_method, cases, perf):
     dist.barrier(group=tp.cpu_group)
     destroy_model_parallel()
     destroy_distributed_environment()
-    return rank, report, capture_bad
+    return rank, report, capture_bad, extra
 
 
 def main():
@@ -214,18 +270,20 @@ def main():
             rank_main, [(r, init_method, cases, args.perf) for r in range(WORLD)]
         )
     ok = True
-    for rank, report, capture_bad in sorted(results):
-        for batch, S, ctx, takes, eager_bad, graph_bad, us in report:
+    for rank, report, capture_bad, extra in sorted(results):
+        for batch, S, ctx, takes, eager_bad, graph_bad, route_bad, us in report:
             line = (
                 f"rank {rank} B={batch} S={S} ctx={ctx} split4={takes} "
-                f"eager_mismatch={eager_bad} graph_mismatch={graph_bad}"
+                f"eager_mismatch={eager_bad} graph_mismatch={graph_bad} "
+                f"route_mismatch={route_bad}"
             )
             if us is not None:
                 line += f" us={us:.2f}"
             print(line)
-            ok &= eager_bad == 0 and graph_bad == 0
+            ok &= eager_bad == 0 and graph_bad == 0 and route_bad == 0
         print(f"rank {rank} capture-without-buffers mismatch={capture_bad}")
-        ok &= capture_bad == 0
+        print(f"rank {rank} {extra}")
+        ok &= capture_bad == 0 and not any(extra.values())
     assert ok, "split4 scores differ from the one-GPU scorer"
     print("PASS")
 

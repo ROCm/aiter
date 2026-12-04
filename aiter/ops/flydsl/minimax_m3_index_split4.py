@@ -238,17 +238,36 @@ class Split4Buffers:
         self.score_rcv = torch.as_tensor(
             _DevicePointer(self.score_ptrs[self.rank], sizes[0]), device=device
         ).view(torch.float32)
+        self.flags = torch.as_tensor(
+            _DevicePointer(self.flag_ptrs[self.rank], K.FLAG_BYTES), device=device
+        ).view(torch.int32)
         self.counts = torch.zeros(K.CNT_WORDS, dtype=torch.int32, device=device)
         self.lut = nvfp4_e4m3_lut(device)
+        # the stream (and its capture state) of the last call: a call on another
+        # stream is ordered after it (`_order_after_last`)
+        self.last_stream = None
+        self.last_capturing = False
         torch.cuda.synchronize(device)
         dist.barrier(group=tp.cpu_group)
+
+    def calls(self) -> int:
+        """Calls made so far on these buffers (the device counter; syncs)."""
+        return int(self.counts[K.CNT_SC].item())
+
+    def set_epoch(self, value: int) -> None:
+        """Test hook: put the call counter and this rank's flag words at ``value``
+        (every rank, between calls, then synchronize and barrier on the group)."""
+        self.counts[K.CNT_SC] = value
+        self.flags.fill_(value)
 
 
 _BUFFERS: dict = {}  # (device index, S, width) -> Split4Buffers, or None once refused
 
 
 @functools.cache
-def _push_kernel(query_len: int, small: bool):
+def _push_kernel(device_index: int, query_len: int, small: bool):
+    """One launcher per device: a compiled FlyDSL handle is bound to the device
+    it was compiled on (``_run_compiled`` keeps one handle a launcher)."""
     return K.compile_score_push(query_len, small)
 
 
@@ -270,6 +289,7 @@ def _restore_kernel():
         Lengths,
         SRC_STRIDE,
         DST_STRIDE,
+        DST_COL_STRIDE,
         SCALE,
         QUERY_LEN: tl.constexpr,
         TILE: tl.constexpr,
@@ -286,7 +306,7 @@ def _restore_kernel():
             src = (b // 64) * 64 + (b % 4) * 16 + (b % 64) // 4
             ok = b < live
             v = tl.load(Src + row * SRC_STRIDE + src, mask=ok)
-            tl.store(Dst + row * DST_STRIDE + b, v * SCALE, mask=ok)
+            tl.store(Dst + row * DST_STRIDE + b * DST_COL_STRIDE, v * SCALE, mask=ok)
 
     return _split4_restore
 
@@ -303,53 +323,52 @@ def split4_takes(batch: int, S: int, H: int, q_fp8: bool) -> bool:
     )
 
 
+def _order_after_last(buf: Split4Buffers, device) -> None:
+    """Calls on one buffer set must reach the GPU in one order on every rank and
+    must not overlap: a call reuses the counter, the flag words, the index-q and
+    the score buffers of the one before. A call on another stream than the last
+    one therefore waits for it (its restore included). Only between two eager
+    streams or two streams of one capture: an eager call is complete before a
+    graph that follows it replays, and a replay is ordered by its caller."""
+    cur = torch.cuda.current_stream(device)
+    capturing = torch.cuda.is_current_stream_capturing()
+    last = buf.last_stream
+    if last is not None and last != cur and capturing == buf.last_capturing:
+        cur.wait_stream(last)
+    buf.last_stream, buf.last_capturing = cur, capturing
+
+
 def maybe_score_split4(
     idx_q, k_data, k_scale, block_table, seq_lens, S, H, sm_scale, max_block, out
 ):
     """The scores of ``score_flydsl_nvfp4`` (k_round "e4m3", no CP shard) on four
     GPUs, written into ``out`` (allocated as ``alloc_score`` does when None), or
     None when the call takes the one-GPU scorer. Only the live blocks of each row
-    are written, as the one-GPU scorer does."""
+    are written, as the one-GPU scorer does. The caller has validated the
+    arguments (``_validate_metadata``).
+
+    The route is a function of rank-invariant values only (see the module
+    docstring). A call that takes it but whose tensors this route cannot read
+    (the NVFP4 page layout of `minimax_m3_index_score`'s cache views) raises
+    instead of falling back: a rank-local fallback would leave the peers waiting
+    in the collective."""
     from aiter import dtypes
 
-    if block_table is None or seq_lens is None or idx_q.dim() != 3:
-        return None
     batch = seq_lens.shape[0]
     if not split4_takes(batch, S, H, idx_q.dtype == dtypes.fp8):
         return None
     tp = _tp_group()
     if tp is None:
         return None
-    # the caller's NVFP4 page views: data [pages, 128, 64] then scale [pages, 128, 8]
-    # of one page, as `score_flydsl_nvfp4` takes them
-    page_stride = k_data.stride(0)
-    if (
-        block_table.dtype != torch.int32
-        or block_table.dim() != 2
-        or block_table.stride(1) != 1
-        or seq_lens.dtype != torch.int32
-        or not seq_lens.is_contiguous()
-        or k_data.dtype != torch.uint8
-        or k_scale.dtype != torch.uint8
-        or k_scale.stride(0) != page_stride
-        or k_scale.data_ptr() != k_data.data_ptr() + K.PAGE_CODES
-        or page_stride < K.PAGE_BYTES
-        or idx_q.shape != (batch * S, 1, K.D)
-        or idx_q.device.index != torch.cuda.current_device()
-        or (
-            out is not None
-            and (out.shape != (1, batch * S, max_block) or out.stride(2) != 1)
-        )
-    ):
-        return None
     width = -(-max_block // 64) * 64
-    key = (idx_q.device.index, S, width)
+    device = idx_q.device
+    key = (device.index, S, width)
     buf = _BUFFERS.get(key, False)
     if buf is False:
         if torch.cuda.is_current_stream_capturing():
             return None  # the same on every rank: they capture the same graphs
         try:
-            buf = Split4Buffers(tp, idx_q.device, S, width)
+            buf = Split4Buffers(tp, device, S, width)
             logger.info(
                 "minimax_m3 index split4: four-GPU decode scorer, %d rows a request, "
                 "%d blocks, from %d requests",
@@ -357,58 +376,77 @@ def maybe_score_split4(
                 width,
                 SPLIT4_MIN_REQS,
             )
-        except RuntimeError as error:
+        except RuntimeError as error:  # agreed by every rank
             logger.warning("minimax_m3 index split4 off: %s", error)
             buf = None
         _BUFFERS[key] = buf
     if buf is None:
         return None
 
+    # the page views: data [pages, 128, 64] then scale [pages, 128, 8] of one page
+    page_stride = k_data.stride(0)
+    if (
+        k_scale.stride(0) != page_stride
+        or k_scale.data_ptr() != k_data.data_ptr() + K.PAGE_CODES
+        or page_stride < K.PAGE_BYTES
+        or k_data.stride(1) != 64
+        or k_scale.stride(1) != 8
+        or block_table.stride(1) != 1
+    ):
+        raise ValueError(
+            "minimax_m3 index split4 reads the NVFP4 index cache as pages of "
+            f"[{K.BLK} x 64 B data | {K.BLK} x 8 B scales] (page stride >= "
+            f"{K.PAGE_BYTES}) and a row-major block table; set "
+            "AITER_MINIMAX_M3_INDEX_SPLIT4=0 on every rank for other layouts"
+        )
+
     from aiter.ops.flydsl.kernels.minimax_m3_index_score import alloc_score
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
     rows = batch * S
     if out is None:
-        out = alloc_score(batch, S, H, max_block, idx_q.device)
-    iq = (
-        idx_q.view(rows, K.D)
-        if idx_q.stride(0) == K.D and idx_q.stride(2) == 1
-        else (idx_q.reshape(rows, K.D).contiguous())
-    )
-    exe = _push_kernel(S, batch <= K.GRID_SMALL_REQS)
-    args = (
-        iq.data_ptr(),
-        k_data.data_ptr(),
-        buf.lut.data_ptr(),
-        *buf.score_ptrs,
-        block_table.data_ptr(),
-        seq_lens.data_ptr(),
-        buf.counts.data_ptr(),
-        *buf.flag_ptrs,
-        *buf.iq_ptrs,
-        int(buf.max_rows),
-        int(page_stride),
-        int(width),
-        int(rows * width * 4),
-        int(block_table.stride(0)),
-        _end_bytes(block_table),
-        int(batch),
-        int(buf.rank),
-        int(K.grid_for(batch, S)),
-        torch.cuda.current_stream(idx_q.device).cuda_stream,
-    )
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
-    _run_compiled(exe, *args)
-    score = buf.score_rcv[: rows * width].view(rows, width)
-    dst = out[0]
-    _restore_kernel()[(rows,)](
-        score,
-        dst,
-        seq_lens,
-        score.stride(0),
-        dst.stride(0),
-        float(sm_scale * LOG2E),
-        QUERY_LEN=S,
-        TILE=_RESTORE_TILE,
-    )
+        out = alloc_score(batch, S, H, max_block, device)
+    with torch.cuda.device(device):
+        _order_after_last(buf, device)
+        iq = (
+            idx_q.view(rows, K.D)
+            if idx_q.stride(0) == K.D and idx_q.stride(2) == 1
+            else idx_q.reshape(rows, K.D).contiguous()
+        )
+        exe = _push_kernel(device.index, S, batch <= K.GRID_SMALL_REQS)
+        args = (
+            iq.data_ptr(),
+            k_data.data_ptr(),
+            buf.lut.data_ptr(),
+            *buf.score_ptrs,
+            block_table.data_ptr(),
+            seq_lens.data_ptr(),
+            buf.counts.data_ptr(),
+            *buf.flag_ptrs,
+            *buf.iq_ptrs,
+            int(buf.max_rows),
+            int(page_stride),
+            int(width),
+            int(rows * width * 4),
+            int(block_table.stride(0)),
+            _end_bytes(block_table),
+            int(batch),
+            int(buf.rank),
+            int(K.grid_for(batch, S)),
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        _run_compiled(exe, *args)
+        score = buf.score_rcv[: rows * width].view(rows, width)
+        dst = out[0]
+        _restore_kernel()[(rows,)](
+            score,
+            dst,
+            seq_lens,
+            score.stride(0),
+            dst.stride(0),
+            dst.stride(1),
+            float(sm_scale * LOG2E),
+            QUERY_LEN=S,
+            TILE=_RESTORE_TILE,
+        )
     return out

@@ -2312,6 +2312,46 @@ def score_flydsl(
     )
 
 
+def _validate_call(
+    idx_q,
+    cache,
+    S,
+    H,
+    max_block,
+    block_table,
+    seq_lens,
+    out,
+    work_map,
+    k_scale,
+    nvfp4,
+    cp_world,
+    cp_rank,
+    sm_scale,
+):
+    """Every argument check of a scorer call, before any backend launches."""
+    batch, geom = _validate_metadata(
+        idx_q,
+        cache,
+        S,
+        H,
+        max_block,
+        block_table,
+        seq_lens,
+        out,
+        work_map,
+        k_scale=k_scale,
+        nvfp4=nvfp4,
+        cp_world=cp_world,
+        cp_rank=cp_rank,
+    )
+    if block_table is None or seq_lens is None:
+        raise ValueError("block_table and seq_lens are required")
+    scaled = sm_scale * LOG2E
+    if not math.isfinite(scaled) or not 2**-149 <= scaled <= (2 - 2**-23) * 2**127:
+        raise ValueError("sm_scale * LOG2E must be finite and positive in FP32")
+    return batch, geom
+
+
 def _score_impl(
     idx_q,
     cache,
@@ -2343,7 +2383,7 @@ def _score_impl(
     import torch
 
     mxfp4 = k_scale is not None
-    batch, geom = _validate_metadata(
+    batch, geom = _validate_call(
         idx_q,
         cache,
         S,
@@ -2353,16 +2393,13 @@ def _score_impl(
         seq_lens,
         out,
         work_map,
-        k_scale=k_scale,
-        nvfp4=nvfp4,
-        cp_world=cp_world,
-        cp_rank=cp_rank,
+        k_scale,
+        nvfp4,
+        cp_world,
+        cp_rank,
+        sm_scale,
     )
-    if block_table is None or seq_lens is None:
-        raise ValueError("block_table and seq_lens are required")
     scaled = sm_scale * LOG2E
-    if not math.isfinite(scaled) or not 2**-149 <= scaled <= (2 - 2**-23) * 2**127:
-        raise ValueError("sm_scale * LOG2E must be finite and positive in FP32")
     q_fp8 = idx_q.dtype == dtypes.fp8
     if mxfp4:
         geom = {**geom, "nt_k": MXFP4_K_CACHE}
@@ -2482,9 +2519,26 @@ def score_flydsl_nvfp4(
         raise ValueError(f"k_round must be one of {NVFP4_ROUNDINGS}, got {k_round!r}")
     if k_round == "e4m3" and cp_world == 1:
         # TP4 gfx950: the same scores from the four GPUs of aiter's TP group, a
-        # collective (`minimax_m3_index_split4`); None keeps this GPU's scorer
+        # collective (`minimax_m3_index_split4`); None keeps this GPU's scorer.
+        # The checks run first, whichever backend then launches.
         from aiter.ops.flydsl.minimax_m3_index_split4 import maybe_score_split4
 
+        _validate_call(
+            idx_q,
+            k_data,
+            S,
+            H,
+            max_block,
+            block_table,
+            seq_lens,
+            out,
+            work_map,
+            k_scale,
+            k_round,
+            cp_world,
+            cp_rank,
+            sm_scale,
+        )
         scores = maybe_score_split4(
             idx_q,
             k_data,

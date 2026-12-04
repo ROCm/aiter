@@ -338,6 +338,16 @@ def compile_score_push(ql: int, small: bool):
             )
             + 1
         )
+        zero = fx.Int32(0)
+
+        def lag(f):
+            """How far flag value ``f`` trails this call, wrap-safe: the int32
+            difference (two's complement), negative while the flag is behind. The
+            epoch is an int32 that wraps after 2^31 calls; comparing values
+            (``f < calls``) would accept stale flags there, a difference does
+            not as long as no flag is 2^31 calls old."""
+            return f - calls
+
         btr = buffer_ops.create_buffer_resource_from_addr(
             arg_bt, num_records_bytes=i64_bt_bytes
         )
@@ -679,19 +689,20 @@ def compile_score_push(ql: int, small: bool):
                 )
 
                 def poll(word=word):
-                    lo = _flag_read(word)
+                    lo = lag(_flag_read(word))
                     if const_expr(UNIT):
                         for p in range_constexpr(1, WORLD):
                             lo = _min(
-                                lo, _flag_read(word + fx.Int64(p * SC_MAX_REQS * 4))
+                                lo,
+                                lag(_flag_read(word + fx.Int64(p * SC_MAX_REQS * 4))),
                             )
                     return lo
 
-                f = calls
+                f = zero
                 if want:
                     f = poll()
-                while fx.Int64(fx.rocdl.ballot(T.i64, want & (f < calls))) != 0:
-                    if want & (f < calls):
+                while fx.Int64(fx.rocdl.ballot(T.i64, want & (f < zero))) != 0:
+                    if want & (f < zero):
                         f = poll()
                 qr0 = q_load(r_0, n > 0)
                 # the loop head merges this path with the back edge: nothing pending
@@ -864,17 +875,17 @@ def compile_score_push(ql: int, small: bool):
             """Every done word of this rank: thread t polls words t, t + 256, ... in one round trip per poll."""
 
             def done_min():
-                lo = calls
+                lo = zero
                 for i in range_constexpr(SC_MAX_WG // (64 * NW)):
                     w = tx + i * 64 * NW
                     f = _flag_read(
                         mine + fx.Int64((SC_DONE + _min(w, SC_MAX_WG - 1)) * 4)
                     )
-                    lo = _min(lo, (w < i32_nwg).select(f, calls))
+                    lo = _min(lo, (w < i32_nwg).select(lag(f), zero))
                 return lo
 
             lo = done_min()
-            while fx.Int64(fx.rocdl.ballot(T.i64, lo < calls)) != 0:
+            while fx.Int64(fx.rocdl.ballot(T.i64, lo < zero)) != 0:
                 lo = done_min()
             fx.gpu.barrier()
 
@@ -898,9 +909,9 @@ def compile_score_push(ql: int, small: bool):
         def wait_all():
             """Every rank's flag: this rank's receive buffer is complete."""
             if tx < WORLD:
-                f = _flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4))
-                while f < calls:
-                    f = _flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4))
+                f = lag(_flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4)))
+                while f < zero:
+                    f = lag(_flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4)))
             fx.gpu.barrier()
             # workgroup scope: the receive buffer is uncached memory, no stale L2 lines to invalidate
             _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
