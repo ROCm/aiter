@@ -60,6 +60,18 @@ def append_shared_expert(
     """`(weights, ids)` with one more column: routed ids remapped to the per-rank
     (routed + shared) layout (-1 stays -1), then a weight-1.0 route to
     `shared_expert_id`. Weights are float32."""
+    # The outputs are new tensors shaped from the ids: later checks cannot see a
+    # mismatch the kernel would read past.
+    if topk_ids.dim() != 2 or topk_weights.shape != topk_ids.shape:
+        raise ValueError(
+            f"topk_weights {tuple(topk_weights.shape)} and topk_ids "
+            f"{tuple(topk_ids.shape)} must have one shape [tokens, topk]"
+        )
+    if topk_ids.device.type != "cuda" or topk_weights.device != topk_ids.device:
+        raise ValueError(
+            f"topk_weights ({topk_weights.device}) and topk_ids ({topk_ids.device}) "
+            "must be on one CUDA device"
+        )
     num_tokens, topk = topk_ids.shape
     out_ids = torch.empty(
         (num_tokens, topk + 1), dtype=topk_ids.dtype, device=topk_ids.device

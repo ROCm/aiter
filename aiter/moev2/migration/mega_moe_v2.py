@@ -191,7 +191,7 @@ class MegaMoEV2Template(PlanSource):
     `capture()` loads the instance's kernels once (legacy's `preload_aot_bundles`, no
     GPU dispatch) and compiles the shared route. The weight layout is the one the AOT
     replay shuffles to (`shuffle_weight_a16w4(16)`); `weight_layout()` does not name it
-    yet (4.10)."""
+    yet (4.10). Weights with `bias1` or `bias2` are refused."""
 
     weights: MoeWeights
     world_size: int
@@ -226,6 +226,9 @@ class MegaMoEV2Template(PlanSource):
             raise ValueError(f"max_tokens_per_rank={m} must be a power of two")
         if self.weights.w1_scale is None or self.weights.w2_scale is None:
             raise ValueError("MegaMoEV2 needs w1_scale and w2_scale")
+        if self.weights.bias1 is not None or self.weights.bias2 is not None:
+            # The instance has no biases: `_build` and `bind` would drop them.
+            raise NotImplementedError(f"{NAME}: MegaMoEV2 has no bias1 or bias2")
         self.fanout_masks = tuple(int(mask) for mask in self.fanout_masks)
         if self.small_m_mtprs is not None:
             self.small_m_mtprs = tuple(int(c) for c in self.small_m_mtprs)

@@ -650,6 +650,20 @@ def test_template_checks(kw, match):
         path.MegaMoEV2Template(**{**args, **kw})
 
 
+@pytest.mark.parametrize("bias", ["bias1", "bias2"])
+def test_template_refuses_biases(bias):
+    """The instance has no biases (`_build` and `bind` pass the weights and scales
+    only): biased weights are refused, at construction and when bound."""
+    biased = dataclasses.replace(
+        _meta_weights(48), **{bias: torch.empty(48, 1, device="meta")}
+    )
+    template = _v4_template(1024)
+    with pytest.raises(NotImplementedError, match="no bias1 or bias2"):
+        dataclasses.replace(template, weights=biased)
+    with pytest.raises(ValueError, match=f"weights.{bias} is"):
+        template.check_weights(biased)
+
+
 class _Group:
     """A `GroupCoordinator` as the engine reads it."""
 
@@ -1052,6 +1066,41 @@ def test_shared_route_matches_vllm(tokens):
     )
     assert torch.equal(got_ids, want_ids) and torch.equal(got_w, want_w)
     assert got_w.dtype == torch.float32 and got_w.is_contiguous()
+
+
+@pytest.mark.parametrize(
+    "weights_shape, ids_shape, match",
+    [
+        ((1, 6), (2, 6), "one shape"),
+        ((2, 5), (2, 6), "one shape"),
+        ((12,), (12,), "one shape"),
+        ((2, 6), (2, 6), "one CUDA device"),
+    ],
+)
+def test_shared_route_refuses_mismatched_inputs(weights_shape, ids_shape, match):
+    """Refused before any launch, so CPU tensors are enough."""
+    from aiter.moev2.routing import shared_route
+
+    with pytest.raises(ValueError, match=match):
+        shared_route.append_shared_expert(
+            torch.ones(weights_shape),
+            torch.zeros(ids_shape, dtype=torch.int32),
+            shared_expert_id=48,
+            routed_per_rank=48,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_shared_route_refuses_inputs_on_two_devices():
+    from aiter.moev2.routing import shared_route
+
+    with pytest.raises(ValueError, match="one CUDA device"):
+        shared_route.append_shared_expert(
+            torch.ones(2, 6),
+            torch.zeros(2, 6, dtype=torch.int32, device="cuda"),
+            shared_expert_id=48,
+            routed_per_rank=48,
+        )
 
 
 def test_path_registration():
