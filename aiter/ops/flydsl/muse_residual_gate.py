@@ -109,7 +109,8 @@ def flydsl_muse_residual_gate_rmsnorm(
                 pre_eps,
                 weighted_post,
                 gpu_stream,
-                specialization_key=(*specialization, n_rows),
+                # The row count is a launch argument: one launcher per block size.
+                specialization_key=(*specialization, block_size),
             )
         else:
             streaming = n_rows >= 1024

@@ -76,6 +76,7 @@ def flydsl_muse_post_expert_combine(
             _WIDTH,
             eps,
             current_stream_arg(slots.device),
-            specialization_key=(slots.device.index, tokens, eps),
+            # The token count is a launch argument, so every count shares a launcher.
+            specialization_key=(slots.device.index, eps),
         )
     return out

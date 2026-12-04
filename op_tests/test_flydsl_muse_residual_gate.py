@@ -102,6 +102,34 @@ def test_muse_residual_gate(batch, weighted_post):
     return result
 
 
+def test_muse_residual_gate_row_counts():
+    """A new row count reuses the compiled TDM launcher of its block size."""
+    from aiter.ops.flydsl import flydsl_muse_residual_gate_rmsnorm
+    from aiter.ops.flydsl.kernels.muse_residual_gate import _launch_tdm
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gate = torch.randn(_HIDDEN, dtype=torch.bfloat16, device=device).float() / 0.3
+    beta = torch.sigmoid(gate)
+    alpha = (torch.sigmoid(-gate) * (1 + beta)).clamp_min(1e-3).sqrt()
+    pre_weight = (1 + 0.125 * torch.randn(_HIDDEN, device=device)).bfloat16()
+
+    def run(batch):
+        stream = torch.randn((batch, _HIDDEN), dtype=torch.float32, device=device)
+        branch = torch.randn((batch, _HIDDEN), dtype=torch.bfloat16, device=device)
+        args = stream, branch, alpha, beta, pre_weight
+        actual = flydsl_muse_residual_gate_rmsnorm(*args)
+        for expect, value in zip(run_torch(*args, None), actual):
+            error = checkAllclose(expect.float(), value.float(), rtol=2e-2, atol=3.2e-2)
+            assert error == 0, f"{batch} rows failed the numeric comparison"
+        return len(_launch_tdm._cf_by_specialization)
+
+    # Up to 64 rows launch 256 lanes per row, more rows launch 128.
+    for first, others in ((3, (1, 61)), (131, (65, 1027, 4099))):
+        launchers = run(first)
+        for batch in others:
+            assert run(batch) == launchers, f"{batch} rows built another launcher"
+
+
 def main():
     if get_gfx_runtime() != "gfx1250":
         aiter.logger.warning("Muse's fused residual gate requires gfx1250")
@@ -114,6 +142,7 @@ def main():
         test_muse_residual_gate(batch, weighted_post)
         for batch, weighted_post in itertools.product(args.batch, (False, True))
     ]
+    test_muse_residual_gate_row_counts()
     aiter.logger.info(
         "Muse residual gate\n%s", pd.DataFrame(rows).to_markdown(index=False)
     )
