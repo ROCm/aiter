@@ -475,6 +475,32 @@ def _launch_gemm_impl(
         # (M tile, N tile, batch * k_batch + split); the fp32 fused split-K
         # grid is 1-D and passes them decoded (see kernel_gemm).
         bid_x, bid_y, bid_z = fx.block_idx if bids is None else bids
+        if const_expr(xcd_swizzle == 1 and bids is None):
+            # xcd_swizzle 1: the M tiles of one (N tile, batch / split) share an XCD, so
+            # the B block they all read comes from HBM once (into that XCD's L2) instead
+            # of once per XCD they would land on. Workgroups go round-robin over the 8
+            # XCDs in dispatch order (x fastest): dispatch slot L = x + gx (y + gy z) runs
+            # on XCD L % 8. Group g = (y, z); groups are dealt 8 at a time, a group's gx
+            # tiles at slots with one residue; a tail of fewer than 8 groups runs as is.
+            _gx = (fx.Int32(i32_m) + fx.Int32(BM - 1)) // fx.Int32(BM)
+            _gy = N // BN
+            _groups = _gy * (batch * k_batch)
+            _full = _groups // 8 * 8
+            _L = fx.Int32(bid_x) + _gx * (
+                fx.Int32(bid_y) + fx.Int32(_gy) * fx.Int32(bid_z)
+            )
+            _in_full = _L < _gx * fx.Int32(_full)
+            _q = _L // fx.Int32(8)
+            _m_f = _q % _gx
+            _g_f = _q // _gx * fx.Int32(8) + _L % fx.Int32(8)
+            _r = _L - _gx * fx.Int32(_full)
+            _m_t = _r % _gx
+            _g_t = fx.Int32(_full) + _r // _gx
+            _m = _in_full.select(_m_f, _m_t)
+            _g = _in_full.select(_g_f, _g_t)
+            bid_x = _m
+            bid_y = _g % fx.Int32(_gy)
+            bid_z = _g // fx.Int32(_gy)
         # split-K: grid.z = batch*k_batch, bid_z = bz_batch*k_batch + ks. ks (=bid_z%k_batch)
         # selects this split's K range [kt0, kt0+k_tiles_local); bz_batch is the real batch
         # index. When k_batch==1, kt0 folds to 0 and bz_batch==bid_z (no-split codegen).
@@ -488,8 +514,9 @@ def _launch_gemm_impl(
         lane = tid % 64
         lane_div_16 = lane // 16
         lane_mod_16 = lane % 16
-        # XCD swizzle: remap (bid_x, bid_y) for L2-cache reuse (no-op when xcd_swizzle<=0).
-        if const_expr(xcd_swizzle > 0):
+        # XCD swizzle: remap (bid_x, bid_y) for L2-cache reuse (xcd_swizzle > 1; 1 is the
+        # M-tile co-location above, 0 none).
+        if const_expr(xcd_swizzle > 1):
             from ..mfma_preshuffle_pipeline import xcd_remap_bx_by
 
             _bx, _by = xcd_remap_bx_by(
@@ -568,14 +595,7 @@ def _launch_gemm_impl(
         lds_copy = fx.make_copy_atom(fx.UniversalCopy128b(), Int32)
         # The prefetch pipeline's LDS DMAs are async: they retire by asyncmark
         # group, so an LDS read is not held behind every copy in flight.
-        dma_atom = fx.make_copy_atom(
-            (
-                fx.rocdl.cdna4.BufferLoadAsyncLDS128b()
-                if _pf
-                else fx.rocdl.BufferCopyLDS128b()
-            ),
-            128,
-        )
+        dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
         _i8s = fx.PointerType.get(Int8.ir_type, fx.AddressSpace.Shared, 512)
         sA0_i8 = fx.recast_iter(_i8s, lds.a0.ptr)
 
@@ -790,14 +810,7 @@ def _launch_gemm_impl(
                     sc_panels.append(
                         (sb_row, by_n, SC_RS_B, SC_PASS_B, SC_PANEL_A, b_rows_per)
                     )
-                sc_dma = fx.make_copy_atom(
-                    (
-                        fx.rocdl.cdna4.BufferLoadAsyncLDS32b()
-                        if _pf
-                        else fx.rocdl.BufferCopyLDS32b()
-                    ),
-                    32,
-                )
+                sc_dma = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS32b(), 32)
                 sc_row_copy = fx.make_copy_atom(
                     {
                         1: fx.UniversalCopy32b,

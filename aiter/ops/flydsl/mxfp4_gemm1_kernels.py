@@ -8,9 +8,11 @@ import torch
 
 from aiter.jit.utils.chip_info import get_num_xcds
 from aiter.ops.flydsl import moe_kernels as _moe_kernels
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.mxfp4_kname import MXFP4_G1_VARIANTS
 
 
+@aot_factory("mxfp4_moe_gemm1")
 @functools.cache
 def _get_compiled_mxfp4_gemm1_port(
     BM,
@@ -34,6 +36,7 @@ def _get_compiled_mxfp4_gemm1_port(
     native_scale_layout=False,
     num_waves=4,
     k_wave=1,
+    bf16_act_quant=False,
     num_xcds=8,
 ):
     from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
@@ -60,6 +63,7 @@ def _get_compiled_mxfp4_gemm1_port(
         native_scale_layout=native_scale_layout,
         num_waves=num_waves,
         k_wave=k_wave,
+        bf16_act_quant=bf16_act_quant,
         num_xcds=num_xcds,
     )
 
@@ -236,6 +240,7 @@ def flydsl_mxfp4_gemm1(
     stream=None,
     num_waves=4,
     k_wave=1,
+    bf16_act_quant=False,
 ):
     """Launch GEMM1; v2 output keeps payload rows in expert-sorted order."""
     _assert_supported(
@@ -284,6 +289,7 @@ def flydsl_mxfp4_gemm1(
         native_scale_layout,
         num_waves,
         k_wave,
+        bf16_act_quant,
         get_num_xcds() if num_xcds is None else num_xcds,
     )
     grid = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)

@@ -10,7 +10,7 @@ from torch import Tensor
 
 from aiter.jit.utils.chip_info import get_num_xcds
 
-from .aot_cache import FlyDSLAotCache
+from .aot_launch import aot_factory
 from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     TILE_K,
     TILE_M,
@@ -19,8 +19,6 @@ from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     kernelInstance,
     kernels_by_name,
 )
-
-_AOT_CACHE = FlyDSLAotCache("gemm_a8w8_blockscale")
 
 
 def is_supported(XQ: Tensor, WQ: Tensor, Out: Tensor, preshuffle_b: bool) -> bool:
@@ -82,12 +80,13 @@ def _prepare_scales(
     return sa, w_scale.contiguous().view(-1)
 
 
+@aot_factory("gemm_a8w8_blockscale")
 @functools.lru_cache(maxsize=1024)
 def _compile_gemm(
     N: int,
     K: int,
     kernel_name: str,
-    device_index: int,
+    device: torch.device,
     out_dtype: torch.dtype,
     num_xcds: int,
 ):
@@ -137,7 +136,7 @@ def run_gemm_a8w8_blockscale(
     if x_scale.device != XQ.device or w_scale.device != XQ.device:
         raise ValueError("FlyDSL blockscale scales must be on the input device")
 
-    from .kernels.tensor_shim import current_stream_arg
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
     M, K = XQ.shape
     N = WQ.shape[0]
@@ -147,16 +146,14 @@ def run_gemm_a8w8_blockscale(
         num_xcds = get_num_xcds()
         # Every tensor is contiguous and only Out's dtype varies, so the
         # compile arguments determine the launcher's argument signature. The
-        # device keeps one launcher per device on the JIT path, as
-        # _compile_gemm does; on disk the entry is shared by every device.
-        key = (N, K, kernel_name, Out.dtype, num_xcds, XQ.device)
+        # device keeps one launcher per device on the JIT path; on disk the
+        # entry is shared by every device. The workgroup remap is built for the
+        # device's XCD count, which the cache fingerprint does not cover, so it
+        # is a compile argument too.
         # Keep matrix dimensions separate in the launch ABI: flattening a
         # >2**31-element matrix overflows a dynamic i32 FlyDSL extent.
-        _AOT_CACHE.launch(
-            key,
-            lambda: _compile_gemm(
-                N, K, kernel_name, XQ.device.index, Out.dtype, num_xcds
-            ),
+        _run_compiled(
+            _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, num_xcds),
             XQ.contiguous().view(torch.int8),
             WQ.contiguous().view(torch.int8),
             out_contiguous,

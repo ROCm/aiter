@@ -59,7 +59,9 @@ class ScalePreshuffledS2R:
         self.n_pairs = n_tiles // 2
         self.k1_stride = K // 256  # i32 groups of 64 per 32-row super-row
         self.lane = fx.thread_idx.x % 64
-        # Same byte count as the raw layout, just permuted.
+        # The layout covers the rows padded to 256 (what the launcher validates):
+        # a row in the last, partial 32-row group sits past rows * K / 32 bytes.
+        rows = ceildiv(rows, 256) * 256
         t_i8 = fx.rocdl.make_buffer_tensor(
             scale_arg,
             max_size=False,
@@ -873,5 +875,11 @@ def compile_mxfp8_gemm_8w(
                 "rocdl.flat_work_group_size": "512,512",
             },
         ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
+
+    # New LLVM (FlyDSL >= 0.5.5) spills the 8-wave main loop at 256 VGPR / 0 AGPR
+    # (waves_per_eu=2, 512 threads); reverse local assignment removes the spills.
+    launch_gemm.compile_hints = {
+        "llvm_options": {"greedy-reverse-local-assignment": True},
+    }
 
     return launch_gemm

@@ -10,6 +10,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.jit.utils.chip_info import get_cu_num
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
     global_typed_ptr,
     lds_typed_ptr,
@@ -477,6 +478,7 @@ def gemm2_a16w4_grid(
     return total_work
 
 
+@aot_factory("moe_a16wmix_gemm2")
 @functools.cache
 def compile_gemm2_a16w4_port(
     BM=32,
