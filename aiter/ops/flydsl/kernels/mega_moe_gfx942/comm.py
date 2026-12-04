@@ -9,7 +9,9 @@ advances it). ``ws``: counts [NPES][E_GLOBAL], flags [2][NPES], arrived [blocks]
 large_M's scale flag. The hybrid path (blocks of 128 rows, ``tail_min``) also keeps in
 ``sched`` its queues' task ends [8] (at 8) and its task list [blocks] (after the scale
 flags): an expert's rows run as 256-row large_M tasks, two blocks each, and a tail of
-at most ``tail_min`` rows as 128-row main tasks; a task is ``first block * 2 + large``.
+at most ``tail_min`` rows as 128-row main tasks (all of them with prep's ``main_only``);
+a task is ``first block * 2 + large``, its entry also holds its local expert from bit
+TASK_EXPERT_SHIFT.
 """
 
 import flydsl.compiler as flyc
@@ -39,6 +41,7 @@ SCHED_EXPECTED = 16
 # expected rows, GEMM1 tiles done and scale flags (SCHED_EXPECTED + SCHED_TASKS * blocks)
 SCHED_QEND = QUEUES
 SCHED_TASKS = 3
+TASK_EXPERT_SHIFT = 20
 # Send-order keys: a route's block position in its destination's queue (last: later).
 MAX_KEYS = 64
 # Routes per prep thread with their loads issued together; plan routes per thread.
@@ -57,14 +60,21 @@ def row_bits(e_global, wide):
     return 31 - (e_global - 1).bit_length() if wide else ROW_BITS
 
 
-def hybrid_split(rows, tail_min):
+def hybrid_split(rows, tail_min, main_only):
     """(large_M tasks, main tasks) of an expert's ``rows`` on the hybrid path: a 256-row
-    task per full 256 rows and for a tail past ``tail_min`` rows, else a 128-row task
-    per 128 rows of the tail."""
-    tail = rows & 255
-    big = tail > tail_min
+    task per full 256 rows and for a tail past ``tail_min`` rows (a pair: of an expert
+    below 256 rows, of one past them), else a 128-row task per 128 rows of the tail;
+    ``main_only`` != 0: a 128-row task per 128 rows."""
+    below, past = tail_min
+    full, tail = rows >> 8, rows & 255
+    least = fx.Int32(below)
+    if const_expr(past != below):
+        least = (full > 0).select(fx.Int32(past), least)
+    split = main_only == 0
+    big = split & (tail > least)
     one, zero = fx.Int32(1), fx.Int32(0)
-    return (rows >> 8) + big.select(one, zero), big.select(zero, (tail + 127) >> 7)
+    large = split.select(full + big.select(one, zero), zero)
+    return large, big.select(zero, (split.select(tail, rows) + 127) >> 7)
 
 
 @flyc.jit
@@ -223,8 +233,9 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m, tail_min=None):
     """One workgroup of 1024 threads per rank: route_idx [T*TOPK] (each route's rank
     among this rank's routes to its expert), the count exchange, num_valid [1] (rows
     this rank receives, capped at s_cap) and the plan tables (blocks of ``block_m``
-    rows). ``tail_min`` (the hybrid path, 128-row blocks): also this rank's experts'
-    first tasks and large_M tasks (PLAN_TASK_*) and its queues' task ends (sched)."""
+    rows). ``tail_min`` (the hybrid path, 128-row blocks; ``hybrid_split``'s): also
+    this rank's experts' first tasks and large_M tasks (PLAN_TASK_*) and its queues'
+    task ends (sched), main tasks only where the call's ``main_only`` != 0."""
     o = layout(E_LOCAL, NPES)
     E_GLOBAL, CFLAG, ARRIVED = o["E_GLOBAL"], o["CFLAG"], o["ARRIVED"]
     PLAN_MIN, PLAN_BASE, PLAN_QSTART = o["PLAN_MIN"], o["PLAN_BASE"], o["PLAN_QSTART"]
@@ -241,7 +252,9 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m, tail_min=None):
     COUNT_PASSES = (COUNTS + PREP_THREADS - 1) // PREP_THREADS
     assert E_GLOBAL + NPES <= PREP_THREADS and NPES * 9 <= PREP_THREADS
     # A partial large_M task holds rows of both its blocks.
-    assert not tasks or (block_m == 128 and 128 <= tail_min < 256), (block_m, tail_min)
+    assert not tasks or (
+        block_m == 128 and len(tail_min) == 2 and all(128 <= t < 256 for t in tail_min)
+    ), (block_m, tail_min)
     _mega_row = _mega_row_fn(E_GLOBAL, P_COUNTS, NPES)
 
     def round_block(rows):
@@ -264,6 +277,7 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m, tail_min=None):
         num_routes: fx.Int32,
         me: fx.Int32,
         s_cap: fx.Int32,
+        main_only: fx.Int32,
     ):
         tid = fx.Int32(fx.thread_idx.x)
         lds = fx.SharedAllocator().allocate(Shared).peek().words.ptr
@@ -403,9 +417,13 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m, tail_min=None):
             if tid < E_LOCAL:
                 first = fx.Int32(0)
                 for k in range_constexpr(E_LOCAL - 1):
-                    nl, nm = hybrid_split(lds[P_TOTAL + me * E_LOCAL + k], tail_min)
+                    nl, nm = hybrid_split(
+                        lds[P_TOTAL + me * E_LOCAL + k], tail_min, main_only
+                    )
                     first = first + (tid > k).select(nl + nm, fx.Int32(0))
-                nl, _ = hybrid_split(lds[P_TOTAL + me * E_LOCAL + tid], tail_min)
+                nl, _ = hybrid_split(
+                    lds[P_TOTAL + me * E_LOCAL + tid], tail_min, main_only
+                )
                 _store(lds, P_TBASE + tid, first)
                 _store(lds, P_NL + tid, nl)
                 _store(pPlan, PLAN_TASK_BASE + tid, first)
@@ -421,7 +439,7 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m, tail_min=None):
                     start = lds[P_BASE + me * E_LOCAL + at]
                     e = ((step < E_LOCAL) & (start <= end_row)).select(step, e)
                 g = me * E_LOCAL + e
-                nl, nm = hybrid_split(lds[P_TOTAL + g], tail_min)
+                nl, nm = hybrid_split(lds[P_TOTAL + g], tail_min, main_only)
                 j = _div_pow2(end_row - lds[P_BASE + g], block_m)  # e's blocks before
                 ahead = _min(nl, (j + 1) >> 1) + fx.max(
                     _min(j - 2 * nl, nm), fx.Int32(0)
@@ -450,6 +468,8 @@ def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False, tasks=False):
     # A closure value, in FlyDSL's cache key (module globals are not).
     info_row_bits = row_bits(E_GLOBAL, wide)
     assert block_m <= PLAN_THREADS
+    # the task list entries' local expert
+    assert not tasks or E_LOCAL < 1 << (31 - TASK_EXPERT_SHIFT), E_LOCAL
 
     @fx.struct
     class Shared:
@@ -558,11 +578,12 @@ def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False, tasks=False):
                     at = pPlan[PLAN_TASK_BASE + e] + (
                         SCHED_EXPECTED + SCHED_TASKS * _div_pow2(s_cap, block_m)
                     )
+                    entry = block * 2 + (e << TASK_EXPERT_SHIFT)
                     if j < 2 * nl:
                         if (j & 1) == 0:
-                            _store(pSched, at + (j >> 1), block * 2 + 1)
+                            _store(pSched, at + (j >> 1), entry + 1)
                     else:
-                        _store(pSched, at + j - nl, block * 2)
+                        _store(pSched, at + j - nl, entry)
             pos = first_row + tid
             if const_expr(block_m < PLAN_THREADS):
                 if tid < block_m:  # the threads past a block's rows write nothing

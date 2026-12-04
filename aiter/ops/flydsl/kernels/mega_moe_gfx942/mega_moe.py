@@ -69,9 +69,10 @@ class MegaMoEGfx942:
     the current stream (or ``stream``) of the layer's device. ``small_m_enabled`` builds
     small_M (up to max(``small_m_mtprs``) tokens per rank), ``large_m_enabled`` large_M
     next to the main path, ``hybrid_enabled`` the hybrid path (``hybrid.py``; ``route``
-    picks it where ``route_policy.hybrid``); all off by default. A call without counts
-    runs large_M, or main after ``set_large_m_enabled(False)``. ``check_route``
-    (debugging) has every call compare the ranks' paths first."""
+    picks it where ``route_policy.hybrid``; a call with counts or max_tokens runs it as
+    main tasks only where ``route_policy.hybrid_main_only``); all off by default. A call
+    without counts runs large_M, or main after ``set_large_m_enabled(False)``.
+    ``check_route`` (debugging) has every call compare the ranks' paths first."""
 
     def __init__(
         self,
@@ -415,13 +416,25 @@ class MegaMoEGfx942:
             )
         with _on(stream):
             ids, w = self._routes(x_bf16, topk_ids, wts)
-            return self._extend(route).forward(x_bf16, ids, w, self._W)
+            main_only = self._main_only(route, counts, max_tokens)
+            return self._extend(route).forward(
+                x_bf16, ids, w, self._W, main_only=main_only
+            )
 
     __call__ = forward
 
     def _extend(self, route):
         """The ExtendRuntime of a path other than small_M."""
         return {LARGE_M: self._large, HYBRID: self._hybrid}.get(route, self._main)
+
+    def _main_only(self, route, counts, max_tokens):
+        """Whether a call on ``route`` with ``counts`` (or ``max_tokens`` on every rank)
+        runs main tasks only (the hybrid path, ``route_policy.hybrid_main_only``)."""
+        if route != HYBRID or (counts is None and max_tokens is None):
+            return False
+        if counts is None:
+            counts = (int(max_tokens),) * self.world_size
+        return self.route_policy.hybrid_main_only(self._counts(counts))
 
     def forward_prequant(
         self,
@@ -455,7 +468,10 @@ class MegaMoEGfx942:
         route, _ = self._pick(T, counts, max_tokens, route, prequant=True)
         with _on(stream):
             ids, w = self._routes(x_q, topk_ids, wts)
-            return self._extend(route).forward(x_q, ids, w, self._W, x_scale)
+            main_only = self._main_only(route, counts, max_tokens)
+            return self._extend(route).forward(
+                x_q, ids, w, self._W, x_scale, main_only=main_only
+            )
 
     def forward_small_m(
         self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True

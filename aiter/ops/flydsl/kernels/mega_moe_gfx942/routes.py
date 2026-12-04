@@ -9,6 +9,12 @@ against 3.5 ms on main while one rank prefills: 4096, 2, 2, 2). With ``hybrid`` 
 instance that has the hybrid path) every call small_M does not take runs the hybrid
 path. The thresholds are measured per (CUs, EP ranks, H, I, experts per rank, top-k) by
 ``bench_mega_moe_gfx942.py --tune``; a layer without a row takes the nearest one's.
+Where the busiest rank passes ``hybrid_main_pct`` percent of the rows or more (one rank
+prefilling), the hybrid path runs main tasks only: the other ranks' combine then goes
+to one rank, over one link each, and bounds the call, and main tasks return rows
+sooner than large_M tasks (MI300X, EP4 DeepSeek-V4-Flash, rank 0 sending 192 rows to
+every expert: large_M 13% slower than main). So it does up to ``hybrid_main_max`` rows
+on the busiest rank: a large_M task of a busy expert then lengthens a short call.
 """
 
 from dataclasses import dataclass
@@ -28,6 +34,18 @@ class RoutePolicy:
     main_max: int = 0
     main_total: int = UNBOUNDED
     hybrid: bool = False
+    hybrid_main_pct: int = 0
+    hybrid_main_max: int = 0
+
+    def hybrid_main_only(self, counts):
+        """Whether the hybrid path runs a call whose ranks pass ``counts`` rows as main
+        tasks only: the busiest rank passes at least ``hybrid_main_pct`` percent of the
+        rows (0: never) or at most ``hybrid_main_max`` rows."""
+        rows = [max(int(c), 1) for c in counts]
+        busiest, pct = max(rows), self.hybrid_main_pct
+        return busiest <= self.hybrid_main_max or (
+            0 < pct and 100 * busiest >= pct * sum(rows)
+        )
 
     def pick(self, counts, *, small_rows=0, large=True, hybrid=False):
         """The path of a call whose ranks pass ``counts`` rows (no rows: one padding
@@ -62,8 +80,22 @@ _TUNED = {
 }
 # The devices' defaults (not measured for the layer): on MI300X / MI325X large_M is
 # faster than the main path from about 1000 tokens per rank (DeepSeek-V4-Flash, 8 ranks,
-# uniform routing); on MI308X past 2048 (DeepSeek-V4.1-Flash, 4 ranks alike).
-_DEFAULT = {304: RoutePolicy(main_max=1024), 80: RoutePolicy(512, 2048)}
+# uniform routing); on MI308X past 2048 (DeepSeek-V4.1-Flash, 4 ranks alike). On MI300X
+# the hybrid path is within 2.5% of the faster of the two on every extend step measured
+# (bench_mega_moe_gfx942.py: DeepSeek-V4-Flash, -V4.1-Flash and MiMo-V2.6-Flash on 4
+# and 8 ranks, 256 to 8192 rows per rank, uniform, random-token and LongBench-v2
+# routing) and 1.5-4% faster over the steps of the recorded distributions, with main
+# tasks only from 75% of the rows on one rank (DeepSeek-V4.1-Flash, random-token
+# routing: 4096, 2, 2, 2 on 4 ranks 1.06 -> 0.99 of main, 8192 and 2 on 8 ranks 1.085
+# -> 0.99, 4096, 1024, 2, 2 1.04 -> 0.99; 4096, 4096, 2, 2 0.95 -> 1.0) and up to 448
+# rows per rank (384 on 4 ranks 1.06 -> 1.02 of main, 256 on 8 ranks 1.07 -> 0.98; 512
+# on 8 ranks 0.93 -> 0.96). small_M there is the fastest path up to 256 rows per rank
+# and 5-8% slower than main at 512 (DeepSeek-V4.1-Flash on 4 and 8 ranks, -V4-Flash on
+# 8).
+_DEFAULT = {
+    304: RoutePolicy(256, 1024, hybrid=True, hybrid_main_pct=75, hybrid_main_max=448),
+    80: RoutePolicy(512, 2048),
+}
 
 
 def policy_for(*, cus, world_size, model_dim, inter_dim, experts, topk):

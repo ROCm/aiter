@@ -332,11 +332,14 @@ def _run_paths(tokens, paths, inputs, stale, graph, ret, layers=None, gains=(0, 
             if path == "small":
                 return mega.forward_small_m(x, wts, ids, max_tokens=max(tokens))
             if path.startswith("hybrid"):
+                # "hybrid main": with the rows, which the test's policy runs as main
+                # tasks only
+                counts = tokens if path.startswith("hybrid main") else None
                 if prequant:
                     return mega.forward_prequant(
-                        *_prequant(x), wts, ids, route="hybrid"
+                        *_prequant(x), wts, ids, counts=counts, route="hybrid"
                     )
-                return mega.forward(x, wts, ids, route="hybrid")
+                return mega.forward(x, wts, ids, counts=counts, route="hybrid")
             if path.startswith("auto"):
                 if prequant:
                     return mega.forward_prequant(*_prequant(x), wts, ids, counts=tokens)
@@ -423,27 +426,30 @@ def test_mega_moe_gfx942(tokens, graph):
 def test_mega_moe_gfx942_capacity(mtpr, routing):
     """Every rank brings ``mtpr`` (the layer's max_tok_per_rank) rows; ``routing``:
     "uniform" or "all_to_one" (every route of every rank to rank 0). At 16384 on 8 ranks
-    the receive rows take 3 to 4 GiB (the wide kernels); all_to_one fills past 2 GiB."""
+    the receive rows take 3 to 4 GiB (the wide kernels); all_to_one fills past 2 GiB.
+    "hybrid main": the hybrid path on main tasks only."""
     rank = _STATE["rank"]
     tokens = (mtpr,) * WORLD
     seed = _STATE["case"] = _STATE.get("case", 0) + 2
     inputs = _make_inputs(tokens, rank, seed, routing, padding=False)
     stale = _make_inputs(tokens, rank, seed + 1, padding=False)
-    paths = ["main", "large", "hybrid", "auto"]
+    paths = ["main", "large", "hybrid", "hybrid main", "auto"]
     return _run_paths(tokens, paths, inputs, stale, False, {"gfx": get_gfx_runtime()})
 
 
 # Rows one expert of the first and of the last rank receive in test_hybrid_tails: around
-# 128, host.HYBRID_TAIL_MIN (160) and 256 and multiples of 256 past them.
-HYBRID_ROWS = (1, 64, 127, 128, 129, 160, 161, 200, 255, 256, 257, 300, 384, 417, 511)
-HYBRID_ROWS += (512, 513, 700)
+# 128, host.HYBRID_TAIL_MIN (160 below 256 rows; past them 128 on MI300X, 160 on
+# MI308X) and 256 and multiples of 256 past them.
+HYBRID_ROWS = (1, 64, 127, 128, 129, 160, 161, 200, 255, 256, 257, 300, 384, 385, 416)
+HYBRID_ROWS += (417, 511, 512, 513, 700)
 
 
 def test_hybrid_tails():
     """The hybrid path around its split of an expert's rows into 256-row large_M
     tasks and 128-row main tasks: experts k of the first and of the last rank receive
     HYBRID_ROWS[k] rows each, from every rank (rank r sends 1/WORLD of them, the first
-    ranks one more), eagerly and as a CUDA graph; main and large_M on the same rows."""
+    ranks one more), eagerly and as a CUDA graph; main tasks only ("hybrid main"), main
+    and large_M on the same rows."""
     rank = _STATE["rank"]
     experts = list(range(len(HYBRID_ROWS)))
     experts += [(WORLD - 1) * E_LOCAL + k for k in range(len(HYBRID_ROWS))]
@@ -466,7 +472,7 @@ def test_hybrid_tails():
     seed = _STATE["case"] = _STATE.get("case", 0) + 2
     x, wts, _ = _make_inputs(tokens, rank, seed, padding=False)
     stale = _make_inputs(tokens, rank, seed + 1, padding=False)
-    paths = ["main", "large", "hybrid", "hybrid pq"]
+    paths = ["main", "large", "hybrid", "hybrid pq", "hybrid main"]
     for graph in (False, True):
         _run_paths(tokens, paths, (x, wts, ids), stale, graph, {})
 
@@ -481,12 +487,13 @@ def _layer(
     policy=True,
     hybrid=False,
 ):
-    """``policy``: the RoutePolicy the instance picks paths with (True: the test's,
-    TEST_POLICY; None: its layer's measured one); ``hybrid``: build the hybrid path."""
+    """``policy``: the RoutePolicy the instance picks paths with (True: the test's; None:
+    its layer's measured one); ``hybrid``: build the hybrid path."""
     from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942, RoutePolicy
 
     if policy is True:
-        policy = RoutePolicy(small_max=SMALL_MTPR, main_max=MAIN_MAX)
+        # hybrid_main_pct 1: a hybrid call with counts runs main tasks only
+        policy = RoutePolicy(small_max=SMALL_MTPR, main_max=MAIN_MAX, hybrid_main_pct=1)
     w1, w1_scale, w2, w2_scale = weights
     mega = MegaMoEGfx942(
         rank=rank,
@@ -747,7 +754,9 @@ def test_routes():
     """RoutePolicy picks small_M up to small_max rows on the busiest rank (within
     small_M's capacity), the main path up to main_max rows on it and main_total over all
     ranks (a rank without rows counts its padding row), large_M above (when it may run);
-    with ``hybrid`` the hybrid path wherever small_M does not run (when it may run).
+    with ``hybrid`` the hybrid path wherever small_M does not run (when it may run), on
+    main tasks only from ``hybrid_main_pct`` percent of the rows on the busiest rank or
+    up to ``hybrid_main_max`` rows there.
     An instance picks among the paths it holds (no small_M for forward_prequant, no
     large_M after set_large_m_enabled(False)), runs its own path without counts,
     refuses counts that are not one per rank within max_tok_per_rank, and takes its
@@ -785,6 +794,23 @@ def test_routes():
     for pol, counts, kwargs, want in picks:
         got = pol.pick(counts, **kwargs)
         assert got == want, f"{pol} {counts} {kwargs}: picked {got}, expected {want}"
+    # hybrid_main_pct / hybrid_main_max: main tasks only from that share of the rows on
+    # the busiest rank, or up to that many rows there
+    share = dataclasses.replace(with_hybrid, hybrid_main_pct=75)
+    few = dataclasses.replace(with_hybrid, hybrid_main_max=448)
+    rest = WORLD - 1
+    for pol, counts, want in (
+        (share, [3000] + idle, True),
+        (share, [3 * rest] + [1] * rest, True),
+        (share, [3 * rest - 1] + [1] * rest, False),
+        (share, [1000] * WORLD, False),
+        (with_hybrid, [3000] + idle, False),
+        (few, [448] * WORLD, True),
+        (few, [449] + [448] * rest, False),
+        (few, [0] * WORLD, True),
+    ):
+        got = pol.hybrid_main_only(counts)
+        assert got == want, f"{pol} {counts}: main tasks only {got}, expected {want}"
 
     mega, alone = _STATE["layers"]["large"], _STATE["layers"]["alone"]
     mega.set_large_m_enabled(True)

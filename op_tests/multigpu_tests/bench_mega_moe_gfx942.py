@@ -218,7 +218,10 @@ def _bench(rank, args):
     if args.hybrid_tail_min is not None:
         from aiter.ops.flydsl.kernels.mega_moe_gfx942 import host
 
-        host.HYBRID_TAIL_MIN = args.hybrid_tail_min
+        tail_min = args.hybrid_tail_min
+        if isinstance(tail_min, int):
+            tail_min = (tail_min, tail_min)
+        host.HYBRID_TAIL_MIN = dict.fromkeys(host.HYBRID_TAIL_MIN, tuple(tail_min))
 
     def layer(mtpr, small, large, hybrid=False):
         return tm._layer(
@@ -258,7 +261,11 @@ def _bench(rank, args):
         "large": (sl, extend(True)),
         "main": (sl, extend(False)),
         "auto": (sl, auto),
-        "hybrid": (sl, lambda m, x, w, i, rows: m.forward(x, w, i, route="hybrid")),
+        # with the rows: the policy may run main tasks only (hybrid_main_only)
+        "hybrid": (
+            sl,
+            lambda m, x, w, i, rows: m.forward(x, w, i, counts=rows, route="hybrid"),
+        ),
     }
     if "main128" in paths:
         run_path["main128"] = (
@@ -607,8 +614,9 @@ def main():
         "--policy",
         type=dtypes.str2tuple,
         default=None,
-        help="small_max,main_max,main_total of the auto config's RoutePolicy "
-        "(default: the measured one, routes.py)",
+        help="small_max,main_max,main_total[,hybrid[,hybrid_main_pct"
+        "[,hybrid_main_max]]] of the auto config's RoutePolicy (and the hybrid "
+        "config's main-only rule; default: the measured one, routes.py)",
     )
     parser.add_argument(
         "--tune",
@@ -617,10 +625,11 @@ def main():
     )
     parser.add_argument(
         "--hybrid-tail-min",
-        type=int,
+        type=dtypes.str2tuple,
         default=None,
         help="rows of an expert's tail past which the hybrid path runs it as a "
-        "large_M task (default: host.HYBRID_TAIL_MIN)",
+        "large_M task: N, or N,M (an expert below 256 rows, past them; default: "
+        "host.HYBRID_TAIL_MIN)",
     )
     args = parser.parse_args()
     _use_model(args)

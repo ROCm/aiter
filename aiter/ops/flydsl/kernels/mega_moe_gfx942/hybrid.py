@@ -23,9 +23,12 @@ PARAMS = kernel_params(
 )
 
 
-def build_kernel(*, I, swiglu_limit=0.0, wide=False, **shape):
-    """The hybrid mega kernel launcher (``main.tasks``' arguments)."""
-    small = main.tasks(I=I, swiglu_limit=swiglu_limit, wide=wide, **shape)
+def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
+    """The hybrid mega kernel launcher (``main.tasks``' arguments; ``bcm1`` / ``bcm2``
+    the main tasks' only)."""
+    small = main.tasks(
+        I=I, swiglu_limit=swiglu_limit, wide=wide, bcm1=bcm1, bcm2=bcm2, **shape
+    )
     big = large.tasks(
         I=I,
         swiglu_limit=swiglu_limit,

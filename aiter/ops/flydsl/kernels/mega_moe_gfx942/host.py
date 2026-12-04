@@ -20,12 +20,22 @@ from .mega import OOB_OFFSET, mega_grid
 # 512 tokens per rank and 2-4% slower at 8192 and all-to-one; lag 1 or 3 is within 1.5%
 # of 2.
 PRODUCERS, LAG = 16, 2
-# The hybrid path: an expert's tail of more than this many rows (past its full 256s) runs
-# as one large_M task, a shorter one as main tasks. MI308X (EP4 DeepSeek-V4.1-Flash): a
-# 256-row large_M task costs about 42.5 + 0.03 rows us, a main task 32 / 17 / 10 us at
-# 128 / 64 / 32 rows, so main is cheaper up to about 160 rows. Measured on 7 extend steps
-# x 3 routings: 192 within 0.5% of 160, 128 and 224 1-1.5% slower.
-HYBRID_TAIL_MIN = 160
+# The hybrid path, by the GPU's CUs: an expert's tail (past its full 256s) of more than
+# tail_min rows runs as one large_M task, a shorter one as main tasks; tail_min of an
+# expert below 256 rows, of one past them. MI308X (EP4 DeepSeek-V4.1-Flash): a 256-row
+# large_M task costs about 42.5 + 0.03 rows us, a main task 32 / 17 / 10 us at 128 / 64
+# / 32 rows, so main is cheaper up to about 160 rows. Measured on 7 extend steps x 3
+# routings: 192 within 0.5% of 160, 128 and 224 1-1.5% slower. MI300X (EP4
+# DeepSeek-V4-Flash, every expert at the same rows): a large_M task costs about 5.9 +
+# 4.1 rows / 128 us of the GPU, a main task 9.0 at 128 rows; past full 256s, a tail of
+# 144 / 160 rows runs 10% slower than large_M as two main tasks, 1.5% as one large_M
+# task, while an expert of 144 / 160 rows runs 2-4% faster as two main tasks.
+HYBRID_TAIL_MIN = {80: (160, 160), 304: (160, 128)}
+# The GPUs (CUs) whose hybrid main tasks cache W from big_tokens on, as the main path's
+# do. MI300X (EP4 DeepSeek-V4-Flash, 384 rows per expert: a large_M and a main task
+# each): the main task's uncached W reads go to memory again (the L2's read requests to
+# memory 7.0e7, large_M's 3.8e7, cached 6.2e7); 3.6% slower than large_M, cached 1.2%.
+HYBRID_CACHE_W = (304,)
 KINDS = ("main", "large", "hybrid")
 
 
@@ -250,6 +260,8 @@ class ExtendRuntime:
             "num_blocks": self.nblk,
             "s_cap": S,
             "num_slices": PRODUCERS * 8,
+            # the hybrid path's prep: main tasks only (per call)
+            "main_only": 0,
         }
         if large or hybrid:
             # GateUp's A scales, transposed block by block from recv_scale
@@ -262,7 +274,7 @@ class ExtendRuntime:
             self.args["pA2ScaleT"] = a2s_t
         d, npes, e_local = dev.index, L.world_size, L.e_local
         ep = {"E_LOCAL": e_local, "NPES": npes}
-        tasks = {"tail_min": HYBRID_TAIL_MIN} if hybrid else {}
+        tasks = {"tail_min": HYBRID_TAIL_MIN[L.cus]} if hybrid else {}
         self.quant_k = launcher(comm.mega_quant_kernel, d, H=H)
         self.prep_k = launcher(comm.compile_ep_prep, d, **ep, block_m=bm, **tasks)
         self.plan_k = launcher(
@@ -294,17 +306,19 @@ class ExtendRuntime:
         else:
             from . import main as engine
         self.mega_k = self.mega_big_k = launcher(engine.build_kernel, d, **key)
-        # main: from BLOCK_M * E_LOCAL / 8 tokens (an expert's rows span several blocks,
-        # which re-read its W) cache gemm1's W, and gemm2's with cache modifier 1.
+        # main (and the hybrid path's main tasks on HYBRID_CACHE_W): from BLOCK_M *
+        # E_LOCAL / 8 tokens (an expert's rows span several blocks, which re-read its W)
+        # cache gemm1's W, and gemm2's with cache modifier 1.
         self.big_tokens = bm * e_local // 8
-        if kind == "main":
+        if kind == "main" or (hybrid and L.cus in HYBRID_CACHE_W):
             self.mega_big_k = launcher(engine.build_kernel, d, **key, bcm1=0, bcm2=1)
         # persistent: about one workgroup per CU
         self.grid = min(L.cus, mega_grid(H, I, S, bm, PRODUCERS))
 
-    def forward(self, x, ids, wts, W, x_scale=None):
+    def forward(self, x, ids, wts, W, x_scale=None, main_only=False):
         """x bf16 [T, H] (or fp8 with ``x_scale``), ids int32 / wts f32 [T, topk] ->
-        bf16 [T, H], a view of the output buffer (valid until the next call)."""
+        bf16 [T, H], a view of the output buffer (valid until the next call);
+        ``main_only``: the hybrid path runs main tasks only."""
         L, T, H = self.layer, x.shape[0], self.layer.model_dim
         quant = x_scale is None
         if quant:
@@ -319,6 +333,7 @@ class ExtendRuntime:
             launch(self.quant_k, src, x8, xs, out, T, int(quant), -(-waves // 4))
         routes = T * L.topk
         a = {**self.args, "pTopkIds": ids, "num_routes": routes}
+        a["main_only"] = int(main_only)
         launch_named(self.prep_k, a)
         launch_named(self.plan_k, a)
         call = {

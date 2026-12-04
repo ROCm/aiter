@@ -22,7 +22,15 @@ from .atomic import (
     lane0_add,
     load_i32_global_agent,
 )
-from .comm import QUEUES, SCHED_EXPECTED, SCHED_QEND, SCHED_TASKS, layout, row_bits
+from .comm import (
+    QUEUES,
+    SCHED_EXPECTED,
+    SCHED_QEND,
+    SCHED_TASKS,
+    TASK_EXPERT_SHIFT,
+    layout,
+    row_bits,
+)
 from .hw import _opaque_tx, _readlane, kernel_launcher, reload_kernargs
 from .hw import _u as _uniform
 from .mem import _load_i32, _rsrc_of, _store, buffer_rsrc_at, raw_load, raw_store
@@ -81,7 +89,7 @@ def mega_kernel(
     attrs=None,
 ):
     """The mega kernel's launcher (512 threads per workgroup, about one per CU).
-    ``shared``: the LDS struct, whose i32 array ``ab`` words 0 .. 2 the ticket scan and
+    ``shared``: the LDS struct, whose i32 array ``ab`` words 0 .. 4 the ticket scan and
     the producers use between tasks. ``gate(t, block, tile, expert)`` / ``down``: the
     GEMM1 / GEMM2 task of a tile (``gate_tiles`` / ``down_tiles`` per block), ``t`` its
     arguments ``a``, ``tid`` / ``lane`` / ``wave``, ``lds``, ``sched``, ``rows_cap``,
@@ -120,35 +128,53 @@ def mega_kernel(
 
         if const_expr(tasks):
 
-            def queue_layout(queue):
-                """(first task, 1, tasks) of a queue: prep's task ends."""
+            def queue_bounds():
+                """Lane q <= 8: queue q's first task (lane 8: the last queue's end),
+                from prep's task ends, in one load."""
                 rsrc = _rsrc_of(a["pSched"], (SCHED_QEND + queues) * 4)
-                end = _uniform(_load_i32(rsrc, (SCHED_QEND + queue) * 4))
-                first = _uniform(_load_i32(rsrc, (SCHED_QEND - 1 + queue) * 4))
-                first = (queue > 0).select(first, fx.Int32(0))
-                return first, 1, end - first
+                at = (SCHED_QEND - 1 + lane) * 4
+                return _load_i32(rsrc, (lane > 0).select(at, fx.Int32(OOB_OFFSET)))
+
+            def queue_layout(queue, bounds):
+                """(first task, 1, tasks) of a queue (``bounds``: queue_bounds())."""
+                first = _readlane(bounds, queue)
+                return first, 1, _readlane(bounds, queue + 1) - first
+
+            # The home queue's, read once: a ticket taken during the previous task
+            # (prefetch) then needs no load.
+            home_first, _, home_own = queue_layout(
+                _home_queue(xcds) & (queues - 1), queue_bounds()
+            )
 
         else:
             valid_rows = _uniform(_load_i32(_rsrc_of(a["pNumValid"], 4), 0))
             blocks = (valid_rows + (block_m - 1)) // block_m
             blocks = (blocks < a["num_blocks"]).select(blocks, a["num_blocks"])
 
-            def queue_layout(queue):
+            def queue_bounds():
+                """Not needed: a queue's blocks follow from valid_rows."""
+                return fx.Int32(0)
+
+            def queue_layout(queue, bounds=None):
                 """(first block, block stride, blocks) of a queue."""
                 first = blocks * queue // queues
                 return first, 1, blocks * (queue + 1) // queues - first
 
-        def queue_tasks(queue):
+        def queue_tickets(tasks_of_queue):
             return queue_producers + unit * pair * (
-                (queue_layout(queue)[2] + (pair - 1)) // pair
+                (tasks_of_queue + (pair - 1)) // pair
             )
+
+        def queue_tasks(queue, bounds=None):
+            return queue_tickets(queue_layout(queue, bounds)[2])
 
         def take_ticket(after_task=False, prefetched=None):
             """(queue, ticket) of this workgroup's next task (ticket -1: all queues
-            empty). ``prefetched``: wave 0's home-queue ticket taken during the previous
-            task. Without one, untaken producer tickets of any queue come first: a GEMM1
-            may wait for every producer, which a grid on some XCDs only would otherwise
-            never run."""
+            empty), with ``tasks`` also the queue's first task and tasks (wave 0's, so
+            that a task does not load them again). ``prefetched``: wave 0's home-queue
+            ticket taken during the previous task. Without one, untaken producer
+            tickets of any queue come first: a GEMM1 may wait for every producer, which
+            a grid on some XCDs only would otherwise never run."""
             if const_expr(after_task):
                 # The previous task's last LDS reads are done.
                 gpu.barrier()
@@ -161,17 +187,26 @@ def mega_kernel(
                 home = _home_queue(xcds) & (queues - 1)
                 cand = home
                 got = fx.Int32(-1)
+                # (main / large_M: unused, but values the branch below can yield)
+                pick_first, pick_own = fx.Int32(0), fx.Int32(0)
+                if const_expr(tasks):
+                    pick_first, pick_own = home_first, home_own
                 if const_expr(prefetched is not None):
                     early = _uniform(prefetched)
-                    got = (early < queue_tasks(home)).select(early, fx.Int32(-1))
+                    if const_expr(tasks):
+                        home_tickets = queue_tickets(home_own)
+                    else:
+                        home_tickets = queue_tasks(home)
+                    got = (early < home_tickets).select(early, fx.Int32(-1))
                 if got < 0:
+                    bounds = queue_bounds()
                     open_mask = fx.Int32(0)
                     prod_mask = fx.Int32(0)
                     for q in range_constexpr(queues):
                         seen = _uniform(load_i32_global_agent(sched + q * 4))
                         bit = fx.Int32(1 << q)
                         open_mask = open_mask | (
-                            seen < queue_tasks(fx.Int32(q))
+                            seen < queue_tasks(fx.Int32(q), bounds)
                         ).select(bit, fx.Int32(0))
                         prod_mask = prod_mask | (seen < queue_producers).select(
                             bit, fx.Int32(0)
@@ -184,18 +219,28 @@ def mega_kernel(
                             taken = _uniform(
                                 lane0_add(lane, sched + fx.Int64(cand * 4), 1)
                             )
-                            got = (taken < queue_tasks(cand)).select(
+                            got = (taken < queue_tasks(cand, bounds)).select(
                                 taken, fx.Int32(-1)
                             )
                         tries = tries + 1
+                    if const_expr(tasks):
+                        pick_first, _, pick_own = queue_layout(cand, bounds)
                 _store(lds.ab, 0, cand)
                 _store(lds.ab, 1, got)
+                if const_expr(tasks):
+                    _store(lds.ab, 3, pick_first)
+                    _store(lds.ab, 4, pick_own)
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
             queue = _uniform(lds.ab[0])
             ticket = _uniform(lds.ab[1])
+            if const_expr(tasks):
+                first = _uniform(lds.ab[3])
+                own = _uniform(lds.ab[4])
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
+            if const_expr(tasks):
+                return queue, ticket, first, own
             return queue, ticket
 
         def produce(index):
@@ -384,14 +429,18 @@ def mega_kernel(
 
             return hook, holder
 
-        def run_task(queue, ticket):
-            """Runs a task -> the ticket prefetched during it (wave 0; -1: none)."""
+        def run_task(queue, ticket, spread=None):
+            """Runs a task -> the ticket prefetched during it (wave 0; -1: none).
+            ``spread`` (tasks): the queue's (first task, tasks) from take_ticket."""
             next_ticket = fx.Int32(-1)
             if ticket < queue_producers:
                 produce(queue * queue_producers + ticket)
             else:
                 index = ticket - queue_producers
-                first, stride, own = queue_layout(queue)
+                if const_expr(tasks):
+                    (first, own), stride = spread, 1
+                else:
+                    first, stride, own = queue_layout(queue)
                 # Groups of ``pair`` blocks, their tasks alternating tile by tile: both
                 # blocks of a group read each W tile at about the same time.
                 groups = (own + (pair - 1)) // pair
@@ -436,22 +485,25 @@ def mega_kernel(
                 )
                 # An odd last block leaves its pair partner's tasks empty.
                 if local < own:
-                    task, first_block = block, block
                     if const_expr(tasks):
-                        # the task list entry: first block * 2 + large
+                        # the task list entry: first block * 2 + large, the local
+                        # expert above
                         nb = a["num_blocks"]
                         task_list = _rsrc_of(
                             a["pSched"], (SCHED_EXPECTED + (SCHED_TASKS + 1) * nb) * 4
                         )
                         at = SCHED_EXPECTED + SCHED_TASKS * nb + block
-                        task = _uniform(_load_i32(task_list, at * 4))
-                        first_block = task >> 1
-                    expert = _uniform(
-                        _load_i32(
-                            _rsrc_of(a["pExpertIds"], a["num_blocks"] * 4),
-                            first_block * 4,
+                        entry = _uniform(_load_i32(task_list, at * 4))
+                        task = entry & ((1 << TASK_EXPERT_SHIFT) - 1)
+                        expert = entry >> TASK_EXPERT_SHIFT
+                    else:
+                        task = block
+                        expert = _uniform(
+                            _load_i32(
+                                _rsrc_of(a["pExpertIds"], a["num_blocks"] * 4),
+                                block * 4,
+                            )
                         )
-                    )
                     if is_gate:
                         next_ticket = gate(t, task, tile, expert)
                     else:
@@ -471,11 +523,20 @@ def mega_kernel(
 
         # ``prefetch``: the next ticket is taken in the task's epilogue, when the task
         # waits for nothing more (its atomic latency hides under the epilogue).
-        queue, ticket = take_ticket()
-        while ticket >= 0:
-            rebind()
-            next_ticket = run_task(queue, ticket)
-            queue, ticket = take_ticket(True, next_ticket if prefetch else None)
+        if const_expr(tasks):
+            queue, ticket, first, own = take_ticket()
+            while ticket >= 0:
+                rebind()
+                next_ticket = run_task(queue, ticket, (first, own))
+                queue, ticket, first, own = take_ticket(
+                    True, next_ticket if prefetch else None
+                )
+        else:
+            queue, ticket = take_ticket()
+            while ticket >= 0:
+                rebind()
+                next_ticket = run_task(queue, ticket)
+                queue, ticket = take_ticket(True, next_ticket if prefetch else None)
 
     return kernel_launcher(
         mega_kernel, params=list(params), name=name, threads=512, attrs=attrs
