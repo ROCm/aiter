@@ -430,3 +430,59 @@ why an oversubscribed static pool can deadlock.
 - [DeepGEMM shared counter wait and publication](https://github.com/deepseek-ai/DeepGEMM/blob/c7849af3eeb532b37c44983cf8951d6ddad9c457/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh#L712-L720): `SharedLinear2` waits with `ld_acq`; lines 1237–1250 publish with `red_add_rel` after TMA-store completion.
 - [DeepGEMM shared task scheduling](https://github.com/deepseek-ai/DeepGEMM/blob/c7849af3eeb532b37c44983cf8951d6ddad9c457/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh#L422-L472): separate `SharedLinear1` / `SharedLinear2` tasks.
 - [CUTLASS block-resident fusion example](https://github.com/NVIDIA/cutlass/blob/e13f5cd4142c43efc37c2f6339923eb4a57afb99/examples/13_two_tensor_op_fusion/README.md).
+
+## Experimental EP integration
+
+`flydsl_one_stage_moe` remains the standalone single-GPU entry point. It accepts
+exactly the previous public arguments and does not need a communication arena,
+process group, or shared expert. It remains useful for isolating routed GEMM
+errors before testing communication.
+
+`flydsl_one_stage_moe_ep` adds the BF16 P2P-scatter and combine tail. MegaMoE
+selects it with `AITER_FLYDSL_ONE_STAGE_MOE=1`; S1F and concurrent next-layer plan
+prefetch are disabled for this resident-worker path. Dispatch and workspace
+resets still run separately. The fused kernel contains:
+
+1. Routed GEMM1, activation/requantization and GEMM2 with P2P scatter.
+2. One completion slot per worker, published after its remote stores retire.
+3. A coordinator in the last worker, which waits for routed completion and
+   performs the existing monotonic cross-rank rendezvous.
+4. Local shared gate/up + SiLU + MXFP8 quantization and down projection on the
+   other workers, independent of the rendezvous. Shared inputs bypass dispatch.
+5. Routed top-k reduction after the rendezvous, followed by local shared-output
+   addition. Shared output readiness is tracked per down-projection tile.
+
+The coordinator does not compute shared tiles and the rendezvous never waits
+for shared completion. Shared consumers wait only for their own M tile's
+producers. All workers participate in routed completion even when assigned no
+routed tasks. Local token counts size shared/combine work, but do not select a
+collective protocol or change the symmetric arena layout.
+
+The shared specs currently use the conservative four-CTA geometry
+`64x128x128`, `2x2` waves, `nb3` (short K reduces the buffer count). The compiled
+kernel's actual LDS/register residency remains the final worker-count limit.
+The launcher fingerprints the full routed and EP configurations as a scalar
+closure value. FlyDSL 0.4.1 does not fingerprint captured dataclass instances;
+without this key, ranks or shared-expert variants can reuse an artifact with
+the wrong embedded arena address or geometry.
+The initial implementation uses BF16 combine; persistent quantized scatter and
+deferred output stores remain unsupported and are rejected explicitly.
+
+Validation is in progress: EP4 TPR128 shared=0 passed the native benchmark's
+accuracy check. Shared=1 encountered a GPU memory access fault and is not yet
+validated. Do not treat this experimental path as a performance recommendation.
+
+Example after validation:
+
+```bash
+AITER_FLYDSL_ONE_STAGE_MOE=1 AITER_FLYDSL_ONE_STAGE_WORKERS=512 \
+  torchrun --standalone --nproc_per_node=4 \
+  op_tests/multigpu_tests/bench_mega_moe.py \
+  -q a4w4_mxfp4 -e 384 -k 6 -hd 5120 -id 2304 -tpr 128 --layers 1 \
+  --stage1_fused true --stage2_fused true --fp8_shared_experts 1 \
+  --combine_quant none --acc_verify 1 --profile_table 0
+```
+
+Use `--fp8_shared_experts 0` for the routed baseline, `2` for multiple shared
+FFNs, and `-tpr 65 128 193 256` for uneven ranks and partial M tiles. Single-layer
+FP8 shared inputs are prepared before graph capture and timing.

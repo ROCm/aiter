@@ -12,6 +12,8 @@ import bisect
 import contextlib
 import copy
 import dataclasses
+import functools
+import hashlib
 import importlib.util
 import math
 import pathlib
@@ -136,6 +138,126 @@ class OneStageMoeConfigTest(unittest.TestCase):
         self.assertEqual(cache[dataclasses.replace(self.config)], 0)
         with self.assertRaises(dataclasses.FrozenInstanceError):
             self.config.workers = 4
+
+
+class OneStageEpConfigTest(unittest.TestCase):
+    """Local token counts size work but never select the collective protocol."""
+
+    def config(self, tokens=128, experts=1):
+        return config_module.OneStageEpConfig(
+            arena_handle=4096,
+            combine_input_offset=256,
+            barrier_offset=0,
+            slot_stride_bytes=16384,
+            destination_stride=8192 * 6,
+            rank=0,
+            world_size=4,
+            topk=6,
+            token_count=tokens,
+            shared_up=(tokens, 4608, 5120, 64, 128, 128, 3, experts),
+            shared_down=(tokens, 5120, 2304, 64, 128, 128, 3, experts),
+        )
+
+    def test_multiple_shared_experts_and_partial_m(self):
+        ep = self.config(tokens=65, experts=2)
+        self.assertEqual(ep.shared_task_counts, (144, 160))
+        self.assertEqual(ep.workspace_words(512), 512 + 1 + 144 + 160)
+
+    def test_coordinator_cannot_be_the_only_worker(self):
+        with self.assertRaisesRegex(ValueError, "coordinator"):
+            self.config().workspace_words(1)
+
+    def test_collective_geometry_is_independent_of_local_tokens(self):
+        a, b = self.config(tokens=64), self.config(tokens=513)
+        for field in (
+            "arena_handle",
+            "combine_input_offset",
+            "barrier_offset",
+            "slot_stride_bytes",
+            "destination_stride",
+            "world_size",
+        ):
+            self.assertEqual(getattr(a, field), getattr(b, field))
+        self.assertNotEqual(a.shared_task_counts, b.shared_task_counts)
+
+    def test_shared_stages_must_agree(self):
+        ep = self.config()
+        for down in (
+            (),
+            (129, 5120, 2304, 64, 128, 128, 3, 1),
+            (128, 5120, 2304, 32, 128, 128, 3, 1),
+            (128, 5120, 2304, 64, 128, 128, 3, 2),
+        ):
+            with self.subTest(down=down), self.assertRaises(ValueError):
+                dataclasses.replace(ep, shared_down=down)
+
+
+class OneStageLauncherCacheTest(unittest.TestCase):
+    """Exercise production closures using the pinned compiler's scalar rule."""
+
+    def setUp(self):
+        source = ast.parse(
+            (_CONFIG_PATH.parent / "kernel.py").read_text(encoding="utf-8")
+        )
+        factory = next(
+            node
+            for node in source.body
+            if isinstance(node, ast.FunctionDef) and node.name == "make_one_stage_moe"
+        )
+
+        def jit(function):
+            function.compile_hints = {}
+            return function
+
+        namespace = {
+            "functools": functools,
+            "hashlib": hashlib,
+            "flyc": types.SimpleNamespace(jit=jit),
+            "fx": types.SimpleNamespace(
+                Pointer=object, Int32=int, Float32=float, Stream=object
+            ),
+            "OneStageMoeConfig": config_module.OneStageMoeConfig,
+            "launch_gemm_a8w4_tdm": types.SimpleNamespace(compile_hints={}),
+        }
+        module = ast.Module(body=[factory], type_ignores=[])
+        exec(compile(module, "kernel.py", "exec"), namespace)  # noqa: S102
+        self.factory = namespace["make_one_stage_moe"]
+
+    def closure_key(self, function):
+        fields = []
+        for name, cell in zip(function.__code__.co_freevars, function.__closure__):
+            value = cell.cell_contents
+            if isinstance(value, (int, float, bool, str, tuple, type(None))):
+                fields.append((name, value))
+            elif isinstance(value, types.FunctionType):
+                fields.append((name, self.closure_key(value)))
+        return tuple(fields)
+
+    def test_rank_arena_shared_and_geometry_isolate_compiled_artifacts(self):
+        config = config_module.OneStageMoeConfig(5120, 2304, 96)
+        ep = OneStageEpConfigTest().config()
+        variants = (
+            ep,
+            dataclasses.replace(ep, rank=1),
+            dataclasses.replace(ep, arena_handle=8192),
+            dataclasses.replace(ep, shared_up=(), shared_down=()),
+            OneStageEpConfigTest().config(tokens=65),
+            OneStageEpConfigTest().config(experts=2),
+        )
+        keys = {self.closure_key(self.factory(config, variant)) for variant in variants}
+        self.assertEqual(len(keys), len(variants))
+
+    def test_standalone_codegen_options_isolate_compiled_artifacts(self):
+        config = config_module.OneStageMoeConfig(5120, 2304, 96)
+        variants = (
+            config,
+            dataclasses.replace(config, activation=2),
+            dataclasses.replace(config, bias1_mode=1),
+            dataclasses.replace(config, a_is_fp4=False),
+            dataclasses.replace(config, stage1=config_module.GemmTile(tile_k=256)),
+        )
+        keys = {self.closure_key(self.factory(variant)) for variant in variants}
+        self.assertEqual(len(keys), len(variants))
 
 
 # Model every polling lane plus one representative of each other wave.
@@ -335,10 +457,12 @@ def _schedule_generators(config, ends, capacity):
                 "<shared_mainloop>",
                 "eval",
             ),
-            {"config": config},
+            {"config": config, "ep": None},
         ),
         "math": math,
         "workspace": None,
+        "ep": None,
+        "ep_rowmap": None,
         "workers": config.workers,
         "rocdl": types.SimpleNamespace(SyncScope=types.SimpleNamespace(Agent="agent")),
     }
@@ -674,20 +798,21 @@ class OneStageMoeHostTest(unittest.TestCase):
         source = ast.parse(
             (_CONFIG_PATH.parents[2] / "one_stage_moe.py").read_text(encoding="utf-8")
         )
-        wrapper = next(
-            node for node in source.body if isinstance(node, ast.FunctionDef)
-        )
+        wrappers = [node for node in source.body if isinstance(node, ast.FunctionDef)]
+        wrapper = wrappers[0]
         wrapper.body = [
             node for node in wrapper.body if not isinstance(node, ast.ImportFrom)
         ]
         self.launcher = types.SimpleNamespace()
 
-        def compile_only(launcher, *args, compile_only):
-            self.assertTrue(compile_only, "first compilation must never dispatch")
+        def compile_only(launcher, *args):
+            self.assertEqual(args[:13], (None,) * 13)
             return types.SimpleNamespace(max_blocks_per_cu=lambda: 5)
 
         namespace = {
-            "flyc": types.SimpleNamespace(compile=compile_only),
+            "flyc": types.SimpleNamespace(
+                compile=compile_only, from_c_void_p=lambda dtype, pointer: None
+            ),
             "torch": torch,
             "fx": types.SimpleNamespace(Int32="int32"),
             "OneStageMoeConfig": config_module.OneStageMoeConfig,
@@ -695,7 +820,7 @@ class OneStageMoeHostTest(unittest.TestCase):
             "ptr_arg": lambda tensor, dtype: tensor,
             "_run_compiled": run_compiled,
         }
-        module = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
+        module = ast.fix_missing_locations(ast.Module(body=wrappers, type_ignores=[]))
         exec(compile(module, "one_stage_moe.py", "exec"), namespace)  # noqa: S102
         self.wrapper = namespace["flydsl_one_stage_moe"]
         out = Tensor(64 * 2048, "bf16", (64, 2048))

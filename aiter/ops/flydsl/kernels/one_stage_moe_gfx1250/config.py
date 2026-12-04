@@ -70,6 +70,9 @@ class OneStageMoeConfig:
     rolled_drain: bool = False
     tdm_as_in_prologue: bool = False
     overlap_output_store: bool = False
+    row_major_ascale: bool = False
+    a_row_stride_bytes: int = 0
+    a_scale_row_stride_bytes: int = 0
 
     def __post_init__(self):
         if min(self.hidden, self.intermediate, self.experts) <= 0:
@@ -82,6 +85,12 @@ class OneStageMoeConfig:
             raise ValueError("stage1 N must contain whole N tiles")
         if self.hidden % self.stage2.tile_n:
             raise ValueError("stage2 N must contain whole N tiles")
+        if min(self.a_row_stride_bytes, self.a_scale_row_stride_bytes) < 0:
+            raise ValueError("activation wire strides must be nonnegative")
+        if bool(self.a_row_stride_bytes) != bool(self.a_scale_row_stride_bytes):
+            raise ValueError("wire payload and scale strides must be supplied together")
+        if self.a_row_stride_bytes and not self.row_major_ascale:
+            raise ValueError("wire strides require row-major activation scales")
         if self.workers < 0:
             raise ValueError("workers must be nonnegative")
         if self.activation not in (1, 2, 3):
@@ -119,3 +128,58 @@ class OneStageMoeConfig:
     def completion_stride_bytes(self) -> int:
         """Return the 128-byte-aligned size of one row's producer flags."""
         return ((self.n_tiles[0] + 127) // 128) * 128
+
+
+@dataclasses.dataclass(frozen=True)
+class OneStageEpConfig:
+    """Static EP transport and local shared-FFN geometry for the fused tail.
+
+    Only local tile counts depend on token_count. Every rank enters the same
+    rendezvous, including ranks with no local tokens or routed tasks.
+    """
+
+    arena_handle: int
+    combine_input_offset: int
+    barrier_offset: int
+    slot_stride_bytes: int
+    destination_stride: int
+    rank: int
+    world_size: int
+    topk: int
+    token_count: int
+    shared_up: tuple = ()
+    shared_down: tuple = ()
+
+    def __post_init__(self):
+        if self.world_size < 2 or not 0 <= self.rank < self.world_size:
+            raise ValueError("EP requires at least two ranks and a valid rank")
+        if self.topk <= 0 or self.token_count < 0:
+            raise ValueError("invalid local token count or topk")
+        if min(self.slot_stride_bytes, self.destination_stride) <= 0:
+            raise ValueError("EP strides must be positive")
+        if bool(self.shared_up) != bool(self.shared_down):
+            raise ValueError("both shared stages must be supplied together")
+        if self.shared_up:
+            up, down = self.shared_up, self.shared_down
+            if len(up) != 8 or len(down) != 8:
+                raise ValueError("shared specs require eight fields")
+            if (up[0], down[0]) != (self.token_count, self.token_count):
+                raise ValueError("shared inputs must follow local token order")
+            if up[3] != down[3] or up[7] != down[7]:
+                raise ValueError("shared stages need the same M tile and experts")
+            if up[1] != 2 * down[2] or up[2] != down[1]:
+                raise ValueError("shared gate/up and down dimensions disagree")
+
+    @property
+    def shared_task_counts(self):
+        """Return gate/up and down tile counts, zero without shared experts."""
+        return tuple(
+            ((s[0] + s[3] - 1) // s[3]) * (s[1] // s[4]) * s[7] if s else 0
+            for s in (self.shared_up, self.shared_down)
+        )
+
+    def workspace_words(self, workers):
+        """One done slot per worker, sync readiness and shared tile flags."""
+        if workers < 2:
+            raise ValueError("EP needs a coordinator and at least one compute worker")
+        return workers + 1 + sum(self.shared_task_counts)

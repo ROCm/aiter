@@ -4,6 +4,7 @@
 """Two MoE GEMMs with independent tasks and single-writer completion bytes."""
 
 import functools
+import hashlib
 import math
 
 import flydsl.compiler as flyc
@@ -20,14 +21,20 @@ from .config import OneStageMoeConfig
 
 
 @functools.lru_cache(maxsize=128)
-def make_one_stage_moe(config: OneStageMoeConfig):
+def make_one_stage_moe(config: OneStageMoeConfig, ep=None):
     """Return a cached launcher for a persistent pool of independent TGs."""
+    # FlyDSL 0.4.1 fingerprints scalar/tuple closures, not dataclass instances.
+    # Include every specialization field, especially rank and arena pointers:
+    # reusing another process's embedded transport address is a memory fault.
+    specialization = hashlib.sha256(repr((config, ep)).encode()).hexdigest()[:16]
     tile_m = config.stage1.tile_m
     n_tiles1, n_tiles2 = config.n_tiles
     shared_mainloop = (
-        config.stage1 == config.stage2
+        ep is None
+        and config.stage1 == config.stage2
         # Full-reduction scale loads currently require a static K per body.
         and not config.tdm_as_in_prologue
+        and not config.row_major_ascale
         and config.hidden % config.stage1.tile_k == 0
         and config.intermediate % config.stage1.tile_k == 0
         and min(config.hidden, config.intermediate) // config.stage1.tile_k
@@ -60,6 +67,20 @@ def make_one_stage_moe(config: OneStageMoeConfig):
         swiglu_limit: fx.Float32,
         situ_beta: fx.Float32,
         situ_linear_beta: fx.Float32,
+        ep_rowmap: fx.Pointer,
+        ep_flags: fx.Pointer,
+        combine_input: fx.Pointer,
+        combined: fx.Pointer,
+        phase_ptr: fx.Pointer,
+        shared_a: fx.Pointer,
+        shared_w1: fx.Pointer,
+        shared_w2: fx.Pointer,
+        shared_sa: fx.Pointer,
+        shared_sb1: fx.Pointer,
+        shared_sb2: fx.Pointer,
+        shared_a2: fx.Pointer,
+        shared_sa2: fx.Pointer,
+        shared_out: fx.Pointer,
         stream: fx.Stream,
     ):
         lds_holder = [None]
@@ -103,16 +124,18 @@ def make_one_stage_moe(config: OneStageMoeConfig):
                 num_waves_per_tensor_tdm=tile.waves_per_tensor,
                 tdm_as_in_prologue=int(config.tdm_as_in_prologue),
                 tdm_b_th=config.tdm_b_th,
-                enable_ep_scatter=0,
-                ep_arena_handle=0,
-                ep_combine_input_offset=0,
-                ep_slot_stride_bytes=0,
-                ep_destination_stride=0,
-                ep_world_size=0,
+                enable_ep_scatter=int(ep is not None and not first),
+                ep_arena_handle=ep.arena_handle if ep else 0,
+                ep_combine_input_offset=ep.combine_input_offset if ep else 0,
+                ep_slot_stride_bytes=ep.slot_stride_bytes if ep else 0,
+                ep_destination_stride=ep.destination_stride if ep else 0,
+                ep_world_size=ep.world_size if ep else 0,
                 ep_quant_bits=0,
-                row_major_ascale=0,
-                a_row_stride_bytes=0,
-                a_scale_row_stride_bytes=0,
+                row_major_ascale=int(first and config.row_major_ascale),
+                a_row_stride_bytes=config.a_row_stride_bytes if first else 0,
+                a_scale_row_stride_bytes=(
+                    config.a_scale_row_stride_bytes if first else 0
+                ),
                 lds_soa_load_interleave=int(config.lds_soa_load_interleave),
                 persistent_workers=1,
                 rolled_drain=int(config.rolled_drain),
@@ -140,9 +163,15 @@ def make_one_stage_moe(config: OneStageMoeConfig):
         )
         assert block == block2
         arena_bytes = max(layout1["arena"], layout2["arena"])
+        epilogue = None
+        if ep is not None:
+            from .epilogue import build_epilogue
+
+            epilogue, ep_arena = build_epilogue(config, ep, lds_holder)
+            arena_bytes = max(arena_bytes, ep_arena)
         kernel_name = (
-            "one_stage_moe_static_bytemap"
-            f"_H{config.hidden}_I{config.intermediate}_{name1}_{name2}"
+            ("one_stage_moe_ep" if ep else "one_stage_moe_static_bytemap")
+            + f"_H{config.hidden}_I{config.intermediate}_{name1}_{name2}_{specialization}"
         )
 
         def select_ptr(first, producer, consumer):
@@ -174,6 +203,20 @@ def make_one_stage_moe(config: OneStageMoeConfig):
             swiglu_limit: fx.Float32,
             situ_beta: fx.Float32,
             situ_linear_beta: fx.Float32,
+            ep_rowmap: fx.Pointer,
+            ep_flags: fx.Pointer,
+            combine_input: fx.Pointer,
+            combined: fx.Pointer,
+            phase_ptr: fx.Pointer,
+            shared_a: fx.Pointer,
+            shared_w1: fx.Pointer,
+            shared_w2: fx.Pointer,
+            shared_sa: fx.Pointer,
+            shared_sb1: fx.Pointer,
+            shared_sb2: fx.Pointer,
+            shared_a2: fx.Pointer,
+            shared_sa2: fx.Pointer,
+            shared_out: fx.Pointer,
         ):
             smem = fx.SharedAllocator(static=False)
             lds_holder[0] = smem.allocate(arena_bytes, 128)._ptr
@@ -319,7 +362,7 @@ def make_one_stage_moe(config: OneStageMoeConfig):
                             psum,
                             bias2,
                             a2_scale,
-                            out,
+                            ep_rowmap,
                             capacity,
                             fx.Int32(config.hidden),
                             swiglu_limit,
@@ -348,6 +391,24 @@ def make_one_stage_moe(config: OneStageMoeConfig):
                 if completed_ticket >= 0:
                     finish_task(completed_ticket)
 
+            if const_expr(ep is not None):
+                epilogue(
+                    ep_flags,
+                    workers,
+                    combine_input,
+                    combined,
+                    phase_ptr,
+                    shared_a,
+                    shared_w1,
+                    shared_w2,
+                    shared_sa,
+                    shared_sb1,
+                    shared_sb2,
+                    shared_a2,
+                    shared_sa2,
+                    shared_out,
+                )
+
         kernel(
             out,
             a1,
@@ -367,11 +428,86 @@ def make_one_stage_moe(config: OneStageMoeConfig):
             swiglu_limit,
             situ_beta,
             situ_linear_beta,
+            ep_rowmap,
+            ep_flags,
+            combine_input,
+            combined,
+            phase_ptr,
+            shared_a,
+            shared_w1,
+            shared_w2,
+            shared_sa,
+            shared_sb1,
+            shared_sb2,
+            shared_a2,
+            shared_sa2,
+            shared_out,
         ).launch(
             grid=(workers, 1, 1),
             block=(block, 1, 1),
             stream=stream,
         )
 
+    @flyc.jit
+    def launch_single(
+        out: fx.Pointer,
+        a1: fx.Pointer,
+        w1: fx.Pointer,
+        w2: fx.Pointer,
+        a1_scale: fx.Pointer,
+        w1_scale: fx.Pointer,
+        w2_scale: fx.Pointer,
+        a2: fx.Pointer,
+        a2_scale: fx.Pointer,
+        psum: fx.Pointer,
+        bias1: fx.Pointer,
+        bias2: fx.Pointer,
+        workspace: fx.Pointer,
+        workers: fx.Int32,
+        capacity: fx.Int32,
+        swiglu_limit: fx.Float32,
+        situ_beta: fx.Float32,
+        situ_linear_beta: fx.Float32,
+        stream: fx.Stream,
+    ):
+        launch(
+            out,
+            a1,
+            w1,
+            w2,
+            a1_scale,
+            w1_scale,
+            w2_scale,
+            a2,
+            a2_scale,
+            psum,
+            bias1,
+            bias2,
+            workspace,
+            workers,
+            capacity,
+            swiglu_limit,
+            situ_beta,
+            situ_linear_beta,
+            out,
+            out,
+            out,
+            out,
+            out,
+            out,
+            out,
+            out,
+            out,
+            out,
+            out,
+            out,
+            out,
+            out,
+            stream,
+        )
+
+    if ep is None:
+        launch_single.compile_hints.update(launch_gemm_a8w4_tdm.compile_hints)
+        return launch_single
     launch.compile_hints.update(launch_gemm_a8w4_tdm.compile_hints)
     return launch

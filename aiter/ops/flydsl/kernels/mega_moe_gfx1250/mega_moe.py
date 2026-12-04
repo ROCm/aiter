@@ -312,6 +312,7 @@ class MegaMoEGfx1250:
         combine_quant: str | None = None,
         combine_wire: str | None = None,
         recv_counter_is_zero: bool = False,
+        shared_experts=None,
     ) -> torch.Tensor:
         """Run one MoE layer: dispatch, its expert GEMM, then combine.
 
@@ -353,7 +354,30 @@ class MegaMoEGfx1250:
         self._check_inputs(
             hidden_states, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, a1_scale
         )
+        one_stage = os.environ.get("AITER_FLYDSL_ONE_STAGE_MOE", "0").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if shared_experts is not None and not one_stage:
+            raise ValueError("shared experts currently require one-stage MoE")
+        if one_stage and quant_bits:
+            raise ValueError("one-stage persistent EP currently requires BF16 combine")
+        if shared_experts is not None and (
+            shared_experts.x.shape != hidden_states.shape
+            or shared_experts.x.device != hidden_states.device
+        ):
+            raise ValueError(
+                "shared inputs must match this rank's local tokens and GPU"
+            )
+        if one_stage:
+            # The dependency-polling grid needs its compiled residency budget.
+            # A concurrently launched planning grid would consume that budget.
+            next_topk_ids = None
         ep = self._ep
+        if one_stage and not hasattr(ep._combine, "one_stage_context"):
+            raise ValueError("one-stage EP requires the fused scatter combine stage")
         step_kw = {}
         s1f = False
         hook = None
@@ -361,14 +385,14 @@ class MegaMoEGfx1250:
         if isinstance(disp, _CompactDispatch):
             # The tile is fixed before the stage-1 verdict, which is per tile.
             disp.prepare_step(recv_token_bound)
-            s1f = disp.fusion.eligible(bias1, bias2)
+            s1f = not one_stage and disp.fusion.eligible(bias1, bias2)
             if s1f:
                 # No in-forward plan prefetch under S1F: without the dispatch
                 # tail, the next layer's plan must come after this rank's
                 # reduce. The next forward launches its plan in stream order.
                 next_topk_ids = None
                 hook = disp.fusion.gemm1
-            elif disp.fusion.should_probe():
+            elif not one_stage and disp.fusion.should_probe():
                 hook = disp.fusion.probe
             step_kw = {"begin_step": False, "s1f": s1f}
         batch = ep.dispatch(
@@ -381,6 +405,15 @@ class MegaMoEGfx1250:
             **step_kw,
         )
         target = ep.prepare(batch, quant_bits)
+        one_stage_context = None
+        if one_stage:
+            one_stage_context = ep._combine.one_stage_context(
+                batch.routing, shared_experts
+            )
+            target.scatter = dataclasses.replace(
+                target.scatter, one_stage=one_stage_context
+            )
+            target.dispatch_context = target.scatter
         if hook is not None and target.scatter is not None:
             target.scatter = dataclasses.replace(target.scatter, stage1_gemm1=hook)
         expert_out = self._compute(
@@ -397,6 +430,8 @@ class MegaMoEGfx1250:
         )
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
+        if one_stage_context is not None:
+            return one_stage_context.output
         return ep.combine(batch.routing, quant_bits, expert_out)
 
     __call__ = forward

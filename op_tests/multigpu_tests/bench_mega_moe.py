@@ -19,6 +19,18 @@ holds its own copy of them after its routed experts, so MegaMoE sees
 up past the shared slots of the ranks before them, and every token gets N
 extra columns, weight 1, on its own rank's copies.
 
+``--fp8_shared_experts N`` instead runs N local MXFP8 shared FFNs through
+``SharedExperts`` inside one-stage MoE, with no extra routing columns.
+Single-layer runs receive prepared local FP8 activations; input quantization
+is outside graph capture and timing. Chained multilayer runs include it because
+each layer's input depends on the preceding output.
+This path requires one-stage MoE and the BF16 fused-scatter combine wire.
+
+``-tpr`` accepts one count for all ranks or one count per rank, e.g.
+``-tpr 64 128 256 512`` on EP4. Every rank allocates the same maximum capacity
+and passes the sum of these counts as its receive bound. Local counts only
+size local inputs, shared outputs and work; they do not select the EP layout.
+
 ``--routing`` decides how often each routed expert is picked; the top-k stays
 distinct per token either way. ``uniform`` (the default) draws it uniformly.
 ``zipf`` gives the routed experts Zipf(``--zipf_s``) popularities, dealt to
@@ -60,9 +72,19 @@ Launch (4x gfx1250; every env knob below is already the script's default):
     # path; =0 drops the stage1_fused kernel tables, which that path would
     # mislabel.
 
+Local FP8 shared experts (DSV4.1 Flash EP4, one layer):
+    AITER_FLYDSL_ONE_STAGE_MOE=1 \
+      torchrun --standalone --nproc_per_node=4 bench_mega_moe.py \
+      -q a4w4_mxfp4 -e 384 -k 6 -hd 5120 -id 2304 -tpr 32 --layers 1 \
+      --stage1_fused true --stage2_fused true --fp8_shared_experts 1 \
+      --acc_verify 1 --profile_table 0
+    # Use --fp8_shared_experts 2 to check multiple shared FFNs, and -tpr 65
+    # to cover a partial M tile. Set the count to 0 for the routed baseline.
+
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
            --stage1_fused --stage2_fused --dispatch_wire --combine --combine_quant
-           -tpr -hd -id -e -k --fused_shared_experts --routing --zipf_s -q
+           -tpr -hd -id -e -k --fused_shared_experts --fp8_shared_experts
+           --routing --zipf_s -q
            --data-init --seed --warmup --iters --prof_replays
 
 ``--data-init`` / ``--scale-init`` / ``--seed`` are the shared ubench knobs from
@@ -262,6 +284,40 @@ def raw_quant_weights(w1, w2):
     w1_qt, w1_s = _mxfp4_quant(w1)
     w2_qt, w2_s = _mxfp4_quant(w2)
     return w1_qt, w1_s, w2_qt, w2_s
+
+
+def _mxfp8_quant(value, block_rows=1):
+    """Torch reference for MXFP8 with 1x32 activation or 32x32 weight scales."""
+    rows, columns = value.shape[-2:]
+    blocks = value.float().reshape(
+        *value.shape[:-2], rows // block_rows, block_rows, columns // 32, 32
+    )
+    amax = blocks.abs().amax(dim=(-3, -1), keepdim=True).clamp_min(1e-10)
+    scales = fp4_utils.f32_to_mx_e8m0_scale(amax, dtype=fp4_utils.MxDtypeInt.FP8_E4M3)
+    payload = (blocks / fp4_utils.e8m0_to_f32(scales)).to(torch.float8_e4m3fn)
+    scales = scales.view(torch.uint8).squeeze(-1).squeeze(-2)
+    return payload.reshape(value.shape), scales.contiguous()
+
+
+def _mxfp8_dequant(payload, scales, block_rows=1):
+    """Decode the unshuffled logical payload and E8M0 block scales."""
+    scale = fp4_utils.e8m0_to_f32(scales)
+    scale = scale.repeat_interleave(block_rows, -2).repeat_interleave(32, -1)
+    return payload.float() * scale
+
+
+def _fp8_shared_reference(x, weights):
+    """Independent shared FFN reference, including BF16 and MXFP8 boundaries."""
+    x = _mxfp8_dequant(*_mxfp8_quant(x.to(dtypes.bf16)))
+    outputs = []
+    for w1, w2 in zip(*weights):
+        gate_up = (x @ w1.t()).to(dtypes.bf16).float()
+        activation = (torch.nn.functional.silu(gate_up[:, 0::2]) * gate_up[:, 1::2]).to(
+            dtypes.bf16
+        )
+        a2 = _mxfp8_dequant(*_mxfp8_quant(activation))
+        outputs.append((a2 @ w2.t()).to(dtypes.bf16))
+    return torch.stack(outputs)
 
 
 def shuffle_group(w1_qt, w1_s, w2_qt, w2_s, spec, n_experts):
@@ -491,12 +547,10 @@ def _rmsnorm(x, eps=1e-6):
 
 
 def _calc_diff(x, y):
-    """1 - cosine similarity (fp64), mirrors test_moe_ep.py::_calc_diff."""
+    """Normalized squared error, matching test_flydsl_grouped_gemm in FP64."""
     x, y = x.double(), y.double()
-    denom = (x * x + y * y).sum()
-    if denom == 0:
-        return 0.0
-    return float(1 - 2 * (x * y).sum() / denom)
+    denom = (x * x + y * y).sum() + 1e-8
+    return float((x - y).square().sum() / denom)
 
 
 # Accuracy budget, measured on gfx1250 (2 ranks, 1024 tok/rank, 7168x3072, E=384,
@@ -593,12 +647,17 @@ class RefModel:
     residual. Uses only torch + fp4_utils -- NO mori/cco/fused_moe. Runs in fp32
     on `dev`; for tractable memory/time use a modest token count for --check."""
 
-    def __init__(self, w1_bf, w2_bf, sw1, sw2, spec, dev):
+    def __init__(self, w1_bf, w2_bf, sw1, sw2, spec, dev, fp8_shared_weights=None):
         self.w1_bf, self.w2_bf = w1_bf, w2_bf
         self.sw1, self.sw2 = sw1, sw2
         self.spec = spec
         self.dev = dev
         self._cache = {}
+        self.fp8_shared_weights = (
+            tuple(_mxfp8_dequant(q, s, 32) for q, s in fp8_shared_weights)
+            if fp8_shared_weights is not None
+            else None
+        )
 
     def _expert(self, g):
         wd = self._cache.get(g)
@@ -634,6 +693,10 @@ class RefModel:
             w = (wts * sel).sum(dim=1)
             w1d, w2d = self._expert(int(g))
             out[rows] += w[rows, None] * self._ffn(xn[rows], w1d, w2d)
+        if self.fp8_shared_weights is not None:
+            shared_outputs = _fp8_shared_reference(xn, self.fp8_shared_weights)
+            for shared_output in shared_outputs:
+                out = out + shared_output.float()
         return out
 
     def run(self, x0, routings):
@@ -671,6 +734,9 @@ class DeviceMoEPipeline:
         stage1_fused=False,
         stage2_fused=True,
         combine_quant="none",
+        fp8_shared_weights=None,
+        max_tokens_per_rank=None,
+        recv_token_bound=None,
     ):
         self.dist_ctx = dist_ctx
         self.E, self.hdim, self.idim, self.topk = E, hdim, idim, topk
@@ -680,6 +746,10 @@ class DeviceMoEPipeline:
         self.sw1, self.sw2 = sw1, sw2
         self.routings = routings
         self.ct = ct
+        self.max_tokens_per_rank = (
+            ct if max_tokens_per_rank is None else max_tokens_per_rank
+        )
+        self.recv_token_bound = recv_token_bound
         self.stage1_fused = stage1_fused
         self.stage2_fused = stage2_fused
         self.combine_quant = combine_quant
@@ -691,6 +761,8 @@ class DeviceMoEPipeline:
         self.graph = None
         self.x0_static = None
         self.out_static = None
+        self.fp8_shared_weights = fp8_shared_weights
+        self.fp8_shared = None
 
     # ---- initialization (grouped together) ---- #
     def setup(self, x0):
@@ -719,7 +791,7 @@ class DeviceMoEPipeline:
 
         # The recipe + geometry are per-model, so they are fixed here; the
         # weights are per-layer and go to each forward() call. ONE op, reused by
-        # every layer. max_tokens_per_rank = ct.
+        # every layer. Capacity must agree across ranks even when ct differs.
         recipe = MegaMoERecipe.from_legacy(
             stage1_fused=self.stage1_fused,
             stage2_fused=self.stage2_fused,
@@ -737,7 +809,7 @@ class DeviceMoEPipeline:
             inter_dim=self.idim,
             experts=self.E + self.n_shared * self.dist_ctx.world,
             topk=self.topk + self.n_shared,
-            max_tokens_per_rank=self.ct,
+            max_tokens_per_rank=self.max_tokens_per_rank,
         )
         # The communicator carries nothing but this op's arena.
         uid = Communicator.get_unique_id() if r == 0 else None
@@ -749,12 +821,68 @@ class DeviceMoEPipeline:
             per_rank_vmm=MegaMoEGfx1250.required_vmm_bytes(recipe, geometry),
         )
         self.mega = MegaMoEGfx1250.from_recipe(recipe, geometry, communicator=self.comm)
+        if self.fp8_shared_weights is not None:
+            from aiter.ops.flydsl.shared_expert import SharedExperts
+
+            (w1, s1), (w2, s2) = self.fp8_shared_weights
+            self.fp8_shared = SharedExperts(
+                torch.empty_like(x0, dtype=torch.float8_e4m3fn),
+                torch.empty(
+                    (self.ct, self.hdim // 32), dtype=torch.uint8, device=self.dev
+                ),
+                shuffle_weight(w1, layout=(16, 16)),
+                s1,
+                shuffle_weight(w2, layout=(16, 16)),
+                s2,
+            )
         self.comm.barrier()
+
+    def check_rank_geometry(self):
+        """Check collective layout and path choices before launching a step."""
+        ep = self.mega._ep
+        geometry = {
+            "arena": ep.arena.layout,
+            "capacity": self.max_tokens_per_rank,
+            "recv_bound": self.recv_token_bound,
+            "shared_experts": (
+                self.fp8_shared.output.shape[0] if self.fp8_shared is not None else 0
+            ),
+        }
+        if self.stage1_fused:
+            dispatch = ep._dispatch
+            dispatch.prepare_step(self.recv_token_bound)
+            geometry.update(
+                step=dispatch._step,
+                s1f=dispatch.fusion.eligible(None, None),
+            )
+        gathered = [None] * self.dist_ctx.world
+        dist.all_gather_object(gathered, geometry)
+        if any(item != gathered[0] for item in gathered):
+            raise AssertionError(f"rank-inconsistent MoE geometry: {gathered}")
+        if self.dist_ctx.rank == 0:
+            print("# RANK-GEOMETRY-CHECK PASS", flush=True)
+
+    def _quantize_shared_input(self, xn):
+        """Prepare the local FP8 input supplied by the upstream operator."""
+        if self.fp8_shared is not None:
+            from aiter.ops.quant import dynamic_per_group_scaled_quant
+
+            dynamic_per_group_scaled_quant(
+                self.fp8_shared.x,
+                xn,
+                self.fp8_shared.x_scale,
+                32,
+                shuffle_scale=False,
+            )
 
     # ---- one graph-capturable layer + full chain (calls grouped together) ---- #
     def _layer_step(self, x, layer_idx):
         ids, wts = self.routings[layer_idx]
         xn = _rmsnorm(x)  # keep the quantized activations in range across 61 layers
+        if self.n_layers != 1:
+            # Later layers consume the previous output, so their shared inputs
+            # cannot be prepared once outside this chained graph.
+            self._quantize_shared_input(xn)
         next_ids = (
             self.routings[layer_idx + 1][0]
             if _PLAN_PREFETCH and layer_idx + 1 < self.n_layers
@@ -769,9 +897,16 @@ class DeviceMoEPipeline:
             w1_scale=self.w1_s,
             w2_scale=self.w2_s,
             next_topk_ids=next_ids,
+            recv_token_bound=self.recv_token_bound,
+            next_recv_token_bound=self.recv_token_bound,
             # Named per step, not inherited from construction: building the
             # reduce and running it are separate decisions now.
             combine_quant=self.combine_quant,
+            **(
+                {"shared_experts": self.fp8_shared}
+                if self.fp8_shared is not None
+                else {}
+            ),
         )
         return x + y  # residual
 
@@ -792,6 +927,10 @@ class DeviceMoEPipeline:
 
     def capture(self, x0):
         self.x0_static = x0.clone()
+        if self.n_layers == 1:
+            # A single-layer MoE receives FP8 shared activations from upstream.
+            # Preparation is outside both the captured graph and its timing.
+            self._quantize_shared_input(_rmsnorm(self.x0_static))
         # warmup on a side stream: primes fused_moe lru_cache + allocator.
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
@@ -1226,7 +1365,15 @@ def main():
 
     E, hdim, idim, topk = args.expert, args.hidden, args.inter, args.topk
     n_shared = args.fused_shared_experts
-    ct, n_layers = args.token_per_rank, args.layers
+    n_fp8_shared = args.fp8_shared_experts
+    token_counts = args.token_per_rank
+    if len(token_counts) == 1:
+        token_counts = token_counts * dist_ctx.world
+    if len(token_counts) != dist_ctx.world:
+        raise ValueError("-tpr needs one count or one count per rank")
+    ct, n_layers = token_counts[dist_ctx.rank], args.layers
+    max_tokens_per_rank = max(token_counts)
+    global_tokens = sum(token_counts)
     expert_balance = (
         os.environ.get("AITER_MOE_EXPERT_BALANCE", "False").lower() == "true"
     )
@@ -1249,13 +1396,15 @@ def main():
     run_profiler = bool(args.profile_table) and run_pass != "time"
     if dist_ctx.rank == 0:
         print(
-            f"[cfg] world={dist_ctx.world} layers={n_layers} tokens/rank={ct} hidden={hdim} "
+            f"[cfg] world={dist_ctx.world} layers={n_layers} "
+            f"tokens/rank={token_counts} global_tokens={global_tokens} hidden={hdim} "
             f"inter={idim} E={E} topk={topk} EPR={E // dist_ctx.world} quant={args.quant_type} "
             f"stage1_fused={args.stage1_fused} stage2_fused={args.stage2_fused} "
             f"dispatch_wire={spec['dispatch_wire']} "
             f"combine_quant={args.combine_quant} "
             f"force_a8w4={os.environ['AITER_FORCE_A8W4']} "
             f"gate={spec['gate_mode'].name} fused_shared_experts={n_shared} "
+            f"fp8_shared_experts={n_fp8_shared} "
             f"routing={args.routing}"
             f"{f' zipf_s={args.zipf_s}' if args.routing != 'uniform' else ''} "
             f"expert_balance={expert_balance} data_init={data_dist} "
@@ -1297,6 +1446,17 @@ def main():
                 f"EPR={E // dist_ctx.world + n_shared}",
                 flush=True,
             )
+        if n_fp8_shared:
+            quant_scope = (
+                "prepared FP8 input; input quantization is outside timing"
+                if n_layers == 1
+                else "activation quantization is included in timing"
+            )
+            print(
+                "# local FP8 shared experts bypass dispatch; "
+                f"{quant_scope}; shared compute overlaps the combine rendezvous",
+                flush=True,
+            )
         if skipped_unfused_compact:
             print(
                 "# note: skipping stage1_fused=true stage2_fused=false -- the "
@@ -1316,10 +1476,17 @@ def main():
         idim,
         dtypes.bf16,
         dev,
-        n_shared=n_shared,
+        n_shared=n_shared + n_fp8_shared,
         seed=_WEIGHT_SEED + args.seed,
         data_dist=data_dist,
     )
+    fp8_shared_weights = None
+    if n_fp8_shared:
+        fp8_shared_weights = (
+            _mxfp8_quant(_gguu_to_gugu_rows(sw1), 32),
+            _mxfp8_quant(sw2, 32),
+        )
+        sw1 = sw2 = None
     x0 = fill(
         (ct, hdim),
         data_dist,
@@ -1401,8 +1568,13 @@ def main():
             stage1_fused=stage1_fused,
             stage2_fused=stage2_fused,
             combine_quant=combine_quant,
+            fp8_shared_weights=fp8_shared_weights,
+            max_tokens_per_rank=max_tokens_per_rank,
+            recv_token_bound=global_tokens,
         )
         pipe.setup(x0)
+        if args.acc_verify and not profile_pass:
+            pipe.check_rank_geometry()
         pipe.capture(x0)
         if not profile_pass:
             stats = pipe.bench(warmup=args.warmup, iters=args.iters)
@@ -1484,9 +1656,12 @@ def main():
                     "seed": args.seed,
                     "world_size": dist_ctx.world,
                     "tokens_per_rank": ct,
+                    "rank_token_counts": tuple(token_counts),
+                    "global_tokens": global_tokens,
                     "experts": E,
                     "topk": topk,
                     "fused_shared_experts": n_shared,
+                    "fp8_shared_experts": n_fp8_shared,
                     "routing": args.routing,
                     "zipf_s": args.zipf_s if args.routing != "uniform" else None,
                     **(routing_load or {}),
@@ -1516,7 +1691,7 @@ def main():
     failures = []
     if args.acc_verify:
         auto_tol = args.logits_tol is None
-        ref = RefModel(w1_bf, w2_bf, sw1, sw2, spec, dev)
+        ref = RefModel(w1_bf, w2_bf, sw1, sw2, spec, dev, fp8_shared_weights)
         ref_out = ref.run(x0, ref_routings).float()
         for row in summary_rows:
             label = mode_label(row["stage1_fused"], row["stage2_fused"])
@@ -1595,7 +1770,12 @@ def _parse_args():
         help="quantization type",
     )
     p.add_argument(
-        "-tpr", "--token_per_rank", type=int, default=128, help="tokens per rank"
+        "-tpr",
+        "--token_per_rank",
+        type=int,
+        nargs="+",
+        default=[128],
+        help="one token count for all ranks, or one count per rank",
     )
     p.add_argument("-hd", "--hidden", type=int, default=7168, help="model/hidden dim")
     p.add_argument("-id", "--inter", type=int, default=3072, help="intermediate dim")
@@ -1609,6 +1789,13 @@ def _parse_args():
         default=0,
         help="shared experts fused into the MoE as a per-rank replica, the way "
         "ATOM's DP+EP path runs them (see the module docstring)",
+    )
+    p.add_argument(
+        "--fp8_shared_experts",
+        type=int,
+        default=0,
+        help="local MXFP8 shared FFNs inside one-stage MoE; "
+        "bypasses dispatch; single-layer input FP8 quantization is outside timing",
     )
     p.add_argument(
         # Kept so the old spelling fails with a pointer rather than
@@ -1720,11 +1907,28 @@ def _parse_args():
         "Falls back to $COMBINE_QUANT.",
     )
     args = p.parse_args()
+    if any(count <= 0 for count in args.token_per_rank):
+        p.error("-tpr counts must be positive")
+    if args.fp8_shared_experts < 0:
+        p.error("--fp8_shared_experts must be >= 0")
+    if args.fp8_shared_experts:
+        if args.fused_shared_experts:
+            p.error("choose either --fp8_shared_experts or --fused_shared_experts")
+        if args.hidden <= 0 or args.hidden % 256 or args.inter <= 0 or args.inter % 128:
+            p.error("local FP8 shared experts need positive H/I multiples of 256/128")
+        if (
+            args.stage2_fused != "true"
+            or args.quant_type != "a4w4_mxfp4"
+            or args.dispatch_wire not in ("auto", "fp4")
+        ):
+            p.error("local FP8 shared experts require fused scatter and FP4 dispatch")
+        if os.environ.get("AITER_FLYDSL_ONE_STAGE_MOE", "0") != "1":
+            p.error("local FP8 shared experts require AITER_FLYDSL_ONE_STAGE_MOE=1")
     if args.shared_experts is not None:
         p.error(
             "--shared_experts (a dense shared FFN added after the MoE) is gone; "
-            "use --fused_shared_experts N, which runs the shared experts inside "
-            "the MoE as a per-rank replica"
+            "use --fused_shared_experts N for routed replicas, or "
+            "--fp8_shared_experts N for local MXFP8 FFNs that bypass dispatch"
         )
     return args
 

@@ -702,9 +702,9 @@ def _grouped_a8w4_tdm_moe(
         n_warp2 = n_warp
     _one_stage = _as_bool(os.environ.get("AITER_FLYDSL_ONE_STAGE_MOE"), False)
     if _one_stage:
-        if _compact or enable_ep_scatter:
-            raise ValueError("one-stage MoE does not support compact/P2P dispatch yet")
-        if tile_m != tile_m2:
+        if enable_ep_scatter:
+            tile_m2 = tile_m
+        elif tile_m != tile_m2:
             raise ValueError("one-stage MoE requires identical stage1/stage2 tile_m")
         if _as_bool(os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_REQUANT"), False):
             raise ValueError("one-stage MoE requires fused GEMM1 requantization")
@@ -1284,13 +1284,17 @@ def _grouped_a8w4_tdm_moe(
             GemmTile,
             OneStageMoeConfig,
         )
-        from aiter.ops.flydsl.one_stage_moe import flydsl_one_stage_moe
+        from aiter.ops.flydsl.one_stage_moe import (
+            flydsl_one_stage_moe,
+            flydsl_one_stage_moe_ep,
+        )
 
-        if _row_major_ascale or _a1_wire_stride:
-            raise ValueError("one-stage MoE requires preshuffled A scales")
         one_stage_config = OneStageMoeConfig(
             hidden=model_dim,
             intermediate=inter_dim,
+            row_major_ascale=bool(_row_major_ascale),
+            a_row_stride_bytes=_a1_wire_stride,
+            a_scale_row_stride_bytes=_a1_wire_stride,
             experts=E,
             stage1=GemmTile(
                 tile_m,
@@ -1324,8 +1328,14 @@ def _grouped_a8w4_tdm_moe(
             lds_soa_load_interleave=bool(lds_soa_load_interleave),
             rolled_drain=bool(rolled_drain),
         )
+        one_stage_ep = getattr(_compact_ctx, "one_stage", None)
+        one_stage_kwargs = {}
+        if enable_ep_scatter:
+            if one_stage_ep is None:
+                raise ValueError("one-stage EP requires MegaMoE combine resources")
+            one_stage_kwargs = {"ep_context": one_stage_ep, "ep_rowmap": ep_rowmap}
         one_stage_call = functools.partial(
-            flydsl_one_stage_moe,
+            flydsl_one_stage_moe_ep if enable_ep_scatter else flydsl_one_stage_moe,
             grouped_out,
             a1_payload,
             w1_u8,
@@ -1337,6 +1347,7 @@ def _grouped_a8w4_tdm_moe(
             a2_scale,
             psum,
             config=one_stage_config,
+            **one_stage_kwargs,
             bias1=_b1,
             bias2=_b2,
             swiglu_limit=sl,

@@ -3,6 +3,8 @@
 
 """The gemm2 epilogue's P2P scatter and the FlyDSL reduce as a combine stage."""
 
+from types import SimpleNamespace
+
 import flydsl.expr as fx
 import torch
 
@@ -18,7 +20,7 @@ from ..combine import (
 )
 from ..config import _WAVE_SIZE
 from ..recipe import _COMBINE_WIRE_QUANT, MegaMoEConfig
-from ..types import Stage2ScatterContext
+from ..types import Stage2ScatterContext, _from_gpu_ptr
 from .base import (
     BatchLayout,
     Routing,
@@ -176,6 +178,43 @@ class _FusedScatterCombine:
         )
         return _ComputeTarget(
             scatter=scatter, dispatch_context=scatter if grouped else None
+        )
+
+    def one_stage_context(self, routing, shared=None):
+        """Bind the resident kernel to this combine's existing arena and epoch."""
+        from ...one_stage_moe_gfx1250.config import OneStageEpConfig
+
+        res, config = self.res, self.config
+        if shared is not None and tuple(shared.x.shape) != (
+            routing.token_count,
+            config.hidden_dim,
+        ):
+            raise ValueError("shared input must contain this rank's local tokens")
+        # Four-CTA tiles bound shared LDS; the final binary still determines
+        # the safe routed worker count before any dependency can be polled.
+        ep = OneStageEpConfig(
+            arena_handle=res.arena.handle,
+            combine_input_offset=res.arena.offset("comb_inp"),
+            barrier_offset=res.arena.offset("cross_device_barrier"),
+            slot_stride_bytes=config.combine_slot_stride_for(0),
+            destination_stride=config.max_tokens_per_rank * config.topk,
+            rank=config.rank,
+            world_size=config.world_size,
+            topk=config.topk,
+            token_count=routing.token_count,
+            shared_up=shared.spec(1, 4) if shared is not None else (),
+            shared_down=shared.spec(2, 4) if shared is not None else (),
+        )
+        # Retain tensors throughout compile/launch and graph capture.
+        combine_input = _from_gpu_ptr(
+            res.arena.local_ptr("comb_inp"), (res.arena.size("comb_inp"),), torch.int8
+        )
+        return SimpleNamespace(
+            config=ep,
+            combine_input=combine_input,
+            output=res.output(routing.token_count),
+            phase=self._cross_device_flag,
+            shared=shared,
         )
 
     def finish(
