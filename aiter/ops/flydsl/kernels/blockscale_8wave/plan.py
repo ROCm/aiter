@@ -5,16 +5,41 @@
 
 The adapter plans every (M, N, K, B layout) it is called with and keeps one
 compiled launcher per plan, so launches whose plans are equal share a kernel.
-Planning is pure Python and needs no GPU. M <= 16 over N >= 2048 runs the
-skinny kernel (one WG per 16 columns) while its A reads stay small, as do
-small squares (16x16 C blocks).
-Large M runs the 256x256 tile; M <=
-128 runs it with 32, 64 or 128 live rows. Grids that fill at most half the
-256 CUs run narrow 256x128 tiles, and mid shapes that leave even those
-under-filled run short 32, 64 or 128-row tiles of 128 columns. A long-K
-full-tile grid whose last round is partial runs that round in 256x128 tiles
-(a mixed grid). Grids of 256-row tiles under half a round at M <= 256 split
-K across up to 8 WGs a tile (split-K).
+Planning is pure Python and needs no GPU. plan_gemm takes the first that
+applies (grids count WGs against the 256 CUs; speed-ups are against the plan
+the shape ran before, B rotated out of cache unless noted):
+
+| Plan | When | Measured |
+|---|---|---|
+| 16x16 C blocks (skinny.py, m_blocks) | 16 < M <= 512, N <= 512, K <= 512; preshuffled B from 512x512 C | small squares 1.05x |
+| skinny (skinny.py) | M <= 16, N >= 2048, A reads under SKINNY_A_MIB; plain B at N <= 16384 | decode 3392x6144 1.16x, 1x7168x7168 1.12-1.23x |
+| short tiles (32/64/128 x 128) | M > 128 and the narrow tiles' grid leaves CUs idle, while the 128x128 grid fits one round | with narrow tiles: small squares 2.0x, small rectangles 1.9x |
+| 256x128, split-K | M <= 64 whenever a split fits one round | decode 3392x6144 3.0x, 6144x16384 2.9x |
+| 256x128, unsplit, live rows | M <= 64, the 256x128 grid fills more than half a round | decode 32768x6144 1.08x, up to 1.21x |
+| narrow 256x128 (split 2 when it pays) | M > 64, 256x256 tiles fill at most half the CUs, the 256x128 grid fits one round | 128x32768x6144 1.34-1.41x |
+| 256x256, split-K | M <= 256, the grid under half a round | M = 128 1.48-1.62x |
+| mixed grid | K >= 4096, a partial last round that fits one round of 256x128 tiles | 19104 / 20464 x 3392 x 6144 1.03x |
+| 256x256, live rows 32 / 64 / 128 | otherwise; M <= 128 skips the padding rows | M <= 128 1.10-1.70x in-situ |
+
+The 256x256 and 256x128 bodies take N % 256 <= 128 tails in a half-N body
+(TAIL_HN), and N <= 128 runs the half-N body throughout.
+
+Known limits:
+- The skinny A-read rule gives up skinny wins on preshuffled B at K = 16384
+  (N 3392-32768, 16-128 MiB of A reads: 1.04-1.20x), as a larger limit loses
+  4-8x6144x16384 to its 4-split plan (0.82-0.96x); 2x6144x16384 keeps skinny
+  at 0.96x.
+- Plain B at N > 16384 and M <= 2 runs the tile plan: 1.10x with B out of
+  cache, 0.95x with it in cache (1-2x32768x6144).
+- TAIL_HN costs about 0.8% on 20464x3392x6144 against the full tail tile (as
+  in r8b); the mixed grid's runtime M-tile split about 0.3% warm against a
+  split compiled per M.
+- 64x24576x16384 preshuffled runs unsplit 256x128 tiles at 0.97x of
+  256x256 tiles split twice; 64x32896x4096 fills only 129 of the CUs.
+- 608x65536x1536 preshuffled runs at 0.93x of the former kernel: M groups of
+  2 over its 3 M tiles leave the last group half full (groups of 4 give
+  1.07-1.13x there but lose overall on 178 sampled shapes).
+- Thresholds were timed on MI355X (256 CUs); other CU counts are rejected.
 """
 
 import functools
@@ -336,9 +361,15 @@ def plan_fits(
     )
 
 
-@functools.lru_cache(maxsize=8192)
 def plan_gemm(M: int, N: int, K: int, preshuffle_b: bool) -> Plan | SkinnyPlan:
-    """The plan of one launch; memoised, as serving repeats a few M per shape."""
+    """The plan of one launch. Shapes may be numpy integers (the tuners read
+    them from CSVs); the plan math needs Python ints and bools."""
+    return _plan_gemm(int(M), int(N), int(K), bool(preshuffle_b))
+
+
+@functools.lru_cache(maxsize=8192)
+def _plan_gemm(M: int, N: int, K: int, preshuffle_b: bool) -> Plan | SkinnyPlan:
+    """plan_gemm, memoised, as serving repeats a few M per shape."""
     skinny = _skinny_plan(M, N, K, preshuffle_b)
     if skinny:
         return skinny

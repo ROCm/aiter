@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Aiter adapter for the rebased half-M, raw-DMA FP8 blockscale kernel."""
+"""Aiter adapter for the FlyDSL FP8 blockscale kernels (kernels/blockscale_8wave):
+plans each launch, compiles one launcher per plan, and owns split-K's
+workspace and tickets."""
 
 import functools
 

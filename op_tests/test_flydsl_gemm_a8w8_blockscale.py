@@ -37,6 +37,7 @@ import sys
 import textwrap
 import time
 
+import numpy as np
 import pytest
 import torch
 
@@ -554,6 +555,17 @@ PLANS = [
 @pytest.mark.parametrize("shape,plan", PLANS)
 def test_flydsl_gemm_a8w8_blockscale_plan(shape, plan):
     assert plan_gemm(*shape) == plan
+
+
+def test_flydsl_gemm_a8w8_blockscale_plan_numpy_shape():
+    """The tuners pass shapes read from CSVs as numpy integers."""
+    for (m, n, k, ps), plan in PLANS:
+        np_shape = (np.int64(m), np.int64(n), np.int64(k), np.bool_(ps))
+        assert plan_gemm(*np_shape) == plan
+        ki = kernelInstance(ps)
+        assert kernel_fits_shape(ki, *np_shape[:3], "gfx950", 256) == (
+            kernel_fits_shape(ki, m, n, k, "gfx950", 256)
+        )
 
 
 # Every M up to 1024 and the larger M the 63-shape and MiMo sets use.
