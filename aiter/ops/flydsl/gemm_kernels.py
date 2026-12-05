@@ -28,17 +28,25 @@ from .kernels.gemm_a16w16_gfx950 import (
     gemm_a16w16,
 )
 from .kernels.gemm_a16w16_skinny_gfx950 import gemm_a16w16_skinny
+from .gemm_a16w16_small_m import (
+    SMALL_M_ARCHS,
+    SMALL_M_POLICIES,
+    gemm_a16w16_small_m,
+)
+from .kernels.gemm_a16w16_small_m_common import small_m_config_from_hgemm
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 __all__ = [
     "RING_POLICY",
     "RING_SPLITK_POLICY",
     "SKINNY_POLICY",
+    "SMALL_M_POLICIES",
     "SPLIT_K_SEMAPHORE_MAX_LEN",
     "flydsl_hgemm",
     "flydsl_hgemm_kernel_name",
     "flydsl_preshuffle_gemm_a8",
     "get_flydsl_hgemm_kernel_params",
+    "small_m_hgemm_kwargs",
 ]
 
 
@@ -50,7 +58,10 @@ _HGEMM_KERNEL_RE = re.compile(
     r"x(?P<stages>\d+)_ks(?P<split_k>\d+)_"
     r"w(?P<m_waves>\d+)x(?P<n_waves>\d+)x(?P<k_waves>\d+)_"
     r"bias(?P<has_bias>[01])_ktail(?P<has_k_tail>[01])_"
-    r"gm(?P<group_m>\d+)(?:_stg(?P<k_stagger>\d+))?(?P<b_non_temporal>_bnt)?_p(?P<policy>ft|ht|hti|sk|bs|rg|rk|tdm|tdmi|tdma|tdmia)_"
+    r"gm(?P<group_m>\d+)(?:_stg(?P<k_stagger>\d+))?(?P<b_non_temporal>_bnt)?"
+    r"(?:_eu(?P<waves_per_eu>\d+))?(?P<reduction_bpermute>_rbp)?(?:_ct(?P<contraction>[sp]))?"
+    r"(?P<a_lds>_lds)?(?P<persistent_n>_pn)?"
+    r"_p(?P<policy>ft|ht|hti|sk|bs|rg|rk|smw|smbm|tdm|tdmi|tdma|tdmia)_"
     r"(?P<target_gfx>gfx[0-9a-z]+(?:-[0-9a-z]+)*)$"
 )
 
@@ -66,6 +77,11 @@ RING_POLICY = "rg"
 # t<M rows of a tile>x64x64x<ring depth>_ks<K splits>_w1x4x1. K is read as five chunks, so K % 320 == 0 and
 # split_k % 5 == 0; gfx950 with 256 CUs, bf16, no bias, no bias fusion; B is row-major or AITER-preshuffled.
 RING_SPLITK_POLICY = "rk"
+# The small-M policies (gemm_a16w16_small_m.py) take an exact M of 1 to 5 on gfx942 and gfx950, bf16 in and out.
+# smw (one wave per output, v_dot2, no MFMA): t<M per wave>x<N per wave>x<K vector>x<prefetch depth>_ks1_w1x1x1_gm0.
+# smbm (4x4x4 MFMA): t4x<columns per wave>x<B load width>x<prefetch stages>_ks1_w1x<waves>x<K unroll>_gm<WGs per CU>.
+# Their other axes are optional name fields: _eu<waves per EU>, _rbp (ds_bpermute lane reduction instead of DPP),
+# _ct<s|p> (scalar or packed FP32 instead of v_dot2), _lds (A staged in LDS), _pn (persistent over N).
 # gfx1250 cluster-TDM policies. The value is the wave schedule: "tdmi"
 # interleaves the fragment order on even/odd waves.
 TDM_POLICIES = {"tdm": False, "tdmi": True}
@@ -111,6 +127,7 @@ def flydsl_hgemm_kernel_name(
         "bs",
         RING_POLICY,
         RING_SPLITK_POLICY,
+        *SMALL_M_POLICIES,
         *TDM_POLICIES,
     ):
         policy = config["policy"]
@@ -127,16 +144,26 @@ def flydsl_hgemm_kernel_name(
         raise ValueError(f"config 'interleave' disagrees with policy {policy!r}")
     stagger_suffix = f"_stg{k_stagger}" if k_stagger else ""
     memory_suffix = "_bnt" if b_non_temporal else ""
+    small_m_suffix = ""
+    if policy in SMALL_M_POLICIES:
+        small_m_suffix = (
+            f"_eu{config['waves_per_eu']}"
+            + ("_rbp" if config.get("reduction_bpermute") else "")
+            + (f"_ct{config['contraction']}" if config.get("contraction") else "")
+            + ("_lds" if config.get("a_lds") else "")
+            + ("_pn" if config.get("persistent_n") else "")
+        )
     name = (
         f"flydsl_hgemm_a{dtype_name}_w{dtype_name}_{out_dtype_name}_"
         f"t{config['block_m']}x{config['block_n']}x{config['block_k']}"
         f"x{config['stages']}_ks{config['split_k']}_"
         f"w{config['m_waves']}x{config['n_waves']}x{config['k_waves']}_"
-        f"bias{int(has_bias)}_ktail0_gm{config['group_m']}{stagger_suffix}{memory_suffix}_p{policy}_"
+        f"bias{int(has_bias)}_ktail0_gm{config['group_m']}{stagger_suffix}{memory_suffix}"
+        f"{small_m_suffix}_p{policy}_"
         f"{gfx}"
     )
     if (
-        policy in ("bs", RING_POLICY, RING_SPLITK_POLICY, *TDM_POLICIES)
+        policy in ("bs", RING_POLICY, RING_SPLITK_POLICY, *SMALL_M_POLICIES, *TDM_POLICIES)
         and get_flydsl_hgemm_kernel_params(name) is None
     ):
         raise ValueError("unsupported FlyDSL kernel configuration")
@@ -158,6 +185,17 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
     policy = _REMOVED_TDM_POLICIES.get(policy, policy)
     k_stagger = int(match.group("k_stagger") or 0)
     b_non_temporal = match.group("b_non_temporal") is not None
+    small_m_fields = (
+        "waves_per_eu",
+        "reduction_bpermute",
+        "contraction",
+        "a_lds",
+        "persistent_n",
+    )
+    if policy in SMALL_M_POLICIES:
+        return _small_m_kernel_params(match, dtype, out_dtype, k_stagger, b_non_temporal)
+    if any(match.group(field) is not None for field in small_m_fields):
+        return None
     if (k_stagger or b_non_temporal) and (
         match.group("target_gfx") != "gfx950"
         or policy in (SKINNY_POLICY, RING_POLICY, RING_SPLITK_POLICY)
@@ -241,6 +279,45 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
     return params
 
 
+def _small_m_kernel_params(match, dtype, out_dtype, k_stagger, b_non_temporal):
+    if (
+        dtype != "bf16"
+        or out_dtype != "bf16"
+        or match.group("target_gfx") not in SMALL_M_ARCHS
+        or match.group("waves_per_eu") is None
+    ):
+        return None
+    params = {
+        "block_m": int(match.group("block_m")),
+        "block_n": int(match.group("block_n")),
+        "block_k": int(match.group("block_k")),
+        "stages": int(match.group("stages")),
+        "split_k": int(match.group("split_k")),
+        "m_waves": int(match.group("m_waves")),
+        "n_waves": int(match.group("n_waves")),
+        "k_waves": int(match.group("k_waves")),
+        "group_m": int(match.group("group_m")),
+        "k_stagger": k_stagger,
+        "b_non_temporal": b_non_temporal,
+        "use_half_tile_interleaved": False,
+        "policy": match.group("policy"),
+        "has_bias": match.group("has_bias") == "1",
+        "dtype": dtype,
+        "out_dtype": out_dtype,
+        "target_gfx": match.group("target_gfx"),
+        "waves_per_eu": int(match.group("waves_per_eu")),
+        "reduction_bpermute": match.group("reduction_bpermute") is not None,
+        "contraction": match.group("contraction") or "",
+        "a_lds": match.group("a_lds") is not None,
+        "persistent_n": match.group("persistent_n") is not None,
+    }
+    try:
+        small_m_config_from_hgemm(params)
+    except ValueError:
+        return None
+    return params
+
+
 def _validate_k_stagger(k_stagger, gfx, policy):
     if not isinstance(k_stagger, int) or isinstance(k_stagger, bool) or k_stagger < 0:
         raise ValueError("k_stagger must be a non-negative integer")
@@ -253,10 +330,27 @@ def _validate_k_stagger(k_stagger, gfx, policy):
 def _validate_b_non_temporal(value, gfx, policy):
     if not isinstance(value, bool):
         raise TypeError("b_non_temporal must be a bool")
+    if value and policy in SMALL_M_POLICIES:
+        if gfx not in SMALL_M_ARCHS:
+            raise ValueError("small-M policies run on gfx942 and gfx950 only")
+        return
     if value and (
         gfx != "gfx950" or policy in (SKINNY_POLICY, RING_POLICY, RING_SPLITK_POLICY)
     ):
         raise ValueError("b_non_temporal supports gfx950 ft/ht/hti/bs policies only")
+
+
+def small_m_hgemm_kwargs(config: dict) -> dict:
+    """The small-M keyword arguments of ``flydsl_hgemm`` for a config or parsed row."""
+    if config.get("policy") not in SMALL_M_POLICIES:
+        return {}
+    return {
+        "waves_per_eu": config["waves_per_eu"],
+        "reduction_bpermute": config.get("reduction_bpermute", False),
+        "contraction": config.get("contraction", ""),
+        "a_lds": config.get("a_lds", False),
+        "persistent_n": config.get("persistent_n", False),
+    }
 
 
 def flydsl_hgemm_policy_runs_on(policy: str, gfx: str) -> bool:
@@ -271,6 +365,8 @@ def flydsl_hgemm_policy_runs_on(policy: str, gfx: str) -> bool:
         return gfx == "gfx1250"
     if policy in (SKINNY_POLICY, "bs"):
         return gfx == "gfx950"
+    if policy in SMALL_M_POLICIES:
+        return gfx in SMALL_M_ARCHS
     return gfx in ("gfx950", "gfx1250", "gfx1250-strict")
 
 
@@ -294,6 +390,11 @@ def flydsl_hgemm(
     k_stagger: int = 0,
     b_non_temporal: bool = False,
     bpreshuffle: bool = False,
+    waves_per_eu: int | None = None,
+    reduction_bpermute: bool = False,
+    contraction: str = "",
+    a_lds: bool = False,
+    persistent_n: bool = False,
 ) -> torch.Tensor:
     """Run the A16W16 kernel with AITER's ``B[N, K]`` convention.
 
@@ -329,6 +430,11 @@ def flydsl_hgemm(
     partials are summed in split order (deterministic).
     For both ring policies ``bpreshuffle=True`` reads AITER's
     ``shuffle_weight(w, (16, 16))`` layout in place; otherwise B is row-major.
+    ``policy="smw"``/``"smbm"`` select the small-M kernels (``gemm_a16w16_small_m``)
+    for an exact M of 1 to 5 on gfx942 and gfx950, BF16 in and out, with the name
+    fields described at ``SMALL_M_POLICIES`` and the small-M axes ``waves_per_eu``,
+    ``reduction_bpermute``, ``contraction``, ``a_lds`` and ``persistent_n``. A may
+    be a column slice of a wider activation and is read in place, without a copy.
     """
 
     if policy not in (
@@ -339,6 +445,7 @@ def flydsl_hgemm(
         "bs",
         RING_POLICY,
         RING_SPLITK_POLICY,
+        *SMALL_M_POLICIES,
         *TDM_POLICIES,
     ):
         raise ValueError(f"Unsupported FlyDSL HGEMM policy: {policy!r}")
@@ -360,6 +467,43 @@ def flydsl_hgemm(
     _validate_b_non_temporal(b_non_temporal, gfx, policy)
     if not flydsl_hgemm_policy_runs_on(policy, gfx):
         raise RuntimeError(f"FlyDSL HGEMM policy {policy!r} has no kernel for {gfx}")
+    if policy in SMALL_M_POLICIES:
+        if bpreshuffle or out_dtype not in (None, a.dtype):
+            raise ValueError(
+                "small-M policies read the plain weight and write the input dtype"
+            )
+        if waves_per_eu is None:
+            raise ValueError("small-M policies need waves_per_eu")
+        if out is None:
+            out = torch.empty(
+                (a.shape[0], b.shape[0]), dtype=a.dtype, device=a.device
+            )
+        return gemm_a16w16_small_m(
+            a,
+            b,
+            out,
+            {
+                "policy": policy,
+                "block_m": block_m,
+                "block_n": block_n,
+                "block_k": block_k,
+                "stages": stages,
+                "split_k": split_k,
+                "m_waves": m_waves,
+                "n_waves": n_waves,
+                "k_waves": k_waves,
+                "group_m": group_m,
+                "k_stagger": k_stagger,
+                "b_non_temporal": b_non_temporal,
+                "waves_per_eu": waves_per_eu,
+                "reduction_bpermute": reduction_bpermute,
+                "contraction": contraction,
+                "a_lds": a_lds,
+                "persistent_n": persistent_n,
+            },
+            bias=bias,
+            stream=launch_stream,
+        )
     if policy in TDM_POLICIES:
         if k_waves != 1 or out_dtype not in (None, a.dtype):
             raise ValueError(
