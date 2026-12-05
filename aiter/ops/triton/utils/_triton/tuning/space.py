@@ -70,7 +70,9 @@ PEAKS = {
 # CUs of a full device, when the planner cannot read them from the device
 DEFAULT_CU_NUM = {"gfx1250": 256, "gfx950": 256, "gfx942": 304}
 # A compute-bound shape sweeps large tiles, 4 or 8 warps, low waves_per_eu and no split-K. The
-# M/N tile floor is halved while it leaves fewer tiles than the device has CUs.
+# M/N tile floor is halved while it leaves fewer tiles than the device has CUs. A shape below
+# RIDGE_MARGIN x the ridge is near compute bound: it keeps every BLOCK_SIZE_M and waves_per_eu.
+RIDGE_MARGIN = 1.5
 COMPUTE_BOUND_MIN_BLOCK_MN = 128
 COMPUTE_BOUND_MIN_BLOCK_K = 32
 COMPUTE_BOUND_NUM_WARPS = (4, 8)
@@ -143,7 +145,8 @@ def default_values(spec, backend, M, keys, buckets, cu_num=None):
 
 
 def bound_class(spec, shape, arch):
-    """'compute' at or above the ridge point, 'memory' below it, None without a peak or bytes.
+    """'memory' below the ridge point, 'near compute' up to RIDGE_MARGIN x the ridge, 'compute'
+    above that, None without a peak or bytes.
 
     Intensity = GEMM FLOPs / HBM bytes of A, B and C. The peak is the one of the wider operand.
     """
@@ -159,7 +162,11 @@ def bound_class(spec, shape, arch):
         return None  # an empty batch
     intensity = flops / nbytes
     ridge = peaks["tflops"][width] / peaks["hbm_tbps"]
-    return "compute" if intensity >= ridge else "memory"
+    if intensity < ridge:
+        return "memory"
+    if intensity < RIDGE_MARGIN * ridge:
+        return "near compute"
+    return "compute"
 
 
 def candidate_values(spec, backend, arch, keys, defaults, default_path):
@@ -200,14 +207,16 @@ def filter_by_shape(
     allow_oversized_tiles. K is the logical K: the fp4 kernels also count BLOCK_SIZE_K in
     elements. NUM_KSPLIT values that do not divide K are always dropped. bound is bound_class:
     a compute-bound shape keeps only large tiles, 4 or 8 warps, low waves_per_eu and no
-    split-K (min_block_mn is its M/N tile floor); a memory-bound shape keeps at most
+    split-K (min_block_mn is its M/N tile floor); a near compute-bound shape keeps every
+    BLOCK_SIZE_M and waves_per_eu; a memory-bound shape keeps at most
     MEMORY_BOUND_MAX_NUM_WARPS warps.
     """
     name = ALIASES.get(key, key)
+    compute_rules = bound in ("compute", "near compute")
     kept = values
     if name == "NUM_KSPLIT":
         kept = [v for v in values if shape["K"] % v == 0]
-        if bound == "compute":
+        if compute_rules:
             kept = [v for v in kept if v == 1]
     elif name in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"):
         if name == "BLOCK_SIZE_M" and backend == "gluon":
@@ -217,14 +226,15 @@ def filter_by_shape(
         kept = values
         if not allow_oversized_tiles:
             kept = [v for v in values if v <= next_pow2(dim)]
-        if bound == "compute":
+        near_m = name == "BLOCK_SIZE_M" and bound == "near compute"
+        if compute_rules and not near_m:
             floor = (
                 COMPUTE_BOUND_MIN_BLOCK_K if name == "BLOCK_SIZE_K" else min_block_mn
             )
             # a dimension below the floor keeps its largest tile
             floor = min(floor, max(kept or values))
             kept = [v for v in kept if v >= floor]
-    elif name == "num_warps" and bound == "compute":
+    elif name == "num_warps" and compute_rules:
         kept = [v for v in values if v in COMPUTE_BOUND_NUM_WARPS]
     elif name == "num_warps" and bound == "memory":
         kept = [v for v in values if v <= MEMORY_BOUND_MAX_NUM_WARPS]
@@ -461,7 +471,9 @@ def build_space(
         "candidate_values": candidate_lists,
         "oversized_tiles_allowed": allow_oversized_tiles,
         "bound": bound,
-        "compute_bound_min_block_mn": min_block_mn if bound == "compute" else None,
+        "compute_bound_min_block_mn": (
+            min_block_mn if bound in ("compute", "near compute") else None
+        ),
         "raw": math.prod(len(v) for v in candidate_lists.values()),
         "skipped": skipped,
         "final": len(configs),

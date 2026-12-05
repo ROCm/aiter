@@ -35,8 +35,10 @@ here. Update this file in the same change as any behaviour change.
    `if ...: continue` checks. When the kernel rejects every tile that fits the shape, `build_space`
    allows block sizes above the shape for that M (`oversized_tiles_allowed` in the plan). `gluon_candidates` is only for a key whose meaning differs under
    gluon (gfx950 a8w8 blockscale `num_stages` is `NUM_STAGES`, at least 2).
-   `bound_class` classifies every shape against the ridge point of `PEAKS` (compute bound at or
-   above it, memory bound below it), and a classified shape is narrowed further: compute bound by the `COMPUTE_BOUND_*` constants in the shape
+   `bound_class` classifies every shape against the ridge point of `PEAKS` (memory bound below
+   it, near compute bound up to `RIDGE_MARGIN` 1.5 times it, compute bound above that), and a
+   classified shape is narrowed further (near compute bound: the compute rules without the
+   BLOCK_SIZE_M floor and the waves_per_eu cap): compute bound by the `COMPUTE_BOUND_*` constants in the shape
    filters, memory bound by the `MEMORY_BOUND_*` constants (num_warps in the shape filters,
    then `drop_shallow_buffers` and the `num_tiles` rule after the per-config rules, so that
    neither empties a space). The intensity uses the HBM widths (`hbm_bits`), and `num_tiles`
