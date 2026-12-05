@@ -373,6 +373,7 @@ def _deepgemm_fp8_paged_mqa_logits_persistent_schedule(
     NEXT_N: tl.constexpr,
     BLOCK_B: tl.constexpr,
     BLOCK_S: tl.constexpr,
+    XCD_GROUP: tl.constexpr = 1,
 ):
     """Build [packed query row, first chunk, chunk count, context length].
 
@@ -432,8 +433,19 @@ def _deepgemm_fp8_paged_mqa_logits_persistent_schedule(
         count = per_cta + (split < extra).to(tl.int32)
 
     field = tl.arange(0, 4)
+    # Workgroup i runs on XCD i % XCD_GROUP. With XCD_GROUP > 1 the NEXT_N rows of
+    # one slot are laid out XCD_GROUP workgroups apart, so they share an XCD and
+    # read the slot's K chunks through one L2. Slots past the last full group of
+    # XCD_GROUP keep the slot-major order.
+    grouped = (slots // XCD_GROUP) * XCD_GROUP
     for n in tl.static_range(NEXT_N):
         row = slot * NEXT_N + n
+        if XCD_GROUP > 1:
+            row = tl.where(
+                slot < grouped,
+                ((slot // XCD_GROUP) * NEXT_N + n) * XCD_GROUP + slot % XCD_GROUP,
+                row,
+            )
         info = tl.where(
             field[None, :] == 0,
             (batch * NEXT_N + n)[:, None],

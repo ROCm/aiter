@@ -34,7 +34,7 @@ from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
 from aiter.ops.triton.utils.config_utils import AITER_TRITON_CONFIGS_PATH
-from aiter.ops.triton.utils.device_info import get_num_sms
+from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.plugin import route as _route
 from aiter.utility.triton.triton_metadata_redirect import AOTMetadataContext
 
@@ -576,6 +576,7 @@ def deepgemm_fp8_paged_mqa_logits_persistent_schedule(
     WavePerEU: int = 2,
     NumCTAs: int | None = None,
     out: torch.Tensor | None = None,
+    GroupByXCD: bool = False,
 ) -> torch.Tensor:
     """Build the FP8 decode persistent grid entirely on the GPU.
 
@@ -589,6 +590,12 @@ def deepgemm_fp8_paged_mqa_logits_persistent_schedule(
     when the upper bound exceeds 32 chunks per CTA, up to four times that
     budget. It is rounded to complete ``next_n`` groups and capped at one CTA
     per chunk. Explicit ``NumCTAs`` must accommodate one CTA per query.
+
+    The table lists the ``next_n`` rows of one K range on consecutive CTAs, which
+    the device hands to ``next_n`` different XCDs. ``GroupByXCD`` lays them out one
+    XCD count apart instead, so the rows of a range run on one XCD and read its K
+    chunks through the same L2. It only reorders the table: the logits are
+    unchanged, and it does nothing for ``next_n == 1``.
     """
     if batch_size <= 0 or next_n <= 0 or ChunkK <= 0 or max_model_len < 0:
         raise ValueError(
@@ -651,6 +658,7 @@ def deepgemm_fp8_paged_mqa_logits_persistent_schedule(
         NEXT_N=next_n,
         BLOCK_B=triton.next_power_of_2(batch_size),
         BLOCK_S=block_s,
+        XCD_GROUP=get_num_xcds() if GroupByXCD and next_n > 1 else 1,
         num_warps=schedule_warps,
     )
     return out
