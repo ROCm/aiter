@@ -27,6 +27,7 @@ from aiter.ops.triton.attention.sol_attn_pool_mxfp4 import (
     sol_attn_pool_mxfp4_fp6_p_v,
     sol_attn_pool_mxfp4_k,
     sol_attn_pool_mxfp4_q,
+    sol_attn_pool_mxfp4_qkv,
 )
 from aiter.ops.triton.attention.utils import _sol_attn_block_mean
 
@@ -175,6 +176,26 @@ def test_fp6_p_v_pool_is_the_mean_of_the_dequantized_v(seqlen, block):
     _close(
         sol_attn_pool_mxfp4_fp6_p_v(view, scale, block),
         _sol_attn_block_mean(dequantize_mxfp4_fp6_p_v(view, scale), block),
+    )
+
+
+@pytest.mark.parametrize("seqlen", [1001, 75348])
+@pytest.mark.parametrize("q_block, kv_block", [(256, 128), (128, 64)])
+def test_one_launch_pools_q_k_and_v_to_their_means(seqlen, q_block, kv_block):
+    q, k, v = _operands(seqlen, 7)
+    q_codes, q_scale = quantize_mxfp4_q(q, 0.1275)
+    k_raw, k_scale = quantize_mxfp4_k(k)
+    v_raw, v_scale = quantize_v_mxfp4_fp6_p(v)
+    k_view = mxfp4_k_view(k_raw, k_scale)
+    v_view = mxfp4_v_view(v_raw, v_scale, seqlen)
+    q_mean, k_mean, v_mean = sol_attn_pool_mxfp4_qkv(
+        q_codes, q_scale, k_view, k_scale, v_view, v_scale, q_block, kv_block
+    )
+    _close(q_mean, _sol_attn_block_mean(dequantize_mxfp4_q(q_codes, q_scale), q_block))
+    _close(k_mean, _sol_attn_block_mean(dequantize_mxfp4_k(k_view, k_scale), kv_block))
+    _close(
+        v_mean,
+        _sol_attn_block_mean(dequantize_mxfp4_fp6_p_v(v_view, v_scale), kv_block),
     )
 
 

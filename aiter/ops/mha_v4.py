@@ -61,11 +61,7 @@ from aiter.ops.mha_v4_quant import (
     rotate_activation_hd128,
     rotate_activation_mxfp6_quant,
 )
-from aiter.ops.triton.attention.sol_attn_pool_mxfp4 import (
-    sol_attn_pool_mxfp4_fp6_p_v,
-    sol_attn_pool_mxfp4_k,
-    sol_attn_pool_mxfp4_q,
-)
+from aiter.ops.triton.attention.sol_attn_pool_mxfp4 import sol_attn_pool_mxfp4_qkv
 from aiter.ops.triton.attention.utils import (
     block_attn_mask_to_ragged_lut,
     lse_merge,
@@ -3605,7 +3601,7 @@ def mha_v4_sol_prequantized(
     mha_v4_q_multiplier(softmax_scale) folded in), quantize_mxfp4_k and quantize_v_mxfp4_fp6_p pack
     them, K and V viewed through mxfp4_k_view and mxfp4_v_view at the call's real key length.
     mha_v4_sol routes and pools an MX operand on its BF16 input; here the Q tile means and the K/V
-    block means are taken from the codes instead (sol_attn_pool_mxfp4_*) and handed to
+    block means are taken from the codes instead (sol_attn_pool_mxfp4_qkv) and handed to
     sol_prepare_pooled. They carry the codes' rounding, so the selection and the pooled correction
     differ slightly from mha_v4_sol's on the same inputs (see sol_prepare_pooled). K is not
     smoothed: its codes are already fixed.
@@ -3633,9 +3629,7 @@ def mha_v4_sol_prequantized(
     if softmax_scale is None:
         softmax_scale = 128**-0.5
     plan = sol_prepare_pooled(
-        sol_attn_pool_mxfp4_q(q, q_descale, tile[0]),
-        sol_attn_pool_mxfp4_k(k, k_descale, tile[1]),
-        sol_attn_pool_mxfp4_fp6_p_v(v, v_descale, tile[1]),
+        *sol_attn_pool_mxfp4_qkv(q, q_descale, k, k_descale, v, v_descale, *tile),
         k.shape[1],
         beta,
         *tile,
