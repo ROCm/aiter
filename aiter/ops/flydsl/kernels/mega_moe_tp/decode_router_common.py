@@ -88,10 +88,6 @@ def _split3(w):
     return parts
 
 
-# one token (wave) per workgroup spreads the partial loads over more CUs: 172 rows 3.75 -> 3.33 us after the router
-NW = 1
-
-
 NEG_LOG2E = -1.44269504088896340736
 
 

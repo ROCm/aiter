@@ -24,7 +24,6 @@ from .decode_router_common import (
     DPP_TREE,
     MAX_BUFFER_BYTES,
     NEG_LOG2E,
-    NW,
     PRELOAD_HINTS,
     _as_f32,
     _cvt_pk_fp4,
@@ -41,7 +40,7 @@ from .decode_tile_primitives import _buf, _buf_load, _buf_store, _e8m0_fp8, _fp8
 H = 6144
 E, TOPK = 128, 4
 BLOCKS = H // 32  # 32-value blocks per row
-assert BLOCKS % 64 == 0 and NW == 1
+assert BLOCKS % 64 == 0
 
 
 # DPP steps whose source lane is valid in every lane (quad_perm, row_half_mirror, row_mirror)
@@ -66,19 +65,16 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
     num_experts: int,
     topk: int,
     split_k: int,
-    token_major: bool = False,
-    quant_only: bool = False,
     masked: bool = False,
 ):
-    """Each lane sorts its four choices once; the winning lane pops its head after each pick.
+    """One token per wave: each lane sorts its four choices once; the winning lane pops its head after each pick.
 
     Strict adjacent swaps keep the lower component first on ties. The tree's sixth DPP step only copies lane 31's
     result to lane 63, so the tree stops at five steps and reads lane 31.
 
+    The partials are contiguous [m, S, 128] (token-major), read at constant split offsets.
+
     Args:
-        token_major: contiguous [m, S, 128] partials, read at constant split offsets.
-        quant_only: only the quant workgroups (no top-k, no partials / bias / outputs read or written): the input
-            quant of a caller whose top-k comes from elsewhere (``quant_mxfp4_mxfp8``).
         masked: rows from ``*arg_valid`` (int32 on the device, read by the launch) on read zero partials and zero
             x, so they route and quantize exactly as all-zero rows (a CUDA-graph bucket's pad rows hold stale
             activations). The router GEMM's partials of those rows are never read.
@@ -88,21 +84,19 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
     assert S % 8 == 0 and 8 <= S <= 96
     name = (
         f"router_splitk_biased_top{K}_mxfp4_mxfp8_quant_sorted_tasks_h{H}_e{E}_s{S}"
-        + "_half_tree_maxnum_direct_weight"
-        + ("_token_partials" if token_major else "")
-        + ("_quant_only" if quant_only else "")
+        + "_half_tree_maxnum_direct_weight_token_partials"
         + ("_masked" if masked else "")
     )
 
-    @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[64, 1, 1])
     def kernel(
-        arg_part: fx.Int64,  # split-K partials, fp32, [M, S, E] by strides
+        arg_part: fx.Int64,  # split-K partials, fp32, [M, S, E]
         arg_bias: fx.Int64,  # correction bias [E] fp32
         arg_w: fx.Int64,  # top-k weights fp32, row stride i32_stk
         arg_ids: fx.Int64,  # top-k ids int32, row stride i32_stk
         i64_part_bytes: fx.Int64,
         i32_m: fx.Int32,
-        i32_sm: fx.Int32,  # partial strides (elements): token, split
+        i32_sm: fx.Int32,  # partial strides (elements): token, split (unused: the offsets are constant)
         i32_sk: fx.Int32,
         i32_stk: fx.Int32,
         i32_scale: fx.Int32,  # routed_scaling_factor (fp32 bits)
@@ -116,114 +110,108 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
         tx, pid = fx.thread_idx.x, fx.block_idx.x
         lane = tx % 64
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
-        t = pid * NW + wave
-        top_m = fx.Int32(0) if const_expr(quant_only) else i32_m
-        if const_expr(not quant_only):  # noqa: SIM102 -- DSL trace-time region
-            if t < i32_m:
-                pr = _buf(arg_part, i64_part_bytes, fx.Float32, 2)
-                br = _buf(arg_bias, E * 4, fx.Float32, 4)
-                out_bytes = fx.Int64(i32_m) * fx.Int64(i32_stk) * 4
-                wr = _buf(arg_w, out_bytes, fx.Float32)
-                ir = _buf(arg_ids, out_bytes)
-                has = lane < E // 4
-                live = None
-                if const_expr(masked):
-                    live = t < load_valid_rows(arg_valid)
-                el = lane % 32 * 4 + lane // 32 * 2
-                base = t * (S * E if const_expr(token_major) else i32_sm) + el
-                parts = [
-                    Vec(
-                        _buf_load(
-                            pr,
-                            base + k * (E if const_expr(token_major) else i32_sk),
-                            2,
-                            fx.Float32,
-                            mask=live,
-                        )
+        t = pid + wave
+        if t < i32_m:
+            pr = _buf(arg_part, i64_part_bytes, fx.Float32, 2)
+            br = _buf(arg_bias, E * 4, fx.Float32, 4)
+            out_bytes = fx.Int64(i32_m) * fx.Int64(i32_stk) * 4
+            wr = _buf(arg_w, out_bytes, fx.Float32)
+            ir = _buf(arg_ids, out_bytes)
+            has = lane < E // 4
+            live = None
+            if const_expr(masked):
+                live = t < load_valid_rows(arg_valid)
+            el = lane % 32 * 4 + lane // 32 * 2
+            base = t * (S * E) + el
+            parts = [
+                Vec(
+                    _buf_load(
+                        pr,
+                        base + k * E,
+                        2,
+                        fx.Float32,
+                        mask=live,
                     )
-                    for k in range_constexpr(S)
-                ]
-                bias = Vec(_buf_load(br, lane * 4, 4, fx.Float32, mask=has))
-                neg_inf = fx.Float32(float("-inf"))
-                ss = []
-                for i in range_constexpr(2):
-                    x = fx.Float32(0.0)
-                    for k in range_constexpr(S):
-                        x = x + fx.Float32(parts[k][i])
-                    y = (x.to(fx.Float64) * fx.Float64(NEG_LOG2E)).to(fx.Float32)
-                    ss.append(
-                        fx.Float32(fx.rocdl.rcp(T.f32, fx.Float32(1.0) + y.exp2()))
+                )
+                for k in range_constexpr(S)
+            ]
+            bias = Vec(_buf_load(br, lane * 4, 4, fx.Float32, mask=has))
+            neg_inf = fx.Float32(float("-inf"))
+            ss = []
+            for i in range_constexpr(2):
+                x = fx.Float32(0.0)
+                for k in range_constexpr(S):
+                    x = x + fx.Float32(parts[k][i])
+                y = (x.to(fx.Float64) * fx.Float64(NEG_LOG2E)).to(fx.Float32)
+                ss.append(fx.Float32(fx.rocdl.rcp(T.f32, fx.Float32(1.0) + y.exp2())))
+            # components 2 / 3 back to the quartet's lower lane, for the same argmax tree and ties
+            sig = [
+                ss[0],
+                ss[1],
+                fx.Int32(
+                    fx.rocdl.ds_bpermute(
+                        T.i32, (lane ^ 32) * 4, ss[0].bitcast(fx.Int32)
                     )
-                # components 2 / 3 back to the quartet's lower lane, for the same argmax tree and ties
-                sig = [
-                    ss[0],
-                    ss[1],
-                    fx.Int32(
-                        fx.rocdl.ds_bpermute(
-                            T.i32, (lane ^ 32) * 4, ss[0].bitcast(fx.Int32)
-                        )
-                    ).bitcast(fx.Float32),
-                    fx.Int32(
-                        fx.rocdl.ds_bpermute(
-                            T.i32, (lane ^ 32) * 4, ss[1].bitcast(fx.Int32)
-                        )
-                    ).bitcast(fx.Float32),
-                ]
-                choice = [
-                    has.select(sig[i] + fx.Float32(bias[i]), neg_inf)
-                    for i in range_constexpr(4)
-                ]
-                # Strict argmax ignores NaNs and -inf; keep that behavior in the queue.
-                choice = [(v > neg_inf).select(v, neg_inf) for v in choice]
-                local_ids = [lane * 4 + i for i in range_constexpr(4)]
-                # stable insertion network: ties keep the component order
-                for a, b in ((0, 1), (1, 2), (0, 1), (2, 3), (1, 2), (0, 1)):
-                    take = choice[b] > choice[a]
-                    va, vb = choice[a], choice[b]
-                    ia, ib = local_ids[a], local_ids[b]
-                    choice[a], choice[b] = take.select(vb, va), take.select(va, vb)
-                    local_ids[a], local_ids[b] = take.select(ib, ia), take.select(
-                        ia, ib
+                ).bitcast(fx.Float32),
+                fx.Int32(
+                    fx.rocdl.ds_bpermute(
+                        T.i32, (lane ^ 32) * 4, ss[1].bitcast(fx.Int32)
                     )
-                total = fx.Float32(0.0)
-                out_id = fx.Int32(0)
-                out_val = fx.Float32(0.0)
-                for k in range_constexpr(K):
-                    mv = choice[0]
-                    mi = (mv > neg_inf).select(local_ids[0], fx.Int32(k))
-                    for ctrl in DPP_TREE[:-1]:
-                        dpp = _dpp_full if ctrl in FULL_DPP else _dpp
-                        rv = dpp(mv.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
-                        ri = dpp(mi, ctrl)
-                        take = rv > mv
-                        mv = _maxf_nn(rv, mv)
-                        mi = take.select(ri, mi)
-                    idx = fx.Int32(fx.rocdl.readlane(T.i32, mi, fx.Int32(31)))
-                    owner, comp = idx >> 2, idx & 3
-                    # expert idx: element comp % 2 of lane owner + 32 (comp // 2), also the strict argmax's fallback index
-                    source_lane = owner + ((comp & 2) << 4)
-                    local_w = ((comp & 1) == 1).select(ss[1], ss[0])
-                    w = fx.Int32(
-                        fx.rocdl.readlane(T.i32, local_w.bitcast(fx.Int32), source_lane)
-                    ).bitcast(fx.Float32)
-                    # Only the lane that supplied the global pick advances its queue.
-                    pick = lane == owner
-                    for i in range_constexpr(3):
-                        choice[i] = pick.select(choice[i + 1], choice[i])
-                        local_ids[i] = pick.select(local_ids[i + 1], local_ids[i])
-                    choice[3] = pick.select(neg_inf, choice[3])
-                    total = total + w
-                    out_id = (lane == k).select(idx, out_id)
-                    out_val = (lane == k).select(w, out_val)
-                scale = i32_scale.bitcast(fx.Float32)
-                # as topk_gating's RENORM_SUM_FLOOR: four underflowed (or NaN) scores give zero weights, not inf / NaN
-                floor = fx.Float32(1e-20)
-                factor = scale / (total > floor).select(total, floor)
-                off = t * i32_stk + lane
-                _buf_store(wr, off, out_val * factor, fx.Float32, mask=lane < K)
-                _buf_store(ir, off, out_id, mask=lane < K)
-        if pid >= top_m:
-            blk_base = (pid - top_m) * 64
+                ).bitcast(fx.Float32),
+            ]
+            choice = [
+                has.select(sig[i] + fx.Float32(bias[i]), neg_inf)
+                for i in range_constexpr(4)
+            ]
+            # Strict argmax ignores NaNs and -inf; keep that behavior in the queue.
+            choice = [(v > neg_inf).select(v, neg_inf) for v in choice]
+            local_ids = [lane * 4 + i for i in range_constexpr(4)]
+            # stable insertion network: ties keep the component order
+            for a, b in ((0, 1), (1, 2), (0, 1), (2, 3), (1, 2), (0, 1)):
+                take = choice[b] > choice[a]
+                va, vb = choice[a], choice[b]
+                ia, ib = local_ids[a], local_ids[b]
+                choice[a], choice[b] = take.select(vb, va), take.select(va, vb)
+                local_ids[a], local_ids[b] = take.select(ib, ia), take.select(ia, ib)
+            total = fx.Float32(0.0)
+            out_id = fx.Int32(0)
+            out_val = fx.Float32(0.0)
+            for k in range_constexpr(K):
+                mv = choice[0]
+                mi = (mv > neg_inf).select(local_ids[0], fx.Int32(k))
+                for ctrl in DPP_TREE[:-1]:
+                    dpp = _dpp_full if ctrl in FULL_DPP else _dpp
+                    rv = dpp(mv.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
+                    ri = dpp(mi, ctrl)
+                    take = rv > mv
+                    mv = _maxf_nn(rv, mv)
+                    mi = take.select(ri, mi)
+                idx = fx.Int32(fx.rocdl.readlane(T.i32, mi, fx.Int32(31)))
+                owner, comp = idx >> 2, idx & 3
+                # expert idx: element comp % 2 of lane owner + 32 (comp // 2), also the strict argmax's fallback index
+                source_lane = owner + ((comp & 2) << 4)
+                local_w = ((comp & 1) == 1).select(ss[1], ss[0])
+                w = fx.Int32(
+                    fx.rocdl.readlane(T.i32, local_w.bitcast(fx.Int32), source_lane)
+                ).bitcast(fx.Float32)
+                # Only the lane that supplied the global pick advances its queue.
+                pick = lane == owner
+                for i in range_constexpr(3):
+                    choice[i] = pick.select(choice[i + 1], choice[i])
+                    local_ids[i] = pick.select(local_ids[i + 1], local_ids[i])
+                choice[3] = pick.select(neg_inf, choice[3])
+                total = total + w
+                out_id = (lane == k).select(idx, out_id)
+                out_val = (lane == k).select(w, out_val)
+            scale = i32_scale.bitcast(fx.Float32)
+            # as topk_gating's RENORM_SUM_FLOOR: four underflowed (or NaN) scores give zero weights, not inf / NaN
+            floor = fx.Float32(1e-20)
+            factor = scale / (total > floor).select(total, floor)
+            off = t * i32_stk + lane
+            _buf_store(wr, off, out_val * factor, fx.Float32, mask=lane < K)
+            _buf_store(ir, off, out_id, mask=lane < K)
+        if pid >= i32_m:
+            blk_base = (pid - i32_m) * 64
             if blk_base < i32_m * BLOCKS:
                 # one 32-value group per lane
                 row_bytes = fx.Int64(i32_m) * (H * 2)
@@ -231,72 +219,61 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                 # a workgroup's 64 groups are of one row (BLOCKS is a multiple of 64)
                 x_live = None
                 if const_expr(masked):
-                    x_live = (pid - top_m) // (BLOCKS // 64) < load_valid_rows(
+                    x_live = (pid - i32_m) // (BLOCKS // 64) < load_valid_rows(
                         arg_valid
                     )
                 xv = [
-                    [
-                        Vec(
-                            _buf_load(
-                                xr,
-                                (blk_base + lane + 64 * b) * 16 + j * 4,
-                                4,
-                                mask=x_live,
-                            )
-                        )
-                        for j in range_constexpr(4)
-                    ]
-                    for b in range_constexpr(1)
+                    Vec(_buf_load(xr, (blk_base + lane) * 16 + j * 4, 4, mask=x_live))
+                    for j in range_constexpr(4)
                 ]
                 # both quants, quant.py's and shared_quant's arithmetic op for op
                 qr = _buf(arg_q, fx.Int64(i32_m) * (H // 2), width=4)
                 sr = _buf(arg_s, fx.Int64(i32_m) * (H // 32), fx.Int8)
                 q8r = _buf(arg_q8, fx.Int64(i32_m) * H, width=4)
                 s8r = _buf(arg_s8, fx.Int64(i32_m) * (H // 32), fx.Int8)
-                for b in range_constexpr(1):
-                    blk = blk_base + lane + 64 * b
-                    vals = []
-                    for j in range_constexpr(4):
-                        for kk in range_constexpr(4):
-                            w = fx.Int32(xv[b][j][kk])
-                            vals.append(_as_f32(w << 16))
-                            vals.append(_as_f32(w & fx.Int32(-65536)))
-                    amax = _fmax3_abs(vals[0], vals[1], vals[2])
-                    for i in range_constexpr(3, 31, 2):
-                        amax = _fmax3_abs(vals[i], vals[i + 1], amax)
-                    amax = _fmax3_abs(vals[31], vals[31], amax)
-                    e8 = _e8m0_fp8(amax)
-                    sf8 = (e8 << 23).bitcast(fx.Float32)
-                    for half in range_constexpr(2):
-                        words = []
-                        for dw in range_constexpr(4):
-                            j = half * 16 + dw * 4
-                            pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
-                            pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
-                            words.append(pk)
-                        _buf_store(
-                            q8r,
-                            blk * 8 + half * 4,
-                            Vec.from_elements(words, fx.Int32),
-                            width=4,
+                blk = blk_base + lane
+                vals = []
+                for j in range_constexpr(4):
+                    for kk in range_constexpr(4):
+                        w = fx.Int32(xv[j][kk])
+                        vals.append(_as_f32(w << 16))
+                        vals.append(_as_f32(w & fx.Int32(-65536)))
+                amax = _fmax3_abs(vals[0], vals[1], vals[2])
+                for i in range_constexpr(3, 31, 2):
+                    amax = _fmax3_abs(vals[i], vals[i + 1], amax)
+                amax = _fmax3_abs(vals[31], vals[31], amax)
+                e8 = _e8m0_fp8(amax)
+                sf8 = (e8 << 23).bitcast(fx.Float32)
+                for half in range_constexpr(2):
+                    words = []
+                    for dw in range_constexpr(4):
+                        j = half * 16 + dw * 4
+                        pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
+                        pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
+                        words.append(pk)
+                    _buf_store(
+                        q8r,
+                        blk * 8 + half * 4,
+                        Vec.from_elements(words, fx.Int32),
+                        width=4,
+                    )
+                _buf_store(s8r, blk, e8.to(fx.Int8), fx.Int8)
+                e8m0 = _e8m0_even_e2m1(amax)
+                scale_f = _as_f32(e8m0 << 23)
+                qo = []
+                for d in range_constexpr(4):
+                    p = fx.Int32(0)
+                    for kk in range_constexpr(4):
+                        p = _cvt_pk_fp4(
+                            p,
+                            vals[8 * d + 2 * kk],
+                            vals[8 * d + 2 * kk + 1],
+                            scale_f,
+                            kk,
                         )
-                    _buf_store(s8r, blk, e8.to(fx.Int8), fx.Int8)
-                    e8m0 = _e8m0_even_e2m1(amax)
-                    scale_f = _as_f32(e8m0 << 23)
-                    qo = []
-                    for d in range_constexpr(4):
-                        p = fx.Int32(0)
-                        for kk in range_constexpr(4):
-                            p = _cvt_pk_fp4(
-                                p,
-                                vals[8 * d + 2 * kk],
-                                vals[8 * d + 2 * kk + 1],
-                                scale_f,
-                                kk,
-                            )
-                        qo.append(p)
-                    _buf_store(qr, blk * 4, Vec.from_elements(qo, fx.Int32), width=4)
-                    _buf_store(sr, blk, fx.Int32(e8m0).to(fx.Int8), fx.Int8)
+                    qo.append(p)
+                _buf_store(qr, blk * 4, Vec.from_elements(qo, fx.Int32), width=4)
+                _buf_store(sr, blk, fx.Int32(e8m0).to(fx.Int8), fx.Int8)
 
     @flyc.jit
     def launch_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
@@ -336,15 +313,8 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
             arg_s8,
             arg_valid,
         ).launch(
-            grid=(
-                fx.Int64(
-                    (0 if const_expr(quant_only) else i32_m)
-                    + (i32_m * BLOCKS + 63) // 64
-                ),
-                1,
-                1,
-            ),
-            block=(64 * NW, 1, 1),
+            grid=(fx.Int64(i32_m + (i32_m * BLOCKS + 63) // 64), 1, 1),
+            block=(64, 1, 1),
             stream=stream,
         )
 
@@ -358,63 +328,15 @@ def _get_kernel(
     num_experts: int,
     topk: int,
     split_k: int,
-    token_major: bool = False,
-    quant_only: bool = False,
     masked: bool = False,
 ):
     return compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
-        num_experts, topk, split_k, token_major, quant_only, masked
+        num_experts, topk, split_k, masked
     )
-
-
-def quant_mxfp4_mxfp8(x: torch.Tensor):
-    """MXFP4 and MXFP8 input quant of bf16 [m, 6144] rows (1-256, contiguous) in one launch, the arithmetic of
-    ``splitk_biased_topk_mxfp4_mxfp8_quant`` without its top-k: ((FP4 codes, e8m0), (FP8 codes, e8m0)).
-    """
-    m = x.shape[0]
-    if not (
-        x.dim() == 2
-        and 0 < m <= 256
-        and x.shape[1] == H
-        and x.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and on_supported_device(x)
-    ):
-        raise ValueError(
-            f"quant_mxfp4_mxfp8: needs contiguous bf16 [1-256, {H}] rows on a gfx950 device, got "
-            f"{tuple(x.shape)} {x.dtype}"
-        )
-    dev = x.device
-    q = torch.empty((m, H // 2), dtype=torch.uint8, device=dev)
-    s = torch.empty((m, H // 32), dtype=torch.uint8, device=dev)
-    q8 = torch.empty((m, H), dtype=torch.uint8, device=dev)
-    s8 = torch.empty((m, H // 32), dtype=torch.uint8, device=dev)
-    z = 0  # the top-k operands are unused: no top-k workgroup runs
-    run_on_device(
-        _get_kernel(E, TOPK, 8, False, True),
-        dev,
-        z,
-        z,
-        z,
-        z,
-        0,
-        m,
-        0,
-        0,
-        0,
-        0,
-        x.data_ptr(),
-        q.data_ptr(),
-        s.data_ptr(),
-        q8.data_ptr(),
-        s8.data_ptr(),
-        0,  # not masked
-    )
-    return (q, s), (q8, s8)
 
 
 def splitk_biased_topk_mxfp4_mxfp8_quant(
-    partials: torch.Tensor,  # [M, split_k, E] fp32 (any strides, last dim dense)
+    partials: torch.Tensor,  # [M, split_k, E] fp32, contiguous
     correction_bias: torch.Tensor,  # [E] fp32
     topk_weights: torch.Tensor,  # [M, topk] fp32
     topk_ids: torch.Tensor,  # [M, topk] int32, same row stride
@@ -437,7 +359,7 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
         and x.is_contiguous()
         and x.shape == (m, H)
         and partials.dtype == torch.float32
-        and partials.stride(2) == 1
+        and partials.is_contiguous()
         and correction_bias.dtype == torch.float32
         and correction_bias.shape == (E,)
         and correction_bias.is_contiguous()
@@ -479,17 +401,8 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
     end = (
         (m - 1) * partials.stride(0) + (split_k - 1) * partials.stride(1) + num_experts
     )
-    token_major = (
-        partials.stride(0) == split_k * num_experts
-        and partials.stride(1) == num_experts
-    )
     launch = _get_kernel(
-        num_experts,
-        topk_ids.shape[1],
-        split_k,
-        token_major,
-        False,
-        num_valid_rows is not None,
+        num_experts, topk_ids.shape[1], split_k, num_valid_rows is not None
     )
     run_on_device(
         launch,

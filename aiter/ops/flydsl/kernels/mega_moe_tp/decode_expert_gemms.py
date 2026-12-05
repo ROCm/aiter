@@ -24,58 +24,36 @@ from .decode_expert_tiles import (
 )
 from .decode_id_routing import TOPK
 from .decode_router_common import SUPPORTED_ARCH, on_supported_device, run_on_device
-from .decode_tile_primitives import (
-    id_pairs_for,
-    max_sorted_rows,
-    shared_fold_down_rows_for,
-    shared_fold_tile_for,
-    shared_g2_columns_for,
-    small_config_for,
-)
-
-ROWS = (8, 128)
-
-
-def supported(n: int) -> bool:
-    return ROWS[0] <= n <= ROWS[1]
+from .decode_tile_primitives import id_pairs_for, max_sorted_rows
 
 
 class DecodeExpertPlan:
     """Compiled launchers + grid sizes for ``n`` rows."""
 
-    def __init__(self, n: int, tiles: dict, w13_split: bool = False):
-        assert supported(n), n
+    def __init__(self, n: int, tiles: dict):
         cfg = tiles
-        kw, bm = small_config_for(n)
-        assert kw == 4 and bm == 16
+        kw, bm = 4, 16
         self.n, self.bm = n, bm
         self.rows = max_sorted_rows(n, E, TOPK, bm)
-        sh_bm, sh_kw, sh_pf = shared_fold_tile_for(n)
-        sh_bm, sh_kw, sh_pf = (
-            cfg.get("sh_bm", sh_bm),
-            cfg.get("sh_kw", sh_kw),
-            cfg.get("sh_pf", sh_pf),
-        )
+        sh_bm, sh_kw, sh_pf = cfg["sh_bm"], cfg["sh_kw"], cfg["sh_pf"]
         self.nsh1 = (n + sh_bm - 1) // sh_bm * (24 // (4 // sh_kw))
-        sh_tn = cfg.get("sh_tn", shared_g2_columns_for(n))
-        g2_bm = shared_fold_down_rows_for(sh_bm, bm)
+        sh_tn = cfg["sh_tn"]
+        # rows per folded shared down tile: at most the routed tile's rows
+        g2_bm = min(sh_bm, bm)
         self.nsh2 = (n + g2_bm - 1) // g2_bm * (H // sh_tn)
         g1_kw = {
             "sh_bm": sh_bm,
             "sh_kw": sh_kw,
             "sh_pf": sh_pf,
             "pairs": id_pairs_for(n),
-            "w13_split": w13_split,
         }
         if "g1_prio" in cfg:
             g1_kw["prio"] = cfg["g1_prio"]
-        self.k1 = compile_gemm1_shared_first(
-            kw=kw, pf=cfg.get("g1_pf", 3), bm=bm, **g1_kw
-        )
+        self.k1 = compile_gemm1_shared_first(kw=kw, pf=cfg["g1_pf"], bm=bm, **g1_kw)
         self.k2 = compile_gemm2_shared_first(
-            tn=cfg.get("g2_tn", 256),
+            tn=cfg["g2_tn"],
             bm=bm,
-            pf=cfg.get("g2_pf", 2),
+            pf=cfg["g2_pf"],
             sh_tn=sh_tn,
             sh_bm=g2_bm,
         )
@@ -84,16 +62,15 @@ class DecodeExpertPlan:
 _plans: dict = {}
 
 
-def get_plan(n: int, tiles: dict, w13_split: bool = False) -> DecodeExpertPlan:
+def get_plan(n: int, tiles: dict) -> DecodeExpertPlan:
     """``tiles``: the tiling (``decode_moe_cfg.ExpertCfg.to_tiles()``), every value bit-identical to any other legal
-    one. ``w13_split``: the routed ``w13`` operand is in the preshuffled ``[E, 2, I/16, block]`` layout (gate
-    blocks, then up blocks, as ``shuffle_weight`` leaves it) instead of the gate / up interleaved
-    ``[E, I/16, 2, block]``; same outputs. The scales ``s13`` stay in the interleaved layout.
+    one. The routed ``w13`` operand is read in the preshuffled ``[E, 2, I/16, block]`` layout (gate blocks, then up
+    blocks, as ``shuffle_weight`` leaves it); the scales ``s13`` are in the gate / up interleaved layout.
     """
-    key = (n, w13_split, tuple(sorted(tiles.items())))
+    key = (n, tuple(sorted(tiles.items())))
     p = _plans.get(key)
     if p is None:
-        p = _plans[key] = DecodeExpertPlan(n, tiles, w13_split=w13_split)
+        p = _plans[key] = DecodeExpertPlan(n, tiles)
     return p
 
 

@@ -6,8 +6,7 @@ independent torch references, with the launch configs of the tuned table (``deco
 * router: the split-K partials are each K chunk's product, the routes / weights / MXFP4 + MXFP8 input quant of
   ``route_quant_small`` match torch, every table row runs for every row count it serves;
 * experts: ``decode_expert_gemms`` (routed GEMM1 + SwiGLU-OAI + MXFP4 requant + GEMM2 + top-k weight, shared MXFP8
-  expert) against fp32 torch on logical operands packed with plain ``view`` / ``permute``; dropped routes; the
-  in-place preshuffled w13 layout is bit-identical to the interleaved one;
+  expert) against fp32 torch on logical operands packed with plain ``view`` / ``permute``; dropped routes;
 * ``decode_id_routing``: the canonical 16-row expert blocks GEMM1 builds from ``topk_ids``.
 
 Single GPU, gfx950. CI runs this file through pytest (``.github/scripts/aiter_test.sh``).
@@ -207,14 +206,14 @@ def _check_quant(x, q4, s4, q8, s8):
 
 
 def test_table_rows_run_for_every_row_count():
-    """Each table entry is a legal tiling and a router config ``route_quant_small`` accepts for every row count of
+    """Each table entry is a router config ``route_quant_small`` accepts for every row count of
     its bucket (a config the chain declines would make ``forward_small`` raise for those rows).
     """
     x, w, bias = _router_inputs(SMALL_ROWS[1], 3)
     wl = router_line_layout(w)
     for n in range(SMALL_ROWS[0], SMALL_ROWS[1] + 1):
         ecfg, rcfg = small_cfg(n)
-        assert ecfg.legal() and rcfg.fits(n), (n, ecfg, rcfg)
+        assert rcfg.fits(n), (n, ecfg, rcfg)
         r = route_quant_small(x[:n], w, wl, bias, SCALE, rcfg)
         assert r is not None, (n, rcfg)
         ids = r[3]
@@ -272,9 +271,7 @@ def test_router_launch_with_input_quant(n, pad):
         torch.empty((n, k), dtype=torch.uint8, device="cuda")
         for k in (H // 2, H // G, H, H // G)
     )
-    exe = _get_kernel(
-        cfg.split_k, cfg.block_k, cfg.waves, cfg.nbw, cfg.quant, cfg.x_direct, True
-    )
+    exe = _get_kernel(cfg.split_k, cfg.block_k, cfg.waves, cfg.nbw, cfg.quant)
     ptrs = (t.data_ptr() for t in (xp, w, p))
     outs = (t.data_ptr() for t in (q4, s4, q8, s8))
     run_on_device(exe, x.device, *ptrs, n, xp.stride(0), *outs, 0)  # no pad-row bound
@@ -391,7 +388,7 @@ def _pack_fp8(w):
 def _build(n, g, dev="cuda"):
     """Logical operands and the kernel-layout tensors packed from them. Weight scales are constant per expert (the
     scale layouts inside an expert are covered by the entry test's logical reference); the activation scales vary
-    per row and K group. The routed w13 is packed in the preshuffled ``[E, 2, I/16, block]`` layout (``w13_split``).
+    per row and K group. The routed w13 is packed in the preshuffled ``[E, 2, I/16, block]`` layout.
     """
     # magnitudes chosen so gate/up pre-activations are O(1): the SwiGLU clamp stays rare
     xq = _rand_bytes((n, H // 2), g, dev)
@@ -441,8 +438,8 @@ def _reference(n, logical, ids, wt):
     return slots, h8 @ sw2.view(torch.float8_e4m3fn).float().T
 
 
-def _plan(n, w13_split=True):
-    return D.get_plan(n, small_cfg(n)[0].to_tiles(), w13_split=w13_split)
+def _plan(n):
+    return D.get_plan(n, small_cfg(n)[0].to_tiles())
 
 
 @pytest.mark.parametrize("n", [8, 16, 24, 64, 97, 128])
@@ -499,22 +496,6 @@ def test_expert_gemms_reject_bad_operands():
         D.decode_expert_gemms(_plan(n), wide, xs, q8, s8, w, shared, ids, wt)
     with pytest.raises(AssertionError):
         D.decode_expert_gemms(_plan(n), xq, xs, q8, s8, w, shared, ids.long(), wt)
-
-
-@pytest.mark.parametrize("n", [8, 64, 128])
-def test_expert_gemms_w13_layouts_are_bitwise_equal(n):
-    """The routed w13 read in place in its preshuffled [E, 2, I/16, block] layout gives the same bits as the
-    gate / up interleaved [E, I/16, 2, block] copy."""
-    _, args = _build(n, torch.Generator().manual_seed(777 + n))
-    xq, xs, q8, s8, (w13, s13, w2, s2), shared, ids, wt = args
-    inter = w13.view(E, 2, I // 16, -1).transpose(1, 2).contiguous().view(-1)
-    out_s, sh_s = D.decode_expert_gemms(_plan(n), *args)
-    out, sh = D.decode_expert_gemms(
-        _plan(n, False), xq, xs, q8, s8, (inter, s13, w2, s2), shared, ids, wt
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(out.view(torch.int16), out_s.view(torch.int16))
-    assert torch.equal(sh.view(torch.int16), sh_s.view(torch.int16))
 
 
 # ---------------------------------------------------------------- in-kernel id routing

@@ -21,7 +21,6 @@ from flydsl.expr.typing import Vector as Vec
 from .decode_router_common import (
     DPP_TREE,
     NEG_LOG2E,
-    NW,
     PRELOAD_HINTS,
     _dpp,
     _ir,
@@ -30,7 +29,6 @@ from .decode_router_common import (
 from .decode_tile_primitives import _buf, _buf_load, _buf_store
 
 H = 6144
-assert NW == 1
 
 
 # DPP steps whose source lane is valid in every lane (quad_perm, row_half_mirror, row_mirror)
@@ -55,16 +53,16 @@ def compile_router_topk_sorted(
     num_experts: int,
     topk: int,
     split_k: int,
-    token_major: bool = False,
     masked: bool = False,
 ):
-    """Each lane sorts its four choices once; the winning lane pops its head after each pick.
+    """One token per wave: each lane sorts its four choices once; the winning lane pops its head after each pick.
 
     Strict adjacent swaps keep the lower component first on ties. The tree's sixth DPP step only copies lane 31's
     result to lane 63, so the tree stops at five steps and reads lane 31.
 
+    The partials are contiguous [m, S, 128] (token-major), read at constant split offsets.
+
     Args:
-        token_major: contiguous [m, S, 128] partials, read at constant split offsets.
         masked: rows from ``*arg_valid`` (int32 on the device, read by the launch) on read zero partials: they
             route exactly as all-zero rows.
     """
@@ -72,20 +70,19 @@ def compile_router_topk_sorted(
     E, K, S = num_experts, topk, split_k
     name = (
         f"router_splitk_biased_top{K}_sorted_h{H}_e{E}_s{S}"
-        + "_half_tree_maxnum_direct_weight"
-        + ("_token_partials" if token_major else "")
+        + "_half_tree_maxnum_direct_weight_token_partials"
         + ("_masked" if masked else "")
     )
 
-    @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[64, 1, 1])
     def kernel(
-        arg_part: fx.Int64,  # split-K partials, fp32, [M, S, E] by strides
+        arg_part: fx.Int64,  # split-K partials, fp32, [M, S, E]
         arg_bias: fx.Int64,  # correction bias [E] fp32
         arg_w: fx.Int64,  # top-k weights fp32, row stride i32_stk
         arg_ids: fx.Int64,  # top-k ids int32, row stride i32_stk
         i64_part_bytes: fx.Int64,
         i32_m: fx.Int32,
-        i32_sm: fx.Int32,  # partial strides (elements): token, split
+        i32_sm: fx.Int32,  # partial strides (elements): token, split (unused: the offsets are constant)
         i32_sk: fx.Int32,
         i32_stk: fx.Int32,
         i32_scale: fx.Int32,  # routed_scaling_factor (fp32 bits)
@@ -94,7 +91,7 @@ def compile_router_topk_sorted(
         tx, pid = fx.thread_idx.x, fx.block_idx.x
         lane = tx % 64
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
-        t = pid * NW + wave
+        t = pid + wave
         if t < i32_m:
             pr = _buf(arg_part, i64_part_bytes, fx.Float32, 2)
             br = _buf(arg_bias, E * 4, fx.Float32, 4)
@@ -106,12 +103,12 @@ def compile_router_topk_sorted(
             if const_expr(masked):
                 live = t < load_valid_rows(arg_valid)
             el = lane % 32 * 4 + lane // 32 * 2
-            base = t * (S * E if const_expr(token_major) else i32_sm) + el
+            base = t * (S * E) + el
             parts = [
                 Vec(
                     _buf_load(
                         pr,
-                        base + k * (E if const_expr(token_major) else i32_sk),
+                        base + k * E,
                         2,
                         fx.Float32,
                         mask=live,
@@ -224,7 +221,7 @@ def compile_router_topk_sorted(
             arg_valid,
         ).launch(
             grid=(fx.Int64(i32_m), 1, 1),
-            block=(64 * NW, 1, 1),
+            block=(64, 1, 1),
             stream=stream,
         )
 
@@ -238,7 +235,6 @@ def _get_kernel(
     num_experts: int,
     topk: int,
     split_k: int,
-    token_major: bool = False,
     masked: bool = False,
 ):
-    return compile_router_topk_sorted(num_experts, topk, split_k, token_major, masked)
+    return compile_router_topk_sorted(num_experts, topk, split_k, masked)

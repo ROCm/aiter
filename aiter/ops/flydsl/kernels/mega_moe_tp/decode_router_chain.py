@@ -29,7 +29,7 @@ def _router_gemm_topk_quant(
     m = x.shape[0]
     split = cfg.split_k
     dev = x.device
-    partials = torch.empty((split, m, E), dtype=torch.float32, device=dev)
+    partials = torch.empty((m, split, E), dtype=torch.float32, device=dev)
     ids = torch.empty((m, TOPK), dtype=torch.int32, device=dev)
     weights = torch.empty((m, TOPK), dtype=torch.float32, device=dev)
     q = torch.empty((m, H // 2), dtype=torch.uint8, device=dev)
@@ -39,16 +39,7 @@ def _router_gemm_topk_quant(
     masked = valid is not None
     valid_ptr = valid.data_ptr() if masked else 0
     run_on_device(
-        _get_router(
-            split,
-            cfg.block_k,
-            cfg.waves,
-            cfg.nbw,
-            cfg.quant,
-            cfg.x_direct,
-            True,
-            masked,
-        ),
+        _get_router(split, cfg.block_k, cfg.waves, cfg.nbw, cfg.quant, masked),
         dev,
         x.data_ptr(),
         router_weight.data_ptr(),
@@ -62,7 +53,7 @@ def _router_gemm_topk_quant(
         valid_ptr,
     )
     run_on_device(
-        _get_topk(E, TOPK, split, True, masked),
+        _get_topk(E, TOPK, split, masked),
         dev,
         partials.data_ptr(),
         correction_bias.data_ptr(),

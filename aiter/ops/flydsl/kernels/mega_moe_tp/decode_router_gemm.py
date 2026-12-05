@@ -25,8 +25,7 @@ def router_line_layout(weight: torch.Tensor) -> torch.Tensor:
 
 
 def router_gemm_partials(hidden_states, router_weight, router_weight_lines, cfg):
-    """FP32 partials [m, split_k, 128]: contiguous (token-major) to 64 rows, a permuted view of [split_k, m, 128]
-    above. None outside the covered shapes (1-128 rows, bf16 [m, 6144] with non-overlapping rows, fp32 [128, 6144]
+    """FP32 partials [m, split_k, 128], contiguous (token-major). None outside the covered shapes (1-128 rows, bf16 [m, 6144] with non-overlapping rows, fp32 [128, 6144]
     gate, all on one gfx950 device), so the caller falls back.
 
     Args:
@@ -68,24 +67,20 @@ def router_gemm_partials(hidden_states, router_weight, router_weight_lines, cfg)
     if cfg.quant != 0 or not cfg.fits(m) or (cfg.uses_lines and not lines_ok):
         return None
     split_k, block_k = cfg.split_k, cfg.block_k
-    token_major = cfg.token_major(m)
     partials = torch.empty(
-        (split_k, m, E), dtype=torch.float32, device=hidden_states.device
+        (m, split_k, E), dtype=torch.float32, device=hidden_states.device
     )
-    result = partials.view(m, split_k, E) if token_major else partials.permute(1, 0, 2)
     x, p, sx = hidden_states.data_ptr(), partials.data_ptr(), hidden_states.stride(0)
     if cfg.kind == "direct":
         from .decode_router_gemm_direct import _get_kernel
 
-        exe = _get_kernel(split_k, block_k, (m + 15) // 16, 2, True, token_major)
+        exe = _get_kernel(split_k, block_k, (m + 15) // 16)
         args = (x, router_weight_lines.data_ptr(), p, m, sx)
     else:
         from .decode_router_gemm_nblocks import _get_kernel
 
-        exe = _get_kernel(
-            split_k, block_k, cfg.waves, cfg.nbw, 0, cfg.x_direct, token_major
-        )
+        exe = _get_kernel(split_k, block_k, cfg.waves, cfg.nbw)
         # no quant outputs, no pad-row bound
         args = (x, router_weight.data_ptr(), p, m, sx, 0, 0, 0, 0, 0)
     run_on_device(exe, hidden_states.device, *args)
-    return result
+    return partials

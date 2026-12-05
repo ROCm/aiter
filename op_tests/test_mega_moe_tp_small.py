@@ -117,13 +117,12 @@ def _chain(x, lg, routed):
     (xq, xs), (q8, s8), tw, ids = _route(x, lg)
     sw1 = shuffle_weight(lg["shared_w1"].view(FP8), layout=(16, 16))
     sw2 = shuffle_weight(lg["shared_w2"].view(FP8), layout=(16, 16))
-    ss13, ss2 = decode_small.shared_scale_layouts(
-        lg["shared_w1_scale"].clone(), lg["shared_w2_scale"].clone()
-    )
+    ss13 = decode_small._shared_s13_layout(lg["shared_w1_scale"].clone())
+    ss2 = decode_small._shared_s2_layout(lg["shared_w2_scale"].clone())
     s13 = decode_small.routed_w13_scale_layout(
         w1_scale.view(torch.uint8).view(E, 2 * I, H // 32)
     )
-    plan = gemms.get_plan(n, decode_small.small_cfg(n)[0].to_tiles(), w13_split=True)
+    plan = gemms.get_plan(n, decode_small.small_cfg(n)[0].to_tiles())
     u = lambda t: t.view(torch.uint8).view(-1)
     slots, shared = gemms.decode_expert_gemms(
         plan,

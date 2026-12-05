@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Router GEMM split-K partials for 33-128 rows, optionally with MXFP4 + MXFP8 input-quant
-workgroups appended to / prepended to the same launch.
+"""Router GEMM split-K partials for 1-128 rows, optionally with MXFP4 + MXFP8 input-quant
+workgroups appended to the same launch.
 
 Ported from amd-kernels' ``moe/mxfp4_h6144_i768_e128_top4/router_gemm_nblocks.py`` (Apache-2.0, "Copyright contributors to the
 amd-kernels project"); the kernel bodies are unchanged, only imports, the warm-up ``@launcher`` wrapper and the
@@ -89,15 +89,13 @@ def compile_router_gemm_nblocks(
     waves: int,
     nbw: int,
     quant: int = 0,
-    x_direct: bool = False,
-    token_major: bool = False,
     masked: bool = False,
 ):
     """``router_gemm.compile_router_gemm(16, ...)``'s chains: ``waves`` m-tile waves, ``nbw`` of the 8 n-blocks per
-    workgroup, ``quant`` 0 none, 1 appended, 2 prepended. ``masked`` (with a quant): the quant workgroups read the
-    rows from ``*arg_valid`` (int32 on the device) on as zero; the GEMM workgroups are unchanged (the top-k launch
-    does not read those rows' partials)."""
-    assert split_k % 8 == 0 and nbw in (1, 2, 4, 8) and quant in (0, 1, 2)
+    workgroup, ``quant`` 0 none, 1 appended; token-major partials. ``masked`` (with a quant): the quant workgroups
+    read the rows from ``*arg_valid`` (int32 on the device) on as zero; the GEMM workgroups are unchanged (the
+    top-k launch does not read those rows' partials)."""
+    assert split_k % 8 == 0 and nbw in (1, 2, 4, 8) and quant in (0, 1)
     assert quant or not masked
     NW = NT = waves
     NB = MT = 16
@@ -124,8 +122,7 @@ def compile_router_gemm_nblocks(
     name = (
         f"router_gemm_bf16x3_h6144_e128_mfma16_s{split_k}_bk{block_k}_w{NW}_nb{nbw}"
         + (f"_dual_quant{quant}" if quant else "")
-        + ("_xd" if x_direct else "")
-        + ("_token_partials" if token_major else "")
+        + "_token_partials"
         + ("_masked" if masked else "")
     )
 
@@ -147,7 +144,7 @@ def compile_router_gemm_nblocks(
     def kernel(
         arg_x: fx.Int64,  # [m, H] bf16, row stride i32_sx
         arg_w: fx.Int64,  # [E, H] fp32
-        arg_p: fx.Int64,  # partials [split_k, m, E] fp32
+        arg_p: fx.Int64,  # partials [m, split_k, E] fp32
         i32_m: fx.Int32,
         i32_sx: fx.Int32,
         arg_q: fx.Int64,  # quant: e2m1 codes [M, H / 2], e8m0 [M, H / 32], e4m3 [M, H], e8m0 [M, H / 32]
@@ -161,20 +158,13 @@ def compile_router_gemm_nblocks(
         if const_expr(masked):
             q_valid = arg_valid
         n_router = (i32_m + (MT * NW - 1)) // (MT * NW) * (NBG * split_k)
-        n_q = (i32_m * BLOCKS + (64 * NT * 8 - 1)) // (64 * NT * 8) * 8
         if const_expr(quant == 1) and bid0 >= n_router:
             blk = (bid0 - n_router) * (64 * NT) + tx
             if blk < i32_m * BLOCKS:
                 _dual_quant_group(
                     i32_m, i32_sx, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk, q_valid
                 )
-        if const_expr(quant == 2) and bid0 < n_q:
-            blk = bid0 * (64 * NT) + tx
-            if blk < i32_m * BLOCKS:
-                _dual_quant_group(
-                    i32_m, i32_sx, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk, q_valid
-                )
-        bid = bid0 - n_q if const_expr(quant == 2) else bid0
+        bid = bid0
         if (bid >= 0) & (bid < n_router):
             lane = tx % 64
             wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
@@ -214,28 +204,7 @@ def compile_router_gemm_nblocks(
                 return u // (block_k // 8), u % (block_k // 8)
 
             xl = []
-            for st in range_constexpr(NSTEP if x_direct else 0):
-                # x_direct: each wave's own m-tile in the MFMA lane order (row lane % 16, k piece lane // 16)
-                for jj in range_constexpr(SPB):
-                    row = t0 + lane % MT
-                    xl.append(
-                        Vec(
-                            _buf_load(
-                                xr,
-                                (
-                                    row * i32_sx
-                                    + k_base
-                                    + st * block_k
-                                    + jj * SUBK
-                                    + (lane // MT) * 8
-                                )
-                                >> 1,
-                                4,
-                                mask=row < i32_m,
-                            )
-                        )
-                    )
-            for st in range_constexpr(0 if x_direct else NSTEP):
+            for st in range_constexpr(NSTEP):
                 for it in range_constexpr(X_PIECES):
                     r, kp = x_piece(it)
                     row = t0 + r
@@ -292,8 +261,6 @@ def compile_router_gemm_nblocks(
                         fx.copy(atom8, r8, dst)
 
             def stage_x(st):
-                if const_expr(x_direct):
-                    return
                 xslot = ((st % 2) * NW + wave) * X_SLOT
                 for it in range_constexpr(X_PIECES):
                     r, kp = x_piece(it)
@@ -306,13 +273,11 @@ def compile_router_gemm_nblocks(
                 """x of step ``st`` and each n-block's weight terms, in the MFMA lane order."""
                 xslot = ((st % 2) * NW + wave) * X_SLOT
                 xs, ws = [], []
-                for jj in range_constexpr(SPB if not x_direct else 0):
+                for jj in range_constexpr(SPB):
                     c = swz(jj * 64 + lane, jj * Q8 + lane // MT)
                     r16 = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                     fx.copy(atom16, fx.slice(x16, (None, xslot + c)), r16)
                     xs.append(Vec(r16.load()))
-                if const_expr(x_direct):
-                    xs = xl[st * SPB : (st + 1) * SPB]
                 for j in range_constexpr(nbw):
                     slot = (j * NSTEP + st) * W_SLOT
                     for p in range_constexpr(3):
@@ -357,9 +322,7 @@ def compile_router_gemm_nblocks(
                 n = (nbg * nbw + j) * NB + q * 4
                 _buf_store(
                     pr,
-                    ((m * split_k + s) if const_expr(token_major) else (s * i32_m + m))
-                    * E
-                    + n,
+                    (m * split_k + s) * E + n,
                     Vec.from_elements(out, fx.Float32),
                     fx.Float32,
                     4,
@@ -384,8 +347,6 @@ def compile_router_gemm_nblocks(
         nq = 0
         if const_expr(quant == 1):
             nq = (i32_m * BLOCKS + (64 * NT - 1)) // (64 * NT)
-        if const_expr(quant == 2):
-            nq = (i32_m * BLOCKS + (64 * NT * 8 - 1)) // (64 * NT * 8) * 8
         kernel(
             arg_x, arg_w, arg_p, i32_m, i32_sx, arg_q, arg_s, arg_q8, arg_s8, arg_valid
         ).launch(
@@ -409,10 +370,6 @@ def _get_kernel(
     waves: int,
     nbw: int,
     quant: int = 0,
-    x_direct: bool = False,
-    token_major: bool = False,
     masked: bool = False,
 ):
-    return compile_router_gemm_nblocks(
-        split_k, block_k, waves, nbw, quant, x_direct, token_major, masked
-    )
+    return compile_router_gemm_nblocks(split_k, block_k, waves, nbw, quant, masked)

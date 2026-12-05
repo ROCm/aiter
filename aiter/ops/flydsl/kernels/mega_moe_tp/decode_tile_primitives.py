@@ -228,42 +228,10 @@ def _load8(buf, off, soff, plane=16):
 # moe_one_launch-style call sites need both from one place; no GPU kernel logic lives here.
 # ---------------------------------------------------------------------------
 
-# BF16 entry with the shared expert: GEMM1 builds its 16-row blocks from topk_ids ("id-rows")
-# at these row counts.
-ID_ROWS_FROM, ID_ROWS_MAX = 16, 96
-
-
-def id_rows_for(n):
-    return ID_ROWS_FROM <= n <= ID_ROWS_MAX
-
 
 def id_pairs_for(n):
     """Routing pair slots GEMM1 scans in the id-rows tier (a trace-time int, >= 4 * n)."""
     return 64 if n <= 16 else 128 if n <= 32 else 256 if n <= 64 else 512
-
-
-def small_config_for(n):
-    return 4, (16 if n <= 256 else 32)
-
-
-def shared_fold_tile_for(n):
-    """(rows, GEMM1 K-waves, GEMM1 prefetch depth) of the shared tiles that lead the routed
-    launches."""
-    if n <= 96:
-        return 16, 4, 2
-    if n <= 128:
-        return 16, 2, 2
-    return (64, 4, 1) if n <= 384 else (64, 2, 1)
-
-
-def shared_g2_columns_for(n):
-    """Columns per shared down tile inside the routed GEMM2 launch."""
-    return 64 if n <= 16 else 256
-
-
-def shared_fold_down_rows_for(sh_bm, bm):
-    """Rows per folded shared down tile: at most the routed tile's rows."""
-    return min(sh_bm, bm)
 
 
 def max_sorted_rows(n_tokens: int, E: int, topk: int, block_m: int) -> int:

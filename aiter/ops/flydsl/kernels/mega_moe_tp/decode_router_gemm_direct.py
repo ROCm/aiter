@@ -11,8 +11,7 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
-from flydsl.expr.typing import T
+from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from .decode_router_common import (
@@ -24,24 +23,12 @@ from .decode_tile_primitives import _buf, _buf_load, _buf_store
 H, E = 6144, 128
 
 
-def compile_router_gemm_direct(
-    split_k: int,
-    block_k: int,
-    tiles: int,
-    mode: int = 0,
-    lines: bool = False,
-    token_major: bool = False,
-):
-    """``tiles`` (<= 4) 16-row m-tiles of one (n-block, split).
-
-    Args:
-        mode: 0 one wave takes the ``tiles`` m-tiles, 1 one wave per m-tile in a workgroup, 2 one workgroup per m-tile.
-        lines: the weight is the ``layout.router_line_layout`` copy [192 k-steps, 8 n-blocks, 2, 4, 16, 4].
+def compile_router_gemm_direct(split_k: int, block_k: int, tiles: int):
+    """``tiles`` (<= 4) 16-row m-tiles of one (n-block, split), one single-wave workgroup per m-tile. The weight
+    is the ``router_line_layout`` copy [192 k-steps, 8 n-blocks, 2, 4, 16, 4]; the partials are token-major.
     """
     # split 48 only: S16 / S24 give wrong partials (logits off by 0.7-0.95 at 8 rows)
-    assert split_k == 48 and 1 <= tiles <= 4 and mode in (0, 1, 2)
-    NWV = tiles if mode == 1 else 1
-    TPW = tiles if mode == 0 else 1  # m-tiles per wave
+    assert split_k == 48 and 1 <= tiles <= 4
     NB = MT = 16
     SUBK = 32
     KC = H // split_k
@@ -49,11 +36,7 @@ def compile_router_gemm_direct(
     SPB = block_k // SUBK  # MFMA steps per BLOCK_K
     assert KC % block_k == 0 and block_k % SUBK == 0
     NBLK = E // NB
-    name = (
-        f"router_gemm_bf16x3_direct_h6144_e128_mfma16_s{split_k}_bk{block_k}_t{tiles}_m{mode}"
-        + ("_lines" if lines else "")
-        + ("_token_partials" if token_major else "")
-    )
+    name = f"router_gemm_bf16x3_direct_h6144_e128_mfma16_s{split_k}_bk{block_k}_t{tiles}_m2_lines_token_partials"
 
     def mfma_op(a, b, acc):
         av = Vec(a).bitcast(fx.BFloat16)
@@ -64,11 +47,11 @@ def compile_router_gemm_direct(
             )
         )
 
-    @flyc.kernel(name=name, known_block_size=[64 * NWV, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[64, 1, 1])
     def kernel(
         arg_x: fx.Int64,  # [m, H] bf16, row stride i32_sx
-        arg_w: fx.Int64,  # [E, H] fp32, or its line layout (``lines``)
-        arg_p: fx.Int64,  # partials [split_k, m, E] fp32
+        arg_w: fx.Int64,  # the line layout of [E, H] fp32
+        arg_p: fx.Int64,  # partials [m, split_k, E] fp32
         i32_m: fx.Int32,
         i32_sx: fx.Int32,
     ):
@@ -76,12 +59,7 @@ def compile_router_gemm_direct(
         lane = tx % 64
         s = bid % split_k
         nb = (bid // split_k) % NBLK
-        if const_expr(mode == 1):
-            t_first = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64)) * MT
-        elif const_expr(mode == 2):
-            t_first = bid // (split_k * NBLK) * MT
-        else:
-            t_first = fx.Int32(0)
+        t_first = bid // (split_k * NBLK) * MT
         i = lane % 16
         q = lane // 16
         wr = _buf(arg_w, E * H * 4, width=4)
@@ -92,31 +70,22 @@ def compile_router_gemm_direct(
         wl = []
         for kk in range_constexpr(NK):
             for h in range_constexpr(2):
-                if const_expr(lines):
-                    # [k-step, n-block, h, q, i, 4]: k-step s * NK + kk, lane = q * 16 + i
-                    off = (
-                        (s * NK + kk) * (E * SUBK)
-                        + nb * (NB * SUBK)
-                        + h * 256
-                        + lane * 4
-                    )
-                else:
-                    off = (nb * NB + i) * H + k0 + kk * SUBK + h * 4
+                # [k-step, n-block, h, q, i, 4]: k-step s * NK + kk, lane = q * 16 + i
+                off = (s * NK + kk) * (E * SUBK) + nb * (NB * SUBK) + h * 256 + lane * 4
                 wl.append(Vec(_buf_load(wr, off, 4)))
         xl = []
-        for tl in range_constexpr(TPW):
-            row = t_first + tl * MT + i
-            for kk in range_constexpr(NK):
-                xl.append(
-                    Vec(
-                        _buf_load(
-                            xr,
-                            (row * i32_sx + k0 + kk * SUBK) >> 1,
-                            4,
-                            mask=row < i32_m,
-                        )
+        row = t_first + i
+        for kk in range_constexpr(NK):
+            xl.append(
+                Vec(
+                    _buf_load(
+                        xr,
+                        (row * i32_sx + k0 + kk * SUBK) >> 1,
+                        4,
+                        mask=row < i32_m,
                     )
                 )
+            )
         # three bf16 terms of each step's 8 weights, 4 dwords each in k order
         terms = []
         for kk in range_constexpr(NK):
@@ -125,32 +94,28 @@ def compile_router_gemm_direct(
             terms.append(
                 [Vec.from_elements(a[p] + b[p], fx.Int32) for p in range_constexpr(3)]
             )
-        for tl in range_constexpr(TPW):
-            acc_hi = Vec.filled(4, 0.0, fx.Float32)
-            acc_lo = Vec.filled(4, 0.0, fx.Float32)
-            for st in range_constexpr(NK // SPB):
+        acc_hi = Vec.filled(4, 0.0, fx.Float32)
+        acc_lo = Vec.filled(4, 0.0, fx.Float32)
+        for st in range_constexpr(NK // SPB):
+            for j in range_constexpr(SPB):
+                kk = st * SPB + j
+                acc_hi = mfma_op(terms[kk][0], xl[kk], acc_hi)
+            for p in range_constexpr(1, 3):
                 for j in range_constexpr(SPB):
                     kk = st * SPB + j
-                    acc_hi = mfma_op(terms[kk][0], xl[tl * NK + kk], acc_hi)
-                for p in range_constexpr(1, 3):
-                    for j in range_constexpr(SPB):
-                        kk = st * SPB + j
-                        acc_lo = mfma_op(terms[kk][p], xl[tl * NK + kk], acc_lo)
-            out = [
-                fx.Float32(acc_hi[e]) + fx.Float32(acc_lo[e])
-                for e in range_constexpr(4)
-            ]
-            m = t_first + tl * MT + i
-            _buf_store(
-                pr,
-                ((m * split_k + s) if const_expr(token_major) else (s * i32_m + m)) * E
-                + nb * NB
-                + q * 4,
-                Vec.from_elements(out, fx.Float32),
-                fx.Float32,
-                4,
-                mask=m < i32_m,
-            )
+                    acc_lo = mfma_op(terms[kk][p], xl[kk], acc_lo)
+        out = [
+            fx.Float32(acc_hi[e]) + fx.Float32(acc_lo[e]) for e in range_constexpr(4)
+        ]
+        m = t_first + i
+        _buf_store(
+            pr,
+            (m * split_k + s) * E + nb * NB + q * 4,
+            Vec.from_elements(out, fx.Float32),
+            fx.Float32,
+            4,
+            mask=m < i32_m,
+        )
 
     @flyc.jit
     def launch_router_gemm_direct_mxfp4_moe(
@@ -162,8 +127,8 @@ def compile_router_gemm_direct(
         stream: fx.Stream,
     ):
         kernel(arg_x, arg_w, arg_p, i32_m, i32_sx).launch(
-            grid=(fx.Int64(NBLK * split_k * (tiles if mode == 2 else 1)), 1, 1),
-            block=(64 * NWV, 1, 1),
+            grid=(fx.Int64(NBLK * split_k * tiles), 1, 1),
+            block=(64, 1, 1),
             stream=stream,
         )
 
@@ -173,12 +138,5 @@ def compile_router_gemm_direct(
 
 
 @functools.cache
-def _get_kernel(
-    split_k: int,
-    block_k: int,
-    tiles: int,
-    mode: int = 0,
-    lines: bool = False,
-    token_major: bool = False,
-):
-    return compile_router_gemm_direct(split_k, block_k, tiles, mode, lines, token_major)
+def _get_kernel(split_k: int, block_k: int, tiles: int):
+    return compile_router_gemm_direct(split_k, block_k, tiles)

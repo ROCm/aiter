@@ -755,12 +755,10 @@ class MegaMoeTP:
         """The per-layer operands of ``forward_small``, built once at weight loading from
         the shared expert's row-major MXFP8 tensors (gate_up [2I, H] E4M3FN + E8M0 scale
         [2I, H / 32], down [H, I] + [H, I / 32]) and the router gate [128, 6144] / bias
-        [128]; None where the chain is not available (no FlyDSL, not gfx950, another
-        shape). See ``decode_small.small_weights``."""
-        try:
-            from .kernels.mega_moe_tp import decode_small
-        except ModuleNotFoundError:
-            return None
+        [128]; None where the chain is not available (not gfx950, another shape). See
+        ``decode_small.small_weights``."""
+        from .kernels.mega_moe_tp import decode_small
+
         return decode_small.small_weights(
             shared_w1,
             shared_w1_scale,
@@ -773,10 +771,8 @@ class MegaMoeTP:
     @staticmethod
     def small_ok(rows: int) -> bool:
         """``forward_small`` serves this row count here (8-128 rows, gfx950)."""
-        try:
-            from .kernels.mega_moe_tp import decode_small
-        except ModuleNotFoundError:
-            return False
+        from .kernels.mega_moe_tp import decode_small
+
         return decode_small.small_ok(rows)
 
     @staticmethod

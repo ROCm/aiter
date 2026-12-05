@@ -21,7 +21,6 @@ The kernel modules are imported inside the functions: importing this module comp
 """
 
 import functools
-import importlib.util
 
 import torch
 
@@ -64,7 +63,6 @@ _SHUFFLE_LAYOUT = (16, 16)
 _KEYS = ("sw1", "ss13", "sw2", "ss2", "gate", "lines", "bias")
 # (routed w13 scale re-layout, its source) by the source's storage: the routed scales come with every call
 _S13: dict = {}
-_PLANS: dict = {}
 
 
 def small_cfg(rows: int) -> tuple[ExpertCfg, RouterCfg]:
@@ -74,8 +72,8 @@ def small_cfg(rows: int) -> tuple[ExpertCfg, RouterCfg]:
 
 @functools.cache
 def _available() -> bool:
-    """FlyDSL is installed and the live GPU is a gfx950."""
-    if importlib.util.find_spec("flydsl") is None or not torch.cuda.is_available():
+    """The live GPU is a gfx950."""
+    if not torch.cuda.is_available():
         return False
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
@@ -83,7 +81,7 @@ def _available() -> bool:
 
 
 def small_ok(rows: int) -> bool:
-    """``forward_small`` serves ``rows`` here: 8-128 rows on a gfx950 with FlyDSL."""
+    """``forward_small`` serves ``rows`` here: 8-128 rows on a gfx950."""
     return SMALL_ROWS[0] <= rows <= SMALL_ROWS[1] and _available()
 
 
@@ -105,19 +103,15 @@ def routed_w13_scale_layout(w13_scale: torch.Tensor) -> torch.Tensor:
 
 
 def _shared_s13_layout(s13: torch.Tensor) -> torch.Tensor:
+    """Row-major e8m0 scales of the shared gate_up [2I, H / 32] -> the tile layout (a pure permutation)."""
     b13 = s13.view(torch.uint8).reshape(48, 2, 16, 24, 2, 4).permute(0, 3, 5, 2, 4, 1)
     return b13.contiguous()
 
 
 def _shared_s2_layout(s2: torch.Tensor) -> torch.Tensor:
+    """Row-major e8m0 scales of the shared down [H, I / 32] -> the tile layout (a pure permutation)."""
     b2 = s2.view(torch.uint8).reshape(192, 2, 16, 3, 2, 4).permute(0, 3, 5, 2, 4, 1)
     return b2.contiguous()
-
-
-def shared_scale_layouts(s13: torch.Tensor, s2: torch.Tensor):
-    """Row-major e8m0 scales of the shared gate_up [2I, H / 32] and down [H, I / 32] -> the tile layouts (pure
-    permutations)."""
-    return _shared_s13_layout(s13), _shared_s2_layout(s2)
 
 
 def _settle(t: torch.Tensor) -> None:
@@ -171,7 +165,7 @@ def small_weights(
     Returns:
         A dict of tensors for ``forward_small`` (the keys are private to aiter): the (16, 16)-shuffled shared
         weights, the shared scales in the tile layouts, the fp32 gate, its line layout and the fp32 bias. Every
-        tensor is complete when this returns. None when the chain is not available (no FlyDSL, a device that is
+        tensor is complete when this returns. None when the chain is not available (a device that is
         not one gfx950 GPU) or the shapes are not E128 / H6144 / I768.
 
     Raises:
@@ -318,16 +312,6 @@ def _describe(t) -> str:
     return f"{t.dtype} {tuple(t.shape)} on {t.device}"
 
 
-def _plan(rows: int):
-    plan = _PLANS.get(rows)
-    if plan is None:
-        from .decode_expert_gemms import get_plan
-
-        plan = get_plan(rows, small_cfg(rows)[0].to_tiles(), w13_split=True)
-        _PLANS[rows] = plan
-    return plan
-
-
 def forward_small(
     x,
     w1,
@@ -359,7 +343,7 @@ def forward_small(
         ValueError: rows outside 8-128 or an operand outside the contract (dtype, shape, layout tag, device).
     """
     from ..moe_slots_shared_reduce import moe_slots_shared_reduce
-    from .decode_expert_gemms import decode_expert_gemms
+    from .decode_expert_gemms import decode_expert_gemms, get_plan
     from .decode_router_chain import route_quant_small
 
     rows = x.shape[0] if isinstance(x, torch.Tensor) and x.dim() == 2 else 0
@@ -388,7 +372,7 @@ def forward_small(
     (xq, xs), (q8, s8), topk_weight, topk_ids = routed
     u8 = lambda t: t.view(torch.uint8).view(-1)
     slots, shared = decode_expert_gemms(
-        _plan(rows),
+        get_plan(rows, small_cfg(rows)[0].to_tiles()),
         u8(xq),
         u8(xs),
         u8(q8),
