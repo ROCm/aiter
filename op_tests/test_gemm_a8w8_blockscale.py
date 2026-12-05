@@ -348,6 +348,224 @@ def test_splitk_correctness(m=4, n=2112, k=7168, dtype=dtypes.bf16, splitK=1):
     )
 
 
+def _decode_bound(ref, x, weight, x_scale, w_scale, dtype):
+    """The calibrated element-wise bound: one output-dtype ulp of |ref| plus
+    3.5e-4 of each element's RMS scale, against an fp64 reference."""
+    n = weight.shape[0]
+    block_n, block_k = block_shape
+    xs = x_scale.to(torch.float64).repeat_interleave(block_k, dim=1)
+    ws = (
+        w_scale.to(torch.float64)
+        .repeat_interleave(block_n, dim=0)[:n]
+        .repeat_interleave(block_k, dim=1)
+    )
+    a = x.to(torch.float64) * xs
+    w = weight.to(torch.float64) * ws
+    rms = ((a * a) @ (w * w).T).sqrt()
+    finfo = torch.finfo(dtype)
+    return finfo.eps * ref.abs() + 3.5e-4 * rms + finfo.tiny * finfo.eps
+
+
+def test_decode_gemm(m, n, k, dtype=dtypes.bf16, seed=0):
+    """Small-M plain calls must run the FlyDSL decode kernel and be correct.
+
+    The public op routes untuned plain FP32-blockscale BF16 calls with
+    M <= 32, K <= 4096 on gfx950 to the decode kernel; the direct call pins
+    the same result, so a silent fallback to another backend fails here.  The
+    error bound is the calibrated one (one bf16 ulp plus 3.5e-4 of the
+    element's RMS), not the default 1e-2 print-only check.
+    """
+    if get_gfx() != "gfx950":
+        print(f"skip: FlyDSL decode is gfx950-only, got {get_gfx()}")
+        return
+
+    from aiter.ops.flydsl.gemm_a8w8_blockscale import (
+        decode_supported,
+        run_gemm_a8w8_blockscale_decode,
+    )
+
+    scale_n = (n + block_shape[0] - 1) // block_shape[0]
+    scale_k = k // block_shape[1]
+    generator = bench_init.make_generator(seed)
+    x = bench_init.fill_fp8((m, k), "uniform", generator, dtype=dtypes.fp8)
+    weight = bench_init.fill_fp8((n, k), "uniform", generator, dtype=dtypes.fp8)
+    x_scale = fp4_utils.e8m0_to_f32(
+        bench_init.fill_scale_e8m0((m, scale_k), "auto", generator)
+    )
+    w_scale = fp4_utils.e8m0_to_f32(
+        bench_init.fill_scale_e8m0((scale_n, scale_k), "auto", generator)
+    )
+
+    ref, _ = run_torch(x, weight, x_scale, w_scale, dtype)
+    # Pin the route even where CK splitK=0 and the decode kernel happen to be
+    # bitwise equal: count the launcher's calls around the public op.
+    from aiter.ops.flydsl import gemm_a8w8_blockscale as decode_mod
+
+    calls = []
+    orig_run = decode_mod.run_gemm_a8w8_blockscale_decode
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return orig_run(*args, **kwargs)
+
+    decode_mod.run_gemm_a8w8_blockscale_decode = counted
+    try:
+        out = aiter.gemm_a8w8_blockscale(x, weight, x_scale, w_scale, dtype)
+    finally:
+        decode_mod.run_gemm_a8w8_blockscale_decode = orig_run
+    assert calls, f"public op did not call the decode launcher at {(m, n, k)}"
+    bound = _decode_bound(ref, x, weight, x_scale, w_scale, dtype)
+    delta = (out.float() - ref.float()).abs()
+    assert torch.isfinite(out).all(), f"decode m={m} n={n} k={k} produced non-finite"
+    bad = int((delta > bound).sum())
+    ratio = float((delta / bound).max())
+    assert bad == 0, (
+        f"decode m={m} n={n} k={k} outside the calibrated bound: "
+        f"{bad}/{delta.numel()} elements, max ratio {ratio:.3f}"
+    )
+    direct = torch.empty_like(out)
+    assert decode_supported(x, weight, direct, False), (m, n, k)
+    run_gemm_a8w8_blockscale_decode(x, weight, x_scale, w_scale, direct)
+    assert torch.equal(
+        out, direct
+    ), f"public op and direct decode disagree at {(m, n, k)}"
+    print(f"test_decode_gemm(m={m}, n={n}, k={k}): ok")
+
+
+def test_decode_gemm_bpreshuffle(m, n, k, dtype=dtypes.bf16, seed=0):
+    """The SGLang route: preshuffled weight + physical [K/128, M] x_scale.
+
+    The public bpreshuffle op routes untuned gfx950 BF16 small-M calls to the
+    same decode kernel; the weight is shuffle_weight(..., (16, 16)) and the scale
+    is the zero-copy ``(M, K/128)`` view (stride ``(1, M)``) of the
+    ``[K/128, M]`` buffer SGLang's quantizer writes.  The fp64 bound and the
+    direct-call equality pin both the layout and the route.
+    """
+    if get_gfx() != "gfx950":
+        print(f"skip: FlyDSL decode is gfx950-only, got {get_gfx()}")
+        return
+
+    from aiter.ops.flydsl.gemm_a8w8_blockscale import (
+        decode_supported,
+        run_gemm_a8w8_blockscale_decode,
+    )
+
+    scale_n = (n + block_shape[0] - 1) // block_shape[0]
+    scale_k = k // block_shape[1]
+    generator = bench_init.make_generator(seed)
+    x = bench_init.fill_fp8((m, k), "uniform", generator, dtype=dtypes.fp8)
+    weight = bench_init.fill_fp8((n, k), "uniform", generator, dtype=dtypes.fp8)
+    x_scale = fp4_utils.e8m0_to_f32(
+        bench_init.fill_scale_e8m0((m, scale_k), "auto", generator)
+    )
+    w_scale = fp4_utils.e8m0_to_f32(
+        bench_init.fill_scale_e8m0((scale_n, scale_k), "auto", generator)
+    )
+    weight_shuffled = shuffle_weight(weight, layout=(16, 16))
+    # Four public spellings of the same physical [K/128, M] scale buffer:
+    # SGLang's zero-copy (1, M) view, the bpreshuffle op's legacy contiguous
+    # (M, K/128) bytes, the physical tensor itself, and the 1-D contiguous
+    # view the fallback predicate also accepts.
+    x_scale_physical = x_scale.t().contiguous()
+    x_scale_view = x_scale_physical.t()
+    x_scale_legacy = x_scale_physical.view(m, scale_k)
+    x_scale_spellings = (
+        ("sglang_view", x_scale_view),
+        ("legacy_contiguous", x_scale_legacy),
+        ("physical", x_scale_physical),
+        ("flat", x_scale_physical.reshape(-1)),
+    )
+
+    ref, _ = run_torch(x, weight, x_scale, w_scale, dtype)
+    from aiter.ops.flydsl import gemm_a8w8_blockscale as decode_mod
+
+    calls = []
+    orig_run = decode_mod.run_gemm_a8w8_blockscale_decode
+
+    def counted(*args, **kwargs):
+        calls.append(kwargs.get("preshuffle_b"))
+        return orig_run(*args, **kwargs)
+
+    bound = _decode_bound(ref, x, weight, x_scale, w_scale, dtype)
+    decode_mod.run_gemm_a8w8_blockscale_decode = counted
+    try:
+        for spelling, x_scale_arg in x_scale_spellings:
+            calls.clear()
+            out = aiter.gemm_a8w8_blockscale_bpreshuffle(
+                x, weight_shuffled, x_scale_arg, w_scale, dtype
+            )
+            assert (
+                calls and calls[-1] is True
+            ), f"public bpreshuffle op ({spelling}) did not call the decode launcher at {(m, n, k)}"
+            delta = (out.float() - ref.float()).abs()
+            assert torch.isfinite(
+                out
+            ).all(), f"decode bpreshuffle m={m} n={n} k={k} ({spelling}) non-finite"
+            bad = int((delta > bound).sum())
+            ratio = float((delta / bound).max())
+            assert bad == 0, (
+                f"decode bpreshuffle m={m} n={n} k={k} ({spelling}) outside the "
+                f"calibrated bound: {bad}/{delta.numel()} elements, max ratio {ratio:.3f}"
+            )
+            direct = torch.empty_like(out)
+            assert decode_supported(x, weight_shuffled, direct, True), (m, n, k)
+            run_gemm_a8w8_blockscale_decode(
+                x, weight_shuffled, x_scale_arg, w_scale, direct, preshuffle_b=True
+            )
+            assert torch.equal(
+                out, direct
+            ), f"public bpreshuffle op ({spelling}) and direct decode disagree at {(m, n, k)}"
+
+        # A caller-owned buffer takes the same decode route and is returned.
+        calls.clear()
+        out_buf = torch.empty((m, n), dtype=dtype, device=x.device)
+        returned = aiter.gemm_a8w8_blockscale_bpreshuffle(
+            x, weight_shuffled, x_scale_view, w_scale, dtype, out=out_buf
+        )
+        assert returned is out_buf
+        assert calls and calls[-1] is True, "out= did not take the decode route"
+        delta = (out_buf.float() - ref.float()).abs()
+        assert int((delta > bound).sum()) == 0, "out= decode result outside bound"
+    finally:
+        decode_mod.run_gemm_a8w8_blockscale_decode = orig_run
+    print(f"test_decode_gemm_bpreshuffle(m={m}, n={n}, k={k}): ok")
+
+
+def test_decode_gate_boundaries():
+    """The decode route's gate: accept its edges and reject each neighbour."""
+    if get_gfx() != "gfx950":
+        print(f"skip: FlyDSL decode is gfx950-only, got {get_gfx()}")
+        return
+
+    from aiter.ops.flydsl.gemm_a8w8_blockscale import decode_supported
+
+    # (M, N, K, preshuffle_b, expected).  M=32 and N=16/K=1024 are the gate's
+    # own edges; every rejection is one step over exactly one gate.
+    cases = [
+        (32, 512, 4096, False, True),
+        (24, 320, 4096, False, True),
+        (17, 16, 1024, False, True),
+        (33, 512, 4096, False, False),
+        (8, 320, 4224, False, False),
+        (8, 328, 2560, False, False),
+        (8, 320, 512, False, False),
+        (8, 320, 2560, True, True),
+        (8, 320, 512, True, False),
+        (17, 320, 2560, True, False),
+        (8, 2048, 7168, True, True),
+        (11, 2048, 7168, True, True),
+        (12, 2048, 7168, True, False),
+        (12, 2048, 2048, True, True),
+    ]
+    for m, n, k, ps, expected in cases:
+        x = torch.empty((m, k), dtype=dtypes.fp8, device="cuda")
+        weight = torch.empty((n, k), dtype=dtypes.fp8, device="cuda")
+        out = torch.empty((m, n), dtype=dtypes.bf16, device="cuda")
+        got = decode_supported(x, weight, out, ps)
+        assert got == expected, f"decode_supported({m}, {n}, {k}, {ps})={got}"
+    print(f"test_decode_gate_boundaries(): ok ({len(cases)} cases)")
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -532,6 +750,38 @@ if args.w_scale_block == "32x32" and get_gfx() not in (
 ):
     print(f"skip: native 32x32 E8M0 preshuffle is unsupported on {get_gfx()}")
     sys.exit(0)
+
+print("\nRunning small-M decode checks ...")
+for m, n, k in [
+    (1, 3584, 2560),
+    (8, 4096, 2560),
+    (16, 3584, 2560),
+    (17, 320, 2560),
+    (32, 320, 4096),
+    (8, 320, 2560),
+    (2, 2560, 1536),
+    # A short N grid reaches the 16-wave (1024-thread) specialization.
+    (1, 256, 4096),
+    # The 32-row occupancy cases: decode_k_waves() caps a 32-row tile at four
+    # K-waves even when the K/128 divisor asks for more.  These assert the
+    # 4-wave (256-thread) specialization launches and computes the right
+    # result.  All three are untuned, so the configuration-first gate routes
+    # them.
+    (24, 320, 4096),
+    (24, 288, 4096),
+    (32, 512, 3584),
+]:
+    test_decode_gemm(m=m, n=n, k=k)
+# Untuned preshuffled shapes: a tuned row keeps its kernel.
+for m, n, k in [
+    (8, 2048, 6144),
+    (4, 6144, 3072),
+    (16, 6144, 6144),
+    (6, 1536, 4096),
+]:
+    test_decode_gemm_bpreshuffle(m=m, n=n, k=k)
+test_decode_gate_boundaries()
+
 
 df = []
 if args.csv is not None:

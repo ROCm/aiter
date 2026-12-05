@@ -122,5 +122,247 @@ def test_gemm_a8w8_blockscale_triton_fallback_matches_ck():
     torch.testing.assert_close(routed, expected, rtol=2e-2, atol=2e-2)
 
 
+def _decode_dispatch(
+    monkeypatch, m, n, k, config=None, gfx="gfx950", dtype=dtypes.bf16, decode_ok=True
+):
+    """Record which backend ``gemm_a8w8_blockscale`` reaches at a small M.
+
+    The decode launcher itself needs gfx950 and real FlyDSL compilation; these
+    cases stub its gate/launch so they test the dispatch order on any CUDA
+    device.
+    """
+    import aiter.ops.flydsl.gemm_a8w8_blockscale as decode_mod
+
+    reached = []
+    monkeypatch.setattr(gemm_mod, "get_CKGEMM_config", lambda *a, **kw: config)
+    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(
+        gemm_mod,
+        "gemm_a8w8_blockscale_ck",
+        lambda XQ, WQ, x_scale, w_scale, Y, **kw: reached.append("ck") or Y,
+    )
+    monkeypatch.setattr(
+        triton_mod,
+        "gemm_a8w8_blockscale",
+        lambda xq, wq, x_scale, w_scale, dtype=dtypes.bf16, **kw: (
+            reached.append("triton")
+            or torch.empty(xq.shape[0], wq.shape[0], dtype=dtype, device=xq.device)
+        ),
+    )
+    monkeypatch.setattr(decode_mod, "decode_supported", lambda *a, **kw: decode_ok)
+    monkeypatch.setattr(
+        decode_mod,
+        "run_gemm_a8w8_blockscale_decode",
+        lambda XQ, WQ, x_scale, w_scale, Out: reached.append("decode") or Out,
+    )
+    xq = torch.zeros((m, k), device="cuda", dtype=dtypes.fp8)
+    wq = torch.zeros((n, k), device="cuda", dtype=dtypes.fp8)
+    x_scale = torch.ones((m, k // BLOCK), device="cuda", dtype=torch.float32)
+    w_scale = torch.ones(
+        (-(-n // BLOCK), k // BLOCK), device="cuda", dtype=torch.float32
+    )
+    gemm_mod.gemm_a8w8_blockscale(xq, wq, x_scale, w_scale, dtype)
+    assert len(reached) == 1, f"expected one backend call, got {reached}"
+    return reached[0]
+
+
+def test_blockscale_decode_runs_for_untuned_small_m(monkeypatch):
+    assert _decode_dispatch(monkeypatch, 8, 320, 2560) == "decode"
+
+
+def test_blockscale_decode_keeps_a_tuned_row(monkeypatch):
+    assert _decode_dispatch(monkeypatch, 8, 320, 2560, config=CK_CONFIG) == "ck"
+
+
+def test_blockscale_decode_not_routed_for_fp16(monkeypatch):
+    assert _decode_dispatch(monkeypatch, 8, 320, 2560, dtype=dtypes.fp16) == "ck"
+
+
+def test_blockscale_decode_not_routed_on_other_gfx(monkeypatch):
+    assert _decode_dispatch(monkeypatch, 8, 320, 2560, gfx="gfx942") == "ck"
+
+
+def test_blockscale_decode_not_routed_above_m_max(monkeypatch):
+    assert _decode_dispatch(monkeypatch, 33, 320, 2560) == "ck"
+
+
+def test_blockscale_decode_not_routed_when_unsupported(monkeypatch):
+    assert _decode_dispatch(monkeypatch, 8, 320, 2560, decode_ok=False) == "ck"
+
+
+def _decode_dispatch_bpre(
+    monkeypatch,
+    m,
+    n,
+    k,
+    gfx="gfx950",
+    dtype=dtypes.bf16,
+    decode_ok=True,
+    config=None,
+    out=None,
+    scale_mode="row",
+):
+    """Record which backend ``gemm_a8w8_blockscale_bpreshuffle`` reaches.
+
+    Mirrors ``_decode_dispatch`` for the op SGLang's gfx950 route calls: the
+    weight is (16, 16)-preshuffled.  The launcher is stubbed; only the
+    dispatch order is tested.
+    """
+    import aiter.ops.flydsl.gemm_a8w8_blockscale as decode_mod
+
+    reached = []
+    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(gemm_mod, "get_CKGEMM_config", lambda *a, **kw: config)
+    monkeypatch.setattr(gemm_mod, "_hip_blockscale_supported", lambda: True)
+    monkeypatch.setattr(
+        gemm_mod,
+        "gemm_a8w8_blockscale_bpreshuffle_ck",
+        lambda XQ, WQ, x_scale, w_scale, Y, **kw: reached.append("ck") or Y,
+    )
+    monkeypatch.setattr(
+        gemm_mod,
+        "gemm_a8w8_blockscale_bpreshuffle_asm",
+        lambda XQ, WQ, Y, x_scale, w_scale, **kw: reached.append("asm") or Y,
+    )
+    monkeypatch.setattr(
+        gemm_mod,
+        "gemm_a8w8_blockscale_bpreshuffle_cktile",
+        lambda XQ, WQ, x_scale, w_scale, Y, **kw: (reached.append("cktile") or Y),
+    )
+    monkeypatch.setattr(
+        gemm_mod,
+        "gemm_a8w8_blockscale_flydsl",
+        lambda XQ, WQ, x_scale, w_scale, Y, cfg, **kw: (reached.append("flydsl") or Y),
+    )
+    monkeypatch.setattr(decode_mod, "decode_supported", lambda *a, **kw: decode_ok)
+    monkeypatch.setattr(
+        decode_mod,
+        "run_gemm_a8w8_blockscale_decode",
+        lambda XQ, WQ, x_scale, w_scale, Out, **kw: (
+            reached.append(("decode", kw.get("preshuffle_b"))) or Out
+        ),
+    )
+    xq = torch.zeros((m, k), device="cuda", dtype=dtypes.fp8)
+    wq = torch.zeros((n, k), device="cuda", dtype=dtypes.fp8)
+    if scale_mode == "strided":
+        # Right number of elements, but not one of the layouts the decode
+        # kernel reads; the route must fall through to the existing backend.
+        x_scale = torch.ones((m, 2 * (k // BLOCK)), device="cuda", dtype=torch.float32)[
+            :, : k // BLOCK
+        ]
+    else:
+        x_scale = torch.ones((m, k // BLOCK), device="cuda", dtype=torch.float32)
+    w_scale = torch.ones(
+        (-(-n // BLOCK), k // BLOCK), device="cuda", dtype=torch.float32
+    )
+    y = gemm_mod.gemm_a8w8_blockscale_bpreshuffle(
+        xq, wq, x_scale, w_scale, dtype, out=out
+    )
+    if out is not None:
+        assert y is out
+    assert len(reached) == 1, f"expected one backend call, got {reached}"
+    return reached[0]
+
+
+def test_blockscale_bpre_decode_runs_at_small_m(monkeypatch):
+    assert _decode_dispatch_bpre(monkeypatch, 8, 2048, 7168) == ("decode", True)
+
+
+def test_blockscale_bpre_decode_not_routed_for_fp16(monkeypatch):
+    assert _decode_dispatch_bpre(monkeypatch, 8, 2048, 7168, dtype=dtypes.fp16) == "ck"
+
+
+def test_blockscale_bpre_decode_not_routed_on_other_gfx(monkeypatch):
+    assert _decode_dispatch_bpre(monkeypatch, 8, 2048, 7168, gfx="gfx942") == "ck"
+
+
+def test_blockscale_bpre_decode_not_routed_above_m_max(monkeypatch):
+    assert _decode_dispatch_bpre(monkeypatch, 33, 2048, 7168) == "ck"
+    assert _decode_dispatch_bpre(monkeypatch, 17, 2048, 7168) == "ck"
+    # M=12, N=2048, K=7168 is rejected by the real decode_supported()
+    # long-K gate; test_decode_gate_boundaries() covers it.  This helper stubs
+    # decode_supported(), so it cannot observe that gate.
+
+
+@pytest.mark.parametrize(
+    "libtype,kernel_name",
+    [
+        ("ck", "tuned_ck"),
+        ("asm", "tuned_asm"),
+        ("cktile", "tuned_cktile"),
+        ("flydsl", "flydsl_blockscale_8w_256x256x128_F8_F8_B16_ps1"),
+    ],
+)
+def test_blockscale_bpre_decode_keeps_a_tuned_row(monkeypatch, libtype, kernel_name):
+    config = {"libtype": libtype, "splitK": 0, "kernelName": kernel_name}
+    assert _decode_dispatch_bpre(monkeypatch, 8, 2048, 7168, config=config) == libtype
+
+
+def test_blockscale_bpre_decode_runs_with_out_buffer(monkeypatch):
+    out = torch.empty((8, 2048), device="cuda", dtype=dtypes.bf16)
+    assert _decode_dispatch_bpre(monkeypatch, 8, 2048, 7168, out=out) == (
+        "decode",
+        True,
+    )
+
+
+def test_blockscale_bpre_decode_falls_back_for_unreadable_scale(monkeypatch):
+    assert (
+        _decode_dispatch_bpre(monkeypatch, 8, 2048, 7168, scale_mode="strided") == "ck"
+    )
+
+
+def test_decode_scale_supported_layouts():
+    from aiter.ops.flydsl.gemm_a8w8_blockscale import (
+        _decode_xscale_transposed,
+        decode_scale_supported,
+    )
+
+    m, n, k = 8, 2048, 7168
+    kb = k // BLOCK
+    row_major = torch.ones((m, kb), device="cuda", dtype=torch.float32)
+    legacy = row_major.t().contiguous().view(m, kb)
+    physical = row_major.t().contiguous()
+    view = physical.t()
+    flat = row_major.reshape(-1)
+    w_scale = torch.ones((n // BLOCK, kb), device="cuda", dtype=torch.float32)
+    # (tensor, plain transposed?, bpreshuffle transposed?)
+    for x, plain, bpre in (
+        (row_major, False, True),
+        (legacy, False, True),
+        (physical, True, True),
+        (view, True, True),
+        (flat, False, True),
+    ):
+        assert decode_scale_supported(x, w_scale, m, n, k, False)
+        assert decode_scale_supported(x, w_scale, m, n, k, True)
+        assert _decode_xscale_transposed(x, m, n, k, False) is plain
+        assert _decode_xscale_transposed(x, m, n, k, True) is bpre
+    # A strided non-contiguous slice is not a spelling the kernel reads.
+    sliced = torch.ones((m, 2 * kb), device="cuda", dtype=torch.float32)[:, :kb]
+    assert _decode_xscale_transposed(sliced, m, n, k, False) is None
+    assert not decode_scale_supported(sliced, w_scale, m, n, k, True)
+    bad_shape = torch.ones((m + 1, kb), device="cuda", dtype=torch.float32)
+    assert not decode_scale_supported(bad_shape, w_scale, m, n, k, True)
+    # M == K/128 is the one square case.  The two layouts still differ by
+    # stride: row-major [8, 8] is (8, 1), the transposed physical buffer
+    # viewed as [8, 8] is (1, 8).
+    sq = torch.ones((8, 8), device="cuda", dtype=torch.float32)
+    sq_physical = sq.t().contiguous()
+    assert _decode_xscale_transposed(sq, 8, 2048, 1024, False) is False
+    assert _decode_xscale_transposed(sq, 8, 2048, 1024, True) is True
+    # A contiguous square is both shapes; the (M, K/128) spelling wins, so
+    # the plain op reads it row-major and bpreshuffle reads its legacy
+    # column-major bytes.  The explicit stride-(1, M) view spells the other
+    # orientation for either op.
+    assert _decode_xscale_transposed(sq_physical, 8, 2048, 1024, False) is False
+    assert _decode_xscale_transposed(sq_physical, 8, 2048, 1024, True) is True
+    assert _decode_xscale_transposed(sq_physical.t(), 8, 2048, 1024, False) is True
+
+
+def test_blockscale_bpre_decode_not_routed_when_unsupported(monkeypatch):
+    assert _decode_dispatch_bpre(monkeypatch, 8, 2048, 7168, decode_ok=False) == "ck"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
