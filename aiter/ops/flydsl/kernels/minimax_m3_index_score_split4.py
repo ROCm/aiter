@@ -1020,6 +1020,8 @@ def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = Fa
                         )
                         m = m | hole.select(fx.Int32(1), zero)
                     qi = qi + 64 * NW
+                # raw ballot: FlyDSL 0.5.5 has no typed wave vote (fx.gpu offers
+                # only shuffles, a VGPR result); lowers to one v_cmp into an SGPR pair
                 any_w = fx.Int64(fx.rocdl.ballot(T.i64, m != 0)) != 0
                 if lane == 0:
                     wsum[wave] = any_w.select(fx.Int32(1), zero)
@@ -1067,11 +1069,14 @@ def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = Fa
                     seq = fx.Int32(seq_l[t // QL])
                     # the row's live blocks, as the attention counts them
                     kv0 = seq - QL + t % QL + 1
-                    nblk = ((kv0 < 0).select(zero, kv0) + (BLK - 1)) // BLK
+                    nblk = _min(
+                        ((kv0 < 0).select(zero, kv0) + (BLK - 1)) // BLK, i32_tk_width
+                    )
                     row = _sel4(i32_me, arg_d0, arg_d1, arg_d2, arg_d3) + fx.Int64(
                         t
                     ) * fx.Int64(i32_s) * fx.Int64(4)
-                    nb = (seq + (BLK - 1)) // BLK
+                    # a context past the score bound never reaches the next row
+                    nb = _min((seq + (BLK - 1)) // BLK, i32_tk_width)
                     wait_row(row, nb)
                     pre = first_window(tx, row, i32_tk_width, True)
                     row_top16_prologue(
