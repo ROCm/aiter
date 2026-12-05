@@ -1,0 +1,352 @@
+{
+  "arch": "gfx950",
+  "common_flags": [
+    "-D__HIPCC_RTC__",
+    "-O3",
+    "-std=c++20",
+    "-DOPUS_ENABLE_RUNTIME_QUERY=0"
+  ],
+  "device_clang": "clang version 24.0.0git (https://github.com/yuyzhang512/llvm-project.git 49c41889681640665400cb01c9fbb4c0a024cde4)",
+  "hip_clang_path": "/root/llvm-project/build/bin",
+  "hipcc": "/opt/rocm/bin/hipcc",
+  "kernels": [
+    {
+      "co_sha256": "f459eeef16515a0d495737d93e357539b3945331c4c5f5af0280000947b97da1",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 135168,
+      "kernarg_segment_size": 88,
+      "kid": 0,
+      "kind": "m_grouped",
+      "layout": "nn",
+      "offload_arch": "gfx950",
+      "sgpr_count": 79,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_m_grouped_256x256x256x64_2x2_16x16x32_0x0x0_nn",
+      "tile": [
+        256,
+        256,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 512,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "340ff9f7b59f1c011388c8741b19be91907f0ab28cbf85ec8094fae4c3e50b98",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 135168,
+      "kernarg_segment_size": 88,
+      "kid": 0,
+      "kind": "m_grouped",
+      "layout": "nt",
+      "offload_arch": "gfx950",
+      "sgpr_count": 78,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_m_grouped_256x256x256x64_2x2_16x16x32_0x0x0_nt",
+      "tile": [
+        256,
+        256,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 512,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "d69fba8b45483338e054afb4f7657408c33a6a68ef782d022250852491a17b40",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 98304,
+      "kernarg_segment_size": 88,
+      "kid": 1,
+      "kind": "m_grouped",
+      "layout": "nn",
+      "offload_arch": "gfx950",
+      "sgpr_count": 77,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_m_grouped_256x256x128x64_2x2_16x16x32_0x0x0_nn",
+      "tile": [
+        256,
+        128,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 264,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "b14cf29c306468dac800744a552f5911b5991152d2810ee22aec0622953cec3a",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 98304,
+      "kernarg_segment_size": 88,
+      "kid": 1,
+      "kind": "m_grouped",
+      "layout": "nt",
+      "offload_arch": "gfx950",
+      "sgpr_count": 77,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_m_grouped_256x256x128x64_2x2_16x16x32_0x0x0_nt",
+      "tile": [
+        256,
+        128,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 264,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "3662aeef7a5c17bf63452b0d7f8a78c2abd1b5fad4af26149e32cd0366cd0077",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 135168,
+      "kernarg_segment_size": 80,
+      "kid": 10,
+      "kind": "k_grouped",
+      "layout": "tn",
+      "offload_arch": "gfx950",
+      "sgpr_count": 74,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x256x256x64_2x2_16x16x32_0x0x0_tn",
+      "tile": [
+        256,
+        256,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 512,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "af03969a4fa49dadc176dd73de5f793e06d09051bd1d92dc5f4579c897e0a51a",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 139264,
+      "kernarg_segment_size": 80,
+      "kid": 10,
+      "kind": "k_grouped",
+      "layout": "tn_f32",
+      "offload_arch": "gfx950",
+      "sgpr_count": 83,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x256x256x64_2x2_16x16x32_0x0x0_tn_f32",
+      "tile": [
+        256,
+        256,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 512,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "e789cabee6c9ee31988e28e424bc46825ad0b5cf26006aca816ddc84616598a4",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 98304,
+      "kernarg_segment_size": 80,
+      "kid": 11,
+      "kind": "k_grouped",
+      "layout": "tn",
+      "offload_arch": "gfx950",
+      "sgpr_count": 66,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x256x128x64_2x2_16x16x32_0x0x0_tn",
+      "tile": [
+        256,
+        128,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 356,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "c3dae9329745e0e8fe8609a4eb1f6b0956f98b4ac9f42cf6610f0185c8f9e329",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 139264,
+      "kernarg_segment_size": 80,
+      "kid": 11,
+      "kind": "k_grouped",
+      "layout": "tn_f32",
+      "offload_arch": "gfx950",
+      "sgpr_count": 75,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x256x128x64_2x2_16x16x32_0x0x0_tn_f32",
+      "tile": [
+        256,
+        128,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 308,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "acf9ed4c938f810b19c62e8b8fe0f36af3233b9c975dc6febf827a6df0b3bcf2",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 98304,
+      "kernarg_segment_size": 80,
+      "kid": 12,
+      "kind": "k_grouped",
+      "layout": "tn",
+      "offload_arch": "gfx950",
+      "sgpr_count": 66,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x128x256x64_2x2_16x16x32_0x0x0_tn",
+      "tile": [
+        128,
+        256,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 356,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "e443927a6c95ffcd00537b4fca31e195b89109e1b0a444d4879a9175c58f9519",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 135168,
+      "kernarg_segment_size": 80,
+      "kid": 12,
+      "kind": "k_grouped",
+      "layout": "tn_f32",
+      "offload_arch": "gfx950",
+      "sgpr_count": 75,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x128x256x64_2x2_16x16x32_0x0x0_tn_f32",
+      "tile": [
+        128,
+        256,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 308,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "cad16d0e429f0af0888001d879006679c819338f23dcdcfe4d11ebfffd1bf43d",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 65536,
+      "kernarg_segment_size": 80,
+      "kid": 13,
+      "kind": "k_grouped",
+      "layout": "tn",
+      "offload_arch": "gfx950",
+      "sgpr_count": 58,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x128x128x64_2x2_16x16x32_0x0x0_tn",
+      "tile": [
+        128,
+        128,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 160,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "a172690b258ab0a4be754c2a60a190c7c8ba0a22509493061c084356bdbd66c3",
+      "device_flags": [
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 69632,
+      "kernarg_segment_size": 80,
+      "kid": 13,
+      "kind": "k_grouped",
+      "layout": "tn_f32",
+      "offload_arch": "gfx950",
+      "sgpr_count": 67,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x128x128x64_2x2_16x16x32_0x0x0_tn_f32",
+      "tile": [
+        128,
+        128,
+        64
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 180,
+      "vgpr_spill_count": 0
+    }
+  ],
+  "offload_arch": "gfx950",
+  "target_profile": "regular"
+}
