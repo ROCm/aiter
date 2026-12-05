@@ -688,6 +688,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             *runtime_args,
             _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
             cluster_m,
+            _ptr_arg(Out),  # arg_psum, grouped only
+            _ptr_arg(Out),  # arg_bias, grouped only
             *specialization,
             batch,
             *tail,
