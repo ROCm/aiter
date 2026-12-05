@@ -4,22 +4,11 @@
 # Ported from amd-kernels (inferact/amd-kernels, SPDX-License-Identifier: Apache-2.0, Copyright
 # contributors to the amd-kernels project): gemm/mxfp8_common/mxfp8_quant.py, its shuffled-code mode
 # (the activation quantizer of the decode MXFP8 GEMM). The row-major-code mode is not ported.
-"""gfx950 MXFP8 activation quantizer for ``mxfp8_gemm_decode``: bf16 [M, K] row-major -> fp8 e4m3
-codes in the weight's (16, 16) preshuffled layout + e8m0 scales in ``shuffle_scale_a16w4`` order.
-
-Code byte (m, k) lands at (m // 16) * 16K + (k // 64) * 1024 + ((k % 64) // 16) * 256 + (m % 16) * 16
-+ k % 16: the 1 KB block one ``buffer_load`` of the decode GEMM brings into a wave. The code buffer
-holds the row count padded to the GEMM's row tile; rows beyond M read zero and get zero codes.
-Scales: [ceil(M / 32) * 32, K / 32] bytes, [M/32, K/256, klane 4, mlane 16, kpack 2, mpack 2].
-
-A workgroup per 32-row x 256-K tile, 16 waves of one row pair each: a load covers 2 rows x 512
-contiguous bytes (lanes 0-31 row 2j, 32-63 row 2j + 1, a lane one 16-byte piece = 8 values, a 32-K
-group = 4 adjacent lanes), then the per-32 maximum on the packed bf16 patterns completed over the quad
-with two DPP shuffles, the scale byte clamp(ceil(log2(amax / 448)) + 127, 1, 254) (the Triton MXFP8
-quantizer's byte above a block maximum of 1.75 * 2^-119) and 8 codes per lane from ``v_cvt_scalef32_pk_fp8_bf16`` (round to nearest even). One
-lane per group drops its scale byte into the tile's 256-byte chunk of the shuffled layout in LDS; after
-a barrier wave 0 stores the chunk.
-"""
+"""gfx950 MXFP8 activation quantizer for ``mxfp8_gemm_decode``: bf16 [M, K] row-major -> e4m3 codes
+in the weight's (16, 16) preshuffled layout (rows padded to the GEMM's row tile, pad rows zero) + e8m0
+scales in ``shuffle_scale_a16w4`` order. Scale byte clamp(ceil(log2(amax / 448)) + 127, 1, 254) from
+the bf16 block maximum, codes x / 2^(byte - 127) rounded to nearest even. A workgroup of 16 waves
+per 32-row x 256-K tile, one row pair per wave; the scale chunk goes through LDS."""
 
 import functools
 

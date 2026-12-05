@@ -4,7 +4,7 @@
 QKV (N 2560 x K 6144) and o_proj (N 6144 x K 2048) at every measured row.
 
 - Quantizer: the codes and scales are byte-identical to a torch reference of the rule (per-32 e8m0 byte
-  clamp(ceil(log2(amax / 448)) + 127, 0, 254) from the bf16 maximum, e4m3 round to nearest even), laid out
+  clamp(ceil(log2(amax / 448)) + 127, 1, 254) from the bf16 maximum, e4m3 round to nearest even), laid out
   by ``shuffle_weight(layout=(16, 16))`` / ``shuffle_scale_a16w4``; pad rows get zero codes.
 - GEMM: the bf16 output against the fp32 product of the dequantized operands (one rounding at the end), and
   bitwise repeatable; a ragged M (not a multiple of the row tile) leaves the rows past M untouched.
@@ -118,7 +118,7 @@ def test_quant_bytes(n, k):
         tile_m = op.config(m, n, k)[0]
         g = torch.Generator(device="cuda").manual_seed(m)
         x = (torch.randn(m, k, generator=g, device="cuda") * 3).to(torch.bfloat16)
-        x[0, :64] = 0  # an all-zero group (byte 0)
+        x[0, :64] = 0  # an all-zero group (byte 1, the clamp)
         x[1, 32:64] *= 1e-30  # a tiny group
         # a group whose maximum is 2^-120, below the byte-1 boundary: exact powers of two, so the
         # stored codes and scale must give the inputs back exactly (checked independently below)

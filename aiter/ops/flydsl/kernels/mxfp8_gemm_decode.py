@@ -5,42 +5,20 @@
 # contributors to the amd-kernels project): gemm/mxfp8_common/mxfp8_gemm_decode.py, the decode MXFP8
 # GEMM of the MiniMax-M3.1 TP4 dense linears. The bf16-activation (fused quant) and folded modes are
 # not ported; the A operand is the (16, 16) code layout ``mxfp8_quant_shuffled`` writes.
-"""gfx950 MXFP8 x MXFP8 GEMM for decode-size M, one launch, no LDS staging of A or W:
+"""gfx950 MXFP8 x MXFP8 decode GEMM, one launch, no LDS staging of A or W:
 
     out[m, n] = sum_k A[m, k] * W[n, k]          (E4M3 codes, per-32 E8M0 scales, bf16 out)
 
-A is taken in the same (16, 16) preshuffled layout as W (16-row tiles instead of
-16-column tiles), so one ``buffer_load`` brings a contiguous 1 KB block of either
-operand straight into the 64 lanes of a wave: lane (klane, r) gets K bytes
-``[16*klane, +16)`` of row / column r of a 64-K block, and two blocks (K ``+0`` and
-``+64``) make one 8-VGPR operand of ``v_mfma_scale_f32_16x16x128_f8f6f4``.
+A comes in the same (16, 16) preshuffled layout as W (``mxfp8_quant_shuffled``), so one
+``buffer_load`` brings a contiguous 1 KB block of either operand into a wave; two blocks (K +0,
++64) make one operand of ``v_mfma_scale_f32_16x16x128_f8f6f4``. A workgroup is ``KW`` K-waves
+over ``RT`` 16-row x ``NI`` 16-column tiles; the K-waves' fp32 partials are summed through LDS
+in wave order (deterministic) and stored as bf16.
 
-A workgroup is ``KW`` K-waves over the same ``NI`` 16-column tiles and ``RT`` 16-row
-tiles: wave w covers K-steps ``[w*SW, (w+1)*SW)`` (128 K each); W (non-temporal
-loads) and A blocks are issued ahead of the MFMAs as far as the registers allow
-(a decode wave has all of them in flight from the start). After the last step every
-K-wave parks the fp32 partial sums of the tiles it does not own in LDS; the owner of a
-tile (K-wave tile % KW) adds the KW partials in wave order (deterministic) and stores
-it: the MFMA is fed (W, A), so a lane ends up with 4 consecutive columns of one row =
-one 8 B store.
-
-Layouts (bytes):
-  A        [RT*16, K]          shuffle_weight(A padded to 16 rows, (16, 16))
-  A_scale  [ceil(M/32)*32, K/32]  shuffle_scale_a16w4: [M/32, K/256, klane 4, r 16] dwords,
-                                  bytes = (16-row half) + 2 * (128-K half)
-  W        [N, K], W_scale     the same two shuffles of the weight
-  OUT      [M, N] bf16
-
-Odd RT (a 16*RT-row tile with RT % 2 == 1, e.g. RT=7 for a 112-row tile): the A_scale
-atom pairs two 16-row tiles per dword, so the MFMA's half-select (op_sel, a trace-time
-immediate) would flip meaning with the m-block's parity. The kernel re-pairs instead:
-scale dwords are addressed from the m-block's first tile rounded DOWN to even
-(r16[0] // 2), and when the block starts on the odd half, each dword consumed by the
-MFMAs is rebuilt at load time as (d[p] >> 8 & 0x00FF00FF) | ((d[p+1] & 0x00FF00FF) << 8)
--- bytes 0/2 from the odd half of group p, bytes 1/3 from the even half of group p+1 --
-which restores the even-parity layout the immediates assume. The last pair mixes the
-last dword with itself (its byte 1/3 name a tile past the block, never consumed). RT=1
-keeps its own shift path.
+Layouts: A [RT*16, K] = shuffle_weight(A, (16, 16)); A_scale [ceil(M/32)*32, K/32] in
+shuffle_scale_a16w4 order; W / W_scale the same shuffles of the weight; OUT [M, N] bf16.
+An odd RT straddles the 32-row scale atoms: its scale dwords are re-paired to the even-parity
+layout the MFMA op_sel immediates assume (``repair_a_scale``).
 """
 
 import flydsl.compiler as flyc
@@ -68,71 +46,27 @@ PRELOAD_HINTS = {
 }
 
 
-# (N, K, RT, NI, KW, KS) rows that run the park-all K-reduce (``PARK_ALL``). It moves
-# KW / (KW - 1) times the owner form's LDS bytes; measured in graph replay on the TP4 shapes
-# (bitwise equal outputs): QKV 64x32 kw3 / kw4 -0.6..-1.3%,
-# 96x32 kw4 -2.8..-3.7%, 96..160x80 kw3 -0.9..-1.6%, deferred 48x64 / 64x64 kw3 split 2
-# -0.3..-0.6%, o_proj 80x48 kw4 -1.7..-2.5%. It is flat or slower on 64x64 / 64x80 / 96x64
-# kw3 and 80x80 kw4 standalone rows (-0.1..+0.4%) and loses 2-5% with two K-waves (o_proj
-# 64x96 / 80x96 kw2). The deferred 64x80 / 96x64 split-2 rows take four K-waves with it
-# (``gemm._deferred_qkv_config``), the o_proj 96x48 (161-192) and 80x96 (257-320) rows four
-# instead of two (-1.4..-1.5%, -2.9..-3.3%). Other shapes keep the owner form until they are measured.
+# (N, K, RT, NI, KW) rows that run the park-all K-reduce: every K-wave parks every tile in LDS
+# and wave w sums tiles w, w + KW, ... in wave order (the owner form's sums, bit for bit,
+# without its per-wave copies). Measured faster on these rows (-1.4..-3.7%); the others keep
+# the owner form (the owner of tile i = K-wave i % KW adds the others' partials from LDS).
 _PARK_ALL_ROWS = frozenset(
-    [(2560, 6144, rt, 2, kw, 1) for rt, kw in ((4, 3), (4, 4), (6, 4))]
-    + [(2560, 6144, rt, 5, 3, 1) for rt in (6, 7, 8, 9, 10)]
-    + [
-        (2560, 6144, 3, 4, 3, 2),
-        (2560, 6144, 4, 4, 3, 2),
-        (2560, 6144, 4, 5, 4, 2),
-        (2560, 6144, 6, 4, 4, 2),
-    ]
-    + [(6144, 2048, 5, 3, 4, 1), (6144, 2048, 6, 3, 4, 1), (6144, 2048, 5, 6, 4, 1)]
+    [(2560, 6144, 4, 2, 4), (2560, 6144, 6, 2, 4)]
+    + [(6144, 2048, 5, 3, 4), (6144, 2048, 6, 3, 4), (6144, 2048, 5, 6, 4)]
 )
+# owner form: read the owned accumulators inside the owning K-wave's branch (2.0-2.9% faster)
+_OWNER_READ_ROWS = frozenset((6144, 2048, rt, 6, 2) for rt in (4, 6, 7, 8))
+# interleave one W step with its A fragments in the prologue, A first (o_proj, -1.6..-4.7%)
+_INTERLEAVED_PRIME_ROWS = frozenset(((6144, 2048, 5, 6, 4), (6144, 2048, 7, 6, 2)))
 
 
-# Read owned accumulators inside the owning K-wave's branch. Explicit reads avoid
-# LLVM copying them before both wave branches (144 -> 96 static reads, same LDS writes).
-# The public-entry A/B at M193-256 / 321-512 is 2.0-2.9% faster, bitwise equal.
-_OWNER_READ_ROWS = frozenset((6144, 2048, rt, 6, 2, 1) for rt in (4, 6, 7, 8))
-
-# (N, K, RT, NI, KW, KS) rows whose output stores are non-temporal (``OUT_CM``). The next launch
-# reads these outputs at once: the deferred TP4 QKV partial slabs (fp32, read by the split-K
-# reduce-insert) at 81-288 rows. With default stores the slab's dirty lines wait in the writing
-# XCD's L2 and the hand-off cost the chain ~0.5 us at 128-256 rows (the same reduce-insert on a
-# slab written long before ran 0.5 us faster). Chain -1.7..-4.2% at
-# 81-288 rows (3 x 5 rounds, all faster), bitwise; the 16x32 .. 80x32 rows (1-80) lose 0.2-3.1%
-# with them, and the bf16 standalone rows 0.1-1.5% (96x32 four K-waves mixed at 193-288).
-_NT_OUT_ROWS = frozenset(
-    [
-        (2560, 6144, 3, 4, 1, 3),
-        (2560, 6144, 4, 4, 1, 3),  # 81-96 48x64, 97-128 64x64, split 3
-        (2560, 6144, 3, 4, 3, 2),
-        (2560, 6144, 4, 4, 3, 2),  # 129-144 48x64, 145-192 64x64, split 2
-        (2560, 6144, 4, 5, 4, 2),
-        (2560, 6144, 6, 4, 4, 2),  # 193-256 64x80, 257-288 96x64, split 2
-    ]
-)
-
-
-# At the same lookahead, interleave one W step with its A fragments; A first for o_proj.
-# Deferred QKV M97-128 chain -2.3..-2.4%; o_proj M257-320 -1.6..-1.9%,
-# M385-448 -4.2..-4.7%. Other rows keep the W-first burst.
-_INTERLEAVED_PRIME_ROWS = frozenset(
-    (
-        (2560, 6144, 4, 4, 1, 3),
-        (6144, 2048, 5, 6, 4, 1),
-        (6144, 2048, 7, 6, 2, 1),
-    )
-)
-
-
-def _lookahead(SW, RT, NI, RP, CP, vgpr_budget=None, a_vgprs=8):
+def _lookahead(SW, RT, NI, RP, CP, a_vgprs=8):
     """(W steps, A blocks) issued ahead of the MFMAs: the longest common horizon whose
     registers fit. Held at once: the operands in flight plus the one in use of each
     queue (8 VGPRs per 128-K operand), a scale dword per 32-row / 32-column group for
     every other W step, and the per-lane offset vector of every row / column tile.
     An A block is one (step, row tile) pair."""
-    budget = (vgpr_budget or VGPR_BUDGET) - (RT + NI)
+    budget = VGPR_BUDGET - (RT + NI)
     best = None
     for la_a in range(1, SW * RT + 1):
         la_w = min(SW, -(-la_a // RT))
@@ -232,57 +166,22 @@ def compile_mxfp8_gemm_decode(
     RT: int,
     NI: int,
     KW: int,
-    KS: int = 1,
-    vgpr_budget: int | None = None,
-    sched_barriers: bool = True,
-    LA: tuple[int, int] | None = None,
     W_CM: int | None = None,
-    PARK_ALL: bool | None = None,
-    OWNER_READ: bool | None = None,
-    OUT_CM: int | None = None,
-    INTERLEAVE_PRIME: bool | None = None,
 ):
     """Kernel for one (N, K) weight, ``RT`` 16-row tiles per workgroup (M <= 16*RT per
     m-block), ``NI`` 16-column tiles per workgroup, ``KW`` K-waves. Grid =
-    ``KS * ceil(M / (16*RT)) * launch.n_blocks`` workgroups of ``64*KW`` threads.
-
-    ``KS`` > 1 splits K over workgroups as well (a workgroup then reads only its
-    ``K / KS`` of A: what bounds a workgroup at M >= 64 is the A it has to ingest);
-    OUT is then the fp32 ``[KS, M, N]`` partial slabs for the split-K reduce kernel.
-
-    ``LA`` = (W steps, A blocks) in flight ahead of the MFMAs, by default the deepest
-    pair that fits ``vgpr_budget`` VGPRs; ``sched_barriers`` keeps the loads where the
-    source issues them (off, the scheduler hoists them: a little faster while the
-    registers last). The tuned rows carry the values the sweep found clean and fastest.
-
-    ``INTERLEAVE_PRIME=False`` runs the preceding W-first burst prologue for A/B tests.
-    Measured rows otherwise alternate one W step and its A fragments (A first for o_proj).
-
-    ``OWNER_READ=False`` runs the preceding owner-copy epilogue for A/B tests.
-
-    ``OUT_CM`` is the output stores' cache modifier (default: non-temporal, 2, on the rows of
-    ``_NT_OUT_ROWS``, else 0 = the default policy); it changes no byte of the output.
-
-    ``PARK_ALL`` (default: the measured rows of ``_PARK_ALL_ROWS``) is the K-reduce form
-    with ``KW`` > 1: every K-wave parks every tile in LDS straight from its AGPRs, those of a
-    row tile right after the next row tile's MFMAs of the last step, and wave w then sums
-    tiles w, w + KW, ... from LDS in wave order (all LDS reads of a group of tiles before
-    its first store; the tile's part of the store offset in the scalar offset) -- the sums
-    of the owner form below, bit for bit, without its per-wave code copies and the
-    AGPR-to-VGPR copies of the owned tiles. ``False``: the owner form (the owner of tile
-    i = K-wave i % KW keeps its own partial in registers and adds the others' from LDS).
-    """
-    interleave_auto = (N, K, RT, NI, KW, KS) in _INTERLEAVED_PRIME_ROWS and LA is None
+    ``ceil(M / (16*RT)) * launch.n_blocks`` workgroups of ``64*KW`` threads. W and A run
+    ahead of the MFMAs by the deepest (W steps, A blocks) pair that fits ``VGPR_BUDGET``;
+    ``W_CM`` is the W loads' cache modifier (default non-temporal)."""
+    row = (N, K, RT, NI, KW)
+    interleave_prime = row in _INTERLEAVED_PRIME_ROWS
     a_first_prime = (N, K) == (6144, 2048)
-    interleave_prime = (
-        interleave_auto if INTERLEAVE_PRIME is None else bool(INTERLEAVE_PRIME)
-    )
     w_cm = W_CACHE_MOD if W_CM is None else W_CM
     assert w_cm in (0, 1, 2), w_cm
     assert K % 256 == 0 and N % (16 * NI) == 0
     KSTEPS = K // 128  # 128-K steps
-    assert KSTEPS % (KS * KW) == 0 and (KSTEPS // (KS * KW)) % 2 == 0, (K, KS, KW)
-    SW = KSTEPS // (KS * KW)  # steps per K-wave (even: starts on a 256-K scale block)
+    assert KSTEPS % KW == 0 and (KSTEPS // KW) % 2 == 0, (K, KW)
+    SW = KSTEPS // KW  # steps per K-wave (even: starts on a 256-K scale block)
     BM = 16 * RT  # rows per m-block
     NB = N // (16 * NI)
     SCB = K // 256  # scale blocks (64 dwords) per 32-row / 32-column group
@@ -292,26 +191,12 @@ def compile_mxfp8_gemm_decode(
     # W scale dwords per step: one per 32-column group, or one per 16-column tile when
     # NI is odd (a group can then straddle two workgroups: each tile shifts its half down)
     CP = NI if NI % 2 else NI // 2
-    LA_W, LA_A = LA or _lookahead(SW, RT, NI, RP, CP, vgpr_budget)
+    LA_W, LA_A = _lookahead(SW, RT, NI, RP, CP)
     NA = SW * RT  # A blocks per K-wave
     assert 1 <= LA_W <= SW and 1 <= LA_A <= NA, (LA_W, LA_A, SW, RT)
     RED_SLOT = RT * NI * 64 * 16  # bytes parked per K-wave
-    # the measured rows (the module's _PARK_ALL_ROWS)
-    park_auto = (N, K, RT, NI, KW, KS) in _PARK_ALL_ROWS and KW * RED_SLOT <= 160 * 1024
-    park_all = park_auto if PARK_ALL is None else (bool(PARK_ALL) and KW > 1)
-    owner_auto = not park_all and (N, K, RT, NI, KW, KS) in _OWNER_READ_ROWS
-    owner_read = (
-        owner_auto
-        if OWNER_READ is None
-        else (bool(OWNER_READ) and KW > 1 and not park_all)
-    )
-    out_cm = (
-        (W_CACHE_MOD if (N, K, RT, NI, KW, KS) in _NT_OUT_ROWS else 0)
-        if OUT_CM is None
-        else OUT_CM
-    )
-    assert out_cm in (0, 1, 2, 16, 17, 18), out_cm
-    out_kw = {"cache_modifier": out_cm} if out_cm else {}
+    park_all = row in _PARK_ALL_ROWS and KW * RED_SLOT <= 160 * 1024
+    owner_read = not park_all and row in _OWNER_READ_ROWS
     LDS_BYTES = KW * RED_SLOT if park_all else max(16, (KW - 1) * RED_SLOT)
     assert LDS_BYTES <= 160 * 1024, "K-reduce scratch exceeds the LDS"
     assert N * K <= 0xFFFFFFFF
@@ -320,22 +205,19 @@ def compile_mxfp8_gemm_decode(
     # its contiguous eighth of a column-major, four-row group is a 2D tile block.
     # The same four-row order improves N6144 K2048's 96-column, two-K-wave
     # rows at M385-512. Keep the preceding rows and the four-K-wave QKV tile.
-    grouped = KS == 1 and (
-        (
-            N == 2560
-            and K == 6144
-            and NI == 5
-            and RT in (4, 6, 7, 8, 9, 10, 11, 12)
-            and KW == 3
-        )
-        or (
-            N == 6144
-            and K == 2048
-            and NI == 6
-            and RT in (7, 8)
-            and KW == 2
-            and w_cm == W_CACHE_MOD
-        )
+    grouped = (
+        N == 2560
+        and K == 6144
+        and NI == 5
+        and RT in (4, 6, 7, 8, 9, 10, 11, 12)
+        and KW == 3
+    ) or (
+        N == 6144
+        and K == 2048
+        and NI == 6
+        and RT in (7, 8)
+        and KW == 2
+        and w_cm == W_CACHE_MOD
     )
 
     @fx.struct
@@ -343,14 +225,11 @@ def compile_mxfp8_gemm_decode(
         red: fx.Array[fx.Uint8, LDS_BYTES, 16]
 
     name = (
-        f"flydsl_mxfp8_dec_n{N}_k{K}_rt{RT}_ni{NI}_kw{KW}_ks{KS}_la{LA_W}x{LA_A}"
-        + ("sb" if sched_barriers else "")
+        f"flydsl_mxfp8_dec_n{N}_k{K}_rt{RT}_ni{NI}_kw{KW}_la{LA_W}x{LA_A}"
         + (f"_wcm{w_cm}" if w_cm != W_CACHE_MOD else "")
         + ("_g4" if grouped else "")
         + ("_ip" if interleave_prime else "")
-        + ({0: "", W_CACHE_MOD: "_ont"}.get(out_cm, f"_ocm{out_cm}"))
-        + ("_rk0" if park_auto and not park_all else "")
-        + ("_ownread" if owner_read else ("_ownread0" if owner_auto else ""))
+        + ("_pk" if park_all else ("_ownread" if owner_read else ""))
     )
 
     # addresses, not tensors (a tensor argument ends the preload): every argument
@@ -371,11 +250,7 @@ def compile_mxfp8_gemm_decode(
         lane = tx % 64
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
         l16, q16 = lane % 16, lane // 16
-        if const_expr(KS > 1):
-            kz, wg = bx // (n_mb * NB), bx % (n_mb * NB)
-            kwave = kz * KW + wave
-        else:
-            kz, wg, kwave = 0, bx, wave
+        wg, kwave = bx, wave
         if const_expr(grouped):
             # Workgroup w runs on XCD w % 8. Deal each XCD a contiguous
             # eighth of the grouped order, with columns inside four-row groups.
@@ -405,7 +280,7 @@ def compile_mxfp8_gemm_decode(
             arg_ws, num_records_bytes=(N // 32) * SCB * 256
         )
         out_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_out, num_records_bytes=i32_m * (N * (2 if KS == 1 else 4 * KS))
+            arg_out, num_records_bytes=i32_m * (N * 2)
         )
 
         n16 = [nb * NI + ni for ni in range_constexpr(NI)]
@@ -535,8 +410,6 @@ def compile_mxfp8_gemm_decode(
                 w_q[s] = load_w_step(s)
             for t in range_constexpr(LA_A):
                 a_q[t] = load_a(t)
-        if const_expr(sched_barriers):
-            fx.rocdl.sched_barrier(0)
         sw = sa = None
         for s in range_constexpr(SW):
             if const_expr(s + LA_W < SW):
@@ -565,17 +438,12 @@ def compile_mxfp8_gemm_decode(
                         rt % 2,
                         s % 2,
                     )
-                # the loads depend on nothing, so the scheduler would pull later steps'
-                # loads up to here: more operands alive than _lookahead budgeted
-                if const_expr(sched_barriers):
-                    fx.rocdl.sched_barrier(0)
                 if const_expr(park_all and s == SW - 1 and rt >= 1):
                     # row tile rt - 1 is final: park it behind row tile rt's NI MFMAs (the
                     # >= 2 * 32 cycles they issue in cover the XDL-write -> LDS-read wait
                     # states, which the compiler cannot see through the asm); the fences
                     # keep the writes there
-                    if const_expr(not sched_barriers):
-                        fx.rocdl.sched_barrier(0)
+                    fx.rocdl.sched_barrier(0)
                     for ni in range_constexpr(NI):
                         park_tile((rt - 1) * NI + ni, acc[rt - 1][ni])
                     fx.rocdl.sched_barrier(0)
@@ -586,46 +454,30 @@ def compile_mxfp8_gemm_decode(
             row = mb * BM + rt * 16 + l16
             valid = row < i32_m
             col = (nb * NI + ni) * 16 + q16 * 4
-            if const_expr(KS == 1):
-                buffer_ops.buffer_store(
-                    v.to(fx.BFloat16).bitcast(fx.Int32),
-                    out_rsrc,
-                    (row * N + col) * 2,
-                    offset_is_bytes=True,
-                    mask=valid,
-                    **out_kw,
-                )
-            else:
-                buffer_ops.buffer_store(
-                    v.bitcast(fx.Int32),
-                    out_rsrc,
-                    ((kz * i32_m + row) * N + col) * 4,
-                    offset_is_bytes=True,
-                    mask=valid,
-                    **out_kw,
-                )
+            buffer_ops.buffer_store(
+                v.to(fx.BFloat16).bitcast(fx.Int32),
+                out_rsrc,
+                (row * N + col) * 2,
+                offset_is_bytes=True,
+                mask=valid,
+            )
 
         def store_tile_dyn(i, v, live):
             """store_tile for a wave-uniform runtime tile index (``live``: i < RT * NI): the
             lane's part of the offset is fixed, the tile's part goes in the scalar offset
             """
             rt_d, ni_d = i // NI, i % NI
-            esz = 2 if KS == 1 else 4
             # rows past M: the lane offset is masked out of the buffer (as store_tile's)
             valid = l16 < i32_m - (mb * BM + rt_d * 16)
             if const_expr(live is not None):
                 valid = valid & live
-            data = (
-                v.to(fx.BFloat16).bitcast(fx.Int32) if KS == 1 else v.bitcast(fx.Int32)
-            )
             buffer_ops.buffer_store(
-                data,
+                v.to(fx.BFloat16).bitcast(fx.Int32),
                 out_rsrc,
                 lane_out,
                 offset_is_bytes=True,
                 mask=valid,
-                soffset_bytes=(rt_d * (16 * N) + ni_d * 16) * esz,
-                **out_kw,
+                soffset_bytes=(rt_d * (16 * N) + ni_d * 16) * 2,
             )
 
         if const_expr(park_all):
@@ -634,12 +486,7 @@ def compile_mxfp8_gemm_decode(
                 park_tile((RT - 1) * NI + ni, last[ni])
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
-            if const_expr(KS == 1):
-                lane_out = ((mb * BM + l16) * N + nb * (NI * 16) + q16 * 4) * 2
-            else:
-                lane_out = (
-                    ((kz * i32_m) + mb * BM + l16) * N + nb * (NI * 16) + q16 * 4
-                ) * 4
+            lane_out = ((mb * BM + l16) * N + nb * (NI * 16) + q16 * 4) * 2
             n_t = RT * NI
             n_j = -(
                 -n_t // KW
@@ -782,7 +629,6 @@ def compile_mxfp8_gemm_decode(
 
     launch.kernel_name = name
     launch.compile_hints = PRELOAD_HINTS
-    launch.k_split = KS
     launch.n_blocks = NB
     launch.block_m = BM
     return launch

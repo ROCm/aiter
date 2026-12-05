@@ -1,29 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gfx950 MXFP8 decode linear: ``out = x @ W^T`` for a bf16 activation ``x`` [M, K] and an MXFP8 1x32 weight
-(e4m3 codes preshuffled (16, 16), e8m0 scales in ``shuffle_scale_a16w4`` order), at decode row counts of the
-shapes with measured rows (``supported``).
-
-Two launches: ``mxfp8_quant_shuffled`` writes the activation's codes in the weight's (16, 16) layout and its
-scales in the weight-scale order, then ``mxfp8_gemm_decode`` reads both operands as contiguous 1 KB blocks (bf16
-out). Against quantizing row-major codes and running the preshuffled bmm the A loads touch half the cache lines
-per instruction. Measured on one MI355X (graph replay, 24 cold weight copies, quantizer + GEMM, us;
-``op_tests/test_flydsl_mxfp8_decode_linear.py --perf``, baseline ``per_group_quant_hip`` + ``gemm_a8w8_blockscale``):
-
-    shape (N x K)          M     quant + bmm     this op
-    2560 x 6144 (QKV)      256   19.34           17.33
-    2560 x 6144 (QKV)      512   26.08           20.49
-    6144 x 2048 (o_proj)    64    9.75            9.34
-    6144 x 2048 (o_proj)   256   13.59           12.67
-    6144 x 2048 (o_proj)   512   17.57           16.64
-
-The QKV rows start at 129: at 128 rows the op measured 15.24 against 14.82 us, and decode steps of up to 128 rows
-take the fused QKV front (``gemm_a8w8_qkv_front``) anyway.
-
-The rows (tile, K-waves) are the amd-kernels tuned decode rows of the MiniMax-M3.1 TP4 QKV and o_proj
-(gemm/mxfp8_common/mxfp8_gemm_tuned.py); ``None`` from ``config`` means no measured row, and the caller keeps
-its own path.
-"""
+"""gfx950 MXFP8 decode linear: ``out = x @ W^T`` for a bf16 ``x`` [M, K] and an MXFP8 1x32 weight
+((16, 16)-preshuffled e4m3 codes, e8m0 scales in ``shuffle_scale_a16w4`` order) at the decode rows
+``config`` has: ``mxfp8_quant_shuffled`` writes the activation's codes in the weight's (16, 16) layout,
+then ``mxfp8_gemm_decode`` reads both operands as contiguous 1 KB blocks. The rows are the
+amd-kernels tuned decode rows of the MiniMax-M3.1 TP4 QKV (129-512 rows; up to 128 rows the fused
+QKV front serves) and o_proj (33-512 rows)."""
 
 import functools
 
@@ -92,7 +74,6 @@ def _gemm(n: int, k: int, cfg):
         "RT": tile_m // 16,
         "NI": tile_n // 16,
         "KW": kw,
-        "sched_barriers": False,
     }
     if w_cm is not None:
         kwargs["W_CM"] = w_cm
