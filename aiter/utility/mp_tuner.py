@@ -4,20 +4,29 @@ import gc
 import math
 import multiprocessing as mp
 import os
+import signal
 import time
+from contextlib import contextmanager, suppress
+from functools import partial
 from multiprocessing import TimeoutError as MPTimeoutError
 from queue import Empty
 from typing import Any, NamedTuple
 
+import psutil
 import torch
 
 from aiter import dtypes, logger
+from aiter.jit.core import observe_jit_build
 from aiter.test_common import checkAllclose
 from aiter.utility.tune_result import TuneResult
 from aiter_worker_limits import configure_worker_subprocesses
 
 _TASK_START_TIMES = None
 _TASK_PIDS = None
+# Native JIT builds do not consume the execution timeout, but a build (or wait
+# for a peer's build) still running after this many seconds is presumed stuck:
+# a hung compiler, or a live peer that never releases the build lock. 0 disables.
+AITER_TUNE_BUILD_TIMEOUT = int(os.getenv("AITER_TUNE_BUILD_TIMEOUT", "7200"))
 # rocprofiler-sdk exports these (setenv, so os.environ doesn't see them) when this
 # process initializes the GPU runtime. Spawned workers inherit them, and then the
 # torch profiler there records no GPU kernels, so every candidate times as 0 us.
@@ -74,6 +83,32 @@ def _init_task_start_times(task_start_times, task_pids=None):
     configure_worker_subprocesses()
     _TASK_START_TIMES = task_start_times
     _TASK_PIDS = task_pids
+    if os.name == "posix":
+        # Keep compiler descendants addressable after their worker exits.
+        # Each task publishes this session/process-group leader in task_pids.
+        os.setsid()
+
+
+@contextmanager
+def _pause_timeout_for_build(task_index):
+    started_at = _TASK_START_TIMES[task_index]
+    if started_at <= 0:
+        # A nested build is already covered by the outer build's interval.
+        yield
+        return
+    build_started_at = time.monotonic()
+    # One shared slot publishes the phase to the parent: zero is
+    # queued, negative is building, positive is the execution clock's origin.
+    # Do not hold an interprocess lock that a killed worker could abandon.
+    _TASK_START_TIMES[task_index] = -build_started_at
+    try:
+        yield
+    finally:
+        # Shift the origin instead of resetting it: execution before this
+        # build still counts, including across multiple builds in a group.
+        _TASK_START_TIMES[task_index] = started_at + (
+            time.monotonic() - build_started_at
+        )
 
 
 def _run_with_start_tracking(task_index, func, args):
@@ -82,7 +117,8 @@ def _run_with_start_tracking(task_index, func, args):
     if _TASK_PIDS is not None:
         _TASK_PIDS[task_index] = os.getpid()
     _TASK_START_TIMES[task_index] = time.monotonic()
-    return func(*args)
+    with observe_jit_build(partial(_pause_timeout_for_build, task_index)):
+        return func(*args)
 
 
 def _task_worker_exited(task_pids, task_index):
@@ -103,10 +139,50 @@ def _task_worker_exited(task_pids, task_index):
 
 def _elapsed_since_task_start(task_start_times, task_index, now=None):
     started_at = task_start_times[task_index]
-    if started_at == 0:
+    if started_at <= 0:
         return None
     current_time = time.monotonic() if now is None else now
     return current_time - started_at
+
+
+def _elapsed_since_build_start(task_start_times, task_index, now=None):
+    started_at = task_start_times[task_index]
+    if started_at >= 0:
+        return None
+    current_time = time.monotonic() if now is None else now
+    # A building task's slot holds the negated build start.
+    return current_time + started_at
+
+
+def _terminate_pool(pool, task_pids):
+    """Stop all workers and their compilers before any task is resubmitted.
+
+    Let Pool stop its handlers and reap its workers first: killing workers
+    ourselves can race its replacement thread or abandon its queue locks.
+    POSIX worker sessions keep even orphaned compiler processes reachable.
+    """
+    children = []
+    if os.name != "posix":
+        for worker in pool._pool:
+            with suppress(psutil.NoSuchProcess):
+                children.extend(psutil.Process(worker.pid).children(recursive=True))
+    pool.terminate()
+    pool.join()
+    if os.name == "posix":
+        # Read after termination: a worker can start another queued task while
+        # the pool is shutting down. Every tracked task publishes its group ID.
+        for pid in set(task_pids) - {0}:
+            try:
+                # A surviving leader is no longer one of the reaped workers;
+                # do not signal a reused PID belonging to another process.
+                psutil.Process(pid)
+            except psutil.NoSuchProcess:
+                with suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
+    else:
+        for child in children:
+            with suppress(psutil.NoSuchProcess):
+                child.kill()
 
 
 def _reset_task_start_times(task_start_times, task_indices, task_pids=None):
@@ -585,6 +661,7 @@ def mp_tuner(
     policy=None,
     final_timing=None,
     return_status=False,
+    build_timeout=AITER_TUNE_BUILD_TIMEOUT,
 ):
     """Multi-process tuner with one long-lived worker per selected GPU.
 
@@ -600,12 +677,18 @@ def mp_tuner(
         fast_mode: Skip result comparison if True
         shape_grouped: Group tasks by shape
         err_ratio: Error tolerance ratio
-        timeout: Timeout in seconds for each task group (None = no timeout)
+        timeout: Execution timeout in seconds for each task group (None = no
+            timeout). Native AITER JIT builds, including build-lock waits, do
+            not consume this budget. Kernel warmup and execution still do.
         verbose: Print per-task progress and pool restarts
         policy: SelectionPolicy for the run; None uses the one the tuner activated
         final_timing: whether these times pick the winner (default: not fast_mode).
             Only a final timing pass is power-sampled.
         return_status: Also return each candidate's status and detail
+        build_timeout: Limit in seconds on one native JIT build, including the
+            wait for a peer's build (None or 0 = no limit). A build that
+            exceeds it fails its candidate, and its worker and compiler
+            processes are killed. Defaults to AITER_TUNE_BUILD_TIMEOUT.
 
     A candidate that faults the GPU, kills its worker or hangs fails alone: the
     pool restarts and the group's remaining candidates are resubmitted, keeping
@@ -788,10 +871,13 @@ def mp_tuner(
     remaining_tasks = list(enumerate(rets))
 
     check_interval = 10  # Check every 10 seconds for responsive polling
+    build_timeout = build_timeout or None
 
     timeout_msg = (
         f"timeout={timeout}s each" if timeout is not None else "no timeout limit"
     )
+    if build_timeout is not None:
+        timeout_msg += f", JIT builds up to {build_timeout}s"
     print(f"Waiting for {len(remaining_tasks)} tasks to complete ({timeout_msg})...")
 
     # Process tasks as they complete
@@ -801,219 +887,248 @@ def mp_tuner(
     )  # Track error types that already logged to avoid duplicates
     mapping_error_tasks = set()
 
-    while remaining_tasks:
-        drain_progress()
-        completed_this_round = []
-        consecutive_timeouts = 0
-        half_gpu = max(1, (mp_num + 1) // 2)
+    try:
+        while remaining_tasks:
+            drain_progress()
+            completed_this_round = []
+            consecutive_timeouts = 0
+            half_gpu = max(1, (mp_num + 1) // 2)
 
-        for k, async_result in remaining_tasks:
-            try:
-                elapsed = _elapsed_since_task_start(task_start_times, k)
-                if elapsed is None:
-                    # The task is still queued, so it has no execution timeout yet.
-                    if not async_result.ready():
-                        consecutive_timeouts = 0
-                        continue
-                    actual_timeout = 0
-                elif timeout is not None:
-                    remaining_time = timeout - elapsed
-                    # Use the smaller of check_interval and remaining_time, but at least 1 second
-                    actual_timeout = max(1, min(check_interval, remaining_time))
-                else:
-                    # No timeout set, use default check_interval
-                    actual_timeout = check_interval
-
-                # Non-blocking check with dynamic timeout
-                task_result = async_result.get(timeout=actual_timeout)
-
-                # Task completed successfully
-                result_dict[k] = settled[k] + list(task_result)
-                completed_this_round.append((k, async_result))
-                consecutive_timeouts = 0
-                elapsed = _elapsed_since_task_start(task_start_times, k)
-                if verbose:
-                    print(
-                        f"[Done] Task {k}/{len(rets) - 1} completed in {elapsed:.1f}s ({len(result_dict)}/{len(rets)} done)"
-                    )
-
-            except MPTimeoutError:
-                if _task_worker_exited(task_pids, k):
-                    print(
-                        f"[!] Task {k} lost its worker (pid {task_pids[k]} exited) - likely a GPU fault",
-                        flush=True,
-                    )
-                    failed_tasks.append((k, "worker exited"))
-                    if settle_fault(
-                        k,
-                        "crash",
-                        f"worker process {task_pids[k]} exited; "
-                        "likely a GPU memory fault",
-                    ):
-                        completed_this_round.append((k, async_result))
-                    pool_restart_needed = True
-                    break
-                # Check if this specific task has exceeded its timeout (only if timeout is set)
-                if timeout is not None:
+            for k, async_result in remaining_tasks:
+                try:
                     elapsed = _elapsed_since_task_start(task_start_times, k)
+                    if elapsed is None:
+                        if task_start_times[k] < 0:
+                            # Poll builds too: a worker that dies while building
+                            # must still take the normal worker-exit recovery path.
+                            actual_timeout = check_interval
+                        elif not async_result.ready():
+                            # Queued tasks have no execution timeout yet.
+                            consecutive_timeouts = 0
+                            continue
+                        else:
+                            actual_timeout = 0
+                    elif timeout is not None:
+                        remaining_time = timeout - elapsed
+                        # Use the smaller of check_interval and remaining_time, but at least 1 second
+                        actual_timeout = max(1, min(check_interval, remaining_time))
+                    else:
+                        # No timeout set, use default check_interval
+                        actual_timeout = check_interval
 
-                    if elapsed is not None and elapsed > timeout:
-                        consecutive_timeouts += 1
+                    # Non-blocking check with dynamic timeout
+                    task_result = async_result.get(timeout=actual_timeout)
 
-                        error_msg = f"[!] Task {k} timed out after {elapsed:.1f}s (limit: {timeout}s) - likely GPU hang or infinite loop"
-                        print(error_msg)
-                        failed_tasks.append((k, "timeout"))
+                    # Task completed successfully
+                    result_dict[k] = settled[k] + list(task_result)
+                    completed_this_round.append((k, async_result))
+                    consecutive_timeouts = 0
+                    elapsed = _elapsed_since_task_start(task_start_times, k)
+                    if verbose:
+                        print(
+                            f"[Done] Task {k}/{len(rets) - 1} completed in {elapsed:.1f}s ({len(result_dict)}/{len(rets)} done)"
+                        )
+
+                except MPTimeoutError:
+                    if _task_worker_exited(task_pids, k):
+                        print(
+                            f"[!] Task {k} lost its worker (pid {task_pids[k]} exited) - likely a GPU fault",
+                            flush=True,
+                        )
+                        failed_tasks.append((k, "worker exited"))
+                        if settle_fault(
+                            k,
+                            "crash",
+                            f"worker process {task_pids[k]} exited; "
+                            "likely a GPU memory fault",
+                        ):
+                            completed_this_round.append((k, async_result))
+                        pool_restart_needed = True
+                        break
+                    build_elapsed = _elapsed_since_build_start(task_start_times, k)
+                    if (
+                        build_timeout is not None
+                        and build_elapsed is not None
+                        and build_elapsed > build_timeout
+                    ):
+                        print(
+                            f"[!] Task {k} JIT build still running after {build_elapsed:.1f}s "
+                            f"(limit: {build_timeout}s) - likely a hung compiler or build lock",
+                            flush=True,
+                        )
+                        failed_tasks.append((k, "build timeout"))
                         if settle_fault(
                             k,
                             "timeout",
-                            f"exceeded {timeout}s after {elapsed:.1f}s; "
-                            "likely GPU hang or infinite loop",
+                            f"JIT build exceeded {build_timeout}s after "
+                            f"{build_elapsed:.1f}s; likely a hung compiler or build lock",
                         ):
                             completed_this_round.append((k, async_result))
-
-                        # Trigger pool restart for timeout (similar to crash)
                         pool_restart_needed = True
+                        break
+                    # Check if this specific task has exceeded its timeout (only if timeout is set)
+                    if timeout is not None:
+                        elapsed = _elapsed_since_task_start(task_start_times, k)
 
-                        # If half the GPUs worth of consecutive timeouts, pool is in bad shape
-                        if consecutive_timeouts >= half_gpu:
-                            print(
-                                f"\n[!] {consecutive_timeouts} consecutive tasks timed out (>= {half_gpu}/{mp_num} GPUs likely stuck)"
-                            )
-                            print("[!] Triggering immediate pool restart...\n")
-                            break
-                    else:
-                        consecutive_timeouts = 0
+                        if elapsed is not None and elapsed > timeout:
+                            consecutive_timeouts += 1
 
-            except Exception as e:  # noqa: BLE001
-                # Check if it's a process crash (segfault, memory fault, etc.)
-                error_type = type(e).__name__
-                is_mapping_error = _is_mapping_error(e)
-                is_accelerator_error = _is_accelerator_error(e)
-                if is_mapping_error:
-                    error_msg = f"[Mapping Error] Task {k} - Process PID not in GPU map: {error_type} - {e}"
-                    mapping_error_tasks.add(k)
-                elif is_accelerator_error:
-                    # GPU fault (e.g. illegal memory access): worker returns exception instead of
-                    # hanging. Unlike hang->timeout, the faulting worker may stay alive and accept
-                    # more tasks on the same bad GPU. Break immediately to trigger restart and
-                    # terminate the pool before that worker processes further tasks (same as when
-                    # fault used to hang and timeout would eventually break).
-                    error_msg = f"\033[1;31m[GPU Fault]\033[0m Task {k} failed with {error_type}: {e}"
-                    print(error_msg, flush=True)
-                    failed_tasks.append((k, "accelerator error"))
-                    if settle_fault(
-                        k,
-                        "crash",
-                        f"accelerator fault: {_candidate_failure_detail(e)}",
-                    ):
-                        completed_this_round.append((k, async_result))
-                    pool_restart_needed = True
-                    break
-                else:
-                    error_msg = f"[Failed] Task {k} failed with {error_type}: {e}"
-                    failed_tasks.append((k, "unknown error"))
-                    if settle_fault(k, "crash", _candidate_failure_detail(e)):
-                        completed_this_round.append((k, async_result))
-                    else:
+                            error_msg = f"[!] Task {k} timed out after {elapsed:.1f}s (limit: {timeout}s) - likely GPU hang or infinite loop"
+                            print(error_msg)
+                            failed_tasks.append((k, "timeout"))
+                            if settle_fault(
+                                k,
+                                "timeout",
+                                f"exceeded {timeout}s after {elapsed:.1f}s; "
+                                "likely GPU hang or infinite loop",
+                            ):
+                                completed_this_round.append((k, async_result))
+
+                            # Trigger pool restart for timeout (similar to crash)
+                            pool_restart_needed = True
+
+                            # If half the GPUs worth of consecutive timeouts, pool is in bad shape
+                            if consecutive_timeouts >= half_gpu:
+                                print(
+                                    f"\n[!] {consecutive_timeouts} consecutive tasks timed out (>= {half_gpu}/{mp_num} GPUs likely stuck)"
+                                )
+                                print("[!] Triggering immediate pool restart...\n")
+                                break
+                        else:
+                            consecutive_timeouts = 0
+
+                except Exception as e:  # noqa: BLE001
+                    # Check if it's a process crash (segfault, memory fault, etc.)
+                    error_type = type(e).__name__
+                    is_mapping_error = _is_mapping_error(e)
+                    is_accelerator_error = _is_accelerator_error(e)
+                    if is_mapping_error:
+                        error_msg = f"[Mapping Error] Task {k} - Process PID not in GPU map: {error_type} - {e}"
+                        mapping_error_tasks.add(k)
+                    elif is_accelerator_error:
+                        # GPU fault (e.g. illegal memory access): worker returns exception instead of
+                        # hanging. Unlike hang->timeout, the faulting worker may stay alive and accept
+                        # more tasks on the same bad GPU. Break immediately to trigger restart and
+                        # terminate the pool before that worker processes further tasks (same as when
+                        # fault used to hang and timeout would eventually break).
+                        error_msg = f"\033[1;31m[GPU Fault]\033[0m Task {k} failed with {error_type}: {e}"
+                        print(error_msg, flush=True)
+                        failed_tasks.append((k, "accelerator error"))
+                        if settle_fault(
+                            k,
+                            "crash",
+                            f"accelerator fault: {_candidate_failure_detail(e)}",
+                        ):
+                            completed_this_round.append((k, async_result))
                         pool_restart_needed = True
+                        break
+                    else:
+                        error_msg = f"[Failed] Task {k} failed with {error_type}: {e}"
+                        failed_tasks.append((k, "unknown error"))
+                        if settle_fault(k, "crash", _candidate_failure_detail(e)):
+                            completed_this_round.append((k, async_result))
+                        else:
+                            pool_restart_needed = True
 
-                # Only log error once per error type
-                if error_type not in logged_error_types:
-                    logger.error(error_msg)
-                    logged_error_types.add(error_type)
+                    # Only log error once per error type
+                    if error_type not in logged_error_types:
+                        logger.error(error_msg)
+                        logged_error_types.add(error_type)
 
-        #
-        # Remove completed tasks from remaining list
-        for item in completed_this_round:
-            remaining_tasks.remove(item)
-        remaining_task_indices = {k for k, _ in remaining_tasks}
-        mapping_error_tasks.intersection_update(remaining_task_indices)
+            #
+            # Remove completed tasks from remaining list
+            for item in completed_this_round:
+                remaining_tasks.remove(item)
+            remaining_task_indices = {k for k, _ in remaining_tasks}
+            mapping_error_tasks.intersection_update(remaining_task_indices)
 
-        # Mapping errors are symptoms of a worker restart, not necessarily the
-        # root failure. Keep polling other tasks so timeout/worker-exit handling
-        # can identify the cause. If every remaining task has a stale mapping,
-        # rebuild the pool rather than livelocking on the tail.
-        if remaining_tasks and all(
-            k in mapping_error_tasks for k, _ in remaining_tasks
-        ):
-            pool_restart_needed = True
+            # Mapping errors are symptoms of a worker restart, not necessarily the
+            # root failure. Keep polling other tasks so timeout/worker-exit handling
+            # can identify the cause. If every remaining task has a stale mapping,
+            # rebuild the pool rather than livelocking on the tail.
+            if remaining_tasks and all(
+                k in mapping_error_tasks for k, _ in remaining_tasks
+            ):
+                pool_restart_needed = True
 
-        # If pool restart needed due to crash, restart pool and resubmit remaining tasks
-        if pool_restart_needed and remaining_tasks:
-            if verbose:
-                print(f"\n{'=' * 60}")
-                print(
-                    "? Pool restart needed due to crash. Restarting pool...", flush=True
-                )
-                print(f"Remaining tasks: {len(remaining_tasks)}", flush=True)
-                print(f"{'=' * 60}\n", flush=True)
+            # If pool restart needed due to crash, restart pool and resubmit remaining tasks
+            if pool_restart_needed and remaining_tasks:
+                if verbose:
+                    print(f"\n{'=' * 60}")
+                    print(
+                        "? Pool restart needed due to crash. Restarting pool...",
+                        flush=True,
+                    )
+                    print(f"Remaining tasks: {len(remaining_tasks)}", flush=True)
+                    print(f"{'=' * 60}\n", flush=True)
 
-            # Terminate old pool
-            try:
-                pool.terminate()
-                pool.join()
-            except Exception as e:  # noqa: BLE001
-                print(f"Warning: Error during pool termination: {e}", flush=True)
-            # Groups the restart interrupted resume after what they measured.
-            remaining_tasks = [
-                (k, ar) for k, ar in remaining_tasks if not settle_measured(k)
-            ]
-            pool_restart_needed = False
-            mapping_error_tasks.clear()
-            if remaining_tasks:
-                # Create new pool
-                pool = _new_pool(parallel_num, task_start_times, task_pids)
-
-                # Recreate gpu_map for new processes (new PIDs)
-                pids = [pool.apply_async(get_pid) for i in range(start_idx, mp_num)]
-                gpu_map = {el.get(): i + start_idx for i, el in enumerate(pids)}
-
-                # Resubmit remaining tasks
-                remaining_task_indices = [k for k, _ in remaining_tasks]
-                new_rets_dict = submit_tasks(pool, gpu_map, remaining_task_indices)
-                pool.close()
-
-                # Update remaining_tasks with new async results
+                # Terminate old pool
+                _terminate_pool(pool, task_pids)
+                # Groups the restart interrupted resume after what they measured.
                 remaining_tasks = [
-                    (k, new_rets_dict[k]) for k in remaining_task_indices
+                    (k, ar) for k, ar in remaining_tasks if not settle_measured(k)
                 ]
-                print(
-                    f"Pool restarted. Continuing with {len(remaining_tasks)} remaining tasks...\n",
-                    flush=True,
-                )
+                pool_restart_needed = False
+                mapping_error_tasks.clear()
+                if remaining_tasks:
+                    # Create new pool
+                    pool = _new_pool(parallel_num, task_start_times, task_pids)
 
-        # Small sleep to avoid busy waiting
-        if remaining_tasks and not completed_this_round:
-            time.sleep(1)
+                    # Recreate gpu_map for new processes (new PIDs)
+                    pids = [pool.apply_async(get_pid) for i in range(start_idx, mp_num)]
+                    gpu_map = {el.get(): i + start_idx for i, el in enumerate(pids)}
 
-    # Reconstruct results in original task order
-    result = []
-    for k in range(len(rets)):
-        task_result = result_dict.get(k)
-        if not task_result:
-            # Defensive fallback: keep output cardinality stable even if a task result is missing.
-            task_result = settled[k] + [
-                _failed_result(task, "crash", "no result returned by the worker pool")
-                for task in pending[k]
-            ]
-        if shape_grouped:
-            result.extend(task_result)
-        else:
-            result.append(task_result[0])
+                    # Resubmit remaining tasks
+                    remaining_task_indices = [k for k, _ in remaining_tasks]
+                    new_rets_dict = submit_tasks(pool, gpu_map, remaining_task_indices)
+                    pool.close()
 
-    # Clean up the pool
-    try:
-        pool.terminate()
-        pool.join()
-    except Exception as e:  # noqa: BLE001
-        print(f"Warning: Error during pool cleanup: {e}")
-    if manager is not None:
-        manager.shutdown()
+                    # Update remaining_tasks with new async results
+                    remaining_tasks = [
+                        (k, new_rets_dict[k]) for k in remaining_task_indices
+                    ]
+                    print(
+                        f"Pool restarted. Continuing with {len(remaining_tasks)} remaining tasks...\n",
+                        flush=True,
+                    )
+
+            # Small sleep to avoid busy waiting
+            if remaining_tasks and not completed_this_round:
+                time.sleep(1)
+
+        # Reconstruct results in original task order
+        result = []
+        for k in range(len(rets)):
+            task_result = result_dict.get(k)
+            if not task_result:
+                # Defensive fallback: keep output cardinality stable even if a task result is missing.
+                task_result = settled[k] + [
+                    _failed_result(
+                        task, "crash", "no result returned by the worker pool"
+                    )
+                    for task in pending[k]
+                ]
+            if shape_grouped:
+                result.extend(task_result)
+            else:
+                result.append(task_result[0])
+
+    finally:
+        # Interrupts and unexpected parent errors must not leave compilers
+        # running in the worker sessions either.
+        try:
+            _terminate_pool(pool, task_pids)
+        finally:
+            if manager is not None:
+                manager.shutdown()
 
     # Print summary
     if failed_tasks:
         timeout_count = sum(1 for _, reason in failed_tasks if reason == "timeout")
-        crash_count = len(failed_tasks) - timeout_count
+        build_timeout_count = sum(
+            1 for _, reason in failed_tasks if reason == "build timeout"
+        )
+        crash_count = len(failed_tasks) - timeout_count - build_timeout_count
         summary = (
             f"\n{'=' * 60}\n"
             f"Tuning Summary:\n"
@@ -1021,6 +1136,7 @@ def mp_tuner(
             f"  Successful: {len(rets) - len(failed_tasks)}\n"
             f"  Failed: {len(failed_tasks)}\n"
             f"    - Timeouts (GPU hang): {timeout_count}\n"
+            f"    - Build timeouts (stuck JIT build): {build_timeout_count}\n"
             f"    - Crashes (memory fault): {crash_count}\n"
             f"{'=' * 60}"
         )
