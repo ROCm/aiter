@@ -17,6 +17,9 @@ _MXMOE_G1_FLAG_TOKENS = {
     "SITUV2",
     "SWIGLU",
     "W2",
+    # GEMM1 rounds the activation to bf16 before its fused MX quant and scales
+    # the gate by alpha before exp2, as the two-stage path does (MXFP4 output).
+    "BF16Q",
 }
 _MXMOE_G2_FLAG_TOKENS = {"NT", "ATOMIC", "F4OUT", "CSHUFFLE"}
 _MXMOE_NUMERIC_RE = re.compile(r"^([A-Z]+)(\d+)$")
@@ -58,7 +61,7 @@ _FLYDSL_V2_GEMM2_RE = re.compile(
     r"^flydsl_moe2_layout_a(?P<a>\w+?)_w(?P<b>\w+?)_(?P<out>\w+?)_"
     r"t(?P<tm>\d+)x(?P<tn>\d+)x(?P<tk>\d+)_(?P<epilog>atomic|reduce|scatter)"
     r"(?P<persist>_persist)?(?P<nt>_nt)?(?:_sbm(?P<sbm>\d+))?"
-    r"(?P<bf16lds>_bf16lds)?(?:_sp(?P<sp>\d+))?$"
+    r"(?P<bf16lds>_bf16lds)?(?:_sp(?P<sp>\d+))?(?P<ldspa>_ldspa)?$"
 )
 
 
@@ -109,6 +112,9 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
     parsed = _tokenize_mxfp4_kname(kname, 1, _MXMOE_G1_FLAG_TOKENS)
     nums, flags = parsed["nums"], parsed["flags"]
     act = "situv2" if "SITUV2" in flags else ("swiglu" if "SWIGLU" in flags else "silu")
+    if "BF16Q" in flags and (act != "swiglu" or "FP8OUT" in flags):
+        # Defined and tested only for SwiGLU with MXFP4 output.
+        raise ValueError(f"{kname}: _bf16q needs _swiglu and MXFP4 output")
     return {
         "BM": nums["BM"],
         "BN": nums["BN"],
@@ -124,6 +130,7 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
         "act": act,
         "num_waves": 2 if "W2" in flags else 4,
         "k_wave": nums.get("k_wave", 1),
+        "bf16_act_quant": "BF16Q" in flags,
     }
 
 
@@ -174,6 +181,15 @@ def _parse_flydsl_v2_gemm2_kernel_cached(name):
     m = _FLYDSL_V2_GEMM2_RE.match(name or "")
     if not m:
         return None
+    if m.group("ldspa") and (
+        m.group("a") != "fp4"
+        or m.group("out") != "bf16"
+        or m.group("epilog") != "scatter"
+    ):
+        # get_flydsl_stage2_v2_kernels makes _ldspa only for these; others are untested.
+        raise ValueError(
+            f"{name}: _ldspa needs an fp4 activation, a bf16 output and the scatter epilogue"
+        )
     return {
         "a_dtype": m.group("a"),
         "b_dtype": m.group("b"),
@@ -187,6 +203,8 @@ def _parse_flydsl_v2_gemm2_kernel_cached(name):
         "sort_block_m": int(m.group("sbm")) if m.group("sbm") else 0,
         "bf16_lds": True if m.group("bf16lds") else None,
         "spart": int(m.group("sp")) if m.group("sp") else None,
+        # _ldspa: the scatter epilogue writes C through LDS with 16-byte nt stores.
+        "scatter_lds_pairs": bool(m.group("ldspa")),
     }
 
 

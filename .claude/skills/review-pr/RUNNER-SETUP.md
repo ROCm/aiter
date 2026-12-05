@@ -16,6 +16,8 @@ Install the runner on a **data volume with room to spare**, not `$HOME` or `/`: 
 checks out the repo and builds two worktrees (~180 MB apiece) under the runner's `_work`, and
 a box whose root fs fills up will fail mid-review. Register with the labels `box308`.
 
+To serve several reviews in parallel, register several agents — see section 7.
+
 ## 2. Box config via the runner `.env` (loaded into every job)
 
 The workflow's review step sets no environment on purpose, so the box-specific config lives in
@@ -33,9 +35,9 @@ Optional, and worth knowing before you change one: the review's time budget. A f
 names whichever of these is the one that actually helps, so follow the message rather than
 guessing.
 
-    AITER_AGENT_TIMEOUT=2400   # per agent attempt (40 min). Raising it past the budget below
+    AITER_AGENT_TIMEOUT=3300   # per agent attempt (55 min). Raising it past the budget below
                                #   makes the budget refuse to start attempts SOONER, not later.
-    AITER_RUN_BUDGET=6000      # whole run (100 min), counted from the start of run_one.sh and
+    AITER_RUN_BUDGET=6900      # whole run (115 min), counted from the start of run_one.sh and
                                #   shared by fetch, worker and refuter. Must stay under the
                                #   review job's `timeout-minutes` (120) -- check_prompts.py
                                #   asserts this, because a run killed at the job cap dies with
@@ -97,3 +99,33 @@ and a refuter timeout still publishes the card only by admitting it. Run it dire
 guard broke:
 
     bash .claude/skills/review-pr/selftest.sh
+
+## 7. Scaling to N parallel reviews (a runner pool)
+
+One agent serves one review at a time, and GitHub Actions parallelises across a pool by itself:
+every agent registered with the same labels picks up queued `review` jobs as it frees, so N
+agents review N PRs concurrently with no workflow change. The per-PR `concurrency` group still
+serialises repeat reviews of the same PR, which is correct — two reviews of one PR must not
+interleave.
+
+To run N lanes:
+
+1. Register N agents, each in its own directory on the data volume (each agent checks out the
+   repo and builds its worktrees under its own `_work`), all with the label `box308`. The
+   systemd unit `svc.sh` writes embeds the agent directory, so N installs do not collide.
+2. Copy the `.env` (section 2) into each agent directory — the runner reads `<agent-dir>/.env`
+   per agent, so a missing one shows up as reviews that fail on that lane only.
+3. Set the repo variable `AITER_REVIEW_LANES` to N. The queue gate divides its wait by this
+   count; a var left at 1 while N agents serve quotes every requester an N-times-too-long wait
+   and refuses work N times too early — silently, from the day the second agent is registered.
+4. Re-run `preflight.sh` — it checks every agent's service, not just one.
+
+Capacity, before adding lanes: each concurrent review holds one request slot on the model
+endpoint (the worker and the refuter run one at a time), so N lanes must fit the endpoint's
+concurrency with headroom — and watch the endpoint's own queue depth as lanes are added,
+because a saturated endpoint slows every lane at once. Disk grows linearly too: each agent's
+`_work` holds its own checkout and worktrees.
+
+The lanes are isolated by construction: each agent checks out under its own `_work`, the review
+scratch is `mktemp`-unique, and the stale-worktree sweep only removes worktrees idle for over a
+day — and a review is bounded by its 2-hour job cap.
