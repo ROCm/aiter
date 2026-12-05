@@ -325,6 +325,7 @@ def _worker_mxfp8(rank, port):
     dist.init_process_group("gloo", rank=rank, world_size=WORLD)
     group = dist.group.WORLD
     from aiter import dtypes
+    from aiter.test_common import checkAllclose
     from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduceRMSNorm
     from aiter.ops.quant import per_1x32_mx_quant_hip
 
@@ -411,15 +412,24 @@ def _worker_mxfp8(rank, port):
             graph.replay()
             torch.cuda.synchronize()
             for name, got, want in zip(("codes", "scales", "residual_out"), mx, ref):
-                d = (got.view(torch.uint8) != want.view(torch.uint8)).sum().item()
-                if d:
-                    bad.append((rows, it, name, d))
+                # the bytes, exactly: uint8 views as fp32, zero tolerance
+                err = checkAllclose(
+                    got.view(torch.uint8).float(),
+                    want.view(torch.uint8).float(),
+                    rtol=0,
+                    atol=0,
+                    tol_err_ratio=0,
+                    msg=f"rank {rank} rows {rows} replay {it} {name}",
+                    printLog=False,
+                )
+                if err:
+                    bad.append((rows, it, name, err))
         assert mx[0].dtype == dtypes.fp8 and mx[0].shape == (rows, HIDDEN)
         assert mx[1].dtype == dtypes.fp8_e8m0 and mx[1].shape == (rows, HIDDEN // 32)
     eng.close()
     dist.barrier(group)
     dist.destroy_process_group()
-    assert not bad, f"rank {rank}: (rows, replay, output, bytes differing) {bad}"
+    assert not bad, f"rank {rank}: (rows, replay, output, mismatch ratio) {bad}"
 
 
 @pytest.mark.skipif(
