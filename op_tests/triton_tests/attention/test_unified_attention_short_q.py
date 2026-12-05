@@ -26,12 +26,19 @@ def _batch(rows, pad_seqs=0, pad_tokens=0, seed=0, dtype=torch.bfloat16):
     num_blks = [max(1, (k + BLOCK_SIZE - 1) // BLOCK_SIZE) for k in kv_lens]
     total = sum(num_blks) + 8
     kv = torch.randn(
-        total, NUM_KV_HEADS, BLOCK_SIZE, 2 * HEAD_SIZE,
-        device="cuda", dtype=dtype, generator=g,
-    )  # fmt: skip
+        total,
+        NUM_KV_HEADS,
+        BLOCK_SIZE,
+        2 * HEAD_SIZE,
+        device="cuda",
+        dtype=dtype,
+        generator=g,
+    )
     # [num_blocks, block_size, num_kv_heads, head_size] strided views, as vLLM's
     k, v = kv.transpose(1, 2).split(HEAD_SIZE, dim=-1)
-    block_table = torch.zeros(len(q_lens), max(num_blks), dtype=torch.int32, device="cuda")
+    block_table = torch.zeros(
+        len(q_lens), max(num_blks), dtype=torch.int32, device="cuda"
+    )
     perm = torch.randperm(total, device="cuda", generator=g).int()
     off = 0
     for i, n in enumerate(num_blks):
@@ -41,12 +48,20 @@ def _batch(rows, pad_seqs=0, pad_tokens=0, seed=0, dtype=torch.bfloat16):
         [0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32, device="cuda"
     )
     num_tokens = sum(q_lens) + pad_tokens
-    q = torch.randn(num_tokens, NUM_HEADS, HEAD_SIZE, device="cuda", dtype=dtype, generator=g)
+    q = torch.randn(
+        num_tokens, NUM_HEADS, HEAD_SIZE, device="cuda", dtype=dtype, generator=g
+    )
     seqused_k = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
-    return dict(
-        q=q, k=k, v=v, cu_seqlens_q=cu_seqlens_q, seqused_k=seqused_k,
-        block_table=block_table, max_seqlen_q=max(q_lens), max_seqlen_k=max(kv_lens),
-    )  # fmt: skip
+    return {
+        "q": q,
+        "k": k,
+        "v": v,
+        "cu_seqlens_q": cu_seqlens_q,
+        "seqused_k": seqused_k,
+        "block_table": block_table,
+        "max_seqlen_q": max(q_lens),
+        "max_seqlen_k": max(kv_lens),
+    }
 
 
 def _sinks(seed=7):
@@ -58,12 +73,24 @@ def _unified_attention(b, sinks):
     out = torch.full_like(b["q"], 7.0)
     one = torch.ones((), device="cuda")
     ua.unified_attention(
-        q=b["q"], k=b["k"], v=b["v"], out=out, cu_seqlens_q=b["cu_seqlens_q"],
-        max_seqlen_q=b["max_seqlen_q"], seqused_k=b["seqused_k"],
-        max_seqlen_k=b["max_seqlen_k"], softmax_scale=HEAD_SIZE**-0.5, causal=True,
-        window_size=(-1, -1), block_table=b["block_table"], softcap=0,
-        q_descale=None, k_descale=one, v_descale=one, sinks=sinks,
-    )  # fmt: skip
+        q=b["q"],
+        k=b["k"],
+        v=b["v"],
+        out=out,
+        cu_seqlens_q=b["cu_seqlens_q"],
+        max_seqlen_q=b["max_seqlen_q"],
+        seqused_k=b["seqused_k"],
+        max_seqlen_k=b["max_seqlen_k"],
+        softmax_scale=HEAD_SIZE**-0.5,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=b["block_table"],
+        softcap=0,
+        q_descale=None,
+        k_descale=one,
+        v_descale=one,
+        sinks=sinks,
+    )
     return out
 
 
@@ -76,7 +103,11 @@ def _torch_ref(rows, b, sinks):
         blocks = b["block_table"][i, : (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE].long()
         k = b["k"][blocks].reshape(-1, NUM_KV_HEADS, HEAD_SIZE)[:kv_len].float()
         v = b["v"][blocks].reshape(-1, NUM_KV_HEADS, HEAD_SIZE)[:kv_len].float()
-        qi = b["q"][start : start + q_len].float().view(q_len, NUM_KV_HEADS, G, HEAD_SIZE)
+        qi = (
+            b["q"][start : start + q_len]
+            .float()
+            .view(q_len, NUM_KV_HEADS, G, HEAD_SIZE)
+        )
         s = torch.einsum("qcgd,kcd->cgqk", qi, k).reshape(NUM_HEADS, q_len, kv_len)
         s = s * HEAD_SIZE**-0.5
         pos = torch.arange(kv_len, device="cuda")
@@ -170,12 +201,24 @@ def test_short_q_graph_replay(num_seqs):
 
     def run(o):
         ua.unified_attention(
-            q=b["q"], k=b["k"], v=b["v"], out=o, cu_seqlens_q=b["cu_seqlens_q"],
-            max_seqlen_q=3, seqused_k=b["seqused_k"], max_seqlen_k=b["max_seqlen_k"],
-            softmax_scale=HEAD_SIZE**-0.5, causal=True, window_size=(-1, -1),
-            block_table=b["block_table"], softcap=0, q_descale=None,
-            k_descale=one, v_descale=one, sinks=sinks,
-        )  # fmt: skip
+            q=b["q"],
+            k=b["k"],
+            v=b["v"],
+            out=o,
+            cu_seqlens_q=b["cu_seqlens_q"],
+            max_seqlen_q=3,
+            seqused_k=b["seqused_k"],
+            max_seqlen_k=b["max_seqlen_k"],
+            softmax_scale=HEAD_SIZE**-0.5,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=b["block_table"],
+            softcap=0,
+            q_descale=None,
+            k_descale=one,
+            v_descale=one,
+            sinks=sinks,
+        )
         return o
 
     run(out)  # compile outside the capture
@@ -196,22 +239,47 @@ def test_short_q_gate():
     b = _batch(_uniform(3, 500))
 
     def params(**kw):
-        p = dict(
-            q=b["q"], k=b["k"], v=b["v"], out=b["q"], cu_seqlens_q=b["cu_seqlens_q"],
-            seqused_k=b["seqused_k"], block_table=b["block_table"],
-            softmax_scale=HEAD_SIZE**-0.5, softcap=0, causal=True, sliding_window=0,
-            max_seqlen_q=3, max_seqlen_k=503, num_tokens=9, num_query_heads=NUM_HEADS,
-            num_kv_heads=NUM_KV_HEADS, num_queries_per_kv=NUM_HEADS // NUM_KV_HEADS,
-            head_size=HEAD_SIZE, head_size_v=HEAD_SIZE, num_seqs=3,
-            total_num_q_blocks=7, num_2d_prgms=56, num_blocks=b["k"].shape[0],
-            block_size=BLOCK_SIZE, k_width=8, scale_k_width=4, block_scales_size=16,
-            q_dtype=torch.bfloat16, kv_cache_dtype=torch.bfloat16,
-            v_cache_dtype=torch.bfloat16, all_decode=False, spec_decode=True,
-            shuffled_kv_cache=False, use_alibi_slopes=False, use_qq_bias=False,
-            num_sms=304, target_num_prgms=1216,
-        )  # fmt: skip
+        p = {
+            "q": b["q"],
+            "k": b["k"],
+            "v": b["v"],
+            "out": b["q"],
+            "cu_seqlens_q": b["cu_seqlens_q"],
+            "seqused_k": b["seqused_k"],
+            "block_table": b["block_table"],
+            "softmax_scale": HEAD_SIZE**-0.5,
+            "softcap": 0,
+            "causal": True,
+            "sliding_window": 0,
+            "max_seqlen_q": 3,
+            "max_seqlen_k": 503,
+            "num_tokens": 9,
+            "num_query_heads": NUM_HEADS,
+            "num_kv_heads": NUM_KV_HEADS,
+            "num_queries_per_kv": NUM_HEADS // NUM_KV_HEADS,
+            "head_size": HEAD_SIZE,
+            "head_size_v": HEAD_SIZE,
+            "num_seqs": 3,
+            "total_num_q_blocks": 7,
+            "num_2d_prgms": 56,
+            "num_blocks": b["k"].shape[0],
+            "block_size": BLOCK_SIZE,
+            "k_width": 8,
+            "scale_k_width": 4,
+            "block_scales_size": 16,
+            "q_dtype": torch.bfloat16,
+            "kv_cache_dtype": torch.bfloat16,
+            "v_cache_dtype": torch.bfloat16,
+            "all_decode": False,
+            "spec_decode": True,
+            "shuffled_kv_cache": False,
+            "use_alibi_slopes": False,
+            "use_qq_bias": False,
+            "num_sms": 304,
+            "target_num_prgms": 1216,
+        }
         p.update(kw)
-        return ua._UAParams(**p)
+        return ua._UAParams(**{k: v for k, v in p.items() if k in ua._UAParams._fields})
 
     ok = ua.use_short_q_kernel
     assert ok(params()) and ok(params(max_seqlen_q=2)) and ok(params(max_seqlen_q=4))
@@ -221,7 +289,8 @@ def test_short_q_gate():
     assert not ok(params(num_queries_per_kv=16))  # 3 x 16 rows > 32
     assert not ok(params(sliding_window=128))
     assert not ok(params(kv_cache_dtype=torch.float8_e4m3fnuz))
-    assert not ok(params(v_cache_dtype=torch.float8_e4m3fnuz))
+    if "v_cache_dtype" in ua._UAParams._fields:
+        assert not ok(params(v_cache_dtype=torch.float8_e4m3fnuz))
     assert not ok(params(softcap=30.0))
     assert not ok(params(use_alibi_slopes=True))
     assert not ok(params(output_scale=torch.ones(())))

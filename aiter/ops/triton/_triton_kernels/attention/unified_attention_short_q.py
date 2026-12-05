@@ -77,7 +77,8 @@ def kernel_unified_attention_short_q(
     Q = tl.load(query_ptr + q_offset, mask=row_mask[:, None], other=0.0)
 
     M = tl.full([BLOCK_M], float("-inf"), tl.float32)
-    if USE_SINKS:
+    # nested: a constexpr-False USE_SINKS must not compile the load at all
+    if USE_SINKS:  # noqa: SIM102
         if segm_idx == 0:
             M = tl.load(sink_ptr + query_head).to(tl.float32) * RCP_LN2
     L = tl.full([BLOCK_M], 1.0, tl.float32)
@@ -134,7 +135,9 @@ def kernel_unified_attention_short_q(
             other=0.0,
         )
         S = tl.dot(Q, tl.trans(K)) * qk_scale
-        S = tl.where(pos[None, :] <= (context_len + query_pos)[:, None], S, float("-inf"))
+        S = tl.where(
+            pos[None, :] <= (context_len + query_pos)[:, None], S, float("-inf")
+        )
         m_j = tl.maximum(M, tl.max(S, axis=1))
         m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
         P = tl.math.exp2(S - m_j[:, None])
