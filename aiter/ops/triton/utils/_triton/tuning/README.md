@@ -96,7 +96,7 @@ The plan prints the class. Each class narrows the space:
 | Class | Rule | Where |
 | --- | --- | --- |
 | Compute bound | BLOCK_SIZE_M and BLOCK_SIZE_N of 128 or more, halved while that leaves fewer tiles than the device has CUs; BLOCK_SIZE_K of 32 or more (a smaller dimension keeps its largest tile) | shape filters |
-| Compute bound | num_warps 4 and 8, waves_per_eu 1 and 2, NUM_KSPLIT 1 | shape filters |
+| Compute bound | num_warps 2, 4 and 8, waves_per_eu 1 and 2, NUM_KSPLIT 1 | shape filters |
 | Near compute bound | the compute-bound rules, but every BLOCK_SIZE_M and every waves_per_eu | shape filters |
 | Memory bound | num_warps 4 or less | shape filters |
 | Memory bound | no NUM_BUFFERS 2 when one split has more than 3 K tiles and the same config with 3 or more buffers is also swept (a pinned NUM_BUFFERS, or a kernel variant that only allows 2 buffers, keeps it) | "shallow NUM_BUFFERS", after the other per-config rules |

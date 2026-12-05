@@ -69,13 +69,13 @@ PEAKS = {
 }
 # CUs of a full device, when the planner cannot read them from the device
 DEFAULT_CU_NUM = {"gfx1250": 256, "gfx950": 256, "gfx942": 304}
-# A compute-bound shape sweeps large tiles, 4 or 8 warps, low waves_per_eu and no split-K. The
+# A compute-bound shape sweeps large tiles, 2, 4 or 8 warps, low waves_per_eu and no split-K. The
 # M/N tile floor is halved while it leaves fewer tiles than the device has CUs. A shape below
 # RIDGE_MARGIN x the ridge is near compute bound: it keeps every BLOCK_SIZE_M and waves_per_eu.
 RIDGE_MARGIN = 1.5
 COMPUTE_BOUND_MIN_BLOCK_MN = 128
 COMPUTE_BOUND_MIN_BLOCK_K = 32
-COMPUTE_BOUND_NUM_WARPS = (4, 8)
+COMPUTE_BOUND_NUM_WARPS = (2, 4, 8)
 COMPUTE_BOUND_MAX_WAVES_PER_EU = 2
 # A memory-bound shape sweeps at most 4 warps, NUM_BUFFERS 2 only for a short K loop of one
 # split (or when no deeper pipeline of the same config is swept), and only configs with enough
@@ -206,7 +206,7 @@ def filter_by_shape(
     Block sizes above the next power of two of their dimension are dropped unless
     allow_oversized_tiles. K is the logical K: the fp4 kernels also count BLOCK_SIZE_K in
     elements. NUM_KSPLIT values that do not divide K are always dropped. bound is bound_class:
-    a compute-bound shape keeps only large tiles, 4 or 8 warps, low waves_per_eu and no
+    a compute-bound shape keeps only large tiles, 2, 4 or 8 warps, low waves_per_eu and no
     split-K (min_block_mn is its M/N tile floor); a near compute-bound shape keeps every
     BLOCK_SIZE_M and waves_per_eu; a memory-bound shape keeps at most
     MEMORY_BOUND_MAX_NUM_WARPS warps.
