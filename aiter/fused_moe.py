@@ -1371,7 +1371,12 @@ def _fused_moe_impl(
                     f"(gfx={get_gfx()!r})"
                 ),
             ),
-            (bias1 is not None or bias2 is not None, "per-expert bias"),
+            # The FlyDSL a16w4 stages add the bias for Swiglu; SiTUv2 calls get no
+            # bias from fused_moe_2stages, so they would run without it.
+            (
+                _is_a16w4_situv2 and (bias1 is not None or bias2 is not None),
+                "per-expert bias",
+            ),
             (expert_mask is not None, "expert-parallel masking"),
             (
                 not (isShuffled and isG1U1 and not doweight_stage1),

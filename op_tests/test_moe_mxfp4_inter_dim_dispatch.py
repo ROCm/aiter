@@ -510,6 +510,50 @@ def test_fused_moe_2stages_selects_by_block_size(
     assert len(_a16w4_discards(warnings)) == n_discards
 
 
+# A Swiglu a16w4 call whose inter_dim CK-Tile cannot take runs the FlyDSL a16w4
+# kernels, which add the per-expert bias. SiTUv2 gets no bias from fused_moe_2stages,
+# so fused_moe still refuses that call.
+@_SKIP
+@pytest.mark.parametrize(
+    ("activation", "reaches_lookup"),
+    [(ActivationType.Swiglu, True), (ActivationType.Situv2, False)],
+    ids=["swiglu", "situv2"],
+)
+def test_fused_moe_rerouted_a16w4_bias(monkeypatch, activation, reaches_lookup):
+    experts, topk, model_dim, inter_dim = 4, 2, 256, 384
+    seen = []
+
+    def lookup(*args, **kwargs):
+        seen.append((kwargs["has_stage1_bias"], kwargs["has_stage2_bias"]))
+        raise _Lookup
+
+    monkeypatch.setattr(fused_moe_module, "get_2stage_cfgs", lookup)
+    monkeypatch.setattr(fused_moe_module, "get_gfx", lambda: "gfx950")
+    hidden, w1, w2, weights, ids = _a16w4_call_tensors(
+        experts=experts, topk=topk, model_dim=model_dim, inter_dim=inter_dim
+    )
+    raised = (
+        pytest.raises(_Lookup)
+        if reaches_lookup
+        else pytest.raises(NotImplementedError, match="per-expert bias")
+    )
+    with raised:
+        fused_moe_module._fused_moe_impl(
+            hidden,
+            w1,
+            w2,
+            weights,
+            ids,
+            activation=activation.value,
+            quant_type=QuantType.per_1x32.value,
+            dtype=dtypes.bf16,
+            quant_dtype_a=dtypes.bf16,
+            bias1=torch.zeros((experts, 2 * inter_dim), dtype=torch.float32),
+            bias2=torch.zeros((experts, model_dim), dtype=torch.float32),
+        )
+    assert seen == ([(True, True)] if reaches_lookup else [])
+
+
 @_SKIP
 def test_cktile_stage2_rejects_unsafe_mxfp4_shape(monkeypatch):
     monkeypatch.setattr(
