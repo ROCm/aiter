@@ -624,7 +624,10 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
     // the mainloop has no SGPR to spare.
     int sfa_end = scale_k_groups * stride_sfa - row;
     asm volatile("" : "+v"(sfa_end));
-    const unsigned sfa_last_bytes = load_x_scale_last_bytes(g_sfa, sfa_end);
+    // Only the last M tile of an M that is not a multiple of four has such a
+    // dword; every other tile skips the patch on a uniform branch.
+    const bool sfa_tail = (m & 3) != 0 && row + T::B_M > m;
+    const unsigned sfa_last_bytes = sfa_tail ? load_x_scale_last_bytes(g_sfa, sfa_end) : 0u;
 
     // Scale_A Global to VGPR
     auto load_sfa_values = [&](int panel_k_begin, auto& sfa_values) { // K<= 8192 panel_k_begin = 0
@@ -639,7 +642,7 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
                 const int offset = sfa_gmem_offsets[pass] + gsfa_offset(panel_k_begin);
                 if (row + scale_row < m)
                     sfa_values[pass] = load<T::VEC_SCALE_A>(g_sfa, offset);
-                patch_x_scale_tail<T::VEC_SCALE_A>(sfa_values[pass], offset, sfa_end, sfa_last_bytes);
+                if (sfa_tail) patch_x_scale_tail<T::VEC_SCALE_A>(sfa_values[pass], offset, sfa_end, sfa_last_bytes);
             }
         });
     };
