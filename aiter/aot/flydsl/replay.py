@@ -23,16 +23,18 @@ A module provides
   from elsewhere (``args`` is None for the defaults).
 - ``replay(job)``: build the caller's inputs and call the public entry.
 - ``describe(job) -> str``: one line naming the job in the log.
-- optionally ``probe_jobs(path) -> list[job]``, jobs marked ``probe_only``
-  for the sizes that rows of other backends serve, which only a replay that
-  fills the AOT cache alone visits (``--entries-only``),
-  ``config_env(csv_paths)``, the environment that points the
-  runtime's tuned-config lookups at the given tables,
-  ``configure(parser)`` for options of its own, ``SCAN_ARCHS``, the archs
-  whose jobs have their sizes identified, ``scan_sizes(job, low)``, the
-  sizes of a job's range to identify there (default: every one), and
-  ``REFUSALS``, the limits the runtime meets at sizes inside a row's range
-  (all below).
+- optionally:
+
+  - ``probe_jobs(path) -> list[job]``: jobs marked ``probe_only`` for the
+    sizes that rows of other backends serve, which only a replay that fills
+    the AOT cache alone visits (``--entries-only``);
+  - ``config_env(csv_paths)``: the environment that points the runtime's
+    tuned-config lookups at the given tables;
+  - ``configure(parser)`` for options of its own, ``SCAN_ARCHS``, the archs
+    whose jobs have their sizes identified, ``scan_sizes(job, low)``, the
+    sizes of a job's range to identify there (default: every one), and
+    ``REFUSALS``, the limits the runtime meets at sizes inside a row's range
+    (all below).
 
 Its ``python -m`` entry is :func:`main`, and ``setup.py``'s build runs
 :func:`run_default`. Both run one process per target arch (``replay_env``),
@@ -430,8 +432,10 @@ def _entry_identifier(module: Any, job: dict) -> Iterator:
         with requested_entries() as entries:
             try:
                 module.replay({**job, "m": size})
-            except (GpuRuntimeReached, ReplayHookBroken):
-                raise  # a gap of the dry run, as in replay_job: no outcome
+            except (GpuRuntimeReached, ReplayHookBroken) as error:
+                # A gap of the dry run, as in replay_job: never another
+                # backend's call, so the size fails (``_unidentified``).
+                return type(error).__name__, str(error)
             except Exception as error:  # noqa: BLE001
                 # As in replay_job: a call the runtime handed to another
                 # backend, whose launch the dry run cannot carry out, has no
@@ -875,13 +879,13 @@ def main(module_name: str, description: str) -> None:
     """The command line of a replaying AOT module: ``--csv`` (tuned tables,
     default ``DEFAULT_CSVS``), ``--check`` (compile nothing; fail on any
     kernel the cache lacks), ``--only`` (the jobs with some cells),
-    ``--cu-num`` (the jobs of a device with that CU count) and
+    ``--cu-num`` (the jobs of a device with that CU count),
     ``--entries-only`` (fill the AOT cache alone, without a second trace of
-    a kernel that is built or a trace of a size below a row), which the runtime's
-    warm-up of an op or of a tuned shape runs with
-    (``aiter.ops.flydsl.aot_warm_up``), the
-    module's own options (``configure(parser)``) and the internal ``--arch``
-    a per-arch replay process runs with. The per-arch processes get the same
+    a kernel that is built or a trace of a size below a row; what the
+    runtime's warm-up of an op or of a tuned shape runs with,
+    ``aiter.ops.flydsl.aot_warm_up``), the module's own options
+    (``configure(parser)``) and the internal ``--arch`` a per-arch replay
+    process runs with. The per-arch processes get the same
     command line, plus ``--arch``."""
     from aiter_worker_limits import adopt_legacy_max_jobs
 
@@ -946,6 +950,15 @@ def main(module_name: str, description: str) -> None:
     if args.cu_num is not None:
         jobs = [job for job in jobs if int(job.get("cu_num") or 0) == args.cu_num]
     jobs = _only(jobs, args.only)
+    if args.only and not jobs:
+        # Not an error, but a replay that was asked for a shape and builds
+        # nothing should say so.
+        print(
+            f"[aiter] FlyDSL {module.LABEL} replay: no job has "
+            f"{' '.join(args.only)}"
+            + (f" for {args.cu_num} CUs" if args.cu_num is not None else ""),
+            flush=True,
+        )
 
     if args.arch:
         # args.arch is the exact requested target; keep rows whose tuned arch

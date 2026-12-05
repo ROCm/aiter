@@ -28,24 +28,25 @@ def _tuned_shapes(tuned_file: str) -> dict:
             k = int(float(row.get("K") or row["k"]))
         except (KeyError, TypeError, ValueError):
             continue
-        cells = tuple(sorted((c, v or "") for c, v in row.items() if c != "M"))
+        # A ragged row has a None column (its extra cells) and None cells.
+        cells = tuple(
+            sorted((c, v or "") for c, v in row.items() if c not in (None, "M"))
+        )
         shapes.setdefault((n, k), set()).add(cells)
     return shapes
 
 
-@functools.lru_cache(maxsize=64)
 def _replay_table(tuned_file: str):
-    """The FlyDSL replay table (``aiter.aot.flydsl.gemm.TABLES``) a tuned
-    file belongs to, or None. By name first: ``table_of`` names every table's
-    runtime file, which merges the per-model files of tables this process
-    may never read, so its answer is kept."""
+    """The FlyDSL replay table (``aiter.aot.flydsl.gemm.TABLES``) whose name
+    a tuned file's name holds, the longest that matches, or None: the merged
+    table the runtime reads, and a model's own, carry it. (Not
+    ``gemm.table_of``, which also asks each table for its runtime file: that
+    merges the per-model files of tables this process may never read.)"""
     from aiter.aot.flydsl import gemm
 
     base = os.path.basename(tuned_file)
     named = [table for table in gemm.TABLES if table.name in base]
-    if named:
-        return max(named, key=lambda table: len(table.name))
-    return gemm.table_of(tuned_file)
+    return max(named, key=lambda table: len(table.name), default=None)
 
 
 def _has_tuned_rows(
@@ -57,6 +58,7 @@ def _has_tuned_rows(
     them. A shape tuned for another device, or one whose rows here are all of
     other backends, would only make the lookup wait for a replay that builds
     nothing."""
+    from aiter.aot.flydsl import gemm
     from aiter.aot.flydsl.replay import cell_matches
     from aiter.jit.utils.build_targets import base_gfx_arch
 
@@ -70,7 +72,12 @@ def _has_tuned_rows(
         row_gfx = row.get("gfx") or ""
         if row_gfx and base_gfx_arch(row_gfx) != base_gfx_arch(gfx):
             return False
-        return cell_matches(row.get("cu_num"), str(cu_num))
+        # As the replay reads it: a table without the column was tuned on a
+        # full part (``gemm._DEFAULT_CU_NUM``).
+        try:
+            return int(float(row.get("cu_num") or gemm._DEFAULT_CU_NUM)) == cu_num
+        except ValueError:
+            return False
 
     return any(
         flydsl(row)
@@ -82,6 +89,8 @@ def _has_tuned_rows(
 
 # (tuned_file, gfx, cu_num, shape) whose warm-up is settled for this process.
 _WARMED_SHAPES: set = set()
+# Tuned files whose warm-up raised: reported once, not at every shape.
+_WARM_UP_ERRORS: set = set()
 
 
 def warm_up_tuned_shape(
@@ -102,7 +111,7 @@ def warm_up_tuned_shape(
     this at every M, so a settled shape returns at once, and a thread that
     meets a shape being warmed up waits for it; nothing here raises into a
     lookup."""
-    if os.environ.get("AITER_FLYDSL_AOT_WARM_UP") != "1":
+    if os.environ.get("AITER_FLYDSL_AOT_WARM_UP", "").strip() != "1":
         return
     cells = {name: str(value) for name, value in cells.items()}
     shape = (tuned_file, int(n), int(k), gfx, cu_num, tuple(sorted(cells.items())))
@@ -114,6 +123,9 @@ def warm_up_tuned_shape(
         from .flydsl import aot_warm_up
         from .flydsl.aot_cache import _cu_num, _target_arch
 
+        # Off for now (a prebuild, a tuner): nothing to read the table for.
+        if not aot_warm_up.enabled():
+            return
         table = _replay_table(tuned_file)
         arch, cu = _target_arch(), _cu_num()
         if (
@@ -137,10 +149,12 @@ def warm_up_tuned_shape(
             # builds off after aiter is imported): a later lookup asks again.
             settled = outcome is not None and outcome != aot_warm_up.OFF
     except Exception as error:  # noqa: BLE001  e.g. FlyDSL is not installed
-        logger.warning(
-            f"FlyDSL AOT warm-up of N={n} K={k} in {tuned_file} skipped: "
-            f"{type(error).__name__}: {error}"
-        )
+        if tuned_file not in _WARM_UP_ERRORS:
+            _WARM_UP_ERRORS.add(tuned_file)
+            logger.warning(
+                f"FlyDSL AOT warm-up of the shapes of {tuned_file} skipped: "
+                f"{type(error).__name__}: {error}"
+            )
         settled = True
     if settled:
         _WARMED_SHAPES.add(shape)

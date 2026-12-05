@@ -51,9 +51,10 @@ workers, half of the CPUs and at most 64
 process that serves, and a shape has some tens of kernels. A process that
 waits for another's replay goes on as soon as its own shape is stamped.
 
-``--entries-only`` builds what a build's replay builds, but tells the sizes
-between two jobs apart by the AOT entries they request, which takes the host
-code but no trace, and does not trace a kernel that is built again.
+``--entries-only`` builds what a build's replay builds (and, for a GEMM
+shape, what the M that rows of other backends serve fall back to), but tells
+the sizes between two jobs apart by the AOT entries they request, which takes
+the host code but no trace, and does not trace a kernel that is built again.
 
 A stamp in the cache directory records a warm-up that ran, under the
 toolchain fingerprint and a hash of the table, of the aiter sources a replay
@@ -73,9 +74,9 @@ removed or the stamp's inputs change. Launches build what they miss.
 
 Not warmed up: a prebuild, a replay process, a process that may not build at
 run time (``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``, the tuners), one that cannot
-write the cache directory (it logs a warning naming the prebuild to run), a
-device whose CU count is unknown, and a module with no job for the device's
-arch.
+write the cache directory (it logs a warning, which for a module names the
+prebuild to run), a device whose CU count is unknown, and a module with no
+job for the device's arch.
 """
 
 from __future__ import annotations
