@@ -186,6 +186,71 @@ another process building the same entry, as a prebuild does. Every shape a
 process meets adds an entry and a lock file: nothing deletes them, so clear
 the directory if it grows too big.
 
+**Warming an op up that no build prebuilds.** A build prebuilds the MoE and
+GEMM tables only. The planner, GDN, conv, FP8 attention, QKV front and
+unified attention replays run at first use instead
+(`aiter/ops/flydsl/aot_warm_up.py`). They are listed in
+`aiter/aot/flydsl/sources.py` (`WARM_UP_MODULES`), each with the caches it
+fills, the tuned table it replays and the archs of its job list. The first
+launch of a process that finds no entry on disk for one of those caches
+(`FlyDSLAotCache._warm_up`) runs the module's replay in a process of its own,
+in the worker pool a build's replay uses,
+
+```
+python -m aiter.aot.flydsl.<module> --arch <gfx> [--csv <table>] --entries-only --cu-num <cu>
+```
+
+waits for it, and looks the entry up again; a key the replay does not cover
+is built at its launch, as before. The serving process never enters
+`COMPILE_ONLY`. On unless `AITER_FLYDSL_AOT_WARM_UP=0`.
+
+- **What it builds.** The module's whole job list for this device, not only
+  what the launch asked for: the rows of its tuned table for this GPU's arch
+  and CU count (the table the runtime reads: the merged table of every model
+  by default, or a model's own when `AITER_CONFIG_*` names it), or, for a
+  module without a table, its own job list made for this device's CU count
+  (`--cu-num`). The CU count names the fingerprint directory, so entries
+  built for the largest device of an arch would not be found on a smaller
+  one. `--entries-only` builds what a build's replay builds, but tells the
+  sizes between two jobs apart by the AOT entries they request
+  (`aot_cache.requested_entries`: the host code runs, nothing is traced) and
+  does not trace a kernel that is built again.
+- **Once.** A stamp under `<fingerprint>/warm_up/` (keyed by the table's
+  contents, the aiter sources a replay runs and the variables the AOT caches
+  declare) lets later processes skip it. Processes take one file lock per
+  cache directory, so ranks that start together run one replay at a time,
+  each with the worker budget of a build (`AITER_MAX_JOBS` bounds it), and a
+  rank that waited finds the stamp. A rank waits for the lock no longer than
+  a replay may take, then leaves its launches to build what they miss.
+- **Failure.** A replay that fails or times out
+  (`AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`, 1800 s) logs a warning and leaves a
+  `.failed` file beside the stamp. A process started
+  `AITER_FLYDSL_AOT_WARM_UP_RETRY` seconds later (3600) runs it again, three
+  times in all (a failure that repeats is a job's, not the host's); after
+  that it is not run until the file is removed or the stamp's inputs change.
+  Nothing raises into a launch.
+- **The replay process** (`aot_warm_up_child.py`) is given this process's
+  `sys.path`, so it imports the same aiter, FlyDSL and torch, and ends with
+  this process from its start.
+- **Not warmed up.** A process that may not build at a launch; one that
+  cannot write the cache directory, which logs a warning naming the prebuild
+  to run; a device whose CU count cannot be read; a module whose job list is
+  for another arch (no replay is started).
+- **Unified attention** has no AOT cache: it asks at its first launch, and
+  its replay fills FlyDSL's own cache, where its stamp and lock are too
+  (`<FlyDSL cache>/aiter_warm_up/`). AOT mode `0` does not turn it off;
+  `FLYDSL_RUNTIME_ENABLE_CACHE=0`, which leaves nothing to keep, does.
+
+A server that must not stall on a first request calls
+`aiter.ops.flydsl.aot_warm_up.warm_up_all()` while it starts: it warms every
+one of these modules up at once and returns what each came to.
+`python -m aiter.ops.flydsl.aot_warm_up [module ...]` does the same from a
+shell on the device, and exits non-zero unless every module has its entries.
+`GPU_ARCHS=<gfx> python -m aiter.aot.flydsl.<module> --cu-num <cu>` prebuilds
+one where there is no device, e.g. for a read-only image, whose processes
+otherwise trace these ops on the JIT path; without `--cu-num` a module
+without a table builds for the largest device of its arch only.
+
 ### 4.1 Keys
 
 - **`key`** is chosen by the caller. Within one cache `name` it must
@@ -659,8 +724,8 @@ gives the same results on both paths for row- and column-major tensors.
 
 ### 5.5 gfx942 / gfx950: the planner, GDN, conv and FP8 attention replays
 
-The other replays a build runs (`aiter/aot/flydsl/common.py`, `AOT_MODULES`)
-precompile these launchers, which now launch through this cache on gfx942
+The replays no build runs (`aiter/aot/flydsl/sources.py`, `WARM_UP_MODULES`;
+they run at first use, §4) build these launchers, which now launch through this cache on gfx942
 and gfx950:
 
 | Replay | Arch | Cache | Launcher | How |
