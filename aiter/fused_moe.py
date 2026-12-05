@@ -101,6 +101,7 @@ from aiter.moev2.segments.defaults import (
 )
 from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
+    _a16w4_flydsl_row_takes_bias,
     _can_reroute_mxfp4_to_flydsl,
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
@@ -3254,22 +3255,26 @@ def get_2stage_cfgs(
                 f"activation {activation}; using default heuristics"
             )
         elif kn1.startswith("flydsl_moe1_abf16_") and (
-            has_stage1_bias
-            or has_stage2_bias
-            or gate_mode == GateMode.INTERLEAVE
+            gate_mode == GateMode.INTERLEAVE
             or gate_up_interleave is True
+            or (
+                (has_stage1_bias or has_stage2_bias)
+                and not _a16w4_flydsl_row_takes_bias(
+                    kn1, kn2, activation, has_stage2_bias
+                )
+            )
         ):
-            # The a16w4 FlyDSL stage 1 launches with w_layout="standard" and no
-            # bias argument for every activation (moe_kernels.py), and neither
-            # property is part of the row key, so the check covers every caller
-            # -- including non-Swiglu matches through the activation-disabled
-            # fallback. CK-Tile handles both, so these calls keep the route
-            # they had without a row.
+            # The a16w4 FlyDSL stage 1 launches with w_layout="standard" for every
+            # activation (moe_kernels.py), and a row takes a bias only as
+            # _a16w4_flydsl_row_takes_bias says. Neither property is part of the
+            # row key, so the check covers every caller -- including non-Swiglu
+            # matches through the activation-disabled fallback. CK-Tile handles
+            # both, so these calls keep the route they had without a row.
             cfg = None
             logger.warning(
                 "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "
-                "per-expert bias or interleaved gate/up weights; using default "
-                "heuristics"
+                "interleaved gate/up weights or a per-expert bias the row cannot "
+                "apply; using default heuristics"
             )
         elif kn1.startswith("flydsl_moe1_abf16_wfp4_") and activation not in (
             ActivationType.Swiglu,

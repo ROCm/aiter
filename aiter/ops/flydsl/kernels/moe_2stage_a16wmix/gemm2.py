@@ -11,6 +11,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
+    _global_f32_at,
     global_typed_ptr,
     lds_typed_ptr,
     lds_vec_load,
@@ -286,6 +287,7 @@ def _gemm2_body_a16w4(
     topk=1,
     dense=False,
     a_rows=None,
+    arg_bias=None,
 ):
     """a16w4/a16wi4/a16w16 stage2 body. K=inter_dim (contraction), N=model_dim (N_OUT).
 
@@ -295,6 +297,9 @@ def _gemm2_body_a16w4(
     ``dense=True`` is the shared-expert prologue. A is the shared bf16
     ``[a_rows, inter_dim]`` intermediate by token (a row past ``a_rows`` reads 0).
     ``arg_bq`` is the W2 of that expert. Each row adds into its token at weight 1.0.
+
+    ``arg_bias`` (optional) is the per-expert f32 bias ``[NE, N_OUT]``. It is added to
+    the GEMM result before the routing weight is applied.
     """
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
     elem_bytes = 2
@@ -411,6 +416,16 @@ def _gemm2_body_a16w4(
                     _mma(accm[mi][ni], a8, bb)
         gpu.barrier()
 
+    if const_expr(arg_bias is not None):
+        # One bias per lane and 16-column group: every row of the tile belongs to
+        # expert e, and both epilogs apply the routing weight after this.
+        _bias_col = e * fx.Int32(N_OUT) + by_n + n_tile_base + lane_mod_16
+        for ni in range_constexpr(num_acc_n):
+            _b = fx.Float32(_global_f32_at(arg_bias, _bias_col + fx.Int32(ni * 16)))
+            _b4 = Vec.from_elements([_b] * 4, fx.Float32)
+            for mi in range_constexpr(m_repeat):
+                accm[mi][ni].store(Vec(accm[mi][ni].load()) + _b4)
+
     gpu.barrier()
     lds_acc_base_i32 = fx.Int32(fx.ptrtoint(lds_raw_ptr))
     accm_v = [
@@ -492,6 +507,7 @@ def compile_gemm2_a16w4_port(
     shared_tile_m=None,
     shared_tile_k=None,
     shared_w_dtype="bf16",
+    enable_bias=False,
 ):
     """a16w4/a16wi4/a16w16 (bf16 intermediate A x mxfp4/int4/bf16 W2) stage2 builder.
 
@@ -518,6 +534,12 @@ def compile_gemm2_a16w4_port(
     output into every token at weight 1.0. The routed tiles follow in their usual
     order. The shared tile is ``shared_tile_m x shared_tile_n x shared_tile_k``; an
     unset value uses the routed BM or TILE_K. The LDS size is the larger of the two.
+
+    ``enable_bias=True`` adds the per-expert bias. ``False`` (the default) keeps the
+    kernel, its name and its launch signature. With it, the launch takes one more
+    pointer after ``arg_out``: ``arg_bias`` is f32 ``[NE, N_OUT]``, added to the GEMM
+    result before the routing weight. It is not available with the shared-expert
+    prologue.
     """
     assert w_dtype in (
         "fp4",
@@ -538,6 +560,8 @@ def compile_gemm2_a16w4_port(
         raise NotImplementedError(
             "LDS reuse is validated only for gfx942 fp4 atomic stage2"
         )
+    if enable_bias and shared_tile_n is not None:
+        raise NotImplementedError("the shared-expert prologue takes no bias")
     _use_reduce = epilog == "reduce"
     use_valid_token_count = bool(use_valid_token_count and not _use_reduce)
     _topk = int(topk) if _use_reduce else 1
@@ -753,6 +777,146 @@ def compile_gemm2_a16w4_port(
             arg_out,
             value_attrs={"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+    if enable_bias:
+
+        @flyc.kernel(name=f"{_name}_bias", known_block_size=[256, 1, 1])
+        def gemm2_kernel_bias(
+            arg_a: fx.Int64,
+            arg_bq: fx.Int64,
+            arg_bscale: fx.Int64,
+            arg_eids: fx.Int64,
+            arg_cumsum: fx.Int64,
+            arg_stids: fx.Int64,
+            arg_sweights: fx.Int64,
+            i32_M: fx.Int32,
+            i32_max_m_blocks: fx.Int32,
+            arg_out: fx.Int64,
+            arg_bias: fx.Int64,
+        ):
+            if const_expr(reuse_lds):
+                lds_raw_ptr = (
+                    fx.SharedAllocator()
+                    .allocate(fx.Array[fx.Uint8, _lds_bytes, 16])
+                    .peek()
+                    .ptr
+                )
+            else:
+                lds_raw_ptr = (
+                    fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
+                )
+            tx_i32 = fx.Int32(gpu.thread_id("x"))
+            bx_i32 = fx.Int32(gpu.block_id("x"))
+            lane = tx_i32 % 64
+            wave = rocdl.readfirstlane(T.i32, tx_i32 // 64)
+            cumsum0 = _global_i32_at(arg_cumsum, fx.Int32(0))
+            total_m_blocks = cumsum0 // fx.Int32(BM)
+            bound = total_m_blocks * fx.Int32(_num_n_blocks)
+            row_limit = i32_M
+            if const_expr(use_valid_token_count):
+                valid_tokens = _global_i32_at(arg_cumsum, fx.Int32(1))
+                row_limit = (valid_tokens < i32_M).select(valid_tokens, i32_M)
+
+            # Bijective XCD round-robin over valid tiles [0, bound) to balance per-XCD/HBM
+            # traffic; xcd_swizzle>0 also M-group-swizzles for per-XCD L2 locality.
+            _NXCD = 8
+            _xq = _udiv(bound, _NXCD)
+            _xr = _umod(bound, _NXCD)
+            _SW = xcd_swizzle
+
+            def _xcd_np(pid):
+                xc = _umod(pid, _NXCD)
+                wgid = xc * _xq + fx.min(xc, _xr) + _udiv(pid, _NXCD)
+                if const_expr(_SW <= 0):
+                    return wgid
+                _ng = fx.Int32(_SW * _num_n_blocks)
+                group_id = wgid // _ng
+                first_pid_m = group_id * fx.Int32(_SW)
+                remaining_m = total_m_blocks - first_pid_m
+                group_size_m = fx.min(remaining_m, fx.Int32(_SW))
+                wig = wgid % _ng
+                m_block = first_pid_m + (wig % group_size_m)
+                n_block = wig // group_size_m
+                return m_block * fx.Int32(_num_n_blocks) + n_block
+
+            def _run_tile(tile):
+                _gemm2_body_a16w4(
+                    lds_raw_ptr,
+                    arg_a,
+                    arg_bq,
+                    arg_bscale,
+                    arg_eids,
+                    arg_stids,
+                    arg_sweights,
+                    arg_out,
+                    tile,
+                    lane,
+                    wave,
+                    row_limit,
+                    BM=BM,
+                    TILE_N=TILE_N,
+                    TILE_K=TILE_K,
+                    N_OUT=N_OUT,
+                    INTER=_K,
+                    NE=NE,
+                    b_cache_mod=b_cache_mod,
+                    w_dtype=w_dtype,
+                    rocm_arch=rocm_arch,
+                    use_reduce=_use_reduce,
+                    topk=_topk,
+                    arg_bias=arg_bias,
+                )
+
+            if const_expr(persist):
+                # Persistent CU-limited grid (~NUM_CU CTAs): each CTA does tile bx_i32 then
+                # strides by grid size over [0, bound); _xcd_np maps every visited index, so
+                # each tile runs once (same mapping as non-persistent). Loop-top barrier
+                # separates the prev tile's epilog LDS from the next tile's A-DMA.
+                grid_nb = fx.Int32(gpu.grid_dim.x)
+                if bx_i32 < bound:
+                    _run_tile(_xcd_np(bx_i32))
+                for iv in range(bx_i32 + grid_nb, bound, gpu.grid_dim.x):
+                    gpu.barrier()
+                    _run_tile(_xcd_np(fx.Int32(iv)))
+            else:
+                if bx_i32 < bound:
+                    _run_tile(_xcd_np(bx_i32))
+
+        @flyc.jit
+        def launch_gemm2_bias(
+            arg_a: fx.Int64,
+            arg_bq: fx.Int64,
+            arg_bscale: fx.Int64,
+            arg_eids: fx.Int64,
+            arg_cumsum: fx.Int64,
+            arg_stids: fx.Int64,
+            arg_sweights: fx.Int64,
+            i32_M: fx.Int32,
+            i32_max_m_blocks: fx.Int32,
+            i32_grid: fx.Int32,
+            arg_out: fx.Int64,
+            arg_bias: fx.Int64,
+            stream: fx.Stream,
+        ):
+            grid_x = fx.Int64(i32_grid)
+            gemm2_kernel_bias(
+                arg_a,
+                arg_bq,
+                arg_bscale,
+                arg_eids,
+                arg_cumsum,
+                arg_stids,
+                arg_sweights,
+                i32_M,
+                i32_max_m_blocks,
+                arg_out,
+                arg_bias,
+                value_attrs=(
+                    {"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None
+                ),
+            ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+        return launch_gemm2_bias
 
     if shared_tile_n is None:
         return launch_gemm2

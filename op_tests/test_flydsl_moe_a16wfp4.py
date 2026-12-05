@@ -2365,6 +2365,200 @@ def test_moe_shared_expert(
     )
 
 
+def _routed_swiglu_bias_reference(
+    hidden, weight1, weight2, routing_ids, routing_weights, bias1, bias2
+):
+    """FP32 routed MoE with the per-expert biases: bias1 ``[E, 2*inter]`` (gate columns,
+    then up columns) is added before SwiGLU and bias2 ``[E, model_dim]`` before the
+    routing weight. ``None`` leaves a bias out."""
+    output = torch.zeros(
+        (hidden.shape[0], weight2.shape[1]), dtype=torch.float32, device=hidden.device
+    )
+    for expert in range(weight1.shape[0]):
+        token_ids, slots = torch.where(routing_ids == expert)
+        if not token_ids.numel():
+            continue
+        projected = hidden[token_ids].float() @ weight1[expert].float().T
+        if bias1 is not None:
+            projected = projected + bias1[expert]
+        gate, up = projected.chunk(2, dim=-1)
+        # Rounded to bf16: the kernels keep the intermediate in bf16.
+        intermediate = swiglu(gate, up).to(torch.bfloat16)
+        down = intermediate.float() @ weight2[expert].float().T
+        if bias2 is not None:
+            down = down + bias2[expert]
+        output.index_add_(0, token_ids, down * routing_weights[token_ids, slots, None])
+    return output
+
+
+@benchmark()
+def benchmark_moe_swiglu_bias(
+    token, model_dim, inter_dim, experts, topk, kernel1, kernel2
+):
+    """Routed A16W4 Swiglu MoE with the per-expert stage-1 and stage-2 biases.
+
+    The candidates call fused_moe's FlyDSL stage wrappers with ``bias1`` / ``bias2``,
+    as ``fused_moe_2stages`` does. The reference is FP32 with the MXFP4 weights
+    dequantized and bf16 intermediates. Every candidate is also compared with the
+    reference of the bias it does not add, which must not match.
+    """
+    from aiter.fused_moe import _flydsl_stage1_wrapper, _flydsl_stage2_wrapper
+    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+
+    torch.manual_seed(37)
+    device = "cuda"
+    hidden = torch.randn((token, model_dim), dtype=dtypes.bf16, device=device)
+    scale1, scale2 = 3.0 / model_dim**0.5, 1.0 / inter_dim**0.5
+    weight1 = torch.randn((experts, 2 * inter_dim, model_dim), device=device) * scale1
+    weight2 = torch.randn((experts, model_dim, inter_dim), device=device) * scale2
+    packed1, scales1, reference1 = _pack_mxfp4_reference(weight1.to(dtypes.bf16))
+    packed2, scales2, reference2 = _pack_mxfp4_reference(weight2.to(dtypes.bf16))
+    del weight1, weight2
+    packed1.is_shuffled = packed2.is_shuffled = True
+    # As large as the projections, so that a dropped or misplaced bias fails the check.
+    bias1 = torch.randn((experts, 2 * inter_dim), device=device) * 3.0
+    bias2 = torch.randn((experts, model_dim), device=device) * 3.0
+    routing_ids = (
+        torch.randn((token, experts), device=device)
+        .topk(topk, dim=-1)
+        .indices.to(torch.int32)
+    )
+    routing_weights = torch.rand((token, topk), device=device)
+    routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
+
+    block_m = get_flydsl_kernel_params(kernel1)["tile_m"]
+    sorted_ids, sorted_weights, sorted_experts, cumsum, _ = moe_sorting(
+        routing_ids, routing_weights, experts, model_dim, hidden.dtype, block_m
+    )
+    guard, canary = 64, -123.0
+    storage = torch.full(
+        (token * model_dim + 2 * guard,), canary, dtype=hidden.dtype, device=device
+    )
+    output = storage[guard:-guard].view(token, model_dim)
+
+    def run(stage1_bias, stage2_bias):
+        output.zero_()
+        intermediate = _flydsl_stage1_wrapper(
+            hidden,
+            packed1,
+            packed2,
+            sorted_ids,
+            sorted_experts,
+            cumsum,
+            None,
+            topk,
+            kernelName=kernel1,
+            activation=ActivationType.Swiglu,
+            w1_scale=scales1,
+            swiglu_limit=7.0,
+            bias1=stage1_bias,
+        )
+        _flydsl_stage2_wrapper(
+            intermediate,
+            packed1,
+            packed2,
+            sorted_ids,
+            sorted_experts,
+            cumsum,
+            output,
+            topk,
+            kernelName=kernel2,
+            w2_scale=scales2,
+            sorted_weights=sorted_weights,
+            block_m=block_m,
+            bias2=stage2_bias,
+        )
+        return output
+
+    def reference(stage1_bias, stage2_bias):
+        return _routed_swiglu_bias_reference(
+            hidden,
+            reference1,
+            reference2,
+            routing_ids,
+            routing_weights,
+            stage1_bias,
+            stage2_bias,
+        )
+
+    candidates = {
+        "no bias": (None, None),
+        "bias1": (bias1, None),
+        "bias2": (None, bias2),
+        "bias1+bias2": (bias1, bias2),
+    }
+    without_bias = reference(None, None)
+    result = {"gfx": get_gfx_runtime()}
+    flops = 6 * token * topk * model_dim * inter_dim
+    for name, biases in candidates.items():
+        expected = reference(*biases)
+        for initial in (0.0, 17.0):
+            output.fill_(initial)
+            actual = run(*biases)
+            torch.cuda.synchronize()
+            error = _check_moe_output(expected, actual, f"{name} {kernel1}")
+            assert torch.isfinite(actual).all().item()
+            assert (storage[:guard] == canary).all().item()
+            assert (storage[-guard:] == canary).all().item()
+        if name != "no bias":
+            # The check separates the two references: an output without the bias
+            # is outside the tolerance on most elements.
+            rms = expected.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+            dropped = checkAllclose(
+                expected / rms,
+                without_bias / rms,
+                rtol=0.03,
+                atol=0.03,
+                msg=f"{name}: reference without the bias (expected to differ)",
+            )
+            assert dropped > 0.5, f"{name}: the bias is too small to be checked"
+        _, latency = run_perftest(functools.partial(run, *biases), num_rotate_args=1)
+        result[f"{name} us"] = latency
+        result[f"{name} TFLOPS"] = flops / latency / 1e6
+        result[f"{name} err"] = error
+    return result
+
+
+# (token, model_dim, inter_dim, experts, topk, kernel1, kernel2): one m-block and
+# padded m-blocks, k_wave=1 and the slice-K reduce, and a GPT-OSS tuned pair.
+_BIAS_CASES = [
+    (1, 1024, 256, 8, 2, _M3_STAGE1, _M3_STAGE2),
+    (37, 1024, 256, 8, 2, _M3_STAGE1, _M3_STAGE2),
+    (
+        48,
+        6144,
+        768,
+        16,
+        4,
+        "flydsl_moe1_abf16_wfp4_bf16_t16x64x256_w2_xcd1_kw2",
+        "flydsl_moe2_abf16_wfp4_bf16_t16x256x128_atomic_bnt2",
+    ),
+    (
+        16,
+        3072,
+        3072,
+        16,
+        4,
+        "flydsl_moe1_abf16_wfp4_bf16_t16x192x128_xcd1",
+        "flydsl_moe2_abf16_wfp4_bf16_t16x256x128_atomic_bnt2",
+    ),
+]
+
+
+@_SHARED_SKIP
+@pytest.mark.parametrize(
+    "token,model_dim,inter_dim,experts,topk,kernel1,kernel2", _BIAS_CASES
+)
+def test_moe_swiglu_bias(token, model_dim, inter_dim, experts, topk, kernel1, kernel2):
+    result = benchmark_moe_swiglu_bias(
+        token, model_dim, inter_dim, experts, topk, kernel1, kernel2
+    )
+    aiter.logger.info(
+        "A16W4 Swiglu per-expert bias summary (markdown):\n%s",
+        pd.DataFrame([result]).to_markdown(index=False),
+    )
+
+
 @_SHARED_SKIP
 @pytest.mark.parametrize("shared_dtype", ["bf16", "mxfp8"])
 @pytest.mark.parametrize("token", [32, 64])

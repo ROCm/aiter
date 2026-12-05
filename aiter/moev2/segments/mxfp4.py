@@ -33,6 +33,7 @@ from ..problem import ScaleSpec, scale_spec
 from .base import Cap, DefaultKernels, RowRejection, Segment, UntunedFallback
 from .defaults import BLOCK_SIZE_M
 from .flydsl import (
+    _a16w4_flydsl_row_takes_bias,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_wrapper,
@@ -220,18 +221,22 @@ def mxfp4_row_rejection(p, row) -> RowRejection | None:
             f"[fused_moe] discarding FlyDSL tuned config for unsupported "
             f"activation {activation}; using default heuristics"
         )
-    # The a16w4 FlyDSL stage 1 reads W1 in the standard layout and takes no bias,
-    # and neither is in the row key.
+    # The a16w4 FlyDSL stage 1 reads W1 in the standard layout, and a row takes a
+    # bias only as _a16w4_flydsl_row_takes_bias says. Neither is in the row key.
     if kn1.startswith("flydsl_moe1_abf16_") and (
-        "bias1" in p.features
-        or "bias2" in p.features
-        or p.gate_mode == GateMode.INTERLEAVE
+        p.gate_mode == GateMode.INTERLEAVE
         or p.layout.gate_up_interleave is True
+        or (
+            ("bias1" in p.features or "bias2" in p.features)
+            and not _a16w4_flydsl_row_takes_bias(
+                kn1, kn2, activation, "bias2" in p.features
+            )
+        )
     ):
         return RowRejection(
             "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "
-            "per-expert bias or interleaved gate/up weights; using default "
-            "heuristics"
+            "interleaved gate/up weights or a per-expert bias the row cannot "
+            "apply; using default heuristics"
         )
     # The bf16 operand preparation serves only Swiglu and SiTUv2; another activation
     # matching the row through the activation-disabled fallback gets fp4 A.

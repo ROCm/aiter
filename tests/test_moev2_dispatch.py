@@ -1948,12 +1948,17 @@ def test_a16w4_flydsl_rows_discarded_as_legacy(monkeypatch):
         warnings = [text for level, text in res.logs if level == logging.WARNING]
         return res.metadata.stage1.keywords.get("kernelName"), warnings
 
-    # Kept for a plain call and for a caller block size equal to the row's.
-    for kwargs in ({}, {"block_size_M": 16}):
+    # Kept for a plain call, for a caller block size equal to the row's and for a
+    # Swiglu call with a per-expert bias (both stages are the a16w4 FlyDSL kernels).
+    for kwargs in (
+        {},
+        {"block_size_M": 16},
+        {"has_stage1_bias": True},
+        {"has_stage2_bias": True},
+    ):
         assert resolve(swiglu(**kwargs)) == (row["kernelName1"], []), kwargs
     discards = (
-        ({"has_stage1_bias": True}, "per-expert bias or interleaved gate/up"),
-        ({"gate_up_interleave": True}, "per-expert bias or interleaved gate/up"),
+        ({"gate_up_interleave": True}, "interleaved gate/up weights"),
         ({"block_size_M": 32}, "block_size_M=32 differs from the row's block_m=16"),
     )
     for kwargs, warning in discards:
