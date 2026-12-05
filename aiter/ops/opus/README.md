@@ -119,6 +119,7 @@ to the same `_execute_a16w16` planner/executor used by A16W16 GEMM.
 | `a8w8_blockscale` | gfx950 kid 1 | GEMM only; FP8 `XQ/WQ`, FP32 `Y`, plain WQ, two FP32 scales |
 | `a8w8_blockscale_bpreshuffle` | gfx942 kid 11000 | GEMM only; FP8 `XQ/WQ`, BF16 `Y`, pre-shuffled WQ, two FP32 scales |
 | `a8w8_mxscale_bmm` | gfx950 global kids 8000--8653 (45 registered ids) | BMM only; batch-first FP8 inputs, E8M0 scales, BF16 or FP32 output, optional split-K Torch workspace |
+| `a4w4` | gfx950 CU256 kids 100--130 (pre-compiled) and 500--504 (JIT) | GEMM or BMM; row-major FP4x2 `XQ/WQ`, row-major 1x32 E8M0 scales, BF16 `Y`, plain WQ, split-K on kids 500--504; `gemm_afp4wfp4_opus` is one more backend next to Triton `gemm_afp4wfp4`, not a replacement: same operands (`x, w, x_scales, w_scales, dtype, y`), BF16 output only, no `config` / `skip_reduce` / `backend`; it picks the kid by heuristic (`kernelId` / `splitK` override). Opt-in: no aiter op routes to it. The CU128 table is empty on purpose (heuristic calibrated on CU256 only), so every call on CU128 raises |
 
 Empty family tables on another architecture are valid capability states. A
 kid registered for another architecture is rejected before family launch.
