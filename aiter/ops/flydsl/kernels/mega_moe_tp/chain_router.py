@@ -150,19 +150,19 @@ def _split3(w):
     return parts
 
 
-def _ir(v):
-    return v.ir_value() if hasattr(v, "ir_value") else v
-
-
 def _dpp(v, ctrl):
     """v_mov_b32_dpp, all rows / banks: an invalid source lane keeps its value (the lane-63 result never reads one)."""
-    return fx.Int32(_rocdl_ops.update_dpp(T.i32, _ir(v), _ir(v), ctrl, 0xF, 0xF, False))
+    return fx.Int32(
+        _rocdl_ops.update_dpp(T.i32, _raw(v), _raw(v), ctrl, 0xF, 0xF, False)
+    )
 
 
 def _dpp_full(v, ctrl):
     """``_dpp`` for a step with a valid source in every lane: with bound_ctrl the old value is
     not read, so LLVM needs no copy of ``v`` before the v_mov_b32_dpp (same result)."""
-    return fx.Int32(_rocdl_ops.update_dpp(T.i32, _ir(v), _ir(v), ctrl, 0xF, 0xF, True))
+    return fx.Int32(
+        _rocdl_ops.update_dpp(T.i32, _raw(v), _raw(v), ctrl, 0xF, 0xF, True)
+    )
 
 
 def _maxf_nn(a, b):
@@ -234,6 +234,59 @@ def _fp8(old, a, b, scale, hi):
     return fx.Int32(llvm.bitcast(T.i32, res))
 
 
+def _mfma_bf16(a, b, acc):
+    """v_mfma_f32_16x16x32_bf16 of two 8-dword operands into ``acc`` (4 fp32 per lane)."""
+    av = Vec(a).bitcast(fx.BFloat16)
+    bv = Vec(b).bitcast(fx.BFloat16)
+    return Vec(
+        fx.rocdl.mfma_f32_16x16x32_bf16(
+            Vec.make_type(4, fx.Float32), [av, bv, acc, 0, 0, 0]
+        )
+    )
+
+
+def _dual_quant_store(i32_m, arg_q, arg_s, arg_q8, arg_s8, blk, xv):
+    """One lane: the 32 bf16 values ``xv`` (four 16-byte loads) of 32-value group ``blk`` -> MXFP4 (even e8m0) and
+    MXFP8 codes and scales, stored packed [m, ...]."""
+    qr = _buf(arg_q, fx.Int64(i32_m) * (H // 2), width=4)
+    sr = _buf(arg_s, fx.Int64(i32_m) * (H // 32), fx.Int8)
+    q8r = _buf(arg_q8, fx.Int64(i32_m) * H, width=4)
+    s8r = _buf(arg_s8, fx.Int64(i32_m) * (H // 32), fx.Int8)
+    vals = []
+    for j in range_constexpr(4):
+        for kk in range_constexpr(4):
+            w = fx.Int32(xv[j][kk])
+            vals.append(_as_f32(w << 16))
+            vals.append(_as_f32(w & fx.Int32(-65536)))
+    amax = _fmax3_abs(vals[0], vals[1], vals[2])
+    for i in range_constexpr(3, 31, 2):
+        amax = _fmax3_abs(vals[i], vals[i + 1], amax)
+    amax = _fmax3_abs(vals[31], vals[31], amax)
+    e8 = _e8m0_fp8(amax)
+    sf8 = (e8 << 23).bitcast(fx.Float32)
+    for half in range_constexpr(2):
+        words = []
+        for dw in range_constexpr(4):
+            j = half * 16 + dw * 4
+            pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
+            pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
+            words.append(pk)
+        _buf_store(q8r, blk * 8 + half * 4, Vec.from_elements(words, fx.Int32), width=4)
+    _buf_store(s8r, blk, e8.to(fx.Int8), fx.Int8)
+    e8m0 = _e8m0_even_e2m1(amax)
+    scale_f = _as_f32(e8m0 << 23)
+    qo = []
+    for d in range_constexpr(4):
+        p = fx.Int32(0)
+        for kk in range_constexpr(4):
+            p = _cvt_pk_fp4(
+                p, vals[8 * d + 2 * kk], vals[8 * d + 2 * kk + 1], scale_f, kk
+            )
+        qo.append(p)
+    _buf_store(qr, blk * 4, Vec.from_elements(qo, fx.Int32), width=4)
+    _buf_store(sr, blk, fx.Int32(e8m0).to(fx.Int8), fx.Int8)
+
+
 # ---------------------------------------------------------------- router GEMM
 
 
@@ -252,15 +305,6 @@ def compile_router_direct(split_k: int, block_k: int, tiles: int):
     assert KC % block_k == 0 and block_k % SUBK == 0
     NBLK = E // NB
     name = f"router_gemm_bf16x3_direct_h6144_e128_mfma16_s{split_k}_bk{block_k}_t{tiles}_m2_lines_token_partials"
-
-    def mfma_op(a, b, acc):
-        av = Vec(a).bitcast(fx.BFloat16)
-        bv = Vec(b).bitcast(fx.BFloat16)
-        return Vec(
-            fx.rocdl.mfma_f32_16x16x32_bf16(
-                Vec.make_type(4, fx.Float32), [av, bv, acc, 0, 0, 0]
-            )
-        )
 
     @flyc.kernel(name=name, known_block_size=[64, 1, 1])
     def kernel(
@@ -314,11 +358,11 @@ def compile_router_direct(split_k: int, block_k: int, tiles: int):
         for st in range_constexpr(NK // SPB):
             for j in range_constexpr(SPB):
                 kk = st * SPB + j
-                acc_hi = mfma_op(terms[kk][0], xl[kk], acc_hi)
+                acc_hi = _mfma_bf16(terms[kk][0], xl[kk], acc_hi)
             for p in range_constexpr(1, 3):
                 for j in range_constexpr(SPB):
                     kk = st * SPB + j
-                    acc_lo = mfma_op(terms[kk][p], xl[kk], acc_lo)
+                    acc_lo = _mfma_bf16(terms[kk][p], xl[kk], acc_lo)
         out = [
             fx.Float32(acc_hi[e]) + fx.Float32(acc_lo[e]) for e in range_constexpr(4)
         ]
@@ -365,43 +409,7 @@ def _dual_quant_group(
     x_dw = ((row * i32_sx) >> 1) + group * 16  # dword offset of the group
     live = None if arg_valid is None else row < load_valid_rows(arg_valid)
     xv = [Vec(_buf_load(xr, x_dw + j * 4, 4, mask=live)) for j in range_constexpr(4)]
-    qr = _buf(arg_q, fx.Int64(i32_m) * (H // 2), width=4)
-    sr = _buf(arg_s, fx.Int64(i32_m) * (H // 32), fx.Int8)
-    q8r = _buf(arg_q8, fx.Int64(i32_m) * H, width=4)
-    s8r = _buf(arg_s8, fx.Int64(i32_m) * (H // 32), fx.Int8)
-    vals = []
-    for j in range_constexpr(4):
-        for kk in range_constexpr(4):
-            w = fx.Int32(xv[j][kk])
-            vals.append(_as_f32(w << 16))
-            vals.append(_as_f32(w & fx.Int32(-65536)))
-    amax = _fmax3_abs(vals[0], vals[1], vals[2])
-    for i in range_constexpr(3, 31, 2):
-        amax = _fmax3_abs(vals[i], vals[i + 1], amax)
-    amax = _fmax3_abs(vals[31], vals[31], amax)
-    e8 = _e8m0_fp8(amax)
-    sf8 = (e8 << 23).bitcast(fx.Float32)
-    for half in range_constexpr(2):
-        words = []
-        for dw in range_constexpr(4):
-            j = half * 16 + dw * 4
-            pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
-            pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
-            words.append(pk)
-        _buf_store(q8r, blk * 8 + half * 4, Vec.from_elements(words, fx.Int32), width=4)
-    _buf_store(s8r, blk, e8.to(fx.Int8), fx.Int8)
-    e8m0 = _e8m0_even_e2m1(amax)
-    scale_f = _as_f32(e8m0 << 23)
-    qo = []
-    for d in range_constexpr(4):
-        p = fx.Int32(0)
-        for kk in range_constexpr(4):
-            p = _cvt_pk_fp4(
-                p, vals[8 * d + 2 * kk], vals[8 * d + 2 * kk + 1], scale_f, kk
-            )
-        qo.append(p)
-    _buf_store(qr, blk * 4, Vec.from_elements(qo, fx.Int32), width=4)
-    _buf_store(sr, blk, fx.Int32(e8m0).to(fx.Int8), fx.Int8)
+    _dual_quant_store(i32_m, arg_q, arg_s, arg_q8, arg_s8, blk, xv)
 
 
 @functools.cache
@@ -452,15 +460,6 @@ def compile_router_nblocks(
     class Shared:
         w: fx.Array[fx.Int32, nbw * NSTEP * W_SLOT * 4, 16]
         x: fx.Array[fx.Int32, 2 * NW * X_SLOT * 4, 16]
-
-    def mfma_op(a, b, acc):
-        av = Vec(a).bitcast(fx.BFloat16)
-        bv = Vec(b).bitcast(fx.BFloat16)
-        return Vec(
-            fx.rocdl.mfma_f32_16x16x32_bf16(
-                Vec.make_type(NACC, fx.Float32), [av, bv, acc, 0, 0, 0]
-            )
-        )
 
     @flyc.kernel(name=name, known_block_size=[64 * NT, 1, 1])
     def kernel(
@@ -630,10 +629,10 @@ def compile_router_nblocks(
                 for j in range_constexpr(nbw):
                     wj = ws[j * 3 * SPB : (j + 1) * 3 * SPB]
                     for jj in range_constexpr(SPB):
-                        acc_hi[j] = mfma_op(wj[jj], xs[jj], acc_hi[j])
+                        acc_hi[j] = _mfma_bf16(wj[jj], xs[jj], acc_hi[j])
                     for p in range_constexpr(1, 3):
                         for jj in range_constexpr(SPB):
-                            acc_lo[j] = mfma_op(wj[p * SPB + jj], xs[jj], acc_lo[j])
+                            acc_lo[j] = _mfma_bf16(wj[p * SPB + jj], xs[jj], acc_lo[j])
             m = t0 + lane % MT
             q = lane // MT
             for j in range_constexpr(nbw):
@@ -688,6 +687,124 @@ def compile_router_nblocks(
 # ---------------------------------------------------------------- top-k
 
 
+def _topk_row(
+    t,
+    lane,
+    S,
+    masked,
+    arg_part,
+    i64_part_bytes,
+    arg_bias,
+    arg_w,
+    arg_ids,
+    i32_m,
+    i32_stk,
+    i32_scale,
+    arg_valid,
+):
+    """Token ``t``'s biased sigmoid top-4 on one wave (the body of both top-k kernels): each lane sorts its four
+    choices once; the winning lane pops its head after each pick.
+
+    Strict adjacent swaps keep the lower component first on ties. The tree's sixth DPP step only copies lane 31's
+    result to lane 63, so the tree stops at five steps and reads lane 31. ``masked``: a row from ``*arg_valid`` on
+    reads zero partials.
+    """
+    K = TOPK
+    pr = _buf(arg_part, i64_part_bytes, fx.Float32, 2)
+    br = _buf(arg_bias, E * 4, fx.Float32, 4)
+    out_bytes = fx.Int64(i32_m) * fx.Int64(i32_stk) * 4
+    wr = _buf(arg_w, out_bytes, fx.Float32)
+    ir = _buf(arg_ids, out_bytes)
+    has = lane < E // 4
+    live = None
+    if const_expr(masked):
+        live = t < load_valid_rows(arg_valid)
+    el = lane % 32 * 4 + lane // 32 * 2
+    base = t * (S * E) + el
+    parts = [
+        Vec(
+            _buf_load(
+                pr,
+                base + k * E,
+                2,
+                fx.Float32,
+                mask=live,
+            )
+        )
+        for k in range_constexpr(S)
+    ]
+    bias = Vec(_buf_load(br, lane * 4, 4, fx.Float32, mask=has))
+    neg_inf = fx.Float32(float("-inf"))
+    ss = []
+    for i in range_constexpr(2):
+        x = fx.Float32(0.0)
+        for k in range_constexpr(S):
+            x = x + fx.Float32(parts[k][i])
+        y = (x.to(fx.Float64) * fx.Float64(NEG_LOG2E)).to(fx.Float32)
+        ss.append(fx.Float32(fx.rocdl.rcp(T.f32, fx.Float32(1.0) + y.exp2())))
+    # components 2 / 3 back to the quartet's lower lane, for the same argmax tree and ties
+    sig = [
+        ss[0],
+        ss[1],
+        fx.Int32(
+            fx.rocdl.ds_bpermute(T.i32, (lane ^ 32) * 4, ss[0].bitcast(fx.Int32))
+        ).bitcast(fx.Float32),
+        fx.Int32(
+            fx.rocdl.ds_bpermute(T.i32, (lane ^ 32) * 4, ss[1].bitcast(fx.Int32))
+        ).bitcast(fx.Float32),
+    ]
+    choice = [
+        has.select(sig[i] + fx.Float32(bias[i]), neg_inf) for i in range_constexpr(4)
+    ]
+    # Strict argmax ignores NaNs and -inf; keep that behavior in the queue.
+    choice = [(v > neg_inf).select(v, neg_inf) for v in choice]
+    local_ids = [lane * 4 + i for i in range_constexpr(4)]
+    # stable insertion network: ties keep the component order
+    for a, b in ((0, 1), (1, 2), (0, 1), (2, 3), (1, 2), (0, 1)):
+        take = choice[b] > choice[a]
+        va, vb = choice[a], choice[b]
+        ia, ib = local_ids[a], local_ids[b]
+        choice[a], choice[b] = take.select(vb, va), take.select(va, vb)
+        local_ids[a], local_ids[b] = take.select(ib, ia), take.select(ia, ib)
+    total = fx.Float32(0.0)
+    out_id = fx.Int32(0)
+    out_val = fx.Float32(0.0)
+    for k in range_constexpr(K):
+        mv = choice[0]
+        mi = (mv > neg_inf).select(local_ids[0], fx.Int32(k))
+        for ctrl in DPP_TREE[:-1]:
+            dpp = _dpp_full if ctrl in FULL_DPP else _dpp
+            rv = dpp(mv.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
+            ri = dpp(mi, ctrl)
+            take = rv > mv
+            mv = _maxf_nn(rv, mv)
+            mi = take.select(ri, mi)
+        idx = fx.Int32(fx.rocdl.readlane(T.i32, mi, fx.Int32(31)))
+        owner, comp = idx >> 2, idx & 3
+        # expert idx: element comp % 2 of lane owner + 32 (comp // 2), also the strict argmax's fallback index
+        source_lane = owner + ((comp & 2) << 4)
+        local_w = ((comp & 1) == 1).select(ss[1], ss[0])
+        w = fx.Int32(
+            fx.rocdl.readlane(T.i32, local_w.bitcast(fx.Int32), source_lane)
+        ).bitcast(fx.Float32)
+        # Only the lane that supplied the global pick advances its queue.
+        pick = lane == owner
+        for i in range_constexpr(3):
+            choice[i] = pick.select(choice[i + 1], choice[i])
+            local_ids[i] = pick.select(local_ids[i + 1], local_ids[i])
+        choice[3] = pick.select(neg_inf, choice[3])
+        total = total + w
+        out_id = (lane == k).select(idx, out_id)
+        out_val = (lane == k).select(w, out_val)
+    scale = i32_scale.bitcast(fx.Float32)
+    # as topk_gating's RENORM_SUM_FLOOR: four underflowed (or NaN) scores give zero weights, not inf / NaN
+    floor = fx.Float32(1e-20)
+    factor = scale / (total > floor).select(total, floor)
+    off = t * i32_stk + lane
+    _buf_store(wr, off, out_val * factor, fx.Float32, mask=lane < K)
+    _buf_store(ir, off, out_id, mask=lane < K)
+
+
 @functools.cache
 def compile_topk(split_k: int, masked: bool = False):
     """One token per wave: each lane sorts its four choices once; the winning lane pops its head after each pick.
@@ -728,104 +845,21 @@ def compile_topk(split_k: int, masked: bool = False):
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
         t = pid + wave
         if t < i32_m:
-            pr = _buf(arg_part, i64_part_bytes, fx.Float32, 2)
-            br = _buf(arg_bias, E * 4, fx.Float32, 4)
-            out_bytes = fx.Int64(i32_m) * fx.Int64(i32_stk) * 4
-            wr = _buf(arg_w, out_bytes, fx.Float32)
-            ir = _buf(arg_ids, out_bytes)
-            has = lane < E // 4
-            live = None
-            if const_expr(masked):
-                live = t < load_valid_rows(arg_valid)
-            el = lane % 32 * 4 + lane // 32 * 2
-            base = t * (S * E) + el
-            parts = [
-                Vec(
-                    _buf_load(
-                        pr,
-                        base + k * E,
-                        2,
-                        fx.Float32,
-                        mask=live,
-                    )
-                )
-                for k in range_constexpr(S)
-            ]
-            bias = Vec(_buf_load(br, lane * 4, 4, fx.Float32, mask=has))
-            neg_inf = fx.Float32(float("-inf"))
-            ss = []
-            for i in range_constexpr(2):
-                x = fx.Float32(0.0)
-                for k in range_constexpr(S):
-                    x = x + fx.Float32(parts[k][i])
-                y = (x.to(fx.Float64) * fx.Float64(NEG_LOG2E)).to(fx.Float32)
-                ss.append(fx.Float32(fx.rocdl.rcp(T.f32, fx.Float32(1.0) + y.exp2())))
-            # components 2 / 3 back to the quartet's lower lane, for the same argmax tree and ties
-            sig = [
-                ss[0],
-                ss[1],
-                fx.Int32(
-                    fx.rocdl.ds_bpermute(
-                        T.i32, (lane ^ 32) * 4, ss[0].bitcast(fx.Int32)
-                    )
-                ).bitcast(fx.Float32),
-                fx.Int32(
-                    fx.rocdl.ds_bpermute(
-                        T.i32, (lane ^ 32) * 4, ss[1].bitcast(fx.Int32)
-                    )
-                ).bitcast(fx.Float32),
-            ]
-            choice = [
-                has.select(sig[i] + fx.Float32(bias[i]), neg_inf)
-                for i in range_constexpr(4)
-            ]
-            # Strict argmax ignores NaNs and -inf; keep that behavior in the queue.
-            choice = [(v > neg_inf).select(v, neg_inf) for v in choice]
-            local_ids = [lane * 4 + i for i in range_constexpr(4)]
-            # stable insertion network: ties keep the component order
-            for a, b in ((0, 1), (1, 2), (0, 1), (2, 3), (1, 2), (0, 1)):
-                take = choice[b] > choice[a]
-                va, vb = choice[a], choice[b]
-                ia, ib = local_ids[a], local_ids[b]
-                choice[a], choice[b] = take.select(vb, va), take.select(va, vb)
-                local_ids[a], local_ids[b] = take.select(ib, ia), take.select(ia, ib)
-            total = fx.Float32(0.0)
-            out_id = fx.Int32(0)
-            out_val = fx.Float32(0.0)
-            for k in range_constexpr(K):
-                mv = choice[0]
-                mi = (mv > neg_inf).select(local_ids[0], fx.Int32(k))
-                for ctrl in DPP_TREE[:-1]:
-                    dpp = _dpp_full if ctrl in FULL_DPP else _dpp
-                    rv = dpp(mv.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
-                    ri = dpp(mi, ctrl)
-                    take = rv > mv
-                    mv = _maxf_nn(rv, mv)
-                    mi = take.select(ri, mi)
-                idx = fx.Int32(fx.rocdl.readlane(T.i32, mi, fx.Int32(31)))
-                owner, comp = idx >> 2, idx & 3
-                # expert idx: element comp % 2 of lane owner + 32 (comp // 2), also the strict argmax's fallback index
-                source_lane = owner + ((comp & 2) << 4)
-                local_w = ((comp & 1) == 1).select(ss[1], ss[0])
-                w = fx.Int32(
-                    fx.rocdl.readlane(T.i32, local_w.bitcast(fx.Int32), source_lane)
-                ).bitcast(fx.Float32)
-                # Only the lane that supplied the global pick advances its queue.
-                pick = lane == owner
-                for i in range_constexpr(3):
-                    choice[i] = pick.select(choice[i + 1], choice[i])
-                    local_ids[i] = pick.select(local_ids[i + 1], local_ids[i])
-                choice[3] = pick.select(neg_inf, choice[3])
-                total = total + w
-                out_id = (lane == k).select(idx, out_id)
-                out_val = (lane == k).select(w, out_val)
-            scale = i32_scale.bitcast(fx.Float32)
-            # as topk_gating's RENORM_SUM_FLOOR: four underflowed (or NaN) scores give zero weights, not inf / NaN
-            floor = fx.Float32(1e-20)
-            factor = scale / (total > floor).select(total, floor)
-            off = t * i32_stk + lane
-            _buf_store(wr, off, out_val * factor, fx.Float32, mask=lane < K)
-            _buf_store(ir, off, out_id, mask=lane < K)
+            _topk_row(
+                t,
+                lane,
+                S,
+                masked,
+                arg_part,
+                i64_part_bytes,
+                arg_bias,
+                arg_w,
+                arg_ids,
+                i32_m,
+                i32_stk,
+                i32_scale,
+                arg_valid,
+            )
 
     @flyc.jit
     def launch_router_topk_sorted(
@@ -911,104 +945,21 @@ def compile_topk_quant(split_k: int, masked: bool = False):
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
         t = pid + wave
         if t < i32_m:
-            pr = _buf(arg_part, i64_part_bytes, fx.Float32, 2)
-            br = _buf(arg_bias, E * 4, fx.Float32, 4)
-            out_bytes = fx.Int64(i32_m) * fx.Int64(i32_stk) * 4
-            wr = _buf(arg_w, out_bytes, fx.Float32)
-            ir = _buf(arg_ids, out_bytes)
-            has = lane < E // 4
-            live = None
-            if const_expr(masked):
-                live = t < load_valid_rows(arg_valid)
-            el = lane % 32 * 4 + lane // 32 * 2
-            base = t * (S * E) + el
-            parts = [
-                Vec(
-                    _buf_load(
-                        pr,
-                        base + k * E,
-                        2,
-                        fx.Float32,
-                        mask=live,
-                    )
-                )
-                for k in range_constexpr(S)
-            ]
-            bias = Vec(_buf_load(br, lane * 4, 4, fx.Float32, mask=has))
-            neg_inf = fx.Float32(float("-inf"))
-            ss = []
-            for i in range_constexpr(2):
-                x = fx.Float32(0.0)
-                for k in range_constexpr(S):
-                    x = x + fx.Float32(parts[k][i])
-                y = (x.to(fx.Float64) * fx.Float64(NEG_LOG2E)).to(fx.Float32)
-                ss.append(fx.Float32(fx.rocdl.rcp(T.f32, fx.Float32(1.0) + y.exp2())))
-            # components 2 / 3 back to the quartet's lower lane, for the same argmax tree and ties
-            sig = [
-                ss[0],
-                ss[1],
-                fx.Int32(
-                    fx.rocdl.ds_bpermute(
-                        T.i32, (lane ^ 32) * 4, ss[0].bitcast(fx.Int32)
-                    )
-                ).bitcast(fx.Float32),
-                fx.Int32(
-                    fx.rocdl.ds_bpermute(
-                        T.i32, (lane ^ 32) * 4, ss[1].bitcast(fx.Int32)
-                    )
-                ).bitcast(fx.Float32),
-            ]
-            choice = [
-                has.select(sig[i] + fx.Float32(bias[i]), neg_inf)
-                for i in range_constexpr(4)
-            ]
-            # Strict argmax ignores NaNs and -inf; keep that behavior in the queue.
-            choice = [(v > neg_inf).select(v, neg_inf) for v in choice]
-            local_ids = [lane * 4 + i for i in range_constexpr(4)]
-            # stable insertion network: ties keep the component order
-            for a, b in ((0, 1), (1, 2), (0, 1), (2, 3), (1, 2), (0, 1)):
-                take = choice[b] > choice[a]
-                va, vb = choice[a], choice[b]
-                ia, ib = local_ids[a], local_ids[b]
-                choice[a], choice[b] = take.select(vb, va), take.select(va, vb)
-                local_ids[a], local_ids[b] = take.select(ib, ia), take.select(ia, ib)
-            total = fx.Float32(0.0)
-            out_id = fx.Int32(0)
-            out_val = fx.Float32(0.0)
-            for k in range_constexpr(K):
-                mv = choice[0]
-                mi = (mv > neg_inf).select(local_ids[0], fx.Int32(k))
-                for ctrl in DPP_TREE[:-1]:
-                    dpp = _dpp_full if ctrl in FULL_DPP else _dpp
-                    rv = dpp(mv.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
-                    ri = dpp(mi, ctrl)
-                    take = rv > mv
-                    mv = _maxf_nn(rv, mv)
-                    mi = take.select(ri, mi)
-                idx = fx.Int32(fx.rocdl.readlane(T.i32, mi, fx.Int32(31)))
-                owner, comp = idx >> 2, idx & 3
-                # expert idx: element comp % 2 of lane owner + 32 (comp // 2), also the strict argmax's fallback index
-                source_lane = owner + ((comp & 2) << 4)
-                local_w = ((comp & 1) == 1).select(ss[1], ss[0])
-                w = fx.Int32(
-                    fx.rocdl.readlane(T.i32, local_w.bitcast(fx.Int32), source_lane)
-                ).bitcast(fx.Float32)
-                # Only the lane that supplied the global pick advances its queue.
-                pick = lane == owner
-                for i in range_constexpr(3):
-                    choice[i] = pick.select(choice[i + 1], choice[i])
-                    local_ids[i] = pick.select(local_ids[i + 1], local_ids[i])
-                choice[3] = pick.select(neg_inf, choice[3])
-                total = total + w
-                out_id = (lane == k).select(idx, out_id)
-                out_val = (lane == k).select(w, out_val)
-            scale = i32_scale.bitcast(fx.Float32)
-            # as topk_gating's RENORM_SUM_FLOOR: four underflowed (or NaN) scores give zero weights, not inf / NaN
-            floor = fx.Float32(1e-20)
-            factor = scale / (total > floor).select(total, floor)
-            off = t * i32_stk + lane
-            _buf_store(wr, off, out_val * factor, fx.Float32, mask=lane < K)
-            _buf_store(ir, off, out_id, mask=lane < K)
+            _topk_row(
+                t,
+                lane,
+                S,
+                masked,
+                arg_part,
+                i64_part_bytes,
+                arg_bias,
+                arg_w,
+                arg_ids,
+                i32_m,
+                i32_stk,
+                i32_scale,
+                arg_valid,
+            )
         if pid >= i32_m:
             blk_base = (pid - i32_m) * 64
             if blk_base < i32_m * BLOCKS:
@@ -1026,53 +977,8 @@ def compile_topk_quant(split_k: int, masked: bool = False):
                     for j in range_constexpr(4)
                 ]
                 # both quants from one read
-                qr = _buf(arg_q, fx.Int64(i32_m) * (H // 2), width=4)
-                sr = _buf(arg_s, fx.Int64(i32_m) * (H // 32), fx.Int8)
-                q8r = _buf(arg_q8, fx.Int64(i32_m) * H, width=4)
-                s8r = _buf(arg_s8, fx.Int64(i32_m) * (H // 32), fx.Int8)
                 blk = blk_base + lane
-                vals = []
-                for j in range_constexpr(4):
-                    for kk in range_constexpr(4):
-                        w = fx.Int32(xv[j][kk])
-                        vals.append(_as_f32(w << 16))
-                        vals.append(_as_f32(w & fx.Int32(-65536)))
-                amax = _fmax3_abs(vals[0], vals[1], vals[2])
-                for i in range_constexpr(3, 31, 2):
-                    amax = _fmax3_abs(vals[i], vals[i + 1], amax)
-                amax = _fmax3_abs(vals[31], vals[31], amax)
-                e8 = _e8m0_fp8(amax)
-                sf8 = (e8 << 23).bitcast(fx.Float32)
-                for half in range_constexpr(2):
-                    words = []
-                    for dw in range_constexpr(4):
-                        j = half * 16 + dw * 4
-                        pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
-                        pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
-                        words.append(pk)
-                    _buf_store(
-                        q8r,
-                        blk * 8 + half * 4,
-                        Vec.from_elements(words, fx.Int32),
-                        width=4,
-                    )
-                _buf_store(s8r, blk, e8.to(fx.Int8), fx.Int8)
-                e8m0 = _e8m0_even_e2m1(amax)
-                scale_f = _as_f32(e8m0 << 23)
-                qo = []
-                for d in range_constexpr(4):
-                    p = fx.Int32(0)
-                    for kk in range_constexpr(4):
-                        p = _cvt_pk_fp4(
-                            p,
-                            vals[8 * d + 2 * kk],
-                            vals[8 * d + 2 * kk + 1],
-                            scale_f,
-                            kk,
-                        )
-                    qo.append(p)
-                _buf_store(qr, blk * 4, Vec.from_elements(qo, fx.Int32), width=4)
-                _buf_store(sr, blk, fx.Int32(e8m0).to(fx.Int8), fx.Int8)
+                _dual_quant_store(i32_m, arg_q, arg_s, arg_q8, arg_s8, blk, xv)
 
     @flyc.jit
     def launch_router_topk_mxfp4_mxfp8_quant_sorted_tasks(

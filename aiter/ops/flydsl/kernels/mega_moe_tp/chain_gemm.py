@@ -36,14 +36,25 @@ H, I, E, TOPK = 6144, 768, 128, 4
 # ---------------------------------------------------------------- tile primitives
 
 
-def _lds_ptr(base, off):
-    """Byte-address the aligned LDS exchange and transpose regions."""
-    return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(base + off)))
+def _lds_ptr(addr):
+    """``!llvm.ptr<3>`` at LDS byte address ``addr``: the raw LDS stores, loads and atomic adds take it."""
+    return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(addr)))
 
 
 def _hold(xs):
-    """Keep the required inline-MFMA latency before any accumulator reads (MXFP4 variant:
-    always >1 output in this kernel's call sites)."""
+    """Keep the required inline-MFMA latency before any accumulator reads (an LLVM inline-asm
+    struct type cannot have exactly one member: a single output is returned as a vector).
+    """
+    if len(xs) == 1:
+        return [
+            llvm.inline_asm(
+                T.vec(4, T.f32),
+                [_raw(xs[0])],
+                "s_nop 7\ns_nop 7\ns_nop 7",
+                "=a,0",
+                has_side_effects=True,
+            )
+        ]
     ty = ir.Type.parse("!llvm.struct<(" + ", ".join(["vector<4xf32>"] * len(xs)) + ")>")
     cons = ",".join(["=a"] * len(xs) + [str(i) for i in range(len(xs))])
     v = llvm.inline_asm(
@@ -56,56 +67,20 @@ def _hold(xs):
     return [llvm.extractvalue(T.vec(4, T.f32), v, [i]) for i in range(len(xs))]
 
 
-def _hold8(xs):
-    """``_hold``, with a single-output guard (an LLVM inline-asm struct type cannot have
-    exactly one member)."""
-    if len(xs) == 1:
-        return [
-            llvm.inline_asm(
-                T.vec(4, T.f32),
-                [_raw(xs[0])],
-                "s_nop 7\ns_nop 7\ns_nop 7",
-                "=a,0",
-                has_side_effects=True,
-            )
-        ]
-    return _hold(xs)
-
-
-def _mfma(a, b, acc, sa, sb, b_byte, transpose=False):
-    """Native gfx950 FP4 scaled MFMA into AGPRs (MXFP4 A4W4 routed-expert tile);
-    ``transpose`` selects GEMM1's C layout."""
+def _mfma(a, b, acc, sa, sb, b_byte, transpose=False, fp8=False):
+    """Native gfx950 scaled MFMA into AGPRs: MXFP4 operands (the routed A4W4 tiles) or, ``fp8``, MXFP8 ones (the
+    shared expert's A8W8 tiles; only the ``cbsz`` / ``blgp`` operand-format immediates differ). ``transpose``
+    selects GEMM1's C layout. Inline asm: FlyDSL has no wrapper for ``v_mfma_scale_f32_16x16x128_f8f6f4`` with
+    explicit ``op_sel`` / ``cbsz`` / ``blgp``."""
     ty = T.vec(4, T.f32)
     a_byte = 0
+    fmt = 0 if fp8 else 4
     if transpose:
         a, b, sa, sb = b, a, sb, sa
         a_byte, b_byte = b_byte, 0
     asm = (
         f"v_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, {'$0' if acc is not None else '0'}, $3, $4 "
-        f"op_sel:[{a_byte % 2},{b_byte % 2},0] op_sel_hi:[{a_byte // 2},{b_byte // 2},0] cbsz:4 blgp:4"
-    )
-    ops = [_raw(a), _raw(b), _raw(sa), _raw(sb)]
-    cons = "=a,v,v,v,v"
-    if acc is not None:
-        ops.append(_raw(acc))
-        cons += ",0"
-    return llvm.inline_asm(ty, ops, asm, cons, has_side_effects=True)
-
-
-def _mfma8(a, b, acc, sa, sb, b_byte, transpose=False):
-    """Native gfx950 MXFP8 scaled MFMA into AGPRs (shared-expert gate/up/down tile);
-    ``transpose`` selects GEMM1's C layout. Differs from ``_mfma`` only in the ``cbsz``/
-    ``blgp`` immediates (0 here, selecting the A8W8 operand-format encoding vs. ``_mfma``'s
-    A4W4 one) -- same instruction family, two operand formats.
-    """
-    ty = T.vec(4, T.f32)
-    a_byte = 0
-    if transpose:
-        a, b, sa, sb = b, a, sb, sa
-        a_byte, b_byte = b_byte, 0
-    asm = (
-        f"v_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, {'$0' if acc is not None else '0'}, $3, $4 "
-        f"op_sel:[{a_byte % 2},{b_byte % 2},0] op_sel_hi:[{a_byte // 2},{b_byte // 2},0] cbsz:0 blgp:0"
+        f"op_sel:[{a_byte % 2},{b_byte % 2},0] op_sel_hi:[{a_byte // 2},{b_byte // 2},0] cbsz:{fmt} blgp:{fmt}"
     )
     ops = [_raw(a), _raw(b), _raw(sa), _raw(sb)]
     cons = "=a,v,v,v,v"
@@ -180,12 +155,6 @@ def wave_incl_scan_i32(x):
     return x
 
 
-def _ptr(addr):
-    """``!llvm.ptr<3>`` at LDS address ``addr``: the raw LDS atomic adds, slot stores and loads
-    below take it."""
-    return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(addr)))
-
-
 def wave_expert(ids, m, block, lane, hb, pairs):
     """(expert of canonical 16-row block ``block``, its first rank, number of blocks, the
     lane's pair ids).
@@ -209,23 +178,23 @@ def wave_expert(ids, m, block, lane, hb, pairs):
         vals.append((q < n_pairs).select(v, fx.Int32(-1)))
     llvm.StoreOp(
         _raw(Vec.from_elements([fx.Int32(0)] * 4, fx.Int32)),
-        _ptr(hb + lane * 16),
+        _lds_ptr(hb + lane * 16),
         alignment=16,
     )
-    llvm.StoreOp(_raw(fx.Int32(m)), _ptr(hb + HIST * 4 + lane * 4), alignment=4)
+    llvm.StoreOp(_raw(fx.Int32(m)), _lds_ptr(hb + HIST * 4 + lane * 4), alignment=4)
     fx.rocdl.s_waitcnt(lgkmcnt=0)
     for c in range_constexpr(len(vals)):
         slot = ((vals[c] >= 0) & (vals[c] < E)).select(vals[c], E + lane)
         llvm.AtomicRMWOp(
             llvm.AtomicBinOp.add,
-            _ptr(hb + slot * 4),
+            _lds_ptr(hb + slot * 4),
             _raw(fx.Int32(1)),
             llvm.AtomicOrdering.monotonic,
             syncscope="workgroup",
             alignment=4,
         )
     fx.rocdl.s_waitcnt(lgkmcnt=0)
-    cc = Vec(llvm.load(T.vec(2, T.i32), _ptr(hb + lane * 8), alignment=8))
+    cc = Vec(llvm.load(T.vec(2, T.i32), _lds_ptr(hb + lane * 8), alignment=8))
     c0, c1 = fx.Int32(cc[0]), fx.Int32(cc[1])
     # the canonical block order on the counts
     b0, b1 = (c0 + 15) >> 4, (c1 + 15) >> 4
@@ -260,14 +229,14 @@ def wave_block_rows(vals, expert, first, lane, hb):
         slot = (match & (r >= 0) & (r < 16)).select(r, 16 + lane)
         llvm.StoreOp(
             _raw((q >> 2) | ((q & 3) << 24)),
-            _ptr(hb + HIST * 4 + slot * 4),
+            _lds_ptr(hb + HIST * 4 + slot * 4),
             alignment=4,
         )
         tot = run + below + match.select(fx.Int32(1), fx.Int32(0))
         run = fx.Int32(fx.rocdl.readlane(T.i32, tot, fx.Int32(63)))
     fx.rocdl.s_waitcnt(lgkmcnt=0)
     return fx.Int32(
-        llvm.load(T.i32, _ptr(hb + HIST * 4 + (lane % 16) * 4), alignment=4)
+        llvm.load(T.i32, _lds_ptr(hb + HIST * 4 + (lane % 16) * 4), alignment=4)
     )
 
 
@@ -287,27 +256,78 @@ def max_sorted_rows(n_tokens: int, E: int, topk: int, block_m: int) -> int:
 # ---------------------------------------------------------------- tiles
 
 
+def _kwave_publish(base, flat, wave, lane, mr):
+    """Each K-wave's FP32 partials (``flat``: 4 accumulators per 16 rows) into its LDS slot, then the workgroup
+    barrier."""
+    for j in range_constexpr(mr * 4):
+        llvm.StoreOp(
+            _raw(flat[j]),
+            _lds_ptr(base + ((wave * mr * 4 + j) * 64 + lane) * 16),
+            alignment=16,
+        )
+    fx.rocdl.s_waitcnt(lgkmcnt=0)
+    fx.gpu.barrier()
+
+
+def _kwave_sum(base, flat, nk, nw, kw, lane, mr):
+    """The first K-wave's partials plus the other K-waves' of its columns from LDS, in rank order."""
+    vals = [Vec(v) for v in flat]
+    for k in range_constexpr(1, kw):
+        for j in range_constexpr(mr * 4):
+            other = Vec(
+                llvm.load(
+                    T.vec(4, T.f32),
+                    _lds_ptr(base + (((nk + k * nw) * mr * 4 + j) * 64 + lane) * 16),
+                    alignment=16,
+                )
+            )
+            vals[j] = vals[j] + other
+    return vals
+
+
+def _swiglu_amax(vals, mi):
+    """Row block ``mi``'s FP32 gate / up sums of one wave's 32 columns -> the SwiGLU values ``y[ni][v]`` and their
+    |max| over the 32-column quant group (the lane's 8 values, then the group's four 16-lane quarters).
+    """
+    y = [
+        [
+            _swiglu(
+                fx.Float32(vals[mi * 4 + ni * 2][v]),
+                fx.Float32(vals[mi * 4 + ni * 2 + 1][v]),
+            )
+            for v in range_constexpr(4)
+        ]
+        for ni in range_constexpr(2)
+    ]
+    amax = fx.math.absf(y[0][0])
+    for ni in range_constexpr(2):
+        for v in range_constexpr(4):
+            z = fx.math.absf(y[ni][v])
+            amax = (amax > z).select(amax, z)
+    for sh in range_constexpr(2):
+        z = amax.shuffle_xor(16 << sh, 64)
+        amax = (amax > z).select(amax, z)
+    return y, amax
+
+
+def _lds_rows_publish(base, flat, mr, ni, tn, wave, l16, q16):
+    """A down tile's FP32 accumulators into LDS as [row, column] (the BF16 writers below read row-major), then the
+    workgroup barrier."""
+    for mi in range_constexpr(mr):
+        for j in range_constexpr(ni):
+            v = Vec(flat[mi * ni + j])
+            col = wave * (tn // 4) + j * 16 + l16
+            for ii in range_constexpr(4):
+                off = ((mi * 16 + q16 * 4 + ii) * tn + col) * 4
+                llvm.StoreOp(_raw(v[ii]), _lds_ptr(base + off))
+    fx.rocdl.s_waitcnt(lgkmcnt=0)
+    fx.gpu.barrier()
+
+
 def _swiglu_quant_store(vals, mr, row0, col, l16, q16, tok, m, qr, ss):
     """FP32 gate/up sums of one wave's 32 columns -> SwiGLU -> MXFP8 codes + e8m0."""
     for mi in range_constexpr(mr):
-        y = [
-            [
-                _swiglu(
-                    fx.Float32(vals[mi * 4 + ni * 2][v]),
-                    fx.Float32(vals[mi * 4 + ni * 2 + 1][v]),
-                )
-                for v in range_constexpr(4)
-            ]
-            for ni in range_constexpr(2)
-        ]
-        amax = fx.math.absf(y[0][0])
-        for ni in range_constexpr(2):
-            for v in range_constexpr(4):
-                z = fx.math.absf(y[ni][v])
-                amax = (amax > z).select(amax, z)
-        for sh in range_constexpr(2):
-            z = amax.shuffle_xor(16 << sh, 64)
-            amax = (amax > z).select(amax, z)
+        y, amax = _swiglu_amax(vals, mi)
         e = _e8m0_fp8(amax)
         scale = (e << 23).bitcast(fx.Float32)
         row = row0 + mi * 16 + l16
@@ -393,7 +413,7 @@ def compile_shared_gemm1(*, kw=1, pf=3, bm=16):
                 for mi in range_constexpr(mr):
                     for ni in range_constexpr(2):
                         for gu in range_constexpr(2):
-                            acc[mi][ni][gu] = _mfma8(
+                            acc[mi][ni][gu] = _mfma(
                                 aa[mi],
                                 bb[ni][gu],
                                 acc[mi][ni][gu],
@@ -401,8 +421,9 @@ def compile_shared_gemm1(*, kw=1, pf=3, bm=16):
                                 sb[gu],
                                 (k % 2) * 2 + ni,
                                 True,
+                                fp8=True,
                             )
-            flat = _hold8(
+            flat = _hold(
                 [
                     acc[mi][ni][gu]
                     for mi in range(mr)
@@ -411,29 +432,9 @@ def compile_shared_gemm1(*, kw=1, pf=3, bm=16):
                 ]
             )
             if const_expr(kw > 1):
-                for j in range_constexpr(mr * 4):
-                    llvm.StoreOp(
-                        _raw(flat[j]),
-                        _lds_ptr(base, ((wave * mr * 4 + j) * 64 + lane) * 16),
-                        alignment=16,
-                    )
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                fx.gpu.barrier()
+                _kwave_publish(base, flat, wave, lane, mr)
             if kk == 0:
-                vals = [Vec(v) for v in flat]
-                for k in range_constexpr(1, kw):
-                    for j in range_constexpr(mr * 4):
-                        other = Vec(
-                            llvm.load(
-                                T.vec(4, T.f32),
-                                _lds_ptr(
-                                    base,
-                                    (((nk + k * nw) * mr * 4 + j) * 64 + lane) * 16,
-                                ),
-                                alignment=16,
-                            )
-                        )
-                        vals[j] = vals[j] + other
+                vals = _kwave_sum(base, flat, nk, nw, kw, lane, mr)
                 _swiglu_quant_store(vals, mr, mb * bm, col, l16, q16, tok, m, qr, ss)
 
     return tile
@@ -501,24 +502,17 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2):
                 aa, sa, bb, sb = ring.pop(0)
                 for mi in range_constexpr(mr):
                     for j in range_constexpr(ni):
-                        acc[mi][j] = _mfma8(
+                        acc[mi][j] = _mfma(
                             aa[mi],
                             bb[j],
                             acc[mi][j],
                             sa[mi],
                             sb[j],
                             (k % 2) * 2 + j % 2,
+                            fp8=True,
                         )
-            flat = _hold8([acc[mi][j] for mi in range(mr) for j in range(ni)])
-            for mi in range_constexpr(mr):
-                for j in range_constexpr(ni):
-                    v = Vec(flat[mi * ni + j])
-                    col = wave * (tn // 4) + j * 16 + l16
-                    for ii in range_constexpr(4):
-                        off = ((mi * 16 + q16 * 4 + ii) * tn + col) * 4
-                        llvm.StoreOp(_raw(v[ii]), _lds_ptr(base, off))
-            fx.rocdl.s_waitcnt(lgkmcnt=0)
-            fx.gpu.barrier()
+            flat = _hold([acc[mi][j] for mi in range(mr) for j in range(ni)])
+            _lds_rows_publish(base, flat, mr, ni, tn, wave, l16, q16)
             for rr in range_constexpr(bm // 8):
                 row = rr * 8 + tx // 32
                 token = mb * bm + row
@@ -527,7 +521,7 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2):
                     v = Vec(
                         llvm.load(
                             T.vec(2, T.f32),
-                            _lds_ptr(base, (row * tn + col) * 4),
+                            _lds_ptr(base + (row * tn + col) * 4),
                             alignment=8,
                         )
                     )
@@ -673,48 +667,11 @@ def compile_routed_gemm1_id_rows(*, kw=1, pf=3, bm=16, pairs=256, prio=None):
                 ]
             )
             if const_expr(kw > 1):
-                for j in range_constexpr(mr * 4):
-                    llvm.StoreOp(
-                        _raw(flat[j]),
-                        _lds_ptr(base, ((wave * mr * 4 + j) * 64 + lane) * 16),
-                        alignment=16,
-                    )
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                fx.gpu.barrier()
+                _kwave_publish(base, flat, wave, lane, mr)
             if kk == 0:
-                vals = [Vec(v) for v in flat]
-                for k in range_constexpr(1, kw):
-                    for j in range_constexpr(mr * 4):
-                        other = Vec(
-                            llvm.load(
-                                T.vec(4, T.f32),
-                                _lds_ptr(
-                                    base,
-                                    (((nk + k * nw) * mr * 4 + j) * 64 + lane) * 16,
-                                ),
-                                alignment=16,
-                            )
-                        )
-                        vals[j] = vals[j] + other
+                vals = _kwave_sum(base, flat, nk, nw, kw, lane, mr)
                 for mi in range_constexpr(mr):
-                    y = [
-                        [
-                            _swiglu(
-                                fx.Float32(vals[mi * 4 + ni * 2][v]),
-                                fx.Float32(vals[mi * 4 + ni * 2 + 1][v]),
-                            )
-                            for v in range_constexpr(4)
-                        ]
-                        for ni in range_constexpr(2)
-                    ]
-                    amax = fx.math.absf(y[0][0])
-                    for ni in range_constexpr(2):
-                        for v in range_constexpr(4):
-                            z = fx.math.absf(y[ni][v])
-                            amax = (amax > z).select(amax, z)
-                    for sh in range_constexpr(2):
-                        z = amax.shuffle_xor(16 << sh, 64)
-                        amax = (amax > z).select(amax, z)
+                    y, amax = _swiglu_amax(vals, mi)
                     e = (amax.bitcast(fx.Int32) - fx.Int32(0xE00000)) >> 23
                     e = (e > 1).select(e, fx.Int32(1))
                     scale = (e << 23).bitcast(fx.Float32)
@@ -821,15 +778,7 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
                             (k % 2) * 2 + j % 2,
                         )
             flat = _hold([acc[mi][j] for mi in range(mr) for j in range(ni)])
-            for mi in range_constexpr(mr):
-                for j in range_constexpr(ni):
-                    v = Vec(flat[mi * ni + j])
-                    col = wave * (tn // 4) + j * 16 + l16
-                    for ii in range_constexpr(4):
-                        off = ((mi * 16 + q16 * 4 + ii) * tn + col) * 4
-                        llvm.StoreOp(_raw(v[ii]), _lds_ptr(base, off))
-            fx.rocdl.s_waitcnt(lgkmcnt=0)
-            fx.gpu.barrier()
+            _lds_rows_publish(base, flat, mr, ni, tn, wave, l16, q16)
             for rr in range_constexpr(bm // 8):
                 row = rr * 8 + tx // 32
                 packed = fx.Int32(IDS[mb * 16 + row])
@@ -841,7 +790,7 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
                     v = Vec(
                         llvm.load(
                             T.vec(2, T.f32),
-                            _lds_ptr(base, (row * tn + col) * 4),
+                            _lds_ptr(base + (row * tn + col) * 4),
                             alignment=8,
                         )
                     )
