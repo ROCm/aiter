@@ -44,7 +44,7 @@ struct opus_gemm_mxfp4_bpreshuffle_kargs_gfx950 {
     long long stride_sfb_batch;
     int grid_blocks;          // persistent kernel: number of launched blocks (avoids reading the dispatch packet)
     int split_k;              // MODE 2 (split-K): number of K segments S (grid = tiles * S); otherwise unused
-    void* __restrict__ ptr_ws;   // MODE 2: workspace = [tile counters (int, padded to 256 B)][tiles][S][B_M * B_N] fp32 partials
+    void* __restrict__ ptr_ws;   // MODE 2, S > 1: [S][batch][padded_M][padded_N] fp32 partials (M / N padded to whole tiles)
 };
 
 __host__ __device__ inline int opus_mxfp4_bpreshuffle_ceil_div(int a, int b) { return (a + b - 1) / b; }
@@ -55,7 +55,8 @@ __host__ __device__ inline int opus_mxfp4_bpreshuffle_min(int a, int b) { return
 // GROUP <1, 1, 32>.
 // MODE_: 0 = persistent (grid = min(tiles, CUs), next tile prefetched in the last K tile, bottom half of C stored in the
 //        next tile's prologue); 1 = one tile per block (grid = tiles, no cross-tile code); 2 = split-K, one (tile, K segment)
-//        per block, fp32 partials in a workspace, the last-arriving block of a tile reduces them and writes C.
+//        per block; S > 1: the blocks store fp32 partials to a workspace and splitk_reduce_kernel
+//        (splitk_reduce_gfx950.cuh), launched after this kernel, sums them into C.
 // BOUNDARY_: false drops the M / N boundary handling (M % B_M == 0 and N % B_N == 0 required).
 template<int BLOCK_SIZE_, typename BLOCK_, typename DTYPE_, typename VEC_, typename GROUP_, int MODE_ = 0, bool BOUNDARY_ = true>
 struct opus_gemm_a4w4_mxfp4_nt_bpreshuffle_traits_gfx950 {
@@ -158,11 +159,9 @@ template<int BM, int BN, int MODE = 0, bool BOUNDARY = true>
 using opus_mxfp4_nt_bpreshuffle_traits = opus_gemm_a4w4_mxfp4_nt_bpreshuffle_traits_gfx950<256, opus::seq<BM, BN, 256>,
     opus::tuple<opus::fp4_t, opus::fp4_t, opus::bf16_t, opus::fp32_t, opus::e8m0_t>, opus::seq<16, 16, 4>, opus::seq<1, 1, 32>, MODE, BOUNDARY>;
 
-// Split-K workspace: a fixed 4 KB counter block (one int per tile, at most 1024 tiles) followed by tiles * S partial
-// tiles of B_M * B_N fp32.  The launcher zeroes the counter block before every split-K launch (the workspace may be a
-// fresh torch.empty); each tile's last block also resets its own counter after the reduction.
-constexpr int OPUS_MXFP4_BPRESHUFFLE_SK_MAX_TILES = 1024;
-__host__ __device__ inline long opus_mxfp4_bpreshuffle_sk_counter_bytes(int /*tiles*/) { return OPUS_MXFP4_BPRESHUFFLE_SK_MAX_TILES * 4; }
-__host__ __device__ inline long opus_mxfp4_bpreshuffle_sk_ws_bytes(int tiles, int split_k, int b_m, int b_n) {
-    return opus_mxfp4_bpreshuffle_sk_counter_bytes(tiles) + static_cast<long>(tiles) * split_k * b_m * b_n * 4;
+// Split-K workspace (S > 1), fp32 elements: [S][batch][padded_M][padded_N], M / N padded to whole tiles -- the layout
+// splitk_reduce_kernel reads.
+__host__ __device__ inline size_t opus_mxfp4_bpreshuffle_sk_ws_numel(int m, int n, int batch, int split_k, int b_m, int b_n) {
+    return static_cast<size_t>(split_k) * batch * (static_cast<size_t>(opus_mxfp4_bpreshuffle_ceil_div(m, b_m)) * b_m)
+           * (static_cast<size_t>(opus_mxfp4_bpreshuffle_ceil_div(n, b_n)) * b_n);
 }

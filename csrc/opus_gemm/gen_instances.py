@@ -1245,6 +1245,11 @@ void
             for row in self._device_instantiations
             if row.get("splitk_reduce_arch") in SPLITK_REDUCE_ARCHES
         }
+        present_archs.update(
+            _kid_name_arch(row["kid_name"])
+            for row in self._host_instantiations
+            if row.get("uses_splitk_reduce", False)
+        )
         for row in self._device_instantiations:
             name = row["kid_name"]
             if row.get("uses_splitk_reduce", False):
@@ -1356,6 +1361,8 @@ void
             or ("_splitk_" in row["kid_name"])
             or row.get("uses_splitk_reduce", False)
             for row in self._device_instantiations
+        ) or any(
+            row.get("uses_splitk_reduce", False) for row in self._host_instantiations
         )
         if needs_reduce_tu:
             self._emit_splitk_reduce_tu()

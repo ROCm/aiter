@@ -37,11 +37,11 @@ from ...utility import dtypes
 from ._arch import _device_arch_and_cu
 
 A4W4_FAMILY = "a4w4"
-# Split-K workspace of the bpreshuffle .co kids (opus_mxfp4_bpreshuffle_sk_ws_bytes in
-# opus_gemm_traits_a4w4_mxfp4_nt_bpreshuffle_gfx950.cuh): [4 KB tile counters][tiles][S][B_M * B_N] fp32.
-_BPRESHUFFLE_SK_MAX_TILES = 1024
-_BPRESHUFFLE_SK_COUNTER_NUMEL = _BPRESHUFFLE_SK_MAX_TILES
-# Small-tile split-K workspace: [256 B handle][S][batch][padded_M][padded_N] fp32.
+# Split-K partials, summed into Y by splitk_reduce_kernel (splitk_reduce_gfx950.cuh):
+# [S][batch][padded_M][padded_N] fp32, M / N padded to whole tiles. The reduce kernel
+# indexes them with 32-bit offsets, so the partials stay under 4 GiB.
+_BPRESHUFFLE_SK_MAX_NUMEL = (2**32 - 1) // 4
+# The small-tile kids put a [256 B handle] in front of the partials.
 _BPRESHUFFLE_SMALL_WS_HEADER_NUMEL = 64
 
 
@@ -101,6 +101,17 @@ def _a4w4_bpreshuffle_plan(
     if split_k < 0:
         raise ValueError(f"OPUS a4w4 split_k must be >= 0, got {split_k}")
     tiles = _cdiv(M, inst.B_M) * _cdiv(N, inst.B_N) * batch
+    # fp32 partials of one K segment.
+    padded = batch * _cdiv(M, inst.B_M) * inst.B_M * _cdiv(N, inst.B_N) * inst.B_N
+
+    def partials(S: int) -> int:
+        if S * padded > _BPRESHUFFLE_SK_MAX_NUMEL:
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: split-K workspace of {S * padded} fp32 "
+                f"elements exceeds the reduce kernel's 4 GiB range (split_k={S})"
+            )
+        return S * padded
+
     if inst.kernel_tag == "a4w4_mxfp4_nt_bpreshuffle_small":
         S = max(1, split_k)
         if K // inst.B_K < S:
@@ -109,8 +120,7 @@ def _a4w4_bpreshuffle_plan(
             )
         if S == 1:
             return 1, 0
-        padded = _cdiv(M, inst.B_M) * inst.B_M * _cdiv(N, inst.B_N) * inst.B_N
-        return S, _BPRESHUFFLE_SMALL_WS_HEADER_NUMEL + S * batch * padded
+        return S, _BPRESHUFFLE_SMALL_WS_HEADER_NUMEL + partials(S)
     if inst.co_variant == "nob" and (M % inst.B_M or N % inst.B_N):
         raise ValueError(
             f"OPUS a4w4 kid {kid} needs M % {inst.B_M} == 0 and N % {inst.B_N} == 0"
@@ -127,9 +137,9 @@ def _a4w4_bpreshuffle_plan(
             (
                 s
                 for s in (8, 4, 2)
-                if tiles <= _BPRESHUFFLE_SK_MAX_TILES
-                and tiles * s <= cu_num
+                if tiles * s <= cu_num
                 and K % (s * inst.B_K) == 0
+                and s * padded <= _BPRESHUFFLE_SK_MAX_NUMEL
             ),
             1,
         )
@@ -140,12 +150,7 @@ def _a4w4_bpreshuffle_plan(
         )
     if S == 1:
         return 1, 0
-    if tiles > _BPRESHUFFLE_SK_MAX_TILES:
-        raise ValueError(
-            f"OPUS a4w4 kid {kid}: split-K supports at most "
-            f"{_BPRESHUFFLE_SK_MAX_TILES} tiles"
-        )
-    return S, _BPRESHUFFLE_SK_COUNTER_NUMEL + tiles * S * inst.B_M * inst.B_N
+    return S, partials(S)
 
 
 # ---- Execution adapters (opus_gemm / opus_bmm) ---------------------------------

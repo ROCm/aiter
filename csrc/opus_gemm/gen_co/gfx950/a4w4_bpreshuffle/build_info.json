@@ -383,7 +383,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "a7eb1e7b583e05923b37044a17141655912738d717d847ba1dc5c754764c69a0",
+      "co_sha256": "6bf0d7af6af7f38d18d942cca95de4dc4ac6b02d3a86952da11da2020384948c",
       "device_flags": [
         "-ffast-math"
       ],
@@ -399,7 +399,7 @@
       ],
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 44,
+      "sgpr_spill_count": 32,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a4w4_mxfp4_nt_bpreshuffle_co_256x128x256_sk",
       "tile": [
@@ -414,7 +414,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "6f91ba8b3e3097f9518817c3a754d8919f23b97941447332a38465bf2d8378d2",
+      "co_sha256": "8d2c615cccfd73631b4a425058fa03f618dadca4a5ed6f9853b57f2ed648a5b4",
       "device_flags": [
         "-ffast-math"
       ],
@@ -430,7 +430,7 @@
       ],
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 36,
+      "sgpr_spill_count": 29,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a4w4_mxfp4_nt_bpreshuffle_co_128x256x256_sk",
       "tile": [
@@ -445,7 +445,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "4b74089117d72feeb5d72c5d55a712cd6bde220685e3f8f2b576ea63e22b0c51",
+      "co_sha256": "80c492c2f2c44b403e9c08880d5d57d59d71b1a6fd7cfcbc19bdfed999adbfac",
       "device_flags": [
         "-ffast-math"
       ],
@@ -461,7 +461,7 @@
       ],
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 39,
+      "sgpr_spill_count": 27,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a4w4_mxfp4_nt_bpreshuffle_co_128x128x256_sk",
       "tile": [
@@ -476,7 +476,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "97894c7637b21cf0ff7fcaea1a63a9d432b67d3a102243d4166981d00f27822a",
+      "co_sha256": "eae8385db23e1e9e0d75ca495fab5e00e086b4f5feb59f7f9587f19eeac4cbda",
       "device_flags": [
         "-ffast-math"
       ],
@@ -492,7 +492,7 @@
       ],
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 38,
+      "sgpr_spill_count": 31,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a4w4_mxfp4_nt_bpreshuffle_co_192x256x256_sk",
       "tile": [
@@ -503,11 +503,11 @@
       "traits_args": "192, 256, 2, true",
       "undefined_symbols": [],
       "variant": "sk",
-      "vgpr_count": 492,
+      "vgpr_count": 480,
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "eaf3de361774be2d81e8cd2388390ee5b55da474cf6f6883c1cac5d79686e40c",
+      "co_sha256": "e68ae30a2e7cfc54e905bc507c8a2e125ed1f838e1498cfc5af8912396f0fc95",
       "device_flags": [
         "-ffast-math"
       ],
@@ -523,7 +523,7 @@
       ],
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 47,
+      "sgpr_spill_count": 35,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a4w4_mxfp4_nt_bpreshuffle_co_256x192x256_sk",
       "tile": [
@@ -534,7 +534,7 @@
       "traits_args": "256, 192, 2, true",
       "undefined_symbols": [],
       "variant": "sk",
-      "vgpr_count": 492,
+      "vgpr_count": 480,
       "vgpr_spill_count": 0
     },
     {

@@ -300,8 +300,6 @@ __device__ __forceinline__ void mma_quadrant(MMA& mma, const fp4x32_t (&v_a)[2][
 // Cache policy of the C stores: nt (non-temporal).  C is written once and never re-read, so it should not evict the
 // A / B tiles other blocks still read from L2; A / B keep the default policy.
 constexpr int C_AUX = 2;
-// Cache policy of the split-K partial stores / loads: sc0 sc1 (system coherent, bypass the non-coherent L2).
-constexpr int SK_AUX = 17;
 // Kernel body as a device function: it backs the template __global__ below and the extern "C" entry points of the
 // pre-compiled .co images (gen_co/build_co.py --arch gfx950).
 template<class Traits>
@@ -961,48 +959,24 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_nt_bpreshuffle_body(opus_gemm_mx
         __builtin_amdgcn_sched_barrier(0);
     }
 
-    // Split-K, S > 1: store this segment's fp32 partial tile (C fragment layout, row stride B_N) to the workspace; the
-    // last block to arrive for this tile (atomic counter, reset by that block) adds the other S - 1 partials and writes
-    // C below.
+    // Split-K, S > 1: store this segment's fp32 partial tile to the workspace ([S][batch][padded_M][padded_N] fp32,
+    // row-major, M / N padded to whole tiles) and stop; splitk_reduce_kernel, launched after this kernel, sums the S
+    // partials into C.  Rows / columns past the matrix land in the padding (A / B past the matrix load 0).
     if constexpr (T::SPLITK) {
-        int* const sk_last_p = reinterpret_cast<int*>(smem_sfa);   // broadcast flag (scale panels are no longer read)
         if (split_k > 1) {
-            const long tile_elems = static_cast<long>(T::B_M) * T::B_N;
-            float* const ws_tiles = reinterpret_cast<float*>(reinterpret_cast<char*>(kargs.ptr_ws) + opus_mxfp4_bpreshuffle_sk_counter_bytes(total_tiles));
-            int* const counters = reinterpret_cast<int*>(kargs.ptr_ws);
-            auto u_wc = partition_layout_c<T::VEC_C>(mma, opus::make_tuple(opus::number<T::B_N>{}, 1_I), p_coord_c);
-            auto part = [&](int s_) { return make_gmem(ws_tiles + (static_cast<long>(tile_id) * split_k + s_) * tile_elems,
-                                                       static_cast<unsigned int>(tile_elems * 4)); };
-            auto g_own = part(k_split);
+            const int padded_n = num_tiles_n * T::B_N;
+            const long padded_mn = static_cast<long>(tiles_per_batch / num_tiles_n) * T::B_M * padded_n;
+            float* const ws_tile = reinterpret_cast<float*>(kargs.ptr_ws) + (static_cast<long>(k_split) * kargs.batch + batch_id) * padded_mn
+                                 + static_cast<long>(row) * padded_n + col;
+            auto g_own = make_gmem(ws_tile, static_cast<unsigned int>(T::B_M) * static_cast<unsigned int>(padded_n) * 4u);
+            auto u_wc = partition_layout_c<T::VEC_C>(mma, opus::make_tuple(padded_n, 1_I), p_coord_c);
             const auto wc_offs = opus::layout_to_offsets<T::VEC_C>(u_wc);
             static_assert(MMA::mma_c_len == T::VEC_C);
-            auto wc_offset = [&](auto hm, auto hn, auto f) {
-                return wc_offs[f.value] + (hm.value * T::HALF_B_M * T::B_N + hn.value * T::HALF_B_N);
-            };
             opus::static_for<2>([&](auto hm) { opus::static_for<2>([&](auto hn) { opus::static_for<T::E_M * T::E_N>([&](auto f) {
-                store<T::VEC_C>(g_own, v_c[hm.value][hn.value][f.value], wc_offset(hm, hn, f), 0, opus::number<SK_AUX>{});
+                store<T::VEC_C>(g_own, v_c[hm.value][hn.value][f.value],
+                                wc_offs[f.value] + (hm.value * T::HALF_B_M * padded_n + hn.value * T::HALF_B_N));
             }); }); });
-            // No agent-scope fences (on gfx950 they write back / invalidate the whole L2): the partials use system-coherent
-            // stores / loads that bypass the non-coherent L2, so vmcnt(0) before the relaxed device-scope counter is enough.
-            s_waitcnt_vmcnt(0_I);
-            sync_threads();
-            if (thread_id_x() == 0) {
-                const int arrived = __scoped_atomic_fetch_add(&counters[tile_id], 1, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                const int last = arrived == split_k - 1;
-                if (last) __scoped_atomic_store_n(&counters[tile_id], 0, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                *sk_last_p = last;
-            }
-            s_waitcnt_lgkmcnt(0_I);
-            sync_threads();
-            if (!*sk_last_p) return;
-            for (int s2 = 0; s2 < split_k; ++s2) {
-                if (s2 == k_split) continue;
-                auto g_p = part(s2);
-                opus::static_for<2>([&](auto hm) { opus::static_for<2>([&](auto hn) { opus::static_for<T::E_M * T::E_N>([&](auto f) {
-                    const auto q = load<T::VEC_C>(g_p, wc_offset(hm, hn, f), 0, opus::number<SK_AUX>{});
-                    opus::static_for<MMA::mma_c_len>([&](auto j) { v_c[hm.value][hn.value][f.value][j.value] += q[j.value]; });
-                }); }); });
-            }
+            return;
         }
     }
 

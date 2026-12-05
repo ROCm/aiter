@@ -3259,12 +3259,18 @@ _A4W4_BPRESHUFFLE_KARGS = """
     auto stream = aiter::getCurrentHIPStream();"""
 
 
-def _record_a4w4_bpreshuffle_host(cg, k):
+# splitk_reduce_kernel indexes the workspace with 32-bit element offsets and a 32-bit byte range.
+_A4W4_BPRESHUFFLE_REDUCE_LIMIT = """        AITER_CHECK({numel} <= UINT32_MAX / sizeof(float), "{name}: split-K workspace of ", {numel},
+                    " fp32 elements exceeds the reduce kernel's 4 GiB range; use a smaller splitK");"""
+
+
+def _record_a4w4_bpreshuffle_host(cg, k, uses_splitk_reduce=False):
     for CDtype in k.output_dtypes:
         cg._host_instantiations.append(
             {
                 "kid_name": k.name,
                 "dtype": CDtype,
+                "uses_splitk_reduce": uses_splitk_reduce,
                 "host_decl": (
                     f"template void\n{k.name}<{CDtype}>(\n    aiter_tensor_t &XQ,\n"
                     f"    aiter_tensor_t &WQ,\n    aiter_tensor_t &Y{_A4W4_BPRESHUFFLE_HOST_EXTRA});\n"
@@ -3281,8 +3287,9 @@ def gen_a4w4_bpreshuffle_co_instance(
     The device code is gen_co/gfx950/a4w4_bpreshuffle/<k.name>.co (build_co.py --arch gfx950),
     loaded at runtime by opus_co_launch_gfx950.cuh; no device TU.
     Split-K (variant "sk"): splitK = S segments of K, resolved by the caller
-    (aiter/ops/opus/gemm_op_a4w4.py); S > 1 needs a caller-owned fp32 workspace
-    of opus_mxfp4_bpreshuffle_sk_ws_bytes() whose tile-counter block is zeroed here.
+    (aiter/ops/opus/gemm_op_a4w4.py); S > 1: the blocks write fp32 partials to a
+    caller-owned workspace of opus_mxfp4_bpreshuffle_sk_ws_numel() elements and
+    splitk_reduce_kernel (splitk_reduce_gfx950.cuh) sums them into Y.
     """
     from opus_gemm_common import A4W4_BPRESHUFFLE_CO_DIR, A4W4_BPRESHUFFLE_CO_MODE
 
@@ -3298,17 +3305,19 @@ def gen_a4w4_bpreshuffle_co_instance(
     kargs.split_k = S;
     grid_x = tiles * S;
     if (S > 1) {{
-        AITER_CHECK(tiles <= OPUS_MXFP4_BPRESHUFFLE_SK_MAX_TILES, "{k.name}: split-K supports at most ",
-                    OPUS_MXFP4_BPRESHUFFLE_SK_MAX_TILES, " tiles (got ", tiles, ")");
         AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
-        const size_t ws_bytes = opus_mxfp4_bpreshuffle_sk_ws_bytes(tiles, S, {k.B_M}, {k.B_N});
-        void* ws = opus_validate_workspace(workspace.value(), XQ, AITER_DTYPE_fp32,
-                                          (ws_bytes + 3) / 4, 256, "{k.name}");
-        // Per-tile arrival counters: the last block of a tile reduces the partials.
-        HIP_CALL(hipMemsetAsync(ws, 0, opus_mxfp4_bpreshuffle_sk_counter_bytes(tiles), stream));
-        kargs.ptr_ws = ws;
+        const size_t ws_numel = opus_mxfp4_bpreshuffle_sk_ws_numel(M, N, batch, S, {k.B_M}, {k.B_N});
+{_A4W4_BPRESHUFFLE_REDUCE_LIMIT.format(name=k.name, numel="ws_numel")}
+        kargs.ptr_ws = opus_validate_workspace(workspace.value(), XQ, AITER_DTYPE_fp32, ws_numel, 256, "{k.name}");
     }}"""
+        reduce_code = f"""
+    if (kargs.split_k > 1)
+        splitk_reduce_kernel<16, 64, __bf16, false, __bf16, true>
+            <<<dim3((N + 1023) / 1024, batch * M), dim3(64), 0, stream>>>(
+                kargs.ptr_ws, reinterpret_cast<__bf16*>(Y.data_ptr()), kargs.split_k, M, N, batch,
+                (M + {k.B_M} - 1) / {k.B_M} * {k.B_M}, (N + {k.B_N} - 1) / {k.B_N} * {k.B_N}, nullptr, 0);"""
     else:
+        reduce_code = ""
         mode_code = f"""AITER_CHECK(splitK <= 1, "{k.name} does not split K (splitK=", splitK, ")");"""
         if mode == 0:  # persistent: at most one block per CU
             mode_code += "\n    grid_x = tiles < cus ? tiles : cus;"
@@ -3335,12 +3344,13 @@ def gen_a4w4_bpreshuffle_co_instance(
     {mode_code}
     kargs.grid_blocks = grid_x;
     static AiterAsmKernelFast& kernel = opus_gfx950_co::co_kernel("{k.name}", "{k.name}.co", "{A4W4_BPRESHUFFLE_CO_DIR}");
-    opus_co_launch_gfx950<{A4W4_BPRESHUFFLE_KARGS_BYTES}>(kernel, dim3(grid_x), dim3({k.BLOCK_SIZE}), kargs, stream);
+    opus_co_launch_gfx950<{A4W4_BPRESHUFFLE_KARGS_BYTES}>(kernel, dim3(grid_x), dim3({k.BLOCK_SIZE}), kargs, stream);{reduce_code}
 }}
 #endif // launcher only on regular host pass
 """
     write_if_changed(os.path.join(cg.impl_path, f"{k.name}.cuh"), INSTANCE_IMPL)
-    _record_a4w4_bpreshuffle_host(cg, k)
+    # No device TU of its own: a split-K kid still needs the shared reduce TU.
+    _record_a4w4_bpreshuffle_host(cg, k, uses_splitk_reduce=mode == 2)
 
 
 def gen_a4w4_bpreshuffle_small_instance(
@@ -3391,6 +3401,7 @@ __global__ __launch_bounds__(256, 1) void {kernel_func}({kargs_name} kargs);
     AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
     const int padded_m = tm * {bm}, padded_n = tn * {bn};
     const size_t partial_numel = (size_t)S * batch * padded_m * padded_n;
+{_A4W4_BPRESHUFFLE_REDUCE_LIMIT.format(name=k.name, numel="partial_numel").replace("        ", "    ")}
     char* ws = static_cast<char*>(opus_validate_workspace(
         workspace.value(), XQ, AITER_DTYPE_fp32, 64 + partial_numel, 256, "{k.name}"));
     // opus_splitk_ws_handle::ptr (the kernel does not read .bytes), as two dword
