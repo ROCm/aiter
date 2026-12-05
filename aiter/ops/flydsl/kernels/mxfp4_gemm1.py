@@ -13,6 +13,7 @@ from .mxfp4_gemm_common import (
     _activation_mul_batch,
     _buffer_rsrc,
     _e8m0_from_amax,
+    _expert_i32_buffer_tiles,
     _fabs_f32,
     _global_f32_at,
     _global_i32_at,
@@ -97,6 +98,7 @@ def _gemm1_body(
     k_wave=1,
     epi_splits=1,
     k_stages=kStages,
+    bf16_act_quant=False,
 ):
     # A-code tile bytes/row: fp4 packs 2 codes/byte (BK/2); fp8 is 1 B/elem (BK).
     KH_TILE = BK if a_dtype == "fp8" else BK // 2
@@ -159,7 +161,13 @@ def _gemm1_body(
     _asc_per_mb = max(BM // 32, 1) * kAS_per_chunk_dw * 4
     ascale_num = fx.Int64(i32_total_m_blocks) * fx.Int64(_asc_per_mb)
 
-    bq_tiles = _global_i32_buffer_tiles(arg_bq, BQ_BYTES, 4)
+    # Past 4 GiB the 32-bit buffer cannot reach every expert: re-base W per expert.
+    if const_expr(BQ_BYTES > 0xFFFFFFFF):
+        bq_tiles = _expert_i32_buffer_tiles(arg_bq, e, N_OUT * K_HALF, 4)
+        e_row = fx.Int32(0)
+    else:
+        bq_tiles = _global_i32_buffer_tiles(arg_bq, BQ_BYTES, 4)
+        e_row = e * fx.Int32(N_OUT)
     bq_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(b_aux), fx.Int32)
 
     bscale_tiles = _global_i32_buffer_tiles(arg_bscale, BSCALE_BYTES, 1)
@@ -240,7 +248,7 @@ def _gemm1_body(
             g = tile_il & fx.Int32(1)
             n0 = tile_il >> fx.Int32(1)
             col = (g * fx.Int32(N0_HALF) + n0) * fx.Int32(16)
-        v = (e * fx.Int32(N_OUT) + col) * fx.Int32(K_HALF)
+        v = (e_row + col) * fx.Int32(K_HALF)
         b_load_s_base.append(rocdl.readfirstlane(T.i32, v))
 
     if const_expr(interleave):
@@ -1332,10 +1340,11 @@ def _gemm1_body(
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
                 swiglu_limit=swiglu_limit,
+                swiglu_alpha_first=bf16_act_quant,
             )
-            if const_expr(out_dtype == "fp8"):
+            if const_expr(out_dtype == "fp8" or bf16_act_quant):
                 # Match the existing two-stage path: activation is materialized
-                # as BF16 before the inter-stage MXFP8 quantization.
+                # as BF16 before the inter-stage MX quantization.
                 result = [value.to(fx.BFloat16).to(fx.Float32) for value in result]
 
             local_max = _fabs_f32(result[0])
@@ -1590,6 +1599,7 @@ def compile_gemm1_a4w4_port(
     native_scale_layout=False,
     num_waves=4,
     k_wave=1,
+    bf16_act_quant=False,
 ):
     """Compile GEMM1 with expert-sorted output."""
     try:
@@ -1687,6 +1697,8 @@ def compile_gemm1_a4w4_port(
         name_suffix += f"_kw{k_wave}"
     if epi_splits > 1:
         name_suffix += f"_es{epi_splits}"
+    if bf16_act_quant:
+        name_suffix += "_bf16q"
 
     block_threads = num_waves * k_wave * 64
 
@@ -1787,6 +1799,7 @@ def compile_gemm1_a4w4_port(
                 k_wave=k_wave,
                 epi_splits=epi_splits,
                 k_stages=k_stages,
+                bf16_act_quant=bf16_act_quant,
             )
 
     @flyc.jit
@@ -1828,8 +1841,13 @@ def compile_gemm1_a4w4_port(
             stream=stream,
         )
 
+    llvm_opts = {}
     if k_stages == 1:
-        launch_gemm1.compile_hints = {
-            "llvm_options": {"amdgpu-sched-strategy": "iterative-minreg"},
-        }
+        llvm_opts["amdgpu-sched-strategy"] = "iterative-minreg"
+    if a_dtype == "fp8":
+        # a8w4 stage 1: FlyDSL >= 0.5.5 (new LLVM) loses 3-5% on large shapes; reverse
+        # local assignment recovers it. a4w4 keeps the defaults.
+        llvm_opts["greedy-reverse-local-assignment"] = True
+    if llvm_opts:
+        launch_gemm1.compile_hints = {"llvm_options": llvm_opts}
     return launch_gemm1
