@@ -63,7 +63,7 @@ def _install_fake_provider(tmp_path, monkeypatch, *, behavior="serve"):
     token = uuid.uuid4().hex
     module_name = f"fake_aiter_provider_{token}"
     provider_name = f"fake-provider-{token}"
-    declared_version = 2 if behavior == "wrong-version" else 1
+    declared_version = 3 if behavior == "wrong-version" else 2
     module = tmp_path / f"{module_name}.py"
     module.write_text(
         textwrap.dedent(f"""
@@ -77,7 +77,7 @@ def _install_fake_provider(tmp_path, monkeypatch, *, behavior="serve"):
                 op_versions = {{"sp_qkv_fused": frozenset({{{declared_version}}})}}
 
                 def select(self, op, args, kwargs):
-                    if op.name != "sp_qkv_fused" or op.version != 1:
+                    if op.name != "sp_qkv_fused" or op.version != 2:
                         return None
                     if {behavior!r} == "decline":
                         return None
@@ -192,7 +192,7 @@ def test_routed_op_registers_against_the_main_interface():
     assert plugin.ENTRY_POINT_GROUP == "aiter.plugins"
     routed = plugin.status()["routed_ops"]
     assert "sp_qkv_fused" in routed
-    assert routed["sp_qkv_fused"]["version"] == 1
+    assert routed["sp_qkv_fused"]["version"] == 2
 
 
 def test_no_provider_runs_the_native_reference():
