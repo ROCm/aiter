@@ -815,8 +815,8 @@ def moe_route_quant(
     chain reads.
     ``router_weight_lines`` (``router_line_layout``) is built and cached from ``router_weight`` when omitted.
     ``num_valid_rows`` (a device int tensor of one element, e.g. a CUDA-graph bucket's real row count): the rows
-    from it on route and quantize as all-zero rows, whatever they hold (stale pad rows); at 449-512 rows inside the
-    router launch, at 8-128 rows by zeroing them first.
+    from it on route and quantize as all-zero rows, whatever they hold (stale pad rows): the router launches read
+    the count on the device and mask those rows' loads.
     """
     from aiter.ops.flydsl.fused_moe_m3_decode import router_lines
     from aiter.ops.flydsl.fused_moe_m3_mid import ROWS as MID_ROWS
@@ -875,6 +875,7 @@ def moe_route_quant(
         correction_bias,
         routed_scaling_factor,
         cfg,
+        num_valid_rows,
     )
 
 

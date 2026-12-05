@@ -27,6 +27,7 @@ from .decode_router_common import (
     PRELOAD_HINTS,
     _dpp,
     _ir,
+    load_valid_rows,
 )
 
 H = 6144
@@ -52,7 +53,11 @@ def _maxf_nn(a, b):
 
 
 def compile_router_topk_sorted(
-    num_experts: int, topk: int, split_k: int, token_major: bool = False
+    num_experts: int,
+    topk: int,
+    split_k: int,
+    token_major: bool = False,
+    masked: bool = False,
 ):
     """Each lane sorts its four choices once; the winning lane pops its head after each pick.
 
@@ -61,6 +66,8 @@ def compile_router_topk_sorted(
 
     Args:
         token_major: contiguous [m, S, 128] partials, read at constant split offsets.
+        masked: rows from ``*arg_valid`` (int32 on the device, read by the launch) on read zero partials: they
+            route exactly as all-zero rows.
     """
     assert num_experts == 128 and topk == 4 and split_k % 8 == 0 and 8 <= split_k <= 96
     E, K, S = num_experts, topk, split_k
@@ -68,6 +75,7 @@ def compile_router_topk_sorted(
         f"router_splitk_biased_top{K}_sorted_h{H}_e{E}_s{S}"
         + "_half_tree_maxnum_direct_weight"
         + ("_token_partials" if token_major else "")
+        + ("_masked" if masked else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
@@ -82,6 +90,7 @@ def compile_router_topk_sorted(
         i32_sk: fx.Int32,
         i32_stk: fx.Int32,
         i32_scale: fx.Int32,  # routed_scaling_factor (fp32 bits)
+        arg_valid: fx.Int64,  # (masked) int32 [1]: the rows from it on read as zero
     ):
         tx, pid = fx.thread_idx.x, fx.block_idx.x
         lane = tx % 64
@@ -102,6 +111,9 @@ def compile_router_topk_sorted(
                 arg_ids, num_records_bytes=out_bytes
             )
             has = lane < E // 4
+            live = None
+            if const_expr(masked):
+                live = t < load_valid_rows(arg_valid)
             el = lane % 32 * 4 + lane // 32 * 2
             base = t * (S * E if const_expr(token_major) else i32_sm) + el
             parts = [
@@ -111,6 +123,7 @@ def compile_router_topk_sorted(
                         base + k * (E if const_expr(token_major) else i32_sk),
                         vec_width=2,
                         dtype=fx.Float32,
+                        mask=live,
                     )
                 )
                 for k in range_constexpr(S)
@@ -205,6 +218,7 @@ def compile_router_topk_sorted(
         i32_sk: fx.Int32,
         i32_stk: fx.Int32,
         i32_scale: fx.Int32,
+        arg_valid: fx.Int64,
         stream: fx.Stream,
     ):
         kernel(
@@ -218,6 +232,7 @@ def compile_router_topk_sorted(
             i32_sk,
             i32_stk,
             i32_scale,
+            arg_valid,
         ).launch(
             grid=(fx.Int64(i32_m), 1, 1),
             block=(64 * NW, 1, 1),
@@ -230,5 +245,11 @@ def compile_router_topk_sorted(
 
 
 @functools.cache
-def _get_kernel(num_experts: int, topk: int, split_k: int, token_major: bool = False):
-    return compile_router_topk_sorted(num_experts, topk, split_k, token_major)
+def _get_kernel(
+    num_experts: int,
+    topk: int,
+    split_k: int,
+    token_major: bool = False,
+    masked: bool = False,
+):
+    return compile_router_topk_sorted(num_experts, topk, split_k, token_major, masked)

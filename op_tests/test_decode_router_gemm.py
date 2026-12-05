@@ -132,6 +132,7 @@ def _run_quant(x, w, quant):
         s.data_ptr(),
         q8.data_ptr(),
         s8.data_ptr(),
+        0,  # not masked
     )
     return p, (q, s), (q8, s8)
 

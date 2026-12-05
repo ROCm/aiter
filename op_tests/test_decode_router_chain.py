@@ -118,3 +118,161 @@ def test_topk_quant_rejects_bad_outputs():
         splitk_biased_topk_mxfp4_mxfp8_quant(
             parts, bias, wt[:, :2], ids[:, :2], SCALE, x
         )
+
+
+# ---------------------------------------------------------------- pad rows (num_valid_rows)
+
+
+def _mask_cfgs(n):
+    """The default config and every config the tuner may pick for ``n`` rows (the direct / lines / nblocks GEMMs
+    with the quant in the top-k launch, and the quant appended / prepended to the GEMM launch).
+    """
+    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import router_candidates
+
+    return list(router_candidates(n))
+
+
+def _stale(n, seed=3):
+    g = torch.Generator(device="cuda").manual_seed(seed + n)
+    return torch.randn(n, H, device="cuda", generator=g).bfloat16()
+
+
+def _with_pad(x, valid, zero):
+    """x with the rows from ``valid`` on zeroed, or holding stale non-zero values (a NaN and an Inf included)."""
+    out = x.clone()
+    if valid < x.shape[0]:
+        if zero:
+            out[valid:] = 0
+        else:
+            out[valid:] = out[valid:] * 50 + 7  # non-zero garbage in every pad value
+            out[valid, 7] = float("nan")
+            out[-1, 9] = float("inf")
+    return out
+
+
+def _flat(r):
+    (q4, s4), (q8, s8), wt, ids = r
+    return q4, s4, q8, s8, wt, ids
+
+
+def _same(got, want):
+    return all(torch.equal(g, w) for g, w in zip(_flat(got), _flat(want)))
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("n", [8, 64, 128])
+def test_pad_rows_are_masked_in_the_launches(n, dtype):
+    """``num_valid_rows``: for every router config, the rows from it on (stale values, NaN / Inf included) give
+    bit for bit what the unmasked chain gives for zeroed rows; the count is read on the device, so one compiled
+    kernel serves every value."""
+    from aiter.ops.flydsl.kernels.mega_moe_tp import (
+        decode_router_gemm_nblocks,
+        decode_router_topk_quant,
+        decode_router_topk_sorted,
+    )
+
+    w, bias = _weights()
+    wl = router_line_layout(w)
+    x = _stale(n)
+    cfgs = _mask_cfgs(n)
+    assert {c.quant for c in cfgs} == {0, 1, 2}
+    caches = [
+        m._get_kernel
+        for m in (
+            decode_router_gemm_nblocks,
+            decode_router_topk_quant,
+            decode_router_topk_sorted,
+        )
+    ]
+    nv = torch.zeros(1, dtype=dtype, device="cuda")
+    checked = 0
+    for cfg in cfgs:
+        compiled = None
+        for valid in (1, n - 3, n):
+            nv.fill_(valid)
+            got = route_quant_small(
+                _with_pad(x, valid, zero=False), w, wl, bias, SCALE, cfg, nv
+            )
+            want = route_quant_small(
+                _with_pad(x, valid, zero=True), w, wl, bias, SCALE, cfg
+            )
+            assert got is not None and want is not None, cfg.name()
+            assert _same(got, want), (cfg.name(), valid)
+            if valid < n:  # the stale rows do reach the outputs of an unmasked launch
+                stale = _with_pad(x, valid, zero=False)
+                unmasked = route_quant_small(stale, w, wl, bias, SCALE, cfg)
+                assert not _same(unmasked, want), (cfg.name(), valid)
+            # the value is not part of any compile key: nothing is compiled after the first value
+            sizes = [c.cache_info().currsize for c in caches]
+            assert compiled is None or sizes == compiled, cfg.name()
+            compiled = sizes
+            checked += 1
+    assert checked == 3 * len(cfgs)
+
+
+@pytest.mark.parametrize("n", [8, 64, 128])
+def test_pad_row_count_changes_between_graph_replays(n):
+    """A captured CUDA graph replays the launches without the host code: the pad rows follow the tensor's value at
+    replay time (default config and the tuned row's)."""
+    w, bias = _weights()
+    wl = router_line_layout(w)
+    x = _stale(n)
+    buf = x.clone()
+    nv = torch.tensor([n], dtype=torch.int32, device="cuda")
+    for cfg in _mask_cfgs(n)[:1] + _mask_cfgs(n)[-1:]:
+        route_quant_small(buf, w, wl, bias, SCALE, cfg, nv)  # compile outside capture
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            got = route_quant_small(buf, w, wl, bias, SCALE, cfg, nv)
+        for valid in (n - 3, 1, n, 5):
+            nv.fill_(valid)
+            buf.copy_(_with_pad(x, valid, zero=False))
+            graph.replay()
+            torch.cuda.synchronize()
+            want = route_quant_small(
+                _with_pad(x, valid, zero=True), w, wl, bias, SCALE, cfg
+            )
+            assert _same(got, want), (cfg.name(), valid)
+
+
+@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("n", [8, 128])
+def test_pad_rows_full_of_nan_or_inf_do_not_leak(n, fill):
+    """Pad rows of a bucket that is not full can hold NaN / Inf in every element (a previous step's rows): the
+    launches mask their loads (a select, not a multiply, which would turn 0 * NaN into NaN), so every output --
+    the valid rows' included -- is bit for bit the zeroed-rows result, and finite."""
+    w, bias = _weights()
+    wl = router_line_layout(w)
+    x = _stale(n)
+    nv = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for cfg in _mask_cfgs(n):
+        for valid in (1, n - 3):
+            nv.fill_(valid)
+            dirty = x.clone()
+            dirty[valid:] = fill
+            got = route_quant_small(dirty, w, wl, bias, SCALE, cfg, nv)
+            want = route_quant_small(
+                _with_pad(x, valid, zero=True), w, wl, bias, SCALE, cfg
+            )
+            assert got is not None and _same(got, want), (cfg.name(), valid, fill)
+            wt = _flat(got)[4]
+            assert torch.isfinite(wt.float()).all(), (cfg.name(), valid, fill)
+
+
+def test_num_valid_rows_none_and_bad_tensors():
+    """None keeps the unmasked kernels (same outputs as before); a count the launch cannot read returns None."""
+    w, bias = _weights()
+    wl = router_line_layout(w)
+    x = _stale(64)
+    base = route_quant_small(x, w, wl, bias, SCALE)
+    assert _same(route_quant_small(x, w, wl, bias, SCALE, None, None), base)
+    full = torch.tensor(64, dtype=torch.int64, device="cuda")  # a 0-dim count
+    assert _same(route_quant_small(x, w, wl, bias, SCALE, None, full), base)
+    for bad in (
+        torch.tensor([64], dtype=torch.int32),  # on the host
+        torch.tensor([64, 64], dtype=torch.int32, device="cuda"),
+        torch.tensor([64.0], device="cuda"),
+        64,
+    ):
+        assert route_quant_small(x, w, wl, bias, SCALE, None, bad) is None

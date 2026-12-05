@@ -34,6 +34,7 @@ from .decode_router_common import (
     _e8m0_even_e2m1,
     _fmax3_abs,
     _ir,
+    load_valid_rows,
     on_supported_device,
     run_on_device,
 )
@@ -69,6 +70,7 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
     split_k: int,
     token_major: bool = False,
     quant_only: bool = False,
+    masked: bool = False,
 ):
     """Each lane sorts its four choices once; the winning lane pops its head after each pick.
 
@@ -79,6 +81,9 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
         token_major: contiguous [m, S, 128] partials, read at constant split offsets.
         quant_only: only the quant workgroups (no top-k, no partials / bias / outputs read or written): the input
             quant of a caller whose top-k comes from elsewhere (``quant_mxfp4_mxfp8``).
+        masked: rows from ``*arg_valid`` (int32 on the device, read by the launch) on read zero partials and zero
+            x, so they route and quantize exactly as all-zero rows (a CUDA-graph bucket's pad rows hold stale
+            activations). The router GEMM's partials of those rows are never read.
     """
     assert num_experts == 128 and topk == 4
     E, K, S = num_experts, topk, split_k
@@ -88,6 +93,7 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
         + "_half_tree_maxnum_direct_weight"
         + ("_token_partials" if token_major else "")
         + ("_quant_only" if quant_only else "")
+        + ("_masked" if masked else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
@@ -107,6 +113,7 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
         arg_s: fx.Int64,  # routed e8m0 [M,H/32]
         arg_q8: fx.Int64,
         arg_s8: fx.Int64,
+        arg_valid: fx.Int64,  # (masked) int32 [1]: the rows from it on read as zero
     ):
         tx, pid = fx.thread_idx.x, fx.block_idx.x
         lane = tx % 64
@@ -129,6 +136,9 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                     arg_ids, num_records_bytes=out_bytes
                 )
                 has = lane < E // 4
+                live = None
+                if const_expr(masked):
+                    live = t < load_valid_rows(arg_valid)
                 el = lane % 32 * 4 + lane // 32 * 2
                 base = t * (S * E if const_expr(token_major) else i32_sm) + el
                 parts = [
@@ -138,6 +148,7 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                             base + k * (E if const_expr(token_major) else i32_sk),
                             vec_width=2,
                             dtype=fx.Float32,
+                            mask=live,
                         )
                     )
                     for k in range_constexpr(S)
@@ -231,6 +242,12 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                 xr = buffer_ops.create_buffer_resource_from_addr(
                     arg_x, num_records_bytes=row_bytes
                 )
+                # a workgroup's 64 groups are of one row (BLOCKS is a multiple of 64)
+                x_live = None
+                if const_expr(masked):
+                    x_live = (pid - top_m) // (BLOCKS // 64) < load_valid_rows(
+                        arg_valid
+                    )
                 xv = [
                     [
                         Vec(
@@ -239,6 +256,7 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                                 (blk_base + lane + 64 * b) * 16 + j * 4,
                                 vec_width=4,
                                 dtype=fx.Int32,
+                                mask=x_live,
                             )
                         )
                         for j in range_constexpr(4)
@@ -319,6 +337,7 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
         arg_s: fx.Int64,
         arg_q8: fx.Int64,
         arg_s8: fx.Int64,
+        arg_valid: fx.Int64,
         stream: fx.Stream,
     ):
         kernel(
@@ -337,6 +356,7 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
             arg_s,
             arg_q8,
             arg_s8,
+            arg_valid,
         ).launch(
             grid=(
                 fx.Int64(
@@ -362,9 +382,10 @@ def _get_kernel(
     split_k: int,
     token_major: bool = False,
     quant_only: bool = False,
+    masked: bool = False,
 ):
     return compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
-        num_experts, topk, split_k, token_major, quant_only
+        num_experts, topk, split_k, token_major, quant_only, masked
     )
 
 
@@ -409,6 +430,7 @@ def quant_mxfp4_mxfp8(x: torch.Tensor):
         s.data_ptr(),
         q8.data_ptr(),
         s8.data_ptr(),
+        0,  # not masked
     )
     return (q, s), (q8, s8)
 
@@ -420,9 +442,12 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
     topk_ids: torch.Tensor,  # [M, topk] int32, same row stride
     routed_scaling_factor: float,
     x: torch.Tensor,  # bf16 [M, H] contiguous
+    num_valid_rows: torch.Tensor | None = None,  # int32 [1] on x's device
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Top-k and both input quants from one bf16 read, 1-256 rows ->
     ((FP4 codes, e8m0 scales), (FP8 codes, e8m0 scales)). Raises ValueError for inputs outside that contract.
+    Rows from ``num_valid_rows`` on (read on the device by the launch) route and quantize as all-zero rows: their
+    partials and x are not read.
     """
     m, split_k, num_experts = partials.shape
     topk = topk_ids.shape[1]
@@ -453,11 +478,21 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
             <= MAX_BUFFER_BYTES
         )
         and on_supported_device(x, partials, correction_bias, topk_weights, topk_ids)
+        and (
+            num_valid_rows is None
+            or (
+                num_valid_rows.dtype == torch.int32
+                and num_valid_rows.numel() == 1
+                and num_valid_rows.device == x.device
+            )
+        )
     ):
         raise ValueError(
             "splitk_biased_topk_mxfp4_mxfp8_quant: unsupported inputs (1-256 rows of bf16 [m, 6144] x, fp32 "
-            f"[m, split_k, 128] partials, fp32 [128] bias, fp32 / int32 [m, 4] outputs on one gfx950 device): "
-            f"x {tuple(x.shape)} {x.dtype}, partials {tuple(partials.shape)} {partials.dtype}"
+            f"[m, split_k, 128] partials, fp32 [128] bias, fp32 / int32 [m, 4] outputs, num_valid_rows None or "
+            f"int32 [1], all on one gfx950 device): x {tuple(x.shape)} {x.dtype}, partials "
+            f"{tuple(partials.shape)} {partials.dtype}, num_valid_rows "
+            f"{None if num_valid_rows is None else (tuple(num_valid_rows.shape), num_valid_rows.dtype, num_valid_rows.device)}"
         )
     q = torch.empty((m, H // 2), dtype=torch.uint8, device=x.device)
     s = torch.empty((m, H // 32), dtype=torch.uint8, device=x.device)
@@ -470,10 +505,13 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
         partials.stride(0) == split_k * num_experts
         and partials.stride(1) == num_experts
     )
-    launch = (
-        _get_kernel(num_experts, topk_ids.shape[1], split_k, True)
-        if token_major
-        else _get_kernel(num_experts, topk_ids.shape[1], split_k)
+    launch = _get_kernel(
+        num_experts,
+        topk_ids.shape[1],
+        split_k,
+        token_major,
+        False,
+        num_valid_rows is not None,
     )
     run_on_device(
         launch,
@@ -493,5 +531,6 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
         s.data_ptr(),
         q8.data_ptr(),
         s8.data_ptr(),
+        0 if num_valid_rows is None else num_valid_rows.data_ptr(),
     )
     return (q, s), (q8, s8)
