@@ -26,12 +26,12 @@ from aiter.ops.opus import (
 from aiter.ops.opus._arch import GFX950, GFX1250, SUPPORTED_OPUS_ARCHES
 from aiter.ops.opus.launch_plan import _get_cached_a16w16_launch_plan
 from csrc.opus_gemm.opus_gemm_common import (
+    _INT32_MAX,
     CO_KERNELS_JSON,
     DEFAULT_COMPILED_KIDS_BY_NAMESPACE,
     GFX1250_4WAVE_CO_KIDS,
     GFX1250_SPLITK_FUSE_KIDS,
     OPUS_KERNEL_TAGS_BY_ARCH_FAMILY,
-    _INT32_MAX,
     _load_co_kernels,
     a8w8_mxscale_bpreshuffle_supports_shape,
     bpreshuffle_workspace_bytes,
@@ -1001,11 +1001,11 @@ def _padded_lookup_m(m, n, tuned):
     return next((x for x in (m, gl0, gl1) if x in tuned), None)
 
 
-def _table_sweep_ms(tuned_ms, tiles):
+def _table_sweep_ms(tuned_ms, tiles, n):
     """M values to try for one (N, K): around every OPUS row (tiles maps its M to
     its kernel's B_M), the ends and the middle of the range a padded-M lookup
-    sends to it, tile and 16-row boundaries +-1, small and odd values, and Ms
-    above the largest tuned one."""
+    sends to it, tile and 16-row boundaries +-1, small and odd values, Ms above
+    the largest tuned one, and the first M whose bf16 Y (M x N) passes 2 GiB."""
     out = {1, 2, 3, 5, 7, 9, 15, 17, 31, 33}
     prev = 0
     for m in tuned_ms:
@@ -1021,6 +1021,7 @@ def _table_sweep_ms(tuned_ms, tiles):
         prev = m
     top = max(tuned_ms)
     out |= {top + 1, top + 129, 2 * top + 1, 8193, 9001, 20001}
+    out.add(_INT32_MAX // (2 * n) + 1)
     return sorted(x for x in out if x > 0)
 
 
@@ -1099,7 +1100,7 @@ def test_gfx950_shipped_table_runs_its_padded_m_range(
 
     monkeypatch.setattr(opus, "opus_gemm", capture)
     fails, reached = [], set()
-    for m in _table_sweep_ms(tuned_ms, tiles):
+    for m in _table_sweep_ms(tuned_ms, tiles, n):
         config = op.get_mxscale_bpreshuffle_config(m, n, k, "128x128")
         if config is None or config["libtype"] != "opus":
             continue
