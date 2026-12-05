@@ -824,6 +824,30 @@ def test_mha_v4_k_smooth_mean_matches_reference(
 
 
 @skipif(
+    get_gfx() not in ("gfx942", "gfx950"),
+    reason="gfx942/gfx950 MHA v4 K smoothing",
+)
+@parametrize(
+    "batch,seq,heads,head_dim",
+    [
+        (40, 2048, 4, 256),
+        (200, 300, 5, 128),
+        (70, 3000, 8, 64),
+    ],
+)
+def test_mha_v4_k_smooth_mean_ignores_the_batch(batch, seq, heads, head_dim):
+    """A sequence's mean is bitwise the same alone and in any batch."""
+    torch.manual_seed(7)
+    one = torch.randn((1, seq, heads, head_dim), device="cuda")
+    one = one + 16.0 * torch.randn((1, 1, heads, head_dim), device="cuda")
+    one = one.to(torch.bfloat16)
+    alone = _k_mean(one, _RawRecipeKind.FP8)
+    assert (alone.abs().amax(dim=-1) > 0).all(), "a closed gate compares zeros"
+    batched = _k_mean(one.expand(batch, -1, -1, -1).contiguous(), _RawRecipeKind.FP8)
+    assert torch.equal(batched, alone.expand(batch, -1, -1))
+
+
+@skipif(
     get_gfx() not in ("gfx942", "gfx950") or torch.cuda.device_count() < 2,
     reason="gfx942/gfx950 MHA v4 K smoothing on two devices",
 )
