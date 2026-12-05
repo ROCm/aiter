@@ -249,6 +249,30 @@ def test_pad_row_count_changes_between_graph_replays(n):
             assert _same(got, want), (cfg.name(), valid)
 
 
+@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("n", [8, 128])
+def test_pad_rows_full_of_nan_or_inf_do_not_leak(n, fill):
+    """Pad rows of a bucket that is not full can hold NaN / Inf in every element (a previous step's rows): the
+    launches mask their loads (a select, not a multiply, which would turn 0 * NaN into NaN), so every output --
+    the valid rows' included -- is bit for bit the zeroed-rows result, and finite."""
+    w, bias = _weights()
+    wl = router_line_layout(w)
+    x = _stale(n)
+    nv = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for cfg in _mask_cfgs(n):
+        for valid in (1, n - 3):
+            nv.fill_(valid)
+            dirty = x.clone()
+            dirty[valid:] = fill
+            got = route_quant_small(dirty, w, wl, bias, SCALE, cfg, nv)
+            want = route_quant_small(
+                _with_pad(x, valid, zero=True), w, wl, bias, SCALE, cfg
+            )
+            assert got is not None and _same(got, want), (cfg.name(), valid, fill)
+            wt = _flat(got)[4]
+            assert torch.isfinite(wt.float()).all(), (cfg.name(), valid, fill)
+
+
 def test_num_valid_rows_none_and_bad_tensors():
     """None keeps the unmasked kernels (same outputs as before); a count the launch cannot read returns None."""
     w, bias = _weights()
