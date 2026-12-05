@@ -13,6 +13,8 @@ independent torch references, with the launch configs of the tuned table (``deco
 Single GPU, gfx950. CI runs this file through pytest (``.github/scripts/aiter_test.sh``).
 """
 
+import dataclasses
+
 import pytest
 import torch
 
@@ -297,6 +299,9 @@ def test_router_unsupported_inputs_return_none():
     assert route(x, wl_=wl.cpu()) is None
     big = torch.randn(32, H, device="cuda", dtype=torch.bfloat16)
     assert route(big) is None  # a direct config does not fit 32 rows
+    # a direct config with nblocks-only fields set is not legal (it would reach the nblocks quant launch)
+    assert not dataclasses.replace(cfg, quant=1).fits(8)
+    assert route(x, c_=dataclasses.replace(cfg, quant=1)) is None
     assert router_gemm_partials(x, w, wl, small_cfg(64)[1]) is None  # quant config
     assert router_gemm_partials(x.cpu(), w.cpu(), wl.cpu(), cfg) is None
 

@@ -118,6 +118,10 @@ class RouterCfg:
                 and self.split_k == 48
                 and self.waves == 0
                 and self.block_k <= 64
+                # the quant never rides in the ``direct`` launch: its fields stay at their defaults
+                and self.quant == 0
+                and self.nbw == 0
+                and not self.x_direct
             )
         if self.nbw not in (1, 2, 4, 8) or self.quant not in (0, 1, 2):
             return False
