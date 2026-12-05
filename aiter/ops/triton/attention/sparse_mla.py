@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import math
 
 import torch
@@ -403,6 +404,13 @@ def _check_geometry(fmt, d_qk, kv_lora_rank, qk_rope_head_dim):
         )
 
 
+@functools.lru_cache(maxsize=64)
+def _table_indptr(num_queries, width, device):
+    """kv_indptr of a [num_queries, width] index table."""
+    rows = torch.arange(num_queries + 1, dtype=torch.int32, device=device)
+    return rows * width
+
+
 def _check_index_stream(indptr, indices, num_queries, device, what=""):
     """Both are flat integer tensors, so only the length of indptr can catch a
     swapped pair. No device reads."""
@@ -718,10 +726,148 @@ def _sparse_mla_fwd_gfx950_fp8(
     return out, lse
 
 
+# 64-head fp8 decode (_gluon_kernels/gfx950/attention/sparse_mla_fp8_h64_*.py):
+# 576-wide rows, at most 2048 indices per query row.
+_H64_HEADS = 64
+_H64_ROW = 576
+_H64_TOPK = 2048
+
+
+def _h64_decode_config(q, cache, block_size, table_width, out) -> dict | None:
+    """The "_sparse_mla_fp8_h64" config for this call, or None when the 64-head
+    kernels do not take it. It reads host metadata only, so it is safe under graph capture.
+    """
+    C, H, row = q.shape
+    if H != _H64_HEADS or row != _H64_ROW or not q.is_contiguous():
+        return None
+    # only a [C, 2048] table proves that no row holds more than 2048 indices
+    if table_width != _H64_TOPK:
+        return None
+    if block_size != 1 or cache.ndim != 2 or cache.stride() != (row, 1):
+        return None
+    if cache.numel() == 0:
+        return None
+    # the kernels store through 32-bit offsets
+    if out is not None and max_addressable_bytes(out) >= 2**31 - 1:
+        return None
+    cfg = _h64_rows().get(f"M_{C}")
+    if cfg is None or not arch_info.gluon_dialect_supported()[0]:
+        return None
+    return cfg
+
+
+def _h64_cache_forms(kv) -> tuple[bool, bool]:
+    """(buffer_cache, narrow_ok): the cache fits buffer_load's signed 32-bit
+    offsets, and it fits the uint32 slot offsets of NARROW_FORM 1 and 2."""
+    span = max_addressable_bytes(kv)
+    return span < 2**31 - 1, span < 2**32
+
+
+@functools.lru_cache(maxsize=1)
+def _h64_rows() -> dict:
+    """The "_sparse_mla_fp8_h64" entries of the running arch's config."""
+    cfg_dir = resolve_config_dir("attention", "SPARSE_MLA", backend="gluon")
+    return load_config_json(f"{cfg_dir}/DEFAULT.json")["_sparse_mla_fp8_h64"]
+
+
+def _sparse_mla_fwd_gfx950_fp8_h64(
+    q, q_scale, cache, kv_scale, kv_indices, softmax_scale, out, cfg
+):
+    """64-head fp8 decode: one partials launch and one merge launch, with the
+    per-row knobs of cfg (see _h64_decode_config). Returns out."""
+    C = q.shape[0]
+    dev = q.device
+    kv = cache.view(torch.float8_e4m3fn)
+    kv_scale = kv_scale.reshape(1).to(torch.float32).contiguous()
+    out = _check_out(out, q, 512)
+    buffer_cache, narrow_ok = _h64_cache_forms(kv)
+    pc, mc = cfg["partials"], cfg["merge"]
+    if not buffer_cache and not narrow_ok and pc.get("NARROW_FORM"):
+        pc = {**pc, "NARROW_FORM": 0}
+    args = (q, kv, kv_indices)
+    scales = (float(softmax_scale), q_scale, kv_scale)
+    out_args = (out, kv_scale, out.stride(0), out.stride(1))
+    f32 = torch.float32
+    if cfg["kernel"] == "small":
+        from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_small import (
+            _attention_partials,
+            _merge_head_groups,
+        )
+
+        splits = _H64_TOPK // pc["KEY_BLOCK"]
+        groups = _H64_HEADS // pc["HEAD_BLOCK"]
+        if pc["STATS_IN_PARTIAL"]:
+            partial = torch.empty(
+                (C * _H64_HEADS * splits * 514,), dtype=f32, device=dev
+            )
+            stats = None
+        else:
+            partial = torch.empty((C, _H64_HEADS, splits, 512), dtype=f32, device=dev)
+            stats = torch.empty((C, _H64_HEADS, splits, 2), dtype=f32, device=dev)
+        if pc["FLAT_ROWS"]:
+            grid = (C * groups * splits,)
+        elif pc["SPLIT_MAJOR_GRID"]:
+            grid = (C, splits, groups)
+        else:
+            grid = (C, groups, splits)
+        _attention_partials[grid](
+            *args, partial, stats, *scales,
+            ROWS=C, SPLITS=splits, BUFFER_CACHE=buffer_cache, **pc,
+        )  # fmt: skip
+        _merge_head_groups[(C, groups, 512 // mc["VALUE_BLOCK"])](
+            partial, stats, *out_args,
+            ROWS=C, SPLITS=splits, HEAD_BLOCK=pc["HEAD_BLOCK"],
+            SPLIT_INNER_SCRATCH=pc["SPLIT_INNER_SCRATCH"],
+            GROUP_STATISTICS=pc["GROUP_STATISTICS"], PRUNE_EMPTY=not buffer_cache,
+            STATS_IN_PARTIAL=pc["STATS_IN_PARTIAL"], **mc,
+        )  # fmt: skip
+        return out
+
+    if cfg["kernel"] == "split":
+        from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_split import (
+            _attention_merge,
+            _attention_split,
+        )
+
+        record = pc["RECORD_VALUE"]
+        record_args = {"RECORD_VALUE": record, "PACKED_STATS": pc["PACKED_STATS"]}
+    else:
+        from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_panel import (
+            _attention_merge,
+            _attention_split,
+        )
+
+        record = pc["RECORD_WIDTH"]
+        record_args = {
+            "RECORD_WIDTH": record,
+            "COLOR_STEP": pc["COLOR_STEP"],
+            "PACK_STATS": pc["PACK_STATS"],
+        }
+    tile, splits = pc["HEAD_TILE"], pc["SPLITS"]
+    groups = _H64_HEADS // tile
+    partial = torch.empty((C, groups, splits, record * tile), dtype=f32, device=dev)
+    if pc.get("PACK_STATS"):
+        stats = partial
+    else:
+        stats = torch.empty((C, groups, splits, 2, tile), dtype=f32, device=dev)
+    shape = {"HEADS": _H64_HEADS, "VALUE": 512}
+    _attention_split[(C, groups, splits)](
+        *args, partial, stats, *scales,
+        WIDTH=_H64_ROW, TOPK=_H64_TOPK, CACHE_BUFFER=buffer_cache,
+        allow_flush_denorm=True, **shape, **pc,
+    )  # fmt: skip
+    _attention_merge[(C, _H64_HEADS // mc["MERGE_HEADS"], 512 // mc["BC"])](
+        partial, stats, *out_args,
+        SPLITS=splits, RECORD_HEADS=tile, allow_flush_denorm=True,
+        **shape, **record_args, **mc,
+    )  # fmt: skip
+    return out
+
+
 def sparse_mla_fwd(
     q: torch.Tensor,
     kv_buffer: torch.Tensor,
-    kv_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor | None,
     kv_indices: torch.Tensor,
     softmax_scale: float,
     *,
@@ -788,8 +934,11 @@ def sparse_mla_fwd(
         qk_rope_head_dim: width of the appended rope. 0 means rope-free, and
             the QK contraction becomes a single dot over kv_lora_rank.
         kv_buffer: the KV pool, one of the formats in the table above.
-        kv_indptr: [C + 1] int32 prefix sum of per-query index counts.
-        kv_indices: flat int32 GLOBAL slot ids into the pool.
+        kv_indptr: [C + 1] int32 prefix sum of per-query index counts. It is
+            not read, and can be None, when kv_indices is a table.
+        kv_indices: flat int32 GLOBAL slot ids into the pool, or a [C, K] int32
+            table: row c holds the ids of query c, padded with -1
+            (has_invalid=True).
         softmax_scale: the layer's softmax scale.
         kv_scale: f32 cache scale, shape per the table; the packed formats
             carry their own scales and take None.
@@ -797,7 +946,9 @@ def sparse_mla_fwd(
         skip_reduce: with split-K active, return (part_acc, part_m, part_l)
             instead of launching the combine.
         has_invalid: index stream carries -1 sentinels (masked out). Default
-            False.
+            False. On gfx950, a 64-head decode with fp8 q, an fp8_scalar
+            cache, fp8 dots and a [C, 2048] kv_indices table runs dedicated
+            kernels for the C in the "_sparse_mla_fp8_h64" config.
         attn_sink: optional [H] f32 per-head sink: exp(sink) joins the softmax
             denominator (and the LSE) as a virtual key. None means no sink,
             which is not the same as a zero sink.
@@ -859,6 +1010,17 @@ def sparse_mla_fwd(
         fmt,
     )
     _check_geometry(fmt, d_qk, kv_lora_rank, qk_rope_head_dim)
+    table_width = None
+    if torch.is_tensor(kv_indices) and kv_indices.ndim == 2:
+        # a [C, K] table: row c is query c's list, so the rows are K wide
+        if kv_indices.shape[0] != num_queries:
+            raise ValueError(
+                f"a kv_indices table must have C = {num_queries} rows, got "
+                f"{tuple(kv_indices.shape)}"
+            )
+        table_width = kv_indices.shape[1]
+        kv_indices = kv_indices.reshape(-1)
+        kv_indptr = _table_indptr(num_queries, table_width, q.device)
     _check_index_stream(kv_indptr, kv_indices, num_queries, q.device)
     if attn_sink is not None and attn_sink.numel() != num_heads:
         raise ValueError(
@@ -978,6 +1140,31 @@ def sparse_mla_fwd(
         attn_sink = torch.empty(1, device=q.device, dtype=torch.float32)
 
     epilogue = inv_rope_positions is not None or out_mxfp8 is not None
+    # gfx950's 64-head fp8 decode for a top-k table with -1 sentinels.
+    if (
+        arch == "gfx950"
+        and fmt == "fp8_scalar"
+        and fp8_dots
+        and q_is_fp8
+        and has_invalid
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 64
+        and kv_splits is None
+        and not (skip_reduce or return_lse or has_sink or has_extra or epilogue)
+    ):
+        cfg = _h64_decode_config(q, cache, block_size, table_width, out)
+        if cfg is not None:
+            out = _sparse_mla_fwd_gfx950_fp8_h64(
+                q,
+                q_scale,
+                cache,
+                kv_scale,
+                kv_indices,
+                softmax_scale,
+                out,
+                cfg,
+            )
+            return out, None
     # gfx950's fp8 kernel, where it can address the caches. -1 sentinels and
     # skip_reduce run the generic one, and the epilogue needs the rope inside the
     # row.
