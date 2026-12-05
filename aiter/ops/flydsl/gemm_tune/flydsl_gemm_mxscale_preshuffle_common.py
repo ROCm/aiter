@@ -40,7 +40,9 @@ _TILE_K = (128, 256)
 _TILE_K_512_TILE_M = (16, 32, 64)
 _ODD_TILE_M = (48,)
 _ODD_TILE_N = (192,)
-_EXTRA_TILE_M = (192,)
+# 160 rows: 4 M tiles for M 513-640 (DSv4.1 c2048 decode, 550-630 rows) with 8% padding
+# instead of 192's 23%; appended after 192 so earlier kernel ids keep their numbers.
+_EXTRA_TILE_M = (192, 160)
 # The fp8/fp8/bf16 split-K tiles again with fused_split_k (_fsk), appended last
 # with their ids offset past the 8-wave range (dispatch is by kernelName).
 KERNEL_ID_BASE_FSK = 2_000_000
@@ -113,6 +115,7 @@ def make_kernel_name(
     fused_split_k: bool = False,
     prefetch: bool = False,
     b_nt: bool = False,
+    scale_prefetch: bool = False,
 ) -> str:
     """The one place the mxpsh kernelName is spelled.
 
@@ -126,8 +129,11 @@ def make_kernel_name(
     existed keep working unchanged. `_fsk` marks a split-K reduced in-kernel by
     each tile's last-arriving block (fused_split_k, 1x32 row scales) instead of
     by a separate reduce launch; it is part of the CSV grammar. So are `_pf`, the
-    prefetch pipeline (its depth derived by `prefetch_depth`, not named), and
-    `_nt` after it, B streamed non-temporal.
+    prefetch pipeline (its depth derived by `prefetch_depth`, not named),
+    `_nt` after it, B streamed non-temporal, and `_sp` last, the prefetch
+    pipeline reading each K-tile's row scales one step early (kept out of the
+    tune catalog: set per row where A/B shows it faster, since it can raise
+    VGPR use; configs whose scale ring is too shallow run without it).
     """
     a, b, o = _DTYPE_SHORT[a_dtype], _DTYPE_SHORT[b_dtype], _DTYPE_SHORT[out_dtype]
     name = (
@@ -135,6 +141,7 @@ def make_kernel_name(
         f"_{a}_{b}_{o}_w{waves_per_eu}_x{xcd_swizzle}_sk{split_k}"
         f"{'_fsk' if fused_split_k else ''}"
         f"{'_pf' if prefetch else ''}{'_nt' if b_nt else ''}"
+        f"{'_sp' if scale_prefetch else ''}"
     )
     return name if blockscale == "none" else f"{name}_bs{blockscale}"
 
@@ -155,6 +162,7 @@ class kernelInstance:
     fused_split_k: bool = False  # split-K reduced in-kernel (1x32 row scales)
     prefetch: bool = False  # prefetch pipeline (a8w8 row scales), _pf
     b_nt: bool = False  # B streamed non-temporal (prefetch only), _nt
+    scale_prefetch: bool = False  # row scales read a step early (prefetch only), _sp
 
     @property
     def name(self) -> str:
@@ -171,12 +179,13 @@ class kernelInstance:
             fused_split_k=self.fused_split_k,
             prefetch=self.prefetch,
             b_nt=self.b_nt,
+            scale_prefetch=self.scale_prefetch,
         )
 
 
 _NAME_RE = re.compile(
     r"^flydsl_mxpsh_(\d+)x(\d+)x(\d+)_([A-Z0-9]+)_([A-Z0-9]+)_([A-Z0-9]+)_w(\d+)"
-    r"(?:_x(\d+))?(?:_sk(\d+))?(_fsk)?(_pf)?(_nt)?$"
+    r"(?:_x(\d+))?(?:_sk(\d+))?(_fsk)?(_pf)?(_nt)?(_sp)?$"
 )
 
 
@@ -185,12 +194,12 @@ def parse_kernel_name(name: str):
 
     The _x{xcd} and _sk{split_k} suffixes are optional (older names without them
     default to xcd_swizzle=0 / split_k=1); a trailing _fsk sets fused_split_k,
-    then _pf prefetch and _nt b_nt.
+    then _pf prefetch, _nt b_nt and _sp scale_prefetch.
     """
     m = _NAME_RE.match(name.strip())
     if not m:
         return None
-    tm, tn, tk, a, b, o, wpe, xcd, sk, fsk, pf, nt = m.groups()
+    tm, tn, tk, a, b, o, wpe, xcd, sk, fsk, pf, nt, sp = m.groups()
     return {
         "tile_m": int(tm),
         "tile_n": int(tn),
@@ -204,6 +213,7 @@ def parse_kernel_name(name: str):
         "fused_split_k": fsk is not None,
         "prefetch": pf is not None,
         "b_nt": nt is not None,
+        "scale_prefetch": sp is not None,
     }
 
 
@@ -641,6 +651,86 @@ kernels_list_4wave = {
 
 
 # ===========================================================================
+# K-wave mxfp8 (gemm_a8w8_mxfp8_kwave): decode tiles, K split over a workgroup's waves
+# ===========================================================================
+
+from aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave import (
+    fits_shape as fits_shape_kwave_raw,
+)
+from aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave import (
+    make_mxfp8_kwave_kernel_name,
+)
+
+KERNEL_ID_BASE_KWAVE = 7_000_000
+
+
+@dataclass
+class KWaveKernelInstance:
+    block_m: int
+    block_n: int
+    k_waves: int
+    depth: int
+    split_k: int = 1
+
+    @property
+    def name(self) -> str:
+        return make_mxfp8_kwave_kernel_name(
+            self.block_m, self.block_n, self.k_waves, self.depth
+        )
+
+    @property
+    def cfg(self) -> dict:
+        return {
+            "block_m": self.block_m,
+            "block_n": self.block_n,
+            "k_waves": self.k_waves,
+            "depth": self.depth,
+        }
+
+
+def fits_shape_kwave(
+    ki: KWaveKernelInstance, M: int, N: int, K: int, w_scale_block: str = "1x32"
+) -> bool:
+    """A candidate for this shape: it runs (``fits_shape``), at the deepest A ring the LDS
+    takes, and it can pay off -- one round of 96 to cu_num workgroups (more do not fit a CU
+    next to each other's LDS), no tile taller than M needs, 4 to 40 128-K steps a K-wave
+    (the K loop is unrolled)."""
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops.flydsl.kernels.mxfp8_gemm_kwave_decode import config_ok
+
+    if w_scale_block not in ("1x32", "32x32"):
+        return False
+    if not fits_shape_kwave_raw(M, N, K, ki.cfg):
+        return False
+    rt, ni = ki.block_m // 16, ki.block_n // 16
+    if ki.depth != next(
+        (d for d in (3, 2, 1) if config_ok(K, rt, ni, ki.k_waves, d)), None
+    ):
+        return False
+    if ki.block_m > -(-M // 16) * 16 or not 4 <= K // 128 // ki.k_waves <= 40:
+        return False
+    grid = -(-M // ki.block_m) * (N // ki.block_n)
+    return 96 <= grid <= get_cu_num()
+
+
+def _fits_kwave_w32x32(ki: KWaveKernelInstance, M: int, N: int, K: int) -> bool:
+    # The kernel reads a 32x32 w_scale as is.
+    return fits_shape_kwave(ki, M, N, K, "32x32")
+
+
+kernels_list_kwave = {
+    KERNEL_ID_BASE_KWAVE + i: KWaveKernelInstance(bm, bn, kw, d)
+    for i, (bm, bn, kw, d) in enumerate(
+        (16 * rt, bn, kw, d)
+        for rt in range(1, 9)
+        for bn in (16, 32, 48, 64, 80, 96, 112, 128)
+        for kw in (1, 2, 3, 4)
+        for d in (1, 2, 3)
+    )
+}
+
+
+# ===========================================================================
 # gemm_a8w8_mxfp8_bpreshuffle (gfx950): the pipelines its tuner iterates
 # ===========================================================================
 
@@ -725,6 +815,7 @@ MXFP8_ROW_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row),
     Pipeline("8wave", kernels_list_8wave, fits_shape_8wave),
     Pipeline("4wave", kernels_list_4wave, fits_shape_4wave),
+    Pipeline("kwave", kernels_list_kwave, fits_shape_kwave),
 )
 # The same kernels (and kernelNames) on a 32x32 w_scale, and on the blockscale
 # pair (1x128 column-major x_scale, 128x128 w_scale).
@@ -732,6 +823,7 @@ MXFP8_ROW_W32X32_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row_w32x32),
     Pipeline("8wave", kernels_list_8wave, _fits_8wave_w32x32),
     Pipeline("4wave", kernels_list_4wave, _fits_4wave_w32x32),
+    Pipeline("kwave", kernels_list_kwave, _fits_kwave_w32x32),
 )
 MXFP8_ROW_W128X128_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row_w128x128),
