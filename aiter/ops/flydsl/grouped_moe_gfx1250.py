@@ -36,6 +36,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     current_stream_arg,
     ptr_arg,
 )
+from aiter.ops.flydsl.moe_warm_up import warm_up_tuned_shape
 
 # Opt-in switch for the gfx1250 FlyDSL grouped-GEMM path.
 _TRUTHY_ENV = ("1", "true", "True", "yes", "YES")
@@ -166,7 +167,7 @@ def _enum_name(value) -> str:
     return str(value)
 
 
-def _load_grouped_config_rows():
+def _grouped_config_path() -> str:
     cfg_path = os.environ.get("AITER_CONFIG_GROUPED_FMOE")
     if not cfg_path:
         try:
@@ -175,6 +176,11 @@ def _load_grouped_config_rows():
             cfg_path = AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE
         except Exception:  # noqa: BLE001
             cfg_path = ""
+    return cfg_path
+
+
+def _load_grouped_config_rows():
+    cfg_path = _grouped_config_path()
     cached = _GROUPED_CONFIG_CACHE.get(cfg_path)
     if cached is not None:
         return cached
@@ -239,6 +245,21 @@ def _find_grouped_config(
         # away from the plain-GEMM one. Rows leaving this blank serve both paths.
         "ep_fused": "1" if ep_fused else "0",
     }
+    # With AITER_FLYDSL_AOT_WARM_UP=1, the first lookup of a shape builds the
+    # FlyDSL AOT entries of its tuned rows (every token count).
+    for path in str(_grouped_config_path()).split(os.pathsep):
+        warm_up_tuned_shape(
+            path,
+            keys["gfx"],
+            keys["cu_num"],
+            model_dim=keys["model_dim"],
+            inter_dim=keys["inter_dim"],
+            expert=keys["expert"],
+            topk=keys["topk"],
+            dtype=keys["dtype"],
+            q_dtype_w=keys["q_dtype_w"],
+            q_type=keys["q_type"],
+        )
     rows = _load_grouped_config_rows()
     # A0 bring-up: reuse gfx1250 family rows when strict has none of its own.
     if base_gfx_arch(keys["gfx"]) != keys["gfx"] and keys["gfx"] not in {

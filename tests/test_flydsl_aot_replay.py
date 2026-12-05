@@ -2527,3 +2527,516 @@ def test_two_threads_that_meet_a_shape_run_one_replay(shape_env, monkeypatch):
     for thread in threads:
         thread.join()
     assert len(shape_env.commands) == 1
+
+
+# --- The warm-up of a tuned fused-MoE shape (aiter.ops.flydsl.moe_warm_up) ---
+
+_MOE = "aiter.aot.flydsl.moe"
+_MOE_COLUMNS = (
+    "gfx,cu_num,token,model_dim,inter_dim,expert,topk,act_type,dtype,q_dtype_a,"
+    "q_dtype_w,q_type,use_g1u1,doweight_stage1,kernelName1,kernelName2"
+)
+_MOE_SHAPE = {
+    "model_dim": 4096,
+    "inter_dim": 1024,
+    "expert": 64,
+    "topk": 8,
+    "dtype": torch.bfloat16,
+    "q_dtype_w": "torch.float8_e4m3fn",
+    "q_type": "QuantType.per_1x128",
+    "use_g1u1": True,
+    "doweight_stage1": False,
+}
+
+
+def _moe_row(gfx="gfx950", cu_num=256, token=16, kernel1="flydsl_moe1", **cells):
+    row = {
+        "model_dim": 4096,
+        "inter_dim": 1024,
+        "expert": 64,
+        "topk": 8,
+        "dtype": "torch.bfloat16",
+        "q_dtype_w": "torch.float8_e4m3fn",
+        "q_type": "QuantType.per_1x128",
+        "use_g1u1": 1,
+        "doweight_stage1": 0,
+        **cells,
+    }
+    return (
+        f"{gfx},{cu_num},{token},{row['model_dim']},{row['inter_dim']},"
+        f"{row['expert']},{row['topk']},ActivationType.Silu,{row['dtype']},"
+        f"torch.float8_e4m3fn,{row['q_dtype_w']},{row['q_type']},{row['use_g1u1']},"
+        f"{row['doweight_stage1']},{kernel1},flydsl_moe2"
+    )
+
+
+@pytest.fixture
+def moe_shape_env(tmp_path, monkeypatch):
+    """A MoE shape warm-up whose replay process is recorded instead of
+    started, on gfx950 with 256 CUs and an empty cache directory. ``table``
+    writes a tuned table of the given rows."""
+    from aiter.ops.flydsl import aot_cache, aot_warm_up, moe_warm_up
+
+    state = SimpleNamespace(commands=[], returncode=0)
+
+    def run(command, env, **kwargs):
+        state.commands.append((command, env))
+        return SimpleNamespace(returncode=state.returncode)
+
+    def table(*rows, name="tuned_fmoe.csv"):
+        path = tmp_path / name
+        path.write_text("\n".join([_MOE_COLUMNS, *rows]) + "\n")
+        return str(path)
+
+    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "aot"))
+    for name in (
+        "AITER_FLYDSL_AOT_RUNTIME_BUILD",
+        "COMPILE_ONLY",
+        "AITER_AOT_REPLAY",
+        "AITER_FLYDSL_AOT_CACHE",
+        "AITER_FLYDSL_AOT_WARM_UP_JOBS",
+        "AITER_MAX_JOBS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(aot_warm_up.ENV, "1")
+    monkeypatch.setattr(aot_cache, "_target_arch", lambda: "gfx950")
+    monkeypatch.setattr(aot_cache, "_cu_num", lambda: 256)
+    monkeypatch.setattr(aot_warm_up.subprocess, "run", run)
+    monkeypatch.setattr(aot_warm_up, "_shapes", {})
+    monkeypatch.setattr(moe_warm_up, "_SETTLED", set())
+    monkeypatch.setattr(moe_warm_up, "_ERRORS", set())
+    state.table = table
+    return state
+
+
+def test_a_moe_replay_selects_the_rows_of_a_shape_and_a_device(moe_shape_env):
+    from aiter.aot.flydsl import moe
+
+    table = moe_shape_env.table(
+        _moe_row(token=16),
+        _moe_row(token=64),
+        _moe_row(token=16, inter_dim=2048),
+        _moe_row(token=16, cu_num=80, gfx="gfx942"),
+        _moe_row(token=16, cu_num=304),
+        _moe_row(token=16, expert=""),  # a blank cell serves every value
+        _moe_row(token=16, use_g1u1="True", dtype="torch.float16"),
+        # No FlyDSL kernel.
+        _moe_row(token=32, kernel1="moe_ck2stages").replace("flydsl_moe2", "ck2"),
+    )
+    jobs = moe.parse_csv(table, edges=False)
+    only = tuple(f"{key}={value}" for key, value in _MOE_SHAPE.items())
+    kept = moe.arch_jobs(jobs, "gfx950", 256, only)
+    assert {(job["token"], job["expert"]) for job in kept} == {
+        ("16", "64"),
+        ("64", "64"),
+        ("16", ""),
+    }
+    # The cells compare as the lookups key them: number, name, flag.
+    assert moe.arch_jobs(jobs, "gfx950", 256, ("use_g1u1=1.0", "dtype=bfloat16")) == [
+        job
+        for job in moe.arch_jobs(jobs, "gfx950", 256)
+        if job["dtype"] != "torch.float16"
+    ]
+    assert not moe.arch_jobs(jobs, "gfx950", 256, ("doweight_stage1=True",))
+    assert {job["cu_num"] for job in moe.arch_jobs(jobs, "gfx950")} == {"256", "304"}
+    assert {job["gfx"] for job in moe.arch_jobs(jobs, "gfx942", 80)} == {"gfx942"}
+    for bad in ("token=16", "model_dim"):
+        with pytest.raises(ValueError, match="--only takes KEY=VALUE"):
+            moe.arch_jobs(jobs, "gfx950", 256, (bad,))
+
+
+def test_a_moe_shape_s_replay_spreads_its_variants_over_the_workers(monkeypatch):
+    from aiter.aot.flydsl import moe
+
+    jobs = [
+        {**dict.fromkeys(moe._ROW_KEY, "x"), "token": str(token), "v": v, "m": m}
+        for token in (16, 32)
+        for v in range(6)
+        for m in (token // 2 + 1, token)
+    ]
+    monkeypatch.setattr(moe, "get_max_workers", lambda n: min(n, 4))
+    assert [len(batch) for batch in moe._batches(jobs)] == [12, 12]  # a build's
+    batches = moe._batches(jobs, spread=True)
+    assert [len(batch) for batch in batches] == [6, 6, 6, 6]
+    for batch in batches:  # both token counts of a variant stay together
+        assert all(a["v"] == b["v"] for a, b in zip(batch[::2], batch[1::2]))
+    monkeypatch.setattr(moe, "get_max_workers", lambda n: n)
+    assert {len(batch) for batch in moe._batches(jobs, spread=True)} == {2}
+
+
+def test_a_moe_lookup_warms_its_shape_up_once(moe_shape_env, monkeypatch):
+    from aiter.ops.flydsl import aot_warm_up, moe_warm_up
+
+    table = moe_shape_env.table(_moe_row(token=16), _moe_row(token=64))
+    for _token in (16, 64, 16):
+        moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **_MOE_SHAPE)
+    [(command, env)] = moe_shape_env.commands
+    argv = command[command.index(_MOE) + 1 :]
+    assert argv[:7] == ["--arch", "gfx950", "--csv", table, "--entries-only"] + [
+        "--cu-num",
+        "256",
+    ]
+    assert argv[7] == "--only" and set(argv[8:]) == {
+        "model_dim=4096",
+        "inter_dim=1024",
+        "expert=64",
+        "topk=8",
+        "dtype=torch.bfloat16",
+        "q_dtype_w=torch.float8_e4m3fn",
+        "q_type=QuantType.per_1x128",
+        "use_g1u1=True",
+        "doweight_stage1=False",
+    }
+    assert env["GPU_ARCHS"] == "gfx950" and env[aot_warm_up.ENV] == "0"
+    # What the replay is given selects the rows the hook saw.
+    from aiter.aot.flydsl import moe
+
+    jobs = moe.arch_jobs(moe.parse_csv(table), "gfx950", 256, tuple(argv[8:]))
+    assert {job["token"] for job in jobs} == {"16", "64"}
+    # Another process finds the stamp.
+    monkeypatch.setattr(aot_warm_up, "_shapes", {})
+    monkeypatch.setattr(moe_warm_up, "_SETTLED", set())
+    moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **_MOE_SHAPE)
+    assert len(moe_shape_env.commands) == 1
+
+
+@pytest.mark.parametrize(
+    "case", ["off", "other arch", "other cu", "no flydsl row", "no table"]
+)
+def test_a_moe_lookup_with_nothing_to_build_starts_no_replay(
+    moe_shape_env, monkeypatch, case
+):
+    from aiter.ops.flydsl import aot_warm_up, moe_warm_up
+
+    table = moe_shape_env.table(
+        _moe_row(inter_dim=2048),
+        _moe_row(kernel1="moe_ck2stages").replace("flydsl_moe2", "ck_moe2"),
+        _moe_row(cu_num=304),
+    )
+    gfx, cu_num = "gfx950", 256
+    if case == "off":
+        monkeypatch.delenv(aot_warm_up.ENV)
+        table = moe_shape_env.table(_moe_row())
+    elif case == "other arch":
+        gfx, table = "gfx942", moe_shape_env.table(_moe_row())
+    elif case == "other cu":
+        cu_num, table = 80, moe_shape_env.table(_moe_row())
+    elif case == "no table":
+        table += ".missing"
+    moe_warm_up.warm_up_tuned_shape(table, gfx, cu_num, **_MOE_SHAPE)
+    assert not moe_shape_env.commands
+    assert len(moe_warm_up._SETTLED) == (0 if case == "off" else 1)
+
+
+def test_a_moe_lookup_s_own_values_name_its_rows(moe_shape_env):
+    """The lookups pass torch dtypes, enums and flags, not the tables' text."""
+    from aiter import QuantType, dtypes
+    from aiter.ops.flydsl import moe_warm_up
+
+    table = moe_shape_env.table(
+        _moe_row(
+            q_dtype_w="torch.float4_e2m1fn_x2",
+            q_type="QuantType.per_1x32",
+            use_g1u1="1.0",
+            cu_num="256.0",
+        ),
+        _moe_row(cu_num="nan"),  # an unset CU count is no row of this device
+    )
+    shape = {
+        **_MOE_SHAPE,
+        "q_dtype_w": dtypes.fp4x2,
+        "q_type": QuantType.per_1x32,
+        "use_g1u1": 1,
+        "doweight_stage1": 0,
+    }
+    moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **shape)
+    # The same shape with its flags as booleans: no second replay.
+    shape.update(use_g1u1=True, doweight_stage1=False)
+    moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **shape)
+    [(command, _env)] = moe_shape_env.commands
+    only = command[command.index("--only") + 1 :]
+    assert {"q_type=QuantType.per_1x32", "use_g1u1=True"} <= set(only)
+    assert "q_dtype_w=torch.float4_e2m1fn_x2" in only
+    # No row of the shape with another weight dtype.
+    shape["q_dtype_w"] = dtypes.bf16
+    moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **shape)
+    assert len(moe_shape_env.commands) == 1
+
+
+def test_a_moe_lookup_names_a_table_only_to_warm_it_up(moe_shape_env, monkeypatch):
+    """Naming a runtime table merges its per-model files (and logs it)."""
+    from aiter.ops.flydsl import aot_warm_up, moe_warm_up
+
+    table = moe_shape_env.table(_moe_row())
+    named = []
+    name = lambda: named.append(1) or table
+    monkeypatch.delenv(aot_warm_up.ENV)
+    moe_warm_up.warm_up_tuned_shape(name, "gfx950", 256, **_MOE_SHAPE)
+    assert not named
+    monkeypatch.setenv(aot_warm_up.ENV, "1")
+    moe_warm_up.warm_up_tuned_shape(name, "gfx950", 256, **_MOE_SHAPE)
+    [(command, _env)] = moe_shape_env.commands
+    assert command[command.index("--csv") + 1] == table
+
+
+def test_a_moe_lookup_under_compile_only_asks_again_later(moe_shape_env, monkeypatch):
+    from flydsl.utils import env as fly_env
+
+    from aiter.ops.flydsl import moe_warm_up
+
+    table = moe_shape_env.table(_moe_row())
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    assert fly_env.compile.compile_only
+    moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **_MOE_SHAPE)
+    assert not moe_shape_env.commands and not moe_warm_up._SETTLED
+    monkeypatch.delenv("COMPILE_ONLY")
+    moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **_MOE_SHAPE)
+    assert len(moe_shape_env.commands) == 1
+
+
+def test_an_entries_only_moe_replay_replays_a_job_for_new_entries(monkeypatch):
+    """It names a job's entries first, and replays the job only when this
+    worker has not replayed for them all; the M of a bucket are told apart
+    by the entries and by the kernels of launches outside the AOT cache."""
+    from aiter.aot.flydsl import moe
+    from aiter.ops.flydsl import aot_cache
+
+    replays = []
+    outcome = {"compile_time": 0.1}
+
+    def compile_one_config(**job):
+        naming = aot_cache._requested is not None
+        replays.append((job["m"], "names" if naming else "replays"))
+        if naming:
+            aot_cache._requested.update(job["entries"])
+        return dict(job.get("outcome", outcome))
+
+    @contextlib.contextmanager
+    def requested_kernels():
+        yield {"a jit kernel"}
+
+    monkeypatch.setattr(moe, "compile_one_config", compile_one_config)
+    monkeypatch.setattr(moe, "requested_kernels", requested_kernels)
+    monkeypatch.setattr(moe, "_REPLAYED_ENTRIES", set())
+    monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    one, two = ("gemm1", "d1"), ("gemm2", "d2")
+    _, kernels = moe._replay_recorded({"m": 9, "entries": {one}})
+    assert kernels == frozenset({one, "a jit kernel"})
+    moe._replay_recorded({"m": 16, "entries": {one}})  # nothing new: named only
+    moe._replay_recorded({"m": 17, "entries": {one, two}})
+    assert replays == [(9, "names"), (9, "replays"), (16, "names")] + [
+        (17, "names"),
+        (17, "replays"),
+    ]
+    # A job that fails, or one the runtime refuses, leaves its entries to a
+    # later job.
+    three = ("gemm1", "d3")
+    for bad in ({"compile_time": None}, {"compile_time": 0.0, "unsupported": "no"}):
+        del replays[:]
+        _, kernels = moe._replay_recorded({"m": 33, "entries": {three}, "outcome": bad})
+        assert (kernels is None) == (bad["compile_time"] is None)
+        assert replays == [(33, "names")] and three not in moe._REPLAYED_ENTRIES
+    # A build's replay traces every job and tells them apart by its kernels.
+    monkeypatch.delenv(aot_cache.ENTRIES_ONLY_ENV)
+    del replays[:]
+    _, kernels = moe._replay_recorded({"m": 9, "entries": {one}})
+    assert replays == [(9, "replays")] and kernels == frozenset({"a jit kernel"})
+
+
+def test_an_error_in_the_moe_hook_stays_out_of_the_lookup(moe_shape_env, monkeypatch):
+    from aiter.ops.flydsl import moe_warm_up
+
+    def broken(*args):
+        raise RuntimeError("the table could not be read")
+
+    warned = []
+    monkeypatch.setattr(moe_warm_up, "_has_jobs", broken)
+    monkeypatch.setattr(moe_warm_up.logger, "warning", warned.append)
+    table = moe_shape_env.table(_moe_row())
+    assert moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **_MOE_SHAPE) is None
+    assert moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, expert=65) is None
+    assert not moe_shape_env.commands and len(moe_warm_up._SETTLED) == 2
+    assert len(warned) == 1 and "the table could not be read" in warned[0]
+
+
+def test_the_moe_lookup_hooks_pass_cells_the_replay_selects_by():
+    """The replay refuses a cell it does not know, so a misspelt one would
+    fail every warm-up of the lookup."""
+    import ast
+
+    from aiter.aot.flydsl import moe
+
+    paths = (
+        "aiter/fused_moe.py",
+        "aiter/ops/flydsl/grouped_moe_gfx1250.py",
+        "aiter/ops/flydsl/moe_warm_up.py",
+    )
+    calls = 0
+    for path in paths:
+        tree = ast.parse((_REPO_ROOT / path).read_text())
+        cells = {
+            key.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and getattr(node.targets[0], "id", "") == "warm_up_cells"
+            for key in node.value.keys
+        }
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "id", "") == "warm_up_tuned_shape"
+            ):
+                calls += 1
+                named = {kw.arg for kw in node.keywords if kw.arg} or cells
+                assert named and named <= set(moe._SHAPE_CELLS), (path, node.lineno)
+    assert calls == 4
+
+
+def test_the_two_stage_lookups_warm_their_shape_up(monkeypatch):
+    """Legacy ``get_2stage_cfgs`` and moev2's ``select_row`` name the same
+    tables and the same shape, with the values the lookups key on."""
+    from moe_dispatch import arch_sim
+
+    import aiter.fused_moe as legacy
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.dispatch import tuned
+    from aiter.moev2.migration import a4w4
+    from aiter.ops.flydsl import moe_warm_up
+
+    seen = []
+
+    def warm_up_tuned_shape(tuned_file, gfx=None, cu_num=None, **cells):
+        tuned_file = tuned_file() if callable(tuned_file) else tuned_file
+        record = (
+            tuned_file,
+            gfx,
+            cu_num,
+            sorted((k, str(v)) for k, v in cells.items()),
+        )
+        if record not in seen:  # v2 selects a row more than once
+            seen.append(record)
+
+    monkeypatch.setattr(legacy, "warm_up_tuned_shape", warm_up_tuned_shape)
+    monkeypatch.setattr(moe_warm_up, "warm_up_tuned_shape", warm_up_tuned_shape)
+    fp4 = (dtypes.bf16, dtypes.fp4x2, dtypes.fp4x2, QuantType.per_1x32, True)
+    args = (8192, 8192, 256, 513, 11, *fp4, ActivationType.Silu, False, 0, 0)
+    main = AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+    stage2 = AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE
+    with arch_sim.simulated_arch("gfx950"):
+        fp8_table = tuned.read_table(stage2, tuned.index_columns(False), False)
+        monkeypatch.setattr(legacy, "cfg_2stages_stage2_fp8", (fp8_table[0], {}))
+        for switch, tables in (("0", [main]), ("1", [main, stage2])):
+            monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", switch)
+            del seen[:]
+            legacy.get_2stage_cfgs.cache_clear()
+            legacy.get_2stage_cfgs.__wrapped__(*args)
+            of_legacy = list(seen)
+            del seen[:]
+            served = a4w4.LOCAL.dispatch_record(args, {}) is not None
+            assert [record[0] for record in of_legacy] == tables
+            # v2 declines the call without the stage2 FP8 row.
+            assert served == (switch == "1") and seen == of_legacy
+    shape = {
+        "model_dim": 8192,
+        "inter_dim": 256,
+        "expert": 513,
+        "topk": 11,
+        "dtype": dtypes.bf16,
+        "q_dtype_w": dtypes.fp4x2,
+        "q_type": QuantType.per_1x32,
+        "use_g1u1": True,
+        "doweight_stage1": False,
+    }
+    for _file, gfx, cu_num, cells in of_legacy:
+        assert (gfx, cu_num) == ("gfx950", 256)
+        assert cells == sorted((key, str(value)) for key, value in shape.items())
+
+
+def test_a_device_s_moe_replay_borrows_the_grouped_rows_it_lacks(moe_shape_env):
+    """The grouped lookup takes a row tuned for another CU count where the
+    device has none for the token count, and a row without one."""
+    from aiter.aot.flydsl import moe
+
+    grouped = {"kernel1": "grouped_gemm_a8w4", "gfx": "gfx1250"}
+    table = moe_shape_env.table(
+        _moe_row(token=16, cu_num=256, **grouped),
+        _moe_row(token=64, cu_num=256, **grouped),
+        _moe_row(token=64, cu_num=128, **grouped),
+        _moe_row(token=256, cu_num="", **grouped),
+        _moe_row(token=16, cu_num=256, gfx="gfx950"),  # two-stage: its own only
+    )
+    jobs = moe.parse_csv(table, edges=False)
+
+    def tokens(arch, cu):
+        selected = moe.arch_jobs(jobs, arch, cu)
+        return sorted({(int(job["token"]), job["cu_num"]) for job in selected})
+
+    assert tokens("gfx1250", 128) == [(16, "128"), (64, "128"), (256, "128")]
+    assert tokens("gfx1250", 256) == [(16, "256"), (64, "256"), (256, "256")]
+    # The row the device has for 64 tokens, not the borrowed one.
+    at_64 = [j for j in moe.arch_jobs(jobs, "gfx1250", 128) if j["token"] == "64"]
+    assert at_64 == [j for j in jobs if j["token"] == "64" and j["cu_num"] == "128"]
+    assert tokens("gfx950", 128) == [] and tokens("gfx950", 256) == [(16, "256")]
+    assert len(moe.arch_jobs(jobs, "gfx1250")) == len(at_64) * 4
+
+
+def test_importing_the_moe_replay_names_no_default_table():
+    """The runtime imports it to warm one shape up: naming a table's runtime
+    file merges its per-model files."""
+    code = (
+        "from unittest import mock\n"
+        "from aiter.jit.core import AITER_CONFIGS\n"
+        "with mock.patch.object(type(AITER_CONFIGS), 'get_config_file',"
+        " side_effect=AssertionError('a table was named')):\n"
+        "    import aiter.aot.flydsl.moe as moe\n"
+        "    assert 'DEFAULT_CSVS' not in vars(moe)\n"
+        "    try:\n"
+        "        moe.DEFAULT_CSVS\n"
+        "    except AssertionError:\n"
+        "        print('lazy')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.stdout.strip().endswith("lazy"), done.stderr[-2000:]
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_a_moe_replay_passes_a_selection_on_only_when_it_has_one(
+    moe_shape_env, monkeypatch, selected
+):
+    """A build's replay has none: each arch replays its rows of every CU
+    count."""
+    from aiter.aot.flydsl import moe
+
+    table = moe_shape_env.table(
+        _moe_row(token=16),
+        _moe_row(token=16, cu_num=128),
+        _moe_row(token=16, cu_num=80, gfx="gfx942"),
+        _moe_row(token=16, inter_dim=2048),
+    )
+    commands = []
+
+    def popen(command, env):
+        commands.append((env["GPU_ARCHS"], command[command.index("--csv") + 1 :]))
+        return SimpleNamespace(wait=lambda: 0)
+
+    monkeypatch.delenv("GPU_ARCHS", raising=False)
+    monkeypatch.setattr(moe.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(moe.subprocess, "Popen", popen)
+    if not selected:
+        assert moe.run([table]) == 0
+        assert sorted(commands) == [("gfx942", [table]), ("gfx950", [table])]
+        return
+    assert moe.run([table], cu_num=256, only=("inter_dim=1024",)) == 0
+    tail = [table, "--cu-num", "256", "--only", "inter_dim=1024"]
+    assert commands == [("gfx950", tail)]
+    # What the arch's process then replays.
+    jobs = moe.arch_jobs(moe.parse_csv(table), "gfx950", 256, ("inter_dim=1024",))
+    assert {(job["cu_num"], job["inter_dim"]) for job in jobs} == {("256", "1024")}

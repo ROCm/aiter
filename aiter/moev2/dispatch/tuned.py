@@ -247,11 +247,15 @@ def stage2_fp8_table():
     return _own_stage2_fp8_table()
 
 
-@cached
-def _own_stage2_fp8_table():
+def stage2_fp8_table_file() -> str:
     from aiter.jit.core import AITER_CONFIGS
 
-    tune_file = AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE
+    return AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE
+
+
+@cached
+def _own_stage2_fp8_table():
+    tune_file = stage2_fp8_table_file()
     table = _LAST_READ.get((tune_file, False)) or read_table(
         tune_file, index_columns(False), False
     )

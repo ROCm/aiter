@@ -277,7 +277,7 @@ warm-up. What differs:
   first launch builds; a shape whose rows here are all of other backends has
   nothing to build), nor for `a8w8_blockscale_tuned_gemm`, whose replay
   cannot reach its kernels: its entry is a routed custom op whose fake runs
-  under the dry run. The batched GEMM table and the MoE tables have no hook.
+  under the dry run. The batched GEMM table has no hook.
 - **Rows of other backends.** The replay also visits the M that rows of other
   backends serve (`gemm.probe_jobs`), which a build's replay has no job for:
   a lookup pads M up to an OPUS row, its kernel does not take that M, and the
@@ -289,6 +289,47 @@ warm-up. What differs:
   as long as its slowest kernel takes to build.
 - **Waiting.** A process that waits for another's replay goes on as soon as
   its own shape is stamped, not once every replay queued before it has run.
+
+**Warming a tuned fused-MoE shape up.** The same switch warms the shape a
+fused-MoE lookup asks for (`moe_warm_up.warm_up_tuned_shape`), with the MoE
+replay of its rows:
+
+```
+python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-num <cu> --only model_dim=<D> inter_dim=<I> expert=<E> topk=<K> ...
+```
+
+- **The lookups** are legacy `get_2stage_cfgs` (the main table, a dedicated
+  FHMoE table and, under `AITER_FLYDSL_STAGE2_FP8=1`, the stage2 FP8 table),
+  moev2's `select_row` (the same tables) and the gfx1250 grouped table's
+  `_find_grouped_config`.
+- **The shape** is `model_dim`, `inter_dim`, `expert`, `topk`, `dtype`,
+  `q_dtype_w`, `q_type`, `use_g1u1` and `doweight_stage1`
+  (`moe._SHAPE_CELLS`), not the activation or the activation dtype: the
+  runtime also serves a shape with rows of any activation, and derives the
+  activation dtype from M. Its rows are replayed at every token count and
+  with every caller-side choice a build's replay makes (bias, gate/up
+  layout, SiTUv2 betas, `num_local_tokens`), so one replay serves every call
+  of the shape.
+- **Entries only.** A build's MoE replay traces every job, and tells the M
+  inside a bucket apart by the kernels a trace requests. Under
+  `--entries-only` a job first names the entries it requests, and is replayed
+  only for entries no earlier job of its worker replayed for; the M of a
+  bucket are told apart by those entries (and by the kernels of launches
+  outside the AOT cache, which are still traced).
+- **Short runs.** A build gives a worker up to 12 jobs of one row. The rows
+  of one shape are too few for that to fill the workers, so `--only` runs are
+  as short as the worker budget has workers for, down to one variant each.
+- **Borrowed grouped rows.** The grouped lookup takes a row tuned for
+  another CU count where the device has none for a token count, and a row
+  without a CU count. `--cu-num` selects those rows too and replays them as
+  the device, under whose CU count their entries are filed. A build has no
+  device to do that for; `python -m aiter.aot.flydsl.moe --cu-num <cu>`
+  prebuilds for one.
+- **Not MegaMoE.** A MegaMoE instance is one job, whose kernels a replay
+  builds one after another (about 13 minutes for one profile, 86 entries), so
+  a replay process would build no faster than the instance's own launches do,
+  and a build already ships the deployment profiles
+  (`aiter.aot.flydsl.mega_moe`).
 
 ### 4.1 Keys
 

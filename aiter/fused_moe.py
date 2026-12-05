@@ -174,6 +174,7 @@ from aiter.ops.flydsl.moe_common import (
     _mxfp4_intermediate_enabled,
     get_flydsl_activation_name,
 )
+from aiter.ops.flydsl.moe_warm_up import warm_up_tuned_shape
 from aiter.ops.flydsl.mxfp4_kname import (  # noqa: F401
     _is_mxfp4_kname,
     _parse_mxfp4_g1_kname,
@@ -2964,6 +2965,25 @@ def get_2stage_cfgs(
                     "q_dtype_w=fp4x2) has no validated kernel instance for this "
                     f"configuration: {', '.join(_unsupported_reasons)}."
                 )
+    # With AITER_FLYDSL_AOT_WARM_UP=1, the first lookup of a shape builds the
+    # FlyDSL AOT entries of its tuned rows (every token count).
+    warm_up_cells = {
+        "model_dim": model_dim,
+        "inter_dim": inter_dim,
+        "expert": expert,
+        "topk": topk,
+        "dtype": dtype,
+        "q_dtype_w": q_dtype_w,
+        "q_type": q_type,
+        "use_g1u1": use_g1u1,
+        "doweight_stage1": doweight_stage1,
+    }
+    warm_up_tuned_shape(
+        config_file or (lambda: AITER_CONFIGS.AITER_CONFIG_FMOE_FILE),
+        get_gfx_runtime(),
+        get_cu_num(),
+        **warm_up_cells,
+    )
     # Configs are keyed on (gfx, cu_num, ...) so archs that share a cu_num
     # (e.g. gfx950 vs gfx1250, both report 256 CU) don't collide. Legacy CSVs
     # without a `gfx` column are backfilled from cu_num at load time via
@@ -3134,6 +3154,12 @@ def get_2stage_cfgs(
     if config_file is None and not limit_tag and _flydsl_stage2_fp8_enabled():
         # Rows that are fastest when stage 2 writes FP8 route rows, e.g. a
         # FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
+        warm_up_tuned_shape(
+            lambda: AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE,
+            gfx,
+            cu_num,
+            **warm_up_cells,
+        )
         if cfg_2stages_stage2_fp8 is None:
             # Exact act_type only: through the act_type-agnostic dict, a Silu row
             # would replace the main row of another activation.

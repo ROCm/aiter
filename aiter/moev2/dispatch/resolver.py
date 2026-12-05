@@ -27,6 +27,7 @@ from aiter.ops.flydsl.moe_common import (
     GateMode,
     _flydsl_stage2_fp8_enabled,
 )
+from aiter.ops.flydsl.moe_warm_up import warm_up_lookup_keys
 from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
 from ..execute.metadata import AsmMoeMode, MOEMetadata
@@ -143,10 +144,15 @@ def select_row(problem, logs):
     AITER_FLYDSL_STAGE2_FP8=1 row, then, for a padded MXFP4 call without one, the
     FLAT/EMSORT 1-stage row tuned at the logical width. Appends the lines legacy logs.
     """
+    # With AITER_FLYDSL_AOT_WARM_UP=1, the first lookup of a shape builds the
+    # FlyDSL AOT entries of its tuned rows, as legacy `get_2stage_cfgs` does.
+    keys = problem.log_keys()
+    warm_up_lookup_keys(
+        problem.extras.get("tuned_table") or tuned.default_table_file, keys
+    )
     cfg = tuned.lookup(problem)
     if problem.extras.get("tuned_table") is not None:
         return cfg
-    keys = problem.log_keys()
     activation = problem.activation.activation
     limit_tag = (
         problem.quant_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
@@ -154,6 +160,7 @@ def select_row(problem, logs):
         and normalize_swiglu_limit(problem.activation.swiglu_limit)
     )
     if not limit_tag and _flydsl_stage2_fp8_enabled():
+        warm_up_lookup_keys(tuned.stage2_fp8_table_file, keys)
         fp8_cfg, fp8_tier = tuned.lookup_with_tier(problem, tuned.stage2_fp8_table())
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (
