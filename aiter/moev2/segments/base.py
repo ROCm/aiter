@@ -12,6 +12,7 @@ Please do not modify this code without coordinating with the moev2 owners (@qli8
 aiter/moev2/README.md.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..dispatch.ops import Op
@@ -156,6 +157,21 @@ class DefaultKernels:
     options: FrozenMap = NO_OPTIONS
 
 
+@dataclass(frozen=True)
+class MemoryNeed:
+    """Bytes per rank: `device` memory and `symmetric` (peer-visible) heap memory."""
+
+    device: int = 0
+    symmetric: int = 0
+
+    def __add__(self, other: "MemoryNeed") -> "MemoryNeed":
+        return MemoryNeed(self.device + other.device, self.symmetric + other.symmetric)
+
+    @property
+    def total(self) -> int:
+        return self.device + self.symmetric
+
+
 REACHES = ("ranked", "tuned", "hibernating")
 
 
@@ -236,9 +252,20 @@ class Segment:
       names).
     - Without a tuned row: `default_kernels` (a stage 1 naming both stages' kernels),
       `default_params` (not called yet).
-    - Stage 2 only: `stage2_kernel` (a rename of the tuned name, e.g. fp4 to fp8).
+    - Stage 2 only: `stage2_kernel` (a rename of the tuned name, e.g. fp4 to fp8);
+      `stage2_launch(c)`, None, or what the executor calls instead of the plan's stage 2
+      kernel: `launch(ordinary_stage2=, stage2_args=, stage2_kwargs=)` returning the
+      output (`comm_fused.stage2_rs`, whose runner reads the per-call `c["comm_fused"]`).
     - Launch: `build(p, params)` binds the kernel wrapper, `metadata_fields` the
       `MOEMetadata` fields it sets, `call_args(c)` the arguments taken from the call.
+    - Lifecycle, for stateful segments (`MoeEngine` calls them on the segments a plan
+      lists in `BucketPlan.stateful`, each instance once): `workspace_bytes()` is the
+      `MemoryNeed` that `prepare` will allocate, known before it does (the engine sums
+      it and checks `memory_budget` first); `prepare(ctx)` compiles and
+      allocates (may be collective); `health()` is None, or why the segment failed;
+      `reset()` restarts its cross-rank state (collective); `release()` frees it on a
+      healthy group (collective); `abort()` frees this rank's state without
+      communicating.
 
     Read off specific segments, not declared here: `flat` (`sort.flat`; the executor's
     ASM mode), `default_xbf16` (`asm.fmoe_1stage`; the resolver), and
@@ -324,6 +351,30 @@ class Segment:
         """For a stage: arguments from the call (`executor.Call`) its launch adds to the
         ones `build` binds, before the executor adds its own (`run_mxfp4`)."""
         return {}
+
+    def stage2_launch(self, c) -> Callable | None:
+        """For a stage 2 that replaces the kernel launch: the callable the executor
+        runs in its place (see the class docstring); None launches the kernel."""
+        return None
+
+    def workspace_bytes(self) -> MemoryNeed:
+        """For a stateful segment: what `prepare` allocates, per rank."""
+        return MemoryNeed()
+
+    def prepare(self, ctx) -> None:
+        """For a stateful segment: compile and allocate (`ctx`: `engine.EngineContext`)."""
+
+    def health(self) -> str | None:
+        return None
+
+    def reset(self) -> None:
+        pass
+
+    def release(self) -> None:
+        pass
+
+    def abort(self) -> None:
+        pass
 
     def __repr__(self):
         return f"<segment {self.name}>"
