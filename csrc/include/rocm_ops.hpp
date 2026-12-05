@@ -1513,6 +1513,7 @@ namespace py = pybind11;
           py::arg("need_renorm"),                                              \
           py::arg("routed_scaling_factor") = 1.0f,                             \
           py::arg("num_valid_rows")        = std::nullopt,                     \
+          py::arg("split_input_scale")     = std::nullopt,                     \
           "Apply biased grouped topk softmax to the gating outputs.");         \
     m.def("topk_reg_mw_supports",                                              \
           &topk_reg_mw_supports,                                               \

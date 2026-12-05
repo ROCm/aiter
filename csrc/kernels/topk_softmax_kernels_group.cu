@@ -2162,7 +2162,7 @@ grouped_topk_opt_sort_kernel(DTYPE_I* __restrict__ gating_output, // [num_tokens
 // Output matches grouped_topk_kernel bit for bit, tie order included, except
 // that picks with no finite score left weigh zero and two groups get their
 // full top-2 score (that kernel reduces over a 16-lane group only partly).
-template <typename DTYPE_I, int EPL, int NG, int TPB>
+template <typename DTYPE_I, int EPL, int NG, int TPB, bool SPLIT_INPUT>
 __global__ __launch_bounds__(32 * TPB) void
 biased_grouped_topk_w32_kernel(const DTYPE_I* __restrict__ gating_output, // [num_tokens, E]
                                const DTYPE_I* __restrict__ correction_bias, // [E]
@@ -2175,7 +2175,8 @@ biased_grouped_topk_w32_kernel(const DTYPE_I* __restrict__ gating_output, // [nu
                                const bool need_renorm,
                                const float routed_scaling_factor,
                                const int num_tokens,
-                               const int* __restrict__ num_valid_rows)
+                               const int* __restrict__ num_valid_rows,
+                               const float split_input_scale)
 {
 #if !defined(__GFX9__) // wave64 there; the host launches this only at wave32
     constexpr int W = 32;
@@ -2214,7 +2215,11 @@ biased_grouped_topk_w32_kernel(const DTYPE_I* __restrict__ gating_output, // [nu
             s.w[k] = d.w[k] ^ ((d.w[k] ^ d.w[k ^ (N / 2)]) & swap_mask);
         return __builtin_bit_cast(in_vec_t, s);
     };
-    const in_vec_t x = load(gating_output + token * stride_gating);
+    const DTYPE_I* row = gating_output + token * stride_gating;
+    const in_vec_t x = load(row);
+    in_vec_t low;
+    if constexpr(SPLIT_INPUT)
+        low = load(row + W * EPL);
     const in_vec_t b = load(correction_bias);
     auto slot_expert = [](int l, int j) { return l * EPL + (j ^ ((l & 2) << 1)); };
     auto slot_rank   = [&](int j) {
@@ -2238,7 +2243,13 @@ biased_grouped_topk_w32_kernel(const DTYPE_I* __restrict__ gating_output, // [nu
 #pragma unroll
     for(int i = 0; i < EPL; ++i)
     {
-        sig[i]        = sigmoid_neg_log2e(x[i]);
+        if constexpr(SPLIT_INPUT)
+        {
+            const float logit = __fmul_rn(__fadd_rn(x[i], low[i]), split_input_scale);
+            sig[i] = sigmoid_neg_log2e(logit);
+        }
+        else
+            sig[i] = sigmoid_neg_log2e(x[i]);
         const float s = sig[i] + static_cast<float>(b[i]);
         key[i]        = to_key(::isnan(s) ? -INFINITY : s);
         id[i]         = i;
@@ -2718,12 +2729,17 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
                          int topk_grp,
                          bool need_renorm,
                          const float routed_scaling_factor,
-                         std::optional<aiter_tensor_t> num_valid_rows)
+                         std::optional<aiter_tensor_t> num_valid_rows,
+                         std::optional<float> split_input_scale)
 {
     const bool isBiased = true;
-    bool isSoftmax      = false;
-    int num_tokens      = gating_output.size(0);
-    int num_experts     = gating_output.size(1);
+    bool isSoftmax = false;
+    const bool split_input = split_input_scale.has_value();
+    if(split_input)
+        AITER_CHECK(gating_output.dim() == 2, "split input must be a 2-D tensor");
+    const int num_tokens = gating_output.size(0);
+    const int input_width = gating_output.size(1);
+    const int num_experts = split_input ? input_width / 2 : input_width;
     int topk            = topk_ids.size(1);
     size_t stride_gating = gating_output.stride(0);
     size_t stride_tk    = topk_ids.stride(0);
@@ -2732,6 +2748,13 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
     AITER_CHECK(topk_ids.dtype() == AITER_DTYPE_i32,
                 "topk_ids must be int32");
     AITER_CHECK(gating_output.stride(1) == 1, "gating_output last dimension must be contiguous");
+    if(split_input)
+        AITER_CHECK(input_width == 512 && stride_gating >= 512 && num_expert_group == 1 &&
+                        gating_output.dtype() == AITER_DTYPE_fp32 &&
+                        correction_bias.dtype() == AITER_DTYPE_fp32 &&
+                        correction_bias.dim() == 1 && correction_bias.size(0) == 256 &&
+                        correction_bias.stride(0) == 1,
+                    "split input requires fp32 logits [tokens, 512], fp32 bias [256], and one expert group");
     AITER_CHECK(topk_grp >= 1 && topk_grp <= num_expert_group,
                 "topk_grp must be in [1, num_expert_group], but got topk_grp=",
                 topk_grp,
@@ -2760,10 +2783,11 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
         // Eight tokens a block once that still fills every CU (T=16384:
         // 10.1 -> 8.9 us); fewer tokens spread one a block.
         const bool tpb8 = num_tokens >= 8 * static_cast<int>(get_num_cu_func());
-        auto launch     = [&](auto ng, auto tpb) {
-            VLLM_DISPATCH_FLOATING_TYPES_rmTorch(gating_output.dtype(), "biased_grouped_topk_w32", [&] {
+        auto launch = [&](auto ng, auto tpb, auto split) {
+            auto launch_typed = [&](auto scalar) {
+                using scalar_t = decltype(scalar);
                 hipLaunchKernelGGL(
-                    (aiter::biased_grouped_topk_w32_kernel<scalar_t, W32_EPL, ng.value, tpb.value>),
+                    (aiter::biased_grouped_topk_w32_kernel<scalar_t, W32_EPL, ng.value, tpb.value, split.value>),
                     dim3((num_tokens + tpb.value - 1) / tpb.value),
                     dim3(32 * tpb.value),
                     0,
@@ -2779,24 +2803,38 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
                     need_renorm,
                     routed_scaling_factor,
                     num_tokens,
-                    aiter::num_valid_rows_ptr(num_valid_rows));
-            });
-        };
-        auto launch_ng = [&](auto ng) {
-            if(tpb8)
-                launch(ng, opus::number<8>{});
+                    aiter::num_valid_rows_ptr(num_valid_rows),
+                    split_input_scale.value_or(1.0f));
+            };
+            if constexpr(split.value)
+                launch_typed(float{});
             else
-                launch(ng, opus::number<1>{});
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(gating_output.dtype(), "biased_grouped_topk_w32", [&] {
+                    launch_typed(scalar_t{});
+                });
         };
+        auto launch_ng = [&](auto ng, auto split) {
+            if(tpb8)
+                launch(ng, opus::number<8>{}, split);
+            else
+                launch(ng, opus::number<1>{}, split);
+        };
+        if(split_input)
+        {
+            launch_ng(opus::number<1>{}, opus::number<1>{});
+            return;
+        }
+        constexpr auto no_split = opus::number<0>{};
         switch(num_expert_group)
         {
-        case 8: launch_ng(opus::number<8>{}); break;
-        case 4: launch_ng(opus::number<4>{}); break;
-        case 2: launch_ng(opus::number<2>{}); break;
-        default: launch_ng(opus::number<1>{}); break;
+        case 8: launch_ng(opus::number<8>{}, no_split); break;
+        case 4: launch_ng(opus::number<4>{}, no_split); break;
+        case 2: launch_ng(opus::number<2>{}, no_split); break;
+        default: launch_ng(opus::number<1>{}, no_split); break;
         }
         return;
     }
+    AITER_CHECK(!split_input, "split input requires the aligned wave32 biased grouped top-k path");
 
     // wave32 without a group filter, E = 128 * waves: a row per workgroup,
     // four experts per lane, one vector load each from the BF16 logits and the
