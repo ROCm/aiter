@@ -170,8 +170,9 @@ class CommFusedTemplate(LocalTemplate):
     be a collective with a shared partial the caller owns.
 
     Every rank passes the same rows (the TP batch; with `reduce_scatter_sizes`, their
-    sum), and `StepInfo` is that count: `forward` refuses a rank whose count differs. The
-    runner comes from the rank's own rows, and runners of different buckets use
+    sum), and `StepInfo` is that count: its `min_tokens_across_ranks` and
+    `max_tokens_across_ranks` are equal, else `forward` refuses the step on every rank.
+    The runner comes from the rank's own rows, and runners of different buckets use
     different peer-visible workspace, so unequal counts would pair incompatible
     collectives.
     """

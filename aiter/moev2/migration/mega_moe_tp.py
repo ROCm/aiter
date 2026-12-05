@@ -82,9 +82,11 @@ class MegaMoeTPTemplate(PlanSource):
     the same collective sequence: every rank calls them in the same order.
 
     Token counts are `forward`'s rows, as the instance takes them: ag_rs, this rank's
-    rows, the same count on every rank (legacy's contract; `StepInfo` is that count); ar,
-    the replicated batch. `forward` refuses a rank whose count is not `StepInfo`'s: the
-    instance picks small or big-M from it, and ranks on different kernels would hang.
+    rows, the same count on every rank (legacy's contract; `StepInfo` is that count, its
+    `min_tokens_across_ranks` and `max_tokens_across_ranks` equal); ar, the replicated
+    batch. Every rank's `forward` refuses a step whose minimum is not its maximum: the
+    instance picks small or big-M from its count, and ranks on different kernels would
+    hang.
     Each forward binds the layer's weights (legacy's
     `set_weights` when they are not the bound ones; shapes and dtypes of the example
     layer) and runs the instance's own small or big-M kernel. The result is legacy's: a
@@ -328,7 +330,11 @@ class MegaMoeTPTemplate(PlanSource):
         engine = self.mtp.engine
         new = (weights.w1, weights.w1_scale, weights.w2, weights.w2_scale)
         bound = (engine.w1, engine.w1s, engine.w2, engine.w2s)
-        if all(t.data_ptr() == b.data_ptr() for t, b in zip(new, bound)):
+        # (a strided alias at the bound address is another layout: set_weights refuses it)
+        if all(
+            t.is_contiguous() and t.device == b.device and t.data_ptr() == b.data_ptr()
+            for t, b in zip(new, bound)
+        ):
             return
         self.mtp.set_weights(
             w1=weights.w1,

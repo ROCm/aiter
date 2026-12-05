@@ -615,6 +615,28 @@ def test_engine_binds_the_layer_weights_and_runs_legacy():
         engine.forward(x, ids, wts, weights=bad)
 
 
+def test_a_strided_alias_of_the_bound_weights_is_not_the_binding():
+    mtp = _Fake(tp=1)
+    engine = _engine(mtp, capture=0)
+    x, wts, ids = _inputs(5)
+    layer = _moe_weights(1)
+    n = layer.w1.numel()
+    base = torch.zeros(2 * n, dtype=layer.w1.dtype)
+    engine.forward(
+        x,
+        ids,
+        wts,
+        weights=eng.MoeWeights(base[:n], layer.w2, layer.w1_scale, layer.w2_scale),
+    )
+    assert mtp.engine.w1.data_ptr() == base.data_ptr()
+    alias = eng.MoeWeights(base[::2], layer.w2, layer.w1_scale, layer.w2_scale)
+    assert alias.w1.shape == (n,) and alias.w1.data_ptr() == base.data_ptr()
+    calls = len(mtp.log)
+    with pytest.raises(ValueError, match="w1: need a contiguous tensor"):
+        engine.forward(x, ids, wts, weights=alias)
+    assert [s[0] for s in mtp.log[calls:]] == ["set_weights"]
+
+
 def test_engine_serves_the_tail_where_legacy_fuses_it():
     mtp = _Fake(tp=1, lb_min=16)
     engine = _engine(mtp, capture=0, tail=True)
