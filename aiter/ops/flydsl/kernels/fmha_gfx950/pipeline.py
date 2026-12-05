@@ -476,6 +476,12 @@ class DualwaveSwpFp8Traits:
     O_STORE_NT: bool = False
     # Bytes of bn64's staged O tile (bf16/f16 rows of all waves), the union arm overlaying kv+vt; 0 otherwise.
     O_STAGE_BYTES: int = 0
+    # Paged linear K/V element strides (page, token, head). KV_STRIDED is False for the dense
+    # [pages, BLOCK_N, kv_heads, head_dim] layout, whose codegen it leaves unchanged.
+    KV_STRIDED: bool = False
+    KV_PAGE_STRIDE: int = 0
+    KV_TOKEN_STRIDE: int = 0
+    KV_HEAD_STRIDE: int = 0
 
 
 def _make_dualwave_swp_fp8_traits(
@@ -504,11 +510,14 @@ def _make_dualwave_swp_fp8_traits(
     interleaved=False,
     o_staged=None,
     o_store_nt=None,
+    kv_strides=None,
 ):
     """Build gfx950 DUALWAVE_SWP fp8 compile-time layout traits.
 
     ``head_dim`` is the QK reduction width (a multiple of 64: the QK MFMA is
     32x32x64) and ``head_dim_v`` the V/output width, tiled in 32-wide D_CHUNKs.
+    ``kv_strides`` (paged linear only) is the (page, token, head) element stride
+    of K and V; None is the dense [pages, BLOCK_N, kv_heads, head_dim] layout.
     """
     if body_variant not in ("default", "conventional_bn64"):
         raise RuntimeError(f"unsupported body_variant={body_variant!r}")
@@ -608,6 +617,35 @@ def _make_dualwave_swp_fp8_traits(
     default_stride_kv_n = num_kv_heads * head_dim
     default_stride_v_n = num_kv_heads * head_dim_v
     default_stride_o_n = num_heads * head_dim_v
+    dense_kv_strides = (block_n * default_stride_kv_n, default_stride_kv_n, head_dim)
+    if kv_strides is None:
+        kv_strides = dense_kv_strides
+    else:
+        kv_strides = tuple(int(s) for s in kv_strides)
+        if not paged or kv_cache_layout != "linear":
+            raise RuntimeError(
+                "kv_strides requires paged=True and kv_cache_layout='linear'"
+            )
+        if len(kv_strides) != 3:
+            raise RuntimeError(
+                f"kv_strides must be (page, token, head), got {kv_strides}"
+            )
+        page_stride, token_stride, head_stride = kv_strides
+        # Loads are 16-byte vectors and the partial-tile bound covers one page from the
+        # head's base, so every head's BLOCK_N x head_dim tile must sit inside its page.
+        if (
+            any(s <= 0 or s % 16 for s in kv_strides)
+            or token_stride < head_dim
+            or (num_kv_heads - 1) * head_stride
+            + (block_n - 1) * token_stride
+            + head_dim
+            > page_stride
+            or page_stride >= 2**31
+        ):
+            raise RuntimeError(
+                "kv_strides must be positive multiples of 16 with each head's page tile "
+                f"inside its page, got {kv_strides} for {num_kv_heads} kv heads"
+            )
 
     # Q/K/V use one-byte fp8 elements; bf16/f16 output uses two-byte elements.
     elem_bytes = 1
@@ -737,6 +775,10 @@ def _make_dualwave_swp_fp8_traits(
         O_STAGED=bool(o_staged),
         O_STORE_NT=bool(o_store_nt),
         O_STAGE_BYTES=o_stage_bytes,
+        KV_STRIDED=kv_strides != dense_kv_strides,
+        KV_PAGE_STRIDE=kv_strides[0],
+        KV_TOKEN_STRIDE=kv_strides[1],
+        KV_HEAD_STRIDE=kv_strides[2],
     )
 
 
@@ -936,7 +978,10 @@ class DualwaveFp8KernelContext:
         if const_expr(traits.RETURN_LSE):
             self.lse_stride_h_v = fx.Index(self.lse_stride_h)
         self.stride_q_n_v = fx.Index(self.stride_q_n)
-        self.stride_kv_n_v = fx.Index(self.stride_kv_n)
+        if const_expr(traits.KV_STRIDED):
+            self.stride_kv_n_v = fx.Index(traits.KV_TOKEN_STRIDE)
+        else:
+            self.stride_kv_n_v = fx.Index(self.stride_kv_n)
         if traits.HEAD_DIM_V == traits.HEAD_DIM:
             self.stride_v_n_v = self.stride_kv_n_v
             self.stride_o_n_v = self.stride_q_n_v
@@ -1194,7 +1239,10 @@ class DualwaveFp8KernelContext:
         self.q_gmem_elem_offset = (
             self.q_tok_base + self.q_start
         ) * self.stride_q_n_v + self.q_head_idx * traits.HEAD_DIM
-        if const_expr(traits.PAGED):
+        if const_expr(traits.PAGED and traits.KV_STRIDED):
+            self.kv_gmem_elem_offset = self.kv_head_idx * traits.KV_HEAD_STRIDE
+            self.v_gmem_elem_offset = self.kv_head_idx * traits.KV_HEAD_STRIDE
+        elif const_expr(traits.PAGED):
             self.kv_gmem_elem_offset = self.kv_head_idx * traits.HEAD_DIM
             if const_expr(traits.K_SHUFFLED):
                 self.kv_gmem_elem_offset *= traits.BLOCK_N
@@ -1240,9 +1288,11 @@ class DualwaveFp8KernelContext:
         if const_expr(traits.PAGED):
             self.k_div = None
             self.v_div = None
-            if const_expr(traits.BODY_VARIANT == "conventional_bn64"):
-                # The router (_strides_ok) only admits stride_kv_n == num_kv_heads * head_dim, so the page stride is a
-                # compile-time constant and page -> byte offset becomes a shift.
+            if const_expr(traits.KV_STRIDED):
+                self.page_byte_stride = fx.Int64(traits.KV_PAGE_STRIDE)
+            elif const_expr(traits.BODY_VARIANT == "conventional_bn64"):
+                # The router (_strides_ok) passes stride_kv_n == num_kv_heads * head_dim for the dense layout, so the
+                # page stride is a compile-time constant and page -> byte offset becomes a shift.
                 self.page_byte_stride = fx.Int64(
                     traits.BLOCK_N * traits.DEFAULT_STRIDE_KV_N
                 )
@@ -1283,8 +1333,15 @@ class DualwaveFp8KernelContext:
             # and the descriptor then needs a readfirstlane waterfall. Shuffled keeps i64: an i32 compare there
             # reschedules the causal body into a spill at 168 VGPR.
             remaining = self.seqlen_kv_i32 - fx.Int32(tile_start)
-            full = fx.Int32(self.traits.BLOCK_N * self.traits.DEFAULT_STRIDE_KV_N)
-            part = remaining * fx.Int32(self.traits.DEFAULT_STRIDE_KV_N)
+            if const_expr(self.traits.KV_STRIDED):
+                # Page-relative: the head's tokens start at its head offset, not at zero.
+                full = fx.Int32(self.traits.KV_PAGE_STRIDE)
+                part = fx.Int32(self.kv_gmem_elem_offset) + remaining * fx.Int32(
+                    self.traits.KV_TOKEN_STRIDE
+                )
+            else:
+                full = fx.Int32(self.traits.BLOCK_N * self.traits.DEFAULT_STRIDE_KV_N)
+                part = remaining * fx.Int32(self.traits.DEFAULT_STRIDE_KV_N)
             nrec = fx.Int64(
                 (remaining > fx.Int32(0)).select(
                     (remaining < fx.Int32(self.traits.BLOCK_N)).select(part, full),
@@ -1297,7 +1354,12 @@ class DualwaveFp8KernelContext:
             valid = (valid < fx.Int64(self.traits.BLOCK_N)).select(
                 valid, fx.Int64(self.traits.BLOCK_N)
             )
-            nrec = valid * fx.Int64(self.stride_kv_n_v)
+            if const_expr(self.traits.KV_STRIDED):
+                nrec = fx.Int64(self.kv_gmem_elem_offset) + valid * fx.Int64(
+                    self.traits.KV_TOKEN_STRIDE
+                )
+            else:
+                nrec = valid * fx.Int64(self.stride_kv_n_v)
             if const_expr(shuffled and real_tile):
                 # The caller proved tile_start < seqlen_kv; the K tail sentinel still masks a partial tile.
                 nrec = self.page_byte_stride
