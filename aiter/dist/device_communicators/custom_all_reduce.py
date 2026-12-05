@@ -323,6 +323,15 @@ _LAMPORT_AR_SPLIT_BYTES = {
     4: (4 * 1024 * 1024, 8 * 1024 * 1024),
     8: (0, 4 * 1024 * 1024),
 }
+# Above this many bytes per world size the fused one-shot loses to the Lamport
+# two-shot all-reduce followed by RMSNorm (and the quant), which sends about
+# half the bytes between the GPUs. The bound is the one-shot's of the plain
+# all-reduce (_LAMPORT_AR_1SHOT_MAX_BYTES). 4x gfx1250, CUDA graphs, bf16 out,
+# us, fused one-shot vs two-shot + RMSNorm: hidden 2048, 16.8 vs 19.3 at 1 MiB,
+# 30.6 vs 22.4 at 2 MiB; hidden 4096, 20.1 vs 15.1 at 1.3 MiB, 53.2 vs 33.0 at
+# 4 MiB; hidden 7168, 15.9 vs 18.4 at 0.9 MiB, 90.1 vs 68.6 at 7 MiB. At TP2 the
+# one-shot wins up to its 16 MiB cap, so other world sizes keep it.
+_LAMPORT_AR_RMS_1SHOT_MAX_BYTES = {4: 1280 * 1024}
 # Each rank owns 16B packs of whole waves of 32 (kLamportWave).
 _LAMPORT_AR_RMS_GRAIN = 512
 # hidden must be whole waves of 16B packs and a row at most one 1024-thread
@@ -2678,6 +2687,18 @@ class CustomAllreduce:
             and hidden <= _LAMPORT_AR_RMS_MAX_HIDDEN
             and 0 < nbytes <= self._lamport_max_bytes
         )
+
+    def lamport_ar_rms_two_shot(self, inp: torch.Tensor) -> bool:
+        """Whether a call that should_lamport_ar_rms accepts takes the Lamport
+        two-shot all-reduce and then RMSNorm instead of the fused one-shot
+        (_LAMPORT_AR_RMS_1SHOT_MAX_BYTES). Shapes and dtypes only, so every
+        rank decides the same."""
+        nbytes = inp.numel() * inp.element_size()
+        bound = _LAMPORT_AR_RMS_1SHOT_MAX_BYTES.get(self.world_size)
+        if bound is None or nbytes <= bound:
+            return False
+        route = self.select_lamport_ar(inp)
+        return route is not None and route[0]
 
     def lamport_fused_ar_rms(
         self,
