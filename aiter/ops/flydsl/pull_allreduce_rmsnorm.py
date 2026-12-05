@@ -454,12 +454,9 @@ class PullAllReduceRMSNorm:
         """Whether the MXFP8 variant of every kernel ``preload`` loaded is
         loaded too (the rungs its window and payload range reach; ``accepts``
         serves no other). Local, no collective."""
-        if not self._preloaded:
-            return False
-        for rows in self._preloaded:
-            if not launcher_loaded(self._launcher(rows, True)[0]):
-                return False
-        return True
+        return bool(self._preloaded) and all(
+            launcher_loaded(self._launcher(rows, True)[0]) for rows in self._preloaded
+        )
 
     def preload(self, hidden: int = HIDDEN, *, payload_range=None) -> None:
         """JIT-compile every tier kernel and load it onto the device without launching (graph capture cannot

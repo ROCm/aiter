@@ -1564,8 +1564,6 @@ class FlyQuickAllReduceRMSNorm:
         """``(codes, scales, residual_out)``: Gemma ``allreduce_rmsnorm``'s output as group-32 MXFP8 (E4M3 codes,
         row-major E8M0 scales), in the same launch. The registered (``pull``) schedule only; check ``accepts(...,
         gemma_norm=True, mxfp8=True)`` first."""
-        if self._registered_engine is None:
-            raise ValueError("only the pull schedule has an MXFP8 output")
         return self._registered_engine.allreduce_rmsnorm_mxfp8(
             inp, residual_in, weight, eps, stream=stream
         )

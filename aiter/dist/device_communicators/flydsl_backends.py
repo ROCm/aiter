@@ -904,17 +904,12 @@ class FlyDSLPullAllReduceRMSNorm:
             return contextlib.nullcontext()
         return self._engine.capture()
 
-    def should_fly_pull_rms(self, inp, residual, weight) -> bool:
-        """Whether this call is served now. Never raises."""
+    def should_fly_pull_rms(self, inp, residual, weight, mxfp8=False) -> bool:
+        """Whether this call (``mxfp8``: ``fly_pull_rms_mxfp8``) is served now.
+        Never raises."""
         if self.disabled:
             return False
-        return self._engine.accepts(inp, residual, weight, gemma_norm=True)
-
-    def should_fly_pull_rms_mxfp8(self, inp, residual, weight) -> bool:
-        """Whether ``fly_pull_rms_mxfp8`` serves this call now. Never raises."""
-        if self.disabled:
-            return False
-        return self._engine.accepts(inp, residual, weight, gemma_norm=True, mxfp8=True)
+        return self._engine.accepts(inp, residual, weight, gemma_norm=True, mxfp8=mxfp8)
 
     def fly_pull_rms_mxfp8(self, inp, residual, weight, eps):
         """``(codes, scales, residual_out)``: the MXFP8 output. Only call when the

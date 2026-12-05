@@ -335,7 +335,7 @@ def test_the_mxfp8_pull_route_hands_back_out_residual_scale(
     ca = SimpleNamespace(
         disabled=False,
         should_lamport_ar_rms=Mock(return_value=False),
-        should_fly_pull_rmsnorm_mxfp8=Mock(return_value=served),
+        should_fly_pull_rmsnorm=Mock(return_value=served),
         fly_pull_rmsnorm_mxfp8=Mock(return_value=(codes, scales, res)),
     )
     comm = SimpleNamespace(
@@ -352,6 +352,7 @@ def test_the_mxfp8_pull_route_hands_back_out_residual_scale(
     if expected == "pull":
         assert got == (codes, res, scales)
         assert ca.fly_pull_rmsnorm_mxfp8.call_args.args == (x, x, weight, 1e-6)
+        assert ca.should_fly_pull_rmsnorm.call_args.kwargs == {"mxfp8": True}
         assert not quant.called and not comm.fused_allreduce_rmsnorm.called
     else:
         assert not ca.fly_pull_rmsnorm_mxfp8.called

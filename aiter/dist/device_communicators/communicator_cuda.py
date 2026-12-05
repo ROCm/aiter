@@ -928,8 +928,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         of the AR + RMSNorm it runs followed by that quant. One launch of the
         Lamport one-shot where it has the epilogue and can take the call
         (should_lamport_ar_rms), else of the Gluon kernel where that has it and
-        takes the call (_use_gluon_ar_norm), else fused_allreduce_rmsnorm and then
-        the quant. Lamport goes first: its MXFP8 kernel was as fast as the Gluon
+        takes the call (_use_gluon_ar_norm), else, for Gemma MXFP8, of the pull
+        AR + RMSNorm where it serves the call (should_fly_pull_rmsnorm), else
+        fused_allreduce_rmsnorm and then the quant. Lamport goes first: its MXFP8 kernel was as fast as the Gluon
         one or faster at every measured shape (TP4 graph replay, hidden 1024 to
         8192, 1 to 256 rows, and up to the 8 MiB cap)."""
         spec = ar_rms_quant.GROUP_QUANTS[quant]
@@ -975,7 +976,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and gemma_norm
             and ca_comm is not None
             and not ca_comm.disabled
-            and ca_comm.should_fly_pull_rmsnorm_mxfp8(input_, res_inp_, weight_)
+            and ca_comm.should_fly_pull_rmsnorm(input_, res_inp_, weight_, mxfp8=True)
         ):
             _route(route, "fly_pull_mxfp8", input_, gemma_norm)
             out, scale, res_out = ca_comm.fly_pull_rmsnorm_mxfp8(
