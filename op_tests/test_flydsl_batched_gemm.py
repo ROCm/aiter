@@ -693,6 +693,138 @@ def test_compute_switch_penalty(
     }
 
 
+@benchmark()
+def test_batched_gemm_a8w8_fused_tuned(b, m, n, k, kernel_name, w_scale_block="32x32"):
+    """The public fused entry must use an eligible injected compute row.
+
+    Check GEMM against a per-batch dequantized FP32 reference, then require
+    exact FP8 and E8M0 bytes versus quantizing that kernel's BF16 output.
+    """
+    from unittest.mock import patch
+
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops import batched_gemm_op_a8w8 as ops
+
+    assert w_scale_block in ("1x32", "32x32")
+    torch.manual_seed(SEED)
+    x8, xs8 = quant_act_e8m0(blockwise_randn(m, b, k, dtype=dtypes.bf16), 32)
+    w = blockwise_randn(b, n, k, dtype=dtypes.bf16)
+    w *= torch.exp2(torch.arange(b) % 4 - 1.0).to(dtypes.bf16)[:, None, None]
+    w8, ws8 = quant_weight_e8m0(w, 32, 32)
+    w_shuf = shuffle_weight(w8)
+    w_scale = ws8 if w_scale_block == "32x32" else expand_32x32_to_n32k4(ws8)
+
+    y_bf16 = torch.full((m, b, n), float("nan"), dtype=dtypes.bf16)
+    run_bmm_a8w8_mxfp8(x8, w_shuf, xs8, w_scale, y_bf16, kernel_name=kernel_name)
+    assert torch.isfinite(y_bf16).all(), "unwritten or non-finite BF16 output"
+    x_scale = torch.exp2(xs8.to(dtypes.fp32) - 127).repeat_interleave(32, -1)
+    w_dequant_scale = torch.exp2(ws8.to(dtypes.fp32) - 127)
+    w_dequant_scale = w_dequant_scale.repeat_interleave(32, -2).repeat_interleave(
+        32, -1
+    )
+    ref = torch.einsum(
+        "mbk,bnk->mbn",
+        x8.to(dtypes.fp32) * x_scale,
+        w8.to(dtypes.fp32) * w_dequant_scale,
+    )
+    gemm_errors = []
+    for batch in range(b):
+        err = checkAllclose(
+            ref[:, batch],
+            y_bf16[:, batch].to(dtypes.fp32),
+            rtol=1e-2,
+            atol=1e-2,
+            tol_err_ratio=0.01,
+            msg=f"fused tuned M={m} batch {batch} GEMM",
+        )
+        assert err <= 0.01, f"batch {batch} GEMM mismatch ratio {err}"
+        gemm_errors.append(err)
+    qref, sref = atom_quantize_fp8(y_bf16.view(m, b * n))
+
+    cfg = {"libtype": "flydsl", "kernelName": kernel_name}
+    ops._fused_quant_tuned_kernel.cache_clear()
+    try:
+        with patch.object(ops, "lookup_mxscale_bmm_config", return_value=cfg):
+            assert (
+                ops._fused_quant_tuned_kernel(
+                    b, m, n, k, w_scale_block, get_gfx_runtime(), get_cu_num()
+                )
+                == kernel_name
+            ), "fused entry discarded the eligible compute row"
+            (y8, yscale), us = run_perftest(
+                ops.batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant,
+                x8,
+                w_shuf,
+                xs8,
+                w_scale,
+            )
+    finally:
+        ops._fused_quant_tuned_kernel.cache_clear()
+
+    errors = {}
+    for label, expected, actual in (
+        ("fp8", qref, y8.view(m, b * n)),
+        ("scale", sref, yscale),
+    ):
+        err = checkAllclose(
+            expected.view(torch.uint8).to(dtypes.fp32),
+            actual.view(torch.uint8).to(dtypes.fp32),
+            rtol=0,
+            atol=0,
+            msg=f"fused tuned M={m} {label} bytes",
+        )
+        assert err == 0, f"{label} mismatch ratio {err}"
+        errors[label] = err
+    nbytes = (
+        m * b * k
+        + b * n * k
+        + xs8.numel()
+        + w_scale.numel()
+        + y8.numel()
+        + yscale.numel()
+    )
+    return {
+        "gfx": get_gfx_runtime(),
+        "fused us": us,
+        "fused TFLOPS": 2 * b * m * n * k / us / 1e6,
+        "fused TB/s": nbytes / us / 1e6,
+        "GEMM err": max(gemm_errors),
+        "FP8 err": errors["fp8"],
+        "scale err": errors["scale"],
+    }
+
+
+# Inject the C512/C1024 compute configurations instead of depending on CSV
+# contents. M is the token-row count; include each tuning interval's lower end.
+FUSED_TUNED_CASES = tuple(
+    (8, m, 1024, 4096, name)
+    for ms, name in (
+        (
+            (481, 512),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t128x128x128_mw2_nw2_nb4_sk1_cm2_cn4"
+            ),
+        ),
+        (
+            (993, 1024),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2"
+            ),
+        ),
+        (
+            (1153, 1216),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t256x256x128_mw2_nw2_nb2_sk1_cm3_cn2"
+            ),
+        ),
+    )
+    for m in ms
+)
+
+
 def summarize(title: str, rows: list) -> None:
     df = pd.DataFrame(rows)
     aiter.logger.info("%s (markdown):\n%s", title, df.to_markdown(index=False))
@@ -769,6 +901,10 @@ def main():
         summarize(
             "compute kernels run alternately vs back to back",
             [test_compute_switch_penalty(*case) for case in SWITCH_CASES],
+        )
+        summarize(
+            "fused-quant entry on injected tuned compute rows",
+            [test_batched_gemm_a8w8_fused_tuned(*case) for case in FUSED_TUNED_CASES],
         )
 
     if epilogue_only:
