@@ -495,9 +495,43 @@ def topk_rank_main(rank, init_method, cases):
     ids = _new_ids(16 * FS, dev)
     gate += not _fused(p_, t_, s_, q_, nb_, ids, pins, None)
     torch.cuda.synchronize()
-    gate += _bad(
-        _expect(p_, t_, s_, q_, nb_, _attn(p_.shape[0], 16 * FS, dev, 1), pins), ids
-    )
+    ref_ids = _expect(p_, t_, s_, q_, nb_, _attn(p_.shape[0], 16 * FS, dev, 1), pins)
+    gate += _bad(ref_ids, ids)
+    # fused and unfused calls on the one buffer set: alternating, across the int32
+    # epoch wrap, then on two streams without a host sync
+    ref_sc, live = _reference(p_, t_, s_, q_, FS, nb_), _live(s_, FS, nb_)
+    outs = []
+
+    def mixed(n, streams=(None,)):
+        for i in range(n):
+            with torch.cuda.stream(
+                streams[i % len(streams)] or torch.cuda.current_stream()
+            ):
+                if i % 2:
+                    outs.append(torch.full_like(ref_sc, float("nan")))
+                    _score(p_, t_, s_, q_, FS, nb_, outs[-1], min_reqs=1)
+                else:
+                    outs.append(_new_ids(16 * FS, dev))
+                    assert _fused(p_, t_, s_, q_, nb_, outs[-1], pins)
+        torch.cuda.synchronize()
+
+    mixed_bad, two = 0, (torch.cuda.Stream(dev), torch.cuda.Stream(dev))
+    for epoch, streams in ((None, (None,)), (2**31 - 3, (None,)), (None, two)):
+        dist.barrier(group=tp.cpu_group)
+        if epoch is not None:
+            buf.set_epoch(epoch)
+            torch.cuda.synchronize()
+            dist.barrier(group=tp.cpu_group)
+        c0, outs[:] = buf.calls(), []
+        mixed(6, streams)
+        mixed_bad += (buf.calls() - c0) & 0xFFFFFFFF != 6
+        for i, o in enumerate(outs):
+            mixed_bad += _mismatch(ref_sc, o, live) if i % 2 else _bad(ref_ids, o)
+    mark = torch.as_tensor(
+        M._DevicePointer(buf.mark_ptrs[rank], 128 * buf.width * 4), device=dev
+    ).view(torch.int32)
+    mixed_bad += int((mark != M.K.MARKER).sum())
+    gate += mixed_bad
     dist.barrier(group=tp.cpu_group)
     destroy_model_parallel()
     destroy_distributed_environment()

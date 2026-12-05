@@ -508,7 +508,10 @@ def _create_buffers(key, tp, device, S, width):
         try:
             buf = Split4Buffers(tp, device, S, width)
             _warm_up(buf, tp)
-            _create_marker(buf, tp)
+            try:
+                _create_marker(buf, tp)
+            except _FusedOff as error:  # agreed; the scorer keeps the set
+                logger.warning("minimax_m3 index split4 top-16 off: %s", error)
             logger.info(
                 "minimax_m3 index split4: four-GPU decode scorer, %d rows a request, "
                 "%d blocks; %.1f MiB of IPC buffers on this GPU",
@@ -721,10 +724,16 @@ def _launch_topk(buf, iq, pages, page_stride, block_table, seq_lens, topk):
         _run_compiled(exe, *args)
 
 
+class _FusedOff(RuntimeError):
+    """An agreed fused-setup failure before any fused launch."""
+
+
 def _create_marker(buf, tp) -> None:
     """The fused top-16's MARKER receive buffer (mapped by the peers), then every
-    fused variant compiled and run once: part of the buffer set's collective
-    setup; raises RuntimeError on an agreed failure."""
+    fused variant compiled and run once, in the set's collective setup. Agreed
+    failures before a launch raise _FusedOff (``mark_ptrs`` stays None); after a
+    launch RuntimeError, which drops the whole set: the counter and flags may then
+    disagree across ranks, and no graph can hold the set yet."""
     import torch.distributed as dist
 
     from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled
@@ -738,7 +747,7 @@ def _create_marker(buf, tp) -> None:
     except Exception as error:  # noqa: BLE001 - agreed below
         failure = error
     if not _agree(failure is None, tp.cpu_group):
-        raise RuntimeError(f"allocation failed ({failure})")
+        raise _FusedOff(f"allocation failed ({failure})")
     handles = [None] * K.WORLD
     dist.all_gather_object(handles, mine[1], group=tp.cpu_group)
     try:
@@ -766,7 +775,7 @@ def _create_marker(buf, tp) -> None:
     except Exception as error:  # noqa: BLE001 - agreed below
         failure = error
     if not _agree(failure is None, tp.cpu_group):
-        raise RuntimeError(f"setup failed ({failure})")
+        raise _FusedOff(f"setup failed ({failure})")
     dist.barrier(group=tp.cpu_group)  # every buffer all MARKER first
     try:
         before = buf.calls()
@@ -854,7 +863,7 @@ def minimax_m3_index_split4_topk(
     buf = _BUFFERS.get(key, False)
     if buf is False:
         buf = _create_buffers(key, tp, device, S, width)
-    if buf is None:
+    if buf is None or buf.mark_ptrs is None:
         return False
     page_stride = _page_stride(k_data, k_scale, block_table)
     iq = (
