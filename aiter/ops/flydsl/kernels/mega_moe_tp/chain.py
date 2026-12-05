@@ -70,8 +70,6 @@ _E8M0_DTYPES = (dtypes.fp8_e8m0, torch.uint8)
 _SHUFFLE_LAYOUT = (16, 16)
 _LINES_SHAPE = (192, 8, 2, 4, 16, 4)  # ``router_line_layout``
 _KEYS = ("sw1", "ss13", "sw2", "ss2", "gate", "lines", "bias")
-# (routed w13 scale re-layout, its source) by the source's storage: the routed scales come with every call
-_S13: dict = {}
 
 
 # ---------------------------------------------------------------- launch configs
@@ -272,22 +270,24 @@ def _shared_s2_layout(s2: torch.Tensor) -> torch.Tensor:
     return b2.contiguous()
 
 
-def _routed_s13(w1_scale: torch.Tensor) -> torch.Tensor:
-    """``routed_w13_scale_layout`` of the routed gate / up scales, built once per scale tensor."""
+def _routed_s13(w1_scale: torch.Tensor, small: dict) -> torch.Tensor:
+    """``routed_w13_scale_layout`` of the routed gate / up scales, built on the layer's first call and kept in its
+    ``small`` dict (one entry: it lives and dies with the layer's weights; another scale tensor replaces it).
+    """
     src = w1_scale.view(torch.uint8).view(E, 2 * I, H // 32)
     try:
         version = src._version
     except RuntimeError:  # inference tensors have no version counter
         version = -1
     key = (src.data_ptr(), tuple(src.stride()), src.device, version)
-    hit = _S13.get(key)
-    if hit is None:
+    hit = small.get("_s13")
+    if hit is None or hit[0] != key:
         built = routed_w13_scale_layout(src)
         _settle(built)
         # published only when complete, and with its source: while the entry exists the source's storage address
         # cannot be recycled by another tensor (same version counter would alias the key)
-        hit = _S13[key] = (built, src)
-    return hit[0]
+        hit = small["_s13"] = (key, built, src)
+    return hit[1]
 
 
 # ---------------------------------------------------------------- weights
@@ -801,7 +801,7 @@ def forward_small(
         xs,
         q8,
         s8,
-        (w1, _routed_s13(w1_scale), w2, w2_scale),
+        (w1, _routed_s13(w1_scale, small), w2, w2_scale),
         (small["sw1"], small["ss13"], small["sw2"], small["ss2"]),
         topk_ids,
         topk_weight,
