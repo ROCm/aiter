@@ -164,6 +164,14 @@ def fused_moe_dp_share_expert(
     q_dtype_a = w1.dtype if w1.dtype != torch.uint32 else dtypes.fp8
     q_dtype_a = dtypes.fp4x2 if quant_type == QuantType.per_1x32 else q_dtype_a
 
+    if moe_buf is None:
+        moe_buf = torch.zeros_like(hidden_states, dtype=dtype)
+    if M == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup (get_2stage_cfgs) below: this path never reads `metadata`.
+        return moe_buf
+
     metadata = get_2stage_cfgs(
         get_padded_M(M),  # consider token_num > 1024 as prefill
         model_dim,
@@ -180,12 +188,7 @@ def fused_moe_dp_share_expert(
     )
 
     block_size_M = metadata.block_m if block_size_M is None else block_size_M
-
-    if moe_buf is None:
-        moe_buf = torch.zeros_like(hidden_states, dtype=dtype)
     moe_buf_dp = moe_buf[start:end]
-    if M == 0:
-        return moe_buf
     fused_moe_2stages(
         hidden_states_dp,
         w1,
