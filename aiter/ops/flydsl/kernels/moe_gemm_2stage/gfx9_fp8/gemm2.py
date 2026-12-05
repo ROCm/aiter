@@ -56,6 +56,27 @@ def compile_moe_gemm2(
             f"down prefill requires N to be divisible by 256 for paired "
             f"128-wide tiles, got N={N}"
         )
+    if down_path == "1x4_ktiled":
+        from .gemm1 import compile_moe_gemm1
+
+        if down_output_padding_bytes != 0:
+            raise ValueError("The K-tiled Down path does not support output padding")
+        return compile_moe_gemm1(
+            N=N,
+            K=K,
+            weight_dtype=weight_dtype,
+            weight_quant_type=weight_quant_type,
+            TOPK=TOPK,
+            BLOCK_TILE_SIZE_M=BLOCK_TILE_SIZE_M,
+            BLOCK_TILE_SIZE_N=BLOCK_TILE_SIZE_N,
+            alg=alg,
+            E=E,
+            act_quant_type=act_quant_type,
+            tile_k=tile_k,
+            stage="down",
+        )
+    # The other Down kernels have no integer MFMA.
+    assert weight_dtype != "int8", "int8 weights require the K-tiled Down path"
     if down_path != "default":
         assert alg == "prefill_1x4" and BLOCK_TILE_SIZE_M == 64
         assert weight_dtype == "fp8"

@@ -82,6 +82,7 @@ _TORCH_TO_FX = {
     torch.int32: fx.Int32,
     torch.float8_e4m3fnuz: fx.Uint8,
     torch.float8_e4m3fn: fx.Uint8,
+    torch.int8: fx.Int8,
 }
 
 
@@ -178,7 +179,8 @@ def validate_gemm_options(
     assert weight_dtype in [
         "bf16",
         "fp8",
-    ], "weight_dtype must be either 'bf16' or 'fp8'"
+        "int8",
+    ], "weight_dtype must be 'bf16', 'fp8' or 'int8'"
     assert weight_quant_type in [
         "no",
         "ptpc",
@@ -201,6 +203,13 @@ def validate_gemm_options(
     assert not (activation == "gelu" and swiglu_limit), "gelu takes no swiglu_limit"
     if activation == "swiglu":
         swiglu_limit = float(swiglu_limit) if swiglu_limit else 7.0
+    if weight_dtype == "int8":
+        # Only the prefill GEMM runs the integer MFMA.
+        assert (
+            alg == "prefill_1x4"
+            and weight_quant_type == "per_tensor"
+            and act_quant_type == "per_tensor"
+        ), "int8 weights require the prefill kernels and per-tensor quantization"
     if weight_dtype == "fp8" and alg == "prefill_1x4":
         assert (weight_quant_type == "ptpc" and act_quant_type == "ptpc") or (
             weight_quant_type == "per_tensor"
