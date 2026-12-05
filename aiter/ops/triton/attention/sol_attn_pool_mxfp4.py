@@ -21,6 +21,7 @@ from aiter.ops.triton._triton_kernels.attention.sol_attn_pool_mxfp4 import (
     MXFP4_V_SCALE_TILE_BYTES,
     _sol_attn_pool_mxfp4_fp6_p_v_kernel,
     _sol_attn_pool_mxfp4_k_kernel,
+    _sol_attn_pool_mxfp4_qkv_kernel,
     _sol_attn_pool_mxfp4_rows_kernel,
 )
 
@@ -31,10 +32,19 @@ __all__ = [
     "sol_attn_pool_mxfp4_fp6_p_v",
     "sol_attn_pool_mxfp4_k",
     "sol_attn_pool_mxfp4_q",
+    "sol_attn_pool_mxfp4_qkv",
 ]
 
 _HEAD_DIM = 128
 _TILE_TOKENS = 128
+# Tokens per step of each kernel's walk through its block, and warps per program; measured on
+# gfx950 at Wan2.2 I2V's shard (75k tokens, 5 heads).
+_LAUNCH = {
+    "q": {"ROWS": 16, "num_warps": 1},
+    "k": {"ROWS": 16, "num_warps": 1},
+    "v": {"ROWS": 16, "num_warps": 1},
+    "qkv": {"Q_ROWS": 16, "KV_ROWS": 8, "num_warps": 1},
+}
 _E2M1_VALUES = (
     0.0,
     0.5,
@@ -61,8 +71,8 @@ def _e2m1(codes: torch.Tensor) -> torch.Tensor:
 
 
 def _e8m0_factor(scale: torch.Tensor) -> torch.Tensor:
-    """2^(scale - 127) per E8M0 byte, 0 for the code 0, as the kernels build it."""
-    return (scale.to(torch.int32) << 23).view(torch.float32)
+    """2^(scale - 127) per E8M0 byte, 2^-127 for the code 0 as the kernels' decode has it."""
+    return torch.exp2(scale.to(torch.float32) - 127.0)
 
 
 def _nibbles(raw: torch.Tensor) -> torch.Tensor:
@@ -212,6 +222,13 @@ def _pooled(
     )
 
 
+def _q_rows(block: int, rows: int) -> int:
+    """Tokens per step of the Q kernel's walk through a block of `block` tokens."""
+    if block < 1 or block & (block - 1):
+        raise ValueError(f"MXFP4 Q pools in power-of-two blocks, got {block}")
+    return min(rows, block)
+
+
 def sol_attn_pool_mxfp4_q(
     q: torch.Tensor, q_scale: torch.Tensor, block: int
 ) -> torch.Tensor:
@@ -222,9 +239,7 @@ def sol_attn_pool_mxfp4_q(
     """
     _check_q(q, q_scale)
     batch, seqlen, heads, _ = q.shape
-    rows = min(32, block)
-    if block % rows or block & (block - 1):
-        raise ValueError(f"MXFP4 Q pools in power-of-two blocks, got {block}")
+    rows = _q_rows(block, _LAUNCH["q"]["ROWS"])
     num_blocks = triton.cdiv(seqlen, block)
     mean = _pooled(batch, num_blocks, heads, q.device)
     _sol_attn_pool_mxfp4_rows_kernel[(batch * num_blocks * heads,)](
@@ -243,7 +258,7 @@ def sol_attn_pool_mxfp4_q(
         q_scale.stride(3),
         BLOCK=block,
         ROWS=rows,
-        num_warps=4,
+        num_warps=_LAUNCH["q"]["num_warps"],
     )
     return mean
 
@@ -275,8 +290,7 @@ def sol_attn_pool_mxfp4_k(
         k_scale.stride(2),
         k_scale.stride(3),
         BLOCK=block,
-        ROWS=32,
-        num_warps=4,
+        **_LAUNCH["k"],
     )
     return mean
 
@@ -302,6 +316,132 @@ def sol_attn_pool_mxfp4_fp6_p_v(
         tiles,
         num_blocks,
         BLOCK=block,
-        num_warps=2,
+        **_LAUNCH["v"],
     )
     return mean
+
+
+def sol_attn_pool_mxfp4_qkv(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    k: torch.Tensor,
+    k_scale: torch.Tensor,
+    v: torch.Tensor,
+    v_scale: torch.Tensor,
+    q_block: int,
+    kv_block: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    sol_attn_pool_mxfp4_q over `q_block` tokens and sol_attn_pool_mxfp4_k and
+    sol_attn_pool_mxfp4_fp6_p_v over `kv_block` in one launch: the same three means.
+
+    Under torch.compile this is a custom op, so that the kernel keeps Triton's own launch: Inductor
+    recompiles a traced Triton kernel without the JIT's 32-bit pointer-range hints, and without
+    them gfx950 addresses every load in 64 bits and this kernel spills (twice as slow in Wan).
+    """
+    if torch.compiler.is_compiling():
+        return _pool_qkv_op(q, q_scale, k, k_scale, v, v_scale, q_block, kv_block)
+    return _pool_qkv(q, q_scale, k, k_scale, v, v_scale, q_block, kv_block)
+
+
+@torch.library.custom_op("aiter::sol_attn_pool_mxfp4_qkv", mutates_args=())
+def _pool_qkv_op(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    k: torch.Tensor,
+    k_scale: torch.Tensor,
+    v: torch.Tensor,
+    v_scale: torch.Tensor,
+    q_block: int,
+    kv_block: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _pool_qkv(q, q_scale, k, k_scale, v, v_scale, q_block, kv_block)
+
+
+@_pool_qkv_op.register_fake
+def _pool_qkv_op_fake(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    k: torch.Tensor,
+    k_scale: torch.Tensor,
+    v: torch.Tensor,
+    v_scale: torch.Tensor,
+    q_block: int,
+    kv_block: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch, seqlen_q, heads_q, _ = q.shape
+    _, seqlen_kv, heads_kv, _ = k_scale.shape
+    q_blocks = -(-seqlen_q // q_block)
+    kv_blocks = -(-seqlen_kv // kv_block)
+    return (
+        q.new_empty((batch, q_blocks, heads_q, _HEAD_DIM), dtype=torch.float32),
+        q.new_empty((batch, kv_blocks, heads_kv, _HEAD_DIM), dtype=torch.float32),
+        q.new_empty((batch, kv_blocks, heads_kv, _HEAD_DIM), dtype=torch.float32),
+    )
+
+
+def _pool_qkv(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    k: torch.Tensor,
+    k_scale: torch.Tensor,
+    v: torch.Tensor,
+    v_scale: torch.Tensor,
+    q_block: int,
+    kv_block: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _check_q(q, q_scale)
+    _check_k(k, k_scale)
+    batch, seqlen_kv, heads_kv, tiles = _check_v(v, v_scale)
+    if tuple(k_scale.shape[:3]) != (batch, seqlen_kv, heads_kv) or q.shape[0] != batch:
+        raise ValueError(
+            f"Q, K and V must share the batch and K and V the key length and heads, got Q "
+            f"{tuple(q.shape[:3])}, K {tuple(k_scale.shape[:3])} and V {(batch, seqlen_kv, heads_kv)}"
+        )
+    _check_kv_block(kv_block)
+    q_rows = _q_rows(q_block, _LAUNCH["qkv"]["Q_ROWS"])
+    _, seqlen_q, heads_q, _ = q.shape
+    q_blocks = triton.cdiv(seqlen_q, q_block)
+    kv_blocks = triton.cdiv(seqlen_kv, kv_block)
+    q_mean = _pooled(batch, q_blocks, heads_q, q.device)
+    k_mean = _pooled(batch, kv_blocks, heads_kv, q.device)
+    v_mean = _pooled(batch, kv_blocks, heads_kv, q.device)
+    q_programs = batch * q_blocks * heads_q
+    kv_programs = batch * kv_blocks * heads_kv
+    _sol_attn_pool_mxfp4_qkv_kernel[(q_programs + 2 * kv_programs,)](
+        q,
+        q_scale,
+        q_mean,
+        k,
+        k_scale,
+        k_mean,
+        v,
+        v_scale,
+        v_mean,
+        seqlen_q,
+        seqlen_kv,
+        heads_q,
+        heads_kv,
+        q_blocks,
+        kv_blocks,
+        tiles,
+        q_programs,
+        kv_programs,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        q_scale.stride(0),
+        q_scale.stride(1),
+        q_scale.stride(2),
+        q_scale.stride(3),
+        k_scale.stride(0),
+        k_scale.stride(1),
+        k_scale.stride(2),
+        k_scale.stride(3),
+        Q_BLOCK=q_block,
+        KV_BLOCK=kv_block,
+        Q_ROWS=q_rows,
+        KV_ROWS=_LAUNCH["qkv"]["KV_ROWS"],
+        num_warps=_LAUNCH["qkv"]["num_warps"],
+    )
+    return q_mean, k_mean, v_mean
