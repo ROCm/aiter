@@ -1,0 +1,19 @@
+# Muse Spark paged attention, FP8 Q/K/V, BF16 out, page 64, head_dim 64, GQA 8 (gfx1250).
+# attn  : PA_MUSE_FP8_V2.sp3 (md5 4b08f004b1cd178362377d626d97662e), grid (batch, 1, S),
+#         32 * q_len * kv_heads / 2 threads, dynamic LDS ring, max workgroup size 512.
+# reduce: PA_DECODE_BF16_REDUCE.sp3 (md5 efd952914fcd29faa90933e9d26d8a61), merges S > 1 splits.
+# ps8   : PA_MUSE_FP8_PS8.sp3 (md5 5952ba64dc5cf984cb78e66368e40e7e), persistent scheduling with the split reduce fused
+#         into the launch (fp16 split_o, device-scope counters, sinks on every row), 240-byte kernarg, grid (workers, 1, 1).
+#         PS7R (PS6 + the wait-mode timeout fallback: counters zero after every launch, status words at kernarg 0xe8)
+#         + PS7K's cluster launch (worker id from ttmp9 / ttmp6 when launched with clusters of 16, grid padded)
+#         + PS7E's WMMA operand reuse. OPT_Q8P = 0 (256 VGPRs, 32 * q_len * kv_heads / 2 threads): decode, Hkv 2 without
+#         ps8_h2, Hkv 4 verify with > 1 WG per CU.
+# ps8_q8: same source with OPT_Q8P = 1 (512 VGPRs, 8 waves = 256 threads): Hkv 4 q_len 8 with the pipelined loop.
+# ps8_h2: same source with OPT_Q8P = OPT_H2P = 1 (PS7H, 512 VGPRs, 8 waves): Hkv 2 q_len 8 in wait mode, two metadata
+#         workers per workgroup (grid ceil(workers / 2), kernarg 0x74 = workers, LDS 2 x 5 x 18432 + 576 bytes).
+qdtype,kvdtype,hdim,page_size,gqa,kind,knl_name,co_name
+fp8,fp8,64,64,8,attn,_ZN5aiter27pa_muse_fp8_d64_page64_gqa8E,pa_muse_fp8_d64_page64_gqa8.co
+fp8,fp8,64,64,8,reduce,_ZN5aiter22pa_muse_fp8_reduce_d64E,pa_muse_fp8_reduce_d64.co
+fp8,fp8,64,64,8,ps8,_ZN5aiter31pa_muse_fp8_ps8_d64_page64_gqa8E,pa_muse_fp8_ps8_d64_page64_gqa8.co
+fp8,fp8,64,64,8,ps8_q8,_ZN5aiter34pa_muse_fp8_ps8_q8_d64_page64_gqa8E,pa_muse_fp8_ps8_q8_d64_page64_gqa8.co
+fp8,fp8,64,64,8,ps8_h2,_ZN5aiter34pa_muse_fp8_ps8_h2_d64_page64_gqa8E,pa_muse_fp8_ps8_h2_d64_page64_gqa8.co
