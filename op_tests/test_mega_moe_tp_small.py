@@ -192,6 +192,42 @@ def test_num_valid_rows_masks_the_pad_rows(layer, n, valid):
         MegaMoeTP.forward_small(x, *routed, small, SCALE, num_valid_rows=valid)
 
 
+def test_forward_small_in_a_cuda_graph_follows_num_valid_rows(layer):
+    """The whole chain captured after an eager warm-up: replays follow the device-side row count and ignore
+    dirty pad rows, bit for bit the eager result of the zero-padded input."""
+    _, routed, small = layer
+    n = 64
+    x = _x(n)
+    buf = x.clone()
+    nv = torch.tensor([n], dtype=torch.int32, device=dev)
+    MegaMoeTP.forward_small(
+        buf, *routed, small, SCALE, num_valid_rows=nv
+    )  # eager warm-up
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = MegaMoeTP.forward_small(buf, *routed, small, SCALE, num_valid_rows=nv)
+    for valid, fill in ((n - 3, float("nan")), (1, 1e4), (n, 0.0), (17, float("inf"))):
+        clean = x.clone()
+        clean[valid:] = 0
+        nv.fill_(valid)
+        buf.copy_(x)
+        buf[valid:] = fill
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(
+            got, MegaMoeTP.forward_small(clean, *routed, small, SCALE)
+        ), valid
+
+
+def test_small_weights_rejects_already_shuffled_shared_operands(layer):
+    lg, _, _ = layer
+    for name in ("shared_w1", "shared_w2"):
+        tagged = shuffle_weight(lg[name].view(torch.float8_e4m3fn), layout=(16, 16))
+        with pytest.raises(ValueError):
+            _small(lg, **{name: tagged})
+
+
 # ---------------------------------------------------------------- independent fp32 reference
 
 

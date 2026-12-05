@@ -221,6 +221,15 @@ def small_weights(
         )
     if not (router_weight.is_floating_point() and router_bias.is_floating_point()):
         raise ValueError("small_weights: the router gate / bias must be floating point")
+    # the shared operands are shuffled here: one that already went through aiter.ops.shuffle would be shuffled twice
+    tags = ("is_shuffled", "aiter_shuffle_layout", "gate_up_interleave")
+    for name, t in zip(
+        ("shared_w1", "shared_w1_scale", "shared_w2", "shared_w2_scale"), tensors
+    ):
+        if any(getattr(t, tag, None) for tag in tags):
+            raise ValueError(
+                f"small_weights: {name} must be row-major (it carries a shuffle tag)"
+            )
     fp8 = torch.float8_e4m3fn
     u8 = lambda t: t.view(torch.uint8).view(-1)
     sw1 = shuffle_weight(shared_w1.contiguous().view(fp8), layout=_SHUFFLE_LAYOUT)
@@ -297,6 +306,12 @@ def _check(x, w1, w1_scale, w2, w2_scale, small) -> str | None:
     return None
 
 
+def _describe(t) -> str:
+    if not isinstance(t, torch.Tensor):
+        return type(t).__name__
+    return f"{t.dtype} {tuple(t.shape)} on {t.device}"
+
+
 def _plan(rows: int):
     plan = _PLANS.get(rows)
     if plan is None:
@@ -362,7 +377,7 @@ def forward_small(
         raise ValueError(
             "MegaMoeTP.forward_small: the router does not take these operands (x and the small weights on one "
             "gfx950 device, num_valid_rows a one-element int32 / int64 tensor on it), got x on "
-            f"{x.device}, num_valid_rows {type(num_valid_rows).__name__}"
+            f"{x.device}, num_valid_rows {_describe(num_valid_rows)}"
         )
     (xq, xs), (q8, s8), topk_weight, topk_ids = routed
     u8 = lambda t: t.view(torch.uint8).view(-1)
