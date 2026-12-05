@@ -9,9 +9,7 @@
 # http://www.apache.org/licenses/LICENSE-2.0
 # Changes: every block scored (no forced-block sentinels), replicated cache
 # only, aiter's legacy buffer_ops, no amd-kernels package dependencies; the fused
-# top-16 tail (``topk``) scales the scores before the push and selects with
-# aiter's ``sparse_pa_nvfp4_select`` (the decode attention's own selection, pins
-# included) instead of amd-kernels' ``row_top16_w4``.
+# top-16 tail selects with aiter's ``sparse_pa_nvfp4_select`` on scaled scores.
 
 """MiniMax-M3 decode index scorer split over four GPUs by context (FlyDSL, gfx950, TP4).
 
@@ -52,20 +50,12 @@ n + 1 land in this rank's receive buffer only after this rank's index-q rows of
 call n + 1, i.e. after everything this rank queued before that call on its
 stream (the restore of call n included).
 
-The fused top-16 (``compile_score_push(..., topk=True)``, up to TK_MAX_ROWS rows)
-pushes the scores, times the score scale, into a receive buffer of its own that
-is all MARKER between calls, and raises no flags: the last min(rows, grid - 1)
-workgroups select, one row each. A selector spins (bounded, as every wait here)
-until no score word its request's pushes write (all four ranks', its own too)
-holds MARKER, picks the row's top 16 block ids exactly as
-``sparse_pa_nvfp4_decode(index_score=...)`` does (``sparse_pa_nvfp4_select``:
-descending score, ties to the larger block, NaN on top, the init / local pins,
--1 past the live count), stores them and writes MARKER back over those words.
-No peer pushes call n + 1's scores before this rank's index-q rows of call
-n + 1, so the reset lands first. The workgroup before the selectors collects
-the done words and bumps the call count. The selectors are the last workgroups
-dispatched, so their spinning never keeps a scoring workgroup off a CU, and few
-enough (<= TK_MAX_ROWS) to stay resident beside the rest.
+Fused top-16 (``topk``, <= TK_MAX_ROWS rows): the scaled scores go into a receive
+buffer that is all MARKER between calls; the last workgroups (dispatched last,
+so they never keep a scoring workgroup off a CU) each spin (bounded) until their
+row holds no MARKER, select it as ``sparse_pa_nvfp4_decode(index_score=...)``
+does, and write MARKER back. A peer pushes call n + 1 only after this rank's
+index-q rows of call n + 1, so the reset lands first.
 """
 
 import flydsl.compiler as flyc
@@ -284,14 +274,8 @@ SC1 = 0x10  # load cache policy: coherent across the XCDs' L2s
 # units of 4 blocks (one page per wave) up to this many: more workgroups shorten a wave's page chain; above it their
 # 16 B peer stores lose (M 8 at 32K 17.2 -> 13.3 us; 512 units at 512K +6.5%)
 UNIT_MAX = 256
-# the fused top-16 (one spinning selector workgroup per row, the last ones) up to
-# this many rows: the selectors must stay resident beside the scoring workgroups,
-# and they slow the call as their count grows (amd-kernels: 128K, 40-128 rows
-# -0.7..-1.0 us vs two launches)
-TK_MAX_ROWS = 128
-# the fused top-16's empty score word: a signaling-NaN payload, which no scorer
-# arithmetic writes (MFMA, max and multiply give quiet NaNs at most)
-MARKER = 0x7FA5A5A5
+TK_MAX_ROWS = 128  # fused top-16 rows: one resident spinning selector each
+MARKER = 0x7FA5A5A5  # a signaling NaN: no scorer arithmetic writes it
 
 
 def _uni(x):
@@ -316,10 +300,8 @@ def _wave_scan(x, lane, steps):
 
 def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = False):
     """``ql`` rows per request (1 .. MAX_QL). ``small``: at most 32 requests; one wave
-    builds their prefixes. ``topk``: the fused top-16 (scaled scores into a MARKER
-    receive buffer, the last workgroups select; see the module docstring);
-    ``pins``: its init / local pins are live (``sparse_pa_nvfp4_decode``'s
-    ``init_blocks`` / ``local_blocks``)."""
+    builds their prefixes. ``topk``: the fused top-16; ``pins``: its init / local
+    pins are live."""
     assert 1 <= ql <= MAX_QL, ql
     assert topk or not pins
     QL = ql
@@ -1007,16 +989,12 @@ def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = Fa
         src = (tx % 16) // 4
 
         def wait_row(row, nb):
-            """Spin until no score word the request's pushes write holds MARKER:
-            rank p writes its slots of the chunks c < cdiv(nb - p, 64) (nb: the
-            request's blocks), visible or not, so none lands after the reset.
-            Bounded: a sweep counts as the loads a thread makes in it, so the
-            time to the trap is about that of a flag wait's MAX_POLLS polls."""
+            """Spin until no word the request's pushes write (rank p: its slots of
+            chunks < cdiv(nb - p, 64)) holds MARKER. Bounded: a sweep counts its
+            loads as polls."""
             chunks = (nb + 63) // 64
             src_chunks = (nb > src).select((nb - src + 63) // 64, zero)
-            # 16 B units; sc0 sc1 (system-coherent) loads, issued afresh every
-            # sweep: the fence below keeps LLVM from hoisting them (the gfx950
-            # ISA keeps the buffer_load_dwordx4 ... sc0 sc1 inside the loop)
+            # sc0 sc1 loads; the fence below keeps them in the loop (gfx950 ISA)
             rr = ptr_buf_tensor(
                 row,
                 fx.Int32,
@@ -1074,17 +1052,15 @@ def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = Fa
                 qi = qi + 64 * NW
 
         if const_expr(TOPK):
-            # the last min(rows, grid - 1) workgroups select, one row each (a
-            # smaller grid continues at row + their count); the one before them
-            # collects the done words and bumps the call count
+            # the last min(rows, grid - 1) workgroups select, one row each; the
+            # one before them collects the done words, raises this rank's flags
+            # (nobody waits on them here, but an unfused call's wrap-safe wait
+            # needs them current) and bumps the call count
             rows = i32_num_reqs * QL
             ktk = _min(i32_nwg - 1, rows)
             first = i32_nwg - ktk
             if pid == first - 1:
-                collect()
-                buffer_ops.buffer_store(
-                    calls, cr, CNT_SC, mask=tx == 0, cache_modifier=SYS
-                )
+                collect_and_signal()
             if pid >= first:
                 t = pid - first
                 while t < rows:
