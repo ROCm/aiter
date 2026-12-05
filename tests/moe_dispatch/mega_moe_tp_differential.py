@@ -604,7 +604,7 @@ def _engine_forward(session, engine, eng, instance, rows, layer, kind, seed):
         ids,
         w,
         weights=eng.MoeWeights(wt.w1, wt.w2, wt.w1_scale, wt.w2_scale),
-        step=eng.StepInfo(max_tokens_across_ranks=rows),
+        step=eng.StepInfo(max_tokens_across_ranks=rows, min_tokens_across_ranks=rows),
         side_inputs=side,
     )
     return _Pending(result, mtp, mtp._local(rows), tail)

@@ -290,7 +290,9 @@ def _engine_fn(session, comm, tokens, moe_args, run_kw):
             moe_args["topk_ids"],
             moe_args["topk_weight"],
             weights=weights,
-            step=eng.StepInfo(max_tokens_across_ranks=tokens),
+            step=eng.StepInfo(
+                max_tokens_across_ranks=tokens, min_tokens_across_ranks=tokens
+            ),
             side_inputs=side,
         )
 

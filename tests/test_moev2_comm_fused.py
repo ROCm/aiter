@@ -686,9 +686,9 @@ def test_engine_supports_reports_unserved_counts(monkeypatch):
     assert "not served" in eng.explain()
 
 
-def test_engine_refuses_a_rank_without_the_agreed_count(monkeypatch):
+def test_engine_refuses_unequal_counts_on_every_rank(monkeypatch):
     # With 1 and 3 rows, two ranks would pick the M=1 and M=4 runners, whose
-    # peer-visible workspaces differ.
+    # peer-visible workspaces differ: both refuse, the 3-row rank too.
     template, _, _ = _template(monkeypatch, {1: _Config(1, 1), 4: _Config(4, 4)})
     ctx = engine_mod.EngineContext(None, 0, 1, None, None)
     parallel = SimpleNamespace(world_size=1, input_replication=1)
@@ -696,16 +696,19 @@ def test_engine_refuses_a_rank_without_the_agreed_count(monkeypatch):
     eng.prepare()
     prepared = []
     monkeypatch.setattr(stage2_rs, "prepare_call", lambda *a, **kw: prepared.append(a))
-    x, ids = torch.ones(1, 256), torch.zeros(1, TOPK, dtype=torch.int32)
-    with pytest.raises(ValueError, match="this rank has 1 tokens"):
-        eng.forward(
-            x,
-            ids,
-            torch.ones(1, TOPK),
-            weights=template.weights,
-            step=engine_mod.StepInfo(max_tokens_across_ranks=3),
-            side_inputs={"shared_partial": None},
-        )
+    for rows in (1, 3):
+        x, ids = torch.ones(rows, 256), torch.zeros(rows, TOPK, dtype=torch.int32)
+        with pytest.raises(ValueError, match="ranks have 1 to 3 tokens"):
+            eng.forward(
+                x,
+                ids,
+                torch.ones(rows, TOPK),
+                weights=template.weights,
+                step=engine_mod.StepInfo(
+                    max_tokens_across_ranks=3, min_tokens_across_ranks=1
+                ),
+                side_inputs={"shared_partial": None},
+            )
     assert prepared == []
 
 

@@ -262,17 +262,27 @@ def test_optional_side_inputs_and_what_supports_them():
     assert len(source.runs) == runs
 
 
-def test_an_equal_tokens_plan_needs_the_agreed_count_on_this_rank():
+def test_an_equal_tokens_plan_needs_an_equal_step_on_every_rank():
     source = _Source(equal_tokens=True)
     e = _ep_engine(source)
     e.prepare()
-    _forward(e, tokens=4, step=StepInfo(4))
-    with pytest.raises(ValueError, match="this rank has 3 tokens"):
-        _forward(e, tokens=3, step=StepInfo(4))
+    _forward(e, tokens=4, step=StepInfo(4, 4))
+    # ranks with 1 and 3 tokens: the 3-token rank refuses too, before its collective
+    for tokens in (1, 3):
+        with pytest.raises(ValueError, match="ranks have 1 to 3 tokens"):
+            _forward(e, tokens=tokens, step=StepInfo(3, 1))
+    with pytest.raises(ValueError, match="needs step.min_tokens_across_ranks"):
+        _forward(e, tokens=4, step=StepInfo(4))
+    with pytest.raises(ValueError, match="min_tokens_across_ranks=4 is above"):
+        _forward(e, tokens=3, step=StepInfo(4, 4))
     assert len(source.runs) == 1
+    local = MoeEngine.create(_Source(equal_tokens=True), max_tokens=8)
+    local.prepare()
+    _forward(local, tokens=3)
     e = _ep_engine(_Source())
     e.prepare()
     _forward(e, tokens=3, step=StepInfo(4))
+    _forward(e, tokens=3, step=StepInfo(4, 1))
 
 
 def test_out_receives_the_result():

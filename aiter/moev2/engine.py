@@ -80,9 +80,13 @@ def bucket_range(bucket: int) -> tuple:
 @dataclass(frozen=True)
 class StepInfo:
     """Per-step values every rank agrees on. `max_tokens_across_ranks` picks the bucket
-    in EP and TP, so every rank runs the same plan."""
+    in EP and TP, so every rank runs the same plan. `min_tokens_across_ranks`: the
+    fewest tokens of any rank, from the same count exchange; a plan that needs the same
+    count on every rank (`BucketPlan.equal_tokens`) requires it in EP/TP, and every rank
+    refuses a step whose minimum is not its maximum (None: not exchanged)."""
 
     max_tokens_across_ranks: int
+    min_tokens_across_ranks: int | None = None
 
 
 @dataclass
@@ -170,8 +174,10 @@ class BucketPlan:
     may pass; `hints`: the hints the plan can use. `supports(tokens)`: whether `run`
     serves that count of the bucket (None: every one); `supports_optional(tokens,
     names)`: whether it serves it with those optional side inputs (None: always);
-    `forward` refuses the others. `equal_tokens`: every rank must pass the agreed count
-    (`StepInfo`), as the plan's collective takes the same rows on every rank. A result
+    `forward` refuses the others. `equal_tokens`: every rank must pass the agreed count,
+    as the plan's collective takes the same rows on every rank; in EP/TP `forward`
+    needs `StepInfo.min_tokens_across_ranks` equal to its maximum, so an unequal step is
+    refused on every rank, not only on the ranks below the maximum. A result
     may be a tuple whose first element is the output (e.g. a fused tail's).
     """
 
@@ -510,7 +516,8 @@ class MoeEngine:
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run one layer. `step` is required in EP/TP: the bucket comes from
-        `step.max_tokens_across_ranks`, never from a hidden collective. `side_inputs`:
+        `step.max_tokens_across_ranks`, never from a hidden collective (a plan that needs
+        the same count on every rank also reads `min_tokens_across_ranks`). `side_inputs`:
         the ones the plan reads, and any of its optional ones (`supports` tells which
         counts serve them); `hints`: optional, passed only to plans that use them. With
         `out`, the result is written there and `out` is returned (a tuple result: as
@@ -526,6 +533,7 @@ class MoeEngine:
                 f"forward needs a READY engine, it is {self._state.value}{needs}"
             )
         tokens = int(x.shape[0])
+        fewest = tokens
         if step is None:
             if self.parallel is not None:
                 raise ValueError(
@@ -540,14 +548,29 @@ class MoeEngine:
                     f"step.max_tokens_across_ranks={agreed} is below this rank's "
                     f"{tokens} tokens"
                 )
+            if step.min_tokens_across_ranks is not None:
+                fewest = int(step.min_tokens_across_ranks)
+                if fewest > tokens:
+                    raise ValueError(
+                        f"step.min_tokens_across_ranks={fewest} is above this rank's "
+                        f"{tokens} tokens"
+                    )
+            elif self.parallel is not None:
+                fewest = None
         if agreed > self.max_tokens:
             raise ValueError(f"{agreed} tokens exceed max_tokens={self.max_tokens}")
         plan = self._plans[bucket_of(agreed)]
-        if plan.equal_tokens and tokens != agreed:
-            raise ValueError(
-                f"this rank has {tokens} tokens, step.max_tokens_across_ranks={agreed}: "
-                f"the plan needs the same count on every rank ({plan.description})"
-            )
+        if plan.equal_tokens:
+            if fewest is None:
+                raise ValueError(
+                    "forward needs step.min_tokens_across_ranks: the plan needs the "
+                    f"same count on every rank ({plan.description})"
+                )
+            if fewest != agreed:
+                raise ValueError(
+                    f"ranks have {fewest} to {agreed} tokens: the plan needs the same "
+                    f"count on every rank ({plan.description})"
+                )
         side = dict(side_inputs or {})
         unknown = sorted(set(side) - plan.side_inputs - plan.optional_side_inputs)
         missing = sorted(plan.side_inputs - set(side))
