@@ -8,6 +8,9 @@
 # make it add a dummy CUDA Tensor to every raw launch, which is observable host
 # overhead on short BMM kernels.
 
+import re
+from functools import lru_cache
+
 import torch
 from torch import Tensor
 
@@ -15,6 +18,7 @@ from csrc.opus_gemm.opus_gemm_common import (
     a8w8_mxscale_bpreshuffle_supports_shape,
     bpreshuffle_workspace_bytes,
     get_registry,
+    mxfp8_direction,
 )
 
 from ...jit.core import compile_ops
@@ -23,6 +27,7 @@ from .launch_plan import (
     _A8W8_BLOCKSCALE_FAMILY,
     _A8W8_BPRESHUFFLE_FAMILY,
     _A8W8_FAMILY,
+    _A8W8_MXFP8_FAMILY,
     _A8W8_MXSCALE_BMM_FAMILY,
     _FP8_DTYPES,
     _get_cached_a8w8_mxscale_bmm_plan,
@@ -102,6 +107,33 @@ def _gen_opus_gemm_a8w8_blockscale_bpreshuffle_launch_fake_tensors(
     workspace: Tensor | None = None,
 ) -> Tensor:
     return Y
+
+
+def _gen_opus_gemm_a8w8_blockscale_mxfp8_launch_fake_tensors(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Y: Tensor,
+    kid: int,
+) -> Tensor:
+    return Y
+
+
+@compile_ops(
+    "module_deepgemm_opus",
+    fc_name="opus_gemm_a8w8_blockscale_mxfp8_launch",
+    gen_fake=_gen_opus_gemm_a8w8_blockscale_mxfp8_launch_fake_tensors,
+    develop=True,
+)
+def _opus_gemm_a8w8_blockscale_mxfp8_launch_raw(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Y: Tensor,
+    kid: int,
+) -> Tensor: ...
 
 
 @compile_ops(
@@ -227,6 +259,12 @@ def _launch_a8w8_backend(
             kid,
             *((workspace,) if workspace is not None else ()),
         )
+        return
+
+    if family == _A8W8_MXFP8_FAMILY:
+        if workspace is not None or split_k != 0:
+            raise RuntimeError("A8W8 blockscale-mxfp8 backend received split-K state")
+        _opus_gemm_a8w8_blockscale_mxfp8_launch_raw(XQ, WQ, x_scale, w_scale, Y, kid)
         return
 
     if family == _A8W8_MXSCALE_BMM_FAMILY:
@@ -394,6 +432,271 @@ def _launch_a8w8_blockscale_bpreshuffle_gemm(
     )
     if workspace is not None:
         workspace.record_stream(torch.cuda.current_stream(XQ.device))
+    return Y
+
+
+def _launch_a8w8_blockscale_mxfp8_gemm(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Y: Tensor,
+    *,
+    kid: int,
+    route_arch: str | None = None,
+    instance: object | None = None,
+) -> Tensor:
+    """Launch logical 2D MXFP8 blockscale GEMM with plain A / B.
+
+    ``XQ`` [M, K] / ``WQ`` [N, K] are logical views of any M, N, K; the kid's layout
+    (NT / NN / TT / TN) must match their strides, which the generated launcher checks.
+    """
+    resolved_kid = kid
+    if instance is None and any(
+        tensor.dim() != 2 for tensor in (XQ, WQ, Y, x_scale, w_scale)
+    ):
+        raise ValueError(
+            "opus_gemm A8W8 blockscale mxfp8 expects logical 2D "
+            "XQ/WQ/Y/x_scale/w_scale; this family is GEMM-only"
+        )
+    # An empty product: nothing to launch (the kernels take M, N, K >= 1).
+    if (
+        XQ.dim() == 2
+        and WQ.dim() == 2
+        and tuple(Y.shape) == (XQ.shape[0], WQ.shape[0])
+        and XQ.shape[1] == WQ.shape[1]
+        and min(*XQ.shape, WQ.shape[0]) == 0
+    ):
+        return Y.zero_() if Y.numel() else Y
+    if instance is None:
+        device_arch, cu_num = _device_arch_and_cu(XQ.device)
+        resolved_kid = _require_registered_kid(
+            arch=route_arch or device_arch,
+            family=_A8W8_MXFP8_FAMILY,
+            kid=kid,
+            output_dtype=Y.dtype,
+            cu_num=cu_num,
+        )
+    _launch_a8w8_backend(
+        XQ.unsqueeze(0),
+        WQ.unsqueeze(0),
+        Y.unsqueeze(0),
+        x_scale,
+        w_scale,
+        None,
+        _A8W8_MXFP8_FAMILY,
+        resolved_kid,
+        0,
+    )
+    return Y
+
+
+# ---- MXFP8 NT / NN / TT / TN, plain B (gfx950 CO kids) ------------------------
+
+
+def _mxfp8_directions(XQ: Tensor, WQ: Tensor) -> tuple[tuple[str, int, int], ...]:
+    """Storage of logical XQ [M, K] / WQ [N, K] as the kernel names spell it: every
+    (direction, A pitch, B pitch) that describes the tensors, the K-contiguous reading
+    of an operand first.
+
+    First letter A, second B. A "N" is stored [M, K] (strides (>= K, 1)), A "T"
+    [K, M] (strides (1, >= M)); B "T" is stored [N, K] (strides (>= K, 1)), B "N"
+    [K, N] (strides (1, >= N)). The pitch is the row pitch of a K-contiguous operand
+    and the K-row pitch of a transposed one. A dimension of size 1 has no stride to
+    speak of (it takes the packed pitch), so a single row or a single column is both
+    storages: the bytes are the same either way.
+    """
+    M, K = XQ.shape
+    N = WQ.shape[0]
+    a_row, a_k = XQ.stride()
+    b_row, b_k = WQ.stride()
+    a = []
+    if (K == 1 or a_k == 1) and (M == 1 or a_row >= K):
+        a.append(("N", K if M == 1 else a_row))
+    if (M == 1 or a_row == 1) and (K == 1 or a_k >= M):
+        a.append(("T", M if K == 1 else a_k))
+    b = []
+    if (K == 1 or b_k == 1) and (N == 1 or b_row >= K):
+        b.append(("T", K if N == 1 else b_row))
+    if (N == 1 or b_row == 1) and (K == 1 or b_k >= N):
+        b.append(("N", N if K == 1 else b_k))
+    return tuple((x + y, pitch_a, pitch_b) for x, pitch_a in a for y, pitch_b in b)
+
+
+# Scalar-only key, as _get_cached_a16w16_launch_plan: the pick filters the registry
+# (one CO image stat per kid), which costs more than a small GEMM if redone per call.
+@lru_cache(maxsize=256)
+def _select_mxfp8_direction_kid(
+    direction: str,
+    M: int,
+    N: int,
+    K: int,
+    arch: str,
+    cu_num: int,
+    stride_a: int | None = None,
+    stride_b: int | None = None,
+    stride_c: int | None = None,
+) -> int | None:
+    """Pick a supported NT / NN / TT / TN kid for the shape (any M, N, K >= 1).
+
+    The rule is fitted to a sweep of every kid over 264 shapes per direction on a
+    256-CU gfx950 (M 16 to 32768, N 128 to 8192, K 512 to 7168), where the pick is
+    about 1% slower than the fastest kid on average and within 2% of it on 85% of
+    the shapes:
+
+    * 256x128 tiles while they do not outnumber the CUs, else 256x256: more, smaller
+      tiles only pay while there are CUs left to fill.
+    * GroupM for a tall, narrow grid (at least 4 M tiles of at most 8 N tiles):
+      8 on 256x128, 4 on 256x256 (8 from 128 M tiles of at most 4 N tiles).
+
+    The strides are those of ``mxfp8_view_extents`` (None: packed operands).
+    """
+    m_tiles = -(-M // 256)
+    want_bn = 256 if m_tiles * -(-N // 128) > cu_num else 128
+    n_tiles = -(-N // want_bn)
+    want_group_m = 0
+    if m_tiles >= 4 and n_tiles <= 8:
+        wide_tall = want_bn == 256 and not (m_tiles >= 128 and n_tiles <= 4)
+        want_group_m = 4 if wide_tall else 8
+    best = None
+    for kid, instance in get_registry(_A8W8_MXFP8_FAMILY, arch, cu_num).items():
+        if mxfp8_direction(instance.bpreshuffle_co) != direction:
+            continue
+        if not a8w8_mxscale_bpreshuffle_supports_shape(
+            instance, M, N, K, stride_a, stride_b, stride_c
+        ):
+            continue
+        group_m = re.search(r"_gm(\d+)", instance.name)
+        rank = (
+            instance.B_N != want_bn,
+            (int(group_m[1]) if group_m else 0) != want_group_m,
+            kid,
+        )
+        if best is None or rank < best[0]:
+            best = (rank, kid)
+    return None if best is None else best[1]
+
+
+@lru_cache(maxsize=256)
+def _mxfp8_kid_direction(kid: int, arch: str, cu_num: int) -> str | None:
+    """Layout ("NT" / "NN" / "TT" / "TN") of an a8w8_blockscale_mxfp8 kid, None if there
+    is no such kid. Cached: the registry lookup costs more than a small GEMM."""
+    instance = get_registry(_A8W8_MXFP8_FAMILY, arch, cu_num).get(kid)
+    return None if instance is None else mxfp8_direction(instance.bpreshuffle_co)
+
+
+def gemm_a8w8_blockscale_opus(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    dtype: torch.dtype = torch.bfloat16,
+    *,
+    kernelId: int | None = None,
+    out: Tensor | None = None,
+) -> Tensor:
+    """gfx950 MXFP8 1x128 blockscale GEMM for NT / NN / TT / TN operand storage.
+
+    Computes Y[M, N] = XQ[M, K] @ WQ[N, K]^T on logical shapes; the storage is
+    read from the strides (see ``_mxfp8_directions``), so pass the transposed
+    view of a [K, M] A or of a [K, N] B, never a copy. A and B are plain FP8
+    (no ``shuffle_weight``), as DeepGEMM's fp8_gemm_{nt,nn,tn,tt}. x_scale is
+    the E8M0 [M, ceil(K / 128)] scale with column-major bytes (contiguous, or a
+    strides (1, M) view); w_scale the E8M0 [ceil(N / 128), ceil(K / 128)] scale
+    stored like WQ ([N/128, K/128] for B "T", [K/128, N/128] for B "N"). The last
+    scale group of N / K covers the N % 128 / K % 128 elements left. Output is BF16.
+
+    M, N and K are any sizes and the kernels read XQ, WQ and x_scale in place and
+    write ``out`` in place: nothing is padded or copied. XQ, WQ and the output may
+    each be 4 GiB or larger. An operand may be a view of a wider buffer (rows of a
+    [M, K] / [N, K] operand any pitch >= K apart, K rows of a [K, M] / [K, N] one any
+    pitch >= M / N apart), and so may ``out`` (rows any pitch >= N apart); only the
+    operand's own bytes are read. An empty product (M, N or K of 0) returns an
+    empty or zero output without a launch.
+
+    Speed: the kernels copy 16 bytes at a time and are fastest on 128-byte aligned
+    rows, i.e. with a pitch that is a multiple of 128 (K rows of a [K, M] / [K, N]
+    operand, rows of a [M, K] / [N, K] one, rows of ``out``). A packed operand whose
+    row length is not such a multiple (K % 128 != 0 stored [M, K], M % 128 != 0
+    stored [K, M], ...) runs up to 2x slower on a small GEMM; a view of a buffer with
+    an aligned pitch does not.
+
+    ``kernelId`` runs that a8w8_blockscale_mxfp8 kid (0-31: NT 0-7, NN 8-15,
+    TT 16-23, TN 24-31), whose layout the operands must have; otherwise one is
+    picked by shape.
+    """
+    # 1. Check the request.
+    if XQ.dim() != 2 or WQ.dim() != 2:
+        raise ValueError("gemm_a8w8_blockscale_opus expects 2D XQ / WQ")
+    if dtype != torch.bfloat16:
+        raise ValueError("gemm_a8w8_blockscale_opus writes BF16 only")
+    M, K = XQ.shape
+    N = WQ.shape[0]
+    if WQ.shape[1] != K:
+        raise ValueError(
+            f"XQ is [M, K] = {tuple(XQ.shape)} but WQ is [N, K] = {tuple(WQ.shape)}"
+        )
+    if out is None:
+        Y = torch.empty((M, N), dtype=dtype, device=XQ.device)
+        stride_c = N
+    else:
+        Y = out
+        if Y.shape != (M, N) or Y.dtype != dtype:
+            raise ValueError(
+                f"out must be {dtype} [{M}, {N}], got {Y.dtype} {tuple(Y.shape)}"
+            )
+        row_stride, column_stride = Y.stride()
+        if (N > 1 and column_stride != 1) or (M > 1 and row_stride < N):
+            raise ValueError(
+                "out must have contiguous rows (strides (>= N, 1)), got strides "
+                f"{tuple(Y.stride())}"
+            )
+        stride_c = N if M == 1 else row_stride
+    if M == 0 or N == 0 or K == 0:
+        return Y.zero_() if Y.numel() else Y
+
+    # 2. Read the storage (NT / NN / TT / TN) off the strides.
+    directions = _mxfp8_directions(XQ, WQ)
+    if not directions:
+        raise ValueError(
+            "gemm_a8w8_blockscale_opus serves NT / NN / TT / TN storage (XQ strides "
+            "(>= K, 1) or (1, >= M), WQ strides (>= K, 1) or (1, >= N)); got "
+            f"XQ strides {tuple(XQ.stride())}, WQ strides {tuple(WQ.stride())}"
+        )
+    arch, cu_num = _device_arch_and_cu(XQ.device)
+
+    # 3. Pick the kid, unless the caller named one.
+    if kernelId is None:
+        direction, stride_a, stride_b = directions[0]
+        kernelId = _select_mxfp8_direction_kid(
+            direction, M, N, K, arch, cu_num, stride_a, stride_b, stride_c
+        )
+        if kernelId is None:
+            if not get_registry(_A8W8_MXFP8_FAMILY, arch, cu_num):
+                raise ValueError(f"gemm_a8w8_blockscale_opus has no kernel for {arch}")
+            raise ValueError(
+                f"no {direction} MXFP8 kernel supports M={M}, N={N}, K={K} with XQ "
+                f"strides {tuple(XQ.stride())}, WQ strides {tuple(WQ.stride())} and "
+                f"output strides {tuple(Y.stride())} on {arch}: 128 rows of an operand "
+                "stored [M, K] / [N, K], 128 K rows of one stored [K, M] / [K, N], "
+                "256 rows of the output and x_scale must each stay below 2**31 bytes"
+            )
+    else:
+        kernelId = int(kernelId)
+        direction = _mxfp8_kid_direction(kernelId, arch, cu_num)
+        if direction is None:
+            raise ValueError(
+                f"kernelId {kernelId} is not an a8w8_blockscale_mxfp8 kid on {arch}"
+            )
+        if not any(direction == stored for stored, _, _ in directions):
+            raise ValueError(
+                f"kernelId {kernelId} is a {direction} kernel, but XQ strides "
+                f"{tuple(XQ.stride())} and WQ strides {tuple(WQ.stride())} are "
+                f"{' / '.join(stored for stored, _, _ in directions)} storage"
+            )
+
+    # 4. Launch; the generated launcher checks the kid against the tensors.
+    _opus_gemm_a8w8_blockscale_mxfp8_launch_raw(XQ, WQ, x_scale, w_scale, Y, kernelId)
     return Y
 
 
@@ -779,5 +1082,6 @@ def _mxscale_bmm_workspace(
 __all__ = [
     "bmm_a8w8_mxscale_opus",
     "bmm_a8w8_mxscale_opus_bpreshuffle",
+    "gemm_a8w8_blockscale_opus",
     "opus_gemm_a8w8_blockscale_bpreshuffle_tune",
 ]

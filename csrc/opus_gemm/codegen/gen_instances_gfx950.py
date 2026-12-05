@@ -4,7 +4,7 @@
 
 import os
 
-from opus_gemm_common import OpusGemmInstance
+from opus_gemm_common import OpusGemmInstance, mxfp8_direction
 
 from codegen.common import (
     WARP_SIZE,
@@ -17,6 +17,7 @@ from codegen.common import (
 # ---------------- gfx950 arch-override maps ----------------
 
 PIPELINE_HEADER_MAP = {
+    "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "gfx950/opus_bmm_pipeline_mxscale_compact_gfx950.cuh",
     "a8w8_scale": "gfx950/opus_bmm_pipeline_a8w8_mxscale_gfx950.cuh",
@@ -56,6 +57,7 @@ PIPELINE_HEADER_MAP_4G_SAFE = {
 }
 
 TRAITS_HEADER_MAP = {
+    "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_traits_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "gfx950/opus_bmm_traits_mxscale_compact_gfx950.cuh",
     "a8w8_scale": "gfx950/opus_gemm_traits_a8w8_scale_gfx950.cuh",
@@ -86,6 +88,7 @@ TRAITS_HEADER_MAP = {
 }
 
 KERNEL_FUNC_MAP = {
+    "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_kernel",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "opus_bmm_mxscale_compact_kernel",
     "a8w8_scale": "gemm_a8w8_scale_kernel",
@@ -123,6 +126,7 @@ KERNEL_FUNC_MAP_4G_SAFE = {
 }
 
 TRAITS_NAME_MAP = {
+    "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave_tile_traits",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits_gfx950",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "opus_bmm_mxscale_compact_traits_gfx950",
     "a8w8_scale": "opus_gemm_a8w8_scale_traits_gfx950",
@@ -153,6 +157,7 @@ TRAITS_NAME_MAP = {
 }
 
 KARGS_NAME_MAP = {
+    "a8w8_blockscale_mxfp8": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "opus_bmm_compact_kargs_gfx950",
     "a8w8_scale": "opus_gemm_scale_kargs_gfx950",
@@ -3191,10 +3196,29 @@ def gen_bmm_mxscale_fused_instance(
     )
 
 
-_BPRESHUFFLE_ARGUMENTS = r"""
+# Every buffer view of an MXFP8 NT / NN / TT / TN kernel stays below this many bytes
+# (VIEW_MAX in the pipeline; the offsets past it reject a load or store).
+_MXFP8_VIEW_MAX = 0x7FFFFF00
+
+
+def _bpreshuffle_arguments(direction=None):
+    """Host checks / kargs of a bpreshuffle kernel for an "NT", "NN", "TT" or "TN" layout.
+
+    The first letter is A, the second B (BLAS op): A T = stored [K,M] (M-contiguous),
+    B T = stored [N,K] (K-contiguous), B N = stored [K,N] (N-contiguous).
+
+    direction None is the preshuffled-B family (contiguous NT operands, M / N / K
+    multiples of the tile). The MXFP8 family passes its direction, NT included, and takes
+    any M, N and K >= 1: kg = ceil(K / 128) and ng = ceil(N / 128) are the scale groups.
+    An MXFP8 operand may be a view of a wider buffer: the rows of a K-contiguous one any
+    pitch >= K apart, the K rows of a [K, M] / [K, N] one any pitch >= M / N apart; Y may
+    have rows any pitch >= N apart."""
+    if direction is None:
+        return """
     AITER_CHECK((XQ.dim() == 2 || XQ.dim() == 3) && WQ.dim() == XQ.dim() && Y.dim() == XQ.dim() &&
                 (XQ.dim() == 2 || (XQ.size(0) == 1 && WQ.size(0) == 1 && Y.size(0) == 1)), "requires GEMM batch=1");
     const int64_t m = XQ.size(-2), n = WQ.size(-2), k = XQ.size(-1);
+    const int64_t kg = (k + 127) / 128;
     AITER_CHECK(m > 0 && n > 0 && k > 0 && m <= INT32_MAX && n <= INT32_MAX && k <= INT32_MAX &&
                 WQ.size(-1) == k && Y.size(-2) == m && Y.size(-1) == n &&
                 XQ.is_contiguous() && WQ.is_contiguous() && Y.is_contiguous(), "matrix layout differs");
@@ -3202,17 +3226,69 @@ _BPRESHUFFLE_ARGUMENTS = r"""
         return tensor.dtype() == AITER_DTYPE_fp8_e8m0 || tensor.dtype() == AITER_DTYPE_u8;
     };
     AITER_CHECK(e8m0(x_scale) && e8m0(w_scale) && x_scale.dim() == 2 && w_scale.dim() == 2 &&
-                x_scale.size(0) == m && x_scale.size(1) == k / 128 &&
+                x_scale.size(0) == m && x_scale.size(1) == kg &&
                 (x_scale.is_contiguous() || (x_scale.stride(0) == 1 && x_scale.stride(1) == m)) &&
-                w_scale.size(0) == n / 128 && w_scale.size(1) == k / 128 && w_scale.is_contiguous(), "scale layout differs");
+                w_scale.size(0) == n / 128 && w_scale.size(1) == kg && w_scale.is_contiguous(), "scale layout differs");
     opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950 args{};
     args.ptr_a = XQ.data_ptr(); args.ptr_b = WQ.data_ptr(); args.ptr_c = Y.data_ptr();
     args.m = m; args.n = n; args.k = k; args.batch = 1;
     args.stride_a = k; args.stride_b = k; args.stride_c = n;
     args.stride_a_batch = m * k; args.stride_b_batch = n * k; args.stride_c_batch = int(uint64_t(m) * n);
     args.ptr_sfa = x_scale.data_ptr(); args.ptr_sfb = w_scale.data_ptr();
-    args.stride_sfa = m; args.stride_sfb = k / 128;
-    args.stride_sfa_batch = m * (k / 128); args.stride_sfb_batch = (n / 128) * (k / 128);
+    args.stride_sfa = m; args.stride_sfb = kg;
+    args.stride_sfa_batch = m * kg; args.stride_sfb_batch = (n / 128) * kg;
+"""
+    # (row stride, column stride) of the logical [M, K] / [N, K] operand, as checked; a
+    # dimension of size 1 has no stride to check.
+    a_t, b_t = direction[0] == "T", direction[1] == "N"
+    a_check = (
+        "(m == 1 || XQ.stride(-2) == 1) && (k == 1 || XQ.stride(-1) >= m)"
+        if a_t
+        else "(m == 1 || XQ.stride(-2) >= k) && (k == 1 || XQ.stride(-1) == 1)"
+    )
+    b_check = (
+        "(n == 1 || WQ.stride(-2) == 1) && (k == 1 || WQ.stride(-1) >= n)"
+        if b_t
+        else "(n == 1 || WQ.stride(-2) >= k) && (k == 1 || WQ.stride(-1) == 1)"
+    )
+    a_expect = "(1, >= m)" if a_t else "(>= k, 1)"
+    b_expect = "(1, >= n)" if b_t else "(>= k, 1)"
+    stride_a = "(k == 1 ? m : XQ.stride(-1))" if a_t else "(m == 1 ? k : XQ.stride(-2))"
+    stride_b = "(k == 1 ? n : WQ.stride(-1))" if b_t else "(n == 1 ? k : WQ.stride(-2))"
+    sfb_strides = ("1", "ng") if b_t else ("kg", "1")
+    return f"""
+    AITER_CHECK((XQ.dim() == 2 || XQ.dim() == 3) && WQ.dim() == XQ.dim() && Y.dim() == XQ.dim() &&
+                (XQ.dim() == 2 || (XQ.size(0) == 1 && WQ.size(0) == 1 && Y.size(0) == 1)), "requires GEMM batch=1");
+    const int64_t m = XQ.size(-2), n = WQ.size(-2), k = XQ.size(-1);
+    const int64_t kg = (k + 127) / 128, ng = (n + 127) / 128;
+    AITER_CHECK(m > 0 && n > 0 && k > 0 && m <= INT32_MAX && n <= INT32_MAX && k <= INT32_MAX &&
+                WQ.size(-1) == k && Y.size(-2) == m && Y.size(-1) == n, "matrix shapes differ");
+    AITER_CHECK((n == 1 || Y.stride(-1) == 1) && (m == 1 || Y.stride(-2) >= n),
+                "Y must have contiguous rows (strides (>= n, 1)); got (", Y.stride(-2), ", ", Y.stride(-1), ")");
+    AITER_CHECK({a_check} &&
+                {b_check},
+                "{direction} CO expects XQ strides {a_expect} and WQ strides {b_expect}; got (",
+                XQ.stride(-2), ", ", XQ.stride(-1), ") and (", WQ.stride(-2), ", ", WQ.stride(-1), ")");
+    const auto e8m0 = [](const aiter_tensor_t& tensor) {{
+        return tensor.dtype() == AITER_DTYPE_fp8_e8m0 || tensor.dtype() == AITER_DTYPE_u8;
+    }};
+    AITER_CHECK(e8m0(x_scale) && e8m0(w_scale) && x_scale.dim() == 2 && w_scale.dim() == 2 &&
+                x_scale.size(0) == m && x_scale.size(1) == kg &&
+                (x_scale.is_contiguous() || ((m == 1 || x_scale.stride(0) == 1) && (kg == 1 || x_scale.stride(1) == m))) &&
+                w_scale.size(0) == ng && w_scale.size(1) == kg &&
+                (ng == 1 || w_scale.stride(0) == {sfb_strides[0]}) && (kg == 1 || w_scale.stride(1) == {sfb_strides[1]}),
+                "{direction} CO expects E8M0 scales: x_scale [M, ceil(K/128)] with column-major bytes (contiguous, as per_group_quant_hip(transpose_scale=True) emits, or a strides (1, M) view), w_scale [ceil(N/128), ceil(K/128)] strides ({sfb_strides[0]}, {sfb_strides[1]})");
+    opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950 args{{}};
+    args.ptr_a = XQ.data_ptr(); args.ptr_b = WQ.data_ptr(); args.ptr_c = Y.data_ptr();
+    args.m = m; args.n = n; args.k = k; args.batch = 1;
+    const int64_t stride_a = {stride_a}, stride_b = {stride_b};
+    const int64_t stride_c = m == 1 ? n : Y.stride(-2);
+    AITER_CHECK(stride_a <= INT32_MAX && stride_b <= INT32_MAX && stride_c <= INT32_MAX, "row pitch exceeds 2**31");
+    args.stride_a = stride_a; args.stride_b = stride_b; args.stride_c = stride_c;
+    args.stride_a_batch = 0; args.stride_b_batch = 0; args.stride_c_batch = 0;
+    args.ptr_sfa = x_scale.data_ptr(); args.ptr_sfb = w_scale.data_ptr();
+    args.stride_sfa = m; args.stride_sfb = {"ng" if b_t else "kg"};
+    args.stride_sfa_batch = m * kg; args.stride_sfb_batch = ng * kg;
 """
 
 
@@ -3244,7 +3320,13 @@ def gen_mxscale_bpreshuffle_instance(
             return
         entry = k.bpreshuffle_co
         symbol = entry["symbol"]
-        grid_setup = f'AITER_CHECK(m % {k.m_align} == 0 && n % {k.B_N} == 0 && k % {k.B_K} == 0, "shape is unsupported by this CO");\n'
+        # any_shape COs (MXFP8 NT / NN / TT / TN) take every M, N and K >= 1: partial
+        # tiles are handled by the kernel.
+        any_shape = bool(entry.get("any_shape"))
+        if any_shape:
+            grid_setup = ""
+        else:
+            grid_setup = f'AITER_CHECK(m % {k.m_align} == 0 && n % {k.B_N} == 0 && k % {k.B_K} == 0, "shape is unsupported by this CO");\n'
         # Some COs bake shape-dependent strides into the device code. Enforce
         # their manifest contract here, including for direct exact-kid callers.
         supported_shapes = entry.get("supported_shapes")
@@ -3265,19 +3347,32 @@ def gen_mxscale_bpreshuffle_instance(
                 f"    const int tiles = ((m + {k.B_M - 1}) / {k.B_M}) * (n / {k.B_N});\n"
                 f"    const dim3 grid({grid_x}), block({k.BLOCK_SIZE});\n"
             )
+        elif any_shape:
+            grid_setup += f"    const dim3 grid((n + {k.B_N - 1}) / {k.B_N}, (m + {k.B_M - 1}) / {k.B_M}), block({k.BLOCK_SIZE});\n"
         else:
             rounded_m = f"(m + {k.B_M - 1})" if k.pad_m else "m"
             grid_setup += f"    const dim3 grid(n / {k.B_N}, {rounded_m} / {k.B_M}), block({k.BLOCK_SIZE});\n"
         grid_setup += "    const unsigned dynamic_lds = 0;"
         limit = min(2147483647, k.max_tensor_bytes)
-        conditions = [
-            f"m * k <= {limit}",
-            f"n * k <= {limit}",
-            f"2 * m * n <= {k.max_tensor_bytes}",
-        ]
+        if any_shape:
+            # A, B and C are addressed through views of half a tile (A_T / B_T: of one
+            # K tile), each below _MXFP8_VIEW_MAX bytes; scaleA is one view per tile.
+            # See mxfp8_view_extents in opus_gemm_common.py.
+            conditions = [
+                f"{k.B_K} * stride_a + 256 <= {_MXFP8_VIEW_MAX}",
+                f"{k.B_K} * stride_b + 256 <= {_MXFP8_VIEW_MAX}",
+                f"m * kg <= {_MXFP8_VIEW_MAX}",
+                f"2 * ({k.B_M - 1} * stride_c + {k.B_N}) <= {_MXFP8_VIEW_MAX}",
+            ]
+        else:
+            conditions = [f"m * k <= {limit}", f"n * k <= {limit}"]
+        if not any_shape:
+            conditions.append(f"2 * m * n <= {k.max_tensor_bytes}")
         if k.max_k is not None:
             conditions.append(f"k <= {k.max_k}")
-        if entry.get("wide_output"):
+        if any_shape:
+            pass
+        elif entry.get("wide_output"):
             conditions.append(
                 f"2 * (((m < {k.B_M} ? m : {k.B_M}) - 1) * n + {k.B_N}) <= {limit}"
             )
@@ -3293,10 +3388,11 @@ def gen_mxscale_bpreshuffle_instance(
             + " && ".join(conditions)
             + ', "CO tensor extent exceeds pipeline limits");'
         )
-        kernel_select = f'static AiterAsmKernelFast& kernel = opus_gfx950_co::co_kernel("{symbol}", "{entry["image"]}");'
+        image = f'{entry["image_dir"]}/{entry["image"]}'
+        kernel_select = f'static AiterAsmKernelFast& kernel = opus_gfx950_co::co_kernel("{symbol}", "{image}");'
         if entry.get("short_symbol"):
-            kernel_select = f"""static AiterAsmKernelFast& normal = opus_gfx950_co::co_kernel("{symbol}", "{entry['image']}");
-    static AiterAsmKernelFast& short_k = opus_gfx950_co::co_kernel("{entry['short_symbol']}", "{entry['image']}");
+            kernel_select = f"""static AiterAsmKernelFast& normal = opus_gfx950_co::co_kernel("{symbol}", "{image}");
+    static AiterAsmKernelFast& short_k = opus_gfx950_co::co_kernel("{entry['short_symbol']}", "{image}");
     AiterAsmKernelFast& kernel = k <= {entry['short_max_k']} ? short_k : normal;"""
         body = f"""{grid_setup}
     {kernel_select}
@@ -3444,7 +3540,7 @@ struct {alias} : {entry["traits"]} {{}};
         host_header=host_header,
         name=k.name,
         workspace_extra=workspace_extra,
-        arguments=_BPRESHUFFLE_ARGUMENTS,
+        arguments=_bpreshuffle_arguments(mxfp8_direction(k.bpreshuffle_co)),
         body=body,
     )
     write_if_changed(os.path.join(cg.impl_path, f"{k.name}.cuh"), source)
@@ -3475,6 +3571,8 @@ register_emit(
     "a8w8_blockscale_mxscale_gemm_bpreshuffle",
     gen_mxscale_bpreshuffle_instance,
 )
+# Plain-B MXFP8 NT / NN / TT / TN COs: the same CO launcher, its own family and table.
+register_emit("gfx950", "a8w8_blockscale_mxfp8", gen_mxscale_bpreshuffle_instance)
 register_emit("gfx950", "a16w16_persistent", gen_persistent_instance)
 register_emit("gfx950", "a8w8_scale", gen_scale_instance)
 register_emit("gfx950", "a8w8_mxscale", gen_scale_instance)
