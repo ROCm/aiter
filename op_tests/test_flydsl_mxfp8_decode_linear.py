@@ -8,21 +8,24 @@ QKV (N 2560 x K 6144) and o_proj (N 6144 x K 2048) at every measured row.
   by ``shuffle_weight(layout=(16, 16))`` / ``shuffle_scale_a16w4``; pad rows get zero codes.
 - GEMM: the bf16 output against the fp32 product of the dequantized operands (one rounding at the end), and
   bitwise repeatable; a ragged M (not a multiple of the row tile) leaves the rows past M untouched.
-- ``--perf``: the op against ``per_group_quant_hip`` + ``gemm_a8w8_blockscale(isBpreshuffled=True)`` (the path
-  a caller with a bf16 activation takes today), cold rotated weights, graph replay.
+- Run as a script: the tests, then ``bench_linear`` (``run_perftest``, rotated weights) against
+  ``per_group_quant_hip`` + ``gemm_a8w8_blockscale(isBpreshuffled=True)``, summarised in one table.
 """
 
 import argparse
+import itertools
 import sys
 
+import pandas as pd
 import pytest
 import torch
 
+import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl import mxfp8_decode_linear as op
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight
-from aiter.test_common import checkAllclose
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 needs_gfx950 = pytest.mark.skipif(
     not torch.cuda.is_available() or get_gfx_runtime() != "gfx950", reason="gfx950 only"
@@ -235,90 +238,67 @@ def test_unsupported():
         op.mxfp8_decode_linear(x.half(), wsh, wss)
 
 
-def perf(shapes=SHAPES, rows=(64, 128, 256, 384, 512), copies=24):
-    """us per call (device time, graph replay over ``copies`` weight copies): this op vs the HIP quantizer +
-    the preshuffled MXFP8 bmm on row-major codes."""
-    import collections
-
+@benchmark()
+def bench_linear(n, k, m):
+    """us of this op against the HIP quantizer + the preshuffled MXFP8 bmm (the path a caller with
+    a bf16 activation takes today); run_perftest rotates copies of the weights (cold L2).
+    """
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
     from aiter.ops.quant import per_group_quant_hip
 
-    def device_us(fn):
-        for _ in range(2):
-            fn()
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            fn()
-        graph.replay()
-        torch.cuda.synchronize()
-        with torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CUDA]
-        ) as p:
-            for _ in range(10):
-                graph.replay()
-            torch.cuda.synchronize()
-        tot = collections.defaultdict(float)
-        for e in p.events():
-            if e.device_type == torch.autograd.DeviceType.CUDA:
-                tot[e.name] += e.device_time_total
-        return sum(tot.values()) / (10 * copies)
+    w, ws = make_weight(n, k)
+    wsh, wss = shuffle_weight(w, layout=(16, 16)), op.shuffle_weight_scale(ws)
+    x = (torch.randn(m, k, device="cuda") * 2).to(torch.bfloat16)
+    rq, rs = ref_quant(x)
+    ref = dequant(rq, rs) @ dequant(w, ws).T
 
-    print(
-        "| N x K | M | quant + bmm (us) | this op (us) | change |\n|---|---|---|---|---|"
-    )
-    for n, k in shapes:
-        ws_list = []
-        for i in range(copies):
-            w, ws = make_weight(n, k, seed=i)
-            ws_list.append(
-                (shuffle_weight(w, layout=(16, 16)), ws, op.shuffle_weight_scale(ws))
-            )
-        for m in rows:
-            if not op.supported(m, n, k):
-                continue
-            x = torch.randn(m, k, device="cuda").to(torch.bfloat16)
+    def bmm(x, wsh, ws):
+        xq, xs = per_group_quant_hip(
+            x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
+        )
+        return gemm_a8w8_blockscale(
+            xq, wsh, xs, ws, dtype=torch.bfloat16, isBpreshuffled=True
+        )
 
-            def base(ws_list=ws_list, x=x):
-                for wsh, ws, _ in ws_list:
-                    xq, xs = per_group_quant_hip(
-                        x,
-                        quant_dtype=dtypes.fp8,
-                        group_size=32,
-                        scale_type=dtypes.fp8_e8m0,
-                    )
-                    gemm_a8w8_blockscale(
-                        xq,
-                        wsh,
-                        xs,
-                        ws.view(dtypes.fp8_e8m0),
-                        dtype=torch.bfloat16,
-                        isBpreshuffled=True,
-                    )
-
-            def new(ws_list=ws_list, x=x):
-                for wsh, _, wss in ws_list:
-                    op.mxfp8_decode_linear(x, wsh, wss)
-
-            b, t = device_us(base), device_us(new)
-            print(
-                f"| {n} x {k} | {m} | {b:.2f} | {t:.2f} | {100 * (t - b) / b:+.1f}% |",
-                flush=True,
-            )
+    candidates = {
+        "quant+bmm": (bmm, ws.view(dtypes.fp8_e8m0)),
+        "flydsl": (op.mxfp8_decode_linear, wss),
+    }
+    flops = 2 * m * n * k
+    nbytes = (
+        m * k * 2 + n * k + n * k // 32 + m * n * 2
+    )  # bf16 x, e4m3 W + scales, bf16 out
+    ret = {}
+    for name, (fn, scale) in candidates.items():
+        y, us = run_perftest(fn, x, wsh, scale)
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = checkAllclose(
+            ref, y.to(dtypes.fp32), rtol=1e-2, atol=5e-2, msg=f"{name} M={m}"
+        )
+    return ret
 
 
-if __name__ == "__main__":
+def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument(
-        "--perf", action="store_true", help="also time the op against quant + bmm"
+        "-m", type=int, nargs="*", default=[64, 128, 256, 384, 512], help="rows to time"
     )
     args = ap.parse_args()
     rc = pytest.main([__file__, "-q"])
-    if (
-        args.perf
-        and rc == 0
-        and torch.cuda.is_available()
-        and get_gfx_runtime() == "gfx950"
-    ):
-        perf()
-    sys.exit(rc)
+    if rc != 0 or not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
+        sys.exit(rc)
+    df = pd.DataFrame(
+        [
+            bench_linear(n, k, m)
+            for (n, k), m in itertools.product(SHAPES, args.m)
+            if op.supported(m, n, k)
+        ]
+    )
+    aiter.logger.info("mxfp8_decode_linear summary:\n%s", df.to_markdown(index=False))
+    assert (df["flydsl err"] == 0).all(), "flydsl outside tolerance"
+
+
+if __name__ == "__main__":
+    main()

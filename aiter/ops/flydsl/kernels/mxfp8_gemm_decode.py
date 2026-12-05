@@ -29,8 +29,6 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels import buffer_ops
-
 W_CACHE_MOD = 2  # non-temporal W loads: a decode GEMM reads every weight byte once
 # VGPRs the kernel may hold at once. An MFMA operand is 8 contiguous VGPRs, so the register
 # allocator runs out well before all 256 are live (measured: clean at 199 live, parking
@@ -82,6 +80,38 @@ def _raw(v):
     if not isinstance(v, ir.Value) and hasattr(v, "ir_value"):
         return v.ir_value()
     return v
+
+
+def _words(addr, nbytes):
+    """``nbytes`` at a global address as an i32 buffer tensor: loads and stores past
+    ``nbytes`` are dropped by the buffer unit (loads read 0)."""
+    ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, address_space=fx.AddressSpace.Global, alignment=16),
+        addr,
+    )
+    view = fx.make_view(ptr, fx.make_layout(1 << 30, 1))
+    buf = fx.rocdl.make_buffer_tensor(
+        fx.Tensor(view), max_size=False, num_records_bytes=fx.Int64(nbytes)
+    )
+    return fx.logical_divide(buf, fx.make_layout(1, 1))
+
+
+def _load(atom, src, dw, n, soffset=0):
+    """``n`` dwords at dword ``dw`` (+ ``soffset`` dwords, the instruction's scalar
+    offset: the copy atom counts it in elements) of ``src`` (``_words``)."""
+    frag = fx.make_rmem_tensor(n, fx.Int32)
+    fx.copy(atom, fx.slice(src, (None, fx.Int32(dw))), frag, soffset=fx.Int32(soffset))
+    return fx.memref_load_vec(frag)
+
+
+def _store(atom, vals, n, dst, dw, valid=None, soffset=0):
+    """``n`` dwords to dword ``dw`` of ``dst``; ``valid`` false drops them (the offset
+    moves past the buffer, as the bounds check does for rows past M)."""
+    if const_expr(valid is not None):
+        dw = fx.Boolean(valid).select(fx.Int32(dw), fx.Int32(0x1FFFFFFF))
+    frag = fx.make_rmem_tensor(n, fx.Int32)
+    frag.store(vals)
+    fx.copy(atom, frag, fx.slice(dst, (None, fx.Int32(dw))), soffset=fx.Int32(soffset))
 
 
 def _pack8(h0, h1):
@@ -267,21 +297,15 @@ def compile_mxfp8_gemm_decode(
         lane_off = q16 * 256 + l16 * 16  # a lane's 16 B inside a 1 KB block
         k_base = kwave * (SW * 2048)  # this K-wave's first block pair (bytes)
 
-        a_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_a, num_records_bytes=n_mb * (BM * K)
-        )
-        w_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_w, num_records_bytes=N * K
-        )
-        as_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_as, num_records_bytes=a_scale_bytes
-        )
-        ws_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_ws, num_records_bytes=(N // 32) * SCB * 256
-        )
-        out_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_out, num_records_bytes=i32_m * (N * 2)
-        )
+        a_buf = _words(arg_a, n_mb * (BM * K))
+        w_buf = _words(arg_w, N * K)
+        as_buf = _words(arg_as, a_scale_bytes)
+        ws_buf = _words(arg_ws, (N // 32) * SCB * 256)
+        out_buf = _words(arg_out, i32_m * (N * 2))
+        ld16 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), 32)
+        ld16_w = fx.make_copy_atom(fx.rocdl.BufferCopy128b(w_cm), 32)
+        ld4 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 32)
+        st8 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), 32)
 
         n16 = [nb * NI + ni for ni in range_constexpr(NI)]
         r16 = [mb * RT + rt for rt in range_constexpr(RT)]
@@ -317,27 +341,16 @@ def compile_mxfp8_gemm_decode(
         w_shift = [(n16[ni] % 2) * 8 for ni in range_constexpr(NI)] if NI % 2 else None
         a_shift = (r16[0] % 2) * 8 if RT == 1 else None
 
-        def load_pair(rsrc, dw, s, nt):
-            kw = {"vec_width": 4, "dtype": fx.Int32}
-            if const_expr(nt):
-                kw["cache_modifier"] = w_cm
+        def load_pair(src, dw, s, nt):
+            atom = ld16_w if const_expr(nt) else ld16
             return _pack8(
-                buffer_ops.buffer_load(rsrc, dw, soffset_bytes=s * 2048, **kw),
-                buffer_ops.buffer_load(rsrc, dw, soffset_bytes=s * 2048 + 1024, **kw),
+                _load(atom, src, dw, 4, s * 512),
+                _load(atom, src, dw, 4, s * 512 + 256),
             )
 
-        def load_scales(rsrc, dws, s, shift):
+        def load_scales(src, dws, s, shift):
             vals = [
-                fx.Int32(
-                    buffer_ops.buffer_load(
-                        rsrc,
-                        dw,
-                        vec_width=1,
-                        dtype=fx.Int32,
-                        soffset_bytes=(s // 2) * 256,
-                    )
-                )
-                for dw in dws
+                fx.Int32(Vec(_load(ld4, src, dw, 1, (s // 2) * 64))[0]) for dw in dws
             ]
             if const_expr(shift is None):
                 return vals
@@ -360,17 +373,17 @@ def compile_mxfp8_gemm_decode(
             )
 
         def load_w_step(s):
-            bb = [load_pair(w_rsrc, w_dw[ni], s, True) for ni in range_constexpr(NI)]
+            bb = [load_pair(w_buf, w_dw[ni], s, True) for ni in range_constexpr(NI)]
             if const_expr(s % 2 == 0):
                 return bb, (
-                    load_scales(ws_rsrc, ws_dw, s, w_shift),
-                    load_scales(as_rsrc, as_dw, s, a_shift),
+                    load_scales(ws_buf, ws_dw, s, w_shift),
+                    load_scales(as_buf, as_dw, s, a_shift),
                 )
             return bb, None
 
         def load_a(t):
             rt, s = t % RT, t // RT  # block t: row tile, step
-            return load_pair(a_rsrc, a_dw[rt], s, False)
+            return load_pair(a_buf, a_dw[rt], s, False)
 
         # Both operands run ahead of the MFMAs: W by LA_W steps, A by LA_A (step, row
         # tile) blocks in the order the MFMAs consume them; with everything in flight
@@ -454,12 +467,13 @@ def compile_mxfp8_gemm_decode(
             row = mb * BM + rt * 16 + l16
             valid = row < i32_m
             col = (nb * NI + ni) * 16 + q16 * 4
-            buffer_ops.buffer_store(
+            _store(
+                st8,
                 v.to(fx.BFloat16).bitcast(fx.Int32),
-                out_rsrc,
-                (row * N + col) * 2,
-                offset_is_bytes=True,
-                mask=valid,
+                2,
+                out_buf,
+                (row * N + col) // 2,
+                valid,
             )
 
         def store_tile_dyn(i, v, live):
@@ -471,13 +485,14 @@ def compile_mxfp8_gemm_decode(
             valid = l16 < i32_m - (mb * BM + rt_d * 16)
             if const_expr(live is not None):
                 valid = valid & live
-            buffer_ops.buffer_store(
+            _store(
+                st8,
                 v.to(fx.BFloat16).bitcast(fx.Int32),
-                out_rsrc,
-                lane_out,
-                offset_is_bytes=True,
-                mask=valid,
-                soffset_bytes=(rt_d * (16 * N) + ni_d * 16) * 2,
+                2,
+                out_buf,
+                lane_out // 4,
+                valid,
+                (rt_d * (16 * N) + ni_d * 16) // 2,
             )
 
         if const_expr(park_all):

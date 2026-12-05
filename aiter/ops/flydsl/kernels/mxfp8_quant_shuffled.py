@@ -20,8 +20,13 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels import buffer_ops
-from aiter.ops.flydsl.kernels.mxfp8_gemm_decode import W_CACHE_MOD, _raw
+from aiter.ops.flydsl.kernels.mxfp8_gemm_decode import (
+    W_CACHE_MOD,
+    _load,
+    _raw,
+    _store,
+    _words,
+)
 
 QUAD_SWAP_ADJ = 0xB1  # dpp quad_perm [1, 0, 3, 2]
 QUAD_SWAP_PAIR = 0x4E  # dpp quad_perm [2, 3, 0, 1]
@@ -126,15 +131,12 @@ def compile_mxfp8_quant_shuffled(*, K: int):
         group = piece // 4  # 32-K group of the 256-K block (0..7)
         wrow = wave * RPW  # this wave's rows of the tile: wrow .. wrow + RPW
         mb, kb = tile // KB, tile % KB
-        x_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_x, num_records_bytes=i32_m * (2 * K)
-        )
-        q_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_q, num_records_bytes=q_rows * K
-        )
-        s_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_s, num_records_bytes=n_tiles * 256
-        )
+        x_buf = _words(arg_x, i32_m * (2 * K))
+        q_buf = _words(arg_q, q_rows * K)
+        s_buf = _words(arg_s, n_tiles * 256)
+        ld16_x = fx.make_copy_atom(fx.rocdl.BufferCopy128b(W_CACHE_MOD), 32)
+        st8 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), 32)
+        st4 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 32)
         row0 = (
             mb * 32 + wrow + half
         )  # this lane's row in its first row pair (pair j: + 2j)
@@ -154,25 +156,13 @@ def compile_mxfp8_quant_shuffled(*, K: int):
                 ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(lds_base + byte_off))
             )
 
-        raw = [
-            buffer_ops.buffer_load(
-                x_rsrc,
-                x_dw,
-                vec_width=4,
-                dtype=fx.Int32,
-                soffset_bytes=j * (2 * 2 * K),
-                cache_modifier=W_CACHE_MOD,
-            )
-            for j in range_constexpr(JP)
-        ]
+        raw = [_load(ld16_x, x_buf, x_dw, 4, j * K) for j in range_constexpr(JP)]
         for j in range_constexpr(JP):
             vals = [Vec(raw[j])[i] for i in range(4)]
             sb, scale = _e8m0_bf16(_quad_max(_amax_bf16(vals)))
             row = row0 + 2 * j
             q_addr = q_off + (row // 16) * (16 * K) + (row % 16) * 16
-            buffer_ops.buffer_store(
-                _quant_bf16(vals, scale), q_rsrc, q_addr, offset_is_bytes=True
-            )
+            _store(st8, _quant_bf16(vals, scale), 2, q_buf, q_addr // 4)
             # row of the tile wrow + 2j + half -> mlane (.) % 16, mpack (.) // 16
             m_row = wrow + 2 * j + half
             if piece % 4 == 0:
@@ -184,8 +174,8 @@ def compile_mxfp8_quant_shuffled(*, K: int):
         fx.gpu.barrier()
         if wave == 0:
             s_val = fx.Int32(llvm.load(T.i32, lds_ptr(lane * 4), alignment=4))
-            buffer_ops.buffer_store(
-                s_val, s_rsrc, (tile * 64 + lane) * 4, offset_is_bytes=True
+            _store(
+                st4, Vec.from_elements([s_val], fx.Int32), 1, s_buf, tile * 64 + lane
             )
 
     @flyc.jit
