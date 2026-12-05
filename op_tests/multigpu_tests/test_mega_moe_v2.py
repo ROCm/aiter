@@ -1467,7 +1467,7 @@ def _routes_instance(args, rank, world, device):
         large_m_state_slots=args.large_m_state_slots,
         small_m_mtprs=tuple(args.small_m_mtprs),
         routed=True,
-        **net,
+        **{k: v for k, v in net.items() if k != "logical_experts"},
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
         raise AssertionError(
@@ -2266,7 +2266,7 @@ def _run_sizes(args, rank, world, device):
                 # Pin the plan: the staged route unless --expect-large-m.
                 routed=args.expect_large_m,
                 small_m_mtprs=(),
-                **network,
+                **{k: v for k, v in network.items() if k != "logical_experts"},
             )
         moe = shared_moe
         _install_config_policy(moe, config_tokens, args.unify_fields)
