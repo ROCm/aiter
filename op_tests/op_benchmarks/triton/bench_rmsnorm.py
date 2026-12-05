@@ -4,7 +4,7 @@ import math
 import torch
 import triton
 
-from aiter.ops.triton.normalization.rmsnorm import rms_norm
+from aiter.ops.triton.normalization.rmsnorm import rms_norm, rms_norm_backward
 from aiter.ops.triton.quant.fused_mxfp4_quant import fused_rms_mxfp4_quant
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_do_bench_graph_kwargs,
@@ -38,6 +38,12 @@ def _generate_rmsnorm_backward_inputs(M, N, dtype, eps):
     y = rms_norm(x, w, eps)
     dy = torch.randn_like(y)
     return x, w, y, dy
+
+
+def _generate_rmsnorm_backward_dx_inputs(M, N, dtype):
+    x, w = generate_rmsnorm_inputs(M, N, dtype)
+    dy = torch.randn_like(x)
+    return x, w, dy
 
 
 def model_benchmark_shapes(args):
@@ -119,8 +125,11 @@ def run_benchmark(args):
     quant = args.quant
     add_residual = args.add_residual
     do_backward = args.backward
-    if do_backward and quant != "none":
+    do_backward_dx = args.backward_dx_only
+    if (do_backward or do_backward_dx) and quant != "none":
         raise ValueError("--backward cannot be combined with --quant")
+    if do_backward and do_backward_dx:
+        raise ValueError("use --backward or --backward-dx-only, not both")
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
     )
@@ -152,6 +161,24 @@ def run_benchmark(args):
                 mem_write += M * N * es
             mem = mem_read + mem_write
             flops = 4 * M * N  # dominated by the norm; quant is elementwise
+
+            ms = bencher.bench(_run)
+        elif do_backward_dx:
+            _p_gen = functools.partial(
+                _generate_rmsnorm_backward_dx_inputs, M, N, c_dtype
+            )
+            _out_val_keys = ["x", "w", "dy"]
+            rot_bufs = bencher.build_pool([_p_gen], [_out_val_keys])
+            es = rot_bufs[0]["x"].element_size()
+
+            def _run(x, w, dy):
+                rms_norm_backward(dy, x, w, eps, need_weight_grad=False)
+
+            # x, dy and w are read; dx is written. No rsigma and no dg_tmp.
+            mem_read = (2 * M * N + N) * es
+            mem_write = M * N * es
+            mem = mem_read + mem_write
+            flops = 10 * M * N
 
             ms = bencher.bench(_run)
         elif do_backward:
@@ -270,6 +297,15 @@ def parse_args(args: list[str] | None = None):
         help=(
             "Benchmark the backward pass instead of forward. Exercises "
             "_rmsnorm_bwd_kernel_large_m_small_n for M>8192,N<=1024 shapes."
+        ),
+    )
+    parser.add_argument(
+        "--backward-dx-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Benchmark rms_norm_backward without rsigma and without the weight "
+            "gradient (the kernel computes 1 / rms)."
         ),
     )
     parser.add_argument(
