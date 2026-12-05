@@ -7,15 +7,19 @@
     _MOEV2_MTP_WORLD=8 python tests/moe_dispatch/...  # TP8
 
 The M3 geometry of op_tests/multigpu_tests/test_mega_moe_tp.py (its fixtures, Swiglu,
-MXFP4): one ag_rs and one ar instance (512 local tokens, the small-batch engine; big-M
-is not reached, todo 6.4) over two layers. Hook cases run each forward with
+MXFP4) over two layers: one ag_rs and one ar instance (512 local tokens, the small-batch
+engine only), and one of each that runs the big-M kernel from 64 local tokens ("big":
+`bigm_min_tokens` 64 * tp, as the test's big-M case; needs MORI 1.2.5 or later built
+with BUILD_CCO_SDMA=ON, todo 6.4). Hook cases run each forward with
 AITER_MOEV2=off twice and AITER_MOEV2=mega_moe_tp once on every rank: v2 must run the
 call, make the same kernel launches (the launcher and every argument: pointers, offsets,
 counts, the stream) and return the same output (bitwise, or within the noise between
 the two legacy runs, reported), fused tail included. Errors must match. Engine cases run
 `MegaMoeTPTemplate` over the same instances through `MoeEngine` (captured buckets, two
 layers, the optional tail where `supports` says legacy fuses it) against legacy's use
-of the instance (`set_weights`, then `forward`): the same launches and outputs.
+of the instance (`set_weights`, then `forward`): the same launches and outputs. Big-M
+is not graph-capturable: its engines capture the buckets below the threshold only, and
+its hook cases have no graph variant.
 """
 
 import dataclasses
@@ -30,6 +34,15 @@ _REPO = _HERE.parents[1]
 WORLD = int(os.environ.get("_MOEV2_MTP_WORLD", "4"))
 SEED = 123
 MAX_LOCAL = 512
+BIG_FROM = 64
+
+# name: (comm mode, the local tokens from which it runs the big-M kernel; None: never).
+INSTANCES = {
+    "ag_rs": ("ag_rs", None),
+    "ar": ("ar", None),
+    "ag_rs big": ("ag_rs", BIG_FROM),
+    "ar big": ("ar", BIG_FROM),
+}
 
 # name: (instance, rows (forward's: ag_rs, this rank's; ar, the replicated batch),
 # variant, options). Variants: "forward", "graph" (captured, poisoned, replayed),
@@ -88,6 +101,81 @@ CASES = {
         {"tail": True, "graph": True},
     ),
     "engine ar graph M=8, 512": ("ar", (8, 512), "engine", {"graph": True}),
+    "big ag_rs M=63 (small engine)": ("ag_rs big", 63, "forward", {}),
+    "big ag_rs M=64": ("ag_rs big", 64, "forward", {}),
+    "big ag_rs M=100 (padded)": ("ag_rs big", 100, "forward", {}),
+    "big ag_rs M=512": ("ag_rs big", 512, "forward", {}),
+    "big ag_rs M=100 out": ("ag_rs big", 100, "forward", {"out": True}),
+    "big ag_rs M=96 int64 ids, bf16 weights": (
+        "ag_rs big",
+        96,
+        "forward",
+        {"dtypes": True},
+    ),
+    "big ag_rs M=128 tail": ("ag_rs big", 128, "forward", {"tail": True}),
+    "big ag_rs M=100 tail": ("ag_rs big", 100, "forward", {"tail": True}),
+    "big ag_rs M=128 tail bf16": (
+        "ag_rs big",
+        128,
+        "forward",
+        {"tail": True, "bf16": True},
+    ),
+    "big ag_rs M=100 tail out": (
+        "ag_rs big",
+        100,
+        "forward",
+        {"tail": True, "out": True},
+    ),
+    "big ag_rs M=513 too many tokens": ("ag_rs big", 513, "forward", {}),
+    "big ag_rs M=128 fp32 x": ("ag_rs big", 128, "forward", {"error": "dtype"}),
+    f"big ar M={63 * WORLD} (small engine)": ("ar big", 63 * WORLD, "forward", {}),
+    f"big ar M={63 * WORLD + 1} uneven": ("ar big", 63 * WORLD + 1, "forward", {}),
+    f"big ar M={64 * WORLD}": ("ar big", 64 * WORLD, "forward", {}),
+    f"big ar M={64 * WORLD + 1} uneven": ("ar big", 64 * WORLD + 1, "forward", {}),
+    f"big ar M={512 * WORLD}": ("ar big", 512 * WORLD, "forward", {}),
+    f"big ar M={64 * WORLD} out": ("ar big", 64 * WORLD, "forward", {"out": True}),
+    f"big ar M={100 * WORLD + 3} out": (
+        "ar big",
+        100 * WORLD + 3,
+        "forward",
+        {"out": True},
+    ),
+    f"big ar M={64 * WORLD} int64 ids, bf16 weights": (
+        "ar big",
+        64 * WORLD,
+        "forward",
+        {"dtypes": True},
+    ),
+    f"big ar M={64 * WORLD} tail (none in ar)": (
+        "ar big",
+        64 * WORLD,
+        "forward",
+        {"tail": True},
+    ),
+    "engine big ag_rs M=8, 32, 63, 64, 100, 512": (
+        "ag_rs big",
+        (8, 32, 63, 64, 100, 512),
+        "engine",
+        {},
+    ),
+    "engine big ag_rs tail M=8, 64, 100, 300": (
+        "ag_rs big",
+        (8, 64, 100, 300),
+        "engine",
+        {"tail": True},
+    ),
+    "engine big ag_rs both tails M=8, 64, 128": (
+        "ag_rs big",
+        (8, 64, 128),
+        "engine",
+        {"tail": True, "tail_bf16": True},
+    ),
+    f"engine big ar M=4, {63 * WORLD}, {63 * WORLD + 1}, {64 * WORLD + 1}, {512 * WORLD}": (
+        "ar big",
+        (4, 63 * WORLD, 63 * WORLD + 1, 64 * WORLD + 1, 512 * WORLD),
+        "engine",
+        {},
+    ),
     "memory ag_rs": ("ag_rs", None, "memory", {}),
     "memory ar": ("ar", None, "memory", {}),
 }
@@ -143,23 +231,35 @@ def _session(t):
     import torch
 
     ctx = t.Ctx()
+    from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute
     from aiter.ops.flydsl.kernels.mega_moe_tp import mega_moe_tp as kernels
 
     recorder = _Recorder()
     kernels._run_compiled = recorder.wrap("launch", kernels._run_compiled)
+    bigm_compute._run_compiled = recorder.wrap(
+        "big-M launch", bigm_compute._run_compiled
+    )
     shape = t.MODELS["m3"]
     layers = {
         "a": t.build_weights(shape, ctx, SEED),
         "b": t.build_weights(shape, ctx, SEED + 7),
     }
-    instances = {
-        mode: t.new_layer(shape, layers["a"], ctx, mode, MAX_LOCAL) for mode in t.MODES
-    }
-    for mtp in instances.values():
-        if mtp._big(MAX_LOCAL):
+    instances = {}
+    for name, (mode, big_from) in INSTANCES.items():
+        kw = {} if big_from is None else {"bigm_min_tokens": big_from * WORLD}
+        mtp = t.new_layer(shape, layers["a"], ctx, mode, MAX_LOCAL, **kw)
+        if (mtp.bigm_m if mtp._big(MAX_LOCAL) else None) != big_from:
             raise SystemExit(
-                "the instances reach big-M; it does not load here (todo 6.4)"
+                f"instance {name}: big-M from {mtp.bigm_m} local tokens, expected "
+                f"{big_from}"
             )
+        instances[name] = mtp
+        if big_from is not None:
+            # MORI makes its SDMA queues once per process (later big-M set-ups reuse them):
+            # after a small-engine launch (before one its KFD set-up fails) and before
+            # the cases' large device-to-host copies (gfx950: its loopback queues need
+            # every slot of SDMA engine 0, where ROCr's copy queues go); todo 5.136
+            mtp.prepare(1)
     session = _Session(t, ctx, recorder, layers, instances)
     session.capture_stream = torch.cuda.Stream()
     session.graph_pool = torch.cuda.graph_pool_handle()
@@ -330,7 +430,7 @@ def _compare(name, ref, ref2, out):
     return "; ".join(notes) or None
 
 
-def _forward_fn(session, mtp, mode, rows, opts, seed=SEED):
+def _forward_fn(session, mtp, rows, opts, seed=SEED):
     """A forward of the instance that returns a host-copy thunk (so graph replays copy
     after the replay). The buffers are allocated at the first call (inside `_attempt`,
     so an allocation failing on one rank does not desync the ranks), then reused."""
@@ -340,12 +440,20 @@ def _forward_fn(session, mtp, mode, rows, opts, seed=SEED):
     state = {}
 
     def setup():
-        x, w, ids = _inputs(session, mode, rows, seed, dtypes=opts.get("dtypes", False))
+        x, w, ids = _inputs(
+            session,
+            mtp.cfg.comm_mode,
+            rows,
+            seed,
+            dtypes=opts.get("dtypes", False),
+        )
         if opts.get("error") == "dtype":
             x = x.float()
         kwargs = {}
         if opts.get("tail"):
-            kwargs["tail"] = _tail(session, max(local, 1))
+            # (ar refuses a tail: sized as its batch, so the refusal raises, not a shape check)
+            ar = mtp.cfg.comm_mode == "ar"
+            kwargs["tail"] = _tail(session, max(rows if ar else local, 1))
             kwargs["bf16"] = bool(opts.get("bf16"))
         if opts.get("out"):
             kwargs["out"] = torch.zeros(
@@ -383,7 +491,7 @@ def _hook_case(session, name, instance, rows, variant, opts):
 
     mtp = session.instances[instance]
     mtp.set_weights(**_layer_kwargs(session, "a"))
-    fn = _forward_fn(session, mtp, instance, rows, opts)
+    fn = _forward_fn(session, mtp, rows, opts)
     graph = variant == "graph"
     _run(session, "off", fn)  # warm-up: compiles happen here
     ref, legacy_launches, legacy_logs = _run(session, "off", fn, graph)
@@ -455,19 +563,22 @@ def _engine(session, instance, tail, tail_bf16):
         return session.engines[key]
     mtp = session.instances[instance]
     mtp.set_weights(**_layer_kwargs(session, "a"))
-    max_tokens = MAX_LOCAL * (WORLD if instance == "ar" else 1)
+    mode, big_from = INSTANCES[instance]
+    per_rank = WORLD if mode == "ar" else 1
+    # (big-M is not capturable: the captured buckets end below its threshold)
+    captured = 128 if big_from is None else big_from // 2
     parallel = ParallelSpec(
         mode="tp",
         world_size=WORLD,
-        comm=instance,
+        comm=mode,
         backend="mega_moe_tp",
         max_tokens_per_rank=MAX_LOCAL,
         experts_per_rank=session.shape.experts,
     )
     engine = eng.MoeEngine.create(
         MegaMoeTPTemplate(mtp, tail=tail, tail_bf16=tail_bf16),
-        max_tokens=max_tokens,
-        capture_max_tokens=128 * (WORLD if instance == "ar" else 1),
+        max_tokens=MAX_LOCAL * per_rank,
+        capture_max_tokens=captured * per_rank,
         parallel=parallel,
         comm=dist.group.WORLD,
     )
@@ -531,7 +642,7 @@ def _engine_case(session, name, instance, counts, opts):
         case_opts = {"tail": True, "bf16": kind == "tail bf16"} if fused else {}
         for layer in ("a", "b"):
             label = f"{name} layer {layer} M={rows}{f' {kind}' if fused else ''}"
-            legacy_fn = _forward_fn(session, mtp, instance, rows, case_opts, SEED + i)
+            legacy_fn = _forward_fn(session, mtp, rows, case_opts, SEED + i)
             weights = _layer_kwargs(session, layer)
 
             def legacy(fn=legacy_fn, weights=weights):
@@ -590,7 +701,7 @@ def _engine_case(session, name, instance, counts, opts):
 
 def _engine_forward(session, engine, eng, instance, rows, layer, kind, seed):
     mtp = session.instances[instance]
-    x, w, ids = _inputs(session, instance, rows, seed)
+    x, w, ids = _inputs(session, mtp.cfg.comm_mode, rows, seed)
     wt = session.layers[layer]
     side = None
     tail = None
