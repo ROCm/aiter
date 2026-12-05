@@ -559,8 +559,8 @@ def test_replaced_row_dispatch():
     live = df[tags == ""].set_index(keys)
     live = live[live["kernelName1"].astype(str).str.startswith(f"impl__{IMPL}__")]
     pairs = live.join(replaced, rsuffix="_replaced", how="inner")
-    # 245 BF16 and 165 per-tensor FP8 rows are moved.
-    assert len(pairs) >= 410, len(pairs)
+    # 245 BF16, 165 per-tensor FP8 rows and the per-tensor int8 row are moved.
+    assert len(pairs) >= 411, len(pairs)
     # A FlyDSL row that replaced nothing: its calls keep the default heuristics.
     alone = live[~live.index.isin(replaced.index)]
     assert len(alone), "no gfx942 FlyDSL row without a replaced row"
@@ -568,7 +568,7 @@ def test_replaced_row_dispatch():
     def resolve(row_key, staged=False, **kwargs):
         (_, _, token, model_dim, inter_dim, expert, topk, act, dtype, q_dtype_a,
          q_dtype_w, q_type, use_g1u1, doweight) = row_key  # fmt: skip
-        dt = {str(d): d for d in (dtypes.bf16, dtypes.fp8)}
+        dt = {str(d): d for d in (dtypes.bf16, dtypes.fp8, dtypes.i8)}
         args = (
             int(token), int(model_dim), int(inter_dim), int(expert), int(topk),
             dt[dtype], dt[q_dtype_a], dt[q_dtype_w],
@@ -643,6 +643,68 @@ def test_replaced_row_dispatch():
                     assert not stage_names(untuned)[0], (row_key, call)
         finally:
             get_2stage_cfgs.cache_clear()
+
+
+def test_int8_dispatch():
+    """The tuned int8 per_Tensor row resolves to the FlyDSL backend, also with
+    a row count (the ASM / CK path cannot run that call) and with its own
+    block_size_M, and aiter.moev2 accepts it. A call the backend cannot run
+    gets the ASM stage 1 and CK stage 2 the row replaced, as on main."""
+    name = make_fused_moe_impl_kernel_name(IMPL, "64_256_256_True:1x4_ktiled:0")
+    replaced = (
+        "_ZN5aiter49fmoe_stage1_bf16_pertokenInt8_g1u1_64x128_2tg_pf3E",
+        (
+            "moe_ck2stages_gemm2_256x64x128x256_1x4_MulABScaleExpertWeight_v3"
+            "_Nswizzle0_Quant1_MulRoutedWeight1_I8_I8_B16"
+        ),
+        64,
+    )
+    args = (
+        512, 6144, 4096, 8, 2, dtypes.bf16, dtypes.i8, dtypes.i8,
+        QuantType.per_Tensor, True, ActivationType.Silu, False, 0, 0,
+    )  # fmt: skip
+    with patch("aiter.fused_moe.cfg_2stages", None), patch(
+        "aiter.fused_moe.get_cu_num", return_value=80
+    ), patch(
+        # Returns the chosen kernel name in place of its implementation.
+        "aiter.fused_moe.resolve_fused_moe_impl",
+        lambda name: name if name.startswith("impl__") else None,
+    ):
+        get_2stage_cfgs.cache_clear()
+        try:
+            for call in (
+                {},
+                {"has_num_local_tokens": True},
+                {"block_size_M": 64},
+            ):
+                assert get_2stage_cfgs(*args, **call).full_impl == name, call
+            for call in (
+                {"is_ep": True},
+                {"block_size_M": 128},
+                {"has_activation_scales": True},
+                {"has_stage2_scatter": True},
+                {"has_stage1_bias": True},
+                {"input_dtype": dtypes.fp8},
+            ):
+                metadata = get_2stage_cfgs(*args, **call)
+                assert stage_names(metadata) == replaced, call
+            staged = fused_moe_module._staged_2stage_cfgs(*args)
+            assert stage_names(staged) == replaced
+            # A clamped SiLU is the replaced row's call, which no int8 kernel
+            # clamps: it raises as on main.
+            try:
+                get_2stage_cfgs(*args, swiglu_limit=10.0)
+            except NotImplementedError:
+                pass
+            else:
+                raise AssertionError("an int8 row took a clamped SiLU")
+        finally:
+            get_2stage_cfgs.cache_clear()
+    problem = MoeProblem.from_legacy_key(*args, arch="gfx942", cu_num=80)
+    row = tuned.lookup(problem)
+    assert str(row["kernelName1"]) == name
+    segment = WholeGraph()
+    assert segment.accepts(problem) and segment.check_row(problem, row, name) is None
 
 
 def test_quant_per_tensor():
@@ -1215,6 +1277,18 @@ EDGE_CASES = [
         None,
         True,
     ),
+    # int8 with SwiGLU, which a call reaches through the act_type-agnostic table.
+    (
+        2048,
+        2560,
+        512,
+        513,
+        11,
+        "int8",
+        "swiglu",
+        "random",
+        "64_128_128_True:1x4_ktiled:0",
+    ),
     # FP8 per-tensor weights on the K-tiled Down path, against the default one.
     *(
         (2048, 2560, 512, 513, 11, "per_tensor", "silu", "random", config)
@@ -1409,6 +1483,7 @@ def main():
     test_gelu_doweight_dispatch()
     test_replaced_row_dispatch()
     test_dp_shared_expert_replaced_rows()
+    test_int8_dispatch()
     test_quant_per_tensor()
     test_doweight_first_use_in_graph_capture()
     test_replaced_row_calls()
