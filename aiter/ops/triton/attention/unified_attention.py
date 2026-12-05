@@ -12,6 +12,7 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
 from aiter.ops.triton._triton_kernels.attention.unified_attention import (
     attention_output_gate_rows,
     kernel_unified_attention,
+    kernel_unified_attention_decode_2h,
     reduce_segments,
     unified_attention_3d_split_rebalance_kernel,
 )
@@ -22,6 +23,7 @@ from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_dtype_str,
     get_unified_attention_config,
+    has_unified_attention_config,
 )
 
 # gfx1250
@@ -946,6 +948,12 @@ def unified_attention(
         segm_tiles = None
         if use_gluon_3d and IS_DEVICE_ARCH_GFX12:
             NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, TILE_SIZE)
+        # the Triton producer for this launch, chosen before its scratch is allocated
+        split_decode = (
+            None
+            if use_gluon_3d
+            else _select_triton_split_decode(params, TILE_SIZE, NUM_SEGMENTS)
+        )
 
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
@@ -998,7 +1006,7 @@ def unified_attention(
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
         else:
-            _unified_attention_3d_triton(
+            split_decode(
                 params,
                 segm_output,
                 segm_max,
@@ -1317,6 +1325,122 @@ def _unified_attention_2d_triton(params: _UAParams):
     )
 
 
+def decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) -> bool:
+    """Return True if kernel_unified_attention_decode_2h can produce this call's split partials.
+
+    Only what the kernel computes is checked here: all-decode split KV, GQA 8, head
+    size 64, page = tile = 64, an even KV-head count, plain contiguous NHD fp8 K/V,
+    bf16 or fp8 Q, sinks optional, and nothing else (no window, softcap, alibi,
+    qq_bias or output scale). Whether an arch takes this producer is its tuned table's
+    decision: an `attn_decode_2h` section in the arch's triton DEFAULT.json (see
+    _select_triton_split_decode).
+    """
+    k, v = params.k, params.v
+    return (
+        params.all_decode
+        and params.num_seqs <= 65535
+        and num_segments > 1
+        and params.q_dtype in (torch.bfloat16, e4m3_dtype)
+        and params.num_queries_per_kv == 8
+        and params.num_kv_heads % 2 == 0
+        and params.head_size == params.head_size_v == 64
+        and params.block_size == tile_size == 64
+        and not params.shuffled_kv_cache
+        and params.sliding_window <= 0
+        and not params.softcap
+        and not params.use_alibi_slopes
+        and not params.use_qq_bias
+        and params.output_scale is None
+        and params.kv_cache_dtype == params.v_cache_dtype == e4m3_dtype
+        and params.q.stride(-1) == 1
+        and k.shape == v.shape
+        and k.stride(3) == 1
+        and k.stride(2) == 64
+        and v.stride(3) == 1
+        and v.stride(2) == 64
+    )
+
+
+def _unified_attention_decode_2h(
+    params: _UAParams, segm_output, segm_max, segm_expsum, NUM_SEGMENTS, TILE_SIZE
+):
+    # TILE_SIZE is 64 here (decode_2h_supported); the producers share one signature.
+    # Its own table: the attn_3d one-head entry's num_stages does not fit this producer.
+    config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
+    kernel_unified_attention_decode_2h[
+        (params.num_kv_heads // 2, params.num_seqs, NUM_SEGMENTS)
+    ](
+        segm_output_ptr=segm_output,
+        segm_max_ptr=segm_max,
+        segm_expsum_ptr=segm_expsum,
+        query_ptr=params.q,
+        key_cache_ptr=params.k,
+        value_cache_ptr=params.v,
+        sink_ptr=params.sinks,
+        block_tables_ptr=params.block_table,
+        seq_lens_ptr=params.seqused_k,
+        scale=params.softmax_scale,
+        q_descale_ptr=params.q_descale,
+        k_descale_ptr=params.k_descale,
+        v_descale_ptr=params.v_descale,
+        num_query_heads=params.num_query_heads,
+        block_table_stride=params.block_table.stride(0),
+        query_stride_0=params.q.stride(0),
+        query_stride_1=params.q.stride(1),
+        stride_k_cache_0=params.k.stride(0),
+        stride_k_cache_1=params.k.stride(1),
+        stride_v_cache_0=params.v.stride(0),
+        stride_v_cache_1=params.v.stride(1),
+        NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
+        USE_SINKS=params.sinks is not None,
+        IS_Q_FP8=params.q_dtype == e4m3_dtype,
+        num_warps=config["num_warps"],
+        num_stages=config["num_stages"],
+        waves_per_eu=config["waves_per_eu"],
+    )
+
+
+# Triton split-KV decode producers, most specialised first. Each one writes the same
+# fp32 partials (segm_output / segm_max / segm_expsum) that the same reduce reads, so
+# the choice is per call. An entry is (table section, enabled, predicate, launcher):
+# an arch opts in by shipping the section in its triton DEFAULT.json, and the
+# predicate checks only what the kernel can compute. kernel_unified_attention (GRID_3D) takes
+# every other call.
+#
+# AITER_UA_DECODE_2H=0 turns the two-KV-head producer off where a table enables it
+# (read at import, like AITER_UA2D_FUSED_EPILOGUE).
+_UA_DECODE_2H = os.environ.get("AITER_UA_DECODE_2H", "1") == "1"
+_TRITON_SPLIT_DECODE_PRODUCERS = (
+    (
+        "attn_decode_2h",
+        _UA_DECODE_2H,
+        decode_2h_supported,
+        _unified_attention_decode_2h,
+    ),
+)
+
+
+def _select_triton_split_decode(params: _UAParams, tile_size: int, num_segments: int):
+    """The launcher for a Triton 3D-grid call: the first specialised producer whose
+    table this arch ships and whose predicate holds, else the general 3D kernel."""
+    for section, enabled, supported, launch in _TRITON_SPLIT_DECODE_PRODUCERS:
+        if (
+            enabled
+            and has_unified_attention_config(section, backend="triton")
+            and supported(params, tile_size, num_segments)
+        ):
+            return launch
+    return _unified_attention_3d_triton
+
+
+def _triton_3d_launch_grid(num_q_blocks, num_kv_heads, num_segments, kv_head_first):
+    """Keep the batch on axis 0 when it exceeds the axis-1 launch limit."""
+    kv_head_first = kv_head_first and num_q_blocks <= 65535
+    if kv_head_first:
+        return (num_kv_heads, num_q_blocks, num_segments), True
+    return (num_q_blocks, num_kv_heads, num_segments), False
+
+
 def _unified_attention_3d_triton(
     params: _UAParams,
     segm_output,
@@ -1340,7 +1464,27 @@ def _unified_attention_3d_triton(
 
     # a split writes fp32 partials; reduce_segments applies output_scale
     split = NUM_SEGMENTS > 1
-    kernel_unified_attention[(total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS)](
+    # Two launch choices are attn_3d table keys, not kernel tuning: KV_HEAD_FIRST puts
+    # the KV head on grid axis 0 for decode (adjacent heads of one sequence run
+    # together, as the 2D grid already orders them), and HOIST_KV_ADDR takes the
+    # loop-invariant K/V in-page offsets out of the KV loop (plain NHD, one page per
+    # tile). Both leave every
+    # stored bit unchanged; an entry that omits them gets the default launch.
+    kv_head_first = config.pop("KV_HEAD_FIRST", False) and params.all_decode
+    hoist_kv_addr = (
+        config.pop("HOIST_KV_ADDR", False)
+        and params.all_decode
+        and not params.shuffled_kv_cache
+        and params.sliding_window <= 0
+        and TILE_SIZE == params.block_size
+        and triton.next_power_of_2(params.head_size) == params.head_size
+        and triton.next_power_of_2(params.head_size_v) == params.head_size_v
+    )
+    grid, kv_head_first = _triton_3d_launch_grid(
+        total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS, kv_head_first
+    )
+
+    kernel_unified_attention[grid](
         output_ptr=None if split else params.out,
         segm_output_ptr=segm_output if split else None,
         segm_max_ptr=segm_max if split else None,
@@ -1391,6 +1535,8 @@ def _unified_attention_3d_triton(
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
         GRID_3D=True,
+        KV_HEAD_FIRST=kv_head_first,
+        HOIST_KV_ADDR=hoist_kv_addr,
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         IS_Q_FP8=(params.q_dtype == e4m3_dtype),
         IS_KV_FP8=(params.kv_cache_dtype == e4m3_dtype),

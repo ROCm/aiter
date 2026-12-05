@@ -109,6 +109,8 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
+        "KV_HEAD_FIRST",
+        "HOIST_KV_ADDR",
     ],
 )
 
@@ -149,6 +151,7 @@ class AttentionConfig:
     KV_CACHE_MODIFIER: tl.constexpr
     stride_k_cache_3: tl.constexpr
     stride_v_cache_3: tl.constexpr
+    HOIST_KV_ADDR: tl.constexpr
 
     @triton.constexpr_function
     def __init__(
@@ -173,6 +176,7 @@ class AttentionConfig:
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
+        HOIST_KV_ADDR,
     ):
         self.NUM_QUERY_HEADS = tl.constexpr(NUM_QUERY_HEADS)
         self.NUM_QUERIES_PER_KV = tl.constexpr(NUM_QUERIES_PER_KV)
@@ -200,6 +204,7 @@ class AttentionConfig:
         self.KV_CACHE_MODIFIER = tl.constexpr(".cg" if ALL_DECODE else "")
         self.stride_k_cache_3 = tl.constexpr(stride_k_cache_3)
         self.stride_v_cache_3 = tl.constexpr(stride_v_cache_3)
+        self.HOIST_KV_ADDR = tl.constexpr(HOIST_KV_ADDR)
 
 
 @triton.constexpr_function
@@ -257,6 +262,9 @@ class KVLoader:
     v_dim_mask: tl.tensor
     max_seq_prefix_len: tl.tensor
     last_block_idx: tl.tensor
+    # HOIST_KV_ADDR: the in-page part of the K / V offsets, the same for every tile
+    k_off_page: tl.tensor | tl.constexpr
+    v_off_page: tl.tensor | tl.constexpr
 
     @triton.constexpr_function
     def __init__(
@@ -281,6 +289,8 @@ class KVLoader:
         v_dim_mask,
         max_seq_prefix_len,
         last_block_idx,
+        k_off_page,
+        v_off_page,
     ):
         self.cfg = cfg
         self.key_cache_ptr = key_cache_ptr
@@ -302,6 +312,8 @@ class KVLoader:
         self.v_dim_mask = v_dim_mask
         self.max_seq_prefix_len = max_seq_prefix_len
         self.last_block_idx = last_block_idx
+        self.k_off_page = _as_field(k_off_page)
+        self.v_off_page = _as_field(v_off_page)
 
     @triton.jit
     def tile_mask(self, seq_offset, MASKED: tl.constexpr):
@@ -331,7 +343,11 @@ class KVLoader:
         of every slot (other shuffled tiles)."""
         cfg = self.cfg
         row_ptr = self.block_tables_ptr + self.block_table_offset
-        if not cfg.SHUFFLED_KV_CACHE:
+        if cfg.HOIST_KV_ADDR:
+            # one scalar page per tile; j < cdiv(max_seq_prefix_len, TILE_SIZE) keeps
+            # the read inside the sequence's block-table row
+            block_idx = tl.load(row_ptr + j)
+        elif not cfg.SHUFFLED_KV_CACHE:
             # The last tile can run past the sequence; keep its block-table reads inside the table.
             block_idx = tl.load(
                 row_ptr + tl.minimum(seq_offset // cfg.BLOCK_SIZE, self.last_block_idx)
@@ -351,7 +367,9 @@ class KVLoader:
     @triton.jit
     def prepare_k_load(self, j, seq_offset, block_idx, tile_mask):
         cfg = self.cfg
-        if not cfg.SHUFFLED_KV_CACHE:
+        if cfg.HOIST_KV_ADDR:
+            offset = block_idx * self.stride_k_cache_0 + self.k_off_page
+        elif not cfg.SHUFFLED_KV_CACHE:
             offset = (
                 block_idx[None, :] * self.stride_k_cache_0
                 + self.kv_head_idx * self.stride_k_cache_2
@@ -411,7 +429,9 @@ class KVLoader:
     @triton.jit
     def prepare_v_load(self, j, seq_offset, block_idx, tile_mask):
         cfg = self.cfg
-        if not cfg.SHUFFLED_KV_CACHE:
+        if cfg.HOIST_KV_ADDR:
+            offset = block_idx * self.stride_v_cache_0 + self.v_off_page
+        elif not cfg.SHUFFLED_KV_CACHE:
             offset = (
                 block_idx[:, None] * self.stride_v_cache_0
                 + self.kv_head_idx * self.stride_v_cache_2
@@ -996,12 +1016,17 @@ def kernel_unified_attention(
     num_stages: tl.constexpr = 2,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    KV_HEAD_FIRST: tl.constexpr = False,  # bool, GRID_3D: kv head on grid axis 0
+    HOIST_KV_ADDR: tl.constexpr = False,  # bool, plain NHD decode, one page per tile
 ):
     """Paged causal attention, one program per (query block, kv head[, segment]).
 
     GRID_3D=False: grid (num_kv_heads, num_q_blocks).
     GRID_3D=True: grid (num_q_blocks, num_kv_heads, NUM_SEGMENTS_PER_SEQ); with more
     than one segment the program writes fp32 partials for reduce_segments.
+    GRID_3D with KV_HEAD_FIRST: grid (num_kv_heads, num_q_blocks, NUM_SEGMENTS_PER_SEQ),
+    so the programs of one sequence's adjacent KV heads launch together. Only the launch
+    order changes; every program computes and stores the same values.
     """
     # SPLIT_UNMASKED_LOOP does not support SHUFFLED_KV_CACHE or SLIDING_WINDOW.
     tl.static_assert(
@@ -1022,9 +1047,29 @@ def kernel_unified_attention(
         "SHUFFLED_KV_CACHE needs TILE_SIZE and BLOCK_SIZE to be multiples of K_WIDTH",
     )
 
+    tl.static_assert(GRID_3D or not KV_HEAD_FIRST, "KV_HEAD_FIRST needs the 3d grid")
+    # HOIST_KV_ADDR: plain NHD, one page per tile, unpadded heads, decode, no window
+    tl.static_assert(
+        not HOIST_KV_ADDR
+        or (
+            ALL_DECODE
+            and not SHUFFLED_KV_CACHE
+            and SLIDING_WINDOW <= 0
+            and TILE_SIZE == BLOCK_SIZE
+            and HEAD_SIZE_PADDED == HEAD_SIZE
+            and V_HEAD_SIZE_PADDED == V_HEAD_SIZE
+        ),
+        "HOIST_KV_ADDR needs all-decode plain NHD KV, no window, tile == page, "
+        "power-of-2 head sizes",
+    )
+
     if GRID_3D:
-        q_block_global_idx = tl.program_id(0)
-        kv_head_idx = tl.program_id(1)
+        if KV_HEAD_FIRST:
+            kv_head_idx = tl.program_id(0)
+            q_block_global_idx = tl.program_id(1)
+        else:
+            q_block_global_idx = tl.program_id(0)
+            kv_head_idx = tl.program_id(1)
         segm_idx = tl.program_id(2)
     else:
         kv_head_idx = tl.program_id(0)
@@ -1052,6 +1097,7 @@ def kernel_unified_attention(
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
+        HOIST_KV_ADDR,
     )
 
     if ALL_DECODE:
@@ -1148,6 +1194,23 @@ def kernel_unified_attention(
 
     block_table_offset = seq_idx * block_table_stride
 
+    # HOIST_KV_ADDR (plain NHD, one page per tile): the in-page part of the K/V
+    # offsets is loop-invariant; the loop adds one scalar page base per tile instead
+    # of rebuilding [64 x 64] int64 offsets from a 64-wide gather of one table entry.
+    k_off_page = None
+    v_off_page = None
+    if HOIST_KV_ADDR:
+        k_off_page = (
+            kv_head_idx * stride_k_cache_2
+            + offs_d[:, None] * stride_k_cache_3
+            + offs_t[None, :] * stride_k_cache_1
+        )
+        v_off_page = (
+            kv_head_idx * stride_v_cache_2
+            + offs_vd[None, :] * stride_v_cache_3
+            + offs_t[:, None] * stride_v_cache_1
+        )
+
     M = initial_row_max(cfg, sink_ptr, query_offset_1, query_mask_1, segm_idx)
     L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, V_HEAD_SIZE_PADDED], dtype=tl.float32)
@@ -1202,6 +1265,8 @@ def kernel_unified_attention(
         v_dim_mask,
         pgm.max_seq_prefix_len,
         tl.maximum(pgm.max_seq_prefix_len - 1, 0) // BLOCK_SIZE,
+        k_off_page,
+        v_off_page,
     )
 
     masked_tile_start = pgm.tile_start
@@ -1230,6 +1295,161 @@ def kernel_unified_attention(
             FP8_MIN,
             FP8_MAX,
         )
+
+
+kernel_unified_attention_decode_2h_repr = make_kernel_repr(
+    "kernel_unified_attention_decode_2h",
+    [
+        "num_query_heads",
+        "NUM_SEGMENTS_PER_SEQ",
+        "num_warps",
+        "waves_per_eu",
+        "num_stages",
+        "IS_Q_FP8",
+        "USE_SINKS",
+    ],
+)
+
+
+@triton.jit(repr=kernel_unified_attention_decode_2h_repr)
+def kernel_unified_attention_decode_2h(
+    segm_output_ptr,  # [num_seqs, num_query_heads, NUM_SEGMENTS_PER_SEQ, 64] fp32
+    segm_max_ptr,  # [num_seqs, num_query_heads, NUM_SEGMENTS_PER_SEQ] fp32
+    segm_expsum_ptr,  # [num_seqs, num_query_heads, NUM_SEGMENTS_PER_SEQ] fp32
+    query_ptr,  # [num_seqs, num_query_heads, 64], one decode token per seq
+    key_cache_ptr,  # [num_blks, 64, num_kv_heads, 64] fp8, contiguous
+    value_cache_ptr,  # [num_blks, 64, num_kv_heads, 64] fp8, contiguous
+    sink_ptr,  # [num_query_heads] or None
+    block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
+    seq_lens_ptr,  # [num_seqs]
+    scale,  # float32
+    q_descale_ptr,
+    k_descale_ptr,
+    v_descale_ptr,
+    num_query_heads: tl.constexpr,
+    block_table_stride: tl.int64,
+    query_stride_0: tl.int64,
+    query_stride_1: tl.int64,
+    stride_k_cache_0: tl.int64,
+    stride_k_cache_1: tl.int64,
+    stride_v_cache_0: tl.int64,
+    stride_v_cache_1: tl.int64,
+    NUM_SEGMENTS_PER_SEQ: tl.constexpr,
+    USE_SINKS: tl.constexpr,
+    IS_Q_FP8: tl.constexpr,
+):
+    """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
+
+    BLOCK_M is 16 = 8 query heads x 2 KV heads, so no row is padding. QK runs against both
+    heads' K at once through a block-diagonal Q (zeros outside each row's own head half);
+    PV accumulates [16, 128] and each row keeps its own head's half. Writes the same split
+    partials as kernel_unified_attention with GRID_3D (split KV only), so the same reduce follows.
+    """
+    HD: tl.constexpr = 64
+    TILE: tl.constexpr = 64
+    # split KV only: the reduce normalises (the wrapper routes NUM_SEGMENTS > 1 here)
+    tl.static_assert(NUM_SEGMENTS_PER_SEQ > 1)
+    pair_idx = tl.program_id(0)
+    seq_idx = tl.program_id(1)
+    segm_idx = tl.program_id(2)
+    RCP_LN2 = 1.4426950408889634
+    qk_scale = scale * RCP_LN2
+
+    seq_len = tl.load(seq_lens_ptr + seq_idx)
+    tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE)
+    segm_tile_start = segm_idx * tiles_per_segment
+    if segm_tile_start * TILE >= seq_len:
+        return
+    num_tiles = cdiv_fn(seq_len, TILE)
+    tile_end = tl.minimum(segm_tile_start + tiles_per_segment, num_tiles)
+
+    offs_m = tl.arange(
+        0, 16
+    )  # row m: query head 16 * pair_idx + m, KV head 2 * pair_idx + m // 8
+    offs_d2 = tl.arange(
+        0, 2 * HD
+    )  # both heads' dims, head-major: column c = (c // 64, c % 64)
+    offs_t = tl.arange(0, TILE)
+    q_head = pair_idx * 16 + offs_m
+
+    # block-diagonal Q [16, 128]: row m holds its query in its own KV head's 64 columns
+    own = (offs_d2[None, :] // HD) == (offs_m[:, None] // 8)
+    q_off = (
+        seq_idx * query_stride_0
+        + q_head[:, None] * query_stride_1
+        + (offs_d2[None, :] % HD)
+    )
+    Q = tl.load(query_ptr + q_off, mask=own, other=0.0)
+
+    if USE_SINKS:
+        if segm_idx == 0:
+            M = tl.load(sink_ptr + q_head).to(tl.float32) * RCP_LN2
+        else:
+            M = tl.full([16], float("-inf"), dtype=tl.float32)
+    else:
+        M = tl.full([16], float("-inf"), dtype=tl.float32)
+    L = tl.full([16], 1.0, dtype=tl.float32)
+    acc = tl.zeros([16, 2 * HD], dtype=tl.float32)
+
+    if q_descale_ptr is not None:
+        qk_scale = qk_scale * tl.load(q_descale_ptr)
+    if k_descale_ptr is not None:
+        qk_scale = qk_scale * tl.load(k_descale_ptr)
+    out_factor: tl.float32 = 1.0
+    if v_descale_ptr is not None:
+        out_factor = tl.load(v_descale_ptr)
+
+    # in-page offsets of the two heads (adjacent in NHD: 128 contiguous bytes a token)
+    kv_head0 = pair_idx * 2
+    k_off_page = (
+        kv_head0 * HD + offs_d2[:, None] + offs_t[None, :] * stride_k_cache_1
+    )  # [128, 64]
+    v_off_page = (
+        kv_head0 * HD + offs_t[:, None] * stride_v_cache_1 + offs_d2[None, :]
+    )  # [64, 128]
+    block_table_offset = seq_idx * block_table_stride
+
+    for j in range(segm_tile_start, tile_end):
+        page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
+        K = tl.load(
+            key_cache_ptr + page * stride_k_cache_0 + k_off_page, cache_modifier=".cg"
+        ).to(Q.dtype)
+        V = tl.load(
+            value_cache_ptr + page * stride_v_cache_0 + v_off_page, cache_modifier=".cg"
+        ).to(Q.dtype)
+        S = qk_scale * tl.dot(Q, K)  # [16, 64]
+        if (j + 1) * TILE > seq_len:
+            S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
+        m_j = tl.maximum(M, tl.max(S, axis=1))
+        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+        P = tl.math.exp2(S - m_j[:, None])
+        l_j = tl.sum(P, axis=1)
+        alpha = tl.math.exp2(M - m_j)
+        acc = acc * alpha[:, None]
+        L = L * alpha + l_j
+        M = m_j
+        acc = tl.dot(P.to(V.dtype), V, acc=acc)  # [16, 128]
+
+    acc = acc * out_factor
+    # keep each row's own head half: [16, 2, 64] -> [16, 64]
+    acc3 = tl.reshape(acc, (16, 2, HD))
+    sel = tl.arange(0, 2)[None, :, None] == (offs_m // 8)[:, None, None]
+    out = tl.sum(tl.where(sel, acc3, 0.0), axis=1)
+    offs_d = tl.arange(0, HD)
+    segm_output_offset = (
+        seq_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HD)
+        + q_head[:, None] * (NUM_SEGMENTS_PER_SEQ * HD)
+        + segm_idx * HD
+        + offs_d[None, :]
+    )
+    tl.store(segm_output_ptr + segm_output_offset, out)
+    segm_offset = (
+        seq_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
+        + q_head * NUM_SEGMENTS_PER_SEQ
+        + segm_idx
+    )
+    tl.store(segm_max_ptr + segm_offset, M)
+    tl.store(segm_expsum_ptr + segm_offset, L)
 
 
 _reduce_segments_repr = make_kernel_repr(

@@ -289,8 +289,9 @@ an arch that runs the GQA decode kernel needs the `v1_w_dot` entry.
 `get_unified_attention_config(op, params, backend)` in
 `utils/unified_attention_utils.py` reads
 `<arch>/<backend>/attention/unified_attention/DEFAULT.json`. The file has one
-table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
-`"schema"` that gives the axes of each table, in order.
+table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`, and on gfx1250
+Triton `attn_decode_2h`) and a `"schema"` that gives the axes of each table, in
+order.
 
 - A key has only the axes that it needs, joined by `.`, for example
   `D_LEQ_128.Q_LEQ_1.DT_fp8_fp8`. Each table has an `"any"` entry.
@@ -308,6 +309,42 @@ table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
   `DT_fp8_nvfp4` entry.
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
+
+Split-KV decode producers (Triton). `_select_triton_split_decode` picks the
+producer of a split-KV launch after the split is fixed and before its scratch
+is allocated. `kernel_unified_attention` (GRID_3D) takes every call that no
+specialised producer takes.
+
+- `attn_decode_2h` is the launch table of `kernel_unified_attention_decode_2h`
+  (two KV heads per program, GQA 8). Its schema axis is `DT`. gfx1250 ships one
+  `any` row: num_warps 1, num_stages 3, waves_per_eu 2, at every context length.
+- The section is the arch's opt-in. An arch whose triton `DEFAULT.json` has no
+  `attn_decode_2h` section never selects the producer
+  (`has_unified_attention_config`). Add the section only with measurements on
+  that arch.
+- The producer also needs what `decode_2h_supported` checks: all-decode with
+  more than one segment, GQA 8, head size 64, page = tile = 64, an even
+  KV-head count, plain NHD fp8 K/V, bf16 or fp8 Q, and no sliding window,
+  softcap, ALiBi, qq_bias or output scale.
+  Its batch must fit grid axis 1 (at most 65535 slots); larger batches use 3D.
+- `AITER_UA_DECODE_2H=0` turns the producer off. It is read at import.
+
+`attn_3d` launch keys (Triton). These keys change how the 3D kernel is launched,
+not what it stores. The wrapper pops them before the launch, and a row without
+them gets the default.
+
+- `KV_HEAD_FIRST: true` makes an all-decode launch use the grid
+  `(kv_heads, q_blocks, segments)` instead of `(q_blocks, kv_heads, segments)`.
+  Other launches ignore it. gfx1250 sets it on the head-dim <= 64 fp8-KV decode
+  rows (`D_LEQ_64.DT_{bf16,fp8}_fp8.Q_LEQ_1`).
+  Batches above 65535 slots keep the default grid because axis 1 cannot hold them.
+- `HOIST_KV_ADDR: true` computes the in-page K/V offsets once, outside the KV
+  loop, and adds one scalar page base per tile. The wrapper uses it only for
+  all-decode launches with a plain (not shuffled) NHD cache, no sliding window,
+  a tile equal to the page, and power-of-two head sizes. Other launches ignore
+  it. gfx1250 sets it on the same rows as `KV_HEAD_FIRST`.
+- gfx1250 Triton `attn_3d` rows do not set `SPLIT_UNMASKED_LOOP`: its 3D use
+  failed exact parity. `HOIST_KV_ADDR` only changes addresses and keeps the masked loop.
 
 ## Autotune
 

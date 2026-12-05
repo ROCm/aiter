@@ -169,6 +169,15 @@ In unified attention configs, flag:
 - A change to the `DT` fallback order (`DT_<q>_<k>_<v>`, `DT_<q>_<k>`,
   `DT_<q>_any`, `DT_any_<k>`, `any`) without an update to
   `configs/AGENTS.md#unified-attention` and `aiter/ops/triton/README.md`.
+- A new `attn_decode_2h` section on an arch without measurements there. The
+  section alone turns the two-KV-head decode producer on for that arch.
+- A change to `decode_2h_supported` without a matching rejection case in
+  `test_unified_attn_decode_two_heads_gate`.
+- An `attn_3d` launch key (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) on a row without
+  measurements, or a new key that the wrapper does not pop before the launch.
+- A change to the `HOIST_KV_ADDR` guard (all-decode, plain NHD, no window,
+  tile == page, power-of-two head sizes) without a parity case for the input it
+  newly admits.
 
 ## Configs: Python code
 
