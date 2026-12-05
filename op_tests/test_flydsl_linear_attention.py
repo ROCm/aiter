@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import sys
 from dataclasses import dataclass
 
 import pandas as pd
@@ -995,7 +996,7 @@ def test_flydsl_gdn_decode_varlen_validate_data_rejects_ragged_offsets():
 def main():
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning("FlyDSL GDR decode unsupported on %s; skipping", get_gfx())
-        return
+        return 0
 
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -1110,7 +1111,20 @@ def main():
         aiter.logger.warning(
             "%s: skipping the packed GDN decode/verify sweep (gfx950 only)", get_gfx()
         )
-        return
+        return 0
+
+    aiter.logger.info("FlyDSL GDN packed decode/verify: running correctness checks...")
+    status = pytest.main(
+        [__file__, "-q", "-p", "no:cacheprovider", "-k", "gdn_decode_varlen"]
+    )
+    if status != pytest.ExitCode.OK:
+        aiter.logger.error(
+            "FlyDSL GDN packed decode/verify: checks failed (pytest exit %s); "
+            "skipping perf sweep",
+            int(status),
+        )
+        return 1
+
     # The packed kernel takes bf16 q/k/v and state only; other -d entries are
     # covered by the GDR sweep above.
     gdn_dtypes = [dtype for dtype in args.dtype if dtype == dtypes.bf16]
@@ -1135,7 +1149,8 @@ def main():
         "FlyDSL GDN packed decode/verify summary (markdown):\n%s",
         pd.DataFrame(rows).to_markdown(index=False),
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
