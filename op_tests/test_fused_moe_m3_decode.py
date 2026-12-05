@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(
     reason="needs a gfx950 GPU",
 )
 
-from aiter import ActivationType, QuantType
+from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import fused_moe, moe_route_quant
 from aiter.ops.flydsl import fused_moe_m3_decode as m3
 from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_bench import (
@@ -544,6 +544,56 @@ def test_dropped_routes_contribute_nothing(case):
     want = integrated(x, L, zeroed, ids)
     assert torch.isfinite(got.float()).all()
     assert torch.equal(got, want)
+
+
+def _fmoe_routed(L, routed):
+    """fused_moe on a ``moe_route_quant`` result (as ``integrated_router``)."""
+    (xq, xs), (q8, s8), w, ids = routed
+    return fused_moe(
+        xq.view(dtypes.fp4x2),
+        L["w1"],
+        L["w2"],
+        w,
+        ids,
+        activation=ActivationType.Swiglu,
+        quant_type=QuantType.per_1x32,
+        w1_scale=L["w1_scale"],
+        w2_scale=L["w2_scale"],
+        a1_scale=xs,
+        swiglu_limit=7.0,
+        shared_a1=(q8, s8),
+        **shared_kw(L),
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("n", [8, 64, 128])
+def test_route_quant_pad_rows_route_as_zero_rows(n, dtype):
+    """``moe_route_quant(num_valid_rows=)`` at 8-128 rows (the tuned row's router config): the rows from the count
+    on, whatever they hold, give exactly the codes, scales and routes of zeroed rows, and the same MoE output; the
+    launches read the count on the device (no torch zero-fill)."""
+    L, (gate, bias), x = make_layer(), make_router(), make_x(n)
+    nv = torch.zeros(1, dtype=dtype, device=dev)
+    assert torch.equal(
+        integrated_router(x, L, gate, bias),
+        _fmoe_routed(L, moe_route_quant(x, gate, bias, SCALE, num_valid_rows=None)),
+    )
+    for valid in (1, n - 3, n):
+        nv.fill_(valid)
+        stale, zeroed = x.clone(), x.clone()
+        stale[valid:] = stale[valid:] * 50 + 7
+        if valid < n:
+            stale[valid, 7] = float("nan")
+            stale[-1, 9] = float("inf")
+        zeroed[valid:] = 0
+        got = moe_route_quant(stale, gate, bias, SCALE, num_valid_rows=nv)
+        want = moe_route_quant(zeroed, gate, bias, SCALE)
+        for g, w in zip(got[:2], want[:2]):
+            assert torch.equal(g[0], w[0]) and torch.equal(g[1], w[1]), valid
+        assert torch.equal(got[2], want[2]) and torch.equal(got[3], want[3]), valid
+        assert torch.equal(_fmoe_routed(L, got), _fmoe_routed(L, want)), valid
+    # a count the launches cannot read: None, the caller's fallback
+    assert moe_route_quant(x, gate, bias, SCALE, num_valid_rows=nv.cpu()) is None
 
 
 def test_route_quant_rejects_other_gates_without_building_layouts():

@@ -18,6 +18,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import T as _T
 
 from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
 
@@ -149,3 +150,25 @@ def _fmax3_abs(a, b, c):
             has_side_effects=False,
         )
     )
+
+
+def load_valid_rows(arg_valid):
+    """The pad-row bound of a ``masked`` kernel: the int32 at ``arg_valid`` on the device, read by the launch itself
+    (a CUDA-graph replay changes the value without re-running the host code). Rows from it on are pad rows.
+    """
+    vr = buffer_ops.create_buffer_resource_from_addr(arg_valid, num_records_bytes=4)
+    return fx.Int32(buffer_ops.buffer_load(vr, 0, vec_width=1, dtype=fx.Int32))
+
+
+def valid_rows_arg(x, num_valid_rows):
+    """``num_valid_rows`` as the int32 [1] view a ``masked`` kernel reads (an int64 by its low word: row counts
+    are < 2**31), None when it is not a one-element int32 / int64 tensor on x's device.
+    """
+    if not (
+        isinstance(num_valid_rows, torch.Tensor)
+        and num_valid_rows.numel() == 1
+        and num_valid_rows.dtype in (torch.int32, torch.int64)
+        and num_valid_rows.device == x.device
+    ):
+        return None
+    return num_valid_rows.reshape(1).view(torch.int32)[:1]

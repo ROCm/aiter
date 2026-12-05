@@ -815,8 +815,8 @@ def moe_route_quant(
     chain reads.
     ``router_weight_lines`` (``router_line_layout``) is built and cached from ``router_weight`` when omitted.
     ``num_valid_rows`` (a device int tensor of one element, e.g. a CUDA-graph bucket's real row count): the rows
-    from it on route and quantize as all-zero rows, whatever they hold (stale pad rows); at 449-512 rows inside the
-    router launch, at 8-128 rows by zeroing them first.
+    from it on route and quantize as all-zero rows, whatever they hold (stale pad rows): the router launches read
+    the count on the device and mask those rows' loads.
     """
     from aiter.ops.flydsl.fused_moe_m3_decode import router_lines
     from aiter.ops.flydsl.fused_moe_m3_mid import ROWS as MID_ROWS
@@ -852,13 +852,6 @@ def moe_route_quant(
     if not (ROWS[0] <= m <= ROWS[1]):
         # the internal router covers 1-128 rows, the expert chain behind this entry 8-128
         return None
-    if num_valid_rows is not None:
-        rows = torch.arange(m, device=hidden_states.device).view(m, 1)
-        hidden_states = torch.where(
-            rows < num_valid_rows.reshape(1, 1),
-            hidden_states,
-            torch.zeros((), dtype=hidden_states.dtype, device=hidden_states.device),
-        )
     cfg = None
     name = _decode_route_cfg_names(AITER_CONFIGS.AITER_CONFIG_SHARED_FMOE_FILE).get(
         (get_gfx_runtime(), get_cu_num(), get_padded_M(m), 6144, 768, 128, 4)
@@ -881,6 +874,7 @@ def moe_route_quant(
         correction_bias,
         routed_scaling_factor,
         cfg,
+        num_valid_rows,
     )
 
 
