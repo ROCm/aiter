@@ -116,7 +116,9 @@ def _chain(x, lg, routed):
     ss13, ss2 = decode_small.shared_scale_layouts(
         lg["shared_w1_scale"].clone(), lg["shared_w2_scale"].clone()
     )
-    s13 = decode_small.routed_w13_scale_layout(w1_scale.view(torch.uint8))
+    s13 = decode_small.routed_w13_scale_layout(
+        w1_scale.view(torch.uint8).view(E, 2 * I, H // 32)
+    )
     plan = gemms.get_plan(n, decode_small.small_cfg(n)[0].to_tiles(), w13_split=True)
     u = lambda t: t.view(torch.uint8).view(-1)
     slots, shared = gemms.decode_expert_gemms(

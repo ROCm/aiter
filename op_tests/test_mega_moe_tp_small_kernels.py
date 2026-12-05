@@ -245,7 +245,7 @@ def test_router_launch_with_input_quant(n, pad):
     )
     ptrs = (t.data_ptr() for t in (xp, w, p))
     outs = (t.data_ptr() for t in (q4, s4, q8, s8))
-    run_on_device(exe, x.device, *ptrs, n, xp.stride(0), *outs)
+    run_on_device(exe, x.device, *ptrs, n, xp.stride(0), *outs, 0)  # no pad-row bound
     _check_partials(p, x, w)
     _check_quant(x, q4, s4, q8, s8)
 
