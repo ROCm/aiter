@@ -112,7 +112,10 @@ def ep_mega_small_kernel(
     E_GLOBAL = NPES * E_LOCAL
     CAP = TMAX
     ROWS = E_LOCAL * CAP  # fixed-slot rows of a rank
-    ROWV = tuple(r for r in (16, 32, 64) if r <= BM)
+    # row variants of a unit (the smallest one its rows fit): 48 for the experts just
+    # past 32 rows (DeepSeek-V4.1-Flash on 8 ranks, uniform routing, 256 / 384 rows per
+    # rank on MI300X: 7-8% faster than 16 / 32 / 64)
+    ROWV = tuple(r for r in (16, 32, 48, 64) if r <= BM)
     MAXT = small_max_tiles(TOPK, TMAX, BM, E_LOCAL)
     A2_ROWS = MAXT * BM
     CH = H // 1024  # producer: 1 KB fp8 chunks of a row, 16 B per lane

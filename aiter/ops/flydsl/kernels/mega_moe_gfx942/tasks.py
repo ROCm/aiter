@@ -139,12 +139,14 @@ def gemm1_task(
     split,
     done,
     wide=False,
+    after_k=None,
 ):
     """gemm1 of rows [row0, row0 + n_valid) on expert ``e``, inter cols [nb NI, (nb + 1)
     NI) (``wide``: a2 from row0's 64-bit base). A: ``a_src()`` -> (address, bytes), row
     r's 16 B units at ``row_base16(r)``; x scales: ``scale_src()``, row r's at
     ``srow_of(r)``. ``wait()``: before the A loads; ``split``: ratio loads before, their
-    stores after the first A tile's loads; ``done()``: wave 0 once a2 is written."""
+    stores after the first A tile's loads; ``done()``: wave 0 once a2 is written;
+    ``after_k()``: right after the K loop (the task waits for nothing more)."""
     tx, lane, wave, lane_div_16, lane_mod_16 = thread
     H, I, BM, G1N, G2N = k.H, k.I, k.BM, k.G1N, k.G2N
     N2 = 2 * I
@@ -277,6 +279,8 @@ def gemm1_task(
         acc = core(
             R, row_base16, _group_hook(k, acc_rows), pre_a=pre_a, post_a=ratios_post
         )
+        if const_expr(after_k is not None):
+            after_k()
         epilogue(R, acc)
         rocdl.s_waitcnt(vmcnt=0)  # a2 written through
         gpu.barrier()
@@ -307,12 +311,14 @@ def gemm2_task(
     scatter,
     lgkm_wait=False,
     raw_scales=False,
+    after_k=None,
 ):
     """gemm2 of a2 rows [row0, row0 + n_valid) on expert ``e``, out cols [nb NO, (nb +
     1) NO): A as gemm1_task's, scales ``a["a2s"]``. ``before(R)``: first in pre_a, ->
     data for ``weights(R, data, mi)`` (the route weights of this lane's rows of 16-row
     block mi) and ``scatter(R, data)`` (sends the bf16 LDS tile [R, NO]); ``wait`` /
-    ``split``: as gemm1_task's; ``raw_scales``: _ratio_store's ``raw``."""
+    ``split``: as gemm1_task's; ``raw_scales``: _ratio_store's ``raw``; ``after_k()``:
+    right after the K loop."""
     tx, lane, wave, lane_div_16, lane_mod_16 = thread
     H, I, BM, G2N, NO, NOW, NC2 = k.H, k.I, k.BM, k.G2N, k.NO, k.NOW, k.NC2
     col0 = nb * NO + wave * NOW
@@ -403,6 +409,8 @@ def gemm2_task(
         acc = core(
             R, row_base16, _group_hook(k, acc_rows), pre_a=pre_a, post_a=ratios_post
         )
+        if const_expr(after_k is not None):
+            after_k()
         epilogue(R, acc, data[0])
 
     _dispatch_rows(k.ROWV, [n_valid <= fx.Int32(r) for r in k.ROWV[:-1]], run_rows)

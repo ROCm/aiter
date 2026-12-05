@@ -30,7 +30,10 @@ from .tasks import NI, NW, gemm1_task, gemm2_task, task_context, task_thread
 
 BLOCK_M = 128
 ARB = 128  # A bytes per row per K tile (one 128-K group)
-ROWV = (32, 64, 128)  # row variants of a task (the smallest one its rows fit)
+# row variants of a task (the smallest one its rows fit): every 16 rows, so that a
+# block's MFMA work follows its rows (DeepSeek-V4.1-Flash, uniform routing, 256 to 1024
+# rows per rank on MI300X: 1-13% faster than 32 / 64 / 128 rows)
+ROWV = (16, 32, 48, 64, 80, 96, 112, 128)
 NO = 256  # gemm2 out cols per task
 PF = 2  # W prefetch depth (K tiles)
 # The kernel's arguments: the W exponents (the tails of the scale tensors) last.
@@ -85,6 +88,20 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
         n_valid = _u(t.a["pSched"][SCHED_EXPECTED + block])
         return a, task_thread(t.tid, t.lane, t.wave), n_valid, block * BM, t.rows_cap
 
+    def next_ticket(t):
+        """(slot, after_k): ``after_k`` takes this workgroup's next ticket
+        (``t.prefetch_hook``) once the K loop is done, so that its atomic's latency
+        hides under the epilogue; the slot keeps it past the row variants."""
+        slot = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Int32)
+        slot.store(Vec.filled(1, -1, fx.Int32))
+        hook, holder = t.prefetch_hook()
+
+        def after_k():
+            hook()
+            slot.store(Vec.from_elements([holder[-1]], fx.Int32))
+
+        return slot, after_k
+
     @flyc.jit
     def gemm1(t, block, nb, e):
         a, th, n_valid, bx_m, rows_cap = task(t, block)
@@ -110,6 +127,7 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
             done_at = (SCHED_EXPECTED + t.a["num_blocks"] + block) * 4
             lane0_add(t.lane, t.sched + fx.Int64(done_at), 1)
 
+        taken, after_k = next_ticket(t)
         gemm1_task(
             t.state,
             a,
@@ -133,8 +151,9 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
             split=False,
             done=done,
             wide=wide,
+            after_k=after_k,
         )
-        return fx.Int32(-1)
+        return fx.Int32(taken.load()[0])
 
     @flyc.jit
     def gemm2(t, block, nb, e):
@@ -193,6 +212,7 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
                             syncscope="agent",
                         )
 
+        taken, after_k = next_ticket(t)
         gemm2_task(
             t.state,
             a,
@@ -214,8 +234,9 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
             weights=weights,
             scatter=scatter,
             raw_scales=True,
+            after_k=after_k,
         )
-        return fx.Int32(-1)
+        return fx.Int32(taken.load()[0])
 
     return SimpleNamespace(
         name=(
@@ -249,6 +270,7 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
         gate_tiles=m.gate_tiles,
         down_tiles=m.down_tiles,
         setup=m.setup,
+        prefetch=True,
         small_chunks=True,
         attrs=NO_PACKED_FP32,
         wide=wide,
