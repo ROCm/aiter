@@ -2762,6 +2762,19 @@ void dynamic_per_group_scaled_quant_fp4(aiter_tensor_t& out,         // [..., d]
         /* of 4 or 8 waves, and defined for a one-wave group (BLOCK_SIZE is parenthesized on purpose). */              \
         const int tg_per_cu = max_warp_per_simd * 4 * opus::get_warp_size() / (BLOCK_SIZE);                            \
         int grid_size = enable_ps ? tg_per_cu * cu_num : rows;                                                         \
+        /* One-wave groups, more rows than about 2 groups a SIMD: launching a group for every row costs */             \
+        /* more than letting part of the groups take a second row. Launch a whole number of groups a */                \
+        /* SIMD (steps of 4 * cu_num), one step for every 7 * cu_num rows (at most 1.75 rows a group, */               \
+        /* the first groups launched take the extra row), not below 2 a SIMD for 8 elements a thread */                \
+        /* and 3 for 16 (measured on gfx950; below that one group a row is as fast or faster). */                      \
+        if(enable_ps && (BLOCK_SIZE) == OneWaveBlockSize)                                                              \
+        {                                                                                                              \
+            const int tg_step = 4 * cu_num;                                                                            \
+            const int row_step = 7 * cu_num;                                                                           \
+            const int min_steps = (THREAD_DATA) <= 8 ? 2 : 3;                                                          \
+            const int steps = (rows + row_step - 1) / row_step;                                                        \
+            grid_size = std::min(grid_size, std::max(steps, min_steps) * tg_step);                                     \
+        }                                                                                                              \
         /* The kernel splits its rows over num_tg groups: groups past the row count get no row, so do */               \
         /* not launch them. Not when the row count comes from device memory (num_rows) or for calls */                 \
         /* with a hash: those keep the launch they had. */                                                             \
