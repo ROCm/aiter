@@ -31,10 +31,23 @@ here. Update this file in the same change as any behaviour change.
    keeps `num_stages` 1 only for a vector `BLOCK_SIZE_N`. Pruning is: the
    shape filters, `should_skip_generic`, `exceeds_lds` and `exceeds_registers` (fp32 accumulator per
    thread above `MAX_ACC_PER_THREAD`: 512 on gfx1250, 256 elsewhere) in `space.py`, then the kernel's own
-   `should_skip(config)`. Every rule returns True to reject; `build_space` reads as separate
+   `should_skip(config)`. Every rule returns True to reject; `prune` reads as separate
    `if ...: continue` checks. When the kernel rejects every tile that fits the shape, `build_space`
    allows block sizes above the shape for that M (`oversized_tiles_allowed` in the plan). `gluon_candidates` is only for a key whose meaning differs under
    gluon (gfx950 a8w8 blockscale `num_stages` is `NUM_STAGES`, at least 2).
+   `bound_class` classifies every shape against the ridge point of `PEAKS` (memory bound below
+   it, near compute bound up to `RIDGE_MARGIN` 1.5 times it, compute bound above that), and a
+   classified shape is narrowed further (near compute bound: the compute rules without the
+   BLOCK_SIZE_M floor and the waves_per_eu cap): compute bound by the `COMPUTE_BOUND_*` constants in the shape
+   filters, memory bound by the `MEMORY_BOUND_*` constants (num_warps in the shape filters,
+   then `drop_shallow_buffers` and the `num_tiles` rule after the per-config rules, so that
+   neither empties a space). The intensity uses the HBM widths (`hbm_bits`), and `num_tiles`
+   counts the workgroups that do work (cluster CTAs, the wrapper's splits through `split_count`).
+   A kernel whose HBM traffic, cluster tiles or split count differ from the defaults declares
+   them in its `@kernel`. Only an arch without `PEAKS` keeps the full space. Change these rules only
+   together with the README table. The BLOCK_SIZE_K cap is next_pow2 of the logical K (the fp4
+   kernels count BLOCK_SIZE_K in elements too); the oversized-tile retry lifts it. kpack is
+   pinned outside gfx942.
 4. Results always install into the plain folder, `resolve_config_dir(..., cu_num=None)`, or with
    `--cu-dir` into the `<cu_num>cu/` tree of the device's CU count (`space.config_tree`), which
    must already have its own `DEFAULT.json`; the tuner never writes one. No export directory, no
@@ -86,7 +99,11 @@ here. Update this file in the same change as any behaviour change.
 
 One function in `kernels.py`, decorated with `@kernel(config_name, ...)`: `config_name` exactly as
 the kernel's `_get_config` passes it, `dims` (`("B", "M", "N", "K")` for batched), `bits` (A and B
-element widths as they sit in LDS, scales not counted), `cta_split` when a key such as
+element widths as they sit in LDS, scales not counted), `hbm_bits` (A, B and C widths in HBM)
+when they are not `bits` and a 16-bit C (int4 weights, an fp32 atomic output), `split_count`
+when fewer K splits do work than the config asks (`get_splitk` in the fp4 wrappers,
+`compute_splitk_params`; a NUM_KSPLIT that the wrapper ignores or leaves idle goes in
+`should_skip`), `cta_split` when a key such as
 `num_ctas` makes `BLOCK_SIZE_M/N` a cluster tile (returns how the kernel splits it, so the LDS
 and register checks and `should_skip` judge one CTA's share), `vector_tiles=True` when a path
 without `tl.dot` takes `BLOCK_SIZE_M/N` below 8 (the `gemm_a16w32` fp32 FMA kernel), `gluon_archs` / `gluon_default_archs` /
