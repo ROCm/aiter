@@ -2267,6 +2267,10 @@ def fused_moe_run_stage2(
             kwargs["inter_dim"] = _scaled_dim(
                 config["inter_dim"], a2.shape[-1], inputs.a2.shape[-1]
             )
+            # The config's padding describes stage 1's a2, not this one:
+            # stage 2 reads all of the replacing a2.
+            if config.get("inter_dim_pad"):
+                kwargs["inter_dim_pad"] = 0
     token_num, dtype, device = moe_buf.shape[0], moe_buf.dtype, moe_buf.device
     model_dim = w2_.shape[1]
     if out is not None and bytes_overlap(out, a2_):
@@ -4010,6 +4014,7 @@ def get_2stage_cfgs(
                 activation=activation,
                 inter_dim_pad=intermediate_pad,
                 model_dim_pad=hidden_pad,
+                stage2_skips_inter_pad=is_flydsl2_layout,
             )
         else:
             stage1_func = functools.partial(
@@ -4033,6 +4038,7 @@ def get_2stage_cfgs(
                 model_dim=model_dim,
                 inter_dim=inter_dim,
                 num_experts=expert,
+                inter_dim_pad=intermediate_pad,
             )
         elif is_flydsl2:
             stage2_func = functools.partial(
@@ -4927,6 +4933,10 @@ def fused_moe_2stages(
     if stage1_func is _flydsl_stage1_wrapper:
         extra_stage1_args["situ_beta"] = config_situ_beta
         extra_stage1_args["situ_linear_beta"] = config_situ_linear_beta
+        if _stage2_override is not None:
+            # fused_moe_run_stage2's per-slot path and a replaced a2 read the
+            # padding columns, so the staged API keeps writing them.
+            extra_stage1_args["stage2_skips_inter_pad"] = False
     elif stage1_func is _mxfp4_a4w4_stage1_fw:
         # MXMOE's activation comes from its name and betas enter its compile key.
         extra_stage1_args["situ_beta"] = config_situ_beta
