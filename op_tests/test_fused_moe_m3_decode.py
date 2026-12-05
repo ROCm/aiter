@@ -5,14 +5,11 @@ public ``fused_moe`` interface (``shared_folded=True``, the ``flydsl_m3decode`` 
 ``tuned_shared_fmoe.csv``) and the router entry ``moe_route_quant``.
 
 * tests: the integrated path is bit-identical to calling the chain ops directly (``route_quant_small`` +
-  ``decode_expert_gemms`` + ``moe_slots_shared_reduce``) for every row count and for the tiling configs the tuner
-  enumerates; the re-laid scales match a logical reference; a missing row and an out-of-contract request fail closed.
+  ``decode_expert_gemms`` + ``moe_slots_shared_reduce``) for every row count and for the tiling configs
+  ``expert_candidates`` lists; the re-laid scales match a logical reference; a missing row and an out-of-contract request fail closed.
   ``test_matches_logical_reference`` is the independent end-to-end check: weights and scales (non-constant, routed
   and shared) go through the production shuffle helpers and the output is compared with an fp32 torch model of the
   logical tensors, so a wrong scale re-layout or weight interpretation fails it.
-* ``python op_tests/test_fused_moe_m3_decode.py``: the layer timing table (CUDA-graph replay median, cold weights,
-  ABAB) of the public path (gate GEMM + topk_gating + 2-stage fused_moe + shared MXFP8 MLP), the integrated path with
-  the public router, with the fused router entry, and the chain ops called directly.
 """
 
 import pytest
@@ -88,7 +85,7 @@ def test_integrated_matches_chain(n):
 
 @pytest.mark.parametrize("n", ROWS)
 def test_expert_configs_are_bit_identical(n):
-    """Every tiling the tuner may pick keeps the K order: same bits as the default tiling."""
+    """Every candidate tiling keeps the K order: same bits as the default tiling."""
     L, (gate, bias), x = make_layer(), make_router(), make_x(n)
     lines = router_line_layout(gate)
     ref, _, _ = chain_direct(x, L, gate, lines, bias)
@@ -104,7 +101,7 @@ def test_expert_configs_are_bit_identical(n):
 
 @pytest.mark.parametrize("n", ROWS)
 def test_router_configs_pick_the_same_routes(n):
-    """Every router config the tuner may pick routes like the default: same experts; weights within fp32
+    """Every candidate router config routes like the default: same experts; weights within fp32
     rounding of a different split-K sum order."""
     (gate, bias), x = make_router(), make_x(n)
     lines = router_line_layout(gate)
@@ -440,6 +437,37 @@ def test_prequantized_codes_keep_their_encoding():
         _fmoe16(
             L, w, ids, q4.view(torch.float8_e4m3fn), a1_scale=s4, shared_a1=(q8, s8)
         )
+
+
+def test_prequantized_operands_are_checked_before_the_launch():
+    """a1_scale without shared_a1, and prequantized operands of the wrong size, layout or device, are refused by
+    the request check (NotImplementedError), not left to an assert in the launch."""
+    L, (gate, bias), x = make_layer(), make_router(), make_x(16)
+    (q4, s4), (q8, s8), w, ids = moe_route_quant(x, gate, bias)
+    with pytest.raises(NotImplementedError):
+        _fmoe16(L, w, ids, x, a1_scale=s4)
+    for bad in (
+        dict(a1_scale=s4[:-1].contiguous(), shared_a1=(q8, s8)),
+        dict(a1_scale=s4, shared_a1=(q8[:-1].contiguous(), s8)),
+        dict(
+            a1_scale=s4, shared_a1=(q8, s8[:, ::2])
+        ),  # right dtype, not contiguous, wrong size
+        dict(a1_scale=s4.cpu(), shared_a1=(q8, s8)),
+    ):
+        with pytest.raises(NotImplementedError):
+            _fmoe16(L, w, ids, q4, **bad)
+
+
+def test_route_quant_declines_a_shape_without_a_tuned_row(monkeypatch):
+    """No decode-chain row for the shape in the tuned table: None (fused_moe(shared_folded=True) would refuse the
+    codes), so a caller selects its fallback before launching anything."""
+    import aiter.fused_moe as fm
+
+    gate, bias = make_router()
+    x = make_x(16)
+    assert moe_route_quant(x, gate, bias) is not None
+    monkeypatch.setattr(fm, "_decode_route_cfg_names", lambda path: {})
+    assert moe_route_quant(x, gate, bias) is None
 
 
 def test_shared_folded_rejects_unsupported_clamp_and_bad_output():

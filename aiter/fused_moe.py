@@ -780,7 +780,8 @@ def moe_route_quant(
     and tile of the tuned ``kernelName2`` row.
 
     Returns ``((fp4 codes, e8m0), (fp8 codes, e8m0), topk_weight, topk_ids)``, or None outside the covered inputs
-    (another row count, gate, dtype or device, or no decode-chain row for the shape in the tuned table): a non-None result is a request the folded chain accepts, so a caller
+    (another row count, gate, dtype or device, or no decode-chain row for the shape in the tuned table): a non-None result is a request the folded chain accepts
+    (with the tuned table in use: ``AITER_BYPASS_TUNE_CONFIG`` makes ``fused_moe`` refuse every shared-folded call), so a caller
     can select its fallback on None.
     Pass the first as ``hidden_states`` / ``a1_scale`` and the second as ``shared_a1`` of ``fused_moe``.
     ``router_weight_lines`` (``router_line_layout``) is built and cached from ``router_weight`` when omitted.
