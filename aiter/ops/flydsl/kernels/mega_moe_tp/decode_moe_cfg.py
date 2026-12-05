@@ -3,9 +3,9 @@
 """Tuning configs and kernel names of the decode-shape (8-128 row) MoE chain: E128 top-4, H6144 / I768, MXFP4
 routed experts plus an MXFP8 shared expert (MiniMax-M3.1 at TP4).
 
-Every knob the chain's kernels take is a field here, not a per-row-count table: the fmoe tuner enumerates
-``expert_candidates`` / ``router_candidates``, times them through ``fused_moe``, and writes the winner's *name* into
-a tuned CSV row; ``fused_moe`` and the router entry parse the name back. The default configs reproduce the former
+Every knob the chain's kernels take is a field here, not a per-row-count table: a tuned CSV row carries the
+config's *name*, which ``fused_moe`` and the router entry parse back (``expert_candidates`` / ``router_candidates``
+list the configs worth timing). The default configs reproduce the former
 hard-coded per-row-count tiers, so a shape without a row runs exactly what it ran before.
 
 * ``ExpertCfg`` (the whole-graph implementation ``impl__flydsl_m3decode__<name>`` of ``kernelName1``): the routed /
@@ -142,20 +142,10 @@ _EXPERT_AXES = {
 }
 
 
-def expert_candidates(n: int, full: bool = False) -> list:
-    """Configs for ``n`` rows, the default first. Staged by default (the default plus every one-knob change, ~15
-    configs); ``full`` is the cross product of the axes (several hundred; for an overnight sweep).
-    """
+def expert_candidates(n: int) -> list:
+    """Configs for ``n`` rows, the default first: the default plus every one-knob change (~15 configs)."""
     base = ExpertCfg.default(n)
     out = [base]
-    if full:
-        import itertools
-
-        for vals in itertools.product(*_EXPERT_AXES.values()):
-            cfg = ExpertCfg(*vals)
-            if cfg.legal() and cfg not in out:
-                out.append(cfg)
-        return out
     for axis, values in _EXPERT_AXES.items():
         for v in values:
             cfg = replace(base, **{axis: v})
@@ -296,10 +286,10 @@ def router_partials_default(m: int) -> RouterCfg:
 _ROUTER_SPLITS = ((8, 64), (16, 64), (16, 128), (24, 64), (32, 64), (48, 64), (48, 128))
 
 
-def router_candidates(m: int, full: bool = False) -> list:
-    """Router configs for ``m`` rows (default first). Staged: the default plus one-knob changes (split-K / block-K
-    pairs, waves, n-blocks per workgroup, quant placement, x_direct, and the direct / lines kernels where they
-    apply); ``full``: the cross product."""
+def router_candidates(m: int) -> list:
+    """Router configs for ``m`` rows (default first): the default plus one-knob changes (split-K / block-K pairs,
+    waves, n-blocks per workgroup, quant placement, x_direct, and the direct / lines kernels where they apply).
+    """
     base = RouterCfg.default(m)
     out = [base]
 
@@ -308,25 +298,15 @@ def router_candidates(m: int, full: bool = False) -> list:
             out.append(cfg)
 
     nb = base if base.kind == "nblocks" else RouterCfg("nblocks", 48, 64, 2, 1, 0)
-    if full:
-        # every legal (split_k, block_k): the split-K factor is a tuning field, so none is skipped
-        for s in range(8, 97, 8):
-            for bk in (32, 64, 96, 128):
-                for w in (2, 4, 8):
-                    for nbw in (1, 2, 4, 8):
-                        for q in (0, 1, 2):
-                            for xd in (False, True):
-                                add(RouterCfg("nblocks", s, bk, w, nbw, q, xd))
-    else:
-        for s, bk in _ROUTER_SPLITS:
-            add(replace(nb, split_k=s, block_k=bk))
-        for w in (2, 4, 8):
-            add(replace(nb, waves=w))
-        for nbw in (1, 2, 4, 8):
-            add(replace(nb, nbw=nbw))
-        for q in (0, 1, 2):
-            add(replace(nb, quant=q))
-        add(replace(nb, x_direct=not nb.x_direct))
+    for s, bk in _ROUTER_SPLITS:
+        add(replace(nb, split_k=s, block_k=bk))
+    for w in (2, 4, 8):
+        add(replace(nb, waves=w))
+    for nbw in (1, 2, 4, 8):
+        add(replace(nb, nbw=nbw))
+    for q in (0, 1, 2):
+        add(replace(nb, quant=q))
+    add(replace(nb, x_direct=not nb.x_direct))
     add(RouterCfg("direct", 48, 64))
     add(RouterCfg("lines", 48, 64))
     return out

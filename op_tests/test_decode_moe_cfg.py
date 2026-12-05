@@ -42,22 +42,6 @@ def test_candidates_start_with_default_and_are_unique_and_legal(n):
     assert all(c.fits(n) and RouterCfg.parse(c.name()) == c for c in rc)
     # the split-K factor is a tuning field: more than the default's is enumerated
     assert len({c.split_k for c in rc}) > 1
-    assert len(expert_candidates(n, full=True)) > len(ec)
-    assert len(router_candidates(n, full=True)) > len(rc)
-
-
-def test_split_k_candidates_cover_every_legal_factor():
-    """The full enumeration skips no legal (split_k, block_k) pair at 64 rows."""
-    pairs = {(c.split_k, c.block_k) for c in router_candidates(64, full=True)}
-    legal = {
-        (s, bk)
-        for s in range(8, 97, 8)
-        for bk in (32, 64, 96, 128)
-        for nbw in (1, 2, 4, 8)
-        for w in (2, 4, 8)
-        if RouterCfg("nblocks", s, bk, w, nbw, 0).fits(64)
-    }
-    assert legal == pairs and len(pairs) > 7
 
 
 @pytest.mark.parametrize(
@@ -139,4 +123,4 @@ def test_router_configs_must_fit_the_lds():
     assert not big.fits(32)
     assert RouterCfg.default(32).lds_bytes() <= LDS_LIMIT
     for m in ALL_ROWS:
-        assert all(c.lds_bytes() <= LDS_LIMIT for c in router_candidates(m, full=True))
+        assert all(c.lds_bytes() <= LDS_LIMIT for c in router_candidates(m))

@@ -767,18 +767,6 @@ def _decode_route_cfg_names(path: str) -> dict:
     return out
 
 
-_ROW_IDS: dict = {}
-
-
-def _row_ids(m: int, device: torch.device) -> torch.Tensor:
-    """[m, 1] row indices, built once per (rows, device): the pad-row mask then costs one kernel per call."""
-    key = (m, device)
-    ids = _ROW_IDS.get(key)
-    if ids is None:
-        ids = _ROW_IDS[key] = torch.arange(m, device=device).view(m, 1)
-    return ids
-
-
 @functools.lru_cache(maxsize=8)
 def _shared_fmoe_impl_names(path: str) -> dict:
     """{(gfx, cu_num, token, model_dim, inter_dim, expert, topk): kernelName1} of a shared-folded table's
@@ -817,10 +805,10 @@ def moe_route_quant(
     """Router entry in front of ``fused_moe(shared_folded=True)`` for the MiniMax-M3.1 decode shape (E128 top-4,
     H6144, 8-128 and 449-512 rows, the rows ``fused_moe(shared_folded=True)`` serves): router GEMM (fp32 gate, bf16x3), biased sigmoid top-4 with the routed scale folded into the
     weights, and the MXFP4 (routed) / MXFP8 (shared expert) input quant, in one or two launches, with the split-K
-    and tile of the tuned ``kernelName2`` row (the default tiers without one).
+    and tile of the tuned ``kernelName2`` row.
 
     Returns ``((fp4 codes, e8m0), (fp8 codes, e8m0), topk_weight, topk_ids)``, or None outside the covered inputs
-    (another row count, gate, dtype or device): a non-None result is a request the folded chain accepts, so a caller
+    (another row count, gate, dtype or device, or no decode-chain row for the shape in the tuned table): a non-None result is a request the folded chain accepts, so a caller
     can select its fallback on None.
     Pass the first as ``hidden_states`` / ``a1_scale`` and the second as ``shared_a1`` of ``fused_moe``.
     At 449-512 rows the FP8 scales come in the shared GEMMs' tiled layout (``fused_moe_m3_mid``), which only that
@@ -864,21 +852,15 @@ def moe_route_quant(
     if not (ROWS[0] <= m <= ROWS[1]):
         # the internal router covers 1-128 rows, the expert chain behind this entry 8-128
         return None
-    if num_valid_rows is not None:
-        rows = _row_ids(m, hidden_states.device)
-        hidden_states = torch.where(
-            rows < num_valid_rows.reshape(1, 1),
-            hidden_states,
-            torch.zeros((), dtype=hidden_states.dtype, device=hidden_states.device),
-        )
-    cfg = None
     name = _decode_route_cfg_names(AITER_CONFIGS.AITER_CONFIG_SHARED_FMOE_FILE).get(
         (get_gfx_runtime(), get_cu_num(), get_padded_M(m), 6144, 768, 128, 4)
     )
-    if name is not None:
-        cfg = RouterCfg.parse(name)
-        if not cfg.fits(m):
-            cfg = None
+    if name is None:
+        # no decode-chain row for this shape: ``fused_moe(shared_folded=True)`` would refuse the codes
+        return None
+    cfg = RouterCfg.parse(name)
+    if not cfg.fits(m):
+        cfg = None
     if (
         router_weight_lines is None
         and router_weight.is_contiguous()

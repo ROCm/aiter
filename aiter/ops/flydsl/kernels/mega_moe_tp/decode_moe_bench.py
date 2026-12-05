@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Operand builders and the four timed paths of the MiniMax-M3.1 decode MoE layer (E128 top-4, H6144 / I768), shared by
-``op_tests/test_fused_moe_m3_decode.py`` and the decode-chain fmoe tuner (``gemm_moe_tune.py --decode-chain``).
+"""Operand builders and reference paths of the MiniMax-M3.1 decode MoE layer (E128 top-4, H6144 / I768) for the op
+tests (``op_tests/test_fused_moe_m3_decode.py`` and the chain's other test files).
 
 Random bytes are valid operands in every kernel layout (they are permutations of the logical tensors), so the
 builders need no quantizer. Imports torch and the gfx950 kernels: GPU only.
 """
-
-import statistics
 
 import torch
 
@@ -146,81 +144,3 @@ def integrated_router(x, L, gate, bias):
         shared_a1=(q8, s8),
         **shared_kw(L),
     )
-
-
-def _swiglu_oai(gate_up):
-    g, u = gate_up[:, :I].float().clamp(max=7.0), gate_up[:, I:].float().clamp(
-        -7.0, 7.0
-    )
-    return (g * torch.sigmoid(1.702 * g) * (u + 1.0)).bfloat16()
-
-
-def public_path(x, L, gate_bf16, bias):
-    """What ATOM runs without ATOM_M3_DECODE_MOE: BF16 gate GEMM, topk_gating, the tuned 2-stage fused_moe, the
-    routed scale, and the shared expert as MXFP8 quant + GEMM + SwiGLU + quant + GEMM.
-    """
-    import aiter
-    from aiter import get_hip_quant
-    from aiter.ops.topk import topk_gating
-
-    n = x.shape[0]
-    logits = torch.nn.functional.linear(x, gate_bf16)
-    w = torch.empty(n, TOPK, dtype=torch.float32, device=dev)
-    ids = torch.empty(n, TOPK, dtype=torch.int32, device=dev)
-    topk_gating(w, ids, logits, bias, True, 1.0, score_func="sigmoid")
-    routed = fused_moe(
-        x,
-        L["w1"],
-        L["w2"],
-        w,
-        ids,
-        activation=ActivationType.Swiglu,
-        quant_type=QuantType.per_1x32,
-        w1_scale=L["w1_scale"],
-        w2_scale=L["w2_scale"],
-        swiglu_limit=7.0,
-    )
-    routed = routed * SCALE
-    quant = get_hip_quant(QuantType.per_1x32)
-    xq, xs = quant(x, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0)
-    gu = aiter.gemm_a8w8_mxfp8_bpreshuffle(
-        xq, L["shared_w1"].view(2 * I, H), xs, L["shared_w1_scale"], dtype=dtypes.bf16
-    )
-    h = _swiglu_oai(gu)
-    hq, hs = quant(h, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0)
-    sh = aiter.gemm_a8w8_mxfp8_bpreshuffle(
-        hq, L["shared_w2"].view(H, I), hs, L["shared_w2_scale"], dtype=dtypes.bf16
-    )
-    return routed + sh
-
-
-def integrated_public_router(x, L, gate_bf16, bias):
-    from aiter.ops.topk import topk_gating
-
-    n = x.shape[0]
-    logits = torch.nn.functional.linear(x, gate_bf16)
-    w = torch.empty(n, TOPK, dtype=torch.float32, device=dev)
-    ids = torch.empty(n, TOPK, dtype=torch.int32, device=dev)
-    topk_gating(w, ids, logits, bias, True, SCALE, score_func="sigmoid")
-    return integrated(x, L, w, ids)
-
-
-def graph_median_us(fn, sets, reps=30):
-    """Per-call time of ``fn(set)`` over cold-rotated weight sets, one captured graph replayed ``reps`` times."""
-    for s in sets:
-        fn(s)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for s in sets:
-            fn(s)
-    ev = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
-    ts = []
-    for _ in range(reps):
-        torch.cuda.synchronize()
-        ev[0].record()
-        graph.replay()
-        ev[1].record()
-        torch.cuda.synchronize()
-        ts.append(ev[0].elapsed_time(ev[1]) * 1000 / len(sets))
-    return statistics.median(ts)
