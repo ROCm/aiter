@@ -78,8 +78,17 @@ def test_tuned_rows_name_valid_configs():
         rows = list(csv.DictReader(fh))
     assert {int(r["token"]) for r in rows} >= {8, 16, 32, 64, 128}
     seen = set()
+    from aiter.ops.flydsl.fused_moe_m3_mid import IMPL_PREFIX
+    from aiter.ops.flydsl.fused_moe_m3_mid import ROWS as MID_ROWS
+
     for r in rows:
         n = int(r["token"])
+        if r["kernelName1"].startswith(IMPL_PREFIX):
+            # the 449-512 row chain's row (fused_moe_m3_mid): one fixed host, no router config
+            assert MID_ROWS[0] <= n <= MID_ROWS[1]
+            assert r["kernelName1"] == IMPL_PREFIX + "bm128"
+            assert not r["kernelName2"]
+            continue
         assert ROWS[0] <= n <= ROWS[1]
         key = tuple(
             r[k]
