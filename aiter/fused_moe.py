@@ -581,6 +581,7 @@ def moe_route_quant(
     correction_bias,
     routed_scaling_factor=2.0,
     router_weight_lines=None,
+    num_valid_rows=None,
 ):
     """Router entry of the MiniMax-M3.1 decode shape (E128 top-4,
     H6144, 8-128 rows): router GEMM (fp32 gate, bf16x3), biased sigmoid top-4 with the routed scale folded into the
@@ -592,6 +593,9 @@ def moe_route_quant(
     can select its fallback on None. The consumer of the two quantized inputs (the folded expert chain) arrives
     with the expert-chain PR.
     ``router_weight_lines`` (``router_line_layout``) is built and cached from ``router_weight`` when omitted.
+    ``num_valid_rows`` (a device int tensor of one element, e.g. a CUDA-graph bucket's real row count): the rows
+    from it on route and quantize as all-zero rows, whatever they hold (stale pad rows): the router launches read
+    the count on the device and mask those rows' loads.
     """
     from aiter.ops.flydsl.fused_moe_m3_decode import router_lines
     from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import ROWS
@@ -616,6 +620,8 @@ def moe_route_quant(
         router_weight_lines,
         correction_bias,
         routed_scaling_factor,
+        None,
+        num_valid_rows,
     )
 
 

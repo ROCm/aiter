@@ -25,6 +25,7 @@ from .decode_router_common import (
     _e8m0_even_e2m1,
     _fmax3_abs,
     _split3,
+    load_valid_rows,
 )
 from .decode_tile_primitives import _e8m0_fp8, _fp8
 
@@ -32,18 +33,26 @@ H, E = 6144, 128
 BLOCKS = H // 32  # 32-value groups per row
 
 
-def _dual_quant_group(i32_m, i32_sx, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk):
+def _dual_quant_group(
+    i32_m, i32_sx, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk, arg_valid=None
+):
     """One lane: 32-value group ``blk`` (row ``blk // BLOCKS``, group ``blk % BLOCKS``) of x (row stride
     ``i32_sx`` elements) -> MXFP4 (even e8m0) and MXFP8 codes and scales, ``router_topk_mxfp4_mxfp8_quant.py``'s
-    arithmetic op for op. The outputs are packed [m, ...]."""
+    arithmetic op for op. The outputs are packed [m, ...]. ``arg_valid`` (masked): the rows from the int32 it
+    points to on read zero x."""
     xr = buffer_ops.create_buffer_resource_from_addr(
         arg_x, num_records_bytes=fx.Int64(i32_m) * fx.Int64(i32_sx * 2)
     )
     row = blk // BLOCKS
     group = blk - row * BLOCKS
     x_dw = ((row * i32_sx) >> 1) + group * 16  # dword offset of the group
+    live = None if arg_valid is None else row < load_valid_rows(arg_valid)
     xv = [
-        Vec(buffer_ops.buffer_load(xr, x_dw + j * 4, vec_width=4, dtype=fx.Int32))
+        Vec(
+            buffer_ops.buffer_load(
+                xr, x_dw + j * 4, vec_width=4, dtype=fx.Int32, mask=live
+            )
+        )
         for j in range_constexpr(4)
     ]
     qr = buffer_ops.create_buffer_resource_from_addr(
@@ -103,10 +112,14 @@ def compile_router_gemm_nblocks(
     quant: int = 0,
     x_direct: bool = False,
     token_major: bool = False,
+    masked: bool = False,
 ):
     """``router_gemm.compile_router_gemm(16, ...)``'s chains: ``waves`` m-tile waves, ``nbw`` of the 8 n-blocks per
-    workgroup, ``quant`` 0 none, 1 appended, 2 prepended."""
+    workgroup, ``quant`` 0 none, 1 appended, 2 prepended. ``masked`` (with a quant): the quant workgroups read the
+    rows from ``*arg_valid`` (int32 on the device) on as zero; the GEMM workgroups are unchanged (the top-k launch
+    does not read those rows' partials)."""
     assert split_k % 8 == 0 and nbw in (1, 2, 4, 8) and quant in (0, 1, 2)
+    assert quant or not masked
     NW = NT = waves
     NB = MT = 16
     SUBK = 32
@@ -134,6 +147,7 @@ def compile_router_gemm_nblocks(
         + (f"_dual_quant{quant}" if quant else "")
         + ("_xd" if x_direct else "")
         + ("_token_partials" if token_major else "")
+        + ("_masked" if masked else "")
     )
 
     @fx.struct
@@ -161,21 +175,25 @@ def compile_router_gemm_nblocks(
         arg_s: fx.Int64,
         arg_q8: fx.Int64,
         arg_s8: fx.Int64,
+        arg_valid: fx.Int64,  # (masked) int32 [1]: the quant reads the rows from it on as zero
     ):
         tx, bid0 = fx.thread_idx.x, fx.block_idx.x
+        q_valid = None
+        if const_expr(masked):
+            q_valid = arg_valid
         n_router = (i32_m + (MT * NW - 1)) // (MT * NW) * (NBG * split_k)
         n_q = (i32_m * BLOCKS + (64 * NT * 8 - 1)) // (64 * NT * 8) * 8
         if const_expr(quant == 1) and bid0 >= n_router:
             blk = (bid0 - n_router) * (64 * NT) + tx
             if blk < i32_m * BLOCKS:
                 _dual_quant_group(
-                    i32_m, i32_sx, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk
+                    i32_m, i32_sx, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk, q_valid
                 )
         if const_expr(quant == 2) and bid0 < n_q:
             blk = bid0 * (64 * NT) + tx
             if blk < i32_m * BLOCKS:
                 _dual_quant_group(
-                    i32_m, i32_sx, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk
+                    i32_m, i32_sx, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk, q_valid
                 )
         bid = bid0 - n_q if const_expr(quant == 2) else bid0
         if (bid >= 0) & (bid < n_router):
@@ -387,6 +405,7 @@ def compile_router_gemm_nblocks(
         arg_s: fx.Int64,
         arg_q8: fx.Int64,
         arg_s8: fx.Int64,
+        arg_valid: fx.Int64,
         stream: fx.Stream,
     ):
         groups = (i32_m + (MT * NW - 1)) // (MT * NW)
@@ -395,7 +414,9 @@ def compile_router_gemm_nblocks(
             nq = (i32_m * BLOCKS + (64 * NT - 1)) // (64 * NT)
         if const_expr(quant == 2):
             nq = (i32_m * BLOCKS + (64 * NT * 8 - 1)) // (64 * NT * 8) * 8
-        kernel(arg_x, arg_w, arg_p, i32_m, i32_sx, arg_q, arg_s, arg_q8, arg_s8).launch(
+        kernel(
+            arg_x, arg_w, arg_p, i32_m, i32_sx, arg_q, arg_s, arg_q8, arg_s8, arg_valid
+        ).launch(
             grid=(fx.Int64(groups * (NBG * split_k) + nq), 1, 1),
             block=(64 * NT, 1, 1),
             stream=stream,
@@ -418,7 +439,8 @@ def _get_kernel(
     quant: int = 0,
     x_direct: bool = False,
     token_major: bool = False,
+    masked: bool = False,
 ):
     return compile_router_gemm_nblocks(
-        split_k, block_k, waves, nbw, quant, x_direct, token_major
+        split_k, block_k, waves, nbw, quant, x_direct, token_major, masked
     )
