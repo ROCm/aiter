@@ -363,6 +363,13 @@ def fused_recurrent_kda(
     num_slots = 1
     if is_paged and ssm_state_indices.ndim > 1 and not use_conv:
         num_slots = ssm_state_indices.shape[-1]
+    max_seed = 0  # spec replay records, all loaded at once
+    if (
+        cache_state_updates
+        and num_accepted_tokens is not None
+        and ssm_state_indices.ndim > 1
+    ):
+        max_seed = ssm_state_indices.shape[-1] - 1
     grid = (triton.cdiv(V, BV) * N * HV,)
     fused_recurrent_kda_packed_decode_kernel[grid](
         q_ptr=q,
@@ -443,6 +450,8 @@ def fused_recurrent_kda(
                 "ROW_ALIGNED_SLOTS": state_v_first and slot_in % row == 0,
                 "NUM_SLOTS": num_slots,
                 "NUM_SLOTS_P2": triton.next_power_of_2(num_slots),
+                "MAX_SEED": max_seed,
+                "MAX_SEED_P2": triton.next_power_of_2(max(max_seed, 1)),
             }
         ),
         num_warps=num_warps,
