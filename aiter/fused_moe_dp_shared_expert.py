@@ -21,7 +21,12 @@ from aiter.jit.core import (
     bd_dir,
     mp_lock,
 )
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, gfx_from_cu_num
+from aiter.jit.utils.chip_info import (
+    find_tuned_cu_row,
+    get_cu_num,
+    get_gfx_runtime,
+    gfx_from_cu_num,
+)
 from aiter.utility import fp4_utils
 from aiter.utility.fp4_utils import moe_mxfp4_sort
 
@@ -309,9 +314,12 @@ def fused_moe_1stage(
     return moe_buf
 
 
-@functools.lru_cache(maxsize=1024)
 def get_block_size_M(token, topk, expert, inter_dim):
-    cu_num = get_cu_num()
+    return _block_size_M(get_cu_num(), token, topk, expert, inter_dim)
+
+
+@functools.lru_cache(maxsize=1024)
+def _block_size_M(cu_num, token, topk, expert, inter_dim):
     tileN = 128
     tgN = (inter_dim + tileN - 1) // tileN
     support_list = [32, 64, 128]
@@ -324,6 +332,9 @@ def get_block_size_M(token, topk, expert, inter_dim):
         empty = cu_num - tg_num % cu_num
         tmp.append((rnd, empty, el))
     return min(tmp, key=lambda x: x[:2])[-1]
+
+
+get_block_size_M.cache_clear = _block_size_M.cache_clear
 
 
 cfg_2stages = None
@@ -364,8 +375,14 @@ class MOEMetadata:
     run_1stage: bool = False
 
 
+def get_2stage_cfgs(*args, **kwargs):
+    """MOEMetadata of a call shape on the current GPU, cached per CU count."""
+    return _get_2stage_cfgs(get_cu_num(), *args, **kwargs)
+
+
 @functools.lru_cache(maxsize=1024)
-def get_2stage_cfgs(
+def _get_2stage_cfgs(
+    cu_num,
     token,
     model_dim,
     inter_dim,
@@ -421,7 +438,6 @@ def get_2stage_cfgs(
     profile_file = os.path.join(config_path, "profile_fmoe.csv")
     if cfg_2stages is None:
         cfg_2stages = get_cfg_2stages(tune_file)
-    cu_num = get_cu_num()
     gfx = get_gfx_runtime()
     keys = (
         gfx,
@@ -454,7 +470,13 @@ def get_2stage_cfgs(
     def FinalFunc():
         logger.info("\033[0m")
 
-    cfg = cfg_2stages.get(keys, None)
+    cfg = find_tuned_cu_row(
+        cfg_2stages,
+        lambda cu: keys[:1] + (cu,) + keys[2:],
+        gfx,
+        cu_num,
+        "fused_moe_dp_shared_expert",
+    )
     if cfg is None and os.environ.get("AITER_ONLINE_TUNE", "0") == "1":
         lock_path = os.path.join(bd_dir, f"lock_fmoe_tune_{keys}")
         mp_lock(lock_path, MainFunc=MainFunc, FinalFunc=FinalFunc)
@@ -555,6 +577,9 @@ def get_2stage_cfgs(
         ksplit,
         run_1stage,
     )
+
+
+get_2stage_cfgs.cache_clear = _get_2stage_cfgs.cache_clear
 
 
 def fused_moe_2stages(
