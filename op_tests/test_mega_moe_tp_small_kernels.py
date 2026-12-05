@@ -307,6 +307,13 @@ def test_pad_rows_follow_num_valid_rows_across_graph_replays(n):
         torch.cuda.synchronize()
         want = route_quant_small(clean, w, wl, bias, SCALE, cfg)
         assert all(torch.equal(g, r) for g, r in zip(flat(got), flat(want))), valid
+    # a strided one-element count (int64, stride 2) is read in place, like a contiguous one
+    strided = torch.tensor([n - 3, 0], dtype=torch.int64, device="cuda")[::2]
+    clean = x.clone()
+    clean[n - 3 :] = 0
+    got = route_quant_small(x, w, wl, bias, SCALE, cfg, strided)
+    want = route_quant_small(clean, w, wl, bias, SCALE, cfg)
+    assert all(torch.equal(g, r) for g, r in zip(flat(got), flat(want)))
     for bad in (nv.cpu(), torch.tensor([n, n], dtype=torch.int32, device="cuda"), n):
         assert route_quant_small(x, w, wl, bias, SCALE, cfg, bad) is None
 

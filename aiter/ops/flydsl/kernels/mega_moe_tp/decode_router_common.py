@@ -172,4 +172,5 @@ def valid_rows_arg(x, num_valid_rows):
         and num_valid_rows.device == x.device
     ):
         return None
-    return num_valid_rows.reshape(1).view(torch.int32)[:1]
+    # a stride-1 alias of the caller's element (a 0-dim or strided singleton stays the storage a graph replay reads)
+    return num_valid_rows.as_strided((1,), (1,)).view(torch.int32)[:1]
