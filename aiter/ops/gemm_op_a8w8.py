@@ -595,23 +595,26 @@ def get_CKGEMM_config(
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE
     if tuned_file not in _CKGEMM_CONFIG_CACHE:
-        ckgemm_dict = pd.read_csv(f"{tuned_file}").drop_duplicates()
+        ckgemm_df = pd.read_csv(f"{tuned_file}")
         # Use (gfx, cu_num, M, N, K) key when the CSV has a gfx column (new schema).
         # Fall back to (cu_num, M, N, K) for old CSVs that pre-date the gfx column.
-        if "gfx" in ckgemm_dict.columns:
-            _CKGEMM_CONFIG_CACHE[tuned_file] = ckgemm_dict.set_index(
-                ["gfx", "cu_num", "M", "N", "K"]
-            ).to_dict("index")
+        # Deduplicate on lookup key columns (not full row) so re-tuned shapes
+        # appended with updated measurements keep the latest row instead of
+        # raising ValueError in to_dict("index").
+        if "gfx" in ckgemm_df.columns:
+            key_cols = ["gfx", "cu_num", "M", "N", "K"]
             _CKGEMM_HAS_GFX[tuned_file] = True
         else:
             logger.warning(
                 f"{tuned_file} has no 'gfx' column -- falling back to cu_num-only key. "
                 "Re-run the tuner or migrate the CSV to add a gfx column."
             )
-            _CKGEMM_CONFIG_CACHE[tuned_file] = ckgemm_dict.set_index(
-                ["cu_num", "M", "N", "K"]
-            ).to_dict("index")
+            key_cols = ["cu_num", "M", "N", "K"]
             _CKGEMM_HAS_GFX[tuned_file] = False
+        ckgemm_dict = ckgemm_df.drop_duplicates(subset=key_cols, keep="last")
+        _CKGEMM_CONFIG_CACHE[tuned_file] = ckgemm_dict.set_index(key_cols).to_dict(
+            "index"
+        )
 
     gfx = get_gfx() if gfx is None else gfx
     cu_num = get_cu_num() if cu_num is None else cu_num
@@ -658,23 +661,26 @@ def get_GEMM_config_with_quant_type(
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
     # Load file if not cached
     if tuned_file not in _GEMM_QUANT_TYPE_CACHE:
-        asmGemmDictDf = pd.read_csv(tuned_file).drop_duplicates()
+        asmGemmDictDf = pd.read_csv(tuned_file)
         # Use (gfx, cu_num, M, N, K, q_dtype_w) key when the CSV has a gfx column (new schema).
         # Fall back to (cu_num, M, N, K, q_dtype_w) for old CSVs that pre-date the gfx column.
+        # Deduplicate on lookup key columns (not full row) so re-tuned shapes
+        # appended with updated measurements keep the latest row instead of
+        # raising ValueError in to_dict("index").
         if "gfx" in asmGemmDictDf.columns:
-            _GEMM_QUANT_TYPE_CACHE[tuned_file] = asmGemmDictDf.set_index(
-                ["gfx", "cu_num", "M", "N", "K", "q_dtype_w"]
-            ).to_dict("index")
+            key_cols = ["gfx", "cu_num", "M", "N", "K", "q_dtype_w"]
             _GEMM_QUANT_TYPE_HAS_GFX[tuned_file] = True
         else:
             logger.warning(
                 f"{tuned_file} has no 'gfx' column -- falling back to cu_num-only key. "
                 "Re-run the tuner or migrate the CSV to add a gfx column."
             )
-            _GEMM_QUANT_TYPE_CACHE[tuned_file] = asmGemmDictDf.set_index(
-                ["cu_num", "M", "N", "K", "q_dtype_w"]
-            ).to_dict("index")
+            key_cols = ["cu_num", "M", "N", "K", "q_dtype_w"]
             _GEMM_QUANT_TYPE_HAS_GFX[tuned_file] = False
+        asmGemmDictDf = asmGemmDictDf.drop_duplicates(subset=key_cols, keep="last")
+        _GEMM_QUANT_TYPE_CACHE[tuned_file] = asmGemmDictDf.set_index(key_cols).to_dict(
+            "index"
+        )
 
     gfx = get_gfx()
     cu_num = get_cu_num()
