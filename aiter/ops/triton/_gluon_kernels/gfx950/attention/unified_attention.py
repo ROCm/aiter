@@ -52,6 +52,8 @@ def _async_copy_accepts_distributed_layout() -> bool:
 ASYNC_COPY_SUPPORTS_DISTRIBUTED = _async_copy_accepts_distributed_layout()
 
 _MAX_PROPAGATE_NAN_ALL = gl.constexpr(PropagateNan.ALL)
+# log2 of the FP8 P headroom: P at the row max is 2^8, as in FP8 FlashAttention-3
+FP8_P_HEADROOM_LOG2 = gl.constexpr(8.0)
 
 
 @gluon.jit
@@ -1481,10 +1483,16 @@ class AttentionProgram:
         # Guard against all-masked rows
         m_ij = gl.where(m_ij > float("-inf"), m_ij, 0.0)
         m_ij_scaled = m_ij * self.SM_scale
+        # FP8 P is cast to e4m3, which flushes values below 2^-10: shift it by 2^8
+        # (P <= 256 < 448) so keys down to 2^-18 of the row max stay representable.
+        # L and acc carry the same factor, which cancels in acc / L.
+        p_offset = m_ij_scaled
+        if self.cfg.DOT_FP8:
+            p_offset = m_ij_scaled - FP8_P_HEADROOM_LOG2
         if self.cfg.USE_EXPLICIT_FMA:
-            q_shifted = gl.fma(S, self.SM_scale, -m_ij_scaled[:, None])
+            q_shifted = gl.fma(S, self.SM_scale, -p_offset[:, None])
         else:
-            q_shifted = S * self.SM_scale - m_ij_scaled[:, None]
+            q_shifted = S * self.SM_scale - p_offset[:, None]
         p = gl.exp2(q_shifted)
         if self.cfg.USE_EXPLICIT_FMA:
             m_diff_scaled = gl.fma(M, self.SM_scale, -m_ij_scaled)
@@ -1606,6 +1614,10 @@ class AttentionProgram:
         # row-max, so it needs whatever scale the softmax used.
         if not cfg.USE_SINKS:
             M = M * self.SM_scale
+            # L carries the FP8 P headroom; fold it into M so the partials keep
+            # the meaning L * 2^M = sum of exp2(S * scale)
+            if cfg.DOT_FP8:
+                M = M - FP8_P_HEADROOM_LOG2
         # no visible key in this split: keep the guarded 0 out of the reduce max
         M = gl.where(L > 0.0, M, float("-inf"))
         layout: gl.constexpr = cfg.pv_layout
