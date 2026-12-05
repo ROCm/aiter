@@ -14,6 +14,7 @@ Single GPU, gfx950. CI runs this file through pytest (``.github/scripts/aiter_te
 """
 
 import dataclasses
+import os
 
 import pytest
 import torch
@@ -57,6 +58,10 @@ H, I, E, TOPK, SCALE, G = 6144, 768, 128, 4, 2.0, 32  # G: values per quant grou
 TOL = 0.01
 # worst single token (per-row Frobenius): rows carry fewer elements than the batch, so more rounding noise
 TOL_ROW = 0.02
+# worst single element, |out - ref| in units of its reference row's RMS: the norm gates dilute one corrupted element
+# by sqrt(row size). A zeroed element errs by its own magnitude (1.0 for one of RMS size). Measured maxima on gfx950
+# (AITER_SMALL_M_CAL=1 prints "ELEM_ERR <test>:<tag> <value>"): 0.016 expert GEMMs, 0.027 the whole layer.
+TOL_ELEM = 0.06
 
 FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -137,6 +142,31 @@ def _rel_rows(out, ref):
     n = out.shape[0]
     d = (out.float() - ref).reshape(n, -1).norm(dim=1)
     return (d / ref.reshape(n, -1).norm(dim=1)).max().item()
+
+
+def _elem_err(out, ref, tag=""):
+    """Worst element: max |out - ref| over the RMS of the reference row (last dim) it belongs to."""
+    rms = ref.pow(2).mean(-1, keepdim=True).sqrt().clamp_min(1e-30)
+    err = ((out.float() - ref).abs() / rms).max().item()
+    if os.environ.get("AITER_SMALL_M_CAL") == "1":  # calibration aid for TOL_ELEM
+        test = os.environ.get("PYTEST_CURRENT_TEST", "?").split(" ")[0]
+        print(f"ELEM_ERR {test}:{tag} {err:.5f}", flush=True)
+    return err
+
+
+def _check_close(out, ref, tag=""):
+    """The norm gates (batch, worst token) and the elementwise gate against an fp32 reference."""
+    err, err_row, err_elem = (
+        _rel(out, ref),
+        _rel_rows(out, ref),
+        _elem_err(out, ref, tag),
+    )
+    assert err < TOL and err_row < TOL_ROW and err_elem <= TOL_ELEM, (
+        tag,
+        err,
+        err_row,
+        err_elem,
+    )
 
 
 # ---------------------------------------------------------------- router
@@ -406,10 +436,10 @@ def test_expert_gemms_match_torch(n):
     assert 0.05 < ref_sh.pow(2).mean().sqrt() < 500, ref_sh.pow(2).mean().sqrt()
     err, err_sh = _rel(out, ref), _rel(sh_out, ref_sh)
     print(f"n={n}: routed rel err {err:.4f}, shared rel err {err_sh:.4f}")
-    assert err < TOL and err_sh < TOL, (err, err_sh)
-    # per token: localized corruption of one row (a missing store, a wrong row / scale offset) is not diluted
-    assert _rel_rows(out, ref) < TOL_ROW, _rel_rows(out, ref)
-    assert _rel_rows(sh_out, ref_sh) < TOL_ROW, _rel_rows(sh_out, ref_sh)
+    # batch norm, per token (localized corruption of one row: a missing store, a wrong row / scale offset, is not
+    # diluted) and per element
+    _check_close(out, ref, "routed")
+    _check_close(sh_out, ref_sh, "shared")
 
 
 @pytest.mark.parametrize("case", ["all_dropped", "mixed"])
@@ -431,7 +461,9 @@ def test_expert_gemms_dropped_routes(case):
     torch.cuda.synchronize()
     if valid.any():
         assert _rel(out[valid], ref[valid]) < TOL
+        assert _elem_err(out[valid], ref[valid], "routed") <= TOL_ELEM
     assert _rel(sh_out, ref_sh) < TOL
+    assert _elem_err(sh_out, ref_sh, "shared") <= TOL_ELEM
 
 
 def test_expert_gemms_reject_bad_operands():

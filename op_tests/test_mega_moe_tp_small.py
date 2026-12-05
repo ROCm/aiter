@@ -10,9 +10,13 @@
   logical tensors, so a wrong scale re-layout or weight interpretation fails it (shown by
   ``test_logical_reference_detects_a_wrong_scale_relayout``).
 * operand validation (ValueError) and the ``num_valid_rows`` pad rows.
+* latency (opt-in): ``AITER_SMALL_M_BENCH=1 python3 -m pytest -q -s op_tests/test_mega_moe_tp_small.py -k bench``.
 
 Single GPU, gfx950. CI runs this file through pytest (``.github/scripts/aiter_test.sh``).
 """
+
+import os
+import time
 
 import pytest
 import torch
@@ -220,6 +224,38 @@ def test_forward_small_in_a_cuda_graph_follows_num_valid_rows(layer):
         ), valid
 
 
+@pytest.mark.skipif(
+    os.environ.get("AITER_SMALL_M_BENCH") != "1", reason="opt-in: AITER_SMALL_M_BENCH=1"
+)
+def test_forward_small_bench(layer):
+    """Measurement aid, no timing assertion: the wall time of a CUDA-graph replay of the whole chain per row count
+    (200 replays between two synchronizes, 5 repeats)."""
+    _, routed, small = layer
+    for n in (8, 16, 32, 64, 128):
+        x = _x(n)
+        nv = torch.tensor([n], dtype=torch.int32, device=dev)
+        for _ in range(3):  # eager warm-up (compiles, fills the caches)
+            MegaMoeTP.forward_small(x, *routed, small, SCALE, num_valid_rows=nv)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = MegaMoeTP.forward_small(x, *routed, small, SCALE, num_valid_rows=nv)
+        us = []
+        for _ in range(6):  # the first repeat is a warm-up
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(200):
+                graph.replay()
+            torch.cuda.synchronize()
+            us.append((time.perf_counter() - t0) * 1e6 / 200)
+        us = sorted(us[1:])
+        assert out.shape == (n, H)
+        print(
+            f"SMALL_M_BENCH rows={n} us_per_call={us[0]:.1f} median={us[2]:.1f}",
+            flush=True,
+        )
+
+
 def test_small_weights_rejects_already_shuffled_shared_operands(layer):
     lg, _, _ = layer
     for name in ("shared_w1", "shared_w2"):
@@ -264,7 +300,7 @@ def test_matches_logical_reference(n):
     got = MegaMoeTP.forward_small(x, *_routed(lg), _small(lg), SCALE).float()
     err, err_row = R._rel(got, ref), R._rel_rows(got, ref)
     print(f"n={n}: rel err {err:.4f}, worst row {err_row:.4f}")
-    assert err < R.TOL and err_row < R.TOL_ROW, (err, err_row)
+    R._check_close(got, ref, "e2e")  # batch norm, worst row, worst element
 
 
 @pytest.mark.parametrize(
