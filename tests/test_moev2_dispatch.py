@@ -2781,6 +2781,70 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
         assert (v2, v2_logs) == (ref, logs)
 
 
+def test_gfx942_flydsl_row_call_gets_the_row_it_replaced():
+    """A gfx942 FlyDSL row that replaced a tuned CK / ASM row keeps that row in the table
+    (`_tag` flydsl_fallback, `Table.replaced`). A call the FlyDSL row cannot run resolves
+    to the replaced row instead of the default heuristics, in v2 as in legacy; a call it
+    runs, and a row that replaced nothing, resolve as before."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a8w8_pt, a16w16
+
+    replaced = "using the tuned row it replaced"
+    with arch_sim.simulated_arch("gfx942_cu80"):
+        legacy._default_cfg_2stages()  # read (and log the merge of) the shipped table
+        fp8 = dtypes.fp8
+        bf16 = (dtypes.bf16, dtypes.bf16, dtypes.bf16, QuantType.No, True)
+        per_tensor = (dtypes.bf16, fp8, fp8, QuantType.per_Tensor, True)
+        cases = (
+            # (path, shipped moved row, its sorted tile holds < 256 routes per expert)
+            (a16w16, (512, 4096, 192, 128, 8, *bf16, ActivationType.Silu, False), True),
+            (a16w16, (8192, 2048, 192, 128, 8, *bf16, ActivationType.Silu, True), False),
+            (a16w16, (16, 4096, 384, 128, 8, *bf16, ActivationType.Silu, False), False),
+            (a8w8_pt, (512, 4096, 384, 128, 8, *per_tensor, ActivationType.Silu, True), None),
+        )  # fmt: skip
+        for path, key, few_rows in cases:
+            args = (*key, 0, 0)
+            (ref, logs), (v2, v2_logs) = _legacy_and_v2(path, args, {})
+            assert ref.get("full_impl") and not any(replaced in m for _, m in logs), key
+            assert (v2, v2_logs) == (ref, logs), key
+            for kwargs in (
+                {"is_ep": True},
+                {"has_stage1_bias": True},
+                {"block_size_M": 128},
+            ):
+                (ref, logs), (v2, v2_logs) = _legacy_and_v2(path, args, kwargs)
+                assert any(replaced in m for _, m in logs), (key, kwargs)
+                assert "moe_ck2stages" in ref["stage2"]["kw"]["kernelName"], key
+                assert v2 is None or (v2, v2_logs) == (ref, logs), (key, kwargs)
+            # A row count: the CK path cannot run it with per-tensor FP8, so that
+            # row keeps it; a BF16 row keeps it but for a sorted tile with few rows.
+            kwargs = {"has_num_local_tokens": True}
+            (ref, logs), (v2, v2_logs) = _legacy_and_v2(path, args, kwargs)
+            assert bool(ref.get("full_impl")) == (not few_rows), key
+            assert any(replaced in m for _, m in logs) == bool(few_rows), key
+            assert v2 is None or (v2, v2_logs) == (ref, logs), key
+        # A per-token FP8 row was a FlyDSL row before: nothing to go back to.
+        ptok = (dtypes.bf16, fp8, fp8, QuantType.per_Token, True)
+        args = (1024, 2048, 512, 257, 9, *ptok, ActivationType.Silu, False, 0, 0)
+        ref = legacy.get_2stage_cfgs(*args)
+        assert ref.full_impl is not None
+        for kwargs in ({"is_ep": True}, {"has_num_local_tokens": True}):
+            ref = legacy.get_2stage_cfgs(*args, **kwargs)
+            assert ref.full_impl is None and ref.run_1stage, kwargs
+        # Sorted tiles whose other choice is the untuned CK default keep a row
+        # count: a BF16 row that replaced nothing, and per-token FP8 SwiGLU.
+        kwargs = {"has_num_local_tokens": True}
+        for path, key in (
+            (a16w16, (2048, 2560, 192, 513, 11, *bf16, ActivationType.Silu, False)),
+            (None, (1024, 6144, 384, 128, 4, *ptok, ActivationType.Swiglu, False)),
+        ):
+            assert legacy.get_2stage_cfgs(*key, 0, 0, **kwargs).full_impl is not None
+            if path is not None:
+                (ref, logs), (v2, v2_logs) = _legacy_and_v2(path, (*key, 0, 0), kwargs)
+                assert (v2, v2_logs) == (ref, logs), key
+
+
 def test_prologue_normalizes_a_silu_limit_as_legacy():
     from aiter.moev2.execute import executor
     from aiter.moev2.policy import quant_remap

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache, partial
 from typing import Any
 
 import torch
@@ -13,12 +13,16 @@ from aiter.fused_moe_registry import FusedMoeRequest
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
+    absmax_workgroups,
     flydsl_absmax,
     flydsl_quant_per_tensor,
     sorted_sum,
 )
-from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import _ptr
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
+    UNREAD_SCALE,
+    launch_compiled,
+)
+from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
 
 @dataclass
@@ -116,6 +120,13 @@ class Config:
                 return "BF16 Gate/Up ping-pong exceeds the 64 KiB LDS capacity"
             if self.BLOCK_M * problem.inter_dim * 2 > 64 * 1024:
                 return "BF16 default Down exceeds the 64 KiB LDS capacity"
+        if (
+            self.use_prefill
+            and self.down_path == "default"
+            and problem.quant_type != "no"
+            and self.BLOCK_M * problem.inter_dim % 4096 != 0
+        ):
+            return "FP8 default Down requires BLOCK_M*inter_dim divisible by 4096"
         if self.use_prefill and problem.gateup_dim % self.BLOCK_N != 0:
             return (
                 f"gateup_dim={problem.gateup_dim} is not divisible by "
@@ -150,32 +161,42 @@ class _Problem:
     topk: int
     quant_type: str
 
-    @classmethod
-    def from_inputs(
-        cls,
-        hidden_states: torch.Tensor,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
-        topk_ids: torch.Tensor,
-        quant_type: QuantType,
-    ):
-        experts, gateup_dim, hidden_dim = w1.shape
-        model_dim, inter_dim = w2.shape[1], w2.shape[2]
-        assert gateup_dim == 2 * inter_dim
-        return cls(
-            batch=int(hidden_states.shape[0]),
-            experts=experts,
-            gateup_dim=gateup_dim,
-            hidden_dim=hidden_dim,
-            model_dim=model_dim,
-            inter_dim=inter_dim,
-            topk=topk_ids.shape[1],
-            quant_type={
-                QuantType.No: "no",
-                QuantType.per_Token: "ptpc",
-                QuantType.per_Tensor: "per_tensor",
-            }[quant_type],
+
+_QUANT_TYPE_STR = {
+    QuantType.No: "no",
+    QuantType.per_Token: "ptpc",
+    QuantType.per_Tensor: "per_tensor",
+}
+
+
+# Config strings come from tuned rows, so a few hundred cover a process.
+_parse_config = lru_cache(maxsize=256)(Config.from_string)
+
+
+@lru_cache(maxsize=1024)
+def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type):
+    """The config and the problem of a call, parsed and checked once per shape."""
+    experts, gateup_dim, hidden_dim = w1_shape
+    model_dim, inter_dim = w2_shape[1], w2_shape[2]
+    assert gateup_dim == 2 * inter_dim
+    config = _parse_config(config_string)
+    problem = _Problem(
+        batch=int(batch),
+        experts=experts,
+        gateup_dim=gateup_dim,
+        hidden_dim=hidden_dim,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        topk=topk,
+        quant_type=_QUANT_TYPE_STR[quant_type],
+    )
+    unsupported_reason = config.unsupported_reason(problem)
+    if unsupported_reason is not None:
+        raise RuntimeError(
+            f"Unsupported gfx942 FlyDSL MoE config {config_string!r}: "
+            f"{unsupported_reason}"
         )
+    return config, problem
 
 
 def default_config(token: int) -> str:
@@ -199,6 +220,10 @@ def get_tune_space():
         Config(16, 128, 64, False),
     ]
     configs.extend(Config(64, block_n, block_k, True) for block_n, block_k in prefill)
+    # A 32-row prefill tile halves the padded rows of sparse experts, and its
+    # BF16 Down tile fits the 64 KiB LDS up to inter_dim 1024 (M64: 512). With
+    # FP8 weights its Down tile needs inter_dim divisible by 128.
+    configs.append(Config(32, 128, 128, True))
     configs.extend(
         Config(
             64, block_n, block_k, True, down_path=path, down_output_padding_bytes=128
@@ -230,6 +255,7 @@ def _get_compiled_kernel(
     down_output_padding_bytes=0,
     fused_down_clear=False,
     has_num_local_tokens=False,
+    mul_routed_weight=False,
 ):
     from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import compile_gemm
 
@@ -253,38 +279,52 @@ def _get_compiled_kernel(
         down_output_padding_bytes=down_output_padding_bytes,
         fused_down_clear=fused_down_clear,
         has_num_local_tokens=has_num_local_tokens,
+        mul_routed_weight=mul_routed_weight,
     )
 
 
-def _launch(kernel_fn, *args):
-    stream = torch.cuda.current_stream()
-    prepared_args = [
-        _ptr(arg) if isinstance(arg, torch.Tensor) else arg for arg in args
-    ]
-    _run_compiled(kernel_fn, *prepared_args, stream)
+# Kernel activation names; any other activation is unsupported.
+_ACTIVATION_STR = {
+    ActivationType.Silu: "silu",
+    ActivationType.Swiglu: "swiglu",
+    ActivationType.Gelu: "gelu",
+}
 
 
-def _quant_per_tensor(x, scale=None, quant_dtype=torch.float8_e4m3fn, num_rows=None):
+@cache
+def _ones(size, device):
+    return torch.ones(size, dtype=torch.float32, device=device)
+
+
+def _unit_weights(weights: torch.Tensor):
+    """Ones in place of ``weights`` for the Down kernels: with doweight_stage1
+    Gate/Up has applied the routing weights. The buffers have power-of-two
+    sizes and are never freed, so a captured graph's address stays valid."""
+    size = max(4096, 1 << (weights.numel() - 1).bit_length())
+    if torch.cuda.is_current_stream_capturing():
+        # A fill issued while capturing runs only when the graph replays, so a
+        # buffer first built here would reach eager calls unfilled. The graph
+        # gets its own, filled on every replay.
+        return torch.ones(size, dtype=torch.float32, device=weights.device)
+    return _ones(size, weights.device)
+
+
+def _quant_per_tensor(
+    x, scale=None, quant_dtype=torch.float8_e4m3fn, num_rows=None, stream=None
+):
     assert scale is None
 
-    amax = torch.zeros(1, dtype=torch.float32, device=x.device)
+    # [0]: the scale, which the quant kernel writes; [1:]: the absmax partials.
+    amax = torch.empty(1 + absmax_workgroups(x), dtype=torch.float32, device=x.device)
     xq = torch.empty_like(x, dtype=quant_dtype)
     if num_rows is None:
-        flydsl_absmax()(x, amax)
+        flydsl_absmax()(x, amax, stream)
     else:
         # Rows at and past num_rows (CUDA-graph padding) hold stale values.
         valid = torch.arange(x.shape[0], device=x.device)[:, None] < num_rows
-        amax.copy_(torch.where(valid, x.abs(), 0).amax())
-    flydsl_quant_per_tensor(quant_dtype)(x, amax, xq)
-    fmax = torch.finfo(quant_dtype).max
-    xs = amax / fmax
-    xs = xs.reshape(1).to(torch.float32)
-
-    return xq, xs
-
-
-def _empty_scale(device):
-    return torch.empty(0, device=device)
+        amax[1:] = torch.where(valid, x.abs(), 0).amax()
+    flydsl_quant_per_tensor(quant_dtype)(x, amax, xq, stream)
+    return xq, amax[:1]
 
 
 def _gateup_output(hidden_states: torch.Tensor, problem: _Problem):
@@ -302,8 +342,8 @@ def _run_prefill(
     topk_weight: torch.Tensor,
     topk_ids: torch.Tensor,
     quant_type: QuantType,
-    w1_scale: torch.Tensor | None,
-    w2_scale: torch.Tensor | None,
+    w1_scale: Any,
+    w2_scale: Any,
     expert_mask: Any,
     num_local_tokens: Any,
     moe_sorting_dispatch_policy: int,
@@ -311,6 +351,7 @@ def _run_prefill(
     problem: _Problem,
     activation_str: str,
     swiglu_limit: float | None,
+    doweight_stage1: bool = False,
 ):
     # Opus also returns each route's sorted row; merged repeated expert IDs get -1.
     (
@@ -342,10 +383,11 @@ def _run_prefill(
     )
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
     act_quant_type_str = problem.quant_type
+    stream = current_stream_arg()
     quant_func = (
         aiter.get_hip_quant(aiter.QuantType.per_Token)
         if quant_type == QuantType.per_Token
-        else _quant_per_tensor
+        else partial(_quant_per_tensor, stream=stream)
     )
 
     if weight_dtype_str == "fp8":
@@ -358,8 +400,9 @@ def _run_prefill(
         )
         a_scale = a_scale.to(torch.float32).contiguous()
     else:
+        # The BF16 kernels read no activation scale either.
         gateup_in = hidden_states
-        a_scale = torch.empty(1, dtype=torch.float32, device=hidden_states.device)
+        a_scale = w1_scale
 
     gemm1_out = _gateup_output(hidden_states, problem)
     if quant_type == QuantType.per_Tensor:
@@ -380,10 +423,12 @@ def _run_prefill(
         act_quant_type_str=act_quant_type_str,
         activation_str=activation_str,
         swiglu_limit=swiglu_limit,
+        mul_routed_weight=doweight_stage1,
     )
     task_num = int(sorted_expert_ids.shape[0])
-    _launch(
+    launch_compiled(
         gateup_kernel,
+        stream,
         gateup_in,
         w1,
         gemm1_out,
@@ -391,7 +436,7 @@ def _run_prefill(
         sorted_weights,
         sorted_expert_ids,
         num_valid_ids,
-        w1_scale if w1_scale is not None else _empty_scale(hidden_states.device),
+        w1_scale,
         a_scale,
         problem.batch,
         task_num,
@@ -411,7 +456,7 @@ def _run_prefill(
         )
     else:
         down_in = gemm1_out
-        down_in_scale = torch.empty(1, dtype=torch.float32, device=hidden_states.device)
+        down_in_scale = w2_scale
 
     output_row_size = (
         problem.model_dim
@@ -442,10 +487,10 @@ def _run_prefill(
         w2,
         gemm2_out,
         sorted_ids,
-        sorted_weights,
+        _unit_weights(sorted_weights) if doweight_stage1 else sorted_weights,
         sorted_expert_ids,
         num_valid_ids,
-        w2_scale if w2_scale is not None else _empty_scale(hidden_states.device),
+        w2_scale,
         down_in_scale,
         problem.batch,
         task_num,
@@ -460,8 +505,9 @@ def _run_prefill(
         full_tasks, tail_tasks, counts = allocate_task_buffers(
             sorted_expert_ids, problem.experts, cu_count
         )
-        _launch(
+        launch_compiled(
             down_kernel,
+            stream,
             *down_args,
             full_tasks,
             tail_tasks,
@@ -471,10 +517,10 @@ def _run_prefill(
             cu_count,
         )
     else:
-        _launch(down_kernel, *down_args)
+        launch_compiled(down_kernel, stream, *down_args)
 
     sorted_sum(problem.topk, problem.model_dim, config.down_output_padding_bytes)(
-        loc_ids, gemm2_out, cur_out, problem.batch
+        loc_ids, gemm2_out, cur_out, problem.batch, stream
     )
     return cur_out
 
@@ -485,12 +531,13 @@ def _run_batch1(
     w2: torch.Tensor,
     topk_weight: torch.Tensor,
     topk_ids: torch.Tensor,
-    w1_scale: torch.Tensor | None,
-    w2_scale: torch.Tensor | None,
+    w1_scale: Any,
+    w2_scale: Any,
     problem: _Problem,
     activation_str: str,
     swiglu_limit: float | None,
     num_local_tokens: torch.Tensor | None = None,
+    doweight_stage1: bool = False,
 ):
     # No sort reads the count here: both kernels take it and skip the rows at
     # and past it, as they skip caller-marked (-1) pad rows.
@@ -503,8 +550,9 @@ def _run_batch1(
         topk_weight if topk_weight.dtype == torch.float32 else topk_weight.float()
     )
     gemm1_out = _gateup_output(hidden_states, problem)
-    # Gate/Up zeroes the output itself when the output row matches its input row.
-    fused_down_clear = problem.model_dim == problem.hidden_dim
+    # Gate/Up zeroes the output itself when the output row matches its input row,
+    # unless it takes the routing weights in that argument (doweight_stage1).
+    fused_down_clear = problem.model_dim == problem.hidden_dim and not doweight_stage1
     allocate_output = torch.empty if fused_down_clear else torch.zeros
     cur_out = allocate_output(
         [problem.batch, problem.model_dim],
@@ -528,15 +576,18 @@ def _run_batch1(
         swiglu_limit=swiglu_limit,
         fused_down_clear=fused_down_clear,
         has_num_local_tokens=has_num_local_tokens,
+        mul_routed_weight=doweight_stage1,
     )
-    _launch(
+    stream = current_stream_arg()
+    launch_compiled(
         gateup_kernel,
+        stream,
         hidden_states,
         w1,
         gemm1_out,
         topk_ids,
-        cur_out,
-        w1_scale if w1_scale is not None else _empty_scale(hidden_states.device),
+        topk_weight if doweight_stage1 else cur_out,
+        w1_scale,
         count_arg,
         route_count,
     )
@@ -554,14 +605,15 @@ def _run_batch1(
         E=None,
         has_num_local_tokens=has_num_local_tokens,
     )
-    _launch(
+    launch_compiled(
         down_kernel,
+        stream,
         gemm1_out,
         w2,
         cur_out,
         topk_ids,
-        topk_weight,
-        w2_scale if w2_scale is not None else _empty_scale(hidden_states.device),
+        _unit_weights(topk_weight) if doweight_stage1 else topk_weight,
+        w2_scale,
         count_arg,
         route_count,
     )
@@ -574,8 +626,8 @@ def _run_decode(
     w2: torch.Tensor,
     topk_weight: torch.Tensor,
     topk_ids: torch.Tensor,
-    w1_scale: torch.Tensor | None,
-    w2_scale: torch.Tensor | None,
+    w1_scale: Any,
+    w2_scale: Any,
     expert_mask: Any,
     num_local_tokens: Any,
     moe_sorting_dispatch_policy: int,
@@ -583,6 +635,7 @@ def _run_decode(
     problem: _Problem,
     activation_str: str,
     swiglu_limit: float | None,
+    doweight_stage1: bool = False,
 ):
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, cur_out = moe_sorting(
         topk_ids,
@@ -615,9 +668,12 @@ def _run_decode(
         E=problem.experts,
         activation_str=activation_str,
         swiglu_limit=swiglu_limit,
+        mul_routed_weight=doweight_stage1,
     )
-    _launch(
+    stream = current_stream_arg()
+    launch_compiled(
         gateup_kernel,
+        stream,
         hidden_states,
         w1,
         gemm1_out,
@@ -625,7 +681,7 @@ def _run_decode(
         sorted_weights,
         sorted_expert_ids,
         num_valid_ids,
-        w1_scale if w1_scale is not None else _empty_scale(hidden_states.device),
+        w1_scale,
         problem.batch,
         grid,
     )
@@ -642,16 +698,17 @@ def _run_decode(
         alg="splitk",
         E=problem.experts,
     )
-    _launch(
+    launch_compiled(
         down_kernel,
+        stream,
         gemm1_out,
         w2,
         cur_out,
         sorted_ids,
-        sorted_weights,
+        _unit_weights(sorted_weights) if doweight_stage1 else sorted_weights,
         sorted_expert_ids,
         num_valid_ids,
-        w2_scale if w2_scale is not None else _empty_scale(hidden_states.device),
+        w2_scale,
         problem.batch,
         grid,
     )
@@ -673,7 +730,10 @@ def run_flydsl_moe_gfx942(
     moe_sorting_dispatch_policy: int,
     config_string: str,
     swiglu_limit: float | None = None,
+    doweight_stage1: bool = False,
 ) -> torch.Tensor:
+    # doweight_stage1: Gate/Up scales each route's gate and up by its routing
+    # weight before the activation, as the CK stage 1 does, and Down applies none.
     # num_local_tokens: rows at and past it (CUDA-graph padding) run no route
     # and their output rows are unspecified, as in fused_moe. The sorted paths
     # hand it to moe_sorting; the batch-1 kernels read it themselves.
@@ -683,50 +743,73 @@ def run_flydsl_moe_gfx942(
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend takes num_local_tokens as a CUDA tensor"
         )
-    for name, tensor in (
-        ("hidden_states", hidden_states),
-        ("w1", w1),
-        ("w2", w2),
-        ("topk_weight", topk_weight),
-        ("topk_ids", topk_ids),
-        ("w1_scale", w1_scale),
-        ("w2_scale", w2_scale),
+    if not (
+        hidden_states.is_contiguous()
+        and w1.is_contiguous()
+        and w2.is_contiguous()
+        and topk_weight.is_contiguous()
+        and topk_ids.is_contiguous()
+        and (w1_scale is None or w1_scale.is_contiguous())
+        and (w2_scale is None or w2_scale.is_contiguous())
     ):
-        if tensor is not None and not tensor.is_contiguous():
-            raise NotImplementedError(
-                f"gfx942 FlyDSL whole-graph backend requires contiguous {name}"
+        name = next(
+            name
+            for name, tensor in (
+                ("hidden_states", hidden_states),
+                ("w1", w1),
+                ("w2", w2),
+                ("topk_weight", topk_weight),
+                ("topk_ids", topk_ids),
+                ("w1_scale", w1_scale),
+                ("w2_scale", w2_scale),
             )
-    config = Config.from_string(config_string)
+            if tensor is not None and not tensor.is_contiguous()
+        )
+        raise NotImplementedError(
+            f"gfx942 FlyDSL whole-graph backend requires contiguous {name}"
+        )
     is_bf16 = (
         w1.dtype == torch.bfloat16
         and w2.dtype == torch.bfloat16
         and quant_type == QuantType.No
     )
-    is_fp8 = (
+    is_fp8 = not is_bf16 and (
         w1.dtype == torch.float8_e4m3fnuz
         and w2.dtype == torch.float8_e4m3fnuz
         and quant_type in (QuantType.per_Token, QuantType.per_Tensor)
     )
+    activation_str = _ACTIVATION_STR.get(activation)
     if (
         hidden_states.dtype != torch.bfloat16
         or expert_mask is not None
-        or activation not in (ActivationType.Silu, ActivationType.Swiglu)
+        or activation_str is None
         or not (is_bf16 or is_fp8)
     ):
         raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
     if is_fp8 and (w1_scale is None or w2_scale is None):
         raise ValueError("FP8 weights require both w1_scale and w2_scale")
-    if is_bf16 and (w1_scale is not None or w2_scale is not None):
-        raise NotImplementedError("BF16 weights do not support weight scales")
+    if is_bf16:
+        if w1_scale is not None or w2_scale is not None:
+            raise NotImplementedError("BF16 weights do not support weight scales")
+        # The BF16 kernels never read the weight scales.
+        w1_scale = w2_scale = UNREAD_SCALE
 
-    activation_str = "swiglu" if activation == ActivationType.Swiglu else "silu"
-    problem = _Problem.from_inputs(hidden_states, w1, w2, topk_ids, quant_type)
-    unsupported_reason = config.unsupported_reason(problem)
-    if unsupported_reason is not None:
-        raise RuntimeError(
-            f"Unsupported gfx942 FlyDSL MoE config {config_string!r}: "
-            f"{unsupported_reason}"
-        )
+    # Every path reads int32 expert ids and FP32 routing weights.
+    if topk_ids.dtype != torch.int32:
+        topk_ids = topk_ids.to(torch.int32)
+    if topk_weight.dtype != torch.float32:
+        topk_weight = topk_weight.float()
+    if activation_str == "gelu":
+        # The clamp is a SiLU/SwiGLU option.
+        swiglu_limit = None
+    config, problem = _plan(
+        config_string,
+        hidden_states.shape[0],
+        w1.shape,
+        w2.shape,
+        topk_ids.shape[1],
+        quant_type,
+    )
     if config.use_prefill:
         return _run_prefill(
             hidden_states,
@@ -744,6 +827,7 @@ def run_flydsl_moe_gfx942(
             problem,
             activation_str,
             swiglu_limit,
+            doweight_stage1,
         )
     if problem.batch == 1 or config.use_batch1_algorithm:
         return _run_batch1(
@@ -758,6 +842,7 @@ def run_flydsl_moe_gfx942(
             activation_str,
             swiglu_limit,
             num_local_tokens,
+            doweight_stage1,
         )
     if 2 <= problem.batch <= 256:
         return _run_decode(
@@ -775,6 +860,7 @@ def run_flydsl_moe_gfx942(
             problem,
             activation_str,
             swiglu_limit,
+            doweight_stage1,
         )
     raise RuntimeError(f"Unsupported batch-size {problem.batch}")
 
@@ -783,7 +869,7 @@ def run_flydsl_moe_gfx942_impl(
     request: FusedMoeRequest,
     config_string: str,
 ) -> torch.Tensor:
-    config = Config.from_string(config_string)
+    config = _parse_config(config_string)
     if not (
         getattr(request.w1, "is_shuffled", False)
         and getattr(request.w2, "is_shuffled", False)
@@ -794,10 +880,6 @@ def run_flydsl_moe_gfx942_impl(
     if request.bias1 is not None or request.bias2 is not None:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support per-expert bias"
-        )
-    if request.doweight_stage1:
-        raise NotImplementedError(
-            "gfx942 FlyDSL whole-graph backend does not support doweight_stage1=True"
         )
     if request.a1_scale is not None or request.a2_scale is not None:
         raise NotImplementedError(
@@ -847,6 +929,7 @@ def run_flydsl_moe_gfx942_impl(
         request.expert_mask,
         request.num_local_tokens,
         request.moe_sorting_dispatch_policy,
-        config.to_string(),
+        config_string,
         request.swiglu_limit,
+        bool(request.doweight_stage1),
     )
