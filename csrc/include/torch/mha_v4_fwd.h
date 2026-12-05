@@ -26,7 +26,16 @@ void fmha_v4_fwd(const at::Tensor& q,
                  std::optional<at::Tensor> seqlens_k = std::nullopt,
                  // Per-row log-sum-exp, [batch, nhead_q, seqlen_q] float32 and contiguous, or
                  // nullopt to write none. Only rows whose manifest lse column is 1 can fill it.
-                 std::optional<at::Tensor> lse = std::nullopt);
+                 std::optional<at::Tensor> lse = std::nullopt,
+                 // > 0 picks the row whose mask column is 1 and masks in blocks of that many
+                 // tokens: the query at key position p = q + key_length - seqlen_q sees keys
+                 // [0, (p / causal_block + 1) * causal_block). 1 is the causal mask.
+                 int64_t causal_block = 0,
+                 // > 1 cuts every work-group's key walk into that many slices on a row that
+                 // declares kv_range: slice i of batch b writes out[b * kv_splits + i] and
+                 // lse[b * kv_splits + i], both sized for batch * kv_splits, for the caller to
+                 // merge by LSE.
+                 int64_t kv_splits = 1);
 
 // THD sibling for BF16 operands: whole documents concatenated along the token axis, Q
 // [total_tokens, nhead_q, head_dim] and K/V [total_tokens, nhead_k, head_dim], delimited for Q and
