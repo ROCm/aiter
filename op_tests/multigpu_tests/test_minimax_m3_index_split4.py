@@ -421,6 +421,11 @@ def _expect(pages, table, seq, iq_head, nb, att, pins):
 
 
 def _bad(ref, got):
+    """Rows whose 16 ids differ; ids are block indices (< 2^24), exact in fp32."""
+    from aiter import dtypes
+    from aiter.test_common import checkAllclose
+
+    checkAllclose(ref.to(dtypes.fp32), got.to(dtypes.fp32), rtol=0, atol=0)
     return int((ref != got).any(-1).sum())
 
 
