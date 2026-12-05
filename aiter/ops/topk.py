@@ -10,8 +10,27 @@ import torch
 
 from ..jit.core import compile_ops
 from ..jit.utils.chip_info import get_gfx, get_gfx_runtime
+from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from . import topk_decode_gate as _gate
+
+# Re-exported: callers and tests reach the gate through this module.
+from .topk_decode_gate import (
+    _ADAPTIVE_BANDS,  # noqa: F401
+    _ADAPTIVE_BANDS_BY_K_GROUP,  # noqa: F401
+    _ADAPTIVE_WIDTHS,  # noqa: F401
+    _FLYDSL_TOPK_DECODE_GATES,  # noqa: F401
+    _FLYDSL_TOPK_DECODE_KS,  # noqa: F401
+    BACKEND_ADAPTIVE,  # noqa: F401
+    BACKEND_DEFAULT,
+    BACKEND_SINGLE,  # noqa: F401
+    _decode_backend,  # noqa: F401
+    _in_bands,  # noqa: F401
+    decode_adaptive_gate_width,  # noqa: F401
+    decode_adaptive_width,  # noqa: F401
+    decode_backend_for_shape,
+)
 
 
 # Raw binding: no argument validation, correction_bias must be a real tensor.
@@ -42,7 +61,18 @@ def _can_use_gfx1250_exact_sigmoid_topk(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
 ) -> bool:
-    """Whether tensors satisfy a measured gfx1250 sigmoid top-k contract."""
+    """Whether biased_grouped_topk sends this call to the gfx1250 Triton
+    sigmoid top-k: the tensors satisfy its measured contract and miss the
+    multi-wave kernel of biased_grouped_topk_hip.
+
+    The multi-wave test is the HIP entry's: the memoised topk_reg_mw_supports
+    for the shape and dtypes, plus a row pitch of whole quads (the validated
+    range; test_exact_sigmoid_topk_matches_torch relies on pitch E + 17 taking
+    Triton) and equal output row strides (the HIP op writes both outputs with
+    the row stride of topk_ids). The kernel's loads take any pointer alignment,
+    so the test reads no data_ptr(). biased_grouped_topk is an opaque custom
+    op, so torch.compile never traces this: compiled and eager calls run it on
+    the same real tensors."""
     if not gating_output.is_cuda or gating_output.ndim != 2:
         return False
     rows, experts = gating_output.shape
@@ -55,34 +85,74 @@ def _can_use_gfx1250_exact_sigmoid_topk(
         or topk not in _GFX1250_SIGMOID_TOPKS
     ):
         return False
+    pitch = gating_output.stride(0)
+    w_pitch = topk_weights.stride(0)
+    id_pitch = topk_ids.stride(0)
+    bias_dtype = correction_bias.dtype
+    device = gating_output.device
     input_ok = (
         gating_output.dtype == torch.bfloat16
         and gating_output.stride(1) == 1
-        and gating_output.stride(0) >= experts
+        and pitch >= experts
     )
-    # An FP32 bias with BF16 logits has no wave32 HIP path: the HIP kernel
-    # takes a bias of another dtype only on its wave64 register top-k path.
     bias_ok = (
         correction_bias.shape == (experts,)
-        and correction_bias.dtype in (torch.bfloat16, torch.float32)
+        and bias_dtype in (torch.bfloat16, torch.float32)
         and correction_bias.stride(0) == 1
     )
     outputs_ok = (
         topk_weights.shape == topk_ids.shape == (rows, topk)
         and (topk_weights.dtype, topk_ids.dtype) == (torch.float32, torch.int32)
         and topk_weights.stride(1) == topk_ids.stride(1) == 1
-        and topk_weights.stride(0) >= topk
-        and topk_ids.stride(0) >= topk
+        and w_pitch >= topk
+        and id_pitch >= topk
     )
     same_device = (
-        correction_bias.device
-        == topk_weights.device
-        == topk_ids.device
-        == gating_output.device
+        correction_bias.device == topk_weights.device == topk_ids.device == device
     )
     if not input_ok or not bias_ok or not outputs_ok or not same_device:
         return False
-    return get_gfx_runtime() in ("gfx1250", "gfx1250-strict")
+    if get_gfx_runtime() not in ("gfx1250", "gfx1250-strict"):
+        return False
+    return not (
+        pitch % 4 == 0
+        and w_pitch == id_pitch
+        and _reg_mw_supports_cached(
+            experts, topk, torch.bfloat16, bias_dtype, device.index
+        )
+    )
+
+
+@compile_ops("module_moe_asm")
+def topk_reg_mw_supports(
+    num_experts: int,
+    topk: int,
+    gating_dtype: int,
+    bias_dtype: int,
+    device_id: int = -1,
+) -> bool: ...
+
+
+@functools.lru_cache(maxsize=256)
+def _reg_mw_supports_cached(
+    num_experts: int,
+    topk: int,
+    gating_dtype: torch.dtype,
+    bias_dtype: torch.dtype,
+    device: int,
+) -> bool:
+    """topk_reg_mw_supports() memoised. Safe to cache: it is a pure function of
+    these arguments and of the device's architecture, and the device is in the
+    key."""
+    return bool(
+        topk_reg_mw_supports(
+            num_experts,
+            topk,
+            dtypes._aiter_dtype_id(gating_dtype),
+            dtypes._aiter_dtype_id(bias_dtype),
+            device,
+        )
+    )
 
 
 def _gfx1250_exact_sigmoid_topk(
@@ -152,6 +222,48 @@ def _use_flydsl_herd(
     )
 
 
+# The FlyDSL sqrtsoftplus router (flydsl/sqrtsoftplus_topk.py) takes the DeepSeek-V4 /
+# V4.1 shapes on gfx950: 384 experts top-6 and 128 experts top-3, bit for bit the HIP
+# topk_gating_kernel_opt. Verified and faster up to this many rows; larger stay on HIP.
+_FLYDSL_SQRTSOFTPLUS_MAX_M = 16384
+
+
+def _use_flydsl_sqrtsoftplus_topk(
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor,
+    need_renorm: bool,
+    routed_scaling_factor: float,
+    score_func: str,
+    num_shared_experts: int,
+    num_valid_rows: torch.Tensor | None,
+) -> bool:
+    if (
+        score_func != "sqrtsoftplus"
+        or num_shared_experts != 0
+        or gating_output.dim() != 2
+        or gating_output.shape[1] not in (384, 128)
+        or gating_output.shape[0] > _FLYDSL_SQRTSOFTPLUS_MAX_M
+    ):
+        return False
+    try:
+        from .flydsl.sqrtsoftplus_topk import sqrtsoftplus_topk_supported
+    except ImportError:  # no FlyDSL in this environment
+        return False
+    return sqrtsoftplus_topk_supported(
+        topk_weights,
+        topk_indices,
+        gating_output,
+        correction_bias,
+        need_renorm,
+        routed_scaling_factor,
+        score_func,
+        num_shared_experts,
+        num_valid_rows,
+    )
+
+
 def _valid_bias_dtypes(gating_dtype: torch.dtype) -> tuple[torch.dtype, ...]:
     """Bias dtypes instantiated for this gating dtype; see _AITER_TOPK_GATING_SLICE.
 
@@ -162,6 +274,15 @@ def _valid_bias_dtypes(gating_dtype: torch.dtype) -> tuple[torch.dtype, ...]:
     return (torch.float32, torch.bfloat16)
 
 
+def _topk_gating_fake(*args, **kwargs) -> None:
+    """Every result of this op is one of its in-place writes -- ``topk_weights``
+    and ``topk_indices`` -- so a trace of it produces nothing. The fake is what
+    lets `route` register the op, which keeps the plugin's dispatch out of a
+    caller's compiled graph."""
+    return
+
+
+@_route(op="topk_gating", version=1, fake=_topk_gating_fake)
 def topk_gating(
     topk_weights: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -229,6 +350,29 @@ def topk_gating(
             need_renorm,
             routed_scaling_factor,
             score_func,
+            num_valid_rows,
+        )
+        return
+    if _use_flydsl_sqrtsoftplus_topk(
+        topk_weights,
+        topk_indices,
+        gating_output,
+        correction_bias,
+        need_renorm,
+        routed_scaling_factor,
+        score_func,
+        num_shared_experts,
+        num_valid_rows,
+    ):
+        from .flydsl.sqrtsoftplus_topk import sqrtsoftplus_topk
+
+        sqrtsoftplus_topk(
+            topk_weights,
+            topk_indices,
+            gating_output,
+            correction_bias,
+            need_renorm,
+            routed_scaling_factor,
             num_valid_rows,
         )
         return
@@ -343,6 +487,22 @@ def moe_fused_gate(
     return topk_weights, topk_ids
 
 
+def _biased_grouped_topk_fake(*args, **kwargs) -> None:
+    """Every result of this op is one of its in-place writes -- ``topk_weights``
+    and ``topk_ids`` -- so a trace of it produces nothing. The fake is what
+    lets `route` register the op, which keeps the plugin's dispatch out of a
+    caller's compiled graph."""
+    return
+
+
+# Every path below writes topk_weights and topk_ids and nothing else, so the
+# list is exact rather than "unknown" (#7926).
+@_route(
+    op="biased_grouped_topk",
+    version=1,
+    fake=_biased_grouped_topk_fake,
+    mutates_args=["topk_weights", "topk_ids"],
+)
 def biased_grouped_topk(
     gating_output: torch.Tensor,
     correction_bias: torch.Tensor,
@@ -353,7 +513,30 @@ def biased_grouped_topk(
     need_renorm: bool,
     routed_scaling_factor: float = 1.0,  # mul to topk_weights
     num_valid_rows: torch.Tensor | None = None,  # see topk_gating
-):
+) -> None:
+    """Pick each token's top-k experts by sigmoid score plus a bias, in groups.
+
+    Writes ``topk_weights`` and ``topk_ids`` in place and returns None; no
+    other argument is written. ``topk`` is ``topk_ids.shape[1]``.
+
+    The score of an expert is ``sigmoid(gating_output)``. Experts are chosen
+    by score plus ``correction_bias``, which counts for the choice only, from
+    the ``topk_group`` best of ``num_expert_group`` equal groups of experts;
+    ``biased_grouped_topk_torch`` is the reference. The weights are the
+    unbiased scores of the chosen experts, divided by their sum when
+    ``need_renorm``, times ``routed_scaling_factor``.
+
+    ``num_valid_rows``: optional int32 device tensor whose first element is the
+    count of real rows. Rows at or past it are padding: their ids are written
+    -1 (which expert-parallel dispatch skips) and their weights 0. Read on
+    device, so a replayed CUDA graph follows each step's count.
+
+    With ``AITER_FLYDSL_USE_HERD=1``, a call with one group on gfx950 whose
+    row count and model profile HERD takes is answered by HERD routing
+    instead: top-(k+1) candidates and a drop by batch popularity, whose routes
+    are not the exact top-k above. A provider computing the exact top-k must
+    decline those calls.
+    """
     if (
         num_expert_group == 1
         and topk_group == 1
@@ -876,6 +1059,7 @@ def _top_k_per_row_prefill_sampled(
     workspace: torch.Tensor | None = None,
     ragged: bool = True,
     nan_high: bool = False,
+    stable: bool = False,
 ) -> None: ...
 
 
@@ -1003,6 +1187,7 @@ def _sampled_run(
     workspace: torch.Tensor | None,
     ragged: bool,
     nan_high: bool,
+    stable: bool = False,
 ) -> None:
     """The sampled launch on arguments already validated."""
     if workspace is None:
@@ -1027,6 +1212,7 @@ def _sampled_run(
         workspace,
         ragged,
         nan_high,
+        stable,
     )
 
 
@@ -1052,6 +1238,11 @@ def top_k_per_row_prefill_sampled(
     # as top_k_per_row_prefill's other paths do. True ranks every NaN above
     # +inf, topk_select's contract. Indices only: values must be None.
     nan_high: bool = False,
+    # Ascending column order, a tie going to the smaller column: what
+    # top_k_per_row_prefill's HIP one-block kernel gives under stable=True,
+    # and with nan_high what topk_select gives under tie='low', where every
+    # NaN is one value.
+    stable: bool = False,
 ) -> None:
     """Per-row top-k (prefill) via the sampled kernels.
 
@@ -1149,6 +1340,7 @@ def top_k_per_row_prefill_sampled(
         workspace,
         ragged,
         nan_high,
+        stable,
     )
 
 
@@ -1181,57 +1373,10 @@ def _top_k_per_row_decode(
 ) -> None: ...
 
 
-_FLYDSL_TOPK_DECODE_DISABLED = os.environ.get(
-    "AITER_DISABLE_FLYDSL_TOPK_DECODE", "0"
-) in ("1", "true", "True", "yes", "YES")
-
-# Dispatch uses physical width because seq_lens is device-resident; padded rows
-# with short effective lengths may therefore enter a long-row gate.
-# (minimum width, maximum width, maximum rows), with inclusive bounds.
-_FLYDSL_TOPK_DECODE_GATES = {
-    "gfx942": {
-        True: (
-            (0, 20_000, 64),
-            (131_072, None, 16),
-        ),
-        False: ((524_288, None, 32),),
-    },
-    "gfx950": {
-        True: (
-            (0, 20_000, 128),
-            (32_768, 65_535, 16),
-            (65_536, 131072, 32),
-            (131072, 200_000, 48),
-            (200_000, None, 64),
-        ),
-        False: ((131_072, None, 32),),
-    },
-}
-_FLYDSL_TOPK_DECODE_KS = (512, 1024, 2048, 4096)
-
-
-@functools.lru_cache(maxsize=128)
-def _flydsl_topk_decode_shape_supported(
-    arch: str,
-    stable: bool,
-    width: int,
-    num_rows: int,
-    k: int,
-) -> bool:
-    if k not in _FLYDSL_TOPK_DECODE_KS:
-        return False
-    return any(
-        min_width <= width
-        and (max_width is None or width <= max_width)
-        and 0 < num_rows <= max_rows
-        for min_width, max_width, max_rows in _FLYDSL_TOPK_DECODE_GATES[arch][stable]
-    )
-
-
-def _should_use_flydsl_topk_decode(
+def decode_backend_for_call(
     logits: torch.Tensor,
     next_n: int,
-    seq_lens: torch.Tensor,
+    seq_lens: torch.Tensor | None,
     indices: torch.Tensor,
     num_rows: int,
     stride0: int,
@@ -1239,34 +1384,24 @@ def _should_use_flydsl_topk_decode(
     k: int,
     stable: bool,
     values: torch.Tensor | None = None,
+    max_row_len: int | None = None,
     *,
     width: int | None = None,
-) -> bool:
-    """Whether the call goes to the FlyDSL decode top-k: gated by the row
-    width -- the logits' own, or the plane ``width`` packed rows stand for."""
-    if (
-        _FLYDSL_TOPK_DECODE_DISABLED
-        or not isinstance(logits, torch.Tensor)
-        or logits.ndim != 2
-    ):
-        return False
+) -> str:
+    """The backend this call should run, shape rule and tensor contract together.
 
-    arch = get_gfx()
-    if arch not in _FLYDSL_TOPK_DECODE_GATES:
-        return False
-
-    if not _flydsl_topk_decode_shape_supported(
-        arch,
-        stable,
-        logits.shape[1] if width is None else width,
-        num_rows,
-        k,
-    ):
-        return False
+    `width` is the plane width packed rows stand for, and defaults to the
+    logits' own.
+    """
+    backend = decode_backend_for_shape(
+        logits, seq_lens, num_rows, k, stable, values, max_row_len, width=width
+    )
+    if backend == BACKEND_DEFAULT:
+        return BACKEND_DEFAULT
 
     from .flydsl.topk.topk_per_row import is_flydsl_top_k_per_row_decode_supported
 
-    return is_flydsl_top_k_per_row_decode_supported(
+    supported = is_flydsl_top_k_per_row_decode_supported(
         logits,
         next_n,
         seq_lens,
@@ -1277,6 +1412,7 @@ def _should_use_flydsl_topk_decode(
         k,
         values,
     )
+    return backend if supported else BACKEND_DEFAULT
 
 
 def _hip_top_k_per_row_decode(
@@ -1308,6 +1444,15 @@ def _hip_top_k_per_row_decode(
     )
 
 
+def _top_k_per_row_decode_fake(*args, **kwargs) -> None:
+    """Every result of this op is one of its in-place writes -- ``indices``, and
+    ``values`` when given -- so a trace of it produces nothing. The fake is what
+    lets `route` register the op, which keeps the plugin's dispatch out of a
+    caller's compiled graph."""
+    return
+
+
+@_route(op="top_k_per_row_decode", version=2, fake=_top_k_per_row_decode_fake)
 def top_k_per_row_decode(
     logits: torch.Tensor,
     next_n: int,
@@ -1319,12 +1464,14 @@ def top_k_per_row_decode(
     k: int = 2048,
     stable: bool = False,
     values: torch.Tensor | None = None,
+    max_row_len: int | None = None,
     *,
     row_starts: torch.Tensor | None = None,
     plane_width: int | None = None,
 ) -> None:
-    """Per-row top-k (decode). Always uses the one-block kernel; the scratch
-    workspace is allocated + cached on the Python side and passed in, so the C++
+    """Per-row top-k (decode). `decode_backend_for_call` picks the kernel: the
+    one-block kernel, or a FlyDSL kernel on shapes where it is measured faster.
+    Scratch is allocated and cached on the Python side and passed in, so the C++
     side never allocates device scratch.
 
     When stable=True, the deterministic ascending-ordered, smallest-index
@@ -1336,6 +1483,16 @@ def top_k_per_row_decode(
     with -1 and the score with -inf, so the padding sorts below every real
     candidate and a consumer that ranks these scores needs no extra mask.
 
+    `max_row_len` is an upper bound on every `seqLens` entry, for a `logits`
+    buffer sized to a maximum context that decode only partly fills. Stating it
+    opts the call into the adaptive path; `None`, or a bound below 1, declines
+    that path only.
+
+    It sizes the kernel, never the read: rows are still read to `seqLens`. A
+    bound below a live row stays exact but runs slower; one far above builds a
+    larger kernel than needed. Under graph capture pass the model's maximum
+    context, since a bound that picks a new config compiles on its first call.
+
     Packed rows: ``logits`` is a flat buffer, row r's scores at element
     ``row_starts[r]`` [numRows] i32 (``stride0`` / ``stride1`` unused), the
     indices relative to that start. ``plane_width`` is the width of the plane
@@ -1344,9 +1501,9 @@ def top_k_per_row_decode(
     if row_starts is not None:
         return _top_k_per_row_decode_packed(
             logits, next_n, seqLens, indices, numRows, k, stable, values,
-            row_starts, plane_width,
+            row_starts, plane_width, max_row_len,
         )  # fmt: skip
-    if _should_use_flydsl_topk_decode(
+    backend = decode_backend_for_call(
         logits,
         next_n,
         seqLens,
@@ -1357,8 +1514,12 @@ def top_k_per_row_decode(
         k,
         stable,
         values,
-    ):
-        return flydsl_top_k_per_row_decode(
+        max_row_len=max_row_len,
+    )
+    if backend != BACKEND_DEFAULT:
+        from .flydsl.topk.topk_per_row import _decode_with_backend
+
+        return _decode_with_backend(
             logits,
             next_n,
             seqLens,
@@ -1369,10 +1530,13 @@ def top_k_per_row_decode(
             k,
             stable,
             values,
+            backend,
+            max_row_len,
+            validated=True,
         )
 
     # FlyDSL one-block outperforms HIP one-block on the remaining decode cases.
-    if not _FLYDSL_TOPK_DECODE_DISABLED:
+    if not _gate._FLYDSL_TOPK_DECODE_DISABLED:
         from .flydsl.topk.topk_per_row import (
             _is_flydsl_radix_topk_one_block_supported,
         )
@@ -1447,6 +1611,7 @@ def _top_k_per_row_decode_packed(
     values: torch.Tensor | None,
     row_starts: torch.Tensor,
     plane_width: int | None,
+    max_row_len: int | None = None,
 ) -> None:
     """`top_k_per_row_decode` on packed rows: the FlyDSL kernel a
     ``plane_width`` plane would get, reading each row at its start. The HIP
@@ -1457,40 +1622,23 @@ def _top_k_per_row_decode_packed(
         raise ValueError("packed logits must be a contiguous flat buffer")
     if row_starts.dtype != torch.int32 or row_starts.shape != (num_rows,):
         raise ValueError("row_starts must be int32 [num_rows]")
-    if _FLYDSL_TOPK_DECODE_DISABLED:
+    if _gate._FLYDSL_TOPK_DECODE_DISABLED:
         raise ValueError("packed rows need the FlyDSL decode top-k")
     from .flydsl.topk import topk_per_row as flydsl_topk
 
     # The kernels take their input as [rows, width] and validate it so; every
     # row of this view is the buffer itself, a row's start added in-kernel.
     view = flat.as_strided((num_rows, flat.numel()), (0, 1))
-    if _should_use_flydsl_topk_decode(
-        view,
-        next_n,
-        seq_lens,
-        indices,
-        num_rows,
-        0,
-        1,
-        k,
-        stable,
-        values,
-        width=plane_width,
-    ):
-        return flydsl_topk.flydsl_top_k_per_row_decode(
-            view,
-            next_n,
-            seq_lens,
-            indices,
-            num_rows,
-            0,
-            1,
-            k,
-            stable,
-            values,
-            row_starts=row_starts,
-            plane_width=plane_width,
-        )
+    backend = decode_backend_for_call(
+        view, next_n, seq_lens, indices, num_rows, 0, 1, k, stable, values,
+        max_row_len=max_row_len, width=plane_width,
+    )  # fmt: skip
+    if backend != BACKEND_DEFAULT:
+        return flydsl_topk._decode_with_backend(
+            view, next_n, seq_lens, indices, num_rows, 0, 1, k, stable, values,
+            backend, max_row_len, row_starts=row_starts, plane_width=plane_width,
+            validated=True,
+        )  # fmt: skip
     return flydsl_topk.flydsl_radix_topk_one_block(
         view,
         row_starts,
@@ -1619,11 +1767,14 @@ def flydsl_top_k_per_row_decode(
     k: int = 2048,
     stable: bool = False,
     values: torch.Tensor | None = None,
+    max_row_len: int | None = None,
 ) -> None:
     """FlyDSL per-row decode TopK with the same call shape as the HIP interface.
 
     This path is optimized for long-context decode, where its multi-CTA radix
     selection typically outperforms the HIP one-block implementation.
+
+    `top_k_per_row_decode` holds the `max_row_len` contract.
     """
     from .flydsl.topk.topk_per_row import (
         flydsl_top_k_per_row_decode as _flydsl_top_k_per_row_decode,
@@ -1640,6 +1791,7 @@ def flydsl_top_k_per_row_decode(
         k,
         stable,
         values,
+        max_row_len,
     )
 
 
