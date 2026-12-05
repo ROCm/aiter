@@ -1,7 +1,7 @@
 # Prefill attention over the paged KV cache on gfx942: the calls unified_attention
-# sends to its 2D kernel (kernel_unified_attention_2d), causal without window, ALiBi,
+# sends to its 2D launch of kernel_unified_attention, causal without window, ALiBi,
 # QQ bias, softcap or output quantization, head size 64, BF16 x BF16 or FP8 x FP8.
-# Same algorithm as kernel_unified_attention_2d (one program per KV head x query
+# Same algorithm as that 2D launch (one program per KV head x query
 # block of BLOCK_Q tokens x G query heads, online softmax in fp32 with exp2, sinks,
 # paged KV), with a KV loop that is MFMA-bound instead of VALU-bound on gfx942. Per
 # 64-key tile and wave the 2D kernel issues about 470 VALU instructions against 32
@@ -24,10 +24,11 @@
 # MFMA, the descales applied the same way) and gains from the mask split and the
 # folded scale.
 #
-# MI300X, gpt-oss-120b (64 query / 8 KV heads, head 64, sinks), BF16 KV on page 64:
-# 1.24-1.44x the 2D kernel on 4-16k-token chunks over 0-71k contexts (415-427
-# against 297-314 TFLOPS), 1.16-1.61x on 0.6-2.5k-token chunks; FP8 KV on page 128:
-# 1.10-1.12x on 1-16k-token chunks.
+# MI300X, gpt-oss-120b prefill chunks (64 query / 8 KV heads, head 64, sinks),
+# against the 2D kernel of AITER 0.1.28: BF16 KV on page 64 1.33-1.42x on
+# 5.9-16k-token chunks over 0-71k contexts (408-429 against 302-317 TFLOPS) and
+# 1.47-1.59x on 0.6-2.1k-token chunks; FP8 x FP8 on page 128 1.49-1.55x at the
+# default gfx942 config, 1.10-1.12x against the tuned FP8 row of ROCm/aiter#8380.
 import triton
 import triton.language as tl
 
@@ -180,9 +181,10 @@ def kernel_unified_attention_2d_gfx942(
     v_descale = 1.0
     if q_descale_ptr is not None:
         qk_scale = qk_scale * tl.load(q_descale_ptr)
-    # as kernel_unified_attention_2d: the KV descales apply when both are given
-    if k_descale_ptr is not None and v_descale_ptr is not None:
+    # as kernel_unified_attention: each descale applies when it is given
+    if k_descale_ptr is not None:
         qk_scale = qk_scale * tl.load(k_descale_ptr)
+    if v_descale_ptr is not None:
         v_descale = tl.load(v_descale_ptr)
 
     if USE_SINKS:
