@@ -695,6 +695,23 @@ def test_a_device_without_tuned_rows_is_not_served(layer, monkeypatch):
     assert MegaMoeTP.small_ok(64)
 
 
+def test_the_tuned_rows_are_keyed_by_the_live_gpu_arch(layer, monkeypatch):
+    """The table is looked up with the live device's arch: a build whose target arch (``get_gfx()``, what
+    ``device_key`` reports) is another one still serves the chain on a gfx950."""
+    lg, _, _ = layer
+    real = chain.device_key
+    monkeypatch.setattr(
+        chain, "device_key", lambda device=None: {**real(device), "gfx": "gfx942"}
+    )
+    chain._tuned.cache_clear()
+    try:
+        assert MegaMoeTP.small_ok(64)
+        assert _small(lg) is not None
+    finally:
+        monkeypatch.undo()
+        chain._tuned.cache_clear()
+
+
 # ---------------------------------------------------------------- latency (opt-in)
 
 

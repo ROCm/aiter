@@ -154,6 +154,9 @@ def _tuned(index: int) -> dict:
     try:
         key = {
             **device_key(torch.device("cuda", index)),
+            # the live GPU's arch, not the build target ``device_key`` reports (``get_gfx()``): a multi-arch build
+            # on a gfx950 node still finds its rows
+            "gfx": _arch_of(index),
             "model_dim": H,
             "inter_dim": I,
             "experts": E,
