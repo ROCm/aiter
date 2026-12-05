@@ -76,6 +76,7 @@ class TestGfx1250StrictOpusRow(unittest.TestCase):
     def setUp(self):
         if tuned._opus_launch is None:
             self.skipTest("OPUS is not importable")
+        from aiter.ops.opus import compiled_kids
         from csrc.opus_gemm.opus_gemm_common import get_kernel_instance
 
         instance = get_kernel_instance("gfx1250", "a16w16", self.KID, cu_num=self.CU)
@@ -89,6 +90,10 @@ class TestGfx1250StrictOpusRow(unittest.TestCase):
         for p in (
             mock.patch.object(tuned, "get_GEMM_A16W16_config_", lambda: {key: row}),
             mock.patch.object(tuned, "get_padded_m", lambda m, _n, _k, _gl: m),
+            # The row is a gfx1250 one, judged here by dispatch rules alone. On
+            # another host the loaded module's real manifest does not list it;
+            # test_opus_compiled_kid_fallback.py covers the compiled-kid gate.
+            mock.patch.object(compiled_kids, "compiled_opus_kids", lambda: None),
         ):
             p.start()
             self.addCleanup(p.stop)
