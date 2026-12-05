@@ -331,6 +331,8 @@ def test_rows_outside_the_window_raise(layer, n):
         (2, {"a8w4_gfx942_layout": True}),
         (1, {"gate_up_interleave": True}),
         (3, {"gate_up_interleave": True}),
+        (1, {"a8w4_gfx942_layout": True}),
+        (3, {"a8w4_gfx942_layout": True}),
     ],
 )
 def test_conflicting_layout_tags_raise(layer, pos, tags):

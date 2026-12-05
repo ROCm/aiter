@@ -222,7 +222,12 @@ def small_weights(
     if not (router_weight.is_floating_point() and router_bias.is_floating_point()):
         raise ValueError("small_weights: the router gate / bias must be floating point")
     # the shared operands are shuffled here: one that already went through aiter.ops.shuffle would be shuffled twice
-    tags = ("is_shuffled", "aiter_shuffle_layout", "gate_up_interleave")
+    tags = (
+        "is_shuffled",
+        "aiter_shuffle_layout",
+        "gate_up_interleave",
+        "a8w4_gfx942_layout",
+    )
     for name, t in zip(
         ("shared_w1", "shared_w1_scale", "shared_w2", "shared_w2_scale"), tensors
     ):
@@ -299,8 +304,9 @@ def _check(x, w1, w1_scale, w2, w2_scale, small) -> str | None:
             return f"{name} must be E8M0 (float8_e8m0fnu or uint8), got {s.dtype}"
         # shuffle_scale(..., is_guinterleave=True) tags its result: the routed scales are read in the plain
         # ``shuffle_scale`` layout (gate rows, then up rows)
-        if getattr(s, "gate_up_interleave", False):
-            return f"{name} is tagged gate_up_interleave=True: needs the separated shuffle_scale layout"
+        for tag in ("gate_up_interleave", "a8w4_gfx942_layout"):
+            if getattr(s, tag, False):
+                return f"{name} is tagged {tag}=True: needs the separated shuffle_scale layout"
         if not s.is_contiguous() or s.device != dev:
             return f"{name} must be contiguous on {dev}"
     return None
