@@ -317,3 +317,40 @@ def test_the_group_quant_fake_follows_its_spec():
     assert (out.shape, out.dtype) == (x.shape, dtypes.fp8)
     assert (res_out.shape, res_out.dtype) == (x.shape, x.dtype)
     assert (scale.shape, scale.dtype) == ((5, 6144 // 32), dtypes.fp8_e8m0)
+
+
+@pytest.mark.parametrize(
+    "gemma_norm, served, expected",
+    [(True, True, "pull"), (True, False, "split"), (False, True, "split")],
+)
+def test_the_mxfp8_pull_route_hands_back_out_residual_scale(gemma_norm, served, expected):
+    """Gemma MXFP8 where the pull engine serves the call: its one launch, its
+    ``(codes, scales, residual_out)`` handed back in the group-quant order
+    ``(out, residual_out, scale)``; otherwise the AR + RMSNorm and the quant."""
+    x = torch.zeros((8, 6144), dtype=torch.bfloat16)
+    weight = torch.ones(6144, dtype=torch.bfloat16)
+    codes, scales, res = object(), object(), object()
+    ca = SimpleNamespace(
+        disabled=False,
+        should_lamport_ar_rms=Mock(return_value=False),
+        should_fly_pull_rmsnorm_mxfp8=Mock(return_value=served),
+        fly_pull_rmsnorm_mxfp8=Mock(return_value=(codes, scales, res)),
+    )
+    comm = SimpleNamespace(
+        ca_comm=ca,
+        cpu_group="group",
+        gluon_ar=None,
+        gluon_ar_plain=None,
+        fused_allreduce_rmsnorm=Mock(return_value=(x, x)),
+    )
+    with patch("aiter.ops.quant.per_1x32_mx_quant_hip", return_value=(x, x)) as quant:
+        got = cc.CudaCommunicator.fused_allreduce_rmsnorm_group_quant(
+            comm, x, x, weight, 1e-6, "mxfp8", gemma_norm=gemma_norm
+        )
+    if expected == "pull":
+        assert got == (codes, res, scales)
+        assert ca.fly_pull_rmsnorm_mxfp8.call_args.args == (x, x, weight, 1e-6)
+        assert not quant.called and not comm.fused_allreduce_rmsnorm.called
+    else:
+        assert not ca.fly_pull_rmsnorm_mxfp8.called
+        assert quant.called and comm.fused_allreduce_rmsnorm.called
