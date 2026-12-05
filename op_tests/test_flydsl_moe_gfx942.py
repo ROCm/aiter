@@ -42,6 +42,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx
 from aiter.moev2.dispatch import tuned
 from aiter.moev2.problem import MoeProblem
 from aiter.moev2.segments.whole_graph import WholeGraph
+from aiter.ops.flydsl import fused_moe_gfx942
 from aiter.ops.flydsl.fused_moe_gfx942 import (
     Config,
     _fused_gateup_output,
@@ -1512,6 +1513,29 @@ def summarize(name, rows):
     )
 
 
+def test_doweight_first_use_in_graph_capture():
+    """doweight_stage1 whose first call is captured in a CUDA graph: eager calls
+    before and after the replay, and the replay itself, match the reference."""
+    for config, token in (
+        ("16_128_64_False:default:0", 4),
+        ("64_128_128_True:default:0", 512),
+    ):
+        use_prefill = Config.from_string(config).use_prefill
+        request, reference, _ = make_case(
+            token, 1024, 256, 16, 4, "ptpc", "silu", "random", use_prefill, None, True
+        )
+        impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+        # As in a process whose first call of this size is the captured one.
+        fused_moe_gfx942._ones.cache_clear()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_output = impl(request)
+        check_output(reference, impl(request), f"{config} eager before replay")
+        graph.replay()
+        check_output(reference, graph_output, f"{config} graph replay")
+        check_output(reference, impl(request), f"{config} eager after replay")
+
+
 def main():
     if get_gfx() != "gfx942":
         aiter.logger.warning(
@@ -1539,6 +1563,7 @@ def main():
     test_block_scale_block_size_m()
     test_block_scale_row_count()
     test_quant_per_tensor()
+    test_doweight_first_use_in_graph_capture()
     summarize(
         "Compact task table",
         [
