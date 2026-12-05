@@ -74,11 +74,13 @@ def run_gemm_a8w8_mxfp8_decode(XQ, WQ, x_scale, w_scale, Out, kernel_name):
     fp8 row-major, x_scale [M, K / 32] e8m0 row-major; WQ [N, K] fp8
     ``shuffle_weight(., (16, 16))``, w_scale [N, K / 32] e8m0 row-major; Out [M, N] bf16. All
     contiguous on one device."""
-    from aiter import dtypes
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
     from .kernels.tensor_shim import _run_compiled, check_e8m0, current_stream_arg
 
     owner = "FlyDSL gfx950 mxfp8 decode"
+    if get_gfx_runtime() != "gfx950":
+        raise RuntimeError(f"[{owner}] gfx950 only (scaled fp8 MFMA)")
     cfg = parse_kernel_name(kernel_name)
     m, k = XQ.shape
     n = WQ.shape[0]
@@ -89,8 +91,9 @@ def run_gemm_a8w8_mxfp8_decode(XQ, WQ, x_scale, w_scale, Out, kernel_name):
             raise RuntimeError(f"[{owner}] {name} must be contiguous on XQ's device")
     if w_scale.device != XQ.device:
         raise RuntimeError(f"[{owner}] w_scale must be on XQ's device")
-    if XQ.dtype != dtypes.fp8 or WQ.dtype != dtypes.fp8 or WQ.shape != (n, k):
-        raise RuntimeError(f"[{owner}] XQ [M, K] / WQ [N, K] must be {dtypes.fp8}")
+    e4m3 = torch.float8_e4m3fn
+    if XQ.dtype != e4m3 or WQ.dtype != e4m3 or WQ.shape != (n, k):
+        raise RuntimeError(f"[{owner}] XQ [M, K] / WQ [N, K] must be float8_e4m3fn")
     if Out.shape != (m, n) or Out.dtype != torch.bfloat16:
         raise RuntimeError(f"[{owner}] Out must be bf16 [M, N]")
     check_e8m0(x_scale, "x_scale", owner, (m, k // 32))

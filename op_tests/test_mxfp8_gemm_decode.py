@@ -137,6 +137,7 @@ def bench_decode(n, k, m, tm, tn, kw, cm):
         ret[f"{cand} err"] = checkAllclose(
             ref, y.float(), rtol=1e-2, atol=5e-2, msg=f"{cand} {name} M={m}"
         )
+        assert ret[f"{cand} err"] == 0, f"{cand} {name} M={m} outside tolerance"
     return ret
 
 
