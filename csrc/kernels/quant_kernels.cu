@@ -2758,8 +2758,15 @@ void dynamic_per_group_scaled_quant_fp4(aiter_tensor_t& out,         // [..., d]
         using input_dtype = typename aiter::hip2opus<scalar_t>::type;                                                  \
         const int cu_num = get_num_cu_func();                                                                          \
         const int max_warp_per_simd = 8;                                                                               \
-        const int warp_per_simd = BLOCK_SIZE / (opus::get_warp_size() * 4);                                            \
-        int grid_size = enable_ps ? max_warp_per_simd / warp_per_simd * cu_num : rows;                                 \
+        /* Thread groups that fill a CU: 8 waves on each of its 4 SIMDs. Same count as before for groups */            \
+        /* of 4 or 8 waves, and defined for a one-wave group (BLOCK_SIZE is parenthesized on purpose). */              \
+        const int tg_per_cu = max_warp_per_simd * 4 * opus::get_warp_size() / (BLOCK_SIZE);                            \
+        int grid_size = enable_ps ? tg_per_cu * cu_num : rows;                                                         \
+        /* The kernel splits its rows over num_tg groups: groups past the row count get no row, so do */               \
+        /* not launch them. Not when the row count comes from device memory (num_rows) or for calls */                 \
+        /* with a hash: those keep the launch they had. */                                                             \
+        if(num_rows_ptr == nullptr && smooth_scale_map_hash_ptr == nullptr)                                            \
+            grid_size = std::min(grid_size, std::max(rows, 1));                                                        \
         dim3 const grid(grid_size);                                                                                    \
         aiter::quant_kernel<input_dtype, DTYPE_O, BLOCK_SIZE, THREAD_DATA, TRANSPOSE_OUT_DIM01, HAS_MAP, HAS_HASH, MAX_EXPERT_SIZE> \
             <<<grid, dim3(BLOCK_SIZE), 0, stream>>>(                                                                   \
@@ -2802,6 +2809,44 @@ void dynamic_per_group_scaled_quant_fp4(aiter_tensor_t& out,         // [..., d]
             SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL(quant_kernel, DTYPE_O, THREAD_DATA, BLOCK_SIZE, false, true, false)      \
         else                                                                                                                   \
             SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL(quant_kernel, DTYPE_O, THREAD_DATA, BLOCK_SIZE, false, false, false)     \
+    }
+
+// The launches without a hash only (the one-wave tiers below never take a hash call).
+#define SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL_NOHASH_(quant_kernel, DTYPE_O, THREAD_DATA, BLOCK_SIZE)                      \
+    if(transpose_out_dim01)                                                                                                    \
+    {                                                                                                                          \
+        if(smooth_scale_map_ptr != nullptr)                                                                                    \
+            SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL(quant_kernel, DTYPE_O, THREAD_DATA, BLOCK_SIZE, true, true, false)       \
+        else                                                                                                                   \
+            SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL(quant_kernel, DTYPE_O, THREAD_DATA, BLOCK_SIZE, true, false, false)      \
+    }                                                                                                                          \
+    else                                                                                                                       \
+    {                                                                                                                          \
+        if(smooth_scale_map_ptr != nullptr)                                                                                    \
+            SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL(quant_kernel, DTYPE_O, THREAD_DATA, BLOCK_SIZE, false, true, false)      \
+        else                                                                                                                   \
+            SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL(quant_kernel, DTYPE_O, THREAD_DATA, BLOCK_SIZE, false, false, false)     \
+    }
+
+// int8 / fp8 out: a row that fits one wave (8 or 16 elements a thread) gets a one-wave thread group.
+// The row's max is then a plain wave reduce (no LDS, no barrier) and no wave runs the row body
+// without data; four times as many groups share the rows. The elements a thread holds and the
+// arithmetic on them are those of the 4-wave tiers, so the bytes are the same. Kept on the 4-wave
+// launch: calls with a hash (every group copies the hash table to LDS, 4 loads a thread there and
+// 16 in a one-wave group), calls whose row count is read on the device (num_rows) and
+// enable_ps = false.
+#define SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_DISPATCH_ONE_WAVE(quant_kernel, DTYPE_O, cols)              \
+    if(one_wave_ok && cols <= 8 * OneWaveBlockSize)                                                      \
+    {                                                                                                    \
+        SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL_NOHASH_(quant_kernel, DTYPE_O, 8, OneWaveBlockSize)    \
+    }                                                                                                    \
+    else if(one_wave_ok && cols <= 16 * OneWaveBlockSize)                                                \
+    {                                                                                                    \
+        SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL_NOHASH_(quant_kernel, DTYPE_O, 16, OneWaveBlockSize)   \
+    }                                                                                                    \
+    else                                                                                                 \
+    {                                                                                                    \
+        SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_DISPATCH(quant_kernel, DTYPE_O, cols)                       \
     }
 
 #define SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_DISPATCH(quant_kernel, DTYPE_O, cols)           \
@@ -2879,14 +2924,26 @@ void smooth_per_token_scaled_quant(
     HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
 
+    // One wave: the thread group of the short-row tiers (SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_DISPATCH_ONE_WAVE).
+    // A literal, not opus::get_warp_size(): it is a template argument of the kernels launched
+    // below, and that function gives 64 in the host pass of every target but 32 in the device
+    // pass of a wave-32 target (gfx1250), so the host would launch kernel instances the device
+    // code object does not hold. The one-wave tiers are taken only when the device's wave has
+    // 64 lanes (asked at run time); on a wave-32 device their calls go to the 4- / 8-wave
+    // kernels they ran on before those tiers existed.
+    constexpr int32_t OneWaveBlockSize = 64;
+    const bool one_wave_ok =
+        enable_ps && num_rows_ptr == nullptr && smooth_scale_map_hash_ptr == nullptr &&
+        get_warp_size_func() == static_cast<uint32_t>(OneWaveBlockSize);
+
     if(out.dtype() == AITER_DTYPE_fp8)
     {
-        SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_DISPATCH(
+        SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_DISPATCH_ONE_WAVE(
             smooth_per_token_scaled_quant_kernel, opus::fp8_t, cols);
     }
     else if(out.dtype() == AITER_DTYPE_i8)
     {
-        SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_DISPATCH(
+        SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_DISPATCH_ONE_WAVE(
             smooth_per_token_scaled_quant_kernel, opus::i8_t, cols);
     }
 #if defined(__Float4_e2m1fn_x2)
