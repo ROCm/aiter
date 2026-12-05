@@ -781,6 +781,22 @@ def test_qsa_stacked_decode_falls_back_without_a_tile(without_qsa_config):
     )
 
 
+def test_qsa_config_may_omit_entries(monkeypatch):
+    """An arch file that tunes only some kernels / phases keeps the heuristic
+    for the rest instead of raising."""
+    from aiter.ops.triton.attention import qsa
+
+    table = {"gqa_fp8": {"decode": {"BLOCK_N": 16}}}
+    monkeypatch.setattr(qsa, "load_config_json", lambda *a, **k: table)
+    qsa._tuned_tile.cache_clear()
+    try:
+        assert qsa._tuned_tile("gqa_fp8", "decode") == {"BLOCK_N": 16}
+        assert qsa._tuned_tile("gqa_fp8", "prefill") is None
+        assert qsa._tuned_tile("stacked_decode", "bf16") is None
+    finally:
+        qsa._tuned_tile.cache_clear()
+
+
 def test_qsa_stacked_scorer_respects_max_columns():
     from aiter.ops.qsa import qsa_paged_mqa_logits
 
