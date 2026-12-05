@@ -15,7 +15,7 @@ and costs no extra launch:
 
 K-waves sum their FP32 partials through LDS in rank order, so every output is the same bits for
 any (kw, pf, tile) choice that keeps the K order; the tile / prefetch knobs are tuning only.
-The per-row-count tiling for the 8-128 row decode path is ``decode_expert_gemms.tiles_for``.
+The per-row-count tiling for the 8-128 row decode path is the table of ``decode_small``.
 
 Ported from amd-kernels' ``moe/mxfp4_h6144_i768_e128_top4/{gemm1,gemm2}_a4w4_id_rows.py``,
 ``shared_gemm1_a8w8.py`` and ``shared_gemm2_a8w8.py`` (Apache-2.0, "Copyright contributors to the

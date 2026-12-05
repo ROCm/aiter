@@ -87,6 +87,15 @@ Environment switches (read when a layer is built / a kernel is compiled):
 The other AITER_BIGM_* names are the big-M tuned rows' options (the csv's opts column), not
 environment switches.
 
+Decode-size steps without the persistent kernel (``MegaMoeTP.small_weights`` / ``small_ok`` /
+``forward_small``, static: no instance, no collective): 8-128 rows of the E128 top-4, H6144 /
+I768 shape with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4) can run
+a chain of ordinary launches instead (kernels/mega_moe_tp/decode_small.py): router GEMM +
+top-4 + input quant, the routed GEMM pair with the shared expert folded in, the slot + shared
+sum. It takes the layer's bf16 rows and this rank's weight slices and returns this rank's
+partial output: there is no all-reduce inside, so the caller's next fused all-reduce (+ norm)
+sums the ranks. It leaves the GPU to other kernels and is CUDA-graph capturable.
+
 comm_dtype / ar_gather on the small engine: "int8" runs as "fp8" there (only the big-M
 kernel has the int8 wire), and with bf16 comm ar_gather="fp8" applies to the two-shot
 all-reduce only (ar, from 64 tokens; fewer tokens all-reduce in one shot, bf16).
@@ -731,3 +740,71 @@ class MegaMoeTP:
             self._bigm = None
         for eng in self._engines():
             eng.arena.close()
+
+    # ---- decode-size chain (no instance, no collective): see the module docstring
+
+    @staticmethod
+    def small_weights(
+        shared_w1,
+        shared_w1_scale,
+        shared_w2,
+        shared_w2_scale,
+        router_weight,
+        router_bias,
+    ) -> dict | None:
+        """The per-layer operands of ``forward_small``, built once at weight loading from
+        the shared expert's row-major MXFP8 tensors (gate_up [2I, H] E4M3FN + E8M0 scale
+        [2I, H / 32], down [H, I] + [H, I / 32]) and the router gate [128, 6144] / bias
+        [128]; None where the chain is not available (no FlyDSL, not gfx950, another
+        shape). See ``decode_small.small_weights``."""
+        try:
+            from .kernels.mega_moe_tp import decode_small
+        except ModuleNotFoundError:
+            return None
+        return decode_small.small_weights(
+            shared_w1,
+            shared_w1_scale,
+            shared_w2,
+            shared_w2_scale,
+            router_weight,
+            router_bias,
+        )
+
+    @staticmethod
+    def small_ok(rows: int) -> bool:
+        """``forward_small`` serves this row count here (8-128 rows, gfx950)."""
+        try:
+            from .kernels.mega_moe_tp import decode_small
+        except ModuleNotFoundError:
+            return False
+        return decode_small.small_ok(rows)
+
+    @staticmethod
+    def forward_small(
+        x,
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        small,
+        routed_scaling_factor=2.0,
+        num_valid_rows=None,
+    ) -> torch.Tensor:
+        """Router + routed experts + shared expert of bf16 ``x`` [rows, 6144] (8-128 rows)
+        as a chain of launches: ``w1`` / ``w2`` the routed MXFP4 weights
+        (``shuffle_weight(16, 16)``) with their ``shuffle_scale`` scales, ``small`` from
+        ``small_weights``. Returns this rank's partial bf16 [rows, 6144] (not all-reduced);
+        rows from ``num_valid_rows`` on are zeros. ValueError outside the contract. See
+        ``decode_small.forward_small``."""
+        from .kernels.mega_moe_tp import decode_small
+
+        return decode_small.forward_small(
+            x,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            small,
+            routed_scaling_factor,
+            num_valid_rows,
+        )

@@ -11,7 +11,6 @@ import struct
 
 import torch
 
-from .decode_moe_cfg import RouterCfg
 from .decode_router_common import on_supported_device, run_on_device
 from .decode_router_gemm import MAX_ROWS, router_gemm_partials
 from .decode_router_gemm_nblocks import _get_kernel as _get_router
@@ -19,11 +18,6 @@ from .decode_router_topk_quant import splitk_biased_topk_mxfp4_mxfp8_quant
 from .decode_router_topk_sorted import _get_kernel as _get_topk
 
 H, E, TOPK = 6144, 128, 4
-
-
-def router_quant_placement(m: int) -> int:
-    """0 (the quant stays in the top-k launch), 1 appended, 2 prepended to the router launch: the default config."""
-    return RouterCfg.default(m).quant
 
 
 def _router_gemm_topk_quant(
@@ -77,18 +71,19 @@ def route_quant_small(
     router_weight,
     router_weight_lines,
     correction_bias,
-    routed_scaling_factor=2.0,
-    cfg=None,
+    routed_scaling_factor,
+    cfg,
 ):
     """1-128 rows: router GEMM -> top-4 + MXFP4 / MXFP8 input quant ->
     ((q4, s4), (q8, s8), topk weights, topk ids); None outside the covered inputs, so the caller falls back.
 
     Args:
         x: bf16 [m, 6144], contiguous, on a gfx950 device.
-        router_weight: fp32 [128, 6144]; router_weight_lines: ``router_line_layout(router_weight)`` or None.
+        router_weight: fp32 [128, 6144]; router_weight_lines: ``router_line_layout(router_weight)`` (read by a
+            ``direct`` cfg; None otherwise).
         correction_bias: fp32 [128]. All three on x's device.
-        cfg: a ``decode_moe_cfg.RouterCfg`` (tuning config: split-K, kernel, tile, quant placement), default
-            ``RouterCfg.default(rows)``; None is returned for a cfg that does not fit the rows.
+        cfg: a ``decode_moe_cfg.RouterCfg`` (split-K, kernel, tile, quant placement; the tuned one of a row count
+            is ``decode_small.small_cfg(rows)[1]``); None is returned for a cfg that does not fit the rows.
     """
     n = x.shape[0]
     if not (
@@ -106,9 +101,7 @@ def route_quant_small(
         and on_supported_device(x, router_weight, correction_bias)
     ):
         return None
-    if cfg is None:
-        cfg = RouterCfg.default(n)
-    elif not cfg.fits(n):
+    if not cfg.fits(n):
         return None
     if cfg.quant:
         return _router_gemm_topk_quant(

@@ -368,17 +368,8 @@ def fused_moe(
     post_gemm2_rms_weight: torch.Tensor | None = None,
     post_gemm2_rms_eps: float = 1e-6,
     post_gemm2_rms_zero_centered: bool = False,
-    # appended after every earlier argument: positional callers keep their binding
-    shared_folded: bool = False,
-    shared_a1: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Same contract as `aiter.fused_moe.fused_moe`, served by aiter.moev2."""
-    if shared_folded:
-        # a tuned whole-graph row of tuned_shared_fmoe.csv, run by the legacy entry only
-        raise NotImplementedError(
-            "aiter.moev2 does not serve shared_folded=True; "
-            "use aiter.fused_moe.fused_moe (the legacy code)"
-        )
     if herd_topk and (w1_global_scale is not None or w2_global_scale is not None):
         raise ValueError("herd_topk does not support NVFP4 global scales")
     call = dict(locals())

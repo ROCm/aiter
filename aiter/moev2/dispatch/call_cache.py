@@ -104,9 +104,6 @@ PARAMS = {
     "post_gemm2_rms_zero_centered": EXEC,
     "shared_expert_id": EXEC,
     "clamp_shared": EXEC,
-    # (a shared-folded call returns from `fused_moe` before any cached dispatch)
-    "shared_folded": EXEC,
-    "shared_a1": EXEC,
     "ep_arena_handle": EXEC,
     "ep_combine_input_offset": EXEC,
     "ep_slot_stride_bytes": EXEC,

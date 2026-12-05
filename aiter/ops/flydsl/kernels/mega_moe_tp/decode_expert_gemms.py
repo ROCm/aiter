@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Host side of the decode-shape (8-128 row) MoE expert GEMM pair built from
-``decode_expert_tiles``: per-row-count tiling, launcher selection and the two launches
+``decode_expert_tiles``: launcher selection for a tiling and the two launches
 (GEMM1 + SwiGLU + MXFP4 quant, GEMM2 + top-k weighting) with the shared expert folded into
 both. GEMM1 builds its 16-row expert blocks from ``topk_ids`` (no sort launch); routing
 (router GEMM / top-k / activation quant) and the slot + shared reduction stay with the caller.
 
-Tiling follows amd-kernels' ``experts_a4w4_small.py`` id-rows host and the per-row-count retune
-of the shared tiles on top of it (rows per shared gate/up tile, columns per shared down tile,
-prefetch depth, GEMM1 prologue issue priority); every choice keeps the K order, so outputs are
-bit-identical across tilings.
+The tiling of a row count is the caller's (``decode_moe_cfg.ExpertCfg.to_tiles()``; the tuned table
+is ``decode_small``): amd-kernels' ``experts_a4w4_small.py`` id-rows host with the per-row-count
+retune of the shared tiles on top of it (rows per shared gate/up tile, columns per shared down
+tile, prefetch depth, GEMM1 prologue issue priority); every choice keeps the K order, so outputs
+are bit-identical across tilings.
 """
 
 import torch
@@ -33,43 +34,18 @@ from .decode_tile_primitives import (
 )
 
 ROWS = (8, 128)
-# rows where the retuned GEMM2 prefetch / GEMM1 prologue priority win
-ASM_ROWS = (32, 128)
 
 
 def supported(n: int) -> bool:
     return ROWS[0] <= n <= ROWS[1]
 
 
-def tiles_for(n: int, asm: bool = True) -> dict:
-    """Per-row-count tiling: 8 rows shared gate/up prefetch 3; 16 rows routed GEMM1 prefetch 6 +
-    128-column GEMM2 tiles; to 64 rows shared down tiles 128 columns + 32-row shared gate/up
-    tiles; to 128 rows 64-row shared gate/up tiles with prefetch 1. ``asm`` (32-128 rows):
-    routed GEMM2 prefetch 3 and GEMM1 prologue at issue priority 3 (-0.3..-1.2 us per layer).
-    """
-    if n <= 16:
-        cfg = {"sh_pf": 3} if n == 8 else {"g1_pf": 6, "g2_tn": 128}
-    elif n <= 64:
-        cfg = {"sh_tn": 128, "sh_bm": 32}
-    else:
-        cfg = {"sh_tn": 128, "sh_bm": 64, "sh_pf": 1}
-    if asm and ASM_ROWS[0] <= n <= ASM_ROWS[1]:
-        cfg = dict(cfg, g2_pf=3, g1_prio=(3, 0))
-    return cfg
-
-
 class DecodeExpertPlan:
     """Compiled launchers + grid sizes for ``n`` rows."""
 
-    def __init__(
-        self,
-        n: int,
-        asm: bool = True,
-        tiles: dict | None = None,
-        w13_split: bool = False,
-    ):
+    def __init__(self, n: int, tiles: dict, w13_split: bool = False):
         assert supported(n), n
-        cfg = tiles_for(n, asm) if tiles is None else tiles
+        cfg = tiles
         kw, bm = small_config_for(n)
         assert kw == 4 and bm == 16
         self.n, self.bm = n, bm
@@ -108,19 +84,16 @@ class DecodeExpertPlan:
 _plans: dict = {}
 
 
-def get_plan(
-    n: int, asm: bool = True, w13_split: bool = False, tiles: dict | None = None
-) -> DecodeExpertPlan:
-    """``tiles``: a tuning config (``decode_moe_cfg.ExpertCfg.to_tiles()``) replacing ``tiles_for(n, asm)``; every
-    field a tile knob of ``tiles_for`` plus ``sh_kw`` (shared gate/up K-waves), all bit-identical to the default
-    tiling. ``w13_split``: the routed ``w13`` operand is in the preshuffled ``[E, 2, I/16, block]`` layout (gate
+def get_plan(n: int, tiles: dict, w13_split: bool = False) -> DecodeExpertPlan:
+    """``tiles``: the tiling (``decode_moe_cfg.ExpertCfg.to_tiles()``), every value bit-identical to any other legal
+    one. ``w13_split``: the routed ``w13`` operand is in the preshuffled ``[E, 2, I/16, block]`` layout (gate
     blocks, then up blocks, as ``shuffle_weight`` leaves it) instead of the gate / up interleaved
     ``[E, I/16, 2, block]``; same outputs. The scales ``s13`` stay in the interleaved layout.
     """
-    key = (n, asm, w13_split, None if tiles is None else tuple(sorted(tiles.items())))
+    key = (n, w13_split, tuple(sorted(tiles.items())))
     p = _plans.get(key)
     if p is None:
-        p = _plans[key] = DecodeExpertPlan(n, asm, tiles=tiles, w13_split=w13_split)
+        p = _plans[key] = DecodeExpertPlan(n, tiles, w13_split=w13_split)
     return p
 
 
