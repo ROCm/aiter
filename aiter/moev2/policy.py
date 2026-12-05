@@ -99,9 +99,12 @@ def resolve_activation_dtype(
             else:
                 q_dtype_a = dtypes.bf16
         elif activation == ActivationType.Swiglu and gate_mode == GateMode.SEPARATED:
-            q_dtype_a = _bound_split(
-                M, _SWIGLU_MXFP4_BF16_BOUND, dtypes.bf16, dtypes.fp4x2
-            )
+            if gfx == "gfx942":
+                q_dtype_a = dtypes.bf16
+            else:
+                q_dtype_a = _bound_split(
+                    M, _SWIGLU_MXFP4_BF16_BOUND, dtypes.bf16, dtypes.fp4x2
+                )
         elif activation == ActivationType.Relu2:
             q_dtype_a = dtypes.bf16
         elif activation == ActivationType.Swiglu or gate_mode == GateMode.INTERLEAVE:
@@ -110,7 +113,7 @@ def resolve_activation_dtype(
             else:
                 q_dtype_a = _bound_split(M, bf16_fp8_bound, dtypes.bf16, dtypes.fp8)
         else:
-            q_dtype_a = dtypes.fp4x2
+            q_dtype_a = dtypes.bf16 if gfx == "gfx942" else dtypes.fp4x2
 
     if gfx in ("gfx1250", "gfx1250-strict"):
         if os.environ.get("AITER_FORCE_A8W4", "0") in ("1"):

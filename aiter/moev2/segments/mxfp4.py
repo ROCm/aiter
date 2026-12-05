@@ -113,10 +113,11 @@ def a8w4_caps(pads=False):
 
 
 def a16w4_caps():
-    """The FlyDSL a16w4 (`abf16_wfp4`) kernels: SiTUv2, and Swiglu off CK-Tile."""
+    """The FlyDSL a16w4 (`abf16_wfp4`) kernels: SiTUv2 and Swiglu off CK-Tile on gfx950,
+    and supported Silu/Swiglu/SiTUv2 MXFP4 a16w4 on gfx942."""
     return (
         Cap(
-            arch=A16W4_ARCHS,
+            arch=frozenset({"gfx950"}),
             act_in=frozenset({a16w4()}),
             w1=frozenset({mxfp4()}),
             w2=frozenset({mxfp4()}),
@@ -125,6 +126,20 @@ def a16w4_caps():
             gate_mode=frozenset({"separated"}),
             g1u1=frozenset({True}),
             features=frozenset({"ep_mask", "bias1", "bias2"}),
+            pads=True,
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+        ),
+        Cap(
+            arch=frozenset({"gfx942"}),
+            act_in=frozenset({a16w4()}),
+            w1=frozenset({mxfp4()}),
+            w2=frozenset({mxfp4()}),
+            out_dtype=frozenset({dtypes.bf16}),
+            activation=frozenset({"silu", "swiglu", "situv2"}),
+            gate_mode=frozenset({"separated"}),
+            shuffle=frozenset({"16x16"}),
+            g1u1=frozenset({True}),
+            features=frozenset(),
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -233,11 +248,12 @@ def mxfp4_row_rejection(p, row) -> RowRejection | None:
             "per-expert bias or interleaved gate/up weights; using default "
             "heuristics"
         )
-    # The bf16 operand preparation serves only Swiglu and SiTUv2; another activation
-    # matching the row through the activation-disabled fallback gets fp4 A.
-    if kn1.startswith("flydsl_moe1_abf16_wfp4_") and activation not in (
-        ActivationType.Swiglu,
-        ActivationType.Situv2,
+    # The bf16 operand preparation on gfx950 serves only Swiglu and SiTUv2; another
+    # activation matching the row through the activation-disabled fallback gets fp4 A.
+    if (
+        p.arch != "gfx942"
+        and kn1.startswith("flydsl_moe1_abf16_wfp4_")
+        and activation not in (ActivationType.Swiglu, ActivationType.Situv2)
     ):
         return RowRejection(
             f"[fused_moe] discarding a16w4 FlyDSL tuned config for "
@@ -355,8 +371,13 @@ def flydsl_default_kernels(p) -> DefaultKernels:
     a_type = "bf16" if act == dtypes.bf16 else "fp4" if act == dtypes.fp4x2 else "fp8"
     w_type = "fp8" if p.w1.dtype == dtypes.fp8 else "fp4"
     s2_tk = pick_flydsl_stage2_tile_k(p.shape.inter_dim)
+    s1_tk = 256
     # Per token tier: (tile_m, stage1 suffix, stage2 suffix).
-    if token < 2048:
+    if p.arch == "gfx942" and act == dtypes.bf16 and p.w1.dtype == dtypes.fp4x2:
+        tile_m = 16 if token < 1024 else 32 if token < 16384 else 64
+        s1_tk, s1_sfx = 128, ""
+        s2_sfx = "_bnt2" if tile_m == 16 else ""
+    elif token < 2048:
         tile_m, s1_sfx, s2_sfx = 32, "_w2", "_bnt2"
     elif token < 4096:
         tile_m, s1_sfx, s2_sfx = 64, "_w3_bnt0", ""
@@ -364,7 +385,7 @@ def flydsl_default_kernels(p) -> DefaultKernels:
         tile_m, s1_sfx, s2_sfx = 128, "_w2_bnt0", ""
     else:
         tile_m, s1_sfx, s2_sfx = 64, "_w4_bnt0", ""
-    base_kn1 = flydsl_kernel_name(1, a_type, w_type, out_type, tile_m, 128, 256)
+    base_kn1 = flydsl_kernel_name(1, a_type, w_type, out_type, tile_m, 128, s1_tk)
     base_kn2 = flydsl_kernel_name(
         2, a_type, w_type, out_type, tile_m, 128, s2_tk, "atomic"
     )
