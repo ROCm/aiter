@@ -108,41 +108,35 @@ def ensure_gfx_column(df):
 _LAST_READ: dict = {}
 
 
-def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
-    """Read one tuned CSV into `(primary, fallback)` dicts keyed on `_INDEX_COLS`.
+FLYDSL_FALLBACK_TAG = "flydsl_fallback"
 
-    `fallback` ignores `act_type` and is empty for a dedicated table. A `tag` keeps
-    only the rows with that `_tag` (rows tuned with a swiglu_limit); such a read is
-    not shared through `_LAST_READ`.
-    """
-    import pandas as pd
 
-    df = pd.read_csv(tune_file)
-    df = ensure_gfx_column(df)
-    if tag is not None:
-        tags = df["_tag"] if "_tag" in df.columns else pd.Series("", index=df.index)
-        df = df[tags.fillna("").astype(str) == tag]
-    elif "_tag" in df.columns:
-        df = df[df["_tag"].fillna("") != "flydsl_fallback"]
+class Table(tuple):
+    """`(primary, fallback)` of one tuned CSV. `replaced` is the same pair with every
+    `flydsl_fallback` row in place of the live row of its key (the kernels that row
+    replaced), or None for a table without such rows."""
 
+    replaced = None
+
+
+def _index_rows(df, _INDEX_COLS, dedicated, tune_file, warn=True):
+    """`(primary, fallback)` dicts of `df` keyed on `_INDEX_COLS`."""
     # Primary dict: keep original act_type for exact-match lookup.
     df_primary = df.copy()
     dup_mask = df_primary.duplicated(subset=_INDEX_COLS, keep="first")
     if dup_mask.any():
         if dedicated:
             raise ValueError(f"Duplicate dedicated FHMoE rows in {tune_file}")
-        logger.warning(
-            f"[fused_moe] duplicate tuned rows (primary) in {tune_file}; "
-            f"keeping first match for {int(dup_mask.sum())} rows"
-        )
+        if warn:
+            logger.warning(
+                f"[fused_moe] duplicate tuned rows (primary) in {tune_file}; "
+                f"keeping first match for {int(dup_mask.sum())} rows"
+            )
         df_primary = df_primary.loc[~dup_mask]
     primary = df_primary.set_index(_INDEX_COLS).to_dict("index")
 
     if dedicated:
-        result = (primary, {})
-        if tag is None:
-            _LAST_READ[(tune_file, dedicated)] = result
-        return result
+        return primary, {}
 
     # Fallback dict: disable act_type so any activation can match.
     df_fallback = df.copy()
@@ -162,14 +156,51 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
         df_fallback["act_type"] = _ACT_TYPE_DISABLED_KEY
     dup_mask = df_fallback.duplicated(subset=_INDEX_COLS, keep="first")
     if dup_mask.any():
-        logger.warning(
-            f"[fused_moe] duplicate tuned rows after disabling act_type in {tune_file}; "
-            f"keeping first match for {int(dup_mask.sum())} rows"
-        )
+        if warn:
+            logger.warning(
+                f"[fused_moe] duplicate tuned rows after disabling act_type in {tune_file}; "
+                f"keeping first match for {int(dup_mask.sum())} rows"
+            )
         df_fallback = df_fallback.loc[~dup_mask]
     fallback = df_fallback.set_index(_INDEX_COLS).to_dict("index")
+    return primary, fallback
 
-    result = (primary, fallback)
+
+def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
+    """Read one tuned CSV into a `Table`: `(primary, fallback)` dicts keyed on
+    `_INDEX_COLS`.
+
+    `fallback` ignores `act_type` and is empty for a dedicated table. A `tag` keeps
+    only the rows with that `_tag` (rows tuned with a swiglu_limit); such a read is
+    not shared through `_LAST_READ`.
+
+    Rows tagged `flydsl_fallback` are not live: each is the row a FlyDSL row of the
+    same key replaced. They are kept in `Table.replaced`, for the calls such a FlyDSL
+    row cannot run.
+    """
+    import pandas as pd
+
+    df = pd.read_csv(tune_file)
+    df = ensure_gfx_column(df)
+    replaced_df = None
+    if tag is not None:
+        tags = df["_tag"] if "_tag" in df.columns else pd.Series("", index=df.index)
+        df = df[tags.fillna("").astype(str) == tag]
+    elif "_tag" in df.columns:
+        is_replaced = df["_tag"].fillna("") == FLYDSL_FALLBACK_TAG
+        if is_replaced.any() and not dedicated:
+            # The table as it was before the FlyDSL rows, in file order: without
+            # the live row of every key that has a replaced row.
+            keys = pd.MultiIndex.from_frame(df[_INDEX_COLS])
+            replaced_df = df[is_replaced | ~keys.isin(keys[is_replaced])].copy()
+            replaced_df.loc[is_replaced, "_tag"] = float("nan")
+        df = df[~is_replaced]
+
+    result = Table(_index_rows(df, _INDEX_COLS, dedicated, tune_file))
+    if replaced_df is not None:
+        result.replaced = _index_rows(
+            replaced_df, _INDEX_COLS, dedicated, tune_file, warn=False
+        )
     if tag is None:
         _LAST_READ[(tune_file, dedicated)] = result
     return result

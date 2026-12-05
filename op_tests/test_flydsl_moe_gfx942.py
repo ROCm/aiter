@@ -22,9 +22,13 @@ import pandas as pd
 import torch
 
 import aiter
+import aiter.fused_moe as fused_moe_module
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
     AUX_SORT_OPUS,
+    fused_moe,
+    fused_moe_prepare_stage2,
+    fused_moe_run_stage2,
     fused_topk,
     get_2stage_cfgs,
     moe_sorting,
@@ -39,6 +43,7 @@ from aiter.fused_moe_registry import (
 from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
 from aiter.moev2.dispatch import tuned
+from aiter.moev2.dispatch.resolver import select_row
 from aiter.moev2.problem import MoeProblem
 from aiter.moev2.segments.whole_graph import WholeGraph
 from aiter.ops.flydsl import fused_moe_gfx942
@@ -304,12 +309,15 @@ def test_config_strings():
 
 
 def test_num_local_tokens_dispatch():
-    """A FlyDSL row keeps a call with num_local_tokens. A clamped SiLU whose
-    inter_dim CK cannot clamp (not a multiple of 128) and no FlyDSL row in use
-    takes the FlyDSL default for its token count."""
+    """A FlyDSL row of the batch-1, direct or 16-row decoding kernels keeps a
+    call with num_local_tokens; a per-token FP8 row of a sorted 32-row or
+    64-row tile keeps it only with a clamped SiLU, as before. A clamped SiLU
+    whose inter_dim CK cannot clamp (not a multiple of 128) and no FlyDSL row
+    in use takes the FlyDSL default for its token count."""
     configs = Path(aiter.__file__).parent / "configs/model_configs"
     qwen_csv = configs / "qwen3_5_35b_fp8_ptpc_tuned_fmoe.csv"
     qwen, v41 = (2048, 512, 257, 9), (5120, 576, 385, 7)
+    qwen128 = (2048, 128, 257, 9)
 
     def kernel(shape, token, limit, has_num_local_tokens, is_ep=False, bypass="0"):
         env = {"AITER_CONFIG_FMOE": str(qwen_csv), "AITER_BYPASS_TUNE_CONFIG": bypass}
@@ -339,8 +347,33 @@ def test_num_local_tokens_dispatch():
     # The row differs from the default, so keeping it and falling back differ.
     row = flydsl("64_256_128_True:default:0")
     assert kernel(qwen, 1024, None, False) == row
-    assert kernel(qwen, 1024, None, True) == row
+    assert kernel(qwen, 1024, None, True) is None
     assert kernel(qwen, 1024, 10.0, True) == row
+    for token, config in (
+        (1, "16_16_16_False:default:0"),
+        (4, "16_16_16_False_True:default:0"),
+        (32, "16_16_16_False:default:0"),
+        (128, "16_128_64_False:default:0"),
+    ):
+        assert kernel(qwen128, token, None, True) == flydsl(config), token
+    assert kernel(qwen128, 1024, None, False) == flydsl(
+        "64_128_256_True:1x4_64x256:128"
+    )
+    assert kernel(qwen128, 1024, None, True) is None
+    # Against the untuned CK default a sorted tile keeps the count: SwiGLU.
+    with patch("aiter.fused_moe.cfg_2stages", None), patch(
+        "aiter.fused_moe.get_cu_num", return_value=80
+    ):
+        get_2stage_cfgs.cache_clear()
+        try:
+            swiglu = get_2stage_cfgs(
+                1024, 6144, 384, 128, 4, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+                QuantType.per_Token, True, ActivationType.Swiglu, False, 0, 0,
+                has_num_local_tokens=True,
+            )  # fmt: skip
+            assert swiglu.full_impl is not None
+        finally:
+            get_2stage_cfgs.cache_clear()
     for token, config in (
         (1, "16_16_16_False:default:0"),
         (2, "16_16_16_False_True:default:0"),
@@ -416,6 +449,115 @@ def test_gelu_doweight_dispatch():
             finally:
                 get_2stage_cfgs.cache_clear()
                 AITER_CONFIGS.get_config_file.cache_clear()
+
+
+def stage_names(metadata):
+    """(stage-1 kernel name, stage-2 kernel name, block_m) of a two-stage config."""
+    return tuple(
+        getattr(stage, "keywords", {}).get("kernelName")
+        for stage in (metadata.stage1, metadata.stage2)
+    ) + (int(metadata.block_m),)
+
+
+def test_replaced_row_dispatch():
+    """Every shipped gfx942 FlyDSL row that replaced a tuned CK / ASM row keeps
+    that row next to it (_tag flydsl_fallback). A call the FlyDSL row cannot run
+    (expert_mask, per-expert bias, a caller block_size_M, a staged call, a BF16
+    row count on a sorted tile below 256 routes per expert) runs that row's
+    kernels, not the default heuristics; a call it can run keeps the FlyDSL
+    row. aiter.moev2 selects the same row."""
+    df = tuned.ensure_gfx_column(pd.read_csv(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE))
+    df = df[df["cu_num"] == 80].reset_index(drop=True)
+    keys = tuned.index_columns(False)
+    tags = df["_tag"].fillna("").astype(str).str.strip()
+    replaced = df[tags == "flydsl_fallback"].set_index(keys)
+    live = df[tags == ""].set_index(keys)
+    live = live[live["kernelName1"].astype(str).str.startswith(f"impl__{IMPL}__")]
+    pairs = live.join(replaced, rsuffix="_replaced", how="inner")
+    # 262 BF16 and 189 per-tensor FP8 rows were moved.
+    assert len(pairs) >= 451, len(pairs)
+    # A FlyDSL row that replaced nothing: its calls keep the default heuristics.
+    alone = live[~live.index.isin(replaced.index)]
+    assert len(alone), "no gfx942 FlyDSL row without a replaced row"
+
+    def resolve(row_key, staged=False, **kwargs):
+        (_, _, token, model_dim, inter_dim, expert, topk, act, dtype, q_dtype_a,
+         q_dtype_w, q_type, use_g1u1, doweight) = row_key  # fmt: skip
+        dt = {str(d): d for d in (dtypes.bf16, dtypes.fp8)}
+        args = (
+            int(token), int(model_dim), int(inter_dim), int(expert), int(topk),
+            dt[dtype], dt[q_dtype_a], dt[q_dtype_w],
+            getattr(QuantType, q_type.split(".")[-1]), bool(use_g1u1),
+            getattr(ActivationType, act.split(".")[-1]), bool(doweight), 0, 0,
+        )  # fmt: skip
+        resolver = fused_moe_module._staged_2stage_cfgs if staged else get_2stage_cfgs
+        metadata = resolver(*args, **kwargs)
+        if not staged:
+            # aiter.moev2 never sees a staged call.
+            problem = MoeProblem.from_legacy_key(
+                *args, **kwargs, arch="gfx942", cu_num=80
+            )
+            selected = select_row(problem, [])
+            name = str(selected["kernelName1"]) if selected is not None else ""
+            moved = name != tuned.lookup(problem)["kernelName1"]
+            kept = (
+                not moved
+                and not problem.is_ep
+                and WholeGraph().check_row(problem, selected, name) is None
+            )
+            assert kept == (metadata.full_impl is not None), (row_key, kwargs)
+            if moved and selected is not None:
+                assert stage_names(metadata)[0] == name, (row_key, kwargs)
+        return metadata
+
+    with patch("aiter.fused_moe.cfg_2stages", None), patch(
+        "aiter.fused_moe.get_cu_num", return_value=80
+    ):
+        get_2stage_cfgs.cache_clear()
+        try:
+            for row_key, row in pairs.iterrows():
+                previous = (
+                    row["kernelName1_replaced"],
+                    row["kernelName2_replaced"],
+                    int(row["block_m_replaced"]),
+                )
+                flydsl_block_m = int(row["block_m"])
+                per_tensor = "per_Tensor" in row_key[11]
+                msg = (row_key, row["kernelName1"])
+                assert resolve(row_key).full_impl is not None, msg
+                for call in (
+                    {"is_ep": True},
+                    {"has_stage1_bias": True},
+                    {"has_stage2_bias": True},
+                    {"has_stage2_scatter": True},
+                    {"block_size_M": 2 * flydsl_block_m},
+                    {"is_ep": True, "has_num_local_tokens": True},
+                ):
+                    assert stage_names(resolve(row_key, **call)) == previous, (
+                        msg,
+                        call,
+                    )
+                assert stage_names(resolve(row_key, staged=True)) == previous, msg
+                own_block = resolve(row_key, block_size_M=flydsl_block_m)
+                assert own_block.full_impl is not None, msg
+                # A row count: every per-tensor row (the CK path cannot run it)
+                # and every BF16 row but a sorted tile with few rows per expert.
+                counted = resolve(row_key, has_num_local_tokens=True)
+                token, expert, topk = int(row_key[2]), int(row_key[5]), int(row_key[6])
+                config = row["kernelName1"].split("__")[2]
+                sorted_tile = Config.from_string(config).use_prefill
+                if per_tensor or not sorted_tile or token * topk >= 256 * expert:
+                    assert counted.full_impl is not None, msg
+                else:
+                    assert stage_names(counted) == previous, msg
+            for row_key, row in alone.iterrows():
+                assert resolve(row_key).full_impl is not None, row_key
+                for call in ({"is_ep": True}, {"has_stage1_bias": True}):
+                    untuned = resolve(row_key, **call)
+                    assert untuned.full_impl is None, (row_key, call)
+                    assert not stage_names(untuned)[0], (row_key, call)
+        finally:
+            get_2stage_cfgs.cache_clear()
 
 
 def test_quant_per_tensor():
@@ -990,6 +1132,45 @@ def test_doweight_first_use_in_graph_capture():
         check_output(reference, impl(request), f"{config} eager after replay")
 
 
+def test_replaced_row_calls():
+    """fused_moe on the shape of a shipped BF16 row that replaced a CK row
+    (4096x192, 128 experts, 512 tokens on 80 CUs): a staged call, a call with
+    its own block_size_M and an expert_mask call run the kernels of the
+    replaced row and agree with the plain call, which runs the FlyDSL row."""
+    torch.manual_seed(0)
+    token, model_dim, inter_dim, experts, topk = 512, 4096, 192, 128, 8
+    hidden = torch.randn((token, model_dim), dtype=dtypes.bf16)
+    w1 = torch.randn((experts, 2 * inter_dim, model_dim), dtype=dtypes.bf16)
+    w2 = torch.randn((experts, model_dim, inter_dim), dtype=dtypes.bf16)
+    w1, w2 = shuffle_weight(w1, layout=(16, 16)), shuffle_weight(w2, layout=(16, 16))
+    options = {"activation": ActivationType.Silu, "quant_type": QuantType.No}
+
+    def call(ids, weights, **kwargs):
+        return fused_moe(hidden, w1, w2, weights, ids, **options, **kwargs)
+
+    score = torch.randn((token, experts), dtype=dtypes.bf16)
+    weights, ids = fused_topk(hidden, score, topk, True)
+    plain = call(ids, weights)
+    staged = fused_moe_run_stage2(
+        fused_moe_prepare_stage2(hidden, w1, w2, weights, ids, **options)
+    )
+    assert token_error(plain, staged) < PATH_DIFF_LIMIT
+    assert token_error(plain, call(ids, weights, block_size_M=32)) < PATH_DIFF_LIMIT
+    # EP: twice the experts, the upper half on this rank. The same routes as a
+    # call without a mask whose other routes carry no weight.
+    score = torch.randn((token, 2 * experts), dtype=dtypes.bf16)
+    weights, ids = fused_topk(hidden, score, topk, True)
+    expert_mask = torch.zeros(2 * experts + 1, dtype=torch.int32)
+    expert_mask[experts : 2 * experts] = 1
+    local = ids >= experts
+    plain = call(torch.where(local, ids - experts, 0), weights * local)
+    masked = call(ids, weights, expert_mask=expert_mask)
+    # Not compared: a token without a route on this rank, and one routed to
+    # this rank's expert 0, whose route the sort merges with the weightless ones.
+    routed = local.any(dim=1) & ~(ids == experts).any(dim=1)
+    assert token_error(plain[routed], masked[routed]) < PATH_DIFF_LIMIT
+
+
 def test_id_and_weight_dtypes():
     """int64 expert ids and FP64 routing weights, as torch.topk and a softmax
     in double return them, give the result of int32 ids and FP32 weights."""
@@ -1035,8 +1216,10 @@ def main():
     test_config_strings()
     test_num_local_tokens_dispatch()
     test_gelu_doweight_dispatch()
+    test_replaced_row_dispatch()
     test_quant_per_tensor()
     test_doweight_first_use_in_graph_capture()
+    test_replaced_row_calls()
     test_id_and_weight_dtypes()
     summarize(
         "Compact task table",

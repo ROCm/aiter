@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import contextvars
 import functools
 import math
 import os
@@ -182,7 +183,11 @@ from aiter.ops.flydsl.mxfp4_kname import (  # noqa: F401
     parse_flydsl_v2_gemm2_kernel,
     parse_g2_kname_any,
 )
-from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_limits import (
+    RUNTIME_SILU_LIMIT_QUANT_TYPES,
+    gfx942_row_keeps_row_count,
+    normalize_swiglu_limit,
+)
 from aiter.ops.moe_mxfp4_aux import (  # noqa: F401
     _MissingMxfp4MoeAuxInstances,
     is_mxfp4_moe_scatter_supported,
@@ -1386,8 +1391,8 @@ def _fused_moe_impl(
         activation, beta, linear_beta, swiglu_limit
     )
 
-    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False):
-        metadata = get_2stage_cfgs(
+    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        metadata = (resolve or get_2stage_cfgs)(
             get_padded_M(config_M),
             model_dim,
             inter_dim,
@@ -1425,6 +1430,16 @@ def _fused_moe_impl(
             has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
             block_size_M=block_size_M,
         )
+        if (
+            _stage2_override is not None
+            and metadata.full_impl is not None
+            and resolve is None
+        ):
+            # A staged call cannot run a whole-MoE row: ask for the two-stage
+            # config such a row gives it, if it has one.
+            return _resolve_metadata(
+                disable_inline_sort, exclude_mxmoe, _staged_2stage_cfgs
+            )
         return (
             metadata if _metadata_transform is None else _metadata_transform(metadata)
         )
@@ -2834,6 +2849,26 @@ def _warn_untuned_flydsl(keys, fallback: str) -> None:
     )
 
 
+# Set while a staged call (fused_moe_prepare_stage2, i.e. a stage-2 override)
+# resolves its config on a row that names a whole-MoE implementation. It is
+# not an argument of get_2stage_cfgs: aiter.moev2 mirrors that argument list
+# and never sees a staged call. _staged_2stage_cfgs is its only writer and has
+# its own cache, so the cache of get_2stage_cfgs never holds a staged result.
+_staged_lookup = contextvars.ContextVar("aiter_moe_staged_lookup", default=False)
+
+
+@functools.lru_cache(maxsize=256)
+def _staged_2stage_cfgs(*args, **kwargs):
+    """get_2stage_cfgs for a staged call. A whole-MoE implementation has no
+    separate stage 2: a gfx942 FlyDSL row gives the call the tuned CK / ASM row
+    it replaced, and every other such row resolves as in get_2stage_cfgs."""
+    token = _staged_lookup.set(True)
+    try:
+        return _get_2stage_cfgs_uncached(*args, **kwargs)
+    finally:
+        _staged_lookup.reset(token)
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic for
 # the kernel families its paths cover (listed in aiter/moev2/README.md): the tuned
 # lookup, row checks and log lines in aiter/moev2/dispatch/resolver.py, each default
@@ -3100,6 +3135,111 @@ def get_2stage_cfgs(
         return result, tier
 
     cfg, cfg_tier = _lookup_cfg(active_cfg_2stages)
+
+    def _replaced_row():
+        """(row, tier) of the tuned CK / ASM row that the gfx942 FlyDSL row of
+        this call replaced (_tag flydsl_fallback), looked up in the table as it
+        was before the FlyDSL rows; (None, None) when it replaced none."""
+        replaced_cfg_2stages = getattr(active_cfg_2stages, "replaced", None)
+        row, tier = (
+            _lookup_cfg(replaced_cfg_2stages) if cfg is not None else (None, None)
+        )
+        if row is None or row.get("kernelName1") == cfg.get("kernelName1"):
+            return None, None
+        return row, tier
+
+    def _whole_graph_unsupported(kernel_name1):
+        """What of this call a FlyDSL whole-MoE row cannot run, or None."""
+        # The gfx942 backend also runs num_local_tokens and doweight_stage1, and
+        # GELU on a row tuned for it: a row of another activation, found through
+        # the act_type-agnostic table, keeps the default heuristics.
+        gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
+        gfx942_gelu_row = (
+            gfx942_impl
+            and activation == ActivationType.Gelu
+            and keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
+            in active_cfg_2stages[0]
+        )
+        if not (
+            is_shuffled if opus_weights_shuffled is None else opus_weights_shuffled
+        ):
+            return "both w1 and w2 must be marked is_shuffled=True"
+        if has_stage1_bias or has_stage2_bias:
+            return "per-expert bias"
+        if doweight_stage1 and not gfx942_impl:
+            return "doweight_stage1=True"
+        if input_dtype is not None and input_dtype != dtypes.bf16:
+            return f"activation dtype {input_dtype}"
+        if has_stage2_scatter:
+            return "stage2_scatter"
+        if has_activation_scales:
+            return "prequantized activations"
+        # A clamped SiLU has kept its row count on a gfx942 FlyDSL row all along.
+        if has_num_local_tokens and not (
+            gfx942_impl
+            and (
+                (
+                    _swiglu_limit_is_active(swiglu_limit)
+                    and activation == ActivationType.Silu
+                )
+                or gfx942_row_keeps_row_count(
+                    kernel_name1,
+                    q_type,
+                    activation == ActivationType.Swiglu,
+                    token * topk,
+                    expert,
+                    _replaced_row()[0] is not None,
+                )
+            )
+        ):
+            return "num_local_tokens"
+        if hidden_pad or intermediate_pad:
+            return "hidden/intermediate padding"
+        if gate_mode is not GateMode.SEPARATED:
+            return f"gate mode {gate_mode.value!r}"
+        if (
+            activation not in (ActivationType.Silu, ActivationType.Swiglu)
+            and not gfx942_gelu_row
+        ):
+            return f"activation {activation}"
+        return None
+
+    # A gfx942 FlyDSL whole-MoE row that replaced a tuned CK / ASM row keeps that
+    # row in the table (_tag flydsl_fallback). A call the FlyDSL row cannot run
+    # is looked up in the table as it was before the FlyDSL rows, so it runs the
+    # kernels it was tuned to and every check below applies to them; without
+    # such a row the checks below drop the FlyDSL row for the default heuristics.
+    cfg_name1 = str(cfg.get("kernelName1", "") or "") if cfg is not None else ""
+    if cfg_name1.startswith("impl__flydsl_gfx942__") and not int(
+        os.environ.get("AITER_BYPASS_TUNE_CONFIG", "0")
+    ):
+        replaced_cfg, replaced_tier = _replaced_row()
+        if replaced_cfg is None:
+            cannot_run = None
+        elif is_ep:
+            cannot_run = "expert_mask"
+        elif _staged_lookup.get():
+            # fused_moe_prepare_stage2 / fused_moe_run_stage2 need a separate
+            # stage 2, which a whole-MoE implementation does not have.
+            cannot_run = "a staged call (separate stage 2)"
+        elif block_size_M is not None and int(block_size_M) != int(cfg["block_m"]):
+            cannot_run = f"block_size_M={block_size_M}"
+        elif (
+            _swiglu_limit_is_active(swiglu_limit)
+            and activation == ActivationType.Silu
+            and q_type != QuantType.per_Token
+        ):
+            # A clamped SiLU stays on a FlyDSL row only with per-token FP8.
+            cannot_run = f"swiglu_limit={swiglu_limit!r}"
+        else:
+            cannot_run = _whole_graph_unsupported(cfg_name1)
+        if cannot_run:
+            logger.warning(
+                f"[fused_moe] FlyDSL whole-graph config {cfg_name1!r} for {keys} "
+                f"does not run {cannot_run}; using the tuned row it replaced "
+                f"({replaced_cfg.get('kernelName1')!r})"
+            )
+            cfg, cfg_tier = replaced_cfg, replaced_tier
     limit_tag = (
         swiglu_limit_tag(swiglu_limit)
         if config_file is None
@@ -3548,40 +3688,7 @@ def get_2stage_cfgs(
         and activation == ActivationType.Silu
     )
     if full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
-        # The gfx942 backend also runs num_local_tokens and doweight_stage1, and
-        # GELU on a row tuned for it: a row of another activation, found through
-        # the act_type-agnostic table, keeps the default heuristics.
-        gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
-        gfx942_gelu_row = (
-            gfx942_impl
-            and activation == ActivationType.Gelu
-            and keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
-            in active_cfg_2stages[0]
-        )
-        unsupported = None
-        if not weights_shuffled:
-            unsupported = "both w1 and w2 must be marked is_shuffled=True"
-        elif has_stage1_bias or has_stage2_bias:
-            unsupported = "per-expert bias"
-        elif doweight_stage1 and not gfx942_impl:
-            unsupported = "doweight_stage1=True"
-        elif input_dtype is not None and input_dtype != dtypes.bf16:
-            unsupported = f"activation dtype {input_dtype}"
-        elif has_stage2_scatter:
-            unsupported = "stage2_scatter"
-        elif has_activation_scales:
-            unsupported = "prequantized activations"
-        elif has_num_local_tokens and not gfx942_impl:
-            unsupported = "num_local_tokens"
-        elif hidden_pad or intermediate_pad:
-            unsupported = "hidden/intermediate padding"
-        elif gate_mode is not GateMode.SEPARATED:
-            unsupported = f"gate mode {gate_mode.value!r}"
-        elif (
-            activation not in (ActivationType.Silu, ActivationType.Swiglu)
-            and not gfx942_gelu_row
-        ):
-            unsupported = f"activation {activation}"
+        unsupported = _whole_graph_unsupported(kernel_name1)
         if unsupported is not None:
             cfg = None
             full_impl = None
@@ -4591,11 +4698,13 @@ def _stage2_fp8_cfg_2stages():
 
 moev2_tuned.share_stage2_fp8_table(_stage2_fp8_cfg_2stages)
 _get_2stage_cfgs_cache_clear = get_2stage_cfgs.cache_clear
+_get_2stage_cfgs_uncached = get_2stage_cfgs.__wrapped__
 
 
 def _clear_dispatch_caches():
     # aiter.moev2 caches the same decisions for the calls it runs.
     _get_2stage_cfgs_cache_clear()
+    _staged_2stage_cfgs.cache_clear()
     moev2_tuned.clear_cache()
 
 

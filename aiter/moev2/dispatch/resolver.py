@@ -39,7 +39,12 @@ from ..segments.defaults import (
     default_ksplit,
     use_nt,
 )
-from ..segments.whole_graph import FusedMoeImplResolutionError, resolve_fused_moe_impl
+from ..segments.whole_graph import (
+    FusedMoeImplResolutionError,
+    gfx942_row_cannot_run,
+    replaced_row,
+    resolve_fused_moe_impl,
+)
 from . import kernel_names, overrides, profile, ranking, tuned
 from .buf import CALL_INPUT
 from .ops import Op, chain
@@ -147,6 +152,25 @@ def select_row(problem, logs):
     if problem.extras.get("tuned_table") is not None:
         return cfg
     keys = problem.log_keys()
+    # As in fused_moe.get_2stage_cfgs: a gfx942 FlyDSL row that replaced a tuned
+    # CK / ASM row keeps that row in the table (_tag flydsl_fallback), and a call
+    # the FlyDSL row cannot run is looked up in the table as it was before.
+    cfg_table = None  # the table `cfg` is from; None is the live one
+    cfg_name1 = str(cfg.get("kernelName1", "") or "") if cfg is not None else ""
+    if cfg_name1.startswith("impl__flydsl_gfx942__") and not overrides.bypass_tuned():
+        replaced_cfg = replaced_row(problem, cfg)
+        cannot_run = replaced_cfg is not None and gfx942_row_cannot_run(
+            problem, cfg, cfg_name1
+        )
+        if cannot_run:
+            line = (
+                f"[fused_moe] FlyDSL whole-graph config {cfg_name1!r} for {keys} "
+                f"does not run {cannot_run}; using the tuned row it replaced "
+                f"({replaced_cfg.get('kernelName1')!r})"
+            )
+            logs.append((WARNING, line))
+            cfg = replaced_cfg
+            cfg_table = getattr(tuned.table_for(problem), "replaced", None)
     activation = problem.activation.activation
     limit_tag = (
         problem.quant_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
@@ -157,7 +181,7 @@ def select_row(problem, logs):
         fp8_cfg, fp8_tier = tuned.lookup_with_tier(problem, tuned.stage2_fp8_table())
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (
-            cfg is None or fp8_tier >= tuned.lookup_with_tier(problem)[1]
+            cfg is None or fp8_tier >= tuned.lookup_with_tier(problem, cfg_table)[1]
         ):
             line = (
                 f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for "
