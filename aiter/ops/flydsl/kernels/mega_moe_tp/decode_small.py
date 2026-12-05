@@ -61,7 +61,7 @@ _FP4_DTYPES = (dtypes.fp4x2, torch.uint8)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.uint8)
 _E8M0_DTYPES = (dtypes.fp8_e8m0, torch.uint8)
 _SHUFFLE_LAYOUT = (16, 16)
-_KEYS = ("sw1", "ss13", "sw2", "ss2", "gate", "lines", "bias", "rows")
+_KEYS = ("sw1", "ss13", "sw2", "ss2", "gate", "lines", "bias")
 # (routed w13 scale re-layout, its source) by the source's storage: the routed scales come with every call
 _S13: dict = {}
 _PLANS: dict = {}
@@ -236,10 +236,6 @@ def small_weights(
         "gate": gate,
         "lines": router_line_layout(gate),
         "bias": router_bias.to(torch.float32).reshape(E).contiguous(),
-        # row ids [128, 1] of the ``num_valid_rows`` pad-row fill
-        "rows": torch.arange(SMALL_ROWS[1], dtype=torch.int32, device=gate.device).view(
-            -1, 1
-        ),
     }
     _settle(gate)
     return small
@@ -331,9 +327,9 @@ def forward_small(
             [E, H, I / 32]).
         small: ``small_weights(...)`` of the layer (shared expert and router).
         routed_scaling_factor: folded into the top-k weights.
-        num_valid_rows: int or int tensor; rows from it on are padding and are returned as zeros (their routed and
-            shared outputs are computed and then replaced: one ``torch.where``; the follow-up masks them inside
-            the launches instead).
+        num_valid_rows: a one-element int32 / int64 tensor on x's device (a CUDA-graph bucket's real row count),
+            read on the device by the router launches: the rows from it on are padding, are not read (whatever
+            they hold) and come back as zeros. None: every row is real.
 
     Returns:
         bf16 [rows, 6144], TP-partial: the caller's all-reduce sums the ranks.
@@ -360,11 +356,13 @@ def forward_small(
         small["bias"],
         routed_scaling_factor,
         small_cfg(rows)[1],
+        num_valid_rows,
     )
     if routed is None:
         raise ValueError(
-            f"MegaMoeTP.forward_small: the router does not take these operands (x and the small weights on one "
-            f"gfx950 device), got x on {x.device}"
+            "MegaMoeTP.forward_small: the router does not take these operands (x and the small weights on one "
+            "gfx950 device, num_valid_rows a one-element int32 / int64 tensor on it), got x on "
+            f"{x.device}, num_valid_rows {type(num_valid_rows).__name__}"
         )
     (xq, xs), (q8, s8), topk_weight, topk_ids = routed
     u8 = lambda t: t.view(torch.uint8).view(-1)
@@ -380,10 +378,7 @@ def forward_small(
         topk_weight,
     )
     # dropped routes (ids outside [0, E)) leave their GEMM2 slot rows unwritten: the reduction masks them
-    out = moe_slots_shared_reduce(slots, shared, topk_ids=topk_ids, num_experts=E)
-    if num_valid_rows is not None:
-        out = torch.where(small["rows"][:rows] < num_valid_rows, out, 0)
-    return out
+    return moe_slots_shared_reduce(slots, shared, topk_ids=topk_ids, num_experts=E)
 
 
 __all__ = [

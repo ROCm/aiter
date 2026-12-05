@@ -11,7 +11,7 @@ import struct
 
 import torch
 
-from .decode_router_common import on_supported_device, run_on_device
+from .decode_router_common import on_supported_device, run_on_device, valid_rows_arg
 from .decode_router_gemm import MAX_ROWS, router_gemm_partials
 from .decode_router_gemm_nblocks import _get_kernel as _get_router
 from .decode_router_topk_quant import splitk_biased_topk_mxfp4_mxfp8_quant
@@ -21,9 +21,11 @@ H, E, TOPK = 6144, 128, 4
 
 
 def _router_gemm_topk_quant(
-    x, router_weight, correction_bias, routed_scaling_factor, cfg
+    x, router_weight, correction_bias, routed_scaling_factor, cfg, valid=None
 ):
-    """``cfg.quant`` != 0: the router launch also quantizes x; the sorted top-k launch then only picks."""
+    """``cfg.quant`` != 0: the router launch also quantizes x; the sorted top-k launch then only picks.
+    ``valid`` (int32 [1] on the device): the quant workgroups read the rows from it on as zero x, the top-k launch
+    as zero partials."""
     m = x.shape[0]
     split = cfg.split_k
     dev = x.device
@@ -34,9 +36,18 @@ def _router_gemm_topk_quant(
     s = torch.empty((m, H // 32), dtype=torch.uint8, device=dev)
     q8 = torch.empty((m, H), dtype=torch.uint8, device=dev)
     s8 = torch.empty((m, H // 32), dtype=torch.uint8, device=dev)
+    masked = valid is not None
+    valid_ptr = valid.data_ptr() if masked else 0
     run_on_device(
         _get_router(
-            split, cfg.block_k, cfg.waves, cfg.nbw, cfg.quant, cfg.x_direct, True
+            split,
+            cfg.block_k,
+            cfg.waves,
+            cfg.nbw,
+            cfg.quant,
+            cfg.x_direct,
+            True,
+            masked,
         ),
         dev,
         x.data_ptr(),
@@ -48,9 +59,10 @@ def _router_gemm_topk_quant(
         s.data_ptr(),
         q8.data_ptr(),
         s8.data_ptr(),
+        valid_ptr,
     )
     run_on_device(
-        _get_topk(E, TOPK, split, True),
+        _get_topk(E, TOPK, split, True, masked),
         dev,
         partials.data_ptr(),
         correction_bias.data_ptr(),
@@ -62,6 +74,7 @@ def _router_gemm_topk_quant(
         E,
         TOPK,
         struct.unpack("<i", struct.pack("<f", routed_scaling_factor))[0],
+        valid_ptr,
     )
     return (q, s), (q8, s8), weights, ids
 
@@ -73,6 +86,7 @@ def route_quant_small(
     correction_bias,
     routed_scaling_factor,
     cfg,
+    num_valid_rows=None,
 ):
     """1-128 rows: router GEMM -> top-4 + MXFP4 / MXFP8 input quant ->
     ((q4, s4), (q8, s8), topk weights, topk ids); None outside the covered inputs, so the caller falls back.
@@ -84,6 +98,10 @@ def route_quant_small(
         correction_bias: fp32 [128]. All three on x's device.
         cfg: a ``decode_moe_cfg.RouterCfg`` (split-K, kernel, tile, quant placement; the tuned one of a row count
             is ``decode_small.small_cfg(rows)[1]``); None is returned for a cfg that does not fit the rows.
+        num_valid_rows: a one-element int32 / int64 tensor on x's device (e.g. a CUDA-graph bucket's real row
+            count; an int64 is read by its low word). The launches read it on the device: the rows from it on (pad
+            rows, whatever they hold) give exactly the outputs of all-zero rows. Their x is not read by the quant
+            and their router partials are not read by the top-k. None (the default) runs the unmasked kernels.
     """
     n = x.shape[0]
     if not (
@@ -101,11 +119,16 @@ def route_quant_small(
         and on_supported_device(x, router_weight, correction_bias)
     ):
         return None
+    valid = None
+    if num_valid_rows is not None:
+        valid = valid_rows_arg(x, num_valid_rows)
+        if valid is None:
+            return None
     if not cfg.fits(n):
         return None
     if cfg.quant:
         return _router_gemm_topk_quant(
-            x, router_weight, correction_bias, routed_scaling_factor, cfg
+            x, router_weight, correction_bias, routed_scaling_factor, cfg, valid
         )
     parts = router_gemm_partials(x, router_weight, router_weight_lines, cfg)
     if (
@@ -115,6 +138,6 @@ def route_quant_small(
     ids = torch.empty((n, TOPK), dtype=torch.int32, device=x.device)
     wt = torch.empty((n, TOPK), dtype=torch.float32, device=x.device)
     q4, q8 = splitk_biased_topk_mxfp4_mxfp8_quant(
-        parts, correction_bias, wt, ids, routed_scaling_factor, x
+        parts, correction_bias, wt, ids, routed_scaling_factor, x, valid
     )
     return q4, q8, wt, ids

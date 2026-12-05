@@ -169,14 +169,25 @@ def test_forward_small_takes_flat_scales_and_any_float_gate(layer):
 
 
 @pytest.mark.parametrize("n,valid", [(8, 5), (16, 16), (40, 33), (128, 1)])
-def test_num_valid_rows_zeroes_the_pad_rows(layer, n, valid):
+def test_num_valid_rows_masks_the_pad_rows(layer, n, valid):
+    """Pad rows (stale values, a NaN and an Inf included) are not read and come back as zeros; the valid rows are
+    bit for bit those of the zero-padded input. The count is read on the device (int32 or int64).
+    """
     _, routed, small = layer
     x = _x(n)
-    full = MegaMoeTP.forward_small(x, *routed, small, SCALE)
-    for nv in (valid, torch.tensor(valid, device=dev)):
-        out = MegaMoeTP.forward_small(x, *routed, small, SCALE, num_valid_rows=nv)
-        assert torch.equal(out[:valid], full[:valid])
-        assert (out[valid:] == 0).all()
+    clean, dirty = x.clone(), x.clone()
+    clean[valid:] = 0
+    if valid < n:
+        dirty[valid:] = dirty[valid:] * 50 + 7
+        dirty[valid, 7], dirty[-1, 9] = float("nan"), float("inf")
+    want = MegaMoeTP.forward_small(clean, *routed, small, SCALE)
+    assert (want[valid:] == 0).all()
+    for dtype in (torch.int32, torch.int64):
+        nv = torch.tensor([valid], dtype=dtype, device=dev)
+        got = MegaMoeTP.forward_small(dirty, *routed, small, SCALE, num_valid_rows=nv)
+        assert torch.equal(got, want)
+    with pytest.raises(ValueError):  # a host int cannot follow a CUDA-graph replay
+        MegaMoeTP.forward_small(x, *routed, small, SCALE, num_valid_rows=valid)
 
 
 # ---------------------------------------------------------------- independent fp32 reference

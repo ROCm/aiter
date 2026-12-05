@@ -85,6 +85,7 @@ def router_gemm_partials(hidden_states, router_weight, router_weight_lines, cfg)
         exe = _get_kernel(
             split_k, block_k, cfg.waves, cfg.nbw, 0, cfg.x_direct, token_major
         )
-        args = (x, router_weight.data_ptr(), p, m, sx, 0, 0, 0, 0)  # no quant outputs
+        # no quant outputs, no pad-row bound
+        args = (x, router_weight.data_ptr(), p, m, sx, 0, 0, 0, 0, 0)
     run_on_device(exe, hidden_states.device, *args)
     return result

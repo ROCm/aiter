@@ -250,6 +250,35 @@ def test_router_launch_with_input_quant(n, pad):
     _check_quant(x, q4, s4, q8, s8)
 
 
+@pytest.mark.parametrize("n", [8, 32, 64, 128])
+def test_pad_rows_follow_num_valid_rows_across_graph_replays(n):
+    """``num_valid_rows`` is read on the device: a captured CUDA graph follows its value at replay time, and the
+    rows from it on (stale values, NaN / Inf included: the loads are masked by a select) give bit for bit the
+    outputs of zeroed rows."""
+    x, w, bias = _router_inputs(n, 5)
+    wl, cfg = router_line_layout(w), small_cfg(n)[1]
+    flat = lambda r: (*r[0], *r[1], r[2], r[3])
+    buf = x.clone()
+    nv = torch.tensor([n], dtype=torch.int32, device="cuda")
+    route_quant_small(buf, w, wl, bias, SCALE, cfg, nv)  # compile outside capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = route_quant_small(buf, w, wl, bias, SCALE, cfg, nv)
+    for valid, fill in ((n - 3, float("nan")), (1, float("inf")), (n, 0.0), (5, 1e4)):
+        clean = x.clone()
+        clean[valid:] = 0
+        nv.fill_(valid)
+        buf.copy_(x)
+        buf[valid:] = fill
+        graph.replay()
+        torch.cuda.synchronize()
+        want = route_quant_small(clean, w, wl, bias, SCALE, cfg)
+        assert all(torch.equal(g, r) for g, r in zip(flat(got), flat(want))), valid
+    for bad in (nv.cpu(), torch.tensor([n, n], dtype=torch.int32, device="cuda"), n):
+        assert route_quant_small(x, w, wl, bias, SCALE, cfg, bad) is None
+
+
 def test_router_unsupported_inputs_return_none():
     x, w, bias = _router_inputs(8, 1)
     wl, cfg = router_line_layout(w), small_cfg(8)[1]
