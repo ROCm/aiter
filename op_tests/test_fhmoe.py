@@ -1795,6 +1795,7 @@ def test_clamp_shared_preserves_existing_positional_argument_order():
         "post_gemm2_rms_weight",
         "post_gemm2_rms_eps",
         "post_gemm2_rms_zero_centered",
+        "mxfp8_copy_out",
     ]
     assert list(inspect.signature(fhmoe_module.fhmoe_fake).parameters)[-2:] == [
         "output",

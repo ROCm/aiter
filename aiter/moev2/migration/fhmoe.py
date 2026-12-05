@@ -77,6 +77,8 @@ _OP_DEFAULTS = {
     "post_gemm2_rms_weight": None,
     "post_gemm2_rms_eps": 1e-6,
     "post_gemm2_rms_zero_centered": False,
+    "mxfp8_copy_payload": None,
+    "mxfp8_copy_scale": None,
 }
 # Problem features `_validate_fhmoe_contract` rejects before the dispatch.
 _CONTRACT_EXCLUDES = frozenset({"ep_mask", "bias1", "bias2"})
