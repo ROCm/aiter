@@ -451,6 +451,65 @@ def test_gelu_doweight_dispatch():
                 AITER_CONFIGS.get_config_file.cache_clear()
 
 
+def test_dp_shared_expert_replaced_rows():
+    """aiter.fused_moe_dp_shared_expert reads the shipped tuned_fmoe.csv itself and
+    launches CK / ASM stage kernels only: it must load the table on every arch,
+    resolve the key of a moved row to the row that the FlyDSL row replaced
+    (_tag flydsl_fallback), and never hand a whole-MoE implementation name to a
+    stage kernel."""
+    import aiter.fused_moe_dp_shared_expert as dp_moe
+
+    tune_file = os.path.join(dp_moe.AITER_ROOT_DIR, "aiter/configs/tuned_fmoe.csv")
+    df = tuned.ensure_gfx_column(pd.read_csv(tune_file))
+    keys = tuned.index_columns(False)
+    tags = df["_tag"].fillna("").astype(str).str.strip()
+    replaced = df[tags == "flydsl_fallback"].set_index(keys)
+    live = df[tags == ""].set_index(keys)
+    whole = live[live["kernelName1"].astype(str).str.startswith("impl__")]
+
+    def torch_dtype(name):
+        return getattr(torch, name.split(".")[-1])
+
+    def resolve(row_key):
+        (_, _, token, model_dim, inter_dim, expert, topk, act, dtype, q_dtype_a,
+         q_dtype_w, q_type, use_g1u1, doweight) = row_key  # fmt: skip
+        return dp_moe.get_2stage_cfgs(
+            int(token), int(model_dim), int(inter_dim), int(expert), int(topk),
+            torch_dtype(dtype), torch_dtype(q_dtype_a), torch_dtype(q_dtype_w),
+            getattr(QuantType, q_type.split(".")[-1]), bool(use_g1u1),
+            getattr(ActivationType, act.split(".")[-1]), bool(doweight),
+        )  # fmt: skip
+
+    for gfx, cu_num in (("gfx942", 80), ("gfx950", 256)):
+        with patch.object(dp_moe, "cfg_2stages", None), patch.object(
+            dp_moe, "get_cu_num", return_value=cu_num
+        ), patch.object(dp_moe, "get_gfx_runtime", return_value=gfx):
+            dp_moe.get_2stage_cfgs.cache_clear()
+            try:
+                # A key the table does not have: the table itself must load.
+                missing = dp_moe.get_2stage_cfgs(
+                    3, 4096, 2048, 64, 6, dtypes.bf16, dtypes.bf16, dtypes.bf16,
+                    QuantType.No, True, ActivationType.Silu, False,
+                )  # fmt: skip
+                assert missing.stage1 is not None, gfx
+                assert not any(
+                    str(row["kernelName1"]).startswith("impl__")
+                    for row in dp_moe.cfg_2stages.values()
+                ), gfx
+                for row_key, row in replaced.iterrows():
+                    if row_key[:2] != (gfx, cu_num):
+                        continue
+                    names = stage_names(resolve(row_key))[:2]
+                    assert names == (row["kernelName1"], row["kernelName2"]), row_key
+                # A whole-MoE row that replaced nothing is not a row of this path.
+                for row_key in whole.index.difference(replaced.index):
+                    if row_key[:2] == (gfx, cu_num):
+                        assert row_key not in dp_moe.cfg_2stages, row_key
+            finally:
+                dp_moe.get_2stage_cfgs.cache_clear()
+    assert len(replaced) == 0 or (replaced.index.isin(whole.index)).all()
+
+
 def stage_names(metadata):
     """(stage-1 kernel name, stage-2 kernel name, block_m) of a two-stage config."""
     return tuple(
@@ -1217,6 +1276,7 @@ def main():
     test_num_local_tokens_dispatch()
     test_gelu_doweight_dispatch()
     test_replaced_row_dispatch()
+    test_dp_shared_expert_replaced_rows()
     test_quant_per_tensor()
     test_doweight_first_use_in_graph_capture()
     test_replaced_row_calls()
