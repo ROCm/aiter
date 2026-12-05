@@ -3495,6 +3495,13 @@ def get_2stage_cfgs(
                 block_m=cfg.get("block_m", BLOCK_SIZE_M),
                 is_ep=is_ep,
                 has_stage2_bias=has_stage2_bias,
+                # Same condition as the enable_bias branch that builds this row.
+                stage2_bias_forwarded=(
+                    _opus_a8w4.stage1_forwards_stage2_bias(cfg.get("kernelName1", ""))
+                    and activation == ActivationType.Swiglu
+                    and _needs_swiglu_bias_support(dtype, q_type)
+                    and q_dtype_w == dtypes.fp4x2
+                ),
             )
             if not opus_supported:
                 cfg = None
@@ -4096,7 +4103,8 @@ def get_2stage_cfgs(
             run_1stage,
             has_bias=enable_bias and (is_opus1 or is_flydsl1),
             fuse_quant=_fuse_quant,
-            stage2_has_bias=enable_bias and (is_flydsl2 or is_cktile2),
+            stage2_has_bias=enable_bias
+            and (is_flydsl2 or is_cktile2 or (is_opus2 and not is_opus1)),
             skip_inter_quant="_moe2_layout_" in str(kernelName2),
             output_aux=AUX_SORT_OPUS if v2_scatter else False,
             **route_bucket_metadata,

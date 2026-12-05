@@ -93,6 +93,18 @@ def _pad_scale_rows(tensor: Tensor, rows: int) -> Tensor:
     return padded
 
 
+def _stage2_bias(bias2: Tensor | None, w2: Tensor) -> Tensor | None:
+    if bias2 is None:
+        return None
+    expected = (w2.shape[0], w2.shape[1])
+    if bias2.dtype != torch.float32 or tuple(bias2.shape) != expected:
+        raise ValueError(
+            f"Opus A8W4 stage2 expects float32 bias2={list(expected)}, "
+            f"got {bias2.dtype} {tuple(bias2.shape)}"
+        )
+    return _contiguous(bias2)
+
+
 def _route_out_mode_from_dtype(route_out_dtype: str | None) -> int:
     if route_out_dtype is None:
         return OPUS_A8W4_OUT_MODE_FP8
@@ -139,6 +151,7 @@ def _gen_opus_moe_stage2_a8w4_decode_fake_tensors(
     block_m: int,
     kernel_id: int,
     inter_dim_pad: int,
+    bias2: Tensor | None,
 ) -> Tensor:
     return out
 
@@ -173,6 +186,7 @@ def _opus_moe_stage2_a8w4_decode_fwd_raw(
     block_m: int,
     kernel_id: int,
     inter_dim_pad: int,
+    bias2: Tensor | None,
 ) -> Tensor: ...
 
 
@@ -208,7 +222,14 @@ def opus_moe_stage2_a8w4_decode_fwd(
     route_out_dtype: str | None = None,
     token_num: int | None = None,
     topk: int | None = None,
+    bias2: Tensor | None = None,
 ) -> Tensor:
+    """Run one A8W4 decode Stage2 kid.
+
+    ``bias2`` is the optional f32 ``[expert, model_dim]`` per-expert bias; a
+    routed row contributes ``(gemm + bias2[expert]) * weight``. Passing it
+    selects the bias2 instance of the same kid.
+    """
     if inter_states.dim() == 3:
         token_num = int(inter_states.shape[0])
         topk = int(inter_states.shape[1])
@@ -322,6 +343,7 @@ def opus_moe_stage2_a8w4_decode_fwd(
         int(block_m),
         int(kernel_id),
         int(inter_dim_pad),
+        _stage2_bias(bias2, w2),
     )
     return out
 
@@ -468,6 +490,17 @@ def is_opus_a8w4_stage2_kernel(kernel_name) -> bool:
     return opus_a8w4_stage2_instance_from_name(name) is not None
 
 
+def stage1_forwards_stage2_bias(kernel_name1) -> bool:
+    """Stage1 kernels whose dispatch branch forwards ``bias2`` to Opus Stage2.
+
+    Only the tuned FlyDSL stage1 branch does; MXMOE, Opus and CK stage1 rows
+    keep refusing a call that carries a stage2 bias.
+    """
+
+    name = _cfg_str(kernel_name1)
+    return name.startswith("flydsl_") and not name.startswith("flydsl_mxmoe_g")
+
+
 def route_bucket_metadata(cfg: dict) -> dict[str, object]:
     return {
         "route_bucket": _cfg_str(_cfg_first(cfg, "route_bucket", "route_bucket_name")),
@@ -513,14 +546,21 @@ def cfg_is_supported(
     block_m,
     is_ep: bool,
     has_stage2_bias: bool = False,
+    stage2_bias_forwarded: bool = False,
 ) -> tuple[bool, str]:
+    """Whether a tuned Opus Stage2 row can serve this call.
+
+    The kernel has a bias2 instance for every kid, but only dispatch branches
+    that hand ``bias2`` to the Stage2 wrapper may keep a row for a call that
+    carries one; they say so with ``stage2_bias_forwarded``.
+    """
     if not is_opus_a8w4_stage2_kernel(kernel_name):
         return False, f"unknown Opus A8W4 stage2 kernelName2={kernel_name!r}"
     if gfx != "gfx950":
         return False, f"requires gfx950, got {gfx}"
     if is_ep:
         return False, "EP expert_mask/topk_ids are not supported"
-    if has_stage2_bias:
+    if has_stage2_bias and not stage2_bias_forwarded:
         return False, "stage2 bias is not supported"
 
     sort_block_m = _cfg_int(block_m, _DEFAULT_SORT_BLOCK_M)
@@ -590,6 +630,7 @@ def opus_moe_stage2_a8w4_fwd(
     token_num: int | None = None,
     topk: int | None = None,
     route_out_dtype: str | None = None,
+    bias2: Tensor | None = None,
 ) -> Tensor:
     """Run Stage2 and fold route-output reduction into one shared path."""
 
@@ -609,6 +650,7 @@ def opus_moe_stage2_a8w4_fwd(
             inter_dim_pad=inter_dim_pad,
             token_num=token_num,
             topk=topk,
+            bias2=bias2,
         )
 
     if token_num is None:
@@ -638,6 +680,7 @@ def opus_moe_stage2_a8w4_fwd(
         route_out_dtype=route_out_dtype,
         token_num=token_num,
         topk=topk,
+        bias2=bias2,
     )
     return opus_moe_stage2_reduce_token_slot_route_output_fwd(
         route_output,
@@ -680,8 +723,6 @@ def opus_a8w4_stage2_wrapper(
             "Opus A8W4 stage2 kernel name/launch mismatch: "
             f"kernelName={kernelName!r}, launch={launch.instance.name!r}"
         )
-    if bias2 is not None:
-        raise ValueError("Opus A8W4 stage2 does not support bias2")
     if expert_mask is not None or topk_ids is not None:
         raise ValueError("Opus A8W4 stage2 does not support EP expert_mask/topk_ids")
     if a2_scale is None or w2_scale is None:
@@ -727,6 +768,7 @@ def opus_a8w4_stage2_wrapper(
             token_num=int(token_num),
             topk=int(topk),
             route_out_dtype=route_out_dtype,
+            bias2=bias2,
         )
 
     if launch.route_out_fp8:
@@ -747,6 +789,7 @@ __all__ = [
     "opus_moe_stage2_reduce_token_slot_route_output_fwd",
     "parse_stage2_config",
     "route_bucket_metadata",
+    "stage1_forwards_stage2_bias",
     "stage2_launch_config",
     "stage2_uses_route_reduce",
 ]

@@ -173,6 +173,10 @@ def _stage2_a8w4_traits_type(inst) -> str:
     )
 
 
+def _stage2_a8w4_bias2_traits_type(traits_type: str) -> str:
+    return f"OpusMoeStage2A8W4DecodeWithBias2<{traits_type}>"
+
+
 def _stage1_a8w4_traits_alias(kid: int) -> str:
     return f"OpusMoeStage1A8W4Kid{int(kid)}Traits"
 
@@ -327,15 +331,22 @@ def _emit_stage2_a8w4_manifest_header() -> str:
         lines.append("#define GENERATE_OPUS_MOE_STAGE2_A8W4_DECODE_DISPATCH_CASES\n")
         return "".join(lines)
 
-    lines.append("#define GENERATE_OPUS_MOE_STAGE2_A8W4_DECODE_DISPATCH_CASES \\\n")
-    for idx, inst in enumerate(a8w4_kernels):
-        suffix = " \\\n" if idx != len(a8w4_kernels) - 1 else "\n"
-        lines.append(
-            f"    case {inst.kid}: "
-            "return opus_moe_stage2_a8w4_decode_launch_gfx950<"
-            f"{_stage2_a8w4_traits_type(inst)}>(kargs, stream);" + suffix
-        )
-    lines.append("\n")
+    for macro, with_bias2 in (
+        ("GENERATE_OPUS_MOE_STAGE2_A8W4_DECODE_DISPATCH_CASES", False),
+        ("GENERATE_OPUS_MOE_STAGE2_A8W4_DECODE_BIAS2_DISPATCH_CASES", True),
+    ):
+        lines.append(f"#define {macro} \\\n")
+        for idx, inst in enumerate(a8w4_kernels):
+            suffix = " \\\n" if idx != len(a8w4_kernels) - 1 else "\n"
+            traits_type = _stage2_a8w4_traits_type(inst)
+            if with_bias2:
+                traits_type = _stage2_a8w4_bias2_traits_type(traits_type)
+            lines.append(
+                f"    case {inst.kid}: "
+                "return opus_moe_stage2_a8w4_decode_launch_gfx950<"
+                f"{traits_type}>(kargs, stream);" + suffix
+            )
+        lines.append("\n")
     return "".join(lines)
 
 
@@ -514,11 +525,13 @@ class OpusMoeDeviceCodegen:
             '#include "gfx950/a8w4/opus_moe_pipeline_stage2_a8w4_decode_main_gfx950.cuh"\n',
         ]
         seen_traits: set[str] = set()
+        seen_traits_ordered: list[str] = []
         for inst in (STAGE2_A8W4_KERNELS[kid] for kid in sorted(STAGE2_A8W4_KERNELS)):
             traits_type = _stage2_a8w4_traits_type(inst)
             if traits_type in seen_traits:
                 continue
             seen_traits.add(traits_type)
+            seen_traits_ordered.append(traits_type)
             alias = _stage2_a8w4_traits_alias(inst.kid)
             lines.extend(
                 [
@@ -528,6 +541,25 @@ class OpusMoeDeviceCodegen:
                 ]
             )
         (self.instances_path / "opus_moe_stage2_a8w4.device.cu").write_text(
+            "".join(lines), encoding="utf-8"
+        )
+
+        # Bias2 instances live in their own shard so the no-bias shard is
+        # unchanged and the two compile in parallel.
+        lines = [
+            "// SPDX-License-Identifier: MIT\n",
+            "// Auto-generated runtime-K A8W4 stage2 bias2 device shard; do not edit.\n",
+            '#include "gfx950/a8w4/opus_moe_pipeline_stage2_a8w4_decode_main_gfx950.cuh"\n',
+        ]
+        for traits_type in seen_traits_ordered:
+            lines.extend(
+                [
+                    "template __global__ void opus_moe_stage2_a8w4_decode_kernel_gfx950<",
+                    f"{_stage2_a8w4_bias2_traits_type(traits_type)}>"
+                    "(opus_moe_stage2_a8w4_kargs);\n",
+                ]
+            )
+        (self.instances_path / "opus_moe_stage2_a8w4_bias2.device.cu").write_text(
             "".join(lines), encoding="utf-8"
         )
 
@@ -668,7 +700,7 @@ def main() -> None:
     )
     print(f"[opus_moe gen_instances] wrote {stage1_a8w4_meta_path}")
     print(
-        "[opus_moe gen_instances] wrote 1 runtime-K stage2 device shard, "
+        "[opus_moe gen_instances] wrote 2 runtime-K stage2 device shard(s), "
         "2 stage1 shard(s), 4 route-reduce shard(s), and 1 BF16 shard"
     )
 

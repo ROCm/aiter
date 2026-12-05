@@ -381,7 +381,8 @@ namespace py = pybind11;
           py::arg("topk"),                                                          \
           py::arg("block_m"),                                                       \
           py::arg("kernel_id"),                                                     \
-          py::arg("inter_dim_pad"));                                                \
+          py::arg("inter_dim_pad"),                                                 \
+          py::arg("bias2"));                                                        \
     m.def("opus_moe_stage2_reduce_token_slot_route_output_fwd",                     \
           &opus_moe_stage2_reduce_token_slot_route_output_fwd,                      \
           "Opus MoE route-output topk reduce",                                      \

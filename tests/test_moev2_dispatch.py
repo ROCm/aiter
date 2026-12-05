@@ -2144,6 +2144,21 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
         res = resolve(_a8w4_problem(**kwargs), opus)
         assert res.plan.source != "tuned"
         assert any("Opus" in m for _, m in res.logs), kwargs
+    # A stage 2 bias: the tuned FlyDSL stage 1 branch hands it to the Opus stage 2
+    # (Swiglu, `enable_bias`); the row is discarded after any other stage 1.
+    biased = _a8w4_problem(ActivationType.Swiglu, has_stage2_bias=True)
+    flydsl_opus = {
+        **row,
+        "kernelName2": "opus_moe2_afp8_wfp4_fp8_t32x256x256_sbm32_occ4_rbn2240",
+    }
+    res = resolve(biased, flydsl_opus)
+    assert res.plan.source == "tuned"
+    assert res.plan.structure()[0][-1] == "opus.gemm2"
+    assert res.metadata.stage2_has_bias
+    assert not resolve(_a8w4_problem(), flydsl_opus).metadata.stage2_has_bias
+    res = resolve(biased, opus)
+    assert res.plan.source != "tuned"
+    assert any("stage2 bias is not supported" in m for _, m in res.logs)
     # A `cktile_*` kernelName1 (legacy: ASM stage 1 under that name, todo 5.17, or a
     # default MXFP4 branch): no segment runs it.
     asm = {**opus, "kernelName1": "cktile_a8w4_bm64"}

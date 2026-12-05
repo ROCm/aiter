@@ -891,11 +891,21 @@ inline __device__ void opus_moe_stage2_a8w4_decode_write_acc_to_smem(
     const OpusMoeStage2A8W4CShuffleLayout<T>& c_layout,
     const int32_t* __restrict__ smem_route_base,
     const float* __restrict__ smem_weight,
-    uint32_t* __restrict__ smem_c_pair)
+    uint32_t* __restrict__ smem_c_pair,
+    const float* __restrict__ bias_tile)
 {
     using namespace opus;
 
     auto* smem_c_bf16 = reinterpret_cast<hip_bfloat16*>(smem_c_pair);
+
+    // Each lane owns one output column per N fragment for every row it holds.
+    float bias[T::N_MFMA_PER_WAVE];
+    if constexpr(T::HAS_BIAS2)
+    {
+        static_for<T::N_MFMA_PER_WAVE>([&](auto ni) {
+            bias[ni.value] = bias_tile[c_layout.acc_local_col(ni.value)];
+        });
+    }
 
     static_for<T::M_MFMA_PER_WAVE>([&](auto mi) {
         static_for<T::VEC_C>([&](auto ii) {
@@ -908,10 +918,11 @@ inline __device__ void opus_moe_stage2_a8w4_decode_write_acc_to_smem(
             const float weight = smem_weight[local_m];
             static_for<T::N_MFMA_PER_WAVE>([&](auto ni) {
                 const int local_col = c_layout.acc_local_col(ni.value);
+                float value = static_cast<float>(v_c[mi.value][ni.value][ii.value]);
+                if constexpr(T::HAS_BIAS2)
+                    value += bias[ni.value];
                 smem_c_bf16[c_layout.smem_scalar_index(local_m, local_col)] =
-                    opus_moe_gfx950_cvt_bf16_f32(
-                        static_cast<float>(v_c[mi.value][ni.value][ii.value]) *
-                        weight);
+                    opus_moe_gfx950_cvt_bf16_f32(value * weight);
             });
         });
     });
@@ -1100,6 +1111,7 @@ inline __device__ void opus_moe_stage2_a8w4_decode_direct_epilogue(
     const int32_t* __restrict__ smem_route_base,
     const float* __restrict__ smem_weight,
     uint32_t* __restrict__ smem_c_pair,
+    const float* __restrict__ bias_tile,
     int col_base,
     int64_t output_row_stride,
     opus::i32x4_t out_rsrc)
@@ -1115,7 +1127,8 @@ inline __device__ void opus_moe_stage2_a8w4_decode_direct_epilogue(
         c_layout,
         smem_route_base,
         smem_weight,
-        smem_c_pair);
+        smem_c_pair,
+        bias_tile);
     s_waitcnt_lgkmcnt(0_I);
     __syncthreads();
     opus_moe_stage2_a8w4_decode_atomic_smem_to_out<T>(
@@ -1134,6 +1147,7 @@ inline __device__ void opus_moe_stage2_a8w4_decode_route_out_epilogue(
     const int32_t* __restrict__ smem_route_base,
     const float* __restrict__ smem_weight,
     uint32_t* __restrict__ smem_c_pair,
+    const float* __restrict__ bias_tile,
     int col_base,
     hip_bfloat16* __restrict__ out,
     int64_t output_row_stride)
@@ -1149,7 +1163,8 @@ inline __device__ void opus_moe_stage2_a8w4_decode_route_out_epilogue(
         c_layout,
         smem_route_base,
         smem_weight,
-        smem_c_pair);
+        smem_c_pair,
+        bias_tile);
     s_waitcnt_lgkmcnt(0_I);
     __syncthreads();
     opus_moe_stage2_a8w4_decode_store_smem_to_route_out<T>(
@@ -1168,6 +1183,7 @@ inline __device__ void opus_moe_stage2_a8w4_decode_route_out_fp8_epilogue(
     const int32_t* __restrict__ smem_route_base,
     const float* __restrict__ smem_weight,
     uint32_t* __restrict__ smem_c_pair,
+    const float* __restrict__ bias_tile,
     int col_base,
     uint8_t* __restrict__ out_base,
     int64_t row_stride_bytes,
@@ -1184,7 +1200,8 @@ inline __device__ void opus_moe_stage2_a8w4_decode_route_out_fp8_epilogue(
         c_layout,
         smem_route_base,
         smem_weight,
-        smem_c_pair);
+        smem_c_pair,
+        bias_tile);
     s_waitcnt_lgkmcnt(0_I);
     __syncthreads();
     opus_moe_stage2_a8w4_decode_store_smem_to_route_out_fp8<T>(
@@ -1317,6 +1334,12 @@ opus_moe_stage2_a8w4_decode_kernel_gfx950(
         __syncthreads();
     }
     auto u_c = opus_moe_stage2_a8w4_layout_c<T>(wave_id_m, wave_id_n);
+    const float* __restrict__ bias_tile = nullptr;
+    if constexpr(T::HAS_BIAS2)
+    {
+        bias_tile = kargs.bias2 +
+                    static_cast<int64_t>(expert_id) * kargs.stride_bias2_e + col_base;
+    }
     if constexpr(T::DIRECT_ATOMIC_OUT)
     {
         constexpr int output_rows_per_token = 1;
@@ -1344,6 +1367,7 @@ opus_moe_stage2_a8w4_decode_kernel_gfx950(
             smem_route_base,
             smem_weight,
             smem_c_pair,
+            bias_tile,
             col_base,
             kargs.stride_o_t,
             out_rsrc);
@@ -1356,6 +1380,7 @@ opus_moe_stage2_a8w4_decode_kernel_gfx950(
             smem_route_base,
             smem_weight,
             smem_c_pair,
+            bias_tile,
             col_base,
             reinterpret_cast<uint8_t*>(kargs.out_bf16),
             kargs.route_out_row_bytes,
@@ -1369,6 +1394,7 @@ opus_moe_stage2_a8w4_decode_kernel_gfx950(
             smem_route_base,
             smem_weight,
             smem_c_pair,
+            bias_tile,
             col_base,
             kargs.out_bf16,
             kargs.stride_o_t);
