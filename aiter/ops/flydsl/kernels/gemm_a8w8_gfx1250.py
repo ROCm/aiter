@@ -83,6 +83,7 @@ def launch_gemm_a8w8(
     m_align: Constexpr[int] = 0,
     has_bias: Constexpr[int] = 0,
     a_scale_m16: Constexpr[bool] = False,
+    persistent_programs: Constexpr[int] = 0,
 ):
     # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
     # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
@@ -124,6 +125,10 @@ def launch_gemm_a8w8(
         raise ValueError(
             "[FlyDSL gfx1250] grouped needs mxfp8_32, split_k==1, cluster_m==1 "
             "and a row-major A"
+        )
+    if persistent_programs and not (grouped and cluster_n == 1):
+        raise ValueError(
+            "[FlyDSL gfx1250] persistent_programs needs grouped and no cluster"
         )
     if a_scale_preshuffled and not mx32:
         raise ValueError("a_scale_preshuffled is supported only for mxfp8_32")
@@ -269,7 +274,14 @@ def launch_gemm_a8w8(
         (max(PANEL_OFF + PANEL_A + PANEL_B, FLUSH_BYTES + C_STORE_B) + 127) // 128 * 128
     )
     C_OFF = ARENA_B - C_STORE_B if not fuse_quant_out else 0
-    assert C_OFF >= FLUSH_BYTES
+    FLUSH_OFF = 0
+    if persistent_programs:
+        # The ring holds the next tile's first stages during the epilogue, so
+        # the flush words and C sit behind it.
+        FLUSH_OFF = num_buffers * PITCH
+        ARENA_B = (FLUSH_OFF + FLUSH_BYTES + C_STORE_B + 127) // 128 * 128
+        C_OFF = ARENA_B - C_STORE_B
+    assert C_OFF >= FLUSH_OFF + FLUSH_BYTES
     # The compile target, not the host: AOT cross-compiles these gfx1250
     # kernels under FLYDSL_GPU_ARCH, which get_rocm_arch() honours.
     arch = get_rocm_arch().split(":", 1)[0]
@@ -279,6 +291,9 @@ def launch_gemm_a8w8(
             f"Shared Memory Overflow: requested {ARENA_B} bytes on {arch}, "
             f"limit is {lds_cap} bytes"
         )
+    # Persistent programs split each B stage across the four waves: one wave
+    # alone cannot issue the B bytes a CU can read.
+    split_b = bool(persistent_programs) and num_waves == 4 and tile_n % 64 == 0
     use_quadrant = (wmma_m_rep % 2 == 0) and (wmma_n_rep % 2 == 0) and (n_acc >= 8)
     scale_tag = "mx32" if mx32 else ("mx128" if mx128 else "ptpc")
     kernel_name = format_kernel_name(
@@ -295,6 +310,7 @@ def launch_gemm_a8w8(
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
         + (f"_grp{grouped}" if grouped else "")
+        + (f"_pp{persistent_programs}" if persistent_programs else "")
         + (f"_ma{m_align}" if m_align else "")
         + ({0: "", 1: "_bias", 2: "_biasf32", 3: "_biasf16"}[has_bias])
         + (f"_swiglu{swiglu_limit:g}" if swiglu else "")
@@ -316,6 +332,8 @@ def launch_gemm_a8w8(
         arg_bias_k: fx.Pointer,
         grp_expert,
         grp_rows,
+        tile_mn=None,
+        carry=None,
     ):
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
@@ -329,6 +347,8 @@ def launch_gemm_a8w8(
 
         tid = fx.Int32(fx.thread_idx.x)
         bid_x, bid_y, bid_z = fx.block_idx
+        if const_expr(tile_mn is not None):
+            bid_z, bid_y = tile_mn
         kt_base = fx.Int64(bid_z) * fx.Int64(K_TILES) if split_k > 1 else None
         kt_base_i32 = fx.Int32(bid_z) * fx.Int32(K_TILES) if split_k > 1 else None
         bz64 = fx.Int64(bid_z) if const_expr(batched) else None
@@ -348,27 +368,10 @@ def launch_gemm_a8w8(
         mn_oob = i32_m - blk_m  # valid M rows (A / C, and mx128's per-row A-scale)
         if const_expr(grouped):
             # M tiles are on grid z, so that the tiles past the last row run last.
-            grp64 = fx.Int64(grp_expert)
             blk_m = bid_z * tile_m
             mn_oob = grp_rows
         blk_m64 = fx.Int64(blk_m)
         blk_n64 = fx.Int64(blk_n)
-        a_oob = (mn_oob + 1) >> 1 if const_expr(a_preshuffle) else mn_oob
-        nb_oob = stride_ask64 = sa_oob = None
-        if const_expr(mx32):
-            sa_oob = (
-                (i32_m + SA_GRP - 1) // SA_GRP - blk_m // SA_GRP
-                if const_expr(a_scale_preshuffled)
-                else mn_oob
-            )
-            # Batched A scale is [M, B, K//32]: its row stride is B * K//32.
-            stride_ask64 = (
-                fx.Int64(i32_stride_ascale_k) if const_expr(batched) else k64 // 32
-            )
-        elif const_expr(mx128):
-            nb_oob = (i32_n // 128 - blk_n // 128) if not ALIGNED_N else None
-            stride_ask64 = fx.Int64(i32_stride_ascale_k)
-
         arena = fx.SharedAllocator(static=False)
         arena.allocate(ARENA_B)
         base_ptr = arena.base_ptr
@@ -395,150 +398,205 @@ def launch_gemm_a8w8(
         gC_base = fx.recast_iter(
             fx.PointerType.get(out_cls.ir_type, arg_c.address_space), arg_c
         )
-        a_off0 = blk_m64 * lda64
-        b_off0 = blk_n64 // 16 * (k64 * 16)
-        if const_expr(batched):
-            a_off0 = a_off0 + bz64 * k64
-            b_off0 = b_off0 + bz64 * fx.Int64(i32_n) * k64
-        if const_expr(grouped):
-            b_off0 = b_off0 + grp64 * fx.Int64(i32_n) * k64
-
         W_A, W_B = 0, 1
-        # A spans the whole K like the scales do. Its LDS row pads once per
-        # A_PAD_INTERVAL, and a flat (row, stride) box can only state a single
-        # skip at the end, so a row needing more than one pad splits its K axis
-        # on the view and the box alike; A_PAD_SPLIT == 1 keeps the flat form.
-        A_K_CHUNKS = (i32_k * A_PAIR) // A_PAD_INTERVAL
+        W_SA, W_SB = 2 % num_waves, 3 % num_waves
+        B_TILE = (tile_n // 16, tile_k * 16)
         if const_expr(A_PAD_SPLIT == 1):
             A_TILE = (A_LDS_ROWS, A_TDM_ROW)
             A_BOX_STRIDE = (A_LDS_ROW, 1)
-            A_BOX = fx.make_layout(A_TILE, A_BOX_STRIDE)
-            gA = _gv(gA_base, a_off0, (a_oob, i32_k * A_PAIR), (lda64 * A_PAIR, 1))
         else:
             A_TILE = (A_LDS_ROWS, (A_PAD_SPLIT, A_PAD_INTERVAL))
             A_BOX_STRIDE = (A_LDS_ROW, (A_PAD_INTERVAL + LDS_PAD_A, 1))
-            A_BOX = fx.make_layout(A_TILE, A_BOX_STRIDE)
-            gA = _gv(
-                gA_base,
-                a_off0,
-                (a_oob, (A_K_CHUNKS, A_PAD_INTERVAL)),
-                (lda64 * A_PAIR, (A_PAD_INTERVAL, 1)),
-            )
-        atomA, coordA = fx.rocdl.cdna5.make_tiled_tdm_atom(
-            fx.rocdl.TensorLoad(), gA, A_BOX, A_TILE, num_warps=1
-        )
-        atomA = fx.atom_set_value(atomA, "workgroup_mask", a_mask)
-        blkA = fx.zipped_divide(coordA, A_TILE)[None, (0, None)]
-        B_TILE = (tile_n // 16, tile_k * 16)
-        gB = _gv(gB_base, b_off0, (tile_n // 16, i32_k * 16), (k64 * 16, 1))
-        atomB, coordB = fx.rocdl.cdna5.make_tiled_tdm_atom(
-            fx.rocdl.TensorLoad(),
-            gB,
-            fx.make_layout(B_TILE, (B_LDS_ROW, 1)),
-            B_TILE,
-            num_warps=1,
-        )
-        atomB = fx.atom_set_value(atomB, "workgroup_mask", b_mask)
-        blkB = fx.zipped_divide(coordB, B_TILE)[None, (0, None)]
-        W_SA = W_SB = gSA = atomSA = gSB = atomSB = blkSA = blkSB = None
-        if const_expr(is_mxscale):
 
-            def _tdm1(gt, tile, lds_row, mask=0, k_outer=False):
-                """Single-warp 2-D scale atom, clamped by its own view.
-
-                ``gt`` spans the whole K, not one k-tile: the rest index the
-                copy uses carries the split-k base, so a one-split extent
-                would put the later tiles out of bounds, where boundary_check
-                returns zeros instead of failing. The ragged last tile is
-                clamped by that same extent, which is why no caller writes an
-                extent per iteration any more.
-
-                ``k_outer`` is the non-m-major mx128 A scale, whose K is the
-                outer axis; its rest has to come from that axis instead.
-                """
-                atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                    fx.rocdl.TensorLoad(),
-                    gt,
-                    fx.make_layout(tile, (lds_row, 1)),
-                    tile,
-                    num_warps=1,
-                )
-                atom = fx.atom_set_value(atom, "workgroup_mask", mask)
-                keep = (None, 0) if k_outer else (0, None)
-                return atom, fx.zipped_divide(coord, tile)[None, keep]
-
-            W_SA, W_SB = 2 % num_waves, 3 % num_waves
-            # Every scale view below spans the whole K (see _tdm1): the K-tile
-            # count the rest index walks is i32_k // tile_k for mx32 and
-            # i32_k // 128 for mx128, split-k base included.
+        def _tile_loads(blk_m, blk_n, mn_oob, grp_expert):
+            """TDM load atoms (A, B, A scale, B scale) of the tile at (blk_m, blk_n)."""
+            blk_m64 = fx.Int64(blk_m)
+            blk_n64 = fx.Int64(blk_n)
+            grp64 = fx.Int64(grp_expert) if const_expr(grouped) else None
+            a_oob = (mn_oob + 1) >> 1 if const_expr(a_preshuffle) else mn_oob
+            nb_oob = stride_ask64 = sa_oob = None
             if const_expr(mx32):
-                if const_expr(a_scale_preshuffled):
-                    sa_row64 = k64 * SA_GRP // 32
-                    sa_off0 = blk_m64 // SA_GRP * sa_row64
-                    gSA = _gv(
-                        arg_scale_a,
-                        sa_off0,
-                        (sa_oob, i32_k * SA_GRP // 32),
-                        (sa_row64, 1),
-                    )
-                    atomSA, blkSA = _tdm1(gSA, SA_SHAPE, SA_SHAPE[1], a_mask)
-                else:
-                    sa_off0 = blk_m64 * stride_ask64
-                    if const_expr(batched):
-                        sa_off0 = sa_off0 + bz64 * (k64 // 32)
-                    gSA = _gv(
-                        arg_scale_a, sa_off0, (sa_oob, i32_k // 32), (stride_ask64, 1)
-                    )
-                    atomSA, blkSA = _tdm1(gSA, SA_SHAPE, SA_SHAPE[1], a_mask)
-
-                # Both B scale layouts hold N*K/1024 (32x32) or N*K/32 (n32k4)
-                # bytes per batch, one 32-row super-row after another.
-                sb_row = k64 // 32 if const_expr(b_scale_32x32) else k64
-                sb_off0 = blk_n64 // 32 * sb_row
-                if const_expr(batched):
-                    sb_off0 = sb_off0 + bz64 * (fx.Int64(i32_n) // 32) * sb_row
-                if const_expr(grouped):
-                    sb_off0 = sb_off0 + grp64 * (fx.Int64(i32_n) // 32) * sb_row
-                sb_k = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
-                gSB = _gv(arg_scale_b, sb_off0, (SB_SHAPE[0], sb_k), (sb_row, 1))
-                atomSB, blkSB = _tdm1(gSB, SB_SHAPE, SB_SHAPE[1], b_mask)
-            else:
-                sb_off0 = blk_n64 // 128 * (k64 // 128)
-                if const_expr(batched):
-                    sb_off0 = sb_off0 + bz64 * (fx.Int64(i32_n) // 128) * (k64 // 128)
-                if const_expr(sa_m_major):
-                    sa_off0 = blk_m64 * stride_ask64 + bz64 * (k64 // 128)
-                    gSA = _gv(
-                        arg_scale_a, sa_off0, (mn_oob, i32_k // 128), (stride_ask64, 1)
-                    )
-                    atomSA, blkSA = _tdm1(gSA, SA_TDM_SHAPE, SA_LDS_ROW, a_mask)
-                else:
-                    # K is this layout's outer axis, so the rest comes from it
-                    # and the tile's inner width (tile_m) overhangs mn_oob,
-                    # which boundary_check drops.
-                    sa_off0 = blk_m64
-                    gSA = _gv(
-                        arg_scale_a, sa_off0, (i32_k // 128, mn_oob), (stride_ask64, 1)
-                    )
-                    atomSA, blkSA = _tdm1(
-                        gSA, SA_SHAPE, SA_SHAPE[1], a_mask, k_outer=True
-                    )
-
-                # nb_oob is None exactly when every N tile is whole, and then
-                # N_BLOCKS is already the real row count.
-                sb_rows = N_BLOCKS if nb_oob is None else nb_oob
-                gSB = _gv(
-                    arg_scale_b, sb_off0, (sb_rows, i32_k // 128), (k64 // 128, 1)
+                sa_oob = (
+                    (i32_m + SA_GRP - 1) // SA_GRP - blk_m // SA_GRP
+                    if const_expr(a_scale_preshuffled)
+                    else mn_oob
                 )
-                atomSB, blkSB = _tdm1(gSB, SB_TDM_SHAPE, SB_LDS_ROW, b_mask)
+                # Batched A scale is [M, B, K//32]: its row stride is B * K//32.
+                stride_ask64 = (
+                    fx.Int64(i32_stride_ascale_k) if const_expr(batched) else k64 // 32
+                )
+            elif const_expr(mx128):
+                nb_oob = (i32_n // 128 - blk_n // 128) if not ALIGNED_N else None
+                stride_ask64 = fx.Int64(i32_stride_ascale_k)
+            a_off0 = blk_m64 * lda64
+            b_off0 = blk_n64 // 16 * (k64 * 16)
+            if const_expr(batched):
+                a_off0 = a_off0 + bz64 * k64
+                b_off0 = b_off0 + bz64 * fx.Int64(i32_n) * k64
+            if const_expr(grouped):
+                b_off0 = b_off0 + grp64 * fx.Int64(i32_n) * k64
 
-        def _tcopy(w, atom, blk, ptr, tile, box_stride, stage, kt_i32):
+            # A spans the whole K like the scales do. Its LDS row pads once per
+            # A_PAD_INTERVAL, and a flat (row, stride) box can only state a single
+            # skip at the end, so a row needing more than one pad splits its K axis
+            # on the view and the box alike; A_PAD_SPLIT == 1 keeps the flat form.
+            A_K_CHUNKS = (i32_k * A_PAIR) // A_PAD_INTERVAL
+            if const_expr(A_PAD_SPLIT == 1):
+                A_BOX = fx.make_layout(A_TILE, A_BOX_STRIDE)
+                gA = _gv(gA_base, a_off0, (a_oob, i32_k * A_PAIR), (lda64 * A_PAIR, 1))
+            else:
+                A_BOX = fx.make_layout(A_TILE, A_BOX_STRIDE)
+                gA = _gv(
+                    gA_base,
+                    a_off0,
+                    (a_oob, (A_K_CHUNKS, A_PAD_INTERVAL)),
+                    (lda64 * A_PAIR, (A_PAD_INTERVAL, 1)),
+                )
+            atomA, coordA = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                fx.rocdl.TensorLoad(), gA, A_BOX, A_TILE, num_warps=1
+            )
+            atomA = fx.atom_set_value(atomA, "workgroup_mask", a_mask)
+            blkA = fx.zipped_divide(coordA, A_TILE)[None, (0, None)]
+            gB = _gv(gB_base, b_off0, (tile_n // 16, i32_k * 16), (k64 * 16, 1))
+            atomB, coordB = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                fx.rocdl.TensorLoad(),
+                gB,
+                fx.make_layout(B_TILE, (B_LDS_ROW, 1)),
+                B_TILE,
+                num_warps=num_waves if split_b else 1,
+            )
+            atomB = fx.atom_set_value(atomB, "workgroup_mask", b_mask)
+            blkB = fx.zipped_divide(coordB, B_TILE)[None, (0, None)]
+            gSA = atomSA = gSB = atomSB = blkSA = blkSB = None
+            if const_expr(is_mxscale):
+
+                def _tdm1(gt, tile, lds_row, mask=0, k_outer=False):
+                    """Single-warp 2-D scale atom, clamped by its own view.
+
+                    ``gt`` spans the whole K, not one k-tile: the rest index the
+                    copy uses carries the split-k base, so a one-split extent
+                    would put the later tiles out of bounds, where boundary_check
+                    returns zeros instead of failing. The ragged last tile is
+                    clamped by that same extent, which is why no caller writes an
+                    extent per iteration any more.
+
+                    ``k_outer`` is the non-m-major mx128 A scale, whose K is the
+                    outer axis; its rest has to come from that axis instead.
+                    """
+                    atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                        fx.rocdl.TensorLoad(),
+                        gt,
+                        fx.make_layout(tile, (lds_row, 1)),
+                        tile,
+                        num_warps=1,
+                    )
+                    atom = fx.atom_set_value(atom, "workgroup_mask", mask)
+                    keep = (None, 0) if k_outer else (0, None)
+                    return atom, fx.zipped_divide(coord, tile)[None, keep]
+
+                # Every scale view below spans the whole K (see _tdm1): the K-tile
+                # count the rest index walks is i32_k // tile_k for mx32 and
+                # i32_k // 128 for mx128, split-k base included.
+                if const_expr(mx32):
+                    if const_expr(a_scale_preshuffled):
+                        sa_row64 = k64 * SA_GRP // 32
+                        sa_off0 = blk_m64 // SA_GRP * sa_row64
+                        gSA = _gv(
+                            arg_scale_a,
+                            sa_off0,
+                            (sa_oob, i32_k * SA_GRP // 32),
+                            (sa_row64, 1),
+                        )
+                        atomSA, blkSA = _tdm1(gSA, SA_SHAPE, SA_SHAPE[1], a_mask)
+                    else:
+                        sa_off0 = blk_m64 * stride_ask64
+                        if const_expr(batched):
+                            sa_off0 = sa_off0 + bz64 * (k64 // 32)
+                        gSA = _gv(
+                            arg_scale_a,
+                            sa_off0,
+                            (sa_oob, i32_k // 32),
+                            (stride_ask64, 1),
+                        )
+                        atomSA, blkSA = _tdm1(gSA, SA_SHAPE, SA_SHAPE[1], a_mask)
+
+                    # Both B scale layouts hold N*K/1024 (32x32) or N*K/32 (n32k4)
+                    # bytes per batch, one 32-row super-row after another.
+                    sb_row = k64 // 32 if const_expr(b_scale_32x32) else k64
+                    sb_off0 = blk_n64 // 32 * sb_row
+                    if const_expr(batched):
+                        sb_off0 = sb_off0 + bz64 * (fx.Int64(i32_n) // 32) * sb_row
+                    if const_expr(grouped):
+                        sb_off0 = sb_off0 + grp64 * (fx.Int64(i32_n) // 32) * sb_row
+                    sb_k = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
+                    gSB = _gv(arg_scale_b, sb_off0, (SB_SHAPE[0], sb_k), (sb_row, 1))
+                    atomSB, blkSB = _tdm1(gSB, SB_SHAPE, SB_SHAPE[1], b_mask)
+                else:
+                    sb_off0 = blk_n64 // 128 * (k64 // 128)
+                    if const_expr(batched):
+                        sb_off0 = sb_off0 + bz64 * (fx.Int64(i32_n) // 128) * (
+                            k64 // 128
+                        )
+                    if const_expr(sa_m_major):
+                        sa_off0 = blk_m64 * stride_ask64 + bz64 * (k64 // 128)
+                        gSA = _gv(
+                            arg_scale_a,
+                            sa_off0,
+                            (mn_oob, i32_k // 128),
+                            (stride_ask64, 1),
+                        )
+                        atomSA, blkSA = _tdm1(gSA, SA_TDM_SHAPE, SA_LDS_ROW, a_mask)
+                    else:
+                        # K is this layout's outer axis, so the rest comes from it
+                        # and the tile's inner width (tile_m) overhangs mn_oob,
+                        # which boundary_check drops.
+                        sa_off0 = blk_m64
+                        gSA = _gv(
+                            arg_scale_a,
+                            sa_off0,
+                            (i32_k // 128, mn_oob),
+                            (stride_ask64, 1),
+                        )
+                        atomSA, blkSA = _tdm1(
+                            gSA, SA_SHAPE, SA_SHAPE[1], a_mask, k_outer=True
+                        )
+
+                    # nb_oob is None exactly when every N tile is whole, and then
+                    # N_BLOCKS is already the real row count.
+                    sb_rows = N_BLOCKS if nb_oob is None else nb_oob
+                    gSB = _gv(
+                        arg_scale_b, sb_off0, (sb_rows, i32_k // 128), (k64 // 128, 1)
+                    )
+                    atomSB, blkSB = _tdm1(gSB, SB_TDM_SHAPE, SB_LDS_ROW, b_mask)
+            return (atomA, blkA, atomB, blkB, atomSA, blkSA, atomSB, blkSB)
+
+        cur_loads = _tile_loads(blk_m, blk_n, mn_oob, grp_expert)
+        atomSA, blkSA, atomSB, blkSB = cur_loads[4:]
+
+        def _tcopy(
+            w, atom, blk, ptr, tile, box_stride, stage, kt_i32, gate=None, split=False
+        ):
             """Wave ``w`` loads k-tile ``kt_i32`` of ``atom`` into ``ptr``.
 
             The LDS view carries the size-1 rest tdm_partition needs; the
             k-tile number replaces the old imm_offset, so nothing here scales
             by a row width any more.
             """
+            if const_expr(split):
+                # Every wave loads its share of the tile's rows.
+                ts, tg = fx.rocdl.cdna5.tdm_partition(
+                    atom,
+                    wave,
+                    fx.make_layout(num_waves, 1),
+                    _lv(ptr, (tile, 1), (box_stride, stage)),
+                    blk,
+                )
+                # The second branch is a runtime one, so the two do not merge.
+                if const_expr(gate is None):  # noqa: SIM114
+                    fx.copy(atom, tg[None, kt_i32], ts[None, 0])
+                elif gate:
+                    fx.copy(atom, tg[None, kt_i32], ts[None, 0])
+                return
             ts, tg = fx.rocdl.cdna5.tdm_partition(
                 atom,
                 0,
@@ -546,13 +604,17 @@ def launch_gemm_a8w8(
                 _lv(ptr, (tile, 1), (box_stride, stage)),
                 blk,
             )
-            if wave == w:
+            if const_expr(gate is None):
+                if wave == w:
+                    fx.copy(atom, tg[None, kt_i32], ts[None, 0])
+            elif (wave == w) & gate:
                 fx.copy(atom, tg[None, kt_i32], ts[None, 0])
 
-        def issue(s, kt):
+        def issue(s, kt, loads=cur_loads, gate=None):
+            atomA, blkA, atomB, blkB, atomSA, blkSA, atomSB, blkSB = loads
             pa = _buf_ptr(s)
             ktb = fx.Int32(kt) if kt_base is None else fx.Int32(kt) + kt_base_i32
-            _tcopy(W_A, atomA, blkA, pa, A_TILE, A_BOX_STRIDE, STAGE_A, ktb)
+            _tcopy(W_A, atomA, blkA, pa, A_TILE, A_BOX_STRIDE, STAGE_A, ktb, gate)
             _tcopy(
                 W_B,
                 atomB,
@@ -562,6 +624,8 @@ def launch_gemm_a8w8(
                 (B_LDS_ROW, 1),
                 (tile_n // 16) * B_LDS_ROW,
                 ktb,
+                gate,
+                split_b,
             )
             if const_expr(is_mxscale and not preload):
                 _tcopy(
@@ -573,6 +637,7 @@ def launch_gemm_a8w8(
                     (SA_SHAPE[1], 1),
                     SA_SHAPE[0] * SA_SHAPE[1],
                     ktb,
+                    gate,
                 )
                 _tcopy(
                     W_SB,
@@ -583,6 +648,7 @@ def launch_gemm_a8w8(
                     (SB_SHAPE[1], 1),
                     SB_SHAPE[0] * SB_SHAPE[1],
                     ktb,
+                    gate,
                 )
 
         panel_ptr = fx.add_offset(base_ptr, PANEL_OFF) if const_expr(preload) else None
@@ -809,6 +875,23 @@ def launch_gemm_a8w8(
             wmma_n_rep * 4 + sb_loads + sa_loads if is_mxscale else wmma_n_rep * DS_B
         )
 
+        def _wait_stages(n):
+            """Wait until at most ``n`` issued stages are still in flight."""
+            if const_expr(n == 0 or not split_b):
+                rocdl.s_wait_tensorcnt(n)
+            else:
+                # With split B, wave W_B issues one load a stage, the others two.
+                if wave == W_B:
+                    rocdl.s_wait_tensorcnt(n)
+                if wave != W_B:
+                    rocdl.s_wait_tensorcnt(2 * n)
+
+        def _prefetch(kt):
+            if const_expr(callable(kt)):
+                kt()
+            else:
+                issue(kt % num_buffers, kt)
+
         def _load_state(buf, sbuf, ks):
             wt = [_rmem(16, load_b(buf, wn, ks)) for wn in range_constexpr(wmma_n_rep)]
             if const_expr(is_mxscale):
@@ -828,7 +911,7 @@ def launch_gemm_a8w8(
             _mma_rows(_FRONT, act_f, wt, sa_k, sb_k)
             if const_expr(prefetch_kt is not None):
                 rocdl.sched_barrier(0)
-                issue(prefetch_kt % num_buffers, prefetch_kt)
+                _prefetch(prefetch_kt)
                 rocdl.sched_barrier(0)
             if const_expr(len(_BACK) > 0):
                 rocdl.s_wait_dscnt(0)
@@ -912,7 +995,7 @@ def launch_gemm_a8w8(
                 _emit_block(0, 0, a_top, b_left, sa_k, sb_k)
                 if const_expr(pf and QUAD_PREFETCH_EARLY):
                     rocdl.sched_barrier(0)
-                    issue(prefetch_kt % num_buffers, prefetch_kt)
+                    _prefetch(prefetch_kt)
                     rocdl.sched_barrier(0)
                 a_bot = [
                     _rmem(16, load_a(buf, HALF_M + wm, ks))
@@ -924,7 +1007,7 @@ def launch_gemm_a8w8(
                 _emit_block(HALF_M, 0, a_bot, b_left, sa_k, sb_k)
                 if const_expr(pf and not QUAD_PREFETCH_EARLY):
                     rocdl.sched_barrier(0)
-                    issue(prefetch_kt % num_buffers, prefetch_kt)
+                    _prefetch(prefetch_kt)
                     rocdl.sched_barrier(0)
                 if const_expr(nxt_ks is not None):
                     nxt_b_left = _load_b_half(buf, 0, nxt_ks)
@@ -1010,14 +1093,29 @@ def launch_gemm_a8w8(
             preload_scales()
         if const_expr(use_cluster):
             cluster.cluster_barrier()
+        # carry: (no_prev, has_next, next tile). The previous tile of this
+        # program loaded this tile's first stages, and this tile's last K steps
+        # load the next tile's.
+        nxt_loads = None
+        if const_expr(carry is not None):
+            no_prev, has_next, nxt_tile = carry
+            no_next = has_next == 0
+            nxt_loads = _tile_loads(*nxt_tile)
         for i in range_constexpr(num_buffers - 1):
-            issue(i, i)
+            if const_expr(carry is None):
+                issue(i, i)
+            else:
+                issue(i, i, gate=no_prev)
         n_steady = K_TILES - (num_buffers - 1)
         for kt in range(n_steady):
             s = kt % num_buffers
             pbuf = _buf_ptr(s)
             buf = _bidx(pbuf)
-            pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
+            if const_expr(split_b):
+                _wait_stages(num_buffers - 2)
+                workgroup_barrier(use_cluster=False)
+            else:
+                pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
             compute_ktile(buf, _scale_buf(pbuf, kt), kt + (num_buffers - 1))
             if const_expr(use_cluster) and kt % num_buffers == num_buffers - 1:
                 cluster.cluster_barrier()
@@ -1027,15 +1125,36 @@ def launch_gemm_a8w8(
             s = kt % num_buffers
             pbuf = _buf_ptr(s)
             buf = _bidx(pbuf)
-            pipeline_fence(outstanding=(num_buffers - 2 - j), use_cluster=False)
+            if const_expr(carry is None):
+                pipeline_fence(outstanding=(num_buffers - 2 - j), use_cluster=False)
+            else:
+                # The next tile's stages 0..j-1 are in flight behind K tile kt.
+                if const_expr(j > 0):
+                    if has_next:
+                        _wait_stages(num_buffers - 2)
+                    if no_next:
+                        _wait_stages(num_buffers - 2 - j)
+                else:
+                    _wait_stages(num_buffers - 2)
+                workgroup_barrier(use_cluster=False)
             if const_expr(not is_mxscale and j == num_buffers - 2):
                 scale_regs = issue_ptpc_scale_loads()
-            compute_ktile(buf, _scale_buf(pbuf, kt), None)
+            nxt_stage = None
+            if const_expr(carry is not None):
+
+                def nxt_stage(j=j):
+                    issue(j % num_buffers, j, loads=nxt_loads, gate=has_next)
+
+            compute_ktile(buf, _scale_buf(pbuf, kt), nxt_stage)
 
         accs = None
         if const_expr(is_mxscale):
             accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
-        pipeline_fence(outstanding=0, use_cluster=use_cluster)
+        if const_expr(carry is None):
+            pipeline_fence(outstanding=0, use_cluster=use_cluster)
+        else:
+            # The previous tile's C store is older than the stages in flight.
+            _wait_stages(num_buffers - 1)
         if const_expr(not is_mxscale):
             accs = epilogue_apply_ptpc_scale(scale_regs)
         c_base_ptr = base_ptr + C_OFF
@@ -1092,7 +1211,7 @@ def launch_gemm_a8w8(
                     )
         if const_expr(not fuse_quant_out):
             # Fused quant reads LDS via DS loads; only this path hands it to TDM.
-            flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
+            flush_lds_store(fx.Int32(_bidx(base_ptr)) + FLUSH_OFF + fx.Int32(wave) * 4)
         workgroup_barrier(use_cluster=False)
         if const_expr(not fuse_quant_out):
             c_off_rt = blk_m64 * ldc64 + blk_n64
@@ -1123,7 +1242,8 @@ def launch_gemm_a8w8(
                 atomC, wave, fx.make_layout(num_waves, 1), sC, blkC
             )
             fx.copy(atomC, tCs[None, 0], tCg[None, 0])
-            rocdl.s_wait_tensorcnt(0)
+            if const_expr(carry is None):
+                rocdl.s_wait_tensorcnt(0)
         else:
             # Group-32 MXFP8 quant epilogue. The whole [tile_m, tile_n] C tile
             # is already staged in LDS as bf16 (out_cls); re-read 32 contiguous
@@ -1137,7 +1257,7 @@ def launch_gemm_a8w8(
             )
             from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
-            lds_bf = fx.recast_iter(out_cls, base_ptr)
+            lds_bf = fx.recast_iter(out_cls, c_base_ptr)
             c8 = fx.recast_iter(fx.Int8, arg_c)
             s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
             v2i32_ty = T.vec(2, T.i32)
@@ -1230,7 +1350,51 @@ def launch_gemm_a8w8(
             arg_scale_out_k,
             arg_bias_k,
         )
-        if const_expr(grouped):
+        if const_expr(persistent_programs):
+            # Each program runs every persistent_programs-th tile of the
+            # flattened (M tile, N tile) list, so a tile start costs no dispatch.
+            n_tiles_n = (i32_n + (tile_n - 1)) // tile_n
+            total = (i32_m + (tile_m - 1)) // tile_m * n_tiles_n
+            for t in range(
+                fx.Int32(fx.block_idx.y), total, fx.Int32(persistent_programs)
+            ):
+                m_tile = t // n_tiles_n
+                n_tile = t - m_tile * n_tiles_n
+                grp_expert, grp_rows = grouped_tile_owner(
+                    arg_psum_k, m_tile * tile_m, grouped, m_align, WAVE
+                )
+                if grp_rows > 0:
+                    t_prev = t - persistent_programs
+                    _, prev_rows = grouped_tile_owner(
+                        arg_psum_k,
+                        (t_prev >= 0).select(t_prev // n_tiles_n, 0) * tile_m,
+                        grouped,
+                        m_align,
+                        WAVE,
+                    )
+                    no_prev = (t_prev < 0) | (prev_rows <= 0)
+                    t_next = t + persistent_programs
+                    m_next = t_next // n_tiles_n
+                    n_next = t_next - m_next * n_tiles_n
+                    nxt_expert, nxt_rows = grouped_tile_owner(
+                        arg_psum_k, m_next * tile_m, grouped, m_align, WAVE
+                    )
+                    has_next = (t_next < total) & (nxt_rows > 0)
+                    nxt_tile = (
+                        m_next * tile_m,
+                        n_next * tile_n,
+                        has_next.select(nxt_rows, 1),
+                        nxt_expert,
+                    )
+                    _run_tile(
+                        *tile_args,
+                        grp_expert,
+                        grp_rows,
+                        (m_tile, n_tile),
+                        (no_prev, has_next, nxt_tile),
+                    )
+            rocdl.s_wait_tensorcnt(0)
+        elif const_expr(grouped):
             # The M grid is the fixed worst case; a tile with no rows ends here.
             grp_expert, grp_rows = grouped_tile_owner(
                 arg_psum_k, fx.Int32(fx.block_idx.z) * tile_m, grouped, m_align, WAVE
@@ -1265,7 +1429,9 @@ def launch_gemm_a8w8(
         },
     ).launch(
         grid=(
-            (1, gy, gx) if grouped else (gx, gy, batch if batched else split_k)
+            (1, persistent_programs, 1)
+            if persistent_programs
+            else (1, gy, gx) if grouped else (gx, gy, batch if batched else split_k)
         ),  # batched pins split_k==1
         block=(block, 1, 1),
         stream=stream,

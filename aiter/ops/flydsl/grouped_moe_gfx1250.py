@@ -1547,6 +1547,7 @@ def _grouped_a8w4_tdm_moe(
             swiglu_limit=sl,
             bias=_b1,
             m_align=_align_m,
+            persistent_workers=persistent_workers,
             a_scale_m16k4=True,
             scale_out=a2_scale if _a8w8_fq else None,
         )
@@ -1718,6 +1719,7 @@ def _grouped_a8w4_tdm_moe(
             cluster_n=cluster_n2,
             bias=_b2,
             m_align=_align_m,
+            persistent_workers=persistent_workers2,
             a_scale_m16k4=not _a8w8_fq,
         )
     else:

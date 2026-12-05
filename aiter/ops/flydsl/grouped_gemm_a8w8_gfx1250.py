@@ -146,6 +146,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
     swiglu_limit: float = 7.0,
     x_scale_m16k4: bool = False,
     scale_out: Tensor | None = None,
+    persistent_programs: int = 0,
 ) -> Tensor:
     """Run the generic (memory-bound) mxfp8_32 kernel on the contiguous psum layout.
 
@@ -176,6 +177,11 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         raise RuntimeError("[FlyDSL gfx1250 grouped mxfp8_32] M16K4 scale needs M % 16")
     if K % tile_k:
         raise RuntimeError(f"[FlyDSL gfx1250 grouped mxfp8_32] K {K} % tile_k {tile_k}")
+    if persistent_programs and (K // tile_k) % num_buffers:
+        raise RuntimeError(
+            "[FlyDSL gfx1250 grouped mxfp8_32] persistent programs need a whole "
+            f"number of ring turns: K tiles {K // tile_k}, buffers {num_buffers}"
+        )
     _g._lazy_import()
     stream = _g._fx.Stream(torch.cuda.current_stream(device=XQ.device))
     constexpr = (
@@ -207,6 +213,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         m_align,
         has_bias,
         x_scale_m16k4,
+        int(persistent_programs),
     )
     _g._run_compiled(
         _g.gemm_a8w8_launcher.lazy(),
@@ -242,6 +249,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         m_align,
         has_bias,
         x_scale_m16k4,  # a_scale_m16
+        int(persistent_programs),
         specialization_key=specialization,
     )
     return Out
@@ -381,6 +389,7 @@ def flydsl_grouped_gemm_a8w8_masked(
     m_align: int = 0,
     a_scale_m16k4: bool = False,
     scale_out: Tensor | None = None,
+    persistent_workers: int = 0,
 ) -> Tensor:
     """One GEMM of the grouped MoE with FP8 activations and MXFP8 weights.
 
@@ -392,7 +401,8 @@ def flydsl_grouped_gemm_a8w8_masked(
     ``swiglu`` the output has ``N // 2`` columns. With ``scale_out`` the output
     is fp8 and ``scale_out`` gets its row-major e8m0 scale; only the tiles of
     ``grouped_a8w8_fuses_quant`` have this. 2x2 waves select the compute-bound
-    kernel, other wave grids the generic kernel.
+    kernel, other wave grids the generic kernel. With ``persistent_workers`` the
+    generic kernel runs that many programs, each over a share of the tiles.
     """
     out2 = out.view(contiguous_m, -1)
     XQ = a.view(contiguous_m, K)
@@ -451,6 +461,7 @@ def flydsl_grouped_gemm_a8w8_masked(
             cluster_n=cluster_n,
             x_scale_m16k4=a_scale_m16k4,
             scale_out=(None if scale_out is None else scale_out.view(contiguous_m, -1)),
+            persistent_programs=int(persistent_workers),
             **kw,
         )
     return out
