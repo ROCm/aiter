@@ -109,6 +109,17 @@ def _gluon_ar_norm(comm, input_, res_inp_, weight_, eps, gemma_norm, quant):
     )
 
 
+# gfx1250: fused_allreduce_rmsnorm takes the pushed two-shot AR + RMSNorm
+# (CustomAllreduce.ar2s_fused_ar_rms) for inputs in this byte range. Without it
+# the 2-stage fused kernel runs up to 64 MiB and RCCL + a separate norm above.
+# Hidden 4096-7168 bf16 (see _AR2S_RMS_HIDDEN), TP4, 4x MI455X, eager: 1.41-1.60x
+# faster than the 2-stage kernel at 32-64 MiB and 1.06-1.31x faster than RCCL +
+# norm at 64-288 MiB. At 384 MiB RCCL + norm measured 617 us, which an earlier
+# ar2s build did not beat (686 us).
+_AR2S_RMS_MIN_BYTES = (32 << 20) + 1
+_AR2S_RMS_MAX_TOTAL_BYTES = 288 << 20
+
+
 class CudaCommunicator(DeviceCommunicatorBase):
     # AITER_AR_1STAGE=1 forces 1stage, =0 forces non-1stage, unset uses auto
     _ar_1stage_override = {"1": True, "0": False}.get(
@@ -520,6 +531,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 *self.gluon_ar,
             )
         ca_comm = self.ca_comm
+        if (
+            _AR2S_RMS_MIN_BYTES <= total_bytes <= _AR2S_RMS_MAX_TOTAL_BYTES
+            and x_pad_to_multiple == 0
+            and input_n == n
+            and ca_comm is not None
+            and ca_comm.should_ar2s_rms(input_, res_inp_, weight_, _AR2S_RMS_MIN_BYTES)
+        ):
+            _route("fused_allreduce_rmsnorm", "ar2s", input_, gemma_norm)
+            return ca_comm.ar2s_fused_ar_rms(input_, res_inp_, weight_, eps, gemma_norm)
         # gfx1250 Lamport one-shot fused kernel: no barrier and no copy-in, so
         # it beats the routes below up to its size cap (see
         # _LAMPORT_AR_RMS_MAX_BYTES).
@@ -911,6 +931,81 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert bf16_out is not None
             return out, res_out, scale_out, bf16_out
         return out, res_out, scale_out
+
+    # ---- sequence-parallel residual (ar2s_rms_ex sp_residual), prefill sizes ----
+    # The residual stream lives on its owner rows only (CustomAllreduce.ar2s_sp_own_rows: chunk `rank`
+    # of every ar2s launch); the normed output is whole and bit-identical to the replicated path's.
+    # Every call of a forward has the same rows, so every call takes the same branch: below the ar2s
+    # range they all run the replicated path, whose whole residual is a valid superset.
+    def ar2s_sp_eligible(self, input_: torch.Tensor, weight_: torch.Tensor) -> bool:
+        """The replicated route's hidden range (_AR2S_RMS_HIDDEN, the sizes ar2s
+        was measured to win at), in whole 512-element groups as the MXFP8 output
+        needs (16-byte packs of E8M0 scales). One rule for all three ops keeps
+        every call of a forward on the same residual layout."""
+        from aiter.dist.device_communicators.custom_all_reduce import (
+            _AR2S_RMS_HIDDEN,
+        )
+
+        ca_comm = self.ca_comm
+        if ca_comm is None or ca_comm.disabled or not getattr(ca_comm, "_ar2s_ctx", 0):
+            return False
+        hidden = weight_.numel()
+        return (
+            input_.dim() == 2
+            and input_.dtype == torch.bfloat16
+            and input_.shape[-1] == hidden
+            and hidden % 512 == 0
+            and _AR2S_RMS_HIDDEN[0] <= hidden <= _AR2S_RMS_HIDDEN[1]
+            and input_.numel() * input_.element_size() >= _AR2S_RMS_MIN_BYTES
+        )
+
+    def sp_fused_allreduce_rmsnorm(
+        self, input_, res_inp_, weight_, eps, gemma_norm=False
+    ):
+        if self.ar2s_sp_eligible(input_, weight_):
+            return self.ca_comm.ar2s_fused_ar_rms_ex(
+                input_.contiguous(),
+                res_inp_.contiguous(),
+                weight_,
+                eps,
+                gemma_norm,
+                sp_residual=True,
+            )
+        return self.fused_allreduce_rmsnorm(
+            input_, res_inp_, weight_, eps, False, gemma_norm=gemma_norm
+        )
+
+    def sp_fused_allreduce_rmsnorm_mxfp8_quant(
+        self, input_, res_inp_, weight_, eps, gemma_norm=False
+    ):
+        if self.ar2s_sp_eligible(input_, weight_):
+            return self.ca_comm.ar2s_fused_ar_rms_ex(
+                input_.contiguous(),
+                res_inp_.contiguous(),
+                weight_,
+                eps,
+                gemma_norm,
+                fp8_out=True,
+                sp_residual=True,
+            )
+        return self.fused_allreduce_rmsnorm_group_quant(
+            input_, res_inp_, weight_, eps, "mxfp8", False, gemma_norm=gemma_norm
+        )
+
+    def sp_allreduce_add_residual(self, input_, res_inp_, weight_):
+        """all_reduce(input_) + residual, whole on every rank, from a sequence-parallel residual
+        (the residual_out the next replicated AR + norm would write)."""
+        if self.ar2s_sp_eligible(input_, weight_):
+            return self.ca_comm.ar2s_fused_ar_rms_ex(
+                input_.contiguous(),
+                res_inp_.contiguous(),
+                weight_,
+                0.0,
+                False,
+                sp_residual=True,
+                aux_residual=True,
+            )
+        return self.all_reduce(input_) + res_inp_
 
     def fused_allreduce_rmsnorm_group_quant(
         self,
