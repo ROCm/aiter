@@ -1,0 +1,45 @@
+{
+  "arch": "gfx950",
+  "common_flags": [
+    "-D__HIPCC_RTC__",
+    "-O3",
+    "-std=c++20",
+    "-DOPUS_ENABLE_RUNTIME_QUERY=0"
+  ],
+  "device_clang": "clang version 24.0.0git (https://github.com/yuyzhang512/llvm-project.git 49c41889681640665400cb01c9fbb4c0a024cde4)",
+  "hip_clang_path": "/root/llvm-project/build/bin",
+  "hipcc": "/opt/rocm/bin/hipcc",
+  "kernels": [
+    {
+      "co_sha256": "8e22bac69f8d4ff4f543d321d7f37c06bdd0331bfa253f8685aa2ab497174ad6",
+      "device_flags": [
+        "-ffast-math",
+        "-fno-gpu-rdc",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 163840,
+      "kernarg_segment_size": 104,
+      "kid": 0,
+      "kind": "k_grouped",
+      "layout": "tn_f32",
+      "offload_arch": "gfx950",
+      "sgpr_count": 88,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_mxfp4_k_grouped_256x256x256x256_2x2_16x16x128_32x1x32x1_tn_f32",
+      "tile": [
+        256,
+        256,
+        256
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 512,
+      "vgpr_spill_count": 0
+    }
+  ],
+  "offload_arch": "gfx950",
+  "target_profile": "regular"
+}

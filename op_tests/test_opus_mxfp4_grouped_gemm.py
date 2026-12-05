@@ -1,0 +1,372 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""gfx950 MXFP4 K-grouped GEMM (the weight gradient of a grouped linear layer): correctness and latency.
+
+    d[g] = (c[g] +) (a * a_scale)[rows of g].T @ (b * b_scale)[rows of g]
+
+a [R, M/2] / b [R, N/2] fp4x2 by rows, E8M0 scales 32x1 along the rows, d [G, M, N] fp32
+(aiter.ops.opus.k_grouped_mxfp4_gemm_tn_contiguous). The reference is fp64 torch on the dequantized operands,
+so the tolerance is the fp32 accumulation of the kernel, not a quantization error.
+
+Usage:
+    python3 op_tests/test_opus_mxfp4_grouped_gemm.py
+    python3 op_tests/test_opus_mxfp4_grouped_gemm.py -g 112 -s 3072,3584,16384 --dist skewed --src none inplace
+    # GLM-5.3, EP8 (32 experts per rank): FC1 [4096, 6144] (gate + up), FC2 [6144, 2048]; 69632 rows per rank
+    python3 op_tests/test_opus_mxfp4_grouped_gemm.py -g 32 -s 4096,6144,69632 6144,2048,69632
+"""
+
+import argparse
+import itertools
+
+import pandas as pd
+import torch
+
+import aiter
+from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.opus import k_grouped_mxfp4_gemm_tn_contiguous
+from aiter.ops.opus.gemm_op_a4w4_grouped import a4w4_k_grouped_kids
+from aiter.test_common import (
+    benchmark,
+    checkAllclose,
+    run_perftest,
+)
+
+torch.set_default_device("cuda")
+
+SUPPORTED_GFX = ["gfx950"]
+GROUP_ALIGN = 128  # rows every group is padded to
+SCALE_ROWS = 32  # rows of one E8M0 scale
+DISTS = ["balanced", "skewed", "empty"]
+SRCS = ["none", "inplace"]
+# fp4 (e2m1) values of the 16 codes
+E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+E2M1 = E2M1 + [-v for v in E2M1]
+
+
+def make_group_rows(groups, rows, dist, seed=0):
+    """Rows of each group (int64 [G], cpu) for `rows` received rows; a group takes no row in 'empty' for every
+    third group and for the first and the last one."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    if dist == "balanced":
+        w = torch.ones(groups, dtype=torch.float64, device="cpu")
+    else:  # Zipf-like load, in random group order
+        w = 1.0 / torch.arange(1, groups + 1, dtype=torch.float64, device="cpu")
+        w = w[torch.randperm(groups, generator=g, device="cpu")]
+    if dist == "empty":
+        w[::3] = 0
+        w[-1] = 0
+    if float(w.sum()) == 0:
+        w[groups // 2] = 1
+    counts = torch.floor(w / w.sum() * rows).to(torch.int64)
+    counts[int(torch.argmax(w))] += rows - int(counts.sum())
+    return counts
+
+
+def padded_rows(counts):
+    """Rows of a / b: every group rounded up to GROUP_ALIGN (at least one block)."""
+    return max(
+        int(((counts + GROUP_ALIGN - 1) // GROUP_ALIGN * GROUP_ALIGN).sum()),
+        GROUP_ALIGN,
+    )
+
+
+def make_operand(counts, width, seed):
+    """fp4x2 [R, width / 2] by rows and its E8M0 scales [R / 32, width], random codes and one random scale per
+    (32 rows, column). The rows no group owns hold random codes too, and the scale blocks entirely inside them
+    0xFF (NaN): the kernel must not read either."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    rows = padded_rows(counts)
+    codes = torch.randint(0, 16, (rows, width), dtype=torch.uint8, generator=g)
+    packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
+    scale = torch.randint(
+        119, 132, (rows // SCALE_ROWS, width), dtype=torch.uint8, generator=g
+    )
+    off = 0
+    for n in counts.tolist():
+        end = off + (n + GROUP_ALIGN - 1) // GROUP_ALIGN * GROUP_ALIGN
+        scale[(off + n + SCALE_ROWS - 1) // SCALE_ROWS : end // SCALE_ROWS] = 255
+        off = end
+    scale[off // SCALE_ROWS :] = 255
+    return codes, packed, scale
+
+
+def dequant(codes, scale, cols):
+    """fp64 values of the columns `cols` of an operand."""
+    table = torch.tensor(E2M1, dtype=torch.float64)
+    exp = scale[:, cols].to(torch.float64) - 127
+    return table[codes[:, cols].long()] * torch.pow(2.0, exp).repeat_interleave(
+        SCALE_ROWS, dim=0
+    )
+
+
+def run_torch(va, vb, counts):
+    """Reference only: d[g] = va[rows of g].T @ vb[rows of g] in fp64 and the sum of the |products| (the scale
+    of the kernel's fp32 rounding). Not timed."""
+    groups = counts.numel()
+    ref = torch.zeros((groups, va.shape[1], vb.shape[1]), dtype=torch.float64)
+    mag = torch.zeros_like(ref)
+    off = 0
+    for g, n in enumerate(counts.tolist()):
+        ref[g] = va[off : off + n].T @ vb[off : off + n]
+        mag[g] = va[off : off + n].abs().T @ vb[off : off + n].abs()
+        off += (n + GROUP_ALIGN - 1) // GROUP_ALIGN * GROUP_ALIGN
+    return ref, mag
+
+
+def sample_columns(width, per_block, seed):
+    """`per_block` columns of every 16-column block (one MFMA fragment), all of them when per_block is 16."""
+    if per_block >= 16:
+        return torch.arange(width)
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    base = torch.arange(0, width, 16, device="cpu").repeat_interleave(per_block)
+    pick = torch.stack(
+        [
+            torch.randperm(16, generator=g, device="cpu")[:per_block]
+            for _ in range(width // 16)
+        ]
+    ).flatten()
+    return (base + pick).sort().values.to("cuda")
+
+
+def check_output(d, counts, va, vb, mi, ni, src, what):
+    """d[:, mi][:, :, ni] against the fp64 reference, element by element.
+
+    The kernel adds a group's rows 128 at a time in fp32 (a scaled fp4 MFMA each), so an element is off by at
+    most (MFMAs + the MFMA's own 128 terms) roundings of the sum of its |products|: tolerance
+    (rows / 32 + 16) * 2^-24 * sum |a| |b| (+ the same on |src|). Returns the fraction of elements outside it.
+    """
+    ref, mag = run_torch(va, vb, counts)
+    got = d[:, mi][:, :, ni].to(torch.float64)
+    if src is not None:
+        s = src[:, mi][:, :, ni].to(torch.float64)
+        ref, mag = ref + s, mag + s.abs()
+    steps = counts.to(d.device).to(torch.float64) / SCALE_ROWS + 16
+    tol = steps[:, None, None] * 2.0**-24 * mag
+    # error in units of the tolerance: 0 is exact, <= 1 passes
+    unit = (got - ref).abs() / tol.clamp(min=1e-300)
+    unit = torch.where(got == ref, torch.zeros_like(unit), unit)
+    return checkAllclose(
+        torch.zeros_like(unit, dtype=dtypes.fp32),
+        unit.to(dtypes.fp32),
+        rtol=0,
+        atol=1,
+        msg=what,
+    )
+
+
+def check_empty_groups(d, counts, src, what):
+    """A group without rows: d[g] is src[g] (0 without src), to the bit."""
+    empty = (counts == 0).to(d.device)
+    want = src[empty] if src is not None else torch.zeros_like(d[empty])
+    assert torch.equal(d[empty], want), f"{what}: the plane of a group without rows"
+
+
+def launch(
+    packed_a, scale_a, packed_b, scale_b, layout, d, inplace, seg_len=None, kid=None
+):
+    k_grouped_mxfp4_gemm_tn_contiguous(
+        packed_a,
+        scale_a,
+        packed_b,
+        scale_b,
+        d,
+        layout,
+        c=d if inplace else None,
+        seg_len=seg_len,
+        kid=kid,
+    )
+    return d
+
+
+def check_case(
+    groups, m, n, counts, src_mode, seg_len=None, per_block=16, seed=0, kid=None
+):
+    """One launch into a fresh buffer against the reference (not timed); returns the operands and the error."""
+    what = f"kid={kid} G={groups} M={m} N={n} rows={counts.tolist() if groups <= 8 else int(counts.sum())} src={src_mode} seg_len={seg_len}"
+    codes_a, packed_a, scale_a = make_operand(counts, m, 2 * seed + 1)
+    codes_b, packed_b, scale_b = make_operand(counts, n, 2 * seed + 2)
+    layout = counts.to(torch.int32).to("cuda")
+    inplace = src_mode == "inplace"
+    # none: the kernel writes every element, a NaN left behind fails the comparison
+    src = torch.randn((groups, m, n), dtype=dtypes.fp32) * 1000 if inplace else None
+    d = src.clone() if inplace else torch.full((groups, m, n), float("nan"))
+    launch(packed_a, scale_a, packed_b, scale_b, layout, d, inplace, seg_len, kid)
+    mi, ni = sample_columns(m, per_block, seed + 11), sample_columns(
+        n, per_block, seed + 12
+    )
+    err = check_output(
+        d,
+        counts,
+        dequant(codes_a, scale_a, mi),
+        dequant(codes_b, scale_b, ni),
+        mi,
+        ni,
+        src,
+        what,
+    )
+    assert err == 0, f"{what}: {err:.2%} of the checked elements outside the tolerance"
+    check_empty_groups(d, counts, src, what)
+    # the same launch again gives the same bits (the segments of a group add in order)
+    again = src.clone() if inplace else torch.full((groups, m, n), float("nan"))
+    launch(packed_a, scale_a, packed_b, scale_b, layout, again, inplace, seg_len, kid)
+    assert torch.equal(d, again), f"{what}: two launches differ"
+    return (packed_a, scale_a, packed_b, scale_b, layout), err
+
+
+@benchmark()
+def test_k_grouped_mxfp4(kid, groups, m, n, rows, dist, src):
+    # kid: the kernel (K tiles of 256 rows, the MXFP4 NT pipeline's flow).
+    # groups: experts of the rank; m / n: output / input width of the layer (d [G, m, n]); rows: the rows the
+    # rank received (the contraction, all groups together); dist: how they spread over the groups; src: none
+    # (d = the gradient) or inplace (d += the gradient, d = main_grad).
+    counts = make_group_rows(groups, rows, dist)
+    # every MFMA fragment of every tile of every group is checked on 2 of its 16 rows / columns
+    operands, err = check_case(groups, m, n, counts, src, per_block=2, kid=kid)
+    inplace = src == "inplace"
+    d = torch.zeros((groups, m, n), dtype=dtypes.fp32)
+
+    candidates = {
+        "opus": lambda: launch(*operands, d, inplace, kid=kid),
+    }
+
+    # 2 flops per product; bytes: the fp4 operands and their scales read, d written (and read: += or split).
+    flops = 2 * m * n * rows
+    r_pad = operands[0].shape[0]
+    nbytes = (
+        rows * (m + n) // 2
+        + r_pad // SCALE_ROWS * (m + n)
+        + (2 if inplace else 1) * d.numel() * 4
+    )
+
+    ret = {"gfx": get_gfx_runtime(), "R": r_pad}
+    for name, fn in candidates.items():
+        _, us = run_perftest(fn, use_cuda_event=True)
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
+def test_small_shapes(kid=None):
+    """Every element against the reference (not timed) on shapes around the kernel's boundaries: groups of 1 /
+    31 / 32 / 33 / 127 / 128 / 129 / 255 / 257 rows (scale block, K tile), no rows at all, one / several tiles
+    of C, and segments of 128 / 256 / 1024 rows so that a group takes several segments in order.
+    """
+    layouts = [
+        [1],
+        [0],
+        [32],
+        [127, 129],
+        [31, 0, 33, 128],
+        [255, 257, 1, 0],
+        [0, 0, 700, 0],
+        [1000, 3, 2049],
+    ]
+    shapes = [(256, 256), (512, 256), (256, 768)]
+    cases = 0
+    for (m, n), rows, src, seg_len in itertools.product(
+        shapes, layouts, SRCS, (None, 0, 128, 256, 1024)
+    ):
+        counts = torch.tensor(rows, dtype=torch.int64, device="cpu")
+        check_case(len(rows), m, n, counts, src, seg_len=seg_len, seed=cases, kid=kid)
+        cases += 1
+    aiter.logger.info(
+        "k_grouped_mxfp4 kid %s: %d small cases match the reference", kid, cases
+    )
+
+
+def test_api_rejects_bad_inputs():
+    counts = torch.tensor([128], dtype=torch.int64, device="cpu")
+    _, a, sa = make_operand(counts, 256, 1)
+    _, b, sb = make_operand(counts, 256, 2)
+    layout = counts.to(torch.int32).to("cuda")
+    good = torch.zeros((1, 256, 256), dtype=dtypes.fp32)
+    bad = [
+        ("bf16 d", (a, sa, b, sb, good.to(dtypes.bf16), layout)),
+        (
+            "N not a multiple of 256",
+            (
+                a,
+                sa,
+                b[:, :64].contiguous(),
+                sb[:, :128].contiguous(),
+                good[:, :, :128].contiguous(),
+                layout,
+            ),
+        ),
+        ("scales of another shape", (a, sa[:2], b, sb, good, layout)),
+        ("int64 layout", (a, sa, b, sb, good, layout.to(torch.int64))),
+    ]
+    for what, args in bad:
+        try:
+            k_grouped_mxfp4_gemm_tn_contiguous(*args)
+        except (RuntimeError, ValueError):
+            continue
+        raise AssertionError(f"k_grouped_mxfp4 accepted {what}")
+
+
+def main():
+    if get_gfx_runtime() not in SUPPORTED_GFX:
+        aiter.logger.warning(
+            "k_grouped_mxfp4 unsupported on %s; skipping", get_gfx_runtime()
+        )
+        return
+
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="MXFP4 K-grouped GEMM (OPUS)",
+    )
+    parser.add_argument(
+        "-g",
+        "--groups",
+        type=int,
+        nargs="*",
+        default=[112],
+        help="groups (experts of the rank)",
+    )
+    parser.add_argument(
+        "-s",
+        "--mnk",
+        type=dtypes.str2tuple,
+        nargs="*",
+        # Kimi-K3 LatentMoE, EP8 (112 experts per rank): w1 / w3 [3072, 3584], w2 [3584, 3072]
+        default=[
+            (3072, 3584, 16384),
+            (3584, 3072, 16384),
+            (3072, 3584, 131072),
+            (3584, 3072, 131072),
+        ],
+        help="m,n,k: d [G, m, n], k = the rows of all groups together (the contraction)",
+    )
+    parser.add_argument("--dist", type=str, nargs="*", default=DISTS, choices=DISTS)
+    # inplace is the training call: Megatron accumulates the weight gradient into the fp32 main_grad
+    # (the small cases cover both).
+    parser.add_argument("--src", type=str, nargs="*", default=["inplace"], choices=SRCS)
+    parser.add_argument(
+        "--kid",
+        type=int,
+        nargs="*",
+        default=sorted(a4w4_k_grouped_kids),
+        help="kernels to run (default: every kid whose image is built)",
+    )
+    args = parser.parse_args()
+
+    test_api_rejects_bad_inputs()
+    for kid in args.kid:
+        test_small_shapes(kid)
+    df = [
+        test_k_grouped_mxfp4(kid, g, m, n, k, dist, src)
+        for g, (m, n, k), dist, src, kid in itertools.product(
+            args.groups, args.mnk, args.dist, args.src, args.kid
+        )
+    ]
+    aiter.logger.info(
+        "k_grouped_mxfp4 summary (markdown):\n%s",
+        pd.DataFrame(df).to_markdown(index=False),
+    )
+
+
+if __name__ == "__main__":
+    main()
