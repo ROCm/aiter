@@ -1191,6 +1191,118 @@ def test_triton_unified_attn_sw_verify_split(
 
 
 @pytest.mark.parametrize(
+    "seq_lens, fp8, chunk_route",
+    [
+        # head-512 global layers (Gemma 4 31B, GQA 8, FP8 KV cache): a short
+        # chunk on a long context
+        ([(160, 8192)], True, True),
+        # several prefill rows and a decode row
+        ([(200, 9000), (120, 30000), (1, 5000)], True, True),
+        # over 1024 query tokens, its 2d grid (82 query blocks x 4 KV heads)
+        # leaves the last wave mostly idle
+        ([(1300, 8192)], True, True),
+        # context under 4x the chunk: the 2d kernel
+        ([(512, 1500)], True, False),
+        # a verify batch (48 query rows per KV head): not a chunk
+        ([(6, 9000), (6, 700)], True, False),
+        # BF16: a 128 x 512 query block does not fit the LDS, the 2d kernel
+        ([(160, 8192)], False, False),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_gfx942_short_chunk(seq_lens, fp8, chunk_route, monkeypatch):
+    if DEVICE_ARCH != "gfx942":
+        pytest.skip("gfx942 short-chunk dispatch")
+    import aiter.ops.triton.attention.unified_attention as ua
+
+    num_heads, head_size, block_size = (32, 4), 512, 16
+    dtype = e4m3_dtype if fp8 else torch.bfloat16
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [kv for _, kv in seq_lens]
+    (
+        query,
+        key_cache_orig,
+        value_cache_orig,
+        key_cache,
+        value_cache,
+        _,
+        output,
+        cu_query_lens,
+        kv_lens_t,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens,
+        num_blocks=len(seq_lens) * -(-max(kv_lens) // block_size),
+        block_size=block_size,
+        head_size=head_size,
+        num_heads=num_heads,
+        q_dtype=dtype,
+        kv_dtype=dtype,
+        use_q_descale=fp8,
+        use_kv_descale=fp8,
+    )
+    ref = ref_paged_attn(
+        query=query,
+        key_cache=key_cache_orig,
+        value_cache=value_cache_orig,
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    ).float()
+
+    launched = []
+    launch_3d = ua._unified_attention_3d_triton
+
+    def spy_3d(params, *args, **kwargs):
+        launched.append((params, args[3]))
+        return launch_3d(params, *args, **kwargs)
+
+    monkeypatch.setattr(ua, "_unified_attention_3d_triton", spy_3d)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        max_seqlen_q=max_query_len,
+        seqused_k=kv_lens_t,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        backend="triton",
+    )
+    if chunk_route:
+        assert len(launched) == 1
+        params, num_segments = launched[0]
+        assert num_segments == ua._gfx942_chunk_segments(params) > 1
+    else:
+        assert all(ua._gfx942_chunk_segments(p) == 0 for p, _ in launched)
+    tol = 1.5e-1 if fp8 else 1.5e-2
+    torch.testing.assert_close(output.float(), ref, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize(
     "seq_lens, num_heads, block_size",
     [
         ([(8, 10246)], (16, 2), 8192),
