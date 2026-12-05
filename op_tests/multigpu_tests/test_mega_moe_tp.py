@@ -279,10 +279,21 @@ class Case:
 
 
 def make_case(
-    shape, wt, ctx, mode, tokens, kind, seed, mask=0.0, a16=False, shared=None
+    shape,
+    wt,
+    ctx,
+    mode,
+    tokens,
+    kind,
+    seed,
+    mask=0.0,
+    a16=False,
+    shared=None,
+    edit_ids=None,
 ) -> Case:
     """a16: the reference on bf16 activations; shared: the last expert's MXFP8 weights
-    (build_shared), its routes' reference on them"""
+    (build_shared), its routes' reference on them; edit_ids (ag_rs): applied to this
+    rank's routing ids"""
     m = tokens // ctx.world
     if mode == "ag_rs":
         gen = torch.Generator(device=ctx.device).manual_seed(seed + 7919 * ctx.rank)
@@ -290,6 +301,8 @@ def make_case(
             (m, shape.model_dim), dtype=dtypes.bf16, device=ctx.device, generator=gen
         )
         w, ids = route(m, shape, kind, gen, ctx.device)
+        if edit_ids is not None:
+            ids = edit_ids(ids)
     else:
         gen = torch.Generator(device=ctx.device).manual_seed(seed)
         x = torch.randn(
@@ -741,6 +754,91 @@ def case_tail(shape, wt, ctx, S):
     return e_q
 
 
+def _meta_collision(ids, value):
+    """ids with expert `value` in one route of each token, at a route index that is 1 mod 4
+    (m * topk a multiple of 4: on every rank). An LB launch gathers the raw ids into the
+    routing-meta plane of its epoch's parity, where small-M's 16-byte packets have their
+    arrival word (word 1) on these routes: a small-M launch at epoch `value` on that plane
+    must not take them for its packets."""
+    out = ids.cpu().clone()
+    m, k = out.shape
+    for t in range(m):
+        s = (1 - t * k) % 4
+        if s >= k:
+            continue
+        row = out[t]
+        hit = (row == value).nonzero()
+        if hit.numel():
+            row[hit[0, 0]] = row[s]
+        row[s] = value
+    return out.to(ids.device).contiguous()
+
+
+def case_smallm_after_lb(shape, wt, ctx, S):
+    # A new instance runs its n-th launch at epoch n: LB at 2, then small-M at 3 and 4; 4
+    # reads the meta plane 2 wrote, where the LB batch put expert 4 (_meta_collision).
+    lb_m = 128
+    layer = new_layer(shape, wt, ctx, "ag_rs", lb_m, lb_min=lb_m * ctx.world)
+    plan = [layer.launch_config(m) for m in (8, lb_m)]
+    if not (plan[0].sm and plan[1].lb):
+        layer.close()
+        return f"skipped (schedules {plan})"
+    worst = 0.0
+    for i, m in enumerate((8, lb_m, 8, 8)):
+        edit = (lambda ids: _meta_collision(ids, 4)) if m == lb_m else None
+        c = make_case(
+            shape, wt, ctx, "ag_rs", m * ctx.world, "random", SEED + i, edit_ids=edit
+        )
+        try:
+            y = call(layer, c)
+        except CaseFailure as exc:
+            raise CaseFailure(f"launch {i + 1} (M={m}): {exc}") from None
+        e = _rank_max(rel_l2(y, c.ref))
+        if not e <= RTOL:
+            raise CaseFailure(
+                f"launch {i + 1} (M={m}): rel_l2={e:.4f} (max over ranks)"
+            )
+        worst = max(worst, e)
+    layer.close()
+    return worst
+
+
+def case_prepare_smallm(shape, wt, ctx, S):
+    # prepare runs one warm-up launch per count and tail variant; its last two (count 32's
+    # tails, LB) leave their ids, i % experts at route i, in both meta planes. The forwards
+    # after it run at epochs n + 1, n + 2, ...; one launch at epoch 1 mod 4 on those planes
+    # finds an id equal to its epoch in its packets' arrival word: one or two warm-ups of
+    # count 1 first put n + 1 or n + 2 there. Then the same small-M forward six times: the
+    # reference, bitwise repeatable.
+    layer = new_layer(shape, wt, ctx, "ag_rs", 128)
+    counts = list(range(1, 33))
+    if not layer.tail_ok(counts[-1]):
+        layer.close()
+        return "skipped (no fused tail at 32 local tokens)"
+    n = sum(1 + 2 * layer.tail_ok(m) for m in counts)
+    for _ in range({1: 2, 2: 1}.get(n % 4, 0)):
+        layer.prepare([1])
+    layer.prepare(counts, tail=True, tail_bf16=True)
+    c = make_case(shape, wt, ctx, "ag_rs", 8 * ctx.world, "random", SEED)
+    first, worst = None, 0.0
+    for i in range(6):
+        try:
+            y = call(layer, c).clone()
+        except CaseFailure as exc:
+            raise CaseFailure(f"forward {i + 1} after prepare: {exc}") from None
+        e = _rank_max(rel_l2(y, c.ref))
+        first = y if first is None else first
+        same = ctx.all_ok(torch.equal(y, first))
+        if not (e <= RTOL and same):
+            raise CaseFailure(
+                f"forward {i + 1} after prepare: rel_l2={e:.4f} (max over ranks), "
+                f"bitwise the first on every rank: {same}"
+            )
+        worst = max(worst, e)
+    layer.close()
+    return worst
+
+
 SPRS_EPS = 1e-6
 # SpRsNorm's fused router: experts, top-k, routed scaling, shared-expert weight
 SPRS_ROUTER = (128, 4, 2.0, 0.5)
@@ -1022,12 +1120,16 @@ CASES = {
     "masked ids": case_masked,
     "m=0": case_empty,
 }
-# model-level cases (fused tail: ag_rs only; the others build their own layers)
+# model-level cases (fused tail, small-M after LB / prepare: ag_rs only; the others build
+# their own layers)
 MODEL_CASES = {
     "fused tail": case_tail,
+    "small-M after LB": case_smallm_after_lb,
+    "prepare, then small-M": case_prepare_smallm,
     "host validation": case_validation,
     "cross-rank checks": case_checked,
 }
+AG_RS_CASES = ("fused tail", "small-M after LB", "prepare, then small-M")
 
 
 @benchmark()
@@ -1209,7 +1311,7 @@ def main() -> int:
         for mode, case in itertools.product(args.modes, CASES):
             rows["feature cases"].append(_run(test_mega_moe_tp_case, model, mode, case))
         for case in MODEL_CASES:
-            if case != "fused tail" or "ag_rs" in args.modes:
+            if case not in AG_RS_CASES or "ag_rs" in args.modes:
                 rows["feature cases"].append(
                     _run(test_mega_moe_tp_case, model, "ag_rs", case)
                 )

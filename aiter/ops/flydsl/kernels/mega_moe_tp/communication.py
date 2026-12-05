@@ -173,7 +173,8 @@ def build_communication(kc: KernelCtx) -> dict:
         return fx.Vector.from_elements([d0, a["epoch"], d1, tag], fx.Int32)
 
     def meta_tag(a):
-        # (the plane also holds the raw ids an LB launch gathered: a tag no expert id equals)
+        # (word 1 of a meta packet; the plane also holds the raw ids an LB launch gathered:
+        # a tag no expert id equals. It repeats every 2**30 launches: word 3 keeps the epoch)
         return (a["epoch"] & i32(0x3FFFFFFF)) | i32(0x40000000)
 
     def ll_ok(a, q):
@@ -1459,7 +1460,7 @@ def build_communication(kc: KernelCtx) -> dict:
             i = i32(i_)
             e = fx.Int32(bld(rid, i * i32(4), 0, T.i32, 0))
             wv = fx.Int32(bld(rtw, i * i32(4), 0, T.i32, 0))
-            pkt = fx.Vector.from_elements([e, tag, wv, tag], fx.Int32)
+            pkt = fx.Vector.from_elements([e, tag, wv, a["epoch"]], fx.Int32)
             off = (a["rank"] * n + i) * i32(16)
             for p in range_constexpr(TPC):
                 bst(pkt, peer_rs(a, p, "off_ids", big), off, 0, AUX_SYS)
@@ -1498,7 +1499,10 @@ def build_communication(kc: KernelCtx) -> dict:
                 p = i32(0)
                 for k in range_constexpr(RIT):
                     live = (tid + i32(k * NT)) < n
-                    p = p | (live & (fx.Int32(pks[k][1]) != tag)).select(i32(1), i32(0))
+                    stale = (fx.Int32(pks[k][1]) != tag) | (
+                        fx.Int32(pks[k][3]) != a["epoch"]
+                    )
+                    p = p | (live & stale).select(i32(1), i32(0))
                 return p
 
             # (all of a thread's packets polled together each round: the wait is the
