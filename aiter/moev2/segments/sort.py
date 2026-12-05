@@ -31,6 +31,7 @@ import aiter
 from aiter import ActivationType, QuantType, dtypes, logger, mxfp4_moe_sort_fwd
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.moe_mxfp4_aux import _mxfp4_moe_sort_internal_is_supported
+from aiter.ops.moe_sort_mx_quant import moe_sort_mx_quant
 from aiter.presorted_moe import aux_sort_capacity
 
 from .. import hooks
@@ -151,10 +152,42 @@ def _fused_decode_sort_quant(
     accumulate: bool,
     compact_scale: bool = False,
     num_local_tokens: torch.Tensor | None = None,
+    q_dtype_a: torch.dtype = dtypes.fp4x2,
+    output: torch.Tensor | None = None,
 ):
     """Return standard sorted metadata plus the pre-quantized stage-1 input."""
     device = hidden_states.device
     tokens = hidden_states.shape[0]
+    if q_dtype_a == dtypes.fp8:
+        # As in moe_sorting, a caller output stands in for moe_buf and is
+        # zeroed in place.
+        if accumulate:
+            moe_buf = (
+                output
+                if output is not None
+                else torch.empty((tokens, model_dim), dtype=moebuf_dtype, device=device)
+            )
+        else:
+            moe_buf = torch.empty((0, 0), dtype=moebuf_dtype, device=device)
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            activation_quant,
+            activation_scale,
+        ) = moe_sort_mx_quant(
+            hidden_states, topk_ids, topk_weights, global_experts, block_m, moe_buf
+        )
+        return (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            moe_buf,
+            activation_quant,
+            activation_scale,
+        )
     route_count = topk_ids.numel()
     active_experts = min(global_experts, route_count)
     max_sorted = (
