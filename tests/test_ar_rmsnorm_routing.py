@@ -323,7 +323,9 @@ def test_the_group_quant_fake_follows_its_spec():
     "gemma_norm, served, expected",
     [(True, True, "pull"), (True, False, "split"), (False, True, "split")],
 )
-def test_the_mxfp8_pull_route_hands_back_out_residual_scale(gemma_norm, served, expected):
+def test_the_mxfp8_pull_route_hands_back_out_residual_scale(
+    gemma_norm, served, expected
+):
     """Gemma MXFP8 where the pull engine serves the call: its one launch, its
     ``(codes, scales, residual_out)`` handed back in the group-quant order
     ``(out, residual_out, scale)``; otherwise the AR + RMSNorm and the quant."""
