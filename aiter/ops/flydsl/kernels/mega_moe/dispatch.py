@@ -306,19 +306,21 @@ def _store_expert_metadata(
     *,
     fz_tile_m,
     invalid_source,
+    first,
+    step,
 ):
     sorted_expert = ptr_buf_tensor(addr_sorted_expert, fx.Int32)
     tile_row_base = ptr_buf_tensor(addr_tile_row_base, fx.Int32)
     tile_input_base = ptr_buf_tensor(addr_tile_input_base, fx.Int32)
     srcmap = ptr_buf_tensor(addr_srcmap, fx.Int32)
     base_tile = local_row_base // fx.Int32(fz_tile_m)
-    for tile in range(fx.Int32(0), num_tiles, 1):
+    for tile in range(first, num_tiles, step):
         metadata_index = base_tile + tile
         sorted_expert[metadata_index] = ge
         tile_row_base[metadata_index] = local_row_base + tile * fx.Int32(fz_tile_m)
         tile_input_base[metadata_index] = input_row_base + tile * fx.Int32(fz_tile_m)
     padding = padded_rows - total_count
-    for pad in range(fx.Int32(0), padding, 1):
+    for pad in range(first, padding, step):
         srcmap[local_row_base + total_count + pad] = fx.Int32(invalid_source)
 
 
@@ -344,7 +346,10 @@ def _initialize_section_ready(
         # observe it with a system-scope wait.  Reset it in the same coherence
         # domain; an ordinary VMEM store can leave the atomic path observing
         # the previous layout when a runtime fanout pair changes tile bounds.
-        comm_ops.store_i32_system(addr_tile_ready, tile_index, fx.Int32(0))
+        # Monotonic: published by the release fence ahead of PLAN_READY.
+        comm_ops.store_i32_global_system_monotonic(
+            addr_tile_ready + fx.Int64(tile_index) * 4, fx.Int32(0)
+        )
         tile_expected[tile_index] = fx.Int32(1)
 
     sender_prefix = fx.Int32(0)
@@ -1111,7 +1116,19 @@ def emit_dispatch_plan(
         )
         fx.barrier()
 
-    if warp == fx.Int32(0):
+    # Warp 0 plans the tile-arrival state; warps 2.. derive the same layout
+    # and each write every meta_waves-th tile's metadata and padding rows.
+    meta_waves = num_waves - 2
+    planner = warp == fx.Int32(0)
+    meta_wave = warp > fx.Int32(1)
+    meta_first = warp - fx.Int32(2)
+    if meta_wave:
+        if lane == fx.Int32(0):
+            comm_ops.wait_i32_until_equals(
+                a_cd + fx.Int64(parity) * 4, expected
+            )
+        comm_ops.fence_system_acquire()
+    if warp != fx.Int32(1):
         num_valid_buffer = ptr_buf_tensor(a_nv, fx.Int32)
         row_carry = fx.Int32(0)
         max_expert_tiles = fx.Int32(0)
@@ -1218,7 +1235,7 @@ def emit_dispatch_plan(
                     _wave_reduce_max_i32(pair_b_base_lane, lane), pair_b_group_base
                 )
 
-            if valid_expert:
+            if valid_expert & planner:
                 if group_member:
                     _initialize_section_ready(
                         a_tile_ready,
@@ -1247,6 +1264,7 @@ def emit_dispatch_plan(
                 expert_tile_end[local_expert] = (
                     local_row_base + padded_rows
                 ) // fx.Int32(fz_tile_m)
+            if valid_expert & meta_wave:
                 if const_expr(fz_epr <= 64):
                     if group_member:
                         _store_expert_metadata(
@@ -1262,6 +1280,8 @@ def emit_dispatch_plan(
                             group_padded_rows,
                             fz_tile_m=fz_tile_m,
                             invalid_source=fz_npes * fz_mtpr,
+                            first=meta_first,
+                            step=meta_waves,
                         )
                 _store_expert_metadata(
                     a_se,
@@ -1276,6 +1296,8 @@ def emit_dispatch_plan(
                     normal_padded_rows,
                     fz_tile_m=fz_tile_m,
                     invalid_source=fz_npes * fz_mtpr,
+                    first=meta_first,
+                    step=meta_waves,
                 )
 
             last_lane = min(63, fz_epr - expert_chunk * 64 - 1)
@@ -1298,7 +1320,7 @@ def emit_dispatch_plan(
                 group_count + fx.Int32(fz_tile_m - 1)
             ) // fx.Int32(fz_tile_m)
             group_padded_rows = group_num_tiles * fx.Int32(fz_tile_m)
-            if (lane == fx.Int32(0)) & pair_enabled:
+            if (lane == fx.Int32(0)) & pair_enabled & meta_wave:
                 pair_a_ge = expert_base + pair_a
                 pair_b_ge = expert_base + pair_b
                 _store_expert_metadata(
@@ -1314,6 +1336,8 @@ def emit_dispatch_plan(
                     group_padded_rows,
                     fz_tile_m=fz_tile_m,
                     invalid_source=fz_npes * fz_mtpr,
+                    first=meta_first,
+                    step=meta_waves,
                 )
                 _store_expert_metadata(
                     a_se,
@@ -1328,19 +1352,14 @@ def emit_dispatch_plan(
                     group_padded_rows,
                     fz_tile_m=fz_tile_m,
                     invalid_source=fz_npes * fz_mtpr,
+                    first=meta_first,
+                    step=meta_waves,
                 )
 
-        if lane == fx.Int32(0):
+        if planner & (lane == fx.Int32(0)):
             num_valid_buffer[fx.Int32(0)] = row_carry
             max_expert_tiles_buffer[fx.Int32(0)] = max_expert_tiles
-        fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
-        comm_ops.fence_system_release()
-        for source in range(lane, fz_npes, 64):
-            remote_ready = plan_ready_table[source]
-            ready_index = parity * fx.Int32(fz_npes) + rank
-            comm_ops.store_i32_system(remote_ready, ready_index, expected)
-        fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
-    elif warp == fx.Int32(1):
+    else:
         # Build the global-expert exclusive prefix cooperatively.
         pairs_per_lane = (total_segments + 63) // 64
         lane_base = lane * fx.Int32(pairs_per_lane)
@@ -1378,6 +1397,14 @@ def emit_dispatch_plan(
     # never recounts or regroups routes.
     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
     fx.barrier()
+    # PLAN_READY lets the sources write their srcmap rows: publish it only
+    # after every wave's plan stores, behind the release fence.
+    if planner:
+        comm_ops.fence_system_release()
+        for source in range(lane, fz_npes, 64):
+            remote_ready = plan_ready_table[source]
+            ready_index = parity * fx.Int32(fz_npes) + rank
+            comm_ops.store_i32_system(remote_ready, ready_index, expected)
     # Warp 0 observes COUNT_DONE and performs the system acquire above, but
     # every warp participates in the deterministic offset derivation below.
     # Give those warps their own system acquire after the CTA barrier so their
