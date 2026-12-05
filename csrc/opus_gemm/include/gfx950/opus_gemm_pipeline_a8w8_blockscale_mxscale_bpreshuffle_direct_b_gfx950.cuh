@@ -487,19 +487,36 @@ __device__ __forceinline__ void opus_gemm_bpreshuffle_direct_b_body_impl(
             asm volatile("" : "+v"(current_sfa.offsets[i]));
         }
 #endif
-        if constexpr ((ShortK && (T::RESIDENT_K128_SIX || (full_resident && BK == 128))) ||
-                      (!ShortK && BM == 64 && BN == 128 && BK == 256 &&
-                       T::T_M == 1 && T::T_N == 8 && NB == 3 && BD == 1 &&
-                       T::VEC_SCALE_A == 4)) {
-            const auto gs = layout_to_offsets<VecScaleA>(current_sfa);
-            const auto ss = layout_to_offsets<VecScaleA>(u_ssfa);
-            static_for<decltype(gs)::size()>([&](auto copy_i) {
-                constexpr int i = decltype(copy_i)::value;
-                window_sfa.template _async_load<VecScaleA>(s_sfa.ptr + ss[i], gs[i], 0, 0_I);
-            });
+        if (VecScaleA < 4 || M % VecScaleA == 0) {
+            if constexpr ((ShortK && (T::RESIDENT_K128_SIX || (full_resident && BK == 128))) ||
+                          (!ShortK && BM == 64 && BN == 128 && BK == 256 &&
+                           T::T_M == 1 && T::T_N == 8 && NB == 3 && BD == 1 &&
+                           T::VEC_SCALE_A == 4)) {
+                const auto gs = layout_to_offsets<VecScaleA>(current_sfa);
+                const auto ss = layout_to_offsets<VecScaleA>(u_ssfa);
+                static_for<decltype(gs)::size()>([&](auto copy_i) {
+                    constexpr int i = decltype(copy_i)::value;
+                    window_sfa.template _async_load<VecScaleA>(s_sfa.ptr + ss[i], gs[i], 0, 0_I);
+                });
+            } else {
+                async_load<VecScaleA>(window_sfa,
+                    s_sfa.ptr, current_sfa, u_ssfa);
+            }
         } else {
-            async_load<VecScaleA>(window_sfa,
-                s_sfa.ptr, current_sfa, u_ssfa);
+            // M is not a multiple of the scale vector: read the rows below M into
+            // registers and store them where the async load puts a lane's vector.
+            if constexpr (VecScaleA >= 4) {
+                const auto ss = layout_to_offsets<VecScaleA>(u_ssfa);
+                static_for<T::SA_PASSES>([&](auto i) {
+                    const int index = u_gsfa.offsets[i];
+                    const int local_row = index % BM;
+                    const int column = index / BM;
+                    const auto value = load_x_scale_tail<VecScaleA>(window_sfa,
+                        column * kargs.stride_sfa + row + local_row,
+                        column < available ? M - row - local_row : 0, available * kargs.stride_sfa);
+                    store<VecScaleA>(s_sfa, value, ss[i] + lane_id * VecScaleA);
+                });
+            }
         }
         constexpr bool live_b = !ShortK &&
             (KS == 4 || (KS == 1 && BN >= 128) || BM <= 32);
