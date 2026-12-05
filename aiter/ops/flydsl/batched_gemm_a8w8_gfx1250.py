@@ -670,6 +670,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         bool(w_scale_32x32),
         k_tail,
         _ptr_arg(y_scale_out) if fused else _ptr_arg(Out),  # arg_scale_out
+        _ptr_arg(Out),  # arg_psum, grouped only
+        _ptr_arg(Out),  # arg_bias, grouped only
         fused,  # fuse_quant_out
         specialization_key=bmm_spec,
     )
@@ -778,6 +780,8 @@ def run_bmm_a8w8_mxfp8_128_gfx1250(
         False,  # b_scale_32x32
         False,  # k_tail
         _ptr_arg(Out),  # arg_scale_out
+        _ptr_arg(Out),  # arg_psum, grouped only
+        _ptr_arg(Out),  # arg_bias, grouped only
         specialization_key=bmm_spec,
     )
     return Out
