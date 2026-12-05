@@ -205,7 +205,6 @@ assert CLAIM_COUNTERS >= N_XCDS
 
 
 def _cu_count() -> int:
-    import torch
 
     return torch.cuda.get_device_properties(
         torch.accelerator.current_device_index()
@@ -230,16 +229,3 @@ def _buffer_atomic_add(rsrc, voffset_bytes, value):
             [],
         )
     )
-
-
-def interleave_w13_scales(w13_scale_shuffled: torch.Tensor) -> torch.Tensor:
-    """Aiter's e8m0_shuffle'd W13 scales [E, 2I, H/32] (gate rows, then up rows) -> the gate/up-interleaved shuffle
-    GEMM1 reads (the MXFP8 chain's layout)."""
-    from aiter.ops.shuffle import shuffle_scale
-
-    e, n, k32 = w13_scale_shuffled.shape
-    t = w13_scale_shuffled.reshape(e * n // 32, k32 // 8, 4, 16, 2, 2)
-    raw = t.permute(0, 5, 3, 1, 4, 2).reshape(e, n, k32)  # row-major again
-    return shuffle_scale(
-        raw.reshape(e * n, k32), e, is_guinterleave=True, gate_up=True
-    ).view(torch.uint8)

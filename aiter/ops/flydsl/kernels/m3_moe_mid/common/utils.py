@@ -47,10 +47,6 @@ def _lds_atomic_add_i32(ptr, value):
     )
 
 
-def _global_i32_at(addr_i64, idx):
-    return _global_i32_ptr(addr_i64)[idx]
-
-
 _WAVE_SCAN_DPP = (
     (0x111, 0xF, True),
     (0x112, 0xF, True),

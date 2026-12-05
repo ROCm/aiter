@@ -47,9 +47,7 @@ def _gemm12_shared(n_tokens: int):
         compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768,
     )
 
-    return compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(
-        n_tokens=n_tokens, adaptive=True, shared_nt=False, w13_gguu=True
-    )
+    return compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(n_tokens=n_tokens)
 
 
 def a4w4_experts_shared(

@@ -51,7 +51,17 @@ def _tile_scales(s8: torch.Tensor) -> torch.Tensor:
     pad = torch.zeros((m32, H // 32), dtype=torch.uint8, device=s8.device)
     pad[:m] = s8.view(torch.uint8)
     tiled = pad.view(m32 // 32, 2, 16, H // 256, 2, 4).permute(0, 3, 5, 2, 4, 1)
-    return tiled.contiguous().view(m32, H // 32)
+    return _tag_tiled(tiled.contiguous().view(m32, H // 32))
+
+
+# The tiled FP8 scales carry this tag: at row counts that are multiples of 32 the tiled and the row-major layouts
+# have the same size, so the size alone cannot tell them apart.
+_TILED_TAG = "m3_mid_tiled_scales"
+
+
+def _tag_tiled(s8: torch.Tensor) -> torch.Tensor:
+    setattr(s8, _TILED_TAG, True)
+    return s8
 
 
 def route_quant_mid(
@@ -100,7 +110,7 @@ def route_quant_mid(
         if num_valid_rows is not None and num_valid_rows.dtype == torch.int64:
             # the kernel reads one int32: the low word (row counts < 2**31)
             num_valid_rows = num_valid_rows.reshape(1).view(torch.int32)[:1]
-        q4, q8 = splitk_biased_topk_mxfp4_mxfp8_quant(
+        q4, (q8, s8) = splitk_biased_topk_mxfp4_mxfp8_quant(
             parts,
             correction_bias,
             wt,
@@ -109,7 +119,7 @@ def route_quant_mid(
             x,
             num_valid_rows,
         )
-    return q4, q8, wt, ids
+    return q4, (q8, _tag_tiled(s8)), wt, ids
 
 
 def check_request(req: FusedMoeRequest) -> str | None:
@@ -184,7 +194,9 @@ def check_request(req: FusedMoeRequest) -> str | None:
         q8, s8 = req.shared_a1
         if q8.dtype not in (torch.uint8, dtypes.fp8) or q8.numel() != n * H:
             return "prequantized shared codes must be uint8 / float8_e4m3fn [rows, 6144] (MXFP8)"
-        if s8.numel() != (n + 31) // 32 * 32 * (H // 32):
+        if s8.numel() != (n + 31) // 32 * 32 * (H // 32) or not getattr(
+            s8, _TILED_TAG, False
+        ):
             return "prequantized shared scales must be the tiled [ceil32(rows), 192] layout (moe_route_quant)"
     return None
 

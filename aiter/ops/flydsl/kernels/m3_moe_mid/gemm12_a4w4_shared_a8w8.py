@@ -14,9 +14,7 @@ from .common.launch import launcher
 
 
 @launcher
-def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(
-    *, n_tokens, adaptive, shared_nt, w13_gguu=False
-):
+def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*, n_tokens):
     """Four workgroup classes in launch order: shared GEMM1, routed GEMM1, shared GEMM2, routed GEMM2.
 
     The producers finish without waiting; a shared GEMM1 workgroup retires every wave's stores before its leader
@@ -27,14 +25,13 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(
         compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1,
     )
 
-    # amd-kernels' adaptive-chunk GEMM2 (its 513-704 / 3584-4096 rows); the fixed-chunk tiers are not ported
-    assert adaptive, "only the adaptive GEMM2 is ported"
+    # amd-kernels' adaptive-chunk GEMM2 (its tier at these rows); 128-row shared tiles; W13 in aiter's GGUU layout
     from .gemm2_a4w4_bm128_adaptive import (
         compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2,
     )
 
     g2_kw = {"n_tokens": n_tokens, "pad_skip": True}
-    k1 = _compile_g1(E=128, BLOCK_M=128, signal=True, w13_gguu=w13_gguu)
+    k1 = _compile_g1(E=128, BLOCK_M=128, signal=True)
     stem = "kernel_gemm2_mxfp4_h6144_i768_bm128"
     n_ready = getattr(k1, "ready_per_block", k1.n_tiles_n * 4)
     k2 = _compile_g2(E=E, topk=topk, wait_for=n_ready, **g2_kw)
@@ -45,17 +42,15 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(
     from .shared_dense import _gemm2
     from .shared_gemm1_a8w8_write_through import compile_shared_gemm1_a8w8_write_through
 
-    # 128-row shared tiles through 1536 rows, 256-row tiles above
-    shared_tiles = (2, 4) if n_tokens <= 1536 else (4, 4)
+    shared_tiles = (2, 4)
     sh1 = compile_shared_gemm1_a8w8_write_through(tiles=shared_tiles)
-    sh2 = _gemm2((4, 4), nt=shared_nt)
+    sh2 = _gemm2((4, 4))
     SHARED_SUB_SPLIT = sh1.sub_split
     name = (
         "kernel_gemm12_a4w4_shared_a8w8_h6144_i768"
         + k2.kernel_name[len(stem) :]
         + f"_st{shared_tiles[0]}x{shared_tiles[1]}"
-        + ("_nt" if shared_nt else "")
-        + ("_gguu" if w13_gguu else "")
+        + "_gguu"
     )
 
     # GEMM1 = tiles + scale slots + claim words, GEMM2 = tiles + scale slots + staging + ids. If both side by side

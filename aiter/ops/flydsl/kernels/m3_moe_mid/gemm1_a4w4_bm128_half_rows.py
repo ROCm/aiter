@@ -67,15 +67,15 @@ from .mxfp8.gemm1_prefill_h6144_i3072 import (
 
 @launcher
 def compile_moe_gemm1_mxfp4_h6144_i768(
-    *, E: int, BLOCK_M: int = 128, signal: bool = False, w13_gguu: bool = False
+    *, E: int, BLOCK_M: int = 128, signal: bool = False
 ):
-    """The persistent launcher: one workgroup per CU, ``grid_size`` = the tile map's size.
+    """The persistent launcher: one workgroup per CU, ``grid_size`` = the tile map's size. W13 is read in place in aiter's
+    GGUU (16, 16) preshuffle ([E, 2, I / 16] 16-row blocks: every gate block, then every up block).
 
     Args:
         signal: build the body for ``gemm12_a4w4`` (``launch.tile``): write-through stores, and each tile counted in
             its m-block's ready counter at the next tile's tail wait (the last tile after the loop's final wait).
-        w13_gguu: W13 in aiter's GGUU (16, 16) preshuffle ([E, 2, I / 16] 16-row blocks: every gate block, then
-            every up block), read in place; else amd-kernels' gate / up interleaved blocks ([E, I / 16, 2]).
+
     """
     H, I = 6144, 768
     assert BLOCK_M == 128
@@ -248,16 +248,8 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
                     for rnd in range_constexpr(N_TILES_B):
                         row = lane_id % 8 + wave_id * 8 + rnd * (_N_WAVES * 8)
                         col = (lane_id // 8) * 16
-                        if const_expr(w13_gguu):
-                            # aiter's GGUU order: gate block g at g, its up block at N0 + g
-                            blk = fx.Int32(gu * N0) + (
-                                weight_group0 + fx.Int32(row // 16)
-                            )
-                        else:
-                            # a16w4 order: gate block g at 2g, its up block at 2g + 1
-                            blk = (weight_group0 + fx.Int32(row // 16)) * fx.Int32(
-                                2
-                            ) + fx.Int32(gu)
+                        # aiter's GGUU order: gate block g at g, its up block at N0 + g
+                        blk = fx.Int32(gu * N0) + (weight_group0 + fx.Int32(row // 16))
                         offs.append(
                             blk * fx.Int32(K_BYTES * 16)
                             + fx.Int32(

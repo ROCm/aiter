@@ -9,10 +9,7 @@ and the router entry ``moe_route_quant``.
   check of the in-place GGUU W13 read and the scale re-layouts); the bf16 entry equals the prequantized one.
 * ``test_route_quant``: the router entry's ids / weights against a torch router and its input codes against the
   standalone quant (the shared scales in the tiled layout).
-* ``python op_tests/test_fused_moe_m3_mid.py``: CUDA-graph timing of the public path (router entry + fused_moe).
 """
-
-import statistics
 
 import pytest
 import torch
@@ -123,19 +120,19 @@ def test_route_quant(n):
     torch.testing.assert_close(wt, ref_w, rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.parametrize("n", [448, 513, 600])
+@pytest.mark.parametrize("n", [300, 448, 513, 600])
 def test_rows_outside_the_window_fail_closed(n):
-    """The router entry returns None outside 8-128 / 449-512 rows, and fused_moe(shared_folded=True) has no row
-    for 513-1024 (padded M 1024)."""
+    """The router entry returns None outside 8-128 / 449-512 rows, and fused_moe(shared_folded=True) refuses them:
+    257-448 rows take the token-512 row (padded M) whose implementation declines them, 513-1024 have no row.
+    """
     gate, bias = D.make_router()
     assert moe_route_quant(D.make_x(n), gate, bias) is None
-    if n > 512:
-        _, L = _layer(3)
-        ids = torch.zeros((n, 4), dtype=torch.int32, device=dev)
-        ids[:, 1:] = torch.arange(1, 4, device=dev, dtype=torch.int32)
-        wt = torch.full((n, 4), 0.25, device=dev)
-        with pytest.raises(NotImplementedError):
-            _fmoe(L, wt, ids, D.make_x(n))
+    _, L = _layer(3)
+    ids = torch.zeros((n, 4), dtype=torch.int32, device=dev)
+    ids[:, 1:] = torch.arange(1, 4, device=dev, dtype=torch.int32)
+    wt = torch.full((n, 4), 0.25, device=dev)
+    with pytest.raises(NotImplementedError):
+        _fmoe(L, wt, ids, D.make_x(n))
 
 
 def test_prequantized_scales_must_be_tiled():
@@ -146,8 +143,10 @@ def test_prequantized_scales_must_be_tiled():
     ids = torch.zeros((n, 4), dtype=torch.int32, device=dev)
     ids[:, 1:] = torch.arange(1, 4, device=dev, dtype=torch.int32)
     wt = torch.full((n, 4), 0.25, device=dev)
-    with pytest.raises(NotImplementedError, match="tiled"):
-        _fmoe(L, wt, ids, xq.view(dtypes.fp4x2), a1_scale=xs, shared_a1=(q8, s8[:-1]))
+    # at 512 rows the row-major scales have the tiled size: refused by layout, not size
+    for bad in (s8[:-1], s8):
+        with pytest.raises(NotImplementedError, match="tiled"):
+            _fmoe(L, wt, ids, xq.view(dtypes.fp4x2), a1_scale=xs, shared_a1=(q8, bad))
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
@@ -192,9 +191,9 @@ def test_route_quant_needs_the_tuned_row(monkeypatch):
     import aiter.fused_moe as fm
 
     gate, bias = D.make_router()
+    assert moe_route_quant(D.make_x(512), gate, None) is None
     monkeypatch.setattr(fm, "_shared_fmoe_impl_names", lambda path: {})
     assert moe_route_quant(D.make_x(512), gate, bias) is None
-    assert moe_route_quant(D.make_x(512), gate, None) is None
 
 
 def test_bad_routes_and_scales_fail_closed():
@@ -216,38 +215,3 @@ def test_bad_routes_and_scales_fail_closed():
             a1_scale=xs[:-1],
             shared_a1=(q8, mid._tile_scales(s8)),
         )
-
-
-def main():
-    gate, bias = D.make_router()
-    _, L = _layer(1)
-    for n in (449, 512):
-        x = D.make_x(n)
-
-        def step(x=x):
-            (q4, s4), (q8, s8), wt, ids = moe_route_quant(x, gate, bias, D.SCALE)
-            return _fmoe(
-                L, wt, ids, q4.view(dtypes.fp4x2), a1_scale=s4, shared_a1=(q8, s8)
-            )
-
-        for _ in range(3):
-            step()
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            step()
-        ts = []
-        for _ in range(50):
-            a, b = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-            a.record()
-            graph.replay()
-            b.record()
-            torch.cuda.synchronize()
-            ts.append(a.elapsed_time(b) * 1000)
-        print(
-            f"rows {n}: {statistics.median(ts):.1f} us (router entry + fused_moe, CUDA graph, hot weights)"
-        )
-
-
-if __name__ == "__main__":
-    main()

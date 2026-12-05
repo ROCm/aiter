@@ -767,6 +767,18 @@ def _decode_route_cfg_names(path: str) -> dict:
     return out
 
 
+_ROW_IDS: dict = {}
+
+
+def _row_ids(m: int, device: torch.device) -> torch.Tensor:
+    """[m, 1] row indices, built once per (rows, device): the pad-row mask then costs one kernel per call."""
+    key = (m, device)
+    ids = _ROW_IDS.get(key)
+    if ids is None:
+        ids = _ROW_IDS[key] = torch.arange(m, device=device).view(m, 1)
+    return ids
+
+
 @functools.lru_cache(maxsize=8)
 def _shared_fmoe_impl_names(path: str) -> dict:
     """{(gfx, cu_num, token, model_dim, inter_dim, expert, topk): kernelName1} of a shared-folded table's
@@ -853,7 +865,7 @@ def moe_route_quant(
         # the internal router covers 1-128 rows, the expert chain behind this entry 8-128
         return None
     if num_valid_rows is not None:
-        rows = torch.arange(m, device=hidden_states.device).view(m, 1)
+        rows = _row_ids(m, hidden_states.device)
         hidden_states = torch.where(
             rows < num_valid_rows.reshape(1, 1),
             hidden_states,
