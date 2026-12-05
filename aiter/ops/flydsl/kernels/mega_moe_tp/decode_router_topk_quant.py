@@ -489,8 +489,10 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
     ):
         raise ValueError(
             "splitk_biased_topk_mxfp4_mxfp8_quant: unsupported inputs (1-256 rows of bf16 [m, 6144] x, fp32 "
-            f"[m, split_k, 128] partials, fp32 [128] bias, fp32 / int32 [m, 4] outputs on one gfx950 device): "
-            f"x {tuple(x.shape)} {x.dtype}, partials {tuple(partials.shape)} {partials.dtype}"
+            f"[m, split_k, 128] partials, fp32 [128] bias, fp32 / int32 [m, 4] outputs, num_valid_rows None or "
+            f"int32 [1], all on one gfx950 device): x {tuple(x.shape)} {x.dtype}, partials "
+            f"{tuple(partials.shape)} {partials.dtype}, num_valid_rows "
+            f"{None if num_valid_rows is None else (tuple(num_valid_rows.shape), num_valid_rows.dtype, num_valid_rows.device)}"
         )
     q = torch.empty((m, H // 2), dtype=torch.uint8, device=x.device)
     s = torch.empty((m, H // 32), dtype=torch.uint8, device=x.device)
