@@ -2121,6 +2121,7 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
             presend_rows=16384,
             parallel_plan=True,
             lean_plan=True,
+            plan_spread=True,
             tag_counts=True,
             bucket_pairs=True,
             early_hist=True,
@@ -2621,7 +2622,9 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     config = replace(
         config,
         stage1=replace(config.stage1, b_nt=0),
-        fused_stage1=replace(config.fused_stage1, fold_tail=0, mid_tail_rows=0),
+        fused_stage1=replace(
+            config.fused_stage1, fold_tail=0, mid_tail_rows=0, plan_spread=True
+        ),
         fused_stage2=replace(
             config.fused_stage2,
             fold_tail=0,
