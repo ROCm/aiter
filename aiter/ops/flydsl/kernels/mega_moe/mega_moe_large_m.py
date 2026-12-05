@@ -510,7 +510,8 @@ def _plan_tiles(
                     ).select(fx.Int32(1), fx.Int32(0))
                 position = (num_tiles >= fx.Int32(8)).select(position, tile)
                 if const_expr(gate_new is not None):
-                    position = gate_new.select(position, tile)
+                    # fx.Boolean: a bare gate_new.select makes the loop carry gate_new, None without a gate.
+                    position = fx.Boolean(gate_new).select(position, tile)
                 store_at(tile_index, AddrBuffer(a_tile_order), base_tile + position)
             if const_expr(not src_plan):
                 store_at(fx.Int32(0), AddrBuffer(a_tile_ready), tile_index)
