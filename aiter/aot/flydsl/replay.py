@@ -853,6 +853,14 @@ def _only(jobs: list[dict], only: list[str]) -> list[dict]:
     ]
 
 
+def job_cu_num(args: argparse.Namespace | None, default: int) -> int:
+    """The CU count a module without a tuned table makes its jobs for: that
+    of ``--cu-num``, else ``default`` (the largest device of its arch). An
+    entry is filed under the CU count of its device, so a device loads only
+    what was built for its own."""
+    return getattr(args, "cu_num", None) or default
+
+
 def _child_env(module: Any, csv_paths: list[str]) -> dict[str, str] | None:
     """What points the runtime's tuned-config lookups of the replay processes
     at ``csv_paths`` (``module.config_env``)."""
@@ -863,10 +871,12 @@ def _child_env(module: Any, csv_paths: list[str]) -> dict[str, str] | None:
 def main(module_name: str, description: str) -> None:
     """The command line of a replaying AOT module: ``--csv`` (tuned tables,
     default ``DEFAULT_CSVS``), ``--check`` (compile nothing; fail on any
-    kernel the cache lacks), ``--only`` (the jobs with some cells) and
+    kernel the cache lacks), ``--only`` (the jobs with some cells),
+    ``--cu-num`` (the jobs of a device with that CU count) and
     ``--entries-only`` (fill the AOT cache alone, without a second trace of
     a kernel that is built or a trace of a size below a row), which the runtime's
-    warm-up of a table runs with (``aiter.ops.flydsl.aot_warm_up``), the
+    warm-up of an op or of a tuned shape runs with
+    (``aiter.ops.flydsl.aot_warm_up``), the
     module's own options (``configure(parser)``) and the internal ``--arch``
     a per-arch replay process runs with. The per-arch processes get the same
     command line, plus ``--arch``."""
@@ -893,7 +903,14 @@ def main(module_name: str, description: str) -> None:
         nargs="+",
         default=[],
         metavar="KEY=VALUE",
-        help="replay only the jobs with these cells, e.g. n=7168 k=1536 cu_num=256",
+        help="replay only the jobs with these cells, e.g. n=7168 k=1536",
+    )
+    parser.add_argument(
+        "--cu-num",
+        type=int,
+        help="replay the jobs of a device with this many CUs: the tuned rows "
+        "of that count; a module without a table makes its jobs for it "
+        "(otherwise for the largest device of the arch)",
     )
     parser.add_argument(
         "--entries-only",
@@ -923,6 +940,8 @@ def main(module_name: str, description: str) -> None:
         # The sizes that rows of other backends serve, which may fall back to
         # a FlyDSL kernel: a build has no job for them.
         jobs += collect_aot_jobs(csv_paths, probe_jobs)
+    if args.cu_num is not None:
+        jobs = [job for job in jobs if int(job.get("cu_num") or 0) == args.cu_num]
     jobs = _only(jobs, args.only)
 
     if args.arch:

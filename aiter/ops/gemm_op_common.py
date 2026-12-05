@@ -85,16 +85,20 @@ def warm_up_tuned_shape(
             # heuristic's kernel, which its first launch builds.
             settled = True
         else:
-            from .flydsl.aot_warm_up import warm_up
+            from .flydsl.aot_warm_up import warm_up_shape
 
-            settled = warm_up(
-                gemm.__name__,
-                tuned_file,
-                gfx=gfx,
-                cu_num=cu_num,
-                n=shape[1],
-                k=shape[2],
-                **cells,
+            # None under COMPILE_ONLY: a later lookup may still warm it up.
+            settled = (
+                warm_up_shape(
+                    gemm.__name__,
+                    tuned_file,
+                    gfx=gfx,
+                    cu_num=cu_num,
+                    n=shape[1],
+                    k=shape[2],
+                    **cells,
+                )
+                is not None
             )
     except Exception as error:  # noqa: BLE001  e.g. FlyDSL is not installed
         logger.warning(

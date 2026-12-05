@@ -186,46 +186,107 @@ another process building the same entry, as a prebuild does. Every shape a
 process meets adds an entry and a lock file: nothing deletes them, so clear
 the directory if it grows too big.
 
-**Warming a shape up.** With `AITER_FLYDSL_AOT_WARM_UP=1` (off by default),
-the first lookup of a tuned GEMM shape in a process builds the entries of that
-shape at every tuned M, instead of each M's first request building its own
-(`aiter/ops/flydsl/aot_warm_up.py`, called from the tuned lookups through
-`gemm_op_common.warm_up_tuned_shape`). The shape is what the lookup asks
-for: N, K and the table's other key columns (the weight dtype, the scale
-block, bias and the dtypes of a BF16 GEMM), on this GPU's arch and CU count.
-It runs the replay of those rows in a process of its own,
+**Warming an op up that no build prebuilds.** A build prebuilds the MoE and
+GEMM tables only. The planner, GDN, conv, FP8 attention, QKV front and
+unified attention replays run at first use instead
+(`aiter/ops/flydsl/aot_warm_up.py`). They are listed in
+`aiter/aot/flydsl/sources.py` (`WARM_UP_MODULES`), each with the caches it
+fills, the tuned table it replays and the archs of its job list. The first
+launch of a process that finds no entry on disk for one of those caches
+(`FlyDSLAotCache._warm_up`) runs the module's replay in a process of its own,
+in the worker pool a build's replay uses,
 
 ```
-python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only --only cu_num=<cu> n=<N> k=<K> ...
+python -m aiter.aot.flydsl.<module> --arch <gfx> [--csv <table>] --entries-only --cu-num <cu>
 ```
 
-and waits for it, so the serving process never enters `COMPILE_ONLY`. Only
-that shape is built: by default the runtime reads the merged table of every
-model, most of whose shapes a process never meets.
+waits for it, and looks the entry up again; a key the replay does not cover
+is built at its launch, as before. The serving process never enters
+`COMPILE_ONLY`. On unless `AITER_FLYDSL_AOT_WARM_UP=0`.
 
-`--entries-only` builds what a build's replay of those rows builds, each row at
-its tuned M and every kernel the runtime switches to at an M below it, but
-tells those M apart by the AOT entries they request
-(`aot_cache.requested_entries`: the host code runs, nothing is traced) and
-does not trace a kernel that is built again. It also visits the M that rows
-of other backends serve (`gemm.probe_jobs`), which a build's replay has no job
-for: a lookup pads M up to such a row, its kernel does not take that M (an
-OPUS kernel's M alignment), and the runtime falls back to a FlyDSL kernel that
-no FlyDSL row names.
+- **What it builds.** The module's whole job list for this device, not only
+  what the launch asked for: the rows of its tuned table for this GPU's arch
+  and CU count (the table the runtime reads: the merged table of every model
+  by default, or a model's own when `AITER_CONFIG_*` names it), or, for a
+  module without a table, its own job list made for this device's CU count
+  (`--cu-num`). The CU count names the fingerprint directory, so entries
+  built for the largest device of an arch would not be found on a smaller
+  one. `--entries-only` builds what a build's replay builds, but tells the
+  sizes between two jobs apart by the AOT entries they request
+  (`aot_cache.requested_entries`: the host code runs, nothing is traced) and
+  does not trace a kernel that is built again.
+- **Once.** A stamp under `<fingerprint>/warm_up/` (keyed by the table's
+  contents, the aiter sources a replay runs and the variables the AOT caches
+  declare) lets later processes skip it. Processes take one file lock per
+  cache directory, so ranks that start together run one replay at a time,
+  each with the worker budget of a build (`AITER_MAX_JOBS` bounds it), and a
+  rank that waited finds the stamp. A rank waits for the lock no longer than
+  a replay may take, then leaves its launches to build what they miss.
+- **Failure.** A replay that fails or times out
+  (`AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`, 1800 s) logs a warning and leaves a
+  `.failed` file beside the stamp. A process started
+  `AITER_FLYDSL_AOT_WARM_UP_RETRY` seconds later (3600) runs it again, three
+  times in all (a failure that repeats is a job's, not the host's); after
+  that it is not run until the file is removed or the stamp's inputs change.
+  Nothing raises into a launch.
+- **The replay process** (`aot_warm_up_child.py`) is given this process's
+  `sys.path`, so it imports the same aiter, FlyDSL and torch, and ends with
+  this process from its start.
+- **Not warmed up.** A process that may not build at a launch; one that
+  cannot write the cache directory, which logs a warning naming the prebuild
+  to run; a device whose CU count cannot be read; a module whose job list is
+  for another arch (no replay is started).
+- **Unified attention** has no AOT cache: it asks at its first launch, and
+  its replay fills FlyDSL's own cache, where its stamp and lock are too
+  (`<FlyDSL cache>/aiter_warm_up/`). AOT mode `0` does not turn it off;
+  `FLYDSL_RUNTIME_ENABLE_CACHE=0`, which leaves nothing to keep, does.
 
-The replay runs beside a process that serves, so it takes half of the CPUs,
-at most 64 workers, not a build's budget
-(`AITER_FLYDSL_AOT_WARM_UP_JOBS` names another count; `AITER_MAX_JOBS` still
-bounds it). A stamp under `<fingerprint>/warm_up/` (keyed by the table's
-contents, the aiter sources a replay runs and the variables the AOT caches
-declare) lets later processes skip a shape. Processes take one file lock per
-cache directory, so ranks that start together run one replay at a time: a
-shape is replayed by one of them, and the others go on as soon as its stamp
-is there. A replay that fails or times out
-(`AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`, 1800 s) logs a warning and leaves a
-`.failed` file beside the stamp, so that no rank or later run repeats it
-until that file is removed or the stamp's inputs change. The batched GEMM
-table and the MoE tables have no such hook yet.
+A server that must not stall on a first request calls
+`aiter.ops.flydsl.aot_warm_up.warm_up_all()` while it starts: it warms every
+one of these modules up at once and returns what each came to.
+`python -m aiter.ops.flydsl.aot_warm_up [module ...]` does the same from a
+shell on the device, and exits non-zero unless every module has its entries.
+`GPU_ARCHS=<gfx> python -m aiter.aot.flydsl.<module> --cu-num <cu>` prebuilds
+one where there is no device, e.g. for a read-only image, whose processes
+otherwise trace these ops on the JIT path; without `--cu-num` a module
+without a table builds for the largest device of its arch only.
+
+**Warming a tuned GEMM shape up.** A build prebuilds the tuned GEMM tables
+for the largest device of each arch. With `AITER_FLYDSL_AOT_WARM_UP=1` a
+tuned GEMM lookup also warms its own shape up, on the device it runs on
+(`aot_warm_up.warm_up_shape`, called from the lookups through
+`gemm_op_common.warm_up_tuned_shape`): the first lookup of a shape in a
+process builds its entries at every tuned M, instead of each M's first
+request building its own. The shape is what the lookup asks for: N, K and the
+table's other key columns (the weight dtype, the scale block, bias and the
+dtypes of a BF16 GEMM). It runs the GEMM replay of those rows,
+
+```
+python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only --cu-num <cu> --only n=<N> k=<K> ...
+```
+
+with the stamp, lock, `.failed` file and replay process of a module's
+warm-up. What differs:
+
+- **Only that shape** is built: the runtime reads the merged table of every
+  model, most of whose shapes a process never meets. `--only` compares a cell
+  as the tables read it (`replay.cell_matches`): a blank cell, or the 0 a
+  merge writes for a column one file lacks, is the column's default.
+- **No process** is started for a shape the table has no row of (an untuned
+  shape runs a heuristic's kernel, which its first launch builds), nor for
+  `a8w8_blockscale_tuned_gemm`, whose replay cannot reach its kernels: its
+  entry is a routed custom op whose fake runs under the dry run.
+- **Rows of other backends.** The replay also visits the M that rows of other
+  backends serve (`gemm.probe_jobs`), which a build's replay has no job for:
+  a lookup pads M up to an OPUS row, its kernel does not take that M, and the
+  runtime falls back to a FlyDSL kernel that no FlyDSL row names.
+- **Few workers:** half of the CPUs, at most 64, not a build's budget
+  (`AITER_FLYDSL_AOT_WARM_UP_JOBS` names another count; `AITER_MAX_JOBS`
+  still bounds it). The replay runs beside a process that serves, and a shape
+  has some tens of kernels: its replay is a few seconds of starting and then
+  as long as its slowest kernel takes to build.
+- **Waiting.** A process that waits for another's replay goes on as soon as
+  its own shape is stamped, not once every replay queued before it has run.
 
 ### 4.1 Keys
 
@@ -700,8 +761,8 @@ gives the same results on both paths for row- and column-major tensors.
 
 ### 5.5 gfx942 / gfx950: the planner, GDN, conv and FP8 attention replays
 
-The other replays a build runs (`aiter/aot/flydsl/common.py`, `AOT_MODULES`)
-precompile these launchers, which now launch through this cache on gfx942
+The replays no build runs (`aiter/aot/flydsl/sources.py`, `WARM_UP_MODULES`;
+they run at first use, §4) build these launchers, which now launch through this cache on gfx942
 and gfx950:
 
 | Replay | Arch | Cache | Launcher | How |

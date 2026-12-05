@@ -503,6 +503,35 @@ def _make_exe():
     return lambda: None
 
 
+def test_a_launch_that_misses_looks_again_after_its_cache_s_warm_up(
+    monkeypatch, tmp_path
+):
+    """A cache that names a replay module runs it at its first miss, and
+    loads the entry the replay built instead of building one."""
+    from aiter.ops.flydsl import aot_warm_up
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_warm_up_at_miss")
+    cache._warm_up_module = "a_module"
+    asked = []
+
+    def replay(name):
+        # What the replay process does: a prebuild of the entry.
+        asked.append(name)
+        monkeypatch.setenv("COMPILE_ONLY", "1")
+        cache._resolve(("k",), _make_exe, ())
+        monkeypatch.delenv("COMPILE_ONLY")
+        return True
+
+    monkeypatch.setattr(aot_warm_up, "warm_up_module", replay)
+    cache._resolve(("k",), _make_exe, ())
+    # The prebuild inside did not warm up again, and the launch built nothing.
+    assert asked == ["a_module"] and cache._builds == 1
+    assert len(list(tmp_path.glob("*.o"))) == 1
+    # A key the replay does not cover is built at its launch, without another.
+    cache._resolve(("other",), _make_exe, ())
+    assert asked == ["a_module"] and cache._builds == 2
+
+
 def test_launch_without_an_entry_builds_it_unless_a_source_changed(
     monkeypatch, tmp_path
 ):
@@ -1740,8 +1769,10 @@ def test_gdn_h_and_pa_plan_through_aot_cache():
             assert s["builds"] == 0, f"{name} built at a launch: {s}"
         assert not any(Path(cache_dir).rglob("*.o")), "a launch wrote the AOT cache"
 
-        # By default it builds the entries it misses, for the next process.
-        built_run, state = run_mode("1", cache_dir, child=child)
+        # It builds the entries it misses, for the next process. (Without the
+        # warm-up of these caches, which builds them in a replay: below.)
+        alone = {"AITER_FLYDSL_AOT_WARM_UP": "0"}
+        built_run, state = run_mode("1", cache_dir, alone, child=child)
         for name, s in state.items():
             assert s["builds"] == 2 and s["jit"] == 0, f"{name} launch build: {s}"
         built = {p: p.stat().st_mtime_ns for p in Path(cache_dir).rglob("*.o")}
@@ -1754,9 +1785,21 @@ def test_gdn_h_and_pa_plan_through_aot_cache():
         after = {p: p.stat().st_mtime_ns for p in Path(cache_dir).rglob("*.o")}
         assert after == built, "aot hit rewrote the AOT cache"
 
+    # By default the first miss of a cache no build prebuilds runs its replay
+    # for this device: the planner's builds every variant, so the launches
+    # load and build nothing; the GDN's builds the tuned rows, and a shape
+    # outside them is built at its launch.
+    with tempfile.TemporaryDirectory() as cache_dir:
+        warm = {"AITER_FLYDSL_AOT_WARM_UP": ""}
+        warmed, state = run_mode("1", cache_dir, warm, child=child)
+        assert all(s["entries"] == 2 and s["jit"] == 0 for s in state.values()), state
+        assert state["pa_decode_plan"]["builds"] == 0, state
+        assert len(list(Path(cache_dir).rglob("warm_up/*.done"))) == 2
+        assert not list(Path(cache_dir).rglob("warm_up/*.failed"))
+
     assert (
-        jit == miss == built_run == hit
-    ), f"outputs differ:\n{jit}\n{miss}\n{built_run}\n{hit}"
+        jit == miss == built_run == hit == warmed
+    ), f"outputs differ:\n{jit}\n{miss}\n{built_run}\n{hit}\n{warmed}"
 
 
 if __name__ == "__main__":
