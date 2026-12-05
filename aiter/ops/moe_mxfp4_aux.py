@@ -79,6 +79,8 @@ MXFP4_MOE_SUPPORTED_SHAPES = frozenset(
         (256, 6144, 3072, 6),
         (384, 6144, 2048, 8),
         (288, 4096, 2048, 8),
+        (16, 4096, 1536, 7),
+        (32, 4096, 1536, 7),
     }
 )
 _MXFP4_MOE_SCATTER_KEYS = frozenset(
