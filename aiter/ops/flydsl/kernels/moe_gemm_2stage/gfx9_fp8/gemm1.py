@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Baseline Gate/Up kernels for split-K, batch1, and prefill."""
+"""Baseline Gate/Up kernels for split-K, batch1, and prefill, and the Down
+kernel that runs the prefill GEMM."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -37,7 +38,11 @@ def compile_moe_gemm1(
     fused_down_clear=False,
     has_num_local_tokens=False,
     mul_routed_weight=False,
+    stage="gateup",
 ):
+    # stage="down" builds the K-tiled Down kernel: the prefill GEMM, whose two
+    # accumulators hold adjacent output tiles, for an inter_dim the LDS cannot
+    # hold whole.
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
         weight_dtype,
@@ -56,6 +61,10 @@ def compile_moe_gemm1(
     assert not has_num_local_tokens or alg == "batch1"
     # batch1 takes the routing weights where it otherwise takes the output to clear.
     assert not (mul_routed_weight and fused_down_clear)
+    if stage == "down":
+        assert alg == "prefill_1x4"
+        assert weight_quant_type == "per_tensor" and act_quant_type == "per_tensor"
+        assert N % BLOCK_TILE_SIZE_N == 0
 
     if alg == "splitk":
         assert (
@@ -84,13 +93,13 @@ def compile_moe_gemm1(
             "(each wave owns contiguous_n//4 = BN//8 output channels, a multiple of 16)"
         )
         TILE_K = (
-            tile_k if tile_k is not None else (128 if weight_dtype == "fp8" else 64)
+            tile_k if tile_k is not None else (64 if weight_dtype == "bf16" else 128)
         )
-        if weight_dtype == "fp8":
+        if weight_dtype != "bf16":
             assert TILE_K in (
                 128,
                 256,
-            ), f"prefill_1x4 fp8 TILE_K must be 128 or 256, got {TILE_K}"
+            ), f"prefill_1x4 fp8/int8 TILE_K must be 128 or 256, got {TILE_K}"
         else:
             assert TILE_K in (
                 64,
@@ -103,7 +112,7 @@ def compile_moe_gemm1(
             f"prefill_1x4 needs an even K-tile count for the 2-stage pipeline, got "
             f"K//TILE_K={K // TILE_K} (K={K}, TILE_K={TILE_K})"
         )
-        _val_per_thr = 16 if weight_dtype == "fp8" else 8
+        _val_per_thr = 8 if weight_dtype == "bf16" else 16
         _thrs_m_aload = 256 // (TILE_K // _val_per_thr)
         assert 32 <= BLOCK_TILE_SIZE_M <= 256 and BLOCK_TILE_SIZE_M % 32 == 0, (
             f"For prefill_1x4 alg, BLOCK_TILE_SIZE_M must be a multiple of 32 in [32, 256] "
@@ -111,7 +120,11 @@ def compile_moe_gemm1(
             f"32-multiple, so 32 is the effective minimum). got BM={BLOCK_TILE_SIZE_M}"
         )
         a_lds_size = BLOCK_TILE_SIZE_M * TILE_K
-        lds_elem = fx.Float8E4M3FNUZ if weight_dtype == "fp8" else fx.BFloat16
+        lds_elem = {
+            "bf16": fx.BFloat16,
+            "fp8": fx.Float8E4M3FNUZ,
+            "int8": fx.Int8,
+        }[weight_dtype]
 
         @fx.struct
         class GemmBuffers:
@@ -123,7 +136,7 @@ def compile_moe_gemm1(
             sorted_lds: fx.Array[fx.Int32, 256, 16]
             gemm: GemmBuffers
 
-        _cshuffle_elem_bytes = 1 if weight_dtype == "fp8" else 2
+        _cshuffle_elem_bytes = 2 if weight_dtype == "bf16" else 1
         _gemm_lds_bytes = 2 * a_lds_size * _cshuffle_elem_bytes
         _cshuffle_bytes = BLOCK_TILE_SIZE_M * (BLOCK_TILE_SIZE_N // 2) * 2
         assert _cshuffle_bytes <= _gemm_lds_bytes, (
@@ -133,13 +146,17 @@ def compile_moe_gemm1(
         assert _gemm_lds_bytes <= 64 * 1024, (
             f"prefill_1x4 A ping-pong needs {_gemm_lds_bytes} B of LDS but gfx942 allows "
             f"{64 * 1024} B (BM={BLOCK_TILE_SIZE_M}, TILE_K={TILE_K}, "
-            f"dtype={'fp8' if weight_dtype == 'fp8' else 'bf16'})"
+            f"dtype={weight_dtype})"
         )
 
     if weight_dtype == "bf16":
         weight_dtype = fx.BFloat16
     elif weight_dtype == "fp8":
         weight_dtype = fx.Float8E4M3FNUZ
+    elif weight_dtype == "int8":
+        # i8 x i8 products sum in i32: K of them stay below 2**31.
+        assert K * 128 * 128 < 2**31
+        weight_dtype = fx.Int8
 
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(
         K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK
@@ -340,7 +357,11 @@ def compile_moe_gemm1(
             mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, fx.BFloat16))
             k_perm = fx.make_layout((4, 4, 2), (1, 8, 4))
         else:
-            mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, weight_dtype))
+            # The integer MFMA has the FP8 one's shape and an i32 accumulator.
+            acc_dtype = fx.Int32 if weight_dtype == fx.Int8 else fx.Float32
+            mma_atom = fx.make_mma_atom(
+                fx.rocdl.MFMA(16, 16, 32, weight_dtype, acc_dtype)
+            )
             k_perm = fx.make_layout((8, 4, 2), (1, 16, 8))
         tiled_mma = fx.make_tiled_mma(
             mma_atom,
@@ -348,6 +369,11 @@ def compile_moe_gemm1(
             fx.make_tile(None, None, k_perm),
         )
         return mma_atom, tiled_mma
+
+    def _acc_to_f32(acc_frag):
+        frag = fx.make_fragment_like(acc_frag, dtype=fx.Float32)
+        frag.store(acc_frag.load().to(fx.Float32))
+        return frag
 
     @flyc.jit
     def gemm_1x4(
@@ -581,6 +607,8 @@ def compile_moe_gemm1(
         kb = fx.Int32(num_tiles - 2)
         pipeline_stage(0, kb + 1, True)
         pipeline_stage(1, fx.Int32(0), False)
+        if const_expr(weight_dtype == fx.Int8):
+            c_gate, c_up = _acc_to_f32(c_gate), _acc_to_f32(c_up)
         return c_gate, c_up
 
     def _apply_1x4_fp8_dequant(
@@ -671,6 +699,24 @@ def compile_moe_gemm1(
             scale = b_scale * a_scale0
             c_gate_frag.store(c_gate_frag.load() * scale)
             c_up_frag.store(c_up_frag.load() * scale)
+
+    def _mul_1x4_route_weights(c_gate_frag, c_up_frag, p_sorted_weights, e_idx, tid):
+        route_weight = _load_route_weights(
+            p_sorted_weights,
+            e_idx,
+            tid,
+            fx.make_tiled_copy(
+                fx.make_copy_atom(fx.UniversalCopy32b(), fx.Int32),
+                fx.make_layout(((16, 4, 4), 1), ((1, 0, 0), 0)),
+                fx.make_tile(16),
+            ),
+        )
+        # A lane holds one route per 16-row group.
+        n_reps = fx.size(fx.get_shape(c_gate_frag)[2]).to_py_value()
+        for n in range_constexpr(n_reps):
+            weight = route_weight[0, n]
+            for frag in (c_gate_frag, c_up_frag):
+                frag[None, None, n].store(frag[None, None, n].load() * weight)
 
     @flyc.kernel
     def moe_2stage_gateup_splitk(
@@ -1036,22 +1082,9 @@ def compile_moe_gemm1(
                 )
 
             if const_expr(mul_routed_weight):
-                route_weight = _load_route_weights(
-                    p_sorted_weights,
-                    e_idx,
-                    tid,
-                    fx.make_tiled_copy(
-                        fx.make_copy_atom(fx.UniversalCopy32b(), fx.Int32),
-                        fx.make_layout(((16, 4, 4), 1), ((1, 0, 0), 0)),
-                        fx.make_tile(16),
-                    ),
+                _mul_1x4_route_weights(
+                    c_gate_frag, c_up_frag, p_sorted_weights, e_idx, tid
                 )
-                # A lane holds one route per 16-row group.
-                n_reps = fx.size(fx.get_shape(c_gate_frag)[2]).to_py_value()
-                for n in range_constexpr(n_reps):
-                    weight = route_weight[0, n]
-                    for frag in (c_gate_frag, c_up_frag):
-                        frag[None, None, n].store(frag[None, None, n].load() * weight)
 
             c_out_bf16 = _gateup_pair_bf16(c_gate_frag, c_up_frag)
 
@@ -1091,6 +1124,150 @@ def compile_moe_gemm1(
             rd = fx.make_fragment_like(c_rw_copy.get_slice(tid).partition_S(lds_c))
             fx.copy(cshuf_atom_r, c_rw_copy.get_slice(tid).partition_S(lds_c), rd)
             c_out.copy(buf_atom_w128, blk_n, rd)
+
+    @flyc.kernel
+    def moe_2stage_down_prefill_ktiled(
+        p_input: fx.Pointer,
+        p_weight: fx.Pointer,
+        p_output: fx.Pointer,
+        p_sorted_ids: fx.Pointer,
+        p_sorted_weights: fx.Pointer,
+        p_sorted_expert_ids: fx.Pointer,
+        p_num_valid_ids: fx.Pointer,
+        p_w_scale: fx.Pointer,
+        p_a_scale: fx.Pointer,
+        M: fx.Int32,
+    ):
+        tid = gpu.thread_idx.x
+        blk_n = gpu.block_idx.x
+        e_idx = gpu.block_idx.y
+
+        # The routes' Gate/Up rows, gathered by sorted id as (token, slot).
+        arg_p_input = fx.make_view(
+            fx.recast_iter(weight_dtype, fxh._as_ptr(p_input)),
+            fx.make_layout((M, TOPK, K), (TOPK * K, K, 1)),
+        )
+        max_valid_id = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_valid_ids))[0]
+        p_weight = fx.recast_iter(weight_dtype, fxh._as_ptr(p_weight))
+        if e_idx * BLOCK_TILE_SIZE_M < max_valid_id:
+            lds = fx.SharedAllocator().allocate(SharedStorage)
+            lds.sorted_lds = lds.sorted_lds.peek()
+            lds.gemm = lds.gemm.peek()
+            arg_p_sorted_ids = fx.make_view(
+                fx.recast_iter(
+                    fx.Int32, fxh._as_ptr(p_sorted_ids) + e_idx * BLOCK_TILE_SIZE_M
+                ),
+                fx.make_layout(BLOCK_TILE_SIZE_M, 1),
+            )
+            expert_id = fx.recast_iter(fx.Int32, fxh._as_ptr(p_sorted_expert_ids))[
+                e_idx
+            ]
+
+            contiguous_n = BLOCK_TILE_SIZE_N // 2
+            element_num = 16 // (weight_dtype.width // 8)
+            arg_p_weight = fx.make_view(
+                p_weight + fx.Int64(expert_id) * N * K,
+                fx.make_layout(
+                    ((16, N // 16), (element_num, K // element_num)),
+                    ((element_num, 16 * K), (1, 16 * element_num)),
+                ),
+            )
+
+            sorted_ids_buf = fx.rocdl.make_buffer_tensor(
+                arg_p_sorted_ids, max_size=False
+            )
+            if tid < BLOCK_TILE_SIZE_M:
+                lds_view = fx.make_view(
+                    lds.sorted_lds.ptr, fx.make_layout(BLOCK_TILE_SIZE_M, 1)
+                )
+                lds_view[tid] = sorted_ids_buf[tid]
+            gpu.barrier()
+
+            c_frags = gemm_1x4(
+                BLOCK_TILE_SIZE_M,
+                BLOCK_TILE_SIZE_N,
+                TILE_K,
+                blk_n,
+                arg_p_input,
+                arg_p_weight,
+                lds,
+            )
+            _apply_1x4_fp8_dequant(
+                *c_frags,
+                tid,
+                expert_id,
+                blk_n,
+                contiguous_n,
+                None,
+                M,
+                p_w_scale,
+                p_a_scale,
+            )
+            _mul_1x4_route_weights(*c_frags, p_sorted_weights, e_idx, tid)
+
+            # The block's rows of the sorted output, one tile per accumulator.
+            out_tiles = fx.flat_divide(
+                fx.rocdl.make_buffer_tensor(
+                    fx.make_view(
+                        fxh._as_ptr(p_output)
+                        + fx.Int64(e_idx) * (BLOCK_TILE_SIZE_M * N),
+                        fx.make_layout((BLOCK_TILE_SIZE_M, N), (N, 1)),
+                    ),
+                    max_size=False,
+                ),
+                fx.make_tile(BLOCK_TILE_SIZE_M, contiguous_n),
+            )
+            buf_atom_w128 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
+            c_rw_copy = fx.make_tiled_copy(
+                buf_atom_w128,
+                fx.make_layout(((4, 16, 2, 2), 8), ((256, 1, 16, 1024), 32)),
+                fx.make_tile(32, 64),
+            ).get_slice(tid)
+
+            _, _tiled_mma = _make_1x4_tiled_mma()
+            cshuf_atom_w = fx.make_copy_atom(fx.UniversalCopy64b(), fx.BFloat16)
+            cshuf_atom_r = fx.make_copy_atom(fx.UniversalCopy128b(), fx.BFloat16)
+            cshuf_ptr = fx.recast_iter(fx.BFloat16, lds.gemm.a_ping.ptr)
+            # Aliased transpose views require the same BF16 swizzle.
+            swz_c = fx.SwizzleType.get(3, 3, 3)
+            lds_c_store = fx.make_view(
+                cshuf_ptr,
+                fx.make_composed_layout(
+                    fx.static(swz_c),
+                    fx.make_ordered_layout(
+                        (contiguous_n, BLOCK_TILE_SIZE_M), order=(0, 1)
+                    ),
+                ),
+            )
+            lds_c = fx.make_view(
+                cshuf_ptr,
+                fx.make_composed_layout(
+                    fx.static(swz_c),
+                    fx.make_ordered_layout(
+                        (BLOCK_TILE_SIZE_M, contiguous_n), order=(1, 0)
+                    ),
+                ),
+            )
+            store_c = fx.make_tiled_copy_C(cshuf_atom_w, _tiled_mma).get_slice(tid)
+            lds_c_rows = c_rw_copy.partition_S(lds_c)
+            for half in range_constexpr(2):
+                c_bf16 = fx.make_fragment_like(c_frags[half], dtype=fx.BFloat16)
+                c_bf16.store(_f32_to_bf16(c_frags[half].load()))
+                # Finish the LDS reads of gemm_1x4, or of the first tile.
+                gpu.barrier()
+                fx.copy(
+                    cshuf_atom_w,
+                    store_c.retile(c_bf16),
+                    store_c.partition_D(lds_c_store),
+                )
+                gpu.barrier()
+                rd = fx.make_fragment_like(lds_c_rows)
+                fx.copy(cshuf_atom_r, lds_c_rows, rd)
+                fx.copy(
+                    buf_atom_w128,
+                    rd,
+                    c_rw_copy.partition_D(out_tiles[None, None, 0, blk_n * 2 + half]),
+                )
 
     @flyc.jit
     def launch_splitk(
@@ -1176,7 +1353,12 @@ def compile_moe_gemm1(
         num_n_blocks = fxh.div_up(N, BLOCK_TILE_SIZE_N)
         if const_expr(E is not None) and M * TOPK <= E:
             task_num = M * TOPK
-        moe_2stage_gateup_prefill_1x4(
+        kernel = (
+            moe_2stage_down_prefill_ktiled
+            if const_expr(stage == "down")
+            else moe_2stage_gateup_prefill_1x4
+        )
+        kernel(
             p_input,
             p_weight,
             p_output,

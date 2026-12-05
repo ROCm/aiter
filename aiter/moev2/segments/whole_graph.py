@@ -22,7 +22,12 @@ from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
 from .base import RowRejection, Segment
-from .ck import a8w8_per_tensor_caps, a8w8_per_token_caps, a16w16_caps
+from .ck import (
+    a8w8_per_tensor_caps,
+    a8w8_per_token_caps,
+    a16w16_caps,
+    int8_per_tensor_caps,
+)
 
 __all__ = ["FusedMoeImplResolutionError", "WholeGraph", "resolve_fused_moe_impl"]
 
@@ -127,7 +132,12 @@ class WholeGraph(Segment):
 
     @property
     def capabilities(self):
-        return a8w8_per_tensor_caps() + a8w8_per_token_caps() + a16w16_caps()
+        return (
+            a8w8_per_tensor_caps()
+            + a8w8_per_token_caps()
+            + a16w16_caps()
+            + int8_per_tensor_caps()
+        )
 
     def reads(self, p):
         return (CALL_INPUT,)
