@@ -1134,6 +1134,11 @@ _OF_SHAPES = [
     *[(96, True, q) for q in (2, 4, 5, 6, 8)],
     *[(96, False, q) for q in (4, 6)],
     *[(h, False, q) for h in (12, 16) for q in (2, 4, 6, 8)],
+    # one token per request, where min_batch takes it
+    (96, True, 1),
+    (128, True, 1),
+    (48, False, 1),
+    (96, False, 1),
 ]
 
 
@@ -1150,6 +1155,103 @@ def _of_qlens(kind, bs, seed, hi=8):
 
 
 _OF_RAGGED = [(96, True, 8), (96, False, 8), (16, False, 8), (12, False, 6)]
+
+
+def check_opus_flat_supports():
+    """supports / min_batch / unsupported_reason, and a decoder sized from its widest request
+    planning every batch up to max_batch. gfx950 only."""
+    from aiter.ops.opus.mla_flat import (
+        KV_BYTES_LIMIT,
+        OpusMlaFlatDecode,
+        item_cap_for,
+        min_batch,
+        supports,
+        unsupported_reason,
+    )
+
+    fp8 = dtypes.fp8
+    for (nhead, q_len, cp), least in {
+        # one token per request: from batch 8 at 96+ heads with CP, 48+ without
+        (96, 1, 8): 8,
+        (128, 1, 8): 8,
+        (48, 1, 8): None,
+        (48, 1, 1): 8,
+        (96, 1, 1): 8,
+        (16, 1, 1): None,
+        (96, 0, 8): None,
+        (96, 2, 8): 1,
+        (48, 2, 8): 1,
+        (16, 6, 8): 1,
+        (16, 5, 8): None,
+        (12, 8, 8): 1,
+        (96, 4, 1): 1,
+        (48, 2, 1): 1,
+        (16, 2, 1): 4,
+        (16, 3, 1): 8,
+        (16, 4, 1): 8,
+        (16, 5, 1): 4,
+        (12, 4, 1): 4,
+        (12, 6, 1): 4,
+        (32, 6, 1): None,
+        (128, 6, 1): None,
+    }.items():
+        assert min_batch(nhead, q_len, cp) == least, (nhead, q_len, cp)
+        for bs in (1, 3, 4, 7, 8, 128):
+            want = least is not None and bs >= least
+            assert supports(nhead, q_len, cp, bs, kv_dtype=fp8) == want
+    assert unsupported_reason(96, 6, kv_dtype=fp8, kv_bytes=KV_BYTES_LIMIT - 1) is None
+    for kwargs in (
+        {"kv_dtype": torch.bfloat16},
+        {"kv_dtype": fp8, "q_dtype": torch.bfloat16},
+        {"kv_dtype": fp8, "kv_dim": 512},
+        {"kv_dtype": fp8, "page_size": 16},
+        {"kv_dtype": fp8, "kv_bytes": KV_BYTES_LIMIT},
+    ):
+        assert unsupported_reason(96, 6, **kwargs) is not None, kwargs
+        assert not supports(96, 6, 8, 32, **kwargs), kwargs
+    assert unsupported_reason(128, 9, kv_dtype=fp8) is not None
+    # 9 tokens x 96 heads fits the default 8 chunks, not a decoder of 4
+    assert supports(96, 9, 8, 32, kv_dtype=fp8)
+    assert not supports(96, 9, 8, 32, kv_dtype=fp8, max_chunks=4)
+    try:
+        OpusMlaFlatDecode(max_batch=8, max_q_len=9, num_heads=128)
+        raise AssertionError("a decoder past 1024 rows per request")
+    except ValueError:
+        pass
+
+    rng = np.random.default_rng(0)
+    rank = 3
+    for nhead, cp, max_q in (
+        (96, 8, 8),
+        (128, 8, 8),
+        (16, 1, 8),
+        (12, 1, 6),
+        (48, 1, 4),
+    ):
+        dec = OpusMlaFlatDecode(max_batch=256, max_q_len=max_q, num_heads=nhead)
+        assert dec.item_cap == item_cap_for(256, max_q, nhead, dec.num_workers)
+        for bs, kind, ragged in itertools.product(
+            (1, 4, 31, 128, 256),
+            ("equal8k", "equal131k", "lognormal", "one_long", "tiny"),
+            (False, True),
+        ):
+            if kind.startswith("equal"):
+                ctx = np.full(bs, 8192 if kind == "equal8k" else 131072)
+            elif kind == "lognormal":
+                ctx = np.exp(rng.normal(np.log(16000), 0.9, bs)).astype(np.int64)
+            elif kind == "one_long":
+                ctx = rng.integers(max_q, 400, bs)
+                ctx[rng.integers(bs)] = 131072
+            else:
+                ctx = rng.integers(max_q, max_q + 40, bs)
+            ctx = np.clip(ctx, max_q, 131072)
+            lens = (ctx - rank % cp + cp - 1) // cp
+            q = rng.integers(1, max_q + 1, bs) if ragged else np.full(bs, max_q)
+            if cp == 1:
+                q = np.minimum(q, lens)
+            dec.plan(_of_indptr(lens), q, nhead, cp)
+            assert dec.last["items"] <= dec.item_cap
+    torch.cuda.synchronize()
 
 
 def check_opus_flat_decode():
@@ -1526,6 +1628,8 @@ def main():
         aiter.logger.info("fp8 gqa16 short-KV multi-split merge: passed")
         check_opus_flat_decode()
         aiter.logger.info("opus flat-row decode: passed")
+        check_opus_flat_supports()
+        aiter.logger.info("opus flat-row supports and sizing: passed")
 
     for nhead, decode_qlen in args.nhead:
         df = []
