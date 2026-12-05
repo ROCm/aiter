@@ -305,7 +305,7 @@ def compile_shared_gemm1(*, kw=1, pf=3, bm=16):
     tn, kt, mr = nw * 32, 48 // kw, bm // 16
 
     @flyc.jit
-    def tile(base, bid, A, AS, W, WS, Q, S, m, rows):
+    def tile(base, bid, A, AS, W, WS, Q, S, m):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
@@ -486,26 +486,23 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2):
 
 
 @functools.cache
-def compile_routed_gemm1_id_rows(*, kw=1, pf=3, bm=16, pairs=256, prio=None):
-    """The routed w13 values are read in the checkpoint-order preshuffle layout
+def compile_routed_gemm1_id_rows(*, pf=3, pairs=256, prio=None):
+    """The body of a routed gate/up tile of 16 rows x 32 columns on four K-waves, ``pf`` K-steps in flight.
+    The routed w13 values are read in the checkpoint-order preshuffle layout
     ``[E, 2 (gate, up), I/16, 16-row block]``.
     ``prio=(high, low)``: ``s_setprio high`` for the prologue (routing-id load, histogram, first
     weight loads), ``s_setprio low`` once the first weight loads are issued. No data or instruction
     order change: the outputs are the same bits."""
-    assert kw in (1, 2, 4) and bm in (16, 32) and pairs in (64, 128, 256, 512)
-    nw = 4 // kw
-    tn, kt, mr = nw * 32, 48 // kw, bm // 16
-    assert bm == 16
-    ex = 4 * mr * 4 * 64 * 16
-    route = ex if kw > 1 else 16  # the waves' routing slices follow the K-wave exchange
+    assert pairs in (64, 128, 256, 512)
+    kw, bm, tn, kt = 4, 16, 32, 12
+    route = 4 * 4 * 64 * 16  # the waves' routing slices follow the K-wave exchange
 
     @flyc.jit
     def routed_tile(base, rb, A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
-        nk, kk = wave % nw, wave // nw
-        mb, nb = rb // (I // tn), rb % (I // tn)
+        mb, nb, kk = rb // (I // tn), rb % (I // tn), wave
         hb = base + route + wave * WAVE_BYTES
         if const_expr(prio is not None):
             fx.rocdl.s_setprio(prio[0])
@@ -516,7 +513,7 @@ def compile_routed_gemm1_id_rows(*, kw=1, pf=3, bm=16, pairs=256, prio=None):
             if mb < blocks:
                 EIDS[mb] = expert
         if mb < blocks:
-            col = nb * tn + nk * 32
+            col = nb * tn
             ar = _buf(A, m * (H // 2), width=4)
             sr = _buf(AS, m * (H // 32))
             wr = _buf(W, I * H, width=4, base_byte_offset=fx.Int64(expert) * (I * H))
@@ -555,21 +552,13 @@ def compile_routed_gemm1_id_rows(*, kw=1, pf=3, bm=16, pairs=256, prio=None):
             packed = wave_block_rows(pair_ids, expert, first, lane, hb)
             if (tx < 16) & (nb == 0):
                 NV[mb * 16 + tx] = packed
-            tok = [packed & 0xFFFFFF for mi in range_constexpr(mr)]
-            ad = [
-                (tok[mi] * (H // 2) + kk * (kt * 64) + q16 * 16) // 4
-                for mi in range_constexpr(mr)
-            ]
-            sd = [tok[mi] * (H // 32) // 4 + kk * kt for mi in range_constexpr(mr)]
+            tok = packed & 0xFFFFFF
+            ad = (tok * (H // 2) + kk * (kt * 64) + q16 * 16) // 4
+            sd = tok * (H // 32) // 4 + kk * kt
 
             def load(k):
-                aa = [
-                    _buf_load(ar, ad[mi], 4, soff=k * 16) for mi in range_constexpr(mr)
-                ]
-                sa = [
-                    (fx.Int32(_buf_load(sr, sd[mi], soff=k)) >> (q16 * 8)) & 255
-                    for mi in range_constexpr(mr)
-                ]
+                aa = _buf_load(ar, ad, 4, soff=k * 16)
+                sa = (fx.Int32(_buf_load(sr, sd, soff=k)) >> (q16 * 8)) & 255
                 bb = (
                     bpre
                     if k == 0
@@ -591,59 +580,43 @@ def compile_routed_gemm1_id_rows(*, kw=1, pf=3, bm=16, pairs=256, prio=None):
                 )
                 return aa, sa, bb, sb
 
-            acc = [[[None] * 2 for _ in range(2)] for _ in range(mr)]
+            acc = [[None] * 2 for _ in range(2)]
             ring = [load(k) for k in range_constexpr(pf)]
             for k in range_constexpr(kt):
                 if const_expr(k + pf < kt):
                     ring.append(load(k + pf))
                 aa, sa, bb, sb = ring.pop(0)
-                for mi in range_constexpr(mr):
-                    for ni in range_constexpr(2):
-                        for gu in range_constexpr(2):
-                            acc[mi][ni][gu] = _mfma(
-                                aa[mi],
-                                bb[ni][gu],
-                                acc[mi][ni][gu],
-                                sa[mi],
-                                sb[ni],
-                                (k % 2) * 2 + gu,
-                                True,
-                            )
-            flat = _hold(
-                [
-                    acc[mi][ni][gu]
-                    for mi in range(mr)
-                    for ni in range(2)
-                    for gu in range(2)
-                ]
-            )
-            if const_expr(kw > 1):
-                _kwave_publish(base, flat, wave, lane, mr)
-            if kk == 0:
-                vals = _kwave_sum(base, flat, nk, nw, kw, lane, mr)
-                for mi in range_constexpr(mr):
-                    y, amax = _swiglu_amax(vals, mi)
-                    e = (amax.bitcast(fx.Int32) - fx.Int32(0xE00000)) >> 23
-                    e = (e > 1).select(e, fx.Int32(1))
-                    scale = (e << 23).bitcast(fx.Float32)
-                    row = mb * bm + mi * 16 + l16
-                    for ni in range_constexpr(2):
-                        pk = fp4_pack(y[ni], scale)
-                        off = row * (I // 2) + col // 2 + ni * 8 + q16 * 2
-                        _buf_store(
-                            qr,
-                            off // 2,
-                            pk.to(fx.Int16),
-                            fx.Int16,
-                            mask=tok[mi] < m,
+                for ni in range_constexpr(2):
+                    for gu in range_constexpr(2):
+                        acc[ni][gu] = _mfma(
+                            aa,
+                            bb[ni][gu],
+                            acc[ni][gu],
+                            sa,
+                            sb[ni],
+                            (k % 2) * 2 + gu,
+                            True,
                         )
-                    _buf_store(
-                        ss,
-                        row * (I // 32) + col // 32,
-                        e.to(fx.Int8),
-                        fx.Int8,
-                        mask=(tok[mi] < m) & (q16 == 0),
-                    )
+            flat = _hold([acc[ni][gu] for ni in range(2) for gu in range(2)])
+            _kwave_publish(base, flat, wave, lane, 1)
+            if kk == 0:
+                vals = _kwave_sum(base, flat, 0, 1, kw, lane, 1)
+                y, amax = _swiglu_amax(vals, 0)
+                e = (amax.bitcast(fx.Int32) - fx.Int32(0xE00000)) >> 23
+                e = (e > 1).select(e, fx.Int32(1))
+                scale = (e << 23).bitcast(fx.Float32)
+                row = mb * bm + l16
+                for ni in range_constexpr(2):
+                    pk = fp4_pack(y[ni], scale)
+                    off = row * (I // 2) + col // 2 + ni * 8 + q16 * 2
+                    _buf_store(qr, off // 2, pk.to(fx.Int16), fx.Int16, mask=tok < m)
+                _buf_store(
+                    ss,
+                    row * (I // 32) + col // 32,
+                    e.to(fx.Int8),
+                    fx.Int8,
+                    mask=(tok < m) & (q16 == 0),
+                )
 
     return routed_tile
 
@@ -654,7 +627,7 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
     ni, mr = tn // 64, bm // 16
 
     @flyc.jit
-    def routed_tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows):
+    def routed_tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, m, rows):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
@@ -761,9 +734,7 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
 @functools.cache
 def compile_gemm1_shared_first(
     *,
-    kw=4,
     pf=3,
-    bm=16,
     sh_bm=16,
     sh_kw=4,
     sh_pf=2,
@@ -778,9 +749,9 @@ def compile_gemm1_shared_first(
     row table, both written here: no sort launch), ``prio`` the prologue issue priority of the routed waves,
     and ``*8`` the shared expert's MXFP8 operands. Grid = ``rows // bm * (I // 32) + nsh``.
     """
-    assert kw == 4 and bm == 16 and sh_bm in (16, 32, 64) and sh_kw in (1, 2, 4)
+    assert sh_bm in (16, 32, 64) and sh_kw in (1, 2, 4)
     assert pairs in (64, 128, 256, 512)
-    tn = 32
+    bm, tn = 16, 32  # the routed tile
     # shared workgroups use their exchange region; routed ones their exchange + routing slices
     sh_ex = 4 * (max(bm, sh_bm if sh_kw > 1 else 16) // 16) * 4 * 64 * 16
     lds = max(sh_ex, 4 * (bm // 16) * 4 * 64 * 16 + 4 * WAVE_BYTES)
@@ -793,11 +764,9 @@ def compile_gemm1_shared_first(
     if prio is not None:
         tier += f"_prio{prio[0]}{prio[1]}"
     tier += "_w13split"
-    name = f"aiter_moe_gemm1_a4w4_swiglu_quant_h6144_i768_bm{bm}_tn{tn}_kw{kw}_pf{pf}{tier}_shared_a8w8{sh_name}_first"
+    name = f"aiter_moe_gemm1_a4w4_swiglu_quant_h6144_i768_bm{bm}_tn{tn}_kw4_pf{pf}{tier}_shared_a8w8{sh_name}_first"
     sh_tile = compile_shared_gemm1(kw=sh_kw, pf=sh_pf, bm=sh_bm)
-    routed_tile = compile_routed_gemm1_id_rows(
-        kw=kw, pf=pf, bm=bm, pairs=pairs, prio=prio
-    )
+    routed_tile = compile_routed_gemm1_id_rows(pf=pf, pairs=pairs, prio=prio)
 
     @fx.struct
     class Shared:
@@ -828,7 +797,7 @@ def compile_gemm1_shared_first(
         base = fx.Int32(fx.ptrtoint(smem.raw.ptr))
         bid = fx.Int32(fx.block_idx.x)
         if bid < nsh:
-            sh_tile(base, bid, A8, AS8, W8, WS8, Q8, S8, m, m)
+            sh_tile(base, bid, A8, AS8, W8, WS8, Q8, S8, m)
         if bid >= nsh:
             routed_tile(base, bid - nsh, A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows)
 
@@ -868,9 +837,9 @@ def compile_gemm1_shared_first(
 def compile_gemm2_shared_first(*, tn=256, bm=16, pf=2, sh_tn=256, sh_bm=16):
     """Routed GEMM2 launch whose first ``nsh`` workgroups run the shared expert's MXFP8 down tiles.
 
-    Launch signature: ``(A, AS, W, WS, OUT, IDS, WT, EIDS, NV, A8, AS8, W8, WS8, OUT8, m, rows, nsh, stream)``;
+    Launch signature: ``(A, AS, W, WS, OUT, IDS, WT, EIDS, A8, AS8, W8, WS8, OUT8, m, rows, nsh, stream)``;
     ``OUT`` is (m, 4, H) BF16 slot rows (weighted), ``OUT8`` the shared expert's (m, H) BF16.
-    ``IDS`` is GEMM1's published row table (``NV``), ``EIDS`` its block->expert map and ``WT`` the
+    ``IDS`` is GEMM1's published row table (its ``NV``), ``EIDS`` its block->expert map and ``WT`` the
     flat (token, slot) top-k weights.
     """
     assert bm == 16 and sh_bm in (16, 32, 64)
@@ -894,7 +863,6 @@ def compile_gemm2_shared_first(*, tn=256, bm=16, pf=2, sh_tn=256, sh_bm=16):
         IDS: fx.Tensor,
         WT: fx.Tensor,
         EIDS: fx.Tensor,
-        NV: fx.Tensor,
         A8: fx.Tensor,
         AS8: fx.Tensor,
         W8: fx.Tensor,
@@ -910,7 +878,7 @@ def compile_gemm2_shared_first(*, tn=256, bm=16, pf=2, sh_tn=256, sh_bm=16):
         if bid < nsh:
             sh_tile(base, bid, A8, AS8, W8, WS8, OUT8, m)
         if bid >= nsh:
-            routed_tile(base, bid - nsh, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows)
+            routed_tile(base, bid - nsh, A, AS, W, WS, OUT, IDS, WT, EIDS, m, rows)
 
     @flyc.jit
     def launch_gemm2_shared_first(
@@ -922,7 +890,6 @@ def compile_gemm2_shared_first(*, tn=256, bm=16, pf=2, sh_tn=256, sh_bm=16):
         IDS: fx.Tensor,
         WT: fx.Tensor,
         EIDS: fx.Tensor,
-        NV: fx.Tensor,
         A8: fx.Tensor,
         AS8: fx.Tensor,
         W8: fx.Tensor,
@@ -934,7 +901,7 @@ def compile_gemm2_shared_first(*, tn=256, bm=16, pf=2, sh_tn=256, sh_bm=16):
         stream: fx.Stream,
     ):
         kernel(
-            A, AS, W, WS, OUT, IDS, WT, EIDS, NV, A8, AS8, W8, WS8, OUT8, m, rows, nsh
+            A, AS, W, WS, OUT, IDS, WT, EIDS, A8, AS8, W8, WS8, OUT8, m, rows, nsh
         ).launch(
             grid=(rows // bm * (H // tn) + nsh, 1, 1), block=(256, 1, 1), stream=stream
         )

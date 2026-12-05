@@ -7,8 +7,8 @@
 * ``compile_router_direct`` / ``compile_router_nblocks``: the split-K router GEMM (x bf16 [m, 6144] x gate fp32
   [128, 6144] as three bf16 terms, MFMA 16x16x32) -> fp32 partials [m, split_k, 128]; the ``nblocks`` launch can
   carry the MXFP4 + MXFP8 input quant in appended workgroups.
-* ``compile_topk`` / ``compile_topk_quant``: the biased sigmoid top-4 over the partials, one token per wave, alone
-  or with the input quant in the same launch.
+* ``compile_topk``: the biased sigmoid top-4 over the partials, one token per wave, alone or with the input quant
+  in the same launch.
 
 The buffer-tensor accessors and the MXFP8 quant arithmetic at the top are shared with ``chain_gemm.py``.
 """
@@ -256,12 +256,12 @@ def _dual_quant_store(i32_m, arg_q, arg_s, arg_q8, arg_s8, blk, xv):
 
 
 @functools.cache
-def compile_router_direct(split_k: int, block_k: int, tiles: int):
-    """``tiles`` (<= 4) 16-row m-tiles of one (n-block, split), one single-wave workgroup per m-tile. The weight
-    is the ``router_line_layout`` copy [192 k-steps, 8 n-blocks, 2, 4, 16, 4]; the partials are token-major.
+def compile_router_direct(split_k: int, block_k: int):
+    """One 16-row m-tile: a single-wave workgroup per (n-block, split). The weight is the ``router_line_layout``
+    copy [192 k-steps, 8 n-blocks, 2, 4, 16, 4]; the partials are token-major.
     """
     # split 48 only: S16 / S24 give wrong partials (logits off by 0.7-0.95 at 8 rows)
-    assert split_k == 48 and 1 <= tiles <= 4
+    assert split_k == 48
     NB = MT = 16
     SUBK = 32
     KC = H // split_k
@@ -269,7 +269,7 @@ def compile_router_direct(split_k: int, block_k: int, tiles: int):
     SPB = block_k // SUBK  # MFMA steps per BLOCK_K
     assert KC % block_k == 0 and block_k % SUBK == 0
     NBLK = E // NB
-    name = f"router_gemm_bf16x3_direct_h6144_e128_mfma16_s{split_k}_bk{block_k}_t{tiles}_m2_lines_token_partials"
+    name = f"router_gemm_bf16x3_direct_h6144_e128_mfma16_s{split_k}_bk{block_k}_t1_m2_lines_token_partials"
 
     @flyc.kernel(name=name, known_block_size=[64, 1, 1])
     def kernel(
@@ -283,7 +283,7 @@ def compile_router_direct(split_k: int, block_k: int, tiles: int):
         lane = tx % 64
         s = bid % split_k
         nb = (bid // split_k) % NBLK
-        t_first = bid // (split_k * NBLK) * MT
+        t_first = bid // (split_k * NBLK) * MT  # the m-tile: 0 for this launch's grid
         i = lane % 16
         q = lane // 16
         wr = _buf(arg_w, E * H * 4, width=4)
@@ -351,7 +351,7 @@ def compile_router_direct(split_k: int, block_k: int, tiles: int):
         stream: fx.Stream,
     ):
         kernel(arg_x, arg_w, arg_p, i32_m, i32_sx).launch(
-            grid=(fx.Int64(NBLK * split_k * tiles), 1, 1),
+            grid=(fx.Int64(NBLK * split_k), 1, 1),
             block=(64, 1, 1),
             stream=stream,
         )
@@ -366,7 +366,7 @@ def _dual_quant_group(
 ):
     """One lane: 32-value group ``blk`` (row ``blk // BLOCKS``, group ``blk % BLOCKS``) of x (row stride
     ``i32_sx`` elements) -> MXFP4 (even e8m0) and MXFP8 codes and scales, the arithmetic of
-    ``compile_topk_quant``'s quant workgroups. The outputs are packed [m, ...]. ``arg_valid`` (masked): the rows from the int32 it
+    ``compile_topk``'s quant workgroups. The outputs are packed [m, ...]. ``arg_valid`` (masked): the rows from the int32 it
     points to on read zero x."""
     xr = _buf(arg_x, fx.Int64(i32_m) * fx.Int64(i32_sx * 2), width=4)
     row = blk // BLOCKS
@@ -439,18 +439,16 @@ def compile_router_nblocks(
         arg_s8: fx.Int64,
         arg_valid: fx.Int64,  # (masked) int32 [1]: the quant reads the rows from it on as zero
     ):
-        tx, bid0 = fx.thread_idx.x, fx.block_idx.x
-        q_valid = None
-        if const_expr(masked):
-            q_valid = arg_valid
+        tx, bid = fx.thread_idx.x, fx.block_idx.x
         n_router = (i32_m + (MT * NW - 1)) // (MT * NW) * (NBG * split_k)
-        if const_expr(quant == 1) and bid0 >= n_router:
-            blk = (bid0 - n_router) * (64 * NT) + tx
+        if const_expr(quant == 1) and bid >= n_router:
+            blk = (bid - n_router) * (64 * NT) + tx
             if blk < i32_m * BLOCKS:
+                valid = arg_valid if masked else None
                 _dual_quant_group(
-                    i32_m, i32_sx, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk, q_valid
+                    i32_m, i32_sx, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk, valid
                 )
-        bid = bid0
+        # ``bid >= 0`` is always true: it lets LLVM divide bid as unsigned below
         if (bid >= 0) & (bid < n_router):
             lane = tx % 64
             wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
@@ -771,118 +769,23 @@ def _topk_row(
 
 
 @functools.cache
-def compile_topk(split_k: int, masked: bool = False):
-    """One token per wave: each lane sorts its four choices once; the winning lane pops its head after each pick.
-
-    Strict adjacent swaps keep the lower component first on ties. The tree's sixth DPP step only copies lane 31's
-    result to lane 63, so the tree stops at five steps and reads lane 31.
-
-    The partials are contiguous [m, S, 128] (token-major), read at constant split offsets.
+def compile_topk(split_k: int, masked: bool = False, quant: bool = False):
+    """The top-k launch: one token per wave (``_topk_row``) and, ``quant``, the MXFP4 + MXFP8 input quant of x in
+    appended workgroups (one 32-value group per lane). The partials are contiguous [m, S, 128] (token-major), read
+    at constant split offsets.
 
     Args:
-        masked: rows from ``*arg_valid`` (int32 on the device, read by the launch) on read zero partials: they
-            route exactly as all-zero rows.
-    """
-    assert split_k % 8 == 0 and 8 <= split_k <= 96
-    K, S = TOPK, split_k
-    name = (
-        f"router_splitk_biased_top{K}_sorted_h{H}_e{E}_s{S}"
-        + "_half_tree_maxnum_direct_weight_token_partials"
-        + ("_masked" if masked else "")
-    )
-
-    @flyc.kernel(name=name, known_block_size=[64, 1, 1])
-    def kernel(
-        arg_part: fx.Int64,  # split-K partials, fp32, [M, S, E]
-        arg_bias: fx.Int64,  # correction bias [E] fp32
-        arg_w: fx.Int64,  # top-k weights fp32, row stride i32_stk
-        arg_ids: fx.Int64,  # top-k ids int32, row stride i32_stk
-        i64_part_bytes: fx.Int64,
-        i32_m: fx.Int32,
-        i32_sm: fx.Int32,  # partial strides (elements): token, split (unused: the offsets are constant)
-        i32_sk: fx.Int32,
-        i32_stk: fx.Int32,
-        i32_scale: fx.Int32,  # routed_scaling_factor (fp32 bits)
-        arg_valid: fx.Int64,  # (masked) int32 [1]: the rows from it on read as zero
-    ):
-        tx, pid = fx.thread_idx.x, fx.block_idx.x
-        lane = tx % 64
-        wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
-        t = pid + wave
-        if t < i32_m:
-            _topk_row(
-                t,
-                lane,
-                S,
-                masked,
-                arg_part,
-                i64_part_bytes,
-                arg_bias,
-                arg_w,
-                arg_ids,
-                i32_m,
-                i32_stk,
-                i32_scale,
-                arg_valid,
-            )
-
-    @flyc.jit
-    def launch_router_topk_sorted(
-        arg_part: fx.Int64,
-        arg_bias: fx.Int64,
-        arg_w: fx.Int64,
-        arg_ids: fx.Int64,
-        i64_part_bytes: fx.Int64,
-        i32_m: fx.Int32,
-        i32_sm: fx.Int32,
-        i32_sk: fx.Int32,
-        i32_stk: fx.Int32,
-        i32_scale: fx.Int32,
-        arg_valid: fx.Int64,
-        stream: fx.Stream,
-    ):
-        kernel(
-            arg_part,
-            arg_bias,
-            arg_w,
-            arg_ids,
-            i64_part_bytes,
-            i32_m,
-            i32_sm,
-            i32_sk,
-            i32_stk,
-            i32_scale,
-            arg_valid,
-        ).launch(
-            grid=(fx.Int64(i32_m), 1, 1),
-            block=(64, 1, 1),
-            stream=stream,
-        )
-
-    launch_router_topk_sorted.kernel_name = name
-    launch_router_topk_sorted.compile_hints = PRELOAD_HINTS
-    return launch_router_topk_sorted
-
-
-@functools.cache
-def compile_topk_quant(split_k: int, masked: bool = False):
-    """One token per wave: each lane sorts its four choices once; the winning lane pops its head after each pick.
-
-    Strict adjacent swaps keep the lower component first on ties. The tree's sixth DPP step only copies lane 31's
-    result to lane 63, so the tree stops at five steps and reads lane 31.
-
-    The partials are contiguous [m, S, 128] (token-major), read at constant split offsets.
-
-    Args:
-        masked: rows from ``*arg_valid`` (int32 on the device, read by the launch) on read zero partials and zero
-            x, so they route and quantize exactly as all-zero rows (a CUDA-graph bucket's pad rows hold stale
-            activations). The router GEMM's partials of those rows are never read.
+        masked: rows from ``*arg_valid`` (int32 on the device, read by the launch) on read zero partials and
+            (``quant``) zero x, so they route and quantize exactly as all-zero rows (a CUDA-graph bucket's pad rows
+            hold stale activations). The router GEMM's partials of those rows are never read.
+        quant: False leaves ``arg_x`` .. ``arg_s8`` unread (the router launch carried the quant).
     """
     K, S = TOPK, split_k
     assert S % 8 == 0 and 8 <= S <= 96
     name = (
-        f"router_splitk_biased_top{K}_mxfp4_mxfp8_quant_sorted_tasks_h{H}_e{E}_s{S}"
-        + "_half_tree_maxnum_direct_weight_token_partials"
+        f"router_splitk_biased_top{K}"
+        + ("_mxfp4_mxfp8_quant_sorted_tasks" if quant else "_sorted")
+        + f"_h{H}_e{E}_s{S}_half_tree_maxnum_direct_weight_token_partials"
         + ("_masked" if masked else "")
     )
 
@@ -894,13 +797,11 @@ def compile_topk_quant(split_k: int, masked: bool = False):
         arg_ids: fx.Int64,  # top-k ids int32, row stride i32_stk
         i64_part_bytes: fx.Int64,
         i32_m: fx.Int32,
-        i32_sm: fx.Int32,  # partial strides (elements): token, split (unused: the offsets are constant)
-        i32_sk: fx.Int32,
         i32_stk: fx.Int32,
         i32_scale: fx.Int32,  # routed_scaling_factor (fp32 bits)
-        arg_x: fx.Int64,  # bf16 [M, H] row-major (the router GEMM's input)
-        arg_q: fx.Int64,  # e2m1 codes [M, H / 2]
-        arg_s: fx.Int64,  # routed e8m0 [M,H/32]
+        arg_x: fx.Int64,  # quant: bf16 [M, H] row-major (the router GEMM's input)
+        arg_q: fx.Int64,  # e2m1 codes [M, H / 2], e8m0 [M, H / 32], e4m3 [M, H], e8m0 [M, H / 32]
+        arg_s: fx.Int64,
         arg_q8: fx.Int64,
         arg_s8: fx.Int64,
         arg_valid: fx.Int64,  # (masked) int32 [1]: the rows from it on read as zero
@@ -925,7 +826,7 @@ def compile_topk_quant(split_k: int, masked: bool = False):
                 i32_scale,
                 arg_valid,
             )
-        if pid >= i32_m:
+        if const_expr(quant) and pid >= i32_m:
             blk_base = (pid - i32_m) * 64
             if blk_base < i32_m * BLOCKS:
                 # one 32-value group per lane
@@ -946,15 +847,13 @@ def compile_topk_quant(split_k: int, masked: bool = False):
                 _dual_quant_store(i32_m, arg_q, arg_s, arg_q8, arg_s8, blk, xv)
 
     @flyc.jit
-    def launch_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
+    def launch_router_topk(
         arg_part: fx.Int64,
         arg_bias: fx.Int64,
         arg_w: fx.Int64,
         arg_ids: fx.Int64,
         i64_part_bytes: fx.Int64,
         i32_m: fx.Int32,
-        i32_sm: fx.Int32,
-        i32_sk: fx.Int32,
         i32_stk: fx.Int32,
         i32_scale: fx.Int32,
         arg_x: fx.Int64,
@@ -965,6 +864,9 @@ def compile_topk_quant(split_k: int, masked: bool = False):
         arg_valid: fx.Int64,
         stream: fx.Stream,
     ):
+        nq = 0
+        if const_expr(quant):
+            nq = (i32_m * BLOCKS + 63) // 64
         kernel(
             arg_part,
             arg_bias,
@@ -972,8 +874,6 @@ def compile_topk_quant(split_k: int, masked: bool = False):
             arg_ids,
             i64_part_bytes,
             i32_m,
-            i32_sm,
-            i32_sk,
             i32_stk,
             i32_scale,
             arg_x,
@@ -983,11 +883,11 @@ def compile_topk_quant(split_k: int, masked: bool = False):
             arg_s8,
             arg_valid,
         ).launch(
-            grid=(fx.Int64(i32_m + (i32_m * BLOCKS + 63) // 64), 1, 1),
+            grid=(fx.Int64(i32_m + nq), 1, 1),
             block=(64, 1, 1),
             stream=stream,
         )
 
-    launch_router_topk_mxfp4_mxfp8_quant_sorted_tasks.kernel_name = name
-    launch_router_topk_mxfp4_mxfp8_quant_sorted_tasks.compile_hints = PRELOAD_HINTS
-    return launch_router_topk_mxfp4_mxfp8_quant_sorted_tasks
+    launch_router_topk.kernel_name = name
+    launch_router_topk.compile_hints = PRELOAD_HINTS
+    return launch_router_topk

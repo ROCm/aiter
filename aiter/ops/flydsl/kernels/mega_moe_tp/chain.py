@@ -58,7 +58,6 @@ from .chain_router import (
     compile_router_direct,
     compile_router_nblocks,
     compile_topk,
-    compile_topk_quant,
 )
 from .common import device_key, tuned_rows
 
@@ -115,11 +114,6 @@ class RouterCfg:
     waves: int = 0
     nbw: int = 0
     quant: int = 0
-
-    @property
-    def uses_lines(self) -> bool:
-        """Reads the line-layout copy of the gate (``router_line_layout``)."""
-        return self.kind == "direct"
 
     def fits(self, m: int) -> bool:
         """``direct`` is the 16-row tile whose quant stays in the top-k launch; ``nblocks`` takes any row count."""
@@ -572,7 +566,7 @@ def route_quant_small(
     in_router = cfg.quant != 0
     if cfg.kind == "direct":
         _launch(
-            compile_router_direct(split, cfg.block_k, (m + 15) // 16),
+            compile_router_direct(split, cfg.block_k),
             dev,
             x.data_ptr(),
             router_weight_lines.data_ptr(),
@@ -601,16 +595,14 @@ def route_quant_small(
         ids.data_ptr(),
         partials.numel() * 4,
         m,
-        split * E,
-        E,
         TOPK,
         struct.unpack("<i", struct.pack("<f", routed_scaling_factor))[0],
     )
     if in_router:
-        _launch(compile_topk(split, masked), dev, *topk_args, valid_ptr)
+        _launch(compile_topk(split, masked), dev, *topk_args, 0, 0, 0, 0, 0, valid_ptr)
     else:
         _launch(
-            compile_topk_quant(split, masked),
+            compile_topk(split, masked, True),
             dev,
             *topk_args,
             x.data_ptr(),
@@ -643,7 +635,7 @@ def get_plan(n: int, cfg: ExpertCfg) -> ExpertPlan:
     operand is read in the preshuffled ``[E, 2, I/16, block]`` layout (gate blocks, then up blocks, as
     ``shuffle_weight`` leaves it); the scales ``s13`` are in the gate / up interleaved layout.
     """
-    kw, bm = 4, 16
+    bm = 16  # rows per routed tile
     # rows per folded shared down tile: at most the routed tile's rows
     g2_bm = min(cfg.sh_bm, bm)
     return ExpertPlan(
@@ -652,9 +644,7 @@ def get_plan(n: int, cfg: ExpertCfg) -> ExpertPlan:
         nsh1=(n + cfg.sh_bm - 1) // cfg.sh_bm * (24 // (4 // cfg.sh_kw)),
         nsh2=(n + g2_bm - 1) // g2_bm * (H // cfg.sh_tn),
         k1=compile_gemm1_shared_first(
-            kw=kw,
             pf=cfg.g1_pf,
-            bm=bm,
             sh_bm=cfg.sh_bm,
             sh_kw=cfg.sh_kw,
             sh_pf=cfg.sh_pf,
@@ -733,7 +723,6 @@ def expert_gemms(plan, xq, xs, q8, s8, w, shared, topk_ids, topk_w):
         nv,
         topk_w.view(-1),
         eids,
-        nv,
         hq.view(-1),
         hs.view(-1),
         sw2,
