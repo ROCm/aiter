@@ -180,7 +180,8 @@ and launches them; every FlyDSL launch is compiled into the cache instead.
   each bucket, at each task capacity where the block size can change and
   with and without a window. Capacity stops at the batch times the CU
   count, so each arch replays with the most CUs any of its devices has.
-- Ops with a Python body behind `torch_compile_guard` run that body under
+- Ops with a Python body behind `torch_compile_guard`, and ops
+  `aiter.plugin.route` registers, run that body under
   `dry_run(python_ops=True)`, so a replay can enter at a public op; C++ ops
   still dispatch to their fakes.
 - A call the runtime refuses (`NotImplementedError`) is reported as `[SKIP]`.
