@@ -403,7 +403,7 @@ Known holes, and how they are handled:
 |---|---|---|
 | A source the checks do not see | a helper the wrapper (outside `kernels/`) imports, `importlib.import_module(name)`, a helper in another installed package | Declare it in `sources`. `verify` mode detects a stale entry |
 | A variable the kernel code reads that is not declared | `os.environ.get("MY_SWITCH")` in a kernel file | Declare it in `env`, or pass its value in `key`. `verify` mode detects it |
-| The trace reads state that is neither env nor source | a global set at runtime, a config file, a device property other than arch and CU count | Put it in `key`. `verify` mode detects it |
+| The trace reads state that is neither env nor source | a global set at runtime, a config file, a device property other than arch and CU count, such as the XCD count from `get_num_xcds()` | Put it in `key`. `verify` mode detects it |
 | An incomplete hand-written `key` | a value the factory closes over but does not take as an argument | The disk digest still covers the argument types. `verify` mode re-exports and compares |
 | A `Constexpr` launch argument missing from `specialization_key` | `launch(..., tile: Constexpr[int])` | Stored per entry and compared on lookup (§6); two values under one key raise |
 | Compile hints set by the caller | `with CompilationContext.compile_hints(...)` around the launch | Hashed into the disk digest. In memory a key keeps the function of its first launch in the process, as on the JIT path, so one key must launch under one set of hints |
@@ -612,15 +612,22 @@ Also verified (`AITER_FLYDSL_AOT_CACHE_DIR` fresh each time):
 ### 5.2 gfx950: `run_gemm_a8w8_blockscale`
 
 ```python
-_run_compiled(
-    _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype),
-    ...
-)
+with torch.cuda.device(XQ.device):
+    num_xcds = get_num_xcds()
+    _run_compiled(
+        _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, num_xcds),
+        ...
+    )
 ```
 
 `_compile_gemm` (an `aot_factory`) keeps one launcher per device, so the
 device is one of its arguments and so in `key`
-(memory only; the `.o` is shared). Validated compile-only on gfx942 under
+(memory only; the `.o` is shared). The kernel's workgroup remap is built for
+the device's XCD count, which the cache directory's fingerprint does not
+cover, so `num_xcds` is an argument too. `get_num_xcds()` reads the current
+HIP device, not a tensor's, so it is called with `XQ.device` current;
+otherwise a process using GPUs with different XCD counts could build or look
+up the entry for the wrong count. Validated compile-only on gfx942 under
 `dry_run("gfx950", 256)` for the tuned kernel
 `flydsl_blockscale_8w_256x256x128_F8_F8_B16_ps0`, M=8192 N=768 K=7168, bf16
 and fp16 output:
@@ -1051,8 +1058,10 @@ module global), which an entry on disk would not reflect.
    determine its launcher, as `functools.cache` on it already requires. Pass
    anything else the compiled function depends on, e.g. a tensor dtype that
    can vary for one launcher, as `_run_compiled`'s `specialization_key`, as
-   on the JIT path. Arch and CU count are in the fingerprint; declare any other
-   variable the kernel's files read in `env`. Tensor rank and unit-stride axis are covered by the
+   on the JIT path. Arch and CU count are in the fingerprint; the XCD count is
+   not, so a kernel built for `num_xcds` takes it as a factory argument, read
+   under the launch's device (`get_num_xcds()` reads the current one). Declare
+   any other variable the kernel's files read in `env`. Tensor rank and unit-stride axis are covered by the
    disk digest.
 3. **Declare the sources.** Add the cache to `AOT_CACHES` in
    `aiter/aot/flydsl/sources.py` and list under `"sources"` every file the launcher's
