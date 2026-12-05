@@ -61,10 +61,16 @@ from aiter.ops.mha_v4_quant import (
     rotate_activation_hd128,
     rotate_activation_mxfp6_quant,
 )
+from aiter.ops.triton.attention.sol_attn_pool_mxfp4 import (
+    sol_attn_pool_mxfp4_fp6_p_v,
+    sol_attn_pool_mxfp4_k,
+    sol_attn_pool_mxfp4_q,
+)
 from aiter.ops.triton.attention.utils import (
     block_attn_mask_to_ragged_lut,
     lse_merge,
     sol_prepare,
+    sol_prepare_pooled,
 )
 from aiter.ops.triton.utils._triton import arch_info
 
@@ -89,6 +95,7 @@ __all__ = (
     "mha_v4_q_multiplier",
     "mha_v4_ragged_kv",
     "mha_v4_sol",
+    "mha_v4_sol_prequantized",
     "mha_v4_sparse_work_table",
     "mxfp4_k_view",
     "mxfp4_v_view",
@@ -3570,4 +3577,95 @@ def _mha_v4_sol_mx(
         kv_range_tokens=kv_range_tokens,
         sorted_dispatch=sorted_dispatch,
         v_pack=v_pack,
+    )
+
+
+def mha_v4_sol_prequantized(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_descale: Tensor,
+    k_descale: Tensor,
+    v_descale: Tensor,
+    q_format: AttentionFormat,
+    k_format: AttentionFormat,
+    v_format: AttentionFormat,
+    beta: float = 0.4,
+    softmax_scale: Optional[float] = None,  # noqa: UP045
+    out: Optional[Tensor] = None,  # noqa: UP045
+    return_lse: bool = False,
+    block_tile: Optional[tuple[int, int]] = None,  # noqa: UP045
+    kv_range_tokens: int = 0,
+    sorted_dispatch: Optional[bool] = None,  # noqa: UP045
+) -> Union[Tensor, tuple[Tensor, Tensor]]:  # noqa: UP007
+    """Non-causal Sol-Attn MHA v4 over operands quantized beforehand, as Attention A2A's input hop
+    delivers them: no BF16 Q/K/V is needed.
+
+    The MXFP4 recipe for now, its operands as quantize_mxfp4_q (with
+    mha_v4_q_multiplier(softmax_scale) folded in), quantize_mxfp4_k and quantize_v_mxfp4_fp6_p pack
+    them, K and V viewed through mxfp4_k_view and mxfp4_v_view at the call's real key length.
+    mha_v4_sol routes and pools an MX operand on its BF16 input; here the Q tile means and the K/V
+    block means are taken from the codes instead (sol_attn_pool_mxfp4_*) and handed to
+    sol_prepare_pooled. They carry the codes' rounding, so the selection and the pooled correction
+    differ slightly from mha_v4_sol's on the same inputs (see sol_prepare_pooled). K is not
+    smoothed: its codes are already fixed.
+
+    beta, softmax_scale, out, return_lse, block_tile, kv_range_tokens and sorted_dispatch as for
+    mha_v4_sol.
+    """
+    if not (q_format == k_format == v_format == AttentionFormat.MXFP4):
+        raise NotImplementedError(
+            "mha_v4_sol_prequantized serves the MXFP4 recipe only; got "
+            f"Q={q_format.name}, K={k_format.name}, V={v_format.name}"
+        )
+    if return_lse:
+        _check_lse_capable(q_format, v_format)
+    scale_modes = scale_modes_for_formats(q_format, k_format, v_format)
+    operands = mha_v4_operands(
+        q_format, k_format, v_format, *scale_modes, AttentionPack.V_FOR_FP6_P
+    )
+    tile = (
+        mha_v4_block_tile(operands, MHA_V4_SOL_MODE)
+        if block_tile is None
+        else tuple(block_tile)
+    )
+    _check_block_tile(q_format, k_format, v_format, operands, MHA_V4_SOL_MODE, tile)
+    if softmax_scale is None:
+        softmax_scale = 128**-0.5
+    plan = sol_prepare_pooled(
+        sol_attn_pool_mxfp4_q(q, q_descale, tile[0]),
+        sol_attn_pool_mxfp4_k(k, k_descale, tile[1]),
+        sol_attn_pool_mxfp4_fp6_p_v(v, v_descale, tile[1]),
+        k.shape[1],
+        beta,
+        *tile,
+        k_packed_format="mxfp4",
+        v_packed_format="mxfp4_fp6_p",
+    )
+    return mha_v4_packed(
+        q,
+        k,
+        v,
+        q_descale,
+        k_descale,
+        v_descale,
+        q_format,
+        k_format,
+        v_format,
+        *scale_modes,
+        softmax_scale=softmax_scale,
+        out=out,
+        return_lse=return_lse,
+        kv_block_indices=plan["kv_block_indices"],
+        lut_start=plan["lut_start"],
+        lut_count=plan["lut_count"],
+        mean_k=plan["mean_k"],
+        mean_v=plan["mean_v"],
+        block_bitmap=plan["block_bitmap"],
+        mean_k_scale=plan["mean_k_scale"],
+        mean_v_scale=plan["mean_v_scale"],
+        block_tile=tile,
+        kv_range_tokens=kv_range_tokens,
+        sorted_dispatch=sorted_dispatch,
+        v_pack=AttentionPack.V_FOR_FP6_P,
     )

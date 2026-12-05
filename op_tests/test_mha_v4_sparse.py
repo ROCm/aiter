@@ -44,6 +44,7 @@ from aiter.ops.mha_v4 import (
     mha_v4_packed,
     mha_v4_ragged_kv,
     mha_v4_sol,
+    mha_v4_sol_prequantized,
     mha_v4_sparse_work_table,
     native_fp8_format,
     scale_modes_for_formats,
@@ -68,6 +69,11 @@ from aiter.ops.mha_v4_quant import (
     quantize_v_mxfp6_fp6_p,
     rotate_activation_hd128,
 )
+from aiter.ops.triton.attention.sol_attn_pool_mxfp4 import (
+    sol_attn_pool_mxfp4_fp6_p_v,
+    sol_attn_pool_mxfp4_k,
+    sol_attn_pool_mxfp4_q,
+)
 from aiter.ops.triton.attention.utils import (
     SOL_ATTN_TS_KV,
     SOL_ATTN_TS_QO,
@@ -76,9 +82,11 @@ from aiter.ops.triton.attention.utils import (
     _sol_attn_block_mean,
     _sol_attn_block_variance,
     _sol_attn_pool_mx,
+    _sol_attn_pool_q,
     _sol_attn_pool_reuse_descale,
     block_attn_mask_to_ragged_lut,
     sol_prepare,
+    sol_prepare_pooled,
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -2729,6 +2737,123 @@ def test_mha_v4_sol_mxfp4_fills_both_pooled_scale_slots(beta):
         )
         torch.cuda.synchronize()
         assert not torch.equal(baseline, perturbed), f"{slot} is not being read"
+
+
+def _sol_attn_structured_inputs(sequence, heads=2, seed=0):
+    """BF16 Q/K/V whose attention concentrates near the diagonal, so routing has blocks to tell
+    apart: Q and K share a smooth positional trajectory, plus noise; V drifts smoothly.
+    """
+    torch.manual_seed(seed)
+    shape = (1, sequence, heads, 128)
+    walk = torch.randn(shape, device="cuda").cumsum(dim=1)
+    direction = walk / walk.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    amplitude = 2.0 * 128**0.5
+    drift = 4.0 * torch.randn(shape, device="cuda").cumsum(dim=1) / sequence**0.5
+    return tuple(
+        (mean + torch.randn(shape, device="cuda")).to(torch.bfloat16)
+        for mean in (amplitude * direction, amplitude * direction, drift)
+    )
+
+
+def _mxfp4_prequantized(q, k, v):
+    """Q/K/V as Attention A2A's input hop delivers them for the MXFP4 row."""
+    q_codes, q_scale = _mxfp4_quantize_q(q)
+    k_view, k_scale = _mxfp4_quantize_k(k)
+    v_view, v_scale = _mxfp4_quantize_v_fp6_p(v)
+    return q_codes, k_view, v_view, q_scale, k_scale, v_scale
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@_requires_sol_row(_SOL_ATTN_MXFP4)
+@parametrize("sequence_k", [2048, 2048 - 37])
+def test_sol_prepare_pooled_on_the_sources_means_is_sol_prepare(sequence_k):
+    """Handed the means sol_prepare takes from the BF16 sources, sol_prepare_pooled routes and packs
+    exactly as sol_prepare does, so mha_v4_sol_prequantized differs from the raw route only in
+    where its means come from."""
+    recipe = _SOL_ATTN_MXFP4
+    q, k, v = _sol_attn_structured_inputs(sequence_k)
+    tile_m, tile_n = recipe.block_tile()
+    expected = recipe.prepare(*recipe.quantize(q, k, v), beta=0.4, heads=2)
+    pooled = sol_prepare_pooled(
+        _sol_attn_pool_q(q, tile_m),
+        _sol_attn_block_mean(k.float(), tile_n),
+        _sol_attn_block_mean(v.float(), tile_n),
+        sequence_k,
+        0.4,
+        tile_m,
+        tile_n,
+        k_rotated=False,
+    )
+    for name in (
+        "block_attn_mask",
+        "block_bitmap",
+        "lut_start",
+        "lut_count",
+        "mean_k_pooled",
+        "mean_v_pooled",
+        "mean_k_scale",
+        "mean_v_scale",
+    ):
+        assert torch.equal(pooled[name], expected[name]), name
+    # Overallocated: only the spans the LUT names are written.
+    used = int(expected["lut_count"].sum())
+    assert torch.equal(
+        pooled["kv_block_indices"][:used], expected["kv_block_indices"][:used]
+    )
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@_requires_sol_row(_SOL_ATTN_MXFP4)
+@parametrize("beta", [0.4, 1.0])
+def test_mha_v4_sol_prequantized_is_as_accurate_as_the_raw_route(beta):
+    """Routing and pooling on the codes instead of the BF16 inputs changes a few selections, the
+    means carrying MXFP4's rounding, but leaves the output as close to dense attention as
+    mha_v4_sol's. A block near the threshold can land either way, and at a high beta the outputs
+    can be several percent apart at the same distance from dense attention."""
+    recipe = _SOL_ATTN_MXFP4
+    q, k, v = _sol_attn_structured_inputs(2048 - 37)
+    mx = AttentionFormat.MXFP4
+    operands = _mxfp4_prequantized(q, k, v)
+    raw = mha_v4_sol(q, k, v, mx, mx, mx, beta=beta)
+    prequantized = mha_v4_sol_prequantized(*operands, mx, mx, mx, beta=beta)
+    torch.cuda.synchronize()
+
+    def relative(actual, target):
+        return ((actual.float() - target.float()).norm() / target.float().norm()).item()
+
+    reference = _reference(q, k, v)
+    assert torch.isfinite(prequantized).all()
+    assert relative(prequantized, reference) <= 1.02 * relative(raw, reference) + 1e-3
+
+    tile_m, tile_n = recipe.block_tile()
+    q_codes, k_view, v_view, q_scale, k_scale, v_scale = operands
+    from_sources = recipe.prepare(*recipe.quantize(q, k, v), beta=beta, heads=2)
+    from_codes = sol_prepare_pooled(
+        sol_attn_pool_mxfp4_q(q_codes, q_scale, tile_m),
+        sol_attn_pool_mxfp4_k(k_view, k_scale, tile_n),
+        sol_attn_pool_mxfp4_fp6_p_v(v_view, v_scale, tile_n),
+        k.shape[1],
+        beta,
+        tile_m,
+        tile_n,
+    )
+    differ = from_codes["block_attn_mask"] != from_sources["block_attn_mask"]
+    assert differ.float().mean().item() < 0.02
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@_requires_sol_row(_SOL_ATTN_MXFP4)
+def test_mha_v4_sol_prequantized_compiles_without_graph_breaks():
+    operands = _mxfp4_prequantized(*_sol_attn_structured_inputs(1024))
+    mx = AttentionFormat.MXFP4
+
+    def call():
+        return mha_v4_sol_prequantized(*operands, mx, mx, mx, beta=0.4)
+
+    explained = torch._dynamo.explain(call)()
+    assert explained.break_reasons == [], [
+        str(reason.reason) for reason in explained.break_reasons
+    ]
 
 
 _SOL_ATTN_K_ONLY_POOLED_SCALE = next(
