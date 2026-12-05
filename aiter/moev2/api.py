@@ -56,6 +56,8 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
         has_a1_scale=c["a1_scale"] is not None,
         gfx=get_gfx_runtime(),
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+        expert=c.E,
+        inter_dim=c.inter_dim,
     )
     if c["quant_dtype_a"] is not None:
         q_dtype_a = c["quant_dtype_a"]

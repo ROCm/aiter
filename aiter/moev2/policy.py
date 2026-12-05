@@ -25,6 +25,18 @@ from aiter.ops.flydsl.moe_common import (
 from aiter.utility import dtypes
 
 _SWIGLU_MXFP4_BF16_BOUND = int(os.environ.get("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "256"))
+# (expert, inter_dim) shapes kept on bf16 activations at every token count,
+# i.e. never switched to fp4x2 (A4W4) at _SWIGLU_MXFP4_BF16_BOUND.
+# This is a workaround, and its cause is not yet known. MiniMax-M3-MXFP4 at
+# TP8 (128 routed + 1 fused shared expert = 129, inter_dim 512 per rank) lost
+# GSM8K accuracy (~0.05-0.10 vs ~0.95 at TP2/TP4); keeping bf16 activations
+# for this shape restored it (0.97-0.98) on one build. TP2/TP4 also switch to
+# fp4x2 from the bound and stay correct. The test_fmoe logits_diff of ~0.073
+# first quoted for this shape compared the A4W4 kernel against an a16w4
+# (bf16-activation) reference, so it does not show a kernel bug. An
+# A4W4-reference rerun, including the 384 -> 512 padded case, is pending
+# (ROCm/aiter#7558); drop or re-key this entry once it settles the cause.
+_SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES = {(129, 512)}
 quant_remap = {QuantType.per_128x128: QuantType.per_1x128}
 
 
@@ -47,6 +59,8 @@ def resolve_activation_dtype(
     has_a1_scale: bool = False,
     gfx: str | None = None,
     gate_up_interleave: bool | None = None,
+    expert: int | None = None,
+    inter_dim: int | None = None,
 ) -> torch.dtype | None:
     """The activation dtype fused_moe() quantizes its input to.
 
@@ -61,6 +75,11 @@ def resolve_activation_dtype(
 
     `q_dtype_w` is `w1.dtype`; `hidden_dtype` / `has_a1_scale` only matter for
     the per_1x128 fp8 passthrough.
+
+    `expert` / `inter_dim` let the Swiglu MXFP4 BF16->FP4 activation switch
+    skip the shapes in `_SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES`, which stay on bf16
+    as a workaround (see the comment there). Omit them only when the caller
+    cannot know the shape yet (matches the `M is None` deferral above).
     """
     quant_type = QuantType(quant_type)
     quant_type = quant_remap.get(quant_type, quant_type)
@@ -99,9 +118,12 @@ def resolve_activation_dtype(
             else:
                 q_dtype_a = dtypes.bf16
         elif activation == ActivationType.Swiglu and gate_mode == GateMode.SEPARATED:
-            q_dtype_a = _bound_split(
-                M, _SWIGLU_MXFP4_BF16_BOUND, dtypes.bf16, dtypes.fp4x2
-            )
+            if (expert, inter_dim) in _SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES:
+                q_dtype_a = dtypes.bf16
+            else:
+                q_dtype_a = _bound_split(
+                    M, _SWIGLU_MXFP4_BF16_BOUND, dtypes.bf16, dtypes.fp4x2
+                )
         elif activation == ActivationType.Relu2:
             q_dtype_a = dtypes.bf16
         elif activation == ActivationType.Swiglu or gate_mode == GateMode.INTERLEAVE:
