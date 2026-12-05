@@ -3,22 +3,19 @@
 #
 # Ported from amd-kernels (inferact/amd-kernels, SPDX-License-Identifier: Apache-2.0, Copyright
 # contributors to the amd-kernels project): gemm/mxfp8_common/mxfp8_gemm_decode.py, the decode MXFP8
-# GEMM of the MiniMax-M3.1 TP4 dense linears. The bf16-activation (fused quant) and folded modes are
-# not ported; the A operand is the (16, 16) code layout ``mxfp8_quant_shuffled`` writes.
+# GEMM of the MiniMax-M3.1 TP4 dense linears, on gemm_a8w8_blockscale's MXFP8 operands (the
+# bf16-activation / fused-quant and folded modes are not ported).
 """gfx950 MXFP8 x MXFP8 decode GEMM, one launch, no LDS staging of A or W:
 
     out[m, n] = sum_k A[m, k] * W[n, k]          (E4M3 codes, per-32 E8M0 scales, bf16 out)
 
-A comes in the same (16, 16) preshuffled layout as W (``mxfp8_quant_shuffled``), so one
-``buffer_load`` brings a contiguous 1 KB block of either operand into a wave; two blocks (K +0,
-+64) make one operand of ``v_mfma_scale_f32_16x16x128_f8f6f4``. A workgroup is ``KW`` K-waves
-over ``RT`` 16-row x ``NI`` 16-column tiles; the K-waves' fp32 partials are summed through LDS
-in wave order (deterministic) and stored as bf16.
-
-Layouts: A [RT*16, K] = shuffle_weight(A, (16, 16)); A_scale [ceil(M/32)*32, K/32] in
-shuffle_scale_a16w4 order; W / W_scale the same shuffles of the weight; OUT [M, N] bf16.
-An odd RT straddles the 32-row scale atoms: its scale dwords are re-paired to the even-parity
-layout the MFMA op_sel immediates assume (``repair_a_scale``).
+The operands of ``gemm_a8w8_blockscale``'s mxscale path with a 1x32 W scale: A [M, K] and its
+scales [M, K / 32] row-major, W [N, K] ``shuffle_weight(W, (16, 16))`` and its scales [N, K / 32]
+row-major; OUT [M, N] bf16. One ``buffer_load`` brings a contiguous 1 KB block of W (16 B of 16
+A rows) into a wave; two blocks (K +0, +64) make one operand of
+``v_mfma_scale_f32_16x16x128_f8f6f4``. A workgroup is ``KW`` K-waves over ``RT`` 16-row x ``NI``
+16-column tiles; the K-waves' fp32 partials are summed through LDS in wave order
+(deterministic) and stored as bf16.
 """
 
 import flydsl.compiler as flyc
@@ -214,14 +211,14 @@ def compile_mxfp8_gemm_decode(
     SW = KSTEPS // KW  # steps per K-wave (even: starts on a 256-K scale block)
     BM = 16 * RT  # rows per m-block
     NB = N // (16 * NI)
-    SCB = K // 256  # scale blocks (64 dwords) per 32-row / 32-column group
-    RP = max(1, RT // 2)  # 32-row scale groups per workgroup
-    if RT > 1 and RT % 2 == 1:
-        RP = (RT + 1) // 2  # the parity-straddling block needs one group more
-    # W scale dwords per step: one per 32-column group, or one per 16-column tile when
-    # NI is odd (a group can then straddle two workgroups: each tile shifts its half down)
+    RP = (
+        RT + 1
+    ) // 2  # 32-row scale pairs per workgroup (from the m-block's first row)
+    # W scale dwords per step: one per 32-column pair, or one per 16-column tile when NI
+    # is odd (a tile then uses half 0 of its dword)
     CP = NI if NI % 2 else NI // 2
-    LA_W, LA_A = _lookahead(SW, RT, NI, RP, CP)
+    # scales are held raw until packed: 4 dwords per 32-row / 32-column pair
+    LA_W, LA_A = _lookahead(SW, RT, NI, RP * 4, CP * 4)
     NA = SW * RT  # A blocks per K-wave
     assert 1 <= LA_W <= SW and 1 <= LA_A <= NA, (LA_W, LA_A, SW, RT)
     RED_SLOT = RT * NI * 64 * 16  # bytes parked per K-wave
@@ -297,14 +294,14 @@ def compile_mxfp8_gemm_decode(
         lane_off = q16 * 256 + l16 * 16  # a lane's 16 B inside a 1 KB block
         k_base = kwave * (SW * 2048)  # this K-wave's first block pair (bytes)
 
-        a_buf = _words(arg_a, n_mb * (BM * K))
+        a_buf = _words(arg_a, i32_m * K)
         w_buf = _words(arg_w, N * K)
         as_buf = _words(arg_as, a_scale_bytes)
-        ws_buf = _words(arg_ws, (N // 32) * SCB * 256)
+        ws_buf = _words(arg_ws, N * (K // 32))
         out_buf = _words(arg_out, i32_m * (N * 2))
         ld16 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), 32)
         ld16_w = fx.make_copy_atom(fx.rocdl.BufferCopy128b(w_cm), 32)
-        ld4 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 32)
+        ld8 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), 32)
         st8 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), 32)
 
         n16 = [nb * NI + ni for ni in range_constexpr(NI)]
@@ -312,78 +309,77 @@ def compile_mxfp8_gemm_decode(
         w_dw = [
             (n16[ni] * (16 * K) + k_base + lane_off) // 4 for ni in range_constexpr(NI)
         ]
+        # row-major codes: lane (q16, l16) -> row 16 * tile + l16, K bytes [16 * q16, +16)
+        # of a 64-K block
         a_dw = [
-            (r16[rt] * (16 * K) + k_base + lane_off) // 4 for rt in range_constexpr(RT)
+            ((r16[rt] * 16 + l16) * K + kwave * (SW * 128) + q16 * 16) // 4
+            for rt in range_constexpr(RT)
         ]
-        sc_lane = q16 * 16 + l16
-        sc_k = kwave * (SW // 2 * 64)  # this K-wave's first 256-K scale block (dwords)
+        # row-major scales [rows, K / 32]: per 32-row / 32-column pair p the dword of
+        # row / column 32 p + l16 at this K-wave's first 256-K block (+ 16 rows: the
+        # pair's other half)
+        sc_k = kwave * (SW * 4)  # bytes
+        as_dw = [
+            ((mb * BM + 32 * rp + l16) * (K // 32) + sc_k) // 4
+            for rp in range_constexpr(RP)
+        ]
         ws_dw = [
-            ((n16[cp if NI % 2 else 2 * cp] // 2) * SCB) * 64 + sc_k + sc_lane
+            ((n16[cp if NI % 2 else 2 * cp] * 16 + l16) * (K // 32) + sc_k) // 4
             for cp in range_constexpr(CP)
         ]
-        if const_expr(RT > 1 and RT % 2 == 1):
-            # odd RT: address the 32-row groups from the m-block's first tile rounded
-            # down to even (r16[0] // 2 floors); the parity mix below re-pairs them
-            # (const_expr: a bare if is rewritten to a dynamic scf.if whose branch
-            # assignments never bind in this scope -> as_dw NameError)
-            as_dw = [
-                ((r16[0] // 2 + rp) * SCB) * 64 + sc_k + sc_lane
-                for rp in range_constexpr(RP)
-            ]
-        else:
-            as_dw = [
-                ((r16[2 * rp] // 2) * SCB) * 64 + sc_k + sc_lane
-                for rp in range_constexpr(RP)
-            ]
-        a_par = r16[0] % 2 if RT > 1 and RT % 2 == 1 else None  # m-block parity
-        # a 16-column (row) tile of an odd count sits in either half of its 32 group:
-        # move its bytes (half, half + 2) down to (0, 2) and select half 0
-        w_shift = [(n16[ni] % 2) * 8 for ni in range_constexpr(NI)] if NI % 2 else None
-        a_shift = (r16[0] % 2) * 8 if RT == 1 else None
 
-        def load_pair(src, dw, s, nt):
+        def load_pair(src, dw, s, nt, step, half):
+            # a step's two 64-K blocks: 1 KB apart in W's (16, 16) layout, 64 B apart
+            # in a row-major A row (step / half in dwords)
             atom = ld16_w if const_expr(nt) else ld16
             return _pack8(
-                _load(atom, src, dw, 4, s * 512),
-                _load(atom, src, dw, 4, s * 512 + 256),
+                _load(atom, src, dw, 4, s * step),
+                _load(atom, src, dw, 4, s * step + half),
             )
 
-        def load_scales(src, dws, s, shift):
-            vals = [
-                fx.Int32(Vec(_load(ld4, src, dw, 1, (s // 2) * 64))[0]) for dw in dws
-            ]
-            if const_expr(shift is None):
-                return vals
-            if const_expr(isinstance(shift, list)):
-                return [v.shrui(sh) for v, sh in zip(vals, shift)]
-            return [v.shrui(shift) for v in vals]
+        def load_scales(src, dws, s, pair):
+            """Raw row-major scales of 256-K block s // 2: per dword address the 8 K-group
+            bytes (two dwords: step 0's groups, step 1's) of the row / column and, with
+            ``pair``, of the one 16 below (the 32 pair's other half)."""
+            out = []
+            for dw in dws:
+                halves = []
+                for hi in range_constexpr(2 if pair else 1):
+                    v = Vec(_load(ld8, src, dw + hi * (4 * (K // 32)), 2, (s // 2) * 2))
+                    halves.append((fx.Int32(v[0]), fx.Int32(v[1])))
+                out.append(halves)
+            return out
 
-        def repair_a_scale(vals, p):
-            """Odd RT: re-pair scale dword p to the even-parity layout the MFMA immediates
-            assume -- dword p must carry block tiles 2p (bytes 0/2) and 2p+1 (bytes 1/3).
-            An odd-parity block shifts every atom by one half: bytes 0/2 come from half 1
-            of group p, bytes 1/3 from half 0 of group p+1 (the last pair's byte 1/3 name a
-            tile past the block and are never consumed). Called at the dword's first MFMA,
-            not at its load, so the load keeps its full look-ahead (VMLEAD)."""
-            nxt = vals[p + 1] if p + 1 < RP else vals[p]
-            return (a_par == 1).select(
-                (vals[p].shrui(fx.Int32(8)) & fx.Int32(0x00FF00FF))
-                | ((nxt & fx.Int32(0x00FF00FF)) << 8),
-                vals[p],
+        def pack_scale(raw):
+            """A scale dword in the layout the MFMA op_sel immediates address: bytes (step
+            0, half 0), (step 0, half 1), (step 1, half 0), (step 1, half 1), each the byte
+            of this lane's K quad (q16). Packed at first use, so the raw loads keep their
+            look-ahead."""
+            (lo0, lo1), (hi0, hi1) = raw if len(raw) == 2 else (raw[0], raw[0])
+            sh = q16 * 8
+            m8 = fx.Int32(0xFF)
+            return (
+                (lo0.shrui(sh) & m8)
+                | ((hi0.shrui(sh) & m8) << 8)
+                | ((lo1.shrui(sh) & m8) << 16)
+                | (hi1.shrui(sh) << 24)
             )
 
         def load_w_step(s):
-            bb = [load_pair(w_buf, w_dw[ni], s, True) for ni in range_constexpr(NI)]
+            bb = [
+                load_pair(w_buf, w_dw[ni], s, True, 512, 256)
+                for ni in range_constexpr(NI)
+            ]
             if const_expr(s % 2 == 0):
                 return bb, (
-                    load_scales(ws_buf, ws_dw, s, w_shift),
-                    load_scales(as_buf, as_dw, s, a_shift),
+                    load_scales(ws_buf, ws_dw, s, NI % 2 == 0),
+                    load_scales(as_buf, as_dw, s, True),
                 )
             return bb, None
 
         def load_a(t):
             rt, s = t % RT, t // RT  # block t: row tile, step
-            return load_pair(a_buf, a_dw[rt], s, False)
+            return load_pair(a_buf, a_dw[rt], s, False, 32, 16)
 
         # Both operands run ahead of the MFMAs: W by LA_W steps, A by LA_A (step, row
         # tile) blocks in the order the MFMAs consume them; with everything in flight
@@ -429,23 +425,25 @@ def compile_mxfp8_gemm_decode(
                 w_q[s + LA_W] = load_w_step(s + LA_W)
             bb, sc = w_q[s]
             if const_expr(s % 2 == 0):
-                sw, sa = sc
-                if const_expr(RT > 1 and RT % 2 == 1):
-                    sa_raw, sa = sa, [None] * RP  # repaired at first use (both steps)
+                sw_raw, sa_raw = sc
+                sw, sa = [None] * CP, [None] * RP  # packed at first use (both steps)
             for rt in range_constexpr(RT):
                 t = s * RT + rt
                 if const_expr(t + LA_A < NA):
                     a_q[t + LA_A] = load_a(t + LA_A)
-                if const_expr(RT > 1 and RT % 2 == 1 and sa[rt // 2] is None):
-                    sa[rt // 2] = repair_a_scale(sa_raw, rt // 2)
+                if const_expr(sa[rt // 2] is None):
+                    sa[rt // 2] = pack_scale(sa_raw[rt // 2])
                 a_op, sa_v = a_q[t], sa[rt // 2]
                 a_q[t] = None
                 for ni in range_constexpr(NI):
+                    c = ni if NI % 2 else ni // 2
+                    if const_expr(sw[c] is None):
+                        sw[c] = pack_scale(sw_raw[c])
                     acc[rt][ni] = _mfma(
                         bb[ni],
                         a_op,
                         acc[rt][ni],
-                        sw[ni if NI % 2 else ni // 2],
+                        sw[c],
                         sa_v,
                         0 if NI % 2 else ni % 2,
                         rt % 2,

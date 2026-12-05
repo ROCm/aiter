@@ -579,11 +579,12 @@ def run_gemm_a8w8_mxfp8_gfx950(
     padding): the kernel stages them through LDS itself. w_scale is
     [N, K // 32] for a 1x32 ``w_scale_block`` or [N // 32, K // 32] for 32x32;
     None reads the block off its shape. ``kernel_name`` is a tuned
-    row's mxpsh, 8-wave or 4-wave kernelName, else the heuristic picks an mxpsh tile.
+    row's mxpsh, 8-wave, 4-wave or decode kernelName, else the heuristic picks an mxpsh tile.
     """
     from ..gemm_op_common import mxscale_w_scale_block
     from .gemm_a8w8_mxfp8_4wave import NAME_PREFIX as MXFP8_4WAVE_PREFIX
     from .gemm_a8w8_mxfp8_8wave import NAME_PREFIX as MXFP8_8WAVE_PREFIX
+    from .gemm_a8w8_mxfp8_decode import NAME_PREFIX as MXFP8_DECODE_PREFIX
     from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import parse_kernel_name
 
     if w_scale_block is None:
@@ -616,6 +617,25 @@ def run_gemm_a8w8_mxfp8_gfx950(
         # The 4-wave kernel writes bf16, reads 1x32 / 32x32 w_scales and takes the shapes of
         # ``fits_shape``; any other call runs the mxpsh heuristic tile for this (tuned)
         # shape instead.
+        kernel_name = None
+    elif kernel_name is not None and kernel_name.startswith(f"{MXFP8_DECODE_PREFIX}_"):
+        from .gemm_a8w8_mxfp8_decode import fits_shape as fits_decode
+        from .gemm_a8w8_mxfp8_decode import parse_kernel_name as parse_decode
+
+        # bf16 out, 1x32 w_scale, the tile's shapes; any other call (a padded-M lookup
+        # included) runs the mxpsh heuristic tile for this (tuned) shape instead.
+        cfg = parse_decode(kernel_name)
+        if (
+            Out.dtype == torch.bfloat16
+            and w_scale_block == "1x32"
+            and cfg is not None
+            and fits_decode(cfg, int(XQ.shape[0]), int(WQ.shape[0]), int(XQ.shape[1]))
+        ):
+            from .gemm_a8w8_mxfp8_decode import run_gemm_a8w8_mxfp8_decode
+
+            return run_gemm_a8w8_mxfp8_decode(
+                XQ, WQ, x_scale, w_scale, Out, kernel_name
+            )
         kernel_name = None
     elif kernel_name is not None and kernel_name.startswith(f"{MXFP8_8WAVE_PREFIX}_"):
         if Out.dtype == torch.bfloat16:

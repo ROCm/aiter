@@ -641,6 +641,49 @@ kernels_list_4wave = {
 
 
 # ===========================================================================
+# decode mxfp8 (gemm_a8w8_mxfp8_decode): K-wave tiles of up to 128 x 128, 1x32 w scales
+# ===========================================================================
+
+from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import fits_shape as fits_shape_decode_raw
+from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import make_kernel_name as make_decode_name
+
+# Ids past the mxpsh XCD seeds (7M), disjoint from every other pipeline's range.
+KERNEL_ID_BASE_DECODE = 8_000_000
+
+
+@dataclass
+class DecodeKernelInstance:
+    tile_m: int
+    tile_n: int
+    kw: int
+    w_cm: int
+    split_k: int = 1
+
+    @property
+    def name(self) -> str:
+        return make_decode_name(self.tile_m, self.tile_n, self.kw, self.w_cm)
+
+
+def fits_shape_decode(ki: DecodeKernelInstance, M: int, N: int, K: int) -> bool:
+    # decode rows: from one m-block of up to 16 rows of padding to four m-blocks
+    return M <= 4 * ki.tile_m < 4 * (M + 16) and fits_shape_decode_raw(
+        vars(ki), M, N, K
+    )
+
+
+kernels_list_decode = {
+    KERNEL_ID_BASE_DECODE + i: DecodeKernelInstance(tm, tn, kw, cm)
+    for i, (tm, tn, kw, cm) in enumerate(
+        (tm, tn, kw, cm)
+        for tm in range(16, 129, 16)
+        for tn in (32, 48, 64, 80, 96)
+        for kw in (1, 2, 3, 4)
+        for cm in (2,)
+    )
+}
+
+
+# ===========================================================================
 # gemm_a8w8_mxfp8_bpreshuffle (gfx950): the pipelines its tuner iterates
 # ===========================================================================
 
@@ -725,6 +768,7 @@ MXFP8_ROW_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row),
     Pipeline("8wave", kernels_list_8wave, fits_shape_8wave),
     Pipeline("4wave", kernels_list_4wave, fits_shape_4wave),
+    Pipeline("decode", kernels_list_decode, fits_shape_decode),
 )
 # The same kernels (and kernelNames) on a 32x32 w_scale, and on the blockscale
 # pair (1x128 column-major x_scale, 128x128 w_scale).

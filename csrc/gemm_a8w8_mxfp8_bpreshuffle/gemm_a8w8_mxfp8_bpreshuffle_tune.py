@@ -760,9 +760,18 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
             "and requires --mxscale_table and 128x128. "
             "Prebuild COs with csrc/opus_gemm/gen_co/build_co.py --arch gfx950.",
         )
+        self.parser.add_argument(
+            "--pipelines",
+            default="",
+            help="gfx950: time only these comma-separated pipelines (mxpsh, 8wave, "
+            "4wave, decode; no bmm / seed re-timing), e.g. a new backend's candidates "
+            "against the tuned rows with --compare --update_improved.",
+        )
 
     def pre_process(self, args):
         self._mxscale_table = args.mxscale_table
+        if args.pipelines:
+            args.pipelines = set(args.pipelines.split(","))
         if self._mxscale_table and args.tune_file == TUNED_FILE:
             args.tune_file = MXSCALE_TUNED_FILE
         if args.libtype == "opus" and not self._mxscale_table:
@@ -1018,13 +1027,17 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
                     (kernel_id, ki)
                     for pipe in PIPELINES_BY_W_SCALE_BLOCK[block]
                     for kernel_id, ki in pipe.kernels_list.items()
-                    if args.libtype != "opus" and pipe.fits(ki, M, N, K)
+                    if args.libtype != "opus"
+                    and (not args.pipelines or pipe.name in args.pipelines)
+                    and pipe.fits(ki, M, N, K)
                 ]
             )
             run_fn = run_gemm_flydsl_gfx1250 if gfx == "gfx1250" else run_gemm_flydsl
             runs = [(kernel_id, ki.split_k, ki.name, run_fn) for kernel_id, ki in cands]
             near = None
-            if self._mxscale_table and gfx == "gfx950" and args.libtype != "opus":
+            if args.pipelines:
+                pass
+            elif self._mxscale_table and gfx == "gfx950" and args.libtype != "opus":
                 near = [
                     name
                     for mm, name in seeds.get((N, K, block), ())
@@ -1044,7 +1057,7 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
 
                     splits = parse_bmm_kernel_name(name)["splits"]
                     runs.append((KERNEL_ID_BASE_BMM + j, splits, name, run_bmm_flydsl))
-            if mxpsh_seeds:
+            if mxpsh_seeds and not args.pipelines:
                 from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
                     parse_kernel_name,
                 )
