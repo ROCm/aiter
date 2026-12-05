@@ -22,7 +22,14 @@ sweep ends in a markdown table:
   every kernel the engine's own ``cfgs_for`` says the window selects.
 * ``test_quick_allreduce_edge_inputs`` -- payloads that land on the group
   scale's edge cases, sums above E4M3's old ceiling of 480 on every rank, and
-  degenerate groups that must stay finite.
+  degenerate groups that must stay finite, and ``-Inf``/``+Inf``/NaN inputs,
+  which a Lamport build must return from rather than spin on (completion only).
+  ``BOUNDARY_FILL`` rows hold the Lamport sentinel's collision inputs in bands
+  of rows (``+Inf``, ``-Inf``, the all-ones NaN, zeros, a constant at each
+  end of the code range, and 0.99 with one -1.0 per group, which leaves the
+  other half of the group with INT4's top code in every nibble) next to
+  ordinary ones: the call must return, every
+  rank must hold the same bits, and the finite rows must still be accurate.
 * ``test_quick_allreduce_divisor`` -- the mesh's shared divisor at TP8: an
   outlier fill must reach the SQNR floor at divisor 1 (the E5M2 scale does not
   clip it) and lose at most ``DIVISOR_MAX_LOSS_DB`` at divisor 8, and a
@@ -32,6 +39,19 @@ sweep ends in a markdown table:
   bit-identical to the fp32 reference, which separates a chunk-addressing or
   flag-protocol bug from a codec one. Run through each production schedule's
   ladder on the shipping payloads, so it covers the geometry that ships.
+* ``test_quick_allreduce_hier_local`` -- where the GPUs split into two groups
+  and production runs the hierarchical schedule: every pairing of its local
+  laps, on the fp16 wire, on the default codecs, and back to back.
+* ``test_quick_allreduce_hier_forced`` -- elsewhere (xGMI), a minimal
+  hierarchical sweep, the split forced through
+  ``AITER_FLY_AR_GROUPS`` in every rank (``FORCED_HIER_CASES``) on the ladder
+  of ``HIER_TEST_LADDER_CELL``. Each row also checks that the engine was built
+  on the forced groups.
+* ``test_quick_allreduce_lamport_finegrained`` -- the mesh on the Lamport
+  handshake and a fine-grained inbox at the world sizes where that ships
+  (gfx950/PCIe TP4 and TP8), on any host: the fp16 wire on a pinned
+  geometry, and the PCIe ladder itself (its knobs and blocks) back to back
+  and on the boundary fill.
 
 ``--extended`` adds what production never selects: the legacy fixed shipping
 shapes; ``test_quick_allreduce`` again, as a second table, with ``block``
@@ -175,25 +195,28 @@ from aiter.ops.flydsl.allreduce_policy import (
     SUPPORTED_ARCHS,
     SUPPORTED_BLOCKS,
     SUPPORTED_WORLDS,
+    MeshKnobs,
     TwoShotRung,
+    hier_st_ladder,
     mesh_st_ladder,
     ring_st_ladder,
 )
-from aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh import (
-    DEFAULT_DIVISOR,
-    clamp_grid_cap,
-)
+from aiter.ops.flydsl.comm_collectives_host_shared import clamp_grid_cap
+from aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh import DEFAULT_DIVISOR
 from aiter.ops.flydsl.kernels.comm.transport import (
     ATOMS,
     has_release_fence,
 )
 from aiter.ops.flydsl.quick_allreduce import (
+    _engine_sort_key,
     batches_publishes,
     resolve_inbox_flags,
 )
 
 ARCH = get_gfx()
-ALGORITHMS = ("mesh", "ring")
+ALGORITHMS = ("mesh", "ring", "hier")
+# The schedules that have a fused all-reduce + RMSNorm build.
+FUSED_ALGORITHMS = ("mesh", "ring")
 
 # One SQNR floor for both schedules, in their shipping configuration.
 #
@@ -205,6 +228,7 @@ ALGORITHMS = ("mesh", "ring")
 # ~21 dB, so anything below 18.0 is a regression, not a known cost of the
 # schedule.
 SQNR_MIN_DB = 18.0
+HIER_SQNR_MIN_DB = SQNR_MIN_DB
 
 # INT4 at TP8 on the ring is still a supported configuration -- pinning both
 # laps reaches it -- and is held to what it actually delivers, not to the
@@ -287,6 +311,25 @@ LEGACY_SHAPES_PER_WORLD_SIZE = {
 OUTLIER_DIVISOR = 8.0
 DIVISOR_MAX_LOSS_DB = 1.0
 
+# The fused two-shot routes a platform ships, ``(arch, link, tp)`` -> algorithms
+# with a fused window. Spelled out, not read from the policy, so a regression
+# that empties a window fails ``test_quick_allreduce_rmsnorm_shipped`` instead
+# of leaving its walk empty and the row skipped.
+FUSED_SHIPPED_ROUTES = {
+    ("gfx942", "xgmi", 2): ("mesh",),
+    ("gfx942", "xgmi", 4): ("mesh",),
+    ("gfx942", "xgmi", 8): ("mesh",),
+    ("gfx950", "xgmi", 2): ("ring",),
+    ("gfx950", "xgmi", 4): ("mesh",),
+    ("gfx950", "xgmi", 8): ("mesh",),
+    ("gfx950", "pcie", 2): ("ring",),
+    ("gfx950", "pcie", 4): ("mesh", "ring"),
+    ("gfx950", "pcie", 8): ("mesh",),
+}
+
+# The fill that holds the Lamport sentinel's collision inputs; see ``_make_inp``.
+BOUNDARY_FILL = "sentinel_boundary"
+
 # (tp, algorithm, tokens, hidden, fill).
 EDGE_CASES = (
     (2, "mesh", 16, 1024, "pos_underflow"),
@@ -297,6 +340,19 @@ EDGE_CASES = (
     (2, "mesh", 16, 1024, "zeros"),
     (2, "mesh", 512, 5120, "degenerate"),
     (8, "ring", 512, 5120, "degenerate"),
+    (8, "hier", 512, 5120, "large_every_rank"),
+    (8, "hier", 512, 5120, "degenerate"),
+    (2, "mesh", 16, 1024, "neg_inf"),
+    (2, "mesh", 16, 1024, "inf_mix"),
+    (8, "mesh", 512, 5120, "neg_inf"),
+    (8, "ring", 512, 5120, "neg_inf"),
+    (8, "ring", 512, 5120, "inf_mix"),
+    (8, "hier", 512, 5120, "neg_inf"),
+    # 333 rows of 7168: a partial last tile at every block.
+    (2, "mesh", 333, 7168, BOUNDARY_FILL),
+    (4, "mesh", 333, 7168, BOUNDARY_FILL),
+    (8, "mesh", 333, 7168, BOUNDARY_FILL),
+    (8, "hier", 333, 7168, BOUNDARY_FILL),
 )
 
 # (tp, algorithm, tokens, hidden, rs_codec, ag_codec). ``--extended`` only:
@@ -360,6 +416,74 @@ TRANSPORT_CASES = (
 )
 TRANSPORT_GRID_CAP = 64
 
+# The hierarchical schedule's local laps, ``(local_rs, local_ag)``, each pinned
+# on every rung. Whatever the ladder picks, every pairing runs where the GPUs
+# split into two groups: on the fp16 wire through each geometry of
+# ``HIER_LOCAL_TRANSPORT``, on its default codecs at ``HIER_LOCAL_SHAPES``
+# through the shipping ladder, and back to back under rank skew.
+HIER_LOCAL_PAIRS = tuple((rs, ag) for rs in ("mesh", "ring") for ag in ("mesh", "ring"))
+# (tokens, hidden, super_tile, block): under one tile, a partial tile at ST 1,
+# a partial super-tile group at ST 8, and several groups per block at ST 32.
+HIER_LOCAL_TRANSPORT = (
+    (8, 1024, 1, 256),
+    (333, 7168, 1, 256),
+    (1031, 7168, 8, 512),
+    (4097, 7168, 32, 512),
+)
+HIER_LOCAL_SHAPES = ((64, 7168), (1024, 7168), (8192, 7168))
+
+# The hierarchical schedule where the GPUs do not split (xGMI), a minimal
+# sweep with the split forced through ``AITER_FLY_AR_GROUPS``:
+# ``(tp, split, check, local, super_tile, block, tokens, hidden,
+# inbox_memory)``. *split* is ``"halves"`` (``0..G-1`` and ``G..2G-1``, or the
+# exported value when it holds ``tp`` ranks) or ``"interleaved"`` (even and odd
+# ranks). The exact rows pin the fp16 wire and a geometry; ``local`` is the
+# pinned ``(local_rs, local_ag)``. The ``normal`` and ``run_ahead`` rows run
+# ``HIER_TEST_LADDER_CELL``'s ladder at its default codecs: 14 MiB on its
+# mesh/mesh ST=8 rung and 28 MiB on its ring/ring INT5 rung. One runs back
+# to back on a fine-grained inbox, the late re-arm's reason. The ``graph`` row
+# is a ``normal`` one replayed in a CUDA graph, as production serves it. The
+# ``boundary`` rows run ``BOUNDARY_FILL`` on the ladder, on both inbox types,
+# and on the fp16 wire.
+FORCED_HIER_CASES = (
+    (8, "halves", "exact", ("mesh", "mesh"), 8, 512, 1031, 7168, None),
+    (8, "halves", "exact", ("ring", "ring"), 8, 512, 1031, 7168, None),
+    (8, "halves", "normal", None, None, None, 1024, 7168, None),
+    (8, "halves", "normal", None, None, None, 2048, 7168, None),
+    (8, "halves", "graph", None, None, None, 1024, 7168, None),
+    (8, "halves", "run_ahead", None, None, None, *RUN_AHEAD_SHAPE, None),
+    (8, "interleaved", "exact", ("mesh", "ring"), 1, 256, 333, 7168, None),
+    (4, "halves", "exact", ("ring", "mesh"), 8, 512, 1031, 7168, None),
+    (8, "halves", "run_ahead", None, None, None, *RUN_AHEAD_SHAPE, "finegrained"),
+    (8, "halves", "boundary", None, None, None, 333, 7168, None),
+    (8, "halves", "boundary", None, None, None, 333, 7168, "finegrained"),
+    (8, "halves", "boundary", ("mesh", "ring"), 8, 512, 333, 7168, None),
+    (4, "halves", "boundary", ("ring", "mesh"), 8, 512, 333, 7168, None),
+)
+
+# The mesh on the Lamport handshake and a fine-grained inbox, where it re-arms
+# a round late (``lamport_defers_rearm``). That combination ships on PCIe at
+# TP4 and TP8 (``default_inbox_memory``), and these rows run it on any host:
+# ``(tp, check, super_tile, block, tokens, hidden)``. With a geometry, the row
+# pins it on the fp16 wire at the default knobs; 1031 rows leave every block
+# several super-tile groups and a partial last one, so the inbox buffers
+# rotate more than once per call. Without one, the row runs the gfx950/PCIe
+# ladder as shipped, its knobs and blocks included. ``exact`` is bit-identical
+# to the fp32 reference, ``run_ahead`` runs back to back under rank skew, and
+# ``boundary`` is ``BOUNDARY_FILL``. The ring ships Lamport only at TP2, on
+# an uncached inbox, so it has no row here.
+LAMPORT_FINEGRAINED_LINK = "pcie"
+LAMPORT_FINEGRAINED_CASES = tuple(
+    (tp, *case)
+    for tp in (4, 8)
+    for case in (
+        ("exact", 4, 256, 1031, 7168),
+        ("boundary", 4, 256, 333, 7168),
+        ("run_ahead", None, None, *RUN_AHEAD_SHAPE),
+        ("boundary", None, None, 333, 7168),
+    )
+)
+
 # (tp, algorithm, tokens, hidden, block): the shipping INT4 ladder with
 # ``block`` overridden on every rung. ``--extended`` only: no production rung
 # uses most of these widths.
@@ -400,7 +524,39 @@ _FILLS = (
     "overflow_512",
     "large_every_rank",
     "zeros",
+    "neg_inf",
+    "inf_mix",
+    BOUNDARY_FILL,
 )
+
+# ``BOUNDARY_FILL``'s bands of rows, in a cycle: what each row holds on every
+# rank. A row is a whole number of 16-value scale groups, so a group is all of
+# one kind.
+BOUNDARY_BANDS = (
+    "pos_inf",
+    "neg_inf",
+    "nan",
+    "zeros",
+    "pos",
+    "neg",
+    "nibble_lo",
+    "nibble_hi",
+    "normal",
+    "normal",
+)
+BOUNDARY_VALUE = 0.5
+# The ``nibble_*`` bands: every value but one per 16-value group is
+# ``NIBBLE_VALUE``, and that one is ``NIBBLE_EXTREME``, the group's bottom, in
+# the first (``nibble_lo``) or the second (``nibble_hi``) half of the group. The
+# half without it quantizes to the top code in all eight nibbles, which is the
+# one INT4 packet word that equals the sentinel.
+NIBBLE_VALUE = 0.99
+NIBBLE_EXTREME = -1.0
+NIBBLE_GROUP = 16
+
+# Fills with Inf or NaN. Only completion is asserted: a Lamport build must not
+# spin on a scale dword that four -Inf pairs make equal to the sentinel.
+NON_FINITE_FILLS = ("neg_inf", "inf_mix")
 
 
 def _make_inp(
@@ -447,6 +603,50 @@ def _make_inp(
             "zeros": 0.0,
         }[fill]
         return torch.full(shape, val, device=device, dtype=torch.bfloat16)
+    elif fill == "neg_inf":
+        # Every pair extremum is -Inf, so every scale byte is the overflow byte
+        # and every scale dword four of them.
+        return torch.full(shape, float("-inf"), device=device, dtype=torch.bfloat16)
+    elif fill == "inf_mix":
+        # -Inf, +Inf, NaN and a finite value in turn: every 16-value pair holds
+        # a -Inf, and the +Inf and NaN take the other overflow paths.
+        src = torch.randn(shape, generator=gen, dtype=torch.float32) * 0.1
+        flat = src.view(-1)
+        flat[0::4] = float("-inf")
+        flat[1::4] = float("inf")
+        flat[2::4] = float("nan")
+    elif fill == BOUNDARY_FILL:
+        # The inputs a packet word can meet the Lamport sentinel (all ones)
+        # on, a band of rows each (``BOUNDARY_BANDS``): both infinities, whose
+        # scale byte is the overflow byte; the NaN whose bf16 bits are all
+        # ones, which the fp16 wire would pass through as the sentinel itself;
+        # zero groups; constant groups, where every value is its group's
+        # extremum, so every code of a packet word is the top or the bottom
+        # one; and groups with one bottom value, whose other half is all top
+        # codes (the INT4 nibble word). Ordinary rows sit next to them and must
+        # come out as usual.
+        src = torch.randn(shape, generator=gen, dtype=torch.float32) * 0.1
+        out = src.to(torch.bfloat16)
+        fills = {
+            "pos_inf": float("inf"),
+            "neg_inf": float("-inf"),
+            "zeros": 0.0,
+            "pos": BOUNDARY_VALUE,
+            "neg": -BOUNDARY_VALUE,
+        }
+        for band, kind in enumerate(BOUNDARY_BANDS):
+            rows = slice(band, None, len(BOUNDARY_BANDS))
+            if kind == "nan":
+                out.view(torch.int16)[rows] = -1  # 0xFFFF
+            elif kind.startswith("nibble"):
+                groups = out[rows].view(-1, hidden // NIBBLE_GROUP, NIBBLE_GROUP)
+                groups[:] = NIBBLE_VALUE
+                groups[:, :, 0 if kind == "nibble_lo" else NIBBLE_GROUP // 2] = (
+                    NIBBLE_EXTREME
+                )
+            elif kind != "normal":
+                out[rows] = fills[kind]
+        return out.to(device)
     else:
         raise ValueError(f"unknown fill {fill!r}; expected one of {_FILLS}")
     return src.to(device=device, dtype=torch.bfloat16)
@@ -461,19 +661,77 @@ def _num_tiles(nbytes: int, block: int) -> int:
     return max(1, (nbytes + tile - 1) // tile)
 
 
+# The hierarchical ladder of a platform with none in production -- every
+# xGMI host, whose GPUs do not split into groups -- for the sweep that forces
+# a split with ``AITER_FLY_AR_GROUPS`` (``FORCED_HIER_CASES``): the shipped
+# gfx950 PCIe TP8 rungs.
+HIER_TEST_LADDER_CELL = ("gfx950", "pcie", 8)
+
+
 def _ladder(algorithm: str, world_size: int, link: str) -> tuple:
     if algorithm == "mesh":
         return mesh_st_ladder(world_size=world_size, link=link)
+    if algorithm == "hier":
+        if not _has_hier_ladder(world_size, link):
+            return fly_policy.HIER_ST_LADDER[HIER_TEST_LADDER_CELL]
+        return hier_st_ladder(world_size=world_size, link=link)
     return ring_st_ladder(world_size=world_size, link=link)
 
 
-def _ships(world_size: int, algorithm: str, link: str) -> bool:
+def _has_hier_ladder(world_size: int, link: str) -> bool:
+    """Whether production has a hierarchical ladder for this host."""
+    return (ARCH, link, int(world_size)) in fly_policy.HIER_ST_LADDER
+
+
+def _host_groups(world_size: int):
+    """The two socket groups the first *world_size* GPUs split into, as
+    production dispatch would find them (``AITER_FLY_AR_GROUPS`` first), or
+    None when they do not split into two. As in ``probe_peer_topology``, an
+    ``AITER_FLY_AR_GROUPS`` that does not hold *world_size* ranks is ignored."""
+    from aiter.ops.flydsl import comm_collectives_host_shared as H
+
+    groups = _env_groups(world_size)
+    if groups is None:
+        nodes = [H.kfd_node_of_device(i) for i in range(int(world_size))]
+        weights = None if None in nodes else H.kfd_link_weights(nodes)
+        groups = None if weights is None else H.socket_groups(weights)
+    return groups if groups is not None and len(groups) == 2 else None
+
+
+def _env_groups(world_size: int):
+    """``AITER_FLY_AR_GROUPS`` parsed for *world_size* ranks, or None when it
+    is unset or holds another number of ranks."""
+    from aiter.ops.flydsl import comm_collectives_host_shared as H
+
+    text = os.environ.get(H.GROUPS_ENV, "").strip()
+    if not text:
+        return None
+    try:
+        return H.parse_groups_env(text, world_size)
+    except ValueError:
+        return None
+
+
+def _policy(world_size: int, link: str):
+    """The plain policy production dispatch runs on this host: the table row
+    with its overrides, and the hierarchical window on when the GPUs split."""
+    policy = fly_policy.resolve_family_policy(world_size=world_size, link=link)
+    return policy.with_topology(hierarchical=_host_groups(world_size) is not None)
+
+
+def _ships(world_size: int, algorithm: str, link: str, fused: bool = False) -> bool:
     """Whether production has a ladder for algorithm at world_size on this
-    host. A schedule without one is never built, so nothing that runs the
-    shipped ladder sweeps it. The pinned-ladder transport cases still run its
-    kernel."""
-    table = fly_policy.LADDERS[fly_policy.AllReduceAlgorithm(algorithm)]
-    return (ARCH, link, int(world_size)) in table
+    host, a fused one (any width) when *fused*. A schedule without one is never
+    built, so nothing that runs the shipped ladder sweeps it. The pinned-ladder
+    transport cases still run its kernel. The hierarchical schedule also needs
+    the GPUs to split."""
+    if algorithm == "hier" and _host_groups(world_size) is None:
+        return False
+    return fly_policy._has_ladder(
+        fly_policy.AllReduceAlgorithm(algorithm),
+        (ARCH, link, int(world_size)),
+        fused=fused,
+    )
 
 
 def _expected_cfg(
@@ -483,8 +741,9 @@ def _expected_cfg(
     batched: bool,
     grid_by_cfg: dict[tuple, int],
     block: int | None = None,
-) -> tuple[int, int]:
-    """Mirror of ``FlyQuickAllReduce._pick_cfg``: the ``(super_tile, block)``
+) -> tuple:
+    """Mirror of ``FlyQuickAllReduce._pick_cfg``: the engine key,
+    ``(super_tile, block)`` plus a hierarchical rung's local schedules, of the
     kernel an engine with no super-tile pinned runs *nbytes* on. *block* is the
     override the engine was built with, ``None`` for the rung's own.
 
@@ -499,17 +758,19 @@ def _expected_cfg(
     caps: the host reduces them to the measured resident workgroups per CU,
     and the clamped value is what the selection compares against.
     """
-    want, b = 1, None
+    key = ladder[0].engine_key
     for rung in ladder:
         if nbytes >= rung.min_bytes:
-            want, b = rung.super_tile, rung.block
-    b = b if block is None else block
+            key = rung.engine_key
+    if block is not None:
+        key = (key[0], block, *key[2:])
+    want, b = key[0], key[1]
     if want == 1:
-        return 1, b
+        return key
     tiles = _num_tiles(nbytes, b)
     if batched:
-        return (want if tiles >= want else 1), b
-    return (want if tiles > grid_by_cfg[(want, b)] else 1), b
+        return (want if tiles >= want else 1, *key[1:])
+    return (want if tiles > grid_by_cfg[key] else 1, *key[1:])
 
 
 def _expected_st(
@@ -545,7 +806,7 @@ def _rung_grids(world_size: int, ladder: tuple) -> dict[tuple, int]:
     grids = {}
     for rung in ladder:
         grids.setdefault(
-            (rung.super_tile, rung.block),
+            rung.engine_key,
             clamp_grid_cap(
                 rung.grid_cap,
                 arch=ARCH,
@@ -553,6 +814,7 @@ def _rung_grids(world_size: int, ladder: tuple) -> dict[tuple, int]:
                 super_tile=rung.super_tile,
                 cu_count=cu_count,
                 block=rung.block,
+                handshake=rung.handshake,
             ),
         )
     return grids
@@ -562,7 +824,7 @@ def _kernel_payloads(
     world_size: int, algorithm: str, link: str, lo: int, hi: int
 ) -> dict[tuple, int]:
     """Smallest whole-row payload in ``lo..hi`` bytes (inclusive) that selects
-    each ``(super_tile, block)`` kernel the shipping engine can run there.
+    each kernel (engine key) the shipping engine can run there.
 
     Within one rung the choice is a fixed kernel, or the rung's super-tile
     once the tile count crosses a threshold and its ST=1 fallback below it, so
@@ -582,7 +844,7 @@ def _kernel_payloads(
         if st > 1:
             # The first payload with a whole super-tile when batched, and with
             # more tiles than blocks when not.
-            tiles = st - 1 if batched else grids[(st, b)]
+            tiles = st - 1 if batched else grids[rung.engine_key]
             probes.append(tiles * _tile_bytes(b) + 1)
         for probe in probes:
             nbytes = -(-max(probe, start) // _ROW_BYTES) * _ROW_BYTES
@@ -605,7 +867,7 @@ def _ship_payloads(
     at ``TOP_PAYLOAD_BYTES``) for a production-scale timing row. The window
     comes back so the run can check that kernel list against the engine's own.
     """
-    policy = fly_policy.resolve_family_policy(world_size=world_size, link=link)
+    policy = _policy(world_size, link)
     window = policy.window(fly_policy.AllReduceAlgorithm(algorithm), quantized=True)
     if window is not None:
         lo, hi = window.inclusive_range()
@@ -620,13 +882,14 @@ def _ship_payloads(
         for alg in (
             fly_policy.AllReduceAlgorithm.TwoShotMesh,
             fly_policy.AllReduceAlgorithm.TwoShotRing,
+            fly_policy.AllReduceAlgorithm.TwoShotHierarchical,
         )
         if (w := policy.window(alg, quantized=True)) is not None
     ]
     lo = min((w.min for w in quant), default=0)
     by_cfg = _kernel_payloads(world_size, algorithm, link, lo, MAX_PAYLOAD_BYTES)
     first = _ladder(algorithm, world_size, link)[0]
-    return [by_cfg.get((first.super_tile, first.block), min(by_cfg.values()))], None
+    return [by_cfg.get(first.engine_key, min(by_cfg.values()))], None
 
 
 def _run_ahead_shape(window: tuple[int, int] | None) -> tuple[int, int]:
@@ -737,6 +1000,24 @@ def _metrics(
     }
 
 
+def _boundary_metrics(out: torch.Tensor, ref: torch.Tensor) -> dict:
+    """``BOUNDARY_FILL``'s own metrics: the SQNR over the rows whose reference
+    is finite, and the largest magnitude a zero row came out with."""
+    got = out.to(torch.float32)
+    kinds = [BOUNDARY_BANDS[r % len(BOUNDARY_BANDS)] for r in range(out.shape[0])]
+    finite = torch.tensor(
+        [k not in ("pos_inf", "neg_inf", "nan") for k in kinds], device=out.device
+    )
+    zeros = torch.tensor([k == "zeros" for k in kinds], device=out.device)
+    return {
+        "finite_sqnr_db": _sqnr_db(got[finite], ref[finite]),
+        "finite_rows_ok": bool(torch.isfinite(got[finite]).all().item()),
+        "zero_row_max_abs": (
+            float(got[zeros].abs().max().item()) if zeros.any() else 0.0
+        ),
+    }
+
+
 def _worst(a: dict, b: dict) -> dict:
     """Per-field worst of two metric dicts, for a row checked several times."""
     out = dict(a)
@@ -779,19 +1060,38 @@ def _test_ladder(
     super_tile: int | None = None,
     grid_cap: int | None = None,
     block: int | None = None,
+    handshake: str | None = None,
+    tuning=None,
 ) -> tuple:
     """The ladder of a test engine, from the knobs this test pins: the
     production ladder, with *super_tile* and *block* overriding and *grid_cap*
-    bounding every rung.
+    bounding every rung. *handshake* and *tuning* (``MeshKnobs``, or its
+    string form) override every rung, as the engine's own ``handshake`` does. A schedule with no production ladder on this host
+    (the ring on xGMI) gets one rung, if every knob is pinned.
     """
     link = fly_policy.detect_link()
-    ladder = _ladder(algorithm, world_size, link)
+    pinned = None not in (super_tile, grid_cap, block)
+    if pinned and not _ships(world_size, algorithm, link):
+        # A hierarchical rung is on the Lamport handshake, the only one it has.
+        rung_cls = fly_policy.HierRung if algorithm == "hier" else TwoShotRung
+        ladder = (
+            rung_cls(
+                min_bytes=0,
+                super_tile=int(super_tile),
+                grid_cap=int(grid_cap),
+                block=int(block),
+            ),
+        )
+    else:
+        ladder = _ladder(algorithm, world_size, link)
     return tuple(
         dataclasses.replace(
             r,
             super_tile=r.super_tile if super_tile is None else int(super_tile),
             grid_cap=r.grid_cap if grid_cap is None else min(r.grid_cap, grid_cap),
             block=r.block if block is None else int(block),
+            handshake=r.handshake if handshake is None else handshake,
+            knobs=r.knobs if tuning is None else MeshKnobs.parse(tuning),
         )
         for r in ladder
     )
@@ -801,18 +1101,31 @@ def _engine(rank: int, tp: int, gloo, device, engine_kw: dict):
     """A ``FlyQuickAllReduce`` with every binary compiled.
 
     The ``super_tile``, ``grid_cap`` and ``block`` keys of *engine_kw* become
-    the engine's ladder; refer to ``_test_ladder``.
+    the engine's ladder; refer to ``_test_ladder``. A hierarchical engine on a
+    host with no production ladder for it runs ``HIER_TEST_LADDER_CELL``'s.
+    ``groups_env``, if given, is exported as ``AITER_FLY_AR_GROUPS`` in this
+    rank's process before the engine is built, so the engine's topology probe
+    reads its groups from there, as production would.
     """
     from aiter.ops.flydsl import FlyQuickAllReduce
+    from aiter.ops.flydsl.comm_collectives_host_shared import GROUPS_ENV
 
     engine_kw = dict(engine_kw)
+    groups_env = engine_kw.pop("groups_env", None)
+    if groups_env is not None:
+        os.environ[GROUPS_ENV] = groups_env
     knobs = {
         k: engine_kw.pop(k)
-        for k in ("super_tile", "grid_cap", "block")
+        for k in ("super_tile", "grid_cap", "block", "tuning")
         if k in engine_kw
     }
-    if knobs:
-        engine_kw["ladder"] = _test_ladder(engine_kw["algorithm"], tp, **knobs)
+    if knobs or (
+        engine_kw["algorithm"] == "hier"
+        and not _has_hier_ladder(tp, fly_policy.detect_link())
+    ):
+        engine_kw["ladder"] = _test_ladder(
+            engine_kw["algorithm"], tp, handshake=engine_kw.get("handshake"), **knobs
+        )
     fly = FlyQuickAllReduce(
         group=gloo,
         device=device,
@@ -853,9 +1166,14 @@ def _run_ahead(fly, rank: int, tp: int, device, tokens: int, hidden: int, group)
     dragged now and then so that the others run ahead into the next call.
 
     Afterwards, every output is checked against its own fp32 reference, and
-    against the other ranks' outputs.
+    against the other ranks' outputs. The reference check is per tile as well
+    as over the payload: a tile consumed stale decodes the same on every rank,
+    and among the hundreds of tiles of a large payload it moves the payload's
+    SQNR by under a dB.
     """
     drag = torch.randn(2048, 2048, device=device, dtype=torch.float32)
+    cfg_used, _ = fly._pick_cfg(tokens * hidden * 2)
+    tile_bytes = _tile_bytes(cfg_used[1])
     outs = []
     for it in range(RUN_AHEAD_ITERS):
         if rank == 0 and it % 4 == 0:
@@ -865,15 +1183,21 @@ def _run_ahead(fly, rank: int, tp: int, device, tokens: int, hidden: int, group)
         fly.allreduce(inp, out)
         outs.append(out)
     torch.cuda.synchronize()
-    sqnr = float("inf")
+    sqnr = tile_sqnr = float("inf")
     lanes = 0
     for it, out in enumerate(outs):
         ref = sum(
             _run_ahead_part(it, r, tokens, hidden, device).float() for r in range(tp)
         )
         sqnr = min(sqnr, _sqnr_db(out.float(), ref))
+        tile_sqnr = min(tile_sqnr, _min_tile_sqnr_db(out.float(), ref, tile_bytes))
         lanes = max(lanes, _lanes_differing(out, group))
-    return {"calls": len(outs), "sqnr_db": sqnr, "lanes_differing": lanes}
+    return {
+        "calls": len(outs),
+        "sqnr_db": sqnr,
+        "min_tile_sqnr_db": tile_sqnr,
+        "lanes_differing": lanes,
+    }
 
 
 def _run_rank(
@@ -906,7 +1230,7 @@ def _run_rank(
     fly = _engine(rank, tp, gloo, device, engine_kw)
     production_cfgs = None
     if window is not None:
-        production_cfgs = [(int(st), int(b)) for st, b in fly.cfgs_for(*window)]
+        production_cfgs = [tuple(cfg) for cfg in fly.cfgs_for(*window)]
     reps, rounds = timing
 
     rows = []
@@ -919,6 +1243,8 @@ def _run_rank(
                         **_run_ahead(fly, rank, tp, device, ntok, hidden, group),
                         "link": fly.link,
                         "inbox_memory": fly.inbox_memory,
+                        "handshake": fly.handshake,
+                        "groups": fly.groups,
                     }
                 )
                 continue
@@ -936,6 +1262,8 @@ def _run_rank(
             torch.cuda.synchronize()
             dist.barrier(group=group)
             m = _metrics(out, ref, rank, tile_bytes, group)
+            if fill == BOUNDARY_FILL:
+                m.update(_boundary_metrics(out, ref))
 
             us = None
             if time_it:
@@ -957,7 +1285,8 @@ def _run_rank(
                 ]
                 del g
 
-            st_used, block_used = cfg_used
+            st_used, block_used = cfg_used[0], cfg_used[1]
+            spec = fly._by_cfg[cfg_used].spec
             rows.append(
                 {
                     **m,
@@ -966,8 +1295,18 @@ def _run_rank(
                     # Resolved, not requested: these come from the
                     # per-world-size default unless the caller pinned a lap,
                     # and a regression should name the codec that produced it.
-                    "rs_codec": fly.rs_codec,
-                    "ag_codec": fly.ag_codec,
+                    # Those of the engine that ran: a hierarchical engine
+                    # resolves them per rung (the mesh's spec has one codec).
+                    "rs_codec": spec.get("rs_codec", fly.rs_codec),
+                    "ag_codec": spec.get("ag_codec", fly.ag_codec),
+                    "local": (
+                        f"{spec['local_rs']}/{spec['local_ag']}"
+                        if "local_rs" in spec
+                        else None
+                    ),
+                    "cfg_used": tuple(cfg_used),
+                    "handshake": fly.handshake,
+                    "groups": fly.groups,
                     "st_used": int(st_used),
                     "block_used": int(block_used),
                     "grid_by_cfg": {cfg: int(e.grid) for cfg, e in fly._by_cfg.items()},
@@ -1347,6 +1686,20 @@ _FAILURES: list[str] = []
 # ``(reps, rounds)`` for every timed graph; set by ``main()``.
 _TIMING = (fab.DEFAULT_REPS, fab.DEFAULT_ROUNDS)
 _BASELINES = "all"
+# ``--handshake``: the handshake of every mesh and ring engine of the verify
+# spawns; None keeps each engine's ladder's. The hierarchical engines run the
+# Lamport handshake only.
+_HANDSHAKE: str | None = None
+
+
+def _with_handshake(engine_kw: dict) -> dict:
+    """*engine_kw* with ``--handshake`` on a mesh or ring engine that does not
+    name its own."""
+    algorithm = engine_kw.get("algorithm")
+    handshake = _HANDSHAKE
+    if handshake is not None and algorithm in ("mesh", "ring"):
+        return {"handshake": handshake, **engine_kw}
+    return engine_kw
 
 
 def _key(tp: int, **engine_kw) -> tuple:
@@ -1385,7 +1738,7 @@ def _result(key: tuple, case: tuple) -> list[dict]:
             ranks = _spawn(
                 _run_rank,
                 key[0],
-                engine_kw=kw,
+                engine_kw=_with_handshake(kw),
                 cases=cases,
                 timing=_TIMING,
                 window=_WINDOWS.get(key),
@@ -1449,6 +1802,25 @@ def _check_sqnr(
     return _check(label, fails)
 
 
+def _boundary_fails(rows: list[dict], algorithm: str) -> list[str]:
+    """``BOUNDARY_FILL``: the call returned (the rows exist), every rank holds
+    the same bits, and the rows without Inf or NaN are finite and accurate."""
+    fails = _identity_fails(rows, algorithm)
+    for rank, row in enumerate(rows):
+        if not row["finite_rows_ok"]:
+            fails.append(f"rank {rank}: Inf or NaN leaked into a finite row")
+        if row["finite_sqnr_db"] < SQNR_MIN_DB:
+            fails.append(
+                f"rank {rank}: SQNR {row['finite_sqnr_db']:.2f} dB < {SQNR_MIN_DB} "
+                "over the finite rows"
+            )
+        if row["zero_row_max_abs"] != 0.0:
+            fails.append(
+                f"rank {rank}: a zero row came out as {row['zero_row_max_abs']:.3e}"
+            )
+    return fails
+
+
 def _shipping_st(
     rows: list[dict],
     nbytes: int,
@@ -1473,6 +1845,7 @@ def _summary(rows: list[dict]) -> dict:
         "inbox_memory": rows[0]["inbox_memory"],
         "rs_codec": rows[0]["rs_codec"],
         "ag_codec": rows[0]["ag_codec"],
+        "local": rows[0]["local"],
         "st_used": rows[0]["st_used"],
         "block_used": rows[0]["block_used"],
         "lanes_differing": max(r["lanes_differing"] for r in rows),
@@ -1504,6 +1877,8 @@ def _transport_key(
     """The fp16-wire engine: the schedule's own ladder when *super_tile* is
     None, otherwise that geometry pinned at ``TRANSPORT_GRID_CAP``."""
     kw = {"algorithm": algorithm, "rs_codec": "fp16", "ag_codec": "fp16"}
+    if algorithm == "hier":
+        kw["x_codec"] = "fp16"
     if super_tile is not None:
         kw.update(
             super_tile=super_tile,
@@ -1532,7 +1907,7 @@ def test_quick_allreduce(
     _check_sqnr(
         f"tp={tp} {algorithm} {tokens}x{hidden} block={block}",
         rows,
-        floor=SQNR_MIN_DB,
+        floor=HIER_SQNR_MIN_DB if algorithm == "hier" else SQNR_MIN_DB,
         expected_st=_shipping_st(rows, nbytes, algorithm, tp, block),
         algorithm=algorithm,
     )
@@ -1619,6 +1994,19 @@ def test_quick_allreduce_edge_inputs(tokens, hidden, tp, algorithm, fill):
     """Edge-case payloads on the shipping engine; correctness only."""
     rows = _result(_ship_key(tp, algorithm, None), (tokens, hidden, fill, False))
     label = f"tp={tp} {algorithm} {tokens}x{hidden} fill={fill}"
+    if fill in NON_FINITE_FILLS:
+        # Getting here is the check: the call returned on every rank. The
+        # output is garbage by design, so no accuracy metric means anything.
+        _check(label, [])
+        return {"gfx": ARCH, "completed": len(rows)}
+    if fill == BOUNDARY_FILL:
+        _check(label, _boundary_fails(rows, algorithm))
+        return {
+            "gfx": ARCH,
+            "completed": len(rows),
+            "sqnr_db": min(r["finite_sqnr_db"] for r in rows),
+            "lanes_differing": max(r["lanes_differing"] for r in rows),
+        }
     if fill == "degenerate":
         # A group whose extremum is zero decodes to a zero scale, so the encode
         # reciprocal saturates; before it was clamped, that reached the codec
@@ -1756,10 +2144,265 @@ def test_quick_allreduce_transport(tokens, hidden, tp, algorithm, super_tile, bl
     }
 
 
+def _hier_local_key(tp: int, local_rs: str, local_ag: str, super_tile=None, block=None):
+    """The hierarchical engine with both local laps pinned: on the shipping
+    ladder and codecs when *super_tile* is None, else on the fp16 wire with
+    that geometry pinned at ``TRANSPORT_GRID_CAP``."""
+    kw = {"algorithm": "hier", "local_rs": local_rs, "local_ag": local_ag}
+    if super_tile is not None:
+        kw.update(
+            rs_codec="fp16",
+            x_codec="fp16",
+            ag_codec="fp16",
+            super_tile=super_tile,
+            grid_cap=TRANSPORT_GRID_CAP,
+            block=block,
+        )
+    return _key(tp, **kw)
+
+
 @benchmark()
-def test_quick_allreduce_run_ahead(tokens, hidden, tp, algorithm):
-    """Back-to-back calls with new inputs, under rank skew; correctness only."""
-    rows = _result(_ship_key(tp, algorithm, None), (tokens, hidden, "run_ahead", False))
+def test_quick_allreduce_hier_local(
+    tokens, hidden, tp, local_rs, local_ag, check, super_tile=None, block=None
+):
+    """The hierarchical schedule with its local laps pinned; correctness only.
+
+    *check* is ``exact`` (the fp16 wire on an exact-grid input, bit-identical
+    to the fp32 reference, at the pinned geometry), ``normal`` (the default
+    codecs on the shipping ladder, held to the SQNR floor) or ``run_ahead``.
+    """
+    label = (
+        f"tp={tp} hier {local_rs}/{local_ag} {tokens}x{hidden} {check} "
+        f"st={super_tile} block={block}"
+    )
+    key = _hier_local_key(tp, local_rs, local_ag, super_tile, block)
+    if check == "exact":
+        rows = _result(key, (tokens, hidden, "exact", False))
+        fails = [
+            f"rank {rank}: {row['n_mismatch']} mismatched elements, "
+            f"max |err| {row['max_abs_err']:.3e}, "
+            f"first bad flat index {row['first_bad']}"
+            for rank, row in enumerate(rows)
+            if row["n_mismatch"]
+        ]
+        fails += [
+            f"rank {rank}: ran {row['local']}"
+            for rank, row in enumerate(rows)
+            if row["local"] != f"{local_rs}/{local_ag}"
+        ]
+        _check(label, fails)
+    elif check == "normal":
+        rows = _result(key, (tokens, hidden, "normal", False))
+        _check_sqnr(
+            label,
+            rows,
+            floor=SQNR_MIN_DB,
+            expected_st=_shipping_st(rows, tokens * hidden * 2, "hier", tp),
+            algorithm="hier",
+        )
+    else:
+        rows = _result(key, (tokens, hidden, "run_ahead", False))
+        _check(label, _run_ahead_fails(rows, "hier"))
+    return {
+        "gfx": ARCH,
+        "local": f"{local_rs}/{local_ag}",
+        "rs_codec": rows[0].get("rs_codec"),
+        "ag_codec": rows[0].get("ag_codec"),
+        "st_used": rows[0].get("st_used"),
+        "lanes_differing": max(r["lanes_differing"] for r in rows),
+        "sqnr_db": min(r["sqnr_db"] for r in rows),
+        "n_mismatch": (
+            max(r["n_mismatch"] for r in rows) if check == "exact" else None
+        ),
+    }
+
+
+def _forced_groups(tp: int, split: str) -> str:
+    """The ``AITER_FLY_AR_GROUPS`` value of a ``FORCED_HIER_CASES`` split."""
+    if split == "interleaved":
+        groups = (tuple(range(0, tp, 2)), tuple(range(1, tp, 2)))
+    else:
+        groups = _env_groups(tp) or (tuple(range(tp // 2)), tuple(range(tp // 2, tp)))
+    return ";".join(",".join(str(r) for r in g) for g in groups)
+
+
+def _forced_hier_key(
+    tp, split, local=None, super_tile=None, block=None, inbox_memory=None
+):
+    kw = {"algorithm": "hier", "groups_env": _forced_groups(tp, split)}
+    if local is not None:
+        kw.update(local_rs=local[0], local_ag=local[1])
+    if super_tile is not None:
+        kw.update(
+            rs_codec="fp16",
+            x_codec="fp16",
+            ag_codec="fp16",
+            super_tile=super_tile,
+            grid_cap=TRANSPORT_GRID_CAP,
+            block=block,
+        )
+    if inbox_memory is not None:
+        kw["inbox_memory"] = inbox_memory
+    return _key(tp, **kw)
+
+
+@benchmark()
+def test_quick_allreduce_hier_forced(
+    tp,
+    split,
+    check,
+    local,
+    super_tile,
+    block,
+    tokens,
+    hidden,
+    inbox_memory,
+):
+    """The hierarchical schedule on a host that does not split, with the
+    split forced through ``AITER_FLY_AR_GROUPS`` (``FORCED_HIER_CASES``);
+    correctness only.
+
+    Every rank must have built its engine on the forced groups and on the
+    Lamport handshake. *check* is ``exact`` (the fp16 wire on an exact-grid input,
+    bit-identical to the fp32 reference, on the pinned local laps),
+    ``normal`` (the default codecs, held to the SQNR floor, on the expected
+    super-tile), ``graph`` (``normal``, replayed in a CUDA graph),
+    ``run_ahead`` or ``boundary`` (``BOUNDARY_FILL``).
+    """
+    from aiter.ops.flydsl.comm_collectives_host_shared import parse_groups_env
+
+    groups_env = _forced_groups(tp, split)
+    label = (
+        f"tp={tp} hier forced {groups_env} {check} {tokens}x{hidden} "
+        f"local={local} st={super_tile} block={block} inbox={inbox_memory}"
+    )
+    key = _forced_hier_key(tp, split, local, super_tile, block, inbox_memory)
+    rows = _result(key, _check_case(tokens, hidden, check))
+    want = parse_groups_env(groups_env, tp)
+    fails = [
+        f"rank {rank}: built on groups {row['groups']}, handshake "
+        f"{row['handshake']}"
+        for rank, row in enumerate(rows)
+        if row["groups"] != want or row["handshake"] != "lamport"
+    ]
+    if check == "exact":
+        fails += _identity_fails(rows, "hier")
+        fails += [
+            f"rank {rank}: {row['n_mismatch']} mismatched elements, "
+            f"max |err| {row['max_abs_err']:.3e}, "
+            f"first bad flat index {row['first_bad']}"
+            for rank, row in enumerate(rows)
+            if row["n_mismatch"]
+        ]
+        fails += [
+            f"rank {rank}: ran {row['local']}"
+            for rank, row in enumerate(rows)
+            if row["local"] != "/".join(local)
+        ]
+        _check(label, fails)
+    elif check in ("normal", "graph"):
+        _check(label, fails)
+        _check_sqnr(
+            label,
+            rows,
+            floor=HIER_SQNR_MIN_DB,
+            expected_st=_shipping_st(rows, tokens * hidden * 2, "hier", tp),
+            algorithm="hier",
+        )
+    elif check == "boundary":
+        _check(label, fails + _boundary_fails(rows, "hier"))
+    else:
+        _check(label, fails + _run_ahead_fails(rows, "hier"))
+    sqnr = "finite_sqnr_db" if check == "boundary" else "sqnr_db"
+    return {
+        "gfx": ARCH,
+        "groups": groups_env,
+        "local": rows[0].get("local"),
+        "rs_codec": rows[0].get("rs_codec"),
+        "ag_codec": rows[0].get("ag_codec"),
+        "st_used": rows[0].get("st_used"),
+        "lanes_differing": max(r["lanes_differing"] for r in rows),
+        "sqnr_db": min(r[sqnr] for r in rows),
+        "n_mismatch": (
+            max(r["n_mismatch"] for r in rows) if check == "exact" else None
+        ),
+    }
+
+
+def _check_case(tokens, hidden, check):
+    """The ``_run_rank`` case of a row's *check*: ``graph`` is the ``normal``
+    fill replayed in a CUDA graph, ``boundary`` is ``BOUNDARY_FILL``, and the
+    others name their fill."""
+    fill = {"graph": "normal", "boundary": BOUNDARY_FILL}.get(check, check)
+    return (tokens, hidden, fill, check == "graph")
+
+
+def _lamport_finegrained_key(tp, super_tile, block):
+    """A pinned geometry on the fp16 wire and the default knobs, or the
+    ``LAMPORT_FINEGRAINED_LINK`` ladder as shipped."""
+    if super_tile is None:
+        return _key(tp, algorithm="mesh", link=LAMPORT_FINEGRAINED_LINK)
+    return _key(
+        tp,
+        algorithm="mesh",
+        handshake="lamport",
+        inbox_memory="finegrained",
+        rs_codec="fp16",
+        ag_codec="fp16",
+        super_tile=super_tile,
+        grid_cap=TRANSPORT_GRID_CAP,
+        block=block,
+    )
+
+
+@benchmark()
+def test_quick_allreduce_lamport_finegrained(
+    tp, check, super_tile, block, tokens, hidden
+):
+    """The mesh on the Lamport handshake and a fine-grained inbox, which
+    re-arms a round late (``LAMPORT_FINEGRAINED_CASES``); correctness only.
+    *check* is ``exact`` (the fp16 wire, bit-identical to the fp32
+    reference), ``run_ahead`` or ``boundary`` (``BOUNDARY_FILL``)."""
+    label = (
+        f"tp={tp} mesh lamport finegrained {check} {tokens}x{hidden} "
+        f"st={super_tile} block={block}"
+    )
+    rows = _result(
+        _lamport_finegrained_key(tp, super_tile, block),
+        _check_case(tokens, hidden, check),
+    )
+    fails = [
+        f"rank {rank}: ran handshake {row['handshake']} on {row['inbox_memory']}"
+        for rank, row in enumerate(rows)
+        if row["handshake"] != "lamport" or row["inbox_memory"] != "finegrained"
+    ]
+    if check == "exact":
+        fails += _identity_fails(rows, "mesh")
+        fails += [
+            f"rank {rank}: {row['n_mismatch']} mismatched elements, "
+            f"max |err| {row['max_abs_err']:.3e}, "
+            f"first bad flat index {row['first_bad']}"
+            for rank, row in enumerate(rows)
+            if row["n_mismatch"]
+        ]
+    elif check == "boundary":
+        fails += _boundary_fails(rows, "mesh")
+    else:
+        fails += _run_ahead_fails(rows, "mesh")
+    _check(label, fails)
+    sqnr = "finite_sqnr_db" if check == "boundary" else "sqnr_db"
+    return {
+        "gfx": ARCH,
+        "st_used": rows[0].get("st_used"),
+        "lanes_differing": max(r["lanes_differing"] for r in rows),
+        "sqnr_db": min(r[sqnr] for r in rows),
+        "n_mismatch": (
+            max(r["n_mismatch"] for r in rows) if check == "exact" else None
+        ),
+    }
+
+
+def _run_ahead_fails(rows: list[dict], algorithm: str) -> list[str]:
     fails = _identity_fails(rows, algorithm)
     fails += [
         f"rank {rank}: SQNR {row['sqnr_db']:.2f} dB < {SQNR_MIN_DB} over "
@@ -1767,6 +2410,20 @@ def test_quick_allreduce_run_ahead(tokens, hidden, tp, algorithm):
         for rank, row in enumerate(rows)
         if row["sqnr_db"] < SQNR_MIN_DB
     ]
+    fails += [
+        f"rank {rank}: min-tile SQNR {row['min_tile_sqnr_db']:.2f} dB < "
+        f"{TILE_SQNR_MIN_DB} over {row['calls']} calls"
+        for rank, row in enumerate(rows)
+        if row["min_tile_sqnr_db"] < TILE_SQNR_MIN_DB
+    ]
+    return fails
+
+
+@benchmark()
+def test_quick_allreduce_run_ahead(tokens, hidden, tp, algorithm):
+    """Back-to-back calls with new inputs, under rank skew; correctness only."""
+    rows = _result(_ship_key(tp, algorithm, None), (tokens, hidden, "run_ahead", False))
+    fails = _run_ahead_fails(rows, algorithm)
     _check(f"tp={tp} {algorithm} run-ahead", fails)
     return {
         "gfx": ARCH,
@@ -1789,20 +2446,29 @@ def test_quick_allreduce_coverage(tp, algorithm, window):
     by_case = {c: _result(key, c) for c in _CASES[key]}
     production = set(next(iter(by_case.values()))[0]["production_cfgs"])
     ran = {
-        (rows[0]["st_used"], rows[0]["block_used"])
+        tuple(rows[0]["cfg_used"])
         for case, rows in by_case.items()
         if case[2] == "normal"
     }
-    missing = sorted(production - ran)
+    missing = _cfg_labels(production - ran)
     _check(
         f"tp={tp} {algorithm} coverage of {window}",
         [f"production kernels never run: {missing}"] if missing else [],
     )
     return {
         "gfx": ARCH,
-        "production_kernels": sorted(production),
+        "production_kernels": _cfg_labels(production),
         "missing": missing,
     }
+
+
+def _cfg_labels(cfgs) -> list[tuple]:
+    """Engine keys in build order, with ``MeshKnobs`` in their string form
+    (``""`` at the defaults), for a summary table."""
+    return [
+        tuple(str(v) if isinstance(v, MeshKnobs) else v for v in cfg)
+        for cfg in sorted(cfgs, key=_engine_sort_key)
+    ]
 
 
 @benchmark()
@@ -2112,6 +2778,7 @@ def _run_rank_fused(
             num_tiles = max(1, -(-nbytes // eng._tile_bytes(hidden)))
             cfg = eng._pick_cfg(hidden, nbytes, num_tiles)
             block = eng._by_cfg[cfg][1]["block"]
+            handshake = eng._by_cfg[cfg][1]["handshake"]
             row = {
                 "rank": rank,
                 "tokens": tokens,
@@ -2121,6 +2788,8 @@ def _run_rank_fused(
                 "variant": eng.variant(hidden, nbytes),
                 "block": block,
                 "low_latency": cfg[3],
+                "knobs": str(cfg[4]),
+                "handshake": handshake,
                 "out_sqnr_db": _sqnr_db(
                     out.to(torch.float32), out_ref.to(torch.float32)
                 ),
@@ -2510,12 +3179,97 @@ def _option_summary(rows: list[dict]) -> dict:
     }
 
 
+def _fused_ladder(algorithm: str, hidden: int, tp: int) -> tuple:
+    """The shipped fused ladder of *algorithm* at *hidden*."""
+    of = {
+        "mesh": fly_policy.fused_mesh_st_ladder,
+        "ring": fly_policy.fused_ring_st_ladder,
+    }[algorithm]
+    return of(world_size=tp, link=fly_policy.detect_link(), hidden=hidden)
+
+
+def _fused_rung_grid(
+    rung, ladder: tuple, *, world_size: int, cu_count: int, block: int
+) -> int:
+    """The persistent grid the fused engine builds *rung* with: the cap of the
+    first rung of the ladder with the same ``(super_tile, low_latency, knobs)``
+    (``FlyQuickAllReduceRMSNorm._ladder``), clamped to the resident workgroups
+    and then to ``WGS_PER_CU`` (``LOW_LATENCY_WGS_PER_CU``) per CU, as
+    ``_grid_for`` does."""
+    from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduceRMSNorm as Fused
+
+    key = (rung.super_tile, rung.low_latency, rung.knobs)
+    cap = next(
+        r.grid_cap for r in ladder if (r.super_tile, r.low_latency, r.knobs) == key
+    )
+    return min(
+        clamp_grid_cap(
+            cap,
+            arch=ARCH,
+            world_size=world_size,
+            super_tile=rung.super_tile,
+            cu_count=cu_count,
+            block=block,
+        ),
+        (Fused.LOW_LATENCY_WGS_PER_CU if rung.low_latency else Fused.WGS_PER_CU)
+        * cu_count,
+    )
+
+
+def _fused_threshold_cases(walk: list, algorithm: str, tp: int) -> list[fab.FusedCase]:
+    """Cases at both sides of the super-tile fallback of every ST>1 rung.
+
+    A rung falls back to its ST=1 build below the tile count that fills the
+    grid and the walk's first and last payload of a rung may both sit on one
+    side of it. Each probe is the last payload before and the first at the threshold.
+    """
+    link = fly_policy.detect_link()
+    batched = has_release_fence(resolve_inbox_flags("auto", tp, link)[1])
+    cu_count = int(torch.cuda.get_device_properties(0).multi_processor_count)
+    have = {(c.hidden, c.tokens) for c in walk}
+    # The policy window, as the walk takes it.
+    window = fly_policy.resolve_fused_policy(world_size=tp, link=link).window(
+        fly_policy.AllReduceAlgorithm(algorithm), quantized=True
+    )
+    if window is None:
+        return []
+    lo, hi = window.inclusive_range()
+    out = []
+    for hidden in sorted({c.hidden for c in walk}):
+        ladder = _fused_ladder(algorithm, hidden, tp)
+        block, apr, _h_pad = _bare_fused_engine(algorithm, tp)._geom_for(hidden)
+        rows = 8 // apr
+        ends = [r.min_bytes - 1 for r in ladder[1:]] + [None]
+        for rung, end in zip(ladder, ends):
+            if rung.super_tile == 1:
+                continue
+            grid = _fused_rung_grid(
+                rung, ladder, world_size=tp, cu_count=cu_count, block=block
+            )
+            edge = rung.super_tile if batched else grid + 1
+            for tiles in (edge - 1, edge):
+                tokens = tiles * rows
+                nbytes = tokens * hidden * 2
+                if (
+                    tokens >= 1
+                    and nbytes >= rung.min_bytes
+                    and (end is None or nbytes <= end)
+                    and any(c.hidden == hidden and c.rung == rung for c in walk)
+                    and (hidden, tokens) not in have
+                    and lo <= nbytes <= hi
+                ):
+                    have.add((hidden, tokens))
+                    out.append(fab.FusedCase(hidden, tokens, rung))
+    return out
+
+
 def _shipped_cases(tp: int, algorithm: str) -> list[tuple]:
     """``(tokens, hidden, gemma_norm, inplace, case)`` of the shipped walk: the
     shapes of ``fab.fused_ladder_cases`` with the epilogue options alternated over
     them. Both are runtime flags rather than instances, so every width sees both
     without a sweep of their own."""
     walk = fab.fused_ladder_cases(algorithm, tp, fly_policy.detect_link())
+    walk = walk + _fused_threshold_cases(walk, algorithm, tp)
     return [
         (c.tokens, c.hidden, bool(i % 2), bool(i // 2 % 2), c)
         for i, c in enumerate(walk)
@@ -2539,9 +3293,11 @@ def _fused_expected_st(
     world_size: int,
     batched: bool,
     cu_count: int,
+    ladder: tuple,
 ) -> int:
     """Mirror of ``FlyQuickAllReduceRMSNorm._pick_cfg``: the super-tile the
-    fused engine runs *live_bytes* on at a width whose geometry gives *block*.
+    fused engine runs *live_bytes* on at a width whose geometry gives *block*,
+    on the grid ``_fused_rung_grid`` gives the rung of *ladder*.
     """
     want = rung.super_tile
     if want == 1:
@@ -2549,13 +3305,8 @@ def _fused_expected_st(
     num_tiles = _num_tiles(live_bytes, block)
     if batched:
         return want if num_tiles >= want else 1
-    grid = clamp_grid_cap(
-        rung.grid_cap,
-        arch=ARCH,
-        world_size=world_size,
-        super_tile=want,
-        cu_count=cu_count,
-        block=block,
+    grid = _fused_rung_grid(
+        rung, ladder, world_size=world_size, cu_count=cu_count, block=block
     )
     return want if num_tiles > grid else 1
 
@@ -2567,12 +3318,24 @@ def _fused_rung_fails(
     world_size: int,
     batched: bool,
     cu_count: int,
+    ladder: tuple,
 ) -> list[str]:
     """The run took the instance of the rung the shape is meant to reach: its
-    low-latency build, and the super-tile its tile count selects. An ST>1 rung
-    falls back to ST=1 below the tile count that fills the grid."""
+    low-latency build, its Lamport knobs and handshake, and the super-tile its
+    tile count selects. An ST>1 rung falls back to ST=1 below the tile count
+    that fills the grid, to the ST=1 build of the same knobs."""
     rung, fails = case.rung, []
     for r in rows:
+        if r["knobs"] != str(rung.knobs):
+            fails.append(
+                f"rank {r['rank']}: ran knobs [{r['knobs']}], the rung has "
+                f"[{rung.knobs}]"
+            )
+        if r["handshake"] != rung.handshake:
+            fails.append(
+                f"rank {r['rank']}: ran handshake {r['handshake']}, the rung has "
+                f"{rung.handshake}"
+            )
         if r["low_latency"] != rung.low_latency:
             fails.append(
                 f"rank {r['rank']}: low_latency={r['low_latency']}, the rung has "
@@ -2585,6 +3348,7 @@ def _fused_rung_fails(
             world_size=world_size,
             batched=batched,
             cu_count=cu_count,
+            ladder=ladder,
         )
         want_st = f"_st{expect}_"
         if want_st not in r["variant"]:
@@ -2603,7 +3367,18 @@ def test_quick_allreduce_rmsnorm_shipped(tp, algorithm):
     """
     walk = _shipped_cases(tp, algorithm)
     if not walk:
-        return {"gfx": ARCH, "skipped": True}
+        shipped = algorithm in FUSED_SHIPPED_ROUTES.get(
+            (ARCH, fly_policy.detect_link(), tp), ()
+        )
+        _check(
+            f"tp={tp} fused {algorithm} shipped walk",
+            (
+                [f"{ARCH} ships a fused {algorithm} route here, but its walk is empty"]
+                if shipped
+                else []
+            ),
+        )
+        return {"gfx": ARCH, "skipped": not shipped, "empty_walk": True}
     batch = _fused_batch(
         (tp, "shipped", algorithm),
         [w[:4] for w in walk],
@@ -2630,7 +3405,12 @@ def test_quick_allreduce_rmsnorm_shipped(tp, algorithm):
                 + _fused_unfused_fails(rows)
                 + _fused_mxfp4_fails(rows)
                 + _fused_rung_fails(
-                    rows, c, world_size=tp, batched=batched, cu_count=cu_count
+                    rows,
+                    c,
+                    world_size=tp,
+                    batched=batched,
+                    cu_count=cu_count,
+                    ladder=_fused_ladder(algorithm, c.hidden, tp),
                 )
             )
         ]
@@ -2920,6 +3700,51 @@ def test_quick_allreduce_rmsnorm_mesh_pinned_st_is_bit_exact(
     ]
     fails += _fused_exact_fails(rows, "the own slot is misplaced")
     _check(f"tp{tp} {tokens}x{hidden} st{super_tile}", fails)
+    return _fused_summary(rows)
+
+
+# The fused mesh on the Lamport handshake and a fine-grained inbox, which
+# re-arms a round late, one row per world size where that ships (gfx950/PCIe
+# TP4 and TP8): ``(tp, algorithm, super_tile)`` on a lossless wire, one live
+# rank, 4096 rows of 4096, so every block runs many super-tile groups and the
+# inbox buffers rotate many times per call.
+_FUSED_LAMPORT_FINEGRAINED_CASES = (
+    (4, "mesh", 4),
+    (8, "mesh", 1),
+)
+
+
+@benchmark()
+def test_quick_allreduce_rmsnorm_lamport_finegrained(tp, algorithm, super_tile):
+    """The fused build on the Lamport handshake and a fine-grained inbox
+    (``_FUSED_LAMPORT_FINEGRAINED_CASES``): ``residual_out`` exact."""
+    tokens = hidden = 4096
+    pin = _pinned_st_kw(super_tile) if algorithm == "mesh" else {}
+    batch = _fused_batch(
+        (tp, "lamport-finegrained", algorithm, hidden, super_tile),
+        [(tokens, hidden)],
+        algorithm=algorithm,
+        codecs=("fp16", "fp16"),
+        solo=True,
+        engine_kw={
+            "super_tile": super_tile,
+            **pin,
+            "handshake": "lamport",
+            "inbox_memory": "finegrained",
+        },
+    )
+    rows = batch[(tokens, hidden)]
+    fails = [
+        f"rank {r['rank']} ran {r['variant']}, not a st{super_tile} Lamport "
+        "build on a fine-grained inbox"
+        for r in rows
+        if not all(
+            t in r["variant"]
+            for t in (f"_st{super_tile}_", "_finegrained_", "_lamport")
+        )
+    ]
+    fails += _fused_exact_fails(rows, "the late re-arm lost or reused a packet")
+    _check(f"tp{tp} fused {algorithm} lamport finegrained st{super_tile}", fails)
     return _fused_summary(rows)
 
 
@@ -3835,6 +4660,56 @@ def _verify(args, tps, algos, dts, link) -> None:
             _transport_key(tp, algorithm, st, block),
             (tokens, hidden, "exact", False),
         )
+    # Every pairing of the hierarchical schedule's local laps, where the GPUs
+    # split into two groups and production runs the hierarchical schedule.
+    hier_local = []
+    if "hier" in algos:
+        for tp in tps:
+            if not _ships(tp, "hier", link):
+                continue
+            for rs, ag in HIER_LOCAL_PAIRS:
+                hier_local += [
+                    (tokens, hidden, tp, rs, ag, "exact", st, block)
+                    for tokens, hidden, st, block in HIER_LOCAL_TRANSPORT
+                ]
+                hier_local += [
+                    (tokens, hidden, tp, rs, ag, "normal", None, None)
+                    for tokens, hidden in HIER_LOCAL_SHAPES
+                ]
+                hier_local.append(
+                    (*RUN_AHEAD_SHAPE, tp, rs, ag, "run_ahead", None, None)
+                )
+    for tokens, hidden, tp, rs, ag, check, st, block in hier_local:
+        _register(
+            _hier_local_key(tp, rs, ag, st, block),
+            (tokens, hidden, check, False),
+        )
+    # Elsewhere, a minimal sweep with the split forced.
+    hier_forced = []
+    if "hier" in algos:
+        hier_forced = [
+            case
+            for case in FORCED_HIER_CASES
+            if case[0] in tps and not _ships(case[0], "hier", link)
+        ]
+    for tp, split, check, local, st, block, tokens, hidden, mem in hier_forced:
+        _register(
+            _forced_hier_key(tp, split, local, st, block, mem),
+            _check_case(tokens, hidden, check),
+        )
+    # The ladder rows are the shipping sweep on a host of that link.
+    lamport_fg = [
+        c
+        for c in LAMPORT_FINEGRAINED_CASES
+        if c[0] in tps
+        and "mesh" in algos
+        and not (c[2] is None and link == LAMPORT_FINEGRAINED_LINK)
+    ]
+    for tp, check, st, block, tokens, hidden in lamport_fg:
+        _register(
+            _lamport_finegrained_key(tp, st, block),
+            _check_case(tokens, hidden, check),
+        )
 
     def _rows(cases):
         return [
@@ -3905,6 +4780,18 @@ def _verify(args, tps, algos, dts, link) -> None:
             for tp, algorithm, tokens, hidden, st, block in transport
         ],
     )
+    _summarize(
+        "flydsl quick allreduce hier local schedules",
+        [test_quick_allreduce_hier_local(*case) for case in hier_local],
+    )
+    _summarize(
+        "flydsl quick allreduce hier, split forced by AITER_FLY_AR_GROUPS",
+        [test_quick_allreduce_hier_forced(*case) for case in hier_forced],
+    )
+    _summarize(
+        "flydsl quick allreduce lamport on a fine-grained inbox (late re-arm)",
+        [test_quick_allreduce_lamport_finegrained(*case) for case in lamport_fg],
+    )
     os.environ["AITER_QUICK_REDUCE_QUANTIZATION"] = HIP_QR_REGIME
     aiter.qr_max_size()
     _summarize(
@@ -3924,6 +4811,7 @@ def _verify(args, tps, algos, dts, link) -> None:
 def _verify_fused(tps, algos, extended: bool) -> None:
     """The fused (all-reduce + residual add + RMSNorm) verify sweeps. The
     mesh-only rows need the mesh among the requested schedules."""
+    algos = [a for a in algos if a in FUSED_ALGORITHMS]
     pad = [c for c in _FUSED_PAD_CASES if c[0] in tps]
     pad_exact = [c for c in _FUSED_PAD_EXACT_CASES if c[0] in tps]
     mesh = "mesh" in algos
@@ -3972,6 +4860,14 @@ def _verify_fused(tps, algos, extended: bool) -> None:
             test_quick_allreduce_rmsnorm_run_ahead(tp, *case, algorithm)
             for tp, algorithm in itertools.product(tps, algos)
             if (case := _run_ahead_case(tp, algorithm))
+        ],
+    )
+    _summarize(
+        "flydsl quick allreduce rmsnorm lamport on a fine-grained inbox (late re-arm)",
+        [
+            test_quick_allreduce_rmsnorm_lamport_finegrained(tp, algorithm, st)
+            for tp, algorithm, st in _FUSED_LAMPORT_FINEGRAINED_CASES
+            if tp in tps and algorithm in algos
         ],
     )
     _summarize(
@@ -4128,9 +5024,10 @@ def _bench_fused_rank(
     as production builds it, the *extra* engines from ``--candidates``,
     ``FUSED_STOCK`` and ``EXACT_STOCK``. Where the fused policy routes a case
     to the one-shot, ``OneShotAllReduceRMSNorm`` as ``oneshot`` too, so every
-    row has the FlyDSL kernel production would run. Each schedule also runs
-    unfused, as ``<schedule>+norm`` (see ``_unfused_bench_thunks``), and with
-    *mxfp4* (gfx950) quantizing, as ``<schedule>_mxfp4`` and
+    row has the FlyDSL kernel production would run. Each schedule with a plain
+    ladder also runs unfused, as ``<schedule>+norm`` (see
+    ``_unfused_bench_thunks``), and with *mxfp4* (gfx950) each schedule
+    quantizes, as ``<schedule>_mxfp4``, and its unfused path too, as
     ``<schedule>+norm+mxfp4``. A case is ``(tokens, hidden)``. Returns, per
     case, whether production would run the HIP fused kernel on it and each
     candidate's per-rank result.
@@ -4189,9 +5086,12 @@ def _bench_fused_rank(
             **knobs,
         )
     # The all-reduce each schedule's fused kernel replaces, as production
-    # builds it, for the unfused columns.
+    # builds it, for the unfused columns. A schedule can ship fused only
+    # (the ring on gfx950/xGMI); it has no unfused columns.
     plains = {}
     for algorithm in algorithms if every else ():
+        if not _ships(tp, algorithm, link):
+            continue
         plains[algorithm] = FlyQuickAllReduce(
             group=gloo,
             device=device,
@@ -4260,11 +5160,16 @@ def _bench_fused_rank(
                 for n in names
             }
             # A --candidates engine whose pinned geometry this width does not
-            # have is left out: n/a.
+            # have is left out: n/a. So is a schedule with no fused build at
+            # this width (the ring at TP8 hidden 12288 needs a 1536-thread row).
             live = {
                 name: eng
                 for name, eng in engines.items()
-                if name in algorithms or _fused_applies(*spec_of[name], tp, hidden)
+                if (name in algorithms and eng.supports_hidden(hidden))
+                or (
+                    name not in algorithms
+                    and _fused_applies(*spec_of[name], tp, hidden)
+                )
             }
             if _fused_route(policy, nbytes) == "oneshot" and oneshot.supports_hidden(
                 hidden
@@ -4352,7 +5257,8 @@ def _bench_fused_rank(
                 res[f"{a}_mxfp4"]["variant"] = engines[a].variant(
                     hidden, nbytes, mxfp4=True
                 )
-                res[f"{a}+norm+mxfp4"]["variant"] = plains[a].variant(nbytes)
+                if a in plains:
+                    res[f"{a}+norm+mxfp4"]["variant"] = plains[a].variant(nbytes)
             wire = "fp16" if qr is not None and qr.use_fp16_kernels else "bf16"
             for name in FUSED_STOCK:
                 if name in res:
@@ -4398,12 +5304,15 @@ def _unfused_bench_thunks(
                 x, residual, weight, eps, q, q_s, out=o[0], residual_out=o[1]
             )
 
+        thunks[f"{a}_mxfp4"] = _fused_mxfp4
+        if a not in plains:
+            continue
+
         def _unfused_mxfp4(p=plains[a], o=outs[f"{a}+norm+mxfp4"]):
             p.allreduce(x, ar_buf)
             rmsnorm2d_fwd_with_add(o[0], ar_buf, residual, o[1], weight, eps)
             per_1x32_f4_quant_hip(o[0], shuffle=True)
 
-        thunks[f"{a}_mxfp4"] = _fused_mxfp4
         thunks[f"{a}+norm+mxfp4"] = _unfused_mxfp4
     return thunks
 
@@ -4481,10 +5390,13 @@ def bench_quick_allreduce_rmsnorm(
         "hip_fused in prod": rows[0]["hip prod"],
     }
     for algorithm in algorithms:
-        ret[f"{algorithm} vs quantized"] = fab.speedup(quant_us, got[algorithm]["us"])
+        # A schedule with no fused build at this width has no time: n/a.
+        mine = got.get(algorithm)
+        mine_us = mine["us"] if mine else None
+        ret[f"{algorithm} vs quantized"] = fab.speedup(quant_us, mine_us)
         unfused = got.get(f"{algorithm}+norm")
         ret[f"{algorithm} vs unfused"] = fab.speedup(
-            unfused["us"] if unfused else None, got[algorithm]["us"]
+            unfused["us"] if unfused else None, mine_us
         )
         if mxfp4:
             fused, unfused = got.get(f"{algorithm}_mxfp4"), got.get(
@@ -4499,6 +5411,7 @@ def bench_quick_allreduce_rmsnorm(
 
 
 def _bench_fused(args, tps, algos, link) -> None:
+    algos = tuple(a for a in algos if a in FUSED_ALGORITHMS)
     extra = _candidates(args, "ar_rmsnorm", algos)
     mxfp4 = args.mxfp4
     if mxfp4 and ARCH != "gfx950":
@@ -4511,8 +5424,13 @@ def _bench_fused(args, tps, algos, link) -> None:
     )
     rows = []
     for tp in tps:
+        # A schedule with no fused ladder at this (arch, link, tp) is never
+        # built.
+        shipped = tuple(a for a in algos if _ships(tp, a, link, fused=True))
+        if not shipped:
+            continue
         policy = fly_policy.resolve_fused_policy(world_size=tp, link=link)
-        key = _bench_key(tp, algos, None, None, extra, "ar_rmsnorm", mxfp4)
+        key = _bench_key(tp, shipped, None, None, extra, "ar_rmsnorm", mxfp4)
         for shape in shapes:
             _register(key, shape)
         rows += [
@@ -4520,7 +5438,7 @@ def _bench_fused(args, tps, algos, link) -> None:
                 tokens,
                 hidden,
                 tp,
-                algos,
+                shipped,
                 route=_fused_route(policy, tokens * hidden * 2),
                 extra=extra,
                 mxfp4=mxfp4,
@@ -4723,7 +5641,7 @@ def _bench(args, tps, algos, link) -> None:
         else:
             payloads = {n for a in shipped for n in _ship_payloads(tp, a, link)[0]}
             shapes = [(n // _ROW_BYTES, HIDDEN) for n in sorted(payloads)]
-        policy = fly_policy.resolve_family_policy(world_size=tp, link=link)
+        policy = _policy(tp, link)
         for grid_cap, block in itertools.product(args.grid_cap, args.block):
             # Every case of a spawn is registered before its first result.
             for shape in shapes:
@@ -4882,6 +5800,16 @@ def main():
         help="bench, ar_rmsnorm on gfx950: also time each schedule's\n"
         "MXFP4-quantizing fused kernel against its unfused path.",
     )
+    parser.add_argument(
+        "--handshake",
+        choices=("lamport",),
+        default=None,
+        help="verify: run every plain mesh and ring engine on the Lamport\n"
+        "handshake, e.g. the PCIe ring ladders, which still ship flag (the\n"
+        "fine-grained inbox re-arms a round late). The fused and\n"
+        "production-dispatch checks keep their ladders' handshakes.\n"
+        "    e.g.: --handshake lamport",
+    )
     fab.add_bench_args(parser)
     args = parser.parse_args()
     fab.check_bench_args(parser, args)
@@ -4893,9 +5821,10 @@ def main():
     if args.list_candidates:
         fab.write_candidates(_list_candidates(args))
         return
-    global _TIMING, _BASELINES
+    global _TIMING, _BASELINES, _HANDSHAKE
     _TIMING = (args.reps, args.rounds)
     _BASELINES = args.baselines
+    _HANDSHAKE = args.handshake
 
     tps = fab.select_world_sizes(
         args.tp or list(SUPPORTED_WORLDS),
