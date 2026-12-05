@@ -216,7 +216,9 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                     out_id = (lane == k).select(idx, out_id)
                     out_val = (lane == k).select(w, out_val)
                 scale = i32_scale.bitcast(fx.Float32)
-                factor = scale / total
+                # as topk_gating's RENORM_SUM_FLOOR: four underflowed (or NaN) scores give zero weights, not inf / NaN
+                floor = fx.Float32(1e-20)
+                factor = scale / (total > floor).select(total, floor)
                 off = t * i32_stk + lane
                 _buf_store(wr, off, out_val * factor, fx.Float32, mask=lane < K)
                 _buf_store(ir, off, out_id, mask=lane < K)

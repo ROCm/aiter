@@ -311,6 +311,19 @@ def test_pad_rows_follow_num_valid_rows_across_graph_replays(n):
         assert route_quant_small(x, w, wl, bias, SCALE, cfg, bad) is None
 
 
+@pytest.mark.parametrize("n", [8, 32, 64, 128])
+def test_underflowed_scores_give_zero_weights(n):
+    """Logits of -96 underflow every sigmoid to 0: the renorm divides by the floor (topk_gating's RENORM_SUM_FLOOR),
+    so the weights are zero, not inf / NaN."""
+    x = torch.ones(n, H, device="cuda", dtype=torch.bfloat16)
+    w = torch.full((E, H), -1.0 / 64, device="cuda", dtype=torch.float32)
+    bias = torch.zeros(E, device="cuda", dtype=torch.float32)
+    r = route_quant_small(x, w, router_line_layout(w), bias, SCALE, small_cfg(n)[1])
+    wt, ids = r[2], r[3]
+    assert torch.isfinite(wt).all() and (wt == 0).all()
+    assert ((ids >= 0) & (ids < E)).all()
+
+
 def test_router_unsupported_inputs_return_none():
     x, w, bias = _router_inputs(8, 1)
     wl, cfg = router_line_layout(w), small_cfg(8)[1]
