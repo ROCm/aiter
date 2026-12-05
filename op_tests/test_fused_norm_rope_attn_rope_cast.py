@@ -17,6 +17,7 @@ import torch
 
 import aiter
 from aiter import (
+    FusedAttentionTailPlan,
     dtypes,
 )
 from aiter import (
@@ -1744,14 +1745,23 @@ def check_native_split_integer_width_and_error_recovery(bad_splits):
         )
 
 
-def check_h64_wide_decode(tokens, position_dtype):
+def check_wide_decode(heads, tokens, position_dtype):
     args = make_benchmark_inputs(
-        tokens, 64, 512, 128, 1024, torch.bfloat16, "unprepared", "decode", "separate"
+        tokens,
+        heads,
+        512,
+        128,
+        1024,
+        torch.bfloat16,
+        "unprepared",
+        "decode",
+        "separate",
     )
     device = args["q"].device
     args["positions"] = args["positions"].flip(0).to(position_dtype)
     # Keep the capture capacities fixed while varying the work per six queries.
     lengths = (torch.arange(tokens, device=device) // 6 * 73) % 513
+    lengths[-1].clamp_min_(23)
     indices = args["kv_indices_prefix"]
     live = indices.reshape(tokens, 512)[
         torch.arange(512, device=device) < lengths[:, None]
@@ -1759,6 +1769,22 @@ def check_h64_wide_decode(tokens, position_dtype):
     indices[: live.numel()].copy_(live)
     args["kv_indptr_prefix"][1:].copy_(lengths.cumsum(0))
     expected = run_torch(args)
+
+    prefix = args["kv_indptr_prefix"]
+    extend = args["kv_indptr_extend"]
+    ends = prefix[-1:].clone(), extend[-1:].clone()
+    # Use compact KV for the independent oracle, before shifting the prefix IDs.
+    # At T=144 the 23 + 31 mixed-source row exercises SingleTileH64.
+    short_prefix_end = prefix[-2:-1] + 23
+    short_extend_end = extend[-2:-1] + 31
+    last = dict(
+        args,
+        q=args["q"][-1:],
+        positions=args["positions"][-1:],
+        kv_indptr_prefix=torch.cat((prefix[-2:-1], short_prefix_end)),
+        kv_indptr_extend=torch.cat((extend[-2:-1], short_extend_end)),
+    )
+    short_expected = run_torch(last)
 
     # The same rows start at byte 2**32 in the wide value buffer. Zero-valued
     # low rows make an accidentally truncated byte offset observable.
@@ -1789,6 +1815,26 @@ def check_h64_wide_decode(tokens, position_dtype):
         workspace = torch.empty(tokens - 512, 2, 64, 516, device=device)
         with _raises(RuntimeError, match="workspace"):
             public_v41(**args, num_splits=2, workspace=workspace)
+
+    plan = FusedAttentionTailPlan(prefix, extend) if heads == 64 else None
+    replay = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(replay):
+        if plan is not None:
+            plan.update(prefix, extend)
+        graph_out, graph_scale, _ = public_v41(**args, tail_plan=plan)
+
+    for prefix_end, extend_end, last_expected in (
+        (*ends, expected[-1:]),
+        (short_prefix_end, short_extend_end, short_expected),
+        (prefix[-2:-1], extend[-2:-1], torch.zeros_like(short_expected)),
+        (*ends, expected[-1:]),
+    ):
+        prefix[-1:].copy_(prefix_end)
+        extend[-1:].copy_(extend_end)
+        replay.replay()
+        actual = dequantize(graph_out, graph_scale)
+        _check_output(actual[:-1], expected[:-1])
+        _check_output(actual[-1:], last_expected)
 
 
 def check_prefill_address_width(wide_view, rows, tokens, heads=64, topk=1024):
@@ -2700,28 +2746,36 @@ def run_contract_checks():
     checks = [
         (check_raw_q_dtype_contract, [("direct", [False, True])]),
         (
-            check_h64_wide_decode,
+            check_wide_decode,
             [
                 (
-                    "tokens",
-                    [
-                        257,
-                        264,
-                        513,
-                        520,
-                        521,
-                        536,
-                        537,
-                        540,
-                        560,
-                        561,
-                        564,
-                        576,
-                        577,
-                        582,
-                        600,
-                        601,
-                        768,
+                    "heads,tokens",
+                    [(32, t) for t in (64, 65, 128, 129)]
+                    + [
+                        (64, t)
+                        for t in (
+                            144,
+                            256,
+                            257,
+                            264,
+                            265,
+                            512,
+                            513,
+                            520,
+                            521,
+                            536,
+                            537,
+                            540,
+                            560,
+                            561,
+                            564,
+                            576,
+                            577,
+                            582,
+                            600,
+                            601,
+                            768,
+                        )
                     ],
                 ),
                 ("position_dtype", [torch.int32, torch.int64]),
