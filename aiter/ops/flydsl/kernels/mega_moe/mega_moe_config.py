@@ -403,6 +403,9 @@ class FusedStage1Knobs:
     # payload tasks send route headers only (0: off).
     presend_all_tokens: int = 0
     skew_gate: bool = False
+    # With skew_gate: every source flags its ordered rows in its count words, and a rank one of whose sources ordered
+    # also claims GEMM1 by XCD and n-tile (False: the plan picks the schedule from the rank's inbound rows alone).
+    gate_ordered: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
     # With skew_gate: a launch counts as skewed when its largest expert holds at least 1/skew_den of the m-tiles
@@ -2250,6 +2253,8 @@ def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     """
     config = _tune_v41_flash_ep4_large_base(config)
     # big_tokens 3072: twice EP4's rows an expert, so uniform routing gains from 4096 tokens a rank (it loses below).
+    # gate_ordered: a source orders every destination's rows once any destination looks skewed to it, so a rank that
+    # receives ordered rows claims in that order.
     # early_p_base 16: a launch the gate leaves on the base schedule keeps every CTA in GEMM1 to its end.
     # comb_tok_wait off: a runtime whose ranks can end apart keeps its own route-major payload (GiBs per GPU).
     config = replace(
@@ -2260,6 +2265,7 @@ def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
             xcd_n=True,
             ordered_rows=True,
             skew_gate=True,
+            gate_ordered=True,
             big_tokens=3072,
         ),
         fused_stage2=replace(
