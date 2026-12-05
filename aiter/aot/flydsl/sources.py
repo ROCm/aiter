@@ -145,6 +145,7 @@ AOT_CACHES = {
     "preshuffle_gemm_a8": {
         "sources": (
             "kernels/preshuffle_gemm.py",
+            "kernels/preshuffle_gemm_support.py",
             "kernels/mfma_preshuffle_pipeline.py",
             "kernels/splitk_epilogue.py",
             "kernels/communication_ops_utils.py",
