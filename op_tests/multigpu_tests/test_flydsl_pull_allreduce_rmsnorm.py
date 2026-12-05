@@ -357,46 +357,6 @@ def _worker_mxfp8(rank, port):
                     out, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
                 )
             graphs.append((rows, x, r, graph, mx, (q, s, res)))
-    # graph-replay time of the fused launch against bf16 + per_1x32_mx_quant_hip
-    # (rank 0 reports; every rank replays together)
-    timed = []
-    with eng.capture():
-        for rows in ROWS:
-            x = _data(rows, 3, rank, device)
-            r = _data(rows, 4, rank, device)
-            fused, split = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-            with torch.cuda.graph(fused):
-                for _ in range(ITERS):
-                    eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS)
-            with torch.cuda.graph(split):
-                for _ in range(ITERS):
-                    out, _res = eng.allreduce_rmsnorm(
-                        x, r, weight, EPS, gemma_norm=True
-                    )
-                    per_1x32_mx_quant_hip(
-                        out, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
-                    )
-            # the registered inputs must outlive the capture's registration
-            timed.append((rows, fused, split, x, r))
-    table = []
-    for rows, fused, split, _x, _r in timed:
-        us = []
-        for graph in (fused, split, fused, split):
-            torch.cuda.synchronize()
-            dist.barrier(group)
-            t0, t1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(True)
-            t0.record()
-            graph.replay()
-            t1.record()
-            t1.synchronize()
-            us.append(t0.elapsed_time(t1) * 1e3 / ITERS)
-        table.append((rows, min(us[0], us[2]), min(us[1], us[3])))
-    if rank == 0:
-        print(
-            "\n| rows | MXFP8 fused us | bf16 + per_1x32_mx_quant_hip us |\n|---|---|---|"
-        )
-        for rows, f, sp in table:
-            print(f"| {rows} | {f:.1f} | {sp:.1f} |")
 
     bad = []
     for rows, x, r, graph, mx, ref in graphs:
