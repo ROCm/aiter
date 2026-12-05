@@ -575,6 +575,50 @@ def fused_moe(
     )
 
 
+def moe_route_quant(
+    hidden_states,
+    router_weight,
+    correction_bias,
+    routed_scaling_factor=2.0,
+    router_weight_lines=None,
+):
+    """Router entry of the MiniMax-M3.1 decode shape (E128 top-4,
+    H6144, 8-128 rows): router GEMM (fp32 gate, bf16x3), biased sigmoid top-4 with the routed scale folded into the
+    weights, and the MXFP4 (routed) / MXFP8 (shared expert) input quant, in one or two launches, with the split-K
+    and tile of ``RouterCfg.default`` for the row count.
+
+    Returns ``((fp4 codes, e8m0), (fp8 codes, e8m0), topk_weight, topk_ids)``, or None outside the covered inputs
+    (another row count, gate, dtype or device), so a caller
+    can select its fallback on None. The consumer of the two quantized inputs (the folded expert chain) arrives
+    with the expert-chain PR.
+    ``router_weight_lines`` (``router_line_layout``) is built and cached from ``router_weight`` when omitted.
+    """
+    from aiter.ops.flydsl.fused_moe_m3_decode import router_lines
+    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import ROWS
+    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_chain import (
+        route_quant_small,
+    )
+
+    m = hidden_states.shape[0] if hidden_states.dim() == 2 else 0
+    if not (ROWS[0] <= m <= ROWS[1]):
+        # the internal router covers 1-128 rows, the expert chain behind this entry 8-128
+        return None
+    if (
+        router_weight_lines is None
+        and router_weight.is_contiguous()
+        and tuple(router_weight.shape) == (128, 6144)
+        and router_weight.dtype == torch.float32
+    ):  # route_quant_small returns None for any other gate: do not build the line layout for it
+        router_weight_lines = router_lines(router_weight)
+    return route_quant_small(
+        hidden_states,
+        router_weight,
+        router_weight_lines,
+        correction_bias,
+        routed_scaling_factor,
+    )
+
+
 def fused_moe_fake(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,  # [expert(local_expert:EP), inter_dim*2, dim] N,K
