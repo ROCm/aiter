@@ -143,3 +143,59 @@ def test_fused_sigmoid_mul_row_strided(n_tokens, dtype, x_layout, use_explicit_o
 
     torch.testing.assert_close(ret, ref, rtol=1e-2, atol=1e-2)
     assert torch.equal(merged, merged_before), "the gate source must be untouched"
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 64, 129, 4099])
+@pytest.mark.parametrize("packed_gate", [True, False])
+def test_fused_sigmoid_mul_head_rmsnorm(tokens, packed_gate):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    dtype = torch.bfloat16
+    head_dim = 64
+    width = 32 * head_dim
+    eps = 1e-6
+    x, gate = generate_fused_sigmoid_mul_inputs((tokens, width), dtype)
+    if packed_gate:
+        gate = torch.randn(tokens, 4608, dtype=dtype, device="cuda")[:, -width:]
+    heads = x.view(-1, head_dim).float()
+    norm = (heads * torch.rsqrt(heads.square().mean(-1, keepdim=True) + eps)).to(dtype)
+    norm = norm.view_as(x)
+    expected = norm * gate.sigmoid()
+
+    fused = fused_sigmoid_mul(
+        x,
+        gate,
+        torch.empty_like(x),
+        rms_group_size=head_dim,
+        rms_eps=eps,
+        round_sigmoid=True,
+    )
+    separate_gate = fused_sigmoid_mul(norm, gate, round_sigmoid=True)
+
+    torch.testing.assert_close(fused, expected, rtol=8e-3, atol=2e-3)
+    torch.testing.assert_close(separate_gate, expected, rtol=8e-3, atol=2e-3)
+
+
+def test_fused_sigmoid_mul_matches_two_launches_on_gfx1250():
+    from aiter import rms_norm
+    from aiter.jit.utils.chip_info import get_gfx
+
+    if not torch.cuda.is_available() or get_gfx() != "gfx1250":
+        pytest.skip("gfx1250 required")
+
+    head_dim, eps = 64, 1e-6
+    dtype = torch.bfloat16
+    x, _ = generate_fused_sigmoid_mul_inputs((64, 2048), dtype)
+    gate = torch.randn(64, 4608, dtype=dtype, device="cuda")[:, -2048:]
+    unit_weight = torch.ones(head_dim, dtype=dtype, device="cuda")
+    norm = rms_norm(x.view(-1, head_dim), unit_weight, eps).view_as(x)
+    expected = fused_sigmoid_mul(norm, gate, round_sigmoid=True)
+    actual = fused_sigmoid_mul(
+        x,
+        gate,
+        torch.empty_like(x),
+        rms_group_size=head_dim,
+        rms_eps=eps,
+        round_sigmoid=True,
+    )
+    torch.testing.assert_close(actual, expected, rtol=8e-3, atol=2e-3)
