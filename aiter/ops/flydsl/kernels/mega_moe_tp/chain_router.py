@@ -25,6 +25,8 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..minimax_m3_moe_prefill.moe_flydsl_common.utils import PRELOAD_HINTS, _as_f32
+from ..moe_sorting_onewg import _raw
 from ..tensor_shim import (
     buf_base_i64,
     buf_copy_atom,
@@ -32,18 +34,11 @@ from ..tensor_shim import (
     buf_copy_store,
     ptr_buf_tensor,
 )
+from .common import fp4_pack
 
 H, E, TOPK = 6144, 128, 4
 BLOCKS = H // 32  # 32-value quant groups per row
 assert BLOCKS % 64 == 0
-
-PRELOAD_HINTS = {
-    "llvm_options": {
-        "amdgpu-kernarg-preload": True,
-        "amdgpu-kernarg-preload-count": 16,
-    }
-}
-
 
 NEG_LOG2E = -1.44269504088896340736
 
@@ -58,11 +53,6 @@ FULL_DPP = (0xB1, 0x4E, 0x141, 0x140)
 
 
 # ---------------------------------------------------------------- buffer tensors
-
-
-def _raw(x):
-    """Unwrap only at LLVM intrinsic and inline-assembly boundaries."""
-    return x.ir_value() if hasattr(x, "ir_value") else x
 
 
 def _buf(base, nbytes, elem=fx.Int32, width=1, base_byte_offset=None):
@@ -177,24 +167,6 @@ def _bits(f):
     return fx.Float32(f).bitcast(fx.Int32)
 
 
-def _as_f32(i):
-    return fx.Int32(i).bitcast(fx.Float32)
-
-
-def _cvt_pk_fp4(old, a, b, scale_f32, sel):
-    """v_cvt_scalef32_pk_fp4_f32: two f32 / scale -> 2 e2m1 into byte ``sel`` (FlyDSL's rocdl wrapper)."""
-    return fx.Int32(
-        fx.rocdl.cvt_scalef32_pk_fp4_f32(
-            T.i32,
-            fx.as_ir_value(old),
-            fx.as_ir_value(a),
-            fx.as_ir_value(b),
-            fx.as_ir_value(scale_f32),
-            sel,
-        )
-    )
-
-
 def _e8m0_even_e2m1(amax):
     """Quark FP4 even scale of a nonnegative f32 amax, exponent byte >= 1: exponent(amax + half an e2m1 mantissa ulp,
     0x200000) - 2, the subtraction folded into the bias (a signed shift for tiny inputs).
@@ -275,14 +247,7 @@ def _dual_quant_store(i32_m, arg_q, arg_s, arg_q8, arg_s8, blk, xv):
     _buf_store(s8r, blk, e8.to(fx.Int8), fx.Int8)
     e8m0 = _e8m0_even_e2m1(amax)
     scale_f = _as_f32(e8m0 << 23)
-    qo = []
-    for d in range_constexpr(4):
-        p = fx.Int32(0)
-        for kk in range_constexpr(4):
-            p = _cvt_pk_fp4(
-                p, vals[8 * d + 2 * kk], vals[8 * d + 2 * kk + 1], scale_f, kk
-            )
-        qo.append(p)
+    qo = [fp4_pack(vals[8 * d : 8 * d + 8], scale_f) for d in range_constexpr(4)]
     _buf_store(qr, blk * 4, Vec.from_elements(qo, fx.Int32), width=4)
     _buf_store(sr, blk, fx.Int32(e8m0).to(fx.Int8), fx.Int8)
 

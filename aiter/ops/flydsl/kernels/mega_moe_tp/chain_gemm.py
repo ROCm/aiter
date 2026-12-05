@@ -24,12 +24,14 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .chain_router import _buf, _buf_load, _buf_store, _e8m0_fp8, _fp8, _raw
+from ..minimax_m3_moe_prefill.moe_mxfp4.gemm1_prefill import _swiglu_oai
+from ..moe_sorting_onewg import _raw, _wave_incl_scan_i32
+from .chain_router import _buf, _buf_load, _buf_store, _e8m0_fp8, _fp8
+from .common import fp4_pack
 
 H, I, E, TOPK = 6144, 768, 128, 4
 
@@ -90,30 +92,6 @@ def _mfma(a, b, acc, sa, sb, b_byte, transpose=False, fp8=False):
     return llvm.inline_asm(ty, ops, asm, cons, has_side_effects=True)
 
 
-def _fp4(old, a, b, scale, sel):
-    """FP32 pair -> packed MXFP4 into byte pair ``sel`` of ``old``
-    (``v_cvt_scalef32_pk_fp4_f32``, through FlyDSL's rocdl wrapper)."""
-    return fx.Int32(
-        fx.rocdl.cvt_scalef32_pk_fp4_f32(
-            T.i32, _raw(old), _raw(a), _raw(b), _raw(scale), sel
-        )
-    )
-
-
-def _swiglu(g, u):
-    """SwiGLU-OAI in fp32: g <= 7, -7 <= u <= 7, g * sigmoid(1.702 g) * (u + 1), the sigmoid
-    by exp2 + rcp. The same formula in the MXFP4 routed-expert tile and the MXFP8
-    shared-expert tile.
-    """
-    g = (g < fx.Float32(7)).select(g, fx.Float32(7))
-    u = (u < fx.Float32(7)).select(u, fx.Float32(7))
-    u = (u > fx.Float32(-7)).select(u, fx.Float32(-7))
-    t = (g * fx.Float32(1.702)) * fx.Float32(-1.4426950408889634)
-    e = fx.Float32(fx.rocdl.exp2(T.f32, _raw(t)))
-    r = fx.Float32(fx.rocdl.rcp(T.f32, _raw(fx.Float32(1) + e)))
-    return (g * r) * (u + fx.Float32(1))
-
-
 def _load8(buf, off, soff, plane=16):
     """Two 16-byte loads ``plane`` dwords apart as one 8-dword MFMA operand (MXFP8 tiles'
     wider K-step load); ``soff`` is in bytes."""
@@ -134,25 +112,6 @@ TAB = 80  # 16 rows, 64 per-lane dummy slots
 
 
 WAVE_BYTES = (HIST + TAB) * 4  # one wave's LDS slice
-
-
-_WAVE_SCAN_DPP = (
-    (0x111, 0xF, True),
-    (0x112, 0xF, True),
-    (0x114, 0xF, True),
-    (0x118, 0xF, True),
-    (0x142, 0xA, False),
-    (0x143, 0xC, False),
-)
-
-
-def wave_incl_scan_i32(x):
-    """Inclusive prefix sum of an i32 over the 64 lanes of a wave (DPP, no LDS)."""
-    zero = _raw(fx.Int32(0))
-    for ctrl, row_mask, bound in _WAVE_SCAN_DPP:
-        t = _rocdl_ops.update_dpp(T.i32, zero, _raw(x), ctrl, row_mask, 0xF, bound)
-        x = x + fx.Int32(t)
-    return x
 
 
 def wave_expert(ids, m, block, lane, hb, pairs):
@@ -198,7 +157,7 @@ def wave_expert(ids, m, block, lane, hb, pairs):
     c0, c1 = fx.Int32(cc[0]), fx.Int32(cc[1])
     # the canonical block order on the counts
     b0, b1 = (c0 + 15) >> 4, (c1 + 15) >> 4
-    end = wave_incl_scan_i32(b0 + b1)
+    end = _wave_incl_scan_i32(b0 + b1)
     start = end - b0 - b1
     total = fx.Int32(fx.rocdl.readlane(T.i32, end, fx.Int32(63)))
     has = (block >= start) & (block < end)
@@ -245,14 +204,6 @@ def id_pairs_for(n):
     return 64 if n <= 16 else 128 if n <= 32 else 256 if n <= 64 else 512
 
 
-def max_sorted_rows(n_tokens: int, E: int, topk: int, block_m: int) -> int:
-    """Aiter's bound (``moe_3stage_sort.cuh`` contract): every active expert pads by
-    < block_m rows."""
-    active = min(E, n_tokens * topk)
-    cumsum_max = n_tokens * topk + active * (block_m - 1)
-    return ((cumsum_max + block_m - 1) // block_m) * block_m
-
-
 # ---------------------------------------------------------------- tiles
 
 
@@ -291,7 +242,7 @@ def _swiglu_amax(vals, mi):
     """
     y = [
         [
-            _swiglu(
+            _swiglu_oai(
                 fx.Float32(vals[mi * 4 + ni * 2][v]),
                 fx.Float32(vals[mi * 4 + ni * 2 + 1][v]),
             )
@@ -677,8 +628,7 @@ def compile_routed_gemm1_id_rows(*, kw=1, pf=3, bm=16, pairs=256, prio=None):
                     scale = (e << 23).bitcast(fx.Float32)
                     row = mb * bm + mi * 16 + l16
                     for ni in range_constexpr(2):
-                        pk = _fp4(fx.Int32(0), y[ni][0], y[ni][1], scale, 0)
-                        pk = _fp4(pk, y[ni][2], y[ni][3], scale, 1)
+                        pk = fp4_pack(y[ni], scale)
                         off = row * (I // 2) + col // 2 + ni * 8 + q16 * 2
                         _buf_store(
                             qr,

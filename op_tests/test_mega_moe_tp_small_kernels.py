@@ -40,11 +40,11 @@ from aiter.ops.flydsl.kernels.mega_moe_tp.chain import (
 from aiter.ops.flydsl.kernels.mega_moe_tp.chain_gemm import (
     WAVE_BYTES,
     id_pairs_for,
-    max_sorted_rows,
     wave_block_rows,
     wave_expert,
 )
 from aiter.ops.flydsl.kernels.mega_moe_tp.chain_router import compile_router_nblocks
+from aiter.ops.flydsl.kernels.moe_sorting_onewg import max_sorted_rows
 
 H, I, E, TOPK, SCALE, G = 6144, 768, 128, 4, 2.0, 32  # G: values per quant group
 

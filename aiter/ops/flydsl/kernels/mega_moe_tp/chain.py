@@ -39,6 +39,7 @@ from aiter.moev2.shapes import get_padded_M
 from aiter.ops.shuffle import shuffle_scale, shuffle_weight
 
 from ..moe_slots_shared_reduce import moe_slots_shared_reduce
+from ..moe_sorting_onewg import max_sorted_rows
 from ..tensor_shim import _run_compiled
 from ..topk.topk_launch import _launcher_on
 from .chain_gemm import (
@@ -49,7 +50,6 @@ from .chain_gemm import (
     compile_gemm1_shared_first,
     compile_gemm2_shared_first,
     id_pairs_for,
-    max_sorted_rows,
 )
 from .chain_router import (
     compile_router_direct,
