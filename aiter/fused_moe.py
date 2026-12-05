@@ -1386,7 +1386,9 @@ def _fused_moe_impl(
         activation, beta, linear_beta, swiglu_limit
     )
 
-    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False):
+    def _resolve_metadata(
+        disable_inline_sort=False, exclude_mxmoe=False, exclude_flydsl_bspp=False
+    ):
         metadata = get_2stage_cfgs(
             get_padded_M(config_M),
             model_dim,
@@ -1424,6 +1426,7 @@ def _fused_moe_impl(
             has_num_local_tokens=num_local_tokens is not None,
             has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
             block_size_M=block_size_M,
+            _exclude_flydsl_bspp=exclude_flydsl_bspp,
         )
         return (
             metadata if _metadata_transform is None else _metadata_transform(metadata)
@@ -1467,6 +1470,17 @@ def _fused_moe_impl(
                 raise NotImplementedError(
                     f"No fallback backend supports block_size_M={block_size_M}; "
                     f"resolved backend requires block_m={metadata.block_m}"
+                )
+        if _is_flydsl_bspp_metadata(metadata):
+            # Its tuned rows match on shape and dtype; the kernels also need
+            # power-of-two scales, a value property checked (and cached) here.
+            from aiter.ops.flydsl.moe_blockscale_pp import bspp_operands_unsupported
+
+            reason = bspp_operands_unsupported(w1, w2, w1_scale, w2_scale)
+            if reason:
+                _warn_flydsl_bspp_fallback(reason)
+                metadata = _resolve_metadata(
+                    disable_inline_sort=bool(herd_topk), exclude_flydsl_bspp=True
                 )
         if herd_topk and (
             metadata.flat or metadata.output_aux or metadata.full_impl is not None
@@ -2449,6 +2463,24 @@ def _mxmoe_opus_cfg_unsupported(
     return ""
 
 
+def _is_flydsl_bspp_metadata(metadata: MOEMetadata) -> bool:
+    """Whether ``metadata`` runs the gfx950 block-FP8 whole-forward backend."""
+    implementation = getattr(metadata.full_impl, "implementation", None)
+    if implementation is None:
+        return False
+    from aiter.ops.flydsl import moe_blockscale_pp
+
+    return implementation is moe_blockscale_pp.run_moe_bs_pp_impl
+
+
+@functools.lru_cache(maxsize=64)
+def _warn_flydsl_bspp_fallback(reason: str) -> None:
+    logger.warning(
+        f"[fused_moe] FlyDSL block-FP8 backend cannot run this call ({reason}); "
+        "using default heuristics"
+    )
+
+
 def _is_mxmoe_opus_metadata(metadata: MOEMetadata) -> bool:
     return (
         getattr(metadata.stage1, "func", metadata.stage1) is _mxfp4_a4w4_stage1_fw
@@ -2876,6 +2908,7 @@ def get_2stage_cfgs(
     _has_input_activation_scales=False,
     has_global_scale=False,
     block_size_M=None,
+    _exclude_flydsl_bspp=False,
 ):
     gate_mode = GateMode(gate_mode)
     if q_dtype_w == dtypes.fp4x2 and has_global_scale:
@@ -3253,6 +3286,23 @@ def get_2stage_cfgs(
                 f"[fused_moe] discarding FlyDSL tuned config for unsupported "
                 f"activation {activation}; using default heuristics"
             )
+        elif (
+            kn1.startswith("impl__flydsl_bspp__") and activation != ActivationType.Silu
+        ):
+            # The activation-agnostic fallback lookup can match this row for
+            # Swiglu, which the generic FlyDSL check above lets through; the
+            # backend implements SiLU only.
+            cfg = None
+            logger.warning(
+                f"[fused_moe] discarding FlyDSL block-FP8 config for unsupported "
+                f"activation {activation}; using default heuristics"
+            )
+        elif _exclude_flydsl_bspp and kn1.startswith("impl__flydsl_bspp__"):
+            cfg = None
+            logger.warning(
+                f"[fused_moe] discarding FlyDSL block-FP8 config for {keys}: "
+                "excluded for this invocation; using default heuristics"
+            )
         elif kn1.startswith("flydsl_moe1_abf16_") and (
             has_stage1_bias
             or has_stage2_bias
@@ -3513,7 +3563,18 @@ def get_2stage_cfgs(
         and cfg is not None
         and str(cfg.get("kernelName1", "")).startswith("impl__flydsl_gfx942__")
     )
-    if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
+    # The gfx950 block-FP8 whole-forward backend applies the limit itself.
+    flydsl_bspp_row = (
+        q_type == QuantType.per_1x128
+        and cfg is not None
+        and str(cfg.get("kernelName1", "")).startswith("impl__flydsl_bspp__")
+    )
+    if (
+        clamp_silu_limit
+        and cfg is not None
+        and not flydsl_gfx942_row
+        and not flydsl_bspp_row
+    ):
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)
         if (
             cfg.get("run_1stage", False)
