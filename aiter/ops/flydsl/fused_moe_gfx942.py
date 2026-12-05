@@ -36,12 +36,22 @@ class Config:
     use_batch1_algorithm: bool = False
 
     def __post_init__(self):
-        if self.down_path not in ("default", "1x4_64x256", "8x1_compact"):
+        if self.down_path not in (
+            "default",
+            "1x4_64x256",
+            "8x1_compact",
+            "1x4_ktiled",
+        ):
             raise ValueError(f"Unsupported Down path: {self.down_path}")
         if self.down_output_padding_bytes not in (0, 32, 64, 128):
             raise ValueError("Down output padding must be 0, 32, 64 or 128 bytes")
-        if self.down_path == "default" and self.down_output_padding_bytes != 0:
-            raise ValueError("The default Down path does not support output padding")
+        if (
+            self.down_path in ("default", "1x4_ktiled")
+            and self.down_output_padding_bytes != 0
+        ):
+            raise ValueError(
+                f"The {self.down_path} Down path does not support output padding"
+            )
         if self.down_path != "default" and not self.use_prefill:
             raise ValueError("Specialized Down paths require prefill")
         if self.use_batch1_algorithm and (
@@ -90,13 +100,33 @@ class Config:
         )
 
     def unsupported_reason(self, problem: "_Problem") -> str | None:
+        # Only the prefill GEMM, which the K-tiled Down path also runs, has the
+        # integer MFMA.
+        if problem.int8_weights and self.down_path != "1x4_ktiled":
+            return "int8 weights require prefill with the 1x4_ktiled Down path"
         if self.use_batch1_algorithm and not 2 <= problem.batch <= 8:
             return "direct decoding requires 2 to 8 tokens"
         # Batch 1 runs the batch-1 kernels for any tile; tune it only as 16_16_16.
         tile = (self.BLOCK_M, self.BLOCK_N, self.BLOCK_K)
         if not self.use_prefill and problem.batch == 1 and tile != (16, 16, 16):
             return "batch 1 uses the 16_16_16 config"
-        if self.down_path != "default":
+        if self.down_path == "1x4_ktiled":
+            # It runs the Gate/Up GEMM with the same tile, one K tile of the
+            # activations in LDS at a time, so it has no inter_dim limit. The
+            # empty quant_type is the tuner's shape probe.
+            if problem.quant_type not in ("", "per_tensor"):
+                return "the K-tiled Down path requires per-tensor FP8 or int8 weights"
+            if problem.inter_dim % (2 * self.BLOCK_K) != 0:
+                return (
+                    f"inter_dim={problem.inter_dim} is not divisible by "
+                    f"2*BLOCK_K={2 * self.BLOCK_K} for the K-tiled Down path"
+                )
+            if problem.model_dim % self.BLOCK_N != 0:
+                return (
+                    f"model_dim={problem.model_dim} is not divisible by "
+                    f"BLOCK_N={self.BLOCK_N} for the K-tiled Down path"
+                )
+        elif self.down_path != "default":
             if self.BLOCK_M != 64:
                 return "specialized Down paths require unchanged M64 Gate/Up metadata"
             # The native tuner's empty quant_type is a shape-only probe. The
@@ -160,6 +190,7 @@ class _Problem:
     inter_dim: int
     topk: int
     quant_type: str
+    int8_weights: bool = False
 
 
 _QUANT_TYPE_STR = {
@@ -169,12 +200,20 @@ _QUANT_TYPE_STR = {
 }
 
 
+# Kernel names of the weight dtypes; the activations are quantized to the same.
+_WEIGHT_DTYPE_STR = {
+    torch.bfloat16: "bf16",
+    torch.float8_e4m3fnuz: "fp8",
+    torch.int8: "int8",
+}
+
+
 # Config strings come from tuned rows, so a few hundred cover a process.
 _parse_config = lru_cache(maxsize=256)(Config.from_string)
 
 
 @lru_cache(maxsize=1024)
-def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type):
+def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type, int8_weights):
     """The config and the problem of a call, parsed and checked once per shape."""
     experts, gateup_dim, hidden_dim = w1_shape
     model_dim, inter_dim = w2_shape[1], w2_shape[2]
@@ -189,6 +228,7 @@ def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type):
         inter_dim=inter_dim,
         topk=topk,
         quant_type=_QUANT_TYPE_STR[quant_type],
+        int8_weights=int8_weights,
     )
     unsupported_reason = config.unsupported_reason(problem)
     if unsupported_reason is not None:
@@ -381,7 +421,7 @@ def _run_prefill(
         dtype=hidden_states.dtype,
         device=hidden_states.device,
     )
-    weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
+    weight_dtype_str = _WEIGHT_DTYPE_STR[w1.dtype]
     act_quant_type_str = problem.quant_type
     stream = current_stream_arg()
     quant_func = (
@@ -390,7 +430,7 @@ def _run_prefill(
         else partial(_quant_per_tensor, stream=stream)
     )
 
-    if weight_dtype_str == "fp8":
+    if weight_dtype_str != "bf16":
         gateup_in, a_scale = quant_func(
             hidden_states,
             scale=None,
@@ -442,7 +482,7 @@ def _run_prefill(
         task_num,
     )
 
-    if weight_dtype_str == "fp8":
+    if weight_dtype_str != "bf16":
         down_in, down_in_scale = quant_func(
             gemm1_out.view(problem.batch * problem.topk, -1),
             scale=None,
@@ -467,6 +507,13 @@ def _run_prefill(
         dtype=hidden_states.dtype,
         device=hidden_states.device,
     )
+    down_tile = {"BLOCK_TILE_SIZE_N": 128}
+    if config.down_path == "1x4_ktiled":
+        # The K-tiled Down path runs the Gate/Up GEMM, with its tile.
+        down_tile = {
+            "BLOCK_TILE_SIZE_N": config.BLOCK_N,
+            "BLOCK_TILE_SIZE_K": config.BLOCK_K,
+        }
     down_kernel = _get_compiled_kernel.lazy(
         N=problem.model_dim,
         K=problem.inter_dim,
@@ -474,7 +521,7 @@ def _run_prefill(
         quant_type_str=problem.quant_type,
         TOPK=problem.topk,
         BLOCK_TILE_SIZE_M=config.BLOCK_M,
-        BLOCK_TILE_SIZE_N=128,
+        **down_tile,
         stage="down",
         alg="prefill_1x4",
         E=problem.experts,
@@ -778,16 +825,23 @@ def run_flydsl_moe_gfx942(
         and w2.dtype == torch.float8_e4m3fnuz
         and quant_type in (QuantType.per_Token, QuantType.per_Tensor)
     )
+    # int8 weights and activations are symmetric (zero point 0), one scale per
+    # expert and one per activation tensor.
+    is_int8 = (
+        w1.dtype == torch.int8
+        and w2.dtype == torch.int8
+        and quant_type == QuantType.per_Tensor
+    )
     activation_str = _ACTIVATION_STR.get(activation)
     if (
         hidden_states.dtype != torch.bfloat16
         or expert_mask is not None
         or activation_str is None
-        or not (is_bf16 or is_fp8)
+        or not (is_bf16 or is_fp8 or is_int8)
     ):
         raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
-    if is_fp8 and (w1_scale is None or w2_scale is None):
-        raise ValueError("FP8 weights require both w1_scale and w2_scale")
+    if (is_fp8 or is_int8) and (w1_scale is None or w2_scale is None):
+        raise ValueError("FP8 and int8 weights require both w1_scale and w2_scale")
     if is_bf16:
         if w1_scale is not None or w2_scale is not None:
             raise NotImplementedError("BF16 weights do not support weight scales")
@@ -809,6 +863,7 @@ def run_flydsl_moe_gfx942(
         w2.shape,
         topk_ids.shape[1],
         quant_type,
+        is_int8,
     )
     if config.use_prefill:
         return _run_prefill(
@@ -906,7 +961,9 @@ def run_flydsl_moe_gfx942_impl(
             "gfx942 FlyDSL whole-graph backend does not support split-K"
         )
     quant_dtype = (
-        torch.bfloat16 if request.w1.dtype == torch.bfloat16 else torch.float8_e4m3fnuz
+        request.w1.dtype
+        if request.w1.dtype in (torch.bfloat16, torch.int8)
+        else torch.float8_e4m3fnuz
     )
     if request.q_dtype_a not in (None, quant_dtype):
         raise NotImplementedError(
