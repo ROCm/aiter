@@ -820,6 +820,66 @@ def case_empty(shape, wt, ctx, S, mode):
     check(call(layer, c).clone(), c, RTOL, "call after m=0")
 
 
+def case_small(shape, wt, ctx, S):
+    """Decode-size steps without the persistent kernel (MegaMoeTP.forward_small: the
+    routed experts top-(k - 1) from its own router + the MXFP8 shared expert, a4w4): this
+    rank's partial vs torch at 8 / 64 / 128 rows, and its host-side operand checks."""
+    H, E, K, dev = shape.model_dim, shape.experts - 1, shape.topk - 1, ctx.device
+    sh = build_shared(shape, wt, ctx, SEED)
+    gen = torch.Generator(device=dev).manual_seed(SEED + 53 + ctx.rank)
+    gate = torch.randn((E, H), device=dev, generator=gen) * H**-0.5
+    bias = torch.randn((E,), device=dev, generator=gen) * 0.1
+    small = MegaMoeTP.small_weights(
+        sh.w1_ref[0], sh.w1_scale_ref, sh.w2_ref[0], sh.w2_scale_ref, gate, bias
+    )
+    if small is None:
+        raise CaseSkip("no small chain for this shape / tp / device")
+    n1, n2 = E * 2 * wt.inter, E * H
+    w1_ref, w2_ref = wt.w1_ref[:E].contiguous(), wt.w2_ref[:E].contiguous()
+    w1s_ref, w2s_ref = wt.w1_scale_ref[:n1], wt.w2_scale_ref[:n2]
+    rt = Weights(
+        wt.inter,
+        shuffle_weight(w1_ref, layout=(16, 16)),
+        fp4_utils.e8m0_shuffle(w1s_ref),
+        shuffle_weight(w2_ref, layout=(16, 16)),
+        fp4_utils.e8m0_shuffle(w2s_ref),
+        w1_ref,
+        w1s_ref,
+        w2_ref,
+        w2s_ref,
+    )
+    routed = (rt.w1, rt.w1_scale, rt.w2, rt.w2_scale)
+    worst = 0.0
+    for rows in (8, 64, 128):
+        if not MegaMoeTP.small_ok(rows):
+            raise CaseFailure(f"small_ok({rows}) is False with small weights built")
+        x = torch.randn((rows, H), dtype=dtypes.bf16, device=dev, generator=gen)
+        # the chain's router: top-(k - 1) of sigmoid + bias, the sigmoids renormalized, x 2
+        sig = torch.sigmoid(x.float() @ gate.T)
+        ids = (sig + bias).topk(K, dim=-1).indices
+        w = sig.gather(1, ids)
+        w = (w / w.sum(dim=-1, keepdim=True) * 2.0).contiguous()
+        ids = ids.to(torch.int32).contiguous()
+        one, zero = torch.ones_like(w[:, :1]), torch.zeros_like(ids[:, :1])
+        ref = torch_partial(shape, rt, x, w, ids)
+        # (the shared expert reads MXFP8 activations: the bf16-activation reference)
+        ref = ref + torch_partial(shape, sh, x, one, zero, a16=True)
+        y = MegaMoeTP.forward_small(x, *routed, small, 2.0)
+        torch.cuda.synchronize()
+        e = rel_l2(y, ref)
+        if not e <= RTOL:
+            raise CaseFailure(f"rows={rows}: rel_l2={e:.4f} > {RTOL}")
+        worst = max(worst, e)
+    fs = MegaMoeTP.forward_small
+    expect_raise(lambda: fs(x.float(), *routed, small), "fp32 hidden states")
+    expect_raise(lambda: fs(x[:7], *routed, small), "7 rows")
+    expect_raise(lambda: fs(x, *routed, dict(small, gate=None)), "small without gate")
+    half = rt.w1.view(E // 2, 4 * wt.inter, H // 2)  # this layer's bytes, other experts
+    half.is_shuffled = True
+    expect_raise(lambda: fs(x, half, *routed[1:], small), "E / 2 routed weights")
+    return worst
+
+
 def expect_raise(fn, what, errors=(ValueError, TypeError)):
     raised = 0
     try:
@@ -1026,6 +1086,7 @@ CASES = {
 MODEL_CASES = {
     "fused tail": case_tail,
     "host validation": case_validation,
+    "small chain": case_small,
     "cross-rank checks": case_checked,
 }
 

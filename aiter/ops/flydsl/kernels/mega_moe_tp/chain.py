@@ -35,7 +35,7 @@ from dataclasses import dataclass
 
 import torch
 
-from aiter import dtypes
+from aiter import dtypes, logger
 from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_for_device
 from aiter.moev2.shapes import get_padded_M
@@ -164,13 +164,19 @@ def _tuned(index: int) -> dict:
         }
         path = AITER_CONFIGS.AITER_CONFIG_MEGA_MOE_TP_CHAIN_FILE
         rows = tuned_rows(path, key, "tokens")
-    except Exception:  # noqa: BLE001 -- any table problem means "not served here"
+    except Exception as e:  # noqa: BLE001 -- any table problem means "not served here"
+        logger.warning(
+            f"MegaMoeTP small-M chain: tuned table not read ({e!r}); not served"
+        )
         return {}
     table = {}
     for tokens, row in rows.items():
         try:
             cfg = _row_cfg(row)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError) as e:
+            logger.warning(
+                f"MegaMoeTP small-M chain: tuned row of {tokens} rows dropped ({e!r})"
+            )
             continue
         if cfg[1].fits(tokens):
             table[tokens] = cfg
@@ -289,11 +295,6 @@ def _routed_s13(w1_scale: torch.Tensor) -> torch.Tensor:
         # cannot be recycled by another tensor (same version counter would alias the key)
         hit = _S13[key] = (built, src)
     return hit[0]
-
-
-def clear_small_cache() -> None:
-    """Forget the re-laid routed scales (call after routed scales are replaced in place)."""
-    _S13.clear()
 
 
 # ---------------------------------------------------------------- weights
@@ -433,16 +434,22 @@ def _check(x, w1, w1_scale, w2, w2_scale, small, num_valid_rows) -> str | None:
     (the launches below it bind their buffers from the row count and do not look at the tensors again; only
     ``num_valid_rows`` is taken, and refused, where the router reads it). Metadata only (no sync).
     """
-    if not isinstance(small, dict) or any(k not in small for k in _KEYS):
+    if not isinstance(small, dict) or not all(
+        isinstance(small.get(k), torch.Tensor) for k in _KEYS
+    ):
         return "small must be the dict small_weights returned"
     n, dev = x.shape[0], x.device
     if x.dtype != torch.bfloat16 or tuple(x.shape) != (n, H) or not x.is_contiguous():
         return f"x must be contiguous bf16 [rows, {H}], got {x.dtype} {tuple(x.shape)}"
     if small["gate"].device != dev:
         return f"x is on {dev}, the small weights on {small['gate'].device}"
-    for name, w, nbytes in (("w1", w1, E * I * H), ("w2", w2, E * H * I // 2)):
-        if not isinstance(w, torch.Tensor) or w.numel() != nbytes:
-            return f"{name} is not the E128 H6144 I768 MXFP4 routed weight"
+    # [experts, N, K / 2] packed MXFP4: an equal byte count of another expert shape is not this layer's
+    for name, w, shape in (
+        ("w1", w1, (E, 2 * I, H // 2)),
+        ("w2", w2, (E, H, I // 2)),
+    ):
+        if not isinstance(w, torch.Tensor) or tuple(w.shape) != shape:
+            return f"{name} is not the E128 H6144 I768 MXFP4 routed weight {shape}"
         if w.dtype not in _FP4_DTYPES:
             return f"{name} must be MXFP4 (float4_e2m1fn_x2 or uint8), got {w.dtype}"
         if not getattr(w, "is_shuffled", False):
@@ -452,11 +459,17 @@ def _check(x, w1, w1_scale, w2, w2_scale, small, num_valid_rows) -> str | None:
             return f"{name} is tagged {why}: needs the {_SHUFFLE_LAYOUT} preshuffle with separated gate / up rows"
         if not w.is_contiguous() or w.device != dev:
             return f"{name} must be contiguous on {dev}"
-    for name, s, nbytes in (
-        ("w1_scale", w1_scale, E * 2 * I * H // 32),
-        ("w2_scale", w2_scale, E * H * I // 32),
+    for name, s, shape in (
+        ("w1_scale", w1_scale, (E, 2 * I, H // 32)),
+        ("w2_scale", w2_scale, (E, H, I // 32)),
     ):
-        if not isinstance(s, torch.Tensor) or s.numel() != nbytes:
+        # flat or [experts * N, K / 32] as the shuffle helpers leave it, or per expert
+        if (
+            not isinstance(s, torch.Tensor)
+            or s.numel() != shape[0] * shape[1] * shape[2]
+            or (s.ndim == 3 and tuple(s.shape) != shape)
+            or (s.ndim == 2 and s.shape[1] != shape[2])
+        ):
             return f"{name} is not the routed weight's [N, K / 32] scale"
         if s.dtype not in _E8M0_DTYPES:
             return f"{name} must be E8M0 (float8_e8m0fnu or uint8), got {s.dtype}"
@@ -813,7 +826,6 @@ __all__ = [
     "SMALL_ROWS",
     "ExpertCfg",
     "RouterCfg",
-    "clear_small_cache",
     "expert_gemms",
     "forward_small",
     "get_plan",

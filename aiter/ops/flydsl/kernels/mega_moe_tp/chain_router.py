@@ -762,7 +762,7 @@ def _topk_row(
         out_id = (lane == k).select(idx, out_id)
         out_val = (lane == k).select(w, out_val)
     scale = i32_scale.bitcast(fx.Float32)
-    # as topk_gating's RENORM_SUM_FLOOR: four underflowed (or NaN) scores give zero weights, not inf / NaN
+    # as topk_gating's RENORM_SUM_FLOOR: four underflowed scores give zero weights, not inf / NaN
     floor = fx.Float32(1e-20)
     factor = scale / (total > floor).select(total, floor)
     off = t * i32_stk + lane
