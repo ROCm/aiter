@@ -650,6 +650,58 @@ def test_4wave_mxfp8_csv_rows_reach_flydsl_through_public_replay(tmp_path):
     assert result.returncode == 0, result.stderr[-4000:]
 
 
+def test_fp32_blockscale_csv_rows_reach_flydsl_through_public_replay(tmp_path):
+    # gemm_a8w8_blockscale is a routed op with a fake and no out=, so its replay
+    # used to run only the fake and report every row unreached.
+    from aiter.aot.flydsl.common import replay_env
+
+    source = (
+        _REPO_ROOT / "aiter/configs/model_configs/a8w8_blockscale_tuned_gemm_ds_v3.csv"
+    )
+    rows, shapes = [], set()
+    with source.open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        fieldnames = reader.fieldnames
+        for row in reader:
+            shape = (row["N"], row["K"])
+            if (
+                row["gfx"] == "gfx950"
+                and row["libtype"] == "flydsl"
+                and shape in {("36864", "7168"), ("24576", "1536"), ("8192", "512")}
+                and shape not in shapes
+            ):
+                shapes.add(shape)
+                rows.append(row)
+    assert len(rows) == 3
+    path = tmp_path / "a8w8_blockscale_tuned_gemm.csv"
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    code = (
+        "import sys\n"
+        "from aiter.aot.flydsl import gemm, replay\n"
+        "from aiter.aot.flydsl.dry_run import dry_run\n"
+        "jobs = gemm.parse_csv(sys.argv[1])\n"
+        # One job per output dtype (bf16, fp16).
+        f"assert len(jobs) == {2 * len(rows)}, len(jobs)\n"
+        "with dry_run('gfx950', 256, python_ops=True):\n"
+        "    for job in jobs:\n"
+        "        with replay.identified_kernels() as kernels:\n"
+        "            gemm.replay(job)\n"
+        "        assert kernels, job\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(path)],
+        cwd=_REPO_ROOT,
+        env={**replay_env("gfx950"), "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE": str(path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+
+
 def test_gemm_jobs_of_a_shape_share_its_tuned_sizes():
     """A table of n rows per shape must not hold n**2 tuned sizes: every
     replay process holds the jobs, and every worker forked from it."""
