@@ -1403,7 +1403,8 @@ def test_g1u0_has_no_ck_plan():
     `fmoe` keys stay on legacy."""
     from aiter.moev2.migration import a8w8_pt, a16w16
 
-    p = _problem(quant=QuantType.No, fp8=dtypes.bf16)
+    # 128 CUs: outside the FlyDSL a16w16 default, which v2 hands back to legacy.
+    p = _problem(quant=QuantType.No, fp8=dtypes.bf16, cu_num=128)
     assert resolver.resolve(p, a16w16.SEGMENTS).plan is not None
     g1u0 = dataclasses.replace(p, layout=dataclasses.replace(p.layout, g1u1=False))
     assert a16w16.takes(g1u0)

@@ -183,6 +183,53 @@ def _mxmoe_fallback(p) -> bool:
     )
 
 
+def _a16w16_flydsl_default(p) -> bool:
+    """The legacy untuned a16w16 default runs the FlyDSL a16w16 kernels instead of CK
+    2-stage (gfx950 with 256 CUs; `_can_reroute_bf16_to_a16wmix` with
+    `_a16w16_flydsl_is_default`). A clamping swiglu_limit takes the same kernels,
+    but no path claims those calls."""
+    # fused_moe imports this package, so it is imported here.
+    from aiter.fused_moe import (
+        _a16w16_flydsl_is_default,
+        _can_reroute_bf16_to_a16wmix,
+    )
+
+    s = p.shape
+    return _can_reroute_bf16_to_a16wmix(
+        gfx=p.arch,
+        model_dim=s.model_dim,
+        inter_dim=s.inter_dim,
+        dtype=p.out_dtype,
+        q_dtype_a=p.act_in.dtype,
+        q_dtype_w=p.w1.dtype,
+        q_type=p.quant_type,
+        activation=p.activation.activation,
+        is_shuffled=p.fully_shuffled,
+        use_g1u1=p.layout.g1u1,
+        doweight_stage1="doweight_stage1" in p.features,
+        swiglu_limit=None,
+        has_stage1_bias="bias1" in p.features,
+        hidden_pad=p.layout.hidden_pad,
+        intermediate_pad=p.layout.intermediate_pad,
+        a16w16_flydsl_default=_a16w16_flydsl_is_default(
+            gfx=p.arch,
+            cu_num=p.cu_num,
+            has_tuned_row=False,
+            token=s.m_bucket,
+            topk=s.topk,
+            expert=s.experts,
+            model_dim=s.model_dim,
+            inter_dim=s.inter_dim,
+            is_ep=p.is_ep,
+            block_size_M=p.extras.get("block_size_M"),
+            has_stage2_scatter="scatter" in p.features,
+            has_num_local_tokens="num_local_tokens" in p.features,
+            gate_mode=p.gate_mode,
+            gate_up_interleave=p.layout.gate_up_interleave,
+        ),
+    )
+
+
 def _padded(p) -> bool:
     """The hidden or intermediate dimension carries padding."""
     return bool(p.layout.hidden_pad or p.layout.intermediate_pad)
@@ -199,6 +246,7 @@ PREDICATES = {
     "cktile_interleaved_swiglu": cktile_interleaved_swiglu,
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
+    "a16w16_flydsl_default": _a16w16_flydsl_default,
 }
 
 _GETTERS = {**MATCH_FIELDS, **SCALARS}

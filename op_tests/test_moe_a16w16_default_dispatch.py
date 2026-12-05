@@ -677,6 +677,101 @@ def test_a16w16_untuned_tile_follows_tokens(monkeypatch):
     assert md32.block_m == 32 and "t32x" in md32.stage1.keywords["kernelName"]
 
 
+def _a16w16_default(monkeypatch, *, gfx="gfx950", cu_num=256, **overrides):
+    """get_2stage_cfgs for an untuned bf16 call without a clamping limit."""
+    _patch_gfx(monkeypatch, gfx)
+    monkeypatch.setattr(fused_moe_module, "get_cu_num", lambda: cu_num)
+    kwargs = {**_a16w16_cfg_kwargs(limit=None), **_SERVER, **overrides}
+    get_2stage_cfgs.cache_clear()
+    try:
+        return get_2stage_cfgs(**kwargs)
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+
+# (token, topk, expert, model_dim, inter_dim) -> stage 1, stage 2, tile_m. The tiles
+# follow the sorted rows per expert; a tile that does not divide the shape gives way
+# to the next candidate.
+@pytest.mark.parametrize(
+    "shape,stage1,stage2,tile_m",
+    [
+        ((1, 8, 128, 4096, 512), "t16x16x256_kw4", "t16x128x256_atomic", 16),
+        ((256, 8, 128, 4096, 384), "t16x16x256_kw4", "t16x128x128_atomic", 16),
+        ((512, 8, 256, 2304, 512), "t16x32x128_kw2", "t16x128x256_atomic", 16),
+        ((512, 8, 128, 4096, 512), "t32x64x256", "t32x128x256_atomic", 32),
+        ((1024, 8, 128, 4096, 384), "t64x64x128", "t64x128x128_atomic", 64),
+        ((2048, 8, 128, 4096, 384), "t128x128x128_bnt0", "t128x128x128_atomic", 128),
+    ],
+)
+def test_a16w16_untuned_tiles_follow_rows_per_expert(shape, stage1, stage2, tile_m):
+    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+
+    kn1, kn2, block_m = fused_moe_module._a16w16_untuned_tiles(*shape)
+    assert kn1 == "flydsl_moe1_abf16_wbf16_bf16_" + stage1
+    assert kn2 == "flydsl_moe2_abf16_wbf16_bf16_" + stage2
+    assert block_m == tile_m
+    assert get_flydsl_kernel_params(kn1)["tile_m"] == tile_m
+    assert get_flydsl_kernel_params(kn2)["tile_m"] == tile_m
+
+
+@pytest.mark.parametrize("activation", [ActivationType.Silu, ActivationType.Swiglu])
+@pytest.mark.parametrize("token", [1, 128, 1024])
+def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
+    metadata = _a16w16_default(monkeypatch, token=token, activation=activation)
+    kn1, kn2, tile_m = fused_moe_module._a16w16_untuned_tiles(
+        token, _SERVER["topk"], _SERVER["expert"], 4096, 512
+    )
+    assert _stage1(metadata) is _flydsl_stage1_wrapper
+    assert metadata.stage1.keywords["kernelName"] == kn1
+    assert metadata.stage2.keywords["kernelName"] == kn2
+    assert metadata.block_m == tile_m
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # More than 64 sorted rows per expert: CK is faster.
+        {"token": 2048},
+        # tile_m 32 on a problem that launches fewer workgroups than CUs.
+        {"token": 256, "model_dim": 1024, "inter_dim": 256, "expert": 16, "topk": 2},
+        {"token": 128, "is_ep": True},
+        {"token": 128, "has_stage2_scatter": True},
+        {"token": 128, "has_num_local_tokens": True},
+        # The sort runs with the caller's block size, not the picked tile_m (16).
+        {"token": 128, "block_size_M": 32},
+        {"token": 128, "gfx": "gfx942"},
+        {"token": 128, "cu_num": 128},
+        {"token": 128, "hidden_pad": 128},
+        {"token": 128, "activation": ActivationType.Gelu},
+        {"token": 128, "gate_mode": "interleave"},
+        {"token": 128, "gate_up_interleave": True},
+    ],
+    ids=[
+        "rows-per-expert",
+        "small-problem",
+        "ep",
+        "scatter",
+        "local-tokens",
+        "block-size",
+        "gfx942",
+        "128cu",
+        "padded",
+        "gelu",
+        "interleave-mode",
+        "interleave-tag",
+    ],
+)
+def test_a16w16_default_stays_on_ck(monkeypatch, overrides):
+    metadata = _a16w16_default(monkeypatch, **overrides)
+    assert _stage1(metadata) is ck_moe_stage1
+
+
+def test_a16w16_default_keeps_matching_block_size(monkeypatch):
+    metadata = _a16w16_default(monkeypatch, token=128, block_size_M=16)
+    assert _stage1(metadata) is _flydsl_stage1_wrapper
+    assert metadata.block_m == 16
+
+
 @pytest.mark.skipif(not _GFX942 and not _GFX950, reason="a16wmix a16w16 gfx942/950")
 @pytest.mark.parametrize(
     "activation,act_name",
@@ -743,7 +838,10 @@ def test_a16w16_server_shape_clamp_binds():
     metadata = get_2stage_cfgs(
         **{**_a16w16_cfg_kwargs(token=tokens, limit=limit), **_SERVER}
     )
-    assert metadata.stage1.keywords["kernelName"] == _A16W16_S1
+    # gfx950 with 256 CUs picks the tiles by shape; the others run _A16W16_S1.
+    assert metadata.stage1.keywords["kernelName"].startswith(
+        "flydsl_moe1_abf16_wbf16_bf16_t16x"
+    )
     actual = _run_fused(
         x, w1, w2, weights, ids, limit=limit, activation=ActivationType.Silu
     ).float()

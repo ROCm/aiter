@@ -127,14 +127,26 @@ def test_bf16_and_fp16_without_a_tuned_row_rank_ck_2stage():
     from aiter.moev2.dispatch.resolver import feasible_plans
     from aiter.moev2.migration import a16w16
 
+    # 8192 tokens: more sorted rows per expert than the FlyDSL a16w16 default takes.
     for p in (
-        _bf16(),
+        _bf16(token=8192),
         _problem(quant=QuantType.No, w_dtype=dtypes.fp16, out=dtypes.fp16),
     ):
         plans = ranking.rankable(feasible_plans(p, a16w16.SEGMENTS)[0])
         label, plan, _ = ranking.best(p, plans)
         assert label == "a16w16[otherwise]"
         assert " | ".join(s.name for s in plan) == CK
+
+
+def test_bf16_in_the_flydsl_default_region_is_handed_back_to_legacy():
+    from aiter.moev2.dispatch.resolver import feasible_plans
+    from aiter.moev2.migration import a16w16
+
+    p = _bf16()
+    plans = ranking.rankable(feasible_plans(p, a16w16.SEGMENTS)[0])
+    label, plan, legacy = ranking.best(p, plans)
+    assert label == "a16w16[a16w16_flydsl_default]"
+    assert not plan and legacy == "FlyDSL a16w16 untuned default"
 
 
 def test_the_1stage_keys_copy_the_legacy_table():

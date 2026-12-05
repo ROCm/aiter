@@ -86,10 +86,19 @@ RANKING = (
         otherwise=[CK_2STAGE],
     ),
     # get_2stage_cfgs without a tuned row: bf16/fp16 weights with an empty kernelName1
-    # take the CK branch. The QuantType.No keys of fused_moe_1stage_dict are all g1u0.
+    # take the CK branch, except where the FlyDSL a16w16 kernels are the default
+    # (gfx950 with 256 CUs, `_a16w16_flydsl_is_default`). The QuantType.No keys of
+    # fused_moe_1stage_dict are all g1u0.
     Entry(
         "a16w16",
         match(quant_type=QuantType.No, w1_dtype=B16, g1u1=True),
+        regions=[
+            Region(
+                when(a16w16_flydsl_default=True),
+                legacy="FlyDSL a16w16 untuned default",
+                untuned_only=True,
+            ),
+        ],
         otherwise=[CK_2STAGE],
     ),
     # g1u0: keys in fused_moe_1stage_dict (gfx942, Silu) run 1-stage ASM `fmoe` when
