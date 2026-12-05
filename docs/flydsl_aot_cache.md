@@ -272,10 +272,12 @@ warm-up. What differs:
   model, most of whose shapes a process never meets. `--only` compares a cell
   as the tables read it (`replay.cell_matches`): a blank cell, or the 0 a
   merge writes for a column one file lacks, is the column's default.
-- **No process** is started for a shape the table has no row of (an untuned
-  shape runs a heuristic's kernel, which its first launch builds), nor for
-  `a8w8_blockscale_tuned_gemm`, whose replay cannot reach its kernels: its
-  entry is a routed custom op whose fake runs under the dry run.
+- **No process** is started for a shape with no FlyDSL row for the device's
+  arch and CU count (an untuned shape runs a heuristic's kernel, which its
+  first launch builds; a shape whose rows here are all of other backends has
+  nothing to build), nor for `a8w8_blockscale_tuned_gemm`, whose replay
+  cannot reach its kernels: its entry is a routed custom op whose fake runs
+  under the dry run. The batched GEMM table and the MoE tables have no hook.
 - **Rows of other backends.** The replay also visits the M that rows of other
   backends serve (`gemm.probe_jobs`), which a build's replay has no job for:
   a lookup pads M up to an OPUS row, its kernel does not take that M, and the

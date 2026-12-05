@@ -2062,22 +2062,40 @@ def test_only_and_entries_only_reach_the_per_arch_replay(monkeypatch):
 
 
 def test_a_shape_has_rows_as_the_replay_will_select_them(tmp_path):
+    from aiter.aot.flydsl import gemm
     from aiter.ops import gemm_op_common
 
     table = tmp_path / "bf16_tuned_gemm.csv"
-    table.write_text(
-        "gfx,cu_num,M,N,K,bias,w_scale_block,q_dtype_w\n"
-        "gfx950,256,1,64,128,1,0,torch.float8_e4m3fn\n"  # as a merge writes them
-        "gfx950,256,1,64.0,256.0,False,32x32,torch.float8_e4m3fn\n"
-    )
-    has = lambda n, k, **cells: gemm_op_common._has_tuned_rows(str(table), n, k, cells)
+    head = "gfx,cu_num,M,N,K,bias,w_scale_block,q_dtype_w,libtype"
+    rows = [
+        "gfx950,256,1,64,128,1,0,torch.float8_e4m3fn,flydsl",  # as a merge writes
+        "gfx950,256,1,64.0,256.0,False,32x32,torch.float8_e4m3fn,flydsl",
+        "gfx950,256,1,64,512,False,32x32,torch.float8_e4m3fn,opus",
+        "gfx942,80,1,64,1024,False,32x32,torch.float8_e4m3fn,flydsl",
+    ]
+    table.write_text("\n".join([head, *rows]) + "\n")
+    bf16 = gemm._TABLES["bf16_tuned_gemm"]
+
+    def has(n, k, gfx="gfx950", cu=256, **cells):
+        return gemm_op_common._has_tuned_rows(bf16, str(table), n, k, cells, gfx, cu)
+
     assert has(64, 128, bias="True") and not has(64, 128, bias="False")
     assert has(64, 128, w_scale_block="128x128")  # 0: the column's default
     assert has(64, 256, bias="False", w_scale_block="32x32")
-    assert not has(64, 256, w_scale_block="1x32") and not has(64, 512)
+    assert not has(64, 256, w_scale_block="1x32") and not has(64, 2048)
     # What gemm_a8w8_ASM asks of every shape: no int8 row, no replay process.
     assert not has(64, 128, q_dtype_w="torch.int8")
     assert has(64, 128, q_dtype_w="torch.float8_e4m3fn")
+    # Rows of other backends alone, or of another device: nothing to build.
+    assert not has(64, 512)
+    assert not has(64, 1024) and has(64, 1024, gfx="gfx942", cu=80)
+    assert not has(64, 128, cu=128)
+    # A table that replays every row falls back to FlyDSL from any of them.
+    every = gemm._TABLES["a4w4_mxscale_bpreshuffle_tuned_gemm"]
+    assert gemm_op_common._has_tuned_rows(every, str(table), 64, 512, {}, "gfx950", 256)
+    assert not gemm_op_common._has_tuned_rows(
+        bf16, str(tmp_path / "none.csv"), 1, 1, {}, "gfx950", 256
+    )
 
 
 _GEMM = "aiter.aot.flydsl.gemm"
@@ -2088,18 +2106,22 @@ def shape_env(tmp_path, monkeypatch):
     """A shape warm-up whose replay process is recorded instead of started,
     on gfx950 with 256 CUs, an empty cache directory and a tuned table that
     has rows of the shapes (64, 128) and (64, 256)."""
+    from aiter.aot.flydsl import gemm
     from aiter.ops import gemm_op_common
     from aiter.ops.flydsl import aot_cache, aot_warm_up
 
     table = tmp_path / "a8w8_bpreshuffle_tuned_gemm.csv"
-    rows = ["gfx950,256,1,64,128", "gfx950,256,8,64,128", "gfx950,256,1,64,256"]
-    table.write_text("\n".join(["gfx,cu_num,M,N,K", *rows]) + "\n")
+    rows = [f"gfx950,256,{m},64,{k},flydsl" for m, k in ((1, 128), (8, 128), (1, 256))]
+    table.write_text("\n".join(["gfx,cu_num,M,N,K,libtype", *rows]) + "\n")
     state = SimpleNamespace(table=str(table), commands=[], returncode=0, path=table)
 
     def run(command, env, **kwargs):
         state.commands.append((command, env))
         return SimpleNamespace(returncode=state.returncode)
 
+    # Not the runtime's own tables: naming them merges every one of them.
+    monkeypatch.setattr(gemm, "config_env", lambda paths: {"A_TABLE": paths[0]})
+    monkeypatch.setattr(gemm, "table_of", lambda path: None)
     monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "aot"))
     for name in (
         "AITER_FLYDSL_AOT_RUNTIME_BUILD",
@@ -2118,6 +2140,8 @@ def shape_env(tmp_path, monkeypatch):
     def new_process():
         monkeypatch.setattr(aot_warm_up, "_shapes", {})
         monkeypatch.setattr(gemm_op_common, "_WARMED_SHAPES", set())
+        gemm_op_common._tuned_shapes.cache_clear()  # it reads a table once
+        gemm_op_common._replay_table.cache_clear()
 
     new_process()
     state.new_process = new_process
@@ -2125,7 +2149,8 @@ def shape_env(tmp_path, monkeypatch):
     return state
 
 
-def test_a_shape_s_warm_up_replays_its_rows_once_and_stamps_it(shape_env):
+def test_a_shape_s_warm_up_replays_its_rows_once_and_stamps_it(shape_env, monkeypatch):
+    from aiter.ops.flydsl import aot_cache
     from aiter.ops.flydsl import aot_warm_up
 
     warm = lambda **cells: aot_warm_up.warm_up_shape(_GEMM, shape_env.table, **cells)
@@ -2142,15 +2167,20 @@ def test_a_shape_s_warm_up_replays_its_rows_once_and_stamps_it(shape_env):
         "n=64",
     ]
     assert env["GPU_ARCHS"] == "gfx950" and env[aot_warm_up.ENV] == "0"
+    # Its lookups read the table its jobs come from.
+    assert env["A_TABLE"] == shape_env.table
     # Another process finds the stamp; another shape, another device or an
     # edited table has its own.
     shape_env.new_process()
     assert warm(n=64, k=128) == aot_warm_up.ALREADY_WARMED_UP
     assert len(shape_env.commands) == 1
     warm(n=64, k=256)
-    aot_warm_up.warm_up_shape(_GEMM, shape_env.table, "gfx942", 80, n=64, k=128)
+    monkeypatch.setattr(aot_cache, "_cu_num", lambda: 80)
+    shape_env.new_process()
+    warm(n=64, k=128)
     assert len(shape_env.commands) == 3
-    assert shape_env.commands[-1][1]["GPU_ARCHS"] == "gfx942"
+    last = shape_env.commands[-1][0]
+    assert last[last.index("--cu-num") + 1] == "80"
     shape_env.path.write_text("gfx,cu_num,M,N,K\ngfx950,256,2,64,128\n")
     shape_env.new_process()
     warm(n=64, k=128)
@@ -2285,7 +2315,7 @@ def test_a_compile_only_lookup_leaves_the_shape_for_later(shape_env, monkeypatch
 def test_only_a_shape_a_replay_can_build_starts_one(shape_env, tmp_path):
     from aiter.ops import gemm_op_common
 
-    rows = "gfx,cu_num,M,N,K\ngfx950,256,1,64,128\n"
+    rows = "gfx,cu_num,M,N,K,libtype\ngfx950,256,1,64,128,flydsl\n"
     other = tmp_path / "a8w8_tuned_gemm.csv"  # the CK table: no FlyDSL replay
     other.write_text(rows)
     gemm_op_common.warm_up_tuned_shape(str(other), 64, 128)
@@ -2293,8 +2323,25 @@ def test_only_a_shape_a_replay_can_build_starts_one(shape_env, tmp_path):
     routed = tmp_path / "a8w8_blockscale_tuned_gemm.csv"
     routed.write_text(rows)
     gemm_op_common.warm_up_tuned_shape(str(routed), 64, 128)
-    # And a shape the table has no row of: its first launch builds the
+    # A shape the table has no row of: its first launch builds the
     # heuristic's kernel, a replay process would only select no job.
     gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 999)
+    # And a lookup for another device than the one entries are filed under.
+    gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128, "gfx942", 80)
+    gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128, "gfx950", 128)
     assert not shape_env.commands
-    assert len(gemm_op_common._WARMED_SHAPES) == 3  # each settled, none asked again
+    assert len(gemm_op_common._WARMED_SHAPES) == 5  # each settled, none asked again
+    gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128, "gfx950", 256)
+    assert len(shape_env.commands) == 1
+
+
+def test_a_lookup_that_finds_the_warm_up_off_asks_again(shape_env, monkeypatch):
+    """A tuner turns the builds off after aiter is imported, and on again."""
+    from aiter.ops import gemm_op_common
+
+    monkeypatch.setenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+    gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128)
+    assert not shape_env.commands and not gemm_op_common._WARMED_SHAPES
+    monkeypatch.delenv("AITER_FLYDSL_AOT_RUNTIME_BUILD")
+    gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128)
+    assert len(shape_env.commands) == 1

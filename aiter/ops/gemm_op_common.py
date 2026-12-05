@@ -12,31 +12,71 @@ from ..jit.core import compile_ops
 @functools.lru_cache(maxsize=32)
 def _tuned_shapes(tuned_file: str) -> dict:
     """{(N, K): the distinct rows of that shape, without M} of a tuned table,
-    read once: a warm-up starts a process, which a shape with no row does not
-    need."""
+    read once: a warm-up starts a process, which a shape with nothing to
+    build does not need. No table, no rows."""
     import csv
 
     shapes: dict = {}
-    with open(tuned_file, newline="") as f:
-        for row in csv.DictReader(line for line in f if not line.startswith("#")):
-            try:
-                n = int(float(row.get("N") or row["n"]))
-                k = int(float(row.get("K") or row["k"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-            cells = tuple(sorted((c, v or "") for c, v in row.items() if c != "M"))
-            shapes.setdefault((n, k), set()).add(cells)
+    try:
+        with open(tuned_file, newline="") as f:
+            rows = list(csv.DictReader(ln for ln in f if not ln.startswith("#")))
+    except OSError:
+        return shapes
+    for row in rows:
+        try:
+            n = int(float(row.get("N") or row["n"]))
+            k = int(float(row.get("K") or row["k"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        cells = tuple(sorted((c, v or "") for c, v in row.items() if c != "M"))
+        shapes.setdefault((n, k), set()).add(cells)
     return shapes
 
 
-def _has_tuned_rows(tuned_file: str, n: int, k: int, cells: dict) -> bool:
-    """Whether the table has a row of the shape, as the replay's ``--only``
-    will select them (``replay.cell_matches``)."""
+@functools.lru_cache(maxsize=64)
+def _replay_table(tuned_file: str):
+    """The FlyDSL replay table (``aiter.aot.flydsl.gemm.TABLES``) a tuned
+    file belongs to, or None. By name first: ``table_of`` names every table's
+    runtime file, which merges the per-model files of tables this process
+    may never read, so its answer is kept."""
+    from aiter.aot.flydsl import gemm
+
+    base = os.path.basename(tuned_file)
+    named = [table for table in gemm.TABLES if table.name in base]
+    if named:
+        return max(named, key=lambda table: len(table.name))
+    return gemm.table_of(tuned_file)
+
+
+def _has_tuned_rows(
+    table, tuned_file: str, n: int, k: int, cells: dict, gfx: str, cu_num: int
+) -> bool:
+    """Whether a replay of the shape has a FlyDSL kernel to build for the
+    device: a FlyDSL row of the shape, of the device's arch family and CU
+    count, as the replay's ``--arch``, ``--cu-num`` and ``--only`` select
+    them. A shape tuned for another device, or one whose rows here are all of
+    other backends, would only make the lookup wait for a replay that builds
+    nothing."""
     from aiter.aot.flydsl.replay import cell_matches
+    from aiter.jit.utils.build_targets import base_gfx_arch
+
+    def flydsl(row: dict) -> bool:
+        name = row.get("kernelName") or ""
+        if table.kernel_prefix:
+            return name.startswith(table.kernel_prefix)
+        return table.all_rows or row.get("libtype") == "flydsl"
+
+    def here(row: dict) -> bool:
+        row_gfx = row.get("gfx") or ""
+        if row_gfx and base_gfx_arch(row_gfx) != base_gfx_arch(gfx):
+            return False
+        return cell_matches(row.get("cu_num"), str(cu_num))
 
     return any(
-        all(cell_matches(dict(row).get(name), value) for name, value in cells.items())
-        for row in _tuned_shapes(tuned_file).get((n, k), ())
+        flydsl(row)
+        and here(row)
+        and all(cell_matches(row.get(name), value) for name, value in cells.items())
+        for row in map(dict, _tuned_shapes(tuned_file).get((n, k), ()))
     )
 
 
@@ -51,15 +91,17 @@ def warm_up_tuned_shape(
     the shape a tuned GEMM lookup asks for the first time this process looks
     it up (``aiter.ops.flydsl.aot_warm_up``): the table's rows of that N and
     K and of the other key columns the lookup has (``cells``: ``q_dtype_w``,
-    ``w_scale_block``, ``bias``, ...), at every tuned M, for the arch and CU
-    count the lookup reads (``gfx``, ``cu_num``; the current GPU's by
-    default). Not the table's other shapes: by default the runtime reads the
-    merged table of every model.
+    ``w_scale_block``, ``bias``, ...), at every tuned M, for the current GPU.
+    Not the table's other shapes: by default the runtime reads the merged
+    table of every model. ``gfx`` and ``cu_num`` are what the lookup reads
+    rows for: a lookup for another device than the current GPU warms nothing
+    up, as the entries of a device are filed under its own arch and CU count.
 
     A table with no FlyDSL replay (``aiter.aot.flydsl.gemm.TABLES``) has
-    none. The lookups call this at every M, so a settled shape returns at
-    once, and a thread that meets a shape being warmed up waits for it;
-    nothing here raises into a lookup."""
+    none, nor has a shape with no FlyDSL row for the device. The lookups call
+    this at every M, so a settled shape returns at once, and a thread that
+    meets a shape being warmed up waits for it; nothing here raises into a
+    lookup."""
     if os.environ.get("AITER_FLYDSL_AOT_WARM_UP") != "1":
         return
     cells = {name: str(value) for name, value in cells.items()}
@@ -67,39 +109,33 @@ def warm_up_tuned_shape(
     if shape in _WARMED_SHAPES:
         return
     try:
-        from aiter.aot.flydsl import gemm
+        from aiter.jit.utils.build_targets import base_gfx_arch
 
-        # By name first: table_of() names every table's runtime file, which
-        # merges the per-model files of tables this process may never read.
-        base = os.path.basename(tuned_file)
-        named = [t for t in gemm.TABLES if t.name in base]
-        table = max(named, key=lambda t: len(t.name), default=None)
-        if table is None:
-            table = gemm.table_of(tuned_file)
+        from .flydsl import aot_warm_up
+        from .flydsl.aot_cache import _cu_num, _target_arch
+
+        table = _replay_table(tuned_file)
+        arch, cu = _target_arch(), _cu_num()
         if (
             table is None
             or not table.warm_up
-            or not _has_tuned_rows(tuned_file, shape[1], shape[2], cells)
+            or (gfx is not None and base_gfx_arch(gfx) != base_gfx_arch(arch))
+            or (cu_num is not None and int(cu_num) != cu)
+            or not _has_tuned_rows(
+                table, tuned_file, shape[1], shape[2], cells, arch, cu
+            )
         ):
-            # No replay, or no row of the shape: an untuned shape runs a
-            # heuristic's kernel, which its first launch builds.
+            # No replay, another device's lookup, or no FlyDSL row of the
+            # shape here: an untuned shape runs a heuristic's kernel, which
+            # its first launch builds.
             settled = True
         else:
-            from .flydsl.aot_warm_up import warm_up_shape
-
-            # None under COMPILE_ONLY: a later lookup may still warm it up.
-            settled = (
-                warm_up_shape(
-                    gemm.__name__,
-                    tuned_file,
-                    gfx=gfx,
-                    cu_num=cu_num,
-                    n=shape[1],
-                    k=shape[2],
-                    **cells,
-                )
-                is not None
+            outcome = aot_warm_up.warm_up_shape(
+                "aiter.aot.flydsl.gemm", tuned_file, n=shape[1], k=shape[2], **cells
             )
+            # None under COMPILE_ONLY, and off for now (a tuner turns the
+            # builds off after aiter is imported): a later lookup asks again.
+            settled = outcome is not None and outcome != aot_warm_up.OFF
     except Exception as error:  # noqa: BLE001  e.g. FlyDSL is not installed
         logger.warning(
             f"FlyDSL AOT warm-up of N={n} K={k} in {tuned_file} skipped: "

@@ -23,7 +23,10 @@ A module provides
   from elsewhere (``args`` is None for the defaults).
 - ``replay(job)``: build the caller's inputs and call the public entry.
 - ``describe(job) -> str``: one line naming the job in the log.
-- optionally ``config_env(csv_paths)``, the environment that points the
+- optionally ``probe_jobs(path) -> list[job]``, jobs marked ``probe_only``
+  for the sizes that rows of other backends serve, which only a replay that
+  fills the AOT cache alone visits (``--entries-only``),
+  ``config_env(csv_paths)``, the environment that points the
   runtime's tuned-config lookups at the given tables,
   ``configure(parser)`` for options of its own, ``SCAN_ARCHS``, the archs
   whose jobs have their sizes identified, ``scan_sizes(job, low)``, the

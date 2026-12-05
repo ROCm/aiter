@@ -84,6 +84,7 @@ import contextlib
 import fcntl
 import functools
 import hashlib
+import importlib
 import logging
 import os
 import subprocess
@@ -252,19 +253,18 @@ def _workers() -> int:
     return max(1, workers)
 
 
-def warm_up_shape(
-    module_name: str, csv_path: str, gfx=None, cu_num=None, **cells
-) -> str | None:
+def warm_up_shape(module_name: str, csv_path: str, **cells) -> str | None:
     """With ``AITER_FLYDSL_AOT_WARM_UP=1``, build the AOT entries of the rows
     of the tuned table ``csv_path`` that have ``cells`` (the shape a lookup
     asks for: ``n``, ``k`` and the table's other key columns), at every tuned
-    M, for the arch ``gfx`` and CU count ``cu_num`` (the current GPU's by
-    default), once per process and shape. ``module_name`` is the replay
-    module of the table. Returns as :func:`warm_up_module` does."""
+    M, for the current GPU's arch and CU count, as a module's warm-up does:
+    those name the directory the entries are filed in. Once per process and
+    shape. ``module_name`` is the replay module of the table. Returns as
+    :func:`warm_up_module` does."""
     if os.environ.get(ENV, "").strip() != "1" or not enabled():
         return OFF
     shape = tuple(sorted((name, str(value)) for name, value in cells.items()))
-    key = (module_name, csv_path, gfx, cu_num, shape)
+    key = (module_name, csv_path, shape)
     outcome = _shapes.get(key)
     if outcome is not None:
         return outcome
@@ -272,7 +272,7 @@ def warm_up_shape(
         outcome = _shapes.get(key)
         if outcome is None:
             try:
-                outcome = _warm_up_shape(module_name, csv_path, gfx, cu_num, shape)
+                outcome = _warm_up_shape(module_name, csv_path, shape)
             except Exception as error:  # noqa: BLE001  launches build what they miss
                 logger.warning(
                     f"FlyDSL AOT warm-up of {dict(shape)} in {csv_path} failed: "
@@ -284,9 +284,7 @@ def warm_up_shape(
         return outcome
 
 
-def _warm_up_shape(
-    module_name: str, csv_path: str, gfx, cu_num, shape: tuple
-) -> str | None:
+def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
     from flydsl.utils import env as fly_env
 
     from .aot_cache import _cu_num, _target_arch
@@ -298,8 +296,7 @@ def _warm_up_shape(
         return NO_JOB
     if not sys.executable or getattr(sys, "frozen", False):
         return _skipped(what, "no Python to run the replay with", logging.INFO)
-    arch = gfx or _target_arch()
-    cu = _cu_num() if cu_num is None else int(cu_num)
+    arch, cu = _target_arch(), _cu_num()
     if cu <= 0:
         return _skipped(what, "the device's CU count is unknown", logging.INFO)
     only = tuple(f"{name}={value}" for name, value in shape)
@@ -341,7 +338,13 @@ def _warm_up_shape(
             stamped = _stamped(stamp, since=waiting_since)
             if stamped:
                 return stamped
-            return _replay(module_name, (csv_path,), arch, cu, stamp, only, _workers())
+            # The replay's lookups read the table its jobs come from, also
+            # where a lookup was given another file than the runtime's own.
+            module = importlib.import_module(module_name)
+            config = module.config_env([csv_path])
+            return _replay(
+                module_name, (csv_path,), arch, cu, stamp, only, _workers(), config
+            )
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
 
@@ -507,11 +510,13 @@ def _replay(
     stamp: Path,
     only: tuple = (),
     workers: int | None = None,
+    config: dict | None = None,
 ) -> str:
     """Run the replay of ``module_name`` for the device and stamp what it
     came to. ``only`` names the cells of a tuned shape (``--only``), and
-    ``workers`` bounds its worker processes; a module's replay takes the
-    budget of a build."""
+    ``workers`` bounds its worker processes (a module's replay takes the
+    budget of a build) and ``config`` points the replay's lookups at the
+    table (a module's replay reads the runtime's own)."""
     from aiter.aot.flydsl.common import replay_env
 
     from .aot_cache import cache_root
@@ -531,6 +536,7 @@ def _replay(
     if only:
         command += ["--only", *only]
     env = replay_env(arch, workers)
+    env.update(config or {})
     env.update({"AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()), ENV: "0"})
     log = stamp.with_suffix(".log")
     started = time.time()
