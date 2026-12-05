@@ -34,7 +34,7 @@ from ..tensor_shim import (
     buf_copy_store,
     ptr_buf_tensor,
 )
-from .common import fp4_pack
+from .common import bf16x8_to_f32, fp4_pack, fp8x4_pack
 
 H, E, TOPK = 6144, 128, 4
 BLOCKS = H // 32  # 32-value quant groups per row
@@ -118,6 +118,7 @@ def load_valid_rows(arg_valid):
 
 
 def _pk_bf16(a, b):
+    """Two fp32 -> one dword of 2 bf16 by one ``v_cvt_pk_bf16_f32`` (``common.pack_bf16x2`` issues two and an or)."""
     return fx.Int32(
         fx.rocdl.cvt_pk_bf16_f32(
             fx.as_ir_value(fx.Float32(a)), fx.as_ir_value(fx.Float32(b))
@@ -189,21 +190,14 @@ def _fmax3_abs(a, b, c):
 
 
 def _e8m0_fp8(amax):
-    """e8m0 exponent of ceil_pow2(amax / 448), floored at 1; 255 (NaN / Inf) is not bumped."""
+    """e8m0 exponent of ceil_pow2(amax / 448), floored at 1; 255 (NaN / Inf) is not bumped. Not
+    ``_e8m0_from_amax(amax, 448.0)``: that one gives 0 for an all-zero group and 254 / 0 for Inf / NaN.
+    """
     u = (amax * fx.Float32(1.0 / 448.0)).bitcast(fx.Int32)
     e = (u >> 23) & 255
     bump = ((u & 0x7FFFFF) != 0) & (e < 255)
     e = bump.select(e + 1, e)
     return (e < 1).select(fx.Int32(1), e)
-
-
-def _fp8(old, a, b, scale, hi):
-    """``v_cvt_scalef32_pk_fp8_f32``: (a, b) / scale -> 2 e4m3 into the low (``hi`` False) or
-    high half of ``old`` (through FlyDSL's rocdl wrapper)."""
-    ty = T.vec(2, T.i16)
-    old_v = llvm.bitcast(ty, fx.as_ir_value(old))
-    res = fx.rocdl.cvt_scalef32_pk_fp8_f32(ty, old_v, _raw(a), _raw(b), _raw(scale), hi)
-    return fx.Int32(llvm.bitcast(T.i32, res))
 
 
 def _mfma_bf16(a, b, acc):
@@ -224,12 +218,7 @@ def _dual_quant_store(i32_m, arg_q, arg_s, arg_q8, arg_s8, blk, xv):
     sr = _buf(arg_s, fx.Int64(i32_m) * (H // 32), fx.Int8)
     q8r = _buf(arg_q8, fx.Int64(i32_m) * H, width=4)
     s8r = _buf(arg_s8, fx.Int64(i32_m) * (H // 32), fx.Int8)
-    vals = []
-    for j in range_constexpr(4):
-        for kk in range_constexpr(4):
-            w = fx.Int32(xv[j][kk])
-            vals.append(_as_f32(w << 16))
-            vals.append(_as_f32(w & fx.Int32(-65536)))
+    vals = [v for j in range_constexpr(4) for v in bf16x8_to_f32(xv[j])]
     amax = _fmax3_abs(vals[0], vals[1], vals[2])
     for i in range_constexpr(3, 31, 2):
         amax = _fmax3_abs(vals[i], vals[i + 1], amax)
@@ -240,9 +229,7 @@ def _dual_quant_store(i32_m, arg_q, arg_s, arg_q8, arg_s8, blk, xv):
         words = []
         for dw in range_constexpr(4):
             j = half * 16 + dw * 4
-            pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
-            pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
-            words.append(pk)
+            words.append(fp8x4_pack(vals[j : j + 4], sf8))
         _buf_store(q8r, blk * 8 + half * 4, Vec.from_elements(words, fx.Int32), width=4)
     _buf_store(s8r, blk, e8.to(fx.Int8), fx.Int8)
     e8m0 = _e8m0_even_e2m1(amax)

@@ -24,23 +24,26 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import arith, const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ..minimax_m3_moe_prefill.moe_mxfp4.gemm1_prefill import _swiglu_oai
 from ..moe_sorting_onewg import _raw, _wave_incl_scan_i32
-from .chain_router import _buf, _buf_load, _buf_store, _e8m0_fp8, _fp8
-from .common import fp4_pack
+from .chain_router import _buf, _buf_load, _buf_store, _e8m0_fp8
+from .common import (
+    cat8,
+    fp4_pack,
+    fp8x4_pack,
+    lds_atomic_add,
+    lds_ld,
+    lds_st,
+    wave_rank,
+)
 
 H, I, E, TOPK = 6144, 768, 128, 4
 
 # ---------------------------------------------------------------- tile primitives
-
-
-def _lds_ptr(addr):
-    """``!llvm.ptr<3>`` at LDS byte address ``addr``: the raw LDS stores, loads and atomic adds take it."""
-    return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(addr)))
 
 
 def _hold(xs):
@@ -72,8 +75,9 @@ def _hold(xs):
 def _mfma(a, b, acc, sa, sb, b_byte, transpose=False, fp8=False):
     """Native gfx950 scaled MFMA into AGPRs: MXFP4 operands (the routed A4W4 tiles) or, ``fp8``, MXFP8 ones (the
     shared expert's A8W8 tiles; only the ``cbsz`` / ``blgp`` operand-format immediates differ). ``transpose``
-    selects GEMM1's C layout. Inline asm: FlyDSL has no wrapper for ``v_mfma_scale_f32_16x16x128_f8f6f4`` with
-    explicit ``op_sel`` / ``cbsz`` / ``blgp``."""
+    selects GEMM1's C layout. Inline asm, not ``common.mfma``: the intrinsic keeps the accumulators in VGPRs and
+    lets LLVM merge and reorder the loads around it (another instruction stream, not measured).
+    """
     ty = T.vec(4, T.f32)
     a_byte = 0
     fmt = 0 if fp8 else 4
@@ -97,9 +101,7 @@ def _load8(buf, off, soff, plane=16):
     wider K-step load); ``soff`` is in bytes."""
     lo = Vec(_buf_load(buf, off, 4, soff=soff // 4))
     hi = Vec(_buf_load(buf, off + plane, 4, soff=soff // 4))
-    return Vec.from_elements(
-        [lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32
-    )
+    return cat8(lo, hi)
 
 
 # ---------------------------------------------------------------- 16-row expert blocks from topk_ids
@@ -135,25 +137,14 @@ def wave_expert(ids, m, block, lane, hb, pairs):
         q = lane + c * 64
         v = fx.Int32(_buf_load(ir_, q))
         vals.append((q < n_pairs).select(v, fx.Int32(-1)))
-    llvm.StoreOp(
-        _raw(Vec.from_elements([fx.Int32(0)] * 4, fx.Int32)),
-        _lds_ptr(hb + lane * 16),
-        alignment=16,
-    )
-    llvm.StoreOp(_raw(fx.Int32(m)), _lds_ptr(hb + HIST * 4 + lane * 4), alignment=4)
+    lds_st(hb, lane * 16, Vec.from_elements([fx.Int32(0)] * 4, fx.Int32), 16)
+    lds_st(hb, HIST * 4 + lane * 4, fx.Int32(m))
     fx.rocdl.s_waitcnt(lgkmcnt=0)
     for c in range_constexpr(len(vals)):
         slot = ((vals[c] >= 0) & (vals[c] < E)).select(vals[c], E + lane)
-        llvm.AtomicRMWOp(
-            llvm.AtomicBinOp.add,
-            _lds_ptr(hb + slot * 4),
-            _raw(fx.Int32(1)),
-            llvm.AtomicOrdering.monotonic,
-            syncscope="workgroup",
-            alignment=4,
-        )
+        lds_atomic_add(hb, slot * 4, 1)
     fx.rocdl.s_waitcnt(lgkmcnt=0)
-    cc = Vec(llvm.load(T.vec(2, T.i32), _lds_ptr(hb + lane * 8), alignment=8))
+    cc = Vec(lds_ld(hb, lane * 8, T.vec(2, T.i32), 8))
     c0, c1 = fx.Int32(cc[0]), fx.Int32(cc[1])
     # the canonical block order on the counts
     b0, b1 = (c0 + 15) >> 4, (c1 + 15) >> 4
@@ -178,25 +169,14 @@ def wave_block_rows(vals, expert, first, lane, hb):
     for c in range_constexpr(len(vals)):
         q = lane + c * 64
         match = vals[c] == expert
-        bal = rocdl.ballot(T.i64, _raw(match))
-        lo = arith.trunci(T.i32, bal)
-        hi = arith.trunci(T.i32, arith.shrui(bal, arith.constant(32, type=T.i64)))
-        below = fx.Int32(
-            rocdl.mbcnt_hi(T.i32, hi, rocdl.mbcnt_lo(T.i32, lo, _raw(fx.Int32(0))))
-        )
+        below = wave_rank(match)[0]
         r = run + below - first
         slot = (match & (r >= 0) & (r < 16)).select(r, 16 + lane)
-        llvm.StoreOp(
-            _raw((q >> 2) | ((q & 3) << 24)),
-            _lds_ptr(hb + HIST * 4 + slot * 4),
-            alignment=4,
-        )
+        lds_st(hb, HIST * 4 + slot * 4, (q >> 2) | ((q & 3) << 24))
         tot = run + below + match.select(fx.Int32(1), fx.Int32(0))
         run = fx.Int32(fx.rocdl.readlane(T.i32, tot, fx.Int32(63)))
     fx.rocdl.s_waitcnt(lgkmcnt=0)
-    return fx.Int32(
-        llvm.load(T.i32, _lds_ptr(hb + HIST * 4 + (lane % 16) * 4), alignment=4)
-    )
+    return fx.Int32(lds_ld(hb, HIST * 4 + (lane % 16) * 4))
 
 
 def id_pairs_for(n):
@@ -211,11 +191,7 @@ def _kwave_publish(base, flat, wave, lane, mr):
     """Each K-wave's FP32 partials (``flat``: 4 accumulators per 16 rows) into its LDS slot, then the workgroup
     barrier."""
     for j in range_constexpr(mr * 4):
-        llvm.StoreOp(
-            _raw(flat[j]),
-            _lds_ptr(base + ((wave * mr * 4 + j) * 64 + lane) * 16),
-            alignment=16,
-        )
+        lds_st(base, ((wave * mr * 4 + j) * 64 + lane) * 16, flat[j], 16)
     fx.rocdl.s_waitcnt(lgkmcnt=0)
     fx.gpu.barrier()
 
@@ -225,13 +201,8 @@ def _kwave_sum(base, flat, nk, nw, kw, lane, mr):
     vals = [Vec(v) for v in flat]
     for k in range_constexpr(1, kw):
         for j in range_constexpr(mr * 4):
-            other = Vec(
-                llvm.load(
-                    T.vec(4, T.f32),
-                    _lds_ptr(base + (((nk + k * nw) * mr * 4 + j) * 64 + lane) * 16),
-                    alignment=16,
-                )
-            )
+            off = (((nk + k * nw) * mr * 4 + j) * 64 + lane) * 16
+            other = Vec(lds_ld(base, off, T.vec(4, T.f32), 16))
             vals[j] = vals[j] + other
     return vals
 
@@ -270,7 +241,7 @@ def _lds_rows_publish(base, flat, mr, ni, tn, wave, l16, q16):
             col = wave * (tn // 4) + j * 16 + l16
             for ii in range_constexpr(4):
                 off = ((mi * 16 + q16 * 4 + ii) * tn + col) * 4
-                llvm.StoreOp(_raw(v[ii]), _lds_ptr(base + off))
+                lds_st(base, off, v[ii])
     fx.rocdl.s_waitcnt(lgkmcnt=0)
     fx.gpu.barrier()
 
@@ -283,8 +254,7 @@ def _swiglu_quant_store(vals, mr, row0, col, l16, q16, tok, m, qr, ss):
         scale = (e << 23).bitcast(fx.Float32)
         row = row0 + mi * 16 + l16
         for ni in range_constexpr(2):
-            pk = _fp8(fx.Int32(0), y[ni][0], y[ni][1], scale, False)
-            pk = _fp8(pk, y[ni][2], y[ni][3], scale, True)
+            pk = fp8x4_pack(y[ni], scale)
             off = row * I + col + ni * 16 + q16 * 4
             _buf_store(qr, off // 4, pk, mask=tok[mi] < m)
         _buf_store(
@@ -469,13 +439,7 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2):
                 token = mb * bm + row
                 for c in range_constexpr(tn // 64):
                     col = tx % 32 * 2 + c * 64
-                    v = Vec(
-                        llvm.load(
-                            T.vec(2, T.f32),
-                            _lds_ptr(base + (row * tn + col) * 4),
-                            alignment=8,
-                        )
-                    )
+                    v = Vec(lds_ld(base, (row * tn + col) * 4, T.vec(2, T.f32), 8))
                     pk = v.to(fx.BFloat16).bitcast(fx.Int32)[0]
                     _buf_store(
                         out, (token * H + nb * tn + col) // 2, pk, mask=token < m
@@ -710,13 +674,7 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
                 weight = fx.Float32(WT[pair])
                 for c in range_constexpr(tn // 64):
                     col = tx % 32 * 2 + c * 64
-                    v = Vec(
-                        llvm.load(
-                            T.vec(2, T.f32),
-                            _lds_ptr(base + (row * tn + col) * 4),
-                            alignment=8,
-                        )
-                    )
+                    v = Vec(lds_ld(base, (row * tn + col) * 4, T.vec(2, T.f32), 8))
                     pk = (v * weight).to(fx.BFloat16).bitcast(fx.Int32)[0]
                     _buf_store(
                         out,

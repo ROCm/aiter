@@ -18,7 +18,7 @@ MoE with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4), 
    in ``chain_gemm.py``),
 5. the four weighted slot rows plus the shared expert summed to BF16 (``moe_slots_shared_reduce``).
 
-The launch config of a row count is ``small_cfg(rows)``: the row of its padded count (``get_padded_M``) in
+The launch config of a row count is ``small_cfg(rows)``: the row of the nearest tuned count from it up in
 configs/mega_moe_tp_chain_tuned.csv (``AITER_CONFIG_MEGA_MOE_TP_CHAIN``) for the device's gfx / cu_num. A device or
 a row count without a tuned row is not served (``small_weights`` None, ``small_ok`` False).
 
@@ -38,7 +38,6 @@ import torch
 from aiter import dtypes, logger
 from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_for_device
-from aiter.moev2.shapes import get_padded_M
 from aiter.ops.shuffle import shuffle_scale, shuffle_weight
 
 from ..moe_slots_shared_reduce import moe_slots_shared_reduce
@@ -59,7 +58,7 @@ from .chain_router import (
     compile_router_nblocks,
     compile_topk,
 )
-from .common import device_key, tuned_rows
+from .common import device_key, nearest, tuned_rows
 
 SMALL_ROWS = (8, 128)
 # The kernels issue ``mfma_f32_16x16x32_bf16`` and the scaled MFMA (gfx950 only) on 64-lane waves.
@@ -141,7 +140,7 @@ def _row_cfg(row: dict) -> tuple[ExpertCfg, RouterCfg]:
 
 @functools.cache
 def _tuned(index: int) -> dict:
-    """{padded rows: (ExpertCfg, RouterCfg)} of GPU ``index``: the rows of the tuned csv for its gfx / cu_num,
+    """{tuned rows: (ExpertCfg, RouterCfg)} of GPU ``index``: the rows of the tuned csv for its gfx / cu_num,
     read once per process. A row that does not parse, or whose router does not take its row count, is left out;
     {} when the table cannot be read (the chain is then not served: fail closed, never raise).
     """
@@ -183,7 +182,7 @@ def small_cfg(rows: int, device=None) -> tuple[ExpertCfg, RouterCfg] | None:
     index = getattr(device, "index", None)
     if index is None:
         index = torch.cuda.current_device()
-    return _tuned(index).get(get_padded_M(rows))
+    return nearest(_tuned(index), rows)
 
 
 @functools.cache
