@@ -393,3 +393,38 @@ early by `kid_rejects_shape` — no buffer resource, every tail clamped by the D
 so no M/N/K alignment applies. Naming only one of them there once cost the `wl`
 family every shape whose `N` fell outside an unrelated gfx942 whitelist; see
 issue 4 in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md).
+
+## gfx950 latent MoE grouped backward
+
+The Python operator `aiter.ops.opus.latent_moe_grouped_gemm_bwd` loads BF16
+M-grouped NN and K-grouped TN images from `gfx950/a16w16_grouped`. Each image
+exports the symbol given by its filename stem. For the optimized Kimi
+projections, a compact plan feeds stream TN for FP32 weight gradients and
+compact NN for BF16 input gradients. TN schedules two consecutive output
+tiles per expert before switching to its partner. Nonempty GEMMs require
+`(N, K)` of `(3072, 3584)` or `(3584, 3072)` and 16-byte-aligned BF16
+inputs. Other projections and unaligned inputs raise a runtime error before
+kernel loading. Inputs with zero `R`, `N`, or `K` return zero gradients.
+
+For both Kimi widths, TN rebases its input pointers in 64 bits and uses a
+32-bit BF16 byte range within each expert. A window of 599,168 tokens fits
+whole 64-row reduction tiles even at stride 3,584. Larger inputs use consecutive
+windows on the current stream. Only the expert at a window boundary can have
+an earlier partial dW. Its FP32 partial is saved and added back on device.
+dX windows write disjoint rows. Total R must fit the final int32 offset.
+The TN grid uses 336 workgroups of 256 threads per expert pair. Device memory
+for BF16 weights and FP32 dW (63 MiB per expert) limits E on MI355X well
+before the grid limit.
+
+The compact NN and stream TN HIP entries include the local
+[`opus_gemm_pipeline_a16w16_grouped_gfx950.cuh`](../include/gfx950/opus_gemm_pipeline_a16w16_grouped_gfx950.cuh).
+The pipeline is derived from [ROCm/aiter revision 1221392](https://github.com/ROCm/aiter/commit/1221392f761b2a3da80b33be7bb4a3714f69655a).
+Stream TN uses the run1 expert-pair order and a 132-element LDS pitch for
+its non-temporal FP32 epilogue. Build from this checkout with ROCm 7.2 and
+the `amdgpu-named-reg-pin-std` LLVM branch at
+`583640bc544035fcc87177fee0410e0d87693919`.
+
+```bash
+python3 csrc/opus_gemm/gen_co/latent_moe_bwd/build.py \
+    --rocm /opt/rocm --llvm-bin /path/to/pinning-llvm/bin
+```
