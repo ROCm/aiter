@@ -131,7 +131,7 @@ def opus_candidates(M, N, K):
     from aiter.ops.opus._arch import _device_arch_and_cu
     from csrc.opus_gemm.opus_gemm_common import get_registry
 
-    if N % 16 or K % 256:
+    if min(M, N, K) <= 0 or N % 16 or K % 256:
         return {}
     gfx, cu_num = _device_arch_and_cu(torch.cuda.current_device())
     try:
