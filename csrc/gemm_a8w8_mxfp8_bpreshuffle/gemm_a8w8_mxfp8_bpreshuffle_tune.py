@@ -772,6 +772,11 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         self._mxscale_table = args.mxscale_table
         if args.pipelines:
             args.pipelines = set(args.pipelines.split(","))
+            known = {p.name for p in MXFP8_ROW_PIPELINES}
+            if not args.pipelines <= known or args.libtype != "flydsl":
+                self.parser.error(
+                    f"--pipelines takes {sorted(known)} with --libtype flydsl"
+                )
         if self._mxscale_table and args.tune_file == TUNED_FILE:
             args.tune_file = MXSCALE_TUNED_FILE
         if args.libtype == "opus" and not self._mxscale_table:

@@ -74,7 +74,9 @@ def run_gemm_a8w8_mxfp8_decode(XQ, WQ, x_scale, w_scale, Out, kernel_name):
     fp8 row-major, x_scale [M, K / 32] e8m0 row-major; WQ [N, K] fp8
     ``shuffle_weight(., (16, 16))``, w_scale [N, K / 32] e8m0 row-major; Out [M, N] bf16. All
     contiguous on one device."""
-    from .kernels.tensor_shim import _run_compiled, check_e8m0
+    from aiter import dtypes
+
+    from .kernels.tensor_shim import _run_compiled, check_e8m0, current_stream_arg
 
     owner = "FlyDSL gfx950 mxfp8 decode"
     cfg = parse_kernel_name(kernel_name)
@@ -82,30 +84,31 @@ def run_gemm_a8w8_mxfp8_decode(XQ, WQ, x_scale, w_scale, Out, kernel_name):
     n = WQ.shape[0]
     if cfg is None or not fits_shape(cfg, m, n, k):
         raise ValueError(f"[{owner}] {kernel_name!r} does not run M={m} N={n} K={k}")
-    for name, t in (("XQ", XQ), ("WQ", WQ), ("Out", Out)):
+    for name, t in (("XQ", XQ), ("WQ", WQ), ("Out", Out), ("x_scale", x_scale)):
         if not t.is_contiguous() or t.device != XQ.device:
             raise RuntimeError(f"[{owner}] {name} must be contiguous on XQ's device")
-    if XQ.element_size() != 1 or WQ.shape != (n, k) or WQ.element_size() != 1:
-        raise RuntimeError(f"[{owner}] XQ [M, K] / WQ [N, K] must be 1-byte fp8")
+    if w_scale.device != XQ.device:
+        raise RuntimeError(f"[{owner}] w_scale must be on XQ's device")
+    if XQ.dtype != dtypes.fp8 or WQ.dtype != dtypes.fp8 or WQ.shape != (n, k):
+        raise RuntimeError(f"[{owner}] XQ [M, K] / WQ [N, K] must be {dtypes.fp8}")
     if Out.shape != (m, n) or Out.dtype != torch.bfloat16:
         raise RuntimeError(f"[{owner}] Out must be bf16 [M, N]")
     check_e8m0(x_scale, "x_scale", owner, (m, k // 32))
     check_e8m0(w_scale, "w_scale", owner, (n, k // 32))
     exe = _compile(n, k, cfg["tile_m"], cfg["tile_n"], cfg["kw"], cfg["w_cm"])
     n_mb = -(-m // cfg["tile_m"])
-    with torch.cuda.device(XQ.device):
-        _run_compiled(
-            exe,
-            XQ.data_ptr(),
-            WQ.data_ptr(),
-            Out.data_ptr(),
-            x_scale.data_ptr(),
-            w_scale.data_ptr(),
-            m,
-            x_scale.numel(),
-            n_mb,
-            n_mb * (n // cfg["tile_n"]),
-            torch.cuda.current_stream(XQ.device),
-            specialization_key=XQ.device,
-        )
+    _run_compiled(
+        exe,
+        XQ.data_ptr(),
+        WQ.data_ptr(),
+        Out.data_ptr(),
+        x_scale.data_ptr(),
+        w_scale.data_ptr(),
+        m,
+        x_scale.numel(),
+        n_mb,
+        n_mb * (n // cfg["tile_n"]),
+        current_stream_arg(XQ.device),
+        specialization_key=XQ.device,
+    )
     return Out

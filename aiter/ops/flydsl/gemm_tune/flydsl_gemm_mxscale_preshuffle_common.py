@@ -665,8 +665,8 @@ class DecodeKernelInstance:
 
 
 def fits_shape_decode(ki: DecodeKernelInstance, M: int, N: int, K: int) -> bool:
-    # decode rows: from one m-block of up to 16 rows of padding to four m-blocks
-    return M <= 4 * ki.tile_m < 4 * (M + 16) and fits_shape_decode_raw(
+    # decode rows: from one m-block of up to 16 rows of padding to eight m-blocks
+    return M <= 8 * ki.tile_m < 8 * (M + 16) and fits_shape_decode_raw(
         vars(ki), M, N, K
     )
 
@@ -678,7 +678,7 @@ kernels_list_decode = {
         for tm in range(16, 129, 16)
         for tn in (32, 48, 64, 80, 96)
         for kw in (1, 2, 3, 4)
-        for cm in (2,)
+        for cm in (2, 0)
     )
 }
 
