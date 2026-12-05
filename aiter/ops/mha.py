@@ -3525,8 +3525,6 @@ def _flash_attn_varlen_forward(
             and block_table is None
             and cu_seqlens_q_padded is None
             and cu_seqlens_k_padded is None
-            # The THD rows compute every document; CK skips those below min_seqlen_q.
-            and min_seqlen_q == 0
             and not return_softmax
             and not zero_tensors
             and max_seqlen_q > 0
@@ -3812,7 +3810,7 @@ def _flash_attn_varlen_forward(
             cu_seqlens_k,
             max_seqlen_q,
             max_seqlen_k,
-            min_seqlen_q,
+            0,  # min_seqlen_q
             dropout_p,
             softmax_scale,
             logits_soft_cap,
@@ -3860,7 +3858,7 @@ def _flash_attn_varlen_forward(
             cu_seqlens_k,
             max_seqlen_q,
             max_seqlen_k,
-            min_seqlen_q,
+            0,  # min_seqlen_q
             dropout_p,
             softmax_scale,
             logits_soft_cap,
@@ -4458,8 +4456,8 @@ def flash_attn_varlen_func(
     are equal run their forward on mha_v4's THD kernels, for MHA and GQA, causal or not,
     without a window; the backward is unchanged. It engages only when cu_seqlens_q and
     cu_seqlens_k are the same tensor object (pass one tensor for both), with no
-    cu_seqlens_*_padded, block_table, dropout, bias, alibi, soft cap, sink or min_seqlen_q, and
-    needs Triton. Separate tensors with equal contents are not detected, since comparing them
+    cu_seqlens_*_padded, block_table, dropout, bias, alibi, soft cap or sink, and needs
+    Triton. Separate tensors with equal contents are not detected, since comparing them
     would synchronize with the device; such calls take the previous path (v3 group kernels for
     MHA, CK for GQA). Set AITER_FMHA_V4_THD=0 to disable this path, and
     AITER_FMHA_V4_THD_KV_SPLITS to "auto" or a count to split each work-group's key walk.
@@ -4475,7 +4473,8 @@ def flash_attn_varlen_func(
            cu_seqlens_q tensor itself to enable the fast path described above.
         max_seqlen_q: int. Maximum query sequence length in the batch.
         max_seqlen_k: int. Maximum key sequence length in the batch.
-        min_seqlen_q: int. Minimum query sequence length for chunked prefill.
+        min_seqlen_q: int. Unused; kept for API compatibility. Every sequence is
+            computed regardless of its query length.
         dropout_p: float. Dropout probability.
         softmax_scale: float. The scaling of QK^T before applying softmax.
             Default to 1 / sqrt(headdim_q).
@@ -4510,10 +4509,11 @@ def flash_attn_varlen_func(
         result carries no autograd
         graph, so a provider declines a call whose q, k or v requires grad
         while grad is enabled; AITER's own path keeps the backward.
-        ``how_v3_bf16_cvt`` and ``min_seqlen_q`` tune AITER's kernels and may
-        be ignored; ``q_descale``, ``k_descale`` and ``v_descale`` come
-        together for fp8 inputs; ``block_table`` reads k and v from a paged
-        cache, and ``cu_seqlens_*_padded`` give physical row offsets.
+        ``how_v3_bf16_cvt`` tunes AITER's kernels and may be ignored;
+        ``min_seqlen_q`` is unused; ``q_descale``, ``k_descale`` and
+        ``v_descale`` come together for fp8 inputs; ``block_table`` reads k
+        and v from a paged cache, and ``cu_seqlens_*_padded`` give physical
+        row offsets.
     """
     _reject_sink_autograd(
         "flash_attn_varlen_func",
