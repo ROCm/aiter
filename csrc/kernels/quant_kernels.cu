@@ -2841,15 +2841,23 @@ void dynamic_per_group_scaled_quant_fp4(aiter_tensor_t& out,         // [..., d]
             SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL(quant_kernel, DTYPE_O, THREAD_DATA, BLOCK_SIZE, false, false, false)     \
     }
 
-// int8 / fp8 out: a row that fits one wave (8 or 16 elements a thread) gets a one-wave thread group.
+// int8 / fp8 out: a row that fits one wave (4, 8 or 16 elements a thread) gets a one-wave thread group.
 // The row's max is then a plain wave reduce (no LDS, no barrier) and no wave runs the row body
 // without data; four times as many groups share the rows. The elements a thread holds and the
 // arithmetic on them are those of the 4-wave tiers, so the bytes are the same. Kept on the 4-wave
 // launch: calls with a hash (every group copies the hash table to LDS, 4 loads a thread there and
 // 16 in a one-wave group), calls whose row count is read on the device (num_rows) and
 // enable_ps = false.
+// Rows of at most 4 waves' worth of elements (cols <= 4 * wave) take 4 elements a thread: the row
+// spreads over twice the lanes of the wave and every lane runs half the per-element instructions
+// (convert, multiply, max, quantize) of the 8-element tier. A max is exact, so the row's scale does
+// not depend on how the elements are split over the lanes, and each element is quantized as before.
 #define SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_DISPATCH_ONE_WAVE(quant_kernel, DTYPE_O, cols)              \
-    if(one_wave_ok && cols <= 8 * OneWaveBlockSize)                                                      \
+    if(one_wave_ok && cols <= 4 * OneWaveBlockSize)                                                      \
+    {                                                                                                    \
+        SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL_NOHASH_(quant_kernel, DTYPE_O, 4, OneWaveBlockSize)    \
+    }                                                                                                    \
+    else if(one_wave_ok && cols <= 8 * OneWaveBlockSize)                                                 \
     {                                                                                                    \
         SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL_NOHASH_(quant_kernel, DTYPE_O, 8, OneWaveBlockSize)    \
     }                                                                                                    \
