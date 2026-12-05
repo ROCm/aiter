@@ -112,7 +112,7 @@ __device__ __forceinline__ void hadamard32_rotate(opus::vector_t<DTYPE_I, thread
     float v[32];
 #pragma unroll
     for(int j = 0; j < 32; ++j)
-        v[j] = static_cast<float>(data[j]);
+        v[j] = opus::cast<opus::fp32_t>(data[j]);
 #pragma unroll
     for(int h = 1; h < 32; h <<= 1)
     {
@@ -132,7 +132,12 @@ __device__ __forceinline__ void hadamard32_rotate(opus::vector_t<DTYPE_I, thread
     constexpr float kInvSqrt32 = 0.17677669529663687f;
 #pragma unroll
     for(int j = 0; j < 32; ++j)
-        data[j] = static_cast<DTYPE_I>(v[j] * kInvSqrt32);
+#if __clang_major__ < 20
+        if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t>)
+            data[j] = opus::cast<DTYPE_I>(v[j] * kInvSqrt32, opus::number<0>{});
+        else
+#endif
+            data[j] = static_cast<DTYPE_I>(v[j] * kInvSqrt32);
 }
 
 // hadamard32: rotate each 32-element group with hadamard32_rotate before computing its
@@ -480,7 +485,7 @@ dynamic_per_group_scaled_quant_kernel(DTYPE_O* __restrict__ out,
             {
                 // NaN bits sort above infinity; keep the NaN-skipping reduction.
                 for(size_t j = 0; j < thread_data_size; ++j)
-                    absMax = max(absMax, abs(static_cast<float>(thread_data[j])));
+                    absMax = max(absMax, abs(opus::cast<opus::fp32_t>(thread_data[j])));
             }
             else
                 absMax = max(absMax, __builtin_bit_cast(float, magnitude << 16));
@@ -488,7 +493,8 @@ dynamic_per_group_scaled_quant_kernel(DTYPE_O* __restrict__ out,
         else
         {
             for(size_t j = 0; j < thread_data_size; ++j)
-                absMax = max(absMax, mx_amax_abs<DTYPE_I>(static_cast<float>(thread_data[j])));
+                absMax =
+                    max(absMax, mx_amax_abs<DTYPE_I>(opus::cast<opus::fp32_t>(thread_data[j])));
         }
         absMax = multithread_reduce(absMax, aiter::Max(), num_thread_per_group);
 
@@ -595,11 +601,21 @@ dynamic_per_group_scaled_quant_kernel(DTYPE_O* __restrict__ out,
             const float hi = kMxFp8Max * row_scale;
             for(size_t j = 0; j < thread_data_size; j++)
             {
-                const float v = static_cast<float>(thread_data[j]);
+                const float v = opus::cast<opus::fp32_t>(thread_data[j]);
                 if(v > hi)
-                    thread_data[j] = static_cast<DTYPE_I>(hi);
+#if __clang_major__ < 20
+                    if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t>)
+                        thread_data[j] = opus::cast<DTYPE_I>(hi, opus::number<0>{});
+                    else
+#endif
+                        thread_data[j] = static_cast<DTYPE_I>(hi);
                 if(v < -hi)
-                    thread_data[j] = static_cast<DTYPE_I>(-hi);
+#if __clang_major__ < 20
+                    if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t>)
+                        thread_data[j] = opus::cast<DTYPE_I>(-hi, opus::number<0>{});
+                    else
+#endif
+                        thread_data[j] = static_cast<DTYPE_I>(-hi);
             }
         }
 
@@ -990,7 +1006,7 @@ __device__ auto data_to_per_row_scale(const DTYPE_I* __restrict__ input,
                 vec_nxt = load_vector_nbytes<DTYPE_I, vec_size_i, load_chunk_bytes>(buffer_i, vec_idx * vec_size_i);
             for(size_t j = 0; j < vec_size_i; j++)
             {
-                absMax = max(absMax, abs(static_cast<float>(vec_cur[j])));
+                absMax = max(absMax, abs(opus::cast<opus::fp32_t>(vec_cur[j])));
             }
             vec_cur = vec_nxt;
         }
@@ -1001,7 +1017,7 @@ __device__ auto data_to_per_row_scale(const DTYPE_I* __restrict__ input,
 #pragma unroll
         for(size_t j = 0; j < vec_size_i; j++)
         {
-            absMax = max(absMax, abs(static_cast<float>(vec_cur[j])));
+            absMax = max(absMax, abs(opus::cast<opus::fp32_t>(vec_cur[j])));
         }
     }
     // double load core loop end
@@ -1379,7 +1395,7 @@ __device__ __forceinline__ float per_token_thread_absmax(const opus::vector_t<DT
         float absMax = 0.f;
 #pragma unroll
         for(size_t j = 0; j < vec_size; j++)
-            absMax = max(absMax, abs(static_cast<float>(v[j])));
+            absMax = max(absMax, abs(opus::cast<opus::fp32_t>(v[j])));
         return absMax;
     }
 }
@@ -1582,7 +1598,7 @@ smooth_data_to_per_row_scale(const DTYPE_I* __restrict__ input,
 #pragma unroll
     for(size_t j = 0; j < vec_size_i; j++)
     {
-        smscale_cur[j] = static_cast<float>(input[j]) * smscale_cur[j];
+        smscale_cur[j] = opus::cast<opus::fp32_t>(input[j]) * smscale_cur[j];
         absMax         = max(absMax, abs(smscale_cur[j]));
     }
 
@@ -1700,7 +1716,7 @@ __global__ void smooth_per_token_scaled_quant_kernel(DTYPE_O* __restrict__ out,
             vec_i vec_input = load_vector_nbytes<DTYPE_I, vec_size_i, load_chunk_bytes, RT>(buffer_input, threadIdx.x * vec_size_i);
             for(int i = 0; i < vec_size_i; i++)
             {
-                vec_input_f[i] = static_cast<float>(vec_input[i]);
+                vec_input_f[i] = opus::cast<opus::fp32_t>(vec_input[i]);
             }
         }
         auto res = smooth_data_to_per_row_scale<float, DTYPE_O, block_size, thread_data_size>(
@@ -2231,7 +2247,7 @@ dynamic_per_group_quant_m32k4_kernel(std::conditional_t<std::is_same_v<DTYPE_O, 
         vec_i thread_data  = data[s.value];
         float absMax       = aiter::kAmaxFloor;
         for(int j = 0; j < kElems; ++j)
-            absMax = max(absMax, mx_amax_abs<DTYPE_I>(static_cast<float>(thread_data[j])));
+            absMax = max(absMax, mx_amax_abs<DTYPE_I>(opus::cast<opus::fp32_t>(thread_data[j])));
         absMax = multithread_reduce(absMax, aiter::Max(), 2);
         float row_scale =
             aiter::fp_f32_to_e8m0_scale<aiter::kDefaultMxScaleRoundMode, kMxDtype>(absMax);
@@ -2249,11 +2265,21 @@ dynamic_per_group_quant_m32k4_kernel(std::conditional_t<std::is_same_v<DTYPE_O, 
             const float hi = kMxFp8Max * row_scale;
             for(int j = 0; j < kElems; ++j)
             {
-                const float v = static_cast<float>(thread_data[j]);
+                const float v = opus::cast<opus::fp32_t>(thread_data[j]);
                 if(v > hi)
-                    thread_data[j] = static_cast<DTYPE_I>(hi);
+#if __clang_major__ < 20
+                    if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t>)
+                        thread_data[j] = opus::cast<DTYPE_I>(hi, opus::number<0>{});
+                    else
+#endif
+                        thread_data[j] = static_cast<DTYPE_I>(hi);
                 if(v < -hi)
-                    thread_data[j] = static_cast<DTYPE_I>(-hi);
+#if __clang_major__ < 20
+                    if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t>)
+                        thread_data[j] = opus::cast<DTYPE_I>(-hi, opus::number<0>{});
+                    else
+#endif
+                        thread_data[j] = static_cast<DTYPE_I>(-hi);
             }
         }
         if constexpr(kFp4)
@@ -3075,7 +3101,7 @@ __global__ void moe_smooth_per_token_scaled_quant_kernel_v1(DTYPE_O* __restrict_
     }
     for(int i = 0; i < vec_size_i; i++)
     {
-        vec_input_f[i] = static_cast<float>(vec_input[i]);
+        vec_input_f[i] = opus::cast<opus::fp32_t>(vec_input[i]);
     }
     for(int i = 0; i < m_repeat; i++)
     {
@@ -3295,7 +3321,7 @@ __global__ void moe_smooth_per_token_scaled_quant_kernel_v2(DTYPE_O* __restrict_
             float* input_f_ptr = reinterpret_cast<float*>(&vec_input_f);
             for(int i = 0; i < vec_size_i; i++)
             {
-                vec_input_f[i] = static_cast<float>(vec_input[i]);
+                vec_input_f[i] = opus::cast<opus::fp32_t>(vec_input[i]);
             }
             float absMax = aiter::kAmaxFloor;
             #pragma unroll
@@ -3522,11 +3548,21 @@ __device__ void store_mxfp8_row_chunk(opus::fp8_t* __restrict__ out,
         const float hi = kMxFp8Max * row_scale;
         for(int j = 0; j < vec_size; ++j)
         {
-            const float v = static_cast<float>(data[j]);
+            const float v = opus::cast<opus::fp32_t>(data[j]);
             if(v > hi)
-                data[j] = static_cast<DTYPE_I>(hi);
+#if __clang_major__ < 20
+                if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t>)
+                    data[j] = opus::cast<DTYPE_I>(hi, opus::number<0>{});
+                else
+#endif
+                    data[j] = static_cast<DTYPE_I>(hi);
             if(v < -hi)
-                data[j] = static_cast<DTYPE_I>(-hi);
+#if __clang_major__ < 20
+                if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t>)
+                    data[j] = opus::cast<DTYPE_I>(-hi, opus::number<0>{});
+                else
+#endif
+                    data[j] = static_cast<DTYPE_I>(-hi);
         }
     }
     opus::vector_t<opus::fp8_t, vec_size> q;
@@ -3639,7 +3675,7 @@ __global__ void fused_mx_quant_moe_sort_kernel(
             #pragma unroll
             for(int j = 0; j < vec_size_i; j++)
             {
-                vec_input_f[j] = static_cast<float>(vec_input[j]);
+                vec_input_f[j] = opus::cast<opus::fp32_t>(vec_input[j]);
                 absMax         = max(absMax, mx_amax_abs<DTYPE_I>(vec_input_f[j]));
             }
             absMax = multithread_reduce(absMax, aiter::Max(), num_thread_per_group);

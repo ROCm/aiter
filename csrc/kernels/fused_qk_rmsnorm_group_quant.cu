@@ -157,8 +157,13 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
                                        interleave_size>(res_buffer, row_offset);
                 for(int i = 0; i < thread_data_size; ++i)
                 {
+#if __clang_major__ < 20
+                    thread_data_f[i] = opus::scalar_to_fp32(thread_data_i[i]) +
+                                       opus::scalar_to_fp32(thread_data_res[i]);
+#else
                     thread_data_f[i] =
                         static_cast<float>(thread_data_i[i]) + static_cast<float>(thread_data_res[i]);
+#endif
                 }
                 auto out_res_ptr = out_res1 + idx * static_cast<int64_t>(out_res1_stride);
                 auto out_res_buffer = opus::make_gmem<DTYPE_I>(out_res_ptr, oob_i * sizeof(DTYPE_I));
@@ -178,7 +183,11 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
             {
                 for(int i = 0; i < thread_data_size; ++i)
                 {
+#if __clang_major__ < 20
+                    thread_data_f[i] = opus::scalar_to_fp32(thread_data_i[i]);
+#else
                     thread_data_f[i] = static_cast<float>(thread_data_i[i]);
+#endif
                 }
             }
         }
@@ -189,7 +198,11 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
         {
             for(int i = 0; i < thread_data_size; ++i)
             {
+#if __clang_major__ < 20
+                thread_data_f[i] = opus::scalar_to_fp32(thread_data_i[i]);
+#else
                 thread_data_f[i] = static_cast<float>(thread_data_i[i]);
+#endif
             }
         }
     }
@@ -217,8 +230,13 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
         for(int i = 0; i < thread_data_size / 2; ++i)
         {
             vec2_f& thread_data_w2 = rcp;
+#if __clang_major__ < 20
+            thread_data_w2[0] = opus::scalar_to_fp32(thread_data_w[2 * i]);
+            thread_data_w2[1] = opus::scalar_to_fp32(thread_data_w[2 * i + 1]);
+#else
             thread_data_w2[0] = static_cast<float>(thread_data_w[2 * i]);
             thread_data_w2[1] = static_cast<float>(thread_data_w[2 * i + 1]);
+#endif
             if constexpr(GEMMA_NORM)
             {
                 thread_data_w2[0] += 1.0f;
@@ -399,7 +417,11 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
         if(ra2)
         {
             for(int i = 0; i < thread_data_size; ++i)
+#if __clang_major__ < 20
+                tdf2[i] = opus::scalar_to_fp32(tdi2[i]);
+#else
                 tdf2[i] = static_cast<float>(tdi2[i]);
+#endif
         }
 
         float sq2 = 0.0f;
@@ -425,8 +447,13 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
             for(int i = 0; i < thread_data_size / 2; ++i)
             {
                 vec2_f wv;
+#if __clang_major__ < 20
+                wv[0] = opus::scalar_to_fp32(tdw2[2 * i]);
+                wv[1] = opus::scalar_to_fp32(tdw2[2 * i + 1]);
+#else
                 wv[0] = static_cast<float>(tdw2[2 * i]);
                 wv[1] = static_cast<float>(tdw2[2 * i + 1]);
+#endif
                 if constexpr(GEMMA_NORM)
                 {
                     wv[0] += 1.0f;
