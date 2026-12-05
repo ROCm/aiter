@@ -102,8 +102,28 @@ def gemm_a16w16_opus(
     )
 
 
+def gemm_afp4wfp4_opus(
+    x: Tensor,
+    w: Tensor,
+    x_scales: Tensor,
+    w_scales: Tensor,
+    dtype: torch.dtype | None = torch.bfloat16,
+    y: Tensor | None = None,
+    kernelId: int | None = None,
+    splitK: int | None = None,
+) -> Tensor:
+    """Run the gfx950 A4W4 plain (row-major MXFP4) OPUS GEMM: one more backend
+    next to Triton ``gemm_afp4wfp4`` (same operands, bf16 output only, no
+    ``config`` / ``skip_reduce`` / ``backend``), not a replacement of it.
+    Opt-in: no aiter op selects it by default."""
+    from .gemm_op_a4w4 import gemm_afp4wfp4_opus as _impl
+
+    return _impl(x, w, x_scales, w_scales, dtype, y, kernelId, splitK)
+
+
 __all__ = [
     "gemm_a16w16_opus",
+    "gemm_afp4wfp4_opus",
     "opus_bmm",
     "opus_gemm",
 ]
