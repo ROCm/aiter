@@ -220,6 +220,8 @@ def check_request(req: FusedMoeRequest) -> str | None:
     if req.hidden_pad or req.intermediate_pad or req.doweight_stage1:
         return "padding / doweight_stage1"
     if req.shared_a1 is None:
+        if req.a1_scale is not None:
+            return "a1_scale without shared_a1 (prequantized input carries both)"
         if x.dtype != torch.bfloat16 or tuple(x.shape) != (n, H):
             return "hidden_states must be bf16 [rows, 6144]"
     elif x.numel() != n * H // 2 or req.a1_scale is None:
@@ -230,6 +232,21 @@ def check_request(req: FusedMoeRequest) -> str | None:
             return "prequantized routed codes must be uint8 or float4_e2m1fn_x2 (MXFP4)"
         if req.shared_a1[0].dtype not in (torch.uint8, dtypes.fp8):
             return "prequantized shared codes must be uint8 or float8_e4m3fn (MXFP8)"
+        # (the launch reads these bytes as they are: sizes, layout and device are checked here, not by an assert)
+        q8, s8 = req.shared_a1
+        for name, t, nbytes in (
+            ("hidden_states", x, n * H // 2),
+            ("a1_scale", req.a1_scale, n * H // 32),
+            ("shared_a1 codes", q8, n * H),
+            ("shared_a1 scales", s8, n * H // 32),
+        ):
+            if (
+                t.element_size() != 1
+                or t.numel() != nbytes
+                or not t.is_contiguous()
+                or t.device != x.device
+            ):
+                return f"prequantized {name}: {nbytes} contiguous bytes on {x.device} expected"
     return None
 
 

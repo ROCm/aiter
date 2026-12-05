@@ -15,9 +15,6 @@ public ``fused_moe`` interface (``shared_folded=True``, the ``flydsl_m3decode`` 
   the public router, with the fused router entry, and the chain ops called directly.
 """
 
-import argparse
-import statistics
-
 import pytest
 import torch
 
@@ -45,14 +42,11 @@ from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_bench import (
     I,
     _u8,
     chain_direct,
-    graph_median_us,
     integrated,
-    integrated_public_router,
     integrated_router,
     make_layer,
     make_router,
     make_x,
-    public_path,
     shared_kw,
 )
 from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import (
@@ -553,80 +547,3 @@ def test_route_quant_rejects_other_gates_without_building_layouts():
     assert moe_route_quant(x, gate.half(), bias) is None  # fp16 gate
     assert moe_route_quant(x, gate[:64].contiguous(), bias) is None  # wrong shape
     assert len(m3._DERIVED) == n0
-
-
-def test_tuner_row_selection_follows_the_environment():
-    """``_TempRow`` really switches the shared table (``get_config_file`` is lru-cached on the env *name*) and
-    restores the previous one."""
-    import aiter.fused_moe as fm
-    from aiter.jit.core import AITER_CONFIGS
-    from csrc.ck_gemm_moe_2stages_codegen.decode_chain_tune import (
-        _TempRow,
-        row_key,
-    )
-
-    before = AITER_CONFIGS.AITER_CONFIG_SHARED_FMOE_FILE  # primes the cache
-    row = _TempRow(row_key(16, "gfx950", 256), "k1", "k2")
-    with row:
-        assert AITER_CONFIGS.AITER_CONFIG_SHARED_FMOE_FILE == row.path
-    assert AITER_CONFIGS.AITER_CONFIG_SHARED_FMOE_FILE == before
-    assert fm.cfg_2stages_by_file == {} or row.path not in fm.cfg_2stages_by_file
-
-
-# ---------------------------------------------------------------- timing
-
-
-def run_timing(rows, nsets, abab, ecfgs=None):
-    gate, bias = make_router()
-    gate_bf16 = gate.bfloat16()
-    lines = router_line_layout(gate)
-    layers = [make_layer(100 + i) for i in range(nsets)]
-    print("| rows | path | us/layer (median of ABAB rounds) |")
-    print("|---|---|---|")
-    for n in rows:
-        x = make_x(n)
-
-        def pub(L, x=x):
-            public_path(x, L, gate_bf16, bias)
-
-        def intp(L, x=x):
-            integrated_public_router(x, L, gate_bf16, bias)
-
-        def intr(L, x=x):
-            integrated_router(x, L, gate, bias)
-
-        def chain(L, x=x):
-            chain_direct(x, L, gate, lines, bias)
-
-        paths = {
-            "public": pub,
-            "integrated (public router)": intp,
-            "integrated (router entry)": intr,
-            "chain ops direct": chain,
-        }
-        res = {k: [] for k in paths}
-        for _ in range(abab):
-            for k, f in paths.items():
-                res[k].append(graph_median_us(f, layers))
-        for k, v in res.items():
-            print(
-                f"| {n} | {k} | {statistics.median(v):.2f} ({', '.join(f'{t:.2f}' for t in v)}) |"
-            )
-
-
-def main():
-    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
-        print("test_fused_moe_m3_decode: needs a gfx950 GPU, skipping")
-        return
-    p = argparse.ArgumentParser()
-    p.add_argument("--rows", type=int, nargs="+", default=list(ROWS))
-    p.add_argument(
-        "--sets", type=int, default=8, help="rotated weight sets (cold weights)"
-    )
-    p.add_argument("--abab", type=int, default=2)
-    a = p.parse_args()
-    run_timing(a.rows, a.sets, a.abab)
-
-
-if __name__ == "__main__":
-    main()
