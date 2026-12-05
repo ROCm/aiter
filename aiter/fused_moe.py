@@ -594,17 +594,25 @@ def moe_route_quant(
     ``router_weight_lines`` (``router_line_layout``) is built and cached from ``router_weight`` when omitted.
     """
     from aiter.ops.flydsl.fused_moe_m3_decode import router_lines
-    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import ROWS
+    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import ROWS, RouterCfg
     from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_chain import (
         route_quant_small,
     )
 
+    if not all(
+        isinstance(t, torch.Tensor)
+        for t in (hidden_states, router_weight, correction_bias)
+    ):
+        return None
     m = hidden_states.shape[0] if hidden_states.dim() == 2 else 0
     if not (ROWS[0] <= m <= ROWS[1]):
         # the internal router covers 1-128 rows, the expert chain behind this entry 8-128
         return None
     if (
         router_weight_lines is None
+        and RouterCfg.default(
+            m
+        ).uses_lines  # (only the direct / lines kernels read the copy)
         and router_weight.is_contiguous()
         and tuple(router_weight.shape) == (128, 6144)
         and router_weight.dtype == torch.float32
