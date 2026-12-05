@@ -5,6 +5,8 @@
 
 import torch
 
+from aiter.jit.utils.chip_info import get_gfx_runtime
+
 
 def unified_attention_flydsl(
     q,
@@ -32,6 +34,41 @@ def unified_attention_flydsl(
     shuffled_kv_cache: bool = False,
     skip_reduce: bool = False,
 ) -> torch.Tensor | None:
+    if get_gfx_runtime() == "gfx942":
+        try:
+            from aiter.ops.flydsl.unified_attention_kernels_gfx942 import (
+                flydsl_unified_attention as flydsl_unified_attention_gfx942,
+            )
+        except ModuleNotFoundError as e:
+            if e.name == "flydsl":
+                return None
+            raise
+        return flydsl_unified_attention_gfx942(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            max_seqlen_q,
+            seqused_k,
+            max_seqlen_k,
+            softmax_scale,
+            causal,
+            window_size,
+            block_table,
+            softcap,
+            q_descale,
+            k_descale,
+            v_descale,
+            q_scales=q_scales,
+            alibi_slopes=alibi_slopes,
+            output_scale=output_scale,
+            qq_bias=qq_bias,
+            sinks=sinks,
+            shuffled_kv_cache=shuffled_kv_cache,
+            skip_reduce=skip_reduce,
+        )
+
     try:
         from aiter.ops.flydsl.unified_attention_kernels import (
             flydsl_unified_attention,
