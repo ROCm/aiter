@@ -97,7 +97,8 @@ def router_gemm_partials(
         router_weight_lines is not None
         and router_weight_lines.dtype == torch.float32
         and router_weight_lines.is_contiguous()
-        and router_weight_lines.numel() == E * H
+        and tuple(router_weight_lines.shape)
+        == (192, 8, 2, 4, 16, 4)  # (``router_line_layout``)
         and on_supported_device(hidden_states, router_weight_lines)
     )
     if cfg is None:

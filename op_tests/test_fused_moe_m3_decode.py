@@ -447,12 +447,13 @@ def test_prequantized_operands_are_checked_before_the_launch():
     with pytest.raises(NotImplementedError):
         _fmoe16(L, w, ids, x, a1_scale=s4)
     for bad in (
-        dict(a1_scale=s4[:-1].contiguous(), shared_a1=(q8, s8)),
-        dict(a1_scale=s4, shared_a1=(q8[:-1].contiguous(), s8)),
-        dict(
-            a1_scale=s4, shared_a1=(q8, s8[:, ::2])
-        ),  # right dtype, not contiguous, wrong size
-        dict(a1_scale=s4.cpu(), shared_a1=(q8, s8)),
+        {"a1_scale": s4[:-1].contiguous(), "shared_a1": (q8, s8)},
+        {"a1_scale": s4, "shared_a1": (q8[:-1].contiguous(), s8)},
+        {
+            "a1_scale": s4,
+            "shared_a1": (q8, s8[:, ::2]),
+        },  # right dtype, not contiguous, wrong size
+        {"a1_scale": s4.cpu(), "shared_a1": (q8, s8)},
     ):
         with pytest.raises(NotImplementedError):
             _fmoe16(L, w, ids, q4, **bad)

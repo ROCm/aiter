@@ -792,6 +792,11 @@ def moe_route_quant(
         route_quant_small,
     )
 
+    if not all(
+        isinstance(t, torch.Tensor)
+        for t in (hidden_states, router_weight, correction_bias)
+    ):
+        return None
     m = hidden_states.shape[0] if hidden_states.dim() == 2 else 0
     if not (ROWS[0] <= m <= ROWS[1]):
         # the internal router covers 1-128 rows, the expert chain behind this entry 8-128
@@ -807,6 +812,8 @@ def moe_route_quant(
         cfg = None
     if (
         router_weight_lines is None
+        # (only the direct / lines kernels read the copy)
+        and (cfg or RouterCfg.default(m)).uses_lines
         and router_weight.is_contiguous()
         and tuple(router_weight.shape) == (128, 6144)
         and router_weight.dtype == torch.float32
