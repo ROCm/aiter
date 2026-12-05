@@ -13,6 +13,7 @@ float32 oracle.
 """
 
 import argparse
+import contextlib
 import sys
 
 import torch
@@ -1438,6 +1439,254 @@ def _run_pad336_merged(tokens):
     )
 
 
+def _fused_inputs(tokens, seed, with_inject=True):
+    """Qwen4-35B-A3B HC shape, the one the single-launch RDNA4 kernel serves."""
+    hc_count, stream_dim, lowrank, n_pad = 4, 2048, 256, 272
+    hidden = hc_count * stream_dim
+    torch.manual_seed(seed)
+
+    def _rand(*shape, scale=1.0):
+        return (torch.randn(*shape, device="cuda") * scale).bfloat16()
+
+    inp = {
+        "residual": _rand(tokens, hidden),
+        "block_output": _rand(tokens, stream_dim),
+        # a column slice of the previous layer's packed output, as in the model
+        "injection": _rand(tokens, n_pad)[:, lowrank : lowrank + hc_count],
+        "norm_weight": _rand(stream_dim, scale=0.1),
+        "w_down": _rand(lowrank, hidden, scale=hidden**-0.5),
+        "w_up": _rand(hidden, lowrank, scale=lowrank**-0.5),
+        "w_inject": (
+            _rand(hc_count, hidden, scale=hidden**-0.5) if with_inject else None
+        ),
+    }
+    merged = merge_gr_two_stage_weight(inp["w_down"], inp["w_inject"], HC)
+    inp["merged"] = fold_norm_weight(merged, inp["norm_weight"], HC)
+    return inp
+
+
+def _fused_call(inp, kind, fold_w=True):
+    """``kind``: ``cmix`` (combine + mix), ``mix`` (no combine) or ``final``."""
+    merged = inp["merged"] if fold_w else None
+    if kind == "mix":
+        return flydsl_gr_two_stage_mix(
+            inp["residual"],
+            inp["norm_weight"],
+            inp["w_down"],
+            inp["w_up"],
+            inp["w_inject"],
+            HC,
+            EPS,
+            w_down_merged=merged,
+            fold_w=fold_w,
+        )
+    return flydsl_gr_two_stage_combine_and_mix(
+        inp["residual"],
+        inp["block_output"],
+        inp["injection"],
+        inp["norm_weight"],
+        inp["w_down"],
+        inp["w_up"],
+        inp["w_inject"],
+        HC,
+        EPS,
+        w_down_merged=merged,
+        fold_w=fold_w,
+    )
+
+
+@contextlib.contextmanager
+def _fused_calls():
+    """Counts the launches the op routes to the single-launch kernel."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import fused
+
+    real, calls = fused.skinny_fused, []
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    fused.skinny_fused = spy
+    try:
+        yield calls
+    finally:
+        fused.skinny_fused = real
+
+
+@contextlib.contextmanager
+def _fused_disabled():
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import k1
+
+    k1._SKINNY_FUSED = False
+    try:
+        yield
+    finally:
+        k1._SKINNY_FUSED = True
+
+
+def _run_fused_decode():
+    """The single-launch kernel against the oracle and the two-kernel schedule."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.fused import (
+        FUSED_MAX_M,
+    )
+
+    for tokens in range(1, FUSED_MAX_M + 1):
+        for kind in ("cmix", "mix", "final"):
+            label = f"fused[{kind}][M={tokens}]"
+            inp = _fused_inputs(tokens, 60 + tokens, with_inject=kind != "final")
+            with _fused_calls() as calls:
+                r2, x, inj = _fused_call(inp, kind)
+            torch.cuda.synchronize()
+            if len(calls) != 1:
+                print(f"[FAIL] {label}: {len(calls)} single-launch calls, want 1")
+                _FAILURES.append(f"{label} route")
+            r2_ref, x_ref, inj_ref = _ref(
+                inp, "mix" if kind == "mix" else "combine_and_mix"
+            )
+            _check(r2_ref.to(r2.dtype), r2, f"{label} r2", atol=0.05, rtol=0.02)
+            _check(x_ref.to(x.dtype), x, f"{label} x")
+            if kind == "final":
+                if inj is not None:
+                    print(f"[FAIL] {label}: must not emit inject logits")
+                    _FAILURES.append(f"{label} inj")
+            else:
+                _check(
+                    inj_ref.to(inj.dtype), inj.contiguous(), f"{label} inj", atol=0.05
+                )
+            with _fused_disabled():
+                r2_k, x_k, inj_k = _fused_call(inp, kind)
+            _check(r2_k, r2, f"{label} r2 vs two-kernel", atol=0.0, rtol=0.0)
+            _check(x_k, x, f"{label} x vs two-kernel", atol=0.02, rtol=0.02)
+            if kind != "final":
+                _check(
+                    inj_k.contiguous(),
+                    inj.contiguous(),
+                    f"{label} inj vs two-kernel",
+                    atol=0.02,
+                    rtol=0.02,
+                )
+
+
+def _run_fused_publication_stress(reps=400):
+    """Back-to-back launches on alternating inputs must never see stale slots.
+
+    The kernel never resets its arrival counter or its published slots, so a
+    block that read the previous launch's slots, or passed the wait early, would
+    return the other input's result. A side stream of matmuls delays some blocks
+    of each launch, which exercises late arrivals.
+    """
+    side = torch.cuda.Stream()
+    for tokens in (1, 2, 5):
+        a = _fused_inputs(tokens, 70 + tokens)
+        b = dict(a)
+        for key, shift in (("residual", 1), ("block_output", 2), ("injection", 3)):
+            b[key] = torch.roll(a[key], shift, dims=0) * 0.5 + a[key] * 0.25
+        want = []
+        for inp in (a, b):
+            _, x, inj = _fused_call(inp, "cmix")
+            torch.cuda.synchronize()
+            want.append((x.clone(), inj.contiguous().clone()))
+        if torch.equal(want[0][0], want[1][0]):
+            print(f"[FAIL] fused_stress[M={tokens}]: the two inputs give one result")
+            _FAILURES.append(f"fused_stress[M={tokens}] inputs")
+        busy = torch.randn(2048, 2048, device="cuda", dtype=torch.bfloat16)
+        outs = []
+        for i in range(reps):
+            if i % 10 == 0:
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    for _ in range(3):
+                        busy @ busy
+            outs.append(_fused_call(a if i % 2 == 0 else b, "cmix"))
+        torch.cuda.synchronize()
+        bad = sum(
+            not (
+                torch.equal(x, want[i % 2][0])
+                and torch.equal(inj.contiguous(), want[i % 2][1])
+            )
+            for i, (_, x, inj) in enumerate(outs)
+        )
+        if bad:
+            label = f"fused_stress[M={tokens}]"
+            print(f"[FAIL] {label}: {bad}/{reps} launches differ from their oracle")
+            _FAILURES.append(f"{label} replay")
+
+
+def _run_fused_graph_replay(layers=6, replays=60):
+    """Graph replays advance the persistent counter without a host in the loop."""
+    for tokens in (1, 2):
+        inps = [_fused_inputs(tokens, 80 + i) for i in range(layers)]
+        eager = []
+        for inp in inps:
+            _, x, inj = _fused_call(inp, "cmix")
+            torch.cuda.synchronize()
+            eager.append((x.clone(), inj.contiguous().clone()))
+        graph, outs = torch.cuda.CUDAGraph(), []
+        with torch.cuda.graph(graph):
+            for inp in inps:
+                outs.append(_fused_call(inp, "cmix"))
+        for _ in range(replays):
+            graph.replay()
+        torch.cuda.synchronize()
+        label = f"fused_graph[M={tokens}]"
+        for i, ((_, x, inj), (x_e, inj_e)) in enumerate(zip(outs, eager)):
+            if not (torch.equal(x, x_e) and torch.equal(inj.contiguous(), inj_e)):
+                print(f"[FAIL] {label}: layer {i} differs from the eager result")
+                _FAILURES.append(f"{label} layer{i}")
+
+
+def _run_fused_gating():
+    """Which shapes take the single-launch kernel, and the fallbacks."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import fused
+
+    dev = torch.device("cuda")
+    cases = [
+        ((8192, 272, 4, 256, 1, True), True),
+        ((8192, 272, 4, 256, fused.FUSED_MAX_M, True), True),
+        ((8192, 272, 4, 256, fused.FUSED_MAX_M + 1, True), False),
+        ((8192, 256, 4, 256, 3, False), True),
+        ((8192, 384, 4, 320, 3, True), False),  # 160 blocks: not a power of two
+        ((8192, 272, 8, 256, 3, True), False),  # stream of 1024: not 16 rows/wave
+        ((8192, 258, 4, 256, 3, True), False),  # rows 258, 259 are missing
+        ((8192, 260, 4, 256, 3, True), True),
+    ]
+    for args, want in cases:
+        if fused.fused_supported(*args, dev) != want:
+            print(f"[FAIL] fused_gating{args}: want {want}")
+            _FAILURES.append(f"fused_gating{args}")
+
+    inp = _fused_inputs(3, 90)
+    _, x_ref, inj_ref = _ref(inp, "combine_and_mix")
+    real = fused.resident_block_limit
+    for label, ctx in (
+        ("unfolded", None),
+        ("rollback switch", _fused_disabled),
+        ("too few resident blocks", None),
+    ):
+        if label == "too few resident blocks":
+            fused.resident_block_limit = lambda device, waves: 100
+        try:
+            with _fused_calls() as calls:
+                if ctx is None:
+                    out = _fused_call(inp, "cmix", fold_w=label != "unfolded")
+                else:
+                    with ctx():
+                        out = _fused_call(inp, "cmix")
+        finally:
+            fused.resident_block_limit = real
+        torch.cuda.synchronize()
+        if calls:
+            print(f"[FAIL] fused_gating[{label}]: took the single-launch kernel")
+            _FAILURES.append(f"fused_gating[{label}] route")
+        _check(x_ref.to(out[1].dtype), out[1], f"fused_gating[{label}] x")
+        _check(
+            inj_ref.to(out[2].dtype),
+            out[2].contiguous(),
+            f"fused_gating[{label}] inj",
+            atol=0.05,
+        )
+
+
 def _main_rdna(args):
     """The skinny-decode subset of main() for gfx1200/gfx1201."""
     from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.k1 import (
@@ -1449,6 +1698,10 @@ def _main_rdna(args):
     _run_input_validation()
     _run_zero_tokens()
     _run_skinny_publication_stress()
+    _run_fused_decode()
+    _run_fused_publication_stress()
+    _run_fused_graph_replay()
+    _run_fused_gating()
     _run_untuned_hidden()
     _run_counter_hc_isolation()
     _run_counter_cache_bound()
