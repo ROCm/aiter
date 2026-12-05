@@ -193,6 +193,11 @@ def _get_config(M: int, N: int, K: int):
     return get_gemm_config("GEMM-A16W16", M, N, K)  # returns (config, is_tuned)
 ```
 
+`get_gemm_config` can also take `layout` (for example `"TT"`). It then also
+reads `<CONFIG_NAME>-<suffix>-layout=<layout>.json` if it exists, and the
+buckets of that file replace those of the same name. See
+[GEMM](configs/AGENTS.md#gemm).
+
 Unified attention keys have only the axes that they need, for example
 `D_LEQ_128.Q_LEQ_1.DT_fp8_fp8`. The dtype key is `DT_<q>_<k>` (query, K
 cache). When the V cache dtype is not the K cache dtype (A8K4V8), the loader

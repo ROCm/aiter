@@ -373,8 +373,22 @@ def fused_bf16_bmm_rope_cat_quant_pad_cache_mla(shape, backend):
     return call, inputs, should_skip
 
 
+def cluster_cta_split(config):
+    """num_ctas makes BLOCK_SIZE_M/N (or BLOCK_M/N) a cluster tile; each CTA computes its share of it."""
+    if config.get("num_ctas", 1) == 1:
+        return 1, 1
+    from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
+
+    return cluster_shape(
+        config["num_ctas"],
+        config.get("BLOCK_SIZE_M", config.get("BLOCK_M")),
+        config.get("BLOCK_SIZE_N", config.get("BLOCK_N")),
+    )
+
+
 @kernel(
     "GEMM-A16W16",
+    cta_split=cluster_cta_split,
     gluon_archs=(
         "gfx1250",
         "gfx1250-strict",
@@ -408,12 +422,47 @@ def gemm_a16w16(shape, backend):
     def should_skip(config):
         if backend != "gluon":
             return False
+        from space import MAX_ACC_PER_THREAD, SEARCH_SPACE
+
+        from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
+
         block_k = config["BLOCK_K"]
         num_buffers = config.get("NUM_BUFFERS", 2)
         k_tiles = cdiv(K, block_k)
+        compute_bound = config.get("kernel_type") == "compute_bound"
+        num_ctas = config.get("num_ctas", 1)
+        sliced_k = config.get("SLICED_K", 0)
+        ctas_m, ctas_n = cluster_cta_split(config)
+        cta_m, cta_n = config["BLOCK_M"] // ctas_m, config["BLOCK_N"] // ctas_n
         if block_k % 32:
             return True  # 16x16x32 instructions
-        if config.get("kernel_type") == "compute_bound":
+        if num_ctas > 1 and (cta_m < 16 or cta_n < 16):
+            return True  # a cluster share below one 16x16 WMMA tile per CTA is untested
+        if sliced_k and (not compute_bound or block_k % (32 * config["num_warps"])):
+            return True  # the wrapper takes SLICED_K on compute_bound only, one WMMA deep per wave
+        if sliced_k and cta_m * cta_n // 32 > MAX_ACC_PER_THREAD["gfx1250"]:
+            return True  # with SLICED_K every wave holds the whole CTA tile in fp32
+        if (
+            sliced_k
+            and config["num_warps"] * cta_m * cta_n * 4 > _LDS_CAP_BYTES["gfx1250"]
+        ):
+            return True  # the K-slice sum keeps num_warps fp32 copies of the CTA tile in LDS
+        if compute_bound and config.get("TDM_STORE", 0):
+            return True  # compute_bound always stores C with TDM: the same kernel as TDM_STORE=0
+        if not compute_bound and config.get("REGISTER_STORE", 0):
+            return True  # bandwidth_bound ignores REGISTER_STORE: the same kernel as REGISTER_STORE=0
+        if num_ctas > 1 and config.get("REGISTER_STORE", 0) == 2:
+            return True  # compute_bound rejects it: STORE_LAYOUT spans one CTA's tile
+        group_size_m = config.get("GROUP_SIZE_M", 1)
+        tiles_m, tiles_n = cdiv(M, config["BLOCK_M"]), cdiv(N, config["BLOCK_N"])
+        if group_size_m > 1 and (
+            tiles_n == 1
+            or any(tiles_m <= g < group_size_m for g in SEARCH_SPACE["GROUP_SIZE_M"])
+        ):
+            # From the tile-row count up every GROUP_SIZE_M walks the tiles M-first, and with one
+            # tile column every value gives the same order: keep only the smallest such value.
+            return True
+        if compute_bound:
             if num_buffers < 2 or k_tiles < 4:
                 return True  # compute_bound needs a 2-deep pipeline and 4 K tiles
             return num_buffers > k_tiles - 2  # the wrapper clamps it there anyway
@@ -961,23 +1010,10 @@ def gemm_afp4wfp4_pre_quant_atomic(shape, backend):
     return call, (x, w, w_scales, y), None
 
 
-def mxfp4_cta_split(config):
-    """num_ctas makes BLOCK_SIZE_M/N a cluster tile; each CTA computes its share of it."""
-    if config.get("num_ctas", 1) == 1:
-        return 1, 1
-    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp4 import (
-        cluster_shape,
-    )
-
-    return cluster_shape(
-        config["num_ctas"], config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
-    )
-
-
 @kernel(
     "GEMM-AFP4WFP4_PRESHUFFLED",
     bits=(4, 4),
-    cta_split=mxfp4_cta_split,
+    cta_split=cluster_cta_split,
     gluon_archs=(
         "gfx1250",
         "gfx1250-strict",
@@ -1019,7 +1055,7 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             config["BLOCK_SIZE_N"],
             config["BLOCK_SIZE_K"],
         )
-        ctas_m, ctas_n = mxfp4_cta_split(config)
+        ctas_m, ctas_n = cluster_cta_split(config)
         cta_m, cta_n = (
             block_m // ctas_m,
             block_n // ctas_n,
