@@ -17,12 +17,12 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.kernels.buffer_ops import create_buffer_resource_from_addr
 from aiter.ops.flydsl.kernels.gemm_a8w8_8wave import (
     G2SLoader,
     S2RLoader,
     _xcd_swizzle_any,
     compute_global_swizzle,
-    make_fp8_buffer_tensor,
     wait_barrier,
 )
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
@@ -51,32 +51,41 @@ def barrier_if_zero(sgpr_value):
     )
 
 
+def _buffer_div(base_i64, elem, n_elems, alignment):
+    """Tile-local descriptor at an Int64 byte address, with an exact range."""
+    typed = fx.PointerType.get(
+        elem.ir_type,
+        address_space=fx.AddressSpace.Global,
+        alignment=alignment,
+    )
+    view = fx.Tensor(
+        fx.make_view(
+            fx.inttoptr(typed, fx.Int64(base_i64)),
+            fx.make_layout(1 << 30, 1),
+        )
+    )
+    buf = fx.rocdl.make_buffer_tensor(
+        view,
+        max_size=False,
+        num_records_bytes=fx.Int64(n_elems) * (elem.width // 8),
+    )
+    return fx.logical_divide(buf, fx.make_layout(1, 1))
+
+
 class ScalePreshuffledS2R:
     """Coalesced reader for ``shuffle_scale_w4``-packed E8M0 -- no LDS staging."""
 
-    def __init__(self, scale_arg, rows, K, n_tiles):
+    def __init__(self, scale_addr, row0, K, n_tiles):
         assert n_tiles % 2 == 0, "shuffle_scale_w4 pairs tiles two at a time"
         self.n_pairs = n_tiles // 2
         self.k1_stride = K // 256  # i32 groups of 64 per 32-row super-row
         self.lane = fx.thread_idx.x % 64
-        # The layout covers the rows padded to 256 (what the launcher validates):
-        # a row in the last, partial 32-row group sits past rows * K / 32 bytes.
-        rows = ceildiv(rows, 256) * 256
-        t_i8 = fx.rocdl.make_buffer_tensor(
-            scale_arg,
-            max_size=False,
-            num_records_bytes=fx.Int64(rows) * fx.Int64(K // 32),
-        )
-        i32_ptr = fx.PointerType.get(
-            elem_ty=fx.Int32.ir_type,
-            address_space=rocdl.TargetAddressSpace.BufferDesc,
-            alignment=4,
-        )
-        iter_i32 = fx.recast_iter(i32_ptr, fx.get_iter(t_i8))
-        n_i32 = fx.Int32(rows) * fx.Int32(K // 128)
-        self.g_div = fx.logical_divide(
-            fx.Tensor(fx.make_view(iter_i32, fx.make_layout(n_i32, 1))),
-            fx.make_layout(1, 1),
+        # shuffle_scale stores each 256-row tile contiguously.
+        self.g_div = _buffer_div(
+            fx.Int64(scale_addr) + fx.Int64(row0) * (K // 32),
+            fx.Int32,
+            256 * (K // 128),
+            4,
         )
         self.atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
         # Two register sets: the caller prefetches the next K-pair while the
@@ -129,11 +138,13 @@ class ScaleRawLds:
 
     def __init__(
         self,
-        A_scale,
-        B_scale,
+        A_scale_addr,
+        B_scale_addr,
         K,
-        block_m,
-        block_n,
+        a_row0,
+        b_row0,
+        a_rows,
+        b_rows,
         wave_id,
         a_row,
         b_row,
@@ -144,42 +155,60 @@ class ScaleRawLds:
         b_block128=False,
         c_m=None,
         k_byte_off=None,
+        k_scale_bytes=None,
     ):
-        """``a_row`` / ``b_row``: block-local first row of this wave's tiles; ``lds``: two chunk slots.
+        """Tile-local scale readers; ``a_row`` / ``b_row`` are wave-local rows.
 
         ``b_rows_per`` N-rows share one B scale row: 1 for ``[N, K // 32]``, 32
         for a 32x32 ``[N // 32, K // 32]`` -- the staged chunk is the 1x32 one.
         ``a_col_major`` / ``b_block128`` select the 1x128 / 128x128 forms (``c_m``
-        is M, the column stride of the former). ``k_byte_off``: a split-K
-        segment's first scale byte of a row (row-major 1x32 / 32x32 forms only).
+        is M, the column stride of the former). ``k_byte_off`` and
+        ``k_scale_bytes`` bound one split-K segment of row-major scales.
         """
         assert k_byte_off is None or not (a_col_major or b_block128)
-        self.k_byte_off = k_byte_off
+        assert (k_byte_off is None) == (k_scale_bytes is None)
         self.row_bytes = K // 32
         self.k128 = K // 128
         self.a_col = a_col_major
         self.b_blk = b_block128
         self.c_m = c_m
+        self.a_scale_addr = A_scale_addr
+        self.a_row0 = a_row0
+        self.a_rows = a_rows
         lane = fx.thread_idx.x % 64
         self.wave_id = wave_id
         self.lds = lds
         self.atom = fx.make_copy_atom(fx.rocdl.BufferCopyLDS32b(), 32)
         self.LdsPtr_t = fx.PointerType.get(fp8_ir_t, 2, 512)
         self.srcs = []
-        for op, (arg, block, rows_per) in enumerate(
-            ((A_scale, block_m, 1), (B_scale, block_n, b_rows_per))
+        for op, (addr, row0, rows, rows_per) in enumerate(
+            (
+                (A_scale_addr, a_row0, a_rows, 1),
+                (B_scale_addr, b_row0, b_rows, b_rows_per),
+            )
         ):
             if const_expr(op == 0 and a_col_major):
                 # Copied a byte per lane into a dword slot of its own (as bmm's
-                # byte-copied panels): the column offsets c * M are not dword
-                # aligned, and a dword copy ending past the tensor would read
-                # zero whole, valid bytes too. The buffer bounds are exact.
-                src = fx.rocdl.get_buffer_rsrc(
-                    fx.get_iter(fx.rocdl.make_buffer_tensor(arg, max_size=False))
+                # byte-copied panels). Its descriptor is chunk-specific.
+                src = None
+            elif const_expr(op == 1 and b_block128):
+                src = _buffer_div(
+                    fx.Int64(addr) + fx.Int64(row0 // 128) * self.k128,
+                    fx.Float8E4M3FN,
+                    fx.Int64((rows + 127) // 128) * self.k128,
+                    4,
                 )
             else:
-                src = fx.logical_divide(
-                    make_fp8_buffer_tensor(arg, fp8_ir_t), fx.make_layout(1, 1)
+                scale_rows = (rows + rows_per - 1) // rows_per
+                k0 = fx.Int32(0) if k_byte_off is None else k_byte_off
+                live_k = self.row_bytes if k_scale_bytes is None else k_scale_bytes
+                src = _buffer_div(
+                    fx.Int64(addr)
+                    + fx.Int64(row0 // rows_per) * self.row_bytes
+                    + fx.Int64(k0),
+                    fx.Float8E4M3FN,
+                    fx.Int64(scale_rows - 1) * self.row_bytes + fx.Int64(live_k),
+                    4,
                 )
             offs = []
             for step in range_constexpr(2):
@@ -187,12 +216,12 @@ class ScaleRawLds:
                 if const_expr(op == 0 and a_col_major):
                     # A chunk is CHUNK columns of the block's 256 rows: 1024 bytes,
                     # two copies of 512 lanes, slot w = (column, row).
-                    offs.append(word // 256 * c_m + block * 256 + word % 256)
+                    offs.append(word // 256 * c_m + word % 256)
                 elif const_expr(op == 1 and b_block128):
                     # Slot w holds half w % 2's row; only slots 0 and 1 are read.
-                    offs.append((block * 2 + word % 2) * self.k128)
+                    offs.append((word % 2) * self.k128)
                 else:
-                    row = block * 256 + word // 4  # 4 words per row
+                    row = word // 4  # 4 words per row
                     if const_expr(rows_per > 1):
                         row = row // rows_per
                     offs.append(row * self.row_bytes + (word % 4) * 4)
@@ -215,12 +244,10 @@ class ScaleRawLds:
 
     def _soffset(self, op, chunk):
         if const_expr(op == 0 and self.a_col):
-            return fx.Int32(chunk * self.CHUNK) * self.c_m
+            return fx.Int32(0)
         if const_expr(op == 1 and self.b_blk):
             # The dword never runs past the row's end (K // 128 >= 4).
             return fx.Int32(min(chunk * self.CHUNK, self.k128 - 4))
-        if const_expr(self.k_byte_off is not None):
-            return fx.Int32(chunk * 16) + self.k_byte_off
         return fx.Int32(chunk * 16)
 
     def dma(self, chunk):
@@ -228,6 +255,15 @@ class ScaleRawLds:
         base_i32 = fx.Int32(fx.ptrtoint(self.lds.ptr))
         for op in range_constexpr(2):
             src, offs = self.srcs[op]
+            if const_expr(op == 0 and self.a_col):
+                cols_left = min(self.CHUNK, self.k128 - chunk * self.CHUNK)
+                src = create_buffer_resource_from_addr(
+                    fx.Int64(self.a_scale_addr)
+                    + fx.Int64(chunk * self.CHUNK) * fx.Int64(self.c_m)
+                    + fx.Int64(self.a_row0),
+                    num_records_bytes=fx.Int64(cols_left - 1) * fx.Int64(self.c_m)
+                    + fx.Int64(self.a_rows),
+                )
             for step in range_constexpr(2):
                 dst_off = (
                     chunk % 2 * self.BYTES
@@ -346,21 +382,22 @@ class MxMfma:
 class StoreBf16:
     """Converts the already-scaled fp32 accumulators to bf16 and stores them."""
 
-    def __init__(self, C, c_rows, c_cols, ldc, c_idx_fn, n_tiles_a, n_tiles_b):
-        # ldc: C's row stride in elements (>= c_cols), so C may be a column
-        # slice of a wider row-major matrix. Rows past c_rows land at or beyond
-        # c_rows * ldc, which the descriptor drops.
-        self.c_rows = c_rows
-        self.c_cols = c_cols
+    def __init__(
+        self, C_addr, row0, col0, rows, cols, ldc, c_idx_fn, n_tiles_a, n_tiles_b
+    ):
+        self.c_cols = cols
         self.ldc = ldc
         self.lane_id = fx.thread_idx.x % 64
         self.c_idx_fn = c_idx_fn
         self.n_tiles_a = n_tiles_a
         self.n_tiles_b = n_tiles_b
-        gC = fx.rocdl.make_buffer_tensor(
-            C, max_size=False, num_records_bytes=c_rows * ldc * 2
+        self.n_elems = (rows - 1) * ldc + cols
+        self.c_div = _buffer_div(
+            fx.Int64(C_addr) + (fx.Int64(row0) * fx.Int64(ldc) + fx.Int64(col0)) * 2,
+            fx.BFloat16,
+            fx.Int64(rows - 1) * fx.Int64(ldc) + fx.Int64(cols),
+            2,
         )
-        self.c_div = fx.logical_divide(gC, fx.make_layout(1, 1))
         self.out_atom_1 = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), fx.BFloat16)
         self.reg_bf16_1 = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.BFloat16)
 
@@ -368,9 +405,8 @@ class StoreBf16:
         # MFMA 16x16 C layout: lane l holds rows (l // 16) * 4 + i, column l % 16.
         # The lane's element index is computed once; a row's offset
         # (ti * 16 + i) * ldc is wave-uniform (SALU), so each element costs one
-        # add. A column past c_cols moves the lane's base to c_rows * ldc, which
-        # every row offset keeps out of the descriptor's range.
-        oob = fx.Int32(self.c_rows * self.ldc)
+        # add. Invalid columns use the tile-local OOB sentinel.
+        oob = fx.Int32(self.n_elems)
         lane_col = base_col + self.lane_id % 16
         lane_base = (base_row + (self.lane_id // 16) * 4) * self.ldc + lane_col
         for tj in range_constexpr(self.n_tiles_b):
@@ -395,19 +431,40 @@ class StoreF32Slab:
     """Stores the fp32 accumulators of split-K segment ``seg`` into slab ``seg``
     of a contiguous ``[k_split, c_rows, c_cols]`` fp32 workspace."""
 
-    def __init__(self, W, k_split, seg, c_rows, c_cols, c_idx_fn, n_tiles_a, n_tiles_b):
-        self.c_rows = c_rows
-        self.c_cols = c_cols
-        self.slab_row0 = seg * c_rows
+    def __init__(
+        self,
+        W_addr,
+        seg,
+        c_rows,
+        slab_cols,
+        row0,
+        col0,
+        rows,
+        cols,
+        c_idx_fn,
+        n_tiles_a,
+        n_tiles_b,
+    ):
+        self.c_rows = rows
+        self.c_cols = cols
+        self.ldc = slab_cols
         self.lane_id = fx.thread_idx.x % 64
         self.c_idx_fn = c_idx_fn
         self.n_tiles_a = n_tiles_a
         self.n_tiles_b = n_tiles_b
-        self.n_elems = fx.Int32(k_split) * c_rows * c_cols
-        gW = fx.rocdl.make_buffer_tensor(
-            W, max_size=False, num_records_bytes=self.n_elems * 4
+        self.n_elems = (rows - 1) * slab_cols + cols
+        self.w_div = _buffer_div(
+            fx.Int64(W_addr)
+            + (
+                (fx.Int64(seg) * fx.Int64(c_rows) + fx.Int64(row0))
+                * fx.Int64(slab_cols)
+                + fx.Int64(col0)
+            )
+            * 4,
+            fx.Float32,
+            fx.Int64(rows - 1) * fx.Int64(slab_cols) + fx.Int64(cols),
+            4,
         )
-        self.w_div = fx.logical_divide(gW, fx.make_layout(1, 1))
         self.atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
         self.reg = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Float32)
 
@@ -422,7 +479,7 @@ class StoreF32Slab:
                     # Rows past c_rows would land in the next slab: drop them
                     # (and column overflow) out of bounds.
                     ok = (r < self.c_rows) & (col < self.c_cols)
-                    idx = (self.slab_row0 + r) * self.c_cols + col
+                    idx = r * self.ldc + col
                     fx.memref_store_vec(fx.full(1, vec_f32[i], fx.Float32), self.reg)
                     fx.copy(
                         self.atom,
@@ -544,11 +601,11 @@ def compile_mxfp8_gemm_8w(
 
     @flyc.kernel(name=_kname, known_block_size=[512, 1, 1])
     def kernel_gemm(
-        A: fx.Tensor,
-        B_T: fx.Tensor,
-        C: fx.Tensor,
-        A_scale: fx.Tensor,
-        B_scale: fx.Tensor,
+        A_addr: fx.Int64,
+        B_addr: fx.Int64,
+        C_addr: fx.Int64,
+        A_scale_addr: fx.Int64,
+        B_scale_addr: fx.Int64,
         c_m: fx.Int32,
         c_n: fx.Int32,
         ldc: fx.Int32,
@@ -587,20 +644,37 @@ def compile_mxfp8_gemm_8w(
         else:
             block_m, block_n = split_row_major_2d(fx.block_idx.x, n_blocks)
 
-        A0_gl_offset = (block_m * BLOCK_M) * K
-        A1_gl_offset = (block_m * BLOCK_M + LDS_BLOCK_M) * K
-        B0_gl_offset = (block_n * BLOCK_N) * K
-        B1_gl_offset = (block_n * BLOCK_N + LDS_BLOCK_N) * K
-        if const_expr(k_split > 1):
-            A0_gl_offset = A0_gl_offset + a_k_off
-            A1_gl_offset = A1_gl_offset + a_k_off
-            B0_gl_offset = B0_gl_offset + b_k_off
-            B1_gl_offset = B1_gl_offset + b_k_off
+        row0 = block_m * BLOCK_M
+        col0 = block_n * BLOCK_N
+        a_left = c_m - row0
+        b_left = c_n - col0
+        a_rows = (a_left < BLOCK_M).select(a_left, fx.Int32(BLOCK_M))
+        b_rows = (b_left < BLOCK_N).select(b_left, fx.Int32(BLOCK_N))
+        seg_k = K // k_split
+        a_k_base = a_k_off if k_split > 1 else 0
+        b_k_base = b_k_off if k_split > 1 else 0
 
-        gA = make_fp8_buffer_tensor(A, F8_IR_t)
-        gB = make_fp8_buffer_tensor(B_T, F8_IR_t)
-        a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
-        b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
+        a_div = _buffer_div(
+            fx.Int64(A_addr) + fx.Int64(row0) * K + fx.Int64(a_k_base),
+            fx.Float8E4M3FN,
+            fx.Int64(a_rows - 1) * K + seg_k,
+            16,
+        )
+        b_span = (
+            fx.Int64((b_rows + 15) // 16 - 1) * (16 * K) + 16 * seg_k
+            if b_preshuffled
+            else fx.Int64(b_rows - 1) * K + seg_k
+        )
+        b_div = _buffer_div(
+            fx.Int64(B_addr) + fx.Int64(col0) * K + fx.Int64(b_k_base),
+            fx.Float8E4M3FN,
+            b_span,
+            16,
+        )
+        A0_gl_offset = fx.Int32(0)
+        A1_gl_offset = fx.Int32(LDS_BLOCK_M * K)
+        B0_gl_offset = fx.Int32(0)
+        B1_gl_offset = fx.Int32(LDS_BLOCK_N * K)
 
         gl_off_a = compute_global_swizzle(
             lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False
@@ -617,21 +691,43 @@ def compile_mxfp8_gemm_8w(
         b_s2r = S2RLoader(wave_n, N_TILES_B)
         if const_expr(k_split > 1):
             store_c = StoreF32Slab(
-                C, k_split, seg, c_m, c_n, mfma.idx, N_TILES_A, N_TILES_B
+                C_addr,
+                seg,
+                c_m,
+                c_n,
+                row0,
+                col0,
+                a_rows,
+                b_rows,
+                mfma.idx,
+                N_TILES_A,
+                N_TILES_B,
             )
         else:
-            store_c = StoreBf16(C, c_m, c_n, ldc, mfma.idx, N_TILES_A, N_TILES_B)
+            store_c = StoreBf16(
+                C_addr,
+                row0,
+                col0,
+                a_rows,
+                b_rows,
+                ldc,
+                mfma.idx,
+                N_TILES_A,
+                N_TILES_B,
+            )
 
         if const_expr(scale_preshuffled):
-            a_sc = ScalePreshuffledS2R(A_scale, c_m, K, N_TILES_A)
-            b_sc = ScalePreshuffledS2R(B_scale, c_n, K, N_TILES_B)
+            a_sc = ScalePreshuffledS2R(A_scale_addr, row0, K, N_TILES_A)
+            b_sc = ScalePreshuffledS2R(B_scale_addr, col0, K, N_TILES_B)
         else:
             raw_sc = ScaleRawLds(
-                A_scale,
-                B_scale,
+                A_scale_addr,
+                B_scale_addr,
                 K,
-                block_m,
-                block_n,
+                row0,
+                col0,
+                a_rows,
+                b_rows,
                 wave_id,
                 wave_m * A_GRP_ROWS,
                 wave_n * B_GRP_ROWS,
@@ -643,16 +739,15 @@ def compile_mxfp8_gemm_8w(
                 c_m=c_m,
                 # A scale row holds K // 32 bytes: 4 per 128-K step.
                 k_byte_off=k0 * (BLOCK_K // 32) if k_split > 1 else None,
+                k_scale_bytes=seg_k // 32 if k_split > 1 else None,
             )
             n_chunks = (K_ITERS + ScaleRawLds.CHUNK - 1) // ScaleRawLds.CHUNK
         # 16-row tile index of each wave's first row, per LDS half.
         a_base16 = [
-            (block_m * BLOCK_M + h * LDS_BLOCK_M + wave_m * A_GRP_ROWS) // 16
-            for h in range_constexpr(2)
+            (h * LDS_BLOCK_M + wave_m * A_GRP_ROWS) // 16 for h in range_constexpr(2)
         ]
         b_base16 = [
-            (block_n * BLOCK_N + h * LDS_BLOCK_N + wave_n * B_GRP_ROWS) // 16
-            for h in range_constexpr(2)
+            (h * LDS_BLOCK_N + wave_n * B_GRP_ROWS) // 16 for h in range_constexpr(2)
         ]
         SCALE_LOADS_PER_PAIR = 2 * (N_TILES_A // 2) + 2 * (N_TILES_B // 2)
         assert SCALE_LOADS_PER_PAIR == 6, (
@@ -837,8 +932,8 @@ def compile_mxfp8_gemm_8w(
         # Accumulators are already scaled by the MFMA: convert and store.
         wave_n_offset = wave_n * (N_TILES_B * 16)
         wave_m_offset = wave_m * (N_TILES_A * 16)
-        base_row = block_m * BLOCK_M + wave_m_offset
-        base_col = block_n * BLOCK_N + wave_n_offset
+        base_row = wave_m_offset
+        base_col = wave_n_offset
 
         store_c.store(c00_frag, base_row + 0, base_col + 0)
         store_c.store(c01_frag, base_row + 0, base_col + LDS_BLOCK_N)
@@ -847,11 +942,11 @@ def compile_mxfp8_gemm_8w(
 
     @flyc.jit
     def launch_gemm(
-        A: fx.Tensor,
-        B_T: fx.Tensor,
-        C: fx.Tensor,
-        A_scale: fx.Tensor,
-        B_scale: fx.Tensor,
+        A: fx.Pointer,
+        B_T: fx.Pointer,
+        C: fx.Pointer,
+        A_scale: fx.Pointer,
+        B_scale: fx.Pointer,
         c_m: fx.Int32,
         c_n: fx.Int32,
         ldc: fx.Int32,
@@ -859,11 +954,11 @@ def compile_mxfp8_gemm_8w(
     ):
         grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N) * k_split
         kernel_gemm(
-            A,
-            B_T,
-            C,
-            A_scale,
-            B_scale,
+            fx.Int64(fx.ptrtoint(A)),
+            fx.Int64(fx.ptrtoint(B_T)),
+            fx.Int64(fx.ptrtoint(C)),
+            fx.Int64(fx.ptrtoint(A_scale)),
+            fx.Int64(fx.ptrtoint(B_scale)),
             c_m,
             c_n,
             ldc,

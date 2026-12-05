@@ -26,36 +26,31 @@ SCALE_GROUP = 32
 # 8 KB scale-chunk slots.
 _STAGE_LDS_BYTES = 4 * (BLOCK_M // 2 + BLOCK_N // 2) * BLOCK_K
 _ROW_SCALE_LDS_BYTES = 2 * 2 * 256 * 16
-_I32_MAX = 2**31
 
 # Lazily bound flydsl symbols (kept out of the import path when flydsl is absent).
 _compile_mxfp8_gemm_8w = None
 _current_stream_arg = None
+_ptr_arg = None
 _run_compiled = None
 
 
 def _lazy_import() -> None:
-    global _compile_mxfp8_gemm_8w, _current_stream_arg, _run_compiled
+    global _compile_mxfp8_gemm_8w, _current_stream_arg, _ptr_arg, _run_compiled
     if _compile_mxfp8_gemm_8w is not None:
         return
     from .kernels.mxfp8_gemm_8wave import compile_mxfp8_gemm_8w
     from .kernels.tensor_shim import _run_compiled as run_compiled
-    from .kernels.tensor_shim import current_stream_arg
+    from .kernels.tensor_shim import current_stream_arg, ptr_arg
 
     _compile_mxfp8_gemm_8w = compile_mxfp8_gemm_8w
     _current_stream_arg = current_stream_arg
+    _ptr_arg = ptr_arg
     _run_compiled = run_compiled
 
 
 def lds_bytes(scale_preshuffled: bool = False) -> int:
     """Exact LDS footprint of the 256x256 kernel."""
     return _STAGE_LDS_BYTES + (0 if scale_preshuffled else _ROW_SCALE_LDS_BYTES)
-
-
-def fits_shape(M: int, N: int, K: int) -> bool:
-    """Whether M x N x K fits the buffer descriptors' 32-bit indexing (C is
-    bf16, so its byte count doubles), the bound ``_validate`` raises at."""
-    return M * N * 2 < _I32_MAX and M * K < _I32_MAX and N * K < _I32_MAX
 
 
 def _validate(
@@ -65,6 +60,7 @@ def _validate(
     scale_preshuffled: bool,
     M: int | None = None,
     N: int | None = None,
+    k_split: int = 1,
 ) -> None:
     """Check every kernel precondition, raising ValueError.
 
@@ -73,9 +69,10 @@ def _validate(
     AssertionError escaping here would kill the tuner worker process rather than
     just failing the candidate.
     """
-    if K <= 0 or K % K_ALIGN != 0:
+    if K <= 0 or k_split <= 0 or K % (k_split * K_ALIGN) != 0:
         raise ValueError(
-            f"[FlyDSL mxfp8 8wave] K must be a positive multiple of {K_ALIGN}, got {K}"
+            f"[FlyDSL mxfp8 8wave] split {k_split} must leave K={K} in positive "
+            f"multiples of {K_ALIGN}"
         )
     if int(waves_per_eu) < 1:
         raise ValueError(
@@ -95,16 +92,10 @@ def _validate(
         raise ValueError(
             f"[FlyDSL mxfp8 8wave] needs {need} B of LDS, limit is {have} B"
         )
-    if M is not None and N is not None:
-        # Buffer descriptors index in 32-bit; C is bf16 so its byte count doubles.
-        if M <= 0 or N <= 0:
-            raise ValueError(
-                f"[FlyDSL mxfp8 8wave] M and N must be positive, got M={M}, N={N}"
-            )
-        if not fits_shape(M, N, K):
-            raise ValueError(
-                f"[FlyDSL mxfp8 8wave] M={M} N={N} K={K} overflows 32-bit buffer indexing"
-            )
+    if M is not None and N is not None and (M <= 0 or N <= 0):
+        raise ValueError(
+            f"[FlyDSL mxfp8 8wave] M and N must be positive, got M={M}, N={N}"
+        )
 
 
 @aot_factory("gemm_a8w8_mxfp8_8wave")
@@ -121,7 +112,12 @@ def compile_mxfp8_8wave_gemm(
     """Compile (and memoize) an 8-wave mxfp8 launcher (``k_split > 1``: the
     split-K tail kernel, see compile_mxfp8_gemm_8w)."""
     _lazy_import()
-    _validate(K=K, waves_per_eu=waves_per_eu, scale_preshuffled=scale_preshuffled)
+    _validate(
+        K=K,
+        waves_per_eu=waves_per_eu,
+        scale_preshuffled=scale_preshuffled,
+        k_split=k_split,
+    )
     return _compile_mxfp8_gemm_8w(
         K=K,
         BLOCK_M=BLOCK_M,
@@ -260,7 +256,7 @@ def flydsl_mxfp8_8wave_gemm(
         waves_per_eu=waves_per_eu,
         scale_preshuffled=scale_preshuffled,
         M=M,
-        N=ldc,
+        N=N,
     )
 
     if n_split > 1:
@@ -290,19 +286,19 @@ def flydsl_mxfp8_8wave_gemm(
         "w_scale_block": w_scale_block,
     }
 
-    # Every tensor is a flat unit-stride uint8 or bf16 view, so the compile
-    # arguments determine the launcher's argument signature. The device keeps
-    # the JIT path's handles apart; entries on disk are shared.
-    # The 8-wave launcher takes (A, B_T, C, A_scale, B_scale, c_m, c_n, ldc,
-    # stream) -- A first and C *third*, as gemm_a8w8_bpreshuffle_8wave. C is
-    # passed as the flat span from Out's first element to its last.
+    # Raw pointers keep tensor extents out of the launch ABI; the kernel folds
+    # each workgroup's Int64 tile origin into bounded buffer descriptors.
+    xq_u8 = _as_u8(XQ.contiguous())
+    wq_u8 = _as_u8(WQ.contiguous())
+    xs_u8 = _as_u8(x_scale)
+    ws_u8 = _as_u8(w_scale)
     _run_compiled(
         compile_mxfp8_8wave_gemm.lazy(**compile_kwargs),
-        _as_u8(XQ.contiguous()).view(-1),
-        _as_u8(WQ.contiguous()).view(-1),
-        out_c.as_strided(((M - 1) * ldc + N,), (1,)),
-        _as_u8(x_scale).view(-1),
-        _as_u8(w_scale).view(-1),
+        _ptr_arg(xq_u8),
+        _ptr_arg(wq_u8),
+        _ptr_arg(out_c),
+        _ptr_arg(xs_u8),
+        _ptr_arg(ws_u8),
         M,
         N,
         ldc,
@@ -358,11 +354,14 @@ def _run_tail_split(
     N = WQ.shape[0]
     rows = 32 if w_scale_block == "32x32" else 1  # N-rows per w_scale row
     n2 = N - n1
-    if n_split * M * n2 * 4 >= _I32_MAX:
-        raise ValueError(
-            f"[FlyDSL mxfp8 8wave] split workspace {n_split}x{M}x{n2} overflows "
-            "32-bit indexing"
-        )
+    _validate(
+        K=K,
+        waves_per_eu=waves_per_eu,
+        scale_preshuffled=False,
+        M=M,
+        N=n2,
+        k_split=n_split,
+    )
     flydsl_mxfp8_8wave_gemm(
         XQ,
         WQ[:n1],
@@ -382,13 +381,17 @@ def _run_tail_split(
         "k_split": n_split,
     }
     stream = _current_stream_arg(XQ.device)
+    xq_u8 = _as_u8(XQ.contiguous())
+    wq_u8 = _as_u8(WQ[n1:].contiguous())
+    xs_u8 = _as_u8(x_scale)
+    ws_u8 = _as_u8(w_scale[n1 // rows :])
     _run_compiled(
         compile_mxfp8_8wave_gemm.lazy(**compile_kwargs),
-        _as_u8(XQ.contiguous()).view(-1),
-        _as_u8(WQ[n1:].contiguous()).view(-1),
-        ws.view(-1),
-        _as_u8(x_scale).view(-1),
-        _as_u8(w_scale[n1 // rows :]).view(-1),
+        ptr_arg(xq_u8),
+        ptr_arg(wq_u8),
+        ptr_arg(ws),
+        ptr_arg(xs_u8),
+        ptr_arg(ws_u8),
         M,
         n2,
         n2,  # ldc: unused by the split kernel
@@ -398,7 +401,7 @@ def _run_tail_split(
     tail = Out[:, n1:]
     ldc = int(tail.stride(0))
     _run_compiled(
-        _bound_reduce_exe.lazy(n_split, "bf16", True),
+        _bound_reduce_exe.lazy(n_split, "bf16", ldc != n2),
         ptr_arg(ws),
         ptr_arg(tail),
         M * n2 // 2,  # n_out_dw
