@@ -142,12 +142,23 @@ def interleave_gate_up_rows(w: torch.Tensor) -> torch.Tensor:
     return torch.stack([w[:, :inter], w[:, inter:]], dim=2).flatten(1, 2).contiguous()
 
 
+def _materialize(view: torch.Tensor, alloc=None) -> torch.Tensor:
+    """``view.contiguous()``, into ``alloc(shape, dtype, device)`` storage when
+    given (one copy either way)."""
+    if alloc is None:
+        return view.contiguous()
+    out = alloc(view.shape, view.dtype, view.device)
+    out.copy_(view)
+    return out
+
+
 def moe_shuffle_weight(
     src: torch.Tensor,
     experts_cnt: int | None = None,
     is_guinterleave: bool = False,
     gate_up: bool = False,
     layout=(16, 16),
+    alloc=None,
 ) -> torch.Tensor:
     """Arch-aware MoE stage weight (B) shuffle.
 
@@ -157,11 +168,12 @@ def moe_shuffle_weight(
     at the row level then the WMMA 16x16 tile shuffle; other archs (e.g. MI355)
     use ``shuffle_weight``'s lane-level interleave. Mirror of ``moe_shuffle_scale``.
     ``is_guinterleave`` is ignored unless ``gate_up=True`` (stage2 has no gate/up).
+    ``alloc`` (gfx1250) allocates the shuffled output, as in ``shuffle_weight``.
     """
     if get_gfx() in ("gfx1250", "gfx1250-strict"):
         if is_guinterleave and gate_up:
             src = interleave_gate_up_rows(src)
-        return shuffle_weight(src, layout=layout)
+        return shuffle_weight(src, layout=layout, alloc=alloc)
     return shuffle_weight(
         src, layout=layout, is_guinterleave=is_guinterleave, gate_up=gate_up
     )
@@ -174,7 +186,10 @@ def shuffle_weight(
     is_guinterleave=False,
     gate_up: bool = False,
     pad_k_to: int = 0,
+    alloc=None,
 ) -> torch.Tensor:
+    """``alloc(shape, dtype, device)``, when given, allocates the 16x16-tile
+    shuffled output (not the ``is_guinterleave`` one)."""
     x_type = x.dtype
     is_packed_fp4 = (
         hasattr(torch, "float4_e2m1fn_x2") and x_type == torch.float4_e2m1fn_x2
@@ -197,6 +212,8 @@ def shuffle_weight(
             x = F.pad(x.contiguous(), (0, padded_k - original_k), value=0)
 
     if is_guinterleave:
+        if alloc is not None:
+            raise NotImplementedError("alloc is not supported with is_guinterleave")
         experts_cnt, N, K_pk = x.shape
         if gate_up:
             N = N // 2
@@ -232,7 +249,7 @@ def shuffle_weight(
     x_ = x
     x_ = x_.view(-1, x.shape[-2] // BN, BN, x.shape[-1] // BK, BK // K, K)
     x_ = x_.permute(0, 1, 3, 4, 2, 5)
-    x_ = x_.contiguous()
+    x_ = _materialize(x_, alloc)
     x_ = x_.view(*x.shape)
     x_ = x_.view(x_type)
     x_.is_shuffled = True
@@ -277,6 +294,7 @@ def shuffle_scale_n32k4(
     experts_cnt: int | None = None,
     is_guinterleave: bool = False,
     gate_up: bool = False,
+    alloc=None,
 ) -> torch.Tensor:
     """Shuffle a raw per-expert e8m0 weight (B) scale into the n32k4 layout.
 
@@ -298,6 +316,7 @@ def shuffle_scale_n32k4(
       weight layout produced for the fused gemm1) and then folded into n32k4.
 
     Only the fused stage1 gate_up scale interleaves: gated on ``gate_up=True``.
+    ``alloc(shape, dtype, device)``, when given, allocates the output.
     """
     s = src.view(torch.uint8).contiguous()
     if s.ndim == 2:
@@ -326,8 +345,8 @@ def shuffle_scale_n32k4(
         # GEMM multiplies against zero-filled operand bytes.
         s = F.pad(s, (0, 4 - k_scale % 4), value=0x7F)
         k_scale = s.shape[-1]
-    g = s.view(E, N // 32, 32, k_scale // 4, 4).permute(0, 1, 3, 2, 4).contiguous()
-    return g.reshape(E, N // 32, k_scale * 32)
+    g = s.view(E, N // 32, 32, k_scale // 4, 4).permute(0, 1, 3, 2, 4)
+    return _materialize(g, alloc).view(E, N // 32, k_scale * 32)
 
 
 def shuffle_scale_f4(
@@ -466,8 +485,10 @@ def moe_shuffle_scale(
     experts_cnt: int | None = None,
     is_guinterleave: bool = False,
     gate_up: bool = False,
+    alloc=None,
 ) -> torch.Tensor:
-    """Arch-aware MoE weight (B) scale shuffle."""
+    """Arch-aware MoE weight (B) scale shuffle; ``alloc`` (gfx1250) allocates
+    the shuffled output, as in ``shuffle_scale_n32k4``."""
 
     if get_gfx() in ("gfx1250", "gfx1250-strict"):
         # n32k4 grouped-MoE B-scale. GGUU (is_guinterleave=False) folds rows
@@ -477,10 +498,58 @@ def moe_shuffle_scale(
             experts_cnt,
             is_guinterleave=is_guinterleave,
             gate_up=gate_up,
+            alloc=alloc,
         )
     return shuffle_scale(
         src, experts_cnt=experts_cnt, is_guinterleave=is_guinterleave, gate_up=gate_up
     )
+
+
+def moe_shuffle_weight_scale(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    experts_cnt: int | None = None,
+    is_guinterleave: bool = False,
+    gate_up: bool = False,
+    allow_relayout: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``moe_shuffle_weight`` and ``moe_shuffle_scale`` of one MoE stage's
+    weight and scale (same arguments): returns both, shuffled.
+
+    On gfx1250 it shuffles the pair (the GUGU stage1 weight, or the stage2
+    down weight) into storage IOD placement takes as it is
+    (``iod_locality.aligned_empty``) and re-lays them IOD-placed there, so
+    that each workgroup of that GEMM reads its own IOD's memory
+    (``aiter.ops.flydsl.iod_locality``); from then on only the gfx1250 grouped
+    MoE reads them. A pair it cannot place keeps
+    the shuffled layout. ``allow_relayout=False`` always keeps it, for a caller
+    that also reads the weights another way (other kernels' views, expert
+    migration). Call at weight-load time, outside CUDA graph capture.
+    """
+    iod = None
+    if allow_relayout and (is_guinterleave or not gate_up):
+        from aiter.ops.flydsl import iod_locality
+
+        if iod_locality.mode():
+            iod = iod_locality
+    alloc = iod.aligned_empty if iod else None
+    weight = moe_shuffle_weight(
+        weight,
+        experts_cnt,
+        is_guinterleave=is_guinterleave,
+        gate_up=gate_up,
+        alloc=alloc,
+    )
+    weight_scale = moe_shuffle_scale(
+        weight_scale,
+        experts_cnt,
+        is_guinterleave=is_guinterleave,
+        gate_up=gate_up,
+        alloc=alloc,
+    )
+    if iod:
+        iod.place(weight, weight_scale, experts_cnt)
+    return weight, weight_scale
 
 
 def shuffle_scale_a16w4(
