@@ -4,7 +4,7 @@
 
 Ported from amd-kernels' ``moe/mxfp4_h6144_i768_e128_top4/router_topk_mxfp4_mxfp8_quant_sorted_tasks.py`` (Apache-2.0, "Copyright contributors to the
 amd-kernels project"); the kernel bodies are unchanged, only imports, the warm-up ``@launcher`` wrapper and the
-compile-cache helper were replaced by aiter's own (``aiter.ops.flydsl.kernels.buffer_ops`` / ``tensor_shim``).
+compile-cache helper were replaced by aiter's own (FlyDSL buffer tensors / ``tensor_shim``).
 """
 
 import functools
@@ -19,8 +19,6 @@ from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
-
-from aiter.ops.flydsl.kernels import buffer_ops
 
 from .decode_router_common import (
     DPP_TREE,
@@ -38,7 +36,7 @@ from .decode_router_common import (
     on_supported_device,
     run_on_device,
 )
-from .decode_tile_primitives import _e8m0_fp8, _fp8
+from .decode_tile_primitives import _buf, _buf_load, _buf_store, _e8m0_fp8, _fp8
 
 H = 6144
 E, TOPK = 128, 4
@@ -122,19 +120,11 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
         top_m = fx.Int32(0) if const_expr(quant_only) else i32_m
         if const_expr(not quant_only):  # noqa: SIM102 -- DSL trace-time region
             if t < i32_m:
-                pr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_part, num_records_bytes=i64_part_bytes
-                )
-                br = buffer_ops.create_buffer_resource_from_addr(
-                    arg_bias, num_records_bytes=E * 4
-                )
+                pr = _buf(arg_part, i64_part_bytes, fx.Float32, 2)
+                br = _buf(arg_bias, E * 4, fx.Float32, 4)
                 out_bytes = fx.Int64(i32_m) * fx.Int64(i32_stk) * 4
-                wr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_w, num_records_bytes=out_bytes
-                )
-                ir = buffer_ops.create_buffer_resource_from_addr(
-                    arg_ids, num_records_bytes=out_bytes
-                )
+                wr = _buf(arg_w, out_bytes, fx.Float32)
+                ir = _buf(arg_ids, out_bytes)
                 has = lane < E // 4
                 live = None
                 if const_expr(masked):
@@ -143,21 +133,17 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                 base = t * (S * E if const_expr(token_major) else i32_sm) + el
                 parts = [
                     Vec(
-                        buffer_ops.buffer_load(
+                        _buf_load(
                             pr,
                             base + k * (E if const_expr(token_major) else i32_sk),
-                            vec_width=2,
-                            dtype=fx.Float32,
+                            2,
+                            fx.Float32,
                             mask=live,
                         )
                     )
                     for k in range_constexpr(S)
                 ]
-                bias = Vec(
-                    buffer_ops.buffer_load(
-                        br, lane * 4, vec_width=4, dtype=fx.Float32, mask=has
-                    )
-                )
+                bias = Vec(_buf_load(br, lane * 4, 4, fx.Float32, mask=has))
                 neg_inf = fx.Float32(float("-inf"))
                 ss = []
                 for i in range_constexpr(2):
@@ -232,16 +218,14 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                 scale = i32_scale.bitcast(fx.Float32)
                 factor = scale / total
                 off = t * i32_stk + lane
-                buffer_ops.buffer_store(out_val * factor, wr, off, mask=lane < K)
-                buffer_ops.buffer_store(out_id, ir, off, mask=lane < K)
+                _buf_store(wr, off, out_val * factor, fx.Float32, mask=lane < K)
+                _buf_store(ir, off, out_id, mask=lane < K)
         if pid >= top_m:
             blk_base = (pid - top_m) * 64
             if blk_base < i32_m * BLOCKS:
                 # one 32-value group per lane
                 row_bytes = fx.Int64(i32_m) * (H * 2)
-                xr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_x, num_records_bytes=row_bytes
-                )
+                xr = _buf(arg_x, row_bytes, width=4)
                 # a workgroup's 64 groups are of one row (BLOCKS is a multiple of 64)
                 x_live = None
                 if const_expr(masked):
@@ -251,11 +235,10 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                 xv = [
                     [
                         Vec(
-                            buffer_ops.buffer_load(
+                            _buf_load(
                                 xr,
                                 (blk_base + lane + 64 * b) * 16 + j * 4,
-                                vec_width=4,
-                                dtype=fx.Int32,
+                                4,
                                 mask=x_live,
                             )
                         )
@@ -264,18 +247,10 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                     for b in range_constexpr(1)
                 ]
                 # both quants, quant.py's and shared_quant's arithmetic op for op
-                qr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_q, num_records_bytes=fx.Int64(i32_m) * (H // 2)
-                )
-                sr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_s, num_records_bytes=fx.Int64(i32_m) * (H // 32)
-                )
-                q8r = buffer_ops.create_buffer_resource_from_addr(
-                    arg_q8, num_records_bytes=fx.Int64(i32_m) * H
-                )
-                s8r = buffer_ops.create_buffer_resource_from_addr(
-                    arg_s8, num_records_bytes=fx.Int64(i32_m) * (H // 32)
-                )
+                qr = _buf(arg_q, fx.Int64(i32_m) * (H // 2), width=4)
+                sr = _buf(arg_s, fx.Int64(i32_m) * (H // 32), fx.Int8)
+                q8r = _buf(arg_q8, fx.Int64(i32_m) * H, width=4)
+                s8r = _buf(arg_s8, fx.Int64(i32_m) * (H // 32), fx.Int8)
                 for b in range_constexpr(1):
                     blk = blk_base + lane + 64 * b
                     vals = []
@@ -297,10 +272,13 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                             pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
                             pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
                             words.append(pk)
-                        buffer_ops.buffer_store(
-                            Vec.from_elements(words, fx.Int32), q8r, blk * 8 + half * 4
+                        _buf_store(
+                            q8r,
+                            blk * 8 + half * 4,
+                            Vec.from_elements(words, fx.Int32),
+                            width=4,
                         )
-                    buffer_ops.buffer_store(e8.to(fx.Int8), s8r, blk)
+                    _buf_store(s8r, blk, e8.to(fx.Int8), fx.Int8)
                     e8m0 = _e8m0_even_e2m1(amax)
                     scale_f = _as_f32(e8m0 << 23)
                     qo = []
@@ -315,10 +293,8 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                                 kk,
                             )
                         qo.append(p)
-                    buffer_ops.buffer_store(
-                        Vec.from_elements(qo, fx.Int32), qr, blk * 4
-                    )
-                    buffer_ops.buffer_store(fx.Int32(e8m0).to(fx.Int8), sr, blk)
+                    _buf_store(qr, blk * 4, Vec.from_elements(qo, fx.Int32), width=4)
+                    _buf_store(sr, blk, fx.Int32(e8m0).to(fx.Int8), fx.Int8)
 
     @flyc.jit
     def launch_router_topk_mxfp4_mxfp8_quant_sorted_tasks(

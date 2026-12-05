@@ -4,7 +4,7 @@
 
 Ported from amd-kernels' ``moe/mxfp4_h6144_i768_e128_top4/router_gemm_direct.py`` (Apache-2.0, "Copyright contributors to the
 amd-kernels project"); the kernel bodies are unchanged, only imports, the warm-up ``@launcher`` wrapper and the
-compile-cache helper were replaced by aiter's own (``aiter.ops.flydsl.kernels.buffer_ops`` / ``tensor_shim``).
+compile-cache helper were replaced by aiter's own (FlyDSL buffer tensors / ``tensor_shim``).
 """
 
 import functools
@@ -15,12 +15,11 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels import buffer_ops
-
 from .decode_router_common import (
     PRELOAD_HINTS,
     _split3,
 )
+from .decode_tile_primitives import _buf, _buf_load, _buf_store
 
 H, E = 6144, 128
 
@@ -85,15 +84,9 @@ def compile_router_gemm_direct(
             t_first = fx.Int32(0)
         i = lane % 16
         q = lane // 16
-        wr = buffer_ops.create_buffer_resource_from_addr(
-            arg_w, num_records_bytes=E * H * 4
-        )
-        xr = buffer_ops.create_buffer_resource_from_addr(
-            arg_x, num_records_bytes=fx.Int64(i32_m) * fx.Int64(i32_sx * 2)
-        )
-        pr = buffer_ops.create_buffer_resource_from_addr(
-            arg_p, num_records_bytes=fx.Int64(i32_m) * (split_k * E * 4)
-        )
+        wr = _buf(arg_w, E * H * 4, width=4)
+        xr = _buf(arg_x, fx.Int64(i32_m) * fx.Int64(i32_sx * 2), width=4)
+        pr = _buf(arg_p, fx.Int64(i32_m) * (split_k * E * 4), fx.Float32, 4)
         k0 = s * KC + q * 8
         # weight: expert nb * 16 + i, 8 fp32 per 32-k step (two dwordx4)
         wl = []
@@ -109,20 +102,17 @@ def compile_router_gemm_direct(
                     )
                 else:
                     off = (nb * NB + i) * H + k0 + kk * SUBK + h * 4
-                wl.append(
-                    Vec(buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32))
-                )
+                wl.append(Vec(_buf_load(wr, off, 4)))
         xl = []
         for tl in range_constexpr(TPW):
             row = t_first + tl * MT + i
             for kk in range_constexpr(NK):
                 xl.append(
                     Vec(
-                        buffer_ops.buffer_load(
+                        _buf_load(
                             xr,
                             (row * i32_sx + k0 + kk * SUBK) >> 1,
-                            vec_width=4,
-                            dtype=fx.Int32,
+                            4,
                             mask=row < i32_m,
                         )
                     )
@@ -151,12 +141,14 @@ def compile_router_gemm_direct(
                 for e in range_constexpr(4)
             ]
             m = t_first + tl * MT + i
-            buffer_ops.buffer_store(
-                Vec.from_elements(out, fx.Float32),
+            _buf_store(
                 pr,
                 ((m * split_k + s) if const_expr(token_major) else (s * i32_m + m)) * E
                 + nb * NB
                 + q * 4,
+                Vec.from_elements(out, fx.Float32),
+                fx.Float32,
+                4,
                 mask=m < i32_m,
             )
 

@@ -24,7 +24,13 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels import buffer_ops
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    buf_base_i64,
+    buf_copy_atom,
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
 
 
 def _raw(x):
@@ -155,19 +161,62 @@ def _swiglu(g, u):
     return (g * r) * (u + fx.Float32(1))
 
 
-def _load8(rsrc, off, soff, plane=16):
+def _buf(base, nbytes, elem=fx.Int32, width=1, base_byte_offset=None):
+    """Buffer tensor (V#) over ``nbytes`` bytes at ``base`` (a tensor kernel argument or an i64 address,
+    plus ``base_byte_offset``) whose unit is one access: ``width`` ``elem`` at any element index.
+    """
+    if base_byte_offset is not None:
+        base = buf_base_i64(base) + base_byte_offset
+    return ptr_buf_tensor(
+        base,
+        elem,
+        unit_elems=width,
+        unit_stride=1,
+        num_records_bytes=nbytes if isinstance(nbytes, int) else fx.Int64(nbytes),
+    )
+
+
+def _masked(index, mask, elem):
+    """``index`` as an i32 where ``mask`` holds, else the element index of byte 0x7FFFFFFF rounded down to an
+    element: past every buffer here, so the load reads zero and the store is dropped."""
+    index = fx.Int32(index)
+    if mask is None:
+        return index
+    return mask.select(index, fx.Int32(0x7FFFFFFF // (elem.width // 8)))
+
+
+def _buf_load(buf, index, width=1, elem=fx.Int32, soff=None, cm=0, mask=None):
+    """``width`` ``elem`` at element ``index`` of ``buf`` (one buffer load), ``soff`` elements further by the
+    instruction's scalar offset; a lane ``mask`` excludes reads zero."""
+    index = _masked(index, mask, elem)
+    if soff is None:
+        return buf_copy_load(buf, index, elem, width, cm)
+    frag = fx.make_rmem_tensor(width, elem)
+    if width == 1:
+        src = fx.slice(fx.logical_divide(buf, fx.make_layout(1, 1)), (None, index))
+    else:
+        src = fx.slice(buf, (index, None))
+    fx.copy(
+        buf_copy_atom(width * (elem.width // 8), elem, cm),
+        src,
+        frag,
+        soffset=fx.Int32(soff),
+    )
+    v = Vec(frag.load())
+    return v[0] if width == 1 else v
+
+
+def _buf_store(buf, index, value, elem=fx.Int32, width=1, mask=None):
+    """Store ``width`` ``elem`` at element ``index`` of ``buf`` (one buffer store); a lane ``mask`` excludes
+    stores nothing."""
+    buf_copy_store(buf, _masked(index, mask, elem), value, elem, width)
+
+
+def _load8(buf, off, soff, plane=16):
     """Two 16-byte loads ``plane`` dwords apart as one 8-dword MFMA operand (MXFP8 tiles'
-    wider K-step load)."""
-    lo = Vec(
-        buffer_ops.buffer_load(
-            rsrc, off, vec_width=4, dtype=fx.Int32, soffset_bytes=soff
-        )
-    )
-    hi = Vec(
-        buffer_ops.buffer_load(
-            rsrc, off + plane, vec_width=4, dtype=fx.Int32, soffset_bytes=soff
-        )
-    )
+    wider K-step load); ``soff`` is in bytes."""
+    lo = Vec(_buf_load(buf, off, 4, soff=soff // 4))
+    hi = Vec(_buf_load(buf, off + plane, 4, soff=soff // 4))
     return Vec.from_elements(
         [lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32
     )

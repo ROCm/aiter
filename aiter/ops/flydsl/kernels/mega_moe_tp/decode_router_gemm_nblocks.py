@@ -5,7 +5,7 @@ workgroups appended to / prepended to the same launch.
 
 Ported from amd-kernels' ``moe/mxfp4_h6144_i768_e128_top4/router_gemm_nblocks.py`` (Apache-2.0, "Copyright contributors to the
 amd-kernels project"); the kernel bodies are unchanged, only imports, the warm-up ``@launcher`` wrapper and the
-compile-cache helper were replaced by aiter's own (``aiter.ops.flydsl.kernels.buffer_ops`` / ``tensor_shim``).
+compile-cache helper were replaced by aiter's own (FlyDSL buffer tensors / ``tensor_shim``).
 """
 
 import functools
@@ -16,8 +16,6 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels import buffer_ops
-
 from .decode_router_common import (
     PRELOAD_HINTS,
     _as_f32,
@@ -27,7 +25,7 @@ from .decode_router_common import (
     _split3,
     load_valid_rows,
 )
-from .decode_tile_primitives import _e8m0_fp8, _fp8
+from .decode_tile_primitives import _buf, _buf_load, _buf_store, _e8m0_fp8, _fp8
 
 H, E = 6144, 128
 BLOCKS = H // 32  # 32-value groups per row
@@ -40,33 +38,16 @@ def _dual_quant_group(
     ``i32_sx`` elements) -> MXFP4 (even e8m0) and MXFP8 codes and scales, ``router_topk_mxfp4_mxfp8_quant.py``'s
     arithmetic op for op. The outputs are packed [m, ...]. ``arg_valid`` (masked): the rows from the int32 it
     points to on read zero x."""
-    xr = buffer_ops.create_buffer_resource_from_addr(
-        arg_x, num_records_bytes=fx.Int64(i32_m) * fx.Int64(i32_sx * 2)
-    )
+    xr = _buf(arg_x, fx.Int64(i32_m) * fx.Int64(i32_sx * 2), width=4)
     row = blk // BLOCKS
     group = blk - row * BLOCKS
     x_dw = ((row * i32_sx) >> 1) + group * 16  # dword offset of the group
     live = None if arg_valid is None else row < load_valid_rows(arg_valid)
-    xv = [
-        Vec(
-            buffer_ops.buffer_load(
-                xr, x_dw + j * 4, vec_width=4, dtype=fx.Int32, mask=live
-            )
-        )
-        for j in range_constexpr(4)
-    ]
-    qr = buffer_ops.create_buffer_resource_from_addr(
-        arg_q, num_records_bytes=fx.Int64(i32_m) * (H // 2)
-    )
-    sr = buffer_ops.create_buffer_resource_from_addr(
-        arg_s, num_records_bytes=fx.Int64(i32_m) * (H // 32)
-    )
-    q8r = buffer_ops.create_buffer_resource_from_addr(
-        arg_q8, num_records_bytes=fx.Int64(i32_m) * H
-    )
-    s8r = buffer_ops.create_buffer_resource_from_addr(
-        arg_s8, num_records_bytes=fx.Int64(i32_m) * (H // 32)
-    )
+    xv = [Vec(_buf_load(xr, x_dw + j * 4, 4, mask=live)) for j in range_constexpr(4)]
+    qr = _buf(arg_q, fx.Int64(i32_m) * (H // 2), width=4)
+    sr = _buf(arg_s, fx.Int64(i32_m) * (H // 32), fx.Int8)
+    q8r = _buf(arg_q8, fx.Int64(i32_m) * H, width=4)
+    s8r = _buf(arg_s8, fx.Int64(i32_m) * (H // 32), fx.Int8)
     vals = []
     for j in range_constexpr(4):
         for kk in range_constexpr(4):
@@ -86,10 +67,8 @@ def _dual_quant_group(
             pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
             pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
             words.append(pk)
-        buffer_ops.buffer_store(
-            Vec.from_elements(words, fx.Int32), q8r, blk * 8 + half * 4
-        )
-    buffer_ops.buffer_store(e8.to(fx.Int8), s8r, blk)
+        _buf_store(q8r, blk * 8 + half * 4, Vec.from_elements(words, fx.Int32), width=4)
+    _buf_store(s8r, blk, e8.to(fx.Int8), fx.Int8)
     e8m0 = _e8m0_even_e2m1(amax)
     scale_f = _as_f32(e8m0 << 23)
     qo = []
@@ -100,8 +79,8 @@ def _dual_quant_group(
                 p, vals[8 * d + 2 * kk], vals[8 * d + 2 * kk + 1], scale_f, kk
             )
         qo.append(p)
-    buffer_ops.buffer_store(Vec.from_elements(qo, fx.Int32), qr, blk * 4)
-    buffer_ops.buffer_store(fx.Int32(e8m0).to(fx.Int8), sr, blk)
+    _buf_store(qr, blk * 4, Vec.from_elements(qo, fx.Int32), width=4)
+    _buf_store(sr, blk, fx.Int32(e8m0).to(fx.Int8), fx.Int8)
 
 
 def compile_router_gemm_nblocks(
@@ -225,15 +204,9 @@ def compile_router_gemm_nblocks(
             x16 = view16(smem.x, 2 * NW * X_SLOT * 4)
             atom16 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
             atom8 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=E * H * 4
-            )
-            xr = buffer_ops.create_buffer_resource_from_addr(
-                arg_x, num_records_bytes=fx.Int64(i32_m) * fx.Int64(i32_sx * 2)
-            )
-            pr = buffer_ops.create_buffer_resource_from_addr(
-                arg_p, num_records_bytes=fx.Int64(i32_m) * (split_k * E * 4)
-            )
+            wr = _buf(arg_w, E * H * 4, width=4)
+            xr = _buf(arg_x, fx.Int64(i32_m) * fx.Int64(i32_sx * 2), width=4)
+            pr = _buf(arg_p, fx.Int64(i32_m) * (split_k * E * 4), fx.Float32, 4)
             k_base = s * KC
 
             def x_piece(it):
@@ -247,7 +220,7 @@ def compile_router_gemm_nblocks(
                     row = t0 + lane % MT
                     xl.append(
                         Vec(
-                            buffer_ops.buffer_load(
+                            _buf_load(
                                 xr,
                                 (
                                     row * i32_sx
@@ -257,8 +230,7 @@ def compile_router_gemm_nblocks(
                                     + (lane // MT) * 8
                                 )
                                 >> 1,
-                                vec_width=4,
-                                dtype=fx.Int32,
+                                4,
                                 mask=row < i32_m,
                             )
                         )
@@ -269,11 +241,10 @@ def compile_router_gemm_nblocks(
                     row = t0 + r
                     xl.append(
                         Vec(
-                            buffer_ops.buffer_load(
+                            _buf_load(
                                 xr,
                                 (row * i32_sx + k_base + st * block_k + kp * 8) >> 1,
-                                vec_width=4,
-                                dtype=fx.Int32,
+                                4,
                                 mask=row < i32_m,
                             )
                         )
@@ -291,14 +262,13 @@ def compile_router_gemm_nblocks(
                     j, n, kp = w_piece(it)
                     wl.append(
                         Vec(
-                            buffer_ops.buffer_load(
+                            _buf_load(
                                 wr,
                                 ((nbg * nbw + j) * NB + n) * H
                                 + k_base
                                 + st * block_k
                                 + kp * 4,
-                                vec_width=4,
-                                dtype=fx.Int32,
+                                4,
                             )
                         )
                     )
@@ -385,12 +355,14 @@ def compile_router_gemm_nblocks(
                     for i in range_constexpr(NACC)
                 ]
                 n = (nbg * nbw + j) * NB + q * 4
-                buffer_ops.buffer_store(
-                    Vec.from_elements(out, fx.Float32),
+                _buf_store(
                     pr,
                     ((m * split_k + s) if const_expr(token_major) else (s * i32_m + m))
                     * E
                     + n,
+                    Vec.from_elements(out, fx.Float32),
+                    fx.Float32,
+                    4,
                     mask=m < i32_m,
                 )
 

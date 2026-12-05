@@ -4,7 +4,7 @@
 
 Ported from amd-kernels' ``moe/mxfp4_h6144_i768_e128_top4/router_topk_sorted.py`` (Apache-2.0, "Copyright contributors to the
 amd-kernels project"); the kernel bodies are unchanged, only imports, the warm-up ``@launcher`` wrapper and the
-compile-cache helper were replaced by aiter's own (``aiter.ops.flydsl.kernels.buffer_ops`` / ``tensor_shim``).
+compile-cache helper were replaced by aiter's own (FlyDSL buffer tensors / ``tensor_shim``).
 """
 
 import functools
@@ -18,8 +18,6 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels import buffer_ops
-
 from .decode_router_common import (
     DPP_TREE,
     NEG_LOG2E,
@@ -29,6 +27,7 @@ from .decode_router_common import (
     _ir,
     load_valid_rows,
 )
+from .decode_tile_primitives import _buf, _buf_load, _buf_store
 
 H = 6144
 assert NW == 1
@@ -97,19 +96,11 @@ def compile_router_topk_sorted(
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
         t = pid * NW + wave
         if t < i32_m:
-            pr = buffer_ops.create_buffer_resource_from_addr(
-                arg_part, num_records_bytes=i64_part_bytes
-            )
-            br = buffer_ops.create_buffer_resource_from_addr(
-                arg_bias, num_records_bytes=E * 4
-            )
+            pr = _buf(arg_part, i64_part_bytes, fx.Float32, 2)
+            br = _buf(arg_bias, E * 4, fx.Float32, 4)
             out_bytes = fx.Int64(i32_m) * fx.Int64(i32_stk) * 4
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=out_bytes
-            )
-            ir = buffer_ops.create_buffer_resource_from_addr(
-                arg_ids, num_records_bytes=out_bytes
-            )
+            wr = _buf(arg_w, out_bytes, fx.Float32)
+            ir = _buf(arg_ids, out_bytes)
             has = lane < E // 4
             live = None
             if const_expr(masked):
@@ -118,21 +109,17 @@ def compile_router_topk_sorted(
             base = t * (S * E if const_expr(token_major) else i32_sm) + el
             parts = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    _buf_load(
                         pr,
                         base + k * (E if const_expr(token_major) else i32_sk),
-                        vec_width=2,
-                        dtype=fx.Float32,
+                        2,
+                        fx.Float32,
                         mask=live,
                     )
                 )
                 for k in range_constexpr(S)
             ]
-            bias = Vec(
-                buffer_ops.buffer_load(
-                    br, lane * 4, vec_width=4, dtype=fx.Float32, mask=has
-                )
-            )
+            bias = Vec(_buf_load(br, lane * 4, 4, fx.Float32, mask=has))
             neg_inf = fx.Float32(float("-inf"))
             ss = []
             for i in range_constexpr(2):
@@ -203,8 +190,8 @@ def compile_router_topk_sorted(
             scale = i32_scale.bitcast(fx.Float32)
             factor = scale / total
             off = t * i32_stk + lane
-            buffer_ops.buffer_store(out_val * factor, wr, off, mask=lane < K)
-            buffer_ops.buffer_store(out_id, ir, off, mask=lane < K)
+            _buf_store(wr, off, out_val * factor, fx.Float32, mask=lane < K)
+            _buf_store(ir, off, out_id, mask=lane < K)
 
     @flyc.jit
     def launch_router_topk_sorted(

@@ -6,7 +6,7 @@ expert block straight from ``topk_ids``, with no sort launch and no global atomi
 Ported from amd-kernels' ``moe/mxfp4_h6144_i768_e128_top4/routing_ids.py`` (Apache-2.0,
 "Copyright contributors to the amd-kernels project") and the ``wave_incl_scan_i32`` DPP wave
 scan from its sibling ``common/utils.py``, reimplemented here against aiter's own
-``aiter.ops.flydsl.kernels.buffer_ops`` instead of amd-kernels' private copy of the same
+FlyDSL buffer tensors (``decode_tile_primitives._buf``) instead of amd-kernels' private
 buffer-op wrappers. The algorithm (LDS-atomic histogram of the M*4 routing pairs, canonical
 block order by ``ceil(count / 16)`` per expert, row assignment by ballot in pair order) is
 unchanged from the amd-kernels source; this is a relocation of the technique into aiter's own
@@ -28,7 +28,7 @@ from flydsl.expr import arith, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels import buffer_ops
+from .decode_tile_primitives import _buf, _buf_load
 
 E, TOPK = 128, 4
 HIST = 256  # 128 experts, 64 per-lane dummy slots; 64 lanes x 16 B zeroed in one store
@@ -82,13 +82,11 @@ def wave_expert(ids, m, block, lane, hb, pairs):
     perturbs the histogram nor any block's rows.
     """
     n_pairs = m * TOPK
-    ir_ = buffer_ops.create_buffer_resource(
-        ids, max_size=False, num_records_bytes=n_pairs * 4
-    )
+    ir_ = _buf(ids, n_pairs * 4)
     vals = []
     for c in range_constexpr(pairs // 64):
         q = lane + c * 64
-        v = fx.Int32(buffer_ops.buffer_load(ir_, q, vec_width=1, dtype=fx.Int32))
+        v = fx.Int32(_buf_load(ir_, q))
         vals.append((q < n_pairs).select(v, fx.Int32(-1)))
     llvm.StoreOp(
         _raw(Vec.from_elements([fx.Int32(0)] * 4, fx.Int32)),

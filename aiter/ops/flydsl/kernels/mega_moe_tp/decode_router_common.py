@@ -18,9 +18,10 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import T as _T
 
 from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
-from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
+
+from .decode_tile_primitives import _buf, _buf_load
 
 PRELOAD_HINTS = {
     "llvm_options": {
@@ -156,8 +157,8 @@ def load_valid_rows(arg_valid):
     """The pad-row bound of a ``masked`` kernel: the int32 at ``arg_valid`` on the device, read by the launch itself
     (a CUDA-graph replay changes the value without re-running the host code). Rows from it on are pad rows.
     """
-    vr = buffer_ops.create_buffer_resource_from_addr(arg_valid, num_records_bytes=4)
-    return fx.Int32(buffer_ops.buffer_load(vr, 0, vec_width=1, dtype=fx.Int32))
+    vr = _buf(arg_valid, 4)
+    return fx.Int32(_buf_load(vr, fx.Int32(0)))
 
 
 def valid_rows_arg(x, num_valid_rows):

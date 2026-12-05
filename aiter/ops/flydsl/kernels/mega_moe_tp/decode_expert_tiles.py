@@ -20,8 +20,8 @@ The per-row-count tiling for the 8-128 row decode path is the table of ``decode_
 Ported from amd-kernels' ``moe/mxfp4_h6144_i768_e128_top4/{gemm1,gemm2}_a4w4_id_rows.py``,
 ``shared_gemm1_a8w8.py`` and ``shared_gemm2_a8w8.py`` (Apache-2.0, "Copyright contributors to the
 amd-kernels project"); the tile bodies are the same, the MFMA / quant / routing primitives come
-from ``decode_tile_primitives`` / ``decode_id_routing`` and the buffer ops from aiter's own
-``aiter.ops.flydsl.kernels.buffer_ops``.
+from ``decode_tile_primitives`` / ``decode_id_routing`` and the global loads / stores are FlyDSL
+buffer tensors (``decode_tile_primitives._buf``).
 """
 
 import functools
@@ -33,10 +33,11 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels import buffer_ops
-
 from .decode_id_routing import WAVE_BYTES, wave_block_rows, wave_expert
 from .decode_tile_primitives import (
+    _buf,
+    _buf_load,
+    _buf_store,
     _e8m0_fp8,
     _fp4,
     _fp8,
@@ -81,12 +82,12 @@ def _swiglu_quant_store(vals, mr, row0, col, l16, q16, tok, m, qr, ss):
             pk = _fp8(fx.Int32(0), y[ni][0], y[ni][1], scale, False)
             pk = _fp8(pk, y[ni][2], y[ni][3], scale, True)
             off = row * I + col + ni * 16 + q16 * 4
-            buffer_ops.buffer_store(pk, qr, off // 4, mask=tok[mi] < m)
-        buffer_ops.buffer_store(
-            e.to(fx.Int8),
+            _buf_store(qr, off // 4, pk, mask=tok[mi] < m)
+        _buf_store(
             ss,
             row * (I // 32) + col // 32,
-            offset_is_bytes=True,
+            e.to(fx.Int8),
+            fx.Int8,
             mask=(tok[mi] < m) & (q16 == 0),
         )
 
@@ -109,24 +110,12 @@ def compile_shared_gemm1(*, kw=1, pf=3, bm=16):
         mb, nb = tb // (I // tn), tb % (I // tn)
         if mb * bm < m:
             col = nb * tn + nk * 32
-            ar = buffer_ops.create_buffer_resource(
-                A, max_size=False, num_records_bytes=m * H
-            )
-            sr = buffer_ops.create_buffer_resource(
-                AS, max_size=False, num_records_bytes=m * (H // 32)
-            )
-            wr = buffer_ops.create_buffer_resource(
-                W, max_size=False, num_records_bytes=2 * I * H
-            )
-            ws = buffer_ops.create_buffer_resource(
-                WS, max_size=False, num_records_bytes=I * (H // 16)
-            )
-            qr = buffer_ops.create_buffer_resource(
-                Q, max_size=False, num_records_bytes=m * I
-            )
-            ss = buffer_ops.create_buffer_resource(
-                S, max_size=False, num_records_bytes=m * (I // 32)
-            )
+            ar = _buf(A, m * H, width=4)
+            sr = _buf(AS, m * (H // 32))
+            wr = _buf(W, 2 * I * H, width=4)
+            ws = _buf(WS, I * (H // 16))
+            qr = _buf(Q, m * I)
+            ss = _buf(S, m * (I // 32), fx.Int8)
             tok = [mb * bm + mi * 16 + l16 for mi in range_constexpr(mr)]
             ad = [
                 (tok[mi] * H + kg * (kt * 128) + q16 * 16) // 4
@@ -149,19 +138,7 @@ def compile_shared_gemm1(*, kw=1, pf=3, bm=16):
             def load(k):
                 aa = [_load8(ar, ad[mi], k * 128) for mi in range_constexpr(mr)]
                 sa = [
-                    (
-                        fx.Int32(
-                            buffer_ops.buffer_load(
-                                sr,
-                                sd[mi],
-                                vec_width=1,
-                                dtype=fx.Int32,
-                                soffset_bytes=k * 4,
-                            )
-                        )
-                        >> (q16 * 8)
-                    )
-                    & 255
+                    (fx.Int32(_buf_load(sr, sd[mi], soff=k)) >> (q16 * 8)) & 255
                     for mi in range_constexpr(mr)
                 ]
                 bb = [
@@ -169,13 +146,7 @@ def compile_shared_gemm1(*, kw=1, pf=3, bm=16):
                     for ni in range_constexpr(2)
                 ]
                 sb = [
-                    buffer_ops.buffer_load(
-                        ws,
-                        swd[gu],
-                        vec_width=1,
-                        dtype=fx.Int32,
-                        soffset_bytes=(k // 2) * 256,
-                    )
+                    _buf_load(ws, swd[gu], soff=(k // 2) * 64)
                     for gu in range_constexpr(2)
                 ]
                 return aa, sa, bb, sb
@@ -252,21 +223,11 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2):
         l16, q16 = lane % 16, lane // 16
         mb, nb = bid // (H // tn), bid % (H // tn)
         if mb * bm < m:
-            ar = buffer_ops.create_buffer_resource(
-                A, max_size=False, num_records_bytes=m * I
-            )
-            sr = buffer_ops.create_buffer_resource(
-                AS, max_size=False, num_records_bytes=m * (I // 32)
-            )
-            wr = buffer_ops.create_buffer_resource(
-                W, max_size=False, num_records_bytes=H * I
-            )
-            sw = buffer_ops.create_buffer_resource(
-                WS, max_size=False, num_records_bytes=H * (I // 32)
-            )
-            out = buffer_ops.create_buffer_resource(
-                OUT, max_size=False, num_records_bytes=m * H * 2
-            )
+            ar = _buf(A, m * I, width=4)
+            sr = _buf(AS, m * (I // 32))
+            wr = _buf(W, H * I, width=4)
+            sw = _buf(WS, H * (I // 32))
+            out = _buf(OUT, m * H * 2)
             ad = [
                 ((mb * bm + mi * 16 + l16) * I + q16 * 16) // 4
                 for mi in range_constexpr(mr)
@@ -287,30 +248,12 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2):
             def load(k):
                 aa = [_load8(ar, ad[mi], k * 128) for mi in range_constexpr(mr)]
                 sa = [
-                    (
-                        fx.Int32(
-                            buffer_ops.buffer_load(
-                                sr,
-                                sd[mi],
-                                vec_width=1,
-                                dtype=fx.Int32,
-                                soffset_bytes=k * 4,
-                            )
-                        )
-                        >> (q16 * 8)
-                    )
-                    & 255
+                    (fx.Int32(_buf_load(sr, sd[mi], soff=k)) >> (q16 * 8)) & 255
                     for mi in range_constexpr(mr)
                 ]
                 bb = [_load8(wr, wd[j], k * 2048, 256) for j in range_constexpr(ni)]
                 sb = [
-                    buffer_ops.buffer_load(
-                        sw,
-                        swd[j],
-                        vec_width=1,
-                        dtype=fx.Int32,
-                        soffset_bytes=(k // 2) * 256,
-                    )
+                    _buf_load(sw, swd[j], soff=(k // 2) * 64)
                     for j in range_constexpr(ni)
                 ]
                 if fx.const_expr(ni == 1):
@@ -356,8 +299,8 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2):
                         )
                     )
                     pk = v.to(fx.BFloat16).bitcast(fx.Int32)[0]
-                    buffer_ops.buffer_store(
-                        pk, out, (token * H + nb * tn + col) // 2, mask=token < m
+                    _buf_store(
+                        out, (token * H + nb * tn + col) // 2, pk, mask=token < m
                     )
 
     tile.lds_bytes = bm * tn * 4
@@ -399,27 +342,12 @@ def compile_routed_gemm1_id_rows(
                 EIDS[mb] = expert
         if mb < blocks:
             col = nb * tn + nk * 32
-            ar = buffer_ops.create_buffer_resource(
-                A, max_size=False, num_records_bytes=m * (H // 2)
-            )
-            sr = buffer_ops.create_buffer_resource(
-                AS, max_size=False, num_records_bytes=m * (H // 32)
-            )
-            wr = buffer_ops.create_buffer_resource(
-                W,
-                max_size=False,
-                num_records_bytes=I * H,
-                base_byte_offset=fx.Int64(expert) * (I * H),
-            )
-            ws = buffer_ops.create_buffer_resource(
-                WS, max_size=False, num_records_bytes=E * I * (H // 16)
-            )
-            qr = buffer_ops.create_buffer_resource(
-                Q, max_size=False, num_records_bytes=rows * (I // 2)
-            )
-            ss = buffer_ops.create_buffer_resource(
-                S, max_size=False, num_records_bytes=rows * (I // 32)
-            )
+            ar = _buf(A, m * (H // 2), width=4)
+            sr = _buf(AS, m * (H // 32))
+            wr = _buf(W, I * H, width=4, base_byte_offset=fx.Int64(expert) * (I * H))
+            ws = _buf(WS, E * I * (H // 16))
+            qr = _buf(Q, rows * (I // 2), fx.Int16)
+            ss = _buf(S, rows * (I // 32), fx.Int8)
             wd = [
                 [
                     (
@@ -448,18 +376,10 @@ def compile_routed_gemm1_id_rows(
             ]
 
             bpre = [
-                [
-                    buffer_ops.buffer_load(
-                        wr, wd[ni][gu], vec_width=4, dtype=fx.Int32, cache_modifier=2
-                    )
-                    for gu in range_constexpr(2)
-                ]
+                [_buf_load(wr, wd[ni][gu], 4, cm=2) for gu in range_constexpr(2)]
                 for ni in range_constexpr(2)
             ]
-            spre = [
-                buffer_ops.buffer_load(ws, swd[ni], vec_width=1, dtype=fx.Int32)
-                for ni in range_constexpr(2)
-            ]
+            spre = [_buf_load(ws, swd[ni]) for ni in range_constexpr(2)]
             if const_expr(prio is not None):
                 fx.rocdl.s_setprio(prio[1])
             # the rows after the first weight loads are in flight
@@ -475,25 +395,10 @@ def compile_routed_gemm1_id_rows(
 
             def load(k):
                 aa = [
-                    buffer_ops.buffer_load(
-                        ar, ad[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=k * 64
-                    )
-                    for mi in range_constexpr(mr)
+                    _buf_load(ar, ad[mi], 4, soff=k * 16) for mi in range_constexpr(mr)
                 ]
                 sa = [
-                    (
-                        fx.Int32(
-                            buffer_ops.buffer_load(
-                                sr,
-                                sd[mi],
-                                vec_width=1,
-                                dtype=fx.Int32,
-                                soffset_bytes=k * 4,
-                            )
-                        )
-                        >> (q16 * 8)
-                    )
-                    & 255
+                    (fx.Int32(_buf_load(sr, sd[mi], soff=k)) >> (q16 * 8)) & 255
                     for mi in range_constexpr(mr)
                 ]
                 bb = (
@@ -501,14 +406,7 @@ def compile_routed_gemm1_id_rows(
                     if k == 0
                     else [
                         [
-                            buffer_ops.buffer_load(
-                                wr,
-                                wd[ni][gu],
-                                vec_width=4,
-                                dtype=fx.Int32,
-                                soffset_bytes=k * 1024,
-                                cache_modifier=2,
-                            )
+                            _buf_load(wr, wd[ni][gu], 4, soff=k * 256, cm=2)
                             for gu in range_constexpr(2)
                         ]
                         for ni in range_constexpr(2)
@@ -518,13 +416,7 @@ def compile_routed_gemm1_id_rows(
                     spre
                     if k == 0
                     else [
-                        buffer_ops.buffer_load(
-                            ws,
-                            swd[ni],
-                            vec_width=1,
-                            dtype=fx.Int32,
-                            soffset_bytes=(k // 2) * 256,
-                        )
+                        _buf_load(ws, swd[ni], soff=(k // 2) * 64)
                         for ni in range_constexpr(2)
                     ]
                 )
@@ -607,18 +499,18 @@ def compile_routed_gemm1_id_rows(
                         pk = _fp4(fx.Int32(0), y[ni][0], y[ni][1], scale, 0)
                         pk = _fp4(pk, y[ni][2], y[ni][3], scale, 1)
                         off = row * (I // 2) + col // 2 + ni * 8 + q16 * 2
-                        buffer_ops.buffer_store(
-                            pk.to(fx.Int16),
+                        _buf_store(
                             qr,
-                            off,
-                            offset_is_bytes=True,
+                            off // 2,
+                            pk.to(fx.Int16),
+                            fx.Int16,
                             mask=tok[mi] < m,
                         )
-                    buffer_ops.buffer_store(
-                        e.to(fx.Int8),
+                    _buf_store(
                         ss,
                         row * (I // 32) + col // 32,
-                        offset_is_bytes=True,
+                        e.to(fx.Int8),
+                        fx.Int8,
                         mask=(tok[mi] < m) & (q16 == 0),
                     )
 
@@ -641,24 +533,16 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
         fx.rocdl.sched_barrier(0)
         if mb < blocks:
             expert = record & 127
-            ar = buffer_ops.create_buffer_resource(
-                A, max_size=False, num_records_bytes=rows * (I // 2)
-            )
-            sr = buffer_ops.create_buffer_resource(
-                AS, max_size=False, num_records_bytes=rows * (I // 32)
-            )
-            wr = buffer_ops.create_buffer_resource(
+            ar = _buf(A, rows * (I // 2), width=4)
+            sr = _buf(AS, rows * (I // 32))
+            wr = _buf(
                 W,
-                max_size=False,
-                num_records_bytes=H * I // 2,
+                H * I // 2,
+                width=4,
                 base_byte_offset=fx.Int64(expert) * (H * I // 2),
             )
-            sw = buffer_ops.create_buffer_resource(
-                WS, max_size=False, num_records_bytes=E * H * (I // 32)
-            )
-            out = buffer_ops.create_buffer_resource(
-                OUT, max_size=False, num_records_bytes=m * 4 * H * 2
-            )
+            sw = _buf(WS, E * H * (I // 32))
+            out = _buf(OUT, m * 4 * H * 2)
             ad = [
                 ((mb * bm + mi * 16 + l16) * (I // 2) + q16 * 16) // 4
                 for mi in range_constexpr(mr)
@@ -680,46 +564,18 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
 
             def load(k):
                 aa = [
-                    buffer_ops.buffer_load(
-                        ar, ad[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=k * 64
-                    )
-                    for mi in range_constexpr(mr)
+                    _buf_load(ar, ad[mi], 4, soff=k * 16) for mi in range_constexpr(mr)
                 ]
                 sa = [
-                    (
-                        fx.Int32(
-                            buffer_ops.buffer_load(
-                                sr,
-                                sd[mi],
-                                vec_width=1,
-                                dtype=fx.Int32,
-                                soffset_bytes=k * 4,
-                            )
-                        )
-                        >> (q16 * 8)
-                    )
-                    & 255
+                    (fx.Int32(_buf_load(sr, sd[mi], soff=k)) >> (q16 * 8)) & 255
                     for mi in range_constexpr(mr)
                 ]
                 bb = [
-                    buffer_ops.buffer_load(
-                        wr,
-                        wd[j],
-                        vec_width=4,
-                        dtype=fx.Int32,
-                        soffset_bytes=k * 1024,
-                        cache_modifier=2,
-                    )
+                    _buf_load(wr, wd[j], 4, soff=k * 256, cm=2)
                     for j in range_constexpr(ni)
                 ]
                 sb = [
-                    buffer_ops.buffer_load(
-                        sw,
-                        swd[j],
-                        vec_width=1,
-                        dtype=fx.Int32,
-                        soffset_bytes=(k // 2) * 256,
-                    )
+                    _buf_load(sw, swd[j], soff=(k // 2) * 64)
                     for j in range_constexpr(ni)
                 ]
                 return aa, sa, bb, sb
@@ -766,10 +622,10 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
                         )
                     )
                     pk = (v * weight).to(fx.BFloat16).bitcast(fx.Int32)[0]
-                    buffer_ops.buffer_store(
-                        pk,
+                    _buf_store(
                         out,
                         ((token * 4 + slot) * H + nb * tn + col) // 2,
+                        pk,
                         mask=token < m,
                     )
 
