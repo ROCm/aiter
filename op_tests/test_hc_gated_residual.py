@@ -39,6 +39,8 @@ from aiter.test_common import checkAllclose
 # Model dimensions covered by this test.
 HC, HS, LOWRANK = 4, 2560, 320
 EPS = 1e-6
+# RDNA4 runs only the skinny decode path; the MFMA-tiled cases are skipped there.
+RDNA_ARCHES = ("gfx1200", "gfx1201")
 
 _FAILURES = []
 
@@ -350,6 +352,8 @@ def _run_zero_tokens():
         if got != [torch.Size(s) for s in want]:
             print(f"[FAIL] zero_tokens[fold={fold_w}]: shapes {got}")
             _FAILURES.append(f"zero_tokens[fold={fold_w}]")
+    if get_gfx() in RDNA_ARCHES:
+        return  # no write-only combine kernel on RDNA4
     r2 = flydsl_gr_two_stage_combine(
         inp["residual"],
         inp["block_output"],
@@ -501,7 +505,7 @@ def _run_untuned_hidden():
     plan that cannot tile it must fall back to the heuristic.
     """
     hc_count = 2
-    for tokens in (1, 64, 512):
+    for tokens in (1,) if get_gfx() in RDNA_ARCHES else (1, 64, 512):
         inp = _make_shape_inputs(tokens, hc_count, HS, seed=25)
         for fold_w in (False, True):
             merged = merge_gr_two_stage_weight(inp["w_down"], inp["w_inject"], hc_count)
@@ -770,6 +774,87 @@ def _run_combine_and_mix_shape(inp, hc_count, fold_w, label):
     del r2_ref
     _check(x_ref.to(x.dtype), x, f"{label} x")
     _check(inj_ref.to(inj.dtype), inj.contiguous(), f"{label} inj", atol=0.05)
+
+
+def _run_qwen4_shape(tokens, fold_w):
+    """Qwen4-35B-A3B HC shape: hidden 8192, lowrank 256, 272 down+inject rows."""
+    hc_count, stream_dim, lowrank, n_pad = 4, 2048, 256, 272
+    torch.manual_seed(41)
+    hidden = hc_count * stream_dim
+
+    def _rand(*shape, scale=1.0):
+        return (torch.randn(*shape, device="cuda") * scale).bfloat16()
+
+    inp = {
+        "residual": _rand(tokens, hidden),
+        "block_output": _rand(tokens, stream_dim),
+        # a column slice of the previous layer's packed output, as in the model
+        "injection": _rand(tokens, n_pad)[:, lowrank : lowrank + hc_count],
+        "norm_weight": _rand(hidden, scale=0.1),
+        "w_down": _rand(lowrank, hidden, scale=hidden**-0.5),
+        "w_up": _rand(hidden, lowrank, scale=lowrank**-0.5),
+        "w_inject": _rand(hc_count, hidden, scale=hidden**-0.5),
+    }
+    merged = merge_down_inject(inp["w_down"], inp["w_inject"], n_pad)
+    if fold_w:
+        merged = fold_norm_weight(merged, inp["norm_weight"], hc_count)
+    r2, x, inj = flydsl_gr_two_stage_combine_and_mix(
+        inp["residual"],
+        inp["block_output"],
+        inp["injection"],
+        inp["norm_weight"],
+        inp["w_down"],
+        inp["w_up"],
+        inp["w_inject"],
+        hc_count,
+        EPS,
+        w_down_merged=merged,
+        fold_w=fold_w,
+    )
+    torch.cuda.synchronize()
+    r2_ref, x_ref, inj_ref = gr_combine_and_mix(
+        inp["residual"],
+        inp["block_output"],
+        inp["injection"],
+        inp["norm_weight"],
+        inp["w_down"],
+        inp["w_up"],
+        inp["w_inject"],
+        hc_count,
+        EPS,
+        round_bf16=True,
+    )
+    label = f"qwen4[fold={fold_w}][M={tokens}]"
+    _check(r2_ref.to(r2.dtype), r2, f"{label} r2", atol=0.05, rtol=0.02)
+    _check(x_ref.to(x.dtype), x, f"{label} x")
+    _check(inj_ref.to(inj.dtype), inj.contiguous(), f"{label} inj", atol=0.05)
+
+
+def _run_rdna_limits():
+    """RDNA4 has no tiled path: shapes beyond the skinny decode are rejected."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.k1 import (
+        DECODE_MAX_M,
+    )
+
+    inp = _make_inputs(DECODE_MAX_M + 1, seed=43)
+    calls = {
+        "tokens>DECODE_MAX_M": _cmix_call(inp, fold_w=True),
+        "combine": lambda: flydsl_gr_two_stage_combine(
+            inp["residual"],
+            inp["block_output"],
+            inp["injection"],
+            inp["norm_weight"],
+            HC,
+            EPS,
+        ),
+    }
+    for name, fn in calls.items():
+        try:
+            fn()
+        except NotImplementedError:
+            continue
+        print(f"[FAIL] rdna_limits[{name}]: expected NotImplementedError")
+        _FAILURES.append(f"rdna_limits[{name}]")
 
 
 def _run_pipeline_depth():
@@ -1353,6 +1438,42 @@ def _run_pad336_merged(tokens):
     )
 
 
+def _main_rdna(args):
+    """The skinny-decode subset of main() for gfx1200/gfx1201."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.k1 import (
+        DECODE_MAX_M,
+    )
+
+    decode = [m for m in args.decode_tokens if m <= DECODE_MAX_M]
+    _run_w_up_validation()
+    _run_input_validation()
+    _run_zero_tokens()
+    _run_skinny_publication_stress()
+    _run_untuned_hidden()
+    _run_counter_hc_isolation()
+    _run_counter_cache_bound()
+    _run_arch_gating()
+    _run_stream_device_mismatch()
+    _run_heuristic_marker()
+    _run_rdna_limits()
+    for m in decode:
+        for fold_w in (False, True):
+            _run_decode(m, fold_w)
+            _run_qwen4_shape(m, fold_w)
+        _run_final_mixer_no_inject(m, True)
+    for fold_w in (False, True):
+        _run_full_norm_weight(3, fold_w)
+    _run_unfolded_skinny_route()
+    for m in range(1, DECODE_MAX_M + 1):
+        _run_pad336_merged(m)
+
+    if _FAILURES:
+        print(f"\n{len(_FAILURES)} check(s) FAILED: {_FAILURES}")
+        return 1
+    print("\nall checks passed")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Correctness test for the two-stage HC Gated-Residual op."
@@ -1374,11 +1495,19 @@ def main():
     args = parser.parse_args()
 
     arch = get_gfx()
-    if arch not in ("gfx950", "gfx942"):
+    rdna = arch in RDNA_ARCHES
+    if arch not in ("gfx950", "gfx942") and not rdna:
         print(
-            f"[skip] two-stage HC gated-residual requires gfx950/gfx942 FlyDSL, got {arch}"
+            f"[skip] two-stage HC gated-residual requires gfx950/gfx942 FlyDSL "
+            f"(skinny decode only on gfx1200/gfx1201), got {arch}"
         )
         return 0
+    if rdna:
+        print(
+            f"[skip] {arch}: MFMA-tiled K1/K2 and write-only combine cases "
+            "(no tiled path on RDNA4); running the skinny decode cases"
+        )
+        return _main_rdna(args)
 
     for m in args.tokens:
         for fold_w in (False, True):

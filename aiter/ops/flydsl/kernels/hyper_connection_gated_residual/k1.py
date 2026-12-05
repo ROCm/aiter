@@ -49,6 +49,7 @@ from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.common import (
     check_no_overlap,
     check_norm_weight,
     check_tensor,
+    is_skinny_only_arch,
     mfma_bf16,
     norm_weight_f32,
     require_supported_arch,
@@ -992,6 +993,8 @@ def skinny_decode_supported(
         )
 
         return skinny_supported(hidden, n_pad, hc_count, lowrank, waves_per_block)
+    if is_skinny_only_arch():  # the single-kernel schedule is wave64 only
+        return False
     stream_dim = hidden // hc_count
     return (
         n_pad % waves_per_block == 0
@@ -1033,7 +1036,9 @@ def flydsl_k1k2_skinny_decode(
     Inputs must satisfy :func:`validate_k1_inputs`; the op checks them before
     dispatch. ``block_output=None`` normalizes ``residual`` without a combine.
     """
-    require_supported_arch()
+    require_supported_arch(skinny=True)
+    if is_skinny_only_arch() and not _SKINNY_TWO_KERNEL:
+        raise NotImplementedError("the single-kernel skinny schedule is wave64 only")
     ctx, stream = stream_scope(stream, residual.device)
     with ctx:
         return _skinny_decode(
