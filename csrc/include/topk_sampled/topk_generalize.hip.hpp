@@ -443,22 +443,22 @@ __global__ void phase_b_filter_coop(const float* __restrict__ input,
 // windows. The host sizes the launch from these and the kernel carves from
 // them, so the two cannot disagree.
 __host__ __device__ inline int
-stable_bm_words(int M, int K, int cap, bool keys_only, int nwide, bool reuse_wide)
+stable_bm_words(int M, int cu, int K, int cap, bool keys_only, int nwide, bool reuse_wide)
 {
     if(K <= STABLE_RANK_DIRECT)
         return 0;
     const int held = PHASE_C_STATIC_LDS + cap * (keys_only ? 4 : 8) +
                      wide_buffer_count(nwide, reuse_wide) * WIDE_WORDS * 4;
     const int wide = 3 * STABLE_BM_WORDS_WIDE > cap ? 3 * STABLE_BM_WORDS_WIDE : cap;
-    if(M <= CU_COUNT && held + 4 * wide <= LDS_BYTES_PER_CU)
+    if(M <= cu && held + 4 * wide <= LDS_BYTES_PER_CU)
         return STABLE_BM_WORDS_WIDE;
     return STABLE_BM_WORDS;
 }
 
 __host__ __device__ inline int
-stable_region_words(int M, int K, int cap, bool keys_only, int nwide, bool reuse_wide)
+stable_region_words(int M, int cu, int K, int cap, bool keys_only, int nwide, bool reuse_wide)
 {
-    const int bm   = 3 * stable_bm_words(M, K, cap, keys_only, nwide, reuse_wide);
+    const int bm   = 3 * stable_bm_words(M, cu, K, cap, keys_only, nwide, reuse_wide);
     const int list = stable_list_words(K, cap);
     return bm > list ? bm : list;
 }
@@ -481,13 +481,19 @@ stable_win_bare_waves(int cap, bool keys_only, int nwide, bool reuse_wide, int n
     const int n = (keys_only ? cap : 2 * cap) / per + (wide - stable_win_bare_list(cap)) / per;
     return n < nwaves ? n : nwaves;
 }
-__host__ __device__ inline bool stable_win_bare(
-    int M, int pitch, int K, int cap, bool keys_only, int nwide, bool reuse_wide, int nwaves)
+__host__ __device__ inline bool stable_win_bare(int M,
+                                                int cu,
+                                                int pitch,
+                                                int K,
+                                                int cap,
+                                                bool keys_only,
+                                                int nwide,
+                                                bool reuse_wide,
+                                                int nwaves)
 {
     const int nww  = stable_win_bare_waves(cap, keys_only, nwide, reuse_wide, nwaves);
     const int nwin = stable_win_count(pitch);
-    return M > CU_COUNT && nww > 0 && nwin <= STABLE_WIN_MAX &&
-           nwin <= stable_win_per_wave(K) * nww;
+    return M > cu && nww > 0 && nwin <= STABLE_WIN_MAX && nwin <= stable_win_per_wave(K) * nww;
 }
 
 template <bool RAGGED,
@@ -508,7 +514,8 @@ phase_c_select_contig(const float* __restrict__ input,
                       int npasses,
                       bool keys_only,
                       int nwide,
-                      const uint32_t* __restrict__ threshold)
+                      const uint32_t* __restrict__ threshold,
+                      int cu)
 {
     // topk_select, the one NAN_HIGH caller, gathers its values itself.
     static_assert(!(NAN_HIGH && WRITE_VALUES), "NAN_HIGH is instantiated for indices only");
@@ -710,10 +717,11 @@ phase_c_select_contig(const float* __restrict__ input,
             auto key_at        = [&](int i) { return s_keys_ext[i]; };
             uint32_t* s_region = s_dyn + (keys_only ? cap : 2 * cap) +
                                  wide_buffer_count(nwide, REUSE_WIDE) * WIDE_WORDS;
-            const int nw = stable_bm_words((int)gridDim.x, K, cap, keys_only, nwide, REUSE_WIDE);
+            const int nw =
+                stable_bm_words((int)gridDim.x, cu, K, cap, keys_only, nwide, REUSE_WIDE);
             const int nwaves = (int)blockDim.x / WAVE_SIZE;
             const bool bare  = stable_win_bare(
-                (int)gridDim.x, pitch, K, cap, keys_only, nwide, REUSE_WIDE, nwaves);
+                (int)gridDim.x, cu, pitch, K, cap, keys_only, nwide, REUSE_WIDE, nwaves);
             {
                 // The windowed emit, its window counts in s_hist, done with since the
                 // select. Its bitmaps go in the candidate arrays, which its scatter reads
@@ -738,8 +746,8 @@ phase_c_select_contig(const float* __restrict__ input,
                 }
                 else
                 {
-                    const int region_words =
-                        stable_region_words((int)gridDim.x, K, cap, keys_only, nwide, REUSE_WIDE);
+                    const int region_words = stable_region_words(
+                        (int)gridDim.x, cu, K, cap, keys_only, nwide, REUSE_WIDE);
                     if(c <= region_words && min(nwaves, cand_words / per_wave) > nww)
                     {
                         nww      = min(nwaves, cand_words / per_wave);
