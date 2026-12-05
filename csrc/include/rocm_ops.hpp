@@ -2991,6 +2991,35 @@ namespace py = pybind11;
           py::arg("return_lse"),                                            \
           py::arg("num_splits"));
 
+#define FMHA_FWD_HD32_PYBIND                                                \
+    m.def("fmha_fwd_hd32",                                                  \
+          &aiter::fmha_fwd_hd32,                                            \
+          "Native HIP head-dim-32 BF16 FMHA forward for gfx942 "            \
+          "(split-KV + optional fused Q RoPE).",                            \
+          py::arg("q"),                                                     \
+          py::arg("k"),                                                     \
+          py::arg("v"),                                                     \
+          py::arg("o"),                                                     \
+          py::arg("scratch_o"),                                             \
+          py::arg("scratch_lse"),                                           \
+          py::arg("rope_tab"),                                              \
+          py::arg("kmax"),                                                  \
+          py::arg("softmax_scale"),                                         \
+          py::arg("num_splits"),                                            \
+          py::arg("rope_k"));                                               \
+    m.def("fmha_hd32_kmax",                                                 \
+          &aiter::fmha_hd32_kmax,                                           \
+          "max |k| per (batch, head) for the static softmax reference.",    \
+          py::arg("k"),                                                     \
+          py::arg("kmax"));                                                 \
+    m.def("fmha_hd32_rope_k",                                               \
+          &aiter::fmha_hd32_rope_k,                                         \
+          "Standalone RoPE pass for the K tensor of the head-dim-32 FMHA.", \
+          py::arg("k"),                                                     \
+          py::arg("out"),                                                   \
+          py::arg("rope_tab"),                                              \
+          py::arg("n_rope"));
+
 #define CAUSAL_CONV1D_FWD_SPLIT_QKV_PYBIND                 \
     m.def("causal_conv1d_fwd_split_qkv_hip",               \
           &aiter::causal_conv1d_fwd_split_qkv_hip,         \

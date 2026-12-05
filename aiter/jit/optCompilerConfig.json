@@ -2408,6 +2408,24 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_fmha_fwd_hd32": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/fmha_fwd_hd32_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/fmha_fwd_hd32/fmha_fwd_hd32_bf16.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-O3'",
+            "'-fno-finite-math-only'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/kernels/fmha_fwd_hd32'"
+        ],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_gdr_decode_packed_bf16": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/gdr_decode_packed_bf16_pybind.cu'",
