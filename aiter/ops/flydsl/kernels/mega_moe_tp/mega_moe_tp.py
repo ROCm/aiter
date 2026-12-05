@@ -76,7 +76,7 @@ class LaunchCfg:
     """One kernel variant: row tile 16 * mt; ll / llr: LL reduce-scatter packets / LL
     route rows too; npp: GEMM1 column blocks per A pass; ag8: MXFP8 all-reduce second
     hop; lb: large-batch schedule (pf: GEMM2 prefetch, lp: forced GEMM1 inter pieces);
-    tn: fused tail (1: FP8 rows, 2: + bf16 rows)."""
+    tn: fused tail (1: FP8 rows, 2: + bf16 rows; 3 / 4: the same in the ar mode)."""
 
     mt: int
     ll: bool = False
@@ -432,11 +432,11 @@ class MegaMoeTPEngine:
         self._yall = arena.reserve(
             "yall", (tot, H) if self.ar else (1,), torch.bfloat16
         )
-        tn_ok = comm_mode == "ag_rs"
-        self._qall = arena.reserve(
-            "qall", (tot * H * 3,) if tn_ok else (1,), torch.uint8
-        )
-        self._sall = arena.reserve("sall", (tot,) if tn_ok else (1,), torch.float32)
+        # (ar: the fused tail takes small-M batches only, its rows local; the bf16 rows
+        # sit at DYN_MAX * H whatever the capacity)
+        tn_tot = tot if comm_mode == "ag_rs" else DYN_MAX
+        self._qall = arena.reserve("qall", (tn_tot * H * 3,), torch.uint8)
+        self._sall = arena.reserve("sall", (tn_tot,), torch.float32)
         # the fused tail's norm (compiled in; part of the launcher key)
         self.tn_eps = float(tail_eps)
         self.tn_gemma = bool(tail_gemma)
@@ -1090,7 +1090,13 @@ class MegaMoeTPEngine:
             cfg = self.config(m)
             self._arm(cfg, m)
             runs.append((m, 0))
-            if self.tail_ok(m):
+            if self.ar:
+                if self.ar_tail_ok(m):
+                    for on, tn in ((tail, 3), (tail_bf16, 4)):
+                        if on:
+                            self._arm(dataclasses.replace(cfg, tn=tn), m)
+                            runs.append((m, tn))
+            elif self.tail_ok(m):
                 for on, tn in ((tail, 1), (tail_bf16, 2)):
                     if on:
                         self._arm(dataclasses.replace(self.tail_config(m), tn=tn), m)
@@ -1116,16 +1122,34 @@ class MegaMoeTPEngine:
         w = torch.full((rows, self.K), 1.0 / self.K, device=dev)
         tail = None
         if tn:
-            res = torch.zeros((m, self.H), dtype=torch.bfloat16, device=dev)
+            res = torch.zeros((rows, self.H), dtype=torch.bfloat16, device=dev)
             nw = torch.zeros(self.H, dtype=torch.bfloat16, device=dev)
             tail = (res, res, nw)
-        self.forward(x, w, ids.view(rows, self.K), tail=tail, bf16=tn == 2)
+        self.forward(x, w, ids.view(rows, self.K), tail=tail, bf16=tn in (2, 4))
 
     def tail_ok(self, m: int) -> bool:
+        if self.ar:
+            return self.ar_tail_ok(m)
         return (
             self.mode == "ag_rs"
             and 0 < m <= min(TN_MAX, self.mmax)
             and self.tail_config(m).lb
+        )
+
+    def ar_tail_ok(self, m: int) -> bool:
+        """ar: the batches whose all-reduce gathers bf16 y rows into this rank's arena
+        (the two-shot one, no MXFP8 second hop) take the fused tail (tn 3 / 4): each rank
+        norms and quantizes the rows it gathered inside the launch (no y copy, no add /
+        norm / quant launches)."""
+        if not self.ar or not 0 < m <= self.mmax:
+            return False
+        cfg = self.config(m)
+        # (the small-M two-shot launches only; one gathered row per CTA)
+        return (
+            cfg.sm
+            and cfg.ar2
+            and not (self._arll(cfg) or self._ag8(cfg))
+            and m * self.tp <= min(cfg.nc or self.n_cta, DYN_MAX)
         )
 
     def _arm(self, cfg: LaunchCfg, m: int = 0) -> None:
@@ -1223,15 +1247,19 @@ class MegaMoeTPEngine:
         if tail is not None:
             if not self.tail_ok(m):
                 raise ValueError(
-                    "tail: ag_rs, the LB schedule, at most TN_MAX local tokens"
+                    "tail: ag_rs on the LB schedule (at most TN_MAX local tokens), or "
+                    "ar on the small-M two-shot all-reduce with a bf16 gather"
                     + (
-                        " (no fused tail with the MXFP8 shared expert)"
-                        if self.sh8
+                        " (ag_rs: no fused tail with the MXFP8 shared expert)"
+                        if self.sh8 and not self.ar
                         else ""
                     )
                 )
-            self._check_tail(tail, m)
-            cfg = dataclasses.replace(self.tail_config(m), tn=2 if bf16 else 1)
+            self._check_tail(tail, rows)
+            if self.ar:
+                cfg = dataclasses.replace(cfg, tn=4 if bf16 else 3)
+            else:
+                cfg = dataclasses.replace(self.tail_config(m), tn=2 if bf16 else 1)
         local_y = not self.ar or self._arll(cfg) or self._ag8(cfg)
         y = out if out is not None and local_y else self.y
         tptr = tuple(t.data_ptr() for t in tail) if tail is not None else ()
@@ -1247,14 +1275,16 @@ class MegaMoeTPEngine:
             self.check_errors()
         if not local_y:
             y = self._yall.local[:rows]
-            return y if out is None else out.copy_(y)
-        y = y[:rows] if out is None else out
+            if out is not None:
+                y = out.copy_(y)
+        else:
+            y = y[:rows] if out is None else out
         if tail is not None:
             T_ = m * self.tp
             qall = self._qall.local
             q = qall[: T_ * self.H].view(T_, self.H)
             if bf16:
-                b0 = self.mmax * self.tp * self.H
+                b0 = (DYN_MAX if self.ar else self.mmax * self.tp) * self.H
                 b = (
                     qall[b0 : b0 + 2 * T_ * self.H]
                     .view(torch.bfloat16)

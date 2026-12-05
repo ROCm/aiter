@@ -413,6 +413,12 @@ def kernel_config(
     # xGMI), unless ar2: the two-shot one (RS to the owner, its y rows to every rank)
     ARLL = DLL and ar and not ar2
     AG8 = bool(ag8 and ar and not ARLL)
+    # (ar, the two-shot bf16 gather: y lands in this rank's yall arena) the tail fused in
+    # locally: every rank norms the gathered rows itself (mega_moe_tp_kernel.tna_rows)
+    TNA = tn in (3, 4)
+    assert not TNA or (
+        ar and not ARLL and not AG8
+    ), "tn 3 / 4: the ar two-shot bf16 gather"
     NV = NCK
     TPC = tp
     # routing-meta flag slots per rank: one per sending CTA (64 lanes x 4 routes each)
