@@ -403,6 +403,11 @@ _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW = 0.015
 # are worth that many fewer of its keys: at 128 to 256 work-groups two slices take 6-14% less
 # time than one for MXFP8 and none for MXFP4.
 _MHA_V4_CAUSAL_FP8_KEY_TIME = 1.5
+# The merge under a block holding every key, which masks nothing: a dense call's slices. Every
+# query tile then walks every key. With these keys the pick is never slower than the dense row
+# on MI355X (graph replay, hd256 MXFP4/6/8, 32 shapes of 8 to 1024 work-groups) and 1.0% above
+# the best measured count on average, 10% at most.
+_MHA_V4_DENSE_SLICE_MERGE_KEYS = 500
 
 
 def native_fp8_format() -> AttentionFormat:
@@ -1762,6 +1767,67 @@ def _causal_kv_tile(
     return kv_tile
 
 
+def _dense_slices(
+    kv_splits: Union[int, str],  # noqa: UP007
+    operands,
+    head_dim: int,
+    query_length: int,
+    key_length: int,
+    key_lengths: bool,
+    lut: bool,
+    zero_means_auto: bool,
+) -> int:
+    """The slice count of a dense call that slices its keys inside the launch: "auto" as
+    _KV_SPLITS_AT_LAUNCH, or 1 where "auto" has to stay whole.
+
+    The dense rows do not slice, the causal row of the same operands does, and under a block
+    holding every key it masks nothing as long as no query stands before the first key: the
+    keys must be at least as many as the queries, which per-batch key lengths do not promise.
+    zero_means_auto accepts kv_splits=0, the "auto" a launch op passes on.
+    """
+    auto = kv_splits == "auto" or (
+        zero_means_auto
+        and isinstance(kv_splits, int)
+        and not isinstance(kv_splits, bool)
+        and kv_splits == _KV_SPLITS_AT_LAUNCH
+    )
+    if not auto and (
+        isinstance(kv_splits, bool) or not isinstance(kv_splits, int) or kv_splits < 1
+    ):
+        raise ValueError(
+            f'kv_splits must be a positive int or "auto", got {kv_splits!r}'
+        )
+    kv_tile = _mha_v4_dense_kv_tile(operands, head_dim, 1)
+    reason = None
+    if kv_tile == 0:
+        reason = (
+            f"{get_gfx()} has no dense MHA v4 row that slices its keys for these operands "
+            f"at head dimension {head_dim}"
+        )
+    elif lut:
+        reason = "kv_splits does not combine with a block LUT yet"
+    elif key_lengths:
+        reason = "kv_splits does not combine with seqlens_k yet"
+    elif query_length > key_length:
+        reason = (
+            "kv_splits slices these operands' dense launch through their causal row, which "
+            f"needs at least as many keys as queries: got {key_length} for {query_length}"
+        )
+    if reason is not None:
+        if auto:
+            return 1
+        raise NotImplementedError(reason)
+    if auto:
+        return _KV_SPLITS_AT_LAUNCH
+    most = max(key_length // kv_tile, 1)
+    if kv_splits > most:
+        raise ValueError(
+            f"kv_splits={kv_splits} must leave every slice at least one {kv_tile}-key tile: "
+            f"at most {most} for key length {key_length}"
+        )
+    return kv_splits
+
+
 def _empty_lse(q: Tensor, return_lse: bool) -> Optional[Tensor]:  # noqa: UP045
     """An FP32 ``[batch, heads, Sq]`` LSE buffer for a BSHD ``q``, or None.
 
@@ -1948,7 +2014,10 @@ def mha_v4_packed(
     causal masks a dense launch as mha_v4 describes, in blocks of causal_block tokens, on the
     operands' causal row. kv_splits then cuts every work-group's key walk into that many slices
     inside the one launch, merged by their LSE; "auto", or 0 across a launch op, is
-    mha_v4_kv_splits(causal=True).
+    mha_v4_kv_splits(causal=True). Without causal, kv_splits does the same for operands that
+    have such a row, on it and under a block holding every key, which masks nothing: for at
+    least as many keys as queries, without seqlens_k or a block LUT. "auto" stays whole where
+    that does not hold.
     """
     lut = _packed_lut_triple(kv_block_indices, lut_start, lut_count)
     pooled = _sol_attn_triple(mean_k, mean_v, block_bitmap)
@@ -2075,6 +2144,7 @@ def mha_v4_packed(
                 q.device,
                 q_format=q_format,
                 causal=True,
+                causal_block=causal_block,
             )
         elif kv_splits > max(k.shape[1] // kv_tile, 1):
             raise ValueError(
@@ -2084,10 +2154,34 @@ def mha_v4_packed(
             )
         else:
             slices = kv_splits
-    elif causal_block != 1 or kv_splits != 1:
+    elif causal_block != 1:
         raise ValueError(
-            "causal_block and kv_splits shape mha_v4_packed's causal launch; pass causal=True"
+            "causal_block sizes mha_v4_packed's causal mask; pass causal=True"
         )
+    elif kv_splits != 1:
+        slices = _dense_slices(
+            kv_splits,
+            mha_v4_operands(q_format, k_format, v_format, *scale_modes, v_pack),
+            logical_head_dim,
+            query_length,
+            k.shape[1],
+            seqlens_k is not None,
+            lut is not None,
+            zero_means_auto=True,
+        )
+        if slices == _KV_SPLITS_AT_LAUNCH:
+            slices = mha_v4_kv_splits(
+                batch,
+                query_length,
+                query_heads,
+                k.shape[1],
+                q.device,
+                q_format=q_format,
+                causal=True,
+                causal_block=k.shape[1],
+            )
+    # A dense call's slices run on the causal row, under a block that holds every key.
+    block = causal_block if causal else k.shape[1] if slices > 1 else 0
     if seqlens_k is not None:
         if kv_block_indices is not None:
             raise NotImplementedError(
@@ -2136,9 +2230,7 @@ def mha_v4_packed(
         softmax_scale,
     )
     if lut is None and slices == 1:
-        _mha_v4_fwd_launch(
-            *launch_args, seqlens_k, lse, causal_block if causal else 0, 1
-        )
+        _mha_v4_fwd_launch(*launch_args, seqlens_k, lse, block, 1)
     elif lut is None:
         # The launcher writes slice i of batch b as batch b * slices + i of the partials, the
         # layout lse_merge folds.
@@ -2154,7 +2246,7 @@ def mha_v4_packed(
             *launch_args[7:],
             seqlens_k,
             partial_lse,
-            causal_block,
+            block,
             slices,
         )
         _merge_kv_splits(partial_out, partial_lse, out, lse)
@@ -2476,6 +2568,7 @@ def mha_v4_kv_splits(
     ragged: bool = False,
     q_format: AttentionFormat = AttentionFormat.BF16,
     causal: bool = False,
+    causal_block: int = 1,
 ) -> int:
     """The KV split count mha_v4(kv_splits="auto") uses for these shapes on `device`.
 
@@ -2504,7 +2597,9 @@ def mha_v4_kv_splits(
     work-group, the one that walks every key, and n slices cut that walk n times, down to the
     time the CUs need for all the work together. Slices past the CU count wait for a later
     round. The count with the least walk plus rounds plus merge wins, so a grid that already
-    loads the GPU stays whole.
+    loads the GPU stays whole. A `causal_block` of at least the key length masks nothing,
+    which is how a dense call of those operands slices: every query tile walks every key,
+    under its own merge constant.
     """
     work_groups = max(batch * query_heads * -(-query_length // _MHA_V4_Q_TILE), 1)
     cus = torch.cuda.get_device_properties(device).multi_processor_count
@@ -2514,13 +2609,14 @@ def mha_v4_kv_splits(
             _MHA_V4_MAX_CAUSAL_KV_SPLITS,
             key_length // _MHA_V4_MIN_CAUSAL_SLICE_TOKENS,
         )
-        # A query tile walks key_length - query_length / 2 keys on average.
-        shared = (
-            _MHA_V4_CAUSAL_LOAD
-            * work_groups
-            * (key_length - min(query_length, key_length) / 2)
-            / cus
-        )
+        # A query tile walks key_length - query_length / 2 keys on average under a mask.
+        if causal_block >= key_length:
+            walk = float(key_length)
+            merge = _MHA_V4_DENSE_SLICE_MERGE_KEYS
+        else:
+            walk = key_length - min(query_length, key_length) / 2
+            merge = _MHA_V4_CAUSAL_MERGE_KEYS
+        shared = _MHA_V4_CAUSAL_LOAD * work_groups * walk / cus
         key_time = _MHA_V4_CAUSAL_FP8_KEY_TIME if q_format in _FP8_FORMATS else 1.0
         best, best_cost = 1, max(float(key_length), shared)
         for n in range(2, most + 1):
@@ -2528,7 +2624,7 @@ def mha_v4_kv_splits(
                 max(key_length / n, shared)
                 + (
                     _MHA_V4_CAUSAL_ROUND_KEYS * (-(-work_groups * n // cus) - 1)
-                    + _MHA_V4_CAUSAL_MERGE_KEYS
+                    + merge
                     + _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW * rows * n
                 )
                 / key_time
@@ -3128,6 +3224,13 @@ def mha_v4(
     merge's Triton launch, and at the short sequences it targets an eager call is already bound
     by host time: BF16/FP8 on MI355X at [1, 4352, 3, 128] took 40 us replayed at 4 splits
     against 61 us unsplit, but 105 us eager against 66 us.
+    MXFP4, MXFP6 and MXFP8 operands at head dimension 256 on gfx950 pack K and V in tiles, so
+    their keys are not folded into the batch: ``kv_splits`` slices each work-group's key walk
+    inside the one launch, as under ``causal`` below, on the causal row with a block holding
+    every key, which masks nothing. For at least as many keys as queries, without
+    ``block_mask`` or ``seqlens_k``; a slice keeps at least one KV tile and a count has nothing
+    to divide. A key length that is not whole KV tiles ends on a tile of the approximate
+    softmax the full tiles use, where the unsplit call runs the exact one.
     ``cu_seqlens`` switches the operands to THD: whole documents concatenated along the token
     axis, Q ``[total, Hq, D]`` and K/V ``[total, Hkv, D]`` for any ``Hq % Hkv == 0``, delimited
     for Q and K alike by int32 ``cu_seqlens`` ``[batch + 1]``, with ``max_seqlen`` the longest
@@ -3234,6 +3337,24 @@ def mha_v4(
         )
         slices = _KV_SPLITS_AT_LAUNCH if kv_splits == "auto" else kv_splits
         kv_splits = 1
+    elif kv_splits != 1 and not sparse:
+        # Operands with a causal row slice a dense call's keys on it instead of folding ranges
+        # into the batch, which their packed K and V do not allow.
+        operands = mha_v4_operands(
+            q_format, k_format, v_format, *recipe.scale_modes, recipe.v_pack
+        )
+        if _mha_v4_dense_kv_tile(operands, q.shape[-1], 1) != 0:
+            slices = _dense_slices(
+                kv_splits,
+                operands,
+                q.shape[-1],
+                q.shape[1],
+                k.shape[1],
+                seqlens_k is not None,
+                False,
+                zero_means_auto=False,
+            )
+            kv_splits = 1
     causal_launch = (causal_block if causal else 0, slices)
     splits = _resolve_kv_splits(
         kv_splits,
