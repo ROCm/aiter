@@ -173,8 +173,9 @@ def build_communication(kc: KernelCtx) -> dict:
         return fx.Vector.from_elements([d0, a["epoch"], d1, tag], fx.Int32)
 
     def meta_tag(a):
-        # (word 1 of a meta packet; the plane also holds the raw ids an LB launch gathered:
-        # a tag no expert id equals. It repeats every 2**30 launches: word 3 keeps the epoch)
+        # (word 1 of a meta packet; the plane also holds the ids an LB launch gathered, masked
+        # ones as -1: a tag none of them equals. It repeats every 2**30 launches: word 3
+        # keeps the epoch)
         return (a["epoch"] & i32(0x3FFFFFFF)) | i32(0x40000000)
 
     def ll_ok(a, q):
@@ -284,6 +285,9 @@ def build_communication(kc: KernelCtx) -> dict:
 
     def masked(e):
         return fx.Int32(e).bitcast(fx.Uint32) >= fx.Uint32(E)
+
+    def masked_as_neg1(e):
+        return masked(e).select(i32(-1), fx.Int32(e))
 
     @flyc.jit
     def gather_routes_chunk(L, tid, a, expert, cc, ce, det=None):
@@ -1424,10 +1428,15 @@ def build_communication(kc: KernelCtx) -> dict:
             rtw = rsrc(a["tw_in"], n * i32(4))
             dst0 = a["rank"] * n * i32(4)
             v = bid * i32(64) + lane
-            idv = bld(rid, v * i32(16), 0, V4I, 0)
+            # (masked ids stored as -1: any masked value the caller passes could equal a
+            # small-M packet's tag in this plane, meta_tag)
+            iv = fx.Vector(bld(rid, v * i32(16), 0, V4I, 0))
+            idv = fx.Vector.from_elements(
+                [masked_as_neg1(iv[j]) for j in range(4)], fx.Int32
+            )
             wvv = bld(rtw, v * i32(16), 0, V4I, 0)
             e = n4 * i32(4) + lane
-            ide = bld(rid, e * i32(4), 0, T.i32, 0)
+            ide = masked_as_neg1(bld(rid, e * i32(4), 0, T.i32, 0))
             wte = bld(rtw, e * i32(4), 0, T.i32, 0)
             big = i32(1 << 30)
             vo = (v < n4).select(dst0 + v * i32(16), big)

@@ -324,6 +324,10 @@ def make_case(
         ids = ids.to(torch.int32).contiguous()
         w_ref = torch.where(bad, 0.0, w)
         ids_ref = torch.where(bad, 0, ids_ref).to(torch.int32)
+    if edit_ids is not None:  # (out-of-range ids: masked routes)
+        bad = (ids < 0) | (ids >= shape.experts)
+        w_ref = torch.where(bad, 0.0, w_ref)
+        ids_ref = torch.where(bad, 0, ids_ref).to(torch.int32)
     if mode == "ag_rs":
         parts = []
         for t in (x, w_ref, ids_ref):
@@ -754,38 +758,74 @@ def case_tail(shape, wt, ctx, S):
     return e_q
 
 
-def _meta_collision(ids, value):
-    """ids with expert `value` in one route of each token, at a route index that is 1 mod 4
-    (m * topk a multiple of 4: on every rank). An LB launch gathers the raw ids into the
-    routing-meta plane of its epoch's parity, where small-M's 16-byte packets have their
-    arrival word (word 1) on these routes: a small-M launch at epoch `value` on that plane
-    must not take them for its packets."""
+# The regression cases' per-rank gate: checkAllclose in fp32 at the accuracy test's
+# tolerances (rtol 0.1, atol 0.1 x the rank's reference RMS), at most CLOSE_MISS of each
+# rank's elements outside. rel_l2 pools every rank's error and reference energy, so one
+# corrupted row on one rank hides in it. At 8 rows per rank (m3, glm5, TP8): correct
+# outputs <= 0.13% outside; one token's smallest route dropped 3-7%, one row 50% off ~10%.
+CLOSE_MISS = 0.01
+
+
+def _rank_miss(y, c) -> float:
+    """the largest fraction of a rank's output elements outside the tolerances"""
+    ref = c.ref.to(dtypes.fp32)
+    atol = 0.1 * float(ref.pow(2).mean().sqrt())
+    miss = checkAllclose(ref, y.to(dtypes.fp32), rtol=0.1, atol=atol, printLog=False)
+    return _rank_max(miss)
+
+
+def _check_ranks(y, c, what) -> float:
+    e, miss = rel_l2(y, c.ref), _rank_miss(y, c)
+    if not (e <= RTOL and miss <= CLOSE_MISS):
+        raise CaseFailure(
+            f"{what}: rel_l2={e:.4f}, worst rank {miss:.2%} of its elements outside "
+            f"checkAllclose (max {CLOSE_MISS:.0%})"
+        )
+    return e
+
+
+def _meta_tag(epoch):
+    # communication.py's meta_tag: word 1 of a small-M routing-meta packet
+    return (epoch & 0x3FFFFFFF) | 0x40000000
+
+
+def _meta_collision(ids, words):
+    """ids with words[w] in one route of each token, at a route index that is w mod 4
+    (m * topk a multiple of 4: on every rank); values out of [0, experts) are masked routes.
+    An LB launch gathers the ids into the routing-meta plane of its epoch's parity, where
+    small-M's 16-byte packets have their arrival words on these routes (1: the tag, 3: the
+    epoch): a small-M launch on that plane must not take them for its packets."""
     out = ids.cpu().clone()
     m, k = out.shape
     for t in range(m):
-        s = (1 - t * k) % 4
-        if s >= k:
-            continue
         row = out[t]
-        hit = (row == value).nonzero()
-        if hit.numel():
-            row[hit[0, 0]] = row[s]
-        row[s] = value
+        for w, value in words.items():
+            s = (w - t * k) % 4
+            if s >= k:
+                continue
+            hit = (row == value).nonzero()
+            if hit.numel():
+                row[hit[0, 0]] = row[s]
+            row[s] = value
     return out.to(ids.device).contiguous()
 
 
 def case_smallm_after_lb(shape, wt, ctx, S):
-    # A new instance runs its n-th launch at epoch n: LB at 2, then small-M at 3 and 4; 4
-    # reads the meta plane 2 wrote, where the LB batch put expert 4 (_meta_collision).
+    # A new instance runs its n-th launch at epoch n: LB at 2 and 6, small-M otherwise; 4
+    # and 8 read the meta planes 2 and 6 wrote (_meta_collision). Launch 2's batch has
+    # expert 4 in the packets' word 1; launch 6's the masked id 8's tag in word 1 and expert
+    # 8 in word 3 (masked ids are any out-of-range value: the plane stores them as -1).
     lb_m = 128
     layer = new_layer(shape, wt, ctx, "ag_rs", lb_m, lb_min=lb_m * ctx.world)
     plan = [layer.launch_config(m) for m in (8, lb_m)]
     if not (plan[0].sm and plan[1].lb):
         layer.close()
         return f"skipped (schedules {plan})"
+    lb_words = {2: {1: 4}, 6: {1: _meta_tag(8), 3: 8}}
     worst = 0.0
-    for i, m in enumerate((8, lb_m, 8, 8)):
-        edit = (lambda ids: _meta_collision(ids, 4)) if m == lb_m else None
+    for i, m in enumerate((8, lb_m, 8, 8, 8, lb_m, 8, 8)):
+        words = lb_words.get(i + 1)
+        edit = (lambda ids, w=words: _meta_collision(ids, w)) if words else None
         c = make_case(
             shape, wt, ctx, "ag_rs", m * ctx.world, "random", SEED + i, edit_ids=edit
         )
@@ -793,12 +833,7 @@ def case_smallm_after_lb(shape, wt, ctx, S):
             y = call(layer, c)
         except CaseFailure as exc:
             raise CaseFailure(f"launch {i + 1} (M={m}): {exc}") from None
-        e = _rank_max(rel_l2(y, c.ref))
-        if not e <= RTOL:
-            raise CaseFailure(
-                f"launch {i + 1} (M={m}): rel_l2={e:.4f} (max over ranks)"
-            )
-        worst = max(worst, e)
+        worst = max(worst, _check_ranks(y, c, f"launch {i + 1} (M={m})"))
     layer.close()
     return worst
 
@@ -826,15 +861,12 @@ def case_prepare_smallm(shape, wt, ctx, S):
             y = call(layer, c).clone()
         except CaseFailure as exc:
             raise CaseFailure(f"forward {i + 1} after prepare: {exc}") from None
-        e = _rank_max(rel_l2(y, c.ref))
+        worst = max(worst, _check_ranks(y, c, f"forward {i + 1} after prepare"))
         first = y if first is None else first
-        same = ctx.all_ok(torch.equal(y, first))
-        if not (e <= RTOL and same):
+        if not ctx.all_ok(torch.equal(y, first)):
             raise CaseFailure(
-                f"forward {i + 1} after prepare: rel_l2={e:.4f} (max over ranks), "
-                f"bitwise the first on every rank: {same}"
+                f"forward {i + 1} after prepare: differs bitwise from forward 1 on a rank"
             )
-        worst = max(worst, e)
     layer.close()
     return worst
 
