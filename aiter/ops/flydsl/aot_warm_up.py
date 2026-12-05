@@ -31,9 +31,30 @@ module up at once, for a server to call while it starts instead of stalling
 on a first request; ``python -m aiter.ops.flydsl.aot_warm_up`` does the same
 from a shell.
 
-``--entries-only`` builds what a build's replay builds, but tells the sizes
-between two jobs apart by the AOT entries they request, which takes the host
-code but no trace, and does not trace a kernel that is built again.
+A build prebuilds the tuned GEMM tables for the largest device of each arch.
+With ``AITER_FLYDSL_AOT_WARM_UP=1``, a tuned GEMM lookup also warms its own
+shape up (:func:`warm_up_shape`): the first lookup of a shape in a process
+(N, K and the table's other key columns: a weight dtype, a scale block,
+bias, the dtypes of a BF16 GEMM) runs the GEMM replay of the table's rows of
+that shape, at every tuned M, for this device::
+
+    python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> \\
+        --entries-only --cu-num <cu> --only n=<N> k=<K> ...
+
+Only that shape: the runtime reads the merged table of every model, most of
+whose shapes a process never meets. Such a replay also visits the M that
+rows of other backends serve, which a build's replay has no job for (a
+lookup pads M up to an OPUS row whose kernel does not take that M, and the
+runtime falls back to a FlyDSL kernel no FlyDSL row names), and it takes few
+workers, half of the CPUs and at most 64
+(``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count): it runs beside a
+process that serves, and a shape has some tens of kernels. A process that
+waits for another's replay goes on as soon as its own shape is stamped.
+
+``--entries-only`` builds what a build's replay builds (and, for a GEMM
+shape, what the M that rows of other backends serve fall back to), but tells
+the sizes between two jobs apart by the AOT entries they request, which takes
+the host code but no trace, and does not trace a kernel that is built again.
 
 A stamp in the cache directory records a warm-up that ran, under the
 toolchain fingerprint and a hash of the table, of the aiter sources a replay
@@ -53,9 +74,9 @@ removed or the stamp's inputs change. Launches build what they miss.
 
 Not warmed up: a prebuild, a replay process, a process that may not build at
 run time (``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``, the tuners), one that cannot
-write the cache directory (it logs a warning naming the prebuild to run), a
-device whose CU count is unknown, and a module with no job for the device's
-arch.
+write the cache directory (it logs a warning, which for a module names the
+prebuild to run), a device whose CU count is unknown, and a module with no
+job for the device's arch.
 """
 
 from __future__ import annotations
@@ -64,6 +85,7 @@ import contextlib
 import fcntl
 import functools
 import hashlib
+import importlib
 import logging
 import os
 import subprocess
@@ -77,6 +99,12 @@ logger = logging.getLogger("aiter")
 ENV = "AITER_FLYDSL_AOT_WARM_UP"
 _TIMEOUT_ENV = "AITER_FLYDSL_AOT_WARM_UP_TIMEOUT"
 _RETRY_ENV = "AITER_FLYDSL_AOT_WARM_UP_RETRY"
+_JOBS_ENV = "AITER_FLYDSL_AOT_WARM_UP_JOBS"
+# Worker processes of a shape's replay, unless ``_JOBS_ENV`` names another
+# count: half of the CPUs, and no more than this. A shape has some tens of
+# kernels, so more would idle: its replay is a few seconds of starting and
+# then as long as its slowest kernel takes to build.
+_MAX_WORKERS = 64
 _LOCK_POLL_SECONDS = 0.5
 
 # The script a replay process runs (its doc says why not ``python -m``).
@@ -97,6 +125,8 @@ SKIPPED = "skipped"
 
 # Module name -> what its warm-up came to, once settled for this process.
 _outcomes: dict = {}
+# The same for a tuned shape: (module, table, cells) -> outcome.
+_shapes: dict = {}
 _lock = threading.Lock()
 
 
@@ -202,6 +232,115 @@ def warm_up_module(name: str) -> str | None:
         return outcome
 
 
+def _workers() -> int:
+    """Worker processes of a shape's replay. A build's replay takes every CPU
+    it may; this one runs beside the process that waits for it, the other
+    ranks loading their weights and whatever else the host serves, so it
+    takes half of the CPUs this process may use, at most ``_MAX_WORKERS``.
+    ``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count;
+    ``AITER_MAX_JOBS``, where it is lower, still bounds it."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:  # not on this platform
+        cpus = os.cpu_count() or 1
+    workers = min(_MAX_WORKERS, cpus // 2)
+    for name, bound in ((_JOBS_ENV, False), ("AITER_MAX_JOBS", True)):
+        try:
+            value = int(os.environ[name])
+        except (KeyError, ValueError):
+            continue
+        if value > 0:
+            workers = min(workers, value) if bound else value
+    return max(1, workers)
+
+
+def warm_up_shape(module_name: str, csv_path: str, **cells) -> str | None:
+    """With ``AITER_FLYDSL_AOT_WARM_UP=1``, build the AOT entries of the rows
+    of the tuned table ``csv_path`` that have ``cells`` (the shape a lookup
+    asks for: ``n``, ``k`` and the table's other key columns), at every tuned
+    M, for the current GPU's arch and CU count, as a module's warm-up does:
+    those name the directory the entries are filed in. Once per process and
+    shape. ``module_name`` is the replay module of the table. Returns as
+    :func:`warm_up_module` does."""
+    if os.environ.get(ENV, "").strip() != "1" or not enabled():
+        return OFF
+    shape = tuple(sorted((name, str(value)) for name, value in cells.items()))
+    key = (module_name, csv_path, shape)
+    outcome = _shapes.get(key)
+    if outcome is not None:
+        return outcome
+    with _lock:  # a thread that meets a shape being warmed up waits for it
+        outcome = _shapes.get(key)
+        if outcome is None:
+            try:
+                outcome = _warm_up_shape(module_name, csv_path, shape)
+            except Exception as error:  # noqa: BLE001  launches build what they miss
+                logger.warning(
+                    f"FlyDSL AOT warm-up of {dict(shape)} in {csv_path} failed: "
+                    f"{type(error).__name__}: {error}"
+                )
+                outcome = FAILED
+            if outcome is not None:
+                _shapes[key] = outcome
+        return outcome
+
+
+def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
+    from flydsl.utils import env as fly_env
+
+    from .aot_cache import _cu_num, _target_arch
+
+    what = " ".join(f"{name}={value}" for name, value in shape)
+    if fly_env.compile.compile_only:
+        return None
+    if not os.path.isfile(csv_path):
+        return NO_JOB
+    if not sys.executable or getattr(sys, "frozen", False):
+        return _skipped(what, "no Python to run the replay with", logging.INFO)
+    arch, cu = _target_arch(), _cu_num()
+    if cu <= 0:
+        return _skipped(what, "the device's CU count is unknown", logging.INFO)
+    only = tuple(f"{name}={value}" for name, value in shape)
+    stamp = _stamp(module_name, (csv_path,), [arch, f"cu_num={cu}", *only], False)
+    stamped = _stamped(stamp)
+    if stamped:
+        return stamped
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        writable = os.access(stamp.parent, os.W_OK)
+    except OSError:
+        writable = False
+    if not writable:
+        return _skipped(what, f"{stamp.parent} cannot be written")
+    # The lock of every warm-up of this cache directory (``_warm_up``): one
+    # replay at a time. A process that waits goes on once another process has
+    # run this shape's replay, not once every replay queued before its own
+    # has ended.
+    lock = stamp.parent / "warm_up.lock"
+    waiting_since = time.time()
+    failed = stamp.with_suffix(".failed")
+
+    def ran() -> bool:
+        try:
+            return stamp.exists() or failed.stat().st_mtime >= waiting_since - 1
+        except OSError:
+            return False
+
+    with _replay_lock(lock, ran) as locked:
+        stamped = _stamped(stamp, since=waiting_since)
+        if stamped:
+            return stamped
+        if not locked:
+            waited = time.time() - waiting_since
+            return _skipped(what, f"another process held {lock} for {waited:.0f} s")
+        # The replay's lookups read the table its jobs come from, also where
+        # a lookup was given another file than the runtime's own.
+        config = importlib.import_module(module_name).config_env([csv_path])
+        return _replay(
+            module_name, (csv_path,), arch, cu, stamp, only, _workers(), config
+        )
+
+
 def warm_up_all(names=None) -> dict:
     """Warm up every op no build prebuilds (``sources.WARM_UP_MODULES``, or
     those of ``names``) for the current GPU now, rather than at each op's
@@ -292,11 +431,12 @@ def _skipped(name: str, why: str, level: int = logging.WARNING) -> str:
 
 
 @contextlib.contextmanager
-def _replay_lock(path: Path):
+def _replay_lock(path: Path, ran=None):
     """Hold the lock of a cache directory's warm-ups; yields False instead,
     after the time a replay may take (``_TIMEOUT_ENV``), if other processes
     hold it that long: a rank must not wait without end for replays that
-    hang, or for one whose process was stopped."""
+    hang, or for one whose process was stopped. Also once ``ran()`` says
+    that another process ran the replay this one waits to run."""
     deadline = time.time() + _seconds(_TIMEOUT_ENV, 1800)
     with open(path, "a") as f:
         while True:
@@ -304,7 +444,7 @@ def _replay_lock(path: Path):
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.time() >= deadline:
+                if time.time() >= deadline or (ran is not None and ran()):
                     yield False
                     return
                 time.sleep(_LOCK_POLL_SECONDS)
@@ -355,7 +495,21 @@ def _stamped(stamp: Path, since: float | None = None) -> str | None:
     return FAILED
 
 
-def _replay(module_name: str, csv_paths: tuple, arch: str, cu: int, stamp: Path) -> str:
+def _replay(
+    module_name: str,
+    csv_paths: tuple,
+    arch: str,
+    cu: int,
+    stamp: Path,
+    only: tuple = (),
+    workers: int | None = None,
+    config: dict | None = None,
+) -> str:
+    """Run the replay of ``module_name`` for the device and stamp what it
+    came to. ``only`` names the cells of a tuned shape (``--only``), and
+    ``workers`` bounds its worker processes (a module's replay takes the
+    budget of a build) and ``config`` points the replay's lookups at the
+    table (a module's replay reads the runtime's own)."""
     from aiter.aot.flydsl.common import replay_env
 
     from .aot_cache import cache_root
@@ -372,7 +526,10 @@ def _replay(module_name: str, csv_paths: tuple, arch: str, cu: int, stamp: Path)
     if csv_paths:
         command += ["--csv", *csv_paths]
     command += ["--entries-only", "--cu-num", str(cu)]
-    env = replay_env(arch)
+    if only:
+        command += ["--only", *only]
+    env = replay_env(arch, workers)
+    env.update(config or {})
     env.update({"AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()), ENV: "0"})
     log = stamp.with_suffix(".log")
     started = time.time()
@@ -392,7 +549,7 @@ def _replay(module_name: str, csv_paths: tuple, arch: str, cu: int, stamp: Path)
         except subprocess.TimeoutExpired:
             code = f"timed out after {timeout:.0f} s"
     took = time.time() - started
-    what = f"{module_name} for {arch} cu_num={cu}"
+    what = " ".join([module_name, *only, f"for {arch} cu_num={cu}"])
     failed = stamp.with_suffix(".failed")
     if code != 0:
         # The jobs that replayed have their entries; launches build the rest.

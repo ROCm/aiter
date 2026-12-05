@@ -305,6 +305,9 @@ class Table:
     all_rows: bool = False
     # Some tables select by kernelName rather than a libtype column.
     kernel_prefix: str = ""
+    # Whether a replay of the table's entry reaches its FlyDSL kernels, so
+    # that the runtime's warm-up of a shape builds something.
+    warm_up: bool = True
 
 
 TABLES = (
@@ -326,6 +329,10 @@ TABLES = (
         "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE",
         ("gfx", "cu_num", "N", "K"),
         _a8w8_blockscale,
+        # gemm_a8w8_blockscale is a routed custom op whose fake runs under
+        # the dry run: its replay launches nothing (a build reports the rows
+        # [UNREACHED]), so a warm-up would only make the lookup wait.
+        warm_up=False,
     ),
     Table(
         "a8w8_blockscale_bpreshuffle_tuned_gemm",
@@ -381,7 +388,13 @@ def _runtime_file(table: Table) -> str:
     return getattr(AITER_CONFIGS, f"{table.env}_FILE")
 
 
-DEFAULT_CSVS = [_runtime_file(table) for table in TABLES]
+def __getattr__(name: str):
+    # Naming a table's runtime file merges its per-model files, so the
+    # defaults are named when a replay without ``--csv`` asks for them, not
+    # at import: the runtime imports this module to warm one shape up.
+    if name == "DEFAULT_CSVS":
+        return [_runtime_file(table) for table in TABLES]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def table_of(csv_path: str) -> Table | None:
@@ -390,12 +403,15 @@ def table_of(csv_path: str) -> Table | None:
     carry too) the file name holds, the longest that matches:
     ``bf16_tuned_gemm`` must not claim a batched table."""
     path = os.path.realpath(csv_path)
-    for table in TABLES:
-        if os.path.realpath(_runtime_file(table)) == path:
-            return table
     base = os.path.basename(csv_path)
     names = [name for name in _TABLES if name in base]
-    return _TABLES[max(names, key=len)] if names else None
+    named = _TABLES[max(names, key=len)] if names else None
+    # Naming a table's runtime file merges its per-model files: ask the table
+    # the name suggests first, which is the answer for a merged file.
+    for table in sorted(TABLES, key=lambda table: table is not named):
+        if os.path.realpath(_runtime_file(table)) == path:
+            return table
+    return named
 
 
 def _column(row: dict, name: str) -> str:
@@ -411,6 +427,21 @@ def parse_csv(csv_path: str) -> list[dict]:
     ``m`` its tuned M, ``m_low`` the smallest M it serves (the previous
     tuned M of its shape, plus one) and ``tuned``, every tuned M of its shape
     with its kernel's (tile_m, cluster_m)."""
+    return _row_jobs(csv_path, probe=False)
+
+
+def probe_jobs(csv_path: str) -> list[dict]:
+    """A job per row of another backend (and variant of its caller), marked
+    ``probe_only``: the row itself launches no FlyDSL kernel, but the M it
+    serves may. A lookup pads M up to such a row, the row's kernel does not
+    take that M (an OPUS kernel's M alignment), and the runtime falls back to
+    a FlyDSL kernel no FlyDSL row names. A replay that only fills the AOT
+    cache asks which entries those M request (``replay._entries_below``); a
+    build's replay has no job for them."""
+    return _row_jobs(csv_path, probe=True)
+
+
+def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
     table = table_of(csv_path)
     if table is None:
         raise ValueError(
@@ -456,7 +487,15 @@ def parse_csv(csv_path: str) -> list[dict]:
             job.setdefault(name, _column(row, name))
         if "b" in table.keys:
             job["b"] = _int(job["b"])
-        jobs += [{**job, **variant} for variant in _variants(table, job, flydsl)]
+        own = _variants(table, job, flydsl)
+        if not probe:
+            jobs += [{**job, **variant} for variant in own]
+            continue
+        jobs += [
+            {**job, **variant, "probe_only": True}
+            for variant in _variants(table, job, True)
+            if variant not in own
+        ]
     return jobs
 
 

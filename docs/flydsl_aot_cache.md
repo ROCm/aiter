@@ -251,6 +251,45 @@ one where there is no device, e.g. for a read-only image, whose processes
 otherwise trace these ops on the JIT path; without `--cu-num` a module
 without a table builds for the largest device of its arch only.
 
+**Warming a tuned GEMM shape up.** A build prebuilds the tuned GEMM tables
+for the largest device of each arch. With `AITER_FLYDSL_AOT_WARM_UP=1` a
+tuned GEMM lookup also warms its own shape up, on the device it runs on
+(`aot_warm_up.warm_up_shape`, called from the lookups through
+`gemm_op_common.warm_up_tuned_shape`): the first lookup of a shape in a
+process builds its entries at every tuned M, instead of each M's first
+request building its own. The shape is what the lookup asks for: N, K and the
+table's other key columns (the weight dtype, the scale block, bias and the
+dtypes of a BF16 GEMM). It runs the GEMM replay of those rows,
+
+```
+python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only --cu-num <cu> --only n=<N> k=<K> ...
+```
+
+with the stamp, lock, `.failed` file and replay process of a module's
+warm-up. What differs:
+
+- **Only that shape** is built: the runtime reads the merged table of every
+  model, most of whose shapes a process never meets. `--only` compares a cell
+  as the tables read it (`replay.cell_matches`): a blank cell, or the 0 a
+  merge writes for a column one file lacks, is the column's default.
+- **No process** is started for a shape with no FlyDSL row for the device's
+  arch and CU count (an untuned shape runs a heuristic's kernel, which its
+  first launch builds; a shape whose rows here are all of other backends has
+  nothing to build), nor for `a8w8_blockscale_tuned_gemm`, whose replay
+  cannot reach its kernels: its entry is a routed custom op whose fake runs
+  under the dry run. The batched GEMM table and the MoE tables have no hook.
+- **Rows of other backends.** The replay also visits the M that rows of other
+  backends serve (`gemm.probe_jobs`), which a build's replay has no job for:
+  a lookup pads M up to an OPUS row, its kernel does not take that M, and the
+  runtime falls back to a FlyDSL kernel that no FlyDSL row names.
+- **Few workers:** half of the CPUs, at most 64, not a build's budget
+  (`AITER_FLYDSL_AOT_WARM_UP_JOBS` names another count; `AITER_MAX_JOBS`
+  still bounds it). The replay runs beside a process that serves, and a shape
+  has some tens of kernels: its replay is a few seconds of starting and then
+  as long as its slowest kernel takes to build.
+- **Waiting.** A process that waits for another's replay goes on as soon as
+  its own shape is stamped, not once every replay queued before it has run.
+
 ### 4.1 Keys
 
 - **`key`** is chosen by the caller. Within one cache `name` it must
