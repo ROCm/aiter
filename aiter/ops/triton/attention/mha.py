@@ -1161,7 +1161,11 @@ class _FlashAttnFunc(torch.autograd.Function):
         q, k, v, out, softmax_lse, sink = ctx.saved_tensors
         bias = ctx.bias
         dbias = torch.empty_like(bias) if bias is not None else None
-        dq, dk, dv = torch.zeros_like(q), torch.empty_like(k), torch.empty_like(v)
+        dq = torch.zeros_like(q)
+        if _USE_FUSED_BWD_KERNEL and ctx.causal and ctx.implementation != "dao_ai":
+            dk, dv = torch.zeros_like(k), torch.zeros_like(v)
+        else:
+            dk, dv = torch.empty_like(k), torch.empty_like(v)
         dsink = (
             torch.zeros_like(sink, dtype=torch.float32) if sink is not None else None
         )
@@ -1578,7 +1582,11 @@ class _FlashAttnVarlenFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, do, *args):
         q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, sink = ctx.saved_tensors
-        dq, dk, dv = torch.zeros_like(q), torch.empty_like(k), torch.empty_like(v)
+        dq = torch.zeros_like(q)
+        if _USE_FUSED_BWD_KERNEL and ctx.causal and ctx.implementation != "dao_ai":
+            dk, dv = torch.zeros_like(k), torch.zeros_like(v)
+        else:
+            dk, dv = torch.empty_like(k), torch.empty_like(v)
         bias = ctx.bias
         dbias = torch.empty_like(bias) if bias is not None else None
         dsink = (
