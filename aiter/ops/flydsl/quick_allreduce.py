@@ -1672,7 +1672,14 @@ class FlyQuickAllReduceRMSNorm:
         }
         return [key for key in self._by_cfg if key in picked]
 
-    def preload(self, hidden: int, *, payload_range=None, mxfp4: bool = False) -> None:
+    def preload(
+        self,
+        hidden: int,
+        *,
+        payload_range=None,
+        mxfp4: bool = False,
+        mxfp8: bool = False,
+    ) -> None:
         """Build hidden dim and JIT-compile its engine binaries and load them
         onto the device, without launching any of them.
 
@@ -1686,11 +1693,14 @@ class FlyQuickAllReduceRMSNorm:
         it with the same widths in the same order. The compile itself is local.
         ``FlyDSLAllReduceRMSNorm`` calls it via ``preload_fly_engines`` to keep
         the JIT and the module load off the first real call, which may be
-        inside a HIP graph capture.
+        inside a HIP graph capture. ``mxfp8``: the registered (``pull``) schedule
+        also builds its MXFP8-output kernels (``allreduce_rmsnorm_mxfp8``).
         """
         hidden = int(hidden)
         if self._registered_engine is not None:
-            self._registered_engine.preload(hidden, payload_range=payload_range)
+            self._registered_engine.preload(
+                hidden, payload_range=payload_range, mxfp8=mxfp8
+            )
             return
         self._build_hidden(hidden, mxfp4)
         if payload_range is None:

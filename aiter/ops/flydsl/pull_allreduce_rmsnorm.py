@@ -458,9 +458,12 @@ class PullAllReduceRMSNorm:
             launcher_loaded(self._launcher(rows, True)[0]) for rows in self._preloaded
         )
 
-    def preload(self, hidden: int = HIDDEN, *, payload_range=None) -> None:
+    def preload(
+        self, hidden: int = HIDDEN, *, payload_range=None, mxfp8: bool = False
+    ) -> None:
         """JIT-compile every tier kernel and load it onto the device without launching (graph capture cannot
-        compile). Local to the rank; no collective."""
+        compile); ``mxfp8``: their MXFP8-output variants too. Local to the rank; no collective.
+        """
         if not self.supports_hidden(hidden):
             raise ValueError(f"the pull schedule serves hidden={HIDDEN}, got {hidden}")
         lo_rows, hi_rows = 1, self.max_rows
@@ -481,14 +484,14 @@ class PullAllReduceRMSNorm:
         # the first row of each reachable rung (`mxfp8_loaded`)
         self._preloaded = tuple(seen.values())
         with torch.cuda.device(self._device_index):
-            for mxfp8 in (False, True):
+            for variant in (False, True)[: 1 + bool(mxfp8)]:
                 for rows in seen.values():
-                    launch, bufoff, cntoff = self._launcher(rows, mxfp8)
+                    launch, bufoff, cntoff = self._launcher(rows, variant)
                     args = self._args(
                         bufoff, cntoff, rows, (0,) * 5, HIDDEN, 0.0,
                         Stream(torch.cuda.current_stream(self._device_index)),
                     )  # fmt: skip
-                    if not mxfp8:
+                    if not variant:
                         preload_launcher(launch, *args)
                         continue
                     # The MXFP8 output is an extra: a build that fails leaves

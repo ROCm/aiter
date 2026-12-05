@@ -331,7 +331,7 @@ def _worker_mxfp8(rank, port):
     eng = FlyQuickAllReduceRMSNorm(
         group=group, device=device, rank=rank, world_size=WORLD, algorithm="pull"
     )
-    eng.preload(HIDDEN)
+    eng.preload(HIDDEN, mxfp8=True)
     weight = (
         (torch.randn(HIDDEN, generator=torch.Generator().manual_seed(7)) * 0.3)
         .to(torch.bfloat16)

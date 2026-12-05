@@ -747,6 +747,25 @@ class FlyDSLAllReduceRMSNorm:
 PULL_ENV = "AITER_FLY_AR_PULL"
 
 
+PULL_MXFP8_ENV = "AITER_FLY_AR_PULL_MXFP8"
+
+
+def pull_mxfp8_enabled() -> bool:
+    """Whether the pull engine also builds its MXFP8-output kernels (opt-in,
+    ``AITER_FLY_AR_PULL_MXFP8=1``: twice the cold JIT builds at startup). Off,
+    group-32 MXFP8 calls take the AR + RMSNorm and then the quant."""
+    import os
+
+    return os.environ.get(PULL_MXFP8_ENV, "").strip() == "1"
+
+
+def agree_pull_mxfp8(engine, group) -> None:
+    """The MXFP8 output only where every rank built its kernels (collective)."""
+    pull = engine._registered_engine
+    if pull is not None:
+        pull.mxfp8_enabled = all_ranks_agree(pull.mxfp8_loaded(), group)
+
+
 def _pull_digest(*, link: str, arch: str, window, ladders) -> int:
     """A number that is equal on two ranks exactly when they would build the
     same pull engine: same payload window, same rungs at every width."""
@@ -863,7 +882,7 @@ class FlyDSLPullAllReduceRMSNorm:
                     h for h in self._hiddens if engine.supports_hidden(h)
                 )
                 for hidden in self._hiddens:
-                    engine.preload(hidden)
+                    engine.preload(hidden, mxfp8=pull_mxfp8_enabled())
             except Exception:
                 logger.warning(
                     "%s disabled: compiling its kernels failed.",
@@ -875,11 +894,7 @@ class FlyDSLPullAllReduceRMSNorm:
             if engine is not None:
                 engine.close()
             return
-        # the MXFP8 output only where every rank built its kernels
-        pull = engine._registered_engine
-        mxfp8 = pull is not None and pull.mxfp8_loaded()
-        if pull is not None:
-            pull.mxfp8_enabled = all_ranks_agree(mxfp8, group)
+        agree_pull_mxfp8(engine, group)
         self._engine = engine
         self.disabled = False
         logger.info(
