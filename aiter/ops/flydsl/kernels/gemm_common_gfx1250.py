@@ -290,6 +290,39 @@ def pipeline_fence_wait(use_cluster=False):
         cluster.cluster_wait()
 
 
+def grouped_tile_owner(arg_psum, blk_m, n_experts, m_align=0, wave_size=32):
+    """Owner of the M tile at row ``blk_m`` in a contiguous psum layout.
+
+    ``arg_psum`` is int32 ``[n_experts]`` with the end row of each expert; an
+    expert starts on a multiple of ``m_align`` (the tile M when 0). Returns
+    ``(expert, rows)`` with ``rows <= 0`` for a tile that has no rows.
+    """
+    i32_ptr = fx.PointerType.get(
+        elem_ty=fx.Int32.ir_type, address_space=fx.AddressSpace.Global, alignment=4
+    )
+    psum = fx.recast_iter(i32_ptr, arg_psum)
+    lane = fx.Int32(fx.thread_idx.x) % wave_size
+    # psum is sorted: the owner is the count of experts that end at or before blk_m.
+    hits = fx.Int32(0)
+    for i in range_constexpr((n_experts + wave_size - 1) // wave_size):
+        e_idx = lane + i * wave_size
+        e_ok = e_idx < n_experts
+        end_e = fx.Int32(psum[e_ok.select(e_idx, n_experts - 1)])
+        hits = hits + (e_ok & (end_e <= blk_m)).select(1, 0)
+    for sh in range_constexpr(int.bit_length(wave_size) - 1):
+        hits = hits + hits.shuffle_xor(fx.Int32(1 << sh), fx.Int32(wave_size))
+    expert = rocdl.readfirstlane(T.i32, hits)
+    in_range = expert < n_experts
+    expert = in_range.select(expert, n_experts - 1)
+    rows = in_range.select(fx.Int32(psum[expert]) - blk_m, 0)
+    if m_align:
+        prev = (expert > 0).select(expert - 1, 0)
+        start = (fx.Int32(psum[prev]) + (m_align - 1)) // m_align * m_align
+        start = (expert > 0).select(start, 0)
+        rows = (blk_m >= start).select(rows, 0)
+    return expert, rows
+
+
 def fmin_f32(a, b):
     """Scalar f32 min (maps to v_min_num_f32)."""
     return fx.minnumf(fx.Float32(a), fx.Float32(b))

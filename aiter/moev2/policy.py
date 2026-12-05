@@ -113,7 +113,10 @@ def resolve_activation_dtype(
             q_dtype_a = dtypes.fp4x2
 
     if gfx in ("gfx1250", "gfx1250-strict"):
-        if os.environ.get("AITER_FORCE_A8W4", "0") in ("1"):
+        if q_dtype_w == dtypes.fp8 and quant_type == QuantType.per_1x32:
+            # MXFP8 weights take MXFP8 activations (the grouped a8w8 path).
+            q_dtype_a = dtypes.fp8
+        elif os.environ.get("AITER_FORCE_A8W4", "0") in ("1"):
             q_dtype_a = dtypes.fp8
         else:
             q_dtype_a = dtypes.fp4x2

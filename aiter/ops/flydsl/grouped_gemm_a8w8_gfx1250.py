@@ -1,0 +1,456 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""gfx1250 grouped (MoE) mxfp8_32 GEMM: FP8 activations x FP8 weights.
+
+===========  ===========================  ================================
+operand      shape                        notes
+===========  ===========================  ================================
+``XQ``       ``[M, K]`` fp8               rows of an expert are contiguous
+``WQ``       ``[E, N, K]`` fp8            16x16 preshuffled for each expert
+``x_scale``  ``[M, K//32]`` e8m0          row-major, or the M16K4 layout
+                                          ``[M//16, K//128, 16, 4]`` of the
+                                          MoE quant kernels
+``w_scale``  ``[E, N, K//32]`` e8m0       n32k4 shuffled for each expert, or
+             ``[E, N//32, K//32]``        row-major 32x32 blocks
+``Out``      ``[M, N]`` bf16/fp16         or fp8 with a row-major
+                                          ``[M, N//32]`` e8m0 scale
+===========  ===========================  ================================
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+
+from . import mxfp8_bpreshuffle_gemm_gfx1250 as _g
+
+MX32_BLOCK_K = 32
+TILE_K = 128
+_OUT_IS_F16 = {torch.bfloat16: 0, torch.float16: 1}
+
+
+_HAS_BIAS = {torch.bfloat16: 1, torch.float32: 2, torch.float16: 3}
+
+
+def contiguous_psum(expert_rows: Tensor, m_align: int) -> tuple[Tensor, int]:
+    """Host reference of the contiguous psum layout, for tests.
+
+    Returns the int32 ``[E]`` end row of each expert, when each expert starts on
+    a multiple of ``m_align``, and the padded row count.
+    """
+    counts = expert_rows.to(torch.int64)
+    padded = (counts + m_align - 1) // m_align * m_align
+    starts = torch.cumsum(padded, 0) - padded
+    return (starts + counts).to(torch.int32).contiguous(), int(padded.sum())
+
+
+def m16k4_scale_to_row_major(scale: Tensor, rows: int, k: int) -> Tensor:
+    """Copy an M16K4 e8m0 scale ``[rows//16, k//128, 16, 4]`` to ``[rows, k//32]``."""
+    s = scale.view(rows // 16, k // 128, 16, 4).permute(0, 2, 1, 3)
+    return s.reshape(rows, k // MX32_BLOCK_K)
+
+
+# Up to this tile_m the generic kernel quantizes its output and reads the M16K4
+# scale. Above it the separate quant kernel and a row-major scale copy are
+# faster (128 rows at 1024 tokens: GEMM1 +65 us, GEMM2 +36 us).
+_SMALL_TILE_M = 32
+
+
+def grouped_a8w8_fuses_quant(
+    tile_m: int, m_warp: int, n_warp: int, tile_n: int, swiglu: bool
+) -> bool:
+    """True if the kernel of this tile quantizes its output to MXFP8."""
+    return (
+        (m_warp, n_warp) != (2, 2)
+        and tile_m <= _SMALL_TILE_M
+        and tile_n % (64 if swiglu else 32) == 0
+    )
+
+
+def _check_operands(
+    XQ,
+    WQ,
+    x_scale,
+    w_scale,
+    Out,
+    psum,
+    bias,
+    tile_n,
+    cluster_n,
+    w_scale_32x32,
+    swiglu,
+    scale_out=None,
+):
+    M, K = XQ.shape
+    E, N, _ = WQ.shape
+    k_blocks = K // MX32_BLOCK_K
+    sb_shape = (E, N // 32 if w_scale_32x32 else N, k_blocks)
+    if (
+        WQ.shape[2] != K
+        or K % TILE_K
+        or N % (tile_n * cluster_n)
+        or tuple(x_scale.shape) != (M, k_blocks)
+        or tuple(w_scale.shape) != sb_shape
+        or tuple(Out.shape) != (M, N // 2 if swiglu else N)
+        or (scale_out is None and Out.dtype not in _OUT_IS_F16)
+        or (
+            scale_out is not None
+            and (
+                Out.element_size() != 1
+                or scale_out.numel() != Out.numel() // MX32_BLOCK_K
+                or not scale_out.is_contiguous()
+            )
+        )
+        or psum.dtype != torch.int32
+        or tuple(psum.shape) != (E,)
+        or (
+            bias is not None
+            and (
+                tuple(bias.shape) != (E, N)
+                or bias.dtype not in _HAS_BIAS
+                or not bias.is_contiguous()
+            )
+        )
+        or not all(t.is_contiguous() for t in (XQ, WQ, x_scale, w_scale, Out, psum))
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 grouped mxfp8_32] unsupported operands: "
+            f"XQ {tuple(XQ.shape)}, WQ {tuple(WQ.shape)}, x_scale "
+            f"{tuple(x_scale.shape)}, w_scale {tuple(w_scale.shape)}, Out "
+            f"{tuple(Out.shape)} {Out.dtype}, psum {tuple(psum.shape)}, bias "
+            f"{None if bias is None else (tuple(bias.shape), bias.dtype)}, "
+            f"tile_n {tile_n}, cluster_n {cluster_n}"
+        )
+
+
+def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    psum: Tensor,
+    *,
+    bias: Tensor | None = None,
+    m_align: int = 0,
+    tile_m: int = 16,
+    tile_n: int = 1024,
+    tile_k: int = 128,
+    m_warp: int = 1,
+    n_warp: int = 4,
+    num_buffers: int = 2,
+    cluster_n: int = 1,
+    w_scale_32x32: bool = False,
+    swiglu: bool = False,
+    swiglu_limit: float = 7.0,
+    x_scale_m16k4: bool = False,
+    scale_out: Tensor | None = None,
+) -> Tensor:
+    """Run the generic (memory-bound) mxfp8_32 kernel on the contiguous psum layout.
+
+    ``XQ``, ``x_scale`` and ``Out`` have the fixed worst-case row count; ``psum``
+    is int32 ``[E]`` with the end row of each expert, and each expert starts on
+    a multiple of ``m_align`` (``tile_m`` when 0). ``bias`` is ``[E, N]``.
+    ``x_scale_m16k4`` reads ``x_scale`` in the M16K4 layout. With ``scale_out``
+    the kernel writes ``Out`` as fp8 and its row-major e8m0 scale to ``scale_out``.
+    """
+    M, K = XQ.shape
+    E, N, _ = WQ.shape
+    k_blocks = K // MX32_BLOCK_K
+    _check_operands(
+        XQ,
+        WQ,
+        x_scale,
+        w_scale,
+        Out,
+        psum,
+        bias,
+        tile_n,
+        cluster_n,
+        w_scale_32x32,
+        swiglu,
+        scale_out,
+    )
+    if x_scale_m16k4 and (M % 16 or tile_m % 16):
+        raise RuntimeError("[FlyDSL gfx1250 grouped mxfp8_32] M16K4 scale needs M % 16")
+    if K % tile_k:
+        raise RuntimeError(f"[FlyDSL gfx1250 grouped mxfp8_32] K {K} % tile_k {tile_k}")
+    _g._lazy_import()
+    stream = _g._fx.Stream(torch.cuda.current_stream(device=XQ.device))
+    constexpr = (
+        tile_m,
+        tile_n,
+        tile_k,
+        m_warp,
+        n_warp,
+        _OUT_IS_F16.get(Out.dtype, 0),
+        int(num_buffers),
+        1,
+        int(cluster_n),
+        True,
+    )
+    x_scale_m16k4 = bool(x_scale_m16k4)
+    fuse_quant = scale_out is not None
+    specialization = constexpr + (MX32_BLOCK_K, 1, False, 0, False, x_scale_m16k4)
+    swiglu = bool(swiglu)
+    swiglu_limit = float(swiglu_limit)
+    has_bias = _HAS_BIAS[bias.dtype] if bias is not None else 0
+    m_align = 0 if m_align == tile_m else int(m_align)
+    specialization += (
+        bool(w_scale_32x32),
+        False,
+        fuse_quant,
+        E,
+        swiglu,
+        swiglu_limit,
+        m_align,
+        has_bias,
+        x_scale_m16k4,
+    )
+    _g._run_compiled(
+        _g.gemm_a8w8_launcher.lazy(),
+        _g._ptr_arg(Out),
+        _g._ptr_arg(XQ),
+        _g._ptr_arg(WQ),
+        _g._ptr_arg(x_scale),
+        _g._ptr_arg(w_scale),
+        M,
+        stream,
+        N,
+        K,
+        k_blocks,
+        K,
+        Out.stride(0),
+        *constexpr,
+        MX32_BLOCK_K,
+        1,
+        False,  # batched
+        0,  # preload_ks
+        1,  # batch
+        False,  # a_preshuffle
+        x_scale_m16k4,  # a_scale_preshuffled
+        bool(w_scale_32x32),
+        False,  # k_tail
+        _g._ptr_arg(scale_out if fuse_quant else Out),
+        _g._ptr_arg(psum),
+        _g._ptr_arg(bias if bias is not None else psum),
+        fuse_quant,
+        E,  # grouped
+        swiglu,
+        swiglu_limit,
+        m_align,
+        has_bias,
+        x_scale_m16k4,  # a_scale_m16
+        specialization_key=specialization,
+    )
+    return Out
+
+
+def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    psum: Tensor,
+    *,
+    bias: Tensor | None = None,
+    m_align: int = 0,
+    tile_m: int = 256,
+    tile_n: int = 256,
+    num_buffers: int = 4,
+    cluster_n: int = 4,
+    w_scale_32x32: bool = False,
+    swiglu: bool = False,
+    swiglu_limit: float = 7.0,
+) -> Tensor:
+    """Run the compute-bound mxfp8_32 kernel on the contiguous psum layout.
+
+    ``XQ``, ``x_scale`` and ``Out`` have the fixed worst-case row count; ``psum``
+    is int32 ``[E]`` with the end row of each expert, and each expert starts on
+    a multiple of ``m_align`` (``tile_m`` when 0). ``bias`` is ``[E, N]``.
+    """
+    M, K = XQ.shape
+    E, N, _ = WQ.shape
+    k_blocks = K // MX32_BLOCK_K
+    num_k_tiles = K // TILE_K
+    k_pair = _g.compute_kernel_k_pair(num_buffers, tile_n)
+    _check_operands(
+        XQ,
+        WQ,
+        x_scale,
+        w_scale,
+        Out,
+        psum,
+        bias,
+        tile_n,
+        cluster_n,
+        w_scale_32x32,
+        swiglu,
+    )
+    if K < 512 or num_k_tiles % k_pair:
+        raise RuntimeError(
+            f"[FlyDSL gfx1250 grouped mxfp8_32] K {K} needs 512 or more and whole "
+            f"groups of {k_pair} K tiles"
+        )
+    has_bias = _HAS_BIAS[bias.dtype] if bias is not None else 0
+    m_align = 0 if m_align == tile_m else int(m_align)
+    _g._lazy_import()
+    stream = _g._fx.Stream(torch.cuda.current_stream(device=XQ.device))
+    use_cluster = cluster_n > 1
+    specialization = (
+        tile_m,
+        tile_n,
+        TILE_K,
+        2,
+        2,
+        _OUT_IS_F16[Out.dtype],
+        int(num_buffers),
+        use_cluster,
+        int(cluster_n),
+        True,
+        MX32_BLOCK_K,
+        1,
+        False,
+        1,
+        False,
+        False,
+        _g.compute_kernel_k_tiles_class(num_k_tiles),
+        bool(w_scale_32x32),
+        False,
+    )
+    _g._run_compiled(
+        _g._gemm_a8w8_compute_bound_launcher.lazy(),
+        _g._ptr_arg(Out),
+        _g._ptr_arg(XQ),
+        _g._ptr_arg(WQ),
+        _g._ptr_arg(x_scale),
+        _g._ptr_arg(w_scale),
+        M,
+        stream,
+        N,
+        K,
+        k_blocks,
+        K,
+        Out.stride(0),
+        _g._ptr_arg(Out),  # arg_out, not read
+        1,
+        _g._ptr_arg(psum),
+        _g._ptr_arg(bias if bias is not None else psum),
+        *specialization,
+        1,  # batch
+        False,  # fuse_quant_out
+        E,  # grouped
+        bool(swiglu),
+        float(swiglu_limit),
+        m_align,
+        has_bias,
+        specialization_key=specialization
+        + (False, E, bool(swiglu), float(swiglu_limit), m_align, has_bias),
+    )
+    return Out
+
+
+# (tile_m, tile_n, num_buffers) that the compute-bound kernel has, with 2x2 waves.
+_COMPUTE_PROFILES = {(256, 256, 4), (256, 256, 2), (128, 128, 4), (128, 256, 4)}
+
+
+def flydsl_grouped_gemm_a8w8_masked(
+    out: Tensor,
+    a: Tensor,
+    w: Tensor,
+    a_scale: Tensor,
+    w_scale: Tensor,
+    psum: Tensor,
+    *,
+    n_experts: int,
+    contiguous_m: int,
+    N: int,
+    K: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int = 128,
+    m_warp: int = 1,
+    n_warp: int = 4,
+    num_buffers: int = 2,
+    cluster_n: int = 1,
+    swiglu: bool = False,
+    swiglu_limit: float = 7.0,
+    bias: Tensor | None = None,
+    m_align: int = 0,
+    a_scale_m16k4: bool = False,
+    scale_out: Tensor | None = None,
+) -> Tensor:
+    """One GEMM of the grouped MoE with FP8 activations and MXFP8 weights.
+
+    The operands are those of the grouped MoE pipeline: ``a`` is ``contiguous_m``
+    rows of K fp8 bytes with a ``[contiguous_m, K // 32]`` e8m0 scale (row-major,
+    or the layout of the MoE quant kernels with ``a_scale_m16k4``), ``w`` is
+    ``[n_experts, N, K]`` fp8 from ``moe_shuffle_weight``, ``w_scale`` its
+    ``moe_shuffle_scale`` bytes, ``psum`` the end row of each expert. With
+    ``swiglu`` the output has ``N // 2`` columns. With ``scale_out`` the output
+    is fp8 and ``scale_out`` gets its row-major e8m0 scale; only the tiles of
+    ``grouped_a8w8_fuses_quant`` have this. 2x2 waves select the compute-bound
+    kernel, other wave grids the generic kernel.
+    """
+    out2 = out.view(contiguous_m, -1)
+    XQ = a.view(contiguous_m, K)
+    WQ = w.view(n_experts, N, K)
+    compute = (m_warp, n_warp) == (2, 2)
+    if a_scale_m16k4 and (compute or tile_m > _SMALL_TILE_M):
+        a_scale = m16k4_scale_to_row_major(a_scale, contiguous_m, K)
+        a_scale_m16k4 = False
+    x_scale = a_scale.view(contiguous_m, K // MX32_BLOCK_K)
+    ws = w_scale.view(n_experts, N, K // MX32_BLOCK_K)
+    cluster_n = max(1, int(cluster_n))
+    kw = {
+        "bias": bias,
+        "m_align": m_align,
+        "swiglu": swiglu,
+        "swiglu_limit": swiglu_limit,
+    }
+    if compute:
+        if scale_out is not None:
+            raise ValueError(
+                "[FlyDSL gfx1250 grouped mxfp8_32] the compute-bound kernel does "
+                "not quantize its output"
+            )
+        if (tile_m, tile_n, num_buffers) not in _COMPUTE_PROFILES or tile_k != TILE_K:
+            raise ValueError(
+                f"[FlyDSL gfx1250 grouped mxfp8_32] no compute-bound kernel for tile "
+                f"{tile_m}x{tile_n}x{tile_k} with {num_buffers} buffers"
+            )
+        run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
+            XQ,
+            WQ,
+            x_scale,
+            ws,
+            out2,
+            psum,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            num_buffers=num_buffers,
+            cluster_n=cluster_n,
+            **kw,
+        )
+    else:
+        run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
+            XQ,
+            WQ,
+            x_scale,
+            ws,
+            out2,
+            psum,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            tile_k=tile_k,
+            m_warp=m_warp,
+            n_warp=n_warp,
+            num_buffers=num_buffers,
+            cluster_n=cluster_n,
+            x_scale_m16k4=a_scale_m16k4,
+            scale_out=(None if scale_out is None else scale_out.view(contiguous_m, -1)),
+            **kw,
+        )
+    return out
