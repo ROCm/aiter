@@ -21,10 +21,12 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     fclamp_f32,
     flush_lds_store,
     fmin_f32,
+    fused_silu_swiglu_elem,
     gemm_a8w8_k_pipe_valid,
     gemm_a8w8_pipelined_valid,
     gemm_a8w8_use_quadrant,
     get_flush_lds_size,
+    grouped_tile_owner,
     lds_load_b128_raw,
     make_lds_copy_ops,
     pipeline_fence,
@@ -138,6 +140,11 @@ def build_gemm_a8w8_task(
     a_scale_preshuffled: Constexpr[bool] = False,
     b_scale_32x32: Constexpr[bool] = False,
     k_tail: Constexpr[bool] = False,
+    grouped: Constexpr[int] = 0,
+    swiglu: Constexpr[bool] = False,
+    m_align: Constexpr[int] = 0,
+    has_bias: Constexpr[int] = 0,
+    a_scale_m16: Constexpr[bool] = False,
     fuse_quant_out: Constexpr[bool] = False,
     k_pipe: Constexpr[int] = 0,
     b_nt: Constexpr[bool] = False,
@@ -177,6 +184,12 @@ def build_gemm_a8w8_task(
         raise ValueError("gate_up needs non-batched MXFP8 output and tile_n % 64 == 0")
     if swiglu_oai and not (gate_up and swiglu_limit > 0):
         raise ValueError("swiglu_oai needs gate_up and a positive swiglu_limit")
+    # The grouped epilogue quantizes whole groups of 32 output columns, and
+    # a SwiGLU pair halves the output width, so it needs 64.
+    if swiglu and not (fuse_quant_out and tile_n % 64 == 0):
+        raise ValueError(
+            "[FlyDSL gfx1250] swiglu needs fuse_quant_out and tile_n % 64 == 0"
+        )
     # fuse_act_mul: B is a gate_up weight [2*I, K] laid out [gate; up]. Each
     # CTA's tile_n B rows are gathered as tile_n/64 blocks of [32 gate rows,
     # the 32 matching up rows] (one nested TDM view, no weight reorder).
@@ -192,8 +205,38 @@ def build_gemm_a8w8_task(
         )
     mx32 = is_mxscale and block_size == 32
     mx128 = is_mxscale and block_size == 128
+    # grouped: a MoE GEMM of `grouped` experts. A, its scale and C are [M, ...]
+    # in the contiguous psum layout: arg_psum is int32 [experts] with the end row
+    # of each expert, and an expert starts on a multiple of m_align (tile_m when
+    # 0). B and its scale are [experts, ...]. M is the fixed worst-case row count.
+    # has_bias: arg_bias is [experts, N] (1 bf16, 2 fp32, 3 fp16), added before
+    # the activation.
+    # swiglu: C is [M, N // 2], the gpt-oss SwiGLU of the column pairs
+    # (gate, up) of the GEMM result.
+    if swiglu and not grouped:
+        raise ValueError("[FlyDSL gfx1250] swiglu needs the grouped path")
+    if has_bias not in (0, 1, 2, 3) or (has_bias and not grouped):
+        raise ValueError("[FlyDSL gfx1250] has_bias is 0..3 and needs grouped")
+    if m_align and (not grouped or m_align % tile_m):
+        raise ValueError(
+            "[FlyDSL gfx1250] m_align needs grouped and a multiple of tile_m"
+        )
+    if grouped and not (
+        mx32 and split_k == 1 and cluster_m == 1 and not (batched or a_preshuffle)
+    ):
+        raise ValueError(
+            "[FlyDSL gfx1250] grouped needs mxfp8_32, split_k==1, cluster_m==1 "
+            "and a row-major A"
+        )
     if a_scale_preshuffled and not mx32:
         raise ValueError("a_scale_preshuffled is supported only for mxfp8_32")
+    # a_scale_m16: the preshuffled A scale has groups of 16 rows,
+    # [M/16, K/128, 16, 4], which is what the MoE quant kernels write.
+    if a_scale_m16 and not (a_scale_preshuffled and tile_m % 16 == 0):
+        raise ValueError(
+            "[FlyDSL gfx1250] a_scale_m16 needs a_scale_preshuffled and tile_m % 16 == 0"
+        )
+    SA_GRP = 16 if a_scale_m16 else 32
     # b_scale_32x32: B scale is the raw row-major [N/32, K/32] 32x32 block
     # scale (one e8m0 per 32x32 weight block) instead of the n32k4-shuffled
     # [N, K/32] 1x32 one. A 32x32 block is a 1x32 scale repeated over its 32
@@ -307,7 +350,7 @@ def build_gemm_a8w8_task(
     sa_m_major = batched  # batched A-scale is [M, B, K//128]
     SA_SHAPE = (
         (
-            (max(1, tile_m // 32), tile_k)
+            (max(1, tile_m // SA_GRP), tile_k * SA_GRP // 32)
             if a_scale_preshuffled
             else (tile_m, tile_k // 32)
         )
@@ -353,8 +396,13 @@ def build_gemm_a8w8_task(
     # The batched fast path pairs 16-column WMMA tiles. Gate/up needs
     # activation before quantization, and only the LDS path honors a custom
     # cache policy for both the values and their scales.
+    # The grouped path stages C for its bias and SwiGLU, so it keeps the LDS quant.
     acc_quant = (
-        fuse_quant_out and batched and not c_cache_modifier and wmma_n_rep % 2 == 0
+        fuse_quant_out
+        and batched
+        and not c_cache_modifier
+        and wmma_n_rep % 2 == 0
+        and not grouped
     )
     acc_act_mul = fuse_act_mul and not c_cache_modifier and wmma_n_rep % 4 == 0
     # After the input fence, stage C at the tail and reuse the head for flush.
@@ -372,7 +420,7 @@ def build_gemm_a8w8_task(
     assert C_OFF >= FLUSH_BYTES
     # The accumulator quant's e4m3 rows (tile_n + 16 bytes) and e8m0 bytes fit
     # in the bf16 C slot.
-    assert not fuse_quant_out or tile_m * (tile_n + 16 + tile_n // 32) <= C_STORE_B
+    assert not acc_quant or tile_m * (tile_n + 16 + tile_n // 32) <= C_STORE_B
     # The compile target, not the host: AOT cross-compiles these gfx1250
     # kernels under FLYDSL_GPU_ARCH, which get_rocm_arch() honours.
     arch = get_rocm_arch().split(":", 1)[0]
@@ -401,6 +449,8 @@ def build_gemm_a8w8_task(
         + (f"_pre{preload_ks}" if preload else "")
         + ("_apre" if a_preshuffle else "")
         + ("_aspre" if a_scale_preshuffled else "")
+        + ("16" if a_scale_m16 else "")
+        + ("_fq" if fuse_quant_out and grouped else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
         + (f"_pd{k_pipe}" if k_pipe else "")
@@ -414,6 +464,10 @@ def build_gemm_a8w8_task(
             if fuse_act_mul
             else ""
         )
+        + (f"_grp{grouped}" if grouped else "")
+        + (f"_ma{m_align}" if m_align else "")
+        + ({0: "", 1: "_bias", 2: "_biasf32", 3: "_biasf16"}[has_bias])
+        + (f"_swiglu{swiglu_limit:g}" if swiglu else "")
     )
 
     task_decorator = (
@@ -423,8 +477,7 @@ def build_gemm_a8w8_task(
     )
     tile_index_type = fx.Int32 if inline_task else Constexpr[int]
 
-    @task_decorator
-    def kernel_gemm_a8w8(
+    def _run_tile(
         arg_c: fx.Pointer,
         arg_a: fx.Pointer,
         arg_b: fx.Pointer,
@@ -440,6 +493,9 @@ def build_gemm_a8w8_task(
         tile_id_m: tile_index_type,
         tile_id_n: tile_index_type,
         tile_id_z: tile_index_type,
+        arg_bias_k: fx.Pointer,
+        grp_expert,
+        grp_rows,
     ):
         if const_expr(use_ipf):
             prefetch_kernel_code(num_waves)
@@ -474,14 +530,19 @@ def build_gemm_a8w8_task(
             a_mask, b_mask = 0, 0
         blk_m = bid_x * tile_m
         blk_n = bid_y * tile_n
+        mn_oob = i32_m - blk_m  # valid M rows (A / C, and mx128's per-row A-scale)
+        if const_expr(grouped):
+            # M tiles are on grid z, so that the tiles past the last row run last.
+            grp64 = fx.Int64(grp_expert)
+            blk_m = bid_z * tile_m
+            mn_oob = grp_rows
         blk_m64 = fx.Int64(blk_m)
         blk_n64 = fx.Int64(blk_n)
-        mn_oob = i32_m - blk_m  # valid M rows (A / C, and mx128's per-row A-scale)
         a_oob = (mn_oob + 1) >> 1 if const_expr(a_preshuffle) else mn_oob
         nb_oob = stride_ask64 = sa_oob = None
         if const_expr(mx32):
             sa_oob = (
-                (i32_m + 31) // 32 - blk_m // 32
+                (i32_m + SA_GRP - 1) // SA_GRP - blk_m // SA_GRP
                 if const_expr(a_scale_preshuffled)
                 else mn_oob
             )
@@ -530,6 +591,8 @@ def build_gemm_a8w8_task(
         if const_expr(batched):
             a_off0 = a_off0 + bz64 * k64
             b_off0 = b_off0 + bz64 * fx.Int64(i32_n) * k64
+        if const_expr(grouped):
+            b_off0 = b_off0 + grp64 * fx.Int64(i32_n) * k64
 
         W_A, W_B = 0, 1
         # A spans the whole K like the scales do. Its LDS row pads once per
@@ -625,8 +688,14 @@ def build_gemm_a8w8_task(
             # i32_k // 128 for mx128, split-k base included.
             if const_expr(mx32):
                 if const_expr(a_scale_preshuffled):
-                    sa_off0 = blk_m64 // 32 * k64
-                    gSA = _gv(arg_scale_a, sa_off0, (sa_oob, i32_k), (k64, 1))
+                    sa_row64 = k64 * SA_GRP // 32
+                    sa_off0 = blk_m64 // SA_GRP * sa_row64
+                    gSA = _gv(
+                        arg_scale_a,
+                        sa_off0,
+                        (sa_oob, i32_k * SA_GRP // 32),
+                        (sa_row64, 1),
+                    )
                 else:
                     sa_off0 = blk_m64 * stride_ask64
                     if const_expr(batched):
@@ -645,6 +714,8 @@ def build_gemm_a8w8_task(
                     sb_off0 = blk_n64 // 32 * sb_row
                 if const_expr(batched):
                     sb_off0 = sb_off0 + bz64 * (fx.Int64(i32_n) // 32) * sb_row
+                if const_expr(grouped):
+                    sb_off0 = sb_off0 + grp64 * (fx.Int64(i32_n) // 32) * sb_row
                 sb_k = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
                 if const_expr(fuse_act_mul):
                     # 32-row scale rows in LDS: [gate blk, up blk] per 64 rows
@@ -833,9 +904,13 @@ def build_gemm_a8w8_task(
                 # blocks occupy the low/high lane halves of the same VGPR.
                 row = wmb + wm * 32 + lane
             if const_expr(a_scale_preshuffled):
-                if const_expr(tile_m < 32):
-                    row = row + blk_m % 32
-                word = (row // 32) * SC_WORDS + ks * 32 + (row % 32)
+                if const_expr(tile_m < SA_GRP):
+                    row = row + blk_m % SA_GRP
+                word = (
+                    (row // SA_GRP) * (SC_WORDS * SA_GRP // 32)
+                    + ks * SA_GRP
+                    + (row % SA_GRP)
+                )
             else:
                 word = row * (tile_k // 128) + ks
             return lds_load_b32(buf, SA_OFF + word * 4)[0]
@@ -1561,6 +1636,16 @@ def build_gemm_a8w8_task(
         if const_expr(not is_mxscale):
             accs = epilogue_apply_ptpc_scale(scale_regs)
         c_base_ptr = base_ptr + C_OFF
+        if const_expr(has_bias):
+            bias_elem = {1: T.bf16, 2: T.f32, 3: T.f16}[has_bias]
+            bias_map = fx.recast_iter(
+                fx.PointerType.get(
+                    elem_ty=bias_elem,
+                    address_space=fx.AddressSpace.Global,
+                    alignment=4 if has_bias == 2 else 2,
+                ),
+                arg_bias_k,
+            )
 
         def _hand_lds_to_tdm():
             # Barrier that hands the staged epilogue bytes on. When a TDM store
@@ -1571,16 +1656,49 @@ def build_gemm_a8w8_task(
             workgroup_barrier(use_cluster=False)
 
         def _stage_c_tile():
-            # Write the [tile_m, tile_n] C tile to LDS as out_cls.
+            # Write the C tile to LDS as out_cls, with the bias and the SwiGLU
+            # of the grouped path.
             for wm in range_constexpr(wmma_m_rep):
                 row_rel = wmb + wm * 16 + lane16
                 for wn in range_constexpr(wmma_n_rep):
                     col_rel = wnb + wn * 16 + kgrp * 8
-                    h = accs[wm * wmma_n_rep + wn].to(out_cls)
-                    fx.ptr_store(
-                        h.bitcast(fx.Int8),
-                        c_base_ptr + (row_rel * C_LDS_ROW + col_rel) * c_bytes,
-                    )
+                    if const_expr(has_bias):
+                        bias_vals = Vec(
+                            fx.ptr_load(
+                                bias_map + grp_expert * i32_n + blk_n + col_rel,
+                                result_type=T.vec(8, bias_elem),
+                            )
+                        )
+                        if const_expr(has_bias != 2):
+                            bias_vals = bias_vals.to(fx.Float32)
+                        accs[wm * wmma_n_rep + wn] = (
+                            Vec(accs[wm * wmma_n_rep + wn]) + bias_vals
+                        )
+                    if const_expr(swiglu):
+                        acc = accs[wm * wmma_n_rep + wn]
+                        h = Vec.from_elements(
+                            [
+                                fused_silu_swiglu_elem(
+                                    acc[2 * p],
+                                    acc[2 * p + 1],
+                                    swiglu=True,
+                                    limit_f32=fx.Float32(swiglu_limit),
+                                    neg_limit_f32=fx.Float32(-swiglu_limit),
+                                )
+                                for p in range_constexpr(4)
+                            ],
+                            fx.Float32,
+                        ).to(out_cls)
+                        fx.ptr_store(
+                            h.bitcast(fx.Int8),
+                            c_base_ptr + (row_rel * C_LDS_ROW + col_rel // 2) * c_bytes,
+                        )
+                    else:
+                        h = accs[wm * wmma_n_rep + wn].to(out_cls)
+                        fx.ptr_store(
+                            h.bitcast(fx.Int8),
+                            c_base_ptr + (row_rel * C_LDS_ROW + col_rel) * c_bytes,
+                        )
             _hand_lds_to_tdm()
 
         if const_expr(fuse_quant_out):
@@ -1617,7 +1735,9 @@ def build_gemm_a8w8_task(
                 rocdl.s_wait_tensorcnt(0)
 
         if const_expr(fuse_quant_out and not fuse_act_mul):
-            width_divisor = 2 if gate_up else 1
+            # gate_up and swiglu both emit one value for each gate/up pair,
+            # so either halves the output width.
+            width_divisor = 2 if (gate_up or swiglu) else 1
             GN = tile_n // (32 * width_divisor)
             n32_64 = fx.Int64(i32_n) // 32
             sbase_blk = (
@@ -1756,7 +1876,11 @@ def build_gemm_a8w8_task(
             if const_expr(split_k > 1):
                 c_off_rt = c_off_rt + fx.Int64(bid_z) * fx.Int64(i32_m) * ldc64
             C_TILE = (tile_m, C_LDS_ROW)
-            gtC = _gv(gC_base, c_off_rt, (mn_oob, tile_n), (ldc64, 1))
+            c_cols = tile_n
+            if const_expr(swiglu):
+                c_off_rt = blk_m64 * ldc64 + blk_n64 // 2
+                c_cols = tile_n // 2
+            gtC = _gv(gC_base, c_off_rt, (mn_oob, c_cols), (ldc64, 1))
             atomC, coordC = fx.rocdl.cdna5.make_tiled_tdm_atom(
                 fx.rocdl.TensorStore(cache_modifier=c_cache_modifier),
                 gtC,
@@ -1940,6 +2064,58 @@ def build_gemm_a8w8_task(
         if const_expr(inline_task):
             workgroup_barrier(use_cluster=False)
 
+    @task_decorator
+    def kernel_gemm_a8w8(
+        arg_c: fx.Pointer,
+        arg_a: fx.Pointer,
+        arg_b: fx.Pointer,
+        arg_scale_a: fx.Pointer,
+        arg_scale_b: fx.Pointer,
+        i32_m: fx.Int32,
+        i32_n: fx.Int32,
+        i32_k: fx.Int32,
+        i32_stride_ascale_k: fx.Int32,
+        i32_lda: fx.Int32,
+        i32_ldc: fx.Int32,
+        arg_scale_out_k: fx.Pointer,
+        tile_id_m: tile_index_type,
+        tile_id_n: tile_index_type,
+        tile_id_z: tile_index_type,
+        arg_bias_k: fx.Pointer = _NULL_SCALE_PTR,
+        arg_psum_k: fx.Pointer = _NULL_SCALE_PTR,
+    ):
+        tile_args = (
+            arg_c,
+            arg_a,
+            arg_b,
+            arg_scale_a,
+            arg_scale_b,
+            i32_m,
+            i32_n,
+            i32_k,
+            i32_stride_ascale_k,
+            i32_lda,
+            i32_ldc,
+            arg_scale_out_k,
+            tile_id_m,
+            tile_id_n,
+            tile_id_z,
+            arg_bias_k,
+        )
+        if const_expr(grouped):
+            # The M grid is the fixed worst case; a tile with no rows ends here.
+            if const_expr(inline_task):
+                tile_z = fx.Int32(tile_id_z)
+            else:
+                tile_z = fx.Int32(fx.block_idx.z)
+            grp_expert, grp_rows = grouped_tile_owner(
+                arg_psum_k, tile_z * tile_m, grouped, m_align, WAVE
+            )
+            if grp_rows > 0:
+                _run_tile(*tile_args, grp_expert, grp_rows)
+        else:
+            _run_tile(*tile_args, None, None)
+
     return kernel_gemm_a8w8, block, kernel_name, {"arena": ARENA_B}
 
 
@@ -1986,6 +2162,13 @@ def launch_gemm_a8w8(
     fuse_act_mul: Constexpr[bool] = False,
     act_limit: Constexpr[float] = 0.0,
     pipelined: Constexpr[int] = 0,
+    arg_psum: fx.Pointer = _NULL_SCALE_PTR,
+    arg_bias: fx.Pointer = _NULL_SCALE_PTR,
+    grouped: Constexpr[int] = 0,
+    swiglu: Constexpr[bool] = False,
+    m_align: Constexpr[int] = 0,
+    has_bias: Constexpr[int] = 0,
+    a_scale_m16: Constexpr[bool] = False,
 ):
     kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(
         tile_m=tile_m,
@@ -2015,6 +2198,11 @@ def launch_gemm_a8w8(
         fuse_act_mul=fuse_act_mul,
         act_limit=act_limit,
         pipelined=pipelined,
+        grouped=grouped,
+        swiglu=swiglu,
+        m_align=m_align,
+        has_bias=has_bias,
+        a_scale_m16=a_scale_m16,
     )
     use_cluster = cluster_m > 1 or cluster_n > 1
     gx = (i32_m + (tile_m - 1)) // tile_m
@@ -2038,11 +2226,15 @@ def launch_gemm_a8w8(
         0,
         0,
         0,
+        arg_bias,
+        arg_psum,
         value_attrs={
             "rocdl.cluster_dims": f"{cluster_m},{cluster_n},1" if use_cluster else None
         },
     ).launch(
-        grid=(gx, gy, batch if batched else split_k),  # batched pins split_k==1
+        grid=(
+            (1, gy, gx) if grouped else (gx, gy, batch if batched else split_k)
+        ),  # batched pins split_k==1
         block=(block, 1, 1),
         stream=stream,
         cluster=cluster_arg,
