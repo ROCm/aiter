@@ -45,6 +45,9 @@ SEED = 123
 # rel_l2 gate vs the torch reference (pass: rel_l2 <= 0.1, as op_tests/multigpu_tests/
 # test_mega_moe_v2.py), for every comm format: fp8 / bf16 comm, MXFP8 all-reduce second hop
 RTOL = 0.10
+# the small chain (forward_small) vs torch with the chain's activation rounding: batch and
+# worst row
+SMALL_RTOL = 0.02
 GRAPH_CALLS, PERF_ITERS, PERF_WARMUP = 10, 20, 3
 
 QUANT_TYPE = aiter.QuantType.per_1x32
@@ -172,6 +175,38 @@ def _quant_mxfp8(w):
     return q.view(N, K), (e + 127).to(torch.uint8).view(dtypes.fp8_e8m0)
 
 
+def _e8m0_f32(e):
+    return torch.ldexp(torch.ones_like(e, dtype=torch.float32), e - 127)
+
+
+def even_mxfp4(y):
+    """The small chain's MXFP4 activation quant, dequantized, per 32 columns: the even e8m0
+    (amax's exponent plus half an e2m1 ulp, minus 2, at least 1), then round to nearest even
+    onto the e2m1 grid, saturating at 6."""
+    g = y.view(*y.shape[:-1], -1, 32)
+    amax = g.abs().amax(-1, keepdim=True)
+    s = _e8m0_f32(((amax.view(torch.int32) - 0xE00000) >> 23).clamp(min=1))
+    q = (g / s).abs().clamp(max=6.0).contiguous()
+    edges = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=y.device)
+    up = torch.tensor([0, 1, 0, 1, 0, 1, 0], device=y.device, dtype=torch.bool)
+    idx = torch.searchsorted(edges, q)
+    at = idx.clamp(max=6)
+    idx = idx + ((idx < 7) & (q == edges[at]) & up[at]).long()  # ties to the even code
+    grid = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=y.device)
+    return (grid[idx] * torch.sign(g) * s).view_as(y)
+
+
+def even_mxfp8(y):
+    """The small chain's MXFP8 activation quant, dequantized, per 32 columns: e8m0 =
+    ceil_pow2(amax / 448) (at least 1), the values to e4m3 (saturating)."""
+    g = y.view(*y.shape[:-1], -1, 32)
+    u = (g.abs().amax(-1, keepdim=True) / 448.0).view(torch.int32)
+    e = (u >> 23) & 255
+    s = _e8m0_f32(torch.where(((u & 0x7FFFFF) != 0) & (e < 255), e + 1, e).clamp(min=1))
+    q = (g / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+    return (q * s).view_as(y)
+
+
 def build_shared(shape: ModelShape, wt: Weights, ctx: Ctx, seed: int) -> Weights:
     """The shared expert (the last one) as MXFP8, this rank's inter slice: the layer's
     tensors (shuffle_weight_mega_fp8 + e8m0_shuffle) and the torch reference's [1, ...]
@@ -231,10 +266,13 @@ def route(rows, shape: ModelShape, kind: str, gen: torch.Generator, device):
 
 
 @torch.no_grad()
-def torch_partial(shape, wt: Weights, x, w, ids, a16=False):
-    """a16: bf16 activations (a16w4) instead of MXFP4 ones"""
+def torch_partial(shape, wt: Weights, x, w, ids, a16=False, act=None):
+    """a16: bf16 activations (a16w4) instead of MXFP4 ones; act: the activations (x and the
+    hidden one) through this quant-dequant instead (the small chain's rounding)"""
     beta = situ(shape) or (1.0, 1.0)
     quant = aiter.get_torch_quant(QUANT_TYPE)
+    if act is not None:
+        a16, x = True, act(x.float()).to(x.dtype)
     a1, a1s = (x, None) if a16 else quant(x, quant_dtype=FP4)
     out1 = torch_moe_stage1(
         a1,
@@ -242,7 +280,7 @@ def torch_partial(shape, wt: Weights, x, w, ids, a16=False):
         wt.w2_ref,
         w,
         ids,
-        dtype=dtypes.bf16,
+        dtype=torch.float32 if act is not None else dtypes.bf16,
         activation=shape.act,
         quant_type=QUANT_TYPE,
         a1_scale=a1s,
@@ -253,6 +291,8 @@ def torch_partial(shape, wt: Weights, x, w, ids, a16=False):
         situ_beta=beta[0],
         situ_linear_beta=beta[1],
     )
+    if act is not None:
+        out1 = act(out1)
     a2, a2s = (out1, None) if a16 else quant(out1, quant_dtype=FP4)
     return torch_moe_stage2(
         a2.view(x.shape[0], w.shape[1], -1),
@@ -861,15 +901,28 @@ def case_small(shape, wt, ctx, S):
         w = (w / w.sum(dim=-1, keepdim=True) * 2.0).contiguous()
         ids = ids.to(torch.int32).contiguous()
         one, zero = torch.ones_like(w[:, :1]), torch.zeros_like(ids[:, :1])
-        ref = torch_partial(shape, rt, x, w, ids)
-        # (the shared expert reads MXFP8 activations: the bf16-activation reference)
-        ref = ref + torch_partial(shape, sh, x, one, zero, a16=True)
+        # the chain's own activation rounding on both sides (MXFP4 routed, MXFP8 shared)
+        ref = torch_partial(shape, rt, x, w, ids, act=even_mxfp4)
+        ref = ref + torch_partial(shape, sh, x, one, zero, act=even_mxfp8)
         y = MegaMoeTP.forward_small(x, *routed, small, 2.0)
         torch.cuda.synchronize()
         e = rel_l2(y, ref)
-        if not e <= RTOL:
-            raise CaseFailure(f"rows={rows}: rel_l2={e:.4f} > {RTOL}")
+        # (the worst row too: one bad row of many hides in the batch norm)
+        row = (y.float() - ref).norm(dim=1) / ref.norm(dim=1)
+        e_row = _rank_max(row.max().item())
+        if not (e <= SMALL_RTOL and e_row <= SMALL_RTOL):
+            raise CaseFailure(f"rows={rows}: rel_l2={e:.4f}, worst row {e_row:.4f}")
         worst = max(worst, e)
+        # pad rows (num_valid_rows): not read, returned as zeros; the valid rows as without them
+        nv = rows - 3
+        x_pad = x.clone()
+        x_pad[nv:] = float("nan")
+        valid = torch.tensor([nv], dtype=torch.int32, device=dev)
+        y_pad = MegaMoeTP.forward_small(x_pad, *routed, small, 2.0, valid)
+        torch.cuda.synchronize()
+        bad = int((y_pad[nv:] != 0).any()) + int(not torch.equal(y_pad[:nv], y[:nv]))
+        if _rank_max(bad):
+            raise CaseFailure(f"rows={rows}: num_valid_rows={nv} changed the output")
     fs = MegaMoeTP.forward_small
     expect_raise(lambda: fs(x.float(), *routed, small), "fp32 hidden states")
     expect_raise(lambda: fs(x[:7], *routed, small), "7 rows")
