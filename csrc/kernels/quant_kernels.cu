@@ -1748,6 +1748,113 @@ __global__ void smooth_per_token_scaled_quant_kernel(DTYPE_O* __restrict__ out,
     }
 }
 
+// Short-row tier of smooth_per_token_scaled_quant for cols == 64: the rows sit side by side
+// inside a wave instead of one row per thread group. A row is 8 vectors of 8 elements, so it
+// takes 8 lanes: thread t of group g handles vector t % 8 of row g * (block_size / 8) + t / 8
+// (8 rows a 64-lane wave, block_size / 8 rows a group) and a thread group has no row loop.
+// Everything a row needs is per lane: its row index, its map id (one dword load of its own),
+// the offsets of its input row, smooth scale row and output row, its scale index. The row
+// maximum is the first three DPP steps of the wave reduce, which stay inside an 8-lane segment,
+// so there is no LDS, no barrier and no cross-wave step.
+//
+// The bytes are those of smooth_per_token_scaled_quant_kernel<..., 8, false, has_map, false>:
+// the same loads, the same product and running max per thread in the same element order
+// (the loop of smooth_data_to_per_row_scale), the same scale and the same store_vector. Only the
+// order in which the 8 thread partials of a row are combined differs; a partial is never NaN (it
+// is a maxnum chain that starts from kAmaxFloor over products, and a product is never a
+// signaling NaN) and never below kAmaxFloor, so every order gives the same maximum.
+//
+// Lanes whose row is past the end leave at once (a row's 8 lanes together, a wave without rows
+// as a whole). A row whose map id is negative, which the one-row kernel skips, is a lane mask: its
+// smooth scale offset is forced past the buffer's range, so that load reads zeros, and its stores
+// are not issued. The host function only launches this kernel when every offset fits the 32-bit
+// buffer offset (see smooth_per_token_scaled_quant).
+template <typename DTYPE_I, typename DTYPE_O, int block_size, bool has_smscale_map = false>
+__global__ void __launch_bounds__(block_size)
+smooth_per_token_scaled_quant_rows64_kernel(DTYPE_O* __restrict__ out,
+                                            float* __restrict__ scale,
+                                            DTYPE_I const* __restrict__ input,
+                                            float const* __restrict__ smooth_scale,
+                                            int const* __restrict__ smooth_scale_map,
+                                            const int32_t rows,
+                                            const int32_t input_dim1,
+                                            const int32_t input_stride0_cols,
+                                            const int32_t input_stride1_cols,
+                                            const int32_t out_stride0_cols,
+                                            const int32_t out_stride1_cols,
+                                            const uint32_t out_row_stride0,
+                                            const uint32_t out_row_stride1,
+                                            const uint32_t input_bytes,
+                                            const uint32_t smooth_scale_bytes,
+                                            const uint32_t out_bytes)
+{
+    static_assert(std::is_same_v<DTYPE_O, opus::fp8_t> || std::is_same_v<DTYPE_O, opus::i8_t>);
+    static constexpr int32_t cols      = 64;
+    static constexpr int32_t vec_size  = 8;
+    static constexpr int32_t row_lanes = cols / vec_size;
+    static_assert(block_size % row_lanes == 0);
+    using vec_i = opus::vector_t<DTYPE_I, vec_size>;
+    using vec_f = opus::vector_t<float, vec_size>;
+    // An element offset whose byte offset is 2^31: past the smooth scale buffer (the host keeps
+    // every buffer at 2^31 bytes or less), and still past it with a vector's own offsets added.
+    static constexpr int32_t oob_s = static_cast<int32_t>(0x80000000u / sizeof(float));
+    const float inverted_DTYPE_MAX = (1. / static_cast<float>(opus::finfo<DTYPE_O>::max()));
+
+    const uint32_t row = blockIdx.x * (block_size / row_lanes) + threadIdx.x / row_lanes;
+    const int32_t vec  = threadIdx.x % row_lanes;
+
+    int32_t smscale_map_idx = 0;
+    if constexpr(has_smscale_map)
+    {
+        // Rows past the end read 0 here and leave below.
+        auto buffer_map = opus::make_gmem<int>(smooth_scale_map, rows * sizeof(int));
+        smscale_map_idx = buffer_map.load(static_cast<int>(row))[0];
+    }
+    // A row's 8 lanes leave together, so the DPP steps below never read a lane that left; a wave
+    // with no row at all skips everything.
+    if(row >= static_cast<uint32_t>(rows))
+        return;
+    const bool live = smscale_map_idx >= 0;
+
+    const uint32_t idx_input_dim0 = row / static_cast<uint32_t>(input_dim1);
+    const uint32_t idx_input_dim1 = row - idx_input_dim0 * static_cast<uint32_t>(input_dim1);
+    const int32_t real_token_idx  = static_cast<int32_t>(idx_input_dim1) * input_stride1_cols +
+                                    static_cast<int32_t>(idx_input_dim0) * input_stride0_cols;
+
+    auto buffer_input = opus::make_gmem<DTYPE_I>(input, input_bytes);
+    auto buffer_s     = opus::make_gmem<float>(smooth_scale, smooth_scale_bytes);
+    const int32_t input_offset = real_token_idx * cols + vec * vec_size;
+    const int32_t s_offset     = live ? smscale_map_idx * cols + vec * vec_size : oob_s;
+    vec_i vec_input   = load_vector_nbytes<DTYPE_I, vec_size, 16, RT>(buffer_input, input_offset);
+    vec_f smscale_cur = load_vector_nbytes<float, vec_size, 16>(buffer_s, s_offset);
+
+    float absMax = aiter::kAmaxFloor;
+#pragma unroll
+    for(size_t j = 0; j < vec_size; j++)
+    {
+        smscale_cur[j] = static_cast<float>(vec_input[j]) * smscale_cur[j];
+        absMax         = max(absMax, abs(smscale_cur[j]));
+    }
+    absMax = multithread_reduce_max_dpp<row_lanes, false>(absMax);
+    const float row_scale = absMax * inverted_DTYPE_MAX;
+
+    if(live)
+    {
+        if(vec == 0)
+        {
+            const int32_t out_token_idx = static_cast<int32_t>(idx_input_dim1) * out_stride1_cols +
+                                          static_cast<int32_t>(idx_input_dim0) * out_stride0_cols;
+            scale[out_token_idx] = row_scale;
+        }
+        const float inverted_scale = __builtin_amdgcn_rcpf(row_scale);
+        const uint32_t out_offset  = idx_input_dim1 * out_row_stride1 +
+                                     idx_input_dim0 * out_row_stride0 + vec * vec_size;
+        auto buffer_o = opus::make_gmem<DTYPE_O>(out, out_bytes);
+        store_vector<DTYPE_O, float, vec_size, RT, false, WARP_SIZE, 1, DTYPE_O>(
+            buffer_o, smscale_cur, static_cast<int32_t>(out_offset), inverted_scale);
+    }
+}
+
 void static_per_tensor_quant(aiter_tensor_t& out,         // [..., d]
                              const aiter_tensor_t& input, // [..., d]
                              const aiter_tensor_t& scale) // [1]
@@ -2888,6 +2995,42 @@ void dynamic_per_group_scaled_quant_fp4(aiter_tensor_t& out,         // [..., d]
         AITER_CHECK(false, "input last dim has exceeded the maximum value ", 32 * BlockSize); \
     }
 
+// The cols == 64 tier: BLOCK_SIZE / 8 rows a thread group, one group per that many rows.
+#define SMOOTH_PER_TOKEN_SCALED_QUANT_ROWS64_KERNEL_IMPL(DTYPE_O, BLOCK_SIZE, HAS_MAP)                                 \
+    AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "quant_kernel", [&] {                                       \
+        using input_dtype = typename aiter::hip2opus<scalar_t>::type;                                                  \
+        const int64_t rows64_input_bytes = rows64_input_rows * cols * (int64_t)sizeof(input_dtype);                    \
+        if(rows64_input_bytes <= rows64_max_bytes)                                                                     \
+        {                                                                                                              \
+            dim3 const grid((rows + (BLOCK_SIZE) / 8 - 1) / ((BLOCK_SIZE) / 8));                                       \
+            aiter::smooth_per_token_scaled_quant_rows64_kernel<input_dtype, DTYPE_O, BLOCK_SIZE, HAS_MAP>              \
+                <<<grid, dim3(BLOCK_SIZE), 0, stream>>>(                                                               \
+                    reinterpret_cast<DTYPE_O*>(out.data_ptr()),                                                        \
+                    reinterpret_cast<float*>(scales.data_ptr()),                                                       \
+                    reinterpret_cast<input_dtype*>(input.data_ptr()),                                                  \
+                    reinterpret_cast<float*>(smooth_scale.data_ptr()),                                                 \
+                    smooth_scale_map_ptr,                                                                              \
+                    rows,                                                                                              \
+                    input_dim1,                                                                                        \
+                    input_stride0_cols,                                                                                \
+                    input_stride1_cols,                                                                                \
+                    out_stride0_cols,                                                                                  \
+                    out_stride1_cols,                                                                                  \
+                    static_cast<uint32_t>(out_row_stride0),                                                            \
+                    static_cast<uint32_t>(out_row_stride1),                                                            \
+                    static_cast<uint32_t>(rows64_input_bytes),                                                         \
+                    static_cast<uint32_t>(rows64_smooth_scale_bytes),                                                  \
+                    static_cast<uint32_t>(rows64_out_bytes));                                                          \
+            rows64_launched = true;                                                                                    \
+        }                                                                                                              \
+    });
+
+#define SMOOTH_PER_TOKEN_SCALED_QUANT_ROWS64_KERNEL_DISPATCH(DTYPE_O, BLOCK_SIZE)                    \
+    if(smooth_scale_map_ptr != nullptr)                                                              \
+        SMOOTH_PER_TOKEN_SCALED_QUANT_ROWS64_KERNEL_IMPL(DTYPE_O, BLOCK_SIZE, true)                  \
+    else                                                                                             \
+        SMOOTH_PER_TOKEN_SCALED_QUANT_ROWS64_KERNEL_IMPL(DTYPE_O, BLOCK_SIZE, false)
+
 void smooth_per_token_scaled_quant(
     aiter_tensor_t& out,         // [..., d]
     const aiter_tensor_t& input, // [..., d]
@@ -2956,6 +3099,36 @@ void smooth_per_token_scaled_quant(
     const bool one_wave_ok =
         enable_ps && num_rows_ptr == nullptr && smooth_scale_map_hash_ptr == nullptr &&
         get_warp_size_func() == static_cast<uint32_t>(OneWaveBlockSize);
+
+    // cols == 64 without hash, transpose or num_rows, and not with enable_ps = false (that call
+    // keeps its launch of a thread group for every row, as in the other short-row tiers): rows
+    // side by side in a wave (smooth_per_token_scaled_quant_rows64_kernel). That kernel addresses input, smooth scale,
+    // map and out with 32-bit byte offsets from the tensors' starts, so it is launched only when
+    // every row it can reach lies in the first 2^31 bytes; anything else takes the launch below.
+    constexpr int64_t rows64_max_bytes = int64_t(1) << 31;
+    const int64_t rows64_input_rows = (int64_t)(input_dim1 - 1) * input_stride1_cols +
+                                      (int64_t)(input_dim0 - 1) * input_stride0_cols + 1;
+    const int64_t rows64_out_bytes = (int64_t)(input_dim1 - 1) * out_row_stride1 +
+                                     (int64_t)(input_dim0 - 1) * out_row_stride0 + cols;
+    const int64_t rows64_smooth_scale_bytes = (int64_t)smooth_scale.numel() * (int64_t)sizeof(float);
+    const bool rows64 =
+        enable_ps && cols == 64 && rows > 0 && !transpose_out_dim01 && num_rows_ptr == nullptr &&
+        !(smooth_scale_map_ptr != nullptr && smooth_scale_map_hash_ptr != nullptr) &&
+        input_stride0_cols >= 0 && input_stride1_cols >= 0 && out_row_stride0 >= 0 &&
+        out_row_stride1 >= 0 && (int64_t)rows * (int64_t)sizeof(int) <= rows64_max_bytes &&
+        rows64_out_bytes <= rows64_max_bytes && rows64_smooth_scale_bytes <= rows64_max_bytes;
+    // Launched with thread groups of BlockSize threads: 32 rows a group.
+    bool rows64_launched = false;
+    if(rows64 && out.dtype() == AITER_DTYPE_fp8)
+    {
+        SMOOTH_PER_TOKEN_SCALED_QUANT_ROWS64_KERNEL_DISPATCH(opus::fp8_t, BlockSize);
+    }
+    else if(rows64 && out.dtype() == AITER_DTYPE_i8)
+    {
+        SMOOTH_PER_TOKEN_SCALED_QUANT_ROWS64_KERNEL_DISPATCH(opus::i8_t, BlockSize);
+    }
+    if(rows64_launched)
+        return;
 
     if(out.dtype() == AITER_DTYPE_fp8)
     {
