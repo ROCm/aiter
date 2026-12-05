@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""CPU unit tests for ``MegaMoEInternode.prepare_weights`` and
-``MegaMoEInternode.required_vmm_bytes``.
+"""CPU unit tests for ``MegaMoEInternode.prepare_weights``,
+``MegaMoEInternode.required_vmm_bytes`` and ``CcoBufferSet``'s allocation order.
 
 ``op_tests/multigpu_tests/test_megamoe_internode.py`` requires two nodes and is
 skipped by standard CI; this file exercises ``prepare_weights`` directly on CPU
 against the operator's own weight-byte contract and layout invariants.
 """
 
+import dataclasses
 import importlib
 import importlib.util
 import sys
@@ -256,23 +257,52 @@ _V41_FLASH = {
 
 @pytest.fixture
 def pinned_tile(monkeypatch):
-    """The Stage1 tile group comes from the chip's tune table; pin it."""
-    monkeypatch.setattr(
-        _MI,
-        "select_stage1_tile",
-        lambda **_: {"tile_group": 4, "split_local": True, "fanout_ctas_per_dest": 1},
+    """The Stage1 tile group comes from the chip's tune table; pin it and
+    record what it was asked."""
+    calls = []
+
+    def select(**kwargs):
+        calls.append(kwargs)
+        return {"tile_group": 4, "split_local": True, "fanout_ctas_per_dest": 1}
+
+    monkeypatch.setattr(_MI, "select_stage1_tile", select)
+    return calls
+
+
+def _layout(mtpr, routes=None):
+    return _MI.build_window_layout(
+        **_V41_FLASH,
+        max_tok_per_rank=mtpr,
+        max_recv_routes_per_rank=routes,
+        tile_group=4,
     )
 
 
-def _layout(mtpr):
-    return _MI.build_window_layout(**_V41_FLASH, max_tok_per_rank=mtpr, tile_group=4)
-
-
 @pytest.mark.parametrize("mtpr", [32, 128, 1024])
-def test_required_vmm_one_window(pinned_tile, mtpr):
-    window = -(-_layout(mtpr).total_bytes // _GRANULE) * _GRANULE
-    need = MegaMoEInternode.required_vmm_bytes(**_V41_FLASH, max_tok_per_rank=mtpr)
+@pytest.mark.parametrize("routes", [None, 64])
+def test_required_vmm_one_window(pinned_tile, mtpr, routes):
+    layout = _layout(mtpr, routes)
+    window = -(-layout.total_bytes // _GRANULE) * _GRANULE
+    need = MegaMoEInternode.required_vmm_bytes(
+        **{**_V41_FLASH, "quant": "A8W4"},
+        max_tok_per_rank=mtpr,
+        max_recv_routes_per_rank=routes,
+    )
     assert need == window + _GRANULE
+    if routes is not None:
+        assert layout.total_bytes < _layout(mtpr).total_bytes
+    assert pinned_tile == [
+        {
+            "token": mtpr * 6,
+            "model_dim": 5120,
+            "inter_dim": 2304,
+            "expert": 24,
+            "topk": 6,
+            "quant": "a8w4",
+            "world_size": 16,
+            "gpus_per_node": 8,
+        }
+    ]
 
 
 @pytest.mark.parametrize("mtpr", [2048, 4096])
@@ -283,6 +313,51 @@ def test_required_vmm_counts_only_rail_windows(pinned_tile, mtpr):
     need = MegaMoEInternode.required_vmm_bytes(**_V41_FLASH, max_tok_per_rank=mtpr)
     assert need == rail + _GRANULE
     assert need < layout.total_bytes
+
+
+def test_a_missing_sdma_queue_stops_before_the_rail_communicator(monkeypatch):
+    """The rail communicator may be a caller's, sized exactly, which does not
+    return freed VMM: without the local SDMA queue the operator rebuilds, so
+    the first attempt must not have allocated there."""
+    layout = _layout(2048)
+    plan = _MI.CcoBufferPlan.create(layout.stage1, layout.stage2)
+    plan = dataclasses.replace(plan, windows=tuple(w for w in plan.windows if w.cco))
+    log = []
+
+    class Comm:
+        rank, nranks = 0, 16
+
+        def __init__(self, name):
+            self.name = name
+
+        def alloc_mem(self, size):
+            log.append((self.name, "alloc_mem", size))
+            return types.SimpleNamespace(ptr=0, size=size, close=lambda: None)
+
+        def register_window(self, ptr, size, rdma_register=False):
+            return types.SimpleNamespace(local_ptr=ptr, handle=0, close=lambda: None)
+
+        def create_dev_comm(self, req):
+            log.append((self.name, "create_dev_comm"))
+            return types.SimpleNamespace(sdma_num_queue=0, close=lambda: None)
+
+    cco = types.ModuleType("mori.cco")
+    cco.GDA_CONNECTION_NONE, cco.GDA_CONNECTION_RAIL = 0, 1
+    cco.GDA_CONNECTION_CROSSNODE = 2
+    cco.CCODevCommRequirements = types.SimpleNamespace
+    monkeypatch.setitem(sys.modules, "mori", types.ModuleType("mori"))
+    monkeypatch.setitem(sys.modules, "mori.cco", cco)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_: None)
+    cco_buffers = sys.modules[_MI.CcoBufferSet.__module__]
+
+    with pytest.raises(RuntimeError, match="SDMA queue"):
+        cco_buffers.CcoBufferSet(plan, Comm("local"), Comm("rail"), sdma_queue_count=1)
+    local = [w for w in plan.windows if not w.rdma_register]
+    assert log == [
+        *(("local", "alloc_mem", w.allocation_bytes) for w in local),
+        ("local", "create_dev_comm"),
+    ]
 
 
 def test_required_vmm_rejects_what_the_constructor_rejects(pinned_tile):
