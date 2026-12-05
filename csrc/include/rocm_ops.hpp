@@ -797,6 +797,11 @@ namespace py = pybind11;
           py::arg("_fa"),                                                            \
           py::arg("handle_ptrs"),                                                    \
           py::arg("offset_ptrs"));                                                   \
+    m.def("release_graph_buffers", &aiter::release_graph_buffers, py::arg("_fa"));   \
+    m.def("get_graph_buffer_state",                                                  \
+          &aiter::get_graph_buffer_state,                                            \
+          py::arg("_fa"),                                                            \
+          py::arg("state_out"));                                                     \
     m.def("allocate_meta_buffer", &aiter::allocate_meta_buffer, py::arg("size"));    \
     m.def("allocate_data_buffer", &aiter::allocate_data_buffer, py::arg("size"));    \
     m.def("free_meta_buffer", &aiter::free_meta_buffer, py::arg("ptr"));             \

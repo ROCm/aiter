@@ -216,6 +216,13 @@ void get_graph_buffer_ipc_meta(fptr_t _fa,
 void register_graph_buffers(fptr_t _fa,
                             const std::vector<int64_t>& handle_ptrs,
                             const std::vector<int64_t>& offset_ptrs);
+// Re-capture support: undo every graph-buffer registration of _fa. Only after
+// every graph captured through _fa is destroyed; see
+// CustomAllreduce::release_graph_buffers in custom_all_reduce.cuh.
+void release_graph_buffers(fptr_t _fa);
+// Registration bookkeeping (CustomAllreduce::GraphBufferState order) written
+// as int64 values to the host buffer at state_out.
+void get_graph_buffer_state(fptr_t _fa, int64_t state_out);
 #ifdef USE_ROCM
 int64_t allocate_meta_buffer(int64_t size);
 int64_t allocate_data_buffer(int64_t size);
