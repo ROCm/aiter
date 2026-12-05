@@ -309,6 +309,11 @@ table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
 
+Set `AITER_UNIFIED_ATTENTION_PROFILE=gemma4_muse` before process start to use
+`GEMMA4_MUSE.json` for gfx942 Triton unified attention. Empty selection keeps
+`DEFAULT.json`. Other architectures and backends keep `DEFAULT.json`.
+Restart the process when the selection changes, because lookups are cached.
+
 ## Autotune
 
 - Give every `@triton.autotune` its list through

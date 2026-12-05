@@ -159,6 +159,10 @@ In MOE dispatch tables, flag:
 - Triton keys (`BLOCK_SIZE_N`, `num_stages`) in a Gluon file, or Gluon keys
   (`block_n`, `num_buffers`, `persistent_iters`) in a Triton file.
 
+The optional `AITER_UNIFIED_ATTENTION_PROFILE=gemma4_muse` selector uses
+`GEMMA4_MUSE.json` only for gfx942 Triton. Empty selection and other targets
+keep `DEFAULT.json`. Set the selector before process start.
+
 In unified attention configs, flag:
 
 - A table without an `"any"` entry.
