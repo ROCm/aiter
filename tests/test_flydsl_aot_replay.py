@@ -2150,8 +2150,7 @@ def shape_env(tmp_path, monkeypatch):
 
 
 def test_a_shape_s_warm_up_replays_its_rows_once_and_stamps_it(shape_env, monkeypatch):
-    from aiter.ops.flydsl import aot_cache
-    from aiter.ops.flydsl import aot_warm_up
+    from aiter.ops.flydsl import aot_cache, aot_warm_up
 
     warm = lambda **cells: aot_warm_up.warm_up_shape(_GEMM, shape_env.table, **cells)
     assert warm(n=64, k=128) == aot_warm_up.WARMED_UP
@@ -2278,7 +2277,7 @@ def test_a_lookup_warms_up_its_own_shape_only(shape_env):
     from aiter.ops import gemm_op_common
 
     table = shape_env.table
-    shape = dict(bias=False, dtype="torch.bfloat16", outdtype=torch.bfloat16)
+    shape = {"bias": False, "dtype": "torch.bfloat16", "outdtype": torch.bfloat16}
     gemm_op_common.warm_up_tuned_shape(table, 64, 128, **shape)
     gemm_op_common.warm_up_tuned_shape(table, 64, 128, **shape)  # every M asks
     [(command, _)] = shape_env.commands

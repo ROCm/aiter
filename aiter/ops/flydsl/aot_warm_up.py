@@ -124,7 +124,7 @@ SKIPPED = "skipped"
 
 # Module name -> what its warm-up came to, once settled for this process.
 _outcomes: dict = {}
-# The same for a tuned shape: (module, table, gfx, CU count, cells) -> outcome.
+# The same for a tuned shape: (module, table, cells) -> outcome.
 _shapes: dict = {}
 _lock = threading.Lock()
 
@@ -312,41 +312,32 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
     if not writable:
         return _skipped(what, f"{stamp.parent} cannot be written")
     # The lock of every warm-up of this cache directory (``_warm_up``): one
-    # replay at a time. A process that waits looks for its shape's stamp
-    # meanwhile: the shape another process is warming up is settled when
-    # that replay ends, not when every replay queued before this one has.
+    # replay at a time. A process that waits goes on once another process has
+    # run this shape's replay, not once every replay queued before its own
+    # has ended.
     lock = stamp.parent / "warm_up.lock"
     waiting_since = time.time()
-    deadline = waiting_since + _seconds(_TIMEOUT_ENV, 1800)
-    with open(lock, "a") as f:
-        while True:
-            stamped = _stamped(stamp, since=waiting_since)
-            if stamped:
-                return stamped
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.time() >= deadline:
-                    waited = time.time() - waiting_since
-                    return _skipped(
-                        what, f"another process held {lock} for {waited:.0f} s"
-                    )
-                time.sleep(_LOCK_POLL_SECONDS)
+    failed = stamp.with_suffix(".failed")
+
+    def ran() -> bool:
         try:
-            # Unless another process ran it since the last look.
-            stamped = _stamped(stamp, since=waiting_since)
-            if stamped:
-                return stamped
-            # The replay's lookups read the table its jobs come from, also
-            # where a lookup was given another file than the runtime's own.
-            module = importlib.import_module(module_name)
-            config = module.config_env([csv_path])
-            return _replay(
-                module_name, (csv_path,), arch, cu, stamp, only, _workers(), config
-            )
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+            return stamp.exists() or failed.stat().st_mtime >= waiting_since - 1
+        except OSError:
+            return False
+
+    with _replay_lock(lock, ran) as locked:
+        stamped = _stamped(stamp, since=waiting_since)
+        if stamped:
+            return stamped
+        if not locked:
+            waited = time.time() - waiting_since
+            return _skipped(what, f"another process held {lock} for {waited:.0f} s")
+        # The replay's lookups read the table its jobs come from, also where
+        # a lookup was given another file than the runtime's own.
+        config = importlib.import_module(module_name).config_env([csv_path])
+        return _replay(
+            module_name, (csv_path,), arch, cu, stamp, only, _workers(), config
+        )
 
 
 def warm_up_all(names=None) -> dict:
@@ -439,11 +430,12 @@ def _skipped(name: str, why: str, level: int = logging.WARNING) -> str:
 
 
 @contextlib.contextmanager
-def _replay_lock(path: Path):
+def _replay_lock(path: Path, ran=None):
     """Hold the lock of a cache directory's warm-ups; yields False instead,
     after the time a replay may take (``_TIMEOUT_ENV``), if other processes
     hold it that long: a rank must not wait without end for replays that
-    hang, or for one whose process was stopped."""
+    hang, or for one whose process was stopped. Also once ``ran()`` says
+    that another process ran the replay this one waits to run."""
     deadline = time.time() + _seconds(_TIMEOUT_ENV, 1800)
     with open(path, "a") as f:
         while True:
@@ -451,7 +443,7 @@ def _replay_lock(path: Path):
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.time() >= deadline:
+                if time.time() >= deadline or (ran is not None and ran()):
                     yield False
                     return
                 time.sleep(_LOCK_POLL_SECONDS)
