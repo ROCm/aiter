@@ -7,11 +7,13 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
-from ..mxfp4_kname import MXFP4_G1_VARIANTS
-from . import dpp_utils
+from ..mxfp4_gemm1_kernels import _assert_supported
+from . import buffer_ops, dpp_utils
 from .mxfp4_gemm_common import (
     _activation_mul_batch,
+    _buffer_rsrc,
     _e8m0_from_amax,
+    _expert_i32_buffer_tiles,
     _fabs_f32,
     _global_f32_at,
     _global_i32_at,
@@ -66,6 +68,7 @@ def _gemm1_body(
     arg_aqout,
     arg_ascaleout,
     arg_hidden,
+    i32_hidden_row_stride_bytes,
     arg_bias,
     bx_i32,
     lane,
@@ -95,6 +98,7 @@ def _gemm1_body(
     k_wave=1,
     epi_splits=1,
     k_stages=kStages,
+    bf16_act_quant=False,
 ):
     # A-code tile bytes/row: fp4 packs 2 codes/byte (BK/2); fp8 is 1 B/elem (BK).
     KH_TILE = BK if a_dtype == "fp8" else BK // 2
@@ -157,7 +161,13 @@ def _gemm1_body(
     _asc_per_mb = max(BM // 32, 1) * kAS_per_chunk_dw * 4
     ascale_num = fx.Int64(i32_total_m_blocks) * fx.Int64(_asc_per_mb)
 
-    bq_tiles = _global_i32_buffer_tiles(arg_bq, BQ_BYTES, 4)
+    # Past 4 GiB the 32-bit buffer cannot reach every expert: re-base W per expert.
+    if const_expr(BQ_BYTES > 0xFFFFFFFF):
+        bq_tiles = _expert_i32_buffer_tiles(arg_bq, e, N_OUT * K_HALF, 4)
+        e_row = fx.Int32(0)
+    else:
+        bq_tiles = _global_i32_buffer_tiles(arg_bq, BQ_BYTES, 4)
+        e_row = e * fx.Int32(N_OUT)
     bq_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(b_aux), fx.Int32)
 
     bscale_tiles = _global_i32_buffer_tiles(arg_bscale, BSCALE_BYTES, 1)
@@ -176,7 +186,9 @@ def _gemm1_body(
     ascale_dma_atom4 = fx.make_copy_atom(fx.rocdl.BufferCopyLDS32b(), fx.Int32)
 
     if const_expr(inline_quant):
-        hidden_num = fx.Int64(i32_ntok * fx.Int32(K * 2))
+        hidden_num = fx.Int64(
+            (i32_ntok - fx.Int32(1)) * i32_hidden_row_stride_bytes + fx.Int32(K * 2)
+        )
         hidden_tiles = _global_i32_buffer_tiles(arg_hidden, hidden_num, 4)
         hidden_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Int32)
 
@@ -236,7 +248,7 @@ def _gemm1_body(
             g = tile_il & fx.Int32(1)
             n0 = tile_il >> fx.Int32(1)
             col = (g * fx.Int32(N0_HALF) + n0) * fx.Int32(16)
-        v = (e * fx.Int32(N_OUT) + col) * fx.Int32(K_HALF)
+        v = (e_row + col) * fx.Int32(K_HALF)
         b_load_s_base.append(rocdl.readfirstlane(T.i32, v))
 
     if const_expr(interleave):
@@ -370,6 +382,51 @@ def _gemm1_body(
                     fx.slice(aq_dma_tiles4, (None, voffset // fx.Int32(16))),
                     fx.slice(s_aq_i32x4_tiles, (None, off // fx.Int32(16))),
                     soffset=fx.Int32(kt * KH_TILE) // 4,
+                )
+
+    # FP8 BM32 register staging, split in two so the ds_write can trail its global load
+    # by one K step (a_defer). Writing right after the load makes the A load the
+    # youngest outstanding one, so the waitcnt pass emits vmcnt(0) and also drains the
+    # B prefetch issued for later tiles.
+    def a_fp8_stage_dst(slot, sub, half):
+        lds_row = wave_n * fx.Int32(BM // 4) + fx.Int32(sub * 8)
+        dst_row = lds_row + lane_div_8
+        half_off = fx.Int32(half * 128)
+        return (
+            aq_group_base
+            + fx.Int32(slot * (BM * KH_TILE))
+            + dst_row * fx.Int32(KH_TILE)
+            + half_off
+            + ((lane_mod_8 * fx.Int32(16)) ^ _lds_swizzle_mask(dst_row))
+        )
+
+    def issue_a_load_fp8_reg(kt):
+        regs = []
+        for sub in range_constexpr(kSubBlocks):
+            for half in range_constexpr(2):
+                src_off = (
+                    cached_actual_row[sub] * fx.Int32(A_ROW_BYTES)
+                    + fx.Int32(half * 128)
+                    + lane_mod_8 * fx.Int32(16)
+                )
+                r = fx.make_rmem_tensor(mem_4x1, fx.Int32)
+                fx.copy(
+                    aq_reg_atom,
+                    fx.slice(aq_dma_tiles4, (None, src_off // fx.Int32(16))),
+                    r,
+                    soffset=fx.Int32(kt * KH_TILE) // fx.Int32(4),
+                )
+                regs.append(r)
+        return regs
+
+    def a_fp8_reg_write_lds(slot, regs):
+        for sub in range_constexpr(kSubBlocks):
+            for half in range_constexpr(2):
+                dst_off = a_fp8_stage_dst(slot, sub, half)
+                fx.copy(
+                    i32x4_copy_atom,
+                    regs[sub * 2 + half],
+                    fx.slice(s_aq_i32x4_tiles, (None, dst_off // fx.Int32(16))),
                 )
 
     def issue_a_load_reg(kt):
@@ -650,7 +707,7 @@ def _gemm1_body(
 
     def inline_quant_load_kt(B128_IDX, kt, row_token):
         v_voff = (
-            row_token * fx.Int32(K * 2)
+            row_token * i32_hidden_row_stride_bytes
             + lane_shr2_and3 * fx.Int32(64)
             + lib * fx.Int32(16)
         )
@@ -954,6 +1011,16 @@ def _gemm1_body(
             return
 
         _relax_prologue = (BM == 128) and not inline_quant
+        a_defer = (
+            a_dtype == "fp8"
+            and BM < 64
+            and not inline_quant
+            and num_waves == 4
+            and k_stages >= 2
+            and kAStages > k_stages
+        )
+        # (slot, regs) of the A tile whose LDS write trails by one step
+        a_pending = None
         if const_expr(not inline_quant):
             issue_a_scale_load()
         hidden_prefetch = None
@@ -1031,7 +1098,21 @@ def _gemm1_body(
             else:
                 a_cur = issue_a_ds_read(read_slot)
                 asc_cur = issue_a_scale_ds_read(K_C - k_stages)
-            if const_expr(not inline_quant):
+            if const_expr(a_defer):
+                # The slot written here, (K_C - 1) % kAStages, was last read one step
+                # earlier (all waves passed this step's barrier) and is first read
+                # k_stages - 1 >= 1 barriers later; this step reads another slot.
+                if const_expr(a_pending is not None):
+                    rocdl.sched_barrier(0)
+                    a_fp8_reg_write_lds(a_pending[0], a_pending[1])
+                rocdl.sched_barrier(0)
+                a_pending = (write_slot, issue_a_load_fp8_reg(K_C))
+            elif const_expr(not inline_quant):
+                if const_expr(BM == 128 and kAStages == k_stages):
+                    # The two-slot BM128 ring reuses the slot just read. Every
+                    # wave must finish its LDS reads before any wave's DMA
+                    # overwrites rows consumed by the other waves.
+                    gpu.barrier()
                 # Keep the LDS reads ahead of the next DMA into LDS: if the DMA is
                 # hoisted above them, the waitcnt pass cannot tell the slots apart
                 # and drains every in-flight load (vmcnt(0)) before the reads.
@@ -1068,6 +1149,12 @@ def _gemm1_body(
             else:
                 a_cur = issue_a_ds_read(kt_local % kAStages)
                 asc_cur = issue_a_scale_ds_read(kt)
+            if const_expr(a_defer and a_pending is not None):
+                # Last A tile of the main loop; it is read at tail step S + 1.
+                rocdl.sched_barrier(0)
+                a_fp8_reg_write_lds(a_pending[0], a_pending[1])
+                a_pending = None
+                rocdl.sched_barrier(0)
             for J in range_constexpr(N_REPS):
                 mfma_cluster(
                     b[kt_local % k_stages],
@@ -1186,28 +1273,27 @@ def _gemm1_body(
     scales_per_mr = [None] * EPILOGUE_M_REPS
 
     def run_epilogue(split):
-        aqout_layout = fx.make_layout((BM, OUT_ROW_BYTES), (OUT_ROW_BYTES, 1))
-        aqout_tiles = _global_scalar_tiles(arg_aqout, fx.Int32, 1 << 24)
+        # Sorted payloads can exceed 2 GiB. The buffer resource starts at this
+        # block's first sorted row in i64, so each lane's byte offset stays below
+        # BM * OUT_ROW_BYTES and fits the i32 buffer offset.
+        assert BM * OUT_ROW_BYTES < 1 << 31
+        aqout_rsrc = _buffer_rsrc(
+            arg_aqout + fx.Int64(m_row) * fx.Int64(OUT_ROW_BYTES), BM * OUT_ROW_BYTES
+        )
 
-        def store_payload(payload_row, packed0, packed1):
+        def store_payload(row_local, packed0, packed1):
+            row_off = row_local * fx.Int32(OUT_ROW_BYTES)
             if const_expr(out_dtype == "fp8"):
                 byte_pos = (
                     n_block_idx * fx.Int32(BN_INT)
                     + wave_grp * fx.Int32(32)
                     + kk * fx.Int32(8)
                 )
-                store_off = _layout_idx(aqout_layout, payload_row, byte_pos)
-                _scalar_store(
-                    aqout_tiles,
-                    store_off // fx.Int32(4),
-                    packed0,
-                    fx.Int32,
-                )
-                _scalar_store(
-                    aqout_tiles,
-                    (store_off + fx.Int32(4)) // fx.Int32(4),
-                    packed1,
-                    fx.Int32,
+                buffer_ops.buffer_store(
+                    fx.Vector.from_elements([packed0, packed1], fx.Int32),
+                    aqout_rsrc,
+                    row_off + byte_pos,
+                    offset_is_bytes=True,
                 )
             else:
                 byte_pos = (
@@ -1215,12 +1301,8 @@ def _gemm1_body(
                     + wave_grp * fx.Int32(16)
                     + kk * fx.Int32(4)
                 )
-                store_off = _layout_idx(aqout_layout, payload_row, byte_pos)
-                _scalar_store(
-                    aqout_tiles,
-                    store_off // fx.Int32(4),
-                    packed0,
-                    fx.Int32,
+                buffer_ops.buffer_store(
+                    packed0, aqout_rsrc, row_off + byte_pos, offset_is_bytes=True
                 )
 
         if const_expr(enable_bias):
@@ -1258,10 +1340,11 @@ def _gemm1_body(
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
                 swiglu_limit=swiglu_limit,
+                swiglu_alpha_first=bf16_act_quant,
             )
-            if const_expr(out_dtype == "fp8"):
+            if const_expr(out_dtype == "fp8" or bf16_act_quant):
                 # Match the existing two-stage path: activation is materialized
-                # as BF16 before the inter-stage MXFP8 quantization.
+                # as BF16 before the inter-stage MX quantization.
                 result = [value.to(fx.BFloat16).to(fx.Float32) for value in result]
 
             local_max = _fabs_f32(result[0])
@@ -1276,7 +1359,6 @@ def _gemm1_body(
             scales_per_mr[mr] = e8m0
 
             qscale_raw = as_ir_value(qscale)
-            sorted_out_row = m_row + row_local
             if const_expr(out_dtype == "fp8"):
                 i16x2 = fx.Vector.make_type(2, fx.Int16)
                 zero16 = fx.full(2, 0, fx.Int16)
@@ -1313,7 +1395,7 @@ def _gemm1_body(
                     1,
                 )
                 store_payload(
-                    sorted_out_row,
+                    row_local,
                     fx.Vector(packed0).bitcast(fx.Int32)[0],
                     fx.Vector(packed1).bitcast(fx.Int32)[0],
                 )
@@ -1329,7 +1411,7 @@ def _gemm1_body(
                         w,
                     )
                 store_payload(
-                    sorted_out_row,
+                    row_local,
                     fx.Int32(packed_i32),
                     fx.Int32(0),
                 )
@@ -1517,56 +1599,31 @@ def compile_gemm1_a4w4_port(
     native_scale_layout=False,
     num_waves=4,
     k_wave=1,
+    bf16_act_quant=False,
 ):
     """Compile GEMM1 with expert-sorted output."""
-    if a_dtype not in ("fp4", "fp8"):
-        raise AssertionError(f"a_dtype must be 'fp4' or 'fp8', got {a_dtype!r}")
-    if (BM, use_nt, inline_quant) not in MXFP4_G1_VARIANTS[a_dtype]:
-        raise AssertionError(
-            f"unsupported gemm1 variant (a_dtype={a_dtype}, BM={BM}, use_nt={use_nt}, inline_quant={inline_quant})"
+    try:
+        _assert_supported(
+            D_HIDDEN=D_HIDDEN,
+            D_INTER=D_INTER,
+            BM=BM,
+            use_nt=use_nt,
+            inline_quant=inline_quant,
+            prefetch_hidden=prefetch_hidden,
+            BN=BN,
+            BK=BK,
+            a_dtype=a_dtype,
+            out_dtype=out_dtype,
+            act=act,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            swiglu_limit=swiglu_limit,
+            num_waves=num_waves,
+            native_scale_layout=native_scale_layout,
+            k_wave=k_wave,
         )
-    if out_dtype not in ("fp4", "fp8"):
-        raise AssertionError(f"out_dtype must be 'fp4' or 'fp8', got {out_dtype!r}")
-    if act not in ("silu", "swiglu", "situv2"):
-        raise AssertionError(f"act must be 'silu', 'swiglu', or 'situv2', got {act!r}")
-    if act == "situv2" and (situ_beta <= 0.0 or situ_linear_beta <= 0.0):
-        raise AssertionError("SiTUv2 beta values must be positive")
-    if act == "swiglu" and swiglu_limit <= 0.0:
-        raise AssertionError("Swiglu limit must be positive")
-    if prefetch_hidden and not inline_quant:
-        raise AssertionError("hidden prefetch requires inline quantization")
-    assert num_waves in (2, 4), f"num_waves must be 2 or 4, got {num_waves}"
-    assert k_wave in (1, 2, 4), f"k_wave must be 1, 2, or 4, got {k_wave}"
-
-    assert (
-        BN in (64, 128, 256) and BK == 256
-    ), f"only BN in (64, 128, 256) and BK==256 supported, got BN={BN} BK={BK}"
-    if BN == 64:
-        # Activation is not part of the BN64 specialization: BN_INT = BN // 2 is
-        # the gate (and up) column count, and both the epilogue column mapping
-        # and the scale-group layout above are written against BN_INT, so BN64
-        # is one complete 32-column MX group for any activation. Only the tile
-        # shape and data layout are constrained.
-        assert (
-            BM == 32 and a_dtype == "fp4" and out_dtype == "fp4" and not inline_quant
-        ), "BN64 is restricted to BM32 A4W4 non-inline"
-    if num_waves == 2:
-        assert BN == 64, "the two-wave specialization requires effective BN64"
-    if native_scale_layout:
-        assert (
-            BM == 16 and out_dtype == "fp4"
-        ), "native scale layout is restricted to BM16 FP4 output"
-    if k_wave > 1:
-        assert BM == 32, "k_wave > 1 is currently restricted to BM32"
-        assert not inline_quant, "k_wave > 1 does not support inline quantization"
-        # Fused bias is k_wave-safe: every K-wave writes its partial accumulator
-        # to its own acc_idx(wave_k, ...) LDS group, the cross-wave reduction
-        # happens once inside acc_load_sum(), and run_epilogue() -- the only
-        # place the bias is added -- runs under `wave_k == 0`. So the bias lands
-        # exactly once, after the reduction, as it does for k_wave == 1.
-        assert (
-            num_waves * k_wave <= 8
-        ), f"k_wave creates too many waves: {num_waves} * {k_wave} > 8"
+    except NotImplementedError as exc:
+        raise AssertionError(str(exc)) from exc
     KH_TILE = BK if a_dtype == "fp8" else BK // 2
     assert (
         D_HIDDEN % BK == 0
@@ -1606,6 +1663,9 @@ def compile_gemm1_a4w4_port(
     )
 
     variant_tag = "iq" if inline_quant else ("nt" if use_nt else "cached")
+    # Preserve inline NT symbols while distinguishing cached B-weight loads.
+    if inline_quant and not use_nt:
+        variant_tag += "_cached"
     if prefetch_hidden:
         variant_tag += "_hpf"
     # Tag with H/INTER/NE so different shape specializations get distinct
@@ -1613,10 +1673,8 @@ def compile_gemm1_a4w4_port(
     #
     # situ_beta / situ_linear_beta / swiglu_limit are deliberately absent: they
     # are floats, so they would make ugly symbols, and they cannot collide.
-    # FlyDSL's disk cache is not keyed on this symbol name -- the key is a hash
-    # over the launcher source, its dependency sources, and every scalar closure
-    # value reachable from it (see jit_function._jit_function_cache_key /
-    # _collect_closure_scalar_vals), and gemm1_kernel closes over all three.
+    # FlyDSL's disk cache is not keyed on this symbol name but on the traced IR,
+    # where all three are constants.
     gu_tag = "il" if interleave else "sep"
     name_suffix = (
         f"{a_dtype}_h{D_HIDDEN}_i{D_INTER}_ne{NE}_bm{BM}_{variant_tag}_{gu_tag}"
@@ -1639,6 +1697,8 @@ def compile_gemm1_a4w4_port(
         name_suffix += f"_kw{k_wave}"
     if epi_splits > 1:
         name_suffix += f"_es{epi_splits}"
+    if bf16_act_quant:
+        name_suffix += "_bf16q"
 
     block_threads = num_waves * k_wave * 64
 
@@ -1662,6 +1722,7 @@ def compile_gemm1_a4w4_port(
         arg_aqout: fx.Int64,
         arg_ascaleout: fx.Int64,
         arg_hidden: fx.Int64,
+        i32_hidden_row_stride_bytes: fx.Int32,
         arg_bias: fx.Int64,
     ):
         lds_raw_ptr = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
@@ -1709,6 +1770,7 @@ def compile_gemm1_a4w4_port(
                 arg_aqout,
                 arg_ascaleout,
                 arg_hidden,
+                i32_hidden_row_stride_bytes,
                 arg_bias,
                 tile,
                 lane,
@@ -1737,6 +1799,7 @@ def compile_gemm1_a4w4_port(
                 k_wave=k_wave,
                 epi_splits=epi_splits,
                 k_stages=k_stages,
+                bf16_act_quant=bf16_act_quant,
             )
 
     @flyc.jit
@@ -1753,6 +1816,7 @@ def compile_gemm1_a4w4_port(
         arg_aqout: fx.Int64,
         arg_ascaleout: fx.Int64,
         arg_hidden: fx.Int64,
+        i32_hidden_row_stride_bytes: fx.Int32,
         arg_bias: fx.Int64,
         stream: fx.Stream,
     ):
@@ -1769,6 +1833,7 @@ def compile_gemm1_a4w4_port(
             arg_aqout,
             arg_ascaleout,
             arg_hidden,
+            i32_hidden_row_stride_bytes,
             arg_bias,
         ).launch(
             grid=(grid_x, 1, 1),
@@ -1776,8 +1841,13 @@ def compile_gemm1_a4w4_port(
             stream=stream,
         )
 
+    llvm_opts = {}
     if k_stages == 1:
-        launch_gemm1.compile_hints = {
-            "llvm_options": {"amdgpu-sched-strategy": "iterative-minreg"},
-        }
+        llvm_opts["amdgpu-sched-strategy"] = "iterative-minreg"
+    if a_dtype == "fp8":
+        # a8w4 stage 1: FlyDSL >= 0.5.5 (new LLVM) loses 3-5% on large shapes; reverse
+        # local assignment recovers it. a4w4 keeps the defaults.
+        llvm_opts["greedy-reverse-local-assignment"] = True
+    if llvm_opts:
+        launch_gemm1.compile_hints = {"llvm_options": llvm_opts}
     return launch_gemm1
