@@ -377,12 +377,10 @@ def qsa_paged_mqa_logits(
         else:
             kernel = _qsa_paged_mqa_logits_mfma_kernel
             bmt, bn, num_warps = 16, 128, 4
-            # RDNA has 64 KiB of LDS: a 128-key FP32 tile alone fills it.
+            # RDNA has 64 KiB of LDS: a 128-key FP32 tile alone fills it. Keys
+            # reach the dot in Q's dtype, whatever the cache stores.
             if get_arch().startswith("gfx1") and not get_arch().startswith("gfx125"):
-                while (
-                    bn > 16
-                    and bn * head_dim * compressed_k_cache.element_size() > 32768
-                ):
+                while bn > 16 and bn * head_dim * q.element_size() > 32768:
                     bn //= 2
             column_programs = triton.cdiv(columns, bn)
         kernel[(triton.cdiv(q.shape[0], bmt), column_programs)](
