@@ -1,4 +1,4 @@
-# MI450/gfx1250 P1 operator selectors: 227 nodes.
+# MI450/gfx1250 P1 operator selectors: 229 nodes.
 #
 # Bounded from the P1 candidate files after a full gfx1250 triage; every node
 # passed on gfx1250 hardware. Each line is an exact selector and its node
@@ -11,9 +11,8 @@
 #     (#7776); 4851 nodes otherwise.
 #   test_pa_decode_sparse.py fp8, v4-unified, with_extra: wrong at kv_len=136
 #     and on every eligible with_extra case (#7777).
-#   test_gemm_afp4wfp4.py preshuffled split-K: KeyError NUM_BUFFERS (#7778).
-#     The afp4_wfp4 Gluon cases are disabled on gfx1250; a bounded Triton set
-#     is in.
+#   test_gemm_afp4wfp4.py: the afp4_wfp4 Gluon cases are disabled on gfx1250;
+#     a bounded Triton set is in.
 #   test_mla.py NVFP4 unshuffled and Gluon-over-2GB: skip by design on gfx1250.
 #   test_mla.py test_mla_decode_fwd_unshuffled_pipeline_ring_wraparound (5
 #     nodes): intermittently page-faults the GPU and aborts the process
@@ -121,3 +120,8 @@ op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4[trit
 op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4[triton-True-False-True-32-1280-8192]
 op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4[triton-False-False-False-1024-5120-2880]
 op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4[triton-True-True-False-4096-4096-4096]
+
+# FP4 x FP4 preshuffled GEMM with a Triton split-K config: runs the Triton
+# kernel on gfx1250 (#7778).
+op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4_preshuffle_splitk[1-10240-8192]
+op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4_preshuffle_splitk[64-8192-28672]
