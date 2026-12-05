@@ -1,0 +1,727 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How Split-N 8-Wave Ping-Pong Works</title>
+<style>
+:root { --ink:#1d2330; --muted:#5b6475; --line:#d9dee7; --bg:#f6f7f9; --card:#fff;
+        --blue:#2f6db5; --blue-bg:#edf4fc; --orange:#d97724; --orange-bg:#fff5eb;
+        --green:#2d8a56; --green-bg:#edf8f1; --purple:#7b4bb7; --purple-bg:#f4effa;
+        --red:#c94038; --red-bg:#fdeeed; --gray:#6e7787; }
+* { box-sizing: border-box; }
+body { margin:0; font: 15px/1.6 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+       color: var(--ink); background: var(--bg); }
+main { max-width: 1060px; margin: 0 auto; padding: 28px 22px 64px; }
+h1 { font-size: 27px; margin: 0 0 6px; }
+h2 { font-size: 20px; margin: 34px 0 10px; padding-top: 10px; border-top: 2px solid var(--line); }
+h3 { font-size: 16px; margin: 18px 0 8px; }
+p { margin: 8px 0; }
+.sub { color: var(--muted); margin-bottom: 18px; font-size: 14.5px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+        padding: 16px 20px; margin: 14px 0; }
+.summary { border-left: 5px solid var(--blue); }
+.summary li { margin: 7px 0; }
+.callout { border-left: 5px solid var(--green); background: var(--green-bg); }
+.warnbox { border-left: 5px solid var(--orange); background: var(--orange-bg); }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+table { border-collapse: collapse; width: 100%; background: var(--card); font-size: 13.5px; margin: 10px 0; }
+th, td { border: 1px solid var(--line); padding: 7px 10px; text-align: left; vertical-align: top; }
+th { background: #eef1f6; font-weight: 600; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.good { background: #d6f2dd; font-weight: 600; }
+.warn { background: #fbf0c2; }
+.bad { background: #f7c7c2; font-weight: 600; }
+code { font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+       background: #eef1f6; padding: 1px 5px; border-radius: 4px; }
+svg { width: 100%; height: auto; background: var(--card); border: 1px solid var(--line);
+      border-radius: 10px; margin: 14px 0; display: block; }
+svg .title { font-size: 14.5px; font-weight: 700; fill: var(--ink); }
+svg .subt { font-size: 11.5px; fill: var(--muted); }
+svg .lbl { font-size: 12px; fill: var(--ink); font-weight: 600; }
+svg .sm { font-size: 11px; fill: var(--ink); }
+svg .mu { font-size: 11px; fill: var(--muted); }
+svg .wh { font-size: 11.5px; fill: #fff; font-weight: 600; }
+svg .whsm { font-size: 10.5px; fill: #fff; font-weight: 600; }
+.badge-b { display:inline-block; background:var(--blue); color:#fff; font-size:12px; font-weight:600; padding:1px 8px; border-radius:10px; }
+.badge-o { display:inline-block; background:var(--orange); color:#fff; font-size:12px; font-weight:600; padding:1px 8px; border-radius:10px; }
+.badge-g { display:inline-block; background:var(--green); color:#fff; font-size:12px; font-weight:600; padding:1px 8px; border-radius:10px; }
+footer { margin-top: 38px; color: var(--muted); font-size: 12.5px; }
+</style>
+</head>
+<body>
+<main>
+<h1>How Split-N 8-Wave Ping-Pong Works</h1>
+<p class="sub">A visual guide to 8-wave ping-pong MLA attention on MI355X (gfx950). Text follows ASD-STE100.</p>
+
+<div class="card summary">
+  <h3>The Main Idea in Four Points</h3>
+  <ul>
+    <li><strong>The problem:</strong> With 4 waves per workgroup, the matrix pipe sits idle during softmax and HBM waits.</li>
+    <li><strong>The split:</strong> Put 8 waves on one CU (2 waves per SIMD). Divide them into two 4-wave teams.</li>
+    <li><strong>Independent teams:</strong> <span class="badge-b">Group 0</span> computes even KV tiles (0, 2, 4). <span class="badge-o">Group 1</span> computes odd KV tiles (1, 3, 5).</li>
+    <li><strong>The swap:</strong> One team runs MFMAs at high priority. The other team runs softmax and HBM gathers on the same SIMD.</li>
+  </ul>
+</div>
+
+<h2>1. Why a 4-Wave Kernel Stalls the Matrix Pipe</h2>
+<p>One Compute Unit (CU) on MI355X has 4 SIMDs. Each SIMD has a Matrix pipe (MFMA) and a Vector pipe (VALU).</p>
+<p>In a 4-wave kernel, each SIMD holds only one wave. That wave runs QK, then softmax, then a barrier, then PV.</p>
+<p>Softmax waits for QK. PV waits for softmax. Thus one wave cannot keep both pipes busy at the same time.</p>
+<svg viewBox="0 0 1020 270" xmlns="http://www.w3.org/2000/svg">
+  <text x="18" y="26" class="title">Figure 1. Why a 4-wave kernel stalls on MI355X (1 wave per SIMD)</text>
+  <text x="18" y="44" class="subt">Each SIMD has a Matrix pipe (MFMA) and a Vector pipe (VALU). With 1 wave per SIMD, these two pipes work one after the other.</text>
+
+  <text x="18" y="88" class="lbl">MFMA pipe</text>
+  <text x="18" y="102" class="mu">(matrix math)</text>
+  <rect x="120" y="68" width="150" height="44" rx="5" fill="#2f6db5"/>
+  <text x="195" y="94" text-anchor="middle" class="wh">QK(j)</text>
+  <rect x="274" y="68" width="176" height="44" rx="5" fill="#f3f4f7" stroke="#c7ceda" stroke-dasharray="5 4"/>
+  <text x="362" y="94" text-anchor="middle" class="mu">IDLE (waits for softmax)</text>
+  <rect x="454" y="68" width="150" height="44" rx="5" fill="#2f6db5"/>
+  <text x="529" y="94" text-anchor="middle" class="wh">PV(j)</text>
+  <rect x="608" y="68" width="120" height="44" rx="5" fill="#f3f4f7" stroke="#c7ceda" stroke-dasharray="5 4"/>
+  <text x="668" y="94" text-anchor="middle" class="mu">IDLE (HBM wait)</text>
+  <rect x="732" y="68" width="150" height="44" rx="5" fill="#2f6db5"/>
+  <text x="807" y="94" text-anchor="middle" class="wh">QK(j+1)</text>
+  <rect x="886" y="68" width="114" height="44" rx="5" fill="#f3f4f7" stroke="#c7ceda" stroke-dasharray="5 4"/>
+  <text x="943" y="94" text-anchor="middle" class="mu">IDLE ...</text>
+
+  <text x="18" y="152" class="lbl">VALU + LDS</text>
+  <text x="18" y="166" class="mu">(softmax + sync)</text>
+  <rect x="120" y="132" width="150" height="44" rx="5" fill="#f3f4f7" stroke="#c7ceda" stroke-dasharray="5 4"/>
+  <text x="195" y="158" text-anchor="middle" class="mu">IDLE</text>
+  <rect x="274" y="132" width="120" height="44" rx="5" fill="#d97724"/>
+  <text x="334" y="158" text-anchor="middle" class="wh">Softmax(j)</text>
+  <rect x="398" y="132" width="52" height="44" rx="5" fill="#c94038"/>
+  <text x="424" y="158" text-anchor="middle" class="whsm">BAR</text>
+  <rect x="454" y="132" width="150" height="44" rx="5" fill="#f3f4f7" stroke="#c7ceda" stroke-dasharray="5 4"/>
+  <text x="529" y="158" text-anchor="middle" class="mu">IDLE</text>
+  <rect x="608" y="132" width="120" height="44" rx="5" fill="#7b4bb7"/>
+  <text x="668" y="158" text-anchor="middle" class="wh">Wait KV(j+1)</text>
+  <rect x="732" y="132" width="150" height="44" rx="5" fill="#f3f4f7" stroke="#c7ceda" stroke-dasharray="5 4"/>
+  <text x="807" y="158" text-anchor="middle" class="mu">IDLE</text>
+  <rect x="886" y="132" width="114" height="44" rx="5" fill="#d97724"/>
+  <text x="943" y="158" text-anchor="middle" class="wh">Softmax(j+1)</text>
+
+  <line x1="120" y1="205" x2="728" y2="205" stroke="#1d2330" stroke-width="2"/>
+  <line x1="120" y1="198" x2="120" y2="212" stroke="#1d2330" stroke-width="2"/>
+  <line x1="728" y1="198" x2="728" y2="212" stroke="#1d2330" stroke-width="2"/>
+  <text x="424" y="226" text-anchor="middle" class="lbl">1 KV tile = QK + Softmax + Barrier + PV + HBM Wait (serial sum)</text>
+  <text x="424" y="246" text-anchor="middle" class="mu">HK PR 6743 ATT trace: 5,213 cycles per 128 keys (only 19.6% MFMA pipe use).</text>
+</svg>
+
+<h2>2. Two Independent 4-Wave Teams on One CU</h2>
+<p>To keep the matrix pipe full, we run <strong>8 waves</strong> on one CU. We divide those 8 waves into two teams:</p>
+<div class="grid2">
+  <div class="card" style="border-top:4px solid var(--blue)">
+    <h3><span class="badge-b">Group 0</span> Waves 0, 1, 2, 3</h3>
+    <p>Computes only <strong>even</strong> 64-key tiles: Tile 0, Tile 2, Tile 4, and so on.</p>
+    <p>Uses private LDS buffers (<code>KV_even[2]</code>, <code>P_even</code>) and a private sum <code>(O_even, m_even, l_even)</code>.</p>
+  </div>
+  <div class="card" style="border-top:4px solid var(--orange)">
+    <h3><span class="badge-o">Group 1</span> Waves 4, 5, 6, 7</h3>
+    <p>Computes only <strong>odd</strong> 64-key tiles: Tile 1, Tile 3, Tile 5, and so on.</p>
+    <p>Uses private LDS buffers (<code>KV_odd[2]</code>, <code>P_odd</code>) and a private sum <code>(O_odd, m_odd, l_odd)</code>.</p>
+  </div>
+</div>
+<p>Inside each 4-wave team, work splits just like Candidate B2. During QK, each wave computes 16 of the 64 keys.</p>
+<p>During PV, each wave computes 128 of the 512 output dims. The two teams never share data inside the KV loop.</p>
+<p>After the loop ends, the two teams merge their partial outputs once in the epilogue.</p>
+<svg viewBox="0 0 1020 355" xmlns="http://www.w3.org/2000/svg">
+  <text x="18" y="26" class="title">Figure 2. Split 8 waves into two independent 4-wave teams on one CU (M = 32 rows)</text>
+  <text x="18" y="44" class="subt">Each SIMD holds 1 blue wave (Group 0) and 1 orange wave (Group 1). The two teams process different KV tiles and never sync data in the loop.</text>
+
+  <rect x="18" y="62" width="468" height="274" rx="8" fill="#fafbfc" stroke="#d9dee7"/>
+  <text x="34" y="84" class="lbl">Hardware placement: 1 CU = 4 SIMDs x 2 waves = 8 waves</text>
+
+  <text x="34" y="124" class="lbl">SIMD 0</text>
+  <rect x="102" y="100" width="176" height="36" rx="5" fill="#2f6db5"/>
+  <text x="190" y="122" text-anchor="middle" class="wh">W0: K 0..15 | D 0..127</text>
+  <rect x="292" y="100" width="176" height="36" rx="5" fill="#d97724"/>
+  <text x="380" y="122" text-anchor="middle" class="wh">W4: K 0..15 | D 0..127</text>
+
+  <text x="34" y="170" class="lbl">SIMD 1</text>
+  <rect x="102" y="146" width="176" height="36" rx="5" fill="#2f6db5"/>
+  <text x="190" y="168" text-anchor="middle" class="wh">W1: K 16..31 | D 128..255</text>
+  <rect x="292" y="146" width="176" height="36" rx="5" fill="#d97724"/>
+  <text x="380" y="168" text-anchor="middle" class="wh">W5: K 16..31 | D 128..255</text>
+
+  <text x="34" y="216" class="lbl">SIMD 2</text>
+  <rect x="102" y="192" width="176" height="36" rx="5" fill="#2f6db5"/>
+  <text x="190" y="214" text-anchor="middle" class="wh">W2: K 32..47 | D 256..383</text>
+  <rect x="292" y="192" width="176" height="36" rx="5" fill="#d97724"/>
+  <text x="380" y="214" text-anchor="middle" class="wh">W6: K 32..47 | D 256..383</text>
+
+  <text x="34" y="262" class="lbl">SIMD 3</text>
+  <rect x="102" y="238" width="176" height="36" rx="5" fill="#2f6db5"/>
+  <text x="190" y="260" text-anchor="middle" class="wh">W3: K 48..63 | D 384..511</text>
+  <rect x="292" y="238" width="176" height="36" rx="5" fill="#d97724"/>
+  <text x="380" y="260" text-anchor="middle" class="wh">W7: K 48..63 | D 384..511</text>
+
+  <text x="190" y="298" text-anchor="middle" class="lbl" fill="#2f6db5">Group 0 (W0..W3)</text>
+  <text x="190" y="314" text-anchor="middle" class="mu">Even 64-key tiles: 0, 2, 4, ...</text>
+  <text x="380" y="298" text-anchor="middle" class="lbl" fill="#d97724">Group 1 (W4..W7)</text>
+  <text x="380" y="314" text-anchor="middle" class="mu">Odd 64-key tiles: 1, 3, 5, ...</text>
+
+  <rect x="504" y="62" width="498" height="274" rx="8" fill="#fafbfc" stroke="#d9dee7"/>
+  <text x="522" y="84" class="lbl">Data ownership: KV sequence split along N (even vs odd tiles)</text>
+
+  <rect x="522" y="102" width="72" height="34" rx="4" fill="#2f6db5"/>
+  <text x="558" y="123" text-anchor="middle" class="wh">Tile 0</text>
+  <rect x="600" y="102" width="72" height="34" rx="4" fill="#d97724"/>
+  <text x="636" y="123" text-anchor="middle" class="wh">Tile 1</text>
+  <rect x="678" y="102" width="72" height="34" rx="4" fill="#2f6db5"/>
+  <text x="714" y="123" text-anchor="middle" class="wh">Tile 2</text>
+  <rect x="756" y="102" width="72" height="34" rx="4" fill="#d97724"/>
+  <text x="792" y="123" text-anchor="middle" class="wh">Tile 3</text>
+  <rect x="834" y="102" width="72" height="34" rx="4" fill="#2f6db5"/>
+  <text x="870" y="123" text-anchor="middle" class="wh">Tile 4</text>
+  <rect x="912" y="102" width="72" height="34" rx="4" fill="#d97724"/>
+  <text x="948" y="123" text-anchor="middle" class="wh">Tile 5</text>
+
+  <rect x="522" y="156" width="222" height="94" rx="6" fill="#edf4fc" stroke="#2f6db5"/>
+  <text x="633" y="178" text-anchor="middle" class="lbl" fill="#2f6db5">Group 0 private state</text>
+  <text x="536" y="198" class="sm">- KV ring: KV_even[2] (64 KB)</text>
+  <text x="536" y="216" class="sm">- Softmax P: P_even (2 KB)</text>
+  <text x="536" y="234" class="sm">- Output sum: (O_even, m_even, l_even)</text>
+
+  <rect x="762" y="156" width="222" height="94" rx="6" fill="#fff5eb" stroke="#d97724"/>
+  <text x="873" y="178" text-anchor="middle" class="lbl" fill="#d97724">Group 1 private state</text>
+  <text x="776" y="198" class="sm">- KV ring: KV_odd[2] (64 KB)</text>
+  <text x="776" y="216" class="sm">- Softmax P: P_odd (2 KB)</text>
+  <text x="776" y="234" class="sm">- Output sum: (O_odd, m_odd, l_odd)</text>
+
+  <line x1="633" y1="250" x2="720" y2="278" stroke="#2f6db5" stroke-width="2"/>
+  <line x1="873" y1="250" x2="786" y2="278" stroke="#d97724" stroke-width="2"/>
+  <rect x="612" y="278" width="282" height="44" rx="6" fill="#2d8a56"/>
+  <text x="753" y="298" text-anchor="middle" class="wh">Epilogue (once after loop): Merge</text>
+  <text x="753" y="314" text-anchor="middle" class="whsm">(O_even, m_even, l_even) + (O_odd, m_odd, l_odd) -&gt; O</text>
+</svg>
+
+<h2>3. How the Ping-Pong Loop Works</h2>
+<p>Both teams run the exact same loop code. Group 1 simply starts one phase behind Group 0.</p>
+<p>Each 128-key step has two halves: <strong>Phase A</strong> and <strong>Phase B</strong>. One <code>s_barrier</code> separates them.</p>
+<ul>
+  <li><strong>Phase A:</strong> Group 0 sets <code>s_setprio(1)</code> and runs <code>PV(2j-2)</code> then <code>QK(2j)</code>. Group 1 sets <code>s_setprio(0)</code> and runs <code>Softmax(2j-1)</code> then <code>Gather(2j+1)</code>.</li>
+  <li><strong>Barrier:</strong> All 8 waves stop at one shared <code>s_barrier</code>. Both teams then swap priorities.</li>
+  <li><strong>Phase B:</strong> Group 1 sets <code>s_setprio(1)</code> and runs <code>PV(2j-1)</code> then <code>QK(2j+1)</code>. Group 0 sets <code>s_setprio(0)</code> and runs <code>Softmax(2j)</code> then <code>Gather(2j+2)</code>.</li>
+</ul>
+<p>Each SIMD holds one wave from Group 0 and one wave from Group 1. The MFMA pipe stays full while the partner wave hides VALU and VMEM work.</p>
+<svg viewBox="0 0 1020 390" xmlns="http://www.w3.org/2000/svg">
+  <text x="18" y="26" class="title">Figure 3. The Ping-Pong schedule on one SIMD (Group 0 vs Group 1 in opposite phases)</text>
+  <text x="18" y="44" class="subt">One team runs high-priority MFMAs (s_setprio 1) while the other team runs low-priority Softmax + HBM gather (s_setprio 0) on the same SIMD.</text>
+  <rect x="130" y="60" width="250" height="24" rx="4" fill="#eef1f6"/>
+  <text x="255" y="76" text-anchor="middle" class="lbl">Phase A (~512 cyc)</text>
+  <rect x="414" y="60" width="250" height="24" rx="4" fill="#eef1f6"/>
+  <text x="539" y="76" text-anchor="middle" class="lbl">Phase B (~512 cyc)</text>
+  <rect x="698" y="60" width="250" height="24" rx="4" fill="#eef1f6"/>
+  <text x="823" y="76" text-anchor="middle" class="lbl">Next Phase A (~512 cyc)</text>
+  <rect x="386" y="60" width="22" height="246" rx="4" fill="#c94038"/><text x="397" y="185" text-anchor="middle" class="whsm" transform="rotate(-90 397 185)">s_barrier (all 8 waves)</text>
+  <rect x="670" y="60" width="22" height="246" rx="4" fill="#c94038"/><text x="681" y="185" text-anchor="middle" class="whsm" transform="rotate(-90 681 185)">s_barrier (all 8 waves)</text>
+  <rect x="954" y="60" width="22" height="246" rx="4" fill="#c94038"/><text x="965" y="185" text-anchor="middle" class="whsm" transform="rotate(-90 965 185)">s_barrier (all 8 waves)</text>
+  <text x="18" y="124" class="lbl" fill="#2f6db5">Group 0</text>
+  <text x="18" y="140" class="mu">(even tiles)</text>
+  <rect x="130" y="96" width="118" height="62" rx="6" fill="#2f6db5"/>
+  <text x="189" y="118" text-anchor="middle" class="wh">PV(2j-2)</text>
+  <text x="189" y="135" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="189" y="150" text-anchor="middle" class="whsm">reads P_e(2j-2)</text> <rect x="252" y="96" width="128" height="62" rx="6" fill="#1e5394"/>
+  <text x="316" y="118" text-anchor="middle" class="wh">QK(2j)</text>
+  <text x="316" y="135" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="316" y="150" text-anchor="middle" class="whsm">writes M_even</text> <rect x="414" y="96" width="132" height="62" rx="6" fill="#5e97db"/>
+  <text x="480" y="118" text-anchor="middle" class="wh">Softmax(2j)</text>
+  <text x="480" y="135" text-anchor="middle" class="whsm">VALU prio=0</text>
+  <text x="480" y="150" text-anchor="middle" class="whsm">writes P_even(2j)</text> <rect x="550" y="96" width="114" height="62" rx="6" fill="#7b4bb7"/>
+  <text x="607" y="118" text-anchor="middle" class="wh">Gather(2j+2)</text>
+  <text x="607" y="135" text-anchor="middle" class="whsm">VMEM prio=0</text>
+  <text x="607" y="150" text-anchor="middle" class="whsm">HBM -&gt; LDS</text> <rect x="698" y="96" width="118" height="62" rx="6" fill="#2f6db5"/>
+  <text x="757" y="118" text-anchor="middle" class="wh">PV(2j)</text>
+  <text x="757" y="135" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="757" y="150" text-anchor="middle" class="whsm">reads P_even(2j)</text> <rect x="820" y="96" width="128" height="62" rx="6" fill="#1e5394"/>
+  <text x="884" y="118" text-anchor="middle" class="wh">QK(2j+2)</text>
+  <text x="884" y="135" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="884" y="150" text-anchor="middle" class="whsm">writes M_even</text>
+  <text x="18" y="208" class="lbl" fill="#d97724">Group 1</text>
+  <text x="18" y="224" class="mu">(odd tiles)</text>
+  <rect x="130" y="180" width="132" height="62" rx="6" fill="#eb9d52"/>
+  <text x="196" y="202" text-anchor="middle" class="wh">Softmax(2j-1)</text>
+  <text x="196" y="219" text-anchor="middle" class="whsm">VALU prio=0</text>
+  <text x="196" y="234" text-anchor="middle" class="whsm">writes P_odd(2j-1)</text> <rect x="266" y="180" width="114" height="62" rx="6" fill="#7b4bb7"/>
+  <text x="323" y="202" text-anchor="middle" class="wh">Gather(2j+1)</text>
+  <text x="323" y="219" text-anchor="middle" class="whsm">VMEM prio=0</text>
+  <text x="323" y="234" text-anchor="middle" class="whsm">HBM -&gt; LDS</text> <rect x="414" y="180" width="118" height="62" rx="6" fill="#d97724"/>
+  <text x="473" y="202" text-anchor="middle" class="wh">PV(2j-1)</text>
+  <text x="473" y="219" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="473" y="234" text-anchor="middle" class="whsm">reads P_odd(2j-1)</text> <rect x="536" y="180" width="128" height="62" rx="6" fill="#b55d14"/>
+  <text x="600" y="202" text-anchor="middle" class="wh">QK(2j+1)</text>
+  <text x="600" y="219" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="600" y="234" text-anchor="middle" class="whsm">writes M_odd</text> <rect x="698" y="180" width="132" height="62" rx="6" fill="#eb9d52"/>
+  <text x="764" y="202" text-anchor="middle" class="wh">Softmax(2j+1)</text>
+  <text x="764" y="219" text-anchor="middle" class="whsm">VALU prio=0</text>
+  <text x="764" y="234" text-anchor="middle" class="whsm">writes P_odd(2j+1)</text> <rect x="834" y="180" width="114" height="62" rx="6" fill="#7b4bb7"/>
+  <text x="891" y="202" text-anchor="middle" class="wh">Gather(2j+3)</text>
+  <text x="891" y="219" text-anchor="middle" class="whsm">VMEM prio=0</text>
+  <text x="891" y="234" text-anchor="middle" class="whsm">HBM -&gt; LDS</text>
+  <text x="18" y="282" class="lbl" fill="#2d8a56">SIMD result</text>
+  <text x="18" y="296" class="mu">(MFMA pipe)</text>
+  <rect x="130" y="264" width="250" height="36" rx="5" fill="#2d8a56"/>
+  <text x="255" y="286" text-anchor="middle" class="wh">MFMA 100% busy (G0) + VALU hidden (G1)</text>
+  <rect x="414" y="264" width="250" height="36" rx="5" fill="#2d8a56"/>
+  <text x="539" y="286" text-anchor="middle" class="wh">MFMA 100% busy (G1) + VALU hidden (G0)</text>
+  <rect x="698" y="264" width="250" height="36" rx="5" fill="#2d8a56"/>
+  <text x="823" y="286" text-anchor="middle" class="wh">MFMA 100% busy (G0) + VALU hidden (G1)</text>
+  <rect x="130" y="320" width="846" height="54" rx="6" fill="#edf8f1" stroke="#8fd1a6"/>
+  <text x="146" y="341" class="lbl" fill="#175532">Why one single barrier serves BOTH teams at once:</text>
+  <text x="146" y="360" class="sm">At the Phase A -&gt; B barrier: Group 0 publishes M_even (for its own Softmax in B), AND Group 1 publishes P_odd (for its own PV in B).</text>
+</svg>
+
+<div class="card callout">
+  <h3>Why One Shared Barrier Does Double Duty</h3>
+  <p>A 4-wave split-N kernel needs 2 barriers per 64-key tile. One syncs row max <code>M</code>. One syncs probabilities <code>P</code>.</p>
+  <p>In ping-pong, the Phase A to B barrier publishes Group 0 <code>M_even</code> AND Group 1 <code>P_odd</code> together.</p>
+  <p>That cuts barriers to <strong>1 per 64-key tile</strong> (2 per 128 keys, vs 3 in HK PR 6743).</p>
+</div>
+
+<h2>4. Follow One Tile Step by Step</h2>
+<p>Tile labels like <code>2j-2</code> and <code>2j+2</code> can look hard at first. Figure 4 tracks one tile, <strong>Tile 2j</strong>, across four steps.</p>
+<p>Note the order in Phase A: Group 0 runs <code>PV(2j-2)</code> <em>before</em> <code>QK(2j)</code>.</p>
+<p>That order gives the Tile 2j gather over 700 cycles to reach LDS before <code>QK(2j)</code> waits on <code>vmcnt(0)</code>.</p>
+<svg viewBox="0 0 1020 265" xmlns="http://www.w3.org/2000/svg">
+  <text x="18" y="26" class="title">Figure 4. Follow ONE tile (Tile 2j in Group 0) from HBM load to PV output</text>
+  <text x="18" y="44" class="subt">Two big wins: (1) HBM gather hides behind Phase B + PV(2j-2), and (2) score matrix S lives in registers for only one step.</text>
+
+  <rect x="20" y="68" width="215" height="122" rx="8" fill="#f4effa" stroke="#7b4bb7" stroke-width="2"/>
+  <text x="127" y="90" text-anchor="middle" class="lbl" fill="#7b4bb7">Step 1: Previous Phase B</text>
+  <text x="34" y="114" class="sm">Issue async HBM gather</text>
+  <text x="34" y="132" class="sm">for Tile 2j into LDS</text>
+  <text x="34" y="150" class="sm">slot KV_even[buf].</text>
+  <text x="34" y="174" class="mu">No wait yet!</text>
+
+  <polygon points="240,129 262,129 254,122 268,129 254,136 262,129" fill="#5b6475"/>
+
+  <rect x="272" y="68" width="230" height="122" rx="8" fill="#edf4fc" stroke="#2f6db5" stroke-width="2"/>
+  <text x="387" y="90" text-anchor="middle" class="lbl" fill="#2f6db5">Step 2: Phase A (prio=1)</text>
+  <text x="286" y="114" class="sm">1. Run PV(2j-2) first</text>
+  <text x="286" y="132" class="sm">   (hides HBM load of 2j).</text>
+  <text x="286" y="150" class="sm">2. s_waitcnt vmcnt(0).</text>
+  <text x="286" y="168" class="sm">3. Run QK(2j) -&gt; regs S.</text>
+
+  <polygon points="507,129 529,129 521,122 535,129 521,136 529,129" fill="#5b6475"/>
+
+  <rect x="539" y="68" width="222" height="122" rx="8" fill="#fff5eb" stroke="#d97724" stroke-width="2"/>
+  <text x="650" y="90" text-anchor="middle" class="lbl" fill="#d97724">Step 3: Phase B (prio=0)</text>
+  <text x="553" y="114" class="sm">1. Softmax on regs S.</text>
+  <text x="553" y="132" class="sm">2. Write FP8 P_even(2j)</text>
+  <text x="553" y="150" class="sm">   to LDS (2 KB).</text>
+  <text x="553" y="168" class="sm">3. Free regs S right away.</text>
+
+  <polygon points="766,129 788,129 780,122 794,129 780,136 788,129" fill="#5b6475"/>
+
+  <rect x="798" y="68" width="202" height="122" rx="8" fill="#edf8f1" stroke="#2d8a56" stroke-width="2"/>
+  <text x="899" y="90" text-anchor="middle" class="lbl" fill="#2d8a56">Step 4: Next Phase A</text>
+  <text x="812" y="114" class="sm">1. Read P_even(2j) and</text>
+  <text x="812" y="132" class="sm">   KV_even[buf] from LDS.</text>
+  <text x="812" y="150" class="sm">2. Run PV(2j) into O_even.</text>
+  <text x="812" y="174" class="mu">Tile 2j is complete.</text>
+
+  <line x1="127" y1="214" x2="430" y2="214" stroke="#7b4bb7" stroke-width="3"/>
+  <line x1="127" y1="206" x2="127" y2="222" stroke="#7b4bb7" stroke-width="2"/>
+  <line x1="430" y1="206" x2="430" y2="222" stroke="#7b4bb7" stroke-width="2"/>
+  <text x="278" y="236" text-anchor="middle" class="lbl" fill="#7b4bb7">HBM gather hide window (~700+ cycles)</text>
+
+  <line x1="470" y1="214" x2="660" y2="214" stroke="#d97724" stroke-width="3"/>
+  <line x1="470" y1="206" x2="470" y2="222" stroke="#d97724" stroke-width="2"/>
+  <line x1="660" y1="206" x2="660" y2="222" stroke="#d97724" stroke-width="2"/>
+  <text x="565" y="236" text-anchor="middle" class="lbl" fill="#d97724">S live range (single buffer = 8 regs)</text>
+</svg>
+
+<h2>5. How Frozen Max Makes Ping-Pong Faster</h2>
+<p>Standard online softmax syncs the row max across 4 waves on every tile. It then computes <code>alpha</code> and rescales all 64 output registers.</p>
+<p>In <em>Fused-Softmax Attention</em> (<code>arXiv:2611.09225</code>), each row freezes its reference max <code>m_ref</code> after the first tile.</p>
+<p>On more than 99.9% of tiles, scores stay below the overflow gate. The kernel skips max sync and skips <code>O *= alpha</code>.</p>
+<p>If a rare large score trips the gate, a rollback path recomputes safely.</p>
+<svg viewBox="0 0 1020 260" xmlns="http://www.w3.org/2000/svg">
+  <text x="18" y="26" class="title">Figure 5. Standard online softmax vs Frozen Max (arXiv:2611.09225) inside Phase B</text>
+  <text x="18" y="44" class="subt">Frozen Max removes cross-wave max sync and O *= alpha rescale on more than 99.9% of tiles.</text>
+
+  <rect x="20" y="62" width="474" height="182" rx="8" fill="#fafbfc" stroke="#d9dee7"/>
+  <text x="36" y="84" class="lbl" fill="#c94038">A. Standard online softmax (every tile)</text>
+  <rect x="36" y="98" width="102" height="44" rx="5" fill="#d97724"/>
+  <text x="87" y="118" text-anchor="middle" class="whsm">Write M_i</text>
+  <text x="87" y="133" text-anchor="middle" class="whsm">to LDS</text>
+  <rect x="148" y="98" width="104" height="44" rx="5" fill="#d97724"/>
+  <text x="200" y="118" text-anchor="middle" class="whsm">Read 4x M</text>
+  <text x="200" y="133" text-anchor="middle" class="whsm">m_new = max</text>
+  <rect x="262" y="98" width="104" height="44" rx="5" fill="#c94038"/>
+  <text x="314" y="118" text-anchor="middle" class="whsm">O *= alpha</text>
+  <text x="314" y="133" text-anchor="middle" class="whsm">64 VALU ops</text>
+  <rect x="376" y="98" width="104" height="44" rx="5" fill="#5e97db"/>
+  <text x="428" y="118" text-anchor="middle" class="whsm">exp2 + pack</text>
+  <text x="428" y="133" text-anchor="middle" class="whsm">write P</text>
+  <text x="36" y="170" class="sm">- Extra LDS writes and reads for M every tile.</text>
+  <text x="36" y="190" class="sm">- Rescale touches all 64 Acc registers when max moves.</text>
+  <text x="36" y="210" class="sm">- Branch divergence can make 3 WGs drift apart in L2.</text>
+
+  <rect x="520" y="62" width="480" height="182" rx="8" fill="#edf8f1" stroke="#8fd1a6"/>
+  <text x="536" y="84" class="lbl" fill="#175532">B. Frozen Max with rollback (&gt;99.9% of tiles)</text>
+  <rect x="536" y="98" width="136" height="44" rx="5" fill="#2d8a56"/>
+  <text x="604" y="118" text-anchor="middle" class="whsm">Use fixed m_ref</text>
+  <text x="604" y="133" text-anchor="middle" class="whsm">(no M in LDS)</text>
+  <rect x="684" y="98" width="144" height="44" rx="5" fill="#2d8a56"/>
+  <text x="756" y="118" text-anchor="middle" class="whsm">exp2(S - m_ref)</text>
+  <text x="756" y="133" text-anchor="middle" class="whsm">pack + write P</text>
+  <rect x="840" y="98" width="144" height="44" rx="5" fill="#2f6db5"/>
+  <text x="912" y="118" text-anchor="middle" class="whsm">Gate check (&lt;2^32)</text>
+  <text x="912" y="133" text-anchor="middle" class="whsm">rare rollback path</text>
+  <text x="536" y="170" class="sm">- Zero M LDS traffic and zero O *= alpha in the fast path.</text>
+  <text x="536" y="190" class="sm">- Short, fixed-cost Phase B finishes well before Phase A MFMA.</text>
+  <text x="536" y="210" class="sm">- Exact fallback if a later tile has a very large logit.</text>
+</svg>
+
+<h2>6. Hardware Fit (M = 32) and 3-WG Reuse for M = 96</h2>
+<p>At 2 waves per SIMD on MI355X, each wave gets <strong>256 vector registers</strong> (VGPR + AGPR). All 8 waves share <strong>160 KB of LDS</strong>.</p>
+<table>
+  <thead>
+    <tr>
+      <th>Resource (M = 32, D = 512, 64 keys/tile)</th>
+      <th class="num">MI355X Limit</th>
+      <th class="num">Split-N Ping-Pong</th>
+      <th>Status</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Registers per wave (<code>Q=64</code>, <code>Acc=64</code>, <code>S=8</code>, <code>P=8</code>, <code>KV=16</code>, state <code>32</code>)</td>
+      <td class="num">256 regs</td>
+      <td class="num">~192 regs</td>
+      <td class="good">Fits (~64 spare, 0 spills)</td>
+    </tr>
+    <tr>
+      <td>Workgroup LDS (<code>KV_even[2]=64</code>, <code>KV_odd[2]=64</code>, <code>P=4</code>, <code>idx/M=10</code> KB)</td>
+      <td class="num">160 KB</td>
+      <td class="num">~142 KB</td>
+      <td class="good">Fits (151 KB with RoPE)</td>
+    </tr>
+    <tr>
+      <td>Barriers per 128 keys</td>
+      <td class="num">3 in HK PR 6743</td>
+      <td class="num">2</td>
+      <td class="good">-33% barrier sync</td>
+    </tr>
+    <tr>
+      <td>MFMA work per 64-key tile (<code>4 QK x 2 M + 4 PV</code>)</td>
+      <td class="num">-</td>
+      <td class="num">512 cyc</td>
+      <td class="good">Hides ~180 cyc VALU</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>For K3 verify (<code>M = 96</code>), one workgroup cannot fit 96 rows in 256 registers.</p>
+<p>Instead, we launch <strong>3 workgroups of <code>M = 32</code></strong> for the same KV slice on 3 CUs of the <strong>same XCD</strong>.</p>
+<p>Each workgroup runs at 1 WG per CU, so all 3 launch together in wave 1. Workgroup 0 loads KV into the shared 4 MB XCD L2 cache.</p>
+<p>Workgroups 1 and 2 hit that L2 cache (and 256 MB MALL) instead of triple-load from HBM.</p>
+<svg viewBox="0 0 1020 310" xmlns="http://www.w3.org/2000/svg">
+  <text x="18" y="26" class="title">Figure 6. Hardware budget (M = 32) and 3-WG XCD reuse for K3 verify (M = 96)</text>
+  <text x="18" y="44" class="subt">Left: Registers and LDS fit comfortably with 0 spills. Right: Three M = 32 workgroups share KV in the same XCD L2 cache.</text>
+
+  <rect x="18" y="62" width="490" height="232" rx="8" fill="#fafbfc" stroke="#d9dee7"/>
+  <text x="34" y="84" class="lbl">A. Per-wave registers (cap = 256 at 2 waves/SIMD)</text>
+  <rect x="34" y="96" width="110" height="34" rx="3" fill="#7b4bb7"/>
+  <text x="89" y="117" text-anchor="middle" class="whsm">Q: 64</text>
+  <rect x="145" y="96" width="110" height="34" rx="3" fill="#2f6db5"/>
+  <text x="200" y="117" text-anchor="middle" class="whsm">Acc: 64</text>
+  <rect x="256" y="96" width="28" height="34" rx="3" fill="#d97724"/>
+  <text x="270" y="117" text-anchor="middle" class="whsm">S+P</text>
+  <rect x="285" y="96" width="28" height="34" rx="3" fill="#2d8a56"/>
+  <text x="299" y="117" text-anchor="middle" class="whsm">KV</text>
+  <rect x="314" y="96" width="54" height="34" rx="3" fill="#6e7787"/>
+  <text x="341" y="117" text-anchor="middle" class="whsm">State:32</text>
+  <rect x="369" y="96" width="106" height="34" rx="3" fill="#e6f5ea" stroke="#8fd1a6" stroke-dasharray="4 3"/>
+  <text x="422" y="117" text-anchor="middle" class="sm" fill="#175532">~64 spare</text>
+  <text x="34" y="147" class="mu">Total ~192 regs/wave (VGPR + AGPR) &lt;= 256 limit. Zero spills, zero Q_LDS.</text>
+
+  <text x="34" y="182" class="lbl">B. Workgroup LDS (cap = 160 KB on gfx950)</text>
+  <rect x="34" y="194" width="176" height="34" rx="3" fill="#2f6db5"/>
+  <text x="122" y="215" text-anchor="middle" class="whsm">KV_even[2]: 64 KB</text>
+  <rect x="211" y="194" width="176" height="34" rx="3" fill="#d97724"/>
+  <text x="299" y="215" text-anchor="middle" class="whsm">KV_odd[2]: 64 KB</text>
+  <rect x="388" y="194" width="38" height="34" rx="3" fill="#7b4bb7"/>
+  <text x="407" y="215" text-anchor="middle" class="whsm">P+idx</text>
+  <rect x="427" y="194" width="48" height="34" rx="3" fill="#e6f5ea" stroke="#8fd1a6" stroke-dasharray="4 3"/>
+  <text x="451" y="215" text-anchor="middle" class="sm" fill="#175532">18 KB</text>
+  <text x="34" y="245" class="mu">Total ~142 KB (151 KB with RoPE tail) &lt;= 160 KB limit. 1 WG/CU.</text>
+  <text x="34" y="274" class="sm" fill="#175532">Fits MI355X with margin on both register file and LDS.</text>
+
+  <rect x="526" y="62" width="476" height="232" rx="8" fill="#fafbfc" stroke="#d9dee7"/>
+  <text x="542" y="84" class="lbl">C. How M = 96 runs as 3 WGs on one XCD (L2 reuse)</text>
+  <rect x="542" y="98" width="136" height="58" rx="6" fill="#2f6db5"/>
+  <text x="610" y="121" text-anchor="middle" class="wh">WG 0 (CU 0)</text>
+  <text x="610" y="140" text-anchor="middle" class="whsm">rows 0..31</text>
+  <rect x="696" y="98" width="136" height="58" rx="6" fill="#2f6db5"/>
+  <text x="764" y="121" text-anchor="middle" class="wh">WG 1 (CU 1)</text>
+  <text x="764" y="140" text-anchor="middle" class="whsm">rows 32..63</text>
+  <rect x="850" y="98" width="136" height="58" rx="6" fill="#2f6db5"/>
+  <text x="918" y="121" text-anchor="middle" class="wh">WG 2 (CU 2)</text>
+  <text x="918" y="140" text-anchor="middle" class="whsm">rows 64..95</text>
+  <line x1="610" y1="156" x2="610" y2="188" stroke="#2d8a56" stroke-width="2"/>
+  <line x1="764" y1="156" x2="764" y2="188" stroke="#2d8a56" stroke-width="2"/>
+  <line x1="918" y1="156" x2="918" y2="188" stroke="#2d8a56" stroke-width="2"/>
+  <rect x="542" y="188" width="444" height="44" rx="6" fill="#2d8a56"/>
+  <text x="764" y="207" text-anchor="middle" class="wh">Shared XCD L2 Cache (4 MB) + MALL (256 MB)</text>
+  <text x="764" y="223" text-anchor="middle" class="whsm">WG 0 fetches KV from HBM -&gt; WG 1 and WG 2 hit L2 / MALL</text>
+  <text x="542" y="256" class="sm">- All 3 WGs launch in wave 1 on the same XCD (no wave-2 lag).</text>
+  <text x="542" y="274" class="sm">- Frozen max keeps all 3 WGs in lockstep inside the L2 window.</text>
+</svg>
+
+<div class="card warnbox">
+  <h3>Final Step: Exact Merge in the Epilogue</h3>
+  <p>After the KV loop ends, Group 0 holds <code>(O_even, m_even, l_even)</code>. Group 1 holds <code>(O_odd, m_odd, l_odd)</code>.</p>
+  <p>Group 1 writes its partial output to LDS, which is now free. After one barrier, Group 0 reads it, merges both terms once, and writes <code>O</code>.</p>
+</div>
+
+
+<h2>7. How the Implemented Kernel Currently Works</h2>
+<p>The kernel lives in <code>mla_pagesize1_fp8_fp8_pp8.py</code>. It passes all 11 accuracy tests across <code>topk = 37..2048</code>, masked keys, and BF16/FP8 <code>Q</code>.</p>
+<p>It adds four practical changes beyond the basic sketch:</p>
+<ol>
+  <li><strong>1-pass cooperative BF16 <code>Q</code> load:</strong> All 512 threads load 32 rows (16 lanes per row) in one pass. That cuts BF16 <code>Q</code> HBM reads by 16x and pins all <code>Q</code> in <code>a[0:79]</code>.</li>
+  <li><strong>Early gather + zero-LDS ballot mask:</strong> Each group issues KV gathers <em>before</em> softmax. Key validity packs into 2 SGPRs via <code>rocdl.ballot</code> and fuses into QK <code>ks=4</code> with 0 LDS traffic.</li>
+  <li><strong>Two-branch loop with fixed-ref E8M0:</strong> Waves branch once (<code>if is_g0</code>) into two flat loops. Fixed-reference E8M0 MFMA scales remove <code>O *= alpha</code> rescale on every tile.</li>
+  <li><strong>Flat epilogue merge:</strong> Group 1 dumps its 4 accumulators straight into freed <code>KV[0..1]</code> LDS. After one barrier, Group 0 merges both sums once and writes <code>O</code>.</li>
+</ol>
+<svg viewBox="0 0 1020 270" xmlns="http://www.w3.org/2000/svg">
+  <text x="18" y="26" class="title">Figure 7. Current PP8 implementation in FlyDSL (mla_pagesize1_fp8_fp8_pp8.py)</text>
+  <text x="18" y="44" class="subt">Four stages per work item: 1-pass cooperative BF16 Q load, early gather + ballot mask, two-branch ping-pong loop, and flat LDS merge.</text>
+
+  <rect x="20" y="66" width="225" height="178" rx="8" fill="#f4effa" stroke="#7b4bb7" stroke-width="2"/>
+  <text x="132" y="88" text-anchor="middle" class="lbl" fill="#7b4bb7">1. Coop BF16 Q Load</text>
+  <text x="34" y="110" class="sm">- 512 threads = 32 rows x 16</text>
+  <text x="34" y="128" class="sm">- 1 pass (18 dwords/lane)</text>
+  <text x="34" y="146" class="sm">- ds_bpermute 16-lane max</text>
+  <text x="34" y="164" class="sm">- Stage FP8 Q in LDS (18.5 KB)</text>
+  <text x="34" y="182" class="sm">- Pin all Q in a[0:79] (80 AGPR)</text>
+  <text x="34" y="208" class="mu">16x less HBM Q traffic vs</text>
+  <text x="34" y="224" class="mu">2-pass per-wave load.</text>
+
+  <polygon points="250,155 270,155 262,148 276,155 262,162 270,155" fill="#5b6475"/>
+
+  <rect x="280" y="66" width="232" height="178" rx="8" fill="#edf4fc" stroke="#2f6db5" stroke-width="2"/>
+  <text x="396" y="88" text-anchor="middle" class="lbl" fill="#2f6db5">2. Early Gather + Ballot</text>
+  <text x="294" y="110" class="sm">- Gather runs BEFORE Softmax</text>
+  <text x="294" y="128" class="sm">- 9 x buffer_load_dwordx4 lds</text>
+  <text x="294" y="146" class="sm">- valid_key -&gt; rocdl.ballot</text>
+  <text x="294" y="164" class="sm">- Carried in 2 SGPRs (0 LDS!)</text>
+  <text x="294" y="182" class="sm">- Mask fused into QK ks=4</text>
+  <text x="294" y="208" class="mu">mask_keys=1 adds only +0.8%</text>
+  <text x="294" y="224" class="mu">(+2.7 us at T=2048).</text>
+
+  <polygon points="517,155 537,155 529,148 543,155 529,162 537,155" fill="#5b6475"/>
+
+  <rect x="547" y="66" width="228" height="178" rx="8" fill="#fff5eb" stroke="#d97724" stroke-width="2"/>
+  <text x="661" y="88" text-anchor="middle" class="lbl" fill="#d97724">3. Two-Branch Loop</text>
+  <text x="561" y="110" class="sm">- Branch once: if is_g0 else</text>
+  <text x="561" y="128" class="sm">- Group 0: even tiles 2k</text>
+  <text x="561" y="146" class="sm">- Group 1: odd tiles 2k+1</text>
+  <text x="561" y="164" class="sm">- s_setprio(1) for PV + QK</text>
+  <text x="561" y="182" class="sm">- Fixed-ref E8M0 (0 rescale)</text>
+  <text x="561" y="208" class="mu">0 spills inside hot loop.</text>
+  <text x="561" y="224" class="mu">2 barriers per 128 keys.</text>
+
+  <polygon points="780,155 800,155 792,148 806,155 792,162 800,155" fill="#5b6475"/>
+
+  <rect x="810" y="66" width="190" height="178" rx="8" fill="#edf8f1" stroke="#2d8a56" stroke-width="2"/>
+  <text x="905" y="88" text-anchor="middle" class="lbl" fill="#2d8a56">4. Flat LDS Merge</text>
+  <text x="824" y="110" class="sm">- G1 dumps 4 v16f32</text>
+  <text x="824" y="128" class="sm">  into freed KV[0..1]</text>
+  <text x="824" y="146" class="sm">- 16 ds_write_b128/wave</text>
+  <text x="824" y="164" class="sm">- 1 barrier -&gt; G0 reads</text>
+  <text x="824" y="182" class="sm">- Exact ref merge -&gt; O</text>
+  <text x="824" y="208" class="mu">Zero layout transpose.</text>
+  <text x="824" y="224" class="mu">All 11 tests PASS.</text>
+</svg>
+
+<h2>8. Silicon Results and What the Problem Is</h2>
+<p>We captured two 1-CU ATT traces on MI355X GPU 6 (<code>bs=1, ctx=2k</code> and <code>bs=1, ctx=128k</code>) and ran CUDA-graph benchmarks.</p>
+<svg viewBox="0 0 1020 320" xmlns="http://www.w3.org/2000/svg">
+  <text x="18" y="26" class="title">Figure 8. Measured MI355X ATT trace stalls: bs=1 ctx=2k vs bs=1 ctx=128k</text>
+  <text x="18" y="44" class="subt">Real 1-CU ATT stall shares on GPU 6. Barrier and vmcnt stalls dominate both shapes (58-68% of all stalls).</text>
+
+  <rect x="20" y="62" width="474" height="240" rx="8" fill="#fafbfc" stroke="#d9dee7"/>
+  <text x="36" y="84" class="lbl" fill="#2d8a56">A. bs=1, ctx=2k (sp=32, 1 tile/WG) -&gt; 15.3 us (WINS -25%)</text>
+  <text x="36" y="102" class="mu">1.2 MB KV fits in L2, but Group 1 has 0 tiles and waits at barriers.</text>
+  <rect x="36" y="118" width="210" height="34" rx="3" fill="#c94038"/>
+  <text x="141" y="139" text-anchor="middle" class="whsm">s_barrier: 47.6%</text>
+  <rect x="247" y="118" width="88" height="34" rx="3" fill="#7b4bb7"/>
+  <text x="291" y="139" text-anchor="middle" class="whsm">vmcnt 20%</text>
+  <rect x="336" y="118" width="64" height="34" rx="3" fill="#d97724"/>
+  <text x="368" y="139" text-anchor="middle" class="whsm">lgkm 15%</text>
+  <rect x="401" y="118" width="76" height="34" rx="3" fill="#6e7787"/>
+  <text x="439" y="139" text-anchor="middle" class="whsm">Other 17%</text>
+  <text x="36" y="176" class="sm">- Only 1 tile (64 keys) per split -&gt; Group 1 sits idle.</text>
+  <text x="36" y="196" class="sm">- Top stall: s_barrier (avg 1,527 cyc while G0 runs Tile 0).</text>
+  <text x="36" y="216" class="sm">- Still beats 3+1 M=96 (15.3 vs 20.3 us) via 3x more active</text>
+  <text x="36" y="234" class="sm">  CUs (96 vs 32) and 100% L2 hit rate on 1.2 MB KV.</text>
+  <text x="36" y="274" class="mu">Trace: att_pp8_b1_2k/ui_output_agent_54420_dispatch_229</text>
+
+  <rect x="518" y="62" width="482" height="240" rx="8" fill="#fff5eb" stroke="#e5b887"/>
+  <text x="534" y="84" class="lbl" fill="#b55d14">B. bs=1, ctx=128k after spill fix (24 tiles/WG) -&gt; 54.9 us</text>
+  <text x="534" y="102" class="mu">Immediate LDS offsets cut VGPR spills 30 -&gt; 2 and Pro/Epi -55%.</text>
+  <rect x="534" y="118" width="136" height="34" rx="3" fill="#d97724"/>
+  <text x="602" y="139" text-anchor="middle" class="whsm">lgkmcnt: 30.4%</text>
+  <rect x="671" y="118" width="104" height="34" rx="3" fill="#c94038"/>
+  <text x="723" y="139" text-anchor="middle" class="whsm">barrier 23%</text>
+  <rect x="776" y="118" width="58" height="34" rx="3" fill="#2f6db5"/>
+  <text x="805" y="139" text-anchor="middle" class="whsm">VALU 13%</text>
+  <rect x="835" y="118" width="149" height="34" rx="3" fill="#6e7787"/>
+  <text x="909" y="139" text-anchor="middle" class="whsm">SALU/VMEM/MFMA 33%</text>
+  <text x="534" y="176" class="sm">- Total CU cycles dropped 71,180 -&gt; 48,168 (-32.3%).</text>
+  <text x="534" y="196" class="sm">- vmcnt fell 24% -&gt; 4.1% at bs=1 (old vmcnt was scratch spills!).</text>
+  <text x="534" y="216" class="sm">- At bs=12 ctx=128k (906 MB KV), 30 WGs/XCD thrash 4 MB L2</text>
+  <text x="534" y="234" class="sm">  and HBM wait (vmcnt+vmem+bar=57%) limits 3x32 to 498 us.</text>
+  <text x="534" y="274" class="mu">Traces: dispatch_541 (bs=1) and dispatch_544 (bs=12)</text>
+</svg>
+
+<table>
+  <thead>
+    <tr>
+      <th>Workload (MI355X GPU 6)</th>
+      <th class="num">Baseline</th>
+      <th class="num">PP8</th>
+      <th class="num">Ratio</th>
+      <th>Result</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>SILOTIGER-1765 8 MiB, <code>T=256</code> (1 item/CU)</td>
+      <td class="num">63.6 us (B2 occ=2)</td>
+      <td class="num">38.7 us</td>
+      <td class="num good">0.608x</td>
+      <td class="good">PP8 wins by 39%</td>
+    </tr>
+    <tr>
+      <td>SILOTIGER-1765 8 MiB, <code>T=512</code> (2 items/CU)</td>
+      <td class="num">102.1 (HK) / 78.5 (B2)</td>
+      <td class="num">69.6 us</td>
+      <td class="num good">0.682x HK</td>
+      <td class="good">Beats HK (-32%) and B2 (-11%)</td>
+    </tr>
+    <tr>
+      <td>SILOTIGER-1765 8 MiB, <code>T=2048</code> (8 items/CU)</td>
+      <td class="num">363.5 (HK) / 286.2 (B2)</td>
+      <td class="num">246.3 us</td>
+      <td class="num good">0.678x HK</td>
+      <td class="good">Beats HK (-32%), B2 (-14%), Gluon</td>
+    </tr>
+    <tr>
+      <td>SILOTIGER-1765 5 GiB HBM, <code>T=2048</code></td>
+      <td class="num">296.7 us (B2 occ=2)</td>
+      <td class="num">234.8 us</td>
+      <td class="num good">0.791x</td>
+      <td class="good">PP8 wins by 21% on cold HBM</td>
+    </tr>
+    <tr>
+      <td>K3 verify <code>bs=1, ctx=2k</code> (1.2 MB KV)</td>
+      <td class="num">20.4 us (3+1 M=96)</td>
+      <td class="num">12.1 us</td>
+      <td class="num good">0.594x</td>
+      <td class="good">PP8 3x32 wins by 41%</td>
+    </tr>
+    <tr>
+      <td>K3 verify <code>bs=8, ctx=2k</code> (9.4 MB KV)</td>
+      <td class="num">23.0 us (3+1 M=96)</td>
+      <td class="num">15.7 us</td>
+      <td class="num good">0.682x</td>
+      <td class="good">PP8 3x32 wins by 32%</td>
+    </tr>
+    <tr>
+      <td>K3 verify <code>bs=1, ctx=128k</code> (75 MB KV)</td>
+      <td class="num">39.9 us (3+1 M=96)</td>
+      <td class="num">36.3 us</td>
+      <td class="num good">0.910x</td>
+      <td class="good">PP8 3x32 wins by 9%</td>
+    </tr>
+    <tr>
+      <td>K3 verify <code>bs=4, ctx=32k</code> (75 MB KV)</td>
+      <td class="num">39.8 us (3+1 M=96)</td>
+      <td class="num">34.8 us</td>
+      <td class="num good">0.874x</td>
+      <td class="good">PP8 3x32 wins by 13%</td>
+    </tr>
+    <tr>
+      <td>K3 verify <code>bs=4, ctx=128k</code> (302 MB KV)</td>
+      <td class="num">83.0 us (3+1 M=96)</td>
+      <td class="num">100.5 us</td>
+      <td class="num warn">1.211x</td>
+      <td class="warn">Past 256 MB MALL (HBM waits)</td>
+    </tr>
+    <tr>
+      <td>K3 verify <code>bs=12, ctx=128k</code> (906 MB KV)</td>
+      <td class="num">192.1 us (3+1 M=96)</td>
+      <td class="num">295.9 us</td>
+      <td class="num bad">1.540x</td>
+      <td class="bad">3.5x MALL: 3x L2/HBM traffic</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="card warnbox">
+  <h3>Key Bottlenecks Seen in the ATT Traces</h3>
+  <ol>
+    <li><strong>Why v1 had huge Prologue/Epilogue (fixed in v4):</strong> LLVM hoisted 30 LDS addresses and spilled them to HBM scratch. Immediate <code>offset:</code> operands cut VGPR spills from 30 to 2 and cut Prologue/Epilogue cycles by 55%.</li>
+    <li><strong>LDS waits in the main loop (<code>lgkmcnt = 30.4%</code> at <code>bs=1</code>):</strong> Both groups still wait on <code>lgkmcnt</code> inside QK, PV, and softmax. Early issue plus wider prefetch can hide more of these waits.</li>
+    <li><strong>HBM bandwidth and L2 thrash at <code>bs=12, ctx=128k</code>:</strong> 30 active workgroups per XCD share 4 MB L2 (under 4 tiles per WG). Random 576 B gathers evict lines before WGs 1 and 2 arrive. Thus <code>vmcnt + vmem + barrier</code> hits 57% of stalls and HBM reads approach 3x.</li>
+    <li><strong>Group 1 sits idle on 1-tile splits (<code>bs=1, ctx=2k</code>):</strong> With 1 tile per split, Group 1 has 0 odd tiles and waits at every barrier (47.6% stalls).</li>
+  </ol>
+</div>
+
+<h2>9. Annotated WaveScope Trace (bs = 4, ctx = 128k)</h2>
+<p>Figure 9 maps the exact clock cycles from <code>dispatch_523</code> (<code>200.3k..204.2k</code>) onto the Phase A and Phase B diagram.</p>
+<p>In Phase A (<code>200.6k..202.1k</code>), Group 1 issues <code>Gather(2j+1)</code> (yellow VMEM, <code>584 cyc</code>). Group 0 runs <code>PV(2j-2)</code>, stalls <code>328 cyc</code> on <code>vmcnt(0)</code>, and runs <code>QK(2j)</code>.</p>
+<p>In Phase B (<code>202.1k..203.9k</code>), Group 1 runs <code>PV(2j-1)</code> and then hits <code>s_waitcnt vmcnt(0)</code> for <code>444 cyc</code> (<code>202.6k..203.1k</code>). Even with <code>1,340 cyc</code> of overlap, HBM returns take <code>1,784 cyc</code> from the last VMEM issue.</p>
+<p>Because Group 1 waits on HBM, Group 0 finishes <code>Gather(2j+2) + Softmax(2j)</code> early at <code>203.1k</code> and sits idle for <code>740 cyc</code> at <code>s_barrier</code>.</p>
+<svg viewBox="0 0 1020 390" xmlns="http://www.w3.org/2000/svg">
+  <text x="18" y="24" class="title">Figure 9. Annotated WaveScope Trace: bs=4, ctx=128k (dispatch_523, cycles 200.3k..204.2k)</text>
+  <text x="18" y="42" class="subt">Exact cycle map of SM0 W0 (Group 0) and SM0 W1 (Group 1). Red boxes = HBM vmcnt(0) drain stalls; yellow = VMEM gather issue.</text>
+
+  <rect x="162.7" y="58" width="345.2" height="24" rx="4" fill="#edf4fc" stroke="#2f6db5"/>
+  <text x="335.3" y="74" text-anchor="middle" class="lbl" fill="#2f6db5">Phase A (1,532 cyc): G0 MFMA | G1 Gather+Softmax</text>
+  <rect x="507.9" y="58" width="404.7" height="24" rx="4" fill="#fff5eb" stroke="#d97724"/>
+  <text x="710.2" y="74" text-anchor="middle" class="lbl" fill="#b55d14">Phase B (1,796 cyc): G1 MFMA | G0 Gather+Softmax</text>
+  <rect x="912.5" y="58" width="82.5" height="24" rx="4" fill="#edf4fc" stroke="#2f6db5"/>
+  <text x="953.8" y="74" text-anchor="middle" class="sm" fill="#2f6db5">Next A</text>
+
+  <line x1="150.1" y1="98" x2="150.1" y2="230" stroke="#e3e7ee"/><text x="150.1" y="246" text-anchor="middle" class="mu">200.5k</text><line x1="262.7" y1="98" x2="262.7" y2="230" stroke="#e3e7ee"/><text x="262.7" y="246" text-anchor="middle" class="mu">201.0k</text><line x1="375.4" y1="98" x2="375.4" y2="230" stroke="#e3e7ee"/><text x="375.4" y="246" text-anchor="middle" class="mu">201.5k</text><line x1="488.0" y1="98" x2="488.0" y2="230" stroke="#e3e7ee"/><text x="488.0" y="246" text-anchor="middle" class="mu">202.0k</text><line x1="600.7" y1="98" x2="600.7" y2="230" stroke="#e3e7ee"/><text x="600.7" y="246" text-anchor="middle" class="mu">202.5k</text><line x1="713.4" y1="98" x2="713.4" y2="230" stroke="#e3e7ee"/><text x="713.4" y="246" text-anchor="middle" class="mu">203.0k</text><line x1="826.0" y1="98" x2="826.0" y2="230" stroke="#e3e7ee"/><text x="826.0" y="246" text-anchor="middle" class="mu">203.5k</text><line x1="938.7" y1="98" x2="938.7" y2="230" stroke="#e3e7ee"/><text x="938.7" y="246" text-anchor="middle" class="mu">204.0k</text>
+  <line x1="162.7" y1="58" x2="162.7" y2="232" stroke="#c94038" stroke-width="2" stroke-dasharray="5 3"/><line x1="507.9" y1="58" x2="507.9" y2="232" stroke="#c94038" stroke-width="2" stroke-dasharray="5 3"/><line x1="912.5" y1="58" x2="912.5" y2="232" stroke="#c94038" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="18" y="128" class="lbl" fill="#2f6db5">SM0 W0</text>
+  <text x="18" y="142" class="mu">(Group 0)</text>
+  <rect x="107.7" y="112" width="55.0" height="34" rx="3" fill="#9aa3b2" stroke="#1d2330" stroke-width="0.6"/><text x="135.2" y="134" text-anchor="middle" class="whsm">BAR</text><rect x="162.7" y="112" width="61.3" height="34" rx="3" fill="#e67e22" stroke="#1d2330" stroke-width="0.6"/><text x="193.3" y="134" text-anchor="middle" class="whsm">LDS</text><rect x="224.0" y="112" width="48.7" height="34" rx="3" fill="#1e8449" stroke="#1d2330" stroke-width="0.6"/><text x="248.3" y="134" text-anchor="middle" class="whsm">PV(2j-2)</text><rect x="275.3" y="112" width="73.9" height="34" rx="3" fill="#c94038" stroke="#1d2330" stroke-width="0.6"/><text x="312.3" y="134" text-anchor="middle" class="whsm">vmcnt 328c</text><rect x="361.0" y="112" width="103.6" height="34" rx="3" fill="#145a32" stroke="#1d2330" stroke-width="0.6"/><text x="412.8" y="134" text-anchor="middle" class="whsm">QK(2j)</text><rect x="464.6" y="112" width="43.3" height="34" rx="3" fill="#e67e22" stroke="#1d2330" stroke-width="0.6"/><text x="486.2" y="134" text-anchor="middle" class="whsm">M</text><rect x="507.9" y="112" width="48.7" height="34" rx="3" fill="#9aa3b2" stroke="#1d2330" stroke-width="0.6"/><rect x="556.5" y="112" width="93.7" height="34" rx="3" fill="#f4d03f" stroke="#1d2330" stroke-width="0.6"/><text x="603.4" y="134" text-anchor="middle" class="sm">Gather(2j+2)</text><rect x="667.4" y="112" width="70.3" height="34" rx="3" fill="#27ae60" stroke="#1d2330" stroke-width="0.6"/><text x="702.5" y="134" text-anchor="middle" class="whsm">Softmax(2j)</text><rect x="745.8" y="112" width="166.7" height="34" rx="3" fill="#7f8c8d" stroke="#1d2330" stroke-width="0.6"/><text x="829.2" y="134" text-anchor="middle" class="whsm">s_barrier WAIT (740 cyc)</text><rect x="912.5" y="112" width="66.7" height="34" rx="3" fill="#e67e22" stroke="#1d2330" stroke-width="0.6"/><text x="945.9" y="134" text-anchor="middle" class="whsm">LDS</text><rect x="979.2" y="112" width="15.8" height="34" rx="3" fill="#1e8449" stroke="#1d2330" stroke-width="0.6"/><text x="987.1" y="134" text-anchor="middle" class="whsm">PV</text>
+  <text x="18" y="200" class="lbl" fill="#b55d14">SM0 W1</text>
+  <text x="18" y="214" class="mu">(Group 1)</text>
+  <rect x="105.0" y="184" width="57.7" height="34" rx="3" fill="#9aa3b2" stroke="#1d2330" stroke-width="0.6"/><text x="133.8" y="206" text-anchor="middle" class="whsm">M+BAR</text><rect x="162.7" y="184" width="35.1" height="34" rx="3" fill="#e67e22" stroke="#1d2330" stroke-width="0.6"/><rect x="197.8" y="184" width="147.8" height="34" rx="3" fill="#f4d03f" stroke="#1d2330" stroke-width="0.6"/><text x="271.7" y="206" text-anchor="middle" class="sm">Gather(2j+1) 584c</text><rect x="370.0" y="184" width="110.9" height="34" rx="3" fill="#27ae60" stroke="#1d2330" stroke-width="0.6"/><text x="425.4" y="206" text-anchor="middle" class="whsm">Softmax(2j-1)</text><rect x="480.8" y="184" width="27.0" height="34" rx="3" fill="#9aa3b2" stroke="#1d2330" stroke-width="0.6"/><rect x="512.4" y="184" width="67.6" height="34" rx="3" fill="#e67e22" stroke="#1d2330" stroke-width="0.6"/><text x="546.2" y="206" text-anchor="middle" class="whsm">LDS</text><rect x="580.0" y="184" width="48.7" height="34" rx="3" fill="#1e8449" stroke="#1d2330" stroke-width="0.6"/><text x="604.3" y="206" text-anchor="middle" class="whsm">PV(2j-1)</text><rect x="631.3" y="184" width="100.0" height="34" rx="3" fill="#c94038" stroke="#1d2330" stroke-width="0.6"/><text x="681.4" y="206" text-anchor="middle" class="whsm">vmcnt 444c</text><rect x="742.2" y="184" width="100.9" height="34" rx="3" fill="#145a32" stroke="#1d2330" stroke-width="0.6"/><text x="792.7" y="206" text-anchor="middle" class="whsm">QK(2j+1)</text><rect x="843.1" y="184" width="69.4" height="34" rx="3" fill="#9aa3b2" stroke="#1d2330" stroke-width="0.6"/><text x="877.8" y="206" text-anchor="middle" class="whsm">M+BAR</text><rect x="912.5" y="184" width="38.8" height="34" rx="3" fill="#e67e22" stroke="#1d2330" stroke-width="0.6"/><rect x="951.3" y="184" width="43.7" height="34" rx="3" fill="#f4d03f" stroke="#1d2330" stroke-width="0.6"/><text x="973.1" y="206" text-anchor="middle" class="sm">G(2j+3)</text>
+
+  <line x1="329.4" y1="264" x2="631.3" y2="264" stroke="#2d8a56" stroke-width="3"/>
+  <line x1="631.3" y1="264" x2="731.4" y2="264" stroke="#c94038" stroke-width="4"/>
+  <line x1="329.4" y1="256" x2="329.4" y2="272" stroke="#2d8a56" stroke-width="2"/>
+  <line x1="631.3" y1="256" x2="631.3" y2="272" stroke="#1d2330" stroke-width="2"/>
+  <line x1="731.4" y1="256" x2="731.4" y2="272" stroke="#c94038" stroke-width="2"/>
+  <text x="480.4" y="283" text-anchor="middle" class="sm" fill="#175532">Tile 2j+1 hide window: 1,340 cyc (hidden!)</text>
+  <text x="681.4" y="283" text-anchor="middle" class="sm" fill="#c94038">+444c stall</text>
+  <text x="530.4" y="301" text-anchor="middle" class="lbl">Tile 2j+1 total HBM flight from last VMEM issue (201.3k -&gt; 203.1k): 1,784 cyc (2,368 cyc from first issue)</text>
+
+  <line x1="641.3" y1="322" x2="995.0" y2="322" stroke="#2f6db5" stroke-width="3"/>
+  <line x1="641.3" y1="314" x2="641.3" y2="330" stroke="#2f6db5" stroke-width="2"/>
+  <text x="818.1" y="341" text-anchor="middle" class="sm" fill="#2f6db5">Tile 2j+2 issued at 202.3k..202.7k -&gt; &gt;1,570 cyc hide window across Softmax + 740c barrier + PV(2j)</text>
+
+  <rect x="20" y="352" width="980" height="28" rx="5" fill="#fdeeed" stroke="#e9a9a4"/>
+  <text x="510" y="370" text-anchor="middle" class="sm" fill="#7c1c16">Ripple effect: Group 1 stalls 444 cyc on vmcnt(0) in Phase B -&gt; Group 0 sits idle 740 cyc at s_barrier (203.1k..203.9k).</text>
+</svg>
+
+<footer>
+  Generated by <code>gen_split_n_pingpong.py</code>. Checked with <code>ste_check.py</code> for ASD-STE100 rules.
+</footer>
+
+</main>
+</body>
+</html>

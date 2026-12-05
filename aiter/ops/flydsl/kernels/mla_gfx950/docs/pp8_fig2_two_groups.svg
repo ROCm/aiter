@@ -1,0 +1,77 @@
+<svg viewBox="0 0 1020 355" xmlns="http://www.w3.org/2000/svg"><style>text { font-family: Helvetica, Arial, sans-serif; }
+.title { font-size: 14.5px; font-weight: 700; fill: #1d2330; }
+.subt { font-size: 11.5px; fill: #5b6475; }
+.lbl { font-size: 12px; fill: #1d2330; font-weight: 600; }
+.sm { font-size: 11px; fill: #1d2330; }
+.mu { font-size: 11px; fill: #5b6475; }
+.wh { font-size: 11.5px; fill: #fff; font-weight: 600; }
+.whsm { font-size: 10.5px; fill: #fff; font-weight: 600; }</style>
+  <text x="18" y="26" class="title">Figure 2. Split 8 waves into two independent 4-wave teams on one CU (M = 32 rows)</text>
+  <text x="18" y="44" class="subt">Each SIMD holds 1 blue wave (Group 0) and 1 orange wave (Group 1). The two teams process different KV tiles and never sync data in the loop.</text>
+
+  <rect x="18" y="62" width="468" height="274" rx="8" fill="#fafbfc" stroke="#d9dee7"/>
+  <text x="34" y="84" class="lbl">Hardware placement: 1 CU = 4 SIMDs x 2 waves = 8 waves</text>
+
+  <text x="34" y="124" class="lbl">SIMD 0</text>
+  <rect x="102" y="100" width="176" height="36" rx="5" fill="#2f6db5"/>
+  <text x="190" y="122" text-anchor="middle" class="wh">W0: K 0..15 | D 0..127</text>
+  <rect x="292" y="100" width="176" height="36" rx="5" fill="#d97724"/>
+  <text x="380" y="122" text-anchor="middle" class="wh">W4: K 0..15 | D 0..127</text>
+
+  <text x="34" y="170" class="lbl">SIMD 1</text>
+  <rect x="102" y="146" width="176" height="36" rx="5" fill="#2f6db5"/>
+  <text x="190" y="168" text-anchor="middle" class="wh">W1: K 16..31 | D 128..255</text>
+  <rect x="292" y="146" width="176" height="36" rx="5" fill="#d97724"/>
+  <text x="380" y="168" text-anchor="middle" class="wh">W5: K 16..31 | D 128..255</text>
+
+  <text x="34" y="216" class="lbl">SIMD 2</text>
+  <rect x="102" y="192" width="176" height="36" rx="5" fill="#2f6db5"/>
+  <text x="190" y="214" text-anchor="middle" class="wh">W2: K 32..47 | D 256..383</text>
+  <rect x="292" y="192" width="176" height="36" rx="5" fill="#d97724"/>
+  <text x="380" y="214" text-anchor="middle" class="wh">W6: K 32..47 | D 256..383</text>
+
+  <text x="34" y="262" class="lbl">SIMD 3</text>
+  <rect x="102" y="238" width="176" height="36" rx="5" fill="#2f6db5"/>
+  <text x="190" y="260" text-anchor="middle" class="wh">W3: K 48..63 | D 384..511</text>
+  <rect x="292" y="238" width="176" height="36" rx="5" fill="#d97724"/>
+  <text x="380" y="260" text-anchor="middle" class="wh">W7: K 48..63 | D 384..511</text>
+
+  <text x="190" y="298" text-anchor="middle" class="lbl" fill="#2f6db5">Group 0 (W0..W3)</text>
+  <text x="190" y="314" text-anchor="middle" class="mu">Even 64-key tiles: 0, 2, 4, ...</text>
+  <text x="380" y="298" text-anchor="middle" class="lbl" fill="#d97724">Group 1 (W4..W7)</text>
+  <text x="380" y="314" text-anchor="middle" class="mu">Odd 64-key tiles: 1, 3, 5, ...</text>
+
+  <rect x="504" y="62" width="498" height="274" rx="8" fill="#fafbfc" stroke="#d9dee7"/>
+  <text x="522" y="84" class="lbl">Data ownership: KV sequence split along N (even vs odd tiles)</text>
+
+  <rect x="522" y="102" width="72" height="34" rx="4" fill="#2f6db5"/>
+  <text x="558" y="123" text-anchor="middle" class="wh">Tile 0</text>
+  <rect x="600" y="102" width="72" height="34" rx="4" fill="#d97724"/>
+  <text x="636" y="123" text-anchor="middle" class="wh">Tile 1</text>
+  <rect x="678" y="102" width="72" height="34" rx="4" fill="#2f6db5"/>
+  <text x="714" y="123" text-anchor="middle" class="wh">Tile 2</text>
+  <rect x="756" y="102" width="72" height="34" rx="4" fill="#d97724"/>
+  <text x="792" y="123" text-anchor="middle" class="wh">Tile 3</text>
+  <rect x="834" y="102" width="72" height="34" rx="4" fill="#2f6db5"/>
+  <text x="870" y="123" text-anchor="middle" class="wh">Tile 4</text>
+  <rect x="912" y="102" width="72" height="34" rx="4" fill="#d97724"/>
+  <text x="948" y="123" text-anchor="middle" class="wh">Tile 5</text>
+
+  <rect x="522" y="156" width="222" height="94" rx="6" fill="#edf4fc" stroke="#2f6db5"/>
+  <text x="633" y="178" text-anchor="middle" class="lbl" fill="#2f6db5">Group 0 private state</text>
+  <text x="536" y="198" class="sm">- KV ring: KV_even[2] (64 KB)</text>
+  <text x="536" y="216" class="sm">- Softmax P: P_even (2 KB)</text>
+  <text x="536" y="234" class="sm">- Output sum: (O_even, m_even, l_even)</text>
+
+  <rect x="762" y="156" width="222" height="94" rx="6" fill="#fff5eb" stroke="#d97724"/>
+  <text x="873" y="178" text-anchor="middle" class="lbl" fill="#d97724">Group 1 private state</text>
+  <text x="776" y="198" class="sm">- KV ring: KV_odd[2] (64 KB)</text>
+  <text x="776" y="216" class="sm">- Softmax P: P_odd (2 KB)</text>
+  <text x="776" y="234" class="sm">- Output sum: (O_odd, m_odd, l_odd)</text>
+
+  <line x1="633" y1="250" x2="720" y2="278" stroke="#2f6db5" stroke-width="2"/>
+  <line x1="873" y1="250" x2="786" y2="278" stroke="#d97724" stroke-width="2"/>
+  <rect x="612" y="278" width="282" height="44" rx="6" fill="#2d8a56"/>
+  <text x="753" y="298" text-anchor="middle" class="wh">Epilogue (once after loop): Merge</text>
+  <text x="753" y="314" text-anchor="middle" class="whsm">(O_even, m_even, l_even) + (O_odd, m_odd, l_odd) -&gt; O</text>
+</svg>
