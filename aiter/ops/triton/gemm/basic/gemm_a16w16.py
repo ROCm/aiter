@@ -213,8 +213,10 @@ def _gluon_gfx950_unsupported_reason(M, N, K, x=None, w=None, y=None, activation
 
     if activation:
         return "no activation support yet"
-    if M < 1 or N % 8:
-        return f"N must be a multiple of 8 (got M={M}, N={N})"
+    if M < 1:
+        return f"M must be at least 1 (got M={M})"
+    if N % 8:
+        return f"N must be a multiple of 8 (got N={N})"
     if K % 8 or K < 256:
         return f"K must be a multiple of 8 and at least 256 (got K={K})"
     for name, t in (("x", x), ("w", w), ("y", y)):

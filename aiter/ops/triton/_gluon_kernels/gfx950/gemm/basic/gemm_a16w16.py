@@ -6,13 +6,11 @@
 The wrapper launches it with the MFMA scheduler of Triton (``schedule_hint``).
 """
 
-import math
-
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd import cdna4 as ttgl_cdna4
-from triton.runtime.jit import constexpr_function
 
+from aiter.ops.triton._gluon_kernels.common.utils import offset_bases_to_blocked
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
     pid_grid,
     remap_xcd,
@@ -36,30 +34,6 @@ _gemm_a16w16_compute_bound_repr = make_kernel_repr(
         "EVEN_K",
     ],
 )
-
-
-@constexpr_function
-def compute_gload_layout(shared_layout, load_contig, num_warps, threads_per_warp=64):
-    """The coalesced global-load layout for a PaddedSharedLayout. Each warp
-    writes contiguous LDS offsets, as CoalesceAsyncCopy does."""
-    bases = [list(b) for b in shared_layout.offset_bases]
-    rank = len(shared_layout.shape)
-    n_reg = int(math.log2(load_contig))
-    n_lane = int(math.log2(threads_per_warp))
-    n_warp = int(math.log2(num_warps))
-    reg = bases[:n_reg]
-    lane = bases[n_reg : n_reg + n_lane]
-    warp = bases[n_reg + n_lane : n_reg + n_lane + n_warp]
-    while len(warp) < n_warp:  # zero-pad (broadcast) if we ran out of bases
-        warp.append([0] * rank)
-    reg += bases[n_reg + n_lane + n_warp :]
-    return gl.DistributedLinearLayout(
-        reg_bases=reg,
-        lane_bases=lane,
-        warp_bases=warp,
-        block_bases=[],
-        shape=list(shared_layout.shape),
-    )
 
 
 @gluon.jit(repr=_gemm_a16w16_compute_bound_repr)
@@ -113,8 +87,12 @@ def _gemm_a16w16_compute_bound_kernel(
     sharedLayoutB: gl.constexpr = ttgl_cdna4.compute_efficient_padded_shared_layout(
         dotOpLayoutB, [BLOCK_K, BLOCK_N // 2], b_ptr.dtype.element_ty
     )
-    gLoadLayoutA: gl.constexpr = compute_gload_layout(sharedLayoutA, 8, gl.num_warps())
-    gLoadLayoutB: gl.constexpr = compute_gload_layout(sharedLayoutB, 8, gl.num_warps())
+    gLoadLayoutA: gl.constexpr = offset_bases_to_blocked(
+        sharedLayoutA.offset_bases, 8, gl.num_warps(), 64, [BLOCK_M // 2, BLOCK_K]
+    )
+    gLoadLayoutB: gl.constexpr = offset_bases_to_blocked(
+        sharedLayoutB.offset_bases, 8, gl.num_warps(), 64, [BLOCK_K, BLOCK_N // 2]
+    )
 
     nBuffers: gl.constexpr = 2
     smemA_top = gl.allocate_shared_memory(

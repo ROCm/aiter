@@ -512,6 +512,22 @@ def test_gemm_a16_w16_gluon_strided_bias():
     torch.testing.assert_close(out, _gluon_ref(x, w, b), atol=1e-1, rtol=1e-2)
 
 
+@pytest.mark.parametrize(
+    "M, N, match", [(0, 256, "M must be at least 1"), (256, 252, "N must be")]
+)
+def test_gemm_a16_w16_gluon_bad_dim_message(M, N, match):
+    """The error names the dimension that the kernel does not support."""
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+    if "gfx950" not in (get_arch() or ""):
+        pytest.skip("this checks the gfx950 path")
+    K = 256
+    x = torch.randn((M, K), dtype=torch.bfloat16, device="cuda")
+    w = torch.randn((N, K), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match=match):
+        gemm_a16w16(x, w, backend="gluon")
+
+
 @pytest.mark.parametrize("over", [False, True])
 def test_gemm_a16_w16_gluon_tile_span_2gib(over):
     """The kernel uses 32-bit offsets in a tile. An x whose 256-row tile spans just
