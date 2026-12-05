@@ -919,11 +919,13 @@ def test_qsa_triton_only_topk_matches_stable_reference(k):
     from aiter.ops.qsa import _stable_top_k_per_row
 
     torch.manual_seed(11)
-    rows, cols = 9, 200
+    rows, cols = 11, 200
     logits = torch.randn(rows, cols, device="cuda")
     logits[1, 40:60] = 0.5  # ties
-    starts = torch.tensor([0, 30, 5, 0, 100, 0, 7, 199, 50], dtype=torch.int32)
-    ends = torch.tensor([200, 90, 5, 3, 200, 64, 8, 200, 49], dtype=torch.int32)
+    logits[9, 1:] = float("-inf")  # every column in range is -inf
+    logits[10, 120:140] = float("-inf")  # some of them are
+    starts = torch.tensor([0, 30, 5, 0, 100, 0, 7, 199, 50, 1, 110], dtype=torch.int32)
+    ends = torch.tensor([200, 90, 5, 3, 200, 64, 8, 200, 49, 3, 150], dtype=torch.int32)
     got = torch.empty(rows, k, dtype=torch.int32, device="cuda")
     _stable_top_k_per_row(logits, starts.cuda(), ends.cuda(), got)
     ref = _stable_topk_reference(logits, starts, ends, k)

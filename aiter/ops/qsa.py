@@ -141,7 +141,12 @@ def _stable_top_k_per_row(
     cols = torch.arange(logits.shape[1], device=logits.device)
     inside = (cols >= row_starts[:, None]) & (cols < row_ends[:, None])
     masked = logits.masked_fill(~inside, float("-inf"))
-    order = torch.sort(masked, dim=1, descending=True, stable=True).indices[:, :k]
+    order = torch.sort(masked, dim=1, descending=True, stable=True).indices
+    # In-range columns rank ahead of masked ones, even at -inf.
+    first = torch.sort(
+        inside.gather(1, order).to(torch.int8), dim=1, descending=True, stable=True
+    )
+    order = order.gather(1, first.indices)[:, :k]
     taken = torch.arange(k, device=logits.device) < (row_ends - row_starts).clamp(
         min=0
     )[:, None].clamp(max=k)
