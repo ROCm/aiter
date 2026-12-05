@@ -49,7 +49,10 @@ from aiter.ops.flydsl.moe_common import (
 )
 from aiter.ops.flydsl.moe_kernels import is_a8w4_gfx942_kernel
 from aiter.ops.moe_limits import normalize_swiglu_limit
-from aiter.ops.opus.moe_stage2_a8w4 import _route_workspace_token_capacity
+from aiter.ops.opus.moe_stage2_a8w4 import (
+    _route_workspace_token_capacity,
+    opus_moe_stage2_reduce_token_slot_route_output_fwd,
+)
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant, per_1x32_i4_quant
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
@@ -1985,6 +1988,53 @@ def test_presorted_moe_hook():
     aiter.logger.info("moe_2stage: presorted MoE hook contract passed")
 
 
+def test_opus_route_scatter_intermediate():
+    """With ``scatter_intermediate``, an OPUS MXFP8 route-output stage 2 hands
+    over its per-slot rows; reducing them gives the normal output bitwise."""
+    global fused_moe
+    real_fused_moe = fused_moe
+    handed_over = []
+
+    def handoff_fused_moe(*args, **kwargs):
+        ref = real_fused_moe(*args, **kwargs).clone()
+        d = {}
+        extra = dict(kwargs.pop("_stage2_extra_args", None) or {})
+        extra["scatter_intermediate"] = d
+        aiter.fused_moe._fused_moe_impl(*args, **kwargs, _stage2_extra_args=extra)
+        assert "route_out" in d, f"no OPUS route rows handed over, got {sorted(d)}"
+        out = opus_moe_stage2_reduce_token_slot_route_output_fwd(
+            d["route_out"], topk=d["topk"]
+        )
+        assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+        handed_over.append(d["M"])
+        return out
+
+    # DeepSeek-V4 A8W4 row of dsv4_fp8fp4_tuned_fmoe.csv (OPUS fp8 route output).
+    row = {
+        "dtype": "torch.bfloat16",
+        "token": 2048,
+        "model_dim": 7168,
+        "inter_dim": 512,
+        "expert": 384,
+        "topk": 6,
+        "act_type": "ActivationType.Silu",
+        "q_dtype_a": "torch.float8_e4m3fn",
+        "q_dtype_w": "torch.float4_e2m1fn_x2",
+        "q_type": "QuantType.per_1x32",
+        "use_g1u1": 1,
+        "doweight_stage1": 0,
+    }
+    kwargs = _row_to_kwargs(row)
+    kwargs["disable_stage1_bias"] = kwargs["disable_stage2_bias"] = True
+    fused_moe = handoff_fused_moe
+    try:
+        test_fmoe(**kwargs)
+    finally:
+        fused_moe = real_fused_moe
+    assert handed_over, "fused_moe was not called"
+    aiter.logger.info("moe_2stage: OPUS route scatter_intermediate test passed")
+
+
 def test_presorted_moe_wrapper_error():
     """A fused_moe call rejected in the public wrapper still drops a registration.
 
@@ -3490,6 +3540,7 @@ else:
         aiter.logger.info("skipping presorted MoE hook test for a --quant sweep")
     elif get_gfx() == "gfx950":
         test_presorted_moe_hook()
+        test_opus_route_scatter_intermediate()
     else:
         aiter.logger.warning(
             "%s: skipping presorted MoE hook test (a4w4 is gfx950-only)", get_gfx()
