@@ -1,7 +1,28 @@
 {
+    "dispatch": {
+        "bf16": {
+            "v1_max_partitions": 1,
+            "split_target_programs": 64,
+            "split_sizes": [1024, 512, 256, 128],
+            "split_max_partitions": 64,
+            "split_short_seq": 1024,
+            "split_short_min_programs": 16
+        },
+        "fp16": {
+            "v1_max_partitions": 1,
+            "split_target_programs": 64,
+            "split_sizes": [1024, 512, 256, 128],
+            "split_max_partitions": 64,
+            "split_short_seq": 1024,
+            "split_short_min_programs": 16
+        }
+    },
     "launch": {
         "v1_w_dot": {
             "any": {"num_stages": 1, "waves_per_eu": 3}
+        },
+        "v2_w_dot": {
+            "any": {"num_stages": 1, "num_warps": 2, "waves_per_eu": 2}
         }
     }
 }
