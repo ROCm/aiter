@@ -26,20 +26,23 @@ A module provides
 - optionally ``config_env(csv_paths)``, the environment that points the
   runtime's tuned-config lookups at the given tables,
   ``configure(parser)`` for options of its own, ``SCAN_ARCHS``, the archs
-  whose jobs have every size identified, and ``REFUSALS``, the limits the
-  runtime meets at sizes inside a row's range (both below).
+  whose jobs have their sizes identified, ``scan_sizes(job, low)``, the
+  sizes of a job's range to identify there (default: every one), and
+  ``REFUSALS``, the limits the runtime meets at sizes inside a row's range
+  (all below).
 
 Its ``python -m`` entry is :func:`main`, and ``setup.py``'s build runs
 :func:`run_default`. Both run one process per target arch (``replay_env``),
 each replaying its jobs in a pool of workers.
 
-For an arch in ``SCAN_ARCHS``, every size of a job's range is identified:
-replayed with its launches stopped at their cache identity
-(:func:`identified_kernels`, nothing compiled), and one size per set of
-kernels not yet built is replayed for real. A runtime whose choices are not
-monotonic in the size needs that, as a gfx1250 GEMM's are: it fits cluster_m
-to the number of M tiles and specializes a ragged last tile, so M=5120 and
-M=6144 can request one kernel and M=5632 another.
+For an arch in ``SCAN_ARCHS``, the sizes of a job's range that
+``scan_sizes`` names (every size without it) are identified: replayed with
+their launches stopped at their cache identity (:func:`identified_kernels`,
+nothing compiled), and one size per set of kernels not yet built is replayed
+for real. A runtime whose choices are not monotonic in the size needs that,
+as a gfx1250 GEMM's are: its kernels follow M's tile counts (the heuristics'
+picks, the plain kernel where cluster_m fits to one workgroup), so two sizes
+that request one kernel can bound a size that requests another.
 
 Otherwise, where a job's two ends request different FlyDSL kernels, the sizes
 between them are bisected down to every size at which the runtime switches
@@ -60,7 +63,9 @@ broke must not pass for the runtime refusing a size.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
+import itertools
 import os
 import re
 import subprocess
@@ -69,20 +74,24 @@ import time
 import traceback
 import zlib
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any
 
 from aiter.aot.flydsl.common import (
+    STRICT_ERRATA_TABLES,
     aot_target_archs,
     assert_targets_covered,
     check_replay_process,
     collect_aot_jobs,
     cu_num_to_arch,
+    fail_build_on_missing_target_feature,
     get_max_workers,
+    is_strict_identity,
     replay_env,
     resolve_target_arch,
     run_jobs_parallel,
+    shared_worker_slots,
     worker_waves,
 )
 
@@ -98,7 +107,7 @@ def job_arch(job: dict, default: str = "gfx950") -> str:
 
 class ReplayHookBroken(RuntimeError):
     """A FlyDSL launch derived no cache key in
-    ``JitFunction._build_full_cache_key``: the FlyDSL internals the replay
+    ``jit_function._artifact_cache_key``: the FlyDSL internals the replay
     hooks into have changed, and it would miss the launch's kernel."""
 
 
@@ -107,40 +116,95 @@ class _Identified(BaseException):
     ``except Exception`` on the way out of FlyDSL takes it for an error."""
 
 
+def _frozen(value) -> tuple:
+    """``value`` with its type, by value where hashable, else by repr."""
+    try:
+        hash(value)
+    except TypeError:
+        return type(value), repr(value)
+    return type(value), value
+
+
+def _trace_identity(jit, sig, bound, bound_self) -> tuple:
+    """What a FlyDSL trace of ``jit`` depends on besides the launcher itself:
+    the object it is bound to, the IR types of its runtime arguments (static
+    shape, stride and dtype included), its Constexpr values, the compile hints
+    and the target. Two launches of one ``jit`` that agree on these trace to
+    the same IR, provided the trace reads no other state that changes between
+    them (as FlyDSL's own key assumed before 0.5.0)."""
+    from flydsl.compiler import jit_function
+
+    _, jit_args, dsl_types, constexprs = jit_function.convert_to_jit_arguments(
+        sig, bound
+    )
+    hints = jit._effective_compile_hints()
+    return (
+        jit,
+        _frozen(bound_self),
+        tuple(str(t) for t in jit_function.get_ir_types(jit_args)),
+        tuple(dsl_types),
+        tuple(sorted((k, _frozen(v)) for k, v in constexprs.items())),
+        tuple(sorted((k, _frozen(v)) for k, v in hints.items())),
+        _frozen(jit_function.get_backend().target),
+    )
+
+
 @contextmanager
-def requested_kernels(*, stop: bool = False) -> Iterator[set]:
+def requested_kernels(*, stop: bool = False, memo: dict | None = None) -> Iterator[set]:
     """Collect the cache identity of every FlyDSL launch a replay reaches, as
     FlyDSL itself derives it for its cache lookup. With ``stop``, a launch
-    ends there: nothing is traced, compiled or read from the cache, and the
-    launcher gets the None a COMPILE_ONLY launch returns.
+    ends there: it is traced, but nothing is compiled or read from the cache,
+    and the launcher gets the None a COMPILE_ONLY launch returns. A ``memo``
+    (with ``stop``) maps :func:`_trace_identity` to the key it traced to, so
+    that a launch whose trace inputs were seen before is not traced again: a
+    scan identifies thousands of sizes that request a handful of kernels.
+    Share one only among launches under one environment (one dry run).
 
-    Hooks two private names of FlyDSL's ``JitFunction``:
-    ``_compile_or_execute``, which every launch (``__call__``,
-    ``flyc.compile``) goes through, and ``_build_full_cache_key``, which it
-    calls once before tracing. Should either be renamed, entering this
+    Hooks private names of FlyDSL's ``jit_function`` module:
+    ``JitFunction._compile_or_execute``, which every launch (``__call__``,
+    ``flyc.compile``) goes through, ``_artifact_cache_key``, which it calls
+    once after tracing, and, for a ``memo``, ``JitFunction._trace`` and the
+    argument conversion it starts with. Should one be renamed, entering this
     fails; should a launch stop deriving its key there, it raises
     :class:`ReplayHookBroken`."""
     from unittest import mock
 
+    from flydsl.compiler import jit_function
     from flydsl.compiler.jit_function import JitFunction
 
     kernels = set()
-    build_key = JitFunction._build_full_cache_key
+    build_key = jit_function._artifact_cache_key
     dispatch = JitFunction._compile_or_execute
+    trace = JitFunction._trace
     derived = depth = 0
+    pending = None
 
-    def record(self, *args, **kwargs):
-        nonlocal derived
-        key = build_key(self, *args, **kwargs)
-        kernels.add((self.manager_key, key))
+    def record(*args, **kwargs):
+        nonlocal derived, pending
+        key = build_key(*args, **kwargs)
+        kernels.add(key)
         derived += 1
+        if pending is not None:
+            memo[pending] = key
+            pending = None
         # Only a launch is stopped; host code may derive a key itself.
         if stop and depth:
             raise _Identified
         return key
 
+    def traced(self, ctx, sig, bound, bound_self, *args, **kwargs):
+        nonlocal derived, pending
+        identity = _trace_identity(self, sig, bound, bound_self)
+        key = memo.get(identity)
+        if key is not None:
+            kernels.add(key)
+            derived += 1
+            raise _Identified
+        pending = identity
+        return trace(self, ctx, sig, bound, bound_self, *args, **kwargs)
+
     def launch(self, *args, **kwargs):
-        nonlocal depth
+        nonlocal depth, pending
         before = derived
         depth += 1
         try:
@@ -149,24 +213,32 @@ def requested_kernels(*, stop: bool = False) -> Iterator[set]:
             return None
         finally:
             depth -= 1
+            # A launch that failed between its trace and its key memoizes
+            # nothing.
+            pending = None
         # A launch inside another one's trace is inlined and derives no key.
         if not depth and derived == before:
             raise ReplayHookBroken(
                 f"FlyDSL launched {self.func.__name__} without deriving its "
-                "cache key in JitFunction._build_full_cache_key"
+                "cache key in jit_function._artifact_cache_key"
             )
         return result
 
-    with (
-        mock.patch.object(JitFunction, "_build_full_cache_key", record),
+    patches = [
+        mock.patch.object(jit_function, "_artifact_cache_key", record),
         mock.patch.object(JitFunction, "_compile_or_execute", launch),
-    ):
+    ]
+    if stop and memo is not None:
+        patches.append(mock.patch.object(JitFunction, "_trace", traced))
+    with contextlib.ExitStack() as patched:
+        for patch in patches:
+            patched.enter_context(patch)
         yield kernels
 
 
-def identified_kernels() -> AbstractContextManager[set]:
+def identified_kernels(memo: dict | None = None) -> AbstractContextManager[set]:
     """:func:`requested_kernels` with every launch stopped at its cache key."""
-    return requested_kernels(stop=True)
+    return requested_kernels(stop=True, memo=memo)
 
 
 def replay_job(
@@ -278,7 +350,7 @@ def _bisect(module, job: dict, kernels: dict, low: int, high: int) -> list[dict]
     ]
 
 
-def _kernel_sets(module: Any, job: dict, sizes: range) -> dict:
+def _kernel_sets(module: Any, job: dict, sizes: Iterable[int]) -> dict:
     """The FlyDSL kernels the runtime requests at each of ``sizes``, identified
     without compiling: each distinct set, or for a size the call fails at its
     error with the numbers masked, mapped to the first size to request it."""
@@ -288,6 +360,7 @@ def _kernel_sets(module: Any, job: dict, sizes: range) -> dict:
 
     arch = job_arch(job, _default_arch(module))
     found: dict = {}
+    memo: dict = {}
     logger = logging.getLogger("aiter")
     level = logger.level
     # The runtime warns at every untuned size, and a scan visits thousands.
@@ -295,7 +368,7 @@ def _kernel_sets(module: Any, job: dict, sizes: range) -> dict:
     try:
         with dry_run(arch, int(job.get("cu_num") or 0), python_ops=True):
             for size in sizes:
-                with identified_kernels() as kernels:
+                with identified_kernels(memo) as kernels:
                     try:
                         module.replay({**job, "m": size})
                         outcome = frozenset(kernels)
@@ -312,13 +385,24 @@ def _kernel_sets(module: Any, job: dict, sizes: range) -> dict:
     return found
 
 
+def _scan_sizes(module: Any, job: dict, low: int) -> Iterator[int]:
+    """The sizes of a job's range to identify: those ``module.scan_sizes``
+    names, else every one. Lazy, so that they are named inside the dry run
+    that identifies them, as the runtime helpers they may use (e.g.
+    ``get_padded_m``) need its fake device."""
+    scan_sizes = getattr(module, "scan_sizes", None)
+    yield from scan_sizes(job, low) if scan_sizes else range(low, job["m"])
+
+
 def _scan(module: Any, job: dict, low: int, built: frozenset) -> list[dict]:
-    """Identify every size from ``low`` up to the job's own, and replay one
+    """Identify the sizes from ``low`` up to the job's own (those
+    ``module.scan_sizes(job, low)`` names, else every one), and replay one
     size per set of kernels ``built`` lacks, and one per kind of failure (which
     :func:`replay_job` then reports as it reports any probe)."""
     built = set(built)
     probes = []
-    for outcome, size in _kernel_sets(module, job, range(low, job["m"])).items():
+    sizes = _scan_sizes(module, job, low)
+    for outcome, size in _kernel_sets(module, job, sizes).items():
         if isinstance(outcome, frozenset) and outcome <= built:
             continue
         result, kernels = replay_job(module, {**job, "m": size}, probe=True)
@@ -327,15 +411,96 @@ def _scan(module: Any, job: dict, low: int, built: frozenset) -> list[dict]:
     return probes
 
 
+@contextmanager
+def _entry_identifier(module: Any, job: dict) -> Iterator:
+    """``identify(size)``: the AOT entries the runtime requests for ``job`` at
+    ``size`` (``aot_cache.requested_entries``), or for a size the call fails
+    at its error with the numbers masked. Nothing is traced or compiled, so
+    a size costs the host code alone."""
+    import logging
+
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops.flydsl.aot_cache import requested_entries
+
+    def identify(size: int):
+        with requested_entries() as entries:
+            try:
+                module.replay({**job, "m": size})
+            except Exception as error:  # noqa: BLE001
+                return type(error).__name__, re.sub(r"\d+", "N", str(error))
+        return frozenset(entries)
+
+    logger = logging.getLogger("aiter")
+    level = logger.level
+    # The runtime warns at every untuned size.
+    logger.setLevel(logging.ERROR)
+    try:
+        arch = job_arch(job, _default_arch(module))
+        with dry_run(arch, int(job.get("cu_num") or 0), python_ops=True):
+            yield identify
+    finally:
+        logger.setLevel(level)
+
+
+def _bisect_entries(identify, entries: dict, low: int, high: int) -> None:
+    """:func:`_bisect` over the entries the sizes request, identified
+    instead of replayed: ``entries`` gains every size it visits."""
+    if high - low < 2 or entries[low] == entries[high]:
+        return
+    middle = (low + high) // 2
+    entries[middle] = identify(middle)
+    if not isinstance(entries[middle], frozenset) or not entries[middle]:
+        return
+    _bisect_entries(identify, entries, low, middle)
+    _bisect_entries(identify, entries, middle, high)
+
+
+def _entries_below(module: Any, job: dict, low: int) -> list[dict]:
+    """For a replay that only fills the AOT cache: the sizes from ``low`` up
+    to the job's own that a build's replay would visit (the scan's on the
+    archs the module scans, else the bisection's), identified by the entries
+    they request, and one size replayed per set of entries the job's own
+    size did not build. That is every kernel a build's replay finds, at the
+    cost of the host code per size instead of a trace."""
+    arch = job_arch(job, _default_arch(module))
+    with _entry_identifier(module, job) as identify:
+        built = identify(job["m"])
+        if not isinstance(built, frozenset) or not built:
+            return []
+        found: dict = {}
+        if _scans(module, arch):
+            for size in _scan_sizes(module, job, low):
+                found.setdefault(identify(size), size)
+        else:
+            entries = {low: identify(low), job["m"]: built}
+            if isinstance(entries[low], frozenset) and entries[low]:
+                _bisect_entries(identify, entries, low, job["m"])
+            for size in sorted(entries):
+                found.setdefault(entries[size], size)
+    built = set(built)
+    probes = []
+    for outcome, size in found.items():
+        if not isinstance(outcome, frozenset) or outcome <= built:
+            continue
+        result, _ = replay_job(module, {**job, "m": size}, probe=True)
+        probes.append(result)
+        built |= outcome
+    return probes
+
+
 def _scans(module: Any, arch: str) -> bool:
     return arch in getattr(module, "SCAN_ARCHS", ())
 
 
-def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
+def _replay_batch(
+    module_name: str, jobs: list[dict], kernel_name: str, entries_only: bool = False
+) -> dict:
     """Replay each job at its size, then the smaller sizes it serves: every
     one of them identified where the module scans the job's arch
     (``SCAN_ARCHS``), else the smallest, bisecting between the two where they
-    request different kernels."""
+    request different kernels. With ``entries_only`` those sizes are
+    identified by the AOT entries they request and only an entry no size
+    built yet is built (:func:`_entries_below`)."""
     module = importlib.import_module(module_name)
     results, probes = [], []
     for job in jobs:
@@ -344,6 +509,9 @@ def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
         results.append(result)
         low_m = job.get("m_low")
         if low_m is None or low_m >= job["m"] or high is None:
+            continue
+        if entries_only:
+            probes += _entries_below(module, job, low_m)
             continue
         if _scans(module, job_arch(job, _default_arch(module))):
             probes += _scan(module, job, low_m, high)
@@ -361,20 +529,57 @@ def _replay_batch(module_name: str, jobs: list[dict], kernel_name: str) -> dict:
     }
 
 
-def _batches(jobs: list[dict]) -> list[list[dict]]:
+def _kind(job: dict) -> str:
+    """What a job replays besides its size: rows of one kind are one shape
+    under one kernelName, and mostly request the same kernels."""
+    cells = {k: v for k, v in job.items() if k not in ("m", "m_low", "tuned")}
+    return repr(sorted(cells.items()))
+
+
+def _batches(jobs: list[dict], entries_only: bool = False) -> list[list[dict]]:
     """Jobs in runs of at most ``_JOBS_PER_WORKER``, neighbours (which share
     kernels and tuned-table lookups) together, runs in a stable shuffle so
-    that no two workers start on the same kernels."""
-    ordered = sorted(jobs, key=lambda job: repr(sorted(job.items())))
-    batches = [
-        ordered[start : start + _JOBS_PER_WORKER]
-        for start in range(0, len(ordered), _JOBS_PER_WORKER)
-    ]
-    batches.sort(key=lambda batch: zlib.crc32(repr(batch[0]).encode()))
-    return batches
+    that no two workers start on the same kernels. A run holds one CU count:
+    host code may cache what it reads of the device for the life of the
+    process, which a worker replaying another CU count would then read.
+
+    A replay that only fills the AOT cache, which a process waits for, first runs one
+    job of each kind (:func:`_kind`) on its own: those build nearly every
+    entry, a build takes from under a second to over twenty, and a run is
+    replayed in turn, so two slow ones in a run would set the time of the
+    whole replay. The other rows mostly find their entry built and take
+    milliseconds each; they follow in full runs, as each run costs a fork of
+    this process."""
+    cu_num = lambda job: int(job.get("cu_num") or 0)
+    ordered = sorted(jobs, key=lambda job: (cu_num(job), repr(sorted(job.items()))))
+
+    def runs(some: list[dict], size: int) -> list[list[dict]]:
+        found = [
+            run[start : start + size]
+            for run in (list(g) for _, g in itertools.groupby(some, key=cu_num))
+            for start in range(0, len(run), size)
+        ]
+        found.sort(key=lambda batch: zlib.crc32(repr(batch[0]).encode()))
+        return found
+
+    if not entries_only:
+        return runs(ordered, _JOBS_PER_WORKER)
+    seen: set = set()
+    first, others = [], []
+    for job in ordered:
+        kind = (cu_num(job), _kind(job))
+        (others if kind in seen else first).append(job)
+        seen.add(kind)
+    return runs(first, 1) + runs(others, _JOBS_PER_WORKER)
 
 
-def replay_arch(module_name: str, jobs: list[dict], arch: str, label: str) -> int:
+def replay_arch(
+    module_name: str,
+    jobs: list[dict],
+    arch: str,
+    label: str,
+    entries_only: bool = False,
+) -> int:
     """Replay ``jobs`` in this process, which :func:`run` started for ``arch``.
     Returns the number of failed replays."""
     check_replay_process(arch)
@@ -382,9 +587,18 @@ def replay_arch(module_name: str, jobs: list[dict], arch: str, label: str) -> in
     prepare = getattr(module, "prepare", None)
     if prepare is not None:
         prepare(jobs)
-    batches = _batches(jobs)
+    if entries_only:
+        # The workers fork from here. Such a replay is not asked which
+        # kernels a row requests, so a row whose entry another row built
+        # need not trace it again.
+        from aiter.ops.flydsl.aot_cache import ENTRIES_ONLY_ENV
+
+        os.environ[ENTRIES_ONLY_ENV] = "1"
+    batches = _batches(jobs, entries_only)
     outcomes = run_jobs_parallel(
-        lambda **kwargs: _replay_batch(module_name, **kwargs),
+        lambda **kwargs: _replay_batch(
+            module_name, entries_only=entries_only, **kwargs
+        ),
         [{"jobs": batch, "kernel_name": batch[0]["kernel_name"]} for batch in batches],
     )
     results, probes = [], []
@@ -397,8 +611,11 @@ def replay_arch(module_name: str, jobs: list[dict], arch: str, label: str) -> in
     refused = Counter(
         re.sub(r"\d+", "N", r["unsupported"]) for r in results if r.get("unsupported")
     )
+    # A row whose entry was on disk launched nothing in such a replay.
     unreached = [
-        r for r in results if r.get("kernels") == 0 and not r.get("unsupported")
+        r
+        for r in results
+        if r.get("kernels") == 0 and not r.get("unsupported") and not entries_only
     ]
     print(
         f"[aiter] FlyDSL {label} replay {arch}: "
@@ -484,30 +701,38 @@ def run(
     if not archs:
         return 0
     failed = 0
-    waves = worker_waves(get_max_workers(total), dict(target_of))
-    for wave in waves:
-        replays = []
-        for arch, share in wave.items():
-            command = [sys.executable, "-m", module_name, "--arch", arch, *argv]
-            process_env = replay_env(arch, share)
-            process_env.update(env or {})
-            replays.append(subprocess.Popen(command, env=process_env))
-        failed += sum(replay.wait() != 0 for replay in replays)
+    workers = get_max_workers(total)
+    # The archs' pools share the budget worker by worker, so that an arch that
+    # finishes leaves its workers to the others.
+    with shared_worker_slots(workers):
+        for wave in worker_waves(workers, dict(target_of)):
+            replays = []
+            for arch, share in wave.items():
+                command = [sys.executable, "-m", module_name, "--arch", arch, *argv]
+                process_env = replay_env(arch, share)
+                process_env.update(env or {})
+                replays.append(subprocess.Popen(command, env=process_env))
+            failed += sum(replay.wait() != 0 for replay in replays)
     return failed
 
 
-def run_default(module_name: str) -> int:
-    """Replay a module's default jobs (its ``DEFAULT_CSVS`` that exist, or its
-    ``default_jobs()``), as ``setup.py``'s :func:`~.common.run_aot` does.
-    Returns the number of archs whose replay failed."""
+def default_replay(
+    module_name: str,
+) -> tuple[list, list[str], dict[str, str] | None]:
+    """A module's default jobs (its ``DEFAULT_CSVS`` that exist, or its
+    ``default_jobs()``), with the ``argv`` and ``env`` of :func:`run` that
+    replay them."""
     module = importlib.import_module(module_name)
     csv_paths = [p for p in module.DEFAULT_CSVS if os.path.isfile(p)]
-    return run(
-        module_name,
-        _jobs(module, csv_paths, None),
-        ["--csv", *csv_paths] if csv_paths else [],
-        env=_child_env(module, csv_paths),
-    )
+    argv = ["--csv", *csv_paths] if csv_paths else []
+    return _jobs(module, csv_paths, None), argv, _child_env(module, csv_paths)
+
+
+def run_default(module_name: str) -> int:
+    """Replay a module's default jobs (:func:`default_replay`). Returns the
+    number of archs whose replay failed."""
+    jobs, argv, env = default_replay(module_name)
+    return run(module_name, jobs, argv, env=env)
 
 
 def _default_arch(module: Any) -> str:
@@ -523,6 +748,14 @@ def _jobs(module: Any, csv_paths: list[str], args: argparse.Namespace | None) ->
     return collect_aot_jobs(csv_paths, module.parse_csv)
 
 
+def job_cu_num(args: argparse.Namespace | None, default: int) -> int:
+    """The CU count a module without a tuned table makes its jobs for: that
+    of ``--cu-num``, else ``default`` (the largest device of its arch). An
+    entry is filed under the CU count of its device, so a device loads only
+    what was built for its own."""
+    return getattr(args, "cu_num", None) or default
+
+
 def _child_env(module: Any, csv_paths: list[str]) -> dict[str, str] | None:
     """What points the runtime's tuned-config lookups of the replay processes
     at ``csv_paths`` (``module.config_env``)."""
@@ -533,9 +766,14 @@ def _child_env(module: Any, csv_paths: list[str]) -> dict[str, str] | None:
 def main(module_name: str, description: str) -> None:
     """The command line of a replaying AOT module: ``--csv`` (tuned tables,
     default ``DEFAULT_CSVS``), ``--check`` (compile nothing; fail on any
-    kernel the cache lacks), the module's own options (``configure(parser)``)
-    and the internal ``--arch`` a per-arch replay process runs with. The
-    per-arch processes get the same command line, plus ``--arch``."""
+    kernel the cache lacks),
+    ``--cu-num`` (the jobs of a device with that CU count) and
+    ``--entries-only`` (fill the AOT cache alone, without a second trace of
+    a kernel that is built or a trace of a size below a row), which the runtime's
+    warm-up of an op runs with (``aiter.ops.flydsl.aot_warm_up``), the
+    module's own options (``configure(parser)``) and the internal ``--arch``
+    a per-arch replay process runs with. The per-arch processes get the same
+    command line, plus ``--arch``."""
     from aiter_worker_limits import adopt_legacy_max_jobs
 
     adopt_legacy_max_jobs()
@@ -555,6 +793,19 @@ def main(module_name: str, description: str) -> None:
         action="store_true",
         help="compile nothing; fail on any kernel missing from the cache",
     )
+    parser.add_argument(
+        "--cu-num",
+        type=int,
+        help="replay the jobs of a device with this many CUs: the tuned rows "
+        "of that count; a module without a table makes its jobs for it "
+        "(otherwise for the largest device of the arch)",
+    )
+    parser.add_argument(
+        "--entries-only",
+        action="store_true",
+        help="only fill the AOT cache: no kernel is traced twice, and the sizes "
+        "below a row are told apart by the entries they request, not replayed",
+    )
     parser.add_argument("--arch", help=argparse.SUPPRESS)
     configure = getattr(module, "configure", None)
     if configure is not None:
@@ -570,6 +821,8 @@ def main(module_name: str, description: str) -> None:
     if args.check:
         os.environ["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
     jobs = _jobs(module, csv_paths, args)
+    if args.cu_num is not None:
+        jobs = [job for job in jobs if int(job.get("cu_num") or 0) == args.cu_num]
 
     if args.arch:
         # args.arch is the exact requested target; keep rows whose tuned arch
@@ -580,11 +833,20 @@ def main(module_name: str, description: str) -> None:
             cur = job_arch(job, _default_arch(module))
             if resolve_target_arch(cur, {args.arch}) != args.arch:
                 continue
+            # gfx1250-strict disables the WMMA features these tables need
+            # (A0 errata); compiled for strict they are hollow, so skip them.
+            if (
+                is_strict_identity(args.arch)
+                and job.get("table") in STRICT_ERRATA_TABLES
+            ):
+                continue
             if cur != args.arch:
                 job = {**job, "gfx": args.arch}
             kept.append(job)
         jobs = kept
-        failed = jobs and replay_arch(module_name, jobs, args.arch, module.LABEL)
+        failed = jobs and replay_arch(
+            module_name, jobs, args.arch, module.LABEL, args.entries_only
+        )
         sys.exit(1 if failed else 0)
 
     cache_dir = os.path.expanduser(
@@ -596,11 +858,15 @@ def main(module_name: str, description: str) -> None:
     print("=" * 72)
     for csv_path in csv_paths:
         print(f"  CSV:          {csv_path}")
-    print(f"  Cache dir:    {cache_dir}")
+    from aiter.ops.flydsl.aot_cache import cache_root
+
+    print(f"  Cache dir:    {cache_dir}  (FlyDSL JIT: <kernel>/*.pkl)")
+    print(f"  AOT entries:  {cache_root()}  (export_to_c: <fingerprint>/<cache>/*.o)")
     print("=" * 72, flush=True)
 
     started = time.time()
-    failed_archs = run(module_name, jobs, argv, env=_child_env(module, csv_paths))
+    with fail_build_on_missing_target_feature():
+        failed_archs = run(module_name, jobs, argv, env=_child_env(module, csv_paths))
     print(f"\n  Total time:   {time.time() - started:.1f}s")
     if failed_archs:
         print("Some replays failed. Check output above for details.")
