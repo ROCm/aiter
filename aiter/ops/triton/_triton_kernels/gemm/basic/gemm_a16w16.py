@@ -11,6 +11,12 @@ from aiter.ops.triton.utils.gemm_config_utils import (
     get_gemm_config,
 )
 
+# The finite maxima of torch.float16, torch.bfloat16 and torch.float32; this
+# module stays torch-free.
+_FP16_MAX = tl.constexpr(65504.0)
+_BF16_MAX = tl.constexpr(3.3895313892515355e38)
+_FP32_MAX = tl.constexpr(3.4028234663852886e38)
+
 _gemm_a16w16_repr = make_kernel_repr(
     "_gemm_a16_w16_kernel",
     [
@@ -27,6 +33,7 @@ _gemm_a16w16_repr = make_kernel_repr(
         "use_activation",
         "ADD_BIAS",
         "SKIP_REDUCE",
+        "ROUND_BEFORE_ACT",
     ],
 )
 
@@ -72,6 +79,8 @@ def _gemm_a16_w16_kernel(
     use_activation: tl.constexpr,
     ADD_BIAS: tl.constexpr,
     SKIP_REDUCE: tl.constexpr,
+    NUM_XCDS: tl.constexpr,
+    ROUND_BEFORE_ACT: tl.constexpr,
 ):
     """Kernel for computing the matmul C = A x B.
     A has shape (M, K), B has shape (K, N) and C has shape (M, N)
@@ -91,7 +100,9 @@ def _gemm_a16_w16_kernel(
     pid_unified = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-    pid_unified = remap_xcd(pid_unified, num_pid_m * num_pid_n * NUM_KSPLIT, NUM_XCDS=8)
+    pid_unified = remap_xcd(
+        pid_unified, num_pid_m * num_pid_n * NUM_KSPLIT, NUM_XCDS=NUM_XCDS
+    )
     pid_k = pid_unified % NUM_KSPLIT
     pid = pid_unified // NUM_KSPLIT
 
@@ -162,6 +173,21 @@ def _gemm_a16_w16_kernel(
             b_ptrs += BLOCK_SIZE_K * stride_bk
 
         if use_activation and NUM_KSPLIT == 1:
+            # Cast to the 16-bit output type to reduce the gfx1151 epilogue spills.
+            # Bound only finite values below the type minimum; -inf still gives NaN.
+            if ROUND_BEFORE_ACT and (
+                c_ptr.type.element_ty == tl.float16
+                or c_ptr.type.element_ty == tl.bfloat16
+            ):
+                min_finite: tl.constexpr = (
+                    -_FP16_MAX if c_ptr.type.element_ty == tl.float16 else -_BF16_MAX
+                )
+                accumulator = tl.where(
+                    (accumulator < min_finite) & (accumulator >= -_FP32_MAX),
+                    min_finite,
+                    accumulator,
+                )
+                accumulator = accumulator.to(c_ptr.type.element_ty).to(tl.float32)
             accumulator = activation(accumulator)
 
         # Write back the block of the output matrix C with masks.
