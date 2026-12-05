@@ -37,6 +37,10 @@ from aiter.ops.flydsl.kernels.mega_moe_tp.chain import (
     router_line_layout,
     small_cfg,
 )
+from aiter.ops.flydsl.kernels.mega_moe_tp.chain_router import (
+    compile_router_direct,
+    compile_router_nblocks,
+)
 from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
 from aiter.ops.shuffle import shuffle_scale, shuffle_weight
 
@@ -298,6 +302,16 @@ def _router_inputs(n, seed):
     return x, w, bias
 
 
+def _check_partials(p, x, w):
+    """Slot ``s`` holds the product over K chunk ``s`` (the fixed split-K order fixes the downstream fp32 sum and
+    so the top-k ids: permuted slots fail here although their sum is unchanged)."""
+    kc = H // p.shape[1]
+    xd, wd = x.double(), w.double()
+    for s in range(p.shape[1]):
+        ref = xd[:, s * kc : (s + 1) * kc] @ wd[:, s * kc : (s + 1) * kc].T
+        torch.testing.assert_close(p[:, s].double(), ref, rtol=1e-4, atol=1e-5)
+
+
 def _check_quant(x, q4, s4, q8, s8):
     """Both input quants against torch: the scales exactly, the codes by their dequantization error bound."""
     xf, n = x.float(), x.shape[0]
@@ -312,6 +326,34 @@ def _check_quant(x, q4, s4, q8, s8):
     # no row is lost: every row reconstructs
     assert ((_deq8(q8, s8) - xf).norm(dim=1) / xf.norm(dim=1)).max() < 0.05
     assert ((_deq4(q4, s4) - xf).norm(dim=1) / xf.norm(dim=1)).max() < 0.25
+
+
+@pytest.mark.parametrize("n", [8, 16, 32, 64, 128])
+def test_router_partials_are_the_k_chunks(n):
+    """The router GEMM launch of each tuned row, issued alone as the chain compiles it (``direct`` at 8 / 16 rows,
+    ``nblocks`` at 32, ``nblocks`` with the quant workgroups at 64 / 128): the partials are the K chunks, and the
+    quant workgroups sharing the launch match torch."""
+    x, w, _ = _router_inputs(n, 100 + n)
+    cfg, wl = small_cfg(n)[1], router_line_layout(w)
+    p = torch.empty((n, cfg.split_k, E), dtype=torch.float32, device=dev)
+    quant = [
+        torch.empty((n, k), dtype=torch.uint8, device=dev)
+        for k in (H // 2, H // G, H, H // G)
+    ]
+    if cfg.kind == "direct":
+        exe = compile_router_direct(cfg.split_k, cfg.block_k, (n + 15) // 16)
+        args = (x.data_ptr(), wl.data_ptr(), p.data_ptr(), n, x.stride(0))
+    else:
+        exe = compile_router_nblocks(
+            cfg.split_k, cfg.block_k, cfg.waves, cfg.nbw, cfg.quant, False
+        )
+        outs = [t.data_ptr() if cfg.quant else 0 for t in quant]
+        args = (x.data_ptr(), w.data_ptr(), p.data_ptr(), n, x.stride(0), *outs, 0)
+    chain._launch(exe, x.device, *args)  # (nblocks: no pad-row bound)
+    torch.cuda.synchronize()
+    _check_partials(p, x, w)
+    if cfg.quant:
+        _check_quant(x, *quant)
 
 
 @pytest.mark.parametrize("n", [8, 9, 16, 17, 32, 33, 64, 65, 100, 128])

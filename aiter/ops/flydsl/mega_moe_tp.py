@@ -90,11 +90,12 @@ environment switches.
 Decode-size steps without the persistent kernel (``MegaMoeTP.small_weights`` / ``small_ok`` /
 ``forward_small``, static: no instance, no collective): 8-128 rows of the E128 top-4, H6144 /
 I768 shape with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4) can run
-a chain of ordinary launches instead (kernels/mega_moe_tp/chain.py): router GEMM + top-4 +
-input quant, the routed GEMM pair with the shared expert folded in, the slot + shared sum.
-Its per-row-count launch configs (expert tiles, router launch) come from
+a chain of five ordinary launches instead (kernels/mega_moe_tp/chain.py): router GEMM, top-4
+(+ input quant), routed GEMM1 and GEMM2 with the shared expert folded into each, the slot +
+shared sum. Its per-row-count launch configs (expert tiles, router launch) come from
 configs/mega_moe_tp_chain_tuned.csv (``AITER_CONFIG_MEGA_MOE_TP_CHAIN``); a device or row
-count without a tuned row is not served. It takes the layer's bf16 rows and this rank's weight slices and returns this rank's
+count without a tuned row is not served. It takes the layer's bf16 rows and this rank's
+weight slices and returns this rank's
 partial output: there is no all-reduce inside, so the caller's next fused all-reduce (+ norm)
 sums the ranks. It leaves the GPU to other kernels and is CUDA-graph capturable.
 
@@ -786,7 +787,7 @@ class MegaMoeTP:
         num_valid_rows=None,
     ) -> torch.Tensor:
         """Router + routed experts + shared expert of bf16 ``x`` [rows, 6144] (8-128 rows)
-        as a chain of launches: ``w1`` / ``w2`` the routed MXFP4 weights
+        as a chain of five launches: ``w1`` / ``w2`` the routed MXFP4 weights
         (``shuffle_weight(16, 16)``) with their ``shuffle_scale`` scales, ``small`` from
         ``small_weights``. Returns this rank's partial bf16 [rows, 6144] (not all-reduced);
         rows from ``num_valid_rows`` on are zeros. ValueError outside the contract. See

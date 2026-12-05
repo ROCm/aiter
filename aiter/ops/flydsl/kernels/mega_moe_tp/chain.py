@@ -6,14 +6,17 @@
 MoE with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4), gfx950. Reached through
 ``MegaMoeTP.small_weights`` / ``small_ok`` / ``forward_small`` (``aiter.ops.flydsl.mega_moe_tp``).
 
-``forward_small`` runs, in three or four ordinary launches and without a sort launch:
+``forward_small`` runs five ordinary launches, none of them a sort:
 
-1. the router (``route_quant_small``, kernels in ``chain_router.py``): split-K gate GEMM (fp32 gate, bf16x3),
-   biased sigmoid top-4 with the routed scale folded into the weights, and the MXFP4 (routed) / MXFP8 (shared)
-   input quant,
-2. routed GEMM1 (+ SwiGLU-OAI, limit 7, + MXFP4 quant) and GEMM2 (+ top-k weighting) with the shared expert folded
-   into both launches (``expert_gemms``, kernels in ``chain_gemm.py``; GEMM1 builds its expert blocks from the ids),
-3. the four weighted slot rows plus the shared expert summed to BF16 (``moe_slots_shared_reduce``).
+1. the router GEMM: split-K gate GEMM (fp32 gate, bf16x3) -> fp32 partials,
+2. the top-k: biased sigmoid top-4 with the routed scale folded into the weights. The MXFP4 (routed) / MXFP8
+   (shared) input quant rides in this launch or, by the tuned row, in the router GEMM's (1 and 2:
+   ``route_quant_small``, kernels in ``chain_router.py``),
+3. GEMM1: routed gate / up (+ SwiGLU-OAI, limit 7, + MXFP4 quant) with the shared expert's folded in; it builds
+   its expert blocks from the ids,
+4. GEMM2: routed down (+ top-k weighting) with the shared expert's folded in (3 and 4: ``expert_gemms``, kernels
+   in ``chain_gemm.py``),
+5. the four weighted slot rows plus the shared expert summed to BF16 (``moe_slots_shared_reduce``).
 
 The launch config of a row count is ``small_cfg(rows)``: the row of its padded count (``get_padded_M``) in
 configs/mega_moe_tp_chain_tuned.csv (``AITER_CONFIG_MEGA_MOE_TP_CHAIN``) for the device's gfx / cu_num. A device or
