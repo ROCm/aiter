@@ -77,8 +77,8 @@ Environment switches (read when a layer is built / a kernel is compiled):
   AITER_MEGAMOE_TP_SM_BF16=0    the same, for bf16 comm only
   AITER_MEGAMOE_TP_ALQ=0|1      (ar small-M) every rank quantizes all rows itself
   AITER_MEGAMOE_TP_CHECK=1      host checks of the collective contract + errors per forward
-  AITER_CONFIG_MEGA_MOE_TP[_SM|_BIGM]  tuned tables (aiter.jit.core AITER_CONFIGS: read once
-                                per process, "a.csv:b.csv" merges)
+  AITER_CONFIG_MEGA_MOE_TP[_SM|_BIGM|_CHAIN]  tuned tables (aiter.jit.core AITER_CONFIGS:
+                                read once per process, "a.csv:b.csv" merges)
   AITER_BIGM_YDC=0              (ar big-M, bf16 y rows) copy the gathered rows to out after
                                 the launch instead of inside the kernel
   AITER_BIGM_YQ                 (big-M tail) the q gather variant (default 2)
@@ -90,9 +90,11 @@ environment switches.
 Decode-size steps without the persistent kernel (``MegaMoeTP.small_weights`` / ``small_ok`` /
 ``forward_small``, static: no instance, no collective): 8-128 rows of the E128 top-4, H6144 /
 I768 shape with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4) can run
-a chain of ordinary launches instead (kernels/mega_moe_tp/decode_small.py): router GEMM +
-top-4 + input quant, the routed GEMM pair with the shared expert folded in, the slot + shared
-sum. It takes the layer's bf16 rows and this rank's weight slices and returns this rank's
+a chain of ordinary launches instead (kernels/mega_moe_tp/chain.py): router GEMM + top-4 +
+input quant, the routed GEMM pair with the shared expert folded in, the slot + shared sum.
+Its per-row-count launch configs (expert tiles, router launch) come from
+configs/mega_moe_tp_chain_tuned.csv (``AITER_CONFIG_MEGA_MOE_TP_CHAIN``); a device or row
+count without a tuned row is not served. It takes the layer's bf16 rows and this rank's weight slices and returns this rank's
 partial output: there is no all-reduce inside, so the caller's next fused all-reduce (+ norm)
 sums the ranks. It leaves the GPU to other kernels and is CUDA-graph capturable.
 
@@ -110,6 +112,7 @@ import torch
 from aiter import ActivationType
 from aiter.jit.core import AITER_CONFIGS
 
+from .kernels.mega_moe_tp import chain as _chain
 from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy
 from .kernels.mega_moe_tp.common import device_key, tuned_rows
 from .kernels.mega_moe_tp.mega_moe_tp import (
@@ -755,11 +758,9 @@ class MegaMoeTP:
         """The per-layer operands of ``forward_small``, built once at weight loading from
         the shared expert's row-major MXFP8 tensors (gate_up [2I, H] E4M3FN + E8M0 scale
         [2I, H / 32], down [H, I] + [H, I / 32]) and the router gate [128, 6144] / bias
-        [128]; None where the chain is not available (not gfx950, another shape). See
-        ``decode_small.small_weights``."""
-        from .kernels.mega_moe_tp import decode_small
-
-        return decode_small.small_weights(
+        [128]; None where the chain is not available (not gfx950 or no tuned rows, another
+        shape). See ``chain.small_weights``."""
+        return _chain.small_weights(
             shared_w1,
             shared_w1_scale,
             shared_w2,
@@ -770,10 +771,8 @@ class MegaMoeTP:
 
     @staticmethod
     def small_ok(rows: int) -> bool:
-        """``forward_small`` serves this row count here (8-128 rows, gfx950)."""
-        from .kernels.mega_moe_tp import decode_small
-
-        return decode_small.small_ok(rows)
+        """``forward_small`` serves this row count here (8-128 rows, gfx950, a tuned row)."""
+        return _chain.small_ok(rows)
 
     @staticmethod
     def forward_small(
@@ -791,10 +790,8 @@ class MegaMoeTP:
         (``shuffle_weight(16, 16)``) with their ``shuffle_scale`` scales, ``small`` from
         ``small_weights``. Returns this rank's partial bf16 [rows, 6144] (not all-reduced);
         rows from ``num_valid_rows`` on are zeros. ValueError outside the contract. See
-        ``decode_small.forward_small``."""
-        from .kernels.mega_moe_tp import decode_small
-
-        return decode_small.forward_small(
+        ``chain.forward_small``."""
+        return _chain.forward_small(
             x,
             w1,
             w1_scale,

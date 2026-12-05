@@ -1,57 +1,290 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Decode-shape (8-128 row, E128 top4, H6144 / I768, MXFP4 routed experts + MXFP8 shared expert)
-MoE GEMM1 / GEMM2 expert tiles and their fused "shared tiles first" launches.
+# Technique source: amd-kernels moe/mxfp4_h6144_i768_e128_top4/ (gemm1_a4w4_id_rows.py, gemm2_a4w4_id_rows.py, shared_gemm1_a8w8.py, shared_gemm2_a8w8.py, routing_ids.py)
 
-One launch per GEMM: the first ``nsh`` workgroups run the shared expert's unsplit MXFP8 tiles,
-the rest run the routed MXFP4 tiles, so the shared expert streams next to the routed experts
-and costs no extra launch:
+"""Expert GEMM kernels of MegaMoeTP's chain of launches (``chain.py``; E128 top-4, H6144 / I768, MXFP4 routed
+experts + MXFP8 shared expert, gfx950), FlyDSL.
 
-* ``compile_gemm1_shared_first``: routed gate/up GEMM + SwiGLU + MXFP4 quant (each workgroup builds
-  its 16-row expert block in-kernel from ``topk_ids``: no sort launch, see ``decode_id_routing``),
-  and the shared gate/up GEMM + SwiGLU + MXFP8 quant.
-* ``compile_gemm2_shared_first``: routed down GEMM (weighted BF16 slot rows, one writer per
-  (token, slot)) and the shared down GEMM (BF16, one writer per token).
+One launch per GEMM: the first ``nsh`` workgroups run the shared expert's unsplit MXFP8 tiles, the rest run the
+routed MXFP4 tiles, so the shared expert streams next to the routed experts and costs no extra launch:
 
-K-waves sum their FP32 partials through LDS in rank order, so every output is the same bits for
-any (kw, pf, tile) choice that keeps the K order; the tile / prefetch knobs are tuning only.
-The per-row-count tiling for the 8-128 row decode path is the table of ``decode_small``.
+* ``compile_gemm1_shared_first``: routed gate/up GEMM + SwiGLU + MXFP4 quant (each workgroup builds its 16-row
+  expert block in-kernel from ``topk_ids``, ``wave_expert`` / ``wave_block_rows``: no sort launch, no global
+  atomics), and the shared gate/up GEMM + SwiGLU + MXFP8 quant.
+* ``compile_gemm2_shared_first``: routed down GEMM (weighted BF16 slot rows, one writer per (token, slot)) and the
+  shared down GEMM (BF16, one writer per token).
 
-Ported from amd-kernels' ``moe/mxfp4_h6144_i768_e128_top4/{gemm1,gemm2}_a4w4_id_rows.py``,
-``shared_gemm1_a8w8.py`` and ``shared_gemm2_a8w8.py`` (Apache-2.0, "Copyright contributors to the
-amd-kernels project"); the tile bodies are the same, the MFMA / quant / routing primitives come
-from ``decode_tile_primitives`` / ``decode_id_routing`` and the global loads / stores are FlyDSL
-buffer tensors (``decode_tile_primitives._buf``).
+K-waves sum their FP32 partials through LDS in rank order, so every output is the same bits for any (kw, pf, tile)
+choice that keeps the K order; the tile / prefetch knobs are tuning only.
 """
 
 import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, range_constexpr
+from flydsl._mlir.dialects import rocdl as _rocdl_ops
+from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .decode_id_routing import WAVE_BYTES, wave_block_rows, wave_expert
-from .decode_tile_primitives import (
-    _buf,
-    _buf_load,
-    _buf_store,
-    _e8m0_fp8,
-    _fp4,
-    _fp8,
-    _hold,
-    _hold8,
-    _lds_ptr,
-    _load8,
-    _mfma,
-    _mfma8,
-    _raw,
-    _swiglu,
+from .chain_router import _buf, _buf_load, _buf_store, _e8m0_fp8, _fp8, _raw
+
+H, I, E, TOPK = 6144, 768, 128, 4
+
+# ---------------------------------------------------------------- tile primitives
+
+
+def _lds_ptr(base, off):
+    """Byte-address the aligned LDS exchange and transpose regions."""
+    return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(base + off)))
+
+
+def _hold(xs):
+    """Keep the required inline-MFMA latency before any accumulator reads (MXFP4 variant:
+    always >1 output in this kernel's call sites)."""
+    ty = ir.Type.parse("!llvm.struct<(" + ", ".join(["vector<4xf32>"] * len(xs)) + ")>")
+    cons = ",".join(["=a"] * len(xs) + [str(i) for i in range(len(xs))])
+    v = llvm.inline_asm(
+        ty,
+        [_raw(x) for x in xs],
+        "s_nop 7\ns_nop 7\ns_nop 7",
+        cons,
+        has_side_effects=True,
+    )
+    return [llvm.extractvalue(T.vec(4, T.f32), v, [i]) for i in range(len(xs))]
+
+
+def _hold8(xs):
+    """``_hold``, with a single-output guard (an LLVM inline-asm struct type cannot have
+    exactly one member)."""
+    if len(xs) == 1:
+        return [
+            llvm.inline_asm(
+                T.vec(4, T.f32),
+                [_raw(xs[0])],
+                "s_nop 7\ns_nop 7\ns_nop 7",
+                "=a,0",
+                has_side_effects=True,
+            )
+        ]
+    return _hold(xs)
+
+
+def _mfma(a, b, acc, sa, sb, b_byte, transpose=False):
+    """Native gfx950 FP4 scaled MFMA into AGPRs (MXFP4 A4W4 routed-expert tile);
+    ``transpose`` selects GEMM1's C layout."""
+    ty = T.vec(4, T.f32)
+    a_byte = 0
+    if transpose:
+        a, b, sa, sb = b, a, sb, sa
+        a_byte, b_byte = b_byte, 0
+    asm = (
+        f"v_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, {'$0' if acc is not None else '0'}, $3, $4 "
+        f"op_sel:[{a_byte % 2},{b_byte % 2},0] op_sel_hi:[{a_byte // 2},{b_byte // 2},0] cbsz:4 blgp:4"
+    )
+    ops = [_raw(a), _raw(b), _raw(sa), _raw(sb)]
+    cons = "=a,v,v,v,v"
+    if acc is not None:
+        ops.append(_raw(acc))
+        cons += ",0"
+    return llvm.inline_asm(ty, ops, asm, cons, has_side_effects=True)
+
+
+def _mfma8(a, b, acc, sa, sb, b_byte, transpose=False):
+    """Native gfx950 MXFP8 scaled MFMA into AGPRs (shared-expert gate/up/down tile);
+    ``transpose`` selects GEMM1's C layout. Differs from ``_mfma`` only in the ``cbsz``/
+    ``blgp`` immediates (0 here, selecting the A8W8 operand-format encoding vs. ``_mfma``'s
+    A4W4 one) -- same instruction family, two operand formats.
+    """
+    ty = T.vec(4, T.f32)
+    a_byte = 0
+    if transpose:
+        a, b, sa, sb = b, a, sb, sa
+        a_byte, b_byte = b_byte, 0
+    asm = (
+        f"v_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, {'$0' if acc is not None else '0'}, $3, $4 "
+        f"op_sel:[{a_byte % 2},{b_byte % 2},0] op_sel_hi:[{a_byte // 2},{b_byte // 2},0] cbsz:0 blgp:0"
+    )
+    ops = [_raw(a), _raw(b), _raw(sa), _raw(sb)]
+    cons = "=a,v,v,v,v"
+    if acc is not None:
+        ops.append(_raw(acc))
+        cons += ",0"
+    return llvm.inline_asm(ty, ops, asm, cons, has_side_effects=True)
+
+
+def _fp4(old, a, b, scale, sel):
+    """FP32 pair -> packed MXFP4 into byte pair ``sel`` of ``old``
+    (``v_cvt_scalef32_pk_fp4_f32``, through FlyDSL's rocdl wrapper)."""
+    return fx.Int32(
+        fx.rocdl.cvt_scalef32_pk_fp4_f32(
+            T.i32, _raw(old), _raw(a), _raw(b), _raw(scale), sel
+        )
+    )
+
+
+def _swiglu(g, u):
+    """SwiGLU-OAI in fp32: g <= 7, -7 <= u <= 7, g * sigmoid(1.702 g) * (u + 1), the sigmoid
+    by exp2 + rcp. The same formula in the MXFP4 routed-expert tile and the MXFP8
+    shared-expert tile.
+    """
+    g = (g < fx.Float32(7)).select(g, fx.Float32(7))
+    u = (u < fx.Float32(7)).select(u, fx.Float32(7))
+    u = (u > fx.Float32(-7)).select(u, fx.Float32(-7))
+    t = (g * fx.Float32(1.702)) * fx.Float32(-1.4426950408889634)
+    e = fx.Float32(fx.rocdl.exp2(T.f32, _raw(t)))
+    r = fx.Float32(fx.rocdl.rcp(T.f32, _raw(fx.Float32(1) + e)))
+    return (g * r) * (u + fx.Float32(1))
+
+
+def _load8(buf, off, soff, plane=16):
+    """Two 16-byte loads ``plane`` dwords apart as one 8-dword MFMA operand (MXFP8 tiles'
+    wider K-step load); ``soff`` is in bytes."""
+    lo = Vec(_buf_load(buf, off, 4, soff=soff // 4))
+    hi = Vec(_buf_load(buf, off + plane, 4, soff=soff // 4))
+    return Vec.from_elements(
+        [lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32
+    )
+
+
+# ---------------------------------------------------------------- 16-row expert blocks from topk_ids
+
+
+HIST = 256  # 128 experts, 64 per-lane dummy slots; 64 lanes x 16 B zeroed in one store
+
+
+TAB = 80  # 16 rows, 64 per-lane dummy slots
+
+
+WAVE_BYTES = (HIST + TAB) * 4  # one wave's LDS slice
+
+
+_WAVE_SCAN_DPP = (
+    (0x111, 0xF, True),
+    (0x112, 0xF, True),
+    (0x114, 0xF, True),
+    (0x118, 0xF, True),
+    (0x142, 0xA, False),
+    (0x143, 0xC, False),
 )
 
-H, I, E = 6144, 768, 128
+
+def wave_incl_scan_i32(x):
+    """Inclusive prefix sum of an i32 over the 64 lanes of a wave (DPP, no LDS)."""
+    zero = _raw(fx.Int32(0))
+    for ctrl, row_mask, bound in _WAVE_SCAN_DPP:
+        t = _rocdl_ops.update_dpp(T.i32, zero, _raw(x), ctrl, row_mask, 0xF, bound)
+        x = x + fx.Int32(t)
+    return x
+
+
+def _ptr(addr):
+    """``!llvm.ptr<3>`` at LDS address ``addr``: the raw LDS atomic adds, slot stores and loads
+    below take it."""
+    return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(addr)))
+
+
+def wave_expert(ids, m, block, lane, hb, pairs):
+    """(expert of canonical 16-row block ``block``, its first rank, number of blocks, the
+    lane's pair ids).
+
+    Args:
+        hb: the wave's ``WAVE_BYTES`` LDS slice.
+        pairs: the pair slots scanned, a compile-time multiple of 64 that is >= M * 4
+            (``id_pairs_for(m)``). Required, with no default: a
+            capacity below M * 4 would silently leave the trailing tokens unrouted.
+
+    A routing id outside ``[0, E)`` (negative or >= E, e.g. a padding / dropped-token marker) is
+    ignored: it lands in the lane's private dummy slot and matches no expert, so it neither
+    perturbs the histogram nor any block's rows.
+    """
+    n_pairs = m * TOPK
+    ir_ = _buf(ids, n_pairs * 4)
+    vals = []
+    for c in range_constexpr(pairs // 64):
+        q = lane + c * 64
+        v = fx.Int32(_buf_load(ir_, q))
+        vals.append((q < n_pairs).select(v, fx.Int32(-1)))
+    llvm.StoreOp(
+        _raw(Vec.from_elements([fx.Int32(0)] * 4, fx.Int32)),
+        _ptr(hb + lane * 16),
+        alignment=16,
+    )
+    llvm.StoreOp(_raw(fx.Int32(m)), _ptr(hb + HIST * 4 + lane * 4), alignment=4)
+    fx.rocdl.s_waitcnt(lgkmcnt=0)
+    for c in range_constexpr(len(vals)):
+        slot = ((vals[c] >= 0) & (vals[c] < E)).select(vals[c], E + lane)
+        llvm.AtomicRMWOp(
+            llvm.AtomicBinOp.add,
+            _ptr(hb + slot * 4),
+            _raw(fx.Int32(1)),
+            llvm.AtomicOrdering.monotonic,
+            syncscope="workgroup",
+            alignment=4,
+        )
+    fx.rocdl.s_waitcnt(lgkmcnt=0)
+    cc = Vec(llvm.load(T.vec(2, T.i32), _ptr(hb + lane * 8), alignment=8))
+    c0, c1 = fx.Int32(cc[0]), fx.Int32(cc[1])
+    # the canonical block order on the counts
+    b0, b1 = (c0 + 15) >> 4, (c1 + 15) >> 4
+    end = wave_incl_scan_i32(b0 + b1)
+    start = end - b0 - b1
+    total = fx.Int32(fx.rocdl.readlane(T.i32, end, fx.Int32(63)))
+    has = (block >= start) & (block < end)
+    mask = fx.Int64(fx.rocdl.ballot(T.i64, has))
+    winner = (mask != fx.Int64(0)).select(fx.math.cttz(mask).to(fx.Int32), fx.Int32(0))
+    second = block >= start + b0
+    local_e = lane * 2 + second.select(fx.Int32(1), fx.Int32(0))
+    local_s = second.select(start + b0, start)
+    expert = fx.Int32(fx.rocdl.readlane(T.i32, local_e, winner))
+    origin = fx.Int32(fx.rocdl.readlane(T.i32, local_s, winner))
+    return expert, (block - origin) * 16, total, vals
+
+
+def wave_block_rows(vals, expert, first, lane, hb):
+    """This lane's row ``lane % 16`` of the block (token | slot << 24, token M = padding): the
+    expert's pairs of rank ``first`` .. ``first + 15`` in pair order, by ballot."""
+    run = fx.Int32(0)
+    for c in range_constexpr(len(vals)):
+        q = lane + c * 64
+        match = vals[c] == expert
+        bal = rocdl.ballot(T.i64, _raw(match))
+        lo = arith.trunci(T.i32, bal)
+        hi = arith.trunci(T.i32, arith.shrui(bal, arith.constant(32, type=T.i64)))
+        below = fx.Int32(
+            rocdl.mbcnt_hi(T.i32, hi, rocdl.mbcnt_lo(T.i32, lo, _raw(fx.Int32(0))))
+        )
+        r = run + below - first
+        slot = (match & (r >= 0) & (r < 16)).select(r, 16 + lane)
+        llvm.StoreOp(
+            _raw((q >> 2) | ((q & 3) << 24)),
+            _ptr(hb + HIST * 4 + slot * 4),
+            alignment=4,
+        )
+        tot = run + below + match.select(fx.Int32(1), fx.Int32(0))
+        run = fx.Int32(fx.rocdl.readlane(T.i32, tot, fx.Int32(63)))
+    fx.rocdl.s_waitcnt(lgkmcnt=0)
+    return fx.Int32(
+        llvm.load(T.i32, _ptr(hb + HIST * 4 + (lane % 16) * 4), alignment=4)
+    )
+
+
+def id_pairs_for(n):
+    """Routing pair slots GEMM1 scans in the id-rows tier (a trace-time int, >= 4 * n)."""
+    return 64 if n <= 16 else 128 if n <= 32 else 256 if n <= 64 else 512
+
+
+def max_sorted_rows(n_tokens: int, E: int, topk: int, block_m: int) -> int:
+    """Aiter's bound (``moe_3stage_sort.cuh`` contract): every active expert pads by
+    < block_m rows."""
+    active = min(E, n_tokens * topk)
+    cumsum_max = n_tokens * topk + active * (block_m - 1)
+    return ((cumsum_max + block_m - 1) // block_m) * block_m
+
+
+# ---------------------------------------------------------------- tiles
 
 
 def _swiglu_quant_store(vals, mr, row0, col, l16, q16, tok, m, qr, ss):
@@ -621,6 +854,9 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
                     )
 
     return routed_tile
+
+
+# ---------------------------------------------------------------- launches
 
 
 @functools.cache

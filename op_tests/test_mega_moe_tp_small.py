@@ -4,7 +4,7 @@
 (8-128 row) MoE of E128 top-4, H6144 / I768 with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 TP4).
 
 * ``test_forward_small_matches_chain``: bit-identical to composing the chain ops here (``route_quant_small`` with
-  the table config, ``decode_expert_gemms``, ``moe_slots_shared_reduce``) on operands laid out by this file.
+  the table config, ``expert_gemms``, ``moe_slots_shared_reduce``) on operands laid out by this file.
 * ``test_matches_logical_reference``: the independent end-to-end check. Weights and scales (non-constant, routed
   and shared) go through the production shuffle helpers and the output is compared with an fp32 torch model of the
   logical tensors, so a wrong scale re-layout or weight interpretation fails it (shown by
@@ -32,10 +32,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 from aiter import dtypes
-from aiter.ops.flydsl.kernels.mega_moe_tp import decode_expert_gemms as gemms
-from aiter.ops.flydsl.kernels.mega_moe_tp import decode_small
-from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_chain import route_quant_small
-from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_gemm import router_line_layout
+from aiter.ops.flydsl.kernels.mega_moe_tp import chain
+from aiter.ops.flydsl.kernels.mega_moe_tp.chain import (
+    route_quant_small,
+    router_line_layout,
+)
 from aiter.ops.flydsl.kernels.moe_slots_shared_reduce import moe_slots_shared_reduce
 from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
 from aiter.ops.shuffle import shuffle_scale, shuffle_weight
@@ -104,7 +105,7 @@ def layer():
 
 
 def _route(x, lg):
-    cfg = decode_small.small_cfg(x.shape[0])[1]
+    cfg = chain.small_cfg(x.shape[0])[1]
     return route_quant_small(
         x, lg["gate"], router_line_layout(lg["gate"]), lg["bias"], SCALE, cfg
     )
@@ -117,14 +118,14 @@ def _chain(x, lg, routed):
     (xq, xs), (q8, s8), tw, ids = _route(x, lg)
     sw1 = shuffle_weight(lg["shared_w1"].view(FP8), layout=(16, 16))
     sw2 = shuffle_weight(lg["shared_w2"].view(FP8), layout=(16, 16))
-    ss13 = decode_small._shared_s13_layout(lg["shared_w1_scale"].clone())
-    ss2 = decode_small._shared_s2_layout(lg["shared_w2_scale"].clone())
-    s13 = decode_small.routed_w13_scale_layout(
+    ss13 = chain._shared_s13_layout(lg["shared_w1_scale"].clone())
+    ss2 = chain._shared_s2_layout(lg["shared_w2_scale"].clone())
+    s13 = chain.routed_w13_scale_layout(
         w1_scale.view(torch.uint8).view(E, 2 * I, H // 32)
     )
-    plan = gemms.get_plan(n, decode_small.small_cfg(n)[0].to_tiles())
+    plan = chain.get_plan(n, chain.small_cfg(n)[0])
     u = lambda t: t.view(torch.uint8).view(-1)
-    slots, shared = gemms.decode_expert_gemms(
+    slots, shared = chain.expert_gemms(
         plan,
         u(xq),
         u(xs),
@@ -291,7 +292,7 @@ def _logical_reference(lg, x, n):
 @pytest.mark.parametrize("n", [8, 16, 64, 128])
 def test_matches_logical_reference(n):
     """End to end against an independent fp32 model (no small-M layout code on the reference side)."""
-    decode_small.clear_small_cache()
+    chain.clear_small_cache()
     lg = _logical_layer(11 + n)
     x = _x(n, 77)
     ref = _logical_reference(lg, x, n)
@@ -314,12 +315,12 @@ def test_logical_reference_detects_a_wrong_scale_relayout(name, monkeypatch):
     x = _x(n, 77)
     ref = _logical_reference(lg, x, n)
     wrong = lambda s: s.view(torch.uint8).contiguous().clone()
-    monkeypatch.setattr(decode_small, name, wrong)
-    decode_small.clear_small_cache()
+    monkeypatch.setattr(chain, name, wrong)
+    chain.clear_small_cache()
     try:
         got = MegaMoeTP.forward_small(x, *_routed(lg), _small(lg), SCALE)
     finally:
-        decode_small.clear_small_cache()  # drop the wrong layout
+        chain.clear_small_cache()  # drop the wrong layout
     err = R._rel(got, ref)
     print(f"{name} not re-laid: rel err {err:.4f}")
     assert err > 10 * R.TOL, err
@@ -332,9 +333,7 @@ def test_scale_relayout_matches_logical():
     want = shuffle_scale(
         raw.view(E * 2 * I, H // 32), E, is_guinterleave=True, gate_up=True
     )
-    assert torch.equal(
-        decode_small.routed_w13_scale_layout(held), want.view(torch.uint8)
-    )
+    assert torch.equal(chain.routed_w13_scale_layout(held), want.view(torch.uint8))
 
 
 # ---------------------------------------------------------------- validation

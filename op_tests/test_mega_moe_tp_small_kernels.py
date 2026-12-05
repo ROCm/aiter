@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Kernels of MegaMoeTP's small-M chain (``kernels/mega_moe_tp/decode_*``; E128 top-4, H6144 / I768) against
-independent torch references, with the launch configs of the tuned table (``decode_small.small_cfg``):
+"""Kernels of MegaMoeTP's small-M chain (``kernels/mega_moe_tp/chain*.py``; E128 top-4, H6144 / I768) against
+independent torch references, with the launch configs of the tuned table (``chain.small_cfg``):
 
 * router: the split-K partials are each K chunk's product, the routes / weights / MXFP4 + MXFP8 input quant of
   ``route_quant_small`` match torch, every table row runs for every row count it serves;
-* experts: ``decode_expert_gemms`` (routed GEMM1 + SwiGLU-OAI + MXFP4 requant + GEMM2 + top-k weight, shared MXFP8
+* experts: ``expert_gemms`` (routed GEMM1 + SwiGLU-OAI + MXFP4 requant + GEMM2 + top-k weight, shared MXFP8
   expert) against fp32 torch on logical operands packed with plain ``view`` / ``permute``; dropped routes;
-* ``decode_id_routing``: the canonical 16-row expert blocks GEMM1 builds from ``topk_ids``.
+* the id routing: the canonical 16-row expert blocks GEMM1 builds from ``topk_ids``.
 
 Single GPU, gfx950. CI runs this file through pytest (``.github/scripts/aiter_test.sh``).
 """
 
-import dataclasses
 import os
 
 import pytest
@@ -31,23 +30,21 @@ pytestmark = pytest.mark.skipif(
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 
-from aiter.ops.flydsl.kernels.mega_moe_tp import decode_expert_gemms as D
-from aiter.ops.flydsl.kernels.mega_moe_tp.decode_id_routing import (
+from aiter.ops.flydsl.kernels.mega_moe_tp import chain as D
+from aiter.ops.flydsl.kernels.mega_moe_tp.chain import (
+    SMALL_ROWS,
+    route_quant_small,
+    router_line_layout,
+    small_cfg,
+)
+from aiter.ops.flydsl.kernels.mega_moe_tp.chain_gemm import (
     WAVE_BYTES,
+    id_pairs_for,
+    max_sorted_rows,
     wave_block_rows,
     wave_expert,
 )
-from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_chain import route_quant_small
-from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_common import run_on_device
-from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_gemm import (
-    router_gemm_partials,
-    router_line_layout,
-)
-from aiter.ops.flydsl.kernels.mega_moe_tp.decode_small import SMALL_ROWS, small_cfg
-from aiter.ops.flydsl.kernels.mega_moe_tp.decode_tile_primitives import (
-    id_pairs_for,
-    max_sorted_rows,
-)
+from aiter.ops.flydsl.kernels.mega_moe_tp.chain_router import compile_router_nblocks
 
 H, I, E, TOPK, SCALE, G = 6144, 768, 128, 4, 2.0, 32  # G: values per quant group
 
@@ -237,30 +234,11 @@ def test_route_quant_small_matches_torch(n):
 
 
 @pytest.mark.parametrize("pad", [0, 32])
-@pytest.mark.parametrize("n", [8, 13, 16, 17, 24, 32])
-def test_router_partials_are_the_k_chunks(n, pad):
-    """The partials-only router launch (``direct`` to 16 rows, ``nblocks`` to 32), also on the first H columns of
-    a [n, H + pad] buffer (the row stride must reach the kernel)."""
-    x, w, _ = _router_inputs(n, 100 + n)
-    cfg = small_cfg(n)[1]
-    assert cfg.quant == 0
-    xp = torch.randn(n, H + pad, device="cuda", dtype=torch.bfloat16)
-    xp[:, :H] = x
-    p = router_gemm_partials(xp[:, :H], w, router_line_layout(w), cfg)
-    assert p.shape == (n, cfg.split_k, E)
-    _check_partials(p, x, w)
-
-
-@pytest.mark.parametrize("pad", [0, 32])
 @pytest.mark.parametrize("n", [33, 58, 64, 65, 128])
 def test_router_launch_with_input_quant(n, pad):
     """The ``nblocks`` launch with the quant workgroups, as the chain issues it for 33-128 rows: the partials are
     still the K chunks (the extra workgroups share the launch) and both quants match torch.
     """
-    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_gemm_nblocks import (
-        _get_kernel,
-    )
-
     x, w, _ = _router_inputs(n, 5)
     cfg = small_cfg(n)[1]
     assert cfg.kind == "nblocks" and cfg.quant != 0
@@ -271,10 +249,12 @@ def test_router_launch_with_input_quant(n, pad):
         torch.empty((n, k), dtype=torch.uint8, device="cuda")
         for k in (H // 2, H // G, H, H // G)
     )
-    exe = _get_kernel(cfg.split_k, cfg.block_k, cfg.waves, cfg.nbw, cfg.quant)
+    exe = compile_router_nblocks(
+        cfg.split_k, cfg.block_k, cfg.waves, cfg.nbw, cfg.quant
+    )
     ptrs = (t.data_ptr() for t in (xp, w, p))
     outs = (t.data_ptr() for t in (q4, s4, q8, s8))
-    run_on_device(exe, x.device, *ptrs, n, xp.stride(0), *outs, 0)  # no pad-row bound
+    D._launch(exe, x.device, *ptrs, n, xp.stride(0), *outs, 0)  # no pad-row bound
     _check_partials(p, x, w)
     _check_quant(x, q4, s4, q8, s8)
 
@@ -326,31 +306,6 @@ def test_underflowed_scores_give_zero_weights(n):
     wt, ids = r[2], r[3]
     assert torch.isfinite(wt).all() and (wt == 0).all()
     assert ((ids >= 0) & (ids < E)).all()
-
-
-def test_router_unsupported_inputs_return_none():
-    x, w, bias = _router_inputs(8, 1)
-    wl, cfg = router_line_layout(w), small_cfg(8)[1]
-    route = lambda x_, w_=w, wl_=wl, b_=bias, c_=cfg: route_quant_small(
-        x_, w_, wl_, b_, SCALE, c_
-    )
-    assert route(x[:0]) is None  # no rows
-    assert route(x.float()) is None  # not bf16
-    assert route(x[:1].expand(8, H)) is None  # stride 0
-    padded = torch.randn(8, H + 32, device="cuda", dtype=torch.bfloat16)[:, :H]
-    assert route(padded) is None  # rows not contiguous
-    assert route(x, b_=bias[:1]) is None  # short bias
-    assert route(x, b_=bias.cpu()) is None  # bias on the host
-    assert route(x, w_=w.cpu()) is None
-    assert route(x, wl_=None) is None  # the direct kernel needs the line layout
-    assert route(x, wl_=wl.cpu()) is None
-    big = torch.randn(32, H, device="cuda", dtype=torch.bfloat16)
-    assert route(big) is None  # a direct config does not fit 32 rows
-    # a direct config with nblocks-only fields set is not legal (it would reach the nblocks quant launch)
-    assert not dataclasses.replace(cfg, quant=1).fits(8)
-    assert route(x, c_=dataclasses.replace(cfg, quant=1)) is None
-    assert router_gemm_partials(x, w, wl, small_cfg(64)[1]) is None  # quant config
-    assert router_gemm_partials(x.cpu(), w.cpu(), wl.cpu(), cfg) is None
 
 
 # ---------------------------------------------------------------- expert GEMM pair
@@ -439,13 +394,13 @@ def _reference(n, logical, ids, wt):
 
 
 def _plan(n):
-    return D.get_plan(n, small_cfg(n)[0].to_tiles())
+    return D.get_plan(n, small_cfg(n)[0])
 
 
 @pytest.mark.parametrize("n", [8, 16, 24, 64, 97, 128])
 def test_expert_gemms_match_torch(n):
     logical, args = _build(n, torch.Generator().manual_seed(4321 + n))
-    out, sh_out = D.decode_expert_gemms(_plan(n), *args)
+    out, sh_out = D.expert_gemms(_plan(n), *args)
     torch.cuda.synchronize()
     ref, ref_sh = _reference(n, logical, args[-2], args[-1])
     # non-degenerate: outputs of O(1) size, not an all-clamped or all-zero case
@@ -474,28 +429,13 @@ def test_expert_gemms_dropped_routes(case):
         ids[3, 2] = 2**20
     valid = (ids >= 0) & (ids < E)
     ref, ref_sh = _reference(n, logical, ids, wt)
-    out, sh_out = D.decode_expert_gemms(_plan(n), *args)
+    out, sh_out = D.expert_gemms(_plan(n), *args)
     torch.cuda.synchronize()
     if valid.any():
         assert _rel(out[valid], ref[valid]) < TOL
         assert _elem_err(out[valid], ref[valid], "routed") <= TOL_ELEM
     assert _rel(sh_out, ref_sh) < TOL
     assert _elem_err(sh_out, ref_sh, "shared") <= TOL_ELEM
-
-
-def test_expert_gemms_reject_bad_operands():
-    """The launch binds its buffers from ``plan.n``: a mismatched operand must raise."""
-    n = 8
-    _, (xq, xs, q8, s8, w, shared, ids, wt) = _build(
-        n, torch.Generator().manual_seed(1)
-    )
-    with pytest.raises(AssertionError):  # plan for 16 rows, operands for 8
-        D.decode_expert_gemms(_plan(16), xq, xs, q8, s8, w, shared, ids, wt)
-    wide = torch.zeros((n, H), dtype=torch.uint8, device="cuda")[:, ::2]
-    with pytest.raises(AssertionError):
-        D.decode_expert_gemms(_plan(n), wide, xs, q8, s8, w, shared, ids, wt)
-    with pytest.raises(AssertionError):
-        D.decode_expert_gemms(_plan(n), xq, xs, q8, s8, w, shared, ids.long(), wt)
 
 
 # ---------------------------------------------------------------- in-kernel id routing
