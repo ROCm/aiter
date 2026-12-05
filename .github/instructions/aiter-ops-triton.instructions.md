@@ -170,6 +170,10 @@ In unified attention configs, flag:
   `DT_<q>_any`, `DT_any_<k>`, `any`) without an update to
   `configs/AGENTS.md#unified-attention` and `aiter/ops/triton/README.md`.
 
+In QSA configs (`attention/qsa/DEFAULT.json`), do not flag a missing
+`stacked_decode` or `gqa_fp8` kernel entry or a missing case entry. The kernel
+uses its heuristic. Flag a present entry that lacks one of its keys.
+
 ## Configs: Python code
 
 Tuning values are in JSON files in `configs/`, never in Python or CSV files.
