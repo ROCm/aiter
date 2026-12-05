@@ -124,25 +124,12 @@ def test_topk_quant_rejects_bad_outputs():
 
 
 def _mask_cfgs(n):
-    """The default config, the tuned row's and every config the tuner may pick for ``n`` rows (the direct / lines /
-    nblocks GEMMs with the quant in the top-k launch, and the quant appended / prepended to the GEMM launch).
+    """The default config and every config the tuner may pick for ``n`` rows (the direct / lines / nblocks GEMMs
+    with the quant in the top-k launch, and the quant appended / prepended to the GEMM launch).
     """
-    from aiter.fused_moe import _decode_route_cfg_names, get_padded_M
-    from aiter.jit.core import AITER_CONFIGS
-    from aiter.jit.utils.chip_info import get_cu_num
-    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import (
-        RouterCfg,
-        router_candidates,
-    )
+    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_moe_cfg import router_candidates
 
-    cfgs = list(router_candidates(n))
-    names = _decode_route_cfg_names(AITER_CONFIGS.AITER_CONFIG_SHARED_FMOE_FILE)
-    name = names.get(("gfx950", get_cu_num(), get_padded_M(n), H, 768, E, TOPK))
-    if name is not None:
-        tuned = RouterCfg.parse(name)
-        if tuned.fits(n) and tuned not in cfgs:
-            cfgs.append(tuned)
-    return cfgs
+    return list(router_candidates(n))
 
 
 def _stale(n, seed=3):

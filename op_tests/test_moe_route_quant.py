@@ -61,3 +61,25 @@ def test_other_gates_are_declined():
     x, w, bias = _operands(16)
     assert moe_route_quant(x, w.bfloat16(), bias, SCALE) is None
     assert moe_route_quant(x, w[:, : H // 2].contiguous(), bias, SCALE) is None
+
+
+@pytest.mark.parametrize("n", [8, 128])
+def test_pad_rows_follow_num_valid_rows(n):
+    """The entry hands ``num_valid_rows`` to the launches: stale pad rows (a NaN included) give the zeroed-rows
+    result bit for bit; a count the launches cannot read declines."""
+    x, w, bias = _operands(n)
+    valid = n - 3
+    nv = torch.tensor([valid], dtype=torch.int32, device="cuda")
+    clean = x.clone()
+    clean[valid:] = 0
+    dirty = x.clone()
+    dirty[valid:] = dirty[valid:] * 50 + 7
+    dirty[valid, 7] = float("nan")
+    got = moe_route_quant(dirty, w, bias, SCALE, num_valid_rows=nv)
+    want = moe_route_quant(clean, w, bias, SCALE)
+    assert got is not None and want is not None
+    for a, b in zip(
+        (*got[0], *got[1], got[2], got[3]), (*want[0], *want[1], want[2], want[3])
+    ):
+        assert torch.equal(a, b)
+    assert moe_route_quant(dirty, w, bias, SCALE, num_valid_rows=nv.cpu()) is None
