@@ -1,0 +1,509 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""
+Unit tests for the input rotation behind run_perftest.
+
+Run: python3 -m unittest op_tests.tuning_tests.test_perftest_rotation -v
+"""
+
+import copy
+import types
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from aiter import dtypes, smi_monitor, test_common
+from aiter.test_common import device_memory_profiling, input_copies, perftest
+from aiter.utility import measure
+
+MiB = 1 << 20
+
+
+def _storage(t):
+    return t.untyped_storage().data_ptr()
+
+
+class TestInputCopies(unittest.TestCase):
+    def test_sharing_between_args_and_kwargs_survives(self):
+        buf = torch.zeros(4)
+        args, kwargs = (buf, buf), {"out": buf[:2]}
+        copies = input_copies(args, kwargs, 3)
+        self.assertEqual(len(copies), 3)
+        for a, k in copies[:-1]:
+            self.assertIsNot(a[0], buf)
+            self.assertIs(a[0], a[1])
+            self.assertEqual(_storage(k["out"]), _storage(a[0]))
+            k["out"].fill_(7)
+            self.assertEqual(a[0].tolist(), [7, 7, 0, 0])
+        self.assertEqual(buf.tolist(), [0, 0, 0, 0])
+
+    def test_callers_inputs_are_the_last_slot(self):
+        args, kwargs = (torch.zeros(2),), {"scale": 2.0}
+        copies = input_copies(args, kwargs, 4)
+        self.assertIs(copies[-1][0], args)
+        self.assertIs(copies[-1][1], kwargs)
+        self.assertEqual(input_copies(args, kwargs, 1), [(args, kwargs)])
+
+    def test_copies_come_from_pristine_not_the_caller(self):
+        out = torch.full((4,), float("nan"))
+        args, kwargs = (torch.ones(4),), {"out": out}
+        pristine = copy.deepcopy((args, kwargs))
+        out.fill_(1)
+        copies = input_copies(args, kwargs, 4, pristine)
+        self.assertEqual(len(copies), 4)
+        self.assertIs(copies[0], pristine)
+        for a, k in copies[:-1]:
+            self.assertIsNot(k["out"], out)
+            self.assertTrue(torch.isnan(k["out"]).all())
+        self.assertIs(copies[-1][1], kwargs)
+        self.assertEqual(input_copies(args, kwargs, 1, pristine), [(args, kwargs)])
+
+    def test_last_timed_call_reads_the_callers_set(self):
+        args, kwargs = (torch.zeros(2),), {}
+        for num_iters, num in ((6, 3), (5, 3), (4, 3), (101, 101), (101, 50), (3, 8)):
+            with self.subTest(num_iters=num_iters, num=num):
+                ring = input_copies(args, kwargs, num, num_iters=num_iters)
+                self.assertEqual(len(ring), num)
+                self.assertIs(ring[(num_iters - 1) % num][0], args)
+                self.assertEqual(sum(a is args for a, _ in ring), 1)
+
+
+class TestUnrotatableWarning(unittest.TestCase):
+    def setUp(self):
+        test_common._warned_unrotatable.clear()
+        self.addCleanup(test_common._warned_unrotatable.clear)
+
+    def test_closure_warns_once_per_function(self):
+        x = torch.ones(2)
+        first, second = (lambda: x + 1), (lambda: x + 2)
+        with self.assertLogs(test_common.logger, "WARNING") as logs:
+            for _ in range(3):
+                test_common.warn_if_unrotatable(first, (), {})
+            test_common.warn_if_unrotatable(second, (), {"scale": 2.0})
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("num_rotate_args=1", logs.output[0])
+        self.assertIn("test_perftest_rotation.py", logs.output[0])
+
+    def test_lambda_rebuilt_per_call_warns_once(self):
+        x = torch.ones(2)
+        with self.assertLogs(test_common.logger, "WARNING") as logs:
+            for scale in (1.0, 2.0, 3.0):
+                test_common.warn_if_unrotatable(lambda s=scale: x * s, (), {})
+        self.assertEqual(len(logs.output), 1)
+
+    def test_run_perftest_warns_once_per_caller_function(self):
+        def warn_only(**_):
+            return lambda f: lambda *a, **k: test_common.warn_if_unrotatable(f, a, k)
+
+        def first():
+            pass
+
+        def second():
+            pass
+
+        with (
+            patch.object(test_common, "perftest", warn_only),
+            self.assertLogs(test_common.logger, "WARNING") as logs,
+        ):
+            for func in (first, second, first):
+                test_common.run_perftest(func)
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("second", logs.output[1])
+        self.assertIn("test_perftest_rotation.py", logs.output[1])
+
+    def test_gpu_tensor_arguments_do_not_warn(self):
+        with (
+            patch.object(test_common, "_device_tensor_bytes", return_value=8),
+            self.assertNoLogs(test_common.logger, "WARNING"),
+        ):
+            test_common.warn_if_unrotatable(lambda x: x, (torch.ones(2),), {})
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestInputSize(unittest.TestCase):
+    def test_kwargs_count_and_a_shared_tensor_counts_once(self):
+        a = torch.ones(MiB // 4, device="cuda")
+        b = torch.ones(MiB // 4, device="cuda")
+
+        def func(a, b):
+            return a + b
+
+        for args, kwargs in (((a, b), {}), ((a,), {"b": b}), ((), {"a": a, "b": b})):
+            with self.subTest(kwargs=sorted(kwargs)):
+                _, size, _, _ = device_memory_profiling(func, *args, **kwargs)
+                self.assertEqual(size, 2 * MiB + 1)
+        _, size, _, _ = device_memory_profiling(func, a, b=a)
+        self.assertEqual(size, MiB + 1)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestPerftestCopiesStartAsPassed(unittest.TestCase):
+    def test_no_copy_sees_what_the_sizing_call_wrote(self):
+        x = torch.ones(1024, device="cuda")
+        out = torch.full_like(x, float("nan"))
+        seen = {}
+
+        def func(x, out):
+            if out.data_ptr() not in seen:
+                seen[out.data_ptr()] = bool(torch.isnan(out).all())
+            out.copy_(x)
+            return out
+
+        perftest(num_iters=4, num_warmup=1)(func)(x, out)
+        copies = {p: nan for p, nan in seen.items() if p != out.data_ptr()}
+        self.assertEqual(len(copies), 3)
+        self.assertTrue(all(copies.values()), copies)
+
+    def test_returned_data_is_the_callers_out(self):
+        def func(x, out):
+            out.add_(x)
+            return out
+
+        for num_iters, num in ((6, 3), (5, 3), (4, 3), (101, 50)):
+            with self.subTest(num_iters=num_iters, num=num):
+                x = torch.ones(16, device="cuda")
+                out = torch.zeros_like(x)
+                timed = perftest(num_iters=num_iters, num_warmup=2, num_rotate_args=num)
+                data, _ = timed(func)(x, out)
+                self.assertIs(data, out)
+
+    def test_nan_in_a_never_written_half_survives(self):
+        def func(x, out):
+            n = out.numel() // 2
+            out[:n] = x[:n] + 1
+            return out
+
+        for num in (0, 1, 3):
+            with self.subTest(num_rotate_args=num):
+                x = torch.ones(16, device="cuda")
+                out = torch.full_like(x, float("nan"))
+                timed = perftest(num_iters=5, num_warmup=2, num_rotate_args=num)
+                data, _ = timed(func)(x, out)
+                self.assertFalse(torch.isnan(data[:8]).any())
+                self.assertTrue(torch.isnan(data[8:]).all())
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestPerftestUnrotatableWarning(unittest.TestCase):
+    def test_closure_warns_only_in_auto_mode(self):
+        test_common._warned_unrotatable.clear()
+        self.addCleanup(test_common._warned_unrotatable.clear)
+        x = torch.ones(16, device="cuda")
+        out = torch.empty_like(x)
+        closure = lambda: out.copy_(x)
+        with self.assertNoLogs(test_common.logger, "WARNING"):
+            perftest(num_iters=3, num_rotate_args=1)(closure)()
+            perftest(num_iters=3)(lambda x, out: out.copy_(x))(x, out)
+        with self.assertLogs(test_common.logger, "WARNING") as logs:
+            perftest(num_iters=3)(closure)()
+        self.assertEqual(len(logs.output), 1)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestPerftestWarmupAndFlush(unittest.TestCase):
+    def _trace(self, num_iters, testGraph=False, **kw):
+        trace = []
+        x = torch.ones(16, device="cuda")
+        out = torch.empty_like(x)
+
+        def func(x, out):
+            trace.append(out.data_ptr())
+            return out.copy_(x)
+
+        with patch.object(
+            test_common, "flush_llc", side_effect=lambda _: trace.append("flush")
+        ):
+            perftest(num_iters=num_iters, testGraph=testGraph, **kw)(func)(x, out)
+        return trace
+
+    def test_warmup_reads_every_copy_then_flushes(self):
+        trace = self._trace(num_iters=5, num_warmup=2)
+        self.assertEqual(trace.count("flush"), 1)
+        flush = trace.index("flush")
+        timed = trace[flush + 1 :]
+        self.assertEqual(len(timed), 5)
+        self.assertEqual(len(set(timed)), 5)
+        self.assertEqual(set(trace[flush - 5 : flush]), set(timed))
+
+    def test_graph_replay_is_flushed_too(self):
+        trace = self._trace(num_iters=4, testGraph=True)
+        self.assertEqual(trace.count("flush"), 2)
+        self.assertEqual(trace[-1], "flush")
+
+    def test_explicit_rotation_warms_every_copy_and_never_flushes(self):
+        for num, warmup_calls in ((1, 2), (3, 3)):
+            with self.subTest(num_rotate_args=num):
+                trace = self._trace(num_iters=6, num_warmup=2, num_rotate_args=num)
+                self.assertNotIn("flush", trace)
+                self.assertEqual(len(trace), warmup_calls + 6)
+                self.assertEqual(len(set(trace[:warmup_calls])), num)
+
+    def test_copies_stop_at_twice_the_llc(self):
+        trace = []
+        x = torch.ones(16384, device="cuda")
+        out = torch.empty_like(x)
+
+        def func(x, out):
+            trace.append(out.data_ptr())
+            return out.copy_(x)
+
+        with (
+            patch.object(test_common, "flush_llc"),
+            patch.object(test_common, "llc_bytes", return_value=1 << 20),
+        ):
+            perftest(num_iters=40, num_warmup=2)(func)(x, out)
+        # 128 KiB of inputs against a 1 MiB LLC: 16 copies make the 2 MiB ring.
+        self.assertEqual(len(set(trace[-40:])), 16)
+
+    def test_working_set_sizes_the_ring(self):
+        trace = []
+        x = torch.ones(16384, device="cuda")
+        out = torch.empty_like(x)
+
+        def func(x, out):
+            trace.append(out.data_ptr())
+            return out.copy_(x)
+
+        # 128 KiB passed against a 256 KiB LLC; a ring must read 512 KiB.
+        for working_set, copies in ((None, 4), (32 << 10, 16), (1 << 30, 4)):
+            with self.subTest(working_set_bytes=working_set):
+                trace.clear()
+                with (
+                    patch.object(test_common, "flush_llc"),
+                    patch.object(test_common, "llc_bytes", return_value=256 << 10),
+                ):
+                    perftest(num_iters=40, working_set_bytes=working_set)(func)(x, out)
+                self.assertEqual(len(set(trace[-40:])), copies)
+
+    def test_one_slot_ring_takes_no_snapshot(self):
+        x = torch.ones(16384, device="cuda")
+        out = torch.empty_like(x)
+        deepcopy = test_common.copy.deepcopy
+
+        # 128 KiB passed: a 1 KiB LLC wants one slot and copies nothing; a 256 KiB
+        # LLC wants four, the caller's set plus the snapshot and two copies of it.
+        for llc, deepcopies in ((1 << 10, 0), (256 << 10, 3)):
+            with self.subTest(llc=llc):
+                with (
+                    patch.object(test_common, "flush_llc"),
+                    patch.object(test_common, "llc_bytes", return_value=llc),
+                    patch.object(
+                        test_common.copy, "deepcopy", side_effect=deepcopy
+                    ) as spy,
+                ):
+                    perftest(num_iters=40)(lambda x, out: out.copy_(x))(x, out)
+                top_level = [c for c in spy.call_args_list if len(c.args) == 1]
+                self.assertEqual(len(top_level), deepcopies)
+
+    def test_flush_buffer_is_twice_the_llc_and_kept(self):
+        device = torch.cuda.current_device()
+        buf = measure.llc_flush_buffer(device)
+        self.assertEqual(buf.nbytes, 2 * measure.llc_bytes(device))
+        self.assertIs(measure.llc_flush_buffer(device), buf)
+
+    def test_flush_reads_the_whole_buffer(self):
+        device = torch.cuda.current_device()
+        buf = measure.llc_flush_buffer(device)
+        buf.fill_(1)
+        measure.flush_llc(device)
+        self.assertEqual(measure._flush_partials(device).sum().item(), buf.numel())
+
+
+def _cache(level, kib, instances=1):
+    return {"cache_level": level, "cache_size": kib, "num_cache_instance": instances}
+
+
+# amdsmi_get_gpu_cache_info()["cache"] as read on an MI300A (L1 entries trimmed).
+MI300A_CACHES = [
+    _cache(1, 32, 228),
+    _cache(1, 64, 76),
+    _cache(2, 4096),
+    _cache(3, 262144),
+]
+# The same call on an integrated gfx1036, which has no level 3.
+GFX1036_CACHES = [_cache(1, 16, 2), _cache(1, 128), _cache(2, 256)]
+
+
+class TestLlcFromCacheInfo(unittest.TestCase):
+    def test_level_3_when_present(self):
+        self.assertEqual(measure.llc_from_cache_info(MI300A_CACHES), 256 * MiB)
+
+    def test_highest_level_when_no_level_3(self):
+        self.assertEqual(measure.llc_from_cache_info(GFX1036_CACHES), 256 * 1024)
+
+    def test_instances_add_up(self):
+        caches = [_cache(1, 16), _cache(2, 8192, instances=2)]
+        self.assertEqual(measure.llc_from_cache_info(caches), 16 * MiB)
+
+
+class TestLlcFallback(unittest.TestCase):
+    def setUp(self):
+        measure.llc_bytes.cache_clear()
+        self.addCleanup(measure.llc_bytes.cache_clear)
+
+    def _llc_without_amdsmi(self, arch_name):
+        props = types.SimpleNamespace(gcnArchName=arch_name)
+        with (
+            patch.object(measure, "_amdsmi_llc", side_effect=ImportError("no amdsmi")),
+            patch.object(torch.cuda, "get_device_properties", return_value=props),
+            self.assertLogs(measure.logger, "WARNING") as logs,
+        ):
+            llc = measure.llc_bytes(0)
+        return llc, logs.output
+
+    def test_known_arch(self):
+        for arch, want in (
+            ("gfx90a:sramecc+:xnack-", 8 * MiB),
+            ("gfx942:sramecc+:xnack-", 256 * MiB),
+            ("gfx950:sramecc+:xnack-", 256 * MiB),
+        ):
+            with self.subTest(arch=arch):
+                measure.llc_bytes.cache_clear()
+                llc, logs = self._llc_without_amdsmi(arch)
+                self.assertEqual(llc, want)
+                self.assertIn("no amdsmi", logs[0])
+
+    def test_unknown_arch_assumes_256_mib(self):
+        llc, logs = self._llc_without_amdsmi("gfx1250")
+        self.assertEqual(llc, 256 * MiB)
+        self.assertIn("gfx1250", logs[0])
+
+    def test_answer_is_cached_and_warns_once(self):
+        props = types.SimpleNamespace(gcnArchName="gfx1250")
+        with (
+            patch.object(
+                measure, "_amdsmi_llc", side_effect=RuntimeError("no handle")
+            ) as smi,
+            patch.object(torch.cuda, "get_device_properties", return_value=props),
+            self.assertLogs(measure.logger, "WARNING") as logs,
+        ):
+            measure.llc_bytes(0)
+            measure.llc_bytes(0)
+        self.assertEqual(smi.call_count, 1)
+        self.assertEqual(len(logs.output), 1)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+@unittest.skipUnless(smi_monitor._AMDSMI_AVAILABLE, "needs amdsmi")
+class TestLlcOnDevice(unittest.TestCase):
+    def test_amdsmi_answers_on_this_device(self):
+        measure.llc_bytes.cache_clear()
+        device = torch.cuda.current_device()
+        with self.assertNoLogs(measure.logger, "WARNING"):
+            llc = measure.llc_bytes(device)
+        self.assertGreaterEqual(
+            llc, torch.cuda.get_device_properties(device).L2_cache_size
+        )
+
+
+class TestMoeWorkingSet(unittest.TestCase):
+    def setUp(self):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        # The tuner sets the process-wide default device to CUDA on import.
+        self.default_device = torch.get_default_device()
+        try:
+            from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+        finally:
+            torch.set_default_device(self.default_device)
+
+        self.mod = gemm_moe_tune
+        self.tuner = gemm_moe_tune.FmoeTuner.__new__(gemm_moe_tune.FmoeTuner)
+        self.info = lambda token: (
+            "gfx950", 256, token, 2048, 1024, 256, 8, None,
+            dtypes.bf16, dtypes.fp8, dtypes.fp8,
+            None, True, False,
+        )  # fmt: skip
+
+    def test_one_token_reads_its_eight_experts(self):
+        w1_expert = 2 * 1024 * 2048
+        ws = self.tuner.working_set_bytes(self.info(1), "stage1")
+        self.assertAlmostEqual(ws / (8 * w1_expert), 1, delta=0.01)
+        self.assertAlmostEqual(
+            self.tuner.working_set_bytes(self.info(1), "stage2") / (8 * w1_expert / 2),
+            1,
+            delta=0.01,
+        )
+
+    def test_many_tokens_read_every_expert(self):
+        ws = self.tuner.working_set_bytes(self.info(4096), "stage1")
+        self.assertGreaterEqual(ws, 256 * 2 * 1024 * 2048)
+
+    def test_task_kwargs_keep_their_own_options(self):
+        task = (
+            (self.info(1), "stage1", "k", 16), None, (), None, (), {"use_nt": 1}, None, (), {}, None,
+        )  # fmt: skip
+        kwargs = self.tuner.with_working_set(task)[5]
+        self.assertEqual(kwargs["use_nt"], 1)
+        self.assertEqual(
+            kwargs["working_set_bytes"],
+            self.tuner.working_set_bytes(self.info(1), "stage1"),
+        )
+
+    def test_known_routing_replaces_the_estimate(self):
+        w1_expert, rows = 2 * 1024 * 2048, 3 * (2048 + 8 * 1024) * 2
+        ws = self.tuner.working_set_bytes(self.info(64), "stage1", used=5, rows=3)
+        self.assertEqual(ws, 5 * w1_expert + rows)
+        task = (
+            (self.info(64), "stage2", "k", 16), None, (), None, (), {}, None, (), {}, None,
+        )  # fmt: skip
+        self.assertEqual(
+            self.tuner.with_working_set(task, used=5, rows=3)[5]["working_set_bytes"],
+            self.tuner.working_set_bytes(self.info(64), "stage2", 5, 3),
+        )
+
+    def test_ep_count_is_the_local_experts_routed_to(self):
+        inp = torch.empty((8, 16), dtype=dtypes.bf16, device="cpu")
+        _, topk_ids, _, _, _ = self.mod._ep_route(inp, 32, 8, 8, seed=0)
+        active = self.mod._ep_route_stats(8, 32, 8, 8, 0)[2]
+        self.assertLess(active, 32)
+        self.assertEqual(self.mod._routed_experts(topk_ids, 32), active)
+
+    def test_sparse_working_set_reads_routed_slices_only(self):
+        x = torch.empty(100, dtype=torch.uint8)
+        w = torch.empty(8, 10, dtype=torch.uint8)
+        used = self.mod._routed_experts(torch.tensor([[0, 3], [3, 9], [-1, 9]]), 8)
+        self.assertEqual(used, 2)
+        self.assertEqual(self.mod._sparse_working_set([x, w], [w], used, 8), 120)
+        self.assertEqual(self.mod._routed_experts("ids", 8), 8)
+        self.assertEqual(self.mod._sparse_working_set([x, "w"], ["w"], 2, 8), 100)
+
+    def test_mxfp4_screening_passes_the_routed_bytes(self):
+        from types import SimpleNamespace
+
+        tuner = self.mod.Mxfp4FlydslTuner.__new__(self.mod.Mxfp4FlydslTuner)
+        x = torch.empty(32, dtype=torch.uint8)
+        w1 = torch.empty(8, 64, dtype=torch.uint8)
+        w1s = torch.empty(8, 4, dtype=torch.uint8)
+        data = {"w1_a16": w1, "w1s_a16": w1s, "topk_ids": torch.tensor([[1, 2]])}
+        seen = {}
+
+        def run_perftest(func, *args, **kwargs):
+            seen.update(kwargs)
+            return None, 1.0
+
+        with (
+            patch.object(self.mod, "_parse_mxfp4_g1_kname", return_value={"BM": 32}),
+            patch.object(tuner, "_prepare_screening_case", return_value=(data, ())),
+            patch.object(
+                tuner,
+                "_prepare_gemm1_screening",
+                return_value=(None, (x, w1, w1s), None, None),
+            ),
+            patch.object(tuner, "_screening_limit", return_value=None),
+            patch("aiter.test_common.run_perftest", run_perftest),
+        ):
+            tuner._screen_gemm1(
+                {"expert": 8, "topk": 2}, "kn1", SimpleNamespace(warmup=1, iters=2)
+            )
+        self.assertEqual(seen["working_set_bytes"], 32 + (8 * 64 + 8 * 4) * 2 // 8)
+
+    def test_import_keeps_the_default_device(self):
+        self.assertEqual(torch.get_default_device(), self.default_device)
+
+
+if __name__ == "__main__":
+    unittest.main()
