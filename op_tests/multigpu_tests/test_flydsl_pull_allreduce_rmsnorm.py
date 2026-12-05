@@ -325,9 +325,9 @@ def _worker_mxfp8(rank, port):
     dist.init_process_group("gloo", rank=rank, world_size=WORLD)
     group = dist.group.WORLD
     from aiter import dtypes
-    from aiter.test_common import checkAllclose
     from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduceRMSNorm
     from aiter.ops.quant import per_1x32_mx_quant_hip
+    from aiter.test_common import checkAllclose
 
     eng = FlyQuickAllReduceRMSNorm(
         group=group, device=device, rank=rank, world_size=WORLD, algorithm="pull"
