@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import contextlib
 import ctypes
 import itertools
 import math
@@ -16,8 +17,12 @@ from einops import rearrange, repeat
 
 import aiter
 from aiter import dtypes, per_tensor_quant
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import (
+    benchmark,
+    checkAllclose,
     perftest,
+    run_perftest,
 )
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -2748,6 +2753,185 @@ def run_batch_prefill_kv_blockscale(
     return profile_result
 
 
+# mha_batch_prefill_func runs a FlyDSL kernel on gfx950 for bf16/fp16 linear KV with the
+# SGLang page table, at these head dims (aiter/ops/flydsl/fmha_kernels.py,
+# flydsl_mha_batch_prefill). (num_qo_heads, num_kv_heads): MHA and GQA 4.
+_FLYDSL_BATCH_PREFILL_HEAD_DIMS = (64, 128, 256)
+_FLYDSL_BATCH_PREFILL_HEADS = ((8, 8), (8, 2))
+
+
+@contextlib.contextmanager
+def _env_var(name, value):
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
+
+
+@contextlib.contextmanager
+def _count_flydsl_batch_prefill():
+    """Count the calls the FlyDSL gate serves; mha_batch_prefill_func looks it up per call."""
+    from aiter.ops.flydsl import fmha_kernels
+
+    orig = fmha_kernels.flydsl_mha_batch_prefill
+    served = [0]
+
+    def spy(*args, **kwargs):
+        out = orig(*args, **kwargs)
+        served[0] += out is not None
+        return out
+
+    fmha_kernels.flydsl_mha_batch_prefill = spy
+    try:
+        yield served
+    finally:
+        fmha_kernels.flydsl_mha_batch_prefill = orig
+
+
+@benchmark()
+def test_batch_prefill_flydsl(
+    batch_size,
+    qo_len,
+    kv_len,
+    page_size,
+    num_qo_heads,
+    num_kv_heads,
+    head_dim,
+    causal,
+    dtype,
+):
+    """FlyDSL (the gfx950 default) and CK (AITER_DISABLE_FLYDSL_BATCH_PREFILL=1) on the call
+    SGLang makes: linear KV ([slots, Hk, D] at page 1), shuffled pages, SGLang 1D table,
+    per-sequence lengths. Each candidate must have run its own backend."""
+    torch.manual_seed(19378)
+    qo_lens = build_qo_lens(batch_size, qo_len)
+    kv_lens = build_kv_lens(batch_size, kv_len, qo_lens)
+    q_indptr_cpu = convert_lens_to_indptr(qo_lens)
+    q = build_q_tensor(int(q_indptr_cpu[-1]), num_qo_heads, head_dim, dtype, -10, 10)
+    kv = build_paged_kv_cache(
+        batch_size, kv_len, page_size, num_kv_heads, head_dim, kv_lens, -5, 5, dtype
+    )
+    k_cache, v_cache = split_kv_pages(kv["kv_data"])
+    if page_size == 1:
+        k_cache, v_cache = k_cache.squeeze(1), v_cache.squeeze(1)
+    o_ref = build_reference_output(
+        q,
+        q_indptr_cpu,
+        kv["kv_data_fp32"],
+        kv["kv_indices_cpu"],
+        kv["kv_indptr_cpu"],
+        kv["kv_last_page_len_cpu"],
+        num_kv_heads,
+        head_dim,
+        dtype,
+        causal,
+        0.0,
+    )
+    args = (
+        q,
+        k_cache,
+        v_cache,
+        q_indptr_cpu.cuda(),
+        kv["kv_indptr_cpu"].cuda(),
+        kv["kv_indices_cpu"].cuda(),
+        int(qo_lens.max()),
+        int(kv_lens.max()),
+    )
+    kwargs = {"causal": causal, "kv_last_page_lens": kv["kv_last_page_len_cpu"].cuda()}
+
+    total_flops = sum(
+        flops(1, sq, sk, head_dim, head_dim, num_qo_heads, num_kv_heads, causal)
+        for sq, sk in zip(qo_lens.tolist(), kv_lens.tolist())
+    )
+    # Q in, O out, and the K/V rows the sequences use.
+    total_bytes = (
+        2 * q.numel() + 2 * int(kv_lens.sum()) * num_kv_heads * head_dim
+    ) * q.element_size()
+
+    rtol, atol = get_tolerances(dtype)
+    candidates = {"flydsl": "0", "ck": "1"}
+    # CK is no candidate where it fails on gfx950 with HIP 7.15: its page-16 causal kernel
+    # gives intermittent wrong output (should_skip_rocm72_issue matches ROCm 7.2 only), and
+    # its hd64 kernel below page 1024 can raise a GPU memory access fault (page 16 at
+    # seqlen 1024, page 1 at seqlen 4096; bf16 and fp16, MHA and GQA).
+    if (page_size == 16 and causal) or (head_dim == 64 and page_size < 1024):
+        del candidates["ck"]
+    ret = {"gfx": get_gfx_runtime()}
+    for name, disable in candidates.items():
+        with (
+            _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", disable),
+            _count_flydsl_batch_prefill() as served,
+        ):
+            out, us = run_perftest(aiter.mha_batch_prefill_func, *args, **kwargs)
+        assert (served[0] > 0) == (
+            name == "flydsl"
+        ), f"{name}: the FlyDSL kernel served {served[0]} calls"
+        err = checkAllclose(
+            o_ref.to(dtypes.fp32),
+            out.to(dtypes.fp32),
+            rtol=rtol,
+            atol=atol,
+            msg=f"{name}: batch prefill",
+        )
+        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = total_flops / us / 1e6
+        ret[f"{name} TB/s"] = total_bytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
+def test_batch_prefill_flydsl_gate():
+    """The configurations the FlyDSL gate hands back to the ASM / CK path."""
+    from aiter.ops.flydsl.fmha_kernels import flydsl_mha_batch_prefill
+
+    torch.manual_seed(0)
+    hq, hk, d, sq, sk = 8, 2, 128, 256, 512
+    q = torch.randn(sq, hq, d, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(sk, hk, d, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn_like(k)
+    cu_q = torch.tensor([0, sq], dtype=torch.int32, device="cuda")
+    indptr = torch.tensor([0, sk], dtype=torch.int32, device="cuda")
+    indices = torch.randperm(sk, device="cuda").int()
+
+    def gate(q=q, k=k, v=v, indptr=indptr, indices=indices, max_k=sk, **kw):
+        kw = {"softmax_scale": d**-0.5, "causal": True, **kw}
+        return flydsl_mha_batch_prefill(q, k, v, cu_q, indptr, indices, sq, max_k, **kw)
+
+    assert gate() is not None, "the FlyDSL gate declined a supported call"
+    declined = {
+        "soft cap": gate(logits_soft_cap=30.0),
+        "lse": gate(return_lse=True),
+        "sink": gate(sink_size=4),
+        "window": gate(window_size=(64, -1)),
+        "fp8": gate(q_descale=torch.ones(1, device="cuda")),
+        "vllm block table": gate(block_table=indptr.view(1, -1)),
+        # Every workgroup reads one page id before it checks its length.
+        "empty page table": gate(
+            indptr=torch.zeros(2, dtype=torch.int32, device="cuda"),
+            indices=indices[:0],
+            max_k=0,
+        ),
+        # The C++ dispatch serves bf16 hd128 page-128 causal with its ASM kernel.
+        "asm page 128": gate(
+            k=k.view(sk // 128, 128, hk, d),
+            v=v.view(sk // 128, 128, hk, d),
+            indptr=torch.tensor([0, sk // 128], dtype=torch.int32, device="cuda"),
+            indices=torch.arange(sk // 128, dtype=torch.int32, device="cuda"),
+            kv_last_page_lens=torch.tensor([128], dtype=torch.int32, device="cuda"),
+        ),
+    }
+    with _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "1"):
+        declined["disabled by env"] = gate()
+    served = [name for name, out in declined.items() if out is not None]
+    assert not served, f"the FlyDSL gate served unsupported calls: {served}"
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -4105,3 +4289,27 @@ if __name__ == "__main__":
         [1, 4], [False, True], _FULL_ATTENTION_CASES
     ):
         test_batch_prefill_full_attention(qo_len, with_sink, causal, window)
+
+    if get_gfx_runtime() == "gfx950":
+        test_batch_prefill_flydsl_gate()
+        flydsl_rows = [
+            test_batch_prefill_flydsl(
+                3, args.seqlen, args.seqlen, page_size, hq, hk, head_dim, causal, dtype
+            )
+            for page_size, causal, dtype, (hq, hk), head_dim in itertools.product(
+                args.pagesize,
+                args.causal,
+                args.dtype,
+                _FLYDSL_BATCH_PREFILL_HEADS,
+                _FLYDSL_BATCH_PREFILL_HEAD_DIMS,
+            )
+        ]
+        aiter.logger.info(
+            "FlyDSL vs CK batch prefill (markdown):\n%s",
+            pd.DataFrame(flydsl_rows).to_markdown(index=False),
+        )
+    else:
+        aiter.logger.warning(
+            "%s: the FlyDSL batch prefill path is gfx950-only; skipping its checks",
+            get_gfx_runtime(),
+        )
