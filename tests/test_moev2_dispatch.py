@@ -833,6 +833,8 @@ def _a16w4_resolve(monkeypatch, problem, row=None):
 
 def _claimed_op_call(path_name):
     """A `fused_moe_` call the local path `path_name` claims."""
+    from aiter.ops.flydsl.moe_common import GateMode
+
     return {
         "a8w8_pt": _per_tensor_op_call,
         "a16w16": _a16w16_op_call,
@@ -845,11 +847,16 @@ def _claimed_op_call(path_name):
         "a16w4": lambda: {**_a4w4_op_call(), "activation": ActivationType.Situv2.value},
         "a16wi4": _a16wi4_op_call,
         "a8w4": lambda: {**_a4w4_op_call(), "quant_dtype_a": dtypes.fp8},
-        "mxfp8": lambda: _fp8_op_call(QuantType.per_1x32),
+        "mxfp8": lambda: {
+            **_fp8_op_call(QuantType.per_1x32),
+            "gate_mode": GateMode.INTERLEAVE.value,
+        },
     }[path_name]()
 
 
 def test_the_paths_take_disjoint_keys():
+    from aiter.ops.flydsl.moe_common import GateMode
+
     i8, u32 = dtypes.i8, torch.uint32
     owners = (
         ("a8w8_pt", _problem()),
@@ -867,8 +874,8 @@ def test_the_paths_take_disjoint_keys():
         ("a16wi4", _a16wi4_problem(activation=ActivationType.Situv2)),
         ("a8w4", _a8w4_problem()),
         ("a8w4", _a8w4_problem(activation=ActivationType.Swiglu)),
-        ("mxfp8", _mxfp8_problem()),
-        ("mxfp8", _mxfp8_problem(activation=ActivationType.Swiglu)),
+        ("mxfp8", _mxfp8_problem(gate_mode=GateMode.INTERLEAVE)),
+        ("mxfp8", _mxfp8_problem(ActivationType.Swiglu, gate_mode=GateMode.INTERLEAVE)),
     )
     modules = _local_path_modules()
     for owner, p in owners:
@@ -2190,22 +2197,24 @@ def test_mxfp8_defaults_and_tuned_rows(monkeypatch):
         monkeypatch.setattr(tuned, "lookup", lambda p: row)
         return resolver.resolve(problem, mxfp8.SEGMENTS)
 
-    # The FlyDSL heuristic (gate/up interleaved, or w1 tagged as not interleaved) adds
-    # the Swiglu bias with fp8 weights too; gate and up separated otherwise, CK.
+    interleave = {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True}
+    # The FlyDSL heuristic adds the Swiglu bias with fp8 weights too.
+    for activation in (ActivationType.Silu, ActivationType.Swiglu):
+        res = resolve(_mxfp8_problem(activation, **interleave))
+        assert res.plan.structure()[0][2] == "flydsl.gemm1"
+        kn1 = res.metadata.stage1.keywords["kernelName"]
+        assert kn1.startswith("flydsl_moe1_afp8_wfp8") and kn1.endswith("_gui")
+        swiglu = activation == ActivationType.Swiglu
+        assert res.metadata.has_bias == res.metadata.stage2_has_bias == swiglu
+    # The FlyDSL stage 1 reads w1 gate/up interleaved: legacy raises on gate and up
+    # separated or on w1 tagged as not interleaved, and the path takes neither.
     for layout in (
-        {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True},
+        {},
         {"gate_up_interleave": False},
+        {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": False},
     ):
         for activation in (ActivationType.Silu, ActivationType.Swiglu):
-            res = resolve(_mxfp8_problem(activation, **layout))
-            assert res.plan.structure()[0][2] == "flydsl.gemm1", layout
-            kn1 = res.metadata.stage1.keywords["kernelName"]
-            assert kn1.startswith("flydsl_moe1_afp8_wfp8") and kn1.endswith("_gui")
-            swiglu = activation == ActivationType.Swiglu
-            assert res.metadata.has_bias == res.metadata.stage2_has_bias == swiglu
-    for activation in (ActivationType.Silu, ActivationType.Swiglu):
-        res = resolve(_mxfp8_problem(activation))
-        assert res.plan.structure()[0][2:] == ("ck.gemm1", "quant.inter", "ck.gemm2")
+            assert not mxfp8.takes(_mxfp8_problem(activation, **layout)), layout
     # Tuned rows (GLM5, MiniMax-M3): a stage 1 quantizing to fp8 into a layout GEMM2 or
     # a FlyDSL stage 2; the tuned rule adds no Swiglu bias with fp8 weights.
     row = {
@@ -2214,7 +2223,7 @@ def test_mxfp8_defaults_and_tuned_rows(monkeypatch):
         "block_m": 32,
         "ksplit": 0,
     }
-    res = resolve(_mxfp8_problem(ActivationType.Swiglu), row)
+    res = resolve(_mxfp8_problem(ActivationType.Swiglu, **interleave), row)
     assert res.plan.source == "tuned"
     assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2"
     assert res.metadata.stage1.keywords["out_dtype"] == "fp8"
@@ -2224,7 +2233,7 @@ def test_mxfp8_defaults_and_tuned_rows(monkeypatch):
         "kernelName1": "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w2_gui_fp8",
         "kernelName2": "flydsl_moe2_afp8_wfp8_bf16_t32x128x128_atomic_bnt2",
     }
-    res = resolve(_mxfp8_problem(ActivationType.Swiglu), row)
+    res = resolve(_mxfp8_problem(ActivationType.Swiglu, **interleave), row)
     assert res.plan.structure()[0][2:] == ("flydsl.gemm1_q", "flydsl.gemm2")
     assert res.metadata.fuse_quant == "fp8"
     assert not res.metadata.has_bias and not res.metadata.stage2_has_bias

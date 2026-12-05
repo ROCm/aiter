@@ -2834,6 +2834,19 @@ def _warn_untuned_flydsl(keys, fallback: str) -> None:
     )
 
 
+def _mxfp8_unsupported(
+    gate_mode, gate_up_interleave, is_shuffled, use_g1u1, doweight_stage1, dtype
+):
+    return ValueError(
+        "MXFP8 MoE (per_1x32, fp8 weights) runs only on FlyDSL, which needs "
+        f"gate_mode={GateMode.INTERLEAVE.value!r} with a gate/up-interleaved "
+        "preshuffled w1, gated (g1u1) weights, doweight_stage1=False and a "
+        f"bf16 or fp16 output; got gate_mode={gate_mode.value!r}, "
+        f"w1 gate_up_interleave={gate_up_interleave}, is_shuffled={is_shuffled}, "
+        f"use_g1u1={use_g1u1}, doweight_stage1={doweight_stage1}, dtype={dtype}"
+    )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic for
 # the kernel families its paths cover (listed in aiter/moev2/README.md): the tuned
 # lookup, row checks and log lines in aiter/moev2/dispatch/resolver.py, each default
@@ -2884,6 +2897,21 @@ def get_2stage_cfgs(
         if has_stage2_scatter:
             raise ValueError("NVFP4 fused_moe: stage2_scatter is not supported")
         return MOEMetadata(None, None, 32, 0, full_impl=_fused_moe_nvfp4)
+    if (
+        q_type == QuantType.per_1x32
+        and q_dtype_w == dtypes.fp8
+        and (gate_mode != GateMode.INTERLEAVE or gate_up_interleave is False)
+    ):
+        # The MXFP8 stage 1 kernels (FlyDSL _gui) read gate/up-interleaved w1
+        # whatever the call's gate_mode, and tuned rows are not keyed on it.
+        raise _mxfp8_unsupported(
+            gate_mode,
+            gate_up_interleave,
+            is_shuffled,
+            use_g1u1,
+            doweight_stage1,
+            dtype,
+        )
     cktile_mxfp4_unsafe = q_dtype_w == dtypes.fp4x2 and inter_dim % 256 != 0
     if q_type in RUNTIME_SILU_LIMIT_QUANT_TYPES and activation == ActivationType.Silu:
         swiglu_limit = normalize_swiglu_limit(swiglu_limit)
@@ -4450,6 +4478,15 @@ def get_2stage_cfgs(
             ]
         )
     ):
+        if q_type == QuantType.per_1x32 and q_dtype_w == dtypes.fp8:
+            raise _mxfp8_unsupported(
+                gate_mode,
+                gate_up_interleave,
+                is_shuffled,
+                use_g1u1,
+                doweight_stage1,
+                dtype,
+            )
         if kernelName2 and kernelName2.startswith("flydsl_"):
             stage2_func = functools.partial(
                 _flydsl_stage2_wrapper,
