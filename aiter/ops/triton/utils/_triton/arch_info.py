@@ -1,3 +1,6 @@
+import functools
+import re
+
 import triton
 
 
@@ -29,6 +32,17 @@ def get_arch():
 
 def is_gluon_avail():
     return get_arch() in ("gfx950", "gfx1250", "gfx1250-strict")
+
+
+@functools.lru_cache(maxsize=1)
+def gluon_dialect_supported() -> tuple[bool, str]:
+    """(True, "") when Triton has the 3.8 Gluon dialect, else (False, reason).
+    Some ROCm 3.7 builds import Gluon but do not compile these kernels."""
+    version = triton.__version__
+    matched = re.match(r"(\d+)\.(\d+)", version or "")
+    if matched is None or (int(matched.group(1)), int(matched.group(2))) < (3, 8):
+        return False, f"Triton >= 3.8 required for this Gluon dialect, got {version}"
+    return True, ""
 
 
 def is_fp4_avail():
