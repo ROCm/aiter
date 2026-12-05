@@ -61,6 +61,14 @@ def test_other_gates_are_declined():
     x, w, bias = _operands(16)
     assert moe_route_quant(x, w.bfloat16(), bias, SCALE) is None
     assert moe_route_quant(x, w[:, : H // 2].contiguous(), bias, SCALE) is None
+    assert moe_route_quant(x, None, bias, SCALE) is None
+    assert moe_route_quant(x, w, None, SCALE) is None
+    # the raw gate is not its line layout: it is not read as one (the generic tile runs, or the call declines)
+    got = moe_route_quant(x, w, bias, SCALE, router_weight_lines=w)
+    want = moe_route_quant(x, w, bias, SCALE)
+    assert got is None or torch.equal(
+        got[3].sort(dim=1).values, want[3].sort(dim=1).values
+    )
 
 
 @pytest.mark.parametrize("n", [8, 128])

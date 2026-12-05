@@ -213,7 +213,7 @@ def test_pad_rows_are_masked_in_the_launches(n, dtype):
 @pytest.mark.parametrize("n", [8, 64, 128])
 def test_pad_row_count_changes_between_graph_replays(n):
     """A captured CUDA graph replays the launches without the host code: the pad rows follow the tensor's value at
-    replay time (default config and the tuned row's)."""
+    replay time (the default config and the last candidate)."""
     w, bias = _weights()
     wl = router_line_layout(w)
     x = _stale(n)
