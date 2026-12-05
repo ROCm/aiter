@@ -36,12 +36,31 @@ Routine performance comparisons use ``--num_kv_splits auto`` so each backend
 uses its host-selected split count. Explicit split sweeps remain available for
 manual tuning and functional checks.
 
+``a16w16`` (``v4_fp8``) is the path served today: the fp8 inputs dequantized to
+bf16 (not timed) and run through ``mla_sparse_prefill``. The fp8 ``opus`` output
+is also checked against it directly. On gfx950, ``opus`` runs the served-layout
+scaled-cache kernel directly, while ``opus_dma`` runs the opt-in DMA kernel on
+caches converted up front (``kv_dma_layout=True``).
+
+``--mode`` picks the page table: ``topk`` (above), or the DeepSeek-V4.1-Flash
+selection -- top-k prefix rows plus a sliding window over the extend tokens,
+independent per token (``swa_rand``) or shared by groups of neighbouring tokens
+(``swa_clus``).
+
 Example CLI usage::
 
     PYTHONPATH=. python3 op_tests/test_mla_sparse_prefill.py
     PYTHONPATH=. python3 op_tests/test_mla_sparse_prefill.py --topk 512 --window 128 0
     PYTHONPATH=. python3 op_tests/test_mla_sparse_prefill.py --backend opus \\
         -n 1024 --h_q 128 --prec v4_fp8 --no-verify
+DeepSeek-V4.1-Flash prefill (16,384 tokens per chunk, 16 heads per rank at
+TP4, top-k 512 plus SWA 128) over a 131k-row prefix cache, and the
+L2-resident case where every token reads the same 512 + 128 rows::
+
+    PYTHONPATH=. python3 op_tests/test_mla_sparse_prefill.py -n 16384 --h_q 16 \\
+        --prec v4_fp8 --mode swa_clus swa_rand --total_pages 131072
+    PYTHONPATH=. python3 op_tests/test_mla_sparse_prefill.py -n 16384 --h_q 16 \\
+        --prec v4_fp8 --topk 0 --total_pages 512 --total_tokens 128
     PYTHONPATH=. python3 op_tests/test_mla_sparse_prefill.py --backend opus asm \\
         --prec v41_fp8 v41_fp4 --h_q 64 \\
         -n 8 16 32 48 64 96 192 384 768 1536 2048 3072 4096 6144 8192 16384 \\
@@ -72,6 +91,7 @@ from aiter.ops.mla_sparse_prefill_v41_asm import (
     _asm_sparse_prefill_v41,
     _auto_v41_asm_splits,
 )
+from aiter.ops.triton.attention.mla_v4_kv_rescale import to_dma_kv_layout
 from aiter.test_common import (
     benchmark,
     checkAllclose,
@@ -243,9 +263,12 @@ def _ref_mla_sparse_prefill_fp8(
     kv_indptr_extend: torch.Tensor,
     attn_sink: torch.Tensor,
     softmax_scale: float,
+    v_rope_fp8: bool = False,
 ) -> torch.Tensor:
     """Same math as the bf16 reference, over the already-dequantized rows the
     kernel consumes, so quantization error is excluded from the comparison.
+    When ``v_rope_fp8=True``, V's RoPE columns are rounded to e4m3 to match
+    ``kv_dma_layout=True`` while ``QK^T`` keeps bf16 RoPE.
     """
     n, h, _ = q_fp32.shape
     out = torch.zeros(n, h, _FP8_D_HEAD, dtype=torch.bfloat16, device=q_fp32.device)
@@ -270,7 +293,16 @@ def _ref_mla_sparse_prefill_fp8(
         e_s = torch.exp(scores - m)
         e_sink = torch.exp(sink_col - m)
         denom = e_s.sum(dim=1, keepdim=True) + e_sink
-        out[i] = ((e_s / denom) @ kv_rows).to(torch.bfloat16)
+        v_rows = kv_rows
+        if v_rope_fp8:
+            v_rows = kv_rows.clone()
+            v_rows[:, _FP8_D_NOPE:] = (
+                v_rows[:, _FP8_D_NOPE:]
+                .clamp(-_FP8_MAX, _FP8_MAX)
+                .to(torch.float8_e4m3fn)
+                .to(torch.float32)
+            )
+        out[i] = ((e_s / denom) @ v_rows).to(torch.bfloat16)
     return out
 
 
@@ -359,7 +391,14 @@ def _extend_csr(
         return _page_table_csr(
             n, total_tokens, topk, causal=True, device=device, seed=seed
         )
-    assert window == 0 or total_tokens >= n
+    if window == 0:
+        return _window_csr(n, 0, device=device)
+    if total_tokens < n:
+        # Small extend pool (e.g. L2-resident runs with --total_tokens < N):
+        # draw causally from the pool rather than indexing by token id.
+        return _page_table_csr(
+            n, total_tokens, window, causal=True, device=device, seed=seed
+        )
     return _window_csr(n, window, device=device)
 
 
@@ -390,6 +429,85 @@ def _poison_unreferenced(
         rope[dead] = math.nan
 
 
+# DeepSeek-V4.1-Flash prefill selection: each token reads its top-k rows of the
+# prefix cache plus a sliding window over the chunk's own tokens.
+_V41_TOPK = 512
+_V41_SWA = 128
+# swa_clus: each group of 64 neighbouring tokens shares 384 of its 512 top-k rows.
+_V41_GROUP = 64
+_V41_SHARED = 384
+
+
+def _topk_csr(
+    n: int, total_rows: int, *, clustered: bool, device: torch.device, seed: int = 0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_V41_TOPK`` prefix rows per token, in position order like a top-k."""
+    g = torch.Generator(device="cpu")
+    g.manual_seed(seed)
+    if clustered:
+        groups = (n + _V41_GROUP - 1) // _V41_GROUP
+        shared = torch.randint(0, total_rows, (groups, _V41_SHARED), generator=g)
+        own = torch.randint(0, total_rows, (n, _V41_TOPK - _V41_SHARED), generator=g)
+        rows = torch.cat([shared.repeat_interleave(_V41_GROUP, 0)[:n], own], dim=1)
+    else:
+        rows = torch.randint(0, total_rows, (n, _V41_TOPK), generator=g)
+    rows = torch.sort(rows, dim=1).values
+    indptr = torch.arange(0, (n + 1) * _V41_TOPK, _V41_TOPK, dtype=torch.int32)
+    return indptr.to(device), rows.flatten().to(torch.int32).to(device)
+
+
+def _swa_csr(
+    n: int, total_tokens: int, *, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sliding window: token t reads extend rows ``max(0, t - 127) .. t``."""
+    assert total_tokens >= n, "the window indexes the chunk's own tokens"
+    t = torch.arange(n, dtype=torch.int32)
+    lo = (t - (_V41_SWA - 1)).clamp(min=0)
+    indptr = torch.zeros(n + 1, dtype=torch.int32)
+    indptr[1:] = torch.cumsum(t - lo + 1, dim=0)
+    win = lo[:, None] + torch.arange(_V41_SWA, dtype=torch.int32)[None, :]
+    indices = win[win <= t[:, None]]
+    return indptr.to(device), indices.to(torch.int32).to(device)
+
+
+# topk: the page-table sampler above on both ranges. swa_rand / swa_clus: the V4.1
+# selection, top-k prefix rows (independent per token, or shared by groups of
+# neighbouring tokens) plus a sliding window.
+_MODES = ("topk", "swa_rand", "swa_clus")
+_V41_MODES = ("swa_rand", "swa_clus")
+
+
+def _ranges_csr(
+    n: int,
+    total_pages: int,
+    total_tokens: int,
+    topk: int,
+    mode: str = "topk",
+    window: int | None = None,
+    *,
+    device: torch.device,
+    seed: int,
+):
+    """The prefix and extend CSRs, as ``(ip_p, ix_p, ip_e, ix_e)``."""
+    if mode in _V41_MODES:
+        ip_p, ix_p = _topk_csr(
+            n,
+            total_pages,
+            clustered=mode == "swa_clus",
+            device=device,
+            seed=seed * 2 + 1,
+        )
+        ip_e, ix_e = _swa_csr(n, total_tokens, device=device)
+        return ip_p, ix_p, ip_e, ix_e
+    ip_p, ix_p = _page_table_csr(
+        n, total_pages, topk, causal=False, device=device, seed=seed * 2 + 1
+    )
+    ip_e, ix_e = _extend_csr(
+        n, total_tokens, topk, window, device=device, seed=seed * 2 + 2
+    )
+    return ip_p, ix_p, ip_e, ix_e
+
+
 # ---------------------------------------------------------------------------
 # Input factory
 # ---------------------------------------------------------------------------
@@ -404,6 +522,7 @@ def _make_inputs(
     dtype: torch.dtype,
     *,
     topk: int = 1024,
+    mode: str = "topk",
     window: int | None = None,
     device: torch.device | str = "cuda",
     seed: int = 0,
@@ -426,11 +545,8 @@ def _make_inputs(
     ).to(dtype)
     attn_sink = fill((h,), data_init, gen, dtype=torch.float32, device=device) * 0.25
 
-    ip_p, ix_p = _page_table_csr(
-        n, total_pages, topk, causal=False, device=device, seed=seed * 2 + 1
-    )
-    ip_e, ix_e = _extend_csr(
-        n, total_tokens, topk, window, device=device, seed=seed * 2 + 2
+    ip_p, ix_p, ip_e, ix_e = _ranges_csr(
+        n, total_pages, total_tokens, topk, mode, window, device=device, seed=seed
     )
 
     _poison_unreferenced(total_pages, ix_p, bf16=unified_kv)
@@ -455,6 +571,7 @@ def _make_inputs_fp8(
     total_tokens: int,
     *,
     topk: int = 1024,
+    mode: str = "topk",
     window: int | None = None,
     device: torch.device | str = "cuda",
     seed: int = 0,
@@ -500,11 +617,8 @@ def _make_inputs_fp8(
 
     attn_sink = fill((h,), data_init, gen, dtype=torch.float32, device=device) * 0.25
 
-    ip_p, ix_p = _page_table_csr(
-        n, total_pages, topk, causal=False, device=device, seed=seed * 2 + 1
-    )
-    ip_e, ix_e = _extend_csr(
-        n, total_tokens, topk, window, device=device, seed=seed * 2 + 2
+    ip_p, ix_p, ip_e, ix_e = _ranges_csr(
+        n, total_pages, total_tokens, topk, mode, window, device=device, seed=seed
     )
 
     # The fp32 copies stay clean; the reference only reads rows that were named.
@@ -562,6 +676,7 @@ def _make_inputs_v41(
     total_tokens: int,
     *,
     topk: int = 1024,
+    mode: str = "topk",
     window: int | None = None,
     device: torch.device | str = "cuda",
     seed: int = 0,
@@ -593,11 +708,8 @@ def _make_inputs_v41(
 
     attn_sink = fill((h,), data_init, gen, dtype=torch.float32, device=device) * 0.25
 
-    ip_p, ix_p = _page_table_csr(
-        n, total_pages, topk, causal=False, device=device, seed=seed * 2 + 1
-    )
-    ip_e, ix_e = _extend_csr(
-        n, total_tokens, topk, window, device=device, seed=seed * 2 + 2
+    ip_p, ix_p, ip_e, ix_e = _ranges_csr(
+        n, total_pages, total_tokens, topk, mode, window, device=device, seed=seed
     )
 
     # 0xFF is NaN both as e4m3 and as E8M0; an NVFP4 row is NaN through its scales.
@@ -763,11 +875,11 @@ def _check_v41_qo_output(actual, attention, inputs):
 # Backends
 # ---------------------------------------------------------------------------
 
-_BACKENDS = ("opus", "asm", "triton")
+_BACKENDS = ("opus", "opus_dma", "asm", "triton", "a16w16")
 
 _PREC_BACKENDS = {
     "bf16": ("opus", "triton"),
-    "v4_fp8": ("opus", "asm"),
+    "v4_fp8": ("opus", "opus_dma", "asm", "a16w16"),
     "v41_fp8": ("opus",),
     "v41_fp4": ("opus", "asm"),
 }
@@ -821,6 +933,7 @@ def run_mla_sparse_prefill(
     prec: str,
     *,
     topk: int = 1024,
+    mode: str = "topk",
     window: int | None = None,
     backends: tuple = _BACKENDS,
     seed: int = 0,
@@ -836,7 +949,7 @@ def run_mla_sparse_prefill(
     softmax_scale = 1.0 / math.sqrt(d)
     msg = (
         f"[N={n} H={h} D={d} total_pages={total_pages} total_tokens={total_tokens} "
-        f"prec={prec} topk={topk} window={window} data_init={data_init} seed={seed} "
+        f"prec={prec} mode={mode} topk={topk} window={window} data_init={data_init} seed={seed} "
         f"num_kv_splits={num_kv_splits}]"
     )
     wanted = [b for b in _PREC_BACKENDS[prec] if b in backends]
@@ -851,6 +964,7 @@ def run_mla_sparse_prefill(
             total_pages,
             total_tokens,
             topk=topk,
+            mode=mode,
             window=window,
             seed=seed,
             data_init=data_init,
@@ -899,6 +1013,7 @@ def run_mla_sparse_prefill(
             total_pages,
             total_tokens,
             topk=topk,
+            mode=mode,
             window=window,
             seed=seed,
             data_init=data_init,
@@ -917,12 +1032,61 @@ def run_mla_sparse_prefill(
                     ),
                 )
             )
+        if "opus_dma" in wanted and _get_gpu_arch() == "gfx950" and h <= 32:
+            # The opt-in DMA path: caches converted once up front, as a KV writer
+            # emitting the DMA layout would leave them. ``opus`` reads the served layout.
+            dma_inputs = dict(
+                kernel_inputs,
+                unified_kv_nope=to_dma_kv_layout(
+                    kernel_inputs["unified_kv_nope"], kernel_inputs["unified_kv_rope"]
+                ),
+                kv_nope=to_dma_kv_layout(
+                    kernel_inputs["kv_nope"], kernel_inputs["kv_rope"]
+                ),
+            )
+            candidates.append(
+                (
+                    "opus_dma",
+                    lambda: mla_sparse_prefill_v4(
+                        **dma_inputs,
+                        softmax_scale=softmax_scale,
+                        num_kv_splits=num_kv_splits,
+                        backend="opus",
+                        kv_dma_layout=True,
+                    ),
+                )
+            )
         if "asm" in wanted and h == _ASM_HEADS and _get_gpu_arch() == "gfx1250":
             candidates.append(
                 (
                     "asm",
                     lambda: mla_sparse_prefill_v4(
                         **kernel_inputs, softmax_scale=softmax_scale, backend="asm"
+                    ),
+                )
+            )
+        if "a16w16" in wanted:
+            # The served path: KV dequantized to bf16 up front (outside the
+            # timed region), then the bf16 kernel on the same rows.
+            rf = data["ref"]
+            served_inputs = {
+                "q": rf["q_fp32"].to(torch.bfloat16),
+                "unified_kv": rf["ukv_fp32"].to(torch.bfloat16),
+                "kv": rf["kv_fp32"].to(torch.bfloat16),
+                "kv_indices_prefix": kernel_inputs["kv_indices_prefix"],
+                "kv_indptr_prefix": kernel_inputs["kv_indptr_prefix"],
+                "kv_indices_extend": kernel_inputs["kv_indices_extend"],
+                "kv_indptr_extend": kernel_inputs["kv_indptr_extend"],
+                "attn_sink": kernel_inputs["attn_sink"],
+            }
+            candidates.append(
+                (
+                    "a16w16",
+                    lambda: mla_sparse_prefill(
+                        **served_inputs,
+                        softmax_scale=softmax_scale,
+                        num_kv_splits=num_kv_splits,
+                        backend="opus",
                     ),
                 )
             )
@@ -935,6 +1099,7 @@ def run_mla_sparse_prefill(
             total_tokens,
             _PREC_TO_DTYPE[prec],
             topk=topk,
+            mode=mode,
             window=window,
             seed=seed,
             data_init=data_init,
@@ -975,13 +1140,15 @@ def run_mla_sparse_prefill(
 
     ref = ref_fn(**ref_inputs, softmax_scale=softmax_scale) if verify else None
 
+    outs = {}
     for name, invoke in candidates:
         if verify:
+            outs[name] = invoke()
             if name == "asm" and prec == "v41_fp4":
-                err = _check_v41_qo_output(invoke(), ref, kernel_inputs)
+                err = _check_v41_qo_output(outs[name], ref, kernel_inputs)
             else:
                 err = checkAllclose(
-                    invoke(),
+                    outs[name],
                     ref,
                     rtol=_RTOL,
                     atol=_ATOL,
@@ -1034,6 +1201,22 @@ def run_mla_sparse_prefill(
                 tbps = nbytes / max(lat_us * 1e-6, 1e-12) / 1e12
                 row["asm TB/s"] = round(float(tbps), 2)
 
+    if "opus" in outs and "a16w16" in outs:
+        # fp8 against the served path on the same inputs, same tolerance.
+        err = checkAllclose(
+            outs["opus"],
+            outs["a16w16"],
+            rtol=_RTOL,
+            atol=_ATOL,
+            tol_err_ratio=_ERR_TOL,
+            msg=f"opus vs a16w16: {msg}",
+        )
+        row["opus vs a16w16 err"] = float(err)
+        assert err <= _ERR_TOL, (
+            f"opus vs a16w16: {msg} mismatch ratio {err:.3%} exceeds "
+            f"{_ERR_TOL:.1%} at rtol={_RTOL} atol={_ATOL}"
+        )
+
     return row
 
 
@@ -1078,6 +1261,252 @@ def test_mla_sparse_prefill(prec, n, h, total_pages, total_tokens, topk):
         verify=True,
         bench=False,
     )
+
+
+# The V4.1-Flash selection: top-k prefix rows plus a sliding window over the extend.
+_PYTEST_V41_CASES = [
+    # (N, H, total_pages, total_tokens)
+    (64, 16, 256, 256),
+    (256, 32, 1024, 256),
+    (256, 128, 2048, 2048),
+]
+
+
+@pytest.mark.parametrize("prec", ["bf16", "v4_fp8"])
+@pytest.mark.parametrize("mode", _V41_MODES)
+@pytest.mark.parametrize(
+    "n,h,total_pages,total_tokens",
+    _PYTEST_V41_CASES,
+    ids=lambda v: "x".join(map(str, v)) if isinstance(v, tuple) else str(v),
+)
+def test_mla_sparse_prefill_v41_selection(prec, mode, n, h, total_pages, total_tokens):
+    run_mla_sparse_prefill(
+        n=n,
+        h=h,
+        d=512,
+        total_pages=total_pages,
+        total_tokens=total_tokens,
+        prec=prec,
+        mode=mode,
+        seed=(hash((n, h, total_pages, total_tokens, prec, mode)) & 0xFFFF),
+        verify=True,
+        bench=False,
+    )
+
+
+# A heavy sink against 8 keys per token makes the sink's weight visible: split-K's
+# partial sums must be on the scale the reduce folds the sink against.
+@pytest.mark.parametrize("kv_dma_layout", [False, True], ids=["served", "dma"])
+def test_mla_sparse_prefill_v4_split_sink(kv_dma_layout):
+    if _skip_if_unsupported(d=512):
+        return
+    if kv_dma_layout and _get_gpu_arch() != "gfx950":
+        pytest.skip("kv_dma_layout=True requires gfx950")
+    data = _make_inputs_fp8(64, 16, 4096, 64, topk=8, seed=1)
+    kernel = dict(
+        data["kernel"], attn_sink=torch.full_like(data["kernel"]["attn_sink"], 3.0)
+    )
+    if kv_dma_layout:
+        kernel["unified_kv_nope"] = to_dma_kv_layout(
+            kernel["unified_kv_nope"], kernel["unified_kv_rope"]
+        )
+        kernel["kv_nope"] = to_dma_kv_layout(kernel["kv_nope"], kernel["kv_rope"])
+    scale = 512**-0.5
+    whole, split = (
+        mla_sparse_prefill_v4(
+            **kernel,
+            softmax_scale=scale,
+            num_kv_splits=s,
+            backend="opus",
+            kv_dma_layout=kv_dma_layout,
+        )
+        for s in (1, 4)
+    )
+    err = checkAllclose(
+        split,
+        whole,
+        rtol=_RTOL,
+        atol=_ATOL,
+        tol_err_ratio=_ERR_TOL,
+        msg=f"v4 split-K vs unsplit, heavy sink (kv_dma_layout={kv_dma_layout})",
+    )
+    assert err <= _ERR_TOL, f"split-K differs from unsplit on {err:.3%} of values"
+
+
+# Default served-layout path must preserve scaled KV values beyond e4m3's +-448
+# unit-scale ceiling (e.g., payload 448 with E8M0 byte 128 -> 896.0).
+def test_mla_sparse_prefill_v4_preserves_scaled_kv():
+    if _skip_if_unsupported(d=512):
+        return
+    device = torch.device("cuda")
+    n, h = 1, 16
+    q_nope = torch.zeros(
+        (n, h, _FP8_D_NOPE_PADDED), dtype=torch.float8_e4m3fn, device=device
+    )
+    q_nope.view(torch.uint8)[..., _FP8_D_NOPE : _FP8_D_NOPE + _FP8_NBLK] = 127
+    q_rope = torch.zeros((n, h, _FP8_D_ROPE), dtype=torch.bfloat16, device=device)
+
+    ukv_nope = torch.zeros(
+        (1, _FP8_D_NOPE_PADDED), dtype=torch.float8_e4m3fn, device=device
+    )
+    ukv_nope[:, :_FP8_D_NOPE] = 448.0
+    ukv_nope.view(torch.uint8)[:, _FP8_D_NOPE : _FP8_D_NOPE + _FP8_NBLK] = 128
+    ukv_rope = torch.zeros((1, _FP8_D_ROPE), dtype=torch.bfloat16, device=device)
+
+    kv_nope = torch.zeros(
+        (0, _FP8_D_NOPE_PADDED), dtype=torch.float8_e4m3fn, device=device
+    )
+    kv_rope = torch.zeros((0, _FP8_D_ROPE), dtype=torch.bfloat16, device=device)
+    ip_p = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    ix_p = torch.tensor([0], dtype=torch.int32, device=device)
+    ip_e = torch.tensor([0, 0], dtype=torch.int32, device=device)
+    ix_e = torch.empty((0,), dtype=torch.int32, device=device)
+
+    out = mla_sparse_prefill_v4(
+        q_nope,
+        q_rope,
+        ukv_nope,
+        ukv_rope,
+        ix_p,
+        ip_p,
+        kv_nope,
+        kv_rope,
+        ix_e,
+        ip_e,
+        None,
+        1.0 / math.sqrt(512),
+        backend="opus",
+    )
+    expected = torch.zeros((n, h, _FP8_D_HEAD), dtype=torch.bfloat16, device=device)
+    expected[..., :_FP8_D_NOPE] = 896.0
+    assert torch.isfinite(out).all()
+    err = checkAllclose(out, expected, rtol=_RTOL, atol=_ATOL, tol_err_ratio=0.0)
+    assert (
+        err == 0.0
+    ), f"scaled KV values clipped/mismatched ({err:.3%}): max={out.max().item()}"
+
+
+# Partial DMA tile (< 64 keys) with an unreferenced fallback row 0 poisoned with
+# NaN (0xFF): the FP8 value mask must zero out-of-bounds slots at the 32-row step.
+def test_mla_sparse_prefill_v4_dma_partial_tile_poisoned_row():
+    if _skip_if_unsupported(d=512):
+        return
+    if _get_gpu_arch() != "gfx950":
+        pytest.skip("kv_dma_layout=True requires gfx950")
+    device = torch.device("cuda")
+    valid_kv_len = 20
+    total_pages = valid_kv_len + 1
+    data = _make_inputs_fp8(1, 16, total_pages, 0, topk=valid_kv_len, seed=7)
+    kernel = dict(data["kernel"])
+    ref = dict(data["ref"])
+
+    # Reference rows 1..20 so fallback row 0 is strictly unused.
+    ix_p = torch.arange(1, valid_kv_len + 1, dtype=torch.int32, device=device)
+    ip_p = torch.tensor([0, valid_kv_len], dtype=torch.int32, device=device)
+    kernel["kv_indices_prefix"] = ix_p
+    kernel["kv_indptr_prefix"] = ip_p
+    ref["kv_indices_prefix"] = ix_p
+    ref["kv_indptr_prefix"] = ip_p
+
+    # Build clean key rows independent of q, convert to DMA layout, then poison row 0.
+    gen = make_generator(107, device=device)
+    ukn_clean, udeq = _quantize_nope(
+        fill(
+            (total_pages, _FP8_D_NOPE),
+            "norm",
+            gen,
+            dtype=torch.float32,
+            device=device,
+        )
+        * 0.5
+    )
+    ukr_clean = (
+        fill(
+            (total_pages, _FP8_D_ROPE),
+            "norm",
+            gen,
+            dtype=torch.float32,
+            device=device,
+        )
+        * 0.5
+    ).to(torch.bfloat16)
+    ref["ukv_fp32"] = torch.cat([udeq, ukr_clean.to(torch.float32)], dim=1)
+
+    dma_ukn = to_dma_kv_layout(ukn_clean, ukr_clean)
+    dma_ukn.view(torch.uint8)[0] = 0xFF  # e4m3 NaN in fallback row 0
+    ukr_poisoned = ukr_clean.clone()
+    ukr_poisoned[0] = math.nan
+    kernel["unified_kv_nope"] = dma_ukn
+    kernel["unified_kv_rope"] = ukr_poisoned
+    kernel["kv_nope"] = to_dma_kv_layout(kernel["kv_nope"], kernel["kv_rope"])
+
+    scale = 1.0 / math.sqrt(512)
+    expected = _ref_mla_sparse_prefill_fp8(**ref, softmax_scale=scale, v_rope_fp8=True)
+    actual = mla_sparse_prefill_v4(
+        **kernel,
+        softmax_scale=scale,
+        num_kv_splits=1,
+        backend="opus",
+        kv_dma_layout=True,
+    )
+    assert torch.isfinite(actual).all(), "poisoned unused row leaked NaN into output"
+    err = checkAllclose(
+        actual, expected, rtol=_RTOL, atol=_ATOL, tol_err_ratio=_ERR_TOL
+    )
+    assert (
+        err <= _ERR_TOL
+    ), f"partial DMA tile mismatch ratio {err:.3%} exceeds {_ERR_TOL:.1%}"
+
+
+def test_mla_sparse_prefill_v4_rejects_unavailable_dma(monkeypatch):
+    import aiter.ops.mla_sparse_prefill as msp
+    from aiter.ops.pa_sparse_prefill_opus import pa_sparse_prefill_fp8_opus
+
+    q_nope = torch.empty((1, 128, _FP8_D_NOPE_PADDED), dtype=dtypes.fp8)
+    q_rope = torch.empty((1, 128, _FP8_D_ROPE), dtype=torch.bfloat16)
+    kv_nope = torch.empty((1, _FP8_D_NOPE_PADDED), dtype=dtypes.fp8)
+    kv_rope = torch.empty((1, _FP8_D_ROPE), dtype=torch.bfloat16)
+    idx = torch.zeros((1,), dtype=torch.int32)
+    indptr = torch.tensor([0, 1], dtype=torch.int32)
+    sink = torch.zeros((128,), dtype=torch.float32)
+    args = (
+        q_nope,
+        q_rope,
+        kv_nope,
+        kv_rope,
+        idx,
+        indptr,
+        kv_nope,
+        kv_rope,
+        idx,
+        indptr,
+        sink,
+        1.0 / math.sqrt(512),
+    )
+
+    # ASM never supports DMA layout.
+    with pytest.raises(RuntimeError, match="kv_dma_layout"):
+        mla_sparse_prefill_v4(*args, backend="asm", kv_dma_layout=True)
+
+    # gfx1250 has no DMA path: auto (H=128), explicit opus, and shim must reject.
+    monkeypatch.setattr(msp, "get_gfx_runtime", lambda: "gfx1250")
+    for fn, kwargs in (
+        (mla_sparse_prefill_v4, {"backend": None, "kv_dma_layout": True}),
+        (mla_sparse_prefill_v4, {"backend": "opus", "kv_dma_layout": True}),
+        (pa_sparse_prefill_fp8_opus, {"kv_dma_layout": True}),
+    ):
+        with pytest.raises(RuntimeError, match="kv_dma_layout"):
+            fn(*args, **kwargs)
+
+    # gfx950 only has the 16mx1_16nx4 DMA tile (H <= 32); H > 32 must reject.
+    monkeypatch.setattr(msp, "get_gfx_runtime", lambda: "gfx950")
+    for fn, kwargs in (
+        (mla_sparse_prefill_v4, {"backend": None, "kv_dma_layout": True}),
+        (mla_sparse_prefill_v4, {"backend": "opus", "kv_dma_layout": True}),
+        (pa_sparse_prefill_fp8_opus, {"kv_dma_layout": True}),
+    ):
+        with pytest.raises(RuntimeError, match="H <= 32"):
+            fn(*args, **kwargs)
 
 
 # Cover the unsplit cases not exercised by the common BF16/FP8 matrix.
@@ -1235,11 +1664,32 @@ parser.add_argument(
     help="prefix rows per token (default: [512, 1024]); 0 takes the whole pool",
 )
 parser.add_argument(
+    "--mode",
+    type=str,
+    nargs="*",
+    default=["topk"],
+    choices=list(_MODES),
+    help=(
+        "page table(s) to sweep (default: [topk]).\n"
+        "  topk    : --topk rows per token from each range, extend causal\n"
+        f"  swa_rand: {_V41_TOPK} random top-k prefix rows per token plus a\n"
+        f"            {_V41_SWA}-row sliding window over the extend tokens\n"
+        f"  swa_clus: as swa_rand, but each group of {_V41_GROUP} tokens shares\n"
+        f"            {_V41_SHARED} of its top-k rows"
+    ),
+)
+parser.add_argument(
     "--total_pages",
     type=int,
     nargs="*",
     default=[65536, 1048576],
     help="rows in unified_kv (default: [65536, 1048576]); 0 leaves it empty",
+)
+parser.add_argument(
+    "--total_tokens",
+    type=int,
+    default=None,
+    help="rows in extend kv (default: matches -n); 0 leaves it empty",
 )
 parser.add_argument(
     "--window",
@@ -1311,8 +1761,19 @@ if __name__ == "__main__":
 
     rows = []
     # product varies its last argument fastest -> this is also the row order.
-    for prec, topk, window, h, n, total_pages, data_init, splits in itertools.product(
+    for (
+        prec,
+        mode,
+        topk,
+        window,
+        h,
+        n,
+        total_pages,
+        data_init,
+        splits,
+    ) in itertools.product(
         args.prec,
+        args.mode,
         args.topk,
         args.window,
         args.h_q,
@@ -1321,14 +1782,18 @@ if __name__ == "__main__":
         args.data_init,
         args.num_kv_splits,
     ):
+        if mode in _V41_MODES and (topk != args.topk[0] or window != args.window[0]):
+            continue  # the V4.1 selection fixes its own top-k and window
+        total_tokens = args.total_tokens if args.total_tokens is not None else n
         row = run_mla_sparse_prefill(
             n=n,
             h=h,
             d=args.head_dim,
             total_pages=total_pages,
-            total_tokens=n,
+            total_tokens=total_tokens,
             prec=prec,
             topk=topk,
+            mode=mode,
             window=window,
             backends=tuple(args.backend),
             seed=args.seed,
@@ -1352,12 +1817,21 @@ if __name__ == "__main__":
         # Column order otherwise follows whichever row first ran a backend.
         lead = [
             c
-            for c in ("prec", "topk", "window", "data_init", "h", "n", "num_kv_splits")
+            for c in (
+                "prec",
+                "mode",
+                "topk",
+                "window",
+                "data_init",
+                "h",
+                "n",
+                "num_kv_splits",
+            )
             if c in df.columns
         ]
         rest = [c for c in df.columns if c not in lead]
         metrics = [c for b in _BACKENDS for c in rest if c.startswith(f"{b} ")]
         df = df[lead + [c for c in rest if c not in metrics] + metrics]
         print_json_table("mla_sparse_prefill summary", df)
-        sys.exit(0)
+
     sys.exit(0)
