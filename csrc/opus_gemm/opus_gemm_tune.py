@@ -912,7 +912,12 @@ def _ensure_kids_compiled(candidate_kids, *, family="a16w16", gfx=None, cu_num=N
         True if a rebuild was triggered, False if every
         required kid was already compiled.
     """
-    from opus_gemm_common import KERNEL_REGISTRY, KernelKey, default_compiled_keys
+    from opus_gemm_common import (
+        KERNEL_REGISTRY,
+        KernelKey,
+        default_compiled_keys,
+        opus_namespace_cu,
+    )
 
     from aiter.jit import core as _jit_core
     from aiter.jit.utils.chip_info import get_build_targets
@@ -924,7 +929,7 @@ def _ensure_kids_compiled(candidate_kids, *, family="a16w16", gfx=None, cu_num=N
         device_gfx, device_cu = _device_arch_and_cu(torch.cuda.current_device())
         gfx = device_gfx if gfx is None else gfx
         cu_num = device_cu if cu_num is None else cu_num
-    cu = int(cu_num)
+    cu = opus_namespace_cu(family, gfx, int(cu_num))
     requests = {KernelKey(family, gfx, cu, kid) for kid in candidate_kids}
     required = {key.encode() for key in requests | default_compiled_keys(gfx, cu)}
 

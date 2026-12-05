@@ -1246,6 +1246,7 @@ with open(os.path.join(args.output_dir, "generated.cpp"), "w") as output:
                 KERNEL_REGISTRY=registry["KERNEL_REGISTRY"],
                 KernelKey=KernelKey,
                 default_compiled_keys=lambda gfx, cu: {KernelKey("a16w16", gfx, cu, 1)},
+                opus_namespace_cu=registry["opus_namespace_cu"],
             ),
         }
         self.tuner_imports = imports
@@ -1297,6 +1298,25 @@ with open(os.path.join(args.output_dir, "generated.cpp"), "w") as output:
                 self.sidecar, self.artifact, self.keys(1, 7, 9)
             )
         )
+
+    def test_tuner_on_partition_requests_the_table_codegen_records(self):
+        self.build(7)
+        _write(
+            self.generator,
+            _read(self.generator).replace(
+                'set(args.extra_kernel_keys) | {"a16w16/gfx942/80/1"}',
+                '{key.replace("/152/", "/304/") for key in args.extra_kernel_keys}'
+                ' | {"a16w16/gfx942/80/1", "a16w16/gfx942/304/1"}',
+            ),
+        )
+        tuner, calls = self.load_tuner()
+        self.tuner_namespace["_device_arch_and_cu"] = lambda _device: ("gfx942", 152)
+        with mock.patch.dict(os.environ), mock.patch.object(sys, "stderr"):
+            self.assertTrue(tuner({9}))
+            self.assertFalse(tuner({9}))
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--extra_kernel_keys a16w16/gfx942/304/9", calls[0])
+        self.assertTrue(os.path.exists(self.artifact))
 
     def test_tuner_forced_rebuild_runs_once_even_when_receipt_matches(self):
         self.build(7)

@@ -3,7 +3,11 @@
 """CPU-only coverage for OPUS split-barrier cache-policy registrations."""
 
 import ast
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -138,6 +142,145 @@ class TestA16W16CachePolicyRegistry(unittest.TestCase):
                             "gfx950", "a16w16", kid, cu_num=256
                         )
                     )
+
+
+def _kernel_names(table):
+    return {kid: instance.name for kid, instance in table.items()}
+
+
+def _run_cpp(tmp, source):
+    """Build ``source`` against the OPUS headers and return its stdout."""
+    root = Path(registry.__file__).parent
+    Path(tmp, "main.cpp").write_text(source)
+    command = "hipcc -std=c++20 --offload-host-only -DENABLE_CK=0 main.cpp -o main"
+    subprocess.run(
+        command.split()
+        + [f"-I{path}" for path in (root.parent / "include", root / "include", tmp)],
+        cwd=tmp,
+        check=True,
+    )
+    return subprocess.run(
+        ["./main"], cwd=tmp, capture_output=True, text=True, check=True
+    ).stdout
+
+
+class TestPartitionCuTables(unittest.TestCase):
+    PARTITIONS = (
+        ("gfx942", 152, 304),
+        ("gfx942", 76, 304),
+        ("gfx942", 38, 304),
+        ("gfx950", 64, 256),
+        ("gfx950", 32, 256),
+    )
+
+    def test_unlisted_cu_count_uses_full_chip_table(self):
+        for gfx, cu_num, full_cu in self.PARTITIONS:
+            families = [
+                f for f, arches in registry.KERNEL_REGISTRY.items() if gfx in arches
+            ]
+            self.assertTrue(families)
+            for family in families:
+                with self.subTest(family=family, gfx=gfx, cu_num=cu_num):
+                    self.assertEqual(
+                        _kernel_names(registry.get_registry(family, gfx, cu_num)),
+                        _kernel_names(registry.get_registry(family, gfx, full_cu)),
+                    )
+            with self.subTest(gfx=gfx, cu_num=cu_num):
+                defaults = registry.default_compiled_kids(gfx, cu_num)
+                self.assertTrue(defaults)
+                self.assertEqual(defaults, registry.default_compiled_kids(gfx, full_cu))
+                self.assertEqual(
+                    registry.default_compiled_keys(gfx, cu_num),
+                    registry.default_compiled_keys(gfx, full_cu),
+                )
+
+    @unittest.skipUnless(shutil.which("hipcc"), "needs hipcc")
+    def test_cpp_table_cu_matches_python(self):
+        """C++ dispatch resolves a CU count to the same table as Python."""
+        cus = {
+            "gfx942": (38, 76, 80, 152, 228, 304),
+            "gfx950": (32, 64, 128, 256),
+            "gfx1250": (48, 96, 256),
+        }
+        root = Path(registry.__file__).parent
+        runner = (
+            "import os, runpy, sys, types; "
+            "sys.argv = sys.argv[1:]; "
+            "sys.path.insert(0, os.path.dirname(sys.argv[0])); "
+            "sys.modules['torch'] = types.SimpleNamespace("
+            "cuda=types.SimpleNamespace(is_available=lambda: False)); "
+            "runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
+        main = "".join(
+            f"    {{ constexpr int t[] = {{OPUS_TABLE_CUS_{gfx.upper()}}};\n"
+            f"      for (int cu : {{{', '.join(map(str, values))}}})\n"
+            f'        std::printf("{gfx} %d %d\\n", cu, opus_table_cu(cu, t)); }}\n'
+            for gfx, values in cus.items()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            # Only the smallest table of each arch is compiled.
+            subprocess.run(
+                [sys.executable, "-c", runner, str(root / "gen_instances.py")]
+                + ["--working_path", tmp, "--targets", "gfx942/80", "gfx950/128"]
+                + ["gfx1250/96"],
+                env={**os.environ, "GPU_ARCHS": "gfx950"},
+                capture_output=True,
+                check=True,
+            )
+            output = _run_cpp(
+                tmp,
+                '#include "opus_gemm_arch.cuh"\n#include "opus_build_archs.h"\n'
+                f"#include <cstdio>\nint main()\n{{\n{main}}}\n",
+            ).split()
+        resolved = {(g, int(c)): int(t) for g, c, t in zip(*[iter(output)] * 3)}
+        self.assertEqual(len(resolved), sum(map(len, cus.values())))
+        for (gfx, cu_num), table_cu in resolved.items():
+            for family, arches in registry.KERNEL_REGISTRY.items():
+                if gfx in arches:
+                    with self.subTest(family=family, gfx=gfx, cu_num=cu_num):
+                        self.assertEqual(
+                            table_cu, registry.opus_namespace_cu(family, gfx, cu_num)
+                        )
+
+    @unittest.skipUnless(shutil.which("hipcc"), "needs hipcc")
+    def test_cpp_arch_info_follows_current_device(self):
+        """One process sees an SPX and a DPX gfx950 device with their own CUs."""
+        source = """#include "aiter_hip_common.h"
+#include <cstdio>
+#include <cstring>
+static int current = 0;
+static hipError_t get_device(int* dev) { *dev = current; return hipSuccess; }
+static hipError_t get_device_count(int* count) { *count = 2; return hipSuccess; }
+static hipError_t get_device_properties(hipDeviceProp_t* prop, int dev)
+{
+    std::strcpy(prop->gcnArchName, "gfx950:sramecc+:xnack-");
+    prop->multiProcessorCount = dev == 0 ? 256 : 128;
+    return hipSuccess;
+}
+#undef hipGetDevice
+#undef hipGetDeviceCount
+#undef hipGetDeviceProperties
+#define hipGetDevice get_device
+#define hipGetDeviceCount get_device_count
+#define hipGetDeviceProperties get_device_properties
+#include "opus_gemm_arch.cuh"
+int main()
+{
+    for (int dev : {0, 1, 0})
+    {
+        current = dev;
+        std::printf("%d %d\\n", opus_get_arch_info().dev, opus_get_arch_info().cu_num);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            output = _run_cpp(tmp, source)
+        self.assertEqual(output.splitlines(), ["0 256", "1 128", "0 256"])
+
+    def test_invalid_cu_count_is_rejected(self):
+        for cu_num in (0, -1, "304", 304.0):
+            with self.subTest(cu_num=cu_num), self.assertRaises(ValueError):
+                registry.get_registry("a16w16", "gfx942", cu_num)
 
 
 if __name__ == "__main__":
