@@ -199,6 +199,27 @@ def check_dispatches_shipped_row():
     assert got == expected, f"dispatched {got}, expected {expected}"
 
 
+def check_shipped_flydsl_rows_supported():
+    """Every FlyDSL row shipped for this GPU must pass ``flydsl_supports``;
+    ``mqa_logits`` otherwise runs it on Triton without a word."""
+    if mql._flydsl_kernels() is None or get_gfx() != get_gfx_runtime():
+        # No FlyDSL, or a registry built for other GPU_ARCHS.
+        return
+    mql.reload_tuned_table()
+    unsupported = []
+    for (gfx, cu_num, heads, head_dim), rows in mql._load_tuned_table().items():
+        if (gfx, cu_num) != (get_gfx_runtime(), get_cu_num()):
+            continue
+        for (seq_len_kv, seq_len), cfg in sorted(rows.items()):
+            if cfg["backend"] != "flydsl":
+                continue
+            q = torch.empty((seq_len, heads, head_dim), dtype=dtypes.fp8)
+            kv = torch.empty((seq_len_kv, head_dim), dtype=dtypes.fp8)
+            if not mql.flydsl_supports(q, kv, cfg["variant"]):
+                unsupported.append((heads, head_dim, seq_len, seq_len_kv, cfg))
+    assert not unsupported, f"shipped FlyDSL rows fall back to Triton: {unsupported}"
+
+
 def check_flydsl_fallback_uses_triton():
     original_cfg = mql.get_mqa_logits_config
     original_supports = mql.flydsl_supports
@@ -268,6 +289,7 @@ def main():
         return
     check_lookup_uses_live_gpu()
     check_dispatches_shipped_row()
+    check_shipped_flydsl_rows_supported()
     check_flydsl_fallback_uses_triton()
     check_strided_weights_match_reference()
 
