@@ -590,6 +590,39 @@ def _gfx12_prefill_fill(params: _UAParams, prgms: int, block_q: int):
     )
 
 
+# gfx942: a batch of short queries (a speculative-decode verify, 1 + K tokens
+# per sequence) on the 2d kernel runs one program per query block and KV head
+# over the whole context, without a KV split: at head size 512 and batch 1,
+# 12 programs and ~5x the time of the q=1 split-KV decode call. Up to this
+# many query rows per KV head (one BLOCK_M), the batch takes the 3d kernel
+# with one query block per sequence.
+_GFX942_SHORT_Q_MAX_ROWS = 64
+
+
+def _gfx942_short_query(params: _UAParams) -> bool:
+    """A short-query (verify) batch that the gfx942 3d kernel runs faster."""
+    if (
+        DEVICE_ARCH != "gfx942"
+        or params.all_decode
+        or params.shuffled_kv_cache
+        or params.max_seqlen_q * params.num_queries_per_kv > _GFX942_SHORT_Q_MAX_ROWS
+    ):
+        return False
+    if params.sliding_window > 0:
+        # sliding-window layers gain while the 3d grid's (sequence, KV head)
+        # pairs fit the CUs: 3.5x at batch 1, 1.1x at 16, 0.86x at 32 (head
+        # size 256, 16 KV heads, MI300X)
+        return params.num_seqs * params.num_kv_heads <= params.num_sms
+    return params.head_size >= 512
+
+
+def _gfx942_short_query_split_params(params: _UAParams) -> _UAParams:
+    """Size the KV split by the programs a short-query batch launches: one
+    query block per sequence and KV head, each counted twice (the block does
+    up to 1 + K times the rows of a decode block), i.e. half the decode split."""
+    return params._replace(num_2d_prgms=2 * params.num_seqs * params.num_kv_heads)
+
+
 def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     # if IS_DEVICE_ARCH_GFX12, use 3D for decode, and for short (spec-decode verify)
     # queries while their rows are too few to fill the 2D grid; 2D otherwise, unless
@@ -642,6 +675,9 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     # (a single segment simply drops the split axis) and the rest the 2d one.
     if backend == "gluon" and _gfx950_gluon_supported(params):
         return not _gfx950_split_grid(params)
+
+    if _gfx942_short_query(params):
+        return False
 
     if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
         return True
@@ -923,6 +959,8 @@ def unified_attention(
         split_params = params
         if use_gluon_3d and DEVICE_ARCH == "gfx950":
             split_params = _gfx950_split_params(params)
+        elif not use_gluon_3d and _gfx942_short_query(params):
+            split_params = _gfx942_short_query_split_params(params)
         config = get_unified_attention_config(
             "kv_split", split_params, backend="gluon" if use_gluon_3d else "triton"
         )
@@ -1330,6 +1368,16 @@ def _unified_attention_3d_triton(
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
+    if _gfx942_short_query(params):
+        # one query block holds a whole verify row group (1 + K tokens x the
+        # query heads of a KV head), so each segment reads its KV once; at
+        # BLOCK_M 32-64 one wave per SIMD: a head-512 verify call costs
+        # 1.45-1.8x the q=1 decode call, 1.75-3.8x at waves_per_eu 2 (MI300X)
+        config["BLOCK_M"] = max(
+            config["BLOCK_M"],
+            triton.next_power_of_2(params.max_seqlen_q * params.num_queries_per_kv),
+        )
+        config["waves_per_eu"] = 1
     config["BLOCK_Q"] = config["BLOCK_M"] // params.num_queries_per_kv
     assert config["BLOCK_Q"] >= 1
 
