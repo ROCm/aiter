@@ -223,6 +223,8 @@ def run_preshuffle_gemm_a8_gfx1250(
         1,  # batch (runtime)
         *gemm_spec[14:],
         _ptr_arg(Out),  # arg_scale_out
+        _ptr_arg(Out),  # arg_psum, grouped only
+        _ptr_arg(Out),  # arg_bias, grouped only
         specialization_key=gemm_spec,
     )
     if partials is not None and not defer_reduce:
