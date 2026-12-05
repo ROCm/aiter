@@ -15,6 +15,9 @@ from aiter.ops.triton._triton_kernels.attention.unified_attention import (
     reduce_segments,
     unified_attention_3d_split_rebalance_kernel,
 )
+from aiter.ops.triton._triton_kernels.attention.unified_attention_2d_gfx942 import (
+    kernel_unified_attention_2d_gfx942,
+)
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
 from aiter.ops.triton.utils.device_info import get_num_sms
@@ -133,6 +136,13 @@ _UA2D_FUSED_EPILOGUE_MIN_KV = int(
     os.environ.get("AITER_UA2D_FUSED_EPILOGUE_MIN_KV", "16384")
 )
 
+
+# gfx942, prefill rows (the 2D path): kernel_unified_attention_2d_gfx942 runs the 2D
+# kernel's algorithm with an MFMA-bound KV loop. It takes causal calls without window,
+# ALiBi, QQ bias, softcap or output quantization, head size 64, at most 16 query
+# heads per KV head, BF16 x BF16 on page 64 or FP8 x FP8 on page 128: the shapes it
+# was tuned and tested on.
+_GFX942_2D_MAX_QUERIES_PER_KV = 16
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
@@ -665,6 +675,113 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     )
 
 
+def use_2d_gfx942_kernel(params: _UAParams, backend: str = "triton"):
+    # gfx942 Triton only, for a call use_2d_kernel sends to the 2D path
+    if params.q_dtype == torch.bfloat16:
+        dtype_ok = params.kv_cache_dtype == torch.bfloat16 and params.block_size == 64
+    else:
+        dtype_ok = (
+            params.q_dtype == e4m3_dtype
+            and params.kv_cache_dtype == e4m3_dtype
+            and params.block_size == 128
+        )
+    dtype_ok = dtype_ok and params.v_cache_dtype == params.kv_cache_dtype
+    return (
+        DEVICE_ARCH == "gfx942"
+        and backend == "triton"
+        and dtype_ok
+        and params.causal
+        and not params.all_decode
+        and params.sliding_window <= 0
+        and not params.use_alibi_slopes
+        and not params.use_qq_bias
+        and not params.softcap
+        and params.output_scale is None
+        and params.q_scales is None
+        and not params.shuffled_kv_cache
+        and params.head_size == params.head_size_v == 64
+        and params.num_queries_per_kv <= _GFX942_2D_MAX_QUERIES_PER_KV
+        and params.q.stride(2) == 1
+        and params.out.stride(2) == 1
+        and params.k.stride(3) == 1
+        and params.v.stride(3) == 1
+    )
+
+
+def _gfx942_2d_launch_config(params: _UAParams):
+    # MI300X sweeps on gpt-oss-120b prefill chunks (0.3-16k tokens, 0-128k context).
+    # BF16: BLOCK_M 256 with 64-key tiles, one stage and 4 warps once the launch has
+    # more programs than CUs; 128-key tiles, two stages and 8 warps while it has at
+    # most one per CU. FP8: BLOCK_M 128 with 128-key tiles (the page), two stages.
+    if params.q_dtype == torch.bfloat16:
+        programs = (params.num_tokens // 32 + params.num_seqs) * params.num_kv_heads
+        if programs <= params.num_sms:
+            return {
+                "BLOCK_M": 256,
+                "TILE_SIZE": 128,
+                "num_warps": 8,
+                "num_stages": 2,
+                "waves_per_eu": 0,
+            }
+        return {
+            "BLOCK_M": 256,
+            "TILE_SIZE": 64,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 2,
+        }
+    return {
+        "BLOCK_M": 128,
+        "TILE_SIZE": 128,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+    }
+
+
+def _unified_attention_2d_gfx942(params: _UAParams):
+    config = _gfx942_2d_launch_config(params)
+    block_m = max(
+        config.pop("BLOCK_M"), triton.next_power_of_2(params.num_queries_per_kv)
+    )
+    block_q = block_m // params.num_queries_per_kv
+    kernel_unified_attention_2d_gfx942[
+        (params.num_kv_heads, params.num_tokens // block_q + params.num_seqs)
+    ](
+        output_ptr=params.out,
+        query_ptr=params.q,
+        key_cache_ptr=params.k,
+        value_cache_ptr=params.v,
+        sink_ptr=params.sinks,
+        block_tables_ptr=params.block_table,
+        seq_lens_ptr=params.seqused_k,
+        query_start_len_ptr=params.cu_seqlens_q,
+        q_descale_ptr=params.q_descale,
+        k_descale_ptr=params.k_descale,
+        v_descale_ptr=params.v_descale,
+        qk_scale=params.softmax_scale * 1.4426950408889634,
+        num_seqs=params.num_seqs,
+        query_stride_0=params.q.stride(0),
+        query_stride_1=params.q.stride(1),
+        output_stride_0=params.out.stride(0),
+        output_stride_1=params.out.stride(1),
+        block_table_stride=params.block_table.stride(0),
+        stride_k_cache_0=params.k.stride(0),
+        stride_k_cache_1=params.k.stride(1),
+        stride_k_cache_2=params.k.stride(2),
+        stride_v_cache_0=params.v.stride(0),
+        stride_v_cache_1=params.v.stride(1),
+        stride_v_cache_2=params.v.stride(2),
+        num_queries_per_kv=params.num_queries_per_kv,
+        BLOCK_M=block_m,
+        BLOCK_Q=block_q,
+        HEAD_SIZE=params.head_size,
+        BLOCK_SIZE=params.block_size,
+        USE_SINKS=(params.sinks is not None),
+        **config,
+    )
+
+
 def unified_attention(
     q,
     k,
@@ -914,6 +1031,8 @@ def unified_attention(
                 _unified_attention_2d_gfx950(params)
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
+        elif use_2d_gfx942_kernel(params, backend):
+            _unified_attention_2d_gfx942(params)
         else:
             _unified_attention_2d_triton(params)
         if epilogue and not fused_2d_gate:
