@@ -3453,14 +3453,10 @@ def get_2stage_cfgs(
         # at >= 819 experts (#8014).
         elif is_ep and parsed_g1["BM"] == 16:
             reject_reason = "BM16 MXMOE is not supported under EP yet"
-        # MXMOE under EP is validated only for SiTUv2 with an atomic or reduce
-        # layout GEMM2.
-        elif is_ep and activation != ActivationType.Situv2:
-            reject_reason = (
-                f"MXMOE under EP is only validated for SiTUv2, got {activation}"
-            )
-        # Under EP `expert` is the local count, and the masked Opus sort plus the
-        # prequant GEMM1 replace every NE-keyed aux kernel.
+        # MXMOE under EP is validated for Silu, Swiglu and SiTUv2 with an atomic
+        # or reduce layout GEMM2 (op_tests/test_moe_ep.py). Under EP `expert` is
+        # the local count, and the masked Opus sort plus the prequant GEMM1
+        # replace every NE-keyed aux kernel.
         elif is_ep and parse_flydsl_v2_gemm2_kernel(kn2) is None:
             reject_reason = f"EP requires a flydsl_moe2_layout_ GEMM2, got {kn2!r}"
         elif is_ep and parse_flydsl_v2_gemm2_kernel(kn2)["epilog"] == "scatter":
