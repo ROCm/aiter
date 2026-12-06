@@ -40,6 +40,7 @@ SEARCH_SPACE = {
     "kpack": [1, 2],
     "persistent": [True, False],
     "N_FIRST": [False, True],
+    "TILE_MAJOR": [False, True],
     "FUSED_SPLITK": [False, True],
     "REDUCE_BLOCK_SIZE_M": [32],
     "REDUCE_BLOCK_SIZE_N": [32],
