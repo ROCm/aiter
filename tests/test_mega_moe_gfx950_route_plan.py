@@ -281,9 +281,12 @@ def test_route_exclusions():
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
     the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged), but
-    V4-Pro A8W4 at 32768, which takes the V4-Pro A4W4 tune. At 32768 every config sends a token row to a
-    destination once (dedup_rows): a route-major payload would not fit the symmetric heap.
+    V4-Pro A8W4 at 32768, which takes the V4-Pro A4W4 tune with the hidden-7168 xcd_n schedule. At 32768 every
+    config sends a token row to a destination once (dedup_rows): a route-major payload would not fit the symmetric
+    heap.
     """
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
     shape = _ROUTED_LAYOUTS[layout]
     for mtpr in LARGE_M_MTPRS:
         for bucket in large_m_buckets(mtpr):
@@ -293,7 +296,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
             tuned = min(bucket, 16384)
             if mtpr == MAX_MTPR_CLASS and layout == "v4_pro_ep8" and quant == "a8w4":
                 a4w4 = select_fused_config(tuned, 16384, quant="a4w4", **shape)
-                assert config == a4w4, bucket
+                assert config == cfg._with_h7168_xcd_n_schedule(a4w4), bucket
                 continue
             reference = select_fused_config(tuned, 16384, quant=quant, **shape)
             if mtpr == 1024 and layout == "v41_flash_ep8" and quant == "a8w4":
@@ -614,7 +617,7 @@ def test_ep8_h7168_fused_configs():
     """EP8 V4-Pro A8W4 small-input kernels keep every fused knob off and Kimi-K2.6's take the EP8 V4.1-Flash tune's
     knobs without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
     of the 512-token runtime); below MAX_MTPR_CLASS their large-input kernels take one hidden-7168 tune, with
-    dedup rows.
+    dedup rows and the xcd_n schedule (GEMM1 16-row tail folds, xcd_n, ordered_rows, skew_gate).
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
@@ -651,6 +654,7 @@ def _check_ep8_h7168_fused_configs(k26_cases):
         if mtpr in LARGE_M_MTPRS:
             assert knobs == (k26.fused_stage1, k26.fused_stage2), (mtpr, tokens)
             assert config.fused_stage1.dedup_rows, (mtpr, tokens)
+            _check_h7168_xcd_n_schedule(config, (mtpr, tokens))
         else:
             assert knobs == (FusedStage1Knobs(), FusedStage2Knobs()), (mtpr, tokens)
             flash = select_fused_config(tokens, mtpr, **V41_FLASH_EP8_SHAPE)
@@ -658,6 +662,25 @@ def _check_ep8_h7168_fused_configs(k26_cases):
                 flash.fused_stage1,
                 flash.fused_stage2,
             ), (mtpr, tokens)
+
+
+def _check_h7168_xcd_n_schedule(config, where):
+    s1, s2 = config.fused_stage1, config.fused_stage2
+    assert (s1.fold_tail, s1.xcd_n, s1.ordered_rows, s1.skew_gate, s1.big_tokens) == (
+        16,
+        True,
+        True,
+        True,
+        3072,
+    ), where
+    assert (
+        s2.xcd_chunk,
+        s2.m_group,
+        s2.early_k,
+        s2.early_p,
+        s2.early_p_base,
+        s2.early_xcd,
+    ) == (32, 16, 2, 7, 16, True), where
 
 
 def test_kimi_k26_fused_layout():
@@ -669,12 +692,14 @@ def test_kimi_k26_fused_layout():
 
 
 def test_kimi_k26_large_m_capacities():
-    """EP8 Kimi-K2.6 launches at every capacity's token bucket the config the capacity of 16384 launches there, but
-    at MAX_MTPR_CLASS without GEMM2 skip_pad: its per-m-block bytes overflow the A-scale LDS bytes at top-8.
+    """EP8 Kimi-K2.6 launches at every capacity's token bucket the config the capacity of 16384 launches there (with
+    the xcd_n schedule), but at MAX_MTPR_CLASS without GEMM2 skip_pad: its per-m-block bytes overflow the A-scale
+    LDS bytes at top-8 (164,596 B of LDS with the schedule's GEMM1 tail folds).
     """
     for mtpr in LARGE_M_MTPRS:
         for bucket in large_m_buckets(mtpr):
             config = select_fused_config(bucket, mtpr, quant="a8w4", **KIMI_K26_SHAPE)
+            _check_h7168_xcd_n_schedule(config, (mtpr, bucket))
             tuned = select_fused_config(
                 min(bucket, 16384), 16384, quant="a8w4", **KIMI_K26_SHAPE
             )
