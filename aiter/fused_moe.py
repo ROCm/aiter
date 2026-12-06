@@ -4694,6 +4694,19 @@ def fused_moe_2stages(
     )
     if _metadata_transform is not None:
         metadata = _metadata_transform(metadata)
+    if metadata.run_1stage:
+        # A run_1stage metadata.stage1 is a complete single-call kernel (e.g.
+        # fused_moe_1stage), not stage 1 of a pipeline: it takes different
+        # arguments, may need the raw top-k routing instead of host-sorted ids
+        # (FLAT asm modes), and returns the final output. Only
+        # _fused_moe_impl knows how to sort for and dispatch it, so refuse
+        # here rather than crash on an argument mismatch or feed stage2 a
+        # finished result. Reachable when a direct caller's shape resolves to
+        # a 1-stage config, or through _metadata_transform.
+        raise NotImplementedError(
+            "fused_moe_2stages cannot run a 1-stage MoE kernel "
+            "(metadata.run_1stage=True); call fused_moe / _fused_moe_impl instead."
+        )
     if (
         getattr(metadata.stage1, "func", metadata.stage1) is _mxfp4_a4w4_stage1_fw
         and metadata.output_aux == AUX_SORT_OPUS
@@ -4894,7 +4907,7 @@ def fused_moe_2stages(
     need_bias_support = _needs_swiglu_bias_support(dtype, quant_type)
     stage1_func = getattr(metadata.stage1, "func", metadata.stage1)
     stage2_func = getattr(metadata.stage2, "func", metadata.stage2)
-    if not metadata.run_1stage and need_bias_support:
+    if need_bias_support:
         if metadata.has_bias:
             extra_stage1_args["bias1"] = _normalize_bias_for_kernel(bias1)
             if stage1_func in (_flydsl_stage1_wrapper, cktile_moe_stage1):
