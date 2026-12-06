@@ -3172,3 +3172,133 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "seq_lens, fp8, long_route",
+    [
+        # head-512 global layers (Gemma 4 31B, GQA 8, FP8 KV cache): a fresh
+        # prompt at the threshold
+        ([(1024, 1024)], True, True),
+        # a chunk on a cached context, its last query block partial
+        ([(2000, 6000)], True, True),
+        # several prefill rows and a decode row: every row on the Gluon kernel
+        ([(1100, 3000), (1, 2000), (1500, 1500)], True, True),
+        # under the threshold: the 2d kernel
+        ([(1023, 4096)], True, False),
+        # BF16 q and KV: the 2d kernel
+        ([(1024, 2048)], False, False),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_gfx942_long_prefill(
+    seq_lens, fp8, long_route, monkeypatch
+):
+    if DEVICE_ARCH != "gfx942":
+        pytest.skip("gfx942 long-prefill dispatch")
+    import aiter.ops.triton.attention.unified_attention as ua
+
+    if ua._unified_attention_kernel_long_prefill_gfx942 is None:
+        pytest.skip("Triton without Gluon's CDNA3 ops")
+
+    num_heads, head_size, block_size = (32, 4), 512, 64
+    dtype = e4m3_dtype if fp8 else torch.bfloat16
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [kv for _, kv in seq_lens]
+    (
+        query,
+        key_cache_orig,
+        value_cache_orig,
+        key_cache,
+        value_cache,
+        _,
+        output,
+        cu_query_lens,
+        kv_lens_t,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens,
+        num_blocks=len(seq_lens) * -(-max(kv_lens) // block_size),
+        block_size=block_size,
+        head_size=head_size,
+        num_heads=num_heads,
+        q_dtype=dtype,
+        kv_dtype=dtype,
+        use_q_descale=fp8,
+        use_kv_descale=fp8,
+    )
+    ref = ref_paged_attn(
+        query=query,
+        key_cache=key_cache_orig,
+        value_cache=value_cache_orig,
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    ).float()
+
+    def run(out):
+        unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=out,
+            cu_seqlens_q=cu_query_lens,
+            max_seqlen_q=max_query_len,
+            seqused_k=kv_lens_t,
+            max_seqlen_k=max_kv_len,
+            softmax_scale=scale,
+            causal=True,
+            window_size=window_size,
+            block_table=block_tables,
+            softcap=0,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            backend="triton",
+        )
+
+    launched = []
+    for name in (
+        "_unified_attention_2d_gfx942_long_prefill",
+        "_unified_attention_2d_triton",
+    ):
+        launch = getattr(ua, name)
+        monkeypatch.setattr(
+            ua,
+            name,
+            lambda params, _launch=launch, _name=name: (
+                launched.append(_name),
+                _launch(params),
+            ),
+        )
+    run(output)
+    expected = (
+        "_unified_attention_2d_gfx942_long_prefill"
+        if long_route
+        else "_unified_attention_2d_triton"
+    )
+    assert launched == [expected]
+    tol = 1.5e-1 if fp8 else 1.5e-2
+    torch.testing.assert_close(output.float(), ref, atol=tol, rtol=tol)
+    if long_route:
+        # the 2d kernel's arithmetic: its output to FP8 rounding
+        monkeypatch.setattr(ua, "_gfx942_long_prefill_supported", lambda params: False)
+        out_2d = torch.empty_like(output)
+        run(out_2d)
+        assert launched[-1] == "_unified_attention_2d_triton"
+        torch.testing.assert_close(output.float(), out_2d.float(), atol=1e-2, rtol=1e-2)
