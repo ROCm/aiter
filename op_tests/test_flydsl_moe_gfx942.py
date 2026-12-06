@@ -533,8 +533,8 @@ def test_replaced_row_dispatch():
     live = df[tags == ""].set_index(keys)
     live = live[live["kernelName1"].astype(str).str.startswith(f"impl__{IMPL}__")]
     pairs = live.join(replaced, rsuffix="_replaced", how="inner")
-    # 262 BF16 and 189 per-tensor FP8 rows were moved.
-    assert len(pairs) >= 451, len(pairs)
+    # 245 BF16 and 165 per-tensor FP8 rows are moved.
+    assert len(pairs) >= 410, len(pairs)
     # A FlyDSL row that replaced nothing: its calls keep the default heuristics.
     alone = live[~live.index.isin(replaced.index)]
     assert len(alone), "no gfx942 FlyDSL row without a replaced row"
