@@ -1931,12 +1931,19 @@ _REDUCE_BLOCK = 256
 _REDUCE_VEC = 2  # out elems per thread == one dword (2 fp32 in per slab)
 
 
+def _wide_ptr(addr_i64, elem_ir, alignment, byte_offset):
+    elem_ptr = fx.PointerType.get(elem_ir, fx.AddressSpace.Global, alignment)
+    byte_ptr = fx.PointerType.get(T.i8, fx.AddressSpace.Global, alignment)
+    base = fx.inttoptr(byte_ptr, fx.Int64(addr_i64))
+    return fx.recast_iter(elem_ptr, fx.add_offset(base, fx.Int64(byte_offset)))
+
+
 @flyc.jit
 def launch_splitk_reduce(
     arg_tmp: fx.Pointer,
     arg_out: fx.Pointer,
-    n_out_dw: fx.Int32,  # output dwords = M*N // 2 (2 out elems per dword)
-    slab_stride_dw: fx.Int32,  # dwords per split slab = M*N (fp32: 1 dword/elem)
+    n_out_dw: fx.Int64,  # output dwords = M*N // 2 (2 out elems per dword)
+    slab_stride_dw: fx.Int64,  # dwords per split slab = M*N (fp32: 1 dword/elem)
     row_dw: fx.Int32,  # N // 2: output dwords per row
     ldc_dw: fx.Int32,  # Out's row stride // 2 (== row_dw unless strided)
     stream: fx.Stream,
@@ -1964,64 +1971,39 @@ def launch_splitk_reduce(
     def reduce_kernel(
         tmp: fx.Pointer,
         out: fx.Pointer,
-        n_out_dw_i: fx.Int32,
-        slab_dw_i: fx.Int32,
+        n_out_dw_i: fx.Int64,
+        slab_dw_i: fx.Int64,
         row_dw_i: fx.Int32,
         ldc_dw_i: fx.Int32,
     ):
-        frag_layout = fx.make_layout(_REDUCE_VEC, 1)
-        vt = fx.Int32(fx.block_idx.x) * fx.Int32(_REDUCE_BLOCK) + fx.Int32(
-            fx.thread_idx.x
-        )
-        slab_frags = slab_dw_i // fx.Int32(_REDUCE_VEC)
-
-        def _tiled(ptr, elem, num_records_bytes):
-            typed = fx.PointerType.get(
-                elem.ir_type,
-                address_space=fx.AddressSpace.Global,
-                alignment=_REDUCE_VEC * elem.width // 8,
-            )
-            buf = fx.rocdl.make_buffer_tensor(
-                fx.Tensor(
-                    fx.make_view(
-                        fx.inttoptr(typed, fx.Int64(fx.ptrtoint(ptr))),
-                        fx.make_layout(1 << 30, 1),
-                    )
-                ),
-                max_size=False,
-                num_records_bytes=num_records_bytes,
-            )
-            return fx.logical_divide(buf, frag_layout)
-
-        in_t = _tiled(tmp, Float32, fx.Int64(slab_dw_i) * fx.Int64(split_k) * 4)
-        if const_expr(strided):
-            # Dwords from the first output element to one past the last.
-            out_span_dw = (n_out_dw_i // row_dw_i - 1) * ldc_dw_i + row_dw_i
-        else:
-            out_span_dw = n_out_dw_i
-        out_t = _tiled(out, out_elem, fx.Int64(out_span_dw) * 4)
-        in_copy = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), Float32)  # 2 x f32
-        out_copy = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), out_elem)  # 2 x 16b
-
+        vt = fx.Int64(fx.block_idx.x) * _REDUCE_BLOCK + fx.Int64(fx.thread_idx.x)
         if vt < n_out_dw_i:
-            acc = fx.full(_REDUCE_VEC, 0.0, Float32)
+            tmp_addr = fx.Int64(fx.ptrtoint(tmp))
+            out_addr = fx.Int64(fx.ptrtoint(out))
+            acc = Vec.from_elements([fx.Float32(0.0), fx.Float32(0.0)], Float32)
             for sk in range_constexpr(split_k):
-                frag = fx.make_rmem_tensor(frag_layout, Float32)
-                fx.copy_atom_call(
-                    in_copy,
-                    fx.slice(in_t, (None, vt + fx.Int32(sk) * slab_frags)),
-                    frag,
+                src = _wide_ptr(
+                    tmp_addr,
+                    T.f32,
+                    8,
+                    (fx.Int64(sk) * slab_dw_i + vt * _REDUCE_VEC) * 4,
                 )
-                acc = acc + frag.load()
-            out_frag = fx.make_rmem_tensor(frag_layout, out_elem)
-            out_frag.store(acc.to(out_elem))
+                acc = acc + Vec(fx.ptr_load(src, result_type=T.vec(2, T.f32)))
+            out_vec = acc.to(out_elem)
             if const_expr(strided):
-                out_vt = vt + (vt // row_dw_i) * (ldc_dw_i - row_dw_i)
+                row = vt // fx.Int64(row_dw_i)
+                out_vt = vt + row * fx.Int64(ldc_dw_i - row_dw_i)
             else:
                 out_vt = vt
-            fx.copy_atom_call(out_copy, out_frag, fx.slice(out_t, (None, out_vt)))
+            dst = _wide_ptr(
+                out_addr,
+                out_elem.ir_type,
+                4,
+                out_vt * 4,
+            )
+            fx.ptr_store(out_vec.ir_value(), dst)
 
-    gx = (n_out_dw + (_REDUCE_BLOCK - 1)) // _REDUCE_BLOCK
+    gx = fx.Int32((n_out_dw + (_REDUCE_BLOCK - 1)) // _REDUCE_BLOCK)
     reduce_kernel(arg_tmp, arg_out, n_out_dw, slab_stride_dw, row_dw, ldc_dw).launch(
         grid=(gx, 1, 1), block=(_REDUCE_BLOCK, 1, 1), stream=stream
     )

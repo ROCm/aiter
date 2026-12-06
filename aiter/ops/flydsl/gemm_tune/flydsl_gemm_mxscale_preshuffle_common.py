@@ -534,7 +534,6 @@ _XCD_SWIZZLE_8WAVE = (0, 4, 8)
 # K-splits of the last wave's tiles (_ns): timed only for shapes whose 256x256
 # tiles overrun the CUs by a partial wave that the split still fits in.
 _N_SPLIT_8WAVE = (2, 3, 4)
-_I32_MAX = 2**31
 
 
 @dataclass
@@ -572,12 +571,8 @@ def _fits_tail_split(
 def fits_shape_8wave(
     ki: EightWaveKernelInstance, M: int, N: int, K: int, w_scale_block: str = "1x32"
 ) -> bool:
-    """M and N may be ragged (buffer-descriptor OOB + the kernel's column
-    guard); K must hold whole 256-K scale pairs; the buffer descriptors index
-    in 32 bits (C is bf16, so its byte count doubles)."""
+    """M and N may be ragged; every descriptor is rebased to one 256x256 tile."""
     if M <= 0 or N % 16 != 0 or K <= 0 or K % K_ALIGN_8WAVE != 0:
-        return False
-    if M * N * 2 >= _I32_MAX or M * K >= _I32_MAX or N * K >= _I32_MAX:
         return False
     return _fits_tail_split(ki, M, N, K, w_scale_block)
 
