@@ -394,24 +394,37 @@ def get_2stage_cfgs(
                 cfg_2stages.loc[bad, "gfx"] = cfg_2stages.loc[bad, "cu_num"].map(
                     gfx_from_cu_num
                 )
-        cfg_2stages = cfg_2stages.set_index(
-            [
-                "gfx",
-                "cu_num",
-                "token",
-                "model_dim",
-                "inter_dim",
-                "expert",
-                "topk",
-                "act_type",
-                "dtype",
-                "q_dtype_a",
-                "q_dtype_w",
-                "q_type",
-                "use_g1u1",
-                "doweight_stage1",
-            ]
-        ).to_dict("index")
+        index_cols = [
+            "gfx",
+            "cu_num",
+            "token",
+            "model_dim",
+            "inter_dim",
+            "expert",
+            "topk",
+            "act_type",
+            "dtype",
+            "q_dtype_a",
+            "q_dtype_w",
+            "q_type",
+            "use_g1u1",
+            "doweight_stage1",
+        ]
+        # This path launches CK / ASM stage kernels only. A row tagged
+        # `flydsl_fallback` is the CK / ASM row that a whole-MoE FlyDSL row of
+        # the same key replaced: read the table as it was before those FlyDSL
+        # rows, and skip any other row that names a whole-MoE implementation.
+        if "_tag" in cfg_2stages.columns:
+            is_replaced = cfg_2stages["_tag"].fillna("") == "flydsl_fallback"
+            if is_replaced.any():
+                keys = pd.MultiIndex.from_frame(cfg_2stages[index_cols])
+                cfg_2stages = cfg_2stages[
+                    is_replaced | ~keys.isin(keys[is_replaced])
+                ].copy()
+                cfg_2stages.loc[is_replaced, "_tag"] = float("nan")
+        is_whole_moe = cfg_2stages["kernelName1"].astype(str).str.startswith("impl__")
+        cfg_2stages = cfg_2stages[~is_whole_moe]
+        cfg_2stages = cfg_2stages.set_index(index_cols).to_dict("index")
         return cfg_2stages
 
     global cfg_2stages
