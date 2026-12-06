@@ -456,6 +456,7 @@ def _opus_sparse_prefill_v4(
     softmax_scale,
     out,
     num_kv_splits=None,
+    kv_dma_layout=False,
 ):
     if q_nope.dtype != unified_kv_nope.dtype or q_nope.dtype != kv_nope.dtype:
         raise RuntimeError(
@@ -470,9 +471,16 @@ def _opus_sparse_prefill_v4(
         )
     gfx = get_gfx_runtime()
     fwd = _opus_fwd(gfx, *kernels)
+    if kv_dma_layout and gfx != "gfx950":
+        raise RuntimeError(f"kv_dma_layout=True requires gfx950, got {gfx}")
     if q_rope.dtype != torch.bfloat16:
         raise RuntimeError(f"q_rope must be bf16, got {q_rope.dtype}")
     n, h, _ = q_nope.shape
+    if kv_dma_layout and h > 32:
+        raise RuntimeError(
+            "kv_dma_layout=True requires H <= 32 (only the 16mx1_16nx4 tile "
+            f"implements the DMA path; 32mx4_32nx1 has no DMA variant), got H={h}"
+        )
     out = _out_bf16(n, h, q_nope.device, out)
     args = (
         q_nope,
@@ -490,12 +498,17 @@ def _opus_sparse_prefill_v4(
     nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
     fit = _opus_split_fit(gfx, "v4_a8w8", h)
     num_kv_splits = _kv_splits(num_kv_splits, fit, n, h, nnz)
-    fwd(
-        *args,
-        out,
-        float(softmax_scale),
-        *_split_args(n, num_kv_splits, h, q_nope.device),
-    )
+    split_args = _split_args(n, num_kv_splits, h, q_nope.device)
+    if kv_dma_layout:
+        fwd(
+            *args,
+            out,
+            float(softmax_scale),
+            *(split_args or (1, None, None, None)),
+            True,
+        )
+    else:
+        fwd(*args, out, float(softmax_scale), *split_args)
     return out
 
 
@@ -1004,6 +1017,7 @@ def _mla_sparse_prefill_v4_fake(
     out: torch.Tensor | None = None,
     num_kv_splits: int | None = None,
     backend: str | None = None,
+    kv_dma_layout: bool = False,
 ) -> torch.Tensor:
     if out is not None:
         return out
@@ -1090,9 +1104,37 @@ def mla_sparse_prefill_v4(
     out: torch.Tensor | None = None,
     num_kv_splits: int | None = None,
     backend: str | None = None,
+    kv_dma_layout: bool = False,
 ) -> torch.Tensor:
     """MLA sparse prefill over the v4 layout: NoPE rows holding their own E8M0
     scales, plus bf16 RoPE. Supported NoPE dtypes: fp8.
+
+    By default (``kv_dma_layout=False``), the opus kernel consumes the served
+    MXFP8 layout directly and preserves arbitrary E8M0 scales. Callers whose KV
+    caches are already in the bounded unit-scale DMA layout (one 512 B fp8 row
+    per position: NoPE at scale 2^0 in ``[0, 448)``, fp8 RoPE in ``[448, 512)``,
+    as emitted by
+    :func:`aiter.ops.triton.attention.mla_v4_kv_rescale.to_dma_kv_layout` or an
+    upstream KV writer) can opt in via ``kv_dma_layout=True``. QK^T takes its
+    RoPE in bf16 from ``q_rope`` and ``unified_kv_rope`` / ``kv_rope``, so
+    those must hold the rows' real RoPE; the rows' fp8 RoPE feeds only P*V.
+
+    Accuracy, range, and performance contract for ``kv_dma_layout=True`` (not
+    runtime-checked by the kernel):
+
+    * KV values must lie in e4m3's finite range ``[-448, 448]`` (larger
+      magnitudes saturate).
+    * Magnitudes below ``2^-9`` flush to zero because the scale is fixed at
+      ``2^0`` instead of keeping a per-32-element E8M0 exponent.
+    * The output's RoPE columns (``[448, 512)``) carry the e4m3 rounding of V's
+      RoPE, and attention probabilities ``P`` are rounded to e4m3 before
+      ``P * V``.
+    * Supported only for ``H <= 32`` on ``gfx950`` (raises ``RuntimeError``
+      for ``H > 32``): only the ``16mx1_16nx4`` tile (16 heads per workgroup)
+      implements the DMA path; ``32mx4_32nx1`` has no DMA variant enabled, and
+      above 32 heads re-reading keys per 16-head block regresses relative to
+      the served ``32mx4_32nx1`` tile. For highly clustered/L2-resident key
+      selections, ``kv_dma_layout=False`` can also match or beat the DMA path.
 
     Args:
       q_nope:            ``[T, H, 512]`` NoPE (fp8: 448 values, 14 E8M0 scales, pad).
@@ -1113,7 +1155,14 @@ def mla_sparse_prefill_v4(
       out:               Optional ``[T, H, 512]`` bf16 output; allocated if ``None``.
       num_kv_splits:     as in :func:`mla_sparse_prefill` (opus only).
       backend:           ``"asm"``, ``"opus"`` or ``None``. Enabled plugins are
-        tried first only with ``None``; they do not receive this native pin.
+        tried first only with ``None`` (and ``kv_dma_layout=False``); they do
+        not receive this native pin.
+      kv_dma_layout:     opt-in flag indicating the KV caches are in the
+        unit-scale DMA layout (``[-448, 448]`` range, ``< 2^-9`` flushed to 0,
+        e4m3 V RoPE and e4m3 ``P``; requires ``H <= 32`` on ``gfx950`` since
+        only ``16mx1_16nx4`` implements the DMA path). Raises RuntimeError when
+        the selected backend, arch, or head count does not support the DMA
+        path.
 
     Returns:
       ``out``.
@@ -1134,13 +1183,15 @@ def mla_sparse_prefill_v4(
         softmax_scale,
         out,
     )
-    if backend is None:
+    if backend is None and not kv_dma_layout:
         return _mla_sparse_prefill_v4_routed(*args, num_kv_splits)
     if backend == "asm":
+        if kv_dma_layout:
+            raise RuntimeError("the asm backend does not support kv_dma_layout=True")
         if num_kv_splits not in (None, 1):
             raise RuntimeError("the asm backend has no split-K")
         return _asm_sparse_prefill_v4(*args)
-    return _opus_sparse_prefill_v4(*args, num_kv_splits)
+    return _opus_sparse_prefill_v4(*args, num_kv_splits, kv_dma_layout=kv_dma_layout)
 
 
 def _mla_sparse_prefill_v41_fake(
