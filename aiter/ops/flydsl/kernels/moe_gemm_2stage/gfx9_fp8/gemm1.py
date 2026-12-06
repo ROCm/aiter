@@ -38,6 +38,7 @@ def compile_moe_gemm1(
     has_num_local_tokens=False,
     mul_routed_weight=False,
     fuse_quant=False,
+    weight_nt=False,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -57,6 +58,14 @@ def compile_moe_gemm1(
     assert not has_num_local_tokens or alg == "batch1"
     # batch1 takes the routing weights where it otherwise takes the output to clear.
     assert not (mul_routed_weight and fused_down_clear)
+    # weight_nt: each expert's weights are read once per call (few rows per
+    # expert), so the prefill Gate/Up loads them non-temporally (cache_modifier
+    # 2) and issues its first weight tile before it reads the routing and the
+    # block scales; the block-scaled batch-1 Gate/Up loads them non-temporally.
+    assert not weight_nt or alg == "prefill_1x4" or (
+        alg == "batch1" and weight_quant_type == "per_1x128"
+    ), "weight_nt is a prefill or block-scaled batch-1 option"
+    w_cache_modifier = 2 if weight_nt else 0
 
     if alg == "splitk":
         assert (
@@ -413,6 +422,55 @@ def compile_moe_gemm1(
         )
         return mma_atom, tiled_mma
 
+    def gemm_1x4_weights(
+        TILE_N,
+        TILE_K,
+        blk_n,
+        arg_p_weight,
+        tid,
+        issue=False,
+        b_tensor=None,
+        tiled_mma=None,
+        buf_cp_atom_r=None,
+    ):
+        """gemm_1x4's weight views and register buffers. With ``issue`` the
+        first weight tile is loaded here, ahead of the caller's other loads.
+        gemm_1x4 passes its own buffer tensor, MMA and copy atom, so a config
+        without weight_nt builds the same IR in the same order as before."""
+        contiguous_n = TILE_N // 2
+        if b_tensor is None:
+            b_tensor = fx.rocdl.make_buffer_tensor(arg_p_weight, max_size=False)
+        if tiled_mma is None:
+            _, tiled_mma = _make_1x4_tiled_mma()
+        if buf_cp_atom_r is None:
+            buf_cp_atom_r = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), weight_dtype)
+        bl_tile = fx.flat_divide(b_tensor, fx.make_tile(contiguous_n, TILE_K))[
+            None, None, blk_n * 2 + 0, None
+        ]
+        br_tile = fx.flat_divide(b_tensor, fx.make_tile(contiguous_n, TILE_K))[
+            None, None, blk_n * 2 + 1, None
+        ]
+        b_g2r = fx.make_tiled_copy_A(buf_cp_atom_r, tiled_mma).get_slice(tid)
+        bl_g2r = b_g2r.partition_S(bl_tile)
+        br_g2r = b_g2r.partition_S(br_tile)
+        bl_frag_st = [
+            tiled_mma.make_fragment_A(bl_tile[None, None, 0]),
+            tiled_mma.make_fragment_A(bl_tile[None, None, 0]),
+        ]
+        br_frag_st = [
+            tiled_mma.make_fragment_A(br_tile[None, None, 0]),
+            tiled_mma.make_fragment_A(br_tile[None, None, 0]),
+        ]
+        bl_ret_st = [b_g2r.retile(bl_frag_st[0]), b_g2r.retile(bl_frag_st[1])]
+        br_ret_st = [b_g2r.retile(br_frag_st[0]), b_g2r.retile(br_frag_st[1])]
+        if issue:
+            buf_cp_atom_b = fx.make_copy_atom(
+                fx.rocdl.BufferCopy128b(w_cache_modifier), weight_dtype
+            )
+            fx.copy(buf_cp_atom_b, bl_g2r[None, None, None, fx.Int32(0)], bl_ret_st[0])
+            fx.copy(buf_cp_atom_b, br_g2r[None, None, None, fx.Int32(0)], br_ret_st[0])
+        return bl_g2r, br_g2r, bl_frag_st, br_frag_st, bl_ret_st, br_ret_st
+
     @flyc.jit
     def gemm_1x4(
         TILE_M,
@@ -423,12 +481,16 @@ def compile_moe_gemm1(
         arg_p_weight: fx.Tensor,
         lds,
         block_scales=None,
+        weights=None,
     ):
         tid = gpu.thread_idx.x
         contiguous_n = TILE_N // 2
 
         a_tensor = fx.rocdl.make_buffer_tensor(arg_p_input, max_size=False)
-        b_tensor = fx.rocdl.make_buffer_tensor(arg_p_weight, max_size=False)
+        # The caller may have loaded the first weight tile already.
+        weights_issued = weights is not None
+        if const_expr(not weights_issued):
+            b_tensor = fx.rocdl.make_buffer_tensor(arg_p_weight, max_size=False)
 
         mma_atom, tiled_mma = _make_1x4_tiled_mma()
 
@@ -440,6 +502,11 @@ def compile_moe_gemm1(
             None, None, 0, None
         ]
         buf_cp_atom_r = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), weight_dtype)
+        buf_cp_atom_b = (
+            fx.make_copy_atom(fx.rocdl.BufferCopy128b(w_cache_modifier), weight_dtype)
+            if const_expr(weight_nt)
+            else buf_cp_atom_r
+        )
         _val_per_thr = 8 if const_expr(weight_dtype == fx.BFloat16) else 16
         _thrs_k = TILE_K // _val_per_thr
         _thrs_m = 256 // _thrs_k
@@ -513,25 +580,18 @@ def compile_moe_gemm1(
             fx.make_tiled_copy_B(uni_cp_atom, tiled_mma).get_slice(tid).retile(a_frag)
         )
 
-        bl_tile = fx.flat_divide(b_tensor, fx.make_tile(contiguous_n, TILE_K))[
-            None, None, blk_n * 2 + 0, None
-        ]
-        br_tile = fx.flat_divide(b_tensor, fx.make_tile(contiguous_n, TILE_K))[
-            None, None, blk_n * 2 + 1, None
-        ]
-        b_g2r = fx.make_tiled_copy_A(buf_cp_atom_r, tiled_mma).get_slice(tid)
-        bl_g2r = b_g2r.partition_S(bl_tile)
-        br_g2r = b_g2r.partition_S(br_tile)
-        bl_frag_st = [
-            tiled_mma.make_fragment_A(bl_tile[None, None, 0]),
-            tiled_mma.make_fragment_A(bl_tile[None, None, 0]),
-        ]
-        br_frag_st = [
-            tiled_mma.make_fragment_A(br_tile[None, None, 0]),
-            tiled_mma.make_fragment_A(br_tile[None, None, 0]),
-        ]
-        bl_ret_st = [b_g2r.retile(bl_frag_st[0]), b_g2r.retile(bl_frag_st[1])]
-        br_ret_st = [b_g2r.retile(br_frag_st[0]), b_g2r.retile(br_frag_st[1])]
+        if const_expr(not weights_issued):
+            weights = gemm_1x4_weights(
+                TILE_N,
+                TILE_K,
+                blk_n,
+                arg_p_weight,
+                tid,
+                b_tensor=b_tensor,
+                tiled_mma=tiled_mma,
+                buf_cp_atom_r=buf_cp_atom_r,
+            )
+        bl_g2r, br_g2r, bl_frag_st, br_frag_st, bl_ret_st, br_ret_st = weights
 
         c_fake_buf = fx.rocdl.make_buffer_tensor(
             fx.make_view(
@@ -662,10 +722,10 @@ def compile_moe_gemm1(
                     load_block_factors(k_next, scale_st[write_i])
                 a_idx.copy(buf_cp_atom_r, k_next, a_cp_frag)
                 fx.copy(
-                    buf_cp_atom_r, bl_g2r[None, None, None, k_next], bl_ret_st[write_i]
+                    buf_cp_atom_b, bl_g2r[None, None, None, k_next], bl_ret_st[write_i]
                 )
                 fx.copy(
-                    buf_cp_atom_r, br_g2r[None, None, None, k_next], br_ret_st[write_i]
+                    buf_cp_atom_b, br_g2r[None, None, None, k_next], br_ret_st[write_i]
                 )
             for ki in range_constexpr(k_iters):
                 if const_expr(
@@ -703,8 +763,13 @@ def compile_moe_gemm1(
             gpu.barrier()
 
         a_idx.copy(buf_cp_atom_r, fx.Int32(0), a_cp_frag)
-        fx.copy(buf_cp_atom_r, bl_g2r[None, None, None, fx.Int32(0)], bl_ret_st[0])
-        fx.copy(buf_cp_atom_r, br_g2r[None, None, None, fx.Int32(0)], br_ret_st[0])
+        if const_expr(not weights_issued):
+            fx.copy(
+                buf_cp_atom_b, bl_g2r[None, None, None, fx.Int32(0)], bl_ret_st[0]
+            )
+            fx.copy(
+                buf_cp_atom_b, br_g2r[None, None, None, fx.Int32(0)], br_ret_st[0]
+            )
         rocdl.s_waitcnt(vmcnt=0)
         fx.copy(uni_cp_atom, a_cp_frag_retile, a_lds_w[0])
         gpu.barrier()
@@ -1013,6 +1078,7 @@ def compile_moe_gemm1(
                 splitk_waves=4,
                 a_with_index=False,
                 block_scale=block_scale,
+                weight_nt=weight_nt,
             )
 
             route_weight = None
@@ -1129,6 +1195,13 @@ def compile_moe_gemm1(
 
             contiguous_n = BLOCK_TILE_SIZE_N // 2
             arg_p_weight = _make_gateup_weight_view(p_weight, expert_id, contiguous_n)
+            weights = None
+            if const_expr(weight_nt):
+                # The first weight tile needs the expert only: load it while
+                # the routing and the block scales are read.
+                weights = gemm_1x4_weights(
+                    BLOCK_TILE_SIZE_N, TILE_K, blk_n, arg_p_weight, tid, issue=True
+                )
 
             sorted_ids_buf = fx.rocdl.make_buffer_tensor(
                 arg_p_sorted_ids, max_size=False
@@ -1309,6 +1382,7 @@ def compile_moe_gemm1(
                 arg_p_weight,
                 lds,
                 block_scales=block_scales,
+                weights=weights,
             )
 
             if const_expr(weight_dtype != fx.BFloat16):
