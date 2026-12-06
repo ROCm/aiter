@@ -2563,46 +2563,64 @@ class MoeStage2Inputs:
 
 
 def _stage2_override_kind(stage2: Callable) -> str | None:
-    """Return "v1" or "v2" if ``stage2`` is a FlyDSL MXFP4 kernel that
-    supports per-slot output and replaced operands, else None."""
+    """Return "v1", "v2" or "mxmoe_v2" if ``stage2`` is a FlyDSL MXFP4 kernel
+    that supports per-slot output and replaced operands, else None.
+    "mxmoe_v2" is the MXMOE front-end with a FlyDSL v2 GEMM2 behind it."""
     func = getattr(stage2, "func", stage2)
-    kernel_name = getattr(stage2, "keywords", {}).get("kernelName", "")
+    keywords = getattr(stage2, "keywords", {})
     if func is _flydsl_stage2_wrapper:
-        params = _get_flydsl_moe_kernels().get_flydsl_kernel_params(kernel_name)
+        params = _get_flydsl_moe_kernels().get_flydsl_kernel_params(
+            keywords.get("kernelName", "")
+        )
         fp4 = params is not None and params["a_dtype"] == params["b_dtype"] == "fp4"
         return "v1" if fp4 else None
-    if func is _flydsl_v2_stage2_wrapper:
-        cfg = parse_flydsl_v2_gemm2_kernel(kernel_name)
+    if func is _flydsl_v2_stage2_wrapper or func is _mxfp4_a4w4_stage2_fw:
+        mxmoe = func is _mxfp4_a4w4_stage2_fw
+        cfg = parse_flydsl_v2_gemm2_kernel(
+            keywords.get("kernelName2" if mxmoe else "kernelName", "")
+        )
         fp4 = cfg is not None and cfg["a_dtype"] == cfg["b_dtype"] == "fp4"
-        return "v2" if fp4 and cfg["epilog"] != "scatter" else None
+        if not fp4 or cfg["epilog"] == "scatter":
+            return None
+        return "mxmoe_v2" if mxmoe else "v2"
     return None
 
 
-def supports_stage2_overrides(metadata: "MOEMetadata") -> bool:
+def supports_stage2_overrides(
+    metadata: "MOEMetadata | MoeStage2Inputs",
+) -> bool:
     """Whether ``fused_moe_run_stage2`` supports ``per_slot`` and replaced
-    operands for ``metadata`` (from ``get_2stage_cfgs``). Nothing is run."""
+    operands for ``metadata`` (from ``get_2stage_cfgs``) or for the inputs
+    from ``fused_moe_prepare_stage2``. Nothing is run."""
+    if isinstance(metadata, MoeStage2Inputs):
+        return _captured_stage2_supports_overrides(metadata)
     if (
         metadata.run_1stage
         or metadata.full_impl is not None
         or metadata.stage2 is None
-        or metadata.output_aux
         or metadata.stage2_has_bias
         # Split-K stage1 leaves the intermediate unquantized.
         or metadata.ksplit > 1
     ):
         return False
-    return _stage2_override_kind(metadata.stage2) is not None
+    kind = _stage2_override_kind(metadata.stage2)
+    # The MXMOE front-end always sorts with the aux outputs; only the scatter
+    # epilogue, which no kind takes, reads them.
+    if metadata.output_aux and kind != "mxmoe_v2":
+        return False
+    return kind is not None
 
 
 def _captured_stage2_supports_overrides(inputs: "MoeStage2Inputs") -> bool:
     """``supports_stage2_overrides`` for a captured stage2: split-K leaves
     ``a2_scale`` None, and a stage2 bias or the aux sort is in the kwargs."""
     kwargs = inputs._kwargs
+    kind = _stage2_override_kind(inputs._stage2)
     return (
-        _stage2_override_kind(inputs._stage2) is not None
+        kind is not None
         and inputs.a2_scale is not None
         and kwargs.get("bias2") is None
-        and kwargs.get("reverse_sorted") is None
+        and (kwargs.get("reverse_sorted") is None or kind == "mxmoe_v2")
     )
 
 
@@ -2866,13 +2884,18 @@ def fused_moe_run_stage2(
         _check_stage2_operands(inputs, w2, w2_scale, a2, a2_scale)
         if w2_scale is not None:
             kwargs["w2_scale"] = w2_scale.view(dtypes.fp8_e8m0)
-        # v2 takes the GEMM shape from its config, v1 from the operands.
+        # v2 takes the GEMM shape from its config, v1 from the operands, the
+        # MXMOE front-end from w2 and (the intermediate width) w1.
         config = getattr(stage2, "keywords", {})
         if w2 is not None and "model_dim" in config:
             kwargs["model_dim"] = w2.shape[1]
         if a2 is not None and "inter_dim" in config:
             kwargs["inter_dim"] = _scaled_dim(
                 config["inter_dim"], a2.shape[-1], inputs.a2.shape[-1]
+            )
+        elif a2 is not None and _stage2_override_kind(stage2) == "mxmoe_v2":
+            kwargs["inter_dim"] = _scaled_dim(
+                w1.shape[1] // 2, a2.shape[-1], inputs.a2.shape[-1]
             )
     token_num, dtype, device = moe_buf.shape[0], moe_buf.dtype, moe_buf.device
     model_dim = w2_.shape[1]
