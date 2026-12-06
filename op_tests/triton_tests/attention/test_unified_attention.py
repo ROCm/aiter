@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import importlib
 import os
 import random
 import sys
@@ -21,6 +22,7 @@ from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.shuffle import shuffle_scale_batched, shuffle_weight
 from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
+    _get_unified_attention_config_cached,
     get_unified_attention_config,
 )
 from aiter.test_common import checkAllclose
@@ -1240,6 +1242,129 @@ def test_triton_unified_attn_sw_split_no_sinks(seq_lens, num_heads, block_size):
         v_descale=None,
     )
     torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.fixture
+def unified_attention_profile(request, monkeypatch):
+    monkeypatch.setenv("AITER_UNIFIED_ATTENTION_PROFILE", request.param)
+    _get_unified_attention_config_cached.cache_clear()
+    yield request.param
+    _get_unified_attention_config_cached.cache_clear()
+
+
+# Long-window GQA shapes with 16-token pages: head 64 GQA 8 with a 2047-key window,
+# head 256 GQA 2 with a 1024-key window and head 512 GQA 8, as prefill chunks
+# (2D) and as decode batches (2D with a window, 3D split-KV without).
+@pytest.mark.parametrize(
+    "seq_lens, num_heads, head_size, sliding_window",
+    [
+        ([(2048, 6144), (1, 4096), (1, 3000)], (16, 2), 64, None),
+        ([(256, 512)], (16, 2), 128, None),
+        ([(256, 512)], (16, 2), 128, 128),
+        ([(512, 4096), (1, 4096), (1, 3000)], (16, 2), 64, None),
+        ([(512, 4096), (300, 2500)], (16, 2), 64, 2047),
+        ([(1, 4096)] * 8, (16, 2), 64, None),
+        ([(1, 4096)] * 8, (16, 2), 64, 2047),
+        ([(512, 4096)], (16, 2), 512, None),
+        ([(1, 4096)] * 4, (16, 2), 512, None),
+        ([(512, 4096), (300, 2500)], (16, 8), 256, 1024),
+        ([(1, 4096)] * 8, (16, 8), 256, 1024),
+    ],
+)
+@pytest.mark.parametrize(
+    "unified_attention_profile", ["", "gemma4_muse"], indirect=True
+)
+@pytest.mark.parametrize("shuffled_kv_cache", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, e4m3_dtype])
+@torch.inference_mode()
+def test_triton_unified_attn_long_window_gqa(
+    seq_lens,
+    num_heads,
+    head_size,
+    sliding_window,
+    unified_attention_profile,
+    shuffled_kv_cache,
+    dtype,
+    monkeypatch,
+):
+    if DEVICE_ARCH != "gfx942":
+        pytest.skip("gfx942 profile regression")
+    module = importlib.import_module("aiter.ops.triton.attention.unified_attention")
+    selected = []
+
+    def record_config(op, params, *args, **kwargs):
+        config = get_unified_attention_config(op, params, *args, **kwargs)
+        selected.append((op, config))
+        return config
+
+    monkeypatch.setattr(module, "get_unified_attention_config", record_config)
+    block_size = 32 if shuffled_kv_cache and dtype == e4m3_dtype else 16
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [kv for _, kv in seq_lens]
+    (
+        q,
+        k_ref,
+        v_ref,
+        k,
+        v,
+        _,
+        out,
+        cu_q,
+        kv_lens_t,
+        max_q,
+        max_k,
+        scale,
+        window,
+        table,
+    ) = generate_data(
+        seq_lens,
+        num_blocks=len(seq_lens) * -(-max(kv_lens) // block_size),
+        block_size=block_size,
+        head_size=head_size,
+        num_heads=num_heads,
+        sliding_window=sliding_window,
+        q_dtype=dtype,
+        kv_dtype=dtype,
+        shuffled_kv_cache=shuffled_kv_cache,
+        use_q_descale=False,
+        use_kv_descale=False,
+    )[
+        :14
+    ]
+    ref = ref_paged_attn(
+        q, k_ref, v_ref, query_lens, kv_lens, table, scale, dtype, sliding_window
+    ).float()
+
+    unified_attention(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max_q,
+        seqused_k=kv_lens_t,
+        max_seqlen_k=max_k,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window,
+        block_table=table,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="triton",
+        shuffled_kv_cache=shuffled_kv_cache,
+    )
+    atol, rtol = (1.5e-1, 1.5e-1) if dtype == e4m3_dtype else (1.5e-2, 1e-2)
+    torch.testing.assert_close(out.float(), ref, atol=atol, rtol=rtol)
+
+    assert selected, "The wrapper must load the selected profile"
+    if shuffled_kv_cache:
+        assert all(
+            not config.get("SPLIT_UNMASKED_LOOP", False)
+            for op, config in selected
+            if op == "attn_2d"
+        )
 
 
 @pytest.mark.parametrize(
