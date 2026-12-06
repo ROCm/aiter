@@ -3,9 +3,53 @@
 
 """Route unified attention between FlyDSL and Triton/Gluon backends."""
 
+import functools
 import os
 
 import torch
+
+# Causal packed-GQA calls (group 4/8/16) launch one workgroup per KV head and
+# 128 // group query rows, with no KV split. Below this many workgroups per CU
+# the Triton/Gluon kernel is faster (gfx950: 1.02-2.6x slower below it, mostly
+# 0.70-0.90x at or above it).
+_FLYDSL_MIN_WGS_PER_CU = 2
+_FLYDSL_PACKED_GROUPS = (4, 8, 16)
+_FLYDSL_BLOCK_M = 128
+
+
+@functools.lru_cache(maxsize=16)
+def _device_info(index: int) -> tuple[str, int]:
+    props = torch.cuda.get_device_properties(index)
+    return props.gcnArchName.split(":")[0], int(props.multi_processor_count)
+
+
+def _flydsl_auto_worthwhile(q, k, causal, max_seqlen_q, seqused_k) -> bool:
+    """Host-only pre-check for auto routing, before FlyDSL's import and full gate.
+
+    FlyDSL serves only fp8 e4m3fn on gfx950, so every other call skips it here.
+    Non-causal calls have no Triton/Gluon path and always try FlyDSL; causal
+    decode follows AITER_UNIFIED_ATTN_PA_DECODE instead of the occupancy rule.
+    """
+    if not q.is_cuda or q.dtype != torch.float8_e4m3fn or q.dim() != 3:
+        return False
+    arch, num_cu = _device_info(q.device.index)
+    if arch != "gfx950":
+        return False
+    if not causal or max_seqlen_q == 1:
+        return True
+    # FlyDSL's gate declines a causal batch that may hold decode rows: one
+    # length-1 row caps the total at (B - 1) * max_seqlen_q + 1.
+    num_seqs = seqused_k.shape[0]
+    if num_seqs > 1 and q.shape[0] <= (num_seqs - 1) * max_seqlen_q + 1:
+        return False
+    num_kv_heads = k.shape[1] if k.dim() == 5 else k.shape[2]
+    if num_kv_heads <= 0 or q.shape[1] % num_kv_heads:
+        return True  # the FlyDSL gate declines it
+    group = q.shape[1] // num_kv_heads
+    if group not in _FLYDSL_PACKED_GROUPS:
+        return True
+    wgs = num_kv_heads * -(-q.shape[0] // (_FLYDSL_BLOCK_M // group))
+    return wgs >= _FLYDSL_MIN_WGS_PER_CU * num_cu
 
 
 def _pa_decode_env() -> bool | None:
@@ -69,7 +113,8 @@ def unified_attention(
 
     ``backend=None`` tries FlyDSL then Triton/Gluon, except that causal decode
     (max_seqlen_q == 1) goes straight to Triton/Gluon unless
-    AITER_UNIFIED_ATTN_PA_DECODE=1; explicit ``"flydsl"`` raises RuntimeError when
+    AITER_UNIFIED_ATTN_PA_DECODE=1, and so do causal packed-GQA prefills launching
+    fewer than two FlyDSL workgroups per CU; explicit ``"flydsl"`` raises RuntimeError when
     declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
     supports causal attention only. Returns ``out`` written in place; with
     ``skip_reduce`` the fallback may instead return unreduced segment buffers.
@@ -77,7 +122,9 @@ def unified_attention(
     FlyDSL contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
     descales are float32 with one element (0-dim is widened to [1]). Q/out are
     contiguous with equal row stride; the block table is int32 with stride-1
-    last dim; K/V use the exact linear or shuffled layout. AOT covers bf16 and
+    last dim; K/V use the shuffled layout or a linear one whose last dim is
+    contiguous, with K and V sharing 16-byte-aligned page/token/head strides
+    (e.g. K|V packed in one page). AOT covers the dense linear layout, bf16 and
     f16 outputs for Hkv=4 with GQA group 4, 8 and 16 (both cache layouts, causal
     and non-causal; decode calls share the prefill keys). Other shapes JIT-compile
     on first call, and under FLYDSL_RUNTIME_RUN_ONLY=1 raise on a cache miss.
@@ -146,9 +193,14 @@ def unified_attention(
         )
 
     unified_attention_flydsl = None
-    if (backend == "flydsl" or (backend is None and not auto_decode_to_triton)) and (
-        not flydsl_unsupported
-    ):
+    if (
+        backend == "flydsl"
+        or (
+            backend is None
+            and not auto_decode_to_triton
+            and _flydsl_auto_worthwhile(q, k, causal, max_seqlen_q, seqused_k)
+        )
+    ) and not flydsl_unsupported:
         # FlyDSL is absent in AITER_TRITON_ONLY and Windows installs, where this
         # op ran Triton; only an explicit backend="flydsl" may fail on it.
         try:

@@ -162,14 +162,37 @@ def shuffle_kv_cache(
     return key_cache_shuffled, value_cache_shuffled
 
 
+def pack_kv_cache(key_cache, value_cache):
+    """vLLM's ROCM_AITER_UNIFIED_ATTN layout: one [pages, kv_heads, PAGE, 2 * D]
+    buffer with K and V in the two halves of the last dim, passed as strided
+    [pages, PAGE, kv_heads, D] views."""
+    kv = torch.cat((key_cache.view(torch.uint8), value_cache.view(torch.uint8)), -1)
+    kv = kv.transpose(1, 2).contiguous().view(key_cache.dtype)
+    return kv[..., :D].transpose(1, 2), kv[..., D:].transpose(1, 2)
+
+
+LAYOUTS = ("linear", "vectorized", "packed")
+
+
+def apply_layout(case, layout):
+    """Rewrite the case's dense linear K/V pools into ``layout``."""
+    if layout == "vectorized":
+        case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
+    elif layout == "packed":
+        case["k"], case["v"] = pack_kv_cache(case["k"], case["v"])
+    case["shuffled_kv_cache"] = layout == "vectorized"
+
+
 def q8(x):
     return per_tensor_quant(x, quant_dtype=torch.float8_e4m3fn)
 
 
-def make_case(query_lens, kv_lens, dtype, causal=True, seed=3, group=H // HKV):
+def make_case(
+    query_lens, kv_lens, dtype, causal=True, seed=3, group=H // HKV, page=PAGE
+):
     heads = HKV * group
     g = torch.Generator(device="cuda").manual_seed(seed)
-    pages = [max(0, (n + PAGE - 1) // PAGE) for n in kv_lens]
+    pages = [max(0, (n + page - 1) // page) for n in kv_lens]
     n_pages = max(1, sum(pages))
     q, qs = q8(
         torch.randn(
@@ -178,12 +201,12 @@ def make_case(query_lens, kv_lens, dtype, causal=True, seed=3, group=H // HKV):
     )
     k, ks = q8(
         torch.randn(
-            n_pages, PAGE, HKV, D, device="cuda", dtype=dtypes.bf16, generator=g
+            n_pages, page, HKV, D, device="cuda", dtype=dtypes.bf16, generator=g
         )
     )
     v, vs = q8(
         torch.randn(
-            n_pages, PAGE, HKV, D, device="cuda", dtype=dtypes.bf16, generator=g
+            n_pages, page, HKV, D, device="cuda", dtype=dtypes.bf16, generator=g
         )
     )
     perm = torch.randperm(
@@ -316,9 +339,7 @@ def test_prefill(dtype, causal, kind, layout):
         case["out"] = storage[:total]
     # An empty-KV row has no softmax support; the kernel writes zeros there.
     want = torch.nan_to_num(reference(case, query_lens, kv_lens))
-    if layout == "vectorized":
-        case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
-    case["shuffled_kv_cache"] = layout == "vectorized"
+    apply_layout(case, layout)
     call = partial(ua.unified_attention, **case, backend="flydsl")
     ret = measure({"flydsl": call}, case, want, query_lens, kv_lens)
     if kind.startswith("ragged"):
@@ -340,6 +361,44 @@ def test_prefill(dtype, causal, kind, layout):
     return ret
 
 
+# 16- and 32-token pages (vLLM ROCM_AITER_FA's cache) run on the packed body only,
+# so these cases use group 8. Causal batches are uniform in query length (the
+# no-decode proof); KV tails end mid-page.
+GEOMETRY_CASES = {
+    "single": ([777], [2011]),
+    "uniform": ([256, 256], [1000, 3001]),
+}
+
+
+def poison_kv_tails(case, kv_lens):
+    """Fill K and V past each row's last valid token in its last page with fp8 NaN bytes."""
+    page = case["k"].shape[1]
+    for row, n in enumerate(kv_lens):
+        if n % page:
+            pid = int(case["block_table"][row, n // page])
+            for key in ("k", "v"):
+                case[key].view(torch.uint8)[pid, n % page :] = 0x7F
+
+
+@benchmark()
+def test_geometry(dtype, causal, page, kind, layout):
+    query_lens, kv_lens = GEOMETRY_CASES[kind]
+    case = make_case(query_lens, kv_lens, dtype, causal, group=8, page=page)
+    poison_kv_tails(case, kv_lens)
+    want = reference(case, query_lens, kv_lens)
+    apply_layout(case, layout)
+    with spy_backends() as spies:
+        ret = measure(
+            {"flydsl": partial(ua.unified_attention, **case, backend="flydsl")},
+            case,
+            want,
+            query_lens,
+            kv_lens,
+        )
+    assert called(spies) == {"fmha"}, f"page={page}: ran {called(spies)}"
+    return ret
+
+
 _LAYER_GRAPH_CHECKED = set()
 
 
@@ -351,9 +410,7 @@ def test_decode(dtype, depth, layout):
     kv_lens = [depth, max(1, depth // 2 + 3), depth, 65, depth, 1, depth, empty_kv]
     case = make_case(query_lens, kv_lens, dtype)
     want = reference(case, query_lens, kv_lens)
-    if layout == "vectorized":
-        case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
-    case["shuffled_kv_cache"] = layout == "vectorized"
+    apply_layout(case, layout)
     backend = "flydsl" if layout == "vectorized" else None
     name = "flydsl" if layout == "vectorized" else "triton_fallback"
     candidates = {name: partial(ua.unified_attention, **case, backend=backend)}
@@ -367,7 +424,7 @@ def test_decode(dtype, depth, layout):
             if pa_decode_route_live():
                 check_decode_layer_graphs(dtype)
                 check_decode_workspace_growth(dtype)
-    if layout == "linear":
+    if layout != "vectorized":
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             candidates[name]()
@@ -429,9 +486,7 @@ def decode_case(
 ):
     case = make_case(query_lens, kv_lens, dtype, causal=causal, group=group)
     want = reference(case, query_lens, kv_lens) if with_reference else None
-    if layout == "vectorized":
-        case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
-    case["shuffled_kv_cache"] = layout == "vectorized"
+    apply_layout(case, layout)
     return case, want
 
 
@@ -452,7 +507,7 @@ def check_decode_routing(dtype):
     # G2 is not a packed-BN64 group, so it runs the default fmha body.
     for group, env in itertools.product((H // HKV, 2), (None, "1")):
         for causal, backend, layout in itertools.product(
-            (True, False), (None, "flydsl"), ("linear", "vectorized")
+            (True, False), (None, "flydsl"), LAYOUTS
         ):
             if group == 2 and env == "1":
                 continue
@@ -695,6 +750,109 @@ def check_batch_limits(dtype):
         )
 
 
+def check_strided_kv_gate(dtype):
+    """Which linear K/V strides FlyDSL addresses: the dense layout (the AOT keys),
+    vLLM's K|V-packed page, and nothing whose head tile leaves its page."""
+    kernels = _kernels()
+    case, _ = decode_case([5, 9], [64, 80], dtype, True, "linear", with_reference=False)
+    k, v = case["k"], case["v"]
+    strides = partial(kernels._linear_kv_strides, num_kv_heads=HKV, head_size=D)
+    assert strides(k, v) is None
+    pk, pv = pack_kv_cache(k, v)
+    assert strides(pk, pv) == (HKV * PAGE * 2 * D, 2 * D, PAGE * 2 * D)
+    # K and V share one set of compile-time strides.
+    assert strides(pk, v) is False
+    # A head stride that is not a 16-byte multiple.
+    wide = torch.zeros(k.shape[0], PAGE, HKV, D + 8, device=k.device, dtype=k.dtype)
+    assert strides(wide[..., :D], wide[..., :D]) is False
+    # Head-major across pages (vLLM's LHBNC): a head's tile lies pages apart.
+    kv = torch.zeros(HKV, k.shape[0], PAGE, 2 * D, device=k.device, dtype=k.dtype)
+    hk, hv = (kv[..., :D].permute(1, 2, 0, 3), kv[..., D:].permute(1, 2, 0, 3))
+    assert strides(hk, hv) is False
+    try:
+        ua.unified_attention(**dict(case, k=hk, v=hv), backend="flydsl")
+    except RuntimeError as error:
+        assert "does not support this configuration" in str(error)
+    else:
+        raise AssertionError("head-major KV did not decline")
+
+
+def check_subpage_gate(dtype):
+    """16-token pages reach FlyDSL with vLLM ROCM_AITER_FA's inputs
+    (descales broadcast to [num_seqs, num_kv_heads] with expand) and decline what
+    the packed sub-page path cannot run."""
+    kernels = _kernels()
+    query_lens, kv_lens = [256, 256], [1000, 3001]
+
+    def run(case, backend=None):
+        case["out"].fill_(float("nan"))
+        with spy_backends() as spies:
+            ua.unified_attention(**case, backend=backend)
+        return called(spies)
+
+    case = make_case(query_lens, kv_lens, dtype, group=8, page=16)
+    want = reference(case, query_lens, kv_lens)
+    apply_layout(case, "packed")
+    atol = FP8_REL_ERR[dtype] * want.abs().max().item()
+    seqs = len(query_lens)
+    wide = dict(
+        case,
+        k_descale=case["k_descale"].reshape(1, 1).expand(seqs, HKV),
+        v_descale=case["v_descale"].reshape(1, 1).expand(seqs, HKV),
+    )
+    assert run(wide, "flydsl") == {"fmha"}
+    compare(want, wide["out"], atol, "broadcast descales")
+    # One sequence and one KV head: a [1, 1] descale must reach the kernel as [1].
+    unit = torch.ones(1, device="cuda").reshape(1, 1)
+    assert kernels._as_1d_descale(unit.expand(1, 1)).shape == (1,)
+    # One sequence: expand keeps the size-1 axis's nonzero stride.
+    one = make_case([777], [2011], dtype, group=8, page=16)
+    one_want = reference(one, [777], [2011])
+    apply_layout(one, "packed")
+    one.update(
+        k_descale=one["k_descale"].reshape(1, 1).expand(1, HKV),
+        v_descale=one["v_descale"].reshape(1, 1).expand(1, HKV),
+    )
+    assert run(one, "flydsl") == {"fmha"}
+    compare(one_want, one["out"], atol, "broadcast descales, one sequence")
+
+    def declines(case, label):
+        try:
+            run(case, "flydsl")
+        except RuntimeError as error:
+            assert "does not support this configuration" in str(error), label
+        else:
+            raise AssertionError(f"{label} did not decline")
+
+    per_head = dict(case, k_descale=case["k_descale"].reshape(1, 1).repeat(seqs, HKV))
+    declines(per_head, "per-head k descale")
+    g2 = make_case(query_lens, kv_lens, dtype, group=2, page=16)
+    declines(g2, "16-token pages off the packed body")
+
+
+def check_auto_occupancy_guard(dtype):
+    """Auto causal prefill below two FlyDSL workgroups per CU runs Triton; a device
+    it fills and forced FlyDSL run the fmha kernel."""
+    query_lens, kv_lens = [64, 64], [2048, 2048]
+    case, want = decode_case(query_lens, kv_lens, dtype, True, "packed")
+    atol = FP8_REL_ERR[dtype] * want.abs().max().item()
+    wgs = HKV * -(-sum(query_lens) // (128 // (H // HKV)))
+    for num_cu, backend, ran in (
+        (wgs, None, "triton"),
+        (wgs // 2, None, "fmha"),
+        (wgs, "flydsl", "fmha"),
+    ):
+        case["out"].fill_(float("nan"))
+        with (
+            mock.patch.object(ua, "_device_info", return_value=("gfx950", num_cu)),
+            spy_backends() as spies,
+        ):
+            ua.unified_attention(**case, backend=backend)
+        label = f"occupancy guard {wgs} WGs on {num_cu} CUs backend={backend}"
+        assert called(spies) == {ran}, f"{label}: ran {called(spies)}, expected {ran}"
+        compare(want, case["out"], atol, label)
+
+
 def check_bucket_crossings(dtype):
     """Prefill at batch sizes on both sides of each batch_chunks bucket edge. Causal
     batches are uniform (the no-decode proof rejects a ragged one, which has fewer
@@ -710,11 +868,9 @@ def check_bucket_crossings(dtype):
             case = make_case(query_lens, kv_lens, dtype, causal=causal)
             want = reference(case, query_lens, kv_lens)
             atol = FP8_REL_ERR[dtype] * want.abs().max().item()
-            for layout in ("linear", "vectorized"):
+            for layout in LAYOUTS:
                 got = dict(case, out=torch.full_like(case["out"], float("nan")))
-                if layout == "vectorized":
-                    got["k"], got["v"] = shuffle_kv_cache(case["k"], case["v"])
-                got["shuffled_kv_cache"] = layout == "vectorized"
+                apply_layout(got, layout)
                 ua.unified_attention(**got, backend="flydsl")
                 compare(
                     want,
@@ -730,12 +886,10 @@ def check_uniform_capture_ragged_replay(dtype):
     graph with a ragged cu_seqlens_q of the same total must stay correct."""
     kv_lens = [300, 777, 100, 2048]
     capture_lens, replay_lens = [32] * 4, [64, 16, 32, 16]
-    for layout in ("linear", "vectorized"):
+    for layout in LAYOUTS:
         case = make_case(capture_lens, kv_lens, dtype, causal=True)
         linear = dict(case)  # the reference reads the linear pools
-        if layout == "vectorized":
-            case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
-        case["shuffled_kv_cache"] = layout == "vectorized"
+        apply_layout(case, layout)
         call = partial(ua.unified_attention, **case, backend="flydsl")
         call()  # warm the kernel outside capture
         graph = torch.cuda.CUDAGraph()
@@ -979,9 +1133,9 @@ def check_decode_workspace_growth(dtype):
 
 
 @benchmark()
-def test_paged_addressing(pool_blocks, layout):
-    # Shuffling temporarily holds both linear pools and both shuffled pools.
-    required_bytes = (4 if layout == "vectorized" else 2) * pool_blocks * PAGE * HKV * D
+def test_paged_addressing(pool_blocks, layout, page=PAGE):
+    # Shuffling or packing temporarily holds both linear pools and their rewrite.
+    required_bytes = (2 if layout == "linear" else 4) * pool_blocks * page * HKV * D
     free_bytes, _ = torch.cuda.mem_get_info()
     if required_bytes + 256 * 1024**2 > free_bytes:
         aiter.logger.warning(
@@ -992,23 +1146,23 @@ def test_paged_addressing(pool_blocks, layout):
             free_bytes,
         )
         return {"gfx": get_gfx_runtime(), "skipped": "insufficient device memory"}
-    query_lens, kv_lens = [128], [256]
-    original = make_case(query_lens, kv_lens, dtypes.bf16)
+    # Sub-64 pages run on the packed body only (group 8); 250 ends mid-page.
+    query_lens, kv_lens = [128], [256 if page == PAGE else 250]
+    group = H // HKV if page == PAGE else 8
+    original = make_case(query_lens, kv_lens, dtypes.bf16, group=group, page=page)
     want = reference(original, query_lens, kv_lens)
     count = original["k"].shape[0]
     case = dict(original, out=torch.empty_like(original["out"]))
     ids = [pool_blocks - 1 - i for i in range(count)]
     for key in ("k", "v"):
         pool = torch.zeros(
-            pool_blocks, PAGE, HKV, D, device="cuda", dtype=original[key].dtype
+            pool_blocks, page, HKV, D, device="cuda", dtype=original[key].dtype
         )
         for logical, pid in enumerate(ids):
             pool[pid] = original[key][int(original["block_table"][0, logical])]
         case[key] = pool
     case["block_table"] = torch.tensor([ids], device="cuda", dtype=torch.int32)
-    if layout == "vectorized":
-        case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
-    case["shuffled_kv_cache"] = layout == "vectorized"
+    apply_layout(case, layout)
     candidates = {"reversed": partial(ua.unified_attention, **case, backend="flydsl")}
     ret = measure(candidates, case, want, query_lens, kv_lens, atol=0.055)
     return ret
@@ -1046,9 +1200,9 @@ def main():
     parser.add_argument("--decode-depth", type=int, nargs="+", default=[64, 8192])
     parser.add_argument(
         "--layout",
-        choices=["linear", "vectorized"],
+        choices=list(LAYOUTS),
         nargs="+",
-        default=["linear", "vectorized"],
+        default=list(LAYOUTS),
     )
     args = parser.parse_args()
     sweeps = [
@@ -1066,15 +1220,36 @@ def main():
             ],
         ),
         (
+            "geometry",
+            test_geometry,
+            itertools.product(
+                args.dtype,
+                args.causal,
+                (16, 32, 64),
+                list(GEOMETRY_CASES),
+                ("linear", "packed"),
+            ),
+        ),
+        (
             "decode",
             test_decode,
             itertools.product(args.dtype, args.decode_depth, args.layout),
         ),
-        # The 65537-page pool puts page 65536 at byte offset 2**31.
+        # The last of 2**31 / (page * HKV * D) + 1 pages starts at byte offset 2**31;
+        # vLLM's per-layer pools are larger still.
         (
             "paged addressing",
             test_paged_addressing,
-            itertools.product([65535, 65537], args.layout),
+            [
+                (n, lay, PAGE)
+                for n, lay in itertools.product([65535, 65537], args.layout)
+            ]
+            + [
+                (2**31 // (page * HKV * D) + extra, lay, page)
+                for page, extra, lay in itertools.product(
+                    (16, 32), (-1, 1), ("linear", "packed")
+                )
+            ],
         ),
     ]
     for name, fn, parameters in sweeps:
@@ -1087,6 +1262,9 @@ def main():
         check_triton_only_arg_routing(dtype)
         check_noncausal_decline(dtype)
         check_batch_limits(dtype)
+        check_strided_kv_gate(dtype)
+        check_subpage_gate(dtype)
+        check_auto_occupancy_guard(dtype)
         check_bucket_crossings(dtype)
         check_uniform_capture_ragged_replay(dtype)
     aiter.logger.info(
