@@ -199,20 +199,15 @@ def test_tp_route_capacity_rejects_invalid_experts():
             tp_route_bucket_capacity(experts)
 
 
-@benchmark()
-def test_grouped_tp_slot_outputs(tokens):
-    """Exercise the public unweighted-slot mode and the default weighted sum.
+def _exact_experts(experts, hidden, intermediate):
+    """MXFP4 experts whose slot output is exact: (w1, w2, s1, s2, pattern).
 
-    TP4 Muse uses H=4096, I=1024 and top-8. Eight distinct local experts
-    suffice to check every slot in every permutation without a full checkpoint.
+    With ``_exact_input`` rows, expert e's output is
+    ``32 * x[:, 32] * pattern[e]`` in BF16.
     """
-    from aiter import ActivationType, QuantType
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_gemm_gfx1250_a8w4
     from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
 
     device = "cuda"
-    experts, hidden, intermediate, topk = 8, 4096, 1024, 8
-    token = torch.arange(tokens, device=device)
     expert = torch.arange(experts, device=device)[:, None]
     column = torch.arange(hidden, device=device)[None, :]
     # In E2M1, low nibble 2 represents +1 and 10 represents -1.
@@ -247,9 +242,35 @@ def test_grouped_tp_slot_outputs(tokens):
     s1 = moe_shuffle_scale(scale1, experts, is_guinterleave=True, gate_up=True)
     s2 = moe_shuffle_scale(scale2, experts, is_guinterleave=True, gate_up=False)
 
-    x = torch.zeros((tokens, hidden), device=device, dtype=dtypes.bf16)
+    # SiLU(32) rounds to exactly 32 in BF16. Each expert's down projection
+    # signs and scales its first intermediate channel differently.
+    pattern = torch.where(positive, 1.0, -1.0) * torch.exp2(exponent.float())
+    return w1, w2, s1, s2, pattern
+
+
+def _exact_input(tokens, hidden):
+    token = torch.arange(tokens, device="cuda")
+    x = torch.zeros((tokens, hidden), device="cuda", dtype=dtypes.bf16)
     x[:, 0] = 32
     x[:, 32] = torch.exp2((token % 4).float() - 1)
+    return x
+
+
+@benchmark()
+def test_grouped_tp_slot_outputs(tokens):
+    """Exercise the public unweighted-slot mode and the default weighted sum.
+
+    TP4 Muse uses H=4096, I=1024 and top-8. Eight distinct local experts
+    suffice to check every slot in every permutation without a full checkpoint.
+    """
+    from aiter import ActivationType, QuantType
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_gemm_gfx1250_a8w4
+
+    device = "cuda"
+    experts, hidden, intermediate, topk = 8, 4096, 1024, 8
+    token = torch.arange(tokens, device=device)
+    w1, w2, s1, s2, pattern = _exact_experts(experts, hidden, intermediate)
+    x = _exact_input(tokens, hidden)
     ids = (
         (3 * torch.arange(topk, device=device)[None, :] + token[:, None]) % experts
     ).int()
@@ -258,9 +279,6 @@ def test_grouped_tp_slot_outputs(tokens):
         .expand(tokens, -1)
         .contiguous()
     )
-    # SiLU(32) rounds to exactly 32 in BF16. Each expert's down projection
-    # signs and scales its first intermediate channel differently.
-    pattern = torch.where(positive, 1.0, -1.0) * torch.exp2(exponent.float())
     expected = (32 * x[:, 32].float()[:, None, None] * pattern[ids.long()]).to(
         dtypes.bf16
     )
@@ -325,6 +343,74 @@ def test_grouped_tp_slot_contract(tokens):
     if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
         pytest.skip("requires the gfx1250 grouped MoE backend")
     test_grouped_tp_slot_outputs(tokens)
+
+
+@pytest.mark.parametrize("tokens", [1, 17, 300, 2500])
+@pytest.mark.parametrize("rank", [0, 3])
+def test_grouped_ep_slot_contract(tokens, rank):
+    """Plain EP: global ids, this rank's experts, zero slots for the others."""
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
+        pytest.skip("requires the gfx1250 grouped MoE backend")
+    from aiter import ActivationType, QuantType
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_gemm_gfx1250_a8w4
+
+    device = "cuda"
+    ranks, local, hidden, intermediate, topk = 4, 8, 4096, 1024, 8
+    w1, w2, s1, s2, pattern = _exact_experts(local, hidden, intermediate)
+    x = _exact_input(tokens, hidden)
+    token = torch.arange(tokens, device=device)
+    ids = (
+        (3 * torch.arange(topk, device=device)[None, :] + 5 * token[:, None])
+        % (ranks * local)
+    ).int()
+    mask = torch.zeros(ranks * local, dtype=torch.int32, device=device)
+    mask[rank * local : (rank + 1) * local] = 1
+    owned = mask[ids.long()].bool()
+    local_ids = (ids - rank * local).clamp(0, local - 1).long()
+    expected = (32 * x[:, 32].float()[:, None, None] * pattern[local_ids]).to(
+        dtypes.bf16
+    ) * owned[:, :, None]
+    expected = expected.reshape(-1, hidden)
+
+    def launch(expert_mask=mask, **kwargs):
+        # The route weights are ignored: slots are unweighted.
+        junk = torch.full((tokens, topk), 3.0, device=device)
+        return grouped_gemm_gfx1250_a8w4(
+            x, w1, w2, junk, ids, E=local, model_dim=hidden,
+            inter_dim=intermediate, dtype=dtypes.bf16,
+            activation=ActivationType.Silu, quant_type=QuantType.per_1x32,
+            q_dtype_a=dtypes.fp4x2, q_dtype_w=dtypes.fp4x2, isG1U1=True,
+            doweight_stage1=False, w1_scale=s1, w2_scale=s2, expert_mask=expert_mask,
+            hidden_pad=0, intermediate_pad=0, bias1=None, bias2=None,
+            return_slots=True, **kwargs,
+        )  # fmt: skip
+
+    slots = launch()
+    assert torch.equal(slots, expected)
+
+    rows, route_rows = launch(return_slot_rows=True)
+    assert route_rows.shape == (tokens * topk,) and route_rows.dtype == torch.int32
+    assert torch.equal(route_rows < 0, ~owned.reshape(-1))
+    # A remote route's index is -1: its slot is zero, whatever row 0 holds.
+    gathered = torch.where(
+        owned.reshape(-1, 1), rows[route_rows.clamp_min(0).long()], 0
+    )
+    assert torch.equal(gathered, expected)
+
+    # Past num_local_tokens nothing is written; the rows before it are exact.
+    valid = max(1, tokens - tokens // 5)
+    count = torch.tensor([valid], dtype=torch.int32, device=device)
+    tail = launch(num_local_tokens=count)
+    assert torch.equal(tail[: valid * topk], expected[: valid * topk])
+    rows, route_rows = launch(return_slot_rows=True, num_local_tokens=count)
+    route_rows = route_rows[: valid * topk]
+    keep = owned.reshape(-1)[: valid * topk]
+    assert torch.equal(route_rows < 0, ~keep)
+    gathered = torch.where(keep.reshape(-1, 1), rows[route_rows.clamp_min(0).long()], 0)
+    assert torch.equal(gathered, expected[: valid * topk])
+
+    with pytest.raises(ValueError, match="plain EP"):
+        launch(return_slot_rows=True, expert_mask=None)
 
 
 def main():

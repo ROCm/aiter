@@ -132,6 +132,40 @@ def _grouped_weight_uint8(w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# grouped_gemm_gfx1250_a8w4(return_slots=True) also serves plain EP
+# (expert_mask, optionally num_local_tokens): callers probe this flag.
+GROUPED_RETURN_SLOTS_EP = True
+# ... and return_slot_rows=True, the grouped rows and their route map in place
+# of the gathered slots.
+GROUPED_RETURN_SLOT_ROWS_EP = True
+
+# Unit route weights for EP slots, per device. A buffer may be read by a
+# captured graph, so a grown one never frees the one it replaces.
+_SLOT_UNIT_WEIGHTS: dict = {}
+_SLOT_UNIT_WEIGHTS_RETIRED: list = []
+
+
+def _slot_unit_weights(token_num: int, topk: int, device) -> torch.Tensor:
+    """A ``(token_num, topk)`` f32 view of ones without a fill launch.
+
+    The buffer is made outside stream capture (the warmup forward of every
+    capture size runs eagerly first); a capture that needs more rows than any
+    eager call did records its own fill instead of allocating from the graph
+    pool.
+    """
+    n = int(token_num) * int(topk)
+    key = torch.device(device)
+    buf = _SLOT_UNIT_WEIGHTS.get(key)
+    if buf is None or buf.numel() < n:
+        if torch.cuda.is_current_stream_capturing():
+            return torch.ones((token_num, topk), dtype=torch.float32, device=device)
+        if buf is not None:
+            _SLOT_UNIT_WEIGHTS_RETIRED.append(buf)
+        buf = torch.ones(max(n, 1 << 17), dtype=torch.float32, device=device)
+        _SLOT_UNIT_WEIGHTS[key] = buf
+    return buf[:n].view(token_num, topk)
+
+
 def _as_bool(value, default: bool) -> bool:
     if value is None or str(value).strip() == "":
         return default
@@ -866,6 +900,7 @@ def _grouped_a8w4_tdm_moe(
     herd_routed_scaling_factor=1.0,
     output=None,
     return_slots=False,
+    return_slot_rows=False,
 ):
     import functools
 
@@ -880,6 +915,11 @@ def _grouped_a8w4_tdm_moe(
 
     device = hidden_states.device
     token_num, topk = topk_ids.shape
+    if return_slots and expert_mask is not None:
+        # Slots are unweighted: the route kernel casts these ones into the
+        # gather weights (dropped routes get 0), so the slot gather below
+        # copies each local row exactly.
+        topk_weight = _slot_unit_weights(token_num, topk, device)
     if herd_topk:
         topk = int(herd_topk)
     herd_psum = None
@@ -1889,6 +1929,27 @@ def _grouped_a8w4_tdm_moe(
         )
 
     if return_slots:
+        if _is_ep and return_slot_rows:
+            if topids_to_rows is None:
+                raise NotImplementedError("slot rows need the route -> row map")
+            # The gather below, left to the caller: route (t, k) reads row
+            # topids_to_rows[t, k]; DROPPED_ROUTE_ROW (-1) is a zero slot.
+            return grouped_out.view(-1, model_dim), topids_to_rows.reshape(-1)
+        if _is_ep:
+            # One output row per route, token-major: a local route copies its
+            # grouped row (unit gather weight), a remote one writes zeros, and
+            # routes past num_valid_routes (the EP dead tail) stay unwritten.
+            slots = torch.empty(
+                (token_num * topk, model_dim), dtype=dtype, device=device
+            )
+            flydsl_moe_gather_reduce(
+                grouped_out,
+                topids_to_rows.reshape(-1, 1),
+                _gather_w_buf.reshape(-1, 1),
+                out=slots,
+                num_valid_tokens=_ep_nvr,
+            )
+            return slots
         # All experts are local. TP must reduce the unweighted rows before Muse
         # can normalize each route, so gather the eight rows without summing.
         return grouped_out.view(-1, model_dim).index_select(
@@ -1981,6 +2042,7 @@ def grouped_gemm_gfx1250_a8w4(
     herd_routed_scaling_factor: float = 1.0,
     output: torch.Tensor | None = None,
     return_slots: bool = False,
+    return_slot_rows: bool = False,
 ):
     """Grouped a8w4/a4w4 MoE on the TDM batched GEMM (gfx1250).
 
@@ -1996,7 +2058,15 @@ def grouped_gemm_gfx1250_a8w4(
     With ``return_slots=True``, ordinary TP returns unweighted rows in token-major,
     slot-minor order, shape [token_num * topk, model_dim]. Every route must be a
     live local expert id, as on the standard TP path. Callers may complete a TP
-    reduction before a nonlinear combine.
+    reduction before a nonlinear combine. Under plain EP (``expert_mask``, no
+    dispatch context or scatter) the ids are global, ``topk_weight`` is ignored,
+    a route to another rank's expert gives a zero row, and the rows of tokens
+    at or past ``num_local_tokens`` are left unwritten; the caller completes the
+    EP reduction after its combine. ``return_slot_rows=True`` (EP only) skips
+    that gather and returns ``(rows, route_rows)``: the [R, model_dim] expert
+    outputs and an int32 [token_num * topk] map, token-major, from each route
+    to its row in ``rows``, -1 for a remote route and unwritten past
+    ``num_local_tokens``.
     """
 
     # Read once per call (still honours a runtime change of the variable): when
@@ -2134,18 +2204,20 @@ def grouped_gemm_gfx1250_a8w4(
     token_num, topk = topk_ids.shape
     _cctx = _flydsl_dispatch_context()
     if return_slots and (
-        _is_ep
-        or _cctx is not None
+        _cctx is not None
         or stage2_scatter is not None
         or output is not None
         or herd_topk
         or doweight_stage1
-        or num_local_tokens is not None
+        or (num_local_tokens is not None and not _is_ep)
         or post_gemm2_rms_weight is not None
     ):
         raise ValueError(
-            "unweighted slots require ordinary TP dispatch without a fused epilogue"
+            "unweighted slots require ordinary TP dispatch or plain EP, without "
+            "a fused epilogue"
         )
+    if return_slot_rows and not (return_slots and _is_ep):
+        raise ValueError("slot rows need return_slots under plain EP")
     if herd_topk:
         if _cctx is not None:
             raise ValueError("herd_topk does not support a MegaMoE dispatch context")
@@ -2182,7 +2254,8 @@ def grouped_gemm_gfx1250_a8w4(
         experts=E,
         # In EP each rank only holds a subset of experts, so the caller-visible
         # topk is not a stable tuning key; use -1 to match EP-agnostic CSV rows.
-        topk=1 if return_slots else (-1 if _is_ep else topk),
+        # EP slots keep -1 and count routes, as the pre-expanded top-1 slots did.
+        topk=-1 if _is_ep else (1 if return_slots else topk),
         activation=activation,
         dtype=dtype,
         q_dtype_a=q_dtype_a,
@@ -2389,6 +2462,7 @@ def grouped_gemm_gfx1250_a8w4(
             herd_routed_scaling_factor=herd_routed_scaling_factor,
             output=output,
             return_slots=return_slots,
+            return_slot_rows=return_slot_rows,
             **_tdm_kw,
         )
 
