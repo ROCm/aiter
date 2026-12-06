@@ -22,6 +22,7 @@ from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..dpp_utils import swap_max_f32
 from ..kernels_common import ceildiv
 from ..mxfp4_gemm_common import lds_vec_load
 from ..tensor_shim import buf_base_i64, buf_copy_atom, buf_copy_store, ptr_buf_tensor
@@ -202,11 +203,12 @@ def make_ring_gemm1(
     w_cm,
     swiglu_limit,
     act="silu",
-    tile_rows=None
+    tile_rows=None,
+    tight=0
 ):
     """GEMM1 + ``act`` (gated_act_f32) + MXFP8 quant of one unit (``bm`` rows x ``tile_n // 2``
     intermediate columns), traced in the kernel by the returned ``tile``; its output
-    m-tiles are ``tile_rows`` (default ``bm``) rows apart."""
+    m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (FusedStage1Knobs.epi_tight)."""
     tile_rows = tile_rows or bm
     n_wave = tile_n // nw
     ni = n_wave // 32
@@ -438,15 +440,24 @@ def make_ring_gemm1(
                             Vec(acc[mi][(2 * g + t) * 2 + 1])[v],
                             act,
                             swiglu_limit,
+                            fast=bool(tight & 4),
+                            afn=bool(tight & 1),
                         )
                         for v in range(4)
                     ]
                     for t in range(2)
                 ]
-                e8m0, quant = _e8m0_scale(_group_absmax(y[0] + y[1], (16, 32), c64))
+                if tight & 2:
+                    amax = fx.math.absf(y[0][0])
+                    for v in (y[0] + y[1])[1:]:
+                        amax = amax.maximumf(fx.math.absf(v))
+                    e8m0, quant = _e8m0_scale(swap_max_f32(amax))
+                else:
+                    e8m0, quant = _e8m0_scale(_group_absmax(y[0] + y[1], (16, 32), c64))
                 for t in range(2):
+                    q0 = y[t][0] * quant
                     lo = rocdl.cvt_pk_fp8_f32(
-                        T.i32, y[t][0] * quant, y[t][1] * quant, fx.Int32(0), False
+                        T.i32, q0, y[t][1] * quant, q0.bitcast(fx.Int32) if tight & 2 else fx.Int32(0), False
                     )
                     pk = fx.Int32(
                         rocdl.cvt_pk_fp8_f32(

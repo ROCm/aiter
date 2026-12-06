@@ -134,8 +134,8 @@ class DispatchSlot(IntEnum):
     SH_SYNC = 39
     SH_ACT = 40
     SH_ACT_SCALE = 41
-    # local_counts: this rank's per-expert send counters (one i32 per global expert, and one more that counts the
-    # experts with routes past _LOCAL_COUNT_ROUTE_ADDS).
+    # local_counts: this rank's per-expert send counters (one i32 per global expert, and a spare word; the experts
+    # with routes past _LOCAL_COUNT_ROUTE_ADDS are counted in the high half of the producer count, GROUP_DONE).
     SEND_CNT = 42
 
 
@@ -341,7 +341,7 @@ def prefetch_direct_fixed_slot_token(
 def emit_direct_fixed_slot_payload(
     *, num_waves, fz_npes, fz_epr, fz_k, fz_cap, fz_mtpr, rank, fz_nbytes, fz_scale_n_i32, fz_enable_scales,
     i32_cur_tok, dispatch_blocks, producer_slot, parity, expected, prefetched, route_rounds, prefetch_args,
-    direct_done=0, running_half=None, send_cnt=None, done_word=None,
+    direct_done=0, running_half=None, send_cnt=None, done_word=None, cnt_first=False,
 ):
 # fmt: on
     """Allocate and publish routes directly into destination fixed slots: each token's row once to every
@@ -356,6 +356,9 @@ def emit_direct_fixed_slot_payload(
     (running_half: two halves of fz_epr * fz_npes): a route whose place is below _LOCAL_COUNT_ROUTE_ADDS adds one
     to its counter (without waiting for the result), and the last producer adds the rest of every expert's
     count, or with direct_done each route adds one, before the source flag. ``done_word``: an LDS word free while the producers run.
+    The first route of an expert past them adds _LOCAL_COUNT_MARK to the rank's producer count.
+    ``cnt_first`` (send_cnt): a token's routes count and publish before its rows are sent, so the local counter's
+    result does not wait behind the remote row stores.
     """
     # prefetch_direct_fixed_slot_token loaded this wave's first len(prefetched) tokens ahead of the loop.
     p_source_done = prefetched[0]["tables"]["source_done"]
@@ -388,66 +391,70 @@ def emit_direct_fixed_slot_payload(
                 rpf = prefetched[rr]
             else:
                 rpf = prefetch_direct_fixed_slot_token(**prefetch_args, token_offset=rr * dispatch_blocks * num_waves)
-            # The token row goes once to each destination, into its token-row region; its place does not depend
-            # on the expert offsets, so it is sent before the counter atomics and overlaps their round trip.
-            token_row = fx.Int64(rank * fx.Int32(fz_mtpr) + source_token)
-            # A lane's payload words per 1024-value chunk (FP8: 4, FP4: 2).
-            lane_i32 = len(rpf["row_values"][0])
-            for j in range_constexpr(fz_k):
-                # Raw v_readlane (scalar result, a uniform branch), as _readlane_i64.
-                send_j = fx.Int32(fx.rocdl.readlane(T.i32, rpf["send"], j)) != fx.Int32(0)
-                if send_j & (~spread | (warp_u == fx.Int32(j % num_waves))):
-                    destination_row = ptr_buf_tensor(
-                        _readlane_i64(rpf["remote"]["rx"], j) + rpf["token_rows"] + token_row * fx.Int64(fz_nbytes),
-                        fx.Int32, unit_elems=lane_i32)
-                    for i in range_constexpr(len(rpf["row_values"])):
-                        buf_copy_store(destination_row, lane + fx.Int32(i * 64), rpf["row_values"][i], fx.Int32,
-                            unit_elems=lane_i32)
-                    if const_expr(fz_enable_scales):
-                        if lane < fx.Int32(fz_scale_n_i32):
-                            ptr_buf_tensor(_readlane_i64(rpf["remote"]["sc"], j) + rpf["token_scales"]
-                                + token_row * fx.Int64(fz_scale_n_i32 * 4), fx.Int32)[lane] = rpf["scale"]
-            # Lane j counts and publishes route j.
-            valid_expert = rpf["valid_expert"]
-            safe_expert = valid_expert.select(rpf["global_expert"], fx.Int32(0))
-            destination = safe_expert // fx.Int32(fz_epr)
-            local_expert = safe_expert - destination * fx.Int32(fz_epr)
-            running_slot = local_expert
-            if const_expr(local_counts):
-                running_slot = local_expert * fx.Int32(fz_npes) + rank
-            if const_expr(running_half is not None):
-                running_slot = running_slot + running_half * fx.Int32(half_counts)
-            expert_offset = fx.Int32(0)
-            if const_expr(local_counts):
-                if valid_expert & own_lane:
-                    expert_offset = fx.Int32(
-                        comm_ops.atomic_add_agent(send_cnt + fx.Int64(safe_expert) * fx.Int64(4), fx.Int32(1)))
-                    if route_counts | (expert_offset < fx.Int32(_LOCAL_COUNT_ROUTE_ADDS)):
-                        comm_ops.atomic_add_system(
-                            rpf["remote"]["running"] + fx.Int64(running_slot) * fx.Int64(4), fx.Int32(1))
-                    if expert_offset == fx.Int32(_LOCAL_COUNT_ROUTE_ADDS):
-                        # The first route past them marks the rank: its last producer has counts to add.
-                        comm_ops.atomic_add_agent(
-                            send_cnt + fx.Int64(fz_npes * fz_epr * 4), fx.Int32(1))
-            else:
-                if valid_expert & own_lane:
-                    expert_offset = fx.Int32(
-                        comm_ops.atomic_add_system(
-                            rpf["remote"]["running"] + fx.Int64(running_slot) * fx.Int64(4), fx.Int32(1)
-                        )
-                    )
-            meta_row = local_expert * fx.Int32(fz_cap) + expert_offset
-            slot_cap = fz_cap
-            if const_expr(local_counts):
-                meta_row = meta_row + rank * fx.Int32(fz_mtpr)
-                slot_cap = fz_mtpr
-            if const_expr(running_half is not None):
-                meta_row = meta_row + running_half * fx.Int32(fz_epr * fz_cap)
-            if valid_expert & own_lane & (expert_offset < fx.Int32(slot_cap)):
-                weight_bits = fx.Vector.from_elements([rpf["weight"]], fx.Float32).bitcast(fx.Int32)[0]
-                source_encoding = (rank * fx.Int32(fz_mtpr) + source_token) | (lane << fx.Int32(24))
-                comm_ops.store_i32_global(rpf["remote"]["wts"] + fx.Int64(meta_row) * fx.Int64(4), weight_bits)
-                comm_ops.store_i32_global(rpf["remote"]["sm"] + fx.Int64(meta_row) * fx.Int64(4), source_encoding)
+            # cnt_first: the routes' counts and slots go ahead of the token's rows.
+            for part in range_constexpr(2):
+                if const_expr((part == 0) != bool(cnt_first)):
+                    # The token row goes once to each destination, into its token-row region; its place does not depend
+                    # on the expert offsets, so it is sent before the counter atomics and overlaps their round trip.
+                    token_row = fx.Int64(rank * fx.Int32(fz_mtpr) + source_token)
+                    # A lane's payload words per 1024-value chunk (FP8: 4, FP4: 2).
+                    lane_i32 = len(rpf["row_values"][0])
+                    for j in range_constexpr(fz_k):
+                        # Raw v_readlane (scalar result, a uniform branch), as _readlane_i64.
+                        send_j = fx.Int32(fx.rocdl.readlane(T.i32, rpf["send"], j)) != fx.Int32(0)
+                        if send_j & (~spread | (warp_u == fx.Int32(j % num_waves))):
+                            destination_row = ptr_buf_tensor(
+                                _readlane_i64(rpf["remote"]["rx"], j) + rpf["token_rows"] + token_row * fx.Int64(fz_nbytes),
+                                fx.Int32, unit_elems=lane_i32)
+                            for i in range_constexpr(len(rpf["row_values"])):
+                                buf_copy_store(destination_row, lane + fx.Int32(i * 64), rpf["row_values"][i], fx.Int32,
+                                    unit_elems=lane_i32)
+                            if const_expr(fz_enable_scales):
+                                if lane < fx.Int32(fz_scale_n_i32):
+                                    ptr_buf_tensor(_readlane_i64(rpf["remote"]["sc"], j) + rpf["token_scales"]
+                                        + token_row * fx.Int64(fz_scale_n_i32 * 4), fx.Int32)[lane] = rpf["scale"]
+                else:
+                    # Lane j counts and publishes route j.
+                    valid_expert = rpf["valid_expert"]
+                    safe_expert = valid_expert.select(rpf["global_expert"], fx.Int32(0))
+                    destination = safe_expert // fx.Int32(fz_epr)
+                    local_expert = safe_expert - destination * fx.Int32(fz_epr)
+                    running_slot = local_expert
+                    if const_expr(local_counts):
+                        running_slot = local_expert * fx.Int32(fz_npes) + rank
+                    if const_expr(running_half is not None):
+                        running_slot = running_slot + running_half * fx.Int32(half_counts)
+                    expert_offset = fx.Int32(0)
+                    if const_expr(local_counts):
+                        if valid_expert & own_lane:
+                            expert_offset = fx.Int32(
+                                comm_ops.atomic_add_agent(send_cnt + fx.Int64(safe_expert) * fx.Int64(4), fx.Int32(1)))
+                            if route_counts | (expert_offset < fx.Int32(_LOCAL_COUNT_ROUTE_ADDS)):
+                                comm_ops.atomic_add_system(
+                                    rpf["remote"]["running"] + fx.Int64(running_slot) * fx.Int64(4), fx.Int32(1))
+                            if expert_offset == fx.Int32(_LOCAL_COUNT_ROUTE_ADDS):
+                                # The first route past them marks the rank (the high half of its producer count): its
+                                # last producer has counts to add.
+                                comm_ops.atomic_add_agent(a_producer_done, fx.Int32(_LOCAL_COUNT_MARK))
+                    else:
+                        if valid_expert & own_lane:
+                            expert_offset = fx.Int32(
+                                comm_ops.atomic_add_system(
+                                    rpf["remote"]["running"] + fx.Int64(running_slot) * fx.Int64(4), fx.Int32(1)
+                                )
+                            )
+                    meta_row = local_expert * fx.Int32(fz_cap) + expert_offset
+                    slot_cap = fz_cap
+                    if const_expr(local_counts):
+                        meta_row = meta_row + rank * fx.Int32(fz_mtpr)
+                        slot_cap = fz_mtpr
+                    if const_expr(running_half is not None):
+                        meta_row = meta_row + running_half * fx.Int32(fz_epr * fz_cap)
+                    if valid_expert & own_lane & (expert_offset < fx.Int32(slot_cap)):
+                        weight_bits = fx.Vector.from_elements([rpf["weight"]], fx.Float32).bitcast(fx.Int32)[0]
+                        source_encoding = (rank * fx.Int32(fz_mtpr) + source_token) | (lane << fx.Int32(24))
+                        comm_ops.store_i32_global(rpf["remote"]["wts"] + fx.Int64(meta_row) * fx.Int64(4), weight_bits)
+                        comm_ops.store_i32_global(rpf["remote"]["sm"] + fx.Int64(meta_row) * fx.Int64(4), source_encoding)
     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
     fx.barrier()
     # direct_done: producers 0..active-1 carry every route; when there are few of them, each adds its share of
@@ -473,6 +480,7 @@ def emit_direct_fixed_slot_payload(
     # The last producer publishes; one lane per destination, so the remote release stores overlap.
     if const_expr(local_counts):
         # Every wave of the last producer takes part: wave 0 shares its place among the producers through LDS.
+        # The place comes with the marks of the producers before it (each drained its routes before its place).
         place = fx.Int32(-1)
         if publish_last & (lane == fx.Int32(0)):
             comm_ops.fence_system_release()
@@ -480,18 +488,13 @@ def emit_direct_fixed_slot_payload(
         if tid == fx.Int32(0):
             fx.ptr_store(place, done_word)
         fx.barrier()
-        last = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(done_word).ir_value())) == fx.Int32(
-            dispatch_blocks - 1)
-        rest = fx.Int32(0)
-        if last & (tid == fx.Int32(0)):
-            rest = fx.Int32(comm_ops.atomic_add_agent(send_cnt + fx.Int64(fz_npes * fz_epr * 4), fx.Int32(0)))
-            fx.ptr_store(rest, done_word)
-        fx.barrier()
-        rest = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(done_word).ir_value()))
+        place = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(done_word).ir_value()))
+        last = (place & fx.Int32(_LOCAL_COUNT_MARK - 1)) == fx.Int32(dispatch_blocks - 1)
+        rest = place >> fx.Int32(16)
         if last & (rest != fx.Int32(0)):
-            # Every producer's routes are counted: the rest of this rank's count of each expert goes to its
-            # destination.
-            comm_ops.fence_agent_acquire()
+            # Every producer's routes are counted (their atomics returned before its place): the rest of this
+            # rank's count of each expert goes to its destination. The counts are read past the caches, as the
+            # counters are zeroed.
             experts = fz_npes * fz_epr
             p_running = prefetched[0]["tables"]["running"]
             threads = num_waves * 64
@@ -499,7 +502,7 @@ def emit_direct_fixed_slot_payload(
                 expert = tid + fx.Int32(i * threads)
                 in_range = expert < fx.Int32(experts)
                 safe = in_range.select(expert, fx.Int32(0))
-                count = fx.Int32(comm_ops.atomic_add_agent(send_cnt + fx.Int64(safe) * fx.Int64(4), fx.Int32(0)))
+                count = buf_copy_load(ptr_buf_tensor(send_cnt, fx.Int32), safe, cache_modifier=_SC0_SC1_CACHE)
                 # The routes counted their first _LOCAL_COUNT_ROUTE_ADDS themselves.
                 count = count - fx.Int32(_LOCAL_COUNT_ROUTE_ADDS)
                 destination = safe // fx.Int32(fz_epr)
@@ -531,6 +534,8 @@ def emit_direct_fixed_slot_payload(
 # local_counts: the routes of a rank to an expert that add to the destination's counter themselves; the last
 # producer adds the count of the routes past them (only an expert most of the rank's tokens pick has any).
 _LOCAL_COUNT_ROUTE_ADDS = 16
+# The step of the marks such routes leave in the rank's producer count.
+_LOCAL_COUNT_MARK = 1 << 16
 
 
 # Per-launch step of the expected source-flag value on a runtime whose buckets use direct_done (npes otherwise).
@@ -554,11 +559,20 @@ def _plan_counts(a_running, lane, fz_epr, fz_cap, fz_tile_m, count_cm=0, sources
         safe_expert = valid_expert.select(expert, fx.Int32(0))
         before = []
         if const_expr(sources):
-            parts = [
-                buf_copy_load(ptr_buf_tensor(a_running, fx.Int32), safe_expert * fx.Int32(sources) + fx.Int32(src),
-                    cache_modifier=count_cm)
-                for src in range_constexpr(sources)
-            ]
+            if const_expr(sources % 4 == 0):
+                # Four sources a load.
+                quads = [
+                    fx.Vector(load_at(AddrBuffer(a_running), safe_expert * fx.Int32(sources) + fx.Int32(q * 4),
+                        fx.Int32, 4, count_cm))
+                    for q in range_constexpr(sources // 4)
+                ]
+                parts = [quads[src // 4][src % 4] for src in range_constexpr(sources)]
+            else:
+                parts = [
+                    buf_copy_load(ptr_buf_tensor(a_running, fx.Int32),
+                        safe_expert * fx.Int32(sources) + fx.Int32(src), cache_modifier=count_cm)
+                    for src in range_constexpr(sources)
+                ]
             count = fx.Int32(0)
             for part in parts:
                 before.append(count)
@@ -663,7 +677,7 @@ def _fc_store_row(acc, out_rsrc, index, shared):
 
 def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, experts_per_rank, N_OUT,
     flag_is_value=False, l1_acquire=False, row_format=False, reset_running=0, reset_tok=0, tok_done=False,
-    n_blocks=1, bf16_head_tokens=0, fp8_flat=False, shared_add=False, hot_reducers=0):
+    n_blocks=1, bf16_head_tokens=0, fp8_flat=False, shared_add=False, hot_reducers=0, flag_first=False):
     """Combine after this WG's P2P scatter: grid ticket, cross-device flag, reduce by the last WGs.
 
     ``flag_is_value``: ``arg_flag`` is this launch's flag itself (identical on every rank) instead of the address
@@ -685,6 +699,8 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     by its sender's format, instead of one branch and load a route.
     ``retire(tx_i32)``: run by the last WG after it publishes (every CTA has taken its ticket).
     ``hot_reducers`` (row_format): the reducer count of a rank that sends FP8 rows.
+    ``flag_first`` (double-buffered counters only): the last WG publishes before it zeroes the expert counts; the
+    peers' next producers add to the other half, and this half is next used two launches on.
     ``shared_add`` (not with tok_done): ``arg_out`` already holds this rank's shared-expert rows, written by its CTAs
     before their tickets; a reducer loads them with the routes' rows and adds the routed sum (see _fc_store_row).
 
@@ -732,17 +748,21 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
         fx.barrier()
         ticket = rocdl.readfirstlane(T.i32, fx.ptr_load(ticket_ptr).ir_value())
         flag = fx.ptr_load(flag_ptr)
+
+        def reset_counts():
+            if const_expr(reset_running > 256):
+                for i in range_constexpr((reset_running + 255) // 256):
+                    if tx_i32 + fx.Int32(i * 256) < fx.Int32(reset_running):
+                        buf_copy_store(ptr_buf_tensor(arg_running, fx.Int32), tx_i32 + fx.Int32(i * 256),
+                            fx.Int32(0), cache_modifier=_SC0_SC1_CACHE)
+            else:
+                if tx_i32 < fx.Int32(reset_running):
+                    buf_copy_store(ptr_buf_tensor(arg_running, fx.Int32), tx_i32, fx.Int32(0),
+                        cache_modifier=_SC0_SC1_CACHE)
+
         if fx.Int32(ticket) == last:
-            if const_expr(reset_running > 0):
-                if const_expr(reset_running > 256):
-                    for i in range_constexpr((reset_running + 255) // 256):
-                        if tx_i32 + fx.Int32(i * 256) < fx.Int32(reset_running):
-                            buf_copy_store(ptr_buf_tensor(arg_running, fx.Int32), tx_i32 + fx.Int32(i * 256),
-                                fx.Int32(0), cache_modifier=_SC0_SC1_CACHE)
-                else:
-                    if tx_i32 < fx.Int32(reset_running):
-                        buf_copy_store(ptr_buf_tensor(arg_running, fx.Int32), tx_i32, fx.Int32(0),
-                            cache_modifier=_SC0_SC1_CACHE)
+            if const_expr(reset_running > 0 and not flag_first):
+                reset_counts()
                 rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                 fx.barrier()
             if tx_i32 < fx.Int32(npes):
@@ -757,6 +777,8 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                     comm_ops.store_i64_global(arg_flag, flag + fx.Int64(1))
                 store_at(fx.Int32(0), AddrBuffer(arg_cnt), fx.Int32(0))
                 store_at(fx.Int32(0), AddrBuffer(arg_trecv), fx.Int32(0))
+            if const_expr(reset_running > 0 and flag_first):
+                reset_counts()
             if const_expr(reset_tok > 0):
                 tok_reset = ptr_buf_tensor(arg_inp + arg_tok_reset, fx.Int32)
                 for i in range_constexpr((reset_tok + 255) // 256):
@@ -945,6 +967,7 @@ def compile_mega_moe_stage1(
     n_major: int = 0, comb_fp8_flat: bool = False,
     local_counts: bool = False, g1_pair: bool = False, g2_wide_fp8: bool = False,
     n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False,
+    comb_flag_first: bool = False, g2_spread: bool = False, prod_cnt_first: bool = False, epi_tight: int = 0,
 ):
     arch = get_gfx_runtime()
     if arch != "gfx950":
@@ -1011,6 +1034,12 @@ def compile_mega_moe_stage1(
     # local_counts: see emit_direct_fixed_slot_payload's send_cnt. An expert's slots are then grouped by source rank.
     LOCAL_COUNTS = bool(local_counts)
     assert not LOCAL_COUNTS or (tok_counters and fz_cap == fz_npes * fz_mtpr)
+    # prod_cnt_first (FusedStage1Knobs): see emit_direct_fixed_slot_payload's cnt_first.
+    PROD_CNT_FIRST = bool(prod_cnt_first) and LOCAL_COUNTS
+    # epi_tight (FusedStage1Knobs): bits 0-2 the GEMM1 epilogue (the clamped SiLU only; bit 4: with the in-kernel
+    # shared expert only), bit 3 the FP8 row scatter.
+    G1_TIGHT = int(epi_tight) & 7 if swiglu_limit > 0 and act == "silu" else int(epi_tight) & 2
+    G1_TIGHT = 0 if epi_tight & 16 and not v41_shared else G1_TIGHT
     half_counts = fz_epr * (fz_npes if LOCAL_COUNTS else 1)
     # Producers load their token (experts, remote pointers, row, scales, weights) ahead of the payload loop and
     # quantize the bf16 input row to MXFP8 (MXFP4 for a_dtype fp4) once; a producer wave sends pre_rounds tokens
@@ -1066,7 +1095,8 @@ def compile_mega_moe_stage1(
         experts_per_rank=fz_epr, N_OUT=model_dim, flag_is_value=True, l1_acquire=True, row_format=True,
         reset_running=half_counts, reset_tok=fz_mtpr if tok_counters else 0, tok_done=tok_done,
         n_blocks=g2_n_blocks, bf16_head_tokens=bf16_head_tokens, fp8_flat=comb_fp8_flat,
-        shared_add=bool(v41_shared), hot_reducers=int(comb_hot_reducers))
+        shared_add=bool(v41_shared), hot_reducers=int(comb_hot_reducers),
+        flag_first=bool(comb_flag_first) and tok_counters)
     # The GEMM2 scratch words (the claim result, the plan word) are written while GEMM1 runs: past its A buffers.
     g2_scratch_off = max(g2_lay["bytes"], g1_a_bytes)
     lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + 16 + 15) // 16 * 16)
@@ -1117,6 +1147,8 @@ def compile_mega_moe_stage1(
     # read each weight tile at about the same time (same L2) instead of a row of n-tiles apart; bit 4 reads the
     # weights of such grouped units through the cache. A reordering of the units: every tile computes as before.
     # bf16_rows_always (FusedStage1Knobs.bf16_rows_always): every rank sends BF16 GEMM2 rows.
+    # comb_flag_first, g2_spread: FusedStage2Knobs (the combine's flag before its counter reset; the GEMM2 row
+    # stores a stride apart).
     assert 0 <= en_order < 8, "en_order takes bits 1, 2 and 4"
 
     @fx.struct
@@ -1145,7 +1177,8 @@ def compile_mega_moe_stage1(
         f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
         f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}"
         f"{'_afp4' if a_fp4 else ''}"
-        f"{'_px' if sh_prod_xcd else ''}"
+        f"{'_px' if sh_prod_xcd else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
+        f"{'_pc' if PROD_CNT_FIRST else ''}{f'_et{epi_tight}' if epi_tight else ''}"
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
     )
 
@@ -1258,6 +1291,7 @@ def compile_mega_moe_stage1(
                 direct_done=direct_done, running_half=running_half,
                 send_cnt=_disp_ptr(DispatchSlot.SEND_CNT) if LOCAL_COUNTS else None,
                 done_word=lds_typed_ptr(fx.Int32(g2_scratch_off + 12), T.i32, align=4) if LOCAL_COUNTS else None,
+                cnt_first=PROD_CNT_FIRST,
             )
         if owner:
             emit_direct_fixed_slot_finalize(
@@ -1370,15 +1404,15 @@ def compile_mega_moe_stage1(
 
         ring_g1 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
-            act=act)
+            act=act, tight=G1_TIGHT)
             for cm in {b_cache_modifier, 0}}
         # An m-tile of at most half the rows is its expert's only one: its half-height bodies stream the weights.
         ring_g1_half = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=half_rows, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
-            swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m) if half_rows else None
+            swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m, tight=G1_TIGHT) if half_rows else None
         ring_g1_pair = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=2 * sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=0, swiglu_limit=swiglu_limit,
-            act=act, tile_rows=sort_block_m) if G1_PAIR else None
+            act=act, tile_rows=sort_block_m, tight=G1_TIGHT) if G1_PAIR else None
         ring_g2_start, ring_g2_run = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sort_block_m,
             bn=g2_bn, nw=NUM_WAVES, pf=ring_pf2, nbuf=ring_nb2)
         ring_g2_run_half = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=half_rows, bn=g2_bn,
@@ -1815,7 +1849,7 @@ def compile_mega_moe_stage1(
                 p2p_quant_type="dynamic", store_cm=0, fp8_store_cm=2, fp8_rows=fp8_rows, elem_view_stores=True,
                 lean=g2_epi_lean, tok_off=tok_off if const_expr(tok_done) else None,
                 bf16_head_tokens=bf16_head_tokens, wide_bf16=not g2_epi_lean and not tok_done, acc_t=True,
-                wide_fp8=g2_wide_fp8)
+                wide_fp8=g2_wide_fp8, wide_spread=bool(g2_spread), wide_tight=bool(epi_tight & 8))
             # fmt: on
 
         def _run_g2(g2_m, g2_n, g2_cw=None):
@@ -2017,6 +2051,10 @@ def _kernel_knobs(config: MegaMoEConfig) -> dict:
         bf16_head_tokens=k1.bf16_head_tokens, stream_w=k1.stream_w, n_major=k1.n_major,
         comb_fp8_flat=k2.comb_fp8_flat, local_counts=k1.local_counts, g1_pair=k1.g1_pair,
         g2_wide_fp8=k2.wide_fp8, n_major_halves=k1.n_major_halves, comb_hot_reducers=k2.comb_hot_reducers,
+        **({"comb_flag_first": True} if k2.comb_flag_first else {}),
+        **({"g2_spread": True} if k2.g2_spread else {}),
+        **({"prod_cnt_first": True} if k1.prod_cnt_first else {}),
+        **({"epi_tight": k1.epi_tight} if k1.epi_tight else {}),
         # (Passed only when set: the other configs keep their kernels' cache keys.)
         **({"bf16_rows_always": True} if k1.bf16_rows_always else {}),
         **({"en_order": k1.en_order} if k1.en_order else {}),
@@ -2394,7 +2432,8 @@ class SmallMRuntime:
             return launch
         stage1, stage2 = config.stage1, config.stage2
         assert config.p2p_quant == "none" and stage2.block_m == stage1.sort_block_m
-        fused = (stage2.block_n, stage2.block_k, int(self.max_recv), self._reducers)
+        fused = (stage2.block_n, stage2.block_k, int(self.max_recv),
+            config.fused_stage2.comb_reducers or self._reducers)
         # fmt: off
         launch = compile_mega_moe_stage1.lazy(
             model_dim=self.model_dim, inter_dim=self.inter_dim,

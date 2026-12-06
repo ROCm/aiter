@@ -253,6 +253,38 @@ def test_route_exclusions():
     )
 
 
+def _no_fresh(config):
+    """The config without the knobs set per measured bucket (unit_fresh; epi_lean bit 4 and epi_vec)."""
+    return replace(
+        config,
+        fused_stage1=replace(
+            config.fused_stage1, unit_fresh=False, epi_lean=config.fused_stage1.epi_lean & ~16
+        ),
+        fused_stage2=replace(config.fused_stage2, unit_fresh=0, epi_vec=False),
+    )
+
+
+@pytest.mark.parametrize("layout", ("v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2"))
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_unit_fresh_buckets(layout, quant):
+    """The GEMM1 tiles and GEMM2 units compute their lane address vectors per unit at the buckets where that was
+    measured: EP8 up to 1024 rows, 4096 and 16384; EP2 4096 and 16384; EP4 4096."""
+    shape = _ROUTED_LAYOUTS[layout]
+    for mtpr in LARGE_M_MTPRS:
+        for bucket in large_m_buckets(mtpr):
+            config = select_fused_config(bucket, mtpr, quant=quant, **shape)
+            fresh = {
+                "v41_flash_ep8": bucket <= 1024 or bucket in (4096, 16384),
+                "v41_flash_ep4": bucket == 4096,
+                "v41_flash_ep2": bucket in (4096, 16384),
+            }[layout]
+            assert config.fused_stage1.unit_fresh == fresh, (mtpr, bucket)
+            assert config.fused_stage2.unit_fresh == (2 if fresh else 0), (mtpr, bucket)
+            tight = bucket <= 1024 and layout == "v41_flash_ep8"
+            assert config.fused_stage2.epi_vec == tight, (mtpr, bucket)
+            assert bool(config.fused_stage1.epi_lean & 16) == tight, (mtpr, bucket)
+
+
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
     "layout", ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2")
@@ -275,34 +307,93 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 assert config == a4w4, bucket
                 continue
             reference = select_fused_config(tuned, 16384, quant=quant, **shape)
-            if mtpr == 1024 and layout == "v41_flash_ep8" and quant == "a8w4":
-                # The smallest capacity takes the A4W4 decode tune of its buckets; the GEMM1 epilogue's staging
-                # addresses are per tile in its kernels without the in-kernel shared expert (epi_lean bit 3).
+            decode = layout == "v41_flash_ep8" and bucket <= 1024
+            free = mtpr == 1024
+            if decode and quant == "a8w4":
+                # The decode buckets take the A4W4 decode tune; the GEMM1 epilogue's staging addresses are per tile
+                # in its kernels without the in-kernel shared expert (epi_lean bit 3), and its ordered senders
+                # (a sender covers 512 of the capacity's 8 * mtpr items; none from 8192 tokens) send a row at a time.
                 a4w4 = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+                senders = max(48, mtpr // 64) if mtpr <= 4096 else 0
                 assert config.fused_stage1.epi_lean == a4w4.fused_stage1.epi_lean | 8
                 assert config == replace(
                     a4w4,
                     fused_stage1=replace(
-                        a4w4.fused_stage1, epi_lean=config.fused_stage1.epi_lean
+                        a4w4.fused_stage1,
+                        epi_lean=config.fused_stage1.epi_lean,
+                        claim_under=2,
+                        presend_order=(senders, 1, 8, 0) if senders else (),
+                        shared_fused=(128, 128, 256, 111 if free else 159, 1, 0, 20, 1, 159, 1, 0, 0, 0),
+                        shared_fused_skew=(0, 0) if free else (),
                     ),
-                ), bucket
+                ), (mtpr, bucket)
+                continue
+            if decode and quant == "a4w4" and not free:
+                # The decode buckets of the other capacities: the smallest capacity's tune but for its launch
+                # protocol (handshake, count round, histogram gate) and per-token combine start, which follow the
+                # capacity, with the ordered senders the capacity's items need and every consumer on a shared unit
+                # ahead of the gate.
+                small = select_fused_config(bucket, 1024, quant=quant, **shape)
+                senders = max(40, mtpr // 64) if mtpr <= 4096 else 0
+                assert config == replace(
+                    small,
+                    fused_stage1=replace(
+                        small.fused_stage1,
+                        free_launch=False,
+                        early_counts=False,
+                        fast_gate=False,
+                        presend_order=(senders, 2, 8, 0) if senders else (),
+                        shared_fused=(128, 128, 256, 159, 1, 0, 0, 0, 159, 1, 0, 0, 0),
+                        shared_fused_skew=(),
+                    ),
+                    fused_stage2=replace(small.fused_stage2, comb_tok_wait=False),
+                ), (mtpr, bucket)
                 continue
             if mtpr == 1024 and layout == "v41_flash_ep8" and quant == "a4w4":
+                reference = replace(
+                    reference,
+                    fused_stage1=replace(
+                        reference.fused_stage1,
+                        exact_chunks=False,
+                        shared_fused=(),
+                        presend_order=(),
+                        unit_fresh=False,
+                        claim_under=0,
+                    ),
+                    fused_stage2=replace(
+                        reference.fused_stage2,
+                        comb_split=1,
+                        unit128=0,
+                        unit128_a_look=0,
+                        unit128_gate=False,
+                        unit_fresh=0,
+                        early_p=7,
+                    ),
+                )
                 # The smallest capacity alone starts its combine per token (its own payload is MiBs there), with
                 # two waves a token, and launches without the handshake and the count round; a rank on the skewed
-                # schedule runs its full m-tiles as 128-row GEMM2 units and leaves GEMM1 earlier.
+                # schedule runs its full m-tiles as 128-row GEMM2 units and leaves GEMM1 earlier, and its rows leave
+                # in the destinations' expert order from the last 40 consumers; with the 128-row unit in the kernel
+                # the GEMM1 tiles and GEMM2 units compute their lane address vectors per unit.
+                assert config.fused_stage1.presend_order == (40, 2, 8, 0)
                 assert config.fused_stage2.comb_tok_wait
                 assert not reference.fused_stage2.comb_tok_wait
                 assert config.fused_stage1.free_launch
                 assert not reference.fused_stage1.free_launch
+                assert config.fused_stage1.fast_gate and not reference.fused_stage1.fast_gate
                 config = replace(
                     config,
                     fused_stage1=replace(
                         config.fused_stage1,
+                        fast_gate=False,
                         free_launch=False,
                         early_counts=False,
                         exact_chunks=False,
                         shared_fused=(),
+                        shared_fused_skew=(),
+                        presend_order=(),
+                        unit_fresh=False,
+                        claim_under=0,
                     ),
                     fused_stage2=replace(
                         config.fused_stage2,
@@ -311,6 +402,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         unit128=0,
                         unit128_a_look=0,
                         unit128_gate=False,
+                        unit_fresh=0,
                         early_p=reference.fused_stage2.early_p,
                     ),
                 )
@@ -327,7 +419,8 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         shared_kernel_16ths=reference.fused_stage1.shared_kernel_16ths,
                     ),
                 )
-            assert config == reference, (mtpr, bucket)
+            # unit_fresh is per bucket (test_unit_fresh_buckets): the 32768 bucket does not take the 16384 one's.
+            assert _no_fresh(config) == _no_fresh(reference), (mtpr, bucket)
     with pytest.raises(ValueError):
         select_fused_config(
             2 * MAX_MTPR_CLASS, 2 * MAX_MTPR_CLASS, quant=quant, **shape
@@ -593,10 +686,14 @@ def test_ep8_h7168_fused_configs():
     decode = (
         cfg._tune_v41_flash_ep8_a8w4_small,
         cfg._tune_v41_flash_ep8_small_256_of_512,
+        cfg._tune_v41_flash_ep8_a8w4_small_512,
+        cfg._tune_v41_flash_ep8_small_512_epi,
     )
     cfg._V41_FLASH_EP8_SMALL_KNOBS = {}
     cfg._tune_v41_flash_ep8_a8w4_small = lambda config, *_: config
     cfg._tune_v41_flash_ep8_small_256_of_512 = lambda config, *_: config
+    cfg._tune_v41_flash_ep8_a8w4_small_512 = lambda config, *_: config
+    cfg._tune_v41_flash_ep8_small_512_epi = lambda config, *_: config
     cfg._fused_config.cache_clear()
     try:
         _check_ep8_h7168_fused_configs(k26_cases)
@@ -605,6 +702,8 @@ def test_ep8_h7168_fused_configs():
         (
             cfg._tune_v41_flash_ep8_a8w4_small,
             cfg._tune_v41_flash_ep8_small_256_of_512,
+            cfg._tune_v41_flash_ep8_a8w4_small_512,
+            cfg._tune_v41_flash_ep8_small_512_epi,
         ) = decode
         cfg._fused_config.cache_clear()
 
@@ -656,9 +755,11 @@ def test_kimi_k26_large_m_capacities():
 
 # Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune; the large-input
 # launch-protocol knobs free_launch / early_counts / early_presend / source_plan, exact_chunks and wave_tasks;
-# bf16_rows_always and en_order with the V4.1-Flash draft layout and per-bucket tables): they enter the table only
+# bf16_rows_always and en_order with the V4.1-Flash draft layout and per-bucket tables; presend_order): they enter the table only
 # when set, so a pinned digest changes only where a config sets one.
 _LATE_KNOBS = (
+    "fast_gate",
+    "shared_fused_skew",
     "stream_w",
     "free_launch",
     "early_counts",
@@ -676,9 +777,18 @@ _LATE_KNOBS = (
     "shared_tile",
     "shared_dispatch_xcd",
     "comb_hot_reducers",
+    "comb_reducers",
+    "comb_flag_first",
+    "g2_spread",
+    "prod_cnt_first",
     "shared_kernel_16ths",
     "bf16_rows_always",
     "en_order",
+    "presend_order",
+    "unit_fresh",
+    "claim_under",
+    "epi_vec",
+    "epi_tight",
 )
 
 
@@ -763,7 +873,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # current table. Pinned with the ring GEMM cores at every small-input bucket and the per-bucket table
 # (_V41_FLASH_EP8_SMALL_KNOBS) from 8 to 256 tokens.
 _V41EP8_FUSED_DIGEST = (
-    "417b6f141936df6499b8bb0aea97c7a22c02c166b02438385184d8f234eff2bc"
+    "e045490f6b3f1c9ccce50bdf60d5adf273088c8f594be588d1d70ddb284a6bbd"
 )
 
 
@@ -796,7 +906,8 @@ def test_v41ep8_small_m_buckets_share_one_protocol(mtpr, quant):
             )
         )
         assert not k.tok_done or (k.tok_counters and config.stage2.block_n == 256)
-    assert protocols == {(True, True, 4, False)}
+    # The 512-token runtime takes its route slots from rank-local counters, in every bucket.
+    assert protocols == {(True, True, 4, mtpr == 512)}
 
 
 @pytest.mark.parametrize("mtpr", (256, 512))
@@ -821,9 +932,17 @@ def test_v41ep8_a4w4_small_decode_knobs(mtpr):
         # ... in 128-row m-tiles, and a rank with a hot expert reduces on its whole grid.
         assert k1.shared_tile == ((128, 64, 128) if shared else ()), bucket
         assert k2.comb_hot_reducers == (512 if bucket == 512 else 0), bucket
+        # ... at the 512 bucket (and 257..383 rows) every rank does, and the flag leaves before the counter reset.
+        assert k2.comb_reducers == (512 if shared else 0), bucket
+        assert k2.comb_flag_first == shared, bucket
         # A pair claim leaves GEMM2 its own claim word.
         assert not k1.g1_pair or k2.early_k > 0
-        assert not k1.local_counts
+        # The 512-token runtime: rank-local route slots (one protocol, so every bucket), and GEMM2 row stores that
+        # spread each pass over the tile.
+        assert k1.local_counts == (mtpr == 512)
+        assert k1.prod_cnt_first == (mtpr == 512)
+        assert k1.epi_tight == ({256: 27, 512: 11}.get(bucket, 0) if mtpr == 512 else 0)
+        assert k2.g2_spread == (mtpr == 512)
         a8 = select_fused_config(bucket, mtpr, quant="a8w4", **V41_FLASH_EP8_SHAPE)
         k1, k2 = a8.fused_stage1, a8.fused_stage2
         on = bucket == 512 or (bucket, mtpr) == (256, 512)
@@ -838,8 +957,15 @@ def test_v41ep8_a4w4_small_decode_knobs(mtpr):
         assert knobs == (
             (2, True, True, True) if on else (0, False, False, False)
         ), bucket
-        assert not k1.g1_pair and not k1.local_counts
-        assert k1.shared_dispatch_cu == (128 if on else 0), bucket
+        # The A8W4 512-token runtime takes the A4W4 one's protocol, and its combine knobs where the A4W4 buckets do.
+        assert not k1.g1_pair
+        assert (k1.local_counts, k1.prod_cnt_first, k2.g2_spread) == (mtpr == 512,) * 3
+        assert k1.epi_tight == (11 if mtpr == 512 and bucket in (256, 512) else 0)
+        assert (k2.comb_reducers, k2.comb_flag_first) == (
+            (512, True) if mtpr == 512 and bucket in (256, 512) else (0, False)
+        ), bucket
+        # shared_in: an FP8 row is twice the bytes, so the 512-token runtime keeps 5 XCDs of producers.
+        assert k1.shared_dispatch_cu == ((160 if mtpr == 512 else 128) if on else 0), bucket
         assert k1.shared_dispatch_xcd == on, bucket
         assert k1.shared_tile == ((128, 64, 128) if on else ()), bucket
         assert k2.comb_hot_reducers == (512 if on else 0), bucket
@@ -1066,7 +1192,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "478058339b31fba547ef899f0d60eb80fcfd3c5af0cedca3fece8c77ec886330"
+_EP2_FUSED_DIGEST = "a042a71beb5b83d301f75892e13fba805de3ef4377ec61591ea42e0588e5788a"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1408,7 +1534,7 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                             **{name: getattr(k2, name) for name in _EP4_PREFILL_STAGE2},
                         ),
                     )
-                    assert same == capacity, (mtpr, bucket)
+                    assert _no_fresh(same) == _no_fresh(capacity), (mtpr, bucket)
                     rows = 3 if shape == V41_FLASH_EP4_SHAPE else 5
                     assert config.fused_stage2.ret_merge == (
                         rows if bucket >= 4096 else 0
@@ -1417,15 +1543,18 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                         assert config.fused_stage2.early_p == (
                             5 if bucket >= 8192 else 7
                         )
-                elif shape == V41_FLASH_EP8_SHAPE and mtpr == 1024:
-                    # The smallest capacity: the A4W4 decode tune (test_large_m_capacities_share_one_tune), with
-                    # its in-kernel shared expert, at both buckets.
-                    assert config == capacity, bucket
-                    assert config.fused_stage1.shared_fused[:4] == (64, 128, 256, 159)
+                elif shape == V41_FLASH_EP8_SHAPE and bucket <= 1024:
+                    # The decode buckets: the A4W4 decode tune (test_large_m_capacities_share_one_tune), with its
+                    # in-kernel shared expert; the smallest capacity's ordered senders skip the unit ahead of the
+                    # gate and its skewed launches the plan consumers'.
+                    assert config == select_fused_config(1024, mtpr, quant=quant, **shape), bucket
+                    free = mtpr == 1024
+                    assert config.fused_stage1.shared_fused[:4] == (128, 128, 256, 111 if free else 159)
+                    assert config.fused_stage1.shared_fused_skew == ((0, 0) if free else ())
                     assert config.fused_stage2.unit128_gate
                 elif shape == V41_FLASH_EP8_SHAPE:
                     # shared_in: the kernel computes the shared expert at 2048 / 4096 / 8192 tokens (wide units).
-                    prefill = bucket >= 2048
+                    prefill = True
                     plan = config.fused_stage1.shared_fused
                     assert bool(plan) == (bucket in (2048, 4096, 8192)), bucket
                     assert not plan or plan[:4] == (64, 256, 512, 96)
@@ -1436,7 +1565,7 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                     reference = select_fused_config(
                         2048 if prefill else 1024, 16384, quant=quant, **shape
                     )
-                    assert (
+                    assert _no_fresh(
                         replace(
                             config,
                             fused_stage1=replace(
@@ -1445,8 +1574,7 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                                 shared_kernel_16ths=16,
                             ),
                         )
-                        == reference
-                    ), (mtpr, bucket)
+                    ) == _no_fresh(reference), (mtpr, bucket)
                     assert config.fused_stage1.plan_spread == prefill
                     assert config.fused_stage2.unit128 == (2 if prefill else 0)
                     assert not config.fused_stage2.ret_merge
@@ -1466,9 +1594,9 @@ _A4W4_DIGEST_LARGE_MTPRS = {
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
-    "v41_flash_ep8": "ac74bec9222a1f1e2b46c388f84b3dd9993ddd36738affe377489573c5732de6",
-    "v41_flash_ep4": "a441a186fb2737b0ca90af412263ba5c9bd3ba7d845e999f4a2563540137442d",
-    "v41_flash_ep2": "a1ee16d373b2a1a9e70a5762bce19ff928e78e0442f2e2d934161bc73955b001",
+    "v41_flash_ep8": "ba0c0925876687d134d1892dd30490cface7d6ede1c15ada34ba5b848943b5d9",
+    "v41_flash_ep4": "9cb70446920d966758f944349ced5d69ab5735c6c817ff07a485e1e4879dedcb",
+    "v41_flash_ep2": "c54e83a509be2feb8d9b574e9aa27f0097f12ab6d811ff144ecbfa70f30bdeee",
 }
 
 
@@ -1504,6 +1632,4 @@ def test_v41ep8_a4w4_small_buckets_skew_knobs(mtpr):
         a8 = select_fused_config(
             bucket, mtpr, quant="a8w4", **V41_FLASH_EP8_SHAPE
         ).fused_stage1
-        assert (a8.presend_all_tokens, a8.multi_tile_cached_w) == (
-            expected if mtpr == 1024 else (0, False)
-        ), bucket
+        assert (a8.presend_all_tokens, a8.multi_tile_cached_w) == expected, bucket
