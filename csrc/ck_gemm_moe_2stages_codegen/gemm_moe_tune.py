@@ -7883,6 +7883,13 @@ class Mxfp4FlydslTuner(FmoeTuner):
         activation = str(row.get("act_type")).rsplit(".", 1)[-1].lower()
         if activation not in ("silu", "situv2", "swiglu"):
             return f"unsupported act_type: {row.get('act_type')!r}"
+        # The runtime rejects other activations for a4w4 MXMOE under EP.
+        if (
+            self._ep_size() > 0
+            and activation != "situv2"
+            and self._row_a_dtype(row) != "fp8"
+        ):
+            return f"MXMOE under EP is only validated for SiTUv2, got {row.get('act_type')!r}"
         if (
             activation == "situv2"
             and self._invocation_configuration()["swiglu_limit"] is not None

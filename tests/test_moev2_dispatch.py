@@ -2474,18 +2474,14 @@ def test_a4w4_mxmoe_rows_discarded_as_legacy(monkeypatch):
         prefix(*bm128) + f"sort block_m=64 and GEMM2 {bm128[1]!r} must both match "
         "GEMM1 BM=128; using default heuristics"
     )
-    # Under EP, MXMOE runs the atomic and reduce epilogs for every activation.
+    # Under EP, a4w4 MXMOE runs SiTUv2 only (a8w4 also runs Silu and Swiglu).
     p = _a4w4_problem(
         token=4096, shape=(4096, 2048, 288, 8), is_shuffled=True, is_ep=True
     )
-    scatter = bm128[1].replace("_atomic_nt_", "_scatter_")
-    assert warnings(p, {**_MXMOE_BM128_ROW, "kernelName2": scatter}) == (
-        prefix(bm128[0], scatter) + "the scatter GEMM2 epilog is not validated "
-        "under EP; using default heuristics"
+    assert warnings(p, _MXMOE_BM128_ROW) == (
+        prefix(*bm128) + "MXMOE under EP is only validated for SiTUv2, got "
+        f"{ActivationType.Silu}; using default heuristics"
     )
-    res = _a4w4_resolve(monkeypatch, p, _MXMOE_BM128_ROW)
-    assert res.plan.source == "tuned"
-    assert res.metadata.stage1.keywords["kernelName1"] == bm128[0]
 
 
 def test_post_reduction_rows_discarded_for_other_layouts(monkeypatch):

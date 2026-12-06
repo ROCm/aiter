@@ -320,8 +320,14 @@ def mxfp4_row_rejection(p, row) -> RowRejection | None:
     # experts (#8014).
     elif p.is_ep and parsed_g1["BM"] == 16:
         reason = "BM16 MXMOE is not supported under EP yet"
-    # MXMOE under EP is validated for Silu, Swiglu and SiTUv2 with an atomic or
-    # reduce layout GEMM2 (op_tests/test_moe_ep.py).
+    # MXMOE under EP: a4w4 rows are validated only for SiTUv2; a8w4 rows also run
+    # Silu and Swiglu (op_tests/test_moe_ep.py), with an atomic or reduce layout GEMM2.
+    elif (
+        p.is_ep
+        and parsed_g1["a_dtype"] != "fp8"
+        and activation != ActivationType.Situv2
+    ):
+        reason = f"MXMOE under EP is only validated for SiTUv2, got {activation}"
     elif p.is_ep and parse_flydsl_v2_gemm2_kernel(kn2) is None:
         reason = f"EP requires a flydsl_moe2_layout_ GEMM2, got {kn2!r}"
     elif p.is_ep and parse_flydsl_v2_gemm2_kernel(kn2)["epilog"] == "scatter":

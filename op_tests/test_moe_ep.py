@@ -400,6 +400,8 @@ _EP_MXMOE_DISCARD_REASONS = (
     "BM16 MXMOE is not supported under EP yet",
     "EP requires a flydsl_moe2_layout_ GEMM2",
     "the scatter GEMM2 epilog is not validated under EP",
+    # a4w4 rows only; an a8w4 row run with Silu or Swiglu is never discarded for it.
+    "MXMOE under EP is only validated for SiTUv2",
 )
 
 
