@@ -487,6 +487,8 @@ def _flydsl_stage2_wrapper(
         force_reduce=force_reduce,
         stage2_fp8=stage2_fp8,
         requires_reduce=requires_reduce,
+        # Only a `_pt` name passes the key, so other kernels' calls are unchanged.
+        **({"per_token": True} if parsed.get("per_token") else {}),
     )
 
 

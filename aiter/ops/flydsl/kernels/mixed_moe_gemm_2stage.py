@@ -120,6 +120,7 @@ def compile_mixed_moe_gemm2(
     xcd_swizzle: int = 0,
     use_global_a: bool = True,
     num_xcds: int = 8,
+    per_token: bool = False,
 ):
     """Compile an ordinary stage2 MoE kernel."""
     return compile_mixed_moe_gemm2_common(
@@ -148,4 +149,5 @@ def compile_mixed_moe_gemm2(
         b_nt=b_nt,
         xcd_swizzle=xcd_swizzle,
         num_xcds=num_xcds,
+        per_token=per_token,
     )
