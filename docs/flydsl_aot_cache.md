@@ -266,9 +266,10 @@ warm-up is; switched off, each M's first request builds its own entry, as a
 shape without a tuned row does. `AITER_FLYDSL_AOT_PREBUILD_GEMM=1` makes a
 `PREBUILD_KERNELS` build replay the tables as well (`common.AOT_MODULES`),
 e.g. for an image whose cache directory cannot be written at run time: run
-such an image with `AITER_FLYDSL_AOT_WARM_UP=0`, as a prebuild leaves no
-stamp, so each shape's first lookup would start a replay that finds its
-entries built;
+such an image with `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`, which turns off the
+warm-up of a shape at its lookup alone (the other ops still warm up), as a
+prebuild leaves no stamp, so each shape's first lookup would start a replay
+that finds its entries built;
 `GPU_ARCHS=<gfx> python -m aiter.aot.flydsl.gemm [--cu-num <cu>]` does the
 same by hand. `op_tests/flydsl_gemm_warm_up_coverage.py` checks, without a
 GPU, that the warm-up of every tuned GEMM table leaves no row to build at a
@@ -317,7 +318,11 @@ warm-up. What differs:
   (`aot_warm_up.warm_up_tuned_tables()`, or
   `python -m aiter.ops.flydsl.aot_warm_up --tuned-gemm [table ...]` from a
   shell, with `AITER_CONFIG_GEMM_*` naming its model's tables): a lookup of
-  a table warmed up so starts no replay.
+  a table warmed up so starts no replay, also one that waited for that
+  replay. A table with no FlyDSL row for the device starts none; one that
+  is named and does not exist is an error of the command. Measured, 64
+  workers, the merged tables of every model: gfx950 with 256 CUs, eight
+  replays of 14 to 117 s, 26,975 jobs.
 - **Rows of other backends.** The replay also visits the M that rows of other
   backends serve (`gemm.probe_jobs`), which a build's replay has no job for:
   a lookup pads M up to an OPUS row, its kernel does not take that M, and the

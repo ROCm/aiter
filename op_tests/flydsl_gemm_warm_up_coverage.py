@@ -468,6 +468,9 @@ def main() -> int:
         )
     ]
     print(f"{len(csvs)} tuned GEMM CSVs; cache directory {root}\n")
+    if not csvs:
+        print("FAILED: no table to check")
+        return 1
     for path in csvs:
         rel = path if args.merged else os.path.relpath(path, repo)
         rows = _rows(path)

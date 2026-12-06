@@ -362,6 +362,11 @@ def _opus_bpreshuffle_kid(
 # (B, N, K, w_scale_block, gfx, cu_num) whose warm-up is settled: the entries
 # below look their row up at every launch, which must not pay for the hook.
 _WARMED_BPRESHUFFLE_SHAPES: set = set()
+# The same for a shape the hook left open (the warm-up is off, or off for
+# now: a tuner, a preload under COMPILE_ONLY), with the launches left until
+# it is asked again: asking costs up to some microseconds.
+_OPEN_BPRESHUFFLE_SHAPES: dict = {}
+_ASK_AGAIN_AFTER = 1024
 
 
 def _warm_up_bpreshuffle_shape(
@@ -374,6 +379,11 @@ def _warm_up_bpreshuffle_shape(
     shape = (g, n, k, w_scale_block, gfx, cu_num)
     if shape in _WARMED_BPRESHUFFLE_SHAPES:
         return
+    left = _OPEN_BPRESHUFFLE_SHAPES.get(shape, 0)
+    if left:
+        _OPEN_BPRESHUFFLE_SHAPES[shape] = left - 1
+        return
+    _OPEN_BPRESHUFFLE_SHAPES[shape] = _ASK_AGAIN_AFTER
     if warm_up_tuned_shape(
         _mxscale_bmm_tuned_path(True),
         n,
@@ -384,6 +394,7 @@ def _warm_up_bpreshuffle_shape(
         w_scale_block=w_scale_block,
     ):
         _WARMED_BPRESHUFFLE_SHAPES.add(shape)
+        del _OPEN_BPRESHUFFLE_SHAPES[shape]
 
 
 # Same family, preshuffled weight.

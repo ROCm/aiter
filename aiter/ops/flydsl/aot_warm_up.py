@@ -113,6 +113,9 @@ ENV = "AITER_FLYDSL_AOT_WARM_UP"
 _TIMEOUT_ENV = "AITER_FLYDSL_AOT_WARM_UP_TIMEOUT"
 _RETRY_ENV = "AITER_FLYDSL_AOT_WARM_UP_RETRY"
 _JOBS_ENV = "AITER_FLYDSL_AOT_WARM_UP_JOBS"
+# ``0`` turns off the warm-up of a tuned shape at its lookup alone, for an
+# image whose build prebuilt the tuned tables: the modules still warm up.
+SHAPES_ENV = "AITER_FLYDSL_AOT_WARM_UP_SHAPES"
 # Worker processes of a shape's replay, unless ``_JOBS_ENV`` names another
 # count: half of the CPUs, and no more than this. A shape has some tens of
 # kernels, so more would idle: its replay is a few seconds of starting and
@@ -154,6 +157,12 @@ def _unlock_in_child() -> None:
 
 
 os.register_at_fork(after_in_child=_unlock_in_child)
+
+
+def shapes_enabled() -> bool:
+    """Whether a tuned lookup warms its shape up: :func:`enabled`, and not
+    ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``."""
+    return os.environ.get(SHAPES_ENV, "").strip() != "0" and enabled()
 
 
 def _seconds(name: str, default: float) -> float:
@@ -280,7 +289,9 @@ def warm_up_shape(module_name: str, csv_path: str, **cells) -> str | None:
     replay: its shapes then start none (:func:`warm_up_tuned_tables`).
     ``module_name`` is the replay module of the table. Returns as
     :func:`warm_up_module` does."""
-    if not enabled():
+    # A table warmed up at once was asked for by name: only a lookup's own
+    # warm-up has a switch of its own.
+    if not (shapes_enabled() if cells else enabled()):
         return OFF
     shape = tuple(sorted((name, str(value)) for name, value in cells.items()))
     key = (module_name, csv_path, shape)
@@ -321,7 +332,8 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
     only = tuple(f"{name}={value}" for name, value in shape)
     target = [arch, f"cu_num={cu}"]
     # A replay of the whole table for the device built this shape too.
-    if shape and _stamp(module_name, (csv_path,), target, False).exists():
+    table = _stamp(module_name, (csv_path,), target, False)
+    if shape and table.exists():
         return ALREADY_WARMED_UP
     stamp = _stamp(module_name, (csv_path,), [*target, *only], False)
     stamped = _stamped(stamp)
@@ -344,7 +356,7 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
             f"traces the others on the JIT path. To build them once, point "
             f"AITER_FLYDSL_AOT_CACHE_DIR at a writable directory, or build "
             f"the image with AITER_FLYDSL_AOT_PREBUILD_GEMM=1 (and run it "
-            f"with AITER_FLYDSL_AOT_WARM_UP=0)",
+            f"with {SHAPES_ENV}=0)",
             logging.WARNING if first else logging.DEBUG,
         )
     # The lock of every warm-up of this cache directory (``_warm_up``): one
@@ -356,12 +368,18 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
     failed = stamp.with_suffix(".failed")
 
     def ran() -> bool:
+        # Also the replay of the whole table, which another process may be
+        # the one running: this shape then needs none of its own.
+        if stamp.exists() or (shape and table.exists()):
+            return True
         try:
-            return stamp.exists() or failed.stat().st_mtime >= waiting_since - 1
+            return failed.stat().st_mtime >= waiting_since - 1
         except OSError:
             return False
 
     with _replay_lock(lock, ran) as locked:
+        if shape and table.exists():
+            return ALREADY_WARMED_UP
         stamped = _stamped(stamp, since=waiting_since)
         if stamped:
             return stamped
@@ -371,9 +389,20 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
         # The replay's lookups read the table its jobs come from, also where
         # a lookup was given another file than the runtime's own.
         config = importlib.import_module(module_name).config_env([csv_path])
-        return _replay(
+        outcome = _replay(
             module_name, (csv_path,), arch, cu, stamp, only, _workers(), config
         )
+        # The stamp is named after the table as it was read here, and the
+        # replay read it after that: the runtime's merged tables are files
+        # that another aiter process (another checkout, other
+        # ``AITER_CONFIG_*``) writes again. One that changed meanwhile has no
+        # stamp, so its shapes are not taken for built.
+        if outcome == WARMED_UP:
+            after = _stamp(module_name, (csv_path,), [*target, *only], False)
+            if after != stamp:
+                stamp.unlink(missing_ok=True)
+                logger.info(f"FlyDSL AOT warm-up: {csv_path} changed while it ran")
+        return outcome
 
 
 def warm_up_all(names=None) -> dict:
@@ -397,13 +426,27 @@ def warm_up_tuned_tables(csv_paths=None) -> dict:
     tables to warm up, by default those the runtime's lookups read (the
     merged table of every model, unless ``AITER_CONFIG_GEMM_*`` names a
     model's own: naming them here merges them). Returns what each table came
-    to, by path (:func:`warm_up_module`). A lookup of a table warmed up so
-    starts no replay; one of an edited table, or of another device, still
-    warms its own shape up."""
+    to, by path (:func:`warm_up_module`): a table that was named and does
+    not exist is skipped, and one with no FlyDSL row for the device has no
+    job. A lookup of a table warmed up so starts no replay; one of an edited
+    table, or of another device, still warms its own shape up."""
     from aiter.aot.flydsl import gemm
+    from aiter.ops.gemm_op_common import has_device_rows
+
+    from .aot_cache import _cu_num, _target_arch
 
     paths = list(gemm.DEFAULT_CSVS) if csv_paths is None else list(csv_paths)
-    return {path: warm_up_shape("aiter.aot.flydsl.gemm", path) for path in paths}
+    outcomes = {}
+    for path in paths:
+        if not os.path.isfile(path):
+            # A table that was named must exist; a default one may not.
+            named = csv_paths is not None
+            outcomes[path] = _skipped(path, "no such table") if named else NO_JOB
+        elif enabled() and not has_device_rows(path, _target_arch(), _cu_num()):
+            outcomes[path] = NO_JOB  # no process to build nothing
+        else:
+            outcomes[path] = warm_up_shape("aiter.aot.flydsl.gemm", path)
+    return outcomes
 
 
 def _warm_up(name: str) -> str | None:

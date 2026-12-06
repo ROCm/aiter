@@ -30,8 +30,8 @@ Usage, on the device (one idle GPU)::
     python op_tests/flydsl_gemm_warm_up_first_call.py --shapes 2 \\
         --tables a8w8_blockscale_tuned_gemm bf16_tuned_gemm
 
-Exit status 1 if a warmed-up shape traced or compiled anything, or the
-control built nothing.
+Exit status 1 if a warmed-up shape traced or compiled anything, the control
+built nothing, or a call failed other than at a size the runtime refuses.
 """
 
 from __future__ import annotations
@@ -124,6 +124,7 @@ def _child(table_name: str, shape: dict) -> None:
     _count_flydsl()
     import aiter  # noqa: F401  the runtime, as a serving process has it
     from aiter.aot.flydsl import gemm
+    from aiter.aot.flydsl.replay import _refused
 
     table = gemm._TABLES[table_name]
     jobs = [job for job in _device_jobs(table) if _shape_of(table, job) == shape]
@@ -142,14 +143,17 @@ def _child(table_name: str, shape: dict) -> None:
     _call(calls[0])
     first = time.perf_counter() - started
     after_first = dict(_COUNTS)
-    slowest, errors = 0.0, []
+    slowest, errors, refused = 0.0, [], []
     started = time.perf_counter()
     for job in calls[1:]:
         at = time.perf_counter()
         try:
             _call(job)
-        except Exception as error:  # noqa: BLE001  a size the runtime refuses
-            errors.append(f"M={job['m']}: {type(error).__name__}: {error}"[:200])
+        except Exception as error:  # noqa: BLE001  reported, see below
+            reason = f"{type(error).__name__}: {error}"
+            # A size the runtime refuses (``gemm.REFUSALS``) is no failure.
+            limit = isinstance(error, NotImplementedError) or _refused(gemm, reason)
+            (refused if limit else errors).append(f"M={job['m']}: {reason}"[:200])
         slowest = max(slowest, time.perf_counter() - at)
     result = {
         "sizes": len(calls),
@@ -159,6 +163,7 @@ def _child(table_name: str, shape: dict) -> None:
         "first_call": after_first,
         "total": dict(_COUNTS),
         "errors": errors[:3],
+        "refused": len(refused),
     }
     print("RESULT " + json.dumps(result), flush=True)
 
@@ -166,8 +171,17 @@ def _child(table_name: str, shape: dict) -> None:
 def _run(table_name: str, shape: dict, cache: str, warm_up: bool) -> dict:
     env = dict(os.environ)
     env["FLYDSL_RUNTIME_CACHE_DIR"] = cache
-    env.pop("AITER_FLYDSL_AOT_CACHE_DIR", None)
-    env.pop("AITER_FLYDSL_AOT_WARM_UP", None)
+    # The defaults of a serving process: ``verify`` re-traces every entry it
+    # loads, which would count here.
+    for name in (
+        "AITER_FLYDSL_AOT_CACHE_DIR",
+        "AITER_FLYDSL_AOT_CACHE",
+        "AITER_FLYDSL_AOT_RUNTIME_BUILD",
+        "AITER_FLYDSL_AOT_WARM_UP",
+        "AITER_FLYDSL_AOT_WARM_UP_SHAPES",
+        "COMPILE_ONLY",
+    ):
+        env.pop(name, None)
     if not warm_up:
         env["AITER_FLYDSL_AOT_WARM_UP"] = "0"
     command = [sys.executable, __file__, "--_child", table_name, json.dumps(shape)]
@@ -225,6 +239,7 @@ def main() -> int:
                 total = run["total"]
                 built = sum(total.values())
                 bad = bool(built) if name != "control" else not built
+                bad |= bool(run["errors"])  # a call that failed
                 failed |= bad
                 print(
                     f"  {name:12} sizes={run['sizes']} first call "

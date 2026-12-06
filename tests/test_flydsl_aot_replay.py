@@ -2481,12 +2481,18 @@ def test_a_batched_launch_asks_for_its_shape_once(shape_env, monkeypatch):
     monkeypatch.setattr(ops, "warm_up_tuned_shape", hook)
     monkeypatch.setattr(ops, "_mxscale_bmm_tuned_path", lambda bpreshuffle: "a.csv")
     monkeypatch.setattr(ops, "_WARMED_BPRESHUFFLE_SHAPES", set())
+    monkeypatch.setattr(ops, "_OPEN_BPRESHUFFLE_SHAPES", {})
+    monkeypatch.setattr(ops, "_ASK_AGAIN_AFTER", 2)
     shape = (8, 64, 128, "32x32", "gfx950", 256)
-    ops._warm_up_bpreshuffle_shape(*shape)
-    settled[0] = True
-    ops._warm_up_bpreshuffle_shape(*shape)
-    ops._warm_up_bpreshuffle_shape(*shape)
+    # Left open (the warm-up is off for now): asked again, but not at every
+    # launch, which would pay for the hook each time.
+    for _ in range(4):
+        ops._warm_up_bpreshuffle_shape(*shape)
     assert len(asked) == 2
+    settled[0] = True
+    for _ in range(6):
+        ops._warm_up_bpreshuffle_shape(*shape)
+    assert len(asked) == 3 and not ops._OPEN_BPRESHUFFLE_SHAPES
     assert asked[0] == (64, 128, "gfx950", 256, {"b": 8, "w_scale_block": "32x32"})
 
 
@@ -2747,3 +2753,95 @@ def test_a_table_whose_replay_failed_leaves_its_shapes_to_warm_up(shape_env):
     shape_env.returncode = 0
     gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128)
     assert len(shape_env.commands) == 2 and "--only" in shape_env.commands[-1][0]
+
+
+def test_a_named_table_must_exist_and_one_with_no_row_starts_no_replay(
+    shape_env, tmp_path
+):
+    from aiter.ops.flydsl import aot_warm_up
+
+    missing = str(tmp_path / "a8w8_bpreshuffle_tuned_gemm_typo.csv")
+    other = tmp_path / "bf16_tuned_gemm.csv"  # tuned for another device only
+    other.write_text("gfx,cu_num,M,N,K,libtype\ngfx942,80,1,64,128,flydsl\n")
+    outcomes = aot_warm_up.warm_up_tuned_tables([missing, str(other)])
+    assert outcomes == {missing: aot_warm_up.SKIPPED, str(other): aot_warm_up.NO_JOB}
+    assert not shape_env.commands
+
+
+def test_a_shape_that_waited_for_its_table_s_replay_runs_none(shape_env, monkeypatch):
+    """Another rank warms the whole table up while this one waits for the
+    lock: its shape is built by then."""
+    import contextlib
+
+    from aiter.ops.flydsl import aot_warm_up
+
+    @contextlib.contextmanager
+    def lock_after_the_table_s_replay(path, ran=None):
+        table = aot_warm_up._stamp(
+            _GEMM, (shape_env.table,), ["gfx950", "cu_num=256"], False
+        )
+        table.write_text("the table's replay\n")
+        assert ran()  # what ends the wait
+        yield True
+
+    monkeypatch.setattr(aot_warm_up, "_replay_lock", lock_after_the_table_s_replay)
+    outcome = aot_warm_up.warm_up_shape(_GEMM, shape_env.table, n=64, k=128)
+    assert outcome == aot_warm_up.ALREADY_WARMED_UP and not shape_env.commands
+
+
+def test_the_shapes_switch_leaves_the_other_warm_ups_on(shape_env, monkeypatch):
+    """For an image whose build prebuilt the tuned tables: its shapes need
+    no replay, the ops no build prebuilds still do."""
+    from aiter.ops import gemm_op_common
+    from aiter.ops.flydsl import aot_warm_up
+
+    monkeypatch.setenv(aot_warm_up.SHAPES_ENV, "0")
+    assert gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128) is False
+    assert aot_warm_up.warm_up_shape(_GEMM, shape_env.table, n=64, k=128) == "off"
+    assert not shape_env.commands
+    assert aot_warm_up.enabled() and not aot_warm_up.shapes_enabled()
+    # A table that is asked for by name is warmed up all the same.
+    aot_warm_up.warm_up_tuned_tables([shape_env.table])
+    assert len(shape_env.commands) == 1
+
+
+def test_a_table_that_changed_while_its_replay_ran_is_not_stamped(shape_env):
+    """The runtime's merged tables are files another aiter process may write
+    again: a stamp must not vouch for rows the replay did not read."""
+    from aiter.ops.flydsl import aot_warm_up
+
+    run = aot_warm_up.subprocess.run
+
+    def run_and_edit(command, env, **kwargs):
+        shape_env.path.write_text(
+            "gfx,cu_num,M,N,K,libtype\ngfx950,256,2,64,128,flydsl\n"
+        )
+        return run(command, env, **kwargs)
+
+    aot_warm_up.subprocess.run = run_and_edit
+    try:
+        outcome = aot_warm_up.warm_up_shape(_GEMM, shape_env.table, n=64, k=128)
+    finally:
+        aot_warm_up.subprocess.run = run
+    assert outcome == aot_warm_up.WARMED_UP and not shape_env.stamps()
+
+
+def test_an_install_without_flydsl_warms_nothing_up_and_says_nothing(
+    shape_env, monkeypatch
+):
+    import builtins
+
+    from aiter.ops import gemm_op_common
+
+    real_import = builtins.__import__
+
+    def no_flydsl(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 1 and name == "flydsl":
+            raise ModuleNotFoundError("No module named 'flydsl'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    warned = []
+    monkeypatch.setattr(gemm_op_common.logger, "warning", warned.append)
+    monkeypatch.setattr(builtins, "__import__", no_flydsl)
+    assert gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128) is True
+    assert not warned and not shape_env.commands
