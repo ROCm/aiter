@@ -41,6 +41,7 @@ from aiter.moev2.dispatch import (
 from aiter.moev2.problem import (
     FEATURES,
     ActSpec,
+    CallFacts,
     FrozenMap,
     MoeProblem,
     ScaleSpec,
@@ -1813,9 +1814,9 @@ def test_stage_one_output_lives_until_the_run_returns(monkeypatch):
 
     real_run = executor.run
 
-    def run(c, metadata, plan, q_dtype_a, after_sort=None):
+    def run(c, metadata, plan, q_dtype_a, **kwargs):
         metadata = replace(metadata, stage1=stage1, stage2=stage2)
-        return real_run(c, metadata, plan, q_dtype_a, after_sort)
+        return real_run(c, metadata, plan, q_dtype_a, **kwargs)
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
@@ -2525,6 +2526,201 @@ def test_a4w4_tuned_rows_pick_the_mxmoe_and_layout_v2_segments(monkeypatch):
     )
 
 
+_DECODE_ROW = {
+    "block_m": 32,
+    "ksplit": 0,
+    "run_1stage": 0,
+    "kernelName1": "flydsl_moe1_afp4_wfp4_bf16_t32x64x256_w4_fp4",
+    "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32",
+}
+
+
+def _decode_call(tokens=8, **changes):
+    call = {
+        "hidden_states": torch.empty(tokens, 4096, dtype=dtypes.bf16, device="meta"),
+        "topk_ids": torch.empty(tokens, 10, dtype=dtypes.i32, device="meta"),
+        "topk_weight": torch.empty(tokens, 10, dtype=dtypes.fp32, device="meta"),
+        "w1": torch.empty(512, 1024, 2048, dtype=dtypes.fp4x2, device="meta"),
+        "w2": torch.empty(512, 4096, 256, dtype=dtypes.fp4x2, device="meta"),
+    }
+    return {**call, **changes}
+
+
+def test_call_facts_are_what_legacy_reads_on_every_call(monkeypatch):
+    from aiter.moev2 import hooks
+    from aiter.moev2.migration import local
+    from aiter.moev2.segments import sort
+
+    monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx950")
+    for name in (
+        "AITER_FLYDSL_FORCE_REDUCE",
+        "AITER_FLYDSL_STAGE2_FP8",
+        "AITER_MXFP4_INTERMEDIATE",
+        "AITER_OPUS_STAGE2_FP8",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert local.call_facts(_decode_call()) == CallFacts(decode_inputs=True)
+    for name, value, fact in (
+        ("AITER_FLYDSL_FORCE_REDUCE", "1", {"force_reduce": True}),
+        ("AITER_FLYDSL_STAGE2_FP8", "1", {"stage2_fp8": True}),
+        ("AITER_MXFP4_INTERMEDIATE", "1", {"mxfp4_intermediate": True}),
+        ("AITER_OPUS_STAGE2_FP8", "0", {"opus_stage2_fp8": False}),
+    ):
+        with monkeypatch.context() as env:
+            env.setenv(name, value)
+            facts = local.call_facts(_decode_call())
+            assert facts == CallFacts(decode_inputs=True, **fact), name
+    # Stage 2's bf16 output of M x 4096 values passes 4 GiB at M = 2**19.
+    for tokens, over in ((2**19 - 1, False), (2**19, True)):
+        facts = local.call_facts(_decode_call(tokens))
+        assert facts == CallFacts(out_over_4gib=over), tokens
+    strided = torch.empty(8, 20, dtype=dtypes.i32, device="meta")[:, ::2]
+    for changes in (
+        {"topk_weight": torch.empty(8, 10, dtype=dtypes.bf16, device="meta")},
+        {"topk_ids": strided},
+        {"topk_ids": torch.empty(8, 10, dtype=torch.int64, device="meta")},
+        {"hidden_states": torch.empty(8, 2048, dtype=dtypes.bf16, device="meta")},
+        {"topk_ids": torch.empty(4, 10, dtype=dtypes.i32, device="meta")},
+    ):
+        assert not local.call_facts(_decode_call(**changes)).decode_inputs, changes
+    assert not local.call_facts(_decode_call(129)).decode_inputs
+    with hooks.disable_fused_decode_sort_quant():
+        assert not local.call_facts(_decode_call()).decode_inputs
+    monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx942")
+    assert not local.call_facts(_decode_call()).decode_inputs
+
+
+def test_the_call_plan_fixes_what_legacy_decides_on_every_call(monkeypatch):
+    p = _a4w4_problem(token=8, shape=(4096, 512, 512, 10), is_shuffled=True)
+    res = _a4w4_resolve(monkeypatch, p, _DECODE_ROW)
+    names = ("sort", "quant.a1", "flydsl.gemm1_layout", "flydsl_layout.gemm2")
+    assert res.plan.structure()[0] == names
+
+    def call_plan(problem=p, **facts):
+        return resolver.for_call(
+            dataclasses.replace(problem, call=CallFacts(**facts)), res
+        )
+
+    plan = call_plan()
+    assert tuple(c.segment.name for c in plan.segments) == names
+    assert plan.boundaries == res.plan.boundaries
+    assert (plan.params.route_reduce, plan.params.local_topk_ids) == (False, False)
+    # The fused decode sort quantizes the activations: one segment for both.
+    fused = call_plan(decode_inputs=True)
+    assert tuple(c.segment.name for c in fused.segments) == (
+        "sort.quant_a1",
+        *names[2:],
+    )
+    assert fused.boundaries == res.plan.boundaries[1:]
+    assert fused.segments[0].segment.produces(p, fused.segments[0].params).kind == (
+        "tokens"
+    )
+    # Not where legacy's gate fails on the problem: a caller block size, EP.
+    for other in (
+        _a4w4_problem(
+            token=8, shape=(4096, 512, 512, 10), is_shuffled=True, block_size_M=64
+        ),
+        _a4w4_problem(
+            token=8, shape=(4096, 512, 512, 10), is_shuffled=True, is_ep=True
+        ),
+    ):
+        plan = call_plan(other, decode_inputs=True)
+        assert tuple(c.segment.name for c in plan.segments) == names, other
+    # Stage 2's mode comes from the facts, not from the environment or the tokens.
+    seen = []
+
+    def route_reduce(stage2, token_num, model_dim, **kwargs):
+        seen.append(kwargs)
+        return True
+
+    monkeypatch.setattr(resolver, "_stage2_runtime_uses_route_reduce", route_reduce)
+    monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", "1")
+    plan = call_plan(stage2_fp8=True, out_over_4gib=True, decode_inputs=True)
+    assert plan.params.route_reduce and plan.segments[0].segment.name == "sort.quant_a1"
+    assert seen == [
+        {"force_reduce": False, "stage2_fp8": True, "requires_reduce": True}
+    ]
+    # Only `per_1x32` plans depend on the call.
+    from aiter.moev2.migration import a8w8_pt
+
+    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    ck = resolver.resolve(_problem(), a8w8_pt.SEGMENTS)
+    facts = CallFacts(force_reduce=True, decode_inputs=True)
+    assert resolver.for_call(dataclasses.replace(_problem(), call=facts), ck) is ck.plan
+
+
+def test_the_split_fused_decode_gate_matches_legacy(monkeypatch):
+    import random
+
+    from aiter.moev2.segments import sort
+
+    monkeypatch.setattr(legacy, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx950")
+
+    def tensor(rows, cols, dtype, contiguous):
+        if contiguous:
+            return torch.empty(rows, cols, dtype=dtype, device="meta")
+        return torch.empty(cols, rows, dtype=dtype, device="meta").t()
+
+    rng = random.Random(0)
+
+    def pick(passing, *others):
+        # Mostly the value that passes, so that every condition is decisive often.
+        return passing if rng.random() < 0.85 else rng.choice(others)
+
+    passed = 0
+    for _ in range(4000):
+        tokens = pick(8, 1, 128, 129)
+        topk = pick(10, 11, 8)
+        hidden_states = tensor(
+            tokens, pick(4096, 2048), pick(dtypes.bf16, dtypes.fp16), pick(True, False)
+        )
+        topk_ids = tensor(
+            pick(tokens, tokens + 1),
+            topk,
+            pick(dtypes.i32, torch.int64),
+            pick(True, False),
+        )
+        topk_weights = tensor(
+            tokens, topk, pick(dtypes.fp32, dtypes.bf16), pick(True, False)
+        )
+        config = {
+            "global_experts": pick(512, 513, 256),
+            "block_m": pick(32, 64),
+            "quant_type": pick(QuantType.per_1x32, QuantType.per_Token),
+            "q_dtype_a": pick(dtypes.fp4x2, dtypes.fp8),
+            "q_dtype_w": pick(dtypes.fp4x2, dtypes.fp8),
+            "is_g1u1": pick(True, False),
+            "need_local_topk_ids": pick(False, True),
+            "run_1stage": pick(False, True),
+            "stage1_is_flydsl": pick(True, False),
+            "hidden_pad": pick(0, 128),
+            "ksplit": pick(0, 1, 2),
+        }
+        activation = pick(ActivationType.Silu, ActivationType.Gelu)
+        is_ep = pick(False, True)
+        # Legacy copies strided activations before its gate wherever the gate can pass.
+        expected = legacy._is_fused_decode_sort_quant_enabled(
+            hidden_states.contiguous(),
+            topk_ids,
+            topk_weights,
+            activation=activation,
+            expert_mask=torch.empty(1, device="meta") if is_ep else None,
+            **config,
+        )
+        got = sort.fused_decode_inputs(
+            hidden_states, topk_ids, topk_weights
+        ) and sort.fused_decode_config(
+            topk=topk,
+            activation=activation.name.lower(),
+            is_ep=is_ep,
+            **config,
+        )
+        assert got == expected, (hidden_states, topk_ids, topk_weights, config)
+        passed += expected
+    assert passed > 50
+
+
 def test_a4w4_rows_legacy_discards_or_overrides(monkeypatch):
     # Legacy runs the FlyDSL heuristic over a tuned CK row on preshuffled weights.
     ck = {
@@ -3051,6 +3247,7 @@ def test_a4w4_run_warns_then_dispatches_the_fallback_key(monkeypatch, caplog):
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
     monkeypatch.setattr(local.executor, "prologue", prologue)
     monkeypatch.setattr(local.executor, "a16w4_unsupported", lambda c, q: None)
+    monkeypatch.setattr(local, "call_facts", lambda call: CallFacts())
     key = {"_exclude_mxmoe": False}  # `dispatch_key` always sets it
     monkeypatch.setattr(local.api, "dispatch_key", lambda c, *_: ((), key, None))
     warning = "[fused_moe] MXMOE pair is unsupported (r); using default heuristics"

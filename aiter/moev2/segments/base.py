@@ -195,8 +195,7 @@ class Segment:
       stage 2 `(GEMM2, REDUCE)`; the 1-stage ASM kernels `(QUANT_A1, REDUCE)`; a
       whole-graph implementation `(SORT, REDUCE)`. A segment launches kernels for the
       ops it covers and no others: where a kernel would leave an op to an extra launch,
-      the plan has a segment for that op, or the segment declines the row. The fused
-      decode sort + MXFP4 quant, which `sort` launches, is still the exception.
+      the plan has a segment for that op, or the segment declines the row.
     - `capabilities`: the `Cap`s it supports. A problem no `Cap` covers rejects the
       segment (`reject_reason`); no `Cap` at all accepts nothing.
     - `reach` (`REACHES`, checked by `coverage.segment_errors`): how dispatch gets to

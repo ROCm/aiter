@@ -193,6 +193,31 @@ class FrozenMap(Mapping):
         return f"FrozenMap({self._items!r})"
 
 
+@dataclass(frozen=True)
+class CallFacts:
+    """What the legacy `fused_moe_2stages` reads on every call besides the dispatch key
+    (`MoeProblem.call`). Its cached lookup does not read them, so neither does the
+    resolution: they fix how a resolved plan runs (`resolver.for_call`). The defaults
+    are those of an unset environment.
+
+    - `out_over_4gib`: the stage 2 output of the call (`M x model_dim` 2-byte values)
+      exceeds 32-bit byte offsets (`requires_flydsl_stage2_reduce`).
+    - `force_reduce`, `stage2_fp8`, `mxfp4_intermediate`: AITER_FLYDSL_FORCE_REDUCE,
+      AITER_FLYDSL_STAGE2_FP8 and AITER_MXFP4_INTERMEDIATE are "1".
+    - `opus_stage2_fp8`: AITER_OPUS_STAGE2_FP8 is unset or "1".
+    - `decode_inputs`: the activations and routing tensors are what the fused decode
+      sort reads, and `hooks.disable_fused_decode_sort_quant` is off
+      (`segments.sort.fused_decode_inputs`).
+    """
+
+    out_over_4gib: bool = False
+    force_reduce: bool = False
+    stage2_fp8: bool = False
+    mxfp4_intermediate: bool = False
+    opus_stage2_fp8: bool = True
+    decode_inputs: bool = False
+
+
 # `features`: optional inputs and modes a segment must declare to be chosen.
 FEATURES = frozenset(
     {
@@ -228,6 +253,7 @@ class MoeProblem:
     graph_capture: bool = False
     features: frozenset = frozenset()
     extras: FrozenMap = field(default_factory=FrozenMap)
+    call: CallFacts = CallFacts()  # not in the legacy key
 
     def __post_init__(self):
         unknown = self.features - FEATURES

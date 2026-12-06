@@ -25,6 +25,7 @@ from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import normalize_swiglu_limit
 
 from ..dispatch.plan import MoePlan
+from ..problem import CallFacts
 from ..segments.flydsl import _can_reroute_mxfp4_to_flydsl
 from ..shapes import _is_row_major_2d, get_inter_dim
 from . import steps
@@ -134,8 +135,9 @@ class Run:
 
     `values`: the boundary values by `Buf` kind, each replaced by the segment that
     produces that kind: "sorted" (`steps.Sorted`), "tokens" and "inter" (the tensor and
-    its scale, None unquantized), "out" (the result). `after_sort`: what runs right
-    after the sort (`LocalDispatch.relookup`), or None. `held`: launches kept until the
+    its scale, None unquantized), "out" (the result). `facts`: the `MoeProblem.call` the
+    plan was made for. `after_sort`: what runs right after the sort
+    (`LocalDispatch.relookup`), or None. `held`: launches kept until the
     run returns, so the buffers they bind live as long as in legacy, where they are
     locals of `fused_moe_2stages`: the allocator then places later buffers as legacy
     does. `done`: set by a segment that has the answer early (a zero-token call, after
@@ -146,6 +148,7 @@ class Run:
     metadata: MOEMetadata
     plan: MoePlan
     q_dtype_a: torch.dtype
+    facts: CallFacts = field(default_factory=CallFacts)
     after_sort: Callable | None = None
     values: dict = field(default_factory=dict)
     held: list = field(default_factory=list)
@@ -157,9 +160,10 @@ class Run:
         self.steps.step(self, segment, params)
 
 
-def run(c: Call, metadata, plan, q_dtype_a, after_sort=None):
+def run(c: Call, metadata, plan, q_dtype_a, facts=None, after_sort=None):
     """Run `plan` on `c`: each segment's `execute` in plan order; returns the output."""
-    state = Run(c, metadata, plan, q_dtype_a, after_sort)
+    facts = CallFacts() if facts is None else facts
+    state = Run(c, metadata, plan, q_dtype_a, facts, after_sort)
     state.steps = steps.for_run(state)
     for choice in plan.segments:
         choice.segment.execute(state, choice.params)

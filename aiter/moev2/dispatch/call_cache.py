@@ -18,7 +18,10 @@ function by its class in `PARAMS`:
 and adds what the decision reads besides the parameters: the activation dtype (which
 depends on the raw token count; memoized on its inputs and `ACTIVATION_ENV`), the arch
 and CU count, AITER_ONLINE_TUNE, AITER_MOE_EXPLAIN, a registered presort, legacy's
-grouped gfx1250 branch and the gfx942 a8w4 weight relayout tag (`w1` or `w1_scale`).
+grouped gfx1250 branch, the gfx942 a8w4 weight relayout tag (`w1` or `w1_scale`), and
+the call's `MoeProblem.call` (`local.call_facts`: the raw token count against the
+output size, four stage 2 environment variables, and the layout of the activations and
+routing tensors, `topk_weight` included).
 What the dispatch caches read on a miss (tuned tables, `overrides`) they already freeze
 until `tuned.clear_cache()`, which clears these caches too (through `paths.reload()`).
 
@@ -95,7 +98,7 @@ PARAMS = {
     "shared_w2": PRESENT,
     "shared_w1_scale": PRESENT,
     "shared_w2_scale": PRESENT,
-    "topk_weight": EXEC,
+    "topk_weight": EXEC,  # its layout through `local.call_facts`
     "output": EXEC,
     "moe_sorting_dispatch_policy": EXEC,
     "splitk": EXEC,
@@ -315,16 +318,29 @@ def signature(call, entry):
     if projection is None:
         return None
     try:
-        key = (entry, projection(call), _activation_dtype(call), _state(call))
+        key = (
+            entry,
+            projection(call),
+            _activation_dtype(call),
+            _state(call),
+            _local().call_facts(call),
+        )
         hash(key)
-    except (KeyError, TypeError, AttributeError, ValueError, RuntimeError):
+    except (
+        KeyError,
+        TypeError,
+        AttributeError,
+        ValueError,
+        RuntimeError,
+        ZeroDivisionError,
+    ):
         return None
     return key
 
 
 def describe(key) -> dict:
     """`signature`'s key by field name, for error messages."""
-    entry, (values, present, weights, rows), act_dtype, state = key
+    entry, (values, present, weights, rows), act_dtype, state, facts = key
     names = _projections[entry].names
     fields = {"entry": entry}
     fields.update(zip(names[VALUE], values))
@@ -333,6 +349,7 @@ def describe(key) -> dict:
     fields.update(zip(names[ROWS], rows))
     fields["activation dtype"] = act_dtype
     fields.update(zip(STATE, state))
+    fields["call facts"] = facts
     return fields
 
 

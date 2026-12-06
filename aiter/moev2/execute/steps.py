@@ -24,10 +24,6 @@ import torch
 from aiter import ActivationType, QuantType, dtypes, logger
 from aiter.fused_moe_registry import FusedMoeRequest
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl.moe_common import (
-    _flydsl_stage2_fp8_enabled,
-    _mxfp4_intermediate_enabled,
-)
 from aiter.ops.flydsl.mxfp4_kname import _parse_mxfp4_g1_kname, parse_g2_kname_any
 from aiter.ops.moe_limits import normalize_swiglu_limit
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
@@ -49,7 +45,6 @@ from ..segments.flydsl import (
     _is_flydsl_stage2,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
-    _stage2_runtime_uses_route_reduce,
     _validate_flydsl_route_output_nbytes,
 )
 from ..segments.mxmoe import (
@@ -57,18 +52,14 @@ from ..segments.mxmoe import (
     _mxfp4_a4w4_stage1_fw,
     _mxfp4_a4w4_stage2_fw,
 )
-from ..segments.opus import _opus_stage2_fp8_enabled
 from ..segments.quant import quant_a1_mxfp4, quant_inter_mxfp4
-from ..segments.sort import (
-    AUX_SORT_OPUS,
-    _fused_decode_sort_quant,
-    _is_fused_decode_sort_quant_enabled,
-)
+from ..segments.sort import AUX_SORT_OPUS
 from .metadata import AsmMoeMode
 
 # The step a segment runs by default, by its `covers`.
 ROLES = {
     (Op.SORT, Op.SORT): "sort",
+    (Op.SORT, Op.QUANT_A1): "sort_quant",
     (Op.QUANT_A1, Op.QUANT_A1): "quant_a1",
     (Op.GEMM1, Op.ACT): "stage1",
     (Op.GEMM1, Op.QUANT_INTER): "stage1",
@@ -358,7 +349,7 @@ class Mxfp4(_Steps):
         if not _is_mxfp4_inline_sort(metadata):
             _contiguous(run)
         c = run.c
-        hidden_states, w1 = c["hidden_states"], c["w1"]
+        w1 = c["w1"]
         self.stage1_func = getattr(metadata.stage1, "func", metadata.stage1)
         self.stage2_func = getattr(metadata.stage2, "func", metadata.stage2)
         if (
@@ -374,50 +365,24 @@ class Mxfp4(_Steps):
         self.block_size_M = _block_size_M(run)
         M, topk, model_dim, dtype = c.M, c.topk, c.model_dim, c.dtype
         self.need_bias_support = _needs_swiglu_bias_support(dtype, c.quant_type)
-        self.need_local_topk_ids = (
-            not metadata.run_1stage
-            and self.need_bias_support
-            and metadata.has_bias
-            and metadata.ksplit > 1
-            and self.stage1_func in (_flydsl_stage1_wrapper, cktile_moe_stage1)
-            and c["expert_mask"] is not None
-        )
-        self.runtime_stage2_reduce = _stage2_runtime_uses_route_reduce(
-            metadata.stage2, M, model_dim
-        )
+        self.need_local_topk_ids = run.plan.params["local_topk_ids"]
+        self.runtime_stage2_reduce = run.plan.params["route_reduce"]
         if _is_flydsl_stage2(metadata.stage2) and self.runtime_stage2_reduce:
             output_element_size = torch.empty((), dtype=dtype).element_size()
             _validate_flydsl_route_output_nbytes(
                 _flydsl_route_output_nbytes(
-                    metadata.stage2, M, topk, model_dim, output_element_size
+                    metadata.stage2,
+                    M,
+                    topk,
+                    model_dim,
+                    output_element_size,
+                    stage2_fp8=run.facts.stage2_fp8,
                 )
             )
-        self.fused_sort_quant = (
-            not metadata.output_aux
-            and _is_fused_decode_sort_quant_enabled(
-                hidden_states,
-                c["topk_ids"],
-                c["topk_weight"],
-                global_experts=c.global_E,
-                block_m=self.block_size_M,
-                quant_type=c.quant_type,
-                q_dtype_a=run.q_dtype_a,
-                q_dtype_w=w1.dtype,
-                activation=c.activation,
-                is_g1u1=c.isG1U1,
-                expert_mask=c["expert_mask"],
-                need_local_topk_ids=self.need_local_topk_ids,
-                run_1stage=metadata.run_1stage,
-                stage1_is_flydsl=self.stage1_func is _flydsl_stage1_wrapper,
-                hidden_pad=c["hidden_pad"],
-                ksplit=metadata.ksplit,
-            )
-        )
 
     def sort(self, run, segment):
         c = run.c
         metadata = run.metadata
-        hidden_states = c["hidden_states"]
         topk_ids, topk_weight = c["topk_ids"], c["topk_weight"]
         expert_mask = c["expert_mask"]
         num_local_tokens = c["num_local_tokens"]
@@ -426,8 +391,6 @@ class Mxfp4(_Steps):
         block_size_M = self.block_size_M
         need_local_topk_ids = self.need_local_topk_ids
         runtime_stage2_reduce = self.runtime_stage2_reduce
-        self.prequantized_a1 = None
-        self.prequantized_a1_scale = None
         self.m_indices = None
         self.reverse_sorted = None
         local_topk_ids = None
@@ -467,27 +430,6 @@ class Mxfp4(_Steps):
                 self.reverse_sorted,
             ) = sorting_ret[:7]
             local_topk_ids = sorting_ret[7] if need_local_topk_ids else None
-        elif self.fused_sort_quant:
-            (
-                sorted_ids,
-                sorted_weights,
-                sorted_expert_ids,
-                num_valid_ids,
-                moe_buf,
-                self.prequantized_a1,
-                self.prequantized_a1_scale,
-            ) = _fused_decode_sort_quant(
-                hidden_states,
-                topk_ids,
-                topk_weight,
-                model_dim=model_dim,
-                global_experts=c.global_E,
-                block_m=block_size_M,
-                moebuf_dtype=dtype,
-                accumulate=not runtime_stage2_reduce,
-                compact_scale=False,
-                num_local_tokens=num_local_tokens,
-            )
         else:
             sorting_ret = segment.run(
                 topk_ids,
@@ -508,14 +450,56 @@ class Mxfp4(_Steps):
             )
             if need_local_topk_ids:
                 local_topk_ids = sorting_ret[5]
-        _opus_a8w4.check_route_bucket_metadata(metadata, sorted_expert_ids, logger)
+        self._sorted(
+            run,
+            Sorted(sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids),
+            moe_buf,
+            local_topk_ids,
+        )
+
+    def sort_quant(self, run, segment):
+        c = run.c
+        self.m_indices = None
+        self.reverse_sorted = None
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            moe_buf,
+            a1,
+            a1_scale,
+        ) = segment.run(
+            c["hidden_states"],
+            c["topk_ids"],
+            c["topk_weight"],
+            c.model_dim,
+            c.global_E,
+            self.block_size_M,
+            c.dtype,
+            not self.runtime_stage2_reduce,
+            c["num_local_tokens"],
+        )
+        self._sorted(
+            run,
+            Sorted(sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids),
+            moe_buf,
+            None,
+        )
+        run.values["tokens"] = (a1, a1_scale)
+
+    def _sorted(self, run, routing, moe_buf, local_topk_ids):
+        """After either sort: legacy's statements up to `fused_moe_2stages`' first."""
+        c = run.c
+        hidden_states, output = c["hidden_states"], c["output"]
+        _opus_a8w4.check_route_bucket_metadata(run.metadata, routing.expert_ids, logger)
         if hidden_states.shape[0] == 0:
             return _answer_empty(run, moe_buf)
         if run.after_sort is not None:
             run.after_sort()
 
         # fused_moe_2stages, with its `topk_ids` argument.
-        self.topk_ids = local_topk_ids if local_topk_ids is not None else topk_ids
+        self.topk_ids = local_topk_ids if local_topk_ids is not None else c["topk_ids"]
         self.token_num, _ = hidden_states.shape
         self.moe_buf = moe_buf
         moe_out = moe_buf
@@ -526,16 +510,14 @@ class Mxfp4(_Steps):
                 output
                 if output is not None
                 else torch.empty(
-                    (self.token_num, model_dim), dtype=self.dtype, device=self.device
+                    (self.token_num, c.model_dim), dtype=self.dtype, device=self.device
                 )
             )
         w1, w2 = c["w1"], c["w2"]
         self.is_shuffled = getattr(w1, "is_shuffled", False) or getattr(
             w2, "is_shuffled", False
         )
-        run.values["sorted"] = Sorted(
-            sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids
-        )
+        run.values["sorted"] = routing
         run.values["out"] = moe_out
 
     def quant_a1(self, run, segment):
@@ -552,9 +534,6 @@ class Mxfp4(_Steps):
             == "fp4"
         ):
             run.metadata = metadata = replace(metadata, prequant=True)
-        if self.prequantized_a1 is not None:
-            run.values["tokens"] = (self.prequantized_a1, self.prequantized_a1_scale)
-            return
         routing = run.values["sorted"]
         run.values["tokens"] = quant_a1_mxfp4(
             metadata,
@@ -687,12 +666,12 @@ class Mxfp4(_Steps):
         if (
             uses_flydsl_v2_stage2
             and not c["doweight_stage1"]
-            and (_flydsl_stage2_fp8_enabled() or _mxfp4_intermediate_enabled())
+            and (run.facts.stage2_fp8 or run.facts.mxfp4_intermediate)
         ):
             # FP8/FP4 route-output reduction applies the route weights after GEMM2.
             extra_stage2_args["topk_weights"] = topk_weight
         if stage2_func is _opus_a8w4.opus_a8w4_stage2_wrapper:
-            extra_stage2_args["stage2_fp8_enabled"] = _opus_stage2_fp8_enabled()
+            extra_stage2_args["stage2_fp8_enabled"] = run.facts.opus_stage2_fp8
         if self.m_indices is not None:
             extra_stage1_args["m_indices"] = self.m_indices
             extra_stage1_args["moe_buf"] = self.moe_buf

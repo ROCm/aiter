@@ -10,9 +10,11 @@ outputs (the adaptive sort) and FLAT's unsorted input. Segment `sort` runs the p
 sort through it, segment `sort.aux` the auxiliary sort of the MXFP4 kernels and segment
 `sort.flat` the pass-through of the 1-stage FLAT kernels; `hooks.set_sort_impl` replaces
 it there. `_fused_decode_sort_quant` is the decode sort fused with the MXFP4 activation
-quant. Its legacy gate `_is_fused_decode_sort_quant_enabled` stays in
-aiter/fused_moe.py, where tests patch its globals; v2 checks the copy here, which
-`hooks.disable_fused_decode_sort_quant` turns off.
+quant (segment `sort.quant_a1`). Its legacy gate `_is_fused_decode_sort_quant_enabled`
+stays in aiter/fused_moe.py, where tests patch its globals; v2 checks a copy here, in
+two parts: what the call's tensors decide (`fused_decode_inputs`, which
+`hooks.disable_fused_decode_sort_quant` turns off) and what the problem and its plan
+decide (`fused_decode_config`).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 `moe_sorting` and the helpers aiter.fused_moe imports from here are shared with the
@@ -28,7 +30,7 @@ import os
 import torch
 
 import aiter
-from aiter import ActivationType, QuantType, dtypes, logger, mxfp4_moe_sort_fwd
+from aiter import QuantType, dtypes, logger, mxfp4_moe_sort_fwd
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.moe_mxfp4_aux import _mxfp4_moe_sort_internal_is_supported
 from aiter.presorted_moe import aux_sort_capacity
@@ -37,6 +39,7 @@ from .. import hooks
 from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..execute.metadata import AsmMoeMode
+from ..problem import scale_spec
 from .base import Cap, Segment
 from .defaults import BLOCK_SIZE_M
 
@@ -81,53 +84,62 @@ _FUSED_DECODE_SORT_QUANT_ROUTES = {(512, 10), (513, 11)}
 _FUSED_DECODE_SORT_QUANT_MAX_M = 128
 
 
-def _is_fused_decode_sort_quant_enabled(
-    hidden_states: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
+def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
+    """The legacy gate of the direct-scale HIP route-sort/quant kernel, the part that
+    reads the call's tensors (`CallFacts.decode_inputs`): bf16 activations of 1 to
+    `_FUSED_DECODE_SORT_QUANT_MAX_M` rows of 4096 values on a gfx950 runtime, int32
+    topk ids and fp32 weights, contiguous, one row per token, and the kernel not turned
+    off (`hooks.disable_fused_decode_sort_quant`). The activations are contiguous by the
+    time legacy checks it: it copies them first wherever the gate can pass."""
+    tokens = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
+    if (
+        not (
+            1 <= tokens <= _FUSED_DECODE_SORT_QUANT_MAX_M
+            and hidden_states.shape[1] == 4096
+            and hidden_states.dtype == dtypes.bf16
+            and topk_ids.dtype == dtypes.i32
+            and topk_ids.ndim == 2
+            and topk_ids.shape[0] == tokens
+            and topk_ids.is_contiguous()
+            and topk_weights.dtype == dtypes.fp32
+            and topk_weights.is_contiguous()
+        )
+        or hooks.fused_decode_sort_quant_disabled()
+    ):
+        return False
+    try:
+        return get_gfx_runtime() == "gfx950"
+    except (KeyError, OSError, RuntimeError):
+        return False
+
+
+def fused_decode_config(
     *,
     global_experts: int,
+    topk: int,
     block_m: int,
     quant_type: QuantType,
     q_dtype_a: torch.dtype,
     q_dtype_w: torch.dtype,
-    activation: ActivationType,
+    activation: str,
     is_g1u1: bool,
-    expert_mask: torch.Tensor | None,
+    is_ep: bool,
     need_local_topk_ids: bool,
     run_1stage: bool,
     stage1_is_flydsl: bool,
     hidden_pad: int,
     ksplit: int,
 ) -> bool:
-    """The legacy gate of the direct-scale HIP route-sort/quant kernel, unchanged."""
-    if hooks.fused_decode_sort_quant_disabled():
-        return False
-    try:
-        runtime_is_gfx950 = get_gfx_runtime() == "gfx950"
-    except (KeyError, OSError, RuntimeError):
-        return False
-    tokens = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
-    topk = topk_ids.shape[1] if topk_ids.ndim == 2 else 0
+    """The rest of that gate: the problem and its plan."""
     return (
-        runtime_is_gfx950
-        and hidden_states.dtype == dtypes.bf16
-        and 1 <= tokens <= _FUSED_DECODE_SORT_QUANT_MAX_M
-        and hidden_states.shape[1] == 4096
-        and hidden_states.is_contiguous()
-        and topk_ids.dtype == dtypes.i32
-        and (global_experts, topk) in _FUSED_DECODE_SORT_QUANT_ROUTES
-        and topk_ids.shape[0] == tokens
-        and topk_ids.is_contiguous()
-        and topk_weights.dtype == dtypes.fp32
-        and topk_weights.is_contiguous()
+        (global_experts, topk) in _FUSED_DECODE_SORT_QUANT_ROUTES
         and block_m == 32
         and quant_type == QuantType.per_1x32
         and q_dtype_a == dtypes.fp4x2
         and q_dtype_w == dtypes.fp4x2
-        and activation == ActivationType.Silu
+        and activation == "silu"
         and is_g1u1
-        and expert_mask is None
+        and not is_ep
         and not need_local_topk_ids
         and not run_1stage
         and stage1_is_flydsl
@@ -887,3 +899,45 @@ class SortFlat(Sort):
             flat=flat,
             output=output,
         )
+
+
+class SortQuantA1(Sort):
+    """The decode sort fused with the MXFP4 quantization of the activations
+    (`_fused_decode_sort_quant`): one launch for the sort and `quant.a1`. No path lists
+    it and the resolver never picks it: `resolver.for_call` puts it in place of both
+    where legacy's gate passes for the call (`fused_decode_inputs` and
+    `fused_decode_config`). It hands on the sorted routing too."""
+
+    name = "sort.quant_a1"
+    covers = (Op.SORT, Op.QUANT_A1)
+
+    def produces(self, p, params):
+        return Buf("tokens", scale_spec(QuantType.per_1x32, dtypes.fp4x2))
+
+    def run(
+        self,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        model_dim,
+        global_experts,
+        block_m,
+        moebuf_dtype,
+        accumulate,
+        num_local_tokens,
+    ):
+        return _fused_decode_sort_quant(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            model_dim=model_dim,
+            global_experts=global_experts,
+            block_m=block_m,
+            moebuf_dtype=moebuf_dtype,
+            accumulate=accumulate,
+            compact_scale=False,
+            num_local_tokens=num_local_tokens,
+        )
+
+
+SORT_QUANT_A1 = SortQuantA1()

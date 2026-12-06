@@ -354,11 +354,22 @@ def test_the_activation_memo_follows_its_variables(monkeypatch):
     assert call_cache._activation_dtype(call) == dtypes.bf16
 
 
-def test_state_the_decision_reads_is_in_the_signature():
+def test_state_the_decision_reads_is_in_the_signature(monkeypatch):
     from moe_dispatch import arch_sim
 
     entry, call = _calls()[0]
     key = call_cache.signature(call, entry)
+    # The stage 2 environment variables legacy reads on every call (`MoeProblem.call`).
+    for name, value in (
+        ("AITER_FLYDSL_FORCE_REDUCE", "1"),
+        ("AITER_FLYDSL_STAGE2_FP8", "1"),
+        ("AITER_MXFP4_INTERMEDIATE", "1"),
+        ("AITER_OPUS_STAGE2_FP8", "0"),
+    ):
+        with monkeypatch.context() as env:
+            env.setenv(name, value)
+            assert call_cache.signature(call, entry) != key, name
+    assert call_cache.signature(call, entry) == key
     register_presorted_moe({"M": 2})
     try:
         assert call_cache.signature(call, entry) != key

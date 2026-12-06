@@ -93,8 +93,10 @@ def _stage2_runtime_uses_route_reduce(
     *,
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
 ) -> bool:
-    """Return the effective route-output mode used by stage2 at runtime."""
+    """Return the effective route-output mode used by stage2 at runtime
+    (`resolve_flydsl_stage2_mode`'s arguments)."""
     if stage2_uses_route_reduce(stage2):
         return True
     if not _stage2_honors_runtime_reduce_override(stage2):
@@ -111,6 +113,7 @@ def _stage2_runtime_uses_route_reduce(
         False,
         force_reduce=force_reduce,
         stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
     return mode == "reduce"
 

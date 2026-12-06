@@ -516,16 +516,16 @@ def _fhmoe_impl(
     # code below; DECLINED hands it back.
     if moev2_paths.any_active("fhmoe"):
         call = dict(locals())
-        v2_path = moev2_paths.route_to_v2(call, "fhmoe")
-        if v2_path is not None:
-            from aiter import fused_moe as legacy
+        from aiter import fused_moe as legacy
 
-            with moev2_hooks.legacy_globals(
-                legacy.kernel_bench_callable, legacy._fused_decode_sort_quant_disabled
-            ):
-                out = v2_path.run(call)
-            if out is not moev2_paths.DECLINED:
-                return out
+        # The call-cache key reads the legacy globals too.
+        with moev2_hooks.legacy_globals(
+            legacy.kernel_bench_callable, legacy._fused_decode_sort_quant_disabled
+        ):
+            v2_path = moev2_paths.route_to_v2(call, "fhmoe")
+            out = moev2_paths.DECLINED if v2_path is None else v2_path.run(call)
+        if out is not moev2_paths.DECLINED:
+            return out
     from aiter.fused_moe import _fused_moe_impl
 
     activation_enum = ActivationType(activation)

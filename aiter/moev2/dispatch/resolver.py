@@ -18,7 +18,7 @@ aiter/moev2/README.md.
 
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from aiter import ActivationType, QuantType, dtypes, logger
 from aiter.ops.flydsl.moe_common import (
@@ -33,12 +33,19 @@ from ..execute.metadata import AsmMoeMode, MOEMetadata
 from ..segments.asm import _retarget_asm_activation, stage2_block_m
 from ..segments.base import NO_OPTIONS, Params, UntunedFallback
 from ..segments.ck import _require_shuffled_gfx950_fp8
+from ..segments.ck_tile import cktile_moe_stage1
 from ..segments.defaults import (
     BLOCK_SIZE_M,
     default_block_m,
     default_ksplit,
     use_nt,
 )
+from ..segments.flydsl import (
+    _flydsl_stage1_wrapper,
+    _needs_swiglu_bias_support,
+    _stage2_runtime_uses_route_reduce,
+)
+from ..segments.sort import SORT_QUANT_A1, fused_decode_config
 from ..segments.whole_graph import FusedMoeImplResolutionError, resolve_fused_moe_impl
 from . import kernel_names, overrides, profile, ranking, tuned
 from .buf import CALL_INPUT
@@ -807,3 +814,80 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
     )
     note(f"selected {plan.describe()}")
     return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
+
+
+def for_call(problem, resolution):
+    """The plan of `resolution` (of `problem` without its `call`, as legacy's cached
+    lookup is keyed) as a `per_1x32` 2-stage call of `problem` runs it: what legacy's
+    `_fused_moe_impl` decides on every call, from `problem.call` and the plan.
+
+    - Plan parameter `route_reduce`: stage 2 writes a row per route and reduces them
+      (its kernel's mode, AITER_FLYDSL_FORCE_REDUCE, AITER_FLYDSL_STAGE2_FP8, or an
+      output over 4 GiB), so the sort hands it no zeroed output to accumulate into.
+    - Plan parameter `local_topk_ids`: the sort also writes the topk ids local to the
+      rank, which a split-K stage 1 with bias reads under expert parallelism.
+    - `sort.quant_a1` in place of `sort` and `quant.a1` where the fused decode sort's
+      gate passes.
+
+    Other plans are returned unchanged."""
+    plan, metadata = resolution.plan, resolution.metadata
+    if (
+        problem.quant_type != QuantType.per_1x32
+        or metadata.run_1stage
+        or metadata.full_impl is not None
+    ):
+        return plan
+    facts = problem.call
+    stage1 = getattr(metadata.stage1, "func", metadata.stage1)
+    route_reduce = _stage2_runtime_uses_route_reduce(
+        metadata.stage2,
+        None,
+        None,
+        force_reduce=facts.force_reduce,
+        stage2_fp8=facts.stage2_fp8,
+        requires_reduce=facts.out_over_4gib,
+    )
+    local_topk_ids = (
+        _needs_swiglu_bias_support(problem.out_dtype, problem.quant_type)
+        and metadata.has_bias
+        and metadata.ksplit > 1
+        and stage1 in (_flydsl_stage1_wrapper, cktile_moe_stage1)
+        and problem.is_ep
+    )
+    plan = replace(
+        plan,
+        params=plan.params.replace(
+            route_reduce=route_reduce, local_topk_ids=local_topk_ids
+        ),
+    )
+    block_m = problem.extras.get("block_size_M", metadata.block_m)
+    if not (
+        facts.decode_inputs
+        and not metadata.output_aux
+        and fused_decode_config(
+            global_experts=problem.shape.experts,
+            topk=problem.shape.topk,
+            block_m=None if block_m is None else int(block_m),
+            quant_type=problem.quant_type,
+            q_dtype_a=problem.act_in.dtype,
+            q_dtype_w=problem.w1.dtype,
+            activation=problem.activation.kind,
+            is_g1u1=problem.is_g1u1,
+            is_ep=problem.is_ep,
+            need_local_topk_ids=local_topk_ids,
+            run_1stage=metadata.run_1stage,
+            stage1_is_flydsl=stage1 is _flydsl_stage1_wrapper,
+            hidden_pad=problem.layout.hidden_pad,
+            ksplit=metadata.ksplit,
+        )
+    ):
+        return plan
+    names = tuple(c.segment.name for c in plan.segments[:2])
+    if names != ("sort", "quant.a1"):
+        raise AssertionError(f"the fused decode sort replaces {names}")
+    fused = SegmentChoice(SORT_QUANT_A1, Params())
+    return replace(
+        plan,
+        segments=(fused, *plan.segments[2:]),
+        boundaries=plan.boundaries[1:],
+    )

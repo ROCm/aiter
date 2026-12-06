@@ -123,8 +123,12 @@ def resolve_flydsl_stage2_mode(
     *,
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
 ) -> str:
-    """Resolve runtime reduce overrides shared by sorting and stage 2."""
+    """Resolve runtime reduce overrides shared by sorting and stage 2.
+
+    `requires_reduce`: `requires_flydsl_stage2_reduce` of the call, if already known
+    (`token_num` is then not read)."""
     if force_reduce is None:
         force_reduce = os.environ.get("AITER_FLYDSL_FORCE_REDUCE", "0") == "1"
     if stage2_fp8 is None:
@@ -135,7 +139,11 @@ def resolve_flydsl_stage2_mode(
     if (
         mode != "reduce"
         and not return_per_slot
-        and requires_flydsl_stage2_reduce(token_num, model_dim, element_size)
+        and (
+            requires_flydsl_stage2_reduce(token_num, model_dim, element_size)
+            if requires_reduce is None
+            else requires_reduce
+        )
     ):
         return "reduce"
     return mode
