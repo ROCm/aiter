@@ -1839,12 +1839,48 @@ def gemm_a8w8_blockscale(
         else:
             assert 0, "asm kernel only support B preshuffle and m >= 16"
 
+    # Configuration first, as this op documents: a tuned row for this exact
+    # (padded) M/N/K keeps its kernel.  Only an untuned plain BF16 small-M
+    # call on gfx950 may use the FlyDSL decode kernel: the tuned CK/asm/Triton
+    # rows have no tile below 16 rows either, and the FlyDSL 8-wave fallback
+    # computes a 256x256 tile.  The decode kernel keeps the same per-128-K
+    # block math in FP32 with 16/32-row tiles and splits N and K instead.
+    # FP16 is not routed (the tables and measurements are BF16; the adapter
+    # still supports fp16 for a direct caller).
     tuned_file = (
         AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_GROUP32_FILE
         if is_group32
         else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
     )
     config = get_CKGEMM_config(m, n, k, tuned_file)
+    if (
+        config is None
+        and not is_group32
+        and not isBpreshuffled
+        and get_gfx() == "gfx950"
+        and dtype == dtypes.bf16
+    ):
+        from .flydsl.gemm_a8w8_blockscale import (
+            DECODE_K_MAX,
+            DECODE_K_MIN,
+            DECODE_M_MAX,
+            decode_scale_supported,
+            decode_supported,
+            run_gemm_a8w8_blockscale_decode,
+        )
+
+        # The decode kernel reads the caller's scale layout in place; any
+        # layout it cannot read keeps the existing backend instead of raising
+        # from inside the launcher.
+        if (
+            m <= DECODE_M_MAX
+            and DECODE_K_MIN <= k <= DECODE_K_MAX
+            and decode_scale_supported(x_scale, w_scale, m, n, k, False)
+        ):
+            Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+            if decode_supported(XQ, WQ, Y, False):
+                return run_gemm_a8w8_blockscale_decode(XQ, WQ, x_scale, w_scale, Y)
+
     if config is not None:
         libtype = config["libtype"]
         if libtype == "triton":
@@ -2135,6 +2171,39 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
     if w_scale.dtype == dtypes.fp8_e8m0:
         w_scale = w_scale.to(dtypes.fp32)
 
+    # An untuned preshuffled call (SGLang's gfx950 route) has no decode-sized
+    # tile either: CK's default is a 64x64 tile and the FlyDSL fallback the
+    # 256x256 8-wave tile.  The FlyDSL small-M kernel reads the (16, 16)-
+    # shuffled weight and SGLang's physical [K/128, M] x_scale directly, so an
+    # untuned decode-sized call goes to it; a tuned row keeps its kernel, as on
+    # the plain route.  Every other M, dtype, arch and scale layout keeps the
+    # existing backend.
+    if get_gfx() == "gfx950" and dtype == dtypes.bf16:
+        from .flydsl.gemm_a8w8_blockscale import (
+            DECODE_M_MAX_PRESHUFFLE,
+            decode_scale_supported,
+            decode_supported,
+            run_gemm_a8w8_blockscale_decode,
+        )
+
+        bpre_config = get_CKGEMM_config(
+            m,
+            n,
+            k,
+            AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE,
+            gfx=get_gfx(),
+            cu_num=get_cu_num(),
+        )
+        if (
+            bpre_config is None
+            and m <= DECODE_M_MAX_PRESHUFFLE
+            and decode_supported(XQ, WQ, Y, True)
+            and decode_scale_supported(x_scale, w_scale, m, n, k, True)
+        ):
+            return run_gemm_a8w8_blockscale_decode(
+                XQ, WQ, x_scale, w_scale, Y, preshuffle_b=True
+            )
+
     if not _hip_blockscale_supported():
         # No CK code object for this arch -> triton preshuffle. WQ is already
         # (16,16)-shuffled (the only blockscale layout) == triton's (N//16, K*16)
@@ -2330,7 +2399,10 @@ def gemm_a8w8_blockscale_bpreshuffle(
     :func:`_gemm_a8w8_blockscale_bpreshuffle_routed`.
 
     ``out`` is a pre-allocated output buffer, and passing it bypasses
-    routing. The reason is a schema one rather than a policy one: with a
+    provider routing. It does not bypass AITER's own in-tree backend
+    selection: the decode route below runs for the allocating and the
+    buffered form alike, because both write the same output buffer. The
+    reason for the provider exception is a schema one rather than a policy one: with a
     buffer this function RETURNS the tensor it was given, while the schema a
     custom op is registered under declares that its results do not alias its
     inputs. `opcheck` reports the contradiction, and under compile both ways
@@ -2345,7 +2417,7 @@ def gemm_a8w8_blockscale_bpreshuffle(
     allocated.
 
     A provider therefore serves the allocating form only. The buffered form
-    runs AITER's own kernel, which is what naming the buffer asked for -- and
+    runs AITER's own kernels, which is what naming the buffer asked for -- and
     what pins the result to a FIXED address, so this GEMM's consumer can be
     captured into a cudagraph without a per-step input copy.
     """
