@@ -3,7 +3,7 @@
 # Technique source: amd-kernels moe/mxfp4_h6144_i768_e128_top4/ (chain.py, router_gemm.py, layout.py, experts_a4w4_small.py)
 
 """MegaMoeTP's chain of launches for decode-size steps (host side): 8-128 rows of the E128 top-4, H6144 / I768
-MoE with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4), gfx950. Reached through
+MoE with MXFP4 routed experts and an MXFP8 shared expert at TP4, gfx950. Reached through
 ``MegaMoeTP.small_weights`` / ``small_ok`` / ``forward_small`` (``aiter.ops.flydsl.mega_moe_tp``).
 
 ``forward_small`` runs five ordinary launches, none of them a sort:

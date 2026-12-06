@@ -89,7 +89,7 @@ environment switches.
 
 Decode-size steps without the persistent kernel (``MegaMoeTP.small_weights`` / ``small_ok`` /
 ``forward_small``, static: no instance, no collective): 8-128 rows of the E128 top-4, H6144 /
-I768 shape with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4) can run
+I768 shape with MXFP4 routed experts and an MXFP8 shared expert at TP4 can run
 a chain of five ordinary launches instead (kernels/mega_moe_tp/chain.py): router GEMM, top-4
 (+ input quant), routed GEMM1 and GEMM2 with the shared expert folded into each, the slot +
 shared sum. Its per-row-count launch configs (expert tiles, router launch) come from
