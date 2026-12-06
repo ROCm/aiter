@@ -15,9 +15,9 @@ reference and the pinned staged route (uneven, idle, padded ranks), per-layer
 weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
 rows, CUDA graph replay against eager, and paired timing against the staged route.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
-8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) or Kimi-K2.6 (--network kimi_k26, a8w4 only) on 8 ranks, or
+8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) or Kimi-K2.6 (--network kimi_k26, a8w4 only) on 8 ranks,
 DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
-ranks).
+ranks), or MiniMax-M3.1 (--network m31) on 4 ranks, which has no large-input route.
 With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
 staged route writes FP4, so a fused route matches the staged one to --rtol (0.25), not bit for bit.
 
@@ -33,8 +33,15 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --network m31 --bs-list 1,104,512 --accuracy-max-bs 512
     # V4.1-Flash's FP8 shared expert (shared_in) against routed + dense, bit for bit, and timed:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
+    # its fused small-input route (a call above 512 rows goes staged):
+    torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network m31 --mtpr 1024 \
+        --check-time-acc --time-bs 104,144,152
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --max-tok-per-rank 16384 --quant a4w4 \
         --expect-large-m --compare-main --bs-list 513,4096,8192,16384 --accuracy-max-bs 16384
+    # V4.1-Flash EP4 with R=16 EPLB redundant experts (400 physical, 100 a rank; R per world size:
+    # mega_moe_config.V41_FLASH_FUSED_REDUNDANT), each route also checked across replica choices ([REPLICA]):
+    torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4 \
+        --redundant 16 --mtpr 16384 --check-time-acc
     # against a same-MTPR staged route, timing only:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes \
         --mtpr 256 --small-m-mtprs 256 --time-only --time-bs 140,168,196,224,252
@@ -73,8 +80,16 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     nearest_token_bucket,
     small_m_cu_supported,
 )
+from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+    _CACHED_W_MIN_ROWS,
+    _HOT_EXPERT_MIN_ROWS,
+    _fp8_rows_min_rows,
+)
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 from aiter.utility import fp4_utils
+
+# Replica choices whose ret_merge rows regroup differ by rounding only: measured 3.5e-3 - 5.7e-3 relL2.
+_REPLICA_RTOL = 1e-2
 
 NETWORKS = {
     # swiglu_limit 0.0 exercises the operator's default, unclamped SwiGLU.
@@ -337,16 +352,27 @@ def _make_inputs(
     )
 
 
-def _quantize_weights(model_dim, inter_dim, local_experts, rank, seed, device):
-    generator = torch.Generator(device=device).manual_seed(seed + 1000 + rank)
+def _quantize_weights(
+    model_dim, inter_dim, local_experts, rank, seed, device, logical_ids=None
+):
+    # --redundant: slot i draws logical expert logical_ids[i]'s weights, so replicas are copies.
+    seeds = [seed + 1000 + rank]
+    if logical_ids is not None:
+        seeds = [seed + 1000 + 7919 * (1 + e) for e in logical_ids]
+    generators = [torch.Generator(device=device).manual_seed(s) for s in seeds]
+
+    def draw(shape):
+        rows = (local_experts // len(generators), *shape)
+        return torch.cat(
+            [
+                torch.randn(rows, dtype=torch.bfloat16, device=device, generator=g)
+                for g in generators
+            ]
+        )
+
     quantize = aiter.get_torch_quant(aiter.QuantType.per_1x32)
 
-    w1 = torch.randn(
-        (local_experts, 2 * inter_dim, model_dim),
-        dtype=torch.bfloat16,
-        device=device,
-        generator=generator,
-    )
+    w1 = draw((2 * inter_dim, model_dim))
     w1.mul_(model_dim**-0.25)
     w1_q, w1_scale = quantize(w1, quant_dtype=dtypes.fp4x2)
     w1_q = w1_q.view(local_experts, 2 * inter_dim, model_dim // 2)
@@ -355,12 +381,7 @@ def _quantize_weights(model_dim, inter_dim, local_experts, rank, seed, device):
     w1_kernel = shuffle_weight_a16w4(w1_q, 16, True).contiguous()
     w1_scale_kernel = shuffle_scale_a16w4(w1_scale, local_experts, True).contiguous()
 
-    w2 = torch.randn(
-        (local_experts, model_dim, inter_dim),
-        dtype=torch.bfloat16,
-        device=device,
-        generator=generator,
-    )
+    w2 = draw((model_dim, inter_dim))
     w2.mul_(inter_dim**-0.25)
     w2_q, w2_scale = quantize(w2, quant_dtype=dtypes.fp4x2)
     w2_q = w2_q.view(local_experts, model_dim, inter_dim // 2)
@@ -385,6 +406,125 @@ def _dequant_expert(weight, scale, rows, cols):
     values = fp4_utils.mxfp4_to_f32(weight).view(rows, cols)
     scales = fp4_utils.e8m0_to_f32(scale).view(rows, cols // 32)
     return values * scales.repeat_interleave(32, dim=-1)
+
+
+def _to_physical(ids, logical, redundant, pick=None):
+    """Logical top-k ids -> physical ids of ATOM's trivial placement (expert e's replicas: e, e + logical for
+    e < redundant): replica (token + slot + pick) % copies, or e itself when ``pick`` is None.
+    """
+    if pick is None:
+        return ids
+    token = torch.arange(ids.shape[0], device=ids.device)[:, None]
+    slot = torch.arange(ids.shape[1], device=ids.device)[None, :]
+    replica = (token + slot + pick) % (1 + (ids < redundant).long())
+    return torch.where(ids >= 0, ids + logical * replica, ids).to(ids.dtype)
+
+
+def _small_m_formats(ids, experts_per_rank, world):
+    """Per rank, the small-input route's load-chosen formats (mega_moe_small_m._plan_flag) for EP-wide ``ids``."""
+    valid = ids[ids >= 0].long()
+    counts = torch.bincount(valid, minlength=world * experts_per_rank)
+    counts = counts.view(world, experts_per_rank).cpu()
+    rows = counts.sum(1)
+    return tuple(
+        zip(
+            (rows >= _CACHED_W_MIN_ROWS).tolist(),
+            (rows >= _fp8_rows_min_rows(ids.shape[1])).tolist(),
+            (counts.max(1).values >= _HOT_EXPERT_MIN_ROWS).tolist(),
+        )
+    )
+
+
+def _ret_merge_groups(ids, experts_per_rank, experts, rank, merge):
+    """Per route, the top-k slot mask of the return row it shares under ret_merge ``merge``
+    (mega_moe_large_m._ret_merge_bits: a token's first ``merge`` routes to one remote rank); 0 if alone.
+    """
+    destination = torch.div(ids.long(), experts_per_rank, rounding_mode="floor")
+    remote = (ids >= 0) & (ids < experts) & (destination != rank)
+    same = (
+        remote[:, :, None]
+        & remote[:, None, :]
+        & (destination[:, :, None] == destination[:, None, :])
+    )
+    earlier = torch.ones_like(same[0]).tril(-1)
+    member = remote & ((same & earlier).sum(-1) < merge)
+    bits = 1 << torch.arange(ids.shape[1], device=ids.device)
+    groups = ((same & member[:, None, :]) * bits).sum(-1)
+    return torch.where(member & (groups != bits), groups, 0)
+
+
+def _network(args, world):
+    """NETWORKS[args.network] with --redundant more experts (replicas of logical experts p % experts)."""
+    net = dict(NETWORKS[args.network])
+    net["logical_experts"] = net["experts"]
+    net["experts"] += args.redundant
+    if net["experts"] % world:
+        raise ValueError(f"experts={net['experts']} must be divisible by world={world}")
+    return net
+
+
+def _slot_experts(net, rank, epr):
+    """--redundant: the logical expert of each of the rank's weight slots (None without replicas)."""
+    if net["experts"] == net["logical_experts"]:
+        return None
+    return [p % net["logical_experts"] for p in range(rank * epr, (rank + 1) * epr)]
+
+
+def _check_replica_swap(
+    moe, x, weights, logical_ids, ref_weights, max_tokens, args, label, check_ref=True
+):
+    """--redundant: one logical routing sent to three replica choices, each within --rtol of the reference.
+
+    A replica is a copy, so the outputs agree bit for bit unless the choice changes the small-input route's
+    load-chosen formats or (rounding only, within _REPLICA_RTOL) ret_merge's return rows.
+    """
+    route = moe._route(x.shape[0], max_tokens)[0]
+    epr = moe.experts // moe.world_size
+    logical = NETWORKS[args.network]["experts"]
+    physical = [
+        _to_physical(logical_ids, logical, args.redundant, pick)
+        for pick in (None, 0, 1)
+    ]
+    outputs = []
+    for ids in physical:
+        out = moe.forward(x, weights, ids, max_tokens=max_tokens)
+        outputs.append(out[: x.shape[0]].clone())
+        _barrier()
+    exact = regrouped = False
+    if route == ROUTE_SMALL_M:
+        formats = [
+            _small_m_formats(_all_gather_variable(ids)[0], epr, moe.world_size)
+            for ids in physical
+        ]
+        exact = formats[0] == formats[1] == formats[2]
+    elif route == ROUTE_LARGE_M:
+        # Read after the calls: each selects its launch config from max_tokens.
+        merge = moe._large_m._active_config.fused_stage2.ret_merge
+        groups = [
+            _ret_merge_groups(ids, epr, moe.experts, moe.rank, merge)
+            for ids in physical
+        ]
+        exact = _all_ranks(all(torch.equal(groups[0], g) for g in groups[1:]), x.device)
+        regrouped = not exact
+    rels = []
+    if check_ref:
+        reference = _moe_reference(moe, x, weights, logical_ids, ref_weights)
+        rels = [_rel_l2(out, reference) for out in outputs]
+    same = [_all_ranks(torch.equal(outputs[0], out), x.device) for out in outputs[1:]]
+    pair_rels = [_rel_l2(outputs[i], outputs[j]) for i, j in ((0, 1), (0, 2), (1, 2))]
+    ok = (
+        all(rel < args.rtol for rel in rels)
+        and (all(same) or not exact)
+        and not (regrouped and max(pair_rels) >= _REPLICA_RTOL)
+    )
+    if moe.rank == 0:
+        print(
+            f"[REPLICA] {label} route={route} exact={exact} bitwise={all(same)} "
+            f"relL2_ref={[f'{r:.2e}' for r in rels]} relL2_pairs={[f'{r:.2e}' for r in pair_rels]} "
+            f"{'PASS' if ok else 'FAIL'}",
+            flush=True,
+        )
+    return ok
 
 
 def _all_gather_variable(tensor, token_counts=None):
@@ -1301,15 +1441,17 @@ def _check_epoch_wrap_and_zero_rows(moe, bind, case, large_case, device):
 
 def _routes_instance(args, rank, world, device):
     """The instance with every route its layout supports, and two layers of weights."""
-    net = NETWORKS[args.network]
+    net = _network(args, world)
+    epr = net["experts"] // world
     packs = [
         _quantize_weights(
             net["model_dim"],
             net["inter_dim"],
-            net["experts"] // world,
+            epr,
             rank,
             args.seed + 17 * i,
             device,
+            logical_ids=_slot_experts(net, rank, epr),
         )
         for i in range(2)
     ]
@@ -1325,18 +1467,19 @@ def _routes_instance(args, rank, world, device):
         large_m_state_slots=args.large_m_state_slots,
         small_m_mtprs=tuple(args.small_m_mtprs),
         routed=True,
-        **net,
+        **{k: v for k, v in net.items() if k != "logical_experts"},
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
         raise AssertionError(
             f"small-input route not built (small_m_mtpr={moe.small_m_mtpr}); it needs a fused "
-            "layout of FUSED_LAYOUTS (DeepSeek-V4-Pro on 8 ranks, DeepSeek-V4.1-Flash on 8, 4 or 2 ranks) "
+            "layout of FUSED_LAYOUTS (DeepSeek-V4-Pro on 8 ranks, DeepSeek-V4.1-Flash on 8, 4 or 2 ranks, "
+            "MiniMax-M3.1 on 4 ranks) "
             "on an 8-XCD gfx950"
         )
     x, w, ids = _make_inputs(
         moe.small_m_mtpr,
         net["model_dim"],
-        net["experts"],
+        net["logical_experts"],
         net["topk"],
         rank,
         args.seed,
@@ -1345,6 +1488,10 @@ def _routes_instance(args, rank, world, device):
         inject_invalid_route=False,
         force_padding_boundary=False,
     )
+    # --redundant: a logical routing sent to the replicas round-robin.
+    logical_ids = ids
+    if args.redundant:
+        ids = _to_physical(ids, net["logical_experts"], args.redundant, 0)
     binds = [p[:4] for p in packs]
 
     def bind(slot, which):
@@ -1359,11 +1506,37 @@ def _routes_instance(args, rank, world, device):
         x=x,
         w=w,
         ids=ids,
+        logical_ids=logical_ids,
         refw=[p[4:] for p in packs],
         bind=bind,
         large_m=moe._large_m is not None,
         failures=[],
     )
+
+
+def _routes_replicas(ctx, args):
+    """--redundant: _check_replica_swap on the small-input route and the large-input one (2048 rows a rank)."""
+    moe, net = ctx.moe, ctx.net
+    ctx.bind(0, 0)
+    sizes = [1, 64, moe.small_m_mtpr] + [min(moe.mtpr, 2048)] * ctx.large_m
+    for n in sizes:
+        x, w, ids = ctx.x, ctx.w, ctx.logical_ids
+        if n > moe.small_m_mtpr:
+            x, w, ids = _make_inputs(
+                n,
+                net["model_dim"],
+                net["logical_experts"],
+                net["topk"],
+                ctx.rank,
+                args.seed + 300,
+                ctx.device,
+                force_fanout_boundary=False,
+                inject_invalid_route=False,
+                force_padding_boundary=False,
+            )
+        x, w, ids = (t[:n].contiguous() for t in (x, w, ids))
+        if not _check_replica_swap(moe, x, w, ids, ctx.refw[0], n, args, f"tpr={n}"):
+            ctx.failures.append(f"replica tpr={n}")
 
 
 def _routes_accuracy(ctx, args):
@@ -1536,6 +1709,43 @@ def _routes_alternation(ctx, args, outputs):
         ctx.failures.append("alternation")
     _barrier()
     return keys
+
+
+def _routes_above_small_m(ctx, args):
+    """A call one row above the small-input capacity takes the large-input route on every rank where the
+    instance built it, else the staged route, and matches the reference."""
+    moe, rank, device = ctx.moe, ctx.rank, ctx.device
+    n = moe.small_m_mtpr + 1
+    if n > moe.mtpr:
+        return
+    tx, tw, ti = _make_inputs(
+        n,
+        ctx.net["model_dim"],
+        ctx.net["experts"],
+        ctx.net["topk"],
+        rank,
+        args.seed + 300,
+        device,
+        force_fanout_boundary=False,
+        inject_invalid_route=False,
+        force_padding_boundary=False,
+    )
+    ctx.bind(0, 0)
+    expect = ROUTE_LARGE_M if ctx.large_m else ROUTE_STAGED
+    # Ranks with fewer rows still see the EP-wide max_tokens, so they take the same route.
+    k = n if rank == 0 else n // 2
+    out = _routed(moe, tx[:k], tw[:k], ti[:k], n, expect)
+    _barrier()
+    rel_ref = _rel_l2(out, _moe_reference(moe, tx[:k], tw[:k], ti[:k], ctx.refw[0]))
+    ok = rel_ref < args.rtol and _all_ranks(torch.isfinite(out).all(), device)
+    if rank == 0:
+        print(
+            f"[ABOVE] max_tokens={n} route={expect} relL2_vs_ref={rel_ref:.6f} "
+            f"{'PASS' if ok else 'FAIL'}",
+            flush=True,
+        )
+    if not ok:
+        ctx.failures.append("above small-input capacity")
 
 
 def _routes_graph(ctx, args):
@@ -1926,9 +2136,11 @@ def _run_routes(args, rank, world, device):
     if rank == 0:
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} small_m_mtpr={moe.small_m_mtpr} "
-            f"large_m={ctx.large_m} world={world}",
+            f"large_m={ctx.large_m} world={world} experts={moe.experts} redundant={args.redundant}",
             flush=True,
         )
+    if args.redundant and not args.time_only:
+        _routes_replicas(ctx, args)
     if _shared_in_applies(args):
         _routes_shared_in(ctx, args)
     if args.shared_in_only:
@@ -1955,6 +2167,7 @@ def _run_routes(args, rank, world, device):
             )
         if wrap_mism:
             ctx.failures.append("epoch wrap")
+        _routes_above_small_m(ctx, args)
         _routes_graph(ctx, args)
     _routes_timing(ctx, args)
     _barrier()
@@ -1966,11 +2179,7 @@ def _run_routes(args, rank, world, device):
 
 def _run_sizes(args, rank, world, device):
     batch_sizes, rank_tokens = args.batch_sizes, args.rank_tokens_list
-    network = NETWORKS[args.network]
-    if network["experts"] % world:
-        raise ValueError(
-            f"experts={network['experts']} must be divisible by world={world}"
-        )
+    network = _network(args, world)
     if args.max_tok_per_rank is not None and args.max_tok_per_rank < max(batch_sizes):
         raise ValueError("--max-tok-per-rank must cover the largest batch size")
     if args.config_tokens and args.max_tok_per_rank is None:
@@ -1987,7 +2196,14 @@ def _run_sizes(args, rank, world, device):
         rank,
         args.seed,
         device,
+        logical_ids=_slot_experts(network, rank, local_experts),
     )
+    if args.redundant and (
+        args.force_fanout_boundary
+        or args.inject_invalid_route
+        or args.force_padding_boundary
+    ):
+        raise ValueError("--redundant takes a logical routing (no fanout cases)")
     w1, w1_scale, w2, w2_scale, w1_q, w1_ref_scale, w2_q, w2_ref_scale = packed
     if rank_tokens and len(rank_tokens) != world:
         raise ValueError("--rank-tokens must contain one value per rank")
@@ -1995,7 +2211,7 @@ def _run_sizes(args, rank, world, device):
     x, weights, ids = _make_inputs(
         max_bs,
         network["model_dim"],
-        network["experts"],
+        network["logical_experts"],
         network["topk"],
         rank,
         args.seed,
@@ -2006,6 +2222,9 @@ def _run_sizes(args, rank, world, device):
         concentrate_experts=args.concentrate_experts,
         zipf=args.zipf,
     )
+    logical_ids = ids
+    if args.redundant:
+        ids = _to_physical(ids, network["logical_experts"], args.redundant, 0)
     ref_weights = w1_q, w1_ref_scale, w2_q, w2_ref_scale
     # MegaMoE's producer/consumer wire geometry is rank-invariant. A
     # deliberately skewed test therefore selects one configuration that
@@ -2047,7 +2266,7 @@ def _run_sizes(args, rank, world, device):
                 # Pin the plan: the staged route unless --expect-large-m.
                 routed=args.expect_large_m,
                 small_m_mtprs=(),
-                **network,
+                **{k: v for k, v in network.items() if k != "logical_experts"},
             )
         moe = shared_moe
         _install_config_policy(moe, config_tokens, args.unify_fields)
@@ -2084,6 +2303,21 @@ def _run_sizes(args, rank, world, device):
                 world,
                 device,
             )
+            if args.redundant and not _check_replica_swap(
+                moe,
+                local_x,
+                local_weights,
+                logical_ids[:local_batch_size].contiguous(),
+                ref_weights,
+                moe.mtpr,
+                args,
+                f"bs={batch_size}",
+                check_ref=(max(rank_tokens) if rank_tokens else batch_size)
+                <= args.accuracy_max_bs,
+            ):
+                raise AssertionError(
+                    f"bs={batch_size} replica choice changed the output"
+                )
 
 
 def _int_list(text):
@@ -2155,6 +2389,12 @@ def main():
     size.add_argument("--smoke-only", action="store_true")
     size.add_argument("--layer-stress-cycles", type=int, default=0)
     size.add_argument("--route-switch-rounds", type=int, default=0)
+    parser.add_argument(
+        "--redundant",
+        type=int,
+        default=0,
+        help="EPLB redundant experts R: experts + R physical experts, replicas placed as ATOM's from_trivial",
+    )
     routes = parser.add_argument_group("routes suite")
     routes.add_argument(
         "--small-m-mtprs",
@@ -2195,11 +2435,11 @@ def main():
                 f"[SKIP] the small- and large-input routes need gfx950, got {get_gfx()}"
             )
             return
-        if args.network not in ("v4_pro", "v41_flash", "kimi_k26") or (
+        if args.network not in ("v4_pro", "v41_flash", "kimi_k26", "m31") or (
             args.network == "kimi_k26" and args.quant != "a8w4"
         ):
             raise ValueError(
-                "--suite routes needs --network v4_pro or v41_flash, or kimi_k26 with --quant a8w4"
+                "--suite routes needs --network v4_pro, v41_flash or m31, or kimi_k26 with --quant a8w4"
             )
         if args.shared_in_only and not _shared_in_applies(args):
             raise ValueError(
