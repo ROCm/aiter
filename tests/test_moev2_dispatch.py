@@ -485,7 +485,7 @@ def test_a_declined_call_runs_on_legacy(monkeypatch):
 
     prepares = []
 
-    def prologue(call, remap, *, prepare=True):
+    def prologue(call, remap, *, prepare=True, derived=None):
         prepares.append(prepare)
         return {"hidden_states": torch.empty(2, 64)}
 
@@ -3165,9 +3165,53 @@ def test_prologue_normalizes_a_silu_limit_as_legacy():
         executor.prologue({**call, "swiglu_limit": -1.0}, quant_remap)
 
 
+def test_prologue_with_a_shared_derive_is_the_calls_own():
+    """The `derive` of one call of a signature prepares another as its own prologue
+    does: M, the expert mask, the activation layout and the output stay per call."""
+    from aiter.moev2.dispatch import call_cache
+    from aiter.moev2.execute import executor
+    from aiter.moev2.policy import quant_remap
+
+    first = {
+        **_a4w4_op_call(),
+        "hidden_states": torch.empty(4, 64, dtype=dtypes.bf16),
+        "topk_weight": torch.empty(4, 2),
+        "topk_ids": torch.zeros(4, 2, dtype=torch.int32),
+        "expert_mask": torch.ones(4),
+        "swiglu_limit": 7,
+    }
+    call = {
+        **first,
+        "hidden_states": torch.empty(3, 128, dtype=dtypes.bf16)[:, ::2],
+        "topk_weight": torch.empty(3, 2),
+        "topk_ids": torch.zeros(3, 2, dtype=torch.int32),
+        "expert_mask": torch.ones(8),
+    }
+    assert call_cache.signature(call, "op") == call_cache.signature(first, "op")
+    derived = executor.derive(first, quant_remap)
+    for prepare in (False, True):
+        own = executor.prologue(call, quant_remap, prepare=prepare)
+        shared = executor.prologue(call, quant_remap, prepare=prepare, derived=derived)
+        assert own.derived == derived
+        assert dataclasses.replace(own, args=None) == dataclasses.replace(
+            shared, args=None
+        )
+        assert (shared.M, shared.global_E, shared["swiglu_limit"]) == (3, 8, 7.0)
+        hidden = shared["hidden_states"]
+        assert hidden.is_contiguous() == prepare
+        assert own["hidden_states"].is_contiguous() == prepare
+    with pytest.raises(RuntimeError, match="output mismatch"):
+        executor.prologue(
+            {**call, "output": torch.empty(2, 64, dtype=dtypes.bf16)},
+            quant_remap,
+            derived=derived,
+        )
+
+
 class _FallbackCall(dict):
     quant_type = QuantType.per_1x32
     gate_mode = None
+    derived = None
 
     def __init__(self, block_size_M=None):
         super().__init__(hidden_states=torch.empty(1, 1))
@@ -3270,7 +3314,7 @@ def test_a4w4_run_warns_then_dispatches_the_fallback_key(monkeypatch, caplog):
     preview, c = _FallbackCall(32), _FallbackCall(32)
     prepares, checked = [], []
 
-    def prologue(call, remap, *, prepare=True):
+    def prologue(call, remap, *, prepare=True, derived=None):
         prepares.append(prepare)
         return c if prepare else preview
 

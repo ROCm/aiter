@@ -38,7 +38,8 @@ from .output import (
 
 @dataclass
 class Call:
-    """A `fused_moe_` call after the legacy prologue (enums decoded, shapes derived)."""
+    """A `fused_moe_` call after the legacy prologue (enums decoded, shapes derived);
+    `derived`: the part its `call_cache.signature` determines."""
 
     args: dict
     activation: ActivationType
@@ -53,36 +54,92 @@ class Call:
     isG1U1: bool
     global_E: int
     dtype: torch.dtype
+    derived: "Derived | None" = None
 
     def __getitem__(self, name):
         return self.args[name]
 
 
-def prologue(call, quant_remap, *, prepare=True) -> Call:
-    """The validation and derived values of `_fused_moe_impl`, up to dispatch.
+@dataclass(frozen=True)
+class Derived:
+    """The part of `prologue` that reads only what `call_cache.signature` keys, so the
+    calls of one signature share it. `swiglu_limit`: the normalized SiLU limit the call
+    runs with, None where it keeps its own."""
 
-    ``prepare=False`` builds a side-effect-free dispatch preview. A path that accepts the
-    preview calls the full prologue before execution; a declined call reaches legacy
-    without materializing a strided activation or validating its output buffer twice.
-    """
+    activation: ActivationType
+    swiglu_limit: float | None
+    quant_type: QuantType
+    gate_mode: GateMode
+    block_size_M: int | None
+    topk: int
+    E: int
+    model_dim: int
+    inter_dim: int
+    isG1U1: bool
+    dtype: torch.dtype
+
+
+def derive(call, quant_remap) -> Derived:
+    """The validation and derived values of `prologue` that read only keyed parts."""
     activation = ActivationType(call["activation"])
     swiglu_limit = call["swiglu_limit"]
+    normalized = None
     if (
         activation == ActivationType.Silu
         and swiglu_limit is not None
         and swiglu_limit != 0
         and swiglu_limit != math.inf
     ):
-        call = {**call, "swiglu_limit": normalize_swiglu_limit(swiglu_limit)}
+        normalized = normalize_swiglu_limit(swiglu_limit)
     quant_type = QuantType(call["quant_type"])
     gate_mode = GateMode(call["gate_mode"])
     block_size_M = call["block_size_M"]
     # 0 means unset too: some callers (`CommFusedMoeRuntime.run`) come here directly.
     if not block_size_M or block_size_M == -1:
         block_size_M = None
-    hidden_states, w1, w2 = call["hidden_states"], call["w1"], call["w2"]
-    M, topk = call["topk_ids"].shape
+    w1, w2 = call["w1"], call["w2"]
+    _, topk = call["topk_ids"].shape
     E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
+    assert w1.shape[1] in [
+        inter_dim,
+        inter_dim * 2,
+    ], f"Invalid MoE weight: {w1.shape=} {w2.shape=}"
+    isG1U1 = inter_dim != w1.shape[1]
+    dtype = call["hidden_states"].dtype if call["dtype"] is None else call["dtype"]
+    assert dtype in [
+        dtypes.fp16,
+        dtypes.bf16,
+    ], f"Fused_moe unsupported out dtype: {dtype}"
+    return Derived(
+        activation,
+        normalized,
+        quant_remap.get(quant_type, quant_type),
+        gate_mode,
+        block_size_M,
+        topk,
+        E,
+        model_dim,
+        inter_dim,
+        isG1U1,
+        dtype,
+    )
+
+
+def prologue(call, quant_remap, *, prepare=True, derived=None) -> Call:
+    """The validation and derived values of `_fused_moe_impl`, up to dispatch.
+
+    ``prepare=False`` builds a side-effect-free dispatch preview. A path that accepts the
+    preview calls the full prologue before execution; a declined call reaches legacy
+    without materializing a strided activation or validating its output buffer twice.
+    `derived`: the `derive` of a call with the same `call_cache.signature`, used in
+    place of deriving it again.
+    """
+    if derived is None:
+        derived = derive(call, quant_remap)
+    if derived.swiglu_limit is not None:
+        call = {**call, "swiglu_limit": derived.swiglu_limit}
+    hidden_states = call["hidden_states"]
+    M = call["topk_ids"].shape[0]
     if (
         prepare
         and not hidden_states.is_contiguous()
@@ -90,41 +147,30 @@ def prologue(call, quant_remap, *, prepare=True) -> Call:
     ):
         hidden_states = hidden_states.contiguous()
         call = {**call, "hidden_states": hidden_states}
-
-    assert w1.shape[1] in [
-        inter_dim,
-        inter_dim * 2,
-    ], f"Invalid MoE weight: {w1.shape=} {w2.shape=}"
-    isG1U1 = inter_dim != w1.shape[1]
-    global_E = E
+    global_E = derived.E
     if call["expert_mask"] is not None:
         global_E = call["expert_mask"].numel()
-    dtype = hidden_states.dtype if call["dtype"] is None else call["dtype"]
-    assert dtype in [
-        dtypes.fp16,
-        dtypes.bf16,
-    ], f"Fused_moe unsupported out dtype: {dtype}"
     if prepare:
         output = call["output"]
         _validate_output_buffer_metadata(
-            output, (M, model_dim), dtype, hidden_states.device
+            output, (M, derived.model_dim), derived.dtype, hidden_states.device
         )
         _validate_output_buffer_no_overlap(output, hidden_states)
-    quant_type = quant_remap.get(quant_type, quant_type)
     return Call(
         call,
-        activation,
-        quant_type,
-        gate_mode,
-        block_size_M,
+        derived.activation,
+        derived.quant_type,
+        derived.gate_mode,
+        derived.block_size_M,
         M,
-        topk,
-        E,
-        model_dim,
-        inter_dim,
-        isG1U1,
+        derived.topk,
+        derived.E,
+        derived.model_dim,
+        derived.inter_dim,
+        derived.isG1U1,
         global_E,
-        dtype,
+        derived.dtype,
+        derived,
     )
 
 

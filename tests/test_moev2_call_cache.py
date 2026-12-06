@@ -452,9 +452,9 @@ def test_a_hit_skips_only_the_decision(monkeypatch, mode):
     )
     prologue = executor.prologue
 
-    def counting_prologue(call, quant_remap, prepare=True):
+    def counting_prologue(call, quant_remap, prepare=True, derived=None):
         counts["prepared"] += prepare
-        return prologue(call, quant_remap, prepare=prepare)
+        return prologue(call, quant_remap, prepare=prepare, derived=derived)
 
     monkeypatch.setattr(executor, "prologue", counting_prologue)
     dispatch = a8w8_pt.LOCAL.dispatch

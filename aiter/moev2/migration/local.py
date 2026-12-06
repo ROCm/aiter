@@ -294,14 +294,16 @@ def key_args_supported(
 @dataclass(frozen=True)
 class _Decision:
     """`where`: the `dispatch` key; `dispatched`: its result; `fallbacks`: the
-    `mxfp4_fallbacks`; `facts`: the call's `MoeProblem.call`; `plan`: what the call
-    runs where it takes no fallback, set at the first run."""
+    `mxfp4_fallbacks`; `facts`: the call's `MoeProblem.call`; `derived`: its
+    `executor.derive`; `plan`: what the call runs where it takes no fallback, set at the
+    first run."""
 
     where: tuple
     q_dtype_a: object
     dispatched: tuple
     fallbacks: tuple
     facts: CallFacts
+    derived: object = None
     plan: object = field(default=None, compare=False)
 
 
@@ -467,13 +469,15 @@ class LocalDispatch:
             if fallbacks is None:
                 return paths.DECLINED
         facts = call_facts(preview)
-        return _Decision(where, q_dtype_a, dispatched, fallbacks, facts)
+        return _Decision(
+            where, q_dtype_a, dispatched, fallbacks, facts, preview.derived
+        )
 
     def _execute(self, call, decision, decisions, slot, first, stage2=None):
         """The per-call steps of `run`. `first`: the decision is new, so the first
         lookup logs now, as legacy's does on the call that resolves the key; it goes
         into `decisions[slot]` once its checks pass."""
-        c = executor.prologue(call, quant_remap)
+        c = executor.prologue(call, quant_remap, derived=decision.derived)
         token = decision.where[-1]
         q_dtype_a = decision.q_dtype_a
         dispatched = decision.dispatched
@@ -537,7 +541,7 @@ class LocalDispatch:
         if dispatched is None:
             return None
         self._check_fhmoe(dispatched[0])
-        c = executor.prologue(call, quant_remap)
+        c = executor.prologue(call, quant_remap, derived=decision.derived)
         return self._apply_fallbacks(c, decision, dispatched, warn=False)[0]
 
     def _apply_fallbacks(self, c, decision, dispatched, warn):
