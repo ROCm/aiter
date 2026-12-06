@@ -30,6 +30,7 @@ from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 
 from ..execute.metadata import MOEMetadata
 from ..shapes import _is_row_major_2d
+from . import flydsl as moev2_flydsl
 from . import sort as moev2_sort
 from .flydsl import (
     _empty_u8,
@@ -624,6 +625,30 @@ def _mxfp4_a4w4_stage2_fw(
     # kernelName2's format selects the gemm2 family: a flydsl_moe2_layout name
     # means path B (v2 gemm2 behind the mxmoe front-end), else native mxmoe.
     cfg = parse_g2_kname_any(kernelName2)
+    # A served call leaves scatter_intermediate empty and moe_out complete,
+    # which is the documented non-scatter contract.
+    if moev2_flydsl._MXFP4_MOE_STAGE2_T1:
+        from aiter.ops.asm.moe_stage2_mxfp4_t1 import moe_stage2_mxfp4_t1
+
+        if moe_stage2_mxfp4_t1(
+            inter_states,
+            w2,
+            sorted_token_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            moe_out,
+            topk,
+            w2_scale=w2_scale,
+            a2_scale=a2_scale,
+            block_m=block_m,
+            sorted_weights=sorted_weights,
+            topk_weights=topk_weights,
+            bias2=bias2,
+            reverse_sorted=reverse_sorted,
+            use_valid_token_count=use_valid_token_count,
+            atomic=cfg["atomic"],
+        ):
+            return moe_out
     # Read inter_real BEFORE any w2.view() drops the attr. The flydsl port reads
     # D_INTER directly (D_INTER_REAL handles the unpadded shard); no K-pad needed.
     inter_real = getattr(w2, "inter_real", None)
