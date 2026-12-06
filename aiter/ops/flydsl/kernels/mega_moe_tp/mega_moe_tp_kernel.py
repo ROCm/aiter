@@ -78,6 +78,7 @@ from .mega_moe_tp_config import (
     C_UN,
     C_XW,
     CTRL_TNC,
+    DYN_MAX,
     ERR_YAG,
     FLAG_TN,
     NKIND,
@@ -183,6 +184,9 @@ def compile_mega_moe_tp(
         once final, becomes res_out[r] = y[r] + res_in[r] and the per-token FP8 quant of
         GemmaRMSNorm(res_out[r]; w, tn_eps) (RMSNorm unless tn_gemma), gathered by every
         rank into qall / sall; tn 2: the bf16 normed rows too (qall after the FP8 rows).
+        tn 3 / 4: (ar, the two-shot bf16 gather) the same of every row of the batch, by
+        each rank itself from the rows it gathered (one per CTA; qall / sall rows local,
+        tn 4: + the bf16 normed rows, at DYN_MAX * H).
     sm: (ll_rs, ll_route, not lb) the small-M schedule (smallm.py). ar2: (ar, LL route rows)
         the two-shot all-reduce (reduce-scatter, then the owners' y rows to every rank)
         instead of the one-shot one. nsk: the B ring's k-steps per wave (0: NSK); xd (a16):
@@ -198,11 +202,14 @@ def compile_mega_moe_tp(
         kc.add(build_smallm(kc))
     AG8, ARLL, DLL, L_CTL, L_RING, LBPF = kc.get("AG8 ARLL DLL L_CTL L_RING LBPF")
     LDS_BYTES, MLL, NCHA, TN, TPC = kc.get("LDS_BYTES MLL NCHA TN TPC")
+    (TNA,) = kc.get("TNA")
     a_loader, ag8_convert, ag_send = kc.get("a_loader ag8_convert ag_send")
     _ag_send_meta, _ag_send_meta_ll = kc.get("_ag_send_meta _ag_send_meta_ll")
     claim_addr, comm_help, comm_wave = kc.get("claim_addr comm_help comm_wave")
     compute_units, const_expr, ctrl_at = kc.get("compute_units const_expr ctrl_at")
     (TNL,) = kc.get("TNL")
+    # (TNA: the rows stay local, as with tn_local)
+    TNL = TNL or TNA
     _drop_stale, _dyn_zero, fin_key = kc.get("_drop_stale _dyn_zero fin_key")
     (sm_zero_next,) = kc.get("sm_zero_next")
     fin_owned, fin_split, finish = kc.get("fin_owned fin_split finish")
@@ -211,6 +218,7 @@ def compile_mega_moe_tp(
     peer_sel, poll_loop, poll_zero = kc.get("peer_sel poll_loop poll_zero")
     push_dll, quant_chunks, signal_loop = kc.get("push_dll quant_chunks signal_loop")
     yag_flush, yag_wait, zero_masked = kc.get("yag_flush yag_wait zero_masked")
+    (yag_wait_row,) = kc.get("yag_wait_row")
 
     TN_V = H // 8
     TN_IT = ceildiv(TN_V, NTT)
@@ -257,13 +265,22 @@ def compile_mega_moe_tp(
                 tn_row(L, tid, a, r, True)
             gpu.barrier()
 
+    @flyc.jit
+    def tna_rows(L, tid, a):
+        """(tn 3 / 4) gathered row b, in this rank's yall arena, on CTA b (yag_wait_row)"""
+        gpu.barrier()
+        r = i32(gpu.block_id("x"))
+        if r < a["ttot"]:
+            tn_row(L, tid, a, r, True)
+
     def own_q(a):
         return rsrc(a["mine"] + fx.Int64(a["off_qall"]))
 
     @flyc.jit
     def tn_row(L, tid, a, r, sysy):
         H8 = i32(TN_V)
-        ry = rsrc(a["y"])
+        # (TNA: r is the row of the gathered [T, H] batch, read from the yall arena)
+        ry = rsrc(a["mine"] + fx.Int64(a["off_yall"])) if TNA else rsrc(a["y"])
         rres = rsrc(a["tn_res"])
         rout = rsrc(a["tn_out"])
         rw = rsrc(a["tn_w"])
@@ -323,7 +340,7 @@ def compile_mega_moe_tp(
         scale = amx.bitcast(fx.Float32).maximumf(fx.Float32(1e-10)) / fx.Float32(448.0)
         inv = fx.Float32(1.0) / scale
         one = fx.Float32(1.0)
-        grow = a["rank"] * a["m"] + r
+        grow = r if TNA else a["rank"] * a["m"] + r
         for k in range_constexpr(TN_IT):
             q = tid + i32(k * NTT)
             qv = [x * inv for x in xs[k]]
@@ -339,18 +356,18 @@ def compile_mega_moe_tp(
                         0,
                         0 if TNL else AUX_SYS,
                     )
-        b0 = a["mmax"] * i32(TPC * H)
-        for k in range_constexpr(TN_IT if tn == 2 else 0):
+        b0 = i32(DYN_MAX * H) if TNA else a["mmax"] * i32(TPC * H)
+        for k in range_constexpr(TN_IT if tn in (2, 4) else 0):
             q = tid + i32(k * NTT)
             d = pack_bf16x8(xs[k])
             if q < H8:
-                for p in range_constexpr(TPC):
+                for p in range_constexpr(1 if TNA else TPC):
                     bst(
                         d,
-                        peer_rs(a, p, "off_qall"),
+                        own_q(a) if TNA else peer_rs(a, p, "off_qall"),
                         b0 + (grow * i32(H) + q * i32(8)) * i32(2),
                         0,
-                        AUX_SYS,
+                        0 if TNA else AUX_SYS,
                     )
         if tid == i32(0):
             for p in range_constexpr(1 if TNL else TPC):
@@ -540,8 +557,13 @@ def compile_mega_moe_tp(
         tr(tid, 6)
         if const_expr(ar and not ARLL):
             yag_flush(L, tid, a)
-            yag_wait(tid, a, epoch)
+            if const_expr(TNA):
+                yag_wait_row(tid, a, epoch)
+            else:
+                yag_wait(tid, a, epoch)
         tr(tid, 7)
+        if const_expr(TNA):
+            tna_rows(L, tid, a)
         if const_expr(TN):
             tn_rows(L, tid, a)
             if const_expr(not TNL):
