@@ -93,6 +93,16 @@ def _resolve_backend(
     return backend
 
 
+def _dkdv_needs_zero_init(implementation, causal) -> bool:
+    """True when the backward accumulates dK/dV with ``atomic_add``.
+
+    Only ``_bwd_kernel_dkdvdq_causal`` accumulates. The noncausal fused kernel
+    and the one-kernel backward overwrite with ``tl.store``, and ``"dao_ai"``
+    never reaches fused dispatch.
+    """
+    return _USE_FUSED_BWD_KERNEL and causal and implementation == "default"
+
+
 def mha_set_use_fused_bwd_kernel(value: bool):
     """
     Set whether to use fused backward kernel (with atomics) or one-kernel backward (without atomics).
@@ -1161,7 +1171,12 @@ class _FlashAttnFunc(torch.autograd.Function):
         q, k, v, out, softmax_lse, sink = ctx.saved_tensors
         bias = ctx.bias
         dbias = torch.empty_like(bias) if bias is not None else None
-        dq, dk, dv = torch.zeros_like(q), torch.empty_like(k), torch.empty_like(v)
+        alloc_dkdv = (
+            torch.zeros_like
+            if _dkdv_needs_zero_init(ctx.implementation, ctx.causal)
+            else torch.empty_like
+        )
+        dq, dk, dv = torch.zeros_like(q), alloc_dkdv(k), alloc_dkdv(v)
         dsink = (
             torch.zeros_like(sink, dtype=torch.float32) if sink is not None else None
         )
@@ -1578,7 +1593,12 @@ class _FlashAttnVarlenFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, do, *args):
         q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, sink = ctx.saved_tensors
-        dq, dk, dv = torch.zeros_like(q), torch.empty_like(k), torch.empty_like(v)
+        alloc_dkdv = (
+            torch.zeros_like
+            if _dkdv_needs_zero_init(ctx.implementation, ctx.causal)
+            else torch.empty_like
+        )
+        dq, dk, dv = torch.zeros_like(q), alloc_dkdv(k), alloc_dkdv(v)
         bias = ctx.bias
         dbias = torch.empty_like(bias) if bias is not None else None
         dsink = (
