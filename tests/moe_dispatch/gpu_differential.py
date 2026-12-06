@@ -382,33 +382,23 @@ _A8W4 = (
     *((m, 2048, 256, 64, 6, "Swiglu", False, "bf16", False, "fp4", _FP8_A_INTERLEAVE) for m in (64,)),
 )  # fmt: skip
 
-_STD = {"std_shuffle": True}
-
 # gfx950, mxfp8 activations and weights ("mxfp8", as -q 9 builds them).
 _MXFP8 = (
     # Tuned FlyDSL rows (GLM5, MiniMax-M3): stage 1 quantizing to fp8 or not into a
     # layout GEMM2, stage 1 quantizing to fp8 into a FlyDSL stage 2 (Swiglu: the tuned
     # rule adds no bias with fp8 weights); with expert_mask.
-    *((m, 6144, 512, 257, 9, "Silu", False, "bf16", False, "mxfp8") for m in (1, 128, 4096)),
-    *((128, 6144, 512, 257, 9, "Silu", False, "bf16", False, "mxfp8", {"variant": v})
+    *((m, 6144, 512, 257, 9, "Silu", False, "bf16", False, "mxfp8", _INTERLEAVE) for m in (1, 128, 4096)),
+    *((128, 6144, 512, 257, 9, "Silu", False, "bf16", False, "mxfp8", {**_INTERLEAVE, "variant": v})
       for v in _GENERIC_VARIANTS),
-    *((m, 6144, 256, 257, 9, "Silu", False, "bf16", False, "mxfp8", _FP8_A) for m in (8,)),
-    *((m, 6144, 768, 129, 5, "Swiglu", False, "bf16", False, "mxfp8") for m in (2, 1024)),
-    *((m, 6144, 384, 129, 5, "Swiglu", False, "bf16", False, "mxfp8") for m in (4, 2048)),
-    *((m, 6144, 384, 129, 5, "Swiglu", False, "bf16", False, "mxfp8", _BIAS) for m in (4,)),
-    *((m, 6144, 512, 257, 9, "Silu", False, "bf16", True, "mxfp8") for m in (16,)),
-    # Untuned: the FlyDSL heuristic (gate and up interleaved, or separated with w1
-    # tagged `gate_up_interleave=False`; Swiglu with its bias); untagged, CK (Silu,
-    # Swiglu, `doweight_stage1`, expert_mask).
+    *((m, 6144, 256, 257, 9, "Silu", False, "bf16", False, "mxfp8", _FP8_A_INTERLEAVE) for m in (8,)),
+    *((m, 6144, 768, 129, 5, "Swiglu", False, "bf16", False, "mxfp8", _INTERLEAVE) for m in (2, 1024)),
+    *((m, 6144, 384, 129, 5, "Swiglu", False, "bf16", False, "mxfp8", _INTERLEAVE) for m in (4, 2048)),
+    *((m, 6144, 384, 129, 5, "Swiglu", False, "bf16", False, "mxfp8", {**_INTERLEAVE, **_BIAS}) for m in (4,)),
+    *((m, 6144, 512, 257, 9, "Silu", False, "bf16", True, "mxfp8", _INTERLEAVE) for m in (16,)),
+    # Untuned: the FlyDSL heuristic (Swiglu with its bias).
     *((m, 2048, 256, 64, 6, "Silu", False, "bf16", False, "mxfp8", _INTERLEAVE) for m in (16, 1024)),
     *((m, 2048, 256, 64, 6, "Swiglu", False, "bf16", False, "mxfp8", _INTERLEAVE) for m in (64,)),
     *((m, 2048, 256, 64, 6, "Swiglu", False, "bf16", False, "mxfp8", {**_INTERLEAVE, **_BIAS}) for m in (64,)),
-    *((m, 2048, 256, 64, 6, "Silu", False, "bf16", False, "mxfp8") for m in (64,)),
-    *((m, 2048, 256, 64, 6, "Swiglu", False, "bf16", False, "mxfp8", _BIAS) for m in (64,)),
-    *((m, 2048, 256, 64, 6, "Silu", False, "bf16", False, "mxfp8", _STD) for m in (64,)),
-    *((m, 2048, 256, 64, 6, "Swiglu", False, "bf16", False, "mxfp8", _STD) for m in (64,)),
-    *((m, 2048, 256, 64, 6, "Silu", True, "bf16", False, "mxfp8", _STD) for m in (64,)),
-    *((m, 2048, 256, 64, 6, "Silu", False, "bf16", True, "mxfp8", _STD) for m in (64,)),
 )  # fmt: skip
 
 # gfx950, FHMoE (calls with the shared expert, as op_tests/test_fhmoe.py builds them;

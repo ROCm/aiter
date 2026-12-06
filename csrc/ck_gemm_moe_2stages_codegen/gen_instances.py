@@ -1319,7 +1319,7 @@ if __name__ == "__main__":
         # cos 0.999993), so this loop only extends the AOT prebuild set + removes
         # the ~first-run cold compile -- it is NOT required for correctness.
         # Mirrors the general loop's plain-f8 path: f8 x f8, per_token=2 / per_tensor=1
-        # are not in QuantType_list=[3,4] -> tag=a8w8, CDEElementOp=MulABScale, plain
+        # are not in QuantType_list=[4] -> tag=a8w8, CDEElementOp=MulABScale, plain
         # gridwise_moe_gemm.hpp cuh (same path as silu/gelu, no tag/cuh mismatch).
         # act="swiglu" -> CK ActOP=3. preshuffle forced True for plain f8 (matches
         # the general loop's `preshuffle_mode if quant=="per_1x32" else True`).
