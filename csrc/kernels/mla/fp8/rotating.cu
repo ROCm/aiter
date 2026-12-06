@@ -11,7 +11,7 @@ __device__ __forceinline__ void rotate_stage(Params p, uint8_t* kv, const int* s
     for(int i = 0; i < 8; ++i)
     {
         const int chunk = wave + i * 8, r = (chunk % 8) * 16 + lane / 4;
-        const int col = (chunk / 8) * 64 + ((lane % 4) * 16 ^ ((r & 3) * 16));
+        const int col = (chunk / 8) * 64 + ((lane % 4) * 16 ^ kv_swizzle_mask(r));
         if(id >= 0)
             direct_load(kv + chunk * KV_CHUNK_STRIDE, p.kv + int64_t(id) * 512 + col);
         else
@@ -83,7 +83,7 @@ __global__ __launch_bounds__(Waves * 64) void rotating_attention(Params p)
     for(int chunk = wave; chunk < QChunks; chunk += Waves)
     {
         const int row     = (chunk % (HeadRows / 16)) * 16 + lane / 4;
-        const int col     = (chunk / (HeadRows / 16)) * 64 + ((lane % 4) * 16 ^ ((row & 3) * 16));
+        const int col     = (chunk / (HeadRows / 16)) * 64 + ((lane % 4) * 16 ^ kv_swizzle_mask(row));
         const int64_t off = int64_t(query) * p.q_stride_row +
                             int64_t(work.head * HeadRows + row) * p.q_stride_head + col;
         U4 value;
