@@ -226,11 +226,16 @@ def launch_gemm_a8w8(
     C_PAD = 8 if tile_n >= 128 else 0
     C_LDS_ROW = tile_n + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128
+    # The fused quant quantizes from the accumulators when the warp tile holds
+    # an even number of 16-column WMMA tiles; an odd count keeps the LDS-staged
+    # quant. acc_quant decides it once: tdm_c_out and the epilogue branch below
+    # both test it.
+    acc_quant = fuse_quant_out and wmma_n_rep % 2 == 0
     # After the input fence, stage C at the tail and reuse the head for flush.
     # The fused quant from the accumulators also hands its staged e4m3 and
     # e8m0 bytes to a TDM store, so it uses the same tail slot; the LDS-staged
     # fused quant reads C back with DS loads and keeps it at the head.
-    tdm_c_out = not fuse_quant_out or wmma_n_rep % 2 == 0
+    tdm_c_out = not fuse_quant_out or acc_quant
     FLUSH_BYTES = get_flush_lds_size(num_waves) if tdm_c_out else 0
     ARENA_B = (
         (max(PANEL_OFF + PANEL_A + PANEL_B, FLUSH_BYTES + C_STORE_B) + 127) // 128 * 128
@@ -1129,6 +1134,14 @@ def launch_gemm_a8w8(
             accs = epilogue_apply_ptpc_scale(scale_regs)
         c_base_ptr = base_ptr + C_OFF
 
+        def _hand_lds_to_tdm():
+            # Barrier that hands the staged epilogue bytes on. When a TDM store
+            # reads them (tdm_c_out), flush the DS stores first; DS-load
+            # readers need only the barrier.
+            if const_expr(tdm_c_out):
+                flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
+            workgroup_barrier(use_cluster=False)
+
         def _stage_c_tile():
             # Write the [tile_m, tile_n] C tile to LDS as out_cls.
             for wm in range_constexpr(wmma_m_rep):
@@ -1140,11 +1153,7 @@ def launch_gemm_a8w8(
                         h.bitcast(fx.Int8),
                         c_base_ptr + (row_rel * C_LDS_ROW + col_rel) * c_bytes,
                     )
-            if const_expr(not fuse_quant_out):
-                # The LDS-staged fused quant reads C via DS loads; this path
-                # hands it to TDM.
-                flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
-            workgroup_barrier(use_cluster=False)
+            _hand_lds_to_tdm()
 
         if const_expr(fuse_quant_out):
             # Shared by the two group-32 MXFP8 quant epilogues below; both
@@ -1193,7 +1202,7 @@ def launch_gemm_a8w8(
             )
             fx.copy(atomC, tCs[None, 0], tCg[None, 0])
             rocdl.s_wait_tensorcnt(0)
-        elif const_expr(wmma_n_rep % 2 == 0):
+        elif const_expr(acc_quant):
             # Quantize from the accumulators. A lane holds 8 consecutive
             # columns of one row per 16x16 tile (kgrp*8), so a 32-column group
             # is two adjacent tiles across lanes l and l^16 and its amax needs
@@ -1226,9 +1235,7 @@ def launch_gemm_a8w8(
                         gn=GN,
                         wave=WAVE,
                     )
-            # The staged bytes go out with a TDM store, as in the bf16 path.
-            flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
-            workgroup_barrier(use_cluster=False)
+            _hand_lds_to_tdm()
             # Each thread copies whole scale rows (rows tid, tid + block, ...);
             # a row's GN bytes are contiguous in the row-major [M, (B*N)//32]
             # scale, so each row is one small store.
