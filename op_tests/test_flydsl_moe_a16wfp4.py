@@ -273,6 +273,7 @@ def test_runtime_stage1_forwards_activation_bf16(
     output = moe_kernels.flydsl_moe_stage1(
         a=torch.empty((1, 5120), dtype=torch.bfloat16, device="cpu"),
         w1=torch.empty((2, 768, 2560), dtype=torch.uint8, device="cpu"),
+        w1_scale=torch.empty((2, 768, 160), dtype=torch.uint8, device="cpu"),
         sorted_token_ids=torch.zeros(32, dtype=torch.int32, device="cpu"),
         sorted_expert_ids=torch.zeros(1, dtype=torch.int32, device="cpu"),
         num_valid_ids=torch.ones(1, dtype=torch.int32, device="cpu"),
@@ -796,6 +797,7 @@ def test_situv2_runtime_betas_reach_a16w4(monkeypatch, situ_beta, situ_linear_be
     moe_kernels.flydsl_moe_stage1(
         a=torch.empty((1, 256), dtype=torch.bfloat16, device="cpu"),
         w1=torch.empty((2, 256, 128), dtype=torch.uint8, device="cpu"),
+        w1_scale=torch.empty((2, 256, 8), dtype=torch.uint8, device="cpu"),
         sorted_token_ids=torch.zeros(32, dtype=torch.int32, device="cpu"),
         sorted_expert_ids=torch.zeros(1, dtype=torch.int32, device="cpu"),
         num_valid_ids=torch.ones(1, dtype=torch.int32, device="cpu"),

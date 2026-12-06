@@ -28,6 +28,7 @@ from ..dispatch import call_cache, overrides, resolver, tuned
 from ..execute import executor
 from ..policy import quant_remap, resolve_activation_dtype
 from ..problem import FrozenMap
+from ..segments.flydsl import _check_a16wmix_runtime_limits
 from ..segments.flydsl_fhmoe import _validate_fhmoe_metadata_consistency
 from ..segments.mxmoe import (
     _is_mxfp4_inline_sort,
@@ -475,6 +476,20 @@ class LocalDispatch:
                 f"FHMoE block_size_M={c.block_size_M} does not match the selected "
                 f"kernel block size {resolution.metadata.block_m}"
             )
+        _a16wmix_kn1 = str(
+            getattr(resolution.metadata.stage1, "keywords", {}).get("kernelName", "")
+            or ""
+        )
+        _check_a16wmix_runtime_limits(
+            _a16wmix_kn1,
+            block_size_M=c.block_size_M,
+            block_m=resolution.metadata.block_m,
+            M=c.M,
+            topk=c.topk,
+            global_E=c.global_E,
+            model_dim=c.model_dim,
+            inter_dim=c.inter_dim,
+        )
         if resolution.metadata.run_1stage:
             return executor.run_one_stage(
                 c, resolution.metadata, resolution.plan, q_dtype_a
