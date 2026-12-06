@@ -21,7 +21,7 @@ from ..jit.core import (
 )
 from ..jit.utils.asm_guard import require_gfx1250_asm
 from ..jit.utils.build_targets import base_gfx_arch, is_gfx1250_family
-from ..jit.utils.chip_info import get_cu_num
+from ..jit.utils.chip_info import get_cu_num, get_cu_num_custom_op
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..ops.gemm_op_common import (
@@ -33,6 +33,7 @@ from ..ops.gemm_op_common import (
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from .gemm_op_common import find_tuned_row
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
     get_mxfp8_asm_dir,
@@ -590,8 +591,13 @@ _CKGEMM_HAS_GFX: dict = {}
 
 @functools.lru_cache(maxsize=1024)
 def get_CKGEMM_config(
-    M: int, N: int, K: int, tuned_file=None, *, gfx=None, cu_num=None
+    M: int, N: int, K: int, tuned_file=None, *, gfx=None, cu_num=None, device=None
 ):
+    """Tuned row of the shape, or None.
+
+    device is a HIP ordinal and defaults to the current device. A row of the
+    full chip that serves a partition has fullChip set.
+    """
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE
     if tuned_file not in _CKGEMM_CONFIG_CACHE:
@@ -614,7 +620,8 @@ def get_CKGEMM_config(
             _CKGEMM_HAS_GFX[tuned_file] = False
 
     gfx = get_gfx() if gfx is None else gfx
-    cu_num = get_cu_num() if cu_num is None else cu_num
+    if cu_num is None:
+        cu_num = get_cu_num() if device is None else get_cu_num_custom_op(device)
     has_gfx = _CKGEMM_HAS_GFX[tuned_file]
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if (
@@ -623,19 +630,33 @@ def get_CKGEMM_config(
         and gfx not in {key[0] for key in _CKGEMM_CONFIG_CACHE[tuned_file]}
     ):
         gfx = base_gfx_arch(gfx)
-    padded_M = M
-    config = None
-    for gl in [None, 0, 1]:
-        padded_M = M if gl is None else get_padded_m(M, N, K, gl)
-        key = (gfx, cu_num, padded_M, N, K) if has_gfx else (cu_num, padded_M, N, K)
-        config = _CKGEMM_CONFIG_CACHE[tuned_file].get(key, None)
-        if config is not None:
-            if AITER_LOG_TUNED_CONFIG:
-                logger.info(
-                    f"shape is M:{M}, N:{N}, K:{K}, found padded_M: {padded_M}, N:{N}, K:{K} is tuned on cu_num = {cu_num} in {tuned_file} , kernel name is {config['kernelName']}!"
-                )
-            break
-    if config is None:
+    config, padded_M = find_tuned_row(
+        _CKGEMM_CONFIG_CACHE[tuned_file],
+        # The rows of a table without gfx can be of any gfx: exact CU count only.
+        (
+            (lambda cu, pm: (gfx, cu, pm, N, K))
+            if has_gfx
+            else (lambda _, pm: (cu_num, pm, N, K))
+        ),
+        gfx,
+        cu_num,
+        M,
+        N,
+        K,
+        tuned_file,
+        device,
+    )
+    if config is not None:
+        if (
+            has_gfx
+            and (gfx, cu_num, padded_M, N, K) not in _CKGEMM_CONFIG_CACHE[tuned_file]
+        ):
+            config = {**config, "fullChip": True}
+        if AITER_LOG_TUNED_CONFIG:
+            logger.info(
+                f"shape is M:{M}, N:{N}, K:{K}, found padded_M: {padded_M}, N:{N}, K:{K} is tuned on cu_num = {cu_num} in {tuned_file} , kernel name is {config['kernelName']}!"
+            )
+    else:
         logger.info(
             f"shape is M:{M}, N:{N}, K:{K}, not found tuned config in {tuned_file}, will use default config!"
         )
@@ -653,7 +674,12 @@ def get_GEMM_config_with_quant_type(
     K: int,
     q_dtype_w: torch.dtype,
     tuned_file=None,
+    device: int | None = None,
 ):
+    """Tuned row of the shape and q_dtype_w, or None.
+
+    device is a HIP ordinal and defaults to the current device.
+    """
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
     # Load file if not cached
@@ -677,7 +703,7 @@ def get_GEMM_config_with_quant_type(
             _GEMM_QUANT_TYPE_HAS_GFX[tuned_file] = False
 
     gfx = get_gfx()
-    cu_num = get_cu_num()
+    cu_num = get_cu_num() if device is None else get_cu_num_custom_op(device)
     has_gfx = _GEMM_QUANT_TYPE_HAS_GFX[tuned_file]
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if (
@@ -686,26 +712,31 @@ def get_GEMM_config_with_quant_type(
         and gfx not in {key[0] for key in _GEMM_QUANT_TYPE_CACHE[tuned_file]}
     ):
         gfx = base_gfx_arch(gfx)
-    padded_M = M
-    config = None
-    for gl in [None, 0, 1]:
-        padded_M = M if gl is None else get_padded_m(M, N, K, gl)
-        key = (
-            (gfx, cu_num, padded_M, N, K, str(q_dtype_w))
+    config, padded_M = find_tuned_row(
+        _GEMM_QUANT_TYPE_CACHE[tuned_file],
+        # The rows of a table without gfx can be of any gfx: exact CU count only.
+        (
+            (lambda cu, pm: (gfx, cu, pm, N, K, str(q_dtype_w)))
             if has_gfx
-            else (cu_num, padded_M, N, K, str(q_dtype_w))
-        )
-        config = _GEMM_QUANT_TYPE_CACHE[tuned_file].get(key, None)
-        if config is not None:
-            if AITER_LOG_TUNED_CONFIG:
-                msg = f"shape M:{M}, N:{N}, K:{K} q_dtype_w:{q_dtype_w}, found padded_M: {padded_M}, N:{N}, K:{K} is tuned, in {tuned_file}!"
-                if "libtype" in config:
-                    msg += f" libtype is {config['libtype']}!"
-                if "kernelName" in config:
-                    msg += f" kernelName is {config['kernelName']} (kernelId {config.get('kernelId')})!"
-                logger.info(msg)
-            break
-    if config is None:
+            else (lambda _, pm: (cu_num, pm, N, K, str(q_dtype_w)))
+        ),
+        gfx,
+        cu_num,
+        M,
+        N,
+        K,
+        tuned_file,
+        device,
+    )
+    if config is not None:
+        if AITER_LOG_TUNED_CONFIG:
+            msg = f"shape M:{M}, N:{N}, K:{K} q_dtype_w:{q_dtype_w}, found padded_M: {padded_M}, N:{N}, K:{K} is tuned, in {tuned_file}!"
+            if "libtype" in config:
+                msg += f" libtype is {config['libtype']}!"
+            if "kernelName" in config:
+                msg += f" kernelName is {config['kernelName']} (kernelId {config.get('kernelId')})!"
+            logger.info(msg)
+    else:
         logger.info(
             f"shape is M:{M}, N:{N}, K:{K}, q_dtype_w:{q_dtype_w}, not found tuned config in {tuned_file}, will use default config!"
         )
@@ -783,6 +814,7 @@ def gemm_a8w8_ASM(
             k,
             dtypes.i8,
             AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE,
+            XQ.device.index,
         )
         # Only FlyDSL rows in this shared table belong to another backend. Older
         # and merged tables leave libtype blank (read as NaN) or fill it with 0.
@@ -824,7 +856,7 @@ def gemm_a8w8_CK(
 
     q_dtype_w = WQ.dtype if WQ.dtype in [dtypes.fp8, dtypes.i8] else dtypes.i8
     ck_config = get_GEMM_config_with_quant_type(
-        m, n, k, q_dtype_w, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE
+        m, n, k, q_dtype_w, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE, XQ.device.index
     )
     if splitK is None:
         if ck_config is not None:
@@ -1073,6 +1105,7 @@ def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
         lookup_k,
         q_dtype,
         AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE,
+        XQ.device.index,
     )
     if not is_int8 and config is None and w_k > k:
         config = get_GEMM_config_with_quant_type(
@@ -1081,6 +1114,7 @@ def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
             w_k,
             q_dtype,
             AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE,
+            XQ.device.index,
         )
     if is_int8 and config is not None and not _int8_row_runs_on_flydsl(config, m, w_k):
         config = None
@@ -1770,6 +1804,36 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
+# CK kernels of full-chip rows that the loaded module does not have.
+_UNBUILT_FULL_CHIP_CK: set[str] = set()
+
+
+def _run_tuned_ck(config, op, *args, **kwargs):
+    """op(*args, **kwargs) for a tuned CK or CK-Tile row.
+
+    None when the row is of the full chip and the module of op does not have
+    its kernel. A module built without the full-chip CU count (one from before
+    the partition fallback, or one built with CU_NUM set) has no full-chip CK
+    kernels. Then the caller uses the untuned path.
+    """
+    kernel_name = kwargs["kernelName"]
+    full_chip = config.get("fullChip", False)
+    if full_chip and kernel_name in _UNBUILT_FULL_CHIP_CK:
+        return None
+    try:
+        return op(*args, **kwargs)
+    except RuntimeError as e:
+        if not (full_chip and "not present in the compiled registry" in str(e)):
+            raise
+    _UNBUILT_FULL_CHIP_CK.add(kernel_name)
+    logger.warning(
+        f"CK kernel {kernel_name} of a full-chip row is not built into its "
+        "module; using the untuned path. Rebuild the module (AITER_REBUILD=1) "
+        "to use the full-chip rows."
+    )
+    return None
+
+
 @_route(op="gemm_a8w8_blockscale", fake=gemm_a8w8_blockscale_fake, mutates_args=[])
 @torch_compile_guard(mutates_args=[], gen_fake=gemm_a8w8_blockscale_fake)
 def gemm_a8w8_blockscale(
@@ -1844,7 +1908,7 @@ def gemm_a8w8_blockscale(
         if is_group32
         else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
     )
-    config = get_CKGEMM_config(m, n, k, tuned_file)
+    config = get_CKGEMM_config(m, n, k, tuned_file, device=XQ.device.index)
     if config is not None:
         libtype = config["libtype"]
         if libtype == "triton":
@@ -1860,8 +1924,15 @@ def gemm_a8w8_blockscale(
             splitK = 0
         kernelName = str(config.get("kernelName", ""))
         Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
-        if libtype == "ck":
-            return gemm_a8w8_blockscale_ck(
+        if libtype in ("ck", "cktile"):
+            op = (
+                gemm_a8w8_blockscale_ck
+                if libtype == "ck"
+                else gemm_a8w8_blockscale_cktile
+            )
+            out = _run_tuned_ck(
+                config,
+                op,
                 XQ,
                 WQ,
                 x_scale,
@@ -1870,16 +1941,8 @@ def gemm_a8w8_blockscale(
                 splitK=splitK,
                 kernelName=kernelName,
             )
-        elif libtype == "cktile":
-            return gemm_a8w8_blockscale_cktile(
-                XQ,
-                WQ,
-                x_scale,
-                w_scale,
-                Y,
-                splitK=splitK,
-                kernelName=kernelName,
-            )
+            if out is not None:
+                return out
         elif libtype == "flydsl":
             return gemm_a8w8_blockscale_flydsl(XQ, WQ, x_scale, w_scale, Y, config)
         else:
@@ -2182,6 +2245,7 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
         AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE,
         gfx=gfx,
         cu_num=cu,
+        device=XQ.device.index,
     )
     # Triton path first: it allocates its own output, so skip the Y buffer the
     # ck/asm paths below need.
@@ -2214,14 +2278,17 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
     if config is not None:
         libtype = config["libtype"]
         kernelName = str(config.get("kernelName", ""))
-        if libtype == "cktile":
-            return gemm_a8w8_blockscale_bpreshuffle_cktile(
-                XQ, WQ, x_scale, w_scale, Y, kernelName=kernelName
+        if libtype in ("ck", "cktile"):
+            op = (
+                gemm_a8w8_blockscale_bpreshuffle_ck
+                if libtype == "ck"
+                else gemm_a8w8_blockscale_bpreshuffle_cktile
             )
-        elif libtype == "ck":
-            return gemm_a8w8_blockscale_bpreshuffle_ck(
-                XQ, WQ, x_scale, w_scale, Y, kernelName=kernelName
+            out = _run_tuned_ck(
+                config, op, XQ, WQ, x_scale, w_scale, Y, kernelName=kernelName
             )
+            if out is not None:
+                return out
         elif libtype == "asm":
             if dtype == dtypes.bf16:
                 splitK = config["splitK"]
@@ -2485,7 +2552,11 @@ def gemm_a8w8_blockscale_abpreshuffle(
 
     try:
         config = get_CKGEMM_config(
-            m, n, k, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_ABPRESHUFFLE_FILE
+            m,
+            n,
+            k,
+            AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_ABPRESHUFFLE_FILE,
+            device=XQ.device.index,
         )
     except FileNotFoundError:
         config = None
