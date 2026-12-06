@@ -661,8 +661,8 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
         return True
 
     if (
-        params.use_qq_bias
-        and DEVICE_ARCH == "gfx950"
+        DEVICE_ARCH == "gfx950"
+        and params.use_qq_bias
         and params.head_size >= 128
         and params.max_seqlen_q >= 2
         and (params.max_seqlen_q >= 3 or params.head_size >= 256)
