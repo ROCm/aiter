@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """When the pull AR + Gemma RMSNorm serves its MXFP8 output: which kernels
-``preload`` builds (opt-in), ``mxfp8_loaded`` over the reachable rungs, a
-failed MXFP8 build leaving the bf16 kernels, and the all-ranks vote. No GPU:
+``preload`` builds (MXFP8 only when asked), ``mxfp8_loaded`` over the reachable rungs, a
+failed MXFP8 build leaving the bf16 kernels, and the lazy all-ranks build. No GPU:
 the launchers and the collective are stubs."""
 
 import contextlib
@@ -82,21 +82,53 @@ def test_mxfp8_loaded_is_false_before_any_preload(monkeypatch):
     assert not eng.mxfp8_loaded()
 
 
-@pytest.mark.parametrize("here, everywhere", [(True, True), (True, False)])
-def test_every_rank_serves_mxfp8_only_where_all_built_it(monkeypatch, here, everywhere):
-    pull = SimpleNamespace(mxfp8_enabled=True, mxfp8_loaded=lambda: here)
-    seen = []
+def _backend(monkeypatch, *, builds=True, everywhere=True, capturing=False):
+    """A FlyDSLPullAllReduceRMSNorm without __init__ over a stub pull engine."""
+    pull = SimpleNamespace(mxfp8_enabled=True, mxfp8_loaded=lambda: builds)
+    preloads, votes = [], []
 
-    def agree(ok, group):
-        seen.append(ok)
-        return ok and everywhere
+    def preload(hidden, mxfp8=False):
+        preloads.append((hidden, mxfp8))
 
-    monkeypatch.setattr(fb, "all_ranks_agree", agree)
-    fb.agree_pull_mxfp8(SimpleNamespace(_registered_engine=pull), "group")
-    assert seen == [here] and pull.mxfp8_enabled is everywhere
+    be = object.__new__(fb.FlyDSLPullAllReduceRMSNorm)
+    be.disabled, be._mxfp8, be._hiddens, be.group = False, None, (6144,), "group"
+    be._tag = "pull"
+    be._engine = SimpleNamespace(
+        _registered_engine=pull,
+        preload=preload,
+        accepts=lambda *a, **k: k.get("mxfp8", False) and pull.mxfp8_enabled,
+    )
+    monkeypatch.setattr(
+        fb, "all_ranks_agree", lambda ok, g: votes.append(ok) or (ok and everywhere)
+    )
+    monkeypatch.setattr(fb.torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    return be, pull, preloads, votes
 
 
-@pytest.mark.parametrize("value, want", [("1", True), ("0", False), ("", False)])
-def test_the_mxfp8_kernels_are_opt_in(monkeypatch, value, want):
-    monkeypatch.setenv(fb.PULL_MXFP8_ENV, value)
-    assert fb.pull_mxfp8_enabled() is want
+def test_no_mxfp8_kernels_are_built_until_an_mxfp8_call(monkeypatch):
+    be, _, preloads, votes = _backend(monkeypatch)
+    be.should_fly_pull_rms(None, None, None)
+    assert preloads == [] and votes == [] and be._mxfp8 is None
+
+
+def test_the_first_eager_mxfp8_call_builds_and_votes_once(monkeypatch):
+    be, pull, preloads, votes = _backend(monkeypatch)
+    assert be.should_fly_pull_rms(None, None, None, mxfp8=True)
+    be.should_fly_pull_rms(None, None, None, mxfp8=True)
+    assert preloads == [(6144, True)] and votes == [True]
+    assert be._mxfp8 is True and pull.mxfp8_enabled is True
+
+
+@pytest.mark.parametrize("builds, everywhere", [(False, True), (True, False)])
+def test_mxfp8_is_served_only_where_every_rank_built_it(
+    monkeypatch, builds, everywhere
+):
+    be, pull, _, votes = _backend(monkeypatch, builds=builds, everywhere=everywhere)
+    assert not be.should_fly_pull_rms(None, None, None, mxfp8=True)
+    assert votes == [builds] and be._mxfp8 is False and pull.mxfp8_enabled is False
+
+
+def test_a_capture_neither_builds_nor_votes(monkeypatch):
+    be, _, preloads, votes = _backend(monkeypatch, capturing=True)
+    be.prepare_mxfp8()
+    assert preloads == [] and votes == [] and be._mxfp8 is None

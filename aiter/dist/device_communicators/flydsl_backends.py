@@ -747,25 +747,6 @@ class FlyDSLAllReduceRMSNorm:
 PULL_ENV = "AITER_FLY_AR_PULL"
 
 
-PULL_MXFP8_ENV = "AITER_FLY_AR_PULL_MXFP8"
-
-
-def pull_mxfp8_enabled() -> bool:
-    """Whether the pull engine also builds its MXFP8-output kernels (opt-in,
-    ``AITER_FLY_AR_PULL_MXFP8=1``: twice the cold JIT builds at startup). Off,
-    group-32 MXFP8 calls take the AR + RMSNorm and then the quant."""
-    import os
-
-    return os.environ.get(PULL_MXFP8_ENV, "").strip() == "1"
-
-
-def agree_pull_mxfp8(engine, group) -> None:
-    """The MXFP8 output only where every rank built its kernels (collective)."""
-    pull = engine._registered_engine
-    if pull is not None:
-        pull.mxfp8_enabled = all_ranks_agree(pull.mxfp8_loaded(), group)
-
-
 def _pull_digest(*, link: str, arch: str, window, ladders) -> int:
     """A number that is equal on two ranks exactly when they would build the
     same pull engine: same payload window, same rungs at every width."""
@@ -810,6 +791,7 @@ class FlyDSLPullAllReduceRMSNorm:
         self.disabled = True
         self._engine = None
         self._hiddens = ()
+        self._mxfp8 = None  # MXFP8 kernels: None until the first eager MXFP8 call
         self._tag = "FlyDSL pull AR+Gemma RMSNorm"
         link = None
         digest = _POLICY_DECLINED
@@ -882,7 +864,7 @@ class FlyDSLPullAllReduceRMSNorm:
                     h for h in self._hiddens if engine.supports_hidden(h)
                 )
                 for hidden in self._hiddens:
-                    engine.preload(hidden, mxfp8=pull_mxfp8_enabled())
+                    engine.preload(hidden)
             except Exception:
                 logger.warning(
                     "%s disabled: compiling its kernels failed.",
@@ -894,7 +876,6 @@ class FlyDSLPullAllReduceRMSNorm:
             if engine is not None:
                 engine.close()
             return
-        agree_pull_mxfp8(engine, group)
         self._engine = engine
         self.disabled = False
         logger.info(
@@ -919,11 +900,35 @@ class FlyDSLPullAllReduceRMSNorm:
             return contextlib.nullcontext()
         return self._engine.capture()
 
+    def prepare_mxfp8(self) -> None:
+        """Build the MXFP8-output kernels at the first eager (not capturing)
+        MXFP8 call, so a deployment that never asks for MXFP8 builds none, and
+        serve them only where every rank built them. Collective: every rank
+        reaches it on the same call (a group-quant AR + RMSNorm of the group)."""
+        if self.disabled or self._mxfp8 is not None:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return  # a capture cannot compile: that call takes the split path
+        pull = self._engine._registered_engine
+        ok = False
+        if pull is not None:
+            try:
+                for hidden in self._hiddens:
+                    self._engine.preload(hidden, mxfp8=True)
+                ok = pull.mxfp8_loaded()
+            except Exception:
+                logger.warning("%s: MXFP8 output off.", self._tag, exc_info=True)
+        self._mxfp8 = all_ranks_agree(ok, self.group)
+        if pull is not None:
+            pull.mxfp8_enabled = self._mxfp8
+
     def should_fly_pull_rms(self, inp, residual, weight, mxfp8=False) -> bool:
         """Whether this call (``mxfp8``: ``fly_pull_rms_mxfp8``) is served now.
         Never raises."""
         if self.disabled:
             return False
+        if mxfp8:
+            self.prepare_mxfp8()
         return self._engine.accepts(inp, residual, weight, gemma_norm=True, mxfp8=mxfp8)
 
     def fly_pull_rms_mxfp8(self, inp, residual, weight, eps):
