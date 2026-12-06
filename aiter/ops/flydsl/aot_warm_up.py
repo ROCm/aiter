@@ -127,6 +127,11 @@ SKIPPED = "skipped"
 _outcomes: dict = {}
 # The same for a tuned shape: (module, table, cells) -> outcome.
 _shapes: dict = {}
+# The lookups whose warm-up is settled for this process (``warm_up_lookup``):
+# (module, table, gfx, cu_num, cells).
+_lookups: set = set()
+# Tables a lookup's warm-up raised for: each is reported once.
+_lookup_errors: set = set()
 _lock = threading.Lock()
 
 
@@ -285,6 +290,62 @@ def warm_up_shape(module_name: str, csv_path: str, **cells) -> str | None:
         return outcome
 
 
+def warm_up_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> None:
+    """:func:`warm_up_shape` as a tuned-table lookup calls it, at every size
+    it looks up: a settled lookup returns at once, and nothing here raises
+    into one. ``tuned_file`` is the table's path, or a function that names it
+    (naming a table of the runtime merges its per-model files, which a lookup
+    that warms nothing up must not do on that account). ``gfx`` and
+    ``cu_num`` are what the lookup reads rows for: a lookup for another
+    device than the current GPU warms nothing up, as the entries of a device
+    are filed under its own arch and CU count. ``has_jobs(tuned_file, arch,
+    cu_num, cells)`` says whether the replay would select a job: a process
+    is not started to build nothing."""
+    if os.environ.get(ENV, "").strip() != "1":
+        return
+    if callable(tuned_file):
+        if not enabled():
+            return
+        try:
+            tuned_file = tuned_file()
+        except Exception:  # noqa: BLE001  the lookup reports its own table
+            return
+    cells = {name: str(value) for name, value in cells.items()}
+    lookup = (module_name, tuned_file, gfx, cu_num, tuple(sorted(cells.items())))
+    if lookup in _lookups:
+        return
+    try:
+        from aiter.jit.utils.build_targets import base_gfx_arch
+
+        from .aot_cache import _cu_num, _target_arch
+
+        # Off for now (a prebuild, a tuner): nothing to read the table for.
+        if not enabled():
+            return
+        arch, cu = _target_arch(), _cu_num()
+        if (
+            (gfx is not None and base_gfx_arch(gfx) != base_gfx_arch(arch))
+            or (cu_num is not None and int(cu_num) != cu)
+            or not has_jobs(tuned_file, arch, cu, cells)
+        ):
+            settled = True
+        else:
+            outcome = warm_up_shape(module_name, tuned_file, **cells)
+            # None under COMPILE_ONLY, and off for now (a tuner turns the
+            # builds off after aiter is imported): a later lookup asks again.
+            settled = outcome is not None and outcome != OFF
+    except Exception as error:  # noqa: BLE001  a lookup goes on without it
+        if tuned_file not in _lookup_errors:
+            _lookup_errors.add(tuned_file)
+            logger.warning(
+                f"FlyDSL AOT warm-up of the shapes of {tuned_file} skipped: "
+                f"{type(error).__name__}: {error}"
+            )
+        settled = True
+    if settled:
+        _lookups.add(lookup)
+
+
 def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
     from flydsl.utils import env as fly_env
 
@@ -335,7 +396,8 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
             return _skipped(what, f"another process held {lock} for {waited:.0f} s")
         # The replay's lookups read the table its jobs come from, also where
         # a lookup was given another file than the runtime's own.
-        config = importlib.import_module(module_name).config_env([csv_path])
+        config_env = getattr(importlib.import_module(module_name), "config_env", None)
+        config = config_env([csv_path]) if config_env is not None else None
         return _replay(
             module_name, (csv_path,), arch, cu, stamp, only, _workers(), config
         )

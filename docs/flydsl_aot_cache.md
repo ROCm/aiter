@@ -291,8 +291,8 @@ warm-up. What differs:
   its own shape is stamped, not once every replay queued before it has run.
 
 **Warming a tuned fused-MoE shape up.** The same switch warms the shape a
-fused-MoE lookup asks for (`moe_warm_up.warm_up_tuned_shape`), with the MoE
-replay of its rows:
+fused-MoE lookup asks for (`moe_warm_up.warm_up_tuned_shape`; it and the GEMM
+lookups share `aot_warm_up.warm_up_lookup`), with the MoE replay of its rows:
 
 ```
 python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-num <cu> --only model_dim=<D> inter_dim=<I> expert=<E> topk=<K> ...
@@ -325,6 +325,10 @@ python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-nu
   the device, under whose CU count their entries are filed. A build has no
   device to do that for; `python -m aiter.aot.flydsl.moe --cu-num <cu>`
   prebuilds for one.
+- **No job** has a grouped row the runtime picks only under a caller's
+  expert mask (`topk` -1) or MegaMoE's stage-2 scatter (`ep_fused`), as in a
+  build: such a lookup warms nothing up. A row with a token count, `topk` or
+  CU count that is no number is skipped, as no lookup finds it.
 - **Not MegaMoE.** A MegaMoE instance is one job, whose kernels a replay
   builds one after another (about 13 minutes for one profile, 86 entries), so
   a replay process would build no faster than the instance's own launches do,

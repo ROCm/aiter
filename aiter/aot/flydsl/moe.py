@@ -287,6 +287,14 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
             # The runtime drops these rows when it loads the table.
             if (row.get("_tag") or "").strip() == "flydsl_fallback":
                 continue
+            if _no_cell(row.get("cu_num")):
+                # As the grouped lookup reads the ``nan`` of a rewritten frame.
+                row["cu_num"] = ""
+            try:
+                for field in ("cu_num", "token", "topk"):
+                    _int(row.get(field))
+            except ValueError:
+                continue  # a cell that is no number: no lookup finds the row
             if not _reaches_flydsl(row):
                 continue
             # The runtime picks these grouped rows only under a caller's expert
@@ -372,11 +380,11 @@ _GROUPED_LOOKUP = (
 
 
 def arch_jobs(
-    jobs: list[dict], arch: str, cu_num: int | None = None, only: tuple = ()
+    jobs, arch: str, cu_num: int | None = None, cells: dict | None = None
 ) -> list[dict]:
     """The jobs a replay for ``arch`` runs: those of rows of its kernel
     family, retargeted to it so that they compile for that arch (strict ->
-    0xeb); with ``only``, of rows of that shape (``_SHAPE_CELLS``; a row with
+    0xeb); with ``cells``, of rows of that shape (``_SHAPE_CELLS``; a row with
     a blank shape cell serves every value of it, as in the grouped table's
     lookup); with ``cu_num``, those of a device of that CU count.
 
@@ -386,7 +394,10 @@ def arch_jobs(
     those rows are replayed as that device, under whose CU count its entries
     are filed, and the replay's own lookup picks among them as the runtime
     does."""
-    cells = shape_cells(list(only))
+    cells = cells or {}
+    unknown = sorted(set(cells) - set(_SHAPE_CELLS))
+    if unknown:
+        raise ValueError(f"no shape cell of a MoE row: {', '.join(unknown)}")
     kept, borrowed = [], []
     for job in jobs:
         if resolve_target_arch(job_arch(job), {arch}) != arch:
@@ -413,12 +424,6 @@ def arch_jobs(
         job for job in borrowed if tuple(job[key] for key in _GROUPED_LOOKUP) not in own
     ]
     return dedupe_jobs(kept)
-
-
-def config_env(csv_paths: list[str]) -> dict[str, str]:
-    """Nothing: each job points the runtime's lookup at its own table
-    (``_runtime_reads``)."""
-    return {}
 
 
 def _dtype(name: str):
@@ -910,14 +915,15 @@ def run(
     replays import are built, before the first replay starts. ``cu_num`` and
     ``only`` keep the rows of a device and of a shape (:func:`arch_jobs`)."""
     jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
-    if cu_num is not None or only:
+    cells = shape_cells(list(only))
+    if cu_num is not None or cells:
         by_arch: dict[str, list[dict]] = {}
         for job in jobs:
             by_arch.setdefault(job_arch(job), []).append(job)
         jobs = [
             job
             for arch, of_arch in by_arch.items()
-            for job in arch_jobs(of_arch, arch, cu_num, only)
+            for job in arch_jobs(of_arch, arch, cu_num, cells)
         ]
     targets = aot_target_archs()
     available = [job_arch(job) for job in jobs]
@@ -1045,7 +1051,7 @@ def main():
     parser.add_argument("--arch", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
-        shape_cells(args.only)
+        cells = shape_cells(args.only)
     except ValueError as error:
         parser.error(str(error))
 
@@ -1067,7 +1073,7 @@ def main():
     if args.arch:
         jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
         # args.arch is the exact requested target.
-        jobs = arch_jobs(jobs, args.arch, args.cu_num, tuple(args.only))
+        jobs = arch_jobs(jobs, args.arch, args.cu_num, cells)
         if not jobs and (args.only or args.cu_num is not None):
             print(
                 f"[aiter] FlyDSL MoE replay {args.arch}: no job has "
