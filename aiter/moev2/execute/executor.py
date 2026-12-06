@@ -22,10 +22,13 @@ from aiter.fused_moe_registry import FusedMoeRequest
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.moe_common import (
     GateMode,
-    _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
 )
-from aiter.ops.flydsl.mxfp4_kname import _parse_mxfp4_g1_kname, parse_g2_kname_any
+from aiter.ops.flydsl.mxfp4_kname import (
+    _parse_mxfp4_g1_kname,
+    parse_flydsl_v2_gemm2_kernel,
+    parse_g2_kname_any,
+)
 from aiter.ops.moe_limits import normalize_swiglu_limit
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 from aiter.ops.opus.moe_stage1_a8w4 import (
@@ -43,6 +46,7 @@ from ..segments.flydsl import (
     _flydsl_route_output_nbytes,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
+    _flydsl_v2_stage2_fp8_route_out,
     _flydsl_v2_stage2_wrapper,
     _is_flydsl_stage2,
     _needs_swiglu_bias_support,
@@ -741,7 +745,15 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
     if (
         uses_flydsl_v2_stage2
         and not doweight_stage1
-        and (_flydsl_stage2_fp8_enabled() or _mxfp4_intermediate_enabled())
+        and (
+            _flydsl_v2_stage2_fp8_route_out(
+                parse_flydsl_v2_gemm2_kernel(
+                    stage2_keywords.get("kernelName")
+                    or stage2_keywords.get("kernelName2", "")
+                )
+            )
+            or _mxfp4_intermediate_enabled()
+        )
     ):
         # FP8/FP4 route-output reduction applies the route weights after GEMM2.
         extra_stage2_args["topk_weights"] = topk_weight

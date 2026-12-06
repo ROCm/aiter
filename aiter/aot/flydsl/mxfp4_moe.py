@@ -263,7 +263,8 @@ def parse_csv(
                 bm = v2_g2["tile_m"]
                 out_dtype = (
                     "fp8"
-                    if v2_g2["epilog"] == "reduce" and stage2_fp8_route_out
+                    if v2_g2["epilog"] == "reduce"
+                    and (stage2_fp8_route_out or v2_g2["out_dtype"] == "fp8")
                     else "bf16"
                 )
                 count_options = (
@@ -287,7 +288,7 @@ def parse_csv(
                         and mxfp4_intermediate
                     ) or (
                         v2_g2["epilog"] == "reduce"
-                        and not stage2_fp8_route_out
+                        and out_dtype != "fp8"
                         and mxfp4_intermediate
                         and route_weight_after_gemm
                         and model_dim % 32 == 0
