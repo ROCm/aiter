@@ -24,7 +24,7 @@ _CONFIG_NAME = "SELECTIVE_STATE_UPDATE"
 
 
 def _get_config(dstate: int, batch_heads: int) -> dict:
-    # Keys: DSTATE_LEQ_<n> and BH_LEQ_<n>, with BH = batch * nheads.
+    # Keys: DSTATE_LEQ_<n>. Tuned files can also use BH_LEQ_<n>, BH = batch * nheads.
     config_dir = resolve_config_dir("mamba", _CONFIG_NAME)
     configs = load_config_json(f"{config_dir}/DEFAULT.json")
     return select_leq_config(
@@ -56,6 +56,7 @@ def selective_state_update(
     dst_state_batch_indices: torch.Tensor | None = None,
     null_block_id: int = 0,
     out: torch.Tensor | None = None,
+    config: dict | None = None,
 ) -> torch.Tensor:
     """Do one Mamba2 selective scan decode step for each sequence.
 
@@ -88,6 +89,8 @@ def selective_state_update(
             is the null block of vLLM.
         out: Optional output, same shape as x. If None, the function
             allocates it.
+        config: Optional launch config with BLOCK_SIZE_M and num_warps. If
+            None, the function loads it from the DEFAULT.json of this arch.
 
     Returns:
         The output y, same shape and dtype as x. The output of a padded
@@ -162,7 +165,8 @@ def selective_state_update(
         and (dt_bias is None or dt_bias.stride(-1) == 0)
     )
     # No autotune: trial runs would change the state in place.
-    config = _get_config(dstate, batch * nheads)
+    if config is None:
+        config = _get_config(dstate, batch * nheads)
     block_size_m = config["BLOCK_SIZE_M"]
     grid = (triton.cdiv(dim, block_size_m), batch, nheads)
     with torch.cuda.device(x.device):

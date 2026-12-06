@@ -23,6 +23,7 @@ _selective_state_update_repr = make_kernel_repr(
         "HAS_D",
         "HAS_Z",
         "HAS_STATE_BATCH_INDICES",
+        "num_warps",
     ],
 )
 
@@ -124,7 +125,7 @@ def _selective_state_update_kernel(
     else:
         src_slot = pid_b
         dst_slot = pid_b
-    head_off = pid_h * stride_state_head
+    head_off = pid_h.to(tl.int64) * stride_state_head
     state_src_ptr = state_ptr + src_slot * stride_state_batch + head_off
     state_dst_ptr = state_ptr + dst_slot * stride_state_batch + head_off
 

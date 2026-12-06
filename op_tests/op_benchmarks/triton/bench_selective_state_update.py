@@ -58,6 +58,8 @@ def bytes_moved(batch, nheads, headdim, dstate, ngroups):
     total = 2 * batch * nheads * headdim * dstate * 4  # state read + write
     total += 3 * batch * nheads * headdim * 2  # x, z, out
     total += 2 * batch * ngroups * dstate * 2  # B, C
+    total += batch * nheads * 2 + 2 * nheads * 4  # dt, then tied A and dt_bias
+    total += nheads * headdim * 4 + batch * 4  # D, state_batch_indices
     return total
 
 
@@ -81,6 +83,9 @@ def run_benchmark(args):
         args={"metric": args.metric},
     )
     shape = (args.nheads, args.headdim, args.dstate, args.ngroups)
+    config = None
+    if args.block_size_m is not None:
+        config = {"BLOCK_SIZE_M": args.block_size_m, "num_warps": args.num_warps}
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
     )
@@ -94,7 +99,9 @@ def run_benchmark(args):
             inp_gen_fixed_fns=[lambda: (make_state(slots, *shape[:3]),)],
             inp_fixed_keys=[["state"]],
         )
-        ms = bencher.bench(functools.partial(selective_state_update, dt_softplus=True))
+        ms = bencher.bench(
+            functools.partial(selective_state_update, dt_softplus=True, config=config)
+        )
         if metric == "time":
             return ms
         return bytes_moved(batch, *shape) / (ms * 1e-3) * 1e-9  # GB/s
@@ -114,6 +121,9 @@ def parse_args(args: list[str] | None = None):
     parser.add_argument("--dstate", type=int, default=128)
     parser.add_argument("--ngroups", type=int, default=8)
     parser.add_argument("--slots", type=int, default=256)
+    # Set both to measure one launch config instead of DEFAULT.json.
+    parser.add_argument("--block-size-m", type=int, default=None)
+    parser.add_argument("--num-warps", type=int, default=4)
     parser.add_argument(
         "-o", action="store_true", help="Write performance results to CSV file"
     )

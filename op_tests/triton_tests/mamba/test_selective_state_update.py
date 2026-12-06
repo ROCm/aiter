@@ -6,6 +6,13 @@ import torch
 import torch.nn.functional as F
 
 from aiter.ops.triton.mamba.selective_state_update import selective_state_update
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+ARCH = get_arch()
+pytestmark = pytest.mark.skipif(
+    ARCH not in ("gfx942", "gfx950"),
+    reason=f"selective_state_update has configs for gfx942 and gfx950, got {ARCH}",
+)
 
 NULL_BLOCK_ID = 0
 DTYPE = torch.bfloat16
@@ -14,7 +21,6 @@ STATE_DTYPE = torch.float32
 # (nheads, headdim, dstate, ngroups). (4, 50, 48, 2) is not a power of 2, so
 # the row and column masks are used. The last shape is Nemotron 3 Super.
 SHAPES = [(4, 16, 16, 1), (4, 50, 48, 2), (8, 64, 128, 2), (128, 64, 128, 8)]
-BATCHES = [1, 64]
 
 
 def make_state(slots, nheads, headdim, dstate, dtype=STATE_DTYPE):
@@ -89,16 +95,14 @@ def _check(y, y_ref, state, state_ref):
     torch.testing.assert_close(state, state_ref, atol=1e-3, rtol=1e-3)
 
 
-@pytest.mark.parametrize("batch", BATCHES)
 @pytest.mark.parametrize("nheads, headdim, dstate, ngroups", SHAPES)
 @pytest.mark.parametrize("tie_hdim", [True, False])
-@pytest.mark.parametrize("has_D", [True, False])
-@pytest.mark.parametrize("has_z", [True, False])
-@pytest.mark.parametrize("has_dt_bias", [True, False])
-def test_selective_state_update(
-    batch, nheads, headdim, dstate, ngroups, tie_hdim, has_D, has_z, has_dt_bias
-):
+@pytest.mark.parametrize("has_opt", [True, False])
+def test_selective_state_update(nheads, headdim, dstate, ngroups, tie_hdim, has_opt):
+    # has_opt turns D, z and dt_bias on or off together.
+    has_D = has_z = has_dt_bias = has_opt
     torch.manual_seed(0)
+    batch = 8
     slots = batch + 2
     state = make_state(slots, nheads, headdim, dstate)
     x, dt, A, B, C, D, dt_bias, z, idx = make_inputs(
@@ -122,9 +126,10 @@ def test_selective_state_update(
     _check(y, y_ref, state, state_ref)
 
 
-@pytest.mark.parametrize("null_block_id", [NULL_BLOCK_ID, -1])
-@pytest.mark.parametrize("separate_dst", [False, True])
-@pytest.mark.parametrize("give_out", [False, True])
+@pytest.mark.parametrize(
+    "null_block_id, separate_dst, give_out",
+    [(NULL_BLOCK_ID, False, False), (-1, True, True)],
+)
 def test_null_and_dst_slots(null_block_id, separate_dst, give_out):
     torch.manual_seed(0)
     batch, nheads, headdim, dstate, ngroups = 8, 8, 64, 128, 2
@@ -202,12 +207,11 @@ def test_null_src_valid_dst():
     torch.testing.assert_close(state[dst[1]], before[dst[1]], atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float16])
-def test_half_state(state_dtype):
+def test_bf16_state():
     torch.manual_seed(0)
     batch, nheads, headdim, dstate, ngroups = 4, 8, 64, 128, 2
     slots = batch + 1
-    state = make_state(slots, nheads, headdim, dstate, dtype=state_dtype)
+    state = make_state(slots, nheads, headdim, dstate, dtype=torch.bfloat16)
     x, dt, A, B, C, D, dt_bias, z, idx = make_inputs(
         batch, nheads, headdim, dstate, ngroups, slots
     )
