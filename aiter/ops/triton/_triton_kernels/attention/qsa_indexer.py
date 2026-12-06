@@ -102,6 +102,7 @@ def _indexer_q_prep(
     CACHE_STRIDE: tl.constexpr,
 ):
     # position_stride is 0 for 1-D positions, so all three rope axes read the same row.
+    position_stride = position_stride.to(tl.int64)
     first = tl.program_id(0) * TB
     # Per-row logits (min bits, ~max bits) start all ones; the logits kernel folds into them.
     lanes = tl.arange(0, 2)[None, :]
@@ -263,6 +264,7 @@ def _indexer_decode_prep(
 ):
     # One CUDA-graph decode row: q norm/RoPE, pending-ring store, then SGLang's fixed-shape
     # compression of the group ending at this token (oldest member first, written to WriteLocs).
+    position_stride = position_stride.to(tl.int64)
     row = tl.program_id(0)
     # Long rows' logits (min bits, ~max bits) slots start all ones; the logits kernel folds into them.
     words = tl.arange(0, 2 * STAT_SLOTS)
