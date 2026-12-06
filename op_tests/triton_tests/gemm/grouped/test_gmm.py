@@ -26,6 +26,8 @@ from aiter.ops.triton.gemm.grouped.gmm import (
 from aiter.ops.triton.gemm.grouped.gmm import (
     ptgmm as triton_ptgmm,
 )
+from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_dgrad import gmm_dgrad
+from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_fprop import gmm_fprop
 from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_wgrad import gmm_wgrad
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
@@ -747,12 +749,34 @@ def test_tgmm_alt_trans_lhs_int64_group_sizes_grid_dim_override(
         )
 
 
-# Gluon wgrad grouped GEMM unit tests (gfx950 only).
+# Gluon fprop / dgrad / wgrad grouped GEMM unit tests (gfx950 only).
 # ------------------------------------------------------------------------------
 
 requires_gfx950 = pytest.mark.skipif(
-    get_arch() != "gfx950", reason="Gluon wgrad GMM requires gfx950"
+    get_arch() != "gfx950", reason="Gluon grouped GMM requires gfx950"
 )
+
+# Fprop: Y = X @ W^T. Requires N % 256 == 0, K % 64 == 0, K // 64 >= 2.
+# fmt: off
+FPROP_SHAPES: list[tuple[int, int, int, int]] = [
+    #  GM,    N,    K,   G
+    (16384, 8192, 4096,  16),
+    ( 8192, 4096, 4096,   8),
+    ( 4096, 4096, 4096,   4),
+    (  256, 4096, 4096,  16),
+]
+# fmt: on
+
+# Dgrad: dX = dY @ W. Requires K % 256 == 0, N % 64 == 0, N // 64 >= 2.
+# fmt: off
+DGRAD_SHAPES: list[tuple[int, int, int, int]] = [
+    #  GM,    N,    K,   G
+    (16384, 8192, 4096,  16),
+    ( 8192, 4096, 4096,   8),
+    ( 4096, 4096, 4096,   4),
+    (  256, 4096, 4096,  16),
+]
+# fmt: on
 
 # fmt: off
 WGRAD_SHAPES: list[tuple[int, int, int, int]] = [
@@ -770,6 +794,84 @@ def _even_splits(gm: int, g: int, device: torch.device) -> Tensor:
     base, rem = divmod(gm, g)
     sizes = [base + (1 if i < rem else 0) for i in range(g)]
     return torch.tensor(sizes, dtype=torch.int32, device=device)
+
+
+def _torch_fprop_ref(
+    x: Tensor,
+    w: Tensor,
+    split_sizes: Tensor,
+) -> Tensor:
+    GM = x.shape[0]
+    N = w.shape[1]
+    ref = torch.zeros(GM, N, dtype=torch.float32, device=x.device)
+    row = 0
+    for g, rows in enumerate(split_sizes.tolist()):
+        rows = int(rows)
+        if rows > 0:
+            ref[row : row + rows] = x[row : row + rows].float() @ w[g].float().T
+        row += rows
+    return ref
+
+
+def _torch_dgrad_ref(
+    dy: Tensor,
+    w: Tensor,
+    split_sizes: Tensor,
+) -> Tensor:
+    GM = dy.shape[0]
+    K = w.shape[2]
+    ref = torch.zeros(GM, K, dtype=torch.float32, device=dy.device)
+    row = 0
+    for g, rows in enumerate(split_sizes.tolist()):
+        rows = int(rows)
+        if rows > 0:
+            ref[row : row + rows] = dy[row : row + rows].float() @ w[g].float()
+        row += rows
+    return ref
+
+
+@requires_gfx950
+@pytest.mark.parametrize("GM, N, K, G", FPROP_SHAPES)
+def test_gmm_fprop(GM: int, N: int, K: int, G: int):
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(RNG_SEED)
+    x = torch.randn(GM, K, dtype=torch.bfloat16, device=device, generator=gen)
+    w = torch.randn(G, N, K, dtype=torch.bfloat16, device=device, generator=gen)
+    splits = _even_splits(GM, G, device)
+
+    ref = _torch_fprop_ref(x, w, splits)
+    out = gmm_fprop(x, w, splits)
+
+    torch.cuda.synchronize()
+    check_tensors(
+        out.float(),
+        ref,
+        f"Gluon fprop GMM doesn't match reference (GM={GM}, N={N}, K={K}, G={G}).",
+        atol=0.02,
+        rtol=0.02,
+    )
+
+
+@requires_gfx950
+@pytest.mark.parametrize("GM, N, K, G", DGRAD_SHAPES)
+def test_gmm_dgrad(GM: int, N: int, K: int, G: int):
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(RNG_SEED)
+    dy = torch.randn(GM, N, dtype=torch.bfloat16, device=device, generator=gen)
+    w = torch.randn(G, N, K, dtype=torch.bfloat16, device=device, generator=gen)
+    splits = _even_splits(GM, G, device)
+
+    ref = _torch_dgrad_ref(dy, w, splits)
+    out = gmm_dgrad(dy, w, splits)
+
+    torch.cuda.synchronize()
+    check_tensors(
+        out.float(),
+        ref,
+        f"Gluon dgrad GMM doesn't match reference (GM={GM}, N={N}, K={K}, G={G}).",
+        atol=0.02,
+        rtol=0.02,
+    )
 
 
 def _torch_wgrad_ref(

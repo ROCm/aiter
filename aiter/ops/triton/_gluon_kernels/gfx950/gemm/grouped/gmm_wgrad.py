@@ -29,7 +29,7 @@ _BLOCK_SIZE_K = 32   # M-contraction tile
 _NUM_WARPS = 8
 _NUM_XCDS = 8
 _GROUP_SIZE_M = 4
-_NBUF = 2            # double-buffer pipeline
+_NBUF = 3            # triple-buffer pipeline
 
 _gmm_wgrad_kernel_repr = make_kernel_repr(
     "_gmm_wgrad_gfx950_kernel",
@@ -266,7 +266,7 @@ def _gmm_wgrad_gfx950_kernel(
                     b = gl.convert_layout(b, dot_b_layout)
                     acc = gl.amd.cdna4.mfma(a, b, acc)
             else:
-                # 2-stage double-buffered async pipeline
+                # 3-stage triple-buffered async pipeline
                 at_base = (
                     dy_ptr
                     + row_start.to(gl.int64) * stride_dym
@@ -278,54 +278,85 @@ def _gmm_wgrad_gfx950_kernel(
                     + k_block.to(gl.int64) * stride_xk
                 )
 
-                # Prologue: prefetch tile 0 into buffer 0
-                cdna4_async_copy.buffer_load_to_shared(smemA.index(0), at_base, at_off)
-                cdna4_async_copy.buffer_load_to_shared(smemB.index(0), bx_base, bx_off)
+                # Prologue: prefetch tiles 0 and 1
+                cdna4_async_copy.buffer_load_to_shared(
+                    smemA.index(0), at_base, at_off,
+                )
+                cdna4_async_copy.buffer_load_to_shared(
+                    smemB.index(0), bx_base, bx_off,
+                )
                 cdna4_async_copy.commit_group()
                 at_base += BLOCK_SIZE_K * stride_dym
                 bx_base += BLOCK_SIZE_K * stride_xm
 
-                # Steady state: prefetch k+1 into g_idx, consume k from l_idx
-                for ki in range(0, num_kt - 1):
-                    l_idx = ki % 2
-                    g_idx = 1 - l_idx
+                cdna4_async_copy.buffer_load_to_shared(
+                    smemA.index(1), at_base, at_off,
+                )
+                cdna4_async_copy.buffer_load_to_shared(
+                    smemB.index(1), bx_base, bx_off,
+                )
+                cdna4_async_copy.commit_group()
+                at_base += BLOCK_SIZE_K * stride_dym
+                bx_base += BLOCK_SIZE_K * stride_xm
 
-                    if ki == num_kt - 2:
-                        last_m_a = (num_kt - 1) * BLOCK_SIZE_K + offs_m
-                        m_mask_a = last_m_a < Mg
-                        last_m_b = (num_kt - 1) * BLOCK_SIZE_K + offs_bm
-                        m_mask_b = last_m_b < Mg
-                        cdna4_async_copy.buffer_load_to_shared(
-                            smemA.index(g_idx), at_base, at_off,
-                            mask=m_mask_a[None, :],
-                        )
-                        cdna4_async_copy.buffer_load_to_shared(
-                            smemB.index(g_idx), bx_base, bx_off,
-                            mask=m_mask_b[:, None],
-                        )
-                    else:
-                        cdna4_async_copy.buffer_load_to_shared(
-                            smemA.index(g_idx), at_base, at_off,
-                        )
-                        cdna4_async_copy.buffer_load_to_shared(
-                            smemB.index(g_idx), bx_base, bx_off,
-                        )
-                    cdna4_async_copy.commit_group()
+                cdna4_async_copy.wait_group(1)
+
+                # Steady state: prefetch k+2 while consuming k.
+                # Pattern per iteration:
+                #   load(prio=3) → wait → prep(prio=0) → barrier → dot
+                for ki in range(0, num_kt - 2):
+                    l_idx = ki % 3
+                    g_idx = (ki + 2) % 3
+
+                    with gl.amd.warp_pipeline_stage("load", priority=3):
+                        if ki == num_kt - 3:
+                            last_m_a = (num_kt - 1) * BLOCK_SIZE_K + offs_m
+                            m_mask_a = last_m_a < Mg
+                            last_m_b = (num_kt - 1) * BLOCK_SIZE_K + offs_bm
+                            m_mask_b = last_m_b < Mg
+                            cdna4_async_copy.buffer_load_to_shared(
+                                smemA.index(g_idx), at_base, at_off,
+                                mask=m_mask_a[None, :],
+                            )
+                            cdna4_async_copy.buffer_load_to_shared(
+                                smemB.index(g_idx), bx_base, bx_off,
+                                mask=m_mask_b[:, None],
+                            )
+                        else:
+                            cdna4_async_copy.buffer_load_to_shared(
+                                smemA.index(g_idx), at_base, at_off,
+                            )
+                            cdna4_async_copy.buffer_load_to_shared(
+                                smemB.index(g_idx), bx_base, bx_off,
+                            )
+                        cdna4_async_copy.commit_group()
+                        at_base += BLOCK_SIZE_K * stride_dym
+                        bx_base += BLOCK_SIZE_K * stride_xm
+
                     cdna4_async_copy.wait_group(1)
+                    with gl.amd.warp_pipeline_stage("prep", priority=0):
+                        b = smemB.index(l_idx).load(dot_b_layout)
+                        a = smemA.index(l_idx).load(dot_a_layout)
 
-                    a = smemA.index(l_idx).load(dot_a_layout)
-                    b = smemB.index(l_idx).load(dot_b_layout)
+                    gl.barrier()
+                    with gl.amd.warp_pipeline_stage("dot"):
+                        acc = gl.amd.cdna4.mfma(a, b, acc)
+
+                # Epilogue: drain last 2 buffers
+                gl.barrier()
+                with gl.amd.warp_pipeline_stage("ep0"):
+                    pen_idx = (num_kt - 2) % 3
+                    a = smemA.index(pen_idx).load(dot_a_layout)
+                    b = smemB.index(pen_idx).load(dot_b_layout)
                     acc = gl.amd.cdna4.mfma(a, b, acc)
 
-                    at_base += BLOCK_SIZE_K * stride_dym
-                    bx_base += BLOCK_SIZE_K * stride_xm
-
-                # Epilogue: drain last buffer
                 cdna4_async_copy.wait_group(0)
-                l_idx = (num_kt - 1) % 2
-                a = smemA.index(l_idx).load(dot_a_layout)
-                b = smemB.index(l_idx).load(dot_b_layout)
-                acc = gl.amd.cdna4.mfma(a, b, acc)
+                with gl.amd.warp_pipeline_stage("ep1"):
+                    last_idx = (num_kt - 1) % 3
+                    a = smemA.index(last_idx).load(dot_a_layout)
+                    b = smemB.index(last_idx).load(dot_b_layout)
+                    acc = gl.amd.cdna4.mfma(a, b, acc)
+                gl.barrier()
 
             # Store dW[g] block via extract_slice (4 x [64, 256])
             dw_base = (
@@ -410,7 +441,7 @@ def gmm_wgrad(
     l2_window, xcd_chunk = _wgrad_swizzle_params(N, K, num_cus)
     grid = (num_cus,)
 
-    _gmm_wgrad_gfx950_kernel[grid](
+    _base_kwargs = dict(
         dy_ptr=dy,
         x_ptr=x,
         dw_ptr=dw,
@@ -429,5 +460,9 @@ def gmm_wgrad(
         L2_WINDOW=l2_window,
         XCD_CHUNK=xcd_chunk,
         num_warps=_NUM_WARPS,
+    )
+    _gmm_wgrad_gfx950_kernel[grid](
+        **_base_kwargs,
+        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
     )
     return dw

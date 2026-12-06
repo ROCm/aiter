@@ -17,6 +17,12 @@ import torch
 import triton
 
 # AITER: Triton kernel wrappers
+from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_dgrad import (
+    gmm_dgrad as gluon_gmm_dgrad,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_fprop import (
+    gmm_fprop as gluon_gmm_fprop,
+)
 from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_wgrad import (
     gmm_wgrad as gluon_gmm_wgrad,
 )
@@ -471,8 +477,19 @@ def validate_args(args: argparse.Namespace) -> argparse.Namespace:
             "M, K, N, and G must be either all provided or all absent",
         )
 
-    if args.backend == "gluon" and (
-        args.gmm_type != "gmm" or args.grid_dim is not None or args.work_stealing
+    is_standalone = (
+        args.fprop
+        or getattr(args, "fprop_check", False)
+        or args.dgrad
+        or getattr(args, "dgrad_check", False)
+        or args.wgrad
+        or args.wgrad_accum
+        or args.wgrad_check
+    )
+    if (
+        not is_standalone
+        and args.backend == "gluon"
+        and (args.gmm_type != "gmm" or args.grid_dim is not None or args.work_stealing)
     ):
         raise argparse.ArgumentError(
             None,
@@ -583,6 +600,26 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--verbose", action="store_true", help="enable verbose output")
     parser.add_argument(
+        "--fprop",
+        action="store_true",
+        help="run gfx950 Gluon fprop grouped GEMM benchmark (Y = X @ W^T per group)",
+    )
+    parser.add_argument(
+        "--fprop-check",
+        action="store_true",
+        help="check each fprop shape against FP32 reference",
+    )
+    parser.add_argument(
+        "--dgrad",
+        action="store_true",
+        help="run gfx950 Gluon dgrad grouped GEMM benchmark (dX = dY @ W per group)",
+    )
+    parser.add_argument(
+        "--dgrad-check",
+        action="store_true",
+        help="check each dgrad shape against FP32 reference",
+    )
+    parser.add_argument(
         "--wgrad",
         action="store_true",
         help="run gfx950 Gluon wgrad grouped GEMM benchmark (dW = dY^T @ X per group)",
@@ -608,16 +645,23 @@ def parse_args() -> argparse.Namespace:
         sys.exit(1)
 
 
-# Wgrad benchmark.
+# Fprop / Dgrad / Wgrad benchmark.
 # ------------------------------------------------------------------------------
 
 # fmt: off
+FPROP_SHAPES: list[tuple[int, int, int, int]] = [
+    #   GM,    N,    K,   G
+    (16384, 8192, 4096, 16),
+]
+
+DGRAD_SHAPES: list[tuple[int, int, int, int]] = [
+    #   GM,    N,    K,   G
+    (16384, 8192, 4096, 16),
+]
+
 WGRAD_SHAPES: list[tuple[int, int, int, int]] = [
     #   GM,    N,    K,   G
     (16384, 8192, 4096, 16),
-    (16384, 6144, 3072, 32),
-    (65536, 4096, 4096, 8),
-    (32768, 8192, 4096, 8),
 ]
 # fmt: on
 
@@ -626,6 +670,104 @@ def _even_splits(gm: int, g: int, device: torch.device) -> torch.Tensor:
     base, rem = divmod(gm, g)
     sizes = [base + (1 if i < rem else 0) for i in range(g)]
     return torch.tensor(sizes, dtype=torch.int32, device=device)
+
+
+def benchmark_gmm_fprop(
+    check: bool = False,
+    bench_shape: tuple[int, int, int, int] | None = None,
+) -> None:
+    """Benchmark the gfx950 Gluon fprop grouped GEMM kernel."""
+    device = torch.device("cuda")
+    shapes = [bench_shape] if bench_shape is not None else FPROP_SHAPES
+
+    logger.info("Benchmarking Gluon fprop GMM (gfx950):")
+    print(f"{'inputs':32} {'latency (ms)':>12} {'TFLOP/s':>8}", end="")
+    if check:
+        print(f" {'max_err':>8}", end="")
+    print()
+
+    tflops_all: list[float] = []
+    for gm, n, k, g in shapes:
+        splits = _even_splits(gm, g, device)
+        x = torch.randn(gm, k, dtype=torch.bfloat16, device=device)
+        w = torch.randn(g, n, k, dtype=torch.bfloat16, device=device)
+        y = torch.empty(gm, n, dtype=torch.bfloat16, device=device)
+
+        launch = functools.partial(gluon_gmm_fprop, x, w, splits, y=y)
+        launch()
+        torch.cuda.synchronize()
+        ms = triton.testing.do_bench(launch)
+        tflops = 2.0 * gm * n * k / (ms * 1e-3) / 1e12
+        tflops_all.append(tflops)
+
+        label = f"M{gm // g}-G{g}-N{n}-K{k}"
+        print(f"{label:32} {ms:12.4f} {tflops:8.2f}", end="")
+
+        if check:
+            y_check = torch.empty_like(y)
+            gluon_gmm_fprop(x, w, splits, y=y_check)
+            torch.cuda.synchronize()
+            ref = torch.zeros_like(y_check, dtype=torch.float32)
+            row = 0
+            for i, rows in enumerate(splits.tolist()):
+                rows = int(rows)
+                ref[row : row + rows] = x[row : row + rows].float() @ w[i].float().T
+                row += rows
+            err = (y_check.float() - ref).abs().max().item()
+            print(f" {err:8.2e}", end="")
+        print()
+
+    if tflops_all:
+        print(f"{'mean':32} {'-':>12} {sum(tflops_all) / len(tflops_all):8.2f}")
+
+
+def benchmark_gmm_dgrad(
+    check: bool = False,
+    bench_shape: tuple[int, int, int, int] | None = None,
+) -> None:
+    """Benchmark the gfx950 Gluon dgrad grouped GEMM kernel."""
+    device = torch.device("cuda")
+    shapes = [bench_shape] if bench_shape is not None else DGRAD_SHAPES
+
+    logger.info("Benchmarking Gluon dgrad GMM (gfx950):")
+    print(f"{'inputs':32} {'latency (ms)':>12} {'TFLOP/s':>8}", end="")
+    if check:
+        print(f" {'max_err':>8}", end="")
+    print()
+
+    tflops_all: list[float] = []
+    for gm, n, k, g in shapes:
+        splits = _even_splits(gm, g, device)
+        dy = torch.randn(gm, n, dtype=torch.bfloat16, device=device)
+        w = torch.randn(g, n, k, dtype=torch.bfloat16, device=device)
+        dx = torch.empty(gm, k, dtype=torch.bfloat16, device=device)
+
+        launch = functools.partial(gluon_gmm_dgrad, dy, w, splits, dx=dx)
+        launch()
+        torch.cuda.synchronize()
+        ms = triton.testing.do_bench(launch)
+        tflops = 2.0 * gm * n * k / (ms * 1e-3) / 1e12
+        tflops_all.append(tflops)
+
+        label = f"M{gm // g}-G{g}-N{n}-K{k}"
+        print(f"{label:32} {ms:12.4f} {tflops:8.2f}", end="")
+
+        if check:
+            dx_check = torch.empty_like(dx)
+            gluon_gmm_dgrad(dy, w, splits, dx=dx_check)
+            torch.cuda.synchronize()
+            ref = torch.zeros_like(dx_check, dtype=torch.float32)
+            row = 0
+            for i, rows in enumerate(splits.tolist()):
+                rows = int(rows)
+                ref[row : row + rows] = dy[row : row + rows].float() @ w[i].float()
+                row += rows
+            err = (dx_check.float() - ref).abs().max().item()
+            print(f" {err:8.2e}", end="")
+        print()
+
+    if tflops_all:
+        print(f"{'mean':32} {'-':>12} {sum(tflops_all) / len(tflops_all):8.2f}")
 
 
 def benchmark_gmm_wgrad(
@@ -671,7 +813,7 @@ def benchmark_gmm_wgrad(
             row = 0
             for i, rows in enumerate(splits.tolist()):
                 rows = int(rows)
-                ref[i] += dy[row: row + rows].float().T @ x[row: row + rows].float()
+                ref[i] += dy[row : row + rows].float().T @ x[row : row + rows].float()
                 row += rows
             err = (dw_check - ref).abs().max().item()
             print(f" {err:8.2e}", end="")
@@ -693,6 +835,24 @@ def main() -> None:
         level=logging.INFO if args.verbose else logging.ERROR,
     )
     logging.getLogger("matplotlib").setLevel(logging.CRITICAL + 1)
+
+    if args.fprop or args.fprop_check:
+        shape = (args.M, args.K, args.N, args.G)
+        bench_shape = None if all(arg is None for arg in shape) else shape
+        benchmark_gmm_fprop(
+            check=args.fprop_check,
+            bench_shape=bench_shape,
+        )
+        return
+
+    if args.dgrad or args.dgrad_check:
+        shape = (args.M, args.K, args.N, args.G)
+        bench_shape = None if all(arg is None for arg in shape) else shape
+        benchmark_gmm_dgrad(
+            check=args.dgrad_check,
+            bench_shape=bench_shape,
+        )
+        return
 
     if args.wgrad or args.wgrad_accum or args.wgrad_check:
         shape = (args.M, args.K, args.N, args.G)
