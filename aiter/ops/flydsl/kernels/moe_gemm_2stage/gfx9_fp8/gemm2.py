@@ -43,6 +43,7 @@ def compile_moe_gemm2(
     atomic_after_loads=False,
     weight_nt=False,
     batch1_splitk_down=False,
+    wide_output_offsets=False,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -74,6 +75,11 @@ def compile_moe_gemm2(
     assert not atomic_output or (
         alg == "prefill_1x4" and down_path == "default"
     ), "atomic output is an option of the default prefill Down"
+    # wide_output_offsets: the atomic output's element offsets are 64-bit, for
+    # an [M, N] output of 2^31 elements or more (the 32-bit ones save registers).
+    assert (
+        not wide_output_offsets or atomic_output
+    ), "wide_output_offsets is an atomic-output option"
     if weight_quant_type == "per_1x128":
         assert down_path == "default", "per_1x128 uses the default Down path"
         assert K % 128 == 0, f"per_1x128 Down requires K divisible by 128, got K={K}"
@@ -1132,7 +1138,8 @@ def compile_moe_gemm2(
                 out_bf16 = fxh._as_ptr(p_output, fx.BFloat16)
                 # Element offset of each atom's output row and column, or -1
                 # for a padding route (past M, or a slot past TOPK), which
-                # adds nothing.
+                # adds nothing. 32-bit (fewer registers) unless the host says
+                # M * N reaches 2^31 elements (wide_output_offsets).
                 out_offsets = []
                 for m in fx.range_constexpr(out_rep_m):
                     offset = thr_offset + fx.crd2idx(
@@ -1140,14 +1147,26 @@ def compile_moe_gemm2(
                     ).to_py_value()
                     route = arg_p_sorted_ids[offset % BLOCK_M]
                     token = route & 0xFFFFFF
-                    out_offsets.append(
-                        (token < M).select(
-                            (((route >> 24) & 0xFF) < TOPK).select(
-                                token * N + offset // BLOCK_M, fx.Int32(-1)
-                            ),
-                            fx.Int32(-1),
+                    if fx.const_expr(wide_output_offsets):
+                        out_offsets.append(
+                            (token < M).select(
+                                (((route >> 24) & 0xFF) < TOPK).select(
+                                    fx.Int64(token) * N
+                                    + fx.Int64(offset // BLOCK_M),
+                                    fx.Int64(-1),
+                                ),
+                                fx.Int64(-1),
+                            )
                         )
-                    )
+                    else:
+                        out_offsets.append(
+                            (token < M).select(
+                                (((route >> 24) & 0xFF) < TOPK).select(
+                                    token * N + offset // BLOCK_M, fx.Int32(-1)
+                                ),
+                                fx.Int32(-1),
+                            )
+                        )
 
             def postprocess_store2vmem(n, ldsc_idx):
                 if fx.const_expr(atomic_output):

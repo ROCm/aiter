@@ -50,6 +50,7 @@ def compile_gemm(
     atomic_after_loads=False,
     weight_nt=False,
     batch1_splitk_down=False,
+    wide_output_offsets=False,
 ):
     if stage == "gateup":
         if down_path != "default" or down_output_padding_bytes != 0 or atomic_output:
@@ -101,4 +102,5 @@ def compile_gemm(
         atomic_after_loads=atomic_after_loads,
         weight_nt=weight_nt,
         batch1_splitk_down=batch1_splitk_down,
+        wide_output_offsets=wide_output_offsets,
     )

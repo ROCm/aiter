@@ -14,6 +14,7 @@ import dataclasses
 import functools
 import itertools
 import os
+import re
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -268,11 +269,36 @@ def test_config_strings():
     # Rows tuned before the Down suffix existed keep loading as the default Down.
     for legacy in ("16_16_16_False", "64_128_128_True", "64_256_128_True"):
         assert Config.from_string(legacy) == Config.from_string(f"{legacy}:default:0")
-    # Tiles without the direct-decoding flag keep their meaning.
-    assert Config.from_string("16_16_16_False_False:default:0") == Config.from_string(
-        "16_16_16_False:default:0"
-    )
+    # Every config named by a tuned row is spelled canonically.
+    tuned_names = 0
+    for path in (Path(aiter.__file__).parent / "configs").rglob("*.csv"):
+        for name in re.findall(rf"impl__{IMPL}__([^,\s\"]+)", path.read_text()):
+            Config.from_string(name)
+            tuned_names += 1
+    assert tuned_names, "no tuned row names this backend"
+    # One spelling per config: option order, empty fields, leading zeros and
+    # an explicit direct-decoding False are rejected, not normalized.
+    for noncanonical in (
+        "16_16_16_False_False:default:0",
+        "16_256_256_True:atomic:0:s4-nt",
+        "16_16_16_False:default:0:sk-nt",
+        "64_256_128_True:default:0:",
+        "16_256_256_True:atomic:0:s04",
+        "16_256_256_True:atomic:0:nt-s08",
+        "064_256_128_True:default:0",
+        "64_256_128_True:default:00",
+        "64_256_128_True:default:0:nt:",
+    ):
+        try:
+            Config.from_string(noncanonical)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted non-canonical config {noncanonical!r}")
     for invalid in (
+        # nt is honored by the default and atomic Down only.
+        "64_256_128_True:1x4_64x256:128:nt",
+        "64_256_128_True:8x1_compact:128:nt",
+        "64_128_256_True:1x4_64x256:0:nt",
         "64_256_128_True:default",
         "64_256_128_True:default:0:0",
         "64_256_128_True:default:0:nt-nt",
@@ -1166,15 +1192,14 @@ def check_moe(
                         diff < PATH_DIFF_LIMIT
                     ), f"{config} at {cu_count} CUs: {diff=}"
         else:
+            if rows < token:
+                # An output buffer the call does not clear reuses these bytes.
+                stale = torch.full_like(request.hidden_states, 7.0)
+                del stale
             full_output = impl(request)
-    # Batch-1 and prefill write zeros past the count; decode leaves those rows,
-    # and so does the atomic Down: like CK's, its sort zeroes the output rows
-    # below the count only.
-    if (
-        rows < token
-        and (parsed.use_prefill or parsed.use_batch1_algorithm)
-        and parsed.down_path != "atomic"
-    ):
+    # Batch-1 and prefill (the atomic Down too) write zeros past the count;
+    # decode leaves those rows.
+    if rows < token and (parsed.use_prefill or parsed.use_batch1_algorithm):
         assert bool((full_output[rows:] == 0).all()), f"{config}: a padding row ran"
     output = full_output[:rows]
     if rows < token and parsed.use_prefill:
@@ -1873,6 +1898,21 @@ def main():
     rows = shipped_rows()
     for case in cross_config_cases(rows) + EDGE_CASES:
         check_moe(*case)
+    # The atomic Down's 64-bit output offsets (an output of 2^31 elements or
+    # more), forced on small rows: the 16-row Down unrolled and K-outer, and
+    # the wider tiles, with pad rows, out-of-range ids and a row count.
+    with patch("aiter.ops.flydsl.fused_moe_gfx942._WIDE_OUTPUT_ELEMENTS", 0):
+        for token, model_dim, inter, experts, topk, routing, config, limit in (
+            (64, 6144, 768, 128, 4, "pad_rows", "16_256_256_True:atomic:0:nt-s2", None),
+            (40, 2560, 1024, 257, 9, "local_tokens", "16_256_256_True:atomic:0:nt-s2", 7.0),
+            (1024, 2048, 768, 128, 8, "padding", "64_256_128_True:atomic:0", 5.0),
+            (300, 2560, 1024, 257, 9, "oor_ids", "32_128_128_True:atomic:0:nt", None),
+            (300, 2560, 1024, 257, 9, "local_tokens", "64_128_128_True:atomic:0", 7.0),
+        ):
+            check_moe(
+                token, model_dim, inter, experts, topk, "per_1x128", "silu",
+                routing, config, limit,
+            )
     # doweight_stage1 on the block-scaled batch-1 kernels: Gate/Up applies the
     # routing weight before the activation and Down adds the routes unweighted.
     for token, activation, config in (

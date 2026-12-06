@@ -3584,8 +3584,9 @@ def get_2stage_cfgs(
     )
     bypass_tuned_config = int(os.environ.get("AITER_BYPASS_TUNE_CONFIG", "0"))
     cfg_name1 = str(cfg.get("kernelName1", "")) if cfg is not None else ""
-    # Every block-scaled FlyDSL pipeline clamps a SiLU (runs_clamped_silu); only
-    # the prefill ones run SwiGLU.
+    # Every block-scaled FlyDSL pipeline clamps a SiLU (runs_clamped_silu), so
+    # swiglu_limit alone never moves such a row to CK; only the prefill ones run
+    # SwiGLU.
     blockscale_prefill_row = False
     # The CK block-scale pair a gfx942 per_1x128 FlyDSL row falls back to, as a
     # tuned row, for a call its kernels cannot run.
@@ -3617,7 +3618,6 @@ def get_2stage_cfgs(
         from aiter.ops.flydsl.fused_moe_gfx942 import (
             BLOCK_SCALE_SORTED_CONFIG,
             row_config,
-            runs_clamped_silu,
         )
 
         blockscale_prefill_row = row_config(cfg_name1).use_prefill
@@ -3644,9 +3644,7 @@ def get_2stage_cfgs(
         # What only these rows cannot run; the whole-graph checks below send
         # every other unsupported call to the same pair.
         row_unsupported = None
-        if clamp_silu_limit and not runs_clamped_silu(cfg_name1, q_type):
-            row_unsupported = "swiglu_limit (the row's kernels do not clamp)"
-        elif activation == ActivationType.Swiglu and not blockscale_prefill_row:
+        if activation == ActivationType.Swiglu and not blockscale_prefill_row:
             row_unsupported = "SwiGLU (the batch-1 kernels have no SwiGLU)"
         elif _staged_lookup.get():
             # fused_moe_prepare_stage2 / fused_moe_run_stage2 need a separate
@@ -3669,16 +3667,13 @@ def get_2stage_cfgs(
                 kn1, kn2 = cfg["kernelName1"], cfg["kernelName2"]
                 cfg_name1 = kn1
             blockscale_prefill_row = False
+    # The gfx942 FlyDSL per-token and block-scale pipelines all clamp a SiLU.
     flydsl_gfx942_row = (
         gfx == "gfx942"
         and q_dtype_w == dtypes.fp8
         and cfg_name1.startswith("impl__flydsl_gfx942__")
         and q_type in (QuantType.per_Token, QuantType.per_1x128)
     )
-    if flydsl_gfx942_row and q_type == QuantType.per_1x128:
-        from aiter.ops.flydsl.fused_moe_gfx942 import runs_clamped_silu
-
-        flydsl_gfx942_row = runs_clamped_silu(cfg_name1, q_type)
     if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)
         if (

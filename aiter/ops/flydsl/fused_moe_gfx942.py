@@ -76,6 +76,9 @@ class Config:
             raise ValueError("down_split is a prefill option")
         if self.batch1_splitk_down and self.use_prefill:
             raise ValueError("batch1_splitk_down is a batch-1 option")
+        # The specialized Down kernels have no non-temporal weight loads.
+        if self.weight_nt and not self.default_down:
+            raise ValueError("nt requires the default or atomic Down path")
         if self.down_split and (
             self.BLOCK_M != 16
             or not self.default_down
@@ -134,7 +137,7 @@ class Config:
             "False",
         ):
             raise ValueError(f"Invalid algorithm flags: {tile}")
-        return cls(
+        config = cls(
             int(block_m),
             int(block_n),
             int(block_k),
@@ -146,6 +149,13 @@ class Config:
             down_split=down_split,
             batch1_splitk_down=splitk_down,
         )
+        # One spelling per config (option order, no empty field, no leading
+        # zeros), so a kernel name names one config; a bare tile is the
+        # legacy spelling of its default Down.
+        canonical = config.to_string()
+        if canonical != data and canonical != f"{data}:default:0":
+            raise ValueError(f"Config {data!r} is not canonical; write {canonical!r}")
+        return config
 
     def unsupported_reason(self, problem: "_Problem") -> str | None:
         if self.use_batch1_algorithm and not 2 <= problem.batch <= 8:
@@ -492,6 +502,10 @@ def _down_n_split(config: Config, problem: _Problem) -> int:
     return split
 
 
+# Output elements from which the atomic Down needs 64-bit output offsets.
+_WIDE_OUTPUT_ELEMENTS = 1 << 31
+
+
 def _atomic_after_loads(config: Config, problem: _Problem) -> bool:
     """Whether the atomic Down issues a tile's atomics after the next tile's
     weight loads (so waiting on those loads does not wait on the atomics) or
@@ -547,6 +561,7 @@ def _get_compiled_kernel(
     atomic_after_loads=False,
     weight_nt=False,
     batch1_splitk_down=False,
+    wide_output_offsets=False,
 ):
     from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import compile_gemm
 
@@ -577,6 +592,7 @@ def _get_compiled_kernel(
         atomic_after_loads=atomic_after_loads,
         weight_nt=weight_nt,
         batch1_splitk_down=batch1_splitk_down,
+        wide_output_offsets=wide_output_offsets,
     )
 
 
@@ -749,7 +765,11 @@ def _run_prefill(
     # The atomic Down adds every route into the output, which the sort
     # zeroes, as CK's stage 2 does; otherwise sorted_sum writes every row.
     atomic_output = config.down_path == "atomic"
-    cur_out = torch.empty(
+    # The sort zeroes only the rows below num_local_tokens; the other configs
+    # write zeros past it, so with a count the atomic Down's output starts
+    # zeroed (one memset, only on the count path).
+    zero_padding = atomic_output and num_local_tokens is not None
+    cur_out = (torch.zeros if zero_padding else torch.empty)(
         [problem.batch, problem.model_dim],
         dtype=hidden_states.dtype,
         device=hidden_states.device,
@@ -797,6 +817,12 @@ def _run_prefill(
         )
         if atomic_output:
             # The sort zeroed the buffer it returns, which may not be ours.
+            if zero_padding and moe_buf is not cur_out:
+                padding_rows = (
+                    torch.arange(problem.batch, device=moe_buf.device)[:, None]
+                    >= num_local_tokens
+                )
+                moe_buf.masked_fill_(padding_rows, 0)
             cur_out = moe_buf
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
     act_quant_type_str = problem.quant_type
@@ -939,6 +965,10 @@ def _run_prefill(
         atomic_output=atomic_output,
         atomic_after_loads=atomic_output and _atomic_after_loads(config, problem),
         weight_nt=config.weight_nt,
+        # 64-bit output offsets only where 32-bit ones would wrap: they cost
+        # the atomic Down registers (and ~1-3% time on the tuned rows).
+        wide_output_offsets=atomic_output
+        and problem.batch * problem.model_dim >= _WIDE_OUTPUT_ELEMENTS,
     )
     down_args = (
         down_in,
