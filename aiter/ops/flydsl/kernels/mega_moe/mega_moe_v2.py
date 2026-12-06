@@ -10,6 +10,7 @@ import torch
 
 from aiter import logger
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.moev2 import paths as moev2_paths
 from aiter.utility import dtypes
 
 from ..flydsl_dispatch_combine_intranode_op import (
@@ -1138,6 +1139,12 @@ class MegaMoEV2:
         it to the combine buffer (``shared_in.used_dense``). AITER_MEGA_SHARED_IN=0
         takes the dense path everywhere.
         """
+        out = self._moev2(
+            False, x_bf16, None, wts, topk_ids, stream, slice_output,
+            mask_invalid_slots, max_tokens, shared_in,
+        )
+        if out is not None:
+            return out
         route = self._route(int(x_bf16.shape[0]), max_tokens)
         if shared_in is not None:
             return self._forward_shared(
@@ -1270,6 +1277,12 @@ class MegaMoEV2:
         serve, forward() and forward_prequant() take different routes (and every
         rank must use the same entry for a call).
         """
+        out = self._moev2(
+            True, x_q, scales, wts, topk_ids, stream, slice_output,
+            mask_invalid_slots, max_tokens, None,
+        )
+        if out is not None:
+            return out
         run_tokens = int(x_q.shape[0])
         if run_tokens > self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
@@ -1295,6 +1308,31 @@ class MegaMoEV2:
                 x_q, scales, wts, topk_ids, run_tokens, launch_stream, slice_output,
                 mask_invalid_slots=mask_invalid_slots,
             )
+
+    def _moev2(
+        self, prequant, x, scales, wts, topk_ids, stream, slice_output, mask_invalid_slots, max_tokens, shared_in,
+    ):
+        """The output of the moev2 path that claims this call, or None to run here."""
+        if not moev2_paths.any_active("mega_v2"):
+            return None
+        call = {
+            "mega": self,
+            "prequant": prequant,
+            "x": x,
+            "scales": scales,
+            "wts": wts,
+            "topk_ids": topk_ids,
+            "stream": stream,
+            "slice_output": slice_output,
+            "mask_invalid_slots": mask_invalid_slots,
+            "max_tokens": max_tokens,
+            "shared_in": shared_in,
+        }
+        v2_path = moev2_paths.route_to_v2(call, "mega_v2")
+        if v2_path is None:
+            return None
+        out = v2_path.run(call)
+        return None if out is moev2_paths.DECLINED else out
 
     forward_bf16 = forward
     __call__ = forward
