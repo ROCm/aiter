@@ -317,3 +317,56 @@ def test_the_group_quant_fake_follows_its_spec():
     assert (out.shape, out.dtype) == (x.shape, dtypes.fp8)
     assert (res_out.shape, res_out.dtype) == (x.shape, x.dtype)
     assert (scale.shape, scale.dtype) == ((5, 6144 // 32), dtypes.fp8_e8m0)
+
+
+@pytest.mark.parametrize(
+    "raw, want",
+    [
+        (None, 192 << 20),  # the measured default
+        ("0", 0),  # off
+        (str((1 << 20) - 1), 0),  # under 1 MiB: off
+        (str(48 << 20), 48 << 20),
+        (str((48 << 20) + 12345), 48 << 20),  # rounded down to whole MiB
+        ("-1", 192 << 20),  # not a size: the default
+        ("lots", 192 << 20),
+    ],
+)
+def test_the_ar2s_cap_env(monkeypatch, raw, want):
+    if raw is None:
+        monkeypatch.delenv(car._AR2S_RMS_MAX_SIZE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(car._AR2S_RMS_MAX_SIZE_ENV, raw)
+    assert car._resolve_ar2s_rms_max_size(4) == want
+    # a world size the route does not take stays off whatever the env says
+    assert car._resolve_ar2s_rms_max_size(2) == 0
+
+
+def test_an_ar2s_cap_of_0_allocates_and_routes_nothing(monkeypatch):
+    monkeypatch.setenv(car._AR2S_RMS_MAX_SIZE_ENV, "0")
+    ca = SimpleNamespace(_pool=Mock(), _ar2s_ctx=0, disabled=False)
+    CustomAllreduce._init_ar2s_rms(ca, 4)
+    ca._pool.create.assert_not_called()
+    x = torch.empty(4096, 6144, dtype=torch.bfloat16)
+    w = torch.empty(6144, dtype=torch.bfloat16)
+    assert not CustomAllreduce.should_ar2s_rms(ca, x, x, w, 32 << 20)
+
+
+@pytest.mark.parametrize(
+    "hidden, want",
+    [
+        (2048, False),
+        (3840, False),
+        (4096, True),
+        (5120, True),
+        (6144, True),
+        (7168, True),
+        (7424, False),
+        (8192, False),  # one block a CU fits: measured slower
+        (6000, False),  # not whole 256-element groups
+    ],
+)
+def test_ar2s_takes_the_measured_hidden_sizes(hidden, want):
+    ca = SimpleNamespace(_ar2s_ctx=1, disabled=False)
+    x = torch.empty((48 << 20) // (2 * hidden), hidden, dtype=torch.bfloat16)
+    w = torch.empty(hidden, dtype=torch.bfloat16)
+    assert CustomAllreduce.should_ar2s_rms(ca, x, x, w, 32 << 20) is want
