@@ -794,6 +794,41 @@ def int8_4wave_reference(case):
     return (accum * (case["x_scale"] * case["w_scale"])).to(torch.bfloat16)
 
 
+@torch.no_grad()
+def run_ck_bias_splitk_check():
+    """A CK GEMM with a bias and splitK > 0 adds the bias once, not once per K split."""
+    if not get_gfx().startswith("gfx9"):
+        aiter.logger.info("CK bias split-K check: skipped, requires gfx9")
+        return
+
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    for quant_dtype in (dtypes.i8, dtypes.fp8):
+        for m, n, k, split_k in ((1, 1280, 8192, 3), (16, 3584, 8192, 2)):
+            x = torch.randint(-4, 5, (m, k), device="cuda", generator=generator)
+            weight = torch.randint(-4, 5, (n, k), device="cuda", generator=generator)
+            x_scale = torch.full((m, 1), 1 / 64, device="cuda")
+            w_scale = torch.full((1, n), 1 / 64, device="cuda")
+            bias = torch.rand((1, n), device="cuda", generator=generator) + 1
+            expected = (x.float() @ weight.float().T) * x_scale * w_scale + bias
+            out = torch.empty((m, n), dtype=dtypes.bf16, device="cuda")
+            aiter.gemm_a8w8_ck(
+                x.to(quant_dtype),
+                weight.to(quant_dtype),
+                x_scale,
+                w_scale,
+                out,
+                bias.to(dtypes.bf16),
+                split_k,
+            )
+            torch.testing.assert_close(
+                out.float(),
+                expected,
+                rtol=2e-2,
+                atol=0.1,
+                msg=lambda msg, case=(quant_dtype, m, n, k, split_k): f"{case}\n{msg}",
+            )
+
+
 def _expect_value_error(message, launch, *args, **kwargs):
     try:
         launch(*args, **kwargs)
@@ -1329,6 +1364,7 @@ args = parser.parse_args()
 
 run_int8_4wave_ci_correctness()
 run_int8_4wave_dispatch_checks()
+run_ck_bias_splitk_check()
 
 if not args.no_flydsl_csv:
     bench_csv = os.environ.get("AITER_TUNED_OP_BENCH_CSV", "tuned_op_bench.csv")
