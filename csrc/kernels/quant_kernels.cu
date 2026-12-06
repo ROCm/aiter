@@ -1789,6 +1789,72 @@ __device__ __forceinline__ auto smooth_quant_lean_load_scale(float const* __rest
                                                            threadIdx.x * thread_data_size);
 }
 
+// The row maximum of the lean kernels: block_reduce<float, aiter::Max, block_size, true>'s
+// value in fewer instructions. Every lane's partial maximum is a number, never a NaN (it starts
+// from kAmaxFloor and a max drops a NaN operand; the products are never signaling), and it is
+// at least kAmaxFloor, so the maximum over the lanes does not depend on how it is formed: the
+// compare + select steps of wave_reduce and a v_max_f32 give the same bits.
+// On gfx9 (wave 64) one reduce step is a single v_max_f32 with the DPP source (wave_reduce:
+// v_mov_b32_dpp, v_cmp_gt_f32, v_cndmask_b32, with the wait states a DPP needs after each),
+// the steps are wave_reduce's six, and the row maximum is read from the last lane into a scalar
+// register instead of being spread by a ds_bpermute_b32 that every lane waits for. bound_ctrl:1
+// makes a missing DPP source 0, which a maximum of positive numbers ignores. A DPP needs two
+// wait states after the VALU write of its source, and the assembler does not add them inside
+// an asm statement (see multithread_reduce_max_dpp in hip_reduce.h): they are spelled out.
+// A group of 4 waves still passes its 4 wave maxima through LDS behind one barrier, as
+// block_reduce does; every lane then reads one of them and two steps give each quad all four.
+// Other targets and group sizes call block_reduce.
+#if defined(__GFX9__)
+#define SMOOTH_QUANT_LEAN_DPP_STEP(dpp_mod) "s_nop 1\n\tv_max_f32 %0, %0, %0 " dpp_mod " bound_ctrl:1\n\t"
+// clang-format off
+#define SMOOTH_QUANT_LEAN_DPP_MAX_4                                                    \
+    SMOOTH_QUANT_LEAN_DPP_STEP("quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf")       \
+    SMOOTH_QUANT_LEAN_DPP_STEP("quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf")
+#define SMOOTH_QUANT_LEAN_DPP_MAX_64                                                   \
+    SMOOTH_QUANT_LEAN_DPP_MAX_4                                                        \
+    SMOOTH_QUANT_LEAN_DPP_STEP("row_half_mirror row_mask:0xf bank_mask:0xf")           \
+    SMOOTH_QUANT_LEAN_DPP_STEP("row_mirror row_mask:0xf bank_mask:0xf")                \
+    SMOOTH_QUANT_LEAN_DPP_STEP("row_bcast:15 row_mask:0xf bank_mask:0xf")              \
+    SMOOTH_QUANT_LEAN_DPP_STEP("row_bcast:31 row_mask:0xf bank_mask:0xf")
+// clang-format on
+#endif
+template <int block_size>
+__device__ __forceinline__ float smooth_quant_lean_max(float absMax)
+{
+#if defined(__GFX9__)
+    if constexpr(WARP_SIZE == 64 && (block_size == WARP_SIZE || block_size == 4 * WARP_SIZE))
+    {
+        // The wave's maximum is on its last lane.
+        asm volatile(SMOOTH_QUANT_LEAN_DPP_MAX_64 : "+v"(absMax));
+        if constexpr(block_size == WARP_SIZE)
+        {
+            return __builtin_bit_cast(
+                float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, absMax), WARP_SIZE - 1));
+        }
+        else
+        {
+            __shared__ float smem[4];
+            const int wave_id = threadIdx.x / WARP_SIZE;
+            const int lane_id = threadIdx.x % WARP_SIZE;
+            if(lane_id == WARP_SIZE - 1)
+            {
+                smem[wave_id] = absMax;
+            }
+            __syncthreads();
+            absMax = smem[lane_id % 4];
+            asm volatile(SMOOTH_QUANT_LEAN_DPP_MAX_4 : "+v"(absMax));
+            return absMax;
+        }
+    }
+#endif
+    return block_reduce<float, aiter::Max, block_size, true>(absMax, aiter::Max());
+}
+#if defined(__GFX9__)
+#undef SMOOTH_QUANT_LEAN_DPP_MAX_64
+#undef SMOOTH_QUANT_LEAN_DPP_MAX_4
+#undef SMOOTH_QUANT_LEAN_DPP_STEP
+#endif
+
 // smooth_data_to_per_row_scale's arithmetic (input as float times smooth scale, block max,
 // max * 1 / dtype max) on two vectors that are already loaded, then the general kernel's stores.
 template <typename DTYPE_I, typename DTYPE_O, int block_size, int thread_data_size>
@@ -1810,7 +1876,7 @@ smooth_quant_lean_row(DTYPE_O* __restrict__ out,
         smscale_cur[j] = static_cast<float>(vec_input[j]) * smscale_cur[j];
         absMax         = max(absMax, abs(smscale_cur[j]));
     }
-    absMax = block_reduce<float, aiter::Max, block_size, true>(absMax, aiter::Max());
+    absMax = smooth_quant_lean_max<block_size>(absMax);
     float row_scale = absMax * inverted_DTYPE_MAX;
     // The empty asm statement takes row_scale in a register: everything it is computed from
     // (both loads) stays in front of the test below. Without it the compiler moves the loads
@@ -1922,7 +1988,7 @@ smooth_quant_lean_rows_scale(const opus::vector_t<DTYPE_I, thread_data_size>& ve
         smscale_cur[j] = static_cast<float>(vec_input[j]) * smscale_cur[j];
         absMax         = max(absMax, abs(smscale_cur[j]));
     }
-    absMax = block_reduce<float, aiter::Max, WARP_SIZE, true>(absMax, aiter::Max());
+    absMax = smooth_quant_lean_max<WARP_SIZE>(absMax);
     return absMax * inverted_DTYPE_MAX;
 }
 
