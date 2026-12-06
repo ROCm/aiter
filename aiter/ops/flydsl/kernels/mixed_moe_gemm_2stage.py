@@ -58,6 +58,7 @@ def compile_mixed_moe_gemm1(
     num_xcds: int = 8,
     k_wave: int = 1,
     v2_output_layout: bool = False,
+    per_token: bool = False,
 ):
     """Compile an ordinary stage1 MoE kernel."""
     return compile_mixed_moe_gemm1_common(
@@ -88,6 +89,7 @@ def compile_mixed_moe_gemm1(
         num_xcds=num_xcds,
         k_wave=k_wave,
         v2_output_layout=v2_output_layout,
+        per_token=per_token,
     )
 
 
