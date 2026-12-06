@@ -115,6 +115,38 @@ def _group_hook(k, acc_rows):
     return hook
 
 
+def _row_scales(k, scale_src, G, R, srow_of, tx):
+    """-> (pre_a, post_a) of the K loop that put row r's one scale (i32 ``srow_of(r)``
+    of ``scale_src()``) in fin[r] (after G ratio tables, as ``_ratios``), a padding
+    row's 0 as 1: loads in pre_a, stores in post_a."""
+    loaded = []
+
+    def pre_a():
+        rsrc = _rsrc(*scale_src())
+        for p in range_constexpr(-(-R // NT)):
+            r = tx + p * NT
+            ok = r < R
+            rr = ok.select(r, fx.Int32(0))
+            loaded.append((rr, ok, fx.Int32(_ld(rsrc, srow_of(rr)))))
+
+    def post_a():
+        for rr, ok, cur in loaded:
+            cur = cur.bitcast(fx.Float32)
+            cur = (cur == fx.Float32(0.0)).select(fx.Float32(1.0), cur)
+            _lds_f32_store_masked(k.lds_f32, k.RATIO // 4 + G * k.BM + rr, cur, ok)
+
+    return pre_a, post_a
+
+
+def _x_scales(k, per_row, split, scale_src, G, R, srow_of, tx, acc_rows):
+    """(pre_a, post_a, hook) of gemm1's K loop for the x scales: per (row, 128-K
+    group) the ratio tables and the group hook, ``per_row`` fin only."""
+    if per_row:
+        return (*_row_scales(k, scale_src, G, R, srow_of, tx), None)
+    pre_a, post_a = _ratios(k, split, scale_src, G, R, srow_of, tx)
+    return pre_a, post_a, _group_hook(k, acc_rows)
+
+
 def task_thread(tx, lane, wave):
     """(tx, lane, wave, lane // 16, lane % 16): a GEMM task's view of its thread."""
     return tx, lane, wave, lane // 16, lane % 16
@@ -140,13 +172,15 @@ def gemm1_task(
     done,
     wide=False,
     after_k=None,
+    per_row=False,
 ):
     """gemm1 of rows [row0, row0 + n_valid) on expert ``e``, inter cols [nb NI, (nb + 1)
     NI) (``wide``: a2 from row0's 64-bit base). A: ``a_src()`` -> (address, bytes), row
     r's 16 B units at ``row_base16(r)``; x scales: ``scale_src()``, row r's at
-    ``srow_of(r)``. ``wait()``: before the A loads; ``split``: ratio loads before, their
-    stores after the first A tile's loads; ``done()``: wave 0 once a2 is written;
-    ``after_k()``: right after the K loop (the task waits for nothing more)."""
+    ``srow_of(r)`` (one per 128-K group, ``per_row`` one). ``wait()``: before the A
+    loads; ``split``: ratio loads before, their stores after the first A tile's loads;
+    ``done()``: wave 0 once a2 is written; ``after_k()``: right after the K loop (the
+    task waits for nothing more)."""
     tx, lane, wave, lane_div_16, lane_mod_16 = thread
     H, I, BM, G1N, G2N = k.H, k.I, k.BM, k.G1N, k.G2N
     N2 = 2 * I
@@ -269,16 +303,16 @@ def gemm1_task(
             )
 
     def run_rows(R):
-        ratios_pre, ratios_post = _ratios(k, split, scale_src, G1N, R, srow_of, tx)
+        scales_pre, scales_post, hook = _x_scales(
+            k, per_row, split, scale_src, G1N, R, srow_of, tx, acc_rows
+        )
 
         def pre_a():  # the W prefetch is in flight
             if const_expr(wait is not None):
                 wait()
-            ratios_pre()
+            scales_pre()
 
-        acc = core(
-            R, row_base16, _group_hook(k, acc_rows), pre_a=pre_a, post_a=ratios_post
-        )
+        acc = core(R, row_base16, hook, pre_a=pre_a, post_a=scales_post)
         if const_expr(after_k is not None):
             after_k()
         epilogue(R, acc)

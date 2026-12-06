@@ -87,6 +87,7 @@ def mega_kernel(
     small_chunks=False,
     tasks=False,
     attrs=None,
+    a1_token=False,
 ):
     """The mega kernel's launcher (512 threads per workgroup, about one per CU).
     ``shared``: the LDS struct, whose i32 array ``ab`` words 0 .. 4 the ticket scan and
@@ -97,6 +98,7 @@ def mega_kernel(
     took in its epilogue (-1: none). ``wide``: receive rows or a2 past 2 GiB.
     ``tasks`` (hybrid): a queue runs the tasks of sched's task list (``comm``) and
     ``block`` is a task (its first block * 2 + large), ``expert`` its first block's.
+    ``a1_token``: x has one scale per token (else one per 128 columns).
     """
     # A closure value: FlyDSL's cache key holds closure scalars but not the module
     # globals that nested functions read.
@@ -108,7 +110,9 @@ def mega_kernel(
     e_shift = e_local.bit_length() - 1
     e_pow2 = 1 << e_shift == e_local
     assert 0 < topk <= 8 and H % 1024 == 0 and H // 128 * 4 <= 16 * 64
-    scale_lanes = H // 128 * 4 // 16
+    # a row's x scales: 16 B per lane, or per token one dword from lane 0
+    scale_bytes = 4 if a1_token else H // 128 * 4
+    scale_lanes = -(-scale_bytes // 16)
     queues = QUEUES
     assert producers % queues == 0
     queue_producers = producers // queues
@@ -246,7 +250,7 @@ def mega_kernel(
         def produce(index):
             num_routes = a["num_routes"]
             x_rsrc = _rsrc_of(a["pX"], a["num_tokens"] * H)
-            xs_rsrc = _rsrc_of(a["pXScale"], a["num_tokens"] * (scale_lanes * 16))
+            xs_rsrc = _rsrc_of(a["pXScale"], a["num_tokens"] * scale_bytes)
             w_rsrc = _rsrc_of(a["pTopkW"], num_routes * 4)
             route_rsrc = _rsrc_of(a["pSendRoute"], num_routes * 4)
             info_rsrc = _rsrc_of(a["pSendInfo"], num_routes * 4)
@@ -340,11 +344,9 @@ def mega_kernel(
                         for part in range_constexpr(H // 1024)
                     ]
                     scales = raw_load(
-                        T.i32x4,
+                        T.i32 if a1_token else T.i32x4,
                         xs_rsrc,
-                        (ok & scale_lane).select(
-                            lane * 16 + token * (scale_lanes * 16), oob
-                        ),
+                        (ok & scale_lane).select(lane * 16 + token * scale_bytes, oob),
                     )
                     weight = _load_i32(w_rsrc, ok.select(route * 4, oob))
                     pending.append(
@@ -379,10 +381,8 @@ def mega_kernel(
                         )
                     raw_store(
                         scales,
-                        peer_rsrc(1, dest, rows_cap * (scale_lanes * 16)),
-                        (ok & scale_lane).select(
-                            lane * 16 + row * (scale_lanes * 16), oob
-                        ),
+                        peer_rsrc(1, dest, rows_cap * scale_bytes),
+                        (ok & scale_lane).select(lane * 16 + row * scale_bytes, oob),
                         aux=P2P_AUX,
                     )
                     row_off = (ok & (lane == 0)).select(row * 4, oob)

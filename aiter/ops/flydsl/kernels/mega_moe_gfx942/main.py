@@ -51,19 +51,31 @@ _TASK_ARGS = {
 }
 
 
-def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, split=False, **shape):
+def tasks(
+    *,
+    I,
+    swiglu_limit=0.0,
+    wide=False,
+    bcm1=2,
+    bcm2=2,
+    split=False,
+    a1_token=False,
+    **shape,
+):
     """The main path's GEMM tasks for inter dim I -> SimpleNamespace(name, shared,
     setup, gemm1, gemm2, gate_tiles, down_tiles) for ``mega_kernel``; ``shape``:
     ``mega_kernel``'s layer arguments (H, topk, e_local, token_shift, producers, lag,
     xcds, npes). ``bcm1`` / ``bcm2``: gemm1 / gemm2 W load cache modifier (2 = nt).
     ``wide``: receive rows or a2 of 2 GiB or more: A of both GEMMs and the a2 stores
     from a 64-bit base per block. ``split``: tasks.py's (the ratio tables' loads all
-    before their stores)."""
+    before their stores). ``a1_token``: x has one scale per token (else per 128-K
+    group)."""
     H, topk, e_local, npes = shape["H"], shape["topk"], shape["e_local"], shape["npes"]
     token_shift = shape["token_shift"]
     BM = BLOCK_M
     NG, ND = I // NI, H // NO  # gemm1 / gemm2 tiles per block
     G1N, G2N = H // 128, I // 128  # 128-K scale groups of gemm1 / gemm2
+    G1X = 1 if a1_token else G1N  # x scales per row
     # bytes: f32 ratio tables [G][BM] + fin [BM] after the A buffers
     RATIO = 2 * BM * ARB
     LDS_BYTES = max(RATIO + (G1N + 1) * BM * 4, RATIO + (G2N + 1) * BM * 4, BM * NO * 2)
@@ -116,7 +128,7 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, split=False, **sha
             )
 
         def srow_of(rr):  # a padding row's scales read past the end: 0
-            return (rr < n_valid).select((bx_m + rr) * G1N, rows_cap * G1N)
+            return (rr < n_valid).select((bx_m + rr) * G1X, rows_cap * G1X)
 
         def wait():  # every route of the block arrived
             if t.wave == 0:
@@ -145,7 +157,7 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, split=False, **sha
             row_base16=row_base16,
             scale_src=lambda: (
                 fx.Int64(fx.ptrtoint(t.a["pRecvScale"])),
-                fx.Int64(rows_cap) * (G1N * 4),
+                fx.Int64(rows_cap) * (G1X * 4),
             ),
             srow_of=srow_of,
             wait=wait,
@@ -153,6 +165,7 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, split=False, **sha
             done=done,
             wide=wide,
             after_k=after_k,
+            per_row=a1_token,
         )
         return fx.Int32(taken.load()[0])
 
@@ -248,6 +261,7 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, split=False, **sha
             + (f"_lim{limit:g}".replace(".", "p") if limit else "")
             + f"_x{shape['xcds']}_n{npes}"
             + ("_wide" if wide else "")
+            + ("_a1t" if a1_token else "")
         ),
         shared=Shared,
         setup=setup,
@@ -258,7 +272,9 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, split=False, **sha
     )
 
 
-def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
+def build_kernel(
+    *, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, a1_token=False, **shape
+):
     """The main path's mega kernel launcher (``tasks``' arguments)."""
     # split ratio loads: DeepSeek-V4.1-Flash, uniform routing, 256 to 1024 rows per
     # rank on MI300X, 0.2-1.5% faster (EP4 and EP8); the hybrid kernel's main tasks
@@ -270,6 +286,7 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
         bcm1=bcm1,
         bcm2=bcm2,
         split=True,
+        a1_token=a1_token,
         **shape,
     )
     return mega_kernel(
@@ -286,5 +303,6 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
         small_chunks=True,
         attrs=NO_PACKED_FP32,
         wide=wide,
+        a1_token=a1_token,
         **shape,
     )

@@ -209,6 +209,7 @@ def _bench(rank, args):
 
     steps = _steps(args, rank)
     calls = _calls(steps, args.mtp, args.layers)
+    tm._STATE["a1_scale"] = args.a1_scale  # the layers' x scales (tm._layer)
     weights, _ = _make_weights(rank)
     weights = MegaMoEGfx942.prepare_weights(*weights)
     copies = [weights] + [
@@ -510,8 +511,10 @@ def _report(args, steps, calls, times):
         df.to_csv(args.csv, index=False)
     kinds = pd.Series([k for k, _, _ in steps]).value_counts()
     log = aiter.logger.info
-    title = "MegaMoEGfx942 in sglang's steps " + (
-        f"(trace {args.trace})" if args.trace else "(synthetic)"
+    title = (
+        "MegaMoEGfx942 in sglang's steps "
+        + (f"(trace {args.trace})" if args.trace else "(synthetic)")
+        + (", x scale per token" if args.a1_scale == "token" else "")
     )
     log(
         "%s: %d decode and %d extend steps, %d calls, slowest rank, cold",
@@ -630,6 +633,12 @@ def main():
         help="rows of an expert's tail past which the hybrid path runs it as a "
         "large_M task: N, or N,M (an expert below 256 rows, past them; default: "
         "host.HYBRID_TAIL_MIN)",
+    )
+    parser.add_argument(
+        "--a1-scale",
+        choices=["1x128", "token"],
+        default="1x128",
+        help="x (GEMM1 activation) FP8 scales: per 1x128 or per token",
     )
     args = parser.parse_args()
     _use_model(args)

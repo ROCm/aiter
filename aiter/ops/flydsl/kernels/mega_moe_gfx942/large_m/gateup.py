@@ -20,7 +20,7 @@ from flydsl.expr.typing import Vector as Vec
 from ..cvt import _abs_bits, _amax_floor
 from ..hw import _sched_fence
 from ..hw import _u as _uniform
-from ..mem import _rsrc_of, _store, raw_store
+from ..mem import _rsrc_of, _store, raw_load, raw_store
 from .kloop import (
     B_BASE,
     M_SLICES,
@@ -48,14 +48,15 @@ STORE_AUX = 16
 
 @functools.cache
 def gateup_task_emitter(
-    inter_dim, hidden_dim, topk, e_local, swiglu_limit=0.0, wide=False
+    inter_dim, hidden_dim, topk, e_local, swiglu_limit=0.0, wide=False, a1_token=False
 ):
     """One GateUp task -> SimpleNamespace(n_tiles, emit); emit(lds, pA, pB, pC, pScaleC,
     pScaleA, pScaleB, pSortedIds, num_tokens, rows_cap, row0, n_tile, expert, tid,
     epilog_hook, rows) runs N tile ``n_tile`` of the 256-row block from sorted row
     ``row0`` on (of ``rows_cap``); ``rows``: the block's valid rows. swiglu_limit > 0:
     SiLU(min(gate, limit)) * clamp(up, -limit, limit). ``wide``: pA and pC (a2) of 2 GiB
-    or more, from a 64-bit base per block (sorted IDs = rows).
+    or more, from a 64-bit base per block (sorted IDs = rows). pScaleA: the A scales
+    [K/128, rows], or with ``a1_token`` one per row [rows] (applied in the epilogue).
     """
     I, K = inter_dim, hidden_dim
     KB = K // 128
@@ -96,7 +97,7 @@ def gateup_task_emitter(
             a_rsrc = _rsrc_of(pA + fx.Int64(a_row0) * (K // 4), SORT_BLOCK_M * K)
         else:
             a_rsrc = _rsrc_of(pA, num_tokens * K)
-        scale_a_rsrc = _rsrc_of(pScaleA, num_tokens * (KB * 4))
+        scale_a_rsrc = _rsrc_of(pScaleA, num_tokens * (4 if a1_token else KB * 4))
         if const_expr(wide):
             fp8_rsrc = _rsrc_of(pC + fx.Int64(row0) * (I // 4), SORT_BLOCK_M * I)
         else:
@@ -160,6 +161,16 @@ def gateup_task_emitter(
             s_soffsets,
             [q % 2 for q in range(4)],
             rows,
+            per_row=a1_token,
+        )
+        # the rows' A scales (one per token), with the channel factors
+        row_scales = (
+            [
+                fx.Float32(raw_load(T.f32, scale_a_rsrc, sa_offsets[j]))
+                for j in range(M_SLICES)
+            ]
+            if a1_token
+            else None
         )
         # after the K loop, which has no register left; N slice s is side s // 2,
         # 16-row group wave_n * 2 + s % 2
@@ -185,6 +196,11 @@ def gateup_task_emitter(
 
         def acc_values(m_slice, n_slice):
             values = Vec(accum[None, acc_index(m_slice, n_slice)].load())
+            if const_expr(a1_token):
+                return [
+                    values[e] * factors[n_slice][e] * row_scales[m_slice]
+                    for e in range_constexpr(4)
+                ]
             return [values[e] * factors[n_slice][e] for e in range_constexpr(4)]
 
         def silu_mul(gate_values, up_values):

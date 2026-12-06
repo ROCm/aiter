@@ -100,14 +100,17 @@ def ep_mega_small_kernel(
     PF=2,
     WPC=1,
     LIMIT=0.0,
+    A1_TOKEN=False,
 ):
     """The small kernel for (H, I, top-k), ``E_LOCAL`` experts on each of ``NPES``
     ranks, batches of <= TMAX tokens over all ranks. ``NUM_CU`` / ``XCDS``: 304 / 8 or
     80 / 4; ``BM``: m-tile rows; ``ARB`` / ``PF``: K bytes per A tile / W prefetch
-    distance; ``WPC``: workgroups per CU; ``LIMIT``: the swiglu limit (0: none)."""
+    distance; ``WPC``: workgroups per CU; ``LIMIT``: the swiglu limit (0: none);
+    ``A1_TOKEN``: x quantized with one scale per token (else per 1x128)."""
     NT = 64 * NW
     NG, ND = I // NI, H // NO  # gemm1 / gemm2 units per m-tile
     G1N, G2N = H // 128, I // 128  # 128-K scale groups of gemm1 / gemm2
+    G1X = 1 if A1_TOKEN else G1N  # x scales per row (in rs, sized for G1N)
     GRID = NUM_CU * WPC
     E_GLOBAL = NPES * E_LOCAL
     CAP = TMAX
@@ -153,6 +156,7 @@ def ep_mega_small_kernel(
         + (f"_lim{LIMIT:g}".replace(".", "p") if LIMIT else "")
         + ("" if (NUM_CU, XCDS) == (304, 8) else f"_cu{NUM_CU}_x{XCDS}")
         + ("" if NPES == 8 else f"_n{NPES}")
+        + ("_a1t" if A1_TOKEN else "")
     )
 
     @fx.struct
@@ -234,6 +238,20 @@ def ep_mega_small_kernel(
                 sv = (lane // 8 == c).select(_bcast_lane(ss[c], src), sv)
             return qs, sv
 
+        def quant_row_token(raw, lane):
+            """``load_row``'s chunks -> per lane CH x 16 fp8 (i32x4) and the row's f32
+            scale (as mega_quant_kernel per token)."""
+            vals = []
+            for c in range_constexpr(CH):
+                for h in range_constexpr(2):
+                    f = Vec(raw[c][h].bitcast(fx.BFloat16)).to(fx.Float32)
+                    vals.extend(fx.Float32(f[i]) for i in range(8))
+            words, sc = _quant_fp8(vals, 64)
+            qs = [
+                Vec.from_elements(words[c * 4 : c * 4 + 4], fx.Int32) for c in range(CH)
+            ]
+            return qs, sc.bitcast(fx.Int32)
+
         def produce(a, lane, wave):
             """Wave ``wave`` of producer ``bid``: tokens bid + P wave, + 8 P, ... (a small
             batch spreads over the producers: one CU's remote stores are slow)."""
@@ -269,7 +287,7 @@ def ep_mega_small_kernel(
                     )
                 ok = (valid & (slot < CAP)).select(fx.Int32(1), fx.Int32(0))
                 row = e * CAP + slot
-                qs, sv = quant_row(raw, lane)
+                qs, sv = (quant_row_token if A1_TOKEN else quant_row)(raw, lane)
                 for k in range_constexpr(TOPK):
                     if _readlane(ok, k) != 0:
                         rk = fx.Int64(_readlane(row, k))
@@ -281,9 +299,9 @@ def ep_mega_small_kernel(
                             )
                         buffer_store(
                             sv,
-                            _rsrc(db + fx.Int64(O_RS) + rk * (G1N * 4), G1N * 4),
+                            _rsrc(db + fx.Int64(O_RS) + rk * (G1X * 4), G1X * 4),
                             lane,
-                            mask=lane < G1N,
+                            mask=lane < G1X,
                             cache_modifier=P2P,
                         )
                         sid = (k << 24) | (a["me"] << 16) | t
@@ -360,7 +378,7 @@ def ep_mega_small_kernel(
                 )
 
             def srow_of(rr):  # padding rows read past the end: 0 (acts as 1)
-                return (rr < n_valid).select((row0 + rr) * G1N, fx.Int32(ROWS * G1N))
+                return (rr < n_valid).select((row0 + rr) * G1X, fx.Int32(ROWS * G1X))
 
             def done():
                 lane0_add(lane0, ctl_at(SC_TILE + tile * 16), 1)
@@ -376,11 +394,12 @@ def ep_mega_small_kernel(
                 bcm=BCM,
                 a_src=lambda: (a["sym"] + fx.Int64(O_RX), fx.Int64(ROWS * H)),
                 row_base16=row_base16,
-                scale_src=lambda: (a["sym"] + fx.Int64(O_RS), ROWS * G1N * 4),
+                scale_src=lambda: (a["sym"] + fx.Int64(O_RS), ROWS * G1X * 4),
                 srow_of=srow_of,
                 wait=None,
                 split=True,
                 done=done,
+                per_row=A1_TOKEN,
             )
 
         # -------------------------------------------------------------- gemm2
@@ -705,6 +724,7 @@ class SmallMRuntime:
             "XCDS": layer.xcds,
             "NPES": npes,
             "LIMIT": float(layer.swiglu_limit),
+            "A1_TOKEN": layer.a1_token,
         }
         mi308x = layer.cus == 80
         self.kernel = host.launcher(

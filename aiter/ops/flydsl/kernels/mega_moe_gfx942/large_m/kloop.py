@@ -123,6 +123,7 @@ def k_loop(
     s_soffsets,
     b_parity,
     rows,
+    per_row=False,
 ):
     """The K loop of one task -> (accum, finish). ``group`` / ``addresses``: the
     thread's wave group and ``lds_addresses``; ``a_rsrc`` / ``b_rsrc``: A (16 B packets)
@@ -131,7 +132,8 @@ def k_loop(
     ``sb_rsrc``: the W scales; ``w_soffsets`` / ``s_soffsets`` / ``b_parity``: B packet
     q's W and scale offsets and parity; ``rows``: the block's valid rows. Once
     ``finish()`` ran, ``accum`` [4, 32] holds M slice m x N slice n in column
-    ``acc_index(m, n)``."""
+    ``acc_index(m, n)``. ``per_row``: A has one scale per row, which the caller applies:
+    the MFMAs accumulate into accum (no A scale loads)."""
     KB = K // TILE_K
     b_write, a_write, a_read, b_read = addresses
 
@@ -226,20 +228,30 @@ def k_loop(
                     n_slice = n_pair[inner]
                     a_value = streamed[m_slice % 2][half_k][word]
                     b_value = held_word(n_slice, half_k, word)
-                    mfma_fp8(partial[None, base + inner], b_value, a_value, k_step > 0)
-                    # Keep MFMA -> FMA order: the FMA's partial then has two MFMAs of
-                    # XDL latency cover.
-                    _sched_fence()
-                    if const_expr(mfma_index == 0):
-                        a_scale = Vec(
-                            scale_a[None, stage % 2 * 2 + m_slice % 2].load()
-                        )[0]
-                        partial_scale[None, pair_id % 2].store(
-                            Vec.from_elements([a_scale], fx.Float32)
+                    if const_expr(per_row):
+                        mfma_fp8(
+                            accum[None, acc_index(m_slice, n_slice)],
+                            b_value,
+                            a_value,
+                            True,
                         )
-                    # Retire one element of the previous pair under each MFMA.
-                    retire_element(previous, (pair_id + 1) % 2, mfma_index)
-                    _sched_fence()
+                    else:
+                        mfma_fp8(
+                            partial[None, base + inner], b_value, a_value, k_step > 0
+                        )
+                        # Keep MFMA -> FMA order: the FMA's partial then has two MFMAs
+                        # of XDL latency cover.
+                        _sched_fence()
+                        if const_expr(mfma_index == 0):
+                            a_scale = Vec(
+                                scale_a[None, stage % 2 * 2 + m_slice % 2].load()
+                            )[0]
+                            partial_scale[None, pair_id % 2].store(
+                                Vec.from_elements([a_scale], fx.Float32)
+                            )
+                        # Retire one element of the previous pair under each MFMA.
+                        retire_element(previous, (pair_id + 1) % 2, mfma_index)
+                        _sched_fence()
             previous = (m_slice, n_pair)
 
     def retire(pair, scale=None, active=None):
@@ -280,7 +292,8 @@ def k_loop(
     def run_k(parity, k_block):
         # The last block re-fetches clamped blocks so it stays inside the loop body.
         k_next = (k_block + 1 < KB).select(k_block + 1, KB - 1)
-        retire_tail()
+        if const_expr(not per_row):
+            retire_tail()
         previous = last_pair
         for stage in range_constexpr(4):
             # packet 3 is this K block's, the others K block k_next's
@@ -303,7 +316,7 @@ def k_loop(
                 for i in range_constexpr(2)
             ]
             _sched_fence()
-            for next_i in range_constexpr(2):
+            for next_i in range_constexpr(0 if per_row else 2):
                 if const_expr(stage < 3):
                     scale_a[None, (stage + 1) % 2 * 2 + next_i].store(
                         load_scale_a(k_block, (stage + 1) * 2 + next_i)
@@ -331,8 +344,9 @@ def k_loop(
 
     def finish():
         # The last pair has no later MFMA shadow.
-        retire_tail()
-        retire(last_pair)
+        if const_expr(not per_row):
+            retire_tail()
+            retire(last_pair)
         # Pairs with group 1's last K-loop barrier (no wave reads the tiles after it).
         if group == 0:
             barrier()
@@ -346,15 +360,15 @@ def k_loop(
         for pro_packet in range_constexpr(pair_begin, pair_begin + 2):
             write_h(pro_packet, h_stage[None, pro_packet % 2].load())
         _sched_fence()
-    for pro_slice in range_constexpr(2):
+    for pro_slice in range_constexpr(0 if per_row else 2):
         scale_a[None, pro_slice].store(load_scale_a(0, pro_slice))
     for pro_packet in range_constexpr(4):
         write_s(pro_packet)
     accum.fill(0)
     # The first stage retires these zeros as the "previous" pair.
-    for pro_index in range_constexpr(4):
+    for pro_index in range_constexpr(0 if per_row else 4):
         partial[None, pro_index].store(Vec.filled(4, 0.0, fx.Float32))
-    for pro_index in range_constexpr(2):
+    for pro_index in range_constexpr(0 if per_row else 2):
         partial_scale[None, pro_index].store(Vec.filled(1, 0.0, fx.Float32))
     rocdl.s_waitcnt(lgkmcnt=0)
     barrier()

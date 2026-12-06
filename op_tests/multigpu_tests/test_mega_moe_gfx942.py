@@ -297,12 +297,15 @@ def _perf(tokens, rank, routes):
 
 
 def _prequant(x):
-    """``forward_prequant``'s input: x quantized by aiter's per_1x128 fp8 quant."""
+    """``forward_prequant``'s input: x quantized by aiter's per_1x128 fp8 quant (or
+    per_Token: the layers' a1_scale "token")."""
+    token = _STATE.get("a1_scale") == "token"
     if not x.shape[0]:
         return x.new_empty(x.shape, dtype=dtypes.fp8), x.new_empty(
-            (0, H // 128), dtype=torch.float32
+            (0, 1 if token else H // 128), dtype=torch.float32
         )
-    return aiter.get_torch_quant(aiter.QuantType.per_1x128)(x, quant_dtype=dtypes.fp8)
+    kind = aiter.QuantType.per_Token if token else aiter.QuantType.per_1x128
+    return aiter.get_torch_quant(kind)(x, quant_dtype=dtypes.fp8)
 
 
 def _run_paths(tokens, paths, inputs, stale, graph, ret, layers=None, gains=(0, 0)):
@@ -514,6 +517,7 @@ def _layer(
         large_m_enabled=large,
         hybrid_enabled=hybrid,
         route_policy=policy,
+        a1_scale=_STATE.get("a1_scale", "1x128"),
     )
     mega.bind_weights(w1, w1_scale, w2, w2_scale)
     _STATE["beat"] = time.monotonic()
@@ -666,7 +670,8 @@ def test_input_checks():
     wts = torch.zeros((n, TOPK), dtype=torch.float32, device="cuda")
     x = torch.zeros((n, H), dtype=dtypes.bf16, device="cuda")
     x_q = x.to(dtypes.fp8)
-    x_scale = torch.ones((n, H // 128), dtype=torch.float32, device="cuda")
+    groups = 1 if _STATE.get("a1_scale") == "token" else H // 128
+    x_scale = torch.ones((n, groups), dtype=torch.float32, device="cuda")
     small = {"max_tokens": SMALL_MTPR}
     other = (torch.cuda.current_device() + 1) % torch.cuda.device_count()
 
@@ -928,7 +933,9 @@ def _worker(rank, port, args):
         test_prepare_weights_checks()
         weights, ref_weights = _make_weights(rank)
         weights = MegaMoEGfx942.prepare_weights(*weights)
-        _STATE.update(rank=rank, ref_weights=ref_weights, model=args.model)
+        _STATE.update(
+            rank=rank, ref_weights=ref_weights, model=args.model, a1_scale=args.a1_scale
+        )
         _STATE["layers"] = {
             "large": _layer(rank, weights, MTPR, small=True, large=True, hybrid=True),
             "alone": _layer(rank, weights, MTPR, small=False, large=False, policy=None),
@@ -946,8 +953,10 @@ def _worker(rank, port, args):
             test_mega_moe_gfx942(tokens, graph)
             for tokens, graph in itertools.product(args.tokens, args.graph)
         ]
-        title = f"MegaMoEGfx942 {args.model}" + (
-            f" +{args.redundant} experts" if args.redundant else ""
+        title = (
+            f"MegaMoEGfx942 {args.model}"
+            + (f" +{args.redundant} experts" if args.redundant else "")
+            + (", x scale per token" if args.a1_scale == "token" else "")
         )
         _summary(f"{title}, max_tok_per_rank {MTPR}", rows, rank)
         rows = []
@@ -1037,15 +1046,23 @@ def main():
         default=["uniform", "all_to_one"],
         help="routing of the full-capacity calls",
     )
+    parser.add_argument(
+        "--a1-scale",
+        nargs="*",
+        choices=["1x128", "token"],
+        default=["1x128"],
+        help="the layers' x (GEMM1 activation) FP8 scales: per 1x128 or per token",
+    )
     args = parser.parse_args()
     # 16384: the plan kernels' limit. There the receive rows pass 2 GiB (the wide
     # kernels) on 8 ranks, and on 4 at top-8.
     args.mtpr = args.mtpr or [2048, 16384]
     # one spawn of WORLD ranks per configuration
-    sweep = itertools.product(args.world, args.model, args.redundant)
-    for world, model, redundant in sweep:
+    sweep = itertools.product(args.world, args.model, args.redundant, args.a1_scale)
+    for world, model, redundant, a1_scale in sweep:
         run = argparse.Namespace(**vars(args))
         run.world, run.model, run.redundant = world, model, redundant
+        run.a1_scale = a1_scale
         _use_model(model, world, redundant)
         if redundant < 0 or E % WORLD:
             parser.error(f"--redundant {redundant}: {E} experts over {WORLD} ranks")

@@ -13,11 +13,14 @@ Buffers: the main path at max_tok_per_rank 2048 / 4096 / 8192 / 16384 (EP8, top-
 about half, top-8 about 4/3) takes 0.42 / 0.82 / 1.63 / 3.24 GiB of the MORI heap plus
 0.21 / 0.41 / 0.81 / 1.62 GiB of device memory, large_M about the same; small_M 0.18 GiB
 at 128 tokens per rank. A capacity the kernels cannot address is refused before any
-allocation. Numerics: the GEMM accumulators rescale by the ratio of consecutive 128-K
-group scales (a row's x scales must not drop by more than about 2^99 along K); every FP8
-quantizer scales by max(amax, 2^-117) / 240.
+allocation. Numerics: x is quantized to FP8 per 1x128 (``a1_scale="1x128"``) or per
+token (``"token"``: one scale per row, less exact for rows with outliers, faster);
+with 1x128 the GEMM accumulators rescale by the ratio of consecutive 128-K group scales
+(a row's x scales must not drop by more than about 2^99 along K). GEMM1's output is
+quantized per 1x128; every FP8 quantizer scales by max(amax, 2^-117) / 240.
 """
 
+import os
 from contextlib import nullcontext
 
 import torch
@@ -28,6 +31,8 @@ from .routes import HYBRID, LARGE_M, MAIN, ROUTES, SMALL_M, RoutePolicy, policy_
 
 # gfx942 GPUs, CUs -> XCDs (the grids and the 8 per-XCD task queues follow them)
 _XCDS = {304: 8, 80: 4}
+# x (GEMM1 activation) FP8 scale granularities: per 1x128, per token
+A1_SCALES = ("1x128", "token")
 
 
 def device_cus():
@@ -72,6 +77,9 @@ class MegaMoEGfx942:
     picks it where ``route_policy.hybrid``; a call with counts or max_tokens runs it as
     main tasks only where ``route_policy.hybrid_main_only``); all off by default. A call
     without counts runs large_M, or main after ``set_large_m_enabled(False)``.
+    ``a1_scale``: x's FP8 scales, "1x128" (one per 128 columns) or "token" (one per
+    row, every path; ``forward_prequant`` then takes x_scale [T, 1]); None:
+    $AITER_MEGA_GFX942_A1_SCALE, else "1x128".
     ``check_route`` (debugging) has every call compare the ranks' paths first."""
 
     def __init__(
@@ -97,6 +105,7 @@ class MegaMoEGfx942:
         hybrid_enabled=False,
         route_policy=None,
         check_route=False,
+        a1_scale=None,
     ):
         if not eligible(
             world_size=world_size,
@@ -122,6 +131,10 @@ class MegaMoEGfx942:
             raise ValueError(f"swiglu_limit={swiglu_limit} must be non-negative")
         if route_policy is not None and not isinstance(route_policy, RoutePolicy):
             raise TypeError(f"route_policy {route_policy!r}: expected a RoutePolicy")
+        if a1_scale is None:
+            a1_scale = os.environ.get("AITER_MEGA_GFX942_A1_SCALE") or "1x128"
+        if a1_scale not in A1_SCALES:
+            raise ValueError(f"a1_scale={a1_scale!r}: expected one of {A1_SCALES}")
 
         self._cus = device_cus()
         self._xcds = _XCDS[self._cus]
@@ -129,6 +142,7 @@ class MegaMoEGfx942:
         self.model_dim, self.inter_dim = int(model_dim), int(inter_dim)
         self.experts, self.topk = int(experts), int(topk)
         self.mtpr = int(max_tok_per_rank)
+        self.a1_scale = a1_scale
         self.route_policy = route_policy or policy_for(
             cus=self._cus,
             world_size=self.world_size,
@@ -153,6 +167,7 @@ class MegaMoEGfx942:
             float(swiglu_limit),
             self._cus,
             self._xcds,
+            a1_scale == "token",
         )
         self._no_route = torch.full((), -1, dtype=torch.int32, device=self.dev)
         self._weights = {}
@@ -163,7 +178,9 @@ class MegaMoEGfx942:
         self._large, self._hybrid, shared = None, None, None
         if large_on or hybrid_enabled:
             tokens = 1 << layer.token_shift
-            shared = RowBuffers(rows, tokens, self.model_dim, self.inter_dim)
+            shared = RowBuffers(
+                rows, tokens, self.model_dim, self.inter_dim, layer.x_groups
+            )
         if large_on:
             self._large = ExtendRuntime(layer, "large", shared)
         # the path of calls without counts; set_large_m_enabled's last choice, if any
@@ -449,12 +466,13 @@ class MegaMoEGfx942:
         stream=None,
         slice_output=True,
     ):
-        """``forward`` on x already quantized per 1x128 (x_q float8_e4m3fnuz [T, H],
-        x_scale f32 [T, H / 128]), on the main path or large_M."""
+        """``forward`` on x already quantized (x_q float8_e4m3fnuz [T, H], x_scale f32
+        [T, H / 128] per 1x128, or [T, 1] with ``a1_scale="token"``), on the main path
+        or large_M."""
         T, H = x_q.shape
         if T > self.mtpr:
             raise ValueError(f"{T} rows: at most max_tok_per_rank={self.mtpr}")
-        shape = (T, H // 128)
+        shape = (T, 1 if self.a1_scale == "token" else H // 128)
         if x_q.dtype != torch.float8_e4m3fnuz or x_scale.dtype != torch.float32:
             raise TypeError(
                 f"x_q {x_q.dtype} / x_scale {x_scale.dtype}: expected "

@@ -101,7 +101,8 @@ def barrier_all():
 @dataclass(frozen=True)
 class Layer:
     """One rank's MoE layer: ``mtpr`` max_tok_per_rank, ``swiglu_limit`` 0 for none,
-    ``cus`` / ``xcds`` the GPU's."""
+    ``cus`` / ``xcds`` the GPU's; ``a1_token``: x quantized with one scale per token
+    (else per 1x128)."""
 
     rank: int
     world_size: int
@@ -113,10 +114,16 @@ class Layer:
     swiglu_limit: float
     cus: int
     xcds: int
+    a1_token: bool = False
 
     @property
     def e_local(self):
         return self.experts // self.world_size
+
+    @property
+    def x_groups(self):
+        """x scales per token."""
+        return 1 if self.a1_token else self.model_dim // 128
 
     @property
     def token_shift(self):
@@ -128,20 +135,22 @@ class RowBuffers:
     """The extend paths' big buffers, shared by an instance's main path and large_M (a
     call runs one path, between a count exchange and a finish barrier all ranks enter):
     in the MORI heap the receive rows (fp8 x, scales, down ids, route weights) and the
-    bf16 output; in device memory fp8 x, GEMM1's fp8 output and its scales. Collective.
+    bf16 output; in device memory fp8 x, GEMM1's fp8 output and its scales; ``x_groups``:
+    x scales per row. Collective.
     """
 
-    def __init__(self, rows, tokens, model_dim, inter_dim):
+    def __init__(self, rows, tokens, model_dim, inter_dim, x_groups):
         H, I = model_dim, inter_dim
         self.rows, self.tokens, self.groups = rows, tokens, I // 128
+        self.x_groups = x_groups
         self.recv_a = symmetric((rows, H), torch.uint8)
-        self.recv_scale = symmetric((rows, H // 128), torch.float32)
+        self.recv_scale = symmetric((rows, x_groups), torch.float32)
         self.down_ids = symmetric((rows,), torch.int32)
         self.recv_w = symmetric((rows,), torch.float32)
         self.out = symmetric((tokens, H), torch.bfloat16)
         dev = self.out.device
         self.x8 = torch.empty((tokens, H), dtype=torch.uint8, device=dev)
-        self.xs = torch.empty((tokens, H // 128), dtype=torch.float32, device=dev)
+        self.xs = torch.empty((tokens, x_groups), dtype=torch.float32, device=dev)
         self.a2 = torch.empty((rows, I), dtype=torch.uint8, device=dev)
         self.a2_scale = torch.empty(rows * self.groups, dtype=torch.float32, device=dev)
 
@@ -216,7 +225,9 @@ class ExtendRuntime:
         # kernels address them per block and the plan packs wide rows.
         self.wide = S > 1 << comm.ROW_BITS or S * max(H, I) >= OOB_OFFSET
         o = comm.layout(L.e_local, L.world_size)
-        shared = (rows or RowBuffers(S, tcap, H, I)).take(S, tcap)
+        shared = rows or RowBuffers(S, tcap, H, I, L.x_groups)
+        assert shared.x_groups == L.x_groups, (shared.x_groups, L.x_groups)
+        shared = shared.take(S, tcap)
         self.ws = symmetric((o["ARRIVED"] + self.nblk,), torch.int32)
         barrier_all()
         self.out, self.x8, self.xs = shared["out"], shared["x8"], shared["xs"]
@@ -264,8 +275,11 @@ class ExtendRuntime:
             "main_only": 0,
         }
         if large or hybrid:
-            # GateUp's A scales, transposed block by block from recv_scale
-            scale_t = torch.empty((H // 128, S), dtype=torch.float32, device=dev)
+            # GateUp's A scales, transposed block by block from recv_scale (per token:
+            # read from recv_scale, unused)
+            scale_t = torch.empty(
+                (1,) if L.a1_token else (H // 128, S), dtype=torch.float32, device=dev
+            )
             self.args["pRecvScaleT"] = scale_t
         if hybrid:
             # the large tasks' a2 scales [I/128, rows], beside the main tasks' [rows,
@@ -275,7 +289,7 @@ class ExtendRuntime:
         d, npes, e_local = dev.index, L.world_size, L.e_local
         ep = {"E_LOCAL": e_local, "NPES": npes}
         tasks = {"tail_min": HYBRID_TAIL_MIN[L.cus]} if hybrid else {}
-        self.quant_k = launcher(comm.mega_quant_kernel, d, H=H)
+        self.quant_k = launcher(comm.mega_quant_kernel, d, H=H, per_token=L.a1_token)
         self.prep_k = launcher(comm.compile_ep_prep, d, **ep, block_m=bm, **tasks)
         self.plan_k = launcher(
             comm.compile_ep_plan,
@@ -298,6 +312,7 @@ class ExtendRuntime:
             "npes": npes,
             "swiglu_limit": float(L.swiglu_limit),
             "wide": self.wide,
+            "a1_token": L.a1_token,
         }
         if large:
             from .large_m import mega as engine
@@ -316,9 +331,9 @@ class ExtendRuntime:
         self.grid = min(L.cus, mega_grid(H, I, S, bm, PRODUCERS))
 
     def forward(self, x, ids, wts, W, x_scale=None, main_only=False):
-        """x bf16 [T, H] (or fp8 with ``x_scale``), ids int32 / wts f32 [T, topk] ->
-        bf16 [T, H], a view of the output buffer (valid until the next call);
-        ``main_only``: the hybrid path runs main tasks only."""
+        """x bf16 [T, H] (or fp8 with ``x_scale``, [T, x_groups]), ids int32 / wts f32
+        [T, topk] -> bf16 [T, H], a view of the output buffer (valid until the next
+        call); ``main_only``: the hybrid path runs main tasks only."""
         L, T, H = self.layer, x.shape[0], self.layer.model_dim
         quant = x_scale is None
         if quant:
@@ -328,7 +343,8 @@ class ExtendRuntime:
         out = self.out[:T]
         # out zeroed: peers add into it only after this rank's prep signalled
         if T:
-            waves = T * (H // 512)
+            # a wave per (token, 512 columns), or per token
+            waves = T if L.a1_token else T * (H // 512)
             src = x.contiguous() if quant else None
             launch(self.quant_k, src, x8, xs, out, T, int(quant), -(-waves // 4))
         routes = T * L.topk

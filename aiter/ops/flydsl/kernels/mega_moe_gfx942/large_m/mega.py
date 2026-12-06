@@ -4,8 +4,10 @@
 """large_M's tasks in the mega kernel: GateUp and Down tiles of 256-row blocks
 (``gateup.py``, ``down.py``), also the hybrid path's large tasks (``tasks``). GateUp(b,
 0) waits for arrived[b], transposes block b's A scales into recv_scale_t [K/128, rows]
-(one cache line per 16 rows' K block) and sets scaled[b] for the block's other tiles. Waits invalidate only the L1: every awaited write
-is in local memory, whose L2 lines probes keep coherent.
+(one cache line per 16 rows' K block) and sets scaled[b] for the block's other tiles
+(with one A scale per token every tile waits for arrived[b] and reads recv_scale). Waits
+invalidate only the L1: every awaited write is in local memory, whose L2 lines probes
+keep coherent.
 """
 
 from types import SimpleNamespace
@@ -13,7 +15,7 @@ from types import SimpleNamespace
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -32,21 +34,30 @@ PARAMS = kernel_params(POINTERS[:6] + ["pGuIds"] + POINTERS[6:] + ["pRecvScaleT"
 
 
 def tasks(
-    *, I, swiglu_limit=0.0, wide=False, block_m=SORT_BLOCK_M, a2s="pA2Scale", **shape
+    *,
+    I,
+    swiglu_limit=0.0,
+    wide=False,
+    block_m=SORT_BLOCK_M,
+    a2s="pA2Scale",
+    a1_token=False,
+    **shape,
 ):
     """large_M's GEMM tasks -> SimpleNamespace(gateup, down, gate_tiles, down_tiles) for
     ``mega_kernel`` (``main.tasks``' layer arguments; swiglu_limit > 0 clamps gate and
     up). ``block_m``: the rows of the kernel's blocks, whose expected rows, arrived and
     done counters and scale flag a task uses: 256 (large_M: a task is a block) or 128
     (hybrid: a task spans two blocks, ``block`` the first); ``a2s``: the argument of the
-    transposed a2 scales."""
+    transposed a2 scales; ``a1_token``: one A scale per token (else per 128-K group)."""
     H, topk, e_local, npes = shape["H"], shape["topk"], shape["e_local"], shape["npes"]
     token_shift = shape["token_shift"]
     KB = H // 128
     ARRIVED = layout(e_local, npes)["ARRIVED"]
     PER = SORT_BLOCK_M // block_m  # blocks per task
     assert PER in (1, 2), block_m
-    gateup = gateup_task_emitter(I, H, topk, e_local, float(swiglu_limit), wide)
+    gateup = gateup_task_emitter(
+        I, H, topk, e_local, float(swiglu_limit), wide, a1_token
+    )
     down = down_task_emitter(H, I, topk, e_local, token_shift, wide)
     # Closures must hold the emitters themselves: FlyDSL's cache key only recurses into
     # callable closure values.
@@ -120,15 +131,22 @@ def tasks(
         ]
         scaled = t.sched + fx.Int64((SCHED_EXPECTED + 2 * num_blocks + block) * 4)
         if t.wave == 0:
-            # scaled[b] is set after arrived[b] was complete.
-            if tile == 0:
+            if const_expr(a1_token):
+                # no transpose: every tile waits for the rows
                 for i in range_constexpr(PER):
                     spin_ge(arrived[i], rows[i], "one-as")
             else:
-                spin_ge(scaled, 1, "agent-one-as")
+                # scaled[b] is set after arrived[b] was complete.
+                if tile == 0:
+                    for i in range_constexpr(PER):
+                        spin_ge(arrived[i], rows[i], "one-as")
+                else:
+                    spin_ge(scaled, 1, "agent-one-as")
         gpu.barrier()
-        if tile == 0:
-            transpose_block_scales(t, block * block_m, expected, scaled)
+        # a trace-time condition around a runtime one: not one `and`
+        if const_expr(not a1_token):  # noqa: SIM102
+            if tile == 0:
+                transpose_block_scales(t, block * block_m, expected, scaled)
         hook, holder = t.prefetch_hook()
         emit_gateup(
             t.lds,
@@ -136,7 +154,7 @@ def tasks(
             a["pW1"],
             a["pA2"],
             a[a2s],
-            a["pRecvScaleT"],
+            a["pRecvScale" if a1_token else "pRecvScaleT"],
             a["pW1Scale"],
             a["pGuIds"],
             t.rows_cap,
@@ -190,10 +208,10 @@ def tasks(
     )
 
 
-def build_kernel(*, I, swiglu_limit=0.0, wide=False, **shape):
+def build_kernel(*, I, swiglu_limit=0.0, wide=False, a1_token=False, **shape):
     """large_M's mega kernel launcher (``tasks``' arguments)."""
     H, topk, e_local, npes = shape["H"], shape["topk"], shape["e_local"], shape["npes"]
-    m = tasks(I=I, swiglu_limit=swiglu_limit, wide=wide, **shape)
+    m = tasks(I=I, swiglu_limit=swiglu_limit, wide=wide, a1_token=a1_token, **shape)
     return mega_kernel(
         name=(
             f"a8w4_megamoe_large_h{H}_i{I}_k{topk}_e{e_local}_t{shape['token_shift']}"
@@ -201,6 +219,7 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, **shape):
             + (f"_lim{swiglu_limit:g}".replace(".", "p") if swiglu_limit else "")
             + f"_x{shape['xcds']}_n{npes}"
             + ("_wide" if wide else "")
+            + ("_a1t" if a1_token else "")
         ),
         params=PARAMS,
         shared=SharedTiles,
@@ -212,5 +231,6 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, **shape):
         prefetch=True,
         attrs=NO_PACKED_FP32,
         wide=wide,
+        a1_token=a1_token,
         **shape,
     )

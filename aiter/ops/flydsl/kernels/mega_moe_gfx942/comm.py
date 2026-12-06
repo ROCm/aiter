@@ -83,14 +83,51 @@ def _flag_wait(addr, epoch):
         _sleep(1)
 
 
-def mega_quant_kernel(*, H):
+def mega_quant_kernel(*, H, per_token=False):
     """x bf16 [T, H] -> x8 fp8 [T, H] + xs f32 [T, H / 128] (max(amax, 2^-117) / 240, 1
     for an all-zero group), and out [T, H] (the combine target) zeroed; quant == 0: only
-    the zeroing. A wave per (token, 512 columns), a 128-column group per 16 lanes."""
+    the zeroing. A wave per (token, 512 columns), a 128-column group per 16 lanes;
+    ``per_token``: xs [T, 1], a wave per token."""
     NT = 256
     CH = H // 512
     G = H // 128
     assert H % 512 == 0, H
+
+    def kernel_token(
+        x: fx.Int64,
+        x8: fx.Int64,
+        xs: fx.Int64,
+        out: fx.Int64,
+        tokens: fx.Int32,
+        quant: fx.Int32,
+    ):
+        tx = fx.Int32(fx.thread_idx.x)
+        lane = tx % 64
+        t = fx.Int32(fx.block_idx.x) * (NT // 64) + _u(tx // 64)
+        if t < tokens:
+            # 16 B units: 8 columns of each 512 per lane
+            units = [t * (H // 8) + c * 64 + lane for c in range(CH)]
+            out_rs = _rsrc(out, fx.Int64(tokens) * (H * 2))
+            for c in range_constexpr(CH):
+                buffer_store(Vec.filled(4, 0, fx.Int32), out_rs, units[c] * 4)
+            if quant != 0:
+                x_rs = _rsrc(x, fx.Int64(tokens) * (H * 2))
+                vals = []
+                for c in range_constexpr(CH):
+                    v = Vec(_ld(x_rs, units[c] * 4, 4))
+                    f = Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)
+                    vals.extend(f[i] for i in range(8))
+                words, scale = _quant_fp8(vals, 64)
+                x8_rs = _rsrc(x8, fx.Int64(tokens) * H)
+                for c in range_constexpr(CH):
+                    q = Vec.from_elements(words[2 * c : 2 * c + 2], fx.Int32)
+                    buffer_store(q, x8_rs, units[c] * 2)
+                buffer_store(scale, _rsrc(xs, fx.Int64(tokens) * 4), t, mask=lane == 0)
+
+    if per_token:
+        return kernel_launcher(
+            kernel_token, name=f"a8w4_megamoe_quant_h{H}_tok", threads=NT
+        )
 
     def kernel(
         x: fx.Int64,
