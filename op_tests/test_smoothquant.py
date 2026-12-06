@@ -631,6 +631,249 @@ def test_smoothquant_unsupported():
             assert _is_sentinel(out, qdtype).all() and ys.isnan().all(), n
 
 
+# Fixed shapes for the launches smooth_per_token_scaled_quant picks by rows x
+# cols (csrc/kernels/quant_kernels.cu, host function): rows side by side for
+# cols == 64 (32 rows a group of 256 threads), one-wave groups of 4 / 8 / 12 /
+# 16 elements a thread up to cols 256 / 512 / 768 / 1024, 4-wave groups of 8 /
+# 16 elements a thread up to cols 2048 / 4096.
+#
+# The row thresholds of the one-wave and 4-wave groups are multiples of the
+# device's compute unit count (CU), not fixed numbers:
+#   a group a row     up to 8 * CU rows (12 * CU for cols 516..1024)
+#   two rows a group  up to 256 * CU rows (cols 68..512), 64 * CU (516..768),
+#                     32 * CU (772..1024); one-wave groups only
+#   past that         fewer groups than rows
+#                             a group a row   two rows a group
+#   256 CUs (gfx950)          2048 / 3072     65536 / 16384 / 8192
+#   304 CUs                   2432 / 3648     77824 / 19456 / 9728
+#    80 CUs                    640 /  960     20480 /  5120 / 2560
+# The rows below are fixed and sit on both sides of each threshold for 256
+# and for 304 CUs, in the 2D and the expert map form. With another CU count
+# the functions check the same values, but which launch a shape takes moves
+# with the thresholds.
+TIER_ROWS_2D = {
+    64: [1, 5, 128, 513, 2049],
+    68: [4, 17, 65, 128, 2048, 2049, 2432, 2433, 65536, 65537, 77824, 77825],
+    256: [4, 17, 128, 2048, 2049, 2432, 2433],
+    260: [4, 17, 65, 2049, 2432, 2433, 77825],
+    512: [5, 17, 2049, 2433],
+    516: [4, 17, 129, 3072, 3073, 3648, 3649],
+    768: [5, 16, 65, 3073, 3649, 16384, 16385, 19456, 19457],
+    772: [4, 17, 2048, 3072, 3073, 3648, 3649],
+    1024: [4, 17, 128, 3073, 3649, 8192, 8193, 9728, 9729],
+    1028: [4, 17, 65, 2048, 2049, 2432, 2433],
+    2048: [5, 17, 2048, 2433],
+    2052: [5, 17, 2048, 2049, 2432, 2433],
+    4096: [5, 17, 128],
+    4100: [5, 17],
+}
+# (tokens, topk) of moe_smoothquant_fwd: output rows = tokens * topk.
+TIER_MOE = {
+    64: [(2, 3), (171, 3), (700, 3)],
+    68: [
+        (1, 4),
+        (4, 3),
+        (17, 1),
+        (683, 3),
+        (811, 3),
+        (21845, 3),
+        (21846, 3),
+        (25941, 3),
+        (25942, 3),
+    ],
+    256: [(2, 2), (5, 3), (6, 3), (700, 3), (811, 3)],
+    260: [(2, 2), (4, 3), (6, 3), (700, 3), (811, 3), (25942, 3)],
+    516: [(1, 3), (3, 4), (9, 2), (1100, 3), (1217, 3)],
+    768: [(2, 2), (6, 3), (1100, 3), (1217, 3), (5462, 3), (6486, 3)],
+    772: [(1, 4), (5, 3), (6, 3), (683, 3), (1100, 3), (1217, 3), (2731, 3), (3243, 3)],
+    1024: [(4, 4), (6, 3), (1100, 3), (1217, 3)],
+    1028: [(1, 4), (6, 3), (682, 3), (683, 3), (811, 3)],
+    2052: [(4, 3), (682, 3), (811, 3)],
+    4096: [(4, 4), (6, 3), (40, 3)],
+}
+TIER_DTYPES = list(
+    itertools.product([dtypes.fp16, dtypes.bf16], [dtypes.i8, dtypes.fp8])
+)
+
+
+def _tier_buffers(rows, n, qdtype, pad=0):
+    """A sentinel-filled int8 buffer one row longer and ``pad`` columns wider
+    than the result, and a scale buffer one row longer."""
+    buf = torch.empty((rows + 1, n + pad), dtype=dtypes.i8, device="cuda")
+    ys = torch.empty((rows + 1, 1), dtype=dtypes.fp32, device="cuda")
+    _fill_sentinel(buf, ys, qdtype)
+    return buf, ys
+
+
+def _check_tier(name, buf, ys, qdtype, ref, skipped=None):
+    """After one call on ``_tier_buffers``: the rows not ``skipped`` quantize
+    the fp32 ``ref`` ([rows, n]); skipped rows (negative expert id), the row
+    padding, the extra row and their scales still hold the sentinel."""
+    rows, n = ref.shape
+    out = buf[:rows, :n]
+    if skipped is None:
+        _check_quant(name, out.view(qdtype), ys[:rows], ref)
+    else:
+        keep = ~skipped
+        _check_quant(name, out[keep].view(qdtype), ys[:rows][keep], ref[keep])
+        assert _is_sentinel(out[skipped], qdtype).all(), f"{name}: skipped row written"
+        assert ys[:rows][skipped].isnan().all(), f"{name}: skipped scale written"
+    assert _is_sentinel(buf[rows], qdtype).all(), f"{name}: wrote past the last row"
+    assert _is_sentinel(buf[:, n:], qdtype).all(), f"{name}: wrote into the row padding"
+    assert ys[rows].isnan().all(), f"{name}: wrote past the last scale"
+
+
+def _tier_ids(shape, expert, seed, negative):
+    """Expert ids; with ``negative`` about a third of the slots, the first and
+    the last among them, get id -1 (rows the kernel skips), the second not.
+    Returns the ids and the skipped slots."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    ids = torch.randint(0, expert, shape, generator=g, dtype=dtypes.i32, device="cuda")
+    skip = torch.zeros(shape, dtype=torch.bool, device="cuda")
+    if negative:
+        skip = torch.rand(shape, generator=g, device="cuda") < 0.3
+        skip.view(-1)[0] = True
+        skip.view(-1)[-1] = True
+        skip.view(-1)[1] = False
+        ids[skip] = -1
+    return ids, skip
+
+
+def _moe_tier_case(name, x, xscale, qdtype, topk, negative):
+    """moe_smoothquant_fwd of ``x`` ([tokens, n]) on sentinel-filled buffers
+    against the fp32 reference, with or without negative expert ids."""
+    m, n = x.shape
+    ids, skip = _tier_ids((m, topk), xscale.shape[0], 23, negative)
+    # [topk, m, n]: row k * m + t
+    ref = x.float().unsqueeze(0) * xscale[ids.long().clamp_min(0).t()]
+    buf, ys = _tier_buffers(topk * m, n, qdtype)
+    aiter.moe_smoothquant_fwd(buf[:-1].view(qdtype), x, xscale, ids, ys[:-1])
+    _check_tier(
+        f"{name} negative={negative}",
+        buf,
+        ys,
+        qdtype,
+        ref.reshape(-1, n),
+        skip.t().reshape(-1) if negative else None,
+    )
+
+
+def test_smoothquant_tiers_2d():
+    """smoothquant_fwd on TIER_ROWS_2D against the fp32 reference, with
+    contiguous and (up to 600 rows) padded output rows."""
+    for n, l_rows in TIER_ROWS_2D.items():
+        xscale = _rand((n,), dtypes.fp32, 11)
+        for m, (dtype, qdtype) in itertools.product(l_rows, TIER_DTYPES):
+            x = _rand((m, n), dtype, 12)
+            ref = x.float() * xscale
+            for pad in (0, 4) if m <= 600 else (0,):
+                buf, ys = _tier_buffers(m, n, qdtype, pad)
+                aiter.smoothquant_fwd(buf[:m, :n].view(qdtype), x, xscale, ys[:m])
+                name = f"smoothquant_fwd {dtype} {qdtype} [{m}, {n}] pad={pad}"
+                _check_tier(name, buf, ys, qdtype, ref)
+
+
+def test_smoothquant_tiers_moe():
+    """moe_smoothquant_fwd on TIER_MOE against the fp32 reference, without and
+    with negative expert ids: every kernel that takes an expert map skips those
+    rows in its own way, and their output and scale must stay untouched."""
+    expert = 8
+    for n, l_shape in TIER_MOE.items():
+        xscale = _rand((expert, n), dtypes.fp32, 21)
+        for (m, topk), (dtype, qdtype) in itertools.product(l_shape, TIER_DTYPES):
+            x = _rand((m, n), dtype, 22)
+            name = f"moe_smoothquant_fwd {dtype} {qdtype} [{m}, {topk}, {n}]"
+            for negative in (False, True):
+                _moe_tier_case(name, x, xscale, qdtype, topk, negative)
+
+
+def test_smoothquant_tier_fallbacks():
+    """Calls the short-row kernels with packed arguments cannot take, which
+    then go to a kernel without those limits: more smooth scale rows than 16
+    bits hold (cols == 64), input row strides past 16 and past 8 bits, a 3D
+    input without an expert map, and an output with dims 0 and 1 swapped. Also
+    enable_ps = False, which keeps a thread group for every row: same bytes."""
+    for dtype, qdtype in TIER_DTYPES:
+        # cols == 64 with 65537 smooth scale rows
+        xscale = _rand((65537, 64), dtypes.fp32, 31)
+        for m, topk in [(2, 3), (200, 3)]:
+            x = _rand((m, 64), dtype, 32)
+            name = f"65537 experts {dtype} {qdtype} [{m}, {topk}, 64]"
+            _moe_tier_case(name, x, xscale, qdtype, topk, True)
+        # input rows 65536 rows apart (4 and 6 output rows), 300 apart (3900)
+        for n, step, m, topk in [
+            (68, 65536, 2, 2),
+            (260, 65536, 2, 3),
+            (68, 300, 1300, 3),
+            (772, 300, 1300, 3),
+        ]:
+            x = _rand(((m - 1) * step + 1, n), dtype, 33)[::step]
+            xscale = _rand((8, n), dtypes.fp32, 34)
+            name = f"input stride {step} {dtype} {qdtype} [{m}, {topk}, {n}]"
+            _moe_tier_case(name, x, xscale, qdtype, topk, True)
+        # the HIP op itself: input [a, b, n]
+        for n, a, b in [
+            (64, 3, 2),
+            (64, 200, 3),
+            (68, 2, 3),
+            (260, 5, 3),
+            (772, 5, 3),
+            (772, 700, 3),
+        ]:
+            rows = a * b
+            x = _rand((a, b, n), dtype, 35)
+            xscale = _rand((8, n), dtypes.fp32, 36)
+            ids, skip = _tier_ids((a, b), 8, 37, True)
+            skip = skip.reshape(-1)
+            ref = x.float().reshape(rows, n)
+            ref_map = ref * xscale[ids.long().clamp_min(0).reshape(-1)]
+            name = f"smooth_per_token_scaled_quant {dtype} {qdtype} [{a}, {b}, {n}]"
+            # without a map every row takes the first smooth scale row
+            buf, ys = _tier_buffers(rows, n, qdtype)
+            aiter.smooth_per_token_scaled_quant(
+                buf[:-1].view(qdtype).view(a, b, n), x, ys[:-1], xscale[0]
+            )
+            _check_tier(f"{name} no map", buf, ys, qdtype, ref * xscale[0])
+            # out as [b, a, n]: row and scale i of out are row i of input
+            buf, ys = _tier_buffers(rows, n, qdtype)
+            aiter.smooth_per_token_scaled_quant(
+                buf[:-1].view(qdtype).view(b, a, n), x, ys[:-1], xscale[0]
+            )
+            _check_tier(f"{name} swapped", buf, ys, qdtype, ref * xscale[0])
+            buf, ys = _tier_buffers(rows, n, qdtype)
+            aiter.smooth_per_token_scaled_quant(
+                buf[:-1].view(qdtype).view(b, a, n), x, ys[:-1], xscale, ids
+            )
+            _check_tier(f"{name} swapped map", buf, ys, qdtype, ref_map, skip)
+            # enable_ps = False: the bytes of the default launch
+            for smooth, smooth_map in [(xscale[0], None), (xscale, ids)]:
+                ps, ps_ys = _tier_buffers(rows, n, qdtype)
+                aiter.smooth_per_token_scaled_quant(
+                    ps[:-1].view(qdtype).view(a, b, n),
+                    x,
+                    ps_ys[:-1],
+                    smooth,
+                    smooth_map,
+                )
+                buf, ys = _tier_buffers(rows, n, qdtype)
+                aiter.smooth_per_token_scaled_quant(
+                    buf[:-1].view(qdtype).view(a, b, n),
+                    x,
+                    ys[:-1],
+                    smooth,
+                    smooth_map,
+                    enable_ps=False,
+                )
+                assert torch.equal(buf, ps), f"{name}: enable_ps changes the output"
+                assert torch.equal(
+                    ys.nan_to_num(-1.0), ps_ys.nan_to_num(-1.0)
+                ), f"{name}: enable_ps changes the scales"
+                if smooth_map is None:
+                    _check_tier(f"{name} no ps", buf, ys, qdtype, ref * xscale[0])
+                else:
+                    _check_tier(f"{name} no ps map", buf, ys, qdtype, ref_map, skip)
+
+
 def test_Smoothquant(l_dtype: list, l_m: list, l_n: list):
     print("\nstart Smoothquant test")
     for scaleType in [dtypes.fp32]:
@@ -755,6 +998,9 @@ if __name__ == "__main__":
     test_smoothquant_empty()
     test_smoothquant_shapes()
     test_smoothquant_unsupported()
+    test_smoothquant_tiers_2d()
+    test_smoothquant_tiers_moe()
+    test_smoothquant_tier_fallbacks()
     for dtype, qdtype in itertools.product(l_dtype, [dtypes.i8, dtypes.fp8]):
         df = [
             test_smoothquant_fwd(dtype, m, n, qdtype, pad)
