@@ -20,6 +20,7 @@ from aiter.ops.triton._triton_kernels.attention.qsa import (
     _qsa_store_rows_fp4_kernel,
     _qsa_store_rows_fp8_kernel,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 # Quantized cache rows: FP8 with one FP32 scale per row, or MXFP4 with one
@@ -376,6 +377,11 @@ def qsa_paged_mqa_logits(
         else:
             kernel = _qsa_paged_mqa_logits_mfma_kernel
             bmt, bn, num_warps = 16, 128, 4
+            # RDNA has 64 KiB of LDS: a 128-key FP32 tile alone fills it. Keys
+            # reach the dot in Q's dtype, whatever the cache stores.
+            if get_arch().startswith("gfx1") and not get_arch().startswith("gfx125"):
+                while bn > 16 and bn * head_dim * q.element_size() > 32768:
+                    bn //= 2
             column_programs = triton.cdiv(columns, bn)
         kernel[(triton.cdiv(q.shape[0], bmt), column_programs)](
             q,
