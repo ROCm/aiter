@@ -166,6 +166,28 @@ def _slot_unit_weights(token_num: int, topk: int, device) -> torch.Tensor:
     return buf[:n].view(token_num, topk)
 
 
+# 0, 1, 2, ... per device: element ``n`` is a (1,) int32 token count without a
+# fill launch. Same capture and lifetime rules as _SLOT_UNIT_WEIGHTS; readers
+# must never write through the view.
+_TOKEN_COUNTS: dict = {}
+_TOKEN_COUNTS_RETIRED: list = []
+
+
+def _token_count(token_num: int, device) -> torch.Tensor:
+    """``torch.full((1,), token_num, dtype=torch.int32)``, read-only."""
+    n = int(token_num)
+    key = torch.device(device)
+    buf = _TOKEN_COUNTS.get(key)
+    if buf is None or buf.numel() <= n:
+        if torch.cuda.is_current_stream_capturing():
+            return torch.full((1,), n, dtype=torch.int32, device=device)
+        if buf is not None:
+            _TOKEN_COUNTS_RETIRED.append(buf)
+        buf = torch.arange(max(n + 1, 1 << 17), dtype=torch.int32, device=device)
+        _TOKEN_COUNTS[key] = buf
+    return buf[n : n + 1]
+
+
 def _as_bool(value, default: bool) -> bool:
     if value is None or str(value).strip() == "":
         return default
@@ -1104,10 +1126,14 @@ def _grouped_a8w4_tdm_moe(
         and os.environ.get("AITER_FLYDSL_ROUTE_G2L_LDS", "1") in ("1", "true", "True")
         and os.environ.get("AITER_TDM_APRE_ROUTE_FOLD", "1") in ("1", "true", "True")
     )
+    # Rows the psum remap does not fill must read -1. Under EP the route kernel
+    # writes those -1s in passing (MegaMoE's route fold and plain EP alike), so
+    # only the other paths launch a fill.
+    _r2t_route_fill = _is_ep and not _compact
     if a_preshuffled:
         _apre_row_to_token = (
             torch.empty((int(contiguous_m),), dtype=torch.int32, device=device)
-            if _apre_route_fold
+            if _r2t_route_fill
             else torch.full((int(contiguous_m),), -1, dtype=torch.int32, device=device)
         )
     else:
@@ -1123,11 +1149,9 @@ def _grouped_a8w4_tdm_moe(
                 .contiguous()
             )
         else:
-            # torch.full builds directly on-device (fill kernel, no H2D copy), so
-            # this stays legal under CUDA graph capture. torch.tensor([...],
-            # device=cuda) would allocate a CPU tensor and cudaMemcpy it, which
-            # capture rejects unless pinned.
-            _ep_nvt = torch.full((1,), int(token_num), dtype=torch.int32, device=device)
+            # A view of a persistent arange: no fill launch per call, and no
+            # H2D copy, which capture would reject.
+            _ep_nvt = _token_count(token_num, device)
         _direct_ep_mask = (
             _flydsl_dispatch_context() is not None or _apre_route_fold
         ) and os.environ.get("AITER_TDM_DIRECT_EP_MASK", "1") in (
@@ -1155,6 +1179,8 @@ def _grouped_a8w4_tdm_moe(
             _ep_nvr = _ep_nvt
             _masked_m = None
             topids_to_rows = None
+            if _apre_row_to_token is not None and not _apre_route_fold:
+                _apre_row_to_token.fill_(-1)  # this path runs no route kernel
         elif _direct_ep_mask:
             # MegaMoE assigns each rank one aligned contiguous E-expert slice.
             # The route kernel can therefore test mask[global_id] and map with
@@ -1201,7 +1227,7 @@ def _grouped_a8w4_tdm_moe(
                 num_valid_routes=_ep_nvr,
                 ep_rowmap=ep_rowmap,
                 contiguous_expert_mask=_direct_ep_mask,
-                row_to_token=_apre_row_to_token if _apre_route_fold else None,
+                row_to_token=_apre_row_to_token,
             )
     elif not _fused_tp_route:
         _fuse_ep_route_quant = False

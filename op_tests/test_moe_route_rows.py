@@ -413,6 +413,51 @@ def test_grouped_ep_slot_contract(tokens, rank):
         launch(return_slot_rows=True, expert_mask=None)
 
 
+@pytest.mark.parametrize("tokens", [1, 75, 9000])
+@pytest.mark.parametrize("limited", [False, True])
+def test_ep_route_fills_row_to_token(tokens, limited):
+    """The plain-EP route kernel -1-fills row_to_token and routes as without it."""
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
+        pytest.skip("requires the gfx1250 FlyDSL route kernels")
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import _build_g2l_lut, _token_count
+
+    experts_global, experts, topk = 256, 64, 8
+    ids = (
+        torch.rand((tokens, experts_global), device="cuda").topk(topk, 1).indices.int()
+    )
+    mask = torch.zeros(experts_global, dtype=torch.int32, device="cuda")
+    mask[experts : 2 * experts] = 1
+    valid = max(1, tokens - tokens // 7) if limited else tokens
+    nvt = (
+        torch.tensor([valid], dtype=torch.int32, device="cuda")
+        if limited
+        else _token_count(tokens, "cuda")
+    )
+    weights = torch.ones((tokens, topk), dtype=torch.float32, device="cuda")
+    outs = []
+    for fill in (False, True):
+        lut, counter, nvr = _build_g2l_lut(mask, experts, "cuda", nvt=nvt, topk=topk)
+        gather_w = torch.empty((tokens, topk), dtype=torch.bfloat16, device="cuda")
+        r2t = torch.full(
+            (tokens * topk + 4096,), 12345, dtype=torch.int32, device="cuda"
+        )
+        counts, rows = flydsl_moe_topids_to_rows(
+            ids, experts, tokens * topk, g2l_lut=lut, gather_w=gather_w,
+            weight_in=weights, counter=counter, num_valid_routes=nvr,
+            row_to_token=r2t if fill else None,
+        )  # fmt: skip
+        n = valid * topk
+        outs.append((counts, rows.reshape(-1)[:n], gather_w.reshape(-1)[:n], r2t))
+    (c0, r0, w0, _), (c1, r1, w1, r2t) = outs
+    assert (r2t == -1).all()
+    assert torch.equal(c0, c1) and torch.equal(w0, w1)
+    # Within an expert, atomics order the rows: compare each route's expert
+    # and the set of rows.
+    assert torch.equal(r0 < 0, r1 < 0)
+    assert torch.equal(r0 // (tokens * topk), r1 // (tokens * topk))
+    assert torch.equal(r0.sort().values, r1.sort().values)
+
+
 def main():
     if get_gfx() not in ("gfx942", "gfx950", "gfx1250"):
         aiter.logger.warning("MoE route rows unsupported on %s; skipping", get_gfx())
