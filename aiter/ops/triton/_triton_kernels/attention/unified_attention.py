@@ -605,6 +605,8 @@ class AttentionProgram:
         alibi_slopes_ptr,
         qq_bias_ptr,
         qq_bias_stride_0,
+        qq_bias_stride_batch,
+        seq_idx,
     ):
         # context length for this particular sequences
         context_len = seq_len - cur_batch_query_len
@@ -620,7 +622,9 @@ class AttentionProgram:
         qq_bias_row_ptrs = None
         if cfg.USE_QQ_BIAS:
             qq_bias_row_ptrs = (
-                qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
+                qq_bias_ptr
+                + seq_idx * qq_bias_stride_batch
+                + query_pos[:, None] * qq_bias_stride_0
             )  # shape: [BLOCK_M]
 
         # compute the length of the longest sequence prefix spanned by any
@@ -689,7 +693,10 @@ class AttentionProgram:
         unmasked_tile_end = tile_start
         if cfg.SPLIT_UNMASKED_LOOP:
             # every query of the block sees the whole tile below this key
-            min_query_key_limit = context_len + q_block_local_idx * cfg.BLOCK_Q + 1
+            if cfg.USE_QQ_BIAS:
+                min_query_key_limit = context_len
+            else:
+                min_query_key_limit = context_len + q_block_local_idx * cfg.BLOCK_Q + 1
             unmasked_tile_end = tl.minimum(
                 min_query_key_limit // cfg.TILE_SIZE, tile_end
             )
@@ -747,7 +754,26 @@ class AttentionProgram:
         )
 
     @triton.jit
-    def apply_score_bias(self, S, seq_offset):
+    def load_qq_bias(self, j, seq_offset):
+        # skip the bias load on tiles without draft keys
+        has_draft_keys = (j + 1) * self.cfg.TILE_SIZE > self.context_len
+        if has_draft_keys:
+            # compute key positions relative to query section
+            key_rel_pos = seq_offset - self.context_len  # shape: [BLOCK_SIZE]
+            # load bias only for keys that correspond to queries
+            is_query_key = (key_rel_pos >= 0) & (key_rel_pos < self.qq_bias_stride_0)
+            qq_bias = tl.load(
+                self.qq_bias_row_ptrs + key_rel_pos[None, :],
+                # avoid OOB for context keys and for padded query rows
+                mask=is_query_key[None, :] & self.query_mask_0[:, None],
+                other=0.0,
+            )
+        else:
+            qq_bias = tl.zeros([self.cfg.BLOCK_M, self.cfg.TILE_SIZE], dtype=tl.float32)
+        return qq_bias
+
+    @triton.jit
+    def apply_score_bias(self, S, seq_offset, qq_bias):
         if self.cfg.USE_ALIBI_SLOPES:
             # prescale w. RCP_LN2 for later exp2
             S += (
@@ -756,17 +782,7 @@ class AttentionProgram:
                 * self.cfg.RCP_LN2
             )
 
-        if self.cfg.USE_QQ_BIAS:
-            # compute key positions relative to query section
-            key_rel_pos = seq_offset - self.context_len  # shape: [BLOCK_SIZE]
-            # load bias only for keys that correspond to queries
-            is_query_key = key_rel_pos >= 0 and key_rel_pos < self.qq_bias_stride_0
-            qq_bias = tl.load(
-                self.qq_bias_row_ptrs + key_rel_pos[None, :],
-                # avoid OOB for context keys and for padded query rows
-                mask=self.query_mask_0[:, None] & is_query_key[None, :],
-                other=0.0,
-            )
+        if qq_bias is not None:
             # prescale w. RCP_LN2 for later exp2
             S += qq_bias * self.cfg.RCP_LN2
         return S
@@ -912,6 +928,10 @@ def attention_loop(
     for j in range(tile_start, tile_end):
         seq_offset = j * cfg.TILE_SIZE + kv_loader.offs_t
         block_idx = kv_loader.block_ids(j, seq_offset)
+        # the bias load is issued first so it overlaps the K load
+        qq_bias = None
+        if MASKED and cfg.USE_QQ_BIAS:
+            qq_bias = pgm.load_qq_bias(j, seq_offset)
         tile_mask = kv_loader.tile_mask(seq_offset, MASKED)
         k_load = kv_loader.prepare_k_load(j, seq_offset, block_idx, tile_mask)
         v_load = kv_loader.prepare_v_load(j, seq_offset, block_idx, tile_mask)
@@ -923,7 +943,7 @@ def attention_loop(
         S = pgm.compute_qk(K)
         if MASKED:
             S = pgm.apply_mask_qk(S, seq_offset, seq_mask)
-        S = pgm.apply_score_bias(S, seq_offset)
+        S = pgm.apply_score_bias(S, seq_offset, qq_bias)
         P, M, L, acc = pgm.softmax_update(S, M, L, acc)
         acc = pgm.compute_pv(P, V, acc)
     return M, L, acc
@@ -943,7 +963,7 @@ def kernel_unified_attention(
     block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
-    qq_bias_ptr,  # [num_query_tokens, num_query_tokens]
+    qq_bias_ptr,  # [num_query_tokens, num_query_tokens] or [num_seqs, Q, Q]
     scale: tl.constexpr,  # float32
     q_descale_ptr,  # float32
     k_descale_ptr,  # float32
@@ -958,6 +978,7 @@ def kernel_unified_attention(
     output_stride_0: tl.int64,  # int
     output_stride_1: tl.int64,  # int, should be equal to head_size
     qq_bias_stride_0: tl.int64,  # int
+    qq_bias_stride_batch: tl.int64,  # int
     BLOCK_SIZE: tl.constexpr,  # int
     TILE_SIZE: tl.constexpr,  # int must be power of 2
     HEAD_SIZE: tl.constexpr,  # int
@@ -1179,6 +1200,8 @@ def kernel_unified_attention(
         alibi_slopes_ptr,
         qq_bias_ptr,
         qq_bias_stride_0,
+        qq_bias_stride_batch,
+        seq_idx,
     )
 
     kv_loader = KVLoader(
