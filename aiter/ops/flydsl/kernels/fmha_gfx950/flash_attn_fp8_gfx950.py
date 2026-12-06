@@ -63,13 +63,15 @@ def build_flash_attn_dualwave_swp_fp8_module(
     interleaved=False,
     o_staged=None,
     o_store_nt=None,
+    kv_strides=None,
 ):
     """Build the gfx950 dual-wave fp8 launcher (dense, packed varlen, or split-K).
 
     conventional_bn64 only: ``batch_chunks`` (>= ceil((batch + 1) / 64)) sizes the on-device cu_seqlens_q scan, and
     ``interleaved`` orders a uniform causal batch's q-blocks rank-major; both are compile-time. ``o_staged`` (None:
     on wherever it applies) stages O through LDS for 1 KB contiguous stores; ``o_store_nt`` (None: follows
-    ``o_staged``) makes O stores non-temporal.
+    ``o_staged``) makes O stores non-temporal. ``kv_strides`` (paged linear) is the compile-time
+    (page, token, head) element stride of K and V; None is the dense layout.
     """
     gpu_arch = get_hip_arch()
 
@@ -118,6 +120,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         interleaved=interleaved,
         o_staged=o_staged,
         o_store_nt=o_store_nt,
+        kv_strides=kv_strides,
     )
     # Builder-level aliases used by SharedStorage and the launch/compile wrappers.
     SPLITK = traits.SPLITK
@@ -758,6 +761,11 @@ def build_flash_attn_dualwave_swp_fp8_module(
             name=(
                 "flash_attn_dualwave_swp_fp8_paged_bn64_kernel"
                 f"_bc{traits.BATCH_CHUNKS}_il{int(traits.INTERLEAVED)}"
+                + (
+                    f"_kv{traits.KV_PAGE_STRIDE}x{traits.KV_TOKEN_STRIDE}x{traits.KV_HEAD_STRIDE}"
+                    if traits.KV_STRIDED
+                    else ""
+                )
             ),
             known_block_size=[BLOCK_SIZE, 1, 1],
         )
