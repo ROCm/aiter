@@ -267,7 +267,7 @@ def _indexer_decode_prep(
     # Long rows' logits (min bits, ~max bits) slots start all ones; the logits kernel folds into them.
     words = tl.arange(0, 2 * STAT_SLOTS)
     tl.store(
-        Stats + row * stat_words + words,
+        Stats + row.to(tl.int64) * stat_words + words,
         tl.full((2 * STAT_SLOTS,), -1, tl.int32),
         mask=words < stat_words,
     )
