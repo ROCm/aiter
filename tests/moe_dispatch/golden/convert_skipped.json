@@ -8,6 +8,13 @@
   "a8w4: dispatch declines the row: no segments run kernelName1=flydsl_mxmoe_g1_a8w4_64x256x256_fp8out_xcd2, kernelName2=opus_moe2_afp8_wfp4_fp8_t64x256x256_sbm64_rbn3584 (cells kept)": 1
  },
  "model_configs/glm47_fp8_tuned_fmoe.csv": {
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t128x128x256_atomic_bnt2_persist_pt (cells kept)": 1,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t128x128x256_atomic_bnt2_pt (cells kept)": 2,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t128x128x256_atomic_persist_pt (cells kept)": 2,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t128x128x256_atomic_pt (cells kept)": 2,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t128x128x256_atomic_xcd4_persist_pt (cells kept)": 2,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t128x128x256_atomic_xcd4_pt (cells kept)": 2,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t128x128x256_reduce_bnt2_pt (cells kept)": 1,
   "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t128x128x256_reduce_pt (cells kept)": 1,
   "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t64x128x128_reduce_bnt2_persist_sbm128_pt (cells kept)": 1,
   "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t64x128x128_reduce_sbm128_pt (cells kept)": 1,
@@ -20,8 +27,18 @@
   "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter48fmoe_stage1_bf16_pertokenFp8_g1u1_32x128_3tg_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t32x128x128_atomic_bnt2_persist_pt (cells kept)": 1,
   "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter48fmoe_stage1_bf16_pertokenFp8_g1u1_32x128_3tg_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t32x128x128_atomic_persist_pt (cells kept)": 2,
   "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter48fmoe_stage1_bf16_pertokenFp8_g1u1_32x128_3tg_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t32x128x256_reduce_bnt2_pt (cells kept)": 1,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter48fmoe_stage1_bf16_pertokenFp8_g1u1_64x128_2tg_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t64x128x128_atomic_bnt2_persist_pt (cells kept)": 1,
   "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter48fmoe_stage1_bf16_pertokenFp8_g1u1_64x128_2tg_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t64x128x256_atomic_bnt2_pt (cells kept)": 1,
   "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter48fmoe_stage1_bf16_pertokenFp8_g1u1_64x128_2tg_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t64x128x256_atomic_pt (cells kept)": 1
+ },
+ "model_configs/glm5_ptpc_tuned_fmoe.csv": {
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter45fmoe_stage1_bf16_pertokenFp8_g1u1_128x128_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t128x128x256_atomic_bnt2_persist_pt (cells kept)": 1,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter47fmoe_stage1_bf16_pertokenFp8_g1u1_32x64_4tg_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t32x128x128_reduce_bnt2_xcd4_persist_pt (cells kept)": 1,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter47fmoe_stage1_bf16_pertokenFp8_g1u1_64x64_2tg_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t64x128x256_atomic_pt (cells kept)": 1,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter47fmoe_stage1_bf16_pertokenFp8_g1u1_64x64_3tg_pf2E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t32x128x128_atomic_bnt2_persist_sbm64_pt (cells kept)": 1,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter47fmoe_stage1_bf16_pertokenFp8_g1u1_64x64_3tg_pf2E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t32x128x128_atomic_bnt2_sbm64_pt (cells kept)": 1,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter47fmoe_stage1_bf16_pertokenFp8_g1u1_64x64_3tg_pf2E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t64x128x256_atomic_pt (cells kept)": 1,
+  "a8w8_ptok: dispatch declines the row: no segments run kernelName1=_ZN5aiter48fmoe_stage1_bf16_pertokenFp8_g1u1_64x128_2tg_pf3E, kernelName2=flydsl_moe2_afp8_wfp8_bf16_t64x128x256_atomic_bnt2_pt (cells kept)": 1
  },
  "model_configs/gptoss_fp8fp4_tuned_fmoe.csv": {
   "a8w4: dispatch declines the row: no segments run kernelName1=cktile_a8w4_bm32, kernelName2=cktile_a8w4_bm32 (cells kept) (a replaced row)": 14
