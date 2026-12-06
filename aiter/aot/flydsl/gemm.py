@@ -67,9 +67,11 @@ AOT_ARCH_DEFAULT = "gfx950"
 SCAN_ARCHS = ("gfx1250",)
 # The runtime's own limits at an M inside a row's range (``replay.py``): for
 # some untuned M, gemm_a8w8_blockscale_abpreshuffle has no FlyDSL kernel that
-# fits.
+# fits, and a shuffled-weight (bpreshuffle) BF16 GEMM has no default backend
+# below the smallest M its shape is tuned at.
 REFUSALS = (
     r"^RuntimeError: gemm_a8w8_blockscale_abpreshuffle: no FlyDSL config for M=",
+    r"^AssertionError: no solution for M=\d+ N=\d+ K=\d+ .*bpreshuffle=True$",
 )
 # Tables without a cu_num column were tuned on a full part of their gfx.
 _DEFAULT_CU_NUM = 256
@@ -421,6 +423,12 @@ def parse_csv(csv_path: str) -> list[dict]:
     for row in rows:
         key = tuple(_column(row, c) for c in table.keys)
         shapes.setdefault(key, {})[_int(_column(row, "M"))] = _column(row, "kernelName")
+    # One tuple per shape, shared by its rows: built per row, a shape of n rows
+    # holds n**2 entries, which every replay process and its workers then carry.
+    tuned = {
+        key: tuple((tm, *_tiling(name)) for tm, name in by_m.items())
+        for key, by_m in shapes.items()
+    }
 
     jobs = []
     for row in rows:
@@ -440,7 +448,7 @@ def parse_csv(csv_path: str) -> list[dict]:
             "cu_num": _int(_column(row, "cu_num"), _DEFAULT_CU_NUM),
             "m": m,
             "m_low": max(smaller, default=0) + 1,
-            "tuned": tuple((tm, *_tiling(name)) for tm, name in shapes[key].items()),
+            "tuned": tuned[key],
             "n": _int(_column(row, "N")),
             "k": _int(_column(row, "K")),
         }
