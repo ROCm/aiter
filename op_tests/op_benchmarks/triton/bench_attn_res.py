@@ -15,6 +15,8 @@ Usage (from the repository root):
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --add-hidden2
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --close-block
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --sweep decode
+  python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --backend gluon
+  python op_tests/op_benchmarks/triton/bench_attn_res.py --op inplace --backend gluon
 
 Bandwidth uses the MINIMUM required traffic (read each residual once + write
 the output once) for every layout, so a faster configuration always reports a
@@ -28,7 +30,13 @@ import sys
 import torch
 import triton
 
-from aiter.ops.triton.fusions.attn_res import attn_res_fwd, attn_res_gate
+from aiter.ops.triton.fusions.attn_res import (
+    attn_res_fwd,
+    attn_res_gate,
+    attn_res_inplace,
+    attn_res_schedule,
+)
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_do_bench_graph_kwargs,
     get_parser,
@@ -46,6 +54,7 @@ from op_tests.triton_tests.fusions.test_attn_res import (
     generate_attn_res_gate_inputs,
     generate_attn_res_inputs,
 )
+from op_tests.triton_tests.fusions.test_attn_res_gfx1250 import _model
 
 
 def _generate_attn_res_gate_pool_inputs(N, D, L, dtype, with_add, with_add2, onorm):
@@ -91,17 +100,51 @@ _DECODE_TOKENS = (1, 2, 4, 8, 16, 32, 64, 128)
 
 def get_benchmark_shapes(args):
     """Return [(N, D, L), ...] for the current CLI args."""
-    if args.N and args.D and args.L:
+    if args.N and args.D and args.L and args.op != "inplace":
         return [(args.N, args.D, args.L)]
     tokens = ()
     if args.sweep in ("decode", "all"):
         tokens += _DECODE_TOKENS
     if args.sweep in ("prefill", "all"):
         tokens += _PREFILL_TOKENS
+    if args.op == "inplace":  # the model sets D = 7168 and up to 8 blocks
+        return [(N, 7168, 9) for N in ((args.N,) if args.N else tokens)]
     return [(N, 7168, L) for N in tokens for L in (2, 4, 8)]
 
 
+def _bench_inplace_forward(N, mode, args):
+    """ms of one 187-call attn_res_inplace forward (the gfx1250 test model)."""
+    calls, deltas, prefix, blocks = _model(N, seed=0)
+    sched = attn_res_schedule(calls) if args.backend == "gluon" else None
+
+    def _run():
+        for i, c in enumerate(calls):
+            attn_res_inplace(
+                prefix,
+                deltas[i],
+                blocks,
+                c["norm_weight"],
+                c["qk_weight"],
+                c["output_norm_weight"],
+                c["n"],
+                c["block_write_idx"],
+                c["eps"],
+                c["output_norm_eps"],
+                quant_dtype=c["quant_dtype"],
+                store_prefix=c["store_prefix"],
+                schedule=sched,
+                call_idx=i,
+                backend=args.backend,
+            )
+
+    if mode == "graph":
+        return triton.testing.do_bench_cudagraph(_run)
+    return triton.testing.do_bench(_run)
+
+
 def bench_attn_res_fn(N, D, L, layout, metric, args):
+    if args.op == "inplace":
+        return _bench_inplace_forward(N, layout, args)
     dtype = arg_to_torch_dtype[args.dtype]
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
@@ -159,6 +202,7 @@ def bench_attn_res_fn(N, D, L, layout, metric, args):
                 output_rms_eps=args.out_eps,
                 scale=args.scale,
                 close_block=args.close_block,
+                backend=args.backend,
             )
 
         ms = bencher.bench(_run)
@@ -178,6 +222,7 @@ def bench_attn_res_fn(N, D, L, layout, metric, args):
                 args.eps,
                 args.scale,
                 layout=layout,
+                backend=args.backend,
             )
 
         ms = bencher.bench(_run)
@@ -192,9 +237,13 @@ def bench_attn_res_fn(N, D, L, layout, metric, args):
 def run_benchmark(args):
     if args.op == "gate":
         layouts = ("packed",)  # the gate is packed-only
+    elif args.op == "inplace":
+        layouts = ("graph", "eager")  # GPU time, and time with the host launch cost
     else:
         layouts = _LAYOUTS if args.layout == "all" else (args.layout,)
     metrics = ("time", "bandwidth") if args.metric == "all" else (args.metric,)
+    if args.op == "inplace":
+        metrics = ("time",)
     line_vals = [f"{layout}_{metric}" for metric in metrics for layout in layouts]
 
     benchmark = triton.testing.Benchmark(
@@ -207,7 +256,9 @@ def run_benchmark(args):
             : len(line_vals)
         ],
         ylabel="",
-        plot_name=get_caller_name_no_ext() + f"_{args.op}_{args.dtype}",
+        plot_name=get_caller_name_no_ext()
+        + f"_{args.op}_{args.dtype}"
+        + ("" if args.backend == "triton" else f"_{args.backend}"),
         args={},
     )
 
@@ -228,8 +279,11 @@ def parse_args():
         "--op",
         type=str,
         default="fwd",
-        choices=["fwd", "gate"],
-        help="attn_res_fwd (both layouts) or attn_res_gate (packed, inference)",
+        choices=["fwd", "gate", "inplace"],
+        help=(
+            "attn_res_fwd (both layouts), attn_res_gate (packed, inference), or "
+            "inplace (a 187-call attn_res_inplace forward, ms per forward)"
+        ),
     )
     parser.add_argument(
         "--add-hidden",
@@ -303,6 +357,8 @@ def parse_args():
 
 def main():
     args = parse_args()
+    # --backend auto: the gfx1250 Gluon kernels where they exist, else Triton
+    args.backend = args.backend or ("gluon" if get_arch() == "gfx1250" else "triton")
     if args.print_vgpr:
         print("Retrieving VGPR usage for attn_res Triton kernels...")
         print_vgpr(lambda: run_benchmark(args), get_caller_name_no_ext())

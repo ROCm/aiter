@@ -37,6 +37,7 @@ RMSNorm can also emit a per-token FP8 activation directly (``out_quant_dtype``),
 which is what lets several consumers of the same normed row share one quant.
 """
 
+import functools
 import logging
 import os
 from collections.abc import Sequence
@@ -93,6 +94,7 @@ _LAUNCH_CACHE: dict = {}
 _MAX_INT32 = 2**31 - 1
 
 
+@functools.cache
 def _gluon_attn_res(backend: str):
     """The gfx1250 Gluon module for backend="gluon" on gfx1250, else None (Triton)."""
     if backend not in ("triton", "gluon"):
@@ -417,11 +419,13 @@ elif tuple(attnres_fwd_kernel.arg_names) != _KERNEL_ARG_ORDER:
     )
 
 
-def _assert_launch_cache_key(cached, grid_n: int, kwargs: dict) -> None:
+def _assert_launch_cache_key(
+    cached, grid_n: int, kwargs: dict, kernel=attnres_fwd_kernel
+) -> None:
     # warmup() resolves the kernel through Triton's own specialization and cache
     # without launching, so it answers exactly the question the key has to get
     # right: would Triton have picked this same CompiledKernel?
-    resolved = attnres_fwd_kernel.warmup(grid=(grid_n,), **kwargs)
+    resolved = kernel.warmup(grid=(grid_n,), **kwargs)
     if resolved is not cached:
         raise AssertionError(
             "attn_res launch cache returned a different kernel than Triton would "
@@ -441,11 +445,18 @@ def _launch_hooks_idle() -> bool:
     return not getattr(exit_, "calls", exit_)
 
 
-def _launch_attn_res(key, grid_n: int, argv: tuple, tune_kwargs: dict) -> None:
-    """Launch attnres_fwd_kernel, reusing the resolved kernel when we can.
+def _launch_attn_res(
+    key,
+    grid_n: int,
+    argv: tuple,
+    tune_kwargs: dict,
+    kernel=attnres_fwd_kernel,
+    arg_names=_KERNEL_ARG_ORDER,
+) -> None:
+    """Launch ``kernel`` (argv in ``arg_names`` order), reusing the resolved kernel.
 
     ``key`` is None when the cache is off, in which case this is just the plain
-    ``attnres_fwd_kernel[grid](...)`` call. The fast path mirrors the tail of
+    ``kernel[grid](...)`` call. The fast path mirrors the tail of
     JITFunction.run; it is skipped whenever a launch hook is installed, since
     those need the launch metadata that only the full path builds.
     """
@@ -456,7 +467,7 @@ def _launch_attn_res(key, grid_n: int, argv: tuple, tune_kwargs: dict) -> None:
         if cached is not None:
             if _LAUNCH_CACHE_VERIFY:
                 _assert_launch_cache_key(
-                    cached, grid_n, dict(zip(_KERNEL_ARG_ORDER, argv), **tune_kwargs)
+                    cached, grid_n, dict(zip(arg_names, argv), **tune_kwargs), kernel
                 )
             try:
                 cached.run(
@@ -488,14 +499,14 @@ def _launch_attn_res(key, grid_n: int, argv: tuple, tune_kwargs: dict) -> None:
     else:
         device = None
 
-    kwargs = dict(zip(_KERNEL_ARG_ORDER, argv))
-    if ATTN_RES_TRITON_AUTOTUNE:
+    kwargs = dict(zip(arg_names, argv))
+    if ATTN_RES_TRITON_AUTOTUNE and kernel is attnres_fwd_kernel:
         del kwargs["BL"]  # supplied by the autotuner's config search
-    kernel = attnres_fwd_kernel[(grid_n,)](**kwargs, **tune_kwargs)
+    compiled = kernel[(grid_n,)](**kwargs, **tune_kwargs)
     if key is not None:
         if device is None:
             device = driver.active.get_current_device()
-        _LAUNCH_CACHE.setdefault(device, {})[key] = kernel
+        _LAUNCH_CACHE.setdefault(device, {})[key] = compiled
 
 
 def _build_ptr_table(tensors: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:

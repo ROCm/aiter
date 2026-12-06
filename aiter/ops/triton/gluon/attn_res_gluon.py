@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
+
 import torch
 import triton
 
@@ -9,6 +11,7 @@ from aiter.ops.triton._gluon_kernels.gfx1250.fusions.attn_res import (
     _attn_res_kernel,
     _attn_res_produce_kernel,
 )
+from aiter.ops.triton.fusions import attn_res as _ar
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
     resolve_config_dir,
@@ -16,10 +19,35 @@ from aiter.ops.triton.utils.config_utils import (
 )
 
 
-def _config(key, T=0, residual_added=False):
-    cfg = load_config_json(
+@functools.cache
+def _table():
+    """The launch table, resolved and loaded once per process."""
+    return load_config_json(
         f"{resolve_config_dir('fusions', 'ATTN_RES', backend='gluon')}/DEFAULT.json"
     )
+
+
+def _launch(kernel, grid, num_warps, *args, **constexprs):
+    """kernel[(grid,)](*args, **constexprs) through the Triton path's launch cache."""
+    argv = args + tuple(constexprs[n] for n in kernel.arg_names[len(args) :])
+    key = None
+    if _ar._LAUNCH_CACHE_ENABLED:
+        # What Triton specializes on: tensor specs, T as an int spec, the rest by value.
+        key = (kernel, num_warps) + tuple(
+            (
+                _ar._tensor_spec(v)
+                if isinstance(v, torch.Tensor)
+                else _ar._int_spec(v) if n == "T" else v
+            )
+            for n, v in zip(kernel.arg_names, argv)
+        )
+    _ar._launch_attn_res(
+        key, grid, argv, {"num_warps": num_warps}, kernel, kernel.arg_names
+    )
+
+
+def _config(key, T=0, residual_added=False):
+    cfg = _table()
     if key == "ahead_k":
         return cfg[key]
     kind = (
@@ -191,7 +219,10 @@ def attn_res_produce(
     cus = torch.cuda.get_device_properties(prefix.device).multi_processor_count
     ks = launch.get("ks", 1) if T * launch.get("ks", 1) <= cus else 1
     grid = min(T, cpc * cus) * ks
-    _attn_res_produce_kernel[(grid,)](
+    _launch(
+        _attn_res_produce_kernel,
+        grid,
+        num_warps,
         prefix,
         delta,
         blocks,
@@ -232,7 +263,6 @@ def attn_res_produce(
         EARLY=launch.get("early", 0),
         UB=launch["ub"],
         KSPLIT=ks,
-        num_warps=num_warps,
     )
     res = (out,) if scale is None else (out, scale)
     return res + ((mix, stats) if ahead else ())
@@ -288,7 +318,10 @@ def attn_res_consume(
     grid = min(
         T, cpc * torch.cuda.get_device_properties(prefix.device).multi_processor_count
     )
-    _attn_res_consume_kernel[(grid,)](
+    _launch(
+        _attn_res_consume_kernel,
+        grid,
+        num_warps,
         prefix,
         delta,
         blocks,
@@ -323,7 +356,6 @@ def attn_res_consume(
         NSLOT=nslot,
         PBD=pbd,
         NUM_WARPS=num_warps,
-        num_warps=num_warps,
     )
     return out if scale is None else (out, scale)
 
@@ -408,7 +440,10 @@ def attn_res(
     grid = min(
         T, cpc * torch.cuda.get_device_properties(prefix.device).multi_processor_count
     )
-    _attn_res_kernel[(grid,)](
+    _launch(
+        _attn_res_kernel,
+        grid,
+        num_warps,
         prefix,
         delta,
         blocks,
@@ -443,7 +478,6 @@ def attn_res(
         NUM_WARPS=num_warps,
         EARLY=early,
         UB=ub,
-        num_warps=num_warps,
     )
     return out if scale is None else (out, scale)
 
