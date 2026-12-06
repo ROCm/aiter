@@ -58,6 +58,11 @@ skip_tests=(
     "op_tests/multigpu_tests/test_mori_all2all.py"
     # runs as its own CI step before this suite ("Mori smoke test" in aiter-test.yaml)
     "op_tests/multigpu_tests/test_mori_smoke.py"
+    # torchrun CLI test with a required --check {draft,tables} argument; run manually, e.g.
+    # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check draft
+    "op_tests/multigpu_tests/test_mega_moe_v41.py"
+    # benchmark CLI with required --capture DIR --out FILE (captured M3.1 routing); run manually
+    "op_tests/multigpu_tests/bench_mega_moe_m31.py"
     "op_tests/multigpu_tests/test_fused_ar_rms.py"
     "op_tests/multigpu_tests/triton_test/test_reduce_scatter_all_gather.py"
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
@@ -104,7 +109,7 @@ for file in "${sharded_files[@]}"; do
     # batch gate so they exercise the persistent kernel at every batch size.
     test_cmd=(timeout 60m python3 "$file")
     case "$file" in
-        op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxfp4_moe_past_4gib.py)
+        op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxfp4_moe_past_4gib.py|op_tests/test_flydsl_mxmoe_gemm1_bf16q.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_gemm_a8w8.py)

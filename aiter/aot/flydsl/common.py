@@ -648,16 +648,8 @@ def run_jobs_parallel(
 
 
 # The FlyDSL AOT modules setup.py runs, each replaying the runtime of its ops.
-AOT_MODULES = (
-    "aiter.aot.flydsl.gemm",
-    "aiter.aot.flydsl.conv",
-    "aiter.aot.flydsl.chunk_gdn_h",
-    "aiter.aot.flydsl.gdn_fused_prefill",
-    "aiter.aot.flydsl.fmha_fp8",
-    "aiter.aot.flydsl.qkv_front",
-    "aiter.aot.flydsl.pa_decode_plan",
-    "aiter.aot.flydsl.unified_attention",
-)
+AOT_MODULES = ("aiter.aot.flydsl.gemm",)
+# The other replay modules run at first use: ``sources.WARM_UP_MODULES``.
 
 
 STRICT_ERRATA_TABLES = frozenset(
