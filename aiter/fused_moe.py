@@ -2926,7 +2926,11 @@ def get_2stage_cfgs(
                 f"separated weight layout; gate_mode={gate_mode.value!r} "
                 "is not supported."
             )
-        _RELU2_SUPPORTED_QUANT_TYPES = (QuantType.No, QuantType.per_1x32)
+        _RELU2_SUPPORTED_QUANT_TYPES = (
+            QuantType.No,
+            QuantType.per_1x32,
+            QuantType.per_Tensor,
+        )
         if q_type not in _RELU2_SUPPORTED_QUANT_TYPES:
             raise NotImplementedError(
                 "ActivationType.Relu2 only supports q_type in "
@@ -2963,6 +2967,14 @@ def get_2stage_cfgs(
                     "ActivationType.Relu2 CK-Tile path (q_type=per_1x32, "
                     "q_dtype_w=fp4x2) has no validated kernel instance for this "
                     f"configuration: {', '.join(_unsupported_reasons)}."
+                )
+        elif q_type == QuantType.per_Tensor:
+            _gfx = get_gfx_runtime()
+            if _gfx != "gfx950":
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) is "
+                    f"only validated on gfx950; current arch={_gfx!r} has no "
+                    "validated ReLU2 per-tensor FP8 kernel instance."
                 )
     # Configs are keyed on (gfx, cu_num, ...) so archs that share a cu_num
     # (e.g. gfx950 vs gfx1250, both report 256 CU) don't collide. Legacy CSVs
