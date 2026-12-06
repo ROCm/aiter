@@ -70,9 +70,11 @@ SCAN_ARCHS = ("gfx1250",)
 # fits, a shuffled-weight (bpreshuffle) BF16 GEMM has no default backend
 # below the smallest M its shape is tuned at, and an OPUS row writes BF16
 # only, so the FP16 output a blockscale replay also asks for (``_variants``)
-# is refused where the lookup pads M up to such a row: a warm-up visits
-# those sizes too (``probe_jobs``), and must not fail for them. The sizes an
-# error quotes may be masked (``N``) by the time it is compared.
+# is refused where the lookup pads M up to such a row. Only a replay that
+# visits the sizes rows of other backends serve meets that one
+# (``probe_jobs``: a warm-up of a shape with rows of both, or of a whole
+# table), and must not fail for it. The sizes an error quotes may be masked
+# (``N``) by the time it is compared.
 REFUSALS = (
     r"^RuntimeError: gemm_a\w+_blockscale_abpreshuffle: no FlyDSL config for M=",
     r"^AssertionError: no solution for M=\w+ N=\w+ K=\w+ .*bpreshuffle=True$",
@@ -315,9 +317,6 @@ class Table:
     all_rows: bool = False
     # Some tables select by kernelName rather than a libtype column.
     kernel_prefix: str = ""
-    # Whether a replay of the table's entry reaches its FlyDSL kernels, so
-    # that the runtime's warm-up of a shape builds something.
-    warm_up: bool = True
 
 
 TABLES = (

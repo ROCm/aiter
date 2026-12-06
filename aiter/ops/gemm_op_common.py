@@ -132,7 +132,6 @@ def warm_up_tuned_shape(
         arch, cu = _target_arch(), _cu_num()
         if (
             table is None
-            or not table.warm_up
             or (gfx is not None and base_gfx_arch(gfx) != base_gfx_arch(arch))
             or (cu_num is not None and int(cu_num) != cu)
             or not _has_tuned_rows(

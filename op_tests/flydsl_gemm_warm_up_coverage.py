@@ -23,10 +23,11 @@ every tuned GEMM table of the repo (``aiter/configs`` and its
    a shape selects a subset of those jobs. ``--per-shape N`` also warms N
    shapes of each CSV up one by one, each into a cache of its own, as the
    runtime does, and checks them against that cache alone.
-3. **Check** every row: the runtime's own entry is called on FakeTensors at
-   the row's M and at sizes below it that the row serves, and the AOT
-   entries it requests are named, not built (``aot_cache.requested_entries``).
-   A row is
+3. **Check** every row: the replay's caller of the table (the public entry,
+   or for ``gemm_a8w8_blockscale`` the body of the routed op) is called on
+   FakeTensors at the row's M and at sizes below it that the row serves, and
+   the AOT entries the runtime requests are named, not built
+   (``aot_cache.requested_entries``). A row is
 
    * ``hit``: it requests entries at its M, and every entry requested at
      its M and below is on disk: a launch loads it, and traces nothing;
@@ -36,22 +37,30 @@ every tuned GEMM table of the repo (``aiter/configs`` and its
      backend serves it, or the replay does not reach the kernel);
    * ``refused``: the runtime refuses the call at that M (a limit the
      replay module names in ``REFUSALS``, or ``NotImplementedError``);
-   * ``error``: anything else, and a launch that traced a kernel outside
-     the AOT cache (which every process would trace again).
+   * ``error``: anything else (also at a size below its M), and a launch
+     that traced a kernel outside the AOT cache (which every process would
+     trace again).
 
    Rows of other backends are probed below their M, where the runtime may
    fall back to a FlyDSL kernel: an entry requested there must be on disk
    too (``fallback miss``).
 
-Exit status 1 if any row is a miss or an error, a replay failed, or a table
-with a replay is switched off for warm-up; ``unreached`` and ``refused``
-rows are listed with their reasons.
+Exit status 1 if any row is a miss, an error or unreached, or a replay
+failed; ``refused`` rows are listed with their reasons, and
+``--allow-unreached`` only lists the unreached ones too (a row the runtime
+serves with another backend, e.g. a duplicate shape a faster row won).
+
+This checks the replay against the cache it fills. That a serving process
+finds those entries is what ``op_tests/flydsl_gemm_warm_up_first_call.py``
+measures on a device.
 
 Usage (from the repo root; no GPU needed, the GPUs are hidden)::
 
     python op_tests/flydsl_gemm_warm_up_coverage.py --arch gfx950 gfx942
     python op_tests/flydsl_gemm_warm_up_coverage.py --arch gfx950 \\
         --tables a8w8_blockscale_tuned_gemm --per-shape 3 --report out.json
+    # the merged tables the runtime's lookups read, not each CSV on its own
+    python op_tests/flydsl_gemm_warm_up_coverage.py --arch gfx950 --merged
 """
 
 from __future__ import annotations
@@ -69,7 +78,6 @@ import time
 from collections import Counter
 from pathlib import Path
 
-_REPO = Path(__file__).resolve().parents[1]
 _MODULE = "aiter.aot.flydsl.gemm"
 _VERDICTS = ("hit", "miss", "unreached", "refused", "error")
 _MAX_EXAMPLES = 3
@@ -80,10 +88,17 @@ def _rows(path: str) -> list[dict]:
         return list(csv.DictReader(line for line in f if not line.startswith("#")))
 
 
+def _configs() -> Path:
+    """The tables of the aiter that is imported, whose replay is checked."""
+    import aiter
+
+    return Path(aiter.__file__).resolve().parent / "configs"
+
+
 def _tuned_gemm_csvs() -> list[str]:
-    """Every tuned GEMM table of the repo: the merged-table sources under
+    """Every tuned GEMM table of the package: the merged-table sources under
     ``aiter/configs`` and the per-model ones."""
-    configs = _REPO / "aiter" / "configs"
+    configs = _configs()
     found = []
     for path in sorted(
         glob.glob(str(configs / "*.csv")) + glob.glob(str(configs / "model_configs/*"))
@@ -223,7 +238,7 @@ def _check_batch(jobs: list[dict], kernel_name: str) -> dict:
             "shape": module.describe(job),
             "probe_only": bool(job.get("probe_only")),
         }
-        missing, notes = [], []
+        missing, notes, failed_below = [], [], []
         own = None
         traces = _trace_count[0]
         with replay._entry_identifier(module, job) as identify:
@@ -234,7 +249,11 @@ def _check_batch(jobs: list[dict], kernel_name: str) -> dict:
                     own = found
                 if not isinstance(found, frozenset):
                     if size != job["m"]:
-                        notes.append(f"M={size}: {': '.join(found)}")
+                        reason = ": ".join(found)
+                        refused = found[0] == "NotImplementedError"
+                        if not (refused or replay._refused(module, reason)):
+                            failed_below.append(f"M={size}: {reason}")
+                        notes.append(f"M={size}: {reason}")
                     continue
                 missing += [
                     f"M={size} {name}/{digest}"
@@ -245,6 +264,9 @@ def _check_batch(jobs: list[dict], kernel_name: str) -> dict:
         if traced:
             verdict = "error"
             notes.append(f"{traced} trace(s) of a kernel outside the AOT cache")
+        elif failed_below:
+            # As in a replay: a size the runtime does not refuse must not fail.
+            verdict = "error"
         elif missing:
             verdict = "miss"
         elif result["probe_only"]:
@@ -405,6 +427,17 @@ def main() -> int:
         help="also warm N shapes of each CSV up one by one, as the runtime does",
     )
     parser.add_argument("--jobs", type=int, help="worker processes of a replay")
+    parser.add_argument(
+        "--merged",
+        action="store_true",
+        help="check the merged tables the runtime's lookups read "
+        "(gemm.DEFAULT_CSVS), instead of each CSV of the package on its own",
+    )
+    parser.add_argument(
+        "--allow-unreached",
+        action="store_true",
+        help="list the FlyDSL rows that request no entry without failing",
+    )
     parser.add_argument("--report", help="write the results here as JSON")
     parser.add_argument("--_check", nargs="+", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -415,7 +448,6 @@ def main() -> int:
 
     # The lists and the replay commands need no device: import aiter light.
     os.environ.setdefault("AITER_AOT_IMPORT", "1")
-    sys.path.append(str(_REPO))  # after PYTHONPATH and an installed aiter
     import logging
 
     from aiter.aot.flydsl import gemm
@@ -425,21 +457,19 @@ def main() -> int:
     root = Path(args.cache_dir or tempfile.mkdtemp(prefix="gemm_warm_up_coverage_"))
     report: dict = {"cache_dir": str(root), "tables": [], "no_replay": []}
     failed = False
-    switched_off = [table.name for table in gemm.TABLES if not table.warm_up]
-    if switched_off:
-        failed = True
-        print(f"[FAIL] tables with warm_up=False: {switched_off}")
-    report["warm_up_false"] = switched_off
-
+    repo = _configs().parents[1]
     csvs = [
         path
-        for path in _tuned_gemm_csvs()
-        if not args.tables
-        or any(name in os.path.basename(path) for name in args.tables)
+        for path in (gemm.DEFAULT_CSVS if args.merged else _tuned_gemm_csvs())
+        if os.path.isfile(path)
+        and (
+            not args.tables
+            or any(name in os.path.basename(path) for name in args.tables)
+        )
     ]
     print(f"{len(csvs)} tuned GEMM CSVs; cache directory {root}\n")
     for path in csvs:
-        rel = os.path.relpath(path, _REPO)
+        rel = path if args.merged else os.path.relpath(path, repo)
         rows = _rows(path)
         table = _replay_table(path)
         if table is None:
@@ -492,22 +522,37 @@ def main() -> int:
             bad = (
                 entry["miss"]
                 or entry["error"]
+                or (entry["unreached"] and not args.allow_unreached)
                 or entry["fallback_miss"]
                 or any(build["outcome"] != "warmed up" for build in builds)
                 or any(
-                    shape["miss"] or shape["error"] or shape["outcome"] != "warmed up"
+                    shape["miss"]
+                    or shape["error"]
+                    or (shape["unreached"] and not args.allow_unreached)
+                    or shape["fallback_miss"]
+                    or shape["outcome"] != "warmed up"
                     for shape in entry.get("per_shape", ())
                 )
             )
             failed |= bool(bad)
             report["tables"].append(entry)
             _print(entry, bad)
+    totals: Counter = Counter()
+    for entry in report["tables"]:
+        for key in ("jobs", *_VERDICTS, "fallback_miss"):
+            totals[key] += entry.get(key, 0)
+    report["totals"] = dict(totals)
+    report["failed"] = failed
     if args.report:
         with open(args.report, "w") as f:
             json.dump(report, f, indent=1)
     if not args.keep and not args.cache_dir:
         shutil.rmtree(root, ignore_errors=True)
-    print("\nFAILED" if failed else "\nOK: every tuned GEMM row hits after its warm-up")
+    print(
+        f"\n{'FAILED' if failed else 'OK'}: "
+        + " ".join(f"{key}={totals[key]}" for key in ("jobs", *_VERDICTS))
+        + f" fallback_miss={totals['fallback_miss']}"
+    )
     return 1 if failed else 0
 
 

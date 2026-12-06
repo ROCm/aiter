@@ -2285,8 +2285,8 @@ def test_the_blockscale_replay_calls_the_op_s_body_not_its_routed_op():
     contract = plugin._routed_ops["gemm_a8w8_blockscale"].contract
     assert str(inspect.signature(native)) == str(contract)
     assert "_gemm_a8w8_blockscale_native(" in inspect.getsource(gemm._a8w8_blockscale)
-    # No table's replay is known not to reach its kernels.
-    assert all(table.warm_up for table in gemm.TABLES)
+    # No table is left out of the warm-up any more: the switch is gone.
+    assert not hasattr(gemm.TABLES[0], "warm_up")
 
 
 def test_a_batched_shape_warms_up_for_rows_of_any_backend(shape_env, tmp_path):
@@ -2701,3 +2701,49 @@ def test_the_gemm_refusals_match_an_error_with_its_sizes_masked_too(reason):
     assert replay._refused(gemm, reason)
     assert replay._refused(gemm, re.sub(r"\d+", "N", reason))
     assert not replay._refused(gemm, "ValueError: OPUS kid 12 is unknown")
+
+
+def test_a_table_warmed_up_at_once_starts_no_replay_for_its_shapes(shape_env):
+    """A shape's replay is a process that imports aiter: a server warms its
+    tables up while it starts, in one replay each, and the lookups of a
+    table warmed up so find its stamp."""
+    from aiter.ops import gemm_op_common
+    from aiter.ops.flydsl import aot_warm_up
+
+    outcomes = aot_warm_up.warm_up_tuned_tables([shape_env.table])
+    assert outcomes == {shape_env.table: aot_warm_up.WARMED_UP}
+    [(command, _env)] = shape_env.commands
+    argv = command[command.index(_GEMM) + 1 :]
+    assert argv == ["--arch", "gfx950", "--csv", shape_env.table] + [
+        "--entries-only",
+        "--cu-num",
+        "256",
+    ]
+    for process in range(2):  # this process, and one started later
+        gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128)
+        gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 256)
+        warmed = aot_warm_up.warm_up_shape(_GEMM, shape_env.table, n=64, k=128)
+        assert warmed == aot_warm_up.ALREADY_WARMED_UP
+        assert len(shape_env.commands) == 1
+        shape_env.new_process()
+    assert aot_warm_up.warm_up_tuned_tables([shape_env.table]) == {
+        shape_env.table: aot_warm_up.ALREADY_WARMED_UP
+    }
+    # An edited table has another stamp: its shapes warm up on their own.
+    shape_env.path.write_text("gfx,cu_num,M,N,K,libtype\ngfx950,256,2,64,128,flydsl\n")
+    shape_env.new_process()
+    gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128)
+    assert len(shape_env.commands) == 2
+    assert "--only" in shape_env.commands[-1][0]
+
+
+def test_a_table_whose_replay_failed_leaves_its_shapes_to_warm_up(shape_env):
+    from aiter.ops import gemm_op_common
+    from aiter.ops.flydsl import aot_warm_up
+
+    shape_env.returncode = 1
+    outcomes = aot_warm_up.warm_up_tuned_tables([shape_env.table])
+    assert outcomes == {shape_env.table: aot_warm_up.FAILED}
+    shape_env.returncode = 0
+    gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128)
+    assert len(shape_env.commands) == 2 and "--only" in shape_env.commands[-1][0]

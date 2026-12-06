@@ -6,8 +6,9 @@
 A build prebuilds the MoE and MegaMoE tables only. The replay modules of the
 ops without a tuned shape to warm up by (``WARM_UP_MODULES`` in
 ``aiter/aot/flydsl/sources.py``: the planner, GDN, conv, FP8 attention, QKV
-front and unified attention) run at first use instead: the first launch of a process that finds no entry on disk
-for a cache one of them fills runs that module's replay for this GPU's arch
+front and unified attention) run at first use instead: the first launch of a
+process that finds no entry on disk for a cache one of them fills runs that
+module's replay for this GPU's arch
 and CU count, in a process of its own::
 
     python -m aiter.aot.flydsl.<module> --arch <gfx> [--csv <table>] \\
@@ -51,6 +52,15 @@ workers, half of the CPUs and at most 64
 (``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count): it runs beside a
 process that serves, and a shape has some tens of kernels. A process that
 waits for another's replay goes on as soon as its own shape is stamped.
+
+A shape's replay is a process of its own, which imports aiter before it
+builds anything: some ten seconds a shape, one shape after another, also
+where every entry is on disk already. :func:`warm_up_tuned_tables` warms
+every shape of the tuned GEMM tables up in one replay per table instead
+(``python -m aiter.ops.flydsl.aot_warm_up --tuned-gemm [table ...]`` from a
+shell), for a server to call while it starts, with ``AITER_CONFIG_GEMM_*``
+naming its model's tables: the lookups of a table warmed up so start no
+replay of their own.
 
 ``--entries-only`` builds what a build's replay builds (and, for a GEMM
 shape, what the M that rows of other backends serve fall back to), but tells
@@ -266,7 +276,9 @@ def warm_up_shape(module_name: str, csv_path: str, **cells) -> str | None:
     asks for: ``n``, ``k`` and the table's other key columns), at every tuned
     M, for the current GPU's arch and CU count, as a module's warm-up does:
     those name the directory the entries are filed in. Once per process and
-    shape. ``module_name`` is the replay module of the table. Returns as
+    shape. Without ``cells``, every row of the table for the device, in one
+    replay: its shapes then start none (:func:`warm_up_tuned_tables`).
+    ``module_name`` is the replay module of the table. Returns as
     :func:`warm_up_module` does."""
     if not enabled():
         return OFF
@@ -296,7 +308,7 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
 
     from .aot_cache import _cu_num, _target_arch
 
-    what = " ".join(f"{name}={value}" for name, value in shape)
+    what = " ".join(f"{name}={value}" for name, value in shape) or csv_path
     if fly_env.compile.compile_only:
         return None
     if not os.path.isfile(csv_path):
@@ -307,7 +319,11 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
     if cu <= 0:
         return _skipped(what, "the device's CU count is unknown", logging.INFO)
     only = tuple(f"{name}={value}" for name, value in shape)
-    stamp = _stamp(module_name, (csv_path,), [arch, f"cu_num={cu}", *only], False)
+    target = [arch, f"cu_num={cu}"]
+    # A replay of the whole table for the device built this shape too.
+    if shape and _stamp(module_name, (csv_path,), target, False).exists():
+        return ALREADY_WARMED_UP
+    stamp = _stamp(module_name, (csv_path,), [*target, *only], False)
     stamped = _stamped(stamp)
     if stamped:
         return stamped
@@ -324,9 +340,11 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
         return _skipped(
             what,
             f"{stamp.parent} cannot be written: no tuned shape is warmed up "
-            f"in it. Launches load the entries it holds and trace on the JIT "
-            f"path for the others; point AITER_FLYDSL_AOT_CACHE_DIR at a "
-            f"writable directory to build them once",
+            f"in it. Launches load the entries it holds; every process "
+            f"traces the others on the JIT path. To build them once, point "
+            f"AITER_FLYDSL_AOT_CACHE_DIR at a writable directory, or build "
+            f"the image with AITER_FLYDSL_AOT_PREBUILD_GEMM=1 (and run it "
+            f"with AITER_FLYDSL_AOT_WARM_UP=0)",
             logging.WARNING if first else logging.DEBUG,
         )
     # The lock of every warm-up of this cache directory (``_warm_up``): one
@@ -370,6 +388,22 @@ def warm_up_all(names=None) -> dict:
     from aiter.aot.flydsl.sources import WARM_UP_MODULES
 
     return {name: warm_up_module(name) for name in names or WARM_UP_MODULES}
+
+
+def warm_up_tuned_tables(csv_paths=None) -> dict:
+    """Warm every tuned shape of the GEMM tables up for the current GPU now,
+    one replay per table, rather than a replay per shape at the shape's first
+    lookup: for a server to call while it starts. ``csv_paths`` are the
+    tables to warm up, by default those the runtime's lookups read (the
+    merged table of every model, unless ``AITER_CONFIG_GEMM_*`` names a
+    model's own: naming them here merges them). Returns what each table came
+    to, by path (:func:`warm_up_module`). A lookup of a table warmed up so
+    starts no replay; one of an edited table, or of another device, still
+    warms its own shape up."""
+    from aiter.aot.flydsl import gemm
+
+    paths = list(gemm.DEFAULT_CSVS) if csv_paths is None else list(csv_paths)
+    return {path: warm_up_shape("aiter.aot.flydsl.gemm", path) for path in paths}
 
 
 def _warm_up(name: str) -> str | None:
@@ -597,8 +631,21 @@ def main() -> None:
         metavar="module",
         help=f"default: all of {', '.join(WARM_UP_MODULES)}",
     )
+    parser.add_argument(
+        "--tuned-gemm",
+        nargs="*",
+        metavar="CSV",
+        help="warm every shape of the tuned GEMM tables up (these files; by "
+        "default the tables the runtime reads), one replay per table; "
+        "without a module name, only those",
+    )
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    outcomes = warm_up_all(parser.parse_args().modules)
+    args = parser.parse_args()
+    outcomes = {}
+    if args.modules or args.tuned_gemm is None:
+        outcomes.update(warm_up_all(args.modules))
+    if args.tuned_gemm is not None:
+        outcomes.update(warm_up_tuned_tables(args.tuned_gemm or None))
     for name, outcome in outcomes.items():
         print(f"{name}: {outcome or 'not settled (COMPILE_ONLY)'}")
     ready = {WARMED_UP, ALREADY_WARMED_UP, NO_JOB}
