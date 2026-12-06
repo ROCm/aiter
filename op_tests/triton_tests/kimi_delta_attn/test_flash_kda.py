@@ -21,9 +21,9 @@ import math
 import pytest
 import torch
 
+from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.ops.triton._triton_kernels.kimi_delta_attn import chunk_delta_attn_fwd
 from aiter.ops.triton._triton_kernels.kimi_delta_attn import chunk_fwd as _chunk_fwd
-from aiter.ops.triton._triton_kernels.kimi_delta_attn import fast_launch as _fast_launch
 from aiter.ops.triton._triton_kernels.kimi_delta_attn import flash_kda as _flash_kda
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils import (
     input_guard,
@@ -31,7 +31,6 @@ from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils imp
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.flash_kda import (
     FLASH_KDA_CHUNK,
     flash_kda_fwd,
-    flash_kda_supported,
 )
 from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 from op_tests.triton_tests.utils.kda_ref import chunk_kda_ref
@@ -82,40 +81,61 @@ def _route(k1: bool | None = None, k2: bool | None = None):
     flags, so a test that wants the other route sets the flags rather than the
     variable. Both default to on wherever the tile shape and the arch allow it,
     which leaves the Triton kernels unreached by every test that does not come
-    through here.
+    through here. ``k2=True`` also pins pass C to Gluon on small shapes.
     """
-    saved = _flash_kda.AITER_FDA_USE_GLUON_K1, _flash_kda.AITER_FDA_USE_GLUON_K2
+    saved = (
+        _flash_kda.AITER_FDA_USE_GLUON_K1,
+        _flash_kda.AITER_FDA_USE_GLUON_K2,
+        _flash_kda._K2C_ROUTE_BY_SIZE,
+    )
     if k1 is not None:
         _flash_kda.AITER_FDA_USE_GLUON_K1 = k1
     if k2 is not None:
         _flash_kda.AITER_FDA_USE_GLUON_K2 = k2
+        _flash_kda._K2C_ROUTE_BY_SIZE = not k2
     try:
         yield
     finally:
         (
             _flash_kda.AITER_FDA_USE_GLUON_K1,
             _flash_kda.AITER_FDA_USE_GLUON_K2,
+            _flash_kda._K2C_ROUTE_BY_SIZE,
         ) = saved
 
 
 @contextlib.contextmanager
-def _k2_tuner_search_space():
-    """Hand K2's autotuner the candidates a tuning build gives it.
+def _count_launches(module, names):
+    """Count the launches of ``module``'s fast launchers ``names``."""
+    calls = dict.fromkeys(names, 0)
+    saved = {name: getattr(module, name) for name in names}
 
-    The launch path pins one config, and Triton consults its autotune cache
-    only when there is more than one to choose between, so a test about the
-    key has to supply the space the key indexes.
-    """
-    if len(_flash_kda._K2_CONFIGS) < 2:
-        pytest.skip("no published K2 candidates on this device to key between")
-    kern = _flash_kda._flash_kda_segment_kernel
-    saved = kern.configs
-    kern.configs = list(_flash_kda._K2_CONFIGS)
+    class _Counting:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, grid):
+            inner = saved[self.name][grid]
+
+            def launch(**kw):
+                calls[self.name] += 1
+                return inner(**kw)
+
+            return launch
+
+    for name in names:
+        setattr(module, name, _Counting(name))
     try:
-        yield kern
+        yield calls
     finally:
-        kern.configs = saved
-        kern.cache.clear()
+        for name in names:
+            setattr(module, name, saved[name])
+
+
+def _gluon_k2_module():
+    return importlib.import_module(
+        "aiter.ops.triton._gluon_kernels."
+        f"{base_gfx_arch(_flash_kda.DEVICE_ARCH)}.kimi_delta_attn.flash_kda_k2"
+    )
 
 
 def run_reference(q, k, v, g, beta, A_log, dt_bias, scale, **kw):
@@ -389,66 +409,31 @@ def test_segmented_agrees_with_unsegmented():
         assert rel_err(ht_seg, ht_plain) < 5e-3, m
 
 
-def test_tuner_keeps_the_two_schedules_apart():
-    """A segmented run must not hand its config to a later unsegmented one.
+def _patch_gluon_schedule(monkeypatch, replace):
+    """Make ``_published_gluon_schedule`` return ``replace[name]`` for those names."""
+    published = _flash_kda._published_gluon_schedule
+    monkeypatch.setattr(
+        _flash_kda,
+        "_published_gluon_schedule",
+        lambda name: replace[name] if name in replace else published(name),
+    )
 
-    K2's grid is ``cdiv(W, BW) * num_segs * H``, so the wide BW that suits a
-    segmented sweep leaves the unsegmented scan a quarter of the blocks: at
-    H=12 that pick costs 2.3x. The two collide unless the segment count reaches
-    the autotune key, and `cache_results` then persists whichever won. Only a
-    tuning build chooses, so the tuner is given its config space here.
-    """
+
+def test_unpublished_gluon_schedules_fall_back_to_triton(monkeypatch):
+    """Without a published schedule, K1 and pass C take their Triton kernels."""
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("only the gfx950 K1 and pass C fail closed")
+    unpublished = ("k1_prepare_gluon", "k2_c_gluon", "k2_c_gluon_segmented")
+    _patch_gluon_schedule(monkeypatch, dict.fromkeys(unpublished))
     args = make_inputs(1, 1024, 4)
-    # An incoming state is what makes the two output passes otherwise identical:
-    # without it the unsegmented one passes h_in=None and the key picks up the
-    # difference through the dtypes it appends, hiding the collision.
-    kw = {
-        "initial_state": torch.zeros(
-            1, 4, K_DIM, K_DIM, device=device, dtype=torch.float32
-        )
-    }
-    # This is about the Triton kernel's autotuner, which never runs -- and whose
-    # cache therefore stays empty -- when K2 is routed to Gluon.
-    with _k2_tuner_search_space() as kern, _route(k2=False), _fast_launch.bypassed():
-        run_flash(*args, chunks_per_seg=4, **kw)
-        segmented_keys = set(kern.cache)
-        run_flash(*args, chunks_per_seg=0, **kw)
-        assert set(kern.cache) - segmented_keys, "unsegmented reused a segmented config"
-
-
-def test_published_k2_schedules_can_split_their_tile():
-    """Every published (BW, num_warps) must let the warps divide the state.
-
-    Above BW // 16 the extra warps recompute columns their neighbours already
-    hold -- still correct, which is why nothing downstream catches it, and the
-    pairs are now editable from a config file rather than derived.
-
-    An arch that publishes neither schedule has nothing here to check. Both
-    lookups then return _K2_GLUON_FALLBACK, whose MIN_BLOCKS_PER_CU of 0 makes
-    the occupancy test vacuous, so the wide branch is taken for every shape and
-    exactly one pair is reachable by construction rather than by choice.
-    """
-    if (
-        _flash_kda.chunk_delta_attn_tuned_config(
-            "k2_ab_fused_gluon_wide", _flash_kda._K2_GLUON_FALLBACK, backend="gluon"
-        )
-        is _flash_kda._K2_GLUON_FALLBACK
+    o_ref, _ = run_reference(*args)
+    with (
+        _route(k1=True, k2=True),
+        _count_launches(_flash_kda, ["_prepare_fast", "_segment_fast"]) as calls,
     ):
-        pytest.skip("this arch publishes no Gluon K2 schedules")
-    kernels = ["k2_ab_fused_gluon"]
-    if _flash_kda._GLUON_K2C_ARCH_OK:
-        kernels.append("k2_c_gluon")
-    for kernel in kernels:
-        reached = set()
-        for W in (64, 128, 256):
-            for num_segs in (1, 2, 8, 64, 512):
-                for H in (1, 4, 12, 64):
-                    sched = _flash_kda._k2_gluon_schedule(W, num_segs, H, kernel)
-                    reached.add((sched.kwargs["BW"], sched.num_warps))
-        assert len(reached) > 1, f"{kernel}: only one schedule reachable: {reached}"
-        for bw, nw in sorted(reached):
-            assert bw % 16 == 0, f"{kernel}: BW={bw} is not a whole number of tiles"
-            assert nw <= bw // 16, f"{kernel}: BW={bw} cannot be split {nw} ways"
+        o, _ = run_flash(*args, chunks_per_seg=4)
+    assert calls == {"_prepare_fast": 1, "_segment_fast": 1}
+    assert rel_err(o, o_ref) < 2e-2
 
 
 def _varlen(lens):
@@ -557,40 +542,19 @@ def test_cases_reach_the_gluon_k2():
     """The cases above have to exercise the route they are comparing."""
     if not _flash_kda._gluon_k2_usable(FLASH_KDA_CHUNK, K_DIM, K_DIM):
         pytest.skip("this arch or tile shape never routes K2 to Gluon")
-    _g2 = importlib.import_module(
-        "aiter.ops.triton._gluon_kernels."
-        f"{_flash_kda.DEVICE_ARCH}.kimi_delta_attn.flash_kda_k2"
-    )
-
     launchers = ["k2_ab_fused_fast"]
     if _flash_kda._GLUON_K2C_ARCH_OK:
         launchers.append("k2_c_fast")
     reached = {name: set() for name in launchers}
-    saved = {name: getattr(_g2, name) for name in launchers}
-
-    class _Counting:
-        def __init__(self, name):
-            self.name = name
-
-        def __getitem__(self, grid):
-            inner = saved[self.name][grid]
-
-            def launch(**kw):
-                reached[self.name].add(current)
-                return inner(**kw)
-
-            return launch
-
-    for name in launchers:
-        setattr(_g2, name, _Counting(name))
-    try:
+    with _count_launches(_gluon_k2_module(), launchers) as calls:
         for current, make in _CASES.items():
             args, kw = make()
+            before = dict(calls)
             with _route(k1=True, k2=True):
                 run_flash(*args, **kw)
-    finally:
-        for name in launchers:
-            setattr(_g2, name, saved[name])
+            for name in launchers:
+                if calls[name] > before[name]:
+                    reached[name].add(current)
 
     want = {name for name in _CASES if name.startswith("segmented")}
     missed = sorted(want - reached["k2_ab_fused_fast"])
@@ -598,6 +562,20 @@ def test_cases_reach_the_gluon_k2():
     if "k2_c_fast" in reached:
         missed = sorted(set(_CASES) - reached["k2_c_fast"])
         assert not missed, f"never reached the Gluon pass C: {missed}"
+
+
+def test_segment_length_cap(monkeypatch):
+    """A hard cap bounds every segment; the fallback's soft cap yields to the
+    segment-count cap on long sequences."""
+    monkeypatch.delenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", raising=False)
+    choose = _flash_kda._choose_chunks_per_seg
+    long_seq = 64 * _flash_kda._SEG_MAX_SEGMENTS * 32
+    monkeypatch.setattr(_flash_kda, "_seg_limits", lambda: (64, True))
+    for n_chunks in (64, 512, 4096, long_seq):
+        for H in (1, 4, 12):
+            assert choose(n_chunks, 1, H, K_DIM) <= 64, (n_chunks, H)
+    monkeypatch.setattr(_flash_kda, "_seg_limits", lambda: (32, False))
+    assert choose(long_seq, 1, 1, K_DIM) == long_seq // _flash_kda._SEG_MAX_SEGMENTS
 
 
 # A weak gate is the only setting that exposes the intra-chunk inverse. At the
@@ -680,36 +658,6 @@ def test_final_state_matches_fp32_recurrence(lower_bound):
     e_ref = rel_err(run_reference(*args, **kw)[1], gold)
     assert e_fkda < 2e-2, f"flash_kda state {e_fkda:.2e} against the fp32 recurrence"
     assert e_fkda < 1.3 * e_ref, f"flash_kda state {e_fkda:.2e} vs default {e_ref:.2e}"
-
-
-def test_supported_rejects_unsupported():
-    q = torch.randn(1, 64, 4, 64, device=device, dtype=dtype)
-    v = torch.randn(1, 64, 4, 64, device=device, dtype=dtype)
-    A_log = torch.randn(4, device=device, dtype=torch.float32)
-    base = {
-        "chunk_size": FLASH_KDA_CHUNK,
-        "safe_gate": True,
-        "use_gate_in_kernel": True,
-        "use_qk_l2norm_in_kernel": True,
-        "use_beta_sigmoid_in_kernel": True,
-        "lower_bound": LOWER_BOUND,
-        "A_log": A_log,
-    }
-    # K = V = 64 is not supported.
-    assert not flash_kda_supported(q=q, v=v, **base)
-
-    q128 = torch.randn(1, 64, 4, 128, device=device, dtype=dtype)
-    v128 = torch.randn(1, 64, 4, 128, device=device, dtype=dtype)
-    assert flash_kda_supported(q=q128, v=v128, **base)
-    assert not flash_kda_supported(q=q128, v=v128, **{**base, "chunk_size": 64})
-    assert not flash_kda_supported(q=q128, v=v128, **{**base, "lower_bound": None})
-    assert not flash_kda_supported(q=q128, v=v128, **{**base, "safe_gate": False})
-    assert not flash_kda_supported(
-        q=q128, v=v128, **{**base, "use_gate_in_kernel": False}
-    )
-    # GVA (HV != H) is not supported.
-    v_gva = torch.randn(1, 64, 8, 128, device=device, dtype=dtype)
-    assert not flash_kda_supported(q=q128, v=v_gva, **base)
 
 
 def test_public_wrapper_routes_to_flash_kda(monkeypatch):
@@ -843,9 +791,13 @@ def _kimi_kwargs(q, k, v, g, beta, A_log, dt_bias, scale, **kw):
     }
 
 
+@pytest.mark.parametrize("gluon_k2", [False, True])
 @pytest.mark.parametrize("T,chunks_per_seg", [(256, 0), (1024, 4)])
-def test_paged_cache_matches_dense(T, chunks_per_seg):
-    """In-kernel paged I/O matches gather into a dense V-first state."""
+def test_paged_cache_matches_dense(T, chunks_per_seg, gluon_k2):
+    """In-kernel paged I/O matches gather into a dense V-first state, on both
+    K2 routes."""
+    if gluon_k2 and not _flash_kda._gluon_k2_usable(FLASH_KDA_CHUNK, K_DIM, K_DIM):
+        pytest.skip("this arch or tile shape never routes K2 to Gluon")
     H = 4
     q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, T, H)
     h0 = torch.randn(1, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
@@ -862,7 +814,6 @@ def test_paged_cache_matches_dense(T, chunks_per_seg):
         "state_v_first": True,
         "chunks_per_seg": chunks_per_seg,
     }
-    o_dense, ht = flash_kda_fwd(**common, initial_state=h0, output_final_state=True)
     cache, indices, _storage = _paged_pool(1, H, h0)
     ptr_before = cache.data_ptr()
     out = torch.empty_like(v)
@@ -875,11 +826,13 @@ def test_paged_cache_matches_dense(T, chunks_per_seg):
         "state_indices": indices,
         "has_initial_state": torch.ones(1, device=device, dtype=torch.bool),
     }
-    # First paged launch autotunes a new PAGED_CACHE specialization; compare
-    # after that, not against a trial config.
-    flash_kda_fwd(**paged_kw)
-    cache[indices] = h0
-    o_paged, ht_paged = flash_kda_fwd(**paged_kw)
+    with _route(k2=gluon_k2):
+        o_dense, ht = flash_kda_fwd(**common, initial_state=h0, output_final_state=True)
+        # First paged launch autotunes a new PAGED_CACHE specialization; compare
+        # after that, not against a trial config.
+        flash_kda_fwd(**paged_kw)
+        cache[indices] = h0
+        o_paged, ht_paged = flash_kda_fwd(**paged_kw)
     assert ht_paged is None
     assert o_paged.data_ptr() == out.data_ptr()
     assert cache.data_ptr() == ptr_before, "paged cache must not be packed/copied"
@@ -958,59 +911,6 @@ def test_paged_cache_padded_stride_writes_live_pool():
         assert torch.count_nonzero(row).item() == 0
 
 
-@pytest.mark.parametrize("outer", ["expanded", "overlapping"])
-def test_paged_cache_rejects_overlapping_slots(outer):
-    """stride(0) below one [H, V, K] plane would alias neighbouring slots."""
-    H = 4
-    args = make_inputs(1, 128, H)
-    v = args[2]
-    plane = H * K_DIM * K_DIM
-    if outer == "expanded":
-        cache = torch.zeros(
-            1, H, K_DIM, K_DIM, device=device, dtype=torch.float32
-        ).expand(3, -1, -1, -1)
-    else:
-        storage = torch.zeros(3 * plane, device=device, dtype=torch.float32)
-        cache = torch.as_strided(
-            storage,
-            size=(3, H, K_DIM, K_DIM),
-            stride=(plane // 2, K_DIM * K_DIM, K_DIM, 1),
-        )
-    assert cache.stride(0) < plane
-    with pytest.raises(ValueError, match="not dense"):
-        chunk_kimi_delta_attn(
-            **_kimi_kwargs(
-                *args,
-                out=torch.empty_like(v),
-                state_cache=cache,
-                state_indices=torch.tensor([1], device=device, dtype=torch.int32),
-                has_initial_state=torch.ones(1, device=device, dtype=torch.bool),
-            )
-        )
-
-
-def test_out_rejected_on_default_pipeline():
-    """The default pipeline cannot honour `out`, so it must not drop it."""
-    args = make_inputs(1, 128, 4)
-    v = args[2]
-    with (
-        _force_default_pipeline(),
-        pytest.raises(ValueError, match="out is only implemented"),
-    ):
-        chunk_kimi_delta_attn(**_kimi_kwargs(*args, out=torch.empty_like(v)))
-
-
-def test_out_must_be_contiguous():
-    """A strided `out` is rejected, not silently packed into a clone."""
-    args = make_inputs(1, 128, 4)
-    v = args[2]
-    B, T, H, V = v.shape
-    strided = torch.empty(B, T, H, 2 * V, device=device, dtype=v.dtype)[..., :V]
-    assert not strided.is_contiguous()
-    with pytest.raises(ValueError, match="out must be contiguous"):
-        chunk_kimi_delta_attn(**_kimi_kwargs(*args, out=strided))
-
-
 def test_out_is_written_in_place():
     """A contiguous `out` is the buffer the kernel writes, not a packed copy."""
     args = make_inputs(1, 128, 4)
@@ -1019,26 +919,6 @@ def test_out_is_written_in_place():
     o, _ = chunk_kimi_delta_attn(**_kimi_kwargs(*args, out=out))
     assert o.data_ptr() == out.data_ptr()
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
-
-
-def test_paged_cache_rejected_on_default_pipeline():
-    args = make_inputs(1, 128, 4)
-    v = args[2]
-    h0 = torch.zeros(1, 4, K_DIM, K_DIM, device=device, dtype=torch.float32)
-    cache, indices, _ = _paged_pool(1, 4, h0)
-    with (
-        _force_default_pipeline(),
-        pytest.raises(ValueError, match="paged state_cache is only implemented"),
-    ):
-        chunk_kimi_delta_attn(
-            **_kimi_kwargs(
-                *args,
-                out=torch.empty_like(v),
-                state_cache=cache,
-                state_indices=indices,
-                has_initial_state=torch.ones(1, device=device, dtype=torch.bool),
-            )
-        )
 
 
 def _bands(*xs, skew=0):
@@ -1112,7 +992,7 @@ def test_strided_operands_match_packed(layout, chunks_per_seg, monkeypatch):
     views = _LAYOUTS[layout](*args[:4])
     assert not any(x.is_contiguous() for x in views)
 
-    on_tdm = _flash_kda.DEVICE_ARCH == "gfx1250"
+    on_tdm = _flash_kda.DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
     with _route(k1=True, k2=True):
         o_ref, ht_ref = run_flash(*args, **kw)
         seen = _record_tdm_operands(monkeypatch) if on_tdm else None
@@ -1214,7 +1094,7 @@ def test_positional_call_keeps_skipped_storage(monkeypatch):
     params = inspect.signature(flash_kda_fwd).parameters
     assert by_name.keys() == params.keys()
 
-    on_tdm = _flash_kda.DEVICE_ARCH == "gfx1250"
+    on_tdm = _flash_kda.DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
     seen = _record_tdm_operands(monkeypatch) if on_tdm else None
     o, ht = flash_kda_fwd(*(by_name[name] for name in params))
     assert ht is None

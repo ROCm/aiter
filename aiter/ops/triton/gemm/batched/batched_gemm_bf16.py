@@ -19,7 +19,10 @@ from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
 
-_GLUON_SUPPORTED_ARCHS = ("gfx1250",)
+_GLUON_SUPPORTED_ARCHS = (
+    "gfx1250",
+    "gfx1250-strict",
+)
 
 
 def _is_gluon_available():
@@ -56,7 +59,12 @@ def batched_gemm_bf16(
         XQ (torch.Tensor): Input batch with shape (B, M, K) (BF16 or FP16).
         WQ (torch.Tensor): Weight batch with shape (B, N, K), internally transposed.
         bias (Optional[torch.Tensor]): Bias batch with shape (B, 1, N).
-        dtype (Optional[torch.dtype]): Output datatype (BF16 or FP16).
+        dtype (Optional[torch.dtype]): Output datatype (BF16, FP16, or FP8
+            float8_e4m3fn, float8_e4m3fnuz, float8_e5m2, float8_e5m2fnuz).
+            FP8 is written with no extra output scale. The Triton epilogue
+            casts the fp32 accumulator directly; the gfx1250 gluon epilogue
+            rounds through bf16 first. The caller keeps values inside the
+            chosen FP8 finite range.
         splitK (Optional[int]): Not supported. Must be None.
         YQ (Optional[torch.Tensor]): Pre-allocated output tensor with shape (B, M, N).
         config (Optional[dict]): Kernel tuning parameters.
@@ -73,6 +81,10 @@ def batched_gemm_bf16(
     assert dtype in [
         torch.bfloat16,
         torch.float16,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2,
+        torch.float8_e5m2fnuz,
     ], f"Output {dtype=} is currently not supported in batched_gemm_bf16"
     assert splitK is None, "Currently, there isn't any support for splitK on Triton"
 
@@ -287,12 +299,16 @@ def batched_gemm_bf16(
         else:
             y_pp = None
 
-        # On gfx1151, put the tiles of one batch next to each other in the grid.
-        # The (B, tiles) order scatters the stores of neighbouring programs over
-        # all batches, which is slow when the GEMM is store-bound (small K).
+        # TILE_MAJOR (from the config) puts the tiles of one batch next to each
+        # other in the grid. The (B, tiles) order scatters the stores of
+        # neighbouring programs over all batches, which is slow when the GEMM is
+        # store-bound (small K). The TILE_MAJOR path uses int32 offsets inside a
+        # batch, so it runs only when they fit.
         out = YQ if num_ksplit == 1 else y_pp
-        tile_major = get_arch() == "gfx1151" and _fits_int32_per_batch(XQ, WQ, out)
-        even_mn = M % config["BLOCK_SIZE_M"] == 0 and N % config["BLOCK_SIZE_N"] == 0
+        tile_major = config.get("TILE_MAJOR", False) and _fits_int32_per_batch(
+            XQ, WQ, out
+        )
+        config = {**config, "TILE_MAJOR": tile_major}
         if tile_major:
             grid = lambda META: (
                 META["NUM_KSPLIT"]
@@ -328,8 +344,6 @@ def batched_gemm_bf16(
             0 if num_ksplit == 1 else y_pp.stride(0),
             bias.stride(0) if has_bias else 0,
             has_bias,
-            TILE_MAJOR=tile_major,
-            EVEN_MN=even_mn,
             **config,
         )
 
