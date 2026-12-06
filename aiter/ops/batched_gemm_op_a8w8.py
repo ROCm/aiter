@@ -19,7 +19,11 @@ from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from ..utility import dtypes
-from .gemm_op_common import mxscale_bmm_groups_of_block, mxscale_w_scale_block
+from .gemm_op_common import (
+    mxscale_bmm_groups_of_block,
+    mxscale_w_scale_block,
+    warm_up_tuned_shape,
+)
 from .opus.policy import (
     resolve_a8w8_mxscale_bmm_plan as _resolve_a8w8_mxscale_bmm_plan,
 )
@@ -355,6 +359,33 @@ def _opus_bpreshuffle_kid(
     )
 
 
+# (B, N, K, w_scale_block, gfx, cu_num) whose warm-up is settled: the entries
+# below look their row up at every launch, which must not pay for the hook.
+_WARMED_BPRESHUFFLE_SHAPES: set = set()
+
+
+def _warm_up_bpreshuffle_shape(
+    g: int, n: int, k: int, w_scale_block: str, gfx: str, cu_num: int
+) -> None:
+    """Build the FlyDSL AOT entries of a preshuffled shape's tuned rows, at
+    every M, the first time this process launches it
+    (``gemm_op_common.warm_up_tuned_shape``): both entries below, as the
+    replay of a row covers the bf16 and the fused-quant one."""
+    shape = (g, n, k, w_scale_block, gfx, cu_num)
+    if shape in _WARMED_BPRESHUFFLE_SHAPES:
+        return
+    if warm_up_tuned_shape(
+        _mxscale_bmm_tuned_path(True),
+        n,
+        k,
+        gfx,
+        cu_num,
+        b=g,
+        w_scale_block=w_scale_block,
+    ):
+        _WARMED_BPRESHUFFLE_SHAPES.add(shape)
+
+
 # Same family, preshuffled weight.
 def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     x: Tensor,
@@ -383,6 +414,7 @@ def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
 
     gfx, cu_num = _device_arch_and_cu(x.device)
 
+    _warm_up_bpreshuffle_shape(g, n, k, w_scale_block, gfx, cu_num)
     cfg = lookup_mxscale_bmm_config(
         g,
         m,
@@ -501,6 +533,7 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
     from .opus._arch import _device_arch_and_cu
 
     gfx, cu_num = _device_arch_and_cu(x.device)
+    _warm_up_bpreshuffle_shape(g, n, k, w_scale_block, gfx, cu_num)
     kernel_name = _fused_quant_tuned_kernel(g, m, n, k, w_scale_block, gfx, cu_num)
     if kernel_name is not None and gfx == "gfx950":
         from .flydsl.batched_gemm_a8w8_gfx950 import _fused_quant_falls_back

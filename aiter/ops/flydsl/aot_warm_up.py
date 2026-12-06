@@ -3,10 +3,10 @@
 
 """Build the AOT entries of an op the first time a process needs them.
 
-A build prebuilds the MoE and GEMM tables only. The replay modules of the
-other ops (``WARM_UP_MODULES`` in ``aiter/aot/flydsl/sources.py``: the
-planner, GDN, conv, FP8 attention, QKV front and unified attention) run at
-first use instead: the first launch of a process that finds no entry on disk
+A build prebuilds the MoE and MegaMoE tables only. The replay modules of the
+ops without a tuned shape to warm up by (``WARM_UP_MODULES`` in
+``aiter/aot/flydsl/sources.py``: the planner, GDN, conv, FP8 attention, QKV
+front and unified attention) run at first use instead: the first launch of a process that finds no entry on disk
 for a cache one of them fills runs that module's replay for this GPU's arch
 and CU count, in a process of its own::
 
@@ -31,9 +31,10 @@ module up at once, for a server to call while it starts instead of stalling
 on a first request; ``python -m aiter.ops.flydsl.aot_warm_up`` does the same
 from a shell.
 
-A build prebuilds the tuned GEMM tables for the largest device of each arch.
-With ``AITER_FLYDSL_AOT_WARM_UP=1``, a tuned GEMM lookup also warms its own
-shape up (:func:`warm_up_shape`): the first lookup of a shape in a process
+No build prebuilds the tuned GEMM tables either (unless it is asked to:
+``AITER_FLYDSL_AOT_PREBUILD_GEMM=1``, ``aiter/aot/flydsl/common.py``): a
+tuned GEMM lookup warms its own shape up (:func:`warm_up_shape`), also
+unless ``AITER_FLYDSL_AOT_WARM_UP=0``. The first lookup of a shape in a process
 (N, K and the table's other key columns: a weight dtype, a scale block,
 bias, the dtypes of a BF16 GEMM) runs the GEMM replay of the table's rows of
 that shape, at every tuned M, for this device::
@@ -75,8 +76,10 @@ removed or the stamp's inputs change. Launches build what they miss.
 Not warmed up: a prebuild, a replay process, a process that may not build at
 run time (``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``, the tuners), one that cannot
 write the cache directory (it logs a warning, which for a module names the
-prebuild to run), a device whose CU count is unknown, and a module with no
-job for the device's arch.
+prebuild to run; for the tuned shapes of a directory it is one warning, not
+one per shape, as such a directory may hold a prebuild whose entries the
+launches load), a device whose CU count is unknown, and a module with no job
+for the device's arch.
 """
 
 from __future__ import annotations
@@ -127,6 +130,9 @@ SKIPPED = "skipped"
 _outcomes: dict = {}
 # The same for a tuned shape: (module, table, cells) -> outcome.
 _shapes: dict = {}
+# Cache directories that cannot be written, whose shapes are not warmed up:
+# each is reported once, not at every shape.
+_read_only: set = set()
 _lock = threading.Lock()
 
 
@@ -255,14 +261,14 @@ def _workers() -> int:
 
 
 def warm_up_shape(module_name: str, csv_path: str, **cells) -> str | None:
-    """With ``AITER_FLYDSL_AOT_WARM_UP=1``, build the AOT entries of the rows
-    of the tuned table ``csv_path`` that have ``cells`` (the shape a lookup
+    """Unless ``AITER_FLYDSL_AOT_WARM_UP=0``, build the AOT entries of the
+    rows of the tuned table ``csv_path`` that have ``cells`` (the shape a lookup
     asks for: ``n``, ``k`` and the table's other key columns), at every tuned
     M, for the current GPU's arch and CU count, as a module's warm-up does:
     those name the directory the entries are filed in. Once per process and
     shape. ``module_name`` is the replay module of the table. Returns as
     :func:`warm_up_module` does."""
-    if os.environ.get(ENV, "").strip() != "1" or not enabled():
+    if not enabled():
         return OFF
     shape = tuple(sorted((name, str(value)) for name, value in cells.items()))
     key = (module_name, csv_path, shape)
@@ -311,7 +317,18 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
     except OSError:
         writable = False
     if not writable:
-        return _skipped(what, f"{stamp.parent} cannot be written")
+        # Once per directory: every shape of the process meets it, and a
+        # directory that holds a prebuild is meant to be read-only.
+        first = str(stamp.parent) not in _read_only
+        _read_only.add(str(stamp.parent))
+        return _skipped(
+            what,
+            f"{stamp.parent} cannot be written: no tuned shape is warmed up "
+            f"in it. Launches load the entries it holds and trace on the JIT "
+            f"path for the others; point AITER_FLYDSL_AOT_CACHE_DIR at a "
+            f"writable directory to build them once",
+            logging.WARNING if first else logging.DEBUG,
+        )
     # The lock of every warm-up of this cache directory (``_warm_up``): one
     # replay at a time. A process that waits goes on once another process has
     # run this shape's replay, not once every replay queued before its own

@@ -66,7 +66,7 @@ def _has_tuned_rows(
         name = row.get("kernelName") or ""
         if table.kernel_prefix:
             return name.startswith(table.kernel_prefix)
-        return table.all_rows or row.get("libtype") == "flydsl"
+        return gemm.replays_row(table, row.get("libtype") == "flydsl")
 
     def here(row: dict) -> bool:
         row_gfx = row.get("gfx") or ""
@@ -95,8 +95,8 @@ _WARM_UP_ERRORS: set = set()
 
 def warm_up_tuned_shape(
     tuned_file: str, n: int, k: int, gfx=None, cu_num=None, **cells
-) -> None:
-    """With ``AITER_FLYDSL_AOT_WARM_UP=1``, build the FlyDSL AOT entries of
+) -> bool:
+    """Unless ``AITER_FLYDSL_AOT_WARM_UP=0``, build the FlyDSL AOT entries of
     the shape a tuned GEMM lookup asks for the first time this process looks
     it up (``aiter.ops.flydsl.aot_warm_up``): the table's rows of that N and
     K and of the other key columns the lookup has (``cells``: ``q_dtype_w``,
@@ -110,13 +110,15 @@ def warm_up_tuned_shape(
     none, nor has a shape with no FlyDSL row for the device. The lookups call
     this at every M, so a settled shape returns at once, and a thread that
     meets a shape being warmed up waits for it; nothing here raises into a
-    lookup."""
-    if os.environ.get("AITER_FLYDSL_AOT_WARM_UP", "").strip() != "1":
-        return
+    lookup. Returns whether the shape is settled for this process (a lookup
+    that is not cached need not ask again): not while the warm-up is off,
+    which a tuner may turn on again."""
+    if os.environ.get("AITER_FLYDSL_AOT_WARM_UP", "").strip() == "0":
+        return False
     cells = {name: str(value) for name, value in cells.items()}
     shape = (tuned_file, int(n), int(k), gfx, cu_num, tuple(sorted(cells.items())))
     if shape in _WARMED_SHAPES:
-        return
+        return True
     try:
         from aiter.jit.utils.build_targets import base_gfx_arch
 
@@ -125,7 +127,7 @@ def warm_up_tuned_shape(
 
         # Off for now (a prebuild, a tuner): nothing to read the table for.
         if not aot_warm_up.enabled():
-            return
+            return False
         table = _replay_table(tuned_file)
         arch, cu = _target_arch(), _cu_num()
         if (
@@ -158,6 +160,7 @@ def warm_up_tuned_shape(
         settled = True
     if settled:
         _WARMED_SHAPES.add(shape)
+    return settled
 
 
 @compile_ops("module_gemm_common", fc_name="getPaddedM", ffi_type="ctypes")

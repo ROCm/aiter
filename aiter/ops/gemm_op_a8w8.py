@@ -1779,9 +1779,7 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
-@_route(op="gemm_a8w8_blockscale", fake=gemm_a8w8_blockscale_fake, mutates_args=[])
-@torch_compile_guard(mutates_args=[], gen_fake=gemm_a8w8_blockscale_fake)
-def gemm_a8w8_blockscale(
+def _gemm_a8w8_blockscale_native(
     XQ: Tensor,
     WQ: Tensor,
     x_scale: Tensor,
@@ -1790,24 +1788,12 @@ def gemm_a8w8_blockscale(
     isBpreshuffled: bool = False,
     split_k: int | None = None,
 ) -> torch.Tensor:
-    """Blockscaled A8W8 GEMM with configuration-first backend dispatch.
+    """The body of :func:`gemm_a8w8_blockscale`, which routes to no provider.
 
-    Native E8M0 group32 scales (typed tensors or uint8 views) use
-    AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_GROUP32;
-    FP32 128x128 scales use AITER_CONFIG_GEMM_A8W8_BLOCKSCALE. Both tables are
-    queried through get_CKGEMM_config before choosing a fallback. A split-K CK
-    or CK-Tile row runs without split-K for output other than BF16. Group32
-    currently supports libtype="triton", also its default on a config miss.
-    Triton tile and split-K parameters come from its own tuning tables.
-    For native group32 operands, split_k optionally overrides the positive
-    partition count without changing configured backend selection.
-    Group32 with isBpreshuffled (weights shuffled (16, 16)) goes to
-    gemm_a8w8_blockscale_bpreshuffle's E8M0 route and its
-    AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE table.
-
-    Returns a newly allocated ``[M, N]`` tensor of ``dtype``; there is no
-    caller-owned output buffer on this contract. ``gemm_a8w8_blockscale_bpreshuffle``
-    is the one that takes an ``out=``.
+    The public name is a routed custom op, whose fake runs in place of the
+    body on FakeTensors. The FlyDSL AOT replay (``aiter/aot/flydsl/gemm.py``)
+    calls this one, so that its dry run reaches the FlyDSL kernels of the
+    tuned rows, as the bpreshuffle replay names ``out=``.
     """
     is_group32 = _group32_w_scale_block(XQ, WQ, x_scale, w_scale) is not None
     # A malformed byte-scale layout must not fall through to FP32 CK dispatch.
@@ -1909,6 +1895,41 @@ def gemm_a8w8_blockscale(
             f"gemm_a8w8_blockscale failed for shape M={m}, N={n}, K={k}, "
             f"{dtype=}, config={config}: {e}"
         ) from e
+
+
+@_route(op="gemm_a8w8_blockscale", fake=gemm_a8w8_blockscale_fake, mutates_args=[])
+@torch_compile_guard(mutates_args=[], gen_fake=gemm_a8w8_blockscale_fake)
+def gemm_a8w8_blockscale(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    dtype: torch.dtype = dtypes.bf16,
+    isBpreshuffled: bool = False,
+    split_k: int | None = None,
+) -> torch.Tensor:
+    """Blockscaled A8W8 GEMM with configuration-first backend dispatch.
+
+    Native E8M0 group32 scales (typed tensors or uint8 views) use
+    AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_GROUP32;
+    FP32 128x128 scales use AITER_CONFIG_GEMM_A8W8_BLOCKSCALE. Both tables are
+    queried through get_CKGEMM_config before choosing a fallback. A split-K CK
+    or CK-Tile row runs without split-K for output other than BF16. Group32
+    currently supports libtype="triton", also its default on a config miss.
+    Triton tile and split-K parameters come from its own tuning tables.
+    For native group32 operands, split_k optionally overrides the positive
+    partition count without changing configured backend selection.
+    Group32 with isBpreshuffled (weights shuffled (16, 16)) goes to
+    gemm_a8w8_blockscale_bpreshuffle's E8M0 route and its
+    AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE table.
+
+    Returns a newly allocated ``[M, N]`` tensor of ``dtype``; there is no
+    caller-owned output buffer on this contract. ``gemm_a8w8_blockscale_bpreshuffle``
+    is the one that takes an ``out=``.
+    """
+    return _gemm_a8w8_blockscale_native(
+        XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k
+    )
 
 
 def flatmm_a8w8_blockscale_ASM(

@@ -396,6 +396,21 @@ jobs:
           aot = [n for n in names if n.startswith(fly + "aot/") and n.endswith(".o")]
           print(f"FlyDSL JIT artifacts (flydsl_cache/<kernel>/*.pkl): {len(jit)}")
           print(f"FlyDSL AOT entries (flydsl_cache/aot/<fingerprint>/<cache>/*.o): {len(aot)}")
+          # The build replays the MoE tables only: a tuned GEMM shape is built
+          # on the device at its first lookup (aiter/ops/flydsl/aot_warm_up.py),
+          # so the wheel should carry no entry of a GEMM cache.
+          cache_of = lambda n: n.split("/")[-2]
+          gemm = [
+              n for n in aot
+              if ("gemm" in cache_of(n) or cache_of(n).startswith("bmm_"))
+              and "moe" not in cache_of(n) and "grouped" not in cache_of(n)
+          ]
+          print(f"FlyDSL AOT entries of GEMM caches: {len(gemm)}")
+          if gemm:
+              print(
+                  f"::warning::The wheel carries {len(gemm)} FlyDSL GEMM AOT entries, e.g. {gemm[0]}: "
+                  "was it built with AITER_FLYDSL_AOT_PREBUILD_GEMM=1, or from a tree with an old flydsl_cache?"
+              )
           for kernel in kernels:
               print(kernel)
 
