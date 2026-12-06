@@ -7,11 +7,10 @@
 import argparse
 import inspect
 import itertools
-import os
-import subprocess
 import sys
 import weakref
 from collections import OrderedDict
+from copy import copy
 from pathlib import Path
 
 import pandas as pd
@@ -442,33 +441,56 @@ def test_prefill_frame_and_output_ownership(device):
     )
 
 
-def test_prefill_position_mismatch_traps(device):
-    """A query position off the host prefix+index layout stops the GPU queue in top-k, which aborts the process."""
-    script = (
-        "import torch\n"
-        "from op_tests import qsa_indexer_test_utils as helpers\n"
-        "source = helpers.synthetic((2177,), (129,), helpers._gpu())\n"
-        "source.inputs['logical_positions'][5] += 1\n"
-        "helpers.run_prefill(**source.inputs)\n"
-        "torch.cuda.synchronize()\n"
-        "print('no trap')\n"
+def test_prefill_host_logical_positions(device):
+    """Host lengths define prefill positions, including after graph input updates."""
+    source = helpers.synthetic((2177, 17), (129, 13), device)
+    oracle = copy(source)
+    # The reference uses host-derived positions, never the supplied compatibility tensor.
+    oracle.inputs = dict(
+        source.inputs,
+        logical_positions=torch.cat(
+            [
+                torch.arange(s - e, s, dtype=torch.int64, device=device)
+                for s, e in zip(source.seq_lens, source.extend_lens)
+            ]
+        ),
     )
-    # The trap is deliberate: skip ROCr's GPU core dump file.
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=900,
-        env=dict(os.environ, HSA_DISABLE_COREDUMP_ON_EXCEPTION="1"),
-        check=False,
+    expected = helpers.reference_prep(oracle.inputs, oracle.state)
+    q = torch.full_like(expected.q, float("nan"))
+    out = torch.full(
+        (source.rows, helpers.WIDTH), -777, dtype=torch.int32, device=device
     )
-    assert result.returncode != 0 and "no trap" not in result.stdout
-    assert (
-        "HSA_STATUS_ERROR_EXCEPTION" in result.stderr
-        or "qsa_indexer_topk" in result.stderr
-    )
+    addresses = _addresses(source)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    graph = None
+    try:
+        with torch.cuda.stream(stream):
+            helpers.run_prefill(**source.inputs, q_out=q, out=out)
+            helpers.check(oracle, actual=out, q=q, expected=expected)
+            helpers.reset_state(source)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                helpers.run_prefill(**source.inputs, q_out=q, out=out)
+            for replay, value in itertools.product((False, True), (-1, 1 << 40)):
+                source.inputs["logical_positions"].fill_(value)
+                helpers.reset_state(source)
+                q.fill_(float("nan"))
+                out.fill_(-777)
+                if replay:
+                    graph.replay()
+                else:
+                    helpers.run_prefill(**source.inputs, q_out=q, out=out)
+                helpers.check(oracle, actual=out, q=q, expected=expected)
+                assert _addresses(source) == addresses
+        torch.cuda.current_stream(device).wait_stream(stream)
+    finally:
+        with torch.cuda.device(device):
+            torch.cuda.synchronize(device)
+            if graph is not None:
+                graph.reset()
+                graph = None
+            selection.clear_prefill_layout_cache(stream=stream)
 
 
 def test_prep_kernels_compile_once(device):
@@ -667,9 +689,7 @@ def test_decode_topk_matches_row_kernel(
     blocked = (
         logits.view(len(counts), stride // group, group).transpose(0, 1).contiguous()
     )
-    launches.prefill_topk(
-        blocked, stride, 0, len(counts), group, positions, row_info, rows, stats
-    )
+    launches.prefill_topk(blocked, stride, 0, len(counts), group, row_info, rows, stats)
     torch.cuda.synchronize(device)
     assert torch.equal(decode, rows)
     # Independent total-order reference, including NaN, infinity and stable ties.
@@ -709,9 +729,7 @@ def test_topk_output_over_int32_elements(device):
     group = indexer_topk.GROUP_KEYS
     blocked = logits.view(rows, stride // group, group).transpose(0, 1).contiguous()
     expected = torch.full((rows, 2051), -7, dtype=torch.int32, device=device)
-    launches.prefill_topk(
-        blocked, stride, 0, rows, group, positions, row_info, expected, stats
-    )
+    launches.prefill_topk(blocked, stride, 0, rows, group, row_info, expected, stats)
 
     def last_rows(values):
         frame = torch.zeros(
@@ -728,7 +746,6 @@ def test_topk_output_over_int32_elements(device):
         row0,
         rows,
         group,
-        last_rows(positions),
         last_rows(row_info),
         out,
         last_rows(stats),
@@ -1246,7 +1263,7 @@ def main():
             test_prefill_row_ranges(seq, ext, device, patch)
     for test in (
         test_prefill_frame_and_output_ownership,
-        test_prefill_position_mismatch_traps,
+        test_prefill_host_logical_positions,
         test_prep_kernels_compile_once,
         test_decode_graph_replay,
         test_verify_graph_replay,

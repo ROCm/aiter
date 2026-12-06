@@ -58,9 +58,13 @@ def qsa_prefill_indexer(
 
     QK is contiguous BF16 [sum(extend_lens),640], with heads=4 and 1 K head
     of D128. Host seq_lens/extend_lens describe packed requests; each prefix
-    (seq_len - extend_len) must be a multiple of four. logical_positions
-    must equal prefix+i. group_sequences/group_ends retain the original
-    extend write-plan contract and are checked but not read by the kernels.
+    (seq_len - extend_len) must be a multiple of four. Selection uses
+    prefix+i from this host layout for request-local extend row i.
+    logical_positions is retained for call compatibility: its shape, dtype
+    and device are checked, but its contents are neither read nor compared
+    with the host layout. The caller is responsible for metadata contents.
+    group_sequences/group_ends retain the original extend write-plan
+    contract and are checked but not read by the kernels.
     member_rows identifies each complete four-row group in the current QK;
     write_locs holds its compressed slot (zero is inert). token_slot_table
     maps logical tokens to physical slots; key j is at table[request,4*j]//4.
@@ -72,6 +76,9 @@ def qsa_prefill_indexer(
     preserves unselected rows. Without out, unselected rows are unspecified.
     out and q_out must not overlap inputs. Capture requires a previous call
     with the same host layout and stream; captured plans remain pinned.
+    Replay must use that host layout. Changes to seq_lens, extend_lens or
+    row_range require a matching graph or recapture; updating GPU metadata
+    alone does not change the captured layout.
     After all their replays finish and their graphs are reset or destroyed,
     call aiter.ops.flydsl.qsa_indexer.clear_prefill_layout_cache(stream=stream)
     with the warmup/capture stream to release those plans. Omit stream only
@@ -181,7 +188,7 @@ def qsa_prefill_indexer(
         if out is None:
             out = torch.empty((rows, _WIDTH), dtype=torch.int32, device=qk.device)
         return selection.select_prefill(
-            q, compressed, token_slot_table, logical_positions, layout, stats, out
+            q, compressed, token_slot_table, layout, stats, out
         )
 
 

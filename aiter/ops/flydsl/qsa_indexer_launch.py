@@ -67,7 +67,7 @@ def prefill_logits(q, compressed, table, logits, items, rows, pitch, scale, stat
     _run_variants(indexer_logits._launch, args, 11, [()], q.device)
 
 
-def prefill_topk(logits, width, row0, rows, pitch, positions, row_info, out, stats):
+def prefill_topk(logits, width, row0, rows, pitch, row_info, out, stats):
     """Select and expand the chunk into its original rows of ``out``."""
     wide = width > indexer_topk.NARROW_KEYS
     split = width >= indexer_topk.SPLIT_KEYS
@@ -77,7 +77,6 @@ def prefill_topk(logits, width, row0, rows, pitch, positions, row_info, out, sta
         pitch,
         row0,
         rows,
-        positions,
         row_info.view(-1),
         out,
         stats.view(-1),
@@ -87,7 +86,7 @@ def prefill_topk(logits, width, row0, rows, pitch, positions, row_info, out, sta
         torch.cuda.current_stream(logits.device),
     )
     variants = [(w, s) for w in (False, True) for s in (False, True)]
-    _run_variants(indexer_topk._launch, args, 9, variants, logits.device)
+    _run_variants(indexer_topk._launch, args, 8, variants, logits.device)
 
 
 def decode_logits(

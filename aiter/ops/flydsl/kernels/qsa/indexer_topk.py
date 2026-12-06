@@ -891,15 +891,11 @@ def _write_row(
 
 
 @flyc.jit
-def _row(
-    LOGITS, block_stride, pitch, row0, POSITIONS, ROW_INFO, OUT, STATS, local, row
-):
+def _row(LOGITS, block_stride, pitch, row0, ROW_INFO, OUT, STATS, local, row):
     index = row0 + local
-    expected, length = _uniform(ROW_INFO[2 * index]), _uniform(ROW_INFO[2 * index + 1])
-    if fx.Int64(POSITIONS[index]) != fx.Int64(expected):
-        # s_trap 2: the queue enters the error state and the process aborts.
-        llvm.intr_trap()
-    visible = expected + 1
+    # Scoring and selection share the positions derived from the host layout.
+    position, length = _uniform(ROW_INFO[2 * index]), _uniform(ROW_INFO[2 * index + 1])
+    visible = position + 1
     count = visible // RATIO
     count = (count < length // RATIO).select(count, length // RATIO)
     _write_row(
@@ -924,7 +920,6 @@ def _kernel(
     pitch: fx.Int32,
     row0: fx.Int32,
     rows: fx.Int32,
-    POSITIONS: fx.Tensor,
     ROW_INFO: fx.Tensor,
     OUT: fx.Tensor,
     STATS: fx.Tensor,
@@ -973,7 +968,6 @@ def _kernel(
             block_stride,
             pitch,
             row0,
-            POSITIONS,
             ROW_INFO,
             OUT,
             STATS,
@@ -989,7 +983,6 @@ def _launch(
     pitch: fx.Int32,
     row0: fx.Int32,
     rows: fx.Int32,
-    POSITIONS: fx.Tensor,
     ROW_INFO: fx.Tensor,
     OUT: fx.Tensor,
     STATS: fx.Tensor,
@@ -1005,7 +998,6 @@ def _launch(
             pitch,
             row0,
             rows,
-            POSITIONS,
             ROW_INFO,
             OUT,
             STATS,
