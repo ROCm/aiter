@@ -32,12 +32,20 @@ version below.
 - **AOT cache.** A launch goes through the `export_to_c` cache when its launcher
   factory is an `aot_factory` (or its launcher is bound with `bind_aot`) and the
   wrapper launches `factory.lazy(...)`. Every constexpr is a factory argument or
-  in `_run_compiled`'s `specialization_key`, and the cache declares in
-  `sources=` every file the kernel's code comes from, besides the common
-  sources every cache has (`aot_cache._COMMON_SOURCES`); an edit to a file
-  that is not declared leaves stale entries. Only a prebuild (`COMPILE_ONLY`,
-  the replays in `aiter/aot/flydsl`) builds entries; a launch with none logs an
-  error and traces on the JIT path. Follow
+  in `_run_compiled`'s `specialization_key`. What each cache is built from is
+  declared in one table, `aiter/aot/flydsl/sources.py`: every file the kernel's
+  code comes from (besides the common sources) and every variable those files
+  read; an edit to a file that is not declared leaves stale entries. A prebuild (`COMPILE_ONLY`,
+  the replays in `aiter/aot/flydsl`) builds entries, and so does a launch that
+  misses one, unless a declared source or variable changed since its process
+  imported it (or a source was reloaded, or imported before it could be
+  hashed), the cache directory cannot be written, or
+  `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the JIT path, and the
+  first such miss logs a warning saying why. A build prebuilds the MoE and
+  GEMM tables only: the replay of another op is listed there with the caches
+  it fills (`WARM_UP_MODULES`), and the first launch of a process that misses
+  an entry of one runs it for the device (`aot_warm_up.py`), unless
+  `AITER_FLYDSL_AOT_WARM_UP=0`. Follow
   `.claude/skills/flydsl-aot-export/SKILL.md` to convert or review one;
   `docs/flydsl_aot_cache.md` has the design.
 - **Legacy `buffer_ops`.** `aiter/ops/flydsl/kernels/buffer_ops.py` exists for
