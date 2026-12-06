@@ -395,6 +395,14 @@ def fused_moe(
     gfx950 NVFP4 MoE (:mod:`aiter.ops.moe_nvfp4`): w1 / w2 in the
     ``shuffle_weight(w, (16, 32))`` layout, E4M3 ``w1_scale`` / ``w2_scale`` in
     the ``shuffle_scale_nvfp4_moe`` layout.
+
+    ``w1`` / ``w2`` tagged ``mxfp6_fmt`` select the gfx950 MXFP6 MoE
+    (:mod:`aiter.ops.flydsl.mxfp6_moe`): the ``w1_frags`` / ``w2_frags`` of
+    ``prepare_mxfp6_moe_weights`` (or of ``prepare_mxfp6_moe_packed_weights``, for
+    weights that are MXFP6 already), with its ``w1_scales`` / ``w2_scales`` as
+    ``w1_scale`` / ``w2_scale`` and ``quant_type=QuantType.per_1x32``. A copy of a
+    tensor does not carry the tag: 5-D weights without it are refused.
+
     ``post_gemm2_rms_weight`` enables GEMM2 -> per-route RMSNorm ->
     route-weighted reduction on the gfx1250 grouped and MegaMoE paths (bf16
     output only). The norm is input-scaled, ``rms(bf16(x * w))`` with no gain
@@ -403,6 +411,12 @@ def fused_moe(
     ``w + 1`` is applied.
 
     """
+    # torch has no 6-bit dtype to dispatch on: prepared MXFP6 weights say so in a
+    # tag, and only they are 5-D. First statement: locals() is the call.
+    if getattr(w1, "mxfp6_fmt", None) is not None or getattr(w1, "ndim", 0) == 5:
+        from aiter.ops.flydsl.mxfp6_moe import _fused_moe_mxfp6
+
+        return _fused_moe_mxfp6(dict(locals()))
     if herd_topk and (w1_global_scale is not None or w2_global_scale is not None):
         raise ValueError("herd_topk does not support NVFP4 global scales")
     # NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
