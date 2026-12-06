@@ -51,13 +51,14 @@ _TASK_ARGS = {
 }
 
 
-def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
+def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, split=False, **shape):
     """The main path's GEMM tasks for inter dim I -> SimpleNamespace(name, shared,
     setup, gemm1, gemm2, gate_tiles, down_tiles) for ``mega_kernel``; ``shape``:
     ``mega_kernel``'s layer arguments (H, topk, e_local, token_shift, producers, lag,
     xcds, npes). ``bcm1`` / ``bcm2``: gemm1 / gemm2 W load cache modifier (2 = nt).
     ``wide``: receive rows or a2 of 2 GiB or more: A of both GEMMs and the a2 stores
-    from a 64-bit base per block."""
+    from a 64-bit base per block. ``split``: tasks.py's (the ratio tables' loads all
+    before their stores)."""
     H, topk, e_local, npes = shape["H"], shape["topk"], shape["e_local"], shape["npes"]
     token_shift = shape["token_shift"]
     BM = BLOCK_M
@@ -148,7 +149,7 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
             ),
             srow_of=srow_of,
             wait=wait,
-            split=False,
+            split=split,
             done=done,
             wide=wide,
             after_k=after_k,
@@ -230,7 +231,7 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
             a2s_bytes=lambda: fx.Int64(rows_cap) * (G2N * 4),
             before=lambda R: None,
             wait=wait,
-            split=False,
+            split=split,
             weights=weights,
             scatter=scatter,
             raw_scales=True,
@@ -259,7 +260,18 @@ def tasks(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
 
 def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
     """The main path's mega kernel launcher (``tasks``' arguments)."""
-    m = tasks(I=I, swiglu_limit=swiglu_limit, wide=wide, bcm1=bcm1, bcm2=bcm2, **shape)
+    # split ratio loads: DeepSeek-V4.1-Flash, uniform routing, 256 to 1024 rows per
+    # rank on MI300X, 0.2-1.5% faster (EP4 and EP8); the hybrid kernel's main tasks
+    # keep them pass by pass (split: 2-3 VGPRs spilled).
+    m = tasks(
+        I=I,
+        swiglu_limit=swiglu_limit,
+        wide=wide,
+        bcm1=bcm1,
+        bcm2=bcm2,
+        split=True,
+        **shape,
+    )
     return mega_kernel(
         name=m.name,
         params=PARAMS,
