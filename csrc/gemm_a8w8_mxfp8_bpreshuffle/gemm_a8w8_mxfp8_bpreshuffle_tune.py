@@ -38,6 +38,7 @@ shapes, and a row's kernelId is the kernel's id in that list.
 """
 
 import math
+import os
 import re
 import sys
 from collections import Counter, defaultdict
@@ -768,6 +769,73 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         if args.libtype == "opus" and not self._mxscale_table:
             self.parser.error("OPUS tuning requires --mxscale_table")
         super().pre_process(args)
+        if args.compare:
+            self._compile_compare_opus_kids(args)
+
+    def _opus_candidates(self, shape):
+        """opus_candidates of an (M, N, K), computed once per tuner."""
+        cache = self.__dict__.setdefault("_opus_candidates_cache", {})
+        if shape not in cache:
+            cache[shape] = opus_candidates(*shape, cu_num=self.get_cu_num())
+        return cache[shape]
+
+    def _compile_compare_opus_kids(self, args):
+        """With --compare, build every OPUS kid the pre- and post-tune runs can
+        dispatch into module_deepgemm_opus before the pre-tune run loads it.
+
+        This process cannot load a rebuilt module_deepgemm_opus: Python keeps
+        the extension it imported first. A kid built later -- a tuning
+        candidate the post-tune run then dispatches -- fails there with
+        "unknown kid" and never passes the compare. The set is the one tuning
+        builds anyway: each shape's candidates, plus the OPUS kids the current
+        table and the output table give these shapes."""
+        if (
+            not self._mxscale_table
+            or args.libtype == "flydsl"
+            or self.get_gfx() != "gfx950"
+        ):
+            return
+        from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
+
+        shapes = {
+            (int(r.M), int(r.N), int(r.K))
+            for r in self.untunedf.itertuples()
+            if r.w_scale_block == "128x128"
+        }
+        kids = set()
+        for shape in shapes:
+            kids.update(kid for kid, _ in self._opus_candidates(shape))
+            config = get_mxscale_bpreshuffle_config(*shape, "128x128")
+            if config is not None and config["libtype"] == "opus":
+                kids.add(int(config["kernelId"]))
+        output_file = self.get_out_file(args.tune_file)
+        if os.path.exists(output_file):
+            tuned = self.get_tuned_gemm_list(output_file)
+            for r in tuned.itertuples():
+                if (
+                    str(r.gfx) == "gfx950"
+                    and int(r.cu_num) == self.get_cu_num()
+                    and str(r.libtype) == "opus"
+                    and str(r.w_scale_block) == "128x128"
+                    and (int(r.M), int(r.N), int(r.K)) in shapes
+                ):
+                    kids.add(int(r.kernelId))
+        ensure_opus_kids_compiled(kids, cu_num=self.get_cu_num())
+
+    def _set_config_env_for_run_config(self, args, config_file=None):
+        old = super()._set_config_env_for_run_config(args, config_file)
+        # The base asks every module to rebuild so it picks up the new table.
+        # A module_deepgemm_opus this process already imported cannot be
+        # loaded again, so rebuilding it would only cost time: the kids the
+        # table can name were built before it was imported (see
+        # _compile_compare_opus_kids).
+        from aiter.jit import core as jit_core
+
+        if any(
+            name.rpartition(".")[2] == "module_deepgemm_opus" for name in sys.modules
+        ):
+            jit_core.rebuilded_list.append("module_deepgemm_opus")
+        return old
 
     def _restore_config_env(self, env_name, old_val, old_rebuild=0):
         super()._restore_config_env(env_name, old_val, old_rebuild)
@@ -1001,7 +1069,7 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
             for row in untunedf.itertuples():
                 if row.w_scale_block == "128x128":
                     shape = (int(row.M), int(row.N), int(row.K))
-                    opus_by_shape[shape] = opus_candidates(*shape, cu_num=cu_num)
+                    opus_by_shape[shape] = self._opus_candidates(shape)
                     if args.libtype == "opus" and not opus_by_shape[shape]:
                         raise ValueError(f"No OPUS candidate supports {shape}")
         for i in range(len(untunedf)):

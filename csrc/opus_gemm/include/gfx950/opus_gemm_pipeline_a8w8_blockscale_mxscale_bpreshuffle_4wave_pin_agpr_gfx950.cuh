@@ -378,19 +378,19 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
     using MatrixView = opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view;
     using Output = opus_gemm_blockscale_mxscale_bpreshuffle_pin_output;
     using Index = std::conditional_t<T::UNSIGNED_THREAD_INDEX, unsigned, int>;
-    const int m = T::STATIC_M ? T::STATIC_M : kargs.m;
-    const int n = T::STATIC_N ? T::STATIC_N : kargs.n;
+    const int m = kargs.m;
+    const int n = kargs.n;
     const int k = kargs.k;
     const int stride_a = kargs.stride_a;
     const int stride_b = kargs.stride_b;
-    const int stride_c = T::STATIC_N ? T::STATIC_N : kargs.stride_c;
-    const int stride_sfa = T::STATIC_M ? T::STATIC_M : kargs.stride_sfa;
+    const int stride_c = kargs.stride_c;
+    const int stride_sfa = kargs.stride_sfa;
     const int stride_sfb = kargs.stride_sfb;
-    const int stride_a_batch = T::STATIC_BATCH_STRIDES ? m * k : kargs.stride_a_batch;
-    const int stride_b_batch = T::STATIC_BATCH_STRIDES ? n * k : kargs.stride_b_batch;
-    const int stride_c_batch = T::STATIC_BATCH_STRIDES ? m * n : kargs.stride_c_batch;
-    const int stride_sfa_batch = T::STATIC_BATCH_STRIDES ? m * (k / 128) : kargs.stride_sfa_batch;
-    const int stride_sfb_batch = T::STATIC_BATCH_STRIDES ? (n / 128) * (k / 128) : kargs.stride_sfb_batch;
+    const int stride_a_batch = kargs.stride_a_batch;
+    const int stride_b_batch = kargs.stride_b_batch;
+    const int stride_c_batch = kargs.stride_c_batch;
+    const int stride_sfa_batch = kargs.stride_sfa_batch;
+    const int stride_sfb_batch = kargs.stride_sfb_batch;
 
     using D_A = opus::fp8_t;
     using D_B = opus::fp8_t;
@@ -430,16 +430,13 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
     auto g_a = [&] {
         auto ptr = reinterpret_cast<const D_A*>(kargs.ptr_a) + batch_id * stride_a_batch;
         if constexpr (T::MATRIX_VIEW != MatrixView::tile) {
-            if constexpr (T::MATRIX_VIEW == MatrixView::remaining_rows && T::PAD_M)
+            if constexpr (T::MATRIX_VIEW == MatrixView::remaining_rows)
                 return make_gmem(ptr, static_cast<unsigned int>((m - row) * stride_a));
             else
                 return make_gmem(ptr, static_cast<unsigned int>(m * stride_a));
         } else {
             ptr += row * stride_a;
-            if constexpr (T::PAD_M)
-                return make_gmem(ptr, static_cast<unsigned int>((m - row) * stride_a));
-            else
-                return make_gmem(ptr);
+            return make_gmem(ptr, static_cast<unsigned int>((m - row) * stride_a));
         }
     }();
     auto g_b = [&] {
@@ -460,12 +457,10 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
             auto* ptr = reinterpret_cast<D_C*>(kargs.ptr_c) +
                 static_cast<int64_t>(batch_id) * stride_c_batch + static_cast<int64_t>(row) * stride_c + col;
             return make_gmem(ptr, tile_bytes);
-        } else if constexpr (T::PAD_M) {
+        } else {
             const unsigned int c_bytes = static_cast<unsigned int>(((m - row) * stride_c - col) * sizeof(D_C));
             return make_gmem(
                 reinterpret_cast<D_C*>(kargs.ptr_c) + batch_id * stride_c_batch + row * stride_c + col, c_bytes);
-        } else {
-            return make_gmem(reinterpret_cast<D_C*>(kargs.ptr_c) + batch_id * stride_c_batch + row * stride_c + col);
         }
     }();
     auto g_sfa = make_gmem(reinterpret_cast<const D_SF*>(kargs.ptr_sfa) + batch_id * stride_sfa_batch + row,
@@ -610,22 +605,12 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
             8 * (group / 2) + 4 * (local % 2) + 2 * (group % 2) + local / 2;
         auto* dst = matrix_lds_base + matrix_stage * 2 * smem_a_elem +
             (prefetches_a ? group * 4 : b_slot - local) * matrix_lds_pitch;
-        if constexpr (T::PAD_M) {
-            // Bounded A resources use the combined vector offset of the padded path.
-            int voffset = static_cast<int>(matrix_voffsets[local]) + __builtin_amdgcn_readfirstlane(tile_offset + group * 2 * matrix_pair_stride);
-            asm volatile("" : "+v"(voffset));
-            async_load<16>(g_matrix_prefetch,
-                           reinterpret_cast<void*>(reinterpret_cast<__UINTPTR_TYPE__>(dst)),
-                           voffset, 0, opus::number<immediate>{}, opus::number<0>{});
-        } else {
-            async_load<16>(
-                g_matrix_prefetch,
-                reinterpret_cast<void*>(reinterpret_cast<__UINTPTR_TYPE__>(dst)),
-                static_cast<int>(matrix_voffsets[local]),
-                __builtin_amdgcn_readfirstlane(tile_offset + group * 2 * matrix_pair_stride),
-                opus::number<immediate>{},
-                opus::number<0>{});
-        }
+        // Bounded A resources take the combined vector offset.
+        int voffset = static_cast<int>(matrix_voffsets[local]) + __builtin_amdgcn_readfirstlane(tile_offset + group * 2 * matrix_pair_stride);
+        asm volatile("" : "+v"(voffset));
+        async_load<16>(g_matrix_prefetch,
+                       reinterpret_cast<void*>(reinterpret_cast<__UINTPTR_TYPE__>(dst)),
+                       voffset, 0, opus::number<immediate>{}, opus::number<0>{});
     };
 
     // Load Scale_A
@@ -634,6 +619,16 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
     const auto sfa_gmem_offsets = opus::layout_to_offsets<T::VEC_SCALE_A>(u_gsfa);
     opus::vector_t<D_SF, T::VEC_SCALE_A> sfa_panel_raw[T::SFA_PASSES_PER_CACHE_PANEL];
 
+    // The x_scale's end and last three bytes, for the dword an M that is not a
+    // multiple of four leaves partly past the tensor. The end is kept in a VGPR:
+    // the mainloop has no SGPR to spare.
+    int sfa_end = scale_k_groups * stride_sfa - row;
+    asm volatile("" : "+v"(sfa_end));
+    // Only the last M tile of an M that is not a multiple of four has such a
+    // dword; every other tile skips the patch on a uniform branch.
+    const bool sfa_tail = (m & 3) != 0 && row + T::B_M > m;
+    const unsigned sfa_last_bytes = sfa_tail ? load_x_scale_last_bytes(g_sfa, sfa_end) : 0u;
+
     // Scale_A Global to VGPR
     auto load_sfa_values = [&](int panel_k_begin, auto& sfa_values) { // K<= 8192 panel_k_begin = 0
         opus::static_for<T::SFA_PASSES_PER_CACHE_PANEL>([&](auto pass_i) { // 0/1/2/3
@@ -641,15 +636,13 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
             const int first_k_group = panel_k_begin + pass * T::SFA_K_COLUMNS_PER_PASS + wave_id * T::SFA_K_COLUMNS_PER_WAVE;
             // 0 + 0/1/2/3 * 16 + 0/1/2/3 * 4
             // 8192/128 = 64 K groups, divided into 4 passes, with 16 K groups per pass. Each pass has 4 waves, and each wave consecutively loads 4 groups.
-            if constexpr (T::SCALE_LOAD_MODE == 0 && T::PAD_M) sfa_values[pass] = {};
+            if constexpr (T::SCALE_LOAD_MODE == 0) sfa_values[pass] = {};
             if (first_k_group < scale_k_groups) {
-                if constexpr (T::PAD_M) {
-                    const int scale_row = ((lane_id & 8) | ((lane_id & 3) << 1) | ((lane_id & 4) >> 2)) * T::VEC_SCALE_A;
-                    if (row + scale_row < m)
-                        sfa_values[pass] = load<T::VEC_SCALE_A>(g_sfa, sfa_gmem_offsets[pass] + gsfa_offset(panel_k_begin));
-                } else {
-                    sfa_values[pass] = load<T::VEC_SCALE_A>(g_sfa, sfa_gmem_offsets[pass] + gsfa_offset(panel_k_begin));
-                }
+                const int scale_row = ((lane_id & 8) | ((lane_id & 3) << 1) | ((lane_id & 4) >> 2)) * T::VEC_SCALE_A;
+                const int offset = sfa_gmem_offsets[pass] + gsfa_offset(panel_k_begin);
+                if (row + scale_row < m)
+                    sfa_values[pass] = load<T::VEC_SCALE_A>(g_sfa, offset);
+                if (sfa_tail) patch_x_scale_tail<T::VEC_SCALE_A>(sfa_values[pass], offset, sfa_end, sfa_last_bytes);
             }
         });
     };
@@ -737,13 +730,8 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
     const int loops = static_cast<unsigned int>(k) / T::B_K;
 
     // ===== Prologue =====
-    if constexpr (T::PAD_M) {
-        async_load<T::VEC_A>(g_a, s_a.ptr, u_ga + ga_offset(0, 0), u_sa + sa_offset(0, 0));
-        async_load<T::VEC_A>(g_a, s_a.ptr, u_ga + ga_offset(1, 0), u_sa + sa_offset(0, 1));
-    } else {
-        async_load<T::VEC_A>(g_a, s_a.ptr, u_ga, u_sa + sa_offset(0, 0), ga_offset(0, 0));
-        async_load<T::VEC_A>(g_a, s_a.ptr, u_ga, u_sa + sa_offset(0, 1), ga_offset(1, 0));
-    }
+    async_load<T::VEC_A>(g_a, s_a.ptr, u_ga + ga_offset(0, 0), u_sa + sa_offset(0, 0));
+    async_load<T::VEC_A>(g_a, s_a.ptr, u_ga + ga_offset(1, 0), u_sa + sa_offset(0, 1));
     decltype(auto) prologue_sfa_raw = load_sfa_panel(0);
 
     D_SF_PACK panel_sfb_raw = 0;
@@ -1241,11 +1229,7 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
             const int output_row = linear / T::HALF_B_N + half_m * T::HALF_B_M;
             const int output_col = linear % T::HALF_B_N + half_n * T::HALF_B_N;
             const auto value = load<8>(s_c, output_row * c_lds_row_stride_elems + output_col);
-            if constexpr (T::PAD_M) {
-                if (row + output_row < m) {
-                    store<8>(g_c, value, output_row * stride_c + output_col, 0, opus::number<2>{});
-                }
-            } else {
+            if (row + output_row < m) {
                 store<8>(g_c, value, output_row * stride_c + output_col, 0, opus::number<2>{});
             }
         };

@@ -26,7 +26,6 @@ struct opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950 {
 static_assert(sizeof(opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950) == 96);
 
 // Four Wave64s use pinned A/B and selected accumulators with two LDS stages.
-template<bool PadM = false>
 struct opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_base_traits {
     static constexpr int BLOCK_SIZE = 256;
     static constexpr int WARP_SIZE = 64;
@@ -58,8 +57,6 @@ struct opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_base_traits {
     static constexpr int E_N = HALF_B_N / (W_N * T_N);
     static constexpr int E_K = B_K / (W_K * T_K);
 
-    // Bound matrix accesses and guard scale loads for the final partial M tile.
-    static constexpr bool PAD_M = PadM;
     static constexpr bool GUARD_SFB_LANE = false;
     static constexpr int LOOP_UNROLL = 2;
     static constexpr int SCHEDULE_POLICY = 0;
@@ -127,10 +124,10 @@ struct opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_scale_panel_trait
     static constexpr int LDS_BYTES = Base::SMEM_A_ELEMS + Base::SMEM_B_ELEMS + SFA_PANEL_BYTES + SFB_PANEL_BYTES;
 };
 
-template<int Panel, int Unroll, bool PadM = true>
+template<int Panel, int Unroll>
 struct opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_panel_traits
     : opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_scale_panel_traits<
-        opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_base_traits<PadM>, Panel> {
+        opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_base_traits, Panel> {
     static constexpr int LOOP_UNROLL = Unroll;
     static constexpr bool GUARD_SFB_LANE = true;
 
@@ -153,10 +150,6 @@ struct opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits : Base {
     static constexpr bool WIDE_OUTPUT = WideOutput;
     static constexpr int GROUPED_M = GroupM;
     static_assert(GroupM == 0 || GroupM == 4 || GroupM == 8 || GroupM == 16);
-
-    static constexpr int STATIC_M = 0;
-    static constexpr int STATIC_N = 0;
-    static constexpr bool STATIC_BATCH_STRIDES = false;
 };
 
 // Compile-time options shared by the pin pipeline's parameter families.
@@ -180,9 +173,3 @@ struct opus_gemm_bpreshuffle_pin_scale_traits
     static constexpr int SCALE_LOAD_MODE = LoadMode;
 };
 
-template<class Base, int StaticM, int StaticN>
-struct opus_gemm_bpreshuffle_static_shape_traits : Base {
-    static_assert(StaticM >= 0 && StaticN > 0);
-    static constexpr int STATIC_M = StaticM;
-    static constexpr int STATIC_N = StaticN;
-};
