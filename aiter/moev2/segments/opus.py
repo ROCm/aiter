@@ -33,7 +33,12 @@ from ..dispatch.ops import Op
 from ..problem import ScaleSpec
 from .base import RowRejection, Segment
 from .defaults import BLOCK_SIZE_M, default_block_m
-from .mxfp4 import a8w4_caps, mxfp4_row_rejection, swiglu_bias
+from .mxfp4 import (
+    a8w4_caps,
+    mxfp4_row_rejection,
+    swiglu_bias,
+    unquantized_layout_input,
+)
 
 
 def _opus_stage2_fp8_enabled():
@@ -103,6 +108,9 @@ class OpusGemm1Layout(_OpusStage1):
             Buf("sorted", None, frozenset({"default", "aux_sorted"})),
             Buf("tokens", p.act_in),
         )
+
+    def declines_row(self, p, row):
+        return unquantized_layout_input(row)
 
     def produces(self, p, params):
         return Buf("inter", None, "v2_sorted")

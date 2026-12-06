@@ -72,6 +72,7 @@ ROLES = {
     (Op.QUANT_A1, Op.QUANT_A1): "quant_a1",
     (Op.GEMM1, Op.ACT): "stage1",
     (Op.GEMM1, Op.QUANT_INTER): "stage1",
+    (Op.QUANT_A1, Op.QUANT_INTER): "stage1",
     (Op.QUANT_INTER, Op.QUANT_INTER): "quant_inter",
     (Op.GEMM2, Op.REDUCE): "stage2",
     (Op.QUANT_A1, Op.REDUCE): "one_stage",
@@ -247,7 +248,7 @@ class TwoStage(_Steps):
 
     def quant_a1(self, run, segment):
         c = run.c
-        gemm1 = run.plan.starting(Op.GEMM1).segment
+        gemm1 = run.plan.covering(Op.GEMM1).segment
         run.values["tokens"] = segment.run(
             c.quant_type,
             c["hidden_states"],
@@ -590,6 +591,9 @@ class Mxfp4(_Steps):
             )
         )
         routing = run.values["sorted"]
+        if segment.covers[0] == Op.QUANT_A1:
+            # It quantizes the caller's activations itself.
+            run.values["tokens"] = (c["hidden_states"], None)
         a1, a1_scale = run.values["tokens"]
         # The a16w4 FlyDSL stage 1 and the fused-quant stage 1 kernels allocate their
         # own output.

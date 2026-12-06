@@ -68,6 +68,14 @@ class MoePlan:
                 return choice
         return None
 
+    def covering(self, op) -> SegmentChoice | None:
+        """The segment whose span includes `op`."""
+        for choice in self.segments:
+            first, last = choice.segment.covers
+            if first <= op <= last:
+                return choice
+        return None
+
     def describe(self) -> str:
         chain = " | ".join(str(c) for c in self.segments)
         params = ", ".join(f"{k}={v}" for k, v in self.params.items())

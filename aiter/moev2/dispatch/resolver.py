@@ -352,11 +352,17 @@ def match_row(plans, row):
     if isinstance(k2, str):
         return k2
     for structure in plans:
-        gemm1 = [s for s in structure if s.covers[0] == Op.GEMM1]
+        gemm1 = [s for s in structure if _stage1(s)]
         gemm2 = [s for s in structure if s.covers[0] == Op.GEMM2]
         if gemm1 and gemm2 and gemm1[0].owns(k1) and gemm2[0].owns(k2):
             return structure
     return f"no segments run kernelName1={k1}, kernelName2={k2}"
+
+
+def _stage1(segment):
+    """Whether `segment` is a stage 1: it covers GEMM1 but not GEMM2."""
+    first, last = segment.covers
+    return first <= Op.GEMM1 <= last < Op.GEMM2
 
 
 def _one_stage(structure):
@@ -419,13 +425,13 @@ def _two_stage_plan(
     row,
 ):
     """`row`: the tuned row the plan runs, None for a default."""
-    gemm1 = next(s for s in structure if s.covers[0] == Op.GEMM1)
+    gemm1 = next(s for s in structure if _stage1(s))
     is_asm = kernel_names.ASM in gemm1.prefixes
     if is_asm:
         block_m = stage2_block_m(block_m)
     choices = []
     for segment in structure:
-        if segment.covers[0] == Op.GEMM1:
+        if segment is gemm1:
             params = Params(
                 options, kernel=kernelName1, kernel2=kernelName2, ksplit=ksplit, nt=nt
             )
@@ -447,7 +453,7 @@ def _two_stage_plan(
         Params(block_m=block_m, ksplit=ksplit),
         tuple(c.segment.produces(problem, c.params) for c in choices[:-1]),
     )
-    stage1 = plan.starting(Op.GEMM1)
+    stage1 = plan.covering(Op.GEMM1)
     stage2 = plan.starting(Op.GEMM2)
     metadata = MOEMetadata(
         stage1.segment.build(problem, stage1.params),
@@ -765,7 +771,7 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
         )
         note(f"selected {plan.describe()}")
         return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
-    gemm1 = next(s for s in structure if s.covers[0] == Op.GEMM1)
+    gemm1 = next(s for s in structure if _stage1(s))
     gemm2 = next(s for s in structure if s.covers[0] == Op.GEMM2)
     kernelName2 = gemm2.stage2_kernel(problem, kernelName1, kernelName2)
     tag = f"({kernelName1=}, {kernelName2=})"

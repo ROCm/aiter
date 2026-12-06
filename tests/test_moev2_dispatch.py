@@ -2280,14 +2280,16 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
     }
     shape = (8, 4096, 256, 256, 6, dtypes.bf16, dtypes.fp8, dtypes.fp4x2)
     shape += (QuantType.per_1x32, True, ActivationType.Silu, False, 0, 0)
-    for row, prequantized in ((mxmoe, False), (prequant, True)):
+    # The inline-quant stage 1 quantizes the activations itself: no quant.a1 segment.
+    for row, prequantized, structure in (
+        (mxmoe, False, ("sort.aux", "mxmoe.gemm1_raw", "mxmoe.gemm2")),
+        (prequant, True, ("sort.aux", "quant.a1", "mxmoe.gemm1", "mxmoe.gemm2")),
+    ):
         p = MoeProblem.from_legacy_key(
             *shape, is_shuffled=True, arch="gfx950", cu_num=256
         )
         res = resolve(p, row)
-        assert res.plan.structure()[0] == (
-            "sort.aux", "quant.a1", "mxmoe.gemm1", "mxmoe.gemm2"
-        )  # fmt: skip
+        assert res.plan.structure()[0] == structure
         assert res.metadata.stage1.keywords["kernelName1"] == row["kernelName1"]
         assert res.metadata.prequant is prequantized
     p = MoeProblem.from_legacy_key(
@@ -2382,7 +2384,7 @@ def test_mxmoe_bias_flags_follow_the_kernel_names(monkeypatch):
         token=8, shape=_MXMOE_SHAPE, is_shuffled=True, has_stage2_bias=True
     )
     res = _a4w4_resolve(monkeypatch, p, _MXMOE_ROW)
-    assert res.plan.structure()[0][2] == "mxmoe.gemm1"
+    assert res.plan.structure()[0][1] == "mxmoe.gemm1_raw"
     assert res.metadata.stage2_has_bias and not res.metadata.has_bias
 
 
@@ -2489,9 +2491,12 @@ def test_why_not_names_the_per_path_refusals(monkeypatch):
 def test_a4w4_tuned_rows_pick_the_mxmoe_and_layout_v2_segments(monkeypatch):
     p = _a4w4_problem(token=8, shape=_MXMOE_SHAPE, is_shuffled=True)
     res = _a4w4_resolve(monkeypatch, p, _MXMOE_ROW)
-    assert res.plan.structure()[0] == (
-        "sort.aux", "quant.a1", "mxmoe.gemm1", "mxmoe.gemm2"
-    )  # fmt: skip
+    # The inline-quant stage 1 quantizes the activations itself: no quant.a1 segment.
+    assert res.plan.structure()[0] == ("sort.aux", "mxmoe.gemm1_raw", "mxmoe.gemm2")
+    from aiter.moev2.segments.mxfp4 import _mxmoe_input_quantized
+
+    # A name the MXMOE parser rejects stays with mxmoe.gemm1, whose check_row handles it.
+    assert _mxmoe_input_quantized(_MXMOE_ROW["kernelName1"] + "_bogus")
     m = res.metadata
     assert (m.block_m, m.output_aux, m.fuse_quant, m.prequant) == (
         16,
@@ -2511,6 +2516,13 @@ def test_a4w4_tuned_rows_pick_the_mxmoe_and_layout_v2_segments(monkeypatch):
         "sort", "quant.a1", "flydsl.gemm1_layout", "flydsl_layout.gemm2"
     )  # fmt: skip
     assert res.metadata.skip_inter_quant and res.metadata.output_aux is False
+    # A layout GEMM2 on unquantized activations: the stage 1 would leave quantizing its
+    # output to another launch, outside the ops it covers.
+    bf16 = {**row, "kernelName2": row["kernelName2"].replace("_afp4_", "_abf16_")}
+    res = _a4w4_resolve(monkeypatch, _a4w4_problem(is_shuffled=True), bf16)
+    assert res.declined == (
+        "layout GEMM2 reads bf16 activations, which this stage 1 does not write"
+    )
 
 
 def test_a4w4_rows_legacy_discards_or_overrides(monkeypatch):

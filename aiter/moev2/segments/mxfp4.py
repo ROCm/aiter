@@ -27,7 +27,7 @@ from aiter.ops.flydsl.mxfp4_kname import (
 )
 
 from ..dispatch import kernel_names, overrides
-from ..dispatch.buf import Buf
+from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec, scale_spec
 from .base import Cap, DefaultKernels, RowRejection, Segment, UntunedFallback
@@ -186,6 +186,21 @@ def _row_names(row):
     return (
         str(row.get("kernelName1", "") or "").strip(),
         str(row.get("kernelName2", "") or "").strip(),
+    )
+
+
+def unquantized_layout_input(row) -> str | None:
+    """Why a stage 1 writing a layout GEMM2's input declines `row` (the GEMM2 reads
+    unquantized activations, which such a stage 1 leaves to another launch), or None."""
+    try:
+        parsed = parse_flydsl_v2_gemm2_kernel(_row_names(row)[1])
+    except ValueError:  # the stage 2 checks report it
+        return None
+    a_dtype = None if parsed is None else parsed["a_dtype"]
+    if a_dtype in (None, "fp4", "fp8"):
+        return None
+    return (
+        f"layout GEMM2 reads {a_dtype} activations, which this stage 1 does not write"
     )
 
 
@@ -516,6 +531,9 @@ class FlydslGemm1Layout(_FlydslStage1):
             Buf("tokens", p.act_in),
         )
 
+    def declines_row(self, p, row):
+        return unquantized_layout_input(row)
+
     def produces(self, p, params):
         # fp4 or fp8, as the GEMM2 name says.
         return Buf("inter", None, "v2_sorted")
@@ -655,9 +673,23 @@ class FlydslLayoutGemm2Scatter(FlydslLayoutGemm2):
         return (Buf("sorted", None, "aux_sorted"), Buf("inter", None, "v2_sorted"))
 
 
+def _mxmoe_input_quantized(kernel_name1) -> bool:
+    """Whether MXMOE stage 1 `kernel_name1` reads activations `quant.a1` quantized: fp8
+    ones unless it quantizes inline, fp4 ones unless block_m is 16. A name the MXMOE
+    parser rejects counts as quantized, so `mxmoe.gemm1`'s `check_row` discards or
+    raises on it as legacy does."""
+    try:
+        p1 = _parse_mxfp4_g1_kname(kernel_name1)
+    except (KeyError, ValueError):
+        return True
+    if p1["a_dtype"] == "fp8":
+        return not p1["inline_quant"]
+    return p1["BM"] != 16
+
+
 class MxmoeGemm1(Segment):
-    """MXMOE stage 1 (`flydsl_mxmoe_g1_*`): quantizes its input unless handed fp4,
-    and writes its own sorted, quantized intermediate."""
+    """MXMOE stage 1 (`flydsl_mxmoe_g1_*`) on activations `quant.a1` quantized; writes
+    its own sorted, quantized intermediate."""
 
     name = "mxmoe.gemm1"
     prefixes = (kernel_names.MXMOE,)
@@ -672,6 +704,7 @@ class MxmoeGemm1(Segment):
             kernel is not None
             and kernel.family == kernel_names.MXMOE
             and kernel.stage == 1
+            and _mxmoe_input_quantized(kernel.format())
         )
 
     def reads(self, p):
@@ -718,6 +751,28 @@ class MxmoeGemm1(Segment):
             "prequant": p1["a_dtype"] == "fp8" and not p1["inline_quant"],
             "has_bias": "bias1" in p.features,
         }
+
+
+class MxmoeGemm1Raw(MxmoeGemm1):
+    """MXMOE stage 1 on the caller's activations, which it quantizes inline."""
+
+    name = "mxmoe.gemm1_raw"
+    reach = "tuned"
+    covers = (Op.QUANT_A1, Op.QUANT_INTER)
+
+    def owns(self, kernel) -> bool:
+        return (
+            kernel is not None
+            and kernel.family == kernel_names.MXMOE
+            and kernel.stage == 1
+            and not _mxmoe_input_quantized(kernel.format())
+        )
+
+    def reads(self, p):
+        return (Buf("sorted", None, "aux_sorted"), CALL_INPUT)
+
+    def default_kernels(self, p):
+        return None
 
 
 class MxmoeGemm2(Segment):
