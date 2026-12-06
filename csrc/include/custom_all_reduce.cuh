@@ -4902,7 +4902,12 @@ class CustomAllreduce
     RankData *d_rank_data_base_, *d_rank_data_end_;
     std::vector<void*> graph_unreg_input_buffers_;
     std::vector<void*> graph_unreg_output_buffers_;
-    // a map from IPC handles to opened IPC pointers
+    // A map from IPC handles to opened IPC pointers, for the handles opened
+    // eagerly (constructor, register_input_buffer / register_output_buffer,
+    // initLamport). They stay mapped until the destructor. Handles opened only
+    // by register_graph_buffers live in graph_ipc_handles_ (declared at the
+    // end of the class) so release_graph_buffers() can unmap them; see the
+    // comment above release_graph_buffers().
     std::map<IPC_KEY, char*> ipc_handles_;
 
     // LL / LL128 fast-path staging (the meta buffer's kLLScratchBytes region,
@@ -4948,6 +4953,11 @@ class CustomAllreduce
           d_rank_data_base_(reinterpret_cast<RankData*>(rank_data)),
           d_rank_data_end_(d_rank_data_base_ + rank_data_sz / sizeof(RankData))
     {
+        // Bounds of the rank_data buffer, for release_graph_buffers(). Nothing
+        // is registered yet, so the eager top starts at the first slot.
+        d_rank_data_first_     = d_rank_data_base_;
+        d_rank_data_last_      = d_rank_data_end_;
+        d_rank_data_eager_top_ = d_rank_data_base_;
         for(int i = 0; i < world_size_; i++)
         {
             Signal* rank_sg;
@@ -4998,9 +5008,27 @@ class CustomAllreduce
                            sizeof(uint32_t) * LL128_MAX_BLOCK_NUM));
     }
 
+    // Maps a peer allocation for an eager registration (constructor,
+    // register_input_buffer / register_output_buffer, initLamport). The
+    // mapping is owned by ipc_handles_ and stays until the destructor.
     char* open_ipc_handle(const void* ipc_handle)
     {
-        auto [it, new_handle] = ipc_handles_.insert({*((IPC_KEY*)ipc_handle), nullptr});
+        // A graph registration may already have mapped this allocation. Move
+        // the mapping to ipc_handles_ instead of opening it a second time: from
+        // now on an eager registration points into it, so a later
+        // release_graph_buffers() must not unmap it. Without a release this
+        // changes nothing: the same pointer is returned and the destructor
+        // closes both maps.
+        const IPC_KEY& key = *((const IPC_KEY*)ipc_handle);
+        auto graph_it      = graph_ipc_handles_.find(key);
+        if(graph_it != graph_ipc_handles_.end())
+        {
+            char* ipc_ptr = graph_it->second;
+            graph_ipc_handles_.erase(graph_it);
+            ipc_handles_.emplace(key, ipc_ptr);
+            return ipc_ptr;
+        }
+        auto [it, new_handle] = ipc_handles_.insert({key, nullptr});
         if(new_handle)
         {
             char* ipc_ptr;
@@ -5010,6 +5038,30 @@ class CustomAllreduce
             it->second = ipc_ptr;
         }
         return it->second;
+    }
+
+    // Maps a peer allocation for register_graph_buffers. An allocation an
+    // eager registration already mapped is reused and stays owned by
+    // ipc_handles_; anything else is owned by graph_ipc_handles_, which
+    // release_graph_buffers() unmaps. Either way each handle is opened at
+    // most once per process, exactly as with the single map this replaced.
+    char* open_graph_ipc_handle(const void* ipc_handle)
+    {
+        const IPC_KEY& key = *((const IPC_KEY*)ipc_handle);
+        auto eager_it      = ipc_handles_.find(key);
+        if(eager_it != ipc_handles_.end())
+            return eager_it->second;
+        auto graph_it = graph_ipc_handles_.find(key);
+        if(graph_it != graph_ipc_handles_.end())
+            return graph_it->second;
+        char* ipc_ptr;
+        HIP_CALL(hipIpcOpenMemHandle((void**)&ipc_ptr,
+                                     *((const hipIpcMemHandle_t*)ipc_handle),
+                                     hipIpcMemLazyEnablePeerAccess));
+        // Inserted only once the open succeeded, so a failed open never
+        // leaves a null mapping behind for release_graph_buffers() to close.
+        graph_ipc_handles_.emplace(key, ipc_ptr);
+        return ipc_ptr;
     }
 
     std::pair<std::vector<uint8_t>, std::vector<int64_t>> get_graph_buffer_ipc_meta()
@@ -5086,6 +5138,9 @@ class CustomAllreduce
             }
         }
         auto d_data = d_rank_data_base_++;
+        // Eager slots are never reclaimed: release_graph_buffers() rewinds
+        // d_rank_data_base_ no lower than this.
+        d_rank_data_eager_top_ = d_rank_data_base_;
         HIP_CALL(hipMemcpy(d_data, &data, sizeof(RankData), hipMemcpyHostToDevice));
         input_buffer[self] = d_data;
     }
@@ -5110,6 +5165,9 @@ class CustomAllreduce
             }
         }
         auto d_data = d_rank_data_base_++;
+        // Eager output slots also grow up from the bottom; see
+        // register_input_buffer.
+        d_rank_data_eager_top_ = d_rank_data_base_;
         HIP_CALL(hipMemcpy(d_data, &data, sizeof(RankData), hipMemcpyHostToDevice));
         output_buffers_[self] = d_data;
     }
@@ -5183,6 +5241,12 @@ class CustomAllreduce
     // rank 1 may get the same input address for the second allreduce, but rank 2
     // got a different address. IPC handles have internal reference counting
     // mechanism so overhead should be small.
+    //
+    // The peer mappings this opens go to graph_ipc_handles_ and the slots it
+    // fills are reclaimable: an engine that captures again with the same
+    // object calls release_graph_buffers() between the captures, otherwise
+    // every capture pins its peers' freed graph memory and consumes more of
+    // rank_data. See the comment above release_graph_buffers().
     void register_graph_buffers(const void* const* handles_per_rank,
                                 const int64_t* const* offsets_per_rank)
     {
@@ -5203,7 +5267,7 @@ class CustomAllreduce
                 {
                     auto* ipc_handle_ptr =
                         (const hipIpcMemHandle_t*)handles_per_rank[j] + i;
-                    char* handle = open_ipc_handle(ipc_handle_ptr);
+                    char* handle = open_graph_ipc_handle(ipc_handle_ptr);
                     handle += offsets_per_rank[j][i];
                     rd.ptrs[j] = handle;
                 }
@@ -5224,7 +5288,7 @@ class CustomAllreduce
                 {
                     auto* ipc_handle_ptr =
                         (const hipIpcMemHandle_t*)handles_per_rank[j] + num_input_buffers + i;
-                    char* handle = open_ipc_handle(ipc_handle_ptr);
+                    char* handle = open_graph_ipc_handle(ipc_handle_ptr);
                     handle += offsets_per_rank[j][num_input_buffers + i];
                     rd.ptrs[j] = handle;
                 }
@@ -5253,6 +5317,149 @@ class CustomAllreduce
         d_rank_data_end_ -= num_output_buffers;
         graph_unreg_input_buffers_.clear();
         graph_unreg_output_buffers_.clear();
+    }
+
+    // -----------------------------------------------------------------------
+    // release_graph_buffers(): undo every graph-buffer registration, so one
+    // CustomAllreduce can serve any number of capture rounds.
+    //
+    // Why it exists
+    //   The class was written for engines that capture their CUDA graphs once
+    //   per CustomAllreduce lifetime. Each capture ends with
+    //   register_graph_buffers(), which
+    //     (a) maps every peer's captured buffers into this process with
+    //         hipIpcOpenMemHandle, and
+    //     (b) writes one RankData slot per captured collective into rank_data
+    //         (inputs from d_rank_data_base_ up, outputs from d_rank_data_end_
+    //         down; one slot per collective, never deduplicated).
+    //   Both used to last until the destructor. Some engines now re-capture
+    //   with the same communicator, e.g. an online tuning loop that swaps in
+    //   new kernels and captures again without restarting the engine (seconds
+    //   instead of a ~10 minute restart). Each round then leaks:
+    //     * GPU memory. The old graphs are destroyed and their pool memory is
+    //       freed by its owner, but a peer's IPC mapping keeps the physical
+    //       pages alive: hipFree on the owner only drops the owner's
+    //       reference, the memory is returned once every importer has closed
+    //       its mapping too. The next capture allocates fresh segments, whose
+    //       IPC handles are new, so the handle map cannot dedup them and they
+    //       are opened again. Every round pins one more copy of each peer's
+    //       captured segments (measured on TP4: 27 new mappings per round,
+    //       ~0.33 GiB per peer, while PyTorch's own allocated bytes stay flat).
+    //     * rank_data slots. The cursors only move inwards, so after enough
+    //       rounds check_rank_data_capacity() throws "Rank data buffer is
+    //       overflowed" (8 MiB / 64 B = 131072 slots shared by all rounds).
+    //   This function returns both: it unmaps what graph registration mapped
+    //   and rewinds the cursors to where eager registration left them.
+    //
+    // How to use it (every rank, between two capture rounds)
+    //   1. Destroy every CUDA graph captured through this object (drop the
+    //      torch.cuda.CUDAGraph objects, or graph.reset()), and free their
+    //      memory pool if the old buffers should go back to the GPU
+    //      (torch.cuda.empty_cache()).
+    //   2. Call release_graph_buffers() (Python: CustomAllreduce.
+    //      release_graph_buffers(), or aiter.dist.parallel_state.
+    //      release_graph_buffers() for every group).
+    //   3. Capture again as usual. The next flush registers into the
+    //      reclaimed slots and maps whatever peer buffers the new graphs use.
+    //   It is not a collective and needs no ordering between ranks: it touches
+    //   only this rank's mappings of its peers and this rank's rank_data. The
+    //   next capture's flush is still the collective that pairs buffers across
+    //   ranks, by position, as before. A peer allocation goes back to its GPU
+    //   once its owner has freed it and every rank that mapped it has called
+    //   this, so every rank should call it.
+    //
+    // What is released and what is kept
+    //   * Unmapped: graph_ipc_handles_, i.e. the peer allocations mapped only
+    //     by register_graph_buffers.
+    //   * Kept: ipc_handles_, i.e. peer meta buffers (constructor), the
+    //     register_input_buffer / register_output_buffer buffers (the input
+    //     pool among them) and the Lamport inboxes. A graph registration that
+    //     hits one of these reuses it without owning it, and an eager
+    //     registration that hits a graph mapping takes it over (see
+    //     open_ipc_handle / open_graph_ipc_handle), so no buffer an eager
+    //     registration points to is ever unmapped here.
+    //     One allocation can also end up mapped under two keys: on ROCm 7.0
+    //     hipIpcGetMemHandle leaves the last 12 bytes of the 64-byte handle
+    //     unwritten, the graph export zeroes its buffer but the Python eager
+    //     export (IPCBufferPool._broadcast_ipc) does not, so the two exports
+    //     of one allocation usually differ. hipIpcOpenMemHandle then returns
+    //     the same address for both and counts the references, so closing
+    //     the graph key leaves the eager mapping valid (checked on MI308X,
+    //     ROCm 7.0.2; op_tests/multigpu_tests/
+    //     test_custom_allreduce_graph_recapture.py, scenario "promote").
+    //   * Rewound: d_rank_data_end_ back to the last slot (only graph outputs
+    //     take slots there), d_rank_data_base_ back to d_rank_data_eager_top_,
+    //     one past the highest eager slot. Graph input slots that sit below an
+    //     eager slot (an eager registration made between two capture rounds)
+    //     stay taken; that costs at most the graph slots of the rounds before
+    //     it and is 0 for engines that register eagerly only at startup.
+    //   * Dropped: buffers recorded by a capture that never reached its flush
+    //     (a failed capture), so the next flush does not register them.
+    //
+    // Safety
+    //   * The caller must have destroyed every graph captured before the
+    //     release. A captured kernel has the RankData* slot address baked in,
+    //     and the slot holds the peers' mapped addresses: replaying an old
+    //     graph afterwards reads slots the next capture overwrites and peer
+    //     addresses that are no longer mapped (a GPU page fault, or silently
+    //     wrong data). This cannot be checked here.
+    //   * Must not run during a capture: the pending buffers of that capture
+    //     would be dropped while its kernels already point at their slots, and
+    //     synchronizing the device is not a legal operation during stream
+    //     capture. The Python wrapper refuses it inside
+    //     CustomAllreduce.capture().
+    //   * The current device must be this communicator's device (the Python
+    //     wrapper sets it). The device is synchronized before anything is
+    //     unmapped, so replays still in flight finish first.
+    //   * Nothing a peer uses is invalidated: a peer reads this rank's buffers
+    //     through its own mappings, which this call does not touch.
+    //   * Nothing runs unless a caller asks for it. An engine that captures
+    //     once and never calls this gets the same mappings, the same slot
+    //     addresses and the same teardown as before this function existed.
+    // -----------------------------------------------------------------------
+    void release_graph_buffers()
+    {
+        HIP_CALL(hipDeviceSynchronize());
+        // Erase as we go: if a close fails and throws, the mappings already
+        // closed are not closed again by the destructor.
+        for(auto it = graph_ipc_handles_.begin(); it != graph_ipc_handles_.end();)
+        {
+            char* ipc_ptr = it->second;
+            it            = graph_ipc_handles_.erase(it);
+            HIP_CALL(hipIpcCloseMemHandle(ipc_ptr));
+        }
+        d_rank_data_base_ = d_rank_data_eager_top_;
+        d_rank_data_end_  = d_rank_data_last_;
+        graph_unreg_input_buffers_.clear();
+        graph_unreg_output_buffers_.clear();
+    }
+
+    // Read-only snapshot of the registration bookkeeping, for tests and leak
+    // checks. Field order is GraphBufferState; the Python side
+    // (CustomAllreduce.graph_buffer_state) names the fields in the same order.
+    enum GraphBufferState : int
+    {
+        kEagerIpcHandles = 0, // peer allocations mapped by eager registration
+        kGraphIpcHandles,     // peer allocations mapped only by graph registration
+        kInputSlotsUsed,      // slots taken from the bottom (eager + graph inputs)
+        kOutputSlotsUsed,     // slots taken from the top (graph outputs)
+        kEagerSlotsUsed,      // bottom slots release_graph_buffers() keeps
+        kPendingBuffers,      // recorded by a capture, not registered yet
+        kTotalSlots,          // capacity of rank_data
+        kGraphBufferStateLen
+    };
+    std::array<int64_t, kGraphBufferStateLen> graph_buffer_state() const
+    {
+        std::array<int64_t, kGraphBufferStateLen> s{};
+        s[kEagerIpcHandles] = (int64_t)ipc_handles_.size();
+        s[kGraphIpcHandles] = (int64_t)graph_ipc_handles_.size();
+        s[kInputSlotsUsed]  = (int64_t)(d_rank_data_base_ - d_rank_data_first_);
+        s[kOutputSlotsUsed] = (int64_t)(d_rank_data_last_ - d_rank_data_end_);
+        s[kEagerSlotsUsed]  = (int64_t)(d_rank_data_eager_top_ - d_rank_data_first_);
+        s[kPendingBuffers] =
+            (int64_t)(graph_unreg_input_buffers_.size() + graph_unreg_output_buffers_.size());
+        s[kTotalSlots] = (int64_t)(d_rank_data_last_ - d_rank_data_first_);
+        return s;
     }
 
     /*
@@ -7009,7 +7216,38 @@ void dispatchAllReduceMhcPostSplit(hipStream_t stream,
     {
         HIP_CALL(hipIpcCloseMemHandle(ptr));
     }
+    // Graph mappings not released by release_graph_buffers(). Together with
+    // the loop above this closes the same set of mappings the single
+    // ipc_handles_ map held before the split.
+    for(auto [_, ptr] : graph_ipc_handles_)
+    {
+        HIP_CALL(hipIpcCloseMemHandle(ptr));
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Bookkeeping for release_graph_buffers() (see the comment above it).
+//
+// Declared last on purpose. module_fused_ar_mhc is a separate .so that
+// reinterpret_casts the CustomAllreduce* created by module_custom_all_reduce
+// and accesses its members at the offsets it was compiled with, and the JIT
+// does not rebuild an existing .so when this header changes. Appending keeps
+// every pre-existing member at its old offset, so a stale build of either
+// module still agrees with the other on everything it uses. Keep new members
+// below this line for the same reason.
+// ---------------------------------------------------------------------------
+
+// Peer allocations mapped only by register_graph_buffers, keyed like
+// ipc_handles_. A key is in at most one of the two maps.
+std::map<IPC_KEY, char*> graph_ipc_handles_;
+// First slot and one past the last slot of the rank_data buffer (the initial
+// d_rank_data_base_ / d_rank_data_end_).
+RankData* d_rank_data_first_ = nullptr;
+RankData* d_rank_data_last_  = nullptr;
+// One past the highest slot taken by register_input_buffer /
+// register_output_buffer; release_graph_buffers() rewinds d_rank_data_base_
+// to it.
+RankData* d_rank_data_eager_top_ = nullptr;
 };
 
 template <typename T>

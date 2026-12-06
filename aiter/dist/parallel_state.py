@@ -823,6 +823,20 @@ class GroupCoordinator:
         with torch.cuda.stream(stream), maybe_ca_context:
             yield graph_capture_context
 
+    def release_graph_buffers(self) -> None:
+        """Undo the graph-buffer registrations of this group's earlier
+        ``graph_capture()`` calls, for engines that capture again without
+        rebuilding the group (see ``CustomAllreduce.release_graph_buffers`` for
+        why, how and the safety contract). Call it on every rank after every
+        graph captured with this group is destroyed and before the next
+        capture. Local to the rank; a no-op for groups without custom
+        all-reduce."""
+        if self.device_communicator is None:
+            return
+        ca_comm = getattr(self.device_communicator, "ca_comm", None)
+        if ca_comm is not None:
+            ca_comm.release_graph_buffers()
+
     def all_reduce(
         self,
         input_: torch.Tensor,
@@ -2156,6 +2170,41 @@ def graph_capture():
         for group in _CUSTOM.values():
             stack.enter_context(group.graph_capture(context))
         yield context
+
+
+def release_graph_buffers() -> None:
+    """Prepare every live group for another round of ``graph_capture()``.
+
+    Why: each ``graph_capture()`` registers the buffers its graphs use with the
+    custom all-reduce of each group: it maps the peers' captured buffers into
+    this process over IPC and takes slots in a fixed-size table. Those
+    registrations used to last as long as the group, which is fine for an
+    engine that captures once. An engine that re-captures without restarting
+    (e.g. an online tuning loop that swaps kernels and captures again) leaked
+    on every round: the peers' mappings kept the old graphs' freed memory
+    pinned (~0.33 GiB per peer per round measured on TP4) and the table
+    eventually overflowed.
+
+    How, on every rank::
+
+        graphs.clear()                          # destroy every captured graph
+        parallel_state.release_graph_buffers()  # this function
+        torch.cuda.empty_cache()                # optional: return the old pool
+        with graph_capture() as ctx: ...        # capture the next round
+
+    Safety: replaying a graph captured before this call is undefined (it reads
+    table slots the next capture overwrites and peer memory that is no longer
+    mapped), so every such graph must be destroyed first. It raises if called
+    inside a capture. It is not a collective. Eagerly registered buffers are
+    kept. See ``CustomAllreduce.release_graph_buffers`` for the details.
+    """
+    seen = set()
+    for ref in list(_groups.values()):
+        group = ref()
+        if group is None or id(group) in seen:
+            continue
+        seen.add(id(group))
+        group.release_graph_buffers()
 
 
 _ENABLE_CUSTOM_ALL_REDUCE = True

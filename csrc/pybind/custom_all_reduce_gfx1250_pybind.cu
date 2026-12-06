@@ -92,6 +92,9 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("_fa"), py::arg("handle_out"), py::arg("offset_out"));
     m.def("register_graph_buffers_ipc", &aiter::register_graph_buffers_ipc,
           py::arg("_fa"), py::arg("handle_ptrs"), py::arg("offset_ptrs"));
+    m.def("release_graph_buffers", &aiter::release_graph_buffers, py::arg("_fa"));
+    m.def("get_graph_buffer_state", &aiter::get_graph_buffer_state,
+          py::arg("_fa"), py::arg("state_out"));
     m.def("start_sync_latency", &aiter::start_sync_latency,
           py::arg("_fa"), py::arg("blocks"));
     m.def("end_sync_latency", &aiter::end_sync_latency,
