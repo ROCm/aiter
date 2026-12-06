@@ -385,6 +385,24 @@ _MHA_V4_MERGE_8BIT_QK_FORMATS = (AttentionFormat.INT8, *_FP8_FORMATS)
 _MHA_V4_MERGE_SCALE_BATCHED = 2.0
 # The merge unrolls over the count, and no measured shape gained past 6.
 _MHA_V4_MAX_AUTO_KV_SPLITS = 16
+# kv_splits="auto" under a causal mask, whose slices are cut inside the kernel: the fewest keys
+# of the longest walk a slice keeps, the most slices (no measured shape gained past 8), and a cost
+# model in keys of that walk, fit on MI355X and MI350X (graph replay, hd256 MXFP4/6/8, 14 shapes
+# of 20 to 256 work-groups). Its picks are 1.8% above the best measured count on average, 14% at
+# most, and never above the unsplit launch; on 9 further shapes of 8 to 288 work-groups, 2.9%
+# and 11%. A loaded GPU walks a key slower, so the work shared by the CUs counts this many times;
+# a round of work-groups past the first costs these keys before it walks any; and the merge
+# costs a launch plus every output row of every slice.
+_MHA_V4_MIN_CAUSAL_SLICE_TOKENS = 256
+_MHA_V4_MAX_CAUSAL_KV_SPLITS = 8
+_MHA_V4_CAUSAL_LOAD = 1.5
+_MHA_V4_CAUSAL_ROUND_KEYS = 500
+_MHA_V4_CAUSAL_MERGE_KEYS = 375
+_MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW = 0.015
+# The MXFP8 row (FP8 Q) walks a key 1.5 times slower than the MXFP4 row, so its rounds and merge
+# are worth that many fewer of its keys: at 128 to 256 work-groups two slices take 6-14% less
+# time than one for MXFP8 and none for MXFP4.
+_MHA_V4_CAUSAL_FP8_KEY_TIME = 1.5
 
 
 def native_fp8_format() -> AttentionFormat:
@@ -689,8 +707,8 @@ def _mha_v4_manifest_path(gfx: str) -> str:
 
 
 @functools.cache
-def _mha_v4_dense_rows_from_manifest() -> frozenset[tuple[int, ...]]:
-    """Dense manifest rows, each as mha_v4_operands() + (hdim_q, ts_kv).
+def _mha_v4_dense_rows_from_manifest(mask: int = 0) -> frozenset[tuple[int, ...]]:
+    """Dense manifest rows of one `mask`, each as mha_v4_operands() + (hdim_q, ts_kv).
 
     The head dimension is carried because the hd256 MX rows take the same operands as their hd128
     rows on a different KV tile.
@@ -703,7 +721,10 @@ def _mha_v4_dense_rows_from_manifest() -> frozenset[tuple[int, ...]]:
             for row in csv.DictReader(
                 filter(lambda line: not line.startswith("#"), handle)
             ):
-                if int(row["mode"]) == _MHA_V4_DENSE_MODE:
+                if (
+                    int(row["mode"]) == _MHA_V4_DENSE_MODE
+                    and int(row.get("mask") or 0) == mask
+                ):
                     rows.add(
                         mha_v4_operands(
                             row["q_format"],
@@ -735,6 +756,7 @@ def _mha_v4_dense_kv_tile_from_manifest(
     v_scale_mode: int,
     v_pack: int,
     head_dim: int,
+    mask: int,
 ) -> int:
     head = (
         q_format,
@@ -747,7 +769,7 @@ def _mha_v4_dense_kv_tile_from_manifest(
         head_dim,
     )
     kv_tiles = {
-        row[-1] for row in _mha_v4_dense_rows_from_manifest() if row[:-1] == head
+        row[-1] for row in _mha_v4_dense_rows_from_manifest(mask) if row[:-1] == head
     }
     if len(kv_tiles) > 1:
         raise ValueError(
@@ -757,13 +779,13 @@ def _mha_v4_dense_kv_tile_from_manifest(
 
 
 @functools.cache
-def _mha_v4_dense_kv_tile(operands, head_dim: int) -> int:
+def _mha_v4_dense_kv_tile(operands, head_dim: int, mask: int = 0) -> int:
     """The KV tile of the dense row for `operands` (mha_v4_operands()) at `head_dim`, or 0.
 
     Not mha_v4_kv_tile(), which answers for the block-sparse rows: a dense row need not share
-    its recipe's sparse geometry.
+    its recipe's sparse geometry. `mask` 1 asks for the causal row.
     """
-    return _mha_v4_dense_kv_tile_from_manifest(*operands, head_dim)
+    return _mha_v4_dense_kv_tile_from_manifest(*operands, head_dim, mask)
 
 
 def _is_fp8_format(format: AttentionFormat) -> bool:
@@ -1054,11 +1076,13 @@ def _fmha_v4_fwd_fake(
     softmax_scale: float,
     seqlens_k: Optional[Tensor],  # noqa: UP045
     lse: Optional[Tensor],  # noqa: UP045
+    causal_block: int,
+    kv_splits: int,
 ) -> None:
     del q, k, v, q_descale, k_descale, v_descale
     del q_format, k_format, v_format, v_pack
     del q_scale_mode, k_scale_mode, v_scale_mode, softmax_scale
-    del out, seqlens_k, lse
+    del out, seqlens_k, lse, causal_block, kv_splits
 
 
 @compile_ops(
@@ -1084,6 +1108,8 @@ def _fmha_v4_fwd(
     softmax_scale: float,
     seqlens_k: Optional[Tensor],  # noqa: UP045
     lse: Optional[Tensor],  # noqa: UP045
+    causal_block: int,
+    kv_splits: int,
 ) -> None: ...
 
 
@@ -1106,6 +1132,8 @@ def _mha_v4_fwd_launch(
     softmax_scale: float,
     seqlens_k: Optional[Tensor],  # noqa: UP045
     lse: Optional[Tensor],  # noqa: UP045
+    causal_block: int = 0,
+    kv_splits: int = 1,
 ) -> None:
     _fmha_v4_fwd(
         q,
@@ -1125,6 +1153,8 @@ def _mha_v4_fwd_launch(
         softmax_scale,
         seqlens_k,
         lse,
+        causal_block,
+        kv_splits,
     )
 
 
@@ -1147,11 +1177,13 @@ def _mha_v4_fwd_launch_fake(
     softmax_scale: float,
     seqlens_k: Optional[Tensor],  # noqa: UP045
     lse: Optional[Tensor],  # noqa: UP045
+    causal_block: int = 0,
+    kv_splits: int = 1,
 ) -> None:
     del q, k, v, q_descale, k_descale, v_descale, out
     del q_format, k_format, v_format, v_pack
     del q_scale_mode, k_scale_mode, v_scale_mode, softmax_scale
-    del seqlens_k, lse
+    del seqlens_k, lse, causal_block, kv_splits
 
 
 def _fmha_v4_fwd_sparse_fake(
@@ -1688,6 +1720,48 @@ def _check_key_lengths_capable(
         )
 
 
+def _causal_kv_tile(
+    q_format: AttentionFormat,
+    k_format: AttentionFormat,
+    v_format: AttentionFormat,
+    scale_modes,
+    v_pack: AttentionPack,
+    head_dim: int,
+    causal_block: int,
+    kv_splits: Union[int, str],  # noqa: UP007
+    zero_means_auto: bool,
+) -> int:
+    """Check a causal BSHD call's arguments and return the KV tile of the row that serves it.
+
+    zero_means_auto accepts kv_splits=0, the "auto" a launch op passes on."""
+    if (
+        isinstance(causal_block, bool)
+        or not isinstance(causal_block, int)
+        or causal_block < 1
+    ):
+        raise ValueError(f"causal_block must be a positive int, got {causal_block!r}")
+    if kv_splits != "auto" and (
+        isinstance(kv_splits, bool)
+        or not isinstance(kv_splits, int)
+        or kv_splits < (0 if zero_means_auto else 1)
+    ):
+        raise ValueError(
+            f'kv_splits must be a positive int or "auto", got {kv_splits!r}'
+        )
+    kv_tile = _mha_v4_dense_kv_tile(
+        mha_v4_operands(q_format, k_format, v_format, *scale_modes, v_pack),
+        head_dim,
+        1,
+    )
+    if kv_tile == 0:
+        raise NotImplementedError(
+            f"{get_gfx()} has no causal dense MHA v4 row for Q={q_format.name} "
+            f"K={k_format.name} V={v_format.name} at head dimension {head_dim}; BF16 "
+            "operands mask causally in THD (cu_seqlens)"
+        )
+    return kv_tile
+
+
 def _empty_lse(q: Tensor, return_lse: bool) -> Optional[Tensor]:  # noqa: UP045
     """An FP32 ``[batch, heads, Sq]`` LSE buffer for a BSHD ``q``, or None.
 
@@ -1784,8 +1858,11 @@ def mha_v4_packed(
     sorted_dispatch: Optional[bool] = None,  # noqa: UP045
     mean_k_var_scale: Optional[Tensor] = None,  # noqa: UP045
     sol_tilt: Optional[tuple[int, int, Tensor]] = None,  # noqa: UP045
+    causal: bool = False,
+    causal_block: int = 1,
+    kv_splits: Union[int, str] = 1,  # noqa: UP007
 ) -> Union[Tensor, tuple[Tensor, Tensor]]:  # noqa: UP007
-    """Launch non-causal MHA v4 over pre-quantized BSHD operands.
+    """Launch MHA v4 over pre-quantized BSHD operands.
 
     Formats, packing, and scale modes select an explicit ASM row. Packed widths and
     nonstandard K layouts are validated before launch; output is BF16 BSHD.
@@ -1867,6 +1944,11 @@ def mha_v4_packed(
     adds its K-scale plane stride after them. The mxfp8, bf16fp8 and bf16 rows take
     sol_tilt_scaled_params' three-element tensor: the same value shift and score multiplier, plus
     the row's second plane stride.
+
+    causal masks a dense launch as mha_v4 describes, in blocks of causal_block tokens, on the
+    operands' causal row. kv_splits then cuts every work-group's key walk into that many slices
+    inside the one launch, merged by their LSE; "auto", or 0 across a launch op, is
+    mha_v4_kv_splits(causal=True).
     """
     lut = _packed_lut_triple(kv_block_indices, lut_start, lut_count)
     pooled = _sol_attn_triple(mean_k, mean_v, block_bitmap)
@@ -1967,6 +2049,45 @@ def mha_v4_packed(
 
     if softmax_scale is None:
         softmax_scale = logical_head_dim**-0.5
+    slices = 1
+    if causal:
+        if lut is not None:
+            raise NotImplementedError(
+                "causal MHA v4 does not combine with a block LUT yet"
+            )
+        kv_tile = _causal_kv_tile(
+            q_format,
+            k_format,
+            v_format,
+            scale_modes,
+            v_pack,
+            logical_head_dim,
+            causal_block,
+            kv_splits,
+            zero_means_auto=True,
+        )
+        if kv_splits in ("auto", _KV_SPLITS_AT_LAUNCH):
+            slices = mha_v4_kv_splits(
+                batch,
+                query_length,
+                query_heads,
+                k.shape[1],
+                q.device,
+                q_format=q_format,
+                causal=True,
+            )
+        elif kv_splits > max(k.shape[1] // kv_tile, 1):
+            raise ValueError(
+                f"kv_splits={kv_splits} must leave every slice of the longest key walk at "
+                f"least one {kv_tile}-key tile: at most {max(k.shape[1] // kv_tile, 1)} for "
+                f"key length {k.shape[1]}"
+            )
+        else:
+            slices = kv_splits
+    elif causal_block != 1 or kv_splits != 1:
+        raise ValueError(
+            "causal_block and kv_splits shape mha_v4_packed's causal launch; pass causal=True"
+        )
     if seqlens_k is not None:
         if kv_block_indices is not None:
             raise NotImplementedError(
@@ -2014,8 +2135,29 @@ def mha_v4_packed(
         int(v_scale_mode),
         softmax_scale,
     )
-    if lut is None:
-        _mha_v4_fwd_launch(*launch_args, seqlens_k, lse)
+    if lut is None and slices == 1:
+        _mha_v4_fwd_launch(
+            *launch_args, seqlens_k, lse, causal_block if causal else 0, 1
+        )
+    elif lut is None:
+        # The launcher writes slice i of batch b as batch b * slices + i of the partials, the
+        # layout lse_merge folds.
+        partial_out = out.new_empty((batch * slices, *out.shape[1:]))
+        partial_lse = torch.empty(
+            (batch * slices, query_heads, query_length),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        _mha_v4_fwd_launch(
+            *launch_args[:6],
+            partial_out,
+            *launch_args[7:],
+            seqlens_k,
+            partial_lse,
+            causal_block,
+            slices,
+        )
+        _merge_kv_splits(partial_out, partial_lse, out, lse)
     else:
         mode_name = "Sol-Attn" if pooled is not None else "sorted-sparse"
         operands = mha_v4_operands(
@@ -2080,6 +2222,8 @@ def _launch_mxfp4_coalesced(
     softmax_scale: float,
     seqlens_k: Optional[Tensor],  # noqa: UP045
     lse: Optional[Tensor],  # noqa: UP045
+    causal_block: int = 0,
+    kv_splits: int = 1,
 ) -> None:
     resolved_v_format = AttentionFormat(v_format)
     resolved_v_pack = AttentionPack(v_pack)
@@ -2111,6 +2255,9 @@ def _launch_mxfp4_coalesced(
         return_lse=lse is not None,
         v_pack=resolved_v_pack,
         seqlens_k=seqlens_k,
+        causal=causal_block > 0,
+        causal_block=max(causal_block, 1),
+        kv_splits=kv_splits,
     )
 
 
@@ -2128,9 +2275,12 @@ def _launch_mxfp4_coalesced_fake(
     softmax_scale: float,
     seqlens_k: Optional[Tensor],  # noqa: UP045
     lse: Optional[Tensor],  # noqa: UP045
+    causal_block: int = 0,
+    kv_splits: int = 1,
 ) -> None:
     del q, q_descale, k_data, k_descale, v_data, v_descale, out
     del v_format, v_pack, softmax_scale, seqlens_k, lse
+    del causal_block, kv_splits
 
 
 @_launch_op("aiter::mha_v4_launch_mxfp6_v3")
@@ -2149,6 +2299,8 @@ def _launch_mxfp6(
     softmax_scale: float,
     seqlens_k: Optional[Tensor],  # noqa: UP045
     lse: Optional[Tensor],  # noqa: UP045
+    causal_block: int = 0,
+    kv_splits: int = 1,
 ) -> None:
     resolved_v_format = AttentionFormat(v_format)
     resolved_v_pack = AttentionPack(v_pack)
@@ -2186,6 +2338,9 @@ def _launch_mxfp6(
         return_lse=lse is not None,
         v_pack=resolved_v_pack,
         seqlens_k=seqlens_k,
+        causal=causal_block > 0,
+        causal_block=max(causal_block, 1),
+        kv_splits=kv_splits,
     )
 
 
@@ -2205,9 +2360,12 @@ def _launch_mxfp6_fake(
     softmax_scale: float,
     seqlens_k: Optional[Tensor],  # noqa: UP045
     lse: Optional[Tensor],  # noqa: UP045
+    causal_block: int = 0,
+    kv_splits: int = 1,
 ) -> None:
     del q, q_descale, k_raw, k_descale_raw, v_data, v_descale
     del sequence_k, heads, v_format, v_pack, softmax_scale, seqlens_k, lse
+    del causal_block, kv_splits
     del out
 
 
@@ -2225,6 +2383,8 @@ def _launch_mxfp8_hd256(
     softmax_scale: float,
     seqlens_k: Optional[Tensor],  # noqa: UP045
     lse: Optional[Tensor],  # noqa: UP045
+    causal_block: int = 0,
+    kv_splits: int = 1,
 ) -> None:
     # The record view is built here, behind the op boundary, as the MXFP6 launcher does its own.
     mha_v4_packed(
@@ -2243,6 +2403,9 @@ def _launch_mxfp8_hd256(
         lse=lse,
         return_lse=lse is not None,
         seqlens_k=seqlens_k,
+        causal=causal_block > 0,
+        causal_block=max(causal_block, 1),
+        kv_splits=kv_splits,
     )
 
 
@@ -2260,9 +2423,12 @@ def _launch_mxfp8_hd256_fake(
     softmax_scale: float,
     seqlens_k: Optional[Tensor],  # noqa: UP045
     lse: Optional[Tensor],  # noqa: UP045
+    causal_block: int = 0,
+    kv_splits: int = 1,
 ) -> None:
     del q, q_descale, k_records, k_descale, v, v_descale, out
     del sequence_k, heads, softmax_scale, seqlens_k, lse
+    del causal_block, kv_splits
 
 
 @_launch_op("aiter::mha_v4_merge_kv_splits")
@@ -2309,6 +2475,7 @@ def mha_v4_kv_splits(
     *,
     ragged: bool = False,
     q_format: AttentionFormat = AttentionFormat.BF16,
+    causal: bool = False,
 ) -> int:
     """The KV split count mha_v4(kv_splits="auto") uses for these shapes on `device`.
 
@@ -2329,9 +2496,46 @@ def mha_v4_kv_splits(
     merge. The merge is worth more keys for an 8-bit `q_format` (INT8/FP8 and FP8/FP8), whose
     rows walk a key faster, and past batch 1, where each split also copies the queries. The
     same divisor and ragged rules decide which n are candidates.
+
+    `causal` answers for a causal BSHD launch, whose row slices each work-group's key walk
+    itself: a count has nothing to divide and costs no copy, `ragged` is not read, and
+    `q_format` only tells the MXFP8 row (FP8 Q), whose slower keys make the same rounds and
+    merge cheaper next to its walk. A grid that fits the CUs takes as long as its heaviest
+    work-group, the one that walks every key, and n slices cut that walk n times, down to the
+    time the CUs need for all the work together. Slices past the CU count wait for a later
+    round. The count with the least walk plus rounds plus merge wins, so a grid that already
+    loads the GPU stays whole.
     """
     work_groups = max(batch * query_heads * -(-query_length // _MHA_V4_Q_TILE), 1)
     cus = torch.cuda.get_device_properties(device).multi_processor_count
+    if causal:
+        rows = batch * query_length * query_heads
+        most = min(
+            _MHA_V4_MAX_CAUSAL_KV_SPLITS,
+            key_length // _MHA_V4_MIN_CAUSAL_SLICE_TOKENS,
+        )
+        # A query tile walks key_length - query_length / 2 keys on average.
+        shared = (
+            _MHA_V4_CAUSAL_LOAD
+            * work_groups
+            * (key_length - min(query_length, key_length) / 2)
+            / cus
+        )
+        key_time = _MHA_V4_CAUSAL_FP8_KEY_TIME if q_format in _FP8_FORMATS else 1.0
+        best, best_cost = 1, max(float(key_length), shared)
+        for n in range(2, most + 1):
+            cost = (
+                max(key_length / n, shared)
+                + (
+                    _MHA_V4_CAUSAL_ROUND_KEYS * (-(-work_groups * n // cus) - 1)
+                    + _MHA_V4_CAUSAL_MERGE_KEYS
+                    + _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW * rows * n
+                )
+                / key_time
+            )
+            if cost < best_cost:
+                best, best_cost = n, cost
+        return best
     if 2 * work_groups > cus:
         most = min(
             _MHA_V4_MAX_AUTO_KV_SPLITS, key_length // _MHA_V4_MIN_KV_SPLIT_TOKENS
@@ -2879,8 +3083,9 @@ def mha_v4(
     cu_seqlens: Optional[Tensor] = None,  # noqa: UP045
     max_seqlen: Optional[int] = None,  # noqa: UP045
     causal: bool = False,
+    causal_block: int = 1,
 ) -> Union[Tensor, tuple[Tensor, Tensor]]:  # noqa: UP007
-    """Quantize BF16 BSHD operands and run non-causal MHA v4.
+    """Quantize BF16 BSHD operands and run MHA v4.
 
     Q and K formats must match. Formats select the canonical quantizers and
     scale modes unless all three scale-mode arguments select another supported
@@ -2933,12 +3138,25 @@ def mha_v4(
     so a count has nothing to divide: a slice keeps at least 256 keys of the longest document's
     walk, and the per-slice outputs hold a split pack's output under 4 GiB. ``"auto"`` takes the
     most slices that still fit the grid on the CUs once.
+    ``causal`` on BSHD operands masks from the bottom right, as flash-attn does: the queries are
+    the last Sq positions of the keys, so query i stands at key position p = i + Sk - Sq and sees
+    keys [0, p]. ``causal_block`` widens that to whole blocks of that many tokens, keys
+    [0, (p // causal_block + 1) * causal_block): a query sees all of its own block, as
+    block-wise (chunked) causal models need. With ``seqlens_k``, Sk is each batch's own length.
+    A query before the first key sees nothing: its output is 0 and its LSE -inf. For MXFP4,
+    MXFP6 and MXFP8 operands at head dimension 256 on gfx950, without ``block_mask``.
+    ``kv_splits`` here cuts each work-group's key walk into slices inside the one launch, as in
+    THD, and a slice keeps at least one KV tile of the longest walk.
     """
     if cu_seqlens is not None:
         if block_mask is not None or seqlens_k is not None:
             raise NotImplementedError(
                 "mha_v4 with cu_seqlens attends over whole documents; it does not combine "
                 "with block_mask or seqlens_k"
+            )
+        if causal_block != 1:
+            raise NotImplementedError(
+                "mha_v4 with cu_seqlens masks per token; causal_block needs BSHD operands"
             )
         return _mha_v4_thd(
             q,
@@ -2963,10 +3181,10 @@ def mha_v4(
             return_lse,
             kv_splits,
         )
-    if causal:
-        raise NotImplementedError(
-            "mha_v4 masks causally over THD operands only; pass cu_seqlens and max_seqlen"
-        )
+    if causal and block_mask is not None:
+        raise NotImplementedError("causal mha_v4 does not combine with block_mask yet")
+    if not causal and causal_block != 1:
+        raise ValueError("causal_block sizes the causal mask; pass causal=True")
     if max_seqlen is not None:
         raise ValueError("max_seqlen is cu_seqlens' longest document; pass both")
     if return_lse:
@@ -2999,6 +3217,24 @@ def mha_v4(
         recipe.kind == _RawRecipeKind.MXFP8,
     )
     q_scale_mode, k_scale_mode, v_scale_mode = recipe.scale_modes
+    # A causal row slices the keys inside its launch, so the count goes to the launcher, which
+    # picks an "auto" one itself, and nothing is folded into the batch here.
+    slices = 1
+    if causal:
+        _causal_kv_tile(
+            q_format,
+            k_format,
+            v_format,
+            recipe.scale_modes,
+            recipe.v_pack,
+            q.shape[-1],
+            causal_block,
+            kv_splits,
+            zero_means_auto=False,
+        )
+        slices = _KV_SPLITS_AT_LAUNCH if kv_splits == "auto" else kv_splits
+        kv_splits = 1
+    causal_launch = (causal_block if causal else 0, slices)
     splits = _resolve_kv_splits(
         kv_splits,
         recipe,
@@ -3175,7 +3411,7 @@ def mha_v4(
 
     if launch is not None:
         lse_out = _empty_lse(q, return_lse)
-        launch(lse_out)
+        launch(lse_out, *causal_launch)
         if return_lse:
             return out, _restore_k_mean_in_lse(lse_out, q, k_mean_lse, softmax_scale)
         return out
@@ -3245,6 +3481,9 @@ def mha_v4(
         return_lse=return_lse,
         v_pack=recipe.v_pack,
         seqlens_k=seqlens_k,
+        causal=causal,
+        causal_block=causal_block,
+        kv_splits=slices,
         **packed_lut,
     )
     if return_lse:

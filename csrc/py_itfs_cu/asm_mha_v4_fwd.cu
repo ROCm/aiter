@@ -98,12 +98,23 @@ struct ScalarSlot
 // the caller to merge by LSE. Left zero, the row walks its keys once and writes in place.
 // cu_budget is read only by a row that declares pair_split: the CUs a causal pair's kv_splits + 1
 // work-groups must fit; left zero, such a row runs every pair on kv_splits work-groups.
+// A dense causal row that declares kv_range reads only count: its grid's x covers the Q tiles
+// times count, and slice i of batch b writes its O and LSE as output batch b * count + i.
 struct KvSplitSlot
 {
     uint32_t count;
     uint32_t o_stride;
     uint32_t lse_stride;
     uint32_t cu_budget;
+};
+
+// The mask of a dense row whose mask column is 1, in blocks of `block` tokens: the query at key
+// position p = q + key_length - seqlen_q sees keys [0, (p / block + 1) * block), so 1 is the
+// causal mask. Such a row reads 0 as 1.
+struct CausalSlot
+{
+    uint32_t block;
+    uint32_t padding[3];
 };
 
 // Fixed-width slots reproduce the 656-byte kernarg layout embedded in MHA v4 code objects.
@@ -141,10 +152,11 @@ struct __attribute__((packed)) FmhaV4Kernarg
     ConstPointerSlot ptr_qseq;
     ConstPointerSlot ptr_kseq;
     ScalarSlot s_lse_Hs;
-    // ptr_qseq_padding in the v1 layout. THD rows, whose documents carry no padding, read their
-    // KV split from it.
+    // ptr_qseq_padding in the v1 layout. THD rows, whose documents carry no padding, and dense
+    // causal rows read their KV split from it.
     KvSplitSlot kv_split;
-    ConstPointerSlot ptr_kseq_padding;
+    // ptr_kseq_padding in the v1 layout.
+    CausalSlot causal;
     ConstPointerSlot ptr_q_descale;
     ConstPointerSlot ptr_k_descale;
     ConstPointerSlot ptr_v_descale;
@@ -166,6 +178,8 @@ static_assert(offsetof(FmhaV4Kernarg, kv_split) == 0x1E0);
 static_assert(offsetof(KvSplitSlot, o_stride) == 0x4 && offsetof(KvSplitSlot, lse_stride) == 0x8);
 static_assert(offsetof(KvSplitSlot, cu_budget) == 0xC);
 static_assert(sizeof(KvSplitSlot) == sizeof(ConstPointerSlot));
+static_assert(offsetof(FmhaV4Kernarg, causal) == 0x1F0);
+static_assert(sizeof(CausalSlot) == sizeof(ConstPointerSlot));
 static_assert(offsetof(FmhaV4Kernarg, ptr_q_descale) == 0x200);
 static_assert(offsetof(FmhaV4Kernarg, ptr_k_descale) == 0x210);
 static_assert(offsetof(FmhaV4Kernarg, ptr_v_descale) == 0x220);
@@ -1202,7 +1216,8 @@ PackedMhaV4Shapes validate_packed_mha_v4(const at::Tensor& q,
                                          const at::Tensor& k_descale,
                                          const at::Tensor& v_descale,
                                          const at::Tensor& out,
-                                         const MhaV4Recipe& recipe)
+                                         const MhaV4Recipe& recipe,
+                                         int64_t kv_splits = 1)
 {
     TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && out.is_cuda(),
                 "Q, K, V, and out must be GPU tensors");
@@ -1277,12 +1292,15 @@ PackedMhaV4Shapes validate_packed_mha_v4(const at::Tensor& q,
     }
     TORCH_CHECK(out.scalar_type() == at::ScalarType::BFloat16,
                 "MHA v4 currently supports BF16 output only");
-    TORCH_CHECK(
-        out.sizes() ==
-            torch::IntArrayRef({shapes.batch, shapes.seqlen_q, shapes.nhead_q, shapes.head_dim}),
-        "out must have shape [batch, query_length, query_heads, ",
-        shapes.head_dim,
-        "]");
+    TORCH_CHECK(out.sizes() == torch::IntArrayRef({shapes.batch * kv_splits,
+                                                   shapes.seqlen_q,
+                                                   shapes.nhead_q,
+                                                   shapes.head_dim}),
+                "out must have shape [batch",
+                kv_splits == 1 ? "" : " * kv_splits",
+                ", query_length, query_heads, ",
+                shapes.head_dim,
+                "]");
 
     const bool mx_qk_format = recipe.q_format == format_id(AttentionFormat::Fp6E2M3) ||
                               recipe.q_format == format_id(AttentionFormat::Fp4E2M1);
@@ -1439,8 +1457,12 @@ void fmha_v4_fwd(const at::Tensor& q,
                  int64_t v_scale_mode,
                  double softmax_scale,
                  std::optional<at::Tensor> seqlens_k,
-                 std::optional<at::Tensor> lse)
+                 std::optional<at::Tensor> lse,
+                 int64_t causal_block,
+                 int64_t kv_splits)
 {
+    TORCH_CHECK(causal_block >= 0, "MHA v4 needs causal_block >= 0, got ", causal_block);
+    TORCH_CHECK(kv_splits >= 1, "MHA v4 needs kv_splits >= 1, got ", kv_splits);
     const MhaV4Recipe recipe{q_format,
                              k_format,
                              v_format,
@@ -1455,15 +1477,27 @@ void fmha_v4_fwd(const at::Tensor& q,
                                                k_descale,
                                                v_descale,
                                                out,
-                                               recipe);
+                                               recipe,
+                                               kv_splits);
 
     // Before any device query or launch: get_gpu_arch() reads whichever device is current, and
     // every launch below inherits the current device's stream.
     const HipDeviceGuard device_guard{q.get_device()};
 
     const auto arch = get_gpu_arch();
-    const auto& cfg =
-        find_config(arch, recipe, /*mode=*/0, shapes.head_dim, /*ts_qo=*/0, /*ts_kv=*/0);
+    const auto& cfg = find_config(arch,
+                                  recipe,
+                                  /*mode=*/0,
+                                  shapes.head_dim,
+                                  /*ts_qo=*/0,
+                                  /*ts_kv=*/0,
+                                  causal_block > 0 ? 1 : 0);
+    TORCH_CHECK(kv_splits == 1 || cfg.kv_range != 0,
+                "dense MHA v4 row ",
+                cfg.knl_name,
+                " has no in-kernel KV split; pass kv_splits=1");
+    TORCH_CHECK(kv_splits == 1 || lse.has_value(),
+                "dense MHA v4 KV slices are merged by their LSE; pass one");
 
     const at::Tensor k_scale = launch_k_scale(cfg, k_descale);
     FmhaV4Kernarg args{};
@@ -1483,8 +1517,21 @@ void fmha_v4_fwd(const at::Tensor& q,
                            shapes.gqa_ratio,
                            shapes.head_dim,
                            softmax_scale);
-    set_lse_kernarg(
-        args, lse, cfg, q, shapes.batch, shapes.nhead_q, shapes.seqlen_q, "dense");
+    set_lse_kernarg(args,
+                    lse,
+                    cfg,
+                    q,
+                    shapes.batch * kv_splits,
+                    shapes.nhead_q,
+                    shapes.seqlen_q,
+                    "dense",
+                    kv_splits == 1 ? "[batch, nhead_q, seqlen_q]"
+                                   : "[batch * kv_splits, nhead_q, seqlen_q]");
+    if(causal_block > 0)
+    {
+        args.causal.block   = fit_u32(causal_block, "causal block");
+        args.kv_split.count = fit_u32(kv_splits, "kv_splits");
+    }
 
     // Per-batch key lengths are optional: the kernels read this slot only when it is non-null, so a
     // dense launch leaves it zero rather than selecting a different code object.
@@ -1510,7 +1557,7 @@ void fmha_v4_fwd(const at::Tensor& q,
                cfg,
                &args,
                sizeof(args),
-               (shapes.seqlen_q + cfg.ts_qo - 1) / cfg.ts_qo,
+               (shapes.seqlen_q + cfg.ts_qo - 1) / cfg.ts_qo * kv_splits,
                shapes.nhead_q,
                shapes.batch);
 }
