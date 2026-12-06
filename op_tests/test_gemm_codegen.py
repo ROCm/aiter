@@ -971,6 +971,48 @@ def test_build_tune_dict_strict_unknown_kernel():
             del os.environ["CU_NUM"]
 
 
+def test_ck_a8w8_lookup_keeps_both_weight_dtypes():
+    """An int8 call must get the int8 row when an fp8 row has the same shape."""
+    _section("9. module_gemm_a8w8 — one lookup table per weight dtype")
+
+    import glob
+    import subprocess
+
+    ck_dir = os.path.join(_REPO_ROOT, "csrc", "ck_gemm_a8w8")
+    sys.path.insert(0, ck_dir)
+    from gemm_a8w8_common import kernels_list
+
+    i8_id, f8_id = 34, 79
+    i8_name, f8_name = kernels_list[i8_id].name, kernels_list[f8_id].name
+    with tempfile.TemporaryDirectory() as work:
+        csv_path = os.path.join(work, "tuned.csv")
+        pd.DataFrame(
+            [
+                ("gfx950", 256, 1, 1280, 8192, "torch.int8", i8_id, 0),
+                ("gfx950", 256, 1, 1280, 8192, "torch.float8_e4m3fn", f8_id, 3),
+            ],
+            columns=["gfx", "cu_num", "M", "N", "K", "q_dtype_w", "kernelId", "splitK"],
+        ).to_csv(csv_path, index=False)
+        subprocess.run(
+            [sys.executable, os.path.join(ck_dir, "gen_instances.py")]
+            + ["-w", work, "-f", csv_path],
+            check=True,
+            env={**os.environ, "GPU_ARCHS": "gfx950", "CU_NUM": "256"},
+        )
+        headers = {
+            os.path.basename(h): Path(h).read_text()
+            for h in glob.glob(os.path.join(work, "gemm_a8w8_lookup*.h"))
+        }
+
+    assert any(
+        i8_name in h for h in headers.values()
+    ), f"int8 row kernel {i8_name} is missing from {sorted(headers)}"
+    i8_table = headers["gemm_a8w8_lookup_i8.h"]
+    f8_table = headers["gemm_a8w8_lookup_f8.h"]
+    assert i8_name in i8_table and f8_name not in i8_table
+    assert f8_name in f8_table and i8_name not in f8_table
+
+
 def test_cktile_tuning_lds_filter():
     _section("CK-Tile bpreshuffle tuning: reject oversized LDS before codegen")
     source = Path(_REPO_ROOT) / "csrc" / "cktile_gemm_a8w8_bpreshuffle"
@@ -1181,6 +1223,7 @@ if __name__ == "__main__":
     test_runtime_dispatch_key()
     test_blockscale_kernel_name_forwarding()
     test_build_tune_dict_strict_unknown_kernel()
+    test_ck_a8w8_lookup_keeps_both_weight_dtypes()
     test_target_num_xcds()
     test_cktile_tuning_lds_filter()
 
