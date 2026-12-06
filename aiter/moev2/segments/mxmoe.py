@@ -613,10 +613,15 @@ def _mxfp4_a4w4_stage2_fw(
     scatter_intermediate=None,
     expert_mask=None,
     topk_ids=None,
+    per_slot_out=None,
+    inter_dim=None,
     **_kwargs,
 ):
-    """``scatter_intermediate``: see ``_flydsl_v2_stage2_wrapper``. The native
-    MXMOE GEMM2 ignores it and returns the complete ``moe_out``."""
+    """``scatter_intermediate`` and ``per_slot_out``: see
+    ``_flydsl_v2_stage2_wrapper``. The native MXMOE GEMM2 ignores
+    ``scatter_intermediate`` and returns the complete ``moe_out``; it has no
+    ``per_slot_out``. ``inter_dim``: the intermediate width of
+    ``inter_states`` where it is not w1's (a replaced stage-2 ``a2``)."""
     if scatter_intermediate is not None:
         scatter_intermediate.clear()  # no items of an earlier call
 
@@ -631,7 +636,7 @@ def _mxfp4_a4w4_stage2_fw(
         w2 = w2.view(torch.uint8)
     NE = w2.shape[0]
     D_HIDDEN = w2.shape[1]
-    D_INTER = w1.shape[1] // 2
+    D_INTER = w1.shape[1] // 2 if inter_dim is None else inter_dim
     M = moe_out.shape[0]
     if cfg["v2"]:
         # The mxmoe intermediate (inter_states + a2_scale) is byte-compatible
@@ -670,8 +675,11 @@ def _mxfp4_a4w4_stage2_fw(
             topk_ids=topk_ids,
             reverse_sorted=reverse_sorted,
             use_valid_token_count=use_valid_token_count,
+            per_slot_out=per_slot_out,
             scatter_intermediate=scatter_intermediate,
         )
+    if per_slot_out is not None:
+        raise NotImplementedError(f"MXMOE GEMM2 {kernelName2!r} has no per-slot output")
     if bias2 is not None:
         raise ValueError(f"MXMOE GEMM2 {kernelName2!r} does not support bias")
     out = _mxfp4_a4w4_stage2(

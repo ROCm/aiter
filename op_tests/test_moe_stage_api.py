@@ -3,6 +3,7 @@
 """fused_moe_prepare_stage2 / fused_moe_run_stage2 against fused_moe on MXFP4
 experts."""
 
+import csv
 import dataclasses
 import inspect
 
@@ -12,6 +13,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
+    _stage2_override_kind,
     fused_moe,
     fused_moe_prepare_stage2,
     fused_moe_run_stage2,
@@ -20,7 +22,7 @@ from aiter.fused_moe import (
     get_padded_M,
     supports_stage2_overrides,
 )
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from aiter.ops.shuffle import shuffle_weight
 from aiter.utility import fp4_utils
 
@@ -394,3 +396,243 @@ def test_bf16_default_and_rejected_overrides(token):
     with pytest.raises(NotImplementedError):
         fused_moe_run_stage2(inputs, per_slot=True)
     _check(fused_moe(x, w1, w2, topk_weights, topk_ids), fused_moe_run_stage2(inputs))
+
+
+# MiniMax-M3.1 at TP1 (128 experts, top-4, hidden 6144, inter 3072): from 2049
+# tokens its tuned rows run the MXMOE GEMM1 with a FlyDSL v2 GEMM2 behind it.
+M3_E, M3_TOPK, M3_HIDDEN, M3_INTER = 128, 4, 6144, 3072
+M3_G1 = "flydsl_mxmoe_g1_a4w4_128x256x256_swiglu_bf16q"
+M3_G2 = "flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x256_reduce_persist_sbm128"
+M3_G2_ATOMIC = M3_G2.replace("_reduce_", "_atomic_")
+# A decode-size MXMOE pair from aiter's MiniMax-M3 table: BM 16, atomic GEMM2.
+M3_G1_BM16 = "flydsl_mxmoe_g1_a4w4_16x128x256_f16in_hpf_nt_swiglu_xcd2"
+M3_G2_BM16 = "flydsl_moe2_layout_afp4_wfp4_bf16_t16x128x256_atomic_nt_sbm16"
+
+
+@pytest.fixture
+def pin_m3_rows(monkeypatch, tmp_path):
+    """``pin((token, block_m, GEMM1, GEMM2), ...)`` makes those the only tuned
+    rows, for the M3.1 shape and the same with half the intermediate (TP2's).
+    Each call replaces the previous one's rows."""
+    import aiter.fused_moe as fm
+
+    calls = 0
+
+    def pin(*configs):
+        nonlocal calls
+        calls += 1
+        rows = [
+            {
+                "gfx": get_gfx_runtime(),
+                "cu_num": get_cu_num(),
+                "token": token,
+                "model_dim": M3_HIDDEN,
+                "inter_dim": inter,
+                "expert": M3_E,
+                "topk": M3_TOPK,
+                "act_type": ActivationType.Swiglu,
+                "dtype": dtypes.bf16,
+                "q_dtype_a": dtypes.fp4x2,
+                "q_dtype_w": dtypes.fp4x2,
+                "q_type": QuantType.per_1x32,
+                "use_g1u1": 1,
+                "doweight_stage1": 0,
+                "block_m": block_m,
+                "ksplit": 0,
+                "kernelName1": kernel_name1,
+                "kernelName2": kernel_name2,
+                "us": 1.0,
+                "run_1stage": 0,
+            }
+            for token, block_m, kernel_name1, kernel_name2 in configs
+            for inter in (M3_INTER // 2, M3_INTER)
+        ]
+        path = tmp_path / f"m3_mxmoe_tuned_fmoe_{calls}.csv"
+        with open(path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        monkeypatch.setenv("AITER_CONFIG_FMOE", str(path))
+        monkeypatch.setattr(fm, "cfg_2stages", None)
+        fm.AITER_CONFIGS.get_config_file.cache_clear()
+        fm.get_2stage_cfgs.cache_clear()
+
+    yield pin
+    fm.AITER_CONFIGS.get_config_file.cache_clear()
+    fm.get_2stage_cfgs.cache_clear()
+
+
+@pytest.fixture
+def m3_rows(pin_m3_rows):
+    """(M3_G1, M3_G2) as the only tuned rows, from 2049 tokens."""
+    pin_m3_rows((4096, 128, M3_G1, M3_G2))
+
+
+def _m3_experts(inter: int, seed: int) -> dict:
+    """Random MXFP4 experts in the MoE GEMM layout; E8M0 scales 2^-9 .. 2^-5
+    keep the outputs finite. ``w2_rows``: w2's two row halves."""
+    from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
+
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    u8 = {"generator": g, "device": "cuda", "dtype": torch.uint8}
+
+    def codes(rows, cols):
+        return (
+            torch.randint(0, 256, (M3_E, rows, cols // 2), **u8),
+            torch.randint(118, 123, (M3_E, rows, cols // 32), **u8),
+        )
+
+    def layout(q, s, gate_up):
+        w = moe_shuffle_weight(q.view(dtypes.fp4x2), experts_cnt=M3_E, gate_up=gate_up)
+        w.is_shuffled = True
+        scale = moe_shuffle_scale(s.reshape(-1, s.shape[-1]), M3_E, gate_up=gate_up)
+        return w, scale
+
+    (w1q, w1s), (w2q, w2s) = codes(2 * inter, M3_HIDDEN), codes(M3_HIDDEN, inter)
+    half = M3_HIDDEN // 2
+    return {
+        "w1": layout(w1q, w1s, True),
+        "w2": layout(w2q, w2s, False),
+        "w2_rows": tuple(
+            layout(w2q[:, rows].contiguous(), w2s[:, rows].contiguous(), False)
+            for rows in (slice(None, half), slice(half, None))
+        ),
+    }
+
+
+@pytest.fixture(scope="module")
+def m3_experts():
+    return _m3_experts(M3_INTER, 0)
+
+
+def _m3_inputs(
+    experts: dict, token: int, kernel_name2: str = M3_G2, quant_dtype_a=None
+):
+    torch.manual_seed(token)
+    x = torch.randn(token, M3_HIDDEN, dtype=dtypes.bf16, device="cuda")
+    logits = torch.randn(token, M3_E, device="cuda")
+    topk_weights, topk_ids = torch.softmax(logits, -1).topk(M3_TOPK, -1)
+    (w1, w1_scale), (w2, w2_scale) = experts["w1"], experts["w2"]
+    inputs = fused_moe_prepare_stage2(
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids.to(torch.int32),
+        activation=ActivationType.Swiglu,
+        quant_type=QuantType.per_1x32,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        swiglu_limit=7.0,
+        quant_dtype_a=quant_dtype_a,
+    )
+    assert _stage2_override_kind(inputs._stage2) == "mxmoe_v2"
+    assert inputs._stage2.keywords["kernelName2"] == kernel_name2
+    return inputs
+
+
+def test_mxmoe_v2_metadata_supports_overrides():
+    """The MXMOE front-end always sorts with the aux outputs; its v2 GEMM2s
+    without the scatter epilogue take the overrides, as on their own."""
+    from aiter.moev2.segments.mxmoe import _make_mxfp4_metadata
+
+    def supported(kernel_name2):
+        metadata = _make_mxfp4_metadata(M3_G1, kernel_name2, "separated", 0)
+        assert metadata.output_aux
+        return supports_stage2_overrides(metadata)
+
+    assert supported(M3_G2)
+    assert supported(M3_G2.replace("_reduce_", "_atomic_"))
+    assert not supported(M3_G2.replace("_reduce_persist", "_scatter"))
+    assert not supported("flydsl_mxmoe_g2_a4w4_128x256x256")  # native GEMM2
+
+
+@pytest.mark.parametrize("token", [3001, 4096])
+def test_mxmoe_v2_per_slot_sums_to_default(m3_rows, m3_experts, token):
+    """Behind the MXMOE front-end the v2 "reduce" GEMM2 takes per_slot; its
+    rows, summed over the slots in order, give the default output's bytes."""
+    inputs = _m3_inputs(m3_experts, token)
+    assert supports_stage2_overrides(inputs)
+    per_slot = fused_moe_run_stage2(inputs, per_slot=True)
+    assert per_slot.shape == (token, M3_TOPK, M3_HIDDEN)
+    total = per_slot[:, 0].float()
+    for k in range(1, M3_TOPK):
+        total = total + per_slot[:, k].float()
+    _check(fused_moe_run_stage2(inputs), total.to(dtypes.bf16), exact=True)
+
+
+@pytest.mark.parametrize("per_slot", [False, True])
+def test_mxmoe_v2_replaced_w2_rows(m3_rows, m3_experts, per_slot):
+    """The reduce GEMM2 is deterministic: summed or per slot, the w2 halves
+    give the full output's bytes."""
+    token = 4096
+    full = fused_moe_run_stage2(_m3_inputs(m3_experts, token), per_slot=per_slot)
+    halves = [
+        fused_moe_run_stage2(
+            _m3_inputs(m3_experts, token), per_slot=per_slot, w2=w2, w2_scale=scale
+        )
+        for w2, scale in m3_experts["w2_rows"]
+    ]
+    _check(full, torch.cat(halves, dim=-1), exact=True)
+
+
+def test_mxmoe_v2_replaced_a2(m3_rows, m3_experts):
+    token = 4096
+    inputs = _m3_inputs(m3_experts, token)
+    zeros = torch.zeros_like(inputs.a2.view(torch.uint8)).view(inputs.a2.dtype)
+    assert not fused_moe_run_stage2(inputs, per_slot=True, a2=zeros).any()
+
+
+def test_mxmoe_v2_wider_a2(m3_rows, m3_experts):
+    """An a2 twice as wide, with its w2: the stage2 of the narrower experts'
+    routes equals that of experts with the wider intermediate."""
+    token = 4096
+    wide_inputs = _m3_inputs(m3_experts, token)
+    ref = fused_moe_run_stage2(wide_inputs, per_slot=True)
+    w2, w2_scale = m3_experts["w2"]
+    out = fused_moe_run_stage2(
+        _m3_inputs(_m3_experts(M3_INTER // 2, 1), token),
+        per_slot=True,
+        w2=w2,
+        w2_scale=w2_scale,
+        a2=wide_inputs.a2,
+        a2_scale=wide_inputs.a2_scale,
+    )
+    _check(ref, out, exact=True)
+
+
+def _check_atomic_sum(out: torch.Tensor, per_slot: torch.Tensor):
+    """``out``: the ``per_slot`` rows added by bf16 atomics in any order. Each
+    of the top-k adds rounds by at most half a bf16 ulp (2^-8 relative) of a
+    running sum no larger than the sum of the rows' magnitudes."""
+    rows = per_slot.float()
+    bound = rows.abs().sum(1) * (rows.shape[1] * 2.0**-8)
+    assert ((out.float() - rows.sum(1)).abs() <= bound).all()
+
+
+def test_mxmoe_v2_atomic_per_slot_rows(pin_m3_rows, m3_experts):
+    """Per-slot rows run the reduce epilogue whatever the GEMM2's own: behind
+    an atomic GEMM2 they equal the reduce GEMM2's at the same tiles, and its
+    summed output is their atomic sum."""
+    token = 4096
+    pin_m3_rows((token, 128, M3_G1, M3_G2))
+    ref = fused_moe_run_stage2(_m3_inputs(m3_experts, token), per_slot=True)
+    pin_m3_rows((token, 128, M3_G1, M3_G2_ATOMIC))
+    inputs = _m3_inputs(m3_experts, token, M3_G2_ATOMIC)
+    assert supports_stage2_overrides(inputs)
+    per_slot = fused_moe_run_stage2(inputs, per_slot=True)
+    _check(ref, per_slot, exact=True)
+    _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
+
+
+@pytest.mark.parametrize("token", [13, 16])
+def test_mxmoe_v2_atomic_bm16_per_slot(pin_m3_rows, m3_experts, token):
+    """A decode-size MXMOE pair (BM 16, atomic GEMM2, MXFP4 activations as in
+    aiter's MiniMax-M3 table): the summed output is the per-slot rows' atomic
+    sum."""
+    pin_m3_rows((16, 16, M3_G1_BM16, M3_G2_BM16))
+    inputs = _m3_inputs(m3_experts, token, M3_G2_BM16, quant_dtype_a=dtypes.fp4x2)
+    assert supports_stage2_overrides(inputs)
+    per_slot = fused_moe_run_stage2(inputs, per_slot=True)
+    assert per_slot.shape == (token, M3_TOPK, M3_HIDDEN)
+    _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
