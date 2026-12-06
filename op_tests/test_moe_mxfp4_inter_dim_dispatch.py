@@ -10,6 +10,7 @@ import torch
 
 import aiter
 import aiter.fused_moe as fused_moe_module
+import aiter.moev2.segments.flydsl as flydsl_segment
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import cktile_moe_stage2, get_2stage_cfgs
 from aiter.jit.utils.chip_info import get_gfx
@@ -324,6 +325,8 @@ def test_silu_a16w4_keeps_both_operands_bf16(monkeypatch, gate_mode):
     ids=["bias", "ep"],
 )
 def test_silu_a16w4_rejects_what_the_kernels_cannot_run(monkeypatch, call, why):
+    # _a16w4_flydsl_route reads the arch through its own module.
+    monkeypatch.setattr(flydsl_segment, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
     hidden, w1, w2, weights, ids = _a16w4_call_tensors(tokens=4)
     with pytest.raises(NotImplementedError, match=f"SiLU is not supported: {why}"):
