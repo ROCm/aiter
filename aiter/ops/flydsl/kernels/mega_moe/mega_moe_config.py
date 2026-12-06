@@ -62,6 +62,10 @@ KIMI_K26_EXPERTS_PER_RANK = 48
 K26_MODEL_DIM, K26_INTER_DIM = 7168, 2048
 K26_FUSED_LAYOUT = (8, K26_MODEL_DIM, K26_INTER_DIM, 8 * KIMI_K26_EXPERTS_PER_RANK, 8)
 K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
+# DeepSeek-R1 (A4W4) / DeepSeek-V3 (A8W4): 256 experts (32 per rank at EP8), top-8, 7168x2048, SiLU without a SwiGLU
+# clamp (Kimi-K2.6's dims).
+R1_FUSED_LAYOUT = (8, R1_MODEL_DIM, R1_INTER_DIM, 8 * R1_EXPERTS_PER_RANK, 8)
+R1_EP8_LAYOUT = (8, R1_EXPERTS_PER_RANK, R1_MODEL_DIM, R1_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
@@ -87,12 +91,13 @@ V41_FLASH_FUSED_REDUNDANT = {
 M31_EP4_LAYOUT = (4, 32, 6144, 3072)
 M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6
-# and EP4 MiniMax-M3.1.
+# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6,
+# EP4 MiniMax-M3.1 and EP8 DeepSeek-R1 / V3.
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
         K26_FUSED_LAYOUT,
+        R1_FUSED_LAYOUT,
         *(
             (layout[0], *layout[2:], 384 + redundant, 6)
             for layout, redundants in V41_FLASH_FUSED_REDUNDANT.items()
@@ -143,8 +148,9 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
-# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
-_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0}
+# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7;
+# EP8 DeepSeek-R1 / V3 SiLU without a clamp, A4W4 (R1) and A8W4 (V3).
+_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0, R1_FUSED_LAYOUT: 0.0}
 _FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
 _FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
@@ -2781,6 +2787,37 @@ def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+# Per-bucket small-input knobs of EP8 DeepSeek-R1 / V3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
+# (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. en_order 7 from 16 tokens (Kimi-K2.6's): the GEMM
+# units of an expert's m-tiles in one XCD slice go (expert, n)-major and read their weights through the cache; only
+# the unit order and the weights' cache policy change, so the outputs are those of the tune without it, bit for bit.
+_R1_EP8_SMALL_KNOBS = {
+    bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128, 256, 512)
+}
+
+
+def _tune_r1_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP8 DeepSeek-R1 / V3 small-input kernel (32 experts a rank, top-8, 7168x2048), A8W4 and A4W4: the EP8
+    V4.1-Flash tune (as EP8 Kimi-K2.6, one 64-expert wave) with _R1_EP8_SMALL_KNOBS."""
+    config = _tune_v41_flash_ep8_small(config, bucket)
+    return _with_bucket_knobs(config, _R1_EP8_SMALL_KNOBS.get(bucket))
+
+
+def _tune_r1_ep8_large(
+    config: MegaMoEConfig, expert_waves: int, mtpr: int
+) -> MegaMoEConfig:
+    """EP8 DeepSeek-R1 / V3 large-input kernel (32 experts a rank, top-8, 7168x2048), A8W4 and A4W4: the EP8
+    hidden-7168 tune with the xcd_n schedule (Kimi-K2.6's dims and top-8)."""
+    config = _tune_ep8_h7168_large(config, expert_waves)
+    if mtpr == MAX_MTPR_CLASS:
+        # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768 give more
+        # m-blocks than those bytes hold (as Kimi-K2.6).
+        config = replace(
+            config, fused_stage2=replace(config.fused_stage2, skip_pad=False)
+        )
+    return config
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -2803,6 +2840,8 @@ def _fused_config(
             config = _tune_v41_flash_ep2_large(config, bucket)
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
+        elif layout == R1_EP8_LAYOUT:
+            return _tune_r1_ep8_large(config, expert_waves, mtpr)
         if quant == "a4w4":
             return _tune_a4w4_large(config, layout, bucket, mtpr)
         if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
@@ -2838,6 +2877,8 @@ def _fused_config(
         config = _tune_v41_flash_ep8_small(config, bucket)
         if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
+    elif layout == R1_EP8_LAYOUT:
+        return _tune_r1_ep8_small(config, bucket)
     elif layout == V41_FLASH_EP8_DRAFT_LAYOUT:
         config = _tune_v41_flash_ep8_draft_small(config, bucket)
     elif layout in BF16_RETURN_LAYOUTS:

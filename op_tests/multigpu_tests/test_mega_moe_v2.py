@@ -16,9 +16,10 @@ weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
 rows, CUDA graph replay against eager, m_tile() against the m-tile each routed call
 launched, and paired timing against the staged route.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
-8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) or Kimi-K2.6 (--network kimi_k26, a8w4 only) on 8 ranks,
-DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
-ranks), or MiniMax-M3.1 (--network m31) on 4 ranks, which has no large-input route.
+8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro), Kimi-K2.6 (--network kimi_k26, a8w4 only) or DeepSeek-R1 / V3
+(--network r1_v3: R1 a4w4, V3 a8w4) on 8 ranks, DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts
+listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2 ranks), or MiniMax-M3.1 (--network m31) on 4 ranks, which has
+no large-input route.
 With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
 staged route writes FP4, so a fused route matches the staged one to --rtol (0.25), not bit for bit.
 
@@ -2546,11 +2547,11 @@ def main():
                 f"[SKIP] the small- and large-input routes need gfx950, got {get_gfx()}"
             )
             return
-        if args.network not in ("v4_pro", "v41_flash", "kimi_k26", "m31") or (
+        if args.network not in ("v4_pro", "v41_flash", "kimi_k26", "m31", "r1_v3") or (
             args.network == "kimi_k26" and args.quant != "a8w4"
         ):
             raise ValueError(
-                "--suite routes needs --network v4_pro, v41_flash or m31, or kimi_k26 with --quant a8w4"
+                "--suite routes needs --network v4_pro, v41_flash, m31 or r1_v3, or kimi_k26 with --quant a8w4"
             )
         if args.shared_in_only and not _shared_in_applies(args):
             raise ValueError(
