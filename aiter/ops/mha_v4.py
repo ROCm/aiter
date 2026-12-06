@@ -2713,8 +2713,12 @@ def _validate_mha_v4_raw_inputs(
         raise ValueError(f"{operation} currently expects BF16 Q, K, and V inputs")
     if q.shape[-1] != k.shape[-1] or q.shape[-1] != v.shape[-1]:
         raise ValueError(f"{operation} requires one head dimension across Q, K, and V")
-    if not q.is_contiguous() or not k.is_contiguous() or not v.is_contiguous():
-        raise ValueError(f"{operation} currently requires contiguous BSHD inputs")
+    # Only a row's channels have to be dense: the kernels and quantizers take the batch, sequence
+    # and head strides, so a sequence crop of a packed QKV tensor runs without a copy.
+    if q.stride(-1) != 1 or k.stride(-1) != 1 or v.stride(-1) != 1:
+        raise ValueError(
+            f"{operation} requires BSHD inputs with a contiguous last dimension"
+        )
     if q.shape[0] != k.shape[0] or q.shape[0] != v.shape[0]:
         raise ValueError(f"{operation} requires Q, K, and V with the same batch size")
     if k.shape[1] != v.shape[1] or k.shape[2] != v.shape[2]:
@@ -2723,7 +2727,7 @@ def _validate_mha_v4_raw_inputs(
         )
     _validate_gqa_heads(q.shape[2], k.shape[2], operation)
     if out is None:
-        return torch.empty_like(q, dtype=torch.bfloat16)
+        return q.new_empty(q.shape, dtype=torch.bfloat16)
     if out.shape != q.shape or out.dtype != torch.bfloat16 or out.device != q.device:
         raise ValueError("out must match Q's shape/device and have BF16 dtype")
     return out
@@ -2885,6 +2889,10 @@ def mha_v4(
     Q and K formats must match. Formats select the canonical quantizers and
     scale modes unless all three scale-mode arguments select another supported
     recipe.
+    Q, K and V may be BSHD views with a contiguous last dimension, so a
+    sequence crop of a packed QKV tensor needs no copy. At head dimension 256
+    the MXFP4 and MXFP6 operands, and MXFP8's Q and K, still need contiguous
+    inputs.
     K and V may have fewer heads than Q for GQA. The Q-to-KV head ratio must
     be a power of two no greater than 16; output retains Q's head count.
     ``block_mask`` is optional boolean tile metadata: ``[B, H, Qtiles, KVtiles]``
