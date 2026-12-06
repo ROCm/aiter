@@ -51,21 +51,11 @@ def m16k4_scale_to_row_major(scale: Tensor, rows: int, k: int) -> Tensor:
     return s.reshape(rows, k // MX32_BLOCK_K)
 
 
-# Up to this tile_m the generic kernel quantizes its output and reads the M16K4
-# scale. Above it the separate quant kernel and a row-major scale copy are
-# faster (128 rows at 1024 tokens: GEMM1 +65 us, GEMM2 +36 us).
-_SMALL_TILE_M = 32
-
-
 def grouped_a8w8_fuses_quant(
     tile_m: int, m_warp: int, n_warp: int, tile_n: int, swiglu: bool
 ) -> bool:
     """True if the kernel of this tile quantizes its output to MXFP8."""
-    return (
-        (m_warp, n_warp) != (2, 2)
-        and tile_m <= _SMALL_TILE_M
-        and tile_n % (64 if swiglu else 32) == 0
-    )
+    return (m_warp, n_warp) != (2, 2) and tile_n % (64 if swiglu else 32) == 0
 
 
 def _check_operands(
@@ -408,7 +398,7 @@ def flydsl_grouped_gemm_a8w8_masked(
     XQ = a.view(contiguous_m, K)
     WQ = w.view(n_experts, N, K)
     compute = (m_warp, n_warp) == (2, 2)
-    if a_scale_m16k4 and (compute or tile_m > _SMALL_TILE_M):
+    if a_scale_m16k4 and compute:
         a_scale = m16k4_scale_to_row_major(a_scale, contiguous_m, K)
         a_scale_m16k4 = False
     x_scale = a_scale.view(contiguous_m, K // MX32_BLOCK_K)

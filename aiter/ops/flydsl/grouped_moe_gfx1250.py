@@ -385,6 +385,23 @@ def _find_grouped_config(
     return chosen
 
 
+def _grouped_split_tokens(bucket: int, **shape) -> tuple:
+    """Tuned tokens of this shape inside the power-of-two bucket ``bucket``.
+
+    Not cached: it must follow ``_find_grouped_config.cache_clear()``.
+    """
+    tokens = []
+    lo = bucket // 2 + 1
+    while lo < bucket:
+        row = _find_grouped_config(token_num=bucket, split_m=lo, **shape)
+        t = _as_int(row.get("token"), 0) if row is not None else 0
+        if not lo <= t < bucket:
+            break
+        tokens.append(t)
+        lo = t + 1
+    return tuple(tokens)
+
+
 @functools.lru_cache(maxsize=1024)
 def _widest_grouped_tile(
     *,
@@ -2276,19 +2293,30 @@ def resolve_grouped_tiles(
             q_dtype_a, gfx=gfx, a1_scale_given=a1_scale_given
         )
         is_grouped_a4w4 = False
+    shape = {
+        "model_dim": model_dim,
+        "inter_dim": inter_dim,
+        "experts": experts,
+        "topk": topk,
+        "activation": activation,
+        "dtype": dtype,
+        "q_dtype_a": q_dtype_a,
+        "q_dtype_w": q_dtype_w,
+        "quant_type": quant_type,
+        "ep_fused": ep_fused,
+    }
+    if split_m is None:
+        # A per-call token count would key the lookup cache on every M, so the
+        # lookup gets the token of the row that serves M.
+        bucket = _get_padded_m(csv_token_count)
+        split_m = next(
+            (t for t in _grouped_split_tokens(bucket, **shape) if t >= csv_token_count),
+            None,
+        )
     cfg_row, tdm_kw = resolve_tdm_tiles(
         csv_token_count=csv_token_count,
         split_m=split_m,
-        model_dim=model_dim,
-        inter_dim=inter_dim,
-        experts=experts,
-        topk=topk,
-        activation=activation,
-        dtype=dtype,
-        q_dtype_a=q_dtype_a,
-        q_dtype_w=q_dtype_w,
-        quant_type=quant_type,
-        ep_fused=ep_fused,
+        **shape,
         is_grouped_a4w4=is_grouped_a4w4,
         persistent_workers2_eligible=persistent_workers2_eligible,
     )
@@ -2479,8 +2507,6 @@ def grouped_gemm_gfx1250_a8w4(
             raise ValueError("herd_topk does not support a MegaMoE dispatch context")
         topk = herd_topk
     _csv_tokens = token_num
-    # Only the compact recv bound splits a bucket: it takes a few values per
-    # run, while a per-call token count would key the lookup cache on every M.
     _split_m = None
     if _cctx is not None and getattr(_cctx, "compact_layout", False):
         # Dummy topk_ids are (1, topk) so fused_moe does not treat compact_cap

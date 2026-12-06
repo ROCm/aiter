@@ -205,7 +205,7 @@ def launch_gemm_a8w8(
     warp_tile_n = tile_n // n_warp
     wmma_m_rep = warp_tile_m // WMMA_M
     wmma_n_rep = warp_tile_n // WMMA_N
-    sa_opsel = mx32 and not a_scale_preshuffled and wmma_m_rep % 2 == 0
+    sa_opsel = mx32 and wmma_m_rep % 2 == 0
     sb_opsel = False  # B-scale is always n32k4 shuffled on gfx1250.
     sa_loads = wmma_m_rep // 2 if sa_opsel else wmma_m_rep
     sb_loads = wmma_n_rep // 2 if sb_opsel else wmma_n_rep
@@ -266,7 +266,8 @@ def launch_gemm_a8w8(
     out_cls = fx.Float32 if split_k > 1 else (fx.Float16 if out_is_f16 else fx.BFloat16)
     c_bytes = 4 if split_k > 1 else 2
     C_PAD = 8 if tile_n >= 128 else 0
-    C_LDS_ROW = tile_n + C_PAD
+    # SwiGLU stores half of the columns.
+    C_LDS_ROW = (tile_n // 2 if swiglu else tile_n) + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128
     # After the input fence, stage C at the tail and reuse the head for flush.
     FLUSH_BYTES = get_flush_lds_size(num_waves) if not fuse_quant_out else 0
@@ -275,25 +276,49 @@ def launch_gemm_a8w8(
     )
     C_OFF = ARENA_B - C_STORE_B if not fuse_quant_out else 0
     FLUSH_OFF = 0
-    if persistent_programs:
-        # The ring holds the next tile's first stages during the epilogue, so
-        # the flush words and C sit behind it.
-        FLUSH_OFF = num_buffers * PITCH
-        ARENA_B = (FLUSH_OFF + FLUSH_BYTES + C_STORE_B + 127) // 128 * 128
-        C_OFF = ARENA_B - C_STORE_B
-    assert C_OFF >= FLUSH_OFF + FLUSH_BYTES
     # The compile target, not the host: AOT cross-compiles these gfx1250
     # kernels under FLYDSL_GPU_ARCH, which get_rocm_arch() honours.
     arch = get_rocm_arch().split(":", 1)[0]
     lds_cap = get_lds_capacity_bytes(arch)
+    # Ring stages of the next tile that a persistent tile loads in its last K
+    # steps; they stay in the ring during the epilogue.
+    CARRY = num_buffers - 1
+    C_IN_RING = False
+    if persistent_programs:
+        # The flush words and C sit behind the ring, or, when that does not fit
+        # in LDS, in the ring slots that the carried stages leave free.
+        FLUSH_OFF = num_buffers * PITCH
+        ARENA_B = (FLUSH_OFF + FLUSH_BYTES + C_STORE_B + 127) // 128 * 128
+        C_OFF = ARENA_B - C_STORE_B
+        if ARENA_B > lds_cap:
+            fits = [
+                c
+                for c in range(num_buffers - 1, 0, -1)
+                if (num_buffers - c) * PITCH >= FLUSH_BYTES + C_STORE_B
+            ]
+            if fits:
+                CARRY = fits[0]
+                C_IN_RING = True
+                FLUSH_OFF = CARRY * PITCH
+                ARENA_B = (num_buffers * PITCH + 127) // 128 * 128
+                C_OFF = num_buffers * PITCH - C_STORE_B
+    assert C_OFF >= FLUSH_OFF + FLUSH_BYTES
     if ARENA_B > lds_cap:
         raise RuntimeError(
             f"Shared Memory Overflow: requested {ARENA_B} bytes on {arch}, "
             f"limit is {lds_cap} bytes"
         )
-    # Persistent programs split each B stage across the four waves: one wave
-    # alone cannot issue the B bytes a CU can read.
-    split_b = bool(persistent_programs) and num_waves == 4 and tile_n % 64 == 0
+    # Persistent programs split each B stage across the waves: one wave alone
+    # cannot issue the B bytes a CU can read.
+    split_b = (
+        bool(persistent_programs)
+        and num_waves in (4, 8)
+        and (tile_n // 16) % num_waves == 0
+    )
+    # Each persistent program reads a B tile and its scale one time, so these
+    # loads are non-temporal (TH_NT = 1): the layer is 3% to 10% faster. In the
+    # grid the hint gave nothing for the scale and was 2% slower for B.
+    B_CACHE = 1 if persistent_programs else 0
     use_quadrant = (wmma_m_rep % 2 == 0) and (wmma_n_rep % 2 == 0) and (n_acc >= 8)
     scale_tag = "mx32" if mx32 else ("mx128" if mx128 else "ptpc")
     kernel_name = format_kernel_name(
@@ -459,7 +484,7 @@ def launch_gemm_a8w8(
             blkA = fx.zipped_divide(coordA, A_TILE)[None, (0, None)]
             gB = _gv(gB_base, b_off0, (tile_n // 16, i32_k * 16), (k64 * 16, 1))
             atomB, coordB = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                fx.rocdl.TensorLoad(),
+                fx.rocdl.TensorLoad(cache_modifier=B_CACHE),
                 gB,
                 fx.make_layout(B_TILE, (B_LDS_ROW, 1)),
                 B_TILE,
@@ -470,7 +495,7 @@ def launch_gemm_a8w8(
             gSA = atomSA = gSB = atomSB = blkSA = blkSB = None
             if const_expr(is_mxscale):
 
-                def _tdm1(gt, tile, lds_row, mask=0, k_outer=False):
+                def _tdm1(gt, tile, lds_row, mask=0, k_outer=False, cache=0):
                     """Single-warp 2-D scale atom, clamped by its own view.
 
                     ``gt`` spans the whole K, not one k-tile: the rest index the
@@ -484,7 +509,7 @@ def launch_gemm_a8w8(
                     outer axis; its rest has to come from that axis instead.
                     """
                     atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                        fx.rocdl.TensorLoad(),
+                        fx.rocdl.TensorLoad(cache_modifier=cache),
                         gt,
                         fx.make_layout(tile, (lds_row, 1)),
                         tile,
@@ -530,7 +555,9 @@ def launch_gemm_a8w8(
                         sb_off0 = sb_off0 + grp64 * (fx.Int64(i32_n) // 32) * sb_row
                     sb_k = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
                     gSB = _gv(arg_scale_b, sb_off0, (SB_SHAPE[0], sb_k), (sb_row, 1))
-                    atomSB, blkSB = _tdm1(gSB, SB_SHAPE, SB_SHAPE[1], b_mask)
+                    atomSB, blkSB = _tdm1(
+                        gSB, SB_SHAPE, SB_SHAPE[1], b_mask, cache=B_CACHE
+                    )
                 else:
                     sb_off0 = blk_n64 // 128 * (k64 // 128)
                     if const_expr(batched):
@@ -747,12 +774,17 @@ def launch_gemm_a8w8(
                 row = wmb + wm * 32 + lane
             if const_expr(a_scale_preshuffled):
                 if const_expr(tile_m < SA_GRP):
-                    row = row + blk_m % SA_GRP
-                word = (
-                    (row // SA_GRP) * (SC_WORDS * SA_GRP // 32)
-                    + ks * SA_GRP
-                    + (row % SA_GRP)
-                )
+                    row = row + (blk_m & (SA_GRP - 1))
+                # Rows are not negative: a shift and a mask replace the signed
+                # division, which costs VGPRs for its sign fix-up.
+                if const_expr(K_WS == 1):
+                    word = row
+                else:
+                    word = (
+                        (row >> (SA_GRP.bit_length() - 1)) * (SA_GRP * K_WS)
+                        + ks * SA_GRP
+                        + (row & (SA_GRP - 1))
+                    )
             else:
                 word = row * (tile_k // 128) + ks
             return lds_load_b32(buf, SA_OFF + word * 4)[0]
@@ -880,10 +912,12 @@ def launch_gemm_a8w8(
             if const_expr(n == 0 or not split_b):
                 rocdl.s_wait_tensorcnt(n)
             else:
-                # With split B, wave W_B issues one load a stage, the others two.
-                if wave == W_B:
+                # With split B, the waves that also load A or a scale issue two
+                # loads a stage, the others one.
+                one_load = (wave != W_A) & (wave != W_SA) & (wave != W_SB)
+                if one_load:
                     rocdl.s_wait_tensorcnt(n)
-                if wave != W_B:
+                if one_load == 0:
                     rocdl.s_wait_tensorcnt(2 * n)
 
         def _prefetch(kt):
@@ -1102,7 +1136,7 @@ def launch_gemm_a8w8(
             no_next = has_next == 0
             nxt_loads = _tile_loads(*nxt_tile)
         for i in range_constexpr(num_buffers - 1):
-            if const_expr(carry is None):
+            if const_expr(carry is None or i >= CARRY):
                 issue(i, i)
             else:
                 issue(i, i, gate=no_prev)
@@ -1119,6 +1153,42 @@ def launch_gemm_a8w8(
             compute_ktile(buf, _scale_buf(pbuf, kt), kt + (num_buffers - 1))
             if const_expr(use_cluster) and kt % num_buffers == num_buffers - 1:
                 cluster.cluster_barrier()
+        # A persistent program loads the bias in front of the last K tiles, so
+        # that the latency is behind their compute: it has no other workgroup
+        # on its CU to cover a wait in the epilogue. In the grid the registers
+        # this holds cost more than the wait.
+        bias_regs = None
+        if const_expr(has_bias):
+            bias_elem = {1: T.bf16, 2: T.f32, 3: T.f16}[has_bias]
+            bias_map = fx.recast_iter(
+                fx.PointerType.get(
+                    elem_ty=bias_elem,
+                    address_space=fx.AddressSpace.Global,
+                    alignment=4 if has_bias == 2 else 2,
+                ),
+                arg_bias_k,
+            )
+
+            def _bias(wn):
+                bias_vals = Vec(
+                    fx.ptr_load(
+                        bias_map
+                        + grp_expert * i32_n
+                        + blk_n
+                        + (wnb + wn * 16 + kgrp * 8),
+                        result_type=T.vec(8, bias_elem),
+                    )
+                )
+                if const_expr(has_bias != 2):
+                    bias_vals = bias_vals.to(fx.Float32)
+                return bias_vals
+
+            if const_expr(persistent_programs):
+                bias_regs = []
+                for wn in range_constexpr(wmma_n_rep):
+                    reg = fx.make_rmem_tensor(8, fx.Float32)
+                    reg.store(_bias(wn))
+                    bias_regs.append(reg)
         scale_regs = None
         for j in range_constexpr(num_buffers - 1):
             kt = n_steady + j
@@ -1128,10 +1198,10 @@ def launch_gemm_a8w8(
             if const_expr(carry is None):
                 pipeline_fence(outstanding=(num_buffers - 2 - j), use_cluster=False)
             else:
-                # The next tile's stages 0..j-1 are in flight behind K tile kt.
+                # The next tile's carried stages are in flight behind K tile kt.
                 if const_expr(j > 0):
                     if has_next:
-                        _wait_stages(num_buffers - 2)
+                        _wait_stages(num_buffers - 2 - j + min(j, CARRY))
                     if no_next:
                         _wait_stages(num_buffers - 2 - j)
                 else:
@@ -1140,7 +1210,7 @@ def launch_gemm_a8w8(
             if const_expr(not is_mxscale and j == num_buffers - 2):
                 scale_regs = issue_ptpc_scale_loads()
             nxt_stage = None
-            if const_expr(carry is not None):
+            if const_expr(carry is not None and j < CARRY):
 
                 def nxt_stage(j=j):
                     issue(j % num_buffers, j, loads=nxt_loads, gate=has_next)
@@ -1154,35 +1224,22 @@ def launch_gemm_a8w8(
             pipeline_fence(outstanding=0, use_cluster=use_cluster)
         else:
             # The previous tile's C store is older than the stages in flight.
-            _wait_stages(num_buffers - 1)
+            _wait_stages(CARRY)
+            if const_expr(C_IN_RING):
+                # C goes into ring slots that other waves may still read.
+                workgroup_barrier(use_cluster=False)
         if const_expr(not is_mxscale):
             accs = epilogue_apply_ptpc_scale(scale_regs)
         c_base_ptr = base_ptr + C_OFF
-        if const_expr(has_bias):
-            bias_elem = {1: T.bf16, 2: T.f32, 3: T.f16}[has_bias]
-            bias_map = fx.recast_iter(
-                fx.PointerType.get(
-                    elem_ty=bias_elem,
-                    address_space=fx.AddressSpace.Global,
-                    alignment=4 if has_bias == 2 else 2,
-                ),
-                arg_bias_k,
-            )
         for wm in range_constexpr(wmma_m_rep):
             row_rel = wmb + wm * 16 + lane16
             for wn in range_constexpr(wmma_n_rep):
                 col_rel = wnb + wn * 16 + kgrp * 8
                 if const_expr(has_bias):
-                    bias_vals = Vec(
-                        fx.ptr_load(
-                            bias_map + grp_expert * i32_n + blk_n + col_rel,
-                            result_type=T.vec(8, bias_elem),
-                        )
-                    )
-                    if const_expr(has_bias != 2):
-                        bias_vals = bias_vals.to(fx.Float32)
-                    accs[wm * wmma_n_rep + wn] = (
-                        Vec(accs[wm * wmma_n_rep + wn]) + bias_vals
+                    accs[wm * wmma_n_rep + wn] = Vec(accs[wm * wmma_n_rep + wn]) + (
+                        Vec(bias_regs[wn].load())
+                        if const_expr(bias_regs is not None)
+                        else _bias(wn)
                     )
                 if const_expr(swiglu):
                     acc = accs[wm * wmma_n_rep + wn]
@@ -1242,8 +1299,12 @@ def launch_gemm_a8w8(
                 atomC, wave, fx.make_layout(num_waves, 1), sC, blkC
             )
             fx.copy(atomC, tCs[None, 0], tCg[None, 0])
-            if const_expr(carry is None):
+            # The next tile loads into the ring slots that hold C.
+            if const_expr(carry is None or C_IN_RING):
                 rocdl.s_wait_tensorcnt(0)
+            if const_expr(carry is not None and C_IN_RING):
+                # No wave loads into the C slots while another wave stores them.
+                workgroup_barrier(use_cluster=False)
         else:
             # Group-32 MXFP8 quant epilogue. The whole [tile_m, tile_n] C tile
             # is already staged in LDS as bf16 (out_cls); re-read 32 contiguous
@@ -1317,6 +1378,9 @@ def launch_gemm_a8w8(
                         Vec.from_elements([fx.Uint8(e8)], fx.Int8),
                         fx.add_offset(s8, s_off),
                     )
+            if const_expr(carry is not None and C_IN_RING):
+                # The next tile loads into the C slots that the waves read here.
+                workgroup_barrier(use_cluster=False)
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
     def kernel_gemm_a8w8(

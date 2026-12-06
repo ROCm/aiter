@@ -1119,9 +1119,11 @@ def test_mori_m_tile_matches_the_gemm_forward_runs(
         tile = MM.MegaMoEGfx1250.m_tile(moe, bound)
         assert tile == _gemm_align(monkeypatch, GM, moe, bound), bound
         # The same CSV lookup, key for key, so a row keyed on any of them
-        # reaches both.
-        assert len(calls) == 2 and calls[0] == calls[1], calls
-        assert (calls[0]["q_dtype_a"], calls[0]["dtype"]) == (want_q, dtypes.bf16)
+        # reaches both. The split-row probes (split_m set) come before it.
+        rows = [c for c in calls if c["split_m"] is None]
+        assert len(rows) == 2 and rows[0] == rows[1], calls
+        assert len(calls) == 4 and calls[:2] == calls[2:], calls
+        assert (rows[0]["q_dtype_a"], rows[0]["dtype"]) == (want_q, dtypes.bf16)
         if row is None:
             assert tile == 64  # the GEMM's own default tile
 
@@ -1153,6 +1155,11 @@ def test_resolve_grouped_tiles_falls_back_before_the_lookup(monkeypatch):
     strict = GM.resolve_grouped_tiles(gfx="gfx1250-strict", **kwargs)
     assert (native.q_dtype_a, native.is_grouped_a4w4) == (dtypes.fp4x2, True)
     assert (strict.q_dtype_a, strict.is_grouped_a4w4) == (dtypes.fp8, False)
-    assert [c["q_dtype_a"] for c in calls] == [dtypes.fp4x2, dtypes.fp8]
+    # Each call makes one split-row probe (split_m set), then the row lookup.
+    assert [c["q_dtype_a"] for c in calls if c["split_m"] is None] == [
+        dtypes.fp4x2,
+        dtypes.fp8,
+    ]
+    assert [c["q_dtype_a"] for c in calls] == [dtypes.fp4x2] * 2 + [dtypes.fp8] * 2
     assert (native.tdm_kw["a_preshuffle"], strict.tdm_kw["a_preshuffle"]) == (1, 0)
     assert native.align_m == strict.align_m == 32

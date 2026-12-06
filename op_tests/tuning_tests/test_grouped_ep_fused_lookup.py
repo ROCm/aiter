@@ -30,11 +30,13 @@ try:
     from aiter.ops.flydsl.grouped_moe_gfx1250 import (
         _find_grouped_config,
         _get_padded_m,
+        _grouped_split_tokens,
     )
 
     _IMPORT_ERR = None
 except Exception as e:  # noqa: BLE001
     ActivationType = QuantType = dtypes = _find_grouped_config = _get_padded_m = None
+    _grouped_split_tokens = None
     _IMPORT_ERR = e
 
 try:
@@ -301,6 +303,27 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
             with self.subTest(m=m):
                 self.assertIs(self.lookup(_get_padded_m(m), split_m=m), expected)
         self.assertIs(self.lookup(4096), bucket)
+
+    def test_split_tokens_bound_the_lookup_keys(self):
+        self.add_row(2048)
+        self.add_row(3072)
+        self.add_row(3584)
+        self.add_row(4096)
+        self.add_row(3072, model_dim="7168")
+        shape = {
+            "model_dim": 5120,
+            "inter_dim": 2304,
+            "experts": 96,
+            "topk": 6,
+            "activation": ActivationType.Silu,
+            "dtype": dtypes.bf16,
+            "q_dtype_a": dtypes.fp4x2,
+            "q_dtype_w": dtypes.fp4x2,
+            "quant_type": QuantType.per_1x32,
+            "ep_fused": False,
+        }
+        self.assertEqual(_grouped_split_tokens(4096, **shape), (3072, 3584))
+        self.assertEqual(_grouped_split_tokens(2048, **shape), ())
 
     def test_smallest_split_row_wins(self):
         self.add_row(4096)
