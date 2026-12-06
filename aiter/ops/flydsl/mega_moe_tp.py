@@ -88,7 +88,8 @@ The other AITER_BIGM_* names are the big-M tuned rows' options (the csv's opts c
 environment switches.
 
 Decode-size steps without the persistent kernel (``MegaMoeTP.small_weights`` / ``small_ok`` /
-``forward_small``, static: no instance, no collective): 8-128 rows of the E128 top-4, H6144 /
+``forward_small``, static: no instance, no collective; ``forward_tp`` picks between them and
+``forward`` per step): 8-128 rows of the E128 top-4, H6144 /
 I768 shape with MXFP4 routed experts and an MXFP8 shared expert at TP4 can run
 a chain of five ordinary launches instead (kernels/mega_moe_tp/chain.py): router GEMM, top-4
 (+ input quant), routed GEMM1 and GEMM2 with the shared expert folded into each, the slot +
@@ -774,6 +775,51 @@ class MegaMoeTP:
     def small_ok(rows: int) -> bool:
         """``forward_small`` serves this row count here (8-128 rows, gfx950, a tuned row)."""
         return _chain.small_ok(rows)
+
+    @staticmethod
+    def partial_rows(rows: int, small, partial_ok: bool) -> bool:
+        """``forward_tp`` returns a ``rows``-row step TP-partial (not all-reduced): the
+        caller accepts that (``partial_ok``), the layer has its ``small_weights`` and the
+        chain serves the row count. A pure function of its arguments, the one ``forward_tp``
+        decides by, for a caller whose next all-reduce is a separate op."""
+        return bool(partial_ok) and small is not None and _chain.small_ok(rows)
+
+    def forward_tp(
+        self,
+        x,
+        route,
+        *,
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        small=None,
+        routed_scaling_factor=2.0,
+        num_valid_rows=None,
+        partial_ok=False,
+        **forward_kwargs,
+    ):
+        """One entry for a TP step of ``x`` [rows, H], the kernel chosen here: -> (y, partial).
+        ``partial_ok``: the caller's next op all-reduces the output itself. Then a row count
+        the decode-size chain serves (``partial_rows``) runs ``forward_small`` on ``w1`` ..
+        ``w2_scale`` / ``small`` / ``num_valid_rows`` (its own router) and returns this rank's
+        partial y, partial True. Every other step runs ``forward`` on the weights of
+        ``set_weights`` with ``route()`` -> (topk_weights, topk_ids) (called only then) and
+        ``forward_kwargs`` (out / tail / bf16), all-reduced, partial False."""
+        if self.partial_rows(x.shape[0], small, partial_ok):
+            y = _chain.forward_small(
+                x,
+                w1,
+                w1_scale,
+                w2,
+                w2_scale,
+                small,
+                routed_scaling_factor,
+                num_valid_rows,
+            )
+            return y, True
+        topk_weights, topk_ids = route()
+        return self.forward(x, topk_weights, topk_ids, **forward_kwargs), False
 
     @staticmethod
     def forward_small(

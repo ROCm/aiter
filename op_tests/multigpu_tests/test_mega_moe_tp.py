@@ -930,6 +930,24 @@ def case_small(shape, wt, ctx, S):
     half = rt.w1.view(E // 2, 4 * wt.inter, H // 2)  # this layer's bytes, other experts
     half.is_shuffled = True
     expect_raise(lambda: fs(x, half, *routed[1:], small), "E / 2 routed weights")
+    # the one entry (forward_tp): the chain where the caller takes a partial y, else forward
+    layer = new_layer(shape, wt, ctx, "ar", max_local("ar", shape, wt), shared=sh)
+    c = make_case(shape, wt, ctx, "ar", 64, "random", SEED + 5, shared=sh)
+    ops = {"w1": rt.w1, "w1_scale": rt.w1_scale, "w2": rt.w2, "w2_scale": rt.w2_scale}
+    y, partial = layer.forward_tp(c.x, None, **ops, small=small, partial_ok=True)
+    same = torch.equal(y, MegaMoeTP.forward_small(c.x, *routed, small))
+    if _rank_max(not (partial and same)):
+        raise CaseFailure("forward_tp(partial_ok=True) is not the chain's partial y")
+    for what, kw in (
+        ("no partial asked", {"small": small}),
+        ("no chain", {"partial_ok": True}),
+    ):
+        y, partial = layer.forward_tp(c.x, lambda: (c.w, c.ids), **ops, **kw)
+        torch.cuda.synchronize()
+        if _rank_max(partial):
+            raise CaseFailure(f"forward_tp ({what}) returned a partial y")
+        check(y.clone(), c, RTOL, f"forward_tp ({what})")
+    layer.close()
     return worst
 
 
