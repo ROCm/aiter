@@ -211,6 +211,45 @@ class TestCSVValidation(unittest.TestCase):
             "FlyDSL stage2 sorting layout mismatches:\n" + "\n".join(mismatches),
         )
 
+    def test_a4w4_full_tile_N_rows_launch(self):
+        """asm_gemm_a4w4.cu refuses a full_tile_N f4gemm kernel at N % tile_N != 0
+        without split K, so no tuned row may name one there."""
+        full_tile_N = {}
+        hsa_dir = os.path.join(AITER_ROOT, "hsa")
+        for gfx in os.listdir(hsa_dir):
+            path = os.path.join(hsa_dir, gfx, "f4gemm", "f4gemm_bf16_per1x32Fp4.csv")
+            if not os.path.exists(path):
+                continue
+            df = pd.read_csv(path, comment="#")
+            if "full_tile_N" in df.columns:
+                for r in df[df["full_tile_N"] == 1].itertuples():
+                    full_tile_N[(gfx, r.knl_name)] = (r.tile_N, r.splitK)
+        self.assertTrue(full_tile_N, "no f4gemm kernel is marked full_tile_N")
+        refused = []
+
+        for root, _, files in os.walk(CONFIGS_DIR):
+            for filename in files:
+                if not filename.endswith("a4w4_blockscale_tuned_gemm.csv"):
+                    continue
+                path = os.path.join(root, filename)
+                df = pd.read_csv(path)
+                for index, row in df.iterrows():
+                    kernel = full_tile_N.get((row["gfx"], str(row["kernelName"])))
+                    if kernel is None or row["N"] % kernel[0] == 0:
+                        continue
+                    # a splitK=0 kernel ignores the row's splitK
+                    if row["splitK"] == 0 or kernel[1] == 0:
+                        relative_path = os.path.relpath(path, AITER_ROOT)
+                        refused.append(
+                            f"{relative_path}:{index + 2}: M={row['M']} N={row['N']} "
+                            f"K={row['K']} splitK={row['splitK']} {row['kernelName']}"
+                        )
+
+        self.assertFalse(
+            refused,
+            "a4w4 tuned rows the asm launcher refuses:\n" + "\n".join(refused),
+        )
+
     def test_no_git_conflict_markers(self):
         for name, fname in self.TUNED_CSVS.items():
             with self.subTest(csv=name):

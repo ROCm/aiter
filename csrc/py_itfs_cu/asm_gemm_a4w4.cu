@@ -3,8 +3,10 @@
 #include "aiter_tensor.h"
 #include "aiter_ctypes_error.h"
 #include "asm_f4gemm_configs.hpp"
+#include <algorithm>
 #include <cmath>
 #include <memory>
+#include <tuple>
 #include <hip/hip_runtime.h>
 
 struct __attribute__((packed)) KernelArgs
@@ -93,6 +95,12 @@ static bool ps_supported(const f4gemmConfig& cfg,
            N * b_row < lim && int64_t(cfg.tile_M) * out->stride(0) * 2 < lim / 2;
 }
 
+// full_tile_N kernels store the whole last N tile; split K adds it into the zeroed output instead
+static bool full_tile_N_ok(const f4gemmConfig& cfg, int64_t N, bool split_k)
+{
+    return !cfg.full_tile_N || N % cfg.tile_N == 0 || split_k;
+}
+
 static CFG* get_cfg(AiterDtype inp_dtype, AiterDtype out_dtype)
 {
     if((inp_dtype == AITER_DTYPE_fp4x2 || inp_dtype == AITER_DTYPE_u8) &&
@@ -125,15 +133,15 @@ std::tuple<std::string, int> get_heuristic_kernel(int M,
     hipDeviceProp_t dev_prop;
     HIP_CALL(hipGetDevice(&dev));
     HIP_CALL(hipGetDeviceProperties(&dev_prop, dev));
-    uint32_t num_cu        = dev_prop.multiProcessorCount;
-    uint32_t empty_cu      = num_cu;
-    uint32_t tg_num        = 0;
-    uint32_t round         = 0xffffffff;
-    float compute2mem_effi = 1.0;
-    int log2_k_split_en    = (log2_k_split >= 0 && log2_k_split != 0) ? 1 : 0;
-    int bpreshuffle_en     = (bpreshuffle == 0) ? 0 : 1;
+    int64_t num_cu      = dev_prop.multiProcessorCount;
+    int log2_k_split_en = (log2_k_split >= 0 && log2_k_split != 0) ? 1 : 0;
+    int bpreshuffle_en  = (bpreshuffle == 0) ? 0 : 1;
     std::string selectedKernelName = "";
     int selectedsplitK             = 1;
+    // Total order: fewest rounds; a persistent kernel with more tiles than half the CUs; fewest
+    // A and B rows a workgroup loads per K step (rows past M read nothing); least work per
+    // workgroup (a tile computes all its rows); name
+    std::tuple<int64_t, bool, int64_t, int64_t, std::string> best_key;
 
     // A ps=1 kernel that takes this call replaces its ps=0 tile twin; one that does not is skipped.
     auto has_ps_twin = [&](const f4gemmConfig& cfg) {
@@ -164,24 +172,20 @@ std::tuple<std::string, int> get_heuristic_kernel(int M,
 
                 for(auto& splitK : splitK_list)
                 {
-                    int tg_num_M         = (M + cfg.tile_M - 1) / cfg.tile_M;
-                    int tg_num_N         = (N + cfg.tile_N - 1) / cfg.tile_N;
-                    tg_num               = tg_num_M * tg_num_N * splitK;
-                    uint32_t local_round = (tg_num + num_cu - 1) / num_cu;
-
-                    float local_compute2mem_effi =
-                        cfg.tile_M * cfg.tile_N / (cfg.tile_M + cfg.tile_N);
-
-                    bool is_earlier_round        = (local_round < round);
-                    bool is_same_round           = (local_round == round);
-                    bool has_sufficient_empty_cu = (empty_cu > (local_round * num_cu - tg_num));
-                    bool has_better_efficiency   = (local_compute2mem_effi > compute2mem_effi);
-                    if(is_earlier_round ||
-                       (is_same_round && (has_sufficient_empty_cu || has_better_efficiency)))
+                    // Workaround until full_tile_N kernels mask stores at N: see full_tile_N_ok
+                    if(!full_tile_N_ok(cfg, N, splitK > 1))
+                        continue;
+                    int64_t tg_num_M = (M + cfg.tile_M - 1) / cfg.tile_M;
+                    int64_t tg_num_N = (N + cfg.tile_N - 1) / cfg.tile_N;
+                    int64_t tg_num   = tg_num_M * tg_num_N * splitK;
+                    int64_t rounds   = (tg_num + num_cu - 1) / num_cu;
+                    int64_t loads    = std::min<int64_t>(cfg.tile_M, M) + cfg.tile_N;
+                    int64_t work = int64_t(cfg.tile_M) * cfg.tile_N * ((K + splitK - 1) / splitK);
+                    bool ps_fill = cfg.ps && 2 * tg_num > num_cu;
+                    auto key     = std::make_tuple(rounds, !ps_fill, loads, work, el.first);
+                    if(selectedKernelName.empty() || key < best_key)
                     {
-                        round              = local_round;
-                        empty_cu           = local_round * num_cu - tg_num;
-                        compute2mem_effi   = local_compute2mem_effi;
+                        best_key           = key;
                         selectedKernelName = el.first;
                         selectedsplitK     = splitK;
                     }
@@ -215,8 +219,10 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     float        beta,
     int          bpreshuffle,
     int          log2_k_split,
+    int          allow_ps, // 0: ps=1 kernels are not picked and may not be named
     hipStream_t  stream),
-    (A, B, A_scale, B_scale, out, kernelName, bias, alpha, beta, bpreshuffle, log2_k_split, stream))
+    (A, B, A_scale, B_scale, out, kernelName, bias, alpha, beta, bpreshuffle, log2_k_split,
+     allow_ps, stream))
 {
     AITER_CHECK(
         out->dtype() == AITER_DTYPE_bf16, __func__, " only support BFloat16 output now!");
@@ -270,7 +276,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     int selectedksplit = (log2_k_split >= 0) ? log2_k_split : 0;
     if(kname.empty())
     {
-        bool ps_ok = true; // every ps=1 kernel of this arch takes the call
+        bool ps_ok = allow_ps; // and every ps=1 kernel of this arch takes the call
         for(const auto& el : *config_map)
             if(el.first.find(arch_id) == 0 && el.second.ps)
                 ps_ok =
@@ -300,6 +306,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 
         if(cfg.ps)
         {
+            AITER_CHECK(allow_ps, __func__, " ", kname, ": persistent kernels not allowed");
             AITER_CHECK(bias == nullptr || beta == 0.f,
                         __func__,
                         " ",
@@ -335,6 +342,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                 hipMemsetAsync(out->ptr, 0, out->numel() * out->element_size(), stream);
             gdz = k_slices(k_num);
         }
+        AITER_CHECK(full_tile_N_ok(cfg, Ndim, args.log2_k_split > 0),
+                    __func__,
+                    " ",
+                    kname,
+                    ": stores the whole last N tile, N % ",
+                    SUBN,
+                    " != 0 not supported without split K, got N = ",
+                    Ndim);
 
         impl_ptr =
             &impl_ptr_map.get_or_create(name, [&]() { return AiterAsmKernel(name, co_name); });

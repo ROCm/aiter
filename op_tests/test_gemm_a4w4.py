@@ -62,6 +62,16 @@ SWITCH_CASES = tuple(
     for k in (7168, 3584, 7936)
 )
 SWITCH_RATIO_MAX = 1.15
+# M for gemm_a4w4(batch_invariant=True): partial 32-row blocks, and enough rows for the
+# heuristic to move between tiles.
+BATCH_INVARIANT_M = (1, 17, 32, 64, 255, 256, 1000, 2048, 4096)
+BATCH_INVARIANT_NK = ((8192, 1024), (8192, 14336), (7168, 2048), (2112, 7168))
+SCALE_SPREAD = 15
+# N % 256 != 0. On 256 CUs, without the persistent kernel, the heuristic would pick
+# full_tile_N kernels in this M sweep if it didn't skip them: 192x256 from M=4512,
+# 224x256 from 5408 and 256x256 from 6304.
+N_TAIL_NK = ((2112, 1024), (2176, 1024), (2240, 1024))
+N_TAIL_M = tuple(range(32, 16385, 32))
 pd.set_option("display.max_columns", 30)
 pd.set_option("display.width", 1000)
 pd.set_option("display.max_colwidth", 30)
@@ -470,6 +480,102 @@ def test_gemm_splitk(dtype, M, N, K, log2_k_split):
     return ret
 
 
+def operands_by_m(dtype, M_max, N, K):
+    """The gemm_a4w4 operands of the first M of M_max rows, quantized for that M, and
+    the torch reference of all M_max rows. B is random fp4 codes with e8m0 scales
+    127 +- SCALE_SPREAD: randn quantized per 1x32 sums exactly in fp32 in any K order,
+    so bitwise checks with it can't see the order change."""
+    quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
+    x = torch.randn((M_max, K), dtype=dtype)
+    xq, x_scales = quant_func(x, shuffle=False)
+    w = torch.randint(0, 256, (N, K // 2), dtype=torch.uint8).view(xq.dtype)
+    w_scales = torch.randint(
+        127 - SCALE_SPREAD, 128 + SCALE_SPREAD, (N, K // 32), dtype=torch.uint8
+    )
+    w_scales_shuffle = fp4_utils.e8m0_shuffle(w_scales.view(x_scales.dtype))
+    wshuffle = shuffle_weight(w, layout=(16, 16))
+
+    def args(M):
+        xq, xs = quant_func(x[:M], shuffle=True)
+        return xq, wshuffle, xs, w_scales_shuffle
+
+    ref = run_torch(args(M_max)[0], w, x_scales.view(torch.uint8), w_scales, dtype)
+    return args, ref
+
+
+@benchmark()
+def test_gemm_batch_invariant(dtype, N, K):
+    """gemm_a4w4(batch_invariant=True) is correct and gives a row the same bits
+    whatever M, and from run to run. That rests on every tile it may pick giving
+    the same bits, so each is also run by name."""
+    M_max = max(BATCH_INVARIANT_M)
+    args, ref_torch = operands_by_m(dtype, M_max, N, K)
+
+    def run(M):
+        return gemm_a4w4(*args(M), dtype=dtype, batch_invariant=True)
+
+    ref = run(M_max)
+    err = checkAllclose(
+        ref_torch.float(),
+        ref.float(),
+        msg="batch-invariant a4w4",
+        catastrophic_check=True,
+    )
+    assert torch.equal(run(M_max), ref), f"N={N} K={K}: differs from run to run"
+    for M in BATCH_INVARIANT_M:
+        rows = int((run(M) != ref[:M]).any(1).sum())
+        assert rows == 0, f"M={M} N={N} K={K}: {rows}/{M} rows differ from M={M_max}"
+    a = args(M_max)
+    kernels = 0
+    for kn in _asm_f4_kernels():
+        if kn.full_tile_N and N % kn.tile_N:
+            continue
+        out = torch.empty_like(ref)
+        aiter.gemm_a4w4_asm(*a, out, kn.knl_name, log2_k_split=0)
+        assert torch.equal(out, ref), f"{kn.knl_name} N={N} K={K}: differs"
+        kernels += 1
+    return {"gfx": get_gfx(), "err": err, "kernels": kernels}
+
+
+@benchmark()
+def test_gemm_n_tail(dtype, N, K):
+    """At N % 256 != 0 the asm heuristic, with and without the persistent kernel,
+    picks for every M a kernel that stores nothing past column N and gets the
+    product right. A full_tile_N kernel stores the whole last N tile, so by name
+    it is refused without split K."""
+    args, ref = operands_by_m(dtype, max(N_TAIL_M), N, K)
+    ref = ref.float()
+    tol = 1e-2 * ref.abs().max()
+    for M in N_TAIL_M:
+        a = args(M)
+        for allow_ps in (True, False):
+            buf = torch.full(((M + 31) // 32 * 32, N + 512), float("nan"), dtype=dtype)
+            aiter.gemm_a4w4_asm(*a, buf[:, :N], log2_k_split=0, allow_ps=allow_ps)
+            past_N = int((~buf[:, N:].isnan()).sum())
+            wrong = int(((buf[:M, :N].float() - ref[:M]).abs() > tol).sum())
+            assert past_N == 0 and wrong == 0, (
+                f"M={M} N={N} K={K} allow_ps={allow_ps}: "
+                f"{past_N} stores past column N, {wrong} wrong"
+            )
+
+    a = args(256)
+    refused = 0
+    for kn in _asm_f4_kernels():
+        if not kn.full_tile_N or N % kn.tile_N == 0:
+            continue
+        # a splitK=0 kernel ignores log2_k_split
+        for split in (0,) if kn.splitK else (0, 1):
+            out = torch.empty(256, N, dtype=dtype)
+            try:
+                aiter.gemm_a4w4_asm(*a, out, kn.knl_name, log2_k_split=split)
+            except RuntimeError as e:
+                assert "not supported without split K" in str(e), str(e)
+                refused += 1
+            else:
+                raise AssertionError(f"{kn.knl_name} ran at N={N} log2_k_split={split}")
+    return {"gfx": get_gfx(), "M": len(N_TAIL_M), "refused": refused}
+
+
 @benchmark()
 def test_compute_switch_penalty(
     M, N, K, kernel_name, other_kernel_name, dtype=dtypes.bf16
@@ -726,6 +832,28 @@ def main():
     df = pd.DataFrame(df)
     df_md = df.to_markdown(index=False)
     aiter.logger.info("gemm_a4w4 split K summary (markdown):\n%s", df_md)
+
+    df = pd.DataFrame(
+        [
+            test_gemm_batch_invariant(dtype, n, k)
+            for dtype in args.dtype
+            for n, k in BATCH_INVARIANT_NK
+        ]
+    )
+    aiter.logger.info(
+        "gemm_a4w4 batch-invariant summary (markdown):\n%s", df.to_markdown(index=False)
+    )
+
+    df = pd.DataFrame(
+        [
+            test_gemm_n_tail(dtype, n, k)
+            for dtype in args.dtype
+            for n, k in N_TAIL_NK
+        ]
+    )
+    aiter.logger.info(
+        "gemm_a4w4 N tail summary (markdown):\n%s", df.to_markdown(index=False)
+    )
 
 
 if __name__ == "__main__":
