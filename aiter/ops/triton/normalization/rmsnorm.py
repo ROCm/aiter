@@ -31,6 +31,13 @@ from aiter.ops.triton.utils.types import get_dtype_max
 _LOGGER = AiterTritonLogger()
 
 
+_GFX12_ARCHS = ("gfx1200", "gfx1201")
+
+# Largest block that compiles without register spills on gfx12. The kernel
+# reports 0 spilled registers at 8192, 275 at 16384 and 839 at 32768.
+_GFX12_MAX_BLOCK = 8192
+
+
 def num_programs(x):
     # Previously used for both forward and backward operators, now backward only
     return min(x.shape[0], get_num_sms())
@@ -45,6 +52,11 @@ def block_size(x):
         if n_pow2 > cap:
             # blocked; still < the row, so use_blocked() holds
             return blocked_max_block_size
+        return n_pow2
+    elif get_arch() in _GFX12_ARCHS:
+        # A wider block spills on gfx12 and is slower than the blocked path.
+        if n_pow2 > _GFX12_MAX_BLOCK:
+            return _GFX12_MAX_BLOCK
         return n_pow2
     else:
         # Previous block size selection
