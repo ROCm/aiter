@@ -1853,27 +1853,6 @@ def test_flydsl_stage2_classification_covers_plain_and_fhmoe_wrappers(
     assert not fused_moe_module._stage2_runtime_uses_route_reduce(fp8_stage2, 1, 6144)
     monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
     assert fused_moe_module._stage2_runtime_uses_route_reduce(fp8_stage2, 1, 6144)
-    bf16_route_bytes = 50000 * 9 * 6144 * 2
-    fp8_route_bytes = fused_moe_module._flydsl_route_output_nbytes(
-        fp8_stage2,
-        50000,
-        9,
-        6144,
-        2,
-    )
-    assert bf16_route_bytes > (1 << 32) - 1
-    assert fp8_route_bytes == 50000 * 9 * (6144 + 6144 // 8)
-    assert fp8_route_bytes < (1 << 32) - 1
-    fused_moe_module._validate_flydsl_route_output_nbytes(fp8_route_bytes)
-    fp8_bytes_per_token = 9 * (6144 + 6144 // 8)
-    fp8_max_tokens = ((1 << 32) - 1) // fp8_bytes_per_token
-    fused_moe_module._validate_flydsl_route_output_nbytes(
-        fp8_max_tokens * fp8_bytes_per_token
-    )
-    with pytest.raises(NotImplementedError, match="32-bit buffer-addressing"):
-        fused_moe_module._validate_flydsl_route_output_nbytes(
-            (fp8_max_tokens + 1) * fp8_bytes_per_token
-        )
     assert not fused_moe_module._stage2_runtime_uses_route_reduce(a16w4_stage2, 1, 6144)
     monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8")
     monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", "1")
@@ -2409,22 +2388,8 @@ def test_hy4_mxfp8_fhmoe_capability(monkeypatch: pytest.MonkeyPatch):
         is None
     )
     assert _supports_hy4_config(fhmoe, 38836)
-    assert not _supports_hy4_config(fhmoe, 38837)
-    with pytest.raises(NotImplementedError, match="does not cover"):
-        fhmoe._resolve_mxfp8_fhmoe_config_file(
-            38837,
-            model_dim=6144,
-            inter_dim=256,
-            experts=257,
-            topk=9,
-            dtype=torch.bfloat16,
-            hidden_pad=0,
-            intermediate_pad=0,
-            gate_mode=GateMode.INTERLEAVE,
-            doweight_stage1=False,
-        )
-    assert not _supports_hy4_config(fhmoe, 50000)
-    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    # 64-bit stage2 reduce addressing supports route outputs above 4 GiB.
+    assert _supports_hy4_config(fhmoe, 38837)
     assert _supports_hy4_config(fhmoe, 50000)
     assert fhmoe._resolve_mxfp8_fhmoe_config_file(
         50000,
@@ -2438,6 +2403,8 @@ def test_hy4_mxfp8_fhmoe_capability(monkeypatch: pytest.MonkeyPatch):
         gate_mode=GateMode.INTERLEAVE,
         doweight_stage1=False,
     ) == str(config_path)
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    assert _supports_hy4_config(fhmoe, 50000)
     monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8")
     assert not _supports_hy4_config(fhmoe, 1 << 24)
     assert not _supports_hy4_config(fhmoe, 0)
@@ -2463,20 +2430,11 @@ def test_reduce_output_limit_fits_uint32_byte_extent():
         fhmoe_reduce_output_nbytes,
         max_fhmoe_reduce_tokens,
     )
-    from aiter.fused_moe import _validate_flydsl_route_output_nbytes
 
     max_tokens = max_fhmoe_reduce_tokens(9, 6144, 2)
-    bytes_per_token = 9 * 6144 * 2
     assert max_tokens == 38836
-    assert max_tokens * bytes_per_token <= (1 << 32) - 1
-    assert (max_tokens + 1) * bytes_per_token > (1 << 32) - 1
-    _validate_flydsl_route_output_nbytes(
-        fhmoe_reduce_output_nbytes(max_tokens, 9, 6144, 2)
-    )
-    with pytest.raises(NotImplementedError, match="32-bit buffer-addressing"):
-        _validate_flydsl_route_output_nbytes(
-            fhmoe_reduce_output_nbytes(max_tokens + 1, 9, 6144, 2)
-        )
+    assert fhmoe_reduce_output_nbytes(max_tokens, 9, 6144, 2) <= (1 << 32) - 1
+    assert fhmoe_reduce_output_nbytes(max_tokens + 1, 9, 6144, 2) > (1 << 32) - 1
 
 
 def test_global_moe_large_m_uses_32768_floor_tier_until_131072():

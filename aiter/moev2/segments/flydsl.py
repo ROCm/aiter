@@ -16,14 +16,12 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 
 import functools
 import math
-import os
 from collections.abc import Callable
 
 import torch
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes
-from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES, fhmoe_reduce_output_nbytes
 from aiter.ops.flydsl.moe_common import (
     GateMode,
     _flydsl_stage2_fp8_enabled,
@@ -113,66 +111,6 @@ def _stage2_runtime_uses_route_reduce(
         stage2_fp8=stage2_fp8,
     )
     return mode == "reduce"
-
-
-def _stage2_uses_fp8_route_output(
-    stage2: Callable,
-    *,
-    stage2_fp8: bool | None = None,
-    return_per_slot: bool = False,
-) -> bool:
-    """Return whether runtime reduce output uses packed FP8 value/scale rows."""
-    if stage2_fp8 is None:
-        stage2_fp8 = os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
-    if not stage2_fp8 or return_per_slot:
-        return False
-    if not _stage2_honors_runtime_reduce_override(stage2):
-        return False
-    kernel_name = getattr(stage2, "keywords", {}).get("kernelName", "")
-    parsed = _get_flydsl_moe_kernels().get_flydsl_kernel_params(kernel_name)
-    assert parsed is not None
-    return parsed.get("b_dtype") in ("fp4", "fp8")
-
-
-def _flydsl_route_output_nbytes(
-    stage2: Callable,
-    token_num: int,
-    topk: int,
-    model_dim: int,
-    output_element_size: int,
-    *,
-    stage2_fp8: bool | None = None,
-    return_per_slot: bool = False,
-) -> int:
-    """Return bytes allocated by the effective common stage2 reduce output."""
-    if _stage2_uses_fp8_route_output(
-        stage2,
-        stage2_fp8=stage2_fp8,
-        return_per_slot=return_per_slot,
-    ):
-        from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp8out_row_bytes
-
-        kernels = _get_flydsl_moe_kernels()
-        row_bytes = fp8out_row_bytes(
-            model_dim,
-            scale_blk=kernels._S2_LEGACY_FP8_SCALE_BLK,
-            pitch_align=kernels._S2_LEGACY_FP8_PITCH_ALIGN,
-        )
-        return int(token_num) * int(topk) * int(row_bytes)
-    return fhmoe_reduce_output_nbytes(
-        token_num,
-        topk,
-        model_dim,
-        output_element_size,
-    )
-
-
-def _validate_flydsl_route_output_nbytes(route_output_nbytes: int) -> None:
-    if route_output_nbytes > FHMOE_BUFFER_MAX_BYTES:
-        raise NotImplementedError(
-            "FlyDSL stage2 reduce output exceeds the current 32-bit "
-            f"buffer-addressing limit: {route_output_nbytes} bytes"
-        )
 
 
 def _normalize_bias_for_kernel(

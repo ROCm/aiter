@@ -3392,13 +3392,15 @@ def compile_mixed_moe_gemm2_common(
             out_row_bytes_const = int(model_dim) * int(out_elem_bytes) + int(
                 scale_bytes_per_row
             )
-            out_nbytes_idx = tokens_in * n_in * out_elem_bytes
-            if const_expr(not bool(accumulate)):
-                out_nbytes_idx = tokens_in * topk_idx * n_in * out_elem_bytes
-            if const_expr(need_fp8_out):
-                out_nbytes_idx = tokens_in * topk_idx * out_row_bytes_const
-            out_nbytes_i32 = fx.Int32(out_nbytes_idx)
-            out_rsrc = ptr_rsrc(arg_out, out_nbytes_i32)
+            # Only the 32-bit buffer-atomic path uses out_rsrc; reduce mode
+            # (accumulate=False) and wide-row atomics use 64-bit global pointers.
+            if const_expr(
+                bool(accumulate) and (int(model_dim) * int(out_elem_bytes) <= 16384)
+            ):
+                out_nbytes_i32 = fx.Int32(tokens_in * n_in * out_elem_bytes)
+                out_rsrc = ptr_rsrc(arg_out, out_nbytes_i32)
+            else:
+                out_rsrc = None
 
             numids_rsrc = ptr_rsrc(arg_num_valid_ids, fx.Int32(4))
             num_valid_i32 = buffer_ops.buffer_load(
@@ -4595,15 +4597,6 @@ def compile_mixed_moe_gemm2_common(
                 topk_i32_v = topk_i32
 
                 zero_i32 = fx.Int32(0)
-
-                def atomic_add_f16x2(val_f16x2, byte_off_i32):
-                    rocdl.raw_ptr_buffer_atomic_fadd(
-                        val_f16x2,
-                        out_rsrc,
-                        byte_off_i32,
-                        zero_i32,
-                        zero_i32,
-                    )
 
                 if const_expr(lds_out is None):
                     raise RuntimeError(
