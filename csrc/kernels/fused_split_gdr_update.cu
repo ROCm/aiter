@@ -71,6 +71,35 @@ load_bf16x2_padded_fast(float* __restrict__ smem, const __hip_bfloat16* __restri
     smem[p1]                = static_cast<float>(v[1]);
 }
 
+template <int CHUNK>
+__device__ __forceinline__ void load_bf16x2_padded(
+    float* __restrict__ smem, const __hip_bfloat16* __restrict__ src, int base, int K, int BK)
+{
+    if(base + 1 < K)
+    {
+        load_bf16x2_padded_fast<CHUNK>(smem, src, base);
+    }
+    else if(base < K)
+    {
+        smem[lds_padded_idx<CHUNK>(base)] = static_cast<float>(src[base]);
+        if(base + 1 < BK)
+        {
+            smem[lds_padded_idx<CHUNK>(base + 1)] = 0.0f;
+        }
+    }
+    else
+    {
+        if(base < BK)
+        {
+            smem[lds_padded_idx<CHUNK>(base)] = 0.0f;
+        }
+        if(base + 1 < BK)
+        {
+            smem[lds_padded_idx<CHUNK>(base + 1)] = 0.0f;
+        }
+    }
+}
+
 template <int BK, int BV, bool USE_INITIAL_STATE, bool USE_QK_L2NORM>
 __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
     const __hip_bfloat16* __restrict__ mixed_qkv,
@@ -106,7 +135,7 @@ __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
     constexpr int BK_QTR      = BK / 4;
     constexpr int BK4_QTR     = BK_QTR / 4;
     constexpr int BV_OUT      = BV / 4;
-    constexpr int SMEM_PAD    = (BK_QTR == 32) ? 1 : 0;
+    constexpr int SMEM_PAD    = (BK_QTR % 32 == 0) ? 1 : 0;
     constexpr int SMEM_STRIDE = BK_QTR + SMEM_PAD;
     constexpr int SMEM_SIZE   = SMEM_STRIDE * 4;
 
@@ -175,16 +204,35 @@ __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
 
         if(use_vec2)
         {
-            const int base = 2 * lane;
             if constexpr(SMEM_PAD)
             {
-                load_bf16x2_padded_fast<BK_QTR>(smem_k, x_t + k_dim_off, base);
-                load_bf16x2_padded_fast<BK_QTR>(smem_q, x_t + q_dim_off, base);
+                if(K == BK)
+                {
+#pragma unroll
+                    for(int base = 2 * lane; base < BK; base += 2 * BV)
+                    {
+                        load_bf16x2_padded_fast<BK_QTR>(smem_k, x_t + k_dim_off, base);
+                        load_bf16x2_padded_fast<BK_QTR>(smem_q, x_t + q_dim_off, base);
+                    }
+                }
+                else
+                {
+#pragma unroll
+                    for(int base = 2 * lane; base < BK; base += 2 * BV)
+                    {
+                        load_bf16x2_padded<BK_QTR>(smem_k, x_t + k_dim_off, base, K, BK);
+                        load_bf16x2_padded<BK_QTR>(smem_q, x_t + q_dim_off, base, K, BK);
+                    }
+                }
             }
             else
             {
-                load_bf16x2(smem_k, x_t + k_dim_off, base, K, BK);
-                load_bf16x2(smem_q, x_t + q_dim_off, base, K, BK);
+#pragma unroll
+                for(int base = 2 * lane; base < BK; base += 2 * BV)
+                {
+                    load_bf16x2(smem_k, x_t + k_dim_off, base, K, BK);
+                    load_bf16x2(smem_q, x_t + q_dim_off, base, K, BK);
+                }
             }
         }
         else
@@ -192,9 +240,13 @@ __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
             for(int i = lane; i < BK; i += BV)
             {
                 const float q_val =
-                    static_cast<float>(x_t[static_cast<int64_t>(q_dim_off + i) * stride_x_dim]);
+                    (i < K)
+                        ? static_cast<float>(x_t[static_cast<int64_t>(q_dim_off + i) * stride_x_dim])
+                        : 0.0f;
                 const float k_val =
-                    static_cast<float>(x_t[static_cast<int64_t>(k_dim_off + i) * stride_x_dim]);
+                    (i < K)
+                        ? static_cast<float>(x_t[static_cast<int64_t>(k_dim_off + i) * stride_x_dim])
+                        : 0.0f;
                 if constexpr(SMEM_PAD)
                 {
                     smem_q[i + i / BK_QTR] = q_val;
