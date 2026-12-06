@@ -41,6 +41,7 @@ from ...allreduce_policy import (
     SUPPORTED_ARCHS,
     SUPPORTED_WORLDS,
 )
+from .quick_allreduce_attn_res import MeshAttnResEpilogue
 from .quick_allreduce_codec import (
     SCALE_CODEC_TAG,
     _clamp_fp16_overflow,
@@ -108,6 +109,20 @@ _RESIDENT_WGS_PER_CU = {
     (8, 1): 4,
     (8, 8): 6,
 }
+
+
+class _LazyAtoms:
+    """``gathered`` for an epilogue that asks for it (``lazy_ag``): indexing
+    emits the load + dequant of that atom's all-gather packet at the point of
+    use, so a row's peer atom is read from the inbox when the row runs instead
+    of being held in VGPRs across every earlier row. Trace-time only -- the
+    object never reaches the IR."""
+
+    def __init__(self, fn, *args):
+        self.fn, self.args = fn, args
+
+    def __getitem__(self, j):
+        return self.fn(*self.args, j)
 
 
 def clamp_grid_cap(
@@ -209,8 +224,12 @@ def make_quick_allreduce_mesh_kernel(
     mxfp4: bool = False,
     low_latency: bool = False,
     rank: int,
+    # Build parameters of the AttnRes epilogue (``nvb``, ``bank_nb``,
+    # ``write_bank``, ``out_norm``); ignored by every other fusion.
+    attn_res: dict | None = None,
 ):
     check_fusion_args(fusion, hidden, h_pad, mxfp4=mxfp4)
+    attn_res = dict(attn_res or {})
     if low_latency and (fusion == "none" or super_tile != 1):
         raise ValueError("low_latency needs a fused build with super_tile=1")
     if world_size not in SUPPORTED_WORLDS:
@@ -228,6 +247,46 @@ def make_quick_allreduce_mesh_kernel(
 
     if fusion == "none":
         epilogue = QuickReducePlainEpilogue(block=block, world_size=world_size)
+    elif fusion == "attn_res":
+        if mxfp4 or low_latency:
+            raise ValueError("the AttnRes epilogue has no MXFP4 or low-latency build")
+        epilogue = MeshAttnResEpilogue(
+            hidden=hidden,
+            h_pad=h_pad,
+            block=block,
+            world_size=world_size,
+            **attn_res,
+        )
+        if epilogue.n_pf and super_tile != 1:
+            # Only the ST=1 schedule calls ``overlap_wait``; a super-tile build
+            # would read windows nobody wrote.
+            raise ValueError("bank-score prefetch (pf_rs/pf_ag) needs super_tile=1")
+        if epilogue.lazy_ag and super_tile != 1:
+            raise ValueError("lazy_ag is built for the super_tile=1 schedule only")
+        if epilogue.rs_ahead and super_tile != 1:
+            raise ValueError("rs_ahead is built for the super_tile=1 schedule only")
+        if epilogue.help_pair and (
+            super_tile != 1 or epilogue.rows_per_tile != world_size
+        ):
+            raise ValueError("help_pair needs super_tile=1 and TP8 apr 1")
+        if epilogue.help_bal and (
+            super_tile != 1
+            or epilogue.rows_per_tile != world_size
+            or not 1 <= epilogue.help_bal // 10 < world_size
+            or epilogue.help_bal % 10 < 1
+        ):
+            raise ValueError(
+                "help_bal = 10*G + S needs super_tile=1, TP8 apr 1, 1 <= G < 8, S >= 1"
+            )
+        if epilogue.helpers and (
+            super_tile != 1
+            or epilogue.rows_per_tile != world_size
+            or world_size % (epilogue.helpers + 1)
+        ):
+            raise ValueError(
+                "helpers need super_tile=1, one row per rank (TP8, apr 1) and "
+                "helpers + 1 dividing the world size"
+            )
     else:
         epilogue = MeshRMSNormEpilogue(
             hidden=hidden,
@@ -246,6 +305,26 @@ def make_quick_allreduce_mesh_kernel(
     policy = _INBOX_POLICY[inbox_memory]
     payload_policy = policy["payload"]
     flag_policy = policy["flag"]
+    # Per-row all-gather reads (AttnRes ``lazy_ag``); False for every other
+    # epilogue, which then builds exactly what it did before.
+    lazy_ag = bool(getattr(epilogue, "lazy_ag", False))
+    # Next tile's reduce-scatter published before this tile's epilogue
+    # (AttnRes ``rs_ahead``); False for every other epilogue.
+    rs_ahead = bool(getattr(epilogue, "rs_ahead", False))
+    # Helper workgroups on the CUs a 1-tile-per-WG launch leaves idle
+    # (AttnRes ``helpers``); False for every other epilogue.
+    n_help = int(getattr(epilogue, "helpers", 0))
+    helpers = n_help > 0
+    # Balanced helpers (AttnRes ``help_bal`` = 10*G + S): every main WG gives
+    # its last G rows to a helper WG that serves S consecutive mains.
+    bal_g, bal_s = divmod(int(getattr(epilogue, "help_bal", 0)), 10)
+    help_bal = bal_g > 0
+    helper_pf = bool(getattr(epilogue, "helper_pf", False))
+    # Paired helpers over many tiles (AttnRes ``help_pair`` = G): the host
+    # launches 2 * min(num_tiles, grid // 2) blocks; main b loops over its
+    # tiles, helper b runs the last G rows of each of them.
+    pair_g = int(getattr(epilogue, "help_pair", 0))
+    help_pair = pair_g > 0
     release_scope = policy["release"]
     acquire_scope = policy["acquire"]
     recv_policy = policy["recv"]
@@ -272,6 +351,26 @@ def make_quick_allreduce_mesh_kernel(
     # per-destination structure below -- LDS pack rows, fanout quads, flag
     # lanes -- is indexed by position in this list, not by rank.
     push_peers = [p for p in range(world_size) if p != self_rank]
+    # ``helpers``: rows (= source ranks at one row per rank) the main WG keeps
+    # -- its own row, so no own chunk has to cross WGs -- and the rows its
+    # helper WG takes, which need only peers' all-gather packets.
+    # Group g of n_help + 1: rows self_rank + g*rpg .. + rpg-1 (mod world);
+    # group 0 is the main WG's, so it holds our own row.
+    _n_groups = max(1, n_help + 1)
+    _rpg = world_size // _n_groups if world_size % _n_groups == 0 else world_size
+    ROW_GROUPS = tuple(
+        tuple(sorted((self_rank + g * _rpg + i) % world_size for i in range(_rpg)))
+        for g in range(_n_groups)
+    )
+    REST_ROWS = tuple(r for g in ROW_GROUPS[1:] for r in g)
+    BAL_KEEP = tuple(
+        sorted((self_rank + i) % world_size for i in range(world_size - bal_g))
+    )
+    BAL_GIVE = tuple(r for r in range(world_size) if r not in BAL_KEEP)
+    PAIR_KEEP = tuple(
+        sorted((self_rank + i) % world_size for i in range(world_size - pair_g))
+    )
+    PAIR_GIVE = tuple(r for r in range(world_size) if r not in PAIR_KEEP)
     n_push = len(push_peers)
 
     # One quad per (destination, sector) of a stripe, in a single pass -- unlike
@@ -414,6 +513,11 @@ def make_quick_allreduce_mesh_kernel(
         _unstash_own = ep.unstash_own
         _prefetch = ep.prefetch
         _finish_tile = ep.finish_tile
+        # Work an epilogue overlaps with the flag waits (AttnRes bank-score
+        # prefetch); None for every epilogue without the hook, which then emits
+        # exactly what it did before the hook existed.
+        _overlap_wait = getattr(ep, "overlap_wait", None)
+        _prefetch_rows = getattr(ep, "prefetch_rows", None)
         _load_color, _store_color = _color_io(colors_ptr, bid)
 
         # One shared divisor. Every read of the input is scaled, so the group
@@ -678,6 +782,16 @@ def make_quick_allreduce_mesh_kernel(
                             accs[k] = _codec_dequant(c, words, scale, tid, accs[k])
             return accs
 
+        def _recv_ag_atom(sub, own, j):
+            """Atom *j* of the all-gathered tile, as ``_recv_all_gather`` builds
+            it: our own chunk from *own*, a peer's dequantized from its packet."""
+            src = j // rank_atoms
+            k = j % rank_atoms
+            if const_expr(src == self_rank):
+                return own[k]
+            words, scale = _recv_quantized(PHASE_ALL_GATHER, fx.Int32(src), sub, k)
+            return _codec_dequant(c, words, _ag_scale(scale), tid)
+
         def _recv_all_gather(sub, own):
             """Dequantize every peer's all-gather packet back into full-tile atoms.
 
@@ -720,7 +834,269 @@ def make_quick_allreduce_mesh_kernel(
         # n_blocks <= grid always.
         n_block_tiles = (num_tiles - bid + n_blocks - fx.Int32(1)) // n_blocks
         color = _load_color()
-        if const_expr(super_tile == 1):
+
+        def _rs_publish(tile, rs_color):
+            """``rs_ahead``: load *tile*, pack and push its reduce-scatter
+            packets and publish *rs_color*. Nothing escapes: the own share is
+            reloaded from the input after the wait."""
+            atoms = _load_tile_atoms(tile)
+            _pack_reduce_scatter(atoms)
+            gpu.barrier()
+            _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
+            _publish(PHASE_REDUCE_SCATTER, rank, rs_color)
+
+        def _slot_i32(phase, b, src, sub):
+            """``_sub_tile_i32`` for workgroup slot *b* instead of ``bid``."""
+            slot = fx.get_scalar(
+                fx.crd2idx((fx.Int32(phase), b, src, sub), wire_slot_layout)
+            )
+            return fx.Int32(flags_i32) + slot
+
+        def _ack_addr(b):
+            """Our own inbox's never-published self slot of WG *b* (reduce-scatter
+            phase, src = us): the helper's start acknowledgement."""
+            elem = _slot_i32(
+                PHASE_REDUCE_SCATTER, b, fx.Int32(self_rank), fx.Int32(0)
+            ) + fx.Int32(release_i32_off)
+            return self_inbox + _i32_to_bytes(elem)
+
+        def _recv_ag_b(b, src):
+            """Peer *src*'s all-gather atom of WG slot *b*, dequantized."""
+            base = _slot_i32(PHASE_ALL_GATHER, b, fx.Int32(src), fx.Int32(0))
+
+            def _get(off):
+                return _buffer_load(inbox, base + off, 1, fx.Int32, recv_policy)[0]
+
+            words, word = _codec_load(c, _get, tid, scale_slot)
+            scale = _scale_from_word(c, word, pair_in_slot)
+            return _codec_dequant(c, words, _ag_scale(scale), tid)
+
+        def _helper_rows(b, tile, c0, rows, rd_addr=None):
+            """A helper WG's share of tile *b*: wait for *rows*' source ranks'
+            all-gather flags at colour *c0*, dequantize their packets, run the
+            epilogue on those rows."""
+            if const_expr(helper_pf):
+                _prefetch_rows(tile, rows)
+            if tid < fx.Int32(len(rows)):
+                src = fx.Int32(rows[0])
+                for k in range_constexpr(1, len(rows)):
+                    src = (tid == fx.Int32(k)).select(fx.Int32(rows[k]), src)
+                elem = _slot_i32(PHASE_ALL_GATHER, b, src, fx.Int32(0)) + fx.Int32(
+                    release_i32_off
+                )
+                _wait_flag(self_inbox + _i32_to_bytes(elem), c0)
+            gpu.barrier()
+            _acquire_inbox(acquire_scope)
+            gathered = [None] * ATOMS
+            for r in rows:
+                gathered[r] = _recv_ag_b(b, r)
+            if const_expr(rd_addr is not None):
+                # help_pair: our packets are in registers; the main WG may now
+                # publish its next reduce-scatter (after which peers reuse
+                # this all-gather slot)
+                rocdl.s_waitcnt(vmcnt=0)
+                gpu.barrier()
+                if tid == 0:
+                    _store_flag_peer(rd_addr, c0, flag_policy)
+            # helper_pf: these rows were scored before the wait
+            _finish_tile(tile, gathered, tuple(rows) if helper_pf else None, rows)
+
+        if const_expr(super_tile == 1 and help_pair):
+            # Main b < n_blocks/2 runs the ST=1 mesh over tiles b + i*n_main and
+            # PAIR_KEEP of each; helper n_main + b runs PAIR_GIVE of the same
+            # tiles in the same order, colour c0 + i. Per tile the helper stores
+            # "packets read" (word 1 of b's self slot) and the main waits for it
+            # before publishing the next tile's reduce-scatter, since peers
+            # overwrite this all-gather slot only after that publish. The start
+            # ack (word 0) orders the helper's colour read before the main's
+            # final colour store, as in ``help_bal``.
+            n_main = n_blocks // fx.Int32(2)
+            if bid < n_main:
+                c_start = color
+                main_tiles = (num_tiles - bid + n_main - fx.Int32(1)) // n_main
+                rd_addr = _ack_addr(bid) + fx.Int64(FLAG_I32_PER_LANE * 4)
+                last = color
+                for i in range(fx.Int32(0), main_tiles, fx.Int32(1)):
+                    tile = bid + i * n_main
+                    atoms = _load_tile_atoms(tile)
+                    _pack_reduce_scatter(atoms)
+                    gpu.barrier()
+                    _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
+                    if i > fx.Int32(0):  # noqa: SIM102
+                        if tid == 0:
+                            _wait_flag(rd_addr, last)
+                    _publish(PHASE_REDUCE_SCATTER, rank, color)
+                    _wait_release(PHASE_REDUCE_SCATTER, color)
+                    acc = _reduce_scattered(fx.Int32(0), _own_atoms(atoms))
+                    own_ag = _pack_all_gather(acc)
+                    gpu.barrier()
+                    _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
+                    _publish(PHASE_ALL_GATHER, rank, color)
+                    _wait_release(PHASE_ALL_GATHER, color)
+                    gathered = _recv_all_gather(fx.Int32(0), own_ag)
+                    _finish_tile(tile, gathered, None, PAIR_KEEP)
+                    last = color
+                    color = color + fx.Int32(1)
+                    if color == fx.Int32(0):  # 0 is unset sentinel
+                        color = fx.Int32(1)
+                if tid == 0:
+                    _wait_flag(_ack_addr(bid), c_start)
+                    _store_color(color)
+            else:
+                b = bid - n_main
+                hc = _color_io(colors_ptr, b)[0]()
+                if tid == 0:
+                    _store_flag_peer(_ack_addr(b), hc, flag_policy)
+                rd = _ack_addr(b) + fx.Int64(FLAG_I32_PER_LANE * 4)
+                h_tiles = (num_tiles - b + n_main - fx.Int32(1)) // n_main
+                for i in range(fx.Int32(0), h_tiles, fx.Int32(1)):
+                    _helper_rows(b, b + i * n_main, hc, PAIR_GIVE, rd)
+                    hc = hc + fx.Int32(1)
+                    if hc == fx.Int32(0):
+                        hc = fx.Int32(1)
+        elif const_expr(super_tile == 1 and help_bal):
+            # A launch of num_tiles + ceil(num_tiles / S) workgroups (host: only
+            # when it fits the grid) gives every tile b its main WG b and helper
+            # num_tiles + b // S, which serves mains b // S * S .. + S-1 in
+            # order: per main it reads colour[b], acks it into word 0 of our
+            # own inbox's never-published self slot of b, waits on the
+            # all-gather flags of BAL_GIVE's sources and runs those rows. Main
+            # runs the mesh and BAL_KEEP (its own row among them) and waits for
+            # the ack before its colour store. Any other launch is plain ST=1.
+            helper_mode = n_blocks > num_tiles
+            n_main = helper_mode.select(num_tiles, n_blocks)
+            if bid < n_main:
+                c_start = color
+                main_tiles = (num_tiles - bid + n_main - fx.Int32(1)) // n_main
+                for i in range(fx.Int32(0), main_tiles, fx.Int32(1)):
+                    tile = bid + i * n_main
+                    atoms = _load_tile_atoms(tile)
+                    _pack_reduce_scatter(atoms)
+                    gpu.barrier()
+                    _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
+                    _publish(PHASE_REDUCE_SCATTER, rank, color)
+                    _wait_release(PHASE_REDUCE_SCATTER, color)
+                    acc = _reduce_scattered(fx.Int32(0), _own_atoms(atoms))
+                    own_ag = _pack_all_gather(acc)
+                    gpu.barrier()
+                    _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
+                    _publish(PHASE_ALL_GATHER, rank, color)
+                    _wait_release(PHASE_ALL_GATHER, color)
+                    gathered = _recv_all_gather(fx.Int32(0), own_ag)
+                    _finish_tile(tile, gathered, None, BAL_KEEP)
+                    if not helper_mode:
+                        _finish_tile(tile, gathered, None, BAL_GIVE)
+                    color = color + fx.Int32(1)
+                    if color == fx.Int32(0):  # 0 is unset sentinel
+                        color = fx.Int32(1)
+                if tid == 0:
+                    if helper_mode:
+                        _wait_flag(_ack_addr(bid), c_start)
+                    _store_color(color)
+            else:
+                h = bid - n_main
+                for sidx in range_constexpr(bal_s):
+                    b = h * fx.Int32(bal_s) + fx.Int32(sidx)
+                    if b < num_tiles:
+                        c0 = _color_io(colors_ptr, b)[0]()
+                        if tid == 0:
+                            _store_flag_peer(_ack_addr(b), c0, flag_policy)
+                        _helper_rows(b, b, c0, BAL_GIVE)
+        elif const_expr(super_tile == 1 and helpers):
+            # A launch of (n_help + 1) * num_tiles workgroups (host: only when
+            # that fits the grid, so every block is resident) gives each tile
+            # b < num_tiles its main WG b plus n_help helpers num_tiles*j + b,
+            # j = 1..n_help. Main runs the mesh as at ST=1 and the epilogue of
+            # row group 0 (its own row among them); helper j waits on the same
+            # inbox's all-gather flags of group j's source ranks and runs those
+            # rows. Each helper reads colour[b] before the main WG can store
+            # the next one: it acks that colour into word j-1 of our own
+            # inbox's never-published self slot, and the main WG waits for all
+            # acks before its colour store. Colours only grow, so a stale ack
+            # never matches. Any other launch (n_blocks <= num_tiles) is the
+            # plain ST=1 schedule over all rows.
+            helper_mode = n_blocks >= num_tiles * fx.Int32(n_help + 1)
+            n_main = helper_mode.select(num_tiles, n_blocks)
+            if bid < n_main:
+                c_start = color
+                main_tiles = (num_tiles - bid + n_main - fx.Int32(1)) // n_main
+                for i in range(fx.Int32(0), main_tiles, fx.Int32(1)):
+                    tile = bid + i * n_main
+                    atoms = _load_tile_atoms(tile)
+                    _pack_reduce_scatter(atoms)
+                    gpu.barrier()
+                    _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
+                    _publish(PHASE_REDUCE_SCATTER, rank, color)
+                    _wait_release(PHASE_REDUCE_SCATTER, color)
+                    acc = _reduce_scattered(fx.Int32(0), _own_atoms(atoms))
+                    own_ag = _pack_all_gather(acc)
+                    gpu.barrier()
+                    _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
+                    _publish(PHASE_ALL_GATHER, rank, color)
+                    _wait_release(PHASE_ALL_GATHER, color)
+                    gathered = _recv_all_gather(fx.Int32(0), own_ag)
+                    _finish_tile(tile, gathered, None, ROW_GROUPS[0])
+                    if not helper_mode:
+                        _finish_tile(tile, gathered, None, REST_ROWS)
+                    color = color + fx.Int32(1)
+                    if color == fx.Int32(0):  # 0 is unset sentinel
+                        color = fx.Int32(1)
+                if tid == 0:
+                    if helper_mode:
+                        for j in range_constexpr(n_help):
+                            _wait_flag(
+                                _ack_addr(bid) + fx.Int64(j * FLAG_I32_PER_LANE * 4),
+                                c_start,
+                            )
+                    _store_color(color)
+            else:
+                h = bid - n_main
+                jm1 = h // num_tiles
+                b = h - jm1 * num_tiles
+                c0 = _color_io(colors_ptr, b)[0]()
+                if tid == 0:
+                    _store_flag_peer(
+                        _ack_addr(b) + fx.Int64(jm1 * fx.Int32(FLAG_I32_PER_LANE * 4)),
+                        c0,
+                        flag_policy,
+                    )
+                for g in range_constexpr(1, n_help + 1):
+                    if jm1 == fx.Int32(g - 1):
+                        _helper_rows(b, b, c0, ROW_GROUPS[g])
+        elif const_expr(super_tile == 1 and rs_ahead):
+            # Tile i+1's reduce-scatter goes out before tile i's epilogue, so
+            # its xGMI traffic and the peers' flag latency overlap the bank
+            # read instead of following it. Safe slot reuse: our RS(i+1)
+            # payload lands after every peer published AG(i), i.e. after each
+            # finished reading RS(i); our AG(i+1) lands after every peer
+            # published RS(i+1), which each does only after its AG(i) reads
+            # are back in registers (no lazy_ag). Colours stay monotonic.
+            if bid < num_tiles:
+                _rs_publish(bid, color)
+            for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
+                tile = bid + i * n_blocks
+                own = [_load_own_share(tile, k) for k in range_constexpr(rank_atoms)]
+                _wait_release(PHASE_REDUCE_SCATTER, color)
+                acc = _reduce_scattered(fx.Int32(0), own)
+
+                own_ag = _pack_all_gather(acc)
+                gpu.barrier()
+                _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
+                _publish(PHASE_ALL_GATHER, rank, color)
+                if const_expr(_overlap_wait is not None):
+                    _overlap_wait(tile, PHASE_ALL_GATHER)
+
+                _wait_release(PHASE_ALL_GATHER, color)
+                gathered = _recv_all_gather(fx.Int32(0), own_ag)
+
+                nxt = color + fx.Int32(1)
+                if nxt == fx.Int32(0):  # 0 is unset sentinel
+                    nxt = fx.Int32(1)
+                if i + fx.Int32(1) < n_block_tiles:
+                    _rs_publish(tile + n_blocks, nxt)
+                _finish_tile(tile, gathered, None)
+                color = nxt
+        elif const_expr(super_tile == 1):
             for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
                 tile = bid + i * n_blocks
                 atoms = _load_tile_atoms(tile)
@@ -729,6 +1105,8 @@ def make_quick_allreduce_mesh_kernel(
                 gpu.barrier()
                 _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
                 _publish(PHASE_REDUCE_SCATTER, rank, color)
+                if const_expr(_overlap_wait is not None):
+                    _overlap_wait(tile, PHASE_REDUCE_SCATTER)
 
                 _wait_release(PHASE_REDUCE_SCATTER, color)
                 # ST=1 keeps the whole tile in registers across the wait, so
@@ -739,9 +1117,17 @@ def make_quick_allreduce_mesh_kernel(
                 gpu.barrier()
                 _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
                 _publish(PHASE_ALL_GATHER, rank, color)
+                if const_expr(_overlap_wait is not None):
+                    _overlap_wait(tile, PHASE_ALL_GATHER)
 
                 _wait_release(PHASE_ALL_GATHER, color)
-                gathered = _recv_all_gather(fx.Int32(0), own_ag)
+                if const_expr(lazy_ag):
+                    # The slot stays ours until our next reduce-scatter
+                    # publish: a peer reuses it only after that, so reading it
+                    # row by row inside the epilogue is safe.
+                    gathered = _LazyAtoms(_recv_ag_atom, fx.Int32(0), own_ag)
+                else:
+                    gathered = _recv_all_gather(fx.Int32(0), own_ag)
                 _finish_tile(tile, gathered, pre)
 
                 color = color + fx.Int32(1)
@@ -803,8 +1189,12 @@ def make_quick_allreduce_mesh_kernel(
                 color = color + fx.Int32(1)
                 if color == fx.Int32(0):  # 0 is unset sentinel
                     color = fx.Int32(1)
-        if tid == 0:
-            _store_color(color)
+        if const_expr(  # noqa: SIM102
+            not (super_tile == 1 and (helpers or help_bal or help_pair))
+        ):
+            # (the helpers build stores the main WGs' colours itself)
+            if tid == 0:
+                _store_color(color)
         gpu.barrier()
 
     flat_wg = f"{block},{block}"
