@@ -976,6 +976,14 @@ def launch_gemm_a8w8(
             accs = epilogue_apply_ptpc_scale(scale_regs)
         c_base_ptr = base_ptr + C_OFF
 
+        def _hand_lds_to_tdm():
+            # Barrier that hands the staged epilogue bytes on. When a TDM store
+            # reads them (tdm_c_out), flush the DS stores first; DS-load
+            # readers need only the barrier.
+            if const_expr(tdm_c_out):
+                flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
+            workgroup_barrier(use_cluster=False)
+
         def _stage_c_tile():
             # Write the [tile_m, tile_n] C tile to LDS as out_cls.
             for wm in range_constexpr(wmma_m_rep):
@@ -987,11 +995,7 @@ def launch_gemm_a8w8(
                         h.bitcast(fx.Int8),
                         c_base_ptr + (row_rel * C_LDS_ROW + col_rel) * c_bytes,
                     )
-            if const_expr(not fuse_quant_out):
-                # The LDS-staged fused quant reads C via DS loads; this path
-                # hands it to TDM.
-                flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
-            workgroup_barrier(use_cluster=False)
+            _hand_lds_to_tdm()
 
         if const_expr(fuse_quant_out):
             # Shared by the two group-32 MXFP8 quant epilogues below; both
@@ -1073,9 +1077,7 @@ def launch_gemm_a8w8(
                         gn=GN,
                         wave=WAVE,
                     )
-            # The staged bytes go out with a TDM store, as in the bf16 path.
-            flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
-            workgroup_barrier(use_cluster=False)
+            _hand_lds_to_tdm()
             # Each thread copies whole scale rows (rows tid, tid + block, ...);
             # a row's GN bytes are contiguous in the row-major [M, (B*N)//32]
             # scale, so each row is one small store.
