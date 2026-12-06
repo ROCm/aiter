@@ -106,7 +106,8 @@ def _tuned_gemm_csvs() -> list[str]:
         base = os.path.basename(path)
         if not base.endswith(".csv") or "untuned" in base or "tuned" not in base:
             continue
-        if "gemm" in base:
+        # A GEMM table; not an MoE one of a model whose name holds "gemm".
+        if "gemm" in base and "moe" not in base:
             found.append(path)
     return found
 
