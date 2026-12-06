@@ -60,6 +60,14 @@ try:
 except:  # noqa: E722
     _unified_attention_kernel_gfx950 = None
 
+# gfx942
+try:
+    from aiter.ops.triton._gluon_kernels.gfx942.attention.unified_attention_long_prefill import (
+        kernel_unified_attention_long_prefill_gfx942 as _unified_attention_kernel_long_prefill_gfx942,
+    )
+except:  # noqa: E722
+    _unified_attention_kernel_long_prefill_gfx942 = None
+
 # Max NUM_SEGMENTS the gluon reduce holds in-thread; larger split counts fall back to the Triton reduce_segments.
 _GLUON_REDUCE_MAX_SEGMENTS = 8
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
@@ -914,6 +922,8 @@ def unified_attention(
                 _unified_attention_2d_gfx950(params)
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
+        elif _gfx942_long_prefill_supported(params):
+            _unified_attention_2d_gfx942_long_prefill(params)
         else:
             _unified_attention_2d_triton(params)
         if epilogue and not fused_2d_gate:
@@ -1221,6 +1231,96 @@ def is_reduce_split_rebalance_gluon_available(
         and d & (d - 1) == 0
         and d % 32 == 0
         and triton.next_power_of_2(NUM_SEGMENTS) == NUM_SEGMENTS
+    )
+
+
+# gfx942: a long prefill call at head size 512 with FP8 q and KV (a 16k chunk of
+# Gemma 4 31B's global layers, 32 q / 4 KV heads) runs on the Triton 2d kernel at
+# 44-48% of the MI300X FP8 peak: at BLOCK_M 128 its 4 waves keep a 32 x 512 fp32
+# accumulator each in AGPRs and move it through VGPRs at every tile's rescale.
+# From _GFX942_LONG_PREFILL_MIN_Q query tokens such a call takes the Gluon kernel
+# of the same program on 8 waves of 16 rows (accumulator in VGPRs, K and V through
+# LDS with the next tiles in flight, softmax of a tile next to the next tile's
+# QK^T): 1.18-1.30x the 2d kernel, 52-60% of the FP8 peak on 16k chunks.
+_GFX942_LONG_PREFILL_MIN_Q = 1024
+_GFX942_LONG_PREFILL_BLOCK_M = 128
+_GFX942_LONG_PREFILL_TILE = 32
+_GFX942_LONG_PREFILL_NUM_WARPS = 8
+
+
+def _gfx942_long_prefill_supported(params: _UAParams) -> bool:
+    """A call use_2d_kernel sends to the 2d kernel that the gfx942 Gluon
+    long-prefill kernel takes instead."""
+    return bool(
+        DEVICE_ARCH == "gfx942"
+        and _unified_attention_kernel_long_prefill_gfx942 is not None
+        and params.max_seqlen_q >= _GFX942_LONG_PREFILL_MIN_Q
+        and params.head_size == 512
+        and params.head_size_v == 512
+        and params.q_dtype == e4m3_dtype
+        and params.kv_cache_dtype == e4m3_dtype
+        and params.v_cache_dtype == e4m3_dtype
+        and not params.all_decode
+        and not params.shuffled_kv_cache
+        and params.sliding_window <= 0
+        and params.softcap == 0
+        and not params.use_alibi_slopes
+        and not params.use_qq_bias
+        and params.sinks is None
+        and params.output_scale is None
+        and params.q_descale is not None
+        and params.k_descale is not None
+        and params.v_descale is not None
+        and params.block_size % _GFX942_LONG_PREFILL_TILE == 0
+        and _GFX942_LONG_PREFILL_BLOCK_M % params.num_queries_per_kv == 0
+        and params.q.stride(2) == 1
+        and params.out.stride(2) == 1
+        and params.k.stride(3) == 1
+        and params.v.stride(3) == 1
+        # Q and the output are addressed by 32-bit buffer offsets
+        and params.q.shape[0] * params.q.stride(0) < 2**31
+        and params.out.shape[0] * params.out.stride(0) < 2**31
+    )
+
+
+def _unified_attention_2d_gfx942_long_prefill(params: _UAParams):
+    """The 2d grid (KV heads x query blocks) on the gfx942 Gluon kernel."""
+    block_q = _GFX942_LONG_PREFILL_BLOCK_M // params.num_queries_per_kv
+    q, k, v, out = params.q, params.k, params.v, params.out
+    grid = (params.num_kv_heads, params.num_tokens // block_q + params.num_seqs)
+    _unified_attention_kernel_long_prefill_gfx942[grid](
+        out,
+        q,
+        k,
+        v,
+        params.block_table,
+        params.seqused_k,
+        params.cu_seqlens_q,
+        params.softmax_scale,
+        params.q_descale,
+        params.k_descale,
+        params.v_descale,
+        params.num_seqs,
+        params.block_table.stride(0),
+        q.stride(0),
+        q.stride(1),
+        out.stride(0),
+        out.stride(1),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        NUM_QPK=params.num_queries_per_kv,
+        HEAD=params.head_size,
+        BLOCK_SIZE=params.block_size,
+        BLOCK_M=_GFX942_LONG_PREFILL_BLOCK_M,
+        BLOCK_Q=block_q,
+        TILE=_GFX942_LONG_PREFILL_TILE,
+        NUM_WARPS=_GFX942_LONG_PREFILL_NUM_WARPS,
+        num_warps=_GFX942_LONG_PREFILL_NUM_WARPS,
+        waves_per_eu=2,
     )
 
 
