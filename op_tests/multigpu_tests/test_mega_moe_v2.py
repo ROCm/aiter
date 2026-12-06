@@ -80,8 +80,8 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
 )
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
     _CACHED_W_MIN_ROWS,
-    _FP8_ROWS_MIN_ROWS,
     _HOT_EXPERT_MIN_ROWS,
+    _fp8_rows_min_rows,
 )
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 from aiter.utility import fp4_utils
@@ -427,7 +427,7 @@ def _small_m_formats(ids, experts_per_rank, world):
     return tuple(
         zip(
             (rows >= _CACHED_W_MIN_ROWS).tolist(),
-            (rows >= _FP8_ROWS_MIN_ROWS).tolist(),
+            (rows >= _fp8_rows_min_rows(ids.shape[1])).tolist(),
             (counts.max(1).values >= _HOT_EXPERT_MIN_ROWS).tolist(),
         )
     )
@@ -1466,7 +1466,7 @@ def _routes_instance(args, rank, world, device):
         small_m_mtprs=tuple(args.small_m_mtprs),
         routed=True,
         combine_wire=args.combine_wire,
-        **net,
+        **{k: v for k, v in net.items() if k != "logical_experts"},
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
         raise AssertionError(
@@ -2307,7 +2307,7 @@ def _run_sizes(args, rank, world, device):
                 # Pin the plan: the staged route unless --expect-large-m.
                 routed=args.expect_large_m,
                 small_m_mtprs=(),
-                **network,
+                **{k: v for k, v in network.items() if k != "logical_experts"},
             )
         moe = shared_moe
         _install_config_policy(moe, config_tokens, args.unify_fields)
