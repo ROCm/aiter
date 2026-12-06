@@ -11,11 +11,32 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 
-def get_mha_fwd_config(seqlen_q, seqlen_k, causal) -> dict:
+def get_mha_fwd_config(
+    seqlen_q,
+    seqlen_k,
+    causal,
+    *,
+    batch=None,
+    num_q_heads=None,
+    num_k_heads=None,
+    head_dim=None,
+) -> dict:
+    """Merge an exact shape's tuned values over the shared mode config."""
     cfg_dir = resolve_config_dir("attention", "MHA", backend="gluon")
     configs = load_config_json(f"{cfg_dir}/mxfp8.json")
-    key = "causal_unequal_seqs" if causal and seqlen_q < seqlen_k else "default"
-    return dict(configs[key])
+    if causal:
+        key = "causal_unequal_seqs" if seqlen_q < seqlen_k else "causal"
+        shapes = "causal_shapes"
+    else:
+        key = "default"
+        shapes = "noncausal_shapes"
+    shape_key = (
+        f"B={batch}-HQ={num_q_heads}-HK={num_k_heads}"
+        f"-SQ={seqlen_q}-SK={seqlen_k}-D={head_dim}"
+    )
+    config = dict(configs[key])
+    config.update(configs.get(shapes, {}).get(shape_key, {}))
+    return config
 
 
 def get_wmma_layouts(BLOCK_M, head_dim_pow2, num_warps):
@@ -62,7 +83,7 @@ def mha_fwd(
     causal: bool = False,
 ) -> torch.Tensor:
     """
-    Multi-head attention forward with per-tensor fp8 (e4m3) Q, K and V.
+    Multi-head attention forward with MXFP8 (e4m3) Q, K and V.
 
     q:         [B, HQ, SQ, D] (layout "bhsd") dtype float8_e4m3fn.
     k, v:      [B, HK, SK, D] dtype float8_e4m3fn. HQ must be a multiple of HK
@@ -102,7 +123,15 @@ def mha_fwd(
         not causal or seqlen_k >= seqlen_q
     ), f"causal requires seqlen_k ({seqlen_k}) >= seqlen_q ({seqlen_q})"
 
-    config = get_mha_fwd_config(seqlen_q, seqlen_k, causal)
+    config = get_mha_fwd_config(
+        seqlen_q,
+        seqlen_k,
+        causal,
+        batch=batch,
+        num_q_heads=num_q_heads,
+        num_k_heads=num_k_heads,
+        head_dim=head_dim,
+    )
     BLOCK_M = config["BLOCK_M"]
     BLOCK_N = config["BLOCK_N"]
     NUM_BUFFERS = config["NUM_BUFFERS"]
@@ -147,6 +176,10 @@ def mha_fwd(
     WMMA_LAYOUT_QK, WMMA_LAYOUT_O = get_wmma_layouts(
         BLOCK_M, head_dim_pow2, config["num_warps"]
     )
+
+    short_seq = triton.cdiv(seqlen_k, BLOCK_N) < 3
+    # Short runs keep the warp pipeline stages unless a tuned shape turns them off.
+    use_short_seq_warp_stages = short_seq and config["USE_SHORT_SEQ_WARP_STAGES"]
 
     grid_m = triton.cdiv(seqlen_q, BLOCK_M)
     grid = (num_q_heads, grid_m, batch)
@@ -201,7 +234,8 @@ def mha_fwd(
         HEAD_DIM_POW2=head_dim_pow2,
         NUM_BUFFERS=NUM_BUFFERS,
         EVEN_N=seqlen_k % BLOCK_N == 0,
-        SHORT_SEQ=triton.cdiv(seqlen_k, BLOCK_N) < 3,
+        SHORT_SEQ=short_seq,
+        USE_SHORT_SEQ_WARP_STAGES=use_short_seq_warp_stages,
         PRESHUFFLE_FACTOR_K=preshuffle_factor_k,
         PRESHUFFLE_FACTOR_V=preshuffle_factor_v,
         WMMA_LAYOUT_QK=WMMA_LAYOUT_QK,
