@@ -380,7 +380,6 @@ def _make_ua_cache(
     per pool entry: regenerating the full capacity for every rotating buffer
     entry would pay for, and count toward sizing, bytes most calls never touch.
     """
-    torch.cuda.empty_cache()
     key_cache = torch.randn(
         num_blocks,
         block_size,
