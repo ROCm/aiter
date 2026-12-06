@@ -1084,9 +1084,10 @@ def _slot_stats(STATS, row, lane):
     )
 
 
-def _long_row(LENGTHS, STATS, row, lane):
+def _long_row(LENGTHS, STATS, stride, row, lane):
     """(keys, low, digit scale, whether part CTAs select the row)."""
-    count = _uniform(LENGTHS[row])
+    # Match the scorer's bound for both histogram and gather partitions.
+    count = _min(_uniform(LENGTHS[row]), stride)
     low, high, nan = _slot_stats(STATS, row, lane)
     fast, scale = _fast(low, high, nan)
     return count, low, scale, fast & (count > LONG_KEYS)
@@ -1234,7 +1235,7 @@ def _hist_kernel(
     tid = fx.thread_idx.x
     wave, lane = _uniform(tid >> 6), tid & 63
     part, row = fx.block_idx.x, fx.block_idx.y
-    count, low, scale, long = _long_row(LENGTHS, STATS, row, lane)
+    count, low, scale, long = _long_row(LENGTHS, STATS, stride, row, lane)
     first, last, _ = _part_range(count, part, parts)
     if long & (first < last):
         _part_hist(
@@ -1347,7 +1348,7 @@ def _gather_kernel(
     tid = fx.thread_idx.x
     wave, lane = _uniform(tid >> 6), tid & 63
     part, row = fx.block_idx.x, fx.block_idx.y
-    count, low, scale, long = _long_row(LENGTHS, STATS, row, lane)
+    count, low, scale, long = _long_row(LENGTHS, STATS, stride, row, lane)
     first, last, used = _part_range(count, part, parts)
     if long & (first < last):
         _part_gather(
@@ -1433,7 +1434,7 @@ def _decode_kernel(
     tid = fx.thread_idx.x
     wave, lane = _uniform(tid >> 6), tid & 63
     row = fx.block_idx.x
-    count = _uniform(LENGTHS[row])
+    count = _min(_uniform(LENGTHS[row]), stride)
     visible = _uniform(POSITIONS[row]) + 1
     length = _uniform(SEQUENCES[row])
     # The merged ids reuse the histograms.

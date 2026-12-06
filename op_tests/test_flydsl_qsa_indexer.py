@@ -654,7 +654,15 @@ def test_decode_topk_matches_row_kernel(
     logits = torch.randn(
         (len(counts), stride), generator=generator, dtype=torch.float32, device=device
     )
-    if pattern == "ties":
+    capacity_row = counts.index(stride)
+    if pattern == "random":
+        # Higher scores in the next allocated row expose reads beyond this row.
+        logits[capacity_row].zero_()
+        logits[capacity_row, -helpers.TOPK :] = torch.linspace(
+            1.0, 2.0, helpers.TOPK, dtype=torch.float32, device=device
+        )
+        logits[capacity_row + 1, :16] = 3.0
+    elif pattern == "ties":
         logits.fill_(1.0)
     elif pattern == "dense-threshold":
         logits = (logits * 2).round() / 2
@@ -681,7 +689,10 @@ def test_decode_topk_matches_row_kernel(
     )
     slots[:, 0] = stats
     decode = torch.full((len(counts), 2051), -7, dtype=torch.int32, device=device)
-    launches.decode_topk(logits, lengths, positions, sequences, decode, slots)
+    # The scorer caps this row to stride; all top-k stages must use the same cap.
+    supplied_lengths = lengths.clone()
+    supplied_lengths[capacity_row] += 16
+    launches.decode_topk(logits, supplied_lengths, positions, sequences, decode, slots)
     row_info = torch.stack((positions.int(), sequences), dim=1).contiguous()
     rows = torch.full_like(decode, -7)
     # The row kernel reads prefill chunks stored key-block-major.
