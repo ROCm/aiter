@@ -46,14 +46,11 @@ def _run_variants(exe, args, count_index, variants, device):
 
 def prefill_logits(q, compressed, table, logits, items, rows, pitch, scale, stats):
     """Write key-block-major logits for the host-planned query/key tiles."""
-    flat_table = table.as_strided(
-        ((table.shape[0] - 1) * table.stride(0) + table.shape[1],), (1,)
-    )
-    # Keep Q's dimensions separate: its total element count can exceed signed int32.
+    # Keep Q and table dimensions separate for FlyDSL's int32 shape ABI.
     args = (
         q,
         compressed.view(-1),
-        flat_table,
+        table,
         logits.view(-1),
         items.view(-1),
         stats.view(-1),
