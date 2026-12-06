@@ -1,0 +1,1323 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""FlyDSL KDA (``chunk_kimi_delta_attn``) chunk backward.
+
+``chunk_kda_bwd_flydsl_full`` is the FlyDSL counterpart of the Triton
+``chunk_delta_attn_bwd`` and returns the same 8-tuple. The forward's
+intermediates are recomputed with the Triton forward prologue
+(``chunk_delta_attn_fwd_prepare``); every backward stage is FlyDSL:
+
+1. chunk-state recurrence ``h`` / ``v_new`` -- the GDN K5 kernel
+   (``chunk_gated_delta_h``, per-channel ``USE_GK``), read in the layouts it
+   writes (``h`` ``[B, NT, H, V, K]``, ``v_new`` ``[B, H, T, V]``), no copies;
+2. ``dav``, ``dhu``, ``wy_dqkg``, ``intra``, ``gate_cumsum`` --
+   ``kernels/kda_chunk_bwd.py``. ``intra`` also takes dq/dk back through the
+   in-kernel l2norm and dbeta through the beta sigmoid; ``gate_cumsum`` takes
+   dg through the gate activation and leaves the ``dA_log`` / ``dt_bias``
+   partials.
+
+Inputs and gradients are token-major ``[B, T, H, *]``, the layout of fla's
+``chunk_kda`` and of the projections around it, so a fused layer backward
+(#8739) and the conv backward (#8726) consume dq/dk/dv/dg/dbeta in place.
+
+``chunk_kda_bwd_flydsl`` adapts it to #8739's ``register_chunk_bwd`` 7-tuple
+contract; ``CHUNK_BWD_FUSES`` names the prologues it handles in kernel.
+"""
+
+from __future__ import annotations
+
+import csv
+import functools
+import os
+import threading
+
+import torch
+
+from .kernels.kda_chunk_bwd import (
+    BT,
+    compile_dav,
+    compile_dav_mfma,
+    compile_dhu,
+    compile_dhu_mfma,
+    compile_dhu_mfma_wcol,
+    compile_fwd_h_dhu,
+    compile_fwd_h_mfma,
+    compile_gate_cumsum,
+    compile_intra,
+    compile_intra_mfma,
+    compile_wy_dqkg,
+    compile_wy_dqkg_mfma,
+    fwd_h_dhu_workgroups,
+)
+from .kernels.tensor_shim import _run_compiled
+from .linear_attention_prefill_kernels import (
+    _is_gfx942,
+    _placeholder_pair,
+)
+
+CHUNK_BWD_FUSES = frozenset({"qk_l2norm", "gate", "beta_sigmoid"})
+
+# AITER_KDA_FLYDSL_CHECK=1 synchronizes after each stage and raises on the first
+# non-finite output, naming the stage. A debugging aid, off by default.
+_CHECK = os.environ.get("AITER_KDA_FLYDSL_CHECK", "0") == "1"
+# AITER_KDA_FLYDSL_MFMA=0 selects the fp32-FMA stage kernels instead of their
+# MFMA versions (A/B and bisection aid).
+_MFMA = os.environ.get("AITER_KDA_FLYDSL_MFMA", "1") == "1"
+# AITER_KDA_FLYDSL_PROFILE=1 times every stage with CUDA events and logs it.
+_PROFILE = os.environ.get("AITER_KDA_FLYDSL_PROFILE", "0") == "1"
+
+
+# Forward-intermediate recompute ("prepare") backends: name -> fn with the
+# signature and 10-tuple result of the Triton ``chunk_delta_attn_fwd_prepare``.
+_PREPARE_IMPLS = {}
+
+
+def register_fwd_prepare(name: str, fn) -> None:
+    """Register a forward-prepare backend for the FlyDSL backward.
+
+    ``fn(*, q, k, v, g, beta, scale, cu_seqlens, chunk_indices, chunk_size,
+    safe_gate, lower_bound, use_gate_in_kernel, A_log, dt_bias,
+    use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, disable_recompute)``
+    returns ``(q, k, beta, g_cumsum, w, u, qg, kg, Aqk, Akk)`` in the Triton
+    prepare's layouts and dtypes. It is used only when selected, through
+    ``prepare=name`` or ``AITER_KDA_BWD_PREPARE=name``; the default stays
+    ``"triton"``.
+    """
+    if name == "triton":
+        raise ValueError('"triton" is the built-in default and cannot be replaced.')
+    _PREPARE_IMPLS[name] = fn
+
+
+# Tuned configs (AITER_CONFIG_KDA_CHUNK_BWD): key (gfx, cu_num, N, T, H, varlen),
+# N sequences of T tokens (varlen: T = total tokens // N).
+# 64 since the dhu state stays in MFMA accumulators (no LDS staging per bv).
+DEFAULT_DHU_BV = 64
+# fwd_h (K5 recurrence) V-block width: 64 beats the GDN HIP-parity selector
+# (32 on dense B = 1) at every bench shape; the products are per V column, so
+# the outputs do not depend on it.
+DEFAULT_FWD_H_BV = 64
+# XCDs of the device (gfx942 / gfx950: 8); fwd_h keeps the V blocks of one
+# state on one XCD so they share its L2.
+_NUM_XCDS = 8
+# AITER_KDA_FLYDSL_DHU_WCOL=0/1 forces the dhu kernel (A/B aid); unset:
+# ``_dhu_wave_columns`` decides.
+_DHU_WCOL = os.environ.get("AITER_KDA_FLYDSL_DHU_WCOL", "")
+# Dense inputs run fwd_h on the KDA kernel (``compile_fwd_h_mfma``, state in
+# registers; kernel trace, gfx950, B1 H96: T1000 47 -> 46, T2048 117 -> 101,
+# T8192 432 -> 376 us); varlen batches keep the GDN K5 kernel (8 x 2048:
+# 596 vs 626 us, as its LDS allows one workgroup per CU). Same outputs bit for
+# bit. AITER_KDA_FLYDSL_FWD_H_MFMA=0 selects K5 throughout.
+_FWD_H_MFMA = os.environ.get("AITER_KDA_FLYDSL_FWD_H_MFMA", "1") == "1"
+_TUNED = None
+
+
+def _dhu_wave_columns(n_states: int, bv: int, device) -> bool:
+    """Whether dhu runs ``compile_dhu_mfma_wcol`` (2 workgroups per CU).
+
+    While every dhu program has a CU of its own the one-workgroup-per-CU
+    ``compile_dhu_mfma`` is faster; once they outnumber the CUs the
+    wave-column kernel, which fits two per CU, wins (kernel trace, us: B8
+    T2048 varlen 1017 vs 1060; B1 T8192 H96, 192 programs: 777 vs 695).
+    """
+    if _DHU_WCOL:
+        return _DHU_WCOL == "1"
+    return (V_DIM // bv) * n_states > _num_cus(device)
+
+
+V_DIM = 128
+
+# AITER_KDA_FLYDSL_DHU_AUTO_BV=0 keeps DEFAULT_DHU_BV when neither the caller
+# nor the tuned configs set dhu_bv.
+_DHU_AUTO_BV = os.environ.get("AITER_KDA_FLYDSL_DHU_AUTO_BV", "1") == "1"
+# AITER_KDA_FLYDSL_CONC_REC=0 keeps fwd_h and dhu in sequence on one stream.
+_CONC_REC = os.environ.get("AITER_KDA_FLYDSL_CONC_REC", "1") == "1"
+# The side stream costs host time (one more dav launch, two cross-stream
+# waits; ~40 us per call on gfx950). It only pays once the recurrences are
+# long and the GPU, not the host, sets the call time (eager, gfx950, us,
+# sequenced -> concurrent: T4096 H12 692 -> 565, B2 T2048 H12 534 -> 482,
+# T2048 H16 429 -> 402, T2048 H12 396 -> 402, T2048 H8 348 -> 380,
+# B2 T1000 H12 340 -> 389, T1500 H12 342 -> 387).
+_CONC_MIN_CHUNKS = 32
+_CONC_MIN_ROWS = 32768
+# Dense inputs run the two recurrences as one launch instead
+# (``compile_fwd_h_dhu``): no side stream, so no host cost, and the same
+# kernel bodies. AITER_KDA_FLYDSL_FUSED_REC=0 keeps the side stream.
+_FUSED_REC = os.environ.get("AITER_KDA_FLYDSL_FUSED_REC", "1") == "1"
+_SIDE_STREAMS = threading.local()
+
+
+@functools.cache
+def _num_cus(device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _auto_dhu_bv(n_states: int, device) -> int:
+    """The narrowest dhu V block whose grid still fits the CUs, else the default.
+
+    dhu is a serial walk over the chunks with one workgroup per CU; with few
+    states its grid leaves most CUs idle, and a narrower V block shortens each
+    chunk step on more CUs (kernel trace, gfx950, dhu us: B2 T4096 H12 299 at
+    bv = 64; whole call B2 T4096 H12 1072 -> 957, H16 1249 -> 1142, B1 T1000
+    H48 485 -> 463 with bv 16 / 16 / 32). The products are per V column: the
+    outputs do not depend on bv. Many states (H96: 192 programs at bv = 64)
+    keep 64.
+    """
+    for bv in (16, 32):
+        if (V_DIM // bv) * n_states <= _num_cus(device):
+            return bv
+    return DEFAULT_DHU_BV
+
+
+def _side_stream(device):
+    """A side stream and two reusable events (fork, join) for the device and
+    the calling thread. A wait takes the event's last record at enqueue time,
+    so reuse within one thread is safe; concurrent callers must not share the
+    events, or one call's wait could take another call's record."""
+    cache = getattr(_SIDE_STREAMS, "by_device", None)
+    if cache is None:
+        cache = _SIDE_STREAMS.by_device = {}
+    key = torch.device(device).index
+    if key not in cache:
+        cache[key] = (
+            torch.cuda.Stream(device=device),
+            torch.cuda.Event(),
+            torch.cuda.Event(),
+        )
+    return cache[key]
+
+
+def _tuned_table():
+    global _TUNED
+    if _TUNED is None:
+        table = {}
+        try:
+            from aiter.jit.core import AITER_CONFIGS
+
+            with open(
+                AITER_CONFIGS.AITER_CONFIG_KDA_CHUNK_BWD_FILE, encoding="utf-8"
+            ) as f:
+                for row in csv.DictReader(f):
+                    key = (
+                        row["gfx"].strip(),
+                        int(row["cu_num"]),
+                        int(row["N"]),
+                        int(row["T"]),
+                        int(row["H"]),
+                        int(row["varlen"]),
+                    )
+                    table[key] = {
+                        "dhu_bv": int(row["dhu_bv"]),
+                        "fwd_h_bv": int(row["fwd_h_bv"] or 0) or None,
+                        "prepare": (row.get("prepare") or "").strip() or "triton",
+                    }
+        except (OSError, KeyError, ValueError, ImportError) as exc:
+            import logging
+
+            logging.getLogger("aiter").warning(
+                "KDA chunk bwd tuned configs unavailable (%s); using defaults", exc
+            )
+        _TUNED = table
+    return _TUNED
+
+
+def tuned_config(N: int, T: int, H: int, varlen: bool) -> dict:
+    """The tuned row for this shape on this GPU, or ``{}`` (defaults apply)."""
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+
+    key = (get_gfx_runtime(), get_cu_num(), N, T, H, int(varlen))
+    return _tuned_table().get(key, {})
+
+
+def _is_triton_prepare(fn) -> bool:
+    from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_fwd import (
+        chunk_delta_attn_fwd_prepare,
+    )
+
+    return fn is chunk_delta_attn_fwd_prepare
+
+
+def _fwd_prepare_fn(prepare, tuned=None):
+    name = prepare or os.environ.get("AITER_KDA_BWD_PREPARE")
+    if not name:
+        # A tuned prepare applies only if its backend is registered here.
+        name = tuned if tuned in _PREPARE_IMPLS else "triton"
+    if name == "triton":
+        from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_fwd import (
+            chunk_delta_attn_fwd_prepare,
+        )
+
+        return chunk_delta_attn_fwd_prepare
+    if name not in _PREPARE_IMPLS:
+        raise ValueError(
+            f"KDA backward prepare {name!r} is not registered "
+            f"(registered: {sorted(_PREPARE_IMPLS)} and 'triton')."
+        )
+    return _PREPARE_IMPLS[name]
+
+
+def _reuse_fwd_intermediates(saved, q, k, beta, l2norm, beta_sigmoid):
+    """The prepare 10-tuple from a ``save_fwd`` forward, re-activating q/k/beta if absent."""
+    if len(saved) != 10:
+        raise ValueError(
+            "fwd_intermediates must be (q, k, beta, g_cumsum, w, u, qg, kg, Aqk, Akk), "
+            f"got {len(saved)} entries."
+        )
+    qn, kn, bn, *rest = saved
+    if qn is None or kn is None:
+        if l2norm:
+            from aiter.ops.triton._triton_kernels.kimi_delta_attn.utils.l2norm import (
+                l2norm_fwd,
+            )
+
+            qn = l2norm_fwd(q)[0] if qn is None else qn
+            kn = l2norm_fwd(k)[0] if kn is None else kn
+        else:
+            qn = q if qn is None else qn
+            kn = k if kn is None else kn
+    if bn is None:
+        if beta_sigmoid:
+            from aiter.ops.triton._triton_kernels.kimi_delta_attn.gate import (
+                beta_sigmoid_fwd,
+            )
+
+            bn = beta_sigmoid_fwd(beta)
+        else:
+            bn = beta
+    return (qn, kn, bn, *(t.contiguous() for t in rest))
+
+
+class _Timer:
+    def __init__(self):
+        self.marks = []
+        self.mark("start")
+
+    def mark(self, name):
+        if _PROFILE:
+            ev = torch.cuda.Event(enable_timing=True)
+            ev.record()
+            self.marks.append((name, ev))
+
+    def report(self, shape):
+        if not _PROFILE:
+            return
+        torch.cuda.synchronize()
+        parts = [
+            f"{n}={a.elapsed_time(b) * 1e3:.0f}us"
+            for (_, a), (n, b) in zip(self.marks, self.marks[1:])
+        ]
+        total = self.marks[0][1].elapsed_time(self.marks[-1][1]) * 1e3
+        print(f"[kda flydsl bwd {shape}] {' '.join(parts)} total={total:.0f}us")
+
+
+def _check(stage, **tensors):
+    if not _CHECK:
+        return
+    for name, t in tensors.items():
+        if t is not None and not torch.isfinite(t).all():
+            bad = (~torch.isfinite(t)).nonzero()
+            raise FloatingPointError(
+                f"KDA FlyDSL backward: {stage} wrote non-finite {name} "
+                f"{tuple(t.shape)}: {bad.shape[0]} entries, first at {bad[0].tolist()}"
+            )
+
+
+def kda_bwd_flydsl_supported(
+    *,
+    H: int,
+    HV: int,
+    K: int,
+    V: int,
+    chunk_size: int,
+    is_varlen: bool,
+    dtype,
+    B: int = 1,
+    cu_seqlens=None,
+    T: int | None = None,
+) -> bool:
+    """Calls the FlyDSL backward takes; everything else stays on Triton.
+
+    With ``cu_seqlens`` and ``T``, an eager call whose sequences do not cover
+    all ``T`` tokens (``cu_seqlens[-1] != T``) stays on Triton too. Nothing
+    is read back under graph capture, where ``cu_seqlens[-1]`` must be ``T``.
+    """
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    # The stage kernels stage up to ~147 KB of LDS per workgroup (gfx950 has
+    # 160 KB, gfx942 64 KB); the K5 recurrence bakes BT = 64 and K = 128.
+    return (
+        get_gfx_runtime() == "gfx950"
+        and K == 128
+        and V == 128
+        and chunk_size == BT
+        and H == HV
+        and (B == 1 or not is_varlen)
+        and dtype == torch.bfloat16
+        and _covers_all_tokens(cu_seqlens, T)
+    )
+
+
+def _covers_all_tokens(cu_seqlens, T) -> bool:
+    """``cu_seqlens[-1] == T`` (and starts at 0, nondecreasing), read once per
+    ``cu_seqlens`` tensor: fwd_h's ``_resolve_prologue`` caches the same
+    lookup, so the backward reuses it. True when unknown (no ``T``, capture)."""
+    if cu_seqlens is None or T is None or _capturing():
+        return True
+    from .linear_attention_prefill_kernels import _resolve_prologue
+
+    try:
+        _resolve_prologue(cu_seqlens, BT, 0, 0, T)
+    except ValueError:
+        return False
+    return True
+
+
+def _capturing() -> bool:
+    try:
+        return torch.cuda.is_current_stream_capturing()
+    except RuntimeError:
+        return False
+
+
+_TABLES_MAX_N = 1024  # sequences the one-kernel table builder handles
+
+
+@functools.cache
+def _tables_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kda_bwd_varlen_tables(
+        cu,
+        ci,
+        co,
+        cu_ext,
+        N,
+        nt_bound,
+        pad_pos,
+        BT: tl.constexpr,
+        NP: tl.constexpr,
+        BLK: tl.constexpr,
+    ):
+        """One launch for the bounded varlen tables (see ``_bounded_tables``)."""
+        n = tl.arange(0, NP)
+        lo = tl.load(cu + n, mask=n < N, other=0).to(tl.int32)
+        hi = tl.load(cu + n + 1, mask=n < N, other=0).to(tl.int32)
+        nchunk = (hi - lo + BT - 1) // BT
+        incl = tl.cumsum(nchunk, 0)  # chunk_offsets[n + 1]
+        excl = incl - nchunk  # chunk_offsets[n]
+        total = tl.sum(nchunk, 0)
+        if tl.program_id(0) == 0:
+            tl.store(ci + 2 * nt_bound, total)
+            tl.store(ci + 2 * nt_bound + 1, 0)
+            tl.store(co + n + 1, incl, mask=n < N)
+            tl.store(co + n, excl, mask=n == 0)
+            tl.store(cu_ext + n, lo, mask=n < N)
+            tl.store(cu_ext + n + 1, hi, mask=n == N - 1)
+            tl.store(cu_ext + N + 1 + n, tl.zeros([NP], tl.int32) + pad_pos, mask=n < 2)
+        i = tl.program_id(0) * BLK + tl.arange(0, BLK)
+        # Sequence of chunk i: the last non-empty one whose chunks start at or
+        # before i (empty sequences own no chunk).
+        own = (excl[None, :] <= i[:, None]) & (n[None, :] < N) & (nchunk[None, :] > 0)
+        seq = tl.max(tl.where(own, n[None, :], -1), 1)
+        off = tl.sum(tl.where(n[None, :] == seq[:, None], excl[None, :], 0), 1)
+        live = i < total
+        tl.store(ci + 2 * i, tl.where(live, seq, N + 1), mask=i < nt_bound)
+        tl.store(ci + 2 * i + 1, tl.where(live, i - off, 0), mask=i < nt_bound)
+
+    return kda_bwd_varlen_tables
+
+
+def _bounded_tables(cu_seqlens, T, nt_bound):
+    """``(cu, ci, co)`` int32 built on the device, without a host round trip.
+
+    ``ci`` has ``nt_bound`` entries: the real chunks in ``chunk_indices``
+    order, then padding entries ``(N + 1, 0)``; one more row holds the real
+    chunk count, which lets the stages skip the padding. ``cu`` is ``cu_seqlens``
+    followed by two copies of ``T - 1``, so sequence ``N + 1`` is empty and
+    starts on a real row: every stage reads its padding chunks in bounds (row
+    0 of the chunk and the row before it) and writes nothing for them.
+    """
+    N = cu_seqlens.numel() - 1
+    dev = cu_seqlens.device
+    pad = max(T - 1, 0)
+    ci = torch.empty(nt_bound + 1, 2, device=dev, dtype=torch.int32)
+    co = torch.empty(N + 1, device=dev, dtype=torch.int32)
+    cu_ext = torch.empty(N + 3, device=dev, dtype=torch.int32)
+    if N <= _TABLES_MAX_N:
+        import triton
+
+        BLK = 64
+        _tables_kernel()[(triton.cdiv(nt_bound, BLK),)](
+            cu_seqlens.contiguous(),
+            ci,
+            co,
+            cu_ext,
+            N,
+            nt_bound,
+            pad,
+            BT=BT,
+            NP=max(16, triton.next_power_of_2(N)),
+            BLK=BLK,
+        )
+        return cu_ext, ci, co
+    cu = cu_seqlens.to(torch.int32)
+    nchunk = (cu[1:] - cu[:-1] + (BT - 1)) // BT
+    co[0] = 0
+    torch.cumsum(nchunk, 0, dtype=torch.int32, out=co[1:])
+    i = torch.arange(nt_bound, device=dev, dtype=torch.int32)
+    seq = (torch.searchsorted(co, i, right=True).to(torch.int32) - 1).clamp_(0, N - 1)
+    live = i < co[-1]
+    ci[:-1, 0] = torch.where(live, seq, N + 1)
+    ci[:-1, 1] = torch.where(live, i - co[seq.long()], 0)
+    ci[-1, 0] = co[-1]
+    ci[-1, 1] = 0
+    cu_ext[: N + 1] = cu
+    cu_ext[N + 1 :] = pad
+    return cu_ext, ci, co
+
+
+class _Varlen:
+    """Chunk schedule of a varlen call: int32 ``cu_seqlens``, ``chunk_indices``
+    (``[NT, 2]`` ``(sequence, chunk)``) and ``chunk_offsets`` (``[N + 1]``).
+
+    Eager calls read the exact chunk count back from ``cu_seqlens``. Under
+    CUDA / HIP graph capture nothing is read back (``bounded``): the tables are
+    built on the device, ``NT`` is the bound ``ceil(T / BT) + N - 1`` (no
+    packing of T tokens into N sequences has more chunks), the stages are
+    launched for that many chunks and skip or mask the padding ones (the real
+    count is read on the device from the last ``ci`` row), so a captured call
+    replays correctly for any ``cu_seqlens`` contents with the same N and T.
+    The bounded tables need the token count ``T``.
+    """
+
+    def __init__(self, cu_seqlens, chunk_indices, T=None):
+        self.N = cu_seqlens.numel() - 1
+        self.bounded = T is not None and _capturing()
+        if self.bounded:
+            self.NT = max((T + BT - 1) // BT + self.N - 1, 1)
+            self.cu, self.ci, self.co = _bounded_tables(cu_seqlens, T, self.NT)
+            self.chunk_indices = self.ci[: self.NT]
+            return
+        from aiter.ops.triton._triton_kernels.gated_delta_net.utils.index import (
+            prepare_chunk_offsets,
+        )
+        from aiter.ops.triton._triton_kernels.kimi_delta_attn.utils.index import (
+            prepare_chunk_indices,
+        )
+
+        if chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+        self.chunk_indices = chunk_indices
+        self.cu = cu_seqlens.to(torch.int32).contiguous()
+        self.ci = chunk_indices.to(torch.int32).contiguous()
+        self.co = prepare_chunk_offsets(cu_seqlens, BT).to(torch.int32).contiguous()
+        self.NT = chunk_indices.shape[0]
+
+
+@functools.cache
+def _gate_sum_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kda_bwd_varlen_gate_sum(
+        dA_part,
+        db_part,
+        dA,
+        db,
+        co,
+        N,
+        HK,
+        K: tl.constexpr,
+        BR: tl.constexpr,
+        HAS_DB: tl.constexpr,
+    ):
+        h = tl.program_id(0)
+        nt = tl.load(co + N)
+        r = tl.arange(0, BR)
+        c = tl.arange(0, K)
+        acc_a = tl.zeros([K], dtype=tl.float32)
+        acc_b = tl.zeros([K], dtype=tl.float32)
+        for r0 in range(0, nt, BR):
+            rows = r0 + r
+            m = (rows < nt)[:, None]
+            off = rows[:, None].to(tl.int64) * HK + h * K + c[None, :]
+            acc_a += tl.sum(tl.load(dA_part + off, mask=m, other=0.0), 0)
+            if HAS_DB:
+                acc_b += tl.sum(tl.load(db_part + off, mask=m, other=0.0), 0)
+        tl.store(dA + h, tl.sum(acc_a, 0))
+        if HAS_DB:
+            tl.store(db + h * K + c, acc_b)
+
+    return kda_bwd_varlen_gate_sum
+
+
+def _varlen_gate_sums(dA_part, db_part, co, N):
+    """``dA_log`` ``[H]`` and ``dt_bias`` ``[H * K]`` (or None) gradients, fp32.
+
+    Sums the per-chunk partials (``[rows, 1, H, K]``) over the real chunks only
+    (``co[N]`` of them, read on the device) in a fixed order: 64-row tree sums
+    accumulated in sequence. The result does not depend on the row count, so a
+    captured call (rows padded to the chunk bound) matches the eager one bit
+    for bit.
+    """
+    _, _, H, K = dA_part.shape
+    dA = torch.empty(H, device=dA_part.device, dtype=torch.float32)
+    db = None
+    if db_part is not None:
+        db = torch.empty(H * K, device=dA_part.device, dtype=torch.float32)
+    _gate_sum_kernel()[(H,)](
+        dA_part,
+        db_part if db_part is not None else dA_part,
+        dA,
+        db if db is not None else dA,
+        co,
+        N,
+        H * K,
+        K=K,
+        BR=64,
+        HAS_DB=db_part is not None,
+    )
+    return dA, db
+
+
+def _fwd_h_wk2(programs, chunks_per_seq, is_varlen):
+    """Two-chunk-ahead w / k prefetch: it shortens the serial chunk step but
+    costs registers, so it pays only when at most one workgroup runs per CU
+    (latency-bound) over long sequences (kernel trace, gfx950: B1 H96 T8192
+    443 -> 431 us, T2048 117 -> 115 us; T1000 47 -> 50 us and 8 x 2048 varlen
+    597 -> 682 us without it)."""
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    return not is_varlen and chunks_per_seq >= 32 and programs <= get_cu_num()
+
+
+@functools.cache
+def _compile_fwd_h(
+    K, V, BV, H, use_h0, is_varlen, num_xcds, prefetch_next=True, prefetch_wk2=False
+):
+    """The GDN K5 kernel in KDA's configuration: per-channel decay only
+    (``USE_GK``), log2 gates, token-major w / u, RNE bf16, bf16 snapshots, no
+    final state; plus the KDA-only XCD remap, one-chunk-ahead u / gk_last
+    prefetch and (``prefetch_wk2``) two-chunk-ahead w / k prefetch."""
+    from .kernels.gdr_prefill import compile_chunk_gated_delta_h
+
+    return compile_chunk_gated_delta_h(
+        K=K,
+        V=V,
+        BT=BT,
+        BV=BV,
+        H=H,
+        Hg=H,
+        USE_G=False,
+        USE_GK=True,
+        USE_INITIAL_STATE=use_h0,
+        STORE_FINAL_STATE=False,
+        SAVE_NEW_VALUE=True,
+        IS_VARLEN=is_varlen,
+        WU_CONTIGUOUS=False,
+        STATE_DTYPE_BF16=False,
+        SNAPSHOT_DTYPE_BF16=True,
+        G_IS_LOG2_SCALED=True,
+        SCHED_GFX942=_is_gfx942(),
+        BF16_CONVERT_TRUNC=False,
+        NUM_XCDS=num_xcds,
+        PREFETCH_NEXT=prefetch_next,
+        PREFETCH_WK2=prefetch_wk2,
+    )
+
+
+def _fwd_h_gate_state(g_cumsum, initial_state, state_v_first):
+    """fwd_h's fp32 gate and fp32 V-first initial state (or None)."""
+    gk = g_cumsum.to(torch.float32).contiguous()
+    h0 = None
+    if initial_state is not None:
+        h0 = initial_state.to(torch.float32)
+        if not state_v_first:
+            h0 = h0.transpose(-1, -2)
+        h0 = h0.contiguous()
+    return gk, h0
+
+
+def kda_bwd_fwd_h_flydsl(
+    kg,
+    w,
+    u,
+    g_cumsum,
+    initial_state,
+    state_v_first,
+    cu_seqlens=None,
+    bv=None,
+    sched=None,
+):
+    """Per-chunk states and ``v_new = u - w @ h`` on the K5 kernel.
+
+    kg, w, u: token-major ``[B, T, H, *]`` bf16 (kg decayed to its chunk end);
+    g_cumsum: ``[B, T, H, K]`` log2 chunk cumsum. Returns ``h`` as
+    ``[B, NT, H, V, K]`` and ``v_new`` as ``[B, H, T, V]``. With
+    ``cu_seqlens`` (``B = 1``) each sequence starts from its own state and
+    ``NT`` counts the chunks of all sequences. A bounded ``_Varlen`` ``sched``
+    (graph capture) supplies the device tables and ``NT``.
+    """
+    from .linear_attention_prefill_kernels import _resolve_prologue
+
+    B, T, H, K = kg.shape
+    V = u.shape[-1]
+    is_varlen = cu_seqlens is not None
+    dummy, int32_dummy = _placeholder_pair(kg.device)
+    if is_varlen and sched is not None and sched.bounded:
+        NT, N, cu_arg, co_arg = sched.NT, sched.N, sched.cu, sched.co
+    elif is_varlen:
+        NT, chunk_offsets, kernel_cu, N, _ = _resolve_prologue(cu_seqlens, BT, 0, 0, T)
+        cu_arg = kernel_cu.to(torch.int32).contiguous()
+        co_arg = chunk_offsets.to(torch.int32).contiguous()
+    else:
+        NT = (T + BT - 1) // BT
+        N = B
+        cu_arg = co_arg = int32_dummy
+    gk, h0 = _fwd_h_gate_state(g_cumsum, initial_state, state_v_first)
+    BV = bv or DEFAULT_FWD_H_BV
+    if _FWD_H_MFMA and not is_varlen:
+        h = kg.new_empty(B, NT, H, V, K)
+        v_new = kg.new_empty(B, H, T, V)
+        _run_compiled(
+            compile_fwd_h_mfma(H, h0 is not None, is_varlen, BV, _NUM_XCDS),
+            kg.contiguous(),
+            w.contiguous(),
+            u.contiguous(),
+            gk,
+            h0 if h0 is not None else dummy,
+            h,
+            v_new,
+            cu_arg,
+            co_arg,
+            T,
+            N * H,
+            torch.cuda.current_stream(),
+            specialization_key=kg.device.index,
+        )
+        return h, v_new
+    launch_fn = _compile_fwd_h(
+        K,
+        V,
+        BV,
+        H,
+        h0 is not None,
+        is_varlen,
+        _NUM_XCDS,
+        prefetch_wk2=_fwd_h_wk2(V // BV * N * H, NT // max(N, 1), is_varlen),
+    )
+    h = kg.new_empty(B, NT, H, V, K)
+    v_new = kg.new_empty(B, H, T, V)
+    _run_compiled(
+        launch_fn,
+        kg.contiguous(),
+        u.contiguous(),
+        w.contiguous(),
+        v_new,
+        dummy,
+        gk,
+        h,
+        h0 if h0 is not None else dummy,
+        dummy,
+        cu_arg,
+        co_arg,
+        int32_dummy,
+        T,
+        T,
+        N,
+        V // BV,
+        N * H,
+        torch.cuda.current_stream(),
+        specialization_key=kg.device.index,
+    )
+    return h, v_new
+
+
+def chunk_kda_bwd_flydsl_full(
+    do,
+    dht,
+    q,
+    k,
+    v,
+    g,
+    beta,
+    scale,
+    initial_state=None,
+    cu_seqlens=None,
+    chunk_indices=None,
+    chunk_size=BT,
+    safe_gate=False,
+    lower_bound=None,
+    use_gate_in_kernel=False,
+    A_log=None,
+    dt_bias=None,
+    use_qk_l2norm_in_kernel=False,
+    use_beta_sigmoid_in_kernel=False,
+    state_v_first=False,
+    prepare=None,
+    dhu_bv=None,
+    fwd_h_bv=None,
+    fwd_intermediates=None,
+):
+    """FlyDSL ``chunk_delta_attn_bwd``: ``(dq, dk, dv, dg, dbeta, dA_log, ddt_bias, dh0)``.
+
+    Same arguments as the Triton ``chunk_delta_attn_bwd``; the caller checks
+    ``kda_bwd_flydsl_supported`` first. With ``cu_seqlens`` (``B = 1``), chunks
+    stop at sequence edges, every sequence has its own state (``initial_state``
+    / ``dht`` / ``dh0`` are ``[N, H, *, *]``), and ``cu_seqlens[-1]`` must
+    be ``T`` (``kda_bwd_flydsl_supported`` sends other eager calls to Triton).
+    Varlen calls can be captured in a CUDA / HIP graph (see ``_Varlen``): the
+    replay is bit-exact vs eager for any ``cu_seqlens`` contents with the same
+    N and T. ``prepare`` names the forward-recompute backend (see
+    ``register_fwd_prepare``); None reads ``AITER_KDA_BWD_PREPARE``, default
+    ``"triton"``. ``dhu_bv`` / ``fwd_h_bv`` override the V-block widths of
+    ``dhu`` and the K5 recurrence. Unset tunables come from the tuned configs
+    (``AITER_CONFIG_KDA_CHUNK_BWD``, see ``tuned_config``), then defaults.
+
+    ``fwd_intermediates`` (opt-in, the ``save_fwd`` mode) skips the forward
+    recompute: the 10-tuple ``(q, k, beta, g_cumsum, w, u, qg, kg, Aqk, Akk)``
+    a prepare returns (``chunk_delta_attn_fwd_prepare`` layouts; Aqk/Akk bf16
+    or fp32), as kept by the training forward. ``q`` / ``k`` / ``beta`` may be
+    None: they are then re-activated from the raw inputs (l2norm / sigmoid,
+    cheap elementwise passes), since ``chunk_delta_attn_fwd`` does not return
+    them. Default None: recompute.
+    """
+
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    dev = q.device
+    stream = torch.cuda.current_stream()
+    dummy, int32_dummy = _placeholder_pair(dev)
+    f32 = {"device": dev, "dtype": torch.float32}
+    varlen = cu_seqlens is not None
+    if varlen:
+        if B != 1:
+            raise ValueError(f"varlen inputs must be flattened to B = 1, got B = {B}.")
+        sched = _Varlen(cu_seqlens, chunk_indices, T)
+        chunk_indices, NT, N = sched.chunk_indices, sched.NT, sched.N
+        cu, ci, co = sched.cu, sched.ci, sched.co
+    else:
+        sched = None
+        NT, N = (T + BT - 1) // BT, B
+        cu = ci = co = int32_dummy
+    bnd = sched is not None and sched.bounded
+    NBH = B * H
+    cfg = tuned_config(N, T // N if varlen else T, H, varlen)
+    dhu_bv = (
+        dhu_bv
+        or cfg.get("dhu_bv")
+        or (_auto_dhu_bv(N * H, dev) if _DHU_AUTO_BV and _MFMA else DEFAULT_DHU_BV)
+    )
+    fwd_h_bv = fwd_h_bv or cfg.get("fwd_h_bv")
+    # With few states fwd_h and dhu each leave most CUs idle, and they are
+    # independent (dhu reads dv, not v_new): after dav's dv part they run
+    # side by side, as Triton's fused fwd_h_dhu launch does, and dav's dA part
+    # follows. Dense inputs share one launch (``fused``); varlen ones run
+    # fwd_h on a side stream (``conc``). Same kernel bodies and products.
+    fused = (
+        _FUSED_REC
+        and _MFMA
+        and _FWD_H_MFMA
+        and not (varlen or _CHECK or _PROFILE)
+        and (fwd_h_bv or DEFAULT_FWD_H_BV) == 64
+        and fwd_h_dhu_workgroups(N * H, dhu_bv, _NUM_XCDS) <= _num_cus(dev)
+        and not _dhu_wave_columns(N * H, dhu_bv, dev)
+    )
+    conc = (
+        not fused
+        and _CONC_REC
+        and _MFMA
+        and not (_CHECK or _PROFILE)
+        and (V // (fwd_h_bv or DEFAULT_FWD_H_BV) + V // dhu_bv) * N * H <= _num_cus(dev)
+        and (NT // N if varlen else NT) >= _CONC_MIN_CHUNKS
+        and B * T * H >= _CONC_MIN_ROWS
+    )
+    chunk_delta_attn_fwd_prepare = _fwd_prepare_fn(prepare, cfg.get("prepare"))
+    prep_cu, prep_ci = cu_seqlens, chunk_indices
+    if sched is not None and sched.bounded:
+        # The Triton prepare runs on the bounded tables; a registered backend
+        # gets cu_seqlens only and builds its own capturable schedule.
+        if _is_triton_prepare(chunk_delta_attn_fwd_prepare):
+            prep_cu = cu
+        else:
+            prep_ci = None
+    # No zero fill: every stage writes all valid rows of its chunks and reads
+    # them under the chunk's valid-row mask, and varlen calls cover every token
+    # (fwd_h's prologue requires cu_seqlens[-1] == T), so no row stays unwritten.
+    alloc = torch.empty
+
+    timer = _Timer()
+    if fwd_intermediates is not None:
+        qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk = _reuse_fwd_intermediates(
+            fwd_intermediates,
+            q,
+            k,
+            beta,
+            use_qk_l2norm_in_kernel,
+            use_beta_sigmoid_in_kernel,
+        )
+    else:
+        qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk = chunk_delta_attn_fwd_prepare(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            cu_seqlens=prep_cu,
+            chunk_indices=prep_ci,
+            chunk_size=BT,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            use_gate_in_kernel=use_gate_in_kernel,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+            disable_recompute=True,
+        )
+    timer.mark("fwd_prepare")
+    _check("fwd_prepare (Triton)", q=qn, k=kn, g=gc, w=w, u=u, qg=qg, kg=kg, Akk=Akk)
+    if conc:
+        side, fork, join = _side_stream(dev)
+        fork.record(stream)
+        side.wait_event(fork)
+        with torch.cuda.stream(side):
+            h, v_new = kda_bwd_fwd_h_flydsl(
+                kg,
+                w,
+                u,
+                gc,
+                initial_state,
+                state_v_first,
+                cu_seqlens,
+                bv=fwd_h_bv,
+                sched=sched,
+            )
+            join.record(side)
+        h.record_stream(stream)
+        v_new.record_stream(stream)
+    elif fused:
+        h = kg.new_empty(B, NT, H, V, K)
+        v_new = kg.new_empty(B, H, T, V)
+    else:
+        h, v_new = kda_bwd_fwd_h_flydsl(
+            kg,
+            w,
+            u,
+            gc,
+            initial_state,
+            state_v_first,
+            cu_seqlens,
+            bv=fwd_h_bv,
+            sched=sched,
+        )
+        _check("fwd_h", h=h, v_new=v_new)
+        timer.mark("fwd_h")
+    do = do.contiguous()
+
+    dAqk = alloc(B, T, H, BT, **f32)
+    dv = alloc(v.shape, device=dev, dtype=v.dtype)
+    if conc or fused:
+        _run_compiled(
+            compile_dav_mfma(H, v.dtype, Aqk.dtype, varlen, False, True),
+            dummy,
+            Aqk,
+            do,
+            dummy,
+            dv,
+            cu,
+            ci,
+            T,
+            float(scale),
+            NT,
+            NBH,
+            stream,
+            specialization_key=dev.index,
+        )
+    else:
+        _run_compiled(
+            (compile_dav_mfma if _MFMA else compile_dav)(H, v.dtype, Aqk.dtype, varlen),
+            v_new,
+            Aqk,
+            do,
+            dAqk,
+            dv,
+            cu,
+            ci,
+            T,
+            float(scale),
+            NT,
+            NBH,
+            stream,
+            specialization_key=dev.index,
+        )
+        _check("dav", dAqk=dAqk, dv=dv)
+        timer.mark("dav")
+
+    dh = q.new_empty(B, NT, H, K, V)
+    dh0 = (
+        torch.empty_like(initial_state, dtype=torch.float32)
+        if initial_state is not None
+        else None
+    )
+    dv2 = alloc(dv.shape, device=dev, dtype=dv.dtype)
+    if fused:
+        gk, h0 = _fwd_h_gate_state(gc, initial_state, state_v_first)
+        _run_compiled(
+            compile_fwd_h_dhu(
+                H,
+                kg.dtype,
+                v.dtype,
+                initial_state is not None,
+                dht is not None,
+                state_v_first,
+                dhu_bv,
+                _NUM_XCDS,
+            ),
+            kg.contiguous(),
+            w.contiguous(),
+            u.contiguous(),
+            gk,
+            h0 if h0 is not None else dummy,
+            h,
+            v_new,
+            qg,
+            gc,
+            do,
+            dv,
+            dht.contiguous() if dht is not None else dummy,
+            dh,
+            dh0 if dh0 is not None else dummy,
+            dv2,
+            cu,
+            co,
+            T,
+            float(scale),
+            N * H,
+            fwd_h_dhu_workgroups(N * H, dhu_bv, _NUM_XCDS),
+            stream,
+            specialization_key=dev.index,
+        )
+    else:
+        _run_compiled(
+            (
+                (
+                    compile_dhu_mfma_wcol
+                    if _dhu_wave_columns(N * H, dhu_bv, dev)
+                    else compile_dhu_mfma
+                )(
+                    H,
+                    kg.dtype,
+                    v.dtype,
+                    initial_state is not None,
+                    dht is not None,
+                    state_v_first,
+                    varlen,
+                    dhu_bv,
+                )
+                if _MFMA
+                else compile_dhu(
+                    H,
+                    kg.dtype,
+                    v.dtype,
+                    initial_state is not None,
+                    dht is not None,
+                    state_v_first,
+                    varlen,
+                )
+            ),
+            qg,
+            kg,
+            w,
+            gc,
+            do,
+            dv,
+            dht.contiguous() if dht is not None else dummy,
+            dh,
+            dh0 if dh0 is not None else dummy,
+            dv2,
+            cu,
+            co,
+            T,
+            float(scale),
+            N * H,
+            stream,
+            specialization_key=dev.index,
+        )
+    _check("dhu", dh=dh, dh0=dh0, dv2=dv2)
+    timer.mark("dhu")
+    if conc or fused:
+        if conc:
+            stream.wait_event(join)
+        _run_compiled(
+            compile_dav_mfma(H, v.dtype, Aqk.dtype, varlen, True, False),
+            v_new,
+            Aqk,
+            do,
+            dAqk,
+            dummy,
+            cu,
+            ci,
+            T,
+            float(scale),
+            NT,
+            NBH,
+            stream,
+            specialization_key=dev.index,
+        )
+
+    dq = alloc(B, T, H, K, **f32)
+    dk = alloc(B, T, H, K, **f32)
+    dg = alloc(B, T, H, K, **f32)
+    dv = alloc(v.shape, device=dev, dtype=v.dtype)
+    db = alloc(B, T, H, **f32)
+    dAkk = alloc(B, T, H, BT, **f32)
+    _run_compiled(
+        (
+            compile_wy_dqkg_mfma(
+                H, qn.dtype, v.dtype, bn.dtype, Akk.dtype, h.dtype, varlen, bnd
+            )
+            if _MFMA
+            else compile_wy_dqkg(
+                H, qn.dtype, v.dtype, bn.dtype, Akk.dtype, h.dtype, varlen
+            )
+        ),
+        qn,
+        kn,
+        v,
+        v_new,
+        gc,
+        bn,
+        Akk,
+        h,
+        do,
+        dh,
+        dv2,
+        dq,
+        dk,
+        dv,
+        dg,
+        db,
+        dAkk,
+        cu,
+        ci,
+        T,
+        float(scale),
+        NT,
+        NBH,
+        stream,
+        specialization_key=dev.index,
+    )
+    _check("wy_dqkg", dq=dq, dk=dk, dv=dv, dg=dg, db=db, dAkk=dAkk)
+    timer.mark("wy_dqkg")
+
+    dq2 = alloc(q.shape, device=dev, dtype=q.dtype)
+    dk2 = alloc(k.shape, device=dev, dtype=k.dtype)
+    dg2 = alloc(B, T, H, K, **f32)
+    db2 = alloc(beta.shape, device=dev, dtype=beta.dtype)
+    intra_args = (
+        H,
+        qn.dtype,
+        bn.dtype,
+        q.dtype,
+        beta.dtype,
+        q.dtype,
+        beta.dtype,
+        use_qk_l2norm_in_kernel,
+        use_beta_sigmoid_in_kernel,
+        varlen,
+    )
+    _run_compiled(
+        # The bounded (safe) gate lets the MFMA kernel put the diagonal
+        # sub-chunk blocks on MFMA too, pivoted on the sub-chunk midpoint.
+        (
+            compile_intra_mfma(*intra_args, bool(safe_gate), bnd)
+            if _MFMA
+            else compile_intra(*intra_args)
+        ),
+        qn,
+        kn,
+        gc,
+        bn,
+        dAqk,
+        dAkk,
+        dq,
+        dk,
+        dg,
+        db,
+        q,
+        k,
+        beta,
+        dq2,
+        dk2,
+        dg2,
+        db2,
+        cu,
+        ci,
+        T,
+        NT,
+        NBH,
+        stream,
+        specialization_key=dev.index,
+    )
+    _check("intra", dq=dq2, dk=dk2, dg=dg2, db=db2)
+    timer.mark("intra")
+
+    use_bias = use_gate_in_kernel and dt_bias is not None
+    dA_part = torch.empty(NT, B, H, K, **f32) if use_gate_in_kernel else None
+    db_part = torch.empty(NT, B, H, K, **f32) if use_bias else None
+    dg_out = alloc(g.shape, device=dev, dtype=g.dtype)
+    _run_compiled(
+        compile_gate_cumsum(
+            H,
+            g.dtype,
+            g.dtype,
+            use_gate_in_kernel,
+            use_bias,
+            lower_bound is not None,
+            varlen,
+            bnd,
+        ),
+        dg2,
+        g,
+        A_log.float().contiguous() if use_gate_in_kernel else dummy,
+        dt_bias.float().contiguous() if use_bias else dummy,
+        dg_out,
+        dA_part if dA_part is not None else dummy,
+        db_part if db_part is not None else dummy,
+        cu,
+        ci,
+        T,
+        0.0 if lower_bound is None else float(lower_bound),
+        NT,
+        NBH,
+        stream,
+        specialization_key=dev.index,
+    )
+    _check("gate_cumsum", dg=dg_out, dA_part=dA_part, db_part=db_part)
+    timer.mark("gate_cumsum")
+    timer.report(f"B={B} T={T} H={H} varlen={varlen}")
+    dA_log = ddt_bias = None
+    if use_gate_in_kernel and varlen:
+        dA_log, ddt_bias = _varlen_gate_sums(dA_part, db_part, co, N)
+        dA_log = dA_log.to(A_log.dtype)
+        ddt_bias = ddt_bias.to(dt_bias.dtype) if use_bias else None
+    elif use_gate_in_kernel:
+        dA_log = dA_part.sum((0, 1, 3)).to(A_log.dtype)
+        if use_bias:
+            ddt_bias = db_part.sum((0, 1)).reshape(-1).to(dt_bias.dtype)
+    return (
+        dq2,
+        dk2,
+        dv,
+        dg_out,
+        db2,
+        dA_log,
+        ddt_bias,
+        dh0.to(initial_state.dtype) if dh0 is not None else None,
+    )
+
+
+def chunk_kda_bwd_flydsl(
+    do,
+    q,
+    k,
+    v,
+    g,
+    beta,
+    scale,
+    chunk_size=BT,
+    *,
+    use_qk_l2norm_in_kernel=False,
+    use_gate_in_kernel=False,
+    A_log=None,
+    dt_bias=None,
+    use_beta_sigmoid_in_kernel=False,
+    cu_seqlens=None,
+    lower_bound=None,
+    safe_gate=None,
+    prepare=None,
+    fwd_intermediates=None,
+):
+    """#8739 ``register_chunk_bwd`` contract: ``(dq, dk, dv, dg, dbeta, dA_log, ddt_bias)``.
+
+    q, k, g ``[B, T, H, K]``, v and do ``[B, T, H, V]``, beta ``[B, T, H]``,
+    no initial or final state; ``cu_seqlens`` (optional, ``B = 1``) packs
+    variable-length sequences. With ``use_gate_in_kernel``, ``lower_bound``
+    selects K3's safe gate ``g = lower_bound * sigmoid(exp(A_log) * (g +
+    dt_bias))`` (``[-5, 0)``) instead of ``-exp(A_log) * softplus(g +
+    dt_bias)``; ``safe_gate`` defaults to ``lower_bound is not None``.
+    ``prepare`` selects a registered forward-recompute backend
+    (``register_fwd_prepare``). ``fwd_intermediates`` (opt-in, #8739's
+    ``save_fwd``) passes the forward's prepare 10-tuple and skips the
+    recompute; see ``chunk_kda_bwd_flydsl_full``. The Triton fallback ignores it
+    and recomputes. q/k/v/do are computed in bf16; each gradient
+    comes back in its input's dtype. Falls back to the Triton backward when
+    the call is outside ``kda_bwd_flydsl_supported``.
+    """
+    in_dtypes = (q.dtype, k.dtype, v.dtype, g.dtype, beta.dtype)
+    bf = torch.bfloat16
+    q, k, v, do = (t.to(bf).contiguous() for t in (q, k, v, do))
+    g, beta = g.contiguous(), beta.contiguous()
+    B, _, H, K = q.shape
+    kw = {
+        "cu_seqlens": cu_seqlens,
+        "use_qk_l2norm_in_kernel": use_qk_l2norm_in_kernel,
+        "use_gate_in_kernel": use_gate_in_kernel,
+        "A_log": A_log,
+        "dt_bias": dt_bias,
+        "use_beta_sigmoid_in_kernel": use_beta_sigmoid_in_kernel,
+        "lower_bound": lower_bound,
+        "safe_gate": lower_bound is not None if safe_gate is None else safe_gate,
+    }
+    if kda_bwd_flydsl_supported(
+        H=H,
+        HV=v.shape[2],
+        K=K,
+        V=v.shape[-1],
+        chunk_size=chunk_size,
+        is_varlen=cu_seqlens is not None,
+        dtype=q.dtype,
+        B=B,
+        cu_seqlens=cu_seqlens,
+        T=q.shape[1],
+    ):
+        out = chunk_kda_bwd_flydsl_full(
+            do,
+            None,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            chunk_size=chunk_size,
+            prepare=prepare,
+            fwd_intermediates=fwd_intermediates,
+            **kw,
+        )
+    else:
+        from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_bwd import (
+            chunk_delta_attn_bwd,
+        )
+
+        out = chunk_delta_attn_bwd(
+            do, None, q, k, v, g, beta, scale, chunk_size=chunk_size, **kw
+        )
+    dq, dk, dv, dg, db, dA_log, ddt = out[:7]
+    dq, dk, dv, dg, db = (t.to(dt) for t, dt in zip((dq, dk, dv, dg, db), in_dtypes))
+    return dq, dk, dv, dg, db, dA_log, ddt
+
+
+def register_with_kda_layer() -> bool:
+    """Install ``chunk_kda_bwd_flydsl`` as #8739's chunk backward, if present."""
+    try:
+        from aiter.ops.kda_fused_layer import register_chunk_bwd
+    except ImportError:
+        return False
+    register_chunk_bwd(chunk_kda_bwd_flydsl, fuses=CHUNK_BWD_FUSES)
+    return True
