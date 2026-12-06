@@ -325,9 +325,9 @@ RANKING = (
         ],
         otherwise=[CK_2STAGE],
     ),
-    # The same with Swiglu: CK-Tile for gate/up interleaved; the FlyDSL fallback (gate
-    # and up separated, w1 tagged `gate_up_interleave=False`); else CK-Tile split-K, or
+    # The same with Swiglu: CK-Tile for gate/up interleaved; else CK-Tile split-K, or
     # CK-Tile with a split-K of 2 or more (`cktile_default_kernels` tells them apart).
+    # The FlyDSL fallback takes interleaved weights only, which CK-Tile takes first.
     Entry(
         "a8w4_swiglu",
         match(
@@ -338,16 +338,12 @@ RANKING = (
         ),
         regions=[
             Region(when(cktile_interleaved_swiglu=True), prefer=[CKTILE_2STAGE]),
-            Region(
-                when(cktile_interleaved_swiglu=False, flydsl_mxfp4=True),
-                prefer=[FLYDSL_2STAGE],
-            ),
         ],
         otherwise=[CKTILE_2STAGE],
     ),
     # get_2stage_cfgs without a tuned row, mxfp8 activations and weights: the heuristic
-    # FlyDSL fallback (gate/up interleaved, or w1 tagged `gate_up_interleave=False`);
-    # else the CK branch (fp8 weights, empty kernelName1), which ignores the padding.
+    # FlyDSL fallback (gate/up interleaved); else the CK branch (fp8 weights, empty
+    # kernelName1), which ignores the padding.
     Entry(
         "mxfp8",
         match(quant_type=QuantType.per_1x32, act_dtype=FP8, w1_dtype=FP8),

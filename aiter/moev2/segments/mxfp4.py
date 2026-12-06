@@ -33,6 +33,7 @@ from ..problem import ScaleSpec, scale_spec
 from .base import Cap, DefaultKernels, RowRejection, Segment, UntunedFallback
 from .defaults import BLOCK_SIZE_M
 from .flydsl import (
+    _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_wrapper,
@@ -257,6 +258,20 @@ def mxfp4_row_rejection(p, row) -> RowRejection | None:
             f"[fused_moe] discarding a16w4 FlyDSL tuned config: block_size_M="
             f"{block_size_M} differs from the row's block_m={row_block_m}; "
             "using default heuristics"
+        )
+    # The row key has no gate_mode: a row tuned for one gate/up layout would read the
+    # other's w1 rows. fp8 activations only, as in legacy.
+    layout_mismatch = (
+        _flydsl_stage1_layout_mismatch(kn1, p.gate_mode, p.layout.gate_up_interleave)
+        if p.quant_type == QuantType.per_1x32
+        and p.act_in.dtype == dtypes.fp8
+        and kn1.startswith("flydsl_moe1_")
+        else None
+    )
+    if layout_mismatch:
+        return RowRejection(
+            f"[fused_moe] discarding tuned config {kn1!r} for {p.log_keys()}: "
+            f"{layout_mismatch}; using default heuristics"
         )
     if p.extras.get("disable_inline_sort") and inline:
         return RowRejection("[fused_moe] discarding tuned inline-sort config")

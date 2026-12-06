@@ -105,6 +105,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_route_output_nbytes,
+    _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_per_slot,
@@ -3222,6 +3223,15 @@ def get_2stage_cfgs(
                 "MXFP8 input requires original per-token E8M0 activation scales"
             )
         has_opus = kn1.startswith("opus_") or kn2.startswith("opus_")
+        # fp8 activations only: no kernel reads interleaved a4w4 weights (CK reads
+        # them wrong too), and the a16w4 rows have their own layout check below.
+        layout_mismatch = (
+            _flydsl_stage1_layout_mismatch(kn1, gate_mode, gate_up_interleave)
+            if q_type == QuantType.per_1x32
+            and q_dtype_a == dtypes.fp8
+            and kn1.startswith("flydsl_moe1_")
+            else None
+        )
         if opus_weights_shuffled is None:
             opus_weights_shuffled = is_shuffled
         if has_opus and not opus_weights_shuffled:
@@ -3302,6 +3312,14 @@ def get_2stage_cfgs(
                 f"[fused_moe] discarding a16w4 FlyDSL tuned config: block_size_M="
                 f"{block_size_M} differs from the row's block_m={cfg['block_m']}; "
                 "using default heuristics"
+            )
+            cfg = None
+        elif layout_mismatch:
+            # The row key has no gate_mode: a row tuned for one gate/up layout
+            # would read the other's w1 rows.
+            logger.warning(
+                f"[fused_moe] discarding tuned config {kn1!r} for {keys}: "
+                f"{layout_mismatch}; using default heuristics"
             )
             cfg = None
         elif _disable_inline_sort and _is_inline_sort_cfg(kn1, kn2):
