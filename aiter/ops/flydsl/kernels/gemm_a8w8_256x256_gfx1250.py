@@ -2034,7 +2034,7 @@ def launch_gemm_a8w8_256x256(
             author's waits, barriers and MSB switches in source order, pinned
             registers, and the TDM descriptor advanced in place (K-mux)."""
             # Needs an LLVM with exact regions (sandbox branch exact-asm).
-            from flydsl.expr.rocdl.exact_region import exact_region, set_bank
+            from flydsl.expr.rocdl.exact_schedule import exact_schedule, set_bank
 
             par = wave_c % 2
             lead, foll = ("b", "a") if const_expr(par == 0) else ("a", "b")
@@ -2333,7 +2333,7 @@ def launch_gemm_a8w8_256x256(
                 # Emitted as written (sandbox LLVM exact region). dscnt / tensorcnt
                 # are inherited: the first beat waits for the prologue's fills.
                 # The exit tag keeps MLIR from merging the waves' exit blocks.
-                with exact_region(exit_tag=f"pgl wave {wave_c}"):
+                with exact_schedule(exit_tag=f"pgl wave {wave_c}"):
                     more = n_full > 0
                     while more:
                         for g in range_constexpr(UNROLL):
