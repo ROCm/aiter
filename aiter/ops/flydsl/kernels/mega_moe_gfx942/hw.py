@@ -23,6 +23,16 @@ LDS_BYTES_MAX = 65536  # per WG; a kernel over it fails at launch without raisin
 CM_SC0, CM_NT, CM_SC1 = 1, 2, 16
 CM_SYS = CM_SC0 | CM_SC1  # system scope: loads bypass, stores write through the XCD L2s
 
+# The GEMM kernels' function attributes: no packed FP32 VALU. gfx94x never co-issues a
+# v_pk_{fma,mul,add}_f32 / v_pk_mov_b32 with an MFMA (LLVM SIInstrInfo::isNeverCoissue);
+# LLVM unpacks only the one right after each MFMA (SIPreEmitPeephole), so the scale
+# multiplies of the K loops stall the MFMAs. With packed FP32 (MI308X, EP4
+# DeepSeek-V4.1-Flash a8w4, bench_mega_moe_gfx942.py): main 4-6% longer from 1 to 2048
+# tokens per rank (1322 v_pk_*_f32), small_M 1%, large_M 5.5% at 512 and 2048 and 2.2%
+# at 8192. FlyDSL 0.5.3 has no public target-feature option: llvm.passthrough forwards
+# the LLVM function attribute.
+NO_PACKED_FP32 = {"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]}
+
 
 def _readlane(v, lane):
     """The i32 ``v`` of the wave-uniform, run-time ``lane``, in an SGPR."""

@@ -19,6 +19,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from ..atomic import lane0_add, spin_ge
 from ..comm import SCHED_EXPECTED, layout
+from ..hw import NO_PACKED_FP32
 from ..hw import _u as _uniform
 from ..mega import OOB_OFFSET, POINTERS, kernel_params, mega_kernel
 from ..mem import _load_i32, _rsrc_of, raw_load, raw_store
@@ -28,13 +29,6 @@ from .kloop import SORT_BLOCK_M, SharedTiles
 
 # The kernel's arguments: GateUp's row ids after w1's scales, the transposed A scales last.
 PARAMS = kernel_params(POINTERS[:6] + ["pGuIds"] + POINTERS[6:] + ["pRecvScaleT"])
-# No packed FP32 VALU: without it LLVM packs the FP32 math into 421
-# v_pk_{mul,fma,add}_f32 (with 491 more v_mov_b32 and 51 more s_nop around them), and
-# the kernel takes 5.5% longer at 512 and 2048 tokens per rank and 2.2% at 8192 (MI308X,
-# EP4 DeepSeek-V4.1-Flash a8w4, wq fp4, bench_mega_moe_gfx942.py, three runs each).
-# FlyDSL 0.5.3 has no public target-feature option (no compile hint carries one):
-# llvm.passthrough forwards the LLVM function attribute.
-ATTRS = {"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]}
 
 
 def tasks(
@@ -216,7 +210,7 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, **shape):
         gate_tiles=m.gate_tiles,
         down_tiles=m.down_tiles,
         prefetch=True,
-        attrs=ATTRS,
+        attrs=NO_PACKED_FP32,
         wide=wide,
         **shape,
     )

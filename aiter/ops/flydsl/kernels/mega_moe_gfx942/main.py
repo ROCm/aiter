@@ -16,7 +16,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from .atomic import lane0_add, spin_ge
 from .comm import SCHED_EXPECTED, layout
-from .hw import LDS_BYTES_MAX, _u
+from .hw import LDS_BYTES_MAX, NO_PACKED_FP32, _u
 from .mega import POINTERS, kernel_params, mega_kernel
 from .mem import (
     _global_base_ptr1,
@@ -250,6 +250,7 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, **shape):
         down_tiles=m.down_tiles,
         setup=m.setup,
         small_chunks=True,
+        attrs=NO_PACKED_FP32,
         wide=wide,
         **shape,
     )

@@ -31,6 +31,7 @@ from .hw import (
     CM_NT,
     CM_SYS,
     LDS_BYTES_MAX,
+    NO_PACKED_FP32,
     _opaque_tx,
     _readlane,
     _sleep,
@@ -609,7 +610,7 @@ def ep_mega_small_kernel(
         name=kname,
         threads=NT,
         grid=GRID,
-        attrs={"rocdl.waves_per_eu": 2 * WPC},
+        attrs={"rocdl.waves_per_eu": 2 * WPC, **NO_PACKED_FP32},
     )
 
 

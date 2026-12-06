@@ -12,6 +12,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 
 from . import main
+from .hw import NO_PACKED_FP32
 from .large_m import mega as large
 from .mega import POINTERS, kernel_params, mega_kernel
 
@@ -71,7 +72,7 @@ def build_kernel(*, I, swiglu_limit=0.0, wide=False, **shape):
         prefetch=True,
         small_chunks=True,
         tasks=True,
-        attrs=large.ATTRS,
+        attrs=NO_PACKED_FP32,
         wide=wide,
         **shape,
     )
