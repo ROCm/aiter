@@ -60,7 +60,7 @@ _BMM_KERNEL_NAME_RE = re.compile(
     r"_w(?P<m_warp>\d+)x(?P<n_warp>\d+)_nb(?P<num_buffers>\d+)_sk(?P<splits>\d+)"
     r"(?:_bd(?P<b_ahead>\d+))?(?P<b_nt>_nt)?"
     r"(?P<xcd_order>_xcd(?P<xcd_swizzle>[1-9]\d*)?)?"
-    r"(?P<per_stage>_sps)?$"
+    r"(?P<per_stage>_sps)?(?:_pst(?P<persist>[1-9]\d*))?$"
 )
 
 
@@ -78,7 +78,9 @@ def _launch_config(name: str) -> MappingProxyType | None:
     xcd_order = groups.pop("xcd_order")
     xcd_swizzle = groups.pop("xcd_swizzle")
     per_stage = groups.pop("per_stage")
+    persist = groups.pop("persist")
     cfg = {key: int(value) for key, value in groups.items()}
+    cfg["persist"] = int(persist or 0)
     cfg["b_direct"] = b_ahead is not None
     cfg["b_ahead"] = int(b_ahead or 1)
     cfg["b_nt"] = b_nt is not None
@@ -211,7 +213,9 @@ def bmm_candidate_names(
     M), the heuristic pick, and their K splits from half to double that run
     it. ``scale_args`` are check_bmm_config's. Split K keeps its own tile
     order, so a split variant drops the seed's xcd_order and xcd_swizzle (a
-    split ``_xcd`` name runs the same kernel as the plain one)."""
+    split ``_xcd`` name runs the same kernel as the plain one). An unsplit
+    variant that puts a whole 2+ tiles on every CU is also timed persistent
+    (``_pst<p>``)."""
     runs = functools.partial(bmm_config_runs, b, n, k, scale_args)
     names = set(seeds)
     try:
@@ -220,6 +224,7 @@ def bmm_candidate_names(
         pass
     out = set()
     for cfg in filter(None, map(parse_bmm_kernel_name, names)):
+        cfg["persist"] = 0  # a seed's tile count changes with M: re-derived below
         base = cfg["splits"]
         for splits in {base, *(s for s in _SPLITS if base / 2 <= s <= base * 2)}:
             variant = {**cfg, "splits": splits}
@@ -227,10 +232,20 @@ def bmm_candidate_names(
                 variant.update(xcd_order=False, xcd_swizzle=0)
             if runs(variant):
                 out.add(bmm_kernel_name(**variant))
-        for swizzle in (0, *_XCD_SWIZZLES):
+        persistent = None
+        for swizzle in (cfg["xcd_swizzle"], 0, *_XCD_SWIZZLES):
             variant = {**cfg, "splits": 1, "xcd_order": True, "xcd_swizzle": swizzle}
             if runs(variant):
                 out.add(bmm_kernel_name(**variant))
+                persistent = persistent or variant
+        # 2+ tiles a CU: also persistent, the next tile's loads issued under
+        # the current tile's last K steps. It maps its own tiles to XCDs, so
+        # one swizzle (the seed's, if it runs) names it; that one is what a
+        # padded-M lookup falls back to.
+        if persistent:
+            persistent = {**persistent, "persist": _persist_tiles(persistent, b, m, n)}
+            if persistent["persist"] > 1 and runs(persistent):
+                out.add(bmm_kernel_name(**persistent))
     return sorted(out)
 
 
@@ -490,6 +505,7 @@ def run_bmm_a8w8_mxfp8_gfx950(
     name = kernel_name or pick_bmm_kernel_name(b, m, n, k, *scale_args)
     if fuse:
         name = _fused_quant_name(name, b, m, n, k, scale_args)
+    name = _persist_fallback(name, b, m, n, fuse)
     cfg = _require_config(name)
     stream = current_raw_stream(XQ.device)
     partials = counters = Out
@@ -518,6 +534,34 @@ def run_bmm_a8w8_mxfp8_gfx950(
     return Out
 
 
+# A persistent launch is one workgroup per CU, the launcher's persist_wgs.
+_PERSIST_WGS = 256
+
+
+def _persist_tiles(cfg, b: int, m: int, n: int) -> int:
+    """Tiles per workgroup of cfg's persistent launch at this shape, or 0 where
+    its grid is not whole: batch 1 and _PERSIST_WGS (= cu_num) workgroups of
+    the same number of tiles each."""
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    tiles = ceildiv(m, cfg["tile_m"]) * (n // cfg["tile_n"]) * b
+    if b != 1 or get_cu_num() != _PERSIST_WGS or tiles % _PERSIST_WGS:
+        return 0
+    return tiles // _PERSIST_WGS
+
+
+def _persist_fallback(name: str, b: int, m: int, n: int, fuse: bool) -> str:
+    """A ``_pst<p>`` row runs persistent only where its grid is whole and the
+    output bf16 (a padded-M lookup can hand the row another M); elsewhere the
+    same tile config one tile a workgroup."""
+    cfg = _launch_config(name)
+    if cfg is None or not cfg["persist"]:
+        return name
+    if not fuse and _persist_tiles(cfg, b, m, n) == cfg["persist"]:
+        return name
+    return name[: name.rindex("_pst")]
+
+
 _FUSED_LARGE_M = 1024
 _FUSED_LARGE_M_KERNEL = BMM_MFMA_NAME_PREFIX + "_t128x256x128_w1x4_nb3_sk1_bd2_xcd"
 
@@ -540,7 +584,7 @@ def _fused_quant_name(name: str, b: int, m: int, n: int, k: int, scale_args) -> 
         _require_config(name),
         _require_config(pick_bmm_kernel_name(b, m, n, k, *scale_args)),
     ):
-        cfg = {**cfg, "splits": 1}
+        cfg = {**cfg, "splits": 1, "persist": 0}
         if not xcd_swizzle_runs(cfg["xcd_swizzle"], cfg["xcd_order"], 1):
             cfg["xcd_swizzle"] = 0
         if cfg["tile_n"] % 32 == 0 and bmm_config_runs(b, n, k, scale, cfg):
