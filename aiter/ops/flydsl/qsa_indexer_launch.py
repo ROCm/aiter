@@ -49,8 +49,9 @@ def prefill_logits(q, compressed, table, logits, items, rows, pitch, scale, stat
     flat_table = table.as_strided(
         ((table.shape[0] - 1) * table.stride(0) + table.shape[1],), (1,)
     )
+    # Keep Q's dimensions separate: its total element count can exceed signed int32.
     args = (
-        q.view(-1),
+        q,
         compressed.view(-1),
         flat_table,
         logits.view(-1),
@@ -112,8 +113,9 @@ def decode_logits(
     flat_table = page_table.as_strided(
         ((page_table.shape[0] - 1) * page_table.stride(0) + page_table.shape[1],), (1,)
     )
+    # The scorer uses Q's base pointer and q_stride; no flattening is needed.
     args = (
-        q.view(-1),
+        q,
         compressed.view(-1),
         flat_table,
         lengths,
