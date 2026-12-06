@@ -11,7 +11,10 @@ import torch.nn.functional as F
 
 from aiter.ops.shuffle import shuffle_weight
 from aiter.ops.triton.gemm.basic.gemm_a8w8 import gemm_a8w8 as triton_gemm_a8w8
-from aiter.ops.triton.gemm.basic.gemm_a8w8 import gemm_a8w8_preshuffle
+from aiter.ops.triton.gemm.basic.gemm_a8w8 import (
+    gemm_a8w8_negate_w_k_tail,
+    gemm_a8w8_preshuffle,
+)
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.gemm_config_utils import (
     compute_splitk_params,
@@ -164,6 +167,84 @@ def test_gemm_fp8(in_dtype, m, n, k, impl: str):
     else:
         raise ValueError(f"Unknown implementation: {impl}")
     b = run_triton(x, weight_triton, x_scale, w_scale, bias, out_dtype, y, impl)
+
+    torch.testing.assert_close(a, b, atol=0.02, rtol=1e-2)
+
+
+def get_ptpc_x_vals():
+    x_vals = [(1, 16, 128), (3, 5, 2)]  # one tile, irregular shape
+    x_vals += [(8, 80, 1000)]  # partial M, N and K tiles
+    x_vals += [(m, 12448, 7168) for m in (8, 128, 1024)]  # in_proj, TP4
+    x_vals += [(m, 6288, 7168) for m in (16, 600)]  # in_proj, TP8
+    x_vals += [(4096, 1024, 2048)]
+    return x_vals
+
+
+@pytest.mark.parametrize("m, n, k", get_ptpc_x_vals())
+@pytest.mark.parametrize("output", [True, False])
+@pytest.mark.parametrize("has_bias", [True, False])
+def test_gemm_fp8_ptpc_gluon_gfx1250(m, n, k, output, has_bias):
+    """Per-token and per-channel scales through the gfx1250 Gluon kernel."""
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("The Gluon PTPC kernel requires gfx1250.")
+
+    torch.cuda.empty_cache()
+    out_dtype = str_to_torch_dtype["bf16"]
+    x, weight, _, x_scale, w_scale, bias, y = generate_gemm_a8w8_inputs(
+        M=m,
+        N=n,
+        K=k,
+        in_dtype=e4m3_type,
+        out_dtype=out_dtype,
+        layout="TN",
+        output=output,
+    )
+    if not has_bias:
+        bias = None
+
+    a = run_torch(x, weight, x_scale, w_scale, bias, out_dtype)
+    b = triton_gemm_a8w8(
+        x, weight, x_scale, w_scale, bias, out_dtype, y, backend="gluon"
+    )
+    if output:
+        assert b is y
+
+    torch.testing.assert_close(a, b, atol=0.02, rtol=1e-2)
+
+
+@pytest.mark.parametrize("m, n, k", get_ptpc_x_vals())
+@pytest.mark.parametrize("has_bias", [True, False])
+def test_gemm_fp8_ptpc_gluon_gfx1250_w_negated(m, n, k, has_bias):
+    """The gfx1250 Gluon kernel with a weight whose K tail is negated one time."""
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("The Gluon PTPC kernel requires gfx1250.")
+
+    torch.cuda.empty_cache()
+    out_dtype = str_to_torch_dtype["bf16"]
+    x, weight, _, x_scale, w_scale, bias, y = generate_gemm_a8w8_inputs(
+        M=m,
+        N=n,
+        K=k,
+        in_dtype=e4m3_type,
+        out_dtype=out_dtype,
+        layout="TN",
+        output=True,
+    )
+    if not has_bias:
+        bias = None
+
+    a = run_torch(x, weight, x_scale, w_scale, bias, out_dtype)
+    b = triton_gemm_a8w8(
+        x,
+        gemm_a8w8_negate_w_k_tail(weight),
+        x_scale,
+        w_scale,
+        bias,
+        out_dtype,
+        y,
+        backend="gluon",
+        w_k_tail_negated=True,
+    )
 
     torch.testing.assert_close(a, b, atol=0.02, rtol=1e-2)
 
@@ -365,6 +446,128 @@ def test_gemm_splitk_skip_reduce(in_dtype, out_dtype, m, n, k, num_ksplit, presh
     ), f"Expected shape (*, {m}, {n}), got {y_pp.shape}"
 
     b = y_pp.sum(dim=0).to(out_dtype)
+    torch.testing.assert_close(a, b, atol=0.02, rtol=1e-2)
+
+
+# 256x256 1-CTA compute_bound config (the N=12448 in_proj one) for the split-tail tests.
+_SPLIT_TAIL_CFG = {
+    "BLOCK_M": 256,
+    "BLOCK_N": 256,
+    "BLOCK_K": 256,
+    "NUM_BUFFERS": 2,
+    "num_warps": 4,
+    "WARPS_N": 2,
+    "kernel_type": "compute_bound",
+    "num_ctas": 1,
+    "GROUP_SIZE_M": 0,
+    "FUSED_LOAD": 1,
+    "REGISTER_STORE": 2,
+    "waves_per_eu": 0,
+    "NUM_KSPLIT": 1,
+    "NUM_KSUB": 2,
+    "CTAS_M": 0,
+    "SCALE_TDM": 1,
+    "PRE_NEG": 1,
+    "XCD_REMAP": 8,
+    "B2B_WMMA": 1,
+    "SPLIT_TAIL": 1,
+}
+
+
+def test_gemm_a8w8_split_tail_plan():
+    """Split-tail plan: whole waves stay whole, the tail gets the largest split that fits one wave."""
+    from aiter.ops.triton.gemm.basic.gemm_a8w8 import _split_tail_plan
+
+    assert (
+        _split_tail_plan(245, 256, 256, 256) is None
+    )  # one partial wave: no whole wave
+    assert _split_tail_plan(512, 256, 256, 256) is None  # no tail
+    assert _split_tail_plan(294, 256, 256, 256) == (256, 2, 2)
+    assert _split_tail_plan(343, 256, 256, 256) == (
+        256,
+        2,
+        1,
+    )  # 87 tail tiles: 4-way overfills
+    assert _split_tail_plan(343, 256, 128, 256) == (
+        256,
+        1,
+        2,
+    )  # split along the longer side
+    assert _split_tail_plan(294, 256, 256, 256, max_split=2) == (256, 2, 1)
+    assert (
+        _split_tail_plan(392, 256, 256, 256) is None
+    )  # 136 tail tiles: 2-way overfills
+    assert _split_tail_plan(294, 256, 128, 64) == (
+        256,
+        2,
+        1,
+    )  # no sub-tile side below 64
+
+
+# (m, n, config change, split): wave = 256 CUs; N=12300 leaves sub-tiles wholly past N.
+_SPLIT_TAIL_CASES = [
+    (1300, 12448, {}, (2, 2)),  # 294 tiles, partial M and N sub-tiles
+    (1300, 12300, {}, (2, 2)),  # some sub-tiles past N
+    (1700, 12448, {}, (2, 1)),  # 343 tiles
+    (1300, 12448, {"TAIL_SPLIT_MAX": 2}, (2, 1)),
+    (650, 12448, {"BLOCK_M": 128, "TAIL_SPLIT_MAX": 2}, (1, 2)),  # 6 x 49 128x256 tiles
+    (1112, 12448, {}, None),  # 245 tiles: no split
+]
+
+
+@pytest.mark.parametrize("m, n, change, split", _SPLIT_TAIL_CASES)
+@pytest.mark.parametrize("negated", [True, False])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_gemm_fp8_ptpc_gluon_gfx1250_split_tail(m, n, change, split, negated, has_bias):
+    """SPLIT_TAIL configs (2x2, 2x1, 1x2 and no split) on the plain and pre-negated paths."""
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("The Gluon PTPC kernel requires gfx1250.")
+    import triton
+
+    from aiter.ops.triton.gemm.basic.gemm_a8w8 import _split_tail_plan
+    from aiter.ops.triton.utils.device_info import get_num_sms
+
+    k = 7168
+    cfg = dict(_SPLIT_TAIL_CFG, **change)
+    if get_num_sms() == 256:
+        # a bias switches the 256-wide BLOCK_K / NUM_KSUB=2 config to BLOCK_K=128; tiles stay
+        tiles = triton.cdiv(m, cfg["BLOCK_M"]) * triton.cdiv(n, cfg["BLOCK_N"])
+        plan = _split_tail_plan(
+            tiles,
+            256,
+            cfg["BLOCK_M"],
+            cfg["BLOCK_N"],
+            max_split=cfg.get("TAIL_SPLIT_MAX", 4),
+        )
+        assert (plan[1:] if plan else None) == split
+
+    torch.cuda.empty_cache()
+    out_dtype = str_to_torch_dtype["bf16"]
+    x, weight, _, x_scale, w_scale, bias, y = generate_gemm_a8w8_inputs(
+        M=m,
+        N=n,
+        K=k,
+        in_dtype=e4m3_type,
+        out_dtype=out_dtype,
+        layout="TN",
+        output=True,
+    )
+    if not has_bias:
+        bias = None
+    a = run_torch(x, weight, x_scale, w_scale, bias, out_dtype)
+    y.fill_(float("nan"))
+    b = triton_gemm_a8w8(
+        x,
+        gemm_a8w8_negate_w_k_tail(weight) if negated else weight,
+        x_scale,
+        w_scale,
+        bias,
+        out_dtype,
+        y,
+        config=cfg,
+        backend="gluon",
+        w_k_tail_negated=negated,
+    )
     torch.testing.assert_close(a, b, atol=0.02, rtol=1e-2)
 
 
