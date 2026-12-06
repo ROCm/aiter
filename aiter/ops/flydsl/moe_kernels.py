@@ -6,6 +6,7 @@
 import functools
 import os
 import re
+from typing import NamedTuple
 
 import torch
 
@@ -24,21 +25,28 @@ _HIP_MAX_GRID_DIM_Y = 65535
 
 
 @functools.lru_cache(maxsize=256)
-def _warn_tile_override(axis: str, inter_dim: int, requested: int, resolved: int):
+def _warn_tile_override(
+    axis: str,
+    axis_size: int,
+    requested: int,
+    resolved: int,
+    axis_label: str = "inter_dim",
+):
     """Emit a one-time (deduped) warning when a requested tile is force-changed.
 
-    Deduped by (axis, inter_dim, requested, resolved) so it fires once per shape
-    during tuning/serving instead of every launch.
+    Deduped by (axis, axis_size, requested, resolved, axis_label) so it fires
+    once per shape during tuning/serving instead of every launch.
     """
     from aiter import logger
 
     logger.warning(
-        "FlyDSL MoE: %s=%d does not divide inter_dim=%d (not 256-aligned); "
-        "forcing %s=%d. tile=%d is NOT usable/tunable for this shape -- any tuned "
-        "config naming tile=%d here actually runs %d.",
+        "FlyDSL MoE: %s=%d does not divide %s=%d; forcing %s=%d. tile=%d is NOT "
+        "usable/tunable for this shape -- any tuned config naming tile=%d here "
+        "actually runs %d.",
         axis,
         requested,
-        inter_dim,
+        axis_label,
+        axis_size,
         axis,
         resolved,
         requested,
@@ -167,26 +175,127 @@ def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int) -> int:
     return tile_k
 
 
-def resolve_flydsl_stage1_tile_n(inter_dim: int, tile_n: int) -> int:
-    """Return a ``tile_n`` that divides ``inter_dim``, preferring the caller value.
+#: Stage-1 N tiles the MX gate/up kernel supports, widest first.
+_STAGE1_TILE_N_CANDIDATES = (256, 128, 64)
 
-    For non-256-aligned ``inter_dim`` (e.g. MiniMax TP4 ``inter=384``) the stage1
-    gate/up (N) axis cannot be tiled with ``tile_n=256`` (OOB reads -> wrong output
-    or memfault), so this forces the largest legal tile
-    (``pick_flydsl_stage1_tile_n`` -> 128). The downgrade is silent by default but
-    logs a one-time warning, because it means ``tile_n=256`` is NOT tunable for
-    such shapes: a tuned config that names a 256 kernel here actually runs 128.
-    Tuners should not offer 256 candidates for non-256 ``inter_dim``.
+
+def _largest_stage1_tile_n(n_axis: int, limit: int) -> int | None:
+    for tile in _STAGE1_TILE_N_CANDIDATES:
+        if tile <= int(limit) and int(n_axis) % tile == 0:
+            return tile
+    return None
+
+
+class FlydslStage1XcdGrid(NamedTuple):
+    """Launch facts the stage-1 XCD remap guard replays (see the resolver)."""
+
+    swizzle: int
+    grid_y: int
+    persist_m: int
+    reach: int
+    tile2_pad: int
+
+
+def flydsl_xcd_remap_loses_blocks(
+    grid_x: int, grid_y: int, group_m: int, persist_m: int, reach: int
+) -> bool:
+    """Whether the stage-1 XCD remap leaves a fillable output tile unwritten.
+
+    The kernel y grid is ``ceil(grid_y / persist_m)``; the remap runs
+    ``8 * (n // 8)`` of the ``n = grid_x * grid_y`` workgroup ids and never the
+    rest (aiter#7567).  A skipped id matters only when the M blocks it covers
+    are below ``reach``.
+    """
+    grid_x = int(grid_x)
+    grid_y_blocks = int(grid_y)
+    group_m = int(group_m)
+    persist_m = max(int(persist_m), 1)
+    reach = int(reach)
+    if grid_x <= 0 or grid_y_blocks <= 0 or group_m <= 0 or reach <= 0:
+        return False
+    grid_y_wg = (grid_y_blocks + persist_m - 1) // persist_m
+    total = grid_x * grid_y_wg
+    whole = total - total % 8
+    # Below 8 workgroups the remap sends every id to 0; 1 .. total-1 never run.
+    for skipped in range(max(1, whole), total):
+        first = skipped // (group_m * grid_x) * group_m
+        size = min(grid_y_wg - first, group_m)
+        m_block = first + (skipped % (group_m * grid_x)) % size
+        if m_block * persist_m < reach:
+            return True
+    return False
+
+
+def resolve_flydsl_stage1_tile_n(
+    inter_dim: int,
+    tile_n: int,
+    *,
+    interleaved: bool = False,
+    inter_dim_pad: int = 0,
+    k_wave: int = 1,
+    xcd_grid: FlydslStage1XcdGrid | None = None,
+) -> int:
+    """Return a legal stage-1 ``tile_n``, preferring the caller value.
+
+    The gate/up (N) axis is ``inter_dim`` when gate and up are separate outputs
+    and ``2 * (inter_dim - inter_dim_pad)`` when they are interleaved in one
+    tile: an interleaved workgroup covers ``tile_n // 2`` output columns and the
+    padded columns are not part of the walked axis.  A tile that does not divide
+    that axis over-reads/writes N (wrong output or memfault), so fall back to the
+    largest supported divisor of the axis.  The interleaved 256-wide tile is not
+    used with ``k_wave > 1``: its epilogue holds ``tile_n // 2`` columns and the
+    ``k_wave > 1`` LDS reduction path is only exercised with the 128-wide tile.
+
+    A tile move changes ``grid_x``, so an upgrade is only accepted when the
+    caller's ``xcd_grid`` remap, replayed on the kernel's real y grid, writes
+    every output tile a routing can fill; a downgrade is always kept.
     """
     inter_dim = int(inter_dim)
     tile_n = int(tile_n)
-    if inter_dim % tile_n == 0:
+    if not interleaved:
+        # Non-interleaved gate/up: the historical rule, tile_n | inter_dim.
+        if inter_dim % tile_n == 0:
+            return tile_n
+        auto = pick_flydsl_stage1_tile_n(inter_dim)
+        if inter_dim % auto == 0:
+            _warn_tile_override("tile_n", inter_dim, tile_n, auto)
+            return auto
         return tile_n
-    auto = pick_flydsl_stage1_tile_n(inter_dim)
-    if inter_dim % auto == 0:
-        _warn_tile_override("tile_n", inter_dim, tile_n, auto)
-        return auto
-    return tile_n
+    n_axis = 2 * (inter_dim - int(inter_dim_pad))
+    max_tile = 128 if int(k_wave) > 1 else 256
+    if tile_n <= max_tile and n_axis % tile_n == 0:
+        resolved = tile_n
+    else:
+        auto = _largest_stage1_tile_n(n_axis, max_tile)
+        resolved = auto if auto is not None else tile_n
+        if resolved != tile_n:
+            _warn_tile_override(
+                "tile_n",
+                n_axis,
+                tile_n,
+                resolved,
+                "2 * (inter_dim - inter_dim_pad)",
+            )
+    # The stock resolver checks the padded inter_dim; only an upgrade can newly
+    # re-grid the caller's XCD swizzle.
+    stock = tile_n
+    if inter_dim % tile_n != 0:
+        auto = pick_flydsl_stage1_tile_n(inter_dim)
+        stock = auto if inter_dim % auto == 0 else tile_n
+    if resolved <= stock or xcd_grid is None or int(xcd_grid.swizzle) == 0:
+        return resolved
+    grid_x = -(-n_axis // resolved)
+    # tile2_pad != 0: the launcher adds a tile the in-kernel remap does not
+    # count, so the two grids differ (aiter#8512 / #6598).
+    if int(xcd_grid.tile2_pad) != 0 or flydsl_xcd_remap_loses_blocks(
+        grid_x,
+        int(xcd_grid.grid_y),
+        int(xcd_grid.swizzle),
+        int(xcd_grid.persist_m),
+        int(xcd_grid.reach),
+    ):
+        return stock
+    return resolved
 
 
 # in_dtype of the gfx942 a8w4 stage-1 family (the `_g942` names, gemm1_a8w4_gfx942).
@@ -2021,12 +2130,42 @@ def _flydsl_moe_stage1_impl(
                 x_layout=x_layout,
             )
             return inter_sorted
-    # The gate/up (N) axis tile must divide inter_dim; for non-256-aligned
-    # inter_dim, tile_n=256 over-reads/writes the N axis (OOB -> wrong output
-    # or memfault). Downgrade to a divisor (128). Applies to both a16w4
-    # (bf16 x mxfp4) and a8w4 (fp8 x mxfp4); a4w4 is unaffected.
+    # The gate/up (N) axis tile must divide the axis: inter_dim when gate and
+    # up are separate outputs, 2 * (inter_dim - inter_dim_pad) when they are
+    # interleaved in one tile.  A tile that does not divide it over-reads/writes
+    # N (OOB -> wrong output or memfault), so downgrade to a legal divisor.
+    # Applies to both a16w4 (bf16 x mxfp4) and a8w4 (fp8 x mxfp4); a4w4 is
+    # unaffected.
+    _sort_block_m = tile_m
+    _all_blks = sorted_expert_ids.shape[0]
+    _dense_blks = (
+        min(token_num * topk * _sort_block_m, sorted_token_ids.shape[0])
+        // _sort_block_m
+    )
+    _grid_y = min(_dense_blks, _all_blks)
+
+    _persist_m = resolve_flydsl_grid_y_persist_m(_grid_y, persist_m)
+
     if b_dtype == "fp4" and a_dtype in ("bf16", "fp8"):
-        tile_n = resolve_flydsl_stage1_tile_n(inter_dim, tile_n)
+        _tile2_pad = 0
+        if gate_up_interleave:
+            _half_k = tile_k // 2
+            _tile2_pad = (_half_k - (inter_dim - inter_dim_pad) % _half_k) % _half_k
+        _routes = token_num * topk
+        tile_n = resolve_flydsl_stage1_tile_n(
+            inter_dim,
+            tile_n,
+            interleaved=gate_up_interleave,
+            inter_dim_pad=inter_dim_pad,
+            k_wave=k_wave,
+            xcd_grid=FlydslStage1XcdGrid(
+                swizzle=xcd_swizzle,
+                grid_y=_grid_y,
+                persist_m=_persist_m,
+                reach=(_routes + min(E, _routes) * (tile_m - 1)) // tile_m,
+                tile2_pad=_tile2_pad,
+            ),
+        )
     _splitk_fp4 = _is_splitk and _need_fp4
     _gui_sk = gate_up_interleave and _is_splitk
     _gui_sk_fused = _gui_sk and _fuse_any_quant
@@ -2079,16 +2218,6 @@ def _flydsl_moe_stage1_impl(
 
     _need_quant = _fuse_any_quant or _splitk_fp4 or _gui_sk_fused
     _need_sort = _need_quant
-
-    _sort_block_m = tile_m
-    _all_blks = sorted_expert_ids.shape[0]
-    _dense_blks = (
-        min(token_num * topk * _sort_block_m, sorted_token_ids.shape[0])
-        // _sort_block_m
-    )
-    _grid_y = min(_dense_blks, _all_blks)
-
-    _persist_m = resolve_flydsl_grid_y_persist_m(_grid_y, persist_m)
 
     # Allocate sorted-scale buffer with padding for tiled layout
     scale_cols = inter_dim // 32
