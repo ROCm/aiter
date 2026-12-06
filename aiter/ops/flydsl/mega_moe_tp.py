@@ -68,7 +68,8 @@ threshold; no fused tail on the small engine. bigm_min_tokens unset: big-M from 
 smallest batch the big-M table has a tuned row of for the shape and mode (else the batches
 the small engine cannot hold).
 act_dtype "bf16" (a16w4) is small-M only (<= 256 global tokens); "auto" runs it
-below min(a16_max_tokens, 257) global tokens and a4w4 above.
+below min(a16_max_tokens, 257) global tokens and a4w4 above; a16_max_tokens None (default)
+takes it from the small-M tuned table: a16w4 only up to where its bf16 rows beat its fp4 ones.
 
 Environment switches (read when a layer is built / a kernel is compiled):
   AITER_MEGAMOE_TP_SMALLM=0     fp4 / fp8 activations without a shared expert: the dynamic
@@ -102,7 +103,7 @@ from aiter import ActivationType
 from aiter.jit.core import AITER_CONFIGS
 
 from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy
-from .kernels.mega_moe_tp.common import device_key, tuned_rows
+from .kernels.mega_moe_tp.common import device_key, nearest, tuned_rows
 from .kernels.mega_moe_tp.mega_moe_tp import (
     COMM_MODES,
     LaunchCfg,
@@ -188,7 +189,10 @@ class MegaMoeTPConfig:
     # "auto": a16w4 for the batches below a16_max_tokens global tokens (as aiter fused_moe's
     # decode: bf16 activations), a4w4 for the rest (and the big-M path)
     act_dtype: str = "fp4"
-    a16_max_tokens: int = 256
+    # (act_dtype "auto") None: from the small-M tuned table -- a16w4 only for the batches
+    # whose tuned bf16 row is faster than the fp4 one (MegaMoeTP._a16_tuned_max); 256 when
+    # the table has neither for the shape and mode
+    a16_max_tokens: int | None = None
     lb_min: int | None = None
     lb_mt: int | str | None = None
     lb_mt_small: int | None = None
@@ -340,8 +344,11 @@ class MegaMoeTP:
         self.a16_local = 0  # local token counts below this run engine16
         if cfg.act_dtype == "auto":
             # (a16w4 is small-M only: at most DYN_MAX global tokens, whatever a16_max_tokens)
+            a16_max = cfg.a16_max_tokens
+            if a16_max is None:
+                a16_max = self._a16_tuned_max(device)
             self.a16_local = min(
-                -(-cfg.a16_max_tokens // cfg.world_size), DYN_MAX // cfg.world_size + 1
+                -(-a16_max // cfg.world_size), DYN_MAX // cfg.world_size + 1
             )
             m16 = min(small_max, self.a16_local - 1)
             if m16 >= 1:
@@ -401,6 +408,47 @@ class MegaMoeTP:
             if rows:
                 return min(rows)
         return 0
+
+    def _a16_tuned_max(self, device) -> int:
+        """(act_dtype "auto", a16_max_tokens None) the global tokens below which a16w4 runs:
+        past the largest tuned batch up to which every tuned batch of the small-M table
+        (this shape and comm mode, each format's rows as its engine reads them) has its
+        bf16 row faster than its fp4 one (a batch between two tuned ones takes the larger one's row); 256 when
+        the table has no fp4 or no bf16 rows of them. E.g. MiniMax-M3.1 TP4 ar: fp4 is
+        faster from 8 tokens on (44.0 vs 51.8 us), so 0: a4w4 for every batch."""
+        cfg = self.cfg
+        key = {
+            **device_key(device),
+            "model_dim": cfg.model_dim,
+            "inter_dim": cfg.inter_dim,
+            "experts": cfg.experts,
+            "topk": cfg.topk,
+            "tp": cfg.world_size,
+        }
+        path = AITER_CONFIGS.AITER_CONFIG_MEGA_MOE_TP_SM_FILE
+        # each engine's rows as it looks them up itself (_sm_tuned_row): with bf16 comm
+        # the <mode>_bf16 rows of its activation format first, else the <mode> ones
+        modes = [cfg.comm_mode + "_bf16"] if cfg.comm_dtype == "bf16" else []
+        rows = {}
+        for act in ("fp4", "bf16"):
+            for mode in modes + [cfg.comm_mode]:
+                rows[act] = tuned_rows(
+                    path, {**key, "comm_mode": mode, "act": act}, "tot"
+                )
+                if rows[act]:
+                    break
+        if not (rows["fp4"] and rows["bf16"]):
+            return 256
+        a16_max = 0
+        for tot in sorted(set(rows["fp4"]) | set(rows["bf16"])):
+            r4 = nearest(rows["fp4"], tot, clamp=True)
+            r16 = nearest(rows["bf16"], tot, clamp=True)
+            if not (r4.get("us") and r16.get("us")) or float(r16["us"]) >= float(
+                r4["us"]
+            ):
+                break
+            a16_max = tot + 1
+        return a16_max
 
     def _eng(self, local_tokens: int):
         """the small engine of this local token count (act_dtype "auto": a16w4 below
