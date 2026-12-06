@@ -1,5 +1,6 @@
 # The kernels in this file are adapted from vLLM:
 # https://github.com/vllm-project/vllm/blob/main/vllm/attention/ops/triton_unified_attention.py
+import math
 import os
 from typing import NamedTuple
 
@@ -17,6 +18,7 @@ from aiter.ops.triton._triton_kernels.attention.unified_attention import (
 )
 from aiter.ops.triton._triton_kernels.attention.unified_attention_2d_gfx942 import (
     kernel_unified_attention_2d_gfx942,
+    kernel_unified_attention_2d_gfx942_combine,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
@@ -143,6 +145,16 @@ _UA2D_FUSED_EPILOGUE_MIN_KV = int(
 # heads per KV head, BF16 x BF16 on page 64 or FP8 x FP8 on page 128: the shapes it
 # was tuned and tested on.
 _GFX942_2D_MAX_QUERIES_PER_KV = 16
+# With a BF16 query it also takes a single sequence of this many query tokens or
+# more that use_2d_kernel sends to the 3D split-KV kernel: with its own KV split it
+# measured 1.6-3.1x the 3D kernel at 64-300 tokens over 50-100k contexts on MI300X
+# (0.63-1.05x at 32).
+_GFX942_2D_SHORT_CHUNK_MIN = 64
+# BF16 P is truncated to BF16 for the P.V MFMA; truncation takes 2^-8 / (2 ln 2) of
+# P on average, which P takes on beforehand (kernel_unified_attention_2d_gfx942).
+_GFX942_2D_BF16_P_LOG2 = -math.log2(1.0 - 2.0**-8 / (2.0 * math.log(2.0)))
+# The fixed-reference loop reruns a block online once its sum passes 2^64.
+_GFX942_2D_OVF_LOG2 = 64
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
@@ -708,12 +720,37 @@ def use_2d_gfx942_kernel(params: _UAParams, backend: str = "triton"):
     )
 
 
+def use_2d_gfx942_short_chunk(params: _UAParams, backend: str = "triton"):
+    # a single BF16 sequence that use_2d_kernel sends to the 3D kernel, long enough
+    # for the gfx942 2D kernel with its KV split
+    return (
+        params.q_dtype == torch.bfloat16
+        and params.num_seqs == 1
+        and params.max_seqlen_q >= _GFX942_2D_SHORT_CHUNK_MIN
+        and use_2d_gfx942_kernel(params, backend)
+    )
+
+
+def _gfx942_hip_fn_attrs(attrs: str):
+    # LLVM function attributes for the kernel, where the HIP backend takes them
+    try:
+        from triton.backends.amd.compiler import HIPOptions
+    except ImportError:
+        return {}
+    if "llvm_fn_attrs" not in getattr(HIPOptions, "__dataclass_fields__", {}):
+        return {}
+    return {"llvm_fn_attrs": attrs}
+
+
 def _gfx942_2d_launch_config(params: _UAParams):
     # MI300X sweeps on gpt-oss-120b prefill chunks (0.3-16k tokens, 0-128k context).
-    # BF16: BLOCK_M 256 with 64-key tiles, one stage and 4 warps once the launch has
-    # more programs than CUs; 128-key tiles, two stages and 8 warps while it has at
-    # most one per CU. FP8: BLOCK_M 128 with 128-key tiles (the page), two stages.
+    # BF16: BLOCK_M 256 with 64-key tiles, one stage, 4 warps and kpack 2 once the
+    # launch has more programs than CUs; 128-key tiles, two stages and 8 warps while
+    # it has at most one per CU; LLVM's iterative-ILP scheduler on both (+7% and +13%
+    # on the fixed-reference loop). FP8: BLOCK_M 128 with 128-key tiles (the page),
+    # two stages.
     if params.q_dtype == torch.bfloat16:
+        sched = _gfx942_hip_fn_attrs("amdgpu-sched-strategy=iterative-ilp")
         programs = (params.num_tokens // 32 + params.num_seqs) * params.num_kv_heads
         if programs <= params.num_sms:
             return {
@@ -722,6 +759,7 @@ def _gfx942_2d_launch_config(params: _UAParams):
                 "num_warps": 8,
                 "num_stages": 2,
                 "waves_per_eu": 0,
+                **sched,
             }
         return {
             "BLOCK_M": 256,
@@ -729,6 +767,8 @@ def _gfx942_2d_launch_config(params: _UAParams):
             "num_warps": 4,
             "num_stages": 1,
             "waves_per_eu": 2,
+            "kpack": 2,
+            **sched,
         }
     return {
         "BLOCK_M": 128,
@@ -739,14 +779,71 @@ def _gfx942_2d_launch_config(params: _UAParams):
     }
 
 
-def _unified_attention_2d_gfx942(params: _UAParams):
+def _gfx942_2d_segments(
+    programs: int, num_sms: int, num_tiles: int, max_segments: int = 8
+) -> int:
+    # KV segments for a launch that fills the CUs badly. The KV head is the fastest
+    # grid axis, so each XCD runs the programs of one KV head; programs x S / CUs is
+    # the launch's waves x and x / ceil(x) its efficiency. A launch at 0.8 or more
+    # stays whole. Otherwise the most segments that keep it in one wave at 0.75 or
+    # more; failing that the fewest segments (at most 4 unless even 4 leave it under
+    # 0.75 of a wave) within 0.02 of the best efficiency, if 0.1 above one segment.
+    # Each segment keeps 16 KV tiles or more. More segments measured slower than
+    # this model says on MI300X.
+    def eff(s):
+        x = programs * s / num_sms
+        return x / math.ceil(x)
+
+    if eff(1) >= 0.8:
+        return 1
+    cands = [s for s in range(2, max_segments + 1) if num_tiles // s >= 16]
+    one_wave = [s for s in cands if 0.75 <= programs * s / num_sms <= 1.0]
+    if one_wave:
+        return max(one_wave)
+    cap = 4 if programs * 4 >= 0.75 * num_sms else max_segments
+    cands = [s for s in cands if s <= cap]
+    if not cands:
+        return 1
+    best = max(eff(s) for s in cands)
+    if best < eff(1) + 0.1:
+        return 1
+    return min(s for s in cands if eff(s) >= best - 0.02)
+
+
+def _unified_attention_2d_gfx942(params: _UAParams, num_segments: int | None = None):
     config = _gfx942_2d_launch_config(params)
     block_m = max(
         config.pop("BLOCK_M"), triton.next_power_of_2(params.num_queries_per_kv)
     )
     block_q = block_m // params.num_queries_per_kv
+    num_q_blocks = params.num_tokens // block_q + params.num_seqs
+    bf16 = params.q_dtype == torch.bfloat16
+    p_log2 = _GFX942_2D_BF16_P_LOG2 if bf16 else 0.0
+    num_tiles = triton.cdiv(params.max_seqlen_k, config["TILE_SIZE"])
+    if num_segments is None:
+        num_segments = (
+            _gfx942_2d_segments(
+                num_q_blocks * params.num_kv_heads, params.num_sms, num_tiles
+            )
+            if bf16
+            else 1
+        )
+    segm_acc = segm_ref_sum = None
+    tiles_per_segment = num_tiles
+    if num_segments > 1:
+        tiles_per_segment = triton.cdiv(num_tiles, num_segments)
+        num_segments = triton.cdiv(num_tiles, tiles_per_segment)
+        num_prgms = num_segments * num_q_blocks * params.num_kv_heads
+        segm_acc = torch.empty(
+            num_prgms * block_m * params.head_size,
+            dtype=torch.float32,
+            device=params.q.device,
+        )
+        segm_ref_sum = torch.empty(
+            num_prgms * 2 * block_m, dtype=torch.float32, device=params.q.device
+        )
     kernel_unified_attention_2d_gfx942[
-        (params.num_kv_heads, params.num_tokens // block_q + params.num_seqs)
+        (params.num_kv_heads, num_q_blocks, num_segments)
     ](
         output_ptr=params.out,
         query_ptr=params.q,
@@ -759,8 +856,11 @@ def _unified_attention_2d_gfx942(params: _UAParams):
         q_descale_ptr=params.q_descale,
         k_descale_ptr=params.k_descale,
         v_descale_ptr=params.v_descale,
+        segm_acc_ptr=segm_acc,
+        segm_ref_sum_ptr=segm_ref_sum,
         qk_scale=params.softmax_scale * 1.4426950408889634,
         num_seqs=params.num_seqs,
+        tiles_per_segment=tiles_per_segment,
         query_stride_0=params.q.stride(0),
         query_stride_1=params.q.stride(1),
         output_stride_0=params.out.stride(0),
@@ -778,8 +878,32 @@ def _unified_attention_2d_gfx942(params: _UAParams):
         HEAD_SIZE=params.head_size,
         BLOCK_SIZE=params.block_size,
         USE_SINKS=(params.sinks is not None),
+        FIXED=bf16,
+        P_LOG2=p_log2,
+        OVF_LOG2=_GFX942_2D_OVF_LOG2,
+        SPLIT=num_segments > 1,
         **config,
     )
+    if num_segments > 1:
+        kernel_unified_attention_2d_gfx942_combine[(params.num_kv_heads, num_q_blocks)](
+            output_ptr=params.out,
+            segm_acc_ptr=segm_acc,
+            segm_ref_sum_ptr=segm_ref_sum,
+            sink_ptr=params.sinks,
+            query_start_len_ptr=params.cu_seqlens_q,
+            v_descale_ptr=params.v_descale,
+            num_seqs=params.num_seqs,
+            num_segments=num_segments,
+            output_stride_0=params.out.stride(0),
+            output_stride_1=params.out.stride(1),
+            num_queries_per_kv=params.num_queries_per_kv,
+            BLOCK_M=block_m,
+            BLOCK_Q=block_q,
+            HEAD_SIZE=params.head_size,
+            USE_SINKS=(params.sinks is not None),
+            P_LOG2=p_log2,
+            num_warps=4,
+        )
 
 
 def unified_attention(
@@ -1011,7 +1135,7 @@ def unified_attention(
         _check_fp4pt(params, backend)
 
     # if batch contains a prefill
-    if use_2d_kernel(params, backend):
+    if use_2d_kernel(params, backend) or use_2d_gfx942_short_chunk(params, backend):
         # The gfx1250 Gluon 2d kernel only handles bf16/fp8 q+kv (with optional
         # sinks / output_scale / shuffled_kv_cache)
         use_gluon_2d = is_2d_gluon_available(params, backend)

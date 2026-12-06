@@ -2,12 +2,15 @@
 # prefill batches against the 2D kernel they took before and an fp32 torch reference,
 # on gpt-oss shapes (64/8 heads, head 64, sinks), BF16 KV on page 64 and FP8 x FP8 on
 # page 128, across the 2D/3D gate, the launch-config switch, page and tile edges and
-# mixed batches with decode and verify rows.
+# mixed batches with decode and verify rows; the BF16 KV split (segment counts, sinks
+# on and off, ragged batches), the fixed reference's online rerun, and the single
+# short BF16 chunk taken from the 3D kernel.
 import pytest
 import torch
 
 import aiter.ops.triton.attention.unified_attention as ua
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.device_info import get_num_sms
 from aiter.ops.triton.utils.types import e4m3_dtype
 
 NUM_HEADS, NUM_KV_HEADS, HEAD_SIZE = 64, 8, 64
@@ -142,6 +145,21 @@ def _torch_ref_rows(rows, b, sinks, scales):
     return out
 
 
+def _rms(x):
+    return x.float().pow(2).mean().sqrt().item()
+
+
+def _bf16_close(out, ref, tref, sel, rms_ratio=1.5):
+    """BF16 against the online-softmax kernels: by the distance of both to the fp32
+    reference, not element by element. The gfx942 loop takes P against a fixed
+    reference and truncates it to BF16 (its mean bias taken back), where the online
+    loop's top key has P = 1 exactly: rows concentrated on a few keys keep up to
+    ~1.4x the 2D kernel's rms distance to the reference, at the level of the BF16
+    output's own rounding."""
+    rms, stock_rms = _rms((out.float() - tref)[sel]), _rms((ref.float() - tref)[sel])
+    return rms <= rms_ratio * stock_rms, f"rms {rms:.3e} vs 2D {stock_rms:.3e}"
+
+
 def _within_ulp(a, b, atol=REF_TOL):
     """|a - b| <= max(atol, one BF16 ULP of the larger magnitude)."""
     a, b = a.float(), b.float()
@@ -204,7 +222,11 @@ def _against_2d(rows, dtype, sinks, scales, monkeypatch, seed=0):
     diff = (out.float() - ref.float()).abs().max().item()
     out_ref = (out.float() - tref)[sel].abs().max().item()
     stock_ref = (ref.float() - tref)[sel].abs().max().item()
-    assert _within_ulp(out, ref), f"max|gfx942 - 2D| {diff:.3e}"
+    if dtype == torch.bfloat16:
+        ok, msg = _bf16_close(out, ref, tref, sel)
+        assert ok, msg
+    else:
+        assert _within_ulp(out, ref), f"max|gfx942 - 2D| {diff:.3e}"
     # as close to the fp32 reference as the 2D kernel
     assert out_ref <= max(REF_TOL, 1.5 * stock_ref), f"max|gfx942 - ref| {out_ref:.3e}"
 
@@ -224,8 +246,8 @@ def test_no_sinks(dtype, monkeypatch):
     _against_2d(rows, dtype, None, _scales(dtype != torch.bfloat16), monkeypatch, 3)
 
 
-def _params(rows, dtype=torch.bfloat16, **kw):
-    b = _batch(rows, dtype)
+def _params(rows, dtype=torch.bfloat16, b=None, **kw):
+    b = _batch(rows, dtype) if b is None else b
     p = ua._UAParams(
         q=b["q"],
         k=b["k"],
@@ -246,7 +268,7 @@ def _params(rows, dtype=torch.bfloat16, **kw):
         num_queries_per_kv=NUM_HEADS // NUM_KV_HEADS,
         head_size=HEAD_SIZE,
         head_size_v=HEAD_SIZE,
-        num_seqs=len(rows),
+        num_seqs=b["block_table"].shape[0],
         total_num_q_blocks=0,
         num_2d_prgms=0,
         num_blocks=b["k"].shape[0],
@@ -291,12 +313,14 @@ def test_gate():
 
 def test_launch_config():
     cfg = ua._gfx942_2d_launch_config
+    sched = ua._gfx942_hip_fn_attrs("amdgpu-sched-strategy=iterative-ilp")
     one_per_cu = {
         "BLOCK_M": 256,
         "TILE_SIZE": 128,
         "num_warps": 8,
         "num_stages": 2,
         "waves_per_eu": 0,
+        **sched,
     }
     more = {
         "BLOCK_M": 256,
@@ -304,6 +328,8 @@ def test_launch_config():
         "num_warps": 4,
         "num_stages": 1,
         "waves_per_eu": 2,
+        "kpack": 2,
+        **sched,
     }
     assert cfg(_params([(1215, 30000)])) == one_per_cu
     assert cfg(_params([(1216, 30000)])) == more
@@ -311,14 +337,180 @@ def test_launch_config():
 
 
 def test_dispatch(monkeypatch):
-    """2D calls take the gfx942 kernel; calls the gate sends to 3D and decode do not."""
+    """2D calls take the gfx942 kernel, and so does a single BF16 chunk of 64 tokens
+    or more that the gate sends to 3D; shorter or several short chunks, FP8 short
+    chunks and decode stay with the 3D kernel."""
     calls = []
     monkeypatch.setattr(
         ua, "_unified_attention_2d_gfx942", lambda p: calls.append(p.num_tokens)
     )
     sinks, scales = _sinks(), _scales(False)
     _unified_attention(_batch([(2048, 4000)]), sinks, scales)
-    assert calls == [2048]
-    _unified_attention(_batch([(100, 4000)]), sinks, scales)  # 3D: short chunk
+    _unified_attention(_batch([(100, 4000)]), sinks, scales)  # short chunk
+    assert calls == [2048, 100]
+    _unified_attention(_batch([(63, 4000)]), sinks, scales)  # 3D: under 64 tokens
+    _unified_attention(_batch([(100, 4000)] * 2), sinks, scales)  # 3D: two chunks
+    fp8 = _batch([(100, 4000)], e4m3_dtype)
+    _unified_attention(fp8, sinks, _scales(True))  # 3D: FP8
     _unified_attention(_batch([(1, 4000)] * 3), sinks, scales)  # decode
-    assert calls == [2048]
+    assert calls == [2048, 100]
+
+
+def test_short_chunk_gate():
+    one = [(100, 4000)]
+    assert ua.use_2d_gfx942_short_chunk(_params(one))
+    assert ua.use_2d_gfx942_short_chunk(_params([(64, 4000)]))
+    assert not ua.use_2d_gfx942_short_chunk(_params([(63, 4000)]))
+    assert not ua.use_2d_gfx942_short_chunk(_params(one * 2))
+    assert not ua.use_2d_gfx942_short_chunk(_params(one, e4m3_dtype))
+    assert not ua.use_2d_gfx942_short_chunk(_params(one, sliding_window=128))
+    assert not ua.use_2d_gfx942_short_chunk(_params(one), backend="gluon")
+
+
+def test_segments():
+    """Whole launches at 0.8 of a wave or more; short chunks on long contexts split
+    (one wave where they can, else at most 4 segments); short contexts do not."""
+
+    def segs(num_tokens, max_seqlen_k):
+        programs = (num_tokens // 32 + 1) * NUM_KV_HEADS
+        tile = 128 if programs <= 304 else 64  # _gfx942_2d_launch_config's BF16 tiles
+        return ua._gfx942_2d_segments(programs, 304, -(-max_seqlen_k // tile))
+
+    tokens = (64, 128, 274, 300, 369, 580, 625, 771, 948, 1194, 1630, 2390, 2854)
+    assert {t: segs(t, 50000) for t in (*tokens, 4159, 16384)} == {
+        64: 8,
+        128: 7,
+        274: 4,
+        300: 3,
+        369: 3,
+        580: 2,
+        625: 3,
+        771: 3,
+        948: 1,
+        1194: 1,
+        1630: 2,
+        2390: 1,
+        2854: 2,
+        4159: 1,
+        16384: 1,
+    }
+    assert segs(369, 2000) == 1  # under 16 tiles per segment
+
+
+def _run_gfx942(b, sinks, scales, num_segments):
+    out = torch.full(b["q"].shape, 7.0, device="cuda", dtype=torch.bfloat16)
+    p = _params(None, b=b, out=out, sinks=sinks, num_sms=get_num_sms(), **scales)
+    ua._unified_attention_2d_gfx942(p, num_segments)
+    return out
+
+
+SPLIT_CASES = {
+    "300 on 50k": [(300, 50000)],
+    "1194 on 98k": [(1194, 98000)],
+    "ragged": [(700, 40000), (310, 5000), (2, 47000), (1, 3000)],
+    "page edges": [(200, c) for c in (2047, 2048, 2049, 4095, 4096, 4097)],
+}
+
+
+@pytest.mark.parametrize("use_sinks", [True, False], ids=["sinks", "no sinks"])
+@pytest.mark.parametrize("name", list(SPLIT_CASES))
+def test_kv_split(name, use_sinks, monkeypatch):
+    """The BF16 KV split at 2-8 segments against the whole launch, the 2D kernel and
+    the fp32 reference."""
+    rows = SPLIT_CASES[name]
+    b = _batch(rows)
+    sinks = _sinks() if use_sinks else None
+    scales = _scales(False)
+    whole = _run_gfx942(b, sinks, scales, 1)
+    monkeypatch.setattr(ua, "use_2d_gfx942_kernel", lambda p, backend="triton": False)
+    monkeypatch.setattr(ua, "use_2d_kernel", lambda p, backend="triton": True)
+    ref = _unified_attention(b, sinks, scales)
+    tref = _torch_ref_rows(rows, b, sinks, scales)
+    sel = ~tref.isnan()
+    stock_ref = (ref.float() - tref)[sel].abs().max().item()
+    for segs in (2, 3, 5, 8):
+        out = _run_gfx942(b, sinks, scales, segs)
+        torch.cuda.synchronize()
+        assert not out.isnan().any(), segs
+        assert _within_ulp(out, whole), segs
+        ok, msg = _bf16_close(out, ref, tref, sel)
+        assert ok, f"{segs} segments: {msg}"
+        out_ref = (out.float() - tref)[sel].abs().max().item()
+        assert out_ref <= max(REF_TOL, 1.5 * stock_ref), segs
+
+
+def _spike_batch(rows, gap, seed=11):
+    """BF16 batch with a few keys per KV head `gap` nats above the rest, away from
+    the first tile and the last unmasked tile (the fixed reference's tiles): P
+    against the reference reaches e^gap."""
+    b = _batch(rows, seed=seed)
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    w = torch.randn(NUM_KV_HEADS, HEAD_SIZE, device="cuda", generator=g)
+    w = w / w.norm(dim=-1, keepdim=True)
+    G = NUM_HEADS // NUM_KV_HEADS
+    q = 4.0 * w.repeat_interleave(G, 0)[None] + torch.randn(
+        b["q"].shape, device="cuda", generator=g
+    )
+    b["q"] = q.to(torch.bfloat16)
+    bs = b["block_size"]
+    for i, (q_len, ctx) in enumerate(rows):
+        blocks = b["block_table"][i, : (q_len + ctx + bs - 1) // bs].long()
+        k = b["k"][blocks].reshape(-1, NUM_KV_HEADS, HEAD_SIZE).float()
+        pos = torch.randint(ctx // 4, ctx // 2, (8,), device="cuda", generator=g)
+        k[pos] = (2.0 * gap) * w + torch.randn(
+            8, NUM_KV_HEADS, HEAD_SIZE, device="cuda", generator=g
+        )
+        b["k"][blocks] = k.view(len(blocks), bs, NUM_KV_HEADS, HEAD_SIZE).to(
+            torch.bfloat16
+        )
+    return b
+
+
+@pytest.mark.parametrize(
+    "gap", [20.0, 60.0, 120.0], ids=["P 2^29", "P 2^87: rerun", "P 2^173: rerun"]
+)
+@pytest.mark.parametrize("segs", [1, 3])
+def test_fixed_reference_spikes(gap, segs, monkeypatch):
+    """Scores far above the fixed reference: exact while L stays under 2^64, the
+    online rerun above it (also per KV segment)."""
+    rows = [(1024, 40000)]
+    b = _spike_batch(rows, gap)
+    sinks, scales = _sinks(), _scales(False)
+    out = _run_gfx942(b, sinks, scales, segs)
+    monkeypatch.setattr(ua, "use_2d_gfx942_kernel", lambda p, backend="triton": False)
+    ref = _unified_attention(b, sinks, scales)
+    tref = _torch_ref_rows(rows, b, sinks, scales)
+    torch.cuda.synchronize()
+    sel = ~tref.isnan()
+    assert not out.isnan().any()
+    ok, msg = _bf16_close(out, ref, tref, sel)
+    assert ok, msg
+    stock_ref = (ref.float() - tref)[sel].abs().max().item()
+    # a few keys dominate: their P is rounded where the online loop's is 1
+    assert (out.float() - tref)[sel].abs().max().item() <= max(REF_TOL, 2 * stock_ref)
+
+
+@pytest.mark.parametrize("rows", [[(64, 50000)], [(300, 97000)]], ids=str)
+def test_short_chunk_matches_3d_and_reference(rows, monkeypatch):
+    """A single short BF16 chunk: the gfx942 kernel with its KV split against the 3D
+    kernel it took before and the fp32 reference."""
+    b = _batch(rows)
+    sinks, scales = _sinks(), _scales(False)
+    calls = []
+    run = ua._unified_attention_2d_gfx942
+    monkeypatch.setattr(
+        ua, "_unified_attention_2d_gfx942", lambda p: calls.append(1) or run(p)
+    )
+    out = _unified_attention(b, sinks, scales)
+    assert calls, "the chunk did not take the gfx942 2D path"
+    monkeypatch.setattr(
+        ua, "use_2d_gfx942_short_chunk", lambda p, backend="triton": False
+    )
+    ref = _unified_attention(b, sinks, scales)
+    tref = _torch_ref_rows(rows, b, sinks, scales)
+    torch.cuda.synchronize()
+    sel = ~tref.isnan()
+    ok, msg = _bf16_close(out, ref, tref, sel)
+    assert ok, msg
+    stock_ref = (ref.float() - tref)[sel].abs().max().item()
+    assert (out.float() - tref)[sel].abs().max().item() <= max(REF_TOL, 1.5 * stock_ref)
