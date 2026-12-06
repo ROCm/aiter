@@ -38,6 +38,8 @@ def compile_moe_gemm1(
     has_num_local_tokens=False,
     mul_routed_weight=False,
     fuse_quant=False,
+    nt_weight=False,
+    block_major=False,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -55,6 +57,9 @@ def compile_moe_gemm1(
         assert alg == "batch1" and K % 8 == 0
     # The sorted algorithms bound the rows in moe_sorting.
     assert not has_num_local_tokens or alg == "batch1"
+    assert not nt_weight or alg == "prefill_1x4"
+    # Row block on the grid's x axis (dispatched first) instead of the N tile.
+    assert not block_major or alg == "prefill_1x4"
     # batch1 takes the routing weights where it otherwise takes the output to clear.
     assert not (mul_routed_weight and fused_down_clear)
 
@@ -440,6 +445,12 @@ def compile_moe_gemm1(
             None, None, 0, None
         ]
         buf_cp_atom_r = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), weight_dtype)
+        # A row that reads each weight tile once per call streams it past the cache.
+        w_cp_atom_r = (
+            fx.make_copy_atom(fx.rocdl.BufferCopy128b(2), weight_dtype)
+            if const_expr(nt_weight)
+            else buf_cp_atom_r
+        )
         _val_per_thr = 8 if const_expr(weight_dtype == fx.BFloat16) else 16
         _thrs_k = TILE_K // _val_per_thr
         _thrs_m = 256 // _thrs_k
@@ -519,7 +530,7 @@ def compile_moe_gemm1(
         br_tile = fx.flat_divide(b_tensor, fx.make_tile(contiguous_n, TILE_K))[
             None, None, blk_n * 2 + 1, None
         ]
-        b_g2r = fx.make_tiled_copy_A(buf_cp_atom_r, tiled_mma).get_slice(tid)
+        b_g2r = fx.make_tiled_copy_A(w_cp_atom_r, tiled_mma).get_slice(tid)
         bl_g2r = b_g2r.partition_S(bl_tile)
         br_g2r = b_g2r.partition_S(br_tile)
         bl_frag_st = [
@@ -662,10 +673,10 @@ def compile_moe_gemm1(
                     load_block_factors(k_next, scale_st[write_i])
                 a_idx.copy(buf_cp_atom_r, k_next, a_cp_frag)
                 fx.copy(
-                    buf_cp_atom_r, bl_g2r[None, None, None, k_next], bl_ret_st[write_i]
+                    w_cp_atom_r, bl_g2r[None, None, None, k_next], bl_ret_st[write_i]
                 )
                 fx.copy(
-                    buf_cp_atom_r, br_g2r[None, None, None, k_next], br_ret_st[write_i]
+                    w_cp_atom_r, br_g2r[None, None, None, k_next], br_ret_st[write_i]
                 )
             for ki in range_constexpr(k_iters):
                 if const_expr(
@@ -703,8 +714,8 @@ def compile_moe_gemm1(
             gpu.barrier()
 
         a_idx.copy(buf_cp_atom_r, fx.Int32(0), a_cp_frag)
-        fx.copy(buf_cp_atom_r, bl_g2r[None, None, None, fx.Int32(0)], bl_ret_st[0])
-        fx.copy(buf_cp_atom_r, br_g2r[None, None, None, fx.Int32(0)], br_ret_st[0])
+        fx.copy(w_cp_atom_r, bl_g2r[None, None, None, fx.Int32(0)], bl_ret_st[0])
+        fx.copy(w_cp_atom_r, br_g2r[None, None, None, fx.Int32(0)], br_ret_st[0])
         rocdl.s_waitcnt(vmcnt=0)
         fx.copy(uni_cp_atom, a_cp_frag_retile, a_lds_w[0])
         gpu.barrier()
@@ -1100,6 +1111,9 @@ def compile_moe_gemm1(
         tid = gpu.thread_idx.x
         blk_n = gpu.block_idx.x
         e_idx = gpu.block_idx.y
+        if const_expr(block_major):
+            blk_n = gpu.block_idx.y
+            e_idx = gpu.block_idx.x
 
         if const_expr(weight_dtype != fx.BFloat16):
             in_ptr = fx.recast_iter(weight_dtype, fxh._as_ptr(p_input))
@@ -1383,7 +1397,7 @@ def compile_moe_gemm1(
             if const_expr(fuse_quant):
                 # Per-1x128 FP8 quantization of this tile's 16 x 128 BF16 values,
                 # as the HIP per-group quant does it: scale = max(amax, floor) /
-                # 240 and an exact reciprocal. A row's 128 values are held by 16
+                # the FP8 max and an exact reciprocal. A row's 128 values are held by 16
                 # threads (4 lanes in each wave), 8 values each.
                 rd_layout = fx.get_layout(rd)
                 rd_vals = [
@@ -1409,7 +1423,9 @@ def compile_moe_gemm1(
                 q_amax = fx.Float32(q_maxima[q_row * 16])
                 for i in range_constexpr(1, 16):
                     q_amax = q_amax.maximumf(fx.Float32(q_maxima[q_row * 16 + i]))
-                q_scale = q_amax.maximumf(fx.Float32(1e-10)) * fx.Float32(1.0 / 240.0)
+                q_scale = q_amax.maximumf(fx.Float32(1e-10)) * fx.Float32(
+                    1.0 / fxh.e4m3_max()
+                )
                 # v_rcp_f32 is 1 ulp off, enough to move a value on a rounding tie.
                 q_inv = fx.Float32(1.0) / q_scale
                 fm_fast = fx.arith.FastMathFlags.fast
@@ -1418,8 +1434,8 @@ def compile_moe_gemm1(
                     vals = [
                         fx.math.clampf(
                             rd_vals[4 * half + i] * q_inv,
-                            fx.Float32(-240.0),
-                            fx.Float32(240.0),
+                            fx.Float32(-fxh.e4m3_max()),
+                            fx.Float32(fxh.e4m3_max()),
                             fastmath=fm_fast,
                         )
                         for i in range_constexpr(4)
@@ -1557,7 +1573,11 @@ def compile_moe_gemm1(
             p_a_scale,
             M,
         ).launch(
-            grid=(num_n_blocks, task_num, 1),
+            grid=(
+                (task_num, num_n_blocks, 1)
+                if const_expr(block_major)
+                else (num_n_blocks, task_num, 1)
+            ),
             block=(256, 1, 1),
             stream=stream,
         )

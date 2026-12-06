@@ -46,6 +46,10 @@ def compile_gemm(
     mul_routed_weight=False,
     fuse_quant=False,
     down_n_split=1,
+    nt_weight=False,
+    atomic_out=False,
+    atomic_clear_tail=False,
+    block_major=False,
 ):
     if stage == "gateup":
         if down_path != "default" or down_output_padding_bytes != 0:
@@ -68,9 +72,15 @@ def compile_gemm(
             has_num_local_tokens=has_num_local_tokens,
             mul_routed_weight=mul_routed_weight,
             fuse_quant=fuse_quant,
+            nt_weight=nt_weight,
+            block_major=block_major,
         )
     if mul_routed_weight:
         raise ValueError("mul_routed_weight is a Gate/Up option")
+    # Passed only when set: every other Down keeps its arguments.
+    atomic = {"atomic_out": True} if atomic_out else {}
+    if atomic_clear_tail:
+        atomic["atomic_clear_tail"] = True
     return compile_moe_gemm2(
         N=N,
         K=K,
@@ -90,4 +100,7 @@ def compile_gemm(
         down_output_padding_bytes=down_output_padding_bytes,
         has_num_local_tokens=has_num_local_tokens,
         down_n_split=down_n_split,
+        nt_weight=nt_weight,
+        **atomic,
+        block_major=block_major,
     )

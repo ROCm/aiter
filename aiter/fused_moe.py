@@ -4648,8 +4648,13 @@ def _warn_untuned_flydsl(keys, fallback: str) -> None:
     )
 
 
+# Arches whose tuned per_1x128 rows may name the block-scale configs of the
+# impl__flydsl_gfx942__ backend: gfx942 (e4m3fnuz) and gfx950 (OCP e4m3fn).
+_FLYDSL_BLOCKSCALE_ARCHS = ("gfx942", "gfx950")
+
+
 def _gfx942_blockscale_ck_cfg(cfg, inter_dim, activation, doweight_stage1):
-    """The CK block-scale 2-stage pair for a gfx942 per_1x128 call that its tuned
+    """The CK block-scale 2-stage pair for a gfx942 / gfx950 per_1x128 call that its tuned
     FlyDSL row cannot run, as a tuned config: the kernels these rows were tuned
     to before they moved to FlyDSL (16-row blocks where the K-256 tile divides
     inter_dim, else 64-row blocks), not the untuned default (64-row blocks from
@@ -4667,6 +4672,49 @@ def _gfx942_blockscale_ck_cfg(cfg, inter_dim, activation, doweight_stage1):
         cfg,
         kernelName1=f"moe_ck2stages_gemm1_{stem}{weight1}_{act}_F8_F8_B16",
         kernelName2=f"moe_ck2stages_gemm2_{stem}{1 - weight1}_F8_F8_B16",
+        block_m=block_m,
+        ksplit=0,
+        run_1stage=False,
+    )
+
+
+def _gfx950_blockscale_row_ck_cfg(cfg, inter_dim, activation, doweight_stage1):
+    """The CK block-scale 2-stage pair a gfx950 per_1x128 FlyDSL row replaced, as
+    a tuned config. The row keeps the block_m its CK pair was tuned with, and
+    block_m and inter_dim name the instance the cu_num 256 rows ran: 16 rows
+    (stage 2 on its K-128 tile where 256 does not divide inter_dim), 32 rows,
+    or 64 rows (v1 where 256 divides inter_dim, else v3). None for a block_m
+    without such a pair and for a row tuned with a split-K stage 1 (ksplit > 1):
+    the non-split pair of its block_m was not tuned for that row."""
+    act = {ActivationType.Silu: "silu", ActivationType.Gelu: "gelu"}.get(activation)
+    block_m = int(cfg.get("block_m", 0) or 0)
+    wide_k = inter_dim % 256 == 0
+    tiles = {
+        16: (
+            "256x16x128x256_1x4",
+            "256x16x128x256_1x4" if wide_k else "128x16x128x128_1x2",
+            "v1",
+        ),
+        32: ("256x32x128x128_1x4", "256x32x128x128_1x4", "v1"),
+        64: ("256x64x128x128_1x4", "256x64x128x128_1x4", "v1" if wide_k else "v3"),
+    }.get(block_m)
+    if (
+        act is None
+        or tiles is None
+        or inter_dim % 128 != 0
+        or int(cfg.get("ksplit", 0) or 0) > 1
+    ):
+        return None
+    tile1, tile2, version = tiles
+    weight1 = int(bool(doweight_stage1))
+    stem = (
+        f"_MulABScaleExpertWeightA8W8blkscale_{version}_Nswizzle0_Quant4"
+        "_MulRoutedWeight"
+    )
+    return dict(
+        cfg,
+        kernelName1=f"moe_ck2stages_gemm1_{tile1}{stem}{weight1}_{act}_F8_F8_B16",
+        kernelName2=f"moe_ck2stages_gemm2_{tile2}{stem}{1 - weight1}_F8_F8_B16",
         block_m=block_m,
         ksplit=0,
         run_1stage=False,
@@ -5313,23 +5361,58 @@ def get_2stage_cfgs(
     # kernels do not.
     blockscale_prefill_row = False
     if (
-        gfx == "gfx942"
+        gfx in _FLYDSL_BLOCKSCALE_ARCHS
         and q_type == QuantType.per_1x128
         and q_dtype_w == dtypes.fp8
         and cfg_name1.startswith("impl__flydsl_gfx942__")
     ):
         from aiter.ops.flydsl.fused_moe_gfx942 import row_config
 
-        blockscale_prefill_row = row_config(cfg_name1).use_prefill
+        row = row_config(cfg_name1)
+        blockscale_prefill_row = row.use_prefill
         ck_cfg = _gfx942_blockscale_ck_cfg(cfg, inter_dim, activation, doweight_stage1)
         # A call the row's FlyDSL kernels cannot run takes the CK block-scale
         # pair as its tuned row, and from here on is a tuned CK call.
         row_unsupported = None
-        if (
+        if gfx == "gfx950":
+            # gfx950: a call the row cannot run takes the CK pair the row
+            # replaced (the row keeps that pair's block_m), so it runs what it
+            # ran before the row moved to FlyDSL. A row tuned with a split-K
+            # stage 1 has no such non-split pair and keeps the pair above.
+            row_ck_cfg = _gfx950_blockscale_row_ck_cfg(
+                cfg, inter_dim, activation, doweight_stage1
+            )
+            if row_ck_cfg is not None:
+                ck_cfg = row_ck_cfg
+            # The count of live rows is a device value the host cannot read,
+            # and no tile holds against the CK pair at every count. A 128-row
+            # tile, or a 256-column one from 32 rows up, is ahead near the
+            # row's token count and behind at a fraction of it (the 16-row
+            # pipeline, the other way round), and the weight streaming options
+            # of a tile from 32 rows up (Down split, non-temporal weight loads,
+            # atomic Down) were tuned at the row's token count. A call with a
+            # row count on such a row is one the row does not run: the choice
+            # follows the row's tile, never the block_m column. The other
+            # narrower tiles keep their row, and a 16-row one keeps its
+            # streaming options too. Where CK has no pair for the call
+            # (ck_cfg is None) the row runs it.
+            wide_tile = row.BLOCK_M >= 128 or row.BLOCK_N >= 256
+            if (
+                has_num_local_tokens
+                and blockscale_prefill_row
+                and row.BLOCK_M > 16
+                and (wide_tile or row.has_stream_options)
+            ):
+                row_unsupported = (
+                    "num_local_tokens (wide tile)"
+                    if wide_tile
+                    else "num_local_tokens (streaming tile)"
+                )
+        elif (
             has_num_local_tokens
             and blockscale_prefill_row
             and ck_cfg is not None
-            and row_config(cfg_name1).BLOCK_M > ck_cfg["block_m"] == 16
+            and row.BLOCK_M > ck_cfg["block_m"] == 16
             and model_dim % 512 == 0
         ):
             # The row's tile was tuned for its token count, but the count of
@@ -5342,7 +5425,9 @@ def get_2stage_cfgs(
             )
             cfg = dict(cfg, kernelName1=kn1, block_m=16)
             cfg_name1 = kn1
-        if clamp_silu_limit and not blockscale_prefill_row:
+        if row_unsupported is not None:
+            pass  # the gfx950 row-count check above already decided
+        elif clamp_silu_limit and not blockscale_prefill_row:
             row_unsupported = "swiglu_limit (the batch-1 kernels do not clamp)"
         elif is_ep:
             row_unsupported = "expert_mask"
@@ -5376,11 +5461,15 @@ def get_2stage_cfgs(
             kn1, kn2 = cfg["kernelName1"], cfg["kernelName2"]
             cfg_name1 = kn1
             blockscale_prefill_row = False
+    # blockscale_prefill_row is set only on an arch of _FLYDSL_BLOCKSCALE_ARCHS;
+    # the per-token rows of this backend are gfx942 only.
     flydsl_gfx942_row = (
-        gfx == "gfx942"
-        and q_dtype_w == dtypes.fp8
+        q_dtype_w == dtypes.fp8
         and cfg_name1.startswith("impl__flydsl_gfx942__")
-        and (q_type == QuantType.per_Token or blockscale_prefill_row)
+        and (
+            (gfx == "gfx942" and q_type == QuantType.per_Token)
+            or blockscale_prefill_row
+        )
     )
     if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)

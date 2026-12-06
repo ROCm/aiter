@@ -10,7 +10,7 @@ import aiter
 from aiter import ActivationType, QuantType
 from aiter.fused_moe import AUX_SORT_OPUS, moe_sorting
 from aiter.fused_moe_registry import FusedMoeRequest
-from aiter.jit.utils.chip_info import get_cu_num
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
     absmax_workgroups,
@@ -34,8 +34,30 @@ class Config:
     down_path: str = "default"
     down_output_padding_bytes: int = 0
     use_batch1_algorithm: bool = False
+    # gfx950 weight streaming, tuned per row (fourth field of the config
+    # string, e.g. "ds56_ntg_ntd"): workgroups per row block of the prefill
+    # Down (0 = the tile's own rule), and non-temporal weight loads in the
+    # prefill Gate/Up and Down for rows that read each weight tile once.
+    down_split: int = 0
+    nt_gateup: bool = False
+    nt_down: bool = False
+    # gfx950, block-scale prefill rows ("as"): the Down adds each route into
+    # the output with packed BF16 atomics, as the CK Down does; the sort clears
+    # the output and no routing sum is launched.
+    atomic_sum: bool = False
+    # "gx": the 16-row Gate/Up launches with the row block on the grid's x
+    # axis, the axis workgroups are dispatched along first. For rows whose
+    # live row blocks slightly outnumber the CUs and read each weight tile once.
+    gateup_block_major: bool = False
+    # "dx": the same for the workgroups of a split Down (ds): every row block
+    # starts its first part before any block starts its second.
+    down_block_major: bool = False
 
     def __post_init__(self):
+        if self.down_split < 0:
+            raise ValueError("The Down split must be positive")
+        if self.has_stream_options and not self.use_prefill:
+            raise ValueError("Weight streaming options require prefill")
         if self.down_path not in ("default", "1x4_64x256", "8x1_compact"):
             raise ValueError(f"Unsupported Down path: {self.down_path}")
         if self.down_output_padding_bytes not in (0, 32, 64, 128):
@@ -55,12 +77,31 @@ class Config:
         if self.use_batch1_algorithm and tile != (16, 16, 16):
             raise ValueError("Direct decoding uses the 16_16_16 tile")
 
+    @property
+    def has_stream_options(self):
+        return bool(
+            self.down_split
+            or self.nt_gateup
+            or self.nt_down
+            or self.atomic_sum
+            or self.gateup_block_major
+            or self.down_block_major
+        )
+
     def to_string(self):
         # Only direct decoding adds the fifth tile field, so existing strings are unchanged.
         batch1 = "_True" if self.use_batch1_algorithm else ""
+        # Likewise only a row tuned for weight streaming adds the fourth field.
+        stream = [f"ds{self.down_split}"] if self.down_split else []
+        stream += ["ntg"] if self.nt_gateup else []
+        stream += ["ntd"] if self.nt_down else []
+        stream += ["as"] if self.atomic_sum else []
+        stream += ["gx"] if self.gateup_block_major else []
+        stream += ["dx"] if self.down_block_major else []
         return (
             f"{self.BLOCK_M}_{self.BLOCK_N}_{self.BLOCK_K}_{self.use_prefill}{batch1}:"
             f"{self.down_path}:{self.down_output_padding_bytes}"
+            + (":" + "_".join(stream) if stream else "")
         )
 
     @classmethod
@@ -69,6 +110,20 @@ class Config:
         # Configs tuned before the Down suffix existed use the default Down path.
         if len(parts) == 1:
             parts += ["default", "0"]
+        stream = {}
+        if len(parts) == 4:
+            for option in parts.pop().split("_"):
+                if option in ("ntg", "ntd", "as", "gx", "dx") and option not in stream:
+                    stream[option] = True
+                elif (
+                    option.startswith("ds")
+                    and option[2:].isdecimal()
+                    and int(option[2:]) > 0
+                    and "ds" not in stream
+                ):
+                    stream["ds"] = int(option[2:])
+                else:
+                    raise ValueError(f"Invalid weight streaming options: {data}")
         tile, down_path, padding = parts
         fields = tile.split("_")
         if len(fields) == 4:
@@ -87,9 +142,44 @@ class Config:
             down_path,
             int(padding),
             use_batch1_algorithm=use_batch1_algorithm == "True",
+            down_split=stream.get("ds", 0),
+            nt_gateup=stream.get("ntg", False),
+            nt_down=stream.get("ntd", False),
+            atomic_sum=stream.get("as", False),
+            gateup_block_major=stream.get("gx", False),
+            down_block_major=stream.get("dx", False),
+        )
+
+    def _m16_odd_blocks(self, problem: "_Problem") -> bool:
+        """gfx950 only: the 16-row block-scale prefill tile on an inter_dim of
+        an odd count of 128-wide scale blocks (128, 384, 640). Its Down loads
+        the 2 KiB that 4 KiB rounds leave of the 16 activation rows in a tail
+        round; Gate/Up and its fused quant work per 128 columns already."""
+        return (
+            self.use_prefill
+            and self.BLOCK_M == 16
+            and problem.quant_type == "per_1x128"
+            and problem.inter_dim % 256 == 128
+            and get_gfx_runtime() == "gfx950"
         )
 
     def unsupported_reason(self, problem: "_Problem") -> str | None:
+        if self.has_stream_options:
+            if get_gfx_runtime() != "gfx950":
+                return "weight streaming options are tuned for gfx950 only"
+            if self.down_path != "default":
+                return "weight streaming options require the default Down path"
+            if self.gateup_block_major and self.BLOCK_M != 16:
+                return "block-major Gate/Up launch is for the 16-row tile"
+            if self.down_block_major and self.down_split < 2:
+                return "block-major Down launch needs a Down split (ds)"
+            if self.down_split and (problem.model_dim // 64) % (2 * self.down_split):
+                return (
+                    f"Down split {self.down_split} needs an even count of "
+                    "64-wide tiles per part"
+                )
+            if self.atomic_sum and problem.quant_type != "per_1x128":
+                return "the atomic Down output is the block-scale pipeline's"
         # The block-scaled direct kernels also serve the 16-token tuned row.
         max_direct = 16 if problem.quant_type == "per_1x128" else 8
         if self.use_batch1_algorithm and not 2 <= problem.batch <= max_direct:
@@ -149,7 +239,7 @@ class Config:
                 return "M16 prefill requires FP8 weights"
             if (self.BLOCK_N, self.BLOCK_K) != (256, 256):
                 return "M16 prefill requires BLOCK_N=256 and BLOCK_K=256"
-            if problem.inter_dim % 256 != 0:
+            if problem.inter_dim % 256 != 0 and not self._m16_odd_blocks(problem):
                 return "M16 prefill requires inter_dim divisible by 256"
         elif self.use_prefill and (
             self.BLOCK_M % 32 != 0 or not 32 <= self.BLOCK_M <= 256
@@ -167,6 +257,7 @@ class Config:
             and self.down_path == "default"
             and problem.quant_type != "no"
             and self.BLOCK_M * problem.inter_dim % 4096 != 0
+            and not self._m16_odd_blocks(problem)
         ):
             return "FP8 default Down requires BLOCK_M*inter_dim divisible by 4096"
         if self.use_prefill and problem.gateup_dim % self.BLOCK_N != 0:
@@ -308,12 +399,18 @@ def get_tune_space():
 def _down_n_split(config: Config, problem: _Problem) -> int:
     """Workgroups that share one 16-row block of the prefill Down, each on its
     own part of the output columns (every part an even count of 64-wide tiles)."""
+    if config.down_split:
+        return config.down_split
     if config.BLOCK_M != 16 or config.down_path != "default":
         return 1
     # Short K: a block's time is its output columns, so spread them widely. A
     # long K unrolls into a workgroup that fills its CU, where 2 parts do best;
     # the block-scale Down loops over a long K with one K block in registers,
     # several workgroups fit a CU, and 128-column parts keep every CU loading.
+    # gfx950, odd count of scale blocks: at inter_dim 128 and 384 a workgroup
+    # per 128 columns (one scale block of the weights) keeps every CU loading.
+    if config._m16_odd_blocks(problem) and problem.inter_dim <= 384:
+        return problem.model_dim // 128
     if problem.inter_dim <= 512:
         split = 8
     elif problem.quant_type == "per_1x128" and problem.inter_dim % 512 == 0:
@@ -365,6 +462,10 @@ def _get_compiled_kernel(
     mul_routed_weight=False,
     fuse_quant=False,
     down_n_split=1,
+    nt_weight=False,
+    atomic_out=False,
+    atomic_clear_tail=False,
+    block_major=False,
 ):
     from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import compile_gemm
 
@@ -391,6 +492,10 @@ def _get_compiled_kernel(
         mul_routed_weight=mul_routed_weight,
         fuse_quant=fuse_quant,
         down_n_split=down_n_split,
+        nt_weight=nt_weight,
+        **({"atomic_out": True} if atomic_out else {}),
+        **({"atomic_clear_tail": True} if atomic_clear_tail else {}),
+        block_major=block_major,
     )
 
 
@@ -440,14 +545,36 @@ def _sort_workspace_bytes(batch, experts, topk, device_index):
     )
 
 
-def _sort_block_scale(topk_ids, topk_weight, problem, block_m, num_local_tokens):
+def _sort_blocks(problem, block_m):
+    """Row blocks the sort lays out: every expert's routes padded to a block."""
+    rows = problem.batch * problem.topk
+    return (rows + problem.experts * block_m - problem.topk + block_m - 1) // block_m
+
+
+def _down_blocks(problem, block_m):
+    """Blocks on the prefill Down's grid (its launcher's own bound)."""
+    rows = problem.batch * problem.topk
+    return rows if rows <= problem.experts else _sort_blocks(problem, block_m)
+
+
+def _sort_block_scale(
+    topk_ids, topk_weight, problem, block_m, num_local_tokens, clear_output=None
+):
     """``moe_sorting(..., accumulate=False, output_aux=AUX_SORT_OPUS)`` for a
     row block other than 16, where that call always takes the Opus sort with
     its own kernel choice: the same buffers and the same sort launch, with the
-    workspace size asked once per shape."""
+    workspace size asked once per shape.
+
+    On gfx950 the 16-row block takes it too: below 4/3 routes per expert
+    ``moe_sorting`` would leave the Opus sort for a one-workgroup sort whose
+    time grows with the routed rows (640 routes on 512 experts: 90 us against
+    36 us for the Opus sort with one workgroup per expert).
+
+    ``clear_output``: the [batch, model_dim] output of a Down that adds its
+    routes with atomics; the sort launch zeroes it, as it does for CK."""
     device = topk_ids.device
     rows = problem.batch * problem.topk
-    blocks = (rows + problem.experts * block_m - problem.topk + block_m - 1) // block_m
+    blocks = _sort_blocks(problem, block_m)
     sorted_ids = torch.empty(blocks * block_m, dtype=torch.int32, device=device)
     sorted_weights = torch.empty(blocks * block_m, dtype=torch.float32, device=device)
     sorted_expert_ids = torch.empty(blocks, dtype=torch.int32, device=device)
@@ -464,8 +591,12 @@ def _sort_block_scale(topk_ids, topk_weight, problem, block_m, num_local_tokens)
         sorted_weights,
         sorted_expert_ids,
         num_valid_ids,
-        # No output buffer to clear: sorted_sum writes every output row.
-        torch.empty((0, 0), dtype=torch.bfloat16, device=device),
+        # No output buffer to clear when sorted_sum writes every output row.
+        (
+            torch.empty((0, 0), dtype=torch.bfloat16, device=device)
+            if clear_output is None
+            else clear_output
+        ),
         problem.experts,
         block_m,
         None,
@@ -536,10 +667,32 @@ def _run_prefill(
     swiglu_limit: float | None,
     doweight_stage1: bool = False,
 ):
+    # gfx950 rows tuned with "as": the Down adds its routes into the output
+    # the sort cleared. With a row count (num_local_tokens) the sort clears the
+    # rows below it and sorts their routes only; the Down zeroes the others, a
+    # row for each block of its grid, so the output is the routing sum's.
+    # Where the grid has fewer blocks than rows such a call keeps the sum.
+    atomic_sum = (
+        config.atomic_sum
+        and quant_type == QuantType.per_1x128
+        and expert_mask is None
+        and (
+            num_local_tokens is None
+            or _down_blocks(problem, config.BLOCK_M) >= problem.batch
+        )
+    )
+    atomic_clear_tail = atomic_sum and num_local_tokens is not None
+    cur_out = None
+    if atomic_sum:
+        cur_out = torch.empty(
+            [problem.batch, problem.model_dim],
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
     # Opus also returns each route's sorted row; merged repeated expert IDs get -1.
     if (
         quant_type == QuantType.per_1x128
-        and config.BLOCK_M != 16
+        and (config.BLOCK_M != 16 or get_gfx_runtime() == "gfx950")
         and expert_mask is None
     ):
         (
@@ -549,7 +702,7 @@ def _run_prefill(
             num_valid_ids,
             loc_ids,
         ) = _sort_block_scale(
-            topk_ids, topk_weight, problem, config.BLOCK_M, num_local_tokens
+            topk_ids, topk_weight, problem, config.BLOCK_M, num_local_tokens, cur_out
         )
     else:
         (
@@ -574,11 +727,12 @@ def _run_prefill(
             accumulate=False,
             output_aux=AUX_SORT_OPUS,
         )
-    cur_out = torch.empty(
-        [problem.batch, problem.model_dim],
-        dtype=hidden_states.dtype,
-        device=hidden_states.device,
-    )
+    if not atomic_sum:
+        cur_out = torch.empty(
+            [problem.batch, problem.model_dim],
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
     act_quant_type_str = problem.quant_type
     stream = current_stream_arg()
@@ -648,6 +802,8 @@ def _run_prefill(
         swiglu_limit=swiglu_limit,
         mul_routed_weight=doweight_stage1,
         fuse_quant=fuse_quant,
+        **({"nt_weight": True} if config.nt_gateup else {}),
+        **({"block_major": True} if config.gateup_block_major else {}),
     )
     task_num = int(sorted_expert_ids.shape[0])
     launch(
@@ -698,10 +854,14 @@ def _run_prefill(
         problem.model_dim
         + config.down_output_padding_bytes // hidden_states.element_size()
     )
-    gemm2_out = torch.empty(
-        [sorted_expert_ids.shape[0] * config.BLOCK_M, output_row_size],
-        dtype=hidden_states.dtype,
-        device=hidden_states.device,
+    gemm2_out = (
+        cur_out
+        if atomic_sum
+        else torch.empty(
+            [sorted_expert_ids.shape[0] * config.BLOCK_M, output_row_size],
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
     )
     down_kernel = _get_compiled_kernel.lazy(
         N=problem.model_dim,
@@ -718,6 +878,10 @@ def _run_prefill(
         down_path=config.down_path,
         down_output_padding_bytes=config.down_output_padding_bytes,
         down_n_split=_down_n_split(config, problem),
+        **({"nt_weight": True} if config.nt_down else {}),
+        **({"atomic_out": True} if atomic_sum else {}),
+        **({"atomic_clear_tail": True} if atomic_clear_tail else {}),
+        **({"block_major": True} if config.down_block_major else {}),
     )
     down_args = (
         down_in,
@@ -756,6 +920,8 @@ def _run_prefill(
     else:
         launch(down_kernel, stream, *down_args)
 
+    if atomic_sum:
+        return cur_out
     sorted_sum(
         problem.topk,
         problem.model_dim,
@@ -965,6 +1131,16 @@ def _run_decode(
     return cur_out
 
 
+def _is_gfx950_blockscale(weight_dtype, quant_type):
+    """A per_1x128 call with OCP float8_e4m3fn weights on gfx950, the one FP8
+    mode of this backend off gfx942 (whose FP8 is float8_e4m3fnuz)."""
+    return (
+        quant_type == QuantType.per_1x128
+        and weight_dtype == torch.float8_e4m3fn
+        and get_gfx_runtime() == "gfx950"
+    )
+
+
 def run_flydsl_moe_gfx942(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1029,6 +1205,9 @@ def run_flydsl_moe_gfx942(
         and quant_type
         in (QuantType.per_Token, QuantType.per_Tensor, QuantType.per_1x128)
     )
+    if _is_gfx950_blockscale(w1.dtype, quant_type):
+        # gfx950: OCP e4m3fn weights, block-scale configs only.
+        is_fp8 = not is_bf16 and w2.dtype == torch.float8_e4m3fn
     activation_str = _ACTIVATION_STR.get(activation)
     if (
         hidden_states.dtype != torch.bfloat16
@@ -1088,6 +1267,16 @@ def run_flydsl_moe_gfx942(
             doweight_stage1,
         )
     if problem.batch == 1 or config.use_batch1_algorithm:
+        if topk_ids.dtype != torch.int32 and _is_gfx950_blockscale(
+            w1.dtype, quant_type
+        ):
+            # gfx950: the batch-1 kernels read 32-bit ids and no moe_sorting
+            # runs ahead of them to reject another index type, as it does on
+            # the sorted paths and did for the CK pair these rows replaced.
+            raise RuntimeError(
+                "gfx942 FlyDSL whole-graph backend requires int32 topk_ids, "
+                f"got {topk_ids.dtype}"
+            )
         return _run_batch1(
             hidden_states,
             w1,
@@ -1165,13 +1354,18 @@ def run_flydsl_moe_gfx942_impl(
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support overriding block_size_m"
         )
-    if request.ksplit != 0:
+    # A gfx950 block-scale row keeps the split-K count its CK stage 1 was tuned
+    # with; these kernels have no split-K and run the row without it.
+    gfx950_blockscale = _is_gfx950_blockscale(request.w1.dtype, request.quant_type)
+    if request.ksplit != 0 and not gfx950_blockscale:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support split-K"
         )
     quant_dtype = (
         torch.bfloat16 if request.w1.dtype == torch.bfloat16 else torch.float8_e4m3fnuz
     )
+    if gfx950_blockscale:
+        quant_dtype = torch.float8_e4m3fn
     if request.q_dtype_a not in (None, quant_dtype):
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph activation dtype must match the weight mode"
