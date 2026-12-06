@@ -11,7 +11,3 @@ op_tests/triton_tests/attention/test_pa_decode_sparse.py::test_pa_decode_sparse_
 op_tests/triton_tests/attention/test_pa_decode_sparse.py::test_pa_decode_sparse_v4_unified_vs_2buff[True-64-136-128-32]
 op_tests/triton_tests/attention/test_pa_decode_sparse.py::test_pa_decode_sparse_with_extra[False-256-False-fp8-256-128-512-128-1]
 op_tests/triton_tests/attention/test_pa_decode_sparse.py::test_pa_decode_sparse_with_extra[False-256-True-fp8-8-128-512-16-128]
-
-# #7778: preshuffled split-K KeyError NUM_BUFFERS.
-op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4_preshuffle_splitk[1-10240-8192]
-op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4_preshuffle_splitk[64-8192-28672]
