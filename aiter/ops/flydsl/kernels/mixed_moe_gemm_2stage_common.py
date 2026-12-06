@@ -149,8 +149,33 @@ def compile_mixed_moe_gemm1_common(
     shared_expert_id: int | None = None,
     clamp_shared: bool = True,
     v2_output_layout: bool = False,
+    per_token: bool = False,
 ):
-    """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim]."""
+    """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim].
+
+    per_token: fp8 X x fp8 W with QuantType.per_Token scales instead of MX block
+    scales. arg_scale_x is fp32 [tokens] (one scale a token) and arg_scale_w fp32
+    [experts * 2 * inter_dim] (one scale a gate / up channel). The MFMA runs with
+    unit block scales and the gate / up sums are scaled before the activation.
+    """
+    per_token = bool(per_token)
+    if per_token:
+        if not (a_dtype == "fp8" and b_dtype == "fp8"):
+            raise ValueError("per_token stage1 requires a_dtype='fp8', b_dtype='fp8'")
+        if (
+            k_batch > 1
+            or gate_mode is not GateMode.SEPARATED
+            or enable_bias
+            or shared_expert_id is not None
+            or v2_output_layout
+            or str(out_dtype).strip().lower() not in ("bf16", "bfloat16")
+        ):
+            raise ValueError(
+                "per_token stage1 supports separated gate/up weights and bf16 output "
+                "only (no split-K, bias, shared expert or v2 output layout)"
+            )
+        # The block scale of X is the unit scale: reuse that path.
+        a_scale_one = True
     heterogeneous_b = shared_expert_id is not None
     if heterogeneous_b and shared_expert_id != experts - 1:
         raise ValueError(
@@ -276,6 +301,8 @@ def compile_mixed_moe_gemm1_common(
     as1_tag = "_as1" if a_scale_one else ""
     xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
     v2out_tag = "_v2out" if v2_output_layout else ""
+    if per_token:
+        v2out_tag += "_pt"
     # Keep the historical name for silu; swiglu/situv2 get distinct symbols so
     # they cannot alias. SiTUv2 beta values are runtime kernel arguments and
     # therefore must not be part of the on-disk symbol/cache identity.
@@ -628,7 +655,11 @@ def compile_mixed_moe_gemm1_common(
             c32 = 32
             kblk_w = k_in // c32
             mn_w = experts * (2 * inter_dim)
-            sw_nbytes_idx = mn_w * kblk_w
+            # per_token: fp32 [experts * 2 * inter_dim] and fp32 [tokens].
+            sw_nbytes_idx = mn_w * (4 if per_token else kblk_w)
+            pt_ax_rsrc = (
+                ptr_rsrc(arg_scale_x, fx.Int32(tokens_in * 4)) if per_token else None
+            )
             sw_nbytes_i32 = fx.Int32(sw_nbytes_idx)
             sw_rsrc = ptr_rsrc(arg_scale_w, sw_nbytes_i32)
             shared_scale_rows = ((2 * inter_dim + 255) // 256) * 256
@@ -685,6 +716,13 @@ def compile_mixed_moe_gemm1_common(
                 else:
                     weight_expert_off_idx = expert_off_idx
                     weight_scale_rsrc = sw_rsrc
+
+                def load_w_block_scale(rsrc, offset, **load_kwargs):
+                    if const_expr(per_token):
+                        # Unit e8m0 block scales (127 = 2^0); the fp32 channel
+                        # scales are applied before the activation.
+                        return fx.Int32(0x7F7F7F7F)
+                    return buffer_ops.buffer_load(rsrc, offset, **load_kwargs)
 
                 def mixed_b_mfma(
                     a128,
@@ -1061,7 +1099,7 @@ def compile_mixed_moe_gemm1_common(
                                 s = rearrange_a_scale(s)
                                 a_scale_tile.append(fx.Vector.from_elements([s], i32_t))
                         for ni in range_constexpr(num_acc_n_packed):
-                            gs = buffer_ops.buffer_load(
+                            gs = load_w_block_scale(
                                 weight_scale_rsrc,
                                 gate_scale_bases[ni] + k_off,
                                 vec_width=1,
@@ -1073,7 +1111,7 @@ def compile_mixed_moe_gemm1_common(
                             if const_expr(
                                 not mock_gate_only and not gate_up_interleave
                             ):
-                                us = buffer_ops.buffer_load(
+                                us = load_w_block_scale(
                                     weight_scale_rsrc,
                                     up_scale_bases[ni] + k_off,
                                     vec_width=1,
@@ -1555,7 +1593,7 @@ def compile_mixed_moe_gemm1_common(
                                         )
                                         new_as_list.append(rearrange_a_scale(raw_as))
                                 for gs_ni in range_constexpr(num_acc_n_packed):
-                                    gs_raw = buffer_ops.buffer_load(
+                                    gs_raw = load_w_block_scale(
                                         weight_scale_rsrc,
                                         gate_scale_bases[gs_ni] + ku_off,
                                         vec_width=1,
@@ -1565,7 +1603,7 @@ def compile_mixed_moe_gemm1_common(
                                     new_gs_list.append(rearrange_b_scale(gs_raw))
                                 if const_expr(not single_b_pipe):
                                     for us_ni in range_constexpr(num_acc_n_packed):
-                                        us_raw = buffer_ops.buffer_load(
+                                        us_raw = load_w_block_scale(
                                             weight_scale_rsrc,
                                             up_scale_bases[us_ni] + ku_off,
                                             vec_width=1,
@@ -2011,6 +2049,50 @@ def compile_mixed_moe_gemm1_common(
                                 su = su + uvs[g]
                             acc_up[ai] = su
                     # No trailing barrier: CShuffle's leading barrier already gates
+
+                if const_expr(per_token):
+                    # sum * (channel scale of W) * (scale of the row's token).
+                    for mi in range_constexpr(m_repeat):
+                        row_scales = []
+                        for ii in range_constexpr(4):
+                            sorted_row_pt = bx_m + mi * 16 + lane_div_16 * 4 + ii
+                            tid_pt = buffer_ops.buffer_load(
+                                sorted_rsrc, sorted_row_pt, vec_width=1, dtype=T.i32
+                            ) & fx.Int32(0xFFFFFF)
+                            # Padding rows carry no token: read token 0 (their
+                            # output row is never stored).
+                            tok_pt = (fx.Uint32(tid_pt) < fx.Uint32(tokens_i32)).select(
+                                tid_pt, fx.Int32(0)
+                            )
+                            row_scales.append(
+                                buffer_ops.buffer_load(
+                                    pt_ax_rsrc, tok_pt, vec_width=1, dtype=T.f32
+                                )
+                            )
+                        row_vec = fx.Vector.from_elements(row_scales, f32_t)
+                        for ni in range_constexpr(num_acc_n):
+                            aidx = mi * num_acc_n + ni
+                            bn = by_n + n_tile_base + (ni * 16) + lane_mod_16
+                            g_sc = buffer_ops.buffer_load(
+                                sw_rsrc, expert_off_idx + bn, vec_width=1, dtype=T.f32
+                            )
+                            acc_gate[aidx] = (
+                                acc_gate[aidx]
+                                * fx.Vector.from_elements([g_sc] * 4, f32_t)
+                                * row_vec
+                            )
+                            if const_expr(not mock_gate_only):
+                                u_sc = buffer_ops.buffer_load(
+                                    sw_rsrc,
+                                    expert_off_idx + inter_idx + bn,
+                                    vec_width=1,
+                                    dtype=T.f32,
+                                )
+                                acc_up[aidx] = (
+                                    acc_up[aidx]
+                                    * fx.Vector.from_elements([u_sc] * 4, f32_t)
+                                    * row_vec
+                                )
 
                 if const_expr(enable_bias and not is_splitk):
                     bias_up_vals = None

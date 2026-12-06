@@ -11,6 +11,7 @@ from aiter import dtypes
 from aiter.fused_moe import moe_sorting
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_kernels import (
+    flydsl_moe_stage1,
     flydsl_moe_stage2,
     get_flydsl_kernel_params,
 )
@@ -42,11 +43,100 @@ def test_pt_name_selects_per_token_scales():
     [
         "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_pt",  # fp4 x fp4
         "flydsl_moe2_afp8_wfp4_bf16_t32x128x256_atomic_pt",  # fp8 x fp4
-        "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_pt",  # a stage 1
+        "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_pt",  # an fp8 x fp4 stage 1
     ],
 )
 def test_pt_name_only_on_fp8_stage2(name):
     assert get_flydsl_kernel_params(name) is None
+
+
+def test_pt_name_on_separated_stage1():
+    params = get_flydsl_kernel_params("flydsl_moe1_afp8_wfp8_bf16_t32x64x256_pt")
+    assert params["per_token"] is True and params["stage"] == 1
+    assert params["gate_mode"] == "separated"
+    kw = get_flydsl_kernel_params(
+        "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w2_bnt0_kw2_pt"
+    )
+    assert kw["per_token"] is True and kw["k_wave"] == 2 and kw["b_nt"] == 0
+    # The separated form exists only as `_pt`.
+    assert get_flydsl_kernel_params("flydsl_moe1_afp8_wfp8_bf16_t32x64x256") is None
+    # Interleaved gate/up weights, split-K and fused-quant outputs have no `_pt`.
+    for name in (
+        "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_gui_pt",
+        "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_fp8_pt",
+    ):
+        assert get_flydsl_kernel_params(name) is None, name
+
+
+def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids):
+    """silu(X @ W_gate.T) * (X @ W_up.T) of each route, in fp32."""
+    a = a1.to(torch.float32) * a1_scale.view(-1, 1)
+    w = w1.to(torch.float32) * w1_scale.view(*w1.shape[:2], 1)
+    inter = w1.shape[1] // 2
+    out = torch.empty(a1.shape[0], topk_ids.shape[1], inter, device=a1.device)
+    for s in range(topk_ids.shape[1]):
+        y = torch.einsum("tk,tnk->tn", a, w[topk_ids[:, s].long()])
+        out[:, s] = torch.nn.functional.silu(y[:, :inter]) * y[:, inter:]
+    return out
+
+
+@_GFX950
+@pytest.mark.parametrize(
+    "token, model_dim, inter_dim, experts, topk, tile_m, tile_n, k_wave",
+    [
+        (5, 1024, 256, 16, 4, 32, 64, 1),
+        (37, 1024, 384, 16, 4, 32, 128, 1),  # partial last M tile, 128-aligned N
+        (160, 768, 256, 8, 3, 64, 128, 1),
+        (300, 1024, 512, 16, 4, 32, 64, 2),  # K split across waves
+    ],
+)
+def test_per_token_stage1_matches_reference(
+    token, model_dim, inter_dim, experts, topk, tile_m, tile_n, k_wave
+):
+    torch.manual_seed(0)
+    dev = "cuda"
+    a1_f = torch.randn(token, model_dim, device=dev)
+    a1_f *= torch.rand(token, 1, device=dev) * 8 + 0.05
+    w1_f = torch.randn(experts, 2 * inter_dim, model_dim, device=dev) / model_dim**0.5
+    w1_f *= torch.rand(experts, 2 * inter_dim, 1, device=dev) * 2 + 0.1
+    a1, a1_scale = aiter.pertoken_quant(a1_f, quant_dtype=dtypes.fp8)
+    w1, w1_scale = aiter.pertoken_quant(w1_f, quant_dtype=dtypes.fp8)
+    score = torch.randn(token, experts, device=dev)
+    topk_weights, topk_ids = torch.topk(torch.softmax(score, -1), topk, dim=-1)
+    topk_ids = topk_ids.to(dtypes.i32)
+    topk_weights = topk_weights.to(dtypes.fp32)
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
+        topk_ids, topk_weights, experts, model_dim, dtypes.bf16, tile_m
+    )
+    out = torch.zeros(token, topk, inter_dim, dtype=dtypes.bf16, device=dev)
+    flydsl_moe_stage1(
+        a=a1,
+        w1=shuffle_weight(w1, (16, 16)),
+        sorted_token_ids=sorted_ids,
+        sorted_expert_ids=sorted_expert_ids,
+        num_valid_ids=num_valid_ids,
+        out=out,
+        topk=topk,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=256,
+        a_dtype="fp8",
+        b_dtype="fp8",
+        out_dtype="bf16",
+        act="silu",
+        w1_scale=w1_scale,
+        a1_scale=a1_scale,
+        use_async_copy=True,
+        k_wave=k_wave,
+        per_token=True,
+    )
+    ref = _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids)
+    got = out.to(torch.float32)
+    assert torch.isfinite(got).all()
+    err = (got - ref).abs().max() / ref.abs().max()
+    assert err < 1e-2, f"max error {err:.3e} of the largest reference value"
+    cos = torch.nn.functional.cosine_similarity(got.flatten(), ref.flatten(), dim=0)
+    assert cos > 0.9999, f"cosine {cos:.6f}"
 
 
 def _reference(a2, a2_scale, w2, w2_scale, topk_ids, topk_weights):

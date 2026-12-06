@@ -4165,6 +4165,18 @@ def get_2stage_cfgs(
         and q_dtype_a == dtypes.fp8
         and q_dtype_w == dtypes.fp8
     )
+    is_flydsl1_pt = bool(
+        is_flydsl1
+        and (_get_flydsl_moe_kernels().get_flydsl_kernel_params(kernelName1) or {}).get(
+            "per_token"
+        )
+    )
+    if is_flydsl1 and is_flydsl1_pt != _is_pt_fp8:
+        raise ValueError(
+            f"[fused_moe] FlyDSL stage 1 {kernelName1!r} does not match the call's "
+            f"quantization ({q_type}, {q_dtype_a} x {q_dtype_w}): per_Token fp8 "
+            "needs a `_pt` afp8_wfp8 kernel and only that call can use one"
+        )
     if is_flydsl2 and is_flydsl2_pt != _is_pt_fp8:
         raise ValueError(
             f"[fused_moe] FlyDSL stage 2 {kernelName2!r} does not match the call's "

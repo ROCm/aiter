@@ -283,8 +283,10 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
     """Lookup kernel params by name.
 
     Strips ``_kw{N}`` / ``_fp4`` / ``_fp8`` / ``_sbm{N}`` suffixes transparently.
-    ``_pt`` on an afp8_wfp8 stage 2 selects QuantType.per_Token scales (fp32, one a
-    route and one an output channel) instead of MX block scales (``per_token``).
+    ``_pt`` on an afp8_wfp8 kernel selects QuantType.per_Token scales (fp32: one a
+    token or route and one an output channel) instead of MX block scales
+    (``per_token``); a stage 1 takes it only with separated gate/up weights, no
+    split-K and bf16 output.
     ``_sh{M}x{N}x{K}[kw{W}]`` gives the a16w4 shared-expert tile (``shared_tile_m/n/k``,
     ``shared_k_wave``). The kernel uses it only when the call gives shared weights.
     """
@@ -295,6 +297,9 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
     if m and m.group(0):
         base_name = name[: m.start()]
         params = _KERNEL_PARAMS.get(base_name)
+        if params is None and m.group("pt"):
+            # per_Token stage 1: the separated-weight form of an afp8_wfp8 kernel.
+            params = _PT_STAGE1_PARAMS.get(base_name)
         if params is not None:
             extra: dict = {}
             if m.group("kw") is not None:
@@ -307,9 +312,15 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
                 extra["sort_block_m"] = int(m.group("sbm"))
             if m.group("pt"):
                 if not (
-                    params.get("stage") == 2
-                    and params.get("a_dtype") == "fp8"
+                    params.get("a_dtype") == "fp8"
                     and params.get("b_dtype") == "fp8"
+                    and (
+                        params.get("stage") == 2
+                        or (
+                            params.get("gate_mode") == "separated"
+                            and not (m.group("fp4") or m.group("fp8"))
+                        )
+                    )
                 ):
                     return None
                 extra["per_token"] = True
@@ -930,8 +941,28 @@ def get_flydsl_stage2_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     return kernels
 
 
+def get_flydsl_stage1_kernels_pt() -> dict[str, dict]:
+    """{base name: params} of the per_Token fp8 stage 1 kernels (name = base + `_pt`).
+
+    QuantType.per_Token callers pass W1 in the plain shuffle_weight layout, gate
+    rows then up rows, so these are the afp8_wfp8 tiles with separated weights:
+    the registered `_gui` name without `_gui`. Split-K has no per_Token epilogue.
+    """
+    return {
+        name.replace("_gui", ""): {**params, "gate_mode": "separated"}
+        for name, params in get_flydsl_stage1_kernels("fp8", "fp8", "bf16").items()
+        if params.get("k_batch", 1) == 1
+    }
+
+
+# Looked up only for a `_pt` name, so the separated forms are not offered to
+# the MX (block scale) callers of the same tiles.
+_PT_STAGE1_PARAMS: dict[str, dict] = {}
+
+
 def _register_all_configs():
     """Pre-populate _KERNEL_PARAMS with all supported configs at import time."""
+    _PT_STAGE1_PARAMS.update(get_flydsl_stage1_kernels_pt())
     for a in ("fp8", "fp4", "fp16", "bf16"):
         for b in ("fp4",):
             for out in ("bf16", "f16"):
@@ -983,6 +1014,7 @@ def compile_flydsl_moe_stage1(
     k_wave: int = 1,
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
+    per_token: bool = False,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     if activation_bf16 and act != "silu_clamped":
@@ -1052,6 +1084,9 @@ def compile_flydsl_moe_stage1(
             xcd_swizzle=xcd_swizzle,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
+            # Only the per_Token kernels carry the key (cache entries of the
+            # others are unchanged).
+            **({"per_token": True} if per_token else {}),
         )
     else:
         raise ValueError(
@@ -1839,6 +1874,7 @@ def _flydsl_moe_stage1_impl(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    per_token: bool = False,
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -2220,6 +2256,37 @@ def _flydsl_moe_stage1_impl(
         "xcd_swizzle": xcd_swizzle,
         "k_wave": k_wave,
     }
+    if per_token:
+        # QuantType.per_Token: fp32 scales, one a token and one a gate / up
+        # channel of each expert; applied in the kernel before the activation.
+        if not (a_dtype == "fp8" and b_dtype == "fp8") or out_dtype != "bf16":
+            raise NotImplementedError(
+                "per_token stage1 is fp8 x fp8 with bf16 output, got "
+                f"{a_dtype} x {b_dtype} -> {out_dtype}"
+            )
+        if bias is not None or _is_splitk or gate_mode != "separated":
+            raise NotImplementedError(
+                "per_token stage1 supports neither bias, split-K nor interleaved weights"
+            )
+        if (
+            a1_scale is None
+            or a1_scale.dtype != torch.float32
+            or a1_scale.numel() != token_num
+        ):
+            raise ValueError(
+                "per_token stage1 needs a1_scale as fp32 with one value a token "
+                f"({token_num}), got {None if a1_scale is None else (a1_scale.dtype, tuple(a1_scale.shape))}"
+            )
+        if (
+            w1_scale is None
+            or w1_scale.dtype != torch.float32
+            or w1_scale.numel() != E * inter_dim * 2
+        ):
+            raise ValueError(
+                "per_token stage1 needs w1_scale as fp32 [experts, 2 * inter_dim], got "
+                f"{None if w1_scale is None else (w1_scale.dtype, tuple(w1_scale.shape))}"
+            )
+        compile_kwargs["per_token"] = True
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
@@ -2411,6 +2478,7 @@ def flydsl_moe_stage1(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    per_token: bool = False,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -2475,6 +2543,7 @@ def flydsl_moe_stage1(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        per_token=per_token,
     )
 
 

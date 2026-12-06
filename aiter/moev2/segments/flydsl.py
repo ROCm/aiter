@@ -286,6 +286,8 @@ def _flydsl_stage1_wrapper(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=moe_kernels.a16w4_shared_tile_from_params(parsed),
+        # Only a `_pt` name passes the key, so other kernels' calls are unchanged.
+        **({"per_token": True} if parsed.get("per_token") else {}),
     )
 
 
