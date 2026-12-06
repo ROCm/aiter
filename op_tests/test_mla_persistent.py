@@ -1990,6 +1990,112 @@ def test_mla_v1_0_kv_tail():
     )
 
 
+def test_mla_xcd_wave_cap():
+    # gfx950's XCD planner re-cuts a plan that spills past one wave of works
+    # (AITER_MLA_XCD_WAVE_CAP, on by default). 128 heads, qlen 2, ctx 8192,
+    # batch 11 spills: decode must match the reference with the cap on and
+    # off, the two plans must differ (so this cell keeps covering the re-cut),
+    # and the same inputs decoded under both plans must agree row by row (2% of
+    # the row's largest value, 4% in fp8): they differ only in where the KV is
+    # split, so a lost or doubled fragment (6% or more) shows.
+    if get_gfx() != "gfx950":
+        return
+    nhead, qlen, ctx_len, batch_size = 128, 2, 8192, 11
+    cu_num = torch.cuda.get_device_properties(0).multi_processor_count
+    # test_mla's split budget at 128 heads
+    max_split = min((cu_num + batch_size - 1) // batch_size, 32)
+    qo_indptr = torch.arange(batch_size + 1, dtype=torch.int) * qlen
+    kv_indptr = torch.arange(batch_size + 1, dtype=torch.int) * ctx_len
+    last_page_lens = torch.ones(batch_size, dtype=torch.int)
+    kv_indices = torch.randperm(batch_size * ctx_len, dtype=torch.int)
+    one = torch.ones(1, dtype=torch.float)
+    saved = os.environ.get("AITER_MLA_XCD_WAVE_CAP")
+    try:
+        for dtype in (dtypes.bf16, dtypes.fp8):
+            kv = torch.randn(batch_size * ctx_len, 1, 1, 576).to(dtype)
+            q = torch.randn(batch_size * qlen, nhead, 576).to(dtype)
+            scales = {} if dtype == dtypes.bf16 else {"q_scale": one, "kv_scale": one}
+            plans, outs = {}, {}
+            for cap in ("1", "0"):
+                os.environ["AITER_MLA_XCD_WAVE_CAP"] = cap
+                meta = _make_mla_metadata(
+                    qo_indptr,
+                    kv_indptr,
+                    last_page_lens,
+                    nhead,
+                    1,
+                    dtype,
+                    dtype,
+                    1,
+                    qlen,
+                    qlen,
+                    max_split,
+                )
+                works = int(meta["work_indptr"][-1].item())
+                plans[cap] = meta["work_info_set"][:works].cpu()
+                outs[cap] = torch.empty(
+                    batch_size * qlen, nhead, 512, dtype=torch.bfloat16
+                )
+                aiter.mla.mla_decode_fwd(
+                    q,
+                    kv,
+                    outs[cap],
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    last_page_lens,
+                    qlen,
+                    sm_scale=576**-0.5,
+                    causal=True,
+                    **scales,
+                    **meta,
+                )
+                ret = test_mla(
+                    ctx_lens=ctx_len,
+                    batch_size=batch_size,
+                    nhead=nhead,
+                    kv_lora_rank=512,
+                    qk_nope_head_dim=512,
+                    qk_rope_head_dim=64,
+                    v_head_dim=512,
+                    dtype=dtype,
+                    kvtype=dtype,
+                    page_size=1,
+                    varlen=False,
+                    decode_qlen=qlen,
+                    max_split_per_batch=32,
+                    non_persistent_mode=False,
+                    paged_layout="LEGACY",
+                    scale_dim=16,
+                    return_lse=False,
+                    causal=True,
+                )
+                assert ret["decode:err"] <= 0.05, (
+                    f"{dtype} with AITER_MLA_XCD_WAVE_CAP={cap}: decode mismatches "
+                    f"the reference on {ret['decode:err']:.1%} of outputs"
+                )
+            assert not torch.equal(plans["1"], plans["0"]), (
+                f"{dtype}: batch {batch_size} is no longer re-cut by the wave cap; "
+                "pick a cell whose plan spills past one wave"
+            )
+            on, off = outs["1"].float(), outs["0"].float()
+            ratio = (on - off).abs().amax(-1) / off.abs().amax(-1)
+            aiter.logger.info(
+                f"{dtype} wave cap: rows on vs off within {ratio.max():.4f}"
+            )
+            # measured on MI355X: bf16 0.008, fp8 0.017 (fp8 P rounds per split)
+            bad = ~(ratio <= (0.02 if dtype == dtypes.bf16 else 0.04))  # NaN fails
+            assert not bad.any(), (
+                f"{dtype}: {int(bad.sum())} (query, head) rows differ between the "
+                "re-cut and the uncut plan by more than accumulation order"
+            )
+    finally:
+        if saved is None:
+            os.environ.pop("AITER_MLA_XCD_WAVE_CAP", None)
+        else:
+            os.environ["AITER_MLA_XCD_WAVE_CAP"] = saved
+
+
 def check_fp8_gqa16_multi_tile_batch(
     decode_qlen: int, persistent: bool = True, return_lse: bool = False
 ) -> None:
@@ -2531,6 +2637,8 @@ def main():
     test_mla_v1_0_kv_tail()
     aiter.logger.info("v1_0 KV tail end-to-end: passed")
     if get_gfx() == "gfx950":
+        test_mla_xcd_wave_cap()
+        aiter.logger.info("XCD wave cap re-cut on and off: passed")
         check_fp8_gqa16_multi_tile_batch(1)
         check_fp8_gqa16_multi_tile_batch(1, return_lse=True)
         aiter.logger.info("fp8 gqa16 qlen 1 multi-tile batch: passed")
