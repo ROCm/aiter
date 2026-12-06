@@ -603,6 +603,22 @@ def _compile_stage1(
                 _acquire_fence()
             gpu.barrier()
 
+        def _peer_map_load(dest, index):
+            """Read slot ``index`` of GPU ``dest``'s expert_tile_map with a system load.
+
+            Another source GPU publishes a group's slot while this CTA may already
+            hold its cache line from an earlier batch: the slots of one expert are
+            adjacent and a hot expert's groups are resolved over several batches.
+            With L1S, the map_ready spin ends in ``buffer_inv sc0``, and on gfx950 a
+            plain load after it can still return the line's previous value, i.e.
+            last forward's group base. The system load does not use that line.
+            """
+            return fx.Int32(
+                _pl32(
+                    _peer_addr(dest, "expert_tile_map") + fx.Int64(index) * fx.Int64(4)
+                )
+            )
+
         def peer_local_addr(name, peer):
             # RX/credit/request arrays omit this node; their full allocation
             # stride includes all peers and both parities.
@@ -1444,14 +1460,7 @@ def _compile_stage1(
                                 + fx.Int64(m) * 8,
                                 generation,
                             )
-                            ph = buffer_ops.buffer_load(
-                                buffer_ops.create_buffer_resource_from_addr(
-                                    _peer_addr(dest, "expert_tile_map")
-                                ),
-                                m,
-                                vec_width=1,
-                                dtype=T.i32,
-                            )
+                            ph = _peer_map_load(dest, m)
                         _gb_st(
                             mo_j * fx.Int32(LOCAL_EXPERTS) + fx.Int32(_GB_PH) + mo_e,
                             ph,
@@ -1472,14 +1481,10 @@ def _compile_stage1(
                     - fx.Int32(1)
                 ) // fx.Int32(GROUP_ROWS)
                 if (g_row > g_0) & (g_row < g_end):
-                    pbase = buffer_ops.buffer_load(
-                        buffer_ops.create_buffer_resource_from_addr(
-                            _peer_addr(dest, "expert_tile_map")
-                        ),
+                    pbase = _peer_map_load(
+                        dest,
                         (le + fx.Int32(_EO)) * fx.Int32(max_tiles_per_expert)
                         + g_row * fx.Int32(G),
-                        vec_width=1,
-                        dtype=T.i32,
                     )
                 grow = (pbase + (row_slot // fx.Int32(BM)) % fx.Int32(G)) * fx.Int32(
                     BM
@@ -1565,14 +1570,10 @@ def _compile_stage1(
                             _gb_ld(fx.Int32(_GB_PH + LOCAL_EXPERTS) + tx),
                         )
                         if (tr_group > tr_g0) & (tr_group < tr_g1):
-                            tr_ph = buffer_ops.buffer_load(
-                                buffer_ops.create_buffer_resource_from_addr(
-                                    _peer_addr(dest, "expert_tile_map")
-                                ),
+                            tr_ph = _peer_map_load(
+                                dest,
                                 (tx + fx.Int32(_EO)) * fx.Int32(max_tiles_per_expert)
                                 + tr_group * fx.Int32(G),
-                                vec_width=1,
-                                dtype=T.i32,
                             )
                         tr_old = fx.Int32(
                             comm.atomic_add_system(
