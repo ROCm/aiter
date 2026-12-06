@@ -45,8 +45,20 @@ logger = AiterTritonLogger()
 _TILT_LOGIT_UNIT = math.log2(math.e) * 128.0 / 65535.0
 # The weights P * W are e4m3 and P reaches the e4m3 max, so |W| has to stay under about 1.
 _TILT_W_MAX = 0.5
-# Headroom under the e4m3 max for B, so its rounding cannot overflow.
-_TILT_B_HEADROOM = 400.0 / 448.0
+# Either e4m3 flavor: OCP float8_e4m3fn (gfx950) or float8_e4m3fnuz (gfx942).
+_E4M3_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+
+
+def _tilt_b_headroom(dtype: torch.dtype) -> float:
+    """The fraction of an e4m3 max that B codes fill: 1.5 top-binade steps under it.
+
+    That is 400 / 448 for float8_e4m3fn and 216 / 240 for float8_e4m3fnuz.
+    """
+    info = torch.finfo(dtype)
+    step = 2.0 ** math.floor(math.log2(info.max)) * info.eps
+    return 1.0 - 1.5 * step / info.max
+
+
 # The widest KV tile any Sol row reads K scales in, whole tiles at a time, so every plane's scale
 # rows run zeroed to a multiple of this: E8M0 0 is 2^-127, while stray bytes reach inf.
 _TILT_SCALE_ROW_TILE = 128
@@ -422,7 +434,7 @@ def sol_tilt_factors(
         softmax_scale / kv_tile,
         _TILT_W_MAX,
         fmax,
-        _TILT_B_HEADROOM,
+        _tilt_b_headroom(k.dtype),
         BLOCK=1024,
     )
 
@@ -447,13 +459,13 @@ def _tilt_factors(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """fp32 (rank, batch, blocks, heads, d) a and b planes, zero past the full blocks, and their peaks.
 
-    k and v are each float8_e4m3fn, int8 or bfloat16; unless both are fp8 the kernel takes them
-    to bf16, which holds all three exactly.
+    k and v are each e4m3 (either flavor), int8 or bfloat16; unless both are one fp8
+    dtype the kernel takes them to bf16, which holds all of them exactly.
     """
     batch, seqlen_k, heads, d = k.shape
     for name, x in (("k", k), ("v", v)):
         _check_unit_stride(name, x)
-        if x.dtype not in (torch.float8_e4m3fn, torch.int8, torch.bfloat16):
+        if x.dtype not in _E4M3_DTYPES + (torch.int8, torch.bfloat16):
             raise ValueError(
                 f"the tilt's factors take fp8, int8 or bf16 {name}, got {x.dtype}"
             )
@@ -479,7 +491,7 @@ def _tilt_factors(
     if full:
         gain = block_gain if block_gain is not None else planes_a
         gain_strides = block_gain.stride() if block_gain is not None else (0, 0, 0)
-        to_bf16 = not (k.dtype == v.dtype == torch.float8_e4m3fn)
+        to_bf16 = not (k.dtype == v.dtype and k.dtype in _E4M3_DTYPES)
         num_warps, waves_per_eu = _factor_launch(to_bf16, kv_tile)
         _sol_tilt_factor_kernel[(full, heads, batch)](
             k,
@@ -705,6 +717,12 @@ def sol_tilt_planes(
 
     units = torch.empty(4, dtype=torch.float32, device=dev)
     k_codes = k_format in ("e4m3", "int8")
+    for fmt, name, x in ((k_format, "mean_k", mean_k), (v_format, "mean_v", mean_v)):
+        if fmt == "e4m3" and x.dtype not in _E4M3_DTYPES:
+            raise ValueError(f"an e4m3 plane needs an e4m3 {name}, got {x.dtype}")
+    # The code planes fill the range of the e4m3 flavor they are stored in.
+    a_fmax = torch.finfo(mean_k.dtype).max if k_format == "e4m3" else 127.0
+    b_dtype = mean_v.dtype if v_format == "e4m3" else torch.float8_e4m3fn
     _sol_tilt_unit_kernel[(1,)](
         _as_descale(q_descale, "q", dev),
         _as_descale(k_descale if not k_mx else 1.0, "k", dev),
@@ -714,8 +732,8 @@ def sol_tilt_planes(
         units,
         q_multiplier,
         softmax_scale / kv_tile,
-        127.0 if k_format == "int8" else torch.finfo(torch.float8_e4m3fn).max,
-        torch.finfo(torch.float8_e4m3fn).max * _TILT_B_HEADROOM,
+        a_fmax,
+        torch.finfo(b_dtype).max * _tilt_b_headroom(b_dtype),
         A_CODES=k_codes,
         B_CODES=v_format == "e4m3",
         BLOCK=1024,
@@ -809,13 +827,14 @@ def sol_tilt_valu_params(
 ) -> torch.Tensor:
     """The device parameter block a code-score kernel reads its tilt from.
 
-    For the rows whose score GEMM multiplies per-tensor Q and A codes: i8fp8, and F8F6, whose FP6-P
-    V planes are block-scaled; and the packed MX rows (F6F6, F6F4, MXFP4), whose score MFMA decodes
-    Q and A itself, at unit descales. planes is sol_tilt_planes for the same descales. Dword 0 holds
-    the value GEMM's E8M0 shift as a signed byte in bits 8..15, dword 1 the f32 multiplier taking the
-    q . A product to the weight score, at most _TILT_W_MAX in magnitude, and dword 2 on the row's
-    other plane strides in bytes, at most three (the V and V-scale planes, then MXFP4's K-scale
-    planes). Pass it as sol_tilt's shift tensor.
+    For the rows whose score GEMM multiplies per-tensor Q and A codes: i8fp8, gfx942's
+    fp8, and F8F6, whose FP6-P V planes are block-scaled; and the packed MX rows (F6F6,
+    F6F4, MXFP4), whose score MFMA decodes Q and A itself, at unit descales. planes is
+    sol_tilt_planes for the same descales. Dword 0 holds the value GEMM's E8M0 shift as
+    a signed byte in bits 8..15, dword 1 the f32 multiplier taking the q . A product to
+    the weight score, at most _TILT_W_MAX in magnitude, and dword 2 on the row's other
+    plane strides in bytes, at most three (the V and V-scale planes, then MXFP4's
+    K-scale planes). Pass it as sol_tilt's shift tensor.
     """
     if len(strides) > 3:
         raise ValueError(
