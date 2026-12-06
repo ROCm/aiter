@@ -36,7 +36,7 @@ import pytest
 from aiter.ops.flydsl.aot_launch import _ATTR, bind_aot
 
 ROOT = Path(__file__).resolve().parents[1]
-QUANTS = ("no", "per_tensor")
+QUANTS = ("no", "per_tensor", "int8")
 CACHES = (
     "aiter.ops.flydsl.fused_moe_gfx942:_get_compiled_kernel.aot_cache",
     "aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.moe_reduce:_SORTED_SUM_AOT_CACHE",

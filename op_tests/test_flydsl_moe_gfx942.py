@@ -70,6 +70,8 @@ QUANTS = {
     "no": QuantType.No,
     "per_tensor": QuantType.per_Tensor,
     "ptpc": QuantType.per_Token,
+    # int8 weights and activations, one scale per expert and per activation tensor.
+    "int8": QuantType.per_Tensor,
 }
 ACTIVATIONS = {
     "silu": ActivationType.Silu,
@@ -282,6 +284,8 @@ def test_config_strings():
         "16_16_16_True_True:default:0",
         "16_16_16_False_True:1x4_64x256:128",
         "64_128_64_False_True:default:0",
+        "64_128_128_True:1x4_ktiled:128",
+        "16_128_64_False:1x4_ktiled:0",
     ):
         try:
             Config.from_string(invalid)
@@ -302,6 +306,28 @@ def test_config_strings():
         assert not m32.unsupported_reason(
             _Problem(2048, 513, 768, 2560, 2560, 384, 11, quant)
         )
+    # The K-tiled Down path has no inter_dim limit and takes per-tensor weights.
+    ktiled = Config.from_string("64_128_128_True:1x4_ktiled:0")
+    wide = _Problem(512, 8, 8192, 6144, 6144, 4096, 2, "per_tensor")
+    assert ktiled.unsupported_reason(wide) is None
+    assert ktiled.unsupported_reason(dataclasses.replace(wide, quant_type="ptpc"))
+    assert ktiled.unsupported_reason(_Problem(512, 8, 640, 2560, 2560, 320, 2, ""))
+    # int8 weights run on no other path.
+    int8 = dataclasses.replace(wide, int8_weights=True)
+    assert ktiled.unsupported_reason(int8) is None
+    for config in (
+        "16_16_16_False",
+        "16_16_16_False_True",
+        "16_128_64_False",
+        "64_128_128_True:default:0",
+        "64_128_128_True:1x4_64x256:128",
+        "64_128_128_True:8x1_compact:128",
+    ):
+        for batch in (1, 2, 512):
+            reason = Config.from_string(config).unsupported_reason(
+                dataclasses.replace(int8, batch=batch)
+            )
+            assert reason and "int8" in reason, (config, batch)
     batch1 = _Problem(1, 8, 256, 512, 512, 128, 2, "no")
     assert Config.from_string("16_16_16_False").unsupported_reason(batch1) is None
     for tile in ("32_16_16_False", "16_16_32_False", "16_128_64_False"):
@@ -533,8 +559,8 @@ def test_replaced_row_dispatch():
     live = df[tags == ""].set_index(keys)
     live = live[live["kernelName1"].astype(str).str.startswith(f"impl__{IMPL}__")]
     pairs = live.join(replaced, rsuffix="_replaced", how="inner")
-    # 245 BF16 and 165 per-tensor FP8 rows are moved.
-    assert len(pairs) >= 410, len(pairs)
+    # 245 BF16, 165 per-tensor FP8 rows and the per-tensor int8 row are moved.
+    assert len(pairs) >= 411, len(pairs)
     # A FlyDSL row that replaced nothing: its calls keep the default heuristics.
     alone = live[~live.index.isin(replaced.index)]
     assert len(alone), "no gfx942 FlyDSL row without a replaced row"
@@ -542,7 +568,7 @@ def test_replaced_row_dispatch():
     def resolve(row_key, staged=False, **kwargs):
         (_, _, token, model_dim, inter_dim, expert, topk, act, dtype, q_dtype_a,
          q_dtype_w, q_type, use_g1u1, doweight) = row_key  # fmt: skip
-        dt = {str(d): d for d in (dtypes.bf16, dtypes.fp8)}
+        dt = {str(d): d for d in (dtypes.bf16, dtypes.fp8, dtypes.i8)}
         args = (
             int(token), int(model_dim), int(inter_dim), int(expert), int(topk),
             dt[dtype], dt[q_dtype_a], dt[q_dtype_w],
@@ -619,28 +645,99 @@ def test_replaced_row_dispatch():
             get_2stage_cfgs.cache_clear()
 
 
+def test_int8_dispatch():
+    """The tuned int8 per_Tensor row resolves to the FlyDSL backend, also with
+    a row count (the ASM / CK path cannot run that call) and with its own
+    block_size_M, and aiter.moev2 accepts it. A call the backend cannot run
+    gets the ASM stage 1 and CK stage 2 the row replaced, as on main."""
+    name = make_fused_moe_impl_kernel_name(IMPL, "64_256_256_True:1x4_ktiled:0")
+    replaced = (
+        "_ZN5aiter49fmoe_stage1_bf16_pertokenInt8_g1u1_64x128_2tg_pf3E",
+        (
+            "moe_ck2stages_gemm2_256x64x128x256_1x4_MulABScaleExpertWeight_v3"
+            "_Nswizzle0_Quant1_MulRoutedWeight1_I8_I8_B16"
+        ),
+        64,
+    )
+    args = (
+        512, 6144, 4096, 8, 2, dtypes.bf16, dtypes.i8, dtypes.i8,
+        QuantType.per_Tensor, True, ActivationType.Silu, False, 0, 0,
+    )  # fmt: skip
+    with patch("aiter.fused_moe.cfg_2stages", None), patch(
+        "aiter.fused_moe.get_cu_num", return_value=80
+    ), patch(
+        # Returns the chosen kernel name in place of its implementation.
+        "aiter.fused_moe.resolve_fused_moe_impl",
+        lambda name: name if name.startswith("impl__") else None,
+    ):
+        get_2stage_cfgs.cache_clear()
+        try:
+            for call in (
+                {},
+                {"has_num_local_tokens": True},
+                {"block_size_M": 64},
+            ):
+                assert get_2stage_cfgs(*args, **call).full_impl == name, call
+            for call in (
+                {"is_ep": True},
+                {"block_size_M": 128},
+                {"has_activation_scales": True},
+                {"has_stage2_scatter": True},
+                {"has_stage1_bias": True},
+                {"input_dtype": dtypes.fp8},
+            ):
+                metadata = get_2stage_cfgs(*args, **call)
+                assert stage_names(metadata) == replaced, call
+            staged = fused_moe_module._staged_2stage_cfgs(*args)
+            assert stage_names(staged) == replaced
+            # A clamped SiLU is the replaced row's call, which no int8 kernel
+            # clamps: it raises as on main.
+            try:
+                get_2stage_cfgs(*args, swiglu_limit=10.0)
+            except NotImplementedError:
+                pass
+            else:
+                raise AssertionError("an int8 row took a clamped SiLU")
+        finally:
+            get_2stage_cfgs.cache_clear()
+    problem = MoeProblem.from_legacy_key(*args, arch="gfx942", cu_num=80)
+    row = tuned.lookup(problem)
+    assert str(row["kernelName1"]) == name
+    segment = WholeGraph()
+    assert segment.accepts(problem) and segment.check_row(problem, row, name) is None
+
+
 def test_quant_per_tensor():
     """The per-tensor quantization of the prefill path against torch: the scale
-    bit for bit, and codes that dequantize to the input within one FP8 step,
-    for one workgroup and many, with and without a row count."""
-    dtype = dtypes.fp8
-    fmax = torch.finfo(dtype).max
+    bit for bit, and codes that dequantize to the input within one step, for
+    one workgroup and many, with and without a row count. int8 codes truncate
+    toward zero as torch's do."""
     torch.manual_seed(0)
-    for rows, cols, magnitude in (
-        (1, 2048, 1.0),
-        (7, 4096, 30.0),
-        (513, 320, 1e-3),
-        (2048, 7168, 2.0),
-        (5, 8, 0.0),
+    for dtype, (rows, cols, magnitude) in itertools.product(
+        (dtypes.fp8, dtypes.i8),
+        (
+            (1, 2048, 1.0),
+            (7, 4096, 30.0),
+            (513, 320, 1e-3),
+            (2048, 7168, 2.0),
+            (5, 8, 0.0),
+        ),
     ):
+        fmax = 127 if dtype == dtypes.i8 else torch.finfo(dtype).max
         x = (torch.randn(rows, cols) * magnitude).to(dtypes.bf16)
         for num_rows in (None, torch.tensor([max(1, rows // 2)], dtype=torch.int32)):
             valid = x if num_rows is None else x[: int(num_rows)]
             expected = valid.float().abs().amax().reshape(1) / fmax
             codes, scale = _quant_per_tensor(x, quant_dtype=dtype, num_rows=num_rows)
-            assert torch.equal(scale, expected), (rows, cols, magnitude)
-            error = (codes[: valid.shape[0]].float() * scale - valid.float()).abs()
+            assert torch.equal(scale, expected), (dtype, rows, cols, magnitude)
+            codes = codes[: valid.shape[0]]
+            error = (codes.float() * scale - valid.float()).abs()
             assert bool((error <= valid.float().abs() / 16 + scale).all())
+            if dtype == dtypes.i8 and magnitude:
+                # The reciprocal scale can move a value across an integer.
+                torch_codes = (valid.float() / scale).to(dtypes.i8)
+                assert int((codes.int() - torch_codes.int()).abs().max()) <= 1
+                assert float((codes != torch_codes).float().mean()) < 1e-3
 
 
 def route(hidden, experts, topk, routing):
@@ -670,11 +767,12 @@ def route(hidden, experts, topk, routing):
 
 
 def behind_nan_expert(tensor):
-    """The tensor stored after a NaN expert, so reading expert -1 shows up."""
+    """The tensor stored after a NaN expert (the largest code for int8), so
+    reading expert -1 shows up."""
     if tensor is None:
         return None
     storage = torch.empty((tensor.shape[0] + 1, *tensor.shape[1:]), dtype=tensor.dtype)
-    storage[0].fill_(float("nan"))
+    storage[0].fill_(float("nan") if tensor.is_floating_point() else 127)
     view = storage[1:].copy_(tensor)
     if hasattr(tensor, "is_shuffled"):
         view.is_shuffled = tensor.is_shuffled
@@ -704,6 +802,8 @@ def make_case(
     torch.manual_seed(0)
     q_type, act_type = QUANTS[quant], ACTIVATIONS[activation]
     q_dtype = None if q_type == QuantType.No else dtypes.fp8
+    if quant == "int8":
+        q_dtype = dtypes.i8
     torch_quant = aiter.get_torch_quant(q_type)
 
     def quantize_activation(x):
@@ -967,12 +1067,16 @@ def shipped_rows():
     quants = {"No": "no", "per_Tensor": "per_tensor", "per_Token": "ptpc"}
     rows = set()
     for _, row in df.iterrows():
+        quant = quants[str(row["q_type"]).split(".")[-1]]
+        if str(row["q_dtype_w"]) == "torch.int8":
+            assert quant == "per_tensor"
+            quant = "int8"
         shape = (
             int(row["model_dim"]),
             int(row["inter_dim"]),
             int(row["expert"]),
             int(row["topk"]),
-            quants[str(row["q_type"]).split(".")[-1]],
+            quant,
             str(row["act_type"]).split(".")[-1].lower(),
         )
         config = str(row["kernelName1"]).split("__", 2)[2]
@@ -1147,6 +1251,49 @@ EDGE_CASES = [
             (2048, 320, "ptpc", "random", "64_128_256_True:1x4_64x256:128"),
         )
     ),
+    # int8 weights and activations: the tuned row's shape at the ends of its
+    # token bucket, then -1 pad rows, merged padding routes and a row count.
+    *(
+        (token, 6144, 4096, 8, 2, "int8", "silu", "random", config)
+        for token in (257, 511)
+        for config in ("64_256_256_True:1x4_ktiled:0",)
+    ),
+    *(
+        (2048, 2560, 512, 513, 11, "int8", "silu", routing, config)
+        for routing in ("pad_rows", "padding", "local_tokens")
+        for config in ("64_128_128_True:1x4_ktiled:0",)
+    ),
+    # int8 with GELU, the routing weight applied by Gate/Up and a 32-row tile.
+    (
+        2048,
+        2560,
+        512,
+        513,
+        11,
+        "int8",
+        "gelu",
+        "random",
+        "32_128_256_True:1x4_ktiled:0",
+        None,
+        True,
+    ),
+    # int8 with SwiGLU, which a call reaches through the act_type-agnostic table.
+    (
+        2048,
+        2560,
+        512,
+        513,
+        11,
+        "int8",
+        "swiglu",
+        "random",
+        "64_128_128_True:1x4_ktiled:0",
+    ),
+    # FP8 per-tensor weights on the K-tiled Down path, against the default one.
+    *(
+        (2048, 2560, 512, 513, 11, "per_tensor", "silu", "random", config)
+        for config in ("64_128_128_True:1x4_ktiled:0", "64_128_128_True:default:0")
+    ),
     # doweight_stage1 with -1 pad rows and with num_local_tokens: the batch-1
     # Gate/Up reads the routing weights and the row count from separate arguments.
     *(
@@ -1252,6 +1399,65 @@ def test_id_and_weight_dtypes():
         check_output(reference, impl(wide), f"{config} int64 ids, FP64 weights")
 
 
+def test_int8_graph_replay():
+    """int8 weights captured in a CUDA graph: the replay matches the reference
+    and the eager call bit for bit, and follows inputs changed in place, so
+    both activation scales are computed inside the graph."""
+    config = "64_128_128_True:1x4_ktiled:0"
+    request, reference, _ = make_case(
+        300, 1024, 512, 16, 4, "int8", "silu", "random", True
+    )
+    impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_output = impl(request)
+    graph.replay()
+    check_output(reference, graph_output, f"{config} int8 graph replay")
+    assert torch.equal(impl(request), graph_output)
+    first, hidden = graph_output.clone(), request.hidden_states.clone()
+    try:
+        request.hidden_states.copy_(hidden.flip(0) * 3)
+        graph.replay()
+        assert not torch.equal(graph_output, first)
+        assert torch.equal(impl(request), graph_output)
+    finally:
+        request.hidden_states.copy_(hidden)
+
+
+def test_int8_unsupported_paths():
+    """int8 weights are refused, not miscomputed, by the batch-1, decode and
+    other prefill Down paths, and with a quantization other than per_Tensor."""
+    request, _, _ = make_case(16, 1024, 512, 16, 4, "int8", "silu", "random", True)
+
+    def refused(request, config, reason):
+        impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+        try:
+            impl(request)
+        except RuntimeError as error:
+            assert reason in str(error), (config, error)
+            return
+        raise AssertionError(f"{config} ran int8 weights")
+
+    for config in (
+        "16_16_16_False",
+        "16_16_16_False_True",
+        "16_128_64_False",
+        "64_128_128_True:default:0",
+        "64_128_128_True:1x4_64x256:128",
+        "64_128_128_True:8x1_compact:128",
+    ):
+        for token in (1, 16):
+            rows = dataclasses.replace(
+                request,
+                hidden_states=request.hidden_states[:token],
+                topk_weight=request.topk_weight[:token],
+                topk_ids=request.topk_ids[:token],
+            )
+            refused(rows, config, "int8 weights require")
+    per_token = dataclasses.replace(request, quant_type=QuantType.per_Token)
+    refused(per_token, "64_128_128_True:1x4_ktiled:0", "Unsupported input")
+
+
 def main():
     if get_gfx() != "gfx942":
         aiter.logger.warning(
@@ -1277,10 +1483,13 @@ def main():
     test_gelu_doweight_dispatch()
     test_replaced_row_dispatch()
     test_dp_shared_expert_replaced_rows()
+    test_int8_dispatch()
     test_quant_per_tensor()
     test_doweight_first_use_in_graph_capture()
     test_replaced_row_calls()
     test_id_and_weight_dtypes()
+    test_int8_graph_replay()
+    test_int8_unsupported_paths()
     summarize(
         "Compact task table",
         [
