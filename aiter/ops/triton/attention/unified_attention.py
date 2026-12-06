@@ -590,6 +590,81 @@ def _gfx12_prefill_fill(params: _UAParams, prgms: int, block_q: int):
     )
 
 
+# gfx942: a short prefill chunk over a long context (a follow-up turn of a few
+# hundred tokens on a 50k context) at head size 512 runs on the 2d kernel as one
+# program per query block and KV head over the whole context: 44-152 programs
+# on 304 CUs, 8-38% of the FP8 peak (32 q / 4 KV heads, MI300X). The 3d kernel
+# splits each program's KV range into segments, at the 2d kernel's long-chunk
+# tile (BLOCK_M 128, TILE_SIZE 32, one wave per SIMD). The split comes from a
+# cost model: a call takes ceil(programs x segments / CUs) rounds, each of
+# ceil(tiles / segments) + _GFX942_CHUNK_SEGMENT_OVERHEAD tile times (the
+# partials' write and the reduce). Chunks under _GFX942_CHUNK_MAX_Q query tokens
+# on a context of at least _GFX942_CHUNK_MIN_CONTEXT_RATIO x their length take
+# the cheapest split; a longer chunk only when its 2d grid leaves over a quarter
+# of the CUs idle in its last wave and a split is cheaper than the 2d grid. The
+# fp32 partials stay within _GFX942_CHUNK_MAX_PARTIAL_ROWS tokens x segments.
+# The tile fits the 64 KB of LDS with FP8 q and KV only: a BF16 query block of
+# 128 x 512 alone needs 128 KB, so a BF16 call keeps the 2d kernel.
+# Short (speculative-decode verify) queries, up to _GFX942_CHUNK_MIN_ROWS query
+# rows per KV head, are not chunks and keep their route.
+_GFX942_CHUNK_CONFIG = dict(BLOCK_M=128, num_warps=4, num_stages=1, waves_per_eu=1)
+_GFX942_CHUNK_TILE_SIZE = 32
+_GFX942_CHUNK_MIN_ROWS = 64
+_GFX942_CHUNK_MAX_Q = 1024
+_GFX942_CHUNK_MIN_CONTEXT_RATIO = 4
+_GFX942_CHUNK_MIN_WAVE_FILL = 0.75
+_GFX942_CHUNK_SEGMENT_OVERHEAD = 14  # tiles
+_GFX942_CHUNK_SEGMENTS = (2, 4, 8, 16, 32)
+_GFX942_CHUNK_MIN_TILES_PER_SEGMENT = 16
+_GFX942_CHUNK_MAX_PARTIAL_ROWS = 4096
+
+
+def _gfx942_chunk_segments(params: _UAParams) -> int:
+    """KV segments of a gfx942 head-512 prefill call on the 3d kernel; 0 keeps
+    the 2d kernel."""
+    if (
+        DEVICE_ARCH != "gfx942"
+        or params.head_size < 512
+        or params.q_dtype != e4m3_dtype
+        or params.kv_cache_dtype != e4m3_dtype
+        or params.all_decode
+        or params.shuffled_kv_cache
+        or params.sliding_window > 0
+        or params.use_qq_bias
+        or params.max_seqlen_q * params.num_queries_per_kv <= _GFX942_CHUNK_MIN_ROWS
+        or params.max_seqlen_k < _GFX942_CHUNK_MIN_CONTEXT_RATIO * params.max_seqlen_q
+    ):
+        return 0
+    block_q = _GFX942_CHUNK_CONFIG["BLOCK_M"] // params.num_queries_per_kv
+    # query blocks of the call (exact for one sequence, the launch's bound otherwise)
+    prgms = (
+        triton.cdiv(params.num_tokens, block_q) + params.num_seqs - 1
+    ) * params.num_kv_heads
+    tiles = triton.cdiv(params.max_seqlen_k, _GFX942_CHUNK_TILE_SIZE)
+
+    def cost(segments):
+        rounds = triton.cdiv(prgms * segments, params.num_sms)
+        return rounds * (triton.cdiv(tiles, segments) + _GFX942_CHUNK_SEGMENT_OVERHEAD)
+
+    if params.max_seqlen_q >= _GFX942_CHUNK_MAX_Q:
+        rounds = triton.cdiv(prgms, params.num_sms)
+        if prgms >= _GFX942_CHUNK_MIN_WAVE_FILL * rounds * params.num_sms:
+            return 0
+        best, best_cost = 0, rounds * tiles
+    else:
+        best, best_cost = 0, None
+    for segments in _GFX942_CHUNK_SEGMENTS:
+        if (
+            params.num_tokens * segments > _GFX942_CHUNK_MAX_PARTIAL_ROWS
+            or tiles < segments * _GFX942_CHUNK_MIN_TILES_PER_SEGMENT
+        ):
+            break
+        c = cost(segments)
+        if best_cost is None or c < best_cost:
+            best, best_cost = segments, c
+    return best
+
+
 def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     # if IS_DEVICE_ARCH_GFX12, use 3D for decode, and for short (spec-decode verify)
     # queries while their rows are too few to fill the 2D grid; 2D otherwise, unless
@@ -642,6 +717,9 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     # (a single segment simply drops the split axis) and the rest the 2d one.
     if backend == "gluon" and _gfx950_gluon_supported(params):
         return not _gfx950_split_grid(params)
+
+    if _gfx942_chunk_segments(params):
+        return False
 
     if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
         return True
@@ -923,9 +1001,16 @@ def unified_attention(
         split_params = params
         if use_gluon_3d and DEVICE_ARCH == "gfx950":
             split_params = _gfx950_split_params(params)
-        config = get_unified_attention_config(
-            "kv_split", split_params, backend="gluon" if use_gluon_3d else "triton"
-        )
+        chunk_segments = 0 if use_gluon_3d else _gfx942_chunk_segments(params)
+        if chunk_segments:
+            config = {
+                "NUM_SEGMENTS": chunk_segments,
+                "TILE_SIZE": _GFX942_CHUNK_TILE_SIZE,
+            }
+        else:
+            config = get_unified_attention_config(
+                "kv_split", split_params, backend="gluon" if use_gluon_3d else "triton"
+            )
         NUM_SEGMENTS, TILE_SIZE = _split_launch_config(config)
         if (
             use_gluon_3d
@@ -1327,6 +1412,9 @@ def _unified_attention_3d_triton(
 ):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_3d", params, backend="triton")
+    if _gfx942_chunk_segments(params):
+        # a short prefill chunk takes the 2d kernel's long-chunk tile
+        config = dict(_GFX942_CHUNK_CONFIG)
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
