@@ -12,7 +12,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl.moe_kernels import flydsl_moe_topids_to_rows
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -199,6 +199,134 @@ def test_tp_route_capacity_rejects_invalid_experts():
             tp_route_bucket_capacity(experts)
 
 
+@benchmark()
+def test_grouped_tp_slot_outputs(tokens):
+    """Exercise the public unweighted-slot mode and the default weighted sum.
+
+    TP4 Muse uses H=4096, I=1024 and top-8. Eight distinct local experts
+    suffice to check every slot in every permutation without a full checkpoint.
+    """
+    from aiter import ActivationType, QuantType
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_gemm_gfx1250_a8w4
+    from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
+
+    device = "cuda"
+    experts, hidden, intermediate, topk = 8, 4096, 1024, 8
+    token = torch.arange(tokens, device=device)
+    expert = torch.arange(experts, device=device)[:, None]
+    column = torch.arange(hidden, device=device)[None, :]
+    # In E2M1, low nibble 2 represents +1 and 10 represents -1.
+    # Only X[:, 0], X[:, 32] and intermediate[:, 0] enter the contractions.
+    # Those two input columns have independent MX blocks and exact powers of two.
+    gate_up = torch.zeros(
+        (experts, 2 * intermediate, hidden // 2), device=device, dtype=torch.uint8
+    )
+    gate_up[:, :intermediate, 0] = 2
+    gate_up[:, intermediate:, 16] = 2
+    down = torch.zeros(
+        (experts, hidden, intermediate // 2), device=device, dtype=torch.uint8
+    )
+    positive = ((column >> expert) & 1) == 0
+    down[:, :, 0] = torch.where(positive, 2, 10).to(torch.uint8)
+    exponent = (expert + column // 8) % 3 - 1
+    scale1 = torch.full(
+        (experts * 2 * intermediate, hidden // 32),
+        127,
+        dtype=torch.uint8,
+        device=device,
+    )
+    scale2 = (
+        (127 + exponent)
+        .to(torch.uint8)
+        .reshape(-1, 1)
+        .expand(-1, intermediate // 32)
+        .contiguous()
+    )
+    w1 = moe_shuffle_weight(gate_up, experts, is_guinterleave=True, gate_up=True)
+    w2 = moe_shuffle_weight(down, experts, is_guinterleave=True, gate_up=False)
+    s1 = moe_shuffle_scale(scale1, experts, is_guinterleave=True, gate_up=True)
+    s2 = moe_shuffle_scale(scale2, experts, is_guinterleave=True, gate_up=False)
+
+    x = torch.zeros((tokens, hidden), device=device, dtype=dtypes.bf16)
+    x[:, 0] = 32
+    x[:, 32] = torch.exp2((token % 4).float() - 1)
+    ids = (
+        (3 * torch.arange(topk, device=device)[None, :] + token[:, None]) % experts
+    ).int()
+    weights = (
+        (2.0 ** torch.arange(topk, device=device).float() / 256)
+        .expand(tokens, -1)
+        .contiguous()
+    )
+    # SiLU(32) rounds to exactly 32 in BF16. Each expert's down projection
+    # signs and scales its first intermediate channel differently.
+    pattern = torch.where(positive, 1.0, -1.0) * torch.exp2(exponent.float())
+    expected = (32 * x[:, 32].float()[:, None, None] * pattern[ids.long()]).to(
+        dtypes.bf16
+    )
+    options = {
+        "E": experts,
+        "model_dim": hidden,
+        "inter_dim": intermediate,
+        "dtype": dtypes.bf16,
+        "activation": ActivationType.Silu,
+        "quant_type": QuantType.per_1x32,
+        "q_dtype_a": dtypes.fp4x2,
+        "q_dtype_w": dtypes.fp4x2,
+        "isG1U1": True,
+        "doweight_stage1": False,
+        "w1_scale": s1,
+        "w2_scale": s2,
+        "expert_mask": None,
+        "hidden_pad": 0,
+        "intermediate_pad": 0,
+        "bias1": None,
+        "bias2": None,
+    }
+
+    def launch(**kwargs):
+        return grouped_gemm_gfx1250_a8w4(x, w1, w2, weights, ids, **options, **kwargs)
+
+    refs = {
+        "slots": expected.reshape(-1, hidden),
+        "default": (expected.float() * weights[:, :, None]).sum(1).to(dtypes.bf16),
+    }
+    candidates = {"slots": lambda: launch(return_slots=True), "default": launch}
+    flops = 6 * tokens * topk * hidden * intermediate
+    ret = {"gfx": get_gfx_runtime()}
+    for name, fn in candidates.items():
+        output, us = run_perftest(fn, num_warmup=2, num_iters=5)
+        assert output.shape == refs[name].shape
+        err = checkAllclose(
+            refs[name].float(), output.float(), rtol=0, atol=0, msg=name
+        )
+        assert err == 0, (name, err)
+        nbytes = sum(
+            t.numel() * t.element_size()
+            for t in (w1, w2, s1, s2, x, ids, weights, output)
+        )
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+
+    # A token count needs the EP route remapper, which drops the padded tail.
+    count = torch.tensor([tokens], dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="ordinary TP dispatch"):
+        launch(return_slots=True, num_local_tokens=count)
+    return ret
+
+
+test_grouped_tp_slot_outputs.__test__ = False
+
+
+@pytest.mark.parametrize("tokens", [1, 17, 64])
+def test_grouped_tp_slot_contract(tokens):
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
+        pytest.skip("requires the gfx1250 grouped MoE backend")
+    test_grouped_tp_slot_outputs(tokens)
+
+
 def main():
     if get_gfx() not in ("gfx942", "gfx950", "gfx1250"):
         aiter.logger.warning("MoE route rows unsupported on %s; skipping", get_gfx())
@@ -225,6 +353,13 @@ def main():
     aiter.logger.info(
         "MoE route rows:\n%s", pd.DataFrame(rows).to_markdown(index=False)
     )
+
+    if get_gfx_runtime() == "gfx1250":
+        slot_results = [test_grouped_tp_slot_outputs(tokens) for tokens in args.batch]
+        aiter.logger.info(
+            "Grouped TP expert slots:\n%s",
+            pd.DataFrame(slot_results).to_markdown(index=False),
+        )
 
 
 if __name__ == "__main__":
