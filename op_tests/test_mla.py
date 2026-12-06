@@ -180,8 +180,8 @@ def check_fp8_gqa16_multi_tile_output() -> None:
     one = torch.ones(1, dtype=torch.float)
     q = (torch.randn((1, nhead, qk_head_dim)) * 3).to(dtypes.fp8)
     kv_buffer = torch.randn((num_kv, qk_head_dim)).to(dtypes.fp8)
-    flush = torch.zeros(64 << 20)
     out = torch.empty((1, nhead, kv_lora_rank), dtype=torch.bfloat16)
+    flush = torch.zeros(64 << 20)
     num_bad = 0
     for kv_len in range(257, 385):
         kv_indices = torch.randperm(num_kv)[:kv_len].int()
@@ -206,6 +206,84 @@ def check_fp8_gqa16_multi_tile_output() -> None:
         err = (out[0].float() - ref).abs().max() / ref.abs().max()
         num_bad += int(err > 0.05)
     assert num_bad == 0, f"{num_bad} of 128 rows wrong after a cache flush"
+
+
+def check_fp8_gqa16_tail_block_lds_race() -> None:
+    """gfx950 fp8 gqa16 decode, batch 128 with 428 KV tokens (3 tiles and a tail).
+
+    The two tail blocks read the row maxima from LDS and write P over the same
+    bytes with no barrier between them. A kernel with that race returns
+    different bits for the same input from one launch to the next, so no
+    reference is needed: five launches of one input must agree bit for bit.
+
+    Two shapes, because the two tail blocks are reached by different tile
+    counts:
+
+    - 428 KV tokens, one split: three full tiles plus a tail, which reaches the
+      P write at 0x62A0. This is the cheap reproducer.
+    - 300 KV tokens, one split: two full tiles plus a tail, which reaches the
+      other P write at 0x5E78.
+
+    The budget is high on purpose: the unfixed object gave 85 differing requests
+    in 60,000 launches on one day and only 2 in 30,000 on another, so a short run
+    would pass by luck. Each case stops at its first difference, so a failing
+    object exits early and a clean one pays the full budget.
+    """
+    nhead, kv_lora_rank, qk_head_dim, num_kv = 16, 512, 576, 65536
+    sm_scale = 1.0 / 16
+    one = torch.ones(1, dtype=torch.float)
+    bs = 128
+    runs = 5
+    rounds = 15000
+    kv_buffer = torch.randn((num_kv, qk_head_dim)).to(dtypes.fp8)
+    kv_indptr = torch.arange(bs + 1, dtype=torch.int)
+    kv_last_page_lens = torch.ones(bs, dtype=torch.int)
+
+    def tile_count_case(kv_len: int, rounds: int, label: str) -> None:
+        """Launches of one input compared bit for bit, stopping at the first difference."""
+        events = 0
+        for _ in range(rounds):
+            q = (torch.randn((bs, nhead, qk_head_dim)) * 3).to(dtypes.fp8)
+            kv_indices = torch.randperm(num_kv)[: bs * kv_len].int()
+            outs = []
+            for _ in range(runs):
+                out = torch.empty((bs, nhead, kv_lora_rank), dtype=torch.bfloat16)
+                aiter.mla.mla_decode_fwd(
+                    q,
+                    kv_buffer.view(-1, 1, 1, qk_head_dim),
+                    out,
+                    kv_indptr,
+                    kv_indptr * kv_len,
+                    kv_indices,
+                    kv_last_page_lens,
+                    1,
+                    sm_scale=sm_scale,
+                    q_scale=one,
+                    kv_scale=one,
+                    num_kv_splits=1,
+                    num_kv_splits_indptr=kv_indptr,
+                )
+                outs.append(out)
+            bits = torch.stack([o.view(torch.int16) for o in outs])
+            differs = (bits != bits[0]).any(-1).any(-1)
+            events += int(differs.any(0).sum())
+            if events:
+                break
+        assert events == 0, (
+            f"{events} requests changed between launches of the same input, "
+            f"LDS race in the tail blocks, {label}"
+        )
+
+    # 428 tokens is three full 128-token tiles plus a tail: the 0x62A0 block.
+    tile_count_case(428, rounds, "428 KV tokens, one split")
+    # 300 tokens is two full tiles plus a tail: the 0x5E78 block.
+    tile_count_case(300, rounds, "300 KV tokens, one split")
+
+    # Not covered here: 2 splits with return_lse=True. An early probe of mine
+    # reported that shape changing between launches, but the probe passed an
+    # arange split indptr, which declares one split per request while asking for
+    # two. With the get_meta_param indptr there were no differing requests in
+    # 15,000 launches on either object, so there is nothing to guard.
 
 
 def cal_diff(
@@ -1521,6 +1599,7 @@ def main():
         aiter.logger.info("bf16 gqa32 short-KV multi-split merge: passed")
     if get_gfx() == "gfx950":
         check_fp8_gqa16_multi_tile_output()
+        check_fp8_gqa16_tail_block_lds_race()
         aiter.logger.info("fp8 gqa16 multi-tile decode: passed")
         check_merges_only_written_splits(dtypes.fp8, nhead=16, tile=128)
         aiter.logger.info("fp8 gqa16 short-KV multi-split merge: passed")
