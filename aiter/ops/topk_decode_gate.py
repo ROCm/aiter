@@ -328,11 +328,13 @@ def decode_backend_for_shape(
     max_row_len: int | None = None,
     *,
     width: int | None = None,
+    arch: str | None = None,
 ) -> str:
     """The backend for this call's shape, before the FlyDSL tensor contract.
 
     `width` is the plane width packed rows stand for, and defaults to the
-    logits' own. `topk.decode_backend_for_call` adds the tensor contract.
+    logits' own. `arch` is the GPU the kernel is built for, and defaults to
+    `get_gfx_runtime()`. `topk.decode_backend_for_call` adds the tensor contract.
     """
     if (
         _FLYDSL_TOPK_DECODE_DISABLED
@@ -343,7 +345,7 @@ def decode_backend_for_shape(
 
     width = logits.shape[1] if width is None else width
     return _decode_backend(
-        get_gfx_runtime(),
+        arch or get_gfx_runtime(),
         get_cu_num_device(logits.device.index),
         stable,
         width,
