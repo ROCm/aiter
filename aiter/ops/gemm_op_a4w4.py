@@ -3,6 +3,7 @@
 
 import functools
 import importlib.util
+import math
 import re
 
 import pandas as pd
@@ -21,13 +22,15 @@ from ..ops.gemm_op_common import get_padded_m
 from ..utility import dtypes
 
 _FLYDSL_AVAILABLE = importlib.util.find_spec("flydsl") is not None
+# Tuned kernelName prefixes served by the gfx950 preshuffle adapter, never CK/ASM.
+_A4W4_PRESHUFFLE_PREFIXES = ("triton_", "flydsl_", "opus_")
 
 
 def _a4w4_fallback_config(row):
     # Optional CSV columns retain the old choice for unsupported calls / padded M.
     name = row.get("fallbackKernelName", "")
     name = name if isinstance(name, str) and name != "0" else ""
-    if name.startswith(("triton_", "flydsl_")):
+    if name.startswith(_A4W4_PRESHUFFLE_PREFIXES):
         raise ValueError("A4W4 fallbackKernelName must select CK or ASM")
     split = row.get("fallbackSplitK", 0)
     return {"kernelName": name, "splitK": 0 if pd.isna(split) else int(split)}
@@ -342,13 +345,86 @@ def gemm_a4w4_fake(
     return torch.empty((*A.shape[:-1], n), dtype=dtype, device=A.device)
 
 
-def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
+# gfx950 OPUS MXFP4 kernels: tuned rows whose kernelName is an OPUS a4w4 instance
+# name launch through opus_gemm (its C++ launcher checks shapes and scales again).
+
+
+@functools.cache
+def _opus_a4w4_kid(name, gfx, cu_num):
+    from csrc.opus_gemm.opus_gemm_common import get_registry
+
+    for kid, inst in get_registry("a4w4", gfx, cu_num).items():
+        if inst.name == name:
+            return kid, inst
+    raise ValueError(f"Invalid tuned OPUS a4w4 kernel {name!r}")
+
+
+def _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k=0):
+    m, n, k = math.prod(A.shape[:-1]), B.shape[0], A.shape[-1] * 2
+    # Decline (-> CK/ASM fallback) what the OPUS launcher would reject, like the
+    # triton_/flydsl_ branch below: e8m0_shuffle scales are 2D, K/32 wide and
+    # padded to whole 32-row blocks.
+    if not (
+        out.dtype == dtypes.bf16
+        and m > 0
+        and n > 0
+        and k > 0
+        and n % 16 == 0
+        and k % 256 == 0
+        and B.ndim == 2
+        and B.shape[-1] * 2 == k
+        and all(
+            t.is_contiguous() and t.element_size() == 1
+            for t in (A, B, A_scale, B_scale)
+        )
+        and A_scale.ndim == 2
+        and B_scale.ndim == 2
+        and A_scale.shape[-1] == k // 32
+        and B_scale.shape[-1] == k // 32
+        and A_scale.shape[0] % 32 == 0
+        and B_scale.shape[0] % 32 == 0
+        and A_scale.shape[0] >= m
+        and B_scale.shape[0] >= n
+    ):
+        return None
+    from .opus._arch import _device_arch_and_cu
+
+    # The row was looked up for (get_gfx(), get_cu_num()); decline when A lives
+    # on a device the row was not tuned for.
+    gfx, cu_num = _device_arch_and_cu(A.device)
+    if (gfx, cu_num) != (get_gfx(), get_cu_num()):
+        return None
+    kid, inst = _opus_a4w4_kid(name, gfx, cu_num)
+    # A row tuned at a padded M also serves the smaller M that pad up to it; a
+    # no-bounds-check (nob) tile only fits whole tiles, so run its bounded twin.
+    if inst.co_variant == "nob" and (m % inst.B_M or n % inst.B_N):
+        kid, _ = _opus_a4w4_kid(name.removesuffix("_nob"), gfx, cu_num)
+    from .opus import opus_gemm
+
+    # out is padded to 32 rows; the kernel writes the first m.
+    opus_gemm(
+        A.view(m, -1).view(dtypes.fp4x2),
+        B.view(dtypes.fp4x2),
+        out[:m],
+        kid=kid,
+        family="a4w4",
+        layout="bpreshuffle",
+        x_scale=A_scale,
+        w_scale=B_scale,
+        split_k=split_k,
+    )
+    return out[:m].view(*A.shape[:-1], n)
+
+
+def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name, split_k=0):
     """CSV/tuner adapter for gfx950 MXFP4 with default shuffled 1x32 scales.
 
     Only views change; no quantization or layout conversion. None means the
     call is unsupported. Compilation and kernel errors propagate.
     """
     name = str(kernel_name)
+    if name.startswith("opus_"):
+        return _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k)
     if name.startswith("triton_"):
         params = dict(_parse_triton_a4w4_kernel(name))
         output_dtype = dtypes.bf16
@@ -463,9 +539,11 @@ def gemm_a4w4(
             "gemm_a4w4 returns one plain-dtype tensor; use gemm_a4w4o8 (mxfp8) "
             "for low-precision output"
         )
-    m = A.numel() // A.shape[-1]
+    m = math.prod(A.shape[:-1])
     n = B.shape[0]
     k = A.shape[-1] * 2
+    if k == 0:
+        raise ValueError(f"gemm_a4w4 needs K > 0, got A {tuple(A.shape)}")
     gfx_arch = get_gfx()
     if gfx_arch in ["gfx1250", "gfx1250-strict"]:
         # FlyDSL serves plain MXFP4 with row-major A and a bf16 output; the rest is asm.
@@ -514,7 +592,7 @@ def gemm_a4w4(
         )
     ck_config = get_GEMM_config(m, n, k)
     if ck_config is not None and str(ck_config["kernelName"]).startswith(
-        ("triton_", "flydsl_")
+        _A4W4_PRESHUFFLE_PREFIXES
     ):
         if (
             gfx_arch == "gfx950"
@@ -526,8 +604,16 @@ def gemm_a4w4(
             and alpha in (None, 1.0)
             and beta in (None, 0.0)
         ):
+            # OPUS rows store the launcher split_k (0 = the kid's own default).
+            split_k = ck_config.get("splitK", 0)
             result = _gemm_a4w4_preshuffle(
-                A, B, A_scale, B_scale, out, ck_config["kernelName"]
+                A,
+                B,
+                A_scale,
+                B_scale,
+                out,
+                ck_config["kernelName"],
+                0 if pd.isna(split_k) else int(split_k),
             )
             if result is not None:
                 return result
