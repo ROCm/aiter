@@ -60,6 +60,14 @@ try:
 except:  # noqa: E722
     _unified_attention_kernel_gfx950 = None
 
+# gfx942
+try:
+    from aiter.ops.triton._gluon_kernels.gfx942.attention.unified_attention_verify import (
+        kernel_unified_attention_verify_gfx942 as _unified_attention_kernel_verify_gfx942,
+    )
+except:  # noqa: E722
+    _unified_attention_kernel_verify_gfx942 = None
+
 # Max NUM_SEGMENTS the gluon reduce holds in-thread; larger split counts fall back to the Triton reduce_segments.
 _GLUON_REDUCE_MAX_SEGMENTS = 8
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
@@ -643,6 +651,9 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     if backend == "gluon" and _gfx950_gluon_supported(params):
         return not _gfx950_split_grid(params)
 
+    if _gfx942_verify_segments(params):
+        return False
+
     if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
         return True
 
@@ -923,10 +934,15 @@ def unified_attention(
         split_params = params
         if use_gluon_3d and DEVICE_ARCH == "gfx950":
             split_params = _gfx950_split_params(params)
-        config = get_unified_attention_config(
-            "kv_split", split_params, backend="gluon" if use_gluon_3d else "triton"
-        )
-        NUM_SEGMENTS, TILE_SIZE = _split_launch_config(config)
+        verify_segments = 0 if use_gluon_3d else _gfx942_verify_segments(params)
+        if verify_segments:
+            config = {}
+            NUM_SEGMENTS, TILE_SIZE = verify_segments, _GFX942_VERIFY_TILE
+        else:
+            config = get_unified_attention_config(
+                "kv_split", split_params, backend="gluon" if use_gluon_3d else "triton"
+            )
+            NUM_SEGMENTS, TILE_SIZE = _split_launch_config(config)
         if (
             use_gluon_3d
             and IS_DEVICE_ARCH_GFX12
@@ -997,6 +1013,10 @@ def unified_attention(
                 )
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
+        elif verify_segments:
+            _unified_attention_3d_gfx942_verify(
+                params, segm_output, segm_max, segm_expsum, NUM_SEGMENTS
+            )
         else:
             _unified_attention_3d_triton(
                 params,
@@ -1222,6 +1242,123 @@ def is_reduce_split_rebalance_gluon_available(
         and d % 32 == 0
         and triton.next_power_of_2(NUM_SEGMENTS) == NUM_SEGMENTS
     )
+
+
+# gfx942: a speculative-decode verify call (1 + K query tokens per sequence) at
+# head size 512 runs on the 2d kernel, one program per query block and KV head
+# over the whole context, without a KV split. With FP8 q and KV and up to
+# _GFX942_VERIFY_BLOCK_M query rows per KV head (Gemma 4 31B's global layers: 32 q
+# / 4 KV heads, 6 tokens, 48 rows) such a call now takes the split-KV path on a
+# Gluon kernel that holds a KV head's rows in one program, so each KV tile is read
+# once per segment, at two programs per CU (MI300X, batch 32 on 1.27M keys: 66.6%
+# of the HBM read peak, 1.36x the Triton 3d kernel on the same split). The split is
+# the kv_split entry's for the launch's programs, one per sequence and KV head,
+# each counted twice for its rows; a call it leaves at one segment keeps the 2d
+# kernel.
+_GFX942_VERIFY_BLOCK_M = 64
+_GFX942_VERIFY_TILE = 32
+_GFX942_VERIFY_NUM_WARPS = 4
+
+
+def _gfx942_verify_segments(params: _UAParams) -> int:
+    """KV segments of a verify call the gfx942 Gluon verify kernel takes; 0
+    keeps its route."""
+    if not (
+        DEVICE_ARCH == "gfx942"
+        and _unified_attention_kernel_verify_gfx942 is not None
+        and not params.all_decode
+        and params.max_seqlen_q * params.num_queries_per_kv <= _GFX942_VERIFY_BLOCK_M
+        and _GFX942_VERIFY_BLOCK_M % params.num_queries_per_kv == 0
+        and params.head_size == 512
+        and params.head_size_v == 512
+        and params.q_dtype == e4m3_dtype
+        and params.kv_cache_dtype == e4m3_dtype
+        and params.v_cache_dtype == e4m3_dtype
+        and not params.shuffled_kv_cache
+        and params.sliding_window <= 0
+        and params.softcap == 0
+        and not params.use_alibi_slopes
+        and not params.use_qq_bias
+        and params.sinks is None
+        and params.output_scale is None
+        and params.q_descale is not None
+        and params.k_descale is not None
+        and params.v_descale is not None
+        and params.block_size % _GFX942_VERIFY_TILE == 0
+        and params.q.stride(2) == 1
+        and params.k.stride(3) == 1
+        and params.v.stride(3) == 1
+        # Q is addressed by 32-bit buffer offsets
+        and params.q.shape[0] * params.q.stride(0) < 2**31
+    ):
+        return 0
+    split_params = params._replace(
+        num_2d_prgms=2 * params.num_seqs * params.num_kv_heads
+    )
+    config = get_unified_attention_config("kv_split", split_params, backend="triton")
+    num_segments = int(config["NUM_SEGMENTS"])
+    return num_segments if num_segments > 1 else 0
+
+
+def _unified_attention_3d_gfx942_verify(
+    params: _UAParams,
+    segm_output,
+    segm_max,
+    segm_expsum,
+    NUM_SEGMENTS,
+):
+    """One program per (segment, KV head, sequence) on the gfx942 Gluon verify
+    kernel, its partials for reduce_segments (NUM_SEGMENTS > 1)."""
+    if params.num_seqs == 0:
+        return
+    q, k, v = params.q, params.k, params.v
+    grid = (NUM_SEGMENTS * params.num_kv_heads * params.num_seqs,)
+    _unified_attention_kernel_verify_gfx942[grid](
+        segm_output,
+        segm_max,
+        segm_expsum,
+        q,
+        k,
+        v,
+        params.block_table,
+        params.seqused_k,
+        params.cu_seqlens_q,
+        params.softmax_scale,
+        params.q_descale,
+        params.k_descale,
+        params.v_descale,
+        params.num_seqs,
+        params.block_table.stride(0),
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        NUM_QH=params.num_query_heads,
+        NUM_KVH=params.num_kv_heads,
+        NUM_QPK=params.num_queries_per_kv,
+        HEAD=params.head_size,
+        BLOCK_SIZE=params.block_size,
+        BLOCK_M=_GFX942_VERIFY_BLOCK_M,
+        TILE=_GFX942_VERIFY_TILE,
+        NUM_SEGMENTS=NUM_SEGMENTS,
+        NUM_WARPS=_GFX942_VERIFY_NUM_WARPS,
+        SEQS_P2=triton.next_power_of_2(params.num_seqs),
+        num_warps=_GFX942_VERIFY_NUM_WARPS,
+        waves_per_eu=2,
+    )
+
+
+def _unified_attention_2d_triton(params: _UAParams):
+    if params.shuffled_kv_cache and (
+        params.q_dtype == e4m3_dtype and params.kv_cache_dtype == e4m3_dtype
+    ):
+        assert (
+            params.block_size >= 32
+        ), "For A8W8 Unified Attention with pre-shuffled KV cache, only block_size >= 32 is supported"
 
 
 def _reject_nvfp4_kv_on_triton(params: _UAParams):
