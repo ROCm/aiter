@@ -3,8 +3,9 @@
 # on gpt-oss shapes (64/8 heads, head 64, sinks), BF16 KV on page 64 and FP8 x FP8 on
 # page 128, across the 2D/3D gate, the launch-config switch, page and tile edges and
 # mixed batches with decode and verify rows; the BF16 KV split (segment counts, sinks
-# on and off, ragged batches), the fixed reference's online rerun, and the single
-# short BF16 chunk taken from the 3D kernel.
+# on and off, ragged batches), the fixed reference's online rerun, the single
+# short BF16 chunk taken from the 3D kernel, and both BF16 P converts (rounded, and
+# truncated with AITER_UA2D_GFX942_BF16_P_TRUNC) on 100-120k-token contexts.
 import pytest
 import torch
 
@@ -152,8 +153,9 @@ def _rms(x):
 def _bf16_close(out, ref, tref, sel, rms_ratio=1.5):
     """BF16 against the online-softmax kernels: by the distance of both to the fp32
     reference, not element by element. The gfx942 loop takes P against a fixed
-    reference and truncates it to BF16 (its mean bias taken back), where the online
-    loop's top key has P = 1 exactly: rows concentrated on a few keys keep up to
+    reference and rounds it to BF16 (or truncates it, its mean bias taken back),
+    where the online loop's top key has P = 1 exactly: rows concentrated on a few
+    keys keep up to
     ~1.4x the 2D kernel's rms distance to the reference, at the level of the BF16
     output's own rounding."""
     rms, stock_rms = _rms((out.float() - tref)[sel]), _rms((ref.float() - tref)[sel])
@@ -514,3 +516,34 @@ def test_short_chunk_matches_3d_and_reference(rows, monkeypatch):
     assert ok, msg
     stock_ref = (ref.float() - tref)[sel].abs().max().item()
     assert (out.float() - tref)[sel].abs().max().item() <= max(REF_TOL, 1.5 * stock_ref)
+
+
+@pytest.mark.parametrize("p_trunc", [False, True], ids=["rounded", "truncated"])
+@pytest.mark.parametrize(
+    "rows", [[(1024, 119000)], [(16384, 100000)]], ids=["1k on 119k", "16k on 100k"]
+)
+def test_bf16_p_convert_long_context(rows, p_trunc, monkeypatch):
+    """Both BF16 P converts at 100-120k-token contexts: as close to the fp32
+    reference as the 2D kernel, and no row-wise scale bias (the mean over rows of
+    <out - ref, ref> / <ref, ref>) beyond 1e-4."""
+    monkeypatch.setattr(ua, "_GFX942_2D_BF16_P_TRUNC", p_trunc)
+    b = _batch(rows, seed=5)
+    sinks, scales = _sinks(), _scales(False)
+    calls = []
+    run = ua._unified_attention_2d_gfx942
+    monkeypatch.setattr(
+        ua, "_unified_attention_2d_gfx942", lambda p: calls.append(1) or run(p)
+    )
+    out = _unified_attention(b, sinks, scales)
+    assert calls, "the call did not take the gfx942 2D path"
+    monkeypatch.setattr(ua, "use_2d_gfx942_kernel", lambda p, backend="triton": False)
+    ref = _unified_attention(b, sinks, scales)
+    tref = _torch_ref_rows(rows, b, sinks, scales)
+    torch.cuda.synchronize()
+    sel = ~tref.isnan()
+    ok, msg = _bf16_close(out, ref, tref, sel)
+    assert ok, msg
+    rsel = sel.all(-1)
+    o, r = out.float()[rsel], tref[rsel]
+    bias = (((o - r) * r).sum(-1) / r.pow(2).sum(-1)).mean().item()
+    assert abs(bias) <= 1e-4, f"mean row scale error {bias:+.2e}"

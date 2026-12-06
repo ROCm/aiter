@@ -150,8 +150,11 @@ _GFX942_2D_MAX_QUERIES_PER_KV = 16
 # measured 1.6-3.1x the 3D kernel at 64-300 tokens over 50-100k contexts on MI300X
 # (0.63-1.05x at 32).
 _GFX942_2D_SHORT_CHUNK_MIN = 64
-# BF16 P is truncated to BF16 for the P.V MFMA; truncation takes 2^-8 / (2 ln 2) of
-# P on average, which P takes on beforehand (kernel_unified_attention_2d_gfx942).
+# BF16 P is rounded to nearest for the P.V MFMA. AITER_UA2D_GFX942_BF16_P_TRUNC=1
+# truncates it instead, 1-4.7% faster on MI300X; truncation takes 2^-8 / (2 ln 2) of P
+# on average, which P takes on beforehand (kernel_unified_attention_2d_gfx942), but
+# leaves a per-row bias on rows whose weight sits on a few keys.
+_GFX942_2D_BF16_P_TRUNC = os.environ.get("AITER_UA2D_GFX942_BF16_P_TRUNC", "0") == "1"
 _GFX942_2D_BF16_P_LOG2 = -math.log2(1.0 - 2.0**-8 / (2.0 * math.log(2.0)))
 # The fixed-reference loop reruns a block online once its sum passes 2^64.
 _GFX942_2D_OVF_LOG2 = 64
@@ -818,7 +821,7 @@ def _unified_attention_2d_gfx942(params: _UAParams, num_segments: int | None = N
     block_q = block_m // params.num_queries_per_kv
     num_q_blocks = params.num_tokens // block_q + params.num_seqs
     bf16 = params.q_dtype == torch.bfloat16
-    p_log2 = _GFX942_2D_BF16_P_LOG2 if bf16 else 0.0
+    p_log2 = _GFX942_2D_BF16_P_LOG2 if bf16 and _GFX942_2D_BF16_P_TRUNC else 0.0
     num_tiles = triton.cdiv(params.max_seqlen_k, config["TILE_SIZE"])
     if num_segments is None:
         num_segments = (

@@ -20,10 +20,15 @@
 #   keeps the online loop;
 # - BF16 only: P -> BF16 for the P.V MFMA. gfx942 has no f32 -> bf16 convert, and
 #   Triton's round-to-nearest-even emits five instructions per element. Here P is
-#   truncated (one v_perm per pair). Truncation takes 2^-8 / (2 ln 2) = 0.282% off
-#   P on average (the mantissas of exp2 outputs are log-uniform), so P is taken
-#   that much high (2^P_LOG2) before it, L carries the same factor and the output
-#   is multiplied back: acc / L is unbiased.
+#   rounded to nearest, ties away, on its bit pattern (an add per element and one
+#   v_perm per pair). With P_LOG2 != 0 (AITER_UA2D_GFX942_BF16_P_TRUNC=1) it is
+#   truncated instead (the v_perm alone, 1-4.7% faster): truncation takes
+#   2^-8 / (2 ln 2) = 0.282% off P on average (the mantissas of exp2 outputs are
+#   log-uniform), so P is taken that much high (2^P_LOG2) before it, L carries the
+#   same factor and the output is multiplied back. That leaves a per-row bias on
+#   rows whose weight sits on a few keys, which a 64-120k-token logprob probe of
+#   gpt-oss-120b put just outside the BF16 numerics floor; rounding to nearest
+#   stays well inside it.
 #
 # Plus one block-table load per KV tile when the tile lies in one page, the last
 # query blocks (the longest rows) dispatched first, and a KV split for launches
@@ -34,10 +39,10 @@
 # FP8 type against the running row max, the descales applied the same way).
 #
 # MI300X, gpt-oss-120b prefill chunks (64 query / 8 KV heads, head 64, sinks), BF16
-# KV on page 64: 1.11-1.21x the online-softmax form of this kernel on 16k-token
-# chunks (74.9-77.4% of the measured BF16 MFMA peak), 1.10-1.24x on 1-9.5k-token
-# chunks, up to 2x under 1k tokens with the KV split; 1.6-3.1x the 3D kernel on a
-# single 64-300-token chunk over a 50-100k context. FP8 x FP8 on page 128 1.10-1.12x
+# KV on page 64, P rounded: 1.47-1.60x the 2D kernel on 2-16k-token chunks (72.6-74.4%
+# of the measured BF16 MFMA peak on 16k-token chunks; 0.96x the time of truncated P),
+# 2x on a 624-token chunk with the KV split; 2.1-3.3x the 3D kernel on a single
+# 64-300-token chunk over a 50-100k context. FP8 x FP8 on page 128 1.10-1.12x
 # against the tuned FP8 row of ROCm/aiter#8380.
 import triton
 import triton.language as tl
@@ -53,6 +58,16 @@ def _bf16_truncate(x):
     # f32 -> bf16, the upper half of the bit pattern; x is not NaN
     return (
         (x.to(tl.uint32, bitcast=True) >> 16)
+        .to(tl.uint16)
+        .to(tl.bfloat16, bitcast=True)
+    )
+
+
+@triton.jit
+def _bf16_rna(x):
+    # f32 -> bf16, round to nearest (ties away) on the bit pattern; x is not NaN
+    return (
+        ((x.to(tl.uint32, bitcast=True) + 0x8000) >> 16)
         .to(tl.uint16)
         .to(tl.bfloat16, bitcast=True)
     )
@@ -135,7 +150,11 @@ def _kv_tile(
         L = L * alpha + tl.sum(P, axis=1)
         acc = acc * alpha[:, None]
     if V.dtype == tl.bfloat16:
-        acc = tl.dot(_bf16_truncate(P), V, acc=acc)
+        # P carries the truncation's mean only when it is truncated
+        if P_LOG2 != 0:
+            acc = tl.dot(_bf16_truncate(P), V, acc=acc)
+        else:
+            acc = tl.dot(_bf16_rna(P), V, acc=acc)
     else:
         acc = tl.dot(P.to(V.dtype), V, acc=acc)
     return acc, m_j, L
@@ -289,7 +308,7 @@ def kernel_unified_attention_2d_gfx942(
     TILE_SIZE: tl.constexpr,  # keys per step
     USE_SINKS: tl.constexpr,
     FIXED: tl.constexpr,  # BF16: the fixed-reference loop
-    P_LOG2: tl.constexpr,  # log2 of the factor P carries (the truncation's mean)
+    P_LOG2: tl.constexpr,  # log2 of the factor a truncated P carries (0: P rounded)
     OVF_LOG2: tl.constexpr,  # FIXED: a sum above 2^OVF_LOG2 reruns the block online
     SPLIT: tl.constexpr,  # one KV segment per program_id(2), partials to segm_*
 ):
@@ -516,7 +535,7 @@ def kernel_unified_attention_2d_gfx942(
             acc,
         )
         return
-    # acc / L, times the factor P's truncation took off (L kept it)
+    # acc / L, times the factor P's truncation took off (L kept it; 1 when rounded)
     acc = acc * (v_descale * 2.0**P_LOG2 / L[:, None])
     o_off = (
         (q_start + qi).to(tl.int64)[:, None] * output_stride_0
