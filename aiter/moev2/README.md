@@ -14,7 +14,8 @@ graduated. Owners: @qli88. Please coordinate with them before changing:
   `reference/torch_moe.py` for its callers and tests. Changes must keep legacy behavior;
 - the hook sites in `aiter/fused_moe.py` (comments starting `NOTE: aiter.moev2`);
 - legacy code that `aiter.moev2` copies instead of calling, where a fix must be mirrored:
-  `_fused_moe_impl` and `fused_moe_2stages` (`execute/executor.py`, `api.dispatch_key`),
+  `_fused_moe_impl` and `fused_moe_2stages` (`execute/executor.py`, `execute/steps.py`,
+  `api.dispatch_key`),
   `get_2stage_cfgs` (`dispatch/resolver.py`, `dispatch/ranking.py`), and the arguments
   `fused_moe` passes to `fused_moe_` (`api.op_call`);
 - what v2 reads to decide a call. `dispatch/call_cache.py` caches the decision per call
@@ -64,7 +65,7 @@ next to the legacy code (`aiter/fused_moe.py`, `aiter/fhmoe.py`,
     gfx1250 branch takes a call or legacy raises for an a16w4 call. They read what
     legacy reads, v2 declines those calls and legacy runs them as before.
   - Copies, `get_gfx()` as in legacy: the FLAT ASM arch assertion in
-    `executor.run_one_stage` and the ASM top-k condition in `routing/topk.py` (shared:
+    `steps.OneStage` and the ASM top-k condition in `routing/topk.py` (shared:
     legacy imports it). Not fixed; on the same inputs they decide as legacy does.
 
   No check covers the difference: the CPU differential simulates one arch at a time
@@ -134,9 +135,10 @@ is retired (legacy `fused_moe.py` and `fhmoe.py` become re-export shims over
 | `segments/flydsl_fhmoe.py` | permanent | FHMoE stages (`flydsl_fhmoe.gemm1`, `gemm1_q`, `gemm2`): the FlyDSL MXFP4/MXFP8 kernels through the FHMoE wrappers, the shared expert as the last routed row, its tensors, `swiglu_limit` and `clamp_shared` from the call (`call_args`). The FHMoE contract, metadata and dedicated-table helpers and the two stage wrappers moved from `fhmoe.py` (which imports them back). |
 | `segments/mxmoe.py` | permanent | MXMOE (`flydsl_mxmoe_*`) stage wrappers, `_make_mxfp4_metadata`, `_mxmoe_gemm2_sort_block_m` and the inline-sort checks, moved from `fused_moe.py` (which imports them back). |
 | `segments/mxfp4.py` | permanent | The `per_1x32` FlyDSL segments for every activation format (fp4, mxfp8, bf16 into fp4 or int4 weights, mxfp8 weights): FlyDSL stage 1 (plain, fused fp4 output, layout-v2 output), FlyDSL and layout-v2 stage 2 (the latter with or without the scatter epilog), MXMOE stages 1 and 2 (fp4 or mxfp8 activations), the default FlyDSL, a16wi4 and MXMOE SiTUv2 heuristic kernels, and the legacy `get_2stage_cfgs` checks that discard a FlyDSL, Opus or MXMOE tuned row. |
-| `segments/whole_graph.py` | permanent | Whole-graph implementations (`impl__<name>__<config>`) from `aiter.fused_moe_registry`. |
+| `segments/whole_graph.py` | to be removed | Whole-graph implementations (`impl__<name>__<config>`) from `aiter.fused_moe_registry`: runs the shipped `impl__flydsl_gfx942__*` rows as legacy does. A whole-graph implementation is opaque to the plan (one segment from the sort to the reduction), so it is not a way to add a kernel: a new kernel is a chain of segments. Deleted with the legacy code, once the FlyDSL gfx942 kernels run as segments. |
 | `segments/defaults.py` | permanent | Default kernel parameters (`BLOCK_SIZE_M`, `get_block_size_M`, `get_ksplit`, `use_nt`), moved from `fused_moe.py`; `default_block_m` / `default_ksplit`, the 2-stage defaults of the legacy default branch per quant type. |
-| `execute/executor.py` | permanent | Runs a plan on one call, statement for statement as the legacy `_fused_moe_impl` / `fused_moe_2stages`, including a stage 1 that quantizes its own output; `run_one_stage` for a 1-stage plan (the sort, then `fused_moe_1stage`); `run_mxfp4` for the `per_1x32` branches (auxiliary or fused decode sort, local topk ids, fp4/mxfp8/bf16 activation and intermediate quant, bias, the stage 1 `swiglu_limit` and the FlyDSL, MXMOE, Opus and CK-Tile stage arguments, after the stage's `call_args`). The prologue normalizes a SiLU `swiglu_limit` as legacy does. |
+| `execute/executor.py` | permanent | Runs a plan on one call. `prologue` is the validation and derived values of the legacy `_fused_moe_impl` up to its dispatch (it normalizes a SiLU `swiglu_limit` as legacy does). `run` walks the plan: each segment's `execute` in plan order, the boundary values handed on by `Buf` kind in `Run.values`, then the output contract. A segment whose launches no step covers overrides `execute`. Parity is checked as before, the path's launches against legacy's (`AITER_MOEV2=off`). |
+| `execute/steps.py` | to be removed | The default `execute` of the ported segments, until each segment runs its own: the legacy `_fused_moe_impl` / `fused_moe_2stages` statement for statement, cut at the segment boundaries, one method per segment role (`covers`). `TwoStage` (sort, A1 quant, stage 1, including one that quantizes its own output, intermediate quant, stage 2; or a whole-graph implementation), `Mxfp4` for `per_1x32` (auxiliary or fused decode sort, local topk ids, fp4/mxfp8/bf16 activation and intermediate quant, bias, the stage 1 `swiglu_limit` and the FlyDSL, MXMOE, Opus and CK-Tile stage arguments, after the stage's `call_args`; `stage2_launch`), `OneStage` (the sort, then `fused_moe_1stage`). Removed once every segment implements `execute`. |
 | `execute/metadata.py` | permanent | `MOEMetadata` and `AsmMoeMode`, moved from `fused_moe.py`. |
 | `execute/output.py` | permanent | The caller's `output=` buffer: validation and the final copy, moved from `fused_moe.py`. |
 | `migration/__init__.py` | to be removed | The migration paths, one module per path. |

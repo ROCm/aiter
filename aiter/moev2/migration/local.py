@@ -6,8 +6,8 @@ FHMoE's `fhmoe_` adds its shared expert to the key with `fhmoe=True`).
 A local path supplies its segments and `takes(problem)`, the problems it runs (its
 segments may accept more: a CK segment serves several quant formats, each in its own
 path). `LocalDispatch` resolves each legacy dispatch key once, as the cached legacy
-`get_2stage_cfgs` does, and runs the plan with `executor.run_two_stage` (`run_mxfp4` for
-`per_1x32`, `run_one_stage` for a 1-stage plan, which has no second lookup).
+`get_2stage_cfgs` does, and runs the plan with `executor.run`, with the lookup after
+sorting in between, except for a 1-stage plan, which has no second lookup.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -464,19 +464,11 @@ class LocalDispatch:
                 f"FHMoE block_size_M={c.block_size_M} does not match the selected "
                 f"kernel block size {resolution.metadata.block_m}"
             )
-        if resolution.metadata.run_1stage:
-            return executor.run_one_stage(
-                c, resolution.metadata, resolution.plan, q_dtype_a
-            )
         after_sort = None
-        if problem is not None:
+        # A 1-stage plan has no second lookup.
+        if problem is not None and not resolution.metadata.run_1stage:
             after_sort = functools.partial(self.relookup, problem, token)
-        run = (
-            executor.run_mxfp4
-            if c.quant_type == QuantType.per_1x32
-            else executor.run_two_stage
-        )
-        return run(
+        return executor.run(
             c, resolution.metadata, resolution.plan, q_dtype_a, after_sort=after_sort
         )
 

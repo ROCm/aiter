@@ -5,6 +5,10 @@
 The implementation is looked up in `aiter.fused_moe_registry` (e.g. `flydsl_gfx942`,
 registered by aiter.ops.flydsl) and runs the whole MoE from a `FusedMoeRequest`.
 
+Migration only: it runs the shipped `impl__flydsl_gfx942__*` rows as legacy does and is
+deleted with the legacy code. A new kernel is a chain of segments, not a whole-graph
+implementation.
+
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
 aiter/moev2/README.md.

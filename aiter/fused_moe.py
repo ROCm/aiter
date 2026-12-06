@@ -1030,7 +1030,7 @@ def fused_moe_(
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
 # validation and derived values, the get_2stage_cfgs key and the launches, in
-# aiter/moev2/execute/executor.py (prologue, run_two_stage, run_whole_graph) and
+# aiter/moev2/execute/executor.py (prologue), aiter/moev2/execute/steps.py and
 # aiter/moev2/api.py (dispatch_key). Mirror changes there or coordinate with the moev2
 # owners (@qli88), then run the tests/moe_dispatch checks in aiter/moev2/README.md.
 def _fused_moe_impl(
@@ -5408,7 +5408,7 @@ get_2stage_cfgs.cache_clear = _clear_dispatch_caches
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic in
-# aiter/moev2/execute/executor.py (run_two_stage). Mirror changes there or coordinate
+# aiter/moev2/execute/steps.py (TwoStage, Mxfp4). Mirror changes there or coordinate
 # with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
 # aiter/moev2/README.md.
 def fused_moe_2stages(

@@ -1292,7 +1292,7 @@ def test_a_1stage_plan_runs_on_a_contiguous_input_and_sorts_in_the_row_mode(
     monkeypatch,
 ):
     from aiter.moev2 import hooks
-    from aiter.moev2.execute import executor
+    from aiter.moev2.execute import steps
     from aiter.moev2.execute.metadata import AsmMoeMode
     from aiter.moev2.migration import a4w4, local
 
@@ -1318,7 +1318,7 @@ def test_a_1stage_plan_runs_on_a_contiguous_input_and_sorts_in_the_row_mode(
     }
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
-    monkeypatch.setattr(executor, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(steps, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(tuned, "lookup", lambda problem: row)
     monkeypatch.setattr(hooks, "record_kernel", record_kernel)
     modes, inputs = [], []
@@ -1665,6 +1665,76 @@ def test_a_tuned_ck_row_on_unshuffled_gfx950_fp8_raises_before_logging(
     assert resolver.resolve(_problem(), a8w8_pt.SEGMENTS).plan.source == "tuned"
 
 
+def test_the_executor_walks_the_plan_and_frees_the_run_on_return():
+    import gc
+    import weakref
+
+    from aiter.moev2.dispatch.ops import Op
+    from aiter.moev2.dispatch.plan import MoePlan, SegmentChoice
+    from aiter.moev2.execute import executor
+    from aiter.moev2.execute.metadata import MOEMetadata
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    seen, sorted_refs = [], []
+
+    class Own(Segment):
+        def __init__(self, name, covers, run):
+            self.name, self.covers, self._run = name, covers, run
+
+        def execute(self, run, params):
+            seen.append((self.name, params.get("block_m")))
+            self._run(run)
+
+    def sort(run):
+        run.values["sorted"] = torch.arange(4)
+        sorted_refs.append(weakref.ref(run.values["sorted"]))
+
+    def reduce(run):
+        run.values["out"] = run.values["sorted"].float().view(2, 2)
+
+    c = executor.Call(
+        {"hidden_states": torch.empty(2, 4, dtype=dtypes.bf16), "output": None},
+        ActivationType.Silu,
+        QuantType.No,
+        GateMode.SEPARATED,
+        None,
+        2,
+        1,
+        1,
+        4,
+        4,
+        False,
+        1,
+        dtypes.bf16,
+    )
+    metadata = MOEMetadata(None, None, 32, 0)
+
+    def plan(*segments):
+        return MoePlan(
+            tuple(SegmentChoice(s, Params(block_m=32)) for s in segments), "default"
+        )
+
+    walk = plan(
+        Own("own.sort", (Op.SORT, Op.SORT), sort),
+        Own("own.rest", (Op.QUANT_A1, Op.REDUCE), reduce),
+    )
+    gc.disable()
+    try:
+        out = executor.run(c, metadata, walk, dtypes.bf16)
+        # Freed by reference counting, as legacy's locals are on return: a cycle
+        # would hand the next call other blocks than legacy's next call gets.
+        assert sorted_refs[0]() is None
+    finally:
+        gc.enable()
+    assert seen == [("own.sort", 32), ("own.rest", 32)]
+    assert out.tolist() == [[0.0, 1.0], [2.0, 3.0]]
+    # A segment that does not override `execute` runs the step for its `covers`.
+    lone = Segment()
+    lone.name, lone.covers = "lone", (Op.ACT, Op.ACT)
+    with pytest.raises(NotImplementedError, match=r"lone \(covers .*TwoStage"):
+        executor.run(c, metadata, plan(lone), dtypes.bf16)
+
+
 @pytest.mark.parametrize(
     "a2_scale,zeroed", [(None, True), (torch.ones(1, dtype=torch.float32), False)]
 )
@@ -1673,7 +1743,7 @@ def test_two_stage_inputs_contiguous_and_a2_zeroed_like_legacy(
     monkeypatch, a2_scale, zeroed, row_major
 ):
     from aiter.moev2 import hooks
-    from aiter.moev2.execute import executor
+    from aiter.moev2.execute import steps
     from aiter.moev2.migration import a8w8_pt, local
     from aiter.moev2.segments.quant import QuantA1
 
@@ -1704,7 +1774,7 @@ def test_two_stage_inputs_contiguous_and_a2_zeroed_like_legacy(
     monkeypatch.setattr(tuned, "lookup", lambda problem: None)
     monkeypatch.setattr(QuantA1, "run", quant_a1)
     monkeypatch.setattr(hooks, "record_kernel", record_kernel)
-    monkeypatch.setattr(executor.torch, "zeros", spy_zeros)
+    monkeypatch.setattr(steps.torch, "zeros", spy_zeros)
     seen = []
     call = _per_tensor_op_call()
     wide = torch.empty(2, 128, dtype=dtypes.bf16)
@@ -1715,6 +1785,56 @@ def test_two_stage_inputs_contiguous_and_a2_zeroed_like_legacy(
         a8w8_pt.PATH.run(call)
     assert seen == [True]
     assert ((2, 2, 16) in zeroed_shapes) == zeroed
+
+
+def test_stage_one_output_lives_until_the_run_returns(monkeypatch):
+    import gc
+    import weakref
+    from dataclasses import replace
+
+    from aiter.moev2 import hooks
+    from aiter.moev2.execute import executor
+    from aiter.moev2.migration import a8w8_pt, local
+    from aiter.moev2.segments.quant import QuantA1, QuantInter
+
+    def sort(topk_ids, topk_weights, num_experts, model_dim, moebuf_dtype, *args, **kw):
+        empty = torch.empty(0, dtype=torch.int32)
+        out = torch.empty(topk_ids.shape[0], model_dim, dtype=moebuf_dtype)
+        return empty, empty, empty, empty, out
+
+    a2_refs, alive_in_stage2 = [], []
+
+    def stage1(a1, w1, w2, ids, expert_ids, num_valid, a2, topk, **kwargs):
+        a2_refs.append(weakref.ref(a2))
+        return a2
+
+    def stage2(a2, w1, w2, ids, expert_ids, num_valid, out, topk, **kwargs):
+        alive_in_stage2.append(a2_refs[0]() is not None)
+
+    real_run = executor.run
+
+    def run(c, metadata, plan, q_dtype_a, after_sort=None):
+        metadata = replace(metadata, stage1=stage1, stage2=stage2)
+        return real_run(c, metadata, plan, q_dtype_a, after_sort)
+
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(local, "get_cu_num", lambda: 256)
+    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    monkeypatch.setattr(local.executor, "run", run)
+    monkeypatch.setattr(QuantA1, "run", lambda self, qt, x, *a, **k: (x, None))
+    monkeypatch.setattr(
+        QuantInter, "run", lambda self, qt, a2, *a, **k: (torch.empty_like(a2), None)
+    )
+    gc.disable()
+    try:
+        with hooks.set_sort_impl(sort):
+            a8w8_pt.PATH.run(_per_tensor_op_call())
+        # Legacy frees it when `fused_moe_2stages` returns, not when the intermediate
+        # quantization replaces it: stage 2's allocations must not reuse its block.
+        assert alive_in_stage2 == [True]
+        assert a2_refs[0]() is None
+    finally:
+        gc.enable()
 
 
 def test_a_strided_input_is_copied_before_the_output_overlap_check(monkeypatch):
@@ -2967,7 +3087,7 @@ def test_a4w4_run_warns_then_dispatches_the_fallback_key(monkeypatch, caplog):
         "[fused_moe] inline-sort config is unsupported (r); using default heuristics"
     )
     fallbacks[:] = [({**key, "_disable_inline_sort": True}, lambda call: inline)]
-    monkeypatch.setattr(local.executor, "run_mxfp4", lambda *a, **kw: "ran")
+    monkeypatch.setattr(local.executor, "run", lambda *a, **kw: "ran")
     for block_size_M in (None, 32):
         caplog.clear()
         c.block_size_M = block_size_M

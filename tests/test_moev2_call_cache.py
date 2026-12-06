@@ -398,8 +398,7 @@ def test_check_mode_raises_where_the_signature_misses_an_input(monkeypatch):
 
 
 def _stub_execution(monkeypatch):
-    for name in ("run_two_stage", "run_one_stage", "run_mxfp4"):
-        monkeypatch.setattr(executor, name, lambda *a, **k: "ran")
+    monkeypatch.setattr(executor, "run", lambda *a, **k: "ran")
 
 
 def test_check_mode_compares_the_dispatch_decision(monkeypatch):

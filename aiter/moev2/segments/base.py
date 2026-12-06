@@ -184,8 +184,7 @@ class Segment:
     executor):
 
     - `name`: unique; plans, logs, `AITER_MOE_EXPLAIN`, the ranking table and
-      `hibernating.py` name the segment by it, and the executor finds `sort` and
-      `quant.*` by it. Convention: `<family>.<stage>[_variant]`, e.g. `ck.gemm1`
+      `hibernating.py` name the segment by it. Convention: `<family>.<stage>[_variant]`, e.g. `ck.gemm1`
       (`sort` and `quant.*` excepted).
     - `prefixes`: the kernel-name families (`kernel_names.FAMILIES`) whose tuned rows
       the segment runs (`owns`). Empty for segments no tuned row names (sort, quant).
@@ -239,8 +238,12 @@ class Segment:
 
     Methods. Every segment implements `reads` and `produces` and declares `name`,
     `covers` and `capabilities`; stages implement `build`, sort and quant segments
-    `run`, which the executor calls. The rest have defaults:
+    `run`, which their steps call. The rest have defaults:
 
+    - Execution: `execute(run, params)`, which `executor.run` calls on each segment of
+      the plan in order. The default runs the step for the segment's `covers` in
+      `execute/steps.py` (legacy's statements); a segment whose launches no step
+      covers overrides it, reading and writing `run.values` by `Buf` kind.
     - Feasibility: `reject_reason` (from the `Cap`s), which the resolver calls;
       `accepts` is `reject_reason(p) is None`. A segment that overrides either cannot
       be in the last structure of a ranking region (`ranking._shape_free`).
@@ -253,8 +256,8 @@ class Segment:
     - Without a tuned row: `default_kernels` (a stage 1 naming both stages' kernels),
       `default_params` (not called yet).
     - Stage 2 only: `stage2_kernel` (a rename of the tuned name, e.g. fp4 to fp8);
-      `stage2_launch(c)`, None, or what the executor calls instead of the plan's stage 2
-      kernel: `launch(ordinary_stage2=, stage2_args=, stage2_kwargs=)` returning the
+      `stage2_launch(c)`, None, or what `steps.Mxfp4.stage2` calls instead of the plan's
+      stage 2 kernel: `launch(ordinary_stage2=, stage2_args=, stage2_kwargs=)` returning the
       output (`comm_fused.stage2_rs`, whose runner reads the per-call `c["comm_fused"]`).
     - Launch: `build(p, params)` binds the kernel wrapper, `metadata_fields` the
       `MOEMetadata` fields it sets, `call_args(c)` the arguments taken from the call.
@@ -267,10 +270,10 @@ class Segment:
       healthy group (collective); `abort()` frees this rank's state without
       communicating.
 
-    Read off specific segments, not declared here: `flat` (`sort.flat`; the executor's
-    ASM mode), `default_xbf16` (`asm.fmoe_1stage`; the resolver), and
+    Read off specific segments, not declared here: `flat` (`sort.flat`; the ASM mode of
+    `steps.OneStage`), `default_xbf16` (`asm.fmoe_1stage`; the resolver), and
     `transpose_a1_scale`, `out_buffer` and `split_out` (stage 1s that write GEMM2's
-    input; the executor).
+    input; the steps).
     """
 
     name: str = ""
@@ -349,11 +352,16 @@ class Segment:
 
     def call_args(self, c) -> dict:
         """For a stage: arguments from the call (`executor.Call`) its launch adds to the
-        ones `build` binds, before the executor adds its own (`run_mxfp4`)."""
+        ones `build` binds, before the executor adds its own (`steps.Mxfp4`)."""
         return {}
 
+    def execute(self, run, params: Params) -> None:
+        """Run this segment's ops on `run` (`executor.Run`), in plan order: read the
+        boundary values it reads from `run.values`, store the one it produces."""
+        run.default_step(self, params)
+
     def stage2_launch(self, c) -> Callable | None:
-        """For a stage 2 that replaces the kernel launch: the callable the executor
+        """For a stage 2 that replaces the kernel launch: the callable `steps.Mxfp4`
         runs in its place (see the class docstring); None launches the kernel."""
         return None
 
