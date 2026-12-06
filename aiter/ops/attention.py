@@ -6,6 +6,7 @@ import functools as _functools
 import math
 import operator as _operator
 import os as _os
+import warnings as _warnings
 from collections import namedtuple as _namedtuple
 from dataclasses import dataclass as _dataclass
 from numbers import Real as _Real
@@ -1137,6 +1138,725 @@ def pa_decode_bf16_asm(
         out,
         kernelName,
     )
+
+
+# ---------------------------------------------------------------------------
+# pa_muse_fp8_asm (gfx1250) -- Muse Spark paged attention: decode (q_len 1) and
+# speculative verify (q_len 8), full causal or 2048-token sliding window.
+#
+# FP8 e4m3fn Q/K/V with unit per-tensor scales, BF16 output, head_dim 64, page 64,
+# GQA 8, kv_heads 2 (TP8) or 4 (TP4). One workgroup per (sequence, KV split)
+# covers all KV heads and query rows, so each K/V page is read from HBM once.
+# Splits > 1 are merged by a second (reduce) kernel. All GPU tensors are
+# allocated here; the C++ entry point only fills kernel arguments and launches.
+# ---------------------------------------------------------------------------
+@compile_ops(
+    "module_pa_muse_fp8_asm",
+    fc_name="pa_muse_fp8_asm",
+    ffi_type="ctypes",
+)
+def _pa_muse_fp8_asm(
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    page_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    out: torch.Tensor,
+    partial_o: torch.Tensor | None,
+    partial_lse: torch.Tensor | None,
+    q_len: int,
+    window_left: int,
+    splits: int,
+    ring_slots: int,
+) -> None: ...
+
+
+def pa_muse_fp8_splits(
+    batch: int,
+    q_len: int,
+    kv_heads: int,
+    max_kv_len: int,
+    window_left: int = -1,
+    num_cu: int | None = None,
+) -> int:
+    """KV split count for :func:`pa_muse_fp8_asm`.
+
+    Doubles S while the grid stays within 4 waves per CU for decode (16 for
+    verify) and every split keeps at least 4 pages, capped at 32. Within 3% of
+    the best power of two on average over the Muse decode/SWA/verify shapes.
+    """
+    pages = -(-max_kv_len // 64)
+    if window_left >= 0:
+        pages = min(pages, (window_left + q_len + 63) // 64 + 1)
+    waves_per_workgroup = q_len * kv_heads // 2
+    target = (4 if q_len == 1 else 16) * (num_cu or get_cu_num())
+    splits = 1
+    while (
+        splits < 32
+        and batch * 2 * splits * waves_per_workgroup <= target
+        and pages // (2 * splits) >= 4
+    ):
+        splits *= 2
+    return splits
+
+
+def pa_muse_fp8_asm(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    q_len: int = 1,
+    window_left: int = -1,
+    splits: int | None = None,
+    ring_slots: int = 4,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Muse Spark FP8 paged attention on gfx1250.
+
+    q          : [batch * q_len, kv_heads * 8, 64] float8_e4m3fn
+    k_cache    : [num_pages, 64, kv_heads, 64] float8_e4m3fn (v_cache likewise)
+    page_table : [batch, max_pages] int32, rows may be wider than needed
+    kv_lens    : [batch] int32, KV length including the q_len new tokens
+    q_len      : 1 (decode) or 8 (speculative verify, per-row causal mask)
+    window_left: -1 (full attention) or 2047 (2048-token window incl. the query)
+    splits     : KV splits (power of two <= 32); None picks pa_muse_fp8_splits()
+                 from the page_table width, without a device sync.
+    The softmax scale is fixed to 1/sqrt(64); Q/K/V scales are 1. Returns bf16
+    [batch * q_len, kv_heads * 8, 64].
+    """
+    require_gfx1250_asm("pa_muse_fp8_asm")
+    batch, kv_heads = page_table.shape[0], k_cache.shape[2]
+    if splits is None:
+        splits = pa_muse_fp8_splits(
+            batch, q_len, kv_heads, page_table.shape[1] * 64, window_left
+        )
+    if out is None:
+        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+    partial_o = partial_lse = None
+    if splits > 1:
+        rows = batch * q_len * kv_heads * 8
+        partial_o = torch.empty(
+            rows * splits * 64, dtype=torch.float32, device=q.device
+        )
+        partial_lse = torch.empty(rows * splits, dtype=torch.float32, device=q.device)
+    _pa_muse_fp8_asm(
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        kv_lens,
+        out,
+        partial_o,
+        partial_lse,
+        q_len,
+        window_left,
+        splits,
+        ring_slots,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# pa_muse_fp8_ps_asm (gfx1250) -- persistent-scheduling mode (PS8 = PS7R's robust wait mode
+# + PS7H's Hkv 2 verify object + PS7K's cluster launch + PS7E's WMMA reuse + PS7S's per-path
+# metadata charge) of the Muse Spark FP8 paged attention. Same numerics and tensor contract as
+# pa_muse_fp8_asm; the work is distributed by PS metadata (one persistent workgroup per
+# worker walks its items, each covering all KV heads of a page range of one request) and
+# the split requests are merged inside the same launch (fused reduce: fp16 split_o,
+# device-scope counters that every launch leaves zero, sinks on every row). Three code
+# objects: a 512-VGPR one for Hkv 4 q_len 8 with the pipelined verify loop, a 512-VGPR one
+# for Hkv 2 q_len 8 in wait mode (two metadata workers per workgroup, pair-aware metadata)
+# and a 256-VGPR one for everything else. Launched in clusters of 16 workgroups (grid padded
+# with empty workers) unless the stream is CU-masked or AITER_PA_MUSE_PS_CLUSTER=0. Best for
+# ragged / small-batch verify; see the op test for numbers against the grid entry
+# (pa_muse_fp8_asm).
+# Wait mode assumes every workgroup is resident. When kernels on other streams hold CUs
+# (TP communication) or the stream is CU-masked, a merger stops waiting after
+# `timeout_us` and the group's completion merges its share instead (status words count
+# such launches; check=True / AITER_PA_MUSE_PS_CHECK=1 warns about them).
+# ---------------------------------------------------------------------------
+_PA_MUSE_PS_GQA = 8
+_PA_MUSE_PS_PAGE = 64
+_PA_MUSE_PS_ITEM_PAGES = 12.0  # PS6 cost-aware metadata: pages charged per extra item (decode)
+_PA_MUSE_PS_ITEM_PAGES_VERIFY = 16.0  # PS7S: verify (q_len 8) charge
+_PA_MUSE_PS_H2_STALL = 8.0  # PS7H: lockstep stall per extra item of an Hkv 2 verify worker pair (ps8_h2)
+_PA_MUSE_PS_H2_SLOTS = 5  # PS7H: LDS ring of each half of the ps8_h2 object
+# PS7K: cluster launch size (clusters of 16 workgroups, grid padded with empty workers);
+# AITER_PA_MUSE_PS_CLUSTER=0 (or cluster=0 in get_pa_muse_fp8_ps_metadata) launches plainly.
+_PA_MUSE_PS_CLUSTER = 16
+_PA_MUSE_PS_COUNTER_BYTES = 64  # per reduce group (<= one per request)
+# Wait-mode poll limit per merger. A normal wait is < 20 us; after the limit the merger leaves
+# its share to the group's completion (PS7R fallback: correct output, slower launch), so the
+# limit bounds the stall when other streams hold CUs (PS6 used 20 ms as a hang guard only).
+_PA_MUSE_PS_TIMEOUT_US = 2000
+_PA_MUSE_PS_STATUS_WORDS = 4  # timed-out mergers, fallback merges (ready / last F add / exit check)
+# Optional dispatch rule (dispatch="auto" or AITER_PA_MUSE_PS_DISPATCH=auto; the default "ps"
+# always runs PS so that verify rows stay bitwise equal to decode rows), default schedule only,
+# _pa_muse_ps_use_grid: equal-length decode (q_len 1, full attention, no sinks) runs the grid entry (V5 + reduce, pa_muse_fp8_splits)
+# instead of PS when the grid's batch x splits workgroups fill whole waves (a multiple of the CU
+# count) and either the K+V bytes are at most _PA_MUSE_PS_GRID_KV_PER_CU per CU (short kernels:
+# PS's fixed cost of the fused merge chain dominates) or, for Hkv 4, the requests are short
+# (<= 64 pages) with at least 4 x CUs of them (PS: many items per worker). Same-process
+# interleaved cold-KV measurements on MI450, 256 CUs (poc_kl_merg/.../pa_muse README, "PS7R"),
+# PS / grid: 1.02-1.24 on the 16 measured dispatched shapes; PS ties or wins on b1024d (16K),
+# 128 x 128K, 2048 x 4K Hkv 2 (0.985), every non-whole-wave shape (e.g. 12 x 128K: 0.95), every
+# verify (0.78-0.82) and ragged (trace 0.61) shape.
+_PA_MUSE_PS_GRID_KV_PER_CU = 4 << 20
+
+
+def _pa_muse_ps_use_grid(page_counts, q_len, kv_heads, cus):
+    """Dispatch rule above; returns the grid split count (0: run PS)."""
+    batch, pages = len(page_counts), page_counts[0]
+    if q_len != 1 or any(p != pages for p in page_counts):
+        return 0
+    splits = pa_muse_fp8_splits(batch, q_len, kv_heads, pages * _PA_MUSE_PS_PAGE, -1, num_cu=cus)
+    kv_bytes = batch * pages * _PA_MUSE_PS_PAGE * kv_heads * 64 * 2
+    small = kv_bytes <= _PA_MUSE_PS_GRID_KV_PER_CU * cus
+    many_short = kv_heads == 4 and pages <= 64 and batch >= 4 * cus
+    return splits if (batch * splits) % cus == 0 and (small or many_short) else 0
+_PA_MUSE_PS_MODES = {"last": 0, "wait": 1, "off": 2}
+_PA_MUSE_PS_COUNTERS: dict = {}
+
+
+@compile_ops(
+    "module_pa_muse_fp8_asm",
+    fc_name="pa_muse_fp8_ps_metadata",
+    ffi_type="ctypes",
+)
+def _pa_muse_fp8_ps_metadata(
+    context_lens: torch.Tensor,
+    work_indptr: torch.Tensor,
+    work_info: torch.Tensor,
+    reduce_indptr: torch.Tensor,
+    reduce_final_map: torch.Tensor,
+    reduce_partial_map: torch.Tensor,
+    request_table: torch.Tensor,
+    info: torch.Tensor,
+    q_len: int,
+    workers: int,
+    item_pages: float,
+    stall_pages: float,
+) -> int: ...
+
+
+@compile_ops(
+    "module_pa_muse_fp8_asm",
+    fc_name="pa_muse_fp8_ps_asm",
+    ffi_type="ctypes",
+)
+def _pa_muse_fp8_ps_asm(
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    context_lens: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    work_indptr: torch.Tensor,
+    work_info: torch.Tensor,
+    split_o: torch.Tensor,
+    split_lse: torch.Tensor,
+    reduce_indptr: torch.Tensor,
+    reduce_partial_map: torch.Tensor,
+    request_table: torch.Tensor,
+    counters: torch.Tensor,
+    out: torch.Tensor,
+    sinks: torch.Tensor | None,
+    status: torch.Tensor | None,
+    q_len: int,
+    kv_heads: int,
+    window_left: int,
+    ring_slots: int,
+    pipe: int,
+    fuse_mode: int,
+    use_q8: int,
+    timeout_us: int,
+    use_h2: int,
+    h2_slots: int,
+    cluster: int,
+) -> int: ...
+
+
+def pa_muse_fp8_ps_counters(
+    device: torch.device | int | None = None, batch: int = 1, reset: bool = False
+) -> torch.Tensor:
+    """Shared fused-reduce counter workspace of a device (64 B per request), zeroed once.
+
+    Every PS8 launch leaves its counters zero (also when mergers time out), so launches that run one after another
+    (also inside CUDA graphs) reuse the buffer. Launches that may run concurrently (other
+    streams) need their own buffer (get_pa_muse_fp8_ps_metadata(..., counters=...)).
+    reset=True zeroes it again (e.g. after a launch was aborted). The buffer grows on demand;
+    metadata built earlier keeps its own reference.
+    """
+    if device is None or isinstance(device, int):
+        device = torch.device(
+            "cuda", torch.cuda.current_device() if device is None else device
+        )
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    need = max(batch, 1) * _PA_MUSE_PS_COUNTER_BYTES // 4
+    buf = _PA_MUSE_PS_COUNTERS.get(index)
+    if buf is None or buf.numel() < need:
+        buf = torch.zeros(
+            max(need, 4096), dtype=torch.int32, device=torch.device("cuda", index)
+        )
+        _PA_MUSE_PS_COUNTERS[index] = buf
+    elif reset:
+        buf.zero_()
+    return buf
+
+
+@_dataclass
+class PaMuseFp8PsMetadata:
+    """PS8 metadata, split buffers, counters and schedule for :func:`pa_muse_fp8_ps_asm`.
+
+    Device tensors (int32 unless noted): work_indptr [grid_workers + 1] (num_workers metadata
+    workers, padded with empty workers to a multiple of `cluster`), work_info
+    [batch + num_workers, 8] (aiter PaWorkInfo, first num_items rows used), reduce_indptr
+    [batch + 1], reduce_final_map [batch, 2], reduce_partial_map [batch + num_workers],
+    request_table [batch, 4] ({group, pieces, reduce_indptr[group], mergers}), counters
+    (shared, zero between launches), split_o fp16 [split_rows, kv_heads * 8, 64],
+    split_lse fp32 [split_rows, kv_heads * 8]. Schedule: num_workers, pipe (-1: pipelined
+    verify loop when workers <= CUs), ring_slots, use_q8 (the 512-VGPR Q8P object runs),
+    use_h2 (the Hkv 2 verify object runs; stall_pages: its pair-aware metadata charge, h2_slots:
+    its ring), cluster (cluster launch size, 0 = plain),
+    fuse_mode ("wait" when every group has a merger and no worker has two split items
+    before its last one, else "last"; the launch still falls back to "last" when the
+    workers cannot all be resident). status: int32 [4] status words of the launches of this
+    metadata (the kernel adds, see pa_muse_fp8_ps_status). dispatch: "grid" when
+    pa_muse_fp8_ps_asm runs the grid entry for these lengths (grid_splits, grid_pages per
+    request, grid_partial_o / grid_partial_lse its split buffers), else "ps". last_launch is
+    filled by every pa_muse_fp8_ps_asm call: {"mode": fuse mode used ("grid" for the grid
+    entry), "q8": Q8P object used, "h2": Hkv 2 verify object used, "cluster": cluster size of the
+    launch (0: plain, e.g. on a CU-masked stream)}.
+    """
+
+    work_indptr: torch.Tensor
+    work_info: torch.Tensor
+    reduce_indptr: torch.Tensor
+    reduce_final_map: torch.Tensor
+    reduce_partial_map: torch.Tensor
+    request_table: torch.Tensor
+    counters: torch.Tensor
+    split_o: torch.Tensor
+    split_lse: torch.Tensor
+    q_len: int
+    kv_heads: int
+    num_workers: int
+    pipe: int
+    ring_slots: int
+    use_q8: bool
+    fuse_mode: str
+    item_pages: float
+    num_items: int
+    split_rows: int
+    groups: int
+    max_pieces: int
+    balanced: bool
+    status: torch.Tensor | None = None
+    use_h2: bool = False
+    stall_pages: float = 0.0
+    h2_slots: int = _PA_MUSE_PS_H2_SLOTS
+    cluster: int = 0
+    dispatch: str = "ps"
+    grid_splits: int = 0
+    grid_pages: int = 0
+    grid_partial_o: torch.Tensor | None = None
+    grid_partial_lse: torch.Tensor | None = None
+    last_launch: dict | None = None
+
+
+def pa_muse_fp8_ps_schedule(
+    context_lens, q_len: int, kv_heads: int, num_cu: int | None = None
+) -> dict:
+    """PS8 default schedule (muse_fp8_ps8.h choose_schedule = PS6's): Hkv 4 -> CU-count workers,
+    pipelined verify loop (Q8P object for q_len 8), 5 ring slots; Hkv 2 -> 2x CU-count
+    workers when there are >= 32 pages per CU, pipe 0, 4 slots; fewer than 4 pages per CU ->
+    CUs / 2 workers. Metadata charge per extra item of a worker: 16 pages for verify, 12 for
+    decode (PS7S); Hkv 2 verify on the ps8_h2 object (ceil(workers / 2) <= CUs) adds the
+    pair-aware stall charge of 8 pages (PS7H)."""
+    cus = (
+        num_cu
+        or torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
+    )
+    lens = (
+        context_lens.tolist()
+        if isinstance(context_lens, torch.Tensor)
+        else context_lens
+    )
+    pages = sum((int(n) + _PA_MUSE_PS_PAGE - 1) // _PA_MUSE_PS_PAGE for n in lens)
+    workers = cus
+    if kv_heads == 2 and pages >= 32 * cus:
+        workers = 2 * cus
+    if pages < 4 * cus:
+        workers = max(1, cus // 2)
+    h2 = kv_heads == 2 and q_len == 8 and (workers + 1) // 2 <= cus
+    return {
+        "num_workers": workers,
+        "pipe": -1 if kv_heads == 4 else 0,
+        "ring_slots": 5 if kv_heads == 4 else 4,
+        "item_pages": _PA_MUSE_PS_ITEM_PAGES_VERIFY if q_len > 1 else _PA_MUSE_PS_ITEM_PAGES,
+        "stall_pages": _PA_MUSE_PS_H2_STALL if h2 else 0.0,
+        "use_h2": h2,
+    }
+
+
+def get_pa_muse_fp8_ps_metadata(
+    context_lens,
+    q_len: int,
+    kv_heads: int,
+    num_workers: int | None = None,
+    item_pages: float | None = None,
+    pipe: int | None = None,
+    ring_slots: int | None = None,
+    device: torch.device | None = None,
+    counters: torch.Tensor | None = None,
+    dispatch: str | None = None,
+    use_h2: bool | None = None,
+    stall_pages: float | None = None,
+    cluster: int | None = None,
+) -> PaMuseFp8PsMetadata:
+    """PS8 metadata + buffers for :func:`pa_muse_fp8_ps_asm`.
+
+    context_lens: [batch] KV lengths incl. the q_len new tokens (>= q_len): a list or a CPU
+                  int tensor (no device sync), or a GPU tensor (one device -> host copy, i.e.
+                  a sync). The metadata is generated on the host (PS6's cost-aware generator,
+                  C++, ~us for 1000 requests) and copied to the device with one pinned
+                  non-blocking copy.
+    num_workers / pipe / ring_slots / item_pages: None = pa_muse_fp8_ps_schedule defaults.
+                  item_pages <= 0 gives exactly aiter's get_pa_metadata_v1 metadata
+                  (num_heads_k=1, num_heads_per_head_k=8, kv_granularity=block_size=64).
+    counters    : fused-reduce counters (>= 64 B per request, zero); None = the shared
+                  per-device buffer of pa_muse_fp8_ps_counters.
+    use_h2      : Hkv 2 verify on the ps8_h2 object (two metadata workers per workgroup); None =
+                  auto (Hkv 2, q_len 8, ceil(workers / 2) <= CUs; env AITER_PA_MUSE_PS_H2=0 disables).
+                  It runs in wait mode (the main object runs last-arrival mode).
+    stall_pages : pair-aware charge of the ps8_h2 metadata (None: 8 with use_h2, else 0).
+    cluster     : cluster launch size (None: env AITER_PA_MUSE_PS_CLUSTER, default 16; 0 = plain
+                  launches). work_indptr is padded with empty workers to a multiple of it; the launch
+                  is plain on a CU-masked stream (a cluster launch there may never start). A cluster
+                  launch waits for whole free shader engines, so a kernel running concurrently on
+                  another stream delays it; use cluster=0 when PA overlaps such kernels.
+    dispatch    : "ps" (default), "auto" or "grid"; None reads env AITER_PA_MUSE_PS_DISPATCH
+                  (default "ps"). ps: always PS, so PS verify rows equal decode rows bitwise.
+                  auto (opt-in): with the default schedule (num_workers None), the equal-length decode
+                  shapes of _pa_muse_ps_use_grid (small K+V or many short requests, grid filling
+                  whole waves) are run by the grid entry (pa_muse_fp8_asm kernels, auto split
+                  count; page table = kv_indices viewed as [batch, pages]) when the call has no
+                  sinks and full attention; everything else runs PS. Grid rows are not bitwise
+                  equal to PS rows (both within the FP8 error bound), so with auto the dispatched
+                  decode rows no longer equal PS verify rows bitwise.
+                  "grid" forces the grid entry (equal lengths only).
+    """
+    if q_len not in (1, 8):
+        raise ValueError(f"pa_muse_fp8_ps: q_len must be 1 or 8, got {q_len}")
+    if kv_heads not in (2, 4):
+        raise ValueError(f"pa_muse_fp8_ps: kv_heads must be 2 or 4, got {kv_heads}")
+    if device is None:
+        device = (
+            context_lens.device
+            if isinstance(context_lens, torch.Tensor) and context_lens.is_cuda
+            else torch.device("cuda", torch.cuda.current_device())
+        )
+    lens = torch.as_tensor(context_lens, dtype=torch.int32, device="cpu").contiguous()
+    batch = lens.numel()
+    if batch < 1:
+        raise ValueError("pa_muse_fp8_ps: empty batch")
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    if dispatch is None:
+        dispatch = _os.environ.get("AITER_PA_MUSE_PS_DISPATCH", "ps")
+    if dispatch not in ("auto", "ps", "grid"):
+        raise ValueError(f"pa_muse_fp8_ps: dispatch must be auto / ps / grid, got {dispatch}")
+    lens_list = lens.tolist()
+    page_counts = [(n + _PA_MUSE_PS_PAGE - 1) // _PA_MUSE_PS_PAGE for n in lens_list]
+    equal = all(p == page_counts[0] for p in page_counts)
+    if dispatch == "grid" and not equal:
+        raise ValueError("pa_muse_fp8_ps: dispatch='grid' needs equal page counts")
+    use_grid = dispatch == "grid" or (
+        dispatch == "auto"
+        and num_workers is None
+        and _pa_muse_ps_use_grid(page_counts, q_len, kv_heads, cus) > 0
+    )
+    sched = pa_muse_fp8_ps_schedule(lens, q_len, kv_heads, cus)
+    workers = int(num_workers or sched["num_workers"])
+    pipe = sched["pipe"] if pipe is None else int(pipe)
+    ring_slots = sched["ring_slots"] if ring_slots is None else int(ring_slots)
+    item_pages = sched["item_pages"] if item_pages is None else float(item_pages)
+    h2_ok = kv_heads == 2 and q_len == 8 and (workers + 1) // 2 <= cus
+    if use_h2 is None:
+        use_h2 = h2_ok and _os.environ.get("AITER_PA_MUSE_PS_H2", "1") not in ("", "0")
+    use_h2 = bool(use_h2) and h2_ok
+    if stall_pages is None:
+        stall_pages = _PA_MUSE_PS_H2_STALL if use_h2 else 0.0
+    stall_pages = float(stall_pages) if use_h2 and item_pages > 0 else 0.0
+    if cluster is None:
+        cluster = int(_os.environ.get("AITER_PA_MUSE_PS_CLUSTER", str(_PA_MUSE_PS_CLUSTER)) or 0)
+    cluster = int(cluster) if int(cluster) > 1 else 0
+    if cluster > 16:
+        raise ValueError(f"pa_muse_fp8_ps: cluster must be 0 or 2..16, got {cluster}")
+    # main / q8 objects: the grid is the (padded) worker count; ps8_h2 pads its own grid
+    grid_workers = -(-workers // cluster) * cluster if cluster and not use_h2 else workers
+
+    cap = batch + workers
+    sizes = [grid_workers + 1, 8 * cap, batch + 1, 2 * batch, cap, 4 * batch]
+    host = torch.empty(sum(sizes), dtype=torch.int32, device="cpu", pin_memory=True)
+    views = list(torch.split(host, sizes))
+    info = torch.zeros(8, dtype=torch.int32, device="cpu")
+    _pa_muse_fp8_ps_metadata(
+        lens,
+        views[0],
+        views[1],
+        views[2],
+        views[3],
+        views[4],
+        views[5],
+        info,
+        q_len,
+        workers,
+        item_pages,
+        stall_pages,
+    )
+    num_items, split_rows, groups, _, max_pieces, mergers, _, balanced = info.tolist()
+    dev = host.to(device, non_blocking=True)
+    w_indptr, w_info, r_indptr, f_map, p_map, table = torch.split(dev, sizes)
+
+    pipelined = q_len > 1 and (pipe != 0 if pipe >= 0 else grid_workers <= cus)
+    use_q8 = kv_heads == 4 and q_len == 8 and pipelined
+    waves = 2 if use_h2 else 8 if use_q8 else q_len * kv_heads // 2
+    fuse = "wait" if mergers and max_pieces * waves <= 65535 else "last"
+    heads = kv_heads * _PA_MUSE_PS_GQA
+    rows = max(split_rows, 1)
+    if rows * heads * 64 * 4 > 1 << 31:
+        raise ValueError(
+            f"pa_muse_fp8_ps: {split_rows} split rows x {heads} heads exceed the 2 GiB "
+            "split limit; use fewer workers or a smaller batch"
+        )
+    if counters is None:
+        counters = pa_muse_fp8_ps_counters(device, batch)
+    elif counters.numel() * counters.element_size() < batch * _PA_MUSE_PS_COUNTER_BYTES:
+        raise ValueError("pa_muse_fp8_ps: counters need 64 bytes per request")
+    grid_splits, grid_o, grid_lse = 0, None, None
+    if use_grid:
+        grid_splits = pa_muse_fp8_splits(
+            batch, q_len, kv_heads, max(lens_list), -1, num_cu=cus
+        )
+        if grid_splits > 1:
+            grid_rows = batch * q_len * heads
+            grid_o = torch.empty(grid_rows * grid_splits * 64, dtype=torch.float32, device=device)
+            grid_lse = torch.empty(grid_rows * grid_splits, dtype=torch.float32, device=device)
+    return PaMuseFp8PsMetadata(
+        work_indptr=w_indptr,
+        work_info=w_info.view(cap, 8),
+        reduce_indptr=r_indptr,
+        reduce_final_map=f_map.view(batch, 2),
+        reduce_partial_map=p_map,
+        request_table=table.view(batch, 4),
+        counters=counters,
+        split_o=torch.empty(rows, heads, 64, dtype=torch.float16, device=device),
+        split_lse=torch.empty(rows, heads, dtype=torch.float32, device=device),
+        q_len=q_len,
+        kv_heads=kv_heads,
+        num_workers=workers,
+        pipe=pipe,
+        ring_slots=ring_slots,
+        use_q8=use_q8,
+        fuse_mode=fuse,
+        item_pages=item_pages,
+        num_items=num_items,
+        split_rows=split_rows,
+        groups=groups,
+        max_pieces=max_pieces,
+        balanced=bool(balanced),
+        status=torch.zeros(_PA_MUSE_PS_STATUS_WORDS, dtype=torch.int32, device=device),
+        use_h2=use_h2,
+        stall_pages=stall_pages,
+        h2_slots=_PA_MUSE_PS_H2_SLOTS,
+        cluster=cluster,
+        dispatch="grid" if use_grid else "ps",
+        grid_splits=grid_splits,
+        grid_pages=page_counts[0] if equal else 0,
+        grid_partial_o=grid_o,
+        grid_partial_lse=grid_lse,
+    )
+
+
+def pa_muse_fp8_ps_asm(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    context_lens: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    metadata: PaMuseFp8PsMetadata | None = None,
+    output: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    q_len: int = 1,
+    window_left: int = -1,
+    num_workers: int | None = None,
+    fuse_mode: str | None = None,
+    timeout_us: int | None = None,
+    check: bool | None = None,
+) -> torch.Tensor:
+    """Muse Spark FP8 paged attention on gfx1250, persistent-scheduling mode (PS8), one launch.
+
+    query        : [batch * q_len, kv_heads * 8, 64] float8_e4m3fn
+    key_cache    : [num_pages, 64, kv_heads, 64] float8_e4m3fn (value_cache likewise)
+    context_lens : [batch] int32 on the GPU, KV length including the q_len new tokens
+    kv_indptr    : [batch + 1] int32 on the GPU, cumsum of ceil(context_lens / 64)
+    kv_indices   : int32 physical pages, request b at kv_indices[kv_indptr[b]:kv_indptr[b+1]]
+    metadata     : get_pa_muse_fp8_ps_metadata(...) for these context_lens / q_len / kv_heads;
+                   None builds it here (copies context_lens to the host: a device sync).
+    sinks        : optional fp32 [kv_heads * 8] attention sinks (natural log), every row.
+    q_len        : 1 (decode) or 8 (speculative verify, per-row causal mask)
+    window_left  : -1 (full attention) or 2047 (2048-token window incl. the query)
+    fuse_mode    : None (metadata.fuse_mode), "wait", "last" or "off" (timing only).
+    timeout_us   : wait-mode poll limit per merger (None: 2000 us). A merger that waits longer
+                   (its pieces' workgroups are not running: other streams hold the CUs) stops and
+                   leaves its share to the group's completion, which merges the whole group:
+                   always correct, slower. Counted in metadata.status (pa_muse_fp8_ps_status).
+    check        : debug check after the launch (None: env AITER_PA_MUSE_PS_CHECK=1): syncs the
+                   stream, warns when mergers timed out during this launch (fallback merges ran:
+                   not every workgroup was resident) and, if a launch left counters non-zero (not
+                   expected with PS8), warns and zeroes them. Not CUDA-graph safe.
+    Softmax scale 1/sqrt(64), unit Q/K/V scales. Returns bf16 [batch * q_len, kv_heads * 8, 64].
+    No allocation and no sync when `metadata` and `output` are given and check is off
+    (CUDA-graph safe).
+    """
+    require_gfx1250_asm("pa_muse_fp8_ps_asm")
+    kv_heads = key_cache.shape[2]
+    if metadata is None:
+        metadata = get_pa_muse_fp8_ps_metadata(
+            context_lens, q_len, kv_heads, num_workers, device=query.device
+        )
+    if metadata.q_len != q_len or metadata.kv_heads != kv_heads:
+        raise ValueError(
+            "pa_muse_fp8_ps_asm: metadata built for another q_len / kv_heads"
+        )
+    mode = metadata.fuse_mode if fuse_mode is None else fuse_mode
+    if mode not in _PA_MUSE_PS_MODES:
+        raise ValueError(
+            f"pa_muse_fp8_ps_asm: fuse_mode must be wait / last / off, got {mode}"
+        )
+    if mode == "wait" and metadata.fuse_mode != "wait":
+        raise ValueError("pa_muse_fp8_ps_asm: wait mode needs a merger in every group")
+    if output is None:
+        output = torch.empty(query.shape, dtype=torch.bfloat16, device=query.device)
+    if timeout_us is None:
+        timeout_us = _PA_MUSE_PS_TIMEOUT_US
+    if check is None:
+        check = _os.environ.get("AITER_PA_MUSE_PS_CHECK", "0") not in ("", "0")
+    if (
+        metadata.dispatch == "grid"
+        and sinks is None
+        and window_left < 0
+        and fuse_mode is None
+    ):
+        # dispatch rule (get_pa_muse_fp8_ps_metadata): equal lengths -> kv_indices is the page table
+        batch = metadata.request_table.shape[0]
+        table = kv_indices[: batch * metadata.grid_pages].view(batch, metadata.grid_pages)
+        _pa_muse_fp8_asm(
+            query,
+            key_cache,
+            value_cache,
+            table,
+            context_lens,
+            output,
+            metadata.grid_partial_o,
+            metadata.grid_partial_lse,
+            q_len,
+            window_left,
+            metadata.grid_splits,
+            4,
+        )
+        metadata.last_launch = {
+            "mode": "grid", "q8": False, "h2": False, "cluster": 0, "splits": metadata.grid_splits
+        }
+        return output
+    before = metadata.status.tolist() if check and metadata.status is not None else None
+    code = _pa_muse_fp8_ps_asm(
+        query,
+        key_cache,
+        value_cache,
+        context_lens,
+        kv_indptr,
+        kv_indices,
+        metadata.work_indptr,
+        metadata.work_info,
+        metadata.split_o,
+        metadata.split_lse,
+        metadata.reduce_indptr,
+        metadata.reduce_partial_map,
+        metadata.request_table,
+        metadata.counters,
+        output,
+        sinks,
+        metadata.status,
+        q_len,
+        kv_heads,
+        window_left,
+        metadata.ring_slots,
+        metadata.pipe,
+        _PA_MUSE_PS_MODES[mode],
+        1 if metadata.use_q8 else 0,
+        int(timeout_us),
+        -1 if metadata.use_h2 else 0,
+        metadata.h2_slots,
+        metadata.cluster,
+    )
+    names = {v: k for k, v in _PA_MUSE_PS_MODES.items()}
+    metadata.last_launch = {
+        "mode": names[code & 3],
+        "q8": bool(code & 4),
+        "h2": bool(code & 8),
+        "cluster": (code >> 8) & 31,
+    }
+    if check:
+        _pa_muse_fp8_ps_check(metadata, before)
+    return output
+
+
+def pa_muse_fp8_ps_status(metadata: PaMuseFp8PsMetadata, reset: bool = False) -> dict:
+    """Status of the launches of `metadata` so far (syncs the current stream):
+    timed_out_mergers (wait-mode mergers that stopped polling: not every workgroup was
+    resident), fallback_merges (whole-group merges that replaced their shares:
+    [by a merger ready after a timeout, by the group's last F add, by a worker's exit check]),
+    counter_groups_nonzero (reduce groups whose 64-byte counters are not zero: 0 between
+    launches). reset=True zeroes the status words."""
+    torch.cuda.current_stream().synchronize()
+    words = metadata.status.tolist() if metadata.status is not None else [0] * 4
+    ctr = metadata.counters[: max(metadata.groups, 1) * _PA_MUSE_PS_COUNTER_BYTES // 4]
+    nonzero = int((ctr.view(-1, _PA_MUSE_PS_COUNTER_BYTES // 4) != 0).any(dim=1).sum().item())
+    if reset and metadata.status is not None:
+        metadata.status.zero_()
+    return {
+        "timed_out_mergers": words[0],
+        "fallback_merges": words[1:4],
+        "counter_groups_nonzero": nonzero,
+    }
+
+
+def _pa_muse_fp8_ps_check(metadata: PaMuseFp8PsMetadata, before) -> None:
+    st = pa_muse_fp8_ps_status(metadata)
+    timed_out = st["timed_out_mergers"] - (before[0] if before else 0)
+    merges = [a - b for a, b in zip(st["fallback_merges"], before[1:4] if before else [0] * 3)]
+    if timed_out or any(merges):
+        _warnings.warn(
+            f"pa_muse_fp8_ps_asm: {timed_out} wait-mode mergers timed out in this launch (not "
+            f"every workgroup was resident: CUs held by other streams or a CU mask?); the output "
+            f"is correct ({sum(merges)} whole-group fallback merges) but the launch was slow. "
+            f"Use fuse_mode='last' or fewer workers if this persists.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    if st["counter_groups_nonzero"]:
+        _warnings.warn(
+            f"pa_muse_fp8_ps_asm: {st['counter_groups_nonzero']} reduce-group counters left "
+            "non-zero (aborted launch?); zeroing them",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        metadata.counters.zero_()
 
 
 def pa_reduce_v1(
