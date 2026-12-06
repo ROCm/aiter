@@ -1,0 +1,73 @@
+<svg viewBox="0 0 1020 390" xmlns="http://www.w3.org/2000/svg"><style>text { font-family: Helvetica, Arial, sans-serif; }
+.title { font-size: 14.5px; font-weight: 700; fill: #1d2330; }
+.subt { font-size: 11.5px; fill: #5b6475; }
+.lbl { font-size: 12px; fill: #1d2330; font-weight: 600; }
+.sm { font-size: 11px; fill: #1d2330; }
+.mu { font-size: 11px; fill: #5b6475; }
+.wh { font-size: 11.5px; fill: #fff; font-weight: 600; }
+.whsm { font-size: 10.5px; fill: #fff; font-weight: 600; }</style>
+  <text x="18" y="26" class="title">Figure 3. The Ping-Pong schedule on one SIMD (Group 0 vs Group 1 in opposite phases)</text>
+  <text x="18" y="44" class="subt">One team runs high-priority MFMAs (s_setprio 1) while the other team runs low-priority Softmax + HBM gather (s_setprio 0) on the same SIMD.</text>
+  <rect x="130" y="60" width="250" height="24" rx="4" fill="#eef1f6"/>
+  <text x="255" y="76" text-anchor="middle" class="lbl">Phase A (~512 cyc)</text>
+  <rect x="414" y="60" width="250" height="24" rx="4" fill="#eef1f6"/>
+  <text x="539" y="76" text-anchor="middle" class="lbl">Phase B (~512 cyc)</text>
+  <rect x="698" y="60" width="250" height="24" rx="4" fill="#eef1f6"/>
+  <text x="823" y="76" text-anchor="middle" class="lbl">Next Phase A (~512 cyc)</text>
+  <rect x="386" y="60" width="22" height="246" rx="4" fill="#c94038"/><text x="397" y="185" text-anchor="middle" class="whsm" transform="rotate(-90 397 185)">s_barrier (all 8 waves)</text>
+  <rect x="670" y="60" width="22" height="246" rx="4" fill="#c94038"/><text x="681" y="185" text-anchor="middle" class="whsm" transform="rotate(-90 681 185)">s_barrier (all 8 waves)</text>
+  <rect x="954" y="60" width="22" height="246" rx="4" fill="#c94038"/><text x="965" y="185" text-anchor="middle" class="whsm" transform="rotate(-90 965 185)">s_barrier (all 8 waves)</text>
+  <text x="18" y="124" class="lbl" fill="#2f6db5">Group 0</text>
+  <text x="18" y="140" class="mu">(even tiles)</text>
+  <rect x="130" y="96" width="118" height="62" rx="6" fill="#2f6db5"/>
+  <text x="189" y="118" text-anchor="middle" class="wh">PV(2j-2)</text>
+  <text x="189" y="135" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="189" y="150" text-anchor="middle" class="whsm">reads P_e(2j-2)</text> <rect x="252" y="96" width="128" height="62" rx="6" fill="#1e5394"/>
+  <text x="316" y="118" text-anchor="middle" class="wh">QK(2j)</text>
+  <text x="316" y="135" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="316" y="150" text-anchor="middle" class="whsm">writes M_even</text> <rect x="414" y="96" width="132" height="62" rx="6" fill="#5e97db"/>
+  <text x="480" y="118" text-anchor="middle" class="wh">Softmax(2j)</text>
+  <text x="480" y="135" text-anchor="middle" class="whsm">VALU prio=0</text>
+  <text x="480" y="150" text-anchor="middle" class="whsm">writes P_even(2j)</text> <rect x="550" y="96" width="114" height="62" rx="6" fill="#7b4bb7"/>
+  <text x="607" y="118" text-anchor="middle" class="wh">Gather(2j+2)</text>
+  <text x="607" y="135" text-anchor="middle" class="whsm">VMEM prio=0</text>
+  <text x="607" y="150" text-anchor="middle" class="whsm">HBM -&gt; LDS</text> <rect x="698" y="96" width="118" height="62" rx="6" fill="#2f6db5"/>
+  <text x="757" y="118" text-anchor="middle" class="wh">PV(2j)</text>
+  <text x="757" y="135" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="757" y="150" text-anchor="middle" class="whsm">reads P_even(2j)</text> <rect x="820" y="96" width="128" height="62" rx="6" fill="#1e5394"/>
+  <text x="884" y="118" text-anchor="middle" class="wh">QK(2j+2)</text>
+  <text x="884" y="135" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="884" y="150" text-anchor="middle" class="whsm">writes M_even</text>
+  <text x="18" y="208" class="lbl" fill="#d97724">Group 1</text>
+  <text x="18" y="224" class="mu">(odd tiles)</text>
+  <rect x="130" y="180" width="132" height="62" rx="6" fill="#eb9d52"/>
+  <text x="196" y="202" text-anchor="middle" class="wh">Softmax(2j-1)</text>
+  <text x="196" y="219" text-anchor="middle" class="whsm">VALU prio=0</text>
+  <text x="196" y="234" text-anchor="middle" class="whsm">writes P_odd(2j-1)</text> <rect x="266" y="180" width="114" height="62" rx="6" fill="#7b4bb7"/>
+  <text x="323" y="202" text-anchor="middle" class="wh">Gather(2j+1)</text>
+  <text x="323" y="219" text-anchor="middle" class="whsm">VMEM prio=0</text>
+  <text x="323" y="234" text-anchor="middle" class="whsm">HBM -&gt; LDS</text> <rect x="414" y="180" width="118" height="62" rx="6" fill="#d97724"/>
+  <text x="473" y="202" text-anchor="middle" class="wh">PV(2j-1)</text>
+  <text x="473" y="219" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="473" y="234" text-anchor="middle" class="whsm">reads P_odd(2j-1)</text> <rect x="536" y="180" width="128" height="62" rx="6" fill="#b55d14"/>
+  <text x="600" y="202" text-anchor="middle" class="wh">QK(2j+1)</text>
+  <text x="600" y="219" text-anchor="middle" class="whsm">MFMA prio=1</text>
+  <text x="600" y="234" text-anchor="middle" class="whsm">writes M_odd</text> <rect x="698" y="180" width="132" height="62" rx="6" fill="#eb9d52"/>
+  <text x="764" y="202" text-anchor="middle" class="wh">Softmax(2j+1)</text>
+  <text x="764" y="219" text-anchor="middle" class="whsm">VALU prio=0</text>
+  <text x="764" y="234" text-anchor="middle" class="whsm">writes P_odd(2j+1)</text> <rect x="834" y="180" width="114" height="62" rx="6" fill="#7b4bb7"/>
+  <text x="891" y="202" text-anchor="middle" class="wh">Gather(2j+3)</text>
+  <text x="891" y="219" text-anchor="middle" class="whsm">VMEM prio=0</text>
+  <text x="891" y="234" text-anchor="middle" class="whsm">HBM -&gt; LDS</text>
+  <text x="18" y="282" class="lbl" fill="#2d8a56">SIMD result</text>
+  <text x="18" y="296" class="mu">(MFMA pipe)</text>
+  <rect x="130" y="264" width="250" height="36" rx="5" fill="#2d8a56"/>
+  <text x="255" y="286" text-anchor="middle" class="wh">MFMA 100% busy (G0) + VALU hidden (G1)</text>
+  <rect x="414" y="264" width="250" height="36" rx="5" fill="#2d8a56"/>
+  <text x="539" y="286" text-anchor="middle" class="wh">MFMA 100% busy (G1) + VALU hidden (G0)</text>
+  <rect x="698" y="264" width="250" height="36" rx="5" fill="#2d8a56"/>
+  <text x="823" y="286" text-anchor="middle" class="wh">MFMA 100% busy (G0) + VALU hidden (G1)</text>
+  <rect x="130" y="320" width="846" height="54" rx="6" fill="#edf8f1" stroke="#8fd1a6"/>
+  <text x="146" y="341" class="lbl" fill="#175532">Why one single barrier serves BOTH teams at once:</text>
+  <text x="146" y="360" class="sm">At the Phase A -&gt; B barrier: Group 0 publishes M_even (for its own Softmax in B), AND Group 1 publishes P_odd (for its own PV in B).</text>
+</svg>

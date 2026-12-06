@@ -115,6 +115,23 @@ def _flydsl_mla_reduce_enabled() -> bool:
     return bool(_Env().enabled)
 
 
+def _mla_flydsl_ps1_gfx950(
+    nhead, max_seqlen_q, q_dtype, kv_dtype, page_size, cp_world_size
+) -> bool:
+    """Opt-in gate (``AITER_MLA_DECODE_PS1_FLYDSL=1``) for the gfx950 FlyDSL PS1
+    kernel: FP8 KV with FP8 Q, or BF16 Q it quantizes per row, up to 128 packed
+    query rows per work item. Its work items are the FP8 head plan's."""
+    return (
+        get_gfx() == "gfx950"
+        and os.environ.get("AITER_MLA_DECODE_PS1_FLYDSL", "0") == "1"
+        and page_size == 1
+        and q_dtype in (dtypes.fp8, dtypes.bf16)
+        and kv_dtype == dtypes.fp8
+        and cp_world_size == 1
+        and nhead * max_seqlen_q <= 128
+    )
+
+
 def _mla_decode_reduce_v1_dispatch(
     partial_output,
     partial_lse,
@@ -1567,22 +1584,29 @@ def mla_decode_fwd(
         if fp32_single_split_lse:
             return o, final_lse
     else:
+        flydsl_ps1_gfx950 = _mla_flydsl_ps1_gfx950(
+            ori_nhead, max_seqlen_q, q.dtype, kv_buffer.dtype, page_size, cp_world_size
+        )
         head_plan, max_splits = _mla_decode_launch_plan(
             ori_nhead,
             max_seqlen_q,
-            q.dtype,
+            dtypes.fp8 if flydsl_ps1_gfx950 else q.dtype,
             kv_buffer.dtype,
             fast_mode,
             intra_batch_mode,
             page_size,
             cp_world_size,
             g_kv_indptr is not None,
-            q_scale is not None and kv_scale is not None,
+            (q_scale is not None or flydsl_ps1_gfx950) and kv_scale is not None,
         )
         if num_kv_splits is None:
             num_kv_splits = max_splits
         use_ps1_asm = head_plan.backend == _MlaBackendId.PS1_FP8_ASM
-        use_flydsl_ps1 = use_ps1_asm or head_plan.backend == _MlaBackendId.FLYDSL_PS1
+        use_flydsl_ps1 = (
+            use_ps1_asm
+            or head_plan.backend == _MlaBackendId.FLYDSL_PS1
+            or (flydsl_ps1_gfx950 and head_plan.plan == _MlaHeadPlanKind.NATIVE)
+        )
         if use_flydsl_ps1:
             pass
         elif head_plan.plan in (
@@ -1667,7 +1691,9 @@ def mla_decode_fwd(
                 cp_world_size,
                 cp_rank,
             )
-        elif use_flydsl_ps1 and q.dtype == dtypes.bf16:
+        elif (
+            use_flydsl_ps1 and q.dtype == dtypes.bf16 and kv_buffer.dtype == dtypes.bf16
+        ):
             from aiter.ops.flydsl.mla_kernels import flydsl_mla_pagesize1_bf16_bf16
 
             flydsl_mla_pagesize1_bf16_bf16(
