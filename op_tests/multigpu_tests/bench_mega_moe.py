@@ -821,6 +821,22 @@ class DeviceMoEPipeline:
         torch.cuda.synchronize()
         self.comm.barrier()
 
+        unique = getattr(self.mega, "_uniq", None)
+        if unique is not None and unique.tuning.independent_replay:
+            layers, x = [], self.x0_static
+            for index in range(self.n_layers):
+                ids, weights = self.routings[index]
+                layer = unique.capture_independent_layer(x, weights, ids,
+                    w1=self.w1_a, w2=self.w2_a, w1_scale=self.w1_s, w2_scale=self.w2_s,
+                    input_transform=_rmsnorm, output_transform=lambda value, result: value + result)
+                layers.append(layer)
+                x = layer["output"]
+            self.graph = unique.make_independent_replay(layers)
+            self.out_static = x
+            torch.cuda.synchronize()
+            self.comm.barrier()
+            return
+
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph):
             self.out_static = self._pipeline(self.x0_static)
@@ -838,6 +854,17 @@ class DeviceMoEPipeline:
         torch.cuda.current_stream().wait_stream(s)
         torch.cuda.synchronize()
         self.comm.barrier()
+
+        unique = getattr(self.mega, "_uniq", None)
+        if unique is not None and unique.tuning.independent_replay:
+            ids, weights = self.routings[0]
+            layer = unique.capture_independent_layer(self.xn_megamoe_static, weights, ids,
+                w1=self.w1_a, w2=self.w2_a, w1_scale=self.w1_s, w2_scale=self.w2_s)
+            self.graph_megamoe = unique.make_independent_replay([layer])
+            self.out_megamoe_static = layer["output"]
+            torch.cuda.synchronize()
+            self.comm.barrier()
+            return
 
         self.graph_megamoe = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph_megamoe):
