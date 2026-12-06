@@ -3033,8 +3033,26 @@ def compile_mixed_moe_gemm2_common(
     xcd_swizzle: int = 0,
     shared_expert_id: int | None = None,
     use_global_a: bool = True,
+    per_token: bool = False,
 ):
-    """Compile stage2 kernel (moe_gemm2): A2 @ W2.T -> [tokens, model_dim], atomic-add."""
+    """Compile stage2 kernel (moe_gemm2): A2 @ W2.T -> [tokens, model_dim], atomic-add.
+
+    per_token: fp8 A x fp8 W with QuantType.per_Token scales instead of MX block
+    scales. arg_scale_x is fp32 [tokens * topk] (one scale a route, in A2's row
+    order) and arg_scale_w fp32 [experts * model_dim] (one scale an output
+    channel). The MFMA runs with unit block scales and the epilogue multiplies
+    each element by its channel scale and its row by the route scale (and by the
+    routed weight when doweight_stage2).
+    """
+    per_token = bool(per_token)
+    if per_token and not (a_dtype == "fp8" and b_dtype == "fp8"):
+        raise ValueError("per_token stage2 requires a_dtype='fp8' and b_dtype='fp8'")
+    if per_token and (enable_bias or shared_expert_id is not None):
+        raise ValueError("per_token stage2 supports neither bias nor a shared expert")
+    if per_token and str(out_dtype).strip().lower() == "fp8":
+        raise ValueError("per_token stage2 has no fp8 output")
+    # A row weight is staged in LDS for the routed weight and/or the route scale.
+    row_w = bool(doweight_stage2) or per_token
     heterogeneous_b = shared_expert_id is not None
     if heterogeneous_b and shared_expert_id != experts - 1:
         raise ValueError(
@@ -3226,6 +3244,8 @@ def compile_mixed_moe_gemm2_common(
             f"{cumul_tag}{xcd_tag}{acc_tag}"
         )
     variant_tags += "_aglobal" if use_global_a else "_abuffer"
+    if per_token:
+        variant_tags += "_pt"
     module_name = (
         f"mfma_moe2_a{a_dtype}_w{b_dtype}_{out_s}_{epilog_tag}"
         f"_t{tile_m}x{tile_n}x{tile_k}{variant_tags}"
@@ -3233,7 +3253,7 @@ def compile_mixed_moe_gemm2_common(
     lds_x_bytes = 2 * int(tile_m) * int(lds_stride) * int(a_elem_bytes)
     lds_out_bytes = 2 * int(tile_m) * int(tile_n) if _use_cshuffle_epilog else 0
     lds_tid_bytes = int(tile_m) * 4
-    lds_tw_bytes = (int(tile_m) * 4) if bool(doweight_stage2) else 0
+    lds_tw_bytes = (int(tile_m) * 4) if row_w else 0
     lds_total_bytes = max(lds_x_bytes, lds_out_bytes) + lds_tid_bytes + lds_tw_bytes
     lds_total_elems = lds_total_bytes if a_elem_bytes == 1 else (lds_total_bytes // 2)
 
@@ -3364,7 +3384,7 @@ def compile_mixed_moe_gemm2_common(
             lds_tid = fx.recast_iter(fx.Int32, lds_x) + fx.Int64(lds_tid_off // 4)
             lds_tw = (
                 fx.recast_iter(fx.Float32, lds_x) + fx.Int64(lds_tw_off // 4)
-                if doweight_stage2
+                if row_w
                 else None
             )
 
@@ -3407,7 +3427,7 @@ def compile_mixed_moe_gemm2_common(
             num_valid_i32 = rocdl.ReadfirstlaneOp(T.i32, num_valid_i32).res
             num_valid_idx = fx.Index(num_valid_i32)
 
-            if const_expr(is_f4_a or is_f8_a):
+            if const_expr((is_f4_a or is_f8_a) and not per_token):
                 # #3476: use 256-padded K/32 to match host scale padding.
                 kblk = scale_kblk_padded
                 scale_rows = (num_valid_idx + 31) // 32 * 32
@@ -3421,7 +3441,8 @@ def compile_mixed_moe_gemm2_common(
 
             kblk_w = scale_kblk_padded
             mn_w = experts * model_dim
-            sw_nbytes_idx = mn_w * kblk_w
+            # per_token: fp32 [experts * model_dim].
+            sw_nbytes_idx = mn_w * (4 if per_token else kblk_w)
             sw_nbytes_i32 = fx.Int32(sw_nbytes_idx)
             sw_rsrc = ptr_rsrc(arg_scale_w, sw_nbytes_i32)
             shared_scale_rows = ((model_dim + 255) // 256) * 256
@@ -3825,6 +3846,10 @@ def compile_mixed_moe_gemm2_common(
                     return b_tile
 
                 def load_scale(arg_scale, rsrc, scale_info, ku, mni):
+                    if const_expr(per_token):
+                        # Unit e8m0 block scales (127 = 2^0) in every byte: the
+                        # fp32 scales are applied in the epilogue.
+                        return fx.Vector.from_elements([fx.Int32(0x7F7F7F7F)], i32_t)
                     k_lane = lane_div_16
                     n_lane = lane_mod_16
                     idx_pack = (
@@ -4064,7 +4089,22 @@ def compile_mixed_moe_gemm2_common(
                     acc_list = list(acc_in)
                     epilogue_pf = None
                     bias = None
+                    wsc = None
                     if const_expr(prefetch_epilogue):
+                        if const_expr(per_token):
+                            wsc = []
+                            for ni in range_constexpr(body_num_acc_n):
+                                global_n = (
+                                    body_by_n + n_tile_base + ni * 16 + lane_mod_16
+                                )
+                                wsc.append(
+                                    buffer_ops.buffer_load(
+                                        sw_rsrc,
+                                        expert_off_idx + global_n,
+                                        vec_width=1,
+                                        dtype=T.f32,
+                                    )
+                                )
                         if const_expr(enable_bias):
                             bias = []
                             for ni in range_constexpr(body_num_acc_n):
@@ -4074,7 +4114,7 @@ def compile_mixed_moe_gemm2_common(
                                 bias_offset = expert_off_idx + global_n
                                 bias.append(load_bias_scalar(bias_rsrc, bias_offset))
                         tw_pf = None
-                        if const_expr(doweight_stage2):
+                        if const_expr(row_w):
                             tw_pf = []
                             lane_div_16_mul4_pf = lane_div_16 * 4
                             T.vec(4, f32)
@@ -4102,7 +4142,7 @@ def compile_mixed_moe_gemm2_common(
                                     )
                                     for ii in range_constexpr(4):
                                         tw_pf.append(fx.Vector(tw_v4)[ii])
-                        epilogue_pf = (None, tw_pf, bias)
+                        epilogue_pf = (wsc, tw_pf, bias)
 
                     c0_i64 = fx.Int64(0)
 
@@ -4318,6 +4358,27 @@ def compile_mixed_moe_gemm2_common(
                             tw_val_m = buffer_ops.buffer_load(
                                 sorted_w_rsrc, tid_row, vec_width=1, dtype=f32
                             )
+                        if const_expr(per_token):
+                            # Route scale of A2 row t * topk + s; padded and
+                            # dropped rows read row 0 (their output is masked).
+                            t_pt = tid_val & fx.Int32(0xFFFFFF)
+                            s_pt = fx.Uint32(tid_val) >> 24
+                            pt_valid = (
+                                fx.Uint32(fx.Int32(tid_row)) < fx.Uint32(num_valid_i32)
+                            ) & (
+                                (fx.Uint32(t_pt) < fx.Uint32(tokens_i32_guard))
+                                & (s_pt < fx.Uint32(topk))
+                            )
+                            a_row_pt = pt_valid.select(
+                                t_pt * fx.Int32(topk) + fx.Int32(s_pt), fx.Int32(0)
+                            )
+                            a_sc_pt = buffer_ops.buffer_load(
+                                sx_rsrc, a_row_pt, vec_width=1, dtype=f32
+                            )
+                            if const_expr(doweight_stage2):
+                                tw_val_m = tw_val_m * a_sc_pt
+                            else:
+                                tw_val_m = a_sc_pt
                         if const_expr(use_buf_atomic_pre):
                             t_pre = tid_val & fx.Int32(0xFFFFFF)
                             s_pre = fx.Uint32(tid_val) >> 24
@@ -4339,7 +4400,7 @@ def compile_mixed_moe_gemm2_common(
                             fx.Vector.from_elements([stored_val], fx.Int32),
                             lds_tid + fx.Int32(tx),
                         )
-                        if const_expr(doweight_stage2):
+                        if const_expr(row_w):
                             fx.ptr_store(
                                 fx.Vector.from_elements([tw_val_m], fx.Float32),
                                 lds_tw + fx.Int32(tx),
@@ -4588,8 +4649,11 @@ def compile_mixed_moe_gemm2_common(
 
                 tw_pf = None
                 bias_pf = None
+                wsc_pf = None
                 if const_expr(epilogue_pf is not None):
-                    _, tw_pf, bias_pf = epilogue_pf
+                    wsc_pf, tw_pf, bias_pf = epilogue_pf
+                if const_expr(per_token and (wsc_pf is None or tw_pf is None)):
+                    raise RuntimeError("per_token stage2 needs the epilogue prefetch")
 
                 mask24_i32 = fx.Int32(0xFFFFFF)
                 topk_i32_v = topk_i32
@@ -4624,7 +4688,7 @@ def compile_mixed_moe_gemm2_common(
                     num_acc_n: int,
                     lds_out,
                 ):
-                    if const_expr(doweight_stage2):
+                    if const_expr(row_w):
                         tw_idx = (mi * 4) + ii
                         if const_expr(tw_pf is not None):
                             tw = tw_pf[tw_idx]
@@ -4637,10 +4701,12 @@ def compile_mixed_moe_gemm2_common(
                         col_local = col_base_local + (ni * 16)
                         acc_idx = mi * num_acc_n + ni
                         v = fx.Vector(acc[acc_idx])[ii]
+                        if const_expr(per_token):
+                            v = v * wsc_pf[ni]
                         if const_expr(enable_bias):
                             v = v + bias_pf[ni]
 
-                        if const_expr(doweight_stage2):
+                        if const_expr(row_w):
                             v = v * tw
                         out_ty = fx.Numeric.from_ir_type(out_elem())
                         v_out = v.to(out_ty)

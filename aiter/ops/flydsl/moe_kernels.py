@@ -49,6 +49,7 @@ def _warn_tile_override(axis: str, inter_dim: int, requested: int, resolved: int
 
 _SUFFIX_RE = re.compile(
     r"(?:_kw(?P<kw>\d+))?(?P<fp4>_fp4)?(?P<fp8>_fp8)?(?:_sbm(?P<sbm>\d+))?"
+    r"(?P<pt>_pt)?"
     r"(?:_sh(?P<shm>\d+)x(?P<shn>\d+)x(?P<shk>\d+)(?:kw(?P<shkw>\d+))?)?$"
 )
 
@@ -282,6 +283,8 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
     """Lookup kernel params by name.
 
     Strips ``_kw{N}`` / ``_fp4`` / ``_fp8`` / ``_sbm{N}`` suffixes transparently.
+    ``_pt`` on an afp8_wfp8 stage 2 selects QuantType.per_Token scales (fp32, one a
+    route and one an output channel) instead of MX block scales (``per_token``).
     ``_sh{M}x{N}x{K}[kw{W}]`` gives the a16w4 shared-expert tile (``shared_tile_m/n/k``,
     ``shared_k_wave``). The kernel uses it only when the call gives shared weights.
     """
@@ -302,6 +305,14 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
                 extra["out_dtype"] = "fp8"
             if m.group("sbm") is not None:
                 extra["sort_block_m"] = int(m.group("sbm"))
+            if m.group("pt"):
+                if not (
+                    params.get("stage") == 2
+                    and params.get("a_dtype") == "fp8"
+                    and params.get("b_dtype") == "fp8"
+                ):
+                    return None
+                extra["per_token"] = True
             if m.group("shm") is not None:
                 extra["shared_tile_m"] = int(m.group("shm"))
                 extra["shared_tile_n"] = int(m.group("shn"))
@@ -1073,6 +1084,7 @@ def compile_flydsl_moe_stage2(
     enable_bias: bool = False,
     mode: str = "atomic",
     use_global_a: bool = True,
+    per_token: bool = False,
 ):
     """Compile stage2 kernel (cached via underlying lru_cache)."""
     # a16w-mix (bf16 A x {fp4 mxfp4, int4, bf16} W) down-proj: build the ported gemm2
@@ -1133,6 +1145,9 @@ def compile_flydsl_moe_stage2(
             model_dim_pad=model_dim_pad,
             inter_dim_pad=inter_dim_pad,
             enable_bias=enable_bias,
+            # Only the per_Token kernels carry the key, so every other
+            # kernel's cache entry is unchanged.
+            **({"per_token": True} if per_token else {}),
         )
     else:
         raise ValueError(
@@ -2501,6 +2516,7 @@ def _flydsl_moe_stage2_impl(
     fused_shared_w2_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    per_token: bool = False,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
@@ -2603,6 +2619,36 @@ def _flydsl_moe_stage2_impl(
             )
         return out
 
+    if per_token:
+        # QuantType.per_Token: fp32 scales, one a route (A2 row order) and one
+        # an output channel of each expert; applied in the kernel's epilogue.
+        if not (a_dtype == "fp8" and b_dtype == "fp8"):
+            raise NotImplementedError(
+                f"per_token stage2 is fp8 x fp8 only, got {a_dtype} x {b_dtype}"
+            )
+        if bias is not None or return_per_slot:
+            raise NotImplementedError(
+                "per_token stage2 supports neither bias nor return_per_slot"
+            )
+        _rows = inter_states.shape[0] * inter_states.shape[1]
+        if (
+            a2_scale is None
+            or a2_scale.dtype != torch.float32
+            or a2_scale.numel() != _rows
+        ):
+            raise ValueError(
+                "per_token stage2 needs a2_scale as fp32 with one value a route "
+                f"({_rows}), got {None if a2_scale is None else (a2_scale.dtype, tuple(a2_scale.shape))}"
+            )
+        if (
+            w2_scale is None
+            or w2_scale.dtype != torch.float32
+            or w2_scale.numel() != w2.shape[0] * w2.shape[1]
+        ):
+            raise ValueError(
+                "per_token stage2 needs w2_scale as fp32 [experts, model_dim], got "
+                f"{None if w2_scale is None else (w2_scale.dtype, tuple(w2_scale.shape))}"
+            )
     if inter_states.ndim != 3:
         raise ValueError(
             "stage2 intermediate must be 3D "
@@ -2784,6 +2830,7 @@ def _flydsl_moe_stage2_impl(
         inter_dim_pad=inter_dim_pad,
         xcd_swizzle=xcd_swizzle,
         enable_bias=(bias is not None),
+        **({"per_token": True} if per_token else {}),
     )
     _run_compiled(exe, args)
 
@@ -2848,6 +2895,7 @@ def flydsl_moe_stage2(
     fused_shared_w2_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    per_token: bool = False,
 ) -> torch.Tensor:
     """Down-projection GEMM (MOE stage2). Supports atomic/reduce modes.
 
@@ -2912,6 +2960,7 @@ def flydsl_moe_stage2(
         fused_shared_w2_scale=fused_shared_w2_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        per_token=per_token,
     )
 
 
