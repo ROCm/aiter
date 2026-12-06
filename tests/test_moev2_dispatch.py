@@ -1293,9 +1293,9 @@ def test_a_1stage_plan_runs_on_a_contiguous_input_and_sorts_in_the_row_mode(
     monkeypatch,
 ):
     from aiter.moev2 import hooks
-    from aiter.moev2.execute import steps
     from aiter.moev2.execute.metadata import AsmMoeMode
     from aiter.moev2.migration import a4w4, local
+    from aiter.moev2.segments import asm
 
     class Stop(Exception):
         pass
@@ -1319,7 +1319,7 @@ def test_a_1stage_plan_runs_on_a_contiguous_input_and_sorts_in_the_row_mode(
     }
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
-    monkeypatch.setattr(steps, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(asm, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(tuned, "lookup", lambda problem: row)
     monkeypatch.setattr(hooks, "record_kernel", record_kernel)
     modes, inputs = [], []
@@ -1729,11 +1729,43 @@ def test_the_executor_walks_the_plan_and_frees_the_run_on_return():
         gc.enable()
     assert seen == [("own.sort", 32), ("own.rest", 32)]
     assert out.tolist() == [[0.0, 1.0], [2.0, 3.0]]
-    # A segment that does not override `execute` runs the step for its `covers`.
     lone = Segment()
     lone.name, lone.covers = "lone", (Op.ACT, Op.ACT)
-    with pytest.raises(NotImplementedError, match=r"lone \(covers .*TwoStage"):
+    with pytest.raises(NotImplementedError, match="lone: no execute"):
         executor.run(c, metadata, plan(lone), dtypes.bf16)
+
+
+def test_the_fhmoe_stages_take_no_flydsl_stage_arguments():
+    from aiter.moev2.segments import flydsl_fhmoe
+
+    run = types.SimpleNamespace(
+        stage1_func=flydsl_fhmoe._flydsl_fhmoe_stage1_wrapper,
+        stage2_func=flydsl_fhmoe._flydsl_fhmoe_stage2_wrapper,
+    )
+    for gemm1 in (
+        flydsl_fhmoe.FlydslFhmoeGemm1(),
+        flydsl_fhmoe.FlydslFhmoeGemm1Quant(),
+    ):
+        assert gemm1.stage1_args(run, None) == {}
+    assert flydsl_fhmoe.FlydslFhmoeGemm2().stage2_args(run, Params()) == {}
+
+
+def test_the_flydsl_stage2_arguments_keep_legacys_order():
+    from aiter.moev2.segments.flydsl import _flydsl_stage2_wrapper
+    from aiter.moev2.segments.mxfp4 import _flydsl_stage2_args
+
+    topk_ids = object()
+    stage2 = functools.partial(_flydsl_stage2_wrapper, skip_dropped_routes=True)
+    run = types.SimpleNamespace(
+        stage2_func=_flydsl_stage2_wrapper,
+        c={"expert_mask": None, "num_local_tokens": None, "doweight_stage1": False},
+        metadata=types.SimpleNamespace(stage2=stage2),
+        values={"sorted": types.SimpleNamespace(topk_ids=topk_ids)},
+        facts=CallFacts(),
+    )
+    args = _flydsl_stage2_args(run)
+    assert list(args) == ["topk_ids", "use_valid_token_count"]
+    assert args["topk_ids"] is topk_ids
 
 
 @pytest.mark.parametrize(
@@ -1744,7 +1776,6 @@ def test_two_stage_inputs_contiguous_and_a2_zeroed_like_legacy(
     monkeypatch, a2_scale, zeroed, row_major
 ):
     from aiter.moev2 import hooks
-    from aiter.moev2.execute import steps
     from aiter.moev2.migration import a8w8_pt, local
     from aiter.moev2.segments.quant import QuantA1
 
@@ -1775,7 +1806,7 @@ def test_two_stage_inputs_contiguous_and_a2_zeroed_like_legacy(
     monkeypatch.setattr(tuned, "lookup", lambda problem: None)
     monkeypatch.setattr(QuantA1, "run", quant_a1)
     monkeypatch.setattr(hooks, "record_kernel", record_kernel)
-    monkeypatch.setattr(steps.torch, "zeros", spy_zeros)
+    monkeypatch.setattr(torch, "zeros", spy_zeros)
     seen = []
     call = _per_tensor_op_call()
     wide = torch.empty(2, 128, dtype=dtypes.bf16)

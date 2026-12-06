@@ -30,12 +30,13 @@ from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec, scale_spec
-from .base import Cap, DefaultKernels, RowRejection, Segment, UntunedFallback
+from .base import Cap, DefaultKernels, RowRejection, UntunedFallback
 from .defaults import BLOCK_SIZE_M
 from .flydsl import (
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_wrapper,
+    _needs_swiglu_bias_support,
 )
 from .mxmoe import (
     _is_inline_sort_cfg,
@@ -46,6 +47,7 @@ from .mxmoe import (
     _mxmoe_gemm2_sort_block_m,
 )
 from .sort import AUX_SORT_OPUS
+from .stage import Stage1, Stage2
 
 
 def mxfp4():
@@ -418,7 +420,42 @@ def _stage1_fused_quant(kernel_name) -> str:
     return "fp8" if "_fp8" in options else ("fp4" if "_fp4" in options else "")
 
 
-class _FlydslStage1(Segment):
+def _flydsl_stage2_args(run):
+    """`Stage2.stage2_args` of the FlyDSL and MXMOE stage 2 kernels."""
+    stage2_func = run.stage2_func
+    if stage2_func not in (
+        _flydsl_stage2_wrapper,
+        _flydsl_v2_stage2_wrapper,
+        _mxfp4_a4w4_stage2_fw,
+    ):
+        return {}
+    c = run.c
+    args = {}
+    if c["expert_mask"] is not None:
+        args["expert_mask"] = c["expert_mask"]
+        args["topk_ids"] = run.values["sorted"].topk_ids
+    stage2_keywords = getattr(run.metadata.stage2, "keywords", None) or {}
+    if stage2_keywords.get("skip_dropped_routes"):
+        # The reduction reads topk_ids to leave out dropped routes.
+        args["topk_ids"] = run.values["sorted"].topk_ids
+    args["use_valid_token_count"] = c["num_local_tokens"] is not None
+    uses_flydsl_v2_stage2 = stage2_func is _flydsl_v2_stage2_wrapper or (
+        stage2_func is _mxfp4_a4w4_stage2_fw
+        and str(stage2_keywords.get("kernelName2", "")).startswith(
+            "flydsl_moe2_layout_"
+        )
+    )
+    if (
+        uses_flydsl_v2_stage2
+        and not c["doweight_stage1"]
+        and (run.facts.stage2_fp8 or run.facts.mxfp4_intermediate)
+    ):
+        # FP8/FP4 route-output reduction applies the route weights after GEMM2.
+        args["topk_weights"] = c["topk_weight"]
+    return args
+
+
+class _FlydslStage1(Stage1):
     prefixes = (kernel_names.FLYDSL,)
 
     @property
@@ -445,6 +482,21 @@ class _FlydslStage1(Segment):
 
     def metadata_fields(self, p, params):
         return {"has_bias": swiglu_bias(p, tuned=params.get("tuned", False))}
+
+    def stage1_args(self, run, activation):
+        if run.stage1_func is not _flydsl_stage1_wrapper:
+            return {}
+        c, metadata = run.c, run.metadata
+        args = {}
+        if _needs_swiglu_bias_support(run.dtype, c.quant_type) and metadata.has_bias:
+            args["topk_ids"] = run.values["sorted"].topk_ids
+        # It clamps silu whenever a finite limit is configured: the caller's limit.
+        args["swiglu_limit"] = c["swiglu_limit"]
+        if metadata.skip_inter_quant:
+            args["v2_output_layout"] = True
+        args["situ_beta"] = activation.situ_beta
+        args["situ_linear_beta"] = activation.situ_linear_beta
+        return args
 
 
 class FlydslGemm1(_FlydslStage1):
@@ -554,7 +606,7 @@ class FlydslGemm1Layout(_FlydslStage1):
         return parse_flydsl_v2_gemm2_kernel(params.kernel2)["a_dtype"]
 
 
-class FlydslGemm2(Segment):
+class FlydslGemm2(Stage2):
     name = "flydsl.gemm2"
     prefixes = (kernel_names.FLYDSL,)
     covers = (Op.GEMM2, Op.REDUCE)
@@ -599,8 +651,11 @@ class FlydslGemm2(Segment):
     def metadata_fields(self, p, params):
         return {"stage2_has_bias": swiglu_bias(p, tuned=params.get("tuned", False))}
 
+    def stage2_args(self, run, params):
+        return _flydsl_stage2_args(run)
 
-class FlydslLayoutGemm2(Segment):
+
+class FlydslLayoutGemm2(Stage2):
     """A FlyDSL v2 GEMM2 (`flydsl_moe2_layout_*`) with the atomic or reduce epilog."""
 
     name = "flydsl_layout.gemm2"
@@ -662,6 +717,9 @@ class FlydslLayoutGemm2(Segment):
             "stage2_has_bias": swiglu_bias(p),
         }
 
+    def stage2_args(self, run, params):
+        return _flydsl_stage2_args(run)
+
 
 class FlydslLayoutGemm2Scatter(FlydslLayoutGemm2):
     """A FlyDSL v2 GEMM2 with the scatter epilog: it reads the auxiliary sort."""
@@ -687,7 +745,7 @@ def _mxmoe_input_quantized(kernel_name1) -> bool:
     return p1["BM"] != 16
 
 
-class MxmoeGemm1(Segment):
+class MxmoeGemm1(Stage1):
     """MXMOE stage 1 (`flydsl_mxmoe_g1_*`) on activations `quant.a1` quantized; writes
     its own sorted, quantized intermediate."""
 
@@ -752,6 +810,16 @@ class MxmoeGemm1(Segment):
             "has_bias": "bias1" in p.features,
         }
 
+    def stage1_args(self, run, activation):
+        if run.stage1_func is not _mxfp4_a4w4_stage1_fw:
+            return {}
+        # Its activation comes from its name and the betas enter its compile key.
+        return {
+            "swiglu_limit": activation.swiglu_limit,
+            "situ_beta": activation.situ_beta,
+            "situ_linear_beta": activation.situ_linear_beta,
+        }
+
 
 class MxmoeGemm1Raw(MxmoeGemm1):
     """MXMOE stage 1 on the caller's activations, which it quantizes inline."""
@@ -775,7 +843,7 @@ class MxmoeGemm1Raw(MxmoeGemm1):
         return None
 
 
-class MxmoeGemm2(Segment):
+class MxmoeGemm2(Stage2):
     """MXMOE stage 2: a native `flydsl_mxmoe_g2_*` kernel or a layout GEMM2."""
 
     name = "mxmoe.gemm2"
@@ -811,3 +879,6 @@ class MxmoeGemm2(Segment):
     def metadata_fields(self, p, params):
         is_layout_gemm2 = parse_flydsl_v2_gemm2_kernel(params.kernel) is not None
         return {"stage2_has_bias": "bias2" in p.features and is_layout_gemm2}
+
+    def stage2_args(self, run, params):
+        return _flydsl_stage2_args(run)

@@ -24,8 +24,10 @@ from aiter import (
     mxfp4_moe_sort_fwd,
 )
 from aiter import get_hip_quant as get_quant
+from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.moe_limits import normalize_swiglu_limit
 
+from .. import hooks
 from ..dispatch import kernel_names
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
@@ -41,6 +43,7 @@ from .ck import (
     int8_per_token_caps,
 )
 from .flydsl import _get_flydsl_moe_kernels
+from .stage import Stage1
 
 
 def asm_stage1(
@@ -409,7 +412,7 @@ def stage2_block_m(block_m):
     return block_m
 
 
-class AsmStage1(Segment):
+class AsmStage1(Stage1):
     name = "asm.stage1"
     prefixes = (kernel_names.ASM,)
     covers = (Op.GEMM1, Op.ACT)
@@ -438,6 +441,11 @@ class AsmStage1(Segment):
             activation=p.activation.activation,
             quant_type=p.quant_type,
         )
+
+    def stage1_args(self, run, activation):
+        if run.stage1_func is asm_stage1 and activation.silu_limit is not None:
+            return {"swiglu_limit": activation.silu_limit}
+        return {}
 
 
 class AsmStage1Blockscale(AsmStage1):
@@ -556,3 +564,41 @@ class AsmFmoe1Stage(Segment):
             flat=params.get("flat", 0),
             intermediate_pad=p.layout.intermediate_pad,
         )
+
+    def check_call(self, run):
+        assert AsmMoeMode(run.metadata.flat).requires_host_sort or get_gfx() in (
+            "gfx942",
+            "gfx950",
+        ), f"FLAT fmoe asm kernels are gfx942/gfx950-only; refusing to launch on {get_gfx()}. "
+
+    def execute(self, run, params):
+        c = run.c
+        w1 = c["w1"]
+        routing = run.values["sorted"]
+        _stage1_call = functools.partial(
+            run.metadata.stage1,
+            c["hidden_states"],
+            w1,
+            c["w2"],
+            c.topk,
+            routing.ids,
+            routing.weights,
+            routing.expert_ids,
+            routing.num_valid,
+            run.values["out"],
+            c.isG1U1,
+            run.block_size_M,
+            q_dtype_a=run.q_dtype_a,
+            q_dtype_w=w1.dtype,
+            w1_scale=c["w1_scale"],
+            w2_scale=c["w2_scale"],
+            a1_scale=c["a1_scale"],
+            a2_scale=c["a2_scale"],
+            num_local_tokens=c["num_local_tokens"],
+            M=c.M,
+            device=c["topk_ids"].device,
+            doweight_stage1=c["doweight_stage1"],
+            expert_mask=c["expert_mask"],
+        )
+        hooks.record_kernel("stage1", _stage1_call)
+        run.values["out"] = _stage1_call()

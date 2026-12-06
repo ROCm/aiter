@@ -1029,10 +1029,11 @@ def fused_moe_(
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
-# validation and derived values, the get_2stage_cfgs key and the launches, in
-# aiter/moev2/execute/executor.py (prologue), aiter/moev2/execute/steps.py and
-# aiter/moev2/api.py (dispatch_key). Mirror changes there or coordinate with the moev2
-# owners (@qli88), then run the tests/moe_dispatch checks in aiter/moev2/README.md.
+# validation and derived values and the get_2stage_cfgs key in
+# aiter/moev2/execute/executor.py (prologue) and aiter/moev2/api.py (dispatch_key), the
+# rest in its segments (`execute`, `check_call`). Mirror changes there or coordinate
+# with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
+# aiter/moev2/README.md.
 def _fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -5408,7 +5409,8 @@ get_2stage_cfgs.cache_clear = _clear_dispatch_caches
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic in
-# aiter/moev2/execute/steps.py (TwoStage, Mxfp4). Mirror changes there or coordinate
+# its segments (`execute`: aiter/moev2/segments/stage.py, sort.py, quant.py and each
+# stage family's `stage1_args` / `stage2_args`). Mirror changes there or coordinate
 # with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
 # aiter/moev2/README.md.
 def fused_moe_2stages(

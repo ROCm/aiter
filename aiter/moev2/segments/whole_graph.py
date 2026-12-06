@@ -14,10 +14,17 @@ Please do not modify this code without coordinating with the moev2 owners (@qli8
 aiter/moev2/README.md.
 """
 
+import functools
+
 from aiter import ActivationType, dtypes
-from aiter.fused_moe_registry import FusedMoeImplResolutionError, resolve_fused_moe_impl
+from aiter.fused_moe_registry import (
+    FusedMoeImplResolutionError,
+    FusedMoeRequest,
+    resolve_fused_moe_impl,
+)
 from aiter.ops.flydsl.moe_common import GateMode
 
+from .. import hooks
 from ..dispatch import kernel_names, tuned
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
@@ -90,3 +97,44 @@ class WholeGraph(Segment):
 
     def build(self, p, params):
         return params.impl
+
+    def execute(self, run, params):
+        c = run.c
+        metadata = run.metadata
+        if metadata.full_impl is None:
+            raise NotImplementedError(f"{self.name}: no whole-graph implementation")
+        request = FusedMoeRequest(
+            hidden_states=c["hidden_states"],
+            w1=c["w1"],
+            w2=c["w2"],
+            topk_weight=c["topk_weight"],
+            topk_ids=c["topk_ids"],
+            expert_mask=c["expert_mask"],
+            activation=c.activation,
+            quant_type=c.quant_type,
+            doweight_stage1=c["doweight_stage1"],
+            w1_scale=c["w1_scale"],
+            w2_scale=c["w2_scale"],
+            a1_scale=c["a1_scale"],
+            a2_scale=c["a2_scale"],
+            block_size_m=run.block_size_M,
+            ksplit=metadata.ksplit,
+            num_local_tokens=c["num_local_tokens"],
+            moe_sorting_dispatch_policy=c["moe_sorting_dispatch_policy"],
+            dtype=c.dtype,
+            hidden_pad=c["hidden_pad"],
+            intermediate_pad=c["intermediate_pad"],
+            bias1=c["bias1"],
+            bias2=c["bias2"],
+            swiglu_limit=c["swiglu_limit"],
+            beta=c["beta"],
+            linear_beta=c["linear_beta"],
+            gate_mode=c.gate_mode,
+            q_dtype_a=run.q_dtype_a,
+            q_dtype_w=c["w1"].dtype,
+            w1_global_scale=c["w1_global_scale"],
+            w2_global_scale=c["w2_global_scale"],
+        )
+        full_call = functools.partial(metadata.full_impl, request)
+        hooks.record_kernel("whole_graph", full_call)
+        run.values["out"] = full_call()

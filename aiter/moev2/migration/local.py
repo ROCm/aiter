@@ -319,15 +319,18 @@ def _relookup_problem(problem, token, block_m):
 
 
 def with_stage2(plan, choice):
-    """`plan` with `choice` (a `SegmentChoice` covering GEMM2..REDUCE) as its stage 2."""
+    """`plan` with `choice` (a `SegmentChoice` covering GEMM2..REDUCE) as its stage 2,
+    the plan's own stage 2 as its parameter `wraps`."""
     if choice.segment.covers != (Op.GEMM2, Op.REDUCE):
         raise ValueError(f"{choice.segment!r} does not cover GEMM2..REDUCE")
-    segments = tuple(
-        choice if s.segment.covers[0] == Op.GEMM2 else s for s in plan.segments
-    )
-    if choice not in segments:
+    stage2 = next((s for s in plan.segments if s.segment.covers[0] == Op.GEMM2), None)
+    if stage2 is None:
         raise ValueError(f"plan has no stage 2: {plan.describe()}")
-    return replace(plan, segments=segments)
+    choice = replace(choice, params=choice.params.replace(wraps=stage2))
+    return replace(
+        plan,
+        segments=tuple(choice if s is stage2 else s for s in plan.segments),
+    )
 
 
 class LocalDispatch:

@@ -26,13 +26,16 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 
 import functools
 import os
+from typing import NamedTuple
 
 import torch
 
 import aiter
 from aiter import QuantType, dtypes, logger, mxfp4_moe_sort_fwd
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.mxfp4_kname import parse_g2_kname_any
 from aiter.ops.moe_mxfp4_aux import _mxfp4_moe_sort_internal_is_supported
+from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 from aiter.presorted_moe import aux_sort_capacity
 
 from .. import hooks
@@ -756,6 +759,54 @@ def _empty_bf16(device):
     return torch.empty((0,), dtype=dtypes.bf16, device=device)
 
 
+class Sorted(NamedTuple):
+    """`run.values["sorted"]`: the sort's routing. `topk_ids`: the ids the stages read
+    (the rank-local ones where the sort wrote them); `moe_buf`: the sort's output buffer
+    (empty where no stage accumulates into it); `m_indices`, `reverse_sorted`: the
+    auxiliary outputs of `sort.aux`."""
+
+    ids: torch.Tensor
+    weights: torch.Tensor
+    expert_ids: torch.Tensor
+    num_valid: torch.Tensor
+    topk_ids: torch.Tensor | None = None
+    moe_buf: torch.Tensor | None = None
+    m_indices: torch.Tensor | None = None
+    reverse_sorted: torch.Tensor | None = None
+
+
+def call_params(run) -> tuple[bool, bool]:
+    """`route_reduce` and `local_topk_ids` of `run`'s plan, which `resolver.for_call`
+    sets on every `per_1x32` 2-stage plan; other plans use neither."""
+    if run.c.quant_type != QuantType.per_1x32 or run.metadata.run_1stage:
+        return False, False
+    return run.plan.params["route_reduce"], run.plan.params["local_topk_ids"]
+
+
+def _sorted(run, routing):
+    """After the sort: legacy's statements up to its first stage. A 2-stage plan writes
+    its output into the sort's buffer, or into the caller's output or a new one where
+    the sort hands back none. A zero-token 2-stage call is done here, before the tuned
+    lookup (`after_sort`) and any launch, as `fused_moe_2stages` returns."""
+    c = run.c
+    _opus_a8w4.check_route_bucket_metadata(run.metadata, routing.expert_ids, logger)
+    two_stage = not run.metadata.run_1stage
+    run.done = two_stage and run.token_num == 0
+    if run.after_sort is not None and not run.done:
+        run.after_sort()
+    out = routing.moe_buf
+    if two_stage and out.numel() == 0:
+        out = (
+            c["output"]
+            if c["output"] is not None
+            else torch.empty(
+                (run.token_num, c.model_dim), dtype=run.dtype, device=run.device
+            )
+        )
+    run.values["sorted"] = routing
+    run.values["out"] = out
+
+
 class Sort(Segment):
     name = "sort"
     flat = False  # the FLAT pass-through (`SortFlat`)
@@ -817,6 +868,38 @@ class Sort(Segment):
             **kwargs,
         )
 
+    def execute(self, run, params):
+        c = run.c
+        route_reduce, local_topk_ids = call_params(run)
+        sorting_ret = self.run(
+            c["topk_ids"],
+            c["topk_weight"],
+            c.global_E,
+            c.model_dim,
+            c.dtype,
+            run.block_size_M,
+            c["expert_mask"],
+            c["num_local_tokens"],
+            c["moe_sorting_dispatch_policy"],
+            c["output"],
+            accumulate=not route_reduce,
+            return_local_topk_ids=local_topk_ids,
+        )
+        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
+            sorting_ret[:5]
+        )
+        _sorted(
+            run,
+            Sorted(
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                sorting_ret[5] if local_topk_ids else c["topk_ids"],
+                moe_buf,
+            ),
+        )
+
 
 class SortAux(Sort):
     """The sort with the MXFP4 auxiliary outputs (`m_indices`, `reverse_sorted`)."""
@@ -855,6 +938,57 @@ class SortAux(Sort):
             output_aux=output_aux,
             output=output,
             **kwargs,
+        )
+
+    def execute(self, run, params):
+        c = run.c
+        metadata = run.metadata
+        stage2_kwargs = metadata.stage2.keywords
+        kernel_name2 = stage2_kwargs.get("kernelName2") or stage2_kwargs.get(
+            "kernelName", ""
+        )
+        g2 = parse_g2_kname_any(kernel_name2)
+        if c["expert_mask"] is not None and not g2["v2"]:
+            raise NotImplementedError(
+                f"MXMOE GEMM2 {kernel_name2!r} does not support expert-parallel; "
+                "use a flydsl_moe2_layout_ GEMM2."
+            )
+        route_reduce, local_topk_ids = call_params(run)
+        sorting_ret = self.run(
+            c["topk_ids"],
+            c["topk_weight"],
+            c.global_E,
+            c.model_dim,
+            c.dtype,
+            run.block_size_M,
+            c["expert_mask"],
+            c["num_local_tokens"],
+            output_aux=metadata.output_aux,
+            accumulate=g2["atomic"] and not route_reduce,
+            output=c["output"],
+            return_local_topk_ids=local_topk_ids,
+        )
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            moe_buf,
+            m_indices,
+            reverse_sorted,
+        ) = sorting_ret[:7]
+        _sorted(
+            run,
+            Sorted(
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                sorting_ret[7] if local_topk_ids else c["topk_ids"],
+                moe_buf,
+                m_indices,
+                reverse_sorted,
+            ),
         )
 
 
@@ -900,6 +1034,38 @@ class SortFlat(Sort):
             output=output,
         )
 
+    def execute(self, run, params):
+        c = run.c
+        asm_mode = AsmMoeMode(run.metadata.flat)
+        requires_host_sort = asm_mode.requires_host_sort
+        flat = {} if requires_host_sort else {"flat": asm_mode}
+        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
+            self.run(
+                c["topk_ids"],
+                c["topk_weight"],
+                c.global_E,
+                c.model_dim,
+                c.dtype,
+                run.block_size_M,
+                c["expert_mask"],
+                c["num_local_tokens"],
+                c["moe_sorting_dispatch_policy"],
+                c["output"] if requires_host_sort else None,
+                **flat,
+            )
+        )
+        _sorted(
+            run,
+            Sorted(
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                c["topk_ids"],
+                moe_buf,
+            ),
+        )
+
 
 class SortQuantA1(Sort):
     """The decode sort fused with the MXFP4 quantization of the activations
@@ -938,6 +1104,40 @@ class SortQuantA1(Sort):
             compact_scale=False,
             num_local_tokens=num_local_tokens,
         )
+
+    def execute(self, run, params):
+        c = run.c
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            moe_buf,
+            a1,
+            a1_scale,
+        ) = self.run(
+            c["hidden_states"],
+            c["topk_ids"],
+            c["topk_weight"],
+            c.model_dim,
+            c.global_E,
+            run.block_size_M,
+            c.dtype,
+            not call_params(run)[0],
+            c["num_local_tokens"],
+        )
+        _sorted(
+            run,
+            Sorted(
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                c["topk_ids"],
+                moe_buf,
+            ),
+        )
+        run.values["tokens"] = (a1, a1_scale)
 
 
 SORT_QUANT_A1 = SortQuantA1()

@@ -397,6 +397,16 @@ class _Call:
         return self.args[name]
 
 
+class _Run:
+    """What `CommFusedStage2.launch` reads and writes of `executor.Run`."""
+
+    def __init__(self, op):
+        self.c = _Call(op)
+        self.metadata = SimpleNamespace(stage2=_ordinary_stage2)
+        self.held = []
+        self.values = {}
+
+
 class _FakeLocal:
     """`a8w4.LOCAL`: resolves unless told not to; `run` launches the replaced stage 2
     as the executor does."""
@@ -410,12 +420,9 @@ class _FakeLocal:
 
     def run(self, op, stage2=None):
         self.ran.append((tuple(op["topk_ids"].shape), str(stage2)))
-        launch = stage2.segment.stage2_launch(_Call(op))
-        return launch(
-            ordinary_stage2=_ordinary_stage2,
-            stage2_args=_STAGE2_ARGS,
-            stage2_kwargs=_STAGE2_KWARGS,
-        )
+        run = _Run(op)
+        stage2.segment.launch(run, stage2.params, _STAGE2_ARGS, _STAGE2_KWARGS)
+        return run.values["out"]
 
 
 def test_the_hook_routes_claimed_calls_to_v2(monkeypatch):
@@ -471,12 +478,36 @@ def _local_plan():
 
 def test_with_stage2_replaces_the_stage_2_only():
     choice = SegmentChoice(_Named("comm", (Op.GEMM2, Op.REDUCE)), Params(runner="r"))
-    replaced = local.with_stage2(_local_plan(), choice)
-    assert [str(c) for c in replaced.segments] == ["sort", "g1", "comm(runner=r)"]
+    plan = _local_plan()
+    replaced = local.with_stage2(plan, choice)
+    assert [str(c) for c in replaced.segments] == [
+        "sort",
+        "g1",
+        "comm(runner=r, wraps=g2)",
+    ]
+    assert replaced.segments[2].params["wraps"] is plan.segments[2]
     with pytest.raises(ValueError, match="does not cover"):
         local.with_stage2(
             _local_plan(), SegmentChoice(_Named("x", (Op.GEMM2, Op.GEMM2)))
         )
+    with pytest.raises(ValueError, match="plan has no stage 2"):
+        local.with_stage2(MoePlan(_local_plan().segments[:2], "tuned"), choice)
+
+
+def test_the_comm_fused_stage_2_takes_the_arguments_of_the_one_it_wraps():
+    from aiter.moev2.problem import CallFacts
+    from aiter.moev2.segments.opus import OpusGemm2
+    from aiter.ops.opus import moe_stage2_a8w4
+
+    segment = stage2_rs.CommFusedStage2.adopt(SimpleNamespace(configs={}))
+    params = Params(runner="r", wraps=SegmentChoice(OpusGemm2()))
+    run = SimpleNamespace(
+        stage2_func=moe_stage2_a8w4.opus_a8w4_stage2_wrapper,
+        facts=CallFacts(opus_stage2_fp8=False),
+    )
+    assert segment.stage2_args(run, params) == {"stage2_fp8_enabled": False}
+    run.stage2_func = object()
+    assert segment.stage2_args(run, params) == {}
 
 
 def test_segment_lifecycle(monkeypatch):

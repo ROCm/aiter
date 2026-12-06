@@ -31,7 +31,7 @@ from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
-from .base import RowRejection, Segment
+from .base import RowRejection
 from .defaults import BLOCK_SIZE_M, default_block_m
 from .mxfp4 import (
     a8w4_caps,
@@ -39,6 +39,7 @@ from .mxfp4 import (
     swiglu_bias,
     unquantized_layout_input,
 )
+from .stage import Stage1, Stage2
 
 
 def _opus_stage2_fp8_enabled():
@@ -49,7 +50,7 @@ def _row_block_m(row):
     return int(row.get("block_m", BLOCK_SIZE_M))
 
 
-class _OpusStage1(Segment):
+class _OpusStage1(Stage1):
     prefixes = (kernel_names.OPUS,)
 
     @property
@@ -83,6 +84,19 @@ class _OpusStage1(Segment):
 
     def metadata_fields(self, p, params):
         return {"has_bias": swiglu_bias(p), "fuse_quant": "fp8"}
+
+    def stage1_args(self, run, activation):
+        if run.stage1_func is not _opus_a8w4_stage1_wrapper:
+            return {}
+        c = run.c
+        # It clamps silu whenever a finite limit is configured: the caller's limit.
+        args = {"swiglu_limit": c["swiglu_limit"]}
+        if run.metadata.skip_inter_quant:
+            args["output_sorted"] = True
+        beta, linear_beta = c["beta"], c["linear_beta"]
+        args["situ_beta"] = 4.0 if beta is None else float(beta)
+        args["situ_linear_beta"] = 25.0 if linear_beta is None else float(linear_beta)
+        return args
 
 
 class OpusGemm1(_OpusStage1):
@@ -131,7 +145,7 @@ class OpusGemm1Layout(_OpusStage1):
         return parse_flydsl_v2_gemm2_kernel(params.kernel2)["a_dtype"]
 
 
-class OpusGemm2(Segment):
+class OpusGemm2(Stage2):
     """An Opus stage 2, after a FlyDSL, Opus, CK or CK-Tile stage 1."""
 
     name = "opus.gemm2"
@@ -214,3 +228,8 @@ class OpusGemm2(Segment):
             # The tuned FlyDSL/Opus branch.
             fields["skip_inter_quant"] = "_moe2_layout_" in params.kernel
         return fields
+
+    def stage2_args(self, run, params):
+        if run.stage2_func is not _opus_a8w4.opus_a8w4_stage2_wrapper:
+            return {}
+        return {"stage2_fp8_enabled": run.facts.opus_stage2_fp8}

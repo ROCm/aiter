@@ -3,10 +3,9 @@
 """Run a resolved plan on one call.
 
 `prologue` is the validation and derived values of the legacy `_fused_moe_impl` up to
-its dispatch. `run` walks the plan: each segment's `execute`, in plan order, then the
-output contract. A segment's default `execute` runs its step in `steps.py`, the legacy
-`_fused_moe_impl` and `fused_moe_2stages` cut at the segment boundaries, so a ported
-plan launches what legacy launches, in the same order.
+its dispatch. `run` walks the plan as legacy runs the rest of `_fused_moe_impl` and
+`fused_moe_2stages`: the contiguous input, each segment's `check_call`, each segment's
+`execute` in plan order, then the output contract.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -15,7 +14,7 @@ aiter/moev2/README.md.
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import torch
 
@@ -27,8 +26,8 @@ from aiter.ops.moe_limits import normalize_swiglu_limit
 from ..dispatch.plan import MoePlan
 from ..problem import CallFacts
 from ..segments.flydsl import _can_reroute_mxfp4_to_flydsl
+from ..segments.mxmoe import _is_mxfp4_inline_sort
 from ..shapes import _is_row_major_2d, get_inter_dim
-from . import steps
 from .metadata import MOEMetadata
 from .output import (
     _return_output,
@@ -134,15 +133,17 @@ class Run:
     """One call's walk through its plan: what the segments' `execute` read and write.
 
     `values`: the boundary values by `Buf` kind, each replaced by the segment that
-    produces that kind: "sorted" (`steps.Sorted`), "tokens" and "inter" (the tensor and
-    its scale, None unquantized), "out" (the result). `facts`: the `MoeProblem.call` the
-    plan was made for. `after_sort`: what runs right after the sort
-    (`LocalDispatch.relookup`), or None. `held`: launches kept until the
-    run returns, so the buffers they bind live as long as in legacy, where they are
-    locals of `fused_moe_2stages`: the allocator then places later buffers as legacy
-    does. `done`: set by a segment that has the answer early (a zero-token call, after
-    the sort); the walk stops there. Before the first segment, `c` may be replaced (a
-    contiguous input); a step may replace `metadata` (`prequant`)."""
+    produces that kind: "sorted" (`segments.sort.Sorted`), "tokens" and "inter" (the
+    tensor and its scale, None unquantized), "out" (the result). `facts`: the
+    `MoeProblem.call` the plan was made for. `after_sort`: what runs right after the
+    sort (`LocalDispatch.relookup`), or None. `held`: launches kept until the run
+    returns, so the buffers they bind live as long as in legacy, where they are locals
+    of `fused_moe_2stages`: the allocator then places later buffers as legacy does.
+    `block_size_M`: the caller's, else the plan's. `stage2_args`: what stage 1 took
+    for stage 2 (`segments.stage`). `done`: set by a segment that has the answer early
+    (a zero-token call, after the sort); the walk stops there. Before the first
+    segment, `c` may be replaced (a contiguous input); a segment may replace `metadata`
+    (`prequant`)."""
 
     c: Call
     metadata: MOEMetadata
@@ -152,19 +153,52 @@ class Run:
     after_sort: Callable | None = None
     values: dict = field(default_factory=dict)
     held: list = field(default_factory=list)
+    block_size_M: int | None = None
+    stage2_args: dict = field(default_factory=dict)
     done: bool = False
-    steps: object = None
 
-    def default_step(self, segment, params):
-        """What `Segment.execute` runs unless the segment overrides it."""
-        self.steps.step(self, segment, params)
+    @property
+    def token_num(self) -> int:
+        return self.c["hidden_states"].shape[0]
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.c.dtype
+
+    @property
+    def device(self) -> torch.device:
+        return self.c["hidden_states"].device
+
+    @property
+    def is_shuffled(self) -> bool:
+        return getattr(self.c["w1"], "is_shuffled", False) or getattr(
+            self.c["w2"], "is_shuffled", False
+        )
+
+    @property
+    def stage1_func(self):
+        return getattr(self.metadata.stage1, "func", self.metadata.stage1)
+
+    @property
+    def stage2_func(self):
+        return getattr(self.metadata.stage2, "func", self.metadata.stage2)
 
 
 def run(c: Call, metadata, plan, q_dtype_a, facts=None, after_sort=None):
-    """Run `plan` on `c`: each segment's `execute` in plan order; returns the output."""
+    """Run `plan` on `c`: the contiguous input, each segment's `check_call`, then each
+    segment's `execute`, in plan order; returns the output."""
     facts = CallFacts() if facts is None else facts
     state = Run(c, metadata, plan, q_dtype_a, facts, after_sort)
-    state.steps = steps.for_run(state)
+    hidden_states = c["hidden_states"]
+    if not hidden_states.is_contiguous() and not _is_mxfp4_inline_sort(metadata):
+        state.c = replace(
+            c, args={**c.args, "hidden_states": hidden_states.contiguous()}
+        )
+    # metadata.block_m from the CSV may be a float.
+    block_size_M = metadata.block_m if c.block_size_M is None else c.block_size_M
+    state.block_size_M = None if block_size_M is None else int(block_size_M)
+    for choice in plan.segments:
+        choice.segment.check_call(state)
     for choice in plan.segments:
         choice.segment.execute(state, choice.params)
         if state.done:

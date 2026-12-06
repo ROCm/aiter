@@ -656,8 +656,8 @@ def _int_gap(x, y, noise):
 def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     """`{(stage, argument): problem}` between two `kernel_bench_callable` recordings.
 
-    Same stages, same functions, equal non-tensor arguments, and tensors over what the
-    kernels define. Sorted order is compared independently of the order of the rows
+    Same stages, same functions, the same keywords in the same order, equal non-tensor
+    arguments, and tensors over what the kernels define. Sorted order is compared independently of the order of the rows
     inside an expert (`_sort_view`): the sort layout exactly (`sorted_expert_ids`,
     `num_valid_ids`, the padding positions, the expert of each row), and every buffer in
     sorted order row by row, each run's rows taken in (token, slot) order: the sort
@@ -841,7 +841,7 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
         if a.func != b.func:
             problems[name, ""] = f"{name}: {a.func} vs {b.func}"
             continue
-        if len(a.args) != len(b.args) or set(a.keywords) != set(b.keywords):
+        if len(a.args) != len(b.args) or list(a.keywords) != list(b.keywords):
             problems[name, ""] = f"{name}: arguments differ: {a} vs {b}"
             continue
         pairs = [(i, x, y) for i, (x, y) in enumerate(zip(a.args, b.args))]

@@ -34,14 +34,16 @@ from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
 from ..shapes import get_inter_dim
-from .base import Cap, DefaultKernels, RowRejection, Segment
+from .base import Cap, DefaultKernels, RowRejection
 from .defaults import default_ksplit
 from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
     _flydsl_mxfp4_layout_is_compatible,
+    _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
 )
 from .mxfp4 import A16W4_ARCHS, a16w4, mxfp4, mxfp8, swiglu_bias
+from .stage import Stage1, Stage2
 
 
 @functools.lru_cache(maxsize=256)
@@ -556,7 +558,7 @@ def cktile_caps():
     )
 
 
-class CktileGemm1(Segment):
+class CktileGemm1(Stage1):
     """CK-Tile stage 1: a legacy default branch, also for an alias tuned row."""
 
     name = "cktile.gemm1"
@@ -566,6 +568,22 @@ class CktileGemm1(Segment):
     @property
     def capabilities(self):
         return cktile_caps()
+
+    def stage1_args(self, run, activation):
+        if run.stage1_func is not cktile_moe_stage1:
+            return {}
+        args = {}
+        if (
+            _needs_swiglu_bias_support(run.dtype, run.c.quant_type)
+            and run.metadata.has_bias
+        ):
+            args["topk_ids"] = run.values["sorted"].topk_ids
+        if activation.silu_limit is not None:
+            raise NotImplementedError(
+                f"CK-Tile MoE stage1 cannot apply swiglu_limit={run.c['swiglu_limit']!r}; "
+                "the selected kernel has no clamp."
+            )
+        return args
 
     def owns(self, kernel) -> bool:
         return (
@@ -630,7 +648,7 @@ class CktileGemm1(Segment):
         return fields
 
 
-class CktileGemm2(Segment):
+class CktileGemm2(Stage2):
     """CK-Tile stage 2, after a CK-Tile stage 1 or as a tuned row's `cktile_*` stage 2."""
 
     name = "cktile.gemm2"
@@ -640,6 +658,21 @@ class CktileGemm2(Segment):
     @property
     def capabilities(self):
         return cktile_caps()
+
+    def check_call(self, run):
+        c = run.c
+        if (
+            c.quant_type == QuantType.per_1x32
+            and c["w1"].dtype == dtypes.fp4x2
+            and c.inter_dim % 256 != 0
+            and run.stage2_func is cktile_moe_stage2
+        ):
+            raise NotImplementedError(
+                "No safe MXFP4 MoE backend for this shape and layout: CK-Tile "
+                f"stage2 mis-indexes scales at inter_dim={c.inter_dim}, and the "
+                "FlyDSL fallback cannot accept this invocation."
+            )
+        super().check_call(run)
 
     def owns(self, kernel) -> bool:
         return kernel is not None and kernel.family == kernel_names.CKTILE

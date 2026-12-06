@@ -8,7 +8,8 @@ shared-expert add. The runners and their packed symmetric arena stay in
 replaces the stage 2 of the local a8w4 plan of the call padded to the runner's bucket:
 sorting, stage 1 and the intermediate quantization run as in that plan, and the runner
 gets the launch the plan's own stage 2 would have got (its kernel name tells the runner
-the intermediate layout).
+the intermediate layout): the segment's parameter `wraps` is that stage 2
+(`local.with_stage2`).
 
 `prepare_call`, `launch` and `finish` are `CommFusedMoeRuntime.run` statement for
 statement: before `_fused_moe_impl`, its `stage2_override`, and after it.
@@ -21,9 +22,11 @@ import torch
 
 from aiter import dtypes
 
+from .. import hooks
 from ..dispatch.ops import Op
-from .base import Cap, MemoryNeed, Segment
+from .base import Cap, MemoryNeed
 from .mxfp4 import mxfp4, mxfp8
+from .stage import Stage2
 
 
 def bucket_for(configs, tokens: int) -> int:
@@ -300,7 +303,7 @@ def finish(fused: CommFusedCall, output: torch.Tensor) -> torch.Tensor:
 _ABORTED: list = []
 
 
-class CommFusedStage2(Segment):
+class CommFusedStage2(Stage2):
     """A runner set as a stateful segment: one per TP group and geometry.
 
     `adopt(runners)` wraps the set a `CommFusedMoeRuntime` was built with (already
@@ -412,5 +415,18 @@ class CommFusedStage2(Segment):
         self.runners = None
         _ABORTED.append((self._comm, self.shape))
 
-    def stage2_launch(self, c):
-        return functools.partial(launch, c["comm_fused"])
+    def stage2_args(self, run, params):
+        wraps = params["wraps"]
+        return wraps.segment.stage2_args(run, wraps.params)
+
+    def launch(self, run, params, args, kwargs):
+        _stage2_call = functools.partial(
+            launch,
+            run.c["comm_fused"],
+            ordinary_stage2=run.metadata.stage2,
+            stage2_args=args,
+            stage2_kwargs=kwargs,
+        )
+        hooks.record_kernel("stage2", _stage2_call)
+        run.held.append(_stage2_call)
+        run.values["out"] = _stage2_call()
