@@ -11,7 +11,7 @@ import re
 import torch
 from torch import Tensor
 
-from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+from aiter.jit.utils.chip_info import get_lds_capacity_bytes, get_num_xcds
 from aiter.ops.flydsl.aot_launch import aot_factory
 
 # Fixed by the kernel: MFMA_Scale(16, 16, 128) over a 128-deep K tile.
@@ -115,6 +115,7 @@ def compile_8wave_gemm(
     block_n: int,
     waves_per_eu: int,
     xcd_swizzle: int,
+    num_xcds: int,
     b_preshuffled: bool = True,
 ):
     """Compile (and memoize) an 8-wave launcher."""
@@ -127,6 +128,7 @@ def compile_8wave_gemm(
         b_preshuffled=bool(b_preshuffled),
         waves_per_eu=int(waves_per_eu),
         xcd_swizzle=int(xcd_swizzle),
+        num_xcds=int(num_xcds),
     )
 
 
@@ -212,12 +214,16 @@ def flydsl_8wave_gemm_a8(
     sa = _as_1d_fp32(x_scale, M, "x_scale")
     sb = _as_1d_fp32(w_scale, N, "w_scale")
 
+    # get_num_xcds reads the current device; the launch uses XQ's.
+    with torch.cuda.device(XQ.device):
+        num_xcds = get_num_xcds()
     exe = compile_8wave_gemm(
         K=K,
         block_m=int(block_m),
         block_n=int(block_n),
         waves_per_eu=int(waves_per_eu),
         xcd_swizzle=int(xcd_swizzle),
+        num_xcds=num_xcds,
     )
 
     out_contig = Out.contiguous()
