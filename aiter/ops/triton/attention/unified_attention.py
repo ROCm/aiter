@@ -168,6 +168,13 @@ def _is_gluon_available():
     return any(supported in DEVICE_ARCH for supported in _GLUON_SUPPORTED_ARCHS)
 
 
+def _fp8_p_log2(q_dtype: torch.dtype) -> int:
+    """The Triton kernel casts P to the query's dtype for the P.V dot; with an
+    FP8 query it scales P by 2^7 first, the largest power of two under both
+    e4m3 maxima (240 for e4m3fnuz, 448 for e4m3fn)."""
+    return 7 if q_dtype.itemsize == 1 and q_dtype.is_floating_point else 0
+
+
 def _split_launch_config(config):
     # NUM_SEGMENTS inherits the caller's max_seqlen_k type when the context
     # length bounds the split, so a numpy max_seqlen_k makes it a numpy scalar.
@@ -242,6 +249,9 @@ class _UAParams(NamedTuple):
     v_descale: torch.Tensor | None = None
     output_scale: torch.Tensor | None = None
     skip_reduce: bool = False
+    # log2 of the factor P takes before its FP8 cast (the Triton kernel's
+    # FP8_P_LOG2); 0 casts P as it is
+    fp8_p_log2: int = 0
     # NVFP4 KV cache only: PV as an FP8 WMMA (P and the upcast V in e4m3) instead of BF16
     force_fp8_pv_on_fp4_kv_cache: bool = False
 
@@ -700,6 +710,8 @@ def unified_attention(
     # NVFP4 (uint8 e2m1) KV cache only: run PV as an FP8 WMMA, with P and the upcast,
     # scaled V in e4m3, instead of a BF16 WMMA. Same for A8W4 and A4W4; ignored otherwise.
     force_fp8_pv_on_fp4_kv_cache: bool = False,
+    # FP8 query: P against the row max minus 7 before its FP8 cast (Triton kernel)
+    fp8_p_scale: bool = True,
     # backend
     backend: str | None = None,  # "triton" | "gluon"
     # Epilogue of the Qwen3-Next / Qwen3.5 attention: out * sigmoid(output_gate),
@@ -888,6 +900,7 @@ def unified_attention(
         output_scale=output_scale,
         skip_reduce=skip_reduce,
         force_fp8_pv_on_fp4_kv_cache=force_fp8_pv_on_fp4_kv_cache,
+        fp8_p_log2=_fp8_p_log2(q_dtype) if fp8_p_scale else 0,
     )
 
     if _is_fp4pt_v(params.v_cache_dtype):
@@ -1312,6 +1325,7 @@ def _unified_attention_2d_triton(params: _UAParams):
         ALL_DECODE=params.all_decode,
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
+        FP8_P_LOG2=params.fp8_p_log2,
         **config,
         enable_fp_fusion=True,
     )
@@ -1394,6 +1408,7 @@ def _unified_attention_3d_triton(
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         IS_Q_FP8=(params.q_dtype == e4m3_dtype),
         IS_KV_FP8=(params.kv_cache_dtype == e4m3_dtype),
+        FP8_P_LOG2=params.fp8_p_log2,
         TILE_SIZE=TILE_SIZE,
         **config,
         enable_fp_fusion=True,
