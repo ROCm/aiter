@@ -61,6 +61,7 @@ from aiter.moev2.execute.output import (
     _validate_output_buffer_no_overlap,
 )
 from aiter.moev2.policy import (  # noqa: F401
+    _SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES,
     _SWIGLU_MXFP4_BF16_BOUND,
     _bound_split,
     _normalize_mxfp4_activation_params,
@@ -1174,6 +1175,8 @@ def _fused_moe_impl(
         has_a1_scale=a1_scale is not None,
         gfx=get_gfx_runtime(),
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+        expert=E,
+        inter_dim=inter_dim,
     )
 
     if quant_dtype_a is not None:
