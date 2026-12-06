@@ -1500,6 +1500,7 @@ class FmoeTuner(TunerCommon):
             k_wave=kparams.get("k_wave", 1),
             in_dtype=kparams.get("in_dtype"),
             x_layout=kparams.get("x_layout"),
+            prefill=kparams.get("prefill", False),
         )
         if isinstance(result, tuple):
             out_raw = result[0]
@@ -1746,6 +1747,7 @@ class FmoeTuner(TunerCommon):
             xcd_swizzle=kparams.get("xcd_swizzle", 0),
             k_wave=kparams.get("k_wave", 1),
             v2_output_layout=True,
+            prefill=kparams.get("prefill", False),
         )
         return out.view(torch.uint8).view_as(isq)
 
@@ -4542,6 +4544,11 @@ class FmoeTuner(TunerCommon):
                 if g942:
                     # bf16 output only (no fused requant, no k_batch split).
                     s1_variants = [(kname, kparams, False, False)]
+                elif kparams.get("prefill"):
+                    # Reads the A scales: fed unit scales below, the same math
+                    # as the a_scale_one variants.
+                    fp8_params = {**kparams, "out_dtype": "fp8"}
+                    s1_variants = [(kname + "_fp8", fp8_params, False, True)]
                 elif a_dtype_str == "fp8":
                     fp8_params = {
                         **kparams,
@@ -4642,6 +4649,8 @@ class FmoeTuner(TunerCommon):
                         a1_key, a1_scale_key = "a1_x_bf16", "a1_scale_none"
                     elif g942:
                         a1_key, a1_scale_key = "a1_qt_mxfp8_ms", "a1_scale_mxfp8_ms"
+                    elif s1_params.get("prefill"):
+                        a1_scale_key = "a1_scale_e8m0_one_sort"
                     tasks_flydsl.append(
                         (
                             (info, "stage1", s1_name, blockM),
@@ -4883,19 +4892,23 @@ class FmoeTuner(TunerCommon):
                     continue
                 # Only the FUSED variant (v2 always fuses quant). Fused name and
                 # params exactly as gen_flydsl_2stages_task builds them.
+                # The prefill kernel reads the A scales, so it takes the real MXFP8 x.
+                pf = bool(kparams.get("prefill"))
                 if adtype == "fp8":
                     s1_name = kname + "_fp8"
                     s1_params = {
                         **kparams,
                         "out_dtype": "fp8",
-                        "a_scale_one": bdtype == "fp4",
+                        "a_scale_one": bdtype == "fp4" and not pf,
                         "gate_mode": "interleave",
                     }
                 else:
                     s1_name = kname + "_fp4"
                     s1_params = {**kparams, "out_dtype": "fp4"}
                 a1_key = (
-                    "a1_qt_fp8_cast" if adtype == "fp8" and bdtype == "fp4" else "a1_qt"
+                    "a1_qt_fp8_cast"
+                    if adtype == "fp8" and bdtype == "fp4" and not pf
+                    else "a1_qt"
                 )
                 # info tag: (..., blockM, flat_flag=0, v2=1) -- tail[3]=flat (post_process int(tail[3]) default), tail[4]=v2 marker
                 tasks.append(

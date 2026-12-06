@@ -282,6 +282,7 @@ def _flydsl_stage1_wrapper(
         # select the gfx942 a8w4 kernel and its x input by name, not by dtype / arch
         in_dtype=parsed.get("in_dtype"),
         x_layout=parsed.get("x_layout"),
+        prefill=parsed.get("prefill", False),
         fused_shared_w1=fused_shared_w1,
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,

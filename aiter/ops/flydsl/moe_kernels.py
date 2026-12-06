@@ -409,6 +409,27 @@ def get_flydsl_stage1_kernels(
                                             "xcd_swizzle": xcd,
                                             "k_wave": kw,
                                         }
+    if a_dtype == "fp8" and is_fp4_b and out_dtype == "bf16":
+        # gfx950 prefill kernel (kernels/moe_stage1_a8w4_prefill.py).
+        for tm, wpe in ((64, 3), (128, 2)):
+            name = flydsl_kernel_name(1, a_dtype, b_dtype, out_dtype, tm, 256, 256)
+            kernels[f"{name}_w{wpe}_gui_prefill"] = {
+                "stage": 1,
+                "a_dtype": a_dtype,
+                "b_dtype": b_dtype,
+                "out_dtype": out_dtype,
+                "tile_m": tm,
+                "tile_n": 256,
+                "tile_k": 256,
+                "MPerBlock": tm,
+                "waves_per_eu": wpe,
+                "k_batch": 1,
+                "b_nt": 0,
+                "gate_mode": "interleave",
+                "xcd_swizzle": 0,
+                "k_wave": 1,
+                "prefill": True,
+            }
     return kernels
 
 
@@ -1813,6 +1834,7 @@ def _flydsl_moe_stage1_impl(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    prefill: bool = False,
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -2021,11 +2043,37 @@ def _flydsl_moe_stage1_impl(
                 x_layout=x_layout,
             )
             return inter_sorted
+    if prefill:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        if not (
+            get_gfx_runtime() == "gfx950"
+            and (a_dtype, b_dtype) == ("fp8", "fp4")
+            and gate_up_interleave
+            and out_dtype in ("bf16", "fp8")
+            and act in ("silu", "situv2", "swiglu")
+            and not (_is_splitk or a_scale_one)
+            and a1_scale is not None
+            and w1_scale is not None
+            and bias is None
+            and sorted_weights is None
+            and model_dim_pad == inter_dim_pad == 0
+            and model_dim % 256 == 0
+            and model_dim >= 512
+            and inter_dim % 128 == 0
+        ):
+            raise NotImplementedError(
+                "the a8w4 prefill stage 1 takes gfx950, fp8 x fp4 with A and W scales, "
+                "interleaved gate/up, bf16 or fp8 output, k_batch=1, no bias, stage-1 "
+                "weights or padding, model_dim % 256 == 0 (>= 512), inter_dim % 128 == 0; "
+                f"got a={a_dtype} w={b_dtype} out={out_dtype} act={act} gate_mode={gate_mode} "
+                f"k_batch={k_batch} model_dim={model_dim} inter_dim={inter_dim}"
+            )
     # The gate/up (N) axis tile must divide inter_dim; for non-256-aligned
     # inter_dim, tile_n=256 over-reads/writes the N axis (OOB -> wrong output
     # or memfault). Downgrade to a divisor (128). Applies to both a16w4
     # (bf16 x mxfp4) and a8w4 (fp8 x mxfp4); a4w4 is unaffected.
-    if b_dtype == "fp4" and a_dtype in ("bf16", "fp8"):
+    if b_dtype == "fp4" and a_dtype in ("bf16", "fp8") and not prefill:
         tile_n = resolve_flydsl_stage1_tile_n(inter_dim, tile_n)
     _splitk_fp4 = _is_splitk and _need_fp4
     _gui_sk = gate_up_interleave and _is_splitk
@@ -2123,6 +2171,56 @@ def _flydsl_moe_stage1_impl(
             "situ_beta/situ_linear_beta must be > 0, got "
             f"{_situ_beta_val!r}/{_situ_linear_beta_val!r}"
         )
+
+    if prefill:
+        from aiter.ops.flydsl.kernels.moe_stage1_a8w4_prefill import (
+            compile_moe_stage1_a8w4_prefill,
+        )
+
+        exe = compile_moe_stage1_a8w4_prefill(
+            model_dim=model_dim,
+            tile_m=tile_m,
+            waves_per_eu=waves_per_eu,
+            out_dtype=out_dtype,
+            act=act,
+            v2_output_layout=_v2_output_layout,
+        )
+        grid_x = _grid_y * (2 * inter_dim // 256)
+        if grid_x > 0:
+            _run_compiled(
+                exe,
+                (
+                    out.view(-1).data_ptr(),
+                    a.view(-1).data_ptr(),
+                    w1.view(-1).data_ptr(),
+                    flat_a_scale.data_ptr(),
+                    flat_w_scale.data_ptr(),
+                    sorted_token_ids.data_ptr(),
+                    sorted_expert_ids.data_ptr(),
+                    num_valid_ids.data_ptr(),
+                    out_scale_sorted_flat.data_ptr(),
+                    token_num,
+                    inter_dim,
+                    model_dim,
+                    E,
+                    topk,
+                    _grid_y,
+                    grid_x,
+                    _situ_beta_val,
+                    1.0 / _situ_beta_val,
+                    _situ_linear_beta_val,
+                    1.0 / _situ_linear_beta_val,
+                    _swiglu_limit_val,
+                    torch.cuda.current_stream(),
+                ),
+            )
+        if _need_sort:
+            from aiter.utility.dtypes import fp8_e8m0
+
+            return out, out_scale_sorted_flat.view(fp8_e8m0).view(
+                padded_rows, padded_cols
+            )
+        return out
 
     if use_mx_gemm:
         args = _build_mx_args(
@@ -2384,6 +2482,7 @@ def flydsl_moe_stage1(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    prefill: bool = False,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -2448,6 +2547,7 @@ def flydsl_moe_stage1(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        prefill=prefill,
     )
 
 
