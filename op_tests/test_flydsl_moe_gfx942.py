@@ -632,7 +632,11 @@ def limit_table_dispatch(token, limit, rows):
     for row_token, (name1, name2, block_m) in rows.items():
         hit = table["token"] == row_token
         assert hit.sum() == 1, row_token
-        table.loc[hit, ["kernelName1", "kernelName2", "block_m"]] = [name1, name2, block_m]
+        table.loc[hit, ["kernelName1", "kernelName2", "block_m"]] = [
+            name1,
+            name2,
+            block_m,
+        ]
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "limit_rows_tuned_swiglu_limit_fmoe.csv")
         table.to_csv(path, index=False)
@@ -640,7 +644,9 @@ def limit_table_dispatch(token, limit, rows):
         env["AITER_CONFIG_FMOE_SWIGLU_LIMIT"] = path
         with patch.dict(os.environ, env, clear=True), patch(
             "aiter.fused_moe.cfg_2stages", None
-        ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
+        ), patch.dict(
+            "aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True
+        ), patch(
             "aiter.fused_moe.get_cu_num", return_value=304
         ), patch(
             "aiter.fused_moe.resolve_fused_moe_impl",
@@ -695,7 +701,9 @@ def test_limit_table_dispatch():
             assert limit_table_dispatch(token, limit, rows) == config, config
         # A CK row of the table keeps its pair next to a FlyDSL row.
         prefill = make_fused_moe_impl_kernel_name(IMPL, "64_256_128_True:default:0")
-        ck = limit_table_dispatch(32, limit, {1024: (prefill, "", 64), 32: LIMIT_CK_PAIR})
+        ck = limit_table_dispatch(
+            32, limit, {1024: (prefill, "", 64), 32: LIMIT_CK_PAIR}
+        )
         assert ck == LIMIT_CK_PAIR, ck
         unclamped = (ck[0].replace("_silu_", "_gelu_"), ck[1], ck[2])
         try:
@@ -1218,9 +1226,9 @@ def check_moe(
             diff = rms_error(impl(alone), output, token_rms(reference))
             assert diff < PATH_DIFF_LIMIT, f"{config}: padding moved the result"
         else:
-            assert torch.equal(impl(alone), output), (
-                f"{config}: padding moved the result"
-            )
+            assert torch.equal(
+                impl(alone), output
+            ), f"{config}: padding moved the result"
     err = check_output(reference, output, config)
     # Decode kernels accumulate routes with atomics, so only prefill paths are compared.
     if parsed.use_prefill:
@@ -1384,18 +1392,130 @@ EDGE_CASES = [
     # blocks ahead (inter 1024) and the wider tiles, with the clamp, pad
     # rows, out-of-range ids and a row count.
     *(
-        (token, model_dim, inter, experts, topk, "per_1x128", "silu", routing, cfg, limit, dw)
+        (
+            token,
+            model_dim,
+            inter,
+            experts,
+            topk,
+            "per_1x128",
+            "silu",
+            routing,
+            cfg,
+            limit,
+            dw,
+        )
         for token, model_dim, inter, experts, topk, routing, cfg, limit, dw in (
-            (32, 2048, 768, 128, 8, "random", "16_256_256_True:atomic:0:nt-s8", 5.0, False),
-            (32, 2048, 768, 128, 8, "local_tokens", "16_256_256_True:atomic:0:nt-s4", 7.0, True),
-            (64, 6144, 768, 128, 4, "pad_rows", "16_256_256_True:atomic:0:nt", None, False),
-            (300, 2560, 1024, 257, 9, "padding", "16_256_256_True:atomic:0:nt", 5.0, False),
-            (32, 2560, 1024, 257, 9, "oor_ids", "16_256_256_True:atomic:0:nt-s4", None, False),
-            (40, 2560, 1024, 257, 9, "local_tokens", "16_256_256_True:atomic:0:nt-s2", 7.0, False),
-            (1024, 2048, 768, 128, 8, "padding", "64_256_128_True:atomic:0:nt", 5.0, False),
-            (1024, 2048, 768, 128, 8, "zero_blocks", "32_256_128_True:atomic:0:nt", None, False),
-            (300, 2560, 1024, 257, 9, "local_tokens", "64_128_128_True:atomic:0:nt", 7.0, True),
-            (300, 2560, 1024, 257, 9, "oor_ids", "32_128_128_True:atomic:0:nt", None, False),
+            (
+                32,
+                2048,
+                768,
+                128,
+                8,
+                "random",
+                "16_256_256_True:atomic:0:nt-s8",
+                5.0,
+                False,
+            ),
+            (
+                32,
+                2048,
+                768,
+                128,
+                8,
+                "local_tokens",
+                "16_256_256_True:atomic:0:nt-s4",
+                7.0,
+                True,
+            ),
+            (
+                64,
+                6144,
+                768,
+                128,
+                4,
+                "pad_rows",
+                "16_256_256_True:atomic:0:nt",
+                None,
+                False,
+            ),
+            (
+                300,
+                2560,
+                1024,
+                257,
+                9,
+                "padding",
+                "16_256_256_True:atomic:0:nt",
+                5.0,
+                False,
+            ),
+            (
+                32,
+                2560,
+                1024,
+                257,
+                9,
+                "oor_ids",
+                "16_256_256_True:atomic:0:nt-s4",
+                None,
+                False,
+            ),
+            (
+                40,
+                2560,
+                1024,
+                257,
+                9,
+                "local_tokens",
+                "16_256_256_True:atomic:0:nt-s2",
+                7.0,
+                False,
+            ),
+            (
+                1024,
+                2048,
+                768,
+                128,
+                8,
+                "padding",
+                "64_256_128_True:atomic:0:nt",
+                5.0,
+                False,
+            ),
+            (
+                1024,
+                2048,
+                768,
+                128,
+                8,
+                "zero_blocks",
+                "32_256_128_True:atomic:0:nt",
+                None,
+                False,
+            ),
+            (
+                300,
+                2560,
+                1024,
+                257,
+                9,
+                "local_tokens",
+                "64_128_128_True:atomic:0:nt",
+                7.0,
+                True,
+            ),
+            (
+                300,
+                2560,
+                1024,
+                257,
+                9,
+                "oor_ids",
+                "32_128_128_True:atomic:0:nt",
+                None,
+                False,
+            ),
         )
     ),
     # The 2048-expert limit of the compact task table, with all or 8 experts active.
@@ -1726,8 +1846,28 @@ EDGE_CASES = [
             ("silu", "padding", 3.0, True),
         )
     ),
-    (2048, 2560, 384, 257, 9, "per_1x128", "silu", "random", "32_128_128_True:atomic:0"),
-    (300, 7168, 2048, 33, 10, "per_1x128", "silu", "local_tokens", "16_256_256_True:atomic:0"),
+    (
+        2048,
+        2560,
+        384,
+        257,
+        9,
+        "per_1x128",
+        "silu",
+        "random",
+        "32_128_128_True:atomic:0",
+    ),
+    (
+        300,
+        7168,
+        2048,
+        33,
+        10,
+        "per_1x128",
+        "silu",
+        "local_tokens",
+        "16_256_256_True:atomic:0",
+    ),
     (
         2048,
         7168,
@@ -1904,14 +2044,31 @@ def main():
     with patch("aiter.ops.flydsl.fused_moe_gfx942._WIDE_OUTPUT_ELEMENTS", 0):
         for token, model_dim, inter, experts, topk, routing, config, limit in (
             (64, 6144, 768, 128, 4, "pad_rows", "16_256_256_True:atomic:0:nt-s2", None),
-            (40, 2560, 1024, 257, 9, "local_tokens", "16_256_256_True:atomic:0:nt-s2", 7.0),
+            (
+                40,
+                2560,
+                1024,
+                257,
+                9,
+                "local_tokens",
+                "16_256_256_True:atomic:0:nt-s2",
+                7.0,
+            ),
             (1024, 2048, 768, 128, 8, "padding", "64_256_128_True:atomic:0", 5.0),
             (300, 2560, 1024, 257, 9, "oor_ids", "32_128_128_True:atomic:0:nt", None),
             (300, 2560, 1024, 257, 9, "local_tokens", "64_128_128_True:atomic:0", 7.0),
         ):
             check_moe(
-                token, model_dim, inter, experts, topk, "per_1x128", "silu",
-                routing, config, limit,
+                token,
+                model_dim,
+                inter,
+                experts,
+                topk,
+                "per_1x128",
+                "silu",
+                routing,
+                config,
+                limit,
             )
     # doweight_stage1 on the block-scaled batch-1 kernels: Gate/Up applies the
     # routing weight before the activation and Down adds the routes unweighted.

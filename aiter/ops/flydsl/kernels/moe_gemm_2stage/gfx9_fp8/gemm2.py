@@ -1142,17 +1142,17 @@ def compile_moe_gemm2(
                 # M * N reaches 2^31 elements (wide_output_offsets).
                 out_offsets = []
                 for m in fx.range_constexpr(out_rep_m):
-                    offset = thr_offset + fx.crd2idx(
-                        (0, m, 0), fx.get_layout(fake_thr)
-                    ).to_py_value()
+                    offset = (
+                        thr_offset
+                        + fx.crd2idx((0, m, 0), fx.get_layout(fake_thr)).to_py_value()
+                    )
                     route = arg_p_sorted_ids[offset % BLOCK_M]
                     token = route & 0xFFFFFF
                     if fx.const_expr(wide_output_offsets):
                         out_offsets.append(
                             (token < M).select(
                                 (((route >> 24) & 0xFF) < TOPK).select(
-                                    fx.Int64(token) * N
-                                    + fx.Int64(offset // BLOCK_M),
+                                    fx.Int64(token) * N + fx.Int64(offset // BLOCK_M),
                                     fx.Int64(-1),
                                 ),
                                 fx.Int64(-1),

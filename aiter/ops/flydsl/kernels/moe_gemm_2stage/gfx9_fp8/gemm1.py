@@ -62,8 +62,10 @@ def compile_moe_gemm1(
     # expert), so the prefill Gate/Up loads them non-temporally (cache_modifier
     # 2) and issues its first weight tile before it reads the routing and the
     # block scales; the block-scaled batch-1 Gate/Up loads them non-temporally.
-    assert not weight_nt or alg == "prefill_1x4" or (
-        alg == "batch1" and weight_quant_type == "per_1x128"
+    assert (
+        not weight_nt
+        or alg == "prefill_1x4"
+        or (alg == "batch1" and weight_quant_type == "per_1x128")
     ), "weight_nt is a prefill or block-scaled batch-1 option"
     w_cache_modifier = 2 if weight_nt else 0
 
@@ -764,12 +766,8 @@ def compile_moe_gemm1(
 
         a_idx.copy(buf_cp_atom_r, fx.Int32(0), a_cp_frag)
         if const_expr(not weights_issued):
-            fx.copy(
-                buf_cp_atom_b, bl_g2r[None, None, None, fx.Int32(0)], bl_ret_st[0]
-            )
-            fx.copy(
-                buf_cp_atom_b, br_g2r[None, None, None, fx.Int32(0)], br_ret_st[0]
-            )
+            fx.copy(buf_cp_atom_b, bl_g2r[None, None, None, fx.Int32(0)], bl_ret_st[0])
+            fx.copy(buf_cp_atom_b, br_g2r[None, None, None, fx.Int32(0)], br_ret_st[0])
         rocdl.s_waitcnt(vmcnt=0)
         fx.copy(uni_cp_atom, a_cp_frag_retile, a_lds_w[0])
         gpu.barrier()
