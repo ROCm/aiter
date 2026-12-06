@@ -159,6 +159,18 @@ def compare_csvs(baseline_csv: str, current_csv: str) -> None:
         )
     print()
 
+    # Rows with a value in the baseline and no value in the current CSV (nan or absent):
+    # the change stopped measuring them. Report only, like the rest of this script.
+    lost = [cells for _, c, b, cells in entries if b is not None and c is None]
+    if lost:
+        print(
+            f"=== {len(lost)} row(s) have a value in baseline and none in current ==="
+        )
+        print("  ".join(display_cols))
+        for cells in lost:
+            print("  ".join(cells))
+        print()
+
     # Shape columns first, then the numbers (cur, base, delta%) -- read the config, then
     # its values.
     header = [*display_cols, f"cur({metric})", f"base({metric})", "delta%"]
@@ -193,6 +205,7 @@ def compare_csvs(baseline_csv: str, current_csv: str) -> None:
     print(f"  matched:          {matched}")
     print(f"  only in current:  {only_cur}")
     print(f"  only in baseline: {only_base}")
+    print(f"  lost values:      {len(lost)}")
 
 
 def main(argv: list[str] | None = None) -> int:
