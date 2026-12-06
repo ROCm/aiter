@@ -1191,6 +1191,82 @@ def test_triton_unified_attn_sw_verify_split(
 
 
 @pytest.mark.parametrize(
+    "seq_lens, num_heads, head_size, sliding_window",
+    [
+        # head-512 global layers (Gemma 4 31B, GQA 8), a verify of 1 + 5 tokens
+        ([(6, 65536)], (32, 4), 512, None),
+        ([(6, 7000), (6, 130), (1, 3000), (6, 40000)], (32, 4), 512, None),
+        ([(8, 4097)] * 3, (32, 4), 512, None),
+        # 72 query rows per KV head: over one block, the 2d kernel
+        ([(9, 9000)], (32, 4), 512, None),
+        # head-256 sliding-window layers, 16 KV heads
+        ([(6, 9000), (6, 700)], (32, 16), 256, 1024),
+        # more (sequence, KV head) pairs than CUs: the 2d kernel
+        ([(6, 2000)] * 24, (32, 16), 256, 1024),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_gfx942_short_query(
+    seq_lens, num_heads, head_size, sliding_window, monkeypatch
+):
+    if DEVICE_ARCH != "gfx942":
+        pytest.skip("gfx942 short-query dispatch")
+    import aiter.ops.triton.attention.unified_attention as ua
+
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [kv for _, kv in seq_lens]
+    block_size = 16
+    q, k, v, _, _, _, out, cu_q, kv_lens_t, _, max_k, scale, window, table = (
+        generate_data(
+            seq_lens,
+            num_blocks=len(seq_lens) * -(-max(kv_lens) // block_size),
+            block_size=block_size,
+            head_size=head_size,
+            num_heads=num_heads,
+            sliding_window=sliding_window,
+        )[:14]
+    )
+    ref = ref_paged_attn(
+        q, k, v, query_lens, kv_lens, table, scale, torch.bfloat16, sliding_window
+    ).float()
+
+    launched = []
+    launch_3d = ua._unified_attention_3d_triton
+
+    def spy_3d(params, *args, **kwargs):
+        launched.append(params)
+        return launch_3d(params, *args, **kwargs)
+
+    monkeypatch.setattr(ua, "_unified_attention_3d_triton", spy_3d)
+    unified_attention(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max(query_lens),
+        seqused_k=kv_lens_t,
+        max_seqlen_k=max_k,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window,
+        block_table=table,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="triton",
+    )
+    rows = max(query_lens) * num_heads[0] // num_heads[1]
+    if sliding_window:
+        short = len(seq_lens) * num_heads[1] <= ua.get_num_sms()
+    else:
+        short = head_size >= 512
+    assert bool(launched) == (rows <= ua._GFX942_SHORT_Q_MAX_ROWS and short)
+    torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
     "seq_lens, num_heads, block_size",
     [
         ([(8, 10246)], (16, 2), 8192),
