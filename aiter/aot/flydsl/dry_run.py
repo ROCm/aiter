@@ -207,8 +207,9 @@ def dry_run(
     """Make the current process look like an ``arch`` GPU with ``cu_num`` CUs.
     ``name`` is the device name host code reads, e.g. to pick a per-GPU-model
     tuning table; it defaults to ``arch``. With ``python_ops``, aiter's
-    registered ops that have a Python body run it instead of their fake, so a
-    replay can enter at a public op (e.g. ``gemm_a8w8_bpreshuffle``)."""
+    registered ops that have a Python body run it instead of their fake, as
+    do ops ``aiter.plugin.route`` registers, so a replay can enter at a public
+    op (e.g. ``gemm_a8w8_bpreshuffle``, ``gemm_a8w8_blockscale``)."""
     import torch
     from flydsl.compiler.jit_executor import CompiledArtifact
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
@@ -376,6 +377,11 @@ def dry_run(
             if python_ops:
                 previous = module.run_python_ops_for_real(True)
                 stack.callback(module.run_python_ops_for_real, previous)
+        if python_ops:
+            from aiter import plugin
+
+            previous = plugin.run_routed_bodies_for_real(True)
+            stack.callback(plugin.run_routed_bodies_for_real, previous)
         stack.enter_context(_mm_dtype_meta())
         stack.enter_context(FakeTensorMode(allow_non_fake_inputs=True))
         yield
