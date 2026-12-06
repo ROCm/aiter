@@ -105,6 +105,7 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
             c["w1_global_scale"] is not None or c["w2_global_scale"] is not None
         ),
         "block_size_M": c.block_size_M,
+        "_exclude_flydsl_bspp": False,
     }
     return args, kwargs, q_dtype_a
 
