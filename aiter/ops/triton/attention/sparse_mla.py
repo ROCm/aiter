@@ -17,6 +17,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8 import (
 )
 from aiter.ops.triton.attention.pa_decode_sparse import (
     _PREFILL_MIN_ROWS,
+    _TRITON_GE_38,
     _as_int32_contiguous_1d,
     _check_epilogue,
     _launch_splits,
@@ -530,6 +531,7 @@ def _sparse_mla_fwd_gfx950_fp8(
     out,
     *,
     kv_splits,
+    has_invalid,
     attn_sink,
     return_lse,
     extra_kv,
@@ -676,6 +678,8 @@ def _sparse_mla_fwd_gfx950_fp8(
         EXTRA_BLOCK_LOG2=extra[2],
         HEAD_BLOCKS=head_blocks,
         NUM_XCDS=xcds,
+        num_slots=cache.shape[0],
+        MASK_KEYS=has_invalid,
         **epilogue,
         # the RoPE tile needs key waves: 64 heads take 8 waves there
         num_warps=8 if (rope and block_h == 64) else 4,
@@ -796,8 +800,10 @@ def sparse_mla_fwd(
         kv_splits: split-K override; default follows the occupancy policy.
         skip_reduce: with split-K active, return (part_acc, part_m, part_l)
             instead of launching the combine.
-        has_invalid: index stream carries -1 sentinels (masked out). Default
-            False.
+        has_invalid: index stream carries masked slot ids. Default False.
+            Flat fp8_scalar pools on gfx950 with Triton >= 3.8 mask negative
+            and out-of-pool ids in the fp8 fast path. Other layouts and older
+            Triton versions keep the generic path.
         attn_sink: optional [H] f32 per-head sink: exp(sink) joins the softmax
             denominator (and the LSE) as a virtual key. None means no sink,
             which is not the same as a zero sink.
@@ -978,17 +984,17 @@ def sparse_mla_fwd(
         attn_sink = torch.empty(1, device=q.device, dtype=torch.float32)
 
     epilogue = inv_rope_positions is not None or out_mxfp8 is not None
-    # gfx950's fp8 kernel, where it can address the caches. -1 sentinels and
-    # skip_reduce run the generic one, and the epilogue needs the rope inside the
-    # row.
+    # Masked flat pools use the fp8 kernel. Masked paged/two-cache calls and
+    # skip_reduce still use the generic kernel.
 
     # Custom kernel for better performance
     if (
         arch == "gfx950"
+        and _TRITON_GE_38
         and fmt == "fp8_scalar"
         and fp8_dots
         and not skip_reduce
-        and not has_invalid
+        and (not has_invalid or (block_size == 1 and extra_kv is None))
         and kv_lora_rank == 512
         and qk_rope_head_dim in (0, 64)
         and num_heads in (8, 16, 32, 64, 128)
@@ -1006,6 +1012,7 @@ def sparse_mla_fwd(
             softmax_scale,
             out,
             kv_splits=kv_splits,
+            has_invalid=has_invalid,
             attn_sink=attn_sink if has_sink else None,
             return_lse=return_lse,
             extra_kv=extra_kv,
