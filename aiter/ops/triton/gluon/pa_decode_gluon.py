@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
+import re
 from functools import lru_cache
 
 import torch
@@ -21,6 +23,14 @@ try:
 except Exception:  # noqa: BLE001
     CXX_PS_REDUCE_AVAILABLE = False
     launch_pa_decode_ps_reduce_cxx = None
+
+# gfx1250 (RDNA4) kernel
+try:
+    from aiter.ops.triton._gluon_kernels.gfx1250.attention.pa_decode_gluon import (
+        _pa_decode_gluon_gfx1250,
+    )
+except Exception:  # noqa: BLE001
+    _pa_decode_gluon_gfx1250 = None
 
 GLUON_JIT_KERNEL_ENABLED = True
 try:
@@ -82,13 +92,108 @@ def get_cdna_version():
         return -1
 
 
+_IS_GFX1250 = arch_info.get_arch() == "gfx1250" and _pa_decode_gluon_gfx1250 is not None
+
+# A gfx1250 kernel named with CLUSTER_<n>, n > 1, is launched as clusters of n
+# CTAs. Its CTAs are compiled as independent programs (num_ctas=1).
+_CLUSTER_KERNEL = re.compile(
+    r"define amdgpu_kernel void @_pa_decode_gluon_gfx1250\w*_CLUSTER_(\d+)\b"
+)
+_NO_CLUSTER_ATTR = '"amdgpu-cluster-dims"="1,1,1"'
+
+
+def _install_gfx1250_cluster_hook():
+    """Patch the AMD backend to launch CLUSTER kernels as workgroup clusters.
+
+    Triton sets the cluster size from num_ctas, but num_ctas > 1 makes the
+    CTAs of a cluster share one program. This hook sets the cluster size in
+    the LLVM IR and in the launch metadata of the CLUSTER kernels only.
+    Returns False if the backend does not have the expected stage.
+    """
+    try:
+        from triton.backends.amd import compiler as amd_compiler
+    except ImportError:
+        return False
+    backend = amd_compiler.HIPBackend
+    make_amdgcn = backend.__dict__.get("make_amdgcn")
+    if make_amdgcn is None:
+        return False
+    make_amdgcn = getattr(make_amdgcn, "__func__", make_amdgcn)
+    if getattr(make_amdgcn, "_aiter_cluster_hook", False):
+        return True
+
+    def cluster_make_amdgcn(src, metadata, options):
+        match = _CLUSTER_KERNEL.search(src)
+        if match is not None and int(match.group(1)) > 1:
+            if _NO_CLUSTER_ATTR not in src:
+                raise RuntimeError("gfx1250 PA decode: no cluster attribute to set")
+            size = int(match.group(1))
+            src = src.replace(_NO_CLUSTER_ATTR, f'"amdgpu-cluster-dims"="{size},1,1"')
+            metadata["num_ctas"] = size
+        return make_amdgcn(src, metadata, options)
+
+    hook = staticmethod(cluster_make_amdgcn)
+    cluster_make_amdgcn._aiter_cluster_hook = True
+    backend.make_amdgcn = hook
+    return True
+
+
+# Merge the splits of a sequence in a workgroup cluster instead of the reduce
+# kernel. Set AITER_PA_GFX1250_CLUSTER=0 to always use the reduce kernel.
+_GFX1250_CLUSTER = (
+    _IS_GFX1250
+    and os.environ.get("AITER_PA_GFX1250_CLUSTER", "1") != "0"
+    and _install_gfx1250_cluster_hook()
+)
+_GFX1250_MAX_CLUSTER = 16
+
+
 def pa_decode_gluon_supports_arch() -> bool:
     """Whether the Gluon paged-decode backend supports the current GPU."""
-    return get_cdna_version() in (3, 4)
+    return get_cdna_version() in (3, 4) or _IS_GFX1250
 
 
 def get_occupancy():
     return 2
+
+
+def _pow2_floor(x):
+    return 1 << max(0, int(x).bit_length() - 1) if x >= 1 else 1
+
+
+def _gfx1250_recommended_splits(
+    programs,
+    query_length,
+    max_context_length,
+    fp8=True,
+    kv_block_size=None,
+    rows_per_program=None,
+):
+    """Splits for the gfx1250 kernel, fitted on gfx1250 sweeps of 1 to 512 splits.
+
+    programs is the program count without splits (sequences x KV heads x row
+    groups). The target is the CTAs per CU that fit: 64-row programs fit one
+    (FP8) or two (16-bit) per CU, other FP8 programs three and 16-bit two. With
+    a context hint, each split keeps at least one 128-token tile, and on pages
+    of 128 tokens or more at least two tiles (four for 64-row programs) while
+    the grid stays at half a CTA per CU or more.
+    """
+    num_cu = torch.cuda.get_device_properties().multi_processor_count
+    wide = rows_per_program >= 64 if rows_per_program else query_length > 1
+    if wide:
+        target = 1 if fp8 else 2
+    else:
+        target = 3 if fp8 else 2
+    splits = _pow2_floor(target * num_cu / programs)
+    if max_context_length is None:
+        return min(splits, 256)
+    splits = min(splits, _pow2_floor(max(1, max_context_length // 128)), 512)
+    if kv_block_size is None or kv_block_size >= 128:
+        min_tokens = 512 if wide else 256
+        longer = _pow2_floor(max(1, max_context_length // min_tokens))
+        if splits > longer and programs * longer * 2 >= num_cu:
+            splits = longer
+    return splits
 
 
 def get_recommended_splits(
@@ -98,7 +203,20 @@ def get_recommended_splits(
     *,
     query_length=1,
     max_context_length=None,
+    fp8=True,
+    kv_block_size=None,
+    rows_per_program=None,
+    row_groups=1,
 ):
+    if _IS_GFX1250:
+        return _gfx1250_recommended_splits(
+            num_sequences * num_kv_heads * row_groups,
+            query_length,
+            max_context_length,
+            fp8=fp8,
+            kv_block_size=kv_block_size,
+            rows_per_program=rows_per_program,
+        )
     props = torch.cuda.get_device_properties()
     num_sm = props.multi_processor_count * get_occupancy()
     programs = num_sequences * num_kv_heads * split_kv_blocks
@@ -4120,6 +4238,9 @@ def paged_attention_decode_ps_reduce_kernel(
     stride_output_gate_kv_head=0,
     stride_output_gate_group_size=0,
     USE_OUTPUT_GATE: tl.constexpr = False,
+    # The chunked loop waits on each chunk's loads in turn: on gfx1250, 256
+    # partitions took 12.4 us in chunks of 32 and 4.1 us in one pass.
+    PARTITION_CHUNK: tl.constexpr = 256,
 ):
     """
     Triton port of FlyDSL `compile_pa_decode_sw_reduce`.
@@ -4127,19 +4248,102 @@ def paged_attention_decode_ps_reduce_kernel(
     Grid = (num_seqs, num_kv_heads, query_seq_len * query_group_size).
     Each program reduces one flattened `(query_idx, group_idx)` slice across all
     partition slots, then accumulates the corresponding head vector.
+    Up to PARTITION_CHUNK partitions are reduced in one pass. More partitions
+    are reduced in chunks of PARTITION_CHUNK, so registers do not grow with
+    the partition count.
     """
     sequence_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
     eqgs_idx = tl.program_id(2)
 
     LOG2_E: tl.constexpr = 1.4426950408889634
-    partition_offsets = tl.arange(0, MAX_CONTEXT_PARTITION_NUM)
     head_offsets = tl.arange(0, HEAD_SIZE_POW2)
-    partition_mask = partition_offsets < context_partition_num
     head_mask = head_offsets < head_size
 
     query_idx = eqgs_idx // query_group_size
     group_idx = eqgs_idx % query_group_size
+
+    output_offsets = (
+        sequence_idx * stride_output_bs
+        + query_idx * stride_output_len
+        + kv_head_idx * stride_output_kv_head
+        + group_idx * stride_output_group_size
+        + head_offsets
+    )
+
+    if MAX_CONTEXT_PARTITION_NUM > PARTITION_CHUNK:
+        # Online combine over chunks: each partial is read once.
+        chunk_offsets = tl.arange(0, PARTITION_CHUNK)
+        running_max = tl.full([], float("-inf"), dtype=tl.float32)
+        running_sum = tl.zeros([], dtype=tl.float32)
+        acc = tl.zeros([HEAD_SIZE_POW2], dtype=tl.float32)
+        for chunk_start in range(0, context_partition_num, PARTITION_CHUNK):
+            offsets = chunk_start + chunk_offsets
+            chunk_mask = offsets < context_partition_num
+            stat_offsets = (
+                sequence_idx * stride_exp_sums_seq
+                + kv_head_idx * stride_exp_sums_head
+                + offsets * stride_exp_sums_part
+                + eqgs_idx
+            )
+            chunk_max_logits = tl.load(
+                max_logits_ptr + stat_offsets, mask=chunk_mask, other=float("-inf")
+            )
+            chunk_exp_sums = tl.load(
+                exp_sums_ptr + stat_offsets, mask=chunk_mask, other=0.0
+            )
+            new_max = tl.maximum(running_max, tl.max(chunk_max_logits, axis=0))
+            # Empty partitions hold -inf. Keep exp2 finite when all are empty.
+            safe_max = tl.where(new_max == float("-inf"), 0.0, new_max)
+            old_scale = tl.math.exp2((running_max - safe_max) * LOG2_E)
+            weights = chunk_exp_sums * tl.math.exp2(
+                (chunk_max_logits - safe_max) * LOG2_E
+            )
+            weights = tl.where(chunk_mask, weights, 0.0)
+            chunk_logits = tl.load(
+                logits_ptr
+                + sequence_idx * stride_logits_seq
+                + kv_head_idx * stride_logits_head
+                + offsets[:, None] * stride_logits_part
+                + eqgs_idx * stride_logits_group
+                + head_offsets[None, :],
+                mask=chunk_mask[:, None] & head_mask[None, :],
+                other=0.0,
+            )
+            acc = acc * old_scale + tl.sum(
+                chunk_logits.to(tl.float32) * weights[:, None], axis=0
+            )
+            running_sum = running_sum * old_scale + tl.sum(weights, axis=0)
+            running_max = new_max
+        if USE_SINKS:
+            sink_token_value = tl.load(
+                sink_token_ptr + kv_head_idx * query_group_size + group_idx
+            )
+            safe_max = tl.where(running_max == float("-inf"), 0.0, running_max)
+            running_sum += tl.math.exp2(
+                (sink_token_value.to(tl.float32) - safe_max) * LOG2_E
+            )
+        safe_sum = tl.where(running_sum > 0, running_sum, 1.0)
+        chunked_output = acc / safe_sum
+        if USE_OUTPUT_GATE:
+            gate_offsets = (
+                sequence_idx * stride_output_gate_bs
+                + query_idx * stride_output_gate_len
+                + kv_head_idx * stride_output_gate_kv_head
+                + group_idx * stride_output_gate_group_size
+                + head_offsets
+            )
+            gate = tl.load(output_gate_ptr + gate_offsets, mask=head_mask, other=0.0)
+            chunked_output = chunked_output * _sigmoid_exp2(gate.to(tl.float32))
+        tl.store(
+            output_ptr + output_offsets,
+            chunked_output.to(output_ptr.dtype.element_ty),
+            mask=head_mask,
+        )
+        return
+
+    partition_offsets = tl.arange(0, MAX_CONTEXT_PARTITION_NUM)
+    partition_mask = partition_offsets < context_partition_num
 
     exp_sums_offsets = (
         sequence_idx * stride_exp_sums_seq
@@ -4197,13 +4401,6 @@ def paged_attention_decode_ps_reduce_kernel(
         gate = tl.load(output_gate_ptr + gate_offsets, mask=head_mask, other=0.0)
         final_output = final_output * _sigmoid_exp2(gate.to(tl.float32))
 
-    output_offsets = (
-        sequence_idx * stride_output_bs
-        + query_idx * stride_output_len
-        + kv_head_idx * stride_output_kv_head
-        + group_idx * stride_output_group_size
-        + head_offsets
-    )
     tl.store(
         output_ptr + output_offsets,
         final_output.to(output_ptr.dtype.element_ty),
@@ -4504,6 +4701,8 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
     sinks_ptr,
     PS,
     CDNA_VERSION,
+    final_output=None,
+    CLUSTER=1,
 ):
     """
     Wrapper function for paged attention decode kernel with dynamic kernel selection.
@@ -4524,6 +4723,124 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
     ONE_QUERY_GROUP_SIZE_POW2 = triton.next_power_of_2(query_group_size)
     KV_COMPUTE_BLOCK_SIZE = CONTEXT_PARTITION_SIZE
     # Select kernel implementation based on block size
+
+    # gfx1250: dedicated WMMA + TDM kernel. It splits the context evenly, so
+    # pa_decode_gluon merges the splits in a cluster or with the PS reduce.
+    if _IS_GFX1250:
+        ONE_SHOT = num_splits <= 1
+        IS_HEAD1 = num_kv_heads == 1
+        if IS_HEAD1 and query_seq_len > 1:
+            # Rows (query positions x heads) per program: up to 64, so that
+            # one program reads the KV cache once for all of them.
+            max_rows = 64
+            positions_per_program = max(1, max_rows // ONE_QUERY_GROUP_SIZE_POW2)
+            QUERY_SEQ_LEN_POW2 = min(QUERY_SEQ_LEN_POW2, positions_per_program)
+            grid = (
+                num_sequences,
+                triton.cdiv(query_seq_len, QUERY_SEQ_LEN_POW2),
+                num_splits,
+            )
+        BLOCK_M = max(16, QUERY_SEQ_LEN_POW2 * ONE_QUERY_GROUP_SIZE_POW2)
+        # A tile is a page slice, or several whole pages under 64 tokens.
+        TILE_SIZE = min(KV_BLOCK_SIZE, 128) if KV_BLOCK_SIZE >= 64 else 64
+        if (
+            COMPUTE_TYPE.is_fp8()
+            and HEAD_SIZE == HEAD_SIZE_POW2
+            and VALUE_HEAD_SIZE == VALUE_HEAD_SIZE_POW2
+        ):
+            # FP8: 128-token tiles use the K=128 WMMA for PV and spread the
+            # per-tile cost; smaller pages are gathered.
+            TILE_SIZE = 128
+            if KV_BLOCK_SIZE < 64:
+                # Small pages with two or more CTAs per CU and at most 256
+                # tokens per split: two 64-token tiles per split are faster.
+                num_cu = torch.cuda.get_device_properties().multi_processor_count
+                ctas = grid[0] * grid[1] * grid[2]
+                split_tokens = triton.cdiv(
+                    block_tables_ptr.shape[1] * KV_BLOCK_SIZE, grid[2]
+                )
+                if ctas >= 2 * num_cu and split_tokens <= 256:
+                    TILE_SIZE = 64
+        value_x = 16 // value_cache_ptr.dtype.itemsize if VALUE_TRANSPOSED else 1
+        if CLUSTER > 1:
+            # The splits are the CTAs of a cluster. The launcher multiplies x
+            # by the cluster size.
+            grid = (grid[0], grid[1], 1)
+            final_strides = [final_output.stride(i) for i in range(4)]
+        else:
+            final_output, final_strides = None, [0, 0, 0, 0]
+        _pa_decode_gluon_gfx1250[grid](
+            exp_sums_ptr,
+            max_logits_ptr,
+            output_ptr,
+            query_ptr,
+            key_cache_ptr,
+            value_cache_ptr,
+            block_tables_ptr,
+            context_lengths_ptr,
+            softmax_scale,
+            query_scale,
+            key_scale,
+            value_scale,
+            sinks_ptr if ONE_SHOT else None,
+            stride_max_logits_seq,
+            stride_max_logits_head,
+            stride_max_logits_part,
+            stride_output_seq,
+            stride_output_head,
+            stride_output_part,
+            stride_output_group,
+            stride_query_bs,
+            stride_query_qlen,
+            stride_query_kv_head,
+            stride_query_group_size,
+            # A size-1 head dim can carry any stride: TDM rows then step by block.
+            key_cache_ptr.stride(1) if num_kv_heads > 1 else key_cache_ptr.stride(0),
+            (
+                value_cache_ptr.stride(1)
+                if num_kv_heads > 1
+                else value_cache_ptr.stride(0)
+            ),
+            stride_block_table_seq,
+            stride_query_scale_bs,
+            stride_query_scale_qlen,
+            stride_query_scale_kv_head,
+            kv_scale_stride_0,
+            kv_scale_stride_1,
+            key_cache_ptr.shape[0],
+            num_kv_heads,
+            query_seq_len,
+            query_group_size,
+            HEAD_SIZE,
+            VALUE_HEAD_SIZE,
+            final_output,
+            *final_strides,
+            COMPUTE_TYPE=COMPUTE_TYPE,
+            QUERY_SEQ_LEN_POW2=QUERY_SEQ_LEN_POW2,
+            ONE_QUERY_GROUP_SIZE_POW2=ONE_QUERY_GROUP_SIZE_POW2,
+            HEAD_SIZE=HEAD_SIZE,
+            HEAD_SIZE_POW2=HEAD_SIZE_POW2,
+            VALUE_HEAD_SIZE=VALUE_HEAD_SIZE,
+            VALUE_HEAD_SIZE_POW2=VALUE_HEAD_SIZE_POW2,
+            KV_BLOCK_SIZE=KV_BLOCK_SIZE,
+            K_X=KV_16B_ELEMENT_COUNT,
+            V_X=value_x,
+            QUERY_QUANT_MODE=QUERY_QUANT_MODE,
+            KV_QUANT_MODE=KV_QUANT_MODE,
+            VALUE_TRANSPOSED=VALUE_TRANSPOSED,
+            IS_CAUSAL=IS_CAUSAL,
+            FP8_MAX_VALUE=FP8_MAX_VALUE,
+            SLIDING_WINDOW=SLIDING_WINDOW,
+            ONE_SHOT=ONE_SHOT,
+            IS_HEAD1=IS_HEAD1,
+            BLOCK_M=BLOCK_M,
+            TILE_SIZE=TILE_SIZE,
+            # Three LDS stages measured slower than two on gfx1250.
+            NUM_BUFFERS=2,
+            CLUSTER=CLUSTER,
+            num_warps=4,
+        )
+        return
 
     # PS path uses the sliding-window kernel for all KV_BLOCK_SIZE values.
     # This is required for KV_BLOCK_SIZE==1024 support in PS mode.
@@ -4714,8 +5031,10 @@ def _paged_attention_decode_v2_reduce_kernel_wrapper(
 ):
     """Dispatch partition reduction to C++ or Triton."""
     if PS:
-        # Only the Triton reduce applies the output gate.
-        if CXX_PS_REDUCE_AVAILABLE and output_gate_ptr is None:
+        # Only the Triton reduce applies the output gate. gfx1250 always uses
+        # the Triton reduce: its split heuristic gives up to 512 partitions,
+        # and the C++ PS reduce is written for wave64 and at most 32 partitions.
+        if CXX_PS_REDUCE_AVAILABLE and output_gate_ptr is None and not _IS_GFX1250:
             try:
                 launch_pa_decode_ps_reduce_cxx(
                     output_ptr,
@@ -4829,6 +5148,7 @@ def pa_decode_gluon(
     sliding_window: int = 0,
     ps: bool = True,
     output_gate: torch.Tensor = None,  # [num_seqs * query_length, num_query_heads, value_head_size]
+    max_context_length: int | None = None,
 ) -> None:
     """
     Paged Attention Decode with FP8/BF16/FP16 Support.
@@ -4926,7 +5246,8 @@ def pa_decode_gluon(
         - Minimum shape: [num_seqs, num_kv_heads, max_context_partition_num,
           query_length * query_group_size, value_head_size]
         - The last dimension must have stride 1; larger reusable buffers are allowed.
-        - Dtype: defaults to query.dtype when allocated internally.
+        - Dtype: defaults to query.dtype when allocated internally. On gfx1250,
+          an FP8 buffer is replaced by a buffer in the output dtype.
         - Not used for one-shot execution (a single partition).
 
     alibi_slopes : torch.Tensor, optional
@@ -4942,6 +5263,11 @@ def pa_decode_gluon(
         - Applied in the PS reduce, so it needs ps=True and
           max_context_partition_num > 1; other paths are rejected.
         - Default: None (no gate)
+
+    max_context_length : int, optional
+        Largest context length in the batch, known on the host. Only gfx1250
+        uses it, to limit the split count. If None, the block table width
+        times the page size is used as the bound.
 
     Returns
     -------
@@ -4965,6 +5291,11 @@ def pa_decode_gluon(
     - The validated asymmetric configuration is Q/K192-V128 on gfx942/gfx950,
       BF16 or FP8 KV, vectorized 5D page-64 caches, and query length 1 or 4,
       with full attention or sliding-window attention with sinks.
+    - On gfx1250, max_context_partition_num > 1 only selects split mode: the
+      split count comes from get_recommended_splits (and the sliding window).
+      exp_sums, max_logits and temporary_output are used when they hold that
+      many partitions; else the function allocates its own. A value of 1 keeps
+      one-shot execution.
     """
     if not GLUON_JIT_KERNEL_ENABLED:
         raise RuntimeError(
@@ -4973,10 +5304,10 @@ def pa_decode_gluon(
     from aiter.ops.triton.utils.types import torch_to_triton_dtype
 
     cdna_version = get_cdna_version()
-    assert cdna_version in [
-        3,
-        4,
-    ], f"pa_decode_gluon only supports gfx942 (CDNA3) and gfx950 (CDNA4) now, but got {arch_info.get_arch()}"
+    assert cdna_version in [3, 4] or _IS_GFX1250, (
+        f"pa_decode_gluon supports gfx942, gfx950 and gfx1250, "
+        f"but got {arch_info.get_arch()}"
+    )
     # Extract tensor dimensions from input tensors
     num_query_heads = query.shape[1]
     head_size = query.shape[-1]
@@ -4997,8 +5328,10 @@ def pa_decode_gluon(
     #     max_context_partition_num = 1
     grid = (batch_size, num_kv_heads, max_context_partition_num)
     one_shot = max_context_partition_num <= 1
-    ps = ps or one_shot
-    uses_persistent_kernel = _uses_ps_kernel(ps, sliding_window, kv_block_size)
+    ps = ps or one_shot or _IS_GFX1250
+    uses_persistent_kernel = _IS_GFX1250 or _uses_ps_kernel(
+        ps, sliding_window, kv_block_size
+    )
 
     # A single-KV-head PS launch spreads the query tokens over the grid (see
     # _ps_query_split), so only the group bounds its query tile. The other
@@ -5136,6 +5469,74 @@ def pa_decode_gluon(
                 "temporary_output must have stride 1 in its last dimension"
             )
 
+    if _IS_GFX1250 and not one_shot:
+        # gfx1250 chooses its own split count; the caller's count is tuned for
+        # CDNA (at most 32). A caller count of 1 (one-shot) is kept. The
+        # caller's buffers are used if they hold enough partitions.
+        # Without a context bound, short contexts get many empty splits.
+        if max_context_length is None:
+            max_context_length = block_tables.shape[1] * kv_block_size
+        # Rows per program as the gfx1250 wrapper groups them: one KV head
+        # takes up to 64 rows of query positions per program.
+        group_pow2 = triton.next_power_of_2(query_group_size)
+        row_groups = 1
+        rows_per_program = triton.next_power_of_2(query_length) * group_pow2
+        if num_kv_heads == 1 and query_length > 1:
+            positions = max(1, 64 // group_pow2)
+            row_groups = triton.cdiv(query_length, positions)
+            rows_per_program = (
+                min(triton.next_power_of_2(query_length), positions) * group_pow2
+            )
+        split_kwargs = {
+            "query_length": query_length,
+            "fp8": compute_type == aiter.dtypes.fp8,
+            "kv_block_size": kv_block_size,
+            "rows_per_program": rows_per_program,
+            "row_groups": row_groups,
+        }
+        # The bound only lowers the count: long contexts keep the measured count.
+        splits = min(
+            get_recommended_splits(batch_size, num_kv_heads, **split_kwargs),
+            get_recommended_splits(
+                batch_size,
+                num_kv_heads,
+                max_context_length=max_context_length,
+                **split_kwargs,
+            ),
+        )
+        if sliding_window > 0:
+            # The window spans at most this many 128-token tiles.
+            splits = min(splits, triton.cdiv(sliding_window + query_length, 128) + 1)
+        if output_gate is not None:
+            # The PS reduce applies the gate, so keep at least two splits.
+            splits = max(splits, 2)
+        if exp_sums.shape[2] < splits:
+            exp_sums = torch.empty(
+                batch_size,
+                num_kv_heads,
+                splits,
+                equivalent_query_group_size,
+                device=query.device,
+                dtype=aiter.dtypes.fp32,
+            )
+        if max_logits.shape[2] < splits:
+            max_logits = torch.empty_like(exp_sums)
+        # Partials are normalized outputs: keep them in the output dtype, not
+        # in an FP8 query dtype.
+        if temporary_output.shape[2] < splits or temporary_output.dtype.itemsize < 2:
+            temporary_output = torch.empty(
+                batch_size,
+                num_kv_heads,
+                splits,
+                equivalent_query_group_size,
+                value_head_size,
+                device=query.device,
+                dtype=output.dtype,
+            )
+        max_context_partition_num = splits
+        one_shot = splits <= 1
+        grid = (batch_size, num_kv_heads, max_context_partition_num)
+
     # ==================== QUANTIZATION MODE CONFIGURATION ====================
     stride_query_scale_bs = 0
     stride_query_scale_qlen = 0
@@ -5201,7 +5602,12 @@ def pa_decode_gluon(
             ), f"Expected key_scale.shape[-1] == 1, but got key_scale.shape[-1]={key_scale.shape[-1]}"
             kv_quant_mode = 1
             key_scale_stride_0 = key_scale.stride(0)
-            key_scale_stride_1 = key_scale.stride(1)
+            # A size-1 head dim can carry any stride: use the block stride.
+            key_scale_stride_1 = (
+                key_scale.stride(1)
+                if key_scale.shape[1] > 1
+                else key_scale.stride(0) // max(1, num_kv_heads)
+            )
 
         # Validate KV scale shape consistency
         assert (
@@ -5266,6 +5672,23 @@ def pa_decode_gluon(
     # ==================== ATTENTION DECODE KERNEL EXECUTION ====================
     # Determine output tensor and strides based on one_shot mode
     output_for_kernel = output_5d if one_shot else temporary_output
+    cluster = 1
+    if (
+        _GFX1250_CLUSTER
+        and not one_shot
+        and sinks is None
+        and output_gate is None
+        and max_context_partition_num <= _GFX1250_MAX_CLUSTER
+        and max_context_partition_num & (max_context_partition_num - 1) == 0
+    ):
+        # Large pages with at most 8 splits and at most one CTA per CU keep
+        # the reduce kernel: it is 1-4% faster there (2K contexts, batch 16-32).
+        ctas = batch_size * num_kv_heads * row_groups * max_context_partition_num
+        num_cu = torch.cuda.get_device_properties(query.device).multi_processor_count
+        if not (
+            kv_block_size >= 128 and max_context_partition_num <= 8 and ctas <= num_cu
+        ):
+            cluster = max_context_partition_num
     _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
         grid,
         exp_sums,
@@ -5321,9 +5744,11 @@ def pa_decode_gluon(
         sinks_ptr=sinks,
         PS=ps,
         CDNA_VERSION=cdna_version,
+        final_output=output_5d,
+        CLUSTER=cluster,
     )
     # output is already reshaped via output_5d view
-    if not one_shot:
+    if not one_shot and cluster == 1:
         # ==================== REDUCTION KERNEL EXECUTION ====================
         grid = (batch_size, num_kv_heads, 1)
         _paged_attention_decode_v2_reduce_kernel_wrapper(
