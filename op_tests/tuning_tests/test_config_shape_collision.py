@@ -357,6 +357,16 @@ class TestConfigShapeCollision(unittest.TestCase):
         rows = list(csv.DictReader(merged.splitlines()))
         self.assertEqual([row["splitK"] for row in rows], ["4", "", "8"])
 
+    def test_merge_leaves_missing_tag_blank(self):
+        """Rows of a table without _tag merge untagged, not tagged "0"."""
+        err, merged, _, _ = self._merge_synthetic(
+            "gfx,cu_num,M,N,K,us,_tag\ngfx950,256,1,64,128,10.0,\n",
+            "gfx,cu_num,M,N,K,us\ngfx950,256,2,64,128,12.0\n",
+        )
+        self.assertIsNone(err, err)
+        rows = list(csv.DictReader(merged.splitlines()))
+        self.assertEqual([row["_tag"] for row in rows], ["", ""])
+
     def test_merge_compares_keys_as_numbers(self):
         """Cells kept as text still compare as numbers: a shape written 256 in
         one table and 256.0 in another is one shape."""
