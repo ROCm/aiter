@@ -98,12 +98,17 @@ def fma_after_trans(a, b, c):
 
 
 @gluon.jit
-def relayout(smem, layout: gl.constexpr):
-    """The same LDS bytes under another shared layout."""
+def relayout(
+    smem, layout: gl.constexpr, dtype: gl.constexpr = None, shape: gl.constexpr = None
+):
+    """The same LDS bytes under another shared layout, and under another dtype
+    and shape when they are given."""
+    new_dtype: gl.constexpr = smem.dtype if dtype is None else dtype
+    new_shape: gl.constexpr = smem.shape if shape is None else shape
     if _HAS_REINTERPRET:
-        r = smem.reinterpret(smem.dtype, smem.shape, layout)
+        r = smem.reinterpret(new_dtype, new_shape, layout)
     else:
-        r = smem._reinterpret(smem.dtype, smem.shape, layout)
+        r = smem._reinterpret(new_dtype, new_shape, layout)
     return r
 
 
