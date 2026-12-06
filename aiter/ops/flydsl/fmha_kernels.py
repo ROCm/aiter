@@ -16,6 +16,7 @@ CK/Triton.
     flash-attention layout.
   - Exact masking of padded non-causal K/V columns.
   - Non-causal cross-attention with independent Q and KV sequence lengths.
+On gfx11 (RDNA3 / RDNA3.5) it hands the call to ``fmha_gfx11.flash_attn_func_gfx11``.
 """
 
 from __future__ import annotations
@@ -258,8 +259,9 @@ def flydsl_flash_attn_func(
     k_descale: torch.Tensor | None = None,
     v_descale: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Run FlyDSL Flash Attention on RDNA4 (gfx1201).
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Run FlyDSL Flash Attention on RDNA4 (gfx1201) or RDNA3 / RDNA3.5 (gfx11).
 
     Args:
         q: tensor with shape ``[batch, seqlen_q, num_heads, head_dim]`` (BSHD).
@@ -277,10 +279,16 @@ def flydsl_flash_attn_func(
             required for FP8 input.
         out: optional output tensor. It must not alias an input. FP8 input
             requires BF16 output.
+        return_lse: also return the fp32 softmax log-sum-exp (natural log),
+            ``[batch, num_heads, seqlen_q]``, as in flash-attn. gfx11 only.
+
+    On gfx11 (gfx110x / gfx115x) the call goes to ``fmha_gfx11.flash_attn_func_gfx11``:
+    bf16 / f16, ``head_dim % 8 == 0``, GQA / MQA, packed views read in place, no
+    padding; ``waves_per_eu``, ``daz`` and the descales do not apply there.
 
     Returns:
         Output with Q's shape. Its dtype matches Q for BF16/F16 input and is
-        BF16 for FP8 input.
+        BF16 for FP8 input. With ``return_lse``, a tuple ``(out, lse)``.
 
     Raises:
         ValueError: if shapes/dtypes/devices are incompatible, dimensions are
@@ -299,8 +307,30 @@ def flydsl_flash_attn_func(
     except Exception:  # noqa: BLE001
         arch = ""
     arch_base = arch.lower().split(":")[0] if arch else ""
+    if arch_base.startswith(("gfx110", "gfx115")):
+        # gfx11 (RDNA3 / RDNA3.5) has its own wrapper and kernel; not gfx117x,
+        # whose WMMA operands follow the gfx12 layout.
+        from .fmha_gfx11 import flash_attn_func_gfx11
+
+        return flash_attn_func_gfx11(
+            q,
+            k,
+            v,
+            causal=causal,
+            softmax_scale=softmax_scale,
+            stream=stream,
+            out=out,
+            return_lse=return_lse,
+            arch=arch_base,
+            descales=(q_descale, k_descale, v_descale),
+        )
+    if return_lse:
+        raise ValueError("return_lse is only supported on gfx110x / gfx115x")
     if not arch_base.startswith("gfx1201"):
-        raise ValueError(f"flydsl_flash_attn_func requires gfx1201, got {arch!r}")
+        raise ValueError(
+            "flydsl_flash_attn_func requires gfx110x / gfx115x or gfx1201, "
+            f"got {arch!r}"
+        )
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
         raise ValueError(
             f"expected 4D BSHD tensors, got {q.dim()}/{k.dim()}/{v.dim()} dimensions"
