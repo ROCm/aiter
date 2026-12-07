@@ -36,7 +36,6 @@ LN2 = math.log(2.0)
 WAVE = 64
 NUM_WAVES = 4
 THREADS = NUM_WAVES * WAVE
-VEC = 8  # elements per 16-byte global load / LDS DMA chunk
 LANE_K = (
     8  # A/B operand elements per lane of gfx950 16x16x32 and 32x32x16 bf16/f16 MFMA
 )
@@ -65,6 +64,9 @@ def build_batch_prefill(
     GROUP = num_heads // num_kv_heads
     PAGE = page_size
     elem = _ELEM[dtype]
+    out_elem = elem
+    VEC = 128 // elem.width  # elements per 16-byte global load / LDS DMA chunk
+    TR_N = 64 // elem.width  # keys per lane of a 64-bit transposed LDS read of V
     BLOCK_M, BLOCK_N = block_m, block_n
     M = BLOCK_M // NUM_WAVES  # MFMA M = N, also the query rows of one wave
     assert M in (16, 32)
@@ -135,7 +137,7 @@ def build_batch_prefill(
             )
             return Vec(view.load())
 
-        def gstore(base, off, vec, ty=elem):
+        def gstore(base, off, vec, ty=out_elem):
             n = vec.numel
             view = fx.make_view(
                 gptr(base, off, ty, n * ty.width // 8), fx.make_layout(n, 1)
@@ -173,9 +175,11 @@ def build_batch_prefill(
         tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans16_64b(), elem)
 
         def lds_load_tr(base, off):
-            frag = fx.make_rmem_tensor(4, elem)
+            frag = fx.make_rmem_tensor(TR_N, elem)
             fx.copy(
-                tr_atom, fx.make_view(base + fx.Int32(off), fx.make_layout(4, 1)), frag
+                tr_atom,
+                fx.make_view(base + fx.Int32(off), fx.make_layout(TR_N, 1)),
+                frag,
             )
             return Vec(frag.load())
 
@@ -315,7 +319,7 @@ def build_batch_prefill(
             last_kv0 = (num_tiles - 1) * BLOCK_N
 
             def v_key_base(c, part):
-                f = c * LANE_K + part * 4
+                f = c * LANE_K + part * TR_N
                 kb = (f // ACC) * M + (f % ACC) // 4 * 4 * GROUPS
                 # swz is linear over XOR, and kb carries no bits of y below SWZ.
                 assert (kb % SWZ) % min(SWZ, 4 * GROUPS) == 0
@@ -432,10 +436,10 @@ def build_batch_prefill(
                     for c in range_constexpr(PV_STEPS):
                         parts = [
                             lds_load_tr(v_lds, v_tr_off(dt, c, part))
-                            for part in range_constexpr(2)
+                            for part in range_constexpr(LANE_K // TR_N)
                         ]
                         v_a = Vec.from_elements(
-                            [part[r] for part in parts for r in range_constexpr(4)],
+                            [part[r] for part in parts for r in range_constexpr(TR_N)],
                             elem,
                         )
                         acc = mfma(v_a, p_b[c], acc)
@@ -493,7 +497,7 @@ def build_batch_prefill(
                                 fx.Float32,
                             )
                             * inv4
-                        ).to(elem)
+                        ).to(out_elem)
                         gstore(o_base, o_off + fx.Int64(acc_row(q * 4) + dt * M), out)
 
     @flyc.jit
