@@ -1097,13 +1097,14 @@ class _LaunchSpy:
     """Stands in for the gfx950 sparse MLA kernel and records PERSIST per launch."""
 
     def __init__(self, kernel):
-        self.kernel, self.persist = kernel, []
+        self.kernel, self.persist, self.persist_tuning = kernel, [], []
 
     def __getitem__(self, grid):
         launch = self.kernel[grid]
 
         def run(*args, **kwargs):
             self.persist.append(kwargs.get("PERSIST", False))
+            self.persist_tuning.append("PERSIST_M_WARPS" in kwargs)
             return launch(*args, **kwargs)
 
         return run
@@ -1111,11 +1112,8 @@ class _LaunchSpy:
 
 @pytest.mark.parametrize("mxfp8", [False, True])
 def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
-    """DSv4 prefill (64 heads, more tokens than CUs, SWA + top-k, fused epilogue)
-    takes the persistent grid with the lazy softmax. Boosted rows force max
-    growth after a segment's first tile, including a controlled x~=32 row with
-    V~=2^110: speculative P*V overflows fp32, while exact softmax stays finite.
-    Segments are ragged: empty, partial, and all-sentinel."""
+    """Exercise persistent DSV4 prefill with ragged and masked segments.
+    Check finite overflow, all-masked low-sink, and sinkless empty-row behavior."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     if arch_info.get_arch() != "gfx950":
@@ -1127,6 +1125,7 @@ def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
     torch.manual_seed(0)
     q = torch.randn(T, H, D, dtype=torch.bfloat16, device=device) * 0.125
     attn_sink = torch.randn(H, dtype=torch.float32, device=device) * 0.1
+    attn_sink[0] = -1000.0
     softmax_scale = float(D) ** -0.5
     main_cache, main_deq = make_packed_cache(T * main_len, D, "fp8")
     extra_rows = T * extra_len
@@ -1148,10 +1147,8 @@ def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
         extra_hot,
         torch.randint(6, 11, extra_hot.shape, device=device),
     )
-    # A finite-overflow regression. The first tile's scores stay near zero; row
-    # 64 has x ~= 32 in the base-2 softmax domain and V ~= 2^110. Multiplying
-    # speculative P ~= 2^32 by V before rebasing overflows fp32, although the
-    # exact online-softmax contribution is finite.
+    # A score jump of about 32 makes speculative P*V overflow.
+    # Exact online softmax remains finite with V about 2^110.
     overflow_t, overflow_exp, overflow_x = 4, 110, 32.0
     overflow_row = overflow_t * main_len + 64
     _set_uniform_nope_row(main_cache, main_deq, overflow_row, overflow_exp)
@@ -1237,6 +1234,7 @@ def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
         out = pa_decode_sparse(*args, **kw).float()
         tol = 2e-2
     assert spy.persist == [True], f"expected one persistent launch, got {spy.persist}"
+    assert spy.persist_tuning == [True]
 
     # Per token: hot tokens' outputs are ~2^10 larger than the rest.
     no_keys = (main_lens == 0) & ((extra_lens == 0) | (torch.arange(T) % 5 == 1))
@@ -1255,6 +1253,37 @@ def test_pa_decode_sparse_dsv4_prefill_persistent(mxfp8, monkeypatch):
     checked[overflow_t] = False  # its unscaled f32 norm intentionally overflows
     rel = rel[checked]
     assert rel.max().item() < tol, f"worst token rel-err {rel.max().item():.3e}"
+
+    if not mxfp8:
+        sinkless = pa_decode_sparse(
+            q,
+            main_cache,
+            main_idx,
+            main_indptr,
+            None,
+            softmax_scale,
+            **kw,
+        ).float()
+        assert torch.isfinite(sinkless[no_keys.to(device)]).all()
+        assert (sinkless[no_keys.to(device)] == 0).all()
+        assert spy.persist[-1] and spy.persist_tuning[-1]
+
+        decode_t = pds.get_num_sms()
+        pa_decode_sparse(
+            q[:decode_t],
+            main_cache,
+            main_idx,
+            main_indptr[: decode_t + 1],
+            attn_sink,
+            softmax_scale,
+            extra_cache=extra_cache,
+            extra_indices=extra_idx,
+            extra_indptr=extra_indptr[: decode_t + 1],
+            inv_rope_positions=pos[:decode_t],
+            inv_rope_cos_sin_cache=cos_sin,
+        )
+        assert not spy.persist[-1]
+        assert not spy.persist_tuning[-1]
 
 
 # ---------------------------------------------------------------------------

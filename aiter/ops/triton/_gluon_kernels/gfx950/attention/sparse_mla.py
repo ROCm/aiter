@@ -174,19 +174,15 @@ def _softmax_pv_shared(
     excl=None,
     L2D: gl.constexpr = False,
 ):
-    """Exact online-softmax step + PV where the row-sum partials and P share
-    one LDS barrier (separate buffers, so the max read does not fence them).
-    excl (lazy overflow redo): elements already in acc against m_i; they count
-    in l_new but are left out of this step's MFMA operand.
-    L2D: l_i is a per-element [BM, BK] partial row sum in qk_layout (reduced
-    across lanes and warps once per segment), so no row-sum exchange here."""
+    """Run an exact softmax-PV step with shared row-sum and P storage.
+    excl omits retained values from PV; L2D carries per-element row sums."""
     neg_inf = float("-inf")
     red_max.store(_row_partials(cfg, S, True))
     m_block = _row_partials_finish(cfg, red_max, True) * qk_scale
     m_new = _max2(m_i, m_block)
-    m_new = gl.where(m_new > neg_inf, m_new, 0.0)
-    p = gl.exp2(S * qk_scale - m_new[:, None])
-    alpha = gl.exp2(m_i - m_new)
+    m_ref = gl.where(m_new > neg_inf, m_new, 0.0)
+    p = gl.exp2(S * qk_scale - m_ref[:, None])
+    alpha = gl.exp2(m_i - m_ref)
     if not L2D:
         red_sum.store(_row_partials(cfg, p, False))
     if excl is not None:
@@ -219,19 +215,11 @@ def _softmax_pv_lazy(
     p_smem,
     L2D: gl.constexpr = False,
 ):
-    """Speculate against stale max m_i while every row max stays unchanged.
-
-    P, its row sums and per-warp row-max excess share one barrier. If any row
-    max grows (or is NaN), discard the speculative MFMA and redo the tile
-    exactly from acc_before. This keeps retained MFMA probabilities <= 1:
-    delaying the rebase with P > 1 can overflow P*V even when exact softmax is
-    finite. LAZY_OVF only bounds the discarded speculative operand.
-    """
+    """Speculate while every row maximum stays unchanged.
+    Retry the full tile from acc_before if a maximum grows or is not finite."""
     BM: gl.constexpr = cfg.BLOCK_M
     x = S * qk_scale - m_i[:, None]
-    # Per-element overflow mask (NaN and +inf fail it): the hot MFMA adds only
-    # the elements that are safe against m_i, so it does not wait on the
-    # CTA-wide dmax reduction; an overflowing tile adds the rest below.
+    # Bound the discarded speculative operand while the row-max reduction runs.
     ok = x <= LAZY_OVF
     p = gl.where(ok, gl.exp2(x), 0.0)
     red_max.store(_row_partials(cfg, x, True))
@@ -518,6 +506,7 @@ class Cfg:
     ROPE_VEC: gl.constexpr  # bytes per lane in the rope buffer's copy
     SLOT_U32: gl.constexpr  # pitches < 16 MB; -1 sentinels are clamped before the split
     UNPEEL: gl.constexpr  # the last tile runs in the loop body, not a peeled copy
+    PERSIST: gl.constexpr
     # operator layouts
     qk_layout: gl.constexpr
     pv_layout: gl.constexpr
@@ -567,6 +556,15 @@ class Cfg:
         STAGED_K32=False,
         BF16_GATHER=False,
         FP8_FNUZ=False,
+        PERSIST=False,
+        PERSIST_M_WARPS=0,
+        PERSIST_QK_K_WIDTH=0,
+        PERSIST_KV_PAD_2_INTERVAL=0,
+        PERSIST_KV_PAD_2=0,
+        PERSIST_KV_PAD_3_INTERVAL=0,
+        PERSIST_KV_PAD_3=0,
+        PERSIST_Q_PAD_2_INTERVAL=0,
+        PERSIST_Q_PAD_2=0,
     ):
         self.BLOCK_M = gl.constexpr(BLOCK_M)
         self.BLOCK_K = gl.constexpr(BLOCK_K)
@@ -601,6 +599,7 @@ class Cfg:
         self.RELAXED_LOAD = gl.constexpr(RELAXED_LOAD)
         self.SLOT_U32 = gl.constexpr(SLOT_U32)
         self.UNPEEL = gl.constexpr(UNPEEL)
+        self.PERSIST = gl.constexpr(PERSIST)
         ROPE_VEC = 16
         self.ROPE_VEC = gl.constexpr(ROPE_VEC)
         # bf16 dots on 16x16x32 (gfx950's full rate) on the dsv4 and STAGED_K32 walks.
@@ -609,20 +608,10 @@ class Cfg:
         # fnuz fp8 operands only have CDNA3 (version 3) matrix-core intrinsics.
         MFMA_VERSION = 3 if FP8_MFMA and FP8_FNUZ else 4
 
-        # Warps tile N; past 16 heads they also tile M, 16 heads per warp.
+        # Warps tile N; past 16 heads they also tile M.
         M_WARPS = max(1, min(BLOCK_M // 16, NUM_WARPS))
-        # 64-head dsv4 bf16 tiles at 8 warps: [2, 4] instead of [4, 2] halves the
-        # V tile each warp reads per PV (V is the largest LDS read stream); QK and
-        # PV keep one layout, so the softmax row-vector converts stay no-ops.
-        if (
-            DSV4_WALK
-            and BLOCK_M == 64
-            and KV_DIM == 512
-            and not FP8_MFMA
-            and not ASYNC_LDS
-            and NUM_WARPS == 8
-        ):
-            M_WARPS = 2
+        if PERSIST_M_WARPS > 0:
+            M_WARPS = PERSIST_M_WARPS
         self.N_WARPS = gl.constexpr(NUM_WARPS // M_WARPS)
         self.qk_layout = gl.constexpr(
             gl.amd.AMDMFMALayout(
@@ -641,11 +630,7 @@ class Cfg:
             )
         )
         KW = MFMA_K // 2
-        # 64-head dsv4 bf16 tiles: k_width 8 makes each lane's Q / K operand read a
-        # single 16 B b128 (column 8*(lane/16)) instead of a 32 B pair, which the
-        # WIDE_PAD q / kv pads below spread over all banks.
-        QK_KW8 = DSV4_WALK and BLOCK_M == 64 and KV_DIM == 512 and not FP8_MFMA
-        QKW = 8 if QK_KW8 else KW
+        QKW = PERSIST_QK_K_WIDTH if PERSIST_QK_K_WIDTH > 0 else KW
         self.q_layout = gl.constexpr(gl.DotOperandLayout(0, self.qk_layout, QKW))
         self.k_layout = gl.constexpr(gl.DotOperandLayout(1, self.qk_layout, QKW))
         self.p_layout = gl.constexpr(gl.DotOperandLayout(0, self.pv_layout, KW))
@@ -688,17 +673,21 @@ class Cfg:
                 order=[1, 0],
             )
         )
-        # 64-head dsv4 tiles: a 512-wide row padded 8 per 128 has a 272-dword pitch
-        # (16 mod 64 banks), so rows r and r+4 start on the same bank. With the
-        # k_width-8 Q / K operand reads (one b128 per lane at column 8*(lane/16)), an
-        # extra 16 every 8 rows (row starts 16r + 8(r/8) mod 64) spreads the K and Q
-        # reads over all banks. The kv pad's extra 16 every 16 rows also breaks the
-        # r / r+19 aliasing of the transposed V reads (ds_read_b64_tr_b16).
-        WIDE_PAD = DSV4_WALK and BLOCK_M == 64 and KV_DIM == 512
         if DSV4_WALK:
-            # Pad 8 (16 B, keeps 128-bit accesses aligned) every 128 elements: spreads
-            # the 64 B-per-lane row stores and the 16x16x32 K / V reads over the banks.
-            kv_pad = [[128, 8], [4096, 16], [8192, 16]] if WIDE_PAD else [[128, 8]]
+            # The persistent pads spread QK and transposed-V reads across banks.
+            if PERSIST_KV_PAD_3_INTERVAL > 0:
+                kv_pad = [
+                    [128, 8],
+                    [PERSIST_KV_PAD_2_INTERVAL, PERSIST_KV_PAD_2],
+                    [PERSIST_KV_PAD_3_INTERVAL, PERSIST_KV_PAD_3],
+                ]
+            elif PERSIST_KV_PAD_2_INTERVAL > 0:
+                kv_pad = [
+                    [128, 8],
+                    [PERSIST_KV_PAD_2_INTERVAL, PERSIST_KV_PAD_2],
+                ]
+            else:
+                kv_pad = [[128, 8]]
             self.kv_shared = gl.constexpr(
                 gl.PaddedSharedLayout.with_identity_for(
                     kv_pad, [BLOCK_K, KV_DIM], [1, 0]
@@ -725,8 +714,13 @@ class Cfg:
         # separate rope part stays in registers.
         Q_LDS = BLOCK_M >= 64 and not FP8_MFMA
         self.Q_LDS = gl.constexpr(Q_LDS)
-        # Q only has the 16-row b128 read; same 8-row term as kv (see above).
-        q_pad = [[128, 8], [4096, 16]] if WIDE_PAD else [[128, 8]]
+        if PERSIST_Q_PAD_2_INTERVAL > 0:
+            q_pad = [
+                [128, 8],
+                [PERSIST_Q_PAD_2_INTERVAL, PERSIST_Q_PAD_2],
+            ]
+        else:
+            q_pad = [[128, 8]]
         self.q_shared = gl.constexpr(
             gl.PaddedSharedLayout.with_identity_for(q_pad, [BLOCK_M, KV_DIM], [1, 0])
         )
@@ -1533,10 +1527,8 @@ def _qkpv_lds(
     red_smem=None,
     FIRST: gl.constexpr = 0,
 ):
-    """QK -> softmax -> PV over a tile already resident in LDS. red_smem, if
-    given, holds the row max / sum exchanges; otherwise gl.reduce is used.
-    FIRST (lazy DSV4 path only): 0 tests k_start == 0 at run time, 1 compiles
-    only the exact step (a segment's peeled first tile), 2 only the lazy one."""
+    """Run QK, softmax, and PV over a tile in LDS.
+    FIRST selects normal, exact-first, or speculative-later processing."""
     neg_inf = float("-inf")
     S = _qk_scores(cfg, q_dot, q_rope_dot, kv_smem, rope_smem)
     # UNI_TILE folds the tile's range test into the score mask, which is what
@@ -1570,11 +1562,10 @@ def _qkpv_lds(
                 :, None
             ]
         S = gl.where(col_mask, S, neg_inf)
-    # DSV4 64-head programs: explicit P buffer so P and the row-sum partials
-    # share one barrier, and a lazy softmax (stale reference max) on every tile
-    # past a segment's first.
+    # Persistent prefill shares P and row-sum storage and speculates after tile 0.
     LAZY: gl.constexpr = (
-        (red_smem is not None)
+        cfg.PERSIST
+        and (red_smem is not None)
         and cfg.BLOCK_M == 64
         and (not cfg.FP8_MFMA)
         and (not cfg.ASYNC_LDS)
@@ -2032,11 +2023,8 @@ def _dsv4_slot_ids(
     k_rng_col,
     GUARD: gl.constexpr = False,
 ):
-    """Slot ids of one tile in every layout it uses, in one round trip.
-
-    Clamped into range like _slots; the score mask drops the duplicates.
-    GUARD: the segment may be empty (seg_hi == 0); then nothing is read and
-    the ids are 0 (the caller walks no tile with them)."""
+    """Read one tile of slot IDs in its gather and QK layouts.
+    GUARD returns zero IDs for an empty segment."""
     if GUARD:
         last = gl.maximum(seg_hi - 1, 0)
         o_g = gl.minimum(k_start + k_rng_slot, last)
@@ -2082,10 +2070,8 @@ def _dsv4_gather(
     slots,
     MASKED_GATHER: gl.constexpr = False,
 ):
-    """Issue one fp8_dsv4_mla tile's gathers from slot ids read a tile earlier.
-    Returns (x, sc, k_rope, valid), valid in the score-column layout.
-    MASKED_GATHER (buffer loads only): sentinel and past-the-end lanes load 0 via
-    an out-of-range offset instead of gathering seg.target."""
+    """Gather one fp8_dsv4_mla tile from prefetched slot IDs.
+    MASKED_GATHER converts invalid slots to zero-valued masked loads."""
     SHIFT: gl.constexpr = seg.fmt.BLOCK_SIZE.bit_length() - 1
     gl.static_assert(
         seg.fmt.BLOCK_SIZE == 1 << SHIFT, "fp8_dsv4_mla pages must be a power of two"
@@ -2096,7 +2082,7 @@ def _dsv4_gather(
     s_g, s_r, s_c = slots
     if not fmt.USE_BUFFER_LOAD:
         cs0 = cs0.to(gl.int64)  # >2 GB cache: 64-bit gather offsets
-    MG: gl.constexpr = MASKED_GATHER and cfg.HAS_INVALID
+    MG: gl.constexpr = cfg.PERSIST and MASKED_GATHER and cfg.HAS_INVALID
     m_g = None
     m_r = None
     if cfg.HAS_INVALID:
@@ -2356,10 +2342,8 @@ def _dsv4_segment(
     L2D_IN: gl.constexpr = False,
     L2D_OUT: gl.constexpr = False,
 ):
-    """The fp8_dsv4_mla walk (UNI_TILE). ids0, if given, are tile lo's slot ids
-    already read (the kernel issues them in the Q load's shadow). A tile's slot ids are read a tile ahead
-    of its gathers; PREFETCH also issues the gathers a tile ahead, after staging
-    the current tile, so the in-flight tile needs no back-edge copy."""
+    """Walk one fp8_dsv4_mla segment and optionally consume prefetched slot IDs.
+    The persistent path masks invalid gathers, peels tile 0, and carries row sums."""
     BK: gl.constexpr = cfg.BLOCK_K
     offs_full = gl.arange(0, cfg.KV_DIM, layout=gl.SliceLayout(0, cfg.gather_l))
     offs_rope = gl.arange(0, cfg.ROPE_L, layout=gl.SliceLayout(0, cfg.gather_rope_l))
@@ -2369,13 +2353,18 @@ def _dsv4_segment(
     # Masked gathers need no sentinel target, so the cross-warp search for one
     # (and its barrier) goes; an all-sentinel segment then walks with P = 0.
     MG: gl.constexpr = (
-        MASKED and cfg.HAS_INVALID and seg.fmt.USE_BUFFER_LOAD and seg.fmt.DEQ != "asm"
+        cfg.PERSIST
+        and MASKED
+        and cfg.HAS_INVALID
+        and seg.fmt.USE_BUFFER_LOAD
+        and seg.fmt.DEQ != "asm"
     )
     # Lazy-softmax programs peel each segment's exact first tile out of the
     # loop, so acc has a single PV producer per loop iteration (same
     # predicate as _qkpv_lds's LAZY).
     PEEL: gl.constexpr = (
-        (not PREFETCH)
+        cfg.PERSIST
+        and (not PREFETCH)
         and (red_smem is not None)
         and cfg.BLOCK_M == 64
         and (not cfg.FP8_MFMA)
@@ -2573,12 +2562,8 @@ def _segment(
     L2D_IN: gl.constexpr = False,
     L2D_OUT: gl.constexpr = False,
 ):
-    """Walk keys [lo, hi) of one segment with its format's walk. LAZY_FIRST:
-    m_i already holds an earlier segment's max, so the peeled dsv4 walk takes
-    its first tile lazily too (overflow, incl. m_i = -inf, redoes it exactly).
-    L2D_IN / L2D_OUT: l_i arrives / leaves as the peeled dsv4 walk's
-    per-element [BM, BK] partial (consecutive dsv4 segments share one
-    reduction)."""
+    """Walk keys [lo, hi) with the segment format's implementation.
+    LAZY_FIRST controls tile-0 retry, and L2D carries row-sum partials."""
     if seg.fmt.KIND == "fp8_dsv4_mla":
         m_i, l_i, acc = _dsv4_segment(
             cfg,
@@ -2834,6 +2819,7 @@ _sparse_mla_repr = make_kernel_repr(
         "ROPE_SEPARATE",
         "FP8_MFMA",
         "FP8_FNUZ",
+        "PERSIST",
     ],
 )
 
@@ -2967,6 +2953,14 @@ def _sparse_mla(
     persist_stride=1,
     PERSIST: gl.constexpr = False,
     NUM_XCDS: gl.constexpr = 8,
+    PERSIST_M_WARPS: gl.constexpr = 0,
+    PERSIST_QK_K_WIDTH: gl.constexpr = 0,
+    PERSIST_KV_PAD_2_INTERVAL: gl.constexpr = 0,
+    PERSIST_KV_PAD_2: gl.constexpr = 0,
+    PERSIST_KV_PAD_3_INTERVAL: gl.constexpr = 0,
+    PERSIST_KV_PAD_3: gl.constexpr = 0,
+    PERSIST_Q_PAD_2_INTERVAL: gl.constexpr = 0,
+    PERSIST_Q_PAD_2: gl.constexpr = 0,
 ):
     """One program = (query, split, head-block). Two-loop: main (SWA) then
     extra (top-k). Without SPLIT_K it writes the output directly; otherwise it
@@ -3107,6 +3101,15 @@ def _sparse_mla(
         STAGED_K32,
         BF16_GATHER,
         FP8_FNUZ,
+        PERSIST,
+        PERSIST_M_WARPS,
+        PERSIST_QK_K_WIDTH,
+        PERSIST_KV_PAD_2_INTERVAL,
+        PERSIST_KV_PAD_2,
+        PERSIST_KV_PAD_3_INTERVAL,
+        PERSIST_KV_PAD_3,
+        PERSIST_Q_PAD_2_INTERVAL,
+        PERSIST_Q_PAD_2,
     )
     gl.static_assert(
         not is_hip_cdna3() or cfg.FP8_TY == gl.float8e4b8,
@@ -3164,16 +3167,8 @@ def _sparse_mla(
         P_CS_SL: gl.constexpr = gl.SwizzledSharedLayout(
             vec=1, per_phase=1, max_phase=1, order=[0]
         )
-        # Token walk. Workgroups are dispatched round-robin over the XCDs by
-        # linear id, so XCD x holds programs x, x + NUM_XCDS, ... When the grid is a
-        # multiple of the XCD count (and is the stride), XCD x instead owns the
-        # contiguous token range [x * per_xcd, (x + 1) * per_xcd) and its
-        # programs walk it with stride grid / NUM_XCDS: every token sharing a window
-        # or many top-k rows with its neighbours runs on the same L2, and each
-        # round reuses the previous round's rows. Max tokens per program is
-        # ceil(ceil(N / NUM_XCDS) / (grid / NUM_XCDS)) = ceil(N / grid).
-        # Q and the output are touched once per token; stream them past L2 so
-        # the gathered KV rows that neighbouring tokens reuse stay resident.
+        # Each XCD owns a contiguous token range and walks it at a local stride.
+        # Stream one-touch Q and output traffic so shared KV rows stay in L2.
         P_STREAM: gl.constexpr = ".cs"
         P_Q_CACHE: gl.constexpr = ".cs"
         p_pid = gl.program_id(0)
@@ -3427,7 +3422,7 @@ def _sparse_mla(
                 # alpha and 1/l folded: one pass over acc.
                 t_scale = t_alpha / t_l_final
             else:
-                t_scale = 1.0 / t_l_pv
+                t_scale = gl.where(t_l_pv > 0.0, 1.0 / t_l_pv, 0.0)
             t_out = t_acc * t_scale[:, None]
             if INV_ROPE:
                 t_cs_row = cos_sin_ptr + t_pos.to(gl.int64) * cs_stride

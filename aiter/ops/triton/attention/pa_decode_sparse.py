@@ -37,6 +37,7 @@ from aiter.ops.triton._triton_kernels.attention.pa_decode_sparse import (
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
@@ -64,6 +65,15 @@ _PREFILL_MIN_ROWS = 2048
 
 # Split-K cap
 _MAX_SPLITS = 64
+
+
+@functools.cache
+def _gfx950_sparse_mla_configs() -> dict:
+    """Load the gfx950 Gluon sparse-MLA launch configurations."""
+    cfg_dir = resolve_config_dir(
+        "attention", "SPARSE_MLA", backend="gluon", arch="gfx950"
+    )
+    return load_config_json(f"{cfg_dir}/DEFAULT.json")
 
 
 def _check_out(out, q, dtype):
@@ -765,11 +775,11 @@ def _pa_decode_sparse_gfx950_gluon(
     assert q.ndim == 3, f"expected q=[b,h,d], got {q.shape}"
     assert DEVICE_ARCH == "gfx950", "gluon DSv4 decode kernel is gfx950-only"
 
-    # Tuned launch config (gfx950 / MI355). BLOCK_M = heads per MFMA M-tile, and 16
-    # is both the MFMA M and the DSv4 head count; BLOCK_K = KV tile; num_warps =
-    # BLOCK_K // 16, because warps tile the dot-N and MFMA N = 16.
-    BLOCK_M, BLOCK_K = 16, 64
-    num_warps = max(1, BLOCK_K // 16)
+    configs = _gfx950_sparse_mla_configs()
+    base_config = configs["_sparse_mla"]
+    persist_config = configs["_sparse_mla_dsv4_prefill"]
+    BLOCK_M, BLOCK_K = 16, base_config["BLOCK_K"]
+    num_warps = base_config["num_warps"]
     NOPE_DIM, ROPE_DIM = 448, 64
     MAX_BYTES = 2**31 - 1
 
@@ -1015,7 +1025,8 @@ def _pa_decode_sparse_gfx950_gluon(
         packed_fp8
         and main_fmt == extra_fmt == "fp8_dsv4_mla"
         and has_extra
-        and BLOCK_M == 64
+        and BLOCK_M == persist_config["BLOCK_M"]
+        and BLOCK_K == persist_config["BLOCK_K"]
         and heads_blocks == 1
         and num_splits == 1
         and grid_splits == 1
@@ -1026,6 +1037,7 @@ def _pa_decode_sparse_gfx950_gluon(
     )
     persist_kw = {}
     if persist:
+        num_warps = persist_config["num_warps"]
         # Its 152 KB of LDS holds one workgroup per CU.
         grid = (min(get_num_sms(), num_queries), 1, 1)
         persist_kw = {
@@ -1033,11 +1045,16 @@ def _pa_decode_sparse_gfx950_gluon(
             "persist_stride": grid[0],
             "PERSIST": True,
             "NUM_XCDS": get_num_xcds(),
-            # The default max-occupancy scheduler issues every QK operand read
-            # just-in-time (lgkmcnt(1) before each MFMA); max-ilp keeps more
-            # reads in flight. Fits in 256 VGPRs with no spills only with the
-            # single-producer lazy PV.
-            "llvm_fn_attrs": "amdgpu-sched-strategy=max-ilp",
+            "PERSIST_M_WARPS": persist_config["M_WARPS"],
+            "PERSIST_QK_K_WIDTH": persist_config["QK_K_WIDTH"],
+            "PERSIST_KV_PAD_2_INTERVAL": persist_config["KV_PAD_2_INTERVAL"],
+            "PERSIST_KV_PAD_2": persist_config["KV_PAD_2"],
+            "PERSIST_KV_PAD_3_INTERVAL": persist_config["KV_PAD_3_INTERVAL"],
+            "PERSIST_KV_PAD_3": persist_config["KV_PAD_3"],
+            "PERSIST_Q_PAD_2_INTERVAL": persist_config["Q_PAD_2_INTERVAL"],
+            "PERSIST_Q_PAD_2": persist_config["Q_PAD_2"],
+            # Keep QK reads in flight within the spill-free register budget.
+            "llvm_fn_attrs": persist_config["llvm_fn_attrs"],
         }
     _sparse_mla_gfx950[grid](
         q,
