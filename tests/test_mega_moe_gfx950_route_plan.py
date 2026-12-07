@@ -756,6 +756,7 @@ _LATE_KNOBS = (
     "khalf_pipe",
     "b_pp",
     "xcd_n2",
+    "defer_close",
 )
 
 
