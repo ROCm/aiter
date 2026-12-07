@@ -11,29 +11,10 @@ from aiter.ops.triton._triton_kernels.gemm.feed_forward.ff_a16w16_fused_ungated 
     _ff_a16w16_fused_ungated,
     _get_config,
 )
+from aiter.ops.triton.gemm.feed_forward._utils import _ff_fused_output
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
-
-
-def _ff_fused_output(y, accumulate, one_program_n, shape, dtype, device):
-    """Returns (y, atomic_y) for the fused FF kernels.
-
-    With one program along N, each element of y gets one partial product, so
-    the kernel can store it (atomic_y False) instead of adding it to y. That
-    is not possible when the result must be added to a given y (accumulate).
-    Otherwise the kernel adds to y, which is zero-filled first unless the
-    caller gave it to be added to.
-    """
-    if y is not None and accumulate:
-        return y, True
-    if one_program_n:
-        if y is None:
-            y = torch.empty(shape, dtype=dtype, device=device)
-        return y, False
-    if y is None:
-        return torch.zeros(shape, dtype=dtype, device=device), True
-    return y.zero_(), True
 
 
 def ff_a16w16_fused_ungated(
@@ -62,10 +43,12 @@ def ff_a16w16_fused_ungated(
     If it is given, accumulate selects what happens to it (see below).
     - activation: Optional activation function to apply.
     One of ("gelu", "gelu_tanh", "silu", "silu_exp2", "relu", None)
-    - b_up: Optional contiguous bias of the up-projection, shape (N,), with the
-    dtype and device of X. It is added in fp32 before the activation.
-    - b_down: Optional contiguous bias of the down-projection, shape (K,), with
-    the dtype and device of X. It is added in fp32 to the result.
+    - b_up: Optional contiguous bias of the up-projection, shape (N,), on the
+    device of X, with the dtype of X or fp32. It is added in fp32 before the
+    activation.
+    - b_down: Optional contiguous bias of the down-projection, shape (K,), on
+    the device of X, with the dtype of X or fp32. It is added in fp32 to the
+    result.
     - accumulate: Only used when Y is given. True (the default, as before):
     the result is added to Y, so Y must hold zeros to get the result alone.
     False: Y is overwritten with the result.
@@ -98,14 +81,16 @@ def ff_a16w16_fused_ungated(
     N, K = w_up.shape
     M = x.shape[0]
     assert N > 0, f"w_up must have at least one row, got shape {tuple(w_up.shape)}"
-    # The kernel reads each bias with unit stride, in the dtype of x.
+    # The kernel reads each bias with unit stride and adds it in fp32, so a
+    # bias may have the dtype of x or float32.
     for name, b, size in (("b_up", b_up, N), ("b_down", b_down, K)):
         if b is None:
             continue
         assert b.shape == (size,), f"{name} must have shape ({size},), got {b.shape}"
-        assert (
-            b.dtype == x.dtype
-        ), f"{name} must have the dtype of x ({x.dtype}), got {b.dtype}"
+        assert b.dtype in (
+            x.dtype,
+            torch.float32,
+        ), f"{name} must have the dtype of x ({x.dtype}) or float32, got {b.dtype}"
         assert (
             b.device == x.device
         ), f"{name} must be on the device of x ({x.device}), got {b.device}"

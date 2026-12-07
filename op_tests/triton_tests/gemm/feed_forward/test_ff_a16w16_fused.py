@@ -156,18 +156,32 @@ def test_ff_a16w16_fused_ungated_m8_launch(batch, hidden_dim, intermediate_dim, 
     )
 
 
+def _lds_bytes():
+    # Shared memory (LDS) per workgroup of the current device, as Triton reports it.
+    props = triton.runtime.driver.active.utils.get_device_properties(
+        torch.cuda.current_device()
+    )
+    return props["max_shared_mem"]
+
+
 # Explicit configs, so that the path a test takes does not depend on the tuned
 # configs of the device. With one program along N (BLOCK_SIZE_N covers N) the
 # kernel can store y. Otherwise a shape with N > 64 gets 2 to 16 programs along
 # N, which add bf16 partial results to y with atomic adds; more of them would
 # add more rounding than the tolerance allows at large N. N is
-# 2 * intermediate_dim for the gated kernel.
+# 2 * intermediate_dim for the gated kernel. The kernel keeps a BLOCK_SIZE_K x
+# BLOCK_SIZE_N tile of 16-bit weights in LDS, so BLOCK_SIZE_K is halved until
+# the tile fits the device (64 KB on gfx942, 160 KB on gfx950).
 def _ff_config(hidden_dim, intermediate_dim, one_program_n, gated=False):
     n = triton.next_power_of_2(intermediate_dim * (2 if gated else 1))
+    block_n = max(16, n) if one_program_n else min(256, max(64, n // 16))
+    block_k = max(16, min(128, triton.next_power_of_2(hidden_dim)))
+    while block_k > 16 and block_k * block_n * 2 > _lds_bytes():
+        block_k //= 2
     return {
         "BLOCK_SIZE_M": 16,
-        "BLOCK_SIZE_N": max(16, n) if one_program_n else min(256, max(64, n // 16)),
-        "BLOCK_SIZE_K": max(16, min(128, triton.next_power_of_2(hidden_dim))),
+        "BLOCK_SIZE_N": block_n,
+        "BLOCK_SIZE_K": block_k,
         "GROUP_SIZE_M": 1,
         "num_warps": 4,
         "num_stages": 1,
@@ -232,6 +246,31 @@ def test_ff_a16w16_fused_ungated_bias(shape, dtype, output, activation, bias):
         dtype=dtype,
         output=output,
         activation=activation,
+        y_init="zeros",
+        b_up=b_up,
+        b_down=b_down,
+        config=_ff_config(hidden_dim, intermediate_dim, one_program_n),
+    )
+
+
+# fp32 biases with bf16 x: the kernel adds each bias in fp32, so the wrapper
+# accepts the dtype of x or float32. Both bias flags, on a shape with one
+# program along N without y (store path) and one with several (atomic adds).
+@pytest.mark.parametrize(
+    "shape, output", [((8, 32, 256, True), False), ((17, 200, 384, False), True)]
+)
+def test_ff_a16w16_fused_ungated_fp32_bias(shape, output):
+    batch, hidden_dim, intermediate_dim, one_program_n = shape
+    torch.manual_seed(0)
+    b_up, b_down = _biases("both", hidden_dim, intermediate_dim, torch.float32)
+    ff_ungated_test(
+        ff_a16w16_fused_ungated,
+        batch=batch,
+        hidden_dim=hidden_dim,
+        intermediate_dim=intermediate_dim,
+        dtype=torch.bfloat16,
+        output=output,
+        activation="gelu_tanh",
         y_init="zeros",
         b_up=b_up,
         b_down=b_down,
@@ -380,7 +419,7 @@ def test_ff_a16w16_fused_small_ffn_config(
         ),
         (
             "b_up",
-            lambda d, k: torch.zeros(256, dtype=torch.float32, device="cuda"),
+            lambda d, k: torch.zeros(256, dtype=torch.float16, device="cuda"),
             "dtype",
         ),
         ("b_down", lambda d, k: torch.zeros(k, dtype=d, device="cpu"), "device"),

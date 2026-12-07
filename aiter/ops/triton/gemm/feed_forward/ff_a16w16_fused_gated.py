@@ -11,9 +11,7 @@ from aiter.ops.triton._triton_kernels.gemm.feed_forward.ff_a16w16_fused_gated im
     _ff_a16w16_fused_gated,
     _get_config,
 )
-from aiter.ops.triton.gemm.feed_forward.ff_a16w16_fused_ungated import (
-    _ff_fused_output,
-)
+from aiter.ops.triton.gemm.feed_forward._utils import _ff_fused_output
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
