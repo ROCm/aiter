@@ -3207,12 +3207,11 @@ def test_plain_fp8_swiglu_limit_dispatch():
             name = md.stage1.keywords.get("kernelName", "")
             if (
                 q == aiter.QuantType.per_Token
-                and token <= fused_moe_mod._PT_FP8_DEFAULT_MAX_TOKEN
                 and get_gfx_runtime() == "gfx950"
                 and get_cu_num() == 256
             ):
-                # Few untuned per_Token tokens take the FlyDSL `_pt` pair, whose
-                # stage 1 applies the limit itself.
+                # Untuned per_Token calls take the FlyDSL `_pt` pair, whose stage 1
+                # applies the limit itself.
                 assert md.stage1.func is fused_moe_mod._flydsl_stage1_wrapper, (
                     q,
                     token,

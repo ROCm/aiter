@@ -244,6 +244,8 @@ def _pt_fp8_flydsl_default(p) -> bool:
         has_tuned_row=False,
         run_1stage=False,
         token=s.m_bucket,
+        topk=s.topk,
+        expert=s.experts,
         model_dim=s.model_dim,
         inter_dim=s.inter_dim,
         dtype=p.out_dtype,

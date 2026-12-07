@@ -2926,25 +2926,41 @@ def _a16w16_flydsl_is_default(
     return block_size_M is None or int(block_size_M) == tile_m
 
 
-# The per_Token fp8 untuned default covers the token counts the default sends to
-# the 2-stage path without a limit; the pair's 32-row tile was not measured above.
+# Token counts the per_Token fp8 default sends to the 2-stage path without a
+# limit. More tokens reach the untuned FlyDSL pair only under a swiglu_limit,
+# and pick their tiles by the sorted rows per expert.
 _PT_FP8_DEFAULT_MAX_TOKEN = 16
 
 
-def _pt_fp8_untuned_kernels(model_dim, inter_dim):
-    """FlyDSL per_Token fp8 (`_pt`) pair for an untuned call with few tokens.
+def _pt_fp8_untuned_kernels(token, topk, expert, model_dim, inter_dim):
+    """FlyDSL per_Token fp8 (`_pt`) pair for an untuned call.
 
-    Returns ``(kernelName1, kernelName2, tile_m)``. Stage 1 widens its N tile with
-    ``inter_dim``, as the tuned single- and two-token rows do; stage 2 scatters
-    with atomics (one launch, no reduction pass), on the widest K tile that
-    divides ``inter_dim``.
+    Returns ``(kernelName1, kernelName2, tile_m)``. Stage 2 scatters with atomics
+    (one launch, no reduction pass), on the widest K tile that divides
+    ``inter_dim``. Up to ``_PT_FP8_DEFAULT_MAX_TOKEN`` tokens stage 1 widens its N
+    tile with ``inter_dim``, as the tuned single- and two-token rows do; above,
+    the M tile follows the sorted rows per expert, as the tuned rows do.
     """
-    tile_n = 128 if inter_dim >= 2048 else 64
     tile_k = 256 if inter_dim % 256 == 0 else 128
+    name1 = "flydsl_moe1_afp8_wfp8_bf16_t{}_pt".format
+    name2 = "flydsl_moe2_afp8_wfp8_bf16_t{}_pt".format
+    if token <= _PT_FP8_DEFAULT_MAX_TOKEN:
+        tile_n = 128 if inter_dim >= 2048 else 64
+        return (
+            name1(f"32x{tile_n}x256_w3"),
+            name2(f"32x128x{tile_k}_atomic"),
+            32,
+        )
+    rows = token * topk / expert
+    if rows <= 32:
+        return name1("32x64x256_w4"), name2(f"32x128x{tile_k}_atomic"), 32
+    if rows <= 64:
+        return name1("64x128x256_w3"), name2(f"64x128x{tile_k}_atomic"), 64
+    nt = "_bnt0" if rows >= 256 else ""
     return (
-        f"flydsl_moe1_afp8_wfp8_bf16_t32x{tile_n}x256_w3_pt",
-        f"flydsl_moe2_afp8_wfp8_bf16_t32x128x{tile_k}_atomic_pt",
-        32,
+        name1(f"128x128x256_w3{nt}"),
+        name2(f"128x128x{tile_k}_atomic_bnt2"),
+        128,
     )
 
 
@@ -2955,6 +2971,8 @@ def _pt_fp8_flydsl_is_default(
     has_tuned_row,
     run_1stage,
     token,
+    topk,
+    expert,
     model_dim,
     inter_dim,
     dtype,
@@ -2979,16 +2997,14 @@ def _pt_fp8_flydsl_is_default(
     instead of CK 2-stage.
 
     gfx950 with 256 CUs only, where the pair was measured against CK, and only the
-    calls of up to ``_PT_FP8_DEFAULT_MAX_TOKEN`` tokens that the default sends to
-    the 2-stage path (more tokens run the 1-stage ASM kernel, or CK 2-stage under
-    a swiglu_limit). A tuned row, EP masking, stage-2 scatter, a local-token
+    calls the default sends to the 2-stage path: up to
+    ``_PT_FP8_DEFAULT_MAX_TOKEN`` tokens, and any token count under a
+    swiglu_limit (without one, more tokens run the 1-stage ASM kernel). A tuned row, EP masking, stage-2 scatter, a local-token
     count, interleaved gate/up weights, bias, padding, `doweight_stage1` and a
     caller ``block_size_M`` other than the pair's tile keep their route. The
     pair applies a runtime swiglu_limit itself.
     """
     if gfx != "gfx950" or cu_num != 256 or has_tuned_row or run_1stage:
-        return False
-    if token > _PT_FP8_DEFAULT_MAX_TOKEN:
         return False
     # Measured against CK 2-stage on 20 untuned shapes: the pair is not reliably
     # within 2% for a single token at inter_dim >= 2048, nor for 3 to 8 tokens
@@ -3013,7 +3029,8 @@ def _pt_fp8_flydsl_is_default(
         return False
     if model_dim % 256 or inter_dim % 128:
         return False
-    return block_size_M is None or int(block_size_M) == 32
+    tile_m = _pt_fp8_untuned_kernels(token, topk, expert, model_dim, inter_dim)[2]
+    return block_size_M is None or int(block_size_M) == tile_m
 
 
 # Shapes (the tuned-row keys without the token count) whose untuned FlyDSL
@@ -4237,6 +4254,8 @@ def get_2stage_cfgs(
         has_tuned_row=cfg is not None,
         run_1stage=run_1stage,
         token=token,
+        topk=topk,
+        expert=expert,
         model_dim=model_dim,
         inter_dim=inter_dim,
         dtype=dtype,
@@ -4259,7 +4278,9 @@ def get_2stage_cfgs(
     ):
         # Untuned per_Token fp8 with few tokens: the FlyDSL `_pt` pair instead of
         # CK 2-stage. block_m is the pair's tile_m: it sizes moe_sorting.
-        kn1, kn2, _tile_m = _pt_fp8_untuned_kernels(model_dim, inter_dim)
+        kn1, kn2, _tile_m = _pt_fp8_untuned_kernels(
+            token, topk, expert, model_dim, inter_dim
+        )
         _warn_untuned_flydsl(
             keys, f"the per_Token fp8 untuned default (kn1={kn1}, kn2={kn2})"
         )
