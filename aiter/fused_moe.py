@@ -2851,9 +2851,10 @@ def fused_moe_run_stage2(
     ``NotImplementedError``):
 
     * ``per_slot``: write each route's weighted output to its own row of
-      ``out[token_num, topk, model_dim]`` instead of summing. Under EP, rows
-      of masked experts are zero if ``out`` is allocated here, and untouched
-      in a caller's ``out``.
+      ``out[token_num, topk, model_dim]`` instead of summing. Under EP the
+      rows of masked experts, and with ``num_local_tokens`` the rows of the
+      tokens past it, are zero if ``out`` is allocated here, and untouched in
+      a caller's ``out``.
     * ``w2`` / ``w2_scale``: use these down weights (same layout and experts,
       any ``model_dim``).
     * ``a2`` / ``a2_scale``: use this intermediate (same layout and rows, any
