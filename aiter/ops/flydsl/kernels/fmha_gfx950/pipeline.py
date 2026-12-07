@@ -1141,6 +1141,8 @@ class DualwaveFp8KernelContext:
             if const_expr(c == 0):
                 # Slots count from cu_q[0], which need not be 0. Raw rocdl op: no stable uniform-broadcast API.
                 self.cu_q0 = fx.Int32(rocdl.readfirstlane(T.i32, as_mlir_value(cu_l)))
+                # Uniform-KV reference for the INTERLEAVED check below; same broadcast as cu_q0.
+                kv0 = fx.Int32(rocdl.readfirstlane(T.i32, as_mlir_value(kv_l)))
             rel = cu_l - self.cu_q0
             # Lane l takes cu_q[l - 1]; lane 0 takes the previous chunk's last entry (itself in chunk 0: len 0).
             if const_expr(c == 0):
@@ -1178,7 +1180,10 @@ class DualwaveFp8KernelContext:
                 fx.math.ctpop(fx.Int64(rocdl.ballot(T.i64, as_mlir_value(hit))))
             )
             if const_expr(traits.INTERLEAVED):
-                bad = (l_i32 <= nb) & (rel != l_i32 * fx.Int32(self.seq_len))
+                # Lane nb re-reads the last seqused_k (lk clamp), so the KV compare is safe for it too.
+                bad = (l_i32 <= nb) & (
+                    (rel != l_i32 * fx.Int32(self.seq_len)) | (kv_l != kv0)
+                )
                 # Raw rocdl op: no stable wave-vote API.
                 n_bad = n_bad + fx.Int32(
                     fx.math.ctpop(fx.Int64(rocdl.ballot(T.i64, as_mlir_value(bad))))
@@ -1186,8 +1191,9 @@ class DualwaveFp8KernelContext:
         # Raw rocdl op: count is wave-uniform, but LLVM cannot prove it after the ctpop sum.
         b_i32 = fx.Int32(rocdl.readfirstlane(T.i32, as_mlir_value(count - fx.Int32(1))))
         if const_expr(traits.INTERLEAVED):
-            # Rank-major (slot = rank * B + b) is global longest-first for a uniform batch. It is only a hint:
-            # a ragged batch (e.g. a CUDA-graph replay) keeps the compact map, which the same grid covers.
+            # Rank-major (slot = rank * B + b) is global longest-first for a uniform batch (uniform q and KV
+            # lengths; with ragged KV the longest sequences would land in the last rank groups). It is only a
+            # hint: a ragged batch (e.g. a CUDA-graph replay) keeps the compact map, which the same grid covers.
             uniform = n_bad == fx.Int32(0)
             b_i32 = uniform.select(slot % nb, b_i32)
 

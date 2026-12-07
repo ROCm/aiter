@@ -13,6 +13,7 @@ extend points, FlyDSL timed at forced split counts (monkeypatching
 
     ENABLE_CK=0 FLYDSL_RUNTIME_ENABLE_CACHE=0 python3 <this> --configs h24k4 --pages 64 --out /tmp/x.csv
     <this> --dry-run                 # list points, no GPU
+    <this> --scenario-set heldout    # shapes the split rule was not fitted on (default: main)
     <this> --merge <outdir>          # concatenate CSVs, write all.csv + summary.md
 """
 
@@ -48,7 +49,24 @@ FORCED_SPLITS = (1, 2, 4, 8, 16)
 FAMILIES_WITH_ORACLE = ("extend", "vextend")
 
 
-def build_points():
+def build_heldout_points():
+    """Shapes the split rule was not fitted on (the fit used build_main_points)."""
+    pts = []
+    for q in (1024, 8192):
+        for c in (6000, 24000, 70000):
+            pts.append(("extend", f"extend_{q}_on_{c}", [q], [c + q]))
+    ctxs = [6000, 24000, 70000]
+    pts.append(("vextend", "vextend_1024x3_on_6k24k70k", [1024] * 3,
+                [c + 1024 for c in ctxs]))  # fmt: skip
+    ql, cs = [256, 8192], [70000, 2000]
+    pts.append(("vextend", "vextend_256_8192_on_70k2k", ql,
+                [c + q for c, q in zip(cs, ql)]))  # fmt: skip
+    for n in (1536, 24000):
+        pts.append(("prefill", f"prefill_{n}", [n], [n]))
+    return pts
+
+
+def build_main_points():
     """[(family, scenario, query_lens, kv_lens)] before the context cap."""
     pts = []
     for n in (512, 1000, 2048, 3000, 5000, 12000, 48000):
@@ -71,9 +89,18 @@ def build_points():
     return pts
 
 
-def select_points(smoke):
+def build_points(scenario_set="main"):
+    pts = []
+    if scenario_set in ("main", "all"):
+        pts += build_main_points()
+    if scenario_set in ("heldout", "all"):
+        pts += build_heldout_points()
+    return pts
+
+
+def select_points(smoke, scenario_set="main"):
     keep, skipped = [], []
-    for p in build_points():
+    for p in build_points(scenario_set):
         (skipped if max(p[3]) > MAX_CTX else keep).append(p)
     if smoke:
         keep = [p for p in keep if p[1] in ("prefill_512", "extend_512_on_3000")]
@@ -277,7 +304,7 @@ def run_job(args):
     pages = (
         list(PAGES) if args.pages == "all" else [int(p) for p in args.pages.split(",")]
     )
-    pts, skipped = select_points(args.smoke)
+    pts, skipped = select_points(args.smoke, args.scenario_set)
     for p in skipped:
         print(f"SKIP {p[1]}: max kv {max(p[3])} > {MAX_CTX}", flush=True)
     if args.smoke:
@@ -316,7 +343,7 @@ def dry_run(args):
     pages = (
         list(PAGES) if args.pages == "all" else [int(p) for p in args.pages.split(",")]
     )
-    pts, skipped = select_points(args.smoke)
+    pts, skipped = select_points(args.smoke, args.scenario_set)
     if args.smoke:
         cfgs, pages = cfgs[:1], pages[:1]
     for cfg in cfgs:
@@ -465,6 +492,12 @@ def main():
         "--configs", default="all", help=f"comma list of {list(CONFIGS)} or 'all'"
     )
     ap.add_argument("--pages", default="all", help="comma list of 16,64 or 'all'")
+    ap.add_argument(
+        "--scenario-set",
+        choices=("main", "heldout", "all"),
+        default="main",
+        help="main: the 28 shapes the split rule was fitted on; heldout: shapes it was not",
+    )
     ap.add_argument("--out", default="sweep_ua_qwen38_generalization.csv")
     ap.add_argument(
         "--merge", metavar="OUTDIR", help="merge OUTDIR/*.csv and write summary.md"
