@@ -420,6 +420,7 @@ class MegaMoEGfx1250:
             # that hands in the shared expert's output runs the staged combine.
             and shared_add is None
             and shared_ready is None
+            and shared_experts is None
         ):
             # Every rank passes the same bound, so the ranks agree on the path.
             # A plan an earlier staged layer started for this step is dropped.
