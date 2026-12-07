@@ -148,7 +148,9 @@ class kernelInstance:
     b_dtype: str  # "fp4" | "fp8"
     out_dtype: str  # "bf16" | "fp16"
     waves_per_eu: int  # 0=no hint, 1-4=occupancy limit
-    xcd_swizzle: int = 0  # 0=off, >0=XCD L2-rasterization group size
+    # 0=off, 1=an (N tile, split)'s M tiles on one XCD, >1=XCD L2-rasterization group
+    # size; the catalog holds 0 / 4, the tuner times 1 / 2 / 8 off the table's rows
+    xcd_swizzle: int = 0
     split_k: int = 1  # 1=no split-K, >1=K-batch (partials reduced in fp32)
     fused_split_k: bool = False  # split-K reduced in-kernel (1x32 row scales)
     prefetch: bool = False  # prefetch pipeline (a8w8 row scales), _pf
@@ -593,6 +595,52 @@ kernels_list_8wave = {
 
 
 # ===========================================================================
+# 4-wave mxfp8 (gemm_a8w8_mxfp8_4wave): persistent 256x256 tile, 1x32 / 32x32 w scales
+# ===========================================================================
+
+from aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave import (
+    fits_shape as fits_shape_4wave_raw,
+)
+from aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave import (
+    make_mxfp8_4wave_kernel_name,
+)
+
+# Ids past the 8-wave ones; dispatch is by kernelName prefix, the base only keeps the
+# CSV rows unambiguous. Disjoint from the other pipelines' ranges (1M 8-wave, 2M
+# ``_fsk``, 3M bmm, 4M / 5M ``_pf`` / ``_pf_nt``): the tuner names a result by the first
+# pipeline that holds its id.
+KERNEL_ID_BASE_4WAVE = 6_000_000
+
+
+@dataclass
+class FourWaveKernelInstance:
+    xcd_remap: bool
+    store_nt: bool
+    split_k: int = 1
+
+    @property
+    def name(self) -> str:
+        return make_mxfp8_4wave_kernel_name(self.xcd_remap, self.store_nt)
+
+
+def fits_shape_4wave(
+    ki: FourWaveKernelInstance, M: int, N: int, K: int, w_scale_block: str = "1x32"
+) -> bool:
+    return w_scale_block in ("1x32", "32x32") and fits_shape_4wave_raw(M, N, K)
+
+
+def _fits_4wave_w32x32(ki: FourWaveKernelInstance, M: int, N: int, K: int) -> bool:
+    # The kernel reads a 32x32 w_scale as is.
+    return fits_shape_4wave(ki, M, N, K, "32x32")
+
+
+kernels_list_4wave = {
+    KERNEL_ID_BASE_4WAVE + i: FourWaveKernelInstance(xcd, nt)
+    for i, (xcd, nt) in enumerate((x, n) for x in (True, False) for n in (False, True))
+}
+
+
+# ===========================================================================
 # gemm_a8w8_mxfp8_bpreshuffle (gfx950): the pipelines its tuner iterates
 # ===========================================================================
 
@@ -676,12 +724,14 @@ def _fits_8wave_w128x128(ki: EightWaveKernelInstance, M: int, N: int, K: int) ->
 MXFP8_ROW_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row),
     Pipeline("8wave", kernels_list_8wave, fits_shape_8wave),
+    Pipeline("4wave", kernels_list_4wave, fits_shape_4wave),
 )
 # The same kernels (and kernelNames) on a 32x32 w_scale, and on the blockscale
 # pair (1x128 column-major x_scale, 128x128 w_scale).
 MXFP8_ROW_W32X32_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row_w32x32),
     Pipeline("8wave", kernels_list_8wave, _fits_8wave_w32x32),
+    Pipeline("4wave", kernels_list_4wave, _fits_4wave_w32x32),
 )
 MXFP8_ROW_W128X128_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row_w128x128),

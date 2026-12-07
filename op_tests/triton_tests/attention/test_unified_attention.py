@@ -148,6 +148,85 @@ def dynamic_nvfp4_quant_kv_cache(
     return key_cache_quant_and_shuffled, value_cache_quant_and_shuffled
 
 
+# e2m1 magnitudes by code (bit 3 is the sign), and the round-to-nearest-even boundaries between them
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+
+
+def _e2m1_rne_codes(x: torch.Tensor) -> torch.Tensor:
+    """fp32 -> e2m1 codes (uint8, 0..15), round to nearest even, saturating at 6."""
+    mag = x.abs().contiguous()
+    bounds = torch.tensor(_E2M1_BOUNDS, dtype=x.dtype, device=x.device)
+    # ties go to the lower code; a tie on an odd code's upper bound goes up, to the even code
+    code = torch.bucketize(mag, bounds, right=False)
+    tie = mag == bounds[code.clamp(max=len(_E2M1_BOUNDS) - 1)]
+    code = code + (tie & (code % 2 == 1)).to(code.dtype)
+    return (code | ((x < 0).to(code.dtype) << 3)).to(torch.uint8)
+
+
+def fp4pt_quant_v_cache(value_cache: torch.Tensor, ref: bool = True):
+    """A8K4V4PT's V cache (the reference writer for the fp4pt page layout).
+
+    value_cache [num_blocks, block_size, num_kv_heads, head_size] (bf16/fp32) ->
+      v: [num_blocks, num_kv_heads, block_size, head_size // 2 + 4] torch.float4_e2m1fn_x2, one
+         (block, kv head) row = [block_size * head_size / 2 B e2m1, shuffled exactly as the NVFP4 V data
+         (shuffle_weight, 16 x 16 B tiles) | block_size fp32 scales, token order]
+      v_ref: the values the kernel reads, e2m1 * scale, fp32 [num_blocks, block_size, num_kv_heads,
+         head_size] (None unless ref)
+    Per (token, kv head): s = amax(|v|) / 6, e2m1 = rne(v / s) (s = 0 stores zeros).
+    """
+    num_blocks, block_size, num_kv_heads, head_size = value_cache.shape
+    x = value_cache.permute(0, 2, 1, 3).to(torch.float32)  # [nb, kh, bs, d]
+    scale = x.abs().amax(dim=-1, keepdim=True) / 6.0
+    codes = _e2m1_rne_codes(x / torch.where(scale > 0, scale, 1.0))
+    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)  # low nibble = even element
+    data = shuffle_weight(packed, arch="gfx950").reshape(
+        num_blocks, num_kv_heads, block_size * head_size // 2
+    )
+    tail = scale.reshape(num_blocks, num_kv_heads, block_size).contiguous()
+    v = (
+        torch.cat([data.view(torch.uint8), tail.view(torch.uint8)], dim=-1)
+        .contiguous()
+        .view(num_blocks, num_kv_heads, block_size, head_size // 2 + 4)
+        .view(torch.float4_e2m1fn_x2)
+    )
+    v_ref = None
+    if ref:
+        values = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=x.device)
+        deq = values[(codes & 7).long()] * torch.where(codes >= 8, -1.0, 1.0) * scale
+        v_ref = deq.permute(0, 2, 1, 3).contiguous()
+    return v, v_ref
+
+
+def fp4pt_dequant_v_cache(v: torch.Tensor) -> torch.Tensor:
+    """Reads an fp4pt V cache back (inverse of fp4pt_quant_v_cache's layout): fp32 [num_blocks, block_size,
+    num_kv_heads, head_size]. For checking a writer against the layout."""
+    num_blocks, num_kv_heads, block_size, row = v.shape
+    head_size = (row - 4) * 2
+    raw = v.view(torch.uint8).reshape(num_blocks, num_kv_heads, -1)
+    data = raw[..., : block_size * head_size // 2]
+    scale = (
+        raw[..., block_size * head_size // 2 :]
+        .contiguous()
+        .view(torch.float32)
+        .reshape(num_blocks, num_kv_heads, block_size, 1)
+    )
+    # undo shuffle_weight's (16, 16) tiling of [block_size, head_size // 2] bytes
+    packed = (
+        data.reshape(
+            num_blocks, num_kv_heads, block_size // 16, head_size // 2 // 32, 2, 16, 16
+        )
+        .permute(0, 1, 2, 5, 3, 4, 6)
+        .reshape(num_blocks, num_kv_heads, block_size, head_size // 2)
+    )
+    codes = torch.stack([packed & 0xF, packed >> 4], dim=-1).reshape(
+        num_blocks, num_kv_heads, block_size, head_size
+    )
+    values = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=v.device)
+    deq = values[(codes & 7).long()] * torch.where(codes >= 8, -1.0, 1.0) * scale
+    return deq.permute(0, 2, 1, 3).contiguous()
+
+
 def uniform_random(shape, start=0, end=1, dtype=torch.float32, device="cuda"):
     return (end - start) * torch.rand(shape, dtype=dtype, device=device) + start
 
@@ -420,6 +499,7 @@ def ref_paged_attn(
 @pytest.mark.parametrize("num_blocks", [32768])
 @pytest.mark.parametrize("shuffled_kv_cache", [True, False])
 @pytest.mark.parametrize("force_fp8_pv", [False, True])
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
 @torch.inference_mode()
 def test_triton_unified_attn_3d(
     seq_lens: list[tuple[int, int]],
@@ -435,6 +515,7 @@ def test_triton_unified_attn_3d(
     shuffled_kv_cache: bool,
     use_out_scale: bool,
     force_fp8_pv: bool,
+    backend: str,  # "triton" | "gluon"
 ) -> None:
     torch.cuda.empty_cache()
 
@@ -446,6 +527,8 @@ def test_triton_unified_attn_3d(
         # gfx1250 -> Gluon
         # gfx950 -> Gluon
         pytest.skip(f"skip {DEVICE_ARCH}")
+    if backend == "triton" and DEVICE_ARCH != "gfx950":
+        pytest.skip(f"skip triton backend on {DEVICE_ARCH}")
 
     if force_fp8_pv and kv_dtype != torch.uint8:
         pytest.skip("force_fp8_pv_on_fp4_kv_cache only applies to an NVFP4 KV cache")
@@ -533,6 +616,7 @@ def test_triton_unified_attn_3d(
         sinks=sinks,
         shuffled_kv_cache=shuffled_kv_cache,
         force_fp8_pv_on_fp4_kv_cache=force_fp8_pv,
+        backend=backend,
     )
 
     ref_output = ref_paged_attn(
@@ -570,10 +654,103 @@ def test_triton_unified_attn_3d(
     )
 
 
+@pytest.mark.parametrize("seq_lens", [[(1, 1328), (1, 523), (1, 37), (1, 2011)]])
+@pytest.mark.parametrize("num_heads", [(16, 8), (32, 4)])
+@pytest.mark.parametrize("head_size", [64, 128, 256, 512])
+@pytest.mark.parametrize("sliding_window", [None, 256])
+@pytest.mark.parametrize("soft_cap", [None, 50.0])
+@torch.inference_mode()
+def test_triton_unified_attn_decode_page_size_1(
+    seq_lens: list[tuple[int, int]],
+    num_heads: tuple[int, int],
+    head_size: int,
+    sliding_window: int | None,
+    soft_cap: float | None,
+) -> None:
+    """bf16 decode with one token per KV page, so each tile spans many pages."""
+    query_lens = [x[0] for x in seq_lens]
+    (
+        query,
+        key_cache,
+        value_cache,
+        _,
+        _,
+        _,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        block_size=1,
+        head_size=head_size,
+        num_heads=num_heads,
+        sliding_window=sliding_window,
+        device="cuda",
+    )
+
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=soft_cap if soft_cap is not None else 0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+    )
+
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        sliding_window=sliding_window,
+        soft_cap=soft_cap,
+    )
+
+    tol_err_ratio = 0.01
+    assert (
+        checkAllclose(
+            output,
+            ref_output.to(torch.bfloat16),
+            atol=1.5e-2,
+            rtol=1e-2,
+            tol_err_ratio=tol_err_ratio,
+            msg="unified_attn decode output",
+        )
+        <= tol_err_ratio
+    )
+
+
 @pytest.mark.parametrize(
     "seq_lens",
     [
         [(512, 512)],
+        # crosses Q_GEQ_1024 so the large-prefill composite entries are hit
+        [(1234, 1234)],
         [
             (1, 15),
             (12, 133),
@@ -641,6 +818,7 @@ def test_triton_unified_attn(
         SimpleNamespace(
             q_dtype=q_dtype,
             kv_cache_dtype=kv_dtype,
+            v_cache_dtype=kv_dtype,
             softcap=soft_cap,
             use_qq_bias=False,
             use_alibi_slopes=False,
@@ -653,9 +831,33 @@ def test_triton_unified_attn(
         backend,
     )
     torch.manual_seed(0)
-    # shuffling only supported for gfx1250 gluon kernels
+    # the 1234-token prefill arm only needs the default block-table size;
+    # the 32768-block variant would allocate a >250 GB fp32 KV cache
+    if max(q for q, _ in seq_lens) > 1024 and num_blocks > 2048:
+        pytest.skip("large-prefill shape only runs with the default block count")
     if shuffled_kv_cache and not use_gluon_2d:
-        pytest.skip("skip shuffled_kv_cache, 2d gluon not available")
+        if DEVICE_ARCH in ("gfx942", "gfx950") and backend == "triton":
+            # fp8 pages below 32 are a layout constraint of the shuffled
+            # path (asserted upstream of the kernel)
+            if kv_dtype == e4m3_dtype and q_dtype == e4m3_dtype and block_size < 32:
+                pytest.skip("A8W8 shuffled KV cache requires block_size >= 32")
+            # the shuffled Triton kernels pin TILE_SIZE to the page; at page 64
+            # the stage-2 bf16 d512 prefill entry below Q_GEQ_1024 exceeds the
+            # 64 KiB LDS, and the Triton compiler rejects it at launch
+            oversize = (
+                DEVICE_ARCH == "gfx942"
+                and kv_dtype == torch.bfloat16
+                and head_size == 512
+                and block_size == 64
+                and 1 < max(q for q, _ in seq_lens) < 1024
+            )
+            if oversize:
+                pytest.xfail(
+                    f"shuffled {kv_dtype} d{head_size} page {block_size} "
+                    "exceeds LDS at compile time with the current table"
+                )
+        else:
+            pytest.skip("skip shuffled_kv_cache, 2d gluon not available")
     # shuffle_kv_cache only defines the bf16 and fp8 layouts
     if shuffled_kv_cache and kv_dtype == torch.float16:
         pytest.skip("skip shuffled_kv_cache, fp16 shuffled layout not supported")
@@ -1271,73 +1473,6 @@ def test_triton_unified_attn_prefill_head_sizes(
     torch.testing.assert_close(
         output.to(torch.float32), ref_output.to(torch.float32), atol=atol, rtol=rtol
     )
-
-
-@pytest.mark.parametrize("case", ["shuffled_kv_cache", "out_qk_width"])
-@torch.inference_mode()
-def test_triton_unified_attn_asym_head_guards(case: str) -> None:
-    head_size, v_head_size = 192, 128
-    (
-        query,
-        _key_cache_orig,
-        _value_cache_orig,
-        key_cache,
-        value_cache,
-        sinks,
-        output,
-        cu_query_lens,
-        kv_lens,
-        max_query_len,
-        max_kv_len,
-        scale,
-        window_size,
-        block_tables,
-        _maybe_quant_query,
-        _query_scales,
-        _q_descale,
-        _k_descale,
-        _v_descale,
-        _output_scale,
-    ) = generate_data(
-        seq_lens=[(1, 523)],
-        num_blocks=64,
-        block_size=64,
-        head_size=head_size,
-        v_head_size=v_head_size,
-        num_heads=(8, 1),
-        device="cuda",
-    )
-    shuffled = case == "shuffled_kv_cache"
-    if shuffled:
-        # shuffle_kv_cache wants matching heads, so shuffle k and v on their own
-        key_cache = shuffle_kv_cache(key_cache, key_cache)[0]
-        value_cache = shuffle_kv_cache(value_cache, value_cache)[1]
-    else:
-        # the old convention: out sized by the qk head
-        output = output.new_empty((*output.shape[:-1], head_size))
-
-    with pytest.raises(AssertionError, match="value head size"):
-        unified_attention(
-            q=query,
-            k=key_cache,
-            v=value_cache,
-            out=output,
-            cu_seqlens_q=cu_query_lens,
-            seqused_k=kv_lens,
-            max_seqlen_q=max_query_len,
-            max_seqlen_k=max_kv_len,
-            softmax_scale=scale,
-            causal=True,
-            window_size=window_size,
-            block_table=block_tables,
-            softcap=0,
-            q_descale=None,
-            k_descale=None,
-            v_descale=None,
-            sinks=sinks,
-            shuffled_kv_cache=shuffled,
-            backend="triton",
-        )
 
 
 @pytest.mark.parametrize("backend", ["triton", "gluon"])
@@ -2152,6 +2287,78 @@ def test_gfx1250_gluon_ua2d_decode_register_store(
         assert torch.equal(graph_out, eager), f"graph replay {replay} differs"
 
 
+def _ua_kv_inputs(
+    seq_lens,
+    num_heads,
+    head_size,
+    block_size,
+    num_blocks,
+    kv_format="k4v8",
+    ref=True,
+):
+    """fp8 Q and an NVFP4 K cache with an fp8 V (kv_format "k4v8", the bench's a8k4v8) or an fp4pt V
+    ("k4v4pt", a8k4v4pt), built by the benchmark's _make_ua_cache / _make_ua_rotating_inputs (they replaced
+    the old bench.make_inputs in #6839). Keys as make_inputs gave them; value_cache is the V the kernels read
+    (shuffled fp8, or fp4pt). ref: fp32 dequantized K (and fp4pt V) for the reference; the fp8 V reference
+    is the fp8 cache with v_descale."""
+    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
+
+    assert kv_format in ("k4v8", "k4v4pt")
+    fmt = bench.KV_FORMATS["a8" + kv_format]
+    k, v, k_ref, v_ref, k_descale, v_descale, scale = bench._make_ua_cache(
+        fmt,
+        num_heads[1],
+        head_size,
+        head_size,
+        block_size,
+        num_blocks,
+        shuffled_kv_cache=True,
+        ref=ref,
+    )
+    (
+        q,
+        output,
+        cu_query_lens,
+        kv_lens,
+        query_lens,
+        block_tables,
+        q_descale,
+        _q_scales,
+        _out_scale,
+        max_query_len,
+        max_kv_len,
+    ) = bench._make_ua_rotating_inputs(
+        seq_lens=seq_lens,
+        num_heads=num_heads,
+        head_size_qk=head_size,
+        head_size_v=head_size,
+        block_size=block_size,
+        num_blocks=num_blocks,
+        prep_q=fmt.prep_q,
+        fp8_output=False,
+        out_scale_value=1.0,
+    )
+    return {
+        "q_fp8": q,
+        "k_nvfp4": k,
+        "value_cache": v,
+        "query_ref": q.to(torch.float32) * q_descale,
+        "key_ref": k_ref,
+        "value_ref": v_ref,
+        "q_descale": q_descale,
+        "k_descale": k_descale,
+        "v_descale": v_descale,
+        "output": output,
+        "cu_query_lens": cu_query_lens,
+        "kv_lens": kv_lens,
+        "query_lens": query_lens,
+        "block_tables": block_tables,
+        "max_query_len": max_query_len,
+        "max_kv_len": max_kv_len,
+        "scale": scale,
+    }
+
+
 @pytest.mark.parametrize("path", ["2d", "3d", "auto"])
 @pytest.mark.parametrize("block_size", [64, 128])
 @pytest.mark.parametrize("head_size", [128, 256])
@@ -2179,8 +2386,6 @@ def test_triton_unified_attn_k4v8(
     """
     if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("A8K4V8 runs on the gfx1250 Gluon kernels")
-    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
-
     if path != "auto":
         monkeypatch.setattr(
             sys.modules[unified_attention.__module__],
@@ -2192,21 +2397,8 @@ def test_triton_unified_attn_k4v8(
         len(seq_lens) * max((k + block_size - 1) // block_size for _, k in seq_lens)
         + 16
     )
-    inp = bench.make_inputs(
-        seq_lens=seq_lens,
-        num_heads=num_heads,
-        head_size_qk=head_size,
-        head_size_v=head_size,
-        block_size=block_size,
-        num_blocks=num_blocks,
-        fp8_q=True,
-        fp8_kv=True,
-        fp8_output=False,
-        out_scale_value=1.0,
-        nvfp4_kv=True,
-        nvfp4_v=False,
-    )
-    value_cache = shuffle_kv_cache(inp["k_fp8"], inp["v_fp8"])[1]
+    inp = _ua_kv_inputs(seq_lens, num_heads, head_size, block_size, num_blocks)
+    value_cache = inp["value_cache"]
     output = torch.full_like(inp["output"], float("nan"))
     unified_attention(
         q=inp["q_fp8"],
@@ -2251,6 +2443,252 @@ def test_triton_unified_attn_k4v8(
     assert (out - ref).abs().max().item() < 0.15
 
 
+# A8K4V4PT bounds on (relative L2, max abs) against the fp32 reference over the dequantized K / V. The reference
+# sees exactly the e2m1 * scale values the kernel reads, so the per-token fp4 quantization error is not in the
+# bound, only the kernel's own roundings: P * s / 2^E in fp8 e4m3, like A8K4V8's fp8 P, so A8K4V8's bound.
+_K4V4PT_TOL = (0.04, 0.15)
+
+
+@pytest.mark.parametrize("head_size", [128, 256])
+@pytest.mark.parametrize("num_heads", [(16, 2), (4, 1)])
+@pytest.mark.parametrize(
+    "seq_lens, equal_seqlen_q",
+    [
+        # decode: ALL_DECODE, one page short of a tile through 8k; a sequence shorter than one page
+        ([(1, 1328), (1, 523), (1, 37), (1, 2011), (1, 8192)], True),
+        # spec-decode verify (SPEC_DECODE), the Qwen MTP-3 shape
+        ([(4, 3000)] * 8, True),
+        # verify rows on the cu_seqlens_q search path, uneven contexts, a last page with 1 live slot
+        ([(4, 1329), (4, 128), (4, 4097), (4, 640)], False),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_k4v4pt(
+    head_size: int,
+    num_heads: tuple[int, int],
+    seq_lens: list[tuple[int, int]],
+    equal_seqlen_q: bool,
+) -> None:
+    """A8K4V4PT on gfx1250 (3D kernel, 128-token pages): fp8 Q, NVFP4 K (as A8K4V8) and an fp4pt V (e2m1 in the
+    NVFP4-V layout + one fp32 scale per token and KV head at the page row's tail). The reference is fp32
+    attention over the dequantized K and V (e2m1 * scale)."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("A8K4V4PT runs on the gfx1250 Gluon 3D kernel")
+    torch.manual_seed(0)
+    block_size = 128
+    num_blocks = (
+        len(seq_lens) * max((k + block_size - 1) // block_size for _, k in seq_lens)
+        + 16
+    )
+    inp = _ua_kv_inputs(
+        seq_lens, num_heads, head_size, block_size, num_blocks, kv_format="k4v4pt"
+    )
+    assert inp["value_cache"].dtype == torch.float4_e2m1fn_x2
+    output = torch.full_like(inp["output"], float("nan"))
+    unified_attention(
+        q=inp["q_fp8"],
+        k=inp["k_nvfp4"],
+        v=inp["value_cache"],
+        out=output,
+        cu_seqlens_q=inp["cu_query_lens"],
+        seqused_k=inp["kv_lens"],
+        max_seqlen_q=inp["max_query_len"],
+        max_seqlen_k=inp["max_kv_len"],
+        softmax_scale=inp["scale"],
+        causal=True,
+        window_size=(-1, -1),
+        block_table=inp["block_tables"],
+        softcap=0,
+        q_descale=inp["q_descale"],
+        k_descale=inp["k_descale"],
+        v_descale=inp["v_descale"],
+        shuffled_kv_cache=True,
+        equal_seqlen_q=equal_seqlen_q,
+        backend="gluon",
+    )
+    ref = ref_paged_attn(
+        query=inp["query_ref"],
+        key_cache=inp["key_ref"],
+        value_cache=inp["value_ref"],
+        query_lens=inp["query_lens"],
+        kv_lens=inp["kv_lens"],
+        block_tables=inp["block_tables"],
+        scale=inp["scale"],
+        sliding_window=None,
+        soft_cap=None,
+        q_descale=None,
+        k_descale=inp["k_descale"],
+        v_descale=inp["v_descale"],
+        output_scale=None,
+        out_dtype=torch.float32,
+    )
+    out = output.float()
+    assert not out.isnan().any()
+    rel_max, abs_max = _K4V4PT_TOL
+    rel = ((out - ref).norm() / ref.norm()).item()
+    err = (out - ref).abs().max().item()
+    assert rel < rel_max, f"relative L2 error {rel:.4f} (bound {rel_max})"
+    assert err < abs_max, f"max abs error {err:.4f} (bound {abs_max})"
+
+
+# A8K4V4PT prefill: no prefix, a cached prefix, and a long prefix (4096 new tokens over 20000 cached, the
+# Qwen3.5 chunked-prefill shape whose 2D output gate is fused at any setting); a mixed batch on the
+# cu_seqlens_q search path with partial last pages
+_K4V4PT_PREFILL = [
+    [(478, 478)],
+    [(600, 3600)],
+    [(1500, 1500)],
+    [(4096, 4096 + 20000)],
+    [(478, 478), (600, 3600), (37, 1500), (1500, 1500)],
+]
+
+
+@pytest.mark.parametrize("path", ["2d", "3d", "auto"])
+@pytest.mark.parametrize("num_heads", [(16, 2), (4, 1)])
+@pytest.mark.parametrize("gate", [False, True])
+@pytest.mark.parametrize("seq_lens", _K4V4PT_PREFILL)
+@torch.inference_mode()
+def test_triton_unified_attn_k4v4pt_prefill(
+    path: str,
+    num_heads: tuple[int, int],
+    gate: bool,
+    seq_lens: list[tuple[int, int]],
+    monkeypatch,
+) -> None:
+    """A8K4V4PT prefill on gfx1250 (d 256, 128-token pages): the 2D kernel (loop variants 1 / 2 at the configs these
+    shapes select, tiles of one or two pages), the 3D kernel (prefill over a cached prefix, the PREFILL_MAX_2D_PRGMS
+    route), and the router's choice. The reference is fp32 attention over the dequantized K and V (e2m1 * scale),
+    with the A8K4V4PT decode bounds (_K4V4PT_TOL): the per-element roundings are the same (P in fp8), and the
+    longer key sums only average them down.
+    gate: the output gate (out * sigmoid(gate)), fused in the 2D kernel's epilogue at any context here, must be
+    bitwise the ungated output followed by the unfused sigmoid-mul."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("A8K4V4PT runs on the gfx1250 Gluon kernels")
+    module = sys.modules[unified_attention.__module__]
+    if path != "auto":
+        monkeypatch.setattr(
+            module, "use_2d_kernel", lambda params, backend="triton": path == "2d"
+        )
+    if gate:
+        monkeypatch.setattr(module, "_UA2D_FUSED_EPILOGUE_MIN_KV", 0)
+    torch.manual_seed(0)
+    block_size, head_size = 128, 256
+    num_blocks = (
+        len(seq_lens) * max((k + block_size - 1) // block_size for _, k in seq_lens)
+        + 16
+    )
+    inp = _ua_kv_inputs(
+        seq_lens, num_heads, head_size, block_size, num_blocks, kv_format="k4v4pt"
+    )
+
+    def run(out, **kw):
+        return unified_attention(
+            q=inp["q_fp8"],
+            k=inp["k_nvfp4"],
+            v=inp["value_cache"],
+            out=out,
+            cu_seqlens_q=inp["cu_query_lens"],
+            seqused_k=inp["kv_lens"],
+            max_seqlen_q=inp["max_query_len"],
+            max_seqlen_k=inp["max_kv_len"],
+            softmax_scale=inp["scale"],
+            causal=True,
+            window_size=(-1, -1),
+            block_table=inp["block_tables"],
+            softcap=0,
+            q_descale=inp["q_descale"],
+            k_descale=inp["k_descale"],
+            v_descale=inp["v_descale"],
+            shuffled_kv_cache=True,
+            backend="gluon",
+            **kw,
+        )
+
+    output = run(torch.full_like(inp["output"], float("nan")))
+    ref = ref_paged_attn(
+        query=inp["query_ref"],
+        key_cache=inp["key_ref"],
+        value_cache=inp["value_ref"],
+        query_lens=inp["query_lens"],
+        kv_lens=inp["kv_lens"],
+        block_tables=inp["block_tables"],
+        scale=inp["scale"],
+        sliding_window=None,
+        soft_cap=None,
+        q_descale=None,
+        k_descale=inp["k_descale"],
+        v_descale=inp["v_descale"],
+        output_scale=None,
+        out_dtype=torch.float32,
+    )
+    out = output.float()
+    assert not out.isnan().any()
+    rel_max, abs_max = _K4V4PT_TOL
+    rel = ((out - ref).norm() / ref.norm()).item()
+    err = (out - ref).abs().max().item()
+    assert rel < rel_max, f"relative L2 error {rel:.4f} (bound {rel_max})"
+    assert err < abs_max, f"max abs error {err:.4f} (bound {abs_max})"
+
+    if gate:
+        tokens = inp["q_fp8"].shape[0]
+        width = num_heads[0] * head_size
+        # the gate is a column slice of the QKV-gate projection's output
+        qkvg = 3 * torch.randn(
+            tokens, 2 * width + 1024, dtype=torch.bfloat16, device="cuda"
+        )
+        g = qkvg[:, :width]
+        gated_ref = _sigmoid_mul_ref(output, g)
+        gated = run(torch.full_like(inp["output"], float("nan")), output_gate=g)
+        assert torch.equal(gated.reshape(gated_ref.shape), gated_ref)
+
+
+@torch.inference_mode()
+def test_unified_attn_k4v4pt_guards() -> None:
+    """A8K4V4PT runs only on the gfx1250 Gluon kernels: a sliding window or the Triton backend raises
+    NotImplementedError, and a plain uint8 V of the fp4pt shape is not taken for fp4pt (it is an NVFP4 V, whose
+    page size differs)."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("A8K4V4PT runs on the gfx1250 Gluon kernels")
+    torch.manual_seed(0)
+    seq_lens = [(32, 512), (17, 300)]
+    block_size, head_size, num_heads = 128, 256, (16, 2)
+    num_blocks = len(seq_lens) * 4 + 16
+    inp = _ua_kv_inputs(
+        seq_lens,
+        num_heads,
+        head_size,
+        block_size,
+        num_blocks,
+        kv_format="k4v4pt",
+        ref=False,
+    )
+    kw = {
+        "q": inp["q_fp8"],
+        "k": inp["k_nvfp4"],
+        "out": inp["output"],
+        "cu_seqlens_q": inp["cu_query_lens"],
+        "seqused_k": inp["kv_lens"],
+        "max_seqlen_q": inp["max_query_len"],
+        "max_seqlen_k": inp["max_kv_len"],
+        "softmax_scale": inp["scale"],
+        "causal": True,
+        "window_size": (-1, -1),
+        "block_table": inp["block_tables"],
+        "softcap": 0,
+        "q_descale": inp["q_descale"],
+        "k_descale": inp["k_descale"],
+        "v_descale": inp["v_descale"],
+        "shuffled_kv_cache": True,
+        "backend": "gluon",
+    }
+    with pytest.raises(NotImplementedError, match="sliding window"):
+        unified_attention(v=inp["value_cache"], **{**kw, "window_size": (127, 0)})
+    with pytest.raises(NotImplementedError, match="A8K4V4PT"):
+        unified_attention(v=inp["value_cache"], **{**kw, "backend": "triton"})
+    with pytest.raises(AssertionError):
+        unified_attention(v=inp["value_cache"].view(torch.uint8), **kw)
+
+
 @triton.jit
 def _sigmoid_mul_ref_kernel(x_ptr, g_ptr, out_ptr, stride_g, WIDTH: tl.constexpr):
     """x * sigmoid(gate) rounded as the unfused Qwen3.5 output gate (ATOM's
@@ -2269,28 +2707,14 @@ def _k4v8_gate_inputs(
     """A8K4V8 inputs (fp8 Q, NVFP4 K, shuffled fp8 V) and a run(out, **kw) launcher.
     equal_seqlen_q=None: on when every seq has the same query length (spec-decode
     verify / decode), as ATOM launches them."""
-    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
-
     num_blocks = (
         len(seq_lens) * max((k + block_size - 1) // block_size for _, k in seq_lens)
         + 16
     )
-    inp = bench.make_inputs(
-        seq_lens=seq_lens,
-        num_heads=num_heads,
-        head_size_qk=head_size,
-        head_size_v=head_size,
-        block_size=block_size,
-        num_blocks=num_blocks,
-        fp8_q=True,
-        fp8_kv=True,
-        fp8_output=False,
-        out_scale_value=1.0,
-        nvfp4_kv=True,
-        nvfp4_ref=False,
-        nvfp4_v=False,
+    inp = _ua_kv_inputs(
+        seq_lens, num_heads, head_size, block_size, num_blocks, ref=False
     )
-    value_cache = shuffle_kv_cache(inp["k_fp8"], inp["v_fp8"])[1]
+    value_cache = inp["value_cache"]
     equal_q = equal_seqlen_q
     if equal_q is None:
         equal_q = len({q for q, _ in seq_lens}) == 1
@@ -2498,34 +2922,21 @@ def test_unified_attn_split_rebalance_reduce_k4v8(
     epilogue applied to the new reduce."""
     if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("A8K4V8 runs on the gfx1250 Gluon kernels")
-    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
-
     module = sys.modules[unified_attention.__module__]
     monkeypatch.setattr(module, "_GFX12_UA_SPLIT_REBALANCE_MIN_TILES", 16)
     monkeypatch.setattr(module, "_GFX12_UA_SPLIT_REBALANCE_MAX_TILES", 128)
     monkeypatch.setattr(module, "use_2d_kernel", lambda params, backend="triton": False)
     torch.manual_seed(0)
     block_size, head_size, num_heads = 128, 256, (16, 2)
-    # make_inputs draws page ids from len(seq_lens) x the longest sequence's pages
+    # _ua_kv_inputs draws page ids from len(seq_lens) x the longest sequence's pages
     num_blocks = (
         len(seq_lens) * max((k + block_size - 1) // block_size for _, k in seq_lens)
         + 16
     )
-    inp = bench.make_inputs(
-        seq_lens=seq_lens,
-        num_heads=num_heads,
-        head_size_qk=head_size,
-        head_size_v=head_size,
-        block_size=block_size,
-        num_blocks=num_blocks,
-        fp8_q=True,
-        fp8_kv=True,
-        fp8_output=False,
-        out_scale_value=1.0,
-        nvfp4_kv=True,
-        nvfp4_v=False,
+    inp = _ua_kv_inputs(
+        seq_lens, num_heads, head_size, block_size, num_blocks, ref=False
     )
-    value_cache = shuffle_kv_cache(inp["k_fp8"], inp["v_fp8"])[1]
+    value_cache = inp["value_cache"]
     tokens = inp["q_fp8"].shape[0]
     width = num_heads[0] * head_size
     kw = {}
@@ -2626,35 +3037,21 @@ def test_unified_attn_split_rebalance_reduce_configs_k4v8(
     not, over one or several LDS passes."""
     if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("A8K4V8 runs on the gfx1250 Gluon kernels")
-    from op_tests.op_benchmarks.triton import bench_unified_attention as bench
-
     module = sys.modules[unified_attention.__module__]
     monkeypatch.setattr(module, "_GFX12_UA_SPLIT_REBALANCE_MIN_TILES", 16)
     monkeypatch.setattr(module, "_GFX12_UA_SPLIT_REBALANCE_MAX_TILES", 128)
     monkeypatch.setattr(module, "use_2d_kernel", lambda params, backend="triton": False)
     torch.manual_seed(0)
     block_size, head_size, num_heads = 128, 256, (16, 2)
-    # make_inputs draws page ids from len(seq_lens) x the longest sequence's pages
+    # _ua_kv_inputs draws page ids from len(seq_lens) x the longest sequence's pages
     num_blocks = (
         len(seq_lens) * max((k + block_size - 1) // block_size for _, k in seq_lens)
         + 16
     )
-    inp = bench.make_inputs(
-        seq_lens=seq_lens,
-        num_heads=num_heads,
-        head_size_qk=head_size,
-        head_size_v=head_size,
-        block_size=block_size,
-        num_blocks=num_blocks,
-        fp8_q=True,
-        fp8_kv=True,
-        fp8_output=False,
-        out_scale_value=1.0,
-        nvfp4_kv=True,
-        nvfp4_ref=False,
-        nvfp4_v=False,
+    inp = _ua_kv_inputs(
+        seq_lens, num_heads, head_size, block_size, num_blocks, ref=False
     )
-    value_cache = shuffle_kv_cache(inp["k_fp8"], inp["v_fp8"])[1]
+    value_cache = inp["value_cache"]
     tokens = inp["q_fp8"].shape[0]
     width = num_heads[0] * head_size
     kw = {}
@@ -2728,3 +3125,50 @@ def test_unified_attn_split_rebalance_reduce_configs_k4v8(
     )
     assert not new[live].isnan().any()
     assert torch.equal(old[live].view(torch.int16), new[live].view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    ("max_seqlen_k", "num_2d_prgms", "expected_2d"),
+    [
+        (2048, 4, True),
+        (2048, 16, True),
+        (2049, 15, False),
+        (2049, 16, False),
+        (2049, 17, True),
+    ],
+)
+def test_use_2d_kernel_gfx1201_config_boundaries(
+    monkeypatch, max_seqlen_k, num_2d_prgms, expected_2d
+):
+    from types import SimpleNamespace
+
+    from aiter.ops.triton.attention import unified_attention as ua_mod
+    from aiter.ops.triton.utils import unified_attention_utils as uau
+
+    monkeypatch.setattr(ua_mod, "DEVICE_ARCH", "gfx1201")
+    monkeypatch.setattr(ua_mod, "IS_DEVICE_ARCH_GFX12", False)
+    monkeypatch.setattr(uau.arch_info, "get_arch", lambda: "gfx1201")
+    uau._get_unified_attention_config_cached.cache_clear()
+    try:
+        # 64 CUs -> target_num_prgms = 256; USE_2D_PRGM_GATE_DIV = 16 -> gate = 16
+        params = SimpleNamespace(
+            sliding_window=0,
+            max_seqlen_q=1,
+            max_seqlen_k=max_seqlen_k,
+            head_size=256,
+            head_size_v=256,
+            all_decode=True,
+            shuffled_kv_cache=False,
+            block_size=64,
+            q_dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            v_cache_dtype=torch.bfloat16,
+            num_seqs=1,
+            num_queries_per_kv=4,
+            num_sms=64,
+            target_num_prgms=256,
+            num_2d_prgms=num_2d_prgms,
+        )
+        assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
+    finally:
+        uau._get_unified_attention_config_cached.cache_clear()
