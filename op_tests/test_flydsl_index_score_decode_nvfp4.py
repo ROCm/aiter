@@ -301,10 +301,12 @@ def check_refusals():
             (4, bt[:1]),  # fewer rows than requests
             (5, seq_lens.long()),
             (8, ids[:, :15]),  # fewer rows than the batch's
+            ("sparse_ctx", ids[0, :, 0]),  # context lengths without a table
         ):
-            args = base[:at] + [bad] + base[at + 1 :]
+            kw = {at: bad} if isinstance(at, str) else {}
+            args = base if kw else base[:at] + [bad] + base[at + 1 :]
             try:
-                op.index_topk_decode_nvfp4(*args)
+                op.index_topk_decode_nvfp4(*args, **kw)
             except ValueError:
                 continue
             raise AssertionError(f"argument {at} was not refused")
@@ -371,6 +373,8 @@ def main():
         (44, 20000, (8, 4), 1, 16, (1, 1), (1, 1), {}),
         # a block table narrower than the plane
         (4, 50000, (8, 4), 1, 16, (1, 1), (1, 1), {"table": 200}),
+        # an 8192-column plane: the selector's LDS past 64 KiB
+        (2, 8192 * PAGE, (8, 4), 1, 16, (1, 1), (1, 1), {}),
     ]
     if torch.cuda.device_count() > 1:  # not the current device
         cells.append((4, 50000, (8, 4), 1, 16, (1, 1), (1, 1), {"dev": "cuda:1"}))

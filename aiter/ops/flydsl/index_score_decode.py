@@ -150,20 +150,19 @@ def _inputs_supported(
         )
         < 2**31
     )
-    if sparse_bt is not None:
-        ok = (
-            ok
-            and sparse_ctx is not None
-            and int32_meta_supported(dev, (sparse_bt, 2))
-            and sparse_bt.shape[0] >= rows * heads
-            and sparse_bt.shape[1] == topk_idx.shape[2] * pages_per_block
-            and sparse_bt.stride(0) < 2**31
-            and sparse_ctx.dtype == torch.int32
-            and sparse_ctx.device == dev
-            and sparse_ctx.numel() >= rows * heads
-            and sparse_ctx.is_contiguous()
-        )
-    return ok
+    if sparse_bt is None or sparse_ctx is None:  # the emit takes both or neither
+        return ok and sparse_bt is sparse_ctx
+    return (
+        ok
+        and int32_meta_supported(dev, (sparse_bt, 2))
+        and sparse_bt.shape[0] >= rows * heads
+        and sparse_bt.shape[1] == topk_idx.shape[2] * pages_per_block
+        and sparse_bt.stride(0) < 2**31
+        and sparse_ctx.dtype == torch.int32
+        and sparse_ctx.device == dev
+        and sparse_ctx.numel() >= rows * heads
+        and sparse_ctx.is_contiguous()
+    )
 
 
 def _launch_score(
@@ -269,7 +268,7 @@ def index_topk_decode_nvfp4(
     max_query_len + t + 128) // 128`` blocks by ``_pack_score_key`` (the first
     ``init_blocks`` pinned at 1e30, the last ``local_blocks`` at 1e29), in that
     order, into ``topk_idx[h, r]``, -1 past their number. With ``sparse_bt``
-    (and ``sparse_ctx``) also the attention's table row ``r * heads + h`` and
+    and ``sparse_ctx`` (both or neither) also the attention's table row ``r * heads + h`` and
     its context length (``_emit_sparse_block_table_row``; the row is
     zero-filled to its ``topk * pages_per_block`` columns).
 
