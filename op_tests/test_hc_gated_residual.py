@@ -18,7 +18,7 @@ import sys
 
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import (
     flydsl_gr_two_stage_combine,
     flydsl_gr_two_stage_combine_and_mix,
@@ -353,7 +353,7 @@ def _run_zero_tokens():
         if got != [torch.Size(s) for s in want]:
             print(f"[FAIL] zero_tokens[fold={fold_w}]: shapes {got}")
             _FAILURES.append(f"zero_tokens[fold={fold_w}]")
-    if get_gfx() in RDNA_ARCHES:
+    if get_gfx_runtime() in RDNA_ARCHES:
         return  # no write-only combine kernel on RDNA4
     r2 = flydsl_gr_two_stage_combine(
         inp["residual"],
@@ -506,7 +506,7 @@ def _run_untuned_hidden():
     plan that cannot tile it must fall back to the heuristic.
     """
     hc_count = 2
-    for tokens in (1,) if get_gfx() in RDNA_ARCHES else (1, 64, 512):
+    for tokens in (1,) if get_gfx_runtime() in RDNA_ARCHES else (1, 64, 512):
         inp = _make_shape_inputs(tokens, hc_count, HS, seed=25)
         for fold_w in (False, True):
             merged = merge_gr_two_stage_weight(inp["w_down"], inp["w_inject"], hc_count)
@@ -1567,6 +1567,74 @@ def _run_fused_decode():
                 )
 
 
+def _run_fused_non_qwen4_shape():
+    """The single-launch kernel on an hc_count != 4 shape, not just Qwen4's.
+
+    fused_supported's geometry admits any power-of-two hc_count; the only
+    numeric coverage before this used hc_count=4 (Qwen4-35B-A3B). Reuses
+    Qwen4's stream_dim/lowrank (hc_count=2 keeps chan == CHAN and n_blocks a
+    power of two) so this actually takes the single-launch kernel instead of
+    falling back, unlike _run_untuned_hidden's hc_count=2 case.
+    """
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.fused import (
+        FUSED_MAX_M,
+    )
+
+    hc_count, stream_dim, lowrank, n_pad = 2, 2048, 256, 272
+    hidden = hc_count * stream_dim
+    for tokens in (1, 3, FUSED_MAX_M):
+        torch.manual_seed(95 + tokens)
+
+        def _rand(*shape, scale=1.0):
+            return (torch.randn(*shape, device="cuda") * scale).bfloat16()
+
+        inp = {
+            "residual": _rand(tokens, hidden),
+            "block_output": _rand(tokens, stream_dim),
+            "injection": _rand(tokens, n_pad)[:, lowrank : lowrank + hc_count],
+            "norm_weight": _rand(stream_dim, scale=0.1),
+            "w_down": _rand(lowrank, hidden, scale=hidden**-0.5),
+            "w_up": _rand(hidden, lowrank, scale=lowrank**-0.5),
+            "w_inject": _rand(hc_count, hidden, scale=hidden**-0.5),
+        }
+        merged = merge_gr_two_stage_weight(inp["w_down"], inp["w_inject"], hc_count)
+        merged = fold_norm_weight(merged, inp["norm_weight"], hc_count)
+        label = f"fused_hc2[M={tokens}]"
+        with _fused_calls() as calls:
+            r2, x, inj = flydsl_gr_two_stage_combine_and_mix(
+                inp["residual"],
+                inp["block_output"],
+                inp["injection"],
+                inp["norm_weight"],
+                inp["w_down"],
+                inp["w_up"],
+                inp["w_inject"],
+                hc_count,
+                EPS,
+                w_down_merged=merged,
+                fold_w=True,
+            )
+        torch.cuda.synchronize()
+        if len(calls) != 1:
+            print(f"[FAIL] {label}: {len(calls)} single-launch calls, want 1")
+            _FAILURES.append(f"{label} route")
+        r2_ref, x_ref, inj_ref = gr_combine_and_mix(
+            inp["residual"],
+            inp["block_output"],
+            inp["injection"],
+            inp["norm_weight"],
+            inp["w_down"],
+            inp["w_up"],
+            inp["w_inject"],
+            hc_count,
+            EPS,
+            round_bf16=True,
+        )
+        _check(r2_ref.to(r2.dtype), r2, f"{label} r2", atol=0.05, rtol=0.02)
+        _check(x_ref.to(x.dtype), x, f"{label} x")
+        _check(inj_ref.to(inj.dtype), inj.contiguous(), f"{label} inj", atol=0.05)
+
+
 def _run_fused_publication_stress(reps=400):
     """Back-to-back launches on alternating inputs must never see stale slots.
 
@@ -1702,6 +1770,7 @@ def _main_rdna(args):
     _run_fused_publication_stress()
     _run_fused_graph_replay()
     _run_fused_gating()
+    _run_fused_non_qwen4_shape()
     _run_untuned_hidden()
     _run_counter_hc_isolation()
     _run_counter_cache_bound()

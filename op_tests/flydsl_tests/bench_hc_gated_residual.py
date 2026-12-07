@@ -4,7 +4,10 @@
 """Latency benchmark for the two-stage HC Gated-Residual operator.
 
 Times fused two-stage ``combine_and_mix`` with a pre-folded weight across a token
-sweep and validates each shape against the float32 oracle.
+sweep and validates each shape against the float32 oracle. On gfx1200/gfx1201
+(RDNA4), also compares the single-launch persistent kernel against the
+two-kernel chain on the Qwen4-35B-A3B shape, toggling the same
+``AITER_GR_SKINNY_FUSED`` routing switch (via ``k1._SKINNY_FUSED`` directly).
 
     HIP_VISIBLE_DEVICES=2 python op_tests/flydsl_tests/bench_hc_gated_residual.py
     HIP_VISIBLE_DEVICES=2 python op_tests/flydsl_tests/bench_hc_gated_residual.py --tokens 512 4096 8192
@@ -24,9 +27,14 @@ from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import (
     merge_gr_two_stage_weight,
 )
 
+RDNA_ARCHES = ("gfx1200", "gfx1201")
 HC, HS, LOWRANK = 4, 2560, 320
 HIDDEN = HC * HS
 EPS = 1e-6
+# Qwen4-35B-A3B HC shape: the one the RDNA4 single-launch kernel serves (see
+# fused.py / fused_supported's geometry); HS/LOWRANK above don't route to it.
+RDNA_HC, RDNA_HS, RDNA_LOWRANK = 4, 2048, 256
+RDNA_HIDDEN = RDNA_HC * RDNA_HS
 
 
 def make_inputs(tokens, seed=0):
@@ -108,6 +116,116 @@ def _time_us(inp, iters, warmup_s):
     return statistics.median(samples)
 
 
+def _make_rdna_inputs(tokens, seed=0):
+    """The Qwen4-35B-A3B shape the RDNA4 single-launch kernel serves."""
+    torch.manual_seed(seed)
+
+    def _rand(*shape, scale=1.0):
+        return (torch.randn(*shape, device="cuda") * scale).bfloat16()
+
+    inp = {
+        "residual": _rand(tokens, RDNA_HIDDEN),
+        "block_output": _rand(tokens, RDNA_HS),
+        "injection": _rand(tokens, RDNA_HC),
+        "norm_weight": _rand(RDNA_HS, scale=0.1),
+        "w_down": _rand(RDNA_LOWRANK, RDNA_HIDDEN, scale=RDNA_HIDDEN**-0.5),
+        "w_up": _rand(RDNA_HIDDEN, RDNA_LOWRANK, scale=RDNA_LOWRANK**-0.5),
+        "w_inject": _rand(RDNA_HC, RDNA_HIDDEN, scale=RDNA_HIDDEN**-0.5),
+    }
+    merged = merge_gr_two_stage_weight(inp["w_down"], inp["w_inject"], RDNA_HC)
+    inp["_w_folded"] = fold_norm_weight(merged, inp["norm_weight"], RDNA_HC)
+    return inp
+
+
+def _run_rdna(inp):
+    return flydsl_gr_two_stage_combine_and_mix(
+        inp["residual"],
+        inp["block_output"],
+        inp["injection"],
+        inp["norm_weight"],
+        inp["w_down"],
+        inp["w_up"],
+        inp["w_inject"],
+        RDNA_HC,
+        EPS,
+        w_down_merged=inp["_w_folded"],
+        fold_w=True,
+    )
+
+
+def _validate_rdna(inp, tokens):
+    _r2, x, _inj = _run_rdna(inp)
+    torch.cuda.synchronize()
+    _r2o, xo, _injo = gr_combine_and_mix(
+        inp["residual"],
+        inp["block_output"],
+        inp["injection"],
+        inp["norm_weight"],
+        inp["w_down"],
+        inp["w_up"],
+        inp["w_inject"],
+        RDNA_HC,
+        EPS,
+        round_bf16=True,
+    )
+    ex = (x.float() - xo).abs().max().item()
+    if x.isnan().any() or ex > 0.2:
+        print(f"  [WARN] M={tokens}: x max-abs-err {ex:.3f} (nan={x.isnan().any().item()})")
+
+
+def _time_us_rdna(inp, iters, warmup_s):
+    import time
+
+    torch.cuda.synchronize()
+    deadline = time.perf_counter() + warmup_s
+    while time.perf_counter() < deadline:
+        _run_rdna(inp)
+    torch.cuda.synchronize()
+    samples = []
+    for _ in range(iters):
+        s = torch.cuda.Event(enable_timing=True)
+        e = torch.cuda.Event(enable_timing=True)
+        torch.cuda.synchronize()
+        s.record()
+        _run_rdna(inp)
+        e.record()
+        e.synchronize()
+        samples.append(s.elapsed_time(e) * 1.0e3)
+    return statistics.median(samples)
+
+
+def _bench_rdna(args, arch):
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.fused import (
+        FUSED_MAX_M,
+    )
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import k1
+
+    if args.tokens_is_default:
+        # The default --tokens sweep starts at 8, already past FUSED_MAX_M; use
+        # the decode range the single-launch kernel actually serves instead.
+        args.tokens = list(range(1, FUSED_MAX_M + 1))
+    print(
+        f"device={torch.cuda.get_device_name(0)} ({arch})  "
+        f"HIDDEN={RDNA_HIDDEN} LOWRANK={RDNA_LOWRANK} HC={RDNA_HC}  "
+        f"iters={args.iters} warmup={args.warmup_s}s  "
+        "single-launch (fused) vs two-kernel chain"
+    )
+    print(f"  {'tokens':>7} {'fused':>10} {'chain':>10} {'ratio':>8}")
+    print("  " + "-" * 40)
+    for tokens in args.tokens:
+        inp = _make_rdna_inputs(tokens)
+        _validate_rdna(inp, tokens)
+        k1._SKINNY_FUSED = True
+        fused_us = _time_us_rdna(inp, args.iters, args.warmup_s)
+        k1._SKINNY_FUSED = False
+        try:
+            chain_us = _time_us_rdna(inp, args.iters, args.warmup_s)
+        finally:
+            k1._SKINNY_FUSED = True
+        ratio = chain_us / fused_us if fused_us else float("nan")
+        print(f"  {tokens:7d} {fused_us:9.1f}u {chain_us:9.1f}u {ratio:7.2f}x")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -119,10 +237,14 @@ def main():
     ap.add_argument("--iters", type=int, default=60)
     ap.add_argument("--warmup-s", type=float, default=1.0)
     args = ap.parse_args()
+    args.tokens_is_default = args.tokens == ap.get_default("tokens")
 
     arch = get_gfx()
+    if arch in RDNA_ARCHES:
+        _bench_rdna(args, arch)
+        return
     if arch not in ("gfx950", "gfx942"):
-        print(f"[skip] requires gfx950/gfx942 FlyDSL, got {arch}")
+        print(f"[skip] requires gfx950/gfx942 FlyDSL or {RDNA_ARCHES}, got {arch}")
         sys.exit(0)
 
     print(
