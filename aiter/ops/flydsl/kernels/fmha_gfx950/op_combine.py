@@ -188,45 +188,66 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
     def __init__(self, ctx):
         super().__init__(ctx)
 
+    def load_marker(self):
+        """Runtime split count of this row: every live split writes it into pad dword ml+2, and split 0 is always
+        live. Rows outside the batch read nothing (masked load returns 0) and reduce nothing.
+        """
+        marker = buffer_ops.buffer_load(
+            self.ws_rsrc,
+            as_mlir_value(
+                fx.Int32(self.ws_row(0) * self.ws_row_dwords + self.ws_ml_dword + 2)
+            ),
+            vec_width=1,
+            dtype=T.i32,
+            mask=as_mlir_value(self.row_valid),
+        )
+        return fx.Int32(marker)
+
+    def load_ml(self, split_i):
+        ml_idx = self.ws_row(split_i) * self.ws_row_dwords + self.ws_ml_dword
+        m_f32 = buffer_ops.buffer_load(
+            self.ws_rsrc, as_mlir_value(fx.Int32(ml_idx)), vec_width=1, dtype=T.f32
+        )
+        l_f32 = buffer_ops.buffer_load(
+            self.ws_rsrc, as_mlir_value(fx.Int32(ml_idx + 1)), vec_width=1, dtype=T.f32
+        )
+        return m_f32, l_f32
+
+    def combine_live_splits(self):
+        """Token mode: both passes run marker trips, so dead splits (>= marker, up to S_cap) cost no loads or math.
+
+        Same split order as the unrolled path, and a dead split's -3e38 / l = 0 never changed its max or sums, so
+        the result is bit-identical to it. The second pass reloads m, l (cache hits) instead of carrying S_cap of
+        them."""
+        marker = self.load_marker()
+        acc0, den0 = self.init_accumulators()
+
+        @flyc.jit
+        def _reduce(marker, acc0, den0):
+            m_max = fx.Float32(-3e38)
+            m_res = m_max
+            for i, carry in range(fx.Int32(0), marker, fx.Int32(1), init=[m_max]):
+                m_i, _ = self.load_ml(fx.Int64(fx.Int32(i)))
+                m_res = yield [fx.maxnumf(fx.Float32(carry[0]), fx.Float32(m_i))]
+            m_max = fx.Float32(m_res[0] if isinstance(m_res, (list, tuple)) else m_res)
+            acc_den = [acc0, den0]
+            for i, carry in range(fx.Int32(0), marker, fx.Int32(1), init=[acc0, den0]):
+                split_i = fx.Int64(fx.Int32(i))
+                m_i, l_i = self.load_ml(split_i)
+                acc_den = yield list(
+                    self.accumulate_split(
+                        carry[0], carry[1], split_i, m_i, l_i, m_max.ir_value()
+                    )
+                )
+            return m_max.ir_value(), acc_den[0], acc_den[1]
+
+        return _reduce(marker, acc0, den0)
+
     def load_ml_rows(self):
         m_s = []
         l_s = []
-        live = None
-        if const_expr(self.token_mode):
-            # Every live split writes its runtime split count into pad dword ml+2; split 0 is always live, so its
-            # marker bounds the reduction and rows of dead splits (>= marker) are never read. Masked loads aim past
-            # num_records and return 0; rows outside the batch read no marker and reduce nothing.
-            marker = buffer_ops.buffer_load(
-                self.ws_rsrc,
-                as_mlir_value(
-                    fx.Int32(self.ws_row(0) * self.ws_row_dwords + self.ws_ml_dword + 2)
-                ),
-                vec_width=1,
-                dtype=T.i32,
-                mask=as_mlir_value(self.row_valid),
-            )
-            marker = fx.Int32(marker)
         for i in range_constexpr(self.traits.NUM_KV_SPLITS):
-            ml_idx = self.ws_row(i) * self.ws_row_dwords + self.ws_ml_dword
-            if const_expr(self.token_mode):
-                live = fx.Int32(i) < marker
-            m_f32 = buffer_ops.buffer_load(
-                self.ws_rsrc,
-                as_mlir_value(fx.Int32(ml_idx)),
-                vec_width=1,
-                dtype=T.f32,
-                mask=None if live is None else as_mlir_value(live),
-            )
-            l_f32 = buffer_ops.buffer_load(
-                self.ws_rsrc,
-                as_mlir_value(fx.Int32(ml_idx + 1)),
-                vec_width=1,
-                dtype=T.f32,
-                mask=None if live is None else as_mlir_value(live),
-            )
-            if const_expr(live is not None):
-                # A dead split's 0 must not win the max; l = 0 already skips it in accumulate_split.
-                m_f32 = as_mlir_value(live.select(fx.Float32(m_f32), fx.Float32(-3e38)))
+            m_f32, l_f32 = self.load_ml(i)
             m_s.append(m_f32)
             l_s.append(l_f32)
         return m_s, l_s

@@ -28,6 +28,7 @@ from aiter.ops.flydsl.kernels.fmha_gfx950.pipeline import (
     _s_setprio,
     _stagger_extra_barrier_if_one,
     _waitcnt_vm_n,
+    bn64_logical_block,
     dualwave_fp8_dma_per_iter,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
@@ -844,31 +845,41 @@ def build_flash_attn_dualwave_swp_fp8_module(
             batch_size: fx.Int32,
             kv_splits_rt: fx.Int32,
         ):
-            ctx = DualwaveFp8KernelContext(
-                traits,
-                Q,
-                K,
-                V,
-                O,
-                Workspace,
-                CuSeqQ,
-                CuSeqKv,
-                QDescale,
-                KDescale,
-                VDescale,
-                LSE,
-                seq_len,
-                seq_len_kv,
-                stride_q_n,
-                stride_kv_n,
-                softmax_scale,
-                lse_stride_h,
-                BlockTable=BlockTable,
-                block_table_stride=block_table_stride,
-                batch_size=batch_size,
-                kv_splits_rt=kv_splits_rt,
-            )
-            _conventional_bn64_body(ctx)
+            def _live_body():
+                ctx = DualwaveFp8KernelContext(
+                    traits,
+                    Q,
+                    K,
+                    V,
+                    O,
+                    Workspace,
+                    CuSeqQ,
+                    CuSeqKv,
+                    QDescale,
+                    KDescale,
+                    VDescale,
+                    LSE,
+                    seq_len,
+                    seq_len_kv,
+                    stride_q_n,
+                    stride_kv_n,
+                    softmax_scale,
+                    lse_stride_h,
+                    BlockTable=BlockTable,
+                    block_table_stride=block_table_stride,
+                    batch_size=batch_size,
+                    kv_splits_rt=kv_splits_rt,
+                )
+                _conventional_bn64_body(ctx)
+
+            if const_expr(SPLITK):
+                # Splits >= s_rt are dead. Decided from block ids alone, before the sequence scan, Q, K/V loads
+                # or LDS setup, so a dead WG is one uniform branch. The body is an opaque closure so the
+                # runtime if lowers to scf.if with no carried state.
+                if bn64_logical_block(traits)[1] < kv_splits_rt:
+                    _live_body()
+            else:
+                _live_body()
 
     # Combine kernel: out = sum_s w_s * O_s / sum_s w_s * l_s, w_s = exp2(m_s - m_max).
     # One wave row of 32 lanes covers a (b, h, s) row, 4 contiguous cols/lane.
@@ -905,9 +916,12 @@ def build_flash_attn_dualwave_swp_fp8_module(
         ctx.init_workspace()
 
         combine = DualwaveSplitKCombineHelper(ctx)
-        m_s, l_s = combine.load_ml_rows()
-        m_max = combine.reduce_m_max(m_s)
-        acc, den = combine.accumulate_splits(m_s, l_s, m_max)
+        if const_expr(combine.token_mode):
+            m_max, acc, den = combine.combine_live_splits()
+        else:
+            m_s, l_s = combine.load_ml_rows()
+            m_max = combine.reduce_m_max(m_s)
+            acc, den = combine.accumulate_splits(m_s, l_s, m_max)
         if const_expr(RETURN_LSE):
             combine.store_lse(m_max, den)
         o_pack = combine.pack_output(acc, den)

@@ -893,6 +893,31 @@ def _dsl_select(cond, a, b):
     return cond.select(a, b)
 
 
+def bn64_logical_block(traits):
+    """Compact-grid (bx, by) after the optional XCD remap; by is the KV split. Pure SGPR math on block ids, so
+    the kernel entry can decide a dead split before any other setup."""
+    bx = fx.Int32(fx.block_idx.x)
+    by = fx.Int32(fx.block_idx.y)
+    if const_expr(traits.XCD_GROUP > 0):
+        # Workgroups sharing one (sequence, KV head) K/V are adjacent slots, Hkv logical ids apart, so the
+        # group is XCD_GROUP slots x all Hkv heads: XCD_GROUP slots of every head land on one XCD's L2.
+        # Dispatch linearises x fastest, then y (the KV split), so the XCD is (bx + by * gx) % 8; the
+        # remap runs on that linear id over all planes and decodes back, keeping the hardware-XCD premise
+        # true when gx is not a multiple of 8. A split thus may change plane, which only the split index
+        # (not the K/V range sharing) depends on.
+        gx = fx.Int32(gpu.grid_dim.x)
+        lin = bx + by * gx
+        lin = xcd_remap_linear(
+            lin,
+            gx * fx.Int32(gpu.grid_dim.y),
+            traits.XCD_GROUP * traits.NUM_HEADS_KV,
+            _dsl_select,
+        )
+        bx = lin % gx
+        by = lin // gx
+    return bx, by
+
+
 def _init_dualwave_thread_mapping(ctx):
     """Set block/wave/lane/head indices on a dualwave-style context.
 
@@ -902,24 +927,7 @@ def _init_dualwave_thread_mapping(ctx):
     compact = _bn64_compact_grid(traits)
     if const_expr(compact):
         # Grid x = Hkv * slot + KV head; init_sequence_lengths maps the slot to (sequence, q-block).
-        bx = fx.Int32(fx.block_idx.x)
-        if const_expr(traits.XCD_GROUP > 0):
-            # Workgroups sharing one (sequence, KV head) K/V are adjacent slots, Hkv logical ids apart, so the
-            # group is XCD_GROUP slots x all Hkv heads: XCD_GROUP slots of every head land on one XCD's L2.
-            # Dispatch linearises x fastest, then y (the KV split), so the XCD is (bx + by * gx) % 8; the
-            # remap runs on that linear id over all planes and decodes back, keeping the hardware-XCD premise
-            # true when gx is not a multiple of 8. A split thus may change plane, which only the split index
-            # (not the K/V range sharing) depends on.
-            gx = fx.Int32(gpu.grid_dim.x)
-            lin = bx + fx.Int32(fx.block_idx.y) * gx
-            lin = xcd_remap_linear(
-                lin,
-                gx * fx.Int32(gpu.grid_dim.y),
-                traits.XCD_GROUP * traits.NUM_HEADS_KV,
-                _dsl_select,
-            )
-            bx = lin % gx
-            ctx.xcd_by = lin // gx
+        bx, ctx.xcd_by = bn64_logical_block(traits)
         head_slot = fx.idx2crd(
             bx,
             fx.make_layout((traits.NUM_HEADS_KV, _UNBOUNDED), (1, traits.NUM_HEADS_KV)),
@@ -943,11 +951,9 @@ def _init_dualwave_thread_mapping(ctx):
     else:
         ctx.h_idx = fx.Int64(fx.block_idx.x)
         ctx.q_block_idx = fx.Int64(fx.block_idx.y)
-    if const_expr(traits.SPLITK and compact and traits.XCD_GROUP > 0):
+    if const_expr(traits.SPLITK and compact):
+        # The compact grid's (remapped) y axis is the KV split.
         ctx.split_idx = ctx.xcd_by
-    elif const_expr(traits.SPLITK and compact):
-        # The compact grid's y axis is the KV split.
-        ctx.split_idx = fx.Int32(fx.block_idx.y)
     elif const_expr(traits.SPLITK):
         ctx.bz_idx = fx.Int64(fx.block_idx.z)
         ctx.batch_idx = ctx.bz_idx // traits.NUM_KV_SPLITS
