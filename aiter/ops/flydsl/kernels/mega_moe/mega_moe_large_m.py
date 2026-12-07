@@ -3437,16 +3437,19 @@ def compile_mega_moe_stage1(
     # which is all a GEMM1 K-loop uses of it; the tile's C-shuffle overwrites them only after the barrier ending its
     # K-loop (no scale read after it), and the next tile stages them after the barrier ending the C-shuffle, the
     # barrier its A copies already need. A_scale keeps the GEMM2 scratch and class bytes and the control words.
+    # g2_skip_pad class bytes: one a claimed "m". With g2_u128 (not gated) the claims walk m-tiles (G2_CM
+    # m-blocks each), so half as many bytes; a gated rank may walk m-blocks and keeps one byte an m-block.
+    G2_CLASS_N = ceildiv(MAX_G2_M_BLOCKS, G2_CM) if G2_U128 and not G2_U128_GATE else MAX_G2_M_BLOCKS
     G1_AS_ROWS = sort_block_m + (G1_SHORT_ROWS if G1_FOLD else 0)
     G1_AS_OFF = 2 * G1_AS_ROWS * A_K_STEP_BYTES
     lds_max = get_lds_capacity_bytes(arch)
     G1_AS_POOL = lds_pool_bytes + n_scale_bytes + ctl_words * 4 > lds_max
     if G1_AS_POOL:
         lds_pool_bytes = max(lds_pool_bytes, G1_AS_OFF + n_scale_bytes)
-        ctl_byte_off = ceildiv(G2_CLASS_BYTE + (MAX_G2_M_BLOCKS if G2_SKIP_PAD else 0), 4) * 4
+        ctl_byte_off = ceildiv(G2_CLASS_BYTE + (G2_CLASS_N if G2_SKIP_PAD else 0), 4) * 4
     else:
         ctl_byte_off = n_scale_bytes
-        assert not G2_SKIP_PAD or G2_CLASS_BYTE + MAX_G2_M_BLOCKS <= n_scale_bytes
+        assert not G2_SKIP_PAD or G2_CLASS_BYTE + G2_CLASS_N <= n_scale_bytes
     a_scale_bytes = ctl_byte_off + ctl_words * 4
     if lds_pool_bytes + a_scale_bytes > lds_max:
         raise ValueError(f"large-input kernel LDS: pool {lds_pool_bytes} + A-scale {a_scale_bytes} B > {lds_max} B")

@@ -2739,6 +2739,20 @@ def _with_v4_pro_a8w4_g2_unit128(config: MegaMoEConfig) -> MegaMoEConfig:
     )
 
 
+def _with_k26_a8w4_g2_unit128(config: MegaMoEConfig) -> MegaMoEConfig:
+    """EP8 Kimi-K2.6 A8W4 large-input GEMM2: the V4-Pro A8W4 128-row GEMM2 units (unit128 with unit128_a_look).
+
+    Measured on gfx950 at bs = MTPR (8 ranks; uniform, zipf 1.0 and hot-expert routing, 3 rounds; outputs unchanged
+    bit for bit) against the 64-row units: 0.937x at MTPR 8192, 0.921x at 16384 and 0.914x at 32768, where skip_pad
+    now fits too (class bytes per m-tile: 148,740 B of LDS; one byte an m-block overflowed the 163,840 B).
+    khalf_pipe on top measured 0.919x at 16384 (no gain).
+    """
+    return replace(
+        config,
+        fused_stage2=replace(config.fused_stage2, unit128=1, unit128_a_look=1),
+    )
+
+
 def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP4 MiniMax-M3.1 small-input kernel (32 experts per rank, top-4), measured on gfx950 with captured routing:
     the EP4 DeepSeek-V4.1-Flash tune (_tune_v41_flash_ep4_small), both quants, with a BF16 combine wire at any
@@ -2789,13 +2803,10 @@ def _fused_config(
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_g2_unit128(_with_v4_pro_a8w4_gemm_pipe(config))
-            if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
-                # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
-                # give more m-blocks than those bytes hold.
-                config = replace(
-                    config,
-                    fused_stage2=replace(config.fused_stage2, skip_pad=False),
-                )
+            if layout == K26_EP8_LAYOUT:
+                # skip_pad keeps one byte a claimed GEMM2 "m" in the A-scale LDS bytes. With unit128 the claims
+                # walk m-tiles (half the m-blocks), so the top-8 routes at MTPR 32768 fit too.
+                config = _with_k26_a8w4_g2_unit128(config)
             return config
         if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
             # A8W4 at MTPR 32768: the A4W4 tune (indexed payload) with the xcd_n schedule of the smaller MTPRs.
