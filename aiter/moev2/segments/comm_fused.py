@@ -311,7 +311,8 @@ class CommFusedStage2(Segment):
     free in legacy, so neither has the segment. `abort()` of a set it created drops it
     and records its group and geometry: the build may have failed on some ranks only,
     which keep no set while the others keep theirs in that cache, so building it again
-    would hang; a later `prepare` of them raises on every rank instead (todo 2.44).
+    would hang; a later engine's `check_context` refuses them on every rank instead
+    (todo 2.44).
     `workspace_bytes()` is the packed symmetric arena of a set still to be made (nothing
     for one that exists); each runner's device buffers (its output, a Window runner's
     routes) are not counted.
@@ -361,7 +362,7 @@ class CommFusedStage2(Segment):
 
         return MemoryNeed(symmetric=runner_arena_bytes(self.configs))
 
-    def prepare(self, ctx) -> None:
+    def check_context(self, ctx) -> None:
         if self.runners is not None:
             if self.shape is not None and self.runners.tp_group is not ctx.comm:
                 raise ValueError(
@@ -385,14 +386,18 @@ class CommFusedStage2(Segment):
                 "was aborted in this process, and legacy cannot free or rebuild it; "
                 "restart the process"
             )
+
+    def prepare(self, ctx) -> None:
+        if self.runners is not None:
+            return
         from aiter.ops.flydsl.comm_fused_moe_host import (
             create_flydsl_comm_fused_runners,
         )
 
         s = self.shape
-        self._comm = comm
+        self._comm = ctx.comm
         self.runners = create_flydsl_comm_fused_runners(
-            tp_group=comm,
+            tp_group=ctx.comm,
             model_dim=s.model_dim,
             inter_dim=s.inter_dim,
             experts=s.experts,

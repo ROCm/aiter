@@ -485,6 +485,7 @@ def test_segment_lifecycle(monkeypatch):
     configs = {1: _Config(1, 1)}
     adopted = stage2_rs.CommFusedStage2.adopt(SimpleNamespace(configs=configs))
     assert adopted.workspace_bytes() == MemoryNeed()
+    adopted.check_context(None)
     adopted.prepare(None)  # allocated by its creator
 
     monkeypatch.setattr(host, "runner_arena_bytes", lambda c: 4096 * len(c))
@@ -501,6 +502,7 @@ def test_segment_lifecycle(monkeypatch):
         lambda **kw: made.append(kw)
         or SimpleNamespace(configs=configs, tp_group=kw["tp_group"]),
     )
+    created.check_context(ctx)
     created.prepare(ctx)
     assert made == [
         {
@@ -514,23 +516,25 @@ def test_segment_lifecycle(monkeypatch):
         }
     ]
     assert created.workspace_bytes() == MemoryNeed()
+    created.check_context(ctx)
     created.prepare(ctx)  # a second engine on the group shares the set
     assert len(made) == 1
     other = engine_mod.EngineContext(SimpleNamespace(cpu_group=2), 0, 2, None, None)
     with pytest.raises(ValueError, match="another TP group"):
-        created.prepare(other)
+        created.check_context(other)
     torch_group = engine_mod.EngineContext(object(), 0, 2, None, None)
     with pytest.raises(ValueError, match="GroupCoordinator"):
-        stage2_rs.CommFusedStage2(configs, shape=shape).prepare(torch_group)
+        stage2_rs.CommFusedStage2(configs, shape=shape).check_context(torch_group)
     wrong_tp = engine_mod.EngineContext(SimpleNamespace(cpu_group=1), 0, 4, None, None)
     with pytest.raises(ValueError, match="TP2"):
-        stage2_rs.CommFusedStage2(configs, shape=shape).prepare(wrong_tp)
+        stage2_rs.CommFusedStage2(configs, shape=shape).check_context(wrong_tp)
+    assert len(made) == 1
 
 
 def test_an_aborted_set_is_not_built_again(monkeypatch):
     """The engine aborts the segment on every rank after a failed prepare, where the
-    set was built and where it was not; a later prepare of that group and geometry
-    then raises on every rank instead of building on some of them."""
+    set was built and where it was not; a later engine's `check_context` then refuses
+    that group and geometry on every rank instead of building on some of them."""
     from aiter.ops.flydsl import comm_fused_moe_host as host
 
     monkeypatch.setattr(stage2_rs, "_ABORTED", [])
@@ -562,15 +566,18 @@ def test_an_aborted_set_is_not_built_again(monkeypatch):
     assert built.runners is None
     for segment in (built, not_built, stage2_rs.CommFusedStage2(configs, shape=shape)):
         with pytest.raises(RuntimeError, match="restart the process"):
-            segment.prepare(ctx)
+            segment.check_context(ctx)
     assert len(made) == 2
     other = engine_mod.EngineContext(SimpleNamespace(cpu_group=2), 0, 2, None, None)
-    stage2_rs.CommFusedStage2(configs, shape=shape).prepare(other)
+    fresh = stage2_rs.CommFusedStage2(configs, shape=shape)
+    fresh.check_context(other)
+    fresh.prepare(other)
     assert len(made) == 3
     runners = SimpleNamespace(configs=configs)
     adopted = stage2_rs.CommFusedStage2.adopt(runners)
     adopted.abort()  # the runtime's set: neither dropped nor recorded
     assert adopted.runners is runners
+    adopted.check_context(ctx)
     adopted.prepare(ctx)
 
 
@@ -578,10 +585,16 @@ def test_an_aborted_set_is_not_built_again(monkeypatch):
 
 
 def _template(
-    monkeypatch, configs, side_inputs=("shared_partial",), options=(), claimed=True
+    monkeypatch,
+    configs,
+    side_inputs=("shared_partial",),
+    options=(),
+    claimed=True,
+    segment=None,
 ):
-    """A template over stub runners and a stub a8w4 dispatch; `claimed`: the a8w4
-    claim passes (else it is the real one, which these meta weights fail)."""
+    """A template over stub runners (or `segment`) and a stub a8w4 dispatch;
+    `claimed`: the a8w4 claim passes (else it is the real one, which these meta
+    weights fail)."""
     from aiter import dtypes
 
     resolved = []
@@ -595,7 +608,8 @@ def _template(
             return SimpleNamespace(metadata={"m": m}, plan=_local_plan())
 
     monkeypatch.setattr(comm_fused.a8w4, "LOCAL", _Local())
-    segment = stage2_rs.CommFusedStage2.adopt(_Runners(configs, []))
+    if segment is None:
+        segment = stage2_rs.CommFusedStage2.adopt(_Runners(configs, []))
     monkeypatch.setattr(
         stage2_rs.CommFusedStage2, "for_shape", classmethod(lambda cls, s: segment)
     )
@@ -685,6 +699,30 @@ def test_engine_supports_reports_unserved_counts(monkeypatch):
     supported = [eng.supports(t) for t in (1, 2, 3, 4, 5, 8, 9)]
     assert supported == [True, True, True, True, False, False, False]
     assert "not served" in eng.explain()
+
+
+def test_engine_refuses_a_raw_group_before_building(monkeypatch):
+    """The runner set refuses a context in the engine's preflight, where a refusal on
+    one rank raises on all of them, so no rank enters the collective build."""
+    from aiter.ops.flydsl import comm_fused_moe_host as host
+
+    made, sized = [], []
+    monkeypatch.setattr(
+        host, "create_flydsl_comm_fused_runners", lambda **kw: made.append(kw)
+    )
+    monkeypatch.setattr(host, "runner_arena_bytes", lambda c: sized.append(c) or 0)
+    configs = {1: _Config(1, 1)}
+    shape = SimpleNamespace(
+        tp=1, model_dim=8, inter_dim=4, experts=8, topk=2, comm="rs", add_shared=False
+    )
+    segment = stage2_rs.CommFusedStage2(configs, shape=shape)
+    template, _, _ = _template(monkeypatch, configs, segment=segment)
+    ctx = engine_mod.EngineContext(object(), 0, 1, None, None)
+    parallel = SimpleNamespace(world_size=1, input_replication=1)
+    eng = engine_mod.MoeEngine(template, ctx, parallel, 1, 0)
+    with pytest.raises(ValueError, match="GroupCoordinator"):
+        eng.prepare()
+    assert made == sized == [] and segment.runners is None
 
 
 def test_engine_refuses_unequal_counts_on_every_rank(monkeypatch):
