@@ -35,7 +35,9 @@ for:
      the replay left in FlyDSL's own cache: every process traces it, and
      compiles nothing (a kernel still to be converted to the AOT cache);
    * ``unreached``: it requests no entry (another backend serves it);
-   * ``refused``: the runtime refuses the call (``NotImplementedError``);
+   * ``refused``: the runtime does not take the call (``NotImplementedError``,
+     or a ``ValueError`` for choices it does not take together: a weight
+     layout probed here that the activation has no kernel for);
    * ``error``: anything else.
 
 Exit status 1 if a selection loses a row, a replay fails, or a call is a
@@ -276,7 +278,7 @@ def _probe(csv_path, arch: str, cu: int, only: list, activation: str, out) -> No
                         verdict = "unreached"
                     elif missing:
                         verdict, detail = "miss", " ".join(missing)
-                except NotImplementedError as error:
+                except (NotImplementedError, ValueError) as error:
                     verdict, detail = "refused", str(error)[:200]
                 except Exception as error:  # noqa: BLE001  a verdict, not a crash
                     verdict = "error"
