@@ -761,6 +761,15 @@ def parse_mxfp8_32_wmma_kernel_name(name: str):
     )
 
 
+def mxfp8_32_with_a_scale_preshuffled(name: str) -> str:
+    """``name`` with the preshuffled-A-scale option where the name grammar
+    (``MX32_NAME_SUFFIX_RE``) puts it: before a trailing ``_pd<k>``."""
+    if re.search(r"_aspre(_pd\d+)?$", name):
+        return name
+    pd = re.search(r"_pd\d+$", name)
+    return f"{name[: pd.start()]}_aspre{pd.group(0)}" if pd else f"{name}_aspre"
+
+
 def mxfp8_32_k_pipe_ok(cfg: dict) -> bool:
     """A ``_pd`` (k_pipe) name: the direct kernel's row path, at most tile_k/128 deep."""
     wm = cfg["tile_m"] // cfg["m_warp"] // 16

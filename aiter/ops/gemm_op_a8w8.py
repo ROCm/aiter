@@ -3549,6 +3549,7 @@ def gemm_a8w8_mxfp8_bpreshuffle(
 
         return run_gemm_a8w8_mxfp8(XQ, WQ, x_scale, w_scale, Y, kernel_name)
     from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+        mxfp8_32_with_a_scale_preshuffled,
         parse_mxfp8_32_wmma_kernel_name,
         run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
     )
@@ -3597,6 +3598,10 @@ def gemm_a8w8_mxfp8_bpreshuffle(
         x_scale,
         w_scale,
         Y,
-        kernel_name + ("_aspre" if a_scale_preshuffled else ""),
+        (
+            mxfp8_32_with_a_scale_preshuffled(kernel_name)
+            if a_scale_preshuffled
+            else kernel_name
+        ),
         a_scale_preshuffled=a_scale_preshuffled,
     )

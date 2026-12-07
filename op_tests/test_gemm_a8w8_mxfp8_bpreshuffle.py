@@ -316,6 +316,22 @@ def test_gfx1250_bmm_row_dispatch(m=16, n=32, k=128):
         ("direct", True, "dk_aspre"),
     ], calls
     aiter.logger.info("gfx1250 B=1 runner row dispatch: OK")
+    # A tuned name with a k pipe (DSV4 M=32 N=7168 K=16384) takes the
+    # preshuffled-A-scale option where the name grammar puts it.
+    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+        mxfp8_32_with_a_scale_preshuffled,
+        parse_mxfp8_32_wmma_kernel_name,
+    )
+
+    for base in (
+        "flydsl_mxfp8_32_bpreshuffle_wmma_t32x32x1024_mw2_nw2_nb4_sk1_cm1_cn1_pd2",
+        "flydsl_mxfp8_32_bpreshuffle_wmma_t32x32x1024_mw2_nw2_nb4_sk1_cm1_cn1",
+    ):
+        name = mxfp8_32_with_a_scale_preshuffled(base)
+        cfg = parse_mxfp8_32_wmma_kernel_name(name)
+        assert cfg is not None and cfg["a_scale_preshuffled"], name
+        assert cfg["k_pipe"] == parse_mxfp8_32_wmma_kernel_name(base)["k_pipe"]
+        assert mxfp8_32_with_a_scale_preshuffled(name) == name
 
 
 @benchmark()
