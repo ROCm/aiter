@@ -425,7 +425,7 @@ def build_gemm_a8w4_tdm_task(
     # those groups only; the rest keep their zero accumulators.
     MMA_WM = int(mma_m_groups) or wmma_m_rep
     assert (
-        (wmma_m_rep + 1) // 2 < MMA_WM <= wmma_m_rep
+        not mma_m_groups or (wmma_m_rep + 1) // 2 < MMA_WM <= wmma_m_rep
     ), f"mma_m_groups={mma_m_groups} must exceed half of {wmma_m_rep} row groups"
     assert m_warp == 1 or MMA_WM == wmma_m_rep, "mma_m_groups needs m_warp=1"
     # The row groups of the mainloop being traced.
