@@ -102,6 +102,70 @@ def _packed_kv_splits(
     return max(1, min(_SPLIT_S_MAX, s))
 
 
+# Per-tile split policy (CPU mirror of the planned device-side rule; not wired into dispatch). Each q tile j of a
+# sequence gets its own S from c = its causal KV tile count and tot = the batch's total tile cost. F and TMIN are
+# provisional, fitted on 21 rows; stage 4 refits them.
+_SPLIT_TILE_F = 1536.0
+_SPLIT_TILE_TMIN = 16
+
+
+def _split_tile_cost_exact(q_lens, kv_lens, bq, hkv) -> int:
+    # Per-tile cost = min(ceil((c + (j+1)*bq)/64), ceil(kv/64)), as init_tile_bounds computes it
+    # (causal_end = q_start + BLOCK_M//G + delta, clamped by the KV tile count). With kv = c + q this equals
+    # ceil((c + min((j+1)*bq, q))/64).
+    total = 0
+    for q, kv in zip(q_lens, kv_lens):
+        c = kv - q
+        for j in range(-(-q // bq)):
+            total += min(-(-(c + (j + 1) * bq) // _PAGE_SIZE), -(-kv // _PAGE_SIZE))
+    return total * hkv
+
+
+def _split_tile_cost_total(q_lens, kv_lens, bq, hkv) -> float:
+    # Closed form of the exact sum with the per-tile ceil replaced by +0.5 on average.
+    total = 0.0
+    for q, kv in zip(q_lens, kv_lens):
+        c = kv - q
+        nb = -(-q // bq)
+        total += (
+            nb * (c / 64 + 0.5) + bq * nb * (nb - 1) / 128 + (q - bq * (nb - 1)) / 64
+        )
+    return total * hkv
+
+
+def _split_scap(
+    max_seqlen_k: int, tmin: int = _SPLIT_TILE_TMIN, tmax: int = _SPLIT_MAX_TILES
+) -> int:
+    tiles_max = -(-max_seqlen_k // _PAGE_SIZE)
+    x = max(tiles_max / tmin, tiles_max / tmax)
+    if x <= 0:
+        return 1
+    s = 2 ** math.floor(math.log2(x) + _SPLIT_ROUND_BIAS)
+    s = max(1, min(_SPLIT_S_MAX, s))
+    return s if s >= 2 else 1
+
+
+def _split_tile_s(
+    c,
+    tot,
+    s_cap: int,
+    F: float = _SPLIT_TILE_F,
+    tmin: int = _SPLIT_TILE_TMIN,
+    tmax: int = _SPLIT_MAX_TILES,
+) -> int:
+    # Division- and log-free, as the device evaluates it: x = max(min(F*c/tot, c/tmin), c/tmax) is compared
+    # against 2**(k-0.35) by cross-multiplication
+    # (floor(log2 x + 0.35) >= k <=> x >= 2**k / 2**0.35); e counts the thresholds k = 1..4 reached.
+    bias = 2.0**_SPLIT_ROUND_BIAS
+    e = 0
+    for k in range(1, 5):
+        t = (2.0**k) / bias
+        # max(min(a, b), m) >= t <=> (a >= t or m >= t) and (b >= t or m >= t)
+        ge = (F * c >= t * tot or c >= t * tmax) and (c >= t * tmin or c >= t * tmax)
+        e += 1 if ge else 0
+    return min(1 << e, max(1, min(_SPLIT_S_MAX, s_cap)))
+
+
 def _cap_splits_for_workspace(
     splits: int, total_q: int, num_q_heads: int, head_dim: int
 ) -> int:
