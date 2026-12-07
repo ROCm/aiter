@@ -115,6 +115,8 @@ void opus_gemm_a4w4_k_grouped_launch(
   AITER_CHECK(seg_len <= 0 || seg_len % ALIGN == 0, entry, ": seg_len=", seg_len, " must be a multiple of ", ALIGN);
   constexpr int NO_SPLIT = INT_MAX / ALIGN * ALIGN;
   const int seg = seg_len > 0 ? seg_len : NO_SPLIT;
+  // R < NO_SPLIT: an unsplit launch has no full segment (full_items 0, the workspace of 4 G entries).
+  AITER_CHECK(R < NO_SPLIT, entry, ": R=", R, " must be under ", NO_SPLIT, " rows");
   // A segment is addressed with 32-bit byte offsets: at most max_rows rows (the plan kernel traps past it).
   const int64_t max_rows = INT_MAX / std::max(lda, ldb) - 128;
   AITER_CHECK(R <= INT_MAX && max_rows >= ALIGN && ldc * 256 * 4 <= INT_MAX &&
@@ -125,7 +127,11 @@ void opus_gemm_a4w4_k_grouped_launch(
   const int64_t full_items = R / seg;
   const int64_t turn_count = full_items > 0 ? G * tiles : 0;
   const int64_t items = full_items + G;
-  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX && full_items < 65536, entry, ": grid too large");
+  // items <= INT_MAX / 4: the table has 4 ints per item. full_items < 65535: an entry packs a segment's index and
+  // its group's segment count (<= full_items + 1) in 16 bits each.
+  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX && items <= INT_MAX / 4, entry, ": grid too large");
+  AITER_CHECK(full_items < 65535, entry, ": seg_len=", seg_len, " splits R=", R, " into ", full_items,
+              " segments, at most 65534");
   AITER_CHECK(workspace.size(0) >= 4 * items + turn_count, entry, ": workspace needs ",
               4 * items + turn_count, " int32 entries, got ", workspace.size(0));
 

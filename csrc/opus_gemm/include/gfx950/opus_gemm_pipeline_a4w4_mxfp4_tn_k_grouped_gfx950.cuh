@@ -28,13 +28,17 @@ struct tile_t {
 template<class T, class K>
 __device__ inline tile_t k_grouped_tile(const K& kargs, int slot) {
     const int tiles_m = ceil_div(kargs.m, T::B_M);
-    const int* const e = kargs.table + 4 * (slot / tiles_m);
+    const int* const e = kargs.table + 4ll * (slot / tiles_m);
     const int group = e[0], rows = e[2];
     if (group < 0 || (rows == 0 && !kargs.write_empty)) return {-1, 0};   // empty: C_g = src_g (or 0)
-    return {(slot % tiles_m) * T::B_M, group, e[1], rows, e[3] & 0xffff, e[3] >> 16};
+    const unsigned segs = static_cast<unsigned>(e[3]);   // unsigned: nseg takes all of the high 16 bits
+    return {(slot % tiles_m) * T::B_M, group, e[1], rows, static_cast<int>(segs & 0xffff),
+            static_cast<int>(segs >> 16)};
 }
 
 // Plan (one workgroup): table = the full seg_len segments, then each group's remainder; zeroes the turn counters.
+// A layout outside the contract (a group past row R) traps. opus::sync_threads() is a bare s_barrier: every LDS
+// write / read waits (lgkmcnt) before it.
 __device__ inline void k_grouped_plan_body(const opus_gemm_a4w4_k_grouped_plan_kargs_gfx950& k) {
     constexpr int NT = OPUS_A4W4_K_GROUPED_PLAN_THREADS;
     constexpr int ALIGN = OPUS_A4W4_K_GROUPED_ALIGN;
@@ -42,12 +46,16 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a4w4_k_grouped_plan_k
     const int tid = opus::thread_id_x();
     auto entry = [&](int i, int group, int row0, int rows, int seg, int nseg) {
         const int in = row0 < k.rows ? k.rows - row0 : 0;   // never past row R
-        int* const e = k.table + 4 * i;
+        int* const e = k.table + 4ll * i;
         e[0] = group;
         e[1] = row0;
         e[2] = rows < in ? rows : in;
         if (e[2] > k.max_rows) __builtin_trap();   // a segment past the 32-bit offsets: fail loudly
-        e[3] = seg | (nseg << 16);
+        e[3] = static_cast<int>(static_cast<unsigned>(seg) | (static_cast<unsigned>(nseg) << 16));
+    };
+    auto sync = [] {
+        opus::s_waitcnt_lgkmcnt(opus::number<0>{});
+        opus::sync_threads();
     };
     int off = 0, full = 0;   // rows / full segments of the previous chunks of NT groups
     for (int base = 0; base < k.groups; base += NT) {
@@ -59,32 +67,40 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a4w4_k_grouped_plan_k
         for (int d = 1; d < NT; d <<= 1) {
             s_rows[tid] = sum_rows;
             s_full[tid] = sum_full;
-            opus::sync_threads();
+            sync();
             if (tid >= d) {
                 sum_rows += s_rows[tid - d];
                 sum_full += s_full[tid - d];
             }
-            opus::sync_threads();
+            sync();
         }
         if (g < k.groups) {
             const int off_g = off + sum_rows - padded, full_g = full + sum_full - f;
-            const int rem = rows - f * k.seg_len;
-            const int nseg = f + (rem > 0 || rows == 0 ? 1 : 0);
-            for (int s = 0; s < f && full_g + s < k.full_items; ++s)
+            // A group past row R would lose rows: fail loudly. size > R is tested on its own (rows is clamped
+            // to R); the first such group sees no wrapped sum (the groups before it end by row R).
+            const unsigned end_g = static_cast<unsigned>(off_g) + static_cast<unsigned>(padded);
+            if (size > k.rows || end_g > static_cast<unsigned>(k.rows)) __builtin_trap();
+            // The table stays in range all the same: a group keeps the `kept` full segments that have a slot, the
+            // rest joins its remainder (cut at row R by entry), so its segments are numbered 0 .. nseg - 1.
+            const int room = k.full_items - full_g;
+            const int kept = f < room ? f : room > 0 ? room : 0;
+            const int rem = rows - kept * k.seg_len;
+            const int nseg = kept + (rem > 0 || rows == 0 ? 1 : 0);
+            for (int s = 0; s < kept; ++s)
                 entry(full_g + s, g, off_g + s * k.seg_len, k.seg_len, s, nseg);
-            entry(k.full_items + g, rem > 0 || rows == 0 ? g : -1, off_g + f * k.seg_len, rem, f, nseg);
+            entry(k.full_items + g, rem > 0 || rows == 0 ? g : -1, off_g + kept * k.seg_len, rem, kept, nseg);
         }
         if (tid == NT - 1) {
             s_rows[0] = sum_rows;
             s_full[0] = sum_full;
         }
-        opus::sync_threads();
+        sync();
         off += s_rows[0];
         full += s_full[0];
-        opus::sync_threads();
+        sync();
     }
     for (int i = full + tid; i < k.full_items; i += NT)
-        k.table[4 * i] = -1;
+        k.table[4ll * i] = -1;
     for (int i = tid; i < k.turn_count; i += NT)
         k.turn[i] = 0;
 }

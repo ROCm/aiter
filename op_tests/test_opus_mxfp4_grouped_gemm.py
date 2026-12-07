@@ -7,6 +7,8 @@
 a [R, M/2] / b [R, N/2] fp4x2 by rows, E8M0 scales 32x1 along the rows, d [G, M, N] fp32
 (aiter.ops.opus.k_grouped_mxfp4_gemm_tn_contiguous). The reference is fp64 torch on the dequantized operands,
 so the tolerance is the fp32 accumulation of the kernel, not a quantization error.
+Before the timed shapes: small shapes against the reference, a group of 32768 segments, the launcher's
+rejections, the trap on an unchecked layout past the rows (child processes), and FakeTensor / meta tracing.
 
 Usage:
     python3 op_tests/test_opus_mxfp4_grouped_gemm.py
@@ -17,6 +19,10 @@ Usage:
 
 import argparse
 import itertools
+import os
+import resource
+import subprocess
+import sys
 
 import pandas as pd
 import torch
@@ -277,6 +283,113 @@ def test_small_shapes(kid=None):
     )
 
 
+def test_many_segments(kid=None):
+    """A group of 32768 segments (seg_len 128): a table entry packs the segment's index and the group's segment
+    count in 16 bits each, unsigned. Checked on 2 columns of every MFMA fragment."""
+    counts = torch.tensor([32767 * GROUP_ALIGN + 1, 5], dtype=torch.int64, device="cpu")
+    for src in SRCS:
+        check_case(2, 256, 256, counts, src, seg_len=GROUP_ALIGN, per_block=2, kid=kid)
+    aiter.logger.info("k_grouped_mxfp4 kid %s: a group of 32768 segments", kid)
+
+
+def layout_operands(rows, groups, dev="cuda", m=256, n=256):
+    """Zero operands of R = rows for the layout checks: a, a_scale, b, b_scale, d."""
+
+    def u8(*shape):
+        return torch.zeros(*shape, dtype=torch.uint8, device=dev)
+
+    d = torch.zeros((groups, m, n), dtype=dtypes.fp32, device=dev)
+    return (
+        u8(rows, m // 2),
+        u8(rows // SCALE_ROWS, m),
+        u8(rows, n // 2),
+        u8(rows // SCALE_ROWS, n),
+        d,
+    )
+
+
+# A grouped_layout past the rows of a / b, unchecked: (rows per group, R, seg_len). The plan kernel traps, which
+# fails the process, so every case runs in a child process (this file with --trap-case); "valid" is the control.
+TRAP_CASES = {
+    "valid": ([256, 128], 384, 128),
+    "group_past_r": ([129], 128, None),
+    "group_past_r_split": ([513], 512, 128),
+    "padded_sum_past_r": ([100, 100], 128, None),
+    "sum_past_r_split": ([256, 257], 384, 128),  # its last full segment has no slot
+}
+
+
+def run_trap_case(case):
+    """One unchecked launch of a trap case (the child process of test_layout_traps)."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    layout, rows, seg_len = TRAP_CASES[case]
+    a, sa, b, sb, d = layout_operands(rows, len(layout))
+    k_grouped_mxfp4_gemm_tn_contiguous(
+        a, sa, b, sb, d, torch.tensor(layout, dtype=torch.int32), seg_len=seg_len
+    )
+    torch.cuda.synchronize()
+
+
+def test_layout_traps():
+    """Without check_layout a layout past the rows fails the process (the plan kernel traps: the runtime aborts,
+    or the next launch raises a HIP launch failure) instead of dropping rows or waiting forever; a legal layout
+    returns. check_layout=True raises ValueError for the same layouts before any launch.
+    """
+    for case, (layout, rows, seg_len) in TRAP_CASES.items():
+        child = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--trap-case", case],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=600,  # a launch that never returns fails here
+        )
+        if case == "valid":
+            assert child.returncode == 0, f"{case}: {child.stderr[-2000:]}"
+        else:
+            trapped = (
+                "HSA_STATUS_ERROR_EXCEPTION" in child.stderr
+                or "launch failure" in child.stderr
+            )
+            assert (
+                child.returncode != 0 and trapped
+            ), f"{case}: exit {child.returncode}, no trap: {child.stderr[-2000:]}"
+        a, sa, b, sb, d = layout_operands(rows, len(layout))
+        args = (a, sa, b, sb, d, torch.tensor(layout, dtype=torch.int32))
+        try:
+            k_grouped_mxfp4_gemm_tn_contiguous(
+                *args, seg_len=seg_len, check_layout=True
+            )
+            checked = True
+        except ValueError:
+            checked = False
+        assert checked == (case == "valid"), f"{case}: check_layout"
+    aiter.logger.info(
+        "k_grouped_mxfp4: a layout past the rows traps (%d cases)", len(TRAP_CASES) - 1
+    )
+
+
+def test_traced():
+    """FakeTensor (torch.compile's tracing) and meta tensors go through the API: no device is selected or read
+    back (check_layout included), nothing is launched."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    def call_all(dev):
+        for check_layout, seg_len in itertools.product((False, True), (None, 0, 128)):
+            a, sa, b, sb, d = layout_operands(1024, 2, dev)
+            layout = torch.empty(2, dtype=torch.int32, device=dev)
+            k_grouped_mxfp4_gemm_tn_contiguous(
+                a, sa, b, sb, d, layout, seg_len=seg_len, check_layout=check_layout
+            )
+            k_grouped_mxfp4_gemm_tn_contiguous(
+                a, sa, b, sb, d, layout, c=d, seg_len=seg_len, check_layout=check_layout
+            )
+
+    with FakeTensorMode():
+        call_all("cuda")
+    call_all("meta")
+    aiter.logger.info("k_grouped_mxfp4 under FakeTensor / meta tracing: passed")
+
+
 def test_api_rejects_bad_inputs():
     counts = torch.tensor([128], dtype=torch.int64, device="cpu")
     _, a, sa = make_operand(counts, 256, 1)
@@ -305,6 +418,14 @@ def test_api_rejects_bad_inputs():
         except (RuntimeError, ValueError):
             continue
         raise AssertionError(f"k_grouped_mxfp4 accepted {what}")
+    # 65535 full segments: one more than a table entry's 16 bits count
+    args = (*layout_operands(65535 * GROUP_ALIGN, 1), layout)
+    try:
+        k_grouped_mxfp4_gemm_tn_contiguous(*args, seg_len=GROUP_ALIGN)
+    except RuntimeError as e:
+        assert "at most 65534" in str(e), e
+    else:
+        raise AssertionError("k_grouped_mxfp4 accepted 65535 full segments")
 
 
 def main():
@@ -351,11 +472,20 @@ def main():
         default=sorted(a4w4_k_grouped_kids),
         help="kernels to run (default: every kid whose image is built)",
     )
+    parser.add_argument(
+        "--trap-case", choices=list(TRAP_CASES), default=None, help=argparse.SUPPRESS
+    )
     args = parser.parse_args()
+    if args.trap_case is not None:
+        run_trap_case(args.trap_case)
+        return
 
     test_api_rejects_bad_inputs()
+    test_traced()
+    test_layout_traps()
     for kid in args.kid:
         test_small_shapes(kid)
+        test_many_segments(kid)
     df = [
         test_k_grouped_mxfp4(kid, g, m, n, k, dist, src)
         for g, (m, n, k), dist, src, kid in itertools.product(

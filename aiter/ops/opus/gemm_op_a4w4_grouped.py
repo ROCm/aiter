@@ -21,6 +21,10 @@ Operands as a training step produces them, nothing shuffled:
 The rows of a group past its count (the padding up to 128) are not read: they contribute nothing whatever they
 hold. A group without rows gets d[g] = c[g] (0 without c). Long groups are split into segments of seg_len rows
 that add into d in order, so the result does not depend on the launch.
+
+A grouped_layout that runs past the R rows of a / b (a group over R rows, or the padded groups together) is
+outside the contract: check_layout=True raises ValueError for it; unchecked, the plan kernel traps (the device
+aborts the process) rather than drop rows.
 """
 
 import functools
@@ -100,6 +104,24 @@ def _opus_gemm_a4w4_k_grouped_launch_raw(
 ) -> torch.Tensor: ...
 
 
+def _traced(t: torch.Tensor) -> bool:
+    """torch.compile / FakeTensor / meta tracing: the op records its call, no kernel runs."""
+    return (
+        torch.compiler.is_compiling()
+        or t.is_meta
+        or getattr(t, "fake_mode", None) is not None
+    )
+
+
+def _run_on_device_of(t: torch.Tensor, op, *args) -> None:
+    """op(*args) with the device of t current (the launcher uses its current stream)."""
+    if _traced(t):
+        op(*args)
+        return
+    with torch.cuda.device(t.device):
+        op(*args)
+
+
 def _k_kid() -> int:
     """The K-grouped kid (256 x 256 tiles)."""
     if not a4w4_k_grouped_kids:
@@ -149,14 +171,17 @@ def k_grouped_mxfp4_gemm_tn_contiguous(
     rounded up to 128 rows, so sum(ceil(grouped_layout / 128) * 128) <= R.
     c: source, or d itself (in-place +=).
     seg_len: split long groups (default from the shape; 0: no split); segments add in order (deterministic).
-    check_layout: True verifies grouped_layout on the host (one device-to-host sync; ValueError).
+    check_layout: True raises ValueError for a layout that runs past the rows of a / b or has an unsplit group
+    over the kernel's 32-bit offsets. It reads grouped_layout on the host (one device-to-host sync), so it is
+    off by default; unchecked, such a layout traps in the plan kernel (the device aborts the process).
     """
     if kid is None:
         kid = _k_kid()
     k = a4w4_k_grouped_kids[kid]
-    _, cu_num = _device_arch_and_cu(a.device)
+    # a meta tensor has no device to query (and launches nothing): any plan does
+    cu_num = 1 if a.device.type == "meta" else _device_arch_and_cu(a.device)[1]
     rows, groups = a.shape[0], d.shape[0]
-    ld = max(a.stride(0), b.stride(0), 1)
+    ld = max(a.stride(0), b.stride(0), 1) if a.dim() == b.dim() == 2 else 1
     plan_seg, ws_numel = _seg_plan(
         k.B_M, k.B_N, cu_num, rows, groups, d.shape[1], d.shape[2], ld
     )
@@ -166,12 +191,22 @@ def k_grouped_mxfp4_gemm_tn_contiguous(
         tiles = (d.shape[1] // k.B_M) * (d.shape[2] // k.B_N)
         full = rows // seg_len if seg_len > 0 else 0
         ws_numel = 4 * (full + groups) + (groups * tiles if full else 0)
-    if check_layout:
+    if check_layout and not _traced(grouped_layout):
         _check_k_grouped_layout(
             grouped_layout, rows, (2**31 - 1) // ld - 128, seg_len > 0
         )
     workspace = torch.empty(ws_numel, dtype=torch.int32, device=a.device)
-    with torch.cuda.device(a.device):
-        _opus_gemm_a4w4_k_grouped_launch_raw(
-            a, b, d, a_scale, b_scale, grouped_layout, c, workspace, kid, seg_len
-        )
+    _run_on_device_of(
+        a,
+        _opus_gemm_a4w4_k_grouped_launch_raw,
+        a,
+        b,
+        d,
+        a_scale,
+        b_scale,
+        grouped_layout,
+        c,
+        workspace,
+        kid,
+        seg_len,
+    )

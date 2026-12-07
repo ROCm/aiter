@@ -7,11 +7,11 @@
     "-DOPUS_ENABLE_RUNTIME_QUERY=0"
   ],
   "device_clang": "clang version 24.0.0git (https://github.com/yuyzhang512/llvm-project.git 49c41889681640665400cb01c9fbb4c0a024cde4)",
-  "hip_clang_path": "/root/llvm-project/build/bin",
+  "hip_clang_path": "/home/yanfang/llvm-build-amdgpu-pin-op-dst/bin",
   "hipcc": "/opt/rocm/bin/hipcc",
   "kernels": [
     {
-      "co_sha256": "8e22bac69f8d4ff4f543d321d7f37c06bdd0331bfa253f8685aa2ab497174ad6",
+      "co_sha256": "c0a698e947dddd20087402b4201f5f919b6c5b5b7edf2d053e37beed98220b3e",
       "device_flags": [
         "-ffast-math",
         "-fno-gpu-rdc",
