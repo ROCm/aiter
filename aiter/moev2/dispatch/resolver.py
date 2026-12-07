@@ -140,7 +140,7 @@ def _owned_kernel(raw):
 
 
 def _warm_up(problem, tuned_file):
-    """With AITER_FLYDSL_AOT_WARM_UP=1, the first lookup of a shape builds the FlyDSL
+    """Unless AITER_FLYDSL_AOT_WARM_UP=0, the first lookup of a shape builds the FlyDSL
     AOT entries of its tuned rows, as legacy `get_2stage_cfgs` does."""
     shape = problem.shape
     warm_up_tuned_shape(

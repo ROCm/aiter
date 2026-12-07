@@ -68,6 +68,13 @@ def _subprocess_check(script):
 
 
 @pytest.fixture(autouse=True)
+def _no_warm_up(monkeypatch):
+    """The lookups under test would warm their shape up on a matching device:
+    a replay process per shape, and its log lines among those compared."""
+    monkeypatch.setenv("AITER_FLYDSL_AOT_WARM_UP", "0")
+
+
+@pytest.fixture(autouse=True)
 def _gfx950(request):
     """Dispatch reads the arch, CU count and the arch's fp8; simulate an MI355."""
     from moe_dispatch import arch_sim

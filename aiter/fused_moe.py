@@ -2965,7 +2965,7 @@ def get_2stage_cfgs(
                     "q_dtype_w=fp4x2) has no validated kernel instance for this "
                     f"configuration: {', '.join(_unsupported_reasons)}."
                 )
-    # With AITER_FLYDSL_AOT_WARM_UP=1, the first lookup of a shape builds the
+    # Unless AITER_FLYDSL_AOT_WARM_UP=0, the first lookup of a shape builds the
     # FlyDSL AOT entries of its tuned rows (every token count).
     warm_up_cells = {
         "model_dim": model_dim,

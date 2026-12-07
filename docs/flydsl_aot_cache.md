@@ -186,8 +186,9 @@ another process building the same entry, as a prebuild does. Every shape a
 process meets adds an entry and a lock file: nothing deletes them, so clear
 the directory if it grows too big.
 
-**Warming an op up that no build prebuilds.** A build prebuilds the MoE and
-MegaMoE tables only (and the tuned GEMM tables if it is asked to, below). The
+**Warming an op up that no build prebuilds.** A build prebuilds the MegaMoE
+deployment profiles only (and the tuned MoE and GEMM tables if it is asked
+to, below). The
 planner, GDN, conv, FP8 attention, QKV front and unified attention replays
 run at first use instead
 (`aiter/ops/flydsl/aot_warm_up.py`). They are listed in
@@ -289,8 +290,7 @@ warm-up. What differs:
 - **No process** is started for a shape with no FlyDSL row for the device's
   arch and CU count (an untuned shape runs a heuristic's kernel, which its
   first launch builds; a shape whose rows here are all of other backends has
-  nothing to build). The MoE tables, which a build prebuilds, have a hook of
-  their own that is off by default (below).
+  nothing to build). The MoE tables have a hook of their own (below).
 - **Every table of the replay** has a hook: the GEMM lookups, and the
   batched table's two entries (`batched_gemm_a8w8_mxscale_bpreshuffle` and
   its fused-quant form, whose shape is B, N, K and the scale block; the
@@ -304,9 +304,10 @@ warm-up. What differs:
   and trace on the JIT path for the others, in every process, as nothing
   can be kept. That is the case of a wheel installed by another user than
   the one that serves: importing aiter points the cache at the package's
-  `aiter/jit/flydsl_cache` where a build left one (the MoE prebuild), so
+  `aiter/jit/flydsl_cache` where a build left one (the MegaMoE prebuild), so
   either point `AITER_FLYDSL_AOT_CACHE_DIR` at a writable directory or build
-  that image with `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`.
+  that image with `AITER_FLYDSL_AOT_PREBUILD_GEMM=1` (and
+  `AITER_FLYDSL_AOT_PREBUILD_MOE=1`).
 - **A shape costs a process.** The replay of a shape imports aiter before it
   builds anything, some ten seconds, and the replays of a cache directory
   run one at a time: a model with sixty tuned shapes stalls its first
@@ -332,11 +333,13 @@ warm-up. What differs:
 - **Waiting.** A process that waits for another's replay goes on as soon as
   its own shape is stamped, not once every replay queued before it has run.
 
-**Warming a tuned fused-MoE shape up.** A build prebuilds the MoE tables, so
-this one is off by default: with `AITER_FLYDSL_AOT_WARM_UP=1` (and not
-`AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`), the first lookup also warms the shape a
-fused-MoE lookup asks for (`moe_warm_up.warm_up_tuned_shape`; it and the GEMM
-lookups share `aot_warm_up.settle_lookup`), with the MoE replay of its rows:
+**Warming a tuned fused-MoE shape up.** No build prebuilds the tuned MoE
+tables either, unless `AITER_FLYDSL_AOT_PREBUILD_MOE=1` asks for it (for a
+read-only image; run it with `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`, as above).
+Instead the first lookup of a shape a fused-MoE lookup asks for warms it up
+on the device (`moe_warm_up.warm_up_tuned_shape`; it and the GEMM lookups
+share `aot_warm_up.settle_lookup`), on unless `AITER_FLYDSL_AOT_WARM_UP=0` or
+`AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`, with the MoE replay of its rows:
 
 ```
 python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-num <cu> --only model_dim=<D> inter_dim=<I> expert=<E> topk=<K> ...
@@ -554,8 +557,8 @@ The cache root is `AITER_FLYDSL_AOT_CACHE_DIR`, or by default `aot` in
 FlyDSL's own cache directory (`FLYDSL_RUNTIME_CACHE_DIR`, else
 `~/.flydsl/cache`), so the entries and FlyDSL's JIT artifacts share one
 directory. A `PREBUILD_KERNELS` build writes both to `aiter/jit/flydsl_cache`
-(the MoE and MegaMoE tables; the GEMM tables only with
-`AITER_FLYDSL_AOT_PREBUILD_GEMM=1`),
+(the MegaMoE profiles; the MoE and GEMM tables only with
+`AITER_FLYDSL_AOT_PREBUILD_MOE=1` and `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`),
 and importing aiter points `FLYDSL_RUNTIME_CACHE_DIR` there when it exists, so
 the entries ship with the package and a container image that copies the tree
 carries them:

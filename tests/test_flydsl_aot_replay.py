@@ -989,7 +989,14 @@ def test_stages_run_side_by_side_as_far_as_the_budget_carries(workers, expected)
 
 
 def _run_aot_with(
-    monkeypatch, tmp_path, workers, moe=None, module=None, collect=None, gemm=True
+    monkeypatch,
+    tmp_path,
+    workers,
+    moe=None,
+    module=None,
+    collect=None,
+    gemm=True,
+    prebuild_moe=True,
 ):
     """``run_aot`` over stand-in stages; returns what each saw when it ran."""
     import threading
@@ -1003,6 +1010,9 @@ def _run_aot_with(
         # A build that was asked to prebuild the tuned GEMM tables too
         # (AITER_FLYDSL_AOT_PREBUILD_GEMM=1); by default it runs no module.
         monkeypatch.setattr(common, "AOT_MODULES", common.SHAPE_WARM_UP_MODULES)
+    # A build asked to prebuild the tuned MoE tables
+    # (AITER_FLYDSL_AOT_PREBUILD_MOE=1); by default it runs MegaMoE only.
+    monkeypatch.setattr(common, "PREBUILD_MOE", prebuild_moe)
     seen = []
     lock = threading.Lock()
     built = threading.Event()
@@ -1028,7 +1038,7 @@ def _run_aot_with(
 
     together_parties = (
         1 + len(common.AOT_MODULES)
-        if workers >= 8 * (2 + len(common.AOT_MODULES))
+        if workers >= 8 * (1 + prebuild_moe + len(common.AOT_MODULES))
         else 0
     )
     together_barrier = threading.Barrier(max(1, together_parties), timeout=30)
@@ -1110,6 +1120,36 @@ def test_a_build_prebuilds_no_gemm_table_unless_asked(monkeypatch, tmp_path):
     seen, error = _run_aot_with(monkeypatch, tmp_path, workers=64, gemm=False)
     assert error is None
     assert sorted(stage for stage, _, _ in seen) == ["mega_moe", "moe"]
+
+
+def test_a_build_prebuilds_no_moe_table_unless_asked(monkeypatch, tmp_path):
+    """The runtime warms a tuned MoE shape up at its first lookup, so a
+    default build replays the MegaMoE profiles only."""
+    import subprocess
+    import sys
+
+    from aiter.aot.flydsl import common
+
+    read = "from aiter.aot.flydsl import common; print(common.PREBUILD_MOE)"
+    env = {**os.environ, "AITER_AOT_IMPORT": "1"}
+    for value, want in ((None, False), ("0", False), ("1", True)):
+        env.pop(common.PREBUILD_MOE_ENV, None)
+        if value is not None:
+            env[common.PREBUILD_MOE_ENV] = value
+        out = subprocess.run(
+            [sys.executable, "-c", read],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert out.stdout.strip().splitlines()[-1] == repr(want), out.stderr
+    for workers in (8, 64):
+        seen, error = _run_aot_with(
+            monkeypatch, tmp_path, workers=workers, gemm=False, prebuild_moe=False
+        )
+        assert error is None
+        assert [stage for stage, _, _ in seen] == ["mega_moe"]
 
 
 def test_run_aot_runs_the_stages_in_turn_on_a_small_budget(monkeypatch, tmp_path):
@@ -2088,10 +2128,10 @@ def _moe_row(gfx="gfx950", cu_num=256, token=16, kernel1="flydsl_moe1", **cells)
 @pytest.fixture
 def moe_shape_env(shape_env, tmp_path, monkeypatch):
     """``shape_env`` with ``moe_table``, which writes a tuned MoE table of the
-    given rows, and with the switch a MoE lookup's warm-up is off without."""
+    given rows."""
     from aiter.ops.flydsl import aot_warm_up, moe_warm_up
 
-    monkeypatch.setenv(aot_warm_up.ENV, "1")
+    monkeypatch.delenv(aot_warm_up.ENV, raising=False)
 
     def moe_table(*rows, name="tuned_fmoe.csv"):
         path = tmp_path / name
@@ -2315,29 +2355,23 @@ def test_a_device_s_moe_replay_borrows_the_grouped_rows_it_lacks(moe_shape_env):
     assert len(moe.arch_jobs(jobs, "gfx1250")) == len(at_64) * 4
 
 
-def test_a_moe_lookup_is_opt_in_where_a_gemm_one_is_on(moe_shape_env, monkeypatch):
-    """A build prebuilds the MoE tables and no GEMM one: the lookups share
-    ``settle_lookup`` but not its switches. The shapes' own switch turns off
-    both."""
+def test_a_moe_lookup_is_on_as_a_gemm_one_is(moe_shape_env, monkeypatch):
+    """No build prebuilds the MoE or GEMM tables: both lookups warm their
+    shape up unless AITER_FLYDSL_AOT_WARM_UP=0, and the shapes' own switch
+    turns off both."""
     from aiter.ops import gemm_op_common
     from aiter.ops.flydsl import aot_warm_up, moe_warm_up
 
     table = moe_shape_env.moe_table(_moe_row())
     moe = lambda: moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **_MOE_SHAPE)
     gemm = lambda: gemm_op_common.warm_up_tuned_shape(moe_shape_env.table, 64, 128)
-    for value in (None, "true"):
-        if value is None:
-            monkeypatch.delenv(aot_warm_up.ENV)
-        else:
-            monkeypatch.setenv(aot_warm_up.ENV, value)
+    for name in (aot_warm_up.ENV, aot_warm_up.SHAPES_ENV):
+        monkeypatch.setenv(name, "0")
         moe()
+        assert gemm() is False
         assert not moe_shape_env.commands and not moe_shape_env.settled()
-    assert gemm() is True and len(moe_shape_env.commands) == 1
-    monkeypatch.setenv(aot_warm_up.ENV, "1")
-    monkeypatch.setenv(aot_warm_up.SHAPES_ENV, "0")
+        monkeypatch.delenv(name)
     moe()
-    assert gemm() is False and len(moe_shape_env.commands) == 1
-    monkeypatch.delenv(aot_warm_up.SHAPES_ENV)
-    moe()
-    assert len(moe_shape_env.commands) == 2
+    assert len(moe_shape_env.commands) == 1
     assert _MOE in moe_shape_env.commands[-1][0]
+    assert gemm() is True and len(moe_shape_env.commands) == 2

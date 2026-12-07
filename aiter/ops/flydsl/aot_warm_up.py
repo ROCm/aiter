@@ -3,7 +3,7 @@
 
 """Build the AOT entries of an op the first time a process needs them.
 
-A build prebuilds the MoE and MegaMoE tables only. The replay modules of the
+A build prebuilds the MegaMoE profiles only. The replay modules of the
 ops without a tuned shape to warm up by (``WARM_UP_MODULES`` in
 ``aiter/aot/flydsl/sources.py``: the planner, GDN, conv, FP8 attention, QKV
 front and unified attention) run at first use instead: the first launch of a
@@ -63,10 +63,11 @@ naming its model's tables: the lookups of a table warmed up so start no
 replay of their own.
 
 A tuned fused-MoE lookup warms its shape up the same way
-(``moe_warm_up.warm_up_tuned_shape``; both go through :func:`settle_lookup`),
-but only with ``AITER_FLYDSL_AOT_WARM_UP=1``: a build prebuilds the MoE
-tables. ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`` turns the lookups' warm-up off,
-GEMM and MoE, and leaves the modules' on.
+(``moe_warm_up.warm_up_tuned_shape``; both go through :func:`settle_lookup`):
+no build prebuilds the MoE tables either, unless
+``AITER_FLYDSL_AOT_PREBUILD_MOE=1`` asks for it.
+``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`` turns the lookups' warm-up off, GEMM
+and MoE, and leaves the modules' on.
 
 ``--entries-only`` builds what a build's replay builds (and, for a GEMM
 shape, what the M that rows of other backends serve fall back to), but tells
@@ -337,10 +338,8 @@ def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool
     cu_num, cells)`` says whether the replay would select a job: a process
     is not started to build nothing.
 
-    The caller reads the switches first: the GEMM lookups are on unless
-    ``AITER_FLYDSL_AOT_WARM_UP=0`` or ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``
-    (no build prebuilds their tables), the MoE ones only with
-    ``AITER_FLYDSL_AOT_WARM_UP=1`` (a build prebuilds theirs). Returns whether
+    On unless ``AITER_FLYDSL_AOT_WARM_UP=0`` or
+    ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``. Returns whether
     the lookup is settled for this process (a caller that keeps its own
     record need not ask again): not while the warm-up is off, which a tuner
     may turn on again."""
@@ -428,15 +427,14 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
     if not writable:
         # Once per directory: every shape of the process meets it, and a
         # directory that holds a prebuild is meant to be read-only.
-        from aiter.aot.flydsl.common import SHAPE_WARM_UP_MODULES
+        from aiter.aot.flydsl.common import PREBUILD_ENVS
 
         first = str(stamp.parent) not in _read_only
         _read_only.add(str(stamp.parent))
-        # Only the tables no build prebuilds have a prebuild to ask for.
         prebuild = (
-            f", or build the image with AITER_FLYDSL_AOT_PREBUILD_GEMM=1 (and "
+            f", or build the image with {PREBUILD_ENVS[module_name]}=1 (and "
             f"run it with {SHAPES_ENV}=0)"
-            if module_name in SHAPE_WARM_UP_MODULES
+            if module_name in PREBUILD_ENVS
             else ""
         )
         return _skipped(
