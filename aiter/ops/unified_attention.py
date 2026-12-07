@@ -129,16 +129,21 @@ def unified_attention(
     ``skip_reduce`` the fallback may instead return unreduced segment buffers.
 
     FlyDSL contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
-    descales are float32 with one element (0-dim is widened to [1]). Q/out are
-    contiguous with equal row stride; the block table is int32 with stride-1
-    last dim; K/V use the shuffled layout or a linear one whose last dim is
-    contiguous, with K and V sharing 16-byte-aligned page/token/head strides
-    (e.g. K|V packed in one page). AOT covers bf16 and f16 outputs for Hkv=4 with
-    GQA group 4, 8 and 16 on the shuffled layout and on the dense and vLLM
-    K|V-packed linear layouts (causal and non-causal; decode calls share the
-    prefill keys). Other shapes JIT-compile on first call; under
-    FLYDSL_RUNTIME_RUN_ONLY=1 other linear strides decline and other shapes raise
-    on a cache miss.
+    descales are float32 per-tensor values: one element, a 0-dim scalar, or one
+    scalar broadcast with ``expand``. Q/out are contiguous with equal row stride;
+    the block table is int32 with stride-1 last dim; K/V use the shuffled layout
+    or a linear one whose last dim is contiguous, with K and V sharing
+    16-byte-aligned page/token/head strides (e.g. K|V packed in one page). Pages
+    hold 64 tokens, or 16 or 32 on a linear cache with GQA group 4, 8 or 16.
+    Table entries past a sequence's pages may hold anything (e.g. -1 padding).
+    AOT covers bf16 and f16 outputs for Hkv=4 with GQA group 4, 8 and 16 on the
+    shuffled layout and on the dense and vLLM K|V-packed linear layouts (causal
+    and non-causal; decode calls share the prefill keys), and causal K|V-packed
+    16- and 32-token pages for (Hkv, group) (8, 4), (4, 8), (4, 16) and (1, 8).
+    Other shapes JIT-compile on first call; under FLYDSL_RUNTIME_RUN_ONLY=1 other
+    strided or 16/32-token caches decline and other shapes raise on a cache miss.
+    The Triton/Gluon fallback reads one value of each descale, so per-head
+    descales are not supported on either backend.
 
     Triton/Gluon-only arguments: ``equal_seqlen_q`` (every sequence has query
     length ``max_seqlen_q``), ``attn_work`` (host-computed causal query-key pair

@@ -15,7 +15,9 @@ key, so the router's own host code picks the key and a router change that
 strands a job fails the build (the replay raises when the router declines).
 Decode calls (``max_seqlen_q == 1``) reach the same packed keys as prefill, so
 these jobs cover them. The linear layout is enrolled dense and as vLLM's K|V-packed
-page (K and V as strided views of one ``[pages, Hkv, page, 2 * D]`` buffer).
+page (K and V as strided views of one ``[pages, Hkv, page, 2 * D]`` buffer). vLLM
+ROCM_AITER_FA's 16- and 32-token K|V-packed pages are enrolled causal (its prefill;
+its decode routes to Triton) for the (Hkv, group) pairs of _AOT_SUBPAGE_HEADS.
 
 Usage:
     python -m aiter.aot.flydsl.unified_attention
@@ -61,63 +63,86 @@ def _kv_lens() -> dict[float, int]:
     return lens
 
 
-def default_jobs(cu_num: int = _CU_NUM) -> list[dict]:
-    """One job per kernel key the router can select for the Qwen3-VL shape,
-    for a device with ``cu_num`` CUs."""
+def _key_jobs(
+    num_kv_heads, group, causal, layout, page, kv_lens, cu_num=_CU_NUM
+) -> list[dict]:
+    """The jobs of one (heads, mask, layout, page) point: every output dtype,
+    rescale threshold, batch_chunks bucket and interleaved hint, for a device
+    with ``cu_num`` CUs."""
     # The router's own bucket set: every key it can select needs an artifact.
     from aiter.ops.flydsl.unified_attention_kernels import _SCAN_LANES, _buckets_for
+
+    shuffled = layout == "shuffled"
+    name = (
+        f"flydsl_unified_attn_c{int(causal)}_{{dtype}}_g{group}_shuf{int(shuffled)}"
+        "_thr{thr:g}_bc{chunks}_il{il}"
+        + ("_kvpacked" if layout == "packed" else "")
+        + (f"_hkv{num_kv_heads}" if num_kv_heads != _NUM_KV_HEADS else "")
+        + (f"_p{page}" if page != _PAGE else "")
+    )
+    jobs = []
+    for out_dtype in _OUT_DTYPES:
+        for threshold, kv_len in kv_lens.items():
+            for chunks in _buckets_for(causal):
+                # Rank-major order is causal only; the router never sets it otherwise.
+                for uniform in (True, False) if causal else (False,):
+                    jobs.append(
+                        {
+                            "kernel_name": name.format(
+                                dtype=out_dtype,
+                                thr=threshold,
+                                chunks=chunks,
+                                il=int(uniform),
+                            ),
+                            "gfx": AOT_ARCH_DEFAULT,
+                            "cu_num": cu_num,
+                            "num_kv_heads": num_kv_heads,
+                            "group": group,
+                            "causal": causal,
+                            "out_dtype_str": out_dtype,
+                            "kv_layout": layout,
+                            "page": page,
+                            "shuffled_kv_cache": shuffled,
+                            "max_seqlen_k": kv_len,
+                            # Largest batch of the bucket: need = ceil((B + 1) / 64) == chunks.
+                            "num_seqs": chunks * _SCAN_LANES - 1,
+                            "uniform": uniform,
+                        }
+                    )
+    return jobs
+
+
+def default_jobs(cu_num: int = _CU_NUM) -> list[dict]:
+    """One job per kernel key the router can select for the enrolled shapes,
+    for a device with ``cu_num`` CUs."""
+    from aiter.ops.flydsl.unified_attention_kernels import (
+        _AOT_SUBPAGE_HEADS,
+        _SUBPAGE_SIZES,
+    )
 
     kv_lens = _kv_lens()
     jobs = []
     for group in _GROUPS:
         for causal in (True, False):
-            for out_dtype in _OUT_DTYPES:
-                for layout in _KV_LAYOUTS:
-                    shuffled = layout == "shuffled"
-                    for threshold, kv_len in kv_lens.items():
-                        for chunks in _buckets_for(causal):
-                            # Rank-major order is causal only; the router never sets
-                            # it otherwise.
-                            for uniform in (True, False) if causal else (False,):
-                                jobs.append(
-                                    {
-                                        "kernel_name": (
-                                            "flydsl_unified_attn"
-                                            f"_c{int(causal)}_{out_dtype}_g{group}"
-                                            f"_shuf{int(shuffled)}_thr{threshold:g}"
-                                            f"_bc{chunks}_il{int(uniform)}"
-                                            + (
-                                                "_kvpacked"
-                                                if layout == "packed"
-                                                else ""
-                                            )
-                                        ),
-                                        "gfx": AOT_ARCH_DEFAULT,
-                                        "cu_num": cu_num,
-                                        "group": group,
-                                        "causal": causal,
-                                        "out_dtype_str": out_dtype,
-                                        "kv_layout": layout,
-                                        "shuffled_kv_cache": shuffled,
-                                        "max_seqlen_k": kv_len,
-                                        # Largest batch of the bucket: need =
-                                        # ceil((B + 1) / 64) == chunks.
-                                        "num_seqs": chunks * _SCAN_LANES - 1,
-                                        "uniform": uniform,
-                                    }
-                                )
+            for layout in _KV_LAYOUTS:
+                jobs += _key_jobs(
+                    _NUM_KV_HEADS, group, causal, layout, _PAGE, kv_lens, cu_num
+                )
+    for page in _SUBPAGE_SIZES:
+        for num_kv_heads, group in _AOT_SUBPAGE_HEADS:
+            jobs += _key_jobs(
+                num_kv_heads, group, True, "packed", page, kv_lens, cu_num
+            )
     return jobs
 
 
-def _fake_kv(torch, layout: str):
+def _fake_kv(torch, layout: str, hkv: int, page: int):
     """Fake paged K/V pools in the layout the router expects."""
     fp8 = torch.float8_e4m3fn
-    d, hkv = _HEAD_DIM, _NUM_KV_HEADS
+    d = _HEAD_DIM
     if layout == "packed":
         # vLLM's ROCM_AITER_FA cache: K and V are halves of each [page, 2 * D] head row.
-        kv = torch.empty(
-            (_FAKE_NUM_BLOCKS, hkv, _PAGE, 2 * d), dtype=fp8, device="cuda"
-        )
+        kv = torch.empty((_FAKE_NUM_BLOCKS, hkv, page, 2 * d), dtype=fp8, device="cuda")
         return kv[..., :d].permute(0, 2, 1, 3), kv[..., d:].permute(0, 2, 1, 3)
     if layout == "shuffled":
         # 5D shuffled: K [nb, Hkv, D//x, PAGE, x]; V [nb, Hkv, PAGE//x, D, x].
@@ -139,13 +164,14 @@ def replay(job: dict) -> None:
         return torch.empty(shape, dtype=dtype, device="cuda")
 
     out_dtype = torch.bfloat16 if job["out_dtype_str"] == "bf16" else torch.float16
-    heads = _NUM_KV_HEADS * job["group"]
+    hkv, page = job["num_kv_heads"], job["page"]
+    heads = hkv * job["group"]
     num_seqs, kv_len = job["num_seqs"], job["max_seqlen_k"]
     max_seqlen_q = _PREFILL_SEQLEN_Q
     # A uniform batch fills q at max_seqlen_q per sequence (the router's interleaved
     # hint); one row fewer is ragged, with the same grid.
     total_q = max_seqlen_q * num_seqs - (0 if job["uniform"] else 1)
-    k, v = _fake_kv(torch, job["kv_layout"])
+    k, v = _fake_kv(torch, job["kv_layout"], hkv, page)
     descales = [empty(1, dtype=torch.float32) for _ in range(3)]
     unified_attention(
         empty(total_q, heads, _HEAD_DIM, dtype=torch.float8_e4m3fn),
@@ -159,7 +185,7 @@ def replay(job: dict) -> None:
         _HEAD_DIM**-0.5,
         job["causal"],
         (-1, -1),
-        empty(num_seqs, -(-kv_len // _PAGE), dtype=torch.int32),
+        empty(num_seqs, -(-kv_len // page), dtype=torch.int32),
         0,
         *descales,
         shuffled_kv_cache=job["shuffled_kv_cache"],
