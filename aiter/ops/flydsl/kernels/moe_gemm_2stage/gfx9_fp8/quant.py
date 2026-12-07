@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Baseline per-tensor FP8 quantization with cached launchers."""
+"""Baseline per-tensor FP8 and int8 quantization with cached launchers."""
 
 import functools
 
@@ -9,7 +9,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import numpy as np
 import torch
-from flydsl.expr import range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.utils.arith import _to_raw as _raw
 from flydsl.utils import env
@@ -129,11 +129,13 @@ def flydsl_absmax():
 
 @functools.cache
 def flydsl_quant_per_tensor(torch_dtype):
-    """Quantize A to ``torch_dtype`` with the per-tensor scale absmax / fmax.
+    """Quantize A to ``torch_dtype`` with the per-tensor scale absmax / fmax
+    (127 for int8, whose codes are symmetric around a zero point of 0).
     ``Amax[1:]`` holds the maxima ``flydsl_absmax`` stored on the same grid;
     every workgroup reduces them and the first writes the scale to ``Amax[0]``."""
     num_threads = 64
-    fmax = torch.finfo(torch_dtype).max
+    is_int8 = torch_dtype == torch.int8
+    fmax = 127.0 if is_int8 else torch.finfo(torch_dtype).max
     # torch divides a tensor by a scalar as a multiply by its f32 reciprocal;
     # the kernel does the same, so the scale has the bits of ``amax / fmax``.
     inv_fmax = float(np.float32(1.0) / np.float32(fmax))
@@ -152,10 +154,13 @@ def flydsl_quant_per_tensor(torch_dtype):
         amax = _wave_reduce_max(amax)
         if (worker_id == 0) & (tid == 0):
             Amax[0] = amax * fx.Float32(inv_fmax)
-        inv_scale = (amax == 0.0).select(
-            fx.Float32(0.0),
-            fx.Float32(rocdl.rcp(T.f32, amax) * fx.Float32(fmax)),
-        )
+        if const_expr(is_int8):
+            # The reciprocal of the scale, which the HIP per-tensor quant
+            # multiplies by: truncation then gives its codes.
+            inv_scale = rocdl.rcp(T.f32, amax * fx.Float32(inv_fmax))
+        else:
+            inv_scale = rocdl.rcp(T.f32, amax) * fx.Float32(fmax)
+        inv_scale = (amax == 0.0).select(fx.Float32(0.0), fx.Float32(inv_scale))
         copy_bits = 128
 
         ele0, _, neles = fxh.split_works(
@@ -197,30 +202,34 @@ def flydsl_quant_per_tensor(torch_dtype):
                 )
 
             frag2 = fx.make_fragment_like(src, B.dtype)
+            if const_expr(is_int8):
+                # Truncation toward zero, as torch converts a float to int8.
+                for k in fx.range_constexpr(num_values):
+                    frag2[k] = frag_f32[k].to(fx.Int32).to(fx.Int8)
+            else:
+                lo0 = rocdl.cvt_pk_fp8_f32(
+                    T.i32, _raw(frag_f32[0]), _raw(frag_f32[1]), fx.Int32(0), False
+                )
+                w0 = rocdl.cvt_pk_fp8_f32(
+                    T.i32, _raw(frag_f32[2]), _raw(frag_f32[3]), lo0, True
+                )
+                vi8x4_0 = fx.Vector.from_elements([w0], fx.Int32).bitcast(fx.Int8)
+                frag2[0] = vi8x4_0[0]
+                frag2[1] = vi8x4_0[1]
+                frag2[2] = vi8x4_0[2]
+                frag2[3] = vi8x4_0[3]
 
-            lo0 = rocdl.cvt_pk_fp8_f32(
-                T.i32, _raw(frag_f32[0]), _raw(frag_f32[1]), fx.Int32(0), False
-            )
-            w0 = rocdl.cvt_pk_fp8_f32(
-                T.i32, _raw(frag_f32[2]), _raw(frag_f32[3]), lo0, True
-            )
-            vi8x4_0 = fx.Vector.from_elements([w0], fx.Int32).bitcast(fx.Int8)
-            frag2[0] = vi8x4_0[0]
-            frag2[1] = vi8x4_0[1]
-            frag2[2] = vi8x4_0[2]
-            frag2[3] = vi8x4_0[3]
-
-            lo1 = rocdl.cvt_pk_fp8_f32(
-                T.i32, _raw(frag_f32[4]), _raw(frag_f32[5]), fx.Int32(0), False
-            )
-            w1 = rocdl.cvt_pk_fp8_f32(
-                T.i32, _raw(frag_f32[6]), _raw(frag_f32[7]), lo1, True
-            )
-            vi8x4_1 = fx.Vector.from_elements([w1], fx.Int32).bitcast(fx.Int8)
-            frag2[4] = vi8x4_1[0]
-            frag2[5] = vi8x4_1[1]
-            frag2[6] = vi8x4_1[2]
-            frag2[7] = vi8x4_1[3]
+                lo1 = rocdl.cvt_pk_fp8_f32(
+                    T.i32, _raw(frag_f32[4]), _raw(frag_f32[5]), fx.Int32(0), False
+                )
+                w1 = rocdl.cvt_pk_fp8_f32(
+                    T.i32, _raw(frag_f32[6]), _raw(frag_f32[7]), lo1, True
+                )
+                vi8x4_1 = fx.Vector.from_elements([w1], fx.Int32).bitcast(fx.Int8)
+                frag2[4] = vi8x4_1[0]
+                frag2[5] = vi8x4_1[1]
+                frag2[6] = vi8x4_1[2]
+                frag2[7] = vi8x4_1[3]
 
             fx.copy(copy_atomB, frag2, dst)
 

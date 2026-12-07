@@ -36,7 +36,8 @@ def gfx942_row_keeps_row_count(
     or 64-row tile pads every expert to its block, so with few live rows it
     can do more work than the 32-row CK / ASM kernels the call runs otherwise:
 
-    - per-tensor FP8: kept, the CK path cannot run this call at all;
+    - per-tensor FP8 and int8: kept, the CK / ASM path cannot run this call
+      at all;
     - BF16: kept where the alternative is the untuned CK default
       (``replaced_tuned_row`` false); against the tuned CK row it replaced,
       kept from 256 routes per expert at the row's token count, where the
