@@ -14,7 +14,8 @@ for every ``.py`` below it. The file that creates a cache is always one of
 its sources, and so are ``COMMON_SOURCES``; ``COMMON_ENV`` are inputs of every
 cache.
 
-``WARM_UP_MODULES`` lists the replay modules no build runs, with the caches
+``WARM_UP_MODULES`` lists the replay modules no build runs (other than the
+GEMM one, whose tuned shapes the runtime warms up one by one), with the caches
 each fills: the first launch that finds no entry of one on disk runs that
 replay for the device (``aiter/ops/flydsl/aot_warm_up.py``).
 
@@ -531,7 +532,9 @@ AOT_CACHES = {
 }
 
 # The replay modules under ``aiter/aot/flydsl`` that no build runs (a build
-# runs ``common.AOT_MODULES`` and the MoE replays). Each is run the first time
+# runs the MoE replays and ``common.AOT_MODULES``), other than those whose
+# tuned shapes are warmed up at their lookups
+# (``common.SHAPE_WARM_UP_MODULES``: GEMM). Each is run the first time
 # a process needs what it builds, for its device
 # (``aiter/ops/flydsl/aot_warm_up.py``):
 #

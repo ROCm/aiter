@@ -319,10 +319,21 @@ class Case:
 
 
 def make_case(
-    shape, wt, ctx, mode, tokens, kind, seed, mask=0.0, a16=False, shared=None
+    shape,
+    wt,
+    ctx,
+    mode,
+    tokens,
+    kind,
+    seed,
+    mask=0.0,
+    a16=False,
+    shared=None,
+    edit_ids=None,
 ) -> Case:
     """a16: the reference on bf16 activations; shared: the last expert's MXFP8 weights
-    (build_shared), its routes' reference on them"""
+    (build_shared), its routes' reference on them; edit_ids (ag_rs): applied to this
+    rank's routing ids"""
     m = tokens // ctx.world
     if mode == "ag_rs":
         gen = torch.Generator(device=ctx.device).manual_seed(seed + 7919 * ctx.rank)
@@ -330,6 +341,8 @@ def make_case(
             (m, shape.model_dim), dtype=dtypes.bf16, device=ctx.device, generator=gen
         )
         w, ids = route(m, shape, kind, gen, ctx.device)
+        if edit_ids is not None:
+            ids = edit_ids(ids)
     else:
         gen = torch.Generator(device=ctx.device).manual_seed(seed)
         x = torch.randn(
@@ -350,6 +363,10 @@ def make_case(
         ids = torch.where(sel < mask / 2, -1, torch.where(bad, shape.experts + 3, ids))
         ids = ids.to(torch.int32).contiguous()
         w_ref = torch.where(bad, 0.0, w)
+        ids_ref = torch.where(bad, 0, ids_ref).to(torch.int32)
+    if edit_ids is not None:  # (out-of-range ids: masked routes)
+        bad = (ids < 0) | (ids >= shape.experts)
+        w_ref = torch.where(bad, 0.0, w_ref)
         ids_ref = torch.where(bad, 0, ids_ref).to(torch.int32)
     if mode == "ag_rs":
         parts = []
@@ -781,6 +798,119 @@ def case_tail(shape, wt, ctx, S):
     return e_q
 
 
+# The regression cases' per-rank gate: checkAllclose in fp32 at the accuracy test's
+# tolerances (rtol 0.1, atol 0.1 x the rank's reference RMS), at most CLOSE_MISS of each
+# rank's elements outside. rel_l2 pools every rank's error and reference energy, so one
+# corrupted row on one rank hides in it. At 8 rows per rank (m3, glm5, TP8): correct
+# outputs <= 0.13% outside; one token's smallest route dropped 3-7%, one row 50% off ~10%.
+CLOSE_MISS = 0.01
+
+
+def _rank_miss(y, c) -> float:
+    """the largest fraction of a rank's output elements outside the tolerances"""
+    ref = c.ref.to(dtypes.fp32)
+    atol = 0.1 * float(ref.pow(2).mean().sqrt())
+    miss = checkAllclose(ref, y.to(dtypes.fp32), rtol=0.1, atol=atol, printLog=False)
+    return _rank_max(miss)
+
+
+def _check_ranks(y, c, what) -> float:
+    e, miss = rel_l2(y, c.ref), _rank_miss(y, c)
+    if not (e <= RTOL and miss <= CLOSE_MISS):
+        raise CaseFailure(
+            f"{what}: rel_l2={e:.4f}, worst rank {miss:.2%} of its elements outside "
+            f"checkAllclose (max {CLOSE_MISS:.0%})"
+        )
+    return e
+
+
+def _meta_tag(epoch):
+    # communication.py's meta_tag: word 1 of a small-M routing-meta packet
+    return (epoch & 0x3FFFFFFF) | 0x40000000
+
+
+def _meta_collision(ids, words):
+    """ids with words[w] in one route of each token, at a route index that is w mod 4
+    (m * topk a multiple of 4: on every rank); values out of [0, experts) are masked routes.
+    An LB launch gathers the ids into the routing-meta plane of its epoch's parity, where
+    small-M's 16-byte packets have their arrival words on these routes (1: the tag, 3: the
+    epoch): a small-M launch on that plane must not take them for its packets."""
+    out = ids.cpu().clone()
+    m, k = out.shape
+    for t in range(m):
+        row = out[t]
+        for w, value in words.items():
+            s = (w - t * k) % 4
+            if s >= k:
+                continue
+            hit = (row == value).nonzero()
+            if hit.numel():
+                row[hit[0, 0]] = row[s]
+            row[s] = value
+    return out.to(ids.device).contiguous()
+
+
+def case_smallm_after_lb(shape, wt, ctx, S):
+    # A new instance runs its n-th launch at epoch n: LB at 2 and 6, small-M otherwise; 4
+    # and 8 read the meta planes 2 and 6 wrote (_meta_collision). Launch 2's batch has
+    # expert 4 in the packets' word 1; launch 6's the masked id 8's tag in word 1 and expert
+    # 8 in word 3 (masked ids are any out-of-range value: the plane stores them as -1).
+    lb_m = 128
+    layer = new_layer(shape, wt, ctx, "ag_rs", lb_m, lb_min=lb_m * ctx.world)
+    plan = [layer.launch_config(m) for m in (8, lb_m)]
+    if not (plan[0].sm and plan[1].lb):
+        layer.close()
+        return f"skipped (schedules {plan})"
+    lb_words = {2: {1: 4}, 6: {1: _meta_tag(8), 3: 8}}
+    worst = 0.0
+    for i, m in enumerate((8, lb_m, 8, 8, 8, lb_m, 8, 8)):
+        words = lb_words.get(i + 1)
+        edit = (lambda ids, w=words: _meta_collision(ids, w)) if words else None
+        c = make_case(
+            shape, wt, ctx, "ag_rs", m * ctx.world, "random", SEED + i, edit_ids=edit
+        )
+        try:
+            y = call(layer, c)
+        except CaseFailure as exc:
+            raise CaseFailure(f"launch {i + 1} (M={m}): {exc}") from None
+        worst = max(worst, _check_ranks(y, c, f"launch {i + 1} (M={m})"))
+    layer.close()
+    return worst
+
+
+def case_prepare_smallm(shape, wt, ctx, S):
+    # prepare runs one warm-up launch per count and tail variant; its last two (count 32's
+    # tails, LB) leave their ids, i % experts at route i, in both meta planes. The forwards
+    # after it run at epochs n + 1, n + 2, ...; one launch at epoch 1 mod 4 on those planes
+    # finds an id equal to its epoch in its packets' arrival word: one or two warm-ups of
+    # count 1 first put n + 1 or n + 2 there. Then the same small-M forward six times: the
+    # reference, bitwise repeatable.
+    layer = new_layer(shape, wt, ctx, "ag_rs", 128)
+    counts = list(range(1, 33))
+    if not layer.tail_ok(counts[-1]):
+        layer.close()
+        return "skipped (no fused tail at 32 local tokens)"
+    n = sum(1 + 2 * layer.tail_ok(m) for m in counts)
+    for _ in range({1: 2, 2: 1}.get(n % 4, 0)):
+        layer.prepare([1])
+    layer.prepare(counts, tail=True, tail_bf16=True)
+    c = make_case(shape, wt, ctx, "ag_rs", 8 * ctx.world, "random", SEED)
+    first, worst = None, 0.0
+    for i in range(6):
+        try:
+            y = call(layer, c).clone()
+        except CaseFailure as exc:
+            raise CaseFailure(f"forward {i + 1} after prepare: {exc}") from None
+        worst = max(worst, _check_ranks(y, c, f"forward {i + 1} after prepare"))
+        first = y if first is None else first
+        if not ctx.all_ok(torch.equal(y, first)):
+            raise CaseFailure(
+                f"forward {i + 1} after prepare: differs bitwise from forward 1 on a rank"
+            )
+    layer.close()
+    return worst
+
+
 SPRS_EPS = 1e-6
 # SpRsNorm's fused router: experts, top-k, routed scaling, shared-expert weight
 SPRS_ROUTER = (128, 4, 2.0, 0.5)
@@ -1135,13 +1265,17 @@ CASES = {
     "masked ids": case_masked,
     "m=0": case_empty,
 }
-# model-level cases (fused tail: ag_rs only; the others build their own layers)
+# model-level cases (fused tail, small-M after LB / prepare: ag_rs only; the others build
+# their own layers)
 MODEL_CASES = {
     "fused tail": case_tail,
+    "small-M after LB": case_smallm_after_lb,
+    "prepare, then small-M": case_prepare_smallm,
     "host validation": case_validation,
     "small chain": case_small,
     "cross-rank checks": case_checked,
 }
+AG_RS_CASES = ("fused tail", "small-M after LB", "prepare, then small-M")
 
 
 @benchmark()
@@ -1323,7 +1457,7 @@ def main() -> int:
         for mode, case in itertools.product(args.modes, CASES):
             rows["feature cases"].append(_run(test_mega_moe_tp_case, model, mode, case))
         for case in MODEL_CASES:
-            if case != "fused tail" or "ag_rs" in args.modes:
+            if case not in AG_RS_CASES or "ag_rs" in args.modes:
                 rows["feature cases"].append(
                     _run(test_mega_moe_tp_case, model, "ag_rs", case)
                 )
