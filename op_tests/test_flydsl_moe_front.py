@@ -24,9 +24,9 @@ E = 128
 # Selection values (score + bias) closer than this may rank either way: the
 # kernels round the logits to bf16 (0.5 ulp moves a sigmoid score <= 9e-4).
 NEAR_TIE = 2e-3
-# Cases that change what the kernel compiles in, as (need_renorm,
-# routed_scaling_factor); "no_bias" also drops the expert bias. Every other
-# case runs with a bias, renorm and scale 1.
+# Cases with other launch options, as (need_renorm, routed_scaling_factor):
+# renorm is compiled in, the scale is a launch argument; "no_bias" also drops
+# the expert bias. Every other case runs with a bias, renorm and scale 1.
 OPTIONS = {"no_bias": (True, 2.5), "no_renorm": (False, 2.5)}
 
 
@@ -173,6 +173,21 @@ def check_router_topk_gating():
         assert torch.equal(tw, want[0]) and torch.equal(ti, want[1]), (n, otype)
 
 
+def check_scale_is_an_argument():
+    """The routed scaling factor is a launch argument: another scale reuses the
+    first scale's build (a caller with shared experts fused compiles nothing at
+    its first launch), selects the same experts, and scales their weights."""
+    from aiter.ops.flydsl import moe_front_gfx1250 as front
+
+    x, w, bias, _ = make_inputs(16, E, 6144, "rand")
+    w1, i1 = flydsl_moe_router_topk(x, w, 4, bias, True, 1.0)
+    builds = front._build_router_launcher.cache_info().currsize
+    w2, i2 = flydsl_moe_router_topk(x, w, 4, bias, True, 2.5)
+    assert front._build_router_launcher.cache_info().currsize == builds
+    assert torch.equal(i1, i2)
+    torch.testing.assert_close(w2, w1 * 2.5, rtol=1e-6, atol=0)
+
+
 def main():
     check_router_topk_gating()
     if get_gfx_runtime() != "gfx1250":
@@ -195,6 +210,7 @@ def main():
     )
     args = ap.parse_args()
     check_supported()
+    check_scale_is_an_argument()
     shapes = itertools.product(args.m, args.k, args.topk, args.launch, args.case)
     df = [
         test_moe_router_topk(m, k, topk, launch, case)
