@@ -48,6 +48,11 @@ import tempfile
 
 import torch
 
+# The AOT cache names its entries by the working tree's sources, not by the
+# arm's, so an arm of another revision would load or store under the wrong
+# name: every arm compiles through the JIT.
+os.environ["AITER_FLYDSL_AOT_CACHE"] = "0"
+
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 # Modules each arm brings itself; the rest of aiter is shared by all arms.
 # kernels.gemm_a8w8_blockscale_8wave is the kernel module of revisions before
@@ -178,8 +183,15 @@ class Arm:
         self.modules = {}
 
     def activate(self):
+        # Importing aiter.ops.flydsl puts its own finder
+        # (source_snapshot._Recorder) ahead of every other, which would load
+        # the working tree's modules: import it first, then go ahead of it.
+        importlib.import_module("aiter.ops.flydsl")
         for name in [n for n in sys.modules if _swapped(n)]:
             del sys.modules[name]
+        if sys.meta_path[0] is not _FINDER:
+            sys.meta_path.remove(_FINDER)
+            sys.meta_path.insert(0, _FINDER)
         _FINDER.root = self.root
         importlib.invalidate_caches()
         if self.modules:
@@ -187,6 +199,11 @@ class Arm:
             for name, mod in self.modules.items():
                 parent, _, child = name.rpartition(".")
                 setattr(sys.modules[parent], child, mod)
+        else:
+            # Each arm's adapter creates the AOT cache of the same name, which
+            # aot_cache refuses from a second file.
+            aot_cache = sys.modules.get("aiter.ops.flydsl.aot_cache")
+            getattr(aot_cache, "_NAMES", {}).pop("gemm_a8w8_blockscale", None)
         adapter = importlib.import_module(ADAPTER)
         common = importlib.import_module(COMMON)
         return adapter.run_gemm_a8w8_blockscale, common.kernelInstance
