@@ -1,12 +1,11 @@
-"""Search-tune the prefill AttnRes mesh epilogue (SILOTIGER-1278), TP8 on one node.
+"""Check and A/B-time the prefill AttnRes mesh epilogue (SILOTIGER-1278), TP8 on one node.
 
 The kernel is ``MeshAttnResEpilogue``: AttnRes in the epilogue of the FlyDSL INT4
 mesh all-reduce (aiter/ops/flydsl/kernels/comm/quick_allreduce_attn_res.py), driven
-through ``FlyQuickAllReduceAttnRes`` (attnres_mesh.py, copied unchanged from
-~/work_1278/mesh, the facade the TP8 prefill harness pf_mini2.py ARM=fused uses).
+through ``FlyQuickAllReduceAttnRes`` (attnres_mesh.py in this directory).
 
 Every compile, check and timing is a TP8 collective, so the backend is eight
-persistent rank processes, spawned once. Rank 0 runs aiter.utility.tuning_search
+persistent rank processes, spawned once. Rank 0 drives the run
 and broadcasts each backend call (compile / check / measure) to the other seven
 over gloo; all eight execute it in lockstep and rank 0 gathers the results.
 
@@ -864,217 +863,10 @@ class Controller:
         ]
         return samples
 
-    # -- the backend --------------------------------------------------------
-    def backend(self):
-        from aiter.utility.tuning_search import CallableBackend, CompileOutcome
-
-        def compile_(config, key):
-            # knobs a space leaves out keep the baseline's value (r4 fixes ST 1)
-            cfg = dict(BASELINE, **{k: config[k] for k in KNOBS if k in config})
-            k = cfg_key(cfg)
-            ok, why, res = self.ensure(k, cfg)
-            if not ok and why.startswith("compile"):
-                return CompileOutcome(False, detail=why, resources=res)
-            # check failures surface through check(); keep the verdict
-            return CompileOutcome(
-                True,
-                artifact={"key": k, "ok": ok, "why": why},
-                resources=res,
-                seconds=float(res.get("compile_s", 0.0) if res else 0.0),
-            )
-
-        def check(config, key, artifact):
-            if not artifact["ok"]:
-                return False, artifact["why"]
-            # a re-built engine (evicted earlier) is re-checked inside ensure()
-            ok, why, _ = self.ensure(artifact["key"], self.cfgs[artifact["key"]])
-            return ok, why
-
-        def measure_batch(items, fidelity):
-            keys = [a["key"] for (_c, _k, a) in items]
-            self._batch_keys = tuple(keys)
-            arms = keys + [self.base_key, self.salt_key]
-            labels = list(range(len(keys))) + ["AA_base", "AA_salt"]
-            s = self.measure_arms(
-                arms, int(fidelity.reps), int(fidelity.warmup), self.args.inner
-            )
-            med = [sorted(x)[len(x) // 2] for x in s]
-            rec = {
-                "batch": self.batch_no,
-                "n": len(keys),
-                "reps": int(fidelity.reps),
-                "arms": [
-                    {"label": l, "key": a, "median_us": round(m * 1000, 2)}
-                    for l, a, m in zip(labels, arms, med)
-                ],
-            }
-            with open(self.batches_path, "a") as f:
-                f.write(json.dumps(rec) + "\n")
-            bi = [i for i, k in enumerate(keys) if k == self.base_key]
-            base_s = s[bi[0]] if bi else None
-            aa = {"batch": self.batch_no, "AA_salt_over_AA_base": med[-1] / med[-2]}
-            if base_s is not None:
-                aa["base_over_AA_base"] = med[bi[0]] / med[-2]
-                aa["pair_ratio_mean_base_AA"] = sum(
-                    x / y for x, y in zip(base_s, s[-2])
-                ) / len(base_s)
-            with open(self.aa_path, "a") as f:
-                f.write(json.dumps(aa) + "\n")
-            self.log(
-                f"batch {self.batch_no}: "
-                + ", ".join(f"{a}={m*1000:.1f}us" for a, m in zip(labels, med))
-            )
-            self._batch_keys = ()
-            return s[: len(keys)]
-
-        def measure(config, key, artifact, fidelity):
-            return measure_batch([(config, key, artifact)], fidelity)[0]
-
-        env = {
-            "toolchain": {
-                "src_id": src_id(),
-                "M": self.M0,
-                "edges": self.Ms[1:],
-                "inner": self.args.inner,
-            }
-        }
-        return CallableBackend(
-            compile_, check, measure, measure_batch=measure_batch, environment=env
-        )
-
-
-def build_space(name="r1"):
-    from aiter.utility.tuning_search import Param, SearchSpace
-
-    if name == "r8":
-        # Round 6 re-sweep for M >= 2048 on the LLVM-scheduler lever (iter003):
-        # r6's knobs (grid 256 fixed) plus the scheduler strategy (0 default,
-        # 2 max-memory-clause, 5 iterative-maxocc), up to two prefetched rows.
-        params = (
-            Param.categorical("sched", (0, 2, 5)),
-            Param.ordinal("stash_rows", (0, 6, 7, 8)),
-            Param.boolean("late_pout"),
-            Param.boolean("pre_ld"),
-            Param.ordinal("pf_rs", (0, 1, 2)),
-            Param.ordinal("pf_ag", (0, 1)),
-            Param.boolean("pf_stash"),
-        )
-
-        def ok8(c):
-            return not c["pf_stash"] or (
-                int(c["pf_rs"]) + int(c["pf_ag"]) == 1 and int(c["stash_rows"]) > 0
-            )
-
-        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r8", is_valid=ok8)
-    if name == "r9":
-        # r7 (helper base, M <= 1792) plus the scheduler strategy.
-        params = (
-            Param.categorical("sched", (0, 5)),
-            Param.ordinal("stash_rows", (0, 6, 7, 8)),
-            Param.boolean("late_pout"),
-            Param.categorical("helpers", (0, 1, 3, 7)),
-            Param.categorical("help_bal", (0, 17, 23, 32, 41, 51, 61)),
-            Param.boolean("helper_pf"),
-        )
-
-        def ok9(c):
-            if int(c["helpers"]) and int(c["help_bal"]):
-                return False
-            return not c["helper_pf"] or bool(int(c["helpers"]) or int(c["help_bal"]))
-
-        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r9", is_valid=ok9)
-    if name == "r7":
-        # Round 5 re-sweep on the helper base for M <= 1792 (idle CUs): stash
-        # depth, late_pout, equal helpers k, balanced helpers 10*G+S, helper_pf.
-        params = (
-            Param.ordinal("stash_rows", (0, 6, 7, 8)),
-            Param.boolean("late_pout"),
-            Param.categorical("helpers", (0, 1, 3, 7)),
-            Param.categorical("help_bal", (0, 17, 23, 32, 41, 51, 61)),
-            Param.boolean("helper_pf"),
-        )
-
-        def ok7(c):
-            if int(c["helpers"]) and int(c["help_bal"]):
-                return False
-            return not c["helper_pf"] or bool(int(c["helpers"]) or int(c["help_bal"]))
-
-        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r7", is_valid=ok7)
-    if name == "r6":
-        # Round 5 re-sweep on the round-4b base for M >= 2048 (no idle CUs, so
-        # no helpers): stash depth, the two VMEM-order knobs, one prefetched
-        # reduce-scatter row with or without its stash. block 896 / reread fixed.
-        params = (
-            Param.ordinal("grid_cap", (224, 256)),
-            Param.ordinal("stash_rows", (0, 6, 7, 8)),
-            Param.boolean("late_pout"),
-            Param.boolean("pre_ld"),
-            Param.ordinal("pf_rs", (0, 1)),
-            Param.boolean("pf_stash"),
-        )
-
-        def ok6(c):
-            return not c["pf_stash"] or (
-                int(c["pf_rs"]) == 1 and int(c["stash_rows"]) > 0
-            )
-
-        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r6", is_valid=ok6)
-    if name == "r5":
-        # Round 5 lookback on the stash base: the round-4 winners' neighbourhood
-        # (stash 5-8, one prefetched row per wait or none, grids that change the
-        # launch at M <= 2048), block 896 / reread fixed. 80 configs, exhaustive.
-        params = (
-            Param.ordinal("grid_cap", (160, 192, 224, 256)),
-            Param.ordinal("stash_rows", (0, 5, 6, 7, 8)),
-            Param.ordinal("pf_rs", (0, 1)),
-            Param.ordinal("pf_ag", (0, 1)),
-        )
-        return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8_r5")
-    if name in ("r4", "r4b"):
-        # Round 4: the bank-score prefetch base (pf_rs rows scored during the
-        # reduce-scatter wait, pf_ag during the all-gather wait). ST 1 only
-        # (the ST>1 schedule has no overlap hook) and uncached inbox (round 1:
-        # finegrained >= 1.5x slower at every M).
-        params = (
-            Param.ordinal("grid_cap", GRIDS_R4),
-            Param.categorical("block", (896, 1024)),
-            Param.boolean("reread"),
-            Param.ordinal("pf_rs", PF_ROWS),
-            Param.ordinal("pf_ag", PF_ROWS),
-            Param.ordinal("stash_rows", PF_ROWS),
-        )
-        if name == "r4b":  # + per-row all-gather reads, row pipeline
-            params = params + (Param.boolean("lazy_ag"), Param.boolean("fuse_norm"))
-
-        def ok(c):
-            if int(c["pf_rs"]) + int(c["pf_ag"]) > 8:
-                return False
-            if c.get("fuse_norm") and int(c["pf_rs"]) + int(c["pf_ag"]):
-                return False  # the row pipeline is built without pf_*
-            # the stash re-reads whatever it does not stash: reread off is the
-            # same build; block 1024 (padded) is over gfx950's 160 KB of LDS at 8
-            if int(c["stash_rows"]) and not c["reread"]:
-                return False
-            return not (int(c["block"]) == 1024 and int(c["stash_rows"]) > 7)
-
-        return SearchSpace(
-            params, name=f"mesh_attn_res_tp8_h7168_nvb8_{name}", is_valid=ok
-        )
-    params = (
-        Param.categorical("super_tile", (1, 8)),
-        Param.ordinal("grid_cap", GRIDS),
-        Param.categorical("block", (896, 1024)),
-        Param.boolean("reread"),
-        Param.categorical("inbox_memory", ("uncached", "finegrained")),
-        # host-side only, read by the ST>1 rung selection and grid
-        Param.boolean("batch_publishes", gate="super_tile"),
-    )
-    return SearchSpace(params, name="mesh_attn_res_tp8_h7168_nvb8")
-
 
 def stats_pairs(a, b):
     """mean of per-rep ratios a/b, 95% CI (t), two-sided p of log ratios != 0."""
-    from aiter.utility.tuning_search.stats import paired_t_greater
+    from scipy.stats import ttest_1samp
 
     r = [x / y for x, y in zip(a, b)]
     n = len(r)
@@ -1082,12 +874,10 @@ def stats_pairs(a, b):
     sd = math.sqrt(sum((x - m) ** 2 for x in r) / max(1, n - 1))
     tcrit = 2.0 if n >= 30 else {5: 2.776, 10: 2.262, 20: 2.093}.get(n, 2.1)
     logs = [math.log(x) for x in r]
-    p_gt = paired_t_greater(logs, 0.0)
-    p_lt = paired_t_greater([-x for x in logs], 0.0)
     return {
         "mean_ratio": m,
         "ci95": [m - tcrit * sd / math.sqrt(n), m + tcrit * sd / math.sqrt(n)],
-        "p_two_sided": min(1.0, 2 * min(p_gt, p_lt)),
+        "p_two_sided": float(ttest_1samp(logs, 0.0).pvalue) if n >= 2 else 1.0,
         "n": n,
     }
 
@@ -1119,8 +909,6 @@ def controller_main(comm, args):
         planted(ctl, log)
     elif args.mode == "ab":
         ab(ctl, args, log)
-    elif args.mode == "tune":
-        tune_round(ctl, args, log)
     elif args.mode == "compile":
         # compile + gate only (knob-off ISA identity, gate of new knobs)
         for s in args.configs:
@@ -1265,135 +1053,6 @@ def ab(ctl, args, log):
     )
 
 
-def tune_round(ctl, args, log):
-    from aiter.utility.tuning_search import Budget, Fidelity, tune
-
-    space = build_space(args.space)
-    if args.space == "r8":
-        base_g = space.encode(
-            {
-                "sched": 0,
-                "stash_rows": 0,
-                "late_pout": False,
-                "pre_ld": False,
-                "pf_rs": 0,
-                "pf_ag": 0,
-                "pf_stash": False,
-            }
-        )
-    elif args.space == "r9":
-        base_g = space.encode(
-            {
-                "sched": 0,
-                "stash_rows": 0,
-                "late_pout": False,
-                "helpers": 0,
-                "help_bal": 0,
-                "helper_pf": False,
-            }
-        )
-    elif args.space == "r7":
-        base_g = space.encode(
-            {
-                "stash_rows": 0,
-                "late_pout": False,
-                "helpers": 0,
-                "help_bal": 0,
-                "helper_pf": False,
-            }
-        )
-    elif args.space == "r6":
-        base_g = space.encode(
-            {
-                "grid_cap": BASELINE["grid_cap"],
-                "stash_rows": 0,
-                "late_pout": False,
-                "pre_ld": False,
-                "pf_rs": 0,
-                "pf_stash": False,
-            }
-        )
-    elif args.space == "r5":
-        base_g = space.encode(
-            {"grid_cap": BASELINE["grid_cap"], "pf_rs": 0, "pf_ag": 0, "stash_rows": 0}
-        )
-    elif args.space in ("r4", "r4b"):
-        base_g = space.encode(
-            {k: BASELINE[k] for k in ("grid_cap", "block", "reread")}
-            | {"pf_rs": 0, "pf_ag": 0, "stash_rows": 0}
-            | ({"lazy_ag": False, "fuse_norm": False} if args.space == "r4b" else {})
-        )
-    else:
-        base_g = space.encode(dict(BASELINE, batch_publishes=False))
-        assert space.decode(base_g)["super_tile"] == 1
-    start_g = (
-        space.encode(
-            dict(
-                space.decode(base_g),
-                **{k: parse_val(v) for k, v in (kv.split("=") for kv in args.start)},
-            )
-        )
-        if args.start
-        else base_g
-    )
-    fixes = dict(kv.split("=") for kv in args.fix) if args.fix else {}
-    backend = ctl.backend()
-    ladder = (Fidelity(name="full", reps=args.reps, warmup=2),)
-    budget = Budget(evaluations=args.budget, seconds=args.seconds)
-    t0 = time.time()
-    res = tune(
-        space,
-        backend,
-        strategy=args.strategy,
-        budget=budget,
-        seed=args.seed,
-        ladder=ladder,
-        # a climber stage (all single-knob moves, a combination re-sweep) is
-        # asked as one batch, so its configs are timed interleaved
-        batch=args.batch,
-        trace=os.path.join(args.out_dir, "trace.jsonl"),
-        checkpoint=os.path.join(args.out_dir, "checkpoint.json"),
-        resume=args.resume,
-        confirm=args.confirm,
-        confirm_rounds=args.confirm_rounds,
-        cache_path=os.path.join(args.out_dir, "eval_cache.json"),
-        reject_spill=False,  # the shipping build spills by design (module doc), see README
-        strategy_options={"start": start_g} if args.strategy == "hill" else None,
-        baseline=base_g,
-        environment={"src_id": src_id(), "fixes": fixes},
-    )
-    log(
-        f"tune done in {time.time()-t0:.0f}s stopped={res.stopped} best={res.best_key} value={res.best_value}"
-    )
-    summary = {
-        "best_key": res.best_key,
-        "best_config": res.best_config,
-        "best_value_ms": res.best_value,
-        "stopped": res.stopped,
-        "seconds": res.seconds,
-        "confirmed": res.confirmed,
-        "evaluations": res.meter.evaluations,
-        "observations": [
-            {
-                "key": o.key,
-                "status": o.status,
-                "value_ms": o.value,
-                "config": space.decode(o.trial.genome),
-                "detail": o.detail,
-                "resources": o.resources,
-                "cached": o.cached,
-            }
-            for o in res.observations
-        ],
-    }
-    json.dump(
-        summary,
-        open(os.path.join(args.out_dir, "tune_result.json"), "w"),  # noqa: SIM115
-        indent=1,
-        default=repr,
-    )
-
-
 # --------------------------------------------------------------------- entry
 def rank_main(rank, args, init_method):
     os.environ.setdefault("FLYDSL_DEBUG_DUMP_ASM", "1")
@@ -1428,9 +1087,7 @@ def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument(
-        "--mode", choices=("tune", "ab", "planted", "compile"), default="tune"
-    )
+    ap.add_argument("--mode", choices=("ab", "planted", "compile"), default="ab")
     ap.add_argument("-M", "--M", type=int, default=4096)
     ap.add_argument(
         "--edge", type=lambda s: [int(x) for x in s.split(",") if x], default=[1003, 9]
