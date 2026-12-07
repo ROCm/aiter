@@ -171,6 +171,9 @@ def mha_fwd(
 
     if sm_scale is None:
         sm_scale = 1.0 / (head_dim**0.5)
+    # A zero or negative scale breaks the -inf masking of the softmax recurrence.
+    if not sm_scale > 0:
+        raise ValueError(f"sm_scale must be positive, got {sm_scale}")
 
     def _as_scale(s, name):
         if not isinstance(s, torch.Tensor):
