@@ -106,6 +106,47 @@ def check_asm_decode_rejects_unsupported_widths():
         )
 
 
+def check_gfx950_asm_rejects_page_size():
+    """The gfx950 asm decode and prefill kernels read KV token i at kv_indices[i]
+    times the page stride and ignore the page size, so their launchers refuse
+    any page size but 1."""
+    batch_size, nhead, pages, page_size = 4, 16, 8, 64
+    qo_indptr = torch.arange(batch_size + 1, dtype=torch.int)
+    kv_indptr = qo_indptr * pages
+    kv_indices = torch.arange(batch_size * pages, dtype=torch.int)
+    kv_last_page_lens = torch.full((batch_size,), page_size, dtype=torch.int)
+    scale = torch.ones(1, dtype=torch.float)
+    for dtype in (torch.bfloat16, dtypes.fp8):
+        q = torch.randn((batch_size, nhead, 576)).to(dtype)
+        kv_buffer = torch.randn((batch_size * pages, page_size, 1, 576)).to(dtype)
+        out = torch.empty((batch_size, nhead, 512), dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError, match="supports only page_size 1"):
+            aiter.mla.mla_decode_fwd(
+                q,
+                kv_buffer,
+                out,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_lens,
+                1,
+                page_size=page_size,
+                q_scale=scale,
+                kv_scale=scale,
+            )
+    with pytest.raises(RuntimeError, match="supports only page_size 1"):
+        aiter.mla.mla_prefill_fwd(
+            q.to(torch.bfloat16),
+            kv_buffer.to(torch.bfloat16),
+            out,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_last_page_lens,
+            1,
+        )
+
+
 def check_merges_only_written_splits(
     dtype, nhead: int, tile: int, qlen: int = 1, causal: bool = True
 ) -> None:
@@ -1534,6 +1575,9 @@ def main():
             torch.bfloat16, nhead=128, tile=16, qlen=4, causal=True
         )
         aiter.logger.info("bf16 gqa128 short-KV multi-split merge: passed")
+        # The launchers, like the kernel pick, read the live device.
+        check_gfx950_asm_rejects_page_size()
+        aiter.logger.info("gfx950 asm MLA page_size checks: passed")
     if get_gfx() == "gfx950":
         check_fp8_gqa16_multi_tile_output()
         aiter.logger.info("fp8 gqa16 multi-tile decode: passed")
