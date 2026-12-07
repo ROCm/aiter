@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+import torch
+import triton
+
+from aiter.ops.triton._gluon_kernels.gfx1250.topk.topk_decode import _topk_decode_kernel
+
+NUM_WARPS = 16
+CAP = 8192  # candidates a row's last block selects from
+SAMPLES = 4096  # threshold sample per row (half for rows up to 16 x SAMPLES)
+GMAX = 64  # blocks per row
+CH = 8192  # values a block loads at once
+BLOCKS = 192  # blocks of a launch to aim at (rows x blocks per row)
+
+_scratch: dict = {}
+# outgrown scratch stays allocated: captured graphs keep its addresses
+_retired: list = []
+
+
+def top_k_per_row_decode_gluon(
+    logits: torch.Tensor,
+    next_n: int,
+    seq_lens: torch.Tensor,
+    indices: torch.Tensor,
+    k: int = 2048,
+    values: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Top-k indices of each decode row, as top_k_per_row_decode(stable=True): ascending index order.
+
+    Ties take the smallest index, every NaN ranks above +inf, -0 < +0.
+    logits: float32 [rows, width]; row r reads seq_lens[r // next_n] - next_n + r % next_n + 1 entries.
+    indices: int32 [rows, >= k] output, -1 padded; values: optional float32 [rows, >= k], -inf padded.
+    Calls on one device must not run concurrently (they share counters that every call leaves zeroed).
+    """
+    assert logits.dtype == torch.float32 and logits.dim() == 2 and logits.stride(1) == 1
+    assert indices.dtype == torch.int32 and indices.stride(1) == 1
+    assert k & (k - 1) == 0 and 32 * NUM_WARPS <= k <= CAP // 2
+    rows, width = logits.shape
+    assert width < 1 << 24
+    if rows == 0:
+        return indices
+    grid0 = min(GMAX, max(1, BLOCKS // rows), triton.cdiv(width, CH))
+    key = logits.device
+    sc = _scratch.get(key)
+    if sc is None or sc[0].shape[0] < rows:
+        if sc is not None:
+            _retired.append(sc)
+        n = max(rows, 64)
+        sc = (
+            torch.zeros((n, 2), dtype=torch.int32, device=key),
+            torch.empty((n, 2 * CAP + 32 * NUM_WARPS), dtype=torch.int64, device=key),
+            torch.empty((n, 2 * GMAX), dtype=torch.int64, device=key),
+            torch.empty((n, GMAX * NUM_WARPS), dtype=torch.int32, device=key),
+        )
+        _scratch[key] = sc
+    if values is None:
+        values = indices
+    else:
+        assert values.dtype == torch.float32 and values.stride(1) == 1
+    _topk_decode_kernel[(grid0, rows)](
+        logits,
+        seq_lens,
+        indices,
+        values,
+        sc[1],
+        sc[2],
+        sc[0],
+        sc[3],
+        logits.stride(0),
+        indices.stride(0),
+        values.stride(0),
+        next_n,
+        width,
+        K=k,
+        CH=CH,
+        CAP=CAP,
+        S=SAMPLES,
+        GMAX=GMAX,
+        VEC=4 if width % 4 == 0 and logits.stride(0) % 4 == 0 else 1,
+        HAS_VALS=values is not indices,
+        SHORT=width <= k,  # every row a copy: a small block, no LDS
+        num_warps=8 if width <= k else NUM_WARPS,
+    )
+    return indices
