@@ -944,6 +944,8 @@ def flydsl_fp8_extend(
         float(softmax_scale),
         _fp8_extend_window(window_size),
         q_descale=q_descale,
+        # Opt-in exp-free softmax, for measurement; default keeps the exp path.
+        exp_free=os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") == "1",
     )
     return out
 
