@@ -1756,14 +1756,12 @@ def _fused_moe_impl(
                 moe_buf = torch.empty((0, 0), dtype=dtype, device=topk_ids.device)
             local_topk_ids = None
         elif (
-            M <= moev2_sort.UNSORTED_MAX_TOKENS
+            stage1_func is _mxfp4_a4w4_stage1_fw
+            and _parse_mxfp4_g1_kname(metadata.stage1.keywords["kernelName1"])[
+                "unsorted"
+            ]
             # Both GEMM grids are sized for at most one block per expert.
             and M * topk <= global_E
-            and stage1_func is _mxfp4_a4w4_stage1_fw
-            and block_size_M == 16
-            and _parse_mxfp4_g1_kname(metadata.stage1.keywords["kernelName1"])[
-                "inline_quant"
-            ]
             and _atomic
             and not _is_opus
             and not runtime_stage2_reduce

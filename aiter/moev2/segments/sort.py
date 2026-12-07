@@ -344,11 +344,6 @@ def _adaptive_moe_sort(
     return std
 
 
-# Tokens up to which a BM16 inline-quant MXMOE GEMM1 takes the routes unsorted.
-# The sort it replaces is one launch, ~4 us (gfx950, DeepSeek-V4-Flash TP8 1-8 tokens).
-UNSORTED_MAX_TOKENS = 8
-
-
 def unsorted_routes(topk_ids, model_dim, dtype, output=None):
     """The sort outputs, unfilled, for GEMM1 to write in place of the BM16 sort:
     sorted block b is route b alone, so sorted_expert_ids is topk_ids itself.
