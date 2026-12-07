@@ -26,6 +26,7 @@ sys.path.insert(0, f"{AITER_CSRC_DIR}/cktile_gemm_a8w8_bpreshuffle/")
 from gemm_a8w8_bpreshuffle_cktile_common import (
     BLOCK_PER_CU_MAX,
     DEFAULT_PIPELINE,
+    filter_lds_kernels,
 )
 from gemm_a8w8_bpreshuffle_cktile_common import (
     kernels_list as kernels_list_cktile,
@@ -411,7 +412,7 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
             return []
         filtered_cktile = {
             k: v
-            for k, v in kernels_list_cktile.items()
+            for k, v in filter_lds_kernels(kernels_list_cktile).items()
             if v.BlockPerCu in args.blockPerCu
         }
         # Every cktile pipeline consumes the same host-side data: B preshuffled
