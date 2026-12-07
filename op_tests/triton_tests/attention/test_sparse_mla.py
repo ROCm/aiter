@@ -681,6 +681,8 @@ def test_sparse_mla_masked_id_bounds(
 ):
     """Invalid ids must not wrap or read outside flat and padded pools."""
     _skip_unless_supported("fp8", "tensor")
+    if extra and arch_info.get_arch() not in smd.PACKED_ARCHS:
+        pytest.skip("the two-cache path requires a packed-cache architecture")
     if legacy:
         monkeypatch.setattr(smd, "_TRITON_GE_38", False)
     torch.manual_seed(17)
@@ -818,12 +820,13 @@ def test_sparse_mla_fp8_legacy_triton(monkeypatch):
     _check_masked_zero(with_sink=True, valid_tail=False)
 
 
-def test_sparse_mla_fp8_masked_large_pool():
+def test_sparse_mla_fp8_masked_large_pool(monkeypatch):
     _skip_unless_fp8_kernel()
     size = 5 << 30
     free, _ = torch.cuda.mem_get_info()
     if free < size + (256 << 20):
         pytest.skip("needs 5 GiB for the KV pool")
+    torch.manual_seed(173)
     slots = size // KV_LORA
     cache = torch.empty((slots, KV_LORA), dtype=torch.uint8, device="cuda")
     pages = torch.tensor(
@@ -845,11 +848,22 @@ def test_sparse_mla_fp8_masked_large_pool():
             torch.tensor(
                 [-1, -2147483648, slots, slots + 7], dtype=torch.int32, device="cuda"
             ),
-            torch.full((9,), -1, dtype=torch.int32, device="cuda"),
+            torch.full((256 - 9,), -1, dtype=torch.int32, device="cuda"),
         ]
     )
-    ptr = torch.tensor([0, 9, 18], dtype=torch.int32, device="cuda")
+    ptr = torch.tensor([0, 128, 256], dtype=torch.int32, device="cuda")
     scale = torch.ones(1, dtype=torch.float32, device="cuda")
+    fast_path = smd._sparse_mla_fwd_gfx950_fp8
+    fast_path_used = False
+
+    def checked_fast_path(*args, **kwargs):
+        nonlocal fast_path_used
+        result = fast_path(*args, **kwargs)
+        assert result is not None
+        fast_path_used = True
+        return result
+
+    monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", checked_fast_path)
     out, _ = sparse_mla_fwd(
         q,
         cache,
@@ -870,6 +884,7 @@ def test_sparse_mla_fp8_masked_large_pool():
         torch.tensor([0, 5], dtype=torch.int32, device="cuda"),
         KV_LORA**-0.5,
     )
+    assert fast_path_used, "the 5 GiB masked pool must use the fp8 fast path"
     assert torch.isfinite(out).all()
     assert (out[1] == 0).all()
     error = torch.linalg.vector_norm(out[:1].float() - ref) / torch.linalg.vector_norm(
