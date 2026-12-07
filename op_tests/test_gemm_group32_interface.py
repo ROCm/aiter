@@ -936,7 +936,7 @@ def _preshuffled_operands(m=300, n=512, k=512, dtype=torch.uint8):
 def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
     monkeypatch, case
 ):
-    """`gemm_a8w8_blockscale(isBpreshuffled=True, scales_preshuffled=True)` runs
+    """`gemm_a8w8_blockscale_bpreshuffle(..., scales_preshuffled=True)` runs
     the 8-wave kernel `mxscale_bpreshuffle_8wave_kernel` names, on the scales as
     given, into a bf16 [M, N]; ValueError where it names none."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
@@ -952,13 +952,13 @@ def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
     x, w, xs, ws = _preshuffled_operands()
     if case != "8wave":
         with pytest.raises(ValueError, match="8-wave kernel only"):
-            gemm_op_a8w8.gemm_a8w8_blockscale(
-                x, w, xs, ws, isBpreshuffled=True, scales_preshuffled=True
+            gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+                x, w, xs, ws, scales_preshuffled=True
             )
         assert not ran
         return
-    out = gemm_op_a8w8.gemm_a8w8_blockscale(
-        x, w, xs, ws, isBpreshuffled=True, scales_preshuffled=True
+    out = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+        x, w, xs, ws, scales_preshuffled=True
     )
     ((xs_run, ws_run, y, name),) = ran
     assert name == row["kernelName"]
@@ -967,35 +967,53 @@ def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
     assert (xs_run.data_ptr(), ws_run.data_ptr()) == (xs.data_ptr(), ws.data_ptr())
 
 
+def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
+    """`out=` and `scales_preshuffled=True` together: the kernel writes the
+    caller's buffer and that buffer is what comes back."""
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
+
+    row, ran = _8wave_query_row("8wave"), []
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
+    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
+    monkeypatch.setattr(
+        w8,
+        "run_gemm_a8w8_mxfp8_8wave",
+        lambda x, w, xs, ws, y, name: ran.append(y) or y,
+    )
+    x, w, xs, ws = _preshuffled_operands()
+    buf = torch.empty(300, 512, dtype=torch.bfloat16)
+    out = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+        x, w, xs, ws, out=buf, scales_preshuffled=True
+    )
+    assert ran == [buf] and out is buf
+
+
 def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch):
-    """Off bf16, with split_k, on unshuffled weights, or with a pair of other
-    sizes the flag is refused; and without the flag a 1-D pair is refused as
-    before, never read as pre-shuffled (a flattened row-major pair can have the
-    pre-shuffled sizes: M and N multiples of 256)."""
+    """Off bf16, or with a pair of other sizes, the flag is refused."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
 
     row = _8wave_query_row("8wave")
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
     monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
     args = _preshuffled_operands()
-    pre = {"isBpreshuffled": True, "scales_preshuffled": True}
     with pytest.raises(ValueError, match="bf16 output"):
-        gemm_op_a8w8.gemm_a8w8_blockscale(*args, dtype=torch.float16, **pre)
-    with pytest.raises(ValueError, match="split_k"):
-        gemm_op_a8w8.gemm_a8w8_blockscale(*args, split_k=2, **pre)
-    with pytest.raises(ValueError, match="preshuffled weights"):
-        gemm_op_a8w8.gemm_a8w8_blockscale(*args, scales_preshuffled=True)
+        gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+            *args, dtype=torch.float16, scales_preshuffled=True
+        )
     x, w, xs, ws = args
     with pytest.raises(ValueError, match="takes a 1-D 1x32 e8m0 pair"):
-        gemm_op_a8w8.gemm_a8w8_blockscale(x, w, xs[:-32], ws, **pre)
-    flat = _preshuffled_operands(m=512, n=512)  # row-major pair of the same sizes
-    with pytest.raises(AssertionError, match="group32 scale shapes"):
-        gemm_op_a8w8.gemm_a8w8_blockscale(*flat, isBpreshuffled=True)
+        gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+            x, w, xs[:-32], ws, scales_preshuffled=True
+        )
+    with pytest.raises(ValueError, match="takes a 1-D 1x32 e8m0 pair"):
+        gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+            x, w, xs.view(-1, 16), ws.view(-1, 16), scales_preshuffled=True
+        )
 
 
 def test_preshuffled_scales_never_reach_a_provider(monkeypatch):
-    """A provider naming `gemm_a8w8_blockscale` without a version is served the
-    current contract: it is offered row-major calls (v1, unchanged), never a
+    """A provider naming `gemm_a8w8_blockscale_bpreshuffle` without a version is
+    served the routed contract: it is offered row-major calls, never a
     pre-shuffled pair it would read as row-major."""
     from aiter import plugin
 
@@ -1004,7 +1022,7 @@ def test_preshuffled_scales_never_reach_a_provider(monkeypatch):
     class Provider:
         name = "versionless"
         api_versions = frozenset({plugin.API_VERSION})
-        op_versions = ("gemm_a8w8_blockscale",)
+        op_versions = ("gemm_a8w8_blockscale_bpreshuffle",)
 
         def select(self, op, args, kwargs):
             offered.append(op)
@@ -1025,22 +1043,22 @@ def test_preshuffled_scales_never_reach_a_provider(monkeypatch):
         "_gemm_mxscale_bpreshuffle_preshuffled",
         lambda x, w, *a: ran.append("pre") or torch.empty(x.shape[0], w.shape[0]),
     )
-    monkeypatch.setattr(
-        gemm_op_a8w8,
-        "_gemm_a8w8_blockscale_native",
-        lambda x, w, *a: ran.append("row") or torch.empty(x.shape[0], w.shape[0]),
-    )
     try:
         x, w, xs, ws = _preshuffled_operands()
-        gemm_op_a8w8.gemm_a8w8_blockscale(
-            x, w, xs, ws, isBpreshuffled=True, scales_preshuffled=True
+        gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+            x, w, xs, ws, scales_preshuffled=True
         )
         assert ran == ["pre"] and offered == []
-        gemm_op_a8w8.gemm_a8w8_blockscale(
-            x, w, torch.empty(300, 16), torch.empty(512, 16), isBpreshuffled=True
+        monkeypatch.setattr(
+            gemm_op_a8w8,
+            "_gemm_a8w8_blockscale_bpreshuffle_native",
+            lambda x, w, *a: ran.append("row") or torch.empty(x.shape[0], w.shape[0]),
+        )
+        gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+            x, w, torch.empty(300, 16), torch.empty(512, 16)
         )
         assert ran == ["pre", "row"]
-        assert offered == [plugin.Op("gemm_a8w8_blockscale", 1)]
+        assert [op.name for op in offered] == ["gemm_a8w8_blockscale_bpreshuffle"]
     finally:
         plugin._reset_for_testing()
 
@@ -1082,12 +1100,11 @@ def test_the_8wave_kernel_it_names_reads_preshuffled_scales_bitwise(m, n, k):
     want = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
         x, wq, xs.view(e8), ws.view(e8)
     )
-    got = gemm_op_a8w8.gemm_a8w8_blockscale(
+    got = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
         x,
         wq,
         shuffle_scale(xs.view(e8)).view(-1),
         shuffle_scale(ws.view(e8)).view(-1),
-        isBpreshuffled=True,
         scales_preshuffled=True,
     )
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
@@ -1417,12 +1434,11 @@ def test_aot_replays_the_preshuffled_8wave_kernel(tmp_path):
                     aot.replay(job)
             e8m0 = dtypes.fp8_e8m0
             with identified_kernels() as launched:
-                gemm_op_a8w8.gemm_a8w8_blockscale(
+                gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
                     torch.empty((m, k), dtype=dtypes.fp8, device="cuda"),
                     torch.empty((n, k), dtype=dtypes.fp8, device="cuda"),
                     torch.empty(m * k // 32, dtype=e8m0, device="cuda"),
                     torch.empty(n * k // 32, dtype=e8m0, device="cuda"),
-                    isBpreshuffled=True,
                     scales_preshuffled=True,
                 )
             assert launched and launched <= replayed

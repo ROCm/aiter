@@ -14,7 +14,7 @@ On gfx950 it also runs the 8-wave kernel with preshuffled
 (aiter.ops.shuffle.shuffle_scale, flattened) x/w scales over the shapes given by
 -mnk_preshuffled: the result must equal the row-major-scale result bit for bit,
 rows of a partial 32-row scale group included. Over -mnk_public_preshuffled it
-times the public gemm_a8w8_blockscale(isBpreshuffled=True) on the same scales
+times the public gemm_a8w8_blockscale_bpreshuffle on the same scales
 row-major and pre-shuffled (scales_preshuffled=True), at the shapes whose tuned
 row is the 8-wave kernel (mxscale_bpreshuffle_8wave_kernel), bitwise equal.
 """
@@ -150,7 +150,7 @@ def test_gemm_8wave_preshuffled_scales(m, n, k):
 @benchmark()
 def test_public_gemm_preshuffled_scales(m, n, k):
     from aiter.ops.gemm_op_a8w8 import (
-        gemm_a8w8_blockscale,
+        gemm_a8w8_blockscale_bpreshuffle,
         mxscale_bpreshuffle_8wave_kernel,
     )
 
@@ -167,14 +167,13 @@ def test_public_gemm_preshuffled_scales(m, n, k):
         shuffle.shuffle_scale(w_scale).view(-1),
     )
     row, row_us = run_perftest(
-        gemm_a8w8_blockscale, x, weight, x_scale, w_scale, isBpreshuffled=True
+        gemm_a8w8_blockscale_bpreshuffle, x, weight, x_scale, w_scale
     )
     out, pre_us = run_perftest(
-        gemm_a8w8_blockscale,
+        gemm_a8w8_blockscale_bpreshuffle,
         x,
         weight,
         *pre,
-        isBpreshuffled=True,
         scales_preshuffled=True,
     )
     assert torch.equal(
@@ -249,7 +248,7 @@ if __name__ == "__main__":
         type=dtypes.str2tuple,
         nargs="*",
         default=PUBLIC_PRESHUFFLED_MNK,
-        help="""M,N,K shapes timed through the public gemm_a8w8_blockscale on
+        help="""M,N,K shapes timed through the public gemm_a8w8_blockscale_bpreshuffle on
         row-major and pre-shuffled scales (gfx950).
         e.g.: -mnk_public_preshuffled 8192,9856,6144""",
     )
@@ -276,6 +275,6 @@ if __name__ == "__main__":
             ]
         )
         aiter.logger.info(
-            f"gemm_a8w8_blockscale row-major vs pre-shuffled scales:\n"
+            f"gemm_a8w8_blockscale_bpreshuffle row-major vs pre-shuffled scales:\n"
             f"{df.to_markdown()}"
         )

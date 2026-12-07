@@ -1691,24 +1691,24 @@ def _mxfp8_8wave_row(config: dict | None) -> bool:
 
 
 def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
-    """The tuned kernel name ``gemm_a8w8_blockscale(..., isBpreshuffled=True)``
-    runs for a 1x32 E8M0 GEMM of these shapes with a bf16 output when that
-    kernel is gfx950's unsplit 8-wave mxfp8 GEMM, else None: a bmm or mxpsh
-    row, no tuned row, a tail-split (``_ns``) 8-wave row, or an M x N x K past
-    the 8-wave kernel's 32-bit indexing.
+    """The tuned kernel name ``gemm_a8w8_blockscale_bpreshuffle`` runs for a
+    1x32 E8M0 GEMM of these shapes with a bf16 output when that kernel is
+    gfx950's unsplit 8-wave mxfp8 GEMM, else None: a bmm or mxpsh row, no tuned
+    row, a tail-split (``_ns``) 8-wave row, or an M x N x K past the 8-wave
+    kernel's 32-bit indexing.
 
     That kernel also reads both scales pre-shuffled, faster than row-major: the
     layout ``aiter.ops.shuffle.shuffle_scale`` writes (rows padded to 256, K a
     multiple of 256), flattened to 1-D. A caller that writes the activation
     scales itself can write that layout for exactly the GEMMs this names and
-    pass both with ``gemm_a8w8_blockscale(..., isBpreshuffled=True,
+    pass both with ``gemm_a8w8_blockscale_bpreshuffle(...,
     scales_preshuffled=True)``. The 8-wave kernel runs a tail split only on
     row-major scales, so a split row is left out. For one weight the answer
     can change with M (other rows run bmm or mxpsh on row-major scales), so
     such a caller keeps the weight's scales in both layouts. Pre-shuffled
     calls run aiter's kernel and are not offered to a plugin provider, even
-    one enabled for ``gemm_a8w8_blockscale``; the answer does not depend on
-    the plugin state.
+    one enabled for ``gemm_a8w8_blockscale_bpreshuffle``; the answer does not
+    depend on the plugin state.
     """
     config = get_mxscale_bpreshuffle_config(m, n, k, "1x32")
     if not _mxfp8_8wave_row(config) or config["libtype"] != "flydsl":
@@ -1743,10 +1743,10 @@ def _preshuffled_group32(XQ, WQ, x_scale, w_scale) -> bool:
     )
 
 
-def _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, dtype):
-    """A pre-shuffled 1x32 pair on (16, 16)-preshuffled weights: the 8-wave
-    kernel of the tuned row (`mxscale_bpreshuffle_8wave_kernel`), the only one
-    that reads that layout."""
+def _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, Y):
+    """A pre-shuffled 1x32 pair on (16, 16)-preshuffled weights, into ``Y``: the
+    8-wave kernel of the tuned row (`mxscale_bpreshuffle_8wave_kernel`), the
+    only one that reads that layout."""
     (m, k), n = XQ.shape, WQ.shape[0]
     if not _preshuffled_group32(XQ, WQ, x_scale, w_scale):
         raise ValueError(
@@ -1756,15 +1756,14 @@ def _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, dtype):
             f"{tuple(w_scale.shape)} {w_scale.dtype} for M={m} N={n} K={k}"
         )
     kernel = mxscale_bpreshuffle_8wave_kernel(m, n, k)
-    if kernel is None or dtype != dtypes.bf16:
+    if kernel is None or Y.dtype != dtypes.bf16:
         raise ValueError(
             f"pre-shuffled 1x32 e8m0 scales run the 8-wave kernel only: bf16 output "
             f"and a GEMM mxscale_bpreshuffle_8wave_kernel names, got M={m} N={n} "
-            f"K={k} {dtype=} (kernel {kernel})"
+            f"K={k} dtype={Y.dtype} (kernel {kernel})"
         )
     from .flydsl.gemm_a8w8_mxfp8_8wave import run_gemm_a8w8_mxfp8_8wave
 
-    Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
     e8m0 = dtypes.fp8_e8m0
     return run_gemm_a8w8_mxfp8_8wave(
         XQ, WQ, x_scale.view(e8m0), w_scale.view(e8m0), Y, kernel
@@ -1877,16 +1876,12 @@ def _gemm_a8w8_blockscale_native(
     isBpreshuffled: bool = False,
     split_k: int | None = None,
 ) -> torch.Tensor:
-    """The body of :func:`gemm_a8w8_blockscale` on row-major scales, which
-    routes to no provider.
+    """The body of :func:`gemm_a8w8_blockscale`, which routes to no provider.
 
-    The public name is a ``torch_compile_guard`` custom op; on row-major scales
-    it calls :func:`_gemm_a8w8_blockscale_routed`, the routed custom op, which
-    runs this body unless a provider serves the call. Both ops' fakes run in
-    place of the body on FakeTensors. The FlyDSL AOT replay
-    (``aiter/aot/flydsl/gemm.py``) calls this one, so that its dry run reaches
-    the FlyDSL kernels of the tuned rows, as the bpreshuffle replay names
-    ``out=``.
+    The public name is a routed custom op, whose fake runs in place of the
+    body on FakeTensors. The FlyDSL AOT replay (``aiter/aot/flydsl/gemm.py``)
+    calls this one, so that its dry run reaches the FlyDSL kernels of the
+    tuned rows, as the bpreshuffle replay names ``out=``.
     """
     is_group32 = _group32_w_scale_block(XQ, WQ, x_scale, w_scale) is not None
     # A malformed byte-scale layout must not fall through to FP32 CK dispatch.
@@ -1991,40 +1986,7 @@ def _gemm_a8w8_blockscale_native(
 
 
 @_route(op="gemm_a8w8_blockscale", fake=gemm_a8w8_blockscale_fake, mutates_args=[])
-def _gemm_a8w8_blockscale_routed(
-    XQ: Tensor,
-    WQ: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    dtype: torch.dtype = dtypes.bf16,
-    isBpreshuffled: bool = False,
-    split_k: int | None = None,
-) -> torch.Tensor:
-    """:func:`gemm_a8w8_blockscale` on row-major scales -- the routed contract,
-    unchanged by ``scales_preshuffled``, which never reaches a provider.
-
-    Returns a newly allocated ``[M, N]`` tensor of ``dtype``; it writes through
-    none of its arguments, and a provider serving it allocates its result too.
-    """
-    return _gemm_a8w8_blockscale_native(
-        XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k
-    )
-
-
-def _gemm_a8w8_blockscale_guard_fake(
-    XQ: Tensor,
-    WQ: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    dtype: torch.dtype = dtypes.bf16,
-    isBpreshuffled: bool = False,
-    split_k: int | None = None,
-    scales_preshuffled: bool = False,
-) -> torch.Tensor:
-    return gemm_a8w8_blockscale_fake(XQ, WQ, x_scale, w_scale, dtype)
-
-
-@torch_compile_guard(mutates_args=[], gen_fake=_gemm_a8w8_blockscale_guard_fake)
+@torch_compile_guard(mutates_args=[], gen_fake=gemm_a8w8_blockscale_fake)
 def gemm_a8w8_blockscale(
     XQ: Tensor,
     WQ: Tensor,
@@ -2033,7 +1995,6 @@ def gemm_a8w8_blockscale(
     dtype: torch.dtype = dtypes.bf16,
     isBpreshuffled: bool = False,
     split_k: int | None = None,
-    scales_preshuffled: bool = False,
 ) -> torch.Tensor:
     """Blockscaled A8W8 GEMM with configuration-first backend dispatch.
 
@@ -2049,27 +2010,12 @@ def gemm_a8w8_blockscale(
     Group32 with isBpreshuffled (weights shuffled (16, 16)) goes to
     gemm_a8w8_blockscale_bpreshuffle's E8M0 route and its
     AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE table.
-    ``scales_preshuffled=True`` (with isBpreshuffled) takes a 1x32 e8m0 pair in
-    ``aiter.ops.shuffle.shuffle_scale``'s layout, flattened to 1-D (rows padded
-    to 256, K a multiple of 256), and runs the tuned row's 8-wave kernel, the
-    only one that reads it, with a bf16 output. A GEMM
-    ``mxscale_bpreshuffle_8wave_kernel`` names no kernel for, or a pair of
-    other sizes, raises ValueError. Without the flag a 1-D pair is refused as
-    before. These calls do not route, so a provider enabled for this op does
-    not serve them and no plugin decision is recorded: a provider serves
-    :func:`_gemm_a8w8_blockscale_routed`'s contract, row-major scales only.
 
     Returns a newly allocated ``[M, N]`` tensor of ``dtype``; there is no
     caller-owned output buffer on this contract. ``gemm_a8w8_blockscale_bpreshuffle``
     is the one that takes an ``out=``.
     """
-    if scales_preshuffled:
-        if not isBpreshuffled:
-            raise ValueError("pre-shuffled scales need (16, 16)-preshuffled weights")
-        if split_k is not None:
-            raise ValueError("pre-shuffled scales take no split_k override")
-        return _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, dtype)
-    return _gemm_a8w8_blockscale_routed(
+    return _gemm_a8w8_blockscale_native(
         XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k
     )
 
@@ -2141,6 +2087,7 @@ def gemm_a8w8_blockscale_bpreshuffle_fake(
     w_scale: Tensor,
     dtype: torch.dtype = dtypes.bf16,
     out: Tensor | None = None,
+    scales_preshuffled: bool = False,
 ) -> Tensor:
     # Must mirror the real signature (incl. out=): the abstract_impl forwards the
     # out= kwarg here at trace time. When out is given the real fn returns it, so
@@ -2170,6 +2117,7 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
     w_scale: Tensor,
     dtype: torch.dtype = dtypes.bf16,
     out: Tensor | None = None,
+    scales_preshuffled: bool = False,
 ) -> Tensor:
     """Block-scaled A8W8 GEMM whose weight is already in MFMA-fragment order.
 
@@ -2193,6 +2141,10 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
             match ``(M, N)``, ``dtype`` and device. Not every backend can
             honour it: the triton fallbacks self-allocate and assert rather
             than silently return a different address.
+        scales_preshuffled: both scales are a 1x32 e8m0 pair in
+            ``aiter.ops.shuffle.shuffle_scale``'s layout, flattened to 1-D
+            (rows padded to 256, K a multiple of 256), instead of row-major.
+            See :func:`gemm_a8w8_blockscale_bpreshuffle`.
 
     Returns the output tensor -- ``out`` itself when one was passed.
     """
@@ -2217,6 +2169,12 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
         Y = out
     else:
         Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+
+    if scales_preshuffled:
+        # The 8-wave kernel of the tuned row, on scales it reads as given: a
+        # 1-D pair must not fall through to the row-major dispatch below.
+        _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, Y)
+        return Y
 
     if (
         x_scale.dtype == dtypes.fp8_e8m0
@@ -2495,6 +2453,7 @@ def gemm_a8w8_blockscale_bpreshuffle(
     w_scale: Tensor,
     dtype: torch.dtype = dtypes.bf16,
     out: Tensor | None = None,
+    scales_preshuffled: bool = False,
 ) -> Tensor:
     """Block-scaled A8W8 GEMM whose weight is already in MFMA-fragment order.
 
@@ -2520,11 +2479,23 @@ def gemm_a8w8_blockscale_bpreshuffle(
     runs AITER's own kernel, which is what naming the buffer asked for -- and
     what pins the result to a FIXED address, so this GEMM's consumer can be
     captured into a cudagraph without a per-step input copy.
+
+    ``scales_preshuffled=True`` takes a 1x32 e8m0 pair in
+    ``aiter.ops.shuffle.shuffle_scale``'s layout, flattened to 1-D (both
+    scales: rows padded to 256, K a multiple of 256), instead of row-major
+    ones, and runs the tuned row's 8-wave kernel, the only one that reads that
+    layout, with a bf16 output (``out`` is honoured). It raises ValueError for
+    a GEMM :func:`mxscale_bpreshuffle_8wave_kernel` names no kernel for, a
+    pair of other sizes, or a non-bf16 output. Without the flag a 1-D pair is
+    not a layout this op reads. Like ``out=``, the flag bypasses routing, for
+    the same reason as a different contract: a provider serving the routed
+    contract reads row-major scales, so it is never offered a 1-D pair, even
+    one enabled for this op; no plugin decision is recorded for these calls.
     """
-    if out is None:
+    if out is None and not scales_preshuffled:
         return _gemm_a8w8_blockscale_bpreshuffle_routed(XQ, WQ, x_scale, w_scale, dtype)
     return _gemm_a8w8_blockscale_bpreshuffle_native(
-        XQ, WQ, x_scale, w_scale, dtype, out
+        XQ, WQ, x_scale, w_scale, dtype, out, scales_preshuffled
     )
 
 
