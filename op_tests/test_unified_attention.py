@@ -399,6 +399,12 @@ def test_geometry(dtype, causal, page, kind, layout):
     poison_kv_tails(case, kv_lens)
     # An empty-KV row has no softmax support; the kernel writes zeros there.
     want = torch.nan_to_num(reference(case, query_lens, kv_lens))
+    # Four padding columns, so even the widest row has entries past its pages.
+    table = case["block_table"]
+    case["block_table"] = torch.zeros(
+        table.shape[0], table.shape[1] + 4, device="cuda", dtype=torch.int32
+    )
+    case["block_table"][:, : table.shape[1]] = table
     for row, n in enumerate(kv_lens):
         case["block_table"][row, -(-n // page) :] = TABLE_PADS[row % len(TABLE_PADS)]
     apply_layout(case, layout)
