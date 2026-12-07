@@ -52,6 +52,7 @@ def _atomic_bf16_epilog(
     BN,
     is_gfx942=False,
     dense=False,
+    wait_loads=False,
 ):
     # dense (the shared-expert prologue): row m_row + r is the token and the weight is
     # 1.0. The sorted ids and weights are not read.
@@ -117,6 +118,12 @@ def _atomic_bf16_epilog(
                 lds_base_fptr[idx] = fx.Float32(vec[v])
 
     gpu.barrier()
+    if const_expr(wait_loads):
+        # The id / weight loads above are consumed inside the per-row-group ifs
+        # below, after earlier groups' atomics. vmcnt counts in issue order, so a
+        # wait on one of them there would also wait for those atomics to return.
+        # Waiting here, where only the small loads are outstanding, removes that.
+        rocdl.s_waitcnt(vmcnt=0)
 
     for mr in range_constexpr(M_REPS):
         row_in_block = fx.Int32(mr * 8) + m_lane
@@ -426,6 +433,17 @@ def _gemm2_body_a16w4(
             for mi in range_constexpr(m_repeat):
                 accm[mi][ni].store(Vec(accm[mi][ni].load()) + _b4)
 
+    # gfx950 bf16 atomic, tile_n 128 at tile_m >= 64: drain the sorted-id / weight
+    # loads before the first atomic (see _atomic_bf16_epilog).
+    _ep_wait = (
+        w_dtype == "bf16"
+        and str(rocm_arch).startswith("gfx950")
+        and not use_reduce
+        and not dense
+        and arg_bias is None
+        and TILE_N == 128
+        and BM >= 64
+    )
     gpu.barrier()
     lds_acc_base_i32 = fx.Int32(fx.ptrtoint(lds_raw_ptr))
     accm_v = [
@@ -466,6 +484,7 @@ def _gemm2_body_a16w4(
             TILE_N,
             _is_gfx942,
             dense,
+            _ep_wait,
         )
 
 

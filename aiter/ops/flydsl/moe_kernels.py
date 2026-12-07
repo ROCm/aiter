@@ -847,13 +847,13 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     fp16 buffer, so only ``out_dtype=="bf16"`` emits names. Tuner and AOT
     replay (``aiter.aot.flydsl.moe._caller_inputs``) use these bf16 names.
 
-    gfx950 also gets ``_xcd1`` names for tile_m 32 / 64 (the a16w4 tag, e.g.
+    gfx950 also gets ``_xcd1`` names for tile_m 32 / 64 / 128 (the a16w4 tag, e.g.
     ``..._t64x128x128_bnt0_xcd1``, ``..._t64x32x128_bnt0_xcd1_kw2``). Without
     the tag stage 1 maps workgroup id -> tile directly, so the n-tiles of one
     m-block (same A rows, same expert W rows) run on different XCDs and each
     XCD's L2 fetches them again. ``_xcd1`` gives each XCD a contiguous run of
-    tiles (``xcd_tile_map``). It is opt-in per tuned row: it loses at
-    tile_m 128, and group sizes above 1 never beat 1.
+    tiles (``xcd_tile_map``). It is opt-in per tuned row (at tile_m 128 it wins
+    at inter_dim 256 / 384 and not at 512), and group sizes above 1 never beat 1.
     """
     if out_dtype != "bf16":
         return {}
@@ -863,7 +863,7 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     tile_ks = [128, 256]
     tile_ms = [16, 32, 64, 128]
     tile_ns = [16, 32, 64, 128]
-    xcd_tile_ms = (32, 64) if _a16w16_gfx950_names() else ()
+    xcd_tile_ms = (32, 64, 128) if _a16w16_gfx950_names() else ()
 
     def _emit(tm, tn, tk, *, kw=1, bnt=2, xcd=0):
         name = flydsl_kernel_name(1, a_dtype, b_dtype, out_dtype, tm, tn, tk)
