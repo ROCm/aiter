@@ -577,6 +577,12 @@ def test_rmsnorm_quant_y_scale_bad_shape_raises(variant):
         y_scale = torch.empty(shape, dtype=torch.float32, device="cuda")
         with pytest.raises(ValueError, match="yscale"):
             _quant_call(variant, x, residual, x_scale, y_scale, weight)
+    for y_scale in [
+        torch.empty(1, dtype=torch.float32, device="cuda").expand(M),
+        torch.empty((1, 1), dtype=torch.float32, device="cuda").expand(M, 1),
+    ]:
+        with pytest.raises(ValueError, match="yscale"):
+            _quant_call(variant, x, residual, x_scale, y_scale, weight)
 
 
 @pytest.mark.parametrize("variant", _SMOOTH_VARIANTS)

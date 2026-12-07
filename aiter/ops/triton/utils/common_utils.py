@@ -64,7 +64,9 @@ def get_row_scale_stride(
 
     `yscale` is `(n_rows,)` or `(n_rows, 1)`. A strided view such as `buf[:, 0]`
     is fine because the kernels store at `row * stride`. Any other shape raises
-    `ValueError` instead of letting the kernel write outside the tensor.
+    `ValueError` instead of letting the kernel write outside the tensor. A zero
+    row stride with more than one row, such as an expanded view, also raises
+    `ValueError` because all rows would write to the same address.
     """
     if yscale.ndim not in (1, 2) or (yscale.ndim == 2 and yscale.shape[1] != 1):
         raise ValueError(
@@ -74,6 +76,11 @@ def get_row_scale_stride(
     if yscale.shape[0] != n_rows:
         raise ValueError(
             f"{name} must have {n_rows} rows, got shape {tuple(yscale.shape)}."
+        )
+    if yscale.stride(0) == 0 and n_rows > 1:
+        raise ValueError(
+            f"{name} must not have a zero row stride, got stride "
+            f"{tuple(yscale.stride())}."
         )
     return yscale.stride(0)
 
