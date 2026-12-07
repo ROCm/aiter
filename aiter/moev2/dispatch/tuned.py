@@ -59,6 +59,7 @@ def clear_cache():
 
 _ACT_TYPE_DISABLED_KEY = "__ignore__"
 
+# The columns a tuned-table row is keyed on.
 INDEX_COLUMNS = (
     "gfx",
     "cu_num",

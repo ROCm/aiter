@@ -393,6 +393,8 @@ def _structures(texts) -> tuple:
 
 @dataclass(frozen=True)
 class Region:
+    """The part of an `Entry`'s class where `when` holds, and what serves it."""
+
     when: When
     prefer: tuple = ()  # structures (segment-name tuples), best first
     # Instead of `prefer`: what the legacy code runs here (not ported yet); the problems
@@ -411,6 +413,9 @@ class Region:
 
 @dataclass(frozen=True)
 class Entry:
+    """One class of problems (`match`), split into `Region`s. Not
+    `call_cache.Entry`, a cached decision."""
+
     name: str
     match: Match
     regions: tuple = ()

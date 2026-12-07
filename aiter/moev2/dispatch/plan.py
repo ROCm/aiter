@@ -12,11 +12,17 @@ from dataclasses import dataclass, field
 from ..segments.base import Params, Segment
 from .buf import Buf
 
+# Where a plan comes from: "tuned", the call's exact tuned row; "default", the
+# default ranking (no tuned row), or a path's only plan; "override", the ranking
+# while AITER_BYPASS_TUNE_CONFIG ignores a tuned row; "profile" and "online" are
+# reserved (nothing produces them yet).
 SOURCES = ("override", "tuned", "profile", "online", "default")
 
 
 @dataclass(frozen=True)
 class SegmentChoice:
+    """A segment of a plan, with its segment-local parameters (the kernel name, ...)."""
+
     segment: Segment
     params: Params = field(default_factory=Params)
 
@@ -34,6 +40,10 @@ StructureKey = tuple
 
 @dataclass(frozen=True)
 class MoePlan:
+    """What v2 runs for a problem: `segments` cover the op chain (`ops.chain`) in
+    order, `boundaries` are the `Buf`s between consecutive segments, `params` the
+    structure parameters they share, and `source` where the plan came from."""
+
     segments: tuple  # SegmentChoice, in chain order
     source: str
     params: Params = field(

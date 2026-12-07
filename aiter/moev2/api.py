@@ -321,6 +321,7 @@ def fhmoe_call(call) -> dict | None:
     }
 
 
+# The error of a v2 API call no active path claims: the v2 API has no legacy fallback.
 NO_PATH = (
     "no aiter.moev2 path handles this fused_moe call yet; "
     "use aiter.fused_moe.fused_moe (the legacy code)"

@@ -11,11 +11,19 @@ from dataclasses import dataclass
 
 from ..problem import ScaleSpec
 
+# What a boundary holds: "tokens", the activations, one row per token (GEMM1's
+# input); "sorted", the sort's routing (sorted ids, weights, expert ids); "inter",
+# the intermediate (GEMM2's input); "routed_out", each route's output, before the
+# combine sums it; "p2p_scatter", that output written into the peers' slots;
+# "out", the output.
 KINDS = ("tokens", "sorted", "inter", "routed_out", "p2p_scatter", "out")
 
 
 @dataclass(frozen=True)
 class Buf:
+    """A boundary between segments: what one produces (`Segment.produces`) and a
+    later one reads (`Segment.reads`)."""
+
     # fmt None: "sorted" (routing, not values), the caller's own hidden_states, or, in
     # `Segment.reads`, any format. In `Segment.reads` only, layout None: any layout; a
     # frozenset: any of those layouts.

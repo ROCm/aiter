@@ -33,6 +33,7 @@ NAME = "mega_moe_tp"
 
 # The fused tail's side inputs (`MegaMoeTP.forward`'s `tail`, in its order).
 TAIL = ("res_in", "res_out", "norm_w")
+# The side-input flag of the bf16 variant of the fused tail.
 TAIL_BF16 = "tail_bf16"
 
 

@@ -51,6 +51,8 @@ _USE_FLYDSL_MOE_SORTING = os.environ.get("AITER_USE_FLYDSL_MOE_SORTING", "0") ==
 # Adaptive sort has no shape fallback, so output_aux is limited to generated shapes.
 _MOE_SORT_BACKEND = os.environ.get("AITER_MOE_SORT_BACKEND", "auto").lower()
 
+# The `output_aux` that asks for the Opus auxiliary sort (`_aux_uses_opus` may still
+# pick the fused one at block size 16).
 AUX_SORT_OPUS = "opus"
 
 

@@ -238,6 +238,9 @@ FEATURES = frozenset(
 
 @dataclass(frozen=True)
 class MoeProblem:
+    """What dispatch decides on, for one call or one engine geometry; the resolver
+    picks a plan for it."""
+
     arch: str
     cu_num: int
     shape: Shape

@@ -9,6 +9,11 @@ path). `LocalDispatch` resolves each legacy dispatch key once, as the cached leg
 `get_2stage_cfgs` does, and runs the plan with `executor.run`, with the lookup after
 sorting in between, except for a 1-stage plan, which has no second lookup.
 
+A local path module (`a8w4.py`, ...) defines `NAME`, `ARCHS`, `SEGMENTS`, `takes`,
+`why_not` (this module's `why_not`, given what the path allows beyond the defaults:
+`ACTIVATIONS`, `GATE_MODES`, ...) and `LOCAL` (its `LocalDispatch`), and registers
+its `PATH`.
+
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
 aiter/moev2/README.md.
@@ -45,7 +50,9 @@ from ..shapes import get_inter_dim, get_padded_M
 # with the first lookup's, so the second lookup only logs, or raises.
 _RELOOKUP_DROPS = frozenset({"act_scales", "num_local_tokens", "scatter"})
 _RELOOKUP_DROPS_EXTRAS = frozenset({"disable_inline_sort", "exclude_mxmoe"})
+# `LocalDispatch._dispatch` with `emit` False, for a key whose resolution raises.
 _UNRESOLVED = object()
+# The `call_cache.SIGNATURE` of a call `route_to_v2` did not key.
 _UNCACHED = (call_cache.OFF, None, None)
 
 # `fused_moe_` arguments no local path supports yet.

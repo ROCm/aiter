@@ -113,6 +113,7 @@ class RowRejection:
     warning: str | None
 
 
+# No extra stage 1 parameters (`DefaultKernels.options`).
 NO_OPTIONS = FrozenMap()
 
 
@@ -171,6 +172,7 @@ class MemoryNeed:
         return self.device + self.symmetric
 
 
+# The values of `Segment.reach`, described there.
 REACHES = ("ranked", "tuned", "hibernating")
 
 

@@ -59,6 +59,11 @@ EXPLAIN_PREFIX = "[aiter.moe] "
 
 @dataclass(frozen=True)
 class Resolution:
+    """What the resolver decides for a problem: `plan` and its `metadata`, or
+    `declined`, why v2 leaves the call to the legacy code. `logs`: what the legacy
+    code logs for the same call; `explain`: the AITER_MOE_EXPLAIN lines (none
+    unless it is set)."""
+
     plan: MoePlan | None  # None when declined
     metadata: MOEMetadata | None = (
         None  # the plan lowered to the legacy stage callables

@@ -122,11 +122,18 @@ class EngineContext:
 
 @dataclass(frozen=True)
 class Health:
+    """`MoeEngine.health()`: `ok`, or the reasons it is not (in EP/TP, each prefixed
+    with its rank)."""
+
     ok: bool
     reasons: tuple = ()
 
 
 class EngineState(enum.Enum):
+    """An engine's lifecycle: CREATED; `prepare()` gives PREPARED, or READY when no
+    bucket is captured; `capture()` gives READY; `forward()` ACTIVE; a failure
+    FAILED (only `abort()` is allowed then); `release()` or `abort()` RELEASED."""
+
     CREATED = "created"
     PREPARED = "prepared"
     READY = "ready"
@@ -889,6 +896,7 @@ def _canonical(value):
 
 # Local MoE through the migration paths.
 
+# The `fused_moe` arguments every forward passes: never a template's `options`.
 _PER_CALL = (
     "hidden_states",
     "w1",
@@ -901,6 +909,8 @@ _PER_CALL = (
     "bias2",
     "output",
 )
+# The per-call `fused_moe` tensors a template may declare (`side_inputs`); each
+# changes the dispatch key.
 LOCAL_SIDE_INPUTS = frozenset({"a1_scale", "a2_scale", "num_local_tokens"})
 # FHMoE (the shared expert) and the EP scatter are not served by MoeEngine yet.
 _NOT_SUPPORTED = (

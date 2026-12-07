@@ -36,6 +36,9 @@ __all__ = ["FusedMoeImplResolutionError", "WholeGraph", "resolve_fused_moe_impl"
 
 
 class WholeGraph(Segment):
+    """A tuned row's whole-graph implementation (`impl__<name>__<config>`): one
+    segment for the whole chain, from the sort to the reduce."""
+
     name = "impl.whole_graph"
     reach = "tuned"
     prefixes = (kernel_names.IMPL,)

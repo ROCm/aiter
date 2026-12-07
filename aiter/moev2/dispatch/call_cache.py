@@ -65,6 +65,8 @@ OFF, ON, CHECK = "0", "1", "check"
 AITER_MOEV2_ENV_READ = "AITER_MOEV2_ENV_READ"
 ONCE, EACH_CALL = "once", "call"
 
+# How `signature` keys a parameter (the classes of `PARAMS`; the module docstring
+# describes each).
 VALUE, PRESENT, WEIGHT, ROWS, EXEC = "value", "present", "weight", "rows", "exec"
 KINDS = (VALUE, PRESENT, WEIGHT, ROWS, EXEC)
 
@@ -147,6 +149,9 @@ class CallCacheMismatch(RuntimeError):
 
 
 class _Miss:
+    """What a lookup that found nothing returns (`Store.get`, `Entry.decisions`):
+    not None, which a cached decision can be."""
+
     def __repr__(self):
         return "MISS"
 
@@ -200,6 +205,9 @@ def _rows(t):
 
 
 class _Projection:
+    """The parameter part of `signature` for the calls at one entry: the entry's
+    parameters, grouped once by their class in `PARAMS`."""
+
     def __init__(self, entry, names):
         unclassified = [n for n in names if n not in PARAMS]
         if unclassified:
@@ -306,6 +314,11 @@ def _local():
     return local
 
 
+# The fields of `_state`, named for `describe`: what the decision reads that is
+# neither a parameter nor in `local.call_facts`. The last two predict that the
+# legacy code takes the call down a branch no v2 segment runs; the paths decline
+# those calls (`local.legacy_grouped_gfx1250`, `local.gfx942_a8w4_layout`), and the
+# two go when v2 runs those kernels.
 STATE = (
     "arch",
     "cu_num",
@@ -427,8 +440,11 @@ def describe(key) -> dict:
 
 
 class Entry:
-    """What is cached for one signature: the path `route_to_v2` picks, and the dispatch
-    decisions of `LocalDispatch.run`, by dispatcher and forced arguments."""
+    """What is cached for one signature: `path`, the path `route_to_v2` picks (None:
+    no path claims the call, and the legacy code runs it), and `decisions`, the
+    dispatch decisions of `LocalDispatch.run`, by dispatcher and forced arguments,
+    filled as the path runs. Not `ranking.Entry`, an entry of the default ranking
+    table."""
 
     __slots__ = ("decisions", "path")
 
@@ -438,8 +454,10 @@ class Entry:
 
 
 class Store:
-    """`Entry`s by signature; `clear()` empties every store. Bounded: full, it starts
-    over."""
+    """The call cache: an `Entry` per signature (`paths._ROUTES` is the one store).
+    `get` gives `MISS` for an absent signature or for None (a call that cannot be
+    keyed), and `put` ignores None. `clear()` empties every store. Bounded: full,
+    it starts over."""
 
     def __init__(self, maxsize=4096):
         self.maxsize = maxsize
@@ -465,6 +483,7 @@ class Store:
         return list(self._data.values())
 
 
+# Every `Store`, for `clear()`.
 _STORES: list = []
 
 
