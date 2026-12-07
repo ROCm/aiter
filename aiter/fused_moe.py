@@ -2762,7 +2762,14 @@ def _check_stage2_operands(
                     f"a2_scale has {a2_scale.shape[-1]} columns, the MXMOE "
                     f"GEMM1 writes {cols} for this a2"
                 )
-        if a2_scale.shape[0] != rows:
+            # A scale gathered band by band from narrower shards keeps their
+            # row count, which is at least the wider stage 1's.
+            if a2_scale.shape[0] < rows:
+                fail(
+                    f"a2_scale has {a2_scale.shape[0]} rows, the MXMOE GEMM1 "
+                    f"writes {rows} for this a2"
+                )
+        elif a2_scale.shape[0] != rows:
             fail(f"a2_scale has {a2_scale.shape[0]} rows, stage1 produces {rows}")
     # One E8M0 scale per 32 FP4 values (2 per byte) of K.
     groups = -(-new_a2.shape[-1] * 2 // 32)

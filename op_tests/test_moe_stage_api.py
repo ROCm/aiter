@@ -639,14 +639,24 @@ def m3_rows(pin_m3_rows):
     pin_m3_rows((4096, 128, M3_G1, M3_G2))
 
 
+def _mx_layout(q: torch.Tensor, s: torch.Tensor, gate_up: bool):
+    """[E, rows, cols / 2] FP4 codes and [E, rows, cols / 32] E8M0 scales in the
+    MoE GEMM layout."""
+    from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
+
+    n = q.shape[0]
+    w = moe_shuffle_weight(q.view(dtypes.fp4x2), experts_cnt=n, gate_up=gate_up)
+    w.is_shuffled = True
+    scale = moe_shuffle_scale(s.reshape(-1, s.shape[-1]), n, gate_up=gate_up)
+    return w, scale
+
+
 def _m3_experts(
     inter: int, seed: int, shape: _MoeShape = M3, local: int | None = None
 ) -> dict:
     """Random MXFP4 experts in the MoE GEMM layout; E8M0 scales 2^-9 .. 2^-5
     keep the outputs finite. ``w2_rows``: w2's two row halves. ``local``: only
     the first that many of the same experts (an EP rank's)."""
-    from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
-
     g = torch.Generator(device="cuda").manual_seed(seed)
     u8 = {"generator": g, "device": "cuda", "dtype": torch.uint8}
 
@@ -658,12 +668,7 @@ def _m3_experts(
             torch.randint(118, 123, (E, rows, cols // 32), **u8)[:local],
         )
 
-    def layout(q, s, gate_up):
-        n = q.shape[0]
-        w = moe_shuffle_weight(q.view(dtypes.fp4x2), experts_cnt=n, gate_up=gate_up)
-        w.is_shuffled = True
-        scale = moe_shuffle_scale(s.reshape(-1, s.shape[-1]), n, gate_up=gate_up)
-        return w, scale
+    layout = _mx_layout
 
     (w1q, w1s), (w2q, w2s) = codes(2 * inter, hidden), codes(hidden, inter)
     half = hidden // 2
@@ -862,6 +867,59 @@ def test_mxmoe_v2_atomic_per_slot_rows(pin_m3_rows, m3_experts):
     per_slot = fused_moe_run_stage2(inputs, per_slot=True)
     _check(ref, per_slot, exact=True)
     _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
+
+
+def test_mxmoe_v2_split_intermediate_gather(pin_m3_rows):
+    """TP2 below an intermediate of 1024 (GLM-5.3-Flash's 288 experts, 512
+    wide, BM 32): each rank prepares with its half of the intermediate. Their
+    a2 joined along it and their a2_scale joined band by band, with half of
+    w2's rows, give the sum of both ranks' per-slot rows on those rows."""
+    token, kernel_name2 = GLM288_ROW[0], GLM288_ROW[3]
+    pin_m3_rows(GLM288_ROW, shape=GLM288, inters=(256, 512))
+    e, h, inter, shard = GLM288.experts, GLM288.hidden, 512, 256
+    g = torch.Generator(device="cuda").manual_seed(7)
+    u8 = {"generator": g, "device": "cuda", "dtype": torch.uint8}
+    w1q = torch.randint(0, 256, (e, 2 * inter, h // 2), **u8)
+    w1s = torch.randint(118, 123, (e, 2 * inter, h // 32), **u8)
+    w2q = torch.randint(0, 256, (e, h, inter // 2), **u8)
+    w2s = torch.randint(118, 123, (e, h, inter // 32), **u8)
+    ranks = []
+    for r in range(2):
+        gate = torch.arange(r * shard, (r + 1) * shard, device="cuda")
+        rows = torch.cat((gate, gate + inter))  # [gate | up] of this shard
+        cols, groups = slice(r * shard // 2, (r + 1) * shard // 2), slice(
+            r * shard // 32, (r + 1) * shard // 32
+        )
+        experts = {
+            "w1": _mx_layout(
+                w1q[:, rows].contiguous(), w1s[:, rows].contiguous(), True
+            ),
+            "w2": _mx_layout(
+                w2q[..., cols].contiguous(), w2s[..., groups].contiguous(), False
+            ),
+        }
+        ranks.append(
+            _m3_inputs(experts, token, kernel_name2, dtypes.fp4x2, shape=GLM288)
+        )
+    ref = sum(fused_moe_run_stage2(inputs, per_slot=True).float() for inputs in ranks)
+    a2 = torch.cat([inputs.a2.view(torch.uint8) for inputs in ranks], dim=-1)
+    a2_scale = _cat_scale_columns([inputs.a2_scale for inputs in ranks])
+    half = h // 2
+    w2_rows, w2_rows_scale = _mx_layout(
+        w2q[:, :half].contiguous(), w2s[:, :half].contiguous(), False
+    )
+    out = fused_moe_run_stage2(
+        ranks[0],
+        per_slot=True,
+        w2=w2_rows,
+        w2_scale=w2_rows_scale,
+        a2=a2.view(ranks[0].a2.dtype),
+        a2_scale=a2_scale,
+    )
+    assert out.shape == (token, GLM288.topk, half)
+    ref = ref[..., :half]
+    err = ((out.float() - ref).norm() / ref.norm()).item()
+    assert err < 1e-2, f"relative error {err:.3g}"
 
 
 def test_mxmoe_v2_bm16_rows_take_no_overrides(pin_m3_rows, m3_experts):
