@@ -164,7 +164,7 @@ def make_candidates(ca, x, residual, weight, rccl_buf, quant):
     group = get_tp_group().device_group
     prod = route(quant)
     cands = {"prod_route": lambda: prod(x, residual, weight)}
-    if ca.should_lamport_ar_rms(x, residual, weight, x.shape[-1]):
+    if ca.can_lamport_ar_rms(x, residual, weight, x.shape[-1]):
         if quant:
             cands["lamport"] = lambda: ca.lamport_fused_ar_rms_quant(
                 x, residual, weight, EPS
@@ -293,7 +293,7 @@ def check_mixed_sequence(ca, tp, rank, dtype):
     # MXFP8 out: the bytes of the bf16 Lamport output, then per_1x32_mx_quant_hip
     for n, m in MXFP8_CASES:
         x, _, residual, weight = make_inputs(tp, rank, 5000 + n + m, m, n, dtype)
-        assert ca.should_lamport_ar_rms(x, residual, weight, n), (m, n)
+        assert ca.can_lamport_ar_rms(x, residual, weight, n), (m, n)
         got = ca.lamport_fused_ar_rms_quant(
             x, residual, weight, EPS, quant=GROUP_QUANTS["mxfp8"]
         )
