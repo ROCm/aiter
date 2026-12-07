@@ -178,14 +178,14 @@ def _gluon_mxfp4_paged_mqa_logits_kernel(
                 else:
                     # page i + 1 has landed; refill this slot with page i + NB
                     gl.amd.gfx1250.tdm.async_wait(2 * (NB - 2))
-                    nb = i + NB  # its id: lane nb % 32 of the current chunk
-                    if nb % 32 == 0:
+                    nb = i + NB  # its id: lane nb & 31 of the current chunk
+                    if (nb & 31) == 0:
                         id_cur = id_nxt
                         t = gl.minimum(
                             pid_s + (nb + 32 + lane) * num_kv_splits, max_blocks - 1
                         )
                         id_nxt = gl.load(bt_row + t)
-                    page = gl.sum(gl.where(lane == nb % 32, id_cur, 0), axis=0)
+                    page = gl.sum(gl.where(lane == (nb & 31), id_cur, 0), axis=0)
                     page = gl.minimum(gl.maximum(page, 0), num_blocks - 1)
                     kd, sd = _page_descs(kv_ptr, page, stride_blk, PAGE, k_sl, s_sl)
                     gl.amd.gfx1250.tdm.async_load(
