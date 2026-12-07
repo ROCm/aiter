@@ -8,7 +8,7 @@ head configs, page sizes and scenario families, and records the data needed to
 retune the router's low-occupancy rule and the split-KV heuristic. Per point:
 FlyDSL correctness vs the bench's fp32 reference, FlyDSL and Gluon timed interleaved
 in one process, the router's auto decision, the heuristic split count and, for
-extend points, FlyDSL timed at forced split counts (monkeypatching
+extend and single-sequence prefill points, FlyDSL timed at forced split counts (monkeypatching
 ``_packed_kv_splits``; no source edit). One job = one (config, page) pair:
 
     ENABLE_CK=0 FLYDSL_RUNTIME_ENABLE_CACHE=0 python3 <this> --configs h24k4 --pages 64 --out /tmp/x.csv
@@ -46,7 +46,7 @@ SCALE = 0.0625
 MAX_CTX = 131072  # FlyDSL _MAX_KV_TILES (2048) * 64-token tiles
 BLOCK_M = 128  # router/kernel packed-BN64 query-row tile
 FORCED_SPLITS = (1, 2, 4, 8, 16)
-FAMILIES_WITH_ORACLE = ("extend", "vextend")
+FAMILIES_WITH_ORACLE = ("extend", "vextend", "prefill")
 
 
 def build_heldout_points():
@@ -238,7 +238,7 @@ def run_point(cfg, page, pt, args, K, B):
         gl_ok = False
         row["gl_status"] = f"error: {type(e).__name__}: {str(e)[:150]}"
 
-    # Forced-split variants (extend only). Patching the module global works because
+    # Forced-split variants (extend and single-sequence prefill). Patching the module global works because
     # flydsl_unified_attention resolves _packed_kv_splits at call time.
     orig_splits = K._packed_kv_splits
     forced = []
