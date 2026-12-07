@@ -619,7 +619,7 @@ def test_ep8_h7168_fused_configs():
     knobs without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
     of the 512-token runtime); below MAX_MTPR_CLASS their large-input kernels take one hidden-7168 tune, with
     dedup rows and the xcd_n schedule (GEMM1 16-row tail folds, xcd_n, ordered_rows, skew_gate); V4-Pro's adds the
-    GEMM1 pipe of _with_v4_pro_a8w4_gemm_pipe.
+    GEMM1 pipe of _with_v4_pro_a8w4_gemm_pipe and the 128-row GEMM2 units of _with_v4_pro_a8w4_g2_unit128.
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
@@ -656,7 +656,7 @@ def _check_ep8_h7168_fused_configs(k26_cases):
         k26 = k26_cases[(mtpr, tokens)]
         assert k26 == select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
         if mtpr in LARGE_M_MTPRS:
-            v4 = cfg._with_v4_pro_a8w4_gemm_pipe(k26)
+            v4 = cfg._with_v4_pro_a8w4_g2_unit128(cfg._with_v4_pro_a8w4_gemm_pipe(k26))
             assert knobs == (v4.fused_stage1, v4.fused_stage2), (mtpr, tokens)
             assert config.fused_stage1.dedup_rows, (mtpr, tokens)
             _check_h7168_xcd_n_schedule(config, (mtpr, tokens))
