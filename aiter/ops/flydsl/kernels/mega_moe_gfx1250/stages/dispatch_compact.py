@@ -84,27 +84,27 @@ def _compact_gemm_tiles(
     after ``AITER_GROUPED_GEMM_AS_PROLOGUE``, which the stage-1 kernel's
     embedded GEMM1 takes too.
 
-    Same precedence as ``grouped_gemm_gfx1250_a8w4``: the grouped-GEMM CSV row
-    for ``_get_padded_m(recv_bound)``, or a row that splits that bucket at a
-    token >= recv_bound (64 / 64 / 1 when it misses), then
-    ``AITER_TDM_TILE_M{,2}`` and ``AITER_TDM_M_WARP{,2}``, the stage-2 value
-    following the stage-1 one when only that is set. The stage-1 kernel's
-    verdict and its launcher key are computed from this, so it has to name the
-    tiles GEMM1 later receives; the GEMM1 hook rejects a launch where it does not.
+    A thin caller of ``resolve_tdm_tiles``, the same CSV row + ``AITER_TDM_*``
+    env overrides ``grouped_gemm_gfx1250_a8w4`` resolves (off this recv bound,
+    EP-agnostic ``topk=-1``, and a ``q_dtype_a`` fixed by the wire -- compact
+    never carries the bf16 one, where that function instead leaves it to
+    ``resolve_activation_dtype``), with a default per missing key matching
+    ``_grouped_a8w4_tdm_moe``'s own (64 / 1 / tile_m / m_warp). Then this
+    dispatch's own step: the fp4 wire's stage-1 kernel widens GEMM1 (and so the
+    plan alignment) to its S1F prefill tile, unless the caller already asked for
+    a tile_m with ``AITER_TDM_TILE_M``. The stage-1 kernel's verdict and its
+    launcher key are computed from this, so it has to name the tiles GEMM1
+    later receives; the GEMM1 hook rejects a launch where it does not.
     """
     from aiter.ops.flydsl.grouped_gemm_mxfp4 import _select_bool_env, _select_tdm_b_th
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-        _as_int,
-        _find_grouped_config,
-        _get_padded_m,
-    )
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import resolve_tdm_tiles
 
-    row = None
+    tile_m, m_warp, tile_m2, m_warp2, b_th, as_pro = 64, 1, None, None, 0, 0
     if config.dispatch_wire in ("fp4", "fp8"):
         csv_m = config.max_recv if recv_bound is None else int(recv_bound)
-        row = _find_grouped_config(
-            token_num=_get_padded_m(csv_m),
-            split_m=int(csv_m),
+        _, tdm_kw = resolve_tdm_tiles(
+            csv_token_count=csv_m,
+            split_m=csv_m,
             model_dim=config.hidden_dim,
             inter_dim=config.geometry.inter_dim,
             experts=config.experts_per_rank,
@@ -116,19 +116,16 @@ def _compact_gemm_tiles(
             quant_type=config.recipe.compute.quant_type,
             ep_fused=True,
         )
-    tile_m, m_warp, b_th, as_pro = 64, 1, 0, 0
-    tile_m2 = m_warp2 = None
-    if row is not None:
-        tile_m = _as_int(row.get("tile_m"), tile_m) or tile_m
-        tile_m2 = _as_int(row.get("tile_m2"), tile_m) or tile_m
-        m_warp = _as_int(row.get("m_warp"), m_warp) or m_warp
-        m_warp2 = _as_int(row.get("m_warp2"), m_warp) or m_warp
-        b_th = _as_int(row.get("tdm_b_th"), 0)
-        as_pro = int(bool(_as_int(row.get("tdm_as_in_prologue"), 0)))
+        tile_m = tdm_kw.get("tile_m", tile_m)
+        m_warp = tdm_kw.get("m_warp", m_warp)
+        tile_m2 = tdm_kw.get("tile_m2", tile_m)
+        m_warp2 = tdm_kw.get("m_warp2", m_warp)
+        b_th = tdm_kw.get("tdm_b_th", b_th)
+        as_pro = int(bool(tdm_kw.get("tdm_as_in_prologue", 0)))
+    tile_m2 = tile_m if tile_m2 is None else tile_m2
+    m_warp2 = m_warp if m_warp2 is None else m_warp2
     ov_m, ov_m2 = _env_int("AITER_TDM_TILE_M"), _env_int("AITER_TDM_TILE_M2")
     if ov_m is not None or ov_m2 is not None:
-        tile_m = tile_m if ov_m is None else ov_m
-        tile_m2 = tile_m if ov_m2 is None else ov_m2
         sig = (ov_m, ov_m2, tile_m, tile_m2)
         if sig not in _OVERRIDE_LOGGED:
             _OVERRIDE_LOGGED.add(sig)
@@ -137,12 +134,6 @@ def _compact_gemm_tiles(
                 "AITER_TDM_TILE_M2=%s -> %d / %d",
                 *sig,
             )
-    ov_mw, ov_mw2 = _env_int("AITER_TDM_M_WARP"), _env_int("AITER_TDM_M_WARP2")
-    if ov_mw is not None or ov_mw2 is not None:
-        m_warp = m_warp if ov_mw is None else ov_mw
-        m_warp2 = m_warp if ov_mw2 is None else ov_mw2
-    tile_m2 = tile_m if tile_m2 is None else tile_m2
-    m_warp2 = m_warp if m_warp2 is None else m_warp2
     if ov_m is None and config.dispatch_wire == "fp4":
         from ..s1f_ctl import s1f_prefill_tile
 
@@ -725,6 +716,12 @@ class _CompactDispatch(_Dispatch):
             g1_tdm_b_th=b_th,
             g1_tdm_as_in_prologue=as_pro,
         )
+
+    def align_m_for(self, recv_token_bound: int | None) -> int:
+        """The per-expert row alignment ``forward(recv_token_bound=recv_token_bound)``
+        writes (``_step_for``'s ``align_m``), without touching this dispatch's own
+        step state."""
+        return self._step_for(self._recv_bound(recv_token_bound)).align_m
 
     def _precompile_s1f_plans(self) -> None:
         """Compile every stage-1 plan variant before serving.
