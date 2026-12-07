@@ -309,9 +309,41 @@ def _gemm1_body_a16w4(
             for mi in range_constexpr(m_repeat)
         ]
 
+    # bf16 on gfx950, BM 128: preload_a keeps all m_repeat x k_unroll A fragments of a
+    # K tile live across its MFMAs (32 x v8bf16 on top of the accumulators and the B
+    # tile). Reading the m_repeat fragments of one K32 step from LDS right before that
+    # step's MFMAs (K-step outer loop) keeps a quarter of them live and lets the reads
+    # overlap the MFMAs. The slot being read is not rewritten before the next
+    # barrier (tile kt+1 goes to the other slot), so the values are the same. Limited
+    # to where it measured a gain on top of the A swizzle: BM 128, single K group,
+    # TILE_K 128. BM 64 loses with it, and so does BM 128 with the scheduling fence
+    # below added; the K-step outer order alone (A preloaded) is flat.
+    _a_lazy = (
+        _a_swizzle
+        and BM == 128
+        and TILE_K == 128
+        and k_wave == 1
+        and _PIPE
+        and prefetch == 1
+    )
+
     def compute_tile(b_tile, a_frags):
         # Accumulators are the enclosing rmem tensors, mutated in place.
         g_raw, u_raw, g_sc, u_sc = b_tile
+        if const_expr(_a_lazy):
+            # a_frags is the resident A-LDS slot: K-step outer, A read per step.
+            for ku in range_constexpr(k_unroll):
+                a_ku = [
+                    a_loader.load(mi, ku, slot=a_frags)
+                    for mi in range_constexpr(m_repeat)
+                ]
+                for ni in range_constexpr(num_acc_n):
+                    gb = b_loader.upconvert(g_raw[ni], ku, g_sc[ni][ku])
+                    ub = b_loader.upconvert(u_raw[ni], ku, u_sc[ni][ku])
+                    for mi in range_constexpr(m_repeat):
+                        _mma(acc_gate[mi][ni], a_ku[mi], gb)
+                        _mma(acc_up[mi][ni], a_ku[mi], ub)
+            return
         for ni in range_constexpr(num_acc_n):
             for ku in range_constexpr(k_unroll):
                 gb = b_loader.upconvert(g_raw[ni], ku, g_sc[ni][ku])
@@ -360,7 +392,10 @@ def _gemm1_body_a16w4(
             gpu.barrier()  # single barrier: A(kt) visible before ds_read
             # Phase-separated: read resident A-LDS, THEN issue kt+1's A-DMA + B/B-scale
             # so they overlap the MFMA cluster.
-            a_frags = preload_a(cur_slot)
+            if const_expr(_a_lazy):
+                a_frags = cur_slot
+            else:
+                a_frags = preload_a(cur_slot)
             if const_expr(kt + 1 < K_TILES_TOTAL):
                 a_loader.store_tile(
                     k_base + fx.Int32((kt + 1) * TILE_K), slot=(kt + 1) % A_LDS_STAGES
