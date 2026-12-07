@@ -23,6 +23,7 @@ import torch  # isort: split
 
 import gc
 import multiprocessing as mp
+import sys
 import time
 
 from GemmTuner import GemmTuner
@@ -167,6 +168,8 @@ def clean():
 if __name__ == "__main__":
     retries = 0
     MAX_TRY = 30
+    # Stays 1 if no try finishes.
+    exit_code = 1
     mp.set_start_method("spawn", force=True)
     while retries <= MAX_TRY:
         try:
@@ -189,8 +192,10 @@ if __name__ == "__main__":
                 print(
                     f"!Process exited with code {process.exitcode} (tuning finished with warnings)"
                 )
+                exit_code = process.exitcode
                 break
             else:
+                exit_code = 0
                 break
         except Exception as e:  # noqa: BLE001
             print(f"Process creation failed: {e}")
@@ -204,3 +209,4 @@ if __name__ == "__main__":
 
     clean()
     print(f"retried num is {retries}")
+    sys.exit(exit_code)
