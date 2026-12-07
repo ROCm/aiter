@@ -148,6 +148,23 @@ def _a8w8_bpreshuffle(job: dict) -> None:
     )
 
 
+def _a8w8(job: dict) -> None:
+    """Row-major weights; scales fp32, or of the output's dtype (``scale_dtype``)."""
+    from aiter.ops.gemm_op_a8w8 import gemm_a8w8
+    from aiter.utility import dtypes
+
+    m, n, k = job["m"], job["n"], job["k"]
+    q_dtype = dtypes.i8 if job["q_dtype_w"] == "torch.int8" else dtypes.fp8
+    s_dtype = _dtype(job.get("scale_dtype") or "float32")
+    gemm_a8w8(
+        _empty(m, k, dtype=q_dtype),
+        _empty(n, k, dtype=q_dtype),
+        _empty(m, 1, dtype=s_dtype),
+        _empty(1, n, dtype=s_dtype),
+        dtype=dtypes.bf16,
+    )
+
+
 def _a8w8_blockscale(job: dict) -> None:
     """FP32 128x128 block scales, the x_scale row-major (M, K/128)."""
     # The op's body, not the routed custom op, whose fake would run under
@@ -326,6 +343,13 @@ TABLES = (
         ("gfx", "cu_num", "N", "K"),
         _a4w4_blockscale,
         kernel_prefix="flydsl_mxpsh_",
+    ),
+    Table(
+        "a8w8_tuned_gemm",
+        "AITER_CONFIG_GEMM_A8W8",
+        ("gfx", "cu_num", "N", "K", "q_dtype_w"),
+        _a8w8,
+        kernel_prefix="flydsl_a8w8_1w_",
     ),
     Table(
         "a8w8_bpreshuffle_tuned_gemm",
@@ -509,7 +533,8 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     blockscale GEMM, which pairs with the weight's (1x128 blockscale with
     128x128 blocks, 1x32 group32 with 32x32 and 1x32 ones), the output
     dtype of an FP32-scale blockscale GEMM, whose rows serve bf16 and fp16
-    alike and whose FlyDSL kernels specialize on it, and the fused output
+    alike and whose FlyDSL kernels specialize on it, the scale dtype of a
+    row-major a8w8 GEMM (fp32, or the output's), and the fused output
     quant of a batched GEMM. That entry runs FlyDSL at every row, ``flydsl``
     (one the table's own entry runs with FlyDSL) or not; any other row has
     no variant."""
@@ -520,6 +545,8 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     if table.caller is _a8w8_blockscale_mxscale_bpreshuffle:
         _, cols = _blocks(job["w_scale_block"], "128x128")
         return [{"x_block": 128 if cols == 128 else 32}]
+    if table.caller is _a8w8:
+        return [{"scale_dtype": f"torch.{name}"} for name in ("float32", "bfloat16")]
     if table.caller in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
         return [{"outdtype": f"torch.{name}"} for name in ("bfloat16", "float16")]
     return [{}]
@@ -644,6 +671,7 @@ def describe(job: dict) -> str:
         for name in (
             "w_scale_block",
             "x_block",
+            "scale_dtype",
             "fused_quant",
             "dtype",
             "outdtype",

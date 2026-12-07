@@ -198,3 +198,13 @@ python3 csrc/ck_gemm_a8w8/gemm_a8w8_tune.py \
 
 ## Notes
 If you use flag `PREBUILD_KERNELS=1` when you install aiter, it will build gemm a8w8 kernels in tuned gemm csv by default. If you want to use the new result of gemm_a8w8_tune, please remove `build` and `*.so` in `aiter/jit` first, then re-install aiter after finishing tune. This can take a lot of time and is not recommended.
+
+### FlyDSL candidates (gfx950)
+#### `--backends`
+- **Default**: `ck`
+- **Description**: `--backends ck,flydsl` adds the gfx950 FlyDSL 1-wave tiles
+  (`aiter/ops/flydsl/gemm_a8w8_1wave.py`, row-major B, FP8 or INT8) to the candidates. A winning row carries its
+  kernelName (`flydsl_a8w8_1w_{BM}x{BN}x128_{F8_F8|I8_I8}_B16`), and `gemm_a8w8` then runs that kernel for a call
+  without bias and without an explicit `splitK`. The optional columns `fallbackKernelName` / `fallbackSplitK` of
+  such a row keep the CK choice it replaced for the other calls: the CK codegen builds that kernel into the lookup
+  at the row's shape. A row without them leaves those calls to the default CK kernels.

@@ -849,6 +849,69 @@ def gemm_a8w8_ASM(
     return gemm_a8w8_asm(XQ, WQ, x_scale, w_scale, Y, kernelName, bias, splitK=1)
 
 
+# The FlyDSL plain-B 1-wave wrapper's launch of a call it has served before
+# (launch_1wave), once that module is imported.
+_flydsl_a8w8_launch_1wave = None
+
+
+def gemm_a8w8_flydsl(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    kernel_name: str,
+) -> Tensor | None:
+    """Run a tuned ``flydsl_a8w8_1w_`` row (gfx950, row-major B) into ``Out``;
+    None for a call that kernel does not take, which CK then serves."""
+    global _flydsl_a8w8_launch_1wave
+    launch_1wave = _flydsl_a8w8_launch_1wave
+    # A small-M launch is host bound: a call like one served before skips the
+    # checks below (launch_1wave repeats those it depends on).
+    if launch_1wave is not None and launch_1wave(
+        XQ, WQ, x_scale, w_scale, Out, kernel_name
+    ):
+        return Out
+    from .flydsl.gemm_a8w8_1wave import (
+        fits_shape,
+        flydsl_1wave_gemm_a8w8,
+        launch_1wave,
+        parse_1wave_kernel_name,
+    )
+
+    tile = parse_1wave_kernel_name(kernel_name)
+    if (
+        tile is None
+        or XQ.dim() != 2
+        or WQ.dim() != 2
+        or not get_gfx().startswith("gfx950")
+    ):
+        return None
+    rt, ni, int8 = tile
+    q_dtype = dtypes.i8 if int8 else dtypes.fp8
+    # CK's own contract: fp32 scales, or scales of the output's dtype.
+    if (
+        XQ.dtype != q_dtype
+        or WQ.dtype != q_dtype
+        or Out.dtype not in (dtypes.bf16, dtypes.fp16)
+        or x_scale.dtype != w_scale.dtype
+        or x_scale.dtype not in (dtypes.fp32, Out.dtype)
+        or x_scale.numel() != XQ.shape[0]
+        or w_scale.numel() != WQ.shape[0]
+        or not fits_shape(rt, ni, XQ.shape[0], WQ.shape[0], XQ.shape[1])
+    ):
+        return None
+    _flydsl_a8w8_launch_1wave = launch_1wave
+    return flydsl_1wave_gemm_a8w8(XQ, WQ, x_scale, w_scale, Out, rt, ni, int8)
+
+
+def _fallback_split_k(config: dict) -> int:
+    """The CK splitK a tuned FlyDSL row keeps for the calls CK serves."""
+    split = config.get("fallbackSplitK", 0)
+    # a blank cell reads as NaN
+    return 0 if split is None or math.isnan(split) else int(split)
+
+
 def gemm_a8w8_CK(
     XQ: Tensor,
     WQ: Tensor,
@@ -870,12 +933,26 @@ def gemm_a8w8_CK(
     ck_config = get_GEMM_config_with_quant_type(
         m, n, k, q_dtype_w, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE
     )
+    # A tuned FlyDSL row (kernelName flydsl_a8w8_1w_...) keeps the CK choice it
+    # replaced in fallbackSplitK (and fallbackKernelName, which the CK codegen
+    # reads) for the calls FlyDSL does not take: a bias, an explicit splitK.
+    flydsl_name = None
+    if ck_config is not None:
+        name = ck_config.get("kernelName")
+        if type(name) is str and name.startswith("flydsl_"):
+            flydsl_name = name
+    Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
     if splitK is None:
-        if ck_config is not None:
+        if flydsl_name is not None:
+            if bias is None:
+                out = gemm_a8w8_flydsl(XQ, WQ, x_scale, w_scale, Y, flydsl_name)
+                if out is not None:
+                    return out
+            splitK = _fallback_split_k(ck_config)
+        elif ck_config is not None:
             splitK = ck_config["splitK"]
         else:
             splitK = 0
-    Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
     try:
         return gemm_a8w8_ck(XQ, WQ, x_scale, w_scale, Y, bias, splitK)
     except RuntimeError as e:
