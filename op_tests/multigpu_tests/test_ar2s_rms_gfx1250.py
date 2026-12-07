@@ -25,13 +25,18 @@ usage (4 x gfx1250): python3 op_tests/multigpu_tests/test_ar2s_rms_gfx1250.py
 
 import argparse
 import os
+import queue
 import sys
+import time
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 TP = 4
+# Each cap's run, all its checks included, finishes well inside this on an
+# idle MI455X node; past it (or once a rank has died) the run is stopped.
+RUN_TIMEOUT_S = 900
 EPS = 1e-6
 MIB = 1 << 20
 WINDOW = (32 * MIB, 288 * MIB)  # ar2s takes (lo, hi]
@@ -187,9 +192,31 @@ def run(args, cap):
     ]
     for p in procs:
         p.start()
-    failures = q.get()
+    deadline = time.monotonic() + RUN_TIMEOUT_S
+    failures = None
+    while failures is None:
+        try:
+            failures = q.get(timeout=5)
+        except queue.Empty:
+            # A rank that trapped in a bounded flag wait (or raised) never
+            # posts; rank 0 then waits in its collectives. Stop the run.
+            dead = [(r, p.exitcode) for r, p in enumerate(procs) if p.exitcode]
+            if dead or time.monotonic() > deadline:
+                for p in procs:
+                    p.terminate()
+                for p in procs:
+                    p.join()
+                why = (
+                    f"ranks exited {dead}"
+                    if dead
+                    else f"no result in {RUN_TIMEOUT_S} s"
+                )
+                raise RuntimeError(f"ar2s cap={cap}: {why}")
     for p in procs:
         p.join()
+    exits = [(r, p.exitcode) for r, p in enumerate(procs) if p.exitcode]
+    if exits:
+        raise RuntimeError(f"ar2s cap={cap}: ranks exited {exits}")
     return failures
 
 
@@ -203,7 +230,9 @@ def main():
         print(f"ar2s: needs {TP} GPUs, skipped")
         return 0
 
-    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1250":
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx1250":
         print("ar2s: gfx1250 only, skipped")
         return 0
     failures = []
