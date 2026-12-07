@@ -3127,6 +3127,67 @@ def test_unified_attn_split_rebalance_reduce_configs_k4v8(
     assert torch.equal(old[live].view(torch.int16), new[live].view(torch.int16))
 
 
+def _run_no_seqs(max_seqlen_q: int, block_size: int, sentinel: float):
+    """unified_attention with query rows and an empty seqused_k, as on an idle
+    data-parallel rank's dummy step."""
+    num_tokens, num_heads, num_kv_heads, head_size = 64, 16, 2, 256
+    q = torch.randn(
+        num_tokens, num_heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    kv = torch.randn(
+        4, block_size, num_kv_heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    # A long max_seqlen_k splits the KV, so the reduce runs.
+    max_seqlen_k = 65536
+    out = torch.full_like(q, sentinel)
+    empty = torch.zeros(0, dtype=torch.int32, device="cuda")
+    unified_attention(
+        q=q,
+        k=kv,
+        v=kv,
+        out=out,
+        cu_seqlens_q=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        seqused_k=empty,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=head_size**-0.5,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=torch.zeros(
+            0, max_seqlen_k // block_size, dtype=torch.int32, device="cuda"
+        ),
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        equal_seqlen_q=max_seqlen_q > 1,
+    )
+    torch.cuda.synchronize()
+    assert torch.all(out == sentinel), "out was written with no sequence scheduled"
+
+
+@pytest.mark.parametrize("max_seqlen_q", [1, 4])
+@pytest.mark.parametrize("block_size", [16, 128])
+def test_unified_attn_no_seqs(max_seqlen_q, block_size):
+    """With no sequence, unified_attention launches nothing and does not write out.
+    Before, the gfx1250 split rebalance reduce read seqused_k[-1]."""
+    aiter_root = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
+    child = (
+        "import sys, torch\n"
+        f"sys.path.insert(0, {aiter_root!r})\n"
+        "from op_tests.triton_tests.attention.test_unified_attention import "
+        "_run_no_seqs as run\n"
+        "with torch.inference_mode():\n"
+        f"    run({max_seqlen_q!r}, {block_size!r}, 3.0)\n"
+    )
+    result = run_in_subprocess(child, timeout=600)
+    assert_no_gpu_memory_fault(
+        result, "unified attention with no sequence read past seqused_k"
+    )
+
+
 @pytest.mark.parametrize(
     ("max_seqlen_k", "num_2d_prgms", "expected_2d"),
     [

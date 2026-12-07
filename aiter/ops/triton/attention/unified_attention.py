@@ -801,6 +801,10 @@ def unified_attention(
         )
 
     num_seqs = len(seqused_k)
+    if num_seqs == 0 and not skip_reduce:
+        # No sequence, e.g. an idle data-parallel rank's dummy step. Launch
+        # nothing: the reduce would read seqused_k[-1]. out is not written.
+        return final_out
     num_queries_per_kv = num_query_heads // num_kv_heads
     # only the plain layout exposes v's head size as its last dimension; a
     # shuffled value cache carries the vectorization width there instead.
