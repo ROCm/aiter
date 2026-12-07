@@ -377,3 +377,122 @@ def test_legacy_gluon_import_path_warns():
         mod = importlib.import_module(legacy)
 
     assert mod.gemm_a8w8.__module__ == "aiter.ops.triton.gemm.basic.gemm_a8w8"
+
+
+@pytest.mark.parametrize(
+    "scale_mode",
+    [
+        "scalar_0d",
+        "scalar_1d",
+        "scalar_2d",
+        "broadcast_expand",
+        "non_contiguous_slice",
+        "mixed_scalar_x_ptpc_w",
+        "mixed_ptpc_x_scalar_w",
+        "m1_scalar",
+    ],
+)
+@pytest.mark.parametrize("preshuffle", [False, True])
+def test_gemm_a8w8_scale_layouts(scale_mode: str, preshuffle: bool):
+    """Verify scalar, broadcast, and strided scales match PyTorch without OOB reads."""
+    m = 1 if scale_mode == "m1_scalar" else 64
+    n, k = 256, 256
+    if preshuffle:
+        try:
+            get_gemm_config("GEMM-A8W8_PRESHUFFLED", m, n, k)
+        except AssertionError:
+            pytest.skip(f"No GEMM-A8W8_PRESHUFFLED default config for {DEVICE_ARCH}.")
+
+    torch.manual_seed(0)
+    x = (torch.randn((m, k), dtype=torch.float32, device="cuda") * 0.5).to(e4m3_type)
+    weight = (torch.randn((n, k), dtype=torch.float32, device="cuda") * 0.5).to(
+        e4m3_type
+    )
+    if preshuffle:
+        weight_in = shuffle_weight(weight, (16, 16)).reshape(n // 16, k * 16)
+        fn = gemm_a8w8_preshuffle
+    else:
+        weight_in = weight
+        fn = triton_gemm_a8w8
+
+    # Adjacent large sentinel values expose silent unit-stride OOB reads deterministically.
+    poison_x = torch.full((max(m, 16) * 4,), 1e4, dtype=torch.float32, device="cuda")
+    poison_x[0] = 0.25
+    poison_w = torch.full((n * 4,), 1e4, dtype=torch.float32, device="cuda")
+    poison_w[0] = 0.5
+
+    if scale_mode in ("scalar_0d", "m1_scalar"):
+        x_scale = poison_x[0]
+        w_scale = poison_w[0]
+        ref_scale = x_scale * w_scale
+    elif scale_mode == "scalar_1d":
+        x_scale = poison_x[:1]
+        w_scale = poison_w[:1]
+        ref_scale = x_scale * w_scale
+    elif scale_mode == "scalar_2d":
+        x_scale = poison_x[:1].reshape(1, 1)
+        w_scale = poison_w[:1].reshape(1, 1)
+        ref_scale = x_scale * w_scale
+    elif scale_mode == "broadcast_expand":
+        x_scale = poison_x[:1].expand(m)
+        w_scale = poison_w[:1].expand(n)
+        ref_scale = poison_x[0] * poison_w[0]
+    elif scale_mode == "non_contiguous_slice":
+        x_buf = torch.empty((m, 2), dtype=torch.float32, device="cuda")
+        x_buf[:, 0] = torch.linspace(0.1, 0.5, m, dtype=torch.float32, device="cuda")
+        x_buf[:, 1] = 1e4
+        x_scale = x_buf[:, 0]
+        w_buf = torch.empty((n, 2), dtype=torch.float32, device="cuda")
+        w_buf[:, 0] = torch.linspace(0.2, 0.6, n, dtype=torch.float32, device="cuda")
+        w_buf[:, 1] = 1e4
+        w_scale = w_buf[:, 0]
+        ref_scale = x_scale[:, None] * w_scale[None, :]
+    elif scale_mode == "mixed_scalar_x_ptpc_w":
+        x_scale = poison_x[:1]
+        w_scale = torch.linspace(
+            0.2, 0.6, n, dtype=torch.float32, device="cuda"
+        ).reshape(1, n)
+        ref_scale = x_scale * w_scale
+    else:
+        x_scale = torch.linspace(
+            0.1, 0.5, m, dtype=torch.float32, device="cuda"
+        ).reshape(m, 1)
+        w_scale = poison_w[:1]
+        ref_scale = x_scale * w_scale
+
+    expected = (F.linear(x.float(), weight.float()) * ref_scale).to(torch.bfloat16)
+    actual = fn(x, weight_in, x_scale, w_scale, dtype=torch.bfloat16)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=1e-2)
+
+
+@pytest.mark.parametrize("preshuffle", [False, True])
+@pytest.mark.parametrize("bad_operand", ["x_scale", "w_scale", "w_scale_packed"])
+def test_gemm_a8w8_invalid_scale_length_raises(bad_operand: str, preshuffle: bool):
+    """Verify mismatched scale lengths fail fast instead of reading out of bounds."""
+    if bad_operand == "w_scale_packed" and not preshuffle:
+        pytest.skip("Packed N//16 length check applies only to gemm_a8w8_preshuffle.")
+
+    m, n, k = 64, 256, 256
+    x = torch.zeros((m, k), dtype=torch.int8, device="cuda").to(e4m3_type)
+    weight = torch.zeros((n, k), dtype=torch.int8, device="cuda").to(e4m3_type)
+    if preshuffle:
+        weight_in = weight.reshape(n // 16, k * 16)
+        fn = gemm_a8w8_preshuffle
+    else:
+        weight_in = weight
+        fn = triton_gemm_a8w8
+
+    x_scale = torch.ones((m, 1), dtype=torch.float32, device="cuda")
+    w_scale = torch.ones((1, n), dtype=torch.float32, device="cuda")
+    if bad_operand == "x_scale":
+        x_scale = torch.ones((m // 2,), dtype=torch.float32, device="cuda")
+        match = "x_scale"
+    elif bad_operand == "w_scale":
+        w_scale = torch.ones((n // 2,), dtype=torch.float32, device="cuda")
+        match = "w_scale"
+    else:
+        w_scale = torch.ones((n // 16,), dtype=torch.float32, device="cuda")
+        match = "w_scale"
+
+    with pytest.raises(ValueError, match=match):
+        fn(x, weight_in, x_scale, w_scale, dtype=torch.bfloat16)
