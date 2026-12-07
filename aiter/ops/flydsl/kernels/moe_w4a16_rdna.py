@@ -19,29 +19,8 @@ and folds scale and zero point in f32:
 """
 
 import functools
-from types import SimpleNamespace
 
 import torch
-
-
-def _vector_store(value, memref, indices):
-    from flydsl._mlir.dialects import vector as _vector
-    from flydsl.expr import arith
-
-    idx = [arith.unwrap(i, index=True) for i in indices]
-    _vector.store(arith.unwrap(value), arith.unwrap(memref), idx)
-
-
-def _vector_load_op(result_type, memref, indices):
-    from flydsl._mlir.dialects import vector as _vector
-    from flydsl.expr import arith
-
-    idx = [arith.unwrap(i, index=True) for i in indices]
-    return _vector.LoadOp(result_type, arith.unwrap(memref), idx).result
-
-
-# flydsl.expr.vector.store / load_op of FlyDSL 0.1.8; FlyDSL 0.5 removed them.
-vector = SimpleNamespace(store=_vector_store, load_op=_vector_load_op)
 
 BLOCK_M = 16
 REG_N = 4
@@ -157,13 +136,12 @@ def _operand_ops(fp16: bool):
     """``(unpack, wmma, ones)`` for bf16 or float16 activations: ``unpack``
     turns two packed dwords into the WMMA operand ``1 + q / 16``."""
     import flydsl.expr as fx
-    from flydsl.expr import rocdl
-    from flydsl.expr.typing import Vector
 
     one, lsb = _OPERAND_FORMAT[fp16]
     one_pair = one << 16 | one
     mask = (0xF << lsb) * 0x10001
-    op = rocdl.wmma_f32_16x16x16_f16 if fp16 else rocdl.wmma_f32_16x16x16_bf16
+    elem = fx.Float16 if fp16 else fx.BFloat16
+    atom = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 16, elem))
 
     def unpack(wv):
         words = []
@@ -172,14 +150,85 @@ def _operand_ops(fp16: bool):
                 sh = lsb - 4 * p
                 w = wv[i] << sh if sh >= 0 else wv[i] >> -sh
                 words.append((w & mask) | one_pair)
-        return Vector.from_elements(words, fx.Int32).bitcast(fx.Int16)
+        return fx.Vector.from_elements(words, fx.Int32).bitcast(fx.Int16)
 
     def wmma(a, b, acc):
-        if fp16:
-            a, b = a.bitcast(fx.Float16), b.bitcast(fx.Float16)
-        return op(acc.type, a, b, acc).result
+        frag_a = fx.make_rmem_tensor(16, elem)
+        frag_a.store(a.bitcast(elem))
+        frag_b = fx.make_rmem_tensor(16, elem)
+        frag_b.store(b.bitcast(elem))
+        frag_c = fx.make_rmem_tensor(8, fx.Float32)
+        frag_c.store(acc)
+        fx.gemm(atom, frag_c, frag_a, frag_b, frag_c)
+        return fx.Vector(frag_c.load())
 
     return unpack, wmma, fx.full(16, one, fx.Int16)
+
+
+def _buffer_ptr(t, dtype):
+    """Buffer resource over ``t`` addressed in ``dtype`` elements. RDNA
+    buffer resources of ``max_size`` are not bounds checked, so callers keep
+    offsets in range. bf16/f16 activations are read as dwords; the resource
+    addresses bytes, and the pointer alignment only has to admit ``dtype``
+    for the recast (the generated buffer loads do not depend on it)."""
+    import flydsl.expr as fx
+
+    src = fx.get_iter(fx.rocdl.make_buffer_tensor(t, max_size=True))
+    align = max(src.alignment, dtype.width // 8)
+    return fx.recast_iter(fx.PointerType.get(dtype.ir_type, src.memspace, align), src)
+
+
+def _buffer_slice(ptr, dtype, off, vec: int, cache_modifier: int):
+    """Copy atom and the ``vec`` elements of ``ptr`` from element ``off``."""
+    import flydsl.expr as fx
+
+    # The unit-stride second mode turns a flat element offset into a slice.
+    view = fx.make_view(ptr, fx.make_layout((vec, 1), (1, 1)))
+    copy = fx.rocdl.BufferCopy(dtype.width * vec, cache_modifier)
+    return fx.make_copy_atom(copy, dtype), fx.slice(view, (None, off))
+
+
+def _buffer_load(ptr, dtype, off, vec: int = 1, cache_modifier: int = 0):
+    import flydsl.expr as fx
+
+    atom, src = _buffer_slice(ptr, dtype, off, vec, cache_modifier)
+    frag = fx.make_rmem_tensor(vec, dtype)
+    fx.copy(atom, src, frag)
+    v = fx.Vector(frag.load())
+    return v[0] if vec == 1 else v
+
+
+def _buffer_store(ptr, dtype, value, off, vec: int = 1) -> None:
+    import flydsl.expr as fx
+
+    atom, dst = _buffer_slice(ptr, dtype, off, vec, 0)
+    frag = fx.make_rmem_tensor(vec, dtype)
+    frag.store(fx.Vector.from_elements([value], dtype) if vec == 1 else value)
+    fx.copy(atom, frag, dst)
+
+
+def _lds_dwords(n_dwords: int):
+    """Pointer to ``n_dwords`` of LDS, 16 B aligned."""
+    import flydsl.expr as fx
+
+    @fx.struct
+    class Lds:
+        buf: fx.Array[fx.Int32, n_dwords, 16]
+
+    return fx.SharedAllocator().allocate(Lds).peek().buf.ptr
+
+
+def _lds_load(ptr, dword, n: int):
+    import flydsl.expr as fx
+
+    vec = fx.Vector.make_type(n, fx.Int32)
+    return fx.Vector(fx.ptr_load(ptr + dword, result_type=vec))
+
+
+def _lds_store(ptr, dword, value) -> None:
+    import flydsl.expr as fx
+
+    fx.ptr_store(value, ptr + dword)
 
 
 def _scale_terms(c, pairs: bool):
@@ -283,9 +332,7 @@ def _build_gemm(
 ):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
-    from flydsl.expr import gpu, math, range_constexpr
-
-    from aiter.ops.flydsl.kernels import buffer_ops
+    from flydsl.expr import range_constexpr
 
     _require(
         K % group == 0 and group % 16 == 0 and N % TILE_N == 0,
@@ -318,30 +365,28 @@ def _build_gemm(
         arg_num_valid: fx.Tensor,
         n_rows: fx.Int32,
     ):
-        lane = gpu.thread_idx.x
-        tile_n = gpu.block_idx.x
-        block_m = gpu.block_idx.y
+        lane = fx.thread_idx.x
+        tile_n = fx.block_idx.x
+        block_m = fx.block_idx.y
         lane16 = lane % 16
         klane = lane // 16
 
-        out_rsrc = buffer_ops.create_buffer_resource(arg_out, max_size=True)
-        x_rsrc = buffer_ops.create_buffer_resource(arg_x, max_size=True)
-        w_rsrc = buffer_ops.create_buffer_resource(arg_w, max_size=True)
-        c_rsrc = buffer_ops.create_buffer_resource(arg_coef, max_size=True)
-        ids_rsrc = buffer_ops.create_buffer_resource(arg_ids, max_size=True)
-        eid_rsrc = buffer_ops.create_buffer_resource(arg_expert_ids, max_size=True)
-        nv_rsrc = buffer_ops.create_buffer_resource(arg_num_valid, max_size=True)
+        out_ptr = _buffer_ptr(arg_out, out_type)
+        x_ptr = _buffer_ptr(arg_x, fx.Int32)
+        w_ptr = _buffer_ptr(arg_w, fx.Int32)
+        c_ptr = _buffer_ptr(arg_coef, fx.Float16)
+        ids_ptr = _buffer_ptr(arg_ids, fx.Int32)
+        eid_ptr = _buffer_ptr(arg_expert_ids, fx.Int32)
+        nv_ptr = _buffer_ptr(arg_num_valid, fx.Int32)
 
-        num_valid = buffer_ops.buffer_load(nv_rsrc, 0, vec_width=1, dtype=fx.Int32)
+        num_valid = _buffer_load(nv_ptr, fx.Int32, 0)
         row0 = block_m * BLOCK_M
         # Padding blocks and blocks without an expert (id -1) run zero groups
         # and store nothing.
-        expert = buffer_ops.buffer_load(eid_rsrc, block_m, vec_width=1, dtype=fx.Int32)
+        expert = _buffer_load(eid_ptr, fx.Int32, block_m)
         block_valid = (row0 < num_valid) & (expert >= 0)
         expert = block_valid.select(expert, fx.Int32(0))
-        rid = buffer_ops.buffer_load(
-            ids_rsrc, row0 + lane16, vec_width=1, dtype=fx.Int32
-        )
+        rid = _buffer_load(ids_ptr, fx.Int32, row0 + lane16)
         x_row = (block_valid & (rid < n_rows)).select(rid // x_row_div, fx.Int32(0))
         x_base = x_row * k_dwords
         w_base = expert * w_expert + tile_n * w_tile + lane16 * 2
@@ -352,29 +397,21 @@ def _build_gemm(
         def load_step(kstep):
             """Issue the loads of one K-step: 2 x and REG_N w vectors."""
             vecs = [
-                buffer_ops.buffer_load(
-                    x_rsrc, x_base + kstep * 8 + j * 4, vec_width=4, dtype=fx.Int32
-                )
+                _buffer_load(x_ptr, fx.Int32, x_base + kstep * 8 + j * 4, vec=4)
                 for j in range_constexpr(2)
             ]
             for rn in range_constexpr(REG_N):
                 vecs.append(
-                    buffer_ops.buffer_load(
-                        w_rsrc,
-                        w_base + kstep * w_step + rn * 32,
-                        vec_width=2,
-                        dtype=fx.Int32,
+                    _buffer_load(
+                        w_ptr, fx.Int32, w_base + kstep * w_step + rn * 32, vec=2
                     )
                 )
             return vecs
 
         def load_coef(g):
             return [
-                buffer_ops.buffer_load(
-                    c_rsrc,
-                    c_base + g * c_group + rn * (16 * cw),
-                    vec_width=cw,
-                    dtype=fx.Float16,
+                _buffer_load(
+                    c_ptr, fx.Float16, c_base + g * c_group + rn * (16 * cw), vec=cw
                 )
                 for rn in range_constexpr(REG_N)
             ]
@@ -415,26 +452,24 @@ def _build_gemm(
                 s16, szp = _scale_terms(coef[rn], coef_pairs)
                 s16 = fx.full(8, s16, fx.Float32)
                 szp = fx.full(8, szp, fx.Float32)
-                tot[rn] = math.fma(acc[rn], s16, math.fma(xsum, szp, tot[rn]))
+                tot[rn] = fx.fma(acc[rn], s16, fx.fma(xsum, szp, tot[rn]))
             results = yield tot + queue + coef_next
         tot = list(results[:REG_N])
         if silu_mul:
             tot = [
-                tot[rn] / (1.0 + math.exp(-tot[rn])) * tot[rn + out_reg]
+                tot[rn] / (1.0 + fx.exp(-tot[rn])) * tot[rn + out_reg]
                 for rn in range_constexpr(out_reg)
             ]
 
         for si in range_constexpr(8):
-            out_rid = buffer_ops.buffer_load(
-                ids_rsrc, row0 + 2 * si + klane, vec_width=1, dtype=fx.Int32
-            )
+            out_rid = _buffer_load(ids_ptr, fx.Int32, row0 + 2 * si + klane)
             # RDNA buffer resources are not bounds checked, so padding rows
             # have to be skipped rather than masked.
             if block_valid & (out_rid < n_rows):
                 out_base = out_rid * n_out + tile_n * (16 * out_reg) + lane16
                 for rn in range_constexpr(out_reg):
-                    buffer_ops.buffer_store(
-                        tot[rn][si].to(out_type), out_rsrc, out_base + rn * 16
+                    _buffer_store(
+                        out_ptr, out_type, tot[rn][si].to(out_type), out_base + rn * 16
                     )
 
     @flyc.jit
@@ -464,20 +499,16 @@ def _build_gemm(
     return launch
 
 
-def _copy_to_lds(lds, rsrc, n_dwords: int, lane, base=0) -> None:
-    """Copy ``n_dwords`` of a buffer from dword ``base`` to the start of LDS,
-    4 dwords per lane and round."""
+def _copy_to_lds(lds, src, n_dwords: int, lane, base=0) -> None:
+    """Copy ``n_dwords`` of a dword buffer from dword ``base`` to the start of
+    LDS, 4 dwords per lane and round."""
     import flydsl.expr as fx
-    from flydsl.expr import arith, range_constexpr
-    from flydsl.expr.typing import T
-
-    from aiter.ops.flydsl.kernels import buffer_ops
+    from flydsl.expr import range_constexpr
 
     for j in range_constexpr(-(-n_dwords // 128)):
         idx = lane * 4 + j * 128
         idx = (idx < n_dwords).select(idx, fx.Int32(n_dwords - 4))
-        v = buffer_ops.buffer_load(rsrc, base + idx, vec_width=4, dtype=fx.Int32)
-        vector.store(v, lds, [arith.index_cast(T.index, idx)])
+        _lds_store(lds, idx, _buffer_load(src, fx.Int32, base + idx, vec=4))
 
 
 @functools.cache
@@ -500,14 +531,7 @@ def _build_gemm_row(
     """
     import flydsl.compiler as flyc
     import flydsl.expr as fx
-    from flydsl._mlir import ir
-    from flydsl.compiler.kernel_function import CompilationContext
-    from flydsl.expr import arith, gpu, math, range_constexpr
-    from flydsl.expr.typing import T
-    from flydsl.runtime.device import get_rocm_arch
-    from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
-
-    from aiter.ops.flydsl.kernels import buffer_ops
+    from flydsl.expr import range_constexpr
 
     _require(
         K % group == 0 and group % 16 == 0 and N % TILE_N == 0,
@@ -528,13 +552,11 @@ def _build_gemm_row(
     out_reg = REG_N // 2 if silu_mul else REG_N
     n_out = N // 2 if silu_mul else N
     _require(row_lds_bytes(K, group) <= lds_capacity_bytes(), "row kernel LDS")
-    allocator = SmemAllocator(None, arch=get_rocm_arch(), global_sym_name="moe_row")
     # One wave per workgroup: workgroups of several waves (and their larger
     # LDS allocation) cost up to 5% of a decode step. Declaring the block
     # size matters here (59 vs 64 us per layer at K=2048, N=1024); on the
     # reduce kernel the same declaration is slower.
     lds_dwords = k_dwords + chunk
-    allocator.ptr = lds_dwords * 4
     name = _kernel_name("row", K, N, group, coef_pairs, silu_mul, fp16)
 
     @flyc.kernel(name=name, known_block_size=[32, 1, 1])
@@ -545,40 +567,37 @@ def _build_gemm_row(
         arg_coef: fx.Tensor,
         arg_expert_ids: fx.Tensor,
     ):
-        lane = gpu.thread_idx.x
-        tile_n = gpu.block_idx.x
-        row = gpu.block_idx.y
+        lane = fx.thread_idx.x
+        tile_n = fx.block_idx.x
+        row = fx.block_idx.y
         lane16 = lane % 16
         klane = lane // 16
 
-        out_rsrc = buffer_ops.create_buffer_resource(arg_out, max_size=True)
-        x_rsrc = buffer_ops.create_buffer_resource(arg_x, max_size=True)
-        w_rsrc = buffer_ops.create_buffer_resource(arg_w, max_size=True)
-        c_rsrc = buffer_ops.create_buffer_resource(arg_coef, max_size=True)
-        eid_rsrc = buffer_ops.create_buffer_resource(arg_expert_ids, max_size=True)
+        out_ptr = _buffer_ptr(arg_out, out_type)
+        x_ptr = _buffer_ptr(arg_x, fx.Int32)
+        w_ptr = _buffer_ptr(arg_w, fx.Int32)
+        c_ptr = _buffer_ptr(arg_coef, fx.Float16)
+        eid_ptr = _buffer_ptr(arg_expert_ids, fx.Int32)
 
         # Rows without an expert (id -1) run zero groups and store zeros.
-        expert = buffer_ops.buffer_load(eid_rsrc, row, vec_width=1, dtype=fx.Int32)
+        expert = _buffer_load(eid_ptr, fx.Int32, row)
         valid = expert >= 0
         expert = valid.select(expert, fx.Int32(0))
         w_base = expert * w_expert + tile_n * w_tile
         c_base = expert * c_expert + tile_n * c_tile + lane16 * cw
 
-        lds = SmemPtr(allocator.get_base(), 0, T.i32, shape=(lds_dwords,)).get()
-        _copy_to_lds(lds, x_rsrc, k_dwords, lane, (row // x_row_div) * k_dwords)
-
-        def lds_at(dword):
-            return [arith.index_cast(T.index, dword)]
+        lds = _lds_dwords(lds_dwords)
+        _copy_to_lds(lds, x_ptr, k_dwords, lane, (row // x_row_div) * k_dwords)
 
         def load_chunk(start, spread):
             """Loads of one group; with ``spread`` 0 all lanes load the same
             16 B, for the group after the last."""
             return [
-                buffer_ops.buffer_load(
-                    w_rsrc,
+                _buffer_load(
+                    w_ptr,
+                    fx.Int32,
                     w_base + start + (lane * 4 + s * w_step) * spread,
-                    vec_width=4,
-                    dtype=fx.Int32,
+                    vec=4,
                     cache_modifier=_NON_TEMPORAL,
                 )
                 for s in range_constexpr(steps)
@@ -586,11 +605,8 @@ def _build_gemm_row(
 
         def load_coef(g):
             return [
-                buffer_ops.buffer_load(
-                    c_rsrc,
-                    c_base + g * c_group + rn * (16 * cw),
-                    vec_width=cw,
-                    dtype=fx.Float16,
+                _buffer_load(
+                    c_ptr, fx.Float16, c_base + g * c_group + rn * (16 * cw), vec=cw
                 )
                 for rn in range_constexpr(REG_N)
             ]
@@ -607,7 +623,7 @@ def _build_gemm_row(
             coef = list(state[-REG_N:])
             g = fx.Int32(i)
             for s in range_constexpr(steps):
-                vector.store(cur[s], lds, lds_at(lane * 4 + (k_dwords + s * w_step)))
+                _lds_store(lds, lane * 4 + (k_dwords + s * w_step), cur[s])
             more = g + 1 < n_groups
             nxt = load_chunk(
                 more.select((g + 1) * chunk, fx.Int32(0)),
@@ -618,27 +634,23 @@ def _build_gemm_row(
             acc = [zero for _ in range_constexpr(REG_N)]
             xsum = zero
             for s in range_constexpr(steps):
-                a = vector.load_op(
-                    T.vec(8, T.i32), lds, lds_at((g * steps + s) * 8)
-                ).bitcast(fx.Int16)
+                a = _lds_load(lds, (g * steps + s) * 8, 8).bitcast(fx.Int16)
                 xsum = wmma(a, ones, xsum)
                 for rn in range_constexpr(REG_N):
-                    wv = vector.load_op(
-                        T.vec(2, T.i32),
-                        lds,
-                        lds_at(lane16 * 2 + (k_dwords + s * w_step + rn * 32)),
+                    wv = _lds_load(
+                        lds, lane16 * 2 + (k_dwords + s * w_step + rn * 32), 2
                     )
                     acc[rn] = wmma(a, unpack(wv), acc[rn])
             for rn in range_constexpr(REG_N):
                 s16, szp = _scale_terms(coef[rn], coef_pairs)
                 s16 = fx.full(8, s16, fx.Float32)
                 szp = fx.full(8, szp, fx.Float32)
-                tot[rn] = math.fma(acc[rn], s16, math.fma(xsum, szp, tot[rn]))
+                tot[rn] = fx.fma(acc[rn], s16, fx.fma(xsum, szp, tot[rn]))
             results = yield tot + nxt + coef_next
         tot = list(results[:REG_N])
         if silu_mul:
             tot = [
-                tot[rn] / (1.0 + math.exp(-tot[rn])) * tot[rn + out_reg]
+                tot[rn] / (1.0 + fx.exp(-tot[rn])) * tot[rn + out_reg]
                 for rn in range_constexpr(out_reg)
             ]
 
@@ -646,8 +658,8 @@ def _build_gemm_row(
         if klane == 0:
             out_base = row * n_out + tile_n * (16 * out_reg) + lane16
             for rn in range_constexpr(out_reg):
-                buffer_ops.buffer_store(
-                    tot[rn][0].to(out_type), out_rsrc, out_base + rn * 16
+                _buffer_store(
+                    out_ptr, out_type, tot[rn][0].to(out_type), out_base + rn * 16
                 )
 
     @flyc.jit
@@ -660,9 +672,6 @@ def _build_gemm_row(
         n_rows: fx.Int32,
         stream: fx.Stream,
     ):
-        allocator.finalized = False
-        with ir.InsertionPoint(CompilationContext.get_current().gpu_module_body):
-            allocator.finalize()
         row_kernel(arg_out, arg_x, arg_w, arg_coef, arg_expert_ids).launch(
             grid=(N // TILE_N, n_rows, 1), block=(32, 1, 1), stream=stream
         )
@@ -693,14 +702,7 @@ def _build_gemm_reduce(
     """
     import flydsl.compiler as flyc
     import flydsl.expr as fx
-    from flydsl._mlir import ir
-    from flydsl.compiler.kernel_function import CompilationContext
-    from flydsl.expr import arith, gpu, math, range_constexpr
-    from flydsl.expr.typing import T
-    from flydsl.runtime.device import get_rocm_arch
-    from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
-
-    from aiter.ops.flydsl.kernels import buffer_ops
+    from flydsl.expr import range_constexpr
 
     _require(
         K % group == 0 and group % 16 == 0 and N % TILE_N == 0,
@@ -721,8 +723,6 @@ def _build_gemm_reduce(
     c_expert *= 2
     x_dwords = top_k * k_dwords
     _require(reduce_lds_bytes(K, top_k) <= lds_capacity_bytes(), "reduce kernel LDS")
-    allocator = SmemAllocator(None, arch=get_rocm_arch(), global_sym_name="moe_x")
-    allocator.ptr = x_dwords * 4
     name = _kernel_name("reduce", K, N, group, coef_pairs, False, fp16)
 
     @flyc.kernel(name=name)
@@ -734,21 +734,21 @@ def _build_gemm_reduce(
         arg_expert_ids: fx.Tensor,
         arg_weights: fx.Tensor,
     ):
-        lane = gpu.thread_idx.x
-        col16 = gpu.block_idx.x
-        token = gpu.block_idx.y
+        lane = fx.thread_idx.x
+        col16 = fx.block_idx.x
+        token = fx.block_idx.y
         lane16 = lane % 16
         klane = lane // 16
 
-        out_rsrc = buffer_ops.create_buffer_resource(arg_out, max_size=True)
-        x_rsrc = buffer_ops.create_buffer_resource(arg_x, max_size=True)
-        w_rsrc = buffer_ops.create_buffer_resource(arg_w, max_size=True)
-        c_rsrc = buffer_ops.create_buffer_resource(arg_coef, max_size=True)
-        eid_rsrc = buffer_ops.create_buffer_resource(arg_expert_ids, max_size=True)
-        tw_rsrc = buffer_ops.create_buffer_resource(arg_weights, max_size=True)
+        out_ptr = _buffer_ptr(arg_out, out_type)
+        x_ptr = _buffer_ptr(arg_x, fx.Int32)
+        w_ptr = _buffer_ptr(arg_w, fx.Int32)
+        c_ptr = _buffer_ptr(arg_coef, fx.Float16)
+        eid_ptr = _buffer_ptr(arg_expert_ids, fx.Int32)
+        tw_ptr = _buffer_ptr(arg_weights, fx.Float32)
 
-        lds = SmemPtr(allocator.get_base(), 0, T.i32, shape=(x_dwords,)).get()
-        _copy_to_lds(lds, x_rsrc, x_dwords, lane, token * x_dwords)
+        lds = _lds_dwords(x_dwords)
+        _copy_to_lds(lds, x_ptr, x_dwords, lane, token * x_dwords)
         x_row = lane16 // 2
         x_base = (x_row < top_k).select(x_row, fx.Int32(0)) * k_dwords
         tile_n = col16 // REG_N
@@ -757,13 +757,9 @@ def _build_gemm_reduce(
         w_base = []
         c_base = []
         for e in range_constexpr(top_k):
-            expert = buffer_ops.buffer_load(
-                eid_rsrc, token * top_k + e, vec_width=1, dtype=fx.Int32
-            )
+            expert = _buffer_load(eid_ptr, fx.Int32, token * top_k + e)
             valid = expert >= 0
-            tw = buffer_ops.buffer_load(
-                tw_rsrc, token * top_k + e, vec_width=1, dtype=fx.Float32
-            )
+            tw = _buffer_load(tw_ptr, fx.Float32, token * top_k + e)
             # Experts with id -1 contribute nothing (the engine warm-up).
             weight.append(valid.select(tw, fx.Float32(0.0)))
             expert = valid.select(expert, fx.Int32(0))
@@ -774,11 +770,11 @@ def _build_gemm_reduce(
 
         def load_w(kstep):
             return [
-                buffer_ops.buffer_load(
-                    w_rsrc,
+                _buffer_load(
+                    w_ptr,
+                    fx.Int32,
                     w_base[e] + kstep * w_step,
-                    vec_width=2,
-                    dtype=fx.Int32,
+                    vec=2,
                     cache_modifier=_NON_TEMPORAL,
                 )
                 for e in range_constexpr(top_k)
@@ -786,9 +782,7 @@ def _build_gemm_reduce(
 
         def load_coef(g):
             return [
-                buffer_ops.buffer_load(
-                    c_rsrc, c_base[e] + g * c_group, vec_width=cw, dtype=fx.Float16
-                )
+                _buffer_load(c_ptr, fx.Float16, c_base[e] + g * c_group, vec=cw)
                 for e in range_constexpr(top_k)
             ]
 
@@ -811,25 +805,22 @@ def _build_gemm_reduce(
                 ahead = g * steps + (step + _LOOKAHEAD)
                 ahead = (ahead < n_ksteps).select(ahead, fx.Int32(n_ksteps - 1))
                 queue = queue + load_w(ahead)
-                a = vector.load_op(
-                    T.vec(8, T.i32),
-                    lds,
-                    [arith.index_cast(T.index, x_base + (g * steps + step) * 8)],
-                ).bitcast(fx.Int16)
+                a = _lds_load(lds, x_base + (g * steps + step) * 8, 8)
+                a = a.bitcast(fx.Int16)
                 xsum = wmma(a, ones, xsum)
                 for e in range_constexpr(top_k):
                     acc[e] = wmma(a, unpack(queue[e]), acc[e])
                 queue = queue[top_k:]
             for e in range_constexpr(top_k):
                 s16, szp = _scale_terms(coef[e], coef_pairs)
-                val = math.fma(acc[e][e], s16, xsum[e] * szp)
-                tot = math.fma(val, weight[e], tot)
+                val = fx.fma(acc[e][e], s16, xsum[e] * szp)
+                tot = fx.fma(val, weight[e], tot)
             results = yield [tot] + queue + coef_next
         tot = fx.Float32(results[0])
 
         if klane == 0:
-            buffer_ops.buffer_store(
-                tot.to(out_type), out_rsrc, token * N + col16 * 16 + lane16
+            _buffer_store(
+                out_ptr, out_type, tot.to(out_type), token * N + col16 * 16 + lane16
             )
 
     @flyc.jit
@@ -844,9 +835,6 @@ def _build_gemm_reduce(
         block_x: fx.Int32,
         stream: fx.Stream,
     ):
-        allocator.finalized = False
-        with ir.InsertionPoint(CompilationContext.get_current().gpu_module_body):
-            allocator.finalize()
         # block_x is always 32. A runtime value keeps FlyDSL from inferring
         # known_block_size, which makes this kernel spill (284 B of scratch
         # instead of none at K=1024, group 32 with zero points).
@@ -870,9 +858,7 @@ def _build_topk_sum(top_k: int, fp16: bool, has_ids: bool):
     negative id add nothing, even if their row or weight is not finite."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
-    from flydsl.expr import gpu, math, range_constexpr
-
-    from aiter.ops.flydsl.kernels import buffer_ops
+    from flydsl.expr import range_constexpr
 
     dtype = fx.Float16 if fp16 else fx.BFloat16
     name = f"flydsl_rdna_moe_topk_sum_k{top_k}" + ("_ids" if has_ids else "")
@@ -888,45 +874,40 @@ def _build_topk_sum(top_k: int, fp16: bool, has_ids: bool):
         out_stride: fx.Int32,
         rows_stride: fx.Int32,
     ):
-        lane = gpu.thread_idx.x
+        lane = fx.thread_idx.x
         # Column blocks are the fastest grid axis: workgroups in flight then
         # read different 256 B DRAM channels, not the same offset of
         # 4 KB-strided rows.
-        token = gpu.block_idx.y
-        col = (gpu.block_idx.x * 32 + lane) * 8
+        token = fx.block_idx.y
+        col = (fx.block_idx.x * 32 + lane) * 8
         in_range = col < K
         # The buffers are not bounds checked: lanes past K load the last
         # 8 columns and store nothing.
         col_ld = in_range.select(col, K - 8)
 
-        out_rsrc = buffer_ops.create_buffer_resource(arg_out, max_size=True)
-        rows_rsrc = buffer_ops.create_buffer_resource(arg_rows, max_size=True)
-        w_rsrc = buffer_ops.create_buffer_resource(arg_weights, max_size=True)
-        ids_rsrc = buffer_ops.create_buffer_resource(arg_ids, max_size=True)
+        out_ptr = _buffer_ptr(arg_out, fx.Int32)
+        rows_ptr = _buffer_ptr(arg_rows, fx.Int32)
+        w_ptr = _buffer_ptr(arg_weights, fx.Int32)
+        ids_ptr = _buffer_ptr(arg_ids, fx.Int32)
 
         acc = fx.full(8, 0.0, fx.Float32)
         for k in range_constexpr(top_k):
             r = token * top_k + k
             # Weights and ids are wave-uniform: scalar loads keep them out of
             # the vector memory queue of the row loads.
-            w = fx.Int32(
-                buffer_ops.buffer_load(w_rsrc, r, vec_width=1, is_scalar=True)
-            ).bitcast(fx.Float32)
-            raw = buffer_ops.buffer_load(
-                rows_rsrc,
+            w = fx.rocdl.s_buffer_load(w_ptr, r).bitcast(fx.Float32)
+            raw = _buffer_load(
+                rows_ptr,
+                fx.Int32,
                 (r * rows_stride + col_ld) // 2,
-                vec_width=4,
-                dtype=fx.Int32,
+                vec=4,
                 # Each row is read once. Non-temporal loads make the stage
                 # 40-49% faster than plain ones on gfx1151 at 64-512 tokens
                 # (equal on gfx1150).
                 cache_modifier=_NON_TEMPORAL,
             )
-            raw = fx.Vector(raw)
             if has_ids:
-                e = fx.Int32(
-                    buffer_ops.buffer_load(ids_rsrc, r, vec_width=1, is_scalar=True)
-                )
+                e = fx.rocdl.s_buffer_load(ids_ptr, r)
                 valid = e >= 0
                 # Zero bits and a zero weight: a NaN or inf row of a route
                 # without an expert cannot leak through 0 * x.
@@ -936,12 +917,14 @@ def _build_topk_sum(top_k: int, fp16: bool, has_ids: bool):
             # Bit-identical to the Triton sum this replaces: with ids the
             # masked product is added (mul, then add), without ids it is an fma.
             wv = fx.full(8, w, fx.Float32)
-            acc = acc + x * wv if has_ids else math.fma(x, wv, acc)
+            acc = acc + x * wv if has_ids else fx.fma(x, wv, acc)
         if in_range:
-            buffer_ops.buffer_store(
+            _buffer_store(
+                out_ptr,
+                fx.Int32,
                 acc.to(dtype).bitcast(fx.Int32),
-                out_rsrc,
                 (token * out_stride + col) // 2,
+                vec=4,
             )
 
     @flyc.jit
