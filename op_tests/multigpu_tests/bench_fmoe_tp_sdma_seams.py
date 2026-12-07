@@ -76,6 +76,24 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _mxfp4_live_idx(rows: int, hidden: int, device) -> torch.Tensor:
+    from aiter.ops.flydsl.kernels.comm.quick_allreduce_fusions import (
+        mxfp4_scale_shape,
+    )
+
+    scale_n = mxfp4_scale_shape(rows, hidden)[1]
+    x = torch.arange(rows, device=device)[:, None]
+    y = torch.arange(hidden // 32, device=device)[None, :]
+    return (
+        (x // 32) * scale_n * 32
+        + (y // 8) * 256
+        + (y % 4) * 64
+        + (x % 16) * 4
+        + (y % 8) // 4 * 2
+        + (x % 32) // 16
+    ).flatten()
+
+
 def _bench_rank(rank: int, tp: int, init_m: str, cfg: dict) -> None:
     import aiter as ai
     import aiter.fused_moe as fm
@@ -86,6 +104,10 @@ def _bench_rank(rank: int, tp: int, init_m: str, cfg: dict) -> None:
         prepare_downstream_mx_inputs,
         quantize_moe_input,
         tp_moe_layer_asm,
+    )
+    from aiter.ops.flydsl.kernels.comm.quick_allreduce_fusions import (
+        mxfp4_scale_shape,
+        quick_reduce_row_block_options,
     )
     from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduceRMSNorm
     from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight, shuffle_weight
@@ -137,8 +159,14 @@ def _bench_rank(rank: int, tp: int, init_m: str, cfg: dict) -> None:
     qr = FlyQuickAllReduceRMSNorm(
         group=gloo, device=dev, rank=rank, world_size=tp, algorithm="mesh"
     )
+    has_s3 = (
+        a_dt == "fp4"
+        and qr.supports_mxfp4
+        and bool(quick_reduce_row_block_options(D, tp, wide_rows=True))
+    )
     qr.preload(D)
-    qr.preload(D, quant_dtype=a_dt, scale_shuffle=False, return_norm_bf16=True)
+    if has_s3:
+        qr.preload(D, mxfp4=True)
     ctx = TpAsmContext(gloo, dev, T_, D, k, E, I)
 
     # Pre-allocate buffers per arm
@@ -147,7 +175,12 @@ def _bench_rank(rank: int, tp: int, init_m: str, cfg: dict) -> None:
     x_bf16 = torch.empty((T_, D), dtype=dtypes.bf16, device=dev)
     res0_out = torch.empty((T_, D), dtype=dtypes.bf16, device=dev)
     xq_s3 = torch.empty((T_, q_cols), dtype=q_dt, device=dev)
-    xs_s3 = torch.empty((T_, D // 32), dtype=dtypes.fp8_e8m0, device=dev)
+    xs_s3_shuf = (
+        torch.empty(mxfp4_scale_shape(T_, D), dtype=dtypes.fp8_e8m0, device=dev)
+        if has_s3
+        else None
+    )
+    live_idx = _mxfp4_live_idx(T_, D, dev) if has_s3 else None
     moe_bf16 = torch.empty((T_, D), dtype=dtypes.bf16, device=dev)
     moe_q = torch.empty((T_, q_cols), dtype=q_dt, device=dev)
     moe_s = torch.empty((T_, D // 32), dtype=dtypes.fp8_e8m0, device=dev)
@@ -223,19 +256,17 @@ def _bench_rank(rank: int, tp: int, init_m: str, cfg: dict) -> None:
         return run_downstream_from_mx(m.out, m.out_scale)
 
     def arm_s3() -> torch.Tensor:
-        qr.allreduce_rmsnorm_mx(
+        qr.allreduce_rmsnorm_mxfp4(
             inp,
             res0,
             nw0,
             EPS,
             xq_s3,
-            xs_s3,
-            quant_dtype=a_dt,
-            scale_shuffle=False,
-            return_norm_bf16=True,
+            xs_s3_shuf,
             out=x_bf16,
             residual_out=res0_out,
         )
+        xs_s3 = xs_s3_shuf.view(torch.uint8).reshape(-1)[live_idx].view(T_, D // 32)
         topk_w, topk_ids = fm.fused_topk(x_bf16, x_bf16 @ rw.t(), k, True)
         call = TpMoeCall(
             xq_s3,
@@ -263,19 +294,17 @@ def _bench_rank(rank: int, tp: int, init_m: str, cfg: dict) -> None:
         return run_downstream_from_bf16(m.out)
 
     def arm_s1_s3() -> torch.Tensor:
-        qr.allreduce_rmsnorm_mx(
+        qr.allreduce_rmsnorm_mxfp4(
             inp,
             res0,
             nw0,
             EPS,
             xq_s3,
-            xs_s3,
-            quant_dtype=a_dt,
-            scale_shuffle=False,
-            return_norm_bf16=True,
+            xs_s3_shuf,
             out=x_bf16,
             residual_out=res0_out,
         )
+        xs_s3 = xs_s3_shuf.view(torch.uint8).reshape(-1)[live_idx].view(T_, D // 32)
         topk_w, topk_ids = fm.fused_topk(x_bf16, x_bf16 @ rw.t(), k, True)
         call = TpMoeCall(
             xq_s3,
@@ -298,9 +327,10 @@ def _bench_rank(rank: int, tp: int, init_m: str, cfg: dict) -> None:
     arms = {
         "L0_bf16_seams": arm_l0,
         "S1_only": arm_s1,
-        "S3_only": arm_s3,
-        "S1_plus_S3": arm_s1_s3,
     }
+    if has_s3:
+        arms["S3_only"] = arm_s3
+        arms["S1_plus_S3"] = arm_s1_s3
     graphs, samples = {}, {a: [] for a in arms}
     e0 = torch.cuda.Event(enable_timing=True)
     e1 = torch.cuda.Event(enable_timing=True)
@@ -339,22 +369,28 @@ def _bench_rank(rank: int, tp: int, init_m: str, cfg: dict) -> None:
             l0_s = samples["L0_bf16_seams"]
             med = {n: statistics.median(v) for n, v in samples.items()}
             d_s1 = statistics.median([b - a for a, b in zip(l0_s, samples["S1_only"])])
-            d_s3 = statistics.median([b - a for a, b in zip(l0_s, samples["S3_only"])])
-            d_both = statistics.median(
-                [b - a for a, b in zip(l0_s, samples["S1_plus_S3"])]
-            )
-            pct = (
-                100.0
-                * (med["L0_bf16_seams"] - med["S1_plus_S3"])
-                / med["L0_bf16_seams"]
-            )
-            print(
-                f"RESULT shape={cfg['shape']} tp={tp} T={T_} | "
-                f"L0={med['L0_bf16_seams']:.1f}us "
-                f"S1={med['S1_only']:.1f}us ({d_s1:+.1f}us) "
-                f"S3={med['S3_only']:.1f}us ({d_s3:+.1f}us) "
-                f"S1+S3={med['S1_plus_S3']:.1f}us ({d_both:+.1f}us, {pct:+.1f}%)"
-            )
+            parts = [
+                f"RESULT shape={cfg['shape']} tp={tp} T={T_} |",
+                f"L0={med['L0_bf16_seams']:.1f}us",
+                f"S1={med['S1_only']:.1f}us ({d_s1:+.1f}us)",
+            ]
+            if has_s3:
+                d_s3 = statistics.median(
+                    [b - a for a, b in zip(l0_s, samples["S3_only"])]
+                )
+                d_both = statistics.median(
+                    [b - a for a, b in zip(l0_s, samples["S1_plus_S3"])]
+                )
+                pct = (
+                    100.0
+                    * (med["L0_bf16_seams"] - med["S1_plus_S3"])
+                    / med["L0_bf16_seams"]
+                )
+                parts.append(f"S3={med['S3_only']:.1f}us ({d_s3:+.1f}us)")
+                parts.append(
+                    f"S1+S3={med['S1_plus_S3']:.1f}us ({d_both:+.1f}us, {pct:+.1f}%)"
+                )
+            print(" ".join(parts))
         ctx.check_error()
     finally:
         for g in graphs.values():
