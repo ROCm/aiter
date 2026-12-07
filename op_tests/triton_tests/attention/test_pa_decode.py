@@ -1142,11 +1142,16 @@ def test_paged_attn_int64_kv_offsets(SEQ_LEN):
         context_lens,
         block_tables,
         max_context_len,
-    ) = input_helper(B, H_Q, H_KV, D, KV_BLK_SZ, SEQ_LEN, dtype, dtype, dtype, num_blocks)
+    ) = input_helper(
+        B, H_Q, H_KV, D, KV_BLK_SZ, SEQ_LEN, dtype, dtype, dtype, num_blocks
+    )
     # Sequence 1 reads only pages whose offsets pass 2**31; sequence 0 keeps
     # the random low pages as a control.
     block_tables[1] = torch.arange(
-        first_high_page, first_high_page + blks_per_seq, dtype=torch.int32, device="cuda"
+        first_high_page,
+        first_high_page + blks_per_seq,
+        dtype=torch.int32,
+        device="cuda",
     )
     paged_attention_decode(
         triton_output,

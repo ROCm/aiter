@@ -450,7 +450,9 @@ def _paged_attn_decode_v2_wo_dot_kernel(
 
     for b in range(num_kv_blks):
         kv_blk_idx = kv_blk_start + b
-        kv_blk_nums = tl.load(blk_tables_start_ptr + kv_blk_idx * stride_bt_nb).to(tl.int64)
+        kv_blk_nums = tl.load(blk_tables_start_ptr + kv_blk_idx * stride_bt_nb).to(
+            tl.int64
+        )
 
         kv_blk_offs = kv_blk_nums * stride_k_b + kv_offs
         blk_seq_offs = kv_blk_idx * KV_BLK_SZ + blk_offs
@@ -1318,7 +1320,9 @@ def _paged_attn_decode_v2_wo_dot_kernel_per_token_quant(
 
     for b in range(num_kv_blks):
         kv_blk_idx = kv_blk_start + b
-        kv_blk_nums = tl.load(blk_tables_start_ptr + kv_blk_idx * stride_bt_nb).to(tl.int64)
+        kv_blk_nums = tl.load(blk_tables_start_ptr + kv_blk_idx * stride_bt_nb).to(
+            tl.int64
+        )
 
         kv_blk_offs = kv_blk_nums * stride_k_b + kv_offs
         blk_seq_offs = kv_blk_idx * KV_BLK_SZ + blk_offs
