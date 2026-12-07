@@ -75,17 +75,10 @@ template <int CHUNK>
 __device__ __forceinline__ void load_bf16x2_padded(
     float* __restrict__ smem, const __hip_bfloat16* __restrict__ src, int base, int K, int BK)
 {
+    // Host enforces K % 4 == 0 and base = 2 * lane is even, so base < K implies base + 1 < K.
     if(base + 1 < K)
     {
         load_bf16x2_padded_fast<CHUNK>(smem, src, base);
-    }
-    else if(base < K)
-    {
-        smem[lds_padded_idx<CHUNK>(base)] = static_cast<float>(src[base]);
-        if(base + 1 < BK)
-        {
-            smem[lds_padded_idx<CHUNK>(base + 1)] = 0.0f;
-        }
     }
     else
     {
@@ -178,7 +171,10 @@ __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
 #pragma unroll
             for(int i = 0; i < BK4_QTR; i++)
             {
-                h_vec[i] = h0_base[(kg_start + i) * V_dim + v_col];
+                if(kg_start + i < K4)
+                {
+                    h_vec[i] = h0_base[(kg_start + i) * V_dim + v_col];
+                }
             }
         }
     }
@@ -397,7 +393,10 @@ __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
 #pragma unroll
             for(int i = 0; i < BK4_QTR; i++)
             {
-                h0_base[(kg_start + i) * V_dim + v_col] = h_vec[i];
+                if(kg_start + i < K4)
+                {
+                    h0_base[(kg_start + i) * V_dim + v_col] = h_vec[i];
+                }
             }
         }
     }

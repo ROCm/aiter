@@ -427,7 +427,7 @@ def main():
         default=[64],
         nargs="+",
     )
-    parser.add_argument("-s", "--seqlen", type=int, default=[1], nargs="+")
+    parser.add_argument("-s", "--seqlen", type=int, default=[1, 2], nargs="+")
     parser.add_argument(
         "--num-heads-qk",
         "--heads-qk",
@@ -444,7 +444,7 @@ def main():
         default=[8],
         nargs="+",
     )
-    parser.add_argument("--head-dim", type=int, default=[128], nargs="+")
+    parser.add_argument("--head-dim", type=int, default=[96, 128, 192, 256], nargs="+")
     parser.add_argument(
         "--extra-state-slots",
         type=int,
