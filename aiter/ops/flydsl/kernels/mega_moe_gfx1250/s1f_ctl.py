@@ -341,7 +341,7 @@ class _Stage1Fusion:
         self.cu = 0
         self.tiles: set[int] = set()
         self.tile_cap = 0
-        # (align_m, quant_wmma_rep, tdm_b_th) of every step bound that runs the kernel.
+        # (align_m, quant_wmma_rep, tdm_b_th) for each fused step bound.
         self.launch_keys: set = set()
         self.step = None
         self.wire = None
@@ -610,6 +610,7 @@ class _Stage1Fusion:
         block_runs,
         tdm_b_th,
         placed=(0, 1),
+        shared_up=(),
     ):
         from .s1f_stage1 import make_s1f_stage1
 
@@ -622,6 +623,7 @@ class _Stage1Fusion:
             block_runs,
             tdm_b_th,
             placed,
+            shared_up,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -659,6 +661,7 @@ class _Stage1Fusion:
                 n_warp=n_warp,
                 b_placed=placed[0],
                 loc_group=placed[1],
+                shared_up=shared_up,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -788,6 +791,7 @@ class _Stage1Fusion:
         situ_linear_beta=1.0,
         persistent_workers=0,
         rolled_drain=0,
+        shared_experts=None,
         **_unused,
     ):
         """GEMM1 launch stand-in: runs this layer's dispatch and GEMM1."""
@@ -863,6 +867,14 @@ class _Stage1Fusion:
                 int(contiguous_m),
                 n_tok,
                 float(swiglu_limit),
+                *(
+                    ptr_arg(t)
+                    for t in (
+                        shared_experts.buffers(1)
+                        if shared_experts is not None
+                        else (out,) * 6
+                    )
+                ),
                 fx.Stream(stream),
             )
 
@@ -895,6 +907,11 @@ class _Stage1Fusion:
             block_runs=block_runs,
             tdm_b_th=b_th,
             placed=placed,
+            shared_up=(
+                shared_experts.spec(1, _S1F_VARIANTS[align_m][1])
+                if shared_experts is not None
+                else ()
+            ),
         )
         self._run(
             launch,

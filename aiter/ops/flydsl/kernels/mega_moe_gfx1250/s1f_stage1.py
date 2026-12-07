@@ -1301,6 +1301,7 @@ def make_s1f_stage1(
     a_preshuffled=0,
     b_placed=0,
     loc_group=1,
+    shared_up=(),
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1310,7 +1311,8 @@ def make_s1f_stage1(
     ``arg_psum``, ``arg_loc`` (pointers; the last W1's IOD phase table when
     ``b_placed`` reads it placed), then i64 addresses ``arena, inp_tok, inp_scale,
     inp_wts, send_list, runs, tile_src, ctl``, then ``i32_m`` (GEMM1 rows
-    capacity), ``inp_cur_tok``, ``f32_swiglu_limit``, ``stream``.
+    capacity), ``inp_cur_tok``, ``f32_swiglu_limit``, the six ``arg_shared_*`` pointers,
+    then ``stream``. Unused shared pointers may alias ``arg_a2``.
 
     ``inp_tok`` holds whole ``row_stride`` wire rows (payload | e8m0 | pad,
     written by the sender quant), so one 16-bit-index TDM gather fetches an
@@ -1513,6 +1515,12 @@ def make_s1f_stage1(
         i32_m: fx.Int32,
         inp_cur_tok: fx.Int32,
         f32_swiglu_limit: fx.Float32,
+        arg_shared_out: fx.Pointer,
+        arg_shared_a: fx.Pointer,
+        arg_shared_b: fx.Pointer,
+        arg_shared_sa: fx.Pointer,
+        arg_shared_sb: fx.Pointer,
+        arg_shared_sc: fx.Pointer,
         stream: fx.Stream,
     ):
         g1_buffers = min(num_buffers, max(1, model_dim // tile_k))
@@ -1571,6 +1579,21 @@ def make_s1f_stage1(
         if block != 4 * WAVE:
             raise ValueError(f"S1F expects the 4-wave GEMM1 block, got {block}")
         ARENA = int(lay["arena"])
+        if const_expr(bool(shared_up)):
+            from ..shared_expert_gfx1250 import build_shared_task
+
+            shared_task, shared_block, shared_name, shared_layout, shared_tiles = (
+                build_shared_task(
+                    shared_up,
+                    m_warp=m_warp,
+                    n_warp=n_warp,
+                    lds_base=lds_holder,
+                    gate_up=True,
+                    occupancy=ctas_per_cu,
+                )
+            )
+            assert shared_block == block
+            ARENA = max(ARENA, shared_layout["arena"])
         # The ring lives inside the GEMM arena, so a producer CTA's LDS
         # footprint is the GEMM1 arena and residency is unchanged.
         prod_lds = MB_END
@@ -1590,6 +1613,7 @@ def make_s1f_stage1(
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
             + f"_{g1_name}"
+            + (f"_{shared_name}" if shared_up else "")
         )
 
         @flyc.kernel(name=kname, known_block_size=[block, 1, 1])
@@ -1612,9 +1636,15 @@ def make_s1f_stage1(
             i32_m: fx.Int32,
             inp_cur_tok: fx.Int32,
             f32_swiglu_limit: fx.Float32,
-            # Last, so every other kernel argument keeps the offset it has
-            # without IOD placement (unused unless BUILDER_LOC).
+            # Past the routed arguments, so every one of them keeps the offset
+            # it has without IOD placement (unused unless BUILDER_LOC).
             arg_loc: fx.Pointer,
+            arg_shared_out: fx.Pointer,
+            arg_shared_a: fx.Pointer,
+            arg_shared_b: fx.Pointer,
+            arg_shared_sa: fx.Pointer,
+            arg_shared_sb: fx.Pointer,
+            arg_shared_sc: fx.Pointer,
         ):
             tid = fx.Int32(fx.thread_idx.x)
             lane = tid & fx.Int32(WAVE - 1)
@@ -1762,6 +1792,25 @@ def make_s1f_stage1(
                         wts_cap=max_routes,
                     )
                 )
+
+            # Keep trace-time specialization separate from the runtime worker test.
+            if const_expr(bool(shared_up)):  # noqa: SIM102
+                # Local inputs bypass dispatch. Non-producers compute shared
+                # tiles while producers dispatch, then join the routed queue.
+                if slot_id >= fx.Int32(P):
+                    for task_id in range(slot_id - fx.Int32(P), shared_tiles, G - P):
+                        shared_task(
+                            arg_shared_out,
+                            arg_shared_a,
+                            arg_shared_b,
+                            arg_shared_sa,
+                            arg_shared_sb,
+                            arg_shared_sc,
+                            inp_cur_tok,
+                            fx.Int32(shared_up[1]),
+                            fx.Int32(shared_up[2]),
+                            task_id,
+                        )
 
             # ================= GEMM1 consumer role (every CTA) =================
             # An item is the tile (m, n), coded
@@ -2287,6 +2336,12 @@ def make_s1f_stage1(
             inp_cur_tok,
             f32_swiglu_limit,
             arg_loc,
+            arg_shared_out,
+            arg_shared_a,
+            arg_shared_b,
+            arg_shared_sa,
+            arg_shared_sb,
+            arg_shared_sc,
             value_attrs=lay["kernel_attrs"],
         ).launch(grid=(G, 1, 1), block=(block, 1, 1), stream=stream)
 
