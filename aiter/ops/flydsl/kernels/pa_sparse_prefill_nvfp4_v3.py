@@ -77,6 +77,7 @@ import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.rocdl import tdm_ops
+from flydsl.expr.rocdl.experimental import sched_vgpr
 from flydsl.expr.typing import ReductionOp, T
 
 from .pa_decode.op_lds import Gfx1250Memory, _gptr
@@ -283,6 +284,55 @@ _TDM_VALID = 1
 _TDM_IMAGE = -(1 << 31)
 
 
+def _vgpr_at(value, reg):
+    """``value`` placed at VGPRs ``reg``.. by a soft register allocation hint.
+    ``sched_vgpr`` is FlyDSL's experimental register placement hint (a pre-RA
+    hint from its LLVM patch, not upstream LLVM; no stable FlyDSL API places a
+    value in given registers), kept in this one helper (see _dq_dest and
+    _dq_stage)."""
+    return fx.Vector(sched_vgpr(value, reg, soft=True))
+
+
+def _dq_dest(w, b):
+    """The selector WMMA result ``w`` of V dims block ``b`` (16 VGPRs) placed
+    at VGPR _DQ_DEST[b % 2], so consecutive blocks alternate between two
+    destinations.
+    The V dequant runs 8 selector WMMAs a quarter, each followed by its 8
+    FP16 converts (then its LDS stores or PV WMMAs). The register allocator
+    gives every block the same destination, so WMMA b + 1 overwrites the
+    registers block b's converts still read: the compiler pads each with
+    v_nops (the hardware does not check co-executing WMMA / VALU operands,
+    CDNA5 ISA guide, sections 5.7.2 and 7.12.1) and the chain runs serially.
+    With two destinations WMMA b + 1 issues right after WMMA b, and block b's
+    converts co-execute under it. Register placement only: bit-exact (x1.011
+    on the M3.1 chunks, paired A/B). The soft hint gives the same ISA as a
+    strict one here. Used in share_v and in phase B's single-row bodies only:
+    pinning the paired B body (phase B's register peak) spills and
+    re-schedules the A walk, and at tile_rows 4 the pins re-allocate the whole
+    kernel."""
+    return _vgpr_at(w, _DQ_DEST[b % 2])
+
+
+def _dq_stage(v, b):
+    """The FP16 PV operand ``v`` of V dims block ``b`` in phase B's single-row
+    bodies, placed at VGPR _DQ_STAGE for odd ``b``: two staging buffers, the
+    register allocator's for even blocks and _DQ_STAGE for odd ones.
+    With one buffer, block b + 1's converts overwrite the registers block b's
+    PV WMMA still reads, and the compiler pads each block with v_nops (as in
+    _dq_dest); with two, block b + 1's converts co-execute under block b's PV
+    WMMA. At _DQ_STAGE it keeps the A walk's schedule and does not spill:
+    the allocator moves the B item's K tiles from there into VGPRs 256-271
+    and renames a few A-walk registers within their 256-VGPR segment.
+    Pinning the even blocks too (to the allocator's 40, or 256) re-schedules
+    the A walk or spills; odd blocks at 256 instead add 56 VGPR-MSB switches
+    (x1.013-1.017 instead of x1.018-1.019 on the quick cases). Register
+    placement only: bit-exact (x1.006-1.010 on the M3.1 chunks, x1.024-1.046
+    on less correlated picks, paired A/B)."""
+    if b % 2:
+        return _vgpr_at(v, _DQ_STAGE)
+    return v
+
+
 def _tdm_config(padded):
     """Group 1 word 0 of a BF16-element plane DMA: data_size 2 B and, for a
     code plane (``padded``), the LDS padding (_PAD_BYTES every _PAD_ROWS token
@@ -310,6 +360,12 @@ Q_ROW_BYTES = 8 * Q_SLICE
 # A paired step reads the rest after row 1's block PV_READ_AFTER (``pv_pair``).
 V_AHEAD = 5
 PV_READ_AFTER = 2
+# VGPR bases of the V dequant's selector WMMA results at tile_rows 8: dims
+# block b's goes to _DQ_DEST[b % 2] (see ``_dq_dest``).
+_DQ_DEST = (80, 96)
+# VGPR base of the odd V dims blocks' FP16 PV operand in phase B's single-row
+# bodies at tile_rows 8 (see ``_dq_stage``).
+_DQ_STAGE = 248
 # Item word: bounds of the wave's rows (8 bits each), the token quarter, A's page
 # head flag, the LDS frame and quarter slot it is read from, the A page's index
 # in the A list and (A items) "this wave dequantizes its quarter of the V".
@@ -1663,17 +1719,25 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 p, total = redo(ref)
             return ref, l, acc, p, total
 
-        def v_tile(v_raw, b, lane_zero):
-            """PV A operand of dims 16 b..: V^T dequantized by the selector WMMA."""
+        def v_tile(v_raw, b, lane_zero, place=None):
+            """PV A operand of dims 16 b..: V^T dequantized by the selector WMMA.
+            At tile_rows 8, in share_v (``place`` "share") and in phase B's
+            single-row bodies ("single"), its result alternates between two
+            destinations (``_dq_dest``); in the latter its FP16 result also
+            alternates between two staging buffers (``_dq_stage``)."""
             sel_scale = fx.Int64(_E4M3_ONE << (8 * b)) | lane_zero
             a32 = fx.Vector.from_elements(
                 [v_raw[0][0][e] for e in range_constexpr(8)]
                 + [v_raw[1][0][e] for e in range_constexpr(8)],
                 dtype=fx.Int32,
             )
-            return _wmma_scale16_32x16(a32, selector, v_raw[2], sel_scale).to(
-                fx.Float16
-            )
+            w = _wmma_scale16_32x16(a32, selector, v_raw[2], sel_scale)
+            if const_expr(place is not None and rpw == 2):
+                w = _dq_dest(w, b)
+            v = w.to(fx.Float16)
+            if const_expr(place == "single" and rpw == 2):
+                v = _dq_stage(v, b)
+            return v
 
         def tail_mask(raw, bound, quarter):
             """-inf past the row's in-page bound (its tail page: rare)."""
@@ -1721,7 +1785,7 @@ def compile_pa_sparse_prefill_nvfp4_v3(
             lane_zero = fx.Int64((lane + k) >> 31)
             dst = lay["vbuf"] + warp * V_QUARTER + lane * 16
             for b in range_constexpr(8):
-                words = v_tile(v_raw, b, lane_zero).bitcast(fx.Int32)
+                words = v_tile(v_raw, b, lane_zero, "share").bitcast(fx.Int32)
                 for j in range_constexpr(2):
                     lds_store(
                         dst + b * 1024 + j * 512,
@@ -1846,7 +1910,10 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 accs = pv_pair(vts, v_src[1], ps, accs)
             for b in range_constexpr(0 if pair else 8):
                 if const_expr(v_src[0] == "private"):
-                    vt = v_tile(v_raw, b, v_src[3])
+                    # A paired body keeps one destination and one staging
+                    # buffer (see _dq_dest).
+                    place = "single" if len(ts) == 1 else None
+                    vt = v_tile(v_raw, b, v_src[3], place)
                 else:
                     # Block b + V_AHEAD loads while block b's PV runs.
                     if const_expr(b + V_AHEAD < 8):
