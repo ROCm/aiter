@@ -984,11 +984,10 @@ def build(
     }
 
 
-# Largest batch the fused kernel serves. Decode mini-e2e on TP8 MI355X (GEMM, op, GEMM in a CUDA graph, H 7168,
-# nvb 8): the fused kernel beats the all-reduce + read of aiter main and of SGLang at every M up to 28 (by 0.6 to 9.7
-# us) and loses from M = 32 on (by 0.5 us at 32, 26 us at 128), where its one-shot all-reduce falls behind the lamport
-# two-shot.
-FUSED_MAX_TOKENS = 28
+# Largest batch the fused kernel serves. Against the SGLang production path on TP8 MI355X (image
+# v1.0.0-rocm720-mi35x-20261201: custom all-reduce + attn_res_hip, CUDA graph, H 7168) the fused kernel wins at
+# M = 4 and 8 for every nvb (by 0.4 to 5.7 us) and loses from M = 16 to 28 on (nvb 4 and 1 at 16, all nvb at 28).
+FUSED_MAX_TOKENS = 8
 MAX_NVB = 8
 
 

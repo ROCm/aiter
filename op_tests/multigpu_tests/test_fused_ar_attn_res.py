@@ -20,7 +20,7 @@ from torch.multiprocessing import Pool, set_start_method
 H = 7168
 NB = 9
 TOL = 3e-2
-CASES_M = (1, 3, 8, 28, 29, 32)
+CASES_M = (1, 3, 8, 9, 28, 32)
 CASES_NVB = (1, 5, 8)
 GRAPH_M = (8, 32)
 
