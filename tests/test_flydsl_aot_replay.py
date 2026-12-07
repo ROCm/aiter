@@ -395,7 +395,7 @@ def test_a_scan_identifies_only_the_sizes_the_module_names():
     module = _module(lambda job: seen.append(job["m"]))
     module.scan_sizes = lambda job, low: [low, 7, job["m"] - 1]
     with mock.patch.object(replay, "replay_job") as replayed:
-        replay._scan(module, {**_JOB, "m": 16}, 3, frozenset())
+        replay._scan(module, {**_JOB, "m": 16}, 3, set())
     assert seen == [3, 7, 15]
     # No size requested a kernel the row's replay lacks: none is replayed.
     replayed.assert_not_called()
