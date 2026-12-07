@@ -89,7 +89,9 @@ jobs:
             exit 0
           fi
 
-          if [ "${EVENT_ACTION}" = "labeled" ]; then
+          # ci:extended-test is handled by Extended Test, but Aiter Test should
+          # still use normal changed-file scope instead of creating an empty run.
+          if [ "${EVENT_ACTION}" = "labeled" ] && [ "${LABEL_NAME}" != "ci:extended-test" ]; then
             if [ "${LABEL_NAME}" = "ci:mi300x" ]; then
               echo "run_tests=true" >> "$GITHUB_OUTPUT"
               echo "run_multigpu_tests=false" >> "$GITHUB_OUTPUT"
@@ -174,7 +176,6 @@ jobs:
         build_aiter_wheels
         Standard Tests (1 GPU)
         Standard Test Results
-        Aiter Test Gate
 
   ci_config:
     if: >-
@@ -395,6 +396,19 @@ jobs:
           aot = [n for n in names if n.startswith(fly + "aot/") and n.endswith(".o")]
           print(f"FlyDSL JIT artifacts (flydsl_cache/<kernel>/*.pkl): {len(jit)}")
           print(f"FlyDSL AOT entries (flydsl_cache/aot/<fingerprint>/<cache>/*.o): {len(aot)}")
+          # The build replays the MoE tables only: a tuned GEMM shape is built
+          # on the device at its first lookup (aiter/ops/flydsl/aot_warm_up.py),
+          # so the wheel should carry no entry of a GEMM cache.
+          # The caches of aiter/aot/flydsl/gemm.py's tables (sources.py), not
+          # the MoE ones nor the QKV front's mxfp8_gemm_decode_splitk.
+          gemm_caches = ("preshuffle_gemm", "gemm_", "mxscale_preshuffle", "bmm_")
+          gemm = [n for n in aot if n.split("/")[-2].startswith(gemm_caches)]
+          print(f"FlyDSL AOT entries of GEMM caches: {len(gemm)}")
+          if gemm:
+              print(
+                  f"::warning::The wheel carries {len(gemm)} FlyDSL GEMM AOT entries, e.g. {gemm[0]}: "
+                  "was it built with AITER_FLYDSL_AOT_PREBUILD_GEMM=1, or from a tree with an old flydsl_cache?"
+              )
           for kernel in kernels:
               print(kernel)
 
