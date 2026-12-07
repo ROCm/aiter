@@ -2857,9 +2857,10 @@ def test_batch_prefill_flydsl(
     candidates = {"flydsl": "0", "ck": "1"}
     # CK is no candidate where it fails on gfx950 with HIP 7.15: its page-16 causal kernel
     # gives intermittent wrong output (should_skip_rocm72_issue matches ROCm 7.2 only), and
-    # its hd64 kernel below page 1024 can raise a GPU memory access fault (page 16 at
-    # seqlen 1024, page 1 at seqlen 4096; bf16 and fp16, MHA and GQA).
-    if (page_size == 16 and causal) or (head_dim == 64 and page_size < 1024):
+    # its hd64 kernel can raise a GPU memory access fault at every page size (page 16 at
+    # seqlen 1024, page 1 at seqlen 4096, intermittently page 1024 causal bf16 MHA in CI;
+    # bf16 and fp16, MHA and GQA). The fault kills the process, so the whole file fails.
+    if (page_size == 16 and causal) or head_dim == 64:
         del candidates["ck"]
     ret = {"gfx": get_gfx_runtime()}
     for name, disable in candidates.items():
