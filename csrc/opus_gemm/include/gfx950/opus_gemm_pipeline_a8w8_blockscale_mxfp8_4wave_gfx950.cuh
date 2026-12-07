@@ -491,13 +491,17 @@ __device__ __forceinline__ void opus_gemm_mxfp8_4wave(
     const int loops = (kargs.k + T::B_K - 1) / T::B_K;
     const int k_tail = kargs.k - (loops - 1) * T::B_K;
     const bool k_partial = k_tail != T::B_K;
-    constexpr unsigned VIEW_MAX = 0x7fffff00u;  // the launcher keeps every view below this
+    // The launcher keeps at or below VIEW_MAX: M, N and K (so the roundings to a tile
+    // above stay in int), every view (a K-contiguous operand's spans a whole tile, so
+    // B_M / B_N rows of pitch, and its offsets, SOFFSET included, stay below 2**31),
+    // both scales, and the number of tiles.
+    constexpr unsigned VIEW_MAX = 0x7fffff00u;
     constexpr int OOB = 0x7ffffff0;             // byte offset past every view
     // The main loop copies K tile i + 2. An A_T / B_T view of it is stepped by one K tile
     // per iteration (two scalar adds) instead of rebuilt from the tile index. Its range
     // is the bytes to the end of the operand, or 143 K rows when more follow: that is
     // inside the operand, covers every load of the K tile (127 rows and less than 271
-    // bytes) and keeps the arithmetic in 32 bits (the launcher bounds 128 * pitch).
+    // bytes) and keeps the arithmetic in 32 bits (the launcher bounds B_K * pitch).
     const D_A* a_future = reinterpret_cast<const D_A*>(kargs.ptr_a) + (int64_t(2) * (T::B_K * kargs.stride_a) + row);
     const D_B* b_future = reinterpret_cast<const D_B*>(kargs.ptr_b) + (int64_t(2) * (T::B_K * kargs.stride_b) + col);
     auto t_bytes = [&](int tile_k, int stride, int left) __attribute__((always_inline)) {

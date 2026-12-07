@@ -754,10 +754,10 @@ def test_gfx950_mxfp8_direction_api_rejects_view_past_2gib(
     def ones(*size):
         return torch.full(size, 127, device=_gfx950_device, dtype=torch.uint8)
 
-    # What one view of A spans must stay below 2**31 bytes: 128 rows of an A stored
-    # [M, K] (128 * pitch), 128 K rows of one stored [K, M]. Here the pitch is 2**24,
-    # of a two-row view of a wider buffer, so the tensors stay small; the pick and the
-    # launcher both go by the pitch, not by K or M.
+    # What one view of A spans must stay below 2**31 bytes: the 256 rows of a tile of
+    # an A stored [M, K] (256 * pitch), 128 K rows of one stored [K, M]. Here the
+    # pitch is 2**24, of a two-row view of a wider buffer, so the tensors stay small;
+    # the pick and the launcher both go by the pitch, not by K or M.
     pitch = 1 << 24
     backing = torch.zeros(2, pitch, device=_gfx950_device, dtype=torch.float8_e4m3fn)
     wq = torch.zeros(128, 128, device=_gfx950_device, dtype=torch.float8_e4m3fn)
@@ -769,8 +769,85 @@ def test_gfx950_mxfp8_direction_api_rejects_view_past_2gib(
         scales = (ones(128, 1), ones(1, 1))
     with pytest.raises(ValueError, match=f"no {direction} MXFP8 kernel supports"):
         gemm_a8w8_blockscale_opus(xq, wq, *scales)
-    with pytest.raises(RuntimeError, match="CO tensor extent exceeds pipeline limits"):
+    with pytest.raises(ValueError, match=rf"kernelId {kid} \({direction}\) does not"):
         gemm_a8w8_blockscale_opus(xq, wq, *scales, kernelId=kid)
+    # The launcher checks the same extents for a caller that skips the API.
+    with pytest.raises(RuntimeError, match="CO tensor extent exceeds pipeline limits"):
+        _gfx950_mxfp8_run_kid(xq, wq, *scales, kid)
+
+
+def test_gfx950_mxfp8_direction_api_single_row_other_storage(_gfx950_device):
+    from aiter.ops.opus import gemm_a8w8_blockscale_opus
+
+    # One row of A and of B is NT, NN, TT and TN at once. As NT / NN / TT the K pitch
+    # of 2**24 - 3 is past what a tile may span; as TN (K rows 1 apart) it runs.
+    K = (1 << 24) - 3
+    gen = torch.Generator(device=_gfx950_device).manual_seed(K)
+    a = torch.randn(1, K, device=_gfx950_device, generator=gen).to(torch.float8_e4m3fn)
+    b = torch.randn(1, K, device=_gfx950_device, generator=gen).to(torch.float8_e4m3fn)
+    ones = torch.full((1, -(-K // 128)), 127, device=_gfx950_device, dtype=torch.uint8)
+    Y = gemm_a8w8_blockscale_opus(a, b, ones, ones)
+    torch.cuda.synchronize(_gfx950_device)
+    _gfx950_mxfp8_check(Y, a.float() @ b.float().t(), f"(1, 1, {K})")
+    with pytest.raises(ValueError, match=r"kernelId 0 \(NT\) does not support"):
+        gemm_a8w8_blockscale_opus(a, b, ones, ones, kernelId=0)
+
+
+# What the kernels address or count in 32 bits (mxfp8_view_extents), by the first kid
+# of a direction (256x256) and its 256x128 one. No GPU: the pick and the generated
+# launcher apply the same list.
+@pytest.mark.parametrize(
+    ("direction", "kid", "shape", "strides", "supported"),
+    (
+        # scaleB [N/128, K/128] of 2**32 bytes.
+        ("NT", 0, (2, 4194177, 16777089), {}, False),
+        # K past INT32_MAX - 127 (the K tiles are counted in int), and at the bound.
+        ("TN", 0, (2, 3, 1 << 31), {}, False),
+        ("TN", 0, (2, 3, (1 << 31) - 255), {}, False),
+        ("TN", 0, (1, 3, (1 << 31) - 256), {}, True),
+        # A stored [M, K]: one view spans the 256 rows of a tile.
+        ("NT", 0, (130, 2, 257), {"stride_a": 16647159}, False),
+        ("NT", 0, (130, 2, 257), {"stride_a": 8388607}, False),
+        ("NT", 0, (130, 2, 257), {"stride_a": 8388606}, True),
+        # A stored [K, M]: 128 K rows.
+        ("TT", 0, (2, 2, 257), {"stride_a": 16777212}, True),
+        ("TT", 0, (2, 2, 257), {"stride_a": 16777213}, False),
+        # B stored [N, K]: the B_N rows of a tile, 256 or 128.
+        ("NT", 0, (2, 130, 257), {"stride_b": 8388607}, False),
+        ("NT", 1, (2, 130, 257), {"stride_b": 16777212}, True),
+        ("NT", 1, (2, 130, 257), {"stride_b": 16777213}, False),
+        # 256 rows of the output.
+        ("NT", 1, (8193, 1000, 2), {"stride_c": 4210751}, True),
+        ("NT", 0, (8193, 1000, 2), {"stride_c": 4210751}, False),
+    ),
+)
+def test_gfx950_mxfp8_direction_extent_bounds(
+    direction, kid, shape, strides, supported
+):
+    instance = get_kernel_instance(
+        GFX950, "a8w8_blockscale_mxfp8", _MXFP8_FIRST_KID[direction] + kid, cu_num=256
+    )
+    assert (
+        a8w8_mxscale_bpreshuffle_supports_shape(instance, *shape, **strides)
+        is supported
+    )
+
+
+def test_gfx950_mxfp8_direction_kid_pick_falls_back_with_its_group_m():
+    from aiter.ops.opus.gemm_op_a8w8 import _select_mxfp8_direction_kid
+
+    # 33 M tiles of 8 (256x128): more than 256 CUs, so 256x256 GroupM 4 (kid 2). With
+    # output rows 4210751 apart no 256x256 kid supports the shape, and 256x128 takes
+    # the GroupM of its own grid, 8 (kid 6), not the 4 of the width it replaces.
+    shape = (8193, 1000, 2)
+    for direction, first_kid in _MXFP8_FIRST_KID.items():
+        pick = [
+            _select_mxfp8_direction_kid(
+                direction, *shape, GFX950, 256, None, None, stride_c
+            )
+            for stride_c in (None, 4210751)
+        ]
+        assert pick == [first_kid + 2, first_kid + 6], f"{direction}: {pick}"
 
 
 def test_gfx950_mxfp8_shipped_co_images_match_build_info():

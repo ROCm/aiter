@@ -3942,19 +3942,30 @@ def bpreshuffle_workspace_bytes(instance, m, n, k):
 
 
 # Every buffer view of an any_shape MXFP8 CO stays below this many bytes (VIEW_MAX in
-# the pipeline; the generated launcher checks the same extents).
+# the pipeline; the generated launcher checks the same extents). It is also the bound
+# of M, N and K themselves: INT32_MAX - 255, so that rounding one up to its tile stays
+# in 32 bits.
 MXFP8_VIEW_MAX = 0x7FFFFF00
 
 
 def mxfp8_view_extents(instance, m, n, k, stride_a=None, stride_b=None, stride_c=None):
-    """Byte extents of the views an any_shape MXFP8 CO addresses with 32-bit offsets.
+    """What an any_shape MXFP8 CO addresses or counts in 32 bits; each must stay at or
+    below MXFP8_VIEW_MAX (the generated launcher checks the same list).
 
-    A, B and C are addressed from 64-bit bases through views of half a tile (of one K
-    tile for an operand stored [K, M] / [K, N]), so only those are limited and A, B and C
-    may each be 4 GiB or larger. stride_a / stride_b are the row pitch of a K-contiguous
-    operand ([M, K] / [N, K], default K) or the K-row pitch of one stored [K, M] / [K, N]
-    (default M / N); stride_c is the row pitch of the output (default N). scaleA
-    [M, ceil(K / 128)] is one view.
+    A, B and C are addressed from 64-bit bases through 32-bit views, so only those
+    views are limited and A, B and C may each be 4 GiB or larger. stride_a / stride_b
+    are the row pitch of a K-contiguous operand ([M, K] / [N, K], default K) or the
+    K-row pitch of one stored [K, M] / [K, N] (default M / N); stride_c is the row
+    pitch of the output (default N).
+
+    * M, N and K.
+    * A / B: a K-contiguous operand is one view per tile (B_M rows of A, B_N rows of
+      B: the half and the K tile ride in the offset), one stored [K, M] / [K, N] a
+      view of one K tile (B_K K rows).
+    * scaleA [M, ceil(K / 128)] and scaleB [ceil(N / 128), ceil(K / 128)], one view
+      each.
+    * C: one view per half tile, in BF16 bytes.
+    * The tiles of the grid (the GroupM raster numbers them).
     """
     a, b = mxfp8_direction(instance.bpreshuffle_co)
     if stride_a is None:
@@ -3963,11 +3974,15 @@ def mxfp8_view_extents(instance, m, n, k, stride_a=None, stride_b=None, stride_c
         stride_b = k if b == "T" else n
     if stride_c is None:
         stride_c = n
+    k_groups, n_groups = -(-k // 128), -(-n // 128)
     return [
-        instance.B_K * stride_a + 256,
-        instance.B_K * stride_b + 256,
-        m * -(-k // 128),
+        max(m, n, k),
+        (instance.B_M if a == "N" else instance.B_K) * stride_a + 256,
+        (instance.B_N if b == "T" else instance.B_K) * stride_b + 256,
+        m * k_groups,
+        n_groups * k_groups,
         2 * ((instance.B_M - 1) * stride_c + instance.B_N),
+        -(-m // instance.B_M) * -(-n // instance.B_N),
     ]
 
 

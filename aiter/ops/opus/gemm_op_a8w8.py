@@ -553,11 +553,15 @@ def _select_mxfp8_direction_kid(
     """
     m_tiles = -(-M // 256)
     want_bn = 256 if m_tiles * -(-N // 128) > cu_num else 128
-    n_tiles = -(-N // want_bn)
-    want_group_m = 0
-    if m_tiles >= 4 and n_tiles <= 8:
-        wide_tall = want_bn == 256 and not (m_tiles >= 128 and n_tiles <= 4)
-        want_group_m = 4 if wide_tall else 8
+
+    # By the tile width of the kid ranked, not of the one wanted: when no kid of the
+    # wanted width supports the strides, the other width takes its own GroupM.
+    def want_group_m(bn):
+        n_tiles = -(-N // bn)
+        if m_tiles < 4 or n_tiles > 8:
+            return 0
+        return 4 if bn == 256 and not (m_tiles >= 128 and n_tiles <= 4) else 8
+
     best = None
     for kid, instance in get_registry(_A8W8_MXFP8_FAMILY, arch, cu_num).items():
         if mxfp8_direction(instance.bpreshuffle_co) != direction:
@@ -569,12 +573,42 @@ def _select_mxfp8_direction_kid(
         group_m = re.search(r"_gm(\d+)", instance.name)
         rank = (
             instance.B_N != want_bn,
-            (int(group_m[1]) if group_m else 0) != want_group_m,
+            (int(group_m[1]) if group_m else 0) != want_group_m(instance.B_N),
             kid,
         )
         if best is None or rank < best[0]:
             best = (rank, kid)
     return None if best is None else best[1]
+
+
+@lru_cache(maxsize=256)
+def _mxfp8_kid_supports(
+    kid: int,
+    M: int,
+    N: int,
+    K: int,
+    arch: str,
+    cu_num: int,
+    stride_a: int,
+    stride_b: int,
+    stride_c: int,
+) -> bool:
+    """Whether an a8w8_blockscale_mxfp8 kid runs the shape with these strides (the
+    check the pick applies to every kid). Cached as _select_mxfp8_direction_kid."""
+    instance = get_registry(_A8W8_MXFP8_FAMILY, arch, cu_num)[kid]
+    return a8w8_mxscale_bpreshuffle_supports_shape(
+        instance, M, N, K, stride_a, stride_b, stride_c
+    )
+
+
+def _mxfp8_unsupported(what: str, M, N, K, XQ, WQ, Y, arch) -> ValueError:
+    return ValueError(
+        f"{what} M={M}, N={N}, K={K} with XQ strides {tuple(XQ.stride())}, WQ strides "
+        f"{tuple(WQ.stride())} and output strides {tuple(Y.stride())} on {arch}: M, "
+        "N and K, one tile of rows of an operand stored [M, K] / [N, K] (256 of XQ, "
+        "128 or 256 of WQ), 128 K rows of one stored [K, M] / [K, N], 256 rows of "
+        "the output and each scale must stay below 2**31 (bytes)"
+    )
 
 
 @lru_cache(maxsize=256)
@@ -601,17 +635,21 @@ def gemm_a8w8_blockscale_opus(
     read from the strides (see ``_mxfp8_directions``), so pass the transposed
     view of a [K, M] A or of a [K, N] B, never a copy. A and B are plain FP8
     (no ``shuffle_weight``), as DeepGEMM's fp8_gemm_{nt,nn,tn,tt}. x_scale is
-    the E8M0 [M, ceil(K / 128)] scale with column-major bytes (contiguous, or a
-    strides (1, M) view); w_scale the E8M0 [ceil(N / 128), ceil(K / 128)] scale
-    stored like WQ ([N/128, K/128] for B "T", [K/128, N/128] for B "N"). The last
-    scale group of N / K covers the N % 128 / K % 128 elements left. Output is BF16.
+    the E8M0 [M, ceil(K / 128)] scale with column-major bytes: the contiguous tensor
+    ``per_group_quant_hip(transpose_scale=True)`` emits, or a strides (1, M) view. A
+    contiguous x_scale is always read column-major, so a row-major [M, ceil(K / 128)]
+    scale must be passed as ``scale.t().contiguous().t()``. w_scale is
+    the E8M0 [ceil(N / 128), ceil(K / 128)] scale stored like WQ ([N/128, K/128] for
+    B "T", [K/128, N/128] for B "N"). The last scale group of N / K covers the
+    N % 128 / K % 128 elements left. Output is BF16.
 
     M, N and K are any sizes and the kernels read XQ, WQ and x_scale in place and
     write ``out`` in place: nothing is padded or copied. XQ, WQ and the output may
-    each be 4 GiB or larger. An operand may be a view of a wider buffer (rows of a
-    [M, K] / [N, K] operand any pitch >= K apart, K rows of a [K, M] / [K, N] one any
-    pitch >= M / N apart), and so may ``out`` (rows any pitch >= N apart); only the
-    operand's own bytes are read. An empty product (M, N or K of 0) returns an
+    each be 4 GiB or larger (M, N and K, and what one tile spans of each, stay below
+    2**31: see ``mxfp8_view_extents``). An operand may be a view of a wider buffer
+    (rows of a [M, K] / [N, K] operand any pitch >= K apart, K rows of a [K, M] /
+    [K, N] one any pitch >= M / N apart), and so may ``out`` (rows any pitch >= N
+    apart); only the operand's own bytes are read. An empty product (M, N or K of 0) returns an
     empty or zero output without a launch.
 
     Speed: the kernels copy 16 bytes at a time and are fastest on 128-byte aligned
@@ -667,19 +705,20 @@ def gemm_a8w8_blockscale_opus(
 
     # 3. Pick the kid, unless the caller named one.
     if kernelId is None:
-        direction, stride_a, stride_b = directions[0]
-        kernelId = _select_mxfp8_direction_kid(
-            direction, M, N, K, arch, cu_num, stride_a, stride_b, stride_c
-        )
+        # A single row or column is more than one storage (see _mxfp8_directions),
+        # each with its own pitch: the first that a kid supports.
+        for direction, stride_a, stride_b in directions:
+            kernelId = _select_mxfp8_direction_kid(
+                direction, M, N, K, arch, cu_num, stride_a, stride_b, stride_c
+            )
+            if kernelId is not None:
+                break
         if kernelId is None:
             if not get_registry(_A8W8_MXFP8_FAMILY, arch, cu_num):
                 raise ValueError(f"gemm_a8w8_blockscale_opus has no kernel for {arch}")
-            raise ValueError(
-                f"no {direction} MXFP8 kernel supports M={M}, N={N}, K={K} with XQ "
-                f"strides {tuple(XQ.stride())}, WQ strides {tuple(WQ.stride())} and "
-                f"output strides {tuple(Y.stride())} on {arch}: 128 rows of an operand "
-                "stored [M, K] / [N, K], 128 K rows of one stored [K, M] / [K, N], "
-                "256 rows of the output and x_scale must each stay below 2**31 bytes"
+            layouts = " / ".join(stored for stored, _, _ in directions)
+            raise _mxfp8_unsupported(
+                f"no {layouts} MXFP8 kernel supports", M, N, K, XQ, WQ, Y, arch
             )
     else:
         kernelId = int(kernelId)
@@ -694,6 +733,14 @@ def gemm_a8w8_blockscale_opus(
                 f"{tuple(XQ.stride())} and WQ strides {tuple(WQ.stride())} are "
                 f"{' / '.join(stored for stored, _, _ in directions)} storage"
             )
+        stride_a, stride_b = next(
+            pitches for stored, *pitches in directions if stored == direction
+        )
+        if not _mxfp8_kid_supports(
+            kernelId, M, N, K, arch, cu_num, stride_a, stride_b, stride_c
+        ):
+            what = f"kernelId {kernelId} ({direction}) does not support"
+            raise _mxfp8_unsupported(what, M, N, K, XQ, WQ, Y, arch)
 
     # 4. Launch; the generated launcher checks the kid against the tensors.
     _opus_gemm_a8w8_blockscale_mxfp8_launch_raw(XQ, WQ, x_scale, w_scale, Y, kernelId)

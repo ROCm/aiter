@@ -3355,14 +3355,21 @@ def gen_mxscale_bpreshuffle_instance(
         grid_setup += "    const unsigned dynamic_lds = 0;"
         limit = min(2147483647, k.max_tensor_bytes)
         if any_shape:
-            # A, B and C are addressed through views of half a tile (A_T / B_T: of one
-            # K tile), each below _MXFP8_VIEW_MAX bytes; scaleA is one view per tile.
-            # See mxfp8_view_extents in opus_gemm_common.py.
+            # What the kernel addresses or counts in 32 bits, each at most
+            # _MXFP8_VIEW_MAX: the same list as mxfp8_view_extents in
+            # opus_gemm_common.py (see there). m, n, k, kg, ng and the pitches are
+            # int64_t here.
+            direction = mxfp8_direction(entry)
+            a_rows = k.B_M if direction[0] == "N" else k.B_K
+            b_rows = k.B_N if direction[1] == "T" else k.B_K
             conditions = [
-                f"{k.B_K} * stride_a + 256 <= {_MXFP8_VIEW_MAX}",
-                f"{k.B_K} * stride_b + 256 <= {_MXFP8_VIEW_MAX}",
+                f"m <= {_MXFP8_VIEW_MAX} && n <= {_MXFP8_VIEW_MAX} && k <= {_MXFP8_VIEW_MAX}",
+                f"{a_rows} * stride_a + 256 <= {_MXFP8_VIEW_MAX}",
+                f"{b_rows} * stride_b + 256 <= {_MXFP8_VIEW_MAX}",
                 f"m * kg <= {_MXFP8_VIEW_MAX}",
+                f"ng * kg <= {_MXFP8_VIEW_MAX}",
                 f"2 * ({k.B_M - 1} * stride_c + {k.B_N}) <= {_MXFP8_VIEW_MAX}",
+                f"((m + {k.B_M - 1}) / {k.B_M}) * ((n + {k.B_N - 1}) / {k.B_N}) <= {_MXFP8_VIEW_MAX}",
             ]
         else:
             conditions = [f"m * k <= {limit}", f"n * k <= {limit}"]
