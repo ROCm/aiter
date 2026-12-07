@@ -13,6 +13,7 @@ compiles them up front so the runtime JIT path hits the cache.
 | `chunk_gdn_h.py` | chunk-gdn-h opt (K5) kernels, by replaying `chunk_gated_delta_rule_fwd_h_flydsl_opt` |
 | `gdn_fused_prefill.py` | gfx950 single-kernel GDN prefill, by replaying `gdn_fused_prefill_fwd` per head shape in `DEFAULT_SHAPES` |
 | `mega_moe.py` | MegaMoE A8W4 and A4W4 bundles of every deployment profile, by preloading `MegaMoEV2` itself (see below) |
+| `mxfp6_moe.py` | gfx950 MXFP6 MoE kernels of every row of the tuned MXFP6 MoE config (`AITER_CONFIG_MXFP6_MOE`), by replaying `flydsl_mxfp6_moe` at each row's shape; a row serves exactly its token count, so other shapes compile at their first call |
 | `fmha_fp8.py` | gfx950 FP8 flash-attention forward, by replaying `flydsl_flash_attn_fp8_func` per head shape in `DEFAULT_SHAPES` |
 | `qkv_front.py` | gfx950 MiniMax-M3.1 TP4 QKV front (one-launch and split-K tiers), by replaying `qkv_chain_insert` over 1-128 rows |
 | `unified_attention.py` | gfx950 FP8 unified-attention (prefill and decode, Hkv=4 GQA 4/8/16), by replaying `unified_attention(..., backend="flydsl")` per router key |
@@ -248,6 +249,9 @@ python -m aiter.aot.flydsl.mega_moe
 
 # Restrict the deployment profiles when building a smaller custom image.
 python -m aiter.aot.flydsl.mega_moe --experts-per-rank 48
+
+# MXFP6 MoE (every row of the tuned MXFP6 MoE config)
+python -m aiter.aot.flydsl.mxfp6_moe
 ```
 
 The FP8 flash-attention kernel picks its tile, rescale threshold and split-K
