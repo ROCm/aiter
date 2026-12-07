@@ -20,23 +20,28 @@ from aiter.fused_moe import (
     get_padded_M,
     supports_stage2_overrides,
 )
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.shuffle import shuffle_weight
+from aiter.test_common import checkAllclose
 from aiter.utility import fp4_utils
 
 # The tests that run on gfx942; every other test is an MXFP4 one for gfx950.
 _GFX942_TESTS = {"test_block_scale_staged_matches_fused_moe"}
 
 
+def _skip_unless(arch: str, reason: str):
+    """Skip unless the device this process runs on is ``arch`` (the runtime
+    arch, not the first of a multi-target GPU_ARCHS build list)."""
+    if not torch.cuda.is_available() or get_gfx_runtime() != arch:
+        pytest.skip(reason)
+
+
 @pytest.fixture(autouse=True)
 def _required_arch(request):
-    gfx942 = request.function.__name__ in _GFX942_TESTS
-    if not torch.cuda.is_available() or get_gfx() != ("gfx942" if gfx942 else "gfx950"):
-        pytest.skip(
-            "per_1x128 FlyDSL rows are gfx942"
-            if gfx942
-            else "MXFP4 MoE requires gfx950"
-        )
+    if request.function.__name__ in _GFX942_TESTS:
+        _skip_unless("gfx942", "per_1x128 FlyDSL rows are gfx942")
+    else:
+        _skip_unless("gfx950", "MXFP4 MoE requires gfx950")
 
 
 # One TP8 rank of a 256-expert top-8 model, hidden 4096. The repeated-input
@@ -54,6 +59,9 @@ def _quant(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 @pytest.fixture(scope="module")
 def experts():
+    # A module fixture is built before the function-scoped arch check above:
+    # skip here too, before anything is allocated on the device.
+    _skip_unless("gfx950", "MXFP4 MoE requires gfx950")
     torch.manual_seed(0)
     w1 = torch.randn(E, 2 * INTER_DIM, MODEL_DIM, dtype=dtypes.bf16, device="cuda")
     w2 = torch.randn(E, MODEL_DIM, INTER_DIM, dtype=dtypes.bf16, device="cuda")
@@ -406,6 +414,11 @@ def test_bf16_default_and_rejected_overrides(token):
     _check(fused_moe(x, w1, w2, topk_weights, topk_ids), fused_moe_run_stage2(inputs))
 
 
+# Largest difference of one element between the staged call (the CK pair) and
+# fused_moe (the FlyDSL row), in units of the token's RMS.
+_STAGED_ELEMENT_LIMIT = 0.2
+
+
 def _block_scale_quant(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """[E, rows, cols] bf16 -> shuffled FP8 weight and one fp32 scale per
     128x128 block, [E, rows/128 * cols/128] row-major."""
@@ -451,5 +464,20 @@ def test_block_scale_staged_matches_fused_moe(token, model_dim, inter_dim, exper
     staged = fused_moe_run_stage2(inputs).float()
     whole = fused_moe(x, topk_weight=topk_weights, topk_ids=topk_ids, **kwargs).float()
     assert bool(torch.isfinite(staged).all())
+    # Elementwise, in units of each token's RMS (one tolerance for every
+    # shape), with no element allowed beyond it: a row norm alone would hide a
+    # large error of one element. Then the worst token's relative error.
+    rms = whole.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+    mismatch = checkAllclose(
+        whole / rms,
+        staged / rms,
+        rtol=0,
+        atol=_STAGED_ELEMENT_LIMIT,
+        msg=f"staged vs fused_moe, {token} tokens",
+    )
+    assert mismatch == 0, (
+        f"{mismatch:.3%} of elements beyond {_STAGED_ELEMENT_LIMIT} RMS; "
+        f"largest {float(((staged - whole).abs() / rms).max()):.3f}"
+    )
     error = ((staged - whole).norm(dim=-1) / whole.norm(dim=-1).clamp_min(1e-6)).max()
     assert float(error) < 0.05, float(error)
