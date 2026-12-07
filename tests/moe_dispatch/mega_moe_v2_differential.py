@@ -933,8 +933,11 @@ def _rank_main():
         for name in names:
             try:
                 problem = run_case(session, name)
-            except torch.OutOfMemoryError:
-                problem = f"{name}: out of GPU memory (not compared)"
+            except torch.OutOfMemoryError as exc:
+                # The peers may wait in a collective this rank skipped: exit without
+                # collective cleanup, so torchrun stops them.
+                print(f"rank {rank}: {name}: {exc}", flush=True)
+                os._exit(1)
             gathered = [None] * world
             dist.all_gather_object(gathered, problem)
             failed = [

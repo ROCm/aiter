@@ -251,6 +251,7 @@ class CommFusedTemplate(LocalTemplate):
             identity=identity,
             stateful=(segment,),
             side_inputs=self.side_inputs,
+            output_lifetime=segment.output_lifetime,
             supports=functools.partial(
                 stage2_rs.supports,
                 configs,

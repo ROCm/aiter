@@ -633,6 +633,7 @@ def test_template_plans_name_each_runner_bucket(monkeypatch):
     assert top.supports(32768) and not top.supports(32769)
     # The runner is picked from the rank's rows: every rank must pass StepInfo's.
     assert one.equal_tokens and top.equal_tokens
+    assert one.output_lifetime == top.output_lifetime == "until_next_forward"
     assert resolved == [1, 32768]
 
 

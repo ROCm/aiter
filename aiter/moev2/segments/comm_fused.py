@@ -335,6 +335,7 @@ class CommFusedStage2(Segment):
     )
     reach = "tuned"
     stateful = True
+    output_lifetime = "until_next_forward"
 
     def __init__(self, configs, runners=None, shape=None):
         self.configs = dict(configs)
