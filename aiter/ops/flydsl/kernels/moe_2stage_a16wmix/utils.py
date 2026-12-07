@@ -475,6 +475,11 @@ class _BLoader(NamedTuple):
     w_per_expert_base: bool = False
 
 
+# gfx942 MXFP4: E2M1 mag 0..7 as E4M3FNUZ fp8 bytes for one v_perm_b32.
+# byte[i] = {0x00, 0x38, 0x40, 0x44, 0x48, 0x4C, 0x50, 0x54}[mag.byte(i)]
+_FP4_E2M1_FP8_LUT_LO = 0x44403800  # mag 0..3
+_FP4_E2M1_FP8_LUT_HI = 0x54504C48  # mag 4..7
+
 # gfx942 MXFP4: E2M1 mag 0..7 as negative E4M3FNUZ fp8 bytes for one v_perm_b32.
 # byte[i] = {0x00, 0xB8, 0xC0, 0xC4, 0xC8, 0xCC, 0xD0, 0xD4}[mag.byte(i)]; mag 0 has no
 # sign bit, so E2M1 -0.0 decodes to 0x00 and never to FNUZ NaN (0x80).
