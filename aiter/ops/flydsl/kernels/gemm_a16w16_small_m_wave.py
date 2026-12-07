@@ -24,11 +24,11 @@ from .gemm_a16w16_small_m_common import (
     prepare_pair,
     reduce_wave_accumulator,
     store_bf16,
+    unused_tensor_arg,
     wave_lane_coordinates,
     zero_wave_accumulator,
 )
 from .tensor_shim import _run_compiled
-from .gemm_a16w16_small_m_common import unused_tensor_arg
 
 
 def _accumulate_vectors(

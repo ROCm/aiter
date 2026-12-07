@@ -23,16 +23,16 @@ from .gemm_a16w16_cat_x_ring import (
 )
 from .gemm_a16w16_gfx1250 import gemm_a16w16 as gemm_a16w16_gfx1250
 from .gemm_a16w16_ring import gemm_a16w16_ring, ring_name_tiling
-from .kernels.gemm_a16w16_gfx950 import (
-    SPLIT_K_SEMAPHORE_MAX_LEN,
-    gemm_a16w16,
-)
-from .kernels.gemm_a16w16_skinny_gfx950 import gemm_a16w16_skinny
 from .gemm_a16w16_small_m import (
     SMALL_M_ARCHS,
     SMALL_M_POLICIES,
     gemm_a16w16_small_m,
 )
+from .kernels.gemm_a16w16_gfx950 import (
+    SPLIT_K_SEMAPHORE_MAX_LEN,
+    gemm_a16w16,
+)
+from .kernels.gemm_a16w16_skinny_gfx950 import gemm_a16w16_skinny
 from .kernels.gemm_a16w16_small_m_common import small_m_config_from_hgemm
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
@@ -163,7 +163,8 @@ def flydsl_hgemm_kernel_name(
         f"{gfx}"
     )
     if (
-        policy in ("bs", RING_POLICY, RING_SPLITK_POLICY, *SMALL_M_POLICIES, *TDM_POLICIES)
+        policy
+        in ("bs", RING_POLICY, RING_SPLITK_POLICY, *SMALL_M_POLICIES, *TDM_POLICIES)
         and get_flydsl_hgemm_kernel_params(name) is None
     ):
         raise ValueError("unsupported FlyDSL kernel configuration")
@@ -193,7 +194,9 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         "persistent_n",
     )
     if policy in SMALL_M_POLICIES:
-        return _small_m_kernel_params(match, dtype, out_dtype, k_stagger, b_non_temporal)
+        return _small_m_kernel_params(
+            match, dtype, out_dtype, k_stagger, b_non_temporal
+        )
     if any(match.group(field) is not None for field in small_m_fields):
         return None
     if (k_stagger or b_non_temporal) and (
@@ -475,9 +478,7 @@ def flydsl_hgemm(
         if waves_per_eu is None:
             raise ValueError("small-M policies need waves_per_eu")
         if out is None:
-            out = torch.empty(
-                (a.shape[0], b.shape[0]), dtype=a.dtype, device=a.device
-            )
+            out = torch.empty((a.shape[0], b.shape[0]), dtype=a.dtype, device=a.device)
         return gemm_a16w16_small_m(
             a,
             b,

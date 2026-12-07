@@ -30,10 +30,10 @@ from .gemm_a16w16_small_m_common import (
     mfma_4x4x4_bf16,
     padded_row_coordinates,
     reduce_mfma_scalar,
+    unused_tensor_arg,
     wave_lane_coordinates,
 )
 from .tensor_shim import _run_compiled
-from .gemm_a16w16_small_m_common import unused_tensor_arg
 
 
 def _ceil_div(value: int, divisor: int) -> int:

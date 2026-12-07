@@ -509,6 +509,7 @@ def parse_gemm_decode_kernel_name(
         )
     return arch, m, n, k, config, has_bias
 
+
 # The small-M policies of the FlyDSL hgemm dispatch. Their configurations are
 # carried in the hgemm config dict and kernel name: the common fields keep
 # their meaning where it matches, the rest go to the optional small-M fields of
