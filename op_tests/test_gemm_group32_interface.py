@@ -844,8 +844,10 @@ def _8wave_query_row(case: str) -> dict | None:
     eight = {"libtype": "flydsl", "kernelId": "mxfp8"}
     eight["kernelName"] = make_mxfp8_8wave_kernel_name(1, 4)
     mxpsh = {**eight, "kernelName": "flydsl_mxpsh_128x128x256_F8_F8_B16_w4_x0_sk1_pf"}
+    split = {**eight, "kernelName": make_mxfp8_8wave_kernel_name(1, 4, 2)}
     return {
         "8wave": eight,
+        "8wave_split": split,
         "past_32bit": eight,
         "mxpsh": mxpsh,
         "bmm": BMM_ROW,
@@ -854,14 +856,23 @@ def _8wave_query_row(case: str) -> dict | None:
     }[case]
 
 
-_8WAVE_QUERY_CASES = ["8wave", "past_32bit", "mxpsh", "bmm", "untuned", "not_flydsl"]
+_8WAVE_QUERY_CASES = [
+    "8wave",
+    "8wave_split",
+    "past_32bit",
+    "mxpsh",
+    "bmm",
+    "untuned",
+    "not_flydsl",
+]
 
 
 @pytest.mark.parametrize("case", _8WAVE_QUERY_CASES)
 def test_mxscale_bpreshuffle_8wave_kernel_names_only_the_8wave_row(monkeypatch, case):
-    """The 1x32 row's 8-wave kernel name; None for the rows that read the scales
-    row-major (mxpsh, bmm, none), past the 8-wave kernel's 32-bit indexing, and
-    for a row no FlyDSL kernel runs."""
+    """The 1x32 row's unsplit 8-wave kernel name; None for the rows that read the
+    scales row-major (mxpsh, bmm, none), a tail-split 8-wave row (the split runs
+    on row-major scales only), past the 8-wave kernel's 32-bit indexing, and for
+    a row no FlyDSL kernel runs."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
 
     row, asked = _8wave_query_row(case), []
@@ -878,8 +889,8 @@ def test_mxscale_bpreshuffle_8wave_kernel_names_only_the_8wave_row(monkeypatch, 
 
 @pytest.mark.parametrize("case", [c for c in _8WAVE_QUERY_CASES if c != "not_flydsl"])
 def test_the_8wave_query_names_the_kernel_the_dispatch_runs(monkeypatch, case):
-    """What `gemm_a8w8_blockscale_bpreshuffle` runs for a 1x32 GEMM is the
-    8-wave kernel exactly where the query names one, and that kernel."""
+    """What `gemm_a8w8_blockscale_bpreshuffle` runs for a 1x32 GEMM is an
+    unsplit 8-wave kernel exactly where the query names one, and that kernel."""
     from aiter.ops.flydsl import batched_gemm_a8w8 as bmm
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
     from aiter.ops.flydsl import mxscale_preshuffle_kernels as mxk
@@ -904,6 +915,7 @@ def test_the_8wave_query_names_the_kernel_the_dispatch_runs(monkeypatch, case):
     gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(x, w, xs, ws)
     (kernel,) = ran
     eight = isinstance(kernel, str) and kernel.startswith(f"{w8.NAME_PREFIX}_")
+    eight = eight and w8.parse_mxfp8_8wave_kernel_name(kernel)["n_split"] == 1
     (m, k), n = x.shape, w.shape[0]
     assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k) == (
         kernel if eight else None
@@ -924,9 +936,9 @@ def _preshuffled_operands(m=300, n=512, k=512, dtype=torch.uint8):
 def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
     monkeypatch, case
 ):
-    """`gemm_a8w8_blockscale(isBpreshuffled=True)` with a pre-shuffled 1x32 pair
-    runs the 8-wave kernel `mxscale_bpreshuffle_8wave_kernel` names, on the
-    scales as given, into a bf16 [M, N]; ValueError where it names none."""
+    """`gemm_a8w8_blockscale(isBpreshuffled=True, scales_preshuffled=True)` runs
+    the 8-wave kernel `mxscale_bpreshuffle_8wave_kernel` names, on the scales as
+    given, into a bf16 [M, N]; ValueError where it names none."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
 
     row, ran = _8wave_query_row(case), []
@@ -940,10 +952,14 @@ def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
     x, w, xs, ws = _preshuffled_operands()
     if case != "8wave":
         with pytest.raises(ValueError, match="8-wave kernel only"):
-            gemm_op_a8w8.gemm_a8w8_blockscale(x, w, xs, ws, isBpreshuffled=True)
+            gemm_op_a8w8.gemm_a8w8_blockscale(
+                x, w, xs, ws, isBpreshuffled=True, scales_preshuffled=True
+            )
         assert not ran
         return
-    out = gemm_op_a8w8.gemm_a8w8_blockscale(x, w, xs, ws, isBpreshuffled=True)
+    out = gemm_op_a8w8.gemm_a8w8_blockscale(
+        x, w, xs, ws, isBpreshuffled=True, scales_preshuffled=True
+    )
     ((xs_run, ws_run, y, name),) = ran
     assert name == row["kernelName"]
     assert out is y and y.shape == (300, 512) and y.dtype == torch.bfloat16
@@ -951,19 +967,30 @@ def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
     assert (xs_run.data_ptr(), ws_run.data_ptr()) == (xs.data_ptr(), ws.data_ptr())
 
 
-def test_the_public_gemm_refuses_preshuffled_scales_off_bf16_or_split(monkeypatch):
+def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch):
+    """Off bf16, with split_k, on unshuffled weights, or with a pair of other
+    sizes the flag is refused; and without the flag a 1-D pair is refused as
+    before, never read as pre-shuffled (a flattened row-major pair can have the
+    pre-shuffled sizes: M and N multiples of 256)."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
 
     row = _8wave_query_row("8wave")
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
     monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
     args = _preshuffled_operands()
+    pre = {"isBpreshuffled": True, "scales_preshuffled": True}
     with pytest.raises(ValueError, match="bf16 output"):
-        gemm_op_a8w8.gemm_a8w8_blockscale(
-            *args, dtype=torch.float16, isBpreshuffled=True
-        )
+        gemm_op_a8w8.gemm_a8w8_blockscale(*args, dtype=torch.float16, **pre)
     with pytest.raises(AssertionError, match="split_k"):
-        gemm_op_a8w8.gemm_a8w8_blockscale(*args, isBpreshuffled=True, split_k=2)
+        gemm_op_a8w8.gemm_a8w8_blockscale(*args, split_k=2, **pre)
+    with pytest.raises(AssertionError, match="preshuffled weights"):
+        gemm_op_a8w8.gemm_a8w8_blockscale(*args, scales_preshuffled=True)
+    x, w, xs, ws = args
+    with pytest.raises(ValueError, match="takes a 1-D 1x32 e8m0 pair"):
+        gemm_op_a8w8.gemm_a8w8_blockscale(x, w, xs[:-32], ws, **pre)
+    flat = _preshuffled_operands(m=512, n=512)  # row-major pair of the same sizes
+    with pytest.raises(AssertionError, match="group32 scale shapes"):
+        gemm_op_a8w8.gemm_a8w8_blockscale(*flat, isBpreshuffled=True)
 
 
 @pytest.mark.skipif(
@@ -999,6 +1026,7 @@ def test_the_8wave_kernel_it_names_reads_preshuffled_scales_bitwise(m):
         shuffle_scale(xs.view(e8)).view(-1),
         shuffle_scale(ws.view(e8)).view(-1),
         isBpreshuffled=True,
+        scales_preshuffled=True,
     )
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
@@ -1286,6 +1314,59 @@ def test_bmm_unrecognised_tuned_name_warns_and_runs_heuristic(tmp_path, caplog):
         gfx950.logger.removeHandler(caplog.handler)
     assert picks[0] and picks[0] == picks[1]
     assert len([message for message in caplog.messages if bad in message]) == 1
+
+
+def test_aot_replays_the_preshuffled_8wave_kernel(tmp_path):
+    """AOT's replay of a 1x32 8-wave row also requests the kernel the public
+    GEMM launches for it on pre-shuffled scales (the 8-wave kernel's
+    scale_preshuffled variant), not only the row-major one."""
+    from aiter.aot.flydsl import gemm as aot
+    from aiter.aot.flydsl.common import override_env
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.aot.flydsl.replay import identified_kernels
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import make_mxfp8_8wave_kernel_name
+    from aiter.utility import dtypes
+
+    m, n, k = 256, 512, 512
+    name = make_mxfp8_8wave_kernel_name(1, 4)
+    csv_path = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    csv_path.write_text(
+        "gfx,cu_num,M,N,K,w_scale_block,libtype,kernelId,kernelName\n"
+        f"gfx950,256,{m},{n},{k},1x32,flydsl,mxfp8,{name}\n"
+    )
+    caches = (
+        AITER_CONFIGS.get_config_file,
+        gemm_op_a8w8._load_mxscale_bpreshuffle_tuned,
+        gemm_op_a8w8._mxscale_bpreshuffle_tuned_nk,
+        gemm_op_a8w8.get_mxscale_bpreshuffle_config,
+    )
+    for cache in caches:
+        cache.cache_clear()
+    try:
+        with (
+            override_env(
+                "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE", str(csv_path)
+            ),
+            dry_run("gfx950", 256, python_ops=True),
+        ):
+            assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k) == name
+            with identified_kernels() as replayed:
+                for job in aot.parse_csv(str(csv_path)):
+                    aot.replay(job)
+            e8m0 = dtypes.fp8_e8m0
+            with identified_kernels() as launched:
+                gemm_op_a8w8._gemm_a8w8_blockscale_native(
+                    torch.empty((m, k), dtype=dtypes.fp8, device="cuda"),
+                    torch.empty((n, k), dtype=dtypes.fp8, device="cuda"),
+                    torch.empty(m * k // 32, dtype=e8m0, device="cuda"),
+                    torch.empty(n * k // 32, dtype=e8m0, device="cuda"),
+                    isBpreshuffled=True,
+                    scales_preshuffled=True,
+                )
+            assert launched and launched <= replayed
+    finally:
+        for cache in caches:
+            cache.cache_clear()
 
 
 def test_aot_bmm_rows_cover_their_dispatch(tmp_path):

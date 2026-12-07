@@ -219,7 +219,11 @@ def _a8w8_blockscale_mxscale_bpreshuffle(job: dict) -> None:
     """E8M0 block scales on (16, 16)-preshuffled weights, with the x_scale
     block ``x_block``: 1x128 (blockscale, column-major bytes of the same shape)
     or 1x32 (group32/MX)."""
-    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
+    from aiter.ops.gemm_op_a8w8 import (
+        _gemm_a8w8_blockscale_native,
+        gemm_a8w8_blockscale_bpreshuffle,
+        mxscale_bpreshuffle_8wave_kernel,
+    )
     from aiter.utility import dtypes
 
     m, n, k = job["m"], job["n"], job["k"]
@@ -233,6 +237,21 @@ def _a8w8_blockscale_mxscale_bpreshuffle(job: dict) -> None:
         dtype=dtypes.bf16,
         out=_empty(m, n, dtype=dtypes.bf16),  # skips the routed op, as above
     )
+    if (rows, cols, x_block) == (1, 32, 32) and mxscale_bpreshuffle_8wave_kernel(
+        m, n, k
+    ):
+        # A caller that writes the scales pre-shuffled runs the same 8-wave row
+        # as another kernel (scale_preshuffled), so that one is built too.
+        padded_m, padded_n = -(-m // 256) * 256, -(-n // 256) * 256
+        _gemm_a8w8_blockscale_native(
+            _empty(m, k, dtype=dtypes.fp8),
+            _empty(n, k, dtype=dtypes.fp8),
+            _empty(padded_m * k // 32, dtype=dtypes.fp8_e8m0),
+            _empty(padded_n * k // 32, dtype=dtypes.fp8_e8m0),
+            dtype=dtypes.bf16,
+            isBpreshuffled=True,
+            scales_preshuffled=True,
+        )
 
 
 def _batched_a8w8_mxscale_bpreshuffle(job: dict) -> None:
