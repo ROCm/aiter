@@ -16,7 +16,8 @@ every FlyDSL launch on that path is compiled into the cache instead. This
 module only builds what a caller passes in: activations, routing, and weights
 quantized and preshuffled the way ``op_tests/test_moe_2stage.py`` prepares
 them, plus the caller-side choices a row does not pin down (bias, gate/up
-layout, SiTUv2 betas, ``num_local_tokens``, FHMoE's ``clamp_shared``).
+layout, SiTUv2 betas, ``num_local_tokens``, FHMoE's ``clamp_shared``, the
+grouped MoE's ``mxfp8_copy_out``).
 
 A row tuned at token count T also serves smaller M that ``get_padded_M`` maps
 to T, and some compile-time parameters follow the actual M, so each row is
@@ -212,6 +213,7 @@ def _variants(row: dict) -> list[dict]:
     from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
 
     clamps = [True]
+    copies = [False]
     if _int(row["shared_expert_id"], -1) >= 0:
         gate_modes = [GateMode[_name(row["gate_mode"]) or "SEPARATED"]]
         biases = ["none"]
@@ -220,6 +222,9 @@ def _variants(row: dict) -> list[dict]:
             clamps.append(False)
     else:
         gate_modes = [_caller_gate_mode(row)]
+        if _is_grouped(row):
+            # The A1 quant has builds that also write ``mxfp8_copy_out``.
+            copies.append(True)
         if _is_mxfp4_kname(row["kernelName1"]):
             layouts = (GateMode.SEPARATED, GateMode.INTERLEAVE)
             gate_modes += [mode for mode in layouts if mode not in gate_modes]
@@ -249,12 +254,14 @@ def _variants(row: dict) -> list[dict]:
             "linear_beta": linear_beta,
             "local_tokens": local_tokens,
             "clamp_shared": clamp_shared,
+            "mxfp8_copy": mxfp8_copy,
         }
         for local_tokens in (False, True)
         for gate_mode in gate_modes
         for bias in biases
         for beta, linear_beta in betas
         for clamp_shared in clamps
+        for mxfp8_copy in copies
     ]
 
 
@@ -436,6 +443,11 @@ def _caller_inputs(job: dict) -> dict:
     }
     if job["local_tokens"]:
         inputs["num_local_tokens"] = empty(1, dtype=dtypes.i32)
+    if job["mxfp8_copy"]:
+        inputs["mxfp8_copy_out"] = (
+            empty(m, model_dim, dtype=dtypes.u8),
+            empty(m, model_dim // 32, dtype=dtypes.u8),
+        )
     if job["bias"] in ("both", "stage1"):
         inputs["bias1"] = empty(experts, w1_rows, dtype=dtypes.fp32)
     if job["bias"] == "both":
@@ -544,6 +556,8 @@ def _describe(job: dict) -> str:
         variant.append("num_local_tokens")
     if not job["clamp_shared"]:
         variant.append("clamp_shared=False")
+    if job["mxfp8_copy"]:
+        variant.append("mxfp8_copy_out")
     return (
         f"{job['kernel_name']}  token={job['token']} m={job['m']} "
         f"dims=({job['model_dim']},{job['inter_dim']}) E={job['expert']} "
