@@ -13,6 +13,9 @@ extend and single-sequence prefill points, FlyDSL timed at forced split counts (
 
     ENABLE_CK=0 FLYDSL_RUNTIME_ENABLE_CACHE=0 python3 <this> --configs h24k4 --pages 64 --out /tmp/x.csv
     <this> --dry-run                 # list points, no GPU
+    <this> --precompile              # compile every FlyDSL variant of the job into
+                                     # $FLYDSL_RUNTIME_CACHE_DIR with no device (run under offlease --compile-only)
+    <this> --expect-cached ...       # normal run that fails if any FlyDSL variant had to compile
     <this> --scenario-set heldout    # shapes the split rule was not fitted on (default: main)
     <this> --scenario-set gaps --pages 16,32,64
     <this> --merge <outdir>          # concatenate CSVs, write all.csv + summary.md
@@ -25,6 +28,7 @@ import math
 import os
 import statistics
 import sys
+import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -145,6 +149,14 @@ COLUMNS = [
 ] + [f"s{s}_{m}" for s in FORCED_SPLITS for m in ("med_us", "min_us", "ok")]  # fmt: skip
 
 
+def forced_split_list(family, kl):
+    """Forced split counts a point is timed at (shared by the run and --precompile)."""
+    if family not in FAMILIES_WITH_ORACLE:
+        return []
+    tiles = -(-max(kl) // 64)
+    return [s for s in FORCED_SPLITS if tiles / s >= 1]
+
+
 def fmt_lens(xs):
     if len(xs) > 1 and len(set(xs)) == 1:
         return f"{xs[0]}*{len(xs)}"
@@ -180,6 +192,34 @@ def interleaved(variants, cases, rounds, warmup):
     return {n: (statistics.median(t), min(t)) for n, t in ts.items()}
 
 
+# Wall-clock phases of one job, printed at the end as "PHASES". flydsl_compile counts
+# MlirCompiler.compile calls, i.e. FlyDSL disk-cache misses.
+T = {"flydsl_compile_s": 0.0, "flydsl_compiles": 0, "inputs_s": 0.0, "gluon_first_s": None,
+     "reference_s": 0.0}  # fmt: skip
+
+
+def _hook_flydsl_compile():
+    import time
+
+    from flydsl.compiler.jit_function import MlirCompiler
+
+    orig = MlirCompiler.compile
+
+    def timed(*a, **kw):
+        t = time.time()
+        try:
+            return orig(*a, **kw)
+        finally:
+            T["flydsl_compile_s"] += time.time() - t
+            T["flydsl_compiles"] += 1
+
+    MlirCompiler.compile = (
+        staticmethod(timed)
+        if isinstance(MlirCompiler.__dict__.get("compile"), staticmethod)
+        else timed
+    )
+
+
 def run_point(cfg, page, pt, args, K, B):
     import torch
 
@@ -195,7 +235,14 @@ def run_point(cfg, page, pt, args, K, B):
                query_lens=fmt_lens(ql), kv_lens=fmt_lens(kl), total_q=total_q,
                max_kv=max(kl), hkv_qblocks=num_wgs)  # fmt: skip
 
+    t0 = time.time()
+    if (
+        "first_gpu_s" not in T
+    ):  # lease-relative time of the first device work (make_case's randn)
+        T["first_gpu_s"] = t0 - T["t_start"]
     case = B.make_case(ql, kl, hq, hkv, D, page)
+    torch.cuda.synchronize()
+    T["inputs_s"] += time.time() - t0
     dev = case["q"].device
     slots = 2 * K._num_cu(
         dev
@@ -244,7 +291,10 @@ def run_point(cfg, page, pt, args, K, B):
 
     ref = None
     if args.check:
+        t0 = time.time()
         ref = B.reference(case, ql, kl, SCALE)
+        torch.cuda.synchronize()
+        T["reference_s"] += time.time() - t0
         atol = B.FP8_REL_ERR * ref.abs().max().item()
 
     def check(fn, c, prefix):
@@ -257,12 +307,15 @@ def run_point(cfg, page, pt, args, K, B):
 
     # Gluon runs everywhere (including declined/mixed points).
     gl_ok = True
+    t_gl = time.time()
     try:
         if ref is not None:
             check(gluon, case, "gl")
         else:
             gluon(case)
         row["gl_status"] = "ok"
+        if T["gluon_first_s"] is None:  # first call carries the Triton/Gluon JIT
+            T["gluon_first_s"] = time.time() - t_gl
     except Exception as e:  # noqa: BLE001
         gl_ok = False
         row["gl_status"] = f"error: {type(e).__name__}: {str(e)[:150]}"
@@ -271,9 +324,8 @@ def run_point(cfg, page, pt, args, K, B):
     # flydsl_unified_attention resolves _packed_kv_splits at call time.
     orig_splits = K._packed_kv_splits
     forced = []
-    if fly_ok and family in FAMILIES_WITH_ORACLE:
-        tiles = -(-max(kl) // 64)
-        forced = [s for s in FORCED_SPLITS if tiles / s >= 1]
+    if fly_ok:
+        forced = forced_split_list(family, kl)
 
     def fly_forced(s):
         def fn(c):
@@ -327,11 +379,23 @@ def run_point(cfg, page, pt, args, K, B):
     return row
 
 
+def _cache_entries():
+    d = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR", "")
+    return (
+        sorted(glob.glob(os.path.join(d, "**", "*.pkl"), recursive=True)) if d else []
+    )
+
+
 def run_job(args):
+    t_start = T["t_start"] = time.time()
     import bench_ua_qwen38 as B
     import torch
 
     import aiter.ops.flydsl.unified_attention_kernels as K
+
+    T["import_s"] = time.time() - t_start
+    _hook_flydsl_compile()
+    entries0 = _cache_entries()
 
     cfgs = list(CONFIGS) if args.configs == "all" else args.configs.split(",")
     pages = (
@@ -369,6 +433,94 @@ def run_job(args):
                     w.writeheader()
                     w.writerows(rows)
                 torch.cuda.empty_cache()
+    T["total_s"] = time.time() - t_start
+    T.pop("t_start")
+    print("PHASES " + " ".join(f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}"
+                               for k, v in T.items()), flush=True)  # fmt: skip
+    if args.expect_cached:
+        new = set(_cache_entries()) - set(entries0)
+        if T["flydsl_compiles"] or new:
+            print(f"CACHE MISS: {T['flydsl_compiles']} FlyDSL compiles, {len(new)} new cache "
+                  f"entries; run --precompile first with the same env", flush=True)  # fmt: skip
+            sys.exit(3)
+
+
+def _fake_case(torch, ql, kl, hq, hkv, d, page):
+    """Device-free stand-in for bench.make_case: same shapes, dtypes and strides."""
+    pages = [(n + page - 1) // page for n in kl]
+    n_pages = max(1, sum(pages))
+    e = lambda *s, dt: torch.empty(s, dtype=dt, device="cuda")
+    fp8, bf, f32, i32 = torch.float8_e4m3fn, torch.bfloat16, torch.float32, torch.int32
+    return {
+        "q": e(sum(ql), hq, d, dt=fp8),
+        "kv": e(n_pages, hkv, page, 2 * d, dt=fp8),
+        "out": e(sum(ql), hq, d, dt=bf),
+        "cu_seqlens_q": e(len(ql) + 1, dt=i32),
+        "seqused_k": e(len(kl), dt=i32),
+        "block_table": e(len(pages), max(1, max(pages)), dt=i32),
+        "q_descale": e(1, dt=f32),
+        "k_descale": e(1, dt=f32),
+        "v_descale": e(1, dt=f32),
+        "d": d,
+    }
+
+
+def precompile(args):
+    """Compile every FlyDSL variant run_job would launch (heuristic and each forced
+    split) into FLYDSL_RUNTIME_CACHE_DIR, on fake tensors, with no device. The Gluon
+    reference is Triton and is not compiled here (it JITs once per leased job)."""
+    os.environ.setdefault("AITER_AOT_IMPORT", "1")
+    import torch
+
+    import aiter.ops.flydsl.unified_attention_kernels as K
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops.unified_attention import unified_attention
+
+    t_start = time.time()
+    _hook_flydsl_compile()
+    cfgs = list(CONFIGS) if args.configs == "all" else args.configs.split(",")
+    pages = (
+        list(PAGES) if args.pages == "all" else [int(p) for p in args.pages.split(",")]
+    )
+    pts, _ = select_points(args.smoke, args.scenario_set, args.scenarios)
+    orig = K._packed_kv_splits
+    n = 0
+    with dry_run("gfx950", 256, python_ops=True):
+        for cfg in cfgs:
+            hq, hkv = CONFIGS[cfg]
+            for page in pages:
+                for family, sc, ql, kl in pts:
+                    c = _fake_case(torch, ql, kl, hq, hkv, D, page)
+                    kv = c["kv"]
+                    k, v = kv[..., :D].transpose(1, 2), kv[..., D:].transpose(1, 2)
+
+                    def call(c=c, k=k, v=v, ql=ql, kl=kl):
+                        return unified_attention(
+                            c["q"], k, v, c["out"], c["cu_seqlens_q"], max(ql),
+                            c["seqused_k"], max(kl), SCALE, True, (-1, -1),
+                            c["block_table"], 0, c["q_descale"], c["k_descale"],
+                            c["v_descale"], backend="flydsl",
+                        )  # fmt: skip
+
+                    try:
+                        call()
+                    except RuntimeError as e:
+                        if "does not support this configuration" not in str(e):
+                            raise
+                        print(f"declined {cfg} p{page} {sc}", flush=True)
+                        continue  # the run skips forced splits for declined points
+                    n += 1
+                    for s in forced_split_list(family, kl):
+                        K._packed_kv_splits = lambda *a, s=s, **kw: s
+                        try:
+                            call()
+                        finally:
+                            K._packed_kv_splits = orig
+                        n += 1
+                    print(f"precompiled {cfg} p{page} {sc}", flush=True)
+    print(f"PRECOMPILE launches={n} compiles={T['flydsl_compiles']} "
+          f"compile_s={T['flydsl_compile_s']:.1f} wall_s={time.time() - t_start:.1f}",
+          flush=True)  # fmt: skip
 
 
 def dry_run(args):
@@ -544,6 +696,14 @@ def main():
     )
     ap.add_argument("--dry-run", action="store_true", help="list points, no GPU")
     ap.add_argument(
+        "--precompile", action="store_true",
+        help="compile all FlyDSL variants into FLYDSL_RUNTIME_CACHE_DIR, no device; run under offlease --compile-only",
+    )  # fmt: skip
+    ap.add_argument(
+        "--expect-cached", action="store_true",
+        help="exit 3 if the run compiled any FlyDSL variant or added cache entries",
+    )  # fmt: skip
+    ap.add_argument(
         "--smoke", action="store_true", help="2 points, first config/page only"
     )
     ap.add_argument("--check", action=argparse.BooleanOptionalAction, default=True)
@@ -561,6 +721,8 @@ def main():
         merge(args.merge)
     elif args.dry_run:
         dry_run(args)
+    elif args.precompile:
+        precompile(args)
     else:
         run_job(args)
 
