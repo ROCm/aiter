@@ -24,6 +24,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, ReductionOp, T
 from flydsl.extension.coop.warp.rocdl import warp_reduce
 
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.allreduce_policy import resolve_link
 from aiter.ops.flydsl.comm_collectives_host_shared import _StEngine, resolve_inbox_flags
 from aiter.ops.flydsl.kernels import communication_ops_utils as C
@@ -1054,6 +1055,10 @@ class _FusedRows:
 
     def run(self, inp, residual, bank, nvb, cw, ow, out2, eps):
         if (entry := self._by_key.get((nvb, eps))) is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"AllReduceAttnRes: M={self.M} nvb={nvb} eps={eps} was not warmed up before graph capture"
+                )
             self._by_key[(nvb, eps)] = entry = self._prepare(self._build(nvb, eps), nvb)
         launch, gpart, gsq = entry
         launch(
@@ -1113,13 +1118,21 @@ class AllReduceAttnRes:
         )
         self.hidden, self.all_reduce = int(hidden), all_reduce
         self.inbox_memory, self.link = inbox_memory, link
+        if not 0 <= int(max_fused_tokens) <= FUSED_MAX_TOKENS:
+            # a row's workgroups wait on each other, so the grid (8 per token) must stay small enough to be resident
+            raise ValueError(
+                f"AllReduceAttnRes: max_fused_tokens must be in [0, {FUSED_MAX_TOKENS}], got {max_fused_tokens}"
+            )
         self.max_fused_tokens = int(max_fused_tokens)
+        # the fused kernel uses gfx950-only instructions (permlane swaps, 16x16x32 bf16 MFMA)
+        self._fused_arch = get_gfx_runtime() == "gfx950"
         self._rows = {}
 
     def fuses(self, num_tokens, nvb):
         """Whether a call with these shapes runs the fused kernel (the same answer on every rank)."""
         return (
-            1 <= num_tokens <= self.max_fused_tokens
+            self._fused_arch
+            and 1 <= num_tokens <= self.max_fused_tokens
             and 1 <= nvb <= MAX_NVB
             and self.hidden % 512 == 0
         )
@@ -1139,6 +1152,7 @@ class AllReduceAttnRes:
                 output_rms_weight=ow,
                 output_rms_eps=out_eps,
             )
+        self._check(inp, residual, bank, nvb, cw, ow)
         if (rows := self._rows.get(m)) is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
@@ -1160,6 +1174,40 @@ class AllReduceAttnRes:
             inp, residual, bank, nvb, cw, ow, out2, (float(score_eps), float(out_eps))
         )
         return out2[0], out2[1]
+
+    def _check(self, inp, residual, bank, nvb, cw, ow):
+        """Host-only metadata checks (graph-safe): the kernel takes raw pointers, so a wrong dtype, layout or
+        device would read garbage without an error."""
+        m, h = inp.shape[0], self.hidden
+        bf16, f32 = torch.bfloat16, torch.float32
+        for name, t, dtype, shape in (
+            ("inp", inp, bf16, (m, h)),
+            ("residual", residual, bf16, (m, h)),
+            ("cw", cw, f32, (h,)),
+            ("ow", ow, f32, (h,)),
+        ):
+            if t.dtype != dtype or tuple(t.shape) != shape or not t.is_contiguous():
+                raise ValueError(
+                    f"AllReduceAttnRes: {name} must be a contiguous {dtype} tensor of shape {shape}, "
+                    f"got {t.dtype} {tuple(t.shape)} contiguous={t.is_contiguous()}"
+                )
+            if t.device != inp.device:
+                raise ValueError(
+                    f"AllReduceAttnRes: {name} is on {t.device}, inp on {inp.device}"
+                )
+        if (
+            bank.dtype != bf16
+            or bank.dim() != 3
+            or bank.shape[0] < m
+            or bank.shape[1] < nvb
+            or bank.shape[2] != h
+            or bank.stride(2) != 1
+            or bank.device != inp.device
+        ):
+            raise ValueError(
+                f"AllReduceAttnRes: bank must be bf16 [>= {m}, >= {nvb}, {h}] with unit stride on H and on "
+                f"{inp.device}, got {bank.dtype} {tuple(bank.shape)} strides {bank.stride()} on {bank.device}"
+            )
 
     def close(self):
         for rows in self._rows.values():
