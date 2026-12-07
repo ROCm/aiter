@@ -8,6 +8,8 @@ kernel with the QK-norm/RoPE input-path ops, so folding it into their 6k-line
 translation unit would only make every edit there rebuild it.
 """
 
+import os
+
 import torch
 from torch import Tensor
 
@@ -87,6 +89,61 @@ def scale_shape(
     if scale_layout == "n32k4":
         return ((s + 31) // 32, num_groups, scale_groups * 32)
     return (s, num_groups, scale_groups)
+
+
+# Opt-in FlyDSL kernel on gfx1250; see _flydsl_inverse_rope_group_quant.
+_FLYDSL_SWITCH = "AITER_FLYDSL_INV_ROPE_GROUP_QUANT"
+
+
+def _flydsl_inverse_rope_group_quant(
+    o: Tensor,
+    x_fp8: Tensor,
+    x_scale: Tensor,
+    positions: Tensor,
+    cos_cache: Tensor,
+    sin_cache: Tensor,
+    num_groups: int,
+    quant_group_size: int,
+    scale_layout: str,
+) -> bool:
+    """Run the FlyDSL kernel instead of HIP if it is switched on and serves
+    this call; returns whether it ran.
+
+    Opt-in with ``AITER_FLYDSL_INV_ROPE_GROUP_QUANT=1``, gfx1250 only, row-major
+    scale layout with bf16 ``o`` (see
+    ``aiter.ops.flydsl.inverse_rope_group_quant``). Bit-identical to the HIP
+    kernel for finite inputs; anything it declines falls back to HIP.
+
+    The switch is read before anything is imported, so with it off this costs
+    one environment lookup. Under torch.compile the HIP op is kept: the FlyDSL
+    launch is not a registered op dynamo could trace.
+    """
+    if os.environ.get(_FLYDSL_SWITCH, "0") != "1" or torch.compiler.is_compiling():
+        return False
+    from .flydsl.inverse_rope_group_quant import (
+        flydsl_inverse_rope_group_quant,
+        flydsl_inverse_rope_group_quant_enabled,
+        flydsl_inverse_rope_group_quant_supported,
+    )
+
+    if not flydsl_inverse_rope_group_quant_enabled():
+        return False
+    if not flydsl_inverse_rope_group_quant_supported(
+        o,
+        x_fp8,
+        x_scale,
+        positions,
+        cos_cache,
+        sin_cache,
+        num_groups,
+        quant_group_size,
+        scale_layout,
+    ):
+        return False
+    flydsl_inverse_rope_group_quant(
+        o, x_fp8, x_scale, positions, cos_cache, sin_cache, quant_group_size
+    )
+    return True
 
 
 def _inverse_rope_group_quant_native(
@@ -201,6 +258,19 @@ def _inverse_rope_group_quant_native(
         # comparing whole scale buffers byte-for-byte has to mask it off (md
         # 20.4.1 has the one place that did).
         x_scale = torch.empty(shape, dtype=dtypes.fp8_e8m0, device=o.device)
+
+    if _flydsl_inverse_rope_group_quant(
+        o,
+        x_fp8,
+        x_scale,
+        positions,
+        cos_cache,
+        sin_cache,
+        num_groups,
+        quant_group_size,
+        scale_layout,
+    ):
+        return x_fp8, x_scale
 
     _inverse_rope_group_quant_kernel(
         o,
