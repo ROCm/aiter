@@ -6,8 +6,12 @@ Spot values are hand-computed from the rule, not fitted or validated here; a cha
 constants or the rule must update them deliberately.
 """
 
-import pytest
+import types
 
+import pytest
+import torch
+
+from aiter.ops import unified_attention as UA
 from aiter.ops.flydsl import unified_attention_kernels as K
 
 
@@ -51,3 +55,27 @@ def test_split_spot_values(num_wgs, max_k, max_q, total_q, seqs, expected):
 )
 def test_cap_splits_for_workspace(splits, total_q, heads, head_dim, expected):
     assert K._cap_splits_for_workspace(splits, total_q, heads, head_dim) == expected
+
+
+class _FakeQ:
+    """Host-only stand-in for the q fields _flydsl_auto_worthwhile reads."""
+
+    is_cuda = True
+    dtype = torch.float8_e4m3fn
+    device = types.SimpleNamespace(index=0)
+
+    def __init__(self, shape):
+        self.shape = shape
+
+    def dim(self):
+        return 3
+
+
+@pytest.mark.parametrize("head_size,expected", [(256, True), (128, False)])
+def test_low_occupancy_decline_skips_head_256(monkeypatch, head_size, expected):
+    # G=4 (a packed group), T=512, Hkv=1: wgs = 4 < 2 * num_cu, so the rule applies.
+    monkeypatch.setattr(UA, "_device_info", lambda index: ("gfx950", 256))
+    q = _FakeQ((512, 4, head_size))
+    k = types.SimpleNamespace(dim=lambda: 4, shape=(8, 16, 1, head_size))
+    seqused_k = types.SimpleNamespace(shape=(1,))
+    assert UA._flydsl_auto_worthwhile(q, k, True, 512, seqused_k) is expected

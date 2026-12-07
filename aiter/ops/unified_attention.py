@@ -48,6 +48,8 @@ def _flydsl_auto_worthwhile(q, k, causal, max_seqlen_q, seqused_k) -> bool:
     group = q.shape[1] // num_kv_heads
     if group not in _FLYDSL_PACKED_GROUPS:
         return True
+    if q.shape[2] == 256:
+        return True  # measured: FlyDSL beats Gluon 1.09-1.63x at every low-occupancy D256 point
     wgs = num_kv_heads * -(-q.shape[0] // (_FLYDSL_BLOCK_M // group))
     return wgs >= _FLYDSL_MIN_WGS_PER_CU * num_cu
 
