@@ -589,13 +589,12 @@ def _launcher(
                 mt = si * mts + t
                 x = _vec(s[t], 16)
                 if fx.const_expr(q_is_fp8):
-                    mv = _vec(mref, 16)
                     x = [
                         fx.Float32(
                             llvm.call_intrinsic(
                                 T.f32,
                                 "llvm.fma.f32",
-                                [_to_raw(x[r]), q_res, _to_raw(mv[r])],
+                                [_to_raw(x[r]), q_res, _to_raw(mref)],
                                 [],
                                 [],
                             )
@@ -642,7 +641,11 @@ def _launcher(
                     _f32(1.0),
                 )
                 thr = arith.select(arith.ori(ini, fin), _f32(code_ref), _f32(NO_REF))
-                mref = _to_raw(_vec(mref, 16) - fx.Float32(d8))
+                mref = (
+                    arith.subf(_to_raw(mref), d8)
+                    if q_is_fp8
+                    else _to_raw(_vec(mref, 16) - fx.Float32(d8))
+                )
                 flat = [arith.subf(_to_raw(x), d8) for x in flat]
                 l_run = _scale_np(l_run, 2, alpha)
                 o_acc = [_scale_np(o, 16, alpha) for o in o_acc]
@@ -760,7 +763,7 @@ def _launcher(
             issue_dma(t0 + t, t * STAGE, pages(t0 + t), t)
         ids0 = pages(t0 + (NBUF - 1))
         # code offset 0 until a column's first finite maximum sets its reference
-        init = [zero16] * (NDT + 1) + [_f32(NO_REF)]
+        init = [zero16] * NDT + [_f32(0.0) if q_is_fp8 else zero16] + [_f32(NO_REF)]
         init = init + [_to_raw(fx.full(2, 0.0, fx.Float32))] + ids0
         # tiles counted from t0: [0, nlo) window-masked (rounded up to whole stage
         # groups), [nlo, n_in) unmasked in groups of NBUF with static LDS stages then
