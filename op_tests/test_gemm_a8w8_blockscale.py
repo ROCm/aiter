@@ -20,6 +20,7 @@ from aiter import dtypes
 from aiter.benchmark_reporting import print_json_table
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.gemm_op_a8w8 import (
+    gemm_a8w8_blockscale_bpreshuffle_cktile,
     gemm_a8w8_blockscale_ck,
     gemm_a8w8_blockscale_cktile,
     gemm_a8w8_blockscale_flydsl,
@@ -174,6 +175,16 @@ def test_gemm(
             a,
             b_strided,
             msg="ck strided x_scale",
+            catastrophic_check=True,
+        )
+        # The routed op reaches CK-Tile only via tuned rows; check its default kernel.
+        b_cktile = gemm_a8w8_blockscale_bpreshuffle_cktile(
+            x, gemm_weight, x_scale_strided, w_scale, torch.empty_like(a)
+        )
+        checkAllclose(
+            a,
+            b_cktile,
+            msg="cktile strided x_scale",
             catastrophic_check=True,
         )
     ret["gfx"] = get_gfx()
