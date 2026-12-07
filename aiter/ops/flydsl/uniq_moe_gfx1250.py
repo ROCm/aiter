@@ -111,10 +111,11 @@ class UniqueCommTuning:
 # uc49_best_kernel_merge: keep uc48's independent queues and the best local
 # quant/route kernels; integrate direct M8/H1024 scatter and routed M4/H1792 combine.
 # Keep dataclass field defaults unchanged so recorded controls stay replayable.
+# uc93_task5_finite_tasks4096: one WG per accepted M8 scatter task.
 DEFAULT_TUNING = UniqueCommTuning(
     boundary_rendezvous=True, partial_bf16=True, pack_flat=True,
     reduce_prefetch=True, system_stores=True, partial_vector8=True,
-    reduce_flat=True, route_chunk=512, route_histogram_threads=128,
+    reduce_flat=True, route_chunk=2048, route_histogram_threads=128,
     route_pack_threads=256, route_pack_workers=1024,
     route_proportional_workers=True, route_adaptive_workers=True,
     route_tdm_input=True, route_tdm_pad=4, route_wave_scan=True,
@@ -123,7 +124,7 @@ DEFAULT_TUNING = UniqueCommTuning(
     quant_shared_wave_resident=True, dispatch_lane_metadata=True,
     dispatch_flat=True, dispatch_threads=256, dispatch_workers=2048,
     reduce_sdma_queues=4, reduce_sdma_chunk_rows=2048,
-    reduce_sdma_workers=1024, reduce_sdma_tile_m=8,
+    reduce_sdma_workers=4096, reduce_sdma_tile_m=8,
     reduce_sdma_chunk_h=1024, reduce_sdma_interleave_origins=True,
     reduce_sdma_alias_storage=True, reduce_direct_tdm=True,
     combine_routed_rows=4, combine_routed_h=1792,
@@ -141,8 +142,8 @@ def _quant_shared_options(tuning, *, tokens, hidden):
         if (tokens, hidden) != (8192, 7168):
             raise ValueError("Resident dual-layout quant is validated for T8192/H7168")
         options.update(tile_rows=16, swizzle_lds=True, raw_scale=True,
-            input_prefetch=2, input_tdm=True, data_cpol=True, scale_xor=True,
-            wave_input=True, input_fragment_h=512, input_fragment_buffers=1,
+            input_prefetch=7, input_tdm=False, data_cpol=True, scale_xor=True,
+            wave_input=False, input_fragment_h=0, input_fragment_buffers=1,
             dispatch_system_stores=True, dispatch_store_cpol=24)
     return options
 
@@ -361,6 +362,8 @@ class UniqueCommMoE:
                 interleave_origins=tune.reduce_sdma_interleave_origins,
                 source_rows=self.capacity, alias_epoch_storage=tune.reduce_sdma_alias_storage,
                 input_cpol=22, fast_index=True, direct_tdm=True,
+                # The routed consumer never reads a missing rank plane.
+                skip_empty_output=bool(tune.combine_routed_rows),
             )
         elif tune.reduce_wave_m:
             self.kernels["reduce_scatter"] = build_wave_reduce_scatter(
@@ -413,20 +416,38 @@ class UniqueCommMoE:
                 experts=self.experts, route_k=self.route_k, offsets=layout.offsets,
                 tile_m=tune.dispatch_tdm_m)
         self.dispatch_ready_storage = None
+        self.dispatch_ready_reset = False
+        self.dispatch_ready_chunks = 0
         if tune.dispatch_sdma_queues:
             chunk, stage_rows = 1024, 128
-            count = (self.tokens + chunk - 1) // chunk + (self.tokens + stage_rows - 1) // stage_rows
+            self.dispatch_ready_chunks = (self.tokens + chunk - 1) // chunk
+            count = self.dispatch_ready_chunks + (self.tokens + stage_rows - 1) // stage_rows
             self.dispatch_ready_storage = torch.zeros(count, dtype=torch.int64, device=self.device)
+            # Quant clears only the dense chunk counters on every replay.
+            # Other profiles retain the monotonic metadata-ready protocol.
+            self.dispatch_ready_reset = bool(
+                tune.quant_shared_pack and tune.quant_shared_wave_resident
+                and tune.dispatch_sdma_queues == 4 and tune.reduce_direct_tdm
+                and (g.world_size, self.tokens, self.hidden) == (4, 8192, 7168))
             self.kernels["dispatch"] = build_sdma_dispatch(rank=g.rank, world=g.world_size,
                 tokens=self.tokens, hidden=self.hidden, experts=self.experts, route_k=self.route_k,
                 offsets=layout.offsets, chunk_rows=chunk, queues=4, threads=512, stage_rows=stage_rows,
-                copy_payload=False, boundary_ready=True, dense_chunks=True, warp_comm=True,
+                copy_payload=False, boundary_ready=not self.dispatch_ready_reset,
+                dense_chunks=True, warp_comm=True,
                 payload_published=True, scales_published=True, metadata_vector=1,
                 # Direct TDM scatter never increments the shared SDMA epoch.
                 # Dispatch therefore owns one complete signal phase per replay.
-                paired_signal_phases=not tune.reduce_direct_tdm)
-            self.kernels["dispatch_ready"] = build_completed_dispatch_boundary(
-                rank=g.rank, world=g.world_size, flag_offset=layout.offsets["flags"])
+                paired_signal_phases=not tune.reduce_direct_tdm,
+                ready_reset_each_dispatch=self.dispatch_ready_reset)
+            if self.dispatch_ready_reset:
+                self.kernels.pop("dispatch_ready", None)
+            else:
+                self.kernels["dispatch_ready"] = build_completed_dispatch_boundary(
+                    rank=g.rank, world=g.world_size, flag_offset=layout.offsets["flags"])
+            logger.info("unique-comm dispatch readiness: reset_each_quant=%s chunks=%s "
+                        "separate_dispatch_ready=%s independent_sdma_phase=%s",
+                        self.dispatch_ready_reset, self.dispatch_ready_chunks,
+                        not self.dispatch_ready_reset, tune.reduce_direct_tdm)
         if tune.combine_routed_rows:
             self.kernels["combine"] = build_routed_combine(
                 world=g.world_size, tokens=self.tokens, hidden=self.hidden,
@@ -443,6 +464,7 @@ class UniqueCommMoE:
             raise ValueError("dual-layout quant requires the shared APRE GEMM1 path")
         self.quant_pack = build_quant_preshuffle(
             tokens=self.tokens, hidden=self.hidden,
+            reset_ready_chunks=self.dispatch_ready_chunks if self.dispatch_ready_reset else 0,
             **_quant_shared_options(tune, tokens=self.tokens, hidden=self.hidden)
         ) if tune.quant_shared_pack else None
         if self.quant_pack is not None:
@@ -571,16 +593,23 @@ class UniqueCommMoE:
             ep_row_map=self.row_weights if stage == 2 and not shared else None,
         )
 
+    def _quantize(self, x):
+        if self.quant_pack is not None:
+            arguments = (ptr_arg(x), ptr_arg(self.q), ptr_arg(self.qs),
+                         ptr_arg(self.shared_a1), ptr_arg(self.shared_s1))
+            if self.dispatch_ready_reset:
+                arguments += (ptr_arg(self.dispatch_ready_storage),)
+            _run_compiled(self.quant_pack, *arguments, current_stream_arg())
+        else:
+            _run_compiled(self.kernels["quant"], ptr_arg(x), ptr_arg(self.q),
+                          ptr_arg(self.qs), current_stream_arg())
+
     def forward(self, x, weights, ids, *, w1, w2, w1_scale, w2_scale):
         if x.shape != (self.tokens, self.hidden):
             raise ValueError("unique-comm currently requires the fixed T8192 profile")
         w = self._weights(w1, w2, w1_scale, w2_scale)
         main = torch.cuda.current_stream(self.device)
-        if self.quant_pack is not None:
-            _run_compiled(self.quant_pack, ptr_arg(x), ptr_arg(self.q), ptr_arg(self.qs),
-                          ptr_arg(self.shared_a1), ptr_arg(self.shared_s1), current_stream_arg())
-        else:
-            _run_compiled(self.kernels["quant"], ptr_arg(x), ptr_arg(self.q), ptr_arg(self.qs), current_stream_arg())
+        self._quantize(x)
         self._shared.stream.wait_stream(main)
         self._dispatch.stream.wait_stream(main)
         with torch.cuda.stream(self._shared.stream):
@@ -593,7 +622,7 @@ class UniqueCommMoE:
             self.shared_event.record()
         with torch.cuda.stream(self._dispatch.stream):
             self._dispatch_inputs(ids, weights)
-            if self.tuning.boundary_rendezvous:
+            if self.tuning.boundary_rendezvous and not self.dispatch_ready_reset:
                 _run_compiled(self.kernels["dispatch_ready"], self.arena.handle,
                               ptr_arg(self.counters), current_stream_arg())
             self.dispatch_event.record()
@@ -625,19 +654,15 @@ class UniqueCommMoE:
         graphs = [torch.cuda.CUDAGraph() for _ in range(5)]
         with torch.cuda.graph(graphs[0], stream=main):
             normalized = x if input_transform is None else input_transform(x)
-            if self.quant_pack is not None:
-                _run_compiled(self.quant_pack, ptr_arg(normalized), ptr_arg(self.q), ptr_arg(self.qs),
-                              ptr_arg(self.shared_a1), ptr_arg(self.shared_s1), current_stream_arg())
-            else:
-                _run_compiled(self.kernels["quant"], ptr_arg(normalized), ptr_arg(self.q),
-                              ptr_arg(self.qs), current_stream_arg())
+            self._quantize(normalized)
         with torch.cuda.graph(graphs[1], stream=self._shared.stream):
             self._gemm(1, True, w)
             self._gemm(2, True, w)
         with torch.cuda.graph(graphs[2], stream=self._dispatch.stream):
             self._dispatch_inputs(ids, weights)
-            _run_compiled(self.kernels["dispatch_ready"], self.arena.handle,
-                          ptr_arg(self.counters), current_stream_arg())
+            if self.tuning.boundary_rendezvous and not self.dispatch_ready_reset:
+                _run_compiled(self.kernels["dispatch_ready"], self.arena.handle,
+                              ptr_arg(self.counters), current_stream_arg())
         with torch.cuda.graph(graphs[3], stream=main):
             self._route_inputs()
             self._gemm(1, False, w)

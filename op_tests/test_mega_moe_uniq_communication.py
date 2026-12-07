@@ -41,12 +41,15 @@ from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter import (
 )
 from aiter.ops.flydsl.kernels.uniq_comm.dispatch import build_tdm_dispatch
 from aiter.ops.flydsl.kernels.uniq_comm.dispatch_sdma import build_sdma_dispatch
+from aiter.ops.flydsl.kernels.uniq_comm.quant_preshuffle import build_quant_preshuffle
 from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter_sdma import build_sdma_reduce_scatter
+from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter_direct_tdm import build_direct_tdm_reduce_scatter
+from aiter.ops.flydsl.kernels.uniq_comm.combine_routed import build_routed_combine
 from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter_sparse import build_sparse_ring_reduce_scatter
 from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter_wave import build_wave_reduce_scatter
 from aiter.ops.flydsl.uniq_sdma import SdmaContext, prepare_sdma
 from aiter.ops.flydsl.uniq_moe_gfx1250 import (
-    DEFAULT_TUNING, UniqueCommTuning, _MaskedStream, build_kernels, role_cu_masks,
+    DEFAULT_TUNING, UniqueCommTuning, _MaskedStream, _quant_shared_options, build_kernels, role_cu_masks,
     unique_arena_layout,
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
@@ -124,8 +127,19 @@ if "lane_metadata" in inspect.signature(build_tdm_dispatch).parameters:
     for _tile in (2, 4, 8):
         DISPATCH_CONFIGS[f"tdm_lane_m{_tile}"] = dict(tdm_m=_tile, tdm_lane_metadata=True)
 REDUCE_CONFIGS = {
-    "production": dict(sdma_queues=4, sdma_chunk_rows=512, sdma_workers=1024,
-                       sdma_tile_m=4, sdma_chunk_h=1024, sdma_interleave=True),
+    "production": dict(
+        direct_tdm_production=True,
+        sparse_partial=bool(DEFAULT_TUNING.combine_routed_rows),
+        sdma_queues=DEFAULT_TUNING.reduce_sdma_queues,
+        sdma_chunk_rows=DEFAULT_TUNING.reduce_sdma_chunk_rows,
+        sdma_workers=DEFAULT_TUNING.reduce_sdma_workers,
+        sdma_tile_m=DEFAULT_TUNING.reduce_sdma_tile_m,
+        sdma_chunk_h=DEFAULT_TUNING.reduce_sdma_chunk_h,
+        sdma_interleave=DEFAULT_TUNING.reduce_sdma_interleave_origins,
+        sdma_alias=DEFAULT_TUNING.reduce_sdma_alias_storage,
+        sdma_input_cpol=22, sdma_fast_index=True),
+    "legacy_sdma": dict(sdma_queues=4, sdma_chunk_rows=512, sdma_workers=1024,
+                        sdma_tile_m=4, sdma_chunk_h=1024, sdma_interleave=True),
     "baseline": {},
     "w1024": dict(reduce_workers=1024),
     "w2048": dict(reduce_workers=2048),
@@ -611,6 +625,7 @@ class CommunicationCase:
                 self.reference_partial[peer] += values * live[:, None]
         self.reference_partial = self.reference_partial.to(torch.bfloat16)
         self.valid_routes = int(valid.sum().item())
+        self.valid_partial_rows = int(valid.reshape(self.rows, self.topk).any(-1).sum().item())
 
     def reduce_candidate(self, options):
         options = dict(options)
@@ -621,6 +636,9 @@ class CommunicationCase:
         if options.pop("full_h", False):
             ring_h = self.hidden
         queues = options.pop("sdma_queues", 0)
+        direct_tdm_production = options.pop("direct_tdm_production", False)
+        direct_tdm_factory = options.pop("direct_tdm_factory", build_direct_tdm_reduce_scatter)
+        sparse_partial = options.pop("sparse_partial", False)
         sparse = options.pop("sparse_routes", False)
         masked = options.pop("mask_oob_routes", False)
         late_wait = options.pop("late_tensor_wait", False)
@@ -671,6 +689,7 @@ class CommunicationCase:
         if wave_m and (queues or tdm_m or late_wait):
             raise ValueError("Choose one wave, TDM or SDMA output path")
         kernels = self.kernels({**options, "sdma_completion_in_combine": completion_in_combine})
+        diagnostic_kernels = {}
         if wave_m:
             kernels["reduce_scatter"] = build_wave_reduce_scatter(
                 rank=self.rank, world=self.world, tokens=self.tokens, hidden=self.hidden,
@@ -678,6 +697,22 @@ class CommunicationCase:
                 source_rows=self.capacity,
                 tile_m=wave_m, workers=options.get("reduce_workers", 0),
                 h_unroll=wave_unroll, interleave_origins=wave_interleave)
+        elif direct_tdm_production:
+            supports_sparse = "skip_empty_output" in inspect.signature(direct_tdm_factory).parameters
+            sparse_partial = sparse_partial and supports_sparse
+            direct_options = {"skip_empty_output": sparse_partial} if supports_sparse else {}
+            # Match uc49's actual factory and defaults, including the unchanged
+            # SDMA signal phase and separate scatter-ready rendezvous.
+            kernels["reduce_scatter"] = direct_tdm_factory(
+                rank=self.rank, world=self.world, tokens=self.tokens, hidden=self.hidden,
+                route_k=self.topk, partial_offset=self.arena.offset("partial"),
+                staging_offset=self.arena.offset("sdma_staging"),
+                ready_offset=self.arena.offset("sdma_ready"), queues=queues,
+                chunk_rows=chunk_rows, workers=workers, tile_m=sdma_tile_m,
+                chunk_h=sdma_chunk_h, interleave_origins=interleave,
+                source_rows=self.capacity, alias_epoch_storage=sdma_alias,
+                input_cpol=sdma_input_cpol, fast_index=sdma_fast_index, direct_tdm=True,
+                **direct_options)
         elif queues:
             if self.sdma is None or self.sdma.queues != queues:
                 raise ValueError("SDMA candidate needs a matching preinitialized transport")
@@ -794,6 +829,8 @@ class CommunicationCase:
             # Different chunk layouts share a fixture only for the sweep.
             # Seed from its device-side epoch outside timing; production uses
             # one fixed layout initialized to zero during construction.
+            if direct_tdm_production:
+                return
             if queues:
                 # A peer-WG kernel increments the shared signal phase once per
                 # comm role. Normalize the test-only layout before changing its
@@ -827,11 +864,46 @@ class CommunicationCase:
         run.diagnostics = {mode: make_control(exe) for mode, exe in
                            (diagnostic_kernels.items() if queues else [])}
         run.initialize = initialize
+        run.sparse_partial = sparse_partial
         run.components = {"reduce": run_reduce, "completion": run_completion}
         return run
 
-    def check_reduce(self, name):
-        exact(self.reference_partial, self.partial, f"{name}: FP32 reduce/BF16 P2P partial")
+    def check_reduce(self, name, sparse_partial=False):
+        if sparse_partial:
+            first, last = self.rank * self.tokens, (self.rank + 1) * self.tokens
+            gids = self.all_ids[first:last]
+            present = torch.stack([((gids >= 0) & (gids // (self.experts + 1) == peer)).any(-1)
+                                   for peer in range(self.world)])
+            exact(self.reference_partial[present], self.partial[present],
+                  f"{name}: all valid rank contributions")
+            # Inactive slots are deliberately left as NaN. This would fail if
+            # the producer still wrote zeros or if combine read an old plane.
+            assert torch.isnan(self.partial[~present]).all().item(), f"{name}: inactive output was written"
+            if not hasattr(self, "_sparse_combine"):
+                self._sparse_shared_storage, self._sparse_shared = guarded(
+                    (self.tokens, self.hidden), torch.bfloat16, self.device)
+                self._sparse_output_storage, self._sparse_output = guarded(
+                    (self.tokens, self.hidden), torch.bfloat16, self.device)
+                self._sparse_shared.copy_(torch.randn_like(self._sparse_shared))
+                self._sparse_combine = build_routed_combine(
+                    world=self.world, tokens=self.tokens, hidden=self.hidden,
+                    experts=self.experts, route_k=self.topk,
+                    rows=DEFAULT_TUNING.combine_routed_rows,
+                    chunk_h=DEFAULT_TUNING.combine_routed_h,
+                    skip_empty=True, advance_epoch=False)
+            self._sparse_output.fill_(float("nan"))
+            _run_compiled(self._sparse_combine, ptr_arg(self.partial), ptr_arg(self._sparse_shared),
+                          ptr_arg(self._sparse_output), ptr_arg(self.counters),
+                          ptr_arg(self.ids), current_stream_arg())
+            expected = torch.zeros_like(self._sparse_output, dtype=torch.float32)
+            for peer in range(self.world):
+                expected += self.reference_partial[peer].float()
+            expected = (expected + self._sparse_shared.float()).to(torch.bfloat16)
+            exact(expected, self._sparse_output, f"{name}: final combine ignores inactive NaN planes")
+            check_canaries({"sparse shared": self._sparse_shared_storage,
+                            "sparse output": self._sparse_output_storage})
+        else:
+            exact(self.reference_partial, self.partial, f"{name}: FP32 reduce/BF16 P2P partial")
         self.check_guards()
         for label, storage in (("routes", self.routes_storage), ("grouped", self.grouped_storage)):
             assert torch.all(storage[-CANARY_BYTES:] == 0xA5).item(), f"{name}: {label} canary"
@@ -1017,8 +1089,9 @@ def test_reduce_scatter(world, tokens, hidden, experts, topk, routing, configs,
                 torch.cuda.synchronize()
                 dist.barrier()
                 label = name if component == "chain" else f"{name} {component}"
-                case.check_reduce(label)
-                nbytes = (case.valid_routes + case.rows) * hidden * 2
+                case.check_reduce(label, sparse_partial=fn.sparse_partial)
+                output_rows = case.valid_partial_rows if fn.sparse_partial else case.rows
+                nbytes = (case.valid_routes + output_rows) * hidden * 2
                 add_metrics(ret, label, us, case.valid_routes * hidden, nbytes, 0)
                 if fn.diagnostics:
                     # These controls retain the same input/output extents and SDMA
@@ -1096,6 +1169,173 @@ def test_reduce_combine_tail(world, tokens, hidden, experts, topk, routing, conf
             add_metrics(ret, name, us, flops, nbytes, 0)
             dist.barrier()
     finally:
+        case.close()
+    return ret
+
+
+@benchmark()
+def test_dispatch_ready_reset_overlap(world, tokens, hidden, inter, experts, topk,
+                                      routing, configs):
+    """Check reset on every replay and time the production independent queues.
+
+    The start event is after quant, including its reset. The end is after both
+    branches join. Empty route/combine graphs preserve the production native
+    five-stage submission without adding any unrelated compute kernels.
+    """
+    from aiter.ops.flydsl.uniq_native import NativeReplayChain
+    from op_tests.uniq_gpu_timing import HipEvents
+
+    if (world, tokens, hidden, inter, experts, topk) != (4, 8192, 7168, 2048, 64, 8):
+        raise ValueError("Ready-reset overlap regression uses the production EP4 profile")
+    selected = select_candidates({"legacy": False, "reset": True}, configs)
+    case = CommunicationCase(world, tokens, hidden, experts, topk, routing, sdma_queues=4)
+    shared = SharedCase(tokens, hidden, inter)
+    first, last = case.rank * tokens, (case.rank + 1) * tokens
+    case.q, case.scales = case.recv_q[first:last], case.recv_s[first:last]
+    case.all_q = shared.q.repeat(world, 1)
+    case.all_s = shared.qs.repeat(world, 1)
+    shared_components = shared.components(flat=True,
+        cluster_m=DEFAULT_TUNING.shared_cluster_m, cluster_n=DEFAULT_TUNING.shared_cluster_n,
+        g2_cluster=(DEFAULT_TUNING.shared_g2_cluster_m, DEFAULT_TUNING.shared_g2_cluster_n))
+    shared_mask, dispatch_mask = role_cu_masks(256, DEFAULT_TUNING.shared_cus)
+    shared_owner = _MaskedStream(shared_mask, case.device)
+    dispatch_owner = _MaskedStream(dispatch_mask, case.device)
+    assert shared_owner.handle.value != dispatch_owner.handle.value
+    main = torch.cuda.current_stream(case.device)
+    capture_main = torch.cuda.Stream(device=case.device)
+    capture_main.wait_stream(main)
+    hip = HipEvents()
+    original_ids, original_weights = case.all_ids.clone(), case.all_weights.clone()
+    ret = dict(gfx=get_gfx_runtime(), rank=case.rank, ready_chunks=8, producers_per_chunk=8,
+               shared_mask_cus=_check_overlap_mask(shared_owner, shared_mask),
+               dispatch_mask_cus=_check_overlap_mask(dispatch_owner, dispatch_mask),
+               timing="native GPU events after quant through independent-queue join")
+    try:
+        for name, reset in selected.items():
+            storage, ready = guarded((72,), torch.int64, case.device)
+            ready.fill_(0x13579)
+            ready[:8].fill_(0 if reset else int(case.counters[0].item()) * 8)
+            quant = build_quant_preshuffle(tokens=tokens, hidden=hidden,
+                reset_ready_chunks=8 if reset else 0,
+                **_quant_shared_options(DEFAULT_TUNING, tokens=tokens, hidden=hidden))
+            dispatch = build_sdma_dispatch(rank=case.rank, world=world, tokens=tokens,
+                hidden=hidden, experts=experts, route_k=topk, offsets=case.arena.layout.offsets,
+                chunk_rows=1024, queues=4, threads=512, stage_rows=128,
+                copy_payload=False, boundary_ready=not reset, dense_chunks=True, warp_comm=True,
+                payload_published=True, scales_published=True, ready_reset_each_dispatch=reset)
+            if not reset:
+                from aiter.ops.flydsl.kernels.uniq_comm.dispatch_sdma import build_completed_dispatch_boundary
+                boundary = build_completed_dispatch_boundary(
+                    rank=case.rank, world=world, flag_offset=case.arena.offset("flags"))
+
+            def quant_body():
+                arguments = (ptr_arg(shared.x), ptr_arg(case.q), ptr_arg(case.scales),
+                             ptr_arg(shared.out["a1"]), ptr_arg(shared.out["s1"]))
+                if reset:
+                    arguments += (ptr_arg(ready),)
+                _run_compiled(quant, *arguments, current_stream_arg())
+
+            def shared_body():
+                shared_components["g1"]()
+                shared_components["g2"]()
+
+            def dispatch_body():
+                _run_compiled(dispatch, ptr_arg(case.q), ptr_arg(case.scales),
+                    ptr_arg(case.ids), ptr_arg(case.weights), case.arena.handle,
+                    ptr_arg(case.counters), ptr_arg(ready), case.sdma.dev_comm.ptr,
+                    ptr_arg(case.sdma.epoch), current_stream_arg())
+                if not reset:
+                    _run_compiled(boundary, case.arena.handle, ptr_arg(case.counters), current_stream_arg())
+
+            quant_body()
+            shared_owner.stream.wait_stream(main)
+            dispatch_owner.stream.wait_stream(main)
+            with torch.cuda.stream(shared_owner.stream):
+                shared_body()
+            with torch.cuda.stream(dispatch_owner.stream):
+                dispatch_body()
+            torch.cuda.synchronize()
+            dist.barrier()
+            graphs = [torch.cuda.CUDAGraph(keep_graph=True) for _ in range(5)]
+            for index, body, stream in ((0, quant_body, capture_main), (1, shared_body, shared_owner.stream),
+                                         (2, dispatch_body, dispatch_owner.stream)):
+                with torch.cuda.graph(graphs[index], stream=stream):
+                    body()
+            for index in (3, 4):
+                with torch.cuda.graph(graphs[index], stream=capture_main):
+                    pass
+            quant_start, quant_end = hip.instrument(graphs[0])
+            pair_end, placeholder = ctypes.c_void_p(), ctypes.c_void_p()
+            hip.call("hipEventCreateWithFlags", ctypes.byref(pair_end), 0)
+            hip.call("hipEventCreateWithFlags", ctypes.byref(placeholder), 2)
+            for index, event in ((3, placeholder), (4, pair_end)):
+                node = ctypes.c_void_p()
+                hip.call("hipGraphAddEventRecordNode", ctypes.byref(node),
+                    ctypes.c_void_p(graphs[index].raw_cuda_graph()), None, 0, event)
+            for graph in graphs[1:]:
+                graph.instantiate()
+            assert len(hip.nodes(ctypes.c_void_p(graphs[2].raw_cuda_graph()))) == (1 if reset else 2)
+            chain = NativeReplayChain(main, shared_owner, dispatch_owner, [dict(graphs=graphs)])
+            samples = []
+
+            def replay():
+                chain.replay()
+                samples.append(hip.elapsed_us(quant_end, pair_end))
+                return case.recv_q
+
+            try:
+                run_perftest(replay, num_warmup=5, num_iters=20,
+                             num_rotate_args=1, use_cuda_event=True)
+                assert len(samples) == 25
+                torch.cuda.synchronize()
+                dist.barrier()
+                hit = case.check_dispatch(name)
+                shared.check_pack(name)
+                err = shared.check(name)
+                duration = sum(samples[5:]) / 20
+                nbytes = (3 * tokens * (hidden * (0.5 + 1 / 32) + topk * 8)
+                          + tokens * hidden * (0.5 + 1 / 32 + 2)
+                          + 3 * hidden * inter * (0.5 + 1 / 32))
+                add_metrics(ret, name, duration, 6 * tokens * hidden * inter, nbytes, err)
+                ret[f"{name} dispatch kernel nodes"] = 1 if reset else 2
+                ret[f"{name} received token rows"] = hit
+                print("READY_RESET_OVERLAP_TIMING", json.dumps(dict(
+                    rank=case.rank, variant=name, samples_us=samples[5:], mean_us=duration)), flush=True)
+                for iteration in range(3):
+                    # Changed IDs and weights expose a stale early metadata COPY.
+                    local = (original_ids % (experts + 1) + iteration + 1) % experts
+                    case.all_ids.copy_(original_ids // (experts + 1) * (experts + 1) + local)
+                    case.all_weights.copy_(original_weights * (iteration + 1) / 4)
+                    case.ids[:, :topk].copy_(case.all_ids[first:last])
+                    case.weights[:, :topk].copy_(case.all_weights[first:last])
+                    epoch_before = int(case.sdma.epoch.item())
+                    metadata_before = int(case.counters[0].item())
+                    chain.replay()
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    assert int(case.sdma.epoch.item()) == epoch_before + 3
+                    expected = 8 if reset else int(case.counters[0].item()) * 8
+                    assert torch.all(ready[:8] == expected).item(), f"{name}: per-replay ready count"
+                    if reset:
+                        assert int(case.counters[0].item()) == metadata_before
+                    assert torch.all(ready[8:] == 0x13579).item(), f"{name}: reserved ready entries"
+                    check_canaries({"ready": storage})
+                    case.check_dispatch(f"{name}: fresh metadata round {iteration}")
+                case.all_ids.copy_(original_ids)
+                case.all_weights.copy_(original_weights)
+                case.ids[:, :topk].copy_(case.all_ids[first:last])
+                case.weights[:, :topk].copy_(case.all_weights[first:last])
+            finally:
+                torch.cuda.synchronize()
+                chain.close()
+                for graph in graphs:
+                    graph.reset()
+                for event in (pair_end, placeholder, quant_start, quant_end):
+                    hip.call("hipEventDestroy", event)
+    finally:
+        torch.cuda.synchronize()
+        shared_owner.close()
+        dispatch_owner.close()
         case.close()
     return ret
 
@@ -1407,7 +1647,7 @@ def main():
     parser.add_argument("--experts", type=int, nargs="+", default=[64])
     parser.add_argument("--topk", type=int, nargs="+", default=[8])
     parser.add_argument("--routing", choices=["uniform", "zipf", "concentrated", "empty"], nargs="+", default=["uniform"])
-    parser.add_argument("--modes", choices=["dispatch", "reduce", "tail", "overlap"], nargs="+", default=["dispatch", "reduce", "tail"])
+    parser.add_argument("--modes", choices=["dispatch", "reduce", "tail", "overlap", "ready_reset_overlap"], nargs="+", default=["dispatch", "reduce", "tail"])
     parser.add_argument("--dispatch-cus", type=int, nargs="+", choices=[128, 160, 192, 224, 256], default=[192])
     parser.add_argument("--shared-cus", type=int, nargs="+", choices=[16, 32, 64, 96, 128], default=[64])
     parser.add_argument("--shared-cluster-m", type=int, nargs="+", choices=[1, 2, 4], default=[4])
@@ -1438,7 +1678,7 @@ def main():
         queues = max((option.get("sdma_queues", 0) for option in selected.values()), default=0)
         if queues:
             prepare_sdma(queues)
-    if "tail" in args.modes:
+    if "tail" in args.modes or "ready_reset_overlap" in args.modes:
         prepare_sdma(4)
     context = Dist()
     try:
@@ -1456,6 +1696,9 @@ def main():
                 elif mode == "tail":
                     rows.append(test_reduce_combine_tail(world, tokens, hidden, experts, topk,
                                                         routing, args.configs))
+                elif mode == "ready_reset_overlap":
+                    rows.append(test_dispatch_ready_reset_overlap(
+                        world, tokens, hidden, inter, experts, topk, routing, args.configs))
                 else:
                     for cus, cm, cn, tile, workers, mask_layout, geometry, g2_cluster in itertools.product(
                             args.shared_cus, args.shared_cluster_m, args.shared_cluster_n,

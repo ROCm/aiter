@@ -25,11 +25,12 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled, current_stream_arg, ptr_arg,
 )
 from aiter.ops.flydsl.uniq_moe_gfx1250 import (
-    DEFAULT_TUNING, _MaskedStream, build_flat_preshuffle, build_kernels, build_preshuffle,
+    DEFAULT_TUNING, _MaskedStream, _quant_shared_options, build_flat_preshuffle, build_kernels, build_preshuffle,
     build_route_preshuffle, role_cu_masks,
 )
 from aiter.ops.flydsl.uniq_grouped_gemm_mxfp4 import flydsl_grouped_gemm_a8w4_masked
 from aiter.ops.flydsl.kernels.uniq_comm.quant_preshuffle import build_quant_preshuffle
+from aiter.ops.flydsl.kernels.uniq_comm.combine_routed import build_routed_combine
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
 from op_tests.multigpu_tests.bench_mega_moe import (
@@ -40,6 +41,7 @@ from op_tests.multigpu_tests.bench_mega_moe import (
 SUPPORTED_GFX = ["gfx1250"]
 CANARY_BYTES = 256
 COMBINE_BACKEND_FACTORY = None
+ROUTED_COMBINE_BACKEND_FACTORY = None
 ROUTE_CONFIGS = {
     "current_default": dict(
         chunk_size=DEFAULT_TUNING.route_chunk,
@@ -221,61 +223,15 @@ def check_canaries(storages):
 
 
 def timed(fn, stream=None):
-    print("MATERIALIZE", getattr(fn, "__name__", "candidate"), flush=True)
-    fn()  # Materialize compiled handles before entering capture.
-    torch.cuda.synchronize()
-    print("CAPTURE_READY", flush=True)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        result = fn()
-
-    def replay():
-        graph.replay()
-        return result
-
-    # run_perftest's event path returns before its testGraph branch. Capture
-    # the production subgraph here; the timing events remain outside capture.
-    return run_perftest(replay, num_warmup=5, num_iters=20,
-                        num_rotate_args=1, use_cuda_event=True)
+    """GPU events inside the graph avoid CPU launch gaps for short kernels."""
+    from op_tests.uniq_gpu_timing import timed_native
+    return timed_native(fn, stream=stream)
 
 
 def timed_component(body, completion):
-    """Time one graph while preserving the untimed epoch/completion boundary.
-
-    SDMA ready counters must advance on every replay, even with fixed input.
-    Completion runs after the component's end event on the same stream. The
-    normal perftest driver controls warmup, iteration count and synchronization.
-    """
-    body()
-    completion()
-    torch.cuda.synchronize()
-    graphs = []
-    for callback in (body, completion):
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            result = callback()
-        graphs.append(graph)
-    starts = [torch.cuda.Event(enable_timing=True) for _ in range(25)]
-    ends = [torch.cuda.Event(enable_timing=True) for _ in range(25)]
-    sample = 0
-
-    def replay():
-        nonlocal sample
-        starts[sample].record()
-        graphs[0].replay()
-        ends[sample].record()
-        graphs[1].replay()
-        sample += 1
-        return result
-
-    output, _ = run_perftest(replay, num_warmup=5, num_iters=20,
-                             num_rotate_args=1, use_cuda_event=True)
-    torch.cuda.synchronize()
-    assert sample == 25
-    us = sum(start.elapsed_time(end) for start, end in zip(starts[5:], ends[5:])) * 1000 / 20
-    for graph in graphs:
-        graph.reset()
-    return output, us
+    """Time one communication body; preserve its untimed completion/epoch."""
+    from op_tests.uniq_gpu_timing import timed_native
+    return timed_native(body, completion=completion)
 
 
 def timed_with_producer(producer, body):
@@ -399,8 +355,7 @@ def test_reuse_final_combine(world, tokens, hidden, configs):
 @benchmark()
 def test_routed_final_combine(world, tokens, hidden, experts, topk, routing, configs):
     """Real origin routing determines which rank's BF16 partial can be zero."""
-    module = __import__(build_kernels.__module__, fromlist=["build_routed_combine"])
-    factory = module.build_routed_combine
+    factory = build_routed_combine
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(0)
     pstore, partials = guarded((world, tokens, hidden), torch.bfloat16, device)
@@ -419,36 +374,36 @@ def test_routed_final_combine(world, tokens, hidden, experts, topk, routing, con
     ref = run_torch_combine(partials, shared)
     counters = torch.zeros(3, dtype=torch.int64, device=device)
     choices = {
+        "production": dict(rows=DEFAULT_TUNING.combine_routed_rows,
+                           chunk_h=DEFAULT_TUNING.combine_routed_h),
         "routed_m4h1024": dict(rows=4, chunk_h=1024),
         "routed_m8h1024": dict(rows=8, chunk_h=1024),
         "routed_m4h1792": dict(rows=4, chunk_h=1792),
     }
+    if ROUTED_COMBINE_BACKEND_FACTORY is not None:
+        choices.update(ROUTED_COMBINE_BACKEND_FACTORY(
+            world, tokens, hidden, partials, shared, output, counters, ids))
     selected = select_candidates(choices, configs)
-    baseline = module.build_split_issue_combine(world=world, tokens=tokens,
-                                                hidden=hidden, split=2)
-
-    def baseline_run():
-        _run_compiled(baseline, ptr_arg(partials), ptr_arg(shared), ptr_arg(output),
-                      0, ptr_arg(counters), current_stream_arg())
-        return output
-
     ret = {"gfx": get_gfx_runtime(), "nonzero_peer_rows": int(present.sum().item())}
-    out, us = timed(baseline_run)
-    err = exact(ref, out, "routed combine: dense control")
-    add_metrics(ret, "production", us, world * tokens * hidden,
-                (world + 2) * tokens * hidden * 2, err)
     for name, options in selected.items():
-        exe = factory(world=world, tokens=tokens, hidden=hidden, experts=experts,
-                      route_k=topk, skip_empty=True, **options)
+        if callable(options):
+            run = options
+            poison_absent = getattr(run, "skip_empty", True)
+        else:
+            kernel_options = dict(options)
+            poison_absent = kernel_options.pop("skip_empty", True)
+            exe = factory(world=world, tokens=tokens, hidden=hidden, experts=experts,
+                          route_k=topk, skip_empty=poison_absent, advance_epoch=False, **kernel_options)
 
-        def run():
-            _run_compiled(exe, ptr_arg(partials), ptr_arg(shared), ptr_arg(output),
-                          ptr_arg(counters), ptr_arg(ids), current_stream_arg())
-            return output
+            def run():
+                _run_compiled(exe, ptr_arg(partials), ptr_arg(shared), ptr_arg(output),
+                              ptr_arg(counters), ptr_arg(ids), current_stream_arg())
+                return output
 
         # Poison every absent contribution. Reading a missing plane or the
         # shared metadata column cannot silently pass this exact comparison.
-        partials.masked_fill_(~present[..., None], float("nan"))
+        if poison_absent:
+            partials.masked_fill_(~present[..., None], float("nan"))
         output.fill_(float("nan"))
         run()
         exact(ref, output, f"{name}: poisoned absent peer planes")
@@ -548,6 +503,7 @@ class SharedCase:
         x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device)
         x[0].zero_()
         x[-1].mul_(4)
+        self.x = x
         self.q, self.qs = run_torch_quant(x)
         w1 = torch.randn((1, 2 * inter, hidden), dtype=torch.bfloat16, device=device) / 10
         w2 = torch.randn((1, hidden, inter), dtype=torch.bfloat16, device=device) / 10
@@ -775,16 +731,35 @@ def test_route_preshuffle(world, tokens, hidden, experts, topk, owner, routing, 
     parts = components if components is not None else ["chain"]
     if set(parts) - {"bucket", "pack", "chain"}:
         raise ValueError(f"Unknown receive-route components: {parts}")
+    paired_pack = None
+    if "pack" in parts and len(candidates) > 1 and all(hasattr(fn, "components") for fn in candidates.values()):
+        # Both kernels are checked before their grouped timing. Large independent
+        # torch references stay outside the alternating candidate samples.
+        from op_tests.uniq_gpu_timing import timed_native_group
+        for name, fn in candidates.items():
+            fn()
+            torch.cuda.synchronize()
+            case.check(name + " pre-timing")
+        paired_pack = timed_native_group(
+            {name: fn.components["pack"] for name, fn in candidates.items()},
+            {name: fn.components["bucket"] for name, fn in candidates.items()})
     for name, fn in candidates.items():
         for part in parts:
             if part != "chain" and not hasattr(fn, "components"):
                 aiter.logger.warning("Skipping %s %s: unfused control has no two-kernel boundary", name, part)
                 continue
             callback = fn if part == "chain" else fn.components[part]
-            if part == "pack":
+            if part == "pack" and paired_pack is not None:
+                _, us = paired_pack[name]
+                # Recheck this candidate's own output after all timed samples.
+                fn.components["pack"]()
+                torch.cuda.synchronize()
+            elif part == "pack":
                 fn.components["bucket"]()
                 torch.cuda.synchronize()
-            _, us = timed(callback)
+                _, us = timed(callback)
+            else:
+                _, us = timed(callback)
             if part == "bucket":
                 # Prefix/payload construction validates the bucket output but
                 # stays outside this component's measured graph.
@@ -837,6 +812,84 @@ def test_origin_quant(tokens, hidden, configs):
         exact(ref_s, s, f"{name}: origin E8M0 scales")
         check_canaries({"q": qs, "scales": ss})
         add_metrics(ret, name, us, 0, tokens * hidden * (2 + 0.5 + 1 / 32), err)
+    return ret
+
+
+@benchmark()
+def test_origin_quant_ready_reset(tokens, hidden, configs):
+    """Time the accepted dual-layout quant including its 64-byte ready reset."""
+    from op_tests.uniq_gpu_timing import timed_native_group
+
+    if (tokens, hidden) != (8192, 7168):
+        raise ValueError("Ready-reset regression uses the production T8192/H7168 profile")
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(0)
+    x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device)
+    x[0].zero_()
+    x[-1].mul_(256)
+    ref_q, ref_s = run_torch_quant(x)
+    reference = dict(q=ref_q, s=ref_s,
+        apre=ref_q.reshape(tokens // 16, 16, hidden // 32, 16).transpose(1, 2).contiguous().flatten(),
+        apre_s=ref_s.reshape(tokens // 128, 128, hidden // 128, 4).transpose(1, 2).contiguous().flatten())
+    storage, out = {}, {}
+    for name, shape in (("q", (tokens, hidden // 2)), ("s", (tokens, hidden // 32)),
+                        ("apre", (tokens * hidden // 2,)), ("apre_s", (tokens * hidden // 32,))):
+        storage[name], out[name] = guarded(shape, torch.uint8, device)
+    storage["ready"], ready = guarded((72,), torch.int64, device)
+    ready.fill_(0x13579)
+    options = _quant_shared_options(DEFAULT_TUNING, tokens=tokens, hidden=hidden)
+    selected = select_candidates({"legacy": 0, "reset": 8}, configs)
+    callbacks = {}
+    for name, chunks in selected.items():
+        exe = build_quant_preshuffle(tokens=tokens, hidden=hidden,
+                                    reset_ready_chunks=chunks, **options)
+        arguments = tuple(ptr_arg(out[key]) for key in ("q", "s", "apre", "apre_s"))
+        if chunks:
+            arguments += (ptr_arg(ready),)
+
+        def run(executable=exe, launch_args=arguments):
+            _run_compiled(executable, ptr_arg(x), *launch_args, current_stream_arg())
+            return out["q"]
+
+        callbacks[name] = run
+        for initial in (8, 16, 123):
+            ready[:8].fill_(initial)
+            run()
+            torch.cuda.synchronize()
+            expected = torch.zeros_like(ready[:8]) if chunks else torch.full_like(ready[:8], initial)
+            assert torch.equal(ready[:8], expected), f"{name}: ready prefix"
+            assert torch.all(ready[8:] == 0x13579).item(), f"{name}: reserved ready entries"
+            for field in out:
+                exact(reference[field].flatten(), out[field].flatten(), f"{name}: {field}")
+            check_canaries(storage)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        for initial in (8, 16, 123):
+            ready[:8].fill_(initial)
+            graph.replay()
+            torch.cuda.synchronize()
+            expected = torch.zeros_like(ready[:8]) if chunks else torch.full_like(ready[:8], initial)
+            assert torch.equal(ready[:8], expected), f"{name}: replay ready prefix"
+            assert torch.all(ready[8:] == 0x13579).item(), f"{name}: replay reserved entries"
+        graph.reset()
+
+    # The regression above poisons before each replay. Timing contains only
+    # the quant kernel, including all of its ready stores in the reset variant.
+    measurements = timed_native_group(callbacks)
+    ret = {"gfx": get_gfx_runtime(), "ready_reset_bytes": 64, "reserved_entries": 64}
+    for name, (_, duration) in measurements.items():
+        callbacks[name]()
+        torch.cuda.synchronize()
+        if name == "reset":
+            assert torch.count_nonzero(ready[:8]).item() == 0
+        assert torch.all(ready[8:] == 0x13579).item()
+        for field in out:
+            exact(reference[field].flatten(), out[field].flatten(), f"{name}: captured {field}")
+        check_canaries(storage)
+        add_metrics(ret, name, duration, 0, tokens * hidden * (2 + 2 * (0.5 + 1 / 32))
+                    + (64 if name == "reset" else 0), 0)
     return ret
 
 
@@ -1548,7 +1601,7 @@ def main():
     parser.add_argument("--topk", type=int, nargs="+", default=[8])
     parser.add_argument("--rank", type=int, nargs="+", default=[0], help="receive ownership rank")
     parser.add_argument("--routing", choices=["uniform", "zipf", "concentrated", "empty"], nargs="+", default=["uniform"])
-    parser.add_argument("--modes", choices=["route", "quant", "quant_pack", "combine", "combine_reuse", "combine_routed", "shared"], nargs="+", default=["route", "quant", "quant_pack", "combine", "shared"])
+    parser.add_argument("--modes", choices=["route", "quant", "quant_pack", "quant_ready_reset", "combine", "combine_reuse", "combine_routed", "shared"], nargs="+", default=["route", "quant", "quant_pack", "combine", "shared"])
     parser.add_argument("--shared-cus", type=int, nargs="+", default=[64],
                         choices=[16, 32, 64, 96, 128, 192, 256])
     parser.add_argument("--configs", nargs="+", default=None, help="candidate names to sweep")
@@ -1569,6 +1622,9 @@ def main():
         elif mode == "quant_pack":
             for (tokens, hidden, _), cus in itertools.product(args.mnk, args.shared_cus):
                 rows.append(test_origin_quant_pack(tokens, hidden, cus, args.configs))
+        elif mode == "quant_ready_reset":
+            for tokens, hidden, _ in args.mnk:
+                rows.append(test_origin_quant_ready_reset(tokens, hidden, args.configs))
         elif mode == "combine":
             for world, (tokens, hidden, _) in itertools.product(args.batch, args.mnk):
                 rows.append(test_final_combine(world, tokens, hidden, args.configs))

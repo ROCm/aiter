@@ -17,7 +17,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 
 def build_sdma_dispatch(*, rank, world, tokens, hidden, experts, route_k,
                         offsets, chunk_rows=1024, queues=4, threads=256,
-                        copy_payload=True, stage_rows=16, boundary_ready=False, dense_chunks=False, warp_comm=False, stage_prefetch=0, payload_published=False, scales_published=False, metadata_vector=1, paired_signal_phases=False):
+                        copy_payload=True, stage_rows=16, boundary_ready=False, dense_chunks=False, warp_comm=False, stage_prefetch=0, payload_published=False, scales_published=False, metadata_vector=1, paired_signal_phases=False, ready_reset_each_dispatch=False):
     """Pack metadata once, then send each live token chunk once per peer.
 
     The receive ABI remains [origin, token], with contiguous payload/scales
@@ -46,8 +46,10 @@ def build_sdma_dispatch(*, rank, world, tokens, hidden, experts, route_k,
     stage_rows = min(stage_rows, tokens)
     if chunk_rows < tokens and chunk_rows % stage_rows:
         raise ValueError("COPY chunks must align to staging tiles")
-    if warp_comm and (queues != 4 or not boundary_ready or not dense_chunks):
-        raise ValueError("Peer-wave dispatch requires Q4, dense chunks and a separate boundary")
+    if warp_comm and (queues != 4 or not dense_chunks or not (boundary_ready or ready_reset_each_dispatch)):
+        raise ValueError("Peer-wave dispatch requires Q4, dense chunks and a boundary or ready reset")
+    if ready_reset_each_dispatch and paired_signal_phases:
+        raise ValueError("Ready reset requires independent SDMA completion phases")
     if payload_published and (copy_payload or not warp_comm):
         raise ValueError('Published origin ABI requires no payload staging and peer roles')
     if scales_published and not payload_published:
@@ -74,6 +76,7 @@ def build_sdma_dispatch(*, rank, world, tokens, hidden, experts, route_k,
 
     name += f"_meta_v{metadata_vector}"
     name += "_phasepair" if paired_signal_phases else ""
+    name += "_readyreset" if ready_reset_each_dispatch else ""
 
     @flyc.kernel(name=name, known_block_size=(threads, 1, 1))
     def kernel(q: fx.Pointer, scales: fx.Pointer, ids: fx.Pointer,
@@ -85,7 +88,10 @@ def build_sdma_dispatch(*, rank, world, tokens, hidden, experts, route_k,
         masks = storage.masks.peek()
         epoch_lds = storage.epoch.peek()
         window = cco.Window(arena)
-        epoch = fx.Int64(load(view(counters, fx.Int64), 0, fx.Int64)) + fx.Int64(1)
+        if const_expr(ready_reset_each_dispatch):
+            epoch = fx.Int64(0)
+        else:
+            epoch = fx.Int64(load(view(counters, fx.Int64), 0, fx.Int64)) + fx.Int64(1)
         local_ready = buf_base_i64(ready)
         if fx.block_idx.x < comm_blocks:
             if tid == 0:
@@ -130,9 +136,10 @@ def build_sdma_dispatch(*, rank, world, tokens, hidden, experts, route_k,
                         first = chunk * chunk_rows
                         last = fx.min(first + chunk_rows, fx.Int32(tokens))
                         producers = (last - first + stage_rows - 1) // stage_rows
+                        threshold = fx.Int64(producers) if const_expr(ready_reset_each_dispatch) else epoch * fx.Int64(producers)
                         if lane == 0:
                             comm.spin_until_ge_i64(local_ready + fx.Int64(chunk) * 8,
-                                                  epoch * fx.Int64(producers))
+                                                  threshold)
                         comm.fence_agent_acquire()
                         if const_expr(not payload_published):
                             lo = first + (last - first) * wave // queues
@@ -165,8 +172,9 @@ def build_sdma_dispatch(*, rank, world, tokens, hidden, experts, route_k,
                         last = fx.min(first + chunk_rows, fx.Int32(tokens))
                         address = local_ready + fx.Int64(chunk) * 8
                         producers = (last - first + stage_rows - 1) // stage_rows
+                        threshold = fx.Int64(producers) if const_expr(ready_reset_each_dispatch) else epoch * fx.Int64(producers)
                         if lane == 0:
-                            comm.spin_until_ge_i64(address, epoch * fx.Int64(producers))
+                            comm.spin_until_ge_i64(address, threshold)
                             comm.fence_agent_acquire()
                         if const_expr(dense_chunks):
                             # One contiguous COPY per token/peer stripe is still
@@ -225,7 +233,7 @@ def build_sdma_dispatch(*, rank, world, tokens, hidden, experts, route_k,
                         sdma.wait_signal(wave, lane, phase)
                     comm.fence_system_acquire()
             fx.gpu.barrier()
-            if const_expr(not boundary_ready):
+            if const_expr(not boundary_ready and not ready_reset_each_dispatch):
                 if tid == 0:
                     store(view(counters, fx.Int64), 0, epoch, fx.Int64)
                     comm.waitcnt_stores()

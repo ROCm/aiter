@@ -52,15 +52,15 @@ def _pk_max_raw(left, right, cross_halves=False):
 
 
 @flyc.jit
-def _raw_roundup_scale(values, branchless: fx.Constexpr[bool] = False):
+def _raw_roundup_scale_reference(values, branchless: fx.Constexpr[bool] = False):
     words = values.bitcast(fx.Int32)
     absolute = [words[i] & fx.Int32(0x7FFF7FFF) for i in range(4)]
     first = _pk_max_raw(absolute[0], absolute[1])
     second = _pk_max_raw(absolute[2], absolute[3])
     maximum = _pk_max_raw(first, second)
-    maximum = _pk_max_raw(maximum, maximum, True)
     maximum = _pk_max_raw(maximum, maximum.shuffle_xor(1, 32))
     maximum = _pk_max_raw(maximum, maximum.shuffle_xor(2, 32))
+    maximum = _pk_max_raw(maximum, maximum, True)
     biased = (maximum >> 23) & fx.Int32(255)
     fraction = maximum & fx.Int32(127)
     # For normal BF16 with exponent >= 4, ceil_pow2(amax / 6) is
@@ -83,24 +83,126 @@ def _raw_roundup_scale(values, branchless: fx.Constexpr[bool] = False):
     return exponent
 
 
-def build_quant_preshuffle(*, tokens, hidden, threads=256, unroll=False, tile_h=0, swizzle_lds=False, packed_amax=False, input_prefetch=0, tile_rows=16, raw_scale=False, data_cpol=False, input_tdm=False, scale_xor=False, q_vector=False, output_tdm=False, wave_input=False, input_fragment_h=0, input_fragment_buffers=1, input_reuse_wave_rows=False, branchless_scale=False, dispatch_system_stores=False, apre_scale_cpol=0, dispatch_store_cpol=0):
+
+def _pk_uint_max(left, right, cross=False):
+    # FlyDSL 0.5 has no packed U16 maximum atom. CDNA5 ISA 7.7 defines
+    # V_PK_MAX_U16 and OPSEL. Positive finite BF16 bits are monotonic U16.
+    opcode = "v_pk_max_u16 $0, $1, $2"
+    if cross:
+        opcode += " op_sel:[0,1] op_sel_hi:[0,1]"
+    return fx.Int32(llvm.inline_asm(fx.Int32.ir_type,
+        [left.ir_value(),right.ir_value()],opcode,"=v,v,v",has_side_effects=False))
+
+
+def _pk_uint_max3(a,b,c):
+    # CDNA5 ISA 7.7 has packed ternary U16 maximum; the typed DSL has no atom.
+    return fx.Int32(llvm.inline_asm(fx.Int32.ir_type,
+        [a.ir_value(),b.ir_value(),c.ir_value()],
+        "v_pk_max3_u16 $0, $1, $2, $3","=v,v,v,v",has_side_effects=False))
+
+
+def _uint_dpp1(value):
+    # The stable shuffle lowers separately. ISA 7.9 permits the VOP2 U32
+    # maximum to consume DPP quad operands in the same instruction.
+    return fx.Int32(llvm.inline_asm(fx.Int32.ir_type,[value.ir_value()],
+        "v_max_u32 $0, $1, $1 quad_perm:[1,0,3,2]","=v,v",has_side_effects=False))
+
+
+def _uint_dpp2(value):
+    return fx.Int32(llvm.inline_asm(fx.Int32.ir_type,[value.ir_value()],
+        "v_max_u32 $0, $1, $1 quad_perm:[2,3,0,1]","=v,v",has_side_effects=False))
+
+
+@flyc.jit
+def _raw_roundup_scale(values, branchless: fx.Constexpr[bool] = False):
+    words=values.bitcast(fx.Int32)
+    absolute=[words[i]&fx.Int32(0x7FFF7FFF) for i in range(4)]
+    maximum=_pk_uint_max(_pk_uint_max3(absolute[0],absolute[1],absolute[2]),absolute[3])
+    maximum=_pk_uint_max(maximum,maximum,True)
+    maximum=_uint_dpp2(_uint_dpp1(maximum))
+    biased=(maximum>>23)&fx.Int32(255)
+    fraction=maximum&fx.Int32(127)
+    exponent=biased-fx.Int32(2)+fx.Int32(fraction>fx.Int32(64))
+    exact_f32=(maximum&fx.Int32(0xFFFF0000)).bitcast(fx.Float32)
+    if biased<fx.Int32(4):
+        exponent=fx.Int32(emit_mx_e8m0_scale(exact_f32,dtype=MxDtypeInt.FP4_E2M1))
+    if biased==fx.Int32(255):
+        exponent=fx.Int32(255)
+        if fraction!=fx.Int32(0):
+            # Unsigned max makes any NaN visible. All four lanes in this
+            # original MX32 quad take the fallback, preserving numeric-over-
+            # NaN and all-NaN semantics of the frozen independent oracle.
+            exponent=_raw_roundup_scale_reference(values,branchless)
+    return exponent
+
+
+
+# uc225: accepted only for the existing defer_scale_output profile.
+@flyc.jit
+def _raw_roundup_scale_accepted(values, branchless: fx.Constexpr[bool] = False):
+    words=values.bitcast(fx.Int32)
+    absolute=[words[i]&fx.Int32(0x7FFF7FFF) for i in range(4)]
+    maximum=_pk_uint_max(_pk_uint_max3(absolute[0],absolute[1],absolute[2]),absolute[3])
+    maximum=_pk_uint_max(maximum,maximum,True)
+    maximum=_uint_dpp2(_uint_dpp1(maximum))
+    # The maximum is duplicated into both BF16 halves. For finite
+    # normal B, floor((B-193)/128) equals exponent-2+(fraction>64).
+    # Subtracting only the high-half bias cannot borrow from the low half.
+    exponent=(maximum-fx.Int32(0x00C10000))>>23
+    exact_f32=(maximum&fx.Int32(0xFFFF0000)).bitcast(fx.Float32)
+    # Normal finite MX32 groups avoid both exceptional subpaths.
+    if (maximum<fx.Int32(0x02000000)) | (maximum>=fx.Int32(0x7F800000)):
+        if maximum<fx.Int32(0x02000000):
+            exponent=fx.Int32(emit_mx_e8m0_scale(exact_f32,dtype=MxDtypeInt.FP4_E2M1))
+        if maximum>=fx.Int32(0x7F800000):
+            fraction=maximum&fx.Int32(127)
+            exponent=fx.Int32(255)
+            if fraction!=fx.Int32(0):
+                # Unsigned max makes any NaN visible. All four lanes in this
+                # original MX32 quad take the fallback, preserving numeric-over-
+                # NaN and all-NaN semantics of the frozen independent oracle.
+                exponent=_raw_roundup_scale_reference(values,branchless)
+    return exponent
+
+
+
+def _pack_scale_quad(value):
+    # The stable XOR shuffle followed by OR uses separate instructions.
+    # CDNA5 Shader Guide 4.6.9 DPP_ROW_XMASK maps each 16-lane row by XOR.
+    # All source lanes participate before the batched scale-store predicate.
+    value = fx.Int32(llvm.inline_asm(fx.Int32.ir_type, [value.ir_value()],
+        "v_or_b32 $0, $1, $1 row_xmask:4", "=v,v", has_side_effects=False))
+    return fx.Int32(llvm.inline_asm(fx.Int32.ir_type, [value.ir_value()],
+        "v_or_b32 $0, $1, $1 row_xmask:8", "=v,v", has_side_effects=False))
+
+
+
+def build_quant_preshuffle(*, tokens, hidden, threads=256, unroll=False, tile_h=0, swizzle_lds=False, packed_amax=False, input_prefetch=0, tile_rows=16, raw_scale=False, data_cpol=False, input_tdm=False, scale_xor=False, q_vector=False, output_tdm=False, wave_input=False, input_fragment_h=0, input_fragment_buffers=1, input_reuse_wave_rows=False, branchless_scale=False, dispatch_system_stores=False, apre_scale_cpol=0, dispatch_store_cpol=0, reset_ready_chunks=0):
     """Write row-major dispatch rows and the frozen shared GEMM's M16/M128 ABI.
 
     Both outputs use the same quantized word and E8M0 exponent. There is no
     second load of the row-major payload, and no shared-FFN pack launch.
+    The optional ready pointer belongs to the preceding dispatch completion
+    boundary: the caller must finish the old dispatch before this quant runs.
     """
+    if not isinstance(reset_ready_chunks, int) or not 0 <= reset_ready_chunks <= threads:
+        raise ValueError("Ready reset must fit within the first quant workgroup")
     if tile_h:
         return build_tiled_quant_preshuffle(tokens=tokens, hidden=hidden, threads=threads,
-                                            tile_h=tile_h, unroll=unroll, swizzle_lds=swizzle_lds, packed_amax=packed_amax, input_prefetch=input_prefetch, tile_rows=tile_rows, raw_scale=raw_scale, data_cpol=data_cpol, input_tdm=input_tdm, scale_xor=scale_xor, q_vector=q_vector, output_tdm=output_tdm, wave_input=wave_input, input_fragment_h=input_fragment_h, input_fragment_buffers=input_fragment_buffers, input_reuse_wave_rows=input_reuse_wave_rows, branchless_scale=branchless_scale, dispatch_system_stores=dispatch_system_stores, apre_scale_cpol=apre_scale_cpol, dispatch_store_cpol=dispatch_store_cpol)
+                                            tile_h=tile_h, unroll=unroll, swizzle_lds=swizzle_lds, packed_amax=packed_amax, input_prefetch=input_prefetch, tile_rows=tile_rows, raw_scale=raw_scale, data_cpol=data_cpol, input_tdm=input_tdm, scale_xor=scale_xor, q_vector=q_vector, output_tdm=output_tdm, wave_input=wave_input, input_fragment_h=input_fragment_h, input_fragment_buffers=input_fragment_buffers, input_reuse_wave_rows=input_reuse_wave_rows, branchless_scale=branchless_scale, dispatch_system_stores=dispatch_system_stores, apre_scale_cpol=apre_scale_cpol, dispatch_store_cpol=dispatch_store_cpol, reset_ready_chunks=reset_ready_chunks)
     if tokens % 128 or hidden % 256 or threads not in (128, 256, 512, 1024):
         raise ValueError("dual-layout quant requires T128, H256 and 128/256/512 threads")
     waves = threads // 32
     payload_words, scale_bytes = hidden // 8, hidden // 32
 
-    @flyc.kernel(name="uniq_origin_quant_shared_preshuffle",
+    ready_tag = f"_resetready{reset_ready_chunks}" if reset_ready_chunks else ""
+    @flyc.kernel(name="uniq_origin_quant_shared_preshuffle" + ready_tag,
                  known_block_size=(threads, 1, 1))
     def kernel(x: fx.Pointer, q: fx.Pointer, scales: fx.Pointer,
-               shared_q: fx.Pointer, shared_scales: fx.Pointer):
+               shared_q: fx.Pointer, shared_scales: fx.Pointer, dispatch_ready: fx.Pointer):
+        if const_expr(reset_ready_chunks):
+            if (fx.block_idx.x == 0) & (fx.thread_idx.x < reset_ready_chunks):
+                store(view(dispatch_ready, fx.Int64), fx.thread_idx.x, fx.Int64(0), fx.Int64)
         tid = fx.thread_idx.x
         row = fx.block_idx.x * waves + tid // 32
         lane = tid % 32
@@ -134,17 +236,29 @@ def build_quant_preshuffle(*, tokens, hidden, threads=256, unroll=False, tile_h=
                                   + row % 128) * 4 + (col % 128) // 32
                     store(asc, apre_scale, fx.Uint8(exponent), fx.Uint8)
 
-    @flyc.jit
-    def run(x: fx.Pointer, q: fx.Pointer, scales: fx.Pointer,
-            shared_q: fx.Pointer, shared_scales: fx.Pointer, stream: fx.Stream):
-        kernel(x, q, scales, shared_q, shared_scales).launch(
-            grid=((tokens + waves - 1) // waves,), block=(threads,), stream=stream)
+    if reset_ready_chunks:
+        @flyc.jit
+        def run(x: fx.Pointer, q: fx.Pointer, scales: fx.Pointer,
+                shared_q: fx.Pointer, shared_scales: fx.Pointer,
+                dispatch_ready: fx.Pointer, stream: fx.Stream):
+            kernel(x, q, scales, shared_q, shared_scales, dispatch_ready).launch(
+                grid=((tokens + waves - 1) // waves,), block=(threads,), stream=stream)
+    else:
+        @flyc.jit
+        def run(x: fx.Pointer, q: fx.Pointer, scales: fx.Pointer,
+                shared_q: fx.Pointer, shared_scales: fx.Pointer, stream: fx.Stream):
+            # Keep the public legacy ABI. This constexpr variant never reads
+            # the private placeholder argument as a ready pointer.
+            kernel(x, q, scales, shared_q, shared_scales, q).launch(
+                grid=((tokens + waves - 1) // waves,), block=(threads,), stream=stream)
 
     return run
 
 
-def build_tiled_quant_preshuffle(*, tokens, hidden, threads=256, tile_h=1024, unroll=False, swizzle_lds=False, packed_amax=False, input_prefetch=0, tile_rows=16, raw_scale=False, data_cpol=False, input_tdm=False, scale_xor=False, q_vector=False, output_tdm=False, wave_input=False, input_fragment_h=0, input_fragment_buffers=1, input_reuse_wave_rows=False, branchless_scale=False, dispatch_system_stores=False, apre_scale_cpol=0, dispatch_store_cpol=0):
+def build_tiled_quant_preshuffle(*, tokens, hidden, threads=256, tile_h=1024, unroll=False, swizzle_lds=False, packed_amax=False, input_prefetch=0, tile_rows=16, raw_scale=False, data_cpol=False, input_tdm=False, scale_xor=False, q_vector=False, output_tdm=False, wave_input=False, input_fragment_h=0, input_fragment_buffers=1, input_reuse_wave_rows=False, branchless_scale=False, dispatch_system_stores=False, apre_scale_cpol=0, dispatch_store_cpol=0, reset_ready_chunks=0):
     """Use a small LDS transpose to coalesce the additional shared-APRE stores."""
+    if not isinstance(reset_ready_chunks, int) or not 0 <= reset_ready_chunks <= threads:
+        raise ValueError("Ready reset must fit within the first quant workgroup")
     if (tokens % 128 or hidden % tile_h or tile_h % 256
             or threads not in (128, 256, 512, 1024)):
         raise ValueError("tiled dual-layout quant requires T128 and aligned H256 tiles")
@@ -161,11 +275,27 @@ def build_tiled_quant_preshuffle(*, tokens, hidden, threads=256, tile_h=1024, un
     waves, h_tiles = threads // 32, hidden // tile_h
     payload_words, scale_words = tile_rows * tile_h // 8, tile_rows * tile_h // 128
 
-    @flyc.kernel(name=f"uniq_quant_shared_preshuffle_lds_h{tile_h}_m{tile_rows}p{input_prefetch}_tdmin{int(input_tdm)}",
+    # uc222: three paired isolated rounds accepted batched scale stores.
+    # Keep all shuffles at full EXEC; only publication shares one predicate.
+    defer_scale_output = (tokens == 8192 and hidden == 7168 and threads == 512
+        and tile_h == 3584 and tile_rows == 16 and input_prefetch == 7
+        and unroll and swizzle_lds and raw_scale and data_cpol and scale_xor
+        and not input_tdm and not q_vector and not output_tdm
+        and not branchless_scale and dispatch_system_stores
+        and dispatch_store_cpol == 24 and apre_scale_cpol == 0)
+
+    ready_tag = f"_resetready{reset_ready_chunks}" if reset_ready_chunks else ""
+    @flyc.kernel(name=f"uniq_quant_shared_preshuffle_lds_h{tile_h}_m{tile_rows}p{input_prefetch}_tdmin{int(input_tdm)}" + ready_tag,
                  known_block_size=(threads, 1, 1))
     def kernel(x: fx.Pointer, q: fx.Pointer, scales: fx.Pointer,
-               shared_q: fx.Pointer, shared_scales: fx.Pointer):
+               shared_q: fx.Pointer, shared_scales: fx.Pointer, dispatch_ready: fx.Pointer):
         tid = fx.thread_idx.x
+        if const_expr(reset_ready_chunks):
+            # Only this WG writes ready. Kernel completion and the existing
+            # quant-done event precede every dispatch producer/comm role.
+            # The common quant barriers remain outside this thread predicate.
+            if (fx.block_idx.x == 0) & (tid < reset_ready_chunks):
+                store(view(dispatch_ready, fx.Int64), tid, fx.Int64(0), fx.Int64)
         wave, lane = tid // 32, tid % 32
         m_group, h_tile = fx.block_idx.x // h_tiles, fx.block_idx.x % h_tiles
         xb = view(x, fx.BFloat16, unit_elems=8, unit_stride=1)
@@ -255,61 +385,143 @@ def build_tiled_quant_preshuffle(*, tokens, hidden, threads=256, tile_h=1024, un
                     else:
                         fragments.append(load(xb, row * hidden + h_tile * tile_h + within,
                                               fx.BFloat16, 8, cache_modifier=22 if data_cpol else 0))
-                for part in range_constexpr(max(input_prefetch, 1)):
-                    within_col = (group * max(input_prefetch, 1) + part) * 256 + lane * 8
-                    col = h_tile * tile_h + within_col
-                    values = fragments[part]
-                    if const_expr(raw_scale):
-                        exponent = _raw_roundup_scale(values, branchless_scale)
-                    else:
-                        if const_expr(packed_amax):
-                            amax = _packed_amax_bf16(values)
+                if const_expr(defer_scale_output):
+                    output_exponents = []
+                    for part in range_constexpr(max(input_prefetch, 1)):
+                        within_col = (group * max(input_prefetch, 1) + part) * 256 + lane * 8
+                        col = h_tile * tile_h + within_col
+                        values = fragments[part]
+                        if const_expr(raw_scale):
+                            exponent = _raw_roundup_scale_accepted(values, branchless_scale)
                         else:
-                            vals = values.to(fx.Float32)
-                            amax = abs(vals[0])
-                            for item in range_constexpr(1, 8):
-                                amax = fx.maxnumf(amax, abs(vals[item]))
-                        amax = fx.maxnumf(amax, amax.shuffle_xor(1, 32))
-                        amax = fx.maxnumf(amax, amax.shuffle_xor(2, 32))
-                        exponent = fx.Int32(emit_mx_e8m0_scale(amax, dtype=MxDtypeInt.FP4_E2M1))
-                    forward = (exponent << 23).bitcast(fx.Float32)
-                    word = fx.Int32(emit_cvt_scalef32_pk8_fp4_bf16(
-                        values, forward, i32_ty=fx.Int32.ir_type))
-                    if const_expr(q_vector):
-                        words = fx.Vector.from_elements([
-                            fx.Int32(fx.gpu.shuffle_idx(word, lane // 4 * 4 + i, 32))
-                            for i in range_constexpr(4)], fx.Int32)
-                        if lane % 4 == 0:
-                            store(view(q, fx.Int32, unit_elems=4, unit_stride=1),
-                                  row * (hidden // 8) + col // 8, words, fx.Int32, 4,
-                                  cache_modifier=dispatch_cpol)
-                    else:
-                        store(qb, row * (hidden // 8) + col // 8, word, cache_modifier=dispatch_cpol)
-                    lds_word = ((within_row // 16 * (tile_h // 32) + within_col // 32)
-                                * 16 + within_row % 16) * 4 + lane % 4
-                    if const_expr(swizzle_lds):
-                        # CDNA5 Shader Guide 4.7.1: 64 banks, four bytes each.
-                        # Mix K32 into M16's low bits; keep each vector aligned.
-                        lds_word = lds_word ^ (((lds_word >> 6) & 7) << 2)
-                    fx.ptr_store(word, qp.ptr + lds_word)
-                    if const_expr(scale_xor):
-                        packed_exponents = exponent << ((lane % 16 // 4) * 8)
-                        packed_exponents = packed_exponents | packed_exponents.shuffle_xor(4, 32)
-                        packed_exponents = packed_exponents | packed_exponents.shuffle_xor(8, 32)
-                    else:
-                        packed_exponents = fx.Int32(0)
-                        for byte in range_constexpr(4):
-                            value = fx.gpu.shuffle_idx(exponent, lane // 16 * 16 + byte * 4, 32)
-                            packed_exponents = packed_exponents | (value << (byte * 8))
+                            if const_expr(packed_amax):
+                                amax = _packed_amax_bf16(values)
+                            else:
+                                vals = values.to(fx.Float32)
+                                amax = abs(vals[0])
+                                for item in range_constexpr(1, 8):
+                                    amax = fx.maxnumf(amax, abs(vals[item]))
+                            amax = fx.maxnumf(amax, amax.shuffle_xor(1, 32))
+                            amax = fx.maxnumf(amax, amax.shuffle_xor(2, 32))
+                            exponent = fx.Int32(emit_mx_e8m0_scale(amax, dtype=MxDtypeInt.FP4_E2M1))
+                        forward = (exponent << 23).bitcast(fx.Float32)
+                        word = fx.Int32(emit_cvt_scalef32_pk8_fp4_bf16(
+                            values, forward, i32_ty=fx.Int32.ir_type))
+                        output_exponents.append(exponent)
+                        if const_expr(q_vector):
+                            words = fx.Vector.from_elements([
+                                fx.Int32(fx.gpu.shuffle_idx(word, lane // 4 * 4 + i, 32))
+                                for i in range_constexpr(4)], fx.Int32)
+                            if lane % 4 == 0:
+                                store(view(q, fx.Int32, unit_elems=4, unit_stride=1),
+                                      row * (hidden // 8) + col // 8, words, fx.Int32, 4,
+                                      cache_modifier=dispatch_cpol)
+                        else:
+                            store(qb, row * (hidden // 8) + col // 8, word, cache_modifier=dispatch_cpol)
+                        lds_word = ((within_row // 16 * (tile_h // 32) + within_col // 32)
+                                    * 16 + within_row % 16) * 4 + lane % 4
+                        if const_expr(swizzle_lds):
+                            # CDNA5 Shader Guide 4.7.1: 64 banks, four bytes each.
+                            # Mix K32 into M16's low bits; keep each vector aligned.
+                            lds_word = lds_word ^ (((lds_word >> 6) & 7) << 2)
+                        fx.ptr_store(word, qp.ptr + lds_word)
+                    output_scales = []
+                    for part in range_constexpr(max(input_prefetch, 1)):
+                        within_col = (group * max(input_prefetch, 1) + part) * 256 + lane * 8
+                        col = h_tile * tile_h + within_col
+                        exponent = output_exponents[part]
+                        if const_expr(scale_xor):
+                            packed_exponents = exponent << ((lane % 16 // 4) * 8)
+                            packed_exponents = _pack_scale_quad(packed_exponents)
+                        else:
+                            packed_exponents = fx.Int32(0)
+                            for byte in range_constexpr(4):
+                                value = fx.gpu.shuffle_idx(exponent, lane // 16 * 16 + byte * 4, 32)
+                                packed_exponents = packed_exponents | (value << (byte * 8))
+                        output_scales.append(packed_exponents)
                     if lane % 16 == 0:
-                        store(sb, row * (hidden // 128) + col // 128, packed_exponents, cache_modifier=dispatch_cpol)
-                        fx.ptr_store(packed_exponents,
-                                     sp.ptr + within_col // 128 * tile_rows + within_row)
-        fx.gpu.barrier()
+                        for part in range_constexpr(max(input_prefetch, 1)):
+                            within_col = (group * max(input_prefetch, 1) + part) * 256 + lane * 8
+                            col = h_tile * tile_h + within_col
+                            packed_exponents = output_scales[part]
+                            fx.ptr_store(packed_exponents,
+                                         sp.ptr + within_col // 128 * tile_rows + within_row)
+                else:
+                    for part in range_constexpr(max(input_prefetch, 1)):
+                        within_col = (group * max(input_prefetch, 1) + part) * 256 + lane * 8
+                        col = h_tile * tile_h + within_col
+                        values = fragments[part]
+                        if const_expr(raw_scale):
+                            exponent = _raw_roundup_scale(values, branchless_scale)
+                        else:
+                            if const_expr(packed_amax):
+                                amax = _packed_amax_bf16(values)
+                            else:
+                                vals = values.to(fx.Float32)
+                                amax = abs(vals[0])
+                                for item in range_constexpr(1, 8):
+                                    amax = fx.maxnumf(amax, abs(vals[item]))
+                            amax = fx.maxnumf(amax, amax.shuffle_xor(1, 32))
+                            amax = fx.maxnumf(amax, amax.shuffle_xor(2, 32))
+                            exponent = fx.Int32(emit_mx_e8m0_scale(amax, dtype=MxDtypeInt.FP4_E2M1))
+                        forward = (exponent << 23).bitcast(fx.Float32)
+                        word = fx.Int32(emit_cvt_scalef32_pk8_fp4_bf16(
+                            values, forward, i32_ty=fx.Int32.ir_type))
+                        if const_expr(q_vector):
+                            words = fx.Vector.from_elements([
+                                fx.Int32(fx.gpu.shuffle_idx(word, lane // 4 * 4 + i, 32))
+                                for i in range_constexpr(4)], fx.Int32)
+                            if lane % 4 == 0:
+                                store(view(q, fx.Int32, unit_elems=4, unit_stride=1),
+                                      row * (hidden // 8) + col // 8, words, fx.Int32, 4,
+                                      cache_modifier=dispatch_cpol)
+                        else:
+                            store(qb, row * (hidden // 8) + col // 8, word, cache_modifier=dispatch_cpol)
+                        lds_word = ((within_row // 16 * (tile_h // 32) + within_col // 32)
+                                    * 16 + within_row % 16) * 4 + lane % 4
+                        if const_expr(swizzle_lds):
+                            # CDNA5 Shader Guide 4.7.1: 64 banks, four bytes each.
+                            # Mix K32 into M16's low bits; keep each vector aligned.
+                            lds_word = lds_word ^ (((lds_word >> 6) & 7) << 2)
+                        fx.ptr_store(word, qp.ptr + lds_word)
+                        if const_expr(scale_xor):
+                            packed_exponents = exponent << ((lane % 16 // 4) * 8)
+                            packed_exponents = packed_exponents | packed_exponents.shuffle_xor(4, 32)
+                            packed_exponents = packed_exponents | packed_exponents.shuffle_xor(8, 32)
+                        else:
+                            packed_exponents = fx.Int32(0)
+                            for byte in range_constexpr(4):
+                                value = fx.gpu.shuffle_idx(exponent, lane // 16 * 16 + byte * 4, 32)
+                                packed_exponents = packed_exponents | (value << (byte * 8))
+                        if lane % 16 == 0:
+                            store(sb, row * (hidden // 128) + col // 128, packed_exponents, cache_modifier=dispatch_cpol)
+                            fx.ptr_store(packed_exponents,
+                                         sp.ptr + within_col // 128 * tile_rows + within_row)
+        if const_expr(defer_scale_output):
+            # The transpose reads only LDS; SYS dispatch stores are
+            # disjoint and remain live until kernel retirement.
+            fx.rocdl.s_wait_dscnt(0)
+            fx.rocdl.s_barrier_signal(-1)
+        else:
+            fx.gpu.barrier()
         lds_units = fx.make_view(qp.ptr, fx.make_layout((payload_words, 4), (1, 1)))
         shared_copy = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
         apre_base = (m_group * (tile_rows // 16) * (hidden // 32)
                      + h_tile * (tile_h // 32)) * 16 * 4
+        if const_expr(defer_scale_output):
+            fx.rocdl.s_barrier_wait(0xffff)
+        if const_expr(defer_scale_output):
+            # Quantization already published each exact packed scale in LDS.
+            # Reuse it for coalesced row-major dispatch output after the common
+            # transpose barrier; no second scale computation or allocation exists.
+            for scale_part in range_constexpr((scale_words + threads - 1) // threads):
+                scale_unit = scale_part * threads + tid
+                if scale_unit < scale_words:
+                    scale_row = scale_unit // (tile_h // 128)
+                    scale_column = scale_unit % (tile_h // 128)
+                    scale_value = fx.Int32(sp.ptr[scale_column * tile_rows + scale_row])
+                    scale_offset = (m_group * tile_rows + scale_row) * (hidden // 128) + h_tile * (tile_h // 128) + scale_column
+                    store(sb, scale_offset, scale_value, cache_modifier=dispatch_cpol)
         if const_expr(output_tdm):
             if const_expr(swizzle_lds):
                 raise ValueError("Tensor output requires the linear APRE LDS buffer")
@@ -353,12 +565,28 @@ def build_tiled_quant_preshuffle(*, tokens, hidden, threads=256, tile_h=1024, un
                           + row % 128)
                 store(asc, offset, fx.Int32(sp.ptr[word_index]), cache_modifier=apre_scale_cpol)
 
-    @flyc.jit
-    def run(x: fx.Pointer, q: fx.Pointer, scales: fx.Pointer,
-            shared_q: fx.Pointer, shared_scales: fx.Pointer, stream: fx.Stream):
-        kernel(x, q, scales, shared_q, shared_scales).launch(
-            grid=(tokens // tile_rows * h_tiles,), block=(threads,), stream=stream)
+    if reset_ready_chunks:
+        @flyc.jit
+        def run(x: fx.Pointer, q: fx.Pointer, scales: fx.Pointer,
+                shared_q: fx.Pointer, shared_scales: fx.Pointer,
+                dispatch_ready: fx.Pointer, stream: fx.Stream):
+            kernel(x, q, scales, shared_q, shared_scales, dispatch_ready).launch(
+                grid=(tokens // tile_rows * h_tiles,), block=(threads,), stream=stream)
+    else:
+        @flyc.jit
+        def run(x: fx.Pointer, q: fx.Pointer, scales: fx.Pointer,
+                shared_q: fx.Pointer, shared_scales: fx.Pointer, stream: fx.Stream):
+            kernel(x, q, scales, shared_q, shared_scales, q).launch(
+                grid=(tokens // tile_rows * h_tiles,), block=(threads,), stream=stream)
 
+    # uc116: three paired isolated rounds accepted direct VMEM input and
+    # max-ilp for this exact dual-layout profile. Historical TDM configurations
+    # and other shapes retain their existing compilation schedule.
+    if (tokens == 8192 and hidden == 7168 and threads == 512 and tile_h == 3584
+            and tile_rows == 16 and input_prefetch == 7 and not input_tdm
+            and unroll and swizzle_lds and raw_scale and data_cpol and scale_xor
+            and dispatch_system_stores and dispatch_store_cpol == 24):
+        run.compile_hints["llvm_options"] = {"amdgpu-sched-strategy": "max-ilp"}
     return run
 
 
