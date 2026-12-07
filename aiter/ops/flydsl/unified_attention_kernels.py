@@ -1002,9 +1002,12 @@ def flydsl_unified_attention(
             "batch_chunks": batch_chunks,
             # A batch filling q at max_seqlen_q per sequence is uniform: rank-major order
             # is longest-first across it. Host ints only; the kernel re-checks, so a
-            # ragged replay of a captured graph stays correct.
+            # ragged replay of a captured graph stays correct. Hkv >= 4 keeps launch order:
+            # interleave measured slower there (h24k4 vextend geomean 0.877).
             "interleaved": (
-                bool(causal) and q.shape[0] == int(max_seqlen_q) * num_seqs
+                num_kv_heads < 4
+                and bool(causal)
+                and q.shape[0] == int(max_seqlen_q) * num_seqs
                 if _XCD_INTERLEAVE == "auto"
                 else _XCD_INTERLEAVE == "1"
             ),
