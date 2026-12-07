@@ -115,6 +115,7 @@ from .fmha_utils import (
     fmax_fastmath,
     fmul_fastmath,
     fsub_fastmath,
+    permute_xor,
     s_buffer_load,
     schedule_bank,
     supports_gqa_ratio,
@@ -353,7 +354,7 @@ def _softmax(
     Every ``*_list`` argument and return is length num_q_tiles (= num_q_tiles_per_wave). The num_q_tiles rows are
     independent (each owns its S, running m/d and mask bounds) but share the tile's K/V,
     so processing them together lets ``_tree_reduce_multi`` interleave their max/sum trees
-    and dual-issue the combines, hiding each other's permlanex16 latency. ``s_list`` is
+    and dual-issue the combines, hiding each other's cross-lane permute latency. ``s_list`` is
     already in log2 units (the loader folds softmax_scale*LOG2E into Q), so exp is exp2.
 
     Layout (from ``_pv_qk_gemm``): ``s_list[r]`` is ``num_kv_frags = n_block//WMMA_N`` v8-f32
@@ -385,25 +386,9 @@ def _softmax(
     neg_inf = fx.Float32(float("-inf"))
     _defer = ENABLE_DEFER_RESCALE and RESCALE_THRESHOLD >= 0.0
 
-    # permlanex16 selectors: identity cross-16 gather (nibbles 0..15) => lane l<->l^16.
-    sel_lo, sel_hi = _raw(fx.Int32(0x76543210)), _raw(fx.Int32(0xFEDCBA98))
-
-    def peer(v):  # cross-lane reduce partner: lane l <-> l^16 (the other kv half)
-        return fx.Float32(
-            rocdl.permlanex16(
-                f32,
-                _raw(v),
-                _raw(v),
-                sel_lo,
-                sel_hi,
-                fi=False,
-                bound_control=False,
-            )
-        )
-
-    kv_half_idx = lane_idx // fx.Int32(
-        WMMA_M
-    )  # 0/1: which 8-row kv half this lane owns
+    # wmma C layout: lane l owns query l % N, kv half l // N, row-reduce peer l ^ N.
+    _KV_HALF_LANES = WMMA_M
+    kv_half_idx = lane_idx // fx.Int32(_KV_HALF_LANES)  # 0/1: this lane's kv half
 
     # Mask base: swapped reads move the low num_kv_frags/2 slots up by n_block/2 and the high slots
     # down, so one base per half absorbs the whole correction and the per-slot term stays
@@ -457,7 +442,9 @@ def _softmax(
     rescale_masks = None if not _defer else []
     for r in range(num_q_tiles):
         m_prev, q_min = m_prev_list[r], q_min_list[r]
-        row_max = fmax_fastmath(local_max_list[r], peer(local_max_list[r]))
+        row_max = fmax_fastmath(
+            local_max_list[r], permute_xor(local_max_list[r], _KV_HALF_LANES, WAVE_SIZE)
+        )
         # S is left RAW through mask and max tree so the scale has a single consumer
         # (the exp argument) and folds into its subtract. Valid because the scale is
         # positive: max(c*S) == c*max(S). One multiply per row, not per element.
@@ -522,7 +509,10 @@ def _softmax(
         d_new_list.append(
             fadd_fastmath(
                 fmul_fastmath(corr_list[r], d_prev_list[r]),
-                fadd_fastmath(local_sum_list[r], peer(local_sum_list[r])),
+                fadd_fastmath(
+                    local_sum_list[r],
+                    permute_xor(local_sum_list[r], _KV_HALF_LANES, WAVE_SIZE),
+                ),
             )
         )
     return p_list, m_new_list, d_new_list, corr_list, rescale_masks
