@@ -717,6 +717,9 @@ def test_fmoe(
         assert (
             ref_is_finite
         ), "accuracy check failed: reference output contains NaN or Inf"
+        assert (
+            torch.isfinite(out2_ck).all().item()
+        ), "accuracy check failed: output contains NaN or Inf"
         assert not (
             err != 0 and logits_diff > 0.01
         ), f"accuracy check failed: checkAllclose err={err}, logits_diff={logits_diff}"
