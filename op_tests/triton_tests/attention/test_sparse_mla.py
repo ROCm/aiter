@@ -665,6 +665,89 @@ def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
         torch.testing.assert_close(replayed, out, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "legacy,paged,extra",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, True, True),
+    ],
+)
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("splits", [1, 3])
+def test_sparse_mla_masked_id_bounds(
+    legacy, paged, extra, id_dtype, splits, monkeypatch
+):
+    """Invalid ids must not wrap or read outside flat and padded pools."""
+    _skip_unless_supported("fp8", "tensor")
+    if legacy:
+        monkeypatch.setattr(smd, "_TRITON_GE_38", False)
+    torch.manual_seed(17)
+    C, H, pool = 3, 32, 256
+    q, cache, scale, _, _, truth = _build("tensor", C, H, 1, pool, False, rope=0)
+    if paged:
+        padded = torch.empty(16, 17, KV_LORA, dtype=cache.dtype, device="cuda")
+        padded[:, :16] = cache.reshape(16, 16, KV_LORA)
+        cache = padded[:, :16]
+    invalid = [-1, -2147483648, pool, pool + 7]
+    if id_dtype == torch.int64:
+        invalid += [2**32 + 3, -(2**32) + 3, 2**63 - 1, -(2**63)]
+    ids = torch.full((C, 257), -1, dtype=id_dtype, device="cuda")
+    ids[0, : len(invalid)] = torch.tensor(invalid, dtype=id_dtype, device="cuda")
+    ids[0, 128:132] = torch.tensor([1, 3, 129, 255], device="cuda")
+    ids[1] = pool + 7
+    ids[2, :4] = torch.tensor([1, 3, 129, 255], device="cuda")
+    ptr = torch.arange(C + 1, dtype=torch.int32, device="cuda") * ids.shape[1]
+    rows = [r[(r >= 0) & (r < pool)].to(torch.int32) for r in ids]
+    counts = torch.tensor([r.numel() for r in rows], dtype=torch.int32, device="cuda")
+    ref_ptr = torch.cat([counts.new_zeros(1), counts.cumsum(0)]).to(torch.int32)
+    kwargs = {}
+    if extra:
+        x_pool = 128
+        x_truth = (
+            torch.randn(x_pool, KV_LORA, dtype=torch.bfloat16, device="cuda") * 0.2
+        )
+        x_cache, x_scale = quantize_flat_fp8(x_truth)
+        x_truth = dequant_flat_fp8(x_cache, x_scale).to(torch.bfloat16)
+        x_ids = ids.clone()
+        x_ids[(x_ids >= x_pool) & (x_ids < pool)] = x_pool + 7
+        kwargs = {
+            "extra_kv": x_cache.reshape(8, 16, KV_LORA),
+            "extra_kv_scale": x_scale,
+            "extra_indices": x_ids.flatten(),
+            "extra_indptr": ptr,
+        }
+        rows = [
+            torch.cat([r, x[(x >= 0) & (x < x_pool)].to(torch.int32) + pool])
+            for r, x in zip(rows, x_ids)
+        ]
+        truth = torch.cat([truth, x_truth])
+        counts = torch.tensor(
+            [r.numel() for r in rows], dtype=torch.int32, device="cuda"
+        )
+        ref_ptr = torch.cat([counts.new_zeros(1), counts.cumsum(0)]).to(torch.int32)
+    ref = reference(q, truth, torch.cat(rows), ref_ptr, KV_LORA**-0.5)
+    out, lse = sparse_mla_fwd(
+        q,
+        cache,
+        ptr,
+        ids.flatten(),
+        KV_LORA**-0.5,
+        kv_scale=scale,
+        qk_rope_head_dim=0,
+        dot_precision="fp8",
+        has_invalid=True,
+        kv_splits=splits,
+        return_lse=True,
+        **kwargs,
+    )
+    assert torch.isfinite(out).all()
+    assert (out[1] == 0).all()
+    assert torch.isneginf(lse[1]).all()
+    assert rel_err(out, ref) < 0.04
+
+
 def _check_masked_zero(with_sink, valid_tail=True):
     q = torch.zeros(2, 32, KV_LORA, dtype=torch.bfloat16, device="cuda")
     cache, scale = quantize_flat_fp8(

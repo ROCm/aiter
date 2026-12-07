@@ -82,13 +82,15 @@ def device_time_ms(func, warmup=25, rep=100, flush=True):
     return total / rep / 1e3
 
 
-def bytes_moved(num_tokens, num_heads, nnz, kv_elem_bytes, q_elem_bytes, d_qk=D_QK):
-    """Bytes the launch actually moves, counting rows as gathered.
+def bytes_moved(
+    num_tokens, num_heads, nnz, kv_elem_bytes, q_elem_bytes, d_qk=D_QK, valid_nnz=None
+):
+    """Useful KV bytes plus the full index, query and output streams.
 
-    Split-K partials are left out: the split count is the kernel's own decision,
-    so when it does split, that traffic lands in the time but not here.
+    Duplicate gathers for masked ids and split-K partials are left out.
     """
-    kv = nnz * d_qk * kv_elem_bytes  # the gather, and the bulk of it
+    kv_nnz = nnz if valid_nnz is None else valid_nnz
+    kv = kv_nnz * d_qk * kv_elem_bytes
     idx = nnz * 4  # int32 index stream, read once
     q = num_tokens * num_heads * d_qk * q_elem_bytes
     out = num_tokens * num_heads * KV_LORA_RANK * 2
@@ -154,7 +156,7 @@ def run_benchmark(args):
     elif args.metric == "throughput":
         ylabel = "TFLOPs"
     else:
-        ylabel = "GB/s"
+        ylabel = "Useful bandwidth (GB/s)"
 
     x_vals_list = [
         [
@@ -258,6 +260,7 @@ def run_benchmark(args):
             cache.element_size(),
             q.element_size(),
             d_qk=d_qk,
+            valid_nnz=int((indices >= 0).sum().item()),
         )
 
         if metric == "time":

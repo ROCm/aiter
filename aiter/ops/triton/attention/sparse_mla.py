@@ -793,7 +793,7 @@ def sparse_mla_fwd(
             the QK contraction becomes a single dot over kv_lora_rank.
         kv_buffer: the KV pool, one of the formats in the table above.
         kv_indptr: [C + 1] int32 prefix sum of per-query index counts.
-        kv_indices: flat int32 GLOBAL slot ids into the pool.
+        kv_indices: flat int32 or int64 GLOBAL slot ids into the pool.
         softmax_scale: the layer's softmax scale.
         kv_scale: f32 cache scale, shape per the table; the packed formats
             carry their own scales and take None.
@@ -801,9 +801,9 @@ def sparse_mla_fwd(
         skip_reduce: with split-K active, return (part_acc, part_m, part_l)
             instead of launching the combine.
         has_invalid: index stream carries masked slot ids. Default False.
-            Flat fp8_scalar pools on gfx950 with Triton >= 3.8 mask negative
-            and out-of-pool ids in the fp8 fast path. Other layouts and older
-            Triton versions keep the generic path.
+            Negative ids and ids outside each segment's pool are masked.
+            Flat fp8_scalar pools on gfx950 with Triton >= 3.8 use the fp8
+            fast path. Other layouts and older Triton use the generic path.
         attn_sink: optional [H] f32 per-head sink: exp(sink) joins the softmax
             denominator (and the LSE) as a virtual key. None means no sink,
             which is not the same as a zero sink.
@@ -915,6 +915,20 @@ def sparse_mla_fwd(
         _check_index_stream(
             extra_indptr, extra_indices, num_queries, q.device, what="extra_"
         )
+    if has_invalid:
+        # Clamp wide ids before narrowing, so invalid ids cannot wrap to valid rows.
+        if kv_indices.dtype == torch.int64:
+            slots = kv_buffer.shape[0]
+            if kv_buffer.ndim == 3:
+                slots *= kv_buffer.shape[1]
+            kv_indices = torch.where(
+                (kv_indices >= 0) & (kv_indices < slots), kv_indices, -1
+            )
+        if has_extra and extra_indices.dtype == torch.int64:
+            slots = extra_kv.shape[0] * extra_kv.shape[1]
+            extra_indices = torch.where(
+                (extra_indices >= 0) & (extra_indices < slots), extra_indices, -1
+            )
     if fmt in ("fp8_dsv4_mla", "fp8_g64") or (has_extra and fmt != "fp8_scalar"):
         return _forward_paged(
             q,
