@@ -213,8 +213,8 @@ def test_mxfp8_te_scale_mode_bitexact(is_2d_block, fp8_dtype, in_dtype):
     """scale_mode="te" is bit-exact with TE: scale bytes and fp8 data."""
     torch.manual_seed(3)
     M, N = 128, 256
-    x = torch.randn(M, N, device="cuda") * torch.logspace(
-        -30, 30, M, device="cuda"
+    x = torch.randn(M, N, device="cuda", dtype=torch.float32) * torch.logspace(
+        -30, 30, M, device="cuda", dtype=torch.float32
     ).unsqueeze(1)
     # block maxima where torchao's rule picks a smaller power of two than TE's
     x[64, 0], x[65, 0], x[66, 0], x[67, :32] = 460.0, 230.0, 448.0, 0.0
@@ -228,7 +228,7 @@ def test_mxfp8_te_scale_mode_bitexact(is_2d_block, fp8_dtype, in_dtype):
 def test_mxfp8_default_scale_mode_unchanged():
     """The default (torchao) rule still gives amax 460 the scale 2^0 (the block max
     does not fit e4m3); TE mode gives 2^1 and stores 460 / 2 -> 224."""
-    x = torch.zeros(64, 64, device="cuda")
+    x = torch.zeros(64, 64, device="cuda", dtype=torch.float32)
     x[0, 0] = 460.0
     _, s = convert_to_mxfp8(x, torch.float8_e4m3fn, use_asm=False)
     y_te, s_te = convert_to_mxfp8(x, torch.float8_e4m3fn, scale_mode="te")
@@ -237,7 +237,7 @@ def test_mxfp8_default_scale_mode_unchanged():
 
 
 def test_mxfp8_te_scale_mode_rejects_asm_and_sr():
-    x = torch.randn(64, 64, device="cuda")
+    x = torch.randn(64, 64, device="cuda", dtype=torch.float32)
     for kw in ({"use_asm": True}, {"use_sr": True}):
         with pytest.raises(ValueError):
             convert_to_mxfp8(x, torch.float8_e4m3fn, scale_mode="te", **kw)
@@ -269,10 +269,19 @@ def test_mxfp8_fast_launch_matches_dispatch():
 
     torch.manual_seed(5)
     cases = [
-        (torch.randn(64, 128, device="cuda"), {}),
-        (torch.randn(128, 256, device="cuda").bfloat16(), {"preshuffle": True}),
-        (torch.randn(192, 64, device="cuda"), {"round_input_bf16": True}),
-        (torch.randn(64, 192, device="cuda").t(), {"dequant_dtype": torch.bfloat16}),
+        (torch.randn(64, 128, device="cuda", dtype=torch.float32), {}),
+        (
+            torch.randn(128, 256, device="cuda", dtype=torch.bfloat16),
+            {"preshuffle": True},
+        ),
+        (
+            torch.randn(192, 64, device="cuda", dtype=torch.float32),
+            {"round_input_bf16": True},
+        ),
+        (
+            torch.randn(64, 192, device="cuda", dtype=torch.float32).t(),
+            {"dequant_dtype": torch.bfloat16},
+        ),
     ]
     for _ in range(2):  # the second pass hits the launcher cache
         for x, kw in cases:
@@ -295,7 +304,7 @@ def test_mxfp8_unaligned_matches_zero_padding(M, N, out_cols, mode):
     if mode == "preshuffle" and (M % 16 or N != out_cols or N % 32):
         pytest.skip("preshuffle needs 16-row tiles and 32-column blocks")
     torch.manual_seed(6)
-    x = torch.randn(M, N, device="cuda") * 5
+    x = torch.randn(M, N, device="cuda", dtype=torch.float32) * 5
     kw = {
         "fp8": {},
         "dequant": {"dequant_dtype": torch.bfloat16},
@@ -323,3 +332,102 @@ def test_mxfp8_unaligned_matches_zero_padding(M, N, out_cols, mode):
         bits = torch.int16 if y.element_size() == 2 else torch.uint8
         assert torch.equal(y.view(bits), yp[:M, :out_cols].contiguous().view(bits))
     assert torch.equal(s, sp[:M, : -(-out_cols // 32)])
+
+
+def _e8m0_decode(s, M, N, is_2d_block, qbs=32):
+    """Independent E8M0 decode: 2^(s - 127) per element (byte 0 is 2^-127)."""
+    one = torch.ones(s.shape, device=s.device, dtype=torch.float32)
+    sc = torch.ldexp(one, s.to(torch.int32) - 127)
+    if is_2d_block:
+        sc = sc.repeat_interleave(qbs, 0).repeat_interleave(qbs, 1)
+    else:
+        sc = sc.repeat_interleave(qbs, 1)
+    return sc[:M, :N]
+
+
+@pytest.mark.parametrize("is_2d_block", [False, True])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+def test_mxfp8_te_round_trip(is_2d_block, out_dtype):
+    """convert_from_mxfp8(scale_mode="te") decodes TE bytes, byte 0 included,
+    and matches an independent FP8 x E8M0 decode."""
+    torch.manual_seed(7)
+    M, N = 128, 128
+    x = torch.randn(M, N, device="cuda", dtype=torch.float32)
+    x[:64] *= torch.logspace(-30, 30, 64, device="cuda", dtype=torch.float32)[:, None]
+    x[64:96] = 2.0**-120  # scale byte 0: decodes to 2^-127, not clamped to byte 1
+    x[96:, :64] = 0.0
+    y, s = convert_to_mxfp8(
+        x, torch.float8_e4m3fn, is_2d_block=is_2d_block, scale_mode="te"
+    )
+    assert (s == 0).any(), "the case must cover scale byte 0"
+    xr = convert_from_mxfp8(y, s, out_dtype, is_2d_block=is_2d_block, scale_mode="te")
+    ref = (y.float() * _e8m0_decode(s, M, N, is_2d_block)).to(out_dtype)
+    bits = torch.int32 if out_dtype == torch.float32 else torch.int16
+    assert torch.equal(xr.view(bits), ref.view(bits))
+    # the 2^-120 rows come back exactly
+    assert torch.equal(xr[64:96].float(), x[64:96])
+
+
+@pytest.mark.parametrize("is_2d_block", [False, True])
+def test_mxfp8_te_dequant_out_matches_reference(is_2d_block):
+    """dequant_dtype writes fp8 x E8M0 of the TE cast: checked against an
+    independent decode of the fp8 output and against the torch TE reference."""
+    torch.manual_seed(8)
+    M, N = 128, 256
+    x = torch.randn(M, N, device="cuda", dtype=torch.float32)
+    x *= torch.logspace(-30, 30, M, device="cuda", dtype=torch.float32)[:, None]
+    x[0, :32] = 0.0
+    x = x.bfloat16()
+    kw = {"is_2d_block": is_2d_block, "scale_mode": "te"}
+    deq, s_deq = convert_to_mxfp8(
+        x, torch.float8_e4m3fn, dequant_dtype=torch.bfloat16, **kw
+    )
+    q, s = convert_to_mxfp8(x, torch.float8_e4m3fn, **kw)
+    q_ref, s_ref = _te_mxfp8_reference(x, is_2d_block, torch.float8_e4m3fn)
+    assert torch.equal(s_deq, s) and torch.equal(s, s_ref)
+    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+    ref = (q_ref.float() * _e8m0_decode(s_ref, M, N, is_2d_block)).bfloat16()
+    assert torch.equal(deq.view(torch.int16), ref.view(torch.int16))
+
+
+@pytest.mark.parametrize("is_2d_block", [False, True])
+@pytest.mark.parametrize("dequant", [False, True])
+def test_mxfp8_round_input_bf16_matches_bf16_cast(is_2d_block, dequant):
+    """round_input_bf16 on fp32 is bit-identical to casting x.bfloat16(), on
+    values at and next to bf16 rounding boundaries (ties go to even)."""
+    torch.manual_seed(9)
+    M, N = 128, 128
+    mag = torch.randn(M, N, device="cuda", dtype=torch.float32).abs().bfloat16()
+    nxt = (mag.view(torch.int16) + 1).view(torch.bfloat16)  # next bf16 magnitude
+    mid = (mag.float() + nxt.float()) / 2  # exact in fp32: a tie between bf16 values
+    up = torch.full_like(mid, float("inf"))
+    pick = torch.randint(0, 3, (M, N), device="cuda")
+    x = torch.where(pick == 0, mid, torch.nextafter(mid, up))
+    x = torch.where(pick == 2, torch.nextafter(mid, -up), x)
+    x = torch.where(torch.rand(M, N, device="cuda", dtype=torch.float32) < 0.5, x, -x)
+    kw = {"is_2d_block": is_2d_block, "scale_mode": "te"}
+    if dequant:
+        kw["dequant_dtype"] = torch.bfloat16
+    y, s = convert_to_mxfp8(x, torch.float8_e4m3fn, round_input_bf16=True, **kw)
+    y_ref, s_ref = convert_to_mxfp8(x.bfloat16(), torch.float8_e4m3fn, **kw)
+    assert torch.equal(s, s_ref)
+    bits = torch.int16 if dequant else torch.uint8
+    assert torch.equal(y.view(bits), y_ref.view(bits))
+    # ties and their neighbours: round-to-nearest-even differs from truncation
+    trunc = (x.view(torch.int32) & ~0xFFFF).view(torch.float32)
+    assert not torch.equal(x.bfloat16(), trunc.bfloat16())
+
+
+@pytest.mark.parametrize("M, N", [(37, 256), (48, 80)])
+def test_mxfp8_preshuffle_rejects_partial_tiles(M, N):
+    """preshuffle stores whole 16-row x 32-column tiles: other shapes are
+    rejected before launch instead of writing past the output."""
+    x = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        convert_to_mxfp8(
+            x,
+            torch.float8_e4m3fn,
+            scale_mode="te",
+            preshuffle=True,
+            allow_unaligned=True,
+        )

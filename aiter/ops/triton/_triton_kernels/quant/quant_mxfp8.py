@@ -44,7 +44,7 @@ _convert_to_mxfp8_kernel_repr = make_kernel_repr(
 )
 _convert_from_mxfp8_kernel_repr = make_kernel_repr(
     "_convert_from_mxfp8_kernel",
-    ["BLOCK_M", "BLOCK_N", "QUANT_BLOCK_SIZE", "IS_2D_BLOCK", "USE_ASM"],
+    ["BLOCK_M", "BLOCK_N", "QUANT_BLOCK_SIZE", "IS_2D_BLOCK", "USE_ASM", "TE_SCALE"],
 )
 
 
@@ -180,6 +180,39 @@ def _per_element(
             .reshape(BLOCK_M, BLOCK_N)
         )
     return out
+
+
+@triton.jit
+def _te_dequant(
+    q,
+    scales,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    QUANT_BLOCK_SIZE: tl.constexpr,
+    IS_2D_BLOCK: tl.constexpr,
+):
+    """fp32 q * 2^(byte - 127) per element, as TE decodes E8M0: byte 0 is
+    2^-127 (no clamp to byte 1), byte 255 is NaN. Byte 0 applies 2^-63 and then
+    2^-64, so no subnormal scale is used (exact whenever the result is normal)."""
+    e = scales.to(tl.int32)
+    hi_bits = tl.where(e == 0, 64 << 23, e << 23)
+    hi_bits = tl.where(e == 255, 0x7FC00000, hi_bits)
+    lo_bits = tl.where(e == 0, 63 << 23, 127 << 23)
+    hi = _per_element(
+        hi_bits.to(tl.float32, bitcast=True),
+        BLOCK_M,
+        BLOCK_N,
+        QUANT_BLOCK_SIZE,
+        IS_2D_BLOCK,
+    )
+    lo = _per_element(
+        lo_bits.to(tl.float32, bitcast=True),
+        BLOCK_M,
+        BLOCK_N,
+        QUANT_BLOCK_SIZE,
+        IS_2D_BLOCK,
+    )
+    return (q.to(tl.float32) * hi) * lo
 
 
 @triton.jit
@@ -507,18 +540,7 @@ def _convert_to_mxfp8_kernel(
         TE_SCALE=TE_SCALE,
     )
     if DEQUANT_OUT:
-        # TE exp2f(byte): 2^(byte - 127), 2^-127 as a subnormal, 255 -> NaN
-        e = scales.to(tl.int32)
-        sc_bits = tl.where(e == 0, 0x00400000, e << 23)
-        sc_bits = tl.where(e == 255, 0x7FC00000, sc_bits)
-        sc = _per_element(
-            sc_bits.to(tl.float32, bitcast=True),
-            BLOCK_M,
-            BLOCK_N,
-            QUANT_BLOCK_SIZE,
-            IS_2D_BLOCK,
-        )
-        y = y.to(tl.float32) * sc
+        y = _te_dequant(y, scales, BLOCK_M, BLOCK_N, QUANT_BLOCK_SIZE, IS_2D_BLOCK)
 
     if PRESHUFFLE:
         # the bytes aiter's shuffle_weight(y, layout=(16, 16)) would produce for
@@ -561,6 +583,7 @@ def _convert_from_mxfp8_kernel(
     QUANT_BLOCK_SIZE: tl.constexpr,
     IS_2D_BLOCK: tl.constexpr,
     USE_ASM: tl.constexpr,
+    TE_SCALE: tl.constexpr = False,
 ):
     pid_m = tl.program_id(axis=0)
     pid_n = tl.program_id(axis=1)
@@ -588,15 +611,22 @@ def _convert_from_mxfp8_kernel(
         x_ptr.type.element_ty == tl.float8e4nv or x_ptr.type.element_ty == tl.float8e5
     )
 
-    y = _unpack_fp8(
-        x,
-        s,
-        y_ptr.type.element_ty,
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        QUANT_BLOCK_SIZE=QUANT_BLOCK_SIZE,
-        IS_2D_BLOCK=IS_2D_BLOCK,
-        USE_ASM=USE_ASM,
-    )
-    offs_y = offs_m[:, None] * stride_ym + offs_yn[None, :] * stride_yn
-    tl.store(y_ptr + offs_y, y)
+    if TE_SCALE:
+        # TE decoding: byte 0 is 2^-127, not clamped to byte 1
+        tl.static_assert(not USE_ASM, "TE scale decoding is portable")
+        y = _te_dequant(x, s, BLOCK_M, BLOCK_N, QUANT_BLOCK_SIZE, IS_2D_BLOCK)
+        offs_y = offs_m[:, None] * stride_ym + offs_yn[None, :] * stride_yn
+        tl.store(y_ptr + offs_y, y.to(y_ptr.type.element_ty))
+    else:
+        y = _unpack_fp8(
+            x,
+            s,
+            y_ptr.type.element_ty,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            QUANT_BLOCK_SIZE=QUANT_BLOCK_SIZE,
+            IS_2D_BLOCK=IS_2D_BLOCK,
+            USE_ASM=USE_ASM,
+        )
+        offs_y = offs_m[:, None] * stride_ym + offs_yn[None, :] * stride_yn
+        tl.store(y_ptr + offs_y, y)

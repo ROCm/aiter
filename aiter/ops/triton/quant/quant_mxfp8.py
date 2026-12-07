@@ -134,6 +134,11 @@ def convert_to_mxfp8(
     masked = allow_unaligned and (M % block_m or n_out % block_n or n_out != N)
     if out_cols is not None and (not allow_unaligned or out_cols < N):
         raise ValueError("out_cols needs allow_unaligned and out_cols >= N")
+    if preshuffle and (M % 16 or n_out % 32):
+        # the (16, 16) layout stores whole 16-row x 32-column tiles
+        raise ValueError(
+            f"preshuffle needs M % 16 == 0 and N % 32 == 0, got ({M}, {n_out})"
+        )
     if masked and use_asm and asm_auto:
         use_asm = False
     if masked and (use_asm or is_2d_block or use_sr):
@@ -205,6 +210,7 @@ def convert_from_mxfp8(
     use_asm: bool | None = None,
     block_m: int = 64,
     block_n: int = 64,
+    scale_mode: str = "torchao",
 ) -> torch.Tensor:
     """
     Dequantize a tensor from MXFP8 format.
@@ -220,14 +226,27 @@ def convert_from_mxfp8(
             auto-selects ASM on gfx950 and the portable path elsewhere.
         block_m: Tile size along M dimension.
         block_n: Tile size along N dimension.
+        scale_mode: ``"torchao"`` (default) decodes scale byte 0 as byte 1.
+            ``"te"`` decodes each byte as TE does, ``2^(s - 127)`` with byte 0
+            as 2^-127, for data from ``convert_to_mxfp8(scale_mode="te")``.
+            ``"te"`` takes the portable path (no ASM).
 
     Returns:
         Dequantized tensor with output_dtype.
     """
     _LOGGER.info("CONVERT_FROM_MXFP8: x=%s", tuple(x.shape))
+    if scale_mode not in ("torchao", "te"):
+        raise ValueError(f"scale_mode must be 'torchao' or 'te', got {scale_mode!r}")
+    te_scale = scale_mode == "te"
+    if te_scale and use_asm:
+        raise ValueError("scale_mode='te' does not support use_asm")
     # The ASM path (v_cvt_scalef32_*) is gfx950-only and _unpack_fp8 only accepts
     # e4m3fn input; anything else must take the portable path.
-    asm_supported = arch_info.get_arch() == "gfx950" and x.dtype == torch.float8_e4m3fn
+    asm_supported = (
+        arch_info.get_arch() == "gfx950"
+        and x.dtype == torch.float8_e4m3fn
+        and not te_scale
+    )
     if use_asm is None:
         use_asm = asm_supported
     elif use_asm and not asm_supported:
@@ -270,6 +289,7 @@ def convert_from_mxfp8(
         QUANT_BLOCK_SIZE=quant_block_size,
         IS_2D_BLOCK=is_2d_block,
         USE_ASM=use_asm,
+        TE_SCALE=te_scale,
         num_warps=num_warps,
         waves_per_eu=2,
         num_stages=2,
