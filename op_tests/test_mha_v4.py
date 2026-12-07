@@ -1872,6 +1872,33 @@ def test_mha_v4_kv_splits_compile_parity(formats):
     assert torch.equal(eager[1], compiled[1])
 
 
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 BF16")
+@parametrize("key_lengths", [param(False, id="dense"), param(True, id="seqlens_k")])
+def test_mha_v4_bf16_operands_reach_the_launch_op_without_descales(key_lengths):
+    """A BF16 operand is its own descale. Passed again as one, torch.compile stores a caller's
+    fused producer of the operand once per argument, so the launch op must get None instead.
+    """
+    q, k, v = (
+        torch.randn((2, 1024, 3, 128), device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    seqlens_k = (
+        torch.tensor([1024, 1000], device="cuda", dtype=torch.int32)
+        if key_lengths
+        else None
+    )
+    descales = []
+
+    def record_launch(q, k, v, q_descale, k_descale, v_descale, *rest):
+        descales.append((q_descale, k_descale, v_descale))
+
+    with patched_attr(mha_v4_module, "_mha_v4_fwd_launch", record_launch):
+        mha_v4(q, k, v, *(AttentionFormat.BF16,) * 3, seqlens_k=seqlens_k)
+
+    assert len(descales) == 1, len(descales)
+    assert all(d is None for d in descales[0]), [type(d).__name__ for d in descales[0]]
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 LSE")
 def test_mha_v4_kv_splits_auto_cost_model_compiles():
     """The cost-model branch of auto runs inside fullgraph torch.compile and splits as eager."""
