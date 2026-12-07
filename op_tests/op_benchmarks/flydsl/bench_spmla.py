@@ -309,7 +309,11 @@ def main():
     import flydsl
     env = {"gpu": torch.cuda.get_device_name(dev), "cus": torch.cuda.get_device_properties(dev).multi_processor_count,
            "torch": torch.__version__, "flydsl": flydsl.__version__,
-           "aiter": f"{aiter_root} @ {git_sha(aiter_root)}", "host": os.uname().nodename}
+           "aiter": f"{aiter_root} @ {git_sha(aiter_root)}", "host": os.uname().nodename,
+           # which physical card: cards differ by a few percent, so compare only runs on the same one
+           "card": f"{getattr(torch.cuda.get_device_properties(dev), 'pci_bus_id', '?')} "
+                   f"uuid {str(getattr(torch.cuda.get_device_properties(dev), 'uuid', '?'))[:8]} "
+                   f"HIP_VISIBLE_DEVICES={os.environ.get('HIP_VISIBLE_DEVICES', '-')}"}
     print("\n".join(f"{k:>7}: {v}" for k, v in env.items()))
     print(f"   rows: {a.rows or 'all'}  iters x rounds: {a.iters} x {a.rounds}  "
           f"{'L2+MALL flushed before every call (gated)' if flush else 'back to back (not gated)'}\n")
