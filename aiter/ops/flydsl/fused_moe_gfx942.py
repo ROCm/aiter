@@ -163,23 +163,32 @@ class Config:
             and get_gfx_runtime() == "gfx950"
         )
 
+    def stream_unsupported_reason(self, model_dim: int, quant_type: str) -> str | None:
+        """Why the row's weight streaming options cannot run, from the shape
+        alone (no token count), so dispatch can check a row before it runs."""
+        if not self.has_stream_options:
+            return None
+        if get_gfx_runtime() != "gfx950":
+            return "weight streaming options are tuned for gfx950 only"
+        if self.down_path != "default":
+            return "weight streaming options require the default Down path"
+        if self.gateup_block_major and self.BLOCK_M != 16:
+            return "block-major Gate/Up launch is for the 16-row tile"
+        if self.down_block_major and self.down_split < 2:
+            return "block-major Down launch needs a Down split (ds)"
+        if self.down_split and (model_dim // 64) % (2 * self.down_split):
+            return (
+                f"Down split {self.down_split} needs an even count of "
+                "64-wide tiles per part"
+            )
+        if self.atomic_sum and quant_type != "per_1x128":
+            return "the atomic Down output is the block-scale pipeline's"
+        return None
+
     def unsupported_reason(self, problem: "_Problem") -> str | None:
-        if self.has_stream_options:
-            if get_gfx_runtime() != "gfx950":
-                return "weight streaming options are tuned for gfx950 only"
-            if self.down_path != "default":
-                return "weight streaming options require the default Down path"
-            if self.gateup_block_major and self.BLOCK_M != 16:
-                return "block-major Gate/Up launch is for the 16-row tile"
-            if self.down_block_major and self.down_split < 2:
-                return "block-major Down launch needs a Down split (ds)"
-            if self.down_split and (problem.model_dim // 64) % (2 * self.down_split):
-                return (
-                    f"Down split {self.down_split} needs an even count of "
-                    "64-wide tiles per part"
-                )
-            if self.atomic_sum and problem.quant_type != "per_1x128":
-                return "the atomic Down output is the block-scale pipeline's"
+        reason = self.stream_unsupported_reason(problem.model_dim, problem.quant_type)
+        if reason is not None:
+            return reason
         # The block-scaled direct kernels also serve the 16-token tuned row.
         max_direct = 16 if problem.quant_type == "per_1x128" else 8
         if self.use_batch1_algorithm and not 2 <= problem.batch <= max_direct:
@@ -311,6 +320,18 @@ def row_config(kernel_name: str) -> Config:
     """The Config of a tuned row's ``impl__flydsl_gfx942__<config>`` kernel
     name, for dispatch code that asks what the row's pipeline can run."""
     return _parse_config(kernel_name.rpartition("__")[2])
+
+
+def row_config_unsupported_reason(kernel_name: str, model_dim: int) -> str | None:
+    """Why a tuned per_1x128 row's config cannot run at any token count (a
+    malformed config string, or weight streaming options the arch or shape does
+    not take), so dispatch takes the row's CK pair instead of failing at run
+    time. None for a row that can run."""
+    try:
+        config = row_config(kernel_name)
+    except ValueError as e:
+        return f"malformed config ({e})"
+    return config.stream_unsupported_reason(model_dim, "per_1x128")
 
 
 @lru_cache(maxsize=1024)
@@ -667,6 +688,9 @@ def _run_prefill(
     swiglu_limit: float | None,
     doweight_stage1: bool = False,
 ):
+    # moe_sorting reads the row count as int32 without checking its dtype.
+    if num_local_tokens is not None and num_local_tokens.dtype != torch.int32:
+        num_local_tokens = num_local_tokens.to(torch.int32)
     # gfx950 rows tuned with "as": the Down adds its routes into the output
     # the sort cleared. With a row count (num_local_tokens) the sort clears the
     # rows below it and sorts their routes only; the Down zeroes the others, a
@@ -1208,6 +1232,10 @@ def run_flydsl_moe_gfx942(
     if _is_gfx950_blockscale(w1.dtype, quant_type):
         # gfx950: OCP e4m3fn weights, block-scale configs only.
         is_fp8 = not is_bf16 and w2.dtype == torch.float8_e4m3fn
+    elif is_fp8 and get_gfx_runtime() == "gfx950":
+        # gfx950's FP8 MFMAs and quant bound (448) are OCP: e4m3fnuz weights
+        # would be read as OCP bits and give a wrong result.
+        is_fp8 = False
     activation_str = _ACTIVATION_STR.get(activation)
     if (
         hidden_states.dtype != torch.bfloat16

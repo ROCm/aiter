@@ -5366,6 +5366,46 @@ def get_2stage_cfgs(
         and q_dtype_w == dtypes.fp8
         and cfg_name1.startswith("impl__flydsl_gfx942__")
     ):
+        from aiter.ops.flydsl.fused_moe_gfx942 import row_config_unsupported_reason
+
+        # A row whose config cannot run at any token count (a malformed config
+        # string, streaming options the arch or shape does not take) takes its
+        # CK pair here rather than failing at its first call.
+        bad_row = row_config_unsupported_reason(cfg_name1, model_dim)
+        if bad_row is not None:
+            bad_ck_cfg = None
+            if gfx == "gfx950":
+                bad_ck_cfg = _gfx950_blockscale_row_ck_cfg(
+                    cfg, inter_dim, activation, doweight_stage1
+                )
+            if bad_ck_cfg is None:
+                bad_ck_cfg = _gfx942_blockscale_ck_cfg(
+                    cfg, inter_dim, activation, doweight_stage1
+                )
+            if bad_ck_cfg is None:
+                # No CK pair for the call: like other rejected tuned rows, it
+                # takes the default heuristics.
+                logger.warning(
+                    f"[fused_moe] FlyDSL block-scale config {cfg_name1!r} for "
+                    f"{keys} cannot run: {bad_row}; using default heuristics"
+                )
+                cfg = None
+                cfg_name1 = ""
+            else:
+                logger.warning(
+                    f"[fused_moe] FlyDSL block-scale config {cfg_name1!r} for "
+                    f"{keys} cannot run: {bad_row}; using the CK block-scale "
+                    f"pair (block_m={bad_ck_cfg['block_m']})"
+                )
+                cfg = bad_ck_cfg
+                kn1, kn2 = cfg["kernelName1"], cfg["kernelName2"]
+                cfg_name1 = kn1
+    if (
+        gfx in _FLYDSL_BLOCKSCALE_ARCHS
+        and q_type == QuantType.per_1x128
+        and q_dtype_w == dtypes.fp8
+        and cfg_name1.startswith("impl__flydsl_gfx942__")
+    ):
         from aiter.ops.flydsl.fused_moe_gfx942 import row_config
 
         row = row_config(cfg_name1)

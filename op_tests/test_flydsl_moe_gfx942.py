@@ -761,6 +761,35 @@ def test_gfx950_block_scale_dispatch():
         assert got == expected, (key, options, got)
 
 
+def test_gfx950_bad_row_config_dispatch():
+    """gfx950: a row whose config cannot run at any token count (a malformed
+    config string, or streaming options the tile or shape does not take)
+    takes the CK pair the row replaced at dispatch, instead of failing at its
+    first call."""
+    csv, row = next(
+        (csv, row)
+        for csv, rows in gfx950_block_scale_rows()
+        for row in rows
+        if int(row["block_m"]) == 32 and int(row["ksplit"]) <= 1
+    )
+    row = row.copy()
+    ck = gfx950_ck_block_scale_pair(
+        32, int(row["inter_dim"]), int(row["doweight_stage1"])
+    )
+    for bad in (
+        "32_256_128_True:default:0:zz",  # unknown streaming option
+        "32_256_128_True:default:0:gx",  # block-major Gate/Up needs 16 rows
+        "32_256_128_True:default:0:dx",  # block-major Down needs a Down split
+        "32_256_128_Maybe:default:0",  # malformed algorithm flag
+    ):
+        row["kernelName1"] = f"impl__{IMPL}__{bad}"
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_csv = Path(tmp) / csv.name
+            pd.DataFrame([row]).to_csv(bad_csv, index=False)
+            got = gfx950_block_scale_dispatch(bad_csv, row)
+        assert got == ck, (bad, got)
+
+
 def test_gelu_doweight_dispatch():
     """A FlyDSL row keeps a doweight_stage1 call (not with num_local_tokens:
     this is a per-tensor row), and a GELU call only when it is tuned for GELU: a SiLU
@@ -1731,6 +1760,7 @@ def main():
         test_gelu_doweight_dispatch()
         test_block_scale_dispatch()
     test_gfx950_block_scale_dispatch()
+    test_gfx950_bad_row_config_dispatch()
     if get_gfx() == "gfx950":
         test_gfx950_block_scale()
         test_gfx950_batch1_index_type()
