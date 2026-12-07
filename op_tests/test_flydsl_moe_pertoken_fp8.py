@@ -68,15 +68,19 @@ def test_pt_name_on_separated_stage1():
         assert get_flydsl_kernel_params(name) is None, name
 
 
-def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids):
-    """silu(X @ W_gate.T) * (X @ W_up.T) of each route, in fp32."""
+def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, limit=None):
+    """silu(X @ W_gate.T) * (X @ W_up.T) of each route, in fp32; `limit` bounds the
+    gate from above and the up value on both sides first (runtime swiglu_limit)."""
     a = a1.to(torch.float32) * a1_scale.view(-1, 1)
     w = w1.to(torch.float32) * w1_scale.view(*w1.shape[:2], 1)
     inter = w1.shape[1] // 2
     out = torch.empty(a1.shape[0], topk_ids.shape[1], inter, device=a1.device)
     for s in range(topk_ids.shape[1]):
         y = torch.einsum("tk,tnk->tn", a, w[topk_ids[:, s].long()])
-        out[:, s] = torch.nn.functional.silu(y[:, :inter]) * y[:, inter:]
+        gate, up = y[:, :inter], y[:, inter:]
+        if limit is not None:
+            gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
+        out[:, s] = torch.nn.functional.silu(gate) * up
     return out
 
 
@@ -90,8 +94,9 @@ def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids):
         (300, 1024, 512, 16, 4, 32, 64, 2),  # K split across waves
     ],
 )
+@pytest.mark.parametrize("swiglu_limit", [None, 1.0])
 def test_per_token_stage1_matches_reference(
-    token, model_dim, inter_dim, experts, topk, tile_m, tile_n, k_wave
+    token, model_dim, inter_dim, experts, topk, tile_m, tile_n, k_wave, swiglu_limit
 ):
     torch.manual_seed(0)
     dev = "cuda"
@@ -128,9 +133,14 @@ def test_per_token_stage1_matches_reference(
         a1_scale=a1_scale,
         use_async_copy=True,
         k_wave=k_wave,
+        swiglu_limit=swiglu_limit,
         per_token=True,
     )
-    ref = _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids)
+    ref = _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, swiglu_limit)
+    if swiglu_limit is not None:
+        # The limit binds: without it the largest output is well above it.
+        unclamped = _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids)
+        assert unclamped.abs().max() > 2 * ref.abs().max()
     got = out.to(torch.float32)
     assert torch.isfinite(got).all()
     err = (got - ref).abs().max() / ref.abs().max()

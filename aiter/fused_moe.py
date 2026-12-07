@@ -5118,9 +5118,8 @@ def get_2stage_cfgs(
                     "using default heuristics"
                 )
 
-    # Runtime SiLU clamping is supported only by the non-split CK stage-1 epilogue
-    # and, for gfx942 per-token FP8, the FlyDSL backend, so it must reject ASM
-    # 1-stage and other FlyDSL whole-graph rows before they resolve.
+    # Resolve the SiLU clamp before accepting a tuned row. Non-split CK SiLU,
+    # FlyDSL _pt stage 1 and the gfx942 FlyDSL FP8 pipelines can apply it.
     clamp_silu_limit = (
         bool(swiglu_limit)
         and q_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
@@ -5223,7 +5222,24 @@ def get_2stage_cfgs(
         and cfg_name1.startswith("impl__flydsl_gfx942__")
         and q_type in (QuantType.per_Token, QuantType.per_1x128)
     )
-    if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
+    # A per_Token `_pt` FlyDSL stage 1 clamps gate and up with the runtime limit
+    # like every FlyDSL SiLU stage 1 (clamp_gate_up); its stage 2 has no part in it.
+    flydsl_pt_stage1_row = (
+        clamp_silu_limit
+        and q_type == QuantType.per_Token
+        and cfg is not None
+        and not cfg.get("run_1stage", False)
+        and cfg_name1.startswith("flydsl_moe1_")
+        and (_get_flydsl_moe_kernels().get_flydsl_kernel_params(cfg_name1) or {}).get(
+            "per_token"
+        )
+    )
+    if (
+        clamp_silu_limit
+        and cfg is not None
+        and not flydsl_gfx942_row
+        and not flydsl_pt_stage1_row
+    ):
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)
         if (
             cfg.get("run_1stage", False)
