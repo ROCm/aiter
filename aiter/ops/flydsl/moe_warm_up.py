@@ -28,6 +28,9 @@ def warm_up_tuned_shape(
     use_g1u1=None,
     doweight_stage1=None,
     act_type=None,
+    gate_mode=None,
+    hidden_pad=0,
+    intermediate_pad=0,
 ) -> None:
     """Unless ``AITER_FLYDSL_AOT_WARM_UP=0`` (or
     ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``), build the FlyDSL AOT entries of
@@ -40,9 +43,11 @@ def warm_up_tuned_shape(
       on is left out), at every tuned token count and with every caller-side
       choice the build's replay makes for them (bias, gate/up layout,
       ``num_local_tokens``);
-    - the calls of the lookup's caller (``act_type``, its
-      ``ActivationType``) that no tuned row serves, at every token count a
-      lookup keys on (``moe.default_caller_jobs``).
+    - the calls of the lookup's caller that no tuned row serves, at every
+      token count a lookup keys on (``moe.default_caller_jobs``). ``act_type``
+      (its ``ActivationType``) names the caller, and so do its ``GateMode``,
+      where no row of the shape is tuned for that weight layout, and the
+      pads it passes (``moe.replay_cells``).
 
     Not the table's other shapes: by default the runtime reads the merged
     table of every model. A shape with no FlyDSL row for the device has no
@@ -74,9 +79,12 @@ def warm_up_tuned_shape(
             for name, value in cells.items()
             if value is not None
         }
+        # These name the caller, and select no row (``moe._CALLER_CELLS``).
         if getattr(act_type, "name", None):
-            # Names the caller, and selects no row (``moe._CALLER_CELL``).
-            cells[moe._CALLER_CELL] = act_type.name
+            cells["act_type"] = act_type.name
+        if gate_mode is not None:
+            cells["gate_mode"] = getattr(gate_mode, "value", gate_mode)
+        cells.update(hidden_pad=hidden_pad, intermediate_pad=intermediate_pad)
     except Exception as error:  # noqa: BLE001  no FlyDSL here (Windows, ...)
         logger.debug(f"FlyDSL AOT warm-up of tuned MoE shapes is off: {error}")
         return
@@ -95,11 +103,13 @@ def _table_rows(tuned_file: str) -> tuple:
     return tuple(job for job in jobs if job["primary"])
 
 
-def _has_jobs(tuned_file: str, arch: str, cu_num: int, cells: dict) -> bool:
-    """Whether the replay of the shape (``--arch``, ``--cu-num``,
-    ``--only``) has a job: no process is started to build nothing."""
+def _has_jobs(tuned_file: str, arch: str, cu_num: int, cells: dict) -> dict:
+    """The cells to replay the shape by (``--arch``, ``--cu-num``, ``--only``;
+    ``moe.replay_cells``) if its replay has a job, else none: no process is
+    started to build nothing."""
     from aiter.aot.flydsl import moe
 
     if not os.path.isfile(tuned_file):
-        return False
-    return bool(moe.arch_jobs(_table_rows(tuned_file), arch, cu_num, cells))
+        return {}
+    jobs = moe.arch_jobs(_table_rows(tuned_file), arch, cu_num, cells)
+    return moe.replay_cells(jobs, cells) if jobs else {}

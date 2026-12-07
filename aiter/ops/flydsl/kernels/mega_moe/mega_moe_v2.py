@@ -35,6 +35,7 @@ from .mega_moe_config import (
     fixed_stage1_epoch_slot_count,
     fused_layout_supported,
     small_m_cu_supported,
+    small_m_mtprs_for,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
@@ -106,43 +107,6 @@ class MegaMoEV2:
         if self.act == "swigluoai" and self.swiglu_limit <= 0:
             raise ValueError("swigluoai requires a positive swiglu_limit")
         self.dev = torch.device("cuda", rank)
-        # AITER_FLYDSL_AOT_WARM_UP=1: the first instance of a profile in this
-        # process builds the profile's kernels side by side (the MegaMoE replay,
-        # one worker a share of them), which its launches would build one
-        # after another. Only an instance whose kernels the replay builds:
-        # another scheme, Stage2 quant, fanout or small-input capacities
-        # request other kernels, which its launches build. The replay's
-        # instance is a routed one, whose kernels include those of an
-        # instance that never routes.
-        if (
-            mega_scheme == "fixedslot"
-            and stage2_p2p_quant == "auto"
-            and not fanout_masks
-            and small_m_mtprs is None
-        ):
-            from aiter.jit.core import AITER_CONFIGS
-            from aiter.ops.flydsl.aot_warm_up import warm_up_instance
-
-            warm_up_instance(
-                "aiter.aot.flydsl.mega_moe",
-                "gfx950",
-                # The combine kernels are parameterized by the tuned rows of
-                # the device, which the table names by the name of device 0
-                # (flydsl_dispatch_combine_intranode_op._detect_gpu_model).
-                tables=(AITER_CONFIGS.AITER_CONFIG_DISPATCH_COMBINE_INTRANODE_FILE,),
-                device_name=torch.cuda.get_device_properties(0).name,
-                world_size=self.world_size,
-                experts_per_rank=self.epr,
-                topk=self.topk,
-                model_dim=self.model_dim,
-                inter_dim=self.inter_dim,
-                mtpr=self.mtpr,
-                quant=quant,
-                swiglu_limit=self.swiglu_limit,
-                act=self.act,
-                situ_beta=self.situ_beta,
-                situ_linear_beta=self.situ_linear_beta,
-            )
         # routed=True: the caller passes forward(max_tokens=...), so the fused routes this layout supports are
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
@@ -181,6 +145,46 @@ class MegaMoEV2:
                 not in SMALL_M_ONLY_LAYOUTS
             ),
         )
+        # Unless AITER_FLYDSL_AOT_WARM_UP=0, the first instance of a profile in
+        # this process builds the profile's kernels side by side (the MegaMoE
+        # replay, one worker a share of them), which its launches would build
+        # one after another. Only an instance whose kernels the replay builds:
+        # another scheme, Stage2 quant or fanout requests other kernels, which
+        # its launches build. The replay's instance is a routed one with the
+        # default small-input capacities, whose kernels include those of an
+        # instance that never routes or has fewer of them.
+        if mega_scheme == "fixedslot" and stage2_p2p_quant == "auto" and not fanout_masks:
+            warmed_up = small_m_mtprs_for(self.mtpr)
+            launch_built = sorted(set(self._bundle_plan.small_m_mtprs) - set(warmed_up))
+            if launch_built:
+                logger.info(
+                    "MegaMoEV2: the small-input capacities %s are not the AOT warm-up's "
+                    "(%s): their kernels are built at their first launch",
+                    launch_built, warmed_up,
+                )
+            from aiter.jit.core import AITER_CONFIGS
+            from aiter.ops.flydsl.aot_warm_up import warm_up_instance
+
+            warm_up_instance(
+                "aiter.aot.flydsl.mega_moe",
+                "gfx950",
+                # The combine kernels are parameterized by the tuned rows of
+                # the device, which the table names by the name of device 0
+                # (flydsl_dispatch_combine_intranode_op._detect_gpu_model).
+                tables=(AITER_CONFIGS.AITER_CONFIG_DISPATCH_COMBINE_INTRANODE_FILE,),
+                device_name=torch.cuda.get_device_properties(0).name,
+                world_size=self.world_size,
+                experts_per_rank=self.epr,
+                topk=self.topk,
+                model_dim=self.model_dim,
+                inter_dim=self.inter_dim,
+                mtpr=self.mtpr,
+                quant=quant,
+                swiglu_limit=self.swiglu_limit,
+                act=self.act,
+                situ_beta=self.situ_beta,
+                situ_linear_beta=self.situ_linear_beta,
+            )
         self._active_bundle_entry = None
         self.max_recv = self.world_size * self.mtpr
         compact = not self._bundle_plan.fixed_slot_dispatch

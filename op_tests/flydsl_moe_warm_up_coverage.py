@@ -19,12 +19,17 @@ for:
    lookup names its caller's), into an empty cache directory with the
    replay process the runtime starts (``aot_warm_up._replay``).
    ``--other-activation`` also warms it up for an activation it has no row
-   of, which the runtime serves with the rows of another.
+   of, which the runtime serves with the rows of another, and
+   ``--other-layout`` for a caller of a gate mode none of its rows is
+   replayed with (gate/up-interleaved weights, or separated ones), and
+   ``--pads`` for one that passes pads, with the cells its lookup names
+   (``moe.replay_cells``).
 3. **Probe** the shape as a caller does, not as the replay does: the
    runtime's ``_fused_moe_impl`` on FakeTensors with the activation dtype
    left to the runtime, for each weight layout the shape's rows are tuned
-   for (activation dtype and gate/up layout), at every tuned token count
-   and at counts between and beyond them, with and without
+   for (activation dtype and gate/up layout) or the one warmed up for, with
+   each bias the activation's caller passes, at every tuned token count and
+   at counts between and beyond them, with and without
    ``num_local_tokens``. The AOT entries each call requests are named, not
    built (``aot_cache.requested_entries``). A call is
 
@@ -144,11 +149,30 @@ def _pick(shapes: list, count: int) -> list:
     return picked
 
 
+def _other_layout(csv_path: str, arch: str, cu: int, only, activation: str):
+    """A gate mode none of the shape's rows is replayed with, and the
+    ``--only`` items the lookup of a caller of it names; None if the rows
+    have both."""
+    from aiter.aot.flydsl import moe
+
+    cells = moe.shape_cells([*only, f"act_type={activation}"])
+    rows = moe.arch_jobs(moe.parse_csv(csv_path, edges=False), arch, cu, cells)
+    tuned = {job["gate_mode"] for job in moe._activation_callers(rows, activation)}
+    for gate_mode in ("interleave", "separated"):
+        if gate_mode not in tuned:
+            named = moe.replay_cells(rows, {**cells, "gate_mode": gate_mode})
+            del named["act_type"]
+            return gate_mode, tuple(f"{key}={value}" for key, value in named.items())
+    return None
+
+
 def _check_shape(
-    csv_path, arch, cu, only, activation, directory: Path, workers: int
+    csv_path, arch, cu, only, activation, gate_mode, directory: Path, workers: int
 ) -> dict:
-    """Steps 2 and 3 for one shape and activation, in a cache directory of
-    their own."""
+    """Steps 2 and 3 for one shape and caller (its activation; the cells
+    ``only`` ends with, if its lookup names any; ``gate_mode`` for a caller
+    of another weight layout than the rows'), in a cache directory of their
+    own."""
     from aiter.aot.flydsl.common import replay_env
     from aiter.ops.flydsl import aot_warm_up
 
@@ -177,7 +201,7 @@ def _check_shape(
         result = json.loads(done.stdout.strip().splitlines()[-1])
     except (IndexError, ValueError):
         result = {"outcome": f"no result: {done.stderr[-300:]}", "seconds": 0}
-    result.update(only=list(only), activation=activation)
+    result.update(only=list(only), activation=activation, gate_mode=gate_mode)
     if result["outcome"] != aot_warm_up.WARMED_UP:
         return result
     env = replay_env(arch, 1)
@@ -193,6 +217,8 @@ def _check_shape(
     command = [sys.executable, __file__, "--probe", str(out)]
     command += ["--arch", arch, "--cu-num", str(cu), "--csv", csv_path]
     command += ["--activation", activation, "--only", *only]
+    if gate_mode:
+        command += ["--gate-mode", gate_mode]
     with open(directory / "probe.log", "w") as log:
         subprocess.run(
             command, env=env, stdout=log, stderr=subprocess.STDOUT, check=False
@@ -204,11 +230,13 @@ def _check_shape(
     return result
 
 
-def _probe(csv_path, arch: str, cu: int, only: list, activation: str, out) -> None:
+def _probe(
+    csv_path, arch: str, cu: int, only: list, activation: str, other_gate, out
+) -> None:
     """Step 3, in a replay process of ``arch`` whose cache a warm-up filled."""
     from flydsl.compiler import jit_function
 
-    from aiter import ActivationType, QuantType
+    from aiter import ActivationType, QuantType, dtypes
     from aiter.aot.flydsl import moe
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.fused_moe import _fused_moe_impl
@@ -238,18 +266,30 @@ def _probe(csv_path, arch: str, cu: int, only: list, activation: str, out) -> No
         for sidecar in aot_cache.cache_root().rglob("*.json")
         if sidecar.with_suffix(".o").exists()
     }
-    # A caller: the weight layout a row is tuned for. Those of the
-    # activation's own rows, or of every row where it has none.
-    own = [job for job in rows if moe._name(job["act_type"]) == activation]
+    # A caller: the weight layout a row is tuned for and a bias the
+    # activation's caller passes. Those of the activation's own rows, or of
+    # every row where it has none; or those rows as a caller of
+    # ``other_gate`` has them: MXFP4 weights interleaved for FP8 activations,
+    # separated for FP4 ones.
+    cells = moe.shape_cells(only)
+    of_callers = moe._activation_callers(rows, activation)
+    if other_gate:
+        layout = {}
+        if cells["q_dtype_w"] == moe._FP4:
+            interleaved = other_gate == "interleave"
+            layout["q_dtype_a"] = moe._name(dtypes.fp8) if interleaved else moe._FP4
+        of_callers = moe._as_caller(of_callers, other_gate, **layout)
+    pads = {name: int(cells.get(name, 0)) for name in moe._PAD_CELLS}
     callers: dict[tuple, list] = collections.OrderedDict()
-    for job in own or rows:
-        callers.setdefault((job["q_dtype_a"], job["gate_mode"]), []).append(job)
+    for job in of_callers:
+        caller = (job["q_dtype_a"], job["gate_mode"], job["bias"])
+        callers.setdefault(caller, []).append(job)
     counts: collections.Counter = collections.Counter()
     not_hit = []
-    for (q_dtype_a, gate_mode), jobs in callers.items():
+    for (q_dtype_a, gate_mode, bias), jobs in callers.items():
         tuned = sorted({int(job["token"]) for job in jobs})
         around = {max(1, m) for t in tuned for m in (t // 2 + 1, 3 * t // 4, t + 1)}
-        beyond = {2 * tuned[-1] + 1, 131072, 200000}
+        beyond = {2 * tuned[-1] + 1, 131072, 200000, 262145, 1000000}
         template = max(jobs, key=lambda job: int(job["token"]))
         for local_tokens in (False, True):
             for m in sorted(set(tuned) | around | beyond):
@@ -270,6 +310,7 @@ def _probe(csv_path, arch: str, cu: int, only: list, activation: str, out) -> No
                             ).value,
                             doweight_stage1=moe._flag(job["doweight_stage1"]),
                             gate_mode=gate_mode,
+                            **pads,
                         )
                     missing = sorted(
                         f"{name}:{digest[:12]}"
@@ -296,7 +337,7 @@ def _probe(csv_path, arch: str, cu: int, only: list, activation: str, out) -> No
                 if verdict not in ("hit", "unreached"):
                     not_hit.append(
                         {
-                            "caller": f"{moe._name(q_dtype_a)} {gate_mode}",
+                            "caller": f"{moe._name(q_dtype_a)} {gate_mode} bias={bias}",
                             "m": m,
                             "num_local_tokens": local_tokens,
                             "verdict": verdict,
@@ -324,8 +365,27 @@ def main() -> int:
         action="store_true",
         help="also check each shape for an activation it has no row of",
     )
+    parser.add_argument(
+        "--other-layout",
+        action="store_true",
+        help="also check each shape for a weight layout it has no row of",
+    )
+    parser.add_argument(
+        "--pads",
+        nargs=2,
+        type=int,
+        metavar=("HIDDEN", "INTERMEDIATE"),
+        help="check each shape for a caller with this hidden_pad and intermediate_pad",
+    )
     parser.add_argument("--activation", help=argparse.SUPPRESS)
-    parser.add_argument("--only", nargs="+", default=[], help=argparse.SUPPRESS)
+    parser.add_argument("--gate-mode", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--only",
+        nargs="+",
+        default=[],
+        metavar="KEY=VALUE",
+        help="check only the shapes with these cells (model_dim=7168 ...)",
+    )
     parser.add_argument("--probe", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.csv is None:
@@ -334,8 +394,8 @@ def main() -> int:
         args.csv = AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
     csv_path = os.path.abspath(args.csv)
     if args.probe:
-        only, activation = args.only, args.activation
-        _probe(csv_path, args.arch, args.cu_num, only, activation, args.probe)
+        only, caller = args.only, (args.activation, args.gate_mode)
+        _probe(csv_path, args.arch, args.cu_num, only, *caller, args.probe)
         return 0
 
     selection = _select(csv_path, args.arch, args.cu_num)
@@ -346,22 +406,36 @@ def main() -> int:
         flush=True,
     )
     shapes = _shapes(csv_path, args.arch, args.cu_num)[2]
-    picked = _pick(list(shapes), len(shapes) if args.shapes is None else args.shapes)
+    named = [only for only in shapes if set(args.only) <= set(only)]
+    picked = _pick(named, len(named) if args.shapes is None else args.shapes)
+    pads = [
+        f"{name}={pad}"
+        for name, pad in zip(("hidden_pad", "intermediate_pad"), args.pads or ())
+        if pad
+    ]
     checks = []
     for index, only in enumerate(picked):
         activations = list(shapes[only])
         if args.other_activation:
             others = [a for a in ("Silu", "Swiglu", "Gelu") if a not in activations]
             activations += others[:1]
-        checks += [(index, only, activation) for activation in activations]
+        for activation in activations:
+            checks.append((index, (*only, *pads), activation, None))
+            if args.other_layout:
+                other = _other_layout(
+                    csv_path, args.arch, args.cu_num, (*only, *pads), activation
+                )
+                if other:
+                    checks.append((index, other[1], activation, other[0]))
     root = Path(args.keep or tempfile.mkdtemp(prefix="moe_warm_up_coverage_"))
     started = time.time()
 
     def check(indexed):
-        index, only, activation = indexed
-        directory = root / f"shape{index}_{activation}"
+        index, only, activation, gate_mode = indexed
+        directory = root / f"shape{index}_{activation}_{gate_mode or 'tuned'}"
+        caller = (only, activation, gate_mode)
         return _check_shape(
-            csv_path, args.arch, args.cu_num, only, activation, directory, args.workers
+            csv_path, args.arch, args.cu_num, *caller, directory, args.workers
         )
 
     totals: collections.Counter = collections.Counter()
@@ -377,7 +451,7 @@ def main() -> int:
             failed += bad
             print(
                 f"{'[FAIL]' if bad else '[ok]  '} {result['activation']} "
-                f"{' '.join(result['only'])}\n"
+                f"{result['gate_mode'] or ''} {' '.join(result['only'])}\n"
                 f"       replay: {result['outcome']} in {result['seconds']} s, "
                 f"{result.get('entries', 0)} entries; calls: {calls}",
                 flush=True,

@@ -69,15 +69,16 @@ no build prebuilds the MoE tables either, unless
 ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`` turns the lookups' warm-up off, GEMM
 and MoE, and leaves the modules' on. Such a replay also makes the calls
 of the lookup's caller that no tuned row serves (a token count the shape is
-not tuned for, a row of another activation dtype than the runtime derives),
-where the runtime's defaults launch FlyDSL kernels no row names
+not tuned for, a row of another activation dtype than the runtime derives,
+a weight layout or pads no row is tuned for), where the runtime's defaults
+launch FlyDSL kernels no row names
 (``aiter.aot.flydsl.moe.default_caller_jobs``).
 
 A MegaMoE instance loads every kernel it may launch, some tens of them, and
-a build prebuilds the production profiles only. With
-``AITER_FLYDSL_AOT_WARM_UP=1`` the first instance of a profile in a process
-runs the MegaMoE replay of that profile (:func:`warm_up_instance`), whose
-workers build its kernels side by side.
+a build prebuilds the production profiles only. The first instance of a
+profile in a process runs the MegaMoE replay of that profile
+(:func:`warm_up_instance`), whose workers build its kernels side by side;
+that of a profile a build prebuilt finds them on disk and builds none.
 
 ``--entries-only`` builds what a build's replay builds (and, for a GEMM
 shape, what the M that rows of other backends serve fall back to), but tells
@@ -371,8 +372,11 @@ def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool
     it looks up: a settled lookup returns at once, and nothing here raises
     into one. ``tuned_file`` is the table's path, or a function that names it
     (naming a runtime table merges its per-model files). A lookup for another
-    device (``gfx``, ``cu_num``) than the current GPU, or one whose shape has
-    no job (``has_jobs(tuned_file, arch, cu_num, cells)``), warms nothing up.
+    device (``gfx``, ``cu_num``) than the current GPU, one in a process with
+    no GPU to detect, or one whose shape has no job
+    (``has_jobs(tuned_file, arch, cu_num, cells)``), warms nothing up.
+    ``has_jobs`` may return the cells to replay the shape by in place of
+    ``cells`` (a MoE lookup's, without those of a caller its rows serve).
     Returns whether the lookup is settled for this process: not while the
     warm-up is off, which a tuner may turn on again."""
     # Off for now (a prebuild, a tuner): nothing to read the table for.
@@ -390,18 +394,20 @@ def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool
     try:
         from aiter.jit.utils.build_targets import base_gfx_arch
 
-        from .aot_cache import _cu_num, _target_arch
-
-        arch, cu = _target_arch(), _cu_num()
+        device = _device()
+        arch, cu = device or (None, None)
         if (
-            (gfx is not None and base_gfx_arch(gfx) != base_gfx_arch(arch))
+            device is None
+            or (gfx is not None and base_gfx_arch(gfx) != base_gfx_arch(arch))
             or (cu_num is not None and int(cu_num) != cu)
-            or not has_jobs(tuned_file, arch, cu, cells)
+            or not (found := has_jobs(tuned_file, arch, cu, cells))
         ):
-            # Another device's lookup, or no job of the shape here: its
-            # launches build what they miss.
+            # No device, another device's lookup, or no job of the shape
+            # here: its launches build what they miss.
             settled = True
         else:
+            if isinstance(found, dict):
+                cells = found
             outcome = warm_up_shape(module_name, tuned_file, **cells)
             # None under COMPILE_ONLY, and off for now (a tuner turns the
             # builds off after aiter is imported): a later lookup asks again.
@@ -431,20 +437,36 @@ def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool
     return settled
 
 
+def _device():
+    """The current GPU as (arch, CU count), or None in a process with none
+    to detect (no device visible to torch, none FlyDSL finds and no
+    ``FLYDSL_GPU_ARCH``: a CPU test, an offline tool), which has nothing to
+    warm up and nothing to be told."""
+    from .aot_cache import _cu_num, _target_arch
+
+    try:
+        return _target_arch(), _cu_num()
+    except RuntimeError as error:
+        logger.debug(f"FlyDSL AOT warm-up: no device to warm up for: {error}")
+        return None
+
+
 def _replay_device(what: str):
     """The device a replay is run for, as (arch, CU count), which name the
     directory its entries are filed in; or what the warm-up of ``what`` comes
     to where none can be run: None under ``COMPILE_ONLY`` (a later call may
-    still run it), ``SKIPPED`` without a Python to run it with or a CU count."""
+    still run it), ``SKIPPED`` without a Python to run it with, a device or
+    a CU count."""
     from flydsl.utils import env as fly_env
-
-    from .aot_cache import _cu_num, _target_arch
 
     if fly_env.compile.compile_only:
         return None
     if not sys.executable or getattr(sys, "frozen", False):
         return _skipped(what, "no Python to run the replay with", logging.INFO)
-    arch, cu = _target_arch(), _cu_num()
+    device = _device()
+    if device is None:
+        return SKIPPED
+    arch, cu = device
     if cu <= 0:
         # aot_cache._cu_num: no job would be made for this device.
         return _skipped(what, "the device's CU count is unknown", logging.INFO)
@@ -569,7 +591,7 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
 def warm_up_instance(
     module_name: str, arch: str, tables: tuple = (), **options
 ) -> str | None:
-    """With ``AITER_FLYDSL_AOT_WARM_UP=1``, build the AOT entries of an op
+    """Unless ``AITER_FLYDSL_AOT_WARM_UP=0``, build the AOT entries of an op
     instance that loads every kernel it may launch (a MegaMoE instance: every
     Stage1/prepare variant at every token bucket, its Stage2, combine and
     small- and large-input kernels) for the current GPU, the first time this
@@ -585,7 +607,7 @@ def warm_up_instance(
     process does: the stamp holds their contents, as a shape's holds its
     table. Once per process and options; returns as :func:`warm_up_module`
     does, and nothing raises."""
-    if os.environ.get(ENV, "").strip() != "1" or not enabled():
+    if not enabled():
         return OFF
     profile = tuple(sorted((name, str(value)) for name, value in options.items()))
     return _settle(

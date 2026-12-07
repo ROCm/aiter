@@ -375,19 +375,34 @@ python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-nu
   A shape's replay therefore also makes each caller's calls at every token
   count a lookup keys on, the activation dtype left to the runtime
   (`moe.default_caller_jobs`): a caller is a row's cells but the token count
-  and kernels, with every caller-side variant of its rows. Where a call
-  requests the entries a tuned job built, it is only named. The lookup
-  names its caller's activation (`--only act_type=`, which selects no row):
+  and kernels, with every caller-side variant of its rows. A tier also
+  serves the M above it, so the 32768 tier is replayed up to 131071 and the
+  last one up to eight times 131072, and the M between at which the runtime
+  switches kernels are bisected. Where a call requests the entries a tuned
+  job built, it is only named. The lookup names its caller, in cells that
+  select no row (`moe._CALLER_CELLS`). Its activation (`--only act_type=`):
   only the callers of that activation are replayed so, and for a shape with
   no row of it (the runtime serves it with the rows of another) every
-  caller with that activation. Such a call that the runtime does not serve
+  caller as that activation's, with the caller-side variants a row of it
+  would have (a Swiglu caller's bias). Its gate mode (`--only gate_mode=`),
+  where no row of the shape is tuned for that weight layout
+  (`moe.replay_cells`: gate/up-interleaved weights are those of the
+  FP8-activation rows the runtime resolves for them on gfx950, which a
+  shape with FP4-activation rows only has none of): the callers are then
+  replayed with that layout too, which the runtime serves by its defaults.
+  And the pads it passes (`--only hidden_pad= intermediate_pad=`), which
+  the kernels are specialized on: the callers' calls are then made with
+  them. A caller the rows serve, with no pad, names neither, and shares the
+  shape's one replay. Such a call that the runtime does not serve
   (it refuses it, or raises for choices it does not take together) is
   listed (`[NOT SERVED]`) and fails nothing: no row says that it is served,
   and what breaks a replay breaks the tuned rows' jobs too. A build's
   replay makes none of these calls, as its tables hold the shapes of every
   model.
 - **Not replayed**: a caller-side choice the replay does not make (an
-  expert mask, `stage2_scatter`, activation scales of the caller's own), a
+  expert mask, `stage2_scatter`, activation scales of the caller's own, an
+  activation dtype the caller pins where no row of the token count has it,
+  or together with pads), a
   shape whose rows for the device are all of other backends, which has no
   replay at all, and the stage-2 FP8 table's calls without a row (the
   runtime reads the main table beside it). Their launches build what they
@@ -415,10 +430,12 @@ python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-nu
   it may launch (each Stage1/prepare variant at each token bucket, its Stage2,
   combine and small- and large-input kernels: 24 to 77 entries a profile),
   which one replay worker, or the instance's own first launches, build one
-  after another. With `AITER_FLYDSL_AOT_WARM_UP=1` the first `MegaMoEV2` of a
-  profile in a process (the default scheme, Stage2 quant and small-input
-  capacities, routed or not: the replay's instance is a routed one, whose
-  kernels include those of one that never routes) runs
+  after another. Unless `AITER_FLYDSL_AOT_WARM_UP=0`, the first `MegaMoEV2`
+  of a profile in a process (the default scheme and Stage2 quant, routed or
+  not: the replay's instance is a routed one with the default small-input
+  capacities, whose kernels include those of one that never routes or has
+  fewer of them; the kernels of another small-input capacity are built at
+  their first launch, which the instance logs) runs
   `aiter.aot.flydsl.mega_moe` with its options
   (`aot_warm_up.warm_up_instance`), the device's name among them, by which
   the tuned combine table names its rows; that table's contents are in the

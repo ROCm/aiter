@@ -3029,6 +3029,9 @@ def get_2stage_cfgs(
         "use_g1u1": use_g1u1,
         "doweight_stage1": doweight_stage1,
         "act_type": activation,
+        "gate_mode": gate_mode,
+        "hidden_pad": hidden_pad,
+        "intermediate_pad": intermediate_pad,
     }
     warm_up_tuned_shape(tune_file, gfx, cu_num, **warm_up_cells)
     keys = (

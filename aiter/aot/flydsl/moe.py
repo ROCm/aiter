@@ -61,6 +61,7 @@ Environment variables:
 import argparse
 import csv
 import functools
+import itertools
 import os
 import subprocess
 import sys
@@ -350,16 +351,19 @@ def _no_cell(value) -> bool:
     return str(value or "").strip().lower() in ("", "nan", "none")
 
 
-# A cell ``--only`` also takes, which selects no row: the activation of the
-# lookup's caller, whose calls a shape's replay makes where no tuned row
-# serves them (``default_caller_jobs``).
-_CALLER_CELL = "act_type"
+# Cells ``--only`` also takes, which select no row: they name the lookup's
+# caller, whose calls a shape's replay makes where no tuned row serves them
+# (``default_caller_jobs``). Its activation; its gate mode, where no row of
+# the shape is tuned for that weight layout (``replay_cells``); and the pads
+# it passes, which the kernels are specialized on.
+_CALLER_CELLS = ("act_type", "gate_mode", "hidden_pad", "intermediate_pad")
+_PAD_CELLS = _CALLER_CELLS[2:]
 
 
 def shape_cells(only: list[str]) -> dict[str, str]:
     """``--only``'s ``KEY=VALUE`` items by key."""
     cells = dict(item.split("=", 1) if "=" in item else (item, None) for item in only)
-    known = (*_SHAPE_CELLS, _CALLER_CELL)
+    known = (*_SHAPE_CELLS, *_CALLER_CELLS)
     unknown = sorted(
         key for key, value in cells.items() if key not in known or value is None
     )
@@ -394,9 +398,9 @@ def arch_jobs(
     family, retargeted to it so that they compile for that arch (strict ->
     0xeb); with ``cells``, of rows of that shape (``_SHAPE_CELLS``; a grouped
     row with a blank shape cell serves every value of it, as its lookup does,
-    while a two-stage lookup keys on the cells exactly; the caller's
-    ``act_type`` selects none); with ``cu_num``, those of a device of that CU
-    count.
+    while a two-stage lookup keys on the cells exactly; the caller's own,
+    ``_CALLER_CELLS``, select none); with ``cu_num``, those of a device of
+    that CU count.
 
     A two-stage lookup keys its rows on the CU count. The grouped lookup
     (``_find_grouped_config``) also takes a row without one, and, where the
@@ -404,7 +408,7 @@ def arch_jobs(
     those rows are replayed as that device, under whose CU count its entries
     are filed, and the replay's own lookup picks among them as the runtime
     does."""
-    cells = {k: v for k, v in (cells or {}).items() if k != _CALLER_CELL}
+    cells = {k: v for k, v in (cells or {}).items() if k not in _CALLER_CELLS}
     unknown = sorted(set(cells) - set(_SHAPE_CELLS))
     if unknown:
         raise ValueError(f"no shape cell of a MoE row: {', '.join(unknown)}")
@@ -690,6 +694,8 @@ def _describe(job: dict) -> str:
         variant.append(f"beta={job['beta']:g}/{job['linear_beta']:g}")
     if job["local_tokens"]:
         variant.append("num_local_tokens")
+    if _int(job["hidden_pad"]) or _int(job["intermediate_pad"]):
+        variant.append(f"pads={job['hidden_pad']}/{job['intermediate_pad']}")
     if not job["clamp_shared"]:
         variant.append("clamp_shared=False")
     return (
@@ -805,12 +811,127 @@ _VARIANT_KEY = (
 )
 
 
+def _default_points(token: int, edges: bool) -> list[int]:
+    """``_token_points`` for a default caller, whose calls no row bounds: a
+    tier (``_PADDED_M_TIERS``) also serves the M above it, up to the next
+    tier, or, for the last one, up to eight times it here. ``_replay_batch``
+    finds the M between at which the runtime switches kernels."""
+    from aiter.moev2.shapes import _PADDED_M_TIERS
+
+    if not edges or token not in _PADDED_M_TIERS:
+        return _token_points(token, edges)
+    if token == _PADDED_M_TIERS[-1]:
+        return [token, 2 * token, 4 * token, 8 * token]
+    above = _PADDED_M_TIERS[_PADDED_M_TIERS.index(token) + 1] - 1
+    return [*_token_points(token, edges), above]
+
+
+def _two_stage(jobs: list[dict]) -> list[dict]:
+    """The jobs of the rows a default caller is made of
+    (:func:`default_caller_jobs`): not the grouped rows, the shared-expert
+    ones or the stage-2 FP8 table's, whose lookups key on other cells or read
+    the main table beside their own."""
+    aside = _stage2_fp8_table()
+    return [
+        job
+        for job in jobs
+        if not _is_grouped(job)
+        and _int(job["shared_expert_id"], -1) < 0
+        and job["csv_path"] != aside
+    ]
+
+
+def _as_caller(jobs: list[dict], gate_mode: str | None = None, **cells) -> list[dict]:
+    """The rows of ``jobs`` as those of another caller: with its ``cells``
+    and the caller-side variants a row of them has (``_variants``: the bias
+    of a Swiglu caller, the betas of a SiTUv2 one), each with ``gate_mode``
+    if it names the caller's own."""
+    relabelled = []
+    for job in jobs:
+        if not job["primary"]:
+            continue
+        row, variants = {**job, **cells}, {}
+        for index, variant in enumerate(_variants(row)):
+            if gate_mode is not None:
+                variant["gate_mode"] = gate_mode
+            variants.setdefault(
+                tuple(variant.values()), {**row, **variant, "primary": index == 0}
+            )
+        relabelled += variants.values()
+    return dedupe_jobs(relabelled)
+
+
+def _activation_callers(jobs: list[dict], activation: str | None) -> list[dict]:
+    """The two-stage jobs of ``jobs`` of the lookup's ``activation``; if the
+    shape has no row of it, the runtime serves it with the rows of another
+    (get_2stage_cfgs' fallback table), so all of them as that activation's."""
+    jobs = _two_stage(jobs)
+    if activation is None:
+        return jobs
+    own = [job for job in jobs if _name(job["act_type"]) == _name(activation)]
+    return own or _as_caller(jobs, act_type=_name(activation))
+
+
+def _layout_callers(jobs: list[dict], gate_mode: str | None) -> list[dict]:
+    """``jobs`` as those of a caller of ``gate_mode`` (the lookup's,
+    ``--only gate_mode=``), where none of them is tuned for its weight
+    layout; else none.
+
+    The layout is that of the rows of the quantized activation dtype the
+    runtime resolves for such a caller (FP8 for gate/up-interleaved weights
+    on gfx950, FP4 for separated ones): a shape with FP4-activation rows
+    only has no row of an interleaved caller. Where it resolves none (BF16
+    at every M), the rows of any dtype have the layout, but for the gate
+    mode, which the kernels are specialized on."""
+    if not jobs or not gate_mode:
+        return []
+    from aiter import ActivationType, QuantType
+    from aiter.moev2.policy import resolve_activation_dtype
+
+    job = jobs[0]
+    dtype = _name(
+        resolve_activation_dtype(
+            getattr(QuantType, _name(job["q_type"])),
+            _dtype(job["q_dtype_w"]),
+            activation=getattr(ActivationType, _name(job["act_type"])),
+            gate_mode=gate_mode,
+            M=_lookup_tokens()[-1],
+            gfx=job_arch(job),
+        )
+    )
+    layout = {"q_dtype_a": dtype} if dtype in (*_FP8, _FP4) else {}
+    if any(
+        variant["gate_mode"] == gate_mode
+        for row in jobs
+        if not layout or _name(row["q_dtype_a"]) == dtype
+        for variant in _variants(row)
+    ):
+        return []
+    return _as_caller(jobs, gate_mode, **layout)
+
+
+def replay_cells(jobs: list[dict], cells: dict) -> dict:
+    """The cells a lookup's warm-up replays the shape by (``--only``), whose
+    ``jobs`` these are: ``cells`` with the caller's gate mode only where no
+    row is tuned for its weight layout (``_layout_callers``) and its pads
+    only where it has any, so that the callers the rows serve share one
+    replay. No pad either for a shape with no default caller to pass it."""
+    callers = _activation_callers(jobs, cells.get("act_type"))
+    return {
+        name: value
+        for name, value in cells.items()
+        if (name != "gate_mode" or _layout_callers(callers, value))
+        and (name not in _PAD_CELLS or (callers and _int(value)))
+    }
+
+
 def default_caller_jobs(
-    jobs: list[dict], edges: bool = True, activation: str | None = None
+    jobs: list[dict], edges: bool = True, cells: dict | None = None
 ) -> list[dict]:
     """For the replay of one shape (``--only``), whose ``jobs`` these are: each
     of its callers at every token count a lookup keys on
-    (``_lookup_tokens``), with the activation dtype left to the runtime.
+    (``_lookup_tokens``) and above the last (``_default_points``), with the
+    activation dtype left to the runtime.
 
     A tuned row's job pins the row's activation dtype, so that every row is
     reached; a caller seldom does, and the runtime then derives it from M,
@@ -825,40 +946,30 @@ def default_caller_jobs(
 
     A caller is a row's cells but the token count and kernels
     (``_CALLER_KEY``), with every caller-side variant of its rows, replayed
-    as at its row of the largest token count. With ``activation`` (the
-    lookup's, ``--only act_type=``) only the callers of that activation: if
-    the shape has no row of it, the runtime serves it with the rows of
-    another (get_2stage_cfgs' fallback table), so every caller is replayed
-    with that activation instead.
+    as at its row of the largest token count. ``cells`` are the lookup's,
+    whose caller's (``_CALLER_CELLS``) name the callers to replay:
+
+    - ``act_type``: only the callers of that activation, or every caller as
+      that activation's if the shape has no row of it
+      (``_activation_callers``);
+    - ``gate_mode``, which a lookup names where no row is tuned for its
+      caller's weight layout (``replay_cells``): those callers with that
+      layout too, which the runtime serves by its defaults
+      (``_layout_callers``);
+    - ``hidden_pad`` and ``intermediate_pad``: every caller with those pads,
+      which the tuned rows' jobs, the rows' own calls, have none of.
 
     A call the runtime does not serve fails nothing (``_replayed``): no row
-    says that it is served. Not for the grouped rows, the
-    shared-expert ones or the stage-2 FP8 table, whose lookups key on other
-    cells or read the main table beside their own; and not in a build's
-    replay: the tables hold the shapes of every model, and a build ships the
-    kernels of their rows."""
-    aside = _stage2_fp8_table()
+    says that it is served. Not for the rows ``_two_stage`` leaves out; and
+    not in a build's replay: the tables hold the shapes of every model, and
+    a build ships the kernels of their rows."""
+    cells = cells or {}
+    of_callers = _activation_callers(jobs, cells.get("act_type"))
+    of_callers = of_callers + _layout_callers(of_callers, cells.get("gate_mode"))
+    pads = {name: cells[name] for name in _PAD_CELLS if name in cells}
     callers: dict[tuple, list[dict]] = {}
-    for job in jobs:
-        if (
-            _is_grouped(job)
-            or _int(job["shared_expert_id"], -1) >= 0
-            or job["csv_path"] == aside
-        ):
-            continue
+    for job in of_callers:
         callers.setdefault(tuple(job[f] for f in _CALLER_KEY), []).append(job)
-    if activation is not None:
-        named = {
-            key: of_caller
-            for key, of_caller in callers.items()
-            if _name(of_caller[0]["act_type"]) == _name(activation)
-        }
-        if not named:
-            for of_caller in callers.values():
-                relabelled = [{**job, "act_type": activation} for job in of_caller]
-                key = tuple(relabelled[0][f] for f in _CALLER_KEY)
-                named.setdefault(key, []).extend(relabelled)
-        callers = named
     added = []
     for of_caller in callers.values():
         last = max(of_caller, key=lambda job: _int(job["token"]))
@@ -871,6 +982,7 @@ def default_caller_jobs(
         added += [
             {
                 **variant,
+                **pads,
                 "token": str(token),
                 "m": m,
                 "default_caller": True,
@@ -878,14 +990,17 @@ def default_caller_jobs(
             }
             for token in _lookup_tokens()
             for variant in variants
-            for m in _token_points(token, edges)
+            for m in _default_points(token, edges)
         ]
     return dedupe_jobs(added)
 
 
 def _stage2_fp8_table() -> str | None:
-    """The stage-2 FP8 table the runtime reads beside the main one, if it
-    can be named."""
+    """The stage-2 FP8 table the runtime reads beside the main one under its
+    switch (``default_csvs``), if it can be named: naming it merges its
+    per-model files, which a lookup without the switch must not."""
+    if os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") != "1":
+        return None
     try:
         return os.path.abspath(AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE)
     except Exception:  # noqa: BLE001  no such table: no row is of it
@@ -969,23 +1084,30 @@ def _judge_default_caller(outcomes: list[dict]) -> bool:
     return served
 
 
+def _variant(job: dict) -> tuple:
+    """What a job is but its M: the jobs of a variant are bisected together."""
+    return tuple(sorted((k, v) for k, v in job.items() if k != "m"))
+
+
 def _replay_batch(jobs: list[dict], kernel_name: str) -> dict:
-    """Replay the jobs, then bisect each variant's bucket where its two token
-    counts request different kernels: a row can switch kernels more than once
-    inside its bucket."""
+    """Replay the jobs, then bisect each variant's bucket where two of its
+    token counts request different kernels: a row can switch kernels more
+    than once inside its bucket."""
     results, probes, variants = [], [], {}
     for job in jobs:
         result, kernels = _replayed(job)
         results.append(result)
-        variant = tuple(sorted((k, v) for k, v in job.items() if k != "m"))
-        _, by_m, outcomes = variants.setdefault(variant, (job, {}, []))
+        _, by_m, outcomes = variants.setdefault(_variant(job), (job, {}, []))
         by_m[job["m"]] = kernels
         outcomes.append(result)
     for job, kernels, outcomes in variants.values():
         if job["primary"] and not _judge_default_caller(outcomes):
             continue
-        if len(kernels) == 2 and None not in kernels.values():
-            probes += _bisect(job, kernels, *sorted(kernels))
+        # Between each two served neighbours: a default caller's largest M
+        # may be one the runtime refuses.
+        served = sorted(m for m, requested in kernels.items() if requested is not None)
+        for low, high in itertools.pairwise(served):
+            probes += _bisect(job, kernels, low, high)
     return {
         "kernel_name": kernel_name,
         "compile_time": 0.0,
@@ -996,7 +1118,7 @@ def _replay_batch(jobs: list[dict], kernel_name: str) -> dict:
 
 def _batches(jobs: list[dict], spread: bool = False) -> list[list[dict]]:
     """Each row's jobs in runs of at most ``_JOBS_PER_WORKER``, largest first.
-    A run keeps both token counts of a variant together. Equal-sized runs are
+    A run keeps the token counts of a variant together. Equal-sized runs are
     shuffled (stably) so that neighbouring rows of one model, which share
     kernels and would wait on each other's compiles, do not start together.
 
@@ -1011,11 +1133,18 @@ def _batches(jobs: list[dict], spread: bool = False) -> list[list[dict]]:
     rows: dict[tuple, list[dict]] = {}
     for job in jobs:
         rows.setdefault(tuple(job[f] for f in _ROW_KEY), []).append(job)
-    batches = [
-        (row, row_jobs[start : start + per_worker])
-        for row, row_jobs in rows.items()
-        for start in range(0, len(row_jobs), per_worker)
-    ]
+    batches = []
+    for row, row_jobs in rows.items():
+        points: dict[tuple, list[dict]] = {}
+        for job in row_jobs:
+            points.setdefault(_variant(job), []).append(job)
+        run: list[dict] = []
+        for of_variant in points.values():
+            if run and len(run) + len(of_variant) > per_worker:
+                batches.append((row, run))
+                run = []
+            run += of_variant
+        batches.append((row, run))
     batches.sort(key=lambda b: (-len(b[1]), zlib.crc32(repr(b[0]).encode())))
     return [batch for _, batch in batches]
 
@@ -1202,7 +1331,10 @@ def main():
         nargs="+",
         default=[],
         metavar="KEY=VALUE",
-        help="replay only the rows of this shape: " + ", ".join(_SHAPE_CELLS),
+        help="replay only the rows of this shape: "
+        + ", ".join(_SHAPE_CELLS)
+        + "; and the calls of its caller: "
+        + ", ".join(_CALLER_CELLS),
     )
     parser.add_argument(
         "--cu-num",
@@ -1245,7 +1377,7 @@ def main():
         if cells:
             # A shape's replay is the runtime's warm-up of it: also of the
             # calls no tuned row serves, which a build leaves to a launch.
-            jobs += default_caller_jobs(jobs, edges, cells.get("act_type"))
+            jobs += default_caller_jobs(jobs, edges, cells)
         if not jobs and (args.only or args.cu_num is not None):
             print(
                 f"[aiter] FlyDSL MoE replay {args.arch}: no job has "

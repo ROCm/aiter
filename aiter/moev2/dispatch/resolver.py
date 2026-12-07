@@ -157,6 +157,9 @@ def _warm_up(problem, tuned_file):
         use_g1u1=problem.is_g1u1,
         doweight_stage1="doweight_stage1" in problem.features,
         act_type=problem.activation.activation,
+        gate_mode=problem.gate_mode,
+        hidden_pad=problem.layout.hidden_pad,
+        intermediate_pad=problem.layout.intermediate_pad,
     )
 
 
