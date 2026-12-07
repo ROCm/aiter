@@ -8,8 +8,8 @@ import subprocess
 import sys
 
 from build_targets import (
-    GFX_MAP,
     _LEGACY_CU_NUM_TO_GFX,  # noqa: F401 - preserve the legacy import path
+    GFX_MAP,
     _parse_gpu_archs_env,
     filter_tune_df,
     get_build_targets_env,
