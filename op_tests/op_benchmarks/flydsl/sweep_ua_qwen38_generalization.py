@@ -14,6 +14,7 @@ extend and single-sequence prefill points, FlyDSL timed at forced split counts (
     ENABLE_CK=0 FLYDSL_RUNTIME_ENABLE_CACHE=0 python3 <this> --configs h24k4 --pages 64 --out /tmp/x.csv
     <this> --dry-run                 # list points, no GPU
     <this> --scenario-set heldout    # shapes the split rule was not fitted on (default: main)
+    <this> --scenario-set gaps --pages 16,32,64
     <this> --merge <outdir>          # concatenate CSVs, write all.csv + summary.md
 """
 
@@ -89,12 +90,37 @@ def build_main_points():
     return pts
 
 
+def build_gaps_points():
+    """Shapes outside main/heldout: large batches, off-grid lengths, near-cap context,
+    short-query extends and decode-heavy mixed batches."""
+    pts = []
+    for n, q, c in ((64, 256, 4000), (128, 128, 2000), (200, 64, 8000)):
+        pts.append(("vextend", f"vextend_{q}x{n}_on_{c}", [q] * n, [c + q] * n))
+    pts.append(("extend", "extend_777_on_3001", [777], [3001 + 777]))
+    pts.append(("extend", "extend_1531_on_12345", [1531], [12345 + 1531]))
+    pts.append(("prefill", "prefill_4099", [4099], [4099]))
+    ql, cs = [333, 1777, 5003], [7, 4097, 29999]
+    pts.append(("vextend", "vextend_333_1777_5003_on_7_4097_29999", ql,
+                [c + q for c, q in zip(cs, ql)]))  # fmt: skip
+    for q, c in ((2048, 129000), (8192, 120000)):
+        pts.append(("extend", f"extend_{q}_on_{c}", [q], [c + q]))
+    for n, q, c in ((64, 4, 16000), (32, 16, 20000)):
+        pts.append(("vextend", f"vextend_{q}x{n}_on_{c}", [q] * n, [c + q] * n))
+    pts.append(("mixed", "mixed_1k_on_16k_128dec_8k", [1024] + [1] * 128,
+                [16000 + 1024] + [8000] * 128))  # fmt: skip
+    pts.append(("mixed", "mixed_2x512_prefill_256dec_4k", [512] * 2 + [1] * 256,
+                [512] * 2 + [4000] * 256))  # fmt: skip
+    return pts
+
+
 def build_points(scenario_set="main"):
     pts = []
     if scenario_set in ("main", "all"):
         pts += build_main_points()
     if scenario_set in ("heldout", "all"):
         pts += build_heldout_points()
+    if scenario_set in ("gaps", "all"):
+        pts += build_gaps_points()
     return pts
 
 
@@ -388,7 +414,7 @@ def merge(outdir):
     out.append("\n## Speedup (Gluon/FlyDSL, median) per config and page\n")
     out.append("| config | page | n | min | median | max |\n|---|---|---|---|---|---|")
     for cfg in CONFIGS:
-        for page in PAGES:
+        for page in (16, 32, 64):  # 32 only appears when run with --pages 32
             xs = [f(r["speedup_med"]) for r in timed
                   if r["config"] == cfg and int(r["page"]) == page]  # fmt: skip
             if xs:
@@ -495,12 +521,14 @@ def main():
     ap.add_argument(
         "--configs", default="all", help=f"comma list of {list(CONFIGS)} or 'all'"
     )
-    ap.add_argument("--pages", default="all", help="comma list of 16,64 or 'all'")
+    ap.add_argument(
+        "--pages", default="all", help="comma list of 16,32,64 or 'all' (= 16,64)"
+    )
     ap.add_argument(
         "--scenario-set",
-        choices=("main", "heldout", "all"),
+        choices=("main", "heldout", "gaps", "all"),
         default="main",
-        help="main: the 28 shapes the split rule was fitted on; heldout: shapes it was not",
+        help="main: the 28 shapes the split rule was fitted on; heldout: shapes it was not; gaps: large batches, off-grid, near-cap, short-q, decode-heavy",
     )
     ap.add_argument("--out", default="sweep_ua_qwen38_generalization.csv")
     ap.add_argument(
