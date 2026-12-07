@@ -928,6 +928,8 @@ _LATE_KNOBS = (
     "claim_under",
     "epi_vec",
     "epi_tight",
+    "khalf_pipe",
+    "b_pp",
 )
 
 

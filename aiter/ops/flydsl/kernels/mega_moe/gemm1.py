@@ -35,7 +35,7 @@ class _LdsF32View:
 def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
     a_scale_lds, a_lds_i32, K_ITERS, M_REPEAT, NUM_ACC_N, A_K_STEP_BYTES, pipe_weights,
     mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero=False,
-    row_map=None, w_early=False, m_groups=0, under=None):
+    row_map=None, w_early=False, m_groups=0, khalf=False, under=None):
 # fmt: on
     # under: (thread 0's call before the last K-step barrier, ...), see FusedStage1Knobs.claim_under.
     # m_groups: only the tile's first m_groups 16-row groups hold real rows; the K-steps skip the others' A reads
@@ -57,8 +57,18 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
     b_row = sched.gate_base_row(expert) + n_tile_base
     w_first = []
 
+    def load_b0():
+        if const_expr(khalf):
+            # K-half 0 of every N group first: the order call_pipe_km issues the next steps' loads in.
+            b0 = [[None] * _PACK for _ in range(NUM_ACC_N)]
+            for ks in range_constexpr(_PACK):
+                for ni in range_constexpr(NUM_ACC_N):
+                    b0[ni][ks] = b_loader.load_pack(b_row, ni, fx.Int32(0), ks)
+            return b0
+        return b_loader.load_step(b_row, fx.Int32(0))
+
     def issue_w_first():
-        w_first.append(b_loader.load_step(b_row, fx.Int32(0)))
+        w_first.append(load_b0())
         w_first.append(b_scale.load_step(b_row, fx.Int32(0)))
 
     if const_expr(w_early):
@@ -97,7 +107,7 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
         else:
             a_scale.stage(a_scale_lds, tile_input_base)
         wait_lds_barrier(0 if async_a_copy else 63)
-        b0 = w_first[0] if const_expr(w_early) else b_loader.load_step(b_row, fx.Int32(0))
+        b0 = w_first[0] if const_expr(w_early) else load_b0()
         init = [mfma.zero_value for _ in range(N_ACC)]
         init += [h for ni_list in b0 for h in ni_list]
         if const_expr(async_a_copy):
@@ -176,6 +186,12 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             )
             if const_expr(m_groups):
                 acc, b_next = mfma.call_pipe_am(a_load, b_prev, acc, sa, sb, load_next, groups=m_groups)
+            elif const_expr(khalf):
+
+                def load_next_k(ni, ks, _kn=spn):
+                    return b_loader.load_pack(b_row, ni, _kn, ks)
+
+                acc, b_next = mfma.call_pipe_km(a_load, b_prev, acc, sa, sb, load_next_k)
             else:
                 acc, b_next = call_pipe(
                     a_load,
@@ -346,14 +362,15 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     act="silu", situ_beta=1.0, situ_linear_beta=1.0, narrow_final_a=False,
     out_cache_modifier=0, tile_zero=False, fused_v8=False, epi_lean=0, row_map=None, short_rows=0, fold_rows=0,
     a_async_lds=False, ascale_packed=False, a_look=False, w_early=False, ascale_wide=False, m_groups=0,
-    fresh=False, under=None):
+    khalf=False, fresh=False, under=None):
     # fmt: on
     """Build the GEMM1 atoms and return its expert resolver and tile runner.
 
     ``out_cache_modifier`` is the epilogue store cache policy and ``tile_zero`` is forwarded to :func:`do_tile`.
     The remaining knobs serve the fused kernels: ``fused_v8`` / ``epi_lean`` pick the fused evec 8 epilogue
     (SiluQuantEpilogue), ``row_map`` reads A through the srcmap (:func:`do_tile`), ``a_async_lds`` /
-    ``ascale_packed`` are the A loaders' modes.
+    ``ascale_packed`` are the A loaders' modes, ``khalf`` (pipe_weights) runs the K-loop's steps K-half-major
+    (MfmaScaleGU.call_pipe_km; a trimmed tile's ``m_groups`` body keeps the A-major pipe).
 
     short_rows > 0 also returns a runner for tiles whose rows past the first short_rows are all padding: it
     computes and stores only those leading rows (m_repeat short_rows // 16) and leaves the rest unwritten.
@@ -361,6 +378,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     fold_rows real rows: one sort_block_m + fold_rows row tile (the rows are contiguous) storing both.
     """
     assert row_map is None or async_a_copy
+    assert not khalf or (pipe_weights and not pair_k)
     sched = TileScheduler(
         expert_rsrc=expert_rsrc,
         inter_dim=inter_dim,
@@ -435,7 +453,8 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
             a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
             a_scale_lds, a_lds_i32, k_iters, m_repeat, num_acc_n,
             a_k_step_bytes, pipe_weights, mfma_amajor, async_a_copy,
-            trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero, row_map, w_early, m_groups, under)
+            trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero, row_map, w_early, m_groups, khalf,
+            under)
         # fmt: on
 
     if const_expr(not short_rows):
@@ -460,7 +479,8 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         # fmt: off
         do_tile(m_tile, n_tile_base, expert, sched, a_gather_s, a_s2r, b_loader, b_scale, a_scale_s, mfma_s, epi_s,
             a_buf, a_scale_lds, a_lds_i32, k_iters, s_repeat, num_acc_n, a_k_step_bytes, pipe_weights, mfma_amajor,
-            async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero, row_map, w_early, 0, under)
+            async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero, row_map, w_early, 0, khalf,
+            under)
         # fmt: on
 
     if const_expr(not fold_rows):
@@ -489,7 +509,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         do_tile(m_tile, n_tile_base, expert, sched, a_gather_f, a_s2r, b_loader, b_scale, a_scale_f, mfma_f, epi_f,
             a_buf, a_scale_lds, f_rows * a_k_step_bytes // 4, k_iters, f_repeat, num_acc_n, a_k_step_bytes,
             pipe_weights, mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero,
-            row_map, w_early, 0, under)
+            row_map, w_early, 0, khalf, under)
         # fmt: on
 
     return expert_of_flat, do_scheduled_tile, do_short_tile, do_fold_tile

@@ -417,6 +417,10 @@ class BWeightLoader:
             cache_modifier=self._cache_modifier,
         )
 
+    def load_pack(self, row_base_i32, ni, kstep_i32, ksub):
+        """One N-group's fp4 pack of one K-half (ksub) of this K-step."""
+        return self._load_pack(row_base_i32, ni, kstep_i32, ksub)
+
     def load_step(self, row_base_i32, kstep_i32):
         """list[num_acc_n] of [ksub0_i32x4, ksub1_i32x4] for this K-step."""
         return [
@@ -881,6 +885,43 @@ class MfmaScaleGU:
         while nb < nn:
             b_next[nb] = load_next(nb)
             nb += 1
+        return acc, b_next
+
+    def call_pipe_km(self, a_load, b_prev, acc, sa, sb, load_next_k):
+        """K-half-major pipe: every row group of K-half 0, then every row group of K-half 1.
+
+        A K-half's B is dead after its last row group, so ``load_next_k(ni, ksub)`` issues its next-step load right
+        there into the same registers. The A-major pipe needs a second B buffer instead, whose loop-carried copy waits
+        at the top of every step for the loads issued late in the step before; here no copy is needed and each half
+        has half a step to land in. Each row group's A fragment is read from LDS while the previous row group's
+        MFMAs run (whatever a_look). Every accumulator still adds K-half 0 before K-half 1, so the results are those
+        of call_pipe_am bit for bit.
+        """
+        nn = self._num_acc_n
+        b_next = [[None] * _PACK for _ in range(nn)]
+        order = [(ksub, mi) for ksub in range(_PACK) for mi in range(self._m_repeat)]
+        a_nxt = a_load(order[0][1], order[0][0])
+        for oi in range_constexpr(len(order)):
+            ksub, mi = order[oi]
+            ia = mi % _PACK
+            sa_v = sa[mi // _PACK]
+            a_op = a_nxt
+            if const_expr(oi + 1 < len(order)):
+                a_nxt = a_load(order[oi + 1][1], order[oi + 1][0])
+            for ni in range_constexpr(nn):
+                aidx = self.idx(mi, ni)
+                acc[aidx] = self._mfma(
+                    a_op,
+                    b_prev[ni][ksub],
+                    acc[aidx],
+                    sa_v,
+                    sb[ni // _PACK],
+                    ksub,
+                    ia,
+                    ni % _PACK,
+                )
+                if const_expr(mi == self._m_repeat - 1):
+                    b_next[ni][ksub] = load_next_k(ni, ksub)
         return acc, b_next
 
     def call_pipe_am_final(self, a_load, b_prev, acc, sa, sb, groups=None):

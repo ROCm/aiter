@@ -2655,7 +2655,8 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     a_dtype="fp8", use_nt=True, INTER_MAX=8192, has_pad=False, g2_bhoist=True, g2_ascale_pf=True,
     recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none", p2p_cache_mod=2,
     publish=False, p2p_row_nbytes=None, scale_stage_nbytes=0, a_dma_uniform=False, scale_close_sync=False,
-    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, u128=None, meta_batch=False, ret_merge=0):
+    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, u128=None, meta_batch=False, ret_merge=0,
+    g2_b_pp=False):
 # fmt: on
     """Build the single-unit (m_block, n_block) GEMM2 + weighted P2P scatter body.
 
@@ -2668,6 +2669,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     m-block's closing unit sends each row's scales as whole 128-byte lines.
     ``scale_close_sync``: every wave of the closing unit drained its scale stores before a row's arrival count
     goes up (the arrival counts gate the Combine, not only a later barrier).
+    ``g2_b_pp``: the GEMM2 K-loop prefetches B a step ahead in ping-pong registers (gemm2_compute_v2 b_pp).
     ``g2_fold`` (16; BM64 with g2_as_lds and scale staging): a unit whose ``fold`` flag is set also computes, scatters,
     stages and (as the closer) publishes the first 16 rows of the next m-block, its expert's tail of at most 16 rows,
     whose own units are skipped.
@@ -2951,7 +2953,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX, aStages=aStages,
                 a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist, g2_ascale_pf=g2_ascale_pf,
                 experts_per_rank=experts, NW=NW, early_b_load=True,
-                a_dma_uniform=a_dma_uniform, a_scale_lds=g2_as_lds, fold_rows=FOLD, fold=fold)
+                a_dma_uniform=a_dma_uniform, a_scale_lds=g2_as_lds, fold_rows=FOLD, fold=fold, b_pp=bool(g2_b_pp))
         if const_expr(ahead is not None):
             ahead[2]()
         fold_accs = accm_vecs[BM // 16:]
@@ -3239,6 +3241,13 @@ def large_m_kernel_specs(
         assert k1.claim_batch and not k1.pair_k and int(k1.mid_tail_rows) == 64
         assert int(s1.sort_block_m) == 128
         s2_spec += (("g1_trim", 1),)
+    if k1.khalf_pipe:
+        assert s1.pipe_weights and not k1.pair_k
+        s2_spec += (("g1_khalf", 1),)
+    if k2.b_pp:
+        assert k2.a_dma_uniform and int(stage2.block_m) == 64 and inter_dim % (2 * int(stage2.block_k)) == 0
+        assert not k2.unit128
+        s2_spec += (("g2_b_pp", 1),)
     if k1.xcd_n:
         assert not k1.team and k1.fold_tail and k2.early_k and k2.early_xcd
         s2_spec += (("g1_xcd_n", 1),)
@@ -3481,7 +3490,8 @@ def compile_mega_moe_stage1(
             "disp_no_ready", "g1_one_acq", "disp_no_rel", "g1_a_async", "g1_as_pack", "g1_epi_lean", "g2_a_uni", "g2_skip_pad", "disp_batch",
             "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
-            "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128")
+            "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128",
+            "g1_khalf")
     }
     # g1_short_rows > 0: a GEMM1 m-tile whose row g1_short_rows is padding (an expert's tail tile) runs a
     # g1_short_rows-row tile; padding sits at the end of an expert's rows, so so does every later row.
@@ -3496,6 +3506,8 @@ def compile_mega_moe_stage1(
     G1_DEDUP = bool(_s2.get("g1_dedup", 0))
     DISP_PMB_MAX = int(_s2.get("disp_pmb_max", 0))
     G1_PAIR_K = bool(_s2.get("g1_pair_k", 0))
+    # g1_khalf: the GEMM1 K-steps run K-half-major (FusedStage1Knobs.khalf_pipe).
+    G1_KHALF = bool(_s2.get("g1_khalf", 0))
     G1_A_LOOK = bool(_s2.get("g1_a_look", 0))
     G1_TILE_ZERO = 2 if _s2.get("g1_fa_align", 0) else True
     G1_ROWS_BATCH = int(_s2.get("g1_rows_batch", 0))
@@ -4642,7 +4654,8 @@ def compile_mega_moe_stage1(
             evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
             fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
             a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
-            a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
+            a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, khalf=G1_KHALF, fresh=G1_FRESH,
+            under=g1_under,
         )
         _do_scheduled_tile = g1_runners[1]
         _do_trim_tile = {}
@@ -4663,8 +4676,8 @@ def compile_mega_moe_stage1(
                     evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                     fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
                     a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
-                    a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
-                    m_groups=g1_tg,
+                    a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE,
+                    m_groups=g1_tg, khalf=G1_KHALF, fresh=G1_FRESH, under=g1_under,
                 )[1]
         _do_short_tile = g1_runners[2] if G1_SHORT_ROWS else None
         _do_fold_tile = g1_runners[3] if G1_FOLD else None
@@ -4686,7 +4699,8 @@ def compile_mega_moe_stage1(
                 evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                 fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
                 a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
-                a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
+                a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, khalf=G1_KHALF, fresh=G1_FRESH,
+                under=g1_under,
             )
             _do_scheduled_tile_c = g1_runners_c[1]
         _do_mid_tile = None
@@ -4706,7 +4720,8 @@ def compile_mega_moe_stage1(
                 evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                 fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_MID_ROWS, row_map=g1_row_map,
                 a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
-                w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
+                w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, khalf=G1_KHALF, fresh=G1_FRESH,
+                under=g1_under,
             )[2]
 
         if const_expr(SH_PLAN > 0):

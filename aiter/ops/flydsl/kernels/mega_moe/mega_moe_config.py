@@ -533,6 +533,12 @@ class FusedStage1Knobs:
     # 5th, 6th or 7th 16-row group runs a body whose K-steps skip the A reads and MFMAs of the groups that hold
     # only padding (three more tile bodies; the claim reads three more srcmap words).
     trim_groups: bool = False
+    # Large-input GEMM1 (pipe_weights): each K-step runs every row group of its first K-half, then of its second
+    # (MfmaScaleGU.call_pipe_km), and loads a K-half's next-step B into its registers once its last row group is
+    # issued. The A-major pipe keeps a second B buffer whose loop-carried copy waits at the top of every step for
+    # the loads issued late in the step before (vmcnt(0) + 32 moves a step); this one needs neither. Each
+    # accumulator adds the same products in the same order, so the outputs are unchanged bit for bit.
+    khalf_pipe: bool = False
     team: bool = False
     # Large-input parallel plan: an expert's per-tile entries are written by all lanes of its wave, several tiles of
     # each expert per step, instead of one tile per step on the expert's lane (the slowest rank's plan gates every
@@ -689,6 +695,10 @@ class FusedStage2Knobs:
     # sooner (their reduce is one wave's serial load chain). With 8-wave workgroups keep tokens * comb_split / 8 at
     # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2.
     comb_split: int = 1
+    # Large-input fused kernel (BM64 1-stage GEMM2 with a_dma_uniform): each K-step issues the next step's B and
+    # A-scale loads at its top, two steps an iteration in ping-pong registers (gemm2_compute_v2 b_pp), so its MFMAs
+    # no longer wait for loads issued in the same step. Only the load timing changes, not what a unit computes.
+    b_pp: bool = False
 
 
 @dataclass(frozen=True, slots=True)
