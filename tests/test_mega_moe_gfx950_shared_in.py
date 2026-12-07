@@ -65,6 +65,10 @@ def _shared(rows, *, dense=None, model_dim=MODEL_DIM, inter_dim=INTER_DIM, devic
         ((8, 48, 5120, 2304), True),  # EP8 V4.1-Flash
         ((4, 96, 5120, 2304), True),  # EP4
         ((2, 192, 5120, 2304), True),  # EP2
+        ((8, 52, 5120, 2304), True),  # EP8, R=32 redundant experts
+        ((4, 112, 5120, 2304), True),  # EP4, R=64
+        ((2, 208, 5120, 2304), True),  # EP2, R=32
+        ((8, 52, 7168, 3072), False),  # V4-Pro, R=32
         ((8, 16, 5120, 2304), False),  # EP8 DSpark draft MoE (128 experts)
         ((4, 32, 5120, 2304), False),  # EP4 draft
         ((8, 48, 7168, 3072), False),  # V4-Pro
@@ -143,6 +147,9 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, down, expecte
         # The 8-wave kernel's K split of its tail columns (an FP32 workspace and a reduce): another order.
         ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_2x8_ns4", 0),
         ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_4x4_ks2", 0),  # not an 8-wave name
+        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_nt", 1),
+        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd0", 1),
+        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_sk2", 0),  # not a 4-wave name
         (
             "flydsl_newfamily_t16x32x128_sk1",
             0,
@@ -211,7 +218,7 @@ def test_tiles_fit_two_workgroups_a_cu():
         )
     # The sync words hold an m-tile count and a ready epoch for each 32-row m-tile of the largest capacity.
     assert _SH_SYNC_WORDS >= 16 + 2 * 512 // 32
-    assert max(DispatchSlot) == DispatchSlot.SH_ACT_SCALE
+    assert max(DispatchSlot) == DispatchSlot.SEND_CNT == DispatchSlot.SH_ACT_SCALE + 1
 
 
 def test_preloaded_variants_cover_the_calls():
@@ -288,6 +295,104 @@ def test_large_route_takes_shared_in(monkeypatch):
     )
     monkeypatch.setenv(v41.V41_SHARED_ENV, "0")
     assert ready(stub, 600, _shared(600))
+
+
+def test_large_route_shared_fused(monkeypatch):
+    """FusedStage1Knobs.shared_fused: off in every tune (the dense launches + the combine add), and where a config
+    turns it on the kernel computes the shared expert for the row counts whose dense split its tiles reproduce.
+    """
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m as large
+
+    for world, epr in ((8, 48), (4, 96), (2, 192)):
+        for quant in ("a8w4", "a4w4"):
+            for mtpr in (1024, 16384):
+                config = select_fused_config(
+                    mtpr,
+                    mtpr,
+                    world_size=world,
+                    experts_per_rank=epr,
+                    model_dim=MODEL_DIM,
+                    inter_dim=INTER_DIM,
+                    quant=quant,
+                )
+                on = (world, quant, mtpr) in (
+                    (8, "a4w4", 1024),
+                    (8, "a8w4", 1024),
+                    (4, "a8w4", 16384),
+                ) or (world, mtpr) == (2, 16384)
+                assert bool(config.fused_stage1.shared_fused) == on, (
+                    world,
+                    quant,
+                    mtpr,
+                )
+    monkeypatch.setattr(
+        large, "dense_gate_up_ksplit", lambda rows, *a: {648: 1, 700: 2}.get(rows, 0)
+    )
+
+    def config(plan, waves=8):
+        return types.SimpleNamespace(
+            fused_stage1=types.SimpleNamespace(shared_fused=plan),
+            stage1=types.SimpleNamespace(num_waves=waves),
+        )
+
+    off, on = config(()), config((64, 256, 512, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1))
+    stub = types.SimpleNamespace(
+        _sh_workspace=(None,) * 3, model_dim=MODEL_DIM, inter_dim=INTER_DIM
+    )
+    split = LargeMRuntime._shared_fused_split
+    assert [split(stub, on, rows) for rows in (648, 700, 720)] == [1, 2, 0]
+    assert split(stub, off, 648) == 0
+    assert split(stub, config(on.fused_stage1.shared_fused, 4), 648) == 0
+    assert split(types.SimpleNamespace(_sh_workspace=None), on, 648) == 0
+
+    # shared_kernel_16ths: the kernel takes whole leading m-tiles, the dense launches the rest in the same K split.
+    def part(k):
+        return types.SimpleNamespace(
+            fused_stage1=types.SimpleNamespace(
+                shared_fused=on.fused_stage1.shared_fused, shared_kernel_16ths=k
+            )
+        )
+
+    kernel_rows = LargeMRuntime._shared_kernel_rows
+    monkeypatch.setattr(
+        large, "dense_gate_up_ksplit", lambda rows, *a: 2 if rows == 8192 else 1
+    )
+    assert [kernel_rows(stub, part(k), 16384, 1) for k in (16, 6, 4, 8)] == [
+        16384,
+        6144,
+        4096,
+        16384,
+    ]
+    assert kernel_rows(stub, part(8), 16384, 2) == 8192
+    assert kernel_rows(stub, part(6), 1000, 1) == 320
+    assert kernel_rows(stub, part(1), 600, 1) == 600
+    # A workgroup (8 waves) a unit, in the pool.
+    for bm, g1_cols, g2_cols in ((64, 256, 512), (64, 128, 256), (32, 128, 256)):
+        assert bm in large._SH_TILE_ROWS
+        n1, n2 = v41.v41_shared_units(MODEL_DIM, INTER_DIM, g1_cols, g2_cols)
+        assert n1 * g1_cols == INTER_DIM and n2 * g2_cols == MODEL_DIM
+        assert (
+            v41.v41_shared_lds_bytes(
+                model_dim=MODEL_DIM,
+                inter_dim=INTER_DIM,
+                bm=bm,
+                g1_cols=g1_cols,
+                nw=8,
+            )
+            <= 64 << 10
+        )
+    assert (
+        large._SH_HEAD1
+        >= 16
+        > max(
+            large._SH_DONE,
+            large._SH_ALL,
+            large._SH_DONE1,
+            large._SH_OPEN,
+        )
+    )
+    assert large._SH_HEAD2 == large._SH_HEAD1 + 8 * 16
+    assert large._SH_CNT == large._SH_HEAD2 + 8 * 16
 
 
 class _Runtime:
