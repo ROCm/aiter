@@ -17,6 +17,22 @@ from ..problem import ScaleSpec
 # combine sums it; "p2p_scatter", that output written into the peers' slots;
 # "out", the output.
 KINDS = ("tokens", "sorted", "inter", "routed_out", "p2p_scatter", "out")
+# How a boundary's rows and scales are arranged: "default", the kind's plain one;
+# "aux_sorted", the MXFP4 sort with its auxiliary outputs; "unsorted", the topk ids and
+# weights unsorted, for kernels that route themselves (`sort.flat`); "v2_sorted" and
+# "mxmoe_sorted", an intermediate in the FlyDSL v2 or the MXMOE stage 1 arrangement,
+# read by their stage 2; "token_major" and "expert_grouped", a dispatch's received
+# rows (the gfx1250 `BatchLayout`); "comb_staging", the gfx1250 combine's staging rows.
+LAYOUTS = (
+    "default",
+    "aux_sorted",
+    "unsorted",
+    "v2_sorted",
+    "mxmoe_sorted",
+    "token_major",
+    "expert_grouped",
+    "comb_staging",
+)
 
 
 @dataclass(frozen=True)
@@ -29,12 +45,17 @@ class Buf:
     # frozenset: any of those layouts.
     kind: str
     fmt: ScaleSpec | None
-    layout: str | frozenset | None = "default"  # "aux_sorted", "v2_sorted", ...
+    layout: str | frozenset | None = "default"  # LAYOUTS
     block_m: int | None = None
 
     def __post_init__(self):
         if self.kind not in KINDS:
             raise ValueError(f"unknown Buf kind {self.kind!r}; known: {KINDS}")
+        layouts = self.layout if isinstance(self.layout, frozenset) else {self.layout}
+        if self.layout is not None and not (
+            layouts and all(x in LAYOUTS for x in layouts)
+        ):
+            raise ValueError(f"unknown Buf layout {self.layout!r}; known: {LAYOUTS}")
 
     def mismatch(self, have: "Buf | None") -> str | None:
         """Why `have` cannot be read where this `Buf` is required, or None."""

@@ -281,6 +281,20 @@ def test_op_chain_and_buffers():
         buf.Buf("bogus", ScaleSpec(dtypes.fp8))
 
 
+def test_buf_refuses_an_unknown_layout():
+    """A misspelled layout would leave a segment in no plan, silently."""
+    from aiter.moev2.segments.grouped_gfx1250 import STAGED, TOKEN_LAYOUTS
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import BatchLayout
+
+    assert buf.Buf("sorted", None, frozenset({"default", "aux_sorted"})).layout
+    assert buf.Buf("tokens", None, None).layout is None
+    for layout in ("aux_sortd", frozenset({"default", "aux_sortd"}), frozenset()):
+        with pytest.raises(ValueError, match="unknown Buf layout"):
+            buf.Buf("sorted", None, layout)
+    named = {*TOKEN_LAYOUTS, STAGED, *(b.value for b in BatchLayout)}
+    assert named <= set(buf.LAYOUTS)
+
+
 def test_params_and_frozen_map():
     p = Params(kernel="k", ksplit=0)
     assert p.kernel == "k" and p.replace(ksplit=2).ksplit == 2 and p.ksplit == 0
