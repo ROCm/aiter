@@ -211,7 +211,8 @@ def routing_sigmoid_gluon(
         lmb = gl.convert_layout(lm, gl.SliceLayout(1, L3X))
         gt = gl.sum((lmb[:, None, :] > lm[:, :, None]).to(gl.int32), axis=2)
         tau = gl.min(gl.where(gt < K, lm, 0xFFFFFFFF), axis=1)
-        cand = (k32 >= tau[:, None, None]) & cm3
+        # padding rows (all 0.5) would push every tile onto the serial path: no candidates there
+        cand = (k32 >= tau[:, None, None]) & cm3 & ((c + rows3) < n_my)
         ci = cand.to(gl.int32)
         cnt_l = gl.sum(ci, axis=2)
         lane_inc = gl.convert_layout(

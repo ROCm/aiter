@@ -30,17 +30,21 @@ def reduce_grouped_gluon(
     K: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     HAS_EXT_RESIDUAL: gl.constexpr,
+    N_SPLIT: gl.constexpr = 1,  # workgroups per group, each owning NPAD // N_SPLIT columns (same sum order)
 ):
-    group = gl.program_id(0)
+    group = gl.program_id(0) // N_SPLIT
+    NCHUNK: gl.constexpr = NPAD // N_SPLIT
 
     # 8 contiguous elements (16 B) per lane, repeated across the padded row: each wave load covers 512 contiguous bytes.
-    VEC: gl.constexpr = max(1, min(8, NPAD // (NUM_WARPS * 32)))
+    VEC: gl.constexpr = max(1, min(8, NCHUNK // (NUM_WARPS * 32)))
     BLKN: gl.constexpr = gl.BlockedLayout([1, VEC], [1, 32], [1, NUM_WARPS], [1, 0])
-    offs_n = gl.arange(0, NPAD, layout=gl.SliceLayout(0, BLKN))[None, :]
+    offs_n = (gl.program_id(0) % N_SPLIT) * NCHUNK + gl.arange(
+        0, NCHUNK, layout=gl.SliceLayout(0, BLKN)
+    )[None, :]
     n_mask = offs_n < N
 
     # Same accumulation order as before (k outer, b inner, from zero); the compiler keeps all row loads in flight.
-    acc = gl.zeros([1, NPAD], dtype=gl.float32, layout=BLKN)
+    acc = gl.zeros([1, NCHUNK], dtype=gl.float32, layout=BLKN)
     for i in gl.static_range(K):
         idx_i = gl.load(InIndx + group * K + i)
         for b in gl.static_range(B):

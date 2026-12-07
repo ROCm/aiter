@@ -9,6 +9,10 @@ from aiter.ops.triton._triton_kernels.moe.reduce import (
 )
 from aiter.ops.triton.utils._triton.arch_info import is_tdm_avail
 
+_REDUCE_SPLIT_WGS = (
+    256  # gluon reduce: split each group's columns until this many workgroups
+)
+
 try:
     from aiter.ops.triton._gluon_kernels.gfx1250.moe.reduce import (
         reduce_grouped_gluon as _reduce_grouped_gluon,
@@ -209,8 +213,16 @@ def reduce_grouped(
                 f"residual.shape {tuple(residual.shape)} must match "
                 f"out.shape {tuple(out.shape)}"
             )
-        gluon_num_warps = _reduce_grouped_gluon_num_warps(npad)
-        _reduce_grouped_gluon[(num_groups,)](
+        # few groups (decode): split the columns so more workgroups stream the rows
+        n_split = 1
+        while n_split < 16 and num_groups * n_split < _REDUCE_SPLIT_WGS:
+            n_split *= 2
+        gluon_num_warps = (
+            _reduce_grouped_gluon_num_warps(npad)
+            if n_split == 1
+            else max(1, min(8, npad // n_split // 256))
+        )
+        _reduce_grouped_gluon[(num_groups * n_split,)](
             X=x,
             Out=out,
             InIndx=indx,
@@ -227,6 +239,7 @@ def reduce_grouped(
             K=K,
             NUM_WARPS=gluon_num_warps,
             HAS_EXT_RESIDUAL=has_ext_residual,
+            N_SPLIT=n_split,
             num_warps=gluon_num_warps,
         )
         return out
