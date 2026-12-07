@@ -1790,6 +1790,7 @@ class AttentionProgram:
             o_smem.reshape([self.cfg.BLOCK_M, self.cfg.HEAD_SIZE]).store(casted_out)
             # With one warp, Triton puts only a wave barrier here and the TDM store can read LDS
             # before the ds_stores complete (triton-lang/triton#13047). This barrier adds s_wait_dscnt.
+            # TODO: remove this barrier once Triton fixes the missing wait.
             if gl.num_warps() == 1:
                 gl.barrier()
 
