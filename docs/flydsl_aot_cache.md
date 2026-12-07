@@ -329,11 +329,22 @@ python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-nu
   expert mask (`topk` -1) or MegaMoE's stage-2 scatter (`ep_fused`), as in a
   build: such a lookup warms nothing up. A row with a token count, `topk` or
   CU count that is no number is skipped, as no lookup finds it.
-- **Not MegaMoE.** A MegaMoE instance is one job, whose kernels a replay
-  builds one after another (about 13 minutes for one profile, 86 entries), so
-  a replay process would build no faster than the instance's own launches do,
-  and a build already ships the deployment profiles
-  (`aiter.aot.flydsl.mega_moe`).
+- **MegaMoE: an instance's profile.** A MegaMoE instance loads every kernel
+  it may launch (each Stage1/prepare variant at each token bucket, its Stage2,
+  combine and small- and large-input kernels: 38 to 71 entries a profile),
+  which one replay worker, or the instance's own first launches, build one
+  after another. With `AITER_FLYDSL_AOT_WARM_UP=1` the first `MegaMoEV2` of a
+  profile in a process (as ATOM builds it: `routed`, the default scheme,
+  Stage2 quant and small-input capacities) runs `aiter.aot.flydsl.mega_moe`
+  with its options (`aot_warm_up.warm_up_instance`), and the replay has up to
+  16 workers replay the same instance, each building its share of the
+  entries (`aot_cache.build_share`: every n-th distinct entry its host code
+  requests). On MI355X (256 CPUs), from an empty cache: V4-Pro a8w4 mtpr 8192
+  (52 entries) 100 s -> 29 s, V4.1-Flash EP4 a4w4 mtpr 32768 (71) 225 s ->
+  39 s, Kimi-K3 a8w4 mtpr 32768 (38) 90 s -> 19 s; the slowest kernel (20 to
+  30 s) bounds it. Eight ranks run one replay; the instance's preload then
+  builds nothing. A build of every profile keeps one worker a job (more jobs
+  than workers).
 
 ### 4.1 Keys
 

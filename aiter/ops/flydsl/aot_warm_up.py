@@ -127,6 +127,8 @@ SKIPPED = "skipped"
 _outcomes: dict = {}
 # The same for a tuned shape: (module, table, cells) -> outcome.
 _shapes: dict = {}
+# The same for an op instance (``warm_up_instance``): (module, options) -> outcome.
+_instances: dict = {}
 # The lookups whose warm-up is settled for this process (``warm_up_lookup``):
 # (module, table, gfx, cu_num, cells).
 _lookups: set = set()
@@ -403,6 +405,98 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
         )
 
 
+def warm_up_instance(module_name: str, arch: str, **options) -> str | None:
+    """With ``AITER_FLYDSL_AOT_WARM_UP=1``, build the AOT entries of an op
+    instance that loads every kernel it may launch (a MegaMoE instance: every
+    Stage1/prepare variant at every token bucket, its Stage2, combine and
+    small- and large-input kernels) for the current GPU, the first time this
+    process makes an instance with these ``options``::
+
+        python -m <module_name> --arch <gfx> --entries-only --cu-num <cu> \
+            --<option> <value> ...
+
+    whose worker pool builds the instance's kernels side by side, where its
+    launches would build them one after another. ``arch`` is the one arch the
+    module replays: another GPU has no job. Once per process and options;
+    returns as :func:`warm_up_module` does, and nothing raises."""
+    if os.environ.get(ENV, "").strip() != "1" or not enabled():
+        return OFF
+    profile = tuple(sorted((name, str(value)) for name, value in options.items()))
+    key = (module_name, profile)
+    outcome = _instances.get(key)
+    if outcome is not None:
+        return outcome
+    with _lock:  # a thread that meets an instance being warmed up waits for it
+        outcome = _instances.get(key)
+        if outcome is None:
+            try:
+                outcome = _warm_up_instance(module_name, arch, profile)
+            except Exception as error:  # noqa: BLE001  launches build what they miss
+                logger.warning(
+                    f"FlyDSL AOT warm-up of {module_name} {dict(profile)} failed: "
+                    f"{type(error).__name__}: {error}"
+                )
+                outcome = FAILED
+            if outcome is not None:
+                _instances[key] = outcome
+        return outcome
+
+
+def _warm_up_instance(module_name: str, arch: str, profile: tuple) -> str | None:
+    from flydsl.utils import env as fly_env
+
+    from aiter.jit.utils.build_targets import base_gfx_arch
+
+    from .aot_cache import _cu_num, _target_arch
+
+    what = " ".join([module_name, *(f"{name}={value}" for name, value in profile)])
+    if fly_env.compile.compile_only:
+        return None
+    if not sys.executable or getattr(sys, "frozen", False):
+        return _skipped(what, "no Python to run the replay with", logging.INFO)
+    target, cu = _target_arch(), _cu_num()
+    if base_gfx_arch(target) != arch:
+        return NO_JOB
+    if cu <= 0:
+        return _skipped(what, "the device's CU count is unknown", logging.INFO)
+    args = tuple(
+        part
+        for name, value in profile
+        for part in (f"--{name.replace('_', '-')}", value)
+    )
+    stamp = _stamp(module_name, (), [arch, f"cu_num={cu}", *args], False)
+    stamped = _stamped(stamp)
+    if stamped:
+        return stamped
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        writable = os.access(stamp.parent, os.W_OK)
+    except OSError:
+        writable = False
+    if not writable:
+        return _skipped(what, f"{stamp.parent} cannot be written")
+    # As for a shape (``_warm_up_shape``): one replay of the cache directory at
+    # a time, and a rank that waits goes on once another ran this one.
+    lock = stamp.parent / "warm_up.lock"
+    waiting_since = time.time()
+    failed = stamp.with_suffix(".failed")
+
+    def ran() -> bool:
+        try:
+            return stamp.exists() or failed.stat().st_mtime >= waiting_since - 1
+        except OSError:
+            return False
+
+    with _replay_lock(lock, ran) as locked:
+        stamped = _stamped(stamp, since=waiting_since)
+        if stamped:
+            return stamped
+        if not locked:
+            waited = time.time() - waiting_since
+            return _skipped(what, f"another process held {lock} for {waited:.0f} s")
+        return _replay(module_name, (), arch, cu, stamp, workers=_workers(), extra=args)
+
+
 def warm_up_all(names=None) -> dict:
     """Warm up every op no build prebuilds (``sources.WARM_UP_MODULES``, or
     those of ``names``) for the current GPU now, rather than at each op's
@@ -566,12 +660,14 @@ def _replay(
     only: tuple = (),
     workers: int | None = None,
     config: dict | None = None,
+    extra: tuple = (),
 ) -> str:
     """Run the replay of ``module_name`` for the device and stamp what it
     came to. ``only`` names the cells of a tuned shape (``--only``), and
     ``workers`` bounds its worker processes (a module's replay takes the
     budget of a build) and ``config`` points the replay's lookups at the
-    table (a module's replay reads the runtime's own)."""
+    table (a module's replay reads the runtime's own). ``extra`` are more
+    arguments of the replay (an instance's options)."""
     from aiter.aot.flydsl.common import replay_env
 
     from .aot_cache import cache_root
@@ -590,6 +686,7 @@ def _replay(
     command += ["--entries-only", "--cu-num", str(cu)]
     if only:
         command += ["--only", *only]
+    command += list(extra)
     env = replay_env(arch, workers)
     env.update(config or {})
     env.update({"AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()), ENV: "0"})
@@ -611,7 +708,7 @@ def _replay(
         except subprocess.TimeoutExpired:
             code = f"timed out after {timeout:.0f} s"
     took = time.time() - started
-    what = " ".join([module_name, *only, f"for {arch} cu_num={cu}"])
+    what = " ".join([module_name, *only, *extra, f"for {arch} cu_num={cu}"])
     failed = stamp.with_suffix(".failed")
     if code != 0:
         # The jobs that replayed have their entries; launches build the rest.
