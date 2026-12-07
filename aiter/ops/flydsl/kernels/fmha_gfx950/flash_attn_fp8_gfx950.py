@@ -155,7 +155,6 @@ def build_flash_attn_dualwave_swp_fp8_module(
             bt: fx.Array[fx.Int32, traits.PAGED_BT_LDS_SIZE, 16]
 
     elif traits.BODY_VARIANT == "conventional_bn64":
-
         # The staged O epilogue overlays each half of its tile on one ring buffer once the last tile is consumed.
         # Two unions keep kv and vt distinct LDS objects, so the backend keeps their alias scopes: a K/V DMA into
         # one ring buffer does not serialise ds_reads of the other. Each O half stays in bounds of its own object.
@@ -805,7 +804,6 @@ def build_flash_attn_dualwave_swp_fp8_module(
             _fwd_body(ctx)
 
     if BN64_SCALAR_SOFTMAX:
-
         # One name per compile-time grid mapping, so dumps and AOT artifacts stay distinguishable.
         @flyc.kernel(
             name=(
@@ -898,8 +896,8 @@ def build_flash_attn_dualwave_swp_fp8_module(
         ctx.init_types_and_constants()
         ctx.init_runtime_indices()
         ctx.init_thread_mapping(COMBINE_ROWS_PER_BLOCK, COMBINE_LANES_PER_ROW)
-        ctx.init_workspace()
         ctx.init_descriptors()
+        ctx.init_workspace()
 
         combine = DualwaveSplitKCombineHelper(ctx)
         m_s, l_s = combine.load_ml_rows()
@@ -1158,9 +1156,10 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 stream=stream,
             )
             if const_expr(SPLITK):
-                # Rows are (token, head) of each sequence up to seq_len (max_seqlen_q); one sequence per y block.
+                # Rows are (token, head) over all total_q packed tokens, so the grid (like the partial workspace)
+                # depends on total_q only and a graph captured on a uniform batch combines a ragged replay fully.
                 combine_blocks = (
-                    NUM_HEADS_Q * fx.Index(seq_len) + (COMBINE_ROWS_PER_BLOCK - 1)
+                    NUM_HEADS_Q * fx.Index(total_q) + (COMBINE_ROWS_PER_BLOCK - 1)
                 ) // COMBINE_ROWS_PER_BLOCK
                 flash_attn_splitk_combine_kernel(
                     O,
@@ -1172,7 +1171,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
                     stride_q_n,
                     lse_stride_h,
                 ).launch(
-                    grid=(combine_blocks, fx.Index(batch_size), 1),
+                    grid=(combine_blocks, 1, 1),
                     block=(COMBINE_BLOCK, 1, 1),
                     stream=stream,
                 )

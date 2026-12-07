@@ -11,6 +11,7 @@ the caller falls back to the Triton wrapper (Gluon on gfx950).
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 
 import torch
@@ -71,25 +72,31 @@ _PACKED_BN64_GROUPS = (3, 4, 6, 8, 16)
 # enrolls GQA groups _PACKED_BN64_GROUPS at this count.
 _AOT_NUM_KV_HEADS = 4
 
-# Packed BN64 split-KV (bf16 output, query rows > 1). Splits are picked against one resident round of
-# workgroups (WGs per CU x CUs): each q-block's KV tiles are split evenly, and the split count minimises
-# rounds(s) / s + _SPLIT_COST * s, the second term standing for partial stores plus combine (measured 2-3% of the
-# kernel per extra split at D256). Each split keeps at least _SPLIT_MIN_TILES 64-token tiles. A grid that already
-# fills a round keeps the single-pass body (prefill).
-_SPLIT_COST = 0.01
-_SPLIT_MIN_TILES = 32
-_SPLIT_MAX = 16
+# Packed BN64 split-KV (bf16 output, query rows > 1). Each q-block's KV tiles are split evenly into S parts;
+# S is the power of two nearest (in log2) to the tiles-per-split target x. x aims to fill _SPLIT_FILL_WGS
+# workgroups (_SPLIT_FILL_WGS / num_wgs), is capped so a split keeps at least _SPLIT_MIN_TILES 64-token tiles,
+# and is floored so a split holds at most _SPLIT_MAX_TILES tiles. Tiles are the mean prior-context tiles per
+# sequence: causal q rows see on average half of their own q span on top of it. Calls with no prior context
+# (prefill) or one row per sequence (decode) keep the single-pass body.
+_SPLIT_FILL_WGS = 384
+_SPLIT_MIN_TILES = 8
+_SPLIT_MAX_TILES = 256
+_SPLIT_S_MAX = 16
 
 
-def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, slots: int) -> int:
-    if num_wgs >= slots:
+def _packed_kv_splits(
+    num_wgs: int, max_seqlen_k: int, max_seqlen_q: int, total_q: int, num_seqs: int
+) -> int:
+    if max_seqlen_k <= max_seqlen_q or max_seqlen_q == 1:
         return 1
-    tiles = -(-max_seqlen_k // _PAGE_SIZE)
-    cap = max(1, min(_SPLIT_MAX, tiles // _SPLIT_MIN_TILES))
-    return min(
-        range(1, cap + 1),
-        key=lambda s: -(-num_wgs * s // slots) / s + _SPLIT_COST * s,
+    avg_tiles = (max_seqlen_k - total_q / num_seqs / 2) / _PAGE_SIZE
+    x = max(
+        min(_SPLIT_FILL_WGS / num_wgs, avg_tiles / _SPLIT_MIN_TILES),
+        avg_tiles / _SPLIT_MAX_TILES,
     )
+    if x <= 0:
+        return 1
+    return min(_SPLIT_S_MAX, max(1, 2 ** round(math.log2(x))))
 
 
 # Lanes per wave in packed BN64's cu_seqlens_q scan.
@@ -910,14 +917,18 @@ def flydsl_unified_attention(
         ):
             # Real q-blocks only: the grid's spare slots (one per sequence) exit at once.
             num_wgs = num_kv_heads * -(-int(q.shape[0]) // (128 // group))
-            # Resident WGs per CU: 2 at D256 (253 VGPR), 3 at D128 (waves_per_eu in the builder).
-            slots = (2 if head_size > 128 else 3) * target_num_prgms
-            splits = _packed_kv_splits(num_wgs, int(max_seqlen_k), slots)
+            splits = _packed_kv_splits(
+                num_wgs,
+                int(max_seqlen_k),
+                int(max_seqlen_q),
+                int(q.shape[0]),
+                num_seqs,
+            )
             if splits > 1:
                 bn64_key["num_kv_splits"] = splits
                 bn64_args["workspace"] = torch.empty(
                     dualwave_splitk_workspace_elems(
-                        num_seqs, num_query_heads, int(max_seqlen_q), splits, head_size
+                        int(q.shape[0]), num_query_heads, splits, head_size
                     ),
                     dtype=torch.float32,
                     device=q.device,

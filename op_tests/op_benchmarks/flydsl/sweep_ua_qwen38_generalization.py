@@ -172,7 +172,11 @@ def run_point(cfg, page, pt, args, K, B):
         dev
     )  # D256: 2 resident WGs per CU, as in flydsl_unified_attention
     row["wgs_slots"] = slots
-    heur = K._packed_kv_splits(num_wgs, max(kl), slots) if max(ql) > 1 else 1
+    heur = (
+        K._packed_kv_splits(num_wgs, max(kl), max(ql), total_q, len(ql))
+        if max(ql) > 1
+        else 1
+    )
     row["heur_splits"] = heur
 
     def fly(c):

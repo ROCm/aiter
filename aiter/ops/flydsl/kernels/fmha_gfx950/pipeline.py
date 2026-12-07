@@ -315,6 +315,17 @@ def _make_page_view(base_iter, page_id, page_byte_stride, page_nrec_bytes, page_
     return fx.logical_divide(fx.make_view(buf_ptr, page_layout), fx.make_layout(1, 1))
 
 
+# Split-K workspace row for (token, split, q head): HEAD_DIM_V // 2 dwords of 16-bit O pairs, then m, l and two
+# pad dwords that keep every row 16-byte aligned for the 128-bit stores. Rows run token-major ([total_q][splits][Hq]),
+# so a row's address needs the token (cu_seqlens_q[b] + r), never max_seqlen_q or total_q: the shape of a captured
+# graph's workspace is fixed by total_q alone.
+SPLITK_WS_ML_PAD = 4
+
+
+def _splitk_ws_row_dwords(head_dim_v):
+    return head_dim_v // 2 + SPLITK_WS_ML_PAD
+
+
 def _make_ws_rsrc(ws_base_i64, byte_offset, nrec_bytes):
     addr_i64 = as_mlir_value(ws_base_i64 + fx.Int64(byte_offset))
     return buffer_ops.create_buffer_resource_from_addr(
