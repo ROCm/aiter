@@ -3016,7 +3016,8 @@ def get_2stage_cfgs(
     cu_num = get_cu_num()
     gfx = get_gfx_runtime()
     # Unless AITER_FLYDSL_AOT_WARM_UP=0, the first lookup of a shape builds the
-    # FlyDSL AOT entries of its tuned rows (every token count).
+    # FlyDSL AOT entries of its tuned rows (every token count) and of this
+    # caller's calls that no tuned row serves.
     warm_up_cells = {
         "model_dim": model_dim,
         "inter_dim": inter_dim,
@@ -3027,6 +3028,7 @@ def get_2stage_cfgs(
         "q_type": q_type,
         "use_g1u1": use_g1u1,
         "doweight_stage1": doweight_stage1,
+        "act_type": activation,
     }
     warm_up_tuned_shape(tune_file, gfx, cu_num, **warm_up_cells)
     keys = (

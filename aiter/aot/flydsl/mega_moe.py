@@ -41,6 +41,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import os
 import subprocess
@@ -55,6 +56,7 @@ import torch
 from aiter.aot.flydsl.common import (
     aot_target_archs,
     check_replay_process,
+    get_max_workers,
     replay_env,
     run_jobs_parallel,
 )
@@ -133,6 +135,14 @@ TOPK = 6
 MODEL_DIM = 7168
 INTER_DIM = 3072
 SWIGLU_LIMIT = 10.0
+# A job's instance requests some tens of kernels (every Stage1/prepare variant
+# at every token bucket, the Stage2, combine and small- and large-input
+# kernels), which one worker would build one after another. Up to this many
+# workers replay the same job instead, each building its share
+# (``aot_cache.build_share``); ``AITER_MEGA_MOE_AOT_SHARES`` names another
+# count. A share also pays the host code (some seconds), so more would idle.
+MAX_SHARES = 64
+SHARES_ENV = "AITER_MEGA_MOE_AOT_SHARES"
 
 
 def default_jobs(
@@ -336,16 +346,24 @@ def _weights(job: dict, device) -> dict:
 
 
 def compile_one_config(**job):
-    """Build a profile and leave its production kernels in the cache."""
+    """Build a profile and leave its production kernels in the cache: all of
+    them, or with ``share`` = (index, count) that share of them."""
     from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops.flydsl.aot_cache import build_share
 
     result = {**job, "compile_time": None}
     started = time.time()
+    share = job.get("share")
     try:
         device = torch.device("cuda", 0)
         with (
-            dry_run(ARCH, NUM_CU, name=DEVICE_NAME),
+            dry_run(
+                ARCH,
+                job.get("cu_num", NUM_CU),
+                name=job.get("device_name", DEVICE_NAME),
+            ),
             _fake_shmem(device),
+            build_share(*share) if share else contextlib.nullcontext(),
         ):
             # Imported only now: without mori, its stand-in must be in place.
             from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
@@ -376,6 +394,35 @@ def compile_one_config(**job):
     except Exception as error:  # noqa: BLE001
         print(f"  [FAIL] {job['kernel_name']}: {type(error).__name__}: {error}")
     return result
+
+
+def share_count(jobs: int, shares: int | None = None) -> int:
+    """Workers that replay each job: ``shares`` (``--shares``, or
+    ``SHARES_ENV``) if given, else as many as the worker budget has for every
+    job, at most ``MAX_SHARES``: all of it for the one job of an instance's
+    warm-up, and one or two for each job of a build of every profile, which
+    has about as many jobs as workers."""
+    if shares is None:
+        try:
+            shares = int(os.environ[SHARES_ENV])
+        except (KeyError, ValueError):
+            shares = get_max_workers(jobs * MAX_SHARES) // max(1, jobs)
+    return max(1, min(int(shares), 256))
+
+
+def shared_jobs(jobs: list[dict], shares: int) -> list[dict]:
+    """Each job as ``shares`` jobs, each building its share of the entries."""
+    if shares <= 1:
+        return jobs
+    return [
+        {
+            **job,
+            "share": (index, shares),
+            "kernel_name": f"{job['kernel_name']}_share{index}of{shares}",
+        }
+        for job in jobs
+        for index in range(shares)
+    ]
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -423,7 +470,35 @@ def main():
         action="store_true",
         help="compile nothing; fail on any kernel the replay needs but the cache lacks",
     )
+    parser.add_argument(
+        "--shares",
+        type=int,
+        default=None,
+        help=f"workers that build each job's kernels side by side (default: as "
+        f"the worker budget allows, at most {MAX_SHARES}; {SHARES_ENV})",
+    )
+    parser.add_argument(
+        "--cu-num",
+        type=int,
+        default=NUM_CU,
+        help="the device's CU count, which names the directory entries are filed in",
+    )
+    parser.add_argument(
+        "--device-name",
+        default=DEVICE_NAME,
+        help="the device's name, by which the tuned combine table names its rows",
+    )
+    parser.add_argument(
+        "--entries-only",
+        action="store_true",
+        help="leave an entry on disk as it is (a warm-up's replay)",
+    )
+    parser.add_argument("--arch", default=ARCH, choices=(ARCH,))
     args = parser.parse_args()
+    if args.entries_only:
+        from aiter.ops.flydsl.aot_cache import ENTRIES_ONLY_ENV
+
+        os.environ[ENTRIES_ONLY_ENV] = "1"
     if args.check:
         # Every launch the replay reaches must load from the cache instead of compiling.
         os.environ["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
@@ -465,8 +540,29 @@ def main():
             situ_beta=args.situ_beta,
             situ_linear_beta=args.situ_linear_beta,
         )
-    results = run_jobs_parallel(compile_one_config, jobs)
+    # A device other than the build's is named in its jobs.
+    device = {}
+    if args.cu_num != NUM_CU:
+        device["cu_num"] = args.cu_num
+    if args.device_name != DEVICE_NAME:
+        device["device_name"] = args.device_name
+    if device:
+        jobs = [{**job, **device} for job in jobs]
+    # --check compiles nothing, so one worker a job checks it all.
+    shares = 1 if args.check else share_count(len(jobs), args.shares)
+    results = run_jobs_parallel(compile_one_config, shared_jobs(jobs, shares))
     failed = sum(result["compile_time"] is None for result in results)
+    times = sorted(
+        (r["compile_time"], r["kernel_name"])
+        for r in results
+        if r["compile_time"] is not None
+    )
+    if times:
+        print(
+            f"[aiter] FlyDSL MegaMoE: {len(jobs)} jobs x {shares} shares, slowest "
+            f"{times[-1][1]} {times[-1][0]:.1f} s, fastest {times[0][0]:.1f} s",
+            flush=True,
+        )
     print(
         f"[aiter] FlyDSL MegaMoE {'cache check' if args.check else 'replay'}: "
         f"{len(results) - failed} ok, {failed} failed",

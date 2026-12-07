@@ -202,6 +202,34 @@ def requested_entries():
         _requested = None
 
 
+# While a replay worker builds its share of a job's entries (``build_share``):
+# (index, count, the distinct entries its prebuilds requested, in order).
+_share: tuple | None = None
+
+
+@contextlib.contextmanager
+def build_share(index: int, count: int):
+    """Build only a share of the entries the prebuilds under it request: the
+    ``index``-th of every ``count`` distinct entries, in the order the host
+    code requests them; the others are only named, as under
+    ``requested_entries``. ``count`` workers that replay the same job, each
+    under its own ``index``, so build its entries once between them, side by
+    side: a job whose host code requests tens of kernels (an instance of an op
+    that builds every variant it may launch) takes as long as the host code
+    and its slowest share, not the sum of its builds. The host code requests
+    its entries in the same order in every worker: they run the same job."""
+    global _share
+    if not 0 <= index < count:
+        raise ValueError(f"share {index} of {count}")
+    if _share is not None:
+        raise RuntimeError("build_share() does not nest")
+    _share = (index, count, {})
+    try:
+        yield
+    finally:
+        _share = None
+
+
 def aot_cache_mode() -> str:
     return _MODE
 
@@ -1192,15 +1220,21 @@ class FlyDSLAotCache:
         runtime's warm-up of an op) skips that launch for an entry already
         on disk: most rows of a tuned table request a kernel another row
         built, and the launch would trace it again. Under
-        ``requested_entries`` the entry is only named.
+        ``requested_entries`` the entry is only named, as is one of another
+        worker's share under ``build_share``.
         """
-        if _requested is not None:
+        if _requested is not None or _share is not None:
             try:
                 entry = self._disk_key(key, args)
             except (TypeError, ValueError):  # a key the cache cannot file
                 entry = repr(key)
-            _requested.add((self.name, entry))
-            return
+            if _requested is not None:
+                _requested.add((self.name, entry))
+                return
+            index, count, seen = _share
+            order = seen.setdefault((self.name, entry), len(seen))
+            if order % count != index:  # another worker's share
+                return
         with self._lock:
             # The export first: its compile is also the compile-only launch.
             if _MODE != "0" and _load_module is not None and not self._jit_only:

@@ -47,7 +47,10 @@ version below.
   `moe_warm_up.warm_up_tuned_shape`), and the replay of another
   op is listed there with the caches it fills (`WARM_UP_MODULES`), and the
   first launch of a process that misses an entry of one runs it for the
-  device (`aot_warm_up.py`); both unless `AITER_FLYDSL_AOT_WARM_UP=0`. Follow
+  device (`aot_warm_up.py`); both unless `AITER_FLYDSL_AOT_WARM_UP=0`. A
+  MegaMoE instance of a profile no build prebuilt warms it up too
+  (`aot_warm_up.warm_up_instance`), only with `AITER_FLYDSL_AOT_WARM_UP=1`.
+  Follow
   `.claude/skills/flydsl-aot-export/SKILL.md` to convert or review one;
   `docs/flydsl_aot_cache.md` has the design.
 - **Legacy `buffer_ops`.** `aiter/ops/flydsl/kernels/buffer_ops.py` exists for
