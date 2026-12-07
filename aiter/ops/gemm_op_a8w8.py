@@ -1877,12 +1877,16 @@ def _gemm_a8w8_blockscale_native(
     isBpreshuffled: bool = False,
     split_k: int | None = None,
 ) -> torch.Tensor:
-    """The body of :func:`gemm_a8w8_blockscale`, which routes to no provider.
+    """The body of :func:`gemm_a8w8_blockscale` on row-major scales, which
+    routes to no provider.
 
-    The public name is a routed custom op, whose fake runs in place of the
-    body on FakeTensors. The FlyDSL AOT replay (``aiter/aot/flydsl/gemm.py``)
-    calls this one, so that its dry run reaches the FlyDSL kernels of the
-    tuned rows, as the bpreshuffle replay names ``out=``.
+    The public name is a ``torch_compile_guard`` custom op; on row-major scales
+    it calls :func:`_gemm_a8w8_blockscale_routed`, the routed custom op, which
+    runs this body unless a provider serves the call. Both ops' fakes run in
+    place of the body on FakeTensors. The FlyDSL AOT replay
+    (``aiter/aot/flydsl/gemm.py``) calls this one, so that its dry run reaches
+    the FlyDSL kernels of the tuned rows, as the bpreshuffle replay names
+    ``out=``.
     """
     is_group32 = _group32_w_scale_block(XQ, WQ, x_scale, w_scale) is not None
     # A malformed byte-scale layout must not fall through to FP32 CK dispatch.
