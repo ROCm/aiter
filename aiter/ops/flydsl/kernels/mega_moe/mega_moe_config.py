@@ -569,6 +569,10 @@ class FusedStage2Knobs:
     # the unit's m-tile is complete) right after the current unit's close RMW, so the waves go from the close
     # barrier into the next unit without the claim loop's two head barriers.
     fast_next: bool = False
+    # Large-input fused kernel: a GEMM2 unit leaves its peer stores in flight; the CTA's next unit drains them and
+    # runs the close (RMW, closing unit's scale and arrival sends) after its K-loop, from a second LDS copy of the
+    # route rows; the CTA's last unit closes after the claim loop. Outputs are unchanged.
+    defer_close: bool = False
     # With unit128: 1 reads each A operand one MFMA group ahead of its use.
     unit128_a_look: int = 0
     # With unit128: the K-step's MFMA groups by which the next step's W2 loads are all issued (0: spread over all).
