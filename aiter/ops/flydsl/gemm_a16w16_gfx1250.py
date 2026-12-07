@@ -144,6 +144,15 @@ def gemm_a16w16(
     out_dtype_str = {torch.float16: "f16", torch.bfloat16: "bf16"}.get(dtype, "f32")
 
     split_cat, split_cat_args = None, ()
+    split_outs = (k_out, v_out, k_rope)
+    if split_sizes is None:
+        assert all(
+            t is None for t in split_outs
+        ), "k_out, v_out and k_rope are split-cat outputs: they need split_sizes"
+    else:
+        assert all(
+            t is not None for t in split_outs
+        ), "split_sizes needs k_out, v_out and k_rope"
     if split_sizes is not None:
         # The kernel stores K through Y and takes V and k_rope as extra arguments.
         k_size, v_size = split_sizes
@@ -172,6 +181,12 @@ def gemm_a16w16(
             )
             return ld
 
+        # The kernel bounds k_rope by M * its row stride, as the outputs.
+        rope_ld = k_rope.stride(0) if M > 1 else rope_size
+        assert rope_ld >= rope_size, (
+            f"k_rope rows must hold {rope_size} values, "
+            f"got strides {tuple(k_rope.stride())}"
+        )
         split_cat = (k_size, v_size, rope_size)
         y_buf, ldy = k_out, row_stride("k_out", k_out, k_size + rope_size)
         split_cat_args = (
@@ -180,7 +195,7 @@ def gemm_a16w16(
             k_out.stride(1),
             row_stride("v_out", v_out, v_size),
             v_out.stride(1),
-            k_rope.stride(0),
+            rope_ld,
         )
     elif y is not None:
         assert (

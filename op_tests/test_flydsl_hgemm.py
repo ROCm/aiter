@@ -1833,8 +1833,27 @@ def check_split_cat_contracts(dtype):
         )
     except AssertionError as e:
         assert "k_out rows" in str(e), e
-        return
-    raise AssertionError("split-cat accepted a head-major k_out")
+    else:
+        raise AssertionError("split-cat accepted a head-major k_out")
+    # A k_rope whose rows overlap (an expanded row, stride 0) would be read
+    # past the kernel's M * stride bound as zeros: rejected.
+    rejected = {
+        "k_rope rows": {
+            "k_out": k_out.transpose(0, 1).contiguous(),
+            "v_out": v_out,
+            "k_rope": rope[:1].expand(m, -1),
+            "split_sizes": (k_size, v_size),
+        },
+        # k_out / v_out / k_rope without split_sizes would be ignored.
+        "need split_sizes": {"k_out": k_out.transpose(0, 1).contiguous()},
+    }
+    for want, kwargs in rejected.items():
+        try:
+            flydsl_hgemm(a, w, **kwargs, **_SPLIT_CAT_TILE)
+        except AssertionError as e:
+            assert want in str(e), (want, e)
+            continue
+        raise AssertionError(f"split-cat accepted a call it must reject: {want}")
 
 
 def summarize(title, rows):
