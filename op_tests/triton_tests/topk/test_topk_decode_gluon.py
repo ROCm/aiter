@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+import pytest
+import torch
+
+from aiter.ops.topk import top_k_per_row_decode
+from aiter.ops.triton.topk_decode import top_k_per_row_decode_gluon
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+K = 2048
+pytestmark = pytest.mark.skipif(get_arch() != "gfx1250", reason="gfx1250 only")
+
+
+def _logits(dist, rows, width, g):
+    x = torch.randn((rows, width), device="cuda", generator=g)
+    if dist == "bf16":  # ties around the k-th value
+        return x.bfloat16().float()
+    if dist == "nan_inf":  # NaN of both signs (ranked above +inf), +-inf, -0 and +0
+        r = torch.rand((rows, width), device="cuda", generator=g)
+        x[r < 0.001] = float("nan")
+        x[(r >= 0.001) & (r < 0.002)] = -float("nan")
+        x[(r >= 0.002) & (r < 0.003)] = float("inf")
+        x[(r >= 0.003) & (r < 0.004)] = float("-inf")
+        x[(r >= 0.004) & (r < 0.2)] = 0.0
+        x[(r >= 0.2) & (r < 0.4)] = -0.0
+        return x
+    if dist == "all_equal":  # the k-th value tied across the row
+        return torch.full((rows, width), 0.5, device="cuda")
+    if dist == "ascending":  # every value a new maximum
+        return torch.sort(x, dim=1)[0]
+    return x
+
+
+# one case a path: short rows (copy), one block (registers; LDS list), rows split over blocks, ties at the k-th value, a missed sample
+@pytest.mark.parametrize(
+    "dist,rows,width,next_n",
+    [
+        ("random", 8, 6000, 1),
+        ("random", 300, 30000, 1),
+        ("random", 16, 200000, 1),
+        ("random", 14, 1 << 20, 7),
+        ("bf16", 8, 131072, 1),
+        ("nan_inf", 8, 40000, 1),
+        ("all_equal", 8, 40000, 1),
+        ("ascending", 4, 40000, 1),
+    ],
+)
+def test_topk_decode_gluon(dist, rows, width, next_n):
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = _logits(dist, rows, width, g)
+    reqs = rows // next_n
+    lens = torch.randint(1, width + 1, (reqs,), device="cuda", generator=g)
+    lens[0] = width
+    lens[-1] = min(1000, width)
+    lens = lens.int()
+    ref_i = torch.empty((rows, K), dtype=torch.int32, device="cuda")
+    ref_v = torch.empty((rows, K), dtype=torch.float32, device="cuda")
+    top_k_per_row_decode(
+        x, next_n, lens, ref_i, rows, x.stride(0), 1, K, stable=True, values=ref_v
+    )
+    out_i = torch.full_like(ref_i, -7)
+    out_v = torch.full_like(ref_v, 7.0)
+    top_k_per_row_decode_gluon(x, next_n, lens, out_i, K, values=out_v)
+    assert torch.equal(out_i, ref_i)
+    assert torch.equal(out_v.view(torch.int32), ref_v.view(torch.int32))
