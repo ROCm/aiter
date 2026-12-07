@@ -674,3 +674,47 @@ hipError_t launch_h64_head_tile32_reduce(const FusedNormRopeAttnRopeCastParams& 
         return launch_h64_head_tile32_reduce_impl<5>(args, stream);
     return hipErrorInvalidValue;
 }
+
+template <int Splits>
+static hipError_t reduce_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream)
+{
+    constexpr int heads = 64;
+    const int bulk = h64_compact_tail_base(args.tokens, args.num_splits);
+    FusedNormRopeAttnRopeCastParams tail{};
+    tail.N            = args.tokens - bulk;
+    tail.H            = heads;
+    tail.partial_ptr  = args.partial;
+    tail.attn_sink_ptr = args.sink;
+    tail.cos_ptr      = args.cos;
+    tail.sin_ptr      = args.sin;
+    tail.positions64  = args.positions64;
+    tail.positions_ptr = static_cast<const uint8_t*>(args.positions) +
+                         bulk * (args.positions64 ? sizeof(int64_t) : sizeof(int32_t));
+    tail.output_q_ptr = args.out + bulk * heads * 512;
+    tail.output_s_ptr = args.scales + bulk * heads * 16;
+    // For longer tails the wave reducer consumes contiguous lanes of the partial
+    // tile and emits 16 workgroups per query. The head reducer wins for short tails.
+    if constexpr(Splits != 8)
+    {
+        if(bulk == 512)
+        {
+            fused_decode_wave_reduce<heads, Splits, false>
+                <<<dim3(tail.N, 4, 4), 64, 0, stream>>>(tail);
+            return hipGetLastError();
+        }
+    }
+    fused_norm_rope_attn_rope_cast_reduce_head_kernel<Splits>
+        <<<dim3(tail.N, heads), 128, 0, stream>>>(tail);
+    return hipGetLastError();
+}
+
+hipError_t reduce_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream)
+{
+    switch(args.num_splits)
+    {
+    case 8: return reduce_split_tail<8>(args, stream);
+    case 4: return reduce_split_tail<4>(args, stream);
+    case 2: return reduce_split_tail<2>(args, stream);
+    default: return hipErrorInvalidValue;
+    }
+}
