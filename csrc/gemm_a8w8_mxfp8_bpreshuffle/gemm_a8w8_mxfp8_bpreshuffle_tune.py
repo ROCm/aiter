@@ -37,6 +37,7 @@ shapes, and a row's kernelId is the kernel's id in that list.
 
 """
 
+import argparse
 import math
 import re
 import sys
@@ -56,8 +57,14 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
     MXFP8_ROW_W32X32_PIPELINES,
     MXFP8_ROW_W128X128_PIPELINES,
 )
+from aiter.ops.gemm_op_a8w8 import (
+    MXFP8_SELECTION_FAMILY,
+    MXSCALE_SELECTION_FAMILY,
+    mx_gemm_selection,
+)
 from aiter.ops.gemm_op_common import with_mxscale_w_scale_block
 from aiter.ops.shuffle import shuffle_weight
+from aiter.utility import dispatch_verification
 from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
 
@@ -699,6 +706,12 @@ def run_gemm_flydsl_gfx1250(x, weight_shuffle, x_scale, w_scale, out, kernel_nam
 
 
 class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
+    SELECTION_PROBE_MODULE = (
+        "csrc.gemm_a8w8_mxfp8_bpreshuffle.gemm_a8w8_mxfp8_bpreshuffle_tune"
+    )
+    SELECTION_FAMILY = MXFP8_SELECTION_FAMILY
+    _mxscale_table = False
+
     ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **GemmCommonTuner.ARG_DEFAULTS,
         "tune_file": TUNED_FILE,
@@ -763,6 +776,8 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
 
     def pre_process(self, args):
         self._mxscale_table = args.mxscale_table
+        if self._mxscale_table:
+            self.SELECTION_FAMILY = MXSCALE_SELECTION_FAMILY
         if self._mxscale_table and args.tune_file == TUNED_FILE:
             args.tune_file = MXSCALE_TUNED_FILE
         if args.libtype == "opus" and not self._mxscale_table:
@@ -874,84 +889,24 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
     def calculate(self, results, bpes=(1, 1, 2)):
         return super().calculate(results, bpes=(1, 1, 2))
 
-    def run_config(self, args):
-        from aiter.ops.gemm_op_a8w8 import (
-            gemm_a8w8_blockscale_bpreshuffle,
-            gemm_a8w8_mxfp8_bpreshuffle,
-            get_mxscale_bpreshuffle_config,
+    def expected_selection(self, row):
+        """What dispatch records for a tuned row. gfx1250 rows of the mxscale
+        table run through branches that record nothing, so they are only run."""
+        libtype = row.get("libtype")
+        if libtype is None or pd.isna(libtype):
+            return None
+        if not self._mxscale_table:
+            return mx_gemm_selection(MXFP8_SELECTION_FAMILY, libtype, row["kernelName"])
+        if row.get("gfx") != "gfx950":
+            return None
+        return mx_gemm_selection(
+            MXSCALE_SELECTION_FAMILY, libtype, row["kernelName"], row["kernelId"]
         )
-        from aiter.test_common import checkAllclose, run_perftest
 
-        if self._mxscale_table and self.get_gfx() == "gfx950":
-            configs = (
-                get_mxscale_bpreshuffle_config(
-                    int(row.M),
-                    int(row.N),
-                    int(row.K),
-                    getattr(row, "w_scale_block", W_SCALE_BLOCK),
-                )
-                for row in self.untunedf.itertuples()
-            )
-            ensure_opus_kids_compiled(
-                {
-                    int(config["kernelId"])
-                    for config in configs
-                    if config is not None and config["libtype"] == "opus"
-                },
-                cu_num=self.get_cu_num(),
-            )
-        production_op = (
-            gemm_a8w8_blockscale_bpreshuffle
-            if self._mxscale_table
-            else gemm_a8w8_mxfp8_bpreshuffle
-        )
-        results = []
-        for _, row in self.untunedf.iterrows():
-            m, n, k = int(row["M"]), int(row["N"]), int(row["K"])
-            block = row.get("w_scale_block", W_SCALE_BLOCK)
-            shape = f"({m}, {n}, {k}, {block})"
-            allowed, allowed_desc = self._get_run_config_err_ratio_limit(row, args)
-            try:
-                if not self._mxscale_table and block != W_SCALE_BLOCK:
-                    raise ValueError(
-                        f"{block} production validation requires --mxscale_table"
-                    )
-                data = generate_data(m, n, k, 0, block)
-                if self.get_gfx() == "gfx1250" and block == W_SCALE_BLOCK:
-                    from aiter.ops.shuffle import shuffle_mxfp8fp4_scale
-
-                    data["w_scale"] = shuffle_mxfp8fp4_scale(data["w_scale"])
-                output, us = run_perftest(
-                    production_op,
-                    data["x"],
-                    data["weight_shuffle"],
-                    data["x_scale"],
-                    data["w_scale"],
-                    out=data["out"],
-                    num_warmup=args.warmup,
-                    num_iters=args.iters,
-                )
-                if not math.isfinite(us) or us <= 0:
-                    raise RuntimeError(f"invalid production timing {us}")
-                err = checkAllclose(
-                    run_torch(data["x_deq"], data["w_deq"]),
-                    output,
-                    msg=f"run_config {shape}",
-                    catastrophic_check=True,
-                )
-                status = (
-                    "ok"
-                    if err <= allowed
-                    else f"mismatch:err_ratio={err:.6g}(>{allowed_desc})"
-                )
-                results.append({"shape": shape, "e2e_us": us, "status": status})
-            except Exception as error:  # noqa: BLE001
-                results.append(
-                    {"shape": shape, "e2e_us": -1, "status": f"error:{error}"}
-                )
-            finally:
-                torch.cuda.empty_cache()
-        return results
+    def verify_dispatch(self, row, config_file, args):
+        # The probe child does not see --mxscale_table: the row names the table.
+        row = {**dict(row), "table": "mxscale" if self._mxscale_table else "mxfp8"}
+        return super().verify_dispatch(row, config_file, args)
 
     def tune(self, untunedf, tunedf, args):
         gfx = self.get_gfx()
@@ -1174,7 +1129,62 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         return pd.concat([pd.DataFrame(r) for r in rows], ignore_index=True)
 
 
+LARGE_SHAPE_BYTES = 1 << 30
+
+
+def selection_probe(row, warmup, iters):
+    """The child side of verify_dispatch: run one row through the public op,
+    check it against the reference and time it."""
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    from aiter.ops.gemm_op_a8w8 import (
+        gemm_a8w8_blockscale_bpreshuffle,
+        gemm_a8w8_mxfp8_bpreshuffle,
+    )
+    from aiter.test_common import checkAllclose, run_perftest
+
+    m, n, k = (int(row[key]) for key in ("M", "N", "K"))
+    block = str(row.get("w_scale_block", W_SCALE_BLOCK))
+    mxscale = row.get("table") == "mxscale"
+    if not mxscale and block != W_SCALE_BLOCK:
+        raise ValueError(f"{block} production validation requires --mxscale_table")
+    if row.get("libtype") == "opus":
+        ensure_opus_kids_compiled({int(row["kernelId"])}, cu_num=get_cu_num())
+    data = generate_data(m, n, k, 0, block)
+    if get_gfx_runtime() == "gfx1250" and block == W_SCALE_BLOCK:
+        from aiter.ops.shuffle import shuffle_mxfp8fp4_scale
+
+        data["w_scale"] = shuffle_mxfp8fp4_scale(data["w_scale"])
+    op = gemm_a8w8_blockscale_bpreshuffle if mxscale else gemm_a8w8_mxfp8_bpreshuffle
+    operands = (data["x"], data["weight_shuffle"], data["x_scale"], data["w_scale"])
+    operand_bytes = sum(t.numel() * t.element_size() for t in (*operands, data["out"]))
+    # run_perftest copies the operands to defeat the cache. Copies of a large
+    # shape fill the GPU, so such a shape runs on one copy.
+    # The profiler needs at least two iterations.
+    output, latency_us = run_perftest(
+        op,
+        *operands,
+        out=data["out"],
+        num_warmup=int(warmup),
+        num_iters=max(2, int(iters)),
+        num_rotate_args=1 if operand_bytes > LARGE_SHAPE_BYTES else 0,
+    )
+    err = checkAllclose(
+        run_torch(data["x_deq"], data["w_deq"]),
+        output,
+        msg=f"selection probe ({m}, {n}, {k}, {block})",
+        catastrophic_check=True,
+    )
+    allowed, desc = GemmCommonTuner._get_run_config_err_ratio_limit(
+        GemmA8W8MXFP8BpreshuffleTuner, row, argparse.Namespace()
+    )
+    if err > allowed:
+        raise AssertionError(f"err_ratio={err:.6g} above {desc}")
+    return {"latency_us": float(latency_us)}
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == [dispatch_verification.SELECTION_PROBE_FLAG]:
+        raise SystemExit(dispatch_verification.run_selection_probe(selection_probe))
     key = ["gfx", "cu_num", "M", "N", "K", "w_scale_block"]
     resultList = [
         "libtype",

@@ -33,6 +33,7 @@ from ..ops.gemm_op_common import (
 )
 from ..plugin import route as _route
 from ..utility import dtypes
+from ..utility.dispatch_verification import record_selection
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
@@ -1575,6 +1576,30 @@ MXSCALE_BMM_KERNEL_ID = "bmm"
 MXSCALE_MXFP8_KERNEL_ID = "mxfp8"
 _MXSCALE_RAW_KERNEL_IDS = (MXSCALE_BMM_KERNEL_ID, MXSCALE_MXFP8_KERNEL_ID)
 
+# The selection that dispatch records for a tuned row, and that the tuner
+# expects from the row. Both sides call mx_gemm_selection.
+MXFP8_SELECTION_FAMILY = "a8w8_mxfp8_bpreshuffle"
+MXSCALE_SELECTION_FAMILY = "a8w8_blockscale_mxscale_bpreshuffle"
+
+
+def mx_gemm_selection(family, libtype, kernel_name, kernel_id=None) -> dict:
+    selection = {"libtype": libtype, "kernelName": kernel_name}
+    if family == MXSCALE_SELECTION_FAMILY:
+        selection["kernelId"] = kernel_id
+    return selection
+
+
+def _mxscale_selection(config) -> dict:
+    # No row serves the call: the batched GEMM picks its own kernel.
+    if config is None:
+        return {"libtype": "heuristic"}
+    return mx_gemm_selection(
+        MXSCALE_SELECTION_FAMILY,
+        config["libtype"],
+        config["kernelName"],
+        config["kernelId"],
+    )
+
 
 @functools.cache
 def _load_mxscale_bpreshuffle_tuned() -> dict:
@@ -1719,6 +1744,7 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
         ):
             from .opus import opus_gemm
 
+            record_selection(MXSCALE_SELECTION_FAMILY, **_mxscale_selection(config))
             return opus_gemm(
                 XQ,
                 WQ,
@@ -1748,6 +1774,7 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
             f"mxscale bpreshuffle row {config['libtype']}/{config['kernelId']} "
             f"has no implementation"
         )
+    record_selection(MXSCALE_SELECTION_FAMILY, **_mxscale_selection(config))
     if Y.dtype != dtypes.bf16:
         # OPUS and the gfx950 BMM write BF16 only. The mxpsh runner supports
         # FP16 and consumes the same raw E8M0 scales and preshuffled weights.
@@ -3321,7 +3348,11 @@ def gemm_a8w8_mxfp8_bpreshuffle(
     w_scale_block = _MXFP8_W_SCALE_BLOCK
     if gfx == "gfx950" and w_scale.dim() == 2:
         w_scale_block = mxscale_w_scale_block(tuple(w_scale.shape), N, K)
-    _, kernel_name, _ = _get_mxfp8_bpreshuffle_config(M, N, K, w_scale_block)
+    libtype, kernel_name, _ = _get_mxfp8_bpreshuffle_config(M, N, K, w_scale_block)
+    record_selection(
+        MXFP8_SELECTION_FAMILY,
+        **mx_gemm_selection(MXFP8_SELECTION_FAMILY, libtype, kernel_name),
+    )
     if gfx == "gfx950":
         is_bmm = kernel_name is not None and kernel_name.startswith(
             f"{_BMM_MFMA_NAME_PREFIX}_"

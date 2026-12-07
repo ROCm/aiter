@@ -17,6 +17,7 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_dispatch_verification.py` | 1 | No | `dispatch_verification` against a stub family: verified, wrong selection, wrong output, unchecked, other-GPU rows; `TunerCommon.run_config` against the config file's row, unchecked-row warning, model_configs merge |
 | `test_block_race.py` | 1 | No | Interleaved elimination race: incumbent protection, resume, tie-breaking, from synthetic latencies |
 | `test_a16w16_tuner_contract.py` | 1 | No (two tests use a GPU when present) | A16W16 tuning contract: both wrappers exit non-zero on a failed tune, `expected_selection` equals what `gemm_a16w16` records for every shipped row, the OPUS tuner keeps the 0.05 `errRatio`, half-NaN and 2x candidates are `mismatch` |
+| `test_mx_gemm_tuner_contract.py` | 1 | No | MX GEMM tuner (`a8w8_mxfp8_bpreshuffle` and `a8w8_blockscale_mxscale_bpreshuffle`): `expected_selection` per table, dispatch records the same selection for every row of the shipped CSVs, `--run_config` of a mixed gfx950 and gfx1250 table, a failed tune exits non-zero |
 | `test_online_tune.py` | 1 | No | `AITER_ONLINE_TUNE` decision logic, `mp_lock` synchronization, MainFunc CSV write, cfg_2stages reload |
 | `test_fmoe_winner_replay.py` | 1 | No | `FmoeTuner.post_process` winner on hand-made results: filters, stage pairing, ties, power ranking, fairness costs, FLAT head-to-head (timing replaced) |
 | `test_fmoe_tune_dispatch.py` | 1 | No | `FmoeTuner.tune()` generator dispatch, opus/FlyDSL shape filters, grouped and MXFP4 candidate selection, `result_to_csv` |
@@ -98,6 +99,7 @@ python3 -m unittest op_tests.tuning_tests.test_csv_validation \
   op_tests.tuning_tests.test_fmoe_task_record \
   op_tests.tuning_tests.test_fmoe_ck_swiglu_limit \
   op_tests.tuning_tests.test_fmoe_aiter_import \
+  op_tests.tuning_tests.test_mx_gemm_tuner_contract \
   op_tests.tuning_tests.test_online_tune -v
 python3 -m pytest op_tests/tuning_tests/test_fhmoe_tuner.py -v
 
