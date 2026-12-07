@@ -264,6 +264,11 @@ def compile_gemm_fp8_1wave(
         slots = [None] * U
         for s in range_constexpr(min(LA, SW)):
             slots[s] = load_step(s)
+            # keep the prologue loads in issue order (step 0 first): without the fence the scheduler issues step 0
+            # last, and the wait before the first MFMAs of every ring trip then drains all the lookahead loads.
+            # With LA == 1 there is one prologue step and the waits are already exact: no fence, same code as before
+            if const_expr(LA >= 2):
+                rocdl.sched_barrier(0)
 
         def pack(acc, fifo, slots):
             flat = list(acc) + [f[0] for f in fifo] + [f[1] for f in fifo]
