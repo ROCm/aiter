@@ -23,6 +23,8 @@ CK2STAGES = "ck2stages"  # moe_ck2stages_gemm{1,2}_...
 CKTILE = "cktile"  # cktile_... and the swiglu_mxfp4_bf16_cktile alias
 FLYDSL = "flydsl"  # flydsl_moe{1,2}_a.._w.._<out>_tMxNxK[_opts]
 FLYDSL_LAYOUT = "flydsl_layout"  # flydsl_moe2_layout_a.._w.._<out>_tMxNxK[_opts]
+# flydsl_moe{1,2}_blockscale_1w_MxN: no v2 segment owns it, the legacy code runs it
+FLYDSL_BLOCKSCALE = "flydsl_blockscale"
 MXMOE = "mxmoe"  # flydsl_mxmoe_g{1,2}_aXwY_MxNxK[_opts]
 OPUS = "opus"  # opus_moe{1,2}[_layout]_...
 IMPL = "impl"  # impl__<name>__<config>: a whole-graph implementation
@@ -35,6 +37,7 @@ FAMILIES = (
     CKTILE,
     FLYDSL,
     FLYDSL_LAYOUT,
+    FLYDSL_BLOCKSCALE,
     MXMOE,
     OPUS,
     IMPL,
@@ -88,6 +91,9 @@ _FLYDSL = re.compile(
     r"flydsl_moe(?P<stage>[12])(?P<layout>_layout)?_a(?P<a>[a-z0-9]+)_w(?P<w>[a-z0-9]+)_"
     r"(?P<out>[a-z0-9]+)_t(?P<tile_m>\d+)x(?P<tile_n>\d+)x(?P<tile_k>\d+)"
     r"(?P<opts>(?:_[A-Za-z0-9]+)*)"
+)
+_FLYDSL_BLOCKSCALE = re.compile(
+    r"flydsl_moe(?P<stage>[12])_blockscale_(?P<waves>\d+)w_(?P<tile_m>\d+)x(?P<tile_n>\d+)"
 )
 _MXMOE = re.compile(
     r"flydsl_mxmoe_g(?P<stage>[12])_a(?P<a>\d+)w(?P<w>\d+)_"
@@ -173,6 +179,15 @@ def _format_flydsl(k):
     )
 
 
+def _parse_flydsl_blockscale(m):
+    return int(m["stage"]), _ints(m, "waves", "tile_m", "tile_n")
+
+
+def _format_flydsl_blockscale(k):
+    f = k.fields
+    return f"flydsl_moe{k.stage}_blockscale_{f['waves']}w_{f['tile_m']}x{f['tile_n']}"
+
+
 def _parse_mxmoe(m):
     fields = {
         **_ints(m, "a", "w", "tile_m", "tile_n", "tile_k"),
@@ -214,6 +229,7 @@ _FORMATTERS = {
     CKTILE: _format_cktile,
     FLYDSL: _format_flydsl,
     FLYDSL_LAYOUT: _format_flydsl,
+    FLYDSL_BLOCKSCALE: _format_flydsl_blockscale,
     MXMOE: _format_mxmoe,
     OPUS: _format_opus,
     IMPL: _format_impl,
@@ -250,6 +266,7 @@ def parse(name) -> KernelName | None:
         (CK2STAGES, _CK, _parse_ck),
         (ASM, _ASM, _parse_asm),
         (MXMOE, _MXMOE, _parse_mxmoe),
+        (FLYDSL_BLOCKSCALE, _FLYDSL_BLOCKSCALE, _parse_flydsl_blockscale),
     ):
         m = pattern.fullmatch(name)
         if m:
