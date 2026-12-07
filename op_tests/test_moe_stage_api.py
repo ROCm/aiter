@@ -501,14 +501,18 @@ M3_E, M3_TOPK, M3_HIDDEN, M3_INTER = 128, 4, 6144, 3072
 M3 = _MoeShape(M3_E, M3_TOPK, M3_HIDDEN, M3_INTER, ActivationType.Swiglu, 7.0)
 # Its 32768-token bucket: the reduce GEMM2 at a 128x128 tile.
 M3_G2_T128 = "flydsl_moe2_layout_afp4_wfp4_bf16_t128x128x256_reduce_persist_sbm128"
-# DeepSeek-V3 at TP8 (256 experts, top-8, hidden 7168, inter 256): a decode row
-# of aiter's DeepSeek-V3 MXFP4 table, a BM 16 MXMOE pair with an atomic GEMM2.
+# DeepSeek-V3 at TP8 (256 experts, top-8, hidden 7168, inter 256): its 1024-token
+# row in aiter's DeepSeek-V3 MXFP4 table, a BM 32 MXMOE pair with a reduce GEMM2.
 DSV3 = _MoeShape(256, 8, 7168, 256, ActivationType.Silu, None)
-DSV3_G1_BM16 = "flydsl_mxmoe_g1_a4w4_16x256x256_f16in_nt"
-DSV3_G2_BM16 = "flydsl_moe2_layout_afp4_wfp4_bf16_t16x256x256_atomic_sbm16"
+DSV3_ROW = (
+    1024,
+    32,
+    "flydsl_mxmoe_g1_a4w4_32x256x256_nt_xcd2",
+    "flydsl_moe2_layout_afp4_wfp4_bf16_t32x256x256_reduce_nt_sbm32",
+)
 # GLM-5.3-Flash (289 experts, top-9, hidden 4096, inter 1024) and one MXMOE pair
-# with an atomic GEMM2 for each tile class (BM x BK) not run on the shapes
-# above: (token, block_m, GEMM1, GEMM2), from its table unless noted.
+# with an atomic GEMM2 for each tile class (BM 32 / 64 / 128 x BK 128 / 256)
+# not run on the shapes above: (token, block_m, GEMM1, GEMM2), from its table unless noted.
 # Kimi-K3 (896 experts, top-16, hidden 3584, inter 384, SiTUv2): aiter runs
 # MXMOE under EP only for SiTUv2 at BM > 16; a reduce row from its table.
 KIMI = _MoeShape(896, 16, 3584, 384, ActivationType.Situv2, None)
@@ -520,12 +524,6 @@ KIMI_ROW = (
 )
 GLM = _MoeShape(289, 9, 4096, 1024, ActivationType.Silu, None)
 GLM_ATOMIC_ROWS = [
-    (
-        32,
-        16,
-        "flydsl_mxmoe_g1_a4w4_16x128x256_f16in_nt",
-        "flydsl_moe2_layout_afp4_wfp4_bf16_t16x128x128_atomic_nt_sbm16",
-    ),
     (  # its inter-256 rows
         512,
         32,
@@ -735,6 +733,9 @@ def test_mxmoe_v2_metadata_supports_overrides():
     assert supported(M3_G2.replace("_reduce_", "_atomic_"))
     assert not supported(M3_G2.replace("_reduce_persist", "_scatter"))
     assert not supported("flydsl_mxmoe_g2_a4w4_128x256x256")  # native GEMM2
+    # BM 16 with an FP4 intermediate: GEMM1 sorts the routes itself.
+    metadata = _make_mxfp4_metadata(M3_G1_BM16, M3_G2_BM16, "separated", 0)
+    assert not supports_stage2_overrides(metadata)
 
 
 def _slot_sum(per_slot: torch.Tensor) -> torch.Tensor:
@@ -857,35 +858,35 @@ def test_mxmoe_v2_atomic_per_slot_rows(pin_m3_rows, m3_experts):
     _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
 
 
-@pytest.mark.parametrize("token", [13, 16])
-def test_mxmoe_v2_atomic_bm16_per_slot(pin_m3_rows, m3_experts, token):
-    """A decode-size MXMOE pair (BM 16, atomic GEMM2, MXFP4 activations as in
-    aiter's MiniMax-M3 table): the summed output is the per-slot rows' atomic
-    sum."""
+def test_mxmoe_v2_bm16_rows_take_no_overrides(pin_m3_rows, m3_experts):
+    """A BM 16 MXMOE row (aiter's MiniMax-M3 decode pair, FP4 intermediate)
+    sorts the routes inside its GEMM1, in no fixed order from one prepare to
+    the next, so an a2 from another prepare would not match its rows: it
+    takes no overrides, and runs as before without them."""
     pin_m3_rows((16, 16, M3_G1_BM16, M3_G2_BM16))
-    inputs = _m3_inputs(m3_experts, token, M3_G2_BM16, quant_dtype_a=dtypes.fp4x2)
-    assert supports_stage2_overrides(inputs)
-    per_slot = fused_moe_run_stage2(inputs, per_slot=True)
-    assert per_slot.shape == (token, M3_TOPK, M3_HIDDEN)
-    _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
+    inputs = _m3_inputs(m3_experts, 13, M3_G2_BM16, quant_dtype_a=dtypes.fp4x2)
+    assert not supports_stage2_overrides(inputs)
+    with pytest.raises(NotImplementedError):
+        fused_moe_run_stage2(inputs, per_slot=True)
+    assert fused_moe_run_stage2(inputs).shape == (13, M3_HIDDEN)
 
 
-@pytest.mark.parametrize("token", [13, 32])
-def test_mxmoe_v2_atomic_bm16_per_slot_dsv3(pin_m3_rows, token):
-    """Off MiniMax-M3: DeepSeek-V3's decode row (top-8, hidden 7168, SiLU, BM
-    16, atomic GEMM2). The summed output is the per-slot rows' atomic sum."""
-    rows = [(t, 16, DSV3_G1_BM16, DSV3_G2_BM16) for t in (16, 32)]
-    pin_m3_rows(*rows, shape=DSV3)
+def test_mxmoe_v2_per_slot_dsv3(pin_m3_rows):
+    """Off MiniMax-M3: DeepSeek-V3's BM 32 reduce row (top-8, hidden 7168,
+    SiLU). Per-slot rows sum in slot order to the default output's bytes, each
+    in its own slot."""
+    token, kernel_name2 = DSV3_ROW[0], DSV3_ROW[3]
+    pin_m3_rows(DSV3_ROW, shape=DSV3)
     experts = _m3_experts(DSV3.inter, 2, DSV3)
     inputs = _m3_inputs(
-        experts, token, DSV3_G2_BM16, quant_dtype_a=dtypes.fp4x2, shape=DSV3
+        experts, token, kernel_name2, quant_dtype_a=dtypes.fp4x2, shape=DSV3
     )
     assert supports_stage2_overrides(inputs)
     per_slot = fused_moe_run_stage2(inputs, per_slot=True)
     assert per_slot.shape == (token, DSV3.topk, DSV3.hidden)
     assert per_slot.abs().sum() > 0
-    _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
-    _check_slots_follow_routes(per_slot, experts, token, DSV3_G2_BM16, DSV3)
+    _check(fused_moe_run_stage2(inputs), _slot_sum(per_slot), exact=True)
+    _check_slots_follow_routes(per_slot, experts, token, kernel_name2, DSV3)
 
 
 def test_mxmoe_v2_per_slot_expert_mask(pin_m3_rows):
@@ -917,20 +918,12 @@ def test_mxmoe_v2_per_slot_expert_mask(pin_m3_rows):
 # MXMOE GEMM1's scale rows depend on the width: (token, block_m, GEMM1, GEMM2)
 # from its inter-512 rows.
 GLM288 = _MoeShape(288, 8, 4096, 512, ActivationType.Silu, None)
-GLM288_ROWS = [
-    (
-        512,
-        32,
-        "flydsl_mxmoe_g1_a4w4_32x64x256_nt_kw4_xcd2_w2",
-        "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32",
-    ),
-    (
-        32,
-        16,
-        "flydsl_mxmoe_g1_a4w4_16x128x256_f16in_nt",
-        "flydsl_moe2_layout_afp4_wfp4_bf16_t16x128x128_atomic_sbm16",
-    ),
-]
+GLM288_ROW = (
+    512,
+    32,
+    "flydsl_mxmoe_g1_a4w4_32x64x256_nt_kw4_xcd2_w2",
+    "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32",
+)
 
 
 def test_mxmoe_v2_wider_a2_below_1024(pin_m3_rows):
@@ -938,7 +931,7 @@ def test_mxmoe_v2_wider_a2_below_1024(pin_m3_rows):
     depend on the width: an a2 twice as wide (512) with its a2_scale and w2,
     run on the 256-wide experts' inputs, gives the wider experts' per-slot
     rows bitwise; with the narrow a2_scale it is refused."""
-    row = GLM288_ROWS[0]
+    row = GLM288_ROW
     token = row[0]
     pin_m3_rows(row, shape=GLM288, inters=(256, 512))
     kw = {"kernel_name2": row[3], "quant_dtype_a": dtypes.fp4x2, "shape": GLM288}
@@ -957,37 +950,6 @@ def test_mxmoe_v2_wider_a2_below_1024(pin_m3_rows):
         fused_moe_run_stage2(
             narrow_inputs, per_slot=True, a2_scale=narrow_inputs.a2_scale, **replaced
         )
-
-
-def test_mxmoe_v2_bm16_takes_only_its_own_a2(pin_m3_rows):
-    """A BM 16 MXMOE row sorts inside its GEMM1, in no fixed order: an a2 of
-    another width (another prepare's) is refused, while an a2 derived from the
-    inputs' own runs; the width-scaled a2_scale shape is the one GEMM1 writes
-    in the native BM 16 layout."""
-    from aiter.fused_moe import _mxmoe_a2_scale_shape
-
-    row = GLM288_ROWS[1]
-    token = row[0]
-    pin_m3_rows(row, shape=GLM288, inters=(256, 512))
-    kw = {"kernel_name2": row[3], "quant_dtype_a": dtypes.fp4x2, "shape": GLM288}
-    wide = _m3_experts(512, 5, GLM288)
-    wide_inputs = _m3_inputs(wide, token, **kw)
-    inputs = _m3_inputs(_m3_experts(256, 6, GLM288), token, **kw)
-    assert _mxmoe_a2_scale_shape(inputs, wide_inputs.a2) == tuple(
-        wide_inputs.a2_scale.shape
-    )
-    w2, w2_scale = wide["w2"]
-    with pytest.raises(NotImplementedError, match="sorts inside its GEMM1"):
-        fused_moe_run_stage2(
-            inputs,
-            per_slot=True,
-            w2=w2,
-            w2_scale=w2_scale,
-            a2=wide_inputs.a2,
-            a2_scale=wide_inputs.a2_scale,
-        )
-    zeros = torch.zeros_like(inputs.a2.view(torch.uint8)).view(inputs.a2.dtype)
-    assert not fused_moe_run_stage2(inputs, per_slot=True, a2=zeros).any()
 
 
 @pytest.fixture(scope="module")
