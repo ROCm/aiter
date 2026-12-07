@@ -10,9 +10,8 @@ Scope: bf16, head dim 32, non-causal, no mask / bias / dropout / sink, MHA (same
 Layout: q [B, Sq, H, 32], k / v [B, Sk, H, 32] with unit stride on the last dim (any other strides, k and v identical),
 16-byte aligned. Output [B, Sq, H, 32].
 
-Numerics: softmax in fp32 with exp2; P is converted to bf16 by truncation. With AITER_FMHA_HD32_STATIC_MAX (default on)
-the softmax reference is a per-row upper bound instead of the running maximum, with a per-wave fallback to the running
-maximum when that bound is too loose.
+Numerics: softmax in fp32 with exp2; P is converted to bf16 by truncation. The softmax reference is a per-row upper
+bound instead of the running maximum, with a per-wave fallback to the running maximum when that bound is too loose.
 
 Optional RoPE (adjacent-pair rotation in fp32, bf16 result, as ``apply_rotary_enc`` of SAM3): pass ``rope_freqs`` (complex
 [L, 16] or real [L, 16, 2] cos/sin). q token i uses row i and is rotated inside the kernel. K tokens < ``rope_k`` are rotated
@@ -23,7 +22,6 @@ with row ``token % L``; because rotating K inside the kernel makes every q-block
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 from torch import Tensor
@@ -42,6 +40,8 @@ __all__ = [
 _HEAD_DIM = 32
 _BLOCK_Q = 256  # queries per workgroup (8 waves x 32)
 _BLOCK_KV = 64  # kv tokens per tile
+# Test hook, not an option: False makes the kernel use the running maximum instead of the static softmax reference.
+_STATIC_MAX = True
 
 
 @compile_ops("module_fmha_fwd_hd32", fc_name="fmha_fwd_hd32", develop=True)
@@ -227,8 +227,8 @@ def _fmha_fwd_hd32_impl(q, k, v, softmax_scale, num_splits, rope_tab, rope_k) ->
     # Static softmax reference: p = exp2(c*s - c*|q|*max_k|k|) (Cauchy-Schwarz bound, p <= 1) instead of the online running max, which
     # removes the max / cross-lane exchange / rescale from the main loop. The kernel falls back to the online max per wave when
     # the bound is too loose (true max more than 2^96 below it). Needs the max key norm per (batch, head), one cheap pass over K; not used
-    # with K RoPE fused in the kernel (rope_k > 0). AITER_FMHA_HD32_STATIC_MAX=0 disables it.
-    if rope_k == 0 and os.environ.get("AITER_FMHA_HD32_STATIC_MAX", "1") != "0":
+    # with K RoPE fused in the kernel (rope_k > 0). _STATIC_MAX = False disables it (tests only).
+    if rope_k == 0 and _STATIC_MAX:
         kmax = torch.empty(
             (batch * heads * (-(-sk // 256)),), dtype=torch.float32, device=q.device
         )

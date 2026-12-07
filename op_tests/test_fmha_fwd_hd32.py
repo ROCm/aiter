@@ -120,30 +120,32 @@ def check_correctness():
         )
         > 0
     )
-    # static softmax reference (AITER_FMHA_HD32_STATIC_MAX, default on) must agree with the online max on adversarial inputs, including the
+    # static softmax reference (the default) must agree with the online max on adversarial inputs, including the
     # per-wave fallback to the online max when the Cauchy-Schwarz bound is far looser than the true max
-    import os
+    import aiter.ops.mha_hd32 as hd32_module
 
     def adversarial(tag, q, k, v, scale_=scale):
         nonlocal fails
         ref_ = ref_attention(q, k, v, scale_)
-        for mode in ("1", "0"):
-            os.environ["AITER_FMHA_HD32_STATIC_MAX"] = mode
-            o_ = aiter.fmha_fwd_hd32(q, k, v, softmax_scale=scale_)
-            ok = torch.isfinite(o_.float()).all().item()
-            fails += int(not ok)
-            fails += int(
-                checkAllclose(
-                    ref_,
-                    o_.float(),
-                    rtol=2e-2,
-                    atol=2e-2,
-                    tol_err_ratio=0.0,
-                    msg=f"hd32 {tag} static_max={mode}",
+        try:
+            for static_max in (True, False):
+                hd32_module._STATIC_MAX = static_max
+                o_ = aiter.fmha_fwd_hd32(q, k, v, softmax_scale=scale_)
+                ok = torch.isfinite(o_.float()).all().item()
+                fails += int(not ok)
+                fails += int(
+                    checkAllclose(
+                        ref_,
+                        o_.float(),
+                        rtol=2e-2,
+                        atol=2e-2,
+                        tol_err_ratio=0.0,
+                        msg=f"hd32 {tag} static_max={int(static_max)}",
+                    )
+                    > 0
                 )
-                > 0
-            )
-        os.environ["AITER_FMHA_HD32_STATIC_MAX"] = "1"
+        finally:
+            hd32_module._STATIC_MAX = True
 
     qa = torch.randn(1, 700, 8, D, dtype=dtypes.bf16)
     ka = torch.randn(1, 3000, 8, D, dtype=dtypes.bf16)
