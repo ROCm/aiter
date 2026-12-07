@@ -47,7 +47,10 @@ from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl import linear_attention_prefill_kernels as _k5_mod
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
 from aiter.ops.flydsl.linear_attention_prefill_kernels import (
+    _BLOCKED_MAX_WORK_PER_CHUNK,
+    _BLOCKED_MIN_BLOCK_CHUNKS,
     _BLOCKED_MIN_CHUNKS,
+    _GDN_K5_TARGET_SEGMENTS,
     chunk_gated_delta_rule_fwd_h_flydsl_opt,
 )
 from aiter.ops.prefill_batch_metadata import (
@@ -707,10 +710,21 @@ def test_chunk_gdn_prefill_h_blocked(context_lens, mode, state_dtype, init_state
     if h0 is not None:
         nbytes += h0.numel() * h0.element_size()
     ret = {"gfx": get_gfx_runtime()}
-    # The gate needs every request non-empty and a long-enough sequence; a row that
-    # silently fell back to serial would not test the blocked kernels.
-    expect_blocked = all(n > 0 for n in context_lens) and (
-        ceildiv(max(context_lens), case.BT) >= _BLOCKED_MIN_CHUNKS
+    # The gate needs every request non-empty, a long-enough sequence and a bounded
+    # blocks x heads work per longest-sequence chunk; a row that silently fell back
+    # to serial would not test the blocked kernels. Mirrors the wrapper's gate.
+    chunk_counts = [ceildiv(n, case.BT) for n in context_lens]
+    total_blocks = sum(
+        ceildiv(
+            count,
+            max(_BLOCKED_MIN_BLOCK_CHUNKS, ceildiv(count, _GDN_K5_TARGET_SEGMENTS)),
+        )
+        for count in chunk_counts
+    )
+    expect_blocked = (
+        all(n > 0 for n in context_lens)
+        and max(chunk_counts) >= _BLOCKED_MIN_CHUNKS
+        and total_blocks * case.H <= _BLOCKED_MAX_WORK_PER_CHUNK * max(chunk_counts)
     )
     with mock.patch.object(
         _k5_mod,
@@ -726,13 +740,14 @@ def test_chunk_gdn_prefill_h_blocked(context_lens, mode, state_dtype, init_state
         f"{tag}: expected {'blocked' if expect_blocked else 'serial'} path, "
         f"got {'blocked' if blocked.call_count else 'serial'}"
     )
-    # Mismatches above the allowed ratio raise; err is the mismatch ratio.
+    # tol_err_ratio=0.0: any mismatching element raises; err is the mismatch ratio.
     err = max(
         assertAllclose(
             ref_h.to(dtypes.fp32),
             h.to(dtypes.fp32),
             rtol=2e-2,
             atol=2e-2,
+            tol_err_ratio=0.0,
             msg=f"{tag}: K5 h snapshots",
         ),
         assertAllclose(
@@ -740,6 +755,7 @@ def test_chunk_gdn_prefill_h_blocked(context_lens, mode, state_dtype, init_state
             _normalize_opt_v_new(vn).to(dtypes.fp32),
             rtol=2e-2,
             atol=2e-2,
+            tol_err_ratio=0.0,
             msg=f"{tag}: K5 v_new",
         ),
         assertAllclose(
@@ -747,6 +763,7 @@ def test_chunk_gdn_prefill_h_blocked(context_lens, mode, state_dtype, init_state
             fs.to(dtypes.fp32),
             rtol=2e-2,
             atol=2e-2,
+            tol_err_ratio=0.0,
             msg=f"{tag}: K5 final_state",
         ),
     )

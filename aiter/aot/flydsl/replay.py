@@ -461,7 +461,12 @@ def _entry_identifier(module: Any, job: dict) -> Iterator:
     logger.setLevel(logging.ERROR)
     try:
         arch = job_arch(job, _default_arch(module))
-        with dry_run(arch, int(job.get("cu_num") or 0), python_ops=True):
+        with dry_run(
+            arch,
+            int(job.get("cu_num") or 0),
+            python_ops=True,
+            num_xcds=job.get("num_xcds"),
+        ):
             yield identify
     finally:
         logger.setLevel(level)

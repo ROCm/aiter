@@ -386,6 +386,34 @@ def test_unknown_cu_num_raises():
         replay._with_xcd_variants(module, [{**rows[0], "cu_num": 77}])
 
 
+def test_entry_identifier_forwards_num_xcds_without_hip_query(monkeypatch):
+    import contextlib
+    import types
+
+    from aiter.aot.flydsl import dry_run as dry_run_mod
+    from aiter.jit.utils import chip_info
+
+    def no_query(*_a, **_k):
+        raise AssertionError("live HIP XCD query during entry identification")
+
+    seen = {}
+
+    @contextlib.contextmanager
+    def fake_dry_run(*args, **kwargs):
+        seen["args"], seen["kwargs"] = args, kwargs
+        yield
+
+    monkeypatch.setattr(chip_info, "_query_num_xccs", no_query)
+    monkeypatch.setattr(chip_info, "get_current_hip_device", no_query)
+    monkeypatch.setattr(dry_run_mod, "dry_run", fake_dry_run)
+    module = types.SimpleNamespace(replay=lambda job: None)
+    job = {"gfx": "gfx950", "cu_num": 128, "num_xcds": 4}
+    with replay._entry_identifier(module, job) as identify:
+        assert identify(1) == frozenset()
+    assert seen["kwargs"]["num_xcds"] == 4
+    assert seen["args"][1] == 128
+
+
 def test_replay_does_not_query_hip_for_the_xcd_count(monkeypatch):
     from aiter.aot.flydsl import chunk_gdn_blocked
     from aiter.jit.utils import chip_info
