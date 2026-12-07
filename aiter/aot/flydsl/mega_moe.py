@@ -5,27 +5,30 @@
 
 """AOT pre-compilation for the MegaMoE A8W4 and A4W4 deployment profiles.
 
-Each job builds the runtime's own ``MegaMoEV2`` for one rank of a deployment
-profile and calls its ``preload_aot_bundles()``. The runtime derives the bundle
-plan, sizes its buffers and loads every production Stage1/prepare, Stage2 and
-combine variant itself; inside :func:`aiter.aot.flydsl.dry_run.dry_run` those
-kernels are compiled into the cache instead of launched. mori shmem, through
-which the runtime allocates symmetric buffers and exchanges peer pointers, hands
-out FakeTensors and fake addresses, so no GPU or process group is needed. This
-module only owns the deployment profiles.
+Each job builds the runtime's own ``MegaMoEV2`` for a deployment profile and
+calls its ``preload_aot_bundles()``. The kernels take the rank at launch, so
+rank 0's instance builds the kernels of every rank. The runtime derives the
+bundle plan, sizes its buffers and loads every production Stage1/prepare,
+Stage2 and combine variant itself; inside
+:func:`aiter.aot.flydsl.dry_run.dry_run` those kernels are compiled into the
+cache instead of launched. mori shmem, through which the runtime allocates
+symmetric buffers and exchanges peer pointers, hands out FakeTensors and fake
+addresses, so no GPU or process group is needed. This module only owns the
+deployment profiles.
 
 aiter fixes some arch-dependent values at import (e.g. ``dtypes.fp8``), so like
 the MoE replay this one runs in a process of its own, started with
 ``GPU_ARCHS`` naming gfx950 and ``AITER_AOT_REPLAY=1``. It is skipped when
 ``GPU_ARCHS`` names targets without gfx950.
 
-The MTPR 8192 jobs build the instance with the opt-in small- and large-input
-paths turned on (``AITER_MEGA_SMALL_M`` / ``AITER_MEGA_LARGE_M``), so the
-profiles those paths support also get their kernels; the runtime's own
-eligibility checks decide which profiles that is.
+The instance builds every route its plan has (the staged path, and the small-
+and large-input kernels where the layout and MTPR support them), and
+``preload_aot_bundles()`` loads the kernels of all of them.
 
 Usage:
-    # Every profile the service ships (DeepSeek-V4-Pro and Kimi-K3)
+    # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8 with their
+    # DSpark draft layers and their prefill with EPLB redundant experts (EP4 R=64, EP2 R=32), Kimi-K2.6,
+    # MiniMax-M3.1 EP4)
     python -m aiter.aot.flydsl.mega_moe
 
     # One custom profile
@@ -79,14 +82,57 @@ K3_INTER_DIM = 3072
 K3_ACT = "situv2"
 K3_SITU_BETA = 4.0
 K3_SITU_LINEAR_BETA = 25.0
+# DeepSeek-V4.1-Flash EP4 deployment profile (epr96, d5120 / i2304). Its MTPRs
+# are those of ATOM's instances: decode (128: staged + small-input 256) and
+# prefill (8192, 16384 and 32768: staged + small-input + large-input, for a8w4
+# and a4w4).
+V41_FLASH_WORLD_SIZE = 4
+V41_FLASH_EXPERTS_PER_RANKS = (96,)
+V41_FLASH_MODEL_DIM = 5120
+V41_FLASH_INTER_DIM = 2304
+V41_FLASH_MTPRS = (128, 8192, 16384, 32768)
+# (world_size, experts_per_rank) of the V4.1-Flash redundant-expert layouts ATOM's prefill recipe runs: EP4 R=64
+# and EP2 R=32. Prefill only, so the prefill MTPRs; other R compile on first use.
+V41_FLASH_REDUNDANT_PROFILES = ((4, 112), (2, 208))
+V41_FLASH_REDUNDANT_MTPRS = (8192, 16384, 32768)
+# DeepSeek-V4.1-Flash EP2 deployment profile (epr192, the EP4 shape and MTPRs).
+V41_FLASH_EP2_WORLD_SIZE = 2
+V41_FLASH_EP2_EXPERTS_PER_RANKS = (192,)
+# DeepSeek-V4.1-Flash EP8 deployment profile (epr48, the EP4 shape and MTPRs).
+V41_FLASH_EP8_WORLD_SIZE = 8
+V41_FLASH_EP8_EXPERTS_PER_RANKS = (48,)
+# Kimi-K2.6 deployment profile (EP8 / epr48, topk8, d7168 / i2048, SiLU without a
+# SwiGLU clamp), a8w4 only.
+K26_EXPERTS_PER_RANKS = (48,)
+K26_TOPK = 8
+K26_MODEL_DIM = 7168
+K26_INTER_DIM = 2048
+K26_QUANTS = ("a8w4",)
+# DeepSeek-V4.1-Flash DSpark draft MoE (128 routed experts, topk 3, the target's
+# d5120 / i2304) on the same EP widths: epr 16 (EP8), 32 (EP4), 64 (EP2). ATOM
+# builds the draft layers' instance at its max_num_tokens (the decode-capacity
+# instance is the target layers' only), so only the prefill MTPRs; the plan adds
+# the small-input runtimes the layout has (EP8).
+V41_FLASH_DRAFT_TOPK = 3
+V41_FLASH_DRAFT_EXPERTS = 128
+V41_FLASH_DRAFT_MTPRS = (8192, 16384, 32768)
+# MiniMax-M3.1 EP4 deployment profile (epr32, top-4, d6144 / i3072, SwiGLU-OAI
+# clamped at 7). ATOM builds its capacity as max_num_batched_tokens a rank:
+# 512 (decode) and 16384 (the staged route plus the small-input route; M3.1 has
+# no large-input route).
+M31_WORLD_SIZE = 4
+M31_EXPERTS_PER_RANKS = (32,)
+M31_TOPK = 4
+M31_MODEL_DIM = 6144
+M31_INTER_DIM = 3072
+M31_ACT = "swigluoai"
+M31_SWIGLU_LIMIT = 7.0
+M31_MTPRS = (512, 16384)
 WORLD_SIZE = 8
 TOPK = 6
 MODEL_DIM = 7168
 INTER_DIM = 3072
 SWIGLU_LIMIT = 10.0
-# Instances of this MTPR also build the opt-in small- and large-input paths.
-FUSED_PATHS_MTPR = 8192
-FUSED_PATHS_ENV = {"AITER_MEGA_SMALL_M": "1", "AITER_MEGA_LARGE_M": "1"}
 
 
 def default_jobs(
@@ -103,8 +149,8 @@ def default_jobs(
     situ_beta=1.0,
     situ_linear_beta=1.0,
 ):
-    """One job per rank of every (max tokens per rank, experts per rank) pair;
-    rank is a compile-time parameter of the kernels."""
+    """One job per (max tokens per rank, experts per rank, quant); the kernels
+    take the rank at launch, so one job serves every rank."""
     shape_suffix = ""
     if (world_size, topk, model_dim, inter_dim) != (
         WORLD_SIZE,
@@ -118,12 +164,11 @@ def default_jobs(
         {
             "kernel_name": (
                 f"mega_moe_{quant}_mtpr{mtpr}_epr{experts_per_rank}"
-                f"_rank{rank}{shape_suffix}{act_suffix}"
+                f"{shape_suffix}{act_suffix}"
             ),
             "quant": quant,
             "mtpr": mtpr,
             "experts_per_rank": experts_per_rank,
-            "rank": rank,
             "world_size": world_size,
             "topk": topk,
             "model_dim": model_dim,
@@ -136,7 +181,6 @@ def default_jobs(
         for mtpr in mtprs
         for experts_per_rank in experts_per_ranks
         for quant in quants
-        for rank in range(world_size)
     ]
 
 
@@ -146,10 +190,18 @@ def production_jobs(
     quants=DEFAULT_QUANTS,
     world_size=WORLD_SIZE,
     swiglu_limit=SWIGLU_LIMIT,
+    v41_flash_mtprs=V41_FLASH_MTPRS,
+    v41_flash_redundant_mtprs=V41_FLASH_REDUNDANT_MTPRS,
+    m31_mtprs=M31_MTPRS,
 ):
-    """Every geometry the service ships: V4-Pro (default shape) + Kimi-K3.
+    """Every geometry the service ships: V4-Pro (default shape), Kimi-K3,
+    V4.1-Flash EP4 / EP2 / EP8 (``v41_flash_mtprs``), with the DSpark draft
+    layers' topk-3 instances on each of those EP widths
+    (``V41_FLASH_DRAFT_MTPRS``), V4.1-Flash prefill with redundant experts
+    (``v41_flash_redundant_mtprs``), Kimi-K2.6 (a8w4 in ``quants`` only) and
+    MiniMax-M3.1 EP4 (``m31_mtprs``).
 
-    Used by the default build so both profiles are AOT-covered and neither
+    Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
     """
     jobs = default_jobs(
@@ -167,6 +219,61 @@ def production_jobs(
         act=K3_ACT,
         situ_beta=K3_SITU_BETA,
         situ_linear_beta=K3_SITU_LINEAR_BETA,
+    )
+    for flash_world_size, flash_experts_per_ranks in (
+        (V41_FLASH_WORLD_SIZE, V41_FLASH_EXPERTS_PER_RANKS),
+        (V41_FLASH_EP2_WORLD_SIZE, V41_FLASH_EP2_EXPERTS_PER_RANKS),
+        (V41_FLASH_EP8_WORLD_SIZE, V41_FLASH_EP8_EXPERTS_PER_RANKS),
+    ):
+        jobs += default_jobs(
+            v41_flash_mtprs,
+            flash_experts_per_ranks,
+            quants=quants,
+            world_size=flash_world_size,
+            model_dim=V41_FLASH_MODEL_DIM,
+            inter_dim=V41_FLASH_INTER_DIM,
+            swiglu_limit=swiglu_limit,
+        )
+        jobs += default_jobs(
+            V41_FLASH_DRAFT_MTPRS,
+            (V41_FLASH_DRAFT_EXPERTS // flash_world_size,),
+            quants=quants,
+            world_size=flash_world_size,
+            topk=V41_FLASH_DRAFT_TOPK,
+            model_dim=V41_FLASH_MODEL_DIM,
+            inter_dim=V41_FLASH_INTER_DIM,
+            swiglu_limit=swiglu_limit,
+        )
+    for flash_world_size, experts_per_rank in V41_FLASH_REDUNDANT_PROFILES:
+        jobs += default_jobs(
+            v41_flash_redundant_mtprs,
+            (experts_per_rank,),
+            quants=quants,
+            world_size=flash_world_size,
+            model_dim=V41_FLASH_MODEL_DIM,
+            inter_dim=V41_FLASH_INTER_DIM,
+            swiglu_limit=swiglu_limit,
+        )
+    jobs += default_jobs(
+        mtprs,
+        K26_EXPERTS_PER_RANKS,
+        quants=tuple(q for q in quants if q in K26_QUANTS),
+        world_size=world_size,
+        topk=K26_TOPK,
+        model_dim=K26_MODEL_DIM,
+        inter_dim=K26_INTER_DIM,
+        swiglu_limit=0.0,
+    )
+    jobs += default_jobs(
+        m31_mtprs,
+        M31_EXPERTS_PER_RANKS,
+        quants=quants,
+        world_size=M31_WORLD_SIZE,
+        topk=M31_TOPK,
+        model_dim=M31_MODEL_DIM,
+        inter_dim=M31_INTER_DIM,
+        swiglu_limit=M31_SWIGLU_LIMIT,
+        act=M31_ACT,
     )
     return jobs
 
@@ -229,16 +336,14 @@ def _weights(job: dict, device) -> dict:
 
 
 def compile_one_config(**job):
-    """Build one rank of a profile and leave its production kernels in the cache."""
+    """Build a profile and leave its production kernels in the cache."""
     from aiter.aot.flydsl.dry_run import dry_run
 
     result = {**job, "compile_time": None}
     started = time.time()
     try:
-        device = torch.device("cuda", job["rank"])
-        fused_paths = FUSED_PATHS_ENV if job["mtpr"] == FUSED_PATHS_MTPR else {}
+        device = torch.device("cuda", 0)
         with (
-            mock.patch.dict(os.environ, fused_paths),
             dry_run(ARCH, NUM_CU, name=DEVICE_NAME),
             _fake_shmem(device),
         ):
@@ -246,7 +351,7 @@ def compile_one_config(**job):
             from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
             moe = MegaMoEV2(
-                rank=job["rank"],
+                rank=0,
                 world_size=job["world_size"],
                 model_dim=job["model_dim"],
                 inter_dim=job["inter_dim"],
@@ -258,11 +363,12 @@ def compile_one_config(**job):
                 act=job["act"],
                 situ_beta=job["situ_beta"],
                 situ_linear_beta=job["situ_linear_beta"],
+                routed=True,
                 **_weights(job, device),
             )
             moe.preload_aot_bundles()
-            # preload_aot_bundles() leaves out quantize(), which fixed-slot
-            # forward and the per-stage benchmarks call.
+            # preload_aot_bundles() leaves out the input quant kernel, which
+            # fixed-slot forward, quantize() and the per-stage benchmarks launch.
             moe.quantize(
                 torch.empty((2, job["model_dim"]), dtype=torch.bfloat16, device=device)
             )
@@ -300,7 +406,10 @@ def main():
     parser.add_argument("--model-dim", type=int, default=MODEL_DIM)
     parser.add_argument("--inter-dim", type=int, default=INTER_DIM)
     parser.add_argument("--swiglu-limit", type=float, default=SWIGLU_LIMIT)
-    parser.add_argument("--act", default="silu", choices=("silu", "situv2"))
+    # swigluoai: SwiGLU-OAI (alpha 1.702, fixed in the kernel), clamped at --swiglu-limit.
+    parser.add_argument(
+        "--act", default="silu", choices=("silu", "situv2", "swigluoai")
+    )
     parser.add_argument("--situ-beta", type=float, default=1.0)
     parser.add_argument("--situ-linear-beta", type=float, default=1.0)
     parser.add_argument(
@@ -328,12 +437,19 @@ def main():
         and args.inter_dim == INTER_DIM
     )
     if default_shape:
-        # Default build ships both V4-Pro and Kimi-K3 so neither JITs online.
+        # Default build ships V4-Pro, Kimi-K3, V4.1-Flash EP4 / EP2 / EP8 and M3.1 EP4 so
+        # none JITs online. An explicit --mtpr applies to the V4.1-Flash and M3.1 profiles too.
+        default_mtprs = list(args.mtpr) == list(DEFAULT_MTPRS)
         jobs = production_jobs(
             tuple(args.mtpr),
             quants=tuple(args.quant),
             world_size=args.world_size,
             swiglu_limit=args.swiglu_limit,
+            v41_flash_mtprs=V41_FLASH_MTPRS if default_mtprs else tuple(args.mtpr),
+            v41_flash_redundant_mtprs=(
+                V41_FLASH_REDUNDANT_MTPRS if default_mtprs else tuple(args.mtpr)
+            ),
+            m31_mtprs=M31_MTPRS if default_mtprs else tuple(args.mtpr),
         )
     else:
         jobs = default_jobs(
