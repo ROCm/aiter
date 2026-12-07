@@ -82,7 +82,11 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
-from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import workgroup_barrier
+from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    INST_PREFETCH,
+    prefetch_kernel_code,
+    workgroup_barrier,
+)
 from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
     build_gemm_a8w4_tdm_task,
     launch_gemm_a8w4_tdm,
@@ -98,6 +102,7 @@ from .compact_plan import (
     compact_tile_capacity,
 )
 from .config import _WAVE_SIZE as WAVE
+from .s1f_ctl import s1f_packed_a_fits, s1f_packed_a_op_stores
 
 #: gfx12 CPol SCOPE field (bits [4:3]); the same encoding for TDM and buffer ops.
 SCOPE_DEV = 2 << 3
@@ -145,11 +150,20 @@ MB_SM_B = 128
 #: multiple of it; a smaller tile_m is its own flag tile, see s1f_flag_m).
 #: A piece then has at most FLAG_M / run_rows = 8 runs.
 FLAG_M = 64
+#: Flag tile of a GEMM1 tile_m that FLAG_M does not divide (96 = 3 x 32).
+FLAG_M_SMALL = 32
 
 
 def s1f_flag_m(tile_m: int) -> int:
-    """Flag tile rows for a GEMM1 tile: FLAG_M, or the whole tile below it."""
-    return min(int(tile_m), FLAG_M)
+    """Flag-tile rows for a GEMM1 ``tile_m``: an m-tile is whole flag tiles,
+    each of one expert. FLAG_M when it divides the tile, the whole tile below
+    it (16 / 32, aiter#5899), else FLAG_M_SMALL (96 = 3 x 32)."""
+    t = int(tile_m)
+    if t % FLAG_M == 0:
+        return FLAG_M
+    if t < FLAG_M:
+        return t
+    return FLAG_M_SMALL
 
 
 #: Run block a W1 claim covers. A piece (<= FLAG_M rows of one (dest, tile))
@@ -183,15 +197,6 @@ SPIN_LIMIT = 1 << 22
 POLL_SLEEP = 64
 #: Cache scope of the flag poll: the flags are written by peer ranks.
 POLL_SCOPE = SCOPE_SYS
-#: Code bytes a launch prefetches into the instruction cache on its own:
-#: ``.amdhsa_inst_pref_size`` counts 128 B lines in an 8-bit field, so a
-#: kernel longer than this starts its tail cold (see _prefetch_cold_code).
-INST_PREF_WINDOW = 255 * 128
-#: Bytes one ``s_prefetch_inst_pc_rel`` covers (32 lines, its maximum) and
-#: how many of them to issue: 8 take the warmed range to 64 KB, past any
-#: tile's stage-1 kernel.
-IPF_CHUNK = 32 * 128
-IPF_CHUNKS = 8
 
 
 def s1f_ctl_words(*, npes: int, tile_cap: int) -> int:
@@ -243,43 +248,6 @@ def _trap():
         operands_=[],
         asm_string="s_trap 2",
         constraints="",
-        has_side_effects=True,
-        is_align_stack=False,
-    )
-
-
-def _prefetch_cold_code():
-    """Pull this kernel's own tail into the instruction cache.
-
-    A launch prefetches only the first ``INST_PREF_WINDOW`` bytes of code.
-    The tile-256 stage-1 kernel is ~46 KB, so its epilogue is cold the first
-    time a wave reaches it, and every CTA sharing an instruction cache gets
-    there at once: the first item of each CTA spent 9.1 us between the end of
-    its k-loop and its last store against 2.0 us for every later item (traced,
-    tpr 1536). Issued here the misses overlap the first flag wait instead.
-
-    ``.Lfunc_end0`` is the end of this kernel's code, so the assembler folds
-    ``.Lfunc_end0 - .`` into the code bytes that follow this point: each chunk
-    is prefetched only once the compare proves it lies inside the kernel, and
-    a kernel that fits the launch window (tile 64 is ~21 KB) pays the first
-    compare and branches out.
-    """
-    asm = [".Ls1f_ipf_base:", "s_mov_b32 $0, .Lfunc_end0-.Ls1f_ipf_base"]
-    for i in range_constexpr(IPF_CHUNKS):
-        off = INST_PREF_WINDOW + i * IPF_CHUNK
-        # The chunk must end inside the kernel; +512 covers the distance from
-        # .Ls1f_ipf_base to the prefetch, which the compare does not see.
-        asm += [
-            f"s_cmp_lt_i32 $0, {off + IPF_CHUNK + 512}",
-            "s_cbranch_scc1 .Ls1f_ipf_done",
-            f"s_prefetch_inst_pc_rel {off}, null, {IPF_CHUNK // 128 - 1}",
-        ]
-    asm.append(".Ls1f_ipf_done:")
-    _llvm.InlineAsmOp(
-        res=T.i32,
-        operands_=[],
-        asm_string="\n".join(asm),
-        constraints="=s",
         has_side_effects=True,
         is_align_stack=False,
     )
@@ -352,6 +320,12 @@ def _lds_load_i64(addr_i32):
 def _lds_load_v2(addr_i32):
     return _llvm.load(
         ir.VectorType.get([2], ir.IntegerType.get_signless(32)), _lds_ptr(addr_i32)
+    )
+
+
+def _lds_load_v4(addr_i32):
+    return _llvm.load(
+        ir.VectorType.get([4], ir.IntegerType.get_signless(32)), _lds_ptr(addr_i32)
     )
 
 
@@ -531,6 +505,13 @@ def make_s1f_stage1(
     block_runs=MB_RB,
     ticket_span=None,
     ctas_per_cu=2,
+    tdm_b_th=0,
+    m_warp=1,
+    n_warp=4,
+    next_stage_prefetch=0,
+    lds_soa=0,
+    out_preshuffled=0,
+    a_preshuffled=0,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -602,13 +583,23 @@ def make_s1f_stage1(
         raise ValueError("run metadata does not fit its LDS slot")
     if not 1 <= int(producers) < int(workers):
         raise ValueError(f"producers={producers} must be in [1, workers={workers})")
-    if npes > 8:
-        raise ValueError("tile_src is an 8-bit source mask")
+    if npes > 16:
+        raise ValueError("tile_src is a 16-bit source mask")
+    # npes>8 moves rows into bits [31:24]. Those stay signed-positive only
+    # through 127, and a tile that wide is also more than one flag tile.
+    if npes > 8 and int(tile_m) > 127:
+        raise ValueError(f"npes={npes} packs a tile's rows in 8 bits, tile_m={tile_m}")
     if 4 * npes > FLAG_STRIDE:
         raise ValueError("a tile's flag slot holds one i32 per source")
-    # One b128 load covers up to 4 sources' flags; above that, wave 0 polls
-    # them with one lane per source.
+    # One b128 covers 4 sources. npes>4 polls with one lane per source, and
+    # the epilogue pre-check loads one b128 per 4 sources (up to 16).
     POLL = 1 if npes <= 4 else 0
+    # npes<=8: srcmask[7:0] | expert[15:8] | rows[31:16].
+    # npes>8:  srcmask[15:0] | expert[23:16] | rows[31:24].
+    _SRC_MASK = 0xFFFF if int(npes) > 8 else 0xFF
+    _EXP_SHIFT = 16 if int(npes) > 8 else 8
+    _ROW_SHIFT = 24 if int(npes) > 8 else 16
+    _ROW_MASK = 0xFF if int(npes) > 8 else 0xFFFF
     if int(producers) % N_XCC or int(workers) % N_XCC:
         raise ValueError(
             f"block-id roles need producers={producers} and workers={workers} "
@@ -669,13 +660,46 @@ def make_s1f_stage1(
         raise ValueError(
             f"GEMM1 tile_m={tile_m} must be 1 to 4 flag tiles of {FM} rows"
         )
-    if SUB > 1 and not POLL:
+    if SUB > 1 and npes > 8:
         raise ValueError(
-            "an m-tile of several flag tiles reads one b128 of flags per flag "
-            f"tile, which holds 4 sources, not npes={npes}"
+            "an m-tile of several flag tiles joins tile_info's 8-bit source "
+            f"masks, not npes={npes}"
         )
     if row_stride > 0xFFFF:
         raise ValueError("TDM row width is 16-bit")
+    # a_preshuffled: disp_out holds the payload as packed (M/16, K/128, 4, 16,
+    # 16 B) A, then every row's e8m0 row-major at scale_bytes pitch. The storers
+    # write it with byte-masked VMEM stores: a TDM store rewrites whole 128 B
+    # blocks, and one block (8 rows of one K32 slab) mixes rows of several runs.
+    APRE = bool(a_preshuffled)
+    PAY_CHUNKS = payload_bytes // 16
+    SC_CHUNKS = scale_bytes // 16
+    APRE_SCALE_OFF = compact_cap * payload_bytes
+    PAY_ITERS = PAY_CHUNKS // (WAVE // R)
+    SC_ITERS = (R * SC_CHUNKS + WAVE - 1) // WAVE
+    # VMEM store instructions per op: payload, scales, then the rowmap store.
+    OP_STORES = s1f_packed_a_op_stores(payload_bytes, scale_bytes) if APRE else 1
+    assert not APRE or OP_STORES == PAY_ITERS + SC_ITERS + 1, OP_STORES
+    if APRE:
+        if compact_cap % 16 or PAY_CHUNKS % (WAVE // R):
+            raise ValueError("packed A needs M16 rows and whole lane groups")
+        if APRE_SCALE_OFF + compact_cap * scale_bytes > compact_cap * row_stride:
+            raise ValueError("packed A and its e8m0 rows overflow disp_out")
+        if not s1f_packed_a_fits(payload_bytes, scale_bytes):
+            raise ValueError(
+                f"an op's stores overflow the storecnt wait field ({OP_STORES} + 3 > 63)"
+            )
+        # buffer_store drops a masked lane by rewriting its offset to
+        # 0x7FFFFFFF, which is only out of range when num_records stays at or
+        # below that sentinel. One resource for the whole region crosses it
+        # on the wide buckets, and every masked lane then stores for real.
+        if APRE_SCALE_OFF > 0x7FFFFFFF or compact_cap * scale_bytes > 0x7FFFFFFF:
+            raise ValueError("packed A offsets exceed the masked buffer_store sentinel")
+    # storecnt waits a retiring storer can need: its flag stores, plus whole
+    # younger ops (a storer holds at most two in flight).
+    WAIT_STEPS = sorted(
+        {0, 1, 2, 3} | ({OP_STORES + p for p in range(4)} if APRE else set())
+    )
     # Producer LDS map (offsets from the arena base).
     MB_REC = ring_bytes
     MB_SM = MB_REC + MB_NREC * MB_REC_B
@@ -752,8 +776,8 @@ def make_s1f_stage1(
             tile_m=tile_m,
             tile_n=tile_n,
             tile_k=tile_k,
-            m_warp=1,
-            n_warp=4,
+            m_warp=m_warp,
+            n_warp=n_warp,
             out_is_f16=0,
             num_buffers=g1_buffers,
             a_is_fp4=1,
@@ -764,10 +788,10 @@ def make_s1f_stage1(
             quant_wmma_rep=quant_wmma_rep,
             cluster_n=1,
             cluster_m=1,
-            next_stage_prefetch=0,
+            next_stage_prefetch=next_stage_prefetch,
             num_waves_per_tensor_tdm=2,
             tdm_as_in_prologue=0,
-            tdm_b_th=0,
+            tdm_b_th=tdm_b_th,
             enable_ep_scatter=0,
             ep_arena_handle=0,
             ep_combine_input_offset=0,
@@ -776,12 +800,12 @@ def make_s1f_stage1(
             ep_world_size=0,
             ep_quant_bits=0,
             row_major_ascale=1,
-            a_row_stride_bytes=row_stride,
-            a_scale_row_stride_bytes=row_stride,
-            lds_soa_load_interleave=0,
+            a_row_stride_bytes=0 if APRE else row_stride,
+            a_scale_row_stride_bytes=scale_bytes if APRE else row_stride,
+            lds_soa_load_interleave=lds_soa,
             persistent_workers=G,
             rolled_drain=0,
-            a_preshuffled=0,
+            a_preshuffled=int(APRE),
             m_align=0,
             explicit_tile=1,
             lds_base=lds_holder,
@@ -790,8 +814,9 @@ def make_s1f_stage1(
             item_hooks=hooks_holder,
             raw_drain=True,
             # Needs the mid-loop fence the GEMM body only has above 32 rows.
-            defer_c_wait=tile_m > 32 and g1_buffers > 2,
+            defer_c_wait=tile_m > 32 and g1_buffers > 2 and not lds_soa,
             tdm_snop=True,
+            out_preshuffled=out_preshuffled,
         )
         if block != 4 * WAVE:
             raise ValueError(f"S1F expects the 4-wave GEMM1 block, got {block}")
@@ -841,10 +866,12 @@ def make_s1f_stage1(
             tid = fx.Int32(fx.thread_idx.x)
             lane = tid & fx.Int32(WAVE - 1)
             wave = _uniform(tid >> fx.Int32(5))
-            # One wave per CTA warms the kernel tail; the cache it fills is
-            # shared, and the CTA waits on flags long before it runs that code.
-            if wave == fx.Int32(0):
-                _prefetch_cold_code()
+            # The tile-256 kernel is ~46 KB: its epilogue ran cold, the first
+            # item of each CTA spending 9.1 us from the end of its k-loop to
+            # its last store against 2.0 us for every later item (traced, tpr
+            # 1536). Issued here the misses overlap the first flag wait.
+            if const_expr(INST_PREFETCH):
+                prefetch_kernel_code(block // WAVE)
 
             smem = fx.SharedAllocator(static=False)
             arena_ptr = smem.allocate(ARENA_LDS, 128)._ptr
@@ -1325,8 +1352,9 @@ def make_s1f_stage1(
                                 win_base
                                 + fx.Int64(dest) * win_stride
                                 + fx.Int64(off_out_tok)
-                                + fx.Int64(row0) * fx.Int64(row_stride)
                             )
+                            if const_expr(not APRE):
+                                dva = dva + fx.Int64(row0) * fx.Int64(row_stride)
                             if lane == fx.Int32(0):
                                 _vst4(sm_at(k), [hdr, _i32_lo(dva), _i32_hi(dva), row0])
                             infl = infl + fx.Int32(1)
@@ -1411,14 +1439,17 @@ def make_s1f_stage1(
                         # storecnt retires in order: at most d of this wave's
                         # VMEM stores were issued after op hh's rowmap store
                         d = vs_now - _uniform(_vld(sm_at(hh) + fx.Int32(88)))
-                        if d == fx.Int32(0):
-                            fx.rocdl.s_wait_storecnt(0)
-                        if d == fx.Int32(1):
-                            fx.rocdl.s_wait_storecnt(1)
-                        if d == fx.Int32(2):
-                            fx.rocdl.s_wait_storecnt(2)
-                        if d >= fx.Int32(3):
-                            fx.rocdl.s_wait_storecnt(3)
+                        # Wait for the largest listed count <= d (any smaller
+                        # one only over-waits).
+                        for ti in range_constexpr(len(WAIT_STEPS)):
+                            t_lo = WAIT_STEPS[ti]
+                            if const_expr(ti + 1 < len(WAIT_STEPS)):
+                                t_hi = WAIT_STEPS[ti + 1]
+                                if (d >= fx.Int32(t_lo)) & (d < fx.Int32(t_hi)):
+                                    fx.rocdl.s_wait_storecnt(t_lo)
+                            else:
+                                if d >= fx.Int32(t_lo):
+                                    fx.rocdl.s_wait_storecnt(t_lo)
                         psl = _uniform(fx.Int32(smh[0])) >> fx.Int32(8)
                         pinfo = _uniform(
                             _vld(ring + fx.Int32(MB_PI) + psl * fx.Int32(4))
@@ -1489,31 +1520,94 @@ def make_s1f_stage1(
                             else:
                                 if n > fx.Int32(R):
                                     _trap()
-                                g0s = fx.Vector.from_elements(
-                                    [
-                                        TDM._i32(1),
-                                        arith.unwrap(_uniform(slot_lds(k))),
-                                        arith.unwrap(_uniform(fx.Int32(smv[1]))),
-                                        arith.unwrap(
-                                            _uniform(
-                                                fx.Int32(smv[2]) | fx.Int32(-(1 << 31))
-                                            )
-                                        ),
-                                    ],
-                                )
-                                rocdl.tensor_store_from_lds(
-                                    g0s,
-                                    _tdm_group1_rows(row_stride, n, 1),
-                                    z4s,
-                                    z4s,
-                                    z8s,
-                                    cache_policy=SCOPE_SYS,
-                                )
-                                s_nop(0)
+                                row0_s = _uniform(fx.Int32(smv[3]))
+                                if const_expr(APRE):
+                                    # Lane (row, slab group): 8 lanes cover one
+                                    # K32 slab's 16 B pieces of consecutive rows,
+                                    # contiguous in the packed layout.
+                                    sl_s = _uniform(slot_lds(k))
+                                    reg_va = (
+                                        fx.Int64(_uniform(fx.Int32(smv[2])))
+                                        << fx.Int64(32)
+                                    ) | (
+                                        fx.Int64(_uniform(fx.Int32(smv[1])))
+                                        & fx.Int64(0xFFFFFFFF)
+                                    )
+                                    # Separate resources so each num_records stays
+                                    # <= 0x7FFFFFFF (the masked-lane sentinel).
+                                    pay_rs = create_buffer_resource_from_addr(
+                                        reg_va.ir_value(),
+                                        num_records_bytes=APRE_SCALE_OFF,
+                                    )
+                                    sc_va = reg_va + fx.Int64(APRE_SCALE_OFF)
+                                    sc_rs = create_buffer_resource_from_addr(
+                                        sc_va.ir_value(),
+                                        num_records_bytes=compact_cap * scale_bytes,
+                                    )
+                                    p_r = lane & fx.Int32(R - 1)
+                                    p_c = lane >> fx.Int32(R.bit_length() - 1)
+                                    p_row = row0_s + p_r
+                                    p_ok = p_r < n
+                                    p_off = (p_row >> fx.Int32(4)) * fx.Int32(
+                                        16 * payload_bytes
+                                    ) + (p_row & fx.Int32(15)) * fx.Int32(16)
+                                    p_lds = sl_s + p_r * fx.Int32(row_stride)
+                                    for it in range_constexpr(PAY_ITERS):
+                                        c = p_c + fx.Int32(it * (WAVE // R))
+                                        buffer_store(
+                                            _lds_load_v4(p_lds + c * fx.Int32(16)),
+                                            pay_rs,
+                                            p_off + c * fx.Int32(256),
+                                            mask=p_ok,
+                                            cache_modifier=SCOPE_SYS,
+                                            offset_is_bytes=True,
+                                        )
+                                    for it in range_constexpr(SC_ITERS):
+                                        e = lane + fx.Int32(it * WAVE)
+                                        s_r = e // fx.Int32(SC_CHUNKS)
+                                        s_k = e - s_r * fx.Int32(SC_CHUNKS)
+                                        s_ok = s_r < n
+                                        s_r = s_ok.select(s_r, fx.Int32(0))
+                                        buffer_store(
+                                            _lds_load_v4(
+                                                sl_s
+                                                + s_r * fx.Int32(row_stride)
+                                                + fx.Int32(payload_bytes)
+                                                + s_k * fx.Int32(16)
+                                            ),
+                                            sc_rs,
+                                            (row0_s + s_r) * fx.Int32(scale_bytes)
+                                            + s_k * fx.Int32(16),
+                                            mask=s_ok,
+                                            cache_modifier=SCOPE_SYS,
+                                            offset_is_bytes=True,
+                                        )
+                                else:
+                                    g0s = fx.Vector.from_elements(
+                                        [
+                                            TDM._i32(1),
+                                            arith.unwrap(_uniform(slot_lds(k))),
+                                            arith.unwrap(_uniform(fx.Int32(smv[1]))),
+                                            arith.unwrap(
+                                                _uniform(
+                                                    fx.Int32(smv[2])
+                                                    | fx.Int32(-(1 << 31))
+                                                )
+                                            ),
+                                        ],
+                                    )
+                                    rocdl.tensor_store_from_lds(
+                                        g0s,
+                                        _tdm_group1_rows(row_stride, n, 1),
+                                        z4s,
+                                        z4s,
+                                        z8s,
+                                        cache_policy=SCOPE_SYS,
+                                    )
+                                    s_nop(0)
                                 # the op's ep_rowmap entries (meta, w), one lane
                                 # per row, SCOPE_SYS relaxed: retired with the op
                                 dest_s = (hdr >> fx.Int32(4)) & fx.Int32(15)
-                                row0_s = _uniform(fx.Int32(smv[3]))
                                 if lane < n:
                                     _store_i64_sys(
                                         win_base
@@ -1524,7 +1618,7 @@ def make_s1f_stage1(
                                             sm_at(k) + fx.Int32(16) + lane * fx.Int32(8)
                                         ),
                                     )
-                                vs = vs + fx.Int32(1)
+                                vs = vs + fx.Int32(OP_STORES)
                                 if lane == fx.Int32(0):
                                     _vst(sm_at(k) + fx.Int32(88), vs)
                                 infl = infl + fx.Int32(1)
@@ -1770,23 +1864,45 @@ def make_s1f_stage1(
                 return ok
 
             def flag_load(m, live=None, spin=True):
-                """Lane 0: the tile's 16 B of per-source flags, SCOPE_SYS.
-                ``spin``: volatile, so a poll loop re-issues it (the memory
-                legalizer then also waits right after it); the pre-check
-                load is not volatile and stays in flight until its use."""
+                """Lane 0 loads this tile's per-source flags, SCOPE_SYS.
+                npes<=4: one b128. npes<=8: two b128s. npes<=16: four.
+                MUBUF is dwordx4, so a wider flag vector is several b128s.
+                ``spin``: volatile, so a poll loop re-issues it; the pre-check
+                load stays in flight until its use."""
                 on = lane == fx.Int32(0)
                 if const_expr(live is not None):
                     on = on & live
-                return fx.Vector(
-                    buffer_load(
-                        rsrc_flag,
-                        m * fx.Int32(FLAG_STRIDE // 4),
-                        vec_width=4,
-                        dtype=T.i32,
-                        mask=on,
-                        cache_modifier=POLL_SCOPE | (_VOLATILE if spin else 0),
+                mod = POLL_SCOPE | (_VOLATILE if spin else 0)
+                base = m * fx.Int32(FLAG_STRIDE // 4)
+
+                def _b128(off):
+                    return fx.Vector(
+                        buffer_load(
+                            rsrc_flag,
+                            off,
+                            vec_width=4,
+                            dtype=T.i32,
+                            mask=on,
+                            cache_modifier=mod,
+                        )
                     )
-                )
+
+                if const_expr(POLL):
+                    return _b128(base)
+                if const_expr(int(npes) <= 8):
+                    lo = _b128(base)
+                    hi = _b128(base + fx.Int32(4))
+                    return fx.Vector.from_elements(
+                        [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]],
+                        dtype=fx.Int32,
+                    )
+                chunks = [
+                    _b128(base + fx.Int32(4 * i)) for i in range((int(npes) + 3) // 4)
+                ]
+                elems = []
+                for ch in chunks:
+                    elems.extend((ch[0], ch[1], ch[2], ch[3]))
+                return fx.Vector.from_elements(elems[: int(npes)], dtype=fx.Int32)
 
             def flag_load_sub(m, live=None, spin=True):
                 """Lane j < SUB: flag tile m * SUB + j's 16 B of flags, one
@@ -1794,15 +1910,30 @@ def make_s1f_stage1(
                 on = lane < fx.Int32(SUB)
                 if const_expr(live is not None):
                     on = on & live
-                return fx.Vector(
-                    buffer_load(
-                        rsrc_flag,
-                        (m * fx.Int32(SUB) + lane) * fx.Int32(FLAG_STRIDE // 4),
-                        vec_width=4,
-                        dtype=T.i32,
-                        mask=on,
-                        cache_modifier=POLL_SCOPE | (_VOLATILE if spin else 0),
+                fbase = (m * fx.Int32(SUB) + lane) * fx.Int32(FLAG_STRIDE // 4)
+
+                def _chunk(i):
+                    return fx.Vector(
+                        buffer_load(
+                            rsrc_flag,
+                            fbase + fx.Int32(4 * i),
+                            vec_width=4,
+                            dtype=T.i32,
+                            mask=on,
+                            cache_modifier=POLL_SCOPE | (_VOLATILE if spin else 0),
+                        )
                     )
+
+                if const_expr(int(npes) <= 4):
+                    return _chunk(0)
+                # npes <= 8: two b128s per lane (one per 4 sources).
+                lo = _chunk(0)
+                hi = _chunk(1)
+                return fx.Vector.from_elements(
+                    [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]][
+                        : int(npes)
+                    ],
+                    dtype=fx.Int32,
                 )
 
             def ready_sub(fv, ts):
@@ -1885,7 +2016,7 @@ def make_s1f_stage1(
             while code >= fx.Int32(0):
                 m = code >> fx.Int32(_ITEM_N_BITS)
                 n = code & fx.Int32(_ITEM_N_MASK)
-                mask = tinfo & fx.Int32(0xFF)
+                mask = tinfo & fx.Int32(_SRC_MASK)
 
                 def a_ready(m=m, mask=mask, ready=ready, seq=seq):
                     # A / A-scale owner waves only (0 and 1): wave 0 polls the
@@ -1977,8 +2108,8 @@ def make_s1f_stage1(
 
                 set_holders(
                     (
-                        (tinfo >> fx.Int32(8)) & fx.Int32(0xFF),
-                        (tinfo >> fx.Int32(16)) & fx.Int32(0xFFFF),
+                        (tinfo >> fx.Int32(_EXP_SHIFT)) & fx.Int32(0xFF),
+                        (tinfo >> fx.Int32(_ROW_SHIFT)) & fx.Int32(_ROW_MASK),
                     ),
                     a_ready,
                     {
@@ -2030,6 +2161,7 @@ def make_s1f_stage1(
             i32_m,
             inp_cur_tok,
             f32_swiglu_limit,
+            value_attrs=lay["kernel_attrs"],
         ).launch(grid=(G, 1, 1), block=(block, 1, 1), stream=stream)
 
     launch.compile_hints = dict(launch_gemm_a8w4_tdm.compile_hints)
