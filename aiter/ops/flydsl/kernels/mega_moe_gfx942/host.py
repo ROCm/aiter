@@ -43,7 +43,7 @@ HYBRID_TAIL_MIN = {80: (192, 192), 304: (160, 128)}
 # runs 2-3% faster, but the recorded distributions do not gain (7 extend steps:
 # LongBench-v2 +0.2%, random-token +0.6%), so not there.
 HYBRID_CACHE_W = (304,)
-KINDS = ("main", "large", "hybrid")
+KINDS = ("main", "hybrid")
 
 
 @functools.cache
@@ -139,7 +139,7 @@ class Layer:
 
 
 class RowBuffers:
-    """The extend paths' big buffers, shared by an instance's main path and large_M (a
+    """The extend paths' big buffers, shared by an instance's main and hybrid paths (a
     call runs one path, between a count exchange and a finish barrier all ranks enter):
     in the MORI heap the receive rows (fp8 x, scales, down ids, route weights) and the
     bf16 output; in device memory fp8 x, GEMM1's fp8 output and its scales; ``x_groups``:
@@ -162,14 +162,12 @@ class RowBuffers:
         self.a2_scale = torch.empty(rows * self.groups, dtype=torch.float32, device=dev)
 
     def take(self, rows, tokens):
-        """Views of the first ``rows`` receive rows and ``tokens`` output rows (a2_scale
-        by row, a2_scale_t by group: the same values)."""
+        """Views of the first ``rows`` receive rows and ``tokens`` output rows."""
         if rows > self.rows or tokens > self.tokens:
             raise ValueError(
                 f"{rows} receive rows / {tokens} tokens: the shared buffers hold "
                 f"{self.rows} / {self.tokens}"
             )
-        scales = self.a2_scale[: rows * self.groups]
         return {
             "recv_a": self.recv_a[:rows],
             "recv_scale": self.recv_scale[:rows],
@@ -179,24 +177,21 @@ class RowBuffers:
             "x8": self.x8[:tokens],
             "xs": self.xs[:tokens],
             "a2": self.a2[:rows],
-            "a2_scale": scales.view(rows, self.groups),
-            "a2_scale_t": scales.view(self.groups, rows),
+            "a2_scale": self.a2_scale[: rows * self.groups].view(rows, self.groups),
         }
 
 
 class ExtendRuntime:
-    """The main path, large_M or the hybrid path (``kind``, one of KINDS) of one rank:
-    quant, prep, plan, the mega kernel and finish per call on the current stream;
-    ``rows``: a ``RowBuffers`` shared with the other paths. Construction is
-    collective."""
+    """The main path or the hybrid path (``kind``, one of KINDS) of one rank: quant, prep,
+    plan, the mega kernel and finish per call on the current stream; ``rows``: a
+    ``RowBuffers`` shared with the other path. Construction is collective."""
 
     @staticmethod
     def block_m(kind):
-        from .large_m.kloop import SORT_BLOCK_M
         from .main import BLOCK_M
 
         assert kind in KINDS, kind
-        return SORT_BLOCK_M if kind == "large" else BLOCK_M
+        return BLOCK_M
 
     @staticmethod
     def check_capacity(layer, kind):
@@ -223,7 +218,7 @@ class ExtendRuntime:
     def __init__(self, layer, kind, rows=None):
         L, H, I = layer, layer.model_dim, layer.inter_dim
         self.layer, self.kind = L, kind
-        large, hybrid = kind == "large", kind == "hybrid"
+        hybrid = kind == "hybrid"
         bm = self.block_m(kind)
         self.tcap = tcap = 1 << L.token_shift
         self.s_cap = S = self.check_capacity(L, kind)
@@ -256,7 +251,7 @@ class ExtendRuntime:
             "pDownIds": peers["down_ids"],
             "pRecvW": peers["recv_w"],
             "pA2": shared["a2"],
-            "pA2Scale": shared["a2_scale_t" if large else "a2_scale"],
+            "pA2Scale": shared["a2_scale"],
             "pOutTable": tab["out"],
             "pPeerA": tab["recv_a"],
             "pPeerScale": tab["recv_scale"],
@@ -281,16 +276,14 @@ class ExtendRuntime:
             # the hybrid path's prep: main tasks only (per call)
             "main_only": 0,
         }
-        if large or hybrid:
-            # GateUp's A scales, transposed block by block from recv_scale (per token:
-            # read from recv_scale, unused)
+        if hybrid:
+            # the large tasks' A scales, transposed block by block from recv_scale (per
+            # token: read from recv_scale, unused), and their a2 scales [I/128, rows],
+            # beside the main tasks' [rows, I/128] in pA2Scale
             scale_t = torch.empty(
                 (1,) if L.a1_token else (H // 128, S), dtype=torch.float32, device=dev
             )
             self.args["pRecvScaleT"] = scale_t
-        if hybrid:
-            # the large tasks' a2 scales [I/128, rows], beside the main tasks' [rows,
-            # I/128] in pA2Scale
             a2s_t = torch.empty((I // 128, S), dtype=torch.float32, device=dev)
             self.args["pA2ScaleT"] = a2s_t
         d, npes, e_local = dev.index, L.world_size, L.e_local
@@ -321,9 +314,7 @@ class ExtendRuntime:
             "wide": self.wide,
             "a1_token": L.a1_token,
         }
-        if large:
-            from .large_m import mega as engine
-        elif hybrid:
+        if hybrid:
             from . import hybrid as engine
         else:
             from . import main as engine

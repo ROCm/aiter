@@ -2,13 +2,14 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """MegaMoEGfx942's MoE time in sglang's steps (default DeepSeek-V4-Flash, EP8): the calls
 sglang makes per step (43 MoE layers, the MTP layer's MoE three times per decode step;
-decode on small_M, extend on large_M at max_tok_per_rank 8192), replayed from ``--trace
+decode on small_M, extend on the path every rank's rows pick, the hybrid path or main,
+at max_tok_per_rank 8192), replayed from ``--trace
 DIR`` (a recorded run) or ``--cases`` (synthetic, uniform or ``--routing dist:FILE``).
 Each call is timed alone as in sglang: caches flushed, experts rotated over ``--copies``,
 ranks aligned, the slowest rank's time (median of ``--rounds``); the ``CONFIGS`` run
-back to back, alternating. ``--tune`` times small_M, main and large_M on every case and
-fits a RoutePolicy for ``routes.py`` (small_M within 2% of the fastest path, main the
-thresholds that lose the least time).
+back to back, alternating. ``--tune`` times small_M, main and the hybrid path on every
+case and fits a RoutePolicy for ``routes.py`` (small_M within 2% of the fastest path,
+the main-only rule that loses the least time).
 
 To record a trace (with EAGLE, its per-token gatherer must skip the MTP layer):
 
@@ -48,14 +49,13 @@ DRAFT_TOKENS = 4  # --speculative-num-draft-tokens: rows per request of a verify
 EXTEND, MIXED = 1, 3  # sglang ForwardMode values of steps with extending ranks
 # (path of decode steps, path of extend steps); main128: main at the decode capacity
 CONFIGS = {
-    "sglang": ("small", "large"),  # what sglang runs
-    "main128+large": ("main128", "large"),
+    "sglang": ("small", "auto"),  # what sglang runs
+    "main128+hybrid": ("main128", "hybrid"),
     "small+main": ("small", "main"),
     "main": ("main", "main"),
-    "large": ("large", "large"),
     "hybrid": ("small", "hybrid"),  # extend steps on the hybrid path
     "auto": ("auto", "auto"),  # the path route_policy (or --policy) picks
-    "sglang#2": ("small", "large"),  # sglang again: the measurement's noise
+    "sglang#2": ("small", "auto"),  # sglang again: the measurement's noise
 }
 SPIN = 2_000_000  # GPU cycles each rank spins before the aligning all-reduce
 
@@ -224,32 +224,17 @@ def _bench(rank, args):
             tail_min = (tail_min, tail_min)
         host.HYBRID_TAIL_MIN = dict.fromkeys(host.HYBRID_TAIL_MIN, tuple(tail_min))
 
-    def layer(mtpr, small, large, hybrid=False):
-        return tm._layer(
-            rank, weights, mtpr, small, large, args.decode_mtpr, policy, hybrid
-        )
+    def layer(mtpr, small, hybrid=False):
+        return tm._layer(rank, weights, mtpr, small, args.decode_mtpr, policy, hybrid)
 
-    # path: (instance, call). small_M, large_M, the main path (on large_M's buffers,
-    # picked per call by set_large_m_enabled) and the hybrid path (for auto: where the
-    # policy takes it) on one instance; main128 on another.
+    # path: (instance, call). small_M, the main path and the hybrid path (for auto:
+    # where the policy takes it) on one instance; main128 on another.
     paths = {p for c in args.configs for p in CONFIGS[c]}
     if args.tune:
-        paths = {"small", "main", "large"}
-    on_sl = {"small", "large", "main", "auto", "hybrid"}
-    hybrid = bool(paths & {"auto", "hybrid"})
-    sl = layer(MTPR, True, True, hybrid) if paths & on_sl else None
-
-    def extend(large):
-        def call(m, x, w, i, rows):
-            m.set_large_m_enabled(large)
-            return m.forward(x, w, i)
-
-        return call
-
-    def auto(m, x, w, i, rows):
-        # large_M back among the paths that the rows may pick
-        m.set_large_m_enabled(True)
-        return m.forward(x, w, i, counts=rows)
+        paths = {"small", "main", "full_hybrid"}
+    on_sl = {"small", "main", "auto", "hybrid", "full_hybrid"}
+    hybrid = bool(paths & {"auto", "hybrid", "full_hybrid"})
+    sl = layer(MTPR, True, hybrid) if paths & on_sl else None
 
     small = (
         sl,
@@ -259,18 +244,22 @@ def _bench(rank, args):
     )
     run_path = {
         "small": small,
-        "large": (sl, extend(True)),
-        "main": (sl, extend(False)),
-        "auto": (sl, auto),
+        "main": (sl, lambda m, x, w, i, rows: m.forward(x, w, i, route="main")),
+        "auto": (sl, lambda m, x, w, i, rows: m.forward(x, w, i, counts=rows)),
         # with the rows: the policy may run main tasks only (hybrid_main_only)
         "hybrid": (
             sl,
             lambda m, x, w, i, rows: m.forward(x, w, i, counts=rows, route="hybrid"),
         ),
+        # without them: large_M tasks wherever the experts' rows take them (--tune)
+        "full_hybrid": (
+            sl,
+            lambda m, x, w, i, rows: m.forward(x, w, i, route="hybrid"),
+        ),
     }
     if "main128" in paths:
         run_path["main128"] = (
-            layer(args.decode_mtpr, False, False),
+            layer(args.decode_mtpr, False),
             lambda m, x, w, i, rows: m.forward(x, w, i),
         )
     gen = torch.Generator(device="cuda").manual_seed(rank)
@@ -372,10 +361,10 @@ def _tune_cases(world):
 
 
 def _tune(rank, args, steps, inputs, timed, policy):
-    """Time small_M (within --decode-mtpr), the main path and large_M alone on every
-    case: --layers layers, each the slowest rank's median of --rounds; rank 0 fits and
-    prints the RoutePolicy."""
-    paths = ("small", "main", "large")
+    """Time small_M (within --decode-mtpr), the main path and the hybrid path (no
+    main-only calls) alone on every case: --layers layers, each the slowest rank's
+    median of --rounds; rank 0 fits and prints the RoutePolicy."""
+    paths = ("small", "main", "full_hybrid")
     cases = [tokens for _, tokens, _ in steps]
 
     def fits(path, rows):
@@ -421,14 +410,16 @@ def _timed_paths(times, paths):
 
 
 def _fit(cases, times, paths, tol=0.02):
-    """(small_max, main_max, main_total) from the timed cases: small_M up to the most
-    rows on the busiest rank where it stays within ``tol`` of the fastest path on every
-    case up to them; then the main / large_M thresholds whose picks lose the least time
-    over the other cases, each halfway between the nearest cases it splits (no bound
-    where no large_M pick needs it)."""
+    """(small_max, hybrid_main_pct, hybrid_main_max) from the timed cases: small_M up to
+    the most rows on the busiest rank where it stays within ``tol`` of the fastest path
+    on every case up to them; then the main-only rule (main where the busiest rank has
+    at least hybrid_main_pct percent of the rows or at most hybrid_main_max, else the
+    hybrid path) whose picks lose the least time over the other cases, hybrid_main_max
+    halfway between the nearest cases it splits."""
     from aiter.ops.flydsl.kernels.mega_moe_gfx942.routes import UNBOUNDED
 
     t = _timed_paths(times, paths)
+    hybrid = paths[-1]
     busy = [max(max(n, 1) for n in rows) for rows in cases]
     tot = [sum(max(n, 1) for n in rows) for rows in cases]
     small_max = 0
@@ -441,33 +432,34 @@ def _fit(cases, times, paths, tol=0.02):
             break
         small_max = b
     rest = [c for c, b in enumerate(busy) if b > small_max]
+
+    def share(c, pct):  # the busiest rank holds at least pct percent of the rows
+        return 0 < pct and 100 * busy[c] >= pct * tot[c]
+
     best = None
-    for m in sorted({0, UNBOUNDED} | {busy[c] for c in rest}):
-        for s in sorted({UNBOUNDED} | {tot[c] for c in rest}):
-            picks = ["main" if busy[c] <= m and tot[c] <= s else "large" for c in rest]
+    for mx in sorted({0} | {busy[c] for c in rest}):
+        for pct in sorted({0} | {-(-100 * busy[c] // tot[c]) for c in rest}):
+            picks = ["main" if busy[c] <= mx or share(c, pct) else hybrid for c in rest]
             cost = sum(t[c][p] for c, p in zip(rest, picks))
             if best is None or cost < best[0] - 1e-6:
-                best = (cost, m, s)
-    _, m, s = best
-    main = [c for c in rest if busy[c] <= m and tot[c] <= s]
-    large = [c for c in rest if c not in main]
-    if not main:
-        return small_max, 0, UNBOUNDED
-
-    def halfway(lo, hi):
-        return UNBOUNDED if not hi else (max(lo) + min(hi)) // 2
-
-    s = halfway([tot[c] for c in main], [tot[c] for c in large if busy[c] <= m])
-    m = halfway([busy[c] for c in main], [busy[c] for c in large if tot[c] <= s])
-    return small_max, m, s
+                best = (cost, mx, pct)
+    _, mx, pct = best
+    by_rows = [busy[c] for c in rest if busy[c] <= mx]
+    above = [busy[c] for c in rest if busy[c] > mx and not share(c, pct)]
+    if by_rows and above:
+        mx = (max(by_rows) + min(above)) // 2
+    elif by_rows:
+        mx = UNBOUNDED
+    return small_max, pct, mx
 
 
 def _tune_report(args, cases, times, paths, policy):
     from aiter.ops.flydsl.kernels.mega_moe_gfx942 import RoutePolicy
     from aiter.ops.flydsl.kernels.mega_moe_gfx942.mega_moe import device_cus
 
-    fitted = RoutePolicy(*_fit(cases, times, paths))
-    names = {"small_M": "small", "main": "main", "large_M": "large"}
+    small_max, pct, mx = _fit(cases, times, paths)
+    fitted = RoutePolicy(small_max, hybrid_main_pct=pct, hybrid_main_max=mx)
+    names = {"small_M": "small", "main": "main", "hybrid": paths[-1]}
     df = pd.DataFrame(times.numpy(), columns=[f"{p} us" for p in paths])
     df.insert(0, "rows", [",".join(map(str, c)) for c in cases])
     best = [p for p in df[[f"{p} us" for p in paths]].idxmin(axis=1).str[:-3]]
@@ -476,7 +468,7 @@ def _tune_report(args, cases, times, paths, policy):
     cost = {"best": [min(ti.values()) for ti in timed]}
     for name, pol in (("fitted", fitted), ("measured", policy)):
         picks = [
-            names[pol.pick(c, small_rows=args.decode_mtpr, large=True)] for c in cases
+            names[pol.pick(c, small_rows=args.decode_mtpr, hybrid=True)] for c in cases
         ]
         df[name] = picks
         cost[name] = [ti[p] for ti, p in zip(timed, picks)]
@@ -617,8 +609,8 @@ def main():
         "--policy",
         type=dtypes.str2tuple,
         default=None,
-        help="small_max,main_max,main_total[,hybrid[,hybrid_main_pct"
-        "[,hybrid_main_max]]] of the auto config's RoutePolicy (and the hybrid "
+        help="small_max[,hybrid[,hybrid_main_pct[,hybrid_main_max]]] of the auto "
+        "config's RoutePolicy (and the hybrid "
         "config's main-only rule; default: the measured one, routes.py)",
     )
     parser.add_argument(

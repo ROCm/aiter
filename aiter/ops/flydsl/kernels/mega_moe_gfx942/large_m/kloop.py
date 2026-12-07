@@ -33,12 +33,6 @@ B_BASE = 4 * PACKET_DWORDS
 M_SLICES, N_SLICES = 8, 4  # 16-row M / N slices of a wave
 
 
-@fx.struct
-class SharedTiles:
-    # A tile in dwords [0, 4 packets), B tile after it.
-    ab: fx.Array[fx.Int32, 8 * PACKET_DWORDS, 16]
-
-
 def lds_dwords(row, column):
     """Dword of 16 B column ``column`` of tile row ``row``: the XOR swizzle of the 16 B
     column keeps MFMA-pattern ds_read_b128 conflict free."""

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""large_M's tasks in the mega kernel: GateUp and Down tiles of 256-row blocks
-(``gateup.py``, ``down.py``), also the hybrid path's large tasks (``tasks``). GateUp(b,
+"""large_M's tasks, the hybrid path's large tasks (``tasks``): GateUp and Down tiles of
+256-row blocks (``gateup.py``, ``down.py``) in the mega kernel. GateUp(b,
 0) waits for arrived[b], transposes block b's A scales into recv_scale_t [K/128, rows]
 (one cache line per 16 rows' K block) and sets scaled[b] for the block's other tiles
 (with one A scale per token every tile waits for arrived[b] and reads recv_scale). Waits
@@ -21,16 +21,12 @@ from flydsl.expr.typing import Vector as Vec
 
 from ..atomic import lane0_add, spin_ge
 from ..comm import SCHED_EXPECTED, layout
-from ..hw import NO_PACKED_FP32
 from ..hw import _u as _uniform
-from ..mega import OOB_OFFSET, POINTERS, kernel_params, mega_kernel
+from ..mega import OOB_OFFSET
 from ..mem import _load_i32, _rsrc_of, raw_load, raw_store
 from .down import down_task_emitter
 from .gateup import gateup_task_emitter
-from .kloop import SORT_BLOCK_M, SharedTiles
-
-# The kernel's arguments: GateUp's row ids after w1's scales, the transposed A scales last.
-PARAMS = kernel_params(POINTERS[:6] + ["pGuIds"] + POINTERS[6:] + ["pRecvScaleT"])
+from .kloop import SORT_BLOCK_M
 
 
 def tasks(
@@ -205,32 +201,4 @@ def tasks(
 
     return SimpleNamespace(
         gateup=gateup_task, down=down_task, gate_tiles=NG, down_tiles=down.n_tiles
-    )
-
-
-def build_kernel(*, I, swiglu_limit=0.0, wide=False, a1_token=False, **shape):
-    """large_M's mega kernel launcher (``tasks``' arguments)."""
-    H, topk, e_local, npes = shape["H"], shape["topk"], shape["e_local"], shape["npes"]
-    m = tasks(I=I, swiglu_limit=swiglu_limit, wide=wide, a1_token=a1_token, **shape)
-    return mega_kernel(
-        name=(
-            f"a8w4_megamoe_large_h{H}_i{I}_k{topk}_e{e_local}_t{shape['token_shift']}"
-            f"_p{shape['producers']}_l{shape['lag']}"
-            + (f"_lim{swiglu_limit:g}".replace(".", "p") if swiglu_limit else "")
-            + f"_x{shape['xcds']}_n{npes}"
-            + ("_wide" if wide else "")
-            + ("_a1t" if a1_token else "")
-        ),
-        params=PARAMS,
-        shared=SharedTiles,
-        block_m=SORT_BLOCK_M,
-        gate=m.gateup,
-        down=m.down,
-        gate_tiles=m.gate_tiles,
-        down_tiles=m.down_tiles,
-        prefetch=True,
-        attrs=NO_PACKED_FP32,
-        wide=wide,
-        a1_token=a1_token,
-        **shape,
     )

@@ -73,7 +73,8 @@ def build_kernel(
     return mega_kernel(
         name=small.name.replace("a8w4_megamoe_ep_", "a8w4_megamoe_hybrid_", 1),
         params=PARAMS,
-        # main's LDS struct: 64 KiB of i32 ``ab``, as large_M's SharedTiles
+        # main's LDS struct: 64 KiB of i32 ``ab``, the A tile (4 packets) and B tile
+        # after it that large_M's tasks stage (``large_m.kloop``)
         shared=small.shared,
         block_m=main.BLOCK_M,
         gate=gate,
