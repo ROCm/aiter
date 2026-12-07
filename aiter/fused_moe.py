@@ -4597,7 +4597,7 @@ def get_2stage_cfgs(
             ksplit
             if (run_1stage)
             else (
-                get_ksplit(token, topk, expert, inter_dim, model_dim)
+                get_ksplit(token, topk, expert, inter_dim, model_dim, q_type)
                 if q_type in [QuantType.per_1x128, QuantType.per_1x32]
                 else ksplit
             )

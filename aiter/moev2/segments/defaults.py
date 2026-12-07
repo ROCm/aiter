@@ -13,7 +13,7 @@ import functools
 import os
 
 from aiter import QuantType
-from aiter.jit.utils.chip_info import get_cu_num
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
 BLOCK_SIZE_M = 32
 
@@ -54,12 +54,12 @@ def default_block_m(quant_type, token, topk, expert, inter_dim, model_dim):
 def default_ksplit(quant_type, token, topk, expert, inter_dim, model_dim):
     """The 2-stage split-K of the legacy default branch."""
     if quant_type in (QuantType.per_1x128, QuantType.per_1x32):
-        return get_ksplit(token, topk, expert, inter_dim, model_dim)
+        return get_ksplit(token, topk, expert, inter_dim, model_dim, quant_type)
     return 0
 
 
 @functools.lru_cache(maxsize=2048)
-def get_ksplit(token, topk, expert, inter_dim, model_dim):
+def get_ksplit(token, topk, expert, inter_dim, model_dim, quant_type=None):
     aiter_ksplit = int(os.environ.get("AITER_KSPLIT", "0"))
     if aiter_ksplit != 0:
         return aiter_ksplit
@@ -67,6 +67,17 @@ def get_ksplit(token, topk, expert, inter_dim, model_dim):
     if token * topk > expert:
         return 0
     cu_num = get_cu_num()
+    # gfx942 (304 CU) per_1x128: split-K stage 1 is slower than the fused non-split
+    # kernel once a second token is padded in (workspace memset and a separate
+    # silu_and_mul); only the single-token bucket still gains from it. Measured on
+    # 304 CUs only, so other CU counts keep the tile-count heuristic.
+    if (
+        quant_type == QuantType.per_1x128
+        and token >= 2
+        and cu_num == 304
+        and get_gfx_runtime() == "gfx942"
+    ):
+        return 0
     tileN = 128
 
     tgM = token * topk  # decode tile num

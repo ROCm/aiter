@@ -80,3 +80,32 @@ def test_clear_cache_recomputes_the_default_parameters(monkeypatch):
     finally:
         monkeypatch.undo()
         tuned.clear_cache()
+
+
+@pytest.mark.parametrize(
+    ("gfx", "cu", "token", "expected"),
+    [
+        ("gfx942", 304, 1, 8),
+        ("gfx942", 304, 2, 0),
+        ("gfx942", 304, 4, 0),
+        ("gfx942", 80, 2, 2),
+        ("gfx950", 304, 2, 4),
+    ],
+)
+def test_block_scale_default_ksplit_by_arch(monkeypatch, gfx, cu, token, expected):
+    from aiter import QuantType
+    from aiter.moev2.segments import defaults
+
+    monkeypatch.delenv("AITER_KSPLIT", raising=False)
+    monkeypatch.setattr(defaults, "get_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(defaults, "get_cu_num", lambda: cu)
+    defaults.get_ksplit.cache_clear()
+    try:
+        got = defaults.default_ksplit(QuantType.per_1x128, token, 8, 256, 512, 2048)
+        assert got == expected
+        # the MXFP4 scale type keeps the tile-count heuristic on every arch
+        assert defaults.default_ksplit(QuantType.per_1x32, 2, 8, 256, 512, 2048) == (
+            4 if cu == 304 else 2
+        )
+    finally:
+        defaults.get_ksplit.cache_clear()
