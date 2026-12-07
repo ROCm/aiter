@@ -35,7 +35,7 @@ from .tensor_shim import (
 )
 
 # ── VGPR pins (mxfp4 partition; no env knobs) ───────────────────────────
-# Acc@512, A@0, B@256. Optional flydsl 0.4.2+ sched_vgpr; older wheels noop.
+# Acc@512, A@0, B@256. Requires flydsl >=0.5.5 for sched_vgpr.
 try:
     from flydsl.expr.rocdl.experimental import sched_vgpr as _sched_vgpr
 except ImportError:  # pragma: no cover
@@ -221,6 +221,8 @@ def launch_gemm_a8w8_256x256(
     KPAIR = 1 if num_buffers == 4 and tile_n == 256 else 2
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
+    # VGPR pins regress persistent mx128; limit to mx32.
+    _PIN_VGPR_ACTIVE = const_expr(_HAS_SCHED_VGPR and mx32)
     # Short-K: panel=4 (persistent: 1, for c_relocate). Mid-K: panel=8
     # (persistent with rotate_n: 1).
     # Long-K / nb3 keep legacy 8/4. nb4 with one K-tile per slot takes panel=16:
@@ -243,7 +245,7 @@ def launch_gemm_a8w8_256x256(
                     if k_tiles_class == 1 and num_buffers == 2
                     else (
                         16
-                        if num_buffers == 4 and KPAIR == 1
+                        if num_buffers == 4 and KPAIR == 1 and k_tiles_class >= 1
                         else (8 if num_buffers == 2 else 4 if num_buffers == 3 else 1)
                     )
                 )
@@ -857,7 +859,7 @@ def launch_gemm_a8w8_256x256(
                         )
         # Pin Acc@512 so A/B ping-pong owns the low half (mxfp4 partition).
         acc_zero = None
-        if const_expr(persistent_n_tiles > 1 and _HAS_SCHED_VGPR):
+        if const_expr(persistent_n_tiles > 1 and _PIN_VGPR_ACTIVE):
             # A constant zero is loop-invariant, so its pinned copies get hoisted
             # out of the tile loop and spilled; an opaque zero keeps them per tile.
             zf = fx.Float32(
@@ -874,7 +876,7 @@ def launch_gemm_a8w8_256x256(
                     if const_expr(acc_zero is None)
                     else acc_zero
                 )
-                if const_expr(_HAS_SCHED_VGPR):
+                if const_expr(_PIN_VGPR_ACTIVE):
                     z = _pin_acc_vec(z, cf_i)
                 cf.store(z)
 
@@ -886,9 +888,9 @@ def launch_gemm_a8w8_256x256(
 
         def _rmem(n, v, *, kind=None, slot=0, phase=0):
             del phase
-            if const_expr(_HAS_SCHED_VGPR and kind == "a"):
+            if const_expr(_PIN_VGPR_ACTIVE and kind == "a"):
                 v = _pin_a_frag(v, slot)
-            elif const_expr(_HAS_SCHED_VGPR and kind == "b"):
+            elif const_expr(_PIN_VGPR_ACTIVE and kind == "b"):
                 v = _pin_b_frag(v, slot)
             t = fx.make_rmem_tensor(n, fx.Int32)
             t.store(v)
@@ -1035,7 +1037,7 @@ def launch_gemm_a8w8_256x256(
         BEAT_ACTIVE = const_expr(ASM_PIPE_ACTIVE)
         # Scale pin helps huge-N mid-K; global pin regresses short-K (~2×).
         PIN_SCALE_ACTIVE = const_expr(
-            _HAS_SCHED_VGPR and k_tiles_class == 1 and persistent_n_tiles > 1
+            _PIN_VGPR_ACTIVE and k_tiles_class == 1 and persistent_n_tiles > 1
         )
         # a4w4 WAR soft-pipe: non-mx short-K only (mx32 mid-K stays on `_quad`).
         WAR_SCHED = const_expr(
@@ -1352,7 +1354,13 @@ def launch_gemm_a8w8_256x256(
                 # Mid-K: split to one b128 per thunk (fills the quadrant; best
                 # absolute on 6144). Else one thunk = DS_PER_FRAG×b128 burst.
                 per = const_expr(
-                    1 if DENSE_MIDK else (DS_PER_FRAG if mx32 or tile_m != 256 else 1)
+                    1
+                    if DENSE_MIDK
+                    else (
+                        DS_PER_FRAG
+                        if mx32 or tile_m != 256 or ASM_PIPE_ACTIVE
+                        else 1
+                    )
                 )
                 return [
                     (

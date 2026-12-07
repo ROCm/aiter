@@ -1745,9 +1745,8 @@ def _flydsl_mxfp8_fallback_kernel(
     want_tm = min(256, max(16, 1 << (m - 1).bit_length()))
     compute = [ki for ki in fits if is_compute_kernel(ki)]
     if compute:
-        # Prefer denser clusters. Fewer LDS buffers (nb2 over nb4) and
-        # non-persistent grids win on gfx1250 compute_wmma gemm-request
-        # shapes — extra buffers / ps>1 inflate the K / N pipeline.
+        # Prefer denser clusters. mx32 prefers fewer LDS buffers (nb2);
+        # mx128 prefers more (nb4) — extra buffers help the wider scale.
         best = min(
             compute,
             key=lambda x: (
@@ -1756,7 +1755,7 @@ def _flydsl_mxfp8_fallback_kernel(
                 x.persistent_n_tiles,
                 x.split_k,
                 -x.tile_n,
-                x.num_buffers,
+                x.num_buffers if mx32 else -x.num_buffers,
             ),
         )
         # Short-K mx32 nb2 is the exception: four tiles per CTA let the C store
