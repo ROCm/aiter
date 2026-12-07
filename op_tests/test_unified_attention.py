@@ -818,6 +818,8 @@ def check_auto_precheck(dtype):
             except RuntimeError as error:
                 # FlyDSL's own gate declines a possible decode row.
                 assert ran is None and "does not support" in str(error), (label, error)
+            else:
+                assert ran is not None, f"{label}: forced FlyDSL did not decline"
         if ran is None:
             assert entry.call_count == 1, f"{label}: entry called {entry.call_count}x"
             continue
