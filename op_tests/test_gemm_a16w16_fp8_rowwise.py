@@ -143,16 +143,18 @@ def check_lookup():
     # A row naming another kernel than this hipBLASLt runs at its index.
     n, k = SHAPES[0]
     m = min(m for m, (lib, _) in table_rows()[(n, k)].items() if lib == "hipblaslt")
-    real = tg._hipblaslt_kernel_name
+    real = tg.getHipblasltKernelName
     try:
-        tg._hipblaslt_kernel_name = lambda solidx: "not-this-kernel"
+        tg.getHipblasltKernelName = lambda solidx: "not-this-kernel"
+        tg._hipblaslt_solution_matches.cache_clear()
         tg.get_GEMM_A16W16_config.cache_clear()
         cfg = lookup(m, n, k)
         if cfg["libtype"] == "hipblaslt":
             fails += 1
             print(f"FAIL: a row with a stale kernel name was used: {cfg}")
     finally:
-        tg._hipblaslt_kernel_name = real
+        tg.getHipblasltKernelName = real
+        tg._hipblaslt_solution_matches.cache_clear()
         tg.get_GEMM_A16W16_config.cache_clear()
     print(f"lookup checks: {fails} failures")
     return fails

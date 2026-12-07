@@ -93,34 +93,6 @@ def get_GEMM_A16W16_config_():
     return gemm_dict
 
 
-@functools.lru_cache(maxsize=1024)
-def _hipblaslt_kernel_name(solidx: int) -> str | None:
-    """The kernel the installed hipBLASLt runs for ``solidx``, or None when it
-    cannot be asked (no extension, no device)."""
-    global extensions_created
-    try:
-        import aiter
-
-        if not extensions_created:
-            hipb_create_extension()
-            extensions_created = True
-        return str(aiter.getHipblasltKernelName(int(solidx)))
-    except Exception:  # noqa: BLE001  a failed query leaves the row as it was
-        return None
-
-
-def _hipblaslt_row_stale(config: dict) -> bool:
-    """Whether a hipBLASLt row names a kernel this hipBLASLt does not run at its
-    solution index. Indices are specific to a hipBLASLt build; a row tuned on
-    another build would run some other kernel at the same index. Rows without a
-    kernel name are not checked."""
-    name = str(config.get("kernelName", "")).strip()
-    if name in ("", "nan", "None") or int(config["solidx"]) < 0:
-        return False
-    installed = _hipblaslt_kernel_name(int(config["solidx"]))
-    return installed is not None and installed != name
-
-
 @functools.cache
 def _hipblaslt_solution_matches(solidx: int, kernel_name: str) -> bool:
     """Whether the installed hipBLASLt has ``kernel_name`` at index ``solidx``.
@@ -261,15 +233,6 @@ def get_GEMM_A16W16_tuned_config(
                         f"run on {runtime_gfx}; falling back to next candidate."
                     )
                     config = None
-            if config is not None and (
-                config["libtype"] == "hipblaslt" and _hipblaslt_row_stale(config)
-            ):
-                logger.warning(
-                    f"hipBLASLt solution {config['solidx']} of the tuned row for "
-                    f"shape M:{padded_M}, N:{N}, K:{K} runs another kernel on this "
-                    "hipBLASLt build; falling back to next candidate."
-                )
-                config = None
             if config is not None and (
                 config["libtype"] == "hipblaslt"
                 and not _hipblaslt_solution_matches(
