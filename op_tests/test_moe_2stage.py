@@ -685,6 +685,11 @@ def test_fmoe(
         logger.error(
             "output contains NaN! (possible aiter #3117 stage2 K-pad regression)"
         )
+    ref_is_finite = torch.isfinite(out2_ref).all().item()
+    if not ref_is_finite:
+        logger.error(
+            "torch reference output is not finite (NaN or Inf); check static_a2_scale against per_tensor_quant saturation range"
+        )
     err = checkAllclose(
         out2_ref,
         out2_ck,
@@ -709,6 +714,9 @@ def test_fmoe(
         )
     if strict_accuracy:
         assert not has_nan, "accuracy check failed: output contains NaN"
+        assert (
+            ref_is_finite
+        ), "accuracy check failed: reference output contains NaN or Inf"
         assert not (
             err != 0 and logits_diff > 0.01
         ), f"accuracy check failed: checkAllclose err={err}, logits_diff={logits_diff}"
@@ -2702,7 +2710,7 @@ def test_relu2_fp8_per_tensor_regression():
         "dynamic": {},
         "static": {
             "static_a1_scale": torch.tensor([0.5], dtype=torch.float32),
-            "static_a2_scale": torch.tensor([0.3], dtype=torch.float32),
+            "static_a2_scale": torch.tensor([150.0], dtype=torch.float32),
         },
     }
 
