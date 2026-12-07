@@ -750,6 +750,7 @@ _LATE_KNOBS = (
     "en_order",
     "khalf_pipe",
     "b_pp",
+    "xcd_n2",
 )
 
 
