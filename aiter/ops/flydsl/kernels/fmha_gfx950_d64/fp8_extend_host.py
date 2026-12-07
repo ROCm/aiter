@@ -26,17 +26,21 @@ def extend(
     softmax_scale: float,
     sliding_window: int,
     exp_free: bool = False,
+    q_descale=None,
 ) -> None:
     """Causal attention of each request's new tokens (BF16 `query`
     `[tokens, heads, head_size]`) over its `seq_lens` cached tokens; writes BF16
-    `output`. Caches are `[pages, page, kv_heads, head_size]` FP8 e4m3 views."""
+    `output`. With `q_descale` (one-element f32 tensor), `query` is FP8 e4m3 and the
+    true q is `query * q_descale`; `q_scale` is then ignored. Caches are `[pages, page, kv_heads, head_size]` FP8 e4m3 views.
+    """
     num_tokens = query.shape[0]
     head_size = key_cache.shape[3]
     q = query.view(num_tokens, -1, head_size)
     out = output.view(num_tokens, -1, head_size)
     assert (
         head_size in HEAD_SIZES
-        and q.dtype == torch.bfloat16
+        and q.dtype
+        == (torch.float8_e4m3fn if q_descale is not None else torch.bfloat16)
         and out.dtype == torch.bfloat16
         and q.stride(2) == 1
         and q.stride(1) == head_size
@@ -54,6 +58,8 @@ def extend(
         and cu_seqlens_q.is_contiguous()
         and seq_lens.numel() == block_table.shape[0] == cu_seqlens_q.numel() - 1
     )
+    if q_descale is not None:
+        q_scale = q_descale
     fp8_extend_gfx950.fp8_extend_attention(
         q,
         key_cache,
@@ -69,4 +75,5 @@ def extend(
         window=max(sliding_window, 0),
         bias=P_MAX_LOG2,
         exp_free=exp_free,
+        q_is_fp8=q_descale is not None,
     )

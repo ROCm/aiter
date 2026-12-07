@@ -146,14 +146,28 @@ def _uniform(x):
 
 @functools.lru_cache(maxsize=64)
 def _launcher(
-    hk, kv_s0, kv_s1, kv_sh, scale, logb, bias, ppb, window, exp_free, gqa, hd
+    hk,
+    kv_s0,
+    kv_s1,
+    kv_sh,
+    scale,
+    logb,
+    bias,
+    ppb,
+    window,
+    exp_free,
+    gqa,
+    hd,
+    q_is_fp8=False,
 ):
     # hk: KV heads; kv_s0 / kv_s1 / kv_sh: page, row and head strides of the cache
     # (bytes); logb: binary-search depth over the requests; ppb: 16-row blocks per page;
     # window: sliding window (0 = none), query p sees keys p - window + 1 .. p;
     # exp_free: Mitchell codes (BF16 query) instead of exp2 + RNE e4m3 (FP8 query);
     # gqa: query heads per KV head (a power of two <= 32, so a wave's 32 columns hold
-    # 32 // gqa tokens x gqa heads); hd: head size (64 or 128).
+    # 32 // gqa tokens x gqa heads); hd: head size (64 or 128);
+    # q_is_fp8: q is FP8 e4m3 whose per-tensor descale is the q_scale argument (true
+    # q = fp8 * q_scale), dequantized to f32 and then requantized by the same chain.
     BQ = NW * 32 // gqa  # query tokens per workgroup
     NPL = hd // PLANE  # K / V planes
     NDT = hd // 32  # 32-dim output tiles
@@ -281,22 +295,45 @@ def _launcher(
         tok_b = wave * (32 // gqa) + col // gqa  # token within the block
         tok = local * BQ + tok_b
         head = h * gqa + col % gqa
-        q_off = (tok_b * q_s0 + (head * hd + hl * 32) * 2) // 4
-        qd16: list = []
-        for i4 in range_constexpr(4 * NPL):
-            # loads 4 p .. 4 p + 3 read plane p, PLANE dims (32 words) per plane
-            v4 = _vec(
-                buffer_ops.buffer_load(
-                    q_rs, q_off + 4 * i4 + (i4 // 4) * 16, vec_width=4, dtype=T.i32
-                ),
-                4,
-                fx.Int32,
-            )
-            qd16.extend(_to_raw(v4[e]) for e in range(4))
         fq = []
-        for d in qd16:
-            fq.append(arith.bitcast(T.f32, arith.shli(d, _i32c(16))))
-            fq.append(arith.bitcast(T.f32, arith.andi(d, _i32c(-65536))))
+        if fx.const_expr(q_is_fp8):
+            # byte offsets (1 byte / element); loads 2 p, 2 p + 1 read plane p, 32
+            # dims (8 words) each lane half, planes 64 bytes apart
+            q_off = (tok_b * q_s0 + head * hd + hl * 32) // 4
+            for i4 in range_constexpr(2 * NPL):
+                v4 = _vec(
+                    buffer_ops.buffer_load(
+                        q_rs, q_off + 4 * i4 + (i4 // 2) * 8, vec_width=4, dtype=T.i32
+                    ),
+                    4,
+                    fx.Int32,
+                )
+                for e in range_constexpr(4):
+                    for half in (False, True):
+                        pk = _vec(
+                            _rocdl.cvt_pk_f32_fp8(
+                                T.vec(2, T.f32), _to_raw(v4[e]), half
+                            ),
+                            2,
+                        )
+                        fq.append(arith.mulf(_to_raw(pk[0]), q_scale))
+                        fq.append(arith.mulf(_to_raw(pk[1]), q_scale))
+        else:
+            q_off = (tok_b * q_s0 + (head * hd + hl * 32) * 2) // 4
+            qd16: list = []
+            for i4 in range_constexpr(4 * NPL):
+                # loads 4 p .. 4 p + 3 read plane p, PLANE dims (32 words) per plane
+                v4 = _vec(
+                    buffer_ops.buffer_load(
+                        q_rs, q_off + 4 * i4 + (i4 // 4) * 16, vec_width=4, dtype=T.i32
+                    ),
+                    4,
+                    fx.Int32,
+                )
+                qd16.extend(_to_raw(v4[e]) for e in range(4))
+            for d in qd16:
+                fq.append(arith.bitcast(T.f32, arith.shli(d, _i32c(16))))
+                fq.append(arith.bitcast(T.f32, arith.andi(d, _i32c(-65536))))
         # S in code units needs Q pre-multiplied by c = 8 log2(e) scale k_descale.
         # Q is cast as fp8(clamp(q c 2^-e)) with the smallest integer
         # e >= log2(c q_scale), so queries within the static q scale's FP8 range
@@ -802,6 +839,7 @@ def fp8_extend_attention(
     window: int = 0,
     bias: float = 0.0,
     exp_free: bool = False,
+    q_is_fp8: bool = False,
 ) -> None:
     """Causal extend attention: `out [tokens, gqa * kv_heads, head_size]` (BF16) over
     the paged FP8 cache (`k_cache` / `v_cache` `[pages, page, kv_heads, head_size]`
@@ -811,7 +849,8 @@ def fp8_extend_attention(
     `seq_lens` counts each request's cached plus new tokens; `q_scale`, `k_scale`,
     `v_scale` are one-element float32 tensors; `window` > 0 limits each query to its
     last `window` keys. P at the running maximum is 2^bias (bias <= log2(448), or
-    <= 8.75 for exp_free codes). int32 metadata."""
+    <= 8.75 for exp_free codes). int32 metadata.
+    `q_is_fp8`: `q` is FP8 e4m3 and `q_scale` is its descale (true q = q * q_scale)."""
     import torch
 
     assert 0.0 <= bias <= (MAX_CODE_BIAS if exp_free else LOG2_448)
@@ -835,8 +874,9 @@ def fp8_extend_attention(
             bool(exp_free),
             gqa,
             q.shape[2],
+            bool(q_is_fp8),
         ),
-        q,
+        q.view(torch.uint8) if q_is_fp8 else q,
         k_cache.view(torch.uint8),
         v_cache.view(torch.uint8),
         out,
