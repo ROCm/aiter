@@ -8,7 +8,8 @@ Checks, on the shapes of `model_configs/muse_spark_open_mi350p_bf16_tuned_gemm.c
 1. correctness against `torch._scaled_mm` at every M of ``--ms``, whichever row
    or default the lookup picks;
 2. the three per-channel scale layouts (``[N]``, ``[N, 1]``, ``[1, N]``) give
-   one result;
+   one result, and per-tensor scales, which the hipBLASLt rows were not tuned
+   for, a correct one;
 3. on gfx950 with 128 CUs, the tuned M rows resolve to their hipBLASLt solution,
    and a lookup for 256 CUs does not see them;
 4. a row whose kernel name the installed hipBLASLt does not run at its index
@@ -118,6 +119,16 @@ def check_correctness(ms, tol):
             if not all(torch.equal(outs[0], o) for o in outs[1:]):
                 fails += 1
                 print(f"FAIL N={n} K={k} M={m}: scale_b layouts disagree")
+            # Per-tensor scales must not run a kernel tuned for vector scales.
+            sa, sb = xs.max().view(1), ws.max().view(1)
+            out = tg.tgemm.mm(xq, wq, otype=dtypes.bf16, scale_a=sa, scale_b=sb)
+            ref = torch._scaled_mm(
+                xq, wq.t(), scale_a=sa, scale_b=sb, out_dtype=dtypes.bf16
+            )
+            err = rel_err(out, ref)
+            if not err <= tol:
+                fails += 1
+                print(f"FAIL N={n} K={k} M={m}: per-tensor relative error {err:.3e}")
     return fails
 
 

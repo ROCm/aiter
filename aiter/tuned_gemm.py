@@ -155,11 +155,14 @@ def get_GEMM_A16W16_tuned_config(
     bpreshuffle: bool = False,
     gfx: str | None = None,
     cu_num: int | None = None,
+    per_tensor_scales: bool = False,
 ):
     """Return the tuned config for this GEMM, or None if no usable row exists.
 
     Rows naming a FlyDSL kernel missing from the catalog, or an OPUS candidate
-    that no longer resolves, are skipped as if absent.
+    that no longer resolves, are skipped as if absent. ``per_tensor_scales``
+    says a scaled GEMM's scales are single values: fp8 hipBLASLt rows are tuned
+    with per-token x per-channel scales and are skipped for such a call.
     """
     cfg = get_GEMM_A16W16_config_()
     cu_num = get_cu_num() if cu_num is None else cu_num
@@ -233,6 +236,15 @@ def get_GEMM_A16W16_tuned_config(
                         f"run on {runtime_gfx}; falling back to next candidate."
                     )
                     config = None
+            if (
+                config is not None
+                and config["libtype"] == "hipblaslt"
+                and per_tensor_scales
+                and str(dtype) == str(dtypes.fp8)
+            ):
+                # Tuned in hipBLASLt's vector scale mode; in its per-tensor
+                # (scalar) mode the kernel writes a wrong result.
+                config = None
             if config is not None and (
                 config["libtype"] == "hipblaslt"
                 and not _hipblaslt_solution_matches(
@@ -330,6 +342,7 @@ def get_GEMM_A16W16_config(
     bpreshuffle: bool = False,
     gfx: str | None = None,
     cu_num: int | None = None,
+    per_tensor_scales: bool = False,
 ):
     cu_num = get_cu_num() if cu_num is None else cu_num
     if gfx is None:
@@ -347,7 +360,17 @@ def get_GEMM_A16W16_config(
         bpreshuffle=bpreshuffle,
     )
     config = get_GEMM_A16W16_tuned_config(
-        M, N, K, bias, dtype, otype, scaleAB, bpreshuffle, gfx, cu_num
+        M,
+        N,
+        K,
+        bias,
+        dtype,
+        otype,
+        scaleAB,
+        bpreshuffle,
+        gfx,
+        cu_num,
+        per_tensor_scales,
     )
     if config is None:
         default_config = {}
@@ -595,6 +618,8 @@ def _gemm_a16w16(
             bpreshuffle=bpreshuffle,
             gfx=gfx,
             cu_num=cu_num,
+            per_tensor_scales=(scale_a is not None or scale_b is not None)
+            and not _vector_scales(scale_a, scale_b, m, n),
         )
         if config["libtype"] == "opus" and not (
             _opus_reads_layout(inp_view, k) and _opus_reads_layout(B, k)
@@ -665,6 +690,21 @@ def _rowwise_scale_views(
     if per_channel:
         scale_b = scale_b.reshape(1, n)
     return scale_a, scale_b
+
+
+def _vector_scales(
+    scale_a: Tensor | None, scale_b: Tensor | None, m: int, n: int
+) -> bool:
+    """Whether hipBLASLt reads these scales in its per-token x per-channel
+    (vector) mode, as `_rowwise_scale_views` lays them out; two single values
+    are per-tensor, its scalar mode."""
+    return (
+        scale_a is not None
+        and scale_b is not None
+        and scale_a.numel() * scale_b.numel() > 1
+        and tuple(scale_a.shape) == (m, 1)
+        and tuple(scale_b.shape) == (1, n)
+    )
 
 
 def _result_buffer(

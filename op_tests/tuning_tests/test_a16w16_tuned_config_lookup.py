@@ -22,11 +22,14 @@ from unittest import mock
 import torch
 
 import aiter.tuned_gemm as tuned
+from aiter import dtypes
 
 GFX, CU_NUM = "gfx942", 304
 M, N, K = 32, 256, 1024
 BF16 = str(torch.bfloat16)
 KEY = (GFX, CU_NUM, M, N, K, False, BF16, BF16, False, False)
+FP8 = str(dtypes.fp8)
+FP8_ROW = {"libtype": "hipblaslt", "solidx": 33918, "kernelName": ""}
 
 
 class TestA16W16TunedConfigLookup(unittest.TestCase):
@@ -126,6 +129,77 @@ class TestA16W16TunedConfigLookup(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
         self.assertEqual(proc.stdout.strip().splitlines()[-1], "False")
+
+
+class TestFp8HipblasltRowScaleMode(unittest.TestCase):
+    """fp8 hipBLASLt rows are tuned with per-token x per-channel scales. With
+    two single-value scales hipBLASLt runs its per-tensor mode, in which those
+    kernels write a wrong result, so such a call takes the default instead."""
+
+    def _lookup(self, per_tensor_scales):
+        key = (GFX, CU_NUM, M, N, K, False, FP8, BF16, True, False)
+        for p in (
+            mock.patch.object(tuned, "get_GEMM_A16W16_config_", lambda: {key: FP8_ROW}),
+            mock.patch.object(tuned, "get_padded_m", lambda m, _n, _k, _gl: m),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        tuned.get_GEMM_A16W16_config.cache_clear()
+        self.addCleanup(tuned.get_GEMM_A16W16_config.cache_clear)
+        args = (M, N, K, False, FP8, BF16, True, False, GFX, CU_NUM)
+        return (
+            tuned.get_GEMM_A16W16_tuned_config(*args, per_tensor_scales),
+            tuned.get_GEMM_A16W16_config(*args, per_tensor_scales),
+        )
+
+    def test_vector_scales_select_the_row(self):
+        tuned_config, config = self._lookup(per_tensor_scales=False)
+        self.assertEqual(tuned_config, FP8_ROW)
+        self.assertEqual(config, FP8_ROW)
+
+    def test_per_tensor_scales_skip_the_row(self):
+        tuned_config, config = self._lookup(per_tensor_scales=True)
+        self.assertIsNone(tuned_config)
+        self.assertEqual((config["libtype"], config["solidx"]), ("torch", 0))
+
+    def test_dispatch_passes_the_scale_mode(self):
+        A = torch.zeros(M, K, dtype=dtypes.fp8)
+        B = torch.zeros(N, K, dtype=dtypes.fp8)
+
+        def scales(*shape):
+            return torch.ones(shape, dtype=torch.float32)
+
+        cases = {
+            "per-tensor": (scales(1), scales(1), True),
+            "per-tensor 0-dim": (scales(), scales(), True),
+            "per-token x per-channel": (scales(M, 1), scales(N, 1), False),
+            "per-token x per-channel [N]": (scales(M, 1), scales(N), False),
+            "unscaled": (None, None, False),
+        }
+        for name, (scale_a, scale_b, per_tensor) in cases.items():
+            with self.subTest(name):
+                lookup = mock.Mock(return_value={"libtype": "torch", "solidx": 0})
+                torch_gemm = mock.Mock(
+                    return_value=torch.zeros(M, N, dtype=torch.bfloat16)
+                )
+                with (
+                    mock.patch.object(tuned, "get_GEMM_A16W16_config", lookup),
+                    mock.patch(
+                        "aiter.ops.opus._arch._device_arch_and_cu",
+                        lambda _device: ("gfx950", 128),
+                    ),
+                    mock.patch.dict(tuned.solMap, {"torch": torch_gemm}),
+                ):
+                    tuned._gemm_a16w16(
+                        A,
+                        B,
+                        otype=torch.bfloat16,
+                        scale_a=scale_a,
+                        scale_b=scale_b,
+                    )
+                self.assertEqual(
+                    lookup.call_args.kwargs["per_tensor_scales"], per_tensor
+                )
 
 
 class TestGfx1250StrictOpusRow(unittest.TestCase):
