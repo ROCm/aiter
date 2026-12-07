@@ -568,7 +568,7 @@ def fused_fp8_bmm_rope_cat_and_cache_mla(
 
     Limits: on gfx950, a pure-prefill call uses a different kernel. The call
     must have a tuned config in the FUSED-FP8-BMM-ROPE-PREFILL family (today
-    kv_lora_rank=512, P=192 and 11072 to 32768 tokens), no explicit config, no
+    kv_lora_rank=512, P=192 and 512 to 131072 tokens), no explicit config, no
     decode tokens, QH=8, KH=1, RoPE dim 64, P in two K groups (group_size=128
     for P=192), transpose_bm=True, one K row and one slot for each token, BF16
     inputs, and FP8 e4m3 weights and q_out. w_k must be contiguous. q_nope
@@ -648,7 +648,7 @@ def fused_fp8_bmm_rope_cat_and_cache_mla(
     N = kv_lora_rank
     K = k
 
-    # Large pure-prefill calls on gfx950 have their own kernel. Its config files
+    # Pure-prefill calls on gfx950 have their own kernel. Its config files
     # give the (N, K) shapes and the token range that it is tuned for.
     if (
         config is None

@@ -443,7 +443,7 @@ def _query_view(q_nope, width):
 
 def _fp8_prefill_inputs(T, variant=""):
     """Arguments of an FP8 call with QH=8, KH=1, kv_lora_rank=512, P=192 and
-    RoPE dim 64. The gfx950 prefill kernel takes it for 11072 to 32768 tokens.
+    RoPE dim 64. The gfx950 prefill kernel takes it for 512 to 131072 tokens.
 
     ``variant`` changes one argument. ``query-view``: q_nope is a view of a
     (T, QH, P + d_pe) tensor. ``query-stride`` and ``strided-weight``: views
@@ -535,8 +535,8 @@ def fp8_bmm_routes(monkeypatch):
 @pytest.mark.parametrize(
     "T, variant",
     [
-        (11072, ""),
-        (32768, ""),
+        (512, ""),
+        (131072, ""),
         (16385, "neox"),
         (11073, "full-frequencies"),
         (11073, "no-k-scale"),
@@ -580,8 +580,8 @@ def test_fused_fp8_bmm_mla_prefill(T, variant, fp8_bmm_routes):
 @pytest.mark.parametrize(
     "T, variant",
     [
-        (11071, ""),
-        (32769, ""),
+        (511, ""),
+        (131073, ""),
         (11073, "decode-tokens"),
         (11073, "bf16-output"),
         (11073, "no-transpose-bm"),

@@ -1,8 +1,8 @@
 {
   "M_BOUNDS": [
-    11071
+    511
   ],
-  "M_LEQ_11071": {
+  "M_LEQ_511": {
     "BLOCK_SIZE_M": 64,
     "BLOCK_SIZE_N": 64,
     "num_warps": 8,
