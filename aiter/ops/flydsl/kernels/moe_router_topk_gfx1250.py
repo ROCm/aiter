@@ -23,8 +23,6 @@ rows below m go to a cluster-private workspace; after the cluster barrier
 and gates rows ``c + C * (w + waves * r)``.
 """
 
-import struct
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
@@ -91,7 +89,6 @@ def build_moe_router_topk_module(
     split_k: int,
     topk: int,
     need_renorm: bool = True,
-    routed_scaling_factor: float = 1.0,
     has_bias: bool = True,
     prefetch: int = 8,
     score_func: str = "sigmoid",
@@ -100,8 +97,10 @@ def build_moe_router_topk_module(
     tile_m: int = TILE,
 ):
     """Launcher ``(x, w, bias, num_valid_rows, ws, topk_weights, topk_ids, m,
-    lda, ldo, has_nvr, stream)``; ``ldo`` is the row stride of both outputs,
-    ``ws`` holds ``ceil(m/tile_m) * split_k * tile_m * experts`` fp32."""
+    lda, ldo, has_nvr, scale, stream)``; ``ldo`` is the row stride of both
+    outputs, ``ws`` holds ``ceil(m/tile_m) * split_k * tile_m * experts`` fp32,
+    and ``scale`` (fp32, the routed scaling factor) multiplies every weight: an
+    argument, so one build serves every scale."""
     if score_func not in SCORE_FUNCS:
         raise ValueError(f"score_func {score_func!r} is not one of {SCORE_FUNCS}")
     if experts not in EXPERT_COUNTS:
@@ -127,12 +126,9 @@ def build_moe_router_topk_module(
     n_quads = pairs * WAVE * 2
     quad_iters = -(-n_quads // block)
     lds_bytes = waves * pairs * WAVE * 8 * 4
-    scale = float(routed_scaling_factor)
-    scale_tag = format(struct.unpack("<I", struct.pack("<f", scale))[0], "08x")
     name = (
         f"moe_router_topk_{score_func}_e{experts}_k{K}_s{split_k}_t{topk}"
         f"_r{int(need_renorm)}_b{int(has_bias)}_pf{pf}_w{waves}_m{tile_m}"
-        f"_sc{scale_tag}"
     )
     neg_inf = float("-inf")
 
@@ -149,6 +145,7 @@ def build_moe_router_topk_module(
         lda: Int32,
         ldo: Int32,
         has_nvr: Int32,
+        scale: fx.Float32,
     ):
         tid = fx.Int32(fx.thread_idx.x)
         bid = fx.Int32(fx.block_idx.x)
@@ -278,6 +275,7 @@ def build_moe_router_topk_module(
                     bias_rsrc,
                     nvr_rsrc,
                     has_nvr,
+                    scale,
                     row,
                     lane,
                 )
@@ -285,7 +283,7 @@ def build_moe_router_topk_module(
                     buffer_ops.buffer_store(out_w, tw_rsrc, row * ldo + lane)
                     buffer_ops.buffer_store(out_id, ti_rsrc, row * ldo + lane)
 
-    def _gate_row(ws_rsrc, ws_row, bias_rsrc, nvr_rsrc, has_nvr, row, lane):
+    def _gate_row(ws_rsrc, ws_row, bias_rsrc, nvr_rsrc, has_nvr, scale, row, lane):
         """(weight, id) of top-k slot ``lane`` (lanes < topk) of one row."""
         ept = experts // WAVE
         parts = [
@@ -374,9 +372,9 @@ def build_moe_router_topk_module(
             if need_renorm:
                 wsum = wsum + weight
         if need_renorm:
-            inv = fx.Float32(scale) / fx.maxnumf(wsum, fx.Float32(RENORM_SUM_FLOOR))
+            inv = scale / fx.maxnumf(wsum, fx.Float32(RENORM_SUM_FLOOR))
         else:
-            inv = fx.Float32(scale)
+            inv = scale
         out_w = my_w * inv
         pad = (has_nvr != 0) & (row >= nvr)
         out_w = pad.select(fx.Float32(0.0), out_w)
@@ -398,6 +396,7 @@ def build_moe_router_topk_module(
         lda: fx.Int32,
         ldo: fx.Int32,
         has_nvr: fx.Int32,
+        scale: fx.Float32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         tiles = (m + (tile_m - 1)) // tile_m
@@ -413,6 +412,7 @@ def build_moe_router_topk_module(
             lda,
             ldo,
             has_nvr,
+            scale,
         ).launch(
             grid=(fx.Int64(tiles * grid_per_tile), 1, 1),
             block=(block, 1, 1),

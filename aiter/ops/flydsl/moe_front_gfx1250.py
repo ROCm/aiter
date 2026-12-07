@@ -247,7 +247,6 @@ def _launch(
         split_k=split_k,
         topk=topk,
         need_renorm=bool(need_renorm),
-        routed_scaling_factor=float(routed_scaling_factor),
         has_bias=has_bias,
         prefetch=8 if prefetch is None else prefetch,
         score_func=score_func,
@@ -269,6 +268,7 @@ def _launch(
             x.stride(0),
             ldo,
             int(num_valid_rows is not None),
+            float(routed_scaling_factor),
             current_stream_arg(dev),
             specialization_key=(dev.index,),
         )
