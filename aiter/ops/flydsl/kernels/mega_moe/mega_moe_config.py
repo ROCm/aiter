@@ -2319,6 +2319,10 @@ def _with_h7168_xcd_n_schedule(config: MegaMoEConfig) -> MegaMoEConfig:
     GEMM2 CTAs claim 16-m-block groups by XCD after 7/16 of the GEMM1 work. K2.6 / V4-Pro: 0.84x / 0.86x of the
     time without it (geomean of 9 points). xcd_n and ordered_rows only gain together (either alone 0.98-1.08x,
     zipf up to 1.25x); big_tokens 12288 gives 0.86-0.87x.
+    With it, the EP8 V4.1-Flash prefill set (_tune_v41_flash_ep8_large) without its 128-row GEMM2 units: the plan's
+    tile loop spread over the wave, one histogram RMW a wave and expert, and the GEMM1 claim / prologue knobs
+    (claim_batch, srcmap_uniform, rows_batch, ascale_wide, w_early, a_look, final_a_align): K2.6 / V4-Pro
+    0.80x / 0.79x of main (0.95x / 0.92x of the schedule alone; plan_spread alone 0.98x / 0.98x).
     """
     return replace(
         config,
@@ -2329,6 +2333,15 @@ def _with_h7168_xcd_n_schedule(config: MegaMoEConfig) -> MegaMoEConfig:
             ordered_rows=True,
             skew_gate=True,
             big_tokens=3072,
+            plan_spread=True,
+            hist_wave_groups=True,
+            a_look=True,
+            final_a_align=True,
+            srcmap_uniform=True,
+            rows_batch=2,
+            ascale_wide=True,
+            claim_batch=True,
+            w_early=2,
         ),
         fused_stage2=replace(
             config.fused_stage2,
