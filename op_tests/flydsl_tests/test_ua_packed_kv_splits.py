@@ -42,3 +42,18 @@ def test_decode_rows_are_single_pass():
 )
 def test_split_spot_values(num_wgs, max_k, max_q, total_q, seqs, expected):
     assert K._packed_kv_splits(num_wgs, max_k, max_q, total_q, seqs) == expected
+
+
+@pytest.mark.parametrize(
+    "splits,total_q,heads,head_dim,expected",
+    [
+        # 528 B rows at head_dim 256: limit is 2**32 // 528 = 8,134,407 rows
+        (16, 24000, 24, 256, 8),  # s=16: 9.22M rows over; s=8: 4.61M
+        (16, 48000, 24, 256, 4),  # s=8: 9.22M rows over; s=4: 4.61M
+        (16, 48000, 16, 256, 8),  # s=8: 6.14M rows
+        (8, 512, 24, 256, 8),  # 98K rows, no cap
+        (2, 10**7, 64, 256, 1),  # s=2: 1.28e9 rows over
+    ],
+)
+def test_cap_splits_for_workspace(splits, total_q, heads, head_dim, expected):
+    assert K._cap_splits_for_workspace(splits, total_q, heads, head_dim) == expected

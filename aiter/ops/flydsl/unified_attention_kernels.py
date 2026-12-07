@@ -99,6 +99,20 @@ def _packed_kv_splits(
     return min(_SPLIT_S_MAX, max(1, 2 ** round(math.log2(x))))
 
 
+def _cap_splits_for_workspace(
+    splits: int, total_q: int, num_q_heads: int, head_dim: int
+) -> int:
+    # Writers use a 32-bit byte voffset and the C ABI passes the shape as i32.
+    s = 1
+    while (
+        s * 2 <= splits
+        and dualwave_splitk_workspace_elems(total_q, num_q_heads, s * 2, head_dim) * 4
+        <= 2**32
+    ):
+        s *= 2
+    return s
+
+
 # Lanes per wave in packed BN64's cu_seqlens_q scan.
 _SCAN_LANES = 64
 
@@ -923,6 +937,9 @@ def flydsl_unified_attention(
                 int(max_seqlen_q),
                 int(q.shape[0]),
                 num_seqs,
+            )
+            splits = _cap_splits_for_workspace(
+                splits, int(q.shape[0]), num_query_heads, head_size
             )
             if splits > 1:
                 bn64_key["num_kv_splits"] = splits
