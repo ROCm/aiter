@@ -26,6 +26,21 @@ _LOGGER = AiterTritonLogger()
 _GLUON_SUPPORTED_ARCHS = ("gfx950",)
 
 
+def _prepare_scale(scale: torch.Tensor, expected_len: int, name: str) -> torch.Tensor:
+    """Materialize scalar or non-contiguous scale views for unit-stride loads."""
+    numel = scale.numel()
+    if numel == 1 and expected_len != 1:
+        return scale.reshape(1).expand(expected_len).contiguous()
+    if numel != expected_len:
+        raise ValueError(
+            f"{name} must have 1 or {expected_len} elements, "
+            f"got shape {tuple(scale.shape)} ({numel} elements)."
+        )
+    if not scale.is_contiguous():
+        return scale.contiguous()
+    return scale
+
+
 def gemm_a8w8(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -40,13 +55,14 @@ def gemm_a8w8(
 ):
     """
     Computes 8 bit matrix multiplication Y = (X @ W^T) * (x_scale * w_scale) with optional bias.
-    INT8 inputs are scaled back to higher precision using per-tensor scale factors.
+    INT8 or FP8 inputs are scaled back to higher precision using per-token/per-channel or
+    per-tensor scale factors.
 
     Args:
         x (torch.Tensor): Input matrix with shape (M, K).
         w (torch.Tensor): Weight matrix with shape (N, K), internally transposed.
-        x_scale (torch.Tensor): Scale factor for x with shape (M, 1) or (M,).
-        w_scale (torch.Tensor): Scale factor for w with shape (1, N) or (N,).
+        x_scale (torch.Tensor): Scale factor for x with shape (M, 1), (M,), or scalar (1,)/(1, 1)/().
+        w_scale (torch.Tensor): Scale factor for w with shape (1, N), (N,), or scalar (1,)/(1, 1)/().
         bias (Optional[torch.Tensor]): Bias vector with shape (N,).
         dtype (Optional[torch.dtype]): Output datatype (BF16 or FP16).
         y (Optional[torch.Tensor]): Pre-allocated output tensor with shape (M, N).
@@ -72,6 +88,9 @@ def gemm_a8w8(
 
     M, K = x.shape
     N, K = w.shape
+
+    x_scale = _prepare_scale(x_scale, M, "x_scale")
+    w_scale = _prepare_scale(w_scale, N, "w_scale")
 
     w = w.T
 
@@ -232,10 +251,9 @@ def gemm_a8w8_preshuffle(
 
     Args:
         x (torch.Tensor): INT8/FP8 input matrix with shape (M, K).
-        w (torch.Tensor): INT8/FP8 weight matrix pre-shuffled to (N*16, K//16),
-            internally transposed.
-        x_scale (torch.Tensor): Scale factor for x with shape (M, 1) or (M,).
-        w_scale (torch.Tensor): Scale factor for w with shape (1, N) or (N,).
+        w (torch.Tensor): INT8/FP8 weight matrix pre-shuffled to (N//16, K*16).
+        x_scale (torch.Tensor): Scale factor for x with shape (M, 1), (M,), or scalar (1,)/(1, 1)/().
+        w_scale (torch.Tensor): Scale factor for w with shape (1, N), (N,), or scalar (1,)/(1, 1)/().
         bias (Optional[torch.Tensor]): Bias vector with shape (N,).
         dtype (Optional[torch.dtype]): Output datatype (BF16 or FP16).
         y (Optional[torch.Tensor]): Pre-allocated output tensor with shape (M, N).
@@ -265,6 +283,9 @@ def gemm_a8w8_preshuffle(
 
     assert x.shape[1] == K, "Incompatible dimensions!!!"
     assert K % 32 == 0, "K must be a multiple of 32 for preshuffled weights"
+
+    x_scale = _prepare_scale(x_scale, M, "x_scale")
+    w_scale = _prepare_scale(w_scale, N, "w_scale")
 
     assert backend in (
         "triton",
