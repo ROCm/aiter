@@ -3684,7 +3684,7 @@ void
     {layout_checks}
     // A / B are based in 64 bits per tile (row-major [rows, K], the shuffled B too: per tile of rows; stored
     // [K, rows]: per K tile), so an operand may exceed 4 GiB and only one tile of it -- {k.B_M} / {k.B_N} rows of K, or
-    // {k.B_K} k rows of M / N -- and its e8m0 scales (based per row in 32 bits) are bounded. The scales are bounded
+    // {k.B_K} k rows of M / N -- and its e8m0 scales (64-bit base per tile, 32-bit offsets) are bounded. The scales are bounded
     // on their own row stride (sf_stride): it is wider than ceil(K / 32) for a ragged K or a wider scale tensor.
     // batch > 1: the 32-bit batch strides keep the whole operand under 2 GiB.
     auto operand_fits = [&](bool t, int64_t rows, int64_t tile_rows, int64_t sf_stride) {{

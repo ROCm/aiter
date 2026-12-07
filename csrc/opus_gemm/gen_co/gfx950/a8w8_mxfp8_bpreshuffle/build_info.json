@@ -11,7 +11,7 @@
   "hip_clang_path": "/root/llvm-project/build/bin",
   "kernels": [
     {
-      "co_sha256": "053543a1dfcd9ea07f06083e7c3c9fb5e80717223df760bd3710a369c915593f",
+      "co_sha256": "cb600cecd904ed6b1562bbc38648c1456b7af0946900a39acf4c044813da0334",
       "device_flags": [
         "-ffast-math"
       ],
@@ -43,7 +43,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "d5821ec75a734eb56c812733dd5d787a62eeee776c5f160e07b42e08b6002114",
+      "co_sha256": "b531da5fbdf580b020ea1a8748f4cc913d826e3e050303829688bd17050fe8e7",
       "device_flags": [
         "-ffast-math"
       ],
@@ -75,7 +75,7 @@
       "vgpr_spill_count": 2
     },
     {
-      "co_sha256": "b53899605c6434ab733f7586bfdee683681a5e386cb92b2c56f51e3263ae6724",
+      "co_sha256": "a8229ec37fabcedb29234a2202cf18a8c726a38b9193408b83cb5bbb82d205c4",
       "device_flags": [
         "-ffast-math"
       ],
@@ -107,7 +107,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "c17596f44f034dc475ed4d1ca264aa1889a0a5fbd242cc9dc6f202d28b5b8ed0",
+      "co_sha256": "6372750a8f9fc4dfe4b55711974541ee9354f5f7c5b00f6ecd7ff18446045269",
       "device_flags": [
         "-ffast-math"
       ],
@@ -139,7 +139,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "e0f2a505fe2eb3cfb29076efd47097dc3d700fd89db21856a035afba14ccc1c2",
+      "co_sha256": "591b6db2d546d8f847dc68feb5d9b09bd2e59bcd5345152d46b3872434583206",
       "device_flags": [
         "-ffast-math"
       ],
@@ -171,7 +171,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "a63a06e80db66fffffcd58924fee10405a3c1a1edbb62006649d2797c5952a6a",
+      "co_sha256": "ca243330351a40894b7fe7f7492e09220bed965224d0aff8ef3be25ec1ba787e",
       "device_flags": [
         "-ffast-math"
       ],
@@ -203,7 +203,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "0e844e593c660e7757c4b9163da24c185eee3bcccc805ca509947cb7c65f244f",
+      "co_sha256": "3d6312e261bb0595eb1a5041c21de20851b89c1cda16aecb58e1b24fd27d85f5",
       "device_flags": [
         "-ffast-math"
       ],
@@ -235,7 +235,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "242379541ce88e0fd7f13f7e7d6c0b3e87a8c154ab1867fb529ae19102413831",
+      "co_sha256": "7904ab3a281a823dceb5802ef88708599b7a77dbaac252f170e7d0360fd9daa8",
       "device_flags": [
         "-ffast-math"
       ],
@@ -252,7 +252,7 @@
       "layout": "nt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 5,
+      "sgpr_spill_count": 6,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_bpreshuffle_co_256x128x128",
       "tile": [
@@ -267,7 +267,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "db424d24531bc81db262cd200c2f4ae98df06cb59a005aa3a86d3b182307a563",
+      "co_sha256": "c00cda8468bc6942c2da2ad87f501581964abb974fb0ac71d8cae9634842ad77",
       "device_flags": [
         "-ffast-math"
       ],
@@ -284,7 +284,7 @@
       "layout": "nt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 5,
+      "sgpr_spill_count": 6,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_bpreshuffle_co_128x256x128",
       "tile": [
@@ -299,7 +299,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "1c0680fe55b827bc3d7b6c7978b1a8c8856475de8140054085cae7a715825607",
+      "co_sha256": "ff462dbc5ad5a37d4ef565ef02676cd0fde78b9583eb12f332dca35c7ab25a27",
       "device_flags": [
         "-ffast-math"
       ],
@@ -331,7 +331,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "1711c1f357b3664a0bd946b7789453ee1a2c60866b5b8636f4c9c5a8b51fe3bd",
+      "co_sha256": "09d35a8bff4116b26787edeef9d46df2029817d5417ca4d9fa54f0147543e0b6",
       "device_flags": [
         "-ffast-math"
       ],
@@ -348,7 +348,7 @@
       "layout": "nt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 2,
+      "sgpr_spill_count": 4,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_bpreshuffle_co_192x256x128",
       "tile": [
@@ -363,7 +363,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "0b187e616e89322722ccfe878ff94c453a37ea09958c66114c861e0eac83956b",
+      "co_sha256": "efb6d8366c00159b588c8b7f69c16b54f1603fa396e51b97491ebe06c06f40fb",
       "device_flags": [
         "-ffast-math"
       ],
@@ -380,7 +380,7 @@
       "layout": "nt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 4,
+      "sgpr_spill_count": 5,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_bpreshuffle_co_256x192x128",
       "tile": [
@@ -395,7 +395,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "8679e166031bc1d03f00e9ad9f89c649fd82af80c70479c4894012f9fc352b50",
+      "co_sha256": "464c65e1f6ef944515486552e987899bef800d32ab589f86f51ffb9b3dffb766",
       "device_flags": [
         "-ffast-math"
       ],
@@ -427,7 +427,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "a2b3fcdc2fa12ffc5655a08f4a3e3ac05b261812c77919408871eafe0d8a58ef",
+      "co_sha256": "7b4828d58d67f4a64e02322107b9b515672ac5bf6e8f7241bf1138b835adb553",
       "device_flags": [
         "-ffast-math"
       ],
@@ -459,7 +459,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "53fe6b5949d19079ca7964fc8b95cea66f7e5a4e91ebf86035eab0a0ee5a4a60",
+      "co_sha256": "2c99cdbb249081b1175f86b8fa6daafd45c59d1eb7be3ad9b5df05f1daf710cb",
       "device_flags": [
         "-ffast-math"
       ],
@@ -491,7 +491,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "b01d3dd66ff93f2f3082bb936076b27cecc1e8e1a3bba85f114ff84315507319",
+      "co_sha256": "fed188138b242ced9d7a9b840bcc2836a3229ceb9ed7ff20b67f1f3566fa1304",
       "device_flags": [
         "-ffast-math"
       ],
@@ -523,7 +523,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "49b2758e0549f68166dab0b4ed8be13033cc0a3e455d618e8c9c28603433b664",
+      "co_sha256": "62cbaa7b6c6694baab5002641a14ffe4eb9bde51a2a1ec98f1783e21d1664723",
       "device_flags": [
         "-ffast-math"
       ],

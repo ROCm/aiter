@@ -714,10 +714,13 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
                                                     static_cast<unsigned int>(kargs.stride_c) +
                                                 static_cast<unsigned int>(cols_in < T::B_N ? cols_in : T::B_N)) * 2u
                                              : 0xffffffffu);
-    auto g_sfa = make_gmem(reinterpret_cast<const D_SF*>(kargs.ptr_sfa) + batch_id * kargs.stride_sfa_batch + row * kargs.stride_sfa + sf_k0,
-                           static_cast<unsigned int>((kargs.m - row) * kargs.stride_sfa - sf_k0));
-    auto g_sfb = make_gmem(reinterpret_cast<const D_SF*>(kargs.ptr_sfb) + batch_id * kargs.stride_sfb_batch + col * kargs.stride_sfb + sf_k0,
-                           static_cast<unsigned int>((kargs.n - col) * kargs.stride_sfb - sf_k0));
+    // The scales are based in 64 bits too (the tile's first row), the range what is left of them saturated to 32 bits.
+    auto g_sfa = make_gmem(reinterpret_cast<const D_SF*>(kargs.ptr_sfa) + static_cast<long>(batch_id) * kargs.stride_sfa_batch +
+                               static_cast<long>(row) * kargs.stride_sfa + sf_k0,
+                           range_u32(static_cast<long>(kargs.m - row) * kargs.stride_sfa - sf_k0));
+    auto g_sfb = make_gmem(reinterpret_cast<const D_SF*>(kargs.ptr_sfb) + static_cast<long>(batch_id) * kargs.stride_sfb_batch +
+                               static_cast<long>(col) * kargs.stride_sfb + sf_k0,
+                           range_u32(static_cast<long>(kargs.n - col) * kargs.stride_sfb - sf_k0));
 
     const auto u_ga = make_layout_ga<T>(lane_id, wave_id_m, wave_id_n, kargs.stride_a);
     const auto u_gb = make_layout_gb<T>(lane_id, wave_id_m, wave_id_n, kargs.stride_b);

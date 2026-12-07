@@ -11,7 +11,7 @@
   "hip_clang_path": "/root/llvm-project/build/bin",
   "kernels": [
     {
-      "co_sha256": "c1ef6597b658d84edc9cbe7303f693cc67569d69bc9268c3f79585d925cb6b68",
+      "co_sha256": "26bd136becce3f3713e9798063c46c531b8e059e52ef94a09ae6fd3bd731f13c",
       "device_flags": [
         "-ffast-math"
       ],
@@ -43,7 +43,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "9e17ca647beb0df31e63d0d6eed0d579d7e30d1ed0e6bf0aa8ba6dcafb8afbe8",
+      "co_sha256": "c169eeff16e109be5d972f5b431819b28172d270ff157547b51600b8b430e95c",
       "device_flags": [
         "-ffast-math"
       ],
@@ -75,7 +75,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "3be9d3b972384568f28eb1311008eb7816c0c991825a8ce8c0774126902e9295",
+      "co_sha256": "2f3213944dd030c7f5f8d6e141faeffce5a5fb021356de9e09d39bd353670882",
       "device_flags": [
         "-ffast-math"
       ],
@@ -107,7 +107,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "b59ff06fea8e7f027a3385c90fce3f6bff303d380a30a69d1c109346a17d4887",
+      "co_sha256": "662fb251f424b42f38596d6709092f6d20cd0cd54219a471f13ec32de6e11cde",
       "device_flags": [
         "-ffast-math"
       ],
@@ -139,7 +139,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "cb28bf7cfe2e25e280c362f4b61bbcdab630c4ce54b27d54d8e5060120823017",
+      "co_sha256": "ea6218076d8ce983ca633a14914a9c33c7458b04495fd429b6b455e1a2573d6d",
       "device_flags": [
         "-ffast-math"
       ],
@@ -171,7 +171,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "48663dae956d369707e01ada7ad65eccc6fc118d3ad018b2e52fce67ade67d14",
+      "co_sha256": "d587aa069d5e84f01a4c22e683faa01f6a2f12cbccc8a2d4efdcccfb977cf52b",
       "device_flags": [
         "-ffast-math"
       ],
@@ -203,7 +203,7 @@
       "vgpr_spill_count": 2
     },
     {
-      "co_sha256": "cc0be20ddfe45a51d770fdaa3b400b33f3e6f52b20d4fdf2bae32cbb35de7182",
+      "co_sha256": "6532f5262eb2514ff44b06300229ef5c9623b0a068fc3f58d91772517ee01202",
       "device_flags": [
         "-ffast-math"
       ],
@@ -235,7 +235,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "e7df75b982c4c7408d21104a1a7935f121e79fbde4795e45156a5f2254288554",
+      "co_sha256": "3ac1fe191cfd15bc3e1a01f92fcc42373202c561e03f300b00eb6c8a7b44c88a",
       "device_flags": [
         "-ffast-math"
       ],
@@ -267,7 +267,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "c1cf70c897d4775dc57e652daf172a9bcf7b23d56bfb6f2deb39dd20b98a7c9d",
+      "co_sha256": "629ee5da5093aaddba849d2d0f12b3851ab61a0d2cabc7627e78bcd0a678ba79",
       "device_flags": [
         "-ffast-math"
       ],
@@ -299,7 +299,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "290995b77ec1dac8fe7718bb803d64e981a1747111cad30cf7a306665a94fc1f",
+      "co_sha256": "78b63e9de4ef2be41a7abb91736b83d98f50da9f4bf7c6d8af9f69bd71c4b36b",
       "device_flags": [
         "-ffast-math"
       ],
@@ -331,7 +331,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "98c2a748e25bf141e3ab313f921d46e99894dbe584ee371cdf55fc328d049856",
+      "co_sha256": "385aacdf2fe6a345ddeb9ca5a9d930872804626f461a62da51b779addf84832f",
       "device_flags": [
         "-ffast-math"
       ],
@@ -363,7 +363,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "547fd9fb614d28c6f7ef910b4888f79f64573ec11f78791d1db84ed6a367765f",
+      "co_sha256": "650b22d7714d1972e031b064eb8135f33da809c56b023ae08d0984aeb94e6659",
       "device_flags": [
         "-ffast-math"
       ],
@@ -395,7 +395,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "e9836a80f6587ade3cf59cef1327df3d4149e4409bec46c92cd5a3d158091e85",
+      "co_sha256": "435dc0661dd9faa1e49a0d81e10b2e7dbc044a34555ac2c450618b39ad8deb4f",
       "device_flags": [
         "-ffast-math"
       ],
@@ -427,7 +427,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "afadbaa0cb238da37fcbe62d62b08116eba7e73bd01f89d8c52aef4ee48ae2fd",
+      "co_sha256": "5948681f5e31f0810c1c9e140fa961570e1f47294818f45ad5a30597e78b25b3",
       "device_flags": [
         "-ffast-math"
       ],
@@ -459,7 +459,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "5f1ee0305c0bb9cf5794a4ef9f68691f4a708fa6ed6717d00de1c86e1f4fe369",
+      "co_sha256": "041e25df463130a2d264e2db12530ff778fab28e03c4149136cce3bcf4008836",
       "device_flags": [
         "-ffast-math"
       ],
@@ -491,7 +491,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "f296317b003ce15cae9680028a83327e25b568041f522950e25244928f74427d",
+      "co_sha256": "55fff787c3e3d66c0cb30e9881983680b6ab4f6f3abe1fc1ae036ba4e999e429",
       "device_flags": [
         "-ffast-math"
       ],
@@ -523,7 +523,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "ddb891a94d368b648d30f336b8da7ff7dc0f95cbc0230e3f62b387542dd0ae58",
+      "co_sha256": "5619b149f201abba5b85e6fc891014c60bc59b7be22e884538ca54c7edc16ba5",
       "device_flags": [
         "-ffast-math"
       ],
@@ -555,7 +555,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "c7855caf8ab16fafddae15fea80847b2b608c3dbd3fe02b0c1df85205249e0fc",
+      "co_sha256": "aaf4852859f8228d6f9b386da49e8cba61c06c21bcfe27022bdb7c91ec1d126a",
       "device_flags": [
         "-ffast-math"
       ],
@@ -587,7 +587,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "4269782e01e649f54f424baba5416e42353c1a56b5751bca935b54ea78d51446",
+      "co_sha256": "f5eecbc5bc973f0bb4578644524c88e7a3744847e32ddd0c13e61d59daeae3ed",
       "device_flags": [
         "-ffast-math"
       ],
@@ -619,7 +619,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "dde6fe4daae011ade9f4113c4180da687317f4fb81e8d118a5c29b4e67967728",
+      "co_sha256": "6d243af9ce0aa61eeef1c7f64ad7ff02cf25db281f3d1bcc2df04980dd4a6ed3",
       "device_flags": [
         "-ffast-math"
       ],
@@ -651,7 +651,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "fcfbeafc9e821b0a33cd607b4e594e50153ae9d051badeff9c9e3fbe1e5cbe45",
+      "co_sha256": "607809bb9cff3f9a96f348f3e2125dacc4a8cb255be95e4c56dd3f9933c33b37",
       "device_flags": [
         "-ffast-math"
       ],
@@ -683,7 +683,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "fcaf996065f533aa5beaa995988d76d8fd1cc44629c63da0e6ef96a1280b81fb",
+      "co_sha256": "abff957b36200e2a89cd45ecc7556287e2e6043825597b7cab88a975c9cb07e9",
       "device_flags": [
         "-ffast-math"
       ],
@@ -715,7 +715,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "f78d6044cde0d49a27033787dff177aac669ce14dd4bd27dbb6ae94f28d08f7c",
+      "co_sha256": "6df3f3d0433b7151e795d020b320c65772b2047db63b6d3df51cc0be8c0b8f7c",
       "device_flags": [
         "-ffast-math"
       ],
@@ -747,7 +747,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "12a1ef6071bb9970003420a19634e4141492b4940d3c10c768116b2f816cd5c9",
+      "co_sha256": "17fb164c2096eb1dcad3588252ad7a920ed384f91a2596aa0cccc80cd01b387b",
       "device_flags": [
         "-ffast-math"
       ],
@@ -779,7 +779,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "68ef32b463379f475845cad91f3e9f144469b451d2cc67a6d3810a823eb8bbbd",
+      "co_sha256": "3e53efcb931db472df860f63ae1e18af096b274a15b26308cd3e656323d6b7d4",
       "device_flags": [
         "-ffast-math"
       ],
@@ -811,7 +811,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "4c6ff51351d2a4f52b2a8ad92266cd6f8de6ef76b3dfe8c109a5abd28688fce1",
+      "co_sha256": "1de24c6949203cc0bd73f9346a669f3511f88aa12382e0e1070d37ebb7011f3b",
       "device_flags": [
         "-ffast-math"
       ],
@@ -843,7 +843,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "ee2c68d704a911ff5d85725d9a8e03316d7fcb8632244483a0df274b2b51b68d",
+      "co_sha256": "6828358212d63a299b1bfddea955cf1c1a7666955971b0203937ad1f6b549b94",
       "device_flags": [
         "-ffast-math"
       ],
@@ -875,7 +875,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "9bd3d770bd5dd2bc0f3a14c74c9888e7b0a6c2388d168f7d4e74f4a7a79d0d2d",
+      "co_sha256": "e7be1a2758105e32da98685d2ff9dcf8dfdd9fef9a723667358779bb84ddc3dd",
       "device_flags": [
         "-ffast-math"
       ],
@@ -907,7 +907,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "4f06ad36614f97a837217af907ef642ef3fcd8510b5e89b45b427078db98277f",
+      "co_sha256": "592de7cd6d10d4fd3ab9d7619abaae59d8f02feae55ef8026d25f522974ad9f9",
       "device_flags": [
         "-ffast-math"
       ],
@@ -924,7 +924,7 @@
       "layout": "nn",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 16,
+      "sgpr_spill_count": 18,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x128x128_nn",
       "tile": [
@@ -939,7 +939,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "d6374a11117c0b7204fef16952989be8f450b87e0cb2ee0b783fa6378715aea6",
+      "co_sha256": "270977e56e18460c055a7491fea9c1251ff4b7e714e7b7026c2884a50e7d5fb5",
       "device_flags": [
         "-ffast-math"
       ],
@@ -956,7 +956,7 @@
       "layout": "nt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 6,
+      "sgpr_spill_count": 4,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x128x128_nt",
       "tile": [
@@ -971,7 +971,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "47921c1b9e4ad332d0b6c92a49de32edde5317e77ce28bda0df5f8faa4589365",
+      "co_sha256": "07eee4013a520aae390b10ba362746eb12c712ad68f3f44b6ea5ee3f7c88fcc9",
       "device_flags": [
         "-ffast-math"
       ],
@@ -988,7 +988,7 @@
       "layout": "tn",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 33,
+      "sgpr_spill_count": 40,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x128x128_tn",
       "tile": [
@@ -1003,7 +1003,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "05b6c597fa5690bdeb7019cec744987cf72e962d802909ebf747a678476f925b",
+      "co_sha256": "834b9ed41f2fb2d736c2f546538acc8eeb34d587cc54614fae794d9b57b350be",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1020,7 +1020,7 @@
       "layout": "tt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 12,
+      "sgpr_spill_count": 17,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x128x128_tt",
       "tile": [
@@ -1035,7 +1035,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "66b86bc06a5f80072cdc23046ce77bbfe5f9f5fc19379749ab1cb5f7191a83ff",
+      "co_sha256": "a269038e3b3a37f375f5b46adc2cf702d366e06d5f3ec0cf493e281700e31483",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1052,7 +1052,7 @@
       "layout": "nn",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 16,
+      "sgpr_spill_count": 21,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x256x128_nn",
       "tile": [
@@ -1067,7 +1067,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "2b2a5ba2c51bbb01d2174de884141b459c5b587313b47329087c936e03b81fbb",
+      "co_sha256": "7f93b7be8f6eb97d538712c6802f5ba564e616b1eccbe552e5c7e805be214cd4",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1084,7 +1084,7 @@
       "layout": "nt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 7,
+      "sgpr_spill_count": 5,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x256x128_nt",
       "tile": [
@@ -1099,7 +1099,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "d11c0d16419438d0b1d21148bf07e413ee0b71bb8168a0b78992950c809b3ed6",
+      "co_sha256": "6efe6bee952a78fb5af7b2ebaaf605309f9f0e7b0489fd9194105578dcbc19ae",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1116,7 +1116,7 @@
       "layout": "tn",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 38,
+      "sgpr_spill_count": 40,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x256x128_tn",
       "tile": [
@@ -1131,7 +1131,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "389f18eee3febe9dc11df6558aae264bfd5ec22f964b40028837884296896567",
+      "co_sha256": "41464ffdc7502dc5bfc00b3c33c92f4dfb8b8a4f243bbf71cc258c9b13bb552d",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1148,7 +1148,7 @@
       "layout": "tt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 12,
+      "sgpr_spill_count": 14,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x256x128_tt",
       "tile": [
@@ -1163,7 +1163,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "3f30265f107c7f982b2eda141d064ce87a161b9a32b636fa77f4668dabc5c477",
+      "co_sha256": "dc1dc895be3b7e4f8fc88e6ba2cdbaa48a3f15f8e1c1b6ec85f4f495fbe5beda",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1180,7 +1180,7 @@
       "layout": "nn",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 14,
+      "sgpr_spill_count": 21,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x128x128_nn",
       "tile": [
@@ -1195,7 +1195,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "46c62ab1f2f048dbbbf4265320f2d2c0b087ff9cfe22c7d970f8513f484ca1c5",
+      "co_sha256": "fae324f118686910e3b7d77896efa95291c8960405a968f59ece917878546157",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1212,7 +1212,7 @@
       "layout": "nt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 2,
+      "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x128x128_nt",
       "tile": [
@@ -1227,7 +1227,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "9c7d7357c61b95baf6f3f8e02f1add277cdfc59260fa9b3afc06cbe3077b0640",
+      "co_sha256": "f0a9a2944c74f2df852b7c31d11531cf1a54543945ebcf3ec5b23a7d8d83796d",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1244,7 +1244,7 @@
       "layout": "tn",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 33,
+      "sgpr_spill_count": 40,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x128x128_tn",
       "tile": [
@@ -1259,7 +1259,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "93914f391d95fb55f85386d66ceb94a44748466c440dd1dc782f9c6600d86f2f",
+      "co_sha256": "4b90afb980d91e23caea8170c96f1d259dc4b2643c0a9092bae67a0f449c7d35",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1276,7 +1276,7 @@
       "layout": "tt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 11,
+      "sgpr_spill_count": 16,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x128x128_tt",
       "tile": [
@@ -1291,7 +1291,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "b826912a5fda75164082aa4c12786abe0a51a4aa281078cfe1abcab8f5d7a7d9",
+      "co_sha256": "dd62b3c003488d4304fde435da13ce26016a7670713a7d57fe244d86d44f11ea",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1308,7 +1308,7 @@
       "layout": "nn",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 20,
+      "sgpr_spill_count": 21,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_192x256x128_nn",
       "tile": [
@@ -1323,7 +1323,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "7cb6b66623d7a24145c82f82981bcb774dab00c588e2349caf186f705edfc569",
+      "co_sha256": "97f745c6c84d83e2da857bd5ce1060abb5ee3f06aa78885a57c457942a218c01",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1355,7 +1355,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "ac9cbff41f3a393f02157770ebd9ca8a080b239ee899a457aae47b018f5b5604",
+      "co_sha256": "a5217c76d075fff9431eb0573dc7e67fc53afa2a03ae668bc4783185e832361e",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1372,7 +1372,7 @@
       "layout": "tn",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 38,
+      "sgpr_spill_count": 45,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_192x256x128_tn",
       "tile": [
@@ -1387,7 +1387,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "60c830abd1eeb34233ed482eb996e965133aee05ea52f3c7e5731e867d60befb",
+      "co_sha256": "8394a648c2f3029cafc81bcae155c5c0363d1710254952e170c84e4ad347071b",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1404,7 +1404,7 @@
       "layout": "tt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 15,
+      "sgpr_spill_count": 17,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_192x256x128_tt",
       "tile": [
@@ -1419,7 +1419,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "28019b41225aa7fcf9f5fa57a3aabb1fd520b9f28e0a6a9e691f58869409571d",
+      "co_sha256": "b059c1353d3200d79f296b29de8c32bdce792f24960079c76ea49b25804ad2ab",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1436,7 +1436,7 @@
       "layout": "nn",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 23,
+      "sgpr_spill_count": 22,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x192x128_nn",
       "tile": [
@@ -1451,7 +1451,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "9d364f6475c8637fe120b746df1ede7dc3e504771dcf144df1efc2887cfebbf3",
+      "co_sha256": "5917ec08affa4f1b6cb537e3c14065d05eb899baa5a1448d8f7b5da69244f691",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1483,7 +1483,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "26adcd3b519a7b624eee86cc0b6a888ae9754097dbb7070b59ac69e4e84d07d8",
+      "co_sha256": "5052e251c213fe33417d8ad45f8c569f80eea45ad5427e7f8683dab89a59108e",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1500,7 +1500,7 @@
       "layout": "tn",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 38,
+      "sgpr_spill_count": 45,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x192x128_tn",
       "tile": [
@@ -1515,7 +1515,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "ad158a4189d6a9a3a7e2d77e647288d42c557600207ab219dcd6c5828f372594",
+      "co_sha256": "b807fbb4f2c5af35514f4985e7cba28f46fed0e3eae621d819cf915a613bc518",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1532,7 +1532,7 @@
       "layout": "tt",
       "offload_arch": "gfx950",
       "sgpr_count": 106,
-      "sgpr_spill_count": 19,
+      "sgpr_spill_count": 18,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x192x128_tt",
       "tile": [
@@ -1547,7 +1547,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "f7e196af577b223219cc09fe304798aaac943d72f86d87fe5a1a55fa6387d2e3",
+      "co_sha256": "26789248390be8d006232ef9f754ce187b89282b44d1b3ccc53500ac778b8296",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1563,7 +1563,7 @@
       ],
       "layout": "nn",
       "offload_arch": "gfx950",
-      "sgpr_count": 88,
+      "sgpr_count": 90,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x128x128_sk_nn",
@@ -1579,7 +1579,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "ddac7019d8171a596d819cf0a08a6a7e980766eff7bce4b9b6ad516af18b6b8b",
+      "co_sha256": "34efb19b3838cb9e0c5975b66b9185635f44cbe5bba81176befafe6008be7bba",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1595,7 +1595,7 @@
       ],
       "layout": "nt",
       "offload_arch": "gfx950",
-      "sgpr_count": 77,
+      "sgpr_count": 78,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x128x128_sk_nt",
@@ -1611,7 +1611,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "459589ee4127c988b3c34e473bcfa7576f3af55c024651dac5f7cfd55efc9bee",
+      "co_sha256": "f8d9df9520d20048431eafc70edb9dce9aa986ca0cad4eb16896fbe756a0852a",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1627,7 +1627,7 @@
       ],
       "layout": "tn",
       "offload_arch": "gfx950",
-      "sgpr_count": 92,
+      "sgpr_count": 94,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x128x128_sk_tn",
@@ -1643,7 +1643,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "a50fcf2189b76ec42e4cfa0417f6801f09ce8287abfb20a2e0647e5435e0a5f8",
+      "co_sha256": "26d26f8c873e1b8b6fa2f5933ad500c8be293c4f319aff2b329db43c32a275e4",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1659,7 +1659,7 @@
       ],
       "layout": "tt",
       "offload_arch": "gfx950",
-      "sgpr_count": 86,
+      "sgpr_count": 89,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x128x128_sk_tt",
@@ -1675,7 +1675,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "e2517fae1ae6ddb13b6319785dfd2c905f3b5727c59ca9a73077df2d3e58d417",
+      "co_sha256": "f80219600f7994a1898aac3694258a64b01e36b28370d76dc308fb2b6aa6694b",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1691,7 +1691,7 @@
       ],
       "layout": "nn",
       "offload_arch": "gfx950",
-      "sgpr_count": 88,
+      "sgpr_count": 90,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x256x128_sk_nn",
@@ -1707,7 +1707,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "ab59bcf0a6b32bc00e0b6b5105f71e6b231fe4d205565df5a561bc6a90870a37",
+      "co_sha256": "d1b93996ab360d98f000abf16d3d1da55bb34d86cbb58558f6c0b93133468b1e",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1723,7 +1723,7 @@
       ],
       "layout": "nt",
       "offload_arch": "gfx950",
-      "sgpr_count": 79,
+      "sgpr_count": 80,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x256x128_sk_nt",
@@ -1739,7 +1739,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "238eafa99392eff8f767ac5eca87acf6e2322cdfda2b92c11fa683c8e94c5982",
+      "co_sha256": "b863c721fc76ae289da208c61ed9119da48c0ced35d96a23d4bc2d57bfd1cc60",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1755,7 +1755,7 @@
       ],
       "layout": "tn",
       "offload_arch": "gfx950",
-      "sgpr_count": 92,
+      "sgpr_count": 94,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x256x128_sk_tn",
@@ -1771,7 +1771,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "d10e5e292558243726095e8ce1547cb27ebdd56ea9b34c4e0d2a3588708f9209",
+      "co_sha256": "8f3107edcd1bf979c0ce64ca08c45121e216998be0ece3486d7fc4ae541e4bf3",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1787,7 +1787,7 @@
       ],
       "layout": "tt",
       "offload_arch": "gfx950",
-      "sgpr_count": 86,
+      "sgpr_count": 90,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x256x128_sk_tt",
@@ -1803,7 +1803,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "d68f22b0a186c8d101944222429b2cb21dfd27aff8ae91b87dfc85d3c31c48c4",
+      "co_sha256": "91284a133de9052056674ac7e3b76ea3a9668536c53b08d09a07123f791923c8",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1819,7 +1819,7 @@
       ],
       "layout": "nn",
       "offload_arch": "gfx950",
-      "sgpr_count": 86,
+      "sgpr_count": 89,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x128x128_sk_nn",
@@ -1835,7 +1835,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "c7f65fa0ae77e894cf14a8db993c93f52958f45110801aada29174628d9399cc",
+      "co_sha256": "ab40e7ad311bb9b7d719b8e45ad7e4498e0d90a723a4c6a74c3b756ae1cacb57",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1851,7 +1851,7 @@
       ],
       "layout": "nt",
       "offload_arch": "gfx950",
-      "sgpr_count": 77,
+      "sgpr_count": 78,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x128x128_sk_nt",
@@ -1867,7 +1867,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "11093ec0e47672e504a52caabe64537e556e0fa95dd7015461d6bf45fd60f387",
+      "co_sha256": "d15d1a56b531cb8f2d6e81b8a1cf2c3617b8ca5ee1f8d21b821cd5a9184791e5",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1883,7 +1883,7 @@
       ],
       "layout": "tn",
       "offload_arch": "gfx950",
-      "sgpr_count": 90,
+      "sgpr_count": 94,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x128x128_sk_tn",
@@ -1899,7 +1899,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "3dcc616bc53065b50744a4a1ff98f128be0b4fe1e2d5afc82d03f1007f496754",
+      "co_sha256": "366208d6bef71d26949209d7ceb740672e66f187130eb74f7175feddd4ad3247",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1915,7 +1915,7 @@
       ],
       "layout": "tt",
       "offload_arch": "gfx950",
-      "sgpr_count": 86,
+      "sgpr_count": 88,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_128x128x128_sk_tt",
@@ -1931,7 +1931,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "af95a3716e5b3c8d9b1efe3a040b77a608bd6c1615e6bd2f7c94d53de79358b4",
+      "co_sha256": "e096612b7bc44627f9872a5c7290ddb1158e6f453723c2dcf9d7df3de5ed62b4",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1963,7 +1963,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "d681fe2a509e2a4cf1ca34abf076038c9bc36e135c635408dce4ebf6e33478cc",
+      "co_sha256": "390b337a831a8fef21e43be767716bdcdf3c58b90845f295408478a2a3826d8f",
       "device_flags": [
         "-ffast-math"
       ],
@@ -1995,7 +1995,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "370546484bddab3d390193334560b71e3abe3165839bfb8f04e43e5222f865b1",
+      "co_sha256": "41cb1f754af2a41d809c407a435f800fae95fa7287df8ed26b337ce416fc2995",
       "device_flags": [
         "-ffast-math"
       ],
@@ -2011,7 +2011,7 @@
       ],
       "layout": "tn",
       "offload_arch": "gfx950",
-      "sgpr_count": 94,
+      "sgpr_count": 96,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_192x256x128_sk_tn",
@@ -2027,7 +2027,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "c679ebbda3ab7c42672cd6307008e3c9554dc1d9f94f9dd8d5a0a70ad38475a2",
+      "co_sha256": "180aabb98b58fb546862edda9bd8ee71e6ff60d1549098ca3b4c9bd1b19840d7",
       "device_flags": [
         "-ffast-math"
       ],
@@ -2043,7 +2043,7 @@
       ],
       "layout": "tt",
       "offload_arch": "gfx950",
-      "sgpr_count": 90,
+      "sgpr_count": 92,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_192x256x128_sk_tt",
@@ -2059,7 +2059,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "703f5e889e532a79e45100bdc2cc8ed4febc54f221b2c396b939617a58fd2a00",
+      "co_sha256": "4c19f387a4035e029f1fdea71ce1fd21c5bbc2c5536b74654e9239ed0c2a2e7c",
       "device_flags": [
         "-ffast-math"
       ],
@@ -2075,7 +2075,7 @@
       ],
       "layout": "nn",
       "offload_arch": "gfx950",
-      "sgpr_count": 90,
+      "sgpr_count": 94,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x192x128_sk_nn",
@@ -2091,7 +2091,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "c6764c5ef234de8bb78b4077176d095e05a5b76c3b20dd28985dd5251579be1e",
+      "co_sha256": "51f217cf973772b893df5637e833bf3cd67996b3cafe9e589fed0ad37e0f1e7a",
       "device_flags": [
         "-ffast-math"
       ],
@@ -2123,7 +2123,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "e9bcd9cf57f50c20bb2aa254274263da316a70b6743dfd421663b64aec45f945",
+      "co_sha256": "fdd2a9d6dbbd1d6ce34159e536f0a0d5feb5497149f1c2b128c42b2ad3c616fd",
       "device_flags": [
         "-ffast-math"
       ],
@@ -2139,7 +2139,7 @@
       ],
       "layout": "tn",
       "offload_arch": "gfx950",
-      "sgpr_count": 94,
+      "sgpr_count": 96,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_a8w8_mxfp8_co_256x192x128_sk_tn",
@@ -2155,7 +2155,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "7bce8d94310175ce2143bad818c4f480b8996059bfc812a17cb42d0da7181627",
+      "co_sha256": "ad596db005315067b8a728894b839096698ca4cb6c517fde75a4ade63d676f23",
       "device_flags": [
         "-ffast-math"
       ],
