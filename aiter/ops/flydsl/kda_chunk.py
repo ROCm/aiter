@@ -10,7 +10,8 @@ grad, the forward is the Triton ``chunk_delta_attn_fwd`` and the backward is
 ``chunk_kda_bwd_flydsl_full`` (every stage on FlyDSL) for the calls
 ``kda_bwd_flydsl_supported`` accepts (gfx950, bf16, ``K = V = 128``, chunk 64,
 no GVA, dense or varlen), and the Triton ``chunk_delta_attn_bwd`` otherwise.
-Without grad, the call is the Triton ``chunk_kimi_delta_attn``.
+Without grad, the call is the Triton ``chunk_kimi_delta_attn``, or the FlyDSL
+chunk forward with ``fwd_backend="flydsl"``.
 """
 
 from __future__ import annotations
@@ -275,6 +276,7 @@ def chunk_kda_flydsl(
     cu_seqlens: torch.Tensor | None = None,
     save_fwd: bool = False,
     prepare: str | None = None,
+    fwd_backend: str = "triton",
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     r"""Chunked Kimi Delta Attention with the FlyDSL backward.
 
@@ -294,7 +296,18 @@ def chunk_kda_flydsl(
             Forward-recompute backend of the FlyDSL backward, a name given to
             ``register_fwd_prepare``. None reads ``AITER_KDA_BWD_PREPARE``,
             then the tuned config, default ``"triton"``.
+        fwd_backend (str):
+            Backend of the inference forward (no input requires grad):
+            ``"triton"``, or ``"flydsl"`` for the FlyDSL chunk forward
+            (``aiter.ops.flydsl.kda_chunk_fwd``): gfx950, bf16, ``K = V = 128``,
+            chunk 64, no GVA, dense or varlen; other calls raise. Its final
+            state is fp32. When an input requires grad the forward stays on
+            Triton. Default: ``"triton"``.
     """
+    if fwd_backend not in ("triton", "flydsl"):
+        raise ValueError(
+            f"`fwd_backend` must be 'triton' or 'flydsl', got {fwd_backend!r}."
+        )
     scale = _check_args(
         q,
         k,
@@ -309,11 +322,37 @@ def chunk_kda_flydsl(
         use_gate_in_kernel,
         scale,
     )
+    A_log, dt_bias, initial_state, cu_seqlens = (
+        None if t is None else t.contiguous()
+        for t in (A_log, dt_bias, initial_state, cu_seqlens)
+    )
     tensors = (q, k, v, g, beta, A_log, dt_bias, initial_state)
     if not (
         torch.is_grad_enabled()
         and any(t is not None and t.requires_grad for t in tensors)
     ):
+        if fwd_backend == "flydsl":
+            from .kda_chunk_fwd import chunk_kda_fwd_flydsl
+
+            return chunk_kda_fwd_flydsl(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                scale,
+                chunk_size=chunk_size,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                use_gate_in_kernel=use_gate_in_kernel,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+                lower_bound=lower_bound,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                state_v_first=state_v_first,
+                cu_seqlens=cu_seqlens,
+            )
         return chunk_kimi_delta_attn(
             q,
             k,
@@ -336,10 +375,6 @@ def chunk_kda_flydsl(
         )
     # The backward indexes the saved inputs with contiguous strides.
     q, k, v, g = (t.contiguous() for t in (q, k, v, g))
-    A_log, dt_bias, initial_state, cu_seqlens = (
-        None if t is None else t.contiguous()
-        for t in (A_log, dt_bias, initial_state, cu_seqlens)
-    )
     o, final_state = _ChunkKdaFlydslFunction.apply(
         q,
         k,
