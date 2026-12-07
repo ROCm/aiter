@@ -821,6 +821,7 @@ def test_gdn_prefill_front_flag_dtypes(monkeypatch):
         "uint8": hi.to(torch.uint8),
         "int32": hi.to(torch.int32),
         "int64": hi.to(torch.int64),
+        "int64 with only high bits set": hi.to(torch.int64) << 32,
         "bool at an odd address": wide[1:],
     }
     outs = {}

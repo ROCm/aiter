@@ -273,12 +273,16 @@ def flydsl_gdn_prefill_front(
             has_initial_state.device == qkvz.device,
             f"has_initial_state must be on {qkvz.device}",
         )
-        # bool/uint8 is read as bytes by the kernel: no conversion launch
-        flag_bytes = has_initial_state.dtype in (torch.bool, torch.uint8)
+        # bool/uint8 is read as bytes by the kernel: no conversion launch. int64 is
+        # tested against zero (a cast to int32 would drop high bits, e.g. 2**32).
+        flags = has_initial_state
+        if flags.dtype == torch.int64:
+            flags = flags != 0
+        flag_bytes = flags.dtype in (torch.bool, torch.uint8)
         if flag_bytes:
-            has_init = has_initial_state.contiguous().view(torch.uint8)
+            has_init = flags.contiguous().view(torch.uint8)
         else:
-            has_init = has_initial_state.to(torch.int32).contiguous()
+            has_init = flags.contiguous()
     if grid.total_chunks == 0:
         return q, k, v
     with torch.cuda.device(qkvz.device):
