@@ -1747,6 +1747,18 @@ def _attention_core_multi_kv_tiles(
                 ptr_lds=_v_lds_bufs(_PHYSICAL_SLOT[_g]), lane_idx=lane_idx
             )
         ]
+    # The ring's K bases, carried the same way but ONE generation deep: a body reads its
+    # own QK slot and computes its successor's in the tail. Recomputed in the body, the
+    # `_phys_base(1)` SALU chain and the two address v_adds land between the ring head's
+    # `s_barrier_wait` and the gemm's first K ds_load -- work that never needed the
+    # barrier. Carried, they ride the producing body's tail instead, above it.
+    _kaddr_idx = len(_init)
+    _init = _init + [
+        _raw(a)
+        for a in k_mgr.ds_load_addrs(
+            ptr_lds=_k_lds_bufs(_PHYSICAL_SLOT[1]), lane_idx=lane_idx
+        )
+    ]
     _head_carry_idx = len(_init)
     _seed_head = []
     for j in range(_num_head_carry):
@@ -1892,8 +1904,16 @@ def _attention_core_multi_kv_tiles(
             lane_idx=lane_idx,
         )
         k_curr = [
-            schedule_bank(p, bank=1, reason="ring_lds_addr") for p in _k_slot(1)
-        ]  # tile tile_idx:   this body's QK
+            schedule_bank(p, bank=1, reason="ring_lds_addr")
+            for p in k_mgr.ds_ptrs_from_addrs(
+                [fx.Int32(state[_kaddr_idx + i]) for i in range(KV_LDS_SPLITS)]
+            )
+        ]  # tile tile_idx:   this body's QK, addressed a body ago
+        # The next body's QK slot -- its `_phys_base(1)` is this body's `_phys_base(2)`,
+        # the base `v_far_addrs` already derives, so the slot SALU is shared.
+        k_far_addrs = k_mgr.ds_load_addrs(
+            ptr_lds=_split_bufs(_phys_base(_num_vaddr_gens)), lane_idx=lane_idx
+        )
 
         # Tile prefetched by this body, CLAMPED to the last tile rather than guarded off
         # past the end. Every body then issues exactly one tile's copies, so the fence
@@ -2228,6 +2248,12 @@ def _attention_core_multi_kv_tiles(
             # drops the carry (_num_head_carry == 0) so the head lands after the latch,
             # at the top of the next body, instead of in this body's tail.
             head_next = []
+            # The next body's ring addresses are pure and used only past the back edge,
+            # so MachineSink drops them below the ring-head barrier -- into the issue
+            # slots the head's ds_loads want, and behind a wait they never needed. A USE
+            # anchors them above it; `llvm.fake.use`, not `_keepalive`, which is a real
+            # use and would drag a wait in with it.
+            _fake_use(v_far_addrs + k_far_addrs)
             if _num_head_carry:
                 if _split_bar:
                     _bare_barrier(NBAR_HI_WMMA)  # event 2
@@ -2250,6 +2276,7 @@ def _attention_core_multi_kv_tiles(
         for _g in range(1, _num_vaddr_gens):
             out += [_raw(a) for a in _vaddr_gen[_g]]
         out += [_raw(a) for a in v_far_addrs]
+        out += [_raw(a) for a in k_far_addrs]
         out += [_raw(h) for h in head_next]
         out += [_raw(v) for v in kv_state_next]
         if _tdm_carry:
