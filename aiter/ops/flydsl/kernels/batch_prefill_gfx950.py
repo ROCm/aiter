@@ -5,8 +5,9 @@
 Same contract as ``aiter.mha_batch_prefill_func`` for the subset SGLang hits by
 default: bf16/fp16, linear KV cache (3D ``[slots, Hk, D]`` page 1, or 4D
 ``[pages, page_size, Hk, D]``), SGLang 1D page table (``kv_indptr`` counts pages,
-``kv_page_indices`` holds page ids), bottom-right causal, GQA. The launch wrapper and
-its feature gate are ``aiter.ops.flydsl.fmha_kernels.flydsl_mha_batch_prefill``.
+``kv_page_indices`` holds page ids), bottom-right causal, GQA, optionally the softmax LSE
+(natural log, ``[Hq, total_q]``). The launch wrapper and its feature gate are
+``aiter.ops.flydsl.fmha_kernels.flydsl_mha_batch_prefill``.
 
 Algorithm:
   * one workgroup = 4 waves = block_m query rows of one (batch, head); a wave owns
@@ -31,6 +32,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 LOG2E = math.log2(math.e)
+LN2 = math.log(2.0)
 WAVE = 64
 NUM_WAVES = 4
 THREADS = NUM_WAVES * WAVE
@@ -57,6 +59,7 @@ def build_batch_prefill(
     dtype: torch.dtype,
     block_m: int = 128,
     block_n: int = 64,
+    return_lse: bool = False,
 ):
     D = head_dim
     GROUP = num_heads // num_kv_heads
@@ -115,6 +118,10 @@ def build_batch_prefill(
         o_s_tok: fx.Int32,
         o_s_head: fx.Int32,
         num_q_tiles: fx.Int32,
+        # Last, so the other arguments keep their kernarg offsets (a shifted layout costs
+        # ~0.5 us at the start of every workgroup on small grids).
+        Lse: fx.Pointer,
+        lse_s_head: fx.Int32,
     ):
         def gptr(base, off, ty, align):
             pt = fx.PointerType.get(
@@ -128,10 +135,10 @@ def build_batch_prefill(
             )
             return Vec(view.load())
 
-        def gstore(base, off, vec):
+        def gstore(base, off, vec, ty=elem):
             n = vec.numel
             view = fx.make_view(
-                gptr(base, off, elem, n * elem.width // 8), fx.make_layout(n, 1)
+                gptr(base, off, ty, n * ty.width // 8), fx.make_layout(n, 1)
             )
             view.store(vec)
 
@@ -148,6 +155,7 @@ def build_batch_prefill(
         k_base = fx.Int64(ptrtoint(K))
         v_base = fx.Int64(ptrtoint(V))
         o_base = fx.Int64(ptrtoint(O))
+        lse_base = fx.Int64(ptrtoint(Lse))
         cuq_base = fx.Int64(ptrtoint(CuQ))
         indptr_base = fx.Int64(ptrtoint(KvIndptr))
         indices_base = fx.Int64(ptrtoint(KvIndices))
@@ -463,6 +471,19 @@ def build_batch_prefill(
                 head
             ) * fx.Int64(o_s_head)
             if q_ok:
+                if const_expr(return_lse):
+                    # m is the row max in log2 units, so LSE = m ln 2 + ln l; -inf for a
+                    # row that sees no key, as CK. Every lane of the row stores the same
+                    # value: a branch to one lane cost ~1 us (4%) on small grids.
+                    lse = (l_sum > f_zero).select(
+                        fx.Float32(results[0]) * fx.Float32(LN2) + fx.log(l_sum),
+                        neg_inf,
+                    )
+                    lse_off = fx.Int64(head) * fx.Int64(lse_s_head) + fx.Int64(
+                        q_beg + q_row
+                    )
+                    lse_v = Vec.from_elements([fx.Float32(lse)], fx.Float32)
+                    gstore(lse_base, lse_off, lse_v, fx.Float32)
                 for dt in range_constexpr(D_TILES):
                     o_dt = Vec(results[2 + dt])
                     for q in range_constexpr(ACC // 4):
@@ -496,6 +517,8 @@ def build_batch_prefill(
         o_s_tok: fx.Int32,
         o_s_head: fx.Int32,
         num_q_tiles: fx.Int32,
+        Lse: fx.Pointer,
+        lse_s_head: fx.Int32,
         batch: fx.Int32,
         stream: fx.Stream,
     ):
@@ -519,6 +542,8 @@ def build_batch_prefill(
             o_s_tok,
             o_s_head,
             num_q_tiles,
+            Lse,
+            lse_s_head,
         ).launch(
             grid=(num_heads, fx.Int64(num_q_tiles), fx.Int64(batch)),
             block=(THREADS, 1, 1),

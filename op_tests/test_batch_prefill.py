@@ -2804,6 +2804,7 @@ def test_batch_prefill_flydsl(
     head_dim,
     causal,
     dtype,
+    return_lse,
 ):
     """FlyDSL (the gfx950 default) and CK (AITER_DISABLE_FLYDSL_BATCH_PREFILL=1) on the call
     SGLang makes: linear KV ([slots, Hk, D] at page 1), shuffled pages, SGLang 1D table,
@@ -2819,7 +2820,7 @@ def test_batch_prefill_flydsl(
     k_cache, v_cache = split_kv_pages(kv["kv_data"])
     if page_size == 1:
         k_cache, v_cache = k_cache.squeeze(1), v_cache.squeeze(1)
-    o_ref = build_reference_output(
+    ref = build_reference_output(
         q,
         q_indptr_cpu,
         kv["kv_data_fp32"],
@@ -2831,7 +2832,9 @@ def test_batch_prefill_flydsl(
         dtype,
         causal,
         0.0,
+        return_lse=return_lse,
     )
+    o_ref, lse_ref = ref if return_lse else (ref, None)
     args = (
         q,
         k_cache,
@@ -2842,7 +2845,11 @@ def test_batch_prefill_flydsl(
         int(qo_lens.max()),
         int(kv_lens.max()),
     )
-    kwargs = {"causal": causal, "kv_last_page_lens": kv["kv_last_page_len_cpu"].cuda()}
+    kwargs = {
+        "causal": causal,
+        "kv_last_page_lens": kv["kv_last_page_len_cpu"].cuda(),
+        "return_lse": return_lse,
+    }
 
     total_flops = sum(
         flops(1, sq, sk, head_dim, head_dim, num_qo_heads, num_kv_heads, causal)
@@ -2868,7 +2875,8 @@ def test_batch_prefill_flydsl(
             _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", disable),
             _count_flydsl_batch_prefill() as served,
         ):
-            out, us = run_perftest(aiter.mha_batch_prefill_func, *args, **kwargs)
+            res, us = run_perftest(aiter.mha_batch_prefill_func, *args, **kwargs)
+        out, lse = res if return_lse else (res, None)
         assert (served[0] > 0) == (
             name == "flydsl"
         ), f"{name}: the FlyDSL kernel served {served[0]} calls"
@@ -2880,6 +2888,12 @@ def test_batch_prefill_flydsl(
             msg=f"{name}: batch prefill",
         )
         assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
+        if return_lse:
+            # [Hq, total_q] natural-log LSE of the scaled scores.
+            lse_err = checkAllclose(
+                lse_ref, lse, rtol=1e-3, atol=1e-3, msg=f"{name}: batch prefill LSE"
+            )
+            assert lse_err == 0, f"{name}: {lse_err:.2%} of LSE values off"
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = total_flops / us / 1e6
         ret[f"{name} TB/s"] = total_bytes / us / 1e6
@@ -2904,10 +2918,20 @@ def test_batch_prefill_flydsl_gate():
         kw = {"softmax_scale": d**-0.5, "causal": True, **kw}
         return flydsl_mha_batch_prefill(q, k, v, cu_q, indptr, indices, sq, max_k, **kw)
 
+    page128 = {
+        "k": k.view(sk // 128, 128, hk, d),
+        "v": v.view(sk // 128, 128, hk, d),
+        "indptr": torch.tensor([0, sk // 128], dtype=torch.int32, device="cuda"),
+        "indices": torch.arange(sk // 128, dtype=torch.int32, device="cuda"),
+        "kv_last_page_lens": torch.tensor([128], dtype=torch.int32, device="cuda"),
+    }
     assert gate() is not None, "the FlyDSL gate declined a supported call"
+    _, lse = gate(return_lse=True)
+    assert lse.shape == (hq, sq) and lse.dtype == torch.float32
+    # The ASM kernel has no LSE.
+    assert gate(return_lse=True, **page128) is not None
     declined = {
         "soft cap": gate(logits_soft_cap=30.0),
-        "lse": gate(return_lse=True),
         "sink": gate(sink_size=4),
         "window": gate(window_size=(64, -1)),
         "fp8": gate(q_descale=torch.ones(1, device="cuda")),
@@ -2919,13 +2943,7 @@ def test_batch_prefill_flydsl_gate():
             max_k=0,
         ),
         # The C++ dispatch serves bf16 hd128 page-128 causal with its ASM kernel.
-        "asm page 128": gate(
-            k=k.view(sk // 128, 128, hk, d),
-            v=v.view(sk // 128, 128, hk, d),
-            indptr=torch.tensor([0, sk // 128], dtype=torch.int32, device="cuda"),
-            indices=torch.arange(sk // 128, dtype=torch.int32, device="cuda"),
-            kv_last_page_lens=torch.tensor([128], dtype=torch.int32, device="cuda"),
-        ),
+        "asm page 128": gate(**page128),
     }
     with _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "1"):
         declined["disabled by env"] = gate()
@@ -4295,14 +4313,26 @@ if __name__ == "__main__":
         test_batch_prefill_flydsl_gate()
         flydsl_rows = [
             test_batch_prefill_flydsl(
-                3, args.seqlen, args.seqlen, page_size, hq, hk, head_dim, causal, dtype
+                3,
+                args.seqlen,
+                args.seqlen,
+                page_size,
+                hq,
+                hk,
+                head_dim,
+                causal,
+                dtype,
+                return_lse,
             )
-            for page_size, causal, dtype, (hq, hk), head_dim in itertools.product(
-                args.pagesize,
-                args.causal,
-                args.dtype,
-                _FLYDSL_BATCH_PREFILL_HEADS,
-                _FLYDSL_BATCH_PREFILL_HEAD_DIMS,
+            for page_size, causal, dtype, (hq, hk), head_dim, return_lse in (
+                itertools.product(
+                    args.pagesize,
+                    args.causal,
+                    args.dtype,
+                    _FLYDSL_BATCH_PREFILL_HEADS,
+                    _FLYDSL_BATCH_PREFILL_HEAD_DIMS,
+                    args.return_lse,
+                )
             )
         ]
         aiter.logger.info(

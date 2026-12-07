@@ -1013,7 +1013,8 @@ def flydsl_mha_batch_prefill(
 
     Serves bf16/f16 Q/K/V, linear K/V (``[slots, Hk, D]`` at page size 1 or
     ``[pages, page_size, Hk, D]``), the SGLang 1D page table, head dim 64/128/256 with
-    ``hd_v == hd_q``, GQA, causal (bottom-right) or full attention. Returns the output,
+    ``hd_v == hd_q``, GQA, causal (bottom-right) or full attention, and ``return_lse``.
+    Returns the output (and the ``[Hq, total_q]`` natural-log LSE with ``return_lse``),
     or None so the caller keeps its ASM/CK dispatch: for any other option, and for bf16
     hd128 page-128 causal, which the ASM kernel serves. Never raises on an unsupported
     configuration. ``AITER_DISABLE_FLYDSL_BATCH_PREFILL=1`` always returns None.
@@ -1029,7 +1030,6 @@ def flydsl_mha_batch_prefill(
         dropout_p > 0.0
         or logits_soft_cap != 0.0
         or alibi_slopes is not None
-        or return_lse
         or return_attn_probs
         or sink_ptr is not None
         or sink_size > 0
@@ -1067,14 +1067,15 @@ def flydsl_mha_batch_prefill(
     page_size = 1 if k.dim() == 3 else k.size(1)
     if page_size > 1 and kv_last_page_lens is None:
         return None
-    # The C++ dispatch sends this one to ASM; at max_seqlen_q == 1 it drops causal and
-    # reaches CK instead.
+    # The C++ dispatch sends this one to ASM, which has no LSE; at max_seqlen_q == 1 it
+    # drops causal and reaches CK instead.
     if (
         q.dtype == torch.bfloat16
         and head_dim == 128
         and page_size == 128
         and causal
         and max_seqlen_q != 1
+        and not return_lse
     ):
         return None
 
@@ -1122,8 +1123,16 @@ def flydsl_mha_batch_prefill(
         return None
     if out is None:
         out = q.new_empty((total_q, num_heads, head_dim))
+    lse = q.new_empty((num_heads, total_q), dtype=torch.float32) if return_lse else None
+    res = (out, lse) if return_lse else out
     if total_q == 0 or batch == 0:
-        return out
+        return res
+    if max_seqlen_k == 0:
+        # As CK: no key at all gives O = 0 and LSE = +inf.
+        out.zero_()
+        if return_lse:
+            lse.fill_(float("inf"))
+        return res
     # Imported here, not at module level, so a FlyDSL API change that breaks this
     # kernel does not also break importing the other FlyDSL attention paths.
     from .kernels.batch_prefill_gfx950 import build_batch_prefill
@@ -1146,8 +1155,10 @@ def flydsl_mha_batch_prefill(
         q.dtype,
         block_m,
         block_n,
+        bool(return_lse),
     )
-    # The page-1 kernel never reads the last-page lengths; any int32 pointer stands in.
+    # Unread pointers (the page-1 kernel's last-page lengths, the LSE without
+    # return_lse) take any pointer.
     last = kv_last_page_lens if page_size > 1 else kv_indptr
     _run_compiled(
         exe,
@@ -1166,13 +1177,15 @@ def flydsl_mha_batch_prefill(
         out.stride(0),
         out.stride(1),
         (max_seqlen_q + block_m - 1) // block_m,
+        ptr_arg(lse if return_lse else out),
+        total_q,
         batch,
         current_stream_arg(q.device),
         # Every tensor goes in as a raw pointer and the build is keyed by its constexprs;
         # only the device is left for the compiled handle.
         specialization_key=q.device.index,
     )
-    return out
+    return res
 
 
 def flydsl_flash_attn_batch_fwd(
