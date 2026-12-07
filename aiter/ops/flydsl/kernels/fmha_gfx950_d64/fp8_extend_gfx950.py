@@ -1141,17 +1141,51 @@ def _launcher(
 # Split-KV of decode rows: every request gets the same number of split slots per KV
 # head, each covering a fixed run of tiles; rows shorter than the run use fewer.
 SPLIT_MIN_TILES = 32  # shortest split (4096 keys): amortises the merge
-SPLIT_MAX = 16  # most splits per row
+SPLIT_GATE = 1.5  # split only while the unsplit grid is under this many resident rounds
+SPLIT_WIDE = 8  # factor for a grid under 1/8 of a round; 4 otherwise
+SPLIT_NARROW = 4
+_VGPR_BUDGET = 512  # per SIMD lane
+_VGPR_GRANULE = 8
+# VGPRs of the launched variant (D64 exact 166, exp-free 126; D128 is bound by
+# waves_per_eu=2 at 256). A 4-wave WG puts one wave on each SIMD.
+_VARIANT_VGPRS = {
+    (64, False): 166,
+    (64, True): 126,
+    (128, False): 256,
+    (128, True): 256,
+}
+_slots_cache: dict = {}
 _split_bufs: dict = {}
 
 
-def split_policy(max_seqlen_k: int, window: int = 0):
+def _split_slots(device, head_size: int, exp_free: bool) -> int:
+    """Resident workgroups of the variant: CUs x WGs per CU from its VGPRs."""
+    key = (device, head_size, bool(exp_free))
+    s = _slots_cache.get(key)
+    if s is None:
+        import torch
+
+        v = _VARIANT_VGPRS[(head_size, bool(exp_free))]
+        v = -(-v // _VGPR_GRANULE) * _VGPR_GRANULE
+        s = torch.cuda.get_device_properties(device).multi_processor_count * (
+            _VGPR_BUDGET // v
+        )
+        _slots_cache[key] = s
+    return s
+
+
+def split_policy(max_seqlen_k: int, window: int = 0, unsplit: int = 0, slots: int = 0):
     """(splits per row, tiles per split) from the host-known longest context; a
-    window bounds the keys a decode row reads."""
+    window bounds the keys a decode row reads. Splitting pays only while the
+    unsplit grid (`unsplit` WGs) leaves the `slots` resident workgroups under-filled;
+    measured, it loses on grids of 1.5 rounds or more."""
     tiles = -(-max(int(max_seqlen_k), 1) // TILE)
     if window > 0:
         tiles = min(tiles, -(-window // TILE) + 1)
-    sp = max(SPLIT_MIN_TILES, -(-tiles // SPLIT_MAX))
+    if slots > 0 and unsplit >= SPLIT_GATE * slots:
+        return 1, max(tiles, 1)
+    f = SPLIT_WIDE if slots > 0 and unsplit * 8 < slots else SPLIT_NARROW
+    sp = max(SPLIT_MIN_TILES, -(-tiles // f))
     return -(-tiles // sp), sp
 
 
@@ -1216,7 +1250,14 @@ def fp8_extend_attention(
     gqa = q.shape[1] // hk
     nqb = n // (NW * 32 // gqa) + bs
     nsplit, split_tiles = (
-        split_policy(max_seqlen_k, window) if max_seqlen_k > 0 else (1, 1)
+        split_policy(
+            max_seqlen_k,
+            window,
+            nqb * hk,
+            _split_slots(q.device, q.shape[2], exp_free),
+        )
+        if max_seqlen_k > 0
+        else (1, 1)
     )
     # one request and several tokens: no single-token row
     if nsplit < 2 or (bs == 1 and n > 1):
