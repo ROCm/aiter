@@ -436,6 +436,19 @@ WEIGHT_TDM_TH = {
     None: (0, 0),
 }
 
+#: (GEMM1, GEMM2) rows up to which an m-tile runs a second mainloop that
+#: issues its WMMAs for those rows only (the builder's ``mma_m_groups``), by
+#: (hidden, inter); 0 = one mainloop. A multiple of 16 above half the m-tile;
+#: the valid rows' results are the same. Kimi-K3 SiTUv2 (about 91 rows an
+#: expert), real EP4, 640 tokens per rank, us a layer, interleaved: (0, 0)
+#: 272.8 -> (96, 0) 268.6; (96, 96) 268.8, (0, 96) 272.6, (112, 112) 269.5,
+#: (80, 80) 276.3; a third mainloop at 112 rows 273.0.
+GEMM_SHORT_ROWS = {
+    (3584, 3072): (96, 0),  # Kimi-K3
+    None: (0, 0),
+}
+
+
 def _pow2_at_least(n: int, lo: int) -> int:
     p = lo
     while p < n:

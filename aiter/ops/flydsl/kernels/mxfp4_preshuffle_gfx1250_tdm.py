@@ -253,6 +253,7 @@ def build_gemm_a8w4_tdm_task(
     scatter_cache_policy=0,
     defer_ep_wait=0,
     out_preshuffled=None,
+    mma_m_groups=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -410,6 +411,16 @@ def build_gemm_a8w4_tdm_task(
     wmma_m_rep = warp_tile_m // WMMA_M
     wmma_n_rep = warp_tile_n // WMMA_N
     n_acc = wmma_m_rep * wmma_n_rep
+    # mma_m_groups: a tile whose valid rows fit the wave's first that many
+    # 16-row groups runs a second mainloop that reads A and issues WMMAs for
+    # those groups only; the rest keep their zero accumulators.
+    MMA_WM = int(mma_m_groups) or wmma_m_rep
+    assert (
+        (wmma_m_rep + 1) // 2 < MMA_WM <= wmma_m_rep
+    ), f"mma_m_groups={mma_m_groups} must exceed half of {wmma_m_rep} row groups"
+    assert m_warp == 1 or MMA_WM == wmma_m_rep, "mma_m_groups needs m_warp=1"
+    # The row groups of the mainloop being traced.
+    _mv = [wmma_m_rep]
     is_prefill = tile_m == tile_n == tile_k == 256
     # The fixed placement gives each of the two k128 prefetch slots 128 VGPRs
     # (v256-v511) and the accumulators 512 (from v512). The pinned map
@@ -713,6 +724,7 @@ def build_gemm_a8w4_tdm_task(
     _prefence += "_ab2"
     _kwaves = f"_kw{k_waves}" if k_waves > 1 else ""
     _malign = f"_ma{m_align}" if m_align else ""
+    _malign += f"_mv{MMA_WM}" if MMA_WM != wmma_m_rep else ""
     _malign += "_dcw" if (defer_c_wait and enable_ep_scatter) else ""
     _cpol = (
         f"_cp{a_cache_modifier}x{c_cache_modifier}x{scatter_cache_policy}"
@@ -1583,7 +1595,6 @@ def build_gemm_a8w4_tdm_task(
 
         front_wm = (wmma_m_rep + 1) // 2
         FRONT = list(range(front_wm))
-        BACK = list(range(front_wm, wmma_m_rep))
 
         # WMMA held back as a closing pure-MFMA group, covering the next k128's
         # REUSE fence; the prefetch reads interleave with the preceding groups.
@@ -1768,19 +1779,19 @@ def build_gemm_a8w4_tdm_task(
                 # Alternate equal 32-byte A/B chunks. DS_GROUP controls only
                 # scheduling hints; it must not select the load order.
                 a_parts, b_parts = [], []
-                for pair in range_constexpr(max(wmma_m_rep, wmma_n_rep * 2)):
-                    if const_expr(pair < wmma_m_rep):
+                for pair in range_constexpr(max(_mv[0], wmma_n_rep * 2)):
+                    if const_expr(pair < _mv[0]):
                         a_parts.append(load_a(lds_addr.a, pair, ksl))
                     if const_expr(pair < wmma_n_rep * 2):
                         b_parts.append(load_b_half(lds_addr.b, pair, ksl))
-                for wm in range_constexpr(wmma_m_rep):
+                for wm in range_constexpr(_mv[0]):
                     slot.a[wm].store(a_parts[wm])
                 for wn in range_constexpr(wmma_n_rep):
                     slot.b[wn].store(
                         b_parts[wn * 2].shuffle(b_parts[wn * 2 + 1], list(range(16)))
                     )
             elif const_expr(not interleaved_lds_load):
-                for wm in range_constexpr(wmma_m_rep):
+                for wm in range_constexpr(_mv[0]):
                     slot.a[wm].store(load_a(lds_addr.a, wm, ksl))
                 for wn in range_constexpr(wmma_n_rep):
                     slot.b[wn].store(load_b(lds_addr.b, wn, ksl))
@@ -1799,8 +1810,8 @@ def build_gemm_a8w4_tdm_task(
                         sb_v.append(load_sb(lds_addr.sb, i, ksl))
                 slot.sa.store(Vec.from_elements(sa_v + sa_v[: SA_WIDTH - sa_pairs]))
                 slot.sb.store(Vec.from_elements(sb_v + sb_v[: SB_WIDTH - sb_pairs]))
-                for i in range_constexpr(max(wmma_m_rep, wmma_n_rep)):
-                    if const_expr(i < wmma_m_rep):
+                for i in range_constexpr(max(_mv[0], wmma_n_rep)):
+                    if const_expr(i < _mv[0]):
                         slot.a[i].store(load_a(lds_addr.a, i, ksl))
                     if const_expr(i < wmma_n_rep):
                         slot.b[i].store(load_b(lds_addr.b, i, ksl))
@@ -1818,14 +1829,14 @@ def build_gemm_a8w4_tdm_task(
             """Compute one k128 while optionally loading the next LDS slot."""
             reuse_cur_rmem = load_nxt_fn is not None and next_rmem is cur_rmem
             first_rows = FRONT
-            second_rows = BACK
+            second_rows = list(range(front_wm, _mv[0]))
             # These ranges emit real WMMAs, not scheduling hints. Never clamp
             # invalid counts: doing so can skip or repeat accumulator updates.
             assert isinstance(pre_fence_mma, int) and pre_fence_mma >= 0
             assert isinstance(fence_mma, int) and fence_mma >= 0
             assert pre_fence_mma + fence_mma <= len(first_rows) * wmma_n_rep
             first_a = cur_rmem.a[:front_wm]
-            second_a = cur_rmem.a[front_wm:]
+            second_a = cur_rmem.a[front_wm : _mv[0]]
 
             def emit_mma_range(start, end):
                 # Keep scale loads local to each phase and preserve the separate
@@ -2331,7 +2342,15 @@ def build_gemm_a8w4_tdm_task(
 
             # This is a compile-time selection. The interleaved version has one
             # mainloop body and no wave-parity branch.
-            run_mainloop(bool(interleaved_lds_load_on))
+            if const_expr(MMA_WM < wmma_m_rep):
+                if mn_oob <= fx.Int32(16 * MMA_WM):
+                    _mv[0] = MMA_WM
+                    run_mainloop(bool(interleaved_lds_load_on))
+                    _mv[0] = wmma_m_rep
+                else:
+                    run_mainloop(bool(interleaved_lds_load_on))
+            else:
+                run_mainloop(bool(interleaved_lds_load_on))
 
             if const_expr(k_waves > 1):
                 # Every group is past its last LDS input read once this fence

@@ -354,6 +354,13 @@ def make_megakernel(
     from .config import WEIGHT_TDM_TH
 
     TH1, TH2 = (int(t) for t in WEIGHT_TDM_TH.get((H, I), WEIGHT_TDM_TH[None]))
+    from .config import GEMM_SHORT_ROWS
+
+    # The short mainloop keeps the first half of the tile's row groups.
+    MV1, MV2 = (
+        int(r) // 16 if 0 < int(r) < TM and int(r) % 16 == 0 and 2 * int(r) > TM else 0
+        for r in GEMM_SHORT_ROWS.get((H, I), GEMM_SHORT_ROWS[None])
+    )
     # The reduce reads comb_inp through one resource and i32 offsets while the
     # region fits them, else through a 64-bit base per token.
     RED_B64 = int(int(max_tok_per_rank) * K * int(comb_slot_stride) >= 1 << 31)
@@ -491,7 +498,7 @@ def make_megakernel(
             tdm_b_th=0,
             lds_soa_load_interleave=0,
             persistent_workers=G,
-            rolled_drain=0,
+            rolled_drain=int(bool(MV1 or MV2)),
             a_preshuffled=0,
             m_align=0,
             explicit_tile=1,
@@ -524,7 +531,7 @@ def make_megakernel(
             a_cache_modifier=0,
             c_cache_modifier=SCOPE_DEV,
             **_placed_kw(b_placed1, loc_group1),
-            **dict(common, tdm_b_th=TH1),
+            **dict(common, tdm_b_th=TH1, mma_m_groups=MV1),
         )
         g2_task, block2, g2_name, _, lay2 = build_gemm_a8w4_tdm_task(
             K=I,
@@ -555,7 +562,10 @@ def make_megakernel(
             defer_ep_wait=DEFER_SC,
             **_placed_kw(b_placed2, loc_group2),
             **dict(
-                common, lds_soa_load_interleave=int(lds_interleave2), tdm_b_th=TH2
+                common,
+                lds_soa_load_interleave=int(lds_interleave2),
+                tdm_b_th=TH2,
+                mma_m_groups=MV2,
             ),
         )
         if block != 4 * WAVE or block2 != block:
