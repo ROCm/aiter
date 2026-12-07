@@ -125,6 +125,9 @@ def flydsl_hgemm_kernel_name(
         config.get("interleave", TDM_POLICIES[policy]) is not TDM_POLICIES[policy]
     ):
         raise ValueError(f"config 'interleave' disagrees with policy {policy!r}")
+    k_tail = bool(config.get("k_tail", False))
+    if k_tail and (policy != "ft" or gfx != "gfx950"):
+        raise ValueError("k_tail runs on the gfx950 ft policy only")
     stagger_suffix = f"_stg{k_stagger}" if k_stagger else ""
     memory_suffix = "_bnt" if b_non_temporal else ""
     name = (
@@ -132,7 +135,8 @@ def flydsl_hgemm_kernel_name(
         f"t{config['block_m']}x{config['block_n']}x{config['block_k']}"
         f"x{config['stages']}_ks{config['split_k']}_"
         f"w{config['m_waves']}x{config['n_waves']}x{config['k_waves']}_"
-        f"bias{int(has_bias)}_ktail0_gm{config['group_m']}{stagger_suffix}{memory_suffix}_p{policy}_"
+        f"bias{int(has_bias)}_ktail{int(k_tail)}_gm{config['group_m']}"
+        f"{stagger_suffix}{memory_suffix}_p{policy}_"
         f"{gfx}"
     )
     if (
@@ -147,7 +151,12 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
     """Parse a tuned FlyDSL HGEMM kernel name into the current config schema."""
 
     match = _HGEMM_KERNEL_RE.fullmatch(name)
-    if match is None or match.group("has_k_tail") != "0":
+    if match is None:
+        return None
+    k_tail = match.group("has_k_tail") == "1"
+    if k_tail and (
+        match.group("policy") != "ft" or match.group("target_gfx") != "gfx950"
+    ):
         return None
 
     dtype = _normalize_dtype_name(match.group("dtype"))
@@ -190,6 +199,7 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         "use_half_tile_interleaved": policy in ("ht", "hti"),
         "policy": policy,
         "has_bias": match.group("has_bias") == "1",
+        "k_tail": k_tail,
         "dtype": dtype,
         "out_dtype": out_dtype,
         "target_gfx": match.group("target_gfx"),
@@ -294,6 +304,7 @@ def flydsl_hgemm(
     k_stagger: int = 0,
     b_non_temporal: bool = False,
     bpreshuffle: bool = False,
+    k_tail: bool = False,
 ) -> torch.Tensor:
     """Run the A16W16 kernel with AITER's ``B[N, K]`` convention.
 
@@ -306,6 +317,8 @@ def flydsl_hgemm(
     ``b_non_temporal`` streams B's async loads with the non-temporal cache
     hint. It is independent of k_stagger; tune both, since shared B can
     benefit from caching. Both options default off.
+    ``k_tail`` runs a K that is not a multiple of ``block_k`` on the gfx950
+    ``ft`` policy (no preshuffle); its tuned names carry ``ktail1``.
     ``bpreshuffle`` reads AITER's BF16 ``shuffle_weight(..., (16, 16))``
     layout on gfx950 (ft/sk), without retaining an unshuffled copy. The
     full-tile path currently requires split_k=k_waves=1.
@@ -356,6 +369,8 @@ def flydsl_hgemm(
         or (policy == "ft" and (split_k != 1 or k_waves != 1))
     ):
         raise ValueError("BF16 preshuffle requires gfx950 sk or unsplit ft policy")
+    if k_tail and (gfx != "gfx950" or policy != "ft" or bpreshuffle):
+        raise ValueError("k_tail requires the gfx950 ft policy without preshuffle")
     _validate_k_stagger(k_stagger, gfx, policy)
     _validate_b_non_temporal(b_non_temporal, gfx, policy)
     if not flydsl_hgemm_policy_runs_on(policy, gfx):
@@ -585,6 +600,10 @@ def flydsl_hgemm(
         "bpreshuffle": bpreshuffle,
         "use_half_tile_interleaved": policy in ("ht", "hti"),
     }
+    if k_tail:
+        # only when set, so the config items (and AOT entries) of every other
+        # launch stay as they were
+        user_kwargs["k_tail"] = True
     return gemm_a16w16(
         a,
         b.t(),

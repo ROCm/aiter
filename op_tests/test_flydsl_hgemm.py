@@ -865,6 +865,168 @@ def test_hgemm_tuned_strides(m, n, k, dtype, layout):
     return ret
 
 
+# K tails on the gfx950 full-tile kernel: (m, n, k, layout, split_k). No K is a
+# multiple of block_k=64; K-contiguous operands keep K % 8 == 0.
+_K_TAIL = [
+    (1536, 7168, 300, "tn", 1),  # KDA dW_g: A^T with K = chunk tokens
+    (1536, 7168, 1000, "tn", 2),
+    (512, 4096, 4104, "nt", 1),
+    (256, 2048, 1000, "nn", 3),
+    (100, 1024, 40, "nt", 1),  # K below one tile
+    (257, 640, 456, "tt", 2),
+]
+_K_TAIL_TILE = {
+    "block_m": 128,
+    "block_n": 128,
+    "block_k": 64,
+    "stages": 2,
+    "m_waves": 2,
+    "n_waves": 2,
+    "k_waves": 1,
+    "group_m": 0,
+    "use_half_tile_interleaved": False,
+}
+
+
+def _k_tail_operand(rows, cols, transposed, dtype, integer):
+    """A [rows, cols] operand; ``transposed`` makes it column-major."""
+    shape = (cols, rows) if transposed else (rows, cols)
+    if integer:
+        t = torch.randint(-3, 4, shape, device="cuda").to(dtype)
+    else:
+        t = torch.empty(shape, dtype=dtype, device="cuda").uniform_(-1, 1)
+    return t.t() if transposed else t
+
+
+@benchmark()
+def test_hgemm_k_tail(m, n, k, dtype, out_dtype, layout, split_k):
+    from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import gemm_a16w16
+
+    torch.manual_seed(SEED)
+    kwargs = dict(_K_TAIL_TILE, split_k=split_k)
+    block_k = kwargs["block_k"]
+    k_pad = (k + block_k - 1) // block_k * block_k
+
+    def operands(integer, padded=False):
+        a = _k_tail_operand(m, k, layout[0] == "t", dtype, integer)
+        b = _k_tail_operand(k, n, layout[1] == "t", dtype, integer)
+        if not padded:
+            return a, b
+        a_p = _k_tail_operand(m, k_pad, layout[0] == "t", dtype, True).zero_()
+        b_p = _k_tail_operand(k_pad, n, layout[1] == "t", dtype, True).zero_()
+        a_p[:, :k] = a
+        b_p[:k] = b
+        return a, b, a_p, b_p
+
+    def run(a, b, out, user_kwargs):
+        return gemm_a16w16(
+            a,
+            b,
+            out=out,
+            user_kwargs=dict(user_kwargs),
+            layout=layout,
+            out_dtype=out_dtype,
+        )
+
+    # Without the opt-in such a K is still rejected.
+    a, b = operands(True)
+    out = torch.full((m, n), float("nan"), dtype=out_dtype, device="cuda")
+    try:
+        run(a, b, out, kwargs)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(f"K={k} ran without k_tail")
+
+    # Integer operands keep every fp32 partial sum exact, so loads past K must
+    # read zeros for the result to match bit for bit. bf16 split-K reduces in
+    # bf16 atomics, so only fp32 output or one split is exact.
+    ref = (a.float() @ b.float()).to(out_dtype)
+    run(a, b, out, dict(kwargs, k_tail=True))
+    exact = out_dtype == dtypes.fp32 or split_k == 1
+    if exact:
+        bad = (out != ref).sum().item()
+        assert bad == 0, f"k_tail integer result: {bad} elements differ"
+
+    a, b, a_p, b_p = operands(False, padded=True)
+    ref = (a.float() @ b.float()).to(out_dtype)
+    out = torch.full((m, n), float("nan"), dtype=out_dtype, device="cuda")
+    out_p = torch.full((m, n), float("nan"), dtype=out_dtype, device="cuda")
+    candidates = {
+        "k_tail": lambda: run(a, b, out, dict(kwargs, k_tail=True)),
+        # the existing kernel on K padded with zeros (padding not timed)
+        "padded": lambda: run(a_p, b_p, out_p, kwargs),
+    }
+    atol, rtol = _atol_rtol(k, split_k, 1, dtype)
+    ret = {"gfx": get_gfx_runtime(), "exact": exact}
+    flops = 2 * m * n * k
+    for name, fn in candidates.items():
+        y, us = run_perftest(fn)
+        err = checkAllclose(
+            ref.float(), y.float(), rtol=rtol, atol=atol, msg=f"{name}: k_tail"
+        )
+        assert err == 0, f"{name}: {err:.2%} of elements outside tolerance"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+    if split_k == 1:
+        assert torch.equal(out, out_p), "k_tail differs from the zero-padded K"
+    return ret
+
+
+def check_k_tail_contracts():
+    """ktail1 names round-trip, and k_tail stays on the gfx950 ft policy."""
+    config = dict(_K_TAIL_TILE, split_k=1, policy="ft")
+    config.pop("use_half_tile_interleaved")
+
+    def name(cfg, gfx="gfx950"):
+        return flydsl_hgemm_kernel_name(
+            dtype=dtypes.bf16,
+            out_dtype=dtypes.bf16,
+            config=cfg | {"use_half_tile_interleaved": cfg["policy"] == "ht"},
+            has_bias=False,
+            target_gfx=gfx,
+        )
+
+    legacy = name(config)
+    assert "_ktail0_" in legacy
+    assert name(dict(config, k_tail=False)) == legacy
+    tail = name(dict(config, k_tail=True))
+    assert tail == legacy.replace("_ktail0_", "_ktail1_")
+    assert get_flydsl_hgemm_kernel_params(tail)["k_tail"] is True
+    assert get_flydsl_hgemm_kernel_params(legacy)["k_tail"] is False
+    for cfg, gfx in [
+        (dict(config, k_tail=True, policy="ht"), "gfx950"),
+        (dict(config, k_tail=True, policy="sk"), "gfx950"),
+        (dict(config, k_tail=True), "gfx1250"),
+    ]:
+        try:
+            name(cfg, gfx)
+        except ValueError:
+            continue
+        raise AssertionError(f"named an unsupported k_tail config: {cfg}, {gfx}")
+    assert (
+        get_flydsl_hgemm_kernel_params(
+            legacy.replace("_pft_", "_phti_").replace("_ktail0_", "_ktail1_")
+        )
+        is None
+    )
+
+    m, n, k = 100, 1024, 4104
+    a = torch.randint(-3, 4, (m, k), device="cuda").to(dtypes.bf16)
+    w = torch.randint(-3, 4, (n, k), device="cuda").to(dtypes.bf16)
+    tile = get_flydsl_hgemm_kernel_params(tail)
+    tile = {key: tile[key] for key in config}
+    out = flydsl_hgemm(a, w, k_tail=True, **tile)
+    assert torch.equal(out, (a.float() @ w.float().t()).to(out.dtype))
+    for override in ({}, {"policy": "hti"}, {"bpreshuffle": True}):
+        try:
+            flydsl_hgemm(a, w, **(tile | {"k_tail": bool(override)} | override))
+        except (ValueError, AssertionError):
+            continue
+        raise AssertionError(f"flydsl_hgemm accepted K={k} with {override}")
+    aiter.logger.info("k_tail names, dispatch and rejection checks passed")
+
+
 def check_band_rejects():
     config = band_stream_config(16, 18432, 1536)
     config.pop("use_half_tile_interleaved")
@@ -1726,6 +1888,17 @@ def main():
             )
         ],
     )
+    if get_gfx_runtime() == "gfx950" and dtypes.bf16 in args.dtype:
+        summarize(
+            "K-tail HGEMM",
+            [
+                test_hgemm_k_tail(m, n, k, dtypes.bf16, out_dtype, layout, split_k)
+                for (m, n, k, layout, split_k), out_dtype in itertools.product(
+                    _K_TAIL, (dtypes.bf16, dtypes.fp32)
+                )
+            ],
+        )
+        check_k_tail_contracts()
     check_band_rejects()
     check_hgemm_memory_options()
     check_skinny_rejects()

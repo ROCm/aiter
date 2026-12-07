@@ -39,6 +39,10 @@ from .tensor_shim import (
 GEMM_A16W16_DTYPE_FP32 = 1
 GEMM_A16W16_DTYPE_BF16 = 2
 GEMM_A16W16_DTYPE_FP16 = 3
+# Element offset of a masked K-tail load: its byte offset stays a positive i32
+# and exceeds the record bound of any operand the K-tail path accepts.
+_K_TAIL_OOB_ELEMS = 0x3FFFFFF8
+_K_TAIL_MAX_OPERAND_BYTES = 2 * _K_TAIL_OOB_ELEMS
 
 
 @fx.struct
@@ -61,6 +65,8 @@ class GemmA16W16Gfx950Param:
     a_is_transposed: fx.Constexpr[bool]
     b_is_transposed: fx.Constexpr[bool]
     has_bias: fx.Constexpr[bool]
+    # K not a multiple of block_k (full-tile kernel): loads past K read zeros
+    k_tail: fx.Constexpr[bool]
     mma_m: fx.Constexpr[int]
     mma_n: fx.Constexpr[int]
     mma_k: fx.Constexpr[int]
@@ -100,6 +106,8 @@ class AsyncLoadTile:
     k_tile: Any
     non_temporal: bool = False
     bpreshuffle: bool = False
+    # with param.k_tail: K extent; loads past it read zeros (bounded buffer)
+    k_bound: Any = None
 
 
 def make_gemm_a16w16_gfx950_param(
@@ -118,6 +126,7 @@ def make_gemm_a16w16_gfx950_param(
     a_is_transposed: bool = False,
     b_is_transposed: bool = True,
     has_bias: bool = False,
+    k_tail: bool = False,
     mma_m: int = 16,
     mma_n: int = 16,
     mma_k: int = 32,
@@ -129,6 +138,8 @@ def make_gemm_a16w16_gfx950_param(
         raise ValueError("AITER preshuffle requires transposed BF16 B")
     if bpreshuffle and (use_half_tile_interleaved or split_k != 1 or k_waves != 1):
         raise ValueError("AITER preshuffle currently requires unsplit full-tile GEMM")
+    if k_tail and (use_half_tile_interleaved or bpreshuffle):
+        raise ValueError("K tails need the unshuffled full-tile kernel")
     if in_dtype_id not in (GEMM_A16W16_DTYPE_BF16, GEMM_A16W16_DTYPE_FP16):
         raise ValueError(f"unsupported in_dtype_id={in_dtype_id}")
     if out_dtype_id not in (in_dtype_id, GEMM_A16W16_DTYPE_FP32):
@@ -305,6 +316,7 @@ def make_gemm_a16w16_gfx950_param(
         a_is_transposed=a_is_transposed,
         b_is_transposed=b_is_transposed,
         has_bias=has_bias,
+        k_tail=k_tail,
         async_load_bytes=GFX950_DMA_BYTES,
         in_data_bytes=in_dbytes,
         out_data_bytes=out_dbytes,
@@ -335,6 +347,7 @@ def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
     name += "_bnt" if param.b_non_temporal else ""
     name += "_bshuffle" if param.bpreshuffle else ""
     name += f"_bias{int(param.has_bias)}"
+    name += "_kt" if param.k_tail else ""
     a_layout = "t" if param.a_is_transposed else "n"
     b_layout = "t" if param.b_is_transposed else "n"
     name += f"_l{a_layout}{b_layout}"
@@ -468,6 +481,13 @@ def async_load_to_lds(
                 + col % 32 // 8 * 128
                 + row % 16 * 8
                 + col % 8
+            )
+        if const_expr(param.k_tail):
+            # A vector never straddles K (k-major vectors run along M/N, and a
+            # K-contiguous K is a multiple of the vector), so pointing a lane
+            # past the buffer's record bound zero-fills its whole LDS slot.
+            global_offset = (global_k_idx < tile.k_bound).select(
+                global_offset, fx.Int32(_K_TAIL_OOB_ELEMS)
             )
         src = fx.make_view(tile.src_base + global_offset, g2s_copy_layout)
         dst = fx.make_view(lds_ptr, g2s_copy_layout)
@@ -615,7 +635,18 @@ def gemm_a16w16_gfx950_kernel(
     ks_end = ks_begin + working_k
     ks_end = (ks_end < k).select(ks_end, k)
     k_tiles = (ks_end - ks_begin) // block_k
-    if working_k % block_k != 0:
+    if const_expr(param.k_tail):
+        # Whole K tiles split as evenly as the balanced FT splits below; the
+        # last tile runs past K and its loads there read zeros.
+        tail_tiles = (k + block_k - 1) // block_k
+        tail_per_split = tail_tiles // split_k
+        tail_extra = tail_tiles % split_k
+        tail_prefix = (ks_idx < tail_extra).select(ks_idx, tail_extra)
+        ks_begin = (ks_idx * tail_per_split + tail_prefix) * block_k
+        k_tiles = tail_per_split + (ks_idx < tail_extra).select(
+            fx.Int32(1), fx.Int32(0)
+        )
+    elif working_k % block_k != 0:
         # Previously unsupported FT splits distribute whole K tiles. Preserve
         # the existing partition boundaries for every already-valid config.
         total_tiles = k // block_k
@@ -646,8 +677,9 @@ def gemm_a16w16_gfx950_kernel(
     smem_b = storage.ab.b.peek().ptr
     smem_c = storage.c.peek().ptr
 
-    a_buf = fx.rocdl.make_buffer_tensor(a, max_size=True)
-    b_buf = fx.rocdl.make_buffer_tensor(b, max_size=True)
+    # K-tail loads past K need the hardware bound of the operand's footprint
+    a_buf = fx.rocdl.make_buffer_tensor(a, max_size=not param.k_tail)
+    b_buf = fx.rocdl.make_buffer_tensor(b, max_size=not param.k_tail)
     out_buf = fx.rocdl.make_buffer_tensor(out, max_size=True)
     if const_expr(param.has_bias):
         bias_buf = fx.rocdl.make_buffer_tensor(bias, max_size=True)
@@ -749,6 +781,7 @@ def gemm_a16w16_gfx950_kernel(
                 global_outer_offset=block_m_offset,
                 leading_stride=a_leading_stride,
                 k_tile=k_tile,
+                k_bound=k,
             ),
             context=ab_load_context,
             load_iters=ldg_a_iters,
@@ -771,6 +804,7 @@ def gemm_a16w16_gfx950_kernel(
                 global_outer_offset=block_n_offset,
                 leading_stride=b_leading_stride,
                 k_tile=k_tile,
+                k_bound=k,
             ),
             context=ab_load_context,
             load_iters=ldg_b_iters,
@@ -1522,6 +1556,8 @@ def make_gemm_a16w16_param_and_validate(m, n, k, kwargs):
         return None
     if result.b_is_transposed and k % async_load_vec_size != 0:
         return None
+    if result.k_tail and not result.a_is_transposed and k % async_load_vec_size:
+        return None
     num_pid_m = (m + result.block_m - 1) // result.block_m
     num_pid_n = (n + result.block_n - 1) // result.block_n
     if split_k > 1:
@@ -1539,6 +1575,13 @@ def assert_no_k_tail(k: int, kwargs: dict):
     block_k = kwargs["block_k"]
     stages = kwargs["stages"]
     use_half_tile_interleaved = kwargs["use_half_tile_interleaved"]
+    if kwargs.get("k_tail", False):
+        assert (
+            k + block_k - 1
+        ) // block_k // split_k >= stages - 1, (
+            "K-tail splits need at least stages-1 tiles per partition"
+        )
+        return
     async_load_vec_size = GFX950_DMA_BYTES // 2
     working_k = (k + split_k - 1) // split_k
     working_k = (
@@ -1627,6 +1670,10 @@ def gemm_a16w16(
     Inputs that violate the selected layout or DMA alignment are rejected.
     Set ``user_kwargs["split_k"]`` above 1 to atomically reduce K partitions.
     Set ``user_kwargs["k_waves"]`` above 1 for full-tile workgroup-local slice-K.
+    Set ``user_kwargs["k_tail"]`` to run a K that is not a multiple of
+    ``block_k`` on the full-tile kernel (no preshuffle): loads past K read
+    zeros. Without it such a K is rejected, as before. A K-contiguous operand
+    still needs K to be a multiple of 8.
     ``out_dtype`` may be the input dtype or ``torch.float32``.
     """
     if stream is None:
@@ -1739,6 +1786,11 @@ def gemm_a16w16(
         GEMM_A16W16_DTYPE_FP32 if out.dtype is torch.float32 else kwargs["in_dtype_id"]
     )
     kwargs["has_bias"] = bias is not None
+    if kwargs.get("k_tail", False):
+        # the masked loads rely on the bounded buffer of each operand
+        for t in (a, b):
+            footprint = (t.shape[0] - 1) * t.stride(0) + (t.shape[1] - 1) * t.stride(1)
+            assert (footprint + 1) * t.element_size() <= _K_TAIL_MAX_OPERAND_BYTES
     split_k = kwargs["split_k"]
     assert_no_k_tail(k, kwargs)
 
