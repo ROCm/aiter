@@ -293,8 +293,14 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
             try:
                 for field in ("cu_num", "token", "topk"):
                     _int(row.get(field))
-            except ValueError:
-                continue  # a cell that is no number: no lookup finds the row
+            except (ValueError, OverflowError):
+                # No lookup finds the row.
+                print(
+                    f"[aiter] FlyDSL MoE replay: {csv_path}: skipping a row "
+                    f"whose {field} is {row.get(field)!r}, no number",
+                    flush=True,
+                )
+                continue
             if not _reaches_flydsl(row):
                 continue
             # The runtime picks these grouped rows only under a caller's expert

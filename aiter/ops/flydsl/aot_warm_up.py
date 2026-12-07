@@ -63,7 +63,7 @@ naming its model's tables: the lookups of a table warmed up so start no
 replay of their own.
 
 A tuned fused-MoE lookup warms its shape up the same way
-(``moe_warm_up.warm_up_tuned_shape``; both go through :func:`warm_up_lookup`),
+(``moe_warm_up.warm_up_tuned_shape``; both go through :func:`settle_lookup`),
 but only with ``AITER_FLYDSL_AOT_WARM_UP=1``: a build prebuilds the MoE
 tables. ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`` turns the lookups' warm-up off,
 GEMM and MoE, and leaves the modules' on.
@@ -149,7 +149,7 @@ SKIPPED = "skipped"
 _outcomes: dict = {}
 # The same for a tuned shape: (module, table, cells) -> outcome.
 _shapes: dict = {}
-# The lookups whose warm-up is settled for this process (``warm_up_lookup``):
+# The lookups whose warm-up is settled for this process (``settle_lookup``):
 # (module, table, gfx, cu_num, cells).
 _lookups: set = set()
 # Tables a lookup's warm-up raised for: each is reported once.
@@ -325,9 +325,7 @@ def warm_up_shape(module_name: str, csv_path: str, **cells) -> str | None:
         return outcome
 
 
-def warm_up_lookup(
-    module_name, tuned_file, gfx, cu_num, cells, has_jobs, opt_in=False
-) -> bool:
+def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool:
     """:func:`warm_up_shape` as a tuned-table lookup calls it, at every size
     it looks up: a settled lookup returns at once, and nothing here raises
     into one. ``tuned_file`` is the table's path, or a function that names it
@@ -339,25 +337,13 @@ def warm_up_lookup(
     cu_num, cells)`` says whether the replay would select a job: a process
     is not started to build nothing.
 
-    On unless ``AITER_FLYDSL_AOT_WARM_UP=0`` or
-    ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`` (the tuned GEMM tables, which no
-    build prebuilds); with ``opt_in``, only with ``AITER_FLYDSL_AOT_WARM_UP=1``
-    as well (the MoE tables, which a build prebuilds). Returns whether the
-    lookup is settled for this process (a caller that keeps its own record
-    need not ask again): not while the warm-up is off, which a tuner may
-    turn on again."""
-    switch = os.environ.get(ENV, "").strip()
-    if (switch != "1") if opt_in else (switch == "0"):
-        return False
-    if os.environ.get(SHAPES_ENV, "").strip() == "0":
-        return False
-    return settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs)
-
-
-def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool:
-    """:func:`warm_up_lookup` for a caller that has read the two switches
-    itself, which a settled lookup then does not read twice (the GEMM
-    lookups, which read them before they import this module)."""
+    The caller reads the switches first: the GEMM lookups are on unless
+    ``AITER_FLYDSL_AOT_WARM_UP=0`` or ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``
+    (no build prebuilds their tables), the MoE ones only with
+    ``AITER_FLYDSL_AOT_WARM_UP=1`` (a build prebuilds theirs). Returns whether
+    the lookup is settled for this process (a caller that keeps its own
+    record need not ask again): not while the warm-up is off, which a tuner
+    may turn on again."""
     if callable(tuned_file):
         if not shapes_enabled():
             return False

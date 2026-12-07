@@ -112,17 +112,8 @@ def _has_shape_jobs(tuned_file: str, arch: str, cu_num: int, cells: dict) -> boo
 # The variables that turn the warm-up of a tuned shape off, read before
 # anything else: a lookup must not import FlyDSL to find that out.
 _WARM_UP_SWITCHES = ("AITER_FLYDSL_AOT_WARM_UP", "AITER_FLYDSL_AOT_WARM_UP_SHAPES")
-# Whether aiter's FlyDSL ops could not be imported: no shape is warmed up.
-_NO_WARM_UP: list = []
-# ``aiter.ops.flydsl.aot_warm_up``, once it is imported.
-_AOT_WARM_UP: list = []
-
-
-def _import_warm_up():
-    from .flydsl import aot_warm_up
-
-    _AOT_WARM_UP.append(aot_warm_up)
-    return aot_warm_up
+# Tuned files whose warm-up could not start: reported once, not at every shape.
+_WARM_UP_ERRORS: set = set()
 
 
 def warm_up_tuned_shape(
@@ -151,24 +142,20 @@ def warm_up_tuned_shape(
     for switch in _WARM_UP_SWITCHES:
         if os.environ.get(switch, "").strip() == "0":
             return False
-    if _NO_WARM_UP:
-        return True
     try:
-        # Kept: the lookups ask at every M, and an import statement is most
-        # of what a settled shape would cost.
-        aot_warm_up = _AOT_WARM_UP[0] if _AOT_WARM_UP else _import_warm_up()
+        from .flydsl import aot_warm_up
     except ImportError as error:
         # No FlyDSL (it is optional on some installs): no kernel to warm up,
         # and nothing to tell at every table of another backend.
-        _NO_WARM_UP.append(error)
         logger.debug(f"FlyDSL AOT warm-up of tuned GEMM shapes is off: {error}")
         return True
     except Exception as error:  # noqa: BLE001  a lookup goes on without it
-        _NO_WARM_UP.append(error)
-        logger.warning(
-            f"FlyDSL AOT warm-up of tuned GEMM shapes skipped: "
-            f"{type(error).__name__}: {error}"
-        )
+        if tuned_file not in _WARM_UP_ERRORS:
+            _WARM_UP_ERRORS.add(tuned_file)
+            logger.warning(
+                f"FlyDSL AOT warm-up of the shapes of {tuned_file} skipped: "
+                f"{type(error).__name__}: {error}"
+            )
         return True
     return aot_warm_up.settle_lookup(
         "aiter.aot.flydsl.gemm",

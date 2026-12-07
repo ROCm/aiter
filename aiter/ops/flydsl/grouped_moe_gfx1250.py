@@ -248,7 +248,7 @@ def _find_grouped_config(
     }
     # With AITER_FLYDSL_AOT_WARM_UP=1, the first lookup of a shape builds the
     # FlyDSL AOT entries of its tuned rows (every token count).
-    for path in str(_grouped_config_path()).split(os.pathsep):
+    for path in filter(None, str(_grouped_config_path()).split(os.pathsep)):
         warm_up_tuned_shape(
             path,
             keys["gfx"],

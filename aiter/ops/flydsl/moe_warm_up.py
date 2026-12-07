@@ -15,7 +15,7 @@ def warm_up_tuned_shape(tuned_file, gfx=None, cu_num=None, **cells) -> None:
     """With ``AITER_FLYDSL_AOT_WARM_UP=1`` (and not
     ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``), build the FlyDSL AOT entries of
     the shape a tuned fused-MoE lookup asks for, the first time this process
-    looks it up (``aot_warm_up.warm_up_lookup``, which says what
+    looks it up (``aot_warm_up.settle_lookup``, which says what
     ``tuned_file``, ``gfx`` and ``cu_num`` are): the rows of the table with
     ``cells`` (``aiter.aot.flydsl.moe._SHAPE_CELLS``: ``model_dim``,
     ``inter_dim``, ``expert``, ``topk``, ...), at every tuned token count and
@@ -24,14 +24,18 @@ def warm_up_tuned_shape(tuned_file, gfx=None, cu_num=None, **cells) -> None:
     table's other shapes: by default the runtime reads the merged table of
     every model. A shape with no FlyDSL row for the device has no replay: its
     launches build what they miss."""
+    # Opt-in, unlike the GEMM lookups: a build prebuilds the MoE tables.
+    if os.environ.get(aot_warm_up.ENV, "").strip() != "1":
+        return
+    if os.environ.get(aot_warm_up.SHAPES_ENV, "").strip() == "0":
+        return
     for name in _FLAGS:
         # As the replay compares them: a lookup that passes 1 for True asks
         # for the same shape.
         if isinstance(cells.get(name), int):
             cells[name] = bool(cells[name])
-    # Opt-in, unlike the GEMM lookups: a build prebuilds the MoE tables.
-    aot_warm_up.warm_up_lookup(
-        "aiter.aot.flydsl.moe", tuned_file, gfx, cu_num, cells, _has_jobs, opt_in=True
+    aot_warm_up.settle_lookup(
+        "aiter.aot.flydsl.moe", tuned_file, gfx, cu_num, cells, _has_jobs
     )
 
 

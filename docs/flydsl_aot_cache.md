@@ -336,7 +336,7 @@ warm-up. What differs:
 this one is off by default: with `AITER_FLYDSL_AOT_WARM_UP=1` (and not
 `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`), the first lookup also warms the shape a
 fused-MoE lookup asks for (`moe_warm_up.warm_up_tuned_shape`; it and the GEMM
-lookups share `aot_warm_up.warm_up_lookup`), with the MoE replay of its rows:
+lookups share `aot_warm_up.settle_lookup`), with the MoE replay of its rows:
 
 ```
 python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-num <cu> --only model_dim=<D> inter_dim=<I> expert=<E> topk=<K> ...
