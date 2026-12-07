@@ -370,12 +370,14 @@ def _dispatch_worker(rank, init_method):
         # MXFP8: the bytes of the route's AR + RMSNorm, then per_1x32_mx_quant_hip.
         # One Lamport launch wherever Lamport runs (6144 x 1 / 128; 7168: split sends;
         # 6144 x 192 and x 512: 4 and 8 packs a thread; 1024 x 4096: a power-of-2
-        # hidden at the 8 MiB cap; 2880: a row that is not whole waves of packs); one
-        # Gluon launch where it cannot (12288: a row above one 1024-thread block).
+        # hidden at the 8 MiB cap; 2880: a row that is not whole waves of packs, up
+        # to the 1280 KiB of the TP4 one-shot); one Gluon launch where it cannot
+        # (12288: a row above one 1024-thread block) or is slower (2880 x 256).
         ca = tp.device_communicator.ca_comm
         for tokens, hidden, gluon in (
             (1, 2880, False),
             (168, 2880, False),
+            (256, 2880, True),
             (1, 12288, True),
             (1, PT_HIDDEN, False),
             (64, 7168, False),
