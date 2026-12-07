@@ -60,16 +60,18 @@ FP16-normal down to ``2**-(14 + P_SHIFT)`` of a head's running maximum. The
 error vs FP32 is below v2's.
 
 ``quant_mx``: o_proj's MXFP8 input instead of the BF16 rows, as v2 writes it
-(``op_mxfp8``, one KV head): a wave holds each of its rows' 16 heads x 128 dims,
-so a 32-dim group lies on a lane and its ``lane ^ 16`` partner and needs no LDS;
+(``op_mxfp8``): a wave holds each of its rows' 16 heads x 128 dims, so a
+32-dim group lies on a lane and its ``lane ^ 16`` partner and needs no LDS;
 rows past ``rows`` up to ``quant_rows`` (a padded token bucket) get FP8 zeros
-and unit scales. Small grids (under about 1536 v3 CTAs on MI455X) run faster
+and unit scales, row ``r`` of KV head ``h`` at ``r * kv_heads + h`` as the
+real rows. Small grids (under about 1536 v3 CTAs on MI455X) run faster
 on v2 at ``tile_rows`` 2; the caller routes them.
 
 ``dbg`` (benchmark decomposition only): 1 the walk and its DMA without math,
 2 prologue and epilogue only, 3 the math without DMA (barriers kept).
 """
 
+import math
 import numbers
 
 import flydsl.compiler as flyc
@@ -837,9 +839,10 @@ def compile_pa_sparse_prefill_nvfp4_v3(
       in bytes (a multiple of 16), ``pages`` the cache's page count;
     * the compacted int32 page table (``table_stride`` entries a row) and lengths;
     * ``rows``, the tokens a KV head;
-    * with ``quant_mx`` (one KV head), the FP8 values and E8M0 scales and
-      ``quant_rows`` (``rows`` plus the padded bucket rows); null pointers
-      otherwise.
+    * with ``quant_mx``, the FP8 values and E8M0 scales, ``[quant_rows *
+      kv_heads, 16, 128]`` and ``[quant_rows * kv_heads, 64]`` bytes with row
+      ``r * kv_heads + h``, and ``quant_rows`` (``rows`` plus the padded bucket
+      rows, tokens a KV head as ``rows``); null pointers otherwise.
 
     The grid is ``(ceil(rows / tile_rows), kv_heads)``, over ``max(rows,
     quant_rows)`` rows with ``quant_mx``.
@@ -869,6 +872,10 @@ def compile_pa_sparse_prefill_nvfp4_v3(
     # DMA must be issued two pages ahead, i.e. a CTA ring of 3.
     early_v = nb_a == 3
     scale, quant_mx = float(softmax_scale), bool(quant_mx)
+    # With 0 or a negative scale, a row with a partial last page comes out NaN
+    # (as in v2).
+    if not (math.isfinite(scale) and scale > 0):
+        raise ValueError("softmax_scale must be positive and finite")
     key = (tq, nb_a, nb_b, share_min, scale, waves_per_eu, dbg, tdm_fold)
     key += (quant_mx,)
     if key in _CACHE:
@@ -1013,7 +1020,8 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         e_live = (tid < entries) & (g_row < rows)
         e_seq = e_live.select(g_row * kv_heads + kvh, fx.Int32(0))
         e_ctx = fx.Int32(context_i32[e_seq])
-        e_page = fx.Int32(table_i32[e_seq * table_stride + e_slot])
+        # 64-bit: rows * kv_heads * table_stride may pass 2**31 entries.
+        e_page = fx.Int32(table_i32[fx.Int64(e_seq) * table_stride + e_slot])
         # The query rows of tile rows w * rpw .. load with the tables (see
         # load_q's callers below).
         q_fixed = load_q([warp * rpw + r for r in range_constexpr(rpw)])
@@ -1025,7 +1033,7 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         p_row = (tile + PREFETCH_TILES) * tq + e_row
         p_seq = (e_live & (p_row < rows)).select(p_row * kv_heads + kvh, e_seq)
         for p_ptr in (
-            fx.add_offset(table_i32, p_seq * table_stride + e_slot),
+            fx.add_offset(table_i32, fx.Int64(p_seq) * table_stride + e_slot),
             fx.add_offset(context_i32, p_seq),
         ):
             fx.rocdl.global_prefetch(
@@ -2369,11 +2377,11 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                     offsets.append(fx.Int64(seq) * (GROUP * HEAD_DIM) + mx_off + b * 16)
                 groups.store(values, offsets, (16,), WAVE)
 
-        def pad_row(row):
-            """A padded bucket row (one wave): FP8 zeros, unit scales."""
+        def pad_row(seq):
+            """Padded bucket row ``seq`` (one wave): FP8 zeros, unit scales."""
             codes = fx.add_offset(
                 fx.recast_iter(fx.Int8, quantized_output),
-                fx.Int64(row) * (GROUP * HEAD_DIM) + lane_e * 16,
+                fx.Int64(seq) * (GROUP * HEAD_DIM) + lane_e * 16,
             )
             for j in range_constexpr(GROUP * HEAD_DIM // (WAVE * 16)):
                 fx.ptr_store(
@@ -2385,7 +2393,7 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 )
             sc = fx.recast_iter(fx.Int8, output_scale)
             for j in range_constexpr(GROUP * HEAD_DIM // 32 // WAVE):
-                sc[fx.Int64(row) * (GROUP * HEAD_DIM // 32) + j * WAVE + lane_e] = (
+                sc[fx.Int64(seq) * (GROUP * HEAD_DIM // 32) + j * WAVE + lane_e] = (
                     fx.Int32(E8M0_ONE).to(fx.Int8)
                 )
 
@@ -2400,7 +2408,7 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 if row < rows:
                     mx_row(row * kv_heads + kvh, inv, final[r * 10 + 2 : r * 10 + 10])
                 elif row < quant_rows:
-                    pad_row(row)
+                    pad_row(row * kv_heads + kvh)
             elif row < rows:
                 seq = row * kv_heads + kvh
                 for b in range_constexpr(8):
