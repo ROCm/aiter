@@ -141,7 +141,7 @@ SWIGLU_LIMIT = 10.0
 # workers replay the same job instead, each building its share
 # (``aot_cache.build_share``); ``AITER_MEGA_MOE_AOT_SHARES`` names another
 # count. A share also pays the host code (some seconds), so more would idle.
-MAX_SHARES = 16
+MAX_SHARES = 64
 SHARES_ENV = "AITER_MEGA_MOE_AOT_SHARES"
 
 
