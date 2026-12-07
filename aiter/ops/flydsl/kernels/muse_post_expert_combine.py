@@ -10,9 +10,15 @@ from flydsl.expr import math as fmath
 from .muse_residual_gate import _tdm_move_row
 
 _TOP_K = 8
-_WAVE_SIZE = 32
-_BLOCK_SIZE = _TOP_K * _WAVE_SIZE
 _VECTOR_WIDTH = 8
+_SWIZZLE_GROUP = 128
+_SWIZZLE_WAYS = 8
+
+
+def _wave_inverse_rms(sumsq, width, eps, wave_size):
+    for offset in range(wave_size.bit_length() - 1):
+        sumsq = sumsq + sumsq.shuffle_xor((wave_size // 2) >> offset, wave_size)
+    return fmath.rsqrt(sumsq * (1.0 / width) + eps)
 
 
 @flyc.kernel
@@ -23,6 +29,8 @@ def _muse_post_expert_combine(
     output: fx.Tensor,
     width: fx.Constexpr[int],
     eps: fx.Constexpr[float],
+    wave_size: fx.Constexpr[int],
+    use_tdm: fx.Constexpr[bool],
 ):
     @fx.struct
     class Scratch:
@@ -33,36 +41,40 @@ def _muse_post_expert_combine(
     state = allocator.allocate(Scratch).peek()
     shared, inv = state.rows.ptr, state.inverse_rms.ptr
     token, tid = fx.block_idx.x, fx.thread_idx.x
-    slot, lane = tid // _WAVE_SIZE, tid % _WAVE_SIZE
+    slot, lane = tid // wave_size, tid % wave_size
+    block_size = _TOP_K * wave_size
     scores = scores + fx.Int64(token) * _TOP_K
     bf16_vector = fx.Vector.make_type(_VECTOR_WIDTH, fx.BFloat16)
 
-    _tdm_move_row(slots, shared, token, _TOP_K * width, _TOP_K, False)
-    fx.rocdl.s_wait_tensorcnt(0)
-    fx.barrier()
+    if fx.const_expr(use_tdm):
+        _tdm_move_row(slots, shared, token, _TOP_K * width, _TOP_K, False)
+        fx.rocdl.s_wait_tensorcnt(0)
+        fx.barrier()
+        source, destination = shared, shared
+    else:
+        source = fx.get_iter(slots) + fx.Int64(token) * (_TOP_K * width)
+        destination = fx.get_iter(output) + fx.Int64(token) * width
 
     # One wave scales and reduces each expert slot. The scaled values stay in LDS.
     sumsq = fx.Float32(0.0)
-    for chunk in fx.range_constexpr(width // (_WAVE_SIZE * _VECTOR_WIDTH)):
-        col = (lane + chunk * _WAVE_SIZE) * _VECTOR_WIDTH
-        ptr = shared + slot * width + col
-        value = fx.ptr_load(ptr, bf16_vector).to(fx.Float32)
+    for chunk in fx.range_constexpr(width // (wave_size * _VECTOR_WIDTH)):
+        col = (lane + chunk * wave_size) * _VECTOR_WIDTH
+        offset = slot * width + col
+        value = fx.ptr_load(source + offset, bf16_vector).to(fx.Float32)
         weight = fx.ptr_load(gamma + col, bf16_vector).to(fx.Float32)
         bf16 = (value * weight).to(fx.BFloat16)
-        fx.ptr_store(bf16.ir_value(), ptr)
+        fx.ptr_store(bf16.ir_value(), shared + offset)
         scaled = bf16.to(fx.Float32)
         sumsq = sumsq + (scaled * scaled).reduce(fx.ReductionOp.ADD)
 
-    for offset in fx.range_constexpr(5):
-        sumsq = sumsq + sumsq.shuffle_xor((_WAVE_SIZE // 2) >> offset, _WAVE_SIZE)
-    inverse = fmath.rsqrt(sumsq * (1.0 / width) + eps)
+    inverse = _wave_inverse_rms(sumsq, width, eps, wave_size)
     if lane == 0:
         fx.ptr_store(inverse.ir_value(), inv + slot)
     fx.barrier()
 
     # Preserve the FP32 route weighting and normalization through the final sum.
-    for chunk in fx.range_constexpr(width // (_BLOCK_SIZE * _VECTOR_WIDTH)):
-        col = (tid + chunk * _BLOCK_SIZE) * _VECTOR_WIDTH
+    for chunk in fx.range_constexpr(width // (block_size * _VECTOR_WIDTH)):
+        col = (tid + chunk * block_size) * _VECTOR_WIDTH
         acc = fx.Vector.from_elements([fx.Float32(0.0)] * _VECTOR_WIDTH, fx.Float32)
         for expert in fx.range_constexpr(_TOP_K):
             val = fx.ptr_load(shared + expert * width + col, bf16_vector).to(fx.Float32)
@@ -70,10 +82,96 @@ def _muse_post_expert_combine(
             rrms = fx.ptr_load(inv + expert, fx.Float32.ir_type)
             acc = acc + (val * fx.Float32(score)) * fx.Float32(rrms)
         # A thread owns all reads and the output store for these columns.
-        fx.ptr_store(acc.to(fx.BFloat16).ir_value(), shared + col)
+        fx.ptr_store(acc.to(fx.BFloat16).ir_value(), destination + col)
+    if fx.const_expr(use_tdm):
+        fx.barrier()
+        _tdm_move_row(output, shared, token, width, _TOP_K, True)
+        fx.rocdl.s_wait_tensorcnt(0)
+
+
+@flyc.kernel
+def _muse_post_expert_combine_vmem_staged(
+    slots: fx.Tensor,
+    scores: fx.Pointer,
+    gamma: fx.Pointer,
+    output: fx.Tensor,
+    full_swizzle_tokens: fx.Int32,
+    width: fx.Constexpr[int],
+    eps: fx.Constexpr[float],
+    wave_size: fx.Constexpr[int],
+):
+    half_width = width // 2
+
+    @fx.struct
+    class Scratch:
+        rows: fx.Array[fx.BFloat16, _TOP_K * half_width, 16]
+        coefficients: fx.Array[fx.Float32, _TOP_K, 16]
+
+    state = fx.SharedAllocator().allocate(Scratch).peek()
+    shared, coefficients = state.rows.ptr, state.coefficients.ptr
+    token, tid = fx.block_idx.x, fx.thread_idx.x
+    # Spread consecutive blocks over the token group. Keep a partial final
+    # group in token order so every active block stays within bounds.
+    group_base = token // _SWIZZLE_GROUP * _SWIZZLE_GROUP
+    within_group = token % _SWIZZLE_GROUP
+    swizzled = (
+        group_base
+        + within_group % _SWIZZLE_WAYS * (_SWIZZLE_GROUP // _SWIZZLE_WAYS)
+        + within_group // _SWIZZLE_WAYS
+    )
+    token = (group_base < full_swizzle_tokens).select(swizzled, token)
+    slot, lane = tid // wave_size, tid % wave_size
+    source = fx.get_iter(slots) + fx.Int64(token) * (_TOP_K * width)
+    destination = fx.get_iter(output) + fx.Int64(token) * width
+    scores = scores + fx.Int64(token) * _TOP_K
+    bf16_vector = fx.Vector.make_type(_VECTOR_WIDTH, fx.BFloat16)
+
+    # Stage only 32 KiB of activations in LDS. Keep the second column half in
+    # registers while the waves combine the first half.
+    half_chunks = half_width // (wave_size * _VECTOR_WIDTH)
+    second_half = []
+    sumsq = fx.Float32(0.0)
+    for chunk in fx.range_constexpr(2 * half_chunks):
+        col = (lane + chunk * wave_size) * _VECTOR_WIDTH
+        value = fx.generic_load(
+            source + slot * width + col, count=_VECTOR_WIDTH, nontemporal=True
+        ).to(fx.Float32)
+        weight = fx.ptr_load(gamma + col, bf16_vector).to(fx.Float32)
+        bf16 = (value * weight).to(fx.BFloat16)
+        if fx.const_expr(chunk < half_chunks):
+            fx.ptr_store(bf16.ir_value(), shared + slot * half_width + col)
+        else:
+            second_half.append(bf16)
+        scaled = bf16.to(fx.Float32)
+        sumsq = sumsq + (scaled * scaled).reduce(fx.ReductionOp.ADD)
+
+    inverse = _wave_inverse_rms(sumsq, width, eps, wave_size)
+    if lane == 0:
+        score = fx.Float32(fx.ptr_load(scores + slot, fx.Float32.ir_type))
+        fx.ptr_store((inverse * score).ir_value(), coefficients + slot)
     fx.barrier()
-    _tdm_move_row(output, shared, token, width, _TOP_K, True)
-    fx.rocdl.s_wait_tensorcnt(0)
+
+    output_vector = _VECTOR_WIDTH // 2
+    out_type = fx.Vector.make_type(output_vector, fx.BFloat16)
+    col = tid * output_vector
+    coeffs = [
+        fx.Float32(fx.ptr_load(coefficients + expert, fx.Float32.ir_type))
+        for expert in range(_TOP_K)
+    ]
+    for half in fx.range_constexpr(2):
+        if fx.const_expr(half == 1):
+            fx.barrier()
+            for chunk in fx.range_constexpr(half_chunks):
+                offset = slot * half_width + (lane + chunk * wave_size) * _VECTOR_WIDTH
+                fx.ptr_store(second_half[chunk].ir_value(), shared + offset)
+            fx.barrier()
+        acc = fx.Vector.from_elements([fx.Float32(0.0)] * output_vector, fx.Float32)
+        for expert in fx.range_constexpr(_TOP_K):
+            val = fx.ptr_load(shared + expert * half_width + col, out_type).to(fx.Float32)
+            acc = acc + val * coeffs[expert]
+        fx.ptr_store(
+            acc.to(fx.BFloat16).ir_value(), destination + half * half_width + col
+        )
 
 
 @flyc.jit
@@ -85,8 +183,24 @@ def _launch_post_expert_combine(
     tokens: fx.Int32,
     width: fx.Constexpr[int],
     eps: fx.Constexpr[float],
+    wave_size: fx.Constexpr[int],
+    use_tdm: fx.Constexpr[bool],
     stream: fx.Stream,
+    use_staged_vmem: fx.Constexpr[bool] = False,
 ):
-    _muse_post_expert_combine(slots, scores, gamma, output, width, eps).launch(
-        grid=(tokens, 1, 1), block=(_BLOCK_SIZE, 1, 1), stream=stream
-    )
+    if fx.const_expr(use_staged_vmem):
+        kernel = _muse_post_expert_combine_vmem_staged(
+            slots,
+            scores,
+            gamma,
+            output,
+            tokens // _SWIZZLE_GROUP * _SWIZZLE_GROUP,
+            width,
+            eps,
+            wave_size,
+        )
+    else:
+        kernel = _muse_post_expert_combine(
+            slots, scores, gamma, output, width, eps, wave_size, use_tdm
+        )
+    kernel.launch(grid=(tokens, 1, 1), block=(_TOP_K * wave_size, 1, 1), stream=stream)

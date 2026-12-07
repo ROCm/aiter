@@ -6,13 +6,14 @@ import math
 import flydsl.expr as fx
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from .kernels.muse_post_expert_combine import _TOP_K, _launch_post_expert_combine
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
 _WIDTH = 4096
+_STAGED_MIN_TOKENS = 4096
 
 
 def _post_expert_combine_fake(slots, scores, weight, eps=1e-8):
@@ -26,13 +27,14 @@ def flydsl_muse_post_expert_combine(
     weight: torch.Tensor,
     eps: float = 1e-8,
 ) -> torch.Tensor:
-    """Combine eight Muse Spark expert slots per token on gfx1250.
+    """Combine eight Muse Spark expert slots per token on gfx950 and gfx1250.
 
     Slots are contiguous BF16 [tokens, 8, 4096], scores are contiguous FP32
     [tokens, 8], and the effective BF16 input-scale weight has length 4096.
     The input-scale product rounds to BF16 before RMSNorm. Routing and
     the sum stay in FP32 until the BF16 output. Unowned slots may be zero.
-    The slot buffer must be 128-byte aligned. Warm up before graph capture.
+    The gfx1250 TDM path needs a 128-byte-aligned slot buffer. Warm up before
+    graph capture.
     """
     if slots.ndim != 3 or slots.shape[1:] != (_TOP_K, _WIDTH):
         raise ValueError("slots must have shape [tokens, 8, 4096]")
@@ -61,10 +63,16 @@ def flydsl_muse_post_expert_combine(
     out = _post_expert_combine_fake(slots, scores, weight, eps)
     if tokens == 0:
         return out
-    if get_gfx_runtime() != "gfx1250":
-        raise ValueError("the Muse expert combine requires gfx1250")
-    if slots.data_ptr() % 128:
+    arch = get_gfx_runtime_for_device(slots.device)
+    if arch not in ("gfx950", "gfx1250"):
+        raise ValueError("the Muse expert combine requires gfx950 or gfx1250")
+    use_tdm = arch == "gfx1250"
+    wave_size = 32 if use_tdm else 64
+    if use_tdm and slots.data_ptr() % 128:
         raise ValueError("TDM requires 128-byte-aligned slots")
+    use_staged_vmem = (
+        arch == "gfx950" and tokens >= _STAGED_MIN_TOKENS and slots.data_ptr() % 16 == 0
+    )
     with torch.cuda.device(slots.device):
         _run_compiled(
             _launch_post_expert_combine,
@@ -75,8 +83,13 @@ def flydsl_muse_post_expert_combine(
             tokens,
             _WIDTH,
             eps,
+            wave_size,
+            use_tdm,
             current_stream_arg(slots.device),
-            # The token count is a launch argument, so every count shares a launcher.
-            specialization_key=(slots.device.index, eps),
+            use_staged_vmem,
+            # Token counts share a launcher within each dispatch configuration.
+            specialization_key=(
+                slots.device.index, eps, wave_size, use_tdm, use_staged_vmem
+            ),
         )
     return out

@@ -6,17 +6,23 @@ import math
 import flydsl.expr as fx
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from .kernels.muse_residual_gate import (
     _TDM_BLOCK_SIZE,
     _TDM_SMALL_BLOCK_SIZE,
     _VMEM_BLOCK_SIZE,
+    _VMEM_BLOCK_SIZE_GFX950,
+    _VMEM_ROWS_PER_BLOCK_GFX950,
+    _VMEM_WAVES_PER_ROW_GFX950,
+    _VMEM_WAVE_SIZE_GFX950,
     _launch_tdm,
     _launch_vmem,
 )
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+MUSE_RESIDUAL_GATE_ARCHS = ("gfx950", "gfx1250")
 
 
 def _muse_residual_gate_fake(stream, branch, *args, **kwargs):
@@ -34,9 +40,9 @@ def flydsl_muse_residual_gate_rmsnorm(
     post_weight: torch.Tensor | None = None,
     post_eps: float = 1e-8,
     pre_eps: float = 1e-5,
-    backend: str = "tdm",
+    backend: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fuse the Muse block boundary on gfx1250.
+    """Fuse the Muse block boundary on gfx950 and gfx1250.
 
     Inputs are contiguous on the same device. The FP32 residual stream and raw
     BF16 branch have matching ``[..., 8192]`` shapes. ``alpha`` and ``beta`` are
@@ -45,14 +51,14 @@ def flydsl_muse_residual_gate_rmsnorm(
     The post-norm rounds to BF16 before the FP32 residual gate. The outputs are
     the FP32 residual and its BF16 pre-normalized activation.
 
-    ``tdm`` uses 128-byte-aligned activation rows. ``vmem`` uses vector memory
-    instructions and also accepts contiguous views with unaligned bases.
+    By default, gfx950 uses ``vmem`` and gfx1250 uses ``tdm``. ``tdm`` needs
+    128-byte-aligned activation rows. ``vmem`` also accepts unaligned views.
     Warm up the selected backend and shape before capturing a GPU graph.
     """
     if stream.ndim == 0 or stream.shape != branch.shape or stream.shape[-1] != 8192:
         raise ValueError("stream and branch must have matching [..., 8192] shapes")
-    if backend not in ("tdm", "vmem"):
-        raise ValueError("backend must be 'tdm' or 'vmem'")
+    if backend not in (None, "tdm", "vmem"):
+        raise ValueError("backend must be None, 'tdm', or 'vmem'")
     if any(not math.isfinite(eps) or eps <= 0 for eps in (post_eps, pre_eps)):
         raise ValueError("RMSNorm epsilons must be finite and positive")
     hidden = stream.shape[-1]
@@ -78,8 +84,13 @@ def flydsl_muse_residual_gate_rmsnorm(
         return residual, normalized
     if n_rows > torch.iinfo(torch.int32).max:
         raise ValueError("stream has too many rows for the launch grid")
-    if get_gfx_runtime() != "gfx1250":
-        raise ValueError("the Muse fused residual gate requires gfx1250")
+    arch = get_gfx_runtime_for_device(stream.device)
+    if arch not in MUSE_RESIDUAL_GATE_ARCHS:
+        raise ValueError("the Muse fused residual gate requires gfx950 or gfx1250")
+    if backend is None:
+        backend = "tdm" if arch == "gfx1250" else "vmem"
+    if backend == "tdm" and arch != "gfx1250":
+        raise ValueError("the TDM backend requires gfx1250")
 
     coeff_ptrs = (
         ptr_arg(alpha, fx.Float32),
@@ -114,6 +125,17 @@ def flydsl_muse_residual_gate_rmsnorm(
             )
         else:
             streaming = n_rows >= 1024
+            gfx950_tiled = (
+                arch == "gfx950"
+                and streaming
+                and n_rows % _VMEM_ROWS_PER_BLOCK_GFX950 == 0
+                and all(t.data_ptr() % 16 == 0 for t in (stream, branch))
+            )
+            block_size = _VMEM_BLOCK_SIZE
+            if gfx950_tiled:
+                block_size = _VMEM_WAVE_SIZE_GFX950 * _VMEM_WAVES_PER_ROW_GFX950
+            elif arch == "gfx950":
+                block_size = _VMEM_BLOCK_SIZE_GFX950
             _run_compiled(
                 _launch_vmem,
                 ptr_arg(stream, fx.Float32),
@@ -123,12 +145,13 @@ def flydsl_muse_residual_gate_rmsnorm(
                 ptr_arg(normalized, fx.BFloat16),
                 n_rows,
                 hidden,
-                _VMEM_BLOCK_SIZE,
+                block_size,
                 post_eps,
                 pre_eps,
                 weighted_post,
                 streaming,
                 gpu_stream,
-                specialization_key=(*specialization, streaming),
+                gfx950_tiled,
+                specialization_key=(*specialization, block_size, streaming, gfx950_tiled),
             )
     return residual, normalized

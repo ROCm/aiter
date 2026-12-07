@@ -62,11 +62,12 @@ def test_muse_residual_gate(batch, weighted_post):
         post_weight = (1 + 0.125 * torch.randn(_HIDDEN, device=device)).bfloat16()
     args = stream, branch, alpha, beta, pre_weight
     expect_res, expect_norm, post_norm = run_torch(*args, post_weight)
+    modes = ("tdm", "vmem") if get_gfx_runtime() == "gfx1250" else ("vmem",)
     candidates = {
         name: lambda mode=name: flydsl_muse_residual_gate_rmsnorm(
             *args, post_weight=post_weight, backend=mode
         )
-        for name in ("tdm", "vmem")
+        for name in modes
     }
     candidates["inductor"] = lambda: run_inductor(*args, post_weight)
 
@@ -103,9 +104,16 @@ def test_muse_residual_gate(batch, weighted_post):
 
 
 def test_muse_residual_gate_row_counts():
-    """A new row count reuses the compiled TDM launcher of its block size."""
+    """Row counts share a launcher within each dispatch configuration."""
     from aiter.ops.flydsl import flydsl_muse_residual_gate_rmsnorm
-    from aiter.ops.flydsl.kernels.muse_residual_gate import _launch_tdm
+    from aiter.ops.flydsl.kernels.muse_residual_gate import _launch_tdm, _launch_vmem
+
+    if get_gfx_runtime() == "gfx1250":
+        launcher = _launch_tdm
+        row_counts = ((3, (1, 61)), (131, (65, 1027, 4099)))
+    else:
+        launcher = _launch_vmem
+        row_counts = ((3, (1, 61, 131)), (1024, (1030, 4096)), (1027, (4099,)))
 
     device = torch.device("cuda", torch.cuda.current_device())
     gate = torch.randn(_HIDDEN, dtype=torch.bfloat16, device=device).float() / 0.3
@@ -121,18 +129,17 @@ def test_muse_residual_gate_row_counts():
         for expect, value in zip(run_torch(*args, None), actual):
             error = checkAllclose(expect.float(), value.float(), rtol=2e-2, atol=3.2e-2)
             assert error == 0, f"{batch} rows failed the numeric comparison"
-        return len(_launch_tdm._cf_by_specialization)
+        return len(launcher._cf_by_specialization)
 
-    # Up to 64 rows launch 256 lanes per row, more rows launch 128.
-    for first, others in ((3, (1, 61)), (131, (65, 1027, 4099))):
+    for first, others in row_counts:
         launchers = run(first)
         for batch in others:
             assert run(batch) == launchers, f"{batch} rows built another launcher"
 
 
 def main():
-    if get_gfx_runtime() != "gfx1250":
-        aiter.logger.warning("Muse's fused residual gate requires gfx1250")
+    if get_gfx_runtime() not in ("gfx950", "gfx1250"):
+        aiter.logger.warning("Muse's fused residual gate requires gfx950 or gfx1250")
         return
     parser = argparse.ArgumentParser(description="Benchmark the Muse residual gate")
     parser.add_argument("-b", "--batch", type=int, nargs="+", default=[64, 2048, 16384])

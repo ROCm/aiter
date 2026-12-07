@@ -59,11 +59,12 @@ def test_muse_post_expert_combine(tokens):
 
 
 def test_muse_post_expert_combine_token_counts():
-    """A new token count reuses the compiled launcher."""
+    """Token counts reuse a launcher within each dispatch configuration."""
     from aiter.ops.flydsl import flydsl_muse_post_expert_combine
     from aiter.ops.flydsl.kernels.muse_post_expert_combine import (
         _launch_post_expert_combine,
     )
+    from aiter.ops.flydsl.muse_post_expert_combine import _STAGED_MIN_TOKENS
 
     topk, width = 8, 4096
     device = torch.device("cuda", torch.cuda.current_device())
@@ -80,13 +81,15 @@ def test_muse_post_expert_combine_token_counts():
         return len(_launch_post_expert_combine._cf_by_specialization)
 
     launchers = run(3)
-    for tokens in (1, 61, 1027, 4099):
+    for tokens in (1, 61, 1027, _STAGED_MIN_TOKENS - 1):
         assert run(tokens) == launchers, f"{tokens} tokens built another launcher"
+    large_launchers = run(_STAGED_MIN_TOKENS)
+    assert run(_STAGED_MIN_TOKENS + 3) == large_launchers
 
 
 def main():
-    if get_gfx_runtime() != "gfx1250":
-        aiter.logger.warning("Muse's expert combine requires gfx1250")
+    if get_gfx_runtime() not in ("gfx950", "gfx1250"):
+        aiter.logger.warning("Muse's expert combine requires gfx950 or gfx1250")
         return
     parser = argparse.ArgumentParser(description="Benchmark Muse's post-expert combine")
     parser.add_argument("-b", "--batch", type=int, nargs="+", default=[64, 16384])
