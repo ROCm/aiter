@@ -431,14 +431,16 @@
         "block_k": 512,
         "num_buffers": 2,
         "num_warps": 2,
-        "persistent_iters": 1
+        "persistent_iters": 1,
+        "xcd_swizzle": 8
     },
     "bm16_n1536_k3584_xlarge": {
         "block_n": 256,
         "block_k": 512,
         "num_buffers": 1,
         "num_warps": 4,
-        "persistent_iters": 1
+        "persistent_iters": 1,
+        "xcd_swizzle": 8
     },
     "bm16_n1024_k7168_large": {
         "block_n": 64,
