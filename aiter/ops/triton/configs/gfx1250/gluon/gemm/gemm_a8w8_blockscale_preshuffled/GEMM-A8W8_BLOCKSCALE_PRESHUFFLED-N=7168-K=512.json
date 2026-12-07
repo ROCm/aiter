@@ -2,27 +2,27 @@
     "DEFAULT_FALLBACK": true,
     "M_LEQ_1": {
         "BLOCK_SIZE_M": 16,
-        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_N": 32,
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1,
         "num_warps": 2,
         "NUM_BUFFERS": 4,
-        "waves_per_eu": 2,
+        "waves_per_eu": 6,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
         "kernel_type": "compute_bound"
     },
     "M_LEQ_4": {
         "BLOCK_SIZE_M": 16,
-        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_N": 32,
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1,
         "num_warps": 2,
-        "NUM_BUFFERS": 5,
-        "waves_per_eu": 4,
+        "NUM_BUFFERS": 4,
+        "waves_per_eu": 8,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
-        "kernel_type": "bandwidth_bound"
+        "kernel_type": "compute_bound"
     },
     "M_LEQ_8": {
         "BLOCK_SIZE_M": 16,
@@ -90,11 +90,11 @@
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1,
         "num_warps": 4,
-        "NUM_BUFFERS": 4,
-        "waves_per_eu": 0,
+        "NUM_BUFFERS": 5,
+        "waves_per_eu": 2,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
-        "kernel_type": "compute_bound"
+        "kernel_type": "bandwidth_bound"
     },
     "M_LEQ_512": {
         "BLOCK_SIZE_M": 128,
@@ -114,11 +114,11 @@
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1,
         "num_warps": 4,
-        "NUM_BUFFERS": 4,
-        "waves_per_eu": 2,
+        "NUM_BUFFERS": 2,
+        "waves_per_eu": 8,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
-        "kernel_type": "bandwidth_bound"
+        "kernel_type": "compute_bound"
     },
     "M_LEQ_2048": {
         "BLOCK_SIZE_M": 256,
@@ -150,8 +150,8 @@
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1,
         "num_warps": 4,
-        "NUM_BUFFERS": 3,
-        "waves_per_eu": 2,
+        "NUM_BUFFERS": 2,
+        "waves_per_eu": 6,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
         "kernel_type": "compute_bound"
@@ -162,8 +162,8 @@
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1,
         "num_warps": 4,
-        "NUM_BUFFERS": 3,
-        "waves_per_eu": 2,
+        "NUM_BUFFERS": 2,
+        "waves_per_eu": 6,
         "cache_modifier": null,
         "NUM_KSPLIT": 1,
         "kernel_type": "compute_bound"
