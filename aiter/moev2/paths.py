@@ -5,8 +5,9 @@
 A path claims a subset of `fused_moe` calls through a predicate over the call arguments.
 The legacy entry points ask `route_to_v2(call, entry)` which path, if any, takes a call;
 with no path active this costs one cached boolean check. A claimed call may still be
-handed back: `run` returns `DECLINED` when the plan it resolves needs a kernel family the
-path has not ported, and the legacy code then runs the call as before.
+handed back: `run` returns `DECLINED` when the resolver finds no plan it may run (a tuned
+row naming a kernel family the path has not ported, a ranking region marked legacy, no
+feasible listed structure), and the legacy code then runs the call as before.
 
 Predicates run on every call, including during graph capture: they may read dtypes,
 shapes and Python values, never tensor contents.
@@ -33,7 +34,7 @@ import torch
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from . import envs
-from .dispatch import overrides
+from .dispatch import call_cache, overrides
 
 logger = logging.getLogger("aiter")
 
@@ -69,8 +70,9 @@ DECLINED = _Declined()
 # Where the legacy code consults the paths: "api" at the top of `fused_moe` (before the
 # FHMoE dispatch, with the `fused_moe` parameters; skipped while torch.compile traces),
 # "op" inside the `fused_moe_` custom op (with its parameters: enums as ints, the scatter
-# context flattened), so torch.compile records the same op whichever code runs it.
-ENTRIES = ("api", "op")
+# context flattened), so torch.compile records the same op whichever code runs it;
+# "fhmoe" inside the `fhmoe_` custom op, the same way, for calls with a shared expert.
+ENTRIES = ("api", "op", "fhmoe")
 
 
 @dataclass(frozen=True)
@@ -78,29 +80,37 @@ class Path:
     """One migration path.
 
     `claims(call)` / `run(call)`: `call` maps the parameter names of the path's `entry`
-    function to the call's arguments. `run` returns the output, or `DECLINED`.
+    function to the call's arguments; `route_to_v2` adds `call_cache.SIGNATURE`. `run`
+    returns the output, or `DECLINED`.
     `graduated`: True, or the archs (`get_gfx_runtime()` values) the path runs on by
     default; the default needs a passed GPU gate on that arch.
+    `graduated_claims(call)`: when the path runs by default (AITER_MOEV2 unset), it
+    claims only the calls this also accepts, the formats its gate covered; None for all.
+    A format added to a graduated path stays behind AITER_MOEV2 until its own gate.
     `dispatch_record(args, kwargs)`: for a legacy `get_2stage_cfgs(*args, **kwargs)` key,
     the v2 plan in the legacy snapshot record format, or None if the path does not take
     the key (not claimed, or declined). Used by the CPU differential test; the GPU cases
     of each path are in tests/moe_dispatch/gpu_differential.py.
-    `segments`: the segments the path resolves plans from; the ranking checks use them.
+    `segments`: the segments the path resolves plans from. `takes(problem)`: the
+    `MoeProblem`s the path runs (its segments may accept more). The ranking checks use
+    both.
     `supported_archs`: GPU architectures on which the path can claim calls. An empty set
     means the path does not declare an architecture restriction.
     `why_not(call)`: why `claims` refuses the call, or None; read only under
-    AITER_MOE_EXPLAIN, for the calls no active path claims.
+    AITER_MOE_EXPLAIN, for the calls no active path takes.
     """
 
     name: str
     claims: Callable[[Mapping], bool]
     run: Callable[[Mapping], object]
     graduated: bool | frozenset = False
+    graduated_claims: Callable[[Mapping], bool] | None = None
     dispatch_record: Callable[[tuple, dict], object] | None = None
     entry: str = "api"
     segments: tuple = ()
     supported_archs: frozenset[str] = frozenset()
     why_not: Callable[[Mapping], str | None] | None = None
+    takes: Callable[[object], bool] | None = None
 
     def __post_init__(self):
         if self.entry not in ENTRIES:
@@ -116,7 +126,18 @@ class Path:
 
 
 # Modules that register the built-in paths; imported on first use, not at import time.
-_BUILTIN_MODULES: tuple = ("aiter.moev2.migration.a8w8_pt",)
+_BUILTIN_MODULES: tuple = (
+    "aiter.moev2.migration.a8w8_pt",
+    "aiter.moev2.migration.a16w16",
+    "aiter.moev2.migration.a8w8_ptok",
+    "aiter.moev2.migration.a8w8_blockscale",
+    "aiter.moev2.migration.a4w4",
+    "aiter.moev2.migration.a16w4",
+    "aiter.moev2.migration.a16wi4",
+    "aiter.moev2.migration.a8w4",
+    "aiter.moev2.migration.mxfp8",
+    "aiter.moev2.migration.fhmoe",
+)
 
 _REGISTRY: dict[str, Path] = {}
 _builtin_loaded = False
@@ -183,7 +204,9 @@ def registered():
 
 
 _active: tuple | None = None
-# Bumped by reload(): a selection computed across a reload is returned but not cached.
+_active_entries: frozenset | None = None
+# Bumped by reload(): a selection or route computed across a reload is returned but not
+# cached.
 _generation = 0
 # The last selection logged, and the (path, reason) pairs AITER_MOE_EXPLAIN has logged.
 # The selection's log record carries the attribute SELECTION_RECORD.
@@ -194,7 +217,7 @@ _explained: set = set()
 
 def active() -> tuple:
     """Registered paths selected by AITER_MOEV2, in registration order."""
-    global _active
+    global _active, _active_entries
     selected = _active
     if selected is not None:
         return selected
@@ -203,6 +226,7 @@ def active() -> tuple:
     selected = _select()
     with _lock:
         if generation == _generation:
+            _active_entries = frozenset(p.entry for p in selected)
             _active = selected
     _announce(selected)
     return selected
@@ -270,21 +294,60 @@ def _select() -> tuple:
     return tuple(p for p in registry.values() if p.name in selection)
 
 
-def any_active() -> bool:
-    return bool(active())
+def any_active(entry: str | None = None) -> bool:
+    """Whether a path is active (at `entry`, if given)."""
+    if entry is None:
+        return bool(active())
+    return entry in _entries(active())
 
 
-def route_to_v2(call: Mapping, entry: str = "api"):
-    """The active path at `entry` that claims this call, or None for the legacy code."""
+_ROUTES = call_cache.Store()
+
+
+def route_to_v2(call: dict, entry: str = "api"):
+    """The active path at `entry` that claims this call, or None for the legacy code.
+
+    Cached per call signature (`call_cache`), which it leaves in `call` for the path's
+    `run`."""
+    if entry not in _entries(active()):
+        return None
+    mode = call_cache.mode()
+    key = None if mode == call_cache.OFF else call_cache.signature(call, entry)
+    cached = _ROUTES.get(key)
+    if cached is call_cache.MISS:
+        with _lock:
+            generation = _generation
+        cached = call_cache.Entry(_route(call, entry))
+        with _lock:
+            if generation == _generation:
+                _ROUTES.put(key, cached)
+    elif mode == call_cache.CHECK:
+        call_cache.check(key, "route", cached.path, _route(call, entry))
+    call[call_cache.SIGNATURE] = (mode, key, None if key is None else cached)
+    return cached.path
+
+
+def _entries(selected) -> frozenset:
+    if selected is _active and _active_entries is not None:
+        return _active_entries
+    return frozenset(p.entry for p in selected)
+
+
+def _route(call, entry):
+    by_default = envs.moev2_selection() == "default"
     for path in active():
-        if path.entry == entry and path.claims(call):
-            return path
+        if path.entry != entry or not path.claims(call):
+            continue
+        gate = path.graduated_claims
+        if by_default and gate is not None and not gate(call):
+            continue
+        return path
     if overrides.explain():
-        _explain_unclaimed(call, entry)
+        _explain_unclaimed(call, entry, by_default)
     return None
 
 
-def _explain_unclaimed(call, entry):
+def _explain_unclaimed(call, entry, by_default=False):
     """AITER_MOE_EXPLAIN: log why each active path at `entry` refuses the call, once per
     path and reason."""
     if torch.compiler.is_compiling():
@@ -297,6 +360,9 @@ def _explain_unclaimed(call, entry):
             reason = path.why_not(call)
         except Exception as error:  # noqa: BLE001
             reason = f"why_not raised {type(error).__name__}: {error}"
+        gate = path.graduated_claims
+        if reason is None and by_default and gate is not None and not gate(call):
+            reason = f"a format not graduated yet (set {envs.AITER_MOEV2} to run it)"
         if reason is None:
             continue
         with _lock:
@@ -314,9 +380,11 @@ def _explain_unclaimed(call, entry):
 
 
 def reload():
-    global _active, _generation, _announced
+    global _active, _active_entries, _generation, _announced
     with _lock:
         _active = None
+        _active_entries = None
         _generation += 1
         _announced = None
         _explained.clear()
+        call_cache.clear()

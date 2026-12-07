@@ -1243,6 +1243,11 @@ def gemm_a6w6(
         )
     if float(alpha) != 1.0:
         raise ValueError("gemm_a6w6 currently supports only alpha=1.0.")
+    if M == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup: tuned rows never cover M=0 and a backend may reject it.
+        return torch.empty((0, N), dtype=dtype, device=A.device)
     selected_kernel = _select_gemm_a6w6_kernel(M, N, K, kernelName, device=A.device)
     padM, padN, padK = _ceil(M, _TILE), _ceil(N, _TILE), _ceil(K, _K_TILE)
     out = torch.empty((padM, padN), dtype=dtype, device=A.device)

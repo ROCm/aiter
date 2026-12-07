@@ -17,6 +17,7 @@ from aiter.ops.gemm_op_a6w6 import (
     _default_gemm_a6w6_asm_kernel,
     _select_gemm_a6w6_kernel,
     dequant_mxfp6_torch,
+    gemm_a6w6,
     gemm_a6w6_asm,
     gemm_a6w6_flydsl_out,
     quant_mxfp6_gemm,
@@ -331,6 +332,16 @@ def test_specialized_kernel_rejects_incompatible_physical_shape():
     out = torch.empty((padM, padN), dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="requested physical shape"):
         gemm_a6w6_asm(A, B, A_scale, B_scale, out, padK, SPECIALIZED_SQUARE_KERNEL)
+
+
+def test_a6w6_returns_empty_result_for_m_zero():
+    """M=0 is a legal no-op (#8984): answered before the tuned lookup, not a
+    kernel launch, so it needs no real gfx950 packed data to exercise."""
+    placeholder = torch.empty(0, dtype=torch.uint8)
+    N, K = 256, 128
+    out = gemm_a6w6(placeholder, placeholder, placeholder, placeholder, 0, N, K)
+    assert out.shape == (0, N)
+    assert out.dtype == torch.bfloat16
 
 
 def main() -> int:
