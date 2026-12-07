@@ -560,6 +560,12 @@ GLM_ATOMIC_ROWS = [
         "flydsl_mxmoe_g1_a4w4_128x256x256_xcd2",
         "flydsl_moe2_layout_afp4_wfp4_bf16_t128x128x256_atomic_persist_sbm128",
     ),
+    (  # DeepSeek-V3's, with an explicit stage-2 split (sp102)
+        4096,
+        128,
+        "flydsl_mxmoe_g1_a4w4_128x256x256",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t128x128x128_atomic_sbm128_sp102",
+    ),
 ]
 M3_G1 = "flydsl_mxmoe_g1_a4w4_128x256x256_swiglu_bf16q"
 M3_G2 = "flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x256_reduce_persist_sbm128"
