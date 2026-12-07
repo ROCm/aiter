@@ -384,10 +384,14 @@ def test_fp8_mqa_logits_packed_empty_rows(rows):
 
 def _modes_case(rows, keys, seed):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    q = torch.randn(rows, 32, 128, device="cuda", generator=g).to(e4m3_type)
-    kv = torch.randn(keys, 128, device="cuda", generator=g).to(e4m3_type)
-    scales = torch.rand(keys, device="cuda", generator=g) + 0.5
-    weights = torch.randn(rows, 32, device="cuda", generator=g)
+    q = torch.randn(rows, 32, 128, dtype=torch.float32, device="cuda", generator=g).to(
+        e4m3_type
+    )
+    kv = torch.randn(keys, 128, dtype=torch.float32, device="cuda", generator=g).to(
+        e4m3_type
+    )
+    scales = torch.rand(keys, dtype=torch.float32, device="cuda", generator=g) + 0.5
+    weights = torch.randn(rows, 32, dtype=torch.float32, device="cuda", generator=g)
     starts = torch.randint(0, keys // 2 + 1, (rows,), device="cuda", generator=g)
     span = torch.randint(0, keys + 1, (rows,), device="cuda", generator=g)
     ends = torch.minimum(starts + span, torch.full_like(starts, keys))
@@ -455,7 +459,7 @@ def _check_modes(q, kv, scales, weights, starts, ends, **hint):
     assert torch.equal(clean[inside], dense[inside])
     assert torch.isneginf(clean[~inside]).all()
 
-    out = torch.full((rows, keys), float("nan"), device="cuda")
+    out = torch.full((rows, keys), float("nan"), dtype=torch.float32, device="cuda")
     fp8_mqa_logits(
         q, kv, scales, weights, starts, ends, clean_logits=False, out=out, **hint
     )
@@ -464,7 +468,9 @@ def _check_modes(q, kv, scales, weights, starts, ends, **hint):
     lens = (ends - starts).clamp(min=0).long()
     offsets = torch.zeros_like(lens)
     offsets[1:] = lens.cumsum(0)[:-1]
-    packed = torch.full((int(lens.sum()) + 8,), float("nan"), device="cuda")
+    packed = torch.full(
+        (int(lens.sum()) + 8,), float("nan"), dtype=torch.float32, device="cuda"
+    )
     fp8_mqa_logits(
         q,
         kv,
