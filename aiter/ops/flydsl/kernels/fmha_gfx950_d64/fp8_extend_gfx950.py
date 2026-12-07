@@ -918,13 +918,19 @@ def _launcher(
                     for r in range(16)
                 ]
                 for e in range_constexpr(NE):
-                    buffer_ops.buffer_store(pvals[e], ws_r, rec_off + e * 64)
+                    buffer_ops.buffer_store(
+                        pvals[e], ws_r, rec_off + e * 64, cache_modifier=17
+                    )
                 cptr = fx.inttoptr(
                     fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
                     buf_base_i64(cnt) + fx.Int64(row) * fx.Int64(4),
                 )
-                # release: the partial stores reach the device-coherent level first
-                fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope="agent")
+                # An agent-scope release fence lowers to buffer_wbl2, which writes back
+                # every dirty line in the XCD's L2 (~300us at 128x131072). Instead the
+                # partials are stored write-through (sc0 sc1, cache_modifier=17) and
+                # vmcnt(0) waits for them to complete before the counter atomic, so
+                # only the partials are published.
+                fx.rocdl.s_waitcnt(vmcnt=0)
                 old = fx.atomic_add(
                     cptr,
                     (lane == 0).select(fx.Int32(1), fx.Int32(0)),
