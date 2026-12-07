@@ -25,7 +25,7 @@ from ..prefill_batch_metadata import (
     ChunkGrid,
     build_causal_conv_prefill_metadata,
 )
-from .kernels.gdn_prefill_front import CHUNK_TOKENS, create_gdn_prefill_front_kernel
+from .kernels.gdn.prefill_front import CHUNK_TOKENS, create_gdn_prefill_front_kernel
 from .kernels.tensor_shim import _run_compiled
 
 __all__ = ["CHUNK_TOKENS", "flydsl_gdn_prefill_front", "gdn_prefill_front_supported"]
