@@ -335,21 +335,27 @@ def test_gemm_a8w8_bpreshuffle_rejects_short_weight_k():
         gemm_mod.gemm_a8w8_bpreshuffle(xq, wq, x_scale, w_scale, dtype=torch.bfloat16)
 
 
-@pytest.mark.parametrize("k", [352, 704])
-def test_cktile_rejects_k_off_warp_tile(k):
-    """The untuned CKTile kernel (warp tile 16x16x64) misread the preshuffled
-    weight at K % 64 == 32 (K=352: 99% of C wrong); it must refuse that K.
-    K=704 is a K % 128 tail that stays on the warp tile and is exact."""
-    if get_gfx() not in SUPPORTED_GFX:
-        pytest.skip(f"CKTile bpreshuffle is not built for {get_gfx()}")
+def _fp8_operands(m, n, k):
     torch.manual_seed(0)
-    m, n = 32, 4096
     xq, x_scale = aiter.pertoken_quant(
         torch.randn((m, k), dtype=dtypes.bf16), quant_dtype=dtypes.fp8
     )
     wq, w_scale = aiter.pertoken_quant(
         torch.randn((n, k), dtype=dtypes.bf16), quant_dtype=dtypes.fp8
     )
+    return xq, x_scale, wq, w_scale
+
+
+@pytest.mark.parametrize("k", [352, 704])
+def test_cktile_rejects_k_off_warp_tile(k):
+    """The untuned CKTile kernel (warp tile 16x16x64) misread the preshuffled
+    weight at K % 64 == 32 (K=352: 99% of C wrong); it must refuse that K.
+    K=704 is exact for this 64-wide default only: a warp-tile-128 instance
+    must refuse it (see test_cktile_tune_needs_k_multiple_of_warp_tile_128)."""
+    if get_gfx() not in SUPPORTED_GFX:
+        pytest.skip(f"CKTile bpreshuffle is not built for {get_gfx()}")
+    m, n = 32, 4096
+    xq, x_scale, wq, w_scale = _fp8_operands(m, n, k)
     wq_shuffled = shuffle_weight(wq, layout=(16, 16))
     out = torch.empty((m, n), dtype=dtypes.bf16)
     if k % 64:
@@ -359,6 +365,63 @@ def test_cktile_rejects_k_off_warp_tile(k):
             )
         return
     aiter.gemm_a8w8_bpreshuffle_cktile(xq, wq_shuffled, x_scale, w_scale, out, 0)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    err = checkAllclose(ref.float(), out.float(), rtol=1e-2, atol=1e-2)
+    assert err == 0, err
+
+
+@pytest.mark.parametrize("pad_k_to", [32, 128])
+def test_cktile_pad_k_to_off_warp_tile(monkeypatch, pad_k_to):
+    """The public route to the bug: gemm_a8w8_bpreshuffle runs an untuned
+    weight from shuffle_weight(..., pad_k_to=P) on the default CKTile kernel
+    (warp-tile K 64) at the padded K. P=32 turns K=340 into K=352, where that
+    kernel returned 87-99% of C wrong; it must raise. P=128 gives K=384 and
+    must match the reference over the logical K."""
+    if get_gfx() not in SUPPORTED_GFX:
+        pytest.skip(f"CKTile bpreshuffle is not built for {get_gfx()}")
+    # A tuned row for this shape would move it off the default CKTile kernel.
+    monkeypatch.setattr(
+        gemm_mod, "get_GEMM_config_with_quant_type", lambda *args, **kwargs: None
+    )
+    m, n, k = 32, 4096, 340
+    xq, x_scale, wq, w_scale = _fp8_operands(m, n, k)
+    wq_padded = shuffle_weight(wq, layout=(16, 16), pad_k_to=pad_k_to)
+    if wq_padded.shape[-1] % 64:
+        with pytest.raises(RuntimeError, match="multiple of its warp-tile K"):
+            gemm_mod.gemm_a8w8_bpreshuffle(
+                xq, wq_padded, x_scale, w_scale, dtype=dtypes.bf16
+            )
+        return
+    out = gemm_mod.gemm_a8w8_bpreshuffle(
+        xq, wq_padded, x_scale, w_scale, dtype=dtypes.bf16
+    )
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    err = checkAllclose(ref.float(), out.float(), rtol=1e-2, atol=1e-2)
+    assert err == 0, err
+
+
+@pytest.mark.parametrize("k", [704, 768])
+def test_cktile_tune_needs_k_multiple_of_warp_tile_128(k):
+    """The gfx950 tune candidates and tuned CKTile rows use warp-tile K 128.
+    Tune kernel 0 (128x128x128, warp tile 16x16x128) returned wrong output at
+    K=704, which the 64-wide default runs exact; it must refuse that K.
+    K=768 is exact. The CI selection in __main__ leaves this test out,
+    because it JIT-builds the full CKTile tune module."""
+    if get_gfx() != "gfx950":
+        pytest.skip("tune kernel 0 has warp-tile K 128 only on gfx950")
+    m, n = 32, 4096
+    xq, x_scale, wq, w_scale = _fp8_operands(m, n, k)
+    wq_shuffled = shuffle_weight(wq, layout=(16, 16))
+    out = torch.empty((m, n), dtype=dtypes.bf16)
+    if k % 128:
+        with pytest.raises(RuntimeError, match=r"warp-tile K \(128\)"):
+            aiter.gemm_a8w8_bpreshuffle_cktile_tune(
+                xq, wq_shuffled, x_scale, w_scale, out, 0, 0
+            )
+        return
+    aiter.gemm_a8w8_bpreshuffle_cktile_tune(
+        xq, wq_shuffled, x_scale, w_scale, out, 0, 0
+    )
     ref = run_torch(xq, x_scale, wq, w_scale)
     err = checkAllclose(ref.float(), out.float(), rtol=1e-2, atol=1e-2)
     assert err == 0, err
