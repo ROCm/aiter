@@ -186,7 +186,8 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
 
         @flyc.jit
         def _accum_split(acc, den):
-            if fx.Float32(l_i) > 0.0:
+            # Reject non-finite l too: 0 * inf would turn the row into NaN.
+            if (fx.Float32(l_i) > 0.0) & (fx.Float32(l_i) < float("inf")):
                 w = fx.math.exp2(fx.Float32(m_i - m_max), fastmath="afn").ir_value()
                 wl = w * l_i
                 den = den + wl

@@ -277,10 +277,9 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
         mrow_base = z_total * rows_per_z * dv2
         lrow_base = mrow_base + z_total * rows_per_z
         m_ref = fx.Float32(0.0) - fx.Float32(nsm)
-        if const_expr(traits.CAUSAL and traits.BLOCK_M % traits.GQA_GROUP_SIZE):
-            # A q-block that does not divide BLOCK_N straddles a key tile, so a split may hold only keys past a
-            # row's diagonal. Such a row's skipped high strip keeps floor scores whose P is 2**headroom, not 0;
-            # l = 0 makes the combine drop the row's partial.
+        if const_expr(traits.CAUSAL):
+            # Rows of a q-block straddling a BLOCK_N tile boundary can see no key in the last split; their masked
+            # P is not exactly 0, so force l=0 so combine skips them.
             sees_key = fx.Int32(q_row) + self.delta_i32 >= fx.Int32(
                 self.split_t0 * traits.BLOCK_N
             )
