@@ -6,26 +6,34 @@
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
+from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+    GFX942_LDS_BYTES,
+    a8w4_gfx942_stage1_lds_bytes,
+)
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     get_flydsl_activation_name,
 )
 from aiter.ops.flydsl.moe_kernels import (
+    A8W4_GFX942_QI_MAX_TOKEN,
     flydsl_moe_stage1,
     flydsl_moe_stage2,
     get_flydsl_stage1_kernels,
+    get_flydsl_stage1_kernels_a8w4_gfx942,
     get_flydsl_stage1_kernels_a16w16,
     get_flydsl_stage2_kernels,
     get_flydsl_stage2_kernels_a16w16,
+    is_a8w4_gfx942_kernel,
 )
 from aiter.test_common import cosine_diff_compare
+from aiter.tuning.moe.backends.common import _FLYDSL_TUNED_ACTIVATIONS
 from aiter.tuning.moe.compare import (
     _a16w_sorted_cos,
     run_torch_moe_stage1,
     run_torch_moe_stage2,
 )
-from aiter.tuning.moe.inputs import generate_data_2stages
+from aiter.tuning.moe.inputs import _is_a8w4_g942, generate_data_2stages
 from aiter.tuning.moe.mxfp4_v2_tune_utils import (
     v2_stage1_sorted_ref as _v2_stage1_ref,
 )
@@ -53,8 +61,11 @@ def run_flydsl_stage1_out(
     _out_dtype = kparams["out_dtype"]
     token_num = a1_qt.shape[0]
     inter_dim = w1_qt_shffle_ck.shape[1] // 2
+    # gfx942 a8w4 x is already MXFP8 (moe_sort) or the bf16 x its `_qi` kernels
+    # quantise themselves
+    _g942 = is_a8w4_gfx942_kernel(kparams)
     result = flydsl_moe_stage1(
-        a=a1_qt.to(dtypes.fp8) if q_dtype_a == dtypes.fp8 else a1_qt,
+        a=a1_qt.to(dtypes.fp8) if q_dtype_a == dtypes.fp8 and not _g942 else a1_qt,
         w1=w1_qt_shffle_ck,
         sorted_token_ids=sorted_ids,
         sorted_expert_ids=sorted_expert_ids,
@@ -81,6 +92,8 @@ def run_flydsl_stage1_out(
         xcd_swizzle=kparams.get("xcd_swizzle", 0),
         bias=bias,
         k_wave=kparams.get("k_wave", 1),
+        in_dtype=kparams.get("in_dtype"),
+        x_layout=kparams.get("x_layout"),
     )
     if isinstance(result, tuple):
         out_raw = result[0]
@@ -227,6 +240,9 @@ def gen_flydsl_2stages_task(info, blockMs):
         doweight_stage1,
     ) = info
 
+    if act_type not in _FLYDSL_TUNED_ACTIVATIONS:
+        return tasks_flydsl
+
     # a16w16: bf16 A x bf16 W on the a16w-mix port, the kernel the runtime
     # selects for BF16 QuantType.No when swiglu_limit is active.
     # Arch list matches fused_moe._A16WMIX_BF16_ARCHS: the port's
@@ -258,6 +274,10 @@ def gen_flydsl_2stages_task(info, blockMs):
     a_dtype_str = _a_dtype_map.get(q_dtype_a, "fp8")
     b_dtype_str = "fp8" if q_dtype_w == dtypes.fp8 else "fp4"
     out_dtype_str = "bf16" if dtype == dtypes.bf16 else "f16"
+    g942 = _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w)
+    # the gfx942 a8w4 stage 1 writes the bf16 intermediate, so its stage 2 is the
+    # abf16 (a16w4) kernel
+    s2_a_dtype_str = "bf16" if g942 else a_dtype_str
 
     if is_a16w16:
         b_dtype_str = "bf16"
@@ -272,6 +292,11 @@ def gen_flydsl_2stages_task(info, blockMs):
             for k, v in get_flydsl_stage1_kernels_a16w16(out_dtype_str).items()
         }
         flydsl_s2_kernels = get_flydsl_stage2_kernels_a16w16(out_dtype_str)
+    elif g942:
+        flydsl_s1_kernels = get_flydsl_stage1_kernels_a8w4_gfx942()
+        flydsl_s2_kernels = get_flydsl_stage2_kernels(
+            s2_a_dtype_str, b_dtype_str, out_dtype_str
+        )
     else:
         flydsl_s1_kernels = get_flydsl_stage1_kernels(
             a_dtype_str, b_dtype_str, out_dtype_str
@@ -285,6 +310,24 @@ def gen_flydsl_2stages_task(info, blockMs):
         if blockM not in [16, 32, 64, 128] or not use_g1u1:
             continue
         for kname, kparams in flydsl_s1_kernels.items():
+            if (
+                g942
+                and kparams.get("x_layout") == "bf16"
+                and token > A8W4_GFX942_QI_MAX_TOKEN
+            ):
+                continue  # `_qi` only where no pre-quantised x must be taken
+            if g942 and (
+                a8w4_gfx942_stage1_lds_bytes(
+                    kparams["tile_m"],
+                    kparams["tile_n"],
+                    kparams["tile_k"],
+                    kparams.get("k_wave", 1),
+                    model_dim,
+                    kparams["x_layout"],
+                )
+                > GFX942_LDS_BYTES
+            ):
+                continue  # compile_gemm1_a8w4_gfx942 refuses it at this K
             is_splitk = kparams.get("k_batch", 1) > 1
 
             # Drop k_batch/k_wave splits that do not divide the K axis.
@@ -323,7 +366,10 @@ def gen_flydsl_2stages_task(info, blockMs):
             s1_tile_m = kparams["tile_m"]
             if s1_tile_m != blockM:
                 continue
-            if a_dtype_str == "fp8":
+            if g942:
+                # bf16 output only (no fused requant, no k_batch split).
+                s1_variants = [(kname, kparams, False, False)]
+            elif a_dtype_str == "fp8":
                 fp8_params = {
                     **kparams,
                     "out_dtype": "fp8",
@@ -357,7 +403,7 @@ def gen_flydsl_2stages_task(info, blockMs):
 
             for s1_name, s1_params, is_fp4, is_fp8 in s1_variants:
                 s1_compare_fn = None
-                if is_fp8 or is_fp4 or a_dtype_str in ("fp8", "fp4"):
+                if (is_fp8 or is_fp4 or a_dtype_str in ("fp8", "fp4")) and not g942:
                     # Fused stage1 emits packed mx values; the default
                     # comparison reads fp4x2 as raw bytes (two e2m1 codes
                     # each), which rejects >99% code-identical candidates.
@@ -388,14 +434,14 @@ def gen_flydsl_2stages_task(info, blockMs):
                     ref_args_extra = ref_args_extra + (False, True)
                 s1_ref_func = run_torch_moe_stage1
                 s1_ref_args = ref_args_extra
-                if a_dtype_str == "bf16":
+                if a_dtype_str == "bf16" or g942:
                     # a16w-mix: kernel returns SORTED output; compare against a
                     # SORTED torch ref (sorting done here in the untimed ref, not
                     # in run_flydsl_stage1_out) so the tuned latency is kernel-only.
                     s1_ref_func = run_a16w_stage1_sorted_ref
                     s1_ref_args = (
                         [
-                            "a1_qt",
+                            "a1_qt_mxfp8_deq" if g942 else "a1_qt",
                             "w1_qt",
                             "w2_qt",
                             "topk_weights",
@@ -418,6 +464,11 @@ def gen_flydsl_2stages_task(info, blockMs):
                 s1_ref = None
 
                 a1_key = "a1_qt_fp8_cast" if is_fp8 else "a1_qt"
+                a1_scale_key = "a1_scale_fp4_sort"
+                if g942 and s1_params.get("x_layout") == "bf16":
+                    a1_key, a1_scale_key = "a1_x_bf16", "a1_scale_none"
+                elif g942:
+                    a1_key, a1_scale_key = "a1_qt_mxfp8_ms", "a1_scale_mxfp8_ms"
                 tasks_flydsl.append(
                     (
                         (info, "stage1", s1_name, blockM),
@@ -448,7 +499,7 @@ def gen_flydsl_2stages_task(info, blockMs):
                                 "sorted_weights",
                                 "num_valid_ids",
                                 "w1_scale_aiter",
-                                "a1_scale_fp4_sort",
+                                a1_scale_key,
                                 "bias",
                             ],
                             dtype,
@@ -484,7 +535,7 @@ def gen_flydsl_2stages_task(info, blockMs):
             #  - tile_k must divide inter_dim (K); tile_k=256 on non-256 inter
             #    (e.g. 384) is parsed verbatim by the wrapper -> OOB/wrong out.
             _s2_lds = s2_tile_m * (kparams["tile_k"] * 2 + kparams["tile_n"] * 4)
-            if a_dtype_str == "bf16" and (
+            if s2_a_dtype_str == "bf16" and (
                 s2_tile_m != blockM
                 or _s2_lds > 160 * 1024
                 or inter_dim % kparams["tile_k"] != 0
@@ -504,7 +555,7 @@ def gen_flydsl_2stages_task(info, blockMs):
 
             s2_ref_kwargs = {}
             s2_compare_fn = None
-            if a_dtype_str == "fp8":
+            if s2_a_dtype_str == "fp8":
                 s2_compare_fn = cosine_diff_compare
                 s2_ref_args = (
                     [
@@ -562,7 +613,7 @@ def gen_flydsl_2stages_task(info, blockMs):
                     run_flydsl_stage2_out,
                     (
                         [
-                            ("a2_a16w_sorted" if a_dtype_str == "bf16" else "a2_qt"),
+                            ("a2_a16w_sorted" if s2_a_dtype_str == "bf16" else "a2_qt"),
                             "w2_qt_shffle_flydsl",
                             "sorted_ids",
                             "sorted_expert_ids",

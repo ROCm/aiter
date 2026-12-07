@@ -968,10 +968,12 @@ def gemm_a16w16_gfx950_kernel(
                         ),
                     )
                     c_vec = c_vec + peer_c_vec
+                # A contiguous output can exceed 2^31 elements.
+                global_offset = fx.Int64(global_row) * n + global_col
                 write_cshuffle_vec_to_global(
-                    out_tile,
-                    out_tile_buf,
-                    local_row * n + global_col,
+                    out,
+                    out_buf,
+                    global_offset,
                     c_vec,
                     is_split_k,
                     param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
@@ -1079,9 +1081,6 @@ def gemm_a16w16_hti_gfx950_kernel(
     )
     _, a_buf = make_tile_views(a, a_tile_offset)
     _, b_buf = make_tile_views(b, b_tile_offset)
-    out_tile, out_tile_buf = make_tile_views(
-        out, fx.Int64(block_m_offset) * fx.Int64(n)
-    )
     out_buf = fx.rocdl.make_buffer_tensor(out, max_size=True)
     if const_expr(param.has_bias):
         bias_buf = fx.rocdl.make_buffer_tensor(bias, max_size=True)
@@ -1266,10 +1265,11 @@ def gemm_a16w16_hti_gfx950_kernel(
                             cshuffle_r2g_vec_size, global_output_dtype
                         ),
                     )
+                    global_offset = fx.Int64(global_row) * n + global_col
                     write_cshuffle_vec_to_global(
-                        out_tile,
-                        out_tile_buf,
-                        (m_part * half_block_m + local_row) * n + global_col,
+                        out,
+                        out_buf,
+                        global_offset,
                         c_vec,
                         is_split_k,
                         param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,

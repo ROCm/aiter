@@ -1248,7 +1248,8 @@ class Mxfp4FlydslTuner(FmoeTuner):
                         job["swiglu_limit"] = runtime_swiglu_limit(
                             swiglu_limit, job["act"]
                         )
-            worker_count = get_max_workers(len(jobs))
+            # Fork-server workers load aiter themselves: budget them as such.
+            worker_count = get_max_workers(len(jobs), "forkserver")
             batches = [jobs[index::worker_count] for index in range(worker_count)]
             batch_results = run_jobs_parallel(
                 compile_job_batch,
@@ -1382,6 +1383,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
             xcd_swizzle=cfg["xcd_swizzle"],
             num_waves=cfg["num_waves"],
             k_wave=cfg["k_wave"],
+            bf16_act_quant=cfg["bf16_act_quant"],
             interleave=cfg["a_dtype"] == "fp8",
             a_dtype=cfg["a_dtype"],
             out_dtype=cfg["out_dtype"],

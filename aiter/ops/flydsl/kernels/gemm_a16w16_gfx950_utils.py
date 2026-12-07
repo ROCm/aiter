@@ -49,10 +49,12 @@ def store_global_f32_vec(c_ptr, global_offset, vec, vec_size):
             global_offset + vec_idx * 4,
             4,
         )
+        # The hazard recognizer cannot see into inline asm, and gfx950 needs two
+        # wait states before a VALU may overwrite the data VGPRs of a wide store.
         llvm.InlineAsmOp(
             None,
             [chunk_ptr, chunk.ir_value()],
-            "global_store_dwordx4 $0, $1, off sc0 sc1",
+            "global_store_dwordx4 $0, $1, off sc0 sc1\n\ts_nop 1",
             "v,v",
             has_side_effects=True,
         )
@@ -183,7 +185,10 @@ class SplitKProtocol:
                         if const_expr(self.STG_VEC_SIZE == 4):
                             store_asm = "global_store_dwordx2 $0, $1, off sc0 sc1"
                         elif const_expr(self.STG_VEC_SIZE == 8):
-                            store_asm = "global_store_dwordx4 $0, $1, off sc0 sc1"
+                            # See store_global_f32_vec for the s_nop.
+                            store_asm = (
+                                "global_store_dwordx4 $0, $1, off sc0 sc1\n\ts_nop 1"
+                            )
                         else:
                             raise NotImplementedError(
                                 f"STG_VEC_SIZE={self.STG_VEC_SIZE}"

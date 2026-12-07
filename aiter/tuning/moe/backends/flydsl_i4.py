@@ -9,6 +9,7 @@ from aiter.ops.flydsl.moe_kernels import (
     get_flydsl_stage2_kernels_int4_bf16,
 )
 from aiter.test_common import cosine_diff_compare
+from aiter.tuning.moe.backends.common import _FLYDSL_TUNED_ACTIVATIONS
 from aiter.tuning.moe.backends.flydsl import (
     run_a16w_stage1_sorted_ref,
     run_flydsl_stage1_out,
@@ -37,6 +38,8 @@ def gen_flydsl_i4_2stages_task(info, blockMs):
         doweight_stage1,
     ) = info
 
+    if act_type not in _FLYDSL_TUNED_ACTIVATIONS:
+        return tasks_flydsl
     if not (q_type == QuantType.per_1x32 and q_dtype_w == dtypes.i4x2):
         return tasks_flydsl
 
@@ -162,8 +165,6 @@ def gen_flydsl_i4_2stages_task(info, blockMs):
             # tuner can emit a row that fails op_tests/test_moe_2stage.
             s2_tile_m = kparams["tile_m"]
             if s2_tile_m != blockM:
-                continue
-            if kparams.get("mode", "atomic") != "atomic":
                 continue
             if kparams.get("persist", None) is not None:
                 continue

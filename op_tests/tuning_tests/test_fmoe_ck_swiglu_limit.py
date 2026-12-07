@@ -5,8 +5,10 @@
 tuner.gen_2stages_task reads the tuner's limit. On an FP8 per_1x128, per_Token
 or per_Tensor shape every CK stage-1 task passes swiglu_limit to the kernel and
 to the torch reference, and both stages compare with limit_cosine_diff_compare.
-Without a limit, or on any other shape, the same tasks carry neither. Tasks are
-only built: nothing runs on the GPU.
+Without a limit, or on a shape that is not FP8, no task carries it. On FP8
+per_1x128 without a limit, stage 1 also gets the split-K tasks, which take no
+clamp, and compares with cosine_diff_compare. Tasks are only built: nothing runs
+on the GPU.
 """
 
 import importlib.util
@@ -128,17 +130,26 @@ class TestFmoeCkSwigluLimit(unittest.TestCase):
                     self.assertEqual(t[REF_KWARGS], {}, t[TAG])
                     self.assertEqual(self.compare_name(t), "limit_cosine_diff_compare")
 
-    def test_without_a_limit_the_same_tasks_carry_no_limit(self):
+    def test_without_a_limit_split_k_joins_and_no_task_carries_a_limit(self):
         limited = self.stages(
             self.tuner("--swiglu_limit", "7"), self.QuantType.per_1x128
         )
         plain = self.stages(self.tuner(), self.QuantType.per_1x128)
+        self.assertEqual({t[FUNC_KWARGS]["splitk"] for t in limited[0]}, {0})
+        split_k = [t for t in plain[0] if t[FUNC_KWARGS]["splitk"]]
+        # model_dim 4096: 4096 // splitk must be a multiple of 128.
+        self.assertEqual({t[FUNC_KWARGS]["splitk"] for t in split_k}, {2, 4, 8})
         self.assertEqual(
-            [t[TAG] for s in plain for t in s], [t[TAG] for s in limited for t in s]
+            [t[TAG] for t in plain[0] if not t[FUNC_KWARGS]["splitk"]]
+            + [t[TAG] for t in plain[1]],
+            [t[TAG] for s in limited for t in s],
         )
         for t in plain[0] + plain[1]:
             self.assertNotIn("swiglu_limit", t[FUNC_KWARGS], t[TAG])
             self.assertEqual(t[REF_KWARGS], {}, t[TAG])
+        for t in plain[0]:
+            self.assertEqual(self.compare_name(t), "cosine_diff_compare", t[TAG])
+        for t in plain[1]:
             self.assertIsNone(t[COMPARE], t[TAG])
 
     def test_limit_is_ignored_without_fp8(self):

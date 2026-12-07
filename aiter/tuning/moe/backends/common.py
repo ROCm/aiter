@@ -7,6 +7,15 @@ import os
 
 import pandas as pd
 
+from aiter import ActivationType
+
+# fused_moe discards a tuned row with a FlyDSL stage for any other activation.
+_FLYDSL_TUNED_ACTIVATIONS = (
+    ActivationType.Silu,
+    ActivationType.Swiglu,
+    ActivationType.Situv2,
+)
+
 _TUNE_EXCLUDE_KERNEL_PATTERNS = [
     p.strip()
     for p in os.environ.get("AITER_FMOE_TUNE_EXCLUDE_KERNELS", "").split(",")

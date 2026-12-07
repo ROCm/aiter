@@ -23,6 +23,7 @@ from aiter.ops.flydsl.moe_kernels import (
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 from aiter.test_common import cosine_diff_compare
 from aiter.tuning.moe import mxfp4_v2_tune_utils as _v2u
+from aiter.tuning.moe.backends.common import _FLYDSL_TUNED_ACTIVATIONS
 from aiter.tuning.moe.inputs import _ep_route
 from aiter.tuning.moe.mxfp4_v2_tune_utils import (
     build_v2_inputs as _v2_build_inputs,
@@ -554,6 +555,8 @@ def gen_flydsl_v2_2stages_task(info, blockMs, ep=0, ep_seed=0):
         use_g1u1,
         doweight_stage1,
     ) = info
+    if act_type not in _FLYDSL_TUNED_ACTIVATIONS:
+        return tasks
     if dtype != dtypes.bf16:
         return tasks
     if doweight_stage1:

@@ -191,6 +191,9 @@ def get_1stage_fmoe_func(quant_type, q_dtype_a, activation, isG1U1, doweight_sta
             fmoe_func = run_1stage_fmoe_fp8_blockscale_g1u1
         elif (q_dtype_a == dtypes.fp8) and doweight_stage1:
             fmoe_func = run_1stage_fmoe_g1u1_tkw1
+        elif (q_dtype_a == dtypes.i8) and doweight_stage1:
+            # fmoe_g1u1 has no tkw1 kernels and fmoe_g1u1_tkw1 runs fp8 only.
+            fmoe_func = None
         elif isG1U1:
             fmoe_func = run_1stage_fmoe_g1u1
 
@@ -256,7 +259,9 @@ def gen_1stage_asm_task(key):
         doweight_stage1,
     ) = info
     ## asm moe 1 stage tuning
-    get_gfx()
+    # The 1-stage kernel tables exist on these archs only.
+    if get_gfx() not in ("gfx942", "gfx950"):
+        return task_1stage
     key = (act_type, q_type, dtype, q_dtype_a, q_dtype_w, use_g1u1)
     acti_dir = ""
     if act_type == ActivationType.Silu:
@@ -267,7 +272,9 @@ def gen_1stage_asm_task(key):
     quantDtype_1stage, extraInfo_1stage = get_1stage_file_info(
         q_type, q_dtype_a, doweight_stage1
     )
-    kernels_list_csv_1stage = f"{get_asm_dir()}/fmoe/{acti_dir}/fmoe_bf16_{{quantDtype_1stage}}_g1u{up}_{acti_dir}{{extraInfo_1stage}}.csv"
+    # asm_fmoe.cu picks its kernel table by the output dtype.
+    out_dtype_1stage = "fp16" if dtype == dtypes.fp16 else "bf16"
+    kernels_list_csv_1stage = f"{get_asm_dir()}/fmoe/{acti_dir}/fmoe_{out_dtype_1stage}_{{quantDtype_1stage}}_g1u{up}_{acti_dir}{{extraInfo_1stage}}.csv"
     asm_kernels_1stage = {}
     asm_1stage_csv_path = ""
     if (

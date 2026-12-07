@@ -39,10 +39,12 @@ from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
 )
+from aiter.ops.flydsl.moe_kernels import a8w4_gfx942_supported
 from aiter.ops.moe_limits import (
     RUNTIME_SILU_LIMIT_QUANT_TYPES,
     normalize_swiglu_limit,
 )
+from aiter.ops.quant import fused_dynamic_mxfp8_quant_moe_sort
 from aiter.ops.shuffle import (
     pack_int8_to_packed_int4,
     shuffle_scale_a16w4,
@@ -107,6 +109,7 @@ from aiter.tuning.moe.compare import (
 from aiter.tuning.moe.flydsl_gfx942 import tune_flydsl_gfx942
 from aiter.tuning.moe.inputs import (
     _ep_route_stats,
+    _is_a8w4_g942,
     generate_asm_stage1,
     generate_data,
     generate_data_1stage,
@@ -177,21 +180,25 @@ def _numeric_column(frame, name, default=float("nan")):
     return pd.to_numeric(frame[name], errors="coerce")
 
 
+def _text_column(frame, name):
+    if name not in frame.columns:
+        return pd.Series("", index=frame.index, dtype="object")
+    return frame[name].fillna("").astype(str)
+
+
 def _frame_keeping_watts(columns, results):
     """Build the tuned frame without dropping a power measurement.
 
     ``DataFrame(..., columns=self.columns)`` keeps only the latency schema.
-    Grouped and MXFP4 winners carry ``watts`` on the dict, and dropping it
-    made the following stamp publish ``select=power`` with a null reading.
+    Grouped and MXFP4 winners carry ``watts`` (and ``power_sample``) on the
+    dict, and dropping it made the following stamp publish ``select=power``
+    with a null reading.
     """
     kept = list(columns)
-    if (
-        results
-        and isinstance(results[0], dict)
-        and "watts" in results[0]
-        and "watts" not in kept
-    ):
-        kept.append("watts")
+    if results and isinstance(results[0], dict):
+        for name in ("watts", "power_sample"):
+            if name in results[0] and name not in kept:
+                kept.append(name)
     return pd.DataFrame(results, columns=kept)
 
 
@@ -217,6 +224,13 @@ def rank_moe_pairs(profile_df, policy):
         for a, b, c, d in zip(us1, watts1, us2, watts2, strict=True)
     ]
     frame["energy"] = pd.Series(energy, index=frame.index).round(1)
+    # A pair ranks with eager readings when either stage that ran was eager.
+    sample1 = _text_column(frame, "power_sample1")
+    sample2 = _text_column(frame, "power_sample2").where(us2 > 0, "")
+    frame["power_sample"] = [
+        "eager" if "eager" in (a, b) else ("graph" if "graph" in (a, b) else "")
+        for a, b in zip(sample1, sample2, strict=True)
+    ]
     us = _numeric_column(frame, "us")
     if us.isna().all() and "us1" in frame.columns:
         us = us1
@@ -953,7 +967,11 @@ class FmoeTuner(TunerCommon):
             q_type = eval(q_type)
             q_type = QuantType.per_1x128 if q_type == QuantType.per_128x128 else q_type
             print("\nStart tuning", line)
-            if get_gfx() not in ["gfx950"] and q_type in [aiter.QuantType.per_1x32]:
+            if (
+                get_gfx() not in ["gfx950"]
+                and q_type in [aiter.QuantType.per_1x32]
+                and not _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w)
+            ):
                 print(f"{q_type} is not supported on {get_gfx()}")
                 return []
             if not use_g1u1:
@@ -1006,9 +1024,16 @@ class FmoeTuner(TunerCommon):
             # unset = flydslv2 if available, otherwise all (OPUS_ONLY applies);
             # empty = all (subject to OPUS_ONLY / OPUS_SKIP_CKTILE).
             tune_only = os.environ.get("TUNE_ONLY")
+            a8w4_g942 = _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w)
             v2_tasks = None
             if tune_only is None:
-                v2_tasks = self.gen_flydsl_v2_2stages_task(info, blockMs)
+                # The flydslv2 generator has no arch check and would claim gfx942
+                # a8w4 rows, whose only kernels are the `_g942` FlyDSL stage 1.
+                v2_tasks = (
+                    None
+                    if a8w4_g942
+                    else self.gen_flydsl_v2_2stages_task(info, blockMs)
+                )
                 tune_only = "flydslv2" if v2_tasks else ""
             _tune_only = {s for s in tune_only.split(",") if s}
             if self.swiglu_limit is not None:
@@ -1033,6 +1058,23 @@ class FmoeTuner(TunerCommon):
                     return name == "opus"
                 return True
 
+            if a8w4_g942:
+                if not a8w4_gfx942_supported():
+                    # Say so once, instead of every `_g942` candidate failing alone.
+                    raise NotImplementedError(
+                        "gfx942 a8w4 stage 1 is enabled on MI325X only (on MI300X it "
+                        f"is slower than a16w4); tune it on an MI325X: {line}"
+                    )
+                # gfx942 a8w4 has FlyDSL `_g942` stage-1 kernels only (TUNE_ONLY unset,
+                # empty or flydsl); the other sources are gfx950-only.
+                if not _want("flydsl"):
+                    raise ValueError(
+                        f"gfx942 a8w4 is tuned over FlyDSL `_g942` kernels only, but "
+                        f"TUNE_ONLY={tune_only!r} / OPUS_ONLY={int(_opus_only)} exclude "
+                        f"flydsl: {line}"
+                    )
+                tasks_ck.extend(self.gen_flydsl_2stages_task(info, blockMs))
+                continue
             if _want("asm"):
                 tasks.extend(self.gen_2stages_asm1_task(info, blockMs))
             if _want("cktile") and os.environ.get("OPUS_SKIP_CKTILE", "0") != "1":
@@ -1214,7 +1256,13 @@ class FmoeTuner(TunerCommon):
         for el in results:
             info, us, max_err_ratio = el
             grouped_rets[tuple(info[0])].append(
-                (info[1:], us, max_err_ratio, getattr(el, "watts", float("nan")))
+                (
+                    info[1:],
+                    us,
+                    max_err_ratio,
+                    getattr(el, "watts", float("nan")),
+                    getattr(el, "power_sample", ""),
+                )
             )
         grouped_results = grouped_rets.items()
         for key, rets in grouped_results:
@@ -1238,7 +1286,7 @@ class FmoeTuner(TunerCommon):
             import re
 
             profileDF = []
-            for tail, us, err, watts in rets:
+            for tail, us, err, watts, power_sample in rets:
                 stage = tail[0]
                 kernelName = tail[1]
                 block_m = tail[2]
@@ -1279,6 +1327,7 @@ class FmoeTuner(TunerCommon):
                         v2_flag,
                         nt_flag,
                         watts,
+                        power_sample,
                     ]
                 )
 
@@ -1299,12 +1348,13 @@ class FmoeTuner(TunerCommon):
                     "v2",
                     "nt",
                     "watts",
+                    "power_sample",
                 ],
             )
             # Stage watts are a power-tune column; the latency profile files
             # keep main's schema.
             if not policy.measures_power:
-                profileDF = profileDF.drop(columns="watts")
+                profileDF = profileDF.drop(columns=["watts", "power_sample"])
             prorfiles.append(profileDF)
 
             dump_tag = _candidate_dump_tag(
@@ -1377,6 +1427,7 @@ class FmoeTuner(TunerCommon):
                     "tflops": "tflops1",
                     "bw": "bw1",
                     "watts": "watts1",
+                    "power_sample": "power_sample1",
                 }
             )
             stage1_profileDF = self._pair_nt_agnostic(stage1_profileDF, "kernelName1")
@@ -1391,6 +1442,7 @@ class FmoeTuner(TunerCommon):
                     "tflops": "tflops2",
                     "bw": "bw2",
                     "watts": "watts2",
+                    "power_sample": "power_sample2",
                 }
             )
             stage2_profileDF = self._pair_nt_agnostic(stage2_profileDF, "kernelName2")
@@ -1416,6 +1468,7 @@ class FmoeTuner(TunerCommon):
                     "tflops": "tflops1",
                     "bw": "bw1",
                     "watts": "watts1",
+                    "power_sample": "power_sample1",
                 }
             )
             empty_1stage_profileDF = pd.DataFrame(index=asm_1stage_profileDF.index)
@@ -1427,6 +1480,7 @@ class FmoeTuner(TunerCommon):
             empty_1stage_profileDF["bw2"] = 0
             if "watts1" in asm_1stage_profileDF.columns:
                 empty_1stage_profileDF["watts2"] = float("nan")
+                empty_1stage_profileDF["power_sample2"] = ""
             asm_1stage_profileDF = pd.concat(
                 [asm_1stage_profileDF, empty_1stage_profileDF], axis=1
             )
@@ -1570,6 +1624,48 @@ class FmoeTuner(TunerCommon):
                         + profileDF.loc[add_qs, "us_quant_sort"]
                     )
                     profileDF.drop(columns=["us_quant_sort"], inplace=True)
+                elif _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w):
+                    # gfx942 a8w4: stage 2 reads the bf16 intermediate, so there is no
+                    # inter-stage cast; instead x is quantised to MXFP8 before stage 1,
+                    # by a separate fused_moe launch for the moe_sort kernels and inside
+                    # stage 1 for the `_qi` ones. Add that launch to the former and mark
+                    # the latter xbf16, as the per_1x128 xbf16 branch below does.
+                    from aiter.fused_moe import moe_sorting
+                    from aiter.test_common import run_perftest
+
+                    dummy_x = torch.randn(token, model_dim, dtype=dtype, device="cuda")
+                    dummy_ids = torch.randint(
+                        0, expert, (token, topk), dtype=torch.int32, device="cuda"
+                    )
+                    dummy_w = torch.rand(
+                        token, topk, dtype=torch.float32, device="cuda"
+                    )
+                    us_xq_cache = {}
+                    for bm in profileDF["block_m"].unique():
+                        s_ids, s_w, _, s_valid, _ = moe_sorting(
+                            dummy_ids, dummy_w, expert, model_dim, dtype, int(bm)
+                        )
+                        _, us_xq = run_perftest(
+                            fused_dynamic_mxfp8_quant_moe_sort,
+                            dummy_x,
+                            sorted_ids=s_ids,
+                            num_valid_ids=s_valid,
+                            token_num=token,
+                            topk=topk,
+                            block_size=int(bm),
+                            sorted_weights=s_w,
+                            num_experts_upper_bound=expert,
+                        )
+                        us_xq_cache[bm] = round(us_xq, 4)
+                        print(
+                            f"  mxfp8 x quant benchmark: blockM={int(bm)}, "
+                            f"us={us_xq_cache[bm]}"
+                        )
+                    is_qi = profileDF["kernelName1"].astype(str).str.endswith("_qi")
+                    profileDF.loc[is_qi, "xbf16"] = 1
+                    profileDF.loc[~is_qi, "us1"] = profileDF.loc[
+                        ~is_qi, "us1"
+                    ] + profileDF.loc[~is_qi, "block_m"].map(us_xq_cache)
                 elif q_dtype_a == dtypes.fp8:
                     from aiter.test_common import run_perftest
 
