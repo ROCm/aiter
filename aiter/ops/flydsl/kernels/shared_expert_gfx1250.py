@@ -29,7 +29,9 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
     Gate/up weights interleave gate and up columns. All shared experts read
     the same local input in original token order, bypassing dispatch.
     SiLU-times-up and MXFP8 quantization produce separate per-expert activations. Down reads these activations and writes BF16.
-    Returns (task, block, name, layout, number_of_tiles).
+    M=0 denotes a runtime row count. Task indexing and expert strides always
+    use the supplied runtime rows. Returns (task, block, name, layout,
+    tiles_per_m_tile); multiply the last value by ceil(rows / tile_m).
     """
     if len(spec) not in (7, 8):
         raise ValueError("shared task needs (M,N,K,tile_m,tile_n,tile_k,nb[,experts])")
@@ -37,16 +39,20 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
     experts = spec[7] if len(spec) == 8 else 1
     if experts < 1:
         raise ValueError("shared tasks require a positive expert count")
-    if min(m, n, k, tm, tn, tk) <= 0 or not all(
-        (
-            nb >= 2,
-            tm % (16 * m_warp) == 0,
-            tn % (16 * n_warp) == 0,
-            tn % (64 if gate_up else 32) == 0,
-            n % tn == 0,
-            tk % 128 == 0,
-            k % 32 == 0,
-            (k + tk - 1) // tk >= nb - 1,
+    if (
+        m < 0
+        or min(n, k, tm, tn, tk) <= 0
+        or not all(
+            (
+                nb >= 2,
+                tm % (16 * m_warp) == 0,
+                tn % (16 * n_warp) == 0,
+                tn % (64 if gate_up else 32) == 0,
+                n % tn == 0,
+                tk % 128 == 0,
+                k % 32 == 0,
+                (k + tk - 1) // tk >= nb - 1,
+            )
         )
     ):
         raise ValueError("Invalid shared task shape or pipeline configuration")
@@ -73,7 +79,7 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
         lds_bytes = layout["arena"] + (256 if gate_up else 0)
         if occupancy * ((lds_bytes + 2047) // 2048 * 2048) > 327680:
             raise ValueError("shared spec exceeds the routed occupancy LDS budget")
-    mt, nt = (m + tm - 1) // tm, n // tn
+    nt = n // tn
     width = n // 2 if gate_up else n
     output_bytes = 1 if gate_up else 2
 
@@ -90,19 +96,25 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
         inner: fx.Int32,
         task_id: fx.Int32,
     ):
-        expert = fx.Int64(task_id // (mt * nt))
-        tile = task_id % (mt * nt)
-        out = fx.recast_iter(fx.Int8, arg_out) + expert * (m * width * output_bytes)
+        mt = (rows + tm - 1) // tm
+        expert = (
+            fx.Int64(0) if const_expr(experts == 1) else fx.Int64(task_id // (mt * nt))
+        )
+        tile = task_id if const_expr(experts == 1) else task_id % (mt * nt)
+        row_count = fx.Int64(rows)
+        out = fx.recast_iter(fx.Int8, arg_out) + expert * (
+            row_count * width * output_bytes
+        )
         a = fx.recast_iter(fx.Int8, arg_a)
         sa = fx.recast_iter(fx.Int8, arg_sa)
         if const_expr(not gate_up):
-            a = a + expert * (m * k)
-            sa = sa + expert * (m * k // 32)
+            a = a + expert * (row_count * k)
+            sa = sa + expert * (row_count * (k // 32))
         b = fx.recast_iter(fx.Int8, arg_b) + expert * (n * k)
         sb = fx.recast_iter(fx.Int8, arg_sb) + expert * (n * k // 1024)
         sc = fx.recast_iter(fx.Int8, arg_sc)
         if const_expr(gate_up):
-            sc = sc + expert * (m * width // 32)
+            sc = sc + expert * (row_count * (width // 32))
         gemm(
             out,
             a,
@@ -121,4 +133,4 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
             fx.Int32(0),
         )
 
-    return task, block, f"shared_e{experts}_m{m}_{name}", layout, experts * mt * nt
+    return task, block, f"shared_e{experts}_{name}", layout, experts * nt
