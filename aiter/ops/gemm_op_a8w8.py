@@ -180,6 +180,13 @@ def _parse_flydsl_kernel_name(kernel_name: str):
 
 # The FlyDSL per-token 1-wave wrapper's launch of a call it has served before
 # (launch_1wave), once that module is imported.
+# torch.set_default_device (ATOM's ModelRunner, the MoE tuner) installs a
+# torch-function mode, and every tensor attribute read then passes its Python
+# hook (about 0.6 us each on MI355X: a cached 1-wave launch reads about 30, 16 us
+# of a 22 us call; a checked 8-wave launch about 60). The gfx950 FlyDSL wrappers
+# below create no tensor on a device of their choosing, so they run outside it.
+_no_torch_function_mode = torch._C.DisableTorchFunction
+
 _flydsl_bpreshuffle_launch_1wave = None
 
 
@@ -195,10 +202,10 @@ def gemm_a8w8_bpreshuffle_flydsl(
     launch_1wave = _flydsl_bpreshuffle_launch_1wave
     # A small-M launch is host bound: a 1-wave call like one served before
     # skips the dispatch below (launch_1wave repeats the checks it depends on).
-    if launch_1wave is not None and launch_1wave(
-        XQ, WQ, x_scale, w_scale, Out, config.get("kernelName")
-    ):
-        return Out
+    if launch_1wave is not None:
+        with _no_torch_function_mode():
+            if launch_1wave(XQ, WQ, x_scale, w_scale, Out, config.get("kernelName")):
+                return Out
     kernel_name = str(config.get("kernelName", ""))
     # gfx1250 runs the WMMA ptpc backend; other archs use the MFMA preshuffle path.
     if is_gfx1250_family(get_gfx()):
@@ -213,16 +220,18 @@ def gemm_a8w8_bpreshuffle_flydsl(
             run_gemm_a8w8_bpreshuffle_4wave,
         )
 
-        return run_gemm_a8w8_bpreshuffle_4wave(
-            XQ, WQ, x_scale, w_scale, Out, kernel_name
-        )
+        with _no_torch_function_mode():
+            return run_gemm_a8w8_bpreshuffle_4wave(
+                XQ, WQ, x_scale, w_scale, Out, kernel_name
+            )
 
     if kernel_name.startswith("flydsl_bpreshuffle_8w_"):
         from .flydsl.gemm_a8w8_bpreshuffle_8wave import run_gemm_a8w8_bpreshuffle_8wave
 
-        return run_gemm_a8w8_bpreshuffle_8wave(
-            XQ, WQ, x_scale, w_scale, Out, kernel_name
-        )
+        with _no_torch_function_mode():
+            return run_gemm_a8w8_bpreshuffle_8wave(
+                XQ, WQ, x_scale, w_scale, Out, kernel_name
+            )
 
     if kernel_name.startswith("flydsl_bpreshuffle_1w_"):
         from .flydsl.gemm_a8w8_bpreshuffle_1wave import (
@@ -231,9 +240,10 @@ def gemm_a8w8_bpreshuffle_flydsl(
         )
 
         _flydsl_bpreshuffle_launch_1wave = launch_1wave
-        return run_gemm_a8w8_bpreshuffle_1wave(
-            XQ, WQ, x_scale, w_scale, Out, kernel_name
-        )
+        with _no_torch_function_mode():
+            return run_gemm_a8w8_bpreshuffle_1wave(
+                XQ, WQ, x_scale, w_scale, Out, kernel_name
+            )
 
     from .flydsl.gemm_kernels import PRESHUFFLE_M_MAX, flydsl_preshuffle_gemm_a8
 
@@ -301,10 +311,12 @@ def gemm_a8w8_blockscale_flydsl(
     launch_1wave = _flydsl_blockscale_launch_1wave
     # A small-M launch is host bound: a call like one served before skips the
     # checks below (launch_1wave repeats those the launch depends on).
-    if launch_1wave is not None and launch_1wave(
-        XQ, WQ, x_scale, w_scale, Out, config.get("kernelName"), isBpreshuffled
-    ):
-        return Out
+    if launch_1wave is not None:
+        with _no_torch_function_mode():
+            if launch_1wave(
+                XQ, WQ, x_scale, w_scale, Out, config.get("kernelName"), isBpreshuffled
+            ):
+                return Out
     gfx = get_gfx()
     assert gfx == "gfx950", f"FlyDSL blockscale only supports gfx950, got {gfx}"
     assert Out.dtype in (
@@ -324,23 +336,24 @@ def gemm_a8w8_blockscale_flydsl(
 
         _flydsl_blockscale_launch_1wave = launch_1wave
         kernel_name = str(config.get("kernelName", ""))
-        assert is_supported(XQ, WQ, Out, isBpreshuffled, kernel_name), (
-            "Unsupported shape, dtype or device for FlyDSL blockscale: "
-            f"XQ={tuple(XQ.shape)}/{XQ.dtype}/{XQ.device}, "
-            f"WQ={tuple(WQ.shape)}/{WQ.dtype}/{WQ.device}, "
-            f"Out={tuple(Out.shape)}/{Out.dtype}/{Out.device}, "
-            f"{isBpreshuffled=}, {kernel_name=}"
-        )
-        return run_gemm_a8w8_blockscale(
-            XQ,
-            WQ,
-            x_scale,
-            w_scale,
-            Out,
-            kernel_name,
-            isBpreshuffled,
-            checked=True,
-        )
+        with _no_torch_function_mode():
+            assert is_supported(XQ, WQ, Out, isBpreshuffled, kernel_name), (
+                "Unsupported shape, dtype or device for FlyDSL blockscale: "
+                f"XQ={tuple(XQ.shape)}/{XQ.dtype}/{XQ.device}, "
+                f"WQ={tuple(WQ.shape)}/{WQ.dtype}/{WQ.device}, "
+                f"Out={tuple(Out.shape)}/{Out.dtype}/{Out.device}, "
+                f"{isBpreshuffled=}, {kernel_name=}"
+            )
+            return run_gemm_a8w8_blockscale(
+                XQ,
+                WQ,
+                x_scale,
+                w_scale,
+                Out,
+                kernel_name,
+                isBpreshuffled,
+                checked=True,
+            )
     except ImportError as exc:
         # Includes imports deferred until the first kernel compilation/launch.
         raise AssertionError(f"FlyDSL blockscale import failed: {exc}") from exc
@@ -868,10 +881,10 @@ def gemm_a8w8_flydsl(
     launch_1wave = _flydsl_a8w8_launch_1wave
     # A small-M launch is host bound: a call like one served before skips the
     # checks below (launch_1wave repeats those it depends on).
-    if launch_1wave is not None and launch_1wave(
-        XQ, WQ, x_scale, w_scale, Out, kernel_name
-    ):
-        return Out
+    if launch_1wave is not None:
+        with _no_torch_function_mode():
+            if launch_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name):
+                return Out
     from .flydsl.gemm_a8w8_1wave import (
         fits_shape,
         flydsl_1wave_gemm_a8w8,

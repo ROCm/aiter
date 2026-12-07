@@ -403,14 +403,18 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
     Only views change; no quantization or layout conversion. None means the
     call is unsupported. Compilation and kernel errors propagate.
     """
-    known = _A4W4_FLYDSL_LAUNCHES.get(
-        (kernel_name, B.shape[0], A.shape[-1], out.dtype, A.device)
-    )
-    if known is not None:
-        m, n = A.numel() // A.shape[-1], B.shape[0]
-        if _a4w4_flydsl_relaunch(known, A, B, A_scale, B_scale, out, m, n):
-            result = out if out.shape[0] == m else out[:m]
-            return result if A.dim() == 2 else result.view(*A.shape[:-1], n)
+    # Outside torch-function modes: under torch.set_default_device (ATOM's
+    # ModelRunner, the MoE tuner) every tensor attribute read below passes a
+    # Python hook, about 0.6 us each. Nothing here creates a tensor.
+    with torch._C.DisableTorchFunction():
+        known = _A4W4_FLYDSL_LAUNCHES.get(
+            (kernel_name, B.shape[0], A.shape[-1], out.dtype, A.device)
+        )
+        if known is not None:
+            m, n = A.numel() // A.shape[-1], B.shape[0]
+            if _a4w4_flydsl_relaunch(known, A, B, A_scale, B_scale, out, m, n):
+                result = out if out.shape[0] == m else out[:m]
+                return result if A.dim() == 2 else result.view(*A.shape[:-1], n)
     name = str(kernel_name)
     if name.startswith("triton_"):
         params = dict(_parse_triton_a4w4_kernel(name))
