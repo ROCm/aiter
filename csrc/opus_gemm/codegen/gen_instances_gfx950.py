@@ -3531,18 +3531,25 @@ void
         "@NAME@: XQ/WQ must be bf16");
     AITER_CHECK(Y.dtype() == @Y_DTYPE@,
         "@NAME@: Y must be ", AiterDtype_to_str(@Y_DTYPE@), ", got ", AiterDtype_to_str(Y.dtype()));
-    AITER_CHECK(batch >= 1 && M >= 1 && N >= 1, "M, N and batch must be >= 1");
-    AITER_CHECK(K % B_K == 0 && K >= 2 * B_K,
-        "@NAME@: K=", K, " must be a multiple of 64 and >= 128");
+    AITER_CHECK(batch >= 1 && M >= 1 && N >= 1 && K >= 1, "M, N, K and batch must be >= 1");
+    // The kernel walks ceil(K / B_K) K tiles, at least 2, and cuts the last one at K.
+    const int64_t k_tiles = std::max<int64_t>(2, (K + B_K - 1) / B_K);
 
     // Layout from strides: operand [rows, K] is K-contiguous (stored [rows, K], row pitch
-    // stride(1)) or rows-contiguous (stored [K, rows], row pitch stride(2)). Leading
-    // dimensions and batch strides must be multiples of 8 elements (16-byte rows).
+    // stride(1)) or rows-contiguous (stored [K, rows], row pitch stride(2)). The kernel reads
+    // the operands as stored: any M / N / K, any row pitch, any base address.
     auto layout_of = [&](const aiter_tensor_t& t, int64_t rows, const char* what,
                          bool& transposed, int64_t& ld) {
-        if (t.stride(2) == 1 && (rows == 1 || t.stride(1) >= K)) {
+        // One row is stored [1, K] and [K, 1] alike: [K, 1] (row pitch 1) for the fp32 image,
+        // which reads [K, rows] operands only.
+        if (rows == 1 && t.stride(2) == 1 && std::is_same<D_C, fp32_t>::value) {
+            transposed = true;
+            ld = 1;
+        } else if (t.stride(2) == 1 && (rows == 1 || t.stride(1) >= K)) {
             transposed = false;
-            ld = rows == 1 ? K : t.stride(1);
+            // one row: its stride is the leading dimension when it holds the row (a padded
+            // buffer), else the row is all there is
+            ld = (rows == 1 && t.stride(1) < K) ? K : t.stride(1);
         } else if (t.stride(1) == 1 && t.stride(2) >= rows) {
             transposed = true;
             ld = t.stride(2);
@@ -3551,14 +3558,29 @@ void
                 "or ", what == std::string("XQ") ? "M" : "N", "-contiguous (stride(1)==1, stride(2)>=",
                 rows, "); got strides (", t.stride(0), ", ", t.stride(1), ", ", t.stride(2), ")");
         }
-        const int64_t stored_rows = transposed ? K : rows;
         const int64_t batch_stride = batch == 1 ? 0 : t.stride(0);
-        AITER_CHECK(ld % 8 == 0 && batch_stride % 8 == 0 && batch_stride >= 0,
-            "@NAME@: ", what, " leading dimension (", ld, ") and batch stride (", batch_stride,
-            ") must be non-negative multiples of 8 elements");
-        AITER_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
-            "@NAME@: ", what, " must be 16-byte aligned");
-        AITER_CHECK(stored_rows * ld * 2 <= INT_MAX && (batch - 1) * batch_stride * 2 <= INT_MAX,
+        AITER_CHECK(batch_stride >= 0, "@NAME@: ", what, " batch stride must not be negative");
+        // The kernel copies 4 bytes at a time. With an odd number of contiguous elements per
+        // row (rows stored [K, rows], K stored [rows, K]) the copy holding the operand's last
+        // element takes the 2 bytes after it too (never used). They are in the page of the last
+        // element unless the operand ends on a page boundary; then the device allocation it
+        // lies in has to go on past it.
+        const int64_t last = transposed ? (K - 1) * ld + rows : (rows - 1) * ld + K;
+        const uintptr_t end = reinterpret_cast<uintptr_t>(t.data_ptr())
+            + static_cast<uintptr_t>(((batch - 1) * batch_stride + last) * 2);
+        if ((transposed ? rows : K) % 2 != 0 && end % 4096 == 0) {
+            hipDeviceptr_t base = nullptr;
+            size_t bytes = 0;
+            const bool mapped = hipMemGetAddressRange(&base, &bytes, t.data_ptr()) == hipSuccess
+                && end < reinterpret_cast<uintptr_t>(base) + bytes;
+            AITER_CHECK(mapped, "@NAME@: ", what, " with an odd ",
+                transposed ? "row count" : "K", " ends on a page boundary at the end of its "
+                "allocation; the kernel would read 2 bytes into the next page");
+        }
+        // Offsets the kernel forms: to the end of the last K tile of a [K, rows] operand, one K
+        // tile past the last row of a [rows, K] operand (past the operand: zeros).
+        const int64_t span = transposed ? k_tiles * B_K * ld : rows * ld + B_K;
+        AITER_CHECK(span * 2 <= INT_MAX && (batch - 1) * batch_stride * 2 <= INT_MAX,
             "@NAME@: ", what, " exceeds the kernel's 32-bit byte offsets");
         return batch_stride;
     };
@@ -3621,7 +3643,7 @@ _A16W16_4WAVE_DIRECT_LAUNCH = """
 
 _A16W16_4WAVE_WS_LAUNCH = """
     // Each split needs >= 2 K tiles; mirrored by launch_plan._plan_gfx950_4wave_split_k.
-    const int max_split_k = static_cast<int>(K / B_K / 2);
+    const int max_split_k = static_cast<int>(k_tiles / 2);
     const int split_k = std::min(std::max(splitK, 1), max_split_k);
     const int64_t padded_m = tiles_m * B_M;
     const int64_t padded_n = tiles_n * B_N;

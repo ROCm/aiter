@@ -451,7 +451,7 @@ def candidate_splitK(M: int, N: int, K: int, batch: int, cu_num: int, k_inst):
     ):
         pfk = 1
     elif k_inst.kernel_tag == "a16w16_4wave_ws":
-        pfk = 2  # each split needs >= 2 K tiles of 64
+        pfk = 2  # each split needs >= 2 K tiles of 64 (the last one cut at K)
     else:
         pfk = _flatmm_splitk_pfk(k_inst)
 
@@ -553,12 +553,12 @@ def kid_rejects_shape(k_inst, M, N, K, cu_num):
     if k_inst.kernel_tag in _A16W16_CO_TAGS:
         return M < 1 or N < 1 or K < 1
 
-    # gfx950 4-wave: K tiles of 64 (>= 2), any M/N, A / B / Y under 2^31 bytes.
+    # gfx950 4-wave, tuned on unpadded [rows, K] operands (NT): any M/N/K; A / B
+    # (plus the K tile read past the last row) / Y under 2^31 bytes.
     if k_inst.kernel_tag in _A16W16_4WAVE_GFX950_TAGS:
         return (
-            K % 64 != 0
-            or K < 128
-            or max(M, N) * K * 2 >= 1 << 31
+            min(M, N, K) < 1
+            or (max(M, N) * K + 64) * 2 >= 1 << 31
             or M * N * 2 >= 1 << 31
         )
 

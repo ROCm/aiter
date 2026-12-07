@@ -36,6 +36,11 @@ _GFX1250_CO_TAGS = frozenset(
 # gfx950 a16w16 4-wave (pre-built .co): direct and fp32 split-K workspace kids.
 GFX950_4WAVE_TAGS = _A16W16_4WAVE_GFX950_TAGS
 _GFX950_4WAVE_B_K = 64
+# gfx950 a16w16 launchers that AITER_CHECK an even K (gen_instances_gfx950.py:
+# noscale / persistent / flatmm / flatmm_splitk; mono_tile needs K % B_K anyway).
+_GFX950_EVEN_K_TAGS = frozenset(
+    {"a16w16", "a16w16_persistent", "a16w16_flatmm", "a16w16_flatmm_splitk"}
+)
 
 
 @dataclass(frozen=True)
@@ -83,8 +88,12 @@ def _supports_a16w16_shape(
         return N % instance.B_N == 0 and K % instance.B_K == 0
 
     if instance.kernel_tag in GFX950_4WAVE_TAGS:
-        # K tiles of 64, at least 2 per split; any M and N.
-        return K % _GFX950_4WAVE_B_K == 0 and K >= 2 * _GFX950_4WAVE_B_K
+        # Any M, N and K (the last K tile is cut at K); the size limits (32-bit byte
+        # offsets, split-K workspace) are a16w16_4wave_kid_runs'.
+        return K >= 1
+
+    if instance.kernel_tag in _GFX950_EVEN_K_TAGS and K % 2 != 0:
+        return False
 
     if not instance.has_oob:
         return M % instance.B_M == 0 and N % instance.B_N == 0
@@ -172,9 +181,15 @@ def _plan_gfx950_split_k(
     return abi_split_k
 
 
+def gfx950_4wave_k_tiles(K: int) -> int:
+    """K tiles of 64 a gfx950 4-wave kernel walks: ceil(K / 64), at least 2 (the
+    last one is cut at K)."""
+    return max(2, -(-K // _GFX950_4WAVE_B_K))
+
+
 def _plan_gfx950_4wave_split_k(*, K: int, requested: int) -> int:
     """Mirror of the 4wave workspace launcher clamp: >= 2 K tiles per split."""
-    return min(max(1, requested), (K // _GFX950_4WAVE_B_K) // 2)
+    return min(max(1, requested), gfx950_4wave_k_tiles(K) // 2)
 
 
 def _plan_gfx1250_split_k(

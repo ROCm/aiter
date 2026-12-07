@@ -17,6 +17,7 @@ from ...jit.core import compile_ops
 from ._arch import _device_arch_and_cu
 from .launch_plan import (
     _GFX950_4WAVE_B_K,
+    gfx950_4wave_k_tiles,
     GFX950_4WAVE_TAGS,
     _get_cached_a16w16_launch_plan,
 )
@@ -231,10 +232,14 @@ def _execute_a16w16(
 #   NT: XQ (K,1)  WQ (K,1)      NN: XQ (K,1)  WQ (1,N)
 #   TT: XQ (1,M)  WQ (K,1)      TN: XQ (1,M)  WQ (1,N)
 def _a16w16_operand_transposed(tensor: torch.Tensor) -> bool:
-    """True if the [.., rows, K] operand is stored [K, rows] (rows contiguous)."""
+    """True if the [.., rows, K] operand is stored [K, rows] (rows contiguous), by
+    the launcher's predicates: K-contiguous storage (one row with unit K stride
+    included) comes first."""
     rows, K = tensor.shape[-2:]
     stride_row, stride_k = tensor.stride()[-2:]
-    return rows > 1 and stride_row == 1 and not (stride_k == 1 and stride_row >= K)
+    if stride_k == 1 and (rows == 1 or stride_row >= K):
+        return False
+    return stride_row == 1 and stride_k >= rows
 
 
 @lru_cache(maxsize=256)
@@ -540,6 +545,11 @@ def gemm_a16w16_opus(
 #   NT: XQ (>=K,1)  WQ (>=K,1)      NN: XQ (>=K,1)  WQ (1,>=N)
 #   TT: XQ (1,>=M)  WQ (>=K,1)      TN: XQ (1,>=M)  WQ (1,>=N)
 _A16W16_4WAVE_WS_TAG = "a16w16_4wave_ws"
+# Shortest K the selector splits without a bias. A split-K launch adds the
+# reduce kernel and the workspace (about 6.5 us on MI355X) to the direct kid of
+# the same tile: measured over M, N in 64..4096, a split is never slower from
+# K = 6144 up and slower at K <= 4096 (0.73x at worst) when launches are queued.
+_A16W16_4WAVE_SPLIT_MIN_K = 6144
 
 
 def _a16w16_operand_storage(tensor: torch.Tensor) -> str | None:
@@ -595,27 +605,98 @@ def _a16w16_4wave_split(instance, M: int, N: int, K: int, cu_num: int) -> int:
     )
 
 
+def _a16w16_leading_dimension(
+    tensor: torch.Tensor, rows_first: bool = False
+) -> tuple[int, bool]:
+    """(leading dimension, stored [K, rows]) of a logical [rows, K] operand, as
+    the 4-wave launcher reads them from the strides. One row stored [1, K] is
+    its own leading dimension unless its row stride holds it (a padded buffer);
+    ``rows_first`` (the fp32 kernel, which reads [K, rows] operands only): it is
+    [K, 1], row pitch 1."""
+    rows, K = map(int, tensor.shape)
+    stride_row, stride_k = tensor.stride()
+    if stride_k != 1:
+        return stride_k, True
+    if rows == 1 and rows_first:
+        return 1, True
+    return (K if rows == 1 and stride_row < K else stride_row), False
+
+
+def _a16w16_rows_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    """A logical [rows, 1] operand with unit row stride as stored [1, rows], which
+    it is as much as it is stored [rows, 1] (the fp32 kernel reads [K, rows]
+    operands only; no copy). Other operands are returned as they are."""
+    rows, K = map(int, tensor.shape)
+    if K == 1 and rows > 1 and tensor.stride(1) == 1 and tensor.stride(0) == 1:
+        return tensor.as_strided((rows, 1), (1, rows))
+    return tensor
+
+
+def _a16w16_4wave_with_slack(
+    tensor: torch.Tensor, rows_first: bool = False
+) -> torch.Tensor:
+    """The logical [rows, K] operand copied, in its storage order, into a buffer
+    that goes on one element past it (see ``gemm_a16w16_layout_opus``: the one
+    operand the 4-wave kernels do not read where it is)."""
+    rows, K = map(int, tensor.shape)
+    _, transposed = _a16w16_leading_dimension(tensor, rows_first)
+    flat = torch.empty((rows * K + 1,), dtype=tensor.dtype, device=tensor.device)
+    if transposed:
+        view = flat[: rows * K].view(K, rows).t()
+    else:
+        view = flat[: rows * K].view(rows, K)
+    view.copy_(tensor)
+    return view
+
+
+def _a16w16_4wave_operand_span(rows: int, K: int, ld: int, transposed: bool) -> int:
+    """Bytes the kernel addresses of an operand [rows, K] with leading dimension
+    ``ld``. K is walked in tiles of 64, at least two, the last one cut at K: a
+    [K, rows] operand is addressed up to the end of that tile, a [rows, K]
+    operand 64 elements past its last row at most (past the operand lies outside
+    its descriptor and loads zeros)."""
+    if transposed:
+        return gfx950_4wave_k_tiles(K) * _GFX950_4WAVE_B_K * ld * 2
+    return (rows * ld + _GFX950_4WAVE_B_K) * 2
+
+
 def a16w16_4wave_kid_runs(
-    instance, M: int, N: int, K: int, split_k: int = 0, layout: str = "NT"
+    instance,
+    M: int,
+    N: int,
+    K: int,
+    split_k: int = 0,
+    layout: str = "NT",
+    *,
+    lda: int | None = None,
+    ldb: int | None = None,
 ) -> bool:
     """Whether gfx950 4-wave kid ``instance`` runs (M, N, K) in ``layout``
-    (NT / NN / TT / TN) with ``split_k``: K tiles of 64, at least two per split;
-    an A stored [K, M] needs M % 8 and a B stored [K, N] N % 8; the bf16 Y
-    stays under 2^31 bytes (the kernel's byte offsets, and where it parks the
-    stores of masked columns); split-K kids keep the fp32 workspace under 4 GiB."""
+    (NT / NN / TT / TN) with ``split_k``. Any M, N and K >= 1 and any leading
+    dimensions ``lda`` / ``ldb`` (default: unpadded storage, K of an operand
+    stored [rows, K], rows of one stored [K, rows]), with:
+
+    - A, B and the bf16 Y under 2^31 bytes (the kernel's byte offsets, and
+      where it parks the stores of masked columns);
+    - split-K kids: two K tiles of 64 per split, fp32 workspace under 4 GiB.
+    """
     if instance.kernel_tag not in GFX950_4WAVE_TAGS:
         return False
-    if K % _GFX950_4WAVE_B_K or K < 2 * _GFX950_4WAVE_B_K:
+    if min(M, N, K) < 1 or M * N * 2 >= 1 << 31:
         return False
-    if M * N * 2 >= 1 << 31:
-        return False
-    if (layout.upper()[0] == "T" and M % 8) or (layout.upper()[1] == "N" and N % 8):
-        return False
+    a_t, b_t = layout.upper()[0] == "T", layout.upper()[1] == "N"
+    for rows, ld, transposed in ((M, lda, a_t), (N, ldb, b_t)):
+        if ld is None:
+            ld = rows if transposed else K
+        if ld < (rows if transposed else K):
+            return False
+        if _a16w16_4wave_operand_span(rows, K, ld, transposed) >= 1 << 31:
+            return False
     if instance.kernel_tag != _A16W16_4WAVE_WS_TAG:
         return split_k <= 1
     split = max(1, split_k)
     padded = -(-M // instance.B_M) * instance.B_M * -(-N // instance.B_N) * instance.B_N
-    return K // _GFX950_4WAVE_B_K >= 2 * split and split * padded * 4 <= (1 << 32) - 1
+    return gfx950_4wave_k_tiles(K) >= 2 * split and split * padded * 4 <= (1 << 32) - 1
 
 
 @lru_cache(maxsize=256)
@@ -628,6 +709,8 @@ def _select_a16w16_4wave_kid(
     cu_num: int,
     has_bias: bool = False,
     direct: bool = False,
+    lda: int | None = None,
+    ldb: int | None = None,
 ) -> int | None:
     """Pick a gfx950 4-wave kid for the shape (fit to a sweep of every kid and
     split in all four layouts on MI355X). ``direct``: among the unsplit kids only
@@ -635,7 +718,9 @@ def _select_a16w16_4wave_kid(
 
     Each tile, no wider than the smallest of 64 / 128 / 256 covering M (B_M)
     and N (B_N), runs at the split of :func:`_a16w16_4wave_split`, or unsplit
-    when some tile alone already has 1.25x as many tiles as CUs. With no tile
+    when some tile alone already has 1.25x as many tiles as CUs or, without a
+    bias, K is under ``_A16W16_4WAVE_SPLIT_MIN_K`` (the reduce launch then costs
+    more than the split saves; a bias runs the split-K kid anyway). With no tile
     that small (M and N both <= 64: there is no 64x64 tile) the smallest tiles
     stand in. Of the tiles
     whose blocks (tiles * split) reach 0.55 of the CUs the largest wins, else
@@ -647,7 +732,7 @@ def _select_a16w16_4wave_kid(
     kids = {
         kid: instance
         for kid, instance in get_registry("a16w16", arch, cu_num).items()
-        if a16w16_4wave_kid_runs(instance, M, N, K, 0, direction)
+        if a16w16_4wave_kid_runs(instance, M, N, K, 0, direction, lda=lda, ldb=ldb)
     }
 
     def cover(x):
@@ -661,21 +746,21 @@ def _select_a16w16_4wave_kid(
         for kid, instance in kids.items()
         if instance.kernel_tag == _A16W16_4WAVE_WS_TAG
     }
-    direct = {
+    unsplit = {
         kid: instance
         for kid, instance in kids.items()
         if instance.kernel_tag != _A16W16_4WAVE_WS_TAG
     }
     fitting = {
         kid: instance
-        for kid, instance in direct.items()
+        for kid, instance in unsplit.items()
         if instance.B_M <= cover(M) and instance.B_N <= cover(N)
     }
-    if not fitting and direct:
-        smallest = min(i.B_M * i.B_N for i in direct.values())
+    if not fitting and unsplit:
+        smallest = min(i.B_M * i.B_N for i in unsplit.values())
         fitting = {
             kid: instance
-            for kid, instance in direct.items()
+            for kid, instance in unsplit.items()
             if instance.B_M * instance.B_N == smallest
         }
     candidates = []
@@ -698,7 +783,11 @@ def _select_a16w16_4wave_kid(
         )
     if not candidates:
         return None
-    if direct or any(c[2] >= 1.25 * cu_num for c in candidates):
+    if (
+        direct
+        or (not has_bias and K < _A16W16_4WAVE_SPLIT_MIN_K)
+        or any(c[2] >= 1.25 * cu_num for c in candidates)
+    ):
         for c in candidates:
             c[5] = 1
     busy = [c for c in candidates if c[2] * c[5] >= 0.55 * cu_num]
@@ -726,11 +815,17 @@ def gemm_a16w16_layout_opus(
 
     Computes Y[M, N] = XQ[M, K] @ WQ[N, K]^T (+ bias) on logical shapes; the
     storage is read from the strides (see ``_a16w16_direction``), so pass the
-    transposed view of a [K, M] A or of a [K, N] B, never a copy. Rows may be
-    padded (a slice of a wider buffer) when the leading dimension is a multiple
-    of 8 elements and the data 16-byte aligned. K % 64 == 0
-    and K >= 128; A stored [K, M] needs M % 8, B stored [K, N] N % 8. bias is a
-    contiguous bf16 [N] (split-K kids only).
+    transposed view of a [K, M] A or of a [K, N] B, never a copy.
+
+    Any M, N and K, read by the kernels where the operands are stored: unpadded
+    or padded rows, any base address, in all four layouts. (The kernels copy 4
+    bytes at a time, so with an odd number of contiguous elements per row they
+    take the 2 bytes after the operand's last element too. The launcher refuses
+    the one operand for which those may be unmapped, ending on a page boundary
+    at the very end of its device allocation; it is copied then.) Each stored
+    operand (rows x leading dimension) and Y stay under 2^31 bytes. bias is a
+    contiguous bf16 [N] (BF16 output only: it is added by the split-K kids'
+    reduce, which writes BF16).
 
     Output: BF16, or for TN FP32 (``dtype=torch.float32``): the fp32 sums
     without the rounding to bf16 (a weight gradient). ``accumulate`` (FP32,
@@ -741,7 +836,8 @@ def gemm_a16w16_layout_opus(
 
     ``kernelId`` runs that gfx950 4-wave kid (1000-1007 direct, 1008-1015
     split-K, which pick their split). Otherwise NT goes through the tuned
-    ``gemm_a16w16_opus`` path and NN / TT / TN pick a kid by shape.
+    ``gemm_a16w16_opus`` path (a shape none of its kernels takes, such as an
+    odd K, picks a 4-wave kid) and NN / TT / TN pick a kid by shape.
     """
     if XQ.dim() != 2 or WQ.dim() != 2:
         raise ValueError("gemm_a16w16_layout_opus expects 2D XQ / WQ")
@@ -761,6 +857,12 @@ def gemm_a16w16_layout_opus(
     M, K = map(int, XQ.shape)
     N = int(WQ.shape[0])
     fp32 = dtype == torch.float32
+    if fp32:  # one row / one K is stored [K, rows] too, which the fp32 kernel reads
+        XQ, WQ = _a16w16_rows_contiguous(XQ), _a16w16_rows_contiguous(WQ)
+        direction = "".join(
+            "TN"[i] if _a16w16_leading_dimension(t, True)[1] else "NT"[i]
+            for i, t in enumerate((XQ, WQ))
+        )
     if accumulate and (not fp32 or out is None):
         raise ValueError(
             "gemm_a16w16_layout_opus: accumulate adds into an fp32 out "
@@ -794,18 +896,42 @@ def gemm_a16w16_layout_opus(
         if not accumulate:
             out.zero_()
     if kernelId is None and direction == "NT":
-        gemm_a16w16_opus(XQ, WQ, bias, dtype, out=out.unsqueeze(0))
-        return out
+        # The tuned path; a shape none of its kernels takes (an odd K, K tiles they
+        # cannot walk) picks a 4-wave kid by shape, as NN / TT / TN do.
+        try:
+            gemm_a16w16_opus(XQ, WQ, bias, dtype, out=out.unsqueeze(0))
+            return out
+        except RuntimeError as error:  # raised before anything is launched
+            if "found no valid OPUS kernel" not in str(error):
+                raise
+    lds = []
+    for name, tensor in (("XQ", XQ), ("WQ", WQ)):
+        # leading dimension, as the launcher's layout_of reads it from the strides
+        rows = int(tensor.shape[0])
+        ld, transposed = _a16w16_leading_dimension(tensor, fp32)
+        span = _a16w16_4wave_operand_span(rows, K, ld, transposed)
+        if span >= 1 << 31:
+            raise ValueError(
+                f"gemm_a16w16_layout_opus: {name} spans {span} bytes "
+                f"(shape {tuple(tensor.shape)}, strides {tuple(tensor.stride())}); "
+                "the 4-wave kernels address each operand with 32-bit byte offsets "
+                "(under 2^31 bytes)"
+            )
+        lds.append(ld)
+    lda, ldb = lds
+    requirements = (
+        f"{direction} M={M}, N={N}, K={K}, leading dimensions {lda} / {ldb} "
+        "(A, B and Y under 2^31 bytes; split-K kids: fp32 workspace under 4 GiB)"
+    )
     arch, cu_num = _device_arch_and_cu(XQ.device)
     if kernelId is None:
         kernelId = _select_a16w16_4wave_kid(
-            direction, M, N, K, arch, cu_num, bias is not None, direct=fp32
+            direction, M, N, K, arch, cu_num, bias is not None, fp32, lda, ldb
         )
         if kernelId is None:
             raise ValueError(
-                f"no {direction} BF16 4-wave kernel supports M={M}, N={N}, K={K} on "
-                f"{arch} (K % 64 == 0 and K >= 128; A stored [K, M] needs M % 8, "
-                "B stored [K, N] N % 8; Y under 2^31 bytes)"
+                f"no {direction} BF16 4-wave kernel supports {requirements} on {arch}"
+                + ("; a bias needs a split-K kid" if bias is not None else "")
             )
     instance = _get_cached_a16w16_instance(arch, cu_num, int(kernelId))
     if instance is None or instance.kernel_tag not in GFX950_4WAVE_TAGS:
@@ -822,6 +948,21 @@ def gemm_a16w16_layout_opus(
         if instance.kernel_tag == _A16W16_4WAVE_WS_TAG
         else 0
     )
+    # The selector's predicate, for an explicit kernelId too (the launcher repeats it).
+    if not a16w16_4wave_kid_runs(
+        instance, M, N, K, split_k, direction, lda=lda, ldb=ldb
+    ):
+        raise ValueError(
+            f"gemm_a16w16_layout_opus: kid {kernelId} does not run {requirements}"
+        )
+    try:
+        return _launch_a16w16_gemm(
+            XQ, WQ, out, bias, kid=int(kernelId), split_k=split_k
+        )
+    except RuntimeError as error:  # raised before anything is launched
+        if "at the end of its allocation" not in str(error):
+            raise
+    XQ, WQ = _a16w16_4wave_with_slack(XQ, fp32), _a16w16_4wave_with_slack(WQ, fp32)
     return _launch_a16w16_gemm(XQ, WQ, out, bias, kid=int(kernelId), split_k=split_k)
 
 

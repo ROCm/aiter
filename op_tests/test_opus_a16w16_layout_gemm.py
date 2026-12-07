@@ -43,11 +43,8 @@ def run_torch(A, B):
 
 
 def layout_supported(m, n, k, layout):
-    """Shapes the 4-wave kids take: K tiles of 64 (>= 2); a [K, M] A needs M % 8
-    and a [K, N] B needs N % 8 (16-byte rows)."""
-    if k % 64 or k < 128:
-        return False
-    return not ((layout[0] == "T" and m % 8) or (layout[1] == "N" and n % 8))
+    """Every shape runs: the 4-wave kids read any M / N / K as stored."""
+    return min(m, n, k) >= 1
 
 
 @benchmark()
