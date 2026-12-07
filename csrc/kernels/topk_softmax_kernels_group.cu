@@ -551,7 +551,8 @@ template <typename DTYPE_I,
           int NUM_GRP,
           bool need_renorm,
           bool isBiased,
-          bool isSoftmax>
+          bool isSoftmax,
+          bool split_input = false>
 __global__ void
 grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens, hidden_size]
                     const DTYPE_I* __restrict__ correction_bias, // [num_expert]
@@ -564,7 +565,8 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
                     const int topk_group,
                     const int num_tokens,
                     const float routed_scaling_factor,
-                    const int* __restrict__ num_valid_rows)
+                    const int* __restrict__ num_valid_rows,
+                    const float split_input_scale)
 {
     static_assert(NUM_GRP <= WARP_SIZE, "NUM_GRP must be <= WARP_SIZE");
     static constexpr int THREAD_PER_GRP = (WARP_SIZE + NUM_GRP - 1) / NUM_GRP;
@@ -619,6 +621,9 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
         for(int e = threadIdx.x; e < num_experts_vec; e += blockDim.x)
         {
             vec_i tmp = reinterpret_cast<vec_i const*>(input_ptr)[e];
+            vec_i low;
+            if constexpr(split_input)
+                low = reinterpret_cast<vec_i const*>(input_ptr + num_experts)[e];
             vec_i tmp2;
             f32vec tmp2_f32;
             if constexpr(isBiased)
@@ -629,6 +634,9 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
             for(size_t i = 0; i < vec_size; i++)
             {
                 gating[i] = static_cast<float>(tmp[i]);
+                if constexpr(split_input)
+                    gating[i] = __fmul_rn(
+                        __fadd_rn(gating[i], static_cast<float>(low[i])), split_input_scale);
                 gating[i] = __builtin_amdgcn_rcpf(1.0f + exp2f(-C_LOG2E * gating[i]));
                 if constexpr(isBiased)
                 {
@@ -2603,7 +2611,8 @@ bool topk_reg_mw_supports(
             topk_grp,                                                                              \
             num_tokens,                                                                            \
             routed_scaling_factor,                                                                 \
-            aiter::num_valid_rows_ptr(num_valid_rows));                                            \
+            aiter::num_valid_rows_ptr(num_valid_rows),                                              \
+            1.0f);                                                                                 \
     });
 
 #define LAUNCHER_grouped_topk_kernel(VEC_F, NUM_GRP, need_renorm, isBiased, isSoftmax)             \
@@ -2626,7 +2635,8 @@ bool topk_reg_mw_supports(
             topk_grp,                                                                              \
             num_tokens,                                                                            \
             routed_scaling_factor,                                                                 \
-            aiter::num_valid_rows_ptr(num_valid_rows));                                            \
+            aiter::num_valid_rows_ptr(num_valid_rows),                                              \
+            1.0f);                                                                                 \
     });
 
 #define LAUNCHER_biased_grouped_topk_opt_sort_kernel(                             \
@@ -2834,7 +2844,45 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
         }
         return;
     }
-    AITER_CHECK(!split_input, "split input requires the aligned wave32 biased grouped top-k path");
+    if(split_input)
+    {
+        AITER_CHECK(!wave32 && get_gpu_arch() == "gfx950" && topk >= 1 && topk <= 32 &&
+                        stride_gating % W32_EPL == 0 &&
+                        reinterpret_cast<uintptr_t>(gating_output.data_ptr()) % vec_bytes == 0 &&
+                        reinterpret_cast<uintptr_t>(correction_bias.data_ptr()) % vec_bytes == 0,
+                    "split input requires the aligned gfx950 or wave32 biased grouped top-k path");
+        if(num_tokens == 0)
+            return;
+        // Reuse the wave64 grouped reduction. Only the logits load differs.
+        using vec4 = opus::vector_t<float, 4>;
+        const size_t shared_size = (2 * num_experts + num_expert_group) * sizeof(float);
+        auto launch = [&](auto renorm) {
+            hipLaunchKernelGGL(
+                (aiter::grouped_topk_kernel<float, vec4, 1, renorm.value, true, false, true>),
+                dim3(num_tokens),
+                dim3(64),
+                shared_size,
+                stream,
+                reinterpret_cast<float*>(gating_output.data_ptr()),
+                reinterpret_cast<const float*>(correction_bias.data_ptr()),
+                reinterpret_cast<float*>(topk_weights.data_ptr()),
+                reinterpret_cast<int*>(topk_ids.data_ptr()),
+                stride_gating,
+                stride_tk,
+                num_experts,
+                topk,
+                topk_grp,
+                num_tokens,
+                routed_scaling_factor,
+                aiter::num_valid_rows_ptr(num_valid_rows),
+                split_input_scale.value());
+        };
+        if(need_renorm)
+            launch(std::true_type{});
+        else
+            launch(std::false_type{});
+        return;
+    }
 
     // wave32 without a group filter, E = 128 * waves: a row per workgroup,
     // four experts per lane, one vector load each from the BF16 logits and the

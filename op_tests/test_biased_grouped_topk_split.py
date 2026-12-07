@@ -4,15 +4,15 @@
 import pytest
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.topk import biased_grouped_topk_hip, biased_grouped_topk_split
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 64, 4096])
 @pytest.mark.parametrize("input_scale", [0.0, 2.75])
 def test_biased_grouped_topk_split(tokens, input_scale):
-    if not torch.cuda.is_available() or get_gfx() != "gfx1250":
-        pytest.skip("gfx1250 required")
+    if not torch.cuda.is_available() or get_gfx_runtime() not in ("gfx950", "gfx1250"):
+        pytest.skip("gfx950 or gfx1250 required")
 
     torch.manual_seed(0)
     experts, topk, route_scale = 256, 8, 1.7

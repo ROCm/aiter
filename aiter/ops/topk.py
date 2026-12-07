@@ -612,6 +612,9 @@ def _biased_grouped_topk_split_fake(
     )
 
 
+MUSE_SPLIT_TOPK_ARCHS = ("gfx950", "gfx1250")
+
+
 @torch_compile_guard(
     mutates_args=[], device="cuda", gen_fake=_biased_grouped_topk_split_fake
 )
@@ -622,10 +625,10 @@ def biased_grouped_topk_split(
     input_scale: float,
     routed_scaling_factor: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Route 256 experts from packed FP32 ``[tokens, 512]`` logits on wave32.
+    """Route 256 experts from split FP32 logits on gfx950 and wave32.
 
-    Add the two halves and apply ``input_scale`` before sigmoid. Use the FP32
-    bias for selection only and return normalized weights and int32 expert IDs.
+    Add the halves of ``[tokens, 512]`` and apply ``input_scale`` before sigmoid.
+    Use the FP32 bias for selection only. Return normalized weights and int32 IDs.
     Logits and bias must be 32-byte aligned, with dense columns and a logit
     row stride divisible by eight. ``routed_scaling_factor`` scales the
     normalized weights.
