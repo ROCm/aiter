@@ -268,12 +268,15 @@ if __name__ == "__main__":
             [test_gemm_8wave_preshuffled_scales(*mnk) for mnk in args.mnk_preshuffled]
         )
         aiter.logger.info(f"8-wave preshuffled scales summary:\n{df.to_markdown()}")
-        df = pd.DataFrame(
-            [
-                test_public_gemm_preshuffled_scales(*mnk)
-                for mnk in args.mnk_public_preshuffled
-            ]
+        rows = [
+            test_public_gemm_preshuffled_scales(*mnk)
+            for mnk in args.mnk_public_preshuffled
+        ]
+        assert any(row["kernelName"] for row in rows), (
+            "no -mnk_public_preshuffled shape has an 8-wave row on this GPU, so "
+            "nothing ran the pre-shuffled path"
         )
+        df = pd.DataFrame(rows)
         aiter.logger.info(
             f"gemm_a8w8_blockscale_bpreshuffle row-major vs pre-shuffled scales:\n"
             f"{df.to_markdown()}"
