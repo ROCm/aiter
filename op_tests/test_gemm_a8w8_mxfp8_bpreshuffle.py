@@ -479,6 +479,34 @@ def check_opus_rejects():
     over = not a8w8_mxfp8_kid_runs(kids[sk], 8192, 65536, 1536, 2)
     assert over, "split-K workspace over 4 GiB accepted"
     rows.append({"case": "split-K workspace > 4 GiB", "kid": sk, "rejected": over})
+    # The scales of a ragged K are launched ceil(K / 256) * 8 wide: M * that
+    # stride is what the kernel's 32-bit row offset must hold.
+    pitch = not a8w8_mxfp8_kid_runs(kids[np_kid], 1 << 28, 16, 32)
+    assert pitch, "scale row offset past 2^31 accepted"
+    rows.append({"case": "M=2^28 on K=32 scales", "kid": np_kid, "rejected": pitch})
+    # A K past int32 would be truncated by the launcher.
+    big_k = not a8w8_mxfp8_kid_runs(kids[np_kid], 16, 16, (1 << 32) + 256, 0, "TN")
+    assert big_k, "K past int32 accepted"
+    rows.append({"case": "K=2^32+256 (TN)", "kid": np_kid, "rejected": big_k})
+    # splitk_reduce_kernel runs one row per grid.y block.
+    tall_m = 65536
+    tall = not a8w8_mxfp8_kid_runs(kids[sk], tall_m, 256, 512, 2)
+    try:
+        run_opus(
+            torch.empty(tall_m, 512, dtype=xq.dtype),
+            torch.empty(256, 512, dtype=xq.dtype),
+            torch.empty(tall_m, 256, dtype=dtypes.bf16),
+            torch.empty(tall_m, 16, dtype=x_scale.dtype),
+            torch.empty(256, 16, dtype=w_scale.dtype),
+            sk,
+            2,
+        )
+        torch.cuda.synchronize()
+        tall = False
+    except (RuntimeError, ValueError):
+        pass
+    assert tall, f"split-K reduce on M={tall_m} accepted"
+    rows.append({"case": f"split-K on M={tall_m}", "kid": sk, "rejected": tall})
     # A short M on a very wide N: the stores of the tile rows past M would wrap
     # back into C, so planner and launcher bound a whole tile of rows.
     inst = kids[np_kid]

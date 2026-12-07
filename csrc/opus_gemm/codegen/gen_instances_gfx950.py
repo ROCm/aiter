@@ -3593,6 +3593,9 @@ def gen_a8w8_mxfp8_co_instance(
     const int padded_m = (M + {k.B_M} - 1) / {k.B_M} * {k.B_M}, padded_n = (N + {k.B_N} - 1) / {k.B_N} * {k.B_N};
     if (S > 1) {{
         AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
+        // splitk_reduce_kernel runs one row per grid.y block.
+        AITER_CHECK((int64_t)batch * M <= 65535,
+                    "{k.name}: split-K reduce requires batch * M <= 65535 (M=", M, " batch=", batch, ")");
         // splitk_reduce_kernel reads the partials through one 32-bit buffer range.
         AITER_CHECK((size_t)S * batch * padded_m * padded_n * 4 <= UINT32_MAX,
                     "{k.name}: split-K workspace of splitK=", S, " exceeds 4 GiB");
@@ -3681,16 +3684,17 @@ void
     {layout_checks}
     // A / B are based in 64 bits per tile (row-major [rows, K], the shuffled B too: per tile of rows; stored
     // [K, rows]: per K tile), so an operand may exceed 4 GiB and only one tile of it -- {k.B_M} / {k.B_N} rows of K, or
-    // {k.B_K} k rows of M / N -- and its e8m0 scales (based per row in 32 bits) are bounded. batch > 1: the
-    // 32-bit batch strides keep the whole operand under 2 GiB.
-    auto operand_fits = [&](bool t, int64_t rows, int64_t tile_rows) {{
+    // {k.B_K} k rows of M / N -- and its e8m0 scales (based per row in 32 bits) are bounded. The scales are bounded
+    // on their own row stride (sf_stride): it is wider than ceil(K / 32) for a ragged K or a wider scale tensor.
+    // batch > 1: the 32-bit batch strides keep the whole operand under 2 GiB.
+    auto operand_fits = [&](bool t, int64_t rows, int64_t tile_rows, int64_t sf_stride) {{
+        if (rows * sf_stride * batch > INT32_MAX) return false;
         if (batch > 1) return rows * K * batch <= INT32_MAX;
-        const int scale_cols = (K + 31) / 32;
-        return (t ? ({k.B_K} + 1) * rows : tile_rows * K) <= INT32_MAX && (int64_t)rows * scale_cols <= INT32_MAX;
+        return (t ? ({k.B_K} + 1) * rows : tile_rows * K) <= INT32_MAX;
     }};
-    AITER_CHECK(operand_fits(a_t, M, {k.B_M}), "{k.name}: A M=", M, " K=", K, " batch=", batch,
+    AITER_CHECK(operand_fits(a_t, M, {k.B_M}, x_scale.size(-1)), "{k.name}: A M=", M, " K=", K, " batch=", batch,
                 " exceeds the 32-bit buffer ranges");
-    AITER_CHECK(operand_fits(b_t, N, {k.B_N}), "{k.name}: B N=", N, " K=", K, " batch=", batch,
+    AITER_CHECK(operand_fits(b_t, N, {k.B_N}, w_scale.size(-1)), "{k.name}: B N=", N, " K=", K, " batch=", batch,
                 " exceeds the 32-bit buffer ranges");
     static AiterAsmKernelFast* kKernels[4] = {{}};   // loaded on first use (the module cache is thread-safe)
     if (!kKernels[layout])

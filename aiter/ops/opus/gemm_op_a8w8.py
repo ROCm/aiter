@@ -485,6 +485,7 @@ def _mxfp8_direction(XQ: Tensor, WQ: Tensor) -> str | None:
 # in every layout. Both families have the same kids (tiles / variants).
 _MXFP8_K_ALIGN = 256  # two K tiles of 128: the kernels run K tiles in pairs
 _MXFP8_MIN_N = 8  # one 16-byte C store: the plain "np" kids' smallest N
+_MXFP8_SPLITK_MAX_M = 65535  # splitk_reduce_kernel: one row per grid.y block
 
 
 def _a8w8_mxfp8_overlap(instance) -> bool:
@@ -543,7 +544,10 @@ def a8w8_mxfp8_kid_runs(
     if K % _MXFP8_K_ALIGN and instance.co_variant not in ("np", ""):
         return False
     limit = (1 << 31) - 1
-    groups = -(-K // 32)
+    if max(M, N, K) > limit:
+        return False
+    # The scales' row stride as launched (the zeroed groups of a ragged K included).
+    groups = _a8w8_mxfp8_scale_groups(K)
     b_t = layout[1] == "N"
     for transposed, rows, tile_rows in ((a_t, M, instance.B_M), (b_t, N, instance.B_N)):
         tile_bytes = (instance.B_K + 1) * rows if transposed else tile_rows * K
@@ -565,7 +569,8 @@ def a8w8_mxfp8_kid_runs(
             return False
     if instance.co_variant == "sk":
         return split_k <= 1 or (
-            K % (split_k * _MXFP8_K_ALIGN) == 0
+            M <= _MXFP8_SPLITK_MAX_M
+            and K % (split_k * _MXFP8_K_ALIGN) == 0
             and _a8w8_mxfp8_workspace_bytes(instance, M, N, split_k) <= (1 << 32) - 1
         )
     return split_k <= 1

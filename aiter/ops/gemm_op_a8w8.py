@@ -3313,8 +3313,10 @@ def gemm_a8w8_mxfp8_bpreshuffle(
     if a_scale_preshuffled and not is_gfx1250_family(gfx):
         raise ValueError("a_scale_preshuffled is supported only on gfx1250")
     Y = torch.empty(M, N, dtype=dtype, device=XQ.device) if out is None else out
-    if M == 0:
+    if M == 0 or N == 0:
         return Y
+    if K == 0:
+        return Y.zero_()  # the empty sum
     # gfx950 reads the block off the row-major w_scale's shape (as
     # run_gemm_a8w8_mxfp8 does); gfx1250's 32x4-shuffled w_scale is 1x32 only.
     w_scale_block = _MXFP8_W_SCALE_BLOCK

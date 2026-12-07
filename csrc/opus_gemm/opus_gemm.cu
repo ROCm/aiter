@@ -19,6 +19,7 @@
 #include "opus_gemm_manifest.h"                    // a8w8 launcher symbols
 #include "opus_gemm_utils.cuh"                     // bf16_t / fp32_t
 
+#include <cstdint>
 #include <optional>
 
 #ifndef OPUS_A8W8_DISPATCH_KERNEL_TYPES_DEFINED
@@ -537,6 +538,9 @@ static void opus_gemm_a8w8_mxfp8_run(
   const int64_t batch = XQ.size(0), M = XQ.size(1), K = XQ.size(2), N = WQ.size(1);
   AITER_CHECK(batch >= 1 && M >= 1 && WQ.size(0) == batch && WQ.size(2) == K,
               entry, ": WQ must be [batch, N, K] matching XQ");
+  // The kid launchers and the kernels hold these in int.
+  AITER_CHECK(batch <= INT32_MAX && M <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX,
+              entry, ": batch, M, N and K must fit in int32 (got batch=", batch, " M=", M, " N=", N, " K=", K, ")");
   AITER_CHECK(Y.size(0) == batch && Y.size(1) == M && Y.size(2) == N,
               entry, ": Y must be [batch, M, N]");
   // Scales have ceil(K / 32) columns (the last 1x32 group over the K % 32 elements left), or more: a K that is not
