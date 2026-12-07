@@ -8,7 +8,7 @@ compiles them up front so the runtime JIT path hits the cache.
 | Module | Description |
 | --- | --- |
 | `moe.py` | Every FlyDSL kernel the tuned fused-MoE / FHMoE / gfx1250 grouped rows reach, by replaying `fused_moe` itself (see below) |
-| `gemm.py` | Every FlyDSL kernel the tuned GEMM tables reach, by replaying each table's public GEMM entry (see below) |
+| `gemm.py` | Every FlyDSL kernel the tuned GEMM tables reach, by replaying each table's public GEMM entry (see below). No build runs it unless `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`: the runtime runs it for a shape at the shape's first tuned lookup (`aiter/ops/flydsl/aot_warm_up.py`) |
 | `conv.py` | conv3d implicit-GEMM kernels and the NCDHW->NDHWC pre-transpose, by replaying `flydsl_conv_implicit` |
 | `chunk_gdn_h.py` | chunk-gdn-h opt (K5) kernels, by replaying `chunk_gated_delta_rule_fwd_h_flydsl_opt` |
 | `gdn_fused_prefill.py` | gfx950 single-kernel GDN prefill, by replaying `gdn_fused_prefill_fwd` per head shape in `DEFAULT_SHAPES` |
@@ -18,7 +18,7 @@ compiles them up front so the runtime JIT path hits the cache.
 | `unified_attention.py` | gfx950 FP8 unified-attention (prefill and decode, Hkv=4 GQA 4/8/16), by replaying `unified_attention(..., backend="flydsl")` per router key |
 | `pa_decode_plan.py` | PA decode planner, every batch bucket, block size and window mode up to each arch's LDS limit, by replaying `plan_pa_decode` (see below) |
 | `mxfp4_moe.py` | Not part of the AOT build; the MXFP4 tuner's `--fast-scan` precompiles its candidates with it |
-| `common.py` | Job collection, the deadlock-free fork pool, `run_aot` (what `setup.py` runs), and cache-hit checking logic |
+| `common.py` | Job collection, the deadlock-free fork pool, `run_aot` (what `setup.py` runs: the MoE and MegaMoE replays, and `AOT_MODULES`), and cache-hit checking logic |
 | `replay.py` | The shared driver of the replaying modules other than MoE/MegaMoE: per-arch processes, worker batches, size scans and bisection, `--check` |
 | `dry_run.py` | Runs aiter's real host code on CPU (FakeTensors, `COMPILE_ONLY=1`, GPU runtime forbidden) |
 
@@ -134,7 +134,10 @@ and launches them; every FlyDSL launch is compiled into the cache instead.
   `gemm_a8w8_bpreshuffle` (at an INT8 FlyDSL row also with a fused bias,
   another 4-wave kernel of the same row), `gemm_a8w8_blockscale` and
   `gemm_a8w8_blockscale_bpreshuffle` with FP32 scales (each with bf16 and
-  fp16 output, which their rows leave open),
+  fp16 output, which their rows leave open; the first through its body
+  `_gemm_a8w8_blockscale_native` and the second with `out=`, since the
+  routed custom ops they are otherwise run their fakes under the dry run and
+  launch nothing),
   `gemm_a8w8_blockscale_abpreshuffle`, `gemm_a8w8_mxfp8_bpreshuffle`,
   `gemm_a8w8_blockscale_bpreshuffle` with e8m0 scales,
   `batched_gemm_a8w8_mxscale_bpreshuffle` (and its `_fused_quant` entry,

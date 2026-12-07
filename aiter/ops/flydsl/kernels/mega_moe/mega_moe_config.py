@@ -57,26 +57,68 @@ V41_FLASH_EP4_LAYOUT = (4, 96, 5120, 2304)
 V41_FLASH_EP2_LAYOUT = (2, 192, 5120, 2304)
 # EP8 DeepSeek-V4.1-Flash: V4-Pro's rank / expert geometry with V4.1-Flash's dims.
 V41_FLASH_EP8_LAYOUT = (8, 48, 5120, 2304)
+# Kimi-K2.6: 384 experts (48 per rank at EP8), top-8, R1's 7168x2048 shape, SiLU without a SwiGLU clamp.
+KIMI_K26_EXPERTS_PER_RANK = 48
+K26_MODEL_DIM, K26_INTER_DIM = 7168, 2048
+K26_FUSED_LAYOUT = (8, K26_MODEL_DIM, K26_INTER_DIM, 8 * KIMI_K26_EXPERTS_PER_RANK, 8)
+K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
+# DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
+# model's dims.
+V41_FLASH_DRAFT_EXPERTS = 128
+V41_FLASH_DRAFT_TOPK = 3
+# Its EP8 layout, 16 experts a rank: a fused layout of the small-input kernel only (SMALL_M_ONLY_LAYOUTS); larger
+# calls keep the staged route.
+V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
+# The draft MoE on every expert-parallel width (1, 2, 4 or 8 ranks); the EP1 / EP2 / EP4 ones take the staged
+# route only. Every route of each returns BF16 rows (BF16_RETURN_LAYOUTS).
+V41_FLASH_DRAFT_LAYOUTS = frozenset(
+    (world, V41_FLASH_DRAFT_EXPERTS // world, 5120, 2304) for world in (1, 2, 4, 8)
+)
+# EPLB redundant experts R the fused routes serve per V4.1-Flash layout: 384 + R experts, replicas taken as more
+# local experts with the R=0 tune (v41_flash_base_layout). The other R take the staged route.
+V41_FLASH_FUSED_REDUNDANT = {
+    V41_FLASH_EP8_LAYOUT: (0, 8, 16, 32),
+    V41_FLASH_EP4_LAYOUT: (0, 8, 16, 32, 64),
+    V41_FLASH_EP2_LAYOUT: (0, 8, 16, 32),
+}
+# EP4 MiniMax-M3.1: (world_size, experts_per_rank, model_dim, inter_dim), top-4, SwiGLU-OAI clamped at 7.
+M31_EP4_LAYOUT = (4, 32, 6144, 3072)
+M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro and EP4 / EP2 / EP8 DeepSeek-V4.1-Flash.
+# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6
+# and EP4 MiniMax-M3.1.
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
+        K26_FUSED_LAYOUT,
         *(
-            (world, model_dim, inter_dim, world * epr, 6)
-            for world, epr, model_dim, inter_dim in (
-                V41_FLASH_EP4_LAYOUT,
-                V41_FLASH_EP2_LAYOUT,
-                V41_FLASH_EP8_LAYOUT,
-            )
+            (layout[0], *layout[2:], 384 + redundant, 6)
+            for layout, redundants in V41_FLASH_FUSED_REDUNDANT.items()
+            for redundant in redundants
         ),
+        (
+            V41_FLASH_EP8_DRAFT_LAYOUT[0],
+            *V41_FLASH_EP8_DRAFT_LAYOUT[2:],
+            V41_FLASH_DRAFT_EXPERTS,
+            V41_FLASH_DRAFT_TOPK,
+        ),
+        M31_FUSED_LAYOUT,
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
+# (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
+# (M3.1: its epilogue is SiLU only, its combine wire FP8 only): a call the small-input route cannot take goes staged.
+SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT, M31_EP4_LAYOUT})
+# (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
+# rank as BF16 rows on every route: the staged route's p2p_quant "auto" resolves to "none" at every MTPR, and the
+# small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is that of
+# the default (non-mega) MoE backend, whose MoRI combine returns BF16: every V4.1-Flash draft layout, whatever its
+# expert-parallel width.
+BF16_RETURN_LAYOUTS = V41_FLASH_DRAFT_LAYOUTS
 K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 # EPLB redundant-expert profiles (r32 / r64) share V4-Pro's shape and FP4
 # prelude but have no per-bucket tuner of their own.
@@ -100,6 +142,11 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
+# SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
+# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
+_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0}
+_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
+_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -189,9 +236,9 @@ class Stage2Config:
 class FusedStage1Knobs:
     """Dispatch / plan / GEMM1 knobs only the fused (small- and large-input) kernels read.
 
-    All off is the EP8 DeepSeek-V4-Pro kernel; the V4.1-Flash tunes
+    All off is the default fused kernel; the V4.1-Flash tunes
     (_tune_v41_flash_ep4_small / _tune_v41_flash_ep4_large and the EP2 / EP8
-    tunes built on them) turn them on. The protocol knobs (dedup_rows,
+    tunes built on them) and the EP8 Kimi-K2.6 / DeepSeek-V4-Pro tunes turn them on. The protocol knobs (dedup_rows,
     direct_done, tok_done) change what the ranks of a launch exchange, so every
     rank of a launch must agree on them; tok_counters and bf16_head_tokens are
     set per layout, never per token bucket.
@@ -199,6 +246,7 @@ class FusedStage1Knobs:
 
     # Large-input dispatch: at least this many payload producers per destination (0: one per row chunk).
     payload_min_blocks: int = 0
+    payload_max_blocks: int = 0
     # With payload_min_blocks: a rank with at most payload_small_tokens tokens gives each destination at least
     # payload_small_blocks producers instead (0: off).
     payload_small_blocks: int = 0
@@ -228,6 +276,33 @@ class FusedStage1Knobs:
     # the rank sends FP8 rows, and the combine reduces them as BF16 and leaves them poisoned. Sender and combine
     # must agree, so every bucket of a layout sets the same value.
     bf16_head_tokens: int = 0
+    # Small-input fused kernel: a rank that takes the cached-weight bodies claims the whole m-tiles of each XCD
+    # slice column by column (1: GEMM1 units; 2: GEMM2 units too), so the tiles of an expert read each weight
+    # stripe from the XCD's L2 (0: m-tile by m-tile).
+    n_major: int = 0
+    # With n_major: the columns run over two halves of a slice's m-tiles in turn, so GEMM2 finds the first half
+    # complete while GEMM1 still runs the second.
+    n_major_halves: bool = False
+    # Small-input fused kernel computing the V4.1-Flash shared expert (shared_in): its producer CTAs (0: stage1's
+    # num_dispatch_cu). Fewer producers leave more CUs without one, where the shared GEMM1 units run during the
+    # dispatch wait. Rank-local, as num_dispatch_cu.
+    shared_dispatch_cu: int = 0
+    # With shared_dispatch_cu: those producers fill the CUs of whole XCDs (workgroup b runs on XCD b % 8), so the
+    # XCDs whose CUs run the shared GEMM1 units hold no producer: the units' weight stream otherwise shares an
+    # XCD's memory path with the producers' sends and slows the dispatch. Rank-local.
+    shared_dispatch_xcd: bool = False
+    # Small-input fused kernel computing the V4.1-Flash shared expert: its (m-tile rows, activation columns of a
+    # GEMM1 unit, hidden columns of a GEMM2 unit) for calls of at least a tile's rows (() or fewer rows:
+    # v41_shared_expert.v41_shared_tile). 128-row m-tiles read the shared weights half as often.
+    shared_tile: tuple = ()
+    # Small-input fused kernel: a route takes its place among its own rank's routes to its expert from a rank-local
+    # counter (no remote fetch-add per route), an expert's slots are grouped by source rank, and each source adds
+    # its count of every expert to the destination once. Changes what the ranks exchange: every bucket of a
+    # layout sets the same value; needs tok_counters.
+    local_counts: bool = False
+    # Small-input fused kernel (with n_major and early_k): a rank that takes the cached-weight bodies claims two
+    # GEMM1 units at a time; the same column of two consecutive m-tiles of one expert runs as one 2 x 64-row unit.
+    g1_pair: bool = False
     # Large-input GEMM1: m-tiles with at most this many real rows (an expert's padded tail) run a
     # short_tail_rows-row tile (0: every m-tile runs sort_block_m rows).
     short_tail_rows: int = 0
@@ -271,11 +346,46 @@ class FusedStage1Knobs:
     # Large-input dispatch with bucket_pairs: the payload producers count their routes before the launch gate, next to
     # the owner's launch handshake (only the group_done RMW stays after it).
     early_hist: bool = False
+    # Large-input dispatch with early_hist: the lanes of a producer wave that hold routes of one expert take their
+    # bucket slots with one RMW of that expert's counter, not one a route (a hot expert's counter word otherwise
+    # takes thousands of RMWs and holds the launch gate).
+    hist_wave_groups: bool = False
     # Large-input dispatch: a payload producer reads the destination's rows per tile before the plan wait and its
     # ready-order flag once after it (not in every chunk publish).
     peer_hoist: bool = False
     # Large-input launch: the owner clears its rank-local counters between sending and awaiting the launch handshake.
     early_clear: bool = False
+    # Large-input dispatch with batch_rows: a payload producer first runs its single-chunk tasks of at most 64 routes
+    # one expert a wave (8 experts a round share the row list, one drain and one publish barrier, and publish their
+    # tiles in parallel) instead of one expert a round; the other tasks keep the task loop. Rank-local.
+    wave_tasks: bool = False
+    # Large-input dispatch (more than 32 producers): a destination's payload task rounds are the row chunks its
+    # largest (source, expert) count needs, instead of at least 4 (the least producers a destination gets): its
+    # producers no longer walk the empty rounds of every expert. Rank-local (the tiles' expected chunks come from
+    # the counts).
+    exact_chunks: bool = False
+    # Large-input launch on a comb_tok_wait runtime (dedup_rows, tag_counts): no launch handshake. The owner neither
+    # sends nor awaits launch-ready words: a rank may run ahead of its peers. Every cross-rank word a launch waits on
+    # carries the launch epoch (row stamps, tagged counts, plan-ready), a rank leaves a launch only after every row it
+    # sent was consumed (its tokens' GEMM2 rows are back), and the producers take the rows per tile from their own
+    # config instead of the destination's launch word. Every rank of a launch must agree.
+    free_launch: bool = False
+    # Large-input tagged counts with the early histogram (free_launch): the owner publishes the launch's parity and
+    # expected words at once (an epoch gate ahead of the launch gate), and the last producer to count sends the
+    # rank's counts, sizes the payload geometry, makes the skew gate's ordered-rows choice (one destination a wave)
+    # and publishes the pair order and the launch gate; the owner goes from its rank-local clears, which every CTA
+    # reads only after the plan, to the plan, which opens without fences (it reads no rank-local histogram state).
+    early_counts: bool = False
+    # With early_counts, skew_gate and presend_all_tokens: the consumers presend from the epoch gate the rows every
+    # choice sends by the presend (a rank of at most presend_all_tokens tokens never takes the ordered senders),
+    # and the rest after the launch gate when the choice is to presend every row.
+    early_presend: bool = False
+    # Large-input dispatch with early_counts: every rank broadcasts its whole tagged histogram, and a payload producer
+    # derives its destination's row bases (and ready-order flag) from the eight sources' counts itself, so its route
+    # headers and tile publications no longer wait for the destination's plan (only a skewed destination, whose tiles
+    # are queued in completion order, is still awaited). The destination clears its tile counters and the GEMM2 block
+    # marks of its srcmap before it sends its counts instead of inside the plan. Every rank of a launch must agree.
+    source_plan: bool = False
     # Large-input dispatch with batch_rows: before the plan, the consumer CTAs send the token rows whose lowest expert
     # at a destination is one of its first presend_experts local experts (the first payload round), so that round's
     # tasks only send route headers (0: off).
@@ -283,6 +393,21 @@ class FusedStage1Knobs:
     # With presend_experts: the presend covers presend_rows // tokens-on-this-rank experts instead (at least
     # presend_experts, at most 64), so the first round's rows stay about constant as the rows per expert grow (0: off).
     presend_rows: int = 0
+    ordered_rows: bool = False
+    ordered_senders: int = 63
+    ordered_claim: bool = True
+    # With ordered_rows: a sender CTA claims for its destinations on one thread each (False: all on thread 0 in turn).
+    ordered_par_claim: bool = False
+    # With skew_gate and presend_rows: a rank holding at most this many tokens whose rows the gate would give to the
+    # ordered senders sends all its dedup rows by the presend instead (every consumer CTA, before the plan); its
+    # payload tasks send route headers only (0: off).
+    presend_all_tokens: int = 0
+    skew_gate: bool = False
+    skew_min_tiles: int = 4
+    big_tokens: int = 12288
+    # With skew_gate: a launch counts as skewed when its largest expert holds at least 1/skew_den of the m-tiles
+    # (0: 1/7 at the sources, 1/8 at the destination's plan).
+    skew_den: int = 0
     # Large-input GEMM1 A scales staged to LDS in K-loop order: lane l's packed scale word of row group g at K-step s is one
     # dword, so a K-step reads one ds_read_b32 per group (False: four ds_read_u8 per group, packed in VALU).
     ascale_packed: bool = False
@@ -290,16 +415,80 @@ class FusedStage1Knobs:
     # the tile, so they are not hoisted out of the persistent loop and reloaded from scratch between the output stores
     # (each reload's vmcnt(0) waits for the stores before it); all rows' LDS reads go first; the 4-lane max uses DPP.
     # Bit 1: SiLU as v_exp_f32 + v_rcp_f32 (no IEEE divide, no exp2 range fix).
+    # Bit 2: the accumulator staging pass ahead of it takes its lane offsets from the tile as well (64 LDS address
+    # vectors otherwise live across the persistent loop; spilled, each is reloaded with its own wait per tile).
+    # Bit 3: bit 2 in the kernels without the in-kernel shared expert only.
     epi_lean: int = 0
+    xcd_n: bool = False
+    pair_k: bool = False
+    # Large-input GEMM1: the full tile's K-steps read each A operand from LDS one MFMA group ahead of its use.
+    a_look: bool = False
+    # Large-input GEMM1: the final K-step's opaque per-tile A offset is a multiple of 16 bytes, so its A operands
+    # stay 128-bit LDS reads.
+    final_a_align: bool = False
+    # Large-input GEMM1 with dedup_rows: 2 issues a tile's first row-stamp reads back to back and branch-free (a
+    # padding row reads stamp 0 and ignores it); 1 keeps each read under its row's branch.
+    rows_batch: int = 0
+    # Large-input GEMM1 with dedup_rows: the srcmap base is wave-uniform (SGPRs), so a tile's srcmap reads are plain
+    # buffer loads issued together instead of one waterfall loop each.
+    srcmap_uniform: bool = False
+    # Large-input GEMM1 claim with fold_tail and dedup_rows: thread 0 keeps its dispatch pointers in private LDS
+    # words, reads the tile's counters, row base and experts in one batch and the srcmap words that pick the tile
+    # kind in a second, and the waves read the unit and its kind after one barrier instead of two.
+    claim_batch: bool = False
+    # Large-input GEMM1 with dedup_rows and a_async_lds: a tile's first K-step W1 / W1-scale loads go out ahead of
+    # the prologue's last barrier. 1: before its row wait (the srcmap and row-stamp reads then return behind them);
+    # 2 (with ascale_wide): after the A-scale loads are issued, under their wait, the LDS writes and the barrier.
+    w_early: int = 0
+    # Large-input GEMM1 with dedup_rows and ascale_packed: a thread stages the A scales of the two rows of a packed
+    # LDS word, with dword writes, every load issued before the first write.
+    ascale_wide: bool = False
+    # Large-input GEMM1 with claim_batch, mid_tail_rows 64 and 128-row tiles: a full tile whose rows end in its
+    # 5th, 6th or 7th 16-row group runs a body whose K-steps skip the A reads and MFMAs of the groups that hold
+    # only padding (three more tile bodies; the claim reads three more srcmap words).
+    trim_groups: bool = False
+    team: bool = False
+    # Large-input parallel plan: an expert's per-tile entries are written by all lanes of its wave, several tiles of
+    # each expert per step, instead of one tile per step on the expert's lane (the slowest rank's plan gates every
+    # rank's GEMM1).
+    plan_spread: bool = False
+    # Large-input GEMM1 with streamed W1 (stage1.b_nt), xcd_n and fold_tail: on the launches claimed by XCD and
+    # n-tile, a full tile of an expert with more than one m-tile loads W1 cached, so the XCD's other tiles of that
+    # expert reread the stripe from L2 (a hot expert's W1 otherwise comes from DRAM once per m-tile).
+    multi_tile_cached_w: bool = False
     # Small-input fused kernel: the GEMM bodies stream their weights at any routed-row count; only a hot expert
     # (skewed routing) picks the cached-weight bodies (False: also from mega_moe_small_m._CACHED_W_MIN_ROWS routed
     # rows, where the experts span enough m-tiles to reuse their weights).
     stream_w: bool = False
+    # Large-input kernel, shared_in (V4.1-Flash layouts, 8 waves): the kernel computes the shared expert itself, in
+    # workgroup-sized v41_shared_expert tiles, instead of the dense launches ahead of it. () keeps the dense launches;
+    # else (m-tile rows, GEMM1 unit activation columns, GEMM2 unit hidden columns, front consumers, units each
+    # claims, front_gate, front producers, units each claims, plan consumers, units each claims, mid, units each
+    # claims, loop): the first consumers claim GEMM1 units before the launch gate (0 units: all that are left;
+    # front_gate: none once the gate is open), the first producers claim units (GEMM1, then GEMM2) after their
+    # histogram, the first consumers claim units before the plan wait, the workgroups claim units between their
+    # routed GEMM1 and GEMM2 (mid 1: all of them, 2: not the ones that leave GEMM1 early), and every workgroup
+    # claims what is left after its routed GEMM2. loop: a workgroup also takes one GEMM2 unit before each of its
+    # routed GEMM2 units once every GEMM1 unit is done, and the mid claims take GEMM2 units only then (no workgroup
+    # waits for a GEMM1 unit there). Rank-local.
+    shared_fused: tuple = ()
+    # With shared_fused: sixteenths of a shared_in call's rows whose shared expert the kernel computes (the first
+    # ones, whole m-tiles); the dense launches ahead of the kernel compute the rest. The kernel's share costs its
+    # workgroups' time, free only while they would wait for rows; the dense launches' cost a row is lower.
+    shared_kernel_16ths: int = 16
+    # Small-input fused kernel: every rank sends its GEMM2 rows as BF16, instead of FP8 rows on a rank that receives
+    # many rows (BF16_RETURN_LAYOUTS).
+    bf16_rows_always: bool = False
+    # Small-input fused kernel unit order: bit 1 the GEMM1 units, bit 2 the GEMM2 units of the run of one expert's
+    # m-tiles that lies wholly in an XCD's slice go in (expert, n)-major order, so the run's m-tiles read each weight
+    # tile at about the same time; bit 4: such grouped units read their weights through the cache. Only the order
+    # and the weights' cache policy change, not what a tile computes (0: m-major).
+    en_order: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class FusedStage2Knobs:
-    """GEMM2 / combine knobs only the fused kernels read (all off: the EP8 DeepSeek-V4-Pro kernels)."""
+    """GEMM2 / combine knobs only the fused kernels read (all off: the default fused kernels)."""
 
     # Large-input fused kernel: the GEMM2 units are dealt to the 8 XCDs in chunks of this many; a CTA claims from
     # its own XCD's counter, then from the next XCDs' once that one is spent (0: one claim counter per work shard).
@@ -319,6 +508,15 @@ class FusedStage2Knobs:
     # Large-input fused kernel: each Combine wave starts its token once that token's rows arrived (per-token
     # counts, cleared at launch) instead of after a generation barrier over every rank's GEMM2.
     comb_tok_wait: bool = False
+    # Small-input fused kernel: the combine of a token with FP8 rows loads each route's row in both formats at
+    # once and selects by the sender's format (False: one branch and load a route).
+    comb_fp8_flat: bool = False
+    # Small-input fused combine: reducer CTAs of a rank that sends FP8 rows (it has a hot expert and ends the
+    # launch; 0: the runtime's reducer count, as on every other rank).
+    comb_hot_reducers: int = 0
+    # Small-input fused kernel: a rank that sends FP8 rows stores them with every lane, two rows a store, as it
+    # does BF16 rows (False: one row a wave and store).
+    wide_fp8: bool = False
     # Large-input fused kernel (with xcd_chunk): GEMM2 claims walk groups of this many m-blocks, all n-blocks of a
     # group before the next, instead of one n-block over every m-block.
     m_group: int = 0
@@ -326,6 +524,7 @@ class FusedStage2Knobs:
     # early_p/16 of the GEMM1 work. Small-input kernel: the same, per XCD slice of the GEMM1 work.
     early_k: int = 0
     early_p: int = 8
+    early_p_base: int = 0
     # Large-input fused kernel (with early_k and a Stage1 mid_tail_rows): when the rank's tokens give its experts at
     # most mid_tail_rows rows on average, the early CTAs leave after early_p_mid/16 instead (0: off).
     early_p_mid: int = 0
@@ -342,9 +541,46 @@ class FusedStage2Knobs:
     # Large-input fused kernel (with fold_tail, cached W2): a GEMM2 unit whose m-block (with its folded tail) is its
     # expert's only one streams its W2 slab (nt), as no other m-block rereads it from L2.
     nt_single: bool = False
+    a_ahead: bool = False
+    xcd_n: bool = False
+    a_ahead_claim_only: bool = False
     # Large-input fused kernel (with epi_lean): the P2P rows carry offset int8 (u8 = q + 128) with the same E8M0
     # scale per 32 values instead of E4M3: same bytes, about half the transport rounding error.
     route_i8: bool = False
+    # Large-input fused kernel (with ascale_lds, scale_stage, skip_pad, m_group): the GEMM2 claims walk m-tiles, and
+    # an m-tile whose second 64-row m-block holds more than fold_tail rows runs as one 128-row unit x one n-block
+    # with a GEMM1-style K-loop (A-major, weights loaded a K-step ahead, two A buffers) and a two-pass epilogue.
+    # 2: the other m-tiles run their first m-block as before (fold_tail / nt_single apply); 1 (measurement): every
+    # m-tile runs 128 rows and fold_tail / nt_single do not apply. 0: off.
+    unit128: int = 0
+    # Large-input fused kernel: a GEMM2 unit's row lanes read their rows' token ids and weights back to back and
+    # then stage both, at LDS addresses recomputed per unit.
+    meta_batch: bool = False
+    # Large-input fused kernel (skip_pad, m_group): thread 0 resolves the next GEMM2 unit (its claim word, when
+    # the unit's m-tile is complete) right after the current unit's close RMW, so the waves go from the close
+    # barrier into the next unit without the claim loop's two head barriers.
+    fast_next: bool = False
+    # With unit128: 1 reads each A operand one MFMA group ahead of its use.
+    unit128_a_look: int = 0
+    # With unit128: the K-step's MFMA groups by which the next step's W2 loads are all issued (0: spread over all).
+    unit128_w_groups: int = 0
+    # With unit128 2 and the Stage1 skew_gate: only a rank whose plan takes the skewed schedule (an expert of at
+    # least skew_min_tiles m-tiles) walks m-tiles with 128-row units; every other rank's GEMM2 claims walk m-blocks
+    # as with unit128 0 (uniform routing: the 128-row unit of a partly filled m-tile ends the launch later).
+    unit128_gate: bool = False
+    # Large-input fused kernel (scale_stage, epi_lean, route_i8, comb_tok_wait; top-k <= 6): the first ret_merge
+    # routes (in slot order) of a token to one remote rank return as one row (0: off). Each such route's GEMM2 rows
+    # are staged rank-locally as BF16; per n-block, the route whose unit lands last sums the staged rows, quantizes
+    # the sum and stores it to the lowest of the routes' slots, and the last of their m-blocks to close sends the
+    # row's scales and the routes' arrival. The sources mark such routes in the route ids and the combine reads one
+    # row for them. The rank-local arena holds ret_merge BF16 rows a (remote rank, token). Changes what the ranks
+    # exchange: every rank of a launch must agree. Outputs differ from the per-route return in rounding only.
+    ret_merge: int = 0
+    # Large-input fused kernel: this many waves (1, 2 or 4) share a Combine token, each reducing its own part of the
+    # row, and a Combine block is 8 / comb_split tokens: the tokens whose rows arrive last are reduced that much
+    # sooner (their reduce is one wave's serial load chain). With 8-wave workgroups keep tokens * comb_split / 8 at
+    # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2.
+    comb_split: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,6 +674,16 @@ class MegaMoEBundlePlan:
         )
 
 
+def v41_flash_base_layout(
+    world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
+) -> tuple[int, int, int, int] | None:
+    """The R=0 V4.1-Flash layout of a layout with 384 + R experts (0 <= R <= 64), else None."""
+    for base in V41_FLASH_FUSED_REDUNDANT:
+        if (world_size, model_dim, inter_dim) == (base[0], *base[2:]):
+            return base if 0 <= world_size * experts_per_rank - 384 <= 64 else None
+    return None
+
+
 def fused_layout_supported(
     *,
     arch: str,
@@ -451,19 +697,33 @@ def fused_layout_supported(
     act: str = "silu",
     fanout_masks: tuple[int, ...] = (),
 ) -> bool:
-    """Whether the fused kernels support this layout: one of FUSED_LAYOUTS, a FUSED_QUANTS quant on gfx950.
+    """Whether the fused kernels support this layout: one of FUSED_LAYOUTS with a quant, SwiGLU clamp and act it is
+    served with (FUSED_QUANTS, 10.0 and SiLU unless _FUSED_LAYOUT_QUANTS / _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list
+    it), on gfx950.
 
     The small-input kernel serves every such layout up to SMALL_M_MAX_MTPR rows a
-    rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS.
+    rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS
+    of the layouts outside SMALL_M_ONLY_LAYOUTS.
     """
+    layout = (world_size, model_dim, inter_dim, experts, topk)
     return (
         arch.split(":", 1)[0] == "gfx950"
-        and (world_size, model_dim, inter_dim, experts, topk) in FUSED_LAYOUTS
-        and quant in FUSED_QUANTS
-        and swiglu_limit == 10.0
-        and act == "silu"
+        and layout in FUSED_LAYOUTS
+        and quant in _FUSED_LAYOUT_QUANTS.get(layout, FUSED_QUANTS)
+        and swiglu_limit == _FUSED_SWIGLU_LIMITS.get(layout, 10.0)
+        and act == _FUSED_ACTS.get(layout, "silu")
         and not fanout_masks
     )
+
+
+def large_m_layout_mtpr(
+    mtpr: int, *, world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
+) -> bool:
+    """Whether the large-input kernel is built at capacity ``mtpr`` for a FUSED_LAYOUTS layout: every LARGE_M_MTPRS
+    capacity, except on a SMALL_M_ONLY_LAYOUTS layout (none)."""
+    if (world_size, experts_per_rank, model_dim, inter_dim) in SMALL_M_ONLY_LAYOUTS:
+        return False
+    return mtpr in LARGE_M_MTPRS
 
 
 def large_m_buckets(mtpr: int) -> tuple[int, ...]:
@@ -1084,6 +1344,26 @@ def _tune_kimi_k3(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoEConfig:
     return config
 
 
+def _tune_kimi_k26(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoEConfig:
+    """Kimi-K2.6 (48 experts per rank, 7168x2048, top-8): the base config, except FP8 Stage2 at the 16K / 32K
+    buckets of the large-MTPR class."""
+    if (
+        ctx.a_dtype == ACTIVATION_FP8
+        and ctx.mtpr_class == MAX_MTPR_CLASS
+        and ctx.bucket in (16384, 32768)
+    ):
+        config = _replace_config(
+            config,
+            stage2={
+                "persist_cu": 224,
+                "skew_cu": 224,
+                "b2stage": True,
+                "deep_a_pipeline": True,
+            },
+        )
+    return config
+
+
 def _tune_v41_flash_ep2(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoEConfig:
     """DeepSeek-V4.1-Flash at EP2 (192 experts per rank), the two buckets swept
     on gfx950 (bench_mega_moe_v2, 384 and 16384 source tokens a rank): SBM32
@@ -1177,6 +1457,13 @@ _NETWORKS = (
     ),
     NetworkProfile(
         "kimi_k3", KIMI_K3_EXPERTS_PER_RANK, K3_MODEL_DIM, K3_INTER_DIM, _tune_kimi_k3
+    ),
+    NetworkProfile(
+        "kimi_k26",
+        KIMI_K26_EXPERTS_PER_RANK,
+        K26_MODEL_DIM,
+        K26_INTER_DIM,
+        _tune_kimi_k26,
     ),
     NetworkProfile(
         "v41_flash_ep2",
@@ -1305,6 +1592,15 @@ def select_mega_moe_config(
         )
     else:
         desired_p2p = p2p_quant
+    bf16_return = (
+        world_size,
+        experts_per_rank,
+        model_dim,
+        inter_dim,
+    ) in BF16_RETURN_LAYOUTS
+    if bf16_return and p2p_quant == P2P_QUANT_AUTO:
+        # BF16 rows back at every MTPR (BF16_RETURN_LAYOUTS).
+        desired_p2p = P2P_QUANT_NONE
     if desired_p2p != config.p2p_quant:
         config = replace(config, p2p_quant=desired_p2p)
     # Per-network tuning is dispatched by the matched profile above.  R1/V4-Pro
@@ -1340,6 +1636,15 @@ def select_mega_moe_config(
         # is the race-safe path (only the SYNC reg->LDS copy races at SBM32+nw8)
         # and it reclaims the small-bucket cost that forcing sync would add.
         config = _replace_config(config, stage1={"async_a_copy": True})
+    if (
+        bf16_return
+        and config.stage2.aligned_pair
+        and config.p2p_quant == P2P_QUANT_NONE
+    ):
+        # The aligned-pair Stage2 only emits FP8 rows: the plain Stage2 of the same bucket instead.
+        config = _replace_config(
+            config, stage2={"aligned_pair": False, "pair_cu": 0, "skew_cu": 96}
+        )
     if config.stage2.aligned_pair and config.p2p_quant != P2P_QUANT_FP8_BLOCKWISE:
         # The aligned-pair Stage2 kernel only emits the FP8 P2P row layout, so
         # reject the combination here instead of at launch.
@@ -1477,7 +1782,8 @@ def _large_m_config(expert_waves: int = 1) -> MegaMoEConfig:
         tile_n=512,
         num_waves=8,
         grid_mult=1,
-        num_dispatch_cu=96 * expert_waves,
+        # 3+ expert waves (EP2 with redundant experts) must leave consumers on a 256-CU grid.
+        num_dispatch_cu=min(96 * expert_waves, 192),
         mfma_amajor=True,
         async_a_copy=True,
         use_tile_resource=True,
@@ -1528,7 +1834,7 @@ def _tune_v41_flash_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     return config
 
 
-def _tune_v41_flash_ep4_large(config: MegaMoEConfig) -> MegaMoEConfig:
+def _tune_v41_flash_ep4_large_base(config: MegaMoEConfig) -> MegaMoEConfig:
     """EP4 DeepSeek-V4.1-Flash large-input kernel (96 experts per rank), measured on gfx950 at MTPR 8192.
 
     It serves every large-input capacity (LARGE_M_MTPRS) unchanged: the thresholds below are rows a rank of the
@@ -1595,6 +1901,110 @@ def _tune_v41_flash_ep4_large(config: MegaMoEConfig) -> MegaMoEConfig:
     )
 
 
+# Token bucket from which the V4.1-Flash EP4 / EP2 large-input tunes take their prefill knobs.
+PREFILL_MIN_BUCKET = 8192
+# The same for the EP4 layout itself.
+EP4_PREFILL_MIN_BUCKET = 4096
+# FusedStage1Knobs.shared_fused per bucket (A8W4: 96 producers, 40 ordered senders; A4W4: 64 producers).
+EP4_SHARED_PLANS = {
+    4096: (64, 256, 512, 119, 1, 0, 95, 3, 119, 4, 0, 0, 0),
+    8192: (64, 256, 512, 119, 2, 0, 95, 4, 119, 5, 0, 0, 0),
+    16384: (64, 256, 512, 119, 2, 0, 95, 0, 119, 0, 0, 0, 0),
+    32768: (64, 256, 512, 119, 2, 0, 95, 0, 119, 0, 0, 0, 0),
+}
+EP4_A4W4_SHARED_PLANS = {4096: (64, 256, 512, 151, 1, 0, 63, 2, 151, 2, 0, 0, 0)}
+# FusedStage1Knobs.shared_kernel_16ths per bucket (16: the kernel computes every row's shared expert).
+EP4_SHARED_KERNEL_16THS = {16384: 6, 32768: 6}
+
+
+def _tune_v41_flash_ep4_large(
+    config: MegaMoEConfig, bucket: int, ep4: bool = True
+) -> MegaMoEConfig:
+    """EP4 DeepSeek-V4.1-Flash large-input kernel: the base tune (_tune_v41_flash_ep4_large_base) with the schedule
+    measured at 16384 rows a rank on gfx950 (4 ranks; uniform, hot-expert and zipf routing).
+
+    GEMM1 claims by XCD and n-tile (xcd_n) and the dedup rows leave in the destinations' consumption order
+    (ordered_rows): with a hot expert per rank 8.34 -> 5.05 ms, zipf 1.0 10.68 -> 6.69 ms, uniform 4.96 -> 4.72 ms.
+    A later GEMM1 -> GEMM2 hand-over (early_p 7) belongs to that schedule. Each rank takes it per launch only where
+    it gains (skew_gate): under skewed routing, or from big_tokens tokens a rank; other launches run the base
+    tune's schedule (uniform routing below 16384 rows a rank paid 2-9% for the ordered rows).
+    Cached W1 (b_nt 0) and GEMM2 claim groups of 16 m-blocks come with the buckets from 4096 tokens; the smaller
+    ones keep the base tune's streamed W1 and groups of 8 (b_nt 0 and groups of 16 cost uniform routing 5% at 512
+    and 1024 tokens).
+    a_ahead stays off: with skewed routing (GEMM2 following GEMM1 closely) about one launch in five returned a few
+    wrong rows (a preloaded A read stale).
+    From PREFILL_MIN_BUCKET tokens the launch is bound by the bytes it writes to its peers: merged return rows
+    (ret_merge), 128-row GEMM2 units and the knobs below, measured on recorded prefill routing at 16384 rows a rank:
+    5.10 -> 4.26 ms a layer (uniform 4.71 -> 4.06 ms; EP2, which takes this tune, 6.98 -> 4.96 ms).
+    EP4 (ep4; EP2 passes False) takes them from EP4_PREFILL_MIN_BUCKET, with 96 producer CTAs and the skewed schedule
+    from a largest expert of 1/32 of the m-tiles (skew_den): recorded prefill routing cut to 4096 / 8192 rows a rank
+    has layers whose largest expert holds 1/15 .. 1/8 of them, which the 1/7 gate left on the uniform schedule
+    (their first GEMM1 unit at 800 us of a 2600 us launch at 8192 rows). The buckets of EP4_SHARED_PLANS also
+    compute the shared expert of a shared_in call in the kernel.
+    """
+    config = _tune_v41_flash_ep4_large_base(config)
+    config = replace(
+        config,
+        fused_stage1=replace(
+            config.fused_stage1, xcd_n=True, ordered_rows=True, skew_gate=True
+        ),
+        fused_stage2=replace(
+            config.fused_stage2, early_p=7, early_p_base=config.fused_stage2.early_p
+        ),
+    )
+    if bucket >= 4096:
+        config = replace(
+            config,
+            stage1=replace(config.stage1, b_nt=0),
+            fused_stage2=replace(config.fused_stage2, m_group=16),
+        )
+    if bucket >= (EP4_PREFILL_MIN_BUCKET if ep4 else PREFILL_MIN_BUCKET):
+        # Link-bound launches (the return rows are 60% of the bytes a rank writes to its peers): a token's first
+        # three routes to a remote rank return as one row, so 40 ordered senders keep the links busy; the m-tiles
+        # run 128-row GEMM2 units; the histogram takes one RMW a wave and expert and the plan's tile loop is spread
+        # over the wave (a hot expert held the launch gate and the plan); GEMM1 claims and prologues without serial
+        # load round trips.
+        config = replace(
+            config,
+            fused_stage1=replace(
+                config.fused_stage1,
+                hist_wave_groups=True,
+                plan_spread=True,
+                ordered_senders=40,
+                a_look=True,
+                final_a_align=True,
+                srcmap_uniform=True,
+                rows_batch=2,
+                ascale_wide=True,
+                claim_batch=True,
+                w_early=2,
+                trim_groups=True,
+            ),
+            fused_stage2=replace(
+                config.fused_stage2, unit128=2, unit128_a_look=1, ret_merge=3
+            ),
+        )
+    if ep4 and bucket >= EP4_PREFILL_MIN_BUCKET:
+        # 96 producers and the skew threshold at every bucket (from 16384 a rank of the bucket holds more than
+        # big_tokens rows, so the threshold changes nothing there). shared_in: the kernel computes the shared expert
+        # itself in 64-row units of 256 activation / 512 hidden columns, ahead of the first routed GEMM1 tile: the
+        # consumers that are not ordered senders take units before the launch gate and before the plan wait, the
+        # producers after their histogram (0: all that are left), while the senders' rows cross the links. From 16384
+        # the kernel takes 6/16 of the rows and the dense launches ahead of it the rest (EP4_SHARED_KERNEL_16THS): its
+        # units are free only while the workgroups would wait for rows, the dense launches cost less a row beyond that.
+        config = replace(
+            config,
+            stage1=replace(config.stage1, num_dispatch_cu=96),
+            fused_stage1=replace(
+                config.fused_stage1,
+                skew_den=32,
+                shared_fused=EP4_SHARED_PLANS.get(bucket, ()),
+                shared_kernel_16ths=EP4_SHARED_KERNEL_16THS.get(bucket, 16),
+            ),
+        )
+    return config
+
+
 def _tune_v41_flash_ep2_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP2 DeepSeek-V4.1-Flash small-input kernel (192 experts per rank), measured on gfx950 (MTPR 512; uniform, Zipf
     and hot-expert routing)."""
@@ -1610,14 +2020,65 @@ def _tune_v41_flash_ep2_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     return config
 
 
-def _tune_v41_flash_ep2_large(config: MegaMoEConfig) -> MegaMoEConfig:
-    """EP2 DeepSeek-V4.1-Flash large-input kernel (192 experts per rank), measured on gfx950 at MTPR 8192 and 16384;
-    it serves every large-input capacity (LARGE_M_MTPRS) unchanged, as the EP4 tune does.
+# The EP2 large-input tune's first prefill bucket and merged return rows a (token, remote rank).
+EP2_PREFILL_MIN_BUCKET = 4096
+EP2_RET_MERGE_ROWS = 5
+# In-kernel shared expert of the EP2 prefill buckets: units the front consumers, the producers and the plan-wait
+# consumers each claim ahead of the first routed tile, then the mid mode and its units.
+EP2_SHARED_PLANS = {
+    4096: (1, 3, 4, 0, 0),
+    8192: (2, 4, 5, 0, 0),
+    16384: (4, 8, 10, 2, 4),
+    32768: (8, 16, 20, 0, 0),
+}
+
+
+def _tune_v41_flash_ep2_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP2 DeepSeek-V4.1-Flash large-input kernel (192 experts per rank), measured on gfx950 at 4096 .. 32768 rows a
+    rank (uniform, hot-expert and zipf routing); it serves every large-input capacity (LARGE_M_MTPRS) unchanged, as
+    the EP4 tune does.
+
+    The EP4 tune with 96 producer CTAs (the EP4 rule's 3 64-expert waves are more than the CUs); its schedule knobs
+    stay, as the uniform-routing alternatives lose under skewed routing.
+    One link carries everything a rank exchanges, so the launch is link-bound from 4096 rows a rank: the prefill
+    set starts at EP2_PREFILL_MIN_BUCKET (1.95 -> 1.38 ms at 4096 rows, uniform routing), and all of a token's
+    remote routes go to the one peer, so EP2_RET_MERGE_ROWS of them return as one row (3 rows remove 52% of the
+    return rows, 5 remove 67%: 5% at 8192 and 16384 rows; 6 measure as 5).
+    The EP4 tune's two changes for 4096 / 8192 rows carry over to every prefill bucket: the skewed schedule from a
+    largest expert of 1/32 of the m-tiles (recorded prefill routing cut to 4096 / 8192 rows: 5-8% for A8W4, 2-6% for
+    A4W4, uniform routing unchanged; from 12288 rows a rank every launch is skewed by big_tokens already) and the
+    shared expert of a shared_in call computed in the kernel (EP2_SHARED_PLANS: 4-6% of such a call at 4096 / 8192
+    rows, 3-4% at 16384, 1-4% at 32768 for A8W4). From 8192 rows the GEMM2 CTAs leave GEMM1 earlier (early_p 5:
+    2-4% for A8W4; the A4W4 tune keeps 7).
     """
-    # The EP4 tune with 96 producer CTAs (the EP4 rule's 3 64-expert waves are more than the CUs); its schedule
-    # knobs stay, as the uniform-routing alternatives lose under skewed routing.
-    config = _tune_v41_flash_ep4_large(config)
-    return replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
+    prefill = bucket >= EP2_PREFILL_MIN_BUCKET
+    config = _tune_v41_flash_ep4_large(
+        config, max(bucket, PREFILL_MIN_BUCKET) if prefill else bucket, ep4=False
+    )
+    config = replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
+    if prefill:
+        config = replace(
+            config,
+            fused_stage2=replace(
+                config.fused_stage2,
+                ret_merge=EP2_RET_MERGE_ROWS,
+                early_p=(
+                    5 if bucket >= PREFILL_MIN_BUCKET else config.fused_stage2.early_p
+                ),
+            ),
+        )
+        front, prod, plan, mid, mid_units = EP2_SHARED_PLANS[bucket]
+        shared = (64, 256, 512, 119, front, 0, 95, prod, 119, plan, mid, mid_units, 0)
+        config = replace(
+            config,
+            fused_stage1=replace(
+                config.fused_stage1,
+                skew_den=32,
+                shared_fused=shared,
+                shared_kernel_16ths=16,
+            ),
+        )
+    return config
 
 
 def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -1640,55 +2101,391 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     return config
 
 
-def _tune_v41_flash_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4.1-Flash large-input kernel (48 experts per rank), measured on gfx950 at MTPR 16384 (8 ranks;
-    uniform, zipf and all-to-rank-0 routes). It serves every large-input capacity (LARGE_M_MTPRS) unchanged.
+def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
+    """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168).
 
-    The EP4 tune (_tune_v41_flash_ep4_large) carries over except its GEMM2 claim order, streamed W1 loads and
-    per-token combine wait; the measurements are in the PR.
+    K2.6 runs it at every LARGE_M_MTPRS capacity, V4-Pro A8W4 below MAX_MTPR_CLASS. The knobs are the EP8
+    V4.1-Flash tune's that fit the hidden-7168 LDS budget, plus 32-row GEMM1 short tails.
     """
-    config = _tune_v41_flash_ep4_large(config)
-    # One claim counter per work shard: XCD-affine claims put a skewed launch's hot experts on one XCD's CTAs.
-    # Cached W1 (b_nt 0): the larger experts' m-tiles reread the W1 slab from L2.
-    # comb_tok_wait off: a runtime whose ranks can end apart keeps its own route-major payload (GiBs per GPU).
+    # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.
     return replace(
         config,
-        stage1=replace(config.stage1, b_nt=0),
+        stage1=replace(config.stage1, num_dispatch_cu=48 * expert_waves),
+        fused_stage1=replace(
+            config.fused_stage1,
+            merge_release=True,
+            skip_payload_ready=True,
+            dedup_rows=True,
+            batch_rows=True,
+            presend_experts=8,
+            presend_rows=16384,
+            parallel_plan=True,
+            lean_plan=True,
+            tag_counts=True,
+            bucket_pairs=True,
+            early_hist=True,
+            payload_min_blocks=8,
+            payload_small_blocks=12,
+            payload_small_tokens=640,
+            one_row_acquire=True,
+            no_chunk_release=True,
+            a_async_lds=True,
+            ascale_packed=True,
+            epi_evec=8,
+            epi_lean=3,
+            early_clear=True,
+            peer_hoist=True,
+            short_tail_rows=32,
+        ),
         fused_stage2=replace(
             config.fused_stage2,
-            xcd_chunk=0,
-            m_group=0,
-            early_k=0,
+            row_align=128,
+            scale_stage=True,
+            a_dma_uniform=True,
+            skip_pad=True,
+            epi_lean=True,
+            ascale_lds=True,
+            route_i8=True,
+            comb_tok_wait=True,
+        ),
+    )
+
+
+# Per-bucket small-input knobs of EP8 DeepSeek-V4.1-Flash (48 experts a rank) on top of _tune_v41_flash_ep8_small
+# (A8W4): bucket -> group -> field -> value; the buckets not listed keep that tune. None of them changes what the
+# ranks and launches exchange or what a tile computes (grid, producer CTAs, unit order), so the outputs are those of
+# the tune without them, bit for bit (op_tests/multigpu_tests/test_mega_moe_v41.py --check tables). Measured on
+# gfx950, 8 ranks, with decode routes of a DeepSeek-V4.1-Flash DEP8 service and uniform / Zipf / hot-expert routes
+# (CUDA-graph replays against the tune without the table in the same process): one CTA a CU at 8 and 16 tokens,
+# where a launch has few m-tiles; en_order 7 from 16 tokens (an expert's m-tiles read each weight tile together);
+# 32 producer CTAs at 32 tokens.
+_V41_FLASH_EP8_SMALL_KNOBS = {
+    8: {"stage1": {"grid_mult": 1}},
+    16: {"stage1": {"grid_mult": 1}, "fused_stage1": {"en_order": 7}},
+    32: {"stage1": {"num_dispatch_cu": 32}, "fused_stage1": {"en_order": 7}},
+    64: {"fused_stage1": {"en_order": 7}},
+    128: {"fused_stage1": {"en_order": 7}},
+    256: {"fused_stage1": {"en_order": 7}},
+}
+
+
+# Per-bucket small-input knobs of EP4 DeepSeek-V4.1-Flash (96 experts a rank) on top of _tune_v41_flash_ep4_small
+# (A8W4), in _fused_config's EP4 branch only: the EP8 and EP2 tunes start from _tune_v41_flash_ep4_small and keep
+# their configs. At 24..191 rows a rank (DeepSeek-V4.1-Flash DEP4 decode) the tune's 224 producer CTAs hold the
+# plan back: fewer producers, the head pointers in SGPRs and en_order 7. Bit for bit the outputs of the tune
+# without them, as the EP8 table; measured on gfx950, 4 ranks, the same kinds of routes.
+_V41_FLASH_EP4_SMALL_KNOBS = {
+    32: {
+        "stage1": {"num_dispatch_cu": 32},
+        "fused_stage1": {"head_uniform": True, "en_order": 7},
+    },
+    64: {
+        "stage1": {"num_dispatch_cu": 32},
+        "fused_stage1": {"head_uniform": True, "en_order": 7},
+    },
+    128: {
+        "stage1": {"num_dispatch_cu": 96},
+        "fused_stage1": {"head_uniform": True, "en_order": 7},
+    },
+}
+
+
+def _with_bucket_knobs(config: MegaMoEConfig, knobs: dict | None) -> MegaMoEConfig:
+    """``config`` with one bucket's entry of a per-bucket knob table (group -> field -> value)."""
+    if not knobs:
+        return config
+    stage1 = replace(config.stage1, **knobs.get("stage1", {}))
+    return replace(
+        config,
+        stage1=stage1,
+        stage2=replace(
+            config.stage2, block_m=stage1.sort_block_m, **knobs.get("stage2", {})
+        ),
+        fused_stage1=replace(config.fused_stage1, **knobs.get("fused_stage1", {})),
+        fused_stage2=replace(config.fused_stage2, **knobs.get("fused_stage2", {})),
+    )
+
+
+def _tune_v41_flash_ep8_draft_small(
+    config: MegaMoEConfig, bucket: int
+) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4.1-Flash DSpark draft MoE (16 experts a rank, topk 3), small-input kernel.
+
+    The 48-expert EP8 tune (_tune_v41_flash_ep8_small, without its per-bucket table) with a BF16 GEMM2 return on
+    every rank (bf16_rows_always, BF16_RETURN_LAYOUTS), as the layout's staged route. The activations (MXFP8),
+    weights (FP4) and BF16 return are the staged route's; only the route and its schedule change.
+    """
+    config = _tune_v41_flash_ep8_small(config, bucket)
+    return replace(
+        config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+    )
+
+
+# Token bucket from which the V4.1-Flash EP8 large-input tunes take their prefill knobs.
+EP8_PREFILL_MIN_BUCKET = 2048
+# shared_in at EP8: units a front consumer / producer / plan-wait consumer claims of the wide in-kernel shared expert.
+_EP8_SHARED_UNITS = {2048: (1, 1, 2), 4096: (1, 2, 3), 8192: (2, 3, 4)}
+
+
+def _ep8_shared_fused(bucket: int, buckets: tuple) -> tuple:
+    """The EP8 prefill shared_fused plan of a token bucket in ``buckets`` (() elsewhere: the dense launches): 64-row
+    m-tiles in units of 256 activation / 512 hidden columns, claimed ahead of the first routed GEMM1 tile by the 96
+    consumers that are not ordered senders and the 95 producers. From 16384 tokens, and for A4W4 outside 4096, the
+    dense launches ahead of the kernel are faster (measured)."""
+    if bucket not in buckets:
+        return ()
+    front, prod, plan = _EP8_SHARED_UNITS[bucket]
+    return (64, 256, 512, 96, front, 0, 95, prod, 96, plan, 0, 0, 0)
+
+
+def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4.1-Flash large-input kernel (48 experts per rank), measured on gfx950 at MTPR 16384 (8 ranks;
+    uniform, hot-expert and zipf routes). It serves every large-input capacity (LARGE_M_MTPRS) unchanged.
+
+    The EP4 schedule (_tune_v41_flash_ep4_large: xcd_n, ordered_rows, skew_gate, early_p 7) with cached W1 and GEMM2
+    claim groups of 16 at every bucket, and without the per-token combine wait; the measurements are in the PR.
+    From EP8_PREFILL_MIN_BUCKET tokens the EP4 prefill knobs that are not about link bytes: 128-row GEMM2 units, the
+    plan's tile loop spread over the wave and the GEMM1 claim / prologue set. Seven links a rank leave the launch
+    GEMM-bound, so merged return rows (ret_merge) and fewer ordered senders lose here.
+    """
+    config = _tune_v41_flash_ep4_large_base(config)
+    # big_tokens 3072: twice EP4's rows an expert, so uniform routing gains from 4096 tokens a rank (it loses below).
+    # early_p_base 16: a launch the gate leaves on the base schedule keeps every CTA in GEMM1 to its end.
+    # comb_tok_wait off: a runtime whose ranks can end apart keeps its own route-major payload (GiBs per GPU).
+    config = replace(
+        config,
+        stage1=replace(config.stage1, b_nt=0),
+        fused_stage1=replace(
+            config.fused_stage1,
+            xcd_n=True,
+            ordered_rows=True,
+            skew_gate=True,
+            big_tokens=3072,
+        ),
+        fused_stage2=replace(
+            config.fused_stage2,
+            m_group=16,
+            early_p=7,
+            early_p_base=16,
             early_p_mid=0,
-            early_xcd=False,
             comb_tok_wait=False,
+        ),
+    )
+    if bucket >= EP8_PREFILL_MIN_BUCKET:
+        config = replace(
+            config,
+            fused_stage1=replace(
+                config.fused_stage1,
+                plan_spread=True,
+                a_look=True,
+                final_a_align=True,
+                srcmap_uniform=True,
+                rows_batch=2,
+                ascale_wide=True,
+                claim_batch=True,
+                w_early=2,
+                trim_groups=True,
+            ),
+            fused_stage2=replace(config.fused_stage2, unit128=2, unit128_a_look=1),
+        )
+    return replace(
+        config,
+        fused_stage1=replace(
+            config.fused_stage1,
+            shared_fused=_ep8_shared_fused(bucket, (2048, 4096, 8192)),
+            # At 8192 the kernel computes 4/16 of the rows' shared expert, the dense launches the rest (1%).
+            shared_kernel_16ths=4 if bucket == 8192 else 16,
         ),
     )
 
 
 def _tune_v41_flash_ep8_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """A4W4 EP8 DeepSeek-V4.1-Flash small-input kernel: the A8W4 tune (_tune_v41_flash_ep8_small), measured on gfx950
-    (8 ranks, MTPR 16384 routes suite, uniform, zipf 1.0 and all-to-rank-0 routing). Launch protocol knobs are
-    unchanged.
+    (8 ranks, MTPR 16384 routes suite, uniform, zipf 1.0 and all-to-rank-0 routing; the 512 bucket also on recorded
+    decode routing at 384 rows a rank, the 256 bucket on hot-expert routing at 256..376 rows).
     """
     if bucket == 1:
         # Cached W1 (b_nt 0) instead of the EP4 1-token tune's streamed W1.
         return replace(config, stage1=replace(config.stage1, b_nt=0))
-    return config
-
-
-def _tune_v41_flash_ep8_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """A4W4 EP8 DeepSeek-V4.1-Flash large-input kernel: the A8W4 tune (_tune_v41_flash_ep8_large) per EP-wide
-    max_tokens bucket, measured on gfx950 (8 ranks, MTPR 16384 routes suite, uniform, zipf 1.0 and all-to-rank-0
-    routing). 512 and 1024 rows keep the A8W4 tune.
-    """
-    if bucket >= 2048:
-        # Fewer payload producers per destination (4, not 8) from 2048 rows.
+    if bucket in (256, 512):
+        # Run-time per rank, so a launch without a hot expert keeps the m-tile schedule.
+        # A rank with a hot expert (dozens of m-tiles) runs its units column by column, so the expert's tiles read
+        # each weight stripe from L2; the FP8 rows such ranks send leave two a store and their combine loads every
+        # route at once. The 512 bucket (it has the early GEMM2 claim word) also runs two tiles of a GEMM1 column
+        # as one unit and the columns over two halves of a slice, so GEMM2 does not wait for the last column.
+        pair = bucket == 512
+        # shared_in at the 512 bucket: 128 producers (one round still sends 512 tokens) instead of 224, on the CUs
+        # of four XCDs, leave 127 CUs of the other XCDs for the shared GEMM1 units, whose 128-row m-tiles pass the
+        # shared weights 3 times at 384 rows, not 6.
+        # A rank with a hot expert reduces on its whole grid: it ends the launch, and its FP8 combine is the longest.
         return replace(
             config,
-            fused_stage1=replace(config.fused_stage1, payload_min_blocks=4),
+            fused_stage1=replace(
+                config.fused_stage1,
+                n_major=2,
+                g1_pair=pair,
+                n_major_halves=pair,
+                shared_dispatch_cu=128 if pair else 0,
+                shared_dispatch_xcd=pair,
+                shared_tile=(128, 64, 128) if pair else (),
+            ),
+            fused_stage2=replace(
+                config.fused_stage2,
+                comb_fp8_flat=True,
+                wide_fp8=True,
+                comb_hot_reducers=512 if pair else 0,
+            ),
         )
     return config
+
+
+def _tune_v41_flash_ep8_a8w4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """A8W4 EP8 DeepSeek-V4.1-Flash small-input kernel on top of _tune_v41_flash_ep8_small: the 512 bucket takes the
+    A4W4 512 bucket's decode knobs (_tune_v41_flash_ep8_a4w4_small) except the pair unit, measured on gfx950 on
+    recorded decode routing and uniform routing at 384 rows a rank."""
+    if bucket != 512:
+        return config
+    return replace(
+        config,
+        fused_stage1=replace(
+            config.fused_stage1,
+            n_major=2,
+            n_major_halves=True,
+            shared_dispatch_cu=128,
+            shared_dispatch_xcd=True,
+            shared_tile=(128, 64, 128),
+        ),
+        fused_stage2=replace(
+            config.fused_stage2,
+            comb_fp8_flat=True,
+            wide_fp8=True,
+            comb_hot_reducers=512,
+        ),
+    )
+
+
+def _tune_v41_flash_ep8_small_256_of_512(
+    config: MegaMoEConfig, config_512: MegaMoEConfig, quant: str
+) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4.1-Flash, the 256 token bucket of the 512-token runtime: 257..383 rows a rank pick it (the
+    nearest bucket) and run the 512-token kernel geometry. Measured on gfx950 at 320 and 376 rows a rank (uniform
+    routing, three hot experts on three ranks and on one rank).
+
+    A8W4: the 512 bucket's config with the 256 bucket's own unit order (en_order, _V41_FLASH_EP8_SMALL_KNOBS), which
+    the ranks without a hot expert run; the others run n_major. A4W4: the 512 bucket's shared_in knobs only (its
+    producers on four XCDs and the 128-row shared tile); its pair unit, column halves and early GEMM2 lose without
+    shared_in on uniform routing and on hot experts spread over the ranks.
+    """
+    if quant != "a4w4":
+        return replace(
+            config_512,
+            fused_stage1=replace(
+                config_512.fused_stage1, en_order=config.fused_stage1.en_order
+            ),
+        )
+    shared = config_512.fused_stage1
+    return replace(
+        config,
+        fused_stage1=replace(
+            config.fused_stage1,
+            shared_dispatch_cu=shared.shared_dispatch_cu,
+            shared_dispatch_xcd=shared.shared_dispatch_xcd,
+            shared_tile=shared.shared_tile,
+        ),
+    )
+
+
+def _tune_v41_flash_ep8_a4w4_large(
+    config: MegaMoEConfig, bucket: int, mtpr: int
+) -> MegaMoEConfig:
+    """A4W4 EP8 DeepSeek-V4.1-Flash large-input kernel: the A8W4 tune (_tune_v41_flash_ep8_large) per EP-wide
+    max_tokens bucket, measured on gfx950 (8 ranks, MTPR 16384 routes suite, uniform, zipf 1.0 and all-to-rank-0
+    routing; the 512 and 1024 buckets at MTPR 1024, 512..1024 rows a rank, uniform, hot-expert and zipf routing).
+    """
+    if bucket >= EP8_PREFILL_MIN_BUCKET:
+        # Fewer payload producers per destination (4, not 8) from 2048 rows; the histogram takes one RMW a wave and
+        # expert (a hot expert's counter held the launch gate) and the early workgroups leave GEMM1 after 5/16 of it.
+        return replace(
+            config,
+            fused_stage1=replace(
+                config.fused_stage1,
+                payload_min_blocks=4,
+                hist_wave_groups=True,
+                shared_fused=_ep8_shared_fused(bucket, (4096,)),
+                shared_kernel_16ths=16,
+            ),
+            fused_stage2=replace(config.fused_stage2, early_p=5),
+        )
+    # Up to 1024 rows an expert has about one m-tile, so every W1 stripe is read from DRAM once: streamed W1
+    # (b_nt 3), and the plan's tile loop spread over the wave (a hot expert's tiles no longer hold every rank's GEMM1).
+    # A hot expert's full tiles keep cached W1 (multi_tile_cached_w), and a rank's few thousand dedup rows all go by
+    # the presend before the plan (presend_all_tokens): the 63 ordered senders needed until 100 us of a 350 us launch.
+    config = replace(
+        config,
+        stage1=replace(config.stage1, b_nt=3),
+        fused_stage1=replace(
+            config.fused_stage1,
+            plan_spread=True,
+            multi_tile_cached_w=True,
+            presend_all_tokens=1024,
+            # A GEMM1 unit's claim and prologue without serial load round trips (15.5 us outside its K-loop, from
+            # 19.1), and a tile whose rows end in its 5th..7th row group skips the padding groups' MFMAs.
+            a_look=True,
+            final_a_align=True,
+            srcmap_uniform=True,
+            rows_batch=2,
+            ascale_wide=True,
+            claim_batch=True,
+            w_early=2,
+            trim_groups=True,
+        ),
+        fused_stage2=replace(config.fused_stage2, meta_batch=True),
+    )
+    if mtpr <= 1024:
+        # The smallest capacity: the combine starts per token (its own payload costs MiBs here), two waves share a
+        # token's reduce, and the launch has no handshake and no count round (the consumers' first GEMM1 unit 6 us
+        # earlier); payload task rounds follow the largest count.
+        config = replace(
+            config,
+            fused_stage1=replace(
+                config.fused_stage1,
+                free_launch=True,
+                early_counts=True,
+                exact_chunks=True,
+                # shared_in: the kernel computes the shared expert itself (64-row m-tiles, a workgroup a unit of 128
+                # activation / 256 hidden columns): the consumers take a GEMM1 unit each before the launch gate, the
+                # producers a unit after their histogram, the consumers one more before the plan wait.
+                shared_fused=(64, 128, 256, 159, 1, 0, 95, 1, 159, 1, 0, 0, 0),
+            ),
+            # Recorded decode routing (a few experts with dozens of full m-tiles on one rank): a rank whose plan takes
+            # the skewed schedule runs those m-tiles as 128-row GEMM2 units (half the claims, closes and store drains
+            # per row), and its early workgroups leave GEMM1 for GEMM2 after 5/16 of it. Other ranks keep the 64-row
+            # walk.
+            fused_stage2=replace(
+                config.fused_stage2,
+                comb_tok_wait=True,
+                comb_split=2,
+                unit128=2,
+                unit128_a_look=1,
+                unit128_gate=True,
+                early_p=5,
+            ),
+        )
+    return config
+
+
+def _tune_v41_flash_ep8_a8w4_large(
+    config: MegaMoEConfig, bucket: int, mtpr: int
+) -> MegaMoEConfig:
+    """A8W4 EP8 DeepSeek-V4.1-Flash large-input kernel on top of _tune_v41_flash_ep8_large: the smallest capacity
+    takes the A4W4 decode tune of its buckets (_tune_v41_flash_ep8_a4w4_large, its in-kernel shared expert
+    included), measured on gfx950 on recorded decode routing and uniform routing at 630 and 720 rows a rank.
+    """
+    if mtpr > 1024 or bucket >= EP8_PREFILL_MIN_BUCKET:
+        return config
+    config = _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
+    # FP8 A operands take twice the registers: the GEMM1 epilogue's staging addresses stay out of the spill slots.
+    return replace(config, fused_stage1=replace(config.fused_stage1, epi_lean=11))
 
 
 def _tune_v41_flash_ep4_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -1709,11 +2506,21 @@ def _tune_v41_flash_ep4_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMo
     4096 tokens, measured on gfx950 (4 ranks, routes suite, MTPR 16384)."""
     if bucket >= 4096:
         # GEMM-bound launches: cached W1 (the m-tiles of an expert reread its slab from L2), fewer producer CTAs
-        # and an earlier GEMM2 start: 4-5% at 4096..16384.
+        # and an earlier GEMM2 start: 4-5% at 4096..16384. The in-kernel shared expert with this tune's plan (from
+        # 8192 rows the dense launches are as fast or faster).
         return replace(
             config,
             stage1=replace(config.stage1, b_nt=0, num_dispatch_cu=64),
-            fused_stage2=replace(config.fused_stage2, early_p=2),
+            fused_stage1=replace(
+                config.fused_stage1,
+                shared_fused=EP4_A4W4_SHARED_PLANS.get(bucket, ()),
+                shared_kernel_16ths=16,
+            ),
+            fused_stage2=replace(
+                config.fused_stage2,
+                early_p=5 if config.fused_stage1.ordered_rows else 2,
+                early_p_base=2,
+            ),
         )
     return config
 
@@ -1728,14 +2535,29 @@ def _tune_v41_flash_ep2_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
     return config
 
 
-def _tune_v41_flash_ep2_a4w4_large(config: MegaMoEConfig) -> MegaMoEConfig:
+def _tune_v41_flash_ep2_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """A4W4 EP2 DeepSeek-V4.1-Flash large-input kernel: the A8W4 tune (_tune_v41_flash_ep2_large) with the changes
-    measured for A4W4 on gfx950 (routes suite, MTPR 16384, max_tokens 513..16384), one config for every bucket.
+    measured for A4W4 on gfx950 (routes suite, MTPR 16384, max_tokens 513..16384; e2e at 32768).
     """
-    # The presend covers twice the local experts (16): 6.45 -> 6.19 ms at 16384 tokens, neutral below.
-    return replace(
-        config, fused_stage1=replace(config.fused_stage1, presend_experts=16)
+    # The presend covers twice the local experts (16): 6.45 -> 6.19 ms at 16384 tokens, neutral below. The A8W4
+    # tune's earlier GEMM2 start (early_p 5) measured within noise for A4W4, and at 32768 rows its in-kernel shared
+    # expert cost a shared_in call 0.3-2.4% with every plan tried: the dense launches stay there.
+    config = replace(
+        config,
+        fused_stage1=replace(config.fused_stage1, presend_experts=16),
+        fused_stage2=replace(config.fused_stage2, early_p=7),
     )
+    if bucket == 32768:
+        config = replace(
+            config, fused_stage1=replace(config.fused_stage1, shared_fused=())
+        )
+    if bucket == 16384:
+        # The kernel computes 6/16 of a shared_in call's rows, the dense launches the rest: 0-2% of such a call
+        # (uniform routing lost 1-2% to the dense launches with every row in the kernel).
+        config = replace(
+            config, fused_stage1=replace(config.fused_stage1, shared_kernel_16ths=6)
+        )
+    return config
 
 
 def _tune_a4w4_small(
@@ -1769,7 +2591,7 @@ def _tune_a4w4_v4_pro_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig
 
 
 def _tune_a4w4_large(
-    config: MegaMoEConfig, layout: tuple[int, int, int, int], bucket: int
+    config: MegaMoEConfig, layout: tuple[int, int, int, int], bucket: int, mtpr: int
 ) -> MegaMoEConfig:
     """A4W4 large-input kernel of a fused layout: the layout's A8W4 tune unless measured otherwise.
 
@@ -1781,11 +2603,11 @@ def _tune_a4w4_large(
     if layout == V41_FLASH_EP4_LAYOUT:
         return _tune_v41_flash_ep4_a4w4_large(config, bucket)
     if layout == V41_FLASH_EP2_LAYOUT:
-        return _tune_v41_flash_ep2_a4w4_large(config)
+        return _tune_v41_flash_ep2_a4w4_large(config, bucket)
     if layout == V4_PRO_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
-        return _tune_v41_flash_ep8_a4w4_large(config, bucket)
+        return _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
     return config
 
 
@@ -1795,7 +2617,7 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     # The EP4 V4.1-Flash knob set without what V4-Pro's dims cannot take: GEMM1 fold_tail (with mid_tail_rows)
     # overflows LDS at 128 x 512 tiles, and GEMM2 fold_tail (with nt_single, early_p_mid) and ascale_lds need
     # A-scale LDS rounds a 3072 inter dim does not give. Cached W1 (b_nt 0): each expert's m-tiles reread its slab.
-    config = _tune_v41_flash_ep4_large(config)
+    config = _tune_v41_flash_ep4_large_base(config)
     config = replace(
         config,
         stage1=replace(config.stage1, b_nt=0),
@@ -1818,6 +2640,26 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP4 MiniMax-M3.1 small-input kernel (32 experts per rank, top-4), measured on gfx950 with captured routing:
+    the EP4 DeepSeek-V4.1-Flash tune (_tune_v41_flash_ep4_small), both quants, with a BF16 combine wire at any
+    row count (the M3.1 numerics). Other buckets than 128 keep that tune unmeasured on M3.1.
+    """
+    config = _tune_v41_flash_ep4_small(config, bucket)
+    config = replace(
+        config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+    )
+    if bucket == 128:
+        # The decode points (96-152 rows a rank): cached W1, and GEMM2 CTAs leaving GEMM1 after 2/16 of its work
+        # so the GEMM2 scatter overlaps it: 1-8% at the c140 / c150 points.
+        config = replace(
+            config,
+            stage1=replace(config.stage1, b_nt=0),
+            fused_stage2=replace(config.fused_stage2, early_k=2, early_p=2),
+        )
+    return config
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -1828,20 +2670,36 @@ def _fused_config(
     inter_dim: int,
     quant: str,
 ) -> MegaMoEConfig:
-    layout = (world_size, experts_per_rank, model_dim, inter_dim)
+    layout = v41_flash_base_layout(
+        world_size, experts_per_rank, model_dim, inter_dim
+    ) or (world_size, experts_per_rank, model_dim, inter_dim)
     expert_waves = (experts_per_rank + 63) // 64
     if mtpr in LARGE_M_MTPRS:
         config = _large_m_config(expert_waves)
         if layout == V41_FLASH_EP4_LAYOUT:
-            config = _tune_v41_flash_ep4_large(config)
+            config = _tune_v41_flash_ep4_large(config, bucket)
         elif layout == V41_FLASH_EP2_LAYOUT:
-            config = _tune_v41_flash_ep2_large(config)
+            config = _tune_v41_flash_ep2_large(config, bucket)
         elif layout == V41_FLASH_EP8_LAYOUT:
-            config = _tune_v41_flash_ep8_large(config)
+            config = _tune_v41_flash_ep8_large(config, bucket)
         if quant == "a4w4":
-            return _tune_a4w4_large(config, layout, bucket)
+            return _tune_a4w4_large(config, layout, bucket, mtpr)
+        if layout == K26_EP8_LAYOUT or (
+            layout == V4_PRO_EP8_LAYOUT and mtpr < MAX_MTPR_CLASS
+        ):
+            config = _tune_ep8_h7168_large(config, expert_waves)
+            if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
+                # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
+                # give more m-blocks than those bytes hold.
+                config = replace(
+                    config,
+                    fused_stage2=replace(config.fused_stage2, skip_pad=False),
+                )
+            return config
         if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
             return _tune_v4_pro_large(config, bucket)
+        if layout == V41_FLASH_EP8_LAYOUT:
+            return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
         return config
     block_m = _small_m_block_m(bucket, world_size)
     config = MegaMoEConfig(
@@ -1851,12 +2709,37 @@ def _fused_config(
     )
     if layout == V41_FLASH_EP4_LAYOUT:
         config = _tune_v41_flash_ep4_small(config, bucket)
+        if quant == "a8w4":
+            config = _with_bucket_knobs(config, _V41_FLASH_EP4_SMALL_KNOBS.get(bucket))
     elif layout == V41_FLASH_EP2_LAYOUT:
         config = _tune_v41_flash_ep2_small(config, bucket)
-    elif layout == V41_FLASH_EP8_LAYOUT:
+    elif layout == V41_FLASH_EP8_LAYOUT or (
+        quant == "a8w4" and layout == K26_EP8_LAYOUT
+    ):
+        # EP8 Kimi-K2.6 A8W4 takes the EP8 V4.1-Flash tune: the same 8 x 48-expert layout and launch protocol.
         config = _tune_v41_flash_ep8_small(config, bucket)
+        if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
+            config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
+    elif layout == V41_FLASH_EP8_DRAFT_LAYOUT:
+        config = _tune_v41_flash_ep8_draft_small(config, bucket)
+    elif layout in BF16_RETURN_LAYOUTS:
+        config = replace(
+            config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+        )
+    elif layout == M31_EP4_LAYOUT:
+        config = _tune_m31_ep4_small(config, bucket)
     if quant == "a4w4":
         config = _tune_a4w4_small(config, layout, bucket)
+    elif layout == V41_FLASH_EP8_LAYOUT:
+        config = _tune_v41_flash_ep8_a8w4_small(config, bucket)
+    if layout == V41_FLASH_EP8_LAYOUT and (bucket, mtpr) == (256, 512):
+        config = _tune_v41_flash_ep8_small_256_of_512(
+            config,
+            _fused_config(
+                512, mtpr, world_size, experts_per_rank, model_dim, inter_dim, quant
+            ),
+            quant,
+        )
     return config
 
 
@@ -1880,7 +2763,13 @@ def select_fused_config(
         raise ValueError(f"quant={quant!r} must be one of {FUSED_QUANTS}")
     if mtpr <= 0 or mtpr & (mtpr - 1):
         raise ValueError(f"mtpr={mtpr} must be a positive power of two")
-    if mtpr > SMALL_M_MAX_MTPR and mtpr not in LARGE_M_MTPRS:
+    if mtpr > SMALL_M_MAX_MTPR and not large_m_layout_mtpr(
+        mtpr,
+        world_size=world_size,
+        experts_per_rank=experts_per_rank,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+    ):
         raise ValueError(f"no small- or large-input config for mtpr={mtpr}")
     if not 0 <= tokens <= mtpr:
         raise ValueError(f"tokens={tokens} must be in [0, {mtpr}]")
