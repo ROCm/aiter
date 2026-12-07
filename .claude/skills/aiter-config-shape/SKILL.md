@@ -50,6 +50,15 @@ CSVs, or touch anything under `aiter/configs/**`.
    report 256) are only distinguishable by `gfx`. Keep the real `gfx` the tuner
    wrote; don't drop the column. Legacy files without `gfx` are backfilled from
    `cu_num` (256→gfx950, 80/304→gfx942) — do not rely on that for new archs.
+7. **Every tuned OPUS candidate kernel must be tail-safe (`m_align == 1`, no
+   `pm0`/`nob`/fixed `supported_shapes`).** A row tuned at `M` (for example
+   `M = 16384` or `8192`) also serves every smaller unaligned `M` whose
+   padded-M lookup rounds to it (for example `M = 8193`). If a tuned OPUS row
+   selects a kernel with `m_align > 1`, `pad_m=False` (`pm0`), `no_oob`/`nob`,
+   or a fixed `supported_shapes` list, runtime rejects the row on unaligned `M`
+   and falls back to an untuned heuristic kernel (triggering slow paths or
+   FlyDSL AOT cache misses). Verify every added `opus` row against
+   `csrc/opus_gemm/opus_gemm_common.py::get_registry(...)` before merging.
 
 ## Detect: run the guard
 
@@ -78,6 +87,35 @@ type(core.AITER_CONFIGS).get_config_file.cache_clear()
 core.AITER_CONFIGS.get_config_file(
     "AITER_CONFIG_GEMM_BF16", f"{tmp}/aiter/configs/bf16_tuned_gemm.csv", "bf16_tuned_gemm"
 )  # raises RuntimeError listing duplicate rows + which files
+```
+
+To verify Rule 7 (every tuned OPUS row uses an `m_align == 1`, tail-safe kernel):
+
+```python
+import csv, sys
+sys.path.insert(0, "csrc/opus_gemm")
+import opus_gemm_common as oc
+
+path = "aiter/configs/model_configs/dsv4_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+family = "a8w8_blockscale_bpreshuffle"  # or "a16w16", "a4w4", "a8w8_mxfp8_bpreshuffle"
+bad = []
+with open(path, newline="") as f:
+    for line_no, r in enumerate(csv.DictReader(l for l in f if not l.startswith("#")), 2):
+        if r.get("libtype") != "opus":
+            continue
+        kid = int(float(r.get("kernelId") or r.get("solidx")))
+        cu = int(float(r.get("cu_num") or 256))
+        inst = oc.get_registry(family, r["gfx"], cu).get(kid)
+        co = (inst.bpreshuffle_co or {}) if inst else {}
+        if (
+            inst is None
+            or inst.m_align != 1
+            or co.get("pad_m") is False
+            or "nob" in str(co.get("variant", ""))
+            or co.get("supported_shapes") is not None
+        ):
+            bad.append((line_no, r["M"], r["N"], r["K"], kid, getattr(inst, "m_align", None)))
+assert not bad, f"Found {len(bad)} non-m_align=1 / non-padM OPUS rows: {bad[:10]}"
 ```
 
 ## Find which rows/files collide
@@ -163,3 +201,6 @@ After resolving, re-run the guard until it passes.
 - ❌ Dropping/zeroing the `gfx` column so shapes look distinct.
 - ❌ Re-implementing the merge/dedup in a new script — call the runtime or the
   guard test instead.
+- ❌ Committing tuned OPUS rows whose candidate kernel has `m_align > 1`,
+  `pad_m=False` (`pm0`), `no_oob`/`nob`, or fixed `supported_shapes` (breaks
+  padded-M lookups at unaligned `M` such as `M = 8193`).
