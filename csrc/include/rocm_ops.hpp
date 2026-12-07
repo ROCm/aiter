@@ -190,7 +190,8 @@ namespace py = pybind11;
     m.def("add_", &aiter_add_, "apply for add_ with transpose and broadcast."); \
     m.def("mul_", &aiter_mul_, "apply for mul_ with transpose and broadcast."); \
     m.def("sub_", &aiter_sub_, "apply for sub_ with transpose and broadcast."); \
-    m.def("div_", &aiter_div_, "apply for div_ with transpose and broadcast.");
+    m.def("div_", &aiter_div_, "apply for div_ with transpose and broadcast."); \
+    m.def("binary_host_scalar", &binary_host_scalar, "apply add / sub / mul with a host scalar.");
 #define AITER_UNARY_PYBIND                                                        \
     AITER_SET_STREAM_PYBIND;                                                      \
     m.def(                                                                        \
@@ -2422,7 +2423,17 @@ namespace py = pybind11;
           py::arg("kv_nope"),                        \
           py::arg("kv_aux"),                         \
           py::arg("cos_cache") = std::nullopt,       \
-          py::arg("sin_cache") = std::nullopt);
+          py::arg("sin_cache") = std::nullopt);      \
+    m.def("mla_nvfp4_prefill_update_cache",          \
+          &aiter::mla_nvfp4_prefill_update_cache,    \
+          py::arg("k_nope"),                         \
+          py::arg("k_rope"),                         \
+          py::arg("gather"),                         \
+          py::arg("page_ids"),                       \
+          py::arg("tile_ids"),                       \
+          py::arg("valid_tokens"),                   \
+          py::arg("kv_nope"),                        \
+          py::arg("kv_aux"));
 
 #define SMOOTHQUANT_PYBIND                      \
     m.def("smoothquant_fwd", &smoothquant_fwd); \
