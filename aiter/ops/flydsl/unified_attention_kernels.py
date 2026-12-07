@@ -84,23 +84,25 @@ _AOT_NUM_KV_HEADS = 4
 # ROCM_AITER_FA's prefill for Qwen3-VL, Qwen3, Qwen3-Next and Qwen3.5 per GPU.
 _AOT_SUBPAGE_HEADS = ((8, 4), (4, 8), (4, 16), (1, 8))
 
-# Packed BN64 split-KV (bf16 output, query rows > 1). A launch whose workgroups fill fewer than
-# _SPLIT_TARGET_WGS_PER_CU per CU splits each q-block's KV tiles evenly, keeping at least _SPLIT_MIN_TILES
-# 64-token tiles per split. Prefill and other full grids keep the single-pass body.
-_SPLIT_TARGET_WGS_PER_CU = 4
+# Packed BN64 split-KV (bf16 output, query rows > 1). Splits are picked against one resident round of
+# workgroups (WGs per CU x CUs): each q-block's KV tiles are split evenly, and the split count minimises
+# rounds(s) / s + _SPLIT_COST * s, the second term standing for partial stores plus combine (measured 2-3% of the
+# kernel per extra split). Each split keeps at least _SPLIT_MIN_TILES 64-token tiles. A grid that already
+# fills a round keeps the single-pass body (prefill).
+_SPLIT_COST = 0.01
 _SPLIT_MIN_TILES = 32
 _SPLIT_MAX = 16
 
 
-def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, num_cu: int) -> int:
-    """Splits so num_wgs * splits reaches the target, capped by the per-split tile floor."""
-    target = _SPLIT_TARGET_WGS_PER_CU * num_cu
-    if num_wgs >= target // 2:
+def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, slots: int) -> int:
+    if num_wgs >= slots:
         return 1
-    want = -(-target // num_wgs)
     tiles = -(-max_seqlen_k // _PAGE_SIZE)
-    cap = max(1, tiles // _SPLIT_MIN_TILES)
-    return max(1, min(want, cap, _SPLIT_MAX))
+    cap = max(1, min(_SPLIT_MAX, tiles // _SPLIT_MIN_TILES))
+    return min(
+        range(1, cap + 1),
+        key=lambda s: -(-num_wgs * s // slots) / s + _SPLIT_COST * s,
+    )
 
 
 # Lanes per wave in packed BN64's cu_seqlens_q scan.
@@ -975,8 +977,11 @@ def flydsl_unified_attention(
             and max_seqlen_q > 1
             and not _flydsl_runtime.run_only
         ):
-            num_wgs = num_kv_heads * (int(q.shape[0]) // (128 // group) + num_seqs)
-            splits = _packed_kv_splits(num_wgs, int(max_seqlen_k), target_num_prgms)
+            # Real q-blocks only: the grid's spare slots (one per sequence) exit at once.
+            num_wgs = num_kv_heads * -(-int(q.shape[0]) // (128 // group))
+            # Resident WGs per CU: 3 (waves_per_eu in the builder).
+            slots = 3 * target_num_prgms
+            splits = _packed_kv_splits(num_wgs, int(max_seqlen_k), slots)
             if splits > 1:
                 bn64_key["num_kv_splits"] = splits
                 bn64_args["workspace"] = torch.empty(
