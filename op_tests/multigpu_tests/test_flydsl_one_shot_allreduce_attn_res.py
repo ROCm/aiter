@@ -81,7 +81,6 @@ import torch.distributed as dist
 import aiter
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.attn_res_acc_agg import attn_res_allreduce_router
 from aiter.ops.flydsl.one_shot_allreduce import (
     OneShotAllReduce,
     OneShotAllReduceAttnRes,
@@ -493,33 +492,13 @@ def _bench_case(eng, plain, tokens, nvb, case_idx, rank, tp, device, group):
             bank_acc=bank_acc,
         )
 
-    # ... and the full default route that SGLang calls: producer plus router.
-    def router_full():
-        attn_res_allreduce_router(
-            eng,
-            mine,
-            prefix_in,
-            bank,
-            nvb,
-            cw,
-            ow,
-            SCORE_EPS,
-            OUT_EPS,
-            out=out,
-            prefix_out=prefix_out,
-            write_bank=True,
-            all_reduce_fn=lambda x: plain.allreduce(x, reduced) or reduced,
-        )
-
     fused_us, fused_spread = _time_graph(fused, group)
     acc_us, _ = _time_graph(fused_acc, group)
-    router_us, _ = _time_graph(router_full, group)
     ar_us, _ = _time_graph(ar_only, group)
     return {
         "fused us": fused_us,
         "fused spread us": fused_spread,
         "acc-cache us": acc_us,
-        "router us": router_us,
         "ar us": ar_us,
     }
 
@@ -758,7 +737,6 @@ def bench_one_shot_allreduce_attn_res(tokens, nvb, tp):
         "gfx": ARCH,
         "fused us": fused_us,
         "acc-cache us": max(r["acc-cache us"] for r in rows),
-        "router us": max(r["router us"] for r in rows),
         "ar us": ar_us,
         "epilogue us": fused_us - ar_us,
         "fused TB/s": nbytes / fused_us / 1e6,
