@@ -872,8 +872,8 @@ def test_kimi_k26_fused_layout():
 
 def test_kimi_k26_large_m_capacities():
     """EP8 Kimi-K2.6 launches at every capacity's token bucket the config the capacity of 16384 launches there (with
-    the xcd_n schedule), but at MAX_MTPR_CLASS without GEMM2 skip_pad: its per-m-block bytes overflow the A-scale
-    LDS bytes at top-8 (164,596 B of LDS with the schedule's GEMM1 tail folds).
+    the xcd_n schedule and the 128-row GEMM2 units), MAX_MTPR_CLASS included: with unit128 GEMM2 skip_pad keeps
+    one class byte an m-tile, which fits the A-scale LDS bytes at top-8.
     """
     for mtpr in LARGE_M_MTPRS:
         for bucket in large_m_buckets(mtpr):
@@ -884,10 +884,7 @@ def test_kimi_k26_large_m_capacities():
             )
             if mtpr == MAX_MTPR_CLASS:
                 assert config.fused_stage1.dedup_rows, bucket
-                assert not config.fused_stage2.skip_pad, bucket
-                tuned = replace(
-                    tuned, fused_stage2=replace(tuned.fused_stage2, skip_pad=False)
-                )
+            assert config.fused_stage2.skip_pad and config.fused_stage2.unit128 == 1, (mtpr, bucket)
             assert config == tuned, (mtpr, bucket)
 
 
