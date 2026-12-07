@@ -28,6 +28,7 @@ from .mega_moe_config import (
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
+    SMALL_M_ONLY_LAYOUTS,
     MegaMoEConfig,
     Stage1Config,
     build_mega_moe_bundle_plan,
@@ -139,6 +140,8 @@ class MegaMoEV2:
                 fused
                 and routed
                 and self.mtpr in LARGE_M_MTPRS
+                and (self.world_size, self.epr, self.model_dim, self.inter_dim)
+                not in SMALL_M_ONLY_LAYOUTS
             ),
         )
         self._active_bundle_entry = None
@@ -282,6 +285,31 @@ class MegaMoEV2:
                 f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
             )
         return self._bundle_plan.route_for(max_tokens, small_m=small_m)
+
+    def _small_m_runtime(self, capacity):
+        return self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
+
+    def m_tile(self, max_tokens: int | None = None, run_tokens: int | None = None) -> int:
+        """Rows of one expert m-tile (the Stage1 sort_block_m) of the config forward(max_tokens=max_tokens)
+        launches on a rank with ``run_tokens`` rows (default: ``max_tokens``, the call's largest rank, or the
+        instance capacity when both are None).
+
+        The route and its config are selected as forward() selects them: the large-input route by
+        ``max_tokens`` (the same on every rank), the small-input and staged routes by this rank's rows;
+        ``max_tokens=None`` keeps forward()'s staged route. Describes forward() only, not forward_prequant().
+        """
+        max_tokens = None if max_tokens is None else int(max_tokens)
+        if run_tokens is None:
+            run_tokens = self.mtpr if max_tokens is None else max_tokens
+        run_tokens = int(run_tokens)
+        route, capacity = self._route(run_tokens, max_tokens)
+        if route == ROUTE_LARGE_M:
+            config = self._large_m.launch_config(max_tokens)
+        elif route == ROUTE_SMALL_M:
+            config = self._small_m_runtime(capacity).launch_config(run_tokens)
+        else:
+            config = self._staged_entry(run_tokens).config
+        return config.stage1.sort_block_m
 
     def _fused_runtimes(self):
         # Weights are first bound while __init__ is still building the routes.
@@ -839,8 +867,13 @@ class MegaMoEV2:
             out_dtype=self._a_dtype,
         )
 
+    def _staged_entry(self, run_tokens: int):
+        """The staged route's bundle entry for a call with ``run_tokens`` rows on
+        this rank: what `_select_config` launches and `m_tile` reads."""
+        return self._bundle_plan.entry_for_tokens(run_tokens)
+
     def _select_config(self, tokens: int) -> MegaMoEConfig:
-        entry = self._bundle_plan.entry_for_tokens(tokens)
+        entry = self._staged_entry(tokens)
         config = entry.config
         self._active_bundle_entry = entry
         self._active_config = config
@@ -1206,8 +1239,7 @@ class MegaMoEV2:
                 x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens
             )
         if route == ROUTE_SMALL_M:
-            runtime = self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
-            return runtime.forward(
+            return self._small_m_runtime(capacity).forward(
                 x_bf16, wts, topk_ids, slice_output=slice_output
             )
         run_tokens = check_forward_inputs(
