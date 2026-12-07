@@ -759,9 +759,9 @@ def test_routes():
     """RoutePolicy picks small_M up to small_max rows on the busiest rank (within
     small_M's capacity), the main path up to main_max rows on it and main_total over all
     ranks (a rank without rows counts its padding row), large_M above (when it may run);
-    with ``hybrid`` the hybrid path wherever small_M does not run (when it may run), on
-    main tasks only from ``hybrid_main_pct`` percent of the rows on the busiest rank or
-    up to ``hybrid_main_max`` rows there.
+    with ``hybrid`` the hybrid path wherever small_M does not run (when it may run),
+    except the main path from ``hybrid_main_pct`` percent of the rows on the busiest rank
+    or up to ``hybrid_main_max`` rows there (main tasks only).
     An instance picks among the paths it holds (no small_M for forward_prequant, no
     large_M after set_large_m_enabled(False)), runs its own path without counts,
     refuses counts that are not one per rank within max_tok_per_rank, and takes its
@@ -816,6 +816,9 @@ def test_routes():
     ):
         got = pol.hybrid_main_only(counts)
         assert got == want, f"{pol} {counts}: main tasks only {got}, expected {want}"
+        # those calls run on the main path itself
+        got = pol.pick(counts, hybrid=True)
+        assert got == (main if want else hybrid), f"{pol} {counts}: picked {got}"
 
     mega, alone = _STATE["layers"]["large"], _STATE["layers"]["alone"]
     mega.set_large_m_enabled(True)
@@ -831,7 +834,9 @@ def test_routes():
     # the hybrid path where the policy takes it and the instance holds it
     assert mega.hybrid_available and not alone.hybrid_available
     kept = mega.route_policy, alone.route_policy
-    mega.route_policy = dataclasses.replace(kept[0], hybrid=True)
+    # without main-only calls (the test's policy has every call with counts on main
+    # tasks only)
+    mega.route_policy = dataclasses.replace(kept[0], hybrid=True, hybrid_main_pct=0)
     alone.route_policy = dataclasses.replace(kept[1], hybrid=True)
     try:
         assert mega.route() == large
@@ -839,6 +844,8 @@ def test_routes():
         assert mega.route([SMALL_MTPR] + idle, prequant=True) == hybrid
         assert mega.route([MAIN_MAX] + idle) == hybrid
         assert alone.route() == main and alone.route([MTPR] * WORLD) == main
+        mega.route_policy = dataclasses.replace(kept[0], hybrid=True)
+        assert mega.route([MAIN_MAX] + idle) == main
     finally:
         mega.route_policy, alone.route_policy = kept
     for counts, kwargs in (

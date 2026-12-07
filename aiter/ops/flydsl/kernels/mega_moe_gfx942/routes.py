@@ -10,11 +10,14 @@ instance that has the hybrid path) every call small_M does not take runs the hyb
 path. The thresholds are measured per (CUs, EP ranks, H, I, experts per rank, top-k) by
 ``bench_mega_moe_gfx942.py --tune``; a layer without a row takes the nearest one's.
 Where the busiest rank passes ``hybrid_main_pct`` percent of the rows or more (one rank
-prefilling), the hybrid path runs main tasks only: the other ranks' combine then goes
+prefilling), the call runs main tasks only: the other ranks' combine then goes
 to one rank, over one link each, and bounds the call, and main tasks return rows
 sooner than large_M tasks (MI300X, EP4 DeepSeek-V4-Flash, rank 0 sending 192 rows to
 every expert: large_M 13% slower than main). So it does up to ``hybrid_main_max`` rows
 on the busiest rank: a large_M task of a busy expert then lengthens a short call.
+Those calls run on the main path itself: the hybrid kernel's main tasks keep the ratio
+loads pass by pass and carry large_M's code (more spills), 0.3-2.6% slower (MI300X,
+DeepSeek-V4.1-Flash on 4 and 8 ranks, 384 rows per rank and one rank prefilling).
 """
 
 from dataclasses import dataclass
@@ -38,9 +41,10 @@ class RoutePolicy:
     hybrid_main_max: int = 0
 
     def hybrid_main_only(self, counts):
-        """Whether the hybrid path runs a call whose ranks pass ``counts`` rows as main
-        tasks only: the busiest rank passes at least ``hybrid_main_pct`` percent of the
-        rows (0: never) or at most ``hybrid_main_max`` rows."""
+        """Whether a call whose ranks pass ``counts`` rows runs main tasks only (``pick``:
+        on the main path; an explicit hybrid call: the hybrid kernel's main tasks): the
+        busiest rank passes at least ``hybrid_main_pct`` percent of the rows (0: never)
+        or at most ``hybrid_main_max`` rows."""
         rows = [max(int(c), 1) for c in counts]
         busiest, pct = max(rows), self.hybrid_main_pct
         return busiest <= self.hybrid_main_max or (
@@ -57,7 +61,7 @@ class RoutePolicy:
         if busiest <= min(self.small_max, small_rows):
             return SMALL_M
         if hybrid and self.hybrid:
-            return HYBRID
+            return MAIN if self.hybrid_main_only(counts) else HYBRID
         if large and (busiest > self.main_max or total > self.main_total):
             return LARGE_M
         return MAIN

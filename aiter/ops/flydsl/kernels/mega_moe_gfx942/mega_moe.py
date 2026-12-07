@@ -74,8 +74,9 @@ class MegaMoEGfx942:
     the current stream (or ``stream``) of the layer's device. ``small_m_enabled`` builds
     small_M (up to max(``small_m_mtprs``) tokens per rank), ``large_m_enabled`` large_M
     next to the main path, ``hybrid_enabled`` the hybrid path (``hybrid.py``; ``route``
-    picks it where ``route_policy.hybrid``; a call with counts or max_tokens runs it as
-    main tasks only where ``route_policy.hybrid_main_only``); all off by default. A call
+    picks it where ``route_policy.hybrid``, and the main path where its counts or
+    max_tokens make ``route_policy.hybrid_main_only``; a hybrid call there runs main
+    tasks only); all off by default. A call
     without counts runs large_M, or main after ``set_large_m_enabled(False)``.
     ``a1_scale``: x's FP8 scales, "1x128" (one per 128 columns) or "token" (one per
     row, every path; ``forward_prequant`` then takes x_scale [T, 1]); None:
