@@ -53,6 +53,7 @@ def compile_gemm_fp8_8wave(
     pid_swizzle=True,
     permlane_epilogue=True,
     preshuffle_b=False,
+    scale_a_row_major=False,
 ):
     """Compile the half-M single-FIFO blockscale kernel with raw A/B DMA.
 
@@ -61,12 +62,15 @@ def compile_gemm_fp8_8wave(
     preshuffle_b uses the FP8 (16, 16) weight shuffle, without gate/up interleave.
     Its coalesced raw B DMA retains the plain path's load count and scheduling.
     B scales use scalar buffer loads directly, without LDS staging.
+    scale_a_row_major reads ScaleA as [M, K/128] (the plain-B caller layout)
+    instead of [K/128, M]; the per-lane load only changes its offsets.
     """
     assert (TILE_M, TILE_N, TILE_K) in (
         (256, 256, 128),
         (128, 256, 128),
         (128, 128, 128),
     )
+    assert not (scale_a_row_major and preshuffle_b)
     if preshuffle_b:
         assert N % 16 == 0 and K % 256 == 0
     # One 128-row A half per WG (TILE_M=128) or two (top and bottom).
@@ -405,14 +409,24 @@ def compile_gemm_fp8_8wave(
             return _lds_byte_ptr(fx.get_iter(root_view), byte_offset)
 
         scale_row = tid % TILE_M
-        scale_lane_src_offset = scale_row * 4
-        scale_src_tile_base = bid_x * TILE_M * 4
+        if const_expr(scale_a_row_major):
+            # [M, K/128]: a lane's row starts at row * K/128 dwords and the
+            # K tile is the dword within it. A prefetch past the last K tile
+            # reads the next row's scale (in bounds, never consumed); rows
+            # past M stay outside the descriptor.
+            scale_lane_src_offset = scale_row * (scaleA_stride * 4)
+            scale_src_tile_base = bid_x * (TILE_M * scaleA_stride * 4)
+        else:
+            scale_lane_src_offset = scale_row * 4
+            scale_src_tile_base = bid_x * TILE_M * 4
 
         def async_copy_scale_a(lds_idx, ki):
             scale_dst = _scale_dst_ptr(scale_a_lds[lds_idx], scale_wave_dst_offset)
-            rsrc = dma_resource(
-                scaleA_iter, scaleA_num_bytes, scale_src_tile_base + ki * M * 4
-            )
+            if const_expr(scale_a_row_major):
+                scale_src_offset = scale_src_tile_base + ki * 4
+            else:
+                scale_src_offset = scale_src_tile_base + ki * M * 4
+            rsrc = dma_resource(scaleA_iter, scaleA_num_bytes, scale_src_offset)
             rocdl.raw_ptr_buffer_load_lds(
                 rsrc,
                 scale_dst,

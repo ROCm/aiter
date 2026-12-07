@@ -18,6 +18,7 @@ from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     kernel_fits_shape,
     kernelInstance,
     kernels_by_name,
+    scale_a_row_major,
 )
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
@@ -88,8 +89,12 @@ def _prepare_scales(
     N: int,
     K: int,
     preshuffle_b: bool,
+    row_major: bool = False,
 ) -> tuple[Tensor, Tensor]:
-    """Normalize existing aiter scale contracts to the kernel's physical layout."""
+    """Normalize existing aiter scale contracts to the kernel's physical layout.
+
+    ``row_major``: the plain-B kernel reads x_scale as [M, K/128], so a
+    contiguous x_scale is passed in place (no transpose copy)."""
     KB = K // 128
     if x_scale.dtype != torch.float32 or w_scale.dtype != torch.float32:
         raise ValueError("FlyDSL blockscale requires FP32 scales")
@@ -102,8 +107,11 @@ def _prepare_scales(
     # x_scale =  orignal_scale.tranposed(0,1).contineous() if preshuffle_b else orignal_scale
     # here let us assume x_scale already transposed when preshuffle_b and plain when not preshuffle_b
     if not preshuffle_b:
-        x_scale = x_scale.view(M, KB)
-        x_scale = x_scale.transpose(0, 1).contiguous()
+        if not row_major:
+            x_scale = x_scale.view(M, KB)
+            x_scale = x_scale.transpose(0, 1).contiguous()
+        elif not x_scale.is_contiguous():
+            x_scale = x_scale.view(M, KB).contiguous()
     elif x_scale.shape == (M, KB) and x_scale.stride() == (1, M):
         # when preshuffled in sglang, x_scale already tranposed in buffer but view as [M, KB]: [1, M]
         # q_scale = aiter_per1x128_quant(x, transpose_scale=True) ## [KB, M]:[M, 1]
@@ -194,6 +202,7 @@ def _compile_gemm(
         N,
         K,
         preshuffle_b=ki.preshuffle_b,
+        scale_a_row_major=scale_a_row_major(ki, K),
     )
     # Match the prototype's flyc.compile[{"opt_level": 2}] without a global knob.
     launch.compile_hints["opt_level"] = 2
@@ -357,7 +366,9 @@ def run_gemm_a8w8_blockscale(
                 return _run_1wave(XQ, WQ, x_scale, w_scale, Out, ki, kernel_name)
         return _run_1wave(XQ, WQ, x_scale, w_scale, Out, ki, kernel_name)
     with torch.cuda.device(XQ.device):
-        sa, sb = _prepare_scales(x_scale, w_scale, M, N, K, preshuffle_b)
+        sa, sb = _prepare_scales(
+            x_scale, w_scale, M, N, K, preshuffle_b, scale_a_row_major(ki, K)
+        )
         out_contiguous = Out.contiguous()
         # Every tensor is contiguous and only Out's dtype varies, so the
         # compile arguments determine the launcher's argument signature. The

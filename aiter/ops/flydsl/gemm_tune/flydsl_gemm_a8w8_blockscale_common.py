@@ -28,6 +28,10 @@ ONE_WAVE_TILES = ((1, 1), (1, 2), (1, 4), (2, 2), (2, 4), (4, 2), (4, 4), (1, 8)
 # column blocks (narrow N), or where the 8-wave tile cannot run.
 ONE_WAVE_MAX_M = 2048
 ONE_WAVE_MAX_COLUMN_BLOCKS = 4
+# With plain B the 8-wave kernel reads ScaleA in the caller's row-major
+# [M, K/128] layout up to this K: a row's scales then fit one 64-byte line
+# (K/128 * 4 <= 64). Above it the launch path passes a [K/128, M] copy.
+SCALE_A_ROW_MAJOR_MAX_K = 2048
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,15 @@ def lds_bytes(K: int) -> int:
     # Eight padded 128x128 FP8 buffers and two 512-f32 A-scale buffers.
     # ScaleB uses scalar global loads; LDS no longer grows with K.
     return 8 * 16896 + 2 * 512 * 4
+
+
+def scale_a_row_major(ki: kernelInstance, K: int) -> bool:
+    """Whether the kernel of ``ki`` reads ScaleA as row-major [M, K/128]. The
+    answer depends on the compile key (kernel, K) only. The 8-wave kernel runs
+    on gfx950 only (``kernel_fits_shape``)."""
+    if ki.waves == 1:
+        return not ki.preshuffle_b
+    return not ki.preshuffle_b and K <= SCALE_A_ROW_MAJOR_MAX_K
 
 
 def one_wave_fits_shape(ki: kernelInstance, M: int, N: int, K: int, gfx: str) -> bool:
