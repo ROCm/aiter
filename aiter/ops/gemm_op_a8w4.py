@@ -108,6 +108,11 @@ def gemm_a8w4_mxfp8(
         raise NotImplementedError(
             f"gfx1250 a8w4 MXFP8xMXFP4 GEMM requires N%16==0, got N={N}"
         )
+    if M == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the preshuffle guard below, which is moot for M=0.
+        return torch.empty((0, N), dtype=dtype, device=A.device)
     if a_preshuffle and M % 2 != 0:  # A (m/2,k/128) preshuffle
         raise NotImplementedError(
             f"gfx1250 a8w4 MXFP8xMXFP4 GEMM a_preshuffle requires M%2==0, got M={M}"
