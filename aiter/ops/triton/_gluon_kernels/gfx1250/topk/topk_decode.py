@@ -586,10 +586,23 @@ def _topk_decode_kernel(
                                     >> 23
                                 ) - 125
                                 s = gl.maximum(e - LOG_NB, 0)
+                                xt, it, vt = _tile(
+                                    big,
+                                    ti,
+                                    n_src,
+                                    row,
+                                    cand_ptr + cbase,
+                                    tp,
+                                    tb,
+                                    seg,
+                                    CAP,
+                                    OVF,
+                                    GMAX,
+                                )
                                 for t0 in range(0, n_src, CAP):
-                                    xt, it, vt = _tile(
+                                    xn, itn, vn = _tile(
                                         big,
-                                        t0 + ti,
+                                        t0 + CAP + ti,
                                         n_src,
                                         row,
                                         cand_ptr + cbase,
@@ -603,9 +616,24 @@ def _topk_decode_kernel(
                                     kt = _key(xt)
                                     mt = vt & (kt >= lo) & (kt <= hi)
                                     d = ((kt - lo) >> s).to(gl.int32)
-                                    hist.atomic_scatter_add(
-                                        gl.full([CAP], 1, gl.int32, LC), d, 0, mask=mt
+                                    BC: gl.constexpr = gl.BlockedLayout(
+                                        [1, CAP // ROWS], [32, 1], [W, 1], [1, 0]
                                     )
+                                    d2 = gl.convert_layout(
+                                        gl.reshape(d, [ROWS, CAP // ROWS]),
+                                        BC,
+                                        assert_trivial=True,
+                                    )
+                                    m2 = gl.convert_layout(
+                                        gl.reshape(mt, [ROWS, CAP // ROWS]),
+                                        BC,
+                                        assert_trivial=True,
+                                    )
+                                    c2 = gl.arange(
+                                        0, CAP // ROWS, layout=gl.SliceLayout(0, BC)
+                                    )[None, :]
+                                    _hist_add(hist, d2, m2, (c2 == 0) & (d2 >= -1))
+                                    xt, it, vt = xn, itn, vn
                                 b, above, cnt = _pick(sm[0], need, sm[1], sm[2], W)
                                 need = need - above
                                 lo = lo + (b.to(gl.uint32) << s)
@@ -617,10 +645,23 @@ def _topk_decode_kernel(
                         neq = gl.where(done == 0, need, _INT_MAX)
                         nl = L * 0
                         eqc = L * 0
+                        xt, it, vt = _tile(
+                            big,
+                            ti,
+                            n_src,
+                            row,
+                            cand_ptr + cbase,
+                            tp,
+                            tb,
+                            seg,
+                            CAP,
+                            OVF,
+                            GMAX,
+                        )
                         for t0 in range(0, n_src, CAP):
-                            xt, it, vt = _tile(
+                            xn, itn, vn = _tile(
                                 big,
-                                t0 + ti,
+                                t0 + CAP + ti,
                                 n_src,
                                 row,
                                 cand_ptr + cbase,
@@ -649,6 +690,7 @@ def _topk_decode_kernel(
                             )
                             nl += gl.sum(ct, axis=0)
                             eqc += gl.sum(eq2, axis=0)
+                            xt, it, vt = xn, itn, vn
                         _select_list(
                             lst,
                             gl.minimum(nl, CAP - 1),
