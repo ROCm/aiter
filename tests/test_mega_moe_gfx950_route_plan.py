@@ -88,7 +88,7 @@ KIMI_K26_SHAPE = {
     "model_dim": 7168,
     "inter_dim": 2048,
 }
-# EP8 Muse Spark: 32 experts a rank, top-8, unclamped SwiGLU; A4W4 and the large-input kernel only.
+# EP8 / EP4 Muse Spark: 32 / 64 experts a rank, top-8, unclamped SwiGLU; A4W4 and the large-input kernel only.
 MUSE_SPARK = dict(
     V4_PRO,
     model_dim=4096,
@@ -98,12 +98,18 @@ MUSE_SPARK = dict(
     quant="a4w4",
     swiglu_limit=0.0,
 )
-MUSE_SPARK_SHAPE = {
-    "world_size": 8,
-    "experts_per_rank": 32,
-    "model_dim": 4096,
-    "inter_dim": 4096,
-}
+MUSE_SPARK_WORLDS = (8, 4)
+
+
+def _muse_spark_shape(world):
+    return {
+        "world_size": world,
+        "experts_per_rank": 256 // world,
+        "model_dim": 4096,
+        "inter_dim": 4096,
+    }
+
+
 MTPRS = tuple(b for b in TOKEN_BUCKETS if b >= 16)
 
 
@@ -173,19 +179,23 @@ def test_fused_layout_gate():
     assert small_m_cu_supported(256) and not small_m_cu_supported(128)
 
 
-def test_muse_spark_fused_layout():
-    """EP8 Muse Spark takes the large-input route with A4W4 and no SwiGLU clamp only."""
-    assert fused_layout_supported(**MUSE_SPARK)
-    assert not fused_layout_supported(**dict(MUSE_SPARK, quant="a8w4"))
-    assert not fused_layout_supported(**dict(MUSE_SPARK, swiglu_limit=10.0))
+@pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
+def test_muse_spark_fused_layout(world):
+    """EP8 / EP4 Muse Spark takes the large-input route with A4W4 and no SwiGLU clamp only."""
+    muse = dict(MUSE_SPARK, world_size=world)
+    assert fused_layout_supported(**muse)
+    assert not fused_layout_supported(**dict(muse, quant="a8w4"))
+    assert not fused_layout_supported(**dict(muse, swiglu_limit=10.0))
     with pytest.raises(ValueError, match="large-input-only"):
-        select_fused_config(256, 256, quant="a4w4", **MUSE_SPARK_SHAPE)
+        select_fused_config(256, 256, quant="a4w4", **_muse_spark_shape(world))
+    assert not fused_layout_supported(**dict(MUSE_SPARK, world_size=2))
 
 
+@pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
 @pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
-def test_muse_spark_large_m_tune(mtpr):
+def test_muse_spark_large_m_tune(mtpr, world):
     configs = [
-        select_fused_config(b, mtpr, quant="a4w4", **MUSE_SPARK_SHAPE)
+        select_fused_config(b, mtpr, quant="a4w4", **_muse_spark_shape(world))
         for b in large_m_buckets(mtpr)
     ]
     assert len({large_m_runtime_knobs(c) for c in configs}) == 1
@@ -196,19 +206,23 @@ def test_muse_spark_large_m_tune(mtpr):
         assert not k1.xcd_n and not k2.xcd_n
 
 
-def test_muse_spark_large_m_specs():
-    """Muse's buffers stay inside 32-bit offsets at top-8, it keeps g2_skip_pad up to MTPR 16384
-    (test_skip_pad_fits_ascale_lds), and only a post-GEMM2 RMSNorm instance's Combine spec (its
-    compile key) carries the norm, which refuses comb_split > 1 and ret_merge."""
+@pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
+def test_muse_spark_large_m_specs(world):
+    """Muse's buffers stay inside 32-bit offsets at top-8, it keeps g2_skip_pad up to MTPR 16384 at
+    EP8 and at every MTPR at EP4, whose ranks hold half the GEMM2 m-blocks of an EP8 rank at the
+    same MTPR (test_skip_pad_fits_ascale_lds), and only a post-GEMM2 RMSNorm instance's Combine spec
+    (its compile key) carries the norm, which refuses comb_split > 1 and ret_merge."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
     )
 
     for mtpr in LARGE_M_MTPRS:
-        config = select_fused_config(mtpr, mtpr, quant="a4w4", **MUSE_SPARK_SHAPE)
+        config = select_fused_config(
+            mtpr, mtpr, quant="a4w4", **_muse_spark_shape(world)
+        )
         num_valid_max, _, _, _ = LargeMRuntime.payload_capacity(
-            world_size=8,
+            world_size=world,
             model_dim=4096,
             inter_dim=4096,
             experts=256,
@@ -220,15 +234,15 @@ def test_muse_spark_large_m_specs():
             "model_dim": 4096,
             "inter_dim": 4096,
             "topk": 8,
-            "npes": 8,
+            "npes": world,
             "mtpr": mtpr,
-            "experts_per_rank": 32,
+            "experts_per_rank": 256 // world,
             "num_valid_max": num_valid_max,
         }
         s2_spec, c_spec = large_m_kernel_specs(config, **kw)
         s2 = dict(s2_spec)
         assert s2["comb_inp_nbytes"] < 1 << 31, mtpr
-        assert bool(s2.get("g2_skip_pad")) == (mtpr < 32768), mtpr
+        assert bool(s2.get("g2_skip_pad")) == (world == 4 or mtpr < 32768), mtpr
         assert "post_norm" not in dict(c_spec)
         s2_norm, c_norm = large_m_kernel_specs(
             config, **kw, post_norm=True, post_norm_zero_centered=True
@@ -1733,23 +1747,25 @@ def test_a4w4_fused_configs_unchanged(layout):
     assert digest == _A4W4_FUSED_DIGESTS[layout], table
 
 
-# EP8 Muse Spark's large-input A4W4 configs at every capacity and token bucket (it has no
+# EP8 / EP4 Muse Spark's large-input A4W4 configs at every capacity and token bucket (it has no
 # small-input ones). On a mismatch the assertion shows the current table.
-_MUSE_SPARK_FUSED_DIGEST = (
-    "1d337c05c01383beb14ff6f7ffa7043a51769a0141301e3ecbbcdb70a15ba0dd"
-)
+_MUSE_SPARK_FUSED_DIGESTS = {
+    8: "1d337c05c01383beb14ff6f7ffa7043a51769a0141301e3ecbbcdb70a15ba0dd",
+    4: "7a7a10573882de932eeb6e7224172f63c8f371f8e096ba7597def618d08e98f5",
+}
 
 
-def test_muse_spark_fused_configs_unchanged():
+@pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
+def test_muse_spark_fused_configs_unchanged(world):
     table = {
         (mtpr, bucket): _knob_table(
-            select_fused_config(bucket, mtpr, quant="a4w4", **MUSE_SPARK_SHAPE)
+            select_fused_config(bucket, mtpr, quant="a4w4", **_muse_spark_shape(world))
         )
         for mtpr in LARGE_M_MTPRS
         for bucket in large_m_buckets(mtpr)
     }
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
-    assert digest == _MUSE_SPARK_FUSED_DIGEST, table
+    assert digest == _MUSE_SPARK_FUSED_DIGESTS[world], table
 
 
 @pytest.mark.parametrize("mtpr", (1024, 16384))

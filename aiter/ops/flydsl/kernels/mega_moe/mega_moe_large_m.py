@@ -5700,7 +5700,7 @@ class LargeMRuntime:
         ) in SMALL_M_ONLY_LAYOUTS:
             raise ValueError(
                 "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
-                "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 Kimi-K2.6 A8W4 or EP8 Muse Spark A4W4 without a SwiGLU "
+                "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 Kimi-K2.6 A8W4 or EP8 / EP4 Muse Spark A4W4 without a SwiGLU "
                 f"clamp; not a small-input-only layout) and a max_tok_per_rank in {LARGE_M_MTPRS}"
             )
         self.rank = int(rank)

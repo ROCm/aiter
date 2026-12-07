@@ -108,10 +108,11 @@ K26_TOPK = 8
 K26_MODEL_DIM = 7168
 K26_INTER_DIM = 2048
 K26_QUANTS = ("a8w4",)
-# Muse Spark deployment profile (EP8 / epr32, topk8, d4096 / i4096, SiLU without a SwiGLU clamp), a4w4 only, as
-# vLLM builds its MoE layers: the zero-centered post-GEMM2 RMSNorm on the staged MoE's separated gate/up W1, at
-# every large-input capacity (LARGE_M_MTPRS; vLLM's capacity is max_num_batched_tokens / 8, a power of two).
-MUSE_SPARK_EXPERTS_PER_RANKS = (32,)
+# Muse Spark deployment profiles ((world_size, experts_per_rank): EP8 / epr32 and EP4 / epr64; topk8, d4096 / i4096,
+# SiLU without a SwiGLU clamp), a4w4 only, as vLLM builds its MoE layers: the zero-centered post-GEMM2 RMSNorm on
+# the staged MoE's separated gate/up W1, at every large-input capacity (LARGE_M_MTPRS; vLLM's capacity is
+# max_num_batched_tokens over the EP width, rounded up to a power of two).
+MUSE_SPARK_PROFILES = ((8, 32), (4, 64))
 MUSE_SPARK_TOPK = 8
 MUSE_SPARK_MODEL_DIM = 4096
 MUSE_SPARK_INTER_DIM = 4096
@@ -296,19 +297,20 @@ def production_jobs(
         swiglu_limit=M31_SWIGLU_LIMIT,
         act=M31_ACT,
     )
-    jobs += default_jobs(
-        muse_spark_mtprs,
-        MUSE_SPARK_EXPERTS_PER_RANKS,
-        quants=tuple(q for q in quants if q in MUSE_SPARK_QUANTS),
-        world_size=world_size,
-        topk=MUSE_SPARK_TOPK,
-        model_dim=MUSE_SPARK_MODEL_DIM,
-        inter_dim=MUSE_SPARK_INTER_DIM,
-        swiglu_limit=0.0,
-        post_gemm2_rmsnorm=True,
-        post_gemm2_rms_zero_centered=True,
-        w1_gate_up="separated",
-    )
+    for muse_world_size, muse_experts_per_rank in MUSE_SPARK_PROFILES:
+        jobs += default_jobs(
+            muse_spark_mtprs,
+            (muse_experts_per_rank,),
+            quants=tuple(q for q in quants if q in MUSE_SPARK_QUANTS),
+            world_size=muse_world_size,
+            topk=MUSE_SPARK_TOPK,
+            model_dim=MUSE_SPARK_MODEL_DIM,
+            inter_dim=MUSE_SPARK_INTER_DIM,
+            swiglu_limit=0.0,
+            post_gemm2_rmsnorm=True,
+            post_gemm2_rms_zero_centered=True,
+            w1_gate_up="separated",
+        )
     return jobs
 
 

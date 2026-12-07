@@ -54,6 +54,8 @@ the separated gate/up W1 Muse Spark serves (--w1-gate-up interleaved for the oth
 An instance without the large-input route at a LARGE_M_MTPRS capacity fails:
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4
+    # EP4 Muse Spark at TEP4's capacity (--max-num-batched-tokens 16384 over 4 ranks):
+    torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 --mtpr 4096
 
 The routes suite takes the flags of the former test_mega_moe_small_m.py; its
 --mtpr and --slots are aliases of --max-tok-per-rank and --large-m-state-slots.
@@ -166,7 +168,7 @@ NETWORKS = {
         "swiglu_limit": 7.0,
         "act": "swigluoai",
     },
-    # Muse Spark EP8: unclamped SwiGLU, post-GEMM2 RMSNorm (--suite norm).
+    # Muse Spark EP8 / EP4: unclamped SwiGLU, post-GEMM2 RMSNorm (--suite norm).
     "muse_spark": {
         "model_dim": 4096,
         "inter_dim": 4096,
