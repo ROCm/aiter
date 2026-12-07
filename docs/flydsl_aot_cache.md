@@ -254,9 +254,10 @@ otherwise trace these ops on the JIT path; without `--cu-num` a module
 without a table builds for the largest device of its arch only.
 
 **Warming a call up: the call itself.** No build prebuilds the tuned GEMM
-or MoE tables or the MegaMoE profiles unless
-`AITER_FLYDSL_AOT_PREBUILD_GEMM=1`, `AITER_FLYDSL_AOT_PREBUILD_MOE=1` or
-`AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1` asks for it (e.g. for an image whose
+or MoE tables, the MegaMoE profiles or the MXFP6 MoE tuned rows unless
+`AITER_FLYDSL_AOT_PREBUILD_GEMM=1`, `AITER_FLYDSL_AOT_PREBUILD_MOE=1`,
+`AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1` or
+`AITER_FLYDSL_AOT_PREBUILD_MXFP6_MOE=1` asks for it (e.g. for an image whose
 cache directory cannot be written at run time). Instead the entries that
 pick and launch FlyDSL kernels replay the call their caller really makes
 (`aiter/aot/flydsl/call_warm_up.py`). An entry is declared where it is
@@ -539,7 +540,8 @@ FlyDSL's own cache directory (`FLYDSL_RUNTIME_CACHE_DIR`, else
 `~/.flydsl/cache`), so the entries and FlyDSL's JIT artifacts share one
 directory. A `PREBUILD_KERNELS` build writes both to `aiter/jit/flydsl_cache`
 only when it is asked to (the MegaMoE profiles with
-`AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`, the MoE and GEMM tables with
+`AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`, the MXFP6 MoE tuned rows with
+`AITER_FLYDSL_AOT_PREBUILD_MXFP6_MOE=1`, the MoE and GEMM tables with
 `AITER_FLYDSL_AOT_PREBUILD_MOE=1` and `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`;
 by default it builds nothing and writes no such directory), and importing aiter points `FLYDSL_RUNTIME_CACHE_DIR` there when it exists, so
 the entries ship with the package and a container image that copies the tree
