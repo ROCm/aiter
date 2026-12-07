@@ -997,16 +997,26 @@ def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch
     not torch.cuda.is_available() or gemm_op_a8w8.get_gfx() != "gfx950",
     reason="the preshuffled e8m0 GEMM runs on gfx950",
 )
-@pytest.mark.parametrize("m", [1024, 3001, 8192])
-def test_the_8wave_kernel_it_names_reads_preshuffled_scales_bitwise(m):
-    """On MiniMax-M3's tuned table: qkv (9856 x 6144) runs the 8-wave kernel from
-    1024 rows, and the public GEMM on its `shuffle_scale` scales gives the
-    public GEMM's bytes on row-major ones; o_proj (6144 x 8192, bmm and 4-wave
-    rows) gets None."""
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (1024, 9856, 6144),  # qkv, from 1024 rows
+        (3001, 9856, 6144),
+        (8192, 9856, 6144),
+        (8192, 6144, 2048),
+        (8192, 6144, 3072),
+        (2048, 6144, 12288),
+        (8192, 6144, 12288),
+    ],
+)
+def test_the_8wave_kernel_it_names_reads_preshuffled_scales_bitwise(m, n, k):
+    """On MiniMax-M3's tuned table, at each K its 8-wave rows have (K is a
+    compile argument of the kernel): the public GEMM on `shuffle_scale` scales
+    gives the public GEMM's bytes on row-major ones. o_proj (6144 x 8192, bmm
+    and 4-wave rows) gets None."""
     from aiter.ops.shuffle import shuffle_scale, shuffle_weight
     from aiter.utility import dtypes
 
-    n, k = 9856, 6144
     name = gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k)
     assert name is not None
     assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, 6144, 8192) is None
