@@ -112,12 +112,27 @@ def get_benchmark_shapes(args):
     return [(N, 7168, L) for N in tokens for L in (2, 4, 8)]
 
 
-def _bench_inplace_forward(N, mode, args):
+def _bench_inplace_forward(N, args):
     """ms of one 187-call attn_res_inplace forward (the gfx1250 test model)."""
-    calls, deltas, prefix, blocks = _model(N, seed=0)
+    # One forward is 187 launches, so a graph holds a few forwards, not 1000.
+    bencher = RotatingBufferBench.from_dict(
+        {
+            **get_rot_bufs_kwargs(args),
+            **get_do_bench_graph_kwargs(args),
+            "max_pool_len": 8,
+            "kernels_per_graph": 8,
+        }
+    )
+    calls = _model(N, seed=0)[0]
     sched = attn_res_schedule(calls) if args.backend == "gluon" else None
+    bencher.build_pool(
+        [lambda: _model(N, seed=0)[1:]],
+        [["deltas", "prefix", "blocks"]],
+        inp_gen_fixed_fns=[lambda: (calls, sched)],
+        inp_fixed_keys=[["calls", "sched"]],
+    )
 
-    def _run():
+    def _run(calls, sched, deltas, prefix, blocks):
         for i, c in enumerate(calls):
             attn_res_inplace(
                 prefix,
@@ -137,14 +152,12 @@ def _bench_inplace_forward(N, mode, args):
                 backend=args.backend,
             )
 
-    if mode == "graph":
-        return triton.testing.do_bench_cudagraph(_run)
-    return triton.testing.do_bench(_run)
+    return bencher.bench(_run)
 
 
 def bench_attn_res_fn(N, D, L, layout, metric, args):
     if args.op == "inplace":
-        return _bench_inplace_forward(N, layout, args)
+        return _bench_inplace_forward(N, args)
     dtype = arg_to_torch_dtype[args.dtype]
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
@@ -238,7 +251,7 @@ def run_benchmark(args):
     if args.op == "gate":
         layouts = ("packed",)  # the gate is packed-only
     elif args.op == "inplace":
-        layouts = ("graph", "eager")  # GPU time, and time with the host launch cost
+        layouts = ("forward",)
     else:
         layouts = _LAYOUTS if args.layout == "all" else (args.layout,)
     metrics = ("time", "bandwidth") if args.metric == "all" else (args.metric,)
