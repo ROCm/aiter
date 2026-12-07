@@ -1073,6 +1073,12 @@ class MegaMoEInternode:
     forward_bf16 = forward
     __call__ = forward
 
+    def m_tile(self) -> int:
+        """Rows each local expert's routed rows are padded to: forward()'s Stage1
+        tile. Fixed -- every rank always runs the compiled mtpr capacity, whatever
+        ``x_bf16`` / ``x_q`` holds, so forward takes no size argument to vary it by."""
+        return self.layout.stage1.block_m
+
     def _input_rows(self, x, cols) -> int:
         if len(x.shape) != 2 or int(x.shape[1]) != cols:
             raise ValueError(f"input must have shape [T, {cols}], got {tuple(x.shape)}")

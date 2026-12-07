@@ -255,12 +255,22 @@ def make_ring_gemm1(
         n_tile,
         tile_row_base,
         rows,
-        row_stride
+        row_stride,
+        slot_of=None,
+        row_ok=None
     ):
         """``x`` / ``sx``: the token rows and their scales (``x_token`` bytes /
         ``scale_token`` 16-byte groups into them, out of bounds from ``x_bytes``);
         ``srcmap``: the slot words; ``q`` / ``qs``: the GEMM1 output and scales. Tile
-        row r is slot ``tile_row_base + r * row_stride``, real below ``rows``."""
+        row r is slot ``tile_row_base + r * row_stride`` (``slot_of(r)`` when given), real below ``rows``
+        (where ``row_ok(r)`` when given)."""
+
+        def real(r):
+            return row_ok(r) if row_ok is not None else r < rows
+
+        def slot(r):
+            return slot_of(r) if slot_of is not None else tile_row_base + r * row_stride
+
         unit_zero = (m_tile < fx.Int32(0)).select(m_tile, fx.Int32(0))
         lane, l16, q16, wave = _lane_ids(unit_zero)
         x_view = _dma_view(x, x_bytes)
@@ -287,15 +297,9 @@ def make_ring_gemm1(
             sc_rows.append(
                 (fx.Int32(nw * qr) + wave, r, chunk - r * fx.Int32(sc_chunks))
             )
-        words = [
-            srcmap[tile_row_base + r * row_stride] & fx.Int32(0xFFFFFF)
-            for _d, r, _o in a_rows
-        ]
+        words = [srcmap[slot(r)] & fx.Int32(0xFFFFFF) for _d, r, _o in a_rows]
         words += [
-            srcmap[
-                tile_row_base
-                + (r < fx.Int32(bm)).select(r, fx.Int32(bm - 1)) * row_stride
-            ]
+            srcmap[slot((r < fx.Int32(bm)).select(r, fx.Int32(bm - 1)))]
             & fx.Int32(0xFFFFFF)
             for _c, r, _o in sc_rows
         ]
@@ -345,16 +349,14 @@ def make_ring_gemm1(
         a_src = [
             (
                 d,
-                (r < rows).select(
-                    x_token + word * fx.Int32(row_bytes) + k_off, x_bytes
-                ),
+                real(r).select(x_token + word * fx.Int32(row_bytes) + k_off, x_bytes),
             )
             for (d, r, k_off), word in zip(a_rows, words)
         ]
         sc_src = [
             (
                 c,
-                (r < rows).select(
+                real(r).select(
                     (scale_token + word * fx.Int32(sc_chunks) + col) * 16, x_bytes
                 ),
             )
@@ -427,7 +429,7 @@ def make_ring_gemm1(
         c16_0 = n_tile * fx.Int32(tile_n // 32) + wave * fx.Int32(n_wave // 32)
         c64 = fx.Int32(64)
         for mi in range(ring.mr):
-            ok = fx.Int32(mi * 16) + l16 < rows
+            ok = real(fx.Int32(mi * 16) + l16)
             for g in range(ni // 2):
                 y = [
                     [

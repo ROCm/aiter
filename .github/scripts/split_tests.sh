@@ -73,9 +73,13 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "$TEST_DIR/tuning_tests/test_compare_logic.py" \
                 "$TEST_DIR/tuning_tests/test_mp_tuner_logic.py" \
                 "$TEST_DIR/tuning_tests/test_tuner_infra.py" \
+                "tests/test_mega_moe_gfx1250_recipe.py" \
+                "tests/test_mega_moe_gfx950_route_plan.py" \
                 "tests/test_flydsl_aot_cache.py" \
                 "tests/test_flydsl_aot_launch.py" \
                 "tests/test_mori_sdma_bitcode.py"
+                "tests/test_ar_rmsnorm_routing.py" \
+                "tests/test_flydsl_pull_mxfp8_ready.py"
             # aiter.moev2's regression suite: legacy against v2 on simulated arches,
             # needing the built package but no particular GPU (aiter_test.sh runs
             # tests/ through pytest). aiter.moev2 is under development (not graduated):
