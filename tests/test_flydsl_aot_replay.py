@@ -2526,6 +2526,16 @@ def test_a_default_caller_the_runtime_does_not_serve_fails_no_replay(
     # A tuned row's default caller that is refused everywhere still fails.
     outcome = moe._replay_batch([{"primary": True, "token": "2", "m": 2}], "k")
     assert outcome["results"][0]["compile_time"] is None
+    # So does an entry that does not build once the runtime took the call: a
+    # stamp would leave it to every launch.
+    monkeypatch.setattr(
+        moe,
+        "_replay_recorded",
+        lambda job: ({**replay_recorded(job)[0], "build_failed": True}, None),
+    )
+    outcome = moe._replay_batch([{**job, "m": 4}], "k")
+    assert outcome["results"][0]["compile_time"] is None
+    assert "not_served" not in outcome["results"][0]
 
 
 def test_a_stamp_holds_the_moe_host_code_and_its_variables(monkeypatch):

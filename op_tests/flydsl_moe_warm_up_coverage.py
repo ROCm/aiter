@@ -13,7 +13,7 @@ for:
 
 1. **Select.** For every shape of the table for the device (``--arch``,
    ``--cu-num``), with the cells formatted as the lookups' hook passes them
-   (``str()`` of the runtime's values), the jobs ``--only`` selects must add
+   (the runtime's values, as the replay compares them), the jobs ``--only`` selects must add
    up to the device's job list: a cell that compared unequal would lose rows.
 2. **Warm up** each checked shape, for each activation it has rows of (a
    lookup names its caller's), into an empty cache directory with the
@@ -69,13 +69,14 @@ _VERDICTS = ("hit", "miss", "traced", "unreached", "refused", "error")
 
 
 def _hook_cells(job: dict) -> dict:
-    """The shape of ``job`` as ``get_2stage_cfgs`` hands it to the hook."""
+    """The shape of ``job`` as ``get_2stage_cfgs`` hands it to the hook, in
+    the form the hook passes on (``moe_warm_up.warm_up_tuned_shape``)."""
     import torch
 
     from aiter import QuantType
     from aiter.aot.flydsl import moe
 
-    return {
+    cells = {
         "model_dim": int(job["model_dim"]),
         "inter_dim": int(job["inter_dim"]),
         "expert": int(job["expert"]),
@@ -86,6 +87,7 @@ def _hook_cells(job: dict) -> dict:
         "use_g1u1": moe._flag(job["use_g1u1"]),
         "doweight_stage1": moe._flag(job["doweight_stage1"]),
     }
+    return {name: moe._SHAPE_CELLS[name](value) for name, value in cells.items()}
 
 
 def _shapes(csv_path: str, arch: str, cu: int):

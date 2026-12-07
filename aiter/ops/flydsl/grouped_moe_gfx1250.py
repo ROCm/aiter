@@ -247,8 +247,11 @@ def _find_grouped_config(
         "ep_fused": "1" if ep_fused else "0",
     }
     # Unless AITER_FLYDSL_AOT_WARM_UP=0, the first lookup of a shape builds the
-    # FlyDSL AOT entries of its tuned rows (every token count).
-    for path in filter(None, str(_grouped_config_path()).split(os.pathsep)):
+    # FlyDSL AOT entries of its tuned rows (every token count). Not an EP
+    # lookup's (an expert mask, a stage-2 scatter): the replay has no job of
+    # its rows, and would build the plain path's kernels for it.
+    paths = () if ep_fused or int(topk) < 0 else str(_grouped_config_path())
+    for path in filter(None, str(paths or "").split(os.pathsep)):
         warm_up_tuned_shape(
             path,
             keys["gfx"],

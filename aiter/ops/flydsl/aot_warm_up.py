@@ -544,7 +544,8 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
 
     def replay() -> str:
         # The replay's lookups read the table its jobs come from, also where
-        # a lookup was given another file than the runtime's own.
+        # a lookup was given another file than the runtime's own (a MoE job
+        # points its lookups at its table itself: ``moe._runtime_reads``).
         config_env = getattr(importlib.import_module(module_name), "config_env", None)
         config = config_env([csv_path]) if config_env is not None else None
         outcome = _replay(

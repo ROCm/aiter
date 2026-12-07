@@ -771,7 +771,9 @@ def _replay_recorded(job: dict) -> tuple[dict, frozenset | None]:
     if "unsupported" not in result and not entries <= _REPLAYED_ENTRIES:
         result = compile_one_config(**job)
         if result["compile_time"] is None:
-            return result, None
+            # The runtime took the call when its entries were named: what
+            # failed is their build.
+            return {**result, "build_failed": True}, None
         if "unsupported" not in result:
             _REPLAYED_ENTRIES.update(entries)
     return result, frozenset(kernels) | frozenset(entries)
@@ -906,12 +908,19 @@ def _replayed(job: dict) -> tuple[dict, frozenset | None]:
     (``NotImplementedError``), and, unless the replay checks a cache, any
     other error of the call (the runtime raises ``ValueError`` for a caller's
     choices it does not take together), is listed; its kernels are None, as
-    those of a job that failed are. A replay that fails for another reason
-    fails the tuned rows' jobs too, which do fail it."""
+    those of a job that failed are. Not an entry that fails to build once the
+    runtime took the call: that fails the replay, which is then run again
+    rather than stamped. A replay that fails for another reason fails the
+    tuned rows' jobs too, which do fail it."""
     result, kernels = _replay_recorded(job)
     if job.get("default_caller"):
         reason = result.pop("unsupported", None)
-        if reason is None and kernels is None and _unpromised(job):
+        if (
+            reason is None
+            and kernels is None
+            and _unpromised(job)
+            and not result.get("build_failed")
+        ):
             reason = result.get("error", "failed")
         if reason is not None:
             result.update(compile_time=0.0, not_served=reason)
