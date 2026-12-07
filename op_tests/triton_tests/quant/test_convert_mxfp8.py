@@ -182,6 +182,14 @@ def test_mxfp8_asm_matches_portable(is_2d_block, in_dtype):
     ), f"ASM vs portable max err {err:.4f} > {_TOL[fp8_dtype]} * {scale:.4f}"
 
 
+def _pow2_f32(e):
+    """Exact fp32 2^e for integer e in [-149, 127], built from the bits:
+    torch.ldexp / torch.exp2 are not exact for every exponent on GPU."""
+    e = e.to(torch.int32)
+    sub = torch.full_like(e, 0x00400000) >> (-127 - e).clamp(min=0)
+    return torch.where(e >= -126, (e + 127) << 23, sub).view(torch.float32)
+
+
 def _te_mxfp8_reference(x, is_2d_block, fp8_dtype, qbs=32):
     """Transformer Engine MXFP8BlockScaling in plain torch: byte =
     ceil(log2(amax / max_pos)) + 127 clamped to [0, 254] (0 for amax 0), then a
@@ -197,7 +205,7 @@ def _te_mxfp8_reference(x, is_2d_block, fp8_dtype, qbs=32):
     mant, exp = torch.frexp(v)
     ceil_log2 = torch.where(mant == 0.5, exp - 1, exp)
     byte = torch.where(v > 0, (ceil_log2 + 127).clamp(0, 254), torch.zeros_like(exp))
-    rcp = torch.exp2((127 - byte).float())
+    rcp = _pow2_f32(127 - byte)
     if is_2d_block:
         rcp = rcp.repeat_interleave(qbs, 0).repeat_interleave(qbs, 1)
     else:
@@ -336,8 +344,7 @@ def test_mxfp8_unaligned_matches_zero_padding(M, N, out_cols, mode):
 
 def _e8m0_decode(s, M, N, is_2d_block, qbs=32):
     """Independent E8M0 decode: 2^(s - 127) per element (byte 0 is 2^-127)."""
-    one = torch.ones(s.shape, device=s.device, dtype=torch.float32)
-    sc = torch.ldexp(one, s.to(torch.int32) - 127)
+    sc = _pow2_f32(s.to(torch.int32) - 127)
     if is_2d_block:
         sc = sc.repeat_interleave(qbs, 0).repeat_interleave(qbs, 1)
     else:
