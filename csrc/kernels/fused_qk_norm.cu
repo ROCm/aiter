@@ -212,7 +212,7 @@ __device__ __forceinline__ void norm_row(const opus::u32x4_t (&xv)[C],
             s                      = __builtin_fmaf(v[0], v[0], s);
             s                      = __builtin_fmaf(v[1], v[1], s);
         }
-    s = wave_sum_last<WS>(s);
+    s = wave_reduce<float, Sum, WS, false>(s, Sum{});
     opus::fp32x2_t xw[C][4];
 #pragma unroll
     for(int i = 0; i < C; ++i)

@@ -1067,17 +1067,9 @@ constexpr int kLoadNT   = RT;
 constexpr int kStoreSC1 = RT;
 #endif
 
-__device__ __forceinline__ float add_f32(float a, float b) { return a + b; }
-
-// Reductions over WS-lane waves (WS = WARP_SIZE; a smaller WS would split each hardware wave into logical ones).
-// wave_sum_last: the sum is valid in the wave's last lane (wave_reduce without the broadcast, as block_reduce uses
-// it); wave_bcast: that lane's value in every lane of the wave.
-template <int WS>
-__device__ __forceinline__ float wave_sum_last(float v)
-{
-    return wave_reduce<float, decltype(&add_f32), WS, false>(v, add_f32);
-}
-
+// Lane `lane`'s value in every lane of a WS-lane wave (WS = WARP_SIZE; a smaller WS would split each hardware wave
+// into logical ones). wave_reduce without its broadcast leaves the sum valid in the wave's last lane; v_readlane
+// reads it as a wave-uniform scalar, where wave_reduce's own broadcast is a ds_bpermute on 64-lane waves.
 template <int WS>
 __device__ __forceinline__ float wave_bcast(float v, int lane)
 {

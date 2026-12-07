@@ -80,7 +80,7 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
             s                      = __builtin_fmaf(v[0], v[0], s);
             s                      = __builtin_fmaf(v[1], v[1], s);
         }
-    s = wave_sum_last<WS>(s);
+    s = wave_reduce<float, Sum, WS, false>(s, Sum{});
     opus::fp32x2_t wf[CPT][4];
     auto cvt_w = [&]() {
 #pragma unroll
@@ -216,7 +216,7 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
             s                      = __builtin_fmaf(v[0], v[0], s);
             s                      = __builtin_fmaf(v[1], v[1], s);
         }
-    s = wave_sum_last<WS>(s);
+    s = wave_reduce<float, Sum, WS, false>(s, Sum{});
     opus::fp32x2_t wf[CPL][4];
 #pragma unroll
     for(int i = 0; i < CPL; ++i)
