@@ -31,7 +31,8 @@ segment is off by whole terms of a tile, far above DOT_EPS at the sizes checked 
 that are not a multiple of the 256-row tile, in-place accumulation, an explicit split, a group
 of 32768 segments, the plan kernels launched back to back, the host layout checks with
 check_layout=True, the plan kernels' traps on an illegal layout without it (child processes),
-the launcher's shape limits) and then the perf sweep, one
+the launcher's shape limits, a broadcast weight scale, FakeTensor / meta tracing) and then the
+perf sweep, one
 markdown table per pass. A weight ``W [N, K]`` gives the three GEMMs of a layer:
 
     fwd    M_e x N x K     a [G M_e, K], b [G, N, K]
@@ -290,6 +291,50 @@ def check_m_grouped_masked():
         ), "masked and contiguous disagree"
 
 
+def check_broadcast_b_scale():
+    """One b_scale (and one b) shared by every group through expand (stride(0) == 0) gives the
+    result of the same scale stored G times: a group's range of scales comes from its shape, not
+    from the distance to the next group. N spans several tiles (256 and 128 wide)."""
+    rows, k, max_m = (
+        [100, 300, 256],
+        384,
+        320,
+    )  # max_m: a multiple of 16 (the x_scale pitch)
+    g = len(rows)
+    layout, first = m_layout(rows)
+    for kind, n in itertools.product(("nt", "nn", "masked"), (512, 384)):
+        a, a_scale, b, b_scale = m_grouped_inputs(kind, rows, n, k, max_m)
+        shared_b = b[:1].expand(g, -1, -1)
+        shared_scale = b_scale[:1].expand(g, -1, -1)
+        assert shared_scale.stride(0) == 0
+
+        def run(b, b_scale, kind=kind, n=n, a=a, a_scale=a_scale):
+            if kind == "masked":
+                d = torch.zeros(g, max_m, n, dtype=dtypes.bf16, device=DEV)
+                masked_m = torch.tensor(rows, dtype=torch.int32, device=DEV)
+                m_grouped_fp8_blockscale_gemm_nt_masked(
+                    a, a_scale, b, b_scale, d, masked_m, max_m
+                )
+            else:
+                d = torch.zeros(a.shape[0], n, dtype=dtypes.bf16, device=DEV)
+                _M_GROUPED[kind](a, a_scale, b, b_scale, d, layout)
+            return m_grouped_valid(kind, d, rows, first)
+
+        want_b, want_scale = shared_b.contiguous(), shared_scale.contiguous()
+        ref, mag = m_grouped_expect(
+            kind, a, a_scale, want_b, want_scale, rows, first, torch.float64
+        )
+        out = run(want_b, want_scale)
+        check(ref, mag, out, f"m_grouped {kind} n={n}: one scale stored {g} times")
+        for name, args in {
+            "b_scale": (want_b, shared_scale),
+            "b and b_scale": (shared_b, shared_scale),
+        }.items():
+            assert torch.equal(
+                out, run(*args)
+            ), f"m_grouped {kind} n={n}: a broadcast {name} changes the result"
+
+
 def check_k_grouped_edges():
     """wgrad: an empty group, M off the 256-row tile, bf16 and fp32 d, fp32 with a source, with
     d itself as the source (main_grad +=), with an explicit split, and split == no split.
@@ -458,8 +503,89 @@ def check_launcher_limits():
         seg_len=ALIGN,
         error=RuntimeError,
     )
+    # masked: an expanded d (stride(0) == 0) would have every group write d[0]
+    rows, max_m = [128, 64], 128
+    a, a_scale, b, b_scale = m_grouped_inputs("masked", rows, 256, 128, max_m)
+    one = torch.full((1, max_m, 256), 777.0, dtype=dtypes.bf16, device=DEV)
+    _raises(
+        "overlap",
+        m_grouped_fp8_blockscale_gemm_nt_masked,
+        a,
+        a_scale,
+        b,
+        b_scale,
+        one.expand(len(rows), -1, -1),
+        torch.tensor(rows, dtype=torch.int32, device=DEV),
+        max_m,
+        error=RuntimeError,
+    )
     torch.cuda.synchronize()
     assert bool((d == 777.0).all()) and bool((d32 == 777.0).all())
+    assert bool((one == 777.0).all())
+
+
+def check_traced():
+    """FakeTensor (torch.compile's tracing) and meta tensors go through every entry point: no
+    device is selected or read back (check_layout included), nothing is launched."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    g, m, n, k = 2, 256, 256, 128
+
+    def call_all(dev):
+        def fp8(*shape):
+            return torch.empty(*shape, dtype=dtypes.fp8, device=dev)
+
+        def u8(*shape):
+            return torch.empty(*shape, dtype=torch.uint8, device=dev)
+
+        def i32(*shape):
+            return torch.empty(*shape, dtype=torch.int32, device=dev)
+
+        def out(*shape, dtype=dtypes.bf16):
+            return torch.empty(*shape, dtype=dtype, device=dev)
+
+        for check_layout in (False, True):
+            m_grouped_fp8_blockscale_gemm_nt_contiguous(
+                fp8(m, k),
+                u8(k // ALIGN, m).t(),
+                fp8(g, n, k),
+                u8(g, n // ALIGN, k // ALIGN),
+                out(m, n),
+                i32(m),
+                check_layout=check_layout,
+            )
+            m_grouped_fp8_blockscale_gemm_nn_contiguous(
+                fp8(m, k),
+                u8(k // ALIGN, m).t(),
+                fp8(g, k, n),
+                u8(g, k // ALIGN, n // ALIGN),
+                out(m, n),
+                i32(m),
+                check_layout=check_layout,
+            )
+            for dtype in (dtypes.bf16, dtypes.fp32):
+                k_grouped_fp8_blockscale_gemm_tn_contiguous(
+                    fp8(m, k),
+                    u8(m // ALIGN, k),
+                    fp8(m, n),
+                    u8(m // ALIGN, n),
+                    out(g, k, n, dtype=dtype),
+                    i32(g),
+                    check_layout=check_layout,
+                )
+        m_grouped_fp8_blockscale_gemm_nt_masked(
+            fp8(g, m, k),
+            u8(g, k // ALIGN, m).transpose(1, 2),
+            fp8(g, n, k),
+            u8(g, n // ALIGN, k // ALIGN),
+            out(g, m, n),
+            i32(g),
+            m,
+        )
+
+    with FakeTensorMode():
+        call_all(DEV)
+    call_all("meta")
 
 
 def check_layout_validation():
@@ -589,6 +715,8 @@ _K_TRAP_LAYOUTS = {
     "k_no_split_valid": [500, 512],
     "k_past_r": [1024, 640],
     "k_past_r_no_split": [600, 512],
+    "k_group_past_r": [1025, 0],
+    "k_group_past_r_no_split": [0, 1025],
 }
 TRAP_CASES = [*_M_TRAP_LAYOUTS, *_K_TRAP_LAYOUTS]
 
@@ -802,12 +930,14 @@ def main():
 
     check_m_grouped_edges()
     check_m_grouped_masked()
+    check_broadcast_b_scale()
     check_k_grouped_edges()
     check_k_grouped_many_segments()
     check_repeated_launches()
     check_layout_validation()
     check_layout_traps()
     check_launcher_limits()
+    check_traced()
     aiter.logger.info("opus FP8 blockscale grouped GEMM: correctness cases passed")
 
     sweep = list(itertools.product(args.groups, args.batch, args.mnk))
