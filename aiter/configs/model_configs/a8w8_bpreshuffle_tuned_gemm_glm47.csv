@@ -4,7 +4,7 @@ gfx950,256,2,1792,5120,torch.float8_e4m3fn,flydsl,249,0,9.6087,flydsl_bpreshufll
 gfx950,256,4,1792,5120,torch.float8_e4m3fn,flydsl,737,0,9.663,flydsl_bpreshuflle_16x64x512_F8_F8_B16_0x3x0x2_default,7.6,953.11,0.0
 gfx950,256,8,1792,5120,torch.float8_e4m3fn,flydsl,249,0,9.7319,flydsl_bpreshuflle_16x64x512_F8_F8_B16_0x1x0x2_default,15.08,949.93,0.0
 gfx950,256,16,1792,5120,torch.float8_e4m3fn,ck,10,0,9.8803,a8w8_bpreshuffle_128x16x32x512_16x16_16x16_32x4x1_32x4x1_1x16x1x8_4x4x1_1x1_intrawave_v1,29.72,942.71,0.0
-gfx950,256,32,1792,5120,torch.float8_e4m3fn,ck,8,0,9.0956,a8w8_bpreshuffle_128x32x16x512_16x16_16x16_32x4x1_32x4x1_1x32x1x4_4x4x1_1x1_intrawave_v1,64.56,1039.36,0.0
+gfx950,256,32,1792,5120,torch.float8_e4m3fn,flydsl,1000100,0,4.7970,flydsl_bpreshuffle_1w_16x16x128_F8_F8_B16,122.41,1970.73,0.0
 gfx950,256,64,1792,5120,torch.float8_e4m3fn,ck,24,0,9.3483,a8w8_bpreshuffle_128x16x32x512_16x16_16x16_32x4x1_32x4x1_1x16x1x8_4x4x1_1x1_intrawave_v2,125.63,1041.06,0.0
 gfx950,256,128,1792,5120,torch.float8_e4m3fn,ck,11,0,9.0084,a8w8_bpreshuffle_256x16x64x512_16x16_16x16_32x8x1_32x8x1_1x16x1x16_4x4x1_1x1_intrawave_v1,260.74,1142.17,0.0
 gfx950,256,256,1792,5120,torch.float8_e4m3fn,flydsl,72,0,10.2115,flydsl_bpreshuflle_32x64x512_F8_F8_B16_0x0x4x2_default,460.03,1116.71,0.0
@@ -14,7 +14,7 @@ gfx950,256,2048,1792,5120,torch.float8_e4m3fn,flydsl,172,0,29.1427,flydsl_bpresh
 gfx950,256,4096,1792,5120,torch.float8_e4m3fn,flydsl,172,0,46.5462,flydsl_bpreshuflle_128x128x256_F8_F8_B16_1x0x0x2_default,1614.78,963.06,0.0
 gfx950,256,8192,1792,5120,torch.float8_e4m3fn,flydsl,1207,0,77.0484,flydsl_bpreshuflle_128x256x128_F8_F8_B16_0x0x0x1_default,1951.03,1044.51,0.0
 gfx950,256,16384,1792,5120,torch.float8_e4m3fn,ck,33,0,142.2313,a8w8_bpreshuffle_256x256x256x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8x8x1_2x1_intrawave_v3,2113.79,1067.14,0.0
-gfx950,256,32768,1792,5120,torch.float8_e4m3fn,cktile,42,0,266.7796,a8w8_bpreshuffle_cktile_0x0x8x4x1x0x0x0x0x2_128x256x128_1x4x1_16x16x128_default,2253.9,1103.49,0.0
+gfx950,256,32768,1792,5120,torch.float8_e4m3fn,flydsl,1207,0,375.3580,flydsl_bpreshuflle_128x256x128_F8_F8_B16_0x0x0x1_default,1601.93,784.29,0.0
 gfx950,256,1,3072,5120,torch.float8_e4m3fn,flydsl,435,0,8.8552,flydsl_bpreshuflle_16x64x512_F8_F8_B16_1x1x4x2_default,3.55,1777.48,0.0
 gfx950,256,2,3072,5120,torch.float8_e4m3fn,flydsl,677,0,8.9137,flydsl_bpreshuflle_16x64x512_F8_F8_B16_1x2x4x2_default,7.06,1767.07,0.0
 gfx950,256,4,3072,5120,torch.float8_e4m3fn,flydsl,849,0,8.9695,flydsl_bpreshuflle_16x64x512_F8_F8_B16_1x3x0x2_default,14.03,1758.59,0.0
@@ -56,7 +56,7 @@ gfx950,256,4,5120,3072,torch.float8_e4m3fn,flydsl,905,0,6.6859,flydsl_bpreshufll
 gfx950,256,8,5120,1536,torch.float8_e4m3fn,flydsl,961,0,4.9298,flydsl_bpreshuflle_16x64x512_F8_F8_B16_0x4x0x2_default,25.52,1614.37,0.0
 gfx950,256,8,5120,3072,torch.float8_e4m3fn,flydsl,187,0,6.7773,flydsl_bpreshuflle_16x64x512_F8_F8_B16_1x0x4x2_default,37.13,2336.5,0.0
 gfx950,256,16,5120,1536,torch.float8_e4m3fn,flydsl,961,0,4.9809,flydsl_bpreshuflle_16x64x512_F8_F8_B16_0x4x0x2_default,50.52,1616.72,0.0
-gfx950,256,16,5120,3072,torch.float8_e4m3fn,ck,10,0,6.2939,a8w8_bpreshuffle_128x16x32x512_16x16_16x16_32x4x1_32x4x1_1x16x1x8_4x4x1_1x1_intrawave_v1,79.97,2532.87,0.0
+gfx950,256,16,5120,3072,torch.float8_e4m3fn,flydsl,1000104,0,4.0430,flydsl_bpreshuffle_1w_32x32x128_F8_F8_B16,124.49,3943.02,0.0
 gfx950,256,32,5120,1536,torch.float8_e4m3fn,flydsl,961,0,5.0848,flydsl_bpreshuflle_16x64x512_F8_F8_B16_0x4x0x2_default,98.98,1620.74,0.0
 gfx950,256,32,5120,3072,torch.float8_e4m3fn,flydsl,677,0,6.9595,flydsl_bpreshuflle_16x64x512_F8_F8_B16_1x2x4x2_default,144.64,2321.23,0.0
 gfx950,256,64,5120,1536,torch.float8_e4m3fn,flydsl,746,0,5.4414,flydsl_bpreshuflle_32x64x512_F8_F8_B16_0x3x0x2_default,185.0,1583.78,0.0
@@ -94,4 +94,4 @@ gfx950,256,2048,6144,5120,torch.float8_e4m3fn,flydsl,1392,0,65.462,flydsl_bpresh
 gfx950,256,4096,6144,5120,torch.float8_e4m3fn,flydsl,667,0,119.2817,flydsl_bpreshuflle_128x256x128_F8_F8_B16_1x2x0x2_default,2160.42,861.49,0.0
 gfx950,256,8192,6144,5120,torch.float8_e4m3fn,flydsl,727,0,213.9618,flydsl_bpreshuflle_128x256x128_F8_F8_B16_1x2x4x2_default,2408.82,813.53,0.0
 gfx950,256,16384,6144,5120,torch.float8_e4m3fn,flydsl,727,0,412.6649,flydsl_bpreshuflle_128x256x128_F8_F8_B16_1x2x4x2_default,2497.89,767.38,0.0
-gfx950,256,32768,6144,5120,torch.float8_e4m3fn,cktile,121,0,817.511,a8w8_bpreshuffle_cktile_0x0x8x4x1x0x0x0x0x2_160x192x128_1x4x1_16x16x128_default,2521.78,736.24,0.0
+gfx950,256,32768,6144,5120,torch.float8_e4m3fn,flydsl,727,0,800.9370,flydsl_bpreshuflle_128x256x128_F8_F8_B16_1x2x4x2_default,2573.97,751.47,0.0

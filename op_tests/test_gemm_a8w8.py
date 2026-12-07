@@ -172,6 +172,16 @@ def run_gemm_ck_bpreshuffle(x, weight, x_scale, w_scale, bias=None, dtype=dtypes
 
 
 @gemm_perftest
+def run_gemm_flydsl_bpreshuffle(
+    x, weightshuffle, x_scale, w_scale, kernel_name, dtype=dtypes.bf16
+):
+    out = torch.empty(x.shape[0], weightshuffle.shape[0], dtype=dtype, device=x.device)
+    return aiter.gemm_a8w8_bpreshuffle_flydsl(
+        x, weightshuffle, x_scale, w_scale, out, {"kernelName": kernel_name}
+    )
+
+
+@gemm_perftest
 def run_gemm_asm(x, weightshuffle, x_scale, w_scale, bias=None, dtype=dtypes.bf16):
     return aiter.gemm_a8w8_ASM(x, weightshuffle, x_scale, w_scale, bias)
 
@@ -308,6 +318,46 @@ def test_gemm(
     else:
         avg_c = None
         err_c = None
+
+    # The gfx950 FlyDSL 1-wave tiles (small and medium M) are tuning candidates
+    # of the per-token FP8 GEMM: every fitting tile is checked, the fastest one
+    # is reported.
+    avg_1w = err_1w = tile_1w = None
+    if (
+        quant_mode == "per-token"
+        and quantDtype == dtypes.fp8
+        and dtype in (dtypes.bf16, dtypes.fp16)
+        and get_gfx() == "gfx950"
+    ):
+        from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+            kernel_fits_shape_1wave,
+            kernels_list_1wave,
+        )
+
+        for flydsl_kernel in kernels_list_1wave.values():
+            if not kernel_fits_shape_1wave(flydsl_kernel, m, n, k):
+                continue
+            tile = f"{16 * flydsl_kernel.rt}x{16 * flydsl_kernel.ni}"
+            f, avg_f = run_gemm_flydsl_bpreshuffle(
+                x,
+                weightshuffle,
+                x_scale,
+                w_scale,
+                flydsl_kernel.name,
+                dtype,
+                benchmark_iters=bpreshuffle_iters,
+            )
+            err_f = checkAllclose(
+                a,
+                f,
+                msg=f"flydsl 1w {tile}: ",
+                rtol=1e-2,
+                atol=1e-2,
+                catastrophic_check=True,
+            )
+            err_1w = err_f if err_1w is None else max(err_1w, err_f)
+            if avg_f is not None and (avg_1w is None or avg_f < avg_1w):
+                avg_1w, tile_1w = avg_f, tile
 
     avg_d = None
     err_d = None
@@ -503,6 +553,9 @@ def test_gemm(
         "ck err": err_b,
         "ck bpreshuffle us": avg_c,
         "ck bpreshuffle err": err_c,
+        "flydsl 1w us": avg_1w,
+        "flydsl 1w tile": tile_1w,
+        "flydsl 1w err": err_1w,
         "asm us": avg_d,
         "asm err": err_d,
         "hipmm us": avg_hipb,

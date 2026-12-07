@@ -178,6 +178,11 @@ def _parse_flydsl_kernel_name(kernel_name: str):
     return (tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split)
 
 
+# The FlyDSL per-token 1-wave wrapper's launch of a call it has served before
+# (launch_1wave), once that module is imported.
+_flydsl_bpreshuffle_launch_1wave = None
+
+
 def gemm_a8w8_bpreshuffle_flydsl(
     XQ: Tensor,
     WQ: Tensor,
@@ -186,6 +191,14 @@ def gemm_a8w8_bpreshuffle_flydsl(
     Out: Tensor,
     config: dict,
 ) -> Tensor:
+    global _flydsl_bpreshuffle_launch_1wave
+    launch_1wave = _flydsl_bpreshuffle_launch_1wave
+    # A small-M launch is host bound: a 1-wave call like one served before
+    # skips the dispatch below (launch_1wave repeats the checks it depends on).
+    if launch_1wave is not None and launch_1wave(
+        XQ, WQ, x_scale, w_scale, Out, config.get("kernelName")
+    ):
+        return Out
     kernel_name = str(config.get("kernelName", ""))
     # gfx1250 runs the WMMA ptpc backend; other archs use the MFMA preshuffle path.
     if is_gfx1250_family(get_gfx()):
@@ -208,6 +221,17 @@ def gemm_a8w8_bpreshuffle_flydsl(
         from .flydsl.gemm_a8w8_bpreshuffle_8wave import run_gemm_a8w8_bpreshuffle_8wave
 
         return run_gemm_a8w8_bpreshuffle_8wave(
+            XQ, WQ, x_scale, w_scale, Out, kernel_name
+        )
+
+    if kernel_name.startswith("flydsl_bpreshuffle_1w_"):
+        from .flydsl.gemm_a8w8_bpreshuffle_1wave import (
+            launch_1wave,
+            run_gemm_a8w8_bpreshuffle_1wave,
+        )
+
+        _flydsl_bpreshuffle_launch_1wave = launch_1wave
+        return run_gemm_a8w8_bpreshuffle_1wave(
             XQ, WQ, x_scale, w_scale, Out, kernel_name
         )
 

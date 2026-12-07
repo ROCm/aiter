@@ -45,6 +45,9 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
     kernels_list as kernels_list_flydsl,
 )
 from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+    kernels_list_1wave as kernels_list_flydsl_1wave,
+)
+from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
     kernels_list_8wave as kernels_list_flydsl_8wave,
 )
 from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
@@ -182,10 +185,20 @@ def run_gemm_flydsl_int8_4wave(
     )
 
 
+def run_gemm_flydsl_1wave(
+    x, weight_shuffle, x_scale, w_scale, out, kernel_id, k_split=1
+):
+    from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_1wave import flydsl_1wave_gemm_a8
+
+    ki = kernels_list_flydsl_1wave[kernel_id]
+    return flydsl_1wave_gemm_a8(x, weight_shuffle, x_scale, w_scale, out, ki.rt, ki.ni)
+
+
 _FLYDSL_PIPELINE_RUNNERS = {
     "preshuffle": run_gemm_flydsl,
     "8wave": run_gemm_flydsl_8wave,
     "int8_4wave": run_gemm_flydsl_int8_4wave,
+    "1wave": run_gemm_flydsl_1wave,
 }
 
 # The tuner speaks torch dtypes while Pipeline.q_dtypes_w uses short names.

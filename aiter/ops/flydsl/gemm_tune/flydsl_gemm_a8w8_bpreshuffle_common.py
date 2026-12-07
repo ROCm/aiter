@@ -3,12 +3,13 @@
 
 """Tune spaces for every FlyDSL a8w8 (ptpc) bpreshuffle pipeline on CDNA.
 
-One operator, three pipelines, swept together under the same ``flydsl`` libtype so
+One operator, four pipelines, swept together under the same ``flydsl`` libtype so
 a single ``--libtype flydsl`` run picks one winner per shape:
 
 * ``preshuffle`` -- 4-wave MFMA, gfx942 + gfx950, fp8 or int8 weights.
 * ``8wave``      -- 8-wave CDNA4 ``MFMA_Scale``, gfx950 only, fp8 only.
 * ``int8_4wave`` -- fixed 256x256 CDNA4 INT8 kernel, gfx950 only.
+* ``1wave``      -- 1-wave LDS-free CDNA4 tiles for small / medium M, gfx950 only, fp8 only.
 
 Each exposes the same pair -- a ``{kernelId: instance}`` table and a
 ``fits(ki, M, N, K)`` predicate -- and all are listed in :data:`PIPELINES`, so
@@ -642,6 +643,57 @@ for _cu_num in (128, 256):
 
 
 # ===========================================================================
+# Pipeline 4: 1-wave LDS-free tiles (CDNA4 MFMA 16x16x128), gfx950 only, fp8
+# ===========================================================================
+
+from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_1wave import (
+    fits_shape as _fits_shape_1wave,
+)
+from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_1wave import (
+    kernel_name as _kernel_name_1wave,
+)
+
+KERNEL_ID_BASE_1WAVE = 1_000_100
+# (16-row tiles, 16-column tiles) of a workgroup
+_TILES_1WAVE = ((1, 1), (1, 2), (1, 4), (1, 8), (2, 2), (2, 4), (4, 2), (4, 4))
+# The 1-wave grid reads a B tile once per m-block and an A tile once per column
+# block, so it is a candidate only for few m-blocks (small M) or few column
+# blocks (narrow N).
+ONE_WAVE_MAX_M = 2048
+ONE_WAVE_MAX_COLUMN_BLOCKS = 4
+
+
+@dataclass(frozen=True)
+class OneWaveKernelInstance:
+    rt: int
+    ni: int
+    q_dtype_a: str = "fp8"
+    q_dtype_w: str = "fp8"
+    dtype: str = "bf16"
+
+    @property
+    def name(self) -> str:
+        return _kernel_name_1wave(self.rt, self.ni)
+
+
+def kernel_fits_shape_1wave(ki: OneWaveKernelInstance, M: int, N: int, K: int) -> bool:
+    if not _fits_shape_1wave(ki.rt, ki.ni, M, N, K):
+        return False
+    column_blocks = (N + 16 * ki.ni - 1) // (16 * ki.ni)
+    return M <= ONE_WAVE_MAX_M or column_blocks <= ONE_WAVE_MAX_COLUMN_BLOCKS
+
+
+kernels_list_1wave: dict[int, OneWaveKernelInstance] = (
+    {
+        KERNEL_ID_BASE_1WAVE + i: OneWaveKernelInstance(rt, ni)
+        for i, (rt, ni) in enumerate(_TILES_1WAVE)
+    }
+    if get_gfx().startswith("gfx950")
+    else {}
+)
+
+
+# ===========================================================================
 # The protocol the tuner iterates
 # ===========================================================================
 
@@ -673,4 +725,5 @@ PIPELINES: tuple[Pipeline, ...] = (
         kernel_fits_shape_int8_4wave,
         ("int8",),
     ),
+    Pipeline("1wave", kernels_list_1wave, kernel_fits_shape_1wave, ("fp8",)),
 )
