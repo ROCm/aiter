@@ -359,7 +359,7 @@ class TestGfx1250DefaultDispatch(unittest.TestCase):
 
         patches = [
             mock.patch.object(tuned, "get_GEMM_A16W16_config_", dict),
-            mock.patch.object(tuned, "get_gfx", lambda: "gfx1250"),
+            mock.patch.object(tuned, "get_gfx_runtime", lambda: "gfx1250"),
             mock.patch.object(tuned, "get_cu_num", lambda: 256),
             mock.patch.object(tuned, "get_padded_m", lambda m_, _n, _k, _gl: m_),
             mock.patch.object(arch_info, "get_arch", lambda: "gfx1250"),
