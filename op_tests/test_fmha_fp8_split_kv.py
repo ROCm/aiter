@@ -120,6 +120,37 @@ def test_empty_sequence_part():
     torch.testing.assert_close(o1.float(), o0.float(), atol=1e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("parts", [2, 4])
+def test_rows_past_the_sequences_are_padding(parts):
+    """q padded past ``cu_q[B]``, as a token-graph bucket pads a prefill (the padding reaches the attention, which runs
+    eagerly between the graph's segments): the real rows are the unpadded call's, bit for bit, and the padding gets a
+    zero output and -inf LSE. Nothing reads ``cu_q`` past its end, where a huge value sits here: a lookup of the
+    padding's sequence used to, and stored its copies at an offset built from it (a GPU memory fault)."""
+    q, k, v, s, cu_q, cu_k, mq, mk = _inputs(2, 600, 16384)
+    pad = 64
+    qp = torch.cat([q, (torch.randn(pad, H, DQK, device=q.device) * 2).to(FP8)])
+    past_end = torch.tensor(cu_q.tolist() + [2**30], device=q.device, dtype=torch.int32)
+    args = (k, v, s, s, s)
+    o0, l0 = fmha_fwd_fp8_varlen_asm_split(
+        mha._fmha_fwd_fp8_varlen_asm, q, *args, cu_q, cu_k, mq, mk, DQK**-0.5, parts
+    )
+    o1, l1 = fmha_fwd_fp8_varlen_asm_split(
+        mha._fmha_fwd_fp8_varlen_asm,
+        qp,
+        *args,
+        past_end[:-1],
+        cu_k,
+        mq,
+        mk,
+        DQK**-0.5,
+        parts,
+    )
+    n = q.shape[0]
+    assert torch.equal(o1[:n], o0) and torch.equal(l1[:n], l0)
+    assert torch.equal(o1[n:], torch.zeros_like(o1[n:]))
+    assert torch.isneginf(l1[n:]).all()
+
+
 def test_dispatch_and_causal_untouched():
     q, k, v, s, cu_q, cu_k, mq, mk = _inputs(1, 1024, 16384)
     assert split_factor(1, H, mq, mk, False, q.device) > 1

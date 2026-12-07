@@ -92,14 +92,17 @@ def _split_prep_kernel(
 ):
     """Program ``t`` copies query row ``t`` (``ROW`` int32 words) to its ``S`` copies; program 0 also writes the
     split ``cu_seqlens``: part ``j`` of sequence ``b`` holds keys ``[ck_b + j*lk_b//S, ck_b + (j+1)*lk_b//S)``.
+    A row past ``cu_q[B]`` (q padded past its sequences, as a token-graph bucket pads it) belongs to no sequence and
+    is not copied: its sequence lookup would read past ``cu_q``.
     """
     t = tl.program_id(0)
-    start, lq = _seq_of(cu_q, t, B, BB)
-    o = tl.arange(0, BLOCK)
-    vals = tl.load(q + t.to(tl.int64) * ROW + o, mask=o < ROW)
-    for j in tl.static_range(S):
-        dst = (S * start + j * lq + (t - start)).to(tl.int64)
-        tl.store(q2 + dst * ROW + o, vals, mask=o < ROW)
+    if t < tl.load(cu_q + B):
+        start, lq = _seq_of(cu_q, t, B, BB)
+        o = tl.arange(0, BLOCK)
+        vals = tl.load(q + t.to(tl.int64) * ROW + o, mask=o < ROW)
+        for j in tl.static_range(S):
+            dst = (S * start + j * lq + (t - start)).to(tl.int64)
+            tl.store(q2 + dst * ROW + o, vals, mask=o < ROW)
     if t == 0:
         ob = tl.arange(0, BB)[:, None]
         oj = tl.arange(0, S)[None, :]
@@ -134,25 +137,28 @@ def _split_merge_kernel(
     D: tl.constexpr,
 ):
     """Combines query row ``t``'s ``S`` partial outputs by their LSE.  A row whose parts are all empty (-inf LSE)
-    gets a zero output and -inf LSE, as the kernel gives an empty sequence."""
+    gets a zero output and -inf LSE, as the kernel gives an empty sequence; so does a row past ``cu_q[B]`` (padding),
+    which has no parts: its sequence lookup would read past ``cu_q``."""
     t = tl.program_id(0)
-    start, lq = _seq_of(cu_q, t, B, BB)
+    real = t < tl.load(cu_q + B)
+    start, lq = _seq_of(cu_q, tl.where(real, t, 0), B, BB)
     oh = tl.arange(0, BH)
     od = tl.arange(0, D)
     mh = oh < H
+    mp = mh & real
     m = tl.full([BH], float("-inf"), tl.float32)
     for j in tl.static_range(S):
         r = (S * start + j * lq + (t - start)).to(tl.int64)
-        m = tl.maximum(m, tl.load(l2 + r * H + oh, mask=mh, other=float("-inf")))
+        m = tl.maximum(m, tl.load(l2 + r * H + oh, mask=mp, other=float("-inf")))
     ms = tl.where(m == float("-inf"), 0.0, m)
     acc = tl.zeros([BH, D], tl.float32)
     den = tl.zeros([BH], tl.float32)
     for j in tl.static_range(S):
         r = (S * start + j * lq + (t - start)).to(tl.int64)
-        w = tl.exp(tl.load(l2 + r * H + oh, mask=mh, other=float("-inf")) - ms)
+        w = tl.exp(tl.load(l2 + r * H + oh, mask=mp, other=float("-inf")) - ms)
         oj = tl.load(
             o2 + r * s_o2_t + oh[:, None] * s_o2_h + od[None, :],
-            mask=mh[:, None],
+            mask=mp[:, None],
             other=0.0,
         )
         acc += w[:, None] * oj.to(tl.float32)
