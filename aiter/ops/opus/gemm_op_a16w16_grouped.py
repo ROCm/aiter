@@ -13,6 +13,22 @@ M-grouped grouped_layout: int32 [M], group of each row (-1 padding, groups 128-a
 K-grouped grouped_layout: int32 [G], rows of each group; group g starts at the row where the
 groups before it end, each rounded up to 128 rows (the last one needs no padding). d is written
 in place.
+
+Layout contract (the kernels read grouped_layout on the GPU, nothing is synchronized on the host):
+    M-grouped contiguous: the rows of a group are consecutive, start at a multiple of 128 rows and
+        are followed by -1 rows up to the next multiple of 128; ids are < G.
+    K-grouped: group g takes the rows after the previous groups, each rounded up to 128 rows, and
+        ends by row R; without a split (bf16 d, seg_len 0) a group has at most
+        INT_MAX / (2 * max(row pitch of a, b)) - 64 rows.
+A violation never computes the wrong rows silently. The plan kernel traps on an M-grouped layout
+outside the contract, on a K-grouped group that ends past row R and on a segment past the 32-bit
+offsets: the process fails (the runtime aborts with HSA_STATUS_ERROR_EXCEPTION, or a later launch
+raises a HIP launch failure), without naming the row. To find the cause, rerun the call with
+check_layout=True.
+check_layout=True verifies the layout on the host first and raises a ValueError that names the
+row / group. That reads grouped_layout back, one device-to-host synchronization per call (the call
+returns only after the GPU work queued before it), so it is off by default; pass True to debug a
+layout. It is skipped under FakeTensor / meta tracing (no data to read).
 """
 
 import functools
@@ -104,16 +120,23 @@ def _run_on_device_of(t: torch.Tensor, op, *args) -> None:
 
 
 def _check_m_grouped_layout(grouped_layout: torch.Tensor, groups: int) -> None:
-    """Reject an M-grouped contiguous layout whose groups are not each one run of rows starting at
-    a multiple of _GROUP_ALIGN: the kernel takes a group's rows from its first row on and sizes its
-    grid for aligned groups, so such a layout leaves rows of d wrong or unwritten. Reads
-    grouped_layout on the host."""
+    """Reject an M-grouped contiguous layout the plan kernel traps on: an id >= G, or a group that
+    is not one run of rows starting at a multiple of _GROUP_ALIGN (the kernel takes a group's rows
+    from its first row on and sizes its grid for aligned groups). Reads grouped_layout on the
+    host."""
     if grouped_layout.dim() != 1 or grouped_layout.is_floating_point():
         return  # the launcher rejects it
     layout = grouped_layout.to("cpu", torch.int64)
     rows = torch.arange(layout.numel(), device="cpu")
-    # the kernel reads anything else as padding
-    valid = (layout >= 0) & (layout < groups)
+    bad = (layout >= groups).nonzero()
+    if bad.numel():
+        r = int(bad[0])
+        raise ValueError(
+            f"m_grouped grouped_layout[{r}] = {int(layout[r])}: group ids must be < G = {groups} "
+            "(-1 is padding)"
+        )
+    # the kernel reads a negative id as padding
+    valid = layout >= 0
     layout, rows = layout[valid], rows[valid]
     sizes = torch.bincount(layout, minlength=groups)
     first = layout.new_full((groups,), grouped_layout.numel())
@@ -151,9 +174,10 @@ def m_grouped_bf16_gemm_nt_contiguous(
 ) -> None:
     """d[rows of group g] = a[rows of group g] @ b[g].T; b [G, N, K].
     check_layout: True raises ValueError for a layout that breaks the contract (packed or
-    interleaved groups). It reads grouped_layout on the host, which waits for the device, so it is
-    off by default; an unchecked bad layout leaves rows of d wrong or unwritten."""
-    if check_layout:
+    interleaved groups, an id >= G). It reads grouped_layout on the host, which waits for the
+    device, so it is off by default; an unchecked bad layout traps in the plan kernel (the
+    process fails). Skipped under FakeTensor / meta tracing (no data to read)."""
+    if check_layout and not _traced(grouped_layout):
         _check_m_grouped_layout(grouped_layout, b.shape[0])
     if kid is None:
         kid = _kid_for(b.shape[1])
@@ -170,9 +194,10 @@ def m_grouped_bf16_gemm_nn_contiguous(
 ) -> None:
     """d[rows of group g] = a[rows of group g] @ b[g]; b [G, K, N].
     check_layout: True raises ValueError for a layout that breaks the contract (packed or
-    interleaved groups). It reads grouped_layout on the host, which waits for the device, so it is
-    off by default; an unchecked bad layout leaves rows of d wrong or unwritten."""
-    if check_layout:
+    interleaved groups, an id >= G). It reads grouped_layout on the host, which waits for the
+    device, so it is off by default; an unchecked bad layout traps in the plan kernel (the
+    process fails). Skipped under FakeTensor / meta tracing (no data to read)."""
+    if check_layout and not _traced(grouped_layout):
         _check_m_grouped_layout(grouped_layout, b.shape[0])
     if kid is None:
         kid = _kid_for(b.shape[2])
@@ -252,6 +277,12 @@ def _k_kid_for(m: int, n: int) -> int:
     return kid
 
 
+def _k_max_rows(ld: int) -> int:
+    """The most rows of one segment of a / b (row pitch ld): the kernel addresses a segment with
+    32-bit byte offsets (max_rows of the launcher)."""
+    return (2**31 - 1) // (2 * ld) - 64
+
+
 @functools.cache
 def _k_grouped_plan(
     kid: int, cu_num: int, rows: int, groups: int, m: int, n: int, ld: int, f32: bool
@@ -262,8 +293,7 @@ def _k_grouped_plan(
     k = a16w16_k_grouped_kids[kid]
     tiles = -(-m // k.B_M) * -(-n // k.B_N)
     align = _GROUP_ALIGN
-    # 32-bit byte offsets within one segment of a / b (the launcher checks the same bound)
-    cap = ((2**31 - 1) // (2 * ld) - 64) // align * align
+    cap = _k_max_rows(ld) // align * align
     seg = min(
         max(rows * tiles // (cu_num * _SEG_SHARE) // align * align, _SEG_MIN), cap
     )
@@ -272,10 +302,13 @@ def _k_grouped_plan(
     return seg, 4 * (rows // seg + groups) + groups * tiles
 
 
-def _check_k_grouped_layout(grouped_layout: torch.Tensor, rows: int) -> None:
-    """Reject a K-grouped layout whose groups, placed as the plan kernel places them (group g at
-    the sum of the groups before it, each rounded up to _GROUP_ALIGN rows), run past the rows of
-    a / b: the kernel would cut such a group short. Reads grouped_layout on the host."""
+def _check_k_grouped_layout(
+    grouped_layout: torch.Tensor, rows: int, max_rows: int, split: bool
+) -> None:
+    """Reject a K-grouped layout the plan kernel traps on: a group that, placed as the plan kernel
+    places it (group g at the sum of the groups before it, each rounded up to _GROUP_ALIGN rows),
+    runs past the rows of a / b, or an unsplit group of more than max_rows rows (a split group is
+    cut into segments of seg_len <= max_rows rows). Reads grouped_layout on the host."""
     if grouped_layout.dim() != 1 or grouped_layout.is_floating_point():
         return  # the launcher rejects it
     # the kernel reads < 0 as 0
@@ -289,6 +322,13 @@ def _check_k_grouped_layout(grouped_layout: torch.Tensor, rows: int) -> None:
             f"k_grouped grouped_layout: group {g} ({int(sizes[g])} rows) ends at row "
             f"{int(ends[g])} of {rows}; every group must start at a multiple of "
             f"{_GROUP_ALIGN} rows (pad the groups before it to {_GROUP_ALIGN} rows)"
+        )
+    bad = (sizes > max_rows).nonzero()
+    if not split and bad.numel():
+        g = int(bad[0])
+        raise ValueError(
+            f"k_grouped grouped_layout: group {g} ({int(sizes[g])} rows) exceeds the {max_rows} "
+            "rows the kernel addresses with 32-bit offsets; split it (fp32 d: seg_len > 0)"
         )
 
 
@@ -310,11 +350,11 @@ def k_grouped_bf16_gemm_tn_contiguous(
     c (fp32 d): source, or d itself (in-place +=).
     seg_len: split long groups (default from the shape); segments add in order (deterministic).
     check_layout: True raises ValueError for a layout that runs past the rows of a / b (e.g.
-    packed groups). It reads grouped_layout on the host, which waits for the device, so it is off
-    by default.
+    packed groups) or has an unsplit group over the kernel's 32-bit offsets. It reads
+    grouped_layout on the host, which waits for the device, so it is off by default; unchecked,
+    such a layout traps in the plan kernel (the process fails). Skipped under FakeTensor / meta
+    tracing (no data to read).
     """
-    if check_layout:
-        _check_k_grouped_layout(grouped_layout, a.shape[0])
     f32 = d.dtype == torch.float32
     if kid is None:
         kid = _k_kid_for(d.shape[1], d.shape[2])
@@ -332,6 +372,8 @@ def k_grouped_bf16_gemm_tn_contiguous(
         tiles = -(-d.shape[1] // k.B_M) * -(-d.shape[2] // k.B_N)
         full = rows // seg_len if seg_len > 0 else 0
         ws_numel = 4 * (full + groups) + (groups * tiles if full else 0)
+    if check_layout and not _traced(grouped_layout):
+        _check_k_grouped_layout(grouped_layout, rows, _k_max_rows(ld), seg_len > 0)
     workspace = torch.empty(ws_numel, dtype=torch.int32, device=a.device)
     _run_on_device_of(
         a,

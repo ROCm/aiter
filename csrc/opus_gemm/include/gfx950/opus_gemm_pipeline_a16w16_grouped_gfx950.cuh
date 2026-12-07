@@ -350,6 +350,9 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a16w16_k_grouped_plan
         }
         if (g < k.groups) {
             const int off_g = off + sum_rows - padded, full_g = full + sum_full - f;
+            // A group past row R: fail loudly, its rows would be cut at row R. off_g is exact for the first such
+            // group (the groups before it end by row R); the clamps below keep the table in range all the same.
+            if (size > 0 && size > k.rows - off_g) __builtin_trap();
             // A layout past row R has more full segments than the table: the group keeps `kept` of them and
             // the rest joins its remainder (cut at row R by entry), so its segments stay numbered 0 .. nseg - 1.
             const int room = k.full_items - full_g;
@@ -378,35 +381,59 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a16w16_k_grouped_plan
 }
 
 // M-grouped plan (one workgroup, contiguous): the rows and the first row of each group of grouped_layout.
+// A layout outside the contract would compute the wrong rows silently, so it traps (as the K-grouped plan):
+// an id >= G, a group that starts off a multiple of ALIGN rows, a group in more than one run of rows.
 __device__ inline void m_grouped_plan_body(const opus_gemm_a16w16_m_grouped_plan_kargs_gfx950& k) {
-    __shared__ int s_rows[OPUS_M_GROUPED_PLAN_MAX_GROUPS], s_first[OPUS_M_GROUPED_PLAN_MAX_GROUPS];
+    constexpr int NT = OPUS_M_GROUPED_PLAN_THREADS, MAX_G = OPUS_M_GROUPED_PLAN_MAX_GROUPS;
+    constexpr int ALIGN = OPUS_A16W16_GROUP_ALIGN;
+    __shared__ int s_rows[MAX_G], s_first[MAX_G], s_runs[MAX_G];
     const int tid = opus::thread_id_x(), lane_id = tid % 64;
     auto add = [](int* p, int v) { __hip_atomic_fetch_add(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
     auto lower = [](int* p, int v) { __hip_atomic_fetch_min(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
-    for (int g = tid; g < k.groups; g += OPUS_M_GROUPED_PLAN_THREADS) {
+    for (int g = tid; g < k.groups; g += NT) {
         s_rows[g] = 0;
         s_first[g] = k.m;
+        s_runs[g] = 0;
     }
     opus::s_waitcnt_lgkmcnt(opus::number<0>{});
     opus::sync_threads();
-    for (int base = tid - lane_id; base < k.m; base += OPUS_M_GROUPED_PLAN_THREADS) {
-        const int r = base + lane_id;
-        const int g = r < k.m ? k.layout[r] : -1;
-        const bool valid = g >= 0 && g < k.groups;
-        const int g0 = __builtin_amdgcn_readfirstlane(g);
-        if (__builtin_amdgcn_ballot_w64(g != g0) == 0) {   // one group (or padding) in the 64 rows
-            if (lane_id == 0 && valid) {
-                add(&s_rows[g], min(64, k.m - base));
+    // U rows a thread per step, each with the row before it, loaded together (the scan is bound by the
+    // latency of the loads).
+    constexpr int U = OPUS_M_GROUPED_PLAN_UNROLL;   // the launcher keeps M + U * NT in an int
+    for (int base = tid - lane_id; base < k.m; base += U * NT) {
+        int at[U], before_at[U];
+#pragma clang loop unroll(full)
+        for (int j = 0; j < U; ++j) {
+            const int r = base + j * NT + lane_id, rc = r < k.m ? r : k.m - 1;
+            at[j] = k.layout[rc];
+            before_at[j] = k.layout[rc > 0 ? rc - 1 : 0];
+        }
+#pragma clang loop unroll(full)
+        for (int j = 0; j < U; ++j) {
+            const int row0 = base + j * NT, r = row0 + lane_id;
+            const int g = r < k.m ? at[j] : -1, before = r > 0 ? before_at[j] : -1;
+            if (g >= k.groups) __builtin_trap();
+            // A run starts where the id differs from the row before: only at a multiple of ALIGN rows.
+            if (g >= 0 && g != before) {
+                if (r % ALIGN != 0) __builtin_trap();
+                add(&s_runs[g], 1);
+            }
+            const int g0 = __builtin_amdgcn_readfirstlane(g);
+            if (__builtin_amdgcn_ballot_w64(g != g0) == 0) {   // one group (or padding) in the 64 rows
+                if (lane_id == 0 && g >= 0) {
+                    add(&s_rows[g], min(64, k.m - row0));
+                    lower(&s_first[g], r);
+                }
+            } else if (g >= 0) {
+                add(&s_rows[g], 1);
                 lower(&s_first[g], r);
             }
-        } else if (valid) {
-            add(&s_rows[g], 1);
-            lower(&s_first[g], r);
         }
     }
     opus::s_waitcnt_lgkmcnt(opus::number<0>{});
     opus::sync_threads();
-    for (int g = tid; g < k.groups; g += OPUS_M_GROUPED_PLAN_THREADS) {
+    for (int g = tid; g < k.groups; g += NT) {
+        if (s_runs[g] > 1) __builtin_trap();
         k.rows[g] = s_rows[g];
         k.first[g] = s_rows[g] > 0 ? s_first[g] : 0;
     }

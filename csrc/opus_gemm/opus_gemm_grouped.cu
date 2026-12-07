@@ -94,6 +94,10 @@ void opus_gemm_a16w16_grouped_launch(
   AITER_CHECK(K % 64 == 0 && K >= 128, entry, ": K=", K, " must be a multiple of 64 and >= 128");
   AITER_CHECK(masked || M % OPUS_A16W16_GROUP_ALIGN == 0, entry, ": contiguous M=", M,
               " must be a multiple of ", OPUS_A16W16_GROUP_ALIGN);
+  // contiguous: the plan kernel scans the rows a step of OPUS_M_GROUPED_PLAN_UNROLL *
+  // OPUS_M_GROUPED_PLAN_THREADS at a time with an int row index.
+  constexpr int M_PLAN_MAX = INT_MAX - OPUS_M_GROUPED_PLAN_UNROLL * OPUS_M_GROUPED_PLAN_THREADS;
+  AITER_CHECK(masked || M <= M_PLAN_MAX, entry, ": contiguous M=", M, " must be at most ", M_PLAN_MAX);
   AITER_CHECK(masked || (G <= OPUS_M_GROUPED_PLAN_MAX_GROUPS && workspace.dtype() == AITER_DTYPE_i32 &&
                          workspace.dim() == 1 && workspace.stride(0) == 1 && workspace.size(0) >= 2 * G),
               entry, ": contiguous needs G <= ", OPUS_M_GROUPED_PLAN_MAX_GROUPS,
@@ -210,6 +214,10 @@ void opus_gemm_a16w16_k_grouped_launch(
   const int64_t R = XQ.size(0), M = XQ.size(1), N = WQ.size(1), G = Y.size(0);
   AITER_CHECK(WQ.size(0) == R && Y.size(1) == M && Y.size(2) == N && grouped_layout.size(0) == G, entry,
               ": shapes of XQ / WQ / Y / grouped_layout do not match");
+  // R < NO_SPLIT: an unsplit launch has no full segment (full_items 0, the workspace of 4 G entries), and
+  // the plan kernel rounds a group's rows (<= R) up to OPUS_A16W16_GROUP_ALIGN in an int.
+  constexpr int NO_SPLIT = INT_MAX / OPUS_A16W16_GROUP_ALIGN * OPUS_A16W16_GROUP_ALIGN;
+  AITER_CHECK(R < NO_SPLIT, entry, ": R=", R, " must be under ", NO_SPLIT, " rows");
   if (C)
     AITER_CHECK(C->dtype() == Y.dtype() && C->dim() == 3 && C->size(0) == G &&
                     C->size(1) == M && C->size(2) == N && C->stride(0) == Y.stride(0) &&
@@ -232,11 +240,10 @@ void opus_gemm_a16w16_k_grouped_launch(
                 ": C must be 16-byte aligned");
   AITER_CHECK(seg_len <= 0 || seg_len % OPUS_A16W16_GROUP_ALIGN == 0, entry, ": seg_len=", seg_len,
               " must be a multiple of ", OPUS_A16W16_GROUP_ALIGN);
-  constexpr int NO_SPLIT = INT_MAX / OPUS_A16W16_GROUP_ALIGN * OPUS_A16W16_GROUP_ALIGN;
   const int seg = seg_len > 0 ? seg_len : NO_SPLIT;
   // A segment is addressed with 32-bit byte offsets: at most max_rows rows (the plan kernel traps past it).
   const int64_t max_rows = INT_MAX / (2 * std::max(lda, ldb)) - 64;
-  AITER_CHECK(R <= INT_MAX && max_rows >= OPUS_A16W16_GROUP_ALIGN && ldc * 256 * 4 <= INT_MAX &&
+  AITER_CHECK(max_rows >= OPUS_A16W16_GROUP_ALIGN && ldc * 256 * 4 <= INT_MAX &&
                   (seg_len <= 0 || seg_len <= max_rows),
               entry, ": seg_len=", seg_len, " exceeds the kernel's 32-bit offsets (at most ", max_rows, " rows)");
 
@@ -246,8 +253,10 @@ void opus_gemm_a16w16_k_grouped_launch(
   const int64_t turn_count = full_items > 0 ? G * tiles : 0;
   const int64_t items = full_items + G;
   // full_items < 32767: a group's segment count (<= full_items + 1) is packed as nseg << 16 in an int.
-  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX && full_items < 32767, entry,
-              ": grid too large");
+  // items <= INT_MAX / 4: the kernels index the table (4 entries per item) with an int.
+  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX && full_items < 32767 &&
+                  items <= INT_MAX / 4,
+              entry, ": grid too large");
   AITER_CHECK(workspace.size(0) >= 4 * items + turn_count, entry, ": workspace needs ",
               4 * items + turn_count, " int32 entries, got ", workspace.size(0));
 

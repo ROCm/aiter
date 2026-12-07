@@ -241,6 +241,67 @@ their respective backends. gfx950 currently registers zero OPUS kids for this
 family, so a gfx950 OPUS validation must report it unavailable rather than run
 a non-OPUS fallback as coverage.
 
+### gfx950 BF16 grouped GEMMs
+
+The DeepGEMM-interface grouped GEMMs of a MoE grouped linear (fwd, dgrad,
+wgrad) are separate entry points, not `opus_gemm` kids:
+
+```python
+from aiter.ops.opus import (
+    k_grouped_bf16_gemm_tn_contiguous,
+    m_grouped_bf16_gemm_nn_contiguous,
+    m_grouped_bf16_gemm_nt_contiguous,
+    m_grouped_bf16_gemm_nt_masked,
+)
+
+# fwd: a [M, K], b [G, N, K], d [M, N]
+m_grouped_bf16_gemm_nt_contiguous(a, b, d, grouped_layout)
+# wgrad: a [R, M], b [R, N], d [G, M, N] (fp32 or bf16)
+k_grouped_bf16_gemm_tn_contiguous(a, b, d, grouped_layout)
+```
+
+Shapes and dtypes are in the docstring of `gemm_op_a16w16_grouped.py`.
+
+#### `grouped_layout` contract
+
+The kernels read `grouped_layout` on the GPU; by default nothing is read back
+to the host, so the host cannot validate its contents:
+
+- M-grouped contiguous (`int32 [M]`, the group of each row): the rows of a
+  group are consecutive, start at a multiple of 128 rows and are followed by
+  `-1` rows up to the next multiple of 128; ids are `< G`.
+- K-grouped (`int32 [G]`, the rows of each group): group `g` takes the rows
+  after the previous groups, each rounded up to 128 rows, and ends by row `R`
+  (the last group needs no padding). Without a split (bf16 `d`, or
+  `seg_len=0`) a group has at most
+  `INT_MAX / (2 * max(row pitch of a, b)) - 64` rows.
+
+A layout outside the contract never computes wrong rows silently: the plan
+kernel traps and **the process fails**. The failure does not name the row or
+the group, and because launches are asynchronous it can surface at a later
+launch or synchronization rather than at the offending call.
+
+#### Debugging a layout failure
+
+The symptom is one of:
+
+- the runtime aborts with `HSA_STATUS_ERROR_EXCEPTION`;
+- a later launch raises a HIP `launch failure`.
+
+Rerun the same call with `check_layout=True`:
+
+```python
+m_grouped_bf16_gemm_nt_contiguous(a, b, d, grouped_layout, check_layout=True)
+```
+
+It verifies `grouped_layout` on the host before any launch and raises a
+`ValueError` that names the offending row or group. The check reads the layout
+back (one device-to-host synchronization per call: it waits for the GPU work
+queued before it), so it is off by default; enable it while debugging, or
+permanently where the layout comes from untrusted code. It is skipped under
+FakeTensor / meta tracing. The masked entry point takes no layout and has no
+such check.
+
 ## Tuning compatibility
 
 The exact public APIs execute a caller-selected kid. A16 production tuning
@@ -469,6 +530,7 @@ skip on another architecture is not a pass for that target.
 | `_arch.py` | per-explicit-device architecture/CU scalar cache |
 | `policy.py` | A16 tuned/heuristic candidate selection plus MXFP8 tuned CSV discovery, padded-M lookup, local-to-global kid normalization and heuristic fallback |
 | `launch_plan.py` | shared `WorkspaceSpec`, A16 exact-kid/split-K planning, and A8 family contract/MXFP8 BMM planning |
+| `gemm_op_a16w16_grouped.py` | gfx950 BF16 grouped GEMM entry points (M-grouped NT / NN / masked, K-grouped TN), host layout checks and their raw launch bindings |
 | `gemm_op_a8w8.py` | three non-MX A8 GEMM adapters, the legacy bpreshuffle tuner compatibility entry, MXFP8 BMM workspace materialization, and the unified `_launch_a8w8_backend` over four pybind raw bindings |
 | `csrc/opus_gemm/opus_gemm_a8w8_tune.py` | plain A8W8 no-scale/blockscale tuner and saved-kid CSV replay |
 | `moe_stage1_a8w4.py` | A8W4 MoE stage-1 runtime binding and launcher |
