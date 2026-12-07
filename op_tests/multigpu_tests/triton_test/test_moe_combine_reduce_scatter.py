@@ -292,9 +292,15 @@ def _check_timeout(rank, device, tp, failures):
         if record[0] != 1 or record[3] != 2:
             failures.append(f"rank {rank}: error record {record} after a time-out")
         comm.reset()
+        # Ranks leave reset() at different times: a 50 ms limit can time out again.
+        comm.timeout_us = int(60e6)
         out = _run(inter, rev, sw, tokens, comm)
-        if _bad(out, ref) or comm.error() != [0, 0, 0, 0]:
-            failures.append(f"rank {rank}: launch after reset is wrong")
+        bad, record = _bad(out, ref), comm.error()
+        if bad or record != [0, 0, 0, 0]:
+            failures.append(
+                f"rank {rank}: launch after reset is wrong: {bad} wrong values, "
+                f"error record {record}"
+            )
     finally:
         comm.close()
 
