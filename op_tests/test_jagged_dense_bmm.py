@@ -907,6 +907,7 @@ def main():
             (D, "block_k", 24),
             (D, "block_k", 3 * D // 8),
             (192, "block_k", 96),
+            (192, "block_k", 128),
         ]
         cases += [(D, arg, v) for arg in ("xcd_c", "xcd_w") for v in (0, -1)]
         cases += [
