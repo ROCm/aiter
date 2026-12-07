@@ -1497,41 +1497,24 @@ _gluon_fp8_mqa_logits_rowsplit_kernel = _gluon_mqa_logits_rowsplit_kernel
 
 @gluon.jit
 def _page_descs(
-    kv_val_ptr,
-    kv_scale_ptr,
-    page,
-    stride_blk,
-    PAGE: gl.constexpr,
-    k_sl,
-    s_sl,
-    KV_FP4: gl.constexpr = False,
+    kv_val_ptr, kv_scale_ptr, page, stride_blk, PAGE: gl.constexpr, k_sl, s_sl
 ):
-    """TDM descriptors of one block-flat cache page: its PAGE keys' values, then scales."""
+    """TDM descriptors of one block-flat cache page: PAGE x 128 fp8 values, then scales."""
     base = page.to(gl.int64) * stride_blk  # bytes
-    DB: gl.constexpr = 64 if KV_FP4 else 128  # value bytes per key
     k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
         base=kv_val_ptr + base,
-        shape=(PAGE, DB),
-        strides=(DB, 1),
-        block_shape=(PAGE, DB),
+        shape=(PAGE, 128),
+        strides=(128, 1),
+        block_shape=(PAGE, 128),
         layout=k_sl,
     )
-    if KV_FP4:  # 4 e8m0 bytes per key
-        s_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=kv_val_ptr + base + PAGE * DB,
-            shape=(PAGE, 4),
-            strides=(4, 1),
-            block_shape=(PAGE, 4),
-            layout=s_sl,
-        )
-    else:
-        s_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=kv_scale_ptr + base // 4 + PAGE * 32,
-            shape=(PAGE,),
-            strides=(1,),
-            block_shape=(PAGE,),
-            layout=s_sl,
-        )
+    s_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+        base=kv_scale_ptr + base // 4 + PAGE * 32,
+        shape=(PAGE,),
+        strides=(1,),
+        block_shape=(PAGE,),
+        layout=s_sl,
+    )
     return k_desc, s_desc
 
 
@@ -1544,35 +1527,23 @@ def _paged_qw(
     NEXT_N: gl.constexpr,
     BM: gl.constexpr,
     mma: gl.constexpr,
-    q_scale_ptr=None,
-    op: gl.constexpr = None,
 ):
-    """Q [NW, BM * 32, D] (WMMA A layout), its e8m0 scales (MXFP4) and the weights."""
+    """Q [NW, BM * 32, 128] (WMMA A layout) and weights of request b's rows."""
     H: gl.constexpr = 32
-    FP4: gl.constexpr = op is not None
-    DB: gl.constexpr = 64 if FP4 else 128  # bytes per head
-    dot_a: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0, parent=op if FP4 else mma, k_width=16
-    )
+    D: gl.constexpr = 128
+    dot_a: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mma, k_width=16)
     NW: gl.constexpr = 1 << len(mma.warp_bases)
     MW: gl.constexpr = BM * H
     q_b = _iota3(NW, dot_a, 0)
     q_m = _iota3(MW, dot_a, 1)
     q_n = gl.minimum(q_b * BM + q_m // H, NEXT_N - 1)
-    q_off = b.to(gl.int64) * stride_q_b + (q_n * H + q_m % H) * DB
-    mfma_q = gl.load(q_ptr + q_off + _iota3(DB, dot_a, 2))
-    q_sc = 0
-    if FP4:  # q_scale [B * NEXT_N, 32, 4], contiguous
-        sc_a: gl.constexpr = gl.amd.gfx1250.get_wmma_scale_layout(dot_a, [NW, MW, 4])
-        s_m = _iota3(MW, sc_a, 1)
-        s_n = gl.minimum(_iota3(NW, sc_a, 0) * BM + s_m // H, NEXT_N - 1)
-        s_off = ((b * NEXT_N + s_n) * H + s_m % H) * 4 + _iota3(4, sc_a, 2)
-        q_sc = gl.load(q_scale_ptr + s_off)
+    q_off = b.to(gl.int64) * stride_q_b + (q_n * H + q_m % H) * D
+    mfma_q = gl.load(q_ptr + q_off + _iota3(D, dot_a, 2))
     m_b = _iota3(NW, mma, 0)
     m_m = _iota3(MW, mma, 1)
     w_n = gl.minimum(m_b * BM + m_m // H, NEXT_N - 1)
     w = gl.load(weights_ptr + (b * NEXT_N + w_n) * H + m_m % H)
-    return mfma_q, w, q_sc
+    return mfma_q, w
 
 
 _gluon_fp8_paged_mqa_logits_kernel_repr = make_kernel_repr(
@@ -1587,15 +1558,14 @@ _gluon_fp8_paged_mqa_logits_kernel_repr = make_kernel_repr(
         "NUM_BUFFERS",
         "EARLY_Q",
     ],
-    name_key="KERNEL_NAME",
 )
 
 
 @gluon.jit(repr=_gluon_fp8_paged_mqa_logits_kernel_repr)
-def _gluon_paged_mqa_logits_kernel(
-    q_ptr,  # fp8e4m3 [B, NEXT_N, 32, 128] (MXFP4: uint8 [.., 64]), contiguous per request
-    kv_val_ptr,  # fp8e4m3 view of the block-flat cache [num_blocks, PAGE * 132] (MXFP4: uint8 PAGE * 68)
-    kv_scale_ptr,  # fp32 view of the same cache (MXFP4: unused)
+def _gluon_fp8_paged_mqa_logits_kernel(
+    q_ptr,  # fp8e4m3 [B, NEXT_N, 32, 128], contiguous per request
+    kv_val_ptr,  # fp8e4m3 view of the block-flat cache [num_blocks, PAGE * 132]
+    kv_scale_ptr,  # fp32 view of the same cache
     weights_ptr,  # fp32 [B * NEXT_N, 32], contiguous
     ctx_ptr,  # int32 [B], or [B * NEXT_N] with CTX_PER_ROW
     block_tables_ptr,  # int32 [B, max_blocks]
@@ -1616,13 +1586,10 @@ def _gluon_paged_mqa_logits_kernel(
     SUB_N: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
     EARLY_Q: gl.constexpr = False,  # Q / weight loads before the context load
-    q_scale_ptr=None,  # MXFP4: uint8 e8m0 [B * NEXT_N, 32, 4]
-    KV_FP4: gl.constexpr = False,  # MXFP4 Q and K: e2m1 values, e8m0 scales per 32
-    KERNEL_NAME: gl.constexpr = None,  # compiled name (None: the fp8 kernel's)
 ):
     """Paged decode logits: request b's NEXT_N rows over the s-th share of its pages."""
     H: gl.constexpr = 32
-    D: gl.constexpr = 64 if KV_FP4 else 128  # value bytes per key
+    D: gl.constexpr = 128
     NW: gl.constexpr = NUM_WARPS
     MW: gl.constexpr = BM * H
     mma: gl.constexpr = gl.amd.AMDWMMALayout(
@@ -1633,26 +1600,8 @@ def _gluon_paged_mqa_logits_kernel(
         warp_bases=_bases3(NW, 1, 0),
         reg_bases=_bases3(MW // 16, 1, 1) + _bases3(SUB_N // 16, 1, 2),
     )
-    # e2m1 operands take the packed [16, 16, 64] instruction shape
-    op: gl.constexpr = (
-        gl.amd.AMDWMMALayout(
-            version=3,
-            transposed=False,
-            instr_shape=[16, 16, 64],
-            rank=3,
-            warp_bases=_bases3(NW, 1, 0),
-            reg_bases=_bases3(MW // 16, 1, 1) + _bases3(SUB_N // 16, 1, 2),
-        )
-        if KV_FP4
-        else None
-    )
-    dot_b: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1, parent=op if KV_FP4 else mma, k_width=16
-    )
+    dot_b: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mma, k_width=16)
     k_l: gl.constexpr = gl.SliceLayout(0, dot_b)
-    if KV_FP4:
-        sc_b: gl.constexpr = gl.amd.gfx1250.get_wmma_scale_layout(dot_b, [NW, SUB_N, 4])
-        ks_l: gl.constexpr = gl.SliceLayout(0, sc_b)
 
     b = gl.program_id(0)
     pid_s = gl.program_id(1)
@@ -1665,9 +1614,7 @@ def _gluon_paged_mqa_logits_kernel(
             gl.minimum(gl.maximum(gl.load(bt_row + t), 0), num_blocks - 1),
         )
     if EARLY_Q:  # in flight with the context load
-        mfma_q, w, q_sc = _paged_qw(
-            q_ptr, weights_ptr, b, stride_q_b, NEXT_N, BM, mma, q_scale_ptr, op
-        )
+        mfma_q, w = _paged_qw(q_ptr, weights_ptr, b, stride_q_b, NEXT_N, BM, mma)
     if CTX_PER_ROW:
         ctx = 0
         for n in gl.static_range(NEXT_N):
@@ -1683,33 +1630,20 @@ def _gluon_paged_mqa_logits_kernel(
         k_sl: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
             [[D, 16]], [PAGE, D], [1, 0]
         )
-        k_smem = gl.allocate_shared_memory(
-            kv_val_ptr.type.element_ty, [NUM_BUFFERS, PAGE, D], k_sl
-        )
-        if KV_FP4:
-            s_sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
-            s_smem = gl.allocate_shared_memory(gl.uint8, [NUM_BUFFERS, PAGE, 4], s_sl)
-        else:
-            s_sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
-            s_smem = gl.allocate_shared_memory(gl.float32, [NUM_BUFFERS, PAGE], s_sl)
+        s_sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+        k_smem = gl.allocate_shared_memory(gl.float8e4nv, [NUM_BUFFERS, PAGE, D], k_sl)
+        s_smem = gl.allocate_shared_memory(gl.float32, [NUM_BUFFERS, PAGE], s_sl)
         for j in gl.static_range(NUM_BUFFERS):
             page = pages[j]
             kd, sd = _page_descs(
-                kv_val_ptr, kv_scale_ptr, page, stride_blk, PAGE, k_sl, s_sl, KV_FP4
+                kv_val_ptr, kv_scale_ptr, page, stride_blk, PAGE, k_sl, s_sl
             )
             gl.amd.gfx1250.tdm.async_load(kd, [0, 0], k_smem.index(j), pred=j < n_my)
-            if KV_FP4:
-                gl.amd.gfx1250.tdm.async_load(
-                    sd, [0, 0], s_smem.index(j), pred=j < n_my
-                )
-            else:
-                gl.amd.gfx1250.tdm.async_load(sd, [0], s_smem.index(j), pred=j < n_my)
+            gl.amd.gfx1250.tdm.async_load(sd, [0], s_smem.index(j), pred=j < n_my)
 
         # Q and weights of rows n < NEXT_N (padding rows repeat the last row, never stored)
         if not EARLY_Q:
-            mfma_q, w, q_sc = _paged_qw(
-                q_ptr, weights_ptr, b, stride_q_b, NEXT_N, BM, mma, q_scale_ptr, op
-            )
+            mfma_q, w = _paged_qw(q_ptr, weights_ptr, b, stride_q_b, NEXT_N, BM, mma)
         z = gl.zeros([NW, MW, SUB_N], gl.int32, mma)
         wl, col_r, row_r = _fp32_leaves(w, z, BM)
         RL: gl.constexpr = col_r.type.layout
@@ -1726,11 +1660,8 @@ def _gluon_paged_mqa_logits_kernel(
         o_offs = row_c * stride_logits + col_r
         gl.amd.gfx1250.tdm.async_wait(2 * (NUM_BUFFERS - 1))
 
-        k_bcast = gl.zeros([NW, D, SUB_N], kv_val_ptr.type.element_ty, dot_b)
+        k_bcast = gl.zeros([NW, D, SUB_N], gl.float8e4nv, dot_b)
         k_cur = k_smem.index(0).slice(0, SUB_N).permute([1, 0]).load(layout=k_l)
-        if KV_FP4:  # the K scales of a step go into its WMMA
-            ks_bcast = gl.zeros([NW, SUB_N, 4], gl.uint8, sc_b)
-            ks_cur = s_smem.index(0).slice(0, SUB_N).load(layout=ks_l)
         s_prev = gl.zeros([NW, MW, SUB_N], gl.float32, mma)
         kvs_prev = gl.zeros([SUB_N], gl.float32, kvs_l)
         cb_prev = -(1 << 30)  # the first step's epilogue stores nothing
@@ -1740,20 +1671,10 @@ def _gluon_paged_mqa_logits_kernel(
                 gl.amd.hint.sched_barrier()
                 k3, _k = gl.broadcast(gl.expand_dims(k_cur, 0), k_bcast)
                 acc = gl.zeros([NW, MW, SUB_N], gl.float32, mma)
-                if KV_FP4:
-                    ks3, _ks = gl.broadcast(gl.expand_dims(ks_cur, 0), ks_bcast)
-                    s_cur = gl.amd.gfx1250.wmma_scaled(
-                        mfma_q, q_sc, "e2m1", k3, ks3, "e2m1", acc
-                    )
-                else:
-                    s_cur = gl.amd.gfx1250.wmma(mfma_q, k3, acc)
-                    kvs_cur = (
-                        s_smem.index(buf).slice(sn * SUB_N, SUB_N).load(layout=kvs_l)
-                    )
+                s_cur = gl.amd.gfx1250.wmma(mfma_q, k3, acc)
+                kvs_cur = s_smem.index(buf).slice(sn * SUB_N, SUB_N).load(layout=kvs_l)
                 if (sn + 1) * SUB_N < PAGE:
                     k_next = k_smem.index(buf).slice((sn + 1) * SUB_N, SUB_N)
-                    if KV_FP4:
-                        ks_next = s_smem.index(buf).slice((sn + 1) * SUB_N, SUB_N)
                 else:
                     # page i + 1 has landed; refill this slot with page i + NUM_BUFFERS
                     gl.amd.gfx1250.tdm.async_wait(2 * (NUM_BUFFERS - 2))
@@ -1763,53 +1684,32 @@ def _gluon_paged_mqa_logits_kernel(
                         gl.maximum(gl.load(bt_row + t), 0), num_blocks - 1
                     )
                     kd, sd = _page_descs(
-                        kv_val_ptr,
-                        kv_scale_ptr,
-                        page,
-                        stride_blk,
-                        PAGE,
-                        k_sl,
-                        s_sl,
-                        KV_FP4,
+                        kv_val_ptr, kv_scale_ptr, page, stride_blk, PAGE, k_sl, s_sl
                     )
                     gl.amd.gfx1250.tdm.async_load(
                         kd, [0, 0], k_smem.index(buf), pred=nb < n_my
                     )
-                    if KV_FP4:
-                        gl.amd.gfx1250.tdm.async_load(
-                            sd, [0, 0], s_smem.index(buf), pred=nb < n_my
-                        )
-                        ks_next = s_smem.index((i + 1) % NUM_BUFFERS).slice(0, SUB_N)
-                    else:
-                        gl.amd.gfx1250.tdm.async_load(
-                            sd, [0], s_smem.index(buf), pred=nb < n_my
-                        )
+                    gl.amd.gfx1250.tdm.async_load(
+                        sd, [0], s_smem.index(buf), pred=nb < n_my
+                    )
                     k_next = k_smem.index((i + 1) % NUM_BUFFERS).slice(0, SUB_N)
                 k_cur = k_next.permute([1, 0]).load(layout=k_l)
-                if KV_FP4:
-                    ks_cur = ks_next.load(layout=ks_l)
                 red = _head_sum_fp32(
                     gl.reshape(s_prev, [NW * MW, SUB_N]), wl, NW * BM, SUB_N
                 )
-                if not KV_FP4:
-                    red = red * kvs_prev[None, :]
+                red = red * kvs_prev[None, :]
                 st_mask = (cb_prev >= -col_r) & (cb_prev < hi)
                 gl.amd.cdna4.buffer_store(
                     red, ptr=o_base + cb_prev, offsets=o_offs, mask=st_mask
                 )
                 s_prev = s_cur
-                if not KV_FP4:
-                    kvs_prev = kvs_cur
+                kvs_prev = kvs_cur
                 cb_prev = i * num_kv_splits * PAGE + sn * SUB_N
         gl.amd.hint.sched_barrier()
         red = _head_sum_fp32(gl.reshape(s_prev, [NW * MW, SUB_N]), wl, NW * BM, SUB_N)
-        if not KV_FP4:
-            red = red * kvs_prev[None, :]
+        red = red * kvs_prev[None, :]
         st_mask = (cb_prev >= -col_r) & (cb_prev < hi)
         gl.amd.cdna4.buffer_store(
             red, ptr=o_base + cb_prev, offsets=o_offs, mask=st_mask
         )
         gl.amd.gfx1250.tdm.async_wait(0)
-
-
-_gluon_fp8_paged_mqa_logits_kernel = _gluon_paged_mqa_logits_kernel
