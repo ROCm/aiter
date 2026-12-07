@@ -135,6 +135,7 @@ from aiter.moev2.segments.mxmoe import (  # noqa: F401
     _mxfp4_inline_sort_unsupported,
     _mxmoe_gemm2_sort_block_m,
     _padded_scale_cols,
+    mxmoe_inter_scale_shape,
 )
 from aiter.moev2.segments.opus import _opus_stage2_fp8_enabled
 
@@ -2635,6 +2636,39 @@ def _scaled_dim(dim: int, cols: int, ref_cols: int) -> int:
     return dim * cols // ref_cols
 
 
+def _mxmoe_sorts_in_gemm1(inputs: "MoeStage2Inputs") -> bool:
+    """Whether these MXMOE inputs come from a BM 16 GEMM1 with an FP4 output,
+    which sorts the routes itself (``_is_inline_sort_kname``)."""
+    stage2 = inputs._stage2
+    if _stage2_override_kind(stage2) != "mxmoe_v2":
+        return False
+    cfg = parse_flydsl_v2_gemm2_kernel(stage2.keywords["kernelName2"])
+    return cfg["sort_block_m"] == 16 and inputs.a2.dtype != dtypes.fp8
+
+
+def _mxmoe_a2_scale_shape(
+    inputs: "MoeStage2Inputs", a2: torch.Tensor
+) -> tuple[int, int] | None:
+    """The a2_scale shape the MXMOE GEMM1 writes for an ``a2`` of this width
+    (its rows follow the width, not only a2's rows), or None off the MXMOE
+    front-end or where the captured a2_scale is not that layout."""
+    stage2 = inputs._stage2
+    if _stage2_override_kind(stage2) != "mxmoe_v2" or inputs.a2_scale is None:
+        return None
+    kernel_name2 = stage2.keywords["kernelName2"]
+    block_m = parse_flydsl_v2_gemm2_kernel(kernel_name2)["sort_block_m"]
+    if not block_m:
+        return None
+    out_dtype = "fp8" if inputs.a2.dtype == dtypes.fp8 else "fp4"
+    native = native_scale_layout_for(block_m, out_dtype, kernel_name2)
+    max_sorted, inter = inputs.a2.shape[0], inputs._args[0].shape[1] // 2
+    shape = mxmoe_inter_scale_shape(max_sorted, inter, block_m, native)
+    if shape != tuple(inputs.a2_scale.shape):
+        return None
+    inter = _scaled_dim(inter, a2.shape[-1], inputs.a2.shape[-1])
+    return mxmoe_inter_scale_shape(max_sorted, inter, block_m, native)
+
+
 def _check_stage2_operands(
     inputs: "MoeStage2Inputs",
     w2: torch.Tensor | None,
@@ -2691,6 +2725,16 @@ def _check_stage2_operands(
         )
     if a2 is not None and a2.shape[-1] != old_a2.shape[-1] and a2_scale is None:
         fail("an a2 of another width needs its a2_scale")
+    if (
+        a2 is not None
+        and a2.shape[-1] != old_a2.shape[-1]
+        and _mxmoe_sorts_in_gemm1(inputs)
+    ):
+        raise NotImplementedError(
+            "fused_moe_run_stage2: this MXMOE row (BM 16) sorts inside its GEMM1 "
+            "in no fixed order, so an a2 of another width, from another prepare, "
+            "does not match these inputs' rows"
+        )
     if w2 is not None and w2.shape != old_w2.shape and w2_scale is None:
         fail("a w2 of another shape needs its w2_scale")
     if w2_scale is not None:
@@ -2708,13 +2752,18 @@ def _check_stage2_operands(
                 f"w2_scale has {scale_rows} rows, w2 needs at least "
                 f"{new_w2.shape[0] * new_w2.shape[1]}"
             )
-    if a2_scale is not None and (
-        old_a2_scale is None or a2_scale.shape[0] != old_a2_scale.shape[0]
-    ):
-        fail(
-            f"a2_scale has {a2_scale.shape[0]} rows, stage1 produced "
-            f"{None if old_a2_scale is None else old_a2_scale.shape[0]}"
-        )
+    if a2_scale is not None:
+        rows = None if old_a2_scale is None else old_a2_scale.shape[0]
+        mxmoe = _mxmoe_a2_scale_shape(inputs, new_a2)
+        if mxmoe is not None:
+            rows, cols = mxmoe
+            if a2_scale.shape[-1] != cols:
+                fail(
+                    f"a2_scale has {a2_scale.shape[-1]} columns, the MXMOE "
+                    f"GEMM1 writes {cols} for this a2"
+                )
+        if a2_scale.shape[0] != rows:
+            fail(f"a2_scale has {a2_scale.shape[0]} rows, stage1 produces {rows}")
     # One E8M0 scale per 32 FP4 values (2 per byte) of K.
     groups = -(-new_a2.shape[-1] * 2 // 32)
     for name, new in (("w2_scale", w2_scale), ("a2_scale", a2_scale)):
@@ -2858,7 +2907,10 @@ def fused_moe_run_stage2(
     * ``w2`` / ``w2_scale``: use these down weights (same layout and experts,
       any ``model_dim``).
     * ``a2`` / ``a2_scale``: use this intermediate (same layout and rows, any
-      width), e.g. ``inputs.a2`` gathered across ranks.
+      width), e.g. ``inputs.a2`` gathered across ranks. An MXMOE BM 16 row
+      sorts inside its GEMM1, in no fixed order from one prepare to the next,
+      so there ``a2`` must come from these inputs and keep their width
+      (another width raises ``NotImplementedError``).
 
     Replacing operands must be contiguous, on the same device, of the same
     dtype, with matching K for ``w2`` and ``a2``, E8M0 scales with enough

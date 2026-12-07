@@ -575,15 +575,16 @@ M3_G2_BM16 = "flydsl_moe2_layout_afp4_wfp4_bf16_t16x128x256_atomic_nt_sbm16"
 def pin_m3_rows(monkeypatch, tmp_path):
     """``pin((token, block_m, GEMM1, GEMM2), ...)`` makes those the only tuned
     rows, for the M3.1 shape and the same with half the intermediate (TP2's),
-    or for ``shape`` at ``experts`` (default its own). Each call replaces the
-    previous one's rows."""
+    or for ``shape`` at ``experts`` and ``inters`` (default its own). Each call
+    replaces the previous one's rows."""
     import aiter.fused_moe as fm
 
     calls = 0
 
-    def pin(*configs, shape=M3, experts=None):
+    def pin(*configs, shape=M3, experts=None, inters=None):
         nonlocal calls
-        inters = (M3_INTER // 2, M3_INTER) if shape == M3 else (shape.inter,)
+        if inters is None:
+            inters = (M3_INTER // 2, M3_INTER) if shape == M3 else (shape.inter,)
         experts = experts or (shape.experts,)
         calls += 1
         rows = [
@@ -677,11 +678,14 @@ def m3_experts():
     return _m3_experts(M3_INTER, 0)
 
 
-def _m3_routes(token: int, shape: _MoeShape = M3):
+def _m3_routes(token: int, shape: _MoeShape = M3, flip: bool = False):
+    """``flip``: the same routes with each token's slots in reverse order."""
     torch.manual_seed(token)
     x = torch.randn(token, shape.hidden, dtype=dtypes.bf16, device="cuda")
     logits = torch.randn(token, shape.experts, device="cuda")
     topk_weights, topk_ids = torch.softmax(logits, -1).topk(shape.topk, -1)
+    if flip:
+        topk_weights, topk_ids = topk_weights.flip(-1), topk_ids.flip(-1)
     return x, topk_weights, topk_ids
 
 
@@ -693,8 +697,9 @@ def _m3_inputs(
     shape: _MoeShape = M3,
     num_local_tokens: torch.Tensor | None = None,
     expert_mask: torch.Tensor | None = None,
+    flip: bool = False,
 ):
-    x, topk_weights, topk_ids = _m3_routes(token, shape)
+    x, topk_weights, topk_ids = _m3_routes(token, shape, flip)
     (w1, w1_scale), (w2, w2_scale) = experts["w1"], experts["w2"]
     inputs = fused_moe_prepare_stage2(
         x,
@@ -818,6 +823,16 @@ def test_mxmoe_v2_wider_a2(m3_rows, m3_experts):
     _check(ref, out, exact=True)
 
 
+def _check_slots_follow_routes(per_slot, experts, token, kernel_name2, shape):
+    """Each route's row is in its own slot: with every token's slots reversed,
+    the per-slot rows come back reversed, bitwise. A sum over the slots would
+    not tell a row written to another slot of its token."""
+    flipped = _m3_inputs(
+        experts, token, kernel_name2, dtypes.fp4x2, shape=shape, flip=True
+    )
+    _check(per_slot.flip(1), fused_moe_run_stage2(flipped, per_slot=True), exact=True)
+
+
 def _check_atomic_sum(out: torch.Tensor, per_slot: torch.Tensor):
     """``out``: the ``per_slot`` rows added by bf16 atomics in any order. Each
     of the top-k adds rounds by at most half a bf16 ulp (2^-8 relative) of a
@@ -870,6 +885,7 @@ def test_mxmoe_v2_atomic_bm16_per_slot_dsv3(pin_m3_rows, token):
     assert per_slot.shape == (token, DSV3.topk, DSV3.hidden)
     assert per_slot.abs().sum() > 0
     _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
+    _check_slots_follow_routes(per_slot, experts, token, DSV3_G2_BM16, DSV3)
 
 
 def test_mxmoe_v2_per_slot_expert_mask(pin_m3_rows):
@@ -897,6 +913,83 @@ def test_mxmoe_v2_per_slot_expert_mask(pin_m3_rows):
     _check(fused_moe_run_stage2(inputs), _slot_sum(per_slot), exact=True)
 
 
+# GLM-5.3-Flash's 288-expert top-8 layers at intermediates below 1024, where the
+# MXMOE GEMM1's scale rows depend on the width: (token, block_m, GEMM1, GEMM2)
+# from its inter-512 rows.
+GLM288 = _MoeShape(288, 8, 4096, 512, ActivationType.Silu, None)
+GLM288_ROWS = [
+    (
+        512,
+        32,
+        "flydsl_mxmoe_g1_a4w4_32x64x256_nt_kw4_xcd2_w2",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32",
+    ),
+    (
+        32,
+        16,
+        "flydsl_mxmoe_g1_a4w4_16x128x256_f16in_nt",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t16x128x128_atomic_sbm16",
+    ),
+]
+
+
+def test_mxmoe_v2_wider_a2_below_1024(pin_m3_rows):
+    """Below an intermediate of 1024 the MXMOE GEMM1's a2_scale has rows that
+    depend on the width: an a2 twice as wide (512) with its a2_scale and w2,
+    run on the 256-wide experts' inputs, gives the wider experts' per-slot
+    rows bitwise; with the narrow a2_scale it is refused."""
+    row = GLM288_ROWS[0]
+    token = row[0]
+    pin_m3_rows(row, shape=GLM288, inters=(256, 512))
+    kw = {"kernel_name2": row[3], "quant_dtype_a": dtypes.fp4x2, "shape": GLM288}
+    wide = _m3_experts(512, 5, GLM288)
+    wide_inputs = _m3_inputs(wide, token, **kw)
+    narrow_inputs = _m3_inputs(_m3_experts(256, 6, GLM288), token, **kw)
+    assert wide_inputs.a2_scale.shape[0] != narrow_inputs.a2_scale.shape[0]
+    ref = fused_moe_run_stage2(wide_inputs, per_slot=True)
+    w2, w2_scale = wide["w2"]
+    replaced = {"w2": w2, "w2_scale": w2_scale, "a2": wide_inputs.a2}
+    out = fused_moe_run_stage2(
+        narrow_inputs, per_slot=True, a2_scale=wide_inputs.a2_scale, **replaced
+    )
+    _check(ref, out, exact=True)
+    with pytest.raises(ValueError, match="a2_scale has"):
+        fused_moe_run_stage2(
+            narrow_inputs, per_slot=True, a2_scale=narrow_inputs.a2_scale, **replaced
+        )
+
+
+def test_mxmoe_v2_bm16_takes_only_its_own_a2(pin_m3_rows):
+    """A BM 16 MXMOE row sorts inside its GEMM1, in no fixed order: an a2 of
+    another width (another prepare's) is refused, while an a2 derived from the
+    inputs' own runs; the width-scaled a2_scale shape is the one GEMM1 writes
+    in the native BM 16 layout."""
+    from aiter.fused_moe import _mxmoe_a2_scale_shape
+
+    row = GLM288_ROWS[1]
+    token = row[0]
+    pin_m3_rows(row, shape=GLM288, inters=(256, 512))
+    kw = {"kernel_name2": row[3], "quant_dtype_a": dtypes.fp4x2, "shape": GLM288}
+    wide = _m3_experts(512, 5, GLM288)
+    wide_inputs = _m3_inputs(wide, token, **kw)
+    inputs = _m3_inputs(_m3_experts(256, 6, GLM288), token, **kw)
+    assert _mxmoe_a2_scale_shape(inputs, wide_inputs.a2) == tuple(
+        wide_inputs.a2_scale.shape
+    )
+    w2, w2_scale = wide["w2"]
+    with pytest.raises(NotImplementedError, match="sorts inside its GEMM1"):
+        fused_moe_run_stage2(
+            inputs,
+            per_slot=True,
+            w2=w2,
+            w2_scale=w2_scale,
+            a2=wide_inputs.a2,
+            a2_scale=wide_inputs.a2_scale,
+        )
+    zeros = torch.zeros_like(inputs.a2.view(torch.uint8)).view(inputs.a2.dtype)
+    assert not fused_moe_run_stage2(inputs, per_slot=True, a2=zeros).any()
+
+
 @pytest.fixture(scope="module")
 def glm_experts():
     return _m3_experts(GLM.inter, 3, GLM)
@@ -919,3 +1012,4 @@ def test_mxmoe_v2_atomic_tile_classes_per_slot(pin_m3_rows, glm_experts, row):
     assert per_slot.shape == (token, GLM.topk, GLM.hidden)
     assert per_slot.abs().sum() > 0
     _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
+    _check_slots_follow_routes(per_slot, glm_experts, token, row[3], GLM)

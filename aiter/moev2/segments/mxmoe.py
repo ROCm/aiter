@@ -45,6 +45,36 @@ def _padded_scale_cols(size, group_size=32):
     return (((size + group_size - 1) // group_size + 7) // 8) * 8
 
 
+def mxmoe_inter_scale_shape(max_sorted, d_inter, block_m, native_scale_layout):
+    """[rows, cols] of GEMM1's E8M0 output scale (stage 2's ``a2_scale``) for
+    ``max_sorted`` sorted rows of a ``d_inter``-wide intermediate. The rows
+    follow the intermediate's width, not ``max_sorted`` alone."""
+    BM_MIN = 64
+    inter_scale_cols = d_inter // 32
+    inter_scale_bytes = max_sorted * max((1024 // BM_MIN) * 4, inter_scale_cols * 2)
+    from aiter.ops.flydsl.kernels.mxfp4_gemm_common import kas_per_chunk_dw_for
+
+    chunk_bytes = kas_per_chunk_dw_for(d_inter) * 4
+    if native_scale_layout:
+        # The native BM16 layout addresses one *padded* chunk per M block:
+        # kas_per_chunk_dw_for pads scale-N up to a multiple of 8 columns, so
+        # the kernel's stride between chunks exceeds inter_scale_cols whenever
+        # d_inter // 32 is not a multiple of 8. Sizing on the unpadded width
+        # under-allocates and the last blocks write past the buffer (d_inter=1408
+        # spans 49152 B where the unpadded figure gives 45056 B).
+        chunks = (max_sorted + block_m - 1) // block_m
+        inter_scale_bytes = max(inter_scale_bytes, chunks * chunk_bytes)
+    else:
+        # Regular chunks pack 32 rows. Expose their physical column stride so
+        # consumers deriving the chunk stride from tensor metadata read it as-is.
+        inter_scale_cols = _padded_scale_cols(d_inter)
+        inter_scale_bytes = max(
+            inter_scale_bytes, ((max_sorted + 31) // 32) * chunk_bytes
+        )
+    rows = (inter_scale_bytes + inter_scale_cols - 1) // inter_scale_cols
+    return (rows + 31) // 32 * 32, inter_scale_cols
+
+
 def _is_inline_sort_kname(kernel1):
     """Whether stage1 can use the generated BM16 inline-sort path."""
     try:
@@ -264,35 +294,14 @@ def _mxfp4_a4w4_stage1(
 
     # -- gemm1: A_q x w1 -> inter (packed MXFP4, sorted layout) ----------
     # The flydsl port reads/writes D_INTER directly (no K-pad tail to zero).
-    BM_MIN = 64
     inter_cols = D_INTER if out_dtype == "fp8" else D_INTER // 2
-    inter_scale_cols = D_INTER // 32
-    inter_scale_bytes = max_sorted * max((1024 // BM_MIN) * 4, inter_scale_cols * 2)
-    from aiter.ops.flydsl.kernels.mxfp4_gemm_common import kas_per_chunk_dw_for
-
-    chunk_bytes = kas_per_chunk_dw_for(D_INTER) * 4
-    if native_scale_layout:
-        # The native BM16 layout addresses one *padded* chunk per M block:
-        # kas_per_chunk_dw_for pads scale-N up to a multiple of 8 columns, so
-        # the kernel's stride between chunks exceeds inter_scale_cols whenever
-        # D_INTER // 32 is not a multiple of 8. Sizing on the unpadded width
-        # under-allocates and the last blocks write past the buffer (D_INTER=1408
-        # spans 49152 B where the unpadded figure gives 45056 B).
-        chunks = (max_sorted + BM - 1) // BM
-        inter_scale_bytes = max(inter_scale_bytes, chunks * chunk_bytes)
-    else:
-        # Regular chunks pack 32 rows. Expose their physical column stride so
-        # consumers deriving the chunk stride from tensor metadata read it as-is.
-        inter_scale_cols = _padded_scale_cols(D_INTER)
-        inter_scale_bytes = max(
-            inter_scale_bytes, ((max_sorted + 31) // 32) * chunk_bytes
-        )
+    inter_scale_rows, inter_scale_cols = mxmoe_inter_scale_shape(
+        max_sorted, D_INTER, BM, native_scale_layout
+    )
     inter_dtype = dtypes.fp8 if out_dtype == "fp8" else torch.uint8
     inter_sorted_quant = torch.empty(
         (max_sorted, inter_cols), device=device, dtype=inter_dtype
     )
-    inter_scale_rows = (inter_scale_bytes + inter_scale_cols - 1) // inter_scale_cols
-    inter_scale_rows = (inter_scale_rows + 31) // 32 * 32
     inter_scale_dtype = dtypes.fp8_e8m0 if out_dtype == "fp8" else torch.uint8
     inter_sorted_shuffled_scale = torch.empty(
         (inter_scale_rows, inter_scale_cols),
