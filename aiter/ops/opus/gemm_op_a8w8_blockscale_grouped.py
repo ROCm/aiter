@@ -23,9 +23,10 @@ Layout contract (the kernels read grouped_layout on the GPU, nothing is synchron
         sum(ceil(grouped_layout / 128) * 128) <= R; without a split (bf16 d, seg_len 0) a group has at
         most INT_MAX / max(row pitch of a, b) - 128 rows.
 A violation never computes the wrong rows silently. The plan kernel traps on an M-grouped layout
-outside the contract, on K-grouped groups that sum past R and on a segment past the 32-bit offsets:
-the process fails (the runtime aborts, or the next launch raises a HIP launch failure), without
-naming the row.
+outside the contract, on a K-grouped group larger than R, on K-grouped groups that sum past R and
+on a segment past the 32-bit offsets: the process fails (the runtime aborts with
+HSA_STATUS_ERROR_EXCEPTION, or a later launch raises a HIP launch failure), without naming the row.
+To find the cause, rerun the call with check_layout=True.
 check_layout=True verifies the layout on the host first and raises a ValueError that names the row /
 group. That reads grouped_layout back, one device-to-host synchronization per call: the call returns
 only after the GPU work queued before it (not ~20 us after it was made) and the host spends
@@ -78,6 +79,24 @@ def _k_grouped_seg_plan(
     if rows <= seg:
         return 0, 4 * groups
     return seg, 4 * (rows // seg + groups) + groups * tiles
+
+
+def _traced(t: torch.Tensor) -> bool:
+    """torch.compile / FakeTensor / meta tracing: the op records its call, no kernel runs."""
+    return (
+        torch.compiler.is_compiling()
+        or t.is_meta
+        or getattr(t, "fake_mode", None) is not None
+    )
+
+
+def _run_on_device_of(t: torch.Tensor, op, *args) -> None:
+    """op(*args) with the device of t current (the launcher uses its current stream)."""
+    if _traced(t):
+        op(*args)
+        return
+    with torch.cuda.device(t.device):
+        op(*args)
 
 
 def _check_m_grouped_layout(grouped_layout: torch.Tensor, groups: int) -> None:
@@ -194,10 +213,19 @@ def _launch(a, a_scale, b, b_scale, d, group, kid, masked):
     workspace = torch.empty(
         0 if masked else 2 * b.shape[0], dtype=torch.int32, device=a.device
     )
-    with torch.cuda.device(a.device):
-        _opus_gemm_a8w8_blockscale_grouped_launch_raw(
-            a, b, d, a_scale, b_scale, group, workspace, kid, masked
-        )
+    _run_on_device_of(
+        a,
+        _opus_gemm_a8w8_blockscale_grouped_launch_raw,
+        a,
+        b,
+        d,
+        a_scale,
+        b_scale,
+        group,
+        workspace,
+        kid,
+        masked,
+    )
 
 
 def m_grouped_fp8_blockscale_gemm_nt_contiguous(
@@ -216,11 +244,11 @@ def m_grouped_fp8_blockscale_gemm_nt_contiguous(
     multiple of 128 rows and are padded with -1 to the next multiple of 128. Anything else traps in
     the plan kernel (the process fails).
     check_layout: True verifies that on the host first (one device-to-host synchronization;
-    ValueError naming the row).
+    ValueError naming the row). Skipped under FakeTensor / meta tracing (no data to read).
     """
     if kid is None:
         kid = _kid_for(b.shape[1])
-    if check_layout:
+    if check_layout and not _traced(grouped_layout):
         _check_m_grouped_layout(grouped_layout, b.shape[0])
     _launch(a, a_scale, b, b_scale, d, grouped_layout, kid, False)
 
@@ -241,7 +269,7 @@ def m_grouped_fp8_blockscale_gemm_nn_contiguous(
     grouped_layout / check_layout: as m_grouped_fp8_blockscale_gemm_nt_contiguous."""
     if kid is None:
         kid = _kid_for(b.shape[2])
-    if check_layout:
+    if check_layout and not _traced(grouped_layout):
         _check_m_grouped_layout(grouped_layout, b.shape[0])
     _launch(
         a,
@@ -347,7 +375,8 @@ def k_grouped_fp8_blockscale_gemm_tn_contiguous(
     if kid is None:
         kid = _k_kid()
     k = a8w8_blockscale_k_grouped_kids[kid]
-    _, cu_num = _device_arch_and_cu(a.device)
+    # a meta tensor has no device to query (and launches nothing): any plan does
+    cu_num = 1 if a.device.type == "meta" else _device_arch_and_cu(a.device)[1]
     rows, groups = a.shape[0], d.shape[0]
     ld = max(a.stride(0), b.stride(0))
     plan_seg, ws_numel = _k_grouped_seg_plan(
@@ -359,12 +388,22 @@ def k_grouped_fp8_blockscale_gemm_tn_contiguous(
         tiles = -(-d.shape[1] // k.B_M) * (d.shape[2] // k.B_N)
         full = rows // seg_len if seg_len > 0 else 0
         ws_numel = 4 * (full + groups) + (groups * tiles if full else 0)
-    if check_layout:
+    if check_layout and not _traced(grouped_layout):
         _check_k_grouped_layout(
             grouped_layout, rows, (2**31 - 1) // max(ld, 1) - 128, seg_len > 0
         )
     workspace = torch.empty(ws_numel, dtype=torch.int32, device=a.device)
-    with torch.cuda.device(a.device):
-        _opus_gemm_a8w8_blockscale_k_grouped_launch_raw(
-            a, b, d, a_scale, b_scale, grouped_layout, c, workspace, kid, seg_len
-        )
+    _run_on_device_of(
+        a,
+        _opus_gemm_a8w8_blockscale_k_grouped_launch_raw,
+        a,
+        b,
+        d,
+        a_scale,
+        b_scale,
+        grouped_layout,
+        c,
+        workspace,
+        kid,
+        seg_len,
+    )

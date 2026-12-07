@@ -460,8 +460,10 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a8w8_blockscale_k_gro
             const int rem = rows - f * k.seg_len;
             const int nseg = f + (rem > 0 || rows == 0 ? 1 : 0);
             // The groups sum past R: this one would lose rows (and, split, a later segment would wait for a
-            // dropped one forever), so fail loudly. The first such group sees no wrapped sum.
-            if (static_cast<unsigned>(off_g) + static_cast<unsigned>(padded) > static_cast<unsigned>(k.rows) ||
+            // dropped one forever), so fail loudly. The first such group sees no wrapped sum. size > R is
+            // tested on its own: rows is clamped to R (no overflow in padded), which alone would fit.
+            if (size > k.rows ||
+                static_cast<unsigned>(off_g) + static_cast<unsigned>(padded) > static_cast<unsigned>(k.rows) ||
                 full_g + f > k.full_items)
                 __builtin_trap();
             for (int s = 0; s < f; ++s)
@@ -502,7 +504,7 @@ __device__ inline void m_grouped_plan_body(const opus_gemm_a8w8_blockscale_m_gro
     // U rows a thread per step, each with the row before it, loaded together: the scan is bound by the
     // latency of the loads (M 917504: 524 us without the checks, 856 / 534 / 463 us with U 1 / 4 / 8;
     // U 8 costs 0.6 us at M 4096).
-    constexpr int U = 4;
+    constexpr int U = OPUS_A8W8_BS_M_GROUPED_PLAN_UNROLL;   // the launcher keeps M + U * NT in an int
     for (int base = tid - lane_id; base < k.m; base += U * NT) {
         int at[U], before_at[U];
 #pragma clang loop unroll(full)
@@ -1414,7 +1416,9 @@ gemm_a8w8_bs_m_grouped_body(const opus_gemm_a8w8_blockscale_grouped_kargs_gfx950
     v.sfa_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(k128 * kargs.stride_sfa - row));
     v.sfb = reinterpret_cast<const char*>(kargs.ptr_sfb) + static_cast<long long>(group) * kargs.stride_sfb_group
         + sfb_ofs;
-    v.sfb_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(kargs.stride_sfb_group - sfb_ofs));
+    // from the shape, as b_range: the group stride is 0 for a broadcast w_scale
+    v.sfb_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(
+        (T::B_T ? k128 : kargs.n / 128) * kargs.stride_sfb - sfb_ofs));
     v.c = reinterpret_cast<opus::bf16_t*>(kargs.ptr_c) + batch * kargs.stride_c_batch
         + static_cast<long long>(row) * kargs.stride_c + col;
     v.c_range = __builtin_amdgcn_readfirstlane(

@@ -603,6 +603,10 @@ void opus_gemm_a8w8_blockscale_grouped_launch(
                          workspace.dim() == 1 && workspace.stride(0) == 1 && workspace.size(0) >= 2 * G),
               entry, ": contiguous needs G <= ", OPUS_A8W8_BS_M_GROUPED_PLAN_MAX_GROUPS,
               " and an int32 workspace of 2 G entries");
+  // The plan kernel scans grouped_layout with 32-bit row indices up to M + UNROLL * THREADS.
+  AITER_CHECK(masked ||
+                  M <= INT_MAX - OPUS_A8W8_BS_M_GROUPED_PLAN_UNROLL * OPUS_A8W8_BS_M_GROUPED_PLAN_THREADS,
+              entry, ": contiguous M=", M, " exceeds the plan kernel's 32-bit row indices");
   if (M == 0 || N == 0 || G == 0)
     return;
 
@@ -623,14 +627,19 @@ void opus_gemm_a8w8_blockscale_grouped_launch(
               ": x_scale must be M-contiguous (storage [K/128, M], e.g. per_1x128 quant with transpose_scale)");
   const int64_t a_batch = masked ? XQ.stride(0) : 0, c_batch = masked ? Y.stride(0) : 0;
   const int64_t sfa_batch = masked ? x_scale.stride(0) : 0;
+  // masked: the groups of Y must not overlap (e.g. an expanded Y), every group writes its own rows.
+  AITER_CHECK(!masked || G == 1 || c_batch >= M * ldc, entry,
+              ": the groups of a masked Y overlap (Y.stride(0) < max_m * Y.stride(1))");
   AITER_CHECK(lda % 16 == 0 && ldb % 16 == 0 && WQ.stride(0) % 16 == 0 && a_batch % 16 == 0 &&
                   ldc % 8 == 0 && ldsfa % 16 == 0 && sfa_batch % 16 == 0,
               entry, ": XQ / WQ / x_scale pitches must be multiples of 16 bytes, Y's of 8 elements");
   for (const auto* t : {&XQ, &WQ, &Y, &x_scale})
     AITER_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0, entry,
                 ": XQ / WQ / Y / x_scale must be 16-byte aligned");
-  // The kernel keeps a group of B, its scales, a batch of x_scale and the pitches in 32-bit ints.
-  AITER_CHECK((b_t ? K : N) * ldb <= INT_MAX && w_scale.stride(0) <= INT_MAX && K / 128 * ldsfa <= INT_MAX &&
+  // The kernel keeps a group of B, its scales, a batch of x_scale and the pitches in 32-bit ints. The
+  // groups of w_scale may overlap (stride(0) 0: one broadcast scale); a group's range is its shape's.
+  AITER_CHECK((b_t ? K : N) * ldb <= INT_MAX && (b_t ? K : N) / 128 * ldsfb <= INT_MAX &&
+                  w_scale.stride(0) <= INT_MAX && K / 128 * ldsfa <= INT_MAX &&
                   sfa_batch <= INT_MAX && lda * 256 <= INT_MAX && ldc * 256 * 2 <= INT_MAX && M <= INT_MAX,
               entry, ": a group of XQ / WQ / Y / scales exceeds the kernel's 32-bit offsets");
 
@@ -767,7 +776,9 @@ void opus_gemm_a8w8_blockscale_k_grouped_launch(
   const int64_t turn_count = full_items > 0 ? G * tiles : 0;
   const int64_t items = full_items + G;
   // The plan table packs a segment's index and its group's segment count (<= full_items + 1) in 16 bits each.
-  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX, entry, ": grid too large");
+  // The kernels index the table (4 ints per item) with 32-bit ints.
+  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX && 4 * items <= INT_MAX, entry,
+              ": grid too large");
   AITER_CHECK(full_items < 65535, entry, ": seg_len=", seg_len, " splits R=", R, " into ", full_items,
               " segments, at most 65534");
   AITER_CHECK(workspace.size(0) >= 4 * items + turn_count, entry, ": workspace needs ",

@@ -241,6 +241,71 @@ their respective backends. gfx950 currently registers zero OPUS kids for this
 family, so a gfx950 OPUS validation must report it unavailable rather than run
 a non-OPUS fallback as coverage.
 
+### gfx950 FP8 blockscale grouped GEMMs
+
+The DeepGEMM-interface grouped GEMMs of a MoE grouped linear (fwd, dgrad,
+wgrad) are separate entry points, not `opus_gemm` kids:
+
+```python
+from aiter.ops.opus import (
+    k_grouped_fp8_blockscale_gemm_tn_contiguous,
+    m_grouped_fp8_blockscale_gemm_nn_contiguous,
+    m_grouped_fp8_blockscale_gemm_nt_contiguous,
+    m_grouped_fp8_blockscale_gemm_nt_masked,
+)
+
+# fwd: a [M, K], a_scale [M, K/128], b [G, N, K], b_scale [G, N/128, K/128], d [M, N]
+m_grouped_fp8_blockscale_gemm_nt_contiguous(a, a_scale, b, b_scale, d, grouped_layout)
+```
+
+Shapes, dtypes and scale storage are in the docstring of
+`gemm_op_a8w8_blockscale_grouped.py`.
+
+#### `grouped_layout` contract
+
+The kernels read `grouped_layout` on the GPU; by default nothing is read back
+to the host, so the host cannot validate its contents:
+
+- M-grouped contiguous (`int32 [M]`, the group of each row): the rows of a
+  group are consecutive, start at a multiple of 128 rows and are followed by
+  `-1` rows up to the next multiple of 128; ids are `< G`.
+- K-grouped (`int32 [G]`, the rows of each group): group `g` takes the rows
+  after the previous groups, each rounded up to 128 rows, so
+  `sum(ceil(grouped_layout / 128) * 128) <= R` and no group exceeds `R`.
+  Without a split (bf16 `d`, or `seg_len=0`) a group has at most
+  `INT_MAX / max(row pitch of a, b) - 128` rows.
+
+A layout outside the contract never computes wrong rows silently: the plan
+kernel traps and **the process fails**. The failure does not name the row or
+the group, and because launches are asynchronous it can surface at a later
+launch or synchronization rather than at the offending call.
+
+#### Debugging a layout failure
+
+The symptom is one of:
+
+- the runtime aborts with `HSA_STATUS_ERROR_EXCEPTION`;
+- a later launch raises a HIP `launch failure`.
+
+Rerun the same call with `check_layout=True`:
+
+```python
+m_grouped_fp8_blockscale_gemm_nt_contiguous(
+    a, a_scale, b, b_scale, d, grouped_layout, check_layout=True
+)
+```
+
+It verifies `grouped_layout` on the host before any launch and raises a
+`ValueError` that names the offending row or group. The check reads the layout
+back (one device-to-host synchronization per call: it waits for the GPU work
+queued before it, then spends 20 - 150 us on the host), so it is off by
+default; enable it while debugging, or permanently where the layout comes from
+untrusted code. The masked entry point takes no layout and has no such check.
+
+Errors the host can see without reading the layout (shapes, dtypes, strides,
+alignment, 32-bit limits, a masked `d` whose groups overlap) are always a
+`RuntimeError` from the launcher, before anything is launched.
+
 ## Tuning compatibility
 
 The exact public APIs execute a caller-selected kid. A16 production tuning
@@ -471,6 +536,7 @@ skip on another architecture is not a pass for that target.
 | `launch_plan.py` | shared `WorkspaceSpec`, A16 exact-kid/split-K planning, and A8 family contract/MXFP8 BMM planning |
 | `gemm_op_a8w8.py` | three non-MX A8 GEMM adapters, the legacy bpreshuffle tuner compatibility entry, MXFP8 BMM workspace materialization, and the unified `_launch_a8w8_backend` over four pybind raw bindings |
 | `csrc/opus_gemm/opus_gemm_a8w8_tune.py` | plain A8W8 no-scale/blockscale tuner and saved-kid CSV replay |
+| `gemm_op_a8w8_blockscale_grouped.py` | gfx950 FP8 blockscale grouped GEMM entry points (M-grouped NT / NN / masked, K-grouped TN), host layout checks and their raw launch bindings |
 | `moe_stage1_a8w4.py` | A8W4 MoE stage-1 runtime binding and launcher |
 | `moe_stage2_a8w4.py` | A8W4 MoE stage-2 runtime bindings and launchers |
 | `../gemm_op_a8w8.py` | general scaled CK/CKTile/ASM/Triton A8 dispatchers plus the tuned-row OPUS bpreshuffle route |

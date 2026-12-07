@@ -117,6 +117,8 @@ struct opus_gemm_a8w8_blockscale_m_grouped_plan_kargs_gfx950 {
 static_assert(sizeof(opus_gemm_a8w8_blockscale_m_grouped_plan_kargs_gfx950) == 32);
 constexpr int OPUS_A8W8_BS_M_GROUPED_PLAN_THREADS = 1024;
 constexpr int OPUS_A8W8_BS_M_GROUPED_PLAN_MAX_GROUPS = 4096;
+// Rows a plan thread scans per step, in units of PLAN_THREADS; the scan runs up to M + UNROLL * THREADS.
+constexpr int OPUS_A8W8_BS_M_GROUPED_PLAN_UNROLL = 4;
 
 // K-grouped kernel arguments: C[g] = (src[g] +) A_g^T B_g, group g in rows of A [R][M] / B [R][N]; the segments
 // of a tile add in order through turn (bit-reproducible); table from the plan kernel. Scales 128x1 along the
