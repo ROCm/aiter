@@ -46,9 +46,11 @@ need no AOT change.
   alone, since a stage-2 bias makes the runtime re-select configs whose stage 2
   cannot take one), both gate/up layouts for MXMOE
   stage-1 rows, the default and model SiTUv2 betas, a received token count
-  (`num_local_tokens`, as callers behind an EP dispatch pass), and for FHMoE
+  (`num_local_tokens`, as callers behind an EP dispatch pass), for FHMoE
   rows with MXFP8 routed weights both values of `clamp_shared`, which the
-  runtime compiles into stage 1 (MXFP4 rows keep the shared expert clamped).
+  runtime compiles into stage 1 (MXFP4 rows keep the shared expert clamped),
+  and for gfx1250 grouped rows a call with `mxfp8_copy_out`, which the A1
+  quant folds into `_mx8cp` builds.
   Combinations the runtime rejects (`NotImplementedError`) are reported as
   `[SKIP]`.
 - The default caller of a row must be served. If the runtime refuses it at

@@ -51,6 +51,8 @@ _UNSUPPORTED_ARGS = (
     "w1_global_scale",
     "w2_global_scale",
     "post_gemm2_rms_weight",
+    "mxfp8_copy_payload",
+    "mxfp8_copy_scale",
 )
 _BIAS_ARGS = ("bias1", "bias2")
 _ACT_PARAM_ARGS = ("beta", "linear_beta")
