@@ -2960,6 +2960,22 @@ def _tune_a4w4_large(
     return config
 
 
+def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4-Pro A8W4 large-input GEMM1 pipe and schedule, measured on gfx950 (8 ranks, 16384 tokens a
+    rank; uniform, zipf 1.0 and hot-expert routing; outputs unchanged bit for bit).
+
+    K-half-major GEMM1 K-steps (khalf_pipe: no B drain and register copies at each step top) and the 16-m-tile xcd_n
+    groups (xcd_n2: every W1 tile an XCD streams serves 8 or 16 of its m-tiles), on top of the EP8 V4.1-Flash
+    prefill knobs (a_look, w_early, ...): 0.96x of the time without them (0.958-0.964x). khalf_pipe alone gives
+    0.97x; w_early makes no difference under it. The ping-pong GEMM2 B prefetch (FusedStage2Knobs.b_pp) stays off
+    (it lost on top of khalf_pipe before these knobs).
+    """
+    return replace(
+        config,
+        fused_stage1=replace(config.fused_stage1, khalf_pipe=True, xcd_n2=True),
+    )
+
+
 def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP8 DeepSeek-V4-Pro large-input kernel, measured for A4W4 on gfx950 (8 ranks, MTPR 16384, routes suite). A8W4
     takes it at MTPR 32768 only, for its indexed payload."""
@@ -3040,6 +3056,8 @@ def _fused_config(
             layout == V4_PRO_EP8_LAYOUT and mtpr < MAX_MTPR_CLASS
         ):
             config = _tune_ep8_h7168_large(config, expert_waves)
+            if layout == V4_PRO_EP8_LAYOUT:
+                config = _with_v4_pro_a8w4_gemm_pipe(config)
             if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
                 # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
                 # give more m-blocks than those bytes hold.
@@ -3050,7 +3068,9 @@ def _fused_config(
             return config
         if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
             # A8W4 at MTPR 32768: the A4W4 tune (indexed payload) with the xcd_n schedule of the smaller MTPRs.
-            return _with_h7168_xcd_n_schedule(_tune_v4_pro_large(config, bucket))
+            return _with_v4_pro_a8w4_gemm_pipe(
+                _with_h7168_xcd_n_schedule(_tune_v4_pro_large(config, bucket))
+            )
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
         return config

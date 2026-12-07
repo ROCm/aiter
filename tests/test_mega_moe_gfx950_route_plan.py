@@ -351,7 +351,8 @@ def test_unit_fresh_buckets(layout, quant):
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
     the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged), but
-    V4-Pro A8W4 at 32768, which takes the V4-Pro A4W4 tune with the hidden-7168 xcd_n schedule. At 32768 every
+    V4-Pro A8W4 at 32768, which takes the V4-Pro A4W4 tune with the hidden-7168 xcd_n schedule (and the V4-Pro A8W4
+    GEMM1 pipe, _with_v4_pro_a8w4_gemm_pipe). At 32768 every
     config sends a token row to a destination once (dedup_rows): a route-major payload would not fit the symmetric
     heap.
     """
@@ -366,7 +367,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
             tuned = min(bucket, 16384)
             if mtpr == MAX_MTPR_CLASS and layout == "v4_pro_ep8" and quant == "a8w4":
                 a4w4 = select_fused_config(tuned, 16384, quant="a4w4", **shape)
-                assert config == cfg._with_h7168_xcd_n_schedule(a4w4), bucket
+                assert config == cfg._with_v4_pro_a8w4_gemm_pipe(cfg._with_h7168_xcd_n_schedule(a4w4)), bucket
                 continue
             reference = select_fused_config(tuned, 16384, quant=quant, **shape)
             decode = layout == "v41_flash_ep8" and bucket <= 1024
@@ -777,7 +778,8 @@ def test_ep8_h7168_fused_configs():
     """EP8 V4-Pro A8W4 small-input kernels keep every fused knob off and Kimi-K2.6's take the EP8 V4.1-Flash tune's
     knobs without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
     of the 512-token runtime); below MAX_MTPR_CLASS their large-input kernels take one hidden-7168 tune, with
-    dedup rows and the xcd_n schedule (GEMM1 16-row tail folds, xcd_n, ordered_rows, skew_gate).
+    dedup rows and the xcd_n schedule (GEMM1 16-row tail folds, xcd_n, ordered_rows, skew_gate); V4-Pro's adds the
+    GEMM1 pipe of _with_v4_pro_a8w4_gemm_pipe.
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
@@ -809,13 +811,16 @@ def test_ep8_h7168_fused_configs():
 
 
 def _check_ep8_h7168_fused_configs(k26_cases):
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
     for mtpr, tokens in _FUSED_CASES:
         config = select_fused_config(tokens, mtpr)
         knobs = (config.fused_stage1, config.fused_stage2)
         k26 = k26_cases[(mtpr, tokens)]
         assert k26 == select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
         if mtpr in LARGE_M_MTPRS:
-            assert knobs == (k26.fused_stage1, k26.fused_stage2), (mtpr, tokens)
+            v4 = cfg._with_v4_pro_a8w4_gemm_pipe(k26)
+            assert knobs == (v4.fused_stage1, v4.fused_stage2), (mtpr, tokens)
             assert config.fused_stage1.dedup_rows, (mtpr, tokens)
             _check_h7168_xcd_n_schedule(config, (mtpr, tokens))
         else:
