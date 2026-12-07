@@ -1,0 +1,58 @@
+{
+  "_k3_640": {
+    "H_LEQ_16": {
+      "BLOCK_H": 16,
+      "BLOCK_K": 32,
+      "NBUF": 3,
+      "LAZY_TH": 8.0,
+      "num_warps": 1,
+      "waves_per_eu": 1
+    },
+    "H_LEQ_32.Q_LEQ_8": {
+      "BLOCK_H": 16,
+      "BLOCK_K": 32,
+      "NBUF": 3,
+      "LAZY_TH": 8.0,
+      "num_warps": 1,
+      "waves_per_eu": 1
+    },
+    "any": {
+      "BLOCK_H": 32,
+      "BLOCK_K": 32,
+      "NBUF": 3,
+      "LAZY_TH": 8.0,
+      "num_warps": 1,
+      "waves_per_eu": 1
+    }
+  },
+  "_k3_640_reduce": {
+    "S_LEQ_8": {
+      "num_warps": 1,
+      "waves_per_eu": 4
+    },
+    "any": {
+      "num_warps": 4,
+      "waves_per_eu": 4
+    }
+  },
+  "_k3_640_splits": {
+    "candidates": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      8,
+      10,
+      12,
+      16,
+      20,
+      24,
+      32
+    ],
+    "wgs_per_cu": 4,
+    "split_cost": 10,
+    "fill_cost": 8
+  }
+}

@@ -38,7 +38,11 @@ from aiter.ops.triton.quant.fused_mxfp8_quant import (
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
-from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+from aiter.ops.triton.utils.config_utils import (
+    load_config_json,
+    resolve_config_dir,
+    select_leq_config,
+)
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
@@ -504,25 +508,28 @@ def _k3_no_sink(num_heads, device):
     return torch.full((num_heads,), -1e30, dtype=torch.float32, device=device)
 
 
-_K3_LAZY_TH = 8.0
+@functools.cache
+def _k3_640_config():
+    """The fp8_k3_mla_640 launch tables of the running arch."""
+    cfg_dir = resolve_config_dir("attention", "SPARSE_MLA", backend="gluon")
+    return load_config_json(f"{cfg_dir}/DEFAULT.json")
 
 
 @functools.cache
 def _k3_splits(row_programs, row_tiles):
-    """KV split count for the one-wave direct kernel (4 resident workgroups per
-    CU): rounds x tiles per split, plus the fp32 partials / reduce per split and
-    a penalty for filling more than half the machine. Fitted on an MI455 decode
-    sweep (1-768 rows, 512-2048 keys, 12/24 heads): 2.6% mean regret."""
-    p = 4 * get_num_sms()
+    """KV splits of the one-wave direct kernel: rounds x tiles per split, plus a
+    cost per split and per program past half the machine (weights in JSON)."""
+    m = _k3_640_config()["_k3_640_splits"]
+    p = m["wgs_per_cu"] * get_num_sms()
     t = max(1, row_tiles)
     return min(
-        (
-            s
-            for s in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32)
-            if s == 1 or 2 * s <= t
-        ),
+        (s for s in m["candidates"] if s == 1 or 2 * s <= t),
         key=lambda s: -(-row_programs * s // p) * t / s
-        + (10 * s * row_programs + 8 * max(0, row_programs * s - p / 2)) / p,
+        + (
+            m["split_cost"] * s * row_programs
+            + m["fill_cost"] * max(0, row_programs * s - p / 2)
+        )
+        / p,
     )
 
 
@@ -594,10 +601,11 @@ def _forward_k3_640(
         max_blocks = block_table.shape[1]
         keys_per_row = keys_per_row or kv_indices.shape[1]
 
-    # 16/32-head workgroups over 32-key tiles. Tiny decode is latency-bound:
-    # two 16-head workgroups per row finish sooner than one 32-head one.
-    block_h = 16 if num_heads <= 16 or (num_heads <= 32 and num_queries <= 8) else 32
-    block_k = 32
+    # Tiny decode is latency-bound: two 16-head workgroups per row beat one 32-head one.
+    launch = select_leq_config(
+        _k3_640_config()["_k3_640"], axes=("H", "Q"), H=num_heads, Q=num_queries
+    )
+    block_h, block_k = launch["BLOCK_H"], launch["BLOCK_K"]
     heads_blocks = -(-num_heads // block_h)
     h_padded = heads_blocks * block_h
     if kv_splits is None:
@@ -656,18 +664,21 @@ def _forward_k3_640(
         MAIN_BLOCK_SIZE=block_size,
         HAS_INVALID=bool(has_invalid),
         HAS_LSE=return_lse and kv_splits == 1,
-        NBUF=3,
-        LAZY_TH=_K3_LAZY_TH,
+        NBUF=launch["NBUF"],
+        LAZY_TH=launch["LAZY_TH"],
         IDENT_ROWS=blk_rows == block_size,
         REQ_TOPK=req_topk is not None,
-        num_warps=1,
-        waves_per_eu=1,
+        num_warps=launch["num_warps"],
+        waves_per_eu=launch["waves_per_eu"],
         num_ctas=1,
     )
     if kv_splits == 1:
         return (out, lse) if return_lse else out
     if skip_reduce:
         return part_acc[:, :kv_splits], part_m[:, :kv_splits], part_l[:, :kv_splits]
+    reduce = select_leq_config(
+        _k3_640_config()["_k3_640_reduce"], s_pad, prefix="S_LEQ_"
+    )
     _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads)](
         part_m,
         part_l,
@@ -693,8 +704,8 @@ def _forward_k3_640(
         HAS_LSE=return_lse,
         ALL_SPLITS=True,
         live_splits=kv_splits,
-        num_warps=4 if s_pad >= 16 else 1,
-        waves_per_eu=4,
+        num_warps=reduce["num_warps"],
+        waves_per_eu=reduce["waves_per_eu"],
     )
     return (out, lse) if return_lse else out
 
