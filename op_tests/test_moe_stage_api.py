@@ -506,6 +506,63 @@ M3_G2_T128 = "flydsl_moe2_layout_afp4_wfp4_bf16_t128x128x256_reduce_persist_sbm1
 DSV3 = _MoeShape(256, 8, 7168, 256, ActivationType.Silu, None)
 DSV3_G1_BM16 = "flydsl_mxmoe_g1_a4w4_16x256x256_f16in_nt"
 DSV3_G2_BM16 = "flydsl_moe2_layout_afp4_wfp4_bf16_t16x256x256_atomic_sbm16"
+# GLM-5.3-Flash (289 experts, top-9, hidden 4096, inter 1024) and one MXMOE pair
+# with an atomic GEMM2 for each tile class (BM x BK) not run on the shapes
+# above: (token, block_m, GEMM1, GEMM2), from its table unless noted.
+# Kimi-K3 (896 experts, top-16, hidden 3584, inter 384, SiTUv2): aiter runs
+# MXMOE under EP only for SiTUv2 at BM > 16; a reduce row from its table.
+KIMI = _MoeShape(896, 16, 3584, 384, ActivationType.Situv2, None)
+KIMI_ROW = (
+    2048,
+    64,
+    "flydsl_mxmoe_g1_a4w4_64x256x256_nt_situv2_xcd2",
+    "flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x128_reduce_nt_sbm64",
+)
+GLM = _MoeShape(289, 9, 4096, 1024, ActivationType.Silu, None)
+GLM_ATOMIC_ROWS = [
+    (
+        32,
+        16,
+        "flydsl_mxmoe_g1_a4w4_16x128x256_f16in_nt",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t16x128x128_atomic_nt_sbm16",
+    ),
+    (  # its inter-256 rows
+        512,
+        32,
+        "flydsl_mxmoe_g1_a4w4_32x64x256_nt_kw4_xcd2_w2",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x128_atomic_persist_sbm32",
+    ),
+    (
+        512,
+        32,
+        "flydsl_mxmoe_g1_a4w4_32x64x256_nt_xcd2",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32",
+    ),
+    (
+        1024,
+        64,
+        "flydsl_mxmoe_g1_a4w4_64x128x256_nt_xcd2",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x128_atomic_nt_sbm64",
+    ),
+    (
+        2048,
+        64,
+        "flydsl_mxmoe_g1_a4w4_64x128x256",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x256_atomic_persist_sbm64",
+    ),
+    (  # GLM-5's
+        4096,
+        128,
+        "flydsl_mxmoe_g1_a4w4_128x256x256",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t128x128x128_atomic_sbm128",
+    ),
+    (
+        4096,
+        128,
+        "flydsl_mxmoe_g1_a4w4_128x256x256_xcd2",
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t128x128x256_atomic_persist_sbm128",
+    ),
+]
 M3_G1 = "flydsl_mxmoe_g1_a4w4_128x256x256_swiglu_bf16q"
 M3_G2 = "flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x256_reduce_persist_sbm128"
 M3_G2_ATOMIC = M3_G2.replace("_reduce_", "_atomic_")
@@ -518,14 +575,16 @@ M3_G2_BM16 = "flydsl_moe2_layout_afp4_wfp4_bf16_t16x128x256_atomic_nt_sbm16"
 def pin_m3_rows(monkeypatch, tmp_path):
     """``pin((token, block_m, GEMM1, GEMM2), ...)`` makes those the only tuned
     rows, for the M3.1 shape and the same with half the intermediate (TP2's),
-    or for ``shape``. Each call replaces the previous one's rows."""
+    or for ``shape`` at ``experts`` (default its own). Each call replaces the
+    previous one's rows."""
     import aiter.fused_moe as fm
 
     calls = 0
 
-    def pin(*configs, shape=M3):
+    def pin(*configs, shape=M3, experts=None):
         nonlocal calls
         inters = (M3_INTER // 2, M3_INTER) if shape == M3 else (shape.inter,)
+        experts = experts or (shape.experts,)
         calls += 1
         rows = [
             {
@@ -534,7 +593,7 @@ def pin_m3_rows(monkeypatch, tmp_path):
                 "token": token,
                 "model_dim": shape.hidden,
                 "inter_dim": inter,
-                "expert": shape.experts,
+                "expert": expert,
                 "topk": shape.topk,
                 "act_type": shape.activation,
                 "dtype": dtypes.bf16,
@@ -552,6 +611,7 @@ def pin_m3_rows(monkeypatch, tmp_path):
             }
             for token, block_m, kernel_name1, kernel_name2 in configs
             for inter in inters
+            for expert in experts
         ]
         path = tmp_path / f"m3_mxmoe_tuned_fmoe_{calls}.csv"
         with open(path, "w", newline="") as f:
@@ -574,9 +634,12 @@ def m3_rows(pin_m3_rows):
     pin_m3_rows((4096, 128, M3_G1, M3_G2))
 
 
-def _m3_experts(inter: int, seed: int, shape: _MoeShape = M3) -> dict:
+def _m3_experts(
+    inter: int, seed: int, shape: _MoeShape = M3, local: int | None = None
+) -> dict:
     """Random MXFP4 experts in the MoE GEMM layout; E8M0 scales 2^-9 .. 2^-5
-    keep the outputs finite. ``w2_rows``: w2's two row halves."""
+    keep the outputs finite. ``w2_rows``: w2's two row halves. ``local``: only
+    the first that many of the same experts (an EP rank's)."""
     from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
 
     g = torch.Generator(device="cuda").manual_seed(seed)
@@ -586,14 +649,15 @@ def _m3_experts(inter: int, seed: int, shape: _MoeShape = M3) -> dict:
 
     def codes(rows, cols):
         return (
-            torch.randint(0, 256, (E, rows, cols // 2), **u8),
-            torch.randint(118, 123, (E, rows, cols // 32), **u8),
+            torch.randint(0, 256, (E, rows, cols // 2), **u8)[:local],
+            torch.randint(118, 123, (E, rows, cols // 32), **u8)[:local],
         )
 
     def layout(q, s, gate_up):
-        w = moe_shuffle_weight(q.view(dtypes.fp4x2), experts_cnt=E, gate_up=gate_up)
+        n = q.shape[0]
+        w = moe_shuffle_weight(q.view(dtypes.fp4x2), experts_cnt=n, gate_up=gate_up)
         w.is_shuffled = True
-        scale = moe_shuffle_scale(s.reshape(-1, s.shape[-1]), E, gate_up=gate_up)
+        scale = moe_shuffle_scale(s.reshape(-1, s.shape[-1]), n, gate_up=gate_up)
         return w, scale
 
     (w1q, w1s), (w2q, w2s) = codes(2 * inter, hidden), codes(hidden, inter)
@@ -613,6 +677,14 @@ def m3_experts():
     return _m3_experts(M3_INTER, 0)
 
 
+def _m3_routes(token: int, shape: _MoeShape = M3):
+    torch.manual_seed(token)
+    x = torch.randn(token, shape.hidden, dtype=dtypes.bf16, device="cuda")
+    logits = torch.randn(token, shape.experts, device="cuda")
+    topk_weights, topk_ids = torch.softmax(logits, -1).topk(shape.topk, -1)
+    return x, topk_weights, topk_ids
+
+
 def _m3_inputs(
     experts: dict,
     token: int,
@@ -620,11 +692,9 @@ def _m3_inputs(
     quant_dtype_a=None,
     shape: _MoeShape = M3,
     num_local_tokens: torch.Tensor | None = None,
+    expert_mask: torch.Tensor | None = None,
 ):
-    torch.manual_seed(token)
-    x = torch.randn(token, shape.hidden, dtype=dtypes.bf16, device="cuda")
-    logits = torch.randn(token, shape.experts, device="cuda")
-    topk_weights, topk_ids = torch.softmax(logits, -1).topk(shape.topk, -1)
+    x, topk_weights, topk_ids = _m3_routes(token, shape)
     (w1, w1_scale), (w2, w2_scale) = experts["w1"], experts["w2"]
     inputs = fused_moe_prepare_stage2(
         x,
@@ -632,6 +702,7 @@ def _m3_inputs(
         w2,
         topk_weights,
         topk_ids.to(torch.int32),
+        expert_mask=expert_mask,
         activation=shape.activation,
         quant_type=QuantType.per_1x32,
         w1_scale=w1_scale,
@@ -797,5 +868,54 @@ def test_mxmoe_v2_atomic_bm16_per_slot_dsv3(pin_m3_rows, token):
     assert supports_stage2_overrides(inputs)
     per_slot = fused_moe_run_stage2(inputs, per_slot=True)
     assert per_slot.shape == (token, DSV3.topk, DSV3.hidden)
+    assert per_slot.abs().sum() > 0
+    _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
+
+
+def test_mxmoe_v2_per_slot_expert_mask(pin_m3_rows):
+    """Under EP, on a rank holding the first half of Kimi-K3's experts (its
+    MXMOE reduce row): the per-slot rows of its routes are those of the run on
+    all experts without EP, bitwise; the other routes' rows are zero; the
+    summed output is the per-slot rows' sum."""
+    token, local = KIMI_ROW[0], KIMI.experts // 2
+    # Under EP the tuned row's `expert` is the rank's count.
+    pin_m3_rows(KIMI_ROW, shape=KIMI, experts=(local, KIMI.experts))
+    kw = {"kernel_name2": KIMI_ROW[3], "quant_dtype_a": dtypes.fp4x2, "shape": KIMI}
+    ref = fused_moe_run_stage2(
+        _m3_inputs(_m3_experts(KIMI.inter, 4, KIMI), token, **kw), per_slot=True
+    )
+    mask = torch.zeros(KIMI.experts + 1, dtype=torch.int32, device="cuda")
+    mask[:local] = 1
+    rank = _m3_experts(KIMI.inter, 4, KIMI, local=local)
+    inputs = _m3_inputs(rank, token, expert_mask=mask, **kw)
+    assert supports_stage2_overrides(inputs)
+    per_slot = fused_moe_run_stage2(inputs, per_slot=True)
+    mine = _m3_routes(token, KIMI)[2] < local
+    assert mine.any() and not mine.all()
+    _check(ref[mine], per_slot[mine], exact=True)
+    assert not per_slot[~mine].any()
+    _check(fused_moe_run_stage2(inputs), _slot_sum(per_slot), exact=True)
+
+
+@pytest.fixture(scope="module")
+def glm_experts():
+    return _m3_experts(GLM.inter, 3, GLM)
+
+
+@pytest.mark.parametrize(
+    "row", GLM_ATOMIC_ROWS, ids=[r[3].split("_bf16_")[1] for r in GLM_ATOMIC_ROWS]
+)
+def test_mxmoe_v2_atomic_tile_classes_per_slot(pin_m3_rows, glm_experts, row):
+    """Each atomic tile class of the MXMOE tables, on GLM-5.3-Flash's shape:
+    per-slot rows (the reduce epilogue at the row's tiles) sum, within the
+    atomics' rounding, to the row's own summed output."""
+    token = row[0]
+    pin_m3_rows(row, shape=GLM)
+    inputs = _m3_inputs(
+        glm_experts, token, row[3], quant_dtype_a=dtypes.fp4x2, shape=GLM
+    )
+    assert supports_stage2_overrides(inputs)
+    per_slot = fused_moe_run_stage2(inputs, per_slot=True)
+    assert per_slot.shape == (token, GLM.topk, GLM.hidden)
     assert per_slot.abs().sum() > 0
     _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
