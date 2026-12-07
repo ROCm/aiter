@@ -57,6 +57,7 @@ E4M3_MAX = 448.0
 LOG2E = 1.4426950408889634
 LOG2_E4M3_MAX = math.log2(E4M3_MAX)
 BIG = 1 << 24
+OOB = -4096  # voffset 0xFFFFF000: past any pool the wrapper takes (< 4 GiB - 4 KiB)
 
 
 def _rowmajor(*shape):
@@ -96,6 +97,7 @@ def build(topk):
     def spmla_kernel(
         qn_ptr: fx.Pointer, qr_ptr: fx.Pointer, kv_ptr: fx.Pointer, idx_ptr: fx.Pointer, out_ptr: fx.Pointer,
         sq_t: fx.Int32, sq_h: fx.Int32, sr_t: fx.Int32, sr_h: fx.Int32, si_t: fx.Int32, c0: fx.Float32,
+        n_slots: fx.Int32,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid % fx.Int32(WAVE)
@@ -113,7 +115,9 @@ def build(topk):
         qr_g = fx.make_view(fx.rocdl.make_buffer_ptr(qr_ptr), fx.make_layout((BIG, H, D_ROPE // 8, 8), (sr_t, sr_h, 8, 1)))
         idx_g = fx.make_view(fx.rocdl.make_buffer_ptr(idx_ptr), fx.make_layout((BIG, TOPK), (si_t, 1)))
         out_g = fx.make_view(fx.rocdl.make_buffer_ptr(out_ptr), _rowmajor(BIG, H, D_V // 4, 4))
-        kv_rsrc = fx.rocdl.get_buffer_rsrc(fx.rocdl.make_buffer_ptr(kv_ptr))
+        # bounded by the pool: a masked key (id -1) reads past it, so its DMA writes zeros (never another row's NaN)
+        kv_rsrc = fx.rocdl.get_buffer_rsrc(
+            fx.rocdl.make_buffer_ptr(kv_ptr, num_records_bytes=fx.Int64(n_slots) * fx.Int64(ROW)))
 
         # ---- LDS: the 2-slot KV ring, P, and the cross-wave max / sum exchanges
         @fx.struct
@@ -205,7 +209,7 @@ def build(topk):
         def dma_tile(slot_id, sl):
             sbase = slot_id * fx.Int32(TILE_BYTES)
             for h in range_constexpr(2):
-                voff = (sl[h] >= fx.Int32(0)).select(sl[h], fx.Int32(0)) * fx.Int32(ROW) + c_h[h] * fx.Int32(16)
+                voff = (sl[h] >= fx.Int32(0)).select(sl[h] * fx.Int32(ROW), fx.Int32(OOB)) + c_h[h] * fx.Int32(16)
                 for b in range_constexpr(4):
                     dst = sbase + fx.Int32(b * BLK_BYTES + 1024 * h) + warp * fx.Int32(2048)
                     # the instruction offset moves the LDS address too: the block offset goes in voffset
@@ -213,7 +217,7 @@ def build(topk):
                         kv_rsrc, lds_llvm_ptr(sh.kv, dst), fx.Int32(16).ir_value(),
                         (voff + fx.Int32(128 * b)).ir_value(), fx.Int32(0).ir_value(), fx.Int32(0).ir_value(),
                         aux=aux0)
-            voff = (sl[2] >= fx.Int32(0)).select(sl[2], fx.Int32(0)) * fx.Int32(ROW) + c_r * fx.Int32(16) \
+            voff = (sl[2] >= fx.Int32(0)).select(sl[2] * fx.Int32(ROW), fx.Int32(OOB)) + c_r * fx.Int32(16) \
                 + fx.Int32(D_V)
             dst = sbase + fx.Int32(ROPE_OFF) + warp * fx.Int32(1024)
             fx.rocdl.raw_ptr_buffer_load_async_lds(
@@ -326,8 +330,8 @@ def build(topk):
     @flyc.jit
     def launch(qn_ptr: fx.Pointer, qr_ptr: fx.Pointer, kv_ptr: fx.Pointer, idx_ptr: fx.Pointer,
                out_ptr: fx.Pointer, sq_t: fx.Int32, sq_h: fx.Int32, sr_t: fx.Int32, sr_h: fx.Int32,
-               si_t: fx.Int32, c0: fx.Float32, n_tok: fx.Int32, stream: fx.Stream):
-        spmla_kernel(qn_ptr, qr_ptr, kv_ptr, idx_ptr, out_ptr, sq_t, sq_h, sr_t, sr_h, si_t, c0).launch(
+               si_t: fx.Int32, c0: fx.Float32, n_slots: fx.Int32, n_tok: fx.Int32, stream: fx.Stream):
+        spmla_kernel(qn_ptr, qr_ptr, kv_ptr, idx_ptr, out_ptr, sq_t, sq_h, sr_t, sr_h, si_t, c0, n_slots).launch(
             grid=(fx.Int64(n_tok), 1, 1), block=(THREADS, 1, 1), stream=stream)
 
     launch.compile_hints = {"waves_per_eu": 2}

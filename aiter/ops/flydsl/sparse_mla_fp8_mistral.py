@@ -87,6 +87,7 @@ def sparse_mla_fp8_prefill_flydsl(q_nope, q_rope, kv, indices, sm_scale, out=Non
         q_rope.stride(1),
         idx.stride(0),
         float(sm_scale) * LOG2E,
+        kv.numel() // ROW,
         t,
         fx.Stream(stream.cuda_stream),
         specialization_key=(q_nope.device.index,),

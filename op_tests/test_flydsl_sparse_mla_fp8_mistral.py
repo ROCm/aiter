@@ -5,7 +5,8 @@
 Candidates: the FlyDSL kernel (aiter.ops.flydsl.sparse_mla_fp8_prefill_flydsl) and, when SGLang is importable, the
 SGLang Triton kernel the server runs today. Inputs follow the server's call: q_nope as the absorb BMM's head-major
 view (or contiguous), q_rope a separate buffer, raw fp8 KV rows in a pool, and a padded [T, 1, topk] slot table with
--1 entries (a causal tail, scattered, fully masked rows, a one-key row, a masked middle block).
+-1 entries (a causal tail, scattered, fully masked rows, a one-key row, a masked middle block); every pool row no
+index names is NaN.
 
 Correctness: rel L2 error against an fp32 reference on the same fp8 KV values must stay within 1.05x the Triton
 kernel's (1.15x below 32 rows) or 6e-2 without Triton; fully masked rows must be exactly 0; two runs bitwise equal.
@@ -47,6 +48,10 @@ def make_inputs(t, topk, pool, pattern, q_layout, seed=0):
     elif pattern == "mid_gap":
         idx[:, 64:192] = -1
         idx[:, :5] = -1
+    # every pool row no index names is NaN, slot 0 included: a kernel reading a row for a -1 key shows it
+    used = torch.zeros(pool, dtype=torch.bool)
+    used[idx[idx >= 0].long()] = True
+    kv.view(torch.uint8).view(pool, ROW)[~used] = 0x7F
     return q_nope, q_rope, kv, idx.unsqueeze(1).contiguous()
 
 
