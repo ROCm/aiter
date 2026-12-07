@@ -161,8 +161,6 @@ def _gluon_mxfp4_paged_mqa_logits_kernel(
         ks_bcast = gl.zeros([NW, SUB_N, 4], gl.uint8, sc_b)
         k_cur = k_smem.index(0).slice(0, SUB_N).permute([1, 0]).load(layout=k_l)
         ks_cur = s_smem.index(0).slice(0, SUB_N).load(layout=ks_l)
-        s_prev = gl.zeros([NW, MW, SUB_N], gl.float32, mma)
-        cb_prev = -(1 << 30)  # the first step's epilogue stores nothing
         for i in range(n_my):
             buf = i % NB
             for sn in gl.static_range(PAGE // SUB_N):
@@ -173,6 +171,7 @@ def _gluon_mxfp4_paged_mqa_logits_kernel(
                 s_cur = gl.amd.gfx1250.wmma_scaled(
                     mfma_q, q_sc, "e2m1", k3, ks3, "e2m1", acc
                 )
+                cb = i * num_kv_splits * PAGE + sn * SUB_N
                 if (sn + 1) * SUB_N < PAGE:
                     k_next = k_smem.index(buf).slice((sn + 1) * SUB_N, SUB_N)
                     ks_next = s_smem.index(buf).slice((sn + 1) * SUB_N, SUB_N)
@@ -200,23 +199,15 @@ def _gluon_mxfp4_paged_mqa_logits_kernel(
                 k_cur = k_next.permute([1, 0]).load(layout=k_l)
                 ks_cur = ks_next.load(layout=ks_l)
                 red = _head_sum_fp32(
-                    gl.reshape(s_prev, [NW * MW, SUB_N]), wl, NW * BM, SUB_N
+                    gl.reshape(s_cur, [NW * MW, SUB_N]), wl, NW * BM, SUB_N
                 )
-                if (cb_prev >= 0) & (cb_prev <= cb_full):
+                if cb <= cb_full:
                     gl.amd.cdna4.buffer_store(
-                        red, ptr=o_base + cb_prev, offsets=o_offs, mask=real
+                        red, ptr=o_base + cb, offsets=o_offs, mask=real
                     )
                 else:
-                    st_mask = (cb_prev >= -col_r) & (cb_prev < hi)
+                    st_mask = (cb >= -col_r) & (cb < hi)
                     gl.amd.cdna4.buffer_store(
-                        red, ptr=o_base + cb_prev, offsets=o_offs, mask=st_mask
+                        red, ptr=o_base + cb, offsets=o_offs, mask=st_mask
                     )
-                s_prev = s_cur
-                cb_prev = i * num_kv_splits * PAGE + sn * SUB_N
-        gl.amd.hint.sched_barrier()
-        red = _head_sum_fp32(gl.reshape(s_prev, [NW * MW, SUB_N]), wl, NW * BM, SUB_N)
-        st_mask = (cb_prev >= -col_r) & (cb_prev < hi)
-        gl.amd.cdna4.buffer_store(
-            red, ptr=o_base + cb_prev, offsets=o_offs, mask=st_mask
-        )
         gl.amd.gfx1250.tdm.async_wait(0)
