@@ -419,6 +419,16 @@ def test_a6w4_rejects_unsupported_launch_contracts_before_allocation():
         gemm_a6w4(*args, 1, 1, (1 << 31) - 1)
 
 
+def test_a6w4_returns_empty_result_for_m_zero():
+    """M=0 is a legal no-op (#8984): answered before the tuned lookup, not a
+    kernel launch, so it needs no real gfx950 packed data to exercise."""
+    placeholder = torch.empty(0, dtype=torch.uint8)
+    N, K = 256, 128
+    out = gemm_a6w4(placeholder, placeholder, placeholder, placeholder, 0, N, K)
+    assert out.shape == (0, N)
+    assert out.dtype == torch.bfloat16
+
+
 @pytest.mark.parametrize("pack_size", [mxfp4_gemm_pack_size, mxfp6_gemm_pack_size])
 def test_mixed_pack_sizes_reject_invalid_or_oversized_shapes(pack_size):
     with pytest.raises(ValueError, match="positive dimensions"):
