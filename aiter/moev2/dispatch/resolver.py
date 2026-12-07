@@ -156,6 +156,7 @@ def _warm_up(problem, tuned_file):
         q_type=problem.quant_type,
         use_g1u1=problem.is_g1u1,
         doweight_stage1="doweight_stage1" in problem.features,
+        act_type=problem.activation.activation,
     )
 
 

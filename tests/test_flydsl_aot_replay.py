@@ -2360,10 +2360,102 @@ def test_the_mega_moe_replay_takes_the_options_an_instance_names(monkeypatch):
     assert exit_.value.code == 0 and replayed == [argv]
 
 
+_MEGA_SHARES = """
+import json, sys
+import torch
+from aiter.aot.flydsl import mega_moe
+from aiter.aot.flydsl.dry_run import dry_run
+from aiter.ops.flydsl import aot_cache
+
+# The smallest production profile: V4.1-Flash EP4 at its decode capacity.
+[job] = mega_moe.default_jobs(
+    (128,), (96,), quants=("a8w4",), world_size=4, model_dim=5120, inter_dim=2304
+)
+
+def requested(routed):
+    device = torch.device("cuda", 0)
+    with (
+        aot_cache.requested_entries() as entries,
+        dry_run(mega_moe.ARCH, mega_moe.NUM_CU, name=mega_moe.DEVICE_NAME),
+        mega_moe._fake_shmem(device),
+    ):
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+        moe = MegaMoEV2(
+            rank=0, world_size=job["world_size"], model_dim=job["model_dim"],
+            inter_dim=job["inter_dim"],
+            experts=job["experts_per_rank"] * job["world_size"], topk=job["topk"],
+            quant=job["quant"], max_tok_per_rank=job["mtpr"],
+            swiglu_limit=job["swiglu_limit"], act=job["act"],
+            situ_beta=job["situ_beta"], situ_linear_beta=job["situ_linear_beta"],
+            routed=routed, **mega_moe._weights(job, device),
+        )
+        moe.preload_aot_bundles()
+        moe.quantize(torch.empty((2, job["model_dim"]), dtype=torch.bfloat16, device=device))
+    return sorted(entries)
+
+built = []
+def kernel(self, key, make_exe, args):  # what a share's worker would build
+    built.append((self.name, self._disk_key(key, args)))
+    return object()
+
+aot_cache.FlyDSLAotCache._kernel = kernel
+shares = []
+for share in mega_moe.shared_jobs([job], 3):
+    del built[:]
+    assert mega_moe.compile_one_config(**share)["compile_time"] is not None
+    shares.append(sorted(set(built)))
+print("RESULT " + json.dumps(
+    {"routed": requested(True), "unrouted": requested(False), "shares": shares}
+))
+"""
+
+
+def test_the_shares_of_a_mega_moe_job_build_what_an_instance_requests(tmp_path):
+    """The workers of a profile's job build, between them and each entry
+    once, every AOT entry an instance of the profile requests when it is
+    made and preloaded, routed or not: its preload then builds nothing.
+    Named on FakeTensors, with the GPUs hidden; nothing is compiled."""
+    pytest.importorskip("flydsl")
+    import json
+
+    from aiter.aot.flydsl.common import replay_env
+    from aiter.ops.flydsl import aot_cache
+
+    env = replay_env("gfx950", 1)
+    env.update(
+        {
+            "AITER_FLYDSL_AOT_CACHE_DIR": str(tmp_path / "aot"),
+            "FLYDSL_RUNTIME_CACHE_DIR": str(tmp_path / "fly"),
+            aot_cache.ENTRIES_ONLY_ENV: "1",
+            "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
+        }
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", _MEGA_SHARES],
+        env=env,
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    lines = [line for line in done.stdout.splitlines() if line.startswith("RESULT ")]
+    assert lines, done.stdout[-2000:] + done.stderr[-2000:]
+    result = json.loads(lines[-1][len("RESULT ") :])
+    routed = {tuple(entry) for entry in result["routed"]}
+    shares = [{tuple(entry) for entry in share} for share in result["shares"]]
+    assert len(routed) > 10 and all(shares)
+    assert set().union(*shares) == routed
+    assert sum(map(len, shares)) == len(routed)  # each entry in one share
+    assert {tuple(entry) for entry in result["unrouted"]} <= routed
+    assert not list((tmp_path / "aot").rglob("*.o"))
+
+
 def test_a_mega_moe_job_is_replayed_in_shares(monkeypatch):
     """A profile's job is replayed by up to MAX_SHARES workers, each building
-    its share; a build of every profile, with more jobs than workers, keeps
-    one worker a job."""
+    its share; a build of every profile splits the worker budget between
+    its jobs, down to one worker a job."""
     from aiter.aot.flydsl import mega_moe
 
     monkeypatch.delenv(mega_moe.SHARES_ENV, raising=False)
@@ -3027,6 +3119,7 @@ def _moe_row(gfx="gfx950", cu_num=256, token=16, kernel1="flydsl_moe1", **cells)
         "expert": 64,
         "topk": 8,
         "dtype": "torch.bfloat16",
+        "q_dtype_a": "torch.float8_e4m3fn",
         "q_dtype_w": "torch.float8_e4m3fn",
         "q_type": "QuantType.per_1x128",
         "use_g1u1": 1,
@@ -3036,7 +3129,7 @@ def _moe_row(gfx="gfx950", cu_num=256, token=16, kernel1="flydsl_moe1", **cells)
     return (
         f"{gfx},{cu_num},{token},{row['model_dim']},{row['inter_dim']},"
         f"{row['expert']},{row['topk']},ActivationType.Silu,{row['dtype']},"
-        f"torch.float8_e4m3fn,{row['q_dtype_w']},{row['q_type']},{row['use_g1u1']},"
+        f"{row['q_dtype_a']},{row['q_dtype_w']},{row['q_type']},{row['use_g1u1']},"
         f"{row['doweight_stage1']},{kernel1},flydsl_moe2"
     )
 
@@ -3118,46 +3211,70 @@ def test_a_moe_shape_s_replay_spreads_its_variants_over_the_workers(monkeypatch)
     assert {len(batch) for batch in moe._batches(jobs, spread=True)} == {2}
 
 
-def test_a_moe_shape_s_replay_visits_the_token_counts_it_has_no_row_for(
+def test_a_moe_shape_s_replay_makes_its_callers_calls_at_every_token_count(
     moe_shape_env, monkeypatch
 ):
-    """A lookup keys a row on get_padded_M's token count; where a shape has
-    no FlyDSL row for one, the runtime's defaults (or a row of another
-    backend) still launch FlyDSL kernels. The shape's replay visits those
-    too, as the caller of its largest row, the activation dtype unpinned."""
+    """A tuned row's job pins the row's activation dtype; a caller leaves it
+    to the runtime, which then may find no row (a token count the shape is
+    not tuned for, a row of another dtype or backend) and launch kernels no
+    tuned job names. The shape's replay makes each caller's calls at every
+    token count a lookup keys on, the dtype unpinned."""
     from aiter.aot.flydsl import moe
 
     assert moe._lookup_tokens() == [2**bit for bit in range(16)] + [131072]
+    other = {"q_dtype_a": "torch.bfloat16"}
     table = moe_shape_env.moe_table(
         _moe_row(token=16),
         _moe_row(token=64),
+        # The rows of another activation dtype are another caller's.
+        _moe_row(token=64, **other),
+        _moe_row(token=256, **other),
         # No FlyDSL kernel: a token count without a job, like one without a row.
         _moe_row(token=32, kernel1="moe_ck2stages").replace("flydsl_moe2", "ck2"),
         _moe_row(token=16, inter_dim=2048),  # another shape
     )
     cells = {key: str(value) for key, value in _MOE_SHAPE.items()}
     tuned = moe.arch_jobs(moe.parse_csv(table), "gfx950", 256, cells)
-    added = moe.untuned_jobs(tuned)
-    assert {int(job["token"]) for job in tuned} == {16, 64}
-    tokens = {int(job["token"]) for job in added}
-    assert tokens == set(moe._lookup_tokens()) - {16, 64} and 32 in tokens
-    assert all(job["untuned"] and job["inter_dim"] == "1024" for job in added)
-    # As a tuned row is: both ends of a bucket, every variant of the largest row.
-    variants = lambda jobs, token: {
-        (job["local_tokens"], job["gate_mode"], job["m"])
-        for job in jobs
-        if job["token"] == token
-    }
-    assert {m for *_, m in variants(added, "32768")} == {16385, 32768}
-    assert {m for *_, m in variants(added, "131072")} == {131072}
-    assert {v[:2] for v in variants(added, "8")} == {
-        v[:2] for v in variants(tuned, "64")
-    }
-    # Not for a shared-expert row, whose lookup keys on other cells.
-    assert not moe.untuned_jobs([{**tuned[0], "shared_expert_id": "0"}])
+    added = moe.default_caller_jobs(tuned)
+    assert all(job["default_caller"] and job["inter_dim"] == "1024" for job in added)
+    callers = {job["q_dtype_a"] for job in added}
+    assert callers == {job["q_dtype_a"] for job in tuned} and len(callers) == 2
+    for caller in callers:  # every token count, also one a row of it holds
+        of_caller = [job for job in added if job["q_dtype_a"] == caller]
+        assert {int(job["token"]) for job in of_caller} == set(moe._lookup_tokens())
+        # As a tuned row is: both ends of a bucket; every variant of its rows.
 
-    # The activation dtype is the runtime's to choose there, and such a job
-    # fails nothing: a launch does as it would have without the warm-up.
+        def by_token(token, of_caller=of_caller):
+            return {
+                (job["local_tokens"], job["gate_mode"], job["m"])
+                for job in of_caller
+                if job["token"] == token
+            }
+
+        assert {m for *_, m in by_token("32768")} == {16385, 32768}
+        assert {m for *_, m in by_token("131072")} == {131072}
+        assert {v[:2] for v in by_token("8")} == {
+            (job["local_tokens"], job["gate_mode"])
+            for job in tuned
+            if job["q_dtype_a"] == caller
+        }
+    # Not for a shared-expert row, whose lookup keys on other cells.
+    assert not moe.default_caller_jobs([{**tuned[0], "shared_expert_id": "0"}])
+
+    # The lookup's activation names the caller: its own rows' callers, or,
+    # for a shape with no row of it, every caller with that activation (the
+    # runtime serves it with the rows of another).
+    silu = moe.default_caller_jobs(tuned, activation="Silu")
+    assert silu == added
+    swiglu = moe.default_caller_jobs(tuned, activation="Swiglu")
+    assert len(swiglu) == len(added)
+    assert {job["act_type"] for job in swiglu} == {"Swiglu"}
+    # It selects no row, and --only takes it.
+    with_caller = {**cells, "act_type": "Swiglu"}
+    assert moe.arch_jobs(moe.parse_csv(table), "gfx950", 256, with_caller) == tuned
+    assert moe.shape_cells(["act_type=Swiglu"]) == {"act_type": "Swiglu"}
+
+    # The activation dtype is the runtime's to choose for such a call.
     calls = []
     import aiter.fused_moe as legacy
 
@@ -3169,33 +3286,59 @@ def test_a_moe_shape_s_replay_visits_the_token_counts_it_has_no_row_for(
     moe._replay(added[0])
     assert calls[0] is not None and calls[1] is None
 
+
+@pytest.mark.parametrize("check", [False, True])
+def test_a_default_caller_the_runtime_does_not_serve_fails_no_replay(
+    monkeypatch, check
+):
+    """No row says that a default caller's call is served: one the runtime
+    refuses is listed, also inside a bucket and under --check; so is one
+    that raises (a ValueError for choices the runtime does not take
+    together), but not under --check, where it may be a missing entry."""
+    from aiter.aot.flydsl import moe
+
     def replay_recorded(job):
-        if job["m"] == 1:
-            return {"compile_time": None}, None
-        if job["m"] == 2:
-            return {"compile_time": 0.0, "unsupported": "too many tokens"}, frozenset()
-        return {"compile_time": 1.0}, frozenset({"k"})
+        result = {"shape": "a call", "compile_arch": "gfx950", "compile_time": 1.0}
+        if job["m"] == 4:
+            return {**result, "compile_time": None, "error": "ValueError: no"}, None
+        if job["m"] in (2, 6):
+            refused = {**result, "compile_time": 0.0, "unsupported": "too many tokens"}
+            return refused, frozenset()
+        return result, frozenset({job["m"]})
 
     monkeypatch.setattr(moe, "_replay_recorded", replay_recorded)
-    monkeypatch.delenv("FLYDSL_RUNTIME_RUN_ONLY", raising=False)
-    batch = [{**added[0], "m": m, "primary": True} for m in (1, 2, 3)]
-    results = moe._replay_batch(batch, "untuned")["results"]
-    assert [r["compile_time"] for r in results] == [0.0, 0.0, 1.0]
-    assert [r.get("untuned") for r in results] == ["failed", "too many tokens", None]
-    # A cache check takes an entry it would build for the failure it is.
-    monkeypatch.setenv("FLYDSL_RUNTIME_RUN_ONLY", "1")
-    assert moe._replay_batch(batch[:1], "untuned")["results"][0]["compile_time"] is None
+    if check:
+        monkeypatch.setenv("FLYDSL_RUNTIME_RUN_ONLY", "1")
+    else:
+        monkeypatch.delenv("FLYDSL_RUNTIME_RUN_ONLY", raising=False)
+    job = {"default_caller": True, "primary": True, "token": "8"}
+    outcome = moe._replay_batch([{**job, "m": m} for m in (1, 2, 4)], "k")
+    times = [r["compile_time"] for r in outcome["results"]]
+    assert times == [1.0, 0.0, None if check else 0.0]
+    assert [r.get("not_served") for r in outcome["results"]] == [
+        None,
+        "too many tokens",
+        None if check else "ValueError: no",
+    ]
+    # Bisecting 5..7 meets the refusal at 6, and goes no further.
+    outcome = moe._replay_batch([{**job, "m": m} for m in (5, 7)], "k")
+    [probe] = outcome["probes"]
+    assert (probe["compile_time"], probe["not_served"]) == (0.0, "too many tokens")
+    # A tuned row's default caller that is refused everywhere still fails.
+    outcome = moe._replay_batch([{"primary": True, "token": "2", "m": 2}], "k")
+    assert outcome["results"][0]["compile_time"] is None
 
 
-def test_a_stamp_holds_the_moe_host_code(monkeypatch):
+def test_a_stamp_holds_the_moe_host_code_and_its_variables(monkeypatch):
     """The MoE lookups pick their kernels in aiter/fused_moe.py and
-    aiter/moev2, outside aiter/ops: a stamp made before one changed would
-    say that the kernels it now picks are built."""
+    aiter/moev2, outside aiter/ops, and under variables no AOT cache
+    declares: a stamp made before one changed would say that the kernels the
+    host code now picks are built."""
     from aiter.ops.flydsl import aot_warm_up
 
-    digest = aot_warm_up._sources_digest.__wrapped__
-    before = digest()
-    assert digest() == before
+    sources = aot_warm_up._sources.__wrapped__
+    before, names = sources()
+    assert sources() == (before, names)
     read_bytes = pathlib.Path.read_bytes
     for changed in ("aiter/fused_moe.py", "aiter/moev2/dispatch/resolver.py"):
         monkeypatch.setattr(
@@ -3204,7 +3347,29 @@ def test_a_stamp_holds_the_moe_host_code(monkeypatch):
             lambda path, changed=changed: read_bytes(path)
             + (b"#" if str(path).endswith(changed) else b""),
         )
-        assert digest() != before, changed
+        assert sources()[0] != before, changed
+    monkeypatch.undo()
+
+    # A switch of the host code, also one read through a constant; not the
+    # warm-up's own, a table's path or a log level.
+    assert {"AITER_FLYDSL_STAGE2_FP8", "AITER_SITUV2_A8W4", "AITER_MOEV2"} <= set(names)
+
+    def stamp_env():
+        return dict(aot_warm_up._stamp_env())
+
+    for name in ("AITER_FLYDSL_STAGE2_FP8", "AITER_MOEV2"):
+        monkeypatch.setenv(name, "1")
+        assert stamp_env()[name] == "1"
+    for name in (
+        aot_warm_up.ENV,
+        aot_warm_up.SHAPES_ENV,
+        "AITER_FLYDSL_AOT_CACHE_DIR",
+        "AITER_CONFIG_FMOE",
+        "AITER_LOG_LEVEL",
+        "AITER_MAX_JOBS",
+        "HIP_VISIBLE_DEVICES",
+    ):
+        assert name not in stamp_env(), name
 
 
 def test_a_moe_lookup_warms_its_shape_up_once(moe_shape_env, monkeypatch):
@@ -3381,7 +3546,7 @@ def test_the_moe_lookup_hook_takes_the_cells_the_replay_selects_by():
 
     parameters = inspect.signature(moe_warm_up.warm_up_tuned_shape).parameters
     cells = [n for n, p in parameters.items() if p.kind is p.KEYWORD_ONLY]
-    assert cells == list(moe._SHAPE_CELLS)
+    assert cells == [*moe._SHAPE_CELLS, moe._CALLER_CELL]
 
 
 def test_the_two_stage_lookups_warm_their_shape_up(monkeypatch):
@@ -3438,6 +3603,7 @@ def test_the_two_stage_lookups_warm_their_shape_up(monkeypatch):
         "q_type": QuantType.per_1x32,
         "use_g1u1": True,
         "doweight_stage1": False,
+        "act_type": ActivationType.Silu,  # the caller's: selects no row
     }
     for _file, gfx, cu_num, cells in of_legacy:
         assert (gfx, cu_num) == ("gfx950", 256)

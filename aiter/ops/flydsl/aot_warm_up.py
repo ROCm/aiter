@@ -66,10 +66,11 @@ A tuned fused-MoE lookup warms its shape up the same way
 (``moe_warm_up.warm_up_tuned_shape``; both go through :func:`warm_up_lookup`),
 but only with ``AITER_FLYDSL_AOT_WARM_UP=1``: a build prebuilds the MoE
 tables. ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`` turns the lookups' warm-up off,
-GEMM and MoE, and leaves the modules' on. Such a replay also visits the token
-counts the shape has no FlyDSL row for, where the runtime's defaults (or a
-row of another backend that falls back to them) launch FlyDSL kernels no row
-names (``aiter.aot.flydsl.moe.untuned_jobs``).
+GEMM and MoE, and leaves the modules' on. Such a replay also makes the calls
+of the lookup's caller that no tuned row serves (a token count the shape is
+not tuned for, a row of another activation dtype than the runtime derives),
+where the runtime's defaults launch FlyDSL kernels no row names
+(``aiter.aot.flydsl.moe.default_caller_jobs``).
 
 A MegaMoE instance loads every kernel it may launch, some tens of them, and
 a build prebuilds the production profiles only. With
@@ -116,6 +117,8 @@ import hashlib
 import importlib
 import logging
 import os
+import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -207,30 +210,56 @@ def enabled(aot: bool = True) -> bool:
     )
 
 
+# A variable of aiter named in the sources a replay runs: its host code may
+# pick other kernels under another value of it (``AITER_FLYDSL_STAGE2_FP8``,
+# ``AITER_SITUV2_A8W4``, ``AITER_MOEV2``, ...), and no list of those would
+# stay complete.
+_AITER_ENV = re.compile(rb"""["'](AITER_[A-Z0-9_]+)["']""")
+# Those that pick no kernel: the switches of the AOT caches, the replays and
+# the warm-up themselves (a stamp is skipped or not under them, and a rank
+# may have its own), the tables' paths (a stamp holds their contents),
+# logging and monitoring.
+_NOT_HOST_ENV = (
+    "AITER_FLYDSL_AOT_",
+    "AITER_AOT_",
+    "AITER_CONFIG_",
+    "AITER_SMI_",
+    "AITER_LOG_",
+    "AITER_MAX_JOBS",
+    "AITER_JIT_VERBOSE",
+    "AITER_MOE_EXPLAIN",
+)
+
+
 @functools.cache
-def _sources_digest() -> str:
-    """Hash of the aiter sources a replay runs: the ops and their host code
-    (which picks the kernels: ``aiter/ops``, and for MoE the modules of the
-    package itself, ``fused_moe.py`` and ``fhmoe.py``, and ``aiter/moev2``),
-    the replays, and the arch and tuned-table helpers."""
-    from .aot_cache import _hash_tree
-
+def _sources() -> tuple:
+    """A hash of the aiter sources a replay runs, and the variables of aiter
+    they name: the ops and their host code (which picks the kernels:
+    ``aiter/ops``, and for MoE the modules of the package itself,
+    ``fused_moe.py`` and ``fhmoe.py``, and ``aiter/moev2``), the replays, and
+    the arch and tuned-table helpers."""
     h = hashlib.sha256()
+    names: set = set()
     root = Path(__file__).resolve().parents[2]
-    for part in ("ops", "aot/flydsl", "jit/utils", "moev2"):
-        _hash_tree(h, root / part, ("*.py",), contents=True)
-    for module in sorted(root.glob("*.py")):
-        h.update(module.name.encode())
-        h.update(module.read_bytes())
-    return h.hexdigest()
+    trees = [root / part for part in ("ops", "aot/flydsl", "jit/utils", "moev2")]
+    files = sorted({p for tree in trees for p in tree.rglob("*.py") if p.is_file()})
+    for path in [*files, *sorted(root.glob("*.py"))]:
+        source = path.read_bytes()
+        h.update(str(path.relative_to(root)).encode())
+        h.update(source)
+        names.update(name.decode() for name in _AITER_ENV.findall(source))
+    return h.hexdigest(), tuple(sorted(names))
 
 
-def _declared_env() -> list:
-    """The variables the AOT caches declare with their values: an entry is
-    filed under them, so another value of one leaves a warmed module cold."""
+def _stamp_env() -> list:
+    """The variables a stamp is made under, with their values: those the AOT
+    caches declare (an entry is filed under them, so another value of one
+    leaves a warmed module cold) and those of aiter the replayed sources
+    name (the host code may pick other kernels under another value)."""
     from aiter.aot.flydsl.sources import AOT_CACHES, COMMON_ENV
 
-    names = set(COMMON_ENV)
+    names = {n for n in _sources()[1] if not n.startswith(_NOT_HOST_ENV)}
+    names.update(COMMON_ENV)
     for cache in AOT_CACHES.values():
         names.update(cache.get("env", ()))
     return [(n, os.environ.get(n)) for n in sorted(names) if "(" not in n]
@@ -243,7 +272,7 @@ def _stamp(name: str, csv_paths: tuple, target: list[str], jit: bool) -> Path:
 
     from .aot_cache import cache_root, fingerprint
 
-    ident = (name, target, _sources_digest(), _declared_env())
+    ident = (name, target, _sources()[0], _stamp_env())
     h = hashlib.sha256(repr(ident).encode())
     for csv_path in csv_paths:
         with open(csv_path, "rb") as f:
@@ -827,7 +856,7 @@ def _replay(
     log = stamp.with_suffix(".log")
     started = time.time()
     timeout = _seconds(_TIMEOUT_ENV, 1800)
-    logger.info(f"FlyDSL AOT warm-up: {' '.join(command)}")
+    logger.info(f"FlyDSL AOT warm-up: {shlex.join(command)}")
     with open(log, "w") as out:
         try:
             code = subprocess.run(
@@ -852,7 +881,7 @@ def _replay(
         failed.write_text(reason + "\n")
         logger.warning(f"FlyDSL AOT warm-up failed: {reason}")
         return FAILED
-    stamp.write_text(" ".join(command) + "\n")
+    stamp.write_text(shlex.join(command) + "\n")
     failed.unlink(missing_ok=True)  # of an earlier try
     logger.info(f"FlyDSL AOT warm-up of {what}: {took:.1f} s")
     return WARMED_UP

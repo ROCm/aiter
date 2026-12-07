@@ -399,8 +399,9 @@ def compile_one_config(**job):
 def share_count(jobs: int, shares: int | None = None) -> int:
     """Workers that replay each job: ``shares`` (``--shares``, or
     ``SHARES_ENV``) if given, else as many as the worker budget has for every
-    job, at most ``MAX_SHARES``. A build of every profile has more jobs than
-    workers, and replays each in one."""
+    job, at most ``MAX_SHARES``: all of it for the one job of an instance's
+    warm-up, and one or two for each job of a build of every profile, which
+    has about as many jobs as workers."""
     if shares is None:
         try:
             shares = int(os.environ[SHARES_ENV])

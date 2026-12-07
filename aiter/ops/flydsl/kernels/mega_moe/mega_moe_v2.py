@@ -127,9 +127,10 @@ class MegaMoEV2:
                 "aiter.aot.flydsl.mega_moe",
                 "gfx950",
                 # The combine kernels are parameterized by the tuned rows of
-                # this device, which the table names by the device's name.
+                # the device, which the table names by the name of device 0
+                # (flydsl_dispatch_combine_intranode_op._detect_gpu_model).
                 tables=(AITER_CONFIGS.AITER_CONFIG_DISPATCH_COMBINE_INTRANODE_FILE,),
-                device_name=torch.cuda.get_device_properties(self.dev).name,
+                device_name=torch.cuda.get_device_properties(0).name,
                 world_size=self.world_size,
                 experts_per_rank=self.epr,
                 topk=self.topk,

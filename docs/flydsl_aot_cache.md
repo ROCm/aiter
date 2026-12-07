@@ -219,8 +219,11 @@ is built at its launch, as before. The serving process never enters
 - **Once.** A stamp under `<fingerprint>/warm_up/` (keyed by the table's
   contents, the aiter sources a replay runs (`aiter/ops`, `aiter/aot/flydsl`,
   `aiter/jit/utils`, and for the MoE lookups the modules of the package
-  itself and `aiter/moev2`) and the variables the AOT caches declare) lets
-  later processes skip it. Processes take one file lock per
+  itself and `aiter/moev2`), the variables the AOT caches declare and the
+  `AITER_*` variables those sources name, under which the host code may pick
+  other kernels (`AITER_FLYDSL_STAGE2_FP8`, `AITER_MOEV2`, ...; not the
+  switches of the caches and the warm-up, the tables' paths or logging))
+  lets later processes skip it. Processes take one file lock per
   cache directory, so ranks that start together run one replay at a time,
   each with the worker budget of a build (`AITER_MAX_JOBS` bounds it), and a
   rank that waited finds the stamp. A rank waits for the lock no longer than
@@ -358,25 +361,38 @@ python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-nu
   runtime also serves a shape with rows of any activation, and derives the
   activation dtype from M. Its rows are replayed at every token count and
   with every caller-side choice a build's replay makes (bias, gate/up
-  layout, SiTUv2 betas, `num_local_tokens`), so one replay serves the calls
-  of the shape.
-- **Token counts without a row.** A lookup keys a row on `get_padded_M`'s
-  token count (a power of two up to 16384, then 32768 and 131072). Where a
-  shape has no FlyDSL row for one, the runtime's defaults pick the kernels,
-  or a row of another backend that still launches FlyDSL ones (a one-stage
-  ASM row that preshuffled weights rule out, a row whose stage 2 ends in the
-  FlyDSL reduction): kernels no row names. A model's rows seldom reach the
-  largest batch it is served with (the gfx942 a16w4 rows stop at 16384
-  tokens: a call of 20000 built two kernels at its launch, 40 s), so a
-  shape's replay visits those token counts too (`moe.untuned_jobs`), as the
-  caller of the shape's largest row and with the activation dtype left to
-  the runtime. Such a job is no tuned row: one the runtime refuses, or that
-  fails, is listed (`[UNTUNED]`) and fails nothing. A build's replay does
-  not make them: its tables hold the shapes of every model.
+  layout, SiTUv2 betas, `num_local_tokens`).
+- **The caller's own calls.** A tuned row's job pins the row's activation
+  dtype, so that every row is reached. A caller seldom pins it: the runtime
+  derives it from M, the weights' layout and the activation, and where that
+  is not the dtype of a row of the token count, its defaults pick kernels
+  no tuned job names. So do the token counts a shape has no FlyDSL row for
+  (a lookup keys a row on `get_padded_M`'s token count: a power of two up
+  to 16384, then 32768 and 131072), where the defaults or a row of another
+  backend still launch FlyDSL kernels. On MI308X the a16w4 rows stop at
+  16384 tokens, and a call of 20000 built two kernels at its launch (40 s);
+  on gfx950 a quarter of the shapes have rows of two activation dtypes, and
+  the gate/up-interleaved caller of some is served by no tuned row at all.
+  A shape's replay therefore also makes each caller's calls at every token
+  count a lookup keys on, the activation dtype left to the runtime
+  (`moe.default_caller_jobs`): a caller is a row's cells but the token count
+  and kernels, with every caller-side variant of its rows. Where a call
+  requests the entries a tuned job built, it is only named. The lookup
+  names its caller's activation (`--only act_type=`, which selects no row):
+  only the callers of that activation are replayed so, and for a shape with
+  no row of it (the runtime serves it with the rows of another) every
+  caller with that activation. Such a call that the runtime does not serve
+  (it refuses it, or raises for choices it does not take together) is
+  listed (`[NOT SERVED]`) and fails nothing: no row says that it is served,
+  and what breaks a replay breaks the tuned rows' jobs too. A build's
+  replay makes none of these calls, as its tables hold the shapes of every
+  model.
 - **Not replayed**: a caller-side choice the replay does not make (an
-  expert mask, `stage2_scatter`, activation scales of the caller's own) and
-  a shape whose rows for the device are all of other backends, which has no
-  replay at all. Their launches build what they miss, as without a warm-up.
+  expert mask, `stage2_scatter`, activation scales of the caller's own), a
+  shape whose rows for the device are all of other backends, which has no
+  replay at all, and the stage-2 FP8 table's calls without a row (the
+  runtime reads the main table beside it). Their launches build what they
+  miss, as without a warm-up.
 - **Entries only.** A build's MoE replay traces every job, and tells the M
   inside a bucket apart by the kernels a trace requests. Under
   `--entries-only` a job first names the entries it requests, and is replayed
@@ -398,7 +414,7 @@ python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-nu
   CU count that is no number is skipped, as no lookup finds it.
 - **MegaMoE: an instance's profile.** A MegaMoE instance loads every kernel
   it may launch (each Stage1/prepare variant at each token bucket, its Stage2,
-  combine and small- and large-input kernels: 38 to 77 entries a profile),
+  combine and small- and large-input kernels: 24 to 77 entries a profile),
   which one replay worker, or the instance's own first launches, build one
   after another. With `AITER_FLYDSL_AOT_WARM_UP=1` the first `MegaMoEV2` of a
   profile in a process (the default scheme, Stage2 quant and small-input
@@ -416,8 +432,9 @@ python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-nu
   V4.1-Flash EP4 a4w4 mtpr 32768 225 s -> 25 s, Kimi-K3 a8w4 mtpr 32768
   90 s -> 15 s; the slowest kernel (a large-input Stage1, 18 s; a
   small-input Stage1, 7 s) bounds it. Eight ranks run one replay; the
-  instance's preload then builds nothing. A build of every profile keeps one
-  worker a job (more jobs than workers).
+  instance's preload then builds nothing. A build of every profile has
+  about as many jobs as workers, and gives each the one or two shares the
+  budget has for it.
 
 ### 4.1 Keys
 
@@ -989,8 +1006,8 @@ without an entry.
 
 ### 5.6 gfx950: intranode MegaMoE
 
-`python -m aiter.aot.flydsl.mega_moe` builds a `MegaMoEV2` per rank of each
-profile under `dry_run` and calls its `preload_aot_bundles()` and
+`python -m aiter.aot.flydsl.mega_moe` builds a `MegaMoEV2` of each profile
+(rank 0: the kernels take the rank at launch) under `dry_run` and calls its `preload_aot_bundles()` and
 `quantize()`. Every launcher it compiles now launches and preloads through
 this cache:
 
