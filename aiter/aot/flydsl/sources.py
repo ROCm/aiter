@@ -71,6 +71,9 @@ ENV_NOT_CODE = frozenset(
         "AITER_FLYDSL_STAGE2_FP8",
         "AITER_MXFP4_INTERMEDIATE",
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
+        # flydsl_mxfp4_gemm1 picks act "situv2f" over "situv2" by it; the act
+        # reaches the GEMM1 factory as an argument, which is its key.
+        "AITER_MOE_SITUV2_FAST",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
         # MegaMoEV2.forward(shared_in=)'s dispatch: whether V4.1-Flash's shared
@@ -309,8 +312,6 @@ AOT_CACHES = {
             "kernels/dpp_utils.py",
             "kernels/layout_utils.py",
         ),
-        # Selects act "situv2f" for A4W4 situv2 at beta 4 (flydsl_mxfp4_gemm1).
-        "env": ("AITER_MOE_SITUV2_FAST",),
     },
     "mxmoe_gemm2": {
         "sources": (
