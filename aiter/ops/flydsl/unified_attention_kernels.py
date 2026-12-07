@@ -12,6 +12,7 @@ the caller falls back to the Triton wrapper (Gluon on gfx950).
 from __future__ import annotations
 
 import math
+import os
 from functools import lru_cache
 
 import torch
@@ -145,6 +146,10 @@ def _bucket_batch_chunks(num_seqs: int, causal: bool):
     return None
 
 
+# A/B prototype: remap the packed BN64 grid so (sequence, KV head) siblings share an XCD.
+_XCD_REMAP = os.environ.get("AITER_UA_XCD_REMAP", "0") == "1"
+
+
 # Packed BN64 adds batch_chunks and interleaved to the key, so it is several times
 # the base config space; a thrash would retrace (~75 ms per flyc.compile).
 @lru_cache(maxsize=512)
@@ -163,6 +168,7 @@ def _get_kernel(
     kv_page_size: int = _PAGE_SIZE,
     head_dim: int = _HEAD_DIM,
     num_kv_splits: int = 1,
+    xcd_remap: bool = False,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -178,6 +184,7 @@ def _get_kernel(
             "gqa_pack_m": True,
             "batch_chunks": batch_chunks,
             "interleaved": interleaved,
+            "xcd_remap": xcd_remap,
         }
         if packed_bn64
         else {}
@@ -913,6 +920,7 @@ def flydsl_unified_attention(
             # is longest-first across it. Host ints only; the kernel re-checks, so a
             # ragged replay of a captured graph stays correct.
             "interleaved": bool(causal) and q.shape[0] == int(max_seqlen_q) * num_seqs,
+            "xcd_remap": _XCD_REMAP,
         }
         bn64_args = {"total_q": int(q.shape[0])}
         # AOT builds only the single-pass keys.

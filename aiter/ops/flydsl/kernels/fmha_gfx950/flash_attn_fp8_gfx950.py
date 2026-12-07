@@ -61,6 +61,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
     gqa_pack_m=False,
     batch_chunks=1,
     interleaved=False,
+    xcd_remap=False,
     o_staged=None,
     o_store_nt=None,
     kv_strides=None,
@@ -120,6 +121,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         gqa_pack_m=gqa_pack_m,
         batch_chunks=batch_chunks,
         interleaved=interleaved,
+        xcd_remap=xcd_remap,
         o_staged=o_staged,
         o_store_nt=o_store_nt,
         kv_strides=kv_strides,
@@ -809,6 +811,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
             name=(
                 "flash_attn_dualwave_swp_fp8_paged_bn64_kernel"
                 f"_bc{traits.BATCH_CHUNKS}_il{int(traits.INTERLEAVED)}"
+                + ("_xcd" if traits.XCD_REMAP else "")
                 + (
                     f"_kv{traits.KV_PAGE_STRIDE}x{traits.KV_TOKEN_STRIDE}x{traits.KV_HEAD_STRIDE}"
                     if traits.KV_STRIDED

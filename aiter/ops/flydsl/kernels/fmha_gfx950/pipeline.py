@@ -482,6 +482,8 @@ class DualwaveSwpFp8Traits:
     # conventional_bn64 compact grid: cu_seqlens_q chunks the sequence scan loads, rank-major slot order.
     BATCH_CHUNKS: int = 1
     INTERLEAVED: bool = False
+    # Remap grid x so each XCD runs a contiguous chunk of the (slot, KV head) order (A/B prototype).
+    XCD_REMAP: bool = False
     # O stored through an LDS stage as 1 KB contiguous pieces (op_epilog.store_final_o).
     O_STAGED: bool = False
     # Non-temporal O stores.
@@ -523,6 +525,7 @@ def _make_dualwave_swp_fp8_traits(
     gqa_pack_m=False,
     batch_chunks=1,
     interleaved=False,
+    xcd_remap=False,
     o_staged=None,
     o_store_nt=None,
     kv_strides=None,
@@ -552,8 +555,10 @@ def _make_dualwave_swp_fp8_traits(
         dualwave_swp_enable_stagger = False
         if int(batch_chunks) < 1:
             raise RuntimeError(f"batch_chunks must be >= 1, got {batch_chunks}")
-    elif int(batch_chunks) != 1 or interleaved:
-        raise RuntimeError("batch_chunks/interleaved apply to conventional_bn64 only")
+    elif int(batch_chunks) != 1 or interleaved or xcd_remap:
+        raise RuntimeError(
+            "batch_chunks/interleaved/xcd_remap apply to conventional_bn64 only"
+        )
     # The staged O epilogue writes 4 packed rows (1 KB) per store, contiguous in O only when the group is a
     # multiple of 4, and borrows the kv+vt region (4 waves x 8 KB).
     o_staged_ok = (
@@ -818,7 +823,10 @@ def _make_dualwave_swp_fp8_traits(
         BODY_VARIANT=body_variant,
         BATCH_CHUNKS=int(batch_chunks),
         # Rank-major order is a causal longest-first heuristic; non-causal blocks cost the same.
-        INTERLEAVED=bool(interleaved) and bool(causal),
+        # Rank-major spreads a sequence's slots B * Hkv ids apart, which the XCD chunking would scatter
+        # across XCDs; the remap keeps the compact sequence-contiguous order instead.
+        INTERLEAVED=bool(interleaved) and bool(causal) and not xcd_remap,
+        XCD_REMAP=bool(xcd_remap),
         O_STAGED=bool(o_staged),
         O_STORE_NT=bool(o_store_nt),
         O_STAGE_BYTES=o_stage_bytes,
@@ -853,6 +861,26 @@ def _bn64_compact_grid(traits):
     return traits.BODY_VARIANT == "conventional_bn64"
 
 
+_NUM_XCDS = 8
+
+
+def _xcd_remap(bx, n):
+    """Bijection on [0, n): hardware places id bx on XCD bx % 8; give that XCD the contiguous chunk
+    [start(xcd), start(xcd + 1)) of the linear (slot, KV head) order, in dispatch order. XCD k < n % 8 owns
+    one extra id, so start(k) = k * (n // 8) + min(k, n % 8).
+
+    The chunk keeps the head-minor Hkv * slot + head decode: with the compact (sequence-contiguous) slot
+    order a sequence's q-blocks for one KV head sit Hkv ids apart, so the workgroups sharing that
+    (sequence, head) K/V land on one XCD's L2 and dispatch close in time, and each XCD still walks its
+    chunk longest-first within a sequence. Head-major within a chunk would only reorder the same set.
+    Cost: longest-first becomes per-XCD rather than global."""
+    xcd = bx % _NUM_XCDS
+    local = bx // _NUM_XCDS
+    per = n // _NUM_XCDS
+    rem = n % _NUM_XCDS
+    return xcd * per + (xcd < rem).select(xcd, rem) + local
+
+
 def _init_dualwave_thread_mapping(ctx):
     """Set block/wave/lane/head indices on a dualwave-style context.
 
@@ -862,8 +890,11 @@ def _init_dualwave_thread_mapping(ctx):
     compact = _bn64_compact_grid(traits)
     if const_expr(compact):
         # Grid x = Hkv * slot + KV head; init_sequence_lengths maps the slot to (sequence, q-block).
+        bx = fx.Int32(fx.block_idx.x)
+        if const_expr(traits.XCD_REMAP):
+            bx = _xcd_remap(bx, fx.Int32(gpu.grid_dim.x))
         head_slot = fx.idx2crd(
-            fx.Int32(fx.block_idx.x),
+            bx,
             fx.make_layout((traits.NUM_HEADS_KV, _UNBOUNDED), (1, traits.NUM_HEADS_KV)),
         )
         ctx.h_idx = fx.Int64(fx.Int32(head_slot[0].unpack()))
