@@ -130,7 +130,19 @@ def _fp8_mqa_logits_kernel(
     tl.store(logits_ptrs, scores, mask=in_window)
 
 
-@triton.jit
+_fp8_paged_mqa_logits_rows_kernel_repr = make_kernel_repr(
+    "_fp8_paged_mqa_logits_rows_kernel",
+    [
+        "NEXT_N",
+        "CTX_PER_ROW",
+        "PAGE",
+        "N_SPLITS",
+        "NUM_STAGES",
+    ],
+)
+
+
+@triton.jit(repr=_fp8_paged_mqa_logits_rows_kernel_repr)
 def _fp8_paged_mqa_logits_rows_kernel(
     q_ptr,  # fp8 [B, NEXT_N, 32, 128], contiguous per request
     kv_val_ptr,  # fp8 view of the block-flat cache [num_blocks, PAGE * 132]

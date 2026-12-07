@@ -1456,7 +1456,22 @@ def _paged_qw(
     return mfma_q, w
 
 
-@gluon.jit
+_gluon_fp8_paged_mqa_logits_kernel_repr = make_kernel_repr(
+    "_gluon_fp8_paged_mqa_logits_kernel",
+    [
+        "NEXT_N",
+        "CTX_PER_ROW",
+        "PAGE",
+        "BM",
+        "NUM_WARPS",
+        "SUB_N",
+        "NUM_BUFFERS",
+        "EARLY_Q",
+    ],
+)
+
+
+@gluon.jit(repr=_gluon_fp8_paged_mqa_logits_kernel_repr)
 def _gluon_fp8_paged_mqa_logits_kernel(
     q_ptr,  # fp8e4m3 [B, NEXT_N, 32, 128], contiguous per request
     kv_val_ptr,  # fp8e4m3 view of the block-flat cache [num_blocks, PAGE * 132]
