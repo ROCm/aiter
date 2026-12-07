@@ -67,11 +67,21 @@ AOT_ARCH_DEFAULT = "gfx950"
 SCAN_ARCHS = ("gfx1250",)
 # The runtime's own limits at an M inside a row's range (``replay.py``): for
 # some untuned M, gemm_a8w8_blockscale_abpreshuffle has no FlyDSL kernel that
-# fits, and a shuffled-weight (bpreshuffle) BF16 GEMM has no default backend
-# below the smallest M its shape is tuned at.
+# fits, a shuffled-weight (bpreshuffle) BF16 GEMM has no default backend
+# below the smallest M its shape is tuned at, and an OPUS row writes BF16
+# only, so the FP16 output a blockscale replay also asks for (``_variants``)
+# is refused where the lookup pads M up to such a row. Only a replay that
+# visits the sizes rows of other backends serve meets that one
+# (``probe_jobs``: a warm-up of a shape with rows of both, or of a whole
+# table), and must not fail for it. The sizes an error quotes may be masked
+# (``N``) by the time it is compared.
 REFUSALS = (
-    r"^RuntimeError: gemm_a8w8_blockscale_abpreshuffle: no FlyDSL config for M=",
-    r"^AssertionError: no solution for M=\d+ N=\d+ K=\d+ .*bpreshuffle=True$",
+    r"^RuntimeError: gemm_a\w+_blockscale_abpreshuffle: no FlyDSL config for M=",
+    r"^AssertionError: no solution for M=\w+ N=\w+ K=\w+ .*bpreshuffle=True$",
+    (
+        r"^ValueError: OPUS kid \w+ does not support Y\.dtype=torch\.float\w+; "
+        r"expected torch\.bfloat\w+"
+    ),
 )
 # Tables without a cu_num column were tuned on a full part of their gfx.
 _DEFAULT_CU_NUM = 256
@@ -140,11 +150,13 @@ def _a8w8_bpreshuffle(job: dict) -> None:
 
 def _a8w8_blockscale(job: dict) -> None:
     """FP32 128x128 block scales, the x_scale row-major (M, K/128)."""
-    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
+    # The op's body, not the routed custom op, whose fake would run under
+    # the dry run and launch nothing.
+    from aiter.ops.gemm_op_a8w8 import _gemm_a8w8_blockscale_native
     from aiter.utility import dtypes
 
     m, n, k = job["m"], job["n"], job["k"]
-    gemm_a8w8_blockscale(
+    _gemm_a8w8_blockscale_native(
         _empty(m, k, dtype=dtypes.fp8),
         _empty(n, k, dtype=dtypes.fp8),
         _empty(m, k // 128, dtype=dtypes.fp32),
@@ -305,9 +317,6 @@ class Table:
     all_rows: bool = False
     # Some tables select by kernelName rather than a libtype column.
     kernel_prefix: str = ""
-    # Whether a replay of the table's entry reaches its FlyDSL kernels, so
-    # that the runtime's warm-up of a shape builds something.
-    warm_up: bool = True
 
 
 TABLES = (
@@ -329,10 +338,6 @@ TABLES = (
         "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE",
         ("gfx", "cu_num", "N", "K"),
         _a8w8_blockscale,
-        # gemm_a8w8_blockscale is a routed custom op whose fake runs under
-        # the dry run: its replay launches nothing (a build reports the rows
-        # [UNREACHED]), so a warm-up would only make the lookup wait.
-        warm_up=False,
     ),
     Table(
         "a8w8_blockscale_bpreshuffle_tuned_gemm",
@@ -518,6 +523,14 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     if table.caller in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
         return [{"outdtype": f"torch.{name}"} for name in ("bfloat16", "float16")]
     return [{}]
+
+
+def replays_row(table: Table, flydsl: bool) -> bool:
+    """Whether a replay has a job for a row of ``table``, ``flydsl`` (one the
+    table's own entry runs with FlyDSL) or not: every row of a table that
+    replays them all, and of the batched table, whose fused-quant entry runs
+    FlyDSL at every row (:func:`_variants`)."""
+    return flydsl or table.all_rows or table.caller is _batched_a8w8_mxscale_bpreshuffle
 
 
 # tile_m and cluster_m of a kernelName, as the gfx1250 name parsers read them.

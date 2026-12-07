@@ -41,11 +41,14 @@ version below.
   imported it (or a source was reloaded, or imported before it could be
   hashed), the cache directory cannot be written, or
   `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the JIT path, and the
-  first such miss logs a warning saying why. A build prebuilds the MoE and
-  GEMM tables only: the replay of another op is listed there with the caches
-  it fills (`WARM_UP_MODULES`), and the first launch of a process that misses
-  an entry of one runs it for the device (`aot_warm_up.py`), unless
-  `AITER_FLYDSL_AOT_WARM_UP=0`. Follow
+  first such miss logs a warning saying why. A build prebuilds the MoE
+  tables only: a tuned GEMM shape is built on the device at its first
+  lookup (`gemm_op_common.warm_up_tuned_shape`), and the replay of another
+  op is listed there with the caches it fills (`WARM_UP_MODULES`), and the
+  first launch of a process that misses an entry of one runs it for the
+  device (`aot_warm_up.py`); both unless `AITER_FLYDSL_AOT_WARM_UP=0`. A
+  tuned MoE lookup warms its shape up too (`moe_warm_up.warm_up_tuned_shape`),
+  only with `AITER_FLYDSL_AOT_WARM_UP=1`: its tables are prebuilt. Follow
   `.claude/skills/flydsl-aot-export/SKILL.md` to convert or review one;
   `docs/flydsl_aot_cache.md` has the design.
 - **Legacy `buffer_ops`.** `aiter/ops/flydsl/kernels/buffer_ops.py` exists for
