@@ -20,11 +20,14 @@ TILE_M = 256
 TILE_N = 256
 TILE_K = 128
 KERNEL_PREFIX = "flydsl_blockscale_"
-# (16-row tiles, 16-column tiles) of a 1-wave workgroup
-ONE_WAVE_TILES = ((1, 1), (1, 2), (1, 4), (2, 2), (2, 4), (4, 2), (4, 4))
-# A 1-wave workgroup reads its B tile once per 16 * rt rows, so it is a
-# candidate only while few m-blocks share a B tile.
+# (16-row tiles, 16-column tiles) of a 1-wave workgroup. Kernel ids follow this
+# order, so a new tile goes last.
+ONE_WAVE_TILES = ((1, 1), (1, 2), (1, 4), (2, 2), (2, 4), (4, 2), (4, 4), (1, 8))
+# The 1-wave grid reads a B tile once per m-block and an A tile once per
+# column block, so it is worth measuring only for few m-blocks (small M) or few
+# column blocks (narrow N), or where the 8-wave tile cannot run.
 ONE_WAVE_MAX_M = 2048
+ONE_WAVE_MAX_COLUMN_BLOCKS = 4
 
 
 @dataclass(frozen=True)
@@ -62,7 +65,7 @@ def lds_bytes(K: int) -> int:
 def one_wave_fits_shape(ki: kernelInstance, M: int, N: int, K: int, gfx: str) -> bool:
     if gfx != "gfx950" or M <= 0 or N <= 0 or K < 128 or K % 128:
         return False
-    if M > ONE_WAVE_MAX_M or N % (16 if ki.preshuffle_b else 4):
+    if N % (16 if ki.preshuffle_b else 4):
         return False
     # Byte offsets are i32 from each tensor's base, for rows rounded up to the
     # m-block and columns to the column tile.
@@ -97,3 +100,16 @@ def kernel_fits_shape(ki: kernelInstance, M: int, N: int, K: int, gfx: str) -> b
         )
         < 2**31
     )
+
+
+def kernel_is_candidate(ki: kernelInstance, M: int, N: int, K: int, gfx: str) -> bool:
+    """The tune space of a shape: the tiles that fit it and are worth
+    measuring. ``kernel_fits_shape`` alone says what a tuned row may name."""
+    if not kernel_fits_shape(ki, M, N, K, gfx):
+        return False
+    if ki.waves != 1 or M <= ONE_WAVE_MAX_M:
+        return True
+    column_blocks = (N + 16 * ki.ni - 1) // (16 * ki.ni)
+    if column_blocks <= ONE_WAVE_MAX_COLUMN_BLOCKS:
+        return True
+    return not kernel_fits_shape(kernelInstance(ki.preshuffle_b), M, N, K, gfx)

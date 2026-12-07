@@ -534,7 +534,7 @@ class GemmA8W8BlockScaleTuner(GemmCommonTuner):
             return []
         try:
             from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
-                kernel_fits_shape,
+                kernel_is_candidate,
                 kernels_list,
             )
         except ImportError as exc:
@@ -552,7 +552,7 @@ class GemmA8W8BlockScaleTuner(GemmCommonTuner):
         for kernel_id, kernel in kernels_list.items():
             if kernel.preshuffle_b != preshuffleB:
                 continue
-            if not kernel_fits_shape(kernel, M, N, K, gfx):
+            if not kernel_is_candidate(kernel, M, N, K, gfx):
                 continue
             info = (info_keys, kernel_id, 0, kernel.name, "flydsl", preshuffleB)
             tasks_flydsl.append(

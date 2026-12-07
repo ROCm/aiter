@@ -15,8 +15,9 @@ scalar FMAs, retired ``PD`` MFMAs later so that they run under the MFMAs that fo
 ``gemm_a8w8_blockscale_8wave.py``).
 
 The loads of ``LA`` steps are in flight ahead of the MFMAs, in a ring of ``LA + 1`` register slots. Long K runs as a
-runtime loop over whole rings; the steps whose refill would pass K are emitted at trace time without it. Rows past M read zeros through the buffer bound and their stores fall outside the output's bound; a column tile
-past N is masked at the store.
+runtime loop over whole rings; the steps whose refill would pass K are emitted at trace time without it. Rows past M
+read zeros through the buffer bound and their stores fall outside the output's bound; a column tile past N is masked
+at the store.
 
 ScaleA is read in the layout the caller holds: ``[M, K / 128]`` row-major (``sa_km`` False) or ``[K / 128, M]``
 (``sa_km`` True, the bytes of the transposed scale). ScaleB is ``[ceil(N / 128), K / 128]``.
@@ -31,9 +32,7 @@ from flydsl.expr.typing import Vector as Vec
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
 
-W_CACHE_MOD = (
-    2  # non-temporal B loads (a one-m-block GEMM reads every weight byte once)
-)
+NT_CACHE_MOD = 2  # non-temporal loads, for an operand the whole grid reads once
 # VGPRs held at once before the register allocator starts parking 8-VGPR operands (see qkv_chain_cooperative.py)
 VGPR_BUDGET = 192
 PD = 4  # MFMAs between a product and its four FMAs (the 8-wave kernel's distance: no hazard nops)
@@ -57,12 +56,14 @@ def default_lookahead(RT: int, NI: int) -> int:
     return max(1, min(LA_MAX, free // slot_vgprs(RT, NI) - 1))
 
 
-def kernel_name(RT, NI, LA, N, K, preshuffle_b, sa_km, out_bf16, w_nt, NW=1):
-    return (
-        f"gemm_a8w8_blockscale_{NW}w_{16 * RT * NW}x{16 * NI}_la{LA}_n{N}_k{K}"
-        f"_ps{int(preshuffle_b)}_sa{'km' if sa_km else 'mk'}_{'bf16' if out_bf16 else 'f16'}"
-        + ("_nt" if w_nt else "")
-    )
+def kernel_name(
+    RT, NI, LA, N, K, preshuffle_b, sa_km, out_bf16, w_nt, NW=1, a_nt=False
+):
+    tile = f"{NW}w_{16 * RT * NW}x{16 * NI}_la{LA}_n{N}_k{K}"
+    scale = f"ps{int(preshuffle_b)}_sa{'km' if sa_km else 'mk'}"
+    out = "bf16" if out_bf16 else "f16"
+    flags = ("_nt" if w_nt else "") + ("_ant" if a_nt else "")
+    return f"gemm_a8w8_blockscale_{tile}_{scale}_{out}{flags}"
 
 
 def compile_gemm_fp8_1wave(
@@ -77,6 +78,7 @@ def compile_gemm_fp8_1wave(
     w_nt: bool = False,
     LA: int | None = None,
     NW: int = 1,
+    a_nt: bool = False,
 ):
     """Launcher of the ``16 RT x 16 NI`` tile for one (N, K). Grid = ``ceil(N / (16 NI)) x ceil(M / (16 RT NW))``
     workgroups of ``NW`` waves, each wave its own ``RT`` row tiles of the workgroup's column tiles (the waves of a
@@ -101,8 +103,10 @@ def compile_gemm_fp8_1wave(
     n_tail = N % (16 * NI) != 0
     # B: bytes between two steps, and between the two 64-K halves of a step
     w_step, w_half = (2048, 1024) if preshuffle_b else (128, 64)
-    w_kw = {"cache_modifier": W_CACHE_MOD} if w_nt else {}
-    name = kernel_name(RT, NI, LA, N, K, preshuffle_b, sa_km, out_bf16, w_nt, NW)
+    # B is read once when the grid has one m-block, A when it has one column block
+    w_kw = {"cache_modifier": NT_CACHE_MOD} if w_nt else {}
+    a_kw = {"cache_modifier": NT_CACHE_MOD} if a_nt else {}
+    name = kernel_name(RT, NI, LA, N, K, preshuffle_b, sa_km, out_bf16, w_nt, NW, a_nt)
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
     def kernel(
@@ -150,10 +154,14 @@ def compile_gemm_fp8_1wave(
             ]
         a_dw = [rows[rt] * (K // 4) + q16 * 4 for rt in range_constexpr(RT)]
         if const_expr(sa_km):
-            sa_dw = rows
-            sa_step = (
-                i32_m * 4
-            )  # bytes between two steps: one [M] row of the [KB, M] scale
+            # [KB, M]: a row past M would read the next step's scales, and past the buffer in the last step (the
+            # step offset rides in soffset, outside the bound check), so it reads row M - 1 (its product is zero)
+            sa_dw = [
+                (rows[rt] < i32_m).select(rows[rt], i32_m - 1)
+                for rt in range_constexpr(RT)
+            ]
+            # bytes between two steps: one [M] row of the [KB, M] scale
+            sa_step = i32_m * 4
         else:
             sa_dw = [rows[rt] * KB for rt in range_constexpr(RT)]
             sa_step = 4
@@ -194,7 +202,7 @@ def compile_gemm_fp8_1wave(
                 for ni in range_constexpr(NI)
             ]
             a = [
-                load_pair(a_rsrc, a_dw[rt], s * 128, 64, {})
+                load_pair(a_rsrc, a_dw[rt], s * 128, 64, a_kw)
                 for rt in range_constexpr(RT)
             ]
             sa = [

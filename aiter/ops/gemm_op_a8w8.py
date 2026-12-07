@@ -258,6 +258,11 @@ def gemm_a8w8_bpreshuffle_flydsl(
     return Out
 
 
+# The FlyDSL blockscale wrapper's launch of a 1-wave call it has served before
+# (launch_1wave), once that module is imported.
+_flydsl_blockscale_launch_1wave = None
+
+
 def gemm_a8w8_blockscale_flydsl(
     XQ: Tensor,
     WQ: Tensor,
@@ -268,6 +273,14 @@ def gemm_a8w8_blockscale_flydsl(
     isBpreshuffled: bool = False,
 ) -> Tensor:
     # A tuned FlyDSL row must execute FlyDSL, never silently select another backend.
+    global _flydsl_blockscale_launch_1wave
+    launch_1wave = _flydsl_blockscale_launch_1wave
+    # A small-M launch is host bound: a call like one served before skips the
+    # checks below (launch_1wave repeats those the launch depends on).
+    if launch_1wave is not None and launch_1wave(
+        XQ, WQ, x_scale, w_scale, Out, config.get("kernelName"), isBpreshuffled
+    ):
+        return Out
     gfx = get_gfx()
     assert gfx == "gfx950", f"FlyDSL blockscale only supports gfx950, got {gfx}"
     assert Out.dtype in (
@@ -281,9 +294,11 @@ def gemm_a8w8_blockscale_flydsl(
     try:
         from .flydsl.gemm_a8w8_blockscale import (
             is_supported,
+            launch_1wave,
             run_gemm_a8w8_blockscale,
         )
 
+        _flydsl_blockscale_launch_1wave = launch_1wave
         kernel_name = str(config.get("kernelName", ""))
         assert is_supported(XQ, WQ, Out, isBpreshuffled, kernel_name), (
             "Unsupported shape, dtype or device for FlyDSL blockscale: "
@@ -300,6 +315,7 @@ def gemm_a8w8_blockscale_flydsl(
             Out,
             kernel_name,
             isBpreshuffled,
+            checked=True,
         )
     except ImportError as exc:
         # Includes imports deferred until the first kernel compilation/launch.

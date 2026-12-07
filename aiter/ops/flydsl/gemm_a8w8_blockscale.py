@@ -5,6 +5,7 @@
 8-wave kernel and the LDS-free 1-wave kernel for small and medium M."""
 
 import functools
+import os
 
 import torch
 from torch import Tensor
@@ -18,6 +19,26 @@ from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     kernelInstance,
     kernels_by_name,
 )
+from .kernels.tensor_shim import _run_compiled, current_stream_arg
+
+_GFX_OF_DEVICE: dict = {}
+_FP8_STORAGE = (torch.float8_e4m3fn, torch.int8, torch.uint8)
+# (kernel name, N, K, output dtype, device) of the 1-wave launches this process
+# has validated -> (launcher, rows of an m-block, preshuffled B, K / 128,
+# rows of w_scale, largest M the tile takes). launch_1wave serves them.
+_ONE_WAVE_LAUNCHES: dict = {}
+
+
+def _gfx_of(device: torch.device) -> str:
+    """Arch of a CUDA device, kept per device: ``torch.cuda.get_device_properties``
+    costs about 1 us a call, a third of a small 1-wave launch. An AOT replay
+    stands in for any arch, so nothing is kept there."""
+    gfx = _GFX_OF_DEVICE.get(device)
+    if gfx is None:
+        gfx = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+        if os.environ.get("AITER_AOT_REPLAY") != "1":
+            _GFX_OF_DEVICE[device] = gfx
+    return gfx
 
 
 def is_supported(
@@ -43,13 +64,11 @@ def is_supported(
         return False
     if not XQ.is_cuda or WQ.device != XQ.device or Out.device != XQ.device:
         return False
-    fp8_storage = (torch.float8_e4m3fn, torch.int8, torch.uint8)
-    if XQ.dtype not in fp8_storage or WQ.dtype not in fp8_storage:
+    if XQ.dtype not in _FP8_STORAGE or WQ.dtype not in _FP8_STORAGE:
         return False
     if Out.dtype not in (torch.bfloat16, torch.float16):
         return False
-    gfx = torch.cuda.get_device_properties(XQ.device).gcnArchName.split(":", 1)[0]
-    return kernel_fits_shape(ki, M, N, K, gfx)
+    return kernel_fits_shape(ki, M, N, K, _gfx_of(XQ.device))
 
 
 def _prepare_scales(
@@ -111,7 +130,8 @@ def _scales_in_place(
     if x_scale.nelement() != M * KB:
         raise ValueError("x_scale tensor must have the correct number of elements")
     if not preshuffle_b:
-        x_scale = x_scale.reshape(M, KB).contiguous()
+        if not x_scale.is_contiguous():
+            x_scale = x_scale.reshape(M, KB).contiguous()
     elif x_scale.shape == (M, KB) and x_scale.stride() == (1, M):
         # sglang's (M, KB) view of a [KB, M] buffer: the bytes are in place
         pass
@@ -132,6 +152,7 @@ def _compile_gemm(
     device: torch.device,
     out_dtype: torch.dtype = torch.bfloat16,
     w_nt: bool = False,
+    a_nt: bool = False,
 ):
     if out_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("FlyDSL blockscale requires BF16 or FP16 output")
@@ -150,6 +171,7 @@ def _compile_gemm(
             sa_km=ki.preshuffle_b,
             out_bf16=out_dtype == torch.bfloat16,
             w_nt=w_nt,
+            a_nt=a_nt,
         )
     from .kernels.gemm_a8w8_blockscale_8wave import compile_gemm_fp8_8wave
 
@@ -166,6 +188,122 @@ def _compile_gemm(
     return launch
 
 
+def launch_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name, preshuffle_b) -> bool:
+    """Launch a 1-wave tile for a call like one ``run_gemm_a8w8_blockscale``
+    has served: same kernel, N, K, output dtype and device, every tensor in
+    place (contiguous, on the current device). False launches nothing: the
+    caller then takes ``run_gemm_a8w8_blockscale``, which serves or refuses
+    the call with its reason.
+
+    A small-M launch is host bound (2-10 us of device time), so this does one
+    pass of the checks the launch needs for memory safety and nothing else.
+    """
+    x_shape = XQ.shape
+    w_shape = WQ.shape
+    if len(x_shape) != 2 or len(w_shape) != 2:
+        return False
+    M, K = x_shape
+    N = w_shape[0]
+    device = XQ.device
+    known = _ONE_WAVE_LAUNCHES.get((kernel_name, N, K, Out.dtype, device))
+    if known is None:
+        return False
+    launcher, block_rows, preshuffled, KB, w_scale_rows, max_m = known
+    if (
+        preshuffled is not preshuffle_b
+        or w_shape[1] != K
+        or not 0 < M <= max_m
+        or Out.shape != (M, N)
+        or XQ.dtype not in _FP8_STORAGE
+        or WQ.dtype not in _FP8_STORAGE
+        or x_scale.dtype is not torch.float32
+        or w_scale.dtype is not torch.float32
+        or w_scale.shape != (w_scale_rows, KB)
+        or x_scale.nelement() != M * KB
+        or WQ.device != device
+        or Out.device != device
+        or x_scale.device != device
+        or w_scale.device != device
+        or not XQ.is_contiguous()
+        or not WQ.is_contiguous()
+        or not Out.is_contiguous()
+        or not w_scale.is_contiguous()
+        or torch.cuda.current_device() != device.index
+    ):
+        return False
+    if not x_scale.is_contiguous() and not (
+        # sglang's (M, K/128) view of a [K/128, M] buffer
+        preshuffled
+        and x_scale.shape == (M, KB)
+        and x_scale.stride() == (1, M)
+    ):
+        return False
+    _run_compiled(
+        launcher,
+        XQ.data_ptr(),
+        WQ.data_ptr(),
+        x_scale.data_ptr(),
+        w_scale.data_ptr(),
+        Out.data_ptr(),
+        M,
+        (M + block_rows - 1) // block_rows,
+        current_stream_arg(device),
+    )
+    return True
+
+
+def _largest_m(ki, N: int, K: int, gfx: str) -> int:
+    """Largest M ``kernel_fits_shape`` takes for this tile, N and K (it takes
+    every smaller one); 0 when it takes none."""
+    low, high = 0, 2**31
+    while high - low > 1:
+        mid = (low + high) // 2
+        if kernel_fits_shape(ki, mid, N, K, gfx):
+            low = mid
+        else:
+            high = mid
+    return low
+
+
+def _run_1wave(XQ, WQ, x_scale, w_scale, Out, ki, kernel_name) -> Tensor:
+    """Launch a 1-wave tile; the caller is on XQ's device."""
+    M, K = XQ.shape
+    N = WQ.shape[0]
+    sa, sb = _scales_in_place(x_scale, w_scale, M, N, K, ki.preshuffle_b)
+    xq, wq = XQ.contiguous(), WQ.contiguous()
+    out_contiguous = Out.contiguous()
+    n_mb = (M + 16 * ki.rt - 1) // (16 * ki.rt)
+    # Non-temporal loads of an operand the grid reads once (B with one
+    # m-block, A with one column block) are left off: measured on MI355X they
+    # are neutral for a 15 MB weight and 18% slower for a 51 MB one at M <= 16.
+    w_nt = a_nt = False
+    launcher = _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, w_nt, a_nt)
+    _run_compiled(
+        launcher,
+        xq.data_ptr(),
+        wq.data_ptr(),
+        sa.data_ptr(),
+        sb.data_ptr(),
+        out_contiguous.data_ptr(),
+        M,
+        n_mb,
+        current_stream_arg(XQ.device),
+    )
+    if out_contiguous is not Out:
+        Out.copy_(out_contiguous)
+    # An AOT replay stands in for any arch: it keeps nothing.
+    if os.environ.get("AITER_AOT_REPLAY") != "1":
+        _ONE_WAVE_LAUNCHES[kernel_name, N, K, Out.dtype, XQ.device] = (
+            launcher,
+            16 * ki.rt,
+            ki.preshuffle_b,
+            K // 128,
+            (N + 127) // 128,
+            _largest_m(ki, N, K, _gfx_of(XQ.device)),
+        )
+    return Out
+
+
 def run_gemm_a8w8_blockscale(
     XQ: Tensor,
     WQ: Tensor,
@@ -174,49 +312,38 @@ def run_gemm_a8w8_blockscale(
     Out: Tensor,
     kernel_name: str,
     preshuffle_b: bool = False,
+    *,
+    checked: bool = False,
 ) -> Tensor:
     """Run the named candidate into ``Out``; never silently benchmark a fallback.
 
     Plain B: XQ[M,K], WQ[N,K], row-major x_scale[M,K/128].
     Preshuffled B: shuffle_weight(WQ, (16,16)) and column-major x_scale.
     Both use w_scale[ceil(N/128),K/128] and BF16/FP16 output on gfx950.
+    ``checked``: the caller has asserted ``is_supported`` for this call (the
+    check runs here again when asserts are compiled out).
     """
     ki = kernels_by_name.get(kernel_name)
     if ki is None:
         raise ValueError(f"Unknown FlyDSL blockscale kernel: {kernel_name!r}")
     if ki.preshuffle_b != preshuffle_b:
         raise ValueError("FlyDSL blockscale kernelName does not match the B layout")
-    if not is_supported(XQ, WQ, Out, preshuffle_b, kernel_name):
+    if not (checked and __debug__) and not is_supported(
+        XQ, WQ, Out, preshuffle_b, kernel_name
+    ):
         raise ValueError("Unsupported gfx, shape or dtype for FlyDSL blockscale")
     if x_scale.device != XQ.device or w_scale.device != XQ.device:
         raise ValueError("FlyDSL blockscale scales must be on the input device")
 
-    from .kernels.tensor_shim import _run_compiled, current_stream_arg
-
     M, K = XQ.shape
     N = WQ.shape[0]
     if ki.waves == 1:
-        with torch.cuda.device(XQ.device):
-            sa, sb = _scales_in_place(x_scale, w_scale, M, N, K, preshuffle_b)
-            xq, wq = XQ.contiguous(), WQ.contiguous()
-            out_contiguous = Out.contiguous()
-            n_mb = (M + 16 * ki.rt - 1) // (16 * ki.rt)
-            # One m-block reads every B byte once: load it non-temporally.
-            w_nt = n_mb == 1
-            _run_compiled(
-                _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, w_nt),
-                xq.data_ptr(),
-                wq.data_ptr(),
-                sa.data_ptr(),
-                sb.data_ptr(),
-                out_contiguous.data_ptr(),
-                M,
-                n_mb,
-                current_stream_arg(XQ.device),
-            )
-            if out_contiguous is not Out:
-                Out.copy_(out_contiguous)
-        return Out
+        # The device context is entered only when the input is not on the
+        # current device; launch_1wave serves the calls after this one.
+        if torch.cuda.current_device() != XQ.device.index:
+            with torch.cuda.device(XQ.device):
+                return _run_1wave(XQ, WQ, x_scale, w_scale, Out, ki, kernel_name)
+        return _run_1wave(XQ, WQ, x_scale, w_scale, Out, ki, kernel_name)
     with torch.cuda.device(XQ.device):
         sa, sb = _prepare_scales(x_scale, w_scale, M, N, K, preshuffle_b)
         out_contiguous = Out.contiguous()

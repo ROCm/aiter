@@ -227,7 +227,7 @@ def test_gemm(
         # (every fitting tile is checked, the fastest one is reported).
         if get_gfx() == "gfx950":
             from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
-                kernel_fits_shape,
+                kernel_is_candidate,
                 kernels_list,
             )
 
@@ -235,7 +235,7 @@ def test_gemm(
             err_1w = 0.0
             for flydsl_kernel in kernels_list.values():
                 if flydsl_kernel.preshuffle_b != ck_preshuffle or not (
-                    kernel_fits_shape(flydsl_kernel, m, n, k, get_gfx())
+                    kernel_is_candidate(flydsl_kernel, m, n, k, get_gfx())
                 ):
                     continue
                 tile = f"{16 * flydsl_kernel.rt}x{16 * flydsl_kernel.ni}"
