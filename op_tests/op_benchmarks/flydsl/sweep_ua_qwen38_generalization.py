@@ -1,0 +1,496 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Generalization sweep: head-256 FP8 unified attention, FlyDSL vs Gluon.
+
+Tests whether the speedups measured by bench_ua_qwen38.py on 5 scenarios hold across
+head configs, page sizes and scenario families, and records the data needed to
+retune the router's low-occupancy rule and the split-KV heuristic. Per point:
+FlyDSL correctness vs the bench's fp32 reference, FlyDSL and Gluon timed interleaved
+in one process, the router's auto decision, the heuristic split count and, for
+extend points, FlyDSL timed at forced split counts (monkeypatching
+``_packed_kv_splits``; no source edit). One job = one (config, page) pair:
+
+    ENABLE_CK=0 FLYDSL_RUNTIME_ENABLE_CACHE=0 python3 <this> --configs h24k4 --pages 64 --out /tmp/x.csv
+    <this> --dry-run                 # list points, no GPU
+    <this> --merge <outdir>          # concatenate CSVs, write all.csv + summary.md
+"""
+
+import argparse
+import csv
+import glob
+import math
+import os
+import statistics
+import sys
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(HERE))))
+sys.path.insert(0, HERE)
+
+# name -> (Hq, Hkv)
+CONFIGS = {
+    "h24k4": (24, 4),
+    "h12k2": (12, 2),
+    "h6k1": (6, 1),
+    "h3k1": (3, 1),
+    "h16k1": (16, 1),
+    "h8k1": (8, 1),
+    "h8k2": (8, 2),
+}
+PAGES = (16, 64)
+D = 256
+SCALE = 0.0625
+MAX_CTX = 131072  # FlyDSL _MAX_KV_TILES (2048) * 64-token tiles
+BLOCK_M = 128  # router/kernel packed-BN64 query-row tile
+FORCED_SPLITS = (1, 2, 4, 8, 16)
+FAMILIES_WITH_ORACLE = ("extend", "vextend")
+
+
+def build_points():
+    """[(family, scenario, query_lens, kv_lens)] before the context cap."""
+    pts = []
+    for n in (512, 1000, 2048, 3000, 5000, 12000, 48000):
+        pts.append(("prefill", f"prefill_{n}", [n], [n]))
+    for q in (512, 2048, 4096, 16384):
+        for c in (3000, 12000, 48000, 100000):
+            pts.append(("extend", f"extend_{q}_on_{c}", [q], [c + q]))
+    pts.append(("vprefill", "vprefill_1k3k5k12k", [1000, 3000, 5000, 12000],
+                [1000, 3000, 5000, 12000]))  # fmt: skip
+    pts.append(("vprefill", "vprefill_8x512_16384", [512] * 8 + [16384],
+                [512] * 8 + [16384]))  # fmt: skip
+    ctxs = [3000, 12000, 48000, 100000]
+    pts.append(("vextend", "vextend_2048x4_on_3k12k48k100k", [2048] * 4,
+                [c + 2048 for c in ctxs]))  # fmt: skip
+    ql, cs = [512, 4096, 1000], [12000, 60000, 5000]
+    pts.append(("vextend", "vextend_512_4096_1000_on_12k60k5k", ql,
+                [c + q for c, q in zip(cs, ql)]))  # fmt: skip
+    pts.append(("mixed", "mixed_2k_on_64k_32dec_32k", [2048] + [1] * 32,
+                [65536 + 2048] + [32768] * 32))  # fmt: skip
+    return pts
+
+
+def select_points(smoke):
+    keep, skipped = [], []
+    for p in build_points():
+        (skipped if max(p[3]) > MAX_CTX else keep).append(p)
+    if smoke:
+        keep = [p for p in keep if p[1] in ("prefill_512", "extend_512_on_3000")]
+    return keep, skipped
+
+
+COLUMNS = [
+    "config", "Hq", "Hkv", "G", "page", "family", "scenario", "query_lens", "kv_lens",
+    "total_q", "max_kv", "hkv_qblocks", "wgs_slots", "heur_splits",
+    "fly_status", "decline_reason", "fly_med_us", "fly_min_us", "fly_err", "fly_correct",
+    "gl_status", "gl_med_us", "gl_min_us", "gl_err", "gl_correct", "speedup_med",
+    "auto_pick", "auto_reason",
+] + [f"s{s}_{m}" for s in FORCED_SPLITS for m in ("med_us", "min_us", "ok")]  # fmt: skip
+
+
+def fmt_lens(xs):
+    if len(xs) > 1 and len(set(xs)) == 1:
+        return f"{xs[0]}*{len(xs)}"
+    if len(xs) > 6 and len(set(xs[1:])) == 1:
+        return f"{xs[0]},{xs[1]}*{len(xs) - 1}"
+    return ",".join(str(x) for x in xs)
+
+
+def time_us(fn):
+    import torch
+
+    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    s.record()
+    fn()
+    e.record()
+    e.synchronize()
+    return s.elapsed_time(e) * 1000.0
+
+
+def interleaved(variants, cases, rounds, warmup):
+    """variants: {name: fn(case)}. Round-robin A,B,A,B...; rotate buffer sets per round."""
+    import torch
+
+    for _ in range(warmup):
+        for fn in variants.values():
+            fn(cases[0])
+    torch.cuda.synchronize()
+    ts = {n: [] for n in variants}
+    for r in range(rounds):
+        c = cases[r % len(cases)]
+        for n, fn in variants.items():
+            ts[n].append(time_us(lambda fn=fn, c=c: fn(c)))
+    return {n: (statistics.median(t), min(t)) for n, t in ts.items()}
+
+
+def run_point(cfg, page, pt, args, K, B):
+    import torch
+
+    from aiter.ops.unified_attention import _flydsl_auto_worthwhile
+
+    family, sc, ql, kl = pt
+    hq, hkv = CONFIGS[cfg]
+    g = hq // hkv
+    row = dict.fromkeys(COLUMNS, "")
+    total_q = sum(ql)
+    num_wgs = hkv * -(-total_q // (BLOCK_M // g))
+    row.update(config=cfg, Hq=hq, Hkv=hkv, G=g, page=page, family=family, scenario=sc,
+               query_lens=fmt_lens(ql), kv_lens=fmt_lens(kl), total_q=total_q,
+               max_kv=max(kl), hkv_qblocks=num_wgs)  # fmt: skip
+
+    case = B.make_case(ql, kl, hq, hkv, D, page)
+    dev = case["q"].device
+    slots = 2 * K._num_cu(
+        dev
+    )  # D256: 2 resident WGs per CU, as in flydsl_unified_attention
+    row["wgs_slots"] = slots
+    heur = K._packed_kv_splits(num_wgs, max(kl), slots) if max(ql) > 1 else 1
+    row["heur_splits"] = heur
+
+    def fly(c):
+        return B.call_ua(c, "flydsl", ql, kl, SCALE)
+
+    def gluon(c):
+        return B.call_ua(c, "gluon", ql, kl, SCALE)
+
+    # FlyDSL gate / decline
+    fly_ok = True
+    try:
+        fly(case)
+        torch.cuda.synchronize()
+    except RuntimeError as e:
+        if "does not support this configuration" not in str(e):
+            raise
+        fly_ok = False
+        row["fly_status"] = "declined"
+        row["decline_reason"] = B.flydsl_decline_reason(case, ql, kl, SCALE)
+    if fly_ok:
+        row["fly_status"] = "ok"
+
+    # Router decision: _flydsl_auto_worthwhile is a pure host function, called as-is
+    # (causal prefill/extend, max_seqlen_q > 1, so the decode shortcut never applies).
+    k, _ = B.kv_views(case)
+    worthwhile = _flydsl_auto_worthwhile(case["q"], k, True, max(ql), case["seqused_k"])
+    if not worthwhile:
+        row["auto_pick"], row["auto_reason"] = (
+            "gluon",
+            "router pre-check (mixed or occupancy)",
+        )
+    elif not fly_ok:
+        row["auto_pick"], row["auto_reason"] = "gluon", "flydsl declined"
+    else:
+        row["auto_pick"], row["auto_reason"] = "flydsl", "router pre-check passed"
+
+    ref = None
+    if args.check:
+        ref = B.reference(case, ql, kl, SCALE)
+        atol = B.FP8_REL_ERR * ref.abs().max().item()
+
+    def check(fn, c, prefix):
+        c["out"].fill_(float("nan"))
+        fn(c)
+        torch.cuda.synchronize()
+        err = (c["out"].float() - ref).abs().max().item()
+        row[f"{prefix}_err"] = f"{err:.6g}"
+        row[f"{prefix}_correct"] = bool(err <= atol)  # NaN compares False
+
+    # Gluon runs everywhere (including declined/mixed points).
+    gl_ok = True
+    try:
+        if ref is not None:
+            check(gluon, case, "gl")
+        else:
+            gluon(case)
+        row["gl_status"] = "ok"
+    except Exception as e:  # noqa: BLE001
+        gl_ok = False
+        row["gl_status"] = f"error: {type(e).__name__}: {str(e)[:150]}"
+
+    # Forced-split variants (extend only). Patching the module global works because
+    # flydsl_unified_attention resolves _packed_kv_splits at call time.
+    orig_splits = K._packed_kv_splits
+    forced = []
+    if fly_ok and family in FAMILIES_WITH_ORACLE:
+        tiles = -(-max(kl) // 64)
+        forced = [s for s in FORCED_SPLITS if tiles / s >= 1]
+
+    def fly_forced(s):
+        def fn(c):
+            K._packed_kv_splits = lambda *a, **kw: s
+            try:
+                return fly(c)
+            finally:
+                K._packed_kv_splits = orig_splits
+
+        return fn
+
+    try:
+        if fly_ok and ref is not None:
+            check(fly, case, "fly")
+        for s in forced:
+            if ref is not None:
+                case["out"].fill_(float("nan"))
+                fly_forced(s)(case)
+                torch.cuda.synchronize()
+                err = (case["out"].float() - ref).abs().max().item()
+                row[f"s{s}_ok"] = bool(err <= atol)
+        ref = None  # free the fp32 reference before timing
+        variants = {}
+        if gl_ok:
+            variants["gl"] = gluon
+        if fly_ok:
+            variants["fly"] = fly
+            for s in forced:
+                variants[f"s{s}"] = fly_forced(s)
+        if variants:
+            case_bytes = sum(
+                t.nbytes for t in case.values() if isinstance(t, torch.Tensor)
+            )
+            n_rot = max(
+                1, min(args.max_rotate, math.ceil(args.rotate_mb * 2**20 / case_bytes))
+            )
+            cases = [case] + [B.clone_case(case) for _ in range(n_rot - 1)]
+            res = interleaved(variants, cases, args.rounds, args.warmup)
+            if "fly" in res:
+                row["fly_med_us"], row["fly_min_us"] = (f"{x:.2f}" for x in res["fly"])
+            if "gl" in res:
+                row["gl_med_us"], row["gl_min_us"] = (f"{x:.2f}" for x in res["gl"])
+            if "fly" in res and "gl" in res:
+                row["speedup_med"] = f"{res['gl'][0] / res['fly'][0]:.3f}"
+            for s in forced:
+                row[f"s{s}_med_us"], row[f"s{s}_min_us"] = (
+                    f"{x:.2f}" for x in res[f"s{s}"]
+                )
+    finally:
+        K._packed_kv_splits = orig_splits
+    return row
+
+
+def run_job(args):
+    import bench_ua_qwen38 as B
+    import torch
+
+    import aiter.ops.flydsl.unified_attention_kernels as K
+
+    cfgs = list(CONFIGS) if args.configs == "all" else args.configs.split(",")
+    pages = (
+        list(PAGES) if args.pages == "all" else [int(p) for p in args.pages.split(",")]
+    )
+    pts, skipped = select_points(args.smoke)
+    for p in skipped:
+        print(f"SKIP {p[1]}: max kv {max(p[3])} > {MAX_CTX}", flush=True)
+    if args.smoke:
+        cfgs = cfgs[:1]
+        pages = pages[:1]
+    rows = []
+    for cfg in cfgs:
+        for page in pages:
+            for pt in pts:
+                try:
+                    row = run_point(cfg, page, pt, args, K, B)
+                except Exception as e:  # noqa: BLE001
+                    traceback.print_exc()
+                    hq, hkv = CONFIGS[cfg]
+                    row = dict.fromkeys(COLUMNS, "")
+                    row.update(config=cfg, Hq=hq, Hkv=hkv, G=hq // hkv, page=page,
+                               family=pt[0], scenario=pt[1], fly_status="error",
+                               decline_reason=f"{type(e).__name__}: {str(e)[:200]}")  # fmt: skip
+                rows.append(row)
+                print(
+                    f"{cfg} p{page} {pt[1]}: fly={row['fly_status']} "
+                    f"fly={row['fly_med_us']} gl={row['gl_med_us']} "
+                    f"x={row['speedup_med']} ok={row['fly_correct']} "
+                    f"auto={row['auto_pick']} {row['decline_reason']}",
+                    flush=True,
+                )
+                with open(args.out, "w", newline="") as f:
+                    w = csv.DictWriter(f, COLUMNS)
+                    w.writeheader()
+                    w.writerows(rows)
+                torch.cuda.empty_cache()
+
+
+def dry_run(args):
+    cfgs = list(CONFIGS) if args.configs == "all" else args.configs.split(",")
+    pages = (
+        list(PAGES) if args.pages == "all" else [int(p) for p in args.pages.split(",")]
+    )
+    pts, skipped = select_points(args.smoke)
+    if args.smoke:
+        cfgs, pages = cfgs[:1], pages[:1]
+    for cfg in cfgs:
+        hq, hkv = CONFIGS[cfg]
+        for page in pages:
+            print(
+                f"== {cfg} (Hq={hq} Hkv={hkv} G={hq // hkv}) page={page}: {len(pts)} points"
+            )
+            for fam, sc, ql, kl in pts:
+                orc = " +split-oracle" if fam in FAMILIES_WITH_ORACLE else ""
+                print(f"  {fam:9s} {sc}: q={fmt_lens(ql)} kv={fmt_lens(kl)}{orc}")
+    for p in skipped:
+        print(f"SKIPPED (max kv {max(p[3])} > {MAX_CTX}): {p[1]}")
+
+
+def f(x):
+    return float(x) if x not in ("", None) else None
+
+
+def merge(outdir):
+    rows = []
+    for path in sorted(glob.glob(os.path.join(outdir, "*.csv"))):
+        if os.path.basename(path) == "all.csv":
+            continue
+        with open(path) as fh:
+            rows += list(csv.DictReader(fh))
+    with open(os.path.join(outdir, "all.csv"), "w", newline="") as fh:
+        w = csv.DictWriter(fh, COLUMNS)
+        w.writeheader()
+        w.writerows(rows)
+
+    def key(r):
+        return f"{r['config']} p{r['page']} {r['scenario']}"
+
+    out = [f"# UA head-256 generalization sweep\n\n{len(rows)} points from {outdir}\n"]
+    timed = [r for r in rows if f(r["speedup_med"]) is not None]
+
+    out.append("\n## Speedup (Gluon/FlyDSL, median) per config and page\n")
+    out.append("| config | page | n | min | median | max |\n|---|---|---|---|---|---|")
+    for cfg in CONFIGS:
+        for page in PAGES:
+            xs = [f(r["speedup_med"]) for r in timed
+                  if r["config"] == cfg and int(r["page"]) == page]  # fmt: skip
+            if xs:
+                out.append(f"| {cfg} | {page} | {len(xs)} | {min(xs):.2f} | "
+                           f"{statistics.median(xs):.2f} | {max(xs):.2f} |")  # fmt: skip
+
+    low = [r for r in timed if f(r["speedup_med"]) < 1.05]
+    out.append(f"\n## Points with Gluon/FlyDSL < 1.05 ({len(low)})\n")
+    out.append("| point | speedup | auto | Hkv*qblocks |\n|---|---|---|---|")
+    for r in sorted(low, key=lambda r: f(r["speedup_med"])):
+        out.append(
+            f"| {key(r)} | {f(r['speedup_med']):.3f} | {r['auto_pick']} | {r['hkv_qblocks']} |"
+        )
+
+    bad = [r for r in rows if r["fly_correct"] == "False" or r["gl_correct"] == "False"
+           or any(r[f"s{s}_ok"] == "False" for s in FORCED_SPLITS)]  # fmt: skip
+    out.append(f"\n## Correctness failures ({len(bad)})\n")
+    for r in bad:
+        forced_bad = [s for s in FORCED_SPLITS if r[f"s{s}_ok"] == "False"]
+        out.append(f"- {key(r)}: fly_correct={r['fly_correct']} (err {r['fly_err']}), "
+                   f"gluon_correct={r['gl_correct']} (err {r['gl_err']}), forced-split bad={forced_bad}")  # fmt: skip
+
+    errs = [
+        r
+        for r in rows
+        if r["fly_status"] == "error" or r["gl_status"].startswith("error")
+    ]
+    out.append(f"\n## Errors ({len(errs)})\n")
+    for r in errs:
+        out.append(
+            f"- {key(r)}: fly={r['fly_status']} {r['decline_reason']}; gluon={r['gl_status']}"
+        )
+
+    declined = [r for r in rows if r["fly_status"] == "declined"]
+    out.append(f"\n## FlyDSL declines ({len(declined)})\n")
+    for r in declined:
+        out.append(f"- {key(r)}: {r['decline_reason']} (gluon {r['gl_med_us']} us)")
+
+    # Split oracle: heuristic pick vs best forced split.
+    out.append("\n## Split-KV oracle (extend points)\n")
+    regs = []
+    for r in rows:
+        if r["family"] not in FAMILIES_WITH_ORACLE or f(r["fly_med_us"]) is None:
+            continue
+        cand = {
+            s: f(r[f"s{s}_med_us"])
+            for s in FORCED_SPLITS
+            if f(r[f"s{s}_med_us"]) is not None
+        }
+        if not cand:
+            continue
+        best_s = min(cand, key=cand.get)
+        heur_us = f(r["fly_med_us"])
+        regs.append((100 * (heur_us / cand[best_s] - 1), r, best_s, cand[best_s]))
+    if regs:
+        vals = sorted(x[0] for x in regs)
+        q = lambda p: vals[min(len(vals) - 1, int(p * len(vals)))]
+        out.append(f"{len(vals)} points. Regret % = heuristic median / best forced median - 1 "
+                   f"(timing noise is included, a negative value is noise). "
+                   f"p50 {q(.5):.1f}, p90 {q(.9):.1f}, max {vals[-1]:.1f}.\n")  # fmt: skip
+        hi = [x for x in regs if x[0] > 5]
+        out.append(f"Points with regret > 5% ({len(hi)}):\n")
+        out.append(
+            "| point | heur splits | heur us | best s | best us | regret % |\n|---|---|---|---|---|---|"
+        )
+        for reg, r, bs, bus in sorted(hi, key=lambda x: -x[0]):
+            out.append(
+                f"| {key(r)} | {r['heur_splits']} | {r['fly_med_us']} | {bs} | {bus:.2f} | {reg:.1f} |"
+            )
+
+    # Router audit.
+    out.append("\n## Router audit\n")
+    wrong_gl = [
+        r for r in timed if r["auto_pick"] == "gluon" and f(r["speedup_med"]) > 1.0
+    ]
+    wrong_fl = [
+        r for r in timed if r["auto_pick"] == "flydsl" and f(r["speedup_med"]) < 1.0
+    ]
+    for title, lst in (("auto picks Gluon but FlyDSL is faster", wrong_gl),
+                       ("auto picks FlyDSL but Gluon is faster", wrong_fl)):  # fmt: skip
+        out.append(f"\n{title} ({len(lst)}):\n")
+        out.append(
+            "| point | Hkv*qblocks | WG threshold (2*CU) | speedup |\n|---|---|---|---|"
+        )
+        for r in sorted(lst, key=lambda r: int(r["hkv_qblocks"])):
+            out.append(
+                f"| {key(r)} | {r['hkv_qblocks']} | {r['wgs_slots']} | {f(r['speedup_med']):.3f} |"
+            )
+    out.append("\n### All timed points by Hkv*qblocks (for crossover fitting)\n")
+    out.append("| Hkv*qblocks | speedup | auto | point |\n|---|---|---|---|")
+    for r in sorted(timed, key=lambda r: int(r["hkv_qblocks"])):
+        out.append(
+            f"| {r['hkv_qblocks']} | {f(r['speedup_med']):.3f} | {r['auto_pick']} | {key(r)} |"
+        )
+
+    path = os.path.join(outdir, "summary.md")
+    with open(path, "w") as fh:
+        fh.write("\n".join(out) + "\n")
+    print(f"wrote {path} and {os.path.join(outdir, 'all.csv')}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument(
+        "--configs", default="all", help=f"comma list of {list(CONFIGS)} or 'all'"
+    )
+    ap.add_argument("--pages", default="all", help="comma list of 16,64 or 'all'")
+    ap.add_argument("--out", default="sweep_ua_qwen38_generalization.csv")
+    ap.add_argument(
+        "--merge", metavar="OUTDIR", help="merge OUTDIR/*.csv and write summary.md"
+    )
+    ap.add_argument("--dry-run", action="store_true", help="list points, no GPU")
+    ap.add_argument(
+        "--smoke", action="store_true", help="2 points, first config/page only"
+    )
+    ap.add_argument("--check", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument(
+        "--rounds", type=int, default=10, help="interleaved timing rounds per backend"
+    )
+    ap.add_argument("--warmup", type=int, default=2)
+    ap.add_argument("--rotate-mb", type=int, default=512)
+    ap.add_argument("--max-rotate", type=int, default=3)
+    args = ap.parse_args()
+    for c in [] if args.configs == "all" else args.configs.split(","):
+        if c not in CONFIGS:
+            ap.error(f"unknown config {c}")
+    if args.merge:
+        merge(args.merge)
+    elif args.dry_run:
+        dry_run(args)
+    else:
+        run_job(args)
+
+
+if __name__ == "__main__":
+    main()
