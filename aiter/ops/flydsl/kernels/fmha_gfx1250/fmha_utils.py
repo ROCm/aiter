@@ -661,6 +661,22 @@ def _ring_drive(
             _keepalive(p)
 
 
+def permute_xor(v, mask, width):
+    """``v`` from lane ``l ^ mask`` within each ``width``-lane group; both are inline
+    constants, so ``v_permlane_xor_b32`` reads no SGPR.
+
+    Not ``fx.shuffle_xor``, which lowers to a ``ds_bpermute_b32`` chain."""
+    return fx.Float32(
+        llvm_dialect.call_intrinsic(
+            T.f32,
+            "llvm.amdgcn.permlane.xor",
+            [_raw(v), _raw(fx.Int32(mask)), _raw(fx.Int32(width))],
+            [],
+            [],
+        )
+    )
+
+
 def _tree_reduce_multi(lists, combine3, combine2):
     """Balanced 3-way tree reduction of num_q_tiles independent lists in lockstep, one result each.
     Critical path ~ceil(log3(N)) vs N-1 for a left-fold, and op3 = nested op2 so the
