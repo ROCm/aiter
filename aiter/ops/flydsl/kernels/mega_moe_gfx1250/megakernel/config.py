@@ -417,6 +417,16 @@ GEMM1_XCC_BY_MTILE = {
     None: 0,
 }
 
+#: The weight TDM loads' temporal hint (the builder's ``tdm_b_th``, gfx12
+#: CPol TH) of (GEMM1, GEMM2), by (hidden, inter). Each expert's weights are
+#: read once a launch (about one m-tile an expert), so streaming them leaves
+#: the cache to the rows. Kimi-K3 SiTUv2, real EP4, 640 tokens per rank, us a
+#: layer, four interleaved pairs: (0, 0) 276.8 -> (1, 1) 274.8; (1, 0) and
+#: (0, 1) alone 276.2.
+WEIGHT_TDM_TH = {
+    (3584, 3072): (1, 1),  # Kimi-K3
+    None: (0, 0),
+}
 
 def _pow2_at_least(n: int, lo: int) -> int:
     p = lo

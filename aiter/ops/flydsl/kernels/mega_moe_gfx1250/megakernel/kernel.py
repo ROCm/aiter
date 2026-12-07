@@ -351,6 +351,9 @@ def make_megakernel(
     from .config import REDUCE_ITEMS
 
     RED_UN = REDUCE_ITEMS.get((H, I), REDUCE_ITEMS[None]) if COMPACT else 1
+    from .config import WEIGHT_TDM_TH
+
+    TH1, TH2 = (int(t) for t in WEIGHT_TDM_TH.get((H, I), WEIGHT_TDM_TH[None]))
     # The reduce reads comb_inp through one resource and i32 offsets while the
     # region fits them, else through a 64-bit base per token.
     RED_B64 = int(int(max_tok_per_rank) * K * int(comb_slot_stride) >= 1 << 31)
@@ -521,7 +524,7 @@ def make_megakernel(
             a_cache_modifier=0,
             c_cache_modifier=SCOPE_DEV,
             **_placed_kw(b_placed1, loc_group1),
-            **common,
+            **dict(common, tdm_b_th=TH1),
         )
         g2_task, block2, g2_name, _, lay2 = build_gemm_a8w4_tdm_task(
             K=I,
@@ -551,7 +554,9 @@ def make_megakernel(
             scatter_cache_policy=SCOPE_SYS,
             defer_ep_wait=DEFER_SC,
             **_placed_kw(b_placed2, loc_group2),
-            **dict(common, lds_soa_load_interleave=int(lds_interleave2)),
+            **dict(
+                common, lds_soa_load_interleave=int(lds_interleave2), tdm_b_th=TH2
+            ),
         )
         if block != 4 * WAVE or block2 != block:
             raise ValueError(f"expected 4-wave GEMM blocks, got {block}/{block2}")
