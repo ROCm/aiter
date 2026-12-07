@@ -2854,6 +2854,24 @@ namespace aiter {
 
         static constexpr int tile_mk = tile_m * tile_k;
         static_assert(tile_mk % warp_size == 0, "tile_mk must be divisible by block_size");
+        // Involutive GF(2) column XOR swizzle over 16B (8-bf16) chunks for CDNA3/CDNA4 LDS:
+        //   tile_k == 64 (128B row): col ^ (((row & 7) ^ ((row >> 3) & 1)) * 8) -> 0 stalls (was 56 CDNA3 / 12 CDNA4)
+        //   tile_k == 32 ( 64B row): col ^ (((row >> 1) & 3) * 8)               -> 0 stalls (was 24 CDNA3 /  4 CDNA4)
+#if defined(__gfx1250__) || defined(__gfx1250_strict__)
+        static constexpr bool use_lds_swz = false;
+#else
+        static constexpr bool use_lds_swz =
+            !res_shuf && !decode_direct_store && (warp_size == 64) && (sizeof(DTYPE_I) == 2) && (tile_k == 64 || tile_k == 32);
+#endif
+        [[maybe_unused]] auto swz_lds_col = [](int row, int col) -> int {
+            if constexpr (tile_k == 64) {
+                return col ^ (((row & 7) ^ ((row >> 3) & 1)) * 8);
+            } else if constexpr (tile_k == 32) {
+                return col ^ (((row >> 1) & 3) * 8);
+            } else {
+                return col;
+            }
+        };
 #if defined(__gfx1250__) || defined(__gfx1250_strict__)
         // ---- gfx1250 x (layer_input) load via TDM: a plain 2D tile ----
         // x lands in LDS as row*tile_k + hidden (exactly what compute_store_tile
@@ -2886,24 +2904,6 @@ namespace aiter {
 #endif
         static constexpr int x_async_load_threads = block_size * x_async_load_vec < tile_mk ? block_size : tile_mk / x_async_load_vec;
         static constexpr int x_load_waitcnt = tile_mk / (x_async_load_threads * x_async_load_vec);
-        // Involutive GF(2) column XOR swizzle over 16B (8-bf16) chunks for CDNA3/CDNA4 LDS:
-        //   tile_k == 64 (128B row): col ^ (((row & 7) ^ ((row >> 3) & 1)) * 8) -> 0 stalls (was 56 CDNA3 / 12 CDNA4)
-        //   tile_k == 32 ( 64B row): col ^ (((row >> 1) & 3) * 8)               -> 0 stalls (was 24 CDNA3 /  4 CDNA4)
-#if defined(__gfx1250__) || defined(__gfx1250_strict__)
-        static constexpr bool use_lds_swz = false;
-#else
-        static constexpr bool use_lds_swz =
-            !res_shuf && !decode_direct_store && (warp_size == 64) && (sizeof(DTYPE_I) == 2) && (tile_k == 64 || tile_k == 32);
-#endif
-        auto swz_lds_col = [](int row, int col) -> int {
-            if constexpr (tile_k == 64) {
-                return col ^ (((row & 7) ^ ((row >> 3) & 1)) * 8);
-            } else if constexpr (tile_k == 32) {
-                return col ^ (((row >> 1) & 3) * 8);
-            } else {
-                return col;
-            }
-        };
         auto lds_load_x_tile = [&](int k, int slot){
             static constexpr int rows_per_load = x_async_load_vec * x_async_load_threads / tile_k;
             static constexpr int threads_per_row = tile_k / x_async_load_vec;
