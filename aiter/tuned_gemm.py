@@ -86,6 +86,34 @@ def get_GEMM_A16W16_config_():
     return gemm_dict
 
 
+@functools.lru_cache(maxsize=1024)
+def _hipblaslt_kernel_name(solidx: int) -> str | None:
+    """The kernel the installed hipBLASLt runs for ``solidx``, or None when it
+    cannot be asked (no extension, no device)."""
+    global extensions_created
+    try:
+        import aiter
+
+        if not extensions_created:
+            hipb_create_extension()
+            extensions_created = True
+        return str(aiter.getHipblasltKernelName(int(solidx)))
+    except Exception:  # noqa: BLE001  a failed query leaves the row as it was
+        return None
+
+
+def _hipblaslt_row_stale(config: dict) -> bool:
+    """Whether a hipBLASLt row names a kernel this hipBLASLt does not run at its
+    solution index. Indices are specific to a hipBLASLt build; a row tuned on
+    another build would run some other kernel at the same index. Rows without a
+    kernel name are not checked."""
+    name = str(config.get("kernelName", "")).strip()
+    if name in ("", "nan", "None") or int(config["solidx"]) < 0:
+        return False
+    installed = _hipblaslt_kernel_name(int(config["solidx"]))
+    return installed is not None and installed != name
+
+
 def is_skinny_default_shape(
     M: int,
     N: int,
@@ -199,6 +227,15 @@ def get_GEMM_A16W16_tuned_config(
                         f"run on {runtime_gfx}; falling back to next candidate."
                     )
                     config = None
+            if config is not None and (
+                config["libtype"] == "hipblaslt" and _hipblaslt_row_stale(config)
+            ):
+                logger.warning(
+                    f"hipBLASLt solution {config['solidx']} of the tuned row for "
+                    f"shape M:{padded_M}, N:{N}, K:{K} runs another kernel on this "
+                    "hipBLASLt build; falling back to next candidate."
+                )
+                config = None
             if config is None:
                 continue
             # OPUS resolves kernel ids for the exact arch, so a borrowed gfx1250
@@ -485,8 +522,11 @@ def _gemm_a16w16(
             preshuffled layout the asm kernels read, not row-major bytes.
         bias: ``[N]``, added to every row, or None.
         otype: output dtype; None is ``A``'s dtype.
-        scale_a, scale_b, scale_c: per-tensor scales of a scaled GEMM (``A``
-            and ``B`` dequant, output); all None for a plain 16-bit GEMM.
+        scale_a, scale_b, scale_c: scales of a scaled GEMM (``A`` and ``B``
+            dequant, output); all None for a plain 16-bit GEMM. ``scale_a`` and
+            ``scale_b`` are per-tensor, or for an fp8 ``A`` per-token (``M``
+            values) and per-channel (``N`` values, any of ``[N]``, ``[N, 1]``,
+            ``[1, N]``), the layout the gradlib tuner times fp8 rows with.
         out: ``[M, N]`` buffer of ``otype``, or one shaped like the result;
             None allocates the result.
 
@@ -526,6 +566,7 @@ def _gemm_a16w16(
         if out is not None:
             return out.view(shape)
         return torch.empty(shape, dtype=otype, device=A.device)
+    scale_a, scale_b = _rowwise_scale_views(scale_a, scale_b, m, n)
     from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
 
     try:
@@ -599,6 +640,27 @@ def _gemm_a16w16(
         bpreshuffle,
     )
     return result
+
+
+def _rowwise_scale_views(
+    scale_a: Tensor | None, scale_b: Tensor | None, m: int, n: int
+) -> tuple[Tensor | None, Tensor | None]:
+    """Per-token ``scale_a`` as ``[m, 1]`` and per-channel ``scale_b`` as
+    ``[1, n]``, the layout hipBLASLt's vector scale mode and
+    ``torch._scaled_mm`` read; a quantizer returns the weight's per-channel
+    scale as ``[n, 1]`` or ``[n]``. Per-tensor scales pass through; at
+    ``m == 1`` the single per-token value goes with a per-channel ``scale_b``
+    as ``[1, 1]``, since the row-wise kernels take both scales as vectors."""
+    per_channel = scale_b is not None and n > 1 and scale_b.numel() == n
+    if (
+        scale_a is not None
+        and scale_a.numel() == m
+        and (m > 1 or (per_channel and scale_a.dim() > 0))
+    ):
+        scale_a = scale_a.reshape(m, 1)
+    if per_channel:
+        scale_b = scale_b.reshape(1, n)
+    return scale_a, scale_b
 
 
 def _result_buffer(
@@ -933,7 +995,7 @@ solMap = {
 
 
 class TunedGemm:
-    """bf16/fp16 with per tensor fp8 quant"""
+    """bf16/fp16, and fp8 with per-tensor or per-token x per-channel scales"""
 
     def __init__(self):
         # self.extensions_created = False
