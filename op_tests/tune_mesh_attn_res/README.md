@@ -1,7 +1,7 @@
 # Checks and A/B timing of the prefill AttnRes mesh epilogue (SILOTIGER-1278), TP8
 
 Driver: `tune_mesh_attn_res.py` (modes `ab`, `planted`, `compile`; the knob search that picked the
-defaults ran outside this PR). `attnres_mesh.py` (the
+defaults ran outside this PR). `aiter/ops/flydsl/attn_res_mesh.py` (the
 `FlyQuickAllReduceAttnRes` facade) and `refens.py` (the 1278 ensemble reference)
 are copied unchanged from `~/work_1278/mesh` (sha1 b7a864c9 / 46578698).
 

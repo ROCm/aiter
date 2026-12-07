@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Fused prefill all-reduce + AttnRes, built from the two FlyDSL ports (ar_2stage_flydsl.py,
+"""Fused prefill all-reduce + AttnRes, built from the two FlyDSL ports (ar_2stage.py,
 ../flydsl_attnres/attn_res_flydsl.py), one launch geometry NWG workgroups x NWAVES waves for both phases.
 Exact: bf16 on the wire, fp32 accumulation in rank order, as aiter cross_device_reduce_2stage.
 
@@ -185,7 +185,12 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from ar_2stage_flydsl import (
+from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import math as fmath
+from flydsl.expr.typing import Int32, ReductionOp, T
+from flydsl.extension.coop.warp.rocdl import warp_reduce
+
+from aiter.ops.flydsl.ar_2stage import (
     AGF_OFF,
     AGF_ROWS,
     AGF_SLOTS,
@@ -232,11 +237,6 @@ from ar_2stage_flydsl import (
     _ld16,
     _st16,
 )
-from flydsl.expr import const_expr, range_constexpr, rocdl
-from flydsl.expr import math as fmath
-from flydsl.expr.typing import Int32, ReductionOp, T
-from flydsl.extension.coop.warp.rocdl import warp_reduce
-
 from aiter.ops.flydsl.kernels import communication_ops_utils as C
 from aiter.ops.flydsl.kernels.comm.transport import (
     _CM_SC0,

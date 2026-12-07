@@ -2,7 +2,7 @@
 
 The kernel is ``MeshAttnResEpilogue``: AttnRes in the epilogue of the FlyDSL INT4
 mesh all-reduce (aiter/ops/flydsl/kernels/comm/quick_allreduce_attn_res.py), driven
-through ``FlyQuickAllReduceAttnRes`` (attnres_mesh.py in this directory).
+through ``FlyQuickAllReduceAttnRes`` (aiter/ops/flydsl/attn_res_mesh.py).
 
 Every compile, check and timing is a TP8 collective, so the backend is eight
 persistent rank processes, spawned once. Rank 0 drives the run
@@ -156,7 +156,7 @@ SRC_FILES = (
     "aiter/ops/flydsl/kernels/comm/transport.py",
     "aiter/ops/flydsl/quick_allreduce.py",
     "aiter/ops/flydsl/allreduce_policy.py",
-    "op_tests/tune_mesh_attn_res/attnres_mesh.py",
+    "aiter/ops/flydsl/attn_res_mesh.py",
     "op_tests/tune_mesh_attn_res/tune_mesh_attn_res.py",
 )
 
@@ -271,9 +271,8 @@ class Worker:
     # -- engines ----------------------------------------------------------
     def _make(self, cfg):
         torch = self.torch
-        from attnres_mesh import FlyQuickAllReduceAttnRes
-
         import aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh as qmesh
+        from aiter.ops.flydsl.attn_res_mesh import FlyQuickAllReduceAttnRes
         from aiter.ops.flydsl.kernels.comm.quick_allreduce_attn_res import (
             MeshAttnResEpilogue,
         )

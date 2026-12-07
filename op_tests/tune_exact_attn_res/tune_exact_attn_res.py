@@ -1,6 +1,6 @@
 """Check and A/B-time the EXACT fused all-reduce + AttnRes read (Kimi-K3 prefill), TP4 or TP8 on one node.
 
-Kernel: fused_ar_attnres_flydsl.py here (FlyDSL port of aiter's 2-stage custom all-reduce, bf16 on the wire, fp32
+Kernel: aiter/ops/flydsl/fused_ar_attn_res_prefill.py (FlyDSL port of aiter's 2-stage custom all-reduce, bf16 on the wire, fp32
 accumulation in rank order, with the AttnRes read fused behind a grid barrier). No quantization anywhere.
 Production baseline (``prodca``): aiter CustomAllreduce.custom_all_reduce (eager copy-in path) + sglang
 attn_res_hip(addend=ar, prefix_out=pout).
@@ -103,9 +103,9 @@ KNOBS = GEOM + (
     "p2d",
 )
 SRC_FILES = (
-    "fused_ar_attnres_flydsl.py",
-    "ar_2stage_flydsl.py",
-    "tune_exact_attn_res.py",
+    "aiter/ops/flydsl/fused_ar_attn_res_prefill.py",
+    "aiter/ops/flydsl/ar_2stage.py",
+    "op_tests/tune_exact_attn_res/tune_exact_attn_res.py",
 )
 CUS = 256
 
@@ -131,7 +131,7 @@ def eff_wpe(cfg):
 def src_id():
     h = hashlib.sha1()
     for f in SRC_FILES:
-        with open(os.path.join(HERE, f), "rb") as fh:
+        with open(os.path.join(TREE, f), "rb") as fh:
             h.update(f.encode() + b"\0" + fh.read())
     return h.hexdigest()[:16]
 
@@ -180,9 +180,8 @@ class Worker:
         self.def_ref = {}  # rank 0: prob -> (out hash, pout hash) of the fused default
         self.isa_dir = os.environ.get("FLYDSL_DUMP_DIR", "")
         sys.path.insert(0, HERE)
-        from fused_ar_attnres_flydsl import FusedARAttnRes
-
         from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+        from aiter.ops.flydsl.fused_ar_attn_res_prefill import FusedARAttnRes
 
         self.maxM = maxM
         self.fz = FusedARAttnRes(self.group, self.dev, rank, maxM * H, world=WORLD)
@@ -333,7 +332,7 @@ class Worker:
             not knobs.get("own") or dm == 1
         ), "own: light sync on the uncached data heap (data_mem=1)"
         if dm not in self.fzs:  # collective: every rank builds it on the same call
-            from fused_ar_attnres_flydsl import FusedARAttnRes
+            from aiter.ops.flydsl.fused_ar_attn_res_prefill import FusedARAttnRes
 
             self.fzs[dm] = FusedARAttnRes(
                 self.group,
@@ -675,7 +674,7 @@ class Worker:
     def tsdump(self, key, prob, inner):
         """ts diagnostic: warm replays, then one call with the stamp region zeroed; returns [nwg][TS_EV] stamps"""
         torch = self.torch
-        from ar_2stage_flydsl import TS_EV, TS_OFF
+        from aiter.ops.flydsl.ar_2stage import TS_EV, TS_OFF
 
         _g1, gI, _n = self._graphs(key, tuple(prob), max(inner, 1))
         for _ in range(3):
