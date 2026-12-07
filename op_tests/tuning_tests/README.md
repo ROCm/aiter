@@ -28,6 +28,7 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_fmoe_candidate_snapshot.py` | 1 | Yes (no kernel timing) | Reads the real GPU architecture and compares candidates against the matching architecture entry in a snapshot taken on the refactor-branch commit that adds the test (`AITER_FMOE_CANDIDATE_SNAPSHOT`). Record each entry on a node of that architecture; skipped without the snapshot. |
 | `test_fmoe_task_record.py` | 1 | No | The snapshot's task record on hand-made tasks: a different tolerance, compare function, kernel function or kwargs gives a different record; guarded ops by the op they wrap; `MOVED` renames only a function's location |
 | `test_tune_pipeline.py` | 2 | Yes | End-to-end: run each tuner on small shapes (mp=1 + mp=default), verify output CSV; `--compare --update_improved`; `AITER_ONLINE_TUNE` e2e |
+| `test_acceptance.py` | 1 | No | `aiter.utility.acceptance`: per-element bound on emulated split-K GEMM and fused-MoE stage 2 kernels (correct kernels accepted, localized faults, scale errors, NaN and inf rejected), the case that the #7091 stage-2 caps miss, the per-dtype `u_out` table |
 | `test_asm_splitk_guard.py` | 1 | No | `GemmTuner.asm_gemm_all_solutions` SplitK semaphore grid guard |
 | `test_run_config.py` | 2 | Yes | Run --run_config on ALL existing tuned CSVs (configs + model_configs) |
 

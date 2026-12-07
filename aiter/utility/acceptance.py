@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""One acceptance rule for a tuned candidate: a bound on every output element.
+
+A tuner calls ``accept(out, ref, mag, u_out=..., acc=...)`` and gets back
+``(passed, max_z, reason)``. No tuner calls it yet.
+
+The bound for element i is ``b_i = u_out*|ref_i| + acc*mag_i + 2**-24*max|ref|``.
+The unit of ``b_i`` is the unit of the output element. It is an absolute error,
+not a fraction of the tensor. The error is ``e_i = out_i - ref_i`` and
+``z_i = |e_i| / b_i``.
+
+The terms of the bound:
+
+* ``ref`` is the reference in fp32 before its last rounding. It must not be
+  rounded to the output dtype first. A reference that is already rounded needs
+  ``2*u_out``. A reference that sums in fp32 has its own error, so give it
+  ``2*acc``. A reference that sums in fp64 needs no extra term.
+* ``mag`` is the same reference run on the absolute values of its inputs. For a
+  GEMM it is ``|A| @ |B|.T``. For stage 2 of fused MoE it is ``sum(|w|*|y|)``.
+* ``u_out`` is the largest relative half ulp of the output dtype. ``U_OUT``
+  holds it per dtype. It is ``2**-(mantissa bits + 1)``.
+* ``acc`` is the accumulation error of the recipe. The caller passes it as a
+  relative number. ``accumulation_error`` builds it from the accumulation depth.
+* The last term is a floor. It keeps the bound above zero for a zero ref.
+
+A candidate is accepted when all three checks hold:
+
+1. Every element of ``out`` and ``ref`` is finite. NaN and inf reject at once.
+2. ``max z <= 1``. No element may exceed its bound.
+3. ``|sum(e*ref) / sum(ref*ref)| <= slope_cap``. This finds a scale error that
+   stays inside every per-element bound. The default cap is ``1e-3``. A tiny
+   output has a noisy slope, so the default cap is never below
+   ``4*u_out/sqrt(numel)``. At 32 elements and bf16 that is ``2.8e-3``. Above
+   about 250 elements the cap is ``1e-3``.
+
+The RMS of z is reported by ``bound_stats`` and is not a check.
+
+How a caller passes depth and magnitude, for a GEMM with an fp32 accumulator,
+bf16 output, and split-K partials rounded to bf16 in ``n`` steps::
+
+    ref = a.float() @ b.float().T
+    mag = a.float().abs() @ b.float().abs().T
+    acc = accumulation_error(k, bf16_roundings=n)
+    passed, max_z, reason = accept(out, ref, mag, u_out=U_OUT[torch.bfloat16], acc=acc)
+
+For stage 2 with a bf16 atomic add over ``topk`` routes, pass
+``bf16_roundings=2 * topk``.
+
+Quantized stage 1 outputs keep their own check (half a step of the block scale).
+"""
+
+import math
+from typing import NamedTuple
+
+import torch
+
+FLOOR = 2.0**-24
+SLOPE_CAP = 1e-3
+SLOPE_NOISE = 4.0
+_ACC_FP32_ULP = 2.0**-24
+_ACC_BF16_ULP = 2.0**-8
+
+# 2**-(mantissa bits + 1) for each output dtype. Names that this torch lacks are skipped.
+_U_OUT_BY_NAME = {
+    "float32": 2.0**-24,
+    "float16": 2.0**-11,
+    "bfloat16": 2.0**-8,
+    "float8_e4m3fn": 2.0**-4,
+    "float8_e4m3fnuz": 2.0**-4,
+    "float8_e5m2": 2.0**-3,
+    "float8_e5m2fnuz": 2.0**-3,
+    "float4_e2m1fn_x2": 2.0**-2,
+}
+U_OUT = {getattr(torch, n): u for n, u in _U_OUT_BY_NAME.items() if hasattr(torch, n)}
+
+
+class Verdict(NamedTuple):
+    passed: bool
+    max_z: float
+    reason: str  # "ok", "nonfinite", "bound" or "slope"
+
+
+class BoundStats(NamedTuple):
+    max_z: float
+    rms_z: float
+    slope: float
+
+
+def u_out_for(dtype) -> float:
+    if dtype not in U_OUT:
+        raise ValueError(f"no u_out for dtype {dtype}; pass u_out as a number")
+    return U_OUT[dtype]
+
+
+def accumulation_error(depth: int, bf16_roundings: int = 0) -> float:
+    """Relative accumulation error: depth * 2**-24 for the fp32 accumulator,
+    plus 2**-8 for each rounding of a partial or a sum to bf16."""
+    return depth * _ACC_FP32_ULP + bf16_roundings * _ACC_BF16_ULP
+
+
+def element_bound(ref, mag, u_out: float, acc: float):
+    ref = ref.float()
+    return u_out * ref.abs() + acc * mag.float() + FLOOR * ref.abs().amax()
+
+
+def bound_stats(out, ref, mag, u_out: float, acc: float) -> BoundStats:
+    """max z, RMS of z and the slope of the error on the reference.
+
+    Call ``accept`` first for a verdict: this function does not look for NaN.
+    """
+    if not (out.shape == ref.shape == mag.shape):
+        raise ValueError(f"shape mismatch: {out.shape}, {ref.shape}, {mag.shape}")
+    ref = ref.float()
+    err = out.float() - ref
+    bound = element_bound(ref, mag, u_out, acc).clamp_min(
+        torch.finfo(torch.float32).tiny
+    )
+    z = err.abs() / bound
+    energy = (ref * ref).sum(dtype=torch.float64).item()
+    slope = (err * ref).sum(dtype=torch.float64).item() / energy if energy else 0.0
+    return BoundStats(z.amax().item(), z.square().mean().sqrt().item(), slope)
+
+
+def default_slope_cap(u_out: float, numel: int) -> float:
+    return max(SLOPE_CAP, SLOPE_NOISE * u_out / math.sqrt(max(numel, 1)))
+
+
+def accept(
+    out, ref, mag, *, u_out: float, acc: float, slope_cap: float | None = None
+) -> Verdict:
+    """Accept or reject ``out`` against the bound. NaN and inf are a verdict, not an error."""
+    out, ref, mag = out.float(), ref.float(), mag.float()
+    if not all(torch.isfinite(t).all() for t in (out, ref, mag)):
+        return Verdict(False, float("inf"), "nonfinite")
+    stats = bound_stats(out, ref, mag, u_out, acc)
+    if not stats.max_z <= 1.0:
+        return Verdict(False, stats.max_z, "bound")
+    if slope_cap is None:
+        slope_cap = default_slope_cap(u_out, ref.numel())
+    if abs(stats.slope) > slope_cap:
+        return Verdict(False, stats.max_z, "slope")
+    return Verdict(True, stats.max_z, "ok")
