@@ -9,7 +9,8 @@ One public entry per KV layout: the name carries the layout (the model version t
 introduced it) and the tensors' dtypes carry the precision, so a new precision of a
 layout is a new dtype case, not a new entry.
 
-* :func:`mla_sparse_prefill`     -- unscaled rows (bf16): opus.
+* :func:`mla_sparse_prefill`     -- unscaled rows (bf16): opus; on gfx1250 with
+  ``AITER_FLYDSL_SPARSE_ATTN=1``, FlyDSL for 64 heads (:mod:`aiter.ops.flydsl.sparse_attn_bf16`).
 * :func:`mla_sparse_prefill_v4`  -- v4: NoPE with its E8M0 scales in the row, plus bf16
   RoPE (NoPE fp8): asm on gfx1250 with H == 128 (opus if it declines), else opus.
 * :func:`mla_sparse_prefill_v41` -- v4.1: rows with separate ``[*, 16]`` E8M0 scales
@@ -411,6 +412,29 @@ def _opus_sparse_prefill(
             f"out shape/dtype mismatch: got shape={tuple(out.shape)} dtype={out.dtype}, "
             f"expected shape={tuple(q.shape)} dtype={q.dtype}"
         )
+
+    # AITER_FLYDSL_SPARSE_ATTN=1 on gfx1250: the FlyDSL kernel of this contract
+    # (64 heads, contiguous sources, contiguous out); opus otherwise.
+    if gfx == "gfx1250" and out.is_contiguous():
+        from .flydsl.sparse_attn_bf16 import (
+            flydsl_sparse_attn_bf16,
+            use_flydsl_sparse_attn,
+        )
+
+        if use_flydsl_sparse_attn(gfx, q, unified_kv, kv):
+            return flydsl_sparse_attn_bf16(
+                q,
+                unified_kv,
+                kv_indices_prefix,
+                kv_indptr_prefix,
+                kv,
+                kv_indices_extend,
+                kv_indptr_extend,
+                attn_sink,
+                softmax_scale,
+                out,
+                num_kv_splits,
+            )
 
     n, h, _ = q.shape
     nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
