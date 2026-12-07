@@ -377,3 +377,58 @@ def test_legacy_gluon_import_path_warns():
         mod = importlib.import_module(legacy)
 
     assert mod.gemm_a8w8.__module__ == "aiter.ops.triton.gemm.basic.gemm_a8w8"
+
+
+def _ptpc_quant(t):
+    """Per-row e4m3fn with scale = max(amax, 1e-10) / 448: the quantizer of the gpt-oss FP8 dense path."""
+    s = t.float().abs().amax(-1, keepdim=True).clamp_min(1e-10) / 448.0
+    return (t.float() / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn), s
+
+
+@pytest.mark.parametrize(
+    "m, n, k",
+    [
+        (1, 2560, 2880),
+        (8, 2560, 2880),
+        (44, 2880, 2048),
+        (168, 2560, 2880),
+        (168, 2880, 2048),
+        (200, 512, 2880),
+    ]
+    + [(3, 48, 160), (17, 80, 4160), (168, 100544, 2880)],
+)
+@pytest.mark.parametrize("has_bias", [True, False])
+def test_gemm_a8w8_gluon_gfx1250(m, n, k, has_bias):
+    """gfx1250 gluon ptpc GEMM against an fp64 reference over the same quantized operands, incl. ragged K tails."""
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("gfx1250 gluon gemm_a8w8")
+    torch.manual_seed(0)
+    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.02
+    w[n // 2] = 0  # an all-zero weight channel: scale floor, finite output
+    if m > 1:
+        x[m - 1] = 0  # an all-zero token row (graph padding)
+    bias = torch.randn(n, dtype=torch.bfloat16, device="cuda") if has_bias else None
+    xq, xs = _ptpc_quant(x)
+    wq, ws = _ptpc_quant(w)
+    y = triton_gemm_a8w8(xq, wq, xs, ws.view(-1), bias, torch.bfloat16, backend="gluon")
+    ref = (xq.double() * xs.double()) @ (wq.double() * ws.double()).T
+    if bias is not None:
+        ref = ref + bias.double()
+    assert torch.isfinite(y).all()
+    torch.testing.assert_close(
+        y.double(), ref, atol=1e-2 * ref.abs().max().item(), rtol=1e-2
+    )
+
+
+@pytest.mark.parametrize("w_dtype", [torch.bfloat16, torch.float8_e5m2, torch.int8])
+def test_gemm_a8w8_gluon_gfx1250_rejects_operand_dtype(w_dtype):
+    """The gfx1250 gluon path takes e4m3fn x and w only."""
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("gfx1250 gluon gemm_a8w8")
+    x = torch.zeros(8, 256, device="cuda").to(torch.float8_e4m3fn)
+    w = torch.zeros(64, 256, device="cuda").to(w_dtype)
+    xs = torch.ones(8, 1, device="cuda")
+    ws = torch.ones(64, device="cuda")
+    with pytest.raises(AssertionError, match="e4m3fn"):
+        triton_gemm_a8w8(x, w, xs, ws, None, torch.bfloat16, backend="gluon")

@@ -78,7 +78,8 @@ def create_shared_layouts(
     return (SHARED_LAYOUT_A, SHARED_LAYOUT_B)
 
 
-def create_wmma_layouts(num_warps, warp_bases=None):
+def create_wmma_layouts(num_warps, warp_bases=None, instr_k=32):
+    """instr_k: WMMA instruction K, 32 for BF16 (v_wmma_f32_16x16x32_bf16), 128 for FP8."""
     if warp_bases is None:
         warp_bases = []
         for i in range(int(math.log2(num_warps))):
@@ -89,7 +90,10 @@ def create_wmma_layouts(num_warps, warp_bases=None):
     warp_bases = tuple(tuple(base) for base in warp_bases)
 
     wmma_layout = gl.amd.AMDWMMALayout(
-        version=3, transposed=True, warp_bases=warp_bases, instr_shape=[16, 16, 32]
+        version=3,
+        transposed=True,
+        warp_bases=warp_bases,
+        instr_shape=[16, 16, instr_k],
     )
     operand_a = gl.DotOperandLayout(operand_index=0, parent=wmma_layout, k_width=8)
     operand_b = gl.DotOperandLayout(operand_index=1, parent=wmma_layout, k_width=8)
