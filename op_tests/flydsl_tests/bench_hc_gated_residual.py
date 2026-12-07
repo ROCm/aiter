@@ -195,10 +195,10 @@ def _time_us_rdna(inp, iters, warmup_s):
 
 
 def _bench_rdna(args, arch):
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import k1
     from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.fused import (
         FUSED_MAX_M,
     )
-    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import k1
 
     if args.tokens_is_default:
         # The default --tokens sweep starts at 8, already past FUSED_MAX_M; use
