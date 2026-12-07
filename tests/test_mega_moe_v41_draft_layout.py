@@ -76,13 +76,25 @@ def _buckets(mtpr):
 
 @contextmanager
 def _without_ep8_table():
+    # ... and without the 48-expert layout's A8W4 decode knobs (the 512 bucket, the 256 bucket of the 512-token
+    # runtime), which the draft layout does not take either.
     table = cfg._V41_FLASH_EP8_SMALL_KNOBS
+    decode = (
+        cfg._tune_v41_flash_ep8_a8w4_small,
+        cfg._tune_v41_flash_ep8_small_256_of_512,
+    )
     cfg._V41_FLASH_EP8_SMALL_KNOBS = {}
+    cfg._tune_v41_flash_ep8_a8w4_small = lambda config, *_: config
+    cfg._tune_v41_flash_ep8_small_256_of_512 = lambda config, *_: config
     cfg._fused_config.cache_clear()
     try:
         yield
     finally:
         cfg._V41_FLASH_EP8_SMALL_KNOBS = table
+        (
+            cfg._tune_v41_flash_ep8_a8w4_small,
+            cfg._tune_v41_flash_ep8_small_256_of_512,
+        ) = decode
         cfg._fused_config.cache_clear()
 
 

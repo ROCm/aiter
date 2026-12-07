@@ -10,9 +10,20 @@ export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 # byte for byte with the cached object, so an input missing from a cache key
 # fails here rather than loading a stale kernel in production. A failure to
 # load an entry also fails. A launch with no prebuilt entry builds it (a failed
-# build fails too), so a test shape the wheel's prebuild did not cover is not
+# build fails too), so a test shape nothing built before its launch is not
 # re-traced here.
+#
+# The wheel prebuilds the MoE tables only. The FlyDSL kernels of a tuned GEMM
+# shape are built here, on the runner's device, the first time a test looks
+# the shape up (aiter/ops/flydsl/aot_warm_up.py; on unless
+# AITER_FLYDSL_AOT_WARM_UP=0, which this script must not set): the launch
+# that follows loads those entries from disk, and so re-traces and compares
+# them like any other.
 export AITER_FLYDSL_AOT_CACHE="${AITER_FLYDSL_AOT_CACHE:-verify}"
+if [[ "${AITER_FLYDSL_AOT_WARM_UP:-}" == "0" ]]; then
+    echo "::warning::AITER_FLYDSL_AOT_WARM_UP=0: tuned GEMM shapes are not warmed up," \
+        "every FlyDSL GEMM kernel is built at its first launch"
+fi
 
 # Avoid per-invocation hipcc native arch probing (can timeout under heavy JIT
 # parallelism) by resolving the current GPU arch once for this job.
@@ -58,6 +69,11 @@ skip_tests=(
     "op_tests/multigpu_tests/test_mori_all2all.py"
     # runs as its own CI step before this suite ("Mori smoke test" in aiter-test.yaml)
     "op_tests/multigpu_tests/test_mori_smoke.py"
+    # torchrun CLI test with a required --check {draft,tables} argument; run manually, e.g.
+    # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check draft
+    "op_tests/multigpu_tests/test_mega_moe_v41.py"
+    # benchmark CLI with required --capture DIR --out FILE (captured M3.1 routing); run manually
+    "op_tests/multigpu_tests/bench_mega_moe_m31.py"
     "op_tests/multigpu_tests/test_fused_ar_rms.py"
     "op_tests/multigpu_tests/triton_test/test_reduce_scatter_all_gather.py"
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
@@ -104,7 +120,7 @@ for file in "${sharded_files[@]}"; do
     # batch gate so they exercise the persistent kernel at every batch size.
     test_cmd=(timeout 60m python3 "$file")
     case "$file" in
-        op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxfp4_moe_past_4gib.py)
+        op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxfp4_moe_past_4gib.py|op_tests/test_flydsl_mxmoe_gemm1_bf16q.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_gemm_a8w8.py)
