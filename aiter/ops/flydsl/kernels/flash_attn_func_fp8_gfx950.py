@@ -567,11 +567,13 @@ def flydsl_flash_attn_fp8_func(
         ws_elems = dualwave_splitk_workspace_elems(
             _ws_tokens, H, int(num_kv_splits), head_dim=Dv
         )
-        if ws_elems >= _FP8_MAX_FLAT_ELEMS:
+        # The split-KV writer addresses the fp32 workspace with a 32-bit byte voffset,
+        # which wraps silently past 2**32 bytes.
+        if ws_elems * 4 > 2**32:
             raise NotImplementedError(
                 f"flydsl_flash_attn_fp8_func: num_kv_splits={int(num_kv_splits)} needs a "
-                f"{ws_elems}-element split-K workspace; the C-ABI packs the dynamic "
-                f"dim as int32 so it must stay under {_FP8_MAX_FLAT_ELEMS}"
+                f"{ws_elems}-element ({ws_elems * 4}-byte) split-K workspace; the writer's "
+                "32-bit byte offset limits it to 4 GiB"
             )
 
     with torch.cuda.device(q.device.index):
