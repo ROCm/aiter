@@ -22,19 +22,26 @@ from .mega import OOB_OFFSET, mega_grid
 PRODUCERS, LAG = 16, 2
 # The hybrid path, by the GPU's CUs: an expert's tail (past its full 256s) of more than
 # tail_min rows runs as one large_M task, a shorter one as main tasks; tail_min of an
-# expert below 256 rows, of one past them. MI308X (EP4 DeepSeek-V4.1-Flash): a 256-row
-# large_M task costs about 42.5 + 0.03 rows us, a main task 32 / 17 / 10 us at 128 / 64
-# / 32 rows, so main is cheaper up to about 160 rows. Measured on 7 extend steps x 3
-# routings: 192 within 0.5% of 160, 128 and 224 1-1.5% slower. MI300X (EP4
+# expert below 256 rows, of one past them. MI308X (EP4): with the main tasks' row
+# variants every 16 rows, main tasks are the cheaper split up to 192 rows: experts of
+# 168 / 192 rows (DeepSeek-V4-Flash, uniform routing) run 6.6% / 2.5% faster than as
+# one large_M task, DeepSeek-V4.1-Flash's of 192 rows 1.4-1.9% (both ABBA, 4 runs);
+# the extend steps of DeepSeek-V4.1-Flash (random-token routing) and -V4-Flash
+# (uniform) 0.6-0.8% faster on average than with 160, and 128 / 224 slower than 192
+# (single runs). MI300X's tail_min past 256 rows (128) runs DeepSeek-V4-Flash's
+# experts of about 384 rows 3% slower here (single runs). MI300X (EP4
 # DeepSeek-V4-Flash, every expert at the same rows): a large_M task costs about 5.9 +
 # 4.1 rows / 128 us of the GPU, a main task 9.0 at 128 rows; past full 256s, a tail of
 # 144 / 160 rows runs 10% slower than large_M as two main tasks, 1.5% as one large_M
 # task, while an expert of 144 / 160 rows runs 2-4% faster as two main tasks.
-HYBRID_TAIL_MIN = {80: (160, 160), 304: (160, 128)}
+HYBRID_TAIL_MIN = {80: (192, 192), 304: (160, 128)}
 # The GPUs (CUs) whose hybrid main tasks cache W from big_tokens on, as the main path's
 # do. MI300X (EP4 DeepSeek-V4-Flash, 384 rows per expert: a large_M and a main task
 # each): the main task's uncached W reads go to memory again (the L2's read requests to
 # memory 7.0e7, large_M's 3.8e7, cached 6.2e7); 3.6% slower than large_M, cached 1.2%.
+# MI308X (EP4 DeepSeek-V4.1-Flash, ABBA): cached, every expert at 288 / 320 / 384 rows
+# runs 2-3% faster, but the recorded distributions do not gain (7 extend steps:
+# LongBench-v2 +0.2%, random-token +0.6%), so not there.
 HYBRID_CACHE_W = (304,)
 KINDS = ("main", "large", "hybrid")
 

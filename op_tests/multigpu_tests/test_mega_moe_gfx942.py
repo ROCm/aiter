@@ -441,10 +441,10 @@ def test_mega_moe_gfx942_capacity(mtpr, routing):
 
 
 # Rows one expert of the first and of the last rank receive in test_hybrid_tails: around
-# 128, host.HYBRID_TAIL_MIN (160 below 256 rows; past them 128 on MI300X, 160 on
-# MI308X) and 256 and multiples of 256 past them.
-HYBRID_ROWS = (1, 64, 127, 128, 129, 160, 161, 200, 255, 256, 257, 300, 384, 385, 416)
-HYBRID_ROWS += (417, 511, 512, 513, 700)
+# 128, host.HYBRID_TAIL_MIN (below 256 rows 160 on MI300X, 192 on MI308X; past them
+# 128 on MI300X, 192 on MI308X) and 256 and multiples of 256 past them.
+HYBRID_ROWS = (1, 64, 127, 128, 129, 160, 161, 192, 193, 200, 255, 256, 257, 300, 384)
+HYBRID_ROWS += (385, 416, 417, 448, 449, 511, 512, 513, 700)
 
 
 def test_hybrid_tails():

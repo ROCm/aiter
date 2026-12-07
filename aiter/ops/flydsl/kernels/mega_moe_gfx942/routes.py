@@ -74,13 +74,22 @@ _TUNED = {
     # documents fit the same), the experts placed by load. The main path wins up to
     # 12290 rows over the ranks (4096 x 3 + 2: 6.0 vs 6.5 ms) and wherever one rank
     # prefills (8192, 2, 2, 2: 5.4 vs 6.2 ms); large_M from 16384 (8192, 8192, 2, 2:
-    # 7.9 vs 8.1 ms). Uniform routing would move the bound to about 10.7k rows. The
-    # hybrid path beats both past small_M (bench_mega_moe_gfx942.py, 8 layers, top-6
-    # from the random-token and LongBench-v2 distributions, experts placed by load):
-    # 4096 x 4 by 16-20% (5.9 / 6.0 vs 7.4 / 7.1 ms), 4096 x 3 + 2 by 15-18%, 1024 x 4
-    # by 6-11% and 520 x 4 by 3-8% (against main); 4096, 2, 2, 2 by 1-2% (520, 2, 2, 2:
-    # 0.7% slower).
-    (80, 4, 5120, 2304, 96, 6): RoutePolicy(512, UNBOUNDED, 14338, hybrid=True)
+    # 7.9 vs 8.1 ms). Uniform routing would move the bound to about 10.7k rows. With
+    # the main tasks' row variants every 16 rows (bench_mega_moe_gfx942.py, 8 layers,
+    # top-6 from the random-token and LongBench-v2 distributions, experts placed by
+    # load, and uniform routing; ABBA or two rounds): the hybrid path is 5-10% faster
+    # than the faster of main / large_M over 256 to 8192 rows per rank and the
+    # rank-imbalanced calls of the recorded distributions; large_M wins only where the
+    # experts have the same rows past about 192 (uniform routing, 3072 x 4: 1.4% with
+    # tail_min 192; every expert at 224 / 256 / 448 / 512 rows: 2.4-3.4%). small_M
+    # beats the hybrid path up to 288 / 352 / 448 rows per rank (random-token /
+    # LongBench-v2 / uniform; 512: 11-13% slower). The main path beats it from 75% of
+    # the rows on one rank (4096, 2, 2, 2: 0.7-4.1%; 2048, 512, 2, 2 and 4096, 1024,
+    # 2, 2: 0.5-3.2%; 8192, 2048, 2, 2: -4.4..+2.9%) and up to 512 rows per rank
+    # (LongBench-v2 and uniform 2-2.5%, random-token about even).
+    (80, 4, 5120, 2304, 96, 6): RoutePolicy(
+        320, UNBOUNDED, 14338, hybrid=True, hybrid_main_pct=75, hybrid_main_max=512
+    )
 }
 # The devices' defaults (not measured for the layer): on MI300X / MI325X large_M is
 # faster than the main path from about 1000 tokens per rank (DeepSeek-V4-Flash, 8 ranks,
@@ -95,10 +104,15 @@ _TUNED = {
 # rows per rank (384 on 4 ranks 1.06 -> 1.02 of main, 256 on 8 ranks 1.07 -> 0.98; 512
 # on 8 ranks 0.93 -> 0.96). small_M there is the fastest path up to 256 rows per rank
 # and 5-8% slower than main at 512 (DeepSeek-V4.1-Flash on 4 and 8 ranks, -V4-Flash on
-# 8).
+# 8). On MI308X the hybrid path is 6% faster than the faster of main / large_M over 256
+# to 8192 rows per rank (DeepSeek-V4-Flash and MiMo-V2.6-Flash on 4 ranks, uniform
+# routing; 8 ranks not measured), with the main path's 2-3% at up to 512 rows and 1% on
+# one rank's prefill as on DeepSeek-V4.1-Flash (_TUNED); small_M beats main up to about
+# 320 / 224 rows per rank (DeepSeek-V4-Flash / MiMo-V2.6-Flash; at 256 rows 13% faster
+# / 4% slower).
 _DEFAULT = {
     304: RoutePolicy(256, 1024, hybrid=True, hybrid_main_pct=75, hybrid_main_max=448),
-    80: RoutePolicy(512, 2048),
+    80: RoutePolicy(256, 2048, hybrid=True, hybrid_main_pct=75, hybrid_main_max=512),
 }
 
 
