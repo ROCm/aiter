@@ -5332,7 +5332,10 @@ def compile_mega_moe_stage1(
                 for c_k in range_constexpr(C_TOPK):
                     c_base_k = _wave_uniform_i64(c_row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
                     c_rsrcs.append(create_buffer_resource_from_addr(c_base_k))
-                    c_srsrcs.append(create_buffer_resource_from_addr(c_base_k + fx.Int64(model_dim)))
+                    # The row's E8M0 scales, bounded: a masked buffer_load moves to byte 0x7FFFFFFF, which an
+                    # unbounded resource reads (2 GiB past the row, unmapped under a small symmetric heap).
+                    c_srsrcs.append(create_buffer_resource_from_addr(
+                        c_base_k + fx.Int64(model_dim), num_records_bytes=model_dim // 32))
                     c_eid = load_at(AddrBuffer(addr_in_idx), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Int32, 1)
                     c_eids.append(c_eid)
                     c_valid.append((c_eid >= fx.Int32(0)) & (c_eid < fx.Int32(fz_total_experts)))
