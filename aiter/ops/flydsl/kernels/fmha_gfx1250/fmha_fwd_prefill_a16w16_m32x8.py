@@ -121,6 +121,7 @@ from .fmha_utils import (
     _SG_LDSDMA,
     _SG_SALU,
     _setprio_inc_wg,
+    _to_vgpr,
     _tree_reduce_multi,
     _warp_id,
     _wg_kv_span,
@@ -917,13 +918,16 @@ def _attention_prologue(
     def _v_lds_buf(slot_idx):  # V[slot_idx][0] == the slot base one chunk in
         return _k_lds_buf(slot_idx) + fx.Int32(LDS_CHUNK_BYTES)
 
-    def _k_lds_buf_rt(slot_idx):
+    def _k_lds_buf_rt(slot_idx, base=None):
         """``_k_lds_buf`` for a RUNTIME slot index. Same affine form -- the pair grouping
         is non-uniform in ``slot_idx`` but affine once it splits into (hi, lo) bits, so
-        this is a shift, an and and two mul-adds, all wave-uniform."""
-        return lds_base + (slot_idx >> fx.Int32(1)) * fx.Int32(_GROUP_BYTES) + (
-            slot_idx & fx.Int32(1)
-        ) * fx.Int32(slot_bytes)
+        this is a shift, an and and two mul-adds, all wave-uniform. ``base`` overrides
+        the scalar LDS base: per-lane address math passes a VGPR copy so the adds need
+        no SGPR operand (every SALU waits VA_SSRC == 0, SPG 5.3.1.3); scalar consumers
+        such as the TDM descriptors take the default."""
+        return (lds_base if base is None else base) + (
+            slot_idx >> fx.Int32(1)
+        ) * fx.Int32(_GROUP_BYTES) + (slot_idx & fx.Int32(1)) * fx.Int32(slot_bytes)
 
     # Logical slot -> physical slot. Q owns group 1 (physical slots 2 and 3), so the two
     # slots the prologue must fill BEFORE Q is drained -- logical 0 (the zeroed V) and
@@ -1246,6 +1250,7 @@ def _attention_prologue(
         "kv_policy": _kv_policy,
         "tdm_carry": _tdm_carry,
         "slot_base": _k_lds_buf_rt,  # runtime slot index -> its low-half LDS base
+        "lds_base": lds_base,
         "split_bufs": _split_bufs,  # base -> the two split bases, in this SIMD's order
         "kv_counts": kv_counts,
         "kv_drain": _prologue_drain,
@@ -1562,6 +1567,7 @@ def _attention_core_multi_kv_tiles(
     kv_policy = prologue["kv_policy"]
     _tdm_carry = prologue["tdm_carry"]
     _k_lds_buf_rt = prologue["slot_base"]
+    _lds_base = prologue["lds_base"]
     _split_bufs = prologue["split_bufs"]
     _tile_row0 = kv_policy.tile_row0
     _kv_valid = kv_policy.kv_valid
@@ -1841,12 +1847,14 @@ def _attention_core_multi_kv_tiles(
         ]
         phase = fx.Int32(state[_phase_idx])
 
-        def _phys_base(i):  # logical slot i of this body -> its physical low-half base
-            return _k_lds_buf_rt((phase + fx.Int32(i)) & fx.Int32(N_KV_PP - 1))
+        # Per body, not once per kernel: held across the loop the copy costs a VGPR in
+        # the inline-asm v0-v255 cage, and at 435 VGPRs that spills.
+        _lds_base_v = _to_vgpr(_lds_base)
 
-        def _k_slot(i):
-            return k_mgr.ds_load_ptrs(
-                ptr_lds=_split_bufs(_phys_base(i)), lane_idx=lane_idx
+        def _phys_base(i, vgpr=False):  # logical slot i -> its physical low-half base
+            return _k_lds_buf_rt(
+                (phase + fx.Int32(i)) & fx.Int32(N_KV_PP - 1),
+                base=_lds_base_v if vgpr else None,
             )
 
         head_carry = [
@@ -1887,7 +1895,7 @@ def _attention_core_multi_kv_tiles(
         # its v_adds force has the whole body to drain into.
         v_far_addrs = v_mgr.ds_load_addrs(
             ptr_lds=_split_bufs(
-                _phys_base(_num_vaddr_gens) + fx.Int32(LDS_CHUNK_BYTES)
+                _phys_base(_num_vaddr_gens, vgpr=True) + fx.Int32(LDS_CHUNK_BYTES)
             ),
             lane_idx=lane_idx,
         )
@@ -1900,7 +1908,8 @@ def _attention_core_multi_kv_tiles(
         # The next body's QK slot -- its `_phys_base(1)` is this body's `_phys_base(2)`,
         # the base `v_far_addrs` already derives, so the slot SALU is shared.
         k_far_addrs = k_mgr.ds_load_addrs(
-            ptr_lds=_split_bufs(_phys_base(_num_vaddr_gens)), lane_idx=lane_idx
+            ptr_lds=_split_bufs(_phys_base(_num_vaddr_gens, vgpr=True)),
+            lane_idx=lane_idx,
         )
 
         # Tile prefetched by this body, CLAMPED to the last tile rather than guarded off
