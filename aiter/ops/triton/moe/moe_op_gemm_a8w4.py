@@ -482,7 +482,6 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
     ctas_per_cga = get_gluon_a8w4_ctas_per_cga(m)
     num_ctas = ctas_per_cga[0] * ctas_per_cga[1]
     block_m = routing_data.block_m
-    num_xcds = 1
     w_cache_modifier = ".cg" if block_m <= 32 else None
     split_k = 1
 
@@ -500,6 +499,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
         cfg["persistent_iters"],
     )
 
+    # tuned entries may group consecutive row blocks per XCD (shared L2 for an expert's weights)
+    num_xcds = cfg.get("xcd_swizzle", 1)
     num_buffers = min(num_buffers, triton.cdiv(k, block_k))
     block_m *= ctas_per_cga[0]
     block_n *= ctas_per_cga[1]
