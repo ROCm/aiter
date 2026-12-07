@@ -2210,6 +2210,7 @@ def main():
     test_num_local_tokens_dispatch()
     test_gelu_doweight_dispatch()
     test_block_scale_dispatch()
+    test_replaced_row_dispatch_304()
     test_limit_table_dispatch()
     test_block_scale_block_size_m()
     test_block_scale_row_count()
