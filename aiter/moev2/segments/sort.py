@@ -344,6 +344,33 @@ def _adaptive_moe_sort(
     return std
 
 
+# Tokens up to which a BM16 inline-quant MXMOE GEMM1 takes the routes unsorted.
+# The sort it replaces is one launch, ~4 us (gfx950, DeepSeek-V4-Flash TP8 1-8 tokens).
+UNSORTED_MAX_TOKENS = 8
+
+
+def unsorted_routes(topk_ids, model_dim, dtype, output=None):
+    """The sort outputs, unfilled, for GEMM1 to write in place of the BM16 sort:
+    sorted block b is route b alone, so sorted_expert_ids is topk_ids itself.
+    Returns (sorted_token_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
+    moe_buf); GEMM1 also zeroes moe_buf, which a usable ``output`` stands in for.
+    """
+    device = topk_ids.device
+    M = topk_ids.shape[0]
+    rows = topk_ids.numel() * 16
+    if _adaptive_output_usable(output, M, model_dim, dtype, device):
+        moe_buf = output
+    else:
+        moe_buf = torch.empty((M, model_dim), dtype=dtype, device=device)
+    return (
+        torch.empty(rows, dtype=dtypes.i32, device=device),
+        torch.empty(rows, dtype=dtypes.fp32, device=device),
+        topk_ids.view(-1),
+        torch.empty(2, dtype=dtypes.i32, device=device),
+        moe_buf,
+    )
+
+
 @functools.cache
 def _mxfp4_aux_instance_supported(experts, topk, hidden, block_m, zero_init):
     return _mxfp4_moe_sort_internal_is_supported(

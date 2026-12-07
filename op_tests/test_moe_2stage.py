@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -1666,6 +1667,8 @@ def test_route_workspace_token_capacity():
     aiter.logger.info("moe_2stage: route workspace capacity passed")
 
 
+# Compares a presort with fused_moe's own BM=16 sort, which it skips for few tokens.
+@mock.patch.object(aiter.moev2.segments.sort, "UNSORTED_MAX_TOKENS", 0)
 def test_presorted_moe_hook():
     """register_presorted_moe() lets a caller's BM=16 route+sort replace fused_moe's.
 
