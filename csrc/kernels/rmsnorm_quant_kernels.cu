@@ -28,27 +28,6 @@ namespace row_rmsnorm {
 
 using namespace row_utils;
 
-using u8x16 = opus::vector_t<uint8_t, 16>;
-
-// 16-byte buffer load / store at a byte offset: load_vector_nbytes / store_vector_nbytes on a byte gmem, so offsets
-// stay in bytes and no scaling is added
-__device__ __forceinline__ opus::gmem<uint8_t> make_buf(const void* base, uint32_t bytes)
-{
-    return opus::make_gmem(static_cast<const uint8_t*>(base), bytes);
-}
-
-template <int AUX>
-__device__ __forceinline__ opus::u32x4_t load16(opus::gmem<uint8_t>& g, int byte_off)
-{
-    return __builtin_bit_cast(opus::u32x4_t, (load_vector_nbytes<uint8_t, 16, 16, AUX>(g, byte_off)));
-}
-
-template <int AUX>
-__device__ __forceinline__ void store16(opus::gmem<uint8_t>& g, int byte_off, const opus::u32x4_t& v)
-{
-    store_vector_nbytes<uint8_t, uint8_t, 16, 16, AUX>(g, __builtin_bit_cast(u8x16, v), byte_off);
-}
-
 // out[m, :] = x[m, :] * rsqrt(mean(x[m, :]^2) + eps) * w for rows of `chunks` 16-byte chunks (inv_n = 1 / n), NT
 // threads (whole waves) per row, chunk i * NT + tid in thread tid. Each buffer spans one row, so the chunks past
 // its end load zeros and store nothing (buffer range check), as in add_rmsnorm_quant_kernel. The sum is reduced over
@@ -71,14 +50,14 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
     __shared__ float red[NW];
     const int tid         = threadIdx.x;
     const uint32_t nbytes = chunks * 16;
-    auto gx = make_buf(static_cast<const uint8_t*>(x) + (size_t)blockIdx.x * x_row_bytes, nbytes);
-    auto go = make_buf(static_cast<uint8_t*>(out) + (size_t)blockIdx.x * out_row_bytes, nbytes);
-    auto gw = make_buf(w, nbytes);
+    auto gx = opus::make_gmem(static_cast<const uint8_t*>(x) + (size_t)blockIdx.x * x_row_bytes, nbytes);
+    auto go = opus::make_gmem(static_cast<uint8_t*>(out) + (size_t)blockIdx.x * out_row_bytes, nbytes);
+    auto gw = opus::make_gmem(static_cast<const uint8_t*>(w), nbytes);
     opus::u32x4_t xv[CPT], wv[CPT];
 #pragma unroll
     for(int i = 0; i < CPT; ++i)
     {
-        xv[i] = load16<kLoadNT>(gx, (i * NT + tid) * 16);
+        xv[i] = __builtin_bit_cast(opus::u32x4_t, gx.load<16>((i * NT + tid) * 16, 0, opus::number<kLoadNT>{}));
     }
     if constexpr(NW > 1)
     {
@@ -89,7 +68,7 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
 #pragma unroll
     for(int i = 0; i < CPT; ++i)
     {
-        wv[i] = load16<RT>(gw, (i * NT + tid) * 16);
+        wv[i] = __builtin_bit_cast(opus::u32x4_t, gw.load<16>((i * NT + tid) * 16, 0, opus::number<RT>{}));
     }
     float s = 0.f;
 #pragma unroll
@@ -148,7 +127,7 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
 #pragma clang fp reassociate(off)
             o[k] = f32x2_to_bf16x2((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k]);
         }
-        store16<kStoreSC1>(go, (i * NT + tid) * 16, o);
+        go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * NT + tid) * 16, 0, opus::number<kStoreSC1>{});
     }
 }
 
@@ -217,16 +196,16 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
     if(row >= m)
         return;
     const uint32_t nbytes = chunks * 16;
-    auto gx = make_buf(static_cast<const uint8_t*>(x) + (size_t)row * x_row_bytes, nbytes);
-    auto go = make_buf(static_cast<uint8_t*>(out) + (size_t)row * out_row_bytes, nbytes);
-    auto gw = make_buf(w, nbytes);
+    auto gx = opus::make_gmem(static_cast<const uint8_t*>(x) + (size_t)row * x_row_bytes, nbytes);
+    auto go = opus::make_gmem(static_cast<uint8_t*>(out) + (size_t)row * out_row_bytes, nbytes);
+    auto gw = opus::make_gmem(static_cast<const uint8_t*>(w), nbytes);
     opus::u32x4_t xv[CPL], wv[CPL];
 #pragma unroll
     for(int i = 0; i < CPL; ++i)
-        xv[i] = load16<kLoadNT>(gx, (i * WS + tid) * 16);
+        xv[i] = __builtin_bit_cast(opus::u32x4_t, gx.load<16>((i * WS + tid) * 16, 0, opus::number<kLoadNT>{}));
 #pragma unroll
     for(int i = 0; i < CPL; ++i)
-        wv[i] = load16<RT>(gw, (i * WS + tid) * 16);
+        wv[i] = __builtin_bit_cast(opus::u32x4_t, gw.load<16>((i * WS + tid) * 16, 0, opus::number<RT>{}));
     float s = 0.f;
 #pragma unroll
     for(int i = 0; i < CPL; ++i)
@@ -257,7 +236,7 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
 #pragma clang fp reassociate(off)
             o[k] = f32x2_to_bf16x2((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k]);
         }
-        store16<kStoreSC1>(go, (i * WS + tid) * 16, o);
+        go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * WS + tid) * 16, 0, opus::number<kStoreSC1>{});
     }
 }
 
