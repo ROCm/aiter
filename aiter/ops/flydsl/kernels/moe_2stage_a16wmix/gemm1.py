@@ -321,6 +321,21 @@ def _gemm1_body_a16w4(
                     _mma(acc_gate[mi][ni], a8, gb)
                     _mma(acc_up[mi][ni], a8, ub)
 
+    # bf16 on gfx950, BM 64: without a fence the machine scheduler sinks most MFMAs of
+    # K tile kt below the s_waitcnt + s_barrier that open tile kt+1, so the next tile's
+    # A ds_reads and the kt+2 loads issue with no MFMA work to overlap. One scheduling
+    # fence after compute_tile keeps tile kt's MFMAs ahead of that wait. Limited to
+    # the tiles where it measured a gain on top of the A swizzle (single K group,
+    # TILE_N 64 / 128, TILE_K 128); BM 128 and BM 32 lose with it and the k_wave 2
+    # tiles are flat. Never place it inside a runtime branch.
+    _mfma_fence = (
+        _a_swizzle
+        and BM == 64
+        and TILE_N in (64, 128)
+        and TILE_K == 128
+        and k_wave == 1
+    )
+
     # ---- main K loop (ISA-aligned software pipeline) --------------------------
     # k-group global K base = wave_k_id * klen (0 at k_wave=1). Loop runs K_TILES_TOTAL.
     if const_expr(k_wave > 1):
@@ -352,6 +367,10 @@ def _gemm1_body_a16w4(
                 )
                 b_nxt = load_b_tile(k_base + fx.Int32((kt + 1) * TILE_K))
             compute_tile(b_cur, a_frags)
+            if const_expr(_mfma_fence):
+                # Raw op: fx has no scheduling-region fence; this is the only way to
+                # stop the MFMAs sinking past the next tile's wait (final ISA order).
+                rocdl.sched_barrier(0)
             if const_expr(kt + 1 < K_TILES_TOTAL):
                 b_cur = b_nxt
     else:
