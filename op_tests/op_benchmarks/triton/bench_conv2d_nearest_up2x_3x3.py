@@ -22,10 +22,11 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
     override_parser_action,
 )
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
-    do_bench_aiter_triton,
-    generate_rotating_buffers_pool,
     get_caller_name_no_ext,
     print_vgpr,
+)
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
 )
 from op_tests.triton_tests.conv.test_conv2d_nearest_up2x_3x3 import (
     generate_nearest_up2x_conv3x3_inputs,
@@ -60,16 +61,12 @@ def get_benchmark_shapes(args):
     return _SHAPES
 
 
-def bench_fn_impl(N, C, K, H, W, provider, metric, args):
+def bench_fn_impl(N, C, K, H, W, provider, metric, args, bencher):
     dtype = arg_to_torch_dtype[args.dtype]
-    kwargs_do_bench_graph = get_do_bench_graph_kwargs(args)
-    kwargs_rot_bufs = get_rot_bufs_kwargs(args)
     _p_gen = functools.partial(
         generate_nearest_up2x_conv3x3_inputs, N, C, K, H, W, dtype, True
     )
-    rot_bufs = generate_rotating_buffers_pool(
-        [_p_gen], [["x", "weight", "bias"]], **kwargs_rot_bufs
-    )
+    bencher.build_pool([_p_gen], [["x", "weight", "bias"]])
 
     if provider == "triton":
 
@@ -87,7 +84,7 @@ def bench_fn_impl(N, C, K, H, W, provider, metric, args):
             xu = F.interpolate(x, scale_factor=2.0, mode="nearest-exact")
             conv2d(xu, weight, bias, (1, 1), (1, 1))
 
-    ms = do_bench_aiter_triton(_run, rot_bufs, **kwargs_do_bench_graph)
+    ms = bencher.bench(_run)
     if metric == "time":
         return ms  # ms
     if metric == "throughput":
@@ -120,11 +117,14 @@ def run_benchmark(args):
         plot_name=get_caller_name_no_ext() + f"_{args.dtype}",
         args={},
     )
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
 
     @triton.testing.perf_report([benchmark])
     def bench_fn(N, C, K, H, W, provider):
         name, metric = provider.rsplit("_", 1)
-        return bench_fn_impl(N, C, K, H, W, name, metric, args)
+        return bench_fn_impl(N, C, K, H, W, name, metric, args, bencher)
 
     bench_fn.run(save_path="." if args.o else None, print_data=True)
 
