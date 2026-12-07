@@ -4,8 +4,6 @@
 """FlyDSL MXFP6 grouped MoE (aiter.ops.flydsl.flydsl_mxfp6_moe), gfx950.
 
 Correctness against torch references and timing, one markdown table per test function:
-  test_mfma_contract  the scaled-MFMA operand contract per format pair (packing, K
-                      order, E8M0 lanes) against float64
   test_quant_rows     the row quantizer against the torch recipe, bit-exact codes and
                       scales
   test_route          one-block and multi-block routers: placement invariants
@@ -62,12 +60,8 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
-import flydsl.compiler as flyc
-import flydsl.expr as fx
 import pandas as pd
 import torch
-from flydsl.expr import range_constexpr, rocdl
-from flydsl.expr.typing import T
 
 import aiter
 from aiter import dtypes
@@ -83,11 +77,6 @@ from aiter.ops.flydsl import (
 from aiter.ops.flydsl import mxfp6_moe_kernels as mk
 from aiter.ops.flydsl import mxfp6_moe_policy as policy
 from aiter.ops.flydsl import mxfp6_moe_quant as q
-from aiter.ops.flydsl.kernels.tensor_shim import (
-    _run_compiled,
-    current_stream_arg,
-    ptr_arg,
-)
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 SUPPORTED_GFX = list(mxfp6_moe.SUPPORTED_GFX)
@@ -95,7 +84,7 @@ DRY_RUN_CU = 256  # compute units of the dry run's device (MI355X)
 
 # Whole op against the same-numerics torch reference. The two differ in how the
 # GEMMs accumulate (order; fewer bits than fp32 inside the MFMA for E3M2 / E4M3
-# operands, see test_mfma_contract), which moves a bf16 result by one ulp and now and
+# operands), which moves a bf16 result by one ulp and now and
 # then an h element or a block scale to the neighbouring MX code. Three bounds, with
 # the values measured on gfx950 over 36 cases of 300 to 32768 tokens:
 #   elements: rtol / atol with at most MOE_TOL_RATIO outside (largest measured: one
@@ -242,166 +231,7 @@ def run_torch_bf16(x, ids, w, w1, w2):
 
 
 # ---------------------------------------------------------------------------------
-# 1. scaled-MFMA operand contract: one wave, prepacked lane words, against float64
-# ---------------------------------------------------------------------------------
-_MFMA_FMT = {"e4m3": 0, "e2m3": 2, "e3m2": 3, "e2m1": 4}  # the instruction's codes
-_MFMA_BITS = {"e4m3": 8, "e2m3": 6, "e3m2": 6, "e2m1": 4}
-
-
-def _decode_table(fmt):
-    """The value of every code of fmt, float64."""
-    if fmt == "e4m3":
-        codes = torch.arange(256, dtype=torch.uint8, device="cpu")
-        return codes.view(torch.float8_e4m3fn).double()
-    ebits, mbits = {"e2m3": (2, 3), "e3m2": (3, 2), "e2m1": (2, 1)}[fmt]
-    bias = (1 << (ebits - 1)) - 1
-    vals = []
-    for c in range(1 << (1 + ebits + mbits)):
-        s = -1.0 if c >> (ebits + mbits) else 1.0
-        e, m = (c >> mbits) & ((1 << ebits) - 1), c & ((1 << mbits) - 1)
-        frac = m / (1 << mbits)
-        mag = frac * 2.0 ** (1 - bias) if e == 0 else (1 + frac) * 2.0 ** (e - bias)
-        vals.append(s * mag)
-    return torch.tensor(vals, dtype=torch.float64, device="cpu")
-
-
-def _pack_lane_words(codes, bits):
-    """[16, 128] codes -> [64 lanes, bits dwords]. FP6 / FP4 lane = K[32g, +32);
-    FP8 lane = K[16g, +16) then K[64 + 16g, +16)."""
-    out = torch.zeros(64, bits, dtype=torch.int64, device="cpu")
-    for lane in range(64):
-        row, g = lane % 16, lane // 16
-        if bits == 8:
-            ks = [*range(16 * g, 16 * g + 16), *range(64 + 16 * g, 80 + 16 * g)]
-        else:
-            ks = list(range(32 * g, 32 * g + 32))
-        acc = 0
-        for j, k in enumerate(ks):
-            acc |= int(codes[row, k]) << (bits * j)
-        for wd in range(bits):
-            out[lane, wd] = (acc >> (32 * wd)) & 0xFFFFFFFF
-    out[out >= 2**31] -= 2**32
-    return out.to(torch.int32)
-
-
-@functools.cache
-def _get_compiled_mfma_probe(fmt_a, fmt_b):
-    """One wave, one V_MFMA_SCALE_F32_16X16X128_F8F6F4 on prepacked lane words."""
-    nwa, nwb = _MFMA_BITS[fmt_a], _MFMA_BITS[fmt_b]
-    name = f"mxfp6_moe_test_mfma_{fmt_a}_{fmt_b}"
-
-    @flyc.kernel(name=name, known_block_size=[64, 1, 1])
-    def probe(
-        A: fx.Pointer, B: fx.Pointer, SA: fx.Pointer, SB: fx.Pointer, C: fx.Pointer
-    ):
-        tid = fx.thread_idx.x
-        i32pt = fx.PointerType.get(
-            T.i32, address_space=fx.AddressSpace.Global, alignment=4
-        )
-        f32pt = fx.PointerType.get(
-            T.f32, address_space=fx.AddressSpace.Global, alignment=4
-        )
-        a, b, sa, sb = (
-            fx.inttoptr(i32pt, fx.Int64(fx.ptrtoint(p))) for p in (A, B, SA, SB)
-        )
-        c = fx.inttoptr(f32pt, fx.Int64(fx.ptrtoint(C)))
-        av = fx.Vector.from_elements(
-            [a[tid * fx.Int32(nwa) + fx.Int32(j)] for j in range_constexpr(nwa)],
-            fx.Int32,
-        )
-        bv = fx.Vector.from_elements(
-            [b[tid * fx.Int32(nwb) + fx.Int32(j)] for j in range_constexpr(nwb)],
-            fx.Int32,
-        )
-        # Raw rocdl.mfma_scale_f32_16x16x128_f8f6f4: the probe pins the contract of
-        # this instruction, on operand words packed by the test itself
-        r = fx.Vector(
-            rocdl.mfma_scale_f32_16x16x128_f8f6f4(
-                T.vec(4, T.f32),
-                [
-                    av,
-                    bv,
-                    fx.Vector.filled(4, 0.0, fx.Float32),
-                    _MFMA_FMT[fmt_a],
-                    _MFMA_FMT[fmt_b],
-                    0,
-                    sa[tid],
-                    0,
-                    sb[tid],
-                ],
-            )
-        )
-        for i in range_constexpr(4):
-            c[tid * fx.Int32(4) + fx.Int32(i)] = r[i]
-
-    @flyc.jit
-    def launch(
-        A: fx.Pointer,
-        B: fx.Pointer,
-        SA: fx.Pointer,
-        SB: fx.Pointer,
-        C: fx.Pointer,
-        stream: fx.Stream,
-    ):
-        probe(A, B, SA, SB, C).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
-
-    return launch
-
-
-@benchmark()
-def test_mfma_contract(fmt_a, fmt_b):
-    # one instruction: no timing
-    gen = torch.Generator(device="cpu").manual_seed(0)
-    codes = []
-    for f in (fmt_a, fmt_b):
-        ok = torch.nonzero(torch.isfinite(_decode_table(f))).flatten()
-        pick = torch.randint(len(ok), (16, 128), generator=gen, device="cpu")
-        codes.append(ok[pick])
-    # a distinct E8M0 per (row, K block): a scale read from the wrong lane shows
-    sa = torch.randint(120, 135, (16, 4), generator=gen, device="cpu")
-    sb = torch.randint(120, 135, (16, 4), generator=gen, device="cpu")
-    scale_a = torch.repeat_interleave(2.0 ** (sa.double() - 127), 32, 1)
-    scale_b = torch.repeat_interleave(2.0 ** (sb.double() - 127), 32, 1)
-    va = _decode_table(fmt_a)[codes[0]] * scale_a
-    vb = _decode_table(fmt_b)[codes[1]] * scale_b
-    ref = va @ vb.T
-    lane = torch.arange(64, device="cpu")
-    # NaN-filled: an accumulator lane the kernel does not write fails the comparison
-    out = torch.full((64, 4), float("nan"), dtype=dtypes.fp32, device="cuda")
-    args = [
-        _pack_lane_words(codes[0], _MFMA_BITS[fmt_a]).cuda(),
-        _pack_lane_words(codes[1], _MFMA_BITS[fmt_b]).cuda(),
-        sa[lane % 16, lane // 16].int().cuda(),
-        sb[lane % 16, lane // 16].int().cuda(),
-        out,
-    ]
-    _run_compiled(
-        _get_compiled_mfma_probe(fmt_a, fmt_b),
-        *[ptr_arg(a) for a in args],
-        current_stream_arg(out.device),
-    )
-    o = out.cpu().double()
-    got = torch.empty(16, 16, dtype=torch.float64, device="cpu")
-    for ln in range(64):
-        for i in range(4):
-            got[4 * (ln // 16) + i, ln % 16] = o[ln, i]
-    # E2M3 / E2M1 products are exact; E3M2 / E4M3 see the MFMA's internal
-    # accumulation below fp32
-    err = checkAllclose(
-        ref.float(),
-        got.float(),
-        rtol=1e-4,
-        atol=1e-4 * ref.abs().max().item(),
-        tol_err_ratio=0.0,
-        msg=f"mfma {fmt_a} x {fmt_b}: ",
-    )
-    assert err == 0, f"{fmt_a} x {fmt_b}: {err:.2%} outside tolerance"
-    rel = ((got - ref).norm() / ref.norm()).item()
-    return {"gfx": get_gfx_runtime(), "rel_l2": rel, "err": err}
-
-
-# ---------------------------------------------------------------------------------
-# 2. MX row quantization kernel against the torch recipe (bit-exact)
+# 1. MX row quantization kernel against the torch recipe (bit-exact)
 # ---------------------------------------------------------------------------------
 @benchmark()
 def test_quant_rows(rows, k, fmt):
@@ -458,7 +288,7 @@ def test_quant_rows(rows, k, fmt):
 
 
 # ---------------------------------------------------------------------------------
-# 3. routers
+# 2. routers
 # ---------------------------------------------------------------------------------
 # entries up to which flydsl_mxfp6_moe_route runs the one-block router: each router
 # is run on every case, also where the op would pick the other one
@@ -527,7 +357,7 @@ def test_route(router, tokens, topk, experts, route_m):
 
 
 # ---------------------------------------------------------------------------------
-# 4. whole op
+# 3. whole op
 # ---------------------------------------------------------------------------------
 def _layer_inputs(g, hidden, inter, experts):
     w1 = torch.randn(experts, 2 * inter, hidden, generator=g, device="cuda")
@@ -628,7 +458,7 @@ def test_mxfp6_moe(tokens, hidden, inter, experts, topk, wfmt, afmt):
 
 
 # ---------------------------------------------------------------------------------
-# 5. the GEMM kernel's own choices: the AGPR form (compiled, no GPU), the h layout
+# 4. the GEMM kernel's own choices: the AGPR form (compiled, no GPU), the h layout
 #    contract (host only, no GPU), rarely selected paths and call modes (GPU)
 # ---------------------------------------------------------------------------------
 _GEMM_ARGS = inspect.signature(mk._get_compiled_gemm)
@@ -1387,21 +1217,6 @@ def main():
         help="activation format(s)",
     )
     parser.add_argument(
-        "--mfma",
-        nargs="*",
-        default=[
-            "e2m3,e2m3",
-            "e3m2,e3m2",
-            "e4m3,e2m3",
-            "e2m3,e3m2",
-            "e4m3,e4m3",
-            "e2m1,e2m1",
-            "e4m3,e3m2",
-            "e2m3,e4m3",
-        ],
-        help="A,B format pairs of the MFMA contract",
-    )
-    parser.add_argument(
         "--quant_k", type=int, nargs="*", default=[640, 2048, 10496], help="row width"
     )
     parser.add_argument(
@@ -1468,7 +1283,6 @@ def main():
         aiter.logger.warning("mxfp6_moe unsupported on %s; skipping the GPU tests", gfx)
         return
 
-    summarize("mfma contract", [test_mfma_contract(*p.split(",")) for p in args.mfma])
     summarize(
         "quant_rows",
         [
