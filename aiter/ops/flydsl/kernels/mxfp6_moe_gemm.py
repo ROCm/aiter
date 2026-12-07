@@ -462,11 +462,11 @@ def compile_mxfp6_moe_gemm(
 
         def tile_order():
             """This block's (m-tile, n-tile) and expert (-1: past the used tiles, exit).
-            XCD-contiguous remap (dispatch round-robins blocks over 8 XCDs), then
-            grouped order: GM m-tiles x all n-tiles, m fastest, so co-resident blocks
-            share A and B in L2. TEXP[GY] = number of used m-tiles; the remap runs over
-            used tiles only, and the first-dispatched blocks are the used ones, so the 8
-            XCDs stay balanced."""
+            XCD-contiguous remap of any tile count (dispatch round-robins blocks over 8
+            XCDs), then grouped order: GM m-tiles x all n-tiles, m fastest, so
+            co-resident blocks share A and B in L2. TEXP[GY] = number of used m-tiles;
+            the remap runs over used tiles only, and the first-dispatched blocks are the
+            used ones, so the 8 XCDs stay balanced."""
             nb = fx.block_idx.x
             mb = fx.block_idx.y
             # grid rows: two half tiles per routing tile
@@ -477,10 +477,10 @@ def compile_mxfp6_moe_gemm(
             total = nvalid * fx.Int32(GX)
             L = mb * fx.Int32(GX) + nb
             L = (L < total).select(L, fx.Int32(-1))
-            per = total // fx.Int32(8)
-            lr = (total % fx.Int32(8) == fx.Int32(0)).select(
-                (L % fx.Int32(8)) * per + L // fx.Int32(8), L
-            )
+            # XCD x = L % 8 gets a contiguous run of tiles; the first total % 8 XCDs
+            # get one more, so the runs cover any total
+            per, extra, x = total // fx.Int32(8), total % fx.Int32(8), L % fx.Int32(8)
+            lr = x * per + fx.min(x, extra) + L // fx.Int32(8)
             grp = lr // fx.Int32(GM * GX)
             w = lr % fx.Int32(GM * GX)
             rem = nvalid - grp * fx.Int32(GM)
