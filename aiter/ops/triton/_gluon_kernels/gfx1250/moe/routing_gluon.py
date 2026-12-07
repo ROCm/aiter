@@ -163,6 +163,12 @@ def routing_sigmoid_gluon(
     LB_W0: gl.constexpr,
     CAP: gl.constexpr = 64,
     LOW_ID_TIES: gl.constexpr = False,  # equal scores: keep the lower expert id (torch.topk)
+    Hidden=None,  # [T, QD] bf16 activations to quantize per row to MXFP8 (QUANT_X)
+    stride_h=0,
+    HiddenQ=None,  # [T, QD] fp8 e4m3
+    HiddenS=None,  # [T, QD // 32] uint8 e8m0
+    QD: gl.constexpr = 0,
+    QUANT_X: gl.constexpr = False,  # also quantize this program's rows (dynamic_mxfp8_quant scale, as downcast_to_mxfp8_rows)
 ):
     gl.static_assert(K == 16)
     # Expert id in the low 16 key bits, inverted when lower ids win ties.
@@ -334,6 +340,45 @@ def routing_sigmoid_gluon(
     # cross-program data carries a valid bit (VALID) and is written / read with device-scope atomics: no grid barrier,
     # no fence; each entry has exactly one reader, which clears it after use (zero between calls)
     gl.atomic_store(BlkCnt + pid * EP + ecols, cnt | VALID, sem="relaxed", scope="gpu")
+    if QUANT_X:
+        # while the other programs' counts arrive: MXFP8 rows, same math as _mxfp8_quant_op (power-of-two scale)
+        QG: gl.constexpr = QD // 32
+        QGP: gl.constexpr = 1 << (QG - 1).bit_length()
+        LQ: gl.constexpr = gl.BlockedLayout([1, 8], [8, 4], [NUM_WARPS, 1], [1, 0])
+        qg = gl.arange(0, QGP, layout=gl.SliceLayout(1, LQ))[:, None]
+        qi = gl.arange(0, 32, layout=gl.SliceLayout(0, LQ))[None, :]
+        qm = qg < QG
+        hn = gl.load(
+            Hidden + r0.to(gl.int64) * stride_h + qg * 32 + qi,
+            mask=qm & (n_my > 0),
+            other=0.0,
+        )
+        for qr in range(n_my):
+            hrow = (r0 + qr).to(gl.int64)
+            hf = hn.to(gl.float32)
+            # next row's load is in flight while this row is quantized
+            hn = gl.load(
+                Hidden + (hrow + 1) * stride_h + qg * 32 + qi,
+                mask=qm & (qr + 1 < n_my),
+                other=0.0,
+            )
+            amax = gl.max(gl.abs(hf), axis=1)
+            ai = (amax.to(gl.int32, bitcast=True) + 0x200000).to(
+                gl.uint32, bitcast=True
+            ) & 0xFF800000
+            su = gl.floor(gl.log2(ai.to(gl.float32, bitcast=True))) - 8
+            su = gl.minimum(gl.maximum(su, -127.0), 127.0)
+            qs = gl.exp2(-su)
+            gl.store(
+                HiddenQ + hrow * QD + qg * 32 + qi,
+                (hf * qs[:, None]).to(HiddenQ.dtype.element_ty),
+                mask=qm,
+            )
+            gl.store(
+                HiddenS + hrow * QG + gl.arange(0, QGP, layout=gl.SliceLayout(1, LQ)),
+                (su.to(gl.int32) + 127).to(gl.uint8),
+                mask=gl.arange(0, QGP, layout=gl.SliceLayout(1, LQ)) < QG,
+            )
 
     # ---------------- phase B: my expert slice over all programs ----------------
     LBB: gl.constexpr = gl.BlockedLayout(

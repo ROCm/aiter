@@ -44,6 +44,10 @@ from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 from aiter.ops.triton.utils.shuffle import moe_weight_decode_view
 
+_ROUTING_QUANT_MAX_TOKENS = (
+    1024  # moe_a8w4_forward: routing also quantizes up to this many tokens
+)
+
 
 def can_overflow_int32(tensor: torch.Tensor):
     max_int32 = (1 << 31) - 1
@@ -1554,7 +1558,9 @@ def moe_a8w4_forward(
     # Row tile from the mean rows per expert: 16 below 4 rows (decode kernel), else 32..128
     # (measured crossover, graph: T=192 169 vs 174 us, T=256 186 vs 177 us).
     rows = router_logits.shape[0] * top_k // router_logits.shape[1]
-    rd, gather_indx, scatter_indx = routing_sigmoid(
+    # pow2_scale: the routing launch also quantizes the activations (few rows per routing program)
+    fuse_quant = pow2_scale and router_logits.shape[0] <= _ROUTING_QUANT_MAX_TOKENS
+    routed = routing_sigmoid(
         router_logits,
         top_k,
         bias=e_score_correction_bias,
@@ -1562,10 +1568,15 @@ def moe_a8w4_forward(
         routed_scaling_factor=routed_scaling_factor,
         block_m=(16 if rows < 4 else max(32, min(triton.next_power_of_2(rows), 128))),
         low_id_ties=True,
+        hidden=hidden_states if fuse_quant else None,
     )
-    xq, xs = downcast_to_mxfp8_rows(
-        hidden_states, torch.float8_e4m3fn, pow2_scale=pow2_scale
-    )
+    rd, gather_indx, scatter_indx = routed[:3]
+    if fuse_quant:
+        xq, xs = routed[3:]
+    else:
+        xq, xs = downcast_to_mxfp8_rows(
+            hidden_states, torch.float8_e4m3fn, pow2_scale=pow2_scale
+        )
     y1, y1s = moe_gemm_a8w4(
         xq,
         weights["w13"],
