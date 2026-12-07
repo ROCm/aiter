@@ -96,9 +96,8 @@ def _build_targets_standalone(explicit_targets=()):
         targets = []
         for value in explicit_targets:
             gfx, cu = value.split("/")
-            targets.append(
-                (_registry_arch(gfx.split(":", 1)[0].strip().lower()), int(cu))
-            )
+            gfx = _registry_arch(gfx.split(":", 1)[0].strip().lower())
+            targets.append((gfx, opus_namespace_cu("a16w16", gfx, int(cu))))
         return sorted(set(targets))
     explicit_arches = [
         _registry_arch(gfx.strip().lower())

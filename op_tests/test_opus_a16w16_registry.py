@@ -164,6 +164,25 @@ def _run_cpp(tmp, source):
     ).stdout
 
 
+def _run_codegen(tmp, *args):
+    """Run the real OPUS codegen into ``tmp`` without a GPU."""
+    runner = (
+        "import os, runpy, sys, types; "
+        "sys.argv = sys.argv[1:]; "
+        "sys.path.insert(0, os.path.dirname(sys.argv[0])); "
+        "sys.modules['torch'] = types.SimpleNamespace("
+        "cuda=types.SimpleNamespace(is_available=lambda: False)); "
+        "runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    script = Path(registry.__file__).parent / "gen_instances.py"
+    subprocess.run(
+        [sys.executable, "-c", runner, str(script), "--working_path", tmp, *args],
+        env={**os.environ, "GPU_ARCHS": "gfx950"},
+        capture_output=True,
+        check=True,
+    )
+
+
 class TestPartitionCuTables(unittest.TestCase):
     PARTITIONS = (
         ("gfx942", 152, 304),
@@ -202,15 +221,6 @@ class TestPartitionCuTables(unittest.TestCase):
             "gfx950": (32, 64, 128, 256),
             "gfx1250": (48, 96, 256),
         }
-        root = Path(registry.__file__).parent
-        runner = (
-            "import os, runpy, sys, types; "
-            "sys.argv = sys.argv[1:]; "
-            "sys.path.insert(0, os.path.dirname(sys.argv[0])); "
-            "sys.modules['torch'] = types.SimpleNamespace("
-            "cuda=types.SimpleNamespace(is_available=lambda: False)); "
-            "runpy.run_path(sys.argv[0], run_name='__main__')"
-        )
         main = "".join(
             f"    {{ constexpr int t[] = {{OPUS_TABLE_CUS_{gfx.upper()}}};\n"
             f"      for (int cu : {{{', '.join(map(str, values))}}})\n"
@@ -219,14 +229,7 @@ class TestPartitionCuTables(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             # Only the smallest table of each arch is compiled.
-            subprocess.run(
-                [sys.executable, "-c", runner, str(root / "gen_instances.py")]
-                + ["--working_path", tmp, "--targets", "gfx942/80", "gfx950/128"]
-                + ["gfx1250/96"],
-                env={**os.environ, "GPU_ARCHS": "gfx950"},
-                capture_output=True,
-                check=True,
-            )
+            _run_codegen(tmp, "--targets", "gfx942/80", "gfx950/128", "gfx1250/96")
             output = _run_cpp(
                 tmp,
                 '#include "opus_gemm_arch.cuh"\n#include "opus_build_archs.h"\n'
@@ -276,6 +279,26 @@ int main()
         with tempfile.TemporaryDirectory() as tmp:
             output = _run_cpp(tmp, source)
         self.assertEqual(output.splitlines(), ["0 256", "1 128", "0 256"])
+
+    def test_codegen_builds_partition_target_and_tuned_row_into_full_chip_table(self):
+        """A partition target and its tuned row compile into the 304 table."""
+        kid = 3
+        name = registry.get_registry("a16w16", "gfx942", 304)[kid].name
+        self.assertNotIn(kid, registry.default_compiled_kids("gfx942", 304))
+        sidecars = {}
+        for cu_num in (152, 304):
+            with tempfile.TemporaryDirectory() as tmp:
+                tune_file = Path(tmp, "tuned.csv")
+                tune_file.write_text(
+                    "gfx,cu_num,M,N,K,libtype,solidx,kernelName\n"
+                    f"gfx942,152,64,4096,4096,opus,{kid},{name}\n"
+                )
+                _run_codegen(
+                    tmp, "--targets", f"gfx942/{cu_num}", "--tune_files", str(tune_file)
+                )
+                sidecars[cu_num] = Path(tmp, "compiled_kids.json").read_text()
+        self.assertIn(f'"a16w16/gfx942/304/{kid}"', sidecars[152])
+        self.assertEqual(sidecars[152], sidecars[304])
 
     def test_invalid_cu_count_is_rejected(self):
         for cu_num in (0, -1, "304", 304.0):
