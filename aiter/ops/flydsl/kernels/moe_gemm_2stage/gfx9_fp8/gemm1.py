@@ -1321,11 +1321,13 @@ def compile_moe_gemm1(
                     lds.gemm.scales.ptr + bs_a_elems,
                     fx.make_layout(2 * (bs_rows + 1), 1),
                 )
-                # Floors keep the factors finite for all-zero blocks and pad
-                # rows, whose products are zero. They are far below any FP8
-                # block scale of BF16 data, and sum / (floor * floor) stays
-                # inside fp32.
-                scale_floor = fx.Float32(1e-12)
+                # Floors keep the factors finite for a zero scale (an all-zero
+                # weight block, a pad row), whose products are zero. The floor
+                # is below every scale a quantizer writes (absmax floored at
+                # 1e-10, over 240: 4.17e-13), so a scale of a tiny nonzero
+                # group is used as it is; sum / (floor * floor) stays inside
+                # fp32.
+                scale_floor = fx.Float32(4e-13)
 
                 def floored(value):
                     # maxnumf is one v_max_f32; maximumf adds a NaN compare.

@@ -940,6 +940,37 @@ def test_block_scale_block_size_m():
         raise AssertionError("a per-token row accepted another row block")
 
 
+def test_block_scale_tiny_groups():
+    """Activation groups with a tiny nonzero absmax keep their own scale. The
+    activations are scaled by 2**-34 and the Gate/Up weight scales by 2**34,
+    both exact, so the result must not move: every 128-wide group then has an
+    absmax near 2e-10 and a scale below 1e-12, which a floor at 1e-12 in the
+    block-scaled Gate/Up would raise (by up to 2.4x at the quantizer's own
+    floor, absmax 1e-10)."""
+    shift = 2.0**-34
+    for token, config in (
+        (1, "16_16_16_False"),
+        (4, "16_16_16_False_True"),
+        (64, "16_256_256_True"),
+        (64, "16_256_256_True:atomic:0:nt"),
+        (300, "32_256_128_True"),
+        (300, "64_256_128_True"),
+    ):
+        impl, request, _, _ = check_moe(
+            token, 2560, 512, 257, 9, "per_1x128", "silu", "random", config
+        )
+        expected = impl(request).clone()
+        tiny = dataclasses.replace(
+            request,
+            hidden_states=request.hidden_states * shift,
+            w1_scale=request.w1_scale / shift,
+        )
+        scales = tiny.hidden_states.float().abs().view(token, -1, 128).amax(-1) / 240
+        assert float(scales.median()) < 1e-12 and float(scales.min()) > 4e-13, config
+        diff = rms_error(expected, impl(tiny), token_rms(expected))
+        assert diff < PATH_DIFF_LIMIT, f"{config}: tiny groups moved the result {diff}"
+
+
 def test_block_scale_row_count():
     """num_local_tokens far below the batch, zero, and as an int64 tensor on
     the block-scale pipelines: the rows below the count are the call of those
@@ -2182,6 +2213,7 @@ def main():
     test_limit_table_dispatch()
     test_block_scale_block_size_m()
     test_block_scale_row_count()
+    test_block_scale_tiny_groups()
     test_quant_per_tensor()
     test_doweight_first_use_in_graph_capture()
     summarize(
