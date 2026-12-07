@@ -257,11 +257,22 @@ BIG_NEG = -1.0e30
 NBAR_LO_WMMA, NBAR_HI_WMMA = 1, 2
 SOFTMAX_VALU_PER_ELEM = 5
 SOFTMAX_VALU_PER_ROW = 16
-RING_HEAD_BAR_MIN_RATIO = 1.0
+WMMA_BOUND_MIN_RATIO = 1.0
 
 
-def _ring_head_bar(qk_hdim, v_hdim, n_block, num_q_tiles):
-    """Compile-time: does this shape want the ring-head named barriers?"""
+def _is_wmma_bound(qk_hdim, v_hdim, n_block, num_q_tiles):
+    """Compile-time: is this shape's body paced by the wmma stream or by softmax?
+
+    The ONE pacing classifier. It decides the ring-head named barriers, the leading
+    half's narrowed P carry and the lagging half's narrow/head order -- all of which
+    are bets on the same thing, so they must not be able to disagree.
+
+    Cycles against VALU ops, not counts against a width: a wmma costs
+    WMMA_ISSUE_CYCLES and a softmax element SOFTMAX_VALU_PER_ELEM, and dropping both
+    coefficients mis-scales the comparison by their ratio. That is what the old
+    ``_wmma_per_kv_tile > n_block`` form did, and it called 256/128 at num_q_tiles=1
+    softmax-paced (48 wmma vs n_block 64) where the cycle model and a thread trace
+    both say wmma-paced (384 cycles vs 336 VALU)."""
     wmma_cycles = (
         WMMA_ISSUE_CYCLES
         * num_q_tiles
@@ -273,7 +284,7 @@ def _ring_head_bar(qk_hdim, v_hdim, n_block, num_q_tiles):
     softmax_valu = num_q_tiles * (
         SOFTMAX_VALU_PER_ELEM * n_block + SOFTMAX_VALU_PER_ROW
     )
-    return wmma_cycles > RING_HEAD_BAR_MIN_RATIO * softmax_valu
+    return wmma_cycles > WMMA_BOUND_MIN_RATIO * softmax_valu
 
 
 # Compile-time Q/K/V loader select. False = V1 (cluster_load_async), True = V2 (TDM,
@@ -1628,19 +1639,11 @@ def _attention_core_multi_kv_tiles(
     d_tiles = v_hdim // WMMA_M
     num_q_tiles = num_q_tiles_per_wave
     num_kv_frags = n_block // WMMA_N
-    # Compile-time class. The gemm issues one wmma per fragment per q-tile: PV over
-    # d_tiles x num_contract_tiles, QK over num_kv_frags x num_k_tiles. At or below the
-    # threshold the body is paced by softmax rather than the wmma stream, so the
-    # orderings that keep that stream clean are not worth their register cost.
-    _wmma_per_kv_tile = num_q_tiles * (
-        d_tiles * (n_block // (v_mgr.loads_per_frag * WMMA_N))
-        + num_kv_frags * (qk_hdim // WMMA_K)
-    )
-    # Against the KV block width: above it the wmma stream paces the body, at or below
-    # it softmax does. qk_hdim and n_block move oppositely (pick_n_block), so this
-    # compares the two gemms' work with the block they contract over, not with a
-    # constant. The leading half's narrow carry and the head orderings ride on it.
-    _is_wmma_bound = _wmma_per_kv_tile > n_block
+    # Compile-time class, from the one classifier: below it softmax paces the body and
+    # the orderings that keep the wmma stream clean are not worth their register cost.
+    # The ring-head barriers, the narrowed P carry and the head orderings all ride on
+    # this one answer.
+    _wmma_bound = _is_wmma_bound(qk_hdim, v_hdim, n_block, num_q_tiles)
     # Per-q-tile carried state: [m, d, O, P_0 .. P_{num_kv_frags-1}]. The leading half
     # carries P already narrowed to elem_dtype; the lagging half carries the f32 s_acc in
     # those slots instead. Same slot count, different width -- each half is traced on its
@@ -1649,15 +1652,14 @@ def _attention_core_multi_kv_tiles(
     # gemm ring produces and consumes them one at a time.
     _q_state_slots = 2 + 1 + num_kv_frags
     _is_lagging_softmax = not warp_type.is_lo
-    _split_bar = _ring_head_bar(qk_hdim, v_hdim, n_block, num_q_tiles)
-    if _split_bar:
+    if _wmma_bound:
         # A wave has ONE namedBarId and `s_barrier_wait` always targets it -- the
         # immediate only picks named-vs-workgroup, not which named barrier. So join
         # exactly the barrier this half waits on; signals may target either id unjoined.
         _nbar_join(NBAR_HI_WMMA if warp_type.is_lo else NBAR_LO_WMMA)
     # Only a wmma-paced leading half carries P already narrowed; everything else keeps
     # the f32 carry and narrows at the top of the consuming body.
-    _carry_narrow = _is_wmma_bound and not _is_lagging_softmax
+    _carry_narrow = _wmma_bound and not _is_lagging_softmax
     if _is_lagging_softmax:
         # Barrier-count filler: re-pairs the two halves' barrier streams.
         _copy_fence(*_kv_drain)
@@ -2123,12 +2125,12 @@ def _attention_core_multi_kv_tiles(
             # so LLVM drops the va_vdst distance and drains every refill instead. A
             # barrier cannot substitute -- it orders waves, not write-back.
             rocdl.sched_barrier(0)
-            if _split_bar:
+            if _wmma_bound:
                 _bare_barrier(NBAR_LO_WMMA)  # event 1
             # softmax-paced: head first, so the narrowing runs in its shadow rather
             # than behind it. wmma-paced: narrow first, so the head's ds_loads are the
             # last thing before the barrier and do not sit across the v_cvt run.
-            if _is_wmma_bound:
+            if _wmma_bound:
                 p_list = _convert_vectors(p_f32, elem_dtype)
                 _fake_use([v for pt in p_list for v in pt])
                 pvqk_head = _pvqk_head()
@@ -2142,7 +2144,7 @@ def _attention_core_multi_kv_tiles(
             _phase_barrier()
             _bar_tap, _bar_ud = _gemm_tap(
                 prefetch_desc if _tdm_carry else None,
-                signal_bar=NBAR_HI_WMMA if _split_bar else None,
+                signal_bar=NBAR_HI_WMMA if _wmma_bound else None,
                 carry=_tdm_carry,
             )
             o_out, s_acc = _pv_qk_gemm(
@@ -2159,7 +2161,7 @@ def _attention_core_multi_kv_tiles(
                 tap=_bar_tap,
                 user_data=_bar_ud,
             )
-            if _split_bar and not _bar_ud["barrier_signal"]["done_cnt"]:
+            if _wmma_bound and not _bar_ud["barrier_signal"]["done_cnt"]:
                 # The tap places the arrive in the first free gap past the last refill.
                 # A gemm that refills to its final gap leaves none, and a missing arrive
                 # is a hang, not a slowdown -- so guarantee it here.
@@ -2190,7 +2192,7 @@ def _attention_core_multi_kv_tiles(
             _tdm_fallback = None
             _tap, _tap_data = _gemm_tap(
                 prefetch_desc,
-                NBAR_LO_WMMA if _split_bar else None,
+                NBAR_LO_WMMA if _wmma_bound else None,
                 carry=_tdm_carry,
                 issue_views=tdm_view_prev if _tdm_carry else None,
             )
@@ -2216,7 +2218,7 @@ def _attention_core_multi_kv_tiles(
                 describe=PVQK_USE_SCHED_GROUPS,
             )
             # As on the lagging half: a missing arrive is a hang, not a slowdown.
-            if _split_bar and not (
+            if _wmma_bound and not (
                 _tap_data and _tap_data["barrier_signal"]["done_cnt"]
             ):
                 _bar_arrive(NBAR_LO_WMMA)
@@ -2252,7 +2254,7 @@ def _attention_core_multi_kv_tiles(
             # use and would drag a wait in with it.
             _fake_use(v_far_addrs + k_far_addrs)
             if _num_head_carry:
-                if _split_bar:
+                if _wmma_bound:
                     _bare_barrier(NBAR_HI_WMMA)  # event 2
                 _v_next = v_mgr.ds_ptrs_from_addrs(_vaddr_gen[1])
                 head_next = _issue_head(
@@ -3175,7 +3177,7 @@ def build_fmha_fwd_prefill_a16w16_m32x8(
                         warp_idx=warp_idx, lds_base=lds_base, **_core_kwargs
                     )
                 else:
-                    if _ring_head_bar(QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
+                    if _is_wmma_bound(QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
                         # Once per kernel: a second declaration renumbers the ids.
                         _nbar_declare(2, NUM_WAVES)
                         _bare_barrier()
@@ -3339,7 +3341,7 @@ def build_fmha_fwd_prefill_a16w16_m32x8(
                         warp_idx=warp_idx, lds_base=lds_base, **_core_kwargs
                     )
                 else:
-                    if _ring_head_bar(QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
+                    if _is_wmma_bound(QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
                         # Once per kernel: a second declaration renumbers the ids.
                         _nbar_declare(2, NUM_WAVES)
                         _bare_barrier()
@@ -3484,7 +3486,7 @@ def build_fmha_fwd_prefill_a16w16_m32x8(
                 warp_idx=warp_idx, lds_base=lds_base, **_core_kwargs
             )
         else:
-            if _ring_head_bar(QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
+            if _is_wmma_bound(QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
                 # Once per kernel: a second declaration renumbers the ids.
                 _nbar_declare(2, NUM_WAVES)
                 _bare_barrier()
