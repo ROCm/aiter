@@ -2987,8 +2987,14 @@ def _bpreshuffle_instance(
         has_oob=True,
         max_k=co.get("max_k", 16384) if co is not None else max_k,
         max_m=max_m,
+        # Only the pin_agpr CO without wide output addresses Y with 32-bit
+        # offsets; the b_vgpr COs, like the JIT kernels, offset Y per tile.
         max_tensor_bytes=(
-            _INT32_MAX if co is not None and not co.get("wide_output") else 2**63 - 1
+            _INT32_MAX
+            if co is not None
+            and co["pipeline"] == "pin_agpr"
+            and not co.get("wide_output")
+            else 2**63 - 1
         ),
         splitk_workspace_dtype="fp32_t" if split > 1 else None,
         bpreshuffle_co=co,
@@ -3905,7 +3911,10 @@ def a8w8_mxscale_bpreshuffle_supports_shape(instance, m, n, k):
         return False
     if (
         instance.bpreshuffle_co is not None
-        and instance.bpreshuffle_co.get("wide_output")
+        and (
+            instance.bpreshuffle_co.get("wide_output")
+            or instance.bpreshuffle_co["pipeline"] != "pin_agpr"
+        )
         and 2 * ((min(m, instance.B_M) - 1) * n + instance.B_N) > _INT32_MAX
     ):
         return False
@@ -3916,6 +3925,21 @@ def a8w8_mxscale_bpreshuffle_supports_shape(instance, m, n, k):
         workspace_bytes <= _UINT32_MAX
         and max(2 * m * n, workspace_bytes) <= instance.max_tensor_bytes
     )
+
+
+def a8w8_mxscale_bpreshuffle_wide_twin(gfx, kid, *, cu_num):
+    """Return the wide-output pin_agpr CO kid that matches ``kid`` except for
+    its 64-bit Y offsets, or None. A padded-M lookup can send a row on a
+    32-bit pin_agpr CO an M whose Y passes 2 GiB; its twin runs that M."""
+    instance = get_kernel_instance(
+        gfx, "a8w8_blockscale_bpreshuffle", kid, cu_num=cu_num
+    )
+    co = None if instance is None else instance.bpreshuffle_co
+    if co is None or co["pipeline"] != "pin_agpr" or co.get("wide_output"):
+        return None
+    name = instance.name.replace("_wide0_", "_wide1_")
+    registry = get_registry("a8w8_blockscale_bpreshuffle", gfx, cu_num)
+    return next((twin for twin, other in registry.items() if other.name == name), None)
 
 
 def candidate_kids_for_shape(gfx, m, n, k, outdtype="bf16", *, cu_num):

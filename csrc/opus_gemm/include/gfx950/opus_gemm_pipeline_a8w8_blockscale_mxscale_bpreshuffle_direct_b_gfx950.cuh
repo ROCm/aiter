@@ -819,6 +819,7 @@ __device__ __forceinline__ void opus_gemm_bpreshuffle_direct_b_body_impl(
                     sync_threads();
                 issue_scale_panel(t * KS);
                 s_waitcnt_vmcnt(0_I);
+                s_waitcnt_lgkmcnt(0_I);
                 if constexpr (T::NUM_WAVES > 1)
                     sync_threads();
             }

@@ -624,7 +624,7 @@
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "28a58805c7ea1a9d7c8cf62c364b9dd42228541e83a6ee9a4ac9455d3c61373a",
+      "co_sha256": "e0e07bc4d183c9de3bd582f1f10d05ae1286a4969506bcf956d694cc38c650c4",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -642,7 +642,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -675,7 +677,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -689,7 +691,7 @@
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "d729697a1511dfa3387bd021908e357dcede9ef1e8dc102bfe11e01845ae90e1",
+      "co_sha256": "18284a11f4f906ad034cc281fae0ed3c07c321dd38dbda0a8d5bbc7253284d22",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -707,7 +709,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -740,7 +744,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -754,7 +758,7 @@
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "850823599c4311354d5ac9848d4cdbc443914208164163a23d3d486a9f8997d0",
+      "co_sha256": "e384e68af671f7bb7b063a84a6b7a2c17c08f5ba219cec7414b29d65c38a9dcd",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -807,7 +811,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -851,7 +855,7 @@
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "ee180a88dd97a19269654b49b01c5dc78646e7ca1d0a18362a2c5e8e2a318532",
+      "co_sha256": "56a9cf46ea80aa13d8c1d8c126be25a5dfb6fdf7bb7cd38c72d16f16d937a4dc",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -904,7 +908,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -918,7 +922,7 @@
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "092cf7573f1a188f84ac12b59682c2c4ff0a21864e33e0c14be22947949ad3f3",
+      "co_sha256": "3554fa6953888cb763fda73abcdee1305ff41e756922b2f59742b2699199f065",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -971,7 +975,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -985,7 +989,7 @@
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "91f0290904dfe863cd0aeb021821cc0ab949cdac86ca95d8855cb73c31604d33",
+      "co_sha256": "967b5c41b486e7e675524846f037091684456113fa22faf8c3c7e929d60db425",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1003,7 +1007,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1036,7 +1042,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1050,7 +1056,7 @@
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "3002c64ea128a27f47d1e661dcc9b9872760e3a5a92aff7b756130c13c01ff07",
+      "co_sha256": "86de1758c3e476a77bae1376dcc58bd6ea44a459348e8454ce20aaafd988de9f",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1068,7 +1074,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1101,7 +1109,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1115,7 +1123,7 @@
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "509872d3969e11bcbbd9f102a28ae856615b5a2bf5ec60be22066cbeb5edc941",
+      "co_sha256": "2572f80b031e381cb224728be7a14a5ee3b91b75307e700c3fd763db886de3de",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1133,7 +1141,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1166,7 +1176,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1180,7 +1190,7 @@
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "c16cf0e2bbfacce33fbaab457757d62b17981108a8876cdc6ec591c37d138e79",
+      "co_sha256": "51b77926069e3b46e6ca0bac88d69969cc706cd96c987f88d6baf583267c5614",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1198,7 +1208,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1231,7 +1243,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1275,7 +1287,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "6361a15968d2359ac8953fcaa963ea8c8d269b9bfa4d88c7f37ab58b7ee3083c",
+      "co_sha256": "084e6ef0a3557b49aebcb5d9c7758b80eef608bb71b8189cd81ce53f9797a7f5",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1328,7 +1340,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1342,7 +1354,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "a8f4fb2cdb2e09ec0b97faaed83bb16b3f65803d1bcc2df032d076d54cd957ad",
+      "co_sha256": "8fee8548cb993f274b4edcd334ed0e9bfa7ee7494a7e873312f6b0e5015f4869",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1360,7 +1372,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1393,7 +1407,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1407,7 +1421,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "a73ad66df47a0ad41539c897f62023902b8e1efb88f028446bff164f4c3728be",
+      "co_sha256": "ef2104490a940bc3ef4598880aa2899cc56c0bf59b809d1ed89f0eb47ebdfc6d",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1425,7 +1439,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1458,7 +1474,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1472,7 +1488,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "a9fd00fe8e2362a9ace1e2bf623d7cf7d91265eeeca37ac36e0ec94df098c6c7",
+      "co_sha256": "02df6a202519aa932e8cd839336293f55cd9bd75c5a34d44406410a182c0b10d",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1525,7 +1541,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1539,7 +1555,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "5ae6e6ad7deaa9f4c7e826cef5095dfec94d25b89a8e800ce837c698742033b7",
+      "co_sha256": "4a9ade1fbe8b807b19322ab72d44f3df996eaf46fa32b724395bf693a1811daf",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1592,7 +1608,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1606,7 +1622,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "ac56486fd0d5583ba9cba098d733056dffd62d525a7de736c7b1c5671c208f82",
+      "co_sha256": "0234bd1c0caafde2fc0ab3fa73c5e2a0cc2716bf2937940edf357386f67656a4",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1624,7 +1640,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1657,7 +1675,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1671,7 +1689,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "f236f10f4c4ff5c8fb489ad3b420aaf8404b833f725d63df013a68541b2f9d60",
+      "co_sha256": "7d22e2fedcf4b27ab77b8e4efa9f85c6354e23844fd39455ede58d8ca0908df5",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1724,7 +1742,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1738,7 +1756,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "b437efe9f7b45a48fc7d43cef4d1296206600bb45705961ff62cc43de5c5d63f",
+      "co_sha256": "3aae0db1d51927c97b0c1e9b3e045af14dfe1e168ed9b8ed88b185b356b44fde",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1756,7 +1774,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1789,7 +1809,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1803,7 +1823,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "203d464e57dcaa80c5fd39b035e82ac38315f73a1abe028cd51d65d495635581",
+      "co_sha256": "28b2894f617a93c5ad2c1b9a66a19252c47147cd2acfaf52bee45d6272173560",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1821,7 +1841,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1854,7 +1876,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1868,7 +1890,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "6fa96ad7a959b3d2cb522e9f5650c9a576ab8ef57d29a4b41af4eab0a2153663",
+      "co_sha256": "57bd1e18b51117f75d835f398e8ab9b0c85ee7cc579002cab7e8397cce700f69",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1921,7 +1943,7 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
@@ -1935,7 +1957,7 @@
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "40da2acf45f5aaa6b168f3d906a44e75227ee3c2572da3e29fee2dd25b1a2587",
+      "co_sha256": "39ef2a29473576a845c53d0d9d86c72cb46c43a5eb45a276ec1046d00bdc181b",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1988,16 +2010,72 @@
         "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
         "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7a7371df4aa57b8bbd2d37fede551983616b908cf925cb829c67ee929ead39c7",
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
           "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
+      }
+    },
+    {
+      "kid": 33,
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide1_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide1_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide1_sl0_sched0_vf1",
+      "pipeline": "pin_agpr",
+      "status": "ready",
+      "artifact_present": true,
+      "co_sha256": "10b97833746bb22f36b4249b442d14dc7bb4418cd93b17e3ea2295b9006b453e",
+      "device_flags": [
+        "-fgpu-flush-denormals-to-zero",
+        "-fno-offload-uniform-block",
+        "-fno-gpu-rdc",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-mllvm",
+        "--amdgpu-kernarg-preload-count=32",
+        "-mllvm",
+        "--amdgpu-mfma-vgpr-form",
+        "-mllvm",
+        "--lsr-drop-solution=1",
+        "-mllvm",
+        "-amdgpu-early-inline-all=true",
+        "-mllvm",
+        "-amdgpu-function-calls=false",
+        "-mllvm",
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
+      ],
+      "strict_pin_placement_checked": true,
+      "strict_zero_spill_scratch": false,
+      "offload_arch": "gfx950",
+      "elf_machine": 224,
+      "elf_flags": 1359,
+      "elf_processor_id": 79,
+      "undefined_symbols": [],
+      "vgpr_count": 468,
+      "sgpr_count": 106,
+      "vgpr_spill_count": 0,
+      "sgpr_spill_count": 3,
+      "group_segment_fixed_size": 143616,
+      "kernarg_segment_size": 96,
+      "agpr_count": 212,
+      "private_segment_fixed_size": 0,
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide1_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 3, 'group_segment_fixed_size': 143616, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
+      "build_provenance": {
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
           "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
       }
     }
   ],
   "summary": {
-    "declared_entities": 33,
-    "ready": 31,
+    "declared_entities": 34,
+    "ready": 32,
     "not_built": 2,
     "strict_zero_spill_scratch_images": 22,
     "preexisting_pin_spill_metadata_ids": [
@@ -2011,7 +2089,8 @@
       7,
       8,
       9,
-      10
+      10,
+      33
     ]
   },
   "renumber_provenance": {

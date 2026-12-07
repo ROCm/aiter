@@ -8,6 +8,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,7 @@ from csrc.opus_gemm.opus_gemm_common import (
     OPUS_KERNEL_TAGS_BY_ARCH_FAMILY,
     _load_co_kernels,
     a8w8_mxscale_bpreshuffle_supports_shape,
+    a8w8_mxscale_bpreshuffle_wide_twin,
     bpreshuffle_workspace_bytes,
     co_image_path,
     get_kernel_instance,
@@ -989,6 +991,57 @@ def test_gfx950_tuned_row_runs_its_padded_m_range(
         assert (y_backing[m * n :] == -7.0).all().item(), f"M={m} wrote past Y"
 
 
+@pytest.mark.parametrize(
+    "kid,runs,n,k",
+    [
+        # 4wave_pin_agpr CO with 32-bit Y offsets: its wide-output twin runs.
+        (5, 4, 8192, 384),
+        (8, 33, 7168, 384),
+        # b_vgpr CO: Y is offset per tile, so the kernel itself runs.
+        (13, 13, 7168, 384),
+    ],
+)
+def test_gfx950_m8192_row_runs_y_past_2gib(
+    kid, runs, n, k, _gfx950_device, _mxscale_csv, monkeypatch
+):
+    """With N > 4096 every M above 8192 takes the M = 8192 row. At the first M
+    whose bf16 Y passes 2 GiB, an OPUS row still runs OPUS, exactly."""
+    from aiter import dtypes
+    from aiter.ops import gemm_op_a8w8 as op
+    from aiter.ops import opus
+
+    cu_num = torch.cuda.get_device_properties(_gfx950_device).multi_processor_count
+    assert a8w8_mxscale_bpreshuffle_wide_twin(GFX950, kid, cu_num=cu_num) == (
+        runs if runs != kid else None
+    )
+    _mxscale_csv((8192, n, k), kid, cu_num)
+    calls = []
+    original = opus.opus_gemm
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs["kid"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(opus, "opus_gemm", capture)
+    m = _INT32_MAX // (2 * n) + 1
+    assert op.get_mxscale_bpreshuffle_config(m, n, k, "128x128")["kernelId"] == kid
+    x, w, x_scale, w_scale, y, y_backing, reference = _exact_mxscale_case(
+        m, n, k, kid + m, _gfx950_device
+    )
+    actual = op.gemm_a8w8_blockscale_bpreshuffle(
+        x,
+        w,
+        x_scale.view(m, k // 128).view(dtypes.fp8_e8m0),
+        w_scale.view(dtypes.fp8_e8m0),
+        dtype=dtypes.bf16,
+        out=y,
+    )
+    torch.cuda.synchronize(_gfx950_device)
+    assert calls == [runs], calls
+    assert torch.equal(actual, reference), f"M={m}"
+    assert (y_backing[m * n :] == -7.0).all().item(), f"M={m} wrote past Y"
+
+
 def _padded_lookup_m(m, n, tuned):
     """The tuned M the padded-M lookup of gemm_op_common.find_padded_m_row returns."""
     p2 = 1 if m <= 1 else 1 << (m - 1).bit_length()
@@ -1001,18 +1054,34 @@ def _padded_lookup_m(m, n, tuned):
     return next((x for x in (m, gl0, gl1) if x in tuned), None)
 
 
-def _table_sweep_ms(tuned_ms, tiles, n):
-    """M values to try for one (N, K): around every OPUS row (tiles maps its M to
-    its kernel's B_M), the ends and the middle of the range a padded-M lookup
-    sends to it, tile and 16-row boundaries +-1, small and odd values, Ms above
-    the largest tuned one, and the first M whose bf16 Y (M x N) passes 2 GiB."""
+def _m_steps(instance):
+    """The M steps at which a kernel's tiling changes: 16 rows (an x_scale vector),
+    a wave's rows, half a tile, the tile, eight tiles (one per XCD) and a
+    grouped-M band of tiles."""
+    bm = instance.B_M
+    steps = {16, bm // instance.T_M, bm // 2, bm, 8 * bm}
+    group = re.search(r"_gm(\d+)_", instance.name)
+    if group and int(group.group(1)) > 1:
+        steps.add(int(group.group(1)) * bm)
+    return bm, sorted(steps)
+
+
+def _table_sweep_ms(tuned_ms, steps, n):
+    """M values to try for one (N, K): around every OPUS row (steps maps its M to
+    _m_steps of its kernel: B_M and the steps), the ends and the middle of the range a padded-M
+    lookup sends to it, each step +-1 and one tile plus each step +-1 (from the
+    start of the range and next to both of its ends), small and odd values, Ms
+    above the largest tuned one, and the first M whose bf16 Y (M x N) passes
+    2 GiB."""
     out = {1, 2, 3, 5, 7, 9, 15, 17, 31, 33}
     prev = 0
     for m in tuned_ms:
-        if m in tiles:
+        if m in steps:
             span = {m, m - 1, m - 3, m - 15, m - 17, prev + 1, prev + 2, prev + 3}
             span.add(((prev + m) // 2) | 1)
-            for step in (tiles[m], 16):
+            bm, row_steps = steps[m]
+            for step in row_steps:
+                span |= {step - 1, step + 1, bm + step - 1, bm + step + 1}
                 edge = (m - 1) // step * step
                 span |= {edge - 1, edge + 1}
                 edge = (prev // step + 1) * step
@@ -1090,7 +1159,7 @@ def test_gfx950_shipped_table_runs_its_padded_m_range(
             GFX950, "a8w8_blockscale_bpreshuffle", kid, cu_num=cu_num
         )
 
-    tiles = {m: instance(kid).B_M for m, kid in opus_rows.items()}
+    steps = {m: _m_steps(instance(kid)) for m, kid in opus_rows.items()}
     calls = []
     original = opus.opus_gemm
 
@@ -1100,13 +1169,16 @@ def test_gfx950_shipped_table_runs_its_padded_m_range(
 
     monkeypatch.setattr(opus, "opus_gemm", capture)
     fails, reached = [], set()
-    for m in _table_sweep_ms(tuned_ms, tiles, n):
+    for m in _table_sweep_ms(tuned_ms, steps, n):
         config = op.get_mxscale_bpreshuffle_config(m, n, k, "128x128")
         if config is None or config["libtype"] != "opus":
             continue
         if 2 * m * n > 12e9 or m * k > 3e9:
             continue  # beyond what one GPU holds with the fp32 reference
         kid = int(config["kernelId"])
+        if not a8w8_mxscale_bpreshuffle_supports_shape(instance(kid), m, n, k):
+            # A Y past 2 GiB on a 32-bit pin_agpr CO runs its wide-output twin.
+            kid = a8w8_mxscale_bpreshuffle_wide_twin(GFX950, kid, cu_num=cu_num) or kid
         row_m = _padded_lookup_m(m, n, set(tuned_ms))
         tag = f"M={m} row M={row_m} kid={kid}"
         x, w, x_scale, w_scale, y, y_backing, reference = _exact_mxscale_case(

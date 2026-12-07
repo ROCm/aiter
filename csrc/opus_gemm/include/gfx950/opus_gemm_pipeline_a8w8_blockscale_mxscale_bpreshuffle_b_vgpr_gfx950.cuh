@@ -520,7 +520,7 @@ __device__ __forceinline__ void bulk_panel_body(opus_gemm_blockscale_mxscale_bpr
     auto g_sfb = make_gmem(reinterpret_cast<const unsigned char*>(args.ptr_sfb),
         static_cast<unsigned>((N / 128 - 1) * args.stride_sfb + SC));
     auto g_c = make_gmem(reinterpret_cast<bf16_t*>(args.ptr_c) + static_cast<int64_t>(row) * stride_c + col,
-        static_cast<unsigned>(((valid_rows - 1) * stride_c + BN) * 2));
+        static_cast<unsigned>((static_cast<int64_t>(valid_rows - 1) * stride_c + BN) * 2));
 
     // Matrix, scale, and output layouts.
     constexpr int a_threads_k = T::B_K / T::VEC_A;
@@ -587,6 +587,9 @@ __device__ __forceinline__ void bulk_panel_body(opus_gemm_blockscale_mxscale_bpr
     };
 
     vector_t<unsigned char, T::VEC_SCALE_A> sfa_panel_raw[T::SFA_PASSES_PER_CACHE_PANEL];
+    // Only the last M tile of an M that is not a multiple of four has a dword
+    // past the tensor end; every other tile skips the patch on a uniform branch.
+    const bool sfa_tail = (M & 3) != 0 && row + BM > M;
     auto issue_scale_panel = [&](int begin) {
         static_for<T::SFA_PASSES_PER_CACHE_PANEL>([&](auto pass_i) {
             constexpr int pass = decltype(pass_i)::value;
@@ -601,7 +604,7 @@ __device__ __forceinline__ void bulk_panel_body(opus_gemm_blockscale_mxscale_bpr
                 ? scale_col * args.stride_sfa + row + scale_row
                 : (SC - 1) * args.stride_sfa + M;
             sfa_panel_raw[pass] = load<T::VEC_SCALE_A>(g_sfa, offset);
-            if (M & 3) {
+            if (sfa_tail) {
                 const int end = (SC - 1) * args.stride_sfa + M;
                 patch_x_scale_tail<T::VEC_SCALE_A>(sfa_panel_raw[pass], offset, end,
                     load_x_scale_last_bytes(g_sfa, end));

@@ -1692,6 +1692,7 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     if config is not None and config["libtype"] == "opus":
         from csrc.opus_gemm.opus_gemm_common import (
             a8w8_mxscale_bpreshuffle_supports_shape,
+            a8w8_mxscale_bpreshuffle_wide_twin,
             get_kernel_instance,
         )
 
@@ -1702,6 +1703,15 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
         )
         if instance is None:
             raise ValueError(f"Unknown or unavailable OPUS MXFP8 bpreshuffle kid {kid}")
+        if not a8w8_mxscale_bpreshuffle_supports_shape(instance, m, n, k):
+            # A padded M can pass the 2 GiB Y of a 32-bit pin_agpr CO: run the
+            # same kernel with 64-bit Y offsets.
+            twin = a8w8_mxscale_bpreshuffle_wide_twin(gfx, kid, cu_num=cu_num)
+            if twin is not None:
+                kid = twin
+                instance = get_kernel_instance(
+                    gfx, "a8w8_blockscale_bpreshuffle", kid, cu_num=cu_num
+                )
         if (
             w_scale_block == "128x128"
             and x_block == 128

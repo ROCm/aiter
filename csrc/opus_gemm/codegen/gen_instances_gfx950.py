@@ -3264,7 +3264,7 @@ def gen_mxscale_bpreshuffle_instance(
         ]
         if k.max_k is not None:
             conditions.append(f"k <= {k.max_k}")
-        if entry.get("wide_output"):
+        if entry.get("wide_output") or entry["pipeline"] != "pin_agpr":
             conditions.append(
                 f"2 * (((m < {k.B_M} ? m : {k.B_M}) - 1) * n + {k.B_N}) <= {limit}"
             )
