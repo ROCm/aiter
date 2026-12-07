@@ -601,6 +601,10 @@ def check_opus_api():
         (1029, 77, 48),
         (100, 5, 384),
         (9, 121, 128),
+        # One row: the same memory stored [1, K] or [K, 1], run row-major.
+        (1, 40, 129),
+        (40, 1, 257),
+        (1, 1, 1025),
     ):
         groups = -(-k // 32)
 

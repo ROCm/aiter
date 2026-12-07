@@ -3666,9 +3666,12 @@ void
                 "{k.name}: M=", M, " N=", N, " batch=", batch, " exceeds the 32-bit buffer ranges of C");
     // Layout from strides: operand [rows, K] is dense K-contiguous (stored [rows, K]) or dense
     // rows-contiguous (stored [K, rows]); batch strides rows * K (checked only for batch > 1).
+    // The stride of a dimension of size 1 says nothing, so one row (or K == 1), which is the same
+    // memory either way, is row-major: [1, K] keeps its parent's row stride through contiguous(),
+    // and a 16-byte copy of an operand stored [K, 1] spans K rows the kernel does not rewrite.
     auto transposed = [&](const aiter_tensor_t& t, int64_t rows, const char* what) {{
         const bool batch_ok = batch == 1 || t.stride(0) == rows * K;
-        if (t.stride(2) == 1 && t.stride(1) == K && batch_ok) return false;
+        if ((K == 1 || t.stride(2) == 1) && (rows == 1 || t.stride(1) == K) && batch_ok) return false;
         AITER_CHECK(t.stride(1) == 1 && t.stride(2) == rows && batch_ok, "{k.name}: ", what,
                     " must be dense K-contiguous (strides (", K, ", 1)) or dense ", rows,
                     "-row-contiguous (strides (1, ", rows, ")); got strides (", t.stride(0), ", ",

@@ -459,21 +459,25 @@ def _mxfp8_direction(XQ: Tensor, WQ: Tensor) -> str | None:
     First letter A, second B. A "N" is stored [M, K] (strides (K, 1)), A "T"
     [K, M] (strides (1, M)); B "T" is stored [N, K] (strides (K, 1)), B "N"
     [K, N] (strides (1, N)). Returns "NN", "TT", "TN", "NT" or None.
+
+    The stride of a dimension of size 1 says nothing, so an operand of one row
+    (or of K == 1), the same memory either way, is row-major, as the kid
+    launchers read it.
     """
     (M, K), N = XQ.shape, WQ.shape[0]
-    if XQ.stride() == (K, 1):
-        a = "N"
-    elif XQ.stride() == (1, M):
-        a = "T"
-    else:
+
+    def stored(operand: Tensor, rows: int) -> str | None:
+        row_stride, k_stride = operand.stride()
+        if (K == 1 or k_stride == 1) and (rows == 1 or row_stride == K):
+            return "rows"  # [rows, K]
+        if row_stride == 1 and k_stride == rows:
+            return "k"  # [K, rows]
         return None
-    if WQ.stride() == (K, 1):
-        b = "T"
-    elif WQ.stride() == (1, N):
-        b = "N"
-    else:
+
+    a, b = stored(XQ, M), stored(WQ, N)
+    if a is None or b is None:
         return None
-    return a + b
+    return ("N" if a == "rows" else "T") + ("T" if b == "rows" else "N")
 
 
 # a8w8_mxfp8 (plain): XQ [M, K] / WQ [N, K] are logical views of the stored
