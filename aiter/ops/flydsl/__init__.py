@@ -292,6 +292,14 @@ _LAZY_IMPORTS = {
         ".kernels.sparse_pa_nvfp4_decode",
         "decode_select_supported",
     ),
+    "sparse_mla_fp8_prefill_flydsl": (
+        ".sparse_mla_fp8_mistral",
+        "sparse_mla_fp8_prefill_flydsl",
+    ),
+    "sparse_mla_fp8_prefill_flydsl_supported": (
+        ".sparse_mla_fp8_mistral",
+        "sparse_mla_fp8_prefill_flydsl_supported",
+    ),
     "sparse_pa_nvfp4_prefill": (
         ".kernels.sparse_pa_nvfp4_prefill",
         "sparse_pa_nvfp4_prefill",
