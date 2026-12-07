@@ -66,7 +66,7 @@ SH_TILE = tuple(
 #: CTAs (the top block ids, a multiple of NXCC) that run the shared items
 #: first, beside the others' GEMM items; 0: every CTA but 0 runs them while
 #: its plan is pending. Debug: AITER_DMK_SH_CTAS.
-SH_CTAS = int(os.environ.get("AITER_DMK_SH_CTAS", "64"))
+SH_CTAS = int(os.environ.get("AITER_DMK_SH_CTAS", "128"))
 #: AITER_DMK_NOTRAP site of a down tile's wait on its gate/up tiles.
 SH_SITE = 8
 #: LDS broadcast word of a claim (protocol's bc block).
