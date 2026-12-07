@@ -2847,6 +2847,10 @@ def large_m_kernel_specs(
     """
     s1, stage2 = config.stage1, config.stage2
     k1, k2 = config.fused_stage1, config.fused_stage2
+    if post_norm and (k2.comb_split > 1 or k2.ret_merge):
+        # The norm takes each route's RMS over its whole unweighted row: a column-split Combine sees part of
+        # the row, and ret_merge returns several routes already weighted and summed into one.
+        raise ValueError("post_norm excludes comb_split > 1 and ret_merge")
     nw = int(s1.num_waves)
     if nw not in (4, 8):
         raise ValueError(f"fused path needs 4 or 8 Stage1 waves, got {nw}")

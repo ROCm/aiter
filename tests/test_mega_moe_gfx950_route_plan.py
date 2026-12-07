@@ -199,7 +199,7 @@ def test_muse_spark_large_m_tune(mtpr):
 def test_muse_spark_large_m_specs():
     """Muse's buffers stay inside 32-bit offsets at top-8, it keeps g2_skip_pad up to MTPR 16384
     (test_skip_pad_fits_ascale_lds), and only a post-GEMM2 RMSNorm instance's Combine spec (its
-    compile key) carries the norm."""
+    compile key) carries the norm, which refuses comb_split > 1 and ret_merge."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
@@ -235,6 +235,10 @@ def test_muse_spark_large_m_specs():
         )
         assert s2_norm == s2_spec
         assert dict(c_norm)["post_norm"] and dict(c_norm)["post_norm_zero_centered"]
+        for knobs in ({"comb_split": 2}, {"ret_merge": 2}):
+            split = replace(config, fused_stage2=replace(config.fused_stage2, **knobs))
+            with pytest.raises(ValueError, match="post_norm excludes"):
+                large_m_kernel_specs(split, **kw, post_norm=True)
 
 
 def test_mega_moe_v2_refuses_w1_tags_against_its_layout():
