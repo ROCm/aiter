@@ -249,6 +249,7 @@ def gemm2_compute_v2(
     a_scale_lds=False,
     fold_rows=0,
     fold=None,
+    b_pp=False,
 ):
     """Run GEMM2, optionally using an explicitly selected expert row/tile.
 
@@ -261,7 +262,10 @@ def gemm2_compute_v2(
     a_scale_lds) makes the A slots hold BM + fold_rows rows: when the runtime
     flag ``fold`` is set, the unit also computes rows BM..BM+15 (its expert's
     next m-block, a tail of at most 16 rows), whose accumulators come back as
-    one more row group.
+    one more row group. ``b_pp`` (BM64 1-stage with early_b_load and
+    a_dma_uniform, an even K-tile count) issues each K-step's next-step B (and
+    A-scale) loads at its top, two steps an iteration in ping-pong registers,
+    so a step's MFMAs no longer wait for loads issued in the same step.
     """
     assert aStages == (4 if g2_deep_a_pipeline else kStages + 1)
     assert not g2_deep_a_pipeline or g2_b2stage
@@ -624,7 +628,86 @@ def gemm2_compute_v2(
     assert not fold_rows or (fold_rows == 16 and a_scale_lds)
     # The A-scale wait below assumes this K-step's B loads were issued before the barrier.
     assert not a_scale_lds or early_b_load
-    if const_expr(one_stage):
+    assert not b_pp or (one_stage and early_b_load and a_dma_uniform and (INTER_MAX // BK) % 2 == 0)
+    if const_expr(one_stage and b_pp):
+        # The 1-stage path with each K-step's next-step B (and A-scale, without a_scale_lds) loads issued at its
+        # top: a step's MFMAs read B loaded a step earlier. Two steps an iteration, the prefetch going to the other
+        # step's registers: a rolled one-step loop would copy it into the loop-carried registers, and each copy
+        # waits for its load. The last step reloads the last K-tile (unused) so every step issues the same loads.
+        # The K-tile count is even: the fused kernels run K = INTER_MAX.
+        n_bq = numAccN * kHalves
+
+        def issue_b_ahead(kt_rt):
+            bqf, bsf = stream_b_tile(kt_rt)
+            sa = [] if const_expr(a_scale_lds) else load_a_scale_tile(kt_rt)
+            return bqf, bsf, sa
+
+        def pack_b(bqf, bsf, sa):
+            return (
+                [bqf[j][h].load() for j in range_constexpr(numAccN) for h in range_constexpr(kHalves)]
+                + [bsf[mw].load() for mw in range_constexpr(nPairs)]
+                + list(sa)
+            )
+
+        def unpack_b(vals):
+            bqf = [
+                [fx.make_fragment_like(frag_tmpl) for _ in range_constexpr(kHalves)]
+                for _ in range_constexpr(numAccN)
+            ]
+            bsf = [fx.make_fragment_like(sc_frag_tmpl) for _ in range_constexpr(nPairs)]
+            for j in range_constexpr(numAccN):
+                for h in range_constexpr(kHalves):
+                    bqf[j][h].store(vals[j * kHalves + h])
+            for mw in range_constexpr(nPairs):
+                bsf[mw].store(vals[n_bq + mw])
+            return bqf, bsf, [fx.Int32(v) for v in vals[n_bq + nPairs :]]
+
+        def pp_step(kt_rt, bqf, bsf, sa_c):
+            last_kt = K_TILES_RT - fx.Int32(1)
+            b_next = issue_b_ahead(fx.Boolean(kt_rt < last_kt).select(kt_rt + fx.Int32(1), last_kt))
+            if const_expr(a_scale_lds):
+                # The 1-stage path's wait, with the next step's B loads (issued above) also in flight.
+                fx.rocdl.s_waitcnt(vmcnt=2 * (n_bq + nPairs) + BM // NW // (64 // (KH_TILE_A // 16))
+                    + (1 if const_expr(fold_rows) else 0))
+            gpu.barrier()
+            if const_expr(a_scale_lds):
+                sa = issue_a_scale_tile_lds(kt_rt)
+                rocdl.sched_barrier(0)
+            else:
+                sa = sa_c
+            issue_a_ds_read(kt_rt % fx.Int32(aStages))
+            if const_expr(fold_rows):  # noqa: SIM102
+                if fold:
+                    issue_a_ds_read(kt_rt % fx.Int32(aStages), chunks=[kMChunks])
+            nxt = kt_rt + fx.Int32(kStages)
+            issue_a_load_lds(nxt % fx.Int32(aStages), fx.Boolean(nxt < K_TILES_RT).select(nxt, last_kt))
+            if const_expr(a_scale_lds):
+                rocdl.sched_barrier(0)
+            mfma_cluster(bqf, bsf, sa[:kScaleSubBlocks], kt_rt)
+            if const_expr(fold_rows):  # noqa: SIM102
+                if fold:
+                    for J in range_constexpr(numAccN):
+                        mma_one_j(J, J % 2, shift_scale_word(sa[kScaleSubBlocks], kt_rt),
+                            shift_scale_word(Vec(bsf[J // 2].load())[0], kt_rt), bqf, a_frags, c_frags, mma_atoms,
+                            i0=kMChunks, single_rg=True, rg_off=0, k_halves=kHalves)
+            return b_next
+
+        for kp_iv, state in range(
+            fx.Int32(0),
+            K_TILES_RT // fx.Int32(2),
+            fx.Int32(1),
+            init=load_c_carry() + pack_b(*issue_b_ahead(fx.Int32(0))),
+            unroll=1,
+        ):
+            n_c = store_c_carry(state)
+            kt_rt = fx.Int32(kp_iv) * fx.Int32(2)
+            b_mid = pp_step(kt_rt, *unpack_b(state[n_c:]))
+            b_end = pp_step(kt_rt + fx.Int32(1), *b_mid)
+            results = yield load_c_carry() + pack_b(*b_end)
+        store_c_carry(results)
+        # The epilogue reuses the LDS the two trailing copies write.
+        wait_lds_barrier(0)
+    elif const_expr(one_stage):
         # BM64 with a 64-column per-wave slab (NW4 BN256 / NW8 BN512) uses the 1-stage B path.
         for kt_iv, state in range(
             fx.Int32(0),

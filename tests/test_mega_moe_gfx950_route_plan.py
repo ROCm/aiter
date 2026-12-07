@@ -748,6 +748,8 @@ _LATE_KNOBS = (
     "shared_kernel_16ths",
     "bf16_rows_always",
     "en_order",
+    "khalf_pipe",
+    "b_pp",
 )
 
 
