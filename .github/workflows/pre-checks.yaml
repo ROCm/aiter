@@ -60,7 +60,9 @@ jobs:
       - name: Install dependencies
         run: pip3 install pytest==8.3.4
       - name: Run heavy CI gate tests
-        run: python3 -m pytest -q tests/test_heavy_ci_gate.py
+        run: |
+          python3 -m pytest -q tests/test_heavy_ci_gate.py
+          python3 .github/scripts/aiter_heavy_ci_status_selftest.py
 
   black:
     name: Check Code Style with Black
