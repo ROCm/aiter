@@ -10,8 +10,9 @@ Checks, on the shapes of `model_configs/muse_spark_open_mi350p_bf16_tuned_gemm.c
 2. the three per-channel scale layouts (``[N]``, ``[N, 1]``, ``[1, N]``) give
    one result, and per-tensor scales, which the hipBLASLt rows were not tuned
    for, a correct one;
-3. on gfx950 with 128 CUs, the tuned M rows resolve to their hipBLASLt solution,
-   and a lookup for 256 CUs does not see them;
+3. on gfx950 with 128 CUs, the tuned M rows resolve to their hipBLASLt solution
+   where the installed hipBLASLt runs the row's kernel at its index (else to any
+   other candidate), and a lookup for 256 CUs does not see them;
 4. a row whose kernel name the installed hipBLASLt does not run at its index
    falls back to the default.
 
@@ -45,13 +46,14 @@ BF16 = "torch.bfloat16"
 
 
 def table_rows():
-    """{(N, K): {M: (libtype, solidx)}} of the tuned table."""
+    """{(N, K): {M: (libtype, solidx, kernelName)}} of the tuned table."""
     rows = {}
     with open(TABLE) as f:
         for r in csv.DictReader(f):
             rows.setdefault((int(r["N"]), int(r["K"])), {})[int(r["M"])] = (
                 r["libtype"],
                 int(r["solidx"]),
+                r["kernelName"],
             )
     return rows
 
@@ -138,9 +140,15 @@ def check_lookup():
         return 0
     fails = 0
     for (n, k), sols in table_rows().items():
-        for m, (libtype, sol) in sols.items():
+        for m, (libtype, sol, name) in sols.items():
             cfg = lookup(m, n, k)
-            if cfg["libtype"] != libtype or int(cfg["solidx"]) != sol:
+            picked = (cfg["libtype"], int(cfg["solidx"]))
+            if libtype != "hipblaslt" or tg._hipblaslt_solution_matches(sol, name):
+                ok = picked == (libtype, sol)
+            else:
+                # The installed hipBLASLt runs another kernel at this index.
+                ok = picked != (libtype, sol)
+            if not ok:
                 fails += 1
                 print(f"FAIL N={n} K={k} M={m}: picked {cfg}, row has {libtype} {sol}")
             other = lookup(m, n, k, cu_num=256)
@@ -153,7 +161,7 @@ def check_lookup():
                 print(f"FAIL N={n} K={k} M={m}: a 256-CU lookup picked the 128-CU row")
     # A row naming another kernel than this hipBLASLt runs at its index.
     n, k = SHAPES[0]
-    m = min(m for m, (lib, _) in table_rows()[(n, k)].items() if lib == "hipblaslt")
+    m = min(m for m, (lib, _, _) in table_rows()[(n, k)].items() if lib == "hipblaslt")
     real = tg.getHipblasltKernelName
     try:
         tg.getHipblasltKernelName = lambda solidx: "not-this-kernel"
