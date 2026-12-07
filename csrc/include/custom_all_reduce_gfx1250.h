@@ -179,13 +179,6 @@ void get_graph_buffer_ipc_meta(fptr_t _fa, int64_t handle_out, int64_t offset_ou
 void register_graph_buffers_ipc(fptr_t _fa,
                                 const std::vector<int64_t>& handle_ptrs,
                                 const std::vector<int64_t>& offset_ptrs);
-// Re-capture support: undo every graph-buffer registration of _fa (any
-// transport). Only after every graph captured through _fa is destroyed; see
-// CustomAllreduce::release_graph_buffers.
-void release_graph_buffers(fptr_t _fa);
-// Registration bookkeeping (CustomAllreduce::GraphBufferState order) written
-// as int64 values to the host buffer at state_out.
-void get_graph_buffer_state(fptr_t _fa, int64_t state_out);
 void start_sync_latency(fptr_t _fa, int64_t blocks);
 void end_sync_latency(fptr_t _fa, int64_t blocks);
 void two_sync_latency(fptr_t _fa, int64_t blocks);

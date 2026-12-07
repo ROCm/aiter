@@ -312,18 +312,6 @@ def register_graph_buffers(
 ) -> None: ...
 
 
-# Re-capture support: undo every graph-buffer registration of _fa. Call through
-# CustomAllreduce.release_graph_buffers, which documents the contract.
-@compile_ops("module_custom_all_reduce", develop=True)
-def release_graph_buffers(_fa: int) -> None: ...
-
-
-# Writes len(GRAPH_BUFFER_STATE_FIELDS) int64 values to the host buffer at
-# state_out (see CustomAllreduce.graph_buffer_state).
-@compile_ops("module_custom_all_reduce", develop=True)
-def get_graph_buffer_state(_fa: int, state_out: int) -> None: ...
-
-
 @compile_ops("module_custom_all_reduce", develop=True)
 def allocate_meta_buffer(size: int) -> int: ...
 
@@ -616,14 +604,6 @@ def get_graph_buffer_ipc_meta_gfx1250(
 def register_graph_buffers_gfx1250_ipc(
     _fa: int, handle_ptrs: list[int], offset_ptrs: list[int]
 ) -> None: ...
-
-
-@compile_ops(GFX1250_MD_NAME, fc_name="release_graph_buffers", develop=True)
-def release_graph_buffers_gfx1250(_fa: int) -> None: ...
-
-
-@compile_ops(GFX1250_MD_NAME, fc_name="get_graph_buffer_state", develop=True)
-def get_graph_buffer_state_gfx1250(_fa: int, state_out: int) -> None: ...
 
 
 @compile_ops(GFX1250_MD_NAME, fc_name="start_sync_latency", develop=True)

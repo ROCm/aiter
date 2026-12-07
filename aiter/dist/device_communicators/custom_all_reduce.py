@@ -701,6 +701,50 @@ def _should_use_vmm(is_gfx1250: bool) -> bool:
 # IPC/VMM. Only a request: the probe can still turn it down.
 _USE_SYMM_MEM_ENV = "AITER_CUSTOM_AR_USE_SYMM_MEM"
 
+# AITER_CUSTOM_AR_RECAPTURE=1: the engine captures CUDA graphs more than once
+# with the same communicator, so capture must leave nothing behind.
+#
+# Why
+#   On the registered capture path (the IPC transport's default), each
+#   capture's flush (flush_graph_buffers) exports this rank's captured buffers
+#   with hipIpcGetMemHandle, maps every peer's with hipIpcOpenMemHandle and
+#   writes one rank_data slot per captured collective. All of it lives as long
+#   as the communicator, which suits engines that capture once. An engine that
+#   re-captures with the same communicator (e.g. an online tuning loop that
+#   swaps in new kernels and captures again instead of restarting) leaks on
+#   every round:
+#     * GPU memory. The peers' mappings keep each round's freed segments
+#       resident, and the next round's new segments are mapped again
+#       (~0.33 GiB per peer per round measured on TP4). On ROCm 7.1.1 to 7.2.x
+#       the exporting process also keeps every allocation it exported resident
+#       until it exits: ROCr's IPC export imports its own dmabuf and never frees
+#       that handle (fixed in rocm-systems develop). Unmapping on the peers
+#       cannot return that memory, so no release API can fix it there.
+#     * rank_data slots, until "Rank data buffer is overflowed".
+# How
+#   Set AITER_CUSTOM_AR_RECAPTURE=1 on every rank before the communicators are
+#   created (it is read in CustomAllreduce.__init__). Captured collectives then
+#   take the copy-in path: each input is copied into the input pool exchanged
+#   at init, the path expandable_segments and ATOM's PIECEWISE graphs already
+#   use. A capture records no buffer, so its flush exports nothing, maps
+#   nothing and takes no slot, and any number of rounds leaves no state behind
+#   on every ROCm version. Old graphs are freed as usual (destroy them, then
+#   torch.cuda.empty_cache()).
+# Cost
+#   One device-to-device copy of each captured collective's input into the
+#   pool. The FlyDSL pull all-reduce + RMSNorm (AITER_FLY_AR_PULL), which reads
+#   registered inputs in place, declines those calls and the next backend
+#   serves them.
+# Safety
+#   * Off by default: without the variable nothing changes.
+#   * It is one more vote in _agree_capture_path, like a host opt-out, so every
+#     rank still takes part in the vote. If only some ranks set it, every rank
+#     captures on the copy-in path (with a warning) rather than splitting.
+#   * A host cannot turn it off with enable_register_for_capturing = True.
+#   * Eager collectives are not affected; they always use the input pool or
+#     registered eager buffers.
+_RECAPTURE_ENV = "AITER_CUSTOM_AR_RECAPTURE"
+
 _is_gfx1250 = _detect_gfx1250()
 _use_vmm = _should_use_vmm(_is_gfx1250)
 # gfx1250 only. symm_mem gives out raw peer pointers, and init_custom_ar_gfx1250
@@ -1293,20 +1337,6 @@ class _SymmMemBufferProxy:
         )
 
 
-# Field names of CustomAllreduce.graph_buffer_state(), in the order the C++
-# side writes them (CustomAllreduce::GraphBufferState in custom_all_reduce.cuh
-# and custom_all_reduce_gfx1250.cuh). Slot counts are rank_data entries.
-GRAPH_BUFFER_STATE_FIELDS = (
-    "eager_ipc_handles",  # peer allocations mapped by eager registration
-    "graph_ipc_handles",  # peer allocations mapped only by graph registration
-    "input_slots",  # slots taken from the bottom (eager + graph inputs)
-    "output_slots",  # slots taken from the top (graph outputs, gfx9 only)
-    "eager_input_slots",  # bottom slots release_graph_buffers() keeps
-    "pending_buffers",  # recorded by a capture, not registered yet
-    "total_slots",  # capacity of rank_data
-)
-
-
 class CustomAllreduce:
     defers_capture_registration = True
 
@@ -1357,8 +1387,6 @@ class CustomAllreduce:
             self._ops_get_graph_buffer_count = ops.get_graph_buffer_count_gfx1250
             self._ops_get_graph_buffer_ptrs = ops.get_graph_buffer_ptrs_gfx1250
             self._ops_register_graph_buffers = ops.register_graph_buffers_gfx1250
-            self._ops_release_graph_buffers = ops.release_graph_buffers_gfx1250
-            self._ops_get_graph_buffer_state = ops.get_graph_buffer_state_gfx1250
             # transport-coupled ops (init / register)
             # symm_mem provides raw VA pointers (same as VMM), so use ptr-list ops.
             if self._use_symm_mem or self._use_vmm:
@@ -1390,8 +1418,6 @@ class CustomAllreduce:
             self._ops_get_graph_buffer_count = ops.get_graph_buffer_count
             self._ops_get_graph_buffer_ptrs = None
             self._ops_register_graph_buffers = ops.register_graph_buffers
-            self._ops_release_graph_buffers = ops.release_graph_buffers
-            self._ops_get_graph_buffer_state = ops.get_graph_buffer_state
 
     def __init__(
         self,
@@ -1422,6 +1448,8 @@ class CustomAllreduce:
         self._register_for_capturing_init = False
         self._register_for_capturing_requested = False
         self._register_for_capturing_opt_out = False
+        # AITER_CUSTOM_AR_RECAPTURE (see _RECAPTURE_ENV): capture on copy-in.
+        self._recapture = env_flag(_RECAPTURE_ENV)
         self._is_gfx1250 = _is_gfx1250  # kernel dimension (arch)
         # Lamport fused AR + RMSNorm size cap and plain all-reduce's; 0 until
         # their inbox is set up.
@@ -1570,6 +1598,18 @@ class CustomAllreduce:
                     "expandable-segment pointers cannot be IPC-exported "
                     "(issue #4174). Re-checked when capture() is entered."
                 )
+            enable_register_for_capturing = False
+        # Re-capturing engines (_RECAPTURE_ENV) capture on copy-in. Applied
+        # after _register_for_capturing_requested on purpose: every rank still
+        # takes part in _agree_capture_path's vote, which is where the variable
+        # is enforced, so a rank without it does not wait on the others there.
+        if self._recapture and enable_register_for_capturing:
+            logger.info(
+                "%s is set: custom allreduce captures CUDA graphs on the "
+                "copy-in path, so re-capturing leaks no IPC mappings or "
+                "rank_data slots.",
+                _RECAPTURE_ENV,
+            )
             enable_register_for_capturing = False
         self._register_for_capturing = enable_register_for_capturing
         self._register_for_capturing_init = enable_register_for_capturing
@@ -2470,17 +2510,21 @@ class CustomAllreduce:
         # that differ on it fall back to copy-in instead of hanging.
         if not self._register_for_capturing_requested:
             return False
+        # _RECAPTURE_ENV is a vote here rather than an __init__ decision, so a
+        # host's enable_register_for_capturing = True cannot override it.
         decisions = self._pool.all_gather_object(
             not self._register_for_capturing_opt_out
+            and not self._recapture
             and not _expandable_segments_enabled()
         )
         agreed = all(decisions)
         if len(set(decisions)) > 1:
             logger.warning(
                 "Ranks disagree on the custom-allreduce capture path "
-                "(registered per rank: %s; expandable_segments off and "
-                "no host opt-out). Using copy-in on every rank.",
+                "(registered per rank: %s; expandable_segments off, no host "
+                "opt-out and no %s). Using copy-in on every rank.",
                 decisions,
+                _RECAPTURE_ENV,
             )
         elif agreed and not self.enable_register_for_capturing:
             logger.info(
@@ -2552,108 +2596,6 @@ class CustomAllreduce:
     def register_graph_buffers(self):
         """Batch-register graph-captured buffer addresses."""
         self._pool.flush_graph_buffers(self._ptr)
-
-    def release_graph_buffers(self) -> None:
-        """Undo every graph-buffer registration so the object can serve another
-        round of CUDA graph captures.
-
-        Why
-        ---
-        Every ``capture()`` ends with ``flush_graph_buffers``, which maps each
-        peer's captured buffers into this process (``hipIpcOpenMemHandle``)
-        and takes one ``rank_data`` slot per captured collective. Both used to
-        live as long as this object. That suits the original design, where an
-        engine captures its graphs once per ``CustomAllreduce`` lifetime. An
-        engine that re-captures with the same communicator (for example an
-        online tuning loop that swaps in new kernels and captures again within
-        seconds instead of restarting the engine for minutes) leaked on every
-        round:
-
-        * GPU memory. The old graphs' pool memory is freed by its owner, but
-          the peers' IPC mappings keep the physical pages alive, so it never
-          goes back to the GPU. The next capture allocates new segments with
-          new IPC handles, and those are mapped again. Measured on TP4: 27 new
-          mappings and ~0.33 GiB per peer per round, while
-          ``torch.cuda.memory_allocated()`` stays flat.
-        * ``rank_data`` slots. The slot cursors only move inwards, so enough
-          rounds end in "Rank data buffer is overflowed".
-
-        This method unmaps what graph registration mapped and returns its
-        slots. It does the same for the FlyDSL pull all-reduce + RMSNorm
-        engine (``AITER_FLY_AR_PULL``), whose registration ``capture()`` also
-        drives and which leaked the same way (its address table ends in
-        "address table full").
-
-        How to use
-        ----------
-        On every rank, between two capture rounds::
-
-            del graphs                     # 1. every graph captured through this
-                                           #    communicator (or graph.reset())
-            ca.release_graph_buffers()     # 2. or, for every group at once,
-                                           #    parallel_state.release_graph_buffers()
-            torch.cuda.empty_cache()       # 3. optional: hand the old pool back
-            with graph_capture(): ...      # 4. capture the new graphs as usual
-
-        It is not a collective and needs no ordering between ranks: it only
-        touches this rank's mappings of its peers and this rank's slots. The
-        next capture's flush is still the collective that pairs the ranks'
-        buffers. A peer's old memory goes back to its GPU once the peer has
-        freed it and every rank that mapped it has called this, so call it on
-        every rank. Engines that capture once never need to call it; without
-        the call, registration behaves exactly as before it existed.
-
-        Safety
-        ------
-        * Every graph captured through this communicator before the call must
-          be destroyed first. A captured kernel has the address of its
-          ``rank_data`` slot baked in, and the slot holds the peers' mapped
-          addresses. Replaying such a graph after the release reads slots the
-          next capture overwrites and peer memory that is no longer mapped: a
-          GPU page fault, or silently wrong results. This cannot be detected
-          here, so it is the caller's contract.
-        * Refused inside ``capture()``: the buffers that capture recorded would
-          be dropped while its kernels already point at their slots.
-        * Eager registrations are kept: the peers' meta buffers, the input
-          pool, tensors passed to ``register_input_buffer`` /
-          ``register_output_buffer`` and the Lamport inboxes stay mapped and
-          registered, so eager and copy-in collectives keep working unchanged.
-        * The device is synchronized first, so replays still in flight finish
-          before their mappings go away.
-        * Buffers recorded by a capture that failed before its flush are
-          dropped too, so they cannot leak into the next flush.
-        * A no-op when nothing is registered, when called twice in a row, and
-          after ``close()``.
-        """
-        if self._IS_CAPTURING:
-            raise RuntimeError(
-                "custom allreduce: release_graph_buffers() was called inside "
-                "capture(). Destroy the old graphs and release their buffers "
-                "between captures, not during one."
-            )
-        if getattr(self, "_ptr", 0):
-            # The C++ side synchronizes and unmaps on the current device.
-            with torch.cuda.device(self.device):
-                self._ops_release_graph_buffers(self._ptr)
-        fly_pull = getattr(self, "_fly_pull", None)
-        if fly_pull is not None:
-            fly_pull.release_graph_buffers()
-
-    def graph_buffer_state(self) -> dict[str, int] | None:
-        """Graph-buffer registration bookkeeping of the C++ object, keyed by
-        ``GRAPH_BUFFER_STATE_FIELDS``; None once closed. For tests and leak
-        checks: right after ``release_graph_buffers()``, ``graph_ipc_handles``,
-        ``output_slots`` and ``pending_buffers`` are 0 and ``input_slots``
-        equals ``eager_input_slots``. Without a release, ``graph_ipc_handles``
-        and the slot counts only grow from one capture to the next."""
-        if not getattr(self, "_ptr", 0):
-            return None
-        # Host memory: the C side writes through a plain pointer.
-        out = torch.zeros(
-            len(GRAPH_BUFFER_STATE_FIELDS), dtype=torch.int64, device="cpu"
-        )
-        self._ops_get_graph_buffer_state(self._ptr, out.data_ptr())
-        return dict(zip(GRAPH_BUFFER_STATE_FIELDS, out.tolist()))
 
     # Group sizes the all-gather, all-gatherv and reduce-scatter kernels are
     # built for off gfx1250; the all-reduce also runs at 6.

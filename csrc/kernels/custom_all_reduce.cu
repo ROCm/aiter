@@ -542,22 +542,6 @@ void register_graph_buffers(fptr_t _fa,
     fa->register_graph_buffers(handles.data(), offsets.data());
 }
 
-// Undo every graph-buffer registration (unmap the peer allocations mapped by
-// register_graph_buffers, reclaim their rank_data slots) so the object can
-// serve another capture round. Every graph captured through _fa must already
-// be destroyed. Why, how and the safety contract:
-// CustomAllreduce::release_graph_buffers in custom_all_reduce.cuh.
-void release_graph_buffers(fptr_t _fa)
-{ reinterpret_cast<aiter::CustomAllreduce*>(_fa)->release_graph_buffers(); }
-
-// Writes CustomAllreduce::kGraphBufferStateLen int64 values to the host
-// buffer at state_out, in CustomAllreduce::GraphBufferState order.
-void get_graph_buffer_state(fptr_t _fa, int64_t state_out)
-{
-    auto state = reinterpret_cast<aiter::CustomAllreduce*>(_fa)->graph_buffer_state();
-    std::memcpy((void*)state_out, state.data(), state.size() * sizeof(int64_t));
-}
-
 // ---- ROCm-specific utilities ----
 
 #ifdef USE_ROCM
