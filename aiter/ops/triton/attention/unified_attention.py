@@ -18,6 +18,7 @@ from aiter.ops.triton._triton_kernels.attention.unified_attention import (
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
 from aiter.ops.triton.utils.device_info import get_num_sms
+from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_dtype_str,
@@ -135,6 +136,7 @@ _UA2D_FUSED_EPILOGUE_MIN_KV = int(
 
 
 DEVICE_ARCH = arch_info.get_arch()
+_LOGGER = AiterTritonLogger()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
 WARP_SIZE = 32 if IS_DEVICE_ARCH_GFX12 else 64
 
@@ -914,6 +916,8 @@ def unified_attention(
                 _unified_attention_2d_gfx950(params)
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
+        elif _gfx942_long_prefill_hip_supported(params):
+            _unified_attention_2d_gfx942_long_prefill_hip(params)
         else:
             _unified_attention_2d_triton(params)
         if epilogue and not fused_2d_gate:
@@ -1222,6 +1226,102 @@ def is_reduce_split_rebalance_gluon_available(
         and d % 32 == 0
         and triton.next_power_of_2(NUM_SEGMENTS) == NUM_SEGMENTS
     )
+
+
+# gfx942: a prefill call at head size 512 with FP8 q and KV (the global layers of
+# Gemma 4 31B, 32 q / 4 KV heads, pages of 64) runs on the Triton 2d kernel at
+# 44-48% of the MI300X FP8 peak on 16k-token chunks. Such a call takes the HIP
+# kernel of csrc/kernels/unified_attention_long_prefill_gfx942.cu instead, the
+# same program (128-row query blocks, 32-key tiles, the 2d grid) on 4 waves of 32
+# rows with the accumulator pinned to AGPRs: 65-74% of the FP8 peak on those
+# chunks, with a lower error against fp32 (P is scaled by 2^7 before its FP8
+# cast). The route boundary, by the call's longest query and longest sequence,
+# where it measured faster than the 2d kernel, the split-KV 3d kernel of short
+# chunks and the Gluon long-prefill kernel: (from query tokens, from sequence
+# tokens), the first band the longest query reaches decides.
+_GFX942_LONG_PREFILL_HIP_ROUTE = ((1280, 0), (1024, 8192), (640, 2560), (512, 32768))
+_GFX942_LONG_PREFILL_HIP_BLOCK_SIZE = 64
+_GFX942_LONG_PREFILL_HIP_QPK = 8
+# set when the JIT module fails to build or load: the 2d kernel keeps the calls
+_gfx942_long_prefill_hip_failed = False
+
+
+def _gfx942_long_prefill_hip_route(max_seqlen_q: int, max_seqlen_k: int) -> bool:
+    for min_q, min_k in _GFX942_LONG_PREFILL_HIP_ROUTE:
+        if max_seqlen_q >= min_q:
+            return max_seqlen_k >= min_k
+    return False
+
+
+def _gfx942_long_prefill_hip_supported(params: _UAParams) -> bool:
+    """A call use_2d_kernel sends to the 2d kernel that the gfx942 HIP
+    long-prefill kernel takes instead."""
+    lim = 2**31
+    return bool(
+        DEVICE_ARCH == "gfx942"
+        and not _gfx942_long_prefill_hip_failed
+        and _gfx942_long_prefill_hip_route(params.max_seqlen_q, params.max_seqlen_k)
+        and params.causal
+        and params.head_size == 512
+        and params.head_size_v == 512
+        and params.q_dtype == e4m3_dtype
+        and params.kv_cache_dtype == e4m3_dtype
+        and params.v_cache_dtype == e4m3_dtype
+        and params.out.dtype == torch.bfloat16
+        and not params.all_decode
+        and not params.shuffled_kv_cache
+        and params.sliding_window <= 0
+        and params.softcap == 0
+        and not params.use_alibi_slopes
+        and not params.use_qq_bias
+        and params.sinks is None
+        and params.output_scale is None
+        and params.q_descale is not None
+        and params.k_descale is not None
+        and params.v_descale is not None
+        and params.block_size == _GFX942_LONG_PREFILL_HIP_BLOCK_SIZE
+        and params.num_queries_per_kv == _GFX942_LONG_PREFILL_HIP_QPK
+        and params.q.stride(2) == 1
+        and params.out.stride(2) == 1
+        and params.k.stride(3) == 1
+        and params.v.stride(3) == 1
+        and max(params.q.stride(0), params.q.stride(1)) < lim
+        and max(params.out.stride(0), params.out.stride(1)) < lim
+        and max(params.k.stride(1), params.k.stride(2)) < lim
+        and max(params.v.stride(1), params.v.stride(2)) < lim
+        and params.block_table.stride(0) < lim
+    )
+
+
+def _unified_attention_2d_gfx942_long_prefill_hip(params: _UAParams):
+    """The call on the gfx942 HIP long-prefill kernel (an AITER JIT module, built
+    on first use); the 2d kernel when the module cannot be built or loaded."""
+    global _gfx942_long_prefill_hip_failed
+    try:
+        from aiter.ops.unified_attention_long_prefill_gfx942 import (
+            unified_attention_long_prefill_gfx942,
+        )
+
+        unified_attention_long_prefill_gfx942(
+            params.out,
+            params.q,
+            params.k,
+            params.v,
+            params.block_table,
+            params.seqused_k,
+            params.cu_seqlens_q,
+            params.softmax_scale,
+            params.q_descale,
+            params.k_descale,
+            params.v_descale,
+            params.num_seqs,
+        )
+    except Exception as e:  # noqa: BLE001
+        _gfx942_long_prefill_hip_failed = True
+        _LOGGER.warning(
+            f"gfx942 long-prefill HIP kernel unavailable ({e}); the 2d kernel takes its calls"
+        )
+        _unified_attention_2d_triton(params)
 
 
 def _reject_nvfp4_kv_on_triton(params: _UAParams):
