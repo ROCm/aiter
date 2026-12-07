@@ -22,7 +22,12 @@ from ..jit.utils.chip_info import (
     log_tuned_cu_fallback,
 )
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
-from ..ops.gemm_op_common import find_padded_m_row, find_tuned_row, get_padded_m
+from ..ops.gemm_op_common import (
+    find_padded_m_row,
+    find_tuned_row,
+    get_padded_m,
+    warm_up_tuned_shape,
+)
 from ..utility import dtypes
 
 _FLYDSL_AVAILABLE = importlib.util.find_spec("flydsl") is not None
@@ -114,6 +119,7 @@ def compute_gemm_SplitK(M: int, N: int, K: int, tile_m: int, tile_n: int, tile_k
 def get_GEMM_config(M: int, N: int, K: int, device: int | None = None):
     """Tuned row of the shape. device is a HIP ordinal and defaults to the current device."""
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
+    warm_up_tuned_shape(tuned_file, N, K)
     if not hasattr(get_GEMM_config, "gemm_dict"):
         gemm_dict = pd.read_csv(
             AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
@@ -260,6 +266,9 @@ def _a4w4_mxscale_config(
 
     gfx = get_gfx()
     cu_num = get_cu_num() if device is None else get_cu_num_custom_op(device)
+    warm_up_tuned_shape(
+        AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE_FILE, N, K
+    )
     rows = _load_a4w4_mxscale_tuned(
         AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE_FILE
     )
