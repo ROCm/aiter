@@ -63,6 +63,7 @@ def build_gemm_a8w8_task(
     lds_base=None,
     gate_up: Constexpr[bool] = False,
     swiglu_limit: Constexpr[float] = 0.0,
+    c_cache_modifier: Constexpr[int] = 0,
 ):
     """Build the existing FP8 GEMM as a kernel or an inlinable tile task.
 
@@ -70,6 +71,10 @@ def build_gemm_a8w8_task(
     batch/split-K index, and may lend its LDS arena through ``lds_base[0]``.
     All workgroup threads must call the task. It retires output stores and
     ends in a workgroup barrier before the caller can reuse that arena.
+
+    ``c_cache_modifier``: the output (and fused e8m0) stores' cache policy, so
+    a task inlined in a persistent kernel can hand its tile to CTAs on other
+    XCCs (e.g. SCOPE_DEV) without a kernel boundary.
 
     Returns (task, block_threads, kernel_name, layout), where layout contains
     the required LDS ``arena`` size. Arithmetic and tensor layouts are shared
@@ -249,6 +254,7 @@ def build_gemm_a8w8_task(
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
         + ("_gateup" if gate_up else "")
+        + (f"_cp{c_cache_modifier}" if c_cache_modifier else "")
     )
 
     task_decorator = (
@@ -1007,7 +1013,7 @@ def build_gemm_a8w8_task(
             C_TILE = (tile_m, C_LDS_ROW)
             gtC = _gv(gC_base, c_off_rt, (mn_oob, tile_n), (ldc64, 1))
             atomC, coordC = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                fx.rocdl.TensorStore(),
+                fx.rocdl.TensorStore(cache_modifier=c_cache_modifier),
                 gtC,
                 fx.make_layout(C_TILE, (C_LDS_ROW, 1)),
                 C_TILE,
@@ -1040,6 +1046,14 @@ def build_gemm_a8w8_task(
             lds_bf = fx.recast_iter(out_cls, base_ptr)
             c8 = fx.recast_iter(fx.Int8, arg_c)
             s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
+            if const_expr(c_cache_modifier):
+                from aiter.ops.flydsl.kernels.buffer_ops import (
+                    buffer_store,
+                    create_buffer_resource_from_addr,
+                )
+
+                rsrc_c8 = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(c8)))
+                rsrc_s8 = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(s8)))
             v2i32_ty = T.vec(2, T.i32)
             width_divisor = 2 if gate_up else 1
             GN = tile_n // (32 * width_divisor)
@@ -1110,15 +1124,33 @@ def build_gemm_a8w8_task(
                             v2i32_ty=v2i32_ty,
                             rocdl=rocdl,
                         )
-                        fx.ptr_store(
-                            fx.Vector(packed).bitcast(fx.Int8),
-                            fx.add_offset(c8, c_off + q * 8),
-                        )
+                        if const_expr(c_cache_modifier):
+                            buffer_store(
+                                packed,
+                                rsrc_c8,
+                                fx.Int32(c_off + q * 8),
+                                cache_modifier=c_cache_modifier,
+                                offset_is_bytes=True,
+                            )
+                        else:
+                            fx.ptr_store(
+                                fx.Vector(packed).bitcast(fx.Int8),
+                                fx.add_offset(c8, c_off + q * 8),
+                            )
                     s_off = row64 * srow + sbase_blk + fx.Int64(j)
-                    fx.ptr_store(
-                        Vec.from_elements([fx.Uint8(e8)], fx.Int8),
-                        fx.add_offset(s8, s_off),
-                    )
+                    if const_expr(c_cache_modifier):
+                        buffer_store(
+                            fx.Int8(fx.Int32(e8)),
+                            rsrc_s8,
+                            fx.Int32(s_off),
+                            cache_modifier=c_cache_modifier,
+                            offset_is_bytes=True,
+                        )
+                    else:
+                        fx.ptr_store(
+                            Vec.from_elements([fx.Uint8(e8)], fx.Int8),
+                            fx.add_offset(s8, s_off),
+                        )
 
         if const_expr(inline_task):
             workgroup_barrier(use_cluster=False)

@@ -388,6 +388,8 @@ class MegaMoEGfx1250:
         eligibility as routed-only execution, without a separate token limit.
         Shared tiles follow the routed configuration selected by that common
         receive bound; local shared input M only determines the local work size.
+        A step the megakernel serves runs gate/up, down and the add inside
+        its one launch instead (megakernel.shared).
         If S1F is unavailable, MoE runs standalone A8W8 gate/up and down
         before combine, using the same prepared inputs and output buffers.
         A positive swiglu_limit also uses standalone shared computation:
@@ -416,11 +418,21 @@ class MegaMoEGfx1250:
             and not quant_bits
             and bias1 is None
             and bias2 is None
-            # The megakernel's reduce adds nothing to the routed sum: a step
-            # that hands in the shared expert's output runs the staged combine.
+            # The megakernel's reduce adds only the shared experts it ran
+            # itself: a step that hands in a shared output runs the staged
+            # combine.
             and shared_add is None
             and shared_ready is None
-            and shared_experts is None
+            and (
+                shared_experts is None
+                or (
+                    # Its fused gate/up is unclamped SiLU, like S1F's.
+                    self.recipe.compute.swiglu_limit == 0
+                    and shared_experts.x.shape == hidden_states.shape
+                    and shared_experts.x.device == hidden_states.device
+                    and mk.serves_shared(shared_experts, hidden_states.shape[0])
+                )
+            )
         ):
             # Every rank passes the same bound, so the ranks agree on the path.
             # A plan an earlier staged layer started for this step is dropped.
@@ -435,6 +447,7 @@ class MegaMoEGfx1250:
                 w2_scale=w2_scale,
                 recv_token_bound=recv_token_bound,
                 situ=self._situ_floats(),
+                shared_experts=shared_experts,
             )
         step_kw = {}
         s1f = False

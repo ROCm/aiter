@@ -44,7 +44,7 @@ from ..s1f_stage1 import (
     SCOPE_SYS,
     _uniform,
 )
-from . import dispatch_compact, dispatch_slots, protocol
+from . import dispatch_compact, dispatch_slots, protocol, shared
 from .protocol import (
     FLAG_SPAN,
     N_TICKET,
@@ -52,6 +52,7 @@ from .protocol import (
     NOW_HZ,
     POLL_SLEEP,
     RED_ELEMS,
+    RT_N,
     SEG_BITS,
     TALLY_CHUNK,
     TALLY_MAX,
@@ -107,6 +108,7 @@ def make_megakernel(
     g2_early=0,
     g2_early_after=1,
     lds_interleave2=0,
+    shared_experts=(),
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -124,7 +126,16 @@ def make_megakernel(
     ``arena`` (window handle), ``x``, ``ids``, ``wts``, ``out``, ``ctl``, then
     ``i32_tok`` (this rank's tokens), ``i32_rows`` (rows the GEMMs may see),
     ``addr_route`` (compact: the route slots, i32 per route; STREAM: its
-    scratch, config.stream_layout), ``f32_swiglu_limit``, ``stream``.
+    scratch, config.stream_layout), ``f32_swiglu_limit``, ``f32_situ_beta``,
+    ``f32_situ_linear_beta``, then the shared experts' pointers ``sh_x``,
+    ``sh_x_scale``, ``sh_w1``, ``sh_w1_scale``, ``sh_w2``, ``sh_w2_scale``,
+    ``sh_a2``, ``sh_a2_scale``, ``sh_out`` (any pointer without them), and
+    ``stream``.
+
+    ``shared_experts``: ``(experts, inter_dim)`` of local MXFP8 SiLU shared
+    FFNs (SharedExperts' layout, ``tokens`` rows each) the kernel runs and
+    adds to its output (megakernel.shared); ``()`` for none. The host's
+    control tensor then holds shared.shared_ctl_words past the route stamps.
 
     ``g2_early`` (compact STREAM with the XQ queue only; 0 = off): one CTA in
     ``g2_early`` of each XCC group leaves GEMM1 for GEMM2 after
@@ -287,6 +298,29 @@ def make_megakernel(
         PROD_LDS = TBL_OFF + (4 * NPOS2 + 32) * 4
     TR_BASE = CTL_WORDS  # i64 stamps [G][TR_N] after the control words
     RT_BASE = TR_BASE + 2 * G * TR_N  # i64 [RT_N][4] per-route stamps
+    # Shared experts' counters (megakernel.shared) past the route stamps.
+    SE, SI = (int(v) for v in shared_experts) if shared_experts else (0, 0)
+    sh_kw = {"SE": SE}
+    if SE:
+        SH_TM, SH_TN = shared.SH_TILE[0], shared.SH_TILE[1]
+        sh_kw.update(
+            SI=SI,
+            SH_TM=SH_TM,
+            SH_NTU=2 * SI // SH_TN,
+            SH_NTD=H // SH_TN,
+            SH_MTS=-(-int(max_tok_per_rank) // SH_TM),
+            SH_BASE=RT_BASE + 8 * RT_N,
+            SH_WORDS=shared.shared_ctl_words(max_tok_per_rank=max_tok_per_rank),
+            SH_CTAS=shared.SH_CTAS,
+        )
+        P_ = int(producers) if (bool(stream) and COMPACT) else 0
+        if shared.SH_CTAS % shared.NXCC or shared.SH_CTAS > G - P_ - 2:
+            raise ValueError(
+                f"SH_CTAS={shared.SH_CTAS} must be a multiple of {shared.NXCC} "
+                "leaving CTA 0 and the producers out"
+            )
+        if SE * int(max_tok_per_rank) * H * 2 >= 1 << 31:
+            raise ValueError("the shared outputs outgrow the reduce's i32 offsets")
     CTL_ARENA_B = ctl_arena_bytes(npes=npes, experts_per_rank=EPR)
 
     from aiter.ops.flydsl.grouped_moe_gfx1250 import get_wmma_m_rep
@@ -449,6 +483,7 @@ def make_megakernel(
         rank=rank,
         tile_n=tile_n,
         **st_kw,
+        **sh_kw,
     )
 
     @flyc.jit
@@ -476,6 +511,15 @@ def make_megakernel(
         f32_swiglu_limit: fx.Float32,
         f32_situ_beta: fx.Float32,
         f32_situ_linear_beta: fx.Float32,
+        arg_sh_x: fx.Pointer,
+        arg_sh_xs: fx.Pointer,
+        arg_sh_w1: fx.Pointer,
+        arg_sh_w1s: fx.Pointer,
+        arg_sh_w2: fx.Pointer,
+        arg_sh_w2s: fx.Pointer,
+        arg_sh_a2: fx.Pointer,
+        arg_sh_a2s: fx.Pointer,
+        arg_sh_out: fx.Pointer,
         stream: fx.Stream,
     ):
         lds_holder = [None]
@@ -584,6 +628,18 @@ def make_megakernel(
         # STREAM: a producer's ring, mailboxes and segment table share the
         # GEMM arena, which grows to hold them.
         ARENA_LDS = max(ARENA, PROD_LDS) if STREAM else ARENA
+        sh_up = sh_down = None
+        sh_sfx = ""
+        if SE:
+            sh_up, sh_down, sh_sfx, sh_arena = shared.build_shared_tasks(
+                experts=SE,
+                hidden=H,
+                inter=SI,
+                lds_holder=lds_holder,
+                tile=shared.SH_TILE,
+            )
+            sh_sfx += f"c{shared.SH_CTAS}"
+            ARENA_LDS = max(ARENA_LDS, sh_arena)
         if int(ctas_per_cu) * (((ARENA_LDS + CTRL_B) + 2047) // 2048 * 2048) > 327680:
             raise ValueError(
                 f"{ctas_per_cu} CTAs of {ARENA_LDS + CTRL_B} B LDS do not fit one CU"
@@ -592,6 +648,7 @@ def make_megakernel(
             ("mega_compact" if COMPACT else "mega_slots")
             + f"_w{G}_r{rank}of{npes}_c{CAP if not COMPACT else MT_CAP * TM}"
             + knob_sfx
+            + sh_sfx
             + f"__{g1_name}__{g2_name}"
         )
         # Keep the separate-kernel launcher in this cache key's dependency set.
@@ -605,6 +662,8 @@ def make_megakernel(
             ready1_holder=ready1_holder,
             meta2_holder=meta2_holder,
             ready2_holder=ready2_holder,
+            sh_up=sh_up,
+            sh_down=sh_down,
         )
 
         @flyc.kernel(name=kname, known_block_size=[block, 1, 1])
@@ -632,6 +691,15 @@ def make_megakernel(
             f32_swiglu_limit: fx.Float32,
             f32_situ_beta: fx.Float32,
             f32_situ_linear_beta: fx.Float32,
+            arg_sh_x: fx.Pointer,
+            arg_sh_xs: fx.Pointer,
+            arg_sh_w1: fx.Pointer,
+            arg_sh_w1s: fx.Pointer,
+            arg_sh_w2: fx.Pointer,
+            arg_sh_w2s: fx.Pointer,
+            arg_sh_a2: fx.Pointer,
+            arg_sh_a2s: fx.Pointer,
+            arg_sh_out: fx.Pointer,
         ):
             tid = fx.Int32(fx.thread_idx.x)
             lane = tid & fx.Int32(WAVE - 1)
@@ -707,6 +775,17 @@ def make_megakernel(
                 f32_swiglu_limit=f32_swiglu_limit,
                 f32_situ_beta=f32_situ_beta,
                 f32_situ_linear_beta=f32_situ_linear_beta,
+                sh_args=(
+                    arg_sh_x,
+                    arg_sh_xs,
+                    arg_sh_w1,
+                    arg_sh_w1s,
+                    arg_sh_w2,
+                    arg_sh_w2s,
+                    arg_sh_a2,
+                    arg_sh_a2s,
+                    arg_sh_out,
+                ),
             )
             protocol.bind_base(kc)
             peer_va, stamp = kc.peer_va, kc.stamp
@@ -722,6 +801,8 @@ def make_megakernel(
             kc.rsrc_ctl, kc.rsrc_actl, kc.tok = rsrc_ctl, rsrc_actl, tok
             kc.gen, kc.par, kc.tag16 = protocol.start(kc)
             protocol.bind_protocol(kc)
+            if const_expr(SE):
+                shared.bind(kc)
 
             # ======================== 1. DISPATCH ========================
             rsrc_x = create_buffer_resource_from_addr(addr_x)
@@ -749,11 +830,29 @@ def make_megakernel(
             if const_expr(not STREAM):
                 protocol.publish_produced(kc, n_mine, n_routes)
             stamp(2)
+            if const_expr(SE):
+                sh_work = kc.sh_work
+                planned = fx.Int32(0)
+                if const_expr(shared.SH_CTAS):
+                    # The shared CTA set runs them first, beside the GEMM
+                    # items of the others.
+                    if bid >= fx.Int32(G - shared.SH_CTAS):
+                        sh_work(False)
+                        planned = fx.Int32(1)
+                else:
+                    # Every CTA but 0 (it lays the plan out) while the plan
+                    # is pending.
+                    if bid != fx.Int32(0):
+                        planned = sh_work(True)
+                kc.sh_planned = planned
             if const_expr(PREF_B):
                 dispatch_slots.prefetch_w1(kc)
             n_mt = protocol.plan(kc)
             n2_done, total_units = protocol.gemm_queue(kc, n_mt)
             protocol.close(kc, n2_done, total_units)
+            if const_expr(SE):
+                # The shared items left once this CTA's GEMM units closed.
+                sh_work(False)
             protocol.reduce(kc)
 
         kernel(
@@ -780,6 +879,15 @@ def make_megakernel(
             f32_swiglu_limit,
             f32_situ_beta,
             f32_situ_linear_beta,
+            arg_sh_x,
+            arg_sh_xs,
+            arg_sh_w1,
+            arg_sh_w1s,
+            arg_sh_w2,
+            arg_sh_w2s,
+            arg_sh_a2,
+            arg_sh_a2s,
+            arg_sh_out,
             value_attrs={"rocdl.waves_per_eu": str(WPE)} if WPE else {},
         ).launch(grid=(G, 1, 1), block=(block, 1, 1), stream=stream)
 
