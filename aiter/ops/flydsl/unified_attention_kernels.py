@@ -20,6 +20,7 @@ import torch
 from flydsl.utils.env import runtime as _flydsl_runtime
 
 from aiter import logger
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.unified_attention import _pa_decode_env
 
 from .kernels.flash_attn_func_fp8_gfx950 import (
@@ -798,6 +799,151 @@ def _supported(
     )
 
 
+_FP8_EXTEND_HEAD_SIZES = (64, 128)
+_FP8_EXTEND_GQA = (1, 2, 4, 8, 16, 32)
+_FP8_EXTEND_MAX_WINDOW = 2048
+
+
+def _fp8_extend_window(window_size):
+    """Sliding-window length for fp8_extend, or None when unsupported. (-1, -1)
+    is full attention (0); (w - 1, 0) is a window of w keys."""
+    if window_size == (-1, -1):
+        return 0
+    left, right = window_size
+    if right == 0 and 0 <= left < _FP8_EXTEND_MAX_WINDOW:
+        return left + 1
+    return None
+
+
+def _fp8_extend_supported(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    max_seqlen_q,
+    seqused_k,
+    causal,
+    window_size,
+    block_table,
+    softcap,
+    q_descale,
+    k_descale,
+    v_descale,
+    num_kv_heads,
+    block_size,
+    num_seqs,
+    q_scales,
+    alibi_slopes,
+    output_scale,
+    qq_bias,
+    sinks,
+    shuffled_kv_cache,
+    skip_reduce,
+    softmax_scale,
+):
+    """(ok, reason) for the Muse fp8_extend kernel (head_dim 64/128, sliding window)."""
+    if not is_flydsl_available(q.device.index):
+        return False, "flydsl unavailable"
+    if get_gfx_runtime_for_device(q.device.index or 0) != "gfx950":
+        return False, "not gfx950"
+    if not causal:
+        return False, "non-causal"
+    if shuffled_kv_cache or block_table is None or skip_reduce:
+        return False, "shuffled cache, no block table or skip_reduce"
+    if softmax_scale is None or not _is_valid_softmax_scale(softmax_scale):
+        return False, "invalid softmax_scale"
+    if q.dim() != 3 or k.dim() != 4 or v.dim() != 4 or num_kv_heads <= 0:
+        return False, "rank"
+    if not (
+        q.dtype == k.dtype == v.dtype == _FP8_DTYPE and out.dtype == torch.bfloat16
+    ):
+        return False, "dtype"
+    if (
+        cu_seqlens_q.dtype != torch.int32
+        or seqused_k.dtype != torch.int32
+        or block_table.dtype != torch.int32
+    ):
+        return False, "index dtype"
+    head_size = q.shape[-1]
+    if head_size not in _FP8_EXTEND_HEAD_SIZES or k.shape[3] != head_size:
+        return False, "head_dim"
+    if q.shape[1] % num_kv_heads or q.shape[1] // num_kv_heads not in _FP8_EXTEND_GQA:
+        return False, "gqa ratio"
+    if k.shape[2] != num_kv_heads or v.shape[2] != num_kv_heads:
+        return False, "kv heads"
+    if _fp8_extend_window(window_size) is None:
+        return False, "window"
+    if block_size % 16 or k.shape[1] != block_size:
+        return False, "page size"
+    if k.stride() != v.stride() or k.stride(-1) != 1 or block_table.stride(1) != 1:
+        return False, "kv strides"
+    if (
+        q.stride(2) != 1
+        or q.stride(1) != head_size
+        or out.stride(2) != 1
+        or out.stride(1) != head_size
+        or out.shape != q.shape
+    ):
+        return False, "q/out layout"
+    if not (softcap == 0 and alibi_slopes is None and qq_bias is None):
+        return False, "unsupported feature"
+    if q_scales is not None or output_scale is not None or sinks is not None:
+        return False, "unsupported feature"
+    if not _descales_ok(q_descale, k_descale, v_descale):
+        return False, "descales"
+    if not (cu_seqlens_q.is_contiguous() and seqused_k.is_contiguous()):
+        return False, "index layout"
+    if block_table.shape[0] < num_seqs or seqused_k.shape[0] != num_seqs:
+        return False, "num_seqs"
+    if cu_seqlens_q.shape[0] != num_seqs + 1:
+        return False, "cu_seqlens_q length"
+    # A length-1 row may exist; same predicate as flydsl_unified_attention.
+    if max_seqlen_q != 1 and not (
+        num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1
+    ):
+        return False, "possible length-1 rows"
+    if max_seqlen_q == 1:
+        return False, "decode"
+    return True, ""
+
+
+def flydsl_fp8_extend(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    seqused_k,
+    softmax_scale,
+    window_size,
+    block_table,
+    q_descale,
+    k_descale,
+    v_descale,
+    num_seqs,
+):
+    """Run the vendored fp8_extend kernel; returns ``out`` (written in place)."""
+    from .kernels.fmha_gfx950_d64.fp8_extend_host import extend
+
+    extend(
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q,
+        seqused_k,
+        block_table[:num_seqs],
+        q_descale,
+        k_descale,
+        v_descale,
+        float(softmax_scale),
+        _fp8_extend_window(window_size),
+        q_descale=q_descale,
+    )
+    return out
+
+
 def _as_i8(t: torch.Tensor) -> torch.Tensor:
     """fp8 buffers are passed to flydsl as int8 views (the kernel builds i8-typed
     descriptors so DMA and register loads share one byte view)."""
@@ -882,7 +1028,59 @@ def flydsl_unified_attention(
         softmax_scale,
         kv_strides,
     ):
-        return None
+        # Only D64 or windowed calls try fp8_extend; a D128 full-window decline
+        # stays a decline so it falls back exactly as before. Run-only serves AOT
+        # artifacts only and fp8_extend has none: decline.
+        if (
+            _flydsl_runtime.run_only
+            or q.dim() != 3
+            or (q.shape[-1] != 64 and window_size == (-1, -1))
+        ):
+            return None
+        ok, _ = _fp8_extend_supported(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            max_seqlen_q,
+            seqused_k,
+            causal,
+            window_size,
+            block_table,
+            softcap,
+            q_descale,
+            k_descale,
+            v_descale,
+            num_kv_heads,
+            block_size,
+            num_seqs,
+            q_scales,
+            alibi_slopes,
+            output_scale,
+            qq_bias,
+            sinks,
+            shuffled_kv_cache,
+            skip_reduce,
+            softmax_scale,
+        )
+        if not ok:
+            return None
+        return flydsl_fp8_extend(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            seqused_k,
+            softmax_scale,
+            window_size,
+            block_table,
+            q_descale,
+            k_descale,
+            v_descale,
+            num_seqs,
+        )
     block_table = block_table[:num_seqs]
     page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
     num_query_heads = q.shape[1]

@@ -53,7 +53,9 @@ def _flydsl_fills_device(workgroups, q, k, causal, max_seqlen_q, seqused_k) -> b
     Non-causal calls have no Triton/Gluon path and always run FlyDSL; causal
     decode follows AITER_UNIFIED_ATTN_PA_DECODE instead.
     """
-    if not causal or max_seqlen_q == 1:
+    # The packed-BN64 workgroup count models the D128 fmha launch; D64 calls reach
+    # the fp8_extend kernel, whose launch it does not describe.
+    if not causal or max_seqlen_q == 1 or q.shape[-1] != 128:
         return True
     num_kv_heads = k.shape[1] if k.dim() == 5 else k.shape[2]
     wgs = workgroups(q.shape[0], q.shape[1], num_kv_heads, seqused_k.shape[0])
