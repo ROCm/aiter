@@ -78,8 +78,9 @@ class MegaMoeTPTemplate(PlanSource):
     it. After the engine is done, call `mtp.close()` on every rank (collective: it
     unmaps the IPC arena and closes the big-M kernel's SDMA queues), or synchronize every
     rank before dropping it (the arena is unmapped when collected, the SDMA queues are
-    not closed). Other users of the instance (its own `forward`, another engine) join
-    the same collective sequence: every rank calls them in the same order.
+    not closed). Other users of the instance (its own `forward`, an engine of another
+    template; one of this template refuses to prepare while another is live) join the
+    same collective sequence: every rank calls them in the same order.
 
     Token counts are `forward`'s rows, as the instance takes them: ag_rs, this rank's
     rows, the same count on every rank (legacy's contract; `StepInfo` is that count, its

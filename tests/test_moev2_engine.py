@@ -331,6 +331,50 @@ def test_stateful_segments_follow_the_engine():
     assert segment.calls[1:] == ["reset", "release"]
 
 
+def test_a_stateful_segment_serves_one_engine_at_a_time():
+    import gc
+
+    segment = _Stateful()
+    source = _Source(stateful=(segment,))
+    first = MoeEngine.create(source, max_tokens=8)
+    first.prepare()
+    second = MoeEngine.create(source, max_tokens=8)
+    with pytest.raises(RuntimeError, match="test.stateful: prepared for another"):
+        second.prepare()
+    assert second.state == EngineState.CREATED
+    assert segment.calls == [("prepare", 1)]  # the holder's segment left alone
+    first.release()
+    second.prepare()
+    third = MoeEngine.create(source, max_tokens=8)
+    with pytest.raises(RuntimeError, match="prepared for another"):
+        third.prepare()
+    second.abort()
+    third.prepare()
+    del third  # an engine dropped without a release holds nothing
+    gc.collect()
+    MoeEngine.create(source, max_tokens=8).prepare()
+
+
+def test_the_engines_device_must_be_current(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    segment = _Stateful()
+    source = _Source(stateful=(segment,))
+    e = MoeEngine.create(source, max_tokens=8, device=torch.device("cuda", 4))
+    with pytest.raises(ValueError, match="device is cuda:4, but the current .* cuda:0"):
+        e.prepare()
+    assert e.state == EngineState.CREATED and segment.calls == []
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 4)
+    e.prepare()
+
+
+def test_ranks_must_agree_on_segments_a_dropped_engine_held():
+    record = {"aiter": "v", "digests": {}, "buckets": [], "memory": [0, 0]}
+    record["memory_budget"] = None
+    held = {**record, "held_by_a_dropped_engine": ["test.stateful"]}
+    with pytest.raises(PlanDisagreement, match="dropped without release"):
+        engine._check_agreement([{**record, "held_by_a_dropped_engine": []}, held])
+
+
 def test_a_failed_health_check_only_allows_abort():
     segment = _Stateful()
     e = MoeEngine.create(_Source(stateful=(segment,)), max_tokens=8)

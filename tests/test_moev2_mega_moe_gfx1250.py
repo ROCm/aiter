@@ -996,6 +996,37 @@ def test_dispatch_segment_lifecycle(monkeypatch):
     assert segment.mega is adopted and log[-1] == ("close", adopted)
 
 
+def test_a_prepared_pipeline_serves_only_its_rank_of_its_group(monkeypatch):
+    """An engine dropped without a release leaves its instance to the template's next
+    engine."""
+    built = []
+
+    def from_recipe(recipe, geometry, **kw):
+        built.append(_Pipeline([]))
+        return built[-1]
+
+    monkeypatch.setattr(mm.MegaMoEGfx1250, "from_recipe", staticmethod(from_recipe))
+    current = [0]
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    segment = CommDispatchGfx1250.for_spec(_template().spec())
+    segment.prepare(eng.EngineContext(_Group(), RANK, WORLD, None, None))
+    with pytest.raises(ValueError, match=f"for {WORLD} ranks; the group has 4"):
+        segment.prepare(eng.EngineContext(_Group(), RANK, 4, None, None))
+    other = (RANK + 1) % WORLD
+    with pytest.raises(
+        ValueError, match=f"rank {RANK}'s on cuda:0; this rank is {other} "
+    ):
+        segment.prepare(eng.EngineContext(_Group(), other, WORLD, None, None))
+    current[0] = 4
+    with pytest.raises(
+        ValueError, match=f"this rank is {RANK} in the group, on cuda:4"
+    ):
+        segment.prepare(eng.EngineContext(_Group(), RANK, WORLD, None, None))
+    current[0] = 0
+    segment.prepare(eng.EngineContext(_Group(), RANK, WORLD, None, None))
+    assert len(built) == 1 and segment.mega is built[0]
+
+
 def test_path_registration(monkeypatch):
     monkeypatch.delenv("AITER_MOEV2", raising=False)
     assert path.PATH.entry == "mega_gfx1250"

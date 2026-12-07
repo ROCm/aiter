@@ -15,7 +15,11 @@ ends in READY. A failed `health()` check, or a `capture()` or `reset()` that rai
 moves the engine to FAILED, where it refuses every call but `abort()`. `prepare()`,
 `capture()`, `health()`, `reset()` and `release()` are collective on the engine's
 communicator, and in each but `release()` a failure on one rank is a failure on every
-rank; `abort()` never communicates, so a rank can tear down after a peer died.
+rank; `abort()` never communicates, so a rank can tear down after a peer died. A
+template's stateful segments serve one engine at a time: from its `prepare()` to its
+`release()` or `abort()`, another engine of the template cannot prepare. An engine
+dropped without either leaves its segments as they are to the next engine, which in
+EP/TP every rank must have done alike (`prepare()` refuses otherwise).
 
 Where the plans come from is the engine's template, a `PlanSource`. `LocalTemplate` is
 the source of local MoE during the migration: each bucket is resolved through the paths
@@ -37,6 +41,7 @@ import functools
 import hashlib
 import inspect
 import json
+import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
@@ -152,6 +157,15 @@ class PeerPrepareError(PeerError):
     error)."""
 
 
+# The engine each stateful segment is prepared for, until it releases or aborts it.
+_HOLDERS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _holder(segment):
+    ref = _HOLDERS.get(segment)
+    return None if ref is None else ref()
+
+
 def _abort_quietly(segment) -> None:
     """`segment.abort()` while a prepare error is raised: an abort error never
     replaces it."""
@@ -169,7 +183,8 @@ class BucketPlan:
     topk_weights, weights, side_inputs, hints, out)`: runs a call; with `out` and
     `output_lifetime="caller"` it writes the result there. `warmup()`: runs the bucket
     once before graph capture (None: nothing to warm up). `stateful`: the stateful
-    segments of the plan, whose lifecycle (and `workspace_bytes`) the engine drives.
+    segments of the plan, whose lifecycle (and `workspace_bytes`) the engine drives;
+    told apart by identity (they must be hashable and weak-referenceable).
     `side_inputs`: the names `forward` must pass; `optional_side_inputs`: the names it
     may pass; `hints`: the hints the plan can use. `supports(tokens)`: whether `run`
     serves that count of the bucket (None: every one); `supports_optional(tokens,
@@ -384,15 +399,38 @@ class MoeEngine:
         memory (`memory()`) is checked against `memory_budget` before any allocates. A
         segment whose `prepare` raises on some ranks raises on all (the others:
         `PeerPrepareError`); that segment and the ones prepared until then are aborted
-        and the engine stays CREATED."""
+        and the engine stays CREATED. A stateful segment another engine holds (prepared
+        and not released or aborted) is refused before any is prepared. The engine's
+        `device` must be the current CUDA device from here on: segments build and
+        launch on the current device and stream."""
         self._require("prepare", EngineState.CREATED)
         try:
+            device = self.ctx.device
+            if (
+                device is not None
+                and device.type == "cuda"
+                and device.index is not None
+                and device.index != torch.cuda.current_device()
+            ):
+                raise ValueError(
+                    f"the engine's device is {device}, but the current device is "
+                    f"cuda:{torch.cuda.current_device()}; make {device} current "
+                    "(torch.cuda.set_device) before prepare() and forward()"
+                )
             plans = self._resolve_buckets()
             stateful = []
             for plan in plans.values():
                 for segment in plan.stateful:
                     if all(segment is not s for s in stateful):
                         stateful.append(segment)
+            held = [s.name for s in stateful if _holder(s) not in (None, self)]
+            if held:
+                raise RuntimeError(
+                    f"{', '.join(held)}: prepared for another engine of this template, "
+                    "which has not released it; release that engine first, or give "
+                    "this one a template of its own"
+                )
+            dropped = [s.name for s in stateful if s in _HOLDERS and _holder(s) is None]
             needs = [s.workspace_bytes() for s in stateful]
             memory = sum(needs, MemoryNeed())
             record = {
@@ -412,7 +450,9 @@ class MoeEngine:
                 self._gather({"error": f"{type(exc).__name__}: {exc}"})
             raise
         if self._collective():
-            _check_agreement(self._gather(record))
+            _check_agreement(
+                self._gather({**record, "held_by_a_dropped_engine": dropped})
+            )
         budget = self.ctx.memory_budget
         if budget is not None and memory.total > budget:
             raise MemoryBudgetExceeded(
@@ -428,6 +468,8 @@ class MoeEngine:
                 for done in reversed(stateful[:i]):
                     _abort_quietly(done)
                 raise
+        for segment in stateful:
+            _HOLDERS[segment] = weakref.ref(self)
         self._plans, self._stateful, self._record = plans, tuple(stateful), record
         self._memory = memory
         self._state = EngineState.PREPARED if self.captured else EngineState.READY
@@ -659,6 +701,7 @@ class MoeEngine:
         for i, segment in enumerate(self._stateful):
             try:
                 segment.release()
+                self._drop_hold(segment)
             except Exception as exc:
                 self._stateful = self._stateful[i:]
                 self._fail(
@@ -678,11 +721,16 @@ class MoeEngine:
                 segment.abort()
             except Exception as exc:  # noqa: BLE001  raised after the last segment
                 errors.append(exc)
+            self._drop_hold(segment)
         self._state = EngineState.RELEASED
         if errors:
             raise errors[0]
 
     # Internals.
+
+    def _drop_hold(self, segment) -> None:
+        if _holder(segment) is self:
+            del _HOLDERS[segment]
 
     def _require(self, what, *states):
         if self._state not in states:
@@ -777,6 +825,13 @@ def _difference(reference, other, rank) -> str:
     for key in ("memory", "memory_budget"):
         if reference[key] != other[key]:
             return head + f"{key} {reference[key]} vs {other[key]}"
+    key = "held_by_a_dropped_engine"
+    if reference.get(key) != other.get(key):
+        return head + (
+            f"segments an engine dropped without release() or abort() held: "
+            f"{reference.get(key)} vs {other.get(key)} (abort a failed engine on "
+            "every rank, or give every rank a new template)"
+        )
     return head + "different records"
 
 

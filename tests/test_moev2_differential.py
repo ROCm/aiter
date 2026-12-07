@@ -636,9 +636,9 @@ def test_outputs_match_legacy(path_name):
     if path_name == "comm_fused" and torch.cuda.device_count() < 8:
         pytest.skip("the comm_fused differential runs TP8: needs 8 GPUs")
     if path_name == "mega_moe_v2":
-        from aiter.jit.utils.chip_info import get_gfx
+        from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        if get_gfx() != "gfx950" or torch.cuda.device_count() < 8:
+        if get_gfx_runtime() != "gfx950" or torch.cuda.device_count() < 8:
             pytest.skip("the mega_moe_v2 differential runs EP8 on gfx950")
     if path_name == "mega_moe_gfx1250":
         pytest.skip(
@@ -646,9 +646,9 @@ def test_outputs_match_legacy(path_name):
             "tests/test_moev2_mega_moe_gfx1250.py"
         )
     if path_name == "mega_moe_tp":
-        from aiter.jit.utils.chip_info import get_gfx
+        from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        if get_gfx() != "gfx950" or torch.cuda.device_count() < 4:
+        if get_gfx_runtime() != "gfx950" or torch.cuda.device_count() < 4:
             pytest.skip("the mega_moe_tp differential runs TP4 on gfx950")
     proc = subprocess.run(
         [

@@ -113,8 +113,9 @@ class MegaV2Spec:
         )
 
 
-def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale):
-    """`MegaMoEV2(...)` of `spec` on `rank` with one layer's weights."""
+def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale, device=None):
+    """`MegaMoEV2(...)` of `spec` on `rank` with one layer's weights, on CUDA device
+    `device` (None: the constructor's default, `rank`)."""
     return _mega().MegaMoEV2(
         rank=rank,
         world_size=spec.world_size,
@@ -137,7 +138,17 @@ def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale):
         situ_linear_beta=spec.situ_linear_beta,
         small_m_mtprs=spec.small_m_mtprs,
         routed=spec.routed,
+        device=device,
     )
+
+
+def _device_index(ctx) -> int:
+    """The CUDA device the engine runs on: `ctx.device`, else the current one. The
+    group's rank need not be it (e.g. a group over GPUs 4 to 7)."""
+    device = ctx.device
+    if device is None or device.index is None:
+        return torch.cuda.current_device()
+    return device.index
 
 
 @contextmanager
@@ -267,6 +278,7 @@ class MegaMoEV2Segment(Segment):
         self.weights = weights
         self.expected = None
         self.rank = None if mega is None else mega.rank
+        self.device = None
         self._preloaded = False
         self._need = None
 
@@ -296,23 +308,32 @@ class MegaMoEV2Segment(Segment):
         return self._need
 
     def prepare(self, ctx) -> None:
-        if self.mega is not None:
-            return
         spec = self.spec
+        if spec is None:
+            return
         if ctx.world_size != spec.world_size:
             raise ValueError(
                 f"the instance is for {spec.world_size} ranks; the group has "
                 f"{ctx.world_size}"
             )
+        device = _device_index(ctx)
+        if self.mega is not None:
+            # Built for an earlier engine of the same template.
+            if (ctx.rank, device) != (self.rank, self.device):
+                raise ValueError(
+                    f"the instance is rank {self.rank}'s on cuda:{self.device}; this "
+                    f"rank is {ctx.rank} in the group, on cuda:{device}"
+                )
+            return
         w = self.weights
-        mega = _build(spec, ctx.rank, w.w1, w.w1_scale, w.w2, w.w2_scale)
+        mega = _build(spec, ctx.rank, w.w1, w.w1_scale, w.w2, w.w2_scale, device)
         built = structure(mega._bundle_plan)
         if self.expected is not None and built != self.expected:
             raise RuntimeError(
                 f"{self.name}: the instance built {built}, the plans were resolved "
                 f"for {self.expected}"
             )
-        self.rank = ctx.rank
+        self.rank, self.device = ctx.rank, device
         self._preloaded = False
         self.mega = mega
 

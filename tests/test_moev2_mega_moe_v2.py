@@ -900,6 +900,58 @@ def test_engine_rejects_an_instance_for_another_world(device):
         segment.prepare(ctx)
 
 
+def test_a_prepared_instance_serves_only_its_rank_of_its_group(
+    streams, device, monkeypatch
+):
+    """An engine dropped without a release leaves its instance to the template's next
+    engine."""
+    monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
+    template = path.MegaMoEV2Template(
+        _cpu_weights(4, MODEL),
+        world_size=8,
+        model_dim=MODEL,
+        inter_dim=INTER,
+        experts=32,
+        topk=TOPK,
+        max_tokens_per_rank=64,
+    )
+    built = []
+    _engine(template, built, rank=3)
+    segment = template.segment()
+    assert segment.mega is built[0] and built[0].ctor["device"] == 0
+    with pytest.raises(ValueError, match="for 8 ranks; the group has 4"):
+        segment.prepare(eng.EngineContext(None, 3, 4, None, None))
+    with pytest.raises(ValueError, match="rank 3's on cuda:0; this rank is 2 in"):
+        segment.prepare(eng.EngineContext(None, 2, 8, None, None))
+    cuda4 = torch.device("cuda", 4)
+    with pytest.raises(ValueError, match="this rank is 3 in the group, on cuda:4"):
+        segment.prepare(eng.EngineContext(None, 3, 8, cuda4, None))
+    segment.prepare(eng.EngineContext(None, 3, 8, None, None))
+    assert segment.mega is built[0] and len(built) == 1
+
+
+def test_the_instance_runs_on_the_engines_device_not_its_rank(
+    streams, device, monkeypatch
+):
+    """A group over GPUs 4 to 7: its first rank runs on cuda:4."""
+    monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
+    template = path.MegaMoEV2Template(
+        _cpu_weights(4, MODEL),
+        world_size=4,
+        model_dim=MODEL,
+        inter_dim=INTER,
+        experts=32,
+        topk=TOPK,
+        max_tokens_per_rank=64,
+    )
+    built = []
+    segment = template.segment()
+    segment.expected = None
+    with mock.patch.object(seg_mod, "_mega", lambda: _fake_module(built)):
+        segment.prepare(eng.EngineContext(None, 0, 4, torch.device("cuda", 4), None))
+    assert built[0].ctor["rank"] == 0 and built[0].ctor["device"] == 4
+
+
 def test_engine_refuses_counts_above_the_instance_capacity(
     streams, device, monkeypatch
 ):

@@ -200,7 +200,7 @@ def _run(session, mode, fn, graph=False):
     from moe_dispatch.differential import captured_logs, moev2_mode
     from moe_dispatch.gpu_differential import _clear_dispatch_caches
 
-    bench = []
+    bench, logs = [], []
     with moev2_mode(mode):
         try:
             if graph:

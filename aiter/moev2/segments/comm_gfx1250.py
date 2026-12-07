@@ -127,6 +127,7 @@ class CommDispatchGfx1250(Segment):
     def __init__(self, mega=None, spec: MegaSpec | None = None):
         self.mega = mega
         self.spec = spec
+        self.rank = self.device = None
 
     @classmethod
     def adopt(cls, mega) -> "CommDispatchGfx1250":
@@ -171,14 +172,24 @@ class CommDispatchGfx1250(Segment):
         )
 
     def prepare(self, ctx) -> None:
-        if self.mega is not None:
-            return
         spec = self.spec
+        if spec is None:
+            return
         if ctx.world_size != spec.world_size:
             raise ValueError(
                 f"the pipeline is for {spec.world_size} ranks; the group has "
                 f"{ctx.world_size}"
             )
+        # The pipeline builds on the current device (the engine's).
+        device = torch.cuda.current_device()
+        if self.mega is not None:
+            # Built for an earlier engine of the same template.
+            if (ctx.rank, device) != (self.rank, self.device):
+                raise ValueError(
+                    f"the pipeline is rank {self.rank}'s on cuda:{self.device}; this "
+                    f"rank is {ctx.rank} in the group, on cuda:{device}"
+                )
+            return
         self.mega = _mega().MegaMoEGfx1250.from_recipe(
             spec.recipe,
             spec.geometry(ctx.rank),
@@ -186,6 +197,7 @@ class CommDispatchGfx1250(Segment):
             situ_beta=spec.situ_beta,
             situ_linear_beta=spec.situ_linear_beta,
         )
+        self.rank, self.device = ctx.rank, device
 
     def release(self) -> None:
         if self.mega is not None:

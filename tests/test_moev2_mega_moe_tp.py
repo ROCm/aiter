@@ -558,6 +558,7 @@ def test_a_second_engine_prepares_its_new_counts():
         engine.prepare()
         with mock.patch("torch.cuda.synchronize"):
             engine.capture()
+        engine.release()
         return [s[1] for s in mtp.log if s[0] == "prepare"]
 
     assert capture(16) == [tuple(range(1, 17))]
