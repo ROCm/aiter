@@ -44,12 +44,13 @@ BF16 = "torch.bfloat16"
 
 
 def table_rows():
-    """{(N, K): {M: solidx}} of the tuned table."""
+    """{(N, K): {M: (libtype, solidx)}} of the tuned table."""
     rows = {}
     with open(TABLE) as f:
         for r in csv.DictReader(f):
-            rows.setdefault((int(r["N"]), int(r["K"])), {})[int(r["M"])] = int(
-                r["solidx"]
+            rows.setdefault((int(r["N"]), int(r["K"])), {})[int(r["M"])] = (
+                r["libtype"],
+                int(r["solidx"]),
             )
     return rows
 
@@ -126,18 +127,22 @@ def check_lookup():
         return 0
     fails = 0
     for (n, k), sols in table_rows().items():
-        for m, sol in sols.items():
+        for m, (libtype, sol) in sols.items():
             cfg = lookup(m, n, k)
-            if cfg["libtype"] != "hipblaslt" or int(cfg["solidx"]) != sol:
+            if cfg["libtype"] != libtype or int(cfg["solidx"]) != sol:
                 fails += 1
-                print(f"FAIL N={n} K={k} M={m}: picked {cfg}, row has solution {sol}")
+                print(f"FAIL N={n} K={k} M={m}: picked {cfg}, row has {libtype} {sol}")
             other = lookup(m, n, k, cu_num=256)
-            if other.get("libtype") == "hipblaslt" and int(other["solidx"]) == sol:
+            if (
+                libtype == "hipblaslt"
+                and other.get("libtype") == "hipblaslt"
+                and int(other["solidx"]) == sol
+            ):
                 fails += 1
                 print(f"FAIL N={n} K={k} M={m}: a 256-CU lookup picked the 128-CU row")
     # A row naming another kernel than this hipBLASLt runs at its index.
     n, k = SHAPES[0]
-    m = min(table_rows()[(n, k)])
+    m = min(m for m, (lib, _) in table_rows()[(n, k)].items() if lib == "hipblaslt")
     real = tg._hipblaslt_kernel_name
     try:
         tg._hipblaslt_kernel_name = lambda solidx: "not-this-kernel"
