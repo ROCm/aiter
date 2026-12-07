@@ -392,16 +392,35 @@ def test_legacy_gluon_import_path_warns():
         "m1_scalar",
     ],
 )
-@pytest.mark.parametrize("preshuffle", [False, True])
-def test_gemm_a8w8_scale_layouts(scale_mode: str, preshuffle: bool):
+@pytest.mark.parametrize(
+    "impl",
+    [
+        "triton",
+        "gluon",
+        "gluon_shuffle",
+        "triton_shuffle",
+    ],
+)
+def test_gemm_a8w8_scale_layouts(scale_mode: str, impl: str):
     """Verify scalar, broadcast, and strided scales match PyTorch without OOB reads."""
+    if impl in ("gluon", "gluon_shuffle") and DEVICE_ARCH != "gfx950":
+        pytest.skip(
+            "Gluon implementation is not supported on this device (requires gfx950)."
+        )
+
     m = 1 if scale_mode == "m1_scalar" else 64
     n, k = 256, 256
-    if preshuffle:
+    preshuffle = "_shuffle" in impl
+    if impl == "triton_shuffle":
         try:
             get_gemm_config("GEMM-A8W8_PRESHUFFLED", m, n, k)
         except AssertionError:
             pytest.skip(f"No GEMM-A8W8_PRESHUFFLED default config for {DEVICE_ARCH}.")
+    elif impl in ("gluon", "gluon_shuffle"):
+        try:
+            get_gemm_config("GEMM-A8W8", m, n, k, backend="gluon")
+        except AssertionError:
+            pytest.skip(f"No Gluon GEMM-A8W8 default config for {DEVICE_ARCH}.")
 
     torch.manual_seed(0)
     x = (torch.randn((m, k), dtype=torch.float32, device="cuda") * 0.5).to(e4m3_type)
@@ -410,10 +429,19 @@ def test_gemm_a8w8_scale_layouts(scale_mode: str, preshuffle: bool):
     )
     if preshuffle:
         weight_in = shuffle_weight(weight, (16, 16)).reshape(n // 16, k * 16)
-        fn = gemm_a8w8_preshuffle
     else:
         weight_in = weight
+
+    if impl == "triton":
         fn = triton_gemm_a8w8
+    elif impl == "gluon":
+        fn = functools.partial(triton_gemm_a8w8, backend="gluon")
+    elif impl == "triton_shuffle":
+        fn = gemm_a8w8_preshuffle
+    elif impl == "gluon_shuffle":
+        fn = functools.partial(gemm_a8w8_preshuffle, backend="gluon")
+    else:
+        raise ValueError(f"Unknown implementation: {impl}")
 
     # Adjacent large sentinel values expose silent unit-stride OOB reads deterministically.
     poison_x = torch.full((max(m, 16) * 4,), 1e4, dtype=torch.float32, device="cuda")
