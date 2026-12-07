@@ -14,7 +14,11 @@ from aiter.ops.triton._gluon_kernels.common.utils import (
     softplus,
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
-from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+from aiter.ops.triton.utils.config_utils import (
+    load_config_json,
+    resolve_config_dir,
+    select_leq_config,
+)
 
 _TDM = gl.amd.gfx1250.tdm
 _ACP = gl.amd.gfx1250.async_copy
@@ -1127,19 +1131,18 @@ def get_kda_config(
     tuned = load_config_json(f"{cfg_dir}/DEFAULT.json")
     num_seq_heads = num_seqs * HV
     aligned = K % 32 == 0 and V % 32 == 0
+    # A "*_buckets" table maps num_seq_heads bounds (SH_LEQ_<n>, any) to a bucket name.
     if fused:
-        if avg_T == 1 and num_seq_heads >= 256 and "fused_t1" in tuned:
-            bucket = "fused_t1"
-        elif avg_T == 1 and "fused_t1_small" in tuned:
-            bucket = "fused_t1_small"
-        elif num_seq_heads < 768 and "fused_seq_heads_lt_768" in tuned:
-            bucket = "fused_seq_heads_lt_768"  # latency-bound: overlap the stores
-        else:
-            bucket = "fused"
+        table = "fused_t1_buckets" if avg_T == 1 else "fused_buckets"
+        bucket = "fused"
+        if table in tuned:
+            bucket = select_leq_config(tuned[table], num_seq_heads, prefix="SH_LEQ_")
+            bucket = bucket["bucket"]
     elif avg_T > 1:
+        geq_384 = tuned["t_gt1_seq_heads_geq_384"]
         if aligned and num_seq_heads >= 3072 and V % 128 == 0:
             bucket = "t_gt1_seq_heads_geq_3072"
-        elif aligned and num_seq_heads >= 384:
+        elif aligned and num_seq_heads >= 384 and V % geq_384["BV"] == 0:
             bucket = "t_gt1_seq_heads_geq_384"
         elif aligned and "t_gt1_seq_heads_lt_384" in tuned:
             bucket = "t_gt1_seq_heads_lt_384"
@@ -1147,10 +1150,11 @@ def get_kda_config(
             bucket = "t_gt1_default"
         else:
             bucket = "default"
+    elif aligned and "t1_buckets" in tuned:
+        bucket = select_leq_config(tuned["t1_buckets"], num_seq_heads, prefix="SH_LEQ_")
+        bucket = bucket["bucket"]
     elif aligned and 256 <= num_seq_heads <= 512:
         bucket = "t1_seq_heads_256_to_512"
-    elif aligned and num_seq_heads > 512 and "t1_seq_heads_gt_512" in tuned:
-        bucket = "t1_seq_heads_gt_512"
     else:
         bucket = "default"
     config = dict(tuned[bucket])

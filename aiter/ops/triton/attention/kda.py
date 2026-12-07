@@ -230,9 +230,8 @@ def fused_recurrent_kda(
     use_tdm_fused_load = config.get("use_tdm_fused_load", False)
     tdm_store_bufs = config.get("tdm_store_bufs", 2)
     sched_strategy = config.get("sched_strategy")
-    if (
-        cache_state_updates
-    ):  # the replay-record mode keeps its own schedule when the bucket names one
+    # The replay-record mode keeps its own schedule when the bucket names one.
+    if cache_state_updates:
         sched_strategy = config.get("cache_sched_strategy", sched_strategy)
     resident_state = config.get(
         "resident_state", bucket_T > 1 or num_accepted_tokens is not None
@@ -342,11 +341,11 @@ def fused_recurrent_kda(
     slot_out, rows_out = (
         (slot_in, rows_in) if state_dst is initial_state else _rows(state_dst)
     )
-
-    def _tdm_ok(t):
-        return t is None or (t.data_ptr() % 16 == 0 and t.stride(0) % 4 == 0)
-
-    if not (_tdm_ok(initial_state) and _tdm_ok(state_dst)):
+    # TDM needs 16-byte aligned slot bases and strides.
+    if not all(
+        t is None or (t.data_ptr() % 16 == 0 and t.stride(0) % 4 == 0)
+        for t in (initial_state, state_dst)
+    ):
         use_tdm_load = use_tdm_store = False
     if cache_state_updates:
         assert is_paged, "cache_state_updates requires ssm_state_indices"

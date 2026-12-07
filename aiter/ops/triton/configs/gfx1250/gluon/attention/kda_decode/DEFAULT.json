@@ -88,5 +88,32 @@
     "num_warps": 1,
     "num_buffers": 2,
     "use_tdm_load": true
+  },
+  "fused_t1_buckets": {
+    "SH_LEQ_255": {
+      "bucket": "fused_t1_small"
+    },
+    "any": {
+      "bucket": "fused_t1"
+    }
+  },
+  "fused_buckets": {
+    "SH_LEQ_767": {
+      "bucket": "fused_seq_heads_lt_768"
+    },
+    "any": {
+      "bucket": "fused"
+    }
+  },
+  "t1_buckets": {
+    "SH_LEQ_255": {
+      "bucket": "default"
+    },
+    "SH_LEQ_512": {
+      "bucket": "t1_seq_heads_256_to_512"
+    },
+    "any": {
+      "bucket": "t1_seq_heads_gt_512"
+    }
   }
 }
