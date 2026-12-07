@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Wait for Checks workflow
         # Only PRs wait for the pre-checks. Runs on main test main as it is.
@@ -97,7 +97,7 @@ jobs:
       needs_mi300x: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') || steps.select.outputs.needs_mi300x == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:triton-300x') }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Compare the event's merge commit with its base parent.
           fetch-depth: 2
@@ -128,7 +128,7 @@ jobs:
           echo "shards=[${shards}]" >> "$GITHUB_OUTPUT"
 
       - name: Upload test shard lists as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: triton_shards
           path: triton_shard_*.list
@@ -161,7 +161,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
           submodules: 'recursive'
@@ -201,7 +201,7 @@ jobs:
 
       - name: Download test shard lists
         id: download_triton_shards
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         timeout-minutes: 15
         with:
           name: triton_shards
@@ -213,7 +213,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -223,7 +223,7 @@ jobs:
       - name: Download Triton wheel artifact
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
         id: download_triton_wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -338,7 +338,7 @@ jobs:
           fi
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         # Not success(): a shard that trips the autotuning gate is exactly the
         # run whose log is worth keeping, and success() skips the upload for
         # it -- so the evidence only ever existed in the live Actions log,
@@ -377,13 +377,13 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
           submodules: 'recursive'
 
       - name: Download test shard lists
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         timeout-minutes: 15
         with:
           name: triton_shards
@@ -395,7 +395,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -405,7 +405,7 @@ jobs:
       - name: Download Triton wheel artifact
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
         id: download_triton_wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -509,7 +509,7 @@ jobs:
           fi
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         # Not success(): a shard that trips the autotuning gate is exactly the
         # run whose log is worth keeping, and success() skips the upload for
         # it -- so the evidence only ever existed in the live Actions log,
@@ -582,13 +582,13 @@ jobs:
       issues: write
     steps:
       - name: Checkout the watchers list
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           sparse-checkout: .github/triton-nightly-watchers.txt
           sparse-checkout-cone-mode: false
 
       - name: Post the result on the nightly status issue
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RESULT: ${{ needs.triton-test-finish.result }}
         with:
