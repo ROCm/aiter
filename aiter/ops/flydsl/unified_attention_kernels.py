@@ -11,6 +11,7 @@ the caller falls back to the Triton wrapper (Gluon on gfx950).
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 
 import torch
@@ -898,13 +899,16 @@ def _fp8_extend_supported(
         return False, "num_seqs"
     if cu_seqlens_q.shape[0] != num_seqs + 1:
         return False, "cu_seqlens_q length"
-    # A length-1 row may exist; same predicate as flydsl_unified_attention.
-    if max_seqlen_q != 1 and not (
+    # Pure decode stays with the decode kernels even when mixed batches opt in.
+    if max_seqlen_q == 1:
+        return False, "decode"
+    # Length-1 rows are correct (blk_rows clamp zero-fills, q-blocks past a row's
+    # end exit) but run one WG per (seq, kv head) with no split-KV, so the gate
+    # declines them unless AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=1 opts in.
+    if os.environ.get("AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS", "0") != "1" and not (
         num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1
     ):
         return False, "possible length-1 rows"
-    if max_seqlen_q == 1:
-        return False, "decode"
     return True, ""
 
 
