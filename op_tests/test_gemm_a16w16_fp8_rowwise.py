@@ -105,7 +105,7 @@ def check_correctness(ms, tol):
             out = tg.tgemm.mm(xq, wq, otype=dtypes.bf16, scale_a=xs, scale_b=ws)
             err = rel_err(out, reference(xq, xs, wq, ws))
             worst = max(worst, (err, m))
-            if err > tol:
+            if not err <= tol:  # also a NaN error
                 fails += 1
                 print(f"FAIL N={n} K={k} M={m}: max relative error {err:.3e}")
         print(f"N={n} K={k}: {len(ms)} M, worst {worst[0]:.3e} at M={worst[1]}")
