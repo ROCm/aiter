@@ -15,6 +15,7 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_dispatch_verification.py` | 1 | No | `dispatch_verification` against a stub family: verified, wrong selection, wrong output, unchecked, other-GPU rows; `TunerCommon.run_config` against the config file's row, unchecked-row warning, model_configs merge |
 | `test_online_tune.py` | 1 | No | `AITER_ONLINE_TUNE` decision logic, `mp_lock` synchronization, MainFunc CSV write, cfg_2stages reload |
 | `test_tune_pipeline.py` | 2 | Yes | End-to-end: run each tuner on small shapes (mp=1 + mp=default), verify output CSV; `--compare --update_improved`; `AITER_ONLINE_TUNE` e2e |
+| `test_acceptance.py` | 1 | No | `aiter.utility.acceptance`: per-element bound on emulated split-K GEMM and fused-MoE stage 2 kernels (correct kernels accepted, localized faults, scale errors, NaN and inf rejected), the case that the #7091 stage-2 caps miss, the per-dtype `u_out` table |
 | `test_asm_splitk_guard.py` | 1 | No | `GemmTuner.asm_gemm_all_solutions` SplitK semaphore grid guard |
 | `test_run_config.py` | 2 | Yes | Run --run_config on ALL existing tuned CSVs (configs + model_configs) |
 

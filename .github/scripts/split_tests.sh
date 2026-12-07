@@ -73,6 +73,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "$TEST_DIR/tuning_tests/test_compare_logic.py" \
                 "$TEST_DIR/tuning_tests/test_mp_tuner_logic.py" \
                 "$TEST_DIR/tuning_tests/test_tuner_infra.py" \
+                "$TEST_DIR/tuning_tests/test_acceptance.py" \
                 "tests/test_mega_moe_gfx1250_recipe.py" \
                 "tests/test_mega_moe_gfx950_route_plan.py" \
                 "tests/test_flydsl_aot_cache.py" \

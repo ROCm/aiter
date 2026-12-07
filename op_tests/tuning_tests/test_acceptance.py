@@ -1,0 +1,316 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""CPU tests of the acceptance helper ``aiter.utility.acceptance``.
+
+The kernels here are emulations on Gaussian bf16 data with fixed seeds. They
+model a split-K GEMM and a fused-MoE stage 2 with a bf16 atomic add. They are
+not shipped kernels.
+"""
+
+import math
+import unittest
+
+import torch
+
+from aiter.utility.acceptance import (
+    SLOPE_CAP,
+    U_OUT,
+    accept,
+    accumulation_error,
+    bound_stats,
+    u_out_for,
+)
+
+UB = U_OUT[torch.bfloat16]
+
+
+def _gemm_case(m, n, k, seed=1, chunks=8):
+    g = torch.Generator().manual_seed(seed)
+    a = torch.randn(m, k, generator=g).bfloat16().float()
+    b = torch.randn(n, k, generator=g).bfloat16().float()
+    ref, mag = a @ b.T, a.abs() @ b.abs().T
+    step = k // chunks
+    parts = [a[:, i : i + step] @ b[:, i : i + step].T for i in range(0, k, step)]
+    return a, b, ref, mag, parts
+
+
+def _stage2_case(t, topk, d, seed=2):
+    g = torch.Generator().manual_seed(seed)
+    y = torch.randn(t, topk, d, generator=g).bfloat16().float()
+    w = torch.rand(t, topk, generator=g) + 0.1
+    ref = (w[..., None] * y).sum(1)
+    mag = (w[..., None] * y.abs()).sum(1)
+    out = torch.zeros(t, d, dtype=torch.bfloat16)
+    for r in torch.randperm(topk, generator=g).tolist():
+        out = (out.float() + (w[:, r, None] * y[:, r]).bfloat16().float()).bfloat16()
+    return w, y, ref, mag, out
+
+
+def _check(out, ref, mag, acc, u_out=UB, **kw):
+    return accept(out, ref, mag, u_out=u_out, acc=acc, **kw)
+
+
+def _pr7091_stage2_rule(out, ref32):
+    """Stage 2 caps of #7091: global L2 1%, worst row 3%, slope within 1%."""
+    ref = ref32.bfloat16().float()
+    x = out.float()
+    diff = x - ref
+    glob = (diff.norm() / ref.norm()).item()
+    row = (diff.norm(dim=1) / ref.norm(dim=1)).max().item()
+    slope = ((x * ref).sum() / (ref * ref).sum()).item()
+    return glob <= 1e-2 and row <= 3e-2 and abs(slope - 1) <= 1e-2
+
+
+class TestGemmEmulation(unittest.TestCase):
+    CASES = ((128, 256, 1024), (64, 256, 4096))
+
+    def test_correct_kernels_are_accepted(self):
+        for m, n, k in self.CASES:
+            with self.subTest(k=k):
+                _, _, ref, mag, parts = _gemm_case(m, n, k)
+                acc = accumulation_error(k)
+                fp32_partials = sum(parts).bfloat16()
+                v = _check(fp32_partials, ref, mag, acc)
+                self.assertTrue(v.passed, v)
+                self.assertEqual(v.reason, "ok")
+                self.assertLess(v.max_z, 0.95)
+
+                atomic = torch.zeros(m, n, dtype=torch.bfloat16)
+                for p in parts:
+                    atomic = (atomic.float() + p.bfloat16().float()).bfloat16()
+                v = _check(atomic, ref, mag, accumulation_error(k, 2 * len(parts)))
+                self.assertTrue(v.passed, v)
+
+    def test_rounded_reference_needs_double_u_out(self):
+        _, _, ref, mag, parts = _gemm_case(*self.CASES[0])
+        out = sum(parts).bfloat16()
+        rounded_ref = ref.bfloat16().float()
+        acc = accumulation_error(self.CASES[0][2])
+        self.assertTrue(_check(out, rounded_ref, mag, acc, u_out=2 * UB).passed)
+
+    def test_localized_faults_are_rejected(self):
+        m, n, k = self.CASES[0]
+        a, b, ref, mag, parts = _gemm_case(m, n, k)
+        good = sum(parts).bfloat16()
+        acc = accumulation_error(k)
+        faults = {}
+        o = good.clone()
+        o[m // 3] = 0
+        faults["zeroed row"] = o
+        o = good.clone()
+        o[:, -n // 128 :] = 0
+        faults["zeroed tail columns"] = o
+        o = good.clone()
+        blk = slice(5 * n // 64, 6 * n // 64)
+        o[:, blk] = (o[:, blk].float() * 1.5).bfloat16()
+        faults["one block times 1.5"] = o
+        o = good.clone()
+        o[7, 11] = o[7, 11] * 2
+        faults["one element times 2"] = o
+        o = torch.zeros(m, n, dtype=torch.bfloat16)
+        for i in range(0, k, 64):
+            o = (o.float() + a[:, i : i + 64] @ b[:, i : i + 64].T).bfloat16()
+        faults["bf16 accumulator over K"] = o
+        for name, out in faults.items():
+            with self.subTest(fault=name):
+                v = _check(out, ref, mag, acc)
+                self.assertFalse(v.passed, v)
+                self.assertEqual(v.reason, "bound")
+                self.assertGreater(v.max_z, 2.0)
+
+    def test_scaled_output_is_rejected_by_slope(self):
+        m, n, k = self.CASES[1]
+        _, _, ref, mag, parts = _gemm_case(m, n, k)
+        good = sum(parts).bfloat16()
+        acc = accumulation_error(k)
+        scaled = (good.float() * 1.005).bfloat16()
+        v = _check(scaled, ref, mag, acc)
+        self.assertFalse(v.passed, v)
+        self.assertIn(v.reason, ("bound", "slope"))
+        stats = bound_stats(scaled, ref, mag, UB, acc)
+        self.assertGreater(abs(stats.slope), SLOPE_CAP)
+        for scale in (1.03, 0.97):
+            with self.subTest(scale=scale):
+                v = _check((good.float() * scale).bfloat16(), ref, mag, acc)
+                self.assertFalse(v.passed, v)
+
+    def test_slope_cap_is_a_parameter(self):
+        m, n, k = self.CASES[1]
+        _, _, ref, mag, parts = _gemm_case(m, n, k)
+        scaled = (sum(parts) * 1.005).bfloat16()
+        acc = accumulation_error(k)
+        loose = _check(scaled, ref, mag, acc, slope_cap=1e-2)
+        strict = _check(scaled, ref, mag, acc, slope_cap=1e-3)
+        self.assertFalse(strict.passed)
+        self.assertNotEqual(loose.reason, "slope")
+
+
+class TestStage2Emulation(unittest.TestCase):
+    T, D = 2048, 512
+
+    def test_correct_bf16_atomic_is_accepted(self):
+        for topk in (8, 16):
+            with self.subTest(topk=topk):
+                _, _, ref, mag, out = _stage2_case(self.T, topk, self.D)
+                v = _check(out, ref, mag, accumulation_error(0, 2 * topk))
+                self.assertTrue(v.passed, v)
+                self.assertLess(v.max_z, 0.5)
+
+    def test_localized_faults_are_rejected(self):
+        topk = 16
+        w, y, ref, mag, out = _stage2_case(self.T, topk, self.D)
+        acc = accumulation_error(0, 2 * topk)
+        rows = torch.arange(0, self.T, 100)
+        faults = {}
+        o = out.clone()
+        o[self.T // 2] = 0
+        faults["zeroed row"] = o
+        o = out.clone()
+        o[self.T // 3] = (
+            ref[self.T // 3] - w[self.T // 3, 0] * y[self.T // 3, 0]
+        ).bfloat16()
+        faults["one dropped route in one row"] = o
+        o = out.clone()
+        o[rows] = (ref[rows] - w[rows, 0, None] * y[rows, 0]).bfloat16()
+        faults["dropped route in 1 row per 100"] = o
+        o = out.clone()
+        o[rows, :4] = (o[rows, :4].float() * 1.5).bfloat16()
+        faults["four elements times 1.5 in 1 row per 100"] = o
+        for name, bad in faults.items():
+            with self.subTest(fault=name):
+                v = _check(bad, ref, mag, acc)
+                self.assertFalse(v.passed, v)
+                self.assertGreater(v.max_z, 2.0)
+
+    def test_one_element_off_inside_the_7091_caps_is_rejected(self):
+        for topk in (8, 16):
+            for frac in (0.3, 0.6):
+                with self.subTest(topk=topk, frac=frac):
+                    _, _, ref, mag, out = _stage2_case(self.T, topk, self.D)
+                    rows = torch.arange(0, self.T, 100)
+                    row_rms = ref[rows].norm(dim=1) / math.sqrt(self.D)
+                    bad = out.clone()
+                    bad[rows, 5] = (out[rows, 5].float() + frac * row_rms).bfloat16()
+                    self.assertTrue(_pr7091_stage2_rule(bad, ref))
+                    v = _check(bad, ref, mag, accumulation_error(0, 2 * topk))
+                    self.assertFalse(v.passed, v)
+                    self.assertEqual(v.reason, "bound")
+                    self.assertGreater(v.max_z, 1.0)
+
+    def test_scaled_output_is_rejected_by_slope(self):
+        topk = 8
+        _, _, ref, mag, out = _stage2_case(self.T, topk, self.D)
+        v = _check(
+            (out.float() * 1.03).bfloat16(), ref, mag, accumulation_error(0, 2 * topk)
+        )
+        self.assertFalse(v.passed, v)
+        self.assertEqual(v.reason, "slope")
+
+
+class TestNonFinite(unittest.TestCase):
+    def setUp(self):
+        _, _, self.ref, self.mag, parts = _gemm_case(32, 64, 256)
+        self.out = sum(parts).bfloat16()
+        self.acc = accumulation_error(256)
+
+    def test_clean_output_passes(self):
+        self.assertTrue(_check(self.out, self.ref, self.mag, self.acc).passed)
+
+    def test_nan_and_inf_are_rejected(self):
+        for name, value in (("nan", math.nan), ("inf", math.inf), ("-inf", -math.inf)):
+            with self.subTest(value=name):
+                bad = self.out.clone()
+                bad[3, 3] = value
+                v = _check(bad, self.ref, self.mag, self.acc)
+                self.assertEqual(v, (False, math.inf, "nonfinite"))
+
+    def test_nonfinite_reference_or_magnitude_is_rejected(self):
+        ref, mag = self.ref.clone(), self.mag.clone()
+        ref[0, 0] = math.nan
+        self.assertEqual(_check(self.out, ref, self.mag, self.acc).reason, "nonfinite")
+        mag[0, 0] = math.nan
+        self.assertEqual(_check(self.out, self.ref, mag, self.acc).reason, "nonfinite")
+
+    def test_all_nan_output_is_rejected(self):
+        bad = torch.full_like(self.out, math.nan)
+        self.assertFalse(_check(bad, self.ref, self.mag, self.acc).passed)
+
+    def test_zero_reference(self):
+        ref = torch.zeros(4, 8)
+        zero = torch.zeros(4, 8)
+        self.assertTrue(_check(zero, ref, zero, 0.0).passed)
+        off = zero.clone()
+        off[1, 1] = 1e-3
+        self.assertFalse(_check(off, ref, zero, 0.0).passed)
+
+
+class TestDtypeTable(unittest.TestCase):
+    def test_values(self):
+        expected = {
+            torch.float32: 2.0**-24,
+            torch.float16: 2.0**-11,
+            torch.bfloat16: 2.0**-8,
+            torch.float8_e4m3fn: 2.0**-4,
+            torch.float8_e5m2: 2.0**-3,
+        }
+        for dtype, value in expected.items():
+            with self.subTest(dtype=dtype):
+                self.assertEqual(u_out_for(dtype), value)
+
+    def test_fp4_when_torch_has_it(self):
+        if hasattr(torch, "float4_e2m1fn_x2"):
+            self.assertEqual(u_out_for(torch.float4_e2m1fn_x2), 2.0**-2)
+
+    def test_unknown_dtype_raises(self):
+        with self.assertRaises(ValueError):
+            u_out_for(torch.int8)
+
+    def test_accumulation_error(self):
+        self.assertEqual(accumulation_error(1024), 1024 * 2.0**-24)
+        self.assertEqual(accumulation_error(0, 16), 16 * 2.0**-8)
+        self.assertEqual(accumulation_error(8, 2), 8 * 2.0**-24 + 2 * 2.0**-8)
+
+    def test_fp16_output_scales_the_bound(self):
+        a = torch.randn(16, 64).half().float()
+        b = torch.randn(32, 64).half().float()
+        ref, mag = a @ b.T, a.abs() @ b.abs().T
+        out = ref.half()
+        acc = accumulation_error(64)
+        self.assertTrue(
+            accept(out, ref, mag, u_out=u_out_for(torch.float16), acc=acc).passed
+        )
+        self.assertFalse(
+            accept(out, ref, mag, u_out=u_out_for(torch.float32), acc=acc).passed
+        )
+
+    def test_shape_mismatch_raises(self):
+        with self.assertRaises(ValueError):
+            bound_stats(
+                torch.zeros(2, 3), torch.zeros(3, 2), torch.zeros(3, 2), UB, 0.0
+            )
+
+
+class TestDeterminism(unittest.TestCase):
+    def test_same_seed_same_verdict(self):
+        results = []
+        for _ in range(2):
+            _, _, ref, mag, parts = _gemm_case(64, 128, 512, seed=7)
+            out = sum(parts).bfloat16()
+            out[5, 5] = out[5, 5] * 2
+            acc = accumulation_error(512)
+            results.append(
+                (_check(out, ref, mag, acc), bound_stats(out, ref, mag, UB, acc))
+            )
+        self.assertEqual(results[0], results[1])
+
+    def test_accept_does_not_change_its_inputs(self):
+        _, _, ref, mag, parts = _gemm_case(32, 64, 256)
+        out = sum(parts).bfloat16()
+        before = (out.clone(), ref.clone(), mag.clone())
+        _check(out, ref, mag, accumulation_error(256))
+        for after, was in zip((out, ref, mag), before):
+            self.assertTrue(torch.equal(after, was))
+
+
+if __name__ == "__main__":
+    unittest.main()
