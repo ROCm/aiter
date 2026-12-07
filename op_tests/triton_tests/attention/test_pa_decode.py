@@ -1113,3 +1113,58 @@ def test_paged_attn_page128_busy_v1_output(
     assert launches == [(f"{expect}_w_dot", 128)]
     atol = 3e-2 if dtype == torch.bfloat16 else 4e-3
     torch.testing.assert_close(output.float(), expected, rtol=0, atol=atol)
+
+
+@pytest.mark.parametrize("SEQ_LEN", [256, 8192])
+def test_paged_attn_int64_kv_offsets(SEQ_LEN):
+    # One K or V page offset is kv_blk_num * stride_k_b. With 32 KV heads,
+    # head size 128 and 16-token pages a page holds 65536 elements, so page
+    # ids from 32768 on put the element offset past 2**31 - 1. Blocks ids
+    # come from the block table as int32; without the int64 cast the
+    # offsets wrap and the kernel reads outside the cache.
+    if torch.cuda.get_device_properties(0).total_memory < 16 * 1024**3:
+        pytest.skip("Needs 16 GiB of device memory (two 4.4 GB caches)")
+    B, H_Q, H_KV, D, KV_BLK_SZ = 2, 32, 32, 128, 16
+    elems_per_page = H_KV * KV_BLK_SZ * D
+    first_high_page = (2**31) // elems_per_page  # 32768
+    blks_per_seq = (SEQ_LEN + KV_BLK_SZ - 1) // KV_BLK_SZ
+    num_blocks = first_high_page + blks_per_seq
+    assert (num_blocks - 1) * elems_per_page > 2**31 - 1
+    torch.cuda.empty_cache()
+    dtype = torch.bfloat16
+    (
+        query,
+        triton_output,
+        key_cache,
+        value_cache,
+        key_cache_tri,
+        value_cache_tri,
+        context_lens,
+        block_tables,
+        max_context_len,
+    ) = input_helper(B, H_Q, H_KV, D, KV_BLK_SZ, SEQ_LEN, dtype, dtype, dtype, num_blocks)
+    # Sequence 1 reads only pages whose offsets pass 2**31; sequence 0 keeps
+    # the random low pages as a control.
+    block_tables[1] = torch.arange(
+        first_high_page, first_high_page + blks_per_seq, dtype=torch.int32, device="cuda"
+    )
+    paged_attention_decode(
+        triton_output,
+        query,
+        key_cache_tri,
+        value_cache_tri,
+        context_lens,
+        block_tables,
+        1.0 / (D**0.5),
+        max_context_len,
+        tl.bfloat16,
+        k_scale=torch.tensor([1.0], dtype=torch.float32, device="cuda"),
+        v_scale=torch.tensor([1.0], dtype=torch.float32, device="cuda"),
+        num_seq_partitions=0,
+        alibi_slopes=None,
+    )
+    torch_output = torch.zeros(B, H_Q, D, dtype=dtype, device="cuda")
+    paged_attention_decode_ref(
+        torch_output, query, key_cache, value_cache, block_tables, context_lens
+    )
+    torch.testing.assert_close(triton_output, torch_output, rtol=1e-02, atol=1e-02)
