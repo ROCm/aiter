@@ -1260,7 +1260,9 @@ def bwd_kernel_causal(  # grid = (tl.cdiv(max_seqlen_q // BLOCK_M2), batch, nhea
                     psink = tl.math.exp(sink - m)
                 delta_recomp = delta_recomp_masked + delta_recomp_unmasked
                 dsink = tl.sum(-psink * delta_recomp[:, None])
-                tl.atomic_add(DSink + hqid, dsink, sem="relaxed")
+                # One slot per (query head, program), summed in fixed order by the launcher.
+                slot = (hqid * tl.num_programs(2) + bid) * tl.num_programs(1) + pid
+                tl.store(DSink + slot, dsink)
             # Write back dQ.
             adj_dq = bid * stride_dqb + hqid * stride_dqh + q_start * stride_dqm
             offs_dq = offs_m[:, None] * stride_dqm + offs_d[None, :] * stride_dqd
@@ -1783,7 +1785,9 @@ def bwd_kernel_noncausal(
                 else:
                     psink = tl.math.exp(sink - m)
                 dsink = tl.sum(-psink * delta_recomp[:, None])
-                tl.atomic_add(DSink + hqid, dsink, sem="relaxed")
+                # One slot per (query head, program), summed in fixed order by the launcher.
+                slot = (hqid * tl.num_programs(2) + bid) * tl.num_programs(1) + pid
+                tl.store(DSink + slot, dsink)
             # Write back dQ.
             adj_dq = bid * stride_dqb + hqid * stride_dqh + q_start * stride_dqm
             offs_dq = offs_m[:, None] * stride_dqm + offs_d[None, :] * stride_dqd
