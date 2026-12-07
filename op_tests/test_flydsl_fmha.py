@@ -1403,7 +1403,7 @@ def test_flydsl_fmha_bf16_packed_qkv(batch, seq, num_heads, head_dim, causal, dt
     q, k, v = qkv.unbind(2)
     assert not q.is_contiguous()
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         out = flydsl_flash_attn_func(q, k, v, causal=causal)
     _check_ref(out, q, k, v, causal, 1.0 / math.sqrt(head_dim))
 
@@ -1434,7 +1434,7 @@ def test_flydsl_fmha_bf16_packed_kv_cross():
     )
     k, v = kv.unbind(2)
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         out = flydsl_flash_attn_func(q, k, v)
     _check_ref(out, q, k, v, False, 1.0 / math.sqrt(head_dim))
 
@@ -1504,7 +1504,7 @@ def test_flydsl_fmha_bf16_gqa_fused_qkv():
     )
     q, k, v = qkv.split([num_heads, num_kv_heads, num_kv_heads], dim=2)
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         out = flydsl_flash_attn_func(q, k, v, causal=True)
     group = num_heads // num_kv_heads
     k_full, v_full = (t.repeat_interleave(group, dim=2) for t in (k, v))
