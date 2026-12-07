@@ -224,17 +224,16 @@ def _bench(rank, args):
             tail_min = (tail_min, tail_min)
         host.HYBRID_TAIL_MIN = dict.fromkeys(host.HYBRID_TAIL_MIN, tuple(tail_min))
 
-    def layer(mtpr, small, hybrid=False):
-        return tm._layer(rank, weights, mtpr, small, args.decode_mtpr, policy, hybrid)
+    def layer(mtpr, small_mtpr):
+        return tm._layer(rank, weights, mtpr, small_mtpr, policy)
 
-    # path: (instance, call). small_M, the main path and the hybrid path (for auto:
-    # where the policy takes it) on one instance; main128 on another.
+    # path: (instance, call). small_M, the main path and the hybrid path on one
+    # instance; main128 on another.
     paths = {p for c in args.configs for p in CONFIGS[c]}
     if args.tune:
         paths = {"small", "main", "full_hybrid"}
     on_sl = {"small", "main", "auto", "hybrid", "full_hybrid"}
-    hybrid = bool(paths & {"auto", "hybrid", "full_hybrid"})
-    sl = layer(MTPR, True, hybrid) if paths & on_sl else None
+    sl = layer(MTPR, args.decode_mtpr) if paths & on_sl else None
 
     small = (
         sl,
@@ -259,8 +258,8 @@ def _bench(rank, args):
     }
     if "main128" in paths:
         run_path["main128"] = (
-            layer(args.decode_mtpr, False),
-            lambda m, x, w, i, rows: m.forward(x, w, i),
+            layer(args.decode_mtpr, 0),
+            lambda m, x, w, i, rows: m.forward(x, w, i, route="main"),
         )
     gen = torch.Generator(device="cuda").manual_seed(rank)
     x_all = torch.randn((MTPR, H), dtype=dtypes.bf16, device="cuda", generator=gen)
@@ -467,9 +466,7 @@ def _tune_report(args, cases, times, paths, policy):
     timed = _timed_paths(times, paths)
     cost = {"best": [min(ti.values()) for ti in timed]}
     for name, pol in (("fitted", fitted), ("measured", policy)):
-        picks = [
-            names[pol.pick(c, small_rows=args.decode_mtpr, hybrid=True)] for c in cases
-        ]
+        picks = [names[pol.pick(c, small_rows=args.decode_mtpr)] for c in cases]
         df[name] = picks
         cost[name] = [ti[p] for ti, p in zip(timed, picks)]
     log = aiter.logger.info

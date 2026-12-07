@@ -3,7 +3,7 @@
 
 """Which path a MegaMoEGfx942 call runs, from every EP rank's rows (the same list on
 every rank, as sglang's DP counts are): small_M up to ``small_max`` on the busiest rank,
-the hybrid path above (``hybrid`` and an instance that has it; else the main path). The
+the hybrid path above (with ``hybrid``; else the main path). The
 thresholds are measured per (CUs, EP ranks, H, I, experts per rank, top-k) by
 ``bench_mega_moe_gfx942.py --tune``; a layer without a row takes the nearest one's.
 Where the busiest rank passes ``hybrid_main_pct`` percent of the rows or more (one rank
@@ -49,15 +49,13 @@ class RoutePolicy:
             0 < pct and 100 * busiest >= pct * sum(rows)
         )
 
-    def pick(self, counts, *, small_rows=0, hybrid=False):
+    def pick(self, counts, *, small_rows=0):
         """The path of a call whose ranks pass ``counts`` rows (no rows: one padding
-        row); ``small_rows``: small_M's capacity (0: none); ``hybrid``: the hybrid path
-        may run.
-        """
+        row); ``small_rows``: small_M's capacity (0: none)."""
         busiest = max(max(int(c), 1) for c in counts)
         if busiest <= min(self.small_max, small_rows):
             return SMALL_M
-        if hybrid and self.hybrid and not self.hybrid_main_only(counts):
+        if self.hybrid and not self.hybrid_main_only(counts):
             return HYBRID
         return MAIN
 

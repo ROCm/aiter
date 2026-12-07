@@ -3,19 +3,19 @@
 
 """MegaMoEGfx942: the EP4 / EP8 a8w4 MegaMoE layer for gfx942 (MI300X / MI325X, MI308X),
 shaped like MegaMoEV2. main (``main.py``) and the hybrid path (``hybrid.py``: main tasks
-and large_M's 256-row tasks, ``large_m/``) run quant, prep,
-plan, the persistent mega kernel (``mega.py``) and finish per call, on shared row
-buffers; small_M (``small_m.py``) one kernel per decode-sized call, which needs the
-whole GPU. ``forward(..., counts=)`` takes the path ``route_policy`` (``routes.py``)
-picks for every rank's rows. Every rank builds the same instances in the same order and
-makes the same calls; a rank can receive every route, so none is dropped.
+and large_M's 256-row tasks, ``large_m/``) run quant, prep, plan, the persistent mega
+kernel (``mega.py``) and finish per call, on shared row buffers; small_M
+(``small_m.py``) one kernel per decode-sized call, which needs the whole GPU.
+``forward(..., counts=)`` takes the path ``route_policy`` (``routes.py``) picks for
+every rank's rows. Every rank builds the same instances in the same order and makes the
+same calls; a rank can receive every route, so none is dropped.
 
 Buffers: the main path at max_tok_per_rank 2048 / 4096 / 8192 / 16384 (EP8, top-6; EP4
 about half, top-8 about 4/3) takes 0.42 / 0.82 / 1.63 / 3.24 GiB of the MORI heap plus
-0.21 / 0.41 / 0.81 / 1.62 GiB of device memory, the hybrid path about the same on those
-buffers; small_M 0.18 GiB
-at 128 tokens per rank. A capacity the kernels cannot address is refused before any
-allocation. Numerics: x is quantized to FP8 per 1x128 (``a1_scale="1x128"``) or per
+0.21 / 0.41 / 0.81 / 1.62 GiB of device memory; the hybrid path shares them and adds
+0.02 / 0.04 / 0.07 / 0.15 GiB of device memory (its transposed scales); small_M 0.18 GiB
+of the MORI heap at 128 tokens per rank. A capacity the kernels cannot address is
+refused before any allocation. Numerics: x is quantized to FP8 per 1x128 (``a1_scale="1x128"``) or per
 token (``"token"``: one scale per row, less exact for rows with outliers, faster);
 with 1x128 the GEMM accumulators rescale by the ratio of consecutive 128-K group scales
 (a row's x scales must not drop by more than about 2^99 along K). GEMM1's output is
@@ -73,12 +73,12 @@ def _on(stream):
 
 class MegaMoEGfx942:
     """One rank's EP4 / EP8 a8w4 MoE layer (construction is collective); a call runs on
-    the current stream (or ``stream``) of the layer's device. ``small_m_enabled`` builds
-    small_M (up to max(``small_m_mtprs``) tokens per rank), ``hybrid_enabled`` the
-    hybrid path (``hybrid.py``) next to the main path; both off by default. ``route``
-    picks the hybrid path where ``route_policy.hybrid``, and the main path where the
-    counts or max_tokens make ``route_policy.hybrid_main_only`` (a hybrid call there runs
-    main tasks only); a call without either runs the hybrid path, or main without it.
+    the current stream (or ``stream``) of the layer's device. It holds the main path,
+    the hybrid path (``hybrid.py``) and small_M up to max(``small_m_mtprs``) tokens per
+    rank (0 or none: no small_M). ``route`` picks small_M, the hybrid path where
+    ``route_policy.hybrid``, and the main path where the counts or max_tokens make
+    ``route_policy.hybrid_main_only`` (a hybrid call there runs main tasks only); a call
+    without either runs the hybrid path (main where the policy has no hybrid).
     ``a1_scale``: x's FP8 scales, "1x128" (one per 128 columns) or "token" (one per
     row, every path; ``forward_prequant`` then takes x_scale [T, 1]); None:
     $AITER_MEGA_GFX942_A1_SCALE, else "1x128".
@@ -102,8 +102,6 @@ class MegaMoEGfx942:
         act="silu",
         swiglu_limit=0.0,
         small_m_mtprs=(128,),
-        small_m_enabled=False,
-        hybrid_enabled=False,
         route_policy=None,
         check_route=False,
         a1_scale=None,
@@ -173,20 +171,18 @@ class MegaMoEGfx942:
         self._no_route = torch.full((), -1, dtype=torch.int32, device=self.dev)
         self._weights = {}
         self._W = self._weight_dict(w1, w1_scale, w2, w2_scale)
-        small_mtpr = max(int(m) for m in small_m_mtprs) if small_m_enabled else 0
+        small_mtpr = max((int(m) for m in small_m_mtprs), default=0)
+        if small_mtpr < 0:
+            raise ValueError(f"small_m_mtprs={small_m_mtprs}: expected sizes >= 0")
         rows = self._check_capacities(layer, small_mtpr)
-        self._hybrid, shared = None, None
-        if hybrid_enabled:
-            tokens = 1 << layer.token_shift
-            shared = RowBuffers(
-                rows, tokens, self.model_dim, self.inter_dim, layer.x_groups
-            )
-        # next to the hybrid path on its buffers, else on its own
+        tokens = 1 << layer.token_shift
+        shared = RowBuffers(
+            rows, tokens, self.model_dim, self.inter_dim, layer.x_groups
+        )
         self._main = ExtendRuntime(layer, "main", shared)
-        if hybrid_enabled:
-            self._hybrid = ExtendRuntime(layer, "hybrid", shared)
+        self._hybrid = ExtendRuntime(layer, "hybrid", shared)
         self._small, self._small_mtpr = None, small_mtpr
-        if small_m_enabled:
+        if small_mtpr:
             from .small_m import SmallMRuntime
 
             self._small = SmallMRuntime(layer, self.world_size * small_mtpr)
@@ -270,27 +266,22 @@ class MegaMoEGfx942:
         """Largest per-rank token count ``forward_small_m`` accepts (0: off)."""
         return self._small_mtpr
 
-    @property
-    def hybrid_available(self):
-        return self._hybrid is not None
-
     def route(self, counts=None, *, max_tokens=None, prequant=False):
         """The path (``routes.SMALL_M``, ``MAIN`` or ``HYBRID``)
         ``forward`` (with ``prequant``: ``forward_prequant``, no small_M) runs a call
         on: ``route_policy``'s pick for ``counts``, every EP rank's rows (the same list
         on every rank), or for ``max_tokens`` on every rank (MegaMoEV2's form); neither:
-        the hybrid path where the instance has it and the policy takes it, else main.
+        the hybrid path where the policy takes it, else main.
         """
-        hybrid = self._hybrid is not None
         if counts is None and max_tokens is None:
-            return HYBRID if hybrid and self.route_policy.hybrid else MAIN
+            return HYBRID if self.route_policy.hybrid else MAIN
         if counts is not None and max_tokens is not None:
             raise ValueError("pass counts or max_tokens, not both")
         if counts is None:
             counts = (int(max_tokens),) * self.world_size
         counts = self._counts(counts)
         small = 0 if prequant or self._small is None else self._small_mtpr
-        return self.route_policy.pick(counts, small_rows=small, hybrid=hybrid)
+        return self.route_policy.pick(counts, small_rows=small)
 
     def _counts(self, counts):
         counts = [int(c) for c in counts]
@@ -319,12 +310,10 @@ class MegaMoEGfx942:
             )
         if route == SMALL_M and (prequant or self._small is None):
             raise ValueError(
-                "small_M is off (small_m_enabled)"
+                "small_M is off (small_m_mtprs)"
                 if self._small is None
                 else "forward_prequant has no small_M"
             )
-        if route == HYBRID and self._hybrid is None:
-            raise ValueError("the hybrid path is not built (hybrid_enabled)")
         if self._check_routes:
             self._check_route(route)
         return route, busiest
@@ -475,7 +464,7 @@ class MegaMoEGfx942:
         """MegaMoEV2's small-input call; ``max_tokens``: the most rows on any rank (the
         same on every rank), which on MI308X also picks the kernel variant."""
         if self._small is None:
-            raise RuntimeError("the small-input path is off (small_m_enabled)")
+            raise RuntimeError("the small-input path is off (small_m_mtprs)")
         if x_bf16.dtype != torch.bfloat16:
             raise TypeError(f"x is {x_bf16.dtype}, forward_small_m takes bfloat16")
         need = int(max_tokens)

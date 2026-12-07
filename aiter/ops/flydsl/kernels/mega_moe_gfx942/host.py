@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Host side: compiled launchers (one per builder, device and key), MORI symmetric
-buffers, and ``ExtendRuntime``, the main path, large_M or the hybrid path of one rank.
+buffers, and ``ExtendRuntime``, the main path or the hybrid path of one rank.
 """
 
 import functools
@@ -215,7 +215,7 @@ class ExtendRuntime:
             )
         return s_cap
 
-    def __init__(self, layer, kind, rows=None):
+    def __init__(self, layer, kind, rows):
         L, H, I = layer, layer.model_dim, layer.inter_dim
         self.layer, self.kind = L, kind
         hybrid = kind == "hybrid"
@@ -227,9 +227,8 @@ class ExtendRuntime:
         # kernels address them per block and the plan packs wide rows.
         self.wide = S > 1 << comm.ROW_BITS or S * max(H, I) >= OOB_OFFSET
         o = comm.layout(L.e_local, L.world_size)
-        shared = rows or RowBuffers(S, tcap, H, I, L.x_groups)
-        assert shared.x_groups == L.x_groups, (shared.x_groups, L.x_groups)
-        shared = shared.take(S, tcap)
+        assert rows.x_groups == L.x_groups, (rows.x_groups, L.x_groups)
+        shared = rows.take(S, tcap)
         self.ws = symmetric((o["ARRIVED"] + self.nblk,), torch.int32)
         barrier_all()
         self.out, self.x8, self.xs = shared["out"], shared["x8"], shared["xs"]
