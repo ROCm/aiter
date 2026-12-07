@@ -29,9 +29,10 @@ ONE_WAVE_TILES = ((1, 1), (1, 2), (1, 4), (2, 2), (2, 4), (4, 2), (4, 4), (1, 8)
 ONE_WAVE_MAX_M = 2048
 ONE_WAVE_MAX_COLUMN_BLOCKS = 4
 # With plain B the 8-wave kernel reads ScaleA in the caller's row-major
-# [M, K/128] layout up to this K: a row's scales then fit one 64-byte line
-# (K/128 * 4 <= 64). Above it the launch path passes a [K/128, M] copy.
-SCALE_A_ROW_MAJOR_MAX_K = 2048
+# [M, K/128] layout up to this K: it keeps the workgroup's [256, K/128] scale
+# block in LDS, which has room for it next to the A/B tiles up to K/128 = 26.
+# Above it the launch path passes a [K/128, M] copy.
+SCALE_A_ROW_MAJOR_MAX_K = 3328
 
 
 @dataclass(frozen=True)
