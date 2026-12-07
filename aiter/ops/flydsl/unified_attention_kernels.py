@@ -73,30 +73,32 @@ _PACKED_BN64_GROUPS = (3, 4, 6, 8, 16)
 _AOT_NUM_KV_HEADS = 4
 
 # Packed BN64 split-KV (bf16 output, query rows > 1). Each q-block's KV tiles are split evenly into S parts;
-# S is the power of two nearest (in log2) to the tiles-per-split target x. x aims to fill _SPLIT_FILL_WGS
-# workgroups (_SPLIT_FILL_WGS / num_wgs), is capped so a split keeps at least _SPLIT_MIN_TILES 64-token tiles,
-# and is floored so a split holds at most _SPLIT_MAX_TILES tiles. Tiles are the mean prior-context tiles per
-# sequence: causal q rows see on average half of their own q span on top of it. Calls with no prior context
-# (prefill) or one row per sequence (decode) keep the single-pass body.
-_SPLIT_FILL_WGS = 384
-_SPLIT_MIN_TILES = 8
+# S is a power of two from the tiles-per-split target x, which aims to fill _SPLIT_FILL_WGS workgroups
+# (_SPLIT_FILL_WGS / num_wgs), is capped so a split keeps at least _SPLIT_MIN_TILES 64-token tiles, and is
+# floored so a split holds at most _SPLIT_MAX_TILES tiles. Fit on forced-split oracle data for single-sequence
+# extend and causal prefill (2026-12-07 sweep); the min-tiles floor bounds the per-split partial and combine
+# overhead. Decode (one row per sequence) keeps the single-pass body.
+_SPLIT_FILL_WGS = 512
+_SPLIT_MIN_TILES = 12
 _SPLIT_MAX_TILES = 256
+_SPLIT_ROUND_BIAS = 0.35
 _SPLIT_S_MAX = 16
 
 
 def _packed_kv_splits(
     num_wgs: int, max_seqlen_k: int, max_seqlen_q: int, total_q: int, num_seqs: int
 ) -> int:
-    if max_seqlen_k <= max_seqlen_q or max_seqlen_q == 1:
+    if max_seqlen_q == 1:
         return 1
-    avg_tiles = (max_seqlen_k - total_q / num_seqs / 2) / _PAGE_SIZE
+    tiles = max_seqlen_k / _PAGE_SIZE
     x = max(
-        min(_SPLIT_FILL_WGS / num_wgs, avg_tiles / _SPLIT_MIN_TILES),
-        avg_tiles / _SPLIT_MAX_TILES,
+        min(_SPLIT_FILL_WGS / num_wgs, tiles / _SPLIT_MIN_TILES),
+        tiles / _SPLIT_MAX_TILES,
     )
     if x <= 0:
         return 1
-    return min(_SPLIT_S_MAX, max(1, 2 ** round(math.log2(x))))
+    s = 2 ** math.floor(math.log2(x) + _SPLIT_ROUND_BIAS)
+    return max(1, min(_SPLIT_S_MAX, s))
 
 
 def _cap_splits_for_workspace(
