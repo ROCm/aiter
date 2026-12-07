@@ -662,6 +662,17 @@ def _check_h7168_xcd_n_schedule(config, where):
         s2.early_p_base,
         s2.early_xcd,
     ) == (32, 16, 2, 7, 16, True), where
+    assert (
+        s1.plan_spread,
+        s1.hist_wave_groups,
+        s1.a_look,
+        s1.final_a_align,
+        s1.srcmap_uniform,
+        s1.rows_batch,
+        s1.ascale_wide,
+        s1.claim_batch,
+        s1.w_early,
+    ) == (True, True, True, True, True, 2, True, True, 2), where
 
 
 def test_kimi_k26_fused_layout():
