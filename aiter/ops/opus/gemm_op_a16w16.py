@@ -17,9 +17,9 @@ from ...jit.core import compile_ops
 from ._arch import _device_arch_and_cu
 from .launch_plan import (
     _GFX950_4WAVE_B_K,
-    gfx950_4wave_k_tiles,
     GFX950_4WAVE_TAGS,
     _get_cached_a16w16_launch_plan,
+    gfx950_4wave_k_tiles,
 )
 
 # ---- Low-level A16W16 backend --------------------------------------------
