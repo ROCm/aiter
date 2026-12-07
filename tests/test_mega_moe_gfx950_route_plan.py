@@ -259,7 +259,10 @@ def test_small_route_max_tokens():
     assert flash.route_for(512) == (ROUTE_LARGE_M, 1024)
     # Other capacities, other layouts and an instance without the large-input kernel keep 512.
     assert plan(4096).route_for(512) == (ROUTE_SMALL_M, 512)
-    assert plan(1024, experts_per_rank=50).route_for(512) == (ROUTE_SMALL_M, 512)
+    for epr in (49, 50, 52):
+        eplb = plan(1024, experts_per_rank=epr)
+        assert eplb.route_for(408) == (ROUTE_SMALL_M, 512)
+        assert eplb.route_for(409) == (ROUTE_LARGE_M, 1024)
     assert plan(1024, large=False).route_for(512) == (ROUTE_SMALL_M, 512)
     assert _plan(1024).route_for(512) == (ROUTE_SMALL_M, 512)
 

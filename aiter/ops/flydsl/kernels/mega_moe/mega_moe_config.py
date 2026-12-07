@@ -835,6 +835,7 @@ def small_m_cu_supported(num_cu: int) -> bool:
 
 def small_m_route_max_tokens(mtpr: int, layout: tuple, a_dtype: str) -> int:
     """Largest max_tokens a routed instance gives the small-input route; more rows launch the large-input kernel."""
+    layout = v41_flash_base_layout(*layout) or tuple(layout)
     return SMALL_M_ROUTE_MAX_TOKENS.get((layout, mtpr), SMALL_M_MAX_MTPR)
 
 
