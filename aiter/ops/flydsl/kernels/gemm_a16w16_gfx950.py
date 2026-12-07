@@ -10,18 +10,21 @@ import flydsl.expr as fx
 import torch
 from flydsl._mlir import ir
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.typing import T
 from flydsl.runtime.device import get_rocm_arch
 
 from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
 from aiter.ops.flydsl.aot_launch import bind_aot
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
+from .act import sigmoid_batch
 from .gemm_a16w16_gfx950_utils import (
     GFX950_DMA_BYTES,
     GFX950_WAVE_SIZE,
     SPLIT_K_SEMAPHORE_MAX_LEN,
     BlockSwizzle,
     SplitKProtocol,
+    _global_sync_ptr,
     get_wave_lds_offset,
     make_lds_layout,
     make_transposed_lds_layout,
@@ -29,31 +32,39 @@ from .gemm_a16w16_gfx950_utils import (
     transposed_contiguous_idx,
     wait_vmcnt_and_barrier,
 )
-from .kernels_common import set_slp_vectorize_once_used
+from .kernels_common import LOG2E, set_slp_vectorize_once_used
 from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
     _run_compiled,
+    _to_raw,
 )
 
+LN2 = 0.6931471805599453
+
 GEMM_A16W16_DTYPE_FP32 = 1
-# Element-wise epilogues on the unsplit store path. aux / out2 are fp32 [M, N].
-# The KDA gate modes read an fp32 parameter vector P = [A_log (H) | lower_bound
-# (1) | dt_bias (N)] with H = N // group, and use z = acc + dt_bias[col],
-# a = exp(A_log[col // group]):
+# Element-wise epilogues, applied to the fp32 accumulator before the store. aux
+# is fp32 [M, N]. The KDA gate modes read A_log (fp32, >= H = N // group
+# entries) and dt_bias (fp32 [N]), and use z = acc + dt_bias[col],
+# a = exp(A_log[col // group]), lb = the constexpr lower bound:
 GEMM_EPI_NONE = 0
 GEMM_EPI_KDA_GATE = 1  # out = -a * softplus(z)
-GEMM_EPI_KDA_GATE_BWD = 2  # out = dz = aux * -a * sigmoid(z); out2 = aux * gate
+GEMM_EPI_KDA_GATE_BWD = 2  # out = dz = aux * -a * sigmoid(z); dterm = aux * gate
 GEMM_EPI_SIGMOID = 3  # out = sigmoid(acc)
 GEMM_EPI_SIGMOID_MUL = 4  # out = sigmoid(acc) * aux
-GEMM_EPI_KDA_SAFE_GATE = 5  # out = lower_bound * sigmoid(a * z)
-GEMM_EPI_KDA_SAFE_GATE_BWD = 6  # out = dz = aux * d gate / dz; out2 = dz * z
+GEMM_EPI_KDA_SAFE_GATE = 5  # out = lb * sigmoid(a * z)
+GEMM_EPI_KDA_SAFE_GATE_BWD = 6  # out = dz = aux * d gate / dz; dterm = dz * z
 GEMM_EPI_KDA_MODES = (
     GEMM_EPI_KDA_GATE,
     GEMM_EPI_KDA_GATE_BWD,
     GEMM_EPI_KDA_SAFE_GATE,
     GEMM_EPI_KDA_SAFE_GATE_BWD,
 )
+# The backward modes do not store dterm: each M tile writes the column sums of
+# dterm and dz to colsum[bid_m, 0, :] and colsum[bid_m, 1, :] (fp32
+# [ceil(M / block_m), 2, N]), so dA_log and d dt_bias are a short reduction.
+GEMM_EPI_BWD_MODES = (GEMM_EPI_KDA_GATE_BWD, GEMM_EPI_KDA_SAFE_GATE_BWD)
+GEMM_EPI_AUX_MODES = (*GEMM_EPI_BWD_MODES, GEMM_EPI_SIGMOID_MUL)
 GEMM_A16W16_DTYPE_BF16 = 2
 GEMM_A16W16_DTYPE_FP16 = 3
 # Element offset of a masked K-tail load: its byte offset stays a positive i32
@@ -84,8 +95,14 @@ class GemmA16W16Gfx950Param:
     has_bias: fx.Constexpr[bool]
     epilogue: fx.Constexpr[int]
     epi_group: fx.Constexpr[int]
+    epi_lower_bound: fx.Constexpr[float]
     # K not a multiple of block_k (full-tile kernel): loads past K read zeros
     k_tail: fx.Constexpr[bool]
+    # B holds K / b_k_repeat rows, read b_k_repeat times along K
+    b_k_repeat: fx.Constexpr[int]
+    # split_k > 1 without atomics: each split stores its fp32 partial, the
+    # last split of a tile sums them in split order (deterministic)
+    split_reduce: fx.Constexpr[int]
     mma_m: fx.Constexpr[int]
     mma_n: fx.Constexpr[int]
     mma_k: fx.Constexpr[int]
@@ -93,6 +110,8 @@ class GemmA16W16Gfx950Param:
     async_load_bytes: fx.Constexpr[int]
     in_data_bytes: fx.Constexpr[int]
     out_data_bytes: fx.Constexpr[int]
+    # fp32 C shuffle and split-K accumulation for a 16-bit output (epilogues)
+    c_fp32: fx.Constexpr[bool]
     cshuffle_r2g_vec_size: fx.Constexpr[int]
     ldg_x_threads: fx.Constexpr[int]
     block_threads: fx.Constexpr[int]
@@ -127,6 +146,8 @@ class AsyncLoadTile:
     bpreshuffle: bool = False
     # with param.k_tail: K extent; loads past it read zeros (bounded buffer)
     k_bound: Any = None
+    # with param.b_k_repeat > 1 (B only): rows of B, which repeat along K
+    k_period: Any = None
 
 
 def make_gemm_a16w16_gfx950_param(
@@ -147,7 +168,10 @@ def make_gemm_a16w16_gfx950_param(
     has_bias: bool = False,
     epilogue: int = GEMM_EPI_NONE,
     epi_group: int = 1,
+    epi_lower_bound: float = 0.0,
     k_tail: bool = False,
+    b_k_repeat: int = 1,
+    split_reduce: int = 0,
     mma_m: int = 16,
     mma_n: int = 16,
     mma_k: int = 32,
@@ -159,12 +183,23 @@ def make_gemm_a16w16_gfx950_param(
         raise ValueError("AITER preshuffle requires transposed BF16 B")
     if bpreshuffle and (use_half_tile_interleaved or split_k != 1 or k_waves != 1):
         raise ValueError("AITER preshuffle currently requires unsplit full-tile GEMM")
-    if epilogue != GEMM_EPI_NONE and (split_k != 1 or use_half_tile_interleaved):
-        raise ValueError("epilogues need split_k == 1 and the full-tile kernel")
     if epilogue not in range(GEMM_EPI_KDA_SAFE_GATE_BWD + 1) or epi_group <= 0:
         raise ValueError(f"unsupported epilogue={epilogue}, epi_group={epi_group}")
+    if (epilogue != GEMM_EPI_NONE or b_k_repeat != 1) and use_half_tile_interleaved:
+        raise ValueError("epilogues and a repeated B need the full-tile kernel")
     if k_tail and (use_half_tile_interleaved or bpreshuffle):
         raise ValueError("K tails need the unshuffled full-tile kernel")
+    if b_k_repeat < 1 or (b_k_repeat > 1 and (bpreshuffle or k_tail)):
+        raise ValueError("a repeated B needs whole K tiles and no preshuffle")
+    if split_reduce and (
+        split_reduce != split_k or split_k < 2 or use_half_tile_interleaved or has_bias
+    ):
+        raise ValueError(
+            "split_reduce needs split_reduce == split_k > 1, the full-tile "
+            "kernel and no bias"
+        )
+    if epilogue != GEMM_EPI_NONE and split_k > 1 and not split_reduce:
+        raise ValueError("split-K epilogues reduce partials: set split_reduce")
     if in_dtype_id not in (GEMM_A16W16_DTYPE_BF16, GEMM_A16W16_DTYPE_FP16):
         raise ValueError(f"unsupported in_dtype_id={in_dtype_id}")
     if out_dtype_id not in (in_dtype_id, GEMM_A16W16_DTYPE_FP32):
@@ -192,6 +227,9 @@ def make_gemm_a16w16_gfx950_param(
     in_dbytes = 2
     # Shared C uses the output dtype: fp32 output is never rounded to 16 bits.
     out_dbytes = 4 if out_dtype_id == GEMM_A16W16_DTYPE_FP32 else 2
+    # An epilogue reads the unrounded accumulator whatever the output dtype.
+    c_fp32 = out_dbytes == 4 or epilogue != GEMM_EPI_NONE or split_reduce > 0
+    c_dbytes = 4 if c_fp32 else out_dbytes
     block_threads = m_waves * n_waves * k_waves * GFX950_WAVE_SIZE
     max_cshuffle_r2g_vec_size = 16 // out_dbytes
     if use_half_tile_interleaved:
@@ -221,8 +259,15 @@ def make_gemm_a16w16_gfx950_param(
             else max_cshuffle_r2g_vec_size
         )
         assert block_n % cshuffle_r2g_vec_size == 0
+    if epilogue in GEMM_EPI_KDA_MODES:
+        if epi_group % cshuffle_r2g_vec_size:
+            raise ValueError("KDA epilogues need one head per stored vector")
+        # every store iteration of a thread covers the same columns, so the
+        # per-column parameters (and the column sums) stay in registers
+        if block_threads % (block_n // cshuffle_r2g_vec_size):
+            raise ValueError("KDA epilogues need fixed columns per thread")
     smem_bytes = stages * (block_m + block_n) * block_k * in_dbytes
-    smem_bytes = max(smem_bytes, k_waves * block_m * block_n * out_dbytes)
+    smem_bytes = max(smem_bytes, k_waves * block_m * block_n * c_dbytes)
     arch = get_rocm_arch()
     SMEM_CAPACITY_MAP = {
         "gfx942": 65536,
@@ -343,10 +388,14 @@ def make_gemm_a16w16_gfx950_param(
         has_bias=has_bias,
         epilogue=epilogue,
         epi_group=epi_group,
+        epi_lower_bound=float(epi_lower_bound),
         k_tail=k_tail,
+        b_k_repeat=b_k_repeat,
+        split_reduce=split_reduce,
         async_load_bytes=GFX950_DMA_BYTES,
         in_data_bytes=in_dbytes,
         out_data_bytes=out_dbytes,
+        c_fp32=c_fp32,
         cshuffle_r2g_vec_size=cshuffle_r2g_vec_size,
         ldg_x_threads=ldg_x_threads,
         block_threads=block_threads,
@@ -374,9 +423,13 @@ def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
     name += "_bnt" if param.b_non_temporal else ""
     name += "_bshuffle" if param.bpreshuffle else ""
     name += f"_bias{int(param.has_bias)}"
-    if param.epilogue != GEMM_EPI_NONE:
-        name += f"_epi{param.epilogue}g{param.epi_group}"
     name += "_kt" if param.k_tail else ""
+    name += f"_bkr{param.b_k_repeat}" if param.b_k_repeat > 1 else ""
+    name += "_sr" if param.split_reduce else ""
+    if param.epilogue != GEMM_EPI_NONE:
+        name += f"_x{param.epilogue}g{param.epi_group}"
+        if param.epilogue in (GEMM_EPI_KDA_SAFE_GATE, GEMM_EPI_KDA_SAFE_GATE_BWD):
+            name += f"lb{param.epi_lower_bound:g}".replace("-", "m").replace(".", "p")
     a_layout = "t" if param.a_is_transposed else "n"
     b_layout = "t" if param.b_is_transposed else "n"
     name += f"_l{a_layout}{b_layout}"
@@ -499,10 +552,13 @@ def async_load_to_lds(
         safe_global_outer_idx = (global_outer_idx < tile.outer_bound).select(
             global_outer_idx, 0
         )
+        src_k_idx = global_k_idx
+        if const_expr(tile.k_period is not None):
+            src_k_idx = global_k_idx % tile.k_period
         if const_expr(is_k_major):
-            global_offset = global_k_idx * tile.leading_stride + safe_global_outer_idx
+            global_offset = src_k_idx * tile.leading_stride + safe_global_outer_idx
         else:
-            global_offset = safe_global_outer_idx * tile.leading_stride + global_k_idx
+            global_offset = safe_global_outer_idx * tile.leading_stride + src_k_idx
         if const_expr(tile.bpreshuffle):
             row, col = safe_global_outer_idx, global_k_idx
             global_offset = (
@@ -599,58 +655,77 @@ def write_cshuffle_vec_to_global(
         fx.ptr_store(c_vec, fx.get_iter(out) + global_offset)
 
 
-def apply_epilogue(c_vec, global_row, global_col, n, p_buf, aux, out2, param):
-    """Apply ``param.epilogue`` to one stored vector (columns contiguous)."""
-    vec = c_vec.numel
-    z = c_vec.to(fx.Float32)
-    one = fx.Float32(1.0)
-    offset = global_row * n + global_col
-    f32_vec = fx.Vector.make_type(vec, fx.Float32)
-    mode = param.epilogue
-    kda = mode in GEMM_EPI_KDA_MODES
-    bwd = mode in (GEMM_EPI_KDA_GATE_BWD, GEMM_EPI_KDA_SAFE_GATE_BWD)
-    safe = mode in (GEMM_EPI_KDA_SAFE_GATE, GEMM_EPI_KDA_SAFE_GATE_BWD)
-    a = one
-    lb = one
-    heads = n // param.epi_group
-    if const_expr(kda):
-        # epi_group is a multiple of the store vector, so one head per vector
-        a = fx.exp(p_buf[global_col // param.epi_group].to(fx.Float32))
-        lb = p_buf[heads].to(fx.Float32)
-    aux_v = z
-    if const_expr(bwd or mode == GEMM_EPI_SIGMOID_MUL):
-        aux_v = fx.Vector(fx.ptr_load(fx.get_iter(aux) + offset, result_type=f32_vec))
-    res, res2 = [], []
-    for e in range_constexpr(vec):
-        x = z[e]
-        if const_expr(kda):
-            x = x + p_buf[heads + 1 + global_col + e].to(fx.Float32)
-        if const_expr(mode == GEMM_EPI_SIGMOID):
-            res.append(one / (one + fx.exp(-x)))
-        elif const_expr(mode == GEMM_EPI_SIGMOID_MUL):
-            res.append(aux_v[e] / (one + fx.exp(-x)))
-        elif const_expr(safe):
-            s_ = one / (one + fx.exp(-(a * x)))
-            if const_expr(bwd):
-                dz = aux_v[e] * lb * s_ * (one - s_) * a
-                res.append(dz)
-                res2.append(dz * x)
-            else:
-                res.append(lb * s_)
-        else:
-            sig = one / (one + fx.exp(-x))
-            # softplus(x) = max(x, 0) + log(1 + exp(-|x|))
-            sp = fx.max(x, fx.Float32(0.0)) + fx.log(one + fx.exp(-fx.max(x, -x)))
-            if const_expr(bwd):
-                res.append(-aux_v[e] * a * sig)
-                res2.append(-aux_v[e] * a * sp)
-            else:
-                res.append(-a * sp)
-    if const_expr(bwd):
-        fx.ptr_store(
-            fx.Vector.from_elements(res2, fx.Float32), fx.get_iter(out2) + offset
+def _rcp(x):
+    # v_rcp_f32; an IEEE division costs a ten-instruction sequence per element
+    return fx.Float32(rocdl.rcp(T.f32, _to_raw(x)))
+
+
+def load_epilogue_col_params(global_col, n, a_log_buf, dt_bias, vec, param):
+    """(dt_bias[col : col + vec], exp(A_log[head])) for one stored vector of a
+    KDA mode, or None. ``epi_group`` is a multiple of ``vec``: one head."""
+    if const_expr(param.epilogue not in GEMM_EPI_KDA_MODES):
+        return None
+    col = (global_col < n).select(global_col, fx.Int32(0))
+    a = fx.exp2(
+        a_log_buf[col // param.epi_group].to(fx.Float32) * fx.Float32(LOG2E),
+        fastmath="afn",
+    )
+    dtb = fx.Vector(
+        fx.ptr_load(
+            fx.get_iter(dt_bias) + col,
+            result_type=fx.Vector.make_type(vec, fx.Float32),
         )
-    return fx.Vector.from_elements(res, fx.Float32).to(c_vec.dtype)
+    )
+    return dtb, a
+
+
+def apply_epilogue(z, col_params, aux_v, param):
+    """``param.epilogue`` of one fp32 vector (contiguous columns).
+
+    Returns (out, dterm) as lists of fp32 scalars; dterm is None outside the
+    backward modes.
+    """
+    mode = param.epilogue
+    vec = z.numel
+    one = fx.Float32(1.0)
+    xs = [z[e] for e in range_constexpr(vec)]
+    if const_expr(mode in GEMM_EPI_KDA_MODES):
+        dtb, a = col_params
+        xs = [xs[e] + dtb[e] for e in range_constexpr(vec)]
+    if const_expr(mode == GEMM_EPI_SIGMOID):
+        return sigmoid_batch(xs), None
+    if const_expr(mode == GEMM_EPI_SIGMOID_MUL):
+        sig = sigmoid_batch(xs)
+        return [aux_v[e] * sig[e] for e in range_constexpr(vec)], None
+    if const_expr(mode in (GEMM_EPI_KDA_SAFE_GATE, GEMM_EPI_KDA_SAFE_GATE_BWD)):
+        lb = fx.Float32(param.epi_lower_bound)
+        sig = sigmoid_batch([a * x for x in xs])
+        if const_expr(mode == GEMM_EPI_KDA_SAFE_GATE):
+            return [lb * s for s in sig], None
+        lb_a = lb * a
+        dz = [
+            aux_v[e] * lb_a * (sig[e] - sig[e] * sig[e]) for e in range_constexpr(vec)
+        ]
+        return dz, [dz[e] * xs[e] for e in range_constexpr(vec)]
+    # softplus(x) = max(x, 0) + ln(1 + e), sigmoid(x) = (x >= 0 ? 1 : e) / (1 + e)
+    # with e = exp(-|x|) shared by both
+    es = [fx.exp2(fx.max(x, -x) * fx.Float32(-LOG2E), fastmath="afn") for x in xs]
+    sp = [
+        fx.max(xs[e], fx.Float32(0.0))
+        + fx.log2(one + es[e], fastmath="afn") * fx.Float32(LN2)
+        for e in range_constexpr(vec)
+    ]
+    if const_expr(mode == GEMM_EPI_KDA_GATE):
+        return [-a * s for s in sp], None
+    neg_a = -a
+    dz, dterm = [], []
+    for e in range_constexpr(vec):
+        r = _rcp(one + es[e])
+        sig = (xs[e] >= fx.Float32(0.0)).select(r, es[e] * r)
+        g = aux_v[e] * neg_a
+        dz.append(g * sig)
+        dterm.append(g * sp[e])
+    return dz, dterm
 
 
 @flyc.kernel
@@ -670,12 +745,22 @@ def gemm_a16w16_gfx950_kernel(
     b_leading_stride: fx.Int32,
     tiled_mma: fx.TiledMma,
     param: GemmA16W16Gfx950Param,
-    epi0: fx.Tensor,
-    epi1: fx.Tensor,
-    epi2: fx.Tensor,
+    epi_a_log: fx.Tensor,
+    epi_aux: fx.Tensor,
+    epi_colsum: fx.Tensor,
+    epi_dt_bias: fx.Tensor,
+    epi_acc: fx.Tensor,
+    epi_done: fx.Tensor,
 ):
     is_split_k = param.is_split_k
     is_slice_k = param.k_waves > 1
+    has_epilogue = param.epilogue != GEMM_EPI_NONE
+    # split_reduce: each split stores its fp32 partial to ``epi_acc``
+    # ([split_k, M, N]); the last split of a tile sums them in split order,
+    # applies the epilogue and stores ``out``. Otherwise splits add into
+    # ``out`` atomically after split 0 zeroes it.
+    split_reduce = param.split_reduce > 0
+    atomic_split = is_split_k and not split_reduce
     block_m = param.block_m
     block_n = param.block_n
     block_k = param.block_k
@@ -696,12 +781,13 @@ def gemm_a16w16_gfx950_kernel(
         if const_expr(param.out_dtype_id == GEMM_A16W16_DTYPE_FP32)
         else elem_dtype
     )
-    if const_expr(is_split_k):
+    c_dtype = fx.Float32 if const_expr(param.c_fp32) else global_output_dtype
+    if const_expr(atomic_split):
         splitk_protocol = SplitKProtocol(
             block_m,
             block_n,
             cshuffle_r2g_vec_size,
-            param.out_data_bytes,
+            4 if const_expr(param.c_fp32) else param.out_data_bytes,
             block_threads,
             param.has_bias,
         )
@@ -756,7 +842,7 @@ def gemm_a16w16_gfx950_kernel(
     @fx.union
     class SharedStorage:
         ab: SharedABStorage
-        c: fx.Array[global_output_dtype, k_waves * block_m * block_n, 16]
+        c: fx.Array[c_dtype, k_waves * block_m * block_n, 16]
 
     storage = fx.SharedAllocator().allocate(SharedStorage)
     smem_a = storage.ab.a.peek().ptr
@@ -773,9 +859,8 @@ def gemm_a16w16_gfx950_kernel(
         bias_buf = None
     a_log_buf = None
     if const_expr(param.epilogue in GEMM_EPI_KDA_MODES):
-        a_log_buf = fx.rocdl.make_buffer_tensor(epi0, max_size=True)
-
-    if const_expr(is_split_k):
+        a_log_buf = fx.rocdl.make_buffer_tensor(epi_a_log, max_size=True)
+    if const_expr(atomic_split):
         splitk_protocol.init(
             semaphore,
             signal,
@@ -787,7 +872,7 @@ def gemm_a16w16_gfx950_kernel(
             n,
             block_m_offset,
             block_n_offset,
-            global_output_dtype,
+            c_dtype,
             fx.block_idx.x,
             n,
         )
@@ -894,6 +979,9 @@ def gemm_a16w16_gfx950_kernel(
                 leading_stride=b_leading_stride,
                 k_tile=k_tile,
                 k_bound=k,
+                k_period=(
+                    k // param.b_k_repeat if const_expr(param.b_k_repeat > 1) else None
+                ),
             ),
             context=ab_load_context,
             load_iters=ldg_b_iters,
@@ -941,7 +1029,7 @@ def gemm_a16w16_gfx950_kernel(
         async_load_b_to_lds(stage, stage)
         async_load_a_to_lds(stage, stage)
         rocdl.asyncmark()
-    if const_expr(is_split_k):
+    if const_expr(atomic_split):
         splitk_protocol.zero_c()
         expected_signal = splitk_protocol.take_ticket(split_k)
         splitk_protocol.publish(expected_signal)
@@ -966,8 +1054,8 @@ def gemm_a16w16_gfx950_kernel(
         compute_stage(current_stage, main_loop_end + s)
         current_stage = (current_stage + 1) % stages
 
-    frag_C_out = fx.make_fragment_like(frag_C, global_output_dtype)
-    frag_C_out.store(frag_C.load().to(global_output_dtype))
+    frag_C_out = fx.make_fragment_like(frag_C, c_dtype)
+    frag_C_out.store(frag_C.load().to(c_dtype))
 
     gpu.barrier()
     for i in range_constexpr(fx.size(frag_C_out.shape).unpack()):
@@ -975,7 +1063,7 @@ def gemm_a16w16_gfx950_kernel(
         col = fx.get_scalar(thr_mma_cCol[i])
         sC_write[row, col] = frag_C_out[i]
 
-    if const_expr(is_split_k):
+    if const_expr(atomic_split):
         splitk_protocol.wait_until_initialized(expected_signal)
     else:
         gpu.barrier()
@@ -983,14 +1071,15 @@ def gemm_a16w16_gfx950_kernel(
     cshuffle_r2g_x_threads = block_n // cshuffle_r2g_vec_size
     cshuffle_vectors = block_m * block_n // cshuffle_r2g_vec_size
     cshuffle_iters = (cshuffle_vectors + block_threads - 1) // block_threads
-    lane_contig_atomics = is_split_k
+    is_fp32_output = param.out_dtype_id == GEMM_A16W16_DTYPE_FP32
+    lane_contig_atomics = atomic_split
     if const_expr(lane_contig_atomics):
         # Split-K: lanes walk consecutive output elements (one fp32, or one bf16/fp16
         # pair for the packed atomics), so each wave-level atomic covers whole 64 B
         # lines (16 lanes per line) and the memory-side read-modify-write runs once per
         # line per instruction. The vec-per-lane mapping below would touch 16 lines with
         # 4 lanes each and pay four passes per line.
-        atom_elems = 1 if param.out_dtype_id == GEMM_A16W16_DTYPE_FP32 else 2
+        atom_elems = 1 if const_expr(param.c_fp32) else 2
         wave_idx = tid // GFX950_WAVE_SIZE
         lane_idx = tid % GFX950_WAVE_SIZE
         tile_elems = block_m * block_n
@@ -1008,16 +1097,12 @@ def gemm_a16w16_gfx950_kernel(
                     if (global_row < m) and (global_col < n):
                         c_val = fx.ptr_load(
                             smem_c + elem_idx,
-                            result_type=fx.Vector.make_type(
-                                atom_elems, global_output_dtype
-                            ),
+                            result_type=fx.Vector.make_type(atom_elems, c_dtype),
                         )
                         for k_slice in range_constexpr(1, k_waves):
                             c_val = c_val + fx.ptr_load(
                                 smem_c + k_slice * tile_elems + elem_idx,
-                                result_type=fx.Vector.make_type(
-                                    atom_elems, global_output_dtype
-                                ),
+                                result_type=fx.Vector.make_type(atom_elems, c_dtype),
                             )
                         write_cshuffle_vec_to_global(
                             out,
@@ -1025,47 +1110,175 @@ def gemm_a16w16_gfx950_kernel(
                             global_row * n + global_col,
                             c_val,
                             is_split_k,
-                            param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
+                            param.c_fp32,
                         )
-    for i in range_constexpr(0 if lane_contig_atomics else cshuffle_iters):
-        vector_idx = block_threads * i + tid
-        if vector_idx < cshuffle_vectors:
-            local_row = vector_idx // cshuffle_r2g_x_threads
-            local_col = vector_idx % cshuffle_r2g_x_threads * cshuffle_r2g_vec_size
-            global_row = block_m_offset + local_row
-            global_col = block_n_offset + local_col
-            if (global_row < m) and (global_col < n):
-                c_vec = fx.ptr_load(
-                    smem_c + local_row * block_n + local_col,
-                    result_type=fx.Vector.make_type(
-                        cshuffle_r2g_vec_size, global_output_dtype
-                    ),
-                )
-                for k_slice in range_constexpr(1, k_waves):
-                    peer_c_vec = fx.ptr_load(
-                        smem_c
-                        + k_slice * block_m * block_n
-                        + local_row * block_n
-                        + local_col,
-                        result_type=fx.Vector.make_type(
-                            cshuffle_r2g_vec_size, global_output_dtype
-                        ),
+
+    f32_vec_type = fx.Vector.make_type(cshuffle_r2g_vec_size, fx.Float32)
+    colsum_epilogue = param.epilogue in GEMM_EPI_BWD_MODES
+
+    def store_colsums(dterm_sum, dz_sum):
+        # Threads tid % x_threads == c share columns; sum them through shared C.
+        rows_per_col = block_threads // cshuffle_r2g_x_threads
+        gpu.barrier()
+        slot = smem_c + tid * (2 * cshuffle_r2g_vec_size)
+        fx.ptr_store(dterm_sum, slot)
+        fx.ptr_store(dz_sum, slot + cshuffle_r2g_vec_size)
+        gpu.barrier()
+        if tid < cshuffle_r2g_x_threads:
+            global_col = block_n_offset + tid * cshuffle_r2g_vec_size
+            if global_col < n:
+                sums = []
+                for half in range_constexpr(2):
+                    total = fx.Vector.filled(cshuffle_r2g_vec_size, 0.0, fx.Float32)
+                    for r in range_constexpr(rows_per_col):
+                        total = total + fx.Vector(
+                            fx.ptr_load(
+                                smem_c
+                                + (r * cshuffle_r2g_x_threads + tid)
+                                * (2 * cshuffle_r2g_vec_size)
+                                + half * cshuffle_r2g_vec_size,
+                                result_type=f32_vec_type,
+                            )
+                        )
+                    sums.append(total)
+                colsum_offset = bid_m * (2 * n) + global_col
+                fx.ptr_store(sums[0], fx.get_iter(epi_colsum) + colsum_offset)
+                fx.ptr_store(sums[1], fx.get_iter(epi_colsum) + colsum_offset + n)
+
+    def store_tile(load_c_vec):
+        """Store this tile through the epilogue. ``load_c_vec(local_row,
+        local_col, global_row, global_col)`` returns its accumulator vector."""
+        col_params = None
+        if const_expr(param.epilogue in GEMM_EPI_KDA_MODES):
+            # fixed columns per thread (checked by the param factory)
+            col_params = load_epilogue_col_params(
+                block_n_offset + tid % cshuffle_r2g_x_threads * cshuffle_r2g_vec_size,
+                n,
+                a_log_buf,
+                epi_dt_bias,
+                cshuffle_r2g_vec_size,
+                param,
+            )
+        dterm_sum = fx.Vector.filled(cshuffle_r2g_vec_size, 0.0, fx.Float32)
+        dz_sum = fx.Vector.filled(cshuffle_r2g_vec_size, 0.0, fx.Float32)
+        for i in range_constexpr(cshuffle_iters):
+            vector_idx = block_threads * i + tid
+            if vector_idx < cshuffle_vectors:
+                local_row = vector_idx // cshuffle_r2g_x_threads
+                local_col = vector_idx % cshuffle_r2g_x_threads * cshuffle_r2g_vec_size
+                global_row = block_m_offset + local_row
+                global_col = block_n_offset + local_col
+                if (global_row < m) and (global_col < n):
+                    c_vec = load_c_vec(local_row, local_col, global_row, global_col)
+                    if const_expr(has_epilogue or split_reduce):
+                        # fewer than 2^31 elements (wrapper)
+                        global_offset = global_row * n + global_col
+                    else:
+                        # A contiguous output can exceed 2^31 elements.
+                        global_offset = fx.Int64(global_row) * n + global_col
+                    if const_expr(has_epilogue):
+                        aux_v = None
+                        if const_expr(param.epilogue in GEMM_EPI_AUX_MODES):
+                            aux_v = fx.Vector(
+                                fx.ptr_load(
+                                    fx.get_iter(epi_aux) + global_offset,
+                                    result_type=f32_vec_type,
+                                )
+                            )
+                        res, dterm = apply_epilogue(
+                            c_vec.to(fx.Float32), col_params, aux_v, param
+                        )
+                        res_vec = fx.Vector.from_elements(res, fx.Float32)
+                        if const_expr(colsum_epilogue):
+                            dz_sum = dz_sum + res_vec
+                            dterm_sum = dterm_sum + fx.Vector.from_elements(
+                                dterm, fx.Float32
+                            )
+                        c_vec = res_vec.to(global_output_dtype)
+                    write_cshuffle_vec_to_global(
+                        out,
+                        out_buf,
+                        global_offset,
+                        c_vec,
+                        False,
+                        is_fp32_output,
                     )
-                    c_vec = c_vec + peer_c_vec
-                if const_expr(param.epilogue != GEMM_EPI_NONE):
-                    c_vec = apply_epilogue(
-                        c_vec, global_row, global_col, n, a_log_buf, epi1, epi2, param
-                    )
-                # A contiguous output can exceed 2^31 elements.
-                global_offset = fx.Int64(global_row) * n + global_col
-                write_cshuffle_vec_to_global(
-                    out,
-                    out_buf,
-                    global_offset,
-                    c_vec,
-                    is_split_k,
-                    param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
+        if const_expr(colsum_epilogue):
+            store_colsums(dterm_sum, dz_sum)
+
+    def load_shared_c(local_row, local_col, global_row, global_col):
+        c_type = fx.Vector.make_type(cshuffle_r2g_vec_size, c_dtype)
+        c_vec = fx.ptr_load(
+            smem_c + local_row * block_n + local_col, result_type=c_type
+        )
+        for k_slice in range_constexpr(1, k_waves):
+            c_vec = c_vec + fx.ptr_load(
+                smem_c + k_slice * block_m * block_n + local_row * block_n + local_col,
+                result_type=c_type,
+            )
+        return c_vec
+
+    def load_split_partials(local_row, local_col, global_row, global_col):
+        offset = global_row * n + global_col
+        total = fx.Vector(
+            fx.ptr_load(fx.get_iter(epi_acc) + offset, result_type=f32_vec_type)
+        )
+        for split in range_constexpr(1, param.split_reduce):
+            total = total + fx.Vector(
+                fx.ptr_load(
+                    fx.get_iter(epi_acc) + split * (m * n) + offset,
+                    result_type=f32_vec_type,
                 )
+            )
+        return total
+
+    if const_expr(not is_split_k):
+        store_tile(load_shared_c)
+    elif const_expr(split_reduce):
+        for i in range_constexpr(cshuffle_iters):
+            vector_idx = block_threads * i + tid
+            if vector_idx < cshuffle_vectors:
+                local_row = vector_idx // cshuffle_r2g_x_threads
+                local_col = vector_idx % cshuffle_r2g_x_threads * cshuffle_r2g_vec_size
+                global_row = block_m_offset + local_row
+                global_col = block_n_offset + local_col
+                if (global_row < m) and (global_col < n):
+                    fx.ptr_store(
+                        load_shared_c(local_row, local_col, global_row, global_col),
+                        fx.get_iter(epi_acc)
+                        + ks_idx * (m * n)
+                        + global_row * n
+                        + global_col,
+                    )
+        # The last split to finish a tile reduces it. Each split's partial
+        # stores complete before its ticket (release); the owner sees all of
+        # them after its ticket (acquire). Tickets advance by split_k per
+        # launch and are never reset, like the split-K semaphore.
+        rocdl.s_waitcnt(vmcnt=0)
+        fx.memory_fence(syncscope="agent", ordering=fx.AtomicOrdering.Release)
+        gpu.barrier()
+        if tid == 0:
+            prev = fx.atomic_add(
+                _global_sync_ptr(epi_done, fx.block_idx.x, fx.Int32),
+                fx.Int32(1),
+                syncscope="agent",
+                ordering=fx.AtomicOrdering.AcqRel,
+            )
+            owner = (prev % split_k) == (split_k - 1)
+            fx.ptr_store(
+                fx.Vector.from_elements(
+                    [owner.select(fx.Float32(1.0), fx.Float32(0.0))], fx.Float32
+                ),
+                smem_c,
+            )
+        gpu.barrier()
+        is_owner = fx.Vector(
+            fx.ptr_load(smem_c, result_type=fx.Vector.make_type(1, fx.Float32))
+        )[0] > fx.Float32(0.5)
+        gpu.barrier()
+        if is_owner:
+            fx.memory_fence(syncscope="agent", ordering=fx.AtomicOrdering.Acquire)
+            store_tile(load_split_partials)
 
 
 @flyc.kernel
@@ -1526,9 +1739,12 @@ def gemm_a16w16_gfx950(
     signal: fx.Tensor,
     split_k: fx.Int32,
     param: GemmA16W16Gfx950Param,
-    epi0: fx.Tensor,
-    epi1: fx.Tensor,
-    epi2: fx.Tensor,
+    epi_a_log: fx.Tensor,
+    epi_aux: fx.Tensor,
+    epi_colsum: fx.Tensor,
+    epi_dt_bias: fx.Tensor,
+    epi_acc: fx.Tensor,
+    epi_done: fx.Tensor,
     stream: fx.Stream = fx.Stream(None),  # noqa: B008
 ):
     m = fx.Int32(fx.get_scalar(a.shape[0]))
@@ -1595,7 +1811,7 @@ def gemm_a16w16_gfx950(
     ]
     # only the full-tile kernel has epilogues; the HTI kernel keeps its kernargs
     if const_expr(not param.use_half_tile_interleaved):
-        args += [epi0, epi1, epi2]
+        args += [epi_a_log, epi_aux, epi_colsum, epi_dt_bias, epi_acc, epi_done]
     gemm_a16w16_kernel_impl(
         *args,
     ).launch(
@@ -1659,6 +1875,8 @@ def make_gemm_a16w16_param_and_validate(m, n, k, kwargs):
     if result.b_is_transposed and k % async_load_vec_size != 0:
         return None
     if result.k_tail and not result.a_is_transposed and k % async_load_vec_size:
+        return None
+    if result.b_k_repeat > 1 and k % (result.b_k_repeat * result.block_k):
         return None
     num_pid_m = (m + result.block_m - 1) // result.block_m
     num_pid_n = (n + result.block_n - 1) // result.block_n
@@ -1744,6 +1962,16 @@ def get_split_k_buffers(stream, device, split_k):
     return semaphore, signal
 
 
+@capture_scoped_cache
+def get_split_k_epilogue_tickets(stream, device, split_k):
+    # Per-tile completion tickets of split-K epilogues; keyed by split_k for
+    # the same reason as the semaphore.
+    with persistent_alloc(torch.device(device)):
+        return torch.zeros(
+            (SPLIT_K_SEMAPHORE_MAX_LEN,), dtype=torch.int32, device=device
+        )
+
+
 def _dynamic_tensor_arg(tensor, leading_dim):
     tensor = tensor.detach()
     arg = flyc.from_dlpack(tensor).mark_layout_dynamic(leading_dim=leading_dim)
@@ -1767,8 +1995,11 @@ def gemm_a16w16(
     epilogue: int = GEMM_EPI_NONE,
     epi_group: int = 1,
     a_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    lower_bound: float | None = None,
     aux: torch.Tensor | None = None,
-    out2: torch.Tensor | None = None,
+    colsum: torch.Tensor | None = None,
+    b_k_repeat: int = 1,
 ) -> torch.Tensor:
     """Compute C[M, N] = A[M, K] @ B[K, N].
 
@@ -1777,15 +2008,22 @@ def gemm_a16w16(
     Inputs that violate the selected layout or DMA alignment are rejected.
     Set ``user_kwargs["split_k"]`` above 1 to atomically reduce K partitions.
     Set ``user_kwargs["k_waves"]`` above 1 for full-tile workgroup-local slice-K.
+    ``out_dtype`` may be the input dtype or ``torch.float32``.
     Set ``user_kwargs["k_tail"]`` to run a K that is not a multiple of
     ``block_k`` on the full-tile kernel (no preshuffle): loads past K read
     zeros. Without it such a K is rejected, as before. A K-contiguous operand
     still needs K to be a multiple of 8.
-    ``out_dtype`` may be the input dtype or ``torch.float32``.
-    ``epilogue`` (a ``GEMM_EPI_*``) transforms the accumulator before the store;
-    it forces the unsplit full-tile kernel. ``a_log`` is the fp32 KDA parameter
-    vector ``[A_log (N // epi_group) | lower_bound | dt_bias (N)]``; ``aux`` and
-    ``out2`` are contiguous fp32 ``[M, N]``.
+    ``user_kwargs["split_reduce"] = split_k`` makes split-K deterministic: no
+    atomics, each split stores an fp32 partial and the last split of a tile
+    sums them in split order (forced with an epilogue).
+    ``epilogue`` (a ``GEMM_EPI_*``) transforms the fp32 accumulator before the
+    store, on the full-tile kernel (with split-K too). The KDA modes read
+    ``a_log`` (fp32, >= N // epi_group entries), ``dt_bias`` (fp32 [N]) and,
+    for the safe gate, ``lower_bound``. ``aux`` is contiguous fp32 ``[M, N]``; the backward
+    modes write ``colsum``, fp32 ``[ceil(M / block_m), 2, N]``.
+    ``b_k_repeat`` > 1 takes a B of K / b_k_repeat rows and reads it once per
+    K / b_k_repeat slice of A (K a multiple of b_k_repeat * block_k), on the
+    full-tile kernel.
     """
     if stream is None:
         stream = torch.cuda.current_stream()
@@ -1800,7 +2038,7 @@ def gemm_a16w16(
     assert a.device == b.device
     assert a.ndim == 2 and b.ndim == 2
     m, k = a.shape
-    assert b.shape[0] == k
+    assert b.shape[0] * b_k_repeat == k
     n = b.shape[1]
     assert a.dtype == b.dtype
     assert a.dtype in (torch.float16, torch.bfloat16)
@@ -1897,13 +2135,16 @@ def gemm_a16w16(
         GEMM_A16W16_DTYPE_FP32 if out.dtype is torch.float32 else kwargs["in_dtype_id"]
     )
     kwargs["has_bias"] = bias is not None
+    if b_k_repeat > 1:
+        kwargs["b_k_repeat"] = b_k_repeat
     if epilogue != GEMM_EPI_NONE:
-        kwargs.update(
-            epilogue=epilogue,
-            epi_group=epi_group,
-            split_k=1,
-            use_half_tile_interleaved=False,
-        )
+        kwargs.update(epilogue=epilogue, epi_group=epi_group)
+        if lower_bound is not None:
+            kwargs["epi_lower_bound"] = float(lower_bound)
+        if kwargs["split_k"] > 1:
+            kwargs["split_reduce"] = kwargs["split_k"]
+    if epilogue != GEMM_EPI_NONE or b_k_repeat > 1:
+        kwargs["use_half_tile_interleaved"] = False
     if kwargs.get("k_tail", False):
         # the masked loads rely on the bounded buffer of each operand
         for t in (a, b):
@@ -1923,32 +2164,31 @@ def gemm_a16w16(
     b_arg = _dynamic_tensor_arg(b, 0 if b_is_transposed else 1)
     out_arg = _dynamic_tensor_arg(out, 1)
     bias_arg = a_arg if bias is None else _dynamic_tensor_arg(bias, 0)
-    epi_args = []
-    for t, need, rank in (
-        (a_log, epilogue in GEMM_EPI_KDA_MODES, 1),
-        (
-            aux,
-            epilogue
-            in (
-                GEMM_EPI_KDA_GATE_BWD,
-                GEMM_EPI_KDA_SAFE_GATE_BWD,
-                GEMM_EPI_SIGMOID_MUL,
-            ),
-            2,
-        ),
-        (out2, epilogue in (GEMM_EPI_KDA_GATE_BWD, GEMM_EPI_KDA_SAFE_GATE_BWD), 2),
-    ):
-        if not need:
-            epi_args.append(a_arg)
-            continue
-        assert t is not None and t.dtype == torch.float32 and t.is_contiguous()
-        if rank == 1:
-            assert t.numel() == n // epi_group + 1 + n and n % epi_group == 0
-            assert epi_group % param.cshuffle_r2g_vec_size == 0
-            epi_args.append(_dynamic_tensor_arg(t, 0))
-        else:
-            assert t.shape == (m, n)
-            epi_args.append(_dynamic_tensor_arg(t, 1))
+    if param.epilogue != GEMM_EPI_NONE or param.split_reduce:
+        # these paths address C, aux and the split partials with 32-bit offsets
+        assert max(split_k, 1) * m * n < 2**31, "epilogue GEMM too large"
+    # [a_log, aux, colsum, dt_bias, split partials, split tickets]
+    epi_args = [a_arg] * 6
+    if epilogue in GEMM_EPI_KDA_MODES:
+        assert n % epi_group == 0
+        for i, (t, numel) in ((0, (a_log, n // epi_group)), (3, (dt_bias, n))):
+            assert t is not None and t.dtype == torch.float32 and t.is_contiguous()
+            assert t.dim() == 1 and t.numel() >= numel and t.data_ptr() % 16 == 0
+            epi_args[i] = _dynamic_tensor_arg(t, 0)
+    if epilogue in GEMM_EPI_AUX_MODES:
+        assert aux is not None and aux.dtype == torch.float32
+        assert aux.is_contiguous() and aux.shape == (m, n)
+        epi_args[1] = _dynamic_tensor_arg(aux, 1)
+    if epilogue in GEMM_EPI_BWD_MODES:
+        rows = (m + param.block_m - 1) // param.block_m
+        assert colsum is not None and colsum.dtype == torch.float32
+        assert colsum.is_contiguous() and colsum.numel() == rows * 2 * n
+        epi_args[2] = _dynamic_tensor_arg(colsum.view(-1), 0)
+    if param.split_reduce:
+        partials = torch.empty(split_k * m * n, dtype=torch.float32, device=device)
+        epi_args[4] = _dynamic_tensor_arg(partials, 0)
+        tickets = get_split_k_epilogue_tickets(stream, device, split_k)
+        epi_args[5] = _dynamic_tensor_arg(tickets, 0)
     _run_compiled(
         gemm_a16w16_gfx950,
         out_arg,
