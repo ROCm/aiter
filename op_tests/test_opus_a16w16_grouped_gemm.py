@@ -23,9 +23,10 @@ Token distributions (-t / --dist), mean M_e = ΣM / G:
     tiny       M_e uniform in [1, 63]
 Edge cases (-p edge): shapes off the tile grid (N not a multiple of 8 / of a tile), more than 64 and
 more than 1024 groups, K-grouped bf16 / fp32 / fp32 += / fp32 = c + with and without a split, the
-K-grouped layout check, an unchecked layout past the rows, the launcher's rejections, and FakeTensor /
-meta tracing. Repeated launches (-p repeat): the same call --launches times, back to back in bursts
-(nothing waits between the launches of a burst), every output bit-equal to the first, checked one
+layout checks, the traps on an unchecked layout outside the contract, the launcher's rejections,
+and FakeTensor / meta tracing. Repeated launches (-p repeat): the same call --launches times, back
+to back in bursts (nothing waits between the launches of a burst), every output bit-equal to the
+first, checked one
 (the plan kernels: a stale read gives a group the wrong rows).
 Baselines: triton gmm / ptgmm / nptgmm (compact layout, no padding), SonicMoE grouped_gemm (#6483,
 its default triton backend; wgrad: fp32 written, no accumulation), hipBLASLt hipb_grouped_mm /
@@ -39,6 +40,8 @@ import argparse
 import functools
 import itertools
 import random
+import subprocess
+import sys
 
 import pandas as pd
 import torch
@@ -824,11 +827,10 @@ def test_m_grouped_layout_check():
         return a, b, d, layout
 
     pad = [-1] * (align - 100)
-    # accepted: padded groups, in any order, an empty group, ids >= G read as padding
+    # accepted: padded groups, in any order, an empty group
     for layout, G in (
         ([0] * 100 + pad + [1] * align, 2),
         ([2] * 100 + pad + [0] * 100 + pad, 3),
-        ([0] * 100 + [7] * (align - 100), 1),
     ):
         a, b, d, layout = call(layout, G)
         for g in range(G):
@@ -839,16 +841,18 @@ def test_m_grouped_layout_check():
                     ref, d[rows].float(), rtol=1e-2, atol=1e-2, msg=f"group {g} "
                 )
                 assert err == 0, f"m_grouped layout: group {g}: {err:.2%} outside"
-    # rejected: packed groups, a group in two runs, interleaved rows
-    for layout, G in (
-        ([0] * 100 + [1] * 100 + [-1] * (2 * align - 200), 2),
-        ([0] * 50 + pad + [0] * 50 + [1] * align, 2),
-        ([0, 1] * align, 2),
+    # rejected: packed groups, a group in two runs, interleaved rows, an id >= G
+    for layout, G, want in (
+        ([0] * 100 + [1] * 100 + [-1] * (2 * align - 200), 2, "multiple of 128"),
+        ([0] * 50 + pad + [0] * 50 + [1] * align, 2, "multiple of 128"),
+        ([0] * align + [1] * align + [0] * align, 2, "multiple of 128"),
+        ([0, 1] * align, 2, "multiple of 128"),
+        ([0] * 100 + [7] * (align - 100), 1, "must be < G"),
     ):
         try:
             call(layout, G)
         except ValueError as e:
-            assert "multiple of 128" in str(e), e
+            assert want in str(e), e
         else:
             raise AssertionError(
                 "an M-grouped layout breaking the contract was accepted"
@@ -888,6 +892,23 @@ def test_k_grouped_layout_check():
             assert "multiple of 128" in str(e), e
         else:
             raise AssertionError(f"layout {rows} in {total} rows was not rejected")
+    # rejected: an unsplit group over the 32-bit byte offsets of a (row pitch 2^22: 447 rows); the
+    # same rows in two groups pass the check
+    pitch, rows = 1 << 22, 448
+    wide = torch.empty((rows - 1) * pitch + N, dtype=dtypes.bf16).as_strided(
+        (rows, N), (pitch, 1)
+    )
+    x = torch.empty(rows, K, dtype=dtypes.bf16)
+    dw = torch.empty(1, N, K, dtype=dtypes.bf16)
+    try:
+        k_grouped_bf16_gemm_tn_contiguous(
+            wide, x, dw, torch.tensor([rows], dtype=dtypes.i32), check_layout=True
+        )
+    except ValueError as e:
+        assert "32-bit offsets" in str(e), e
+    else:
+        raise AssertionError(f"an unsplit group of {rows} rows was not rejected")
+    del wide
     # rejected by the launcher: a group of 32767 full segments (nseg << 16 would overflow)
     try:
         call([32767 * align], 32767 * align, seg_len=align, check_layout=False)
@@ -898,38 +919,78 @@ def test_k_grouped_layout_check():
     aiter.logger.info("k_grouped layout check: passed")
 
 
-def test_k_grouped_bad_layout():
-    """A layout past the rows of a / b, unchecked (check_layout=False), with a split: it has more
-    full segments than R / seg_len. The launch must finish (a group whose segment was dropped must
-    not wait for it) and cut the groups at row R."""
-    N, K, seg = 128, 192, 128
-    # (rows per group, R, rows each group really gets)
-    for rows, total, got in (
-        ([256, 200], 256, [256, 0]),  # group 1 starts at row 256 = R
-        ([256, 128], 300, [256, 44]),  # group 1: its only full segment has 44 rows left
-        # group 1: one of its two full segments, then 44 rows
-        ([128, 300], 300, [128, 172]),
+# A layout outside the contract traps in the plan kernel, which fails the process: every case runs
+# in a child process. argv[1]: ("k", rows per group, R, seg_len) or ("m", layout, G).
+_BAD_LAYOUT_CHILD = """
+import sys
+import torch
+from aiter import dtypes
+from aiter.ops.opus import (
+    k_grouped_bf16_gemm_tn_contiguous,
+    m_grouped_bf16_gemm_nt_contiguous,
+)
+
+case = eval(sys.argv[1])
+torch.set_default_device("cuda")
+if case[0] == "k":
+    _, rows, total, seg = case
+    dy = torch.randn(total, 128, dtype=dtypes.bf16)
+    x = torch.randn(total, 192, dtype=dtypes.bf16)
+    dw = torch.zeros(len(rows), 128, 192, dtype=dtypes.fp32)
+    ks = torch.tensor(rows, dtype=dtypes.i32)
+    k_grouped_bf16_gemm_tn_contiguous(dy, x, dw, ks, seg_len=seg)
+else:
+    _, layout, G = case
+    a = torch.randn(len(layout), 192, dtype=dtypes.bf16)
+    b = torch.randn(G, 128, 192, dtype=dtypes.bf16)
+    d = torch.zeros(len(layout), 128, dtype=dtypes.bf16)
+    m_grouped_bf16_gemm_nt_contiguous(
+        a, b, d, torch.tensor(layout, dtype=dtypes.i32)
+    )
+torch.cuda.synchronize()
+print("FINISHED")
+"""
+
+
+def test_bad_layout_traps():
+    """A layout outside the contract, unchecked (check_layout=False): the plan kernel traps and
+    the process fails. K-grouped: a group past the rows of a / b, with and without a split (with a
+    split such a layout has more full segments than R / seg_len). M-grouped: a group starting off
+    a multiple of 128 rows, a group in two runs, an id >= G. Each launch runs in a child process;
+    the layouts inside the contract finish."""
+    pad = [-1] * 28
+    # (case, traps)
+    for case, traps in (
+        (("k", [256, 128], 384, 128), False),
+        (("k", [129], 128, 128), True),  # one row past R
+        (("k", [129], 128, None), True),
+        (("k", [256, 200], 256, 128), True),  # group 1 starts at row 256 = R
+        # group 1: its only full segment has 44 rows left
+        (("k", [256, 128], 300, 128), True),
+        # group 1: one of its two full segments fits
+        (("k", [128, 300], 300, 128), True),
+        (("k", [100, 100], 200, None), True),  # packed groups
+        (("m", [0] * 100 + pad + [1] * 128, 2), False),
+        (("m", [0] + [1] * 127, 2), True),  # group 1 starts at row 1
+        (("m", [0] * 100 + [1] * 100 + [-1] * 56, 2), True),  # packed groups
+        (("m", [0] * 128 + [1] * 128 + [0] * 128, 2), True),  # group 0 in two runs
+        (("m", [0] * 100 + [7] * 28, 1), True),  # id >= G
     ):
-        for use_c in (False, True):
-            dy = torch.randn(total, N, dtype=dtypes.bf16)
-            x = torch.randn(total, K, dtype=dtypes.bf16)
-            dw = torch.full((len(rows), N, K), float("nan"), dtype=dtypes.fp32)
-            c = torch.randn(len(rows), N, K, dtype=dtypes.fp32) if use_c else None
-            ks = torch.tensor(rows, dtype=dtypes.i32)
-            k_grouped_bf16_gemm_tn_contiguous(dy, x, dw, ks, c=c, seg_len=seg)
-            torch.cuda.synchronize()
-            start = 0
-            for g, m in enumerate(rows):
-                ref = run_torch(
-                    dy[start : start + got[g]], x[start : start + got[g]], "tn"
-                )
-                if use_c:
-                    ref = ref + c[g]
-                msg = f"bad layout {rows} in {total} rows, c={use_c}: group {g} "
-                err = checkAllclose(ref, dw[g], rtol=1e-3, atol=1e-3, msg=msg)
-                assert err == 0, f"{msg}: {err:.2%} outside rtol/atol"
-                start += -(-m // seg) * seg
-    aiter.logger.info("k_grouped layout past the rows: passed")
+        child = subprocess.run(
+            [sys.executable, "-c", _BAD_LAYOUT_CHILD, repr(case)],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        finished = child.returncode == 0 and "FINISHED" in child.stdout
+        trapped = (
+            "HSA_STATUS_ERROR_EXCEPTION" in child.stderr
+            or "launch failure" in child.stderr
+        )
+        msg = f"{case}: exit {child.returncode}\n{child.stderr[-2000:]}"
+        assert finished != traps and trapped == traps, msg
+    aiter.logger.info("layouts outside the contract trap: passed")
 
 
 def test_launcher_checks():
@@ -958,6 +1019,53 @@ def test_launcher_checks():
         else:
             raise AssertionError(f"masked launch ({want.strip()}) was not rejected")
     aiter.logger.info("m_grouped launcher checks: passed")
+
+
+def test_launcher_int32_limits():
+    """The launcher's bounds on the plan kernels' int arithmetic. An expanded tensor (stride 0)
+    has the rows without the memory: past the bound the launcher names the bound, one step under
+    it the launch reaches the next check (the strides). The layouts and the K-grouped d / workspace
+    of 2^29 groups are real (18 GiB): skipped on a device with less free memory."""
+
+    def rejected(want, op, *args):
+        try:
+            op(*args)
+        except RuntimeError as e:
+            assert want in str(e), e
+        else:
+            raise AssertionError(f"a launch past the bound ({want}) was not rejected")
+
+    align = get_mk_alignment_for_contiguous_layout()
+    bf16, i32 = dtypes.bf16, dtypes.i32
+    # K-grouped: R < 2^31 - 128 (an unsplit launch has no full segment; rows + 127 fits an int)
+    limit = 2**31 - align
+    d = torch.empty(1, 8, 8, dtype=bf16)
+    ks = torch.tensor([align], dtype=i32)
+    for rows, want in ((limit, "must be under"), (limit - align, "row-major")):
+        a = torch.empty(1, 8, dtype=bf16).expand(rows, 8)
+        rejected(want, k_grouped_bf16_gemm_tn_contiguous, a, a, d, ks)
+    if torch.cuda.mem_get_info()[0] < 24 << 30:
+        aiter.logger.warning(
+            "launcher int32 limits: under 24 GiB free, the rest skipped"
+        )
+        return
+    # M-grouped contiguous: M <= INT_MAX - 4 x 1024 (the plan kernel's scan step)
+    limit = 2**31 - 4096
+    layout = torch.empty(limit, dtype=i32)
+    b = torch.empty(1, 128, 128, dtype=bf16)
+    for m, want in ((limit, "must be at most"), (limit - align, "must be contiguous")):
+        a = torch.empty(1, 128, dtype=bf16).expand(m, 128)
+        rejected(want, m_grouped_bf16_gemm_nt_contiguous, a, b, a, layout[:m])
+    del layout
+    # K-grouped: 4 x (full segments + G) fits an int (the plan table index)
+    G = 2**29
+    a = torch.empty(align, 8, dtype=bf16)
+    d = torch.empty(G, 1, 8, dtype=bf16)
+    ks = torch.empty(G, dtype=i32)
+    rejected("grid too large", k_grouped_bf16_gemm_tn_contiguous, a[:, :1], a, d, ks)
+    del d, ks
+    torch.cuda.empty_cache()
+    aiter.logger.info("launcher int32 limits: passed")
 
 
 def test_traced():
@@ -1134,8 +1242,9 @@ def main():
         )
         test_m_grouped_layout_check()
         test_k_grouped_layout_check()
-        test_k_grouped_bad_layout()
+        test_bad_layout_traps()
         test_launcher_checks()
+        test_launcher_int32_limits()
         test_traced()
     if "repeat" in args.passes:
         # (kind, G, N, K, dist, mean M_e, seg_len); k3 EP8 has 112 groups per rank (fc1 6144 x 3584:
