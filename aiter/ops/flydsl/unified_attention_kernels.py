@@ -926,6 +926,7 @@ def flydsl_fp8_extend(
     k_descale,
     v_descale,
     num_seqs,
+    max_seqlen_k=0,
 ):
     """Run the vendored fp8_extend kernel; returns ``out`` (written in place)."""
     from .kernels.fmha_gfx950_d64.fp8_extend_host import extend
@@ -946,6 +947,13 @@ def flydsl_fp8_extend(
         q_descale=q_descale,
         # Opt-in exp-free softmax, for measurement; default keeps the exp path.
         exp_free=os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") == "1",
+        # Split-KV of length-1 rows (only reachable with decode rows enabled); off
+        # for A/B.
+        max_seqlen_k=(
+            int(max_seqlen_k)
+            if os.environ.get("AITER_FLYDSL_FP8_EXTEND_SPLIT_KV", "1") == "1"
+            else 0
+        ),
     )
     return out
 
@@ -1086,6 +1094,7 @@ def flydsl_unified_attention(
             k_descale,
             v_descale,
             num_seqs,
+            max_seqlen_k,
         )
     block_table = block_table[:num_seqs]
     page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
