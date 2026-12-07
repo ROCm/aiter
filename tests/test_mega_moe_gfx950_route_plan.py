@@ -11,9 +11,10 @@ serves all three.
 """
 
 import pytest
+from mori_stand_in import install_mori_stand_in
 
 pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
-pytest.importorskip("mori.shmem", reason="MegaMoE's runtime imports mori")
+install_mori_stand_in()
 
 import hashlib
 from dataclasses import astuple, fields, replace
@@ -37,6 +38,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     large_m_layout_mtpr,
     nearest_token_bucket,
     select_fused_config,
+    select_mega_moe_config,
     small_m_cu_supported,
     small_m_mtprs_for,
 )
@@ -575,6 +577,18 @@ def test_max_tokens_is_the_route_switch():
     assert moe._route(7, 300) == (ROUTE_SMALL_M, 512)
     assert moe._route(7, 300, small_m=False) == (ROUTE_LARGE_M, 8192)
     assert moe._route(4096, 4096) == (ROUTE_LARGE_M, 8192)
+
+
+@pytest.mark.parametrize("mtpr", MTPRS)
+def test_staged_m_tile_follows_rank_rows(mtpr):
+    """On the staged route m_tile() is the sort_block_m of the config of the rank's rows (an idle rank's: 1 row)."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    moe = object.__new__(MegaMoEV2)
+    moe.mtpr, moe._bundle_plan = mtpr, _plan(mtpr, small=(), large=False)
+    for rows in sorted({0, 1, 3, min(48, mtpr), mtpr}):
+        expected = select_mega_moe_config(max(rows, 1), mtpr).stage1.sort_block_m
+        assert moe.m_tile(mtpr, rows) == expected, rows
 
 
 def test_ep8_h7168_fused_configs():
@@ -1217,6 +1231,25 @@ def test_routed_instance_routes(layout, quant, mtpr):
             assert capacity == min(m for m in small if m >= max_tokens)
         else:
             assert (route, capacity) == (ROUTE_LARGE_M, mtpr), max_tokens
+        # m_tile(): the small-input route's config follows the rank's rows, the large-input route's max_tokens.
+        for rows in sorted({min(max_tokens, 1), max_tokens}):
+            if route == ROUTE_SMALL_M:
+                tokens, config_mtpr = rows, capacity
+            else:
+                tokens, config_mtpr = max(max_tokens, LARGE_M_MIN_TOKENS), mtpr
+            config = select_fused_config(
+                tokens,
+                config_mtpr,
+                world_size=world,
+                experts_per_rank=epr,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                quant=quant,
+            )
+            assert moe.m_tile(max_tokens, rows) == config.stage1.sort_block_m, (
+                max_tokens,
+                rows,
+            )
         if large:
             assert moe._route(min(max_tokens, 1), max_tokens, small_m=False) == (
                 ROUTE_LARGE_M,
@@ -1507,3 +1540,15 @@ def test_v41ep8_a4w4_small_buckets_skew_knobs(mtpr):
         assert (a8.presend_all_tokens, a8.multi_tile_cached_w) == (
             expected if mtpr == 1024 else (0, False)
         ), bucket
+
+
+def test_m_tile_without_max_tokens_is_the_staged_route():
+    """m_tile(None, rows) describes forward(max_tokens=None): the staged route's config of the rank's rows."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    moe = object.__new__(MegaMoEV2)
+    moe.mtpr, moe._bundle_plan = 8192, _plan(8192)
+    for rows in (1, 7, 300, 8192):
+        expected = select_mega_moe_config(rows, 8192).stage1.sort_block_m
+        assert moe.m_tile(None, rows) == expected, rows
+    assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m
