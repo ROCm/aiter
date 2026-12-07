@@ -1671,7 +1671,9 @@ def test_a_rank_does_not_wait_without_end_for_the_lock(warm_up_env, monkeypatch)
             assert not locked
     # A warm-up that cannot get it is settled, with nothing run.
     monkeypatch.setattr(
-        aot_warm_up, "_replay_lock", lambda path: contextlib.nullcontext(False)
+        aot_warm_up,
+        "_replay_lock",
+        lambda path, ran=None: contextlib.nullcontext(False),
     )
     assert aot_warm_up.warm_up_module("pa_decode_plan") == aot_warm_up.SKIPPED
     assert not warm_up_env.commands and "another process held" in logged[-1]
@@ -2269,11 +2271,102 @@ def test_an_instance_s_warm_up_replays_its_profile_once(shape_env, monkeypatch):
     assert len(shape_env.commands) == 2
 
 
-def test_a_mega_moe_job_is_replayed_in_shares():
+def test_an_instance_s_stamp_holds_its_tables_and_its_directory_is_told_once(
+    shape_env, monkeypatch, tmp_path
+):
+    """The tuned table an instance's host code picks kernels by is in its
+    stamp, as a shape's is; and a cache directory that cannot be written
+    (one that holds a prebuild) is one warning, not one per profile."""
+    import logging
+
+    from aiter.ops.flydsl import aot_warm_up
+
+    monkeypatch.setenv(aot_warm_up.ENV, "1")
+    table = tmp_path / "tuned_combine.csv"
+    table.write_text("device,block_num\nmi355x,128\n")
+
+    def warm(**options):
+        monkeypatch.setattr(aot_warm_up, "_instances", {})
+        missing = str(tmp_path / "no_such.csv")  # a default table may not exist
+        return aot_warm_up.warm_up_instance(
+            _MEGA, "gfx950", tables=(str(table), missing), **options
+        )
+
+    assert warm(mtpr=8192) == aot_warm_up.WARMED_UP
+    assert warm(mtpr=8192) == aot_warm_up.ALREADY_WARMED_UP
+    table.write_text("device,block_num\nmi355x,64\n")
+    assert warm(mtpr=8192) == aot_warm_up.WARMED_UP
+    assert len(shape_env.commands) == 2
+    # The tables are the stamp's, not the replay's arguments.
+    assert str(table) not in shape_env.commands[-1][0]
+
+    logged = []
+    monkeypatch.setattr(
+        aot_warm_up.logger, "log", lambda level, message: logged.append(level)
+    )
+    monkeypatch.setattr(aot_warm_up, "_read_only", set())
+    monkeypatch.setattr(aot_warm_up.os, "access", lambda path, mode: False)
+    for mtpr in (128, 512):
+        assert warm(mtpr=mtpr) == aot_warm_up.SKIPPED
+    assert logged == [logging.WARNING, logging.DEBUG]
+    assert len(shape_env.commands) == 2
+
+
+def test_the_mega_moe_replay_takes_the_options_an_instance_names(monkeypatch):
+    """An instance's warm-up hands the replay each option it names as
+    ``--<option> <value>``: one the replay's command line does not take
+    would fail every warm-up. And it warms up whether it routes or not: the
+    replay's routed instance requests the kernels of both."""
+    import ast
+
+    from aiter.aot.flydsl import mega_moe
+    from aiter.ops.flydsl import aot_cache
+
+    path = "aiter/ops/flydsl/kernels/mega_moe/mega_moe_v2.py"
+    tree = ast.parse((_REPO_ROOT / path).read_text())
+    [call] = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "warm_up_instance"
+    ]
+    options = [kw.arg for kw in call.keywords if kw.arg != "tables"]
+    assert {"device_name", "mtpr", "quant", "experts_per_rank"} <= set(options)
+    [gate] = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If) and call in ast.walk(node)
+    ]
+    assert "routed" not in {
+        node.id for node in ast.walk(gate.test) if isinstance(node, ast.Name)
+    }
+    values = {
+        "device_name": "AMD Instinct MI350X",
+        "quant": "a8w4",
+        "act": "silu",
+        **dict.fromkeys(("swiglu_limit", "situ_beta", "situ_linear_beta"), "1.0"),
+    }
+    argv = ["--arch", "gfx950", "--entries-only", "--cu-num", "128"]
+    for option in options:
+        argv += [f"--{option.replace('_', '-')}", values.get(option, "48")]
+    replayed = []
+    monkeypatch.setattr(sys, "argv", ["mega_moe", *argv])
+    monkeypatch.delenv("AITER_AOT_REPLAY", raising=False)
+    # --entries-only sets it for the replay's process: not for the next test.
+    monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    monkeypatch.setattr(mega_moe, "run", lambda argv: replayed.append(argv) or 0)
+    with pytest.raises(SystemExit) as exit_:
+        mega_moe.main()
+    assert exit_.value.code == 0 and replayed == [argv]
+
+
+def test_a_mega_moe_job_is_replayed_in_shares(monkeypatch):
     """A profile's job is replayed by up to MAX_SHARES workers, each building
     its share; a build of every profile, with more jobs than workers, keeps
     one worker a job."""
     from aiter.aot.flydsl import mega_moe
+
+    monkeypatch.delenv(mega_moe.SHARES_ENV, raising=False)
 
     jobs = mega_moe.default_jobs((8192,), (48,), quants=("a8w4",))
     shared = mega_moe.shared_jobs(jobs, 3)
@@ -3025,6 +3118,95 @@ def test_a_moe_shape_s_replay_spreads_its_variants_over_the_workers(monkeypatch)
     assert {len(batch) for batch in moe._batches(jobs, spread=True)} == {2}
 
 
+def test_a_moe_shape_s_replay_visits_the_token_counts_it_has_no_row_for(
+    moe_shape_env, monkeypatch
+):
+    """A lookup keys a row on get_padded_M's token count; where a shape has
+    no FlyDSL row for one, the runtime's defaults (or a row of another
+    backend) still launch FlyDSL kernels. The shape's replay visits those
+    too, as the caller of its largest row, the activation dtype unpinned."""
+    from aiter.aot.flydsl import moe
+
+    assert moe._lookup_tokens() == [2**bit for bit in range(16)] + [131072]
+    table = moe_shape_env.moe_table(
+        _moe_row(token=16),
+        _moe_row(token=64),
+        # No FlyDSL kernel: a token count without a job, like one without a row.
+        _moe_row(token=32, kernel1="moe_ck2stages").replace("flydsl_moe2", "ck2"),
+        _moe_row(token=16, inter_dim=2048),  # another shape
+    )
+    cells = {key: str(value) for key, value in _MOE_SHAPE.items()}
+    tuned = moe.arch_jobs(moe.parse_csv(table), "gfx950", 256, cells)
+    added = moe.untuned_jobs(tuned)
+    assert {int(job["token"]) for job in tuned} == {16, 64}
+    tokens = {int(job["token"]) for job in added}
+    assert tokens == set(moe._lookup_tokens()) - {16, 64} and 32 in tokens
+    assert all(job["untuned"] and job["inter_dim"] == "1024" for job in added)
+    # As a tuned row is: both ends of a bucket, every variant of the largest row.
+    variants = lambda jobs, token: {
+        (job["local_tokens"], job["gate_mode"], job["m"])
+        for job in jobs
+        if job["token"] == token
+    }
+    assert {m for *_, m in variants(added, "32768")} == {16385, 32768}
+    assert {m for *_, m in variants(added, "131072")} == {131072}
+    assert {v[:2] for v in variants(added, "8")} == {
+        v[:2] for v in variants(tuned, "64")
+    }
+    # Not for a shared-expert row, whose lookup keys on other cells.
+    assert not moe.untuned_jobs([{**tuned[0], "shared_expert_id": "0"}])
+
+    # The activation dtype is the runtime's to choose there, and such a job
+    # fails nothing: a launch does as it would have without the warm-up.
+    calls = []
+    import aiter.fused_moe as legacy
+
+    monkeypatch.setattr(moe, "_caller_inputs", lambda job: {})
+    monkeypatch.setattr(
+        legacy, "_fused_moe_impl", lambda **kw: calls.append(kw["quant_dtype_a"])
+    )
+    moe._replay(tuned[0])
+    moe._replay(added[0])
+    assert calls[0] is not None and calls[1] is None
+
+    def replay_recorded(job):
+        if job["m"] == 1:
+            return {"compile_time": None}, None
+        if job["m"] == 2:
+            return {"compile_time": 0.0, "unsupported": "too many tokens"}, frozenset()
+        return {"compile_time": 1.0}, frozenset({"k"})
+
+    monkeypatch.setattr(moe, "_replay_recorded", replay_recorded)
+    monkeypatch.delenv("FLYDSL_RUNTIME_RUN_ONLY", raising=False)
+    batch = [{**added[0], "m": m, "primary": True} for m in (1, 2, 3)]
+    results = moe._replay_batch(batch, "untuned")["results"]
+    assert [r["compile_time"] for r in results] == [0.0, 0.0, 1.0]
+    assert [r.get("untuned") for r in results] == ["failed", "too many tokens", None]
+    # A cache check takes an entry it would build for the failure it is.
+    monkeypatch.setenv("FLYDSL_RUNTIME_RUN_ONLY", "1")
+    assert moe._replay_batch(batch[:1], "untuned")["results"][0]["compile_time"] is None
+
+
+def test_a_stamp_holds_the_moe_host_code(monkeypatch):
+    """The MoE lookups pick their kernels in aiter/fused_moe.py and
+    aiter/moev2, outside aiter/ops: a stamp made before one changed would
+    say that the kernels it now picks are built."""
+    from aiter.ops.flydsl import aot_warm_up
+
+    digest = aot_warm_up._sources_digest.__wrapped__
+    before = digest()
+    assert digest() == before
+    read_bytes = pathlib.Path.read_bytes
+    for changed in ("aiter/fused_moe.py", "aiter/moev2/dispatch/resolver.py"):
+        monkeypatch.setattr(
+            pathlib.Path,
+            "read_bytes",
+            lambda path, changed=changed: read_bytes(path)
+            + (b"#" if str(path).endswith(changed) else b""),
+        )
+        assert digest() != before, changed
+
+
 def test_a_moe_lookup_warms_its_shape_up_once(moe_shape_env, monkeypatch):
     from aiter.ops.flydsl import aot_warm_up, moe_warm_up
 
@@ -3188,37 +3370,18 @@ def test_an_entries_only_moe_replay_replays_a_job_for_new_entries(monkeypatch):
     assert replays == [(9, "replays")] and kernels == frozenset({"a jit kernel"})
 
 
-def test_the_moe_lookup_hooks_pass_cells_the_replay_selects_by():
-    """The replay refuses a cell it does not know, so a misspelt one would
-    fail every warm-up of the lookup."""
-    import ast
+def test_the_moe_lookup_hook_takes_the_cells_the_replay_selects_by():
+    """The replay refuses a cell it does not know (which would fail every
+    warm-up of the lookup), so the hook takes each by name: a misspelt one
+    is a TypeError at the call, in any test that reaches it."""
+    import inspect
 
     from aiter.aot.flydsl import moe
+    from aiter.ops.flydsl import moe_warm_up
 
-    paths = (
-        "aiter/fused_moe.py",
-        "aiter/ops/flydsl/grouped_moe_gfx1250.py",
-        "aiter/moev2/dispatch/resolver.py",
-    )
-    calls = 0
-    for path in paths:
-        tree = ast.parse((_REPO_ROOT / path).read_text())
-        cells = {
-            key.value
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-            and getattr(node.targets[0], "id", "") == "warm_up_cells"
-            for key in node.value.keys
-        }
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and getattr(node.func, "id", "") == "warm_up_tuned_shape"
-            ):
-                calls += 1
-                named = {kw.arg for kw in node.keywords if kw.arg} or cells
-                assert named and named <= set(moe._SHAPE_CELLS), (path, node.lineno)
-    assert calls == 4
+    parameters = inspect.signature(moe_warm_up.warm_up_tuned_shape).parameters
+    cells = [n for n, p in parameters.items() if p.kind is p.KEYWORD_ONLY]
+    assert cells == list(moe._SHAPE_CELLS)
 
 
 def test_the_two_stage_lookups_warm_their_shape_up(monkeypatch):

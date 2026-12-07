@@ -8,27 +8,50 @@ import os
 
 from . import aot_warm_up
 
-_FLAGS = ("use_g1u1", "doweight_stage1")
 
-
-def warm_up_tuned_shape(tuned_file, gfx=None, cu_num=None, **cells) -> None:
+def warm_up_tuned_shape(
+    tuned_file,
+    gfx=None,
+    cu_num=None,
+    *,
+    model_dim,
+    inter_dim,
+    expert,
+    topk,
+    dtype,
+    q_dtype_w,
+    q_type,
+    use_g1u1=None,
+    doweight_stage1=None,
+) -> None:
     """With ``AITER_FLYDSL_AOT_WARM_UP=1`` (and not
     ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``), build the FlyDSL AOT entries of
     the shape a tuned fused-MoE lookup asks for, the first time this process
     looks it up (``aot_warm_up.warm_up_lookup``, which says what
     ``tuned_file``, ``gfx`` and ``cu_num`` are): the rows of the table with
-    ``cells`` (``aiter.aot.flydsl.moe._SHAPE_CELLS``: ``model_dim``,
-    ``inter_dim``, ``expert``, ``topk``, ...), at every tuned token count and
-    with every caller-side choice the build's replay makes for them (bias,
-    gate/up layout, ``num_local_tokens``), for the current GPU. Not the
-    table's other shapes: by default the runtime reads the merged table of
-    every model. A shape with no FlyDSL row for the device has no replay: its
-    launches build what they miss."""
-    for name in _FLAGS:
-        # As the replay compares them: a lookup that passes 1 for True asks
-        # for the same shape.
-        if isinstance(cells.get(name), int):
-            cells[name] = bool(cells[name])
+    these cells (``aiter.aot.flydsl.moe._SHAPE_CELLS``; a flag the lookup
+    does not key on is left out), at every tuned token count and with every
+    caller-side choice the build's replay makes for them (bias, gate/up
+    layout, ``num_local_tokens``), and the shape's callers at the token
+    counts it has no FlyDSL row for (``moe.untuned_jobs``), for the current
+    GPU. Not the table's other shapes: by default the runtime reads the
+    merged table of every model. A shape with no FlyDSL row for the device
+    has no replay: its launches build what they miss, as do those of a
+    caller the replay does not make (one that passes an expert mask)."""
+    cells = {
+        "model_dim": model_dim,
+        "inter_dim": inter_dim,
+        "expert": expert,
+        "topk": topk,
+        "dtype": dtype,
+        "q_dtype_w": q_dtype_w,
+        "q_type": q_type,
+    }
+    for name, flag in (("use_g1u1", use_g1u1), ("doweight_stage1", doweight_stage1)):
+        if flag is not None:
+            # As the replay compares them: a lookup that passes 1 for True
+            # asks for the same shape.
+            cells[name] = bool(flag) if isinstance(flag, int) else flag
     # Opt-in, unlike the GEMM lookups: a build prebuilds the MoE tables.
     aot_warm_up.warm_up_lookup(
         "aiter.aot.flydsl.moe", tuned_file, gfx, cu_num, cells, _has_jobs, opt_in=True

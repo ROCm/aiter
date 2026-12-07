@@ -613,12 +613,14 @@ def _replay(job: dict) -> None:
     from aiter.fused_moe import _fused_moe_impl
 
     # Pin the row's activation dtype: the runtime derives it from M and from
-    # opt-in env modes, and every tuned row must stay reachable.
+    # opt-in env modes, and every tuned row must stay reachable. Not where
+    # the shape has no row (``untuned_jobs``): the runtime's own choice there
+    # is the one to build for.
     _fused_moe_impl(
         **common,
         beta=job["beta"],
         linear_beta=job["linear_beta"],
-        quant_dtype_a=_dtype(job["q_dtype_a"]),
+        quant_dtype_a=None if job.get("untuned") else _dtype(job["q_dtype_a"]),
     )
     if _is_grouped(job):
         # Replay above skips the post-GEMM2 RMSNorm
@@ -712,11 +714,20 @@ def compile_one_config(**job) -> dict:
         result["compile_time"] = 0.0
         result["unsupported"] = str(error)
     except Exception as error:  # noqa: BLE001
+        # A token count without a row fails nothing (``_replay_batch``).
+        tag = "[UNTUNED]" if _untuned(job) else "[FAIL]"
         print(
-            f"  [FAIL] {description}  arch={arch}: {type(error).__name__}: {error}",
+            f"  {tag} {description}  arch={arch}: {type(error).__name__}: {error}",
             flush=True,
         )
     return result
+
+
+def _untuned(job: dict) -> bool:
+    """Whether ``job`` is of a token count its shape has no row for
+    (:func:`untuned_jobs`), which fails nothing: unless the replay checks a
+    cache (``--check``), where an entry it would build is the failure."""
+    return bool(job.get("untuned")) and os.environ.get("FLYDSL_RUNTIME_RUN_ONLY") != "1"
 
 
 def _load_host_helpers(arch: str, cu_num: int) -> None:
@@ -763,6 +774,77 @@ def _replay_recorded(job: dict) -> tuple[dict, frozenset | None]:
         if "unsupported" not in result:
             _REPLAYED_ENTRIES.update(entries)
     return result, frozenset(kernels) | frozenset(entries)
+
+
+def _lookup_tokens() -> list[int]:
+    """The token counts a two-stage lookup keys a row on (``get_padded_M``)."""
+    from aiter.moev2.shapes import _PADDED_M_TIERS, get_padded_M
+
+    bits = _PADDED_M_TIERS[-1].bit_length()
+    return sorted({get_padded_M(1 << bit) for bit in range(bits)})
+
+
+# What names a caller of a shape, whatever the token count: a row's cells
+# other than the token count, the kernels tuned for it, and the activation
+# dtype, which the runtime derives from M.
+_CALLER_KEY = tuple(
+    field
+    for field in _ROW_KEY
+    if field not in ("token", "q_dtype_a", "kernelName1", "kernelName2")
+)
+
+
+def untuned_jobs(jobs: list[dict], edges: bool = True) -> list[dict]:
+    """For the replay of one shape (``--only``), whose ``jobs`` these are: its
+    callers at the token counts a lookup keys on that the shape has no FlyDSL
+    row for. The runtime serves a call there with the kernels its defaults
+    pick, or with a row of another backend that may still launch FlyDSL
+    kernels (a one-stage ASM row that preshuffled weights rule out, a row
+    whose stage 2 ends in the FlyDSL reduction): kernels no row of ``jobs``
+    names, which the first such call would build at its launch. A model's
+    tuned token counts seldom reach the largest batch it is served with.
+
+    Each caller (``_CALLER_KEY``) is replayed there as at its row of the
+    largest token count, with every caller-side variant of that row, and
+    with the activation dtype left to the runtime. Such a job is no tuned
+    row: one the runtime refuses, or that fails, is listed and fails nothing
+    (``_replay_batch``).
+
+    Not the grouped rows nor the shared-expert ones, whose lookups key on
+    other cells, and not a build's replay: the tables hold the shapes of
+    every model, and a build ships the kernels of their rows only."""
+    callers: dict[tuple, list[dict]] = {}
+    for job in jobs:
+        if _is_grouped(job) or _int(job["shared_expert_id"], -1) >= 0:
+            continue
+        callers.setdefault(tuple(job[f] for f in _CALLER_KEY), []).append(job)
+    added = []
+    for of_caller in callers.values():
+        tuned = {_int(job["token"]) for job in of_caller}
+        last = max(of_caller, key=lambda job: _int(job["token"]))
+        row = tuple(last[f] for f in _ROW_KEY)
+        variants = dedupe_jobs(
+            [
+                {**job, "m": 0}
+                for job in of_caller
+                if tuple(job[f] for f in _ROW_KEY) == row
+            ]
+        )
+        for token in _lookup_tokens():
+            if token in tuned:
+                continue
+            added += [
+                {
+                    **variant,
+                    "token": str(token),
+                    "m": m,
+                    "untuned": True,
+                    "kernel_name": f"untuned token {token} | {variant['kernel_name']}",
+                }
+                for variant in variants
+                for m in _token_points(token, edges)
+            ]
+    return added
 
 
 def _bisect(job: dict, kernels: dict, low: int, high: int) -> list[dict]:
@@ -813,6 +895,12 @@ def _replay_batch(jobs: list[dict], kernel_name: str) -> dict:
     results, probes, variants = [], [], {}
     for job in jobs:
         result, kernels = _replay_recorded(job)
+        if _untuned(job) and (kernels is None or "unsupported" in result):
+            # No tuned row: where the runtime refuses the call or the replay
+            # fails, a launch does as it would have without a warm-up.
+            reason = result.pop("unsupported", "failed")
+            result.update(compile_time=0.0, untuned=reason)
+            kernels = None
         results.append(result)
         variant = tuple(sorted((k, v) for k, v in job.items() if k != "m"))
         _, by_m, outcomes = variants.setdefault(variant, (job, {}, []))
@@ -878,14 +966,18 @@ def _replay_arch(jobs: list[dict], arch: str, spread: bool = False) -> int:
     rejected = Counter(r["unsupported"] for r in results if r.get("unsupported"))
     unsupported = sum(rejected.values())
     refused = [r for r in results if r.get("refused")]
+    untuned = Counter(r["untuned"] for r in results if r.get("untuned"))
+    served = len(results) - failed - unsupported - len(refused) - sum(untuned.values())
     summary = (
         f"[aiter] FlyDSL MoE replay {arch}: "
-        f"{len(results) - failed - unsupported - len(refused)} ok, {failed} failed, "
+        f"{served} ok, {failed} failed, "
         f"{unsupported} unsupported caller-side variants"
     )
     if refused:
         summary += f", {len(refused)} token counts the runtime refuses"
     print(summary, flush=True)
+    for reason, count in untuned.most_common():
+        print(f"  [UNTUNED] {count} x not replayed: {reason}", flush=True)
     for reason, count in rejected.most_common():
         print(f"  [SKIP] {count} x {reason}", flush=True)
     for result in refused:
@@ -1074,6 +1166,10 @@ def main():
         jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
         # args.arch is the exact requested target.
         jobs = arch_jobs(jobs, args.arch, args.cu_num, cells)
+        if cells:
+            # A shape's replay is the runtime's warm-up of it: also where the
+            # shape has no row, which a build's replay leaves to a launch.
+            jobs += untuned_jobs(jobs, edges)
         if not jobs and (args.only or args.cu_num is not None):
             print(
                 f"[aiter] FlyDSL MoE replay {args.arch}: no job has "

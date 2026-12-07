@@ -109,21 +109,27 @@ class MegaMoEV2:
         # AITER_FLYDSL_AOT_WARM_UP=1: the first instance of a profile in this
         # process builds the profile's kernels side by side (the MegaMoE replay,
         # one worker a share of them), which its launches would build one
-        # after another. Only an instance as the replay builds it: another
-        # scheme, Stage2 quant, fanout or small-input capacities request other
-        # kernels, which its launches build.
+        # after another. Only an instance whose kernels the replay builds:
+        # another scheme, Stage2 quant, fanout or small-input capacities
+        # request other kernels, which its launches build. The replay's
+        # instance is a routed one, whose kernels include those of an
+        # instance that never routes.
         if (
-            routed
-            and mega_scheme == "fixedslot"
+            mega_scheme == "fixedslot"
             and stage2_p2p_quant == "auto"
             and not fanout_masks
             and small_m_mtprs is None
         ):
+            from aiter.jit.core import AITER_CONFIGS
             from aiter.ops.flydsl.aot_warm_up import warm_up_instance
 
             warm_up_instance(
                 "aiter.aot.flydsl.mega_moe",
                 "gfx950",
+                # The combine kernels are parameterized by the tuned rows of
+                # this device, which the table names by the device's name.
+                tables=(AITER_CONFIGS.AITER_CONFIG_DISPATCH_COMBINE_INTRANODE_FILE,),
+                device_name=torch.cuda.get_device_properties(self.dev).name,
                 world_size=self.world_size,
                 experts_per_rank=self.epr,
                 topk=self.topk,

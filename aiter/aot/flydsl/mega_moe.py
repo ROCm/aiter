@@ -357,7 +357,11 @@ def compile_one_config(**job):
     try:
         device = torch.device("cuda", 0)
         with (
-            dry_run(ARCH, job.get("cu_num", NUM_CU), name=DEVICE_NAME),
+            dry_run(
+                ARCH,
+                job.get("cu_num", NUM_CU),
+                name=job.get("device_name", DEVICE_NAME),
+            ),
             _fake_shmem(device),
             build_share(*share) if share else contextlib.nullcontext(),
         ):
@@ -479,6 +483,11 @@ def main():
         help="the device's CU count, which names the directory entries are filed in",
     )
     parser.add_argument(
+        "--device-name",
+        default=DEVICE_NAME,
+        help="the device's name, by which the tuned combine table names its rows",
+    )
+    parser.add_argument(
         "--entries-only",
         action="store_true",
         help="leave an entry on disk as it is (a warm-up's replay)",
@@ -530,8 +539,14 @@ def main():
             situ_beta=args.situ_beta,
             situ_linear_beta=args.situ_linear_beta,
         )
+    # A device other than the build's is named in its jobs.
+    device = {}
     if args.cu_num != NUM_CU:
-        jobs = [{**job, "cu_num": args.cu_num} for job in jobs]
+        device["cu_num"] = args.cu_num
+    if args.device_name != DEVICE_NAME:
+        device["device_name"] = args.device_name
+    if device:
+        jobs = [{**job, **device} for job in jobs]
     # --check compiles nothing, so one worker a job checks it all.
     shares = 1 if args.check else share_count(len(jobs), args.shares)
     results = run_jobs_parallel(compile_one_config, shared_jobs(jobs, shares))

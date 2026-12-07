@@ -217,8 +217,10 @@ is built at its launch, as before. The serving process never enters
   (`aot_cache.requested_entries`: the host code runs, nothing is traced) and
   does not trace a kernel that is built again.
 - **Once.** A stamp under `<fingerprint>/warm_up/` (keyed by the table's
-  contents, the aiter sources a replay runs and the variables the AOT caches
-  declare) lets later processes skip it. Processes take one file lock per
+  contents, the aiter sources a replay runs (`aiter/ops`, `aiter/aot/flydsl`,
+  `aiter/jit/utils`, and for the MoE lookups the modules of the package
+  itself and `aiter/moev2`) and the variables the AOT caches declare) lets
+  later processes skip it. Processes take one file lock per
   cache directory, so ranks that start together run one replay at a time,
   each with the worker budget of a build (`AITER_MAX_JOBS` bounds it), and a
   rank that waited finds the stamp. A rank waits for the lock no longer than
@@ -356,8 +358,25 @@ python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-nu
   runtime also serves a shape with rows of any activation, and derives the
   activation dtype from M. Its rows are replayed at every token count and
   with every caller-side choice a build's replay makes (bias, gate/up
-  layout, SiTUv2 betas, `num_local_tokens`), so one replay serves every call
+  layout, SiTUv2 betas, `num_local_tokens`), so one replay serves the calls
   of the shape.
+- **Token counts without a row.** A lookup keys a row on `get_padded_M`'s
+  token count (a power of two up to 16384, then 32768 and 131072). Where a
+  shape has no FlyDSL row for one, the runtime's defaults pick the kernels,
+  or a row of another backend that still launches FlyDSL ones (a one-stage
+  ASM row that preshuffled weights rule out, a row whose stage 2 ends in the
+  FlyDSL reduction): kernels no row names. A model's rows seldom reach the
+  largest batch it is served with (the gfx942 a16w4 rows stop at 16384
+  tokens: a call of 20000 built two kernels at its launch, 40 s), so a
+  shape's replay visits those token counts too (`moe.untuned_jobs`), as the
+  caller of the shape's largest row and with the activation dtype left to
+  the runtime. Such a job is no tuned row: one the runtime refuses, or that
+  fails, is listed (`[UNTUNED]`) and fails nothing. A build's replay does
+  not make them: its tables hold the shapes of every model.
+- **Not replayed**: a caller-side choice the replay does not make (an
+  expert mask, `stage2_scatter`, activation scales of the caller's own) and
+  a shape whose rows for the device are all of other backends, which has no
+  replay at all. Their launches build what they miss, as without a warm-up.
 - **Entries only.** A build's MoE replay traces every job, and tells the M
   inside a bucket apart by the kernels a trace requests. Under
   `--entries-only` a job first names the entries it requests, and is replayed
@@ -382,10 +401,14 @@ python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-nu
   combine and small- and large-input kernels: 38 to 77 entries a profile),
   which one replay worker, or the instance's own first launches, build one
   after another. With `AITER_FLYDSL_AOT_WARM_UP=1` the first `MegaMoEV2` of a
-  profile in a process (as ATOM builds it: `routed`, the default scheme,
-  Stage2 quant and small-input capacities) runs `aiter.aot.flydsl.mega_moe`
-  with its options (`aot_warm_up.warm_up_instance`), and the replay has up to
-  64 workers replay the same instance, each building its share of the
+  profile in a process (the default scheme, Stage2 quant and small-input
+  capacities, routed or not: the replay's instance is a routed one, whose
+  kernels include those of one that never routes) runs
+  `aiter.aot.flydsl.mega_moe` with its options
+  (`aot_warm_up.warm_up_instance`), the device's name among them, by which
+  the tuned combine table names its rows; that table's contents are in the
+  stamp. The replay has up to 64 workers (`AITER_MEGA_MOE_AOT_SHARES` names
+  another count) replay the same instance, each building its share of the
   entries (`aot_cache.build_share`: every n-th distinct entry its host code
   requests). Each Stage1 variant is an entry of its own (a one-variant
   bundle), not one module of all of them, whose compile took 20 s. On MI355X
@@ -1001,7 +1024,10 @@ function it kept.
 
 Validated compile-only on gfx942 (FlyDSL 0.5.3, no MORI) with `GPU_ARCHS=gfx950
 python -m aiter.aot.flydsl.mega_moe --experts-per-rank 48 --mtpr 8192` (16
-jobs), recording every `flyc.compile`:
+jobs), recording every `flyc.compile`. (These counts are from before each
+Stage1 variant became an entry of its own, §4: a profile's `Stage1 bundle`
+entries are now one per variant, 8 for V4-Pro a8w4 mtpr 8192, whose instance
+requests 59 entries in all.)
 
 | | Result |
 |---|---|
