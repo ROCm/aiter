@@ -55,9 +55,9 @@ def _check_close(ref, out, label, atol=1.0, rtol=0.05, max_err_ratio=0.05):
     assert not out.isnan().any(), f"{label}: output has NaN"
     assert not out.isinf().any(), f"{label}: output has Inf"
     err = checkAllclose(ref, out, msg=label, atol=atol, rtol=rtol)
-    assert (
-        err == 0 or err <= max_err_ratio
-    ), f"{label}: checkAllclose failed (err={err}, max={max_err_ratio})"
+    assert err == 0 or err <= max_err_ratio, (
+        f"{label}: checkAllclose failed (err={err}, max={max_err_ratio})"
+    )
 
 
 def _generate_a8w4_gui_data(
@@ -1143,3 +1143,236 @@ def test_flydsl_e2e_a8w4_situv2(inter_dim, seed, gate_mode):
     _check_close(
         d["ref_stage2"].float(), out.float(), f"situv2_{gate_mode}_e2e_i{inter_dim}"
     )
+
+
+@pytest.mark.parametrize(
+    "beta,linear_beta,val_scale",
+    [
+        pytest.param(4.0, 25.0, 1.0, id="kimi_1rcp"),
+        pytest.param(1e20, 1e20, 1e16, id="overflow_3rcp_fallback"),
+        pytest.param(-2.0, 1.5, 1.0, id="neg_beta_3rcp_fallback"),
+    ],
+)
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_situv2_1rcp_edge_values(
+    beta: float, linear_beta: float, val_scale: float
+):
+    """Verify _situ_mul_batch 1-rcp path and 3-rcp fallback on special FP32 values."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
+        _situ_mul_batch,
+        global_typed_ptr,
+    )
+    from flydsl.expr.typing import T
+
+    vals = [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0.0,
+        -0.0,
+        1e-6,
+        -1e-6,
+        0.5,
+        -0.5,
+        4.0,
+        -4.0,
+        5.0,
+        -87.0,
+        -110.0,
+        -1000.0,
+        1e12,
+    ]
+    n = len(vals) * len(vals)
+    scaled_vals = [v * val_scale if abs(v) <= 10.0 else v for v in vals]
+    gate = torch.tensor(
+        [g for g in scaled_vals for _ in scaled_vals],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    up = torch.tensor(
+        [u for _ in scaled_vals for u in scaled_vals],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    out = torch.empty(n, dtype=torch.float32, device="cuda")
+
+    def _k_fn(g_addr, u_addr, o_addr):
+        tid = fx.thread_idx.x
+        gp = global_typed_ptr(g_addr, T.f32)
+        up_p = global_typed_ptr(u_addr, T.f32)
+        op = global_typed_ptr(o_addr, T.f32)
+        res = _situ_mul_batch(
+            [fx.Float32(gp[tid])],
+            [fx.Float32(up_p[tid])],
+            beta=beta,
+            linear_beta=linear_beta,
+        )
+        op[tid] = res[0]
+
+    _k_fn.__annotations__ = {
+        "g_addr": fx.Int64,
+        "u_addr": fx.Int64,
+        "o_addr": fx.Int64,
+    }
+    _k = flyc.kernel(_k_fn)
+
+    def _launch_fn(g_addr, u_addr, o_addr, stream=fx.Stream(None)):
+        _k(g_addr, u_addr, o_addr).launch(
+            grid=(1, 1, 1), block=(n, 1, 1), stream=stream
+        )
+
+    _launch_fn.__annotations__ = {
+        "g_addr": fx.Int64,
+        "u_addr": fx.Int64,
+        "o_addr": fx.Int64,
+        "stream": fx.Stream,
+    }
+    _launch = flyc.jit(_launch_fn)
+
+    compiled = flyc.compile(_launch, gate.data_ptr(), up.data_ptr(), out.data_ptr())
+    compiled(
+        gate.data_ptr(), up.data_ptr(), out.data_ptr(), torch.cuda.current_stream()
+    )
+    torch.cuda.synchronize()
+
+    # Exact FP64 reference avoids intermediate FP32 overflow on large beta.
+    g64 = gate.double()
+    u64 = up.double()
+    ref = (
+        beta
+        * torch.tanh(g64 / beta)
+        * torch.sigmoid(g64)
+        * linear_beta
+        * torch.tanh(u64 / linear_beta)
+    ).float()
+
+    # NaN inputs must produce NaN; non-NaN inputs must never produce NaN on 1-rcp.
+    ref_nan = torch.isnan(ref)
+    if 1e-3 <= beta <= 1e3 and 1e-3 <= linear_beta <= 1e3:
+        assert torch.equal(torch.isnan(out), ref_nan)
+        valid = ~ref_nan
+        assert torch.isfinite(out[valid]).all()
+        diff = out[valid].double() - ref[valid].double()
+        rel_l2 = torch.linalg.norm(diff) / torch.linalg.norm(ref[valid].double())
+        assert rel_l2.item() < 1e-4, f"rel_l2={rel_l2.item():.3e}"
+        # Per-element check catches underflow-to-zero on normal outputs (e.g. gate=-87 or -110).
+        # Skip tiny |gate/beta| or |up/linear_beta| < 1e-3 where 1-exp2(-x) loses bits identically.
+        nz = (
+            valid
+            & (ref.abs() >= 1e-37)
+            & ((gate / beta).abs() >= 1e-3)
+            & ((up / linear_beta).abs() >= 1e-3)
+        )
+        per_elem_rel = ((out[nz] - ref[nz]).abs() / ref[nz].abs()).max().item()
+        assert per_elem_rel < 5e-4, f"max per-elem rel err={per_elem_rel:.3e}"
+        if beta == 4.0 and linear_beta == 25.0:
+            g87 = (gate == -87.0) & (up == 5.0)
+            assert g87.any() and (out[g87].abs() > 1e-37).all()
+    else:
+        fin = ~ref_nan & torch.isfinite(gate) & torch.isfinite(up) & torch.isfinite(ref)
+        assert torch.isfinite(out[fin]).all()
+        diff = out[fin].double() - ref[fin].double()
+        rel_l2 = torch.linalg.norm(diff) / torch.linalg.norm(ref[fin].double())
+        assert rel_l2.item() < 1e-2, f"fallback rel_l2={rel_l2.item():.3e}"
+
+
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_situv2_a8w4_kimi_csv_mxmoe_e2e():
+    """Verify the tuned Kimi K3 MXMOE 64x256x256 FP8-out pair at inter_dim=384."""
+    from aiter.fused_moe import fused_moe, get_2stage_cfgs
+    from aiter.ops.enum import ActivationType, QuantType
+
+    torch.set_default_device("cuda")
+    torch.manual_seed(23)
+    token, model_dim, inter_dim, E, topk = 2048, 3584, 384, 896, 16
+    beta, linear_beta = 4.0, 25.0
+
+    # Confirm the CSV resolves to the tuned 64x256x256 FP8-out stage1 kernel.
+    cfg = get_2stage_cfgs(
+        token,
+        model_dim,
+        inter_dim,
+        E,
+        topk,
+        torch.bfloat16,
+        dtypes.fp8,
+        dtypes.fp4x2,
+        QuantType.per_1x32,
+        True,
+        ActivationType.Situv2,
+        False,
+        0,
+        0,
+    )
+    assert "64x256x256_fp8out_situv2_xcd2" in repr(cfg), cfg
+    assert "t64x256x128_reduce_sbm64" in repr(cfg), cfg
+
+    hidden = torch.randn((token, model_dim), dtype=torch.bfloat16, device="cuda") / 4
+    w1 = (
+        torch.randn((E, inter_dim * 2, model_dim), dtype=torch.bfloat16, device="cuda")
+        / 4
+    )
+    w2 = torch.randn((E, model_dim, inter_dim), dtype=torch.bfloat16, device="cuda") / 4
+    score = torch.randn((token, E), dtype=torch.bfloat16, device="cuda")
+    topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
+
+    w1_q, w1_scale = per_1x32_f4_quant(w1, quant_dtype=dtypes.fp4x2)
+    w2_q, w2_scale = per_1x32_f4_quant(w2, quant_dtype=dtypes.fp4x2)
+    w1_q = w1_q.view(E, inter_dim * 2, model_dim // 2)
+    w2_q = w2_q.view(E, model_dim, inter_dim // 2)
+    w1_shuf = shuffle_weight(w1_q, (16, 16))
+    w2_shuf = shuffle_weight(w2_q, (16, 16))
+    w1_scale_shuf = e8m0_shuffle(w1_scale)
+    w2_scale_shuf = e8m0_shuffle(w2_scale)
+
+    out = fused_moe(
+        hidden,
+        w1_shuf,
+        w2_shuf,
+        topk_weights,
+        topk_ids,
+        quant_type=QuantType.per_1x32,
+        w1_scale=w1_scale_shuf,
+        w2_scale=w2_scale_shuf,
+        activation=ActivationType.Situv2,
+        beta=beta,
+        linear_beta=linear_beta,
+        quant_dtype_a=dtypes.fp8,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+
+    # Check a slice against exact FP32 torch reference to keep runtime fast.
+    sl = 16
+    a_q, a_scale = per_1x32_f8_scale_f8_quant(
+        hidden[:sl], quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+    )
+    ref = torch_moe_stage1(
+        a_q,
+        w1_q,
+        w2_q,
+        topk_weights[:sl],
+        topk_ids[:sl],
+        dtype=torch.bfloat16,
+        activation=ActivationType.Situv2,
+        quant_type=Q_TYPE,
+        a1_scale=a_scale,
+        w1_scale=w1_scale,
+        situ_beta=beta,
+        situ_linear_beta=linear_beta,
+    )
+    ref_out = torch_moe_stage2(
+        ref,
+        w1_q,
+        w2_q,
+        topk_weights[:sl],
+        topk_ids[:sl],
+        dtype=torch.bfloat16,
+        quant_type=Q_TYPE,
+        w2_scale=w2_scale,
+        a2_scale=None,
+        doweight=True,
+    )
+    _check_close(ref_out.float(), out[:sl].float(), "situv2_kimi_csv_mxmoe_i384")
