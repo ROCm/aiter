@@ -3,6 +3,7 @@ import math
 
 from jinja2 import Template
 
+from csrc.cpp_itfs.pa.pa import validate_pa_archs
 from csrc.cpp_itfs.utils import AITER_CORE_DIR, compile_template_op, str_to_bool
 
 MD_NAME = "pa_ragged"
@@ -34,6 +35,7 @@ def compile(
             "EXPERIMENTAL pa_ragged kernel requires head_size=128 and kv_dtype=bf16. Fallback to original kernel"
         )
 
+    validate_pa_archs("pa_ragged")
     return compile_template_op(
         src_template,
         MD_NAME,
@@ -90,6 +92,7 @@ def paged_attention_ragged(
 
     from csrc.cpp_itfs.torch_utils import torch_to_c_types
 
+    validate_pa_archs("pa_ragged", check_runtime=True)
     warpSize = torch.cuda.get_device_properties(out.device).warp_size
     if kv_cache_dtype == "auto":
         if query.dtype == torch.bfloat16:
