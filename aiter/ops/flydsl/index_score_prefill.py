@@ -212,17 +212,21 @@ def index_topk_prefill_chunk_blocks(idx_q, max_query_len, batch, max_block) -> i
     return chunk
 
 
-# Where the fused op is the faster indexer (MI455X, 4 index heads, the fused op
-# against the scorer + ATOM's Triton selector, us). Measured with the scorer at
-# 128 rows a CTA, 2 waves and a ring of 2; today's build is within a few percent
-# of that one (14336 rows on 99968: 264.9 vs 262.9; 32768 on 384K: 2288 vs 2343):
-#     32.7K rows on 384K / 600K / 300K context  2897 / 4362 / 2537 vs 3370 / 5994 / 2889
-#     32.7K rows on 150K                        1310 vs 1322
-#     32.7K rows on 50K                          587 vs  408
-#     2K rows on 384K, 8K rows on 600K           354 vs  269, 1364 vs 1426
-# A short context or few rows leave the fused op's per-chunk selection passes
-# (its lists restart a chunk) a large share; there the two launches win.
-TOPK_PREFERRED_MIN_ROWS = 8192
+# Where the fused op is the faster indexer: MI455X, one request, 4 index heads,
+# the fused op + ATOM's merge against the scorer + ATOM's Triton selector, us
+# (median of 5 interleaved rounds), by context:
+#     rows    600K         384K         150K         131K        100K       50K
+#     32.7K   4036 / 5856  2671 / 3576  1068 / 1285  934 / 1120  746 / 799  404 / 358
+#     16.4K                1413 / 1769               522 /  569  481 / 422
+#      8.2K   1104 / 1453   780 /  865   385 /  337  328 /  299  262 / 230
+#      4.1K    558 /  709   397 /  434               174 /  158
+#      2.0K                 216 /  236               108 /   89
+# It wins at every default chunk of 64 blocks or more and loses at every chunk
+# of TOPK_CHUNK_MIN, whose lists restart too often. Past
+# TOPK_CHUNK_MIN * TOPK_MERGE_MAX / TOPK blocks no chunk is that short; below,
+# only many rows lengthen it (32.7K rows on 100K, 7% ahead, stay with the two
+# launches).
+TOPK_PREFERRED_MIN_ROWS = 16384
 TOPK_PREFERRED_MIN_BLOCKS = 1024
 
 
@@ -230,7 +234,7 @@ def index_topk_prefill_nvfp4_preferred(idx_q, max_block) -> bool:
     """Whether the fused op is the faster prefill indexer for this call (rows of
     ``idx_q``, ``max_block`` 128-token blocks); a performance choice, not a
     limit: :func:`index_topk_prefill_nvfp4_supported` says what it serves."""
-    return (
+    return max_block > TOPK_CHUNK_MIN * TOPK_MERGE_MAX // TOPK or (
         idx_q.shape[0] >= TOPK_PREFERRED_MIN_ROWS
         and max_block >= TOPK_PREFERRED_MIN_BLOCKS
     )
