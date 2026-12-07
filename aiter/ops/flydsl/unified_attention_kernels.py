@@ -210,8 +210,18 @@ def _bucket_batch_chunks(num_seqs: int, causal: bool):
     return None
 
 
-# A/B prototype: remap the packed BN64 grid so (sequence, KV head) siblings share an XCD.
-_XCD_REMAP = os.environ.get("AITER_UA_XCD_REMAP", "0") == "1"
+# A/B prototype: AITER_UA_XCD_REMAP=<g> puts g adjacent slots (all KV heads) of the packed BN64 grid on one
+# XCD per visit (0 = off). AITER_UA_XCD_INTERLEAVE=auto|0|1 overrides the rank-major order choice.
+_XCD_REMAP = int(os.environ.get("AITER_UA_XCD_REMAP", "0"))
+if _XCD_REMAP not in (0, 1, 2, 4, 8, 16):
+    raise ValueError(
+        f"AITER_UA_XCD_REMAP must be one of 0,1,2,4,8,16, got {_XCD_REMAP}"
+    )
+_XCD_INTERLEAVE = os.environ.get("AITER_UA_XCD_INTERLEAVE", "auto")
+if _XCD_INTERLEAVE not in ("auto", "0", "1"):
+    raise ValueError(
+        f"AITER_UA_XCD_INTERLEAVE must be auto, 0 or 1, got {_XCD_INTERLEAVE!r}"
+    )
 
 
 # Packed BN64 adds batch_chunks and interleaved to the key, so it is several times
@@ -232,7 +242,7 @@ def _get_kernel(
     kv_page_size: int = _PAGE_SIZE,
     head_dim: int = _HEAD_DIM,
     num_kv_splits: int = 1,
-    xcd_remap: bool = False,
+    xcd_remap: int = 0,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -983,7 +993,11 @@ def flydsl_unified_attention(
             # A batch filling q at max_seqlen_q per sequence is uniform: rank-major order
             # is longest-first across it. Host ints only; the kernel re-checks, so a
             # ragged replay of a captured graph stays correct.
-            "interleaved": bool(causal) and q.shape[0] == int(max_seqlen_q) * num_seqs,
+            "interleaved": (
+                bool(causal) and q.shape[0] == int(max_seqlen_q) * num_seqs
+                if _XCD_INTERLEAVE == "auto"
+                else _XCD_INTERLEAVE == "1"
+            ),
             "xcd_remap": _XCD_REMAP,
         }
         bn64_args = {"total_q": int(q.shape[0])}

@@ -482,8 +482,8 @@ class DualwaveSwpFp8Traits:
     # conventional_bn64 compact grid: cu_seqlens_q chunks the sequence scan loads, rank-major slot order.
     BATCH_CHUNKS: int = 1
     INTERLEAVED: bool = False
-    # Remap grid x so each XCD runs a contiguous chunk of the (slot, KV head) order (A/B prototype).
-    XCD_REMAP: bool = False
+    # Group XCD_GROUP adjacent slots (all KV heads) per XCD visit; 0 = hardware order (A/B prototype).
+    XCD_GROUP: int = 0
     # O stored through an LDS stage as 1 KB contiguous pieces (op_epilog.store_final_o).
     O_STAGED: bool = False
     # Non-temporal O stores.
@@ -525,7 +525,7 @@ def _make_dualwave_swp_fp8_traits(
     gqa_pack_m=False,
     batch_chunks=1,
     interleaved=False,
-    xcd_remap=False,
+    xcd_remap=0,
     o_staged=None,
     o_store_nt=None,
     kv_strides=None,
@@ -555,7 +555,7 @@ def _make_dualwave_swp_fp8_traits(
         dualwave_swp_enable_stagger = False
         if int(batch_chunks) < 1:
             raise RuntimeError(f"batch_chunks must be >= 1, got {batch_chunks}")
-    elif int(batch_chunks) != 1 or interleaved or xcd_remap:
+    elif int(batch_chunks) != 1 or interleaved or int(xcd_remap):
         raise RuntimeError(
             "batch_chunks/interleaved/xcd_remap apply to conventional_bn64 only"
         )
@@ -823,10 +823,8 @@ def _make_dualwave_swp_fp8_traits(
         BODY_VARIANT=body_variant,
         BATCH_CHUNKS=int(batch_chunks),
         # Rank-major order is a causal longest-first heuristic; non-causal blocks cost the same.
-        # Rank-major spreads a sequence's slots B * Hkv ids apart, which the XCD chunking would scatter
-        # across XCDs; the remap keeps the compact sequence-contiguous order instead.
-        INTERLEAVED=bool(interleaved) and bool(causal) and not xcd_remap,
-        XCD_REMAP=bool(xcd_remap),
+        INTERLEAVED=bool(interleaved) and bool(causal),
+        XCD_GROUP=int(xcd_remap),
         O_STAGED=bool(o_staged),
         O_STORE_NT=bool(o_store_nt),
         O_STAGE_BYTES=o_stage_bytes,
@@ -862,23 +860,37 @@ def _bn64_compact_grid(traits):
 
 
 _NUM_XCDS = 8
+XCD_REMAP_GROUPS = (0, 1, 2, 4, 8, 16)
 
 
-def _xcd_remap(bx, n):
-    """Bijection on [0, n): hardware places id bx on XCD bx % 8; give that XCD the contiguous chunk
-    [start(xcd), start(xcd + 1)) of the linear (slot, KV head) order, in dispatch order. XCD k < n % 8 owns
-    one extra id, so start(k) = k * (n // 8) + min(k, n % 8).
+def xcd_remap_linear(lin, n, group, select):
+    """Bijection on [0, n): the hardware dispatches linear id lin to XCD lin % 8; return the logical id that
+    workgroup should run so each XCD visit covers ``group`` consecutive logical ids.
 
-    The chunk keeps the head-minor Hkv * slot + head decode: with the compact (sequence-contiguous) slot
-    order a sequence's q-blocks for one KV head sit Hkv ids apart, so the workgroups sharing that
-    (sequence, head) K/V land on one XCD's L2 and dispatch close in time, and each XCD still walks its
-    chunk longest-first within a sequence. Head-major within a chunk would only reorder the same set.
-    Cost: longest-first becomes per-XCD rather than global."""
-    xcd = bx % _NUM_XCDS
-    local = bx // _NUM_XCDS
-    per = n // _NUM_XCDS
-    rem = n % _NUM_XCDS
-    return xcd * per + (xcd < rem).select(xcd, rem) + local
+    Ids split into windows of W = 8 * group. In a full window, XCD k gets the logical ids
+    [base + k * group, base + (k + 1) * group), so the global (longest-first) order is kept at granularity W
+    instead of becoming per-XCD as with one contiguous chunk per XCD. The tail window of rem = n % W ids
+    uses the same form with per = rem // 8 and the first rem % 8 XCDs owning one extra id
+    (start(k) = k * per + min(k, rem % 8)); a full window is that form with per = group, rem % 8 = 0.
+    In both, the ids lin with lin % 8 = k in the window number per + (k < rem % 8) and land on
+    consecutive logical ids starting at start(k), which tile the window, hence a bijection
+    (op_tests/flydsl_tests/test_ua_xcd_remap.py enumerates it).
+
+    ``select(cond, a, b)`` abstracts the conditional so the device trace and the host test share this.
+    """
+    window = _NUM_XCDS * group
+    full_end = n // window * window
+    rem = n - full_end
+    in_tail = lin >= full_end
+    per = select(in_tail, rem // _NUM_XCDS, group)
+    extra = select(in_tail, rem % _NUM_XCDS, 0)
+    xcd = lin % _NUM_XCDS
+    local = lin % window // _NUM_XCDS
+    return lin // window * window + xcd * per + select(xcd < extra, xcd, extra) + local
+
+
+def _dsl_select(cond, a, b):
+    return cond.select(a, b)
 
 
 def _init_dualwave_thread_mapping(ctx):
@@ -891,8 +903,23 @@ def _init_dualwave_thread_mapping(ctx):
     if const_expr(compact):
         # Grid x = Hkv * slot + KV head; init_sequence_lengths maps the slot to (sequence, q-block).
         bx = fx.Int32(fx.block_idx.x)
-        if const_expr(traits.XCD_REMAP):
-            bx = _xcd_remap(bx, fx.Int32(gpu.grid_dim.x))
+        if const_expr(traits.XCD_GROUP > 0):
+            # Workgroups sharing one (sequence, KV head) K/V are adjacent slots, Hkv logical ids apart, so the
+            # group is XCD_GROUP slots x all Hkv heads: XCD_GROUP slots of every head land on one XCD's L2.
+            # Dispatch linearises x fastest, then y (the KV split), so the XCD is (bx + by * gx) % 8; the
+            # remap runs on that linear id over all planes and decodes back, keeping the hardware-XCD premise
+            # true when gx is not a multiple of 8. A split thus may change plane, which only the split index
+            # (not the K/V range sharing) depends on.
+            gx = fx.Int32(gpu.grid_dim.x)
+            lin = bx + fx.Int32(fx.block_idx.y) * gx
+            lin = xcd_remap_linear(
+                lin,
+                gx * fx.Int32(gpu.grid_dim.y),
+                traits.XCD_GROUP * traits.NUM_HEADS_KV,
+                _dsl_select,
+            )
+            bx = lin % gx
+            ctx.xcd_by = lin // gx
         head_slot = fx.idx2crd(
             bx,
             fx.make_layout((traits.NUM_HEADS_KV, _UNBOUNDED), (1, traits.NUM_HEADS_KV)),
@@ -916,7 +943,9 @@ def _init_dualwave_thread_mapping(ctx):
     else:
         ctx.h_idx = fx.Int64(fx.block_idx.x)
         ctx.q_block_idx = fx.Int64(fx.block_idx.y)
-    if const_expr(traits.SPLITK and compact):
+    if const_expr(traits.SPLITK and compact and traits.XCD_GROUP > 0):
+        ctx.split_idx = ctx.xcd_by
+    elif const_expr(traits.SPLITK and compact):
         # The compact grid's y axis is the KV split.
         ctx.split_idx = fx.Int32(fx.block_idx.y)
     elif const_expr(traits.SPLITK):
