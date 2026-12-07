@@ -190,6 +190,27 @@ def test_cpp_dispatch_gets_the_partitions(device, monkeypatch):
     assert "AITER_TUNED_CU_NUMS" not in os.environ
 
 
+@pytest.mark.parametrize(
+    "fallbacks, so_bytes, rebuild",
+    [
+        ([("gfx950", 128, 256)], b"gemm_a8w8", True),
+        ([("gfx950", 128, 256)], b"gemm_a8w8 set_tuned_cu_fallback", False),
+        ([], b"gemm_a8w8", False),
+    ],
+)
+def test_cached_module_without_fallback_is_rebuilt(
+    monkeypatch, tmp_path, fallbacks, so_bytes, rebuild
+):
+    """A CK module cached before set_tuned_cu_fallback would keep its C++ dispatch
+    on partition rows while Python takes full-chip rows."""
+    from aiter.jit import core
+
+    (tmp_path / f"module_gemm_a8w8{core.JIT_LIB_EXT}").write_bytes(so_bytes)
+    monkeypatch.setattr(core, "get_user_jit_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(chip_info, "get_tuned_cu_fallbacks", lambda: fallbacks)
+    assert core._needs_tuned_cu_rebuild("module_gemm_a8w8") is rebuild
+
+
 SPX_AND_DPX = {0: (256,), 1: (128, 256)}
 PER_DEVICE_ROWS = gemm_rows(
     ("gfx950", 256, 128, 1024, 4096, "full_chip"),
