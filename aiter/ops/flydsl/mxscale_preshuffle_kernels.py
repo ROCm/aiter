@@ -143,7 +143,7 @@ def _gemm_fused_launcher(constexprs: tuple):
 
 @aot_factory("mxscale_preshuffle_splitk_reduce")
 @functools.cache
-def _bound_reduce_exe(split_k: int, out_dtype: str, strided: bool):
+def _bound_reduce_exe(split_k: int, tile_m: int, tile_n: int, out_dtype: str):
     """``_reduce_exe()`` with its Constexprs bound; see ``_bound_gemm_exe``."""
     exe = _reduce_exe()
 
@@ -151,23 +151,22 @@ def _bound_reduce_exe(split_k: int, out_dtype: str, strided: bool):
     def launch(
         arg_tmp: fx.Pointer,
         arg_out: fx.Pointer,
-        n_out_dw: fx.Int64,
-        slab_stride_dw: fx.Int64,
-        row_dw: fx.Int32,
-        ldc_dw: fx.Int32,
+        m: fx.Int32,
+        n: fx.Int32,
+        ldc: fx.Int32,
         stream: fx.Stream,
     ):
         exe(
             arg_tmp,
             arg_out,
-            n_out_dw,
-            slab_stride_dw,
-            row_dw,
-            ldc_dw,
+            m,
+            n,
+            ldc,
             stream,
             split_k,
+            tile_m,
+            tile_n,
             out_dtype,
-            strided,
         )
 
     launch.compile_hints.update(exe.compile_hints)
@@ -480,7 +479,8 @@ def flydsl_mxscale_preshuffle_gemm(
         )
         return Out
 
-    # split-K: GEMM -> fp32 partial slabs tmp[split_k, M, N] -> fused fp32 reduce -> Out.
+    # Split-K uses the same allocation size as [split_k, M, N], but GEMM packs
+    # each output tile's splits contiguously for a tile-local reduce descriptor.
     tmp = torch.empty((split_k, M, N), dtype=torch.float32, device=A.device)
     if isinstance(st, torch.cuda.Stream):
         tmp.record_stream(st)
@@ -499,13 +499,12 @@ def flydsl_mxscale_preshuffle_gemm(
         specialization_key=A.device,
     )
     _run_compiled(
-        _bound_reduce_exe.lazy(split_k, out_dtype, False),
+        _bound_reduce_exe.lazy(split_k, int(tile_m), int(tile_n), out_dtype),
         tmp_ptr,
         out_ptr,
-        (M * N) // 2,  # n_out_dw (2 out elems per dword)
-        M * N,  # slab_stride_dw (fp32: 1 dword/elem)
-        N // 2,  # row_dw
-        N // 2,  # ldc_dw (contiguous Out)
+        M,
+        N,
+        N,
         st_arg,
         specialization_key=A.device,
     )

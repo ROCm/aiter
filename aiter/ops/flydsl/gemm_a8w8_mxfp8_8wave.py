@@ -345,8 +345,8 @@ def _run_tail_split(
     n_split,
 ):
     """Head = columns [0, n1) unsplit, in place; tail = the rest, K-split
-    ``n_split`` ways into an fp32 [n_split, M, N - n1] workspace, then summed
-    into Out[:, n1:] by the mxpsh split-K reduce (in split order)."""
+    ``n_split`` ways into a tile-major fp32 workspace, then summed into
+    Out[:, n1:] by the mxpsh split-K reduce (in split order)."""
     from .kernels.tensor_shim import ptr_arg
     from .mxscale_preshuffle_kernels import _bound_reduce_exe
 
@@ -401,13 +401,12 @@ def _run_tail_split(
     tail = Out[:, n1:]
     ldc = int(tail.stride(0))
     _run_compiled(
-        _bound_reduce_exe.lazy(n_split, "bf16", ldc != n2),
+        _bound_reduce_exe.lazy(n_split, BLOCK_M, BLOCK_N, "bf16"),
         ptr_arg(ws),
         ptr_arg(tail),
-        M * n2 // 2,  # n_out_dw
-        M * n2,  # slab_stride_dw
-        n2 // 2,  # row_dw
-        ldc // 2,  # ldc_dw
+        M,
+        n2,
+        ldc,
         stream,
         specialization_key=XQ.device,
     )

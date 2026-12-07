@@ -315,6 +315,54 @@ def test_gemm_8wave_int64_modes():
     )
 
 
+def test_mxscale_fused_splitk_workspace_layout():
+    """The _fsk producer and its in-kernel reducer share the tile-major layout."""
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import (
+        flydsl_mxscale_preshuffle_gemm,
+    )
+
+    m, n, k = 80, 256, 1024
+    x = torch.randn(m, k).to(dtypes.fp8)
+    weight = (torch.randn(n, k) * 0.02).to(dtypes.fp8)
+    weight_shuffled = shuffle_weight(weight, layout=(16, 16))
+    xs = _random_e8m0((m, k // 32))
+    ws = _random_e8m0((n, k // 32))
+    ref = run_torch(x, xs, weight, ws, (1, 32))
+    common = {
+        "a_dtype": "fp8",
+        "b_dtype": "fp8",
+        "tile_m": 32,
+        "tile_n": 32,
+        "tile_k": 256,
+        "waves_per_eu": 2,
+        "xcd_swizzle": 0,
+        "split_k": 4,
+        "a_scale_block": "1x32",
+        "b_scale_block": "1x32",
+        "a_scale_layout": "row",
+        "b_scale_layout": "row",
+    }
+
+    external = torch.empty((m, n), dtype=dtypes.bf16)
+    flydsl_mxscale_preshuffle_gemm(
+        x, weight_shuffled, xs, ws, external, fused_split_k=False, **common
+    )
+    assert checkAllclose(ref, external.float(), rtol=2e-2, atol=2e-2) == 0
+    for l2_reduce in (False, True):
+        fused = torch.empty_like(external)
+        flydsl_mxscale_preshuffle_gemm(
+            x,
+            weight_shuffled,
+            xs,
+            ws,
+            fused,
+            fused_split_k=True,
+            l2_reduce=l2_reduce,
+            **common,
+        )
+        assert torch.equal(fused, external)
+
+
 def test_w_scale_layout(n=64, kb=16):
     """[N, K/32] e8m0: gfx1250 family at n32k4 offsets, gfx950 unchanged; bad shapes raise."""
     w_scale = torch.randint(0, 255, (n, kb), dtype=torch.uint8, device="cpu")
@@ -417,3 +465,4 @@ if __name__ == "__main__":
             f"{df.to_markdown()}"
         )
         test_gemm_8wave_int64_modes()
+        test_mxscale_fused_splitk_workspace_layout()

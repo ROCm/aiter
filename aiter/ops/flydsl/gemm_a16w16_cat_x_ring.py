@@ -8,9 +8,10 @@ without materializing the concat (the DSpark draft ``fc``: five taps of 6144, N=
     if cat_x_ring_supported(m, n, seg_k, device):
         out = gemm_a16w16_cat_x_ring(xs, w_ring)
 
-K is split ``ks`` ways (default 10: two splits per tap), each split's fp32 partial is stored, and the partials are
-summed in ascending split order by aiter's FlyDSL split-K reduce (the one of the mxscale preshuffle GEMM, so this op
-stays on one backend and its AOT replay is complete) with one bf16 rounding, so the result is deterministic. It is not bit-identical to a single-pass K order (or to hipBLASLt), only to bf16 rounding.
+K is split ``ks`` ways (default 10: two splits per tap), each output tile keeps
+its fp32 split partials contiguous, and the partials are summed in ascending
+split order by aiter's FlyDSL split-K reduce with one bf16 rounding. The result
+is deterministic, but not bit-identical to a single-pass K order (or hipBLASLt).
 """
 
 import torch
@@ -190,13 +191,14 @@ def _launch(
     ):
         raise ValueError("workspace must be a contiguous fp32 [ks, M, N]")
     ldc = out.stride(0) if m > 1 else n
+    mt = tune_mt or (m + 15) // 16
     with torch.cuda.device(w.device):
         stream = torch.cuda.current_stream()
         _run_compiled(
             compile_cat_ring.lazy(
                 n,
                 seg_k,
-                tune_mt or (m + 15) // 16,
+                mt,
                 ks,
                 r or _ring_depth(NSEG * seg_k // 64 // ks),
                 w.device,
@@ -210,13 +212,12 @@ def _launch(
             stream,
         )
         _run_compiled(
-            _bound_reduce_exe.lazy(ks, "bf16", ldc != n),
+            _bound_reduce_exe.lazy(ks, 16 * mt, 16 * NWAVE_FRAGS, "bf16"),
             ptr_arg(workspace),
             ptr_arg(out),
-            m * n // 2,  # n_out_dw (2 bf16 per dword)
-            m * n,  # slab_stride_dw (fp32: 1 dword per element)
-            n // 2,  # row_dw
-            ldc // 2,  # ldc_dw
+            m,
+            n,
+            ldc,
             current_stream_arg(w.device),
             specialization_key=w.device,
         )
@@ -235,7 +236,8 @@ def gemm_a16w16_cat_x_ring(
     """``out [M, N] bf16 = concat(xs, -1) @ w^T``; ``xs`` are five bf16 ``[M, seg_k]`` taps (unit column stride, one
     common 16-byte-aligned row stride) and ``w`` is ``shuffle_weight_ring(weight [N, 5 * seg_k])`` (``shuffled=True``),
     AITER's ``shuffle_weight(w, (16, 16))`` read in place (``"aiter"``) or the row-major weight (``False``).
-    ``workspace`` is an optional fp32 ``[ks, M, N]`` buffer."""
+    ``workspace`` is an optional contiguous fp32 buffer with shape
+    ``[ks, M, N]``; its storage is internally packed by output tile."""
     if len(xs) != NSEG:
         raise ValueError(f"expected {NSEG} taps, got {len(xs)}")
     m, seg_k = xs[0].shape

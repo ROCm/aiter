@@ -7,9 +7,11 @@
 # the small-M ring GEMM of gemm_a16w16_ring_gfx950.py with a split-K grid.
 """Split-K concat-then-GEMM on the small-M ring GEMM, gfx950.
 
-``part[ks, M, N]`` (fp32) ``= concat(x0..x4)[M, K] @ w[N, K]^T`` over K split ``ks`` ways. A split never straddles a
-tap, so a workgroup reads ONE tap, chosen once from the five kernel-argument base pointers (no host-side pointer
-table: the launch is CUDA-graph capturable). The caller sums the ``ks`` partials in ascending order.
+The fp32 allocation has ``ks * M * N`` elements, packed as
+``[N-tile][split][M][64]``. A split never straddles a tap, so a workgroup reads
+ONE tap, chosen once from the five kernel-argument base pointers (no host-side
+pointer table: the launch is CUDA-graph capturable). The caller sums the
+``ks`` partials in ascending order.
 """
 
 import functools
@@ -108,8 +110,11 @@ def compile_cat_ring(
         wr = buffer_ops.create_buffer_resource_from_addr(
             arg_w, num_records_bytes=n * K * 2
         )
+        tile_n = 16 * nr
+        tile_elems = i32_m * tile_n
         yr = buffer_ops.create_buffer_resource_from_addr(
-            arg_y, num_records_bytes=i32_m * (ks * n * 4)
+            arg_y + fx.Int64(nt) * fx.Int64(ks) * fx.Int64(tile_elems) * 4,
+            num_records_bytes=ks * tile_elems * 4,
         )
         lds_base = fx.Int32(fx.ptrtoint(smem.buf.ptr))
 
@@ -230,7 +235,10 @@ def compile_cat_ring(
         for m in range_constexpr(MT):
             row = m * 16 + l16
             buffer_ops.buffer_store(
-                acc[m], yr, (kidx * i32_m + row) * n + nn, mask=row < i32_m
+                acc[m],
+                yr,
+                (kidx * i32_m + row) * tile_n + (nn - n0),
+                mask=row < i32_m,
             )
 
     @flyc.jit

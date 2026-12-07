@@ -428,14 +428,13 @@ class StoreBf16:
 
 
 class StoreF32Slab:
-    """Stores the fp32 accumulators of split-K segment ``seg`` into slab ``seg``
-    of a contiguous ``[k_split, c_rows, c_cols]`` fp32 workspace."""
+    """Store one split into a compact BMM-style all-splits output tile."""
 
     def __init__(
         self,
         W_addr,
         seg,
-        c_rows,
+        k_split,
         slab_cols,
         row0,
         col0,
@@ -447,22 +446,21 @@ class StoreF32Slab:
     ):
         self.c_rows = rows
         self.c_cols = cols
-        self.ldc = slab_cols
+        self.ldc = cols
         self.lane_id = fx.thread_idx.x % 64
         self.c_idx_fn = c_idx_fn
         self.n_tiles_a = n_tiles_a
         self.n_tiles_b = n_tiles_b
-        self.n_elems = (rows - 1) * slab_cols + cols
+        self.n_elems = rows * cols
+        tile_base = (
+            fx.Int64(row0) * fx.Int64(slab_cols) * k_split
+            + fx.Int64(rows) * fx.Int64(col0) * k_split
+        )
         self.w_div = _buffer_div(
             fx.Int64(W_addr)
-            + (
-                (fx.Int64(seg) * fx.Int64(c_rows) + fx.Int64(row0))
-                * fx.Int64(slab_cols)
-                + fx.Int64(col0)
-            )
-            * 4,
+            + (tile_base + fx.Int64(seg) * fx.Int64(rows) * fx.Int64(cols)) * 4,
             fx.Float32,
-            fx.Int64(rows - 1) * fx.Int64(slab_cols) + fx.Int64(cols),
+            fx.Int64(rows) * fx.Int64(cols),
             4,
         )
         self.atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
@@ -513,8 +511,8 @@ def compile_mxfp8_gemm_8w(
 
     ``k_split > 1`` builds the split-K tail kernel: workgroup ``t * k_split + s``
     runs K-segment ``s`` (``K // k_split`` deep) of output tile ``t`` (row-major
-    tile order, no XCD swizzle) and writes its fp32 partial to slab ``s`` of
-    ``C``, a contiguous ``[k_split, c_m, c_n]`` fp32 workspace (ldc unused).
+    tile order, no XCD swizzle) and writes its fp32 partial next to that tile's
+    other splits in a compact tile-major workspace (ldc unused).
     """
     assert b_scale_block in (
         "1x32",
@@ -693,12 +691,12 @@ def compile_mxfp8_gemm_8w(
             store_c = StoreF32Slab(
                 C_addr,
                 seg,
-                c_m,
+                k_split,
                 c_n,
                 row0,
                 col0,
                 a_rows,
-                b_rows,
+                BLOCK_N,
                 mfma.idx,
                 N_TILES_A,
                 N_TILES_B,
