@@ -531,9 +531,9 @@ def _meta_weights(epr, model=7168, inter=3072):
     )
 
 
-def _v4_template(max_tokens, shared=False, **kw):
+def _v4_template(max_tokens, shared=False, weights=None, **kw):
     return path.MegaMoEV2Template(
-        _meta_weights(48 + shared),
+        weights or _meta_weights(48 + shared),
         world_size=8,
         model_dim=7168,
         inter_dim=3072,
@@ -693,13 +693,19 @@ def _gather(gathered, record, group=None):
     gathered[:] = [record] * len(gathered)
 
 
-def _cpu_weights(epr, model=MODEL):
-    n = epr * 2 * INTER * model
+def _cpu_weights(epr, model=MODEL, inter=INTER):
+    """CPU weights of the geometry's sizes; never read, so left unwritten (untouched
+    pages take no memory)."""
+
+    def unwritten(n):
+        return torch.empty(n, dtype=torch.uint8)
+
+    n = epr * 2 * inter * model
     return eng.MoeWeights(
-        torch.zeros(n // 2, dtype=torch.uint8),
-        torch.zeros(epr * model * INTER // 2, dtype=torch.uint8),
-        torch.zeros(n // 32, dtype=torch.uint8),
-        torch.zeros(epr * model * INTER // 32, dtype=torch.uint8),
+        unwritten(n // 2),
+        unwritten(epr * model * inter // 2),
+        unwritten(n // 32),
+        unwritten(epr * model * inter // 32),
     )
 
 
@@ -795,7 +801,7 @@ def test_routed_engine_runs_the_buckets_route(
     streams, device, monkeypatch, tokens, kind
 ):
     monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
-    layer_a, layer_b = _cpu_weights(48, 7168), _cpu_weights(48, 7168)
+    layer_a, layer_b = _cpu_weights(48, 7168, 3072), _cpu_weights(48, 7168, 3072)
     template = path.MegaMoEV2Template(
         layer_a,
         world_size=8,
@@ -837,7 +843,7 @@ def test_routed_engine_runs_the_buckets_route(
     assert torch.equal(out, ref) and v2_log == mega.log
     with pytest.raises(ValueError, match="weights.w1"):
         engine.forward(
-            x, ids, wts, weights=_cpu_weights(49, 7168),
+            x, ids, wts, weights=_cpu_weights(49, 7168, 3072),
             step=eng.StepInfo(max_tokens_across_ranks=agreed),
         )  # fmt: skip
 
@@ -898,7 +904,7 @@ def test_staged_engine_binds_and_runs(streams, device, monkeypatch, shared):
 def test_prepare_refuses_an_instance_unlike_the_plans(streams, device, monkeypatch):
     monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
     template = path.MegaMoEV2Template(
-        _cpu_weights(48, 7168),
+        _cpu_weights(48, 7168, 3072),
         world_size=8,
         model_dim=7168,
         inter_dim=3072,
@@ -909,6 +915,26 @@ def test_prepare_refuses_an_instance_unlike_the_plans(streams, device, monkeypat
     )
     with pytest.raises(Exception, match="the plans were resolved for"):
         _engine(template, [], small=(256,))
+
+
+def test_template_checks_the_weights_against_the_geometry():
+    """With `fuse_shared_expert` each rank holds the shared slot too: 384 experts over 8
+    ranks need 49 local experts, and 48 would read past W1 and W2."""
+    with pytest.raises(
+        ValueError,
+        match=r"weights.w1 has \d+ bytes; 49 local experts \(the routed ones and the "
+        r"shared slot\) of model_dim=7168, inter_dim=3072 need \d+",
+    ):
+        _v4_template(64, shared=True, weights=_cpu_weights(48, 7168, 3072))
+    _v4_template(64, shared=True, weights=_cpu_weights(49, 7168, 3072))
+    w = _cpu_weights(48, 7168, 3072)
+    padded = dataclasses.replace(
+        w, w1_scale=torch.empty(w.w1_scale.numel() + 64, dtype=torch.uint8)
+    )
+    _v4_template(64, weights=padded)  # the scale shuffle pads
+    short = dataclasses.replace(w, w2_scale=w.w2_scale[:-1])
+    with pytest.raises(ValueError, match="weights.w2_scale .* need at least"):
+        _v4_template(64, weights=short)
 
 
 def test_engine_rejects_an_instance_for_another_world(device):
@@ -1004,7 +1030,7 @@ def test_the_instance_runs_on_the_engines_device_not_its_rank(
     """A group over GPUs 4 to 7: its first rank runs on cuda:4."""
     monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
     template = path.MegaMoEV2Template(
-        _cpu_weights(4, MODEL),
+        _cpu_weights(8, MODEL),
         world_size=4,
         model_dim=MODEL,
         inter_dim=INTER,
@@ -1090,7 +1116,7 @@ def test_adopted_instance_is_not_released():
 
 def _v4_cpu_template():
     return path.MegaMoEV2Template(
-        _cpu_weights(48, 7168),
+        _cpu_weights(48, 7168, 3072),
         world_size=8,
         model_dim=7168,
         inter_dim=3072,

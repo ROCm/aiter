@@ -50,6 +50,15 @@ def _engine_module():
 _LOSSY = FrozenMap({"comm_dtype": frozenset({"fp8"})})
 
 
+def _group_ranks(group) -> list:
+    """The global ranks of `group` (a process group or a `GroupCoordinator`; None: the
+    default group), in group-rank order."""
+    import torch.distributed as dist
+
+    group = getattr(group, "cpu_group", group)
+    return dist.get_process_group_ranks(dist.group.WORLD if group is None else group)
+
+
 class _MegaMoeTPSegment(Segment):
     covers = (Op.COMM_IN, Op.COMM_OUT)
     stateful = True
@@ -119,12 +128,22 @@ class MegaMoeTPSmall(_MegaMoeTPSegment):
             symmetric=sum(e.arena.storage.nbytes for e in engines),
         )
 
-    def prepare(self, ctx) -> None:
+    def check_context(self, ctx) -> None:
         cfg = self.mtp.cfg
         if (ctx.rank, ctx.world_size) != (cfg.rank, cfg.world_size):
             raise ValueError(
                 f"the instance is rank {cfg.rank} of {cfg.world_size}; the engine's "
                 f"group has rank {ctx.rank} of {ctx.world_size}"
+            )
+        if ctx.world_size == 1:
+            return
+        # The instance waits on the peers its arena was mapped with.
+        peers = _group_ranks(self.mtp.engine.arena.group)
+        group = _group_ranks(ctx.process_group or ctx.comm)
+        if peers != group:
+            raise ValueError(
+                f"the instance's group is global ranks {peers}, the engine's {group}: "
+                "the instance runs on its own group, so the engine needs that group"
             )
 
     def forward(self, x, topk_weights, topk_ids, out, tail, bf16):

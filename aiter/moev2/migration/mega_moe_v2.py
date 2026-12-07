@@ -240,12 +240,39 @@ class MegaMoEV2Template(PlanSource):
         if self.small_m_mtprs is not None:
             self.small_m_mtprs = tuple(int(c) for c in self.small_m_mtprs)
         self.routed_per_rank = self.experts // self.world_size
+        self._check_weight_sizes()
         self.optional_side_inputs = (
             frozenset() if self.fuse_shared_expert else frozenset({"shared_in"})
         )
         self._signature = _weights_signature(self.weights)
         self._segment = None
         self._plan = None
+
+    def _check_weight_sizes(self) -> None:
+        """The instance indexes the weights by its geometry: `routed_per_rank` local
+        experts (with `fuse_shared_expert`, the shared slot too) of packed FP4 rows and
+        their e8m0 scales, which the scale shuffle may pad."""
+        local = self.routed_per_rank + int(bool(self.fuse_shared_expert))
+        w = self.weights
+        down = self.model_dim * self.inter_dim
+        gate_up = 2 * down
+        sizes = (
+            ("w1", w.w1, local * gate_up // 2, True),
+            ("w1_scale", w.w1_scale, local * gate_up // 32, False),
+            ("w2", w.w2, local * down // 2, True),
+            ("w2_scale", w.w2_scale, local * down // 32, False),
+        )
+        experts = f"{local} local experts"
+        if self.fuse_shared_expert:
+            experts += " (the routed ones and the shared slot)"
+        for name, tensor, need, exact in sizes:
+            got = tensor.numel() * tensor.element_size()
+            if got != need if exact else got < need:
+                raise ValueError(
+                    f"weights.{name} has {got} bytes; {experts} of "
+                    f"model_dim={self.model_dim}, inter_dim={self.inter_dim} need "
+                    + (f"{need}" if exact else f"at least {need}")
+                )
 
     def spec(self) -> MegaV2Spec:
         shared = int(bool(self.fuse_shared_expert))

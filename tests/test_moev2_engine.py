@@ -640,8 +640,13 @@ def _agreement_worker(rank, init_file, tags, results):
         "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
     )
     try:
+        source = (
+            _Source("a", side_inputs=frozenset({"a1_scale"}))
+            if tags[rank] == "a1_scale"
+            else _Source(tags[rank])
+        )
         e = MoeEngine.create(
-            _Source(tags[rank]),
+            source,
             max_tokens=8,
             parallel=types.SimpleNamespace(world_size=2, input_replication=1),
             comm=dist.group.WORLD,
@@ -657,7 +662,9 @@ def _agreement_worker(rank, init_file, tags, results):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("tags", [("a", "a"), ("a", "b"), ("a", "raise")])
+@pytest.mark.parametrize(
+    "tags", [("a", "a"), ("a", "b"), ("a", "raise"), ("a", "a1_scale")]
+)
 def test_ranks_agree_on_their_plans(tmp_path, tags):
     import torch.multiprocessing as mp
 
@@ -672,6 +679,13 @@ def test_ranks_agree_on_their_plans(tmp_path, tags):
             "disagree",
             "rank 1 could not prepare: NotImplementedError: no plan for bucket 1",
         )
+    elif tags[1] == "a1_scale":
+        # A forward passing a1_scale would raise on rank 0 alone.
+        expected = (
+            "ranks 0 and 1 resolved different MoE plans: bucket 1: side inputs [], "
+            "optional [] vs side inputs ['a1_scale'], optional []"
+        )
+        assert results[0] == results[1] == ("disagree", expected)
     else:
         assert results[0] == results[1]  # both ranks raise the same message
         assert results[0] == (

@@ -179,7 +179,8 @@ class BucketPlan:
 
     `description`: the plan as text, shown by `explain`; `identity`: what else tells
     two plans apart (e.g. every kernel argument), the same in every process that
-    resolves the same plan. Both are hashed for the agreement check. `run(x, topk_ids,
+    resolves the same plan. Both are hashed for the agreement check, with the side
+    inputs (`identity` need not repeat them). `run(x, topk_ids,
     topk_weights, weights, side_inputs, hints, out)`: runs a call; with `out` and
     `output_lifetime="caller"` it writes the result there. `warmup()`: runs the bucket
     once before graph capture (None: nothing to warm up). `stateful`: the stateful
@@ -440,7 +441,13 @@ class MoeEngine:
                 "aiter": _aiter_version(),
                 "digests": dict(self.template.digests()),
                 "buckets": [
-                    [b, b in self.captured, plan.description, plan.identity]
+                    [
+                        b,
+                        b in self.captured,
+                        plan.description,
+                        plan.identity,
+                        _side_inputs(plan),
+                    ]
                     for b, plan in plans.items()
                 ],
                 "stateful": [s.name for s in stateful],
@@ -798,6 +805,14 @@ class MoeEngine:
 _PREPARED_STATES = (EngineState.PREPARED, EngineState.READY, EngineState.ACTIVE)
 
 
+def _side_inputs(plan) -> str:
+    """The side inputs a plan's forwards must and may pass."""
+    return (
+        f"side inputs {sorted(plan.side_inputs)}, optional "
+        f"{sorted(plan.optional_side_inputs)}"
+    )
+
+
 def _check_agreement(gathered):
     """Raise PlanDisagreement, the same on every rank, unless all records are equal."""
     for rank, record in enumerate(gathered):
@@ -821,7 +836,7 @@ def _difference(reference, other, rank) -> str:
         return head + f"{', '.join(differ)} differ (a different file on one host?)"
     for mine, theirs in zip(reference["buckets"], other["buckets"]):
         if mine != theirs:
-            shown = 2 if mine[2] != theirs[2] else 3
+            shown = next(i for i in (2, 3, 4, 1, 0) if mine[i] != theirs[i])
             return head + f"bucket {mine[0]}: {mine[shown]} vs {theirs[shown]}"
     if reference["buckets"] != other["buckets"]:
         return head + "different buckets"

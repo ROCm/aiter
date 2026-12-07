@@ -26,6 +26,7 @@ from aiter import ActivationType
 from aiter.moev2 import engine as eng
 from aiter.moev2 import paths
 from aiter.moev2.migration import mega_moe_tp as path
+from aiter.moev2.segments import mega_moe_tp as seg_mod
 from aiter.moev2.segments.base import MemoryNeed
 from aiter.moev2.segments.mega_moe_tp import MegaMoeTPBigM, MegaMoeTPSmall, bigm_need
 from aiter.ops.flydsl import mega_moe_tp as legacy
@@ -779,13 +780,44 @@ def test_a_failed_capture_warmup_runs_again():
     assert prepare.call_count == 2
 
 
-def test_engine_rejects_an_instance_of_another_rank():
-    segment = MegaMoeTPSmall.adopt(_Fake(tp=4, rank=1))
+def test_engine_rejects_an_instance_of_another_rank(monkeypatch):
+    mtp = _Fake(tp=4, rank=1)
+    mtp.engine.arena.group = "tp"
+    monkeypatch.setattr(seg_mod, "_group_ranks", {"tp": [0, 1, 2, 3]}.get)
+    segment = MegaMoeTPSmall.adopt(mtp)
     with pytest.raises(
         ValueError, match="rank 1 of 4; the engine's group has rank 0 of 4"
     ):
-        segment.prepare(eng.EngineContext(None, 0, 4, None, None))
-    segment.prepare(eng.EngineContext(None, 1, 4, None, None))
+        segment.check_context(eng.EngineContext("tp", 0, 4, None, None))
+    segment.check_context(eng.EngineContext("tp", 1, 4, None, None))
+
+
+def test_engine_rejects_an_instance_of_another_group(monkeypatch):
+    """Instances built on ranks [0, 1] and [2, 3] are each rank 1 or 0 of 2 in an
+    engine over [0, 3], but wait on their own peers."""
+    mtp = _Fake(tp=2, rank=1)
+    mtp.engine.arena.group = "built"
+    groups = {"built": [0, 1], "engine": [0, 3], "coordinator": [0, 1]}
+    monkeypatch.setattr(seg_mod, "_group_ranks", groups.get)
+    segment = MegaMoeTPSmall.adopt(mtp)
+    with pytest.raises(
+        ValueError,
+        match=r"the instance's group is global ranks \[0, 1\], the engine's \[0, 3\]",
+    ):
+        segment.check_context(eng.EngineContext("engine", 1, 2, None, None))
+    segment.check_context(eng.EngineContext(object(), 1, 2, None, None, "coordinator"))
+
+
+def test_group_ranks_reads_a_coordinators_cpu_group(monkeypatch):
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda g: ["ranks of", g])
+    assert seg_mod._group_ranks(types.SimpleNamespace(cpu_group="cpu")) == [
+        "ranks of",
+        "cpu",
+    ]
+    assert seg_mod._group_ranks("pg") == ["ranks of", "pg"]
+    assert seg_mod._group_ranks(None) == ["ranks of", dist.group.WORLD]
 
 
 def test_segments_adopt_one_instance():
