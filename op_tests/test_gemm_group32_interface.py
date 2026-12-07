@@ -1068,46 +1068,72 @@ def test_preshuffled_scales_never_reach_a_provider(monkeypatch):
     reason="the preshuffled e8m0 GEMM runs on gfx950",
 )
 @pytest.mark.parametrize(
-    "m,n,k",
+    "m,n,k,waves,xcd",
     [
-        (1024, 9856, 6144),  # qkv, from 1024 rows
-        (3001, 9856, 6144),
-        (8192, 9856, 6144),
-        (8192, 6144, 2048),
-        (8192, 6144, 3072),
-        (2048, 6144, 12288),
-        (8192, 6144, 12288),
+        # MiniMax-M3's 8-wave rows: qkv from 1024 rows, then each K of its
+        # table (K is a compile argument of the kernel), at the row's variant.
+        (1024, 9856, 6144, 2, 8),
+        (3001, 9856, 6144, 1, 4),
+        (8192, 9856, 6144, 1, 4),
+        (8192, 6144, 2048, 2, 4),
+        (8192, 6144, 3072, 4, 4),
+        (2048, 6144, 12288, 2, 0),
+        (8192, 6144, 12288, 1, 4),
     ],
 )
-def test_the_8wave_kernel_it_names_reads_preshuffled_scales_bitwise(m, n, k):
-    """On MiniMax-M3's tuned table, at each K its 8-wave rows have (K is a
-    compile argument of the kernel): the public GEMM on `shuffle_scale` scales
-    gives the public GEMM's bytes on row-major ones. o_proj (6144 x 8192, bmm
-    and 4-wave rows) gets None."""
+def test_the_8wave_kernel_it_names_reads_preshuffled_scales_bitwise(
+    tmp_path, m, n, k, waves, xcd
+):
+    """The public GEMM on `shuffle_scale` scales gives its bytes on row-major
+    ones, through the 8-wave row the query names. The row is pinned in a tuned
+    CSV of its own, so a retune of the shipped table cannot fail this; a shape
+    with no row gets None."""
+    from aiter.aot.flydsl.common import override_env
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import make_mxfp8_8wave_kernel_name
     from aiter.ops.shuffle import shuffle_scale, shuffle_weight
     from aiter.utility import dtypes
 
-    name = gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k)
-    assert name is not None
-    assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, 6144, 8192) is None
-    g = torch.Generator(device="cuda").manual_seed(m)
-    x = (torch.randn(m, k, device="cuda", generator=g) * 2).to(dtypes.fp8)
-    w = (torch.randn(n, k, device="cuda", generator=g) * 2).to(dtypes.fp8)
-    xs = torch.randint(118, 136, (m, k // 32), dtype=torch.uint8, device="cuda")
-    ws = torch.randint(118, 136, (n, k // 32), dtype=torch.uint8, device="cuda")
-    wq = shuffle_weight(w, layout=(16, 16))
-    e8 = torch.float8_e8m0fnu
-    want = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
-        x, wq, xs.view(e8), ws.view(e8)
+    pinned = make_mxfp8_8wave_kernel_name(waves, xcd)
+    csv_path = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    csv_path.write_text(
+        "gfx,cu_num,M,N,K,w_scale_block,libtype,kernelId,kernelName\n"
+        f"gfx950,{gemm_op_a8w8.get_cu_num()},{m},{n},{k},1x32,flydsl,mxfp8,{pinned}\n"
     )
-    got = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
-        x,
-        wq,
-        shuffle_scale(xs.view(e8)).view(-1),
-        shuffle_scale(ws.view(e8)).view(-1),
-        scales_preshuffled=True,
+    caches = (
+        AITER_CONFIGS.get_config_file,
+        gemm_op_a8w8._load_mxscale_bpreshuffle_tuned,
+        gemm_op_a8w8._mxscale_bpreshuffle_tuned_nk,
+        gemm_op_a8w8.get_mxscale_bpreshuffle_config,
     )
-    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    for cache in caches:
+        cache.cache_clear()
+    try:
+        with override_env(
+            "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE", str(csv_path)
+        ):
+            assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k) == pinned
+            assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, 6144, 8192) is None
+            g = torch.Generator(device="cuda").manual_seed(m)
+            x = (torch.randn(m, k, device="cuda", generator=g) * 2).to(dtypes.fp8)
+            w = (torch.randn(n, k, device="cuda", generator=g) * 2).to(dtypes.fp8)
+            xs = torch.randint(118, 136, (m, k // 32), dtype=torch.uint8, device="cuda")
+            ws = torch.randint(118, 136, (n, k // 32), dtype=torch.uint8, device="cuda")
+            wq = shuffle_weight(w, layout=(16, 16))
+            e8 = torch.float8_e8m0fnu
+            want = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+                x, wq, xs.view(e8), ws.view(e8)
+            )
+            got = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+                x,
+                wq,
+                shuffle_scale(xs.view(e8)).view(-1),
+                shuffle_scale(ws.view(e8)).view(-1),
+                scales_preshuffled=True,
+            )
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    finally:
+        for cache in caches:
+            cache.cache_clear()
 
 
 @pytest.mark.skipif(
