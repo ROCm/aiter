@@ -838,6 +838,117 @@ def test_mxscale_bpreshuffle_mxfp8_8wave_tail_split(monkeypatch, n_split):
     _assert_matches(*_mxscale_gemm_vs_dequant(m, n, k, 32))
 
 
+def _8wave_query_row(case: str) -> dict | None:
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import make_mxfp8_8wave_kernel_name
+
+    eight = {"libtype": "flydsl", "kernelId": "mxfp8"}
+    eight["kernelName"] = make_mxfp8_8wave_kernel_name(1, 4)
+    mxpsh = {**eight, "kernelName": "flydsl_mxpsh_128x128x256_F8_F8_B16_w4_x0_sk1_pf"}
+    return {
+        "8wave": eight,
+        "past_32bit": eight,
+        "mxpsh": mxpsh,
+        "bmm": BMM_ROW,
+        "untuned": None,
+        "not_flydsl": {**eight, "libtype": "opus"},
+    }[case]
+
+
+_8WAVE_QUERY_CASES = ["8wave", "past_32bit", "mxpsh", "bmm", "untuned", "not_flydsl"]
+
+
+@pytest.mark.parametrize("case", _8WAVE_QUERY_CASES)
+def test_mxscale_bpreshuffle_8wave_kernel_names_only_the_8wave_row(monkeypatch, case):
+    """The 1x32 row's 8-wave kernel name; None for the rows that read the scales
+    row-major (mxpsh, bmm, none), past the 8-wave kernel's 32-bit indexing, and
+    for a row no FlyDSL kernel runs."""
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
+
+    row, asked = _8wave_query_row(case), []
+    monkeypatch.setattr(
+        gemm_op_a8w8,
+        "get_mxscale_bpreshuffle_config",
+        lambda m, n, k, b: asked.append((m, n, k, b)) or row,
+    )
+    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
+    got = gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(8192, 9856, 6144)
+    assert asked == [(8192, 9856, 6144, "1x32")]
+    assert got == (row["kernelName"] if case == "8wave" else None)
+
+
+@pytest.mark.parametrize("case", [c for c in _8WAVE_QUERY_CASES if c != "not_flydsl"])
+def test_the_8wave_query_names_the_kernel_the_dispatch_runs(monkeypatch, case):
+    """What `gemm_a8w8_blockscale_bpreshuffle` runs for a 1x32 GEMM is the
+    8-wave kernel exactly where the query names one, and that kernel."""
+    from aiter.ops.flydsl import batched_gemm_a8w8 as bmm
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
+    from aiter.ops.flydsl import mxscale_preshuffle_kernels as mxk
+
+    ran = []
+    row = _8wave_query_row(case)
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(bmm, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
+    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
+    monkeypatch.setattr(
+        mxk,
+        "run_gemm_a8w8_mxfp8_gfx950",
+        lambda x, w, xs, ws, y, name, block: ran.append(name) or y,
+    )
+    monkeypatch.setattr(
+        bmm,
+        "run_bmm_a8w8_mxfp8",
+        lambda *a, kernel_name=None, **kw: ran.append(("bmm", kernel_name)),
+    )
+    x, w, xs, ws = _mxscale_operands(w_rows=1, w_block=32)
+    gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(x, w, xs, ws)
+    (kernel,) = ran
+    eight = isinstance(kernel, str) and kernel.startswith(f"{w8.NAME_PREFIX}_")
+    (m, k), n = x.shape, w.shape[0]
+    assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k) == (
+        kernel if eight else None
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or gemm_op_a8w8.get_gfx() != "gfx950",
+    reason="the preshuffled e8m0 GEMM runs on gfx950",
+)
+@pytest.mark.parametrize("m", [1024, 3001, 8192])
+def test_the_8wave_kernel_it_names_reads_preshuffled_scales_bitwise(m):
+    """On MiniMax-M3's tuned table: qkv (9856 x 6144) runs the 8-wave kernel from
+    1024 rows, and that kernel on `shuffle_scale` scales gives the public
+    GEMM's bytes on row-major ones; o_proj (6144 x 8192, bmm and 4-wave rows)
+    gets None."""
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import run_gemm_a8w8_mxfp8_8wave
+    from aiter.ops.shuffle import shuffle_scale, shuffle_weight
+    from aiter.utility import dtypes
+
+    n, k = 9856, 6144
+    name = gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k)
+    assert name is not None
+    assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, 6144, 8192) is None
+    g = torch.Generator(device="cuda").manual_seed(m)
+    x = (torch.randn(m, k, device="cuda", generator=g) * 2).to(dtypes.fp8)
+    w = (torch.randn(n, k, device="cuda", generator=g) * 2).to(dtypes.fp8)
+    xs = torch.randint(118, 136, (m, k // 32), dtype=torch.uint8, device="cuda")
+    ws = torch.randint(118, 136, (n, k // 32), dtype=torch.uint8, device="cuda")
+    wq = shuffle_weight(w, layout=(16, 16))
+    e8 = torch.float8_e8m0fnu
+    want = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+        x, wq, xs.view(e8), ws.view(e8)
+    )
+    got = run_gemm_a8w8_mxfp8_8wave(
+        x,
+        wq,
+        shuffle_scale(xs.view(e8)).view(-1),
+        shuffle_scale(ws.view(e8)).view(-1),
+        torch.empty((m, n), dtype=torch.bfloat16, device="cuda"),
+        name,
+    )
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or gemm_op_a8w8.get_gfx() != "gfx1250",
     reason="gfx1250's group32 route",

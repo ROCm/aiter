@@ -1680,6 +1680,37 @@ def get_mxscale_bpreshuffle_config(m: int, n: int, k: int, w_scale_block: str):
 _BLOCKSCALE_X_BLOCK = 128
 
 
+def _mxfp8_8wave_row(config: dict | None) -> bool:
+    """Whether a tuned mxscale bpreshuffle row is a kernelId "mxfp8" row naming
+    gfx950's 8-wave kernel (not mxpsh or bmm)."""
+    if config is None or str(config["kernelId"]) != MXSCALE_MXFP8_KERNEL_ID:
+        return False
+    from .flydsl.gemm_a8w8_mxfp8_8wave import NAME_PREFIX
+
+    return str(config["kernelName"]).startswith(f"{NAME_PREFIX}_")
+
+
+def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
+    """The tuned kernel name ``gemm_a8w8_blockscale(..., isBpreshuffled=True)``
+    runs for a 1x32 E8M0 GEMM of these shapes with a bf16 output when that
+    kernel is gfx950's 8-wave mxfp8 GEMM, else None: a bmm or mxpsh row, no
+    tuned row, or an M x N x K past the 8-wave kernel's 32-bit indexing, all of
+    which read the scales row-major.
+
+    The 8-wave kernel also reads both scales pre-shuffled (1-D, the
+    ``shuffle_scale_w4`` layout over rows padded to 256), faster than
+    row-major. A caller that writes the activation scales itself can write that
+    layout for exactly the GEMMs this names, and run them with
+    ``run_gemm_a8w8_mxfp8_8wave(XQ, WQ, x_scale, w_scale, Y, kernel_name)``.
+    """
+    config = get_mxscale_bpreshuffle_config(m, n, k, "1x32")
+    if not _mxfp8_8wave_row(config) or config["libtype"] != "flydsl":
+        return None
+    from .flydsl.gemm_a8w8_mxfp8_8wave import fits_shape
+
+    return str(config["kernelName"]) if fits_shape(m, n, k) else None
+
+
 def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     """E8M0 block-scale GEMM on (16, 16)-preshuffled weights, scales raw (as
     quantized): a 128-wide x_scale has column-major bytes (blockscale), a
@@ -1731,14 +1762,12 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
             )
         # A padded-M lookup can select a kernel that does not support the original M.
         config = None
-    if config is not None and str(config["kernelId"]) == MXSCALE_MXFP8_KERNEL_ID:
-        from .flydsl.gemm_a8w8_mxfp8_8wave import NAME_PREFIX, fits_shape
+    if _mxfp8_8wave_row(config):
+        from .flydsl.gemm_a8w8_mxfp8_8wave import fits_shape
 
         # A padded-M lookup (any M above 8192 can take the 8192 row) can hand an
         # 8-wave row an M past its 32-bit bound: run bmm's heuristic, as untuned.
-        if str(config["kernelName"]).startswith(f"{NAME_PREFIX}_") and not fits_shape(
-            m, n, k
-        ):
+        if not fits_shape(m, n, k):
             config = None
     backend = None if config is None else str(config["kernelId"])
     if config is not None and (
