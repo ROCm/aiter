@@ -222,15 +222,23 @@ def test_gemm(
             ret["triton err"] = err_triton
             ret["triton/ck"] = avg_d / avg_b
 
-        # FlyDSL blockscale runs on gfx950 with FP32 scales, on shapes its tile fits.
+        # FlyDSL blockscale runs on gfx950 with FP32 scales, on shapes a tile fits:
+        # the 8-wave 256x256 kernel, and the 1-wave tiles for small and medium M
+        # (every fitting tile is checked, the fastest one is reported).
         if get_gfx() == "gfx950":
             from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
                 kernel_fits_shape,
-                kernelInstance,
+                kernels_list,
             )
 
-            flydsl_kernel = kernelInstance(ck_preshuffle)
-            if kernel_fits_shape(flydsl_kernel, m, n, k, get_gfx()):
+            best_1w = None
+            err_1w = 0.0
+            for flydsl_kernel in kernels_list.values():
+                if flydsl_kernel.preshuffle_b != ck_preshuffle or not (
+                    kernel_fits_shape(flydsl_kernel, m, n, k, get_gfx())
+                ):
+                    continue
+                tile = f"{16 * flydsl_kernel.rt}x{16 * flydsl_kernel.ni}"
                 f, avg_f = run_flydsl(
                     x,
                     gemm_weight,
@@ -240,12 +248,27 @@ def test_gemm(
                     ck_preshuffle,
                     dtype,
                 )
-                ret["flydsl us"] = avg_f
-                ret["flydsl TFLOPS"] = m * n * k * 2 / avg_f / 1e6
-                ret["flydsl TB/s"] = (x.nbytes + weight.nbytes) / avg_f / 1e6
-                ret["flydsl err"] = checkAllclose(
-                    a, f, msg="flydsl", catastrophic_check=True
+                err_f = checkAllclose(
+                    a,
+                    f,
+                    msg=f"flydsl {flydsl_kernel.waves}w {tile}",
+                    catastrophic_check=True,
                 )
+                if flydsl_kernel.waves == 8:
+                    ret["flydsl us"] = avg_f
+                    ret["flydsl TFLOPS"] = m * n * k * 2 / avg_f / 1e6
+                    ret["flydsl TB/s"] = (x.nbytes + weight.nbytes) / avg_f / 1e6
+                    ret["flydsl err"] = err_f
+                else:
+                    err_1w = max(err_1w, err_f)
+                    if best_1w is None or avg_f < best_1w[0]:
+                        best_1w = (avg_f, tile)
+            if best_1w is not None:
+                ret["flydsl 1w us"] = best_1w[0]
+                ret["flydsl 1w tile"] = best_1w[1]
+                ret["flydsl 1w TB/s"] = (x.nbytes + weight.nbytes) / best_1w[0] / 1e6
+                ret["flydsl 1w err"] = err_1w
+                ret["flydsl 1w/ck"] = best_1w[0] / avg_b
 
     return ret
 

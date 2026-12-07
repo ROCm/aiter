@@ -284,12 +284,13 @@ def gemm_a8w8_blockscale_flydsl(
             run_gemm_a8w8_blockscale,
         )
 
-        assert is_supported(XQ, WQ, Out, isBpreshuffled), (
+        kernel_name = str(config.get("kernelName", ""))
+        assert is_supported(XQ, WQ, Out, isBpreshuffled, kernel_name), (
             "Unsupported shape, dtype or device for FlyDSL blockscale: "
             f"XQ={tuple(XQ.shape)}/{XQ.dtype}/{XQ.device}, "
             f"WQ={tuple(WQ.shape)}/{WQ.dtype}/{WQ.device}, "
             f"Out={tuple(Out.shape)}/{Out.dtype}/{Out.device}, "
-            f"{isBpreshuffled=}"
+            f"{isBpreshuffled=}, {kernel_name=}"
         )
         return run_gemm_a8w8_blockscale(
             XQ,
@@ -297,7 +298,7 @@ def gemm_a8w8_blockscale_flydsl(
             x_scale,
             w_scale,
             Out,
-            str(config.get("kernelName", "")),
+            kernel_name,
             isBpreshuffled,
         )
     except ImportError as exc:
@@ -2285,7 +2286,7 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
                 w_scale=w_scale,
                 family="a8w8_blockscale_bpreshuffle",
             )
-        elif libtype == "flydsl" and kernelName.startswith("flydsl_blockscale_8w_"):
+        elif libtype == "flydsl" and kernelName.startswith("flydsl_blockscale_"):
             return gemm_a8w8_blockscale_flydsl(
                 XQ, WQ, x_scale, w_scale, Y, config, isBpreshuffled=True
             )
