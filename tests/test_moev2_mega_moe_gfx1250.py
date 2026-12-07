@@ -17,6 +17,10 @@ import inspect
 
 import pytest
 import torch
+from mori_stand_in import install_mori_stand_in
+
+install_mori_stand_in()
+
 from moe_dispatch.arch_sim import simulated_arch
 from moe_dispatch.differential import captured_logs, moev2_mode
 

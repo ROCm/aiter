@@ -19,9 +19,11 @@ from unittest import mock
 
 import pytest
 import torch
+from mori_stand_in import install_mori_stand_in
 
 pytest.importorskip("flydsl")
-pytest.importorskip("mori")
+HAS_MORI = install_mori_stand_in()
+requires_mori = pytest.mark.skipif(not HAS_MORI, reason="needs mori")
 
 import flydsl.expr as fx
 from moe_dispatch.differential import moev2_mode
@@ -1118,6 +1120,7 @@ def test_instance_need_counts_what_the_constructor_holds(dry_device, strided):
     assert seen["rank"] == 0 and seen["max_tok_per_rank"] == 1024
 
 
+@requires_mori
 @pytest.mark.skipif(
     not torch.cuda.is_available() or get_gfx() != "gfx950",
     reason="the constructor's dry run as on gfx950",
