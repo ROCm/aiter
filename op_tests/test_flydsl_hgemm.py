@@ -866,14 +866,16 @@ def test_hgemm_tuned_strides(m, n, k, dtype, layout):
 
 
 # K tails on the gfx950 full-tile kernel: (m, n, k, layout, split_k). No K is a
-# multiple of block_k=64; K-contiguous operands keep K % 8 == 0.
+# multiple of block_k=64; K-contiguous operands keep K % 8 == 0, and an
+# M-contiguous (transposed) A keeps M % 8 == 0, as the DMA requires.
 _K_TAIL = [
     (1536, 7168, 300, "tn", 1),  # KDA dW_g: A^T with K = chunk tokens
     (1536, 7168, 1000, "tn", 2),
     (512, 4096, 4104, "nt", 1),
     (256, 2048, 1000, "nn", 3),
     (100, 1024, 40, "nt", 1),  # K below one tile
-    (257, 640, 456, "tt", 2),
+    (264, 640, 456, "tt", 2),  # M and N not multiples of the tile
+    (257, 640, 456, "nt", 2),
 ]
 _K_TAIL_TILE = {
     "block_m": 128,
