@@ -57,15 +57,12 @@ def _abs_max_bits(words):
 
 
 def _store_scale_byte(s_base, s_row_off, kb, sbyte):
-    """E8M0 scale byte of K-block kb into the [R][KQ][4 b][4 j] h-scale layout (K step s
-    = kb // 4 = 4 * quad + j)."""
-    s = kb // fx.Int32(4)
-    b = kb % fx.Int32(4)
-    boff = (
-        s_row_off
-        + ((s // fx.Int32(4)) * fx.Int32(4) + b) * fx.Int32(4)
-        + s % fx.Int32(4)
-    )
+    """E8M0 scale byte of K-block kb into the [R][KQ][4 b][4 j] h-scale layout: kb =
+    16 * quad + 4 * j + b (K step 4 * quad + j) is byte [quad][b][j] of its row."""
+    # kb as the index (b, j, quad) of a layout onto the row's bytes; the outer extent
+    # enters no stride
+    row_bytes = fx.make_layout((4, 4, 1 << 24), (4, 1, 16))
+    boff = s_row_off + fx.get_scalar(fx.crd2idx(kb, row_bytes))
     buf_copy_store(ptr_buf_tensor(s_base, fx.Int8), boff, fx.Int8(sbyte), fx.Int8, 1)
 
 

@@ -519,7 +519,10 @@ def compile_mxfp6_moe_gemm(
                 # piece pairs on row bit 3 -> the
                 #   three ds_read_b64 of a fragment (32-lane phases) cover all 64 banks.
                 # fp8 (128-B rows): ds_read_b128 (16-lane phases): XOR by bits 1,2,3 of
-                # r
+                # r. The 16 lanes of a phase read rows r = 0..15 of a fragment, one
+                # piece j for all (2g + jj), two rows per 256-B bank row: f maps bits 1-3
+                # one-to-one onto 0..7, so the 16 reads hit 16 distinct 16-B bank groups
+                # for every j (2 without the swizzle: 8-way conflicts)
                 if const_expr(PPR == 6):
                     return j ^ ((rl >> fx.Int32(3)) & fx.Int32(1))
                 f = (
@@ -610,12 +613,15 @@ def compile_mxfp6_moe_gemm(
                 _at(_c_order(GY, NSA, 64), mb, wave % fx.Int32(NSA), lane)
             )
             a_src, sa_src = [], []  # filled by the prologue, after the B DMAs
+            # a B-scale DMA covers 64 // LPF fragments of LPF lanes: lane -> (fragment
+            # of the DMA, lane in it); the tile's fragments are [DMA][fragment]
+            LPF = 256 // SBP  # lanes per fragment
+            fl, li = _split(lane, 64 // LPF, LPF)
+            SB_FRAGS = _c_order(ISB_, 64 // LPF)
             sb_src = []
             for t in range_constexpr(ISBW):
-                tt = wave + fx.Int32(t * NW)
-                LPF = 256 // SBP  # lanes per fragment
-                f = tt * fx.Int32(64 // LPF) + lane // fx.Int32(LPF)
-                sb_src.append(_at(BS_GLOBAL, nfb + f, 0, lane % fx.Int32(LPF), 0))
+                f = _at(SB_FRAGS, wave + fx.Int32(t * NW), fl)
+                sb_src.append(_at(BS_GLOBAL, nfb + f, 0, li, 0))
 
             # ---- LDS read offsets (i64 units for fragments, i32 for scales): this
             # lane's coordinate in each region's layout, plus per-fragment constants
@@ -1177,9 +1183,7 @@ def compile_mxfp6_moe_gemm(
                     else _c_order(BM_, n_out // 32, 6)
                 )
                 for it in range_constexpr(BM_ * BPR // NT):
-                    u = tid + fx.Int32(it * NT)
-                    row = u // fx.Int32(BPR)
-                    cb = u % fx.Int32(BPR)
+                    row, cb = _split(tid + fx.Int32(it * NT), BM_, BPR)
                     words = []
                     for c in range_constexpr(4):
                         v = fx.Vector(
@@ -1194,14 +1198,16 @@ def compile_mxfp6_moe_gemm(
                         )
                         for k in range_constexpr(4):
                             words.append(fx.Int32(v[k]))
-                    kbv = nb * fx.Int32(BPR) + cb
+                    # the block's K-block in the h row: [n-tile][block]
+                    kbv = _at(_c_order(GX, BPR), nb, cb)
                     y_dw, y_dw_t = None, None
                     if const_expr(H_TILE_STEP):
-                        # tile-step-major: the 24-B block of K-block g = kbv % 4 as a
-                        # 16-B head at 16g, an 8-B tail at 64 + 8g
-                        rs = _at(H_TILE, kbv // fx.Int32(4), row, 0)
-                        y_dw = rs + (kbv % fx.Int32(4)) * fx.Int32(4)
-                        y_dw_t = rs + fx.Int32(16) + (kbv % fx.Int32(4)) * fx.Int32(2)
+                        # tile-step-major: K-block kbv = [K step][kg] puts its 24 B in its
+                        # step's row as a 16-B head at 16kg and an 8-B tail at 64 + 8kg
+                        ks, kg = _split(kbv, n_out // 128, 4)
+                        rs = _at(H_TILE, ks, row, 0)
+                        y_dw = rs + _at(fx.make_layout((4,), (4,)), kg)
+                        y_dw_t = rs + fx.Int32(16) + _at(fx.make_layout((4,), (2,)), kg)
                     elif const_expr(abits == 6):
                         # row-major h (h_layout "rows"): the block's 24 B are contiguous
                         # in its row
@@ -1239,26 +1245,19 @@ def compile_mxfp6_moe_gemm(
                 )
                 ct = ptr_buf_tensor(c_tile_base, fx.Int32, unit_elems=4, unit_stride=1)
                 CPR = BNO // 8  # 16-B chunks per row
+                # dwords of the staged tile [row][chunk] and of the C rows [row][n-tile]
+                # [chunk]
+                STAGED_C = fx.make_layout((BM_, CPR), (OSTR // 4, 4))
+                C_ROWS = fx.make_layout((BM_, GX, CPR), (n_out // 2, BNO // 2, 4))
                 for it in range_constexpr(BM_ * CPR // NT):
-                    c = tid + fx.Int32(it * NT)
-                    row = c // fx.Int32(CPR)
-                    cc = c % fx.Int32(CPR)
+                    row, cc = _split(tid + fx.Int32(it * NT), BM_, CPR)
                     v = fx.ptr_load(
-                        fx.add_offset(
-                            l32,
-                            _at(
-                                fx.make_layout((BM_, CPR, 4), (OSTR // 4, 4, 1)),
-                                row,
-                                cc,
-                                0,
-                            ),
-                        ),
+                        fx.add_offset(l32, _at(STAGED_C, row, cc)),
                         result_type=T.vec(4, T.i32),
                     )
                     buf_copy_store(
                         ct,
-                        (row * fx.Int32(n_out) + nb * fx.Int32(BNO) + cc * fx.Int32(8))
-                        // fx.Int32(2),
+                        _at(C_ROWS, row, nb, cc),
                         v,
                         fx.Int32,
                         4,
