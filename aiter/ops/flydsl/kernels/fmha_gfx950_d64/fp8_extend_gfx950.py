@@ -209,6 +209,11 @@ def _launcher(
         bt_s0: fx.Int32,
         q_s0: fx.Int32,
         o_s0: fx.Int32,
+        ws: fx.Tensor,
+        cnt: fx.Tensor,
+        nsw: fx.Int32,
+        nsplit: fx.Int32,
+        split_tiles: fx.Int32,
     ):
         pid = fx.block_idx.x
         tid = fx.thread_idx.x
@@ -216,9 +221,15 @@ def _launcher(
         lane = tid % 64
         col = lane % 32
         hl = lane // 32
-        h = pid % hk
-        # longest blocks (last of a request) first
+        # Grid: the q-blocks, longest first, then nsw split-KV slots (request,
+        # split, KV head) of decode rows. Splits are at most split_tiles long, so
+        # they fill in behind long extend blocks instead of delaying them.
+        nqs = nqb * hk
+        in_split = pid >= nqs
+        ps = in_split.select(pid - nqs, fx.Int32(0))
+        h = in_split.select(ps, pid) % hk
         qb = nqb - 1 - pid // hk
+        ksp = (ps // hk) % nsplit
 
         cu_r = buffer_ops.create_buffer_resource(cuq, max_size=True)
         sl_r = buffer_ops.create_buffer_resource(seqlens, max_size=True)
@@ -226,6 +237,7 @@ def _launcher(
         sc_r = [
             buffer_ops.create_buffer_resource(x, max_size=True) for x in (qd, kd, vd)
         ]
+        ws_r = buffer_ops.create_buffer_resource(ws, max_size=True)
 
         def sload(r, i):
             return fx.Int32(
@@ -243,9 +255,15 @@ def _launcher(
             hi = (go & (val > qb)).select(mid, hi)
         seq = lo - 1
         seq = (seq > 0).select(seq, fx.Int32(0))
+        seq = in_split.select(ps // hk // nsplit, seq)
         q_start = sload(cu_r, seq)
         q_len = sload(cu_r, seq + 1) - q_start
-        local = qb - (q_start // BQ + seq)
+        local = in_split.select(fx.Int32(0), qb - (q_start // BQ + seq))
+        # A slot not serving its row (a split slot of a non-decode row, or the
+        # q-block of a decode row when the split slots take it) runs as a q-block
+        # past the row's end: no tiles, stores out of bounds.
+        skip = in_split.select(q_len != 1, (q_len == 1) & (nsw > 0))
+        local = skip.select(fx.Int32(1 << 20), local)
         valid = (local * BQ < q_len) & (local >= 0)
         # Decode row (one query token): all 4 waves take wave 0's columns and split
         # every key tile four ways (32 keys each); the partial softmax states are
@@ -256,6 +274,17 @@ def _launcher(
         q_scale, k_descale, v_descale = [
             arith.bitcast(T.f32, _to_raw(sload(r, 0))) for r in sc_r
         ]
+        # Non-empty splits of the row (the arrival count), from its tile range
+        # [tw0, cdiv(seq_len, TILE)); slots past it, and skipped slots, do nothing.
+        tw0 = fx.Int32(0)
+        if fx.const_expr(window):
+            tw0 = ctx - (window - 1)
+            tw0 = (tw0 > 0).select(tw0, fx.Int32(0)) // TILE
+        nsr = ((seq_len + TILE - 1) // TILE - tw0 + split_tiles - 1) // split_tiles
+        nsr = (nsr > 1).select(nsr, fx.Int32(1))
+        nsr = in_split.select(nsr, fx.Int32(1))
+        nsr = skip.select(fx.Int32(0), nsr)
+        live = ksp < nsr
 
         # Each mode traces its own copy of everything below: a shared prologue (Q
         # fragments, addresses) stays live across both paths and costs the prefill
@@ -286,6 +315,15 @@ def _launcher(
             else:
                 t0 = fx.Int32(0)
                 lo_full = fx.Int32(0)
+            ns = nsr
+            if fx.const_expr(dec_mode):
+                # split ksp takes tiles [t0 + ksp sp, + sp) of the row (t0 == tw0)
+                s_lo = t0 + ksp * split_tiles
+                s_hi = (s_lo + split_tiles < n_tiles).select(
+                    s_lo + split_tiles, n_tiles
+                )
+                t0 = in_split.select(s_lo, t0)
+                n_tiles = in_split.select(s_hi, n_tiles)
             bt_row = seq * bt_s0
             s127 = _i32c(127)  # E8M0 2^0
 
@@ -869,6 +907,99 @@ def _launcher(
                     lptr + fx.Int64(((slot * NE + e) * 64 + lane) * 4)
                 )
 
+            def split_merge(m_t, l_t, o_t, ns):
+                # Publish this split's (m, l, O) for the row, then the last split to
+                # arrive merges all of them and re-arms the row's counter at 0.
+                row = seq * hk + h
+                rec_off = (row * nsplit + ksp) * (NE * 64) + lane
+                pvals = [m_t, l_t] + [
+                    _to_raw(_vec(o_t[dt], 16)[r])
+                    for dt in range(NDT)
+                    for r in range(16)
+                ]
+                for e in range_constexpr(NE):
+                    buffer_ops.buffer_store(pvals[e], ws_r, rec_off + e * 64)
+                cptr = fx.inttoptr(
+                    fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
+                    buf_base_i64(cnt) + fx.Int64(row) * fx.Int64(4),
+                )
+                # release: the partial stores reach the device-coherent level first
+                fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope="agent")
+                old = fx.atomic_add(
+                    cptr,
+                    (lane == 0).select(fx.Int32(1), fx.Int32(0)),
+                    syncscope="agent",
+                )
+                old = _uniform(old)
+                if old == ns - 1:
+                    fx.memory_fence(
+                        ordering=fx.AtomicOrdering.Acquire, syncscope="agent"
+                    )
+                    r_base = row * nsplit * (NE * 64) + lane
+                    init_m = [
+                        _to_raw(
+                            fx.Vector.from_elements(
+                                [fx.Float32(1.0e30), fx.Float32(0.0)], fx.Float32
+                            )
+                        )
+                    ] + [zero16] * NDT
+                    for jj, mst in range(0, ns, 1, init=init_m):  # type: ignore[call-overload]
+                        j = fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
+                        roff = r_base + j * (NE * 64)
+                        rv = [
+                            buffer_ops.buffer_load(
+                                ws_r, roff + e * 64, vec_width=1, dtype=T.f32
+                            )
+                            for e in range_constexpr(NE)
+                        ]
+                        ml = _vec(mst[0], 2)
+                        m_a = _to_raw(ml[0])
+                        m_n = arith.minimumf(m_a, rv[0])
+                        fa = fx.rocdl.exp2(
+                            T.f32, arith.mulf(arith.subf(m_n, m_a), _f32(1.0 / cpo))
+                        )
+                        fb = fx.rocdl.exp2(
+                            T.f32, arith.mulf(arith.subf(m_n, rv[0]), _f32(1.0 / cpo))
+                        )
+                        l_n = arith.addf(
+                            arith.mulf(_to_raw(ml[1]), fa), arith.mulf(rv[1], fb)
+                        )
+                        nst = [
+                            _to_raw(
+                                fx.Vector.from_elements(
+                                    [fx.Float32(m_n), fx.Float32(l_n)], fx.Float32
+                                )
+                            )
+                        ]
+                        for dt in range_constexpr(NDT):
+                            ov = _vec(mst[1 + dt], 16)
+                            nst.append(
+                                _to_raw(
+                                    fx.Vector.from_elements(
+                                        [
+                                            fx.Float32(
+                                                arith.addf(
+                                                    arith.mulf(_to_raw(ov[r]), fa),
+                                                    arith.mulf(rv[2 + 16 * dt + r], fb),
+                                                )
+                                            )
+                                            for r in range(16)
+                                        ],
+                                        fx.Float32,
+                                    )
+                                )
+                            )
+                        fin_m = yield nst
+                    l_f = _to_raw(_vec(fin_m[0], 2)[1])
+                    store_out(list(fin_m[1 : 1 + NDT]), arith.divf(v_descale, l_f))
+                    # re-arm for the next call; every split has arrived, so no race
+                    fx.generic_store(
+                        cptr,
+                        fx.Int32(0),
+                        memory_order=fx.AtomicOrdering.Monotonic,
+                        syncscope="agent",
+                    )
+
             if fx.const_expr(dec_mode):
                 fin_d = run_tiles(True)
                 o_d = list(fin_d[0:NDT])
@@ -929,7 +1060,10 @@ def _launcher(
                                 )
                             elems.append(fx.Float32(acc_e))
                         o_t.append(_to_raw(fx.Vector.from_elements(elems, fx.Float32)))
-                    store_out(o_t, arith.divf(v_descale, l_t))
+                    if ns == 1:
+                        store_out(o_t, arith.divf(v_descale, l_t))
+                    if ns > 1:
+                        split_merge(m_lo, l_t, o_t, ns)
             else:
                 fin_p = run_tiles(False)
                 lsum = _vec(fin_p[NDT + 2], 2)
@@ -940,10 +1074,11 @@ def _launcher(
                     ),
                 )
 
-        if dec:
-            body(True)
-        else:
-            body(False)
+        if live:
+            if dec:
+                body(True)
+            else:
+                body(False)
 
     @flyc.jit
     def launch(
@@ -962,6 +1097,11 @@ def _launcher(
         bt_s0: fx.Int32,
         q_s0: fx.Int32,
         o_s0: fx.Int32,
+        ws: fx.Tensor,
+        cnt: fx.Tensor,
+        nsw: fx.Int32,
+        nsplit: fx.Int32,
+        split_tiles: fx.Int32,
         grid: fx.Int32,
         stream: fx.Stream,
     ):
@@ -981,10 +1121,53 @@ def _launcher(
             bt_s0,
             q_s0,
             o_s0,
+            ws,
+            cnt,
+            nsw,
+            nsplit,
+            split_tiles,
             value_attrs={"rocdl.waves_per_eu": waves_per_eu},
         ).launch(grid=(fx.Int64(grid), 1, 1), block=(NW * 64, 1, 1), stream=stream)
 
     return launch
+
+
+# Split-KV of decode rows: every request gets the same number of split slots per KV
+# head, each covering a fixed run of tiles; rows shorter than the run use fewer.
+SPLIT_MIN_TILES = 32  # shortest split (4096 keys): amortises the merge
+SPLIT_MAX = 16  # most splits per row
+_split_bufs: dict = {}
+
+
+def split_policy(max_seqlen_k: int, window: int = 0):
+    """(splits per row, tiles per split) from the host-known longest context; a
+    window bounds the keys a decode row reads."""
+    tiles = -(-max(int(max_seqlen_k), 1) // TILE)
+    if window > 0:
+        tiles = min(tiles, -(-window // TILE) + 1)
+    sp = max(SPLIT_MIN_TILES, -(-tiles // SPLIT_MAX))
+    return -(-tiles // sp), sp
+
+
+def _split_buffers(device, n_rows, n_words):
+    """Per-device workspace and zero-initialised arrival counters, grown on demand.
+    The kernel re-arms each counter it uses, so they stay zero between calls;
+    superseded buffers are kept alive for graphs that captured them."""
+    import torch
+
+    key = device
+    ent = _split_bufs.get(key)
+    if ent is None or ent[0].numel() < n_rows or ent[1].numel() < n_words:
+        old = [] if ent is None else ent[2] + [ent[0], ent[1]]
+        rows = max(n_rows, 0 if ent is None else ent[0].numel())
+        words = max(n_words, 0 if ent is None else ent[1].numel())
+        ent = (
+            torch.zeros(max(rows, 1), dtype=torch.int32, device=device),
+            torch.empty(max(words, 1), dtype=torch.float32, device=device),
+            old,
+        )
+        _split_bufs[key] = ent
+    return ent[0], ent[1]
 
 
 def fp8_extend_attention(
@@ -1003,6 +1186,7 @@ def fp8_extend_attention(
     bias: float = 0.0,
     exp_free: bool = False,
     q_is_fp8: bool = False,
+    max_seqlen_k: int = 0,
 ) -> None:
     """Causal extend attention: `out [tokens, gqa * kv_heads, head_size]` (BF16) over
     the paged FP8 cache (`k_cache` / `v_cache` `[pages, page, kv_heads, head_size]`
@@ -1013,7 +1197,9 @@ def fp8_extend_attention(
     `v_scale` are one-element float32 tensors; `window` > 0 limits each query to its
     last `window` keys. P at the running maximum is 2^bias (bias <= log2(448), or
     <= 8.75 for exp_free codes). int32 metadata.
-    `q_is_fp8`: `q` is FP8 e4m3 and `q_scale` is its descale (true q = q * q_scale)."""
+    `q_is_fp8`: `q` is FP8 e4m3 and `q_scale` is its descale (true q = q * q_scale).
+    `max_seqlen_k` > 0 (an upper bound on `seq_lens`) enables split-KV of
+    single-token rows across workgroups, merged in-kernel."""
     import torch
 
     assert 0.0 <= bias <= (MAX_CODE_BIAS if exp_free else LOG2_448)
@@ -1023,6 +1209,15 @@ def fp8_extend_attention(
     bs = seq_lens.numel()
     gqa = q.shape[1] // hk
     nqb = n // (NW * 32 // gqa) + bs
+    nsplit, split_tiles = (
+        split_policy(max_seqlen_k, window) if max_seqlen_k > 0 else (1, 1)
+    )
+    # one request and several tokens: no single-token row
+    if nsplit < 2 or (bs == 1 and n > 1):
+        nsplit = 1
+    nsw = bs * hk * nsplit if nsplit > 1 else 0
+    ne = 2 + 16 * (q.shape[2] // 32)
+    cnt, ws = _split_buffers(q.device, bs * hk, nsw * ne * 64)
     _run_compiled(
         _launcher(
             hk,
@@ -1054,6 +1249,11 @@ def fp8_extend_attention(
         int(block_table.stride(0)),
         int(q.stride(0)) * q.element_size(),
         int(out.stride(0)),
-        int(nqb * hk),
+        ws,
+        cnt,
+        int(nsw),
+        int(nsplit),
+        int(split_tiles),
+        int(nsw + nqb * hk),
         fx.Stream(torch.cuda.current_stream(q.device).cuda_stream),
     )

@@ -27,6 +27,7 @@ def extend(
     sliding_window: int,
     exp_free: bool = False,
     q_descale=None,
+    max_seqlen_k: int = 0,
 ) -> None:
     """Causal attention of each request's new tokens (BF16 `query`
     `[tokens, heads, head_size]`) over its `seq_lens` cached tokens; writes BF16
@@ -76,4 +77,5 @@ def extend(
         bias=P_MAX_LOG2,
         exp_free=exp_free,
         q_is_fp8=q_descale is not None,
+        max_seqlen_k=int(max_seqlen_k),
     )
