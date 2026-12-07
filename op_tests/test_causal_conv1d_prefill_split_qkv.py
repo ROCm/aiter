@@ -746,7 +746,9 @@ def test_gdn_prefill_front_pad_slot(with_is):
 def test_gdn_prefill_front_flag_dtypes(monkeypatch):
     """has_initial_state as bool or uint8 is read as bytes (no conversion launch);
     int32 and int64 give the same result, and so does a byte view at an odd address.
-    More chunks than the grid allows are rejected."""
+    The mixed flags (hi[1] False) also match the reference, so a kernel that reuses
+    one sequence's flag for another fails. More chunks than the grid allows are
+    rejected."""
     from aiter.ops.flydsl import gdn_prefill
     from aiter.ops.flydsl.gdn_prefill import flydsl_gdn_prefill_front
 
@@ -769,6 +771,16 @@ def test_gdn_prefill_front_flag_dtypes(monkeypatch):
             qkvz, w, cs_work, ci, flag, qsl, 8, 24, qkvz_layout="flat"
         )
         outs[name] = (q, k, v, cs_work)
+    ref = gdn_front_reference(qkvz, w, cs, qsl, ci, hi, 8, 24)
+    for name, got, want in zip(("q", "k", "v", "conv_state"), outs["int32"], ref):
+        err = checkAllclose(
+            want.to(dtypes.fp32),
+            got.to(dtypes.fp32),
+            rtol=1e-2,
+            atol=1e-3,
+            msg=f"gdn front {name} with mixed has_initial_state",
+        )
+        assert err == 0, f"gdn front {name} with mixed flags: mismatch ratio {err}"
     for name, got in outs.items():
         for a, b in zip(outs["int32"], got):
             assert torch.equal(a, b), f"has_initial_state as {name} differs"
