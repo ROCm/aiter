@@ -213,6 +213,18 @@ def swiglu_limit_tag(swiglu_limit):
     return f"swiglu_limit={float(swiglu_limit):g}" if swiglu_limit else ""
 
 
+FLYDSL_FALLBACK_TAG = "flydsl_fallback"
+
+
+def flydsl_fallback_tag(tag=""):
+    """`_tag` of a tuned row that a FlyDSL row replaced and keeps next to it in
+    its table: `flydsl_fallback`, which the runtime's table reads, the AOT
+    prebuild and the tuner skip; in a table whose rows carry a tag of their own
+    (the swiglu_limit table) that tag and `;flydsl_fallback`, so the replaced
+    rows of one limit stay apart from another's."""
+    return f"{tag};{FLYDSL_FALLBACK_TAG}" if tag else FLYDSL_FALLBACK_TAG
+
+
 _MOE_A8W4_BYPASS_QUANT = os.environ.get("AITER_MOE_A8W4_BYPASS_QUANT", "0") == "1"
 # Internal benchmark/test hook (not a public switch): set True to force the
 # generic sort+quant path so base-vs-head latency can be measured from one
@@ -3207,6 +3219,27 @@ def get_2stage_cfgs(
             logger.info(
                 f"[fused_moe] no row for {keys} with {limit_tag}; using default config"
             )
+
+    def _replaced_ck_row():
+        """The tuned CK two-stage row that the row of this call replaced, kept
+        in the row's table under flydsl_fallback_tag (at the row's tier), or
+        None when the table keeps none."""
+        from_limit_table = cfg_tables is not active_cfg_2stages
+        table_file = limit_tune_file if from_limit_table else tune_file
+        tag = flydsl_fallback_tag(limit_tag if from_limit_table else "")
+        replaced_tables = cfg_2stages_by_limit_tag.get((table_file, tag))
+        if replaced_tables is None:
+            replaced_tables = get_cfg_2stages(table_file, tag=tag)
+            cfg_2stages_by_limit_tag[(table_file, tag)] = replaced_tables
+        row, tier = _lookup_cfg(replaced_tables)
+        if (
+            row is None
+            or tier != cfg_tier
+            or not str(row.get("kernelName1", "")).startswith("moe_ck2stages")
+        ):
+            return None
+        return dict(row)
+
     if config_file is None and not limit_tag and _flydsl_stage2_fp8_enabled():
         # Rows that are fastest when stage 2 writes FP8 route rows, e.g. a
         # FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
@@ -3621,7 +3654,9 @@ def get_2stage_cfgs(
         )
 
         blockscale_prefill_row = row_config(cfg_name1).use_prefill
-        blockscale_ck_cfg = _gfx942_blockscale_ck_cfg(
+        # The CK row this row replaced when its table keeps it (the cu_num=304
+        # rows), else the CK pair these shapes were tuned to (the 80-CU rows).
+        blockscale_ck_cfg = _replaced_ck_row() or _gfx942_blockscale_ck_cfg(
             cfg, model_dim, inter_dim, activation, doweight_stage1
         )
         if (
