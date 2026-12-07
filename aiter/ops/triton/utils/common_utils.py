@@ -36,6 +36,48 @@ def switch_to_contiguous_if_needed(x: torch.Tensor) -> torch.Tensor:
     return x.contiguous()
 
 
+def prepare_smoothquant_xscale(
+    xscale: torch.Tensor, n_cols: int, name: str = "xscale"
+) -> torch.Tensor:
+    """Return `xscale` as a contiguous vector of `n_cols` elements.
+
+    The SmoothQuant kernels load the per-channel scale with unit stride. A
+    scalar (one element) is expanded to `n_cols` elements and a strided view is
+    copied. Any other element count raises `ValueError` instead of letting the
+    kernel read past the tensor.
+    """
+    numel = xscale.numel()
+    if numel == 1 and n_cols != 1:
+        return xscale.reshape(1).expand(n_cols).contiguous()
+    if numel != n_cols:
+        raise ValueError(
+            f"{name} must have 1 or {n_cols} elements, got shape "
+            f"{tuple(xscale.shape)} ({numel} elements)."
+        )
+    return xscale.reshape(-1).contiguous()
+
+
+def get_row_scale_stride(
+    yscale: torch.Tensor, n_rows: int, name: str = "yscale"
+) -> int:
+    """Check an output per-row scale and return the stride between its rows.
+
+    `yscale` is `(n_rows,)` or `(n_rows, 1)`. A strided view such as `buf[:, 0]`
+    is fine because the kernels store at `row * stride`. Any other shape raises
+    `ValueError` instead of letting the kernel write outside the tensor.
+    """
+    if yscale.ndim not in (1, 2) or (yscale.ndim == 2 and yscale.shape[1] != 1):
+        raise ValueError(
+            f"{name} must have shape ({n_rows},) or ({n_rows}, 1), got "
+            f"{tuple(yscale.shape)}."
+        )
+    if yscale.shape[0] != n_rows:
+        raise ValueError(
+            f"{name} must have {n_rows} rows, got shape {tuple(yscale.shape)}."
+        )
+    return yscale.stride(0)
+
+
 def max_addressable_bytes(t: torch.Tensor) -> int:
     span = 1
     for size, stride in zip(t.shape, t.stride()):

@@ -374,3 +374,116 @@ def test_layernorm_fused_add_dynamicquant(M, N, dtype_str, scale_dtype_str, eps=
     torch.testing.assert_close(y_triton, y_torch, atol=1, rtol=0)
     torch.testing.assert_close(res_triton, res_torch, atol=atol, rtol=rtol)
     torch.testing.assert_close(y_scale_triton, y_scale_torch, atol=1e-3, rtol=1e-3)
+
+
+def _quant_call(variant, x, residual, x_scale, y_scale, weight, bias, eps=1e-5):
+    output = torch.empty(x.shape, dtype=torch.int8, device="cuda")
+    residual_out = torch.empty_like(x)
+    if variant == "smoothquant":
+        layernorm2d_fwd_with_smoothquant(output, x, x_scale, y_scale, weight, bias, eps)
+    elif variant == "dynamicquant":
+        layernorm2d_fwd_with_dynamicquant(output, x, y_scale, weight, bias, eps)
+    elif variant == "add_smoothquant":
+        layernorm2d_fwd_with_add_smoothquant(
+            output, x, residual, residual_out, x_scale, y_scale, weight, bias, eps
+        )
+    else:
+        layernorm2d_fwd_with_add_dynamicquant(
+            output, x, residual, residual_out, y_scale, weight, bias, eps
+        )
+    return output
+
+
+_QUANT_VARIANTS = ["smoothquant", "dynamicquant", "add_smoothquant", "add_dynamicquant"]
+_SMOOTH_VARIANTS = ["smoothquant", "add_smoothquant"]
+# 256 fits in one block. 40000 is wider than the largest block for bf16, so the
+# kernel loops over several blocks.
+_QUANT_SHAPES = [(4, 256), (3, 40000)]
+_SENTINEL = 1e4
+
+
+def _quant_inputs(M, N):
+    torch.manual_seed(0)
+    x = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+    residual = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(N, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(N, dtype=torch.bfloat16, device="cuda")
+    return x, residual, weight, bias
+
+
+@pytest.mark.parametrize("M, N", _QUANT_SHAPES)
+@pytest.mark.parametrize("variant", _SMOOTH_VARIANTS)
+@pytest.mark.parametrize("layout", ["strided_view", "scalar", "row_vector"])
+def test_layernorm_smoothquant_x_scale_layouts(M, N, variant, layout):
+    x, residual, weight, bias = _quant_inputs(M, N)
+    # The values next to a strided or scalar scale are large, so a kernel that
+    # reads them gives a yscale that is off by orders of magnitude.
+    buf = torch.full((N, 2), _SENTINEL, dtype=torch.float32, device="cuda")
+    buf[:, 0] = torch.rand(N, dtype=torch.float32, device="cuda") + 0.5
+    if layout == "strided_view":
+        x_scale = buf[:, 0]
+        x_scale_ref = x_scale.contiguous()
+    elif layout == "scalar":
+        flat = torch.full((N * 2,), _SENTINEL, dtype=torch.float32, device="cuda")
+        flat[0] = 0.75
+        x_scale = flat[:1]
+        x_scale_ref = torch.full((N,), 0.75, dtype=torch.float32, device="cuda")
+    else:
+        x_scale_ref = buf[:, 0].contiguous()
+        x_scale = x_scale_ref.reshape(1, N)
+
+    y_scale_ref = torch.empty(M, dtype=torch.float32, device="cuda")
+    y_scale = torch.empty(M, dtype=torch.float32, device="cuda")
+    out_ref = _quant_call(variant, x, residual, x_scale_ref, y_scale_ref, weight, bias)
+    out = _quant_call(variant, x, residual, x_scale, y_scale, weight, bias)
+
+    torch.testing.assert_close(y_scale, y_scale_ref, atol=0, rtol=0)
+    torch.testing.assert_close(out, out_ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("M, N", _QUANT_SHAPES)
+@pytest.mark.parametrize("variant", _QUANT_VARIANTS)
+@pytest.mark.parametrize("layout", ["flat", "column", "strided_view"])
+def test_layernorm_quant_y_scale_layouts(M, N, variant, layout):
+    x, residual, weight, bias = _quant_inputs(M, N)
+    x_scale = torch.rand(N, dtype=torch.float32, device="cuda") + 0.5
+
+    y_scale_ref = torch.empty(M, dtype=torch.float32, device="cuda")
+    out_ref = _quant_call(variant, x, residual, x_scale, y_scale_ref, weight, bias)
+
+    # A (M, 2) buffer whose second column must not be touched.
+    buf = torch.zeros((M, 2), dtype=torch.float32, device="cuda")
+    if layout == "flat":
+        y_scale = torch.empty(M, dtype=torch.float32, device="cuda")
+    elif layout == "column":
+        y_scale = torch.empty((M, 1), dtype=torch.float32, device="cuda")
+    else:
+        y_scale = buf[:, 0]
+    out = _quant_call(variant, x, residual, x_scale, y_scale, weight, bias)
+
+    torch.testing.assert_close(y_scale.reshape(M), y_scale_ref, atol=0, rtol=0)
+    torch.testing.assert_close(out, out_ref, atol=0, rtol=0)
+    if layout == "strided_view":
+        assert torch.count_nonzero(buf[:, 1]) == 0
+
+
+@pytest.mark.parametrize("variant", _QUANT_VARIANTS)
+def test_layernorm_quant_y_scale_bad_shape_raises(variant):
+    M, N = 4, 256
+    x, residual, weight, bias = _quant_inputs(M, N)
+    x_scale = torch.ones(N, dtype=torch.float32, device="cuda")
+    for shape in [(M - 1,), (M + 1,), (M, 2), (1, M), (M, 1, 1)]:
+        y_scale = torch.empty(shape, dtype=torch.float32, device="cuda")
+        with pytest.raises(ValueError, match="yscale"):
+            _quant_call(variant, x, residual, x_scale, y_scale, weight, bias)
+
+
+@pytest.mark.parametrize("variant", _SMOOTH_VARIANTS)
+@pytest.mark.parametrize("n_scale", [2, 255, 257, 512])
+def test_layernorm_smoothquant_x_scale_bad_length_raises(variant, n_scale):
+    M, N = 4, 256
+    x, residual, weight, bias = _quant_inputs(M, N)
+    x_scale = torch.ones(n_scale, dtype=torch.float32, device="cuda")
+    y_scale = torch.empty(M, dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match="xscale"):
+        _quant_call(variant, x, residual, x_scale, y_scale, weight, bias)
