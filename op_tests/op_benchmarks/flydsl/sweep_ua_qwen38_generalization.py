@@ -453,7 +453,8 @@ def _fake_case(torch, ql, kl, hq, hkv, d, page):
     fp8, bf, f32, i32 = torch.float8_e4m3fn, torch.bfloat16, torch.float32, torch.int32
     return {
         "q": e(sum(ql), hq, d, dt=fp8),
-        "kv": e(n_pages, hkv, page, 2 * d, dt=fp8),
+        # Same strides as bench.make_case; Hkv == 1 changes the head stride the kernel specializes on.
+        "kv": e(n_pages, page, hkv, 2 * d, dt=fp8).transpose(1, 2).contiguous(),
         "out": e(sum(ql), hq, d, dt=bf),
         "cu_seqlens_q": e(len(ql) + 1, dt=i32),
         "seqused_k": e(len(kl), dt=i32),
