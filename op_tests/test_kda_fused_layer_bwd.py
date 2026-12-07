@@ -1334,7 +1334,11 @@ def test_kda_save_fwd_intermediates_plumbing():
                     L.set_kda_fusions(save_fwd=mode)
                     got.clear()
                     xs = x.clone().requires_grad_(True)
-                    y = L.kda_layer_fwd(xs, w, H, backend="fused", cu_seqlens=cu)
+                    # bf16 GEMMs: this checks the hand-off, not quantization (under
+                    # mxfp8 the two paths flip MXFP8 roundings apart)
+                    y = L.kda_layer_fwd(
+                        xs, w, H, backend="fused", cu_seqlens=cu, gemm_precision="bf16"
+                    )
                     y.backward(dy)
                     outs[mode] = [y.detach(), xs.grad]
                     used = dict(L.LAST_PIECES)
