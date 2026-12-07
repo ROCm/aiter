@@ -361,8 +361,15 @@ class Segment:
         """For a stateful segment: what `prepare` allocates, per rank."""
         return MemoryNeed()
 
+    def check_context(self, ctx) -> None:
+        """For a stateful segment: raise if it cannot serve `ctx`. The engine checks
+        every stateful segment on every rank before any prepares, and in EP/TP a refusal
+        on one rank raises on all of them, so no rank enters a collective `prepare` its
+        peers refused."""
+
     def prepare(self, ctx) -> None:
-        """For a stateful segment: compile and allocate (`ctx`: `engine.EngineContext`)."""
+        """For a stateful segment: compile and allocate (`ctx`: `engine.EngineContext`,
+        which `check_context` accepted)."""
 
     def health(self) -> str | None:
         return None

@@ -142,6 +142,13 @@ def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale, device=None)
     )
 
 
+def _mori_pe() -> tuple:
+    """MORI's `(PE, number of PEs)` in this process."""
+    import mori.shmem as ms
+
+    return ms.shmem_mype(), ms.shmem_npes()
+
+
 def _device_index(ctx) -> int:
     """The CUDA device the engine runs on: `ctx.device`, else the current one. The
     group's rank need not be it (e.g. a group over GPUs 4 to 7)."""
@@ -243,8 +250,8 @@ def structure(plan) -> Params:
 class MegaMoEV2Segment(Segment):
     """A `MegaMoEV2` instance, which this segment owns: `adopt(mega)` wraps one (nothing
     to prepare), `for_spec(spec, weights)` creates one at `prepare(ctx)` on the engine's
-    group with one layer's weights (the constructor needs them; each forward binds its
-    own); `expected` (the structure the plans were resolved for) is checked against the
+    group, which must be MORI's world (`check_context`), with one layer's weights (the
+    constructor needs them; each forward binds its own); `expected` (the structure the plans were resolved for) is checked against the
     instance built. Legacy has no health, reset or close, so neither has the segment;
     `release()` drops the instance. `workspace_bytes()`: what the constructor will
     allocate (`instance_need`, on the current device); nothing for an adopted one (the
@@ -307,7 +314,7 @@ class MegaMoEV2Segment(Segment):
             self._need = instance_need(self.spec, self.weights, device)
         return self._need
 
-    def prepare(self, ctx) -> None:
+    def check_context(self, ctx) -> None:
         spec = self.spec
         if spec is None:
             return
@@ -325,6 +332,20 @@ class MegaMoEV2Segment(Segment):
                     f"rank is {ctx.rank} in the group, on cuda:{device}"
                 )
             return
+        # The constructor's barriers and peer addresses are MORI-wide.
+        pe, npes = _mori_pe()
+        if (ctx.rank, ctx.world_size) != (pe, npes):
+            raise ValueError(
+                f"the engine is rank {ctx.rank} of a {ctx.world_size}-rank group, "
+                f"MORI PE {pe} of {npes}: the instance's barriers and peers are "
+                "MORI's, so the engine's group must be MORI's world"
+            )
+
+    def prepare(self, ctx) -> None:
+        spec = self.spec
+        if spec is None or self.mega is not None:
+            return
+        device = _device_index(ctx)
         w = self.weights
         mega = _build(spec, ctx.rank, w.w1, w.w1_scale, w.w2, w.w2_scale, device)
         built = structure(mega._bundle_plan)

@@ -753,11 +753,14 @@ def _engine(
     needs=None,
     memory_budget=None,
     max_tokens=None,
+    mori_pe=None,
     **kw,
 ):
     """An engine over fake instances (`needs`: the `instance_need` calls; `max_tokens`:
-    the engine's, the template's capacity by default)."""
+    the engine's, the template's capacity by default; `mori_pe`: MORI's `(PE, number
+    of PEs)`, the engine's rank and world by default)."""
     max_tokens = max_tokens or template.max_tokens_per_rank
+    mori_pe = (rank, world) if mori_pe is None else mori_pe
     parallel = ParallelSpec("ep", world, "a2a", "mori", max_tokens, 1)
     needs = [] if needs is None else needs
 
@@ -767,7 +770,9 @@ def _engine(
 
     with mock.patch.object(
         seg_mod, "_mega", lambda: _fake_module(built, **kw)
-    ), mock.patch.object(seg_mod, "instance_need", need):
+    ), mock.patch.object(seg_mod, "instance_need", need), mock.patch.object(
+        seg_mod, "_mori_pe", lambda: mori_pe
+    ):
         engine = eng.MoeEngine.create(
             template,
             max_tokens=max_tokens,
@@ -909,7 +914,7 @@ def test_engine_rejects_an_instance_for_another_world(device):
     segment = template.resolve(1, False).stateful[0]
     ctx = eng.EngineContext(None, 0, 4, None, None)
     with pytest.raises(ValueError, match="for 8 ranks; the group has 4"):
-        segment.prepare(ctx)
+        segment.check_context(ctx)
 
 
 def test_a_prepared_instance_serves_only_its_rank_of_its_group(
@@ -932,14 +937,33 @@ def test_a_prepared_instance_serves_only_its_rank_of_its_group(
     segment = template.segment()
     assert segment.mega is built[0] and built[0].ctor["device"] == 0
     with pytest.raises(ValueError, match="for 8 ranks; the group has 4"):
-        segment.prepare(eng.EngineContext(None, 3, 4, None, None))
+        segment.check_context(eng.EngineContext(None, 3, 4, None, None))
     with pytest.raises(ValueError, match="rank 3's on cuda:0; this rank is 2 in"):
-        segment.prepare(eng.EngineContext(None, 2, 8, None, None))
+        segment.check_context(eng.EngineContext(None, 2, 8, None, None))
     cuda4 = torch.device("cuda", 4)
     with pytest.raises(ValueError, match="this rank is 3 in the group, on cuda:4"):
-        segment.prepare(eng.EngineContext(None, 3, 8, cuda4, None))
-    segment.prepare(eng.EngineContext(None, 3, 8, None, None))
+        segment.check_context(eng.EngineContext(None, 3, 8, cuda4, None))
+    _engine(template, built, rank=3)
     assert segment.mega is built[0] and len(built) == 1
+
+
+def test_the_engines_group_must_be_mori_s_world(streams, device, monkeypatch):
+    """With MORI over 8 ranks, an engine over ranks 4 to 7 is refused before any rank
+    enters the constructor (its barriers and peers are MORI's)."""
+    monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
+    template = path.MegaMoEV2Template(
+        _cpu_weights(8, MODEL),
+        world_size=4,
+        model_dim=MODEL,
+        inter_dim=INTER,
+        experts=32,
+        topk=TOPK,
+        max_tokens_per_rank=64,
+    )
+    built = []
+    with pytest.raises(ValueError, match="rank 0 of a 4-rank group, MORI PE 4 of 8"):
+        _engine(template, built, world=4, rank=0, mori_pe=(4, 8))
+    assert built == [] and template.segment().mega is None
 
 
 def test_the_instance_runs_on_the_engines_device_not_its_rank(

@@ -400,7 +400,8 @@ class MoeEngine:
         segment whose `prepare` raises on some ranks raises on all (the others:
         `PeerPrepareError`); that segment and the ones prepared until then are aborted
         and the engine stays CREATED. A stateful segment another engine holds (prepared
-        and not released or aborted) is refused before any is prepared. The engine's
+        and not released or aborted), or whose `check_context` refuses the engine's
+        context on any rank, is refused before any is prepared. The engine's
         `device` must be the current CUDA device from here on: segments build and
         launch on the current device and stream."""
         self._require("prepare", EngineState.CREATED)
@@ -431,6 +432,8 @@ class MoeEngine:
                     "this one a template of its own"
                 )
             dropped = [s.name for s in stateful if s in _HOLDERS and _holder(s) is None]
+            for segment in stateful:
+                segment.check_context(self.ctx)
             needs = [s.workspace_bytes() for s in stateful]
             memory = sum(needs, MemoryNeed())
             record = {

@@ -591,6 +591,48 @@ def test_ranks_agree_over_a_group_coordinator(tmp_path, budgets):
         assert results[0] == results[1] == ("disagree", expected, [])
 
 
+class _Refusing(_Stateful):
+    def check_context(self, ctx):
+        raise ValueError(f"not rank {ctx.rank}")
+
+
+def _check_context_worker(rank, init_file, results):
+    import torch.distributed as dist
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
+    )
+    try:
+        segment = _Refusing() if rank == 1 else _Stateful()
+        e = MoeEngine.create(
+            _Source(stateful=(segment,)),
+            max_tokens=8,
+            parallel=types.SimpleNamespace(world_size=2, input_replication=1),
+            comm=dist.group.WORLD,
+        )
+        try:
+            e.prepare()
+            results[rank] = ("ok", segment.calls)
+        except (PlanDisagreement, ValueError) as exc:
+            results[rank] = (type(exc).__name__, str(exc), segment.calls)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_a_context_one_rank_refuses_is_refused_on_every_rank(tmp_path):
+    """No rank prepares (a collective prepare would wait for the refusing rank)."""
+    import torch.multiprocessing as mp
+
+    results = mp.get_context("spawn").Manager().dict()
+    mp.spawn(_check_context_worker, args=(str(tmp_path / "init"), results), nprocs=2)
+    assert results[1] == ("ValueError", "not rank 1", [])
+    assert results[0] == (
+        "PlanDisagreement",
+        "rank 1 could not prepare: ValueError: not rank 1",
+        [],
+    )
+
+
 def _agreement_worker(rank, init_file, tags, results):
     import torch.distributed as dist
 

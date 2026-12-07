@@ -1024,18 +1024,19 @@ def test_a_prepared_pipeline_serves_only_its_rank_of_its_group(monkeypatch):
     segment = CommDispatchGfx1250.for_spec(_template().spec())
     segment.prepare(eng.EngineContext(_Group(), RANK, WORLD, None, None))
     with pytest.raises(ValueError, match=f"for {WORLD} ranks; the group has 4"):
-        segment.prepare(eng.EngineContext(_Group(), RANK, 4, None, None))
+        segment.check_context(eng.EngineContext(_Group(), RANK, 4, None, None))
     other = (RANK + 1) % WORLD
     with pytest.raises(
         ValueError, match=f"rank {RANK}'s on cuda:0; this rank is {other} "
     ):
-        segment.prepare(eng.EngineContext(_Group(), other, WORLD, None, None))
+        segment.check_context(eng.EngineContext(_Group(), other, WORLD, None, None))
     current[0] = 4
     with pytest.raises(
         ValueError, match=f"this rank is {RANK} in the group, on cuda:4"
     ):
-        segment.prepare(eng.EngineContext(_Group(), RANK, WORLD, None, None))
+        segment.check_context(eng.EngineContext(_Group(), RANK, WORLD, None, None))
     current[0] = 0
+    segment.check_context(eng.EngineContext(_Group(), RANK, WORLD, None, None))
     segment.prepare(eng.EngineContext(_Group(), RANK, WORLD, None, None))
     assert len(built) == 1 and segment.mega is built[0]
 

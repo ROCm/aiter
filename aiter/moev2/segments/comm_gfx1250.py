@@ -171,7 +171,7 @@ class CommDispatchGfx1250(Segment):
             symmetric=_mega().MegaMoEGfx1250.required_vmm_bytes(recipe, geometry)
         )
 
-    def prepare(self, ctx) -> None:
+    def check_context(self, ctx) -> None:
         spec = self.spec
         if spec is None:
             return
@@ -180,16 +180,21 @@ class CommDispatchGfx1250(Segment):
                 f"the pipeline is for {spec.world_size} ranks; the group has "
                 f"{ctx.world_size}"
             )
-        # The pipeline builds on the current device (the engine's).
-        device = torch.cuda.current_device()
         if self.mega is not None:
             # Built for an earlier engine of the same template.
+            device = torch.cuda.current_device()
             if (ctx.rank, device) != (self.rank, self.device):
                 raise ValueError(
                     f"the pipeline is rank {self.rank}'s on cuda:{self.device}; this "
                     f"rank is {ctx.rank} in the group, on cuda:{device}"
                 )
+
+    def prepare(self, ctx) -> None:
+        spec = self.spec
+        if spec is None or self.mega is not None:
             return
+        # The pipeline builds on the current device (the engine's).
+        device = torch.cuda.current_device()
         self.mega = _mega().MegaMoEGfx1250.from_recipe(
             spec.recipe,
             spec.geometry(ctx.rank),
