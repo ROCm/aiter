@@ -530,7 +530,9 @@ def make_megakernel(
             tile_k=tile_k2,
             num_buffers=min(num_buffers2, max(1, I // tile_k2)),
             stage1_act=0,
+            native_weight_scale_resident=int(NATIVE_TDM_DEFAULTS),
             native_input_ready_ahead=int(NATIVE_TDM_DEFAULTS),
+            native_ready_in_join=12 if NATIVE_TDM_DEFAULTS else 4,
             native_rowmap_after_ready=int(NATIVE_TDM_DEFAULTS),
             native_mma_serpentine=int(bool(int(os.environ.get('AITER_NATIVE_MMA_SERP_MASK', '1' if NATIVE_TDM_DEFAULTS else '0')) & 2)),
             native_mma_reuse=int(bool(int(os.environ.get('AITER_NATIVE_MMA_REUSE_MASK', '1' if NATIVE_TDM_DEFAULTS else '0')) & 2)),
@@ -592,17 +594,17 @@ def make_megakernel(
             + ("_g2bootg1once" if NATIVE_TDM_DEFAULTS else "")
             + ("_g2nq4" if NATIVE_TDM_DEFAULTS else "")
             + ("_compactr" if NATIVE_TDM_DEFAULTS else "")
-            + ("_g2expert32" if NATIVE_TDM_DEFAULTS else "")
+            + ("_g1expert32_g2expert32" if NATIVE_TDM_DEFAULTS else "")
             + '_g2firstpoll8'
             + f"__{g1_name}__{g2_name}"
         )
-        kname += '_c30g2pollfirst8'
+        kname += '_c30g2pollfirst8_c58g1expert32_c59g2cover12_c65g2sbresident'
         # Keep the separate-kernel launcher in this cache key's dependency set.
         _ = launch_gemm_a8w4_tdm
 
         lctx = KCtx(
             static,
-            G1_EXPERT_ORDER=False,
+            G1_EXPERT_ORDER=NATIVE_TDM_DEFAULTS,
             G2_EXPERT_ORDER=NATIVE_TDM_DEFAULTS,
             G2_BOOTSTRAP_G1=NATIVE_TDM_DEFAULTS,
             G2_NQUEUES=4 if NATIVE_TDM_DEFAULTS else 1,

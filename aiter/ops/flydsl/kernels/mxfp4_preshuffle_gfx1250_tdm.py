@@ -243,7 +243,9 @@ def build_gemm_a8w4_tdm_task(
     defer_ep_wait=0,
     native_g1_lds_first_use=0,
     native_input_ready_ahead=0,
+    native_ready_in_join=4,
     native_rowmap_after_ready=0,
+    native_weight_scale_resident=0,
     ep_scatter_async=0,
     ep_scatter_wave_split=0,
     native_mma_serpentine=0,
@@ -396,6 +398,13 @@ def build_gemm_a8w4_tdm_task(
         assert (tile_m, tile_n, tile_k, num_buffers) == (128, 256, 256, 3)
         assert (m_warp, n_warp, k_waves, cluster_m, cluster_n) == (1, 4, 1, 1, 1)
         assert not next_stage_prefetch and not lds_soa_load_interleave
+    assert native_ready_in_join in (4, 12)
+    if native_ready_in_join == 12:
+        assert native_input_ready_ahead and enable_ep_scatter and raw_drain
+        assert a_is_fp4 and a_preshuffled and not ep_scatter_async
+        assert ep_scatter_wave_split and defer_ep_wait
+        assert (K, tile_m, tile_n, tile_k, num_buffers) == (2048, 128, 256, 128, 3)
+        assert (m_warp, n_warp, k_waves, cluster_m, cluster_n) == (1, 4, 1, 1, 1)
     if native_input_ready_ahead:
         assert a_is_fp4 and explicit_tile and raw_drain and not defer_c_wait
         assert (tile_m, tile_n, m_warp, n_warp, num_buffers) == (128, 256, 1, 4, 3)
@@ -417,6 +426,15 @@ def build_gemm_a8w4_tdm_task(
         assert K == 2048 and num_buffers == 3
         assert (tile_m, tile_n, tile_k, m_warp, n_warp) == (128, 256, 128, 1, 4)
         assert k_waves == cluster_m == cluster_n == 1
+    assert native_weight_scale_resident in (0, 1)
+    if native_weight_scale_resident:
+        assert a_is_fp4 and explicit_tile and persistent_workers == 512
+        assert (K, n_experts, tile_m, tile_n, tile_k, num_buffers) == (2048, 65, 128, 256, 128, 3)
+        assert (m_warp, n_warp, k_waves, cluster_m, cluster_n) == (1, 4, 1, 1, 1)
+        assert raw_drain and native_input_ready_ahead and native_ready_in_join == 12
+        assert enable_ep_scatter and ep_scatter_wave_split and defer_ep_wait
+        assert a_preshuffled and not ep_scatter_async and not next_stage_prefetch
+        assert not tdm_as_in_prologue and not planar_lds_on
     WMMA_M = 16
     WMMA_N = 32 if a_is_fp4 else 16
     WMMA_K = 128
@@ -616,6 +634,12 @@ def build_gemm_a8w4_tdm_task(
     SA_LDS_STAGE = STAGE_SA if planar_lds_on else PITCH
     SB_LDS_STAGE = STAGE_SB if planar_lds_on else PITCH
     INPUT_LDS_B = PLANAR_END if planar_lds_on else num_buffers * PITCH
+    # The resident ScaleB plane follows the unchanged rotating input stages.
+    # It occupies 16 KiB for this profile, fitting the existing G1 arena. C
+    # staging moves past it; the genuine C/scatter reuse protocol remains.
+    SB_FULL_OFF = INPUT_LDS_B
+    SB_FULL_INNER = K // 4
+    SB_FULL_B = SB_SUPERS * SB_FULL_INNER * 4 if native_weight_scale_resident else 0
 
     # The bf16 passthrough epilogue stages C with a padded row pitch to break the
     # ds_store bank conflict; reserve it so the padded tile fits.  On gfx1250's
@@ -694,7 +718,7 @@ def build_gemm_a8w4_tdm_task(
     if defer_ep_wait:
         assert enable_ep_scatter and persistent_workers and not ep_quant_bits
         assert not defer_c_wait, "defer_ep_wait and defer_c_wait both stage C"
-        C_EP_OFF = ((INPUT_LDS_B + 127) // 128) * 128
+        C_EP_OFF = ((INPUT_LDS_B + SB_FULL_B + 127) // 128) * 128
         ARENA_B = max(ARENA_B, C_EP_OFF + C_STORE_B)
     if defer_c_wait:
         assert not planar_lds_on and not tdm_as_in_prologue and _mid_compute
@@ -794,8 +818,9 @@ def build_gemm_a8w4_tdm_task(
         f"{_malign}{_kwaves}{_cpol}"
         f"{'_dew' if defer_ep_wait else ''}"
         f"{'_g1firstuse' + str(native_g1_lds_first_use) if native_g1_lds_first_use else ''}"
-        f"{'_readyahead3p4b4roll' if native_input_ready_ahead else ''}"
+        f"{'_readyahead3p4b' + str(native_ready_in_join) + 'roll' if native_input_ready_ahead else ''}"
         f"{'_rowmapready' if native_rowmap_after_ready else ''}"
+        f"{'_sbresidentK' if native_weight_scale_resident else ''}"
         f"{'_asc' if ep_scatter_async else ''}"
         f"{'_scw2pair' if ep_scatter_wave_split else ''}"
         f"{'_mmaserp' if native_mma_serpentine else ''}"
@@ -1152,7 +1177,16 @@ def build_gemm_a8w4_tdm_task(
         base_i32 = fx.recast_iter(p32_shared, base_ptr)
 
         def input_tensor_wait(outstanding):
-            if const_expr(ep_scatter_wave_split):
+            if const_expr(native_weight_scale_resident):
+                # Full-K SB is the oldest wave1 Tensor input, followed by one
+                # B per stage. The initial prefix retires SB and B0. Later
+                # prefixes count only younger B stages. Wave0 keeps A+SA.
+                assert outstanding % 2 == 0
+                if wave == fx.Int32(0):
+                    tdm_ops.tensor_wait(outstanding)
+                elif wave == fx.Int32(1):
+                    tdm_ops.tensor_wait(outstanding // 2)
+            elif const_expr(ep_scatter_wave_split):
                 if wave < fx.Int32(2):
                     tdm_ops.tensor_wait(outstanding)
             else:
@@ -1410,20 +1444,31 @@ def build_gemm_a8w4_tdm_task(
                 wv=waves[2],
                 cache_modifier=a_cache_modifier,
             )
-        add_tdm_loads(
-            gSB_base,
-            sb_off0,
-            SB_OUTER_STRIDE,
-            None,
-            SC_INNER,
-            SB_SUPERS,
-            on_i32=True,
-            lds_off=SB_LDS_OFF // 4,
-            lds_stage=SB_LDS_STAGE // 4,
-            lds_row=SC_INNER,
-            k_adv=SC_INNER * 4,
-            wv=waves[3],
-        )
+        if const_expr(native_weight_scale_resident):
+            # Public tiled Tensor load copies the same packed ScaleB superrows
+            # once across all K. No VMEM scale loads or new global buffer.
+            add_tdm_loads(
+                gSB_base, sb_off0, SB_OUTER_STRIDE, None,
+                SB_FULL_INNER, SB_SUPERS, on_i32=True,
+                lds_off=SB_FULL_OFF // 4, lds_stage=0,
+                lds_row=SB_FULL_INNER, k_adv=0, wv=waves[3],
+                target_jobs=as_prologue_jobs,
+            )
+        else:
+            add_tdm_loads(
+                gSB_base,
+                sb_off0,
+                SB_OUTER_STRIDE,
+                None,
+                SC_INNER,
+                SB_SUPERS,
+                on_i32=True,
+                lds_off=SB_LDS_OFF // 4,
+                lds_stage=SB_LDS_STAGE // 4,
+                lds_row=SC_INNER,
+                k_adv=SC_INNER * 4,
+                wv=waves[3],
+            )
 
         # Wave ids are runtime, so one stream serves every wave and one test per
         # owner list is the floor. Dispatched bodies receive their jobs directly.
@@ -1633,8 +1678,15 @@ def build_gemm_a8w4_tdm_task(
                 return lds_load_b32(as_base, fx.Int32(off))[0]
             return lds_load_b32(base, fx.Int32(off))[0]
 
-        def load_sb(base, sn, ksl):
-            off = (sn * SC_INNER + ksl * 32) * 4
+        def load_sb(base, sn, ksl, kt):
+            if const_expr(native_weight_scale_resident):
+                # Each lane reads its exact original packed dword from the
+                # full-K superrow. Only the physical LDS pitch changes.
+                base = ptr_to_idx(base_ptr) + SB_FULL_OFF
+                off = ((wnb // 32 + sn) * SB_FULL_INNER
+                       + kt * SC_INNER + ksl * 32 + lane) * 4
+            else:
+                off = (sn * SC_INNER + ksl * 32) * 4
             return lds_load_b32(base, fx.Int32(off))[0]
 
         wmma_atoms = (
@@ -1852,7 +1904,7 @@ def build_gemm_a8w4_tdm_task(
                 # Keep low-bank scale reads separate from high-bank payloads.
                 # LLVM may pair scale reads; SA_DS/SB_DS count those pairs.
                 sb_v = [
-                    load_sb(lds_addr.sb, sn, ksl) for sn in range_constexpr(sb_pairs)
+                    load_sb(lds_addr.sb, sn, ksl, kt) for sn in range_constexpr(sb_pairs)
                 ]
                 sa_v = [
                     load_sa(lds_addr.sa, sm, ksl, kt)
@@ -1906,7 +1958,7 @@ def build_gemm_a8w4_tdm_task(
                     if const_expr(i < sa_pairs):
                         sa_v.append(load_sa(lds_addr.sa, i, ksl, kt))
                     if const_expr(i < sb_pairs):
-                        sb_v.append(load_sb(lds_addr.sb, i, ksl))
+                        sb_v.append(load_sb(lds_addr.sb, i, ksl, kt))
                 slot.sa.store(Vec.from_elements(sa_v + sa_v[: SA_WIDTH - sa_pairs]))
                 slot.sb.store(Vec.from_elements(sb_v + sb_v[: SB_WIDTH - sb_pairs]))
                 for i in range_constexpr(max(wmma_m_rep, wmma_n_rep)):
@@ -1933,7 +1985,10 @@ def build_gemm_a8w4_tdm_task(
             # invalid counts: doing so can skip or repeat accumulator updates.
             assert isinstance(pre_fence_mma, int) and pre_fence_mma >= 0
             assert isinstance(fence_mma, int) and fence_mma >= 0
-            assert pre_fence_mma + fence_mma <= len(first_rows) * wmma_n_rep
+            # All current operands survive until the same input join. This
+            # native G2 path has no next-operand carry or overwritten rmem.
+            capacity = n_acc if native_ready_in_join == 12 else len(first_rows) * wmma_n_rep
+            assert pre_fence_mma + fence_mma <= capacity
             first_a = cur_rmem.a[:front_wm]
             second_a = cur_rmem.a[front_wm:]
 
@@ -2084,7 +2139,8 @@ def build_gemm_a8w4_tdm_task(
                 schedule_slots = max(1, len(mma_groups), len(ds_groups))
                 # Spread TDM descriptor work instead of emitting one burst.
                 tdm_schedule = spread(
-                    TDM_PER if (prefetch_kt is not None and ksl + 1 == kws) else 0,
+                    (len(my_jobs) if my_jobs is not None else TDM_PER)
+                    if (prefetch_kt is not None and ksl + 1 == kws) else 0,
                     schedule_slots,
                 )
                 # Once either list ends, emit the other list's remaining
@@ -2134,7 +2190,7 @@ def build_gemm_a8w4_tdm_task(
                     # Four original WMMAs precede the next input wait;
                     # four cover the real signal/wait rendezvous.
                     # No next-tile operands are live in this tile.
-                    pre_fence_mma, fence_mma = 4, 4
+                    pre_fence_mma, fence_mma = 4, native_ready_in_join
                 k_step(
                     rmem_slots[ksl % 2],
                     next_rmem,
@@ -2304,7 +2360,7 @@ def build_gemm_a8w4_tdm_task(
                         _rm_weight_rows.append(
                             _weight_valid.select(_weight, fx.Float32(0.0))
                         )
-            if const_expr(tdm_as_in_prologue):
+            if const_expr(tdm_as_in_prologue or native_weight_scale_resident):
                 issue_as_prologue()
                 # The first normal pipeline fence covers this oldest TDM load.
 
