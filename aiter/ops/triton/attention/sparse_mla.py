@@ -811,8 +811,8 @@ def sparse_mla_fwd(
             instead of launching the combine.
         has_invalid: index stream carries masked slot ids. Default False.
             Negative ids and ids outside each segment's pool are masked.
-            Flat fp8_scalar pools on gfx950 with Triton >= 3.8 use the fp8
-            fast path. Other layouts and older Triton use the generic path.
+            Addressable flat, paged, and two-cache fp8_scalar layouts can use
+            the fast path with FP8 dots on gfx950 and Triton >= 3.8.
         attn_sink: optional [H] f32 per-head sink: exp(sink) joins the softmax
             denominator (and the LSE) as a virtual key. None means no sink,
             which is not the same as a zero sink.
@@ -1007,10 +1007,8 @@ def sparse_mla_fwd(
         attn_sink = torch.empty(1, device=q.device, dtype=torch.float32)
 
     epilogue = inv_rope_positions is not None or out_mxfp8 is not None
-    # Masked flat pools use the fp8 kernel. Masked paged/two-cache calls and
-    # skip_reduce still use the generic kernel.
-
-    # Custom kernel for better performance
+    # The FP8 kernel accepts masked IDs for addressable flat, paged, and
+    # two-cache layouts. skip_reduce still uses the generic kernel.
     if (
         arch == "gfx950"
         and _TRITON_GE_38
