@@ -11,6 +11,10 @@ GEMM1 with SiLU-and-multiply in its epilogue or as a separate activation.
 Further cases cover routes without an expert (id -1) and shapes whose operands
 do not fit the LDS of the row or fused-reduce kernels. The workspace starts out
 as NaN, so rows the op does not write show up.
+
+The top-k weighted sum and the expert GEMM (row and grouped routing, with
+and without the fused SiLU-and-multiply) are also tested and timed alone,
+each with its own summary table. TB/s counts the packed weights only.
 """
 
 import argparse
@@ -21,6 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from aiter import dtypes, logger
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_w4a16_rdna import (
     BLOCK_M,
     ROW_PATH_MAX_TOKENS,
@@ -200,7 +205,7 @@ def test_flydsl_moe_w4a16_rdna(
         bad <= MAX_MISMATCHED_ELEMENTS
     ), f"flydsl_rdna_moe: {bad} elements outside rtol/atol"
     return {
-        "gfx": _arches()[0],
+        "gfx": get_gfx_runtime(),
         "path": path,
         "flydsl_rdna us": us,
         "flydsl_rdna TFLOPS": flops / us / 1e6,
@@ -356,118 +361,125 @@ def check_rejects_raw_pointer_misuse():
     )
 
 
-def check_topk_sum():
-    """topk_weighted_sum against an f32 torch sum. Per token one route has no
-    expert (at a random position), a NaN row and an inf weight: it must add
-    nothing. Column counts: not a multiple of the 256-column blocks, and a
-    single partial block with padded row strides of out and rows (the padding
-    must stay untouched)."""
-    M, top_k = 7, 8
-    for K, pad in ((2056, 0), (136, 8)):
-        ids = torch.randint(0, 16, (M, top_k), dtype=torch.int32, device="cuda")
-        drop = torch.randint(0, top_k, (M,), device="cuda")
-        ids[torch.arange(M, device="cuda"), drop] = -1
-        valid = (ids >= 0)[..., None]
-        weights = torch.rand((M, top_k), device="cuda").where(valid[..., 0], torch.inf)
-        for dtype in (dtypes.bf16, dtypes.fp16):
-            rows = torch.randn((M, top_k, K + pad), dtype=dtype, device="cuda")
-            rows = rows.where(valid, torch.nan)
-            rows2d = rows.view(M * top_k, K + pad)[:, :K]
-            ref = rows[..., :K].float().where(valid, 0)
-            ref = (ref * weights[..., None].where(valid, 0)).sum(1)
-            buf = torch.full((M, K + pad), torch.nan, dtype=dtype, device="cuda")
-            topk_weighted_sum(buf[:, :K], rows2d, weights, ids)
-            assert buf[:, :K].isfinite().all(), "topk_weighted_sum: non-finite output"
-            assert buf[:, K:].isnan().all(), "topk_weighted_sum wrote past K"
-            err = checkAllclose(
-                buf[:, :K].to(dtypes.fp32),
-                ref.to(dtype).to(dtypes.fp32),
-                rtol=1e-2,
-                atol=1e-2,
-                msg="topk_weighted_sum",
-            )
-            assert err == 0, f"topk_weighted_sum: {err:.4%} outside rtol/atol"
-            # Bit-exact: with ids each product is rounded, then added in
-            # route order (no fma), like the Triton sum this replaced.
-            exact = torch.zeros((M, K), device="cuda")
-            for k in range(top_k):
-                p = rows[:, k, :K].float() * weights[:, k, None]
-                exact = exact + p.where(valid[:, k], 0.0)
-            assert torch.equal(buf[:, :K], exact.to(dtype)), "top-k sum not bit-exact"
-            # Without ids every route counts.
-            finite, w = rows2d.nan_to_num(0), weights.nan_to_num(posinf=1.0)
-            all_ref = (finite.float().view(M, top_k, K) * w[..., None]).sum(1)
-            out_all = torch.empty((M, K), dtype=dtype, device="cuda")
-            topk_weighted_sum(out_all, finite.contiguous(), w)
-            err = checkAllclose(
-                out_all.to(dtypes.fp32),
-                all_ref.to(dtype).to(dtypes.fp32),
-                rtol=1e-2,
-                atol=1e-2,
-                msg="topk_weighted_sum without ids",
-            )
-            assert err == 0, f"topk_weighted_sum without ids: {err:.4%} outside"
+@benchmark()
+def test_topk_weighted_sum(tokens, cols, pad, top_k, dtype, with_ids):
+    """topk_weighted_sum against an f32 torch sum. With ids, one route per
+    token has no expert (at a random position), a NaN row and an inf weight:
+    it must add nothing, and the sum must be bit-exact. ``pad`` pads the row
+    strides of out and rows; the padding must stay untouched."""
+    torch.manual_seed(0)
+    ids = torch.randint(0, 16, (tokens, top_k), dtype=torch.int32, device="cuda")
+    if with_ids:
+        drop = torch.randint(0, top_k, (tokens,), device="cuda")
+        ids[torch.arange(tokens, device="cuda"), drop] = -1
+    valid = (ids >= 0)[..., None]
+    weights = torch.rand((tokens, top_k), device="cuda").where(valid[..., 0], torch.inf)
+    rows = torch.randn((tokens, top_k, cols + pad), dtype=dtype, device="cuda")
+    rows = rows.where(valid, torch.nan)
+    rows2d = rows.view(tokens * top_k, cols + pad)[:, :cols]
+    ref = rows[..., :cols].float().where(valid, 0)
+    ref = (ref * weights[..., None].where(valid, 0)).sum(1)
+    buf = torch.full((tokens, cols + pad), torch.nan, dtype=dtype, device="cuda")
+    _, us = run_perftest(
+        topk_weighted_sum, buf[:, :cols], rows2d, weights, ids if with_ids else None
+    )
+    out = buf[:, :cols]
+    assert out.isfinite().all(), "topk_weighted_sum: non-finite output"
+    assert buf[:, cols:].isnan().all(), "topk_weighted_sum wrote past cols"
+    err = checkAllclose(
+        ref.to(dtype).to(dtypes.fp32),
+        out.to(dtypes.fp32),
+        rtol=1e-2,
+        atol=1e-2,
+        msg="topk_weighted_sum",
+    )
+    assert err == 0, f"topk_weighted_sum: {err:.4%} outside rtol/atol"
+    if with_ids:
+        # Bit-exact: each product is rounded, then added in route order (no
+        # fma), like the Triton sum this replaced.
+        exact = torch.zeros((tokens, cols), device="cuda")
+        for k in range(top_k):
+            p = rows[:, k, :cols].float() * weights[:, k, None]
+            exact = exact + p.where(valid[:, k], 0.0)
+        assert torch.equal(out, exact.to(dtype)), "top-k sum not bit-exact"
+    flops = 2 * tokens * top_k * cols
+    nbytes = tokens * (top_k + 1) * cols * out.element_size()
+    return {
+        "gfx": get_gfx_runtime(),
+        "flydsl us": us,
+        "flydsl TFLOPS": flops / us / 1e6,
+        "flydsl TB/s": nbytes / us / 1e6,
+        "flydsl err": err,
+    }
 
 
-def check_gemm():
+@benchmark()
+def test_flydsl_moe_gemm(
+    tokens, route, silu_mul, zero_points, group_size, padded, dtype
+):
     """flydsl_rdna_moe_gemm alone, with row and grouped routing, with and
     without the fused SiLU-and-multiply of GEMM1, against the dequantized
     product: in the full op GEMM2 and the top-k sum average a wrong GEMM1
-    tile down to a few elements. Two layouts: zero points at group 32, and
-    scales only at group 128 with padded expert strides."""
+    tile down to a few elements."""
     hidden, n, experts, top_k = 2048, 1536, 16, 8
     torch.manual_seed(1)
-    order = gate_up_tile_order(n, "cuda")
-    for zero_points, group, padded in ((True, 32, False), (False, 128, True)):
-        q, s, zp, d = quantize(n, hidden, experts, group, zero_points, "cuda")
-        pad = pad_expert_stride if padded else (lambda t: t)
-        packed = {
-            False: pack_w4a16_weights(q, s, zp),
-            True: pack_w4a16_weights(
-                q[:, order], s[:, order], None if zp is None else zp[:, order]
-            ),
-        }
-        packed = {k: tuple(map(pad, v)) for k, v in packed.items()}
-        for dtype, tokens in itertools.product((dtypes.bf16, dtypes.fp16), (2, 64)):
-            x = torch.randn((tokens, hidden), dtype=dtype, device="cuda")
-            ids = torch.randint(0, experts, (tokens * top_k,), device="cuda").int()
-            full = torch.empty((tokens * top_k, n), device="cuda")
-            for e in ids.unique().tolist():
-                rows = (ids == e).nonzero()[:, 0]
-                full[rows] = x[rows // top_k].float() @ d[e].T
-            gate, up = full.chunk(2, dim=-1)
-            refs = {False: full, True: F.silu(gate) * up}
-            for silu, path in itertools.product((False, True), ("row", "grouped")):
-                w, c = packed[silu]
-                ref = refs[silu].to(dtype).float()
-                if path == "row":
-                    route = (None, ids, None)
-                else:
-                    route = moe_align_block_size_rows(ids, BLOCK_M, experts)
-                out = torch.full(ref.shape, torch.nan, dtype=dtype, device="cuda")
-                flydsl_rdna_moe_gemm(
-                    out,
-                    x,
-                    w,
-                    c,
-                    *route,
-                    top_k,
-                    group,
-                    silu_mul=silu,
-                    coef_pairs=zero_points,
-                )
-                case = (
-                    f"GEMM ({path}, silu_mul={silu}, zp={zero_points}, group "
-                    f"{group}, padded={padded}, {tokens} tokens, {dtype})"
-                )
-                assert out.isfinite().all(), f"{case}: rows left unwritten"
-                err = checkAllclose(
-                    ref, out.float(), rtol=2e-2, atol=2e-2 * ref.std().item(), msg=case
-                )
-                bad = round(err * out.numel())
-                assert (
-                    bad <= MAX_MISMATCHED_ELEMENTS
-                ), f"{case}: {bad} elements outside rtol/atol"
+    q, s, zp, d = quantize(n, hidden, experts, group_size, zero_points, "cuda")
+    if silu_mul:
+        order = gate_up_tile_order(n, "cuda")
+        q, s = q[:, order], s[:, order]
+        zp = None if zp is None else zp[:, order]
+    pad = pad_expert_stride if padded else (lambda t: t)
+    w, c = map(pad, pack_w4a16_weights(q, s, zp))
+    x = torch.randn((tokens, hidden), dtype=dtype, device="cuda")
+    ids = torch.randint(0, experts, (tokens * top_k,), device="cuda").int()
+    full = torch.empty((tokens * top_k, n), device="cuda")
+    for e in ids.unique().tolist():
+        rows = (ids == e).nonzero()[:, 0]
+        full[rows] = x[rows // top_k].float() @ d[e].T
+    if silu_mul:
+        # ``d`` is in the original column order, so this is the op's output.
+        gate, up = full.chunk(2, dim=-1)
+        full = F.silu(gate) * up
+    ref = full.to(dtype).float()
+    if route == "row":
+        routing = (None, ids, None)
+    else:
+        routing = moe_align_block_size_rows(ids, BLOCK_M, experts)
+    out = torch.full(ref.shape, torch.nan, dtype=dtype, device="cuda")
+    _, us = run_perftest(
+        flydsl_rdna_moe_gemm,
+        out,
+        x,
+        w,
+        c,
+        *routing,
+        top_k,
+        group_size,
+        silu_mul=silu_mul,
+        coef_pairs=zero_points,
+    )
+    assert out.isfinite().all(), "flydsl_rdna_moe_gemm: rows left unwritten"
+    err = checkAllclose(
+        ref,
+        out.to(dtypes.fp32),
+        rtol=2e-2,
+        atol=2e-2 * ref.std().item(),
+        msg="flydsl_rdna_moe_gemm",
+    )
+    bad = round(err * out.numel())
+    assert (
+        bad <= MAX_MISMATCHED_ELEMENTS
+    ), f"flydsl_rdna_moe_gemm: {bad} elements outside rtol/atol"
+    routed = int(ids.unique().numel())
+    flops = 2 * tokens * top_k * n * hidden
+    nbytes = routed * n * hidden // 2
+    return {
+        "gfx": get_gfx_runtime(),
+        "flydsl us": us,
+        "flydsl TFLOPS": flops / us / 1e6,
+        "flydsl TB/s": nbytes / us / 1e6,
+        "flydsl err": err,
+    }
 
 
 def check_zero_weights_cancel():
@@ -496,6 +508,12 @@ def check_zero_weights_cancel():
         for path, out in zip(("row", "grouped", "fused reduce"), outs):
             err = out.float().abs().max().item()
             assert err == 0, f"q == zp weights give {err}, not 0 ({path}, {dtype})"
+
+
+def summarize(name, rows):
+    logger.info(
+        "%s summary (markdown):\n%s", name, pd.DataFrame(rows).to_markdown(index=False)
+    )
 
 
 def main():
@@ -536,10 +554,35 @@ def main():
     args = parser.parse_args()
     check_rejects_raw_pointer_misuse()
     check_zero_weights_cancel()
-    check_topk_sum()
-    check_gemm()
 
     for dtype in args.dtype:
+        summarize(
+            f"topk_weighted_sum {dtype}",
+            [
+                test_topk_weighted_sum(tokens, cols, pad, 8, dtype, with_ids)
+                for tokens, (cols, pad), with_ids in itertools.product(
+                    # Not a multiple of the 256-column blocks, and a single
+                    # partial block with padded row strides.
+                    (7, 512),
+                    ((2056, 0), (136, 8)),
+                    (True, False),
+                )
+            ],
+        )
+        summarize(
+            f"flydsl_rdna_moe_gemm {dtype}",
+            [
+                test_flydsl_moe_gemm(tokens, route, silu, zp, group, padded, dtype)
+                for tokens, route, silu, (zp, group, padded) in itertools.product(
+                    (2, 64),
+                    ("row", "grouped"),
+                    (False, True),
+                    # Zero points at group 32; scales only at group 128 with
+                    # padded expert strides.
+                    ((True, 32, False), (False, 128, True)),
+                )
+            ],
+        )
         rows = [
             test_flydsl_moe_w4a16_rdna(
                 tokens, *shape, group_size, zero_points, fused_silu, dtype
@@ -594,11 +637,7 @@ def main():
                 )
             )
         ]
-        logger.info(
-            "flydsl_rdna_moe %s summary (markdown):\n%s",
-            dtype,
-            pd.DataFrame(rows).to_markdown(index=False),
-        )
+        summarize(f"flydsl_rdna_moe {dtype}", rows)
 
 
 if __name__ == "__main__":
