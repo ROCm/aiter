@@ -351,6 +351,13 @@ def warm_up_lookup(
         return False
     if os.environ.get(SHAPES_ENV, "").strip() == "0":
         return False
+    return settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs)
+
+
+def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool:
+    """:func:`warm_up_lookup` for a caller that has read the two switches
+    itself, which a settled lookup then does not read twice (the GEMM
+    lookups, which read them before they import this module)."""
     if callable(tuned_file):
         if not shapes_enabled():
             return False

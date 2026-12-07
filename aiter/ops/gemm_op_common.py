@@ -114,6 +114,15 @@ def _has_shape_jobs(tuned_file: str, arch: str, cu_num: int, cells: dict) -> boo
 _WARM_UP_SWITCHES = ("AITER_FLYDSL_AOT_WARM_UP", "AITER_FLYDSL_AOT_WARM_UP_SHAPES")
 # Whether aiter's FlyDSL ops could not be imported: no shape is warmed up.
 _NO_WARM_UP: list = []
+# ``aiter.ops.flydsl.aot_warm_up``, once it is imported.
+_AOT_WARM_UP: list = []
+
+
+def _import_warm_up():
+    from .flydsl import aot_warm_up
+
+    _AOT_WARM_UP.append(aot_warm_up)
+    return aot_warm_up
 
 
 def warm_up_tuned_shape(
@@ -123,7 +132,7 @@ def warm_up_tuned_shape(
     ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``, which leaves the warm-up of the
     other ops on), build the FlyDSL AOT entries of
     the shape a tuned GEMM lookup asks for the first time this process looks
-    it up (``aot_warm_up.warm_up_lookup``): the table's rows of that N and K
+    it up (``aot_warm_up.settle_lookup``): the table's rows of that N and K
     and of the other key columns the lookup has (``cells``: ``q_dtype_w``,
     ``w_scale_block``, ``bias``, ...), at every tuned M, for the current GPU.
     Not the table's other shapes: by default the runtime reads the merged
@@ -145,7 +154,9 @@ def warm_up_tuned_shape(
     if _NO_WARM_UP:
         return True
     try:
-        from .flydsl import aot_warm_up
+        # Kept: the lookups ask at every M, and an import statement is most
+        # of what a settled shape would cost.
+        aot_warm_up = _AOT_WARM_UP[0] if _AOT_WARM_UP else _import_warm_up()
     except ImportError as error:
         # No FlyDSL (it is optional on some installs): no kernel to warm up,
         # and nothing to tell at every table of another backend.
@@ -159,7 +170,7 @@ def warm_up_tuned_shape(
             f"{type(error).__name__}: {error}"
         )
         return True
-    return aot_warm_up.warm_up_lookup(
+    return aot_warm_up.settle_lookup(
         "aiter.aot.flydsl.gemm",
         tuned_file,
         gfx,

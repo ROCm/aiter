@@ -2183,6 +2183,7 @@ def shape_env(tmp_path, monkeypatch):
         gemm_op_common._tuned_shapes.cache_clear()  # it reads a table once
         monkeypatch.setattr(aot_warm_up, "_lookup_errors", set())
         monkeypatch.setattr(gemm_op_common, "_NO_WARM_UP", [])
+        monkeypatch.setattr(gemm_op_common, "_AOT_WARM_UP", [])
 
     new_process()
     state.new_process = new_process
