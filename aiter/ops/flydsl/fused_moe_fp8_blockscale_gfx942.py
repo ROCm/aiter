@@ -27,9 +27,8 @@ a block of at most 128 routes, a 128-row pipeline that streams the weights once
 
 The config string chooses how the output is cleared and written:
 
-- ``atomic``: clear out, then add every route with BF16 atomics;
-- ``sort_clear``: moe_sorting clears out within its launch, every route is
-  added with atomics;
+- ``atomic``: moe_sorting clears out within its launch, then every route is
+  added with BF16 atomics;
 - ``single_store``: count each token's local routes, clear only the rows of
   tokens without exactly one (below num_local_tokens) and store the rows of
   single-route tokens instead of adding them.
@@ -64,7 +63,7 @@ from .kernels.moe_a8w8_blockscale_gfx942.moe_gateup_a8w8_blockscale_gfx942_lds i
 )
 
 IMPL_NAME = "flydsl_gfx942_fp8_blockscale"
-OUT_MODES = ("atomic", "sort_clear", "single_store")
+OUT_MODES = ("atomic", "single_store")
 # The activations of act(gate) * up GateUp computes, as the kernels name them.
 ACTIVATIONS = {ActivationType.Silu: "silu", ActivationType.Gelu: "gelu"}
 # Up to this many tokens the default clears out in the sort and adds every
@@ -95,7 +94,7 @@ def default_config(token: int) -> str:
     """Config for a call without a tuned row."""
     if token > ATOMIC_TOKENS:
         return Config("single_store").to_string()
-    return Config("sort_clear").to_string()
+    return Config("atomic").to_string()
 
 
 def get_tune_space():
@@ -252,27 +251,21 @@ def fused_moe_a8w8_blockscale_gfx942(
     out,
     topk,
     num_rows=None,
-    single_store=None,
-    out_cleared=False,
+    single_store=False,
     activation=ActivationType.Silu,
 ):
     """out [tokens, H] BF16 = sum over each token's local routes of routing weight * Down(act(gate) * up).
 
     a1 [tokens, H] FP8 with a1_scale_t [H/128, tokens] FP32; the routes as from
-    aiter moe_sorting(block_size=256). single_store=True counts each token's
-    local routes, clears the rows of the tokens without exactly one and has the
-    Down store the single-route rows; False clears all of out and adds every
-    route with BF16 atomics. Default: True above ATOMIC_TOKENS tokens or with
-    num_rows. num_rows: optional device int32 tensor with the valid token
-    count; with single_store, rows of out at or past it are left untouched.
-    out_cleared: out is zero already (the sort cleared it), so nothing is
-    cleared here and every route is added. activation: a key of ACTIVATIONS.
+    aiter moe_sorting(block_size=256). single_store=False (atomic): out must
+    be zero on entry (moe_sorting clears the output it is handed) and every
+    route is added with BF16 atomics. single_store=True counts each token's
+    local routes, clears the rows of the tokens without exactly one and has
+    the Down store the single-route rows. num_rows: optional device int32
+    tensor with the valid token count; with single_store, rows of out at or
+    past it are left untouched. activation: a key of ACTIVATIONS.
     """
     tokens = a1.shape[0]
-    if out_cleared:
-        single_store = False
-    elif single_store is None:
-        single_store = num_rows is not None or tokens > ATOMIC_TOKENS
     inter_dim = w2.shape[2]
     blocks = min(
         sorted_expert_ids.numel(), max_sorted_blocks(tokens, topk, w1.shape[0])
@@ -288,8 +281,6 @@ def fused_moe_a8w8_blockscale_gfx942(
         route_counts = torch.empty(tokens, device=a1.device, dtype=torch.int32)
         moe_route_counts(sorted_ids, num_valid_ids, expert_ids, route_counts, topk)
         moe_zero_rows(out, route_counts, num_rows)
-    elif not out_cleared:
-        out.zero_()
     moe_gateup_a8w8_blockscale_gfx942_lds(
         a1,
         w1,
@@ -382,9 +373,9 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
         if output is not None
         else torch.empty((tokens, model_dim), dtype=dtypes.bf16, device=device)
     )
-    sort_clear = config.out_mode == "sort_clear"
+    single_store = config.out_mode == "single_store"
     num_experts = expert_mask.numel() if expert_mask is not None else w1.shape[0]
-    # The sort clears the buffer it is handed: out for sort_clear, else nothing.
+    # The sort clears the buffer it is handed: out for atomic, else nothing.
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
         topk_ids,
         topk_weight,
@@ -396,7 +387,7 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
         num_local_tokens,
         moe_sorting_dispatch_policy,
         output=(
-            out if sort_clear else torch.empty((0, 0), dtype=out.dtype, device=device)
+            torch.empty((0, 0), dtype=out.dtype, device=device) if single_store else out
         ),
     )
     return fused_moe_a8w8_blockscale_gfx942(
@@ -413,8 +404,7 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
         out,
         topk,
         num_rows=num_local_tokens,
-        single_store=config.out_mode == "single_store",
-        out_cleared=sort_clear,
+        single_store=single_store,
         activation=activation,
     )
 
