@@ -1,15 +1,21 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Regression tests for the gfx942 FlyDSL whole-MoE backend.
+"""Regression tests for the gfx942 FlyDSL whole-MoE backend, and for the
+block-scale (per_1x128) rows of it that gfx950 runs.
 
 Its tuned rows use cu_num=80 (MI308X), so test_moe_2stage.py skips them on
 runners with another CU count. This test runs every shipped config through the
 registered backend on any gfx942 device, checks the compact Down task table
 for both MI308X and MI300X CU counts, and checks the padded sorted reduction.
+
+The host-side checks (config strings, tuned dispatch of either arch) patch the
+arch and the CU count and run on any device. On gfx950 the device part runs
+the gfx950-only paths of the block-scale rows against the torch reference.
 """
 
 import argparse
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -288,6 +294,66 @@ def test_config_strings():
         except ValueError:
             continue
         raise AssertionError(f"accepted invalid config {invalid!r}")
+    # gfx950 weight streaming options: a fourth field that only its rows carry.
+    for encoded in (
+        "32_128_128_True:default:0:ds28_ntg_ntd",
+        "16_256_256_True:default:0:ntg",
+        "32_256_128_True:default:0:ds16",
+        "16_256_256_True:default:0:ds56_ntg_ntd_as",
+        "32_256_128_True:default:0:as",
+    ):
+        assert Config.from_string(encoded).to_string() == encoded
+    stream = Config.from_string("32_128_128_True:default:0:ds28_ntg_ntd")
+    assert (stream.down_split, stream.nt_gateup, stream.nt_down) == (28, True, True)
+    assert not stream.atomic_sum
+    assert Config.from_string("32_256_128_True:default:0:as").atomic_sum
+    for invalid in (
+        "32_128_128_True:default:0:",
+        "32_128_128_True:default:0:ds0",
+        "32_128_128_True:default:0:ds",
+        "32_128_128_True:default:0:ntg_ntg",
+        "32_128_128_True:default:0:as_as",
+        "32_128_128_True:default:0:ds4_ds8",
+        "32_128_128_True:default:0:nt",
+        "16_16_16_False:default:0:ntg",
+        "32_128_128_True:default:0:ntg:ntd",
+    ):
+        try:
+            Config.from_string(invalid)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted invalid config {invalid!r}")
+    blocks = _Problem(512, 257, 1024, 7168, 7168, 512, 9, "per_1x128")
+    for arch, reason in (("gfx942", True), ("gfx950", False)):
+        with patch(
+            "aiter.ops.flydsl.fused_moe_gfx942.get_gfx_runtime", return_value=arch
+        ):
+            assert bool(stream.unsupported_reason(blocks)) == reason, arch
+            # 7168 columns are 112 64-wide tiles: 3 parts cannot split them evenly.
+            odd_split = Config.from_string("32_128_128_True:default:0:ds3")
+            assert odd_split.unsupported_reason(blocks), arch
+    # "gx" launches the 16-row Gate/Up with the row block on the grid's x axis.
+    block_major = "16_256_256_True:default:0:ds56_ntg_ntd_gx"
+    assert Config.from_string(block_major).to_string() == block_major
+    assert Config.from_string(block_major).gateup_block_major
+    assert not stream.gateup_block_major
+    with patch(
+        "aiter.ops.flydsl.fused_moe_gfx942.get_gfx_runtime", return_value="gfx950"
+    ):
+        assert Config.from_string(block_major).unsupported_reason(blocks) is None
+        wide_gx = Config.from_string("32_128_128_True:default:0:ds28_gx")
+        assert wide_gx.unsupported_reason(blocks)
+    # "dx" launches a split Down with the row block on the grid's x axis.
+    down_major = "16_256_256_True:default:0:ds56_ntg_ntd_gx_dx"
+    assert Config.from_string(down_major).to_string() == down_major
+    assert Config.from_string(down_major).down_block_major
+    assert not Config.from_string(block_major).down_block_major
+    with patch(
+        "aiter.ops.flydsl.fused_moe_gfx942.get_gfx_runtime", return_value="gfx950"
+    ):
+        assert Config.from_string(down_major).unsupported_reason(blocks) is None
+        unsplit_dx = Config.from_string("16_256_256_True:default:0:ntg_dx")
+        assert unsplit_dx.unsupported_reason(blocks)
     # BF16 inter_dim 640 overflows the Down LDS at M64 and fits at M32.
     wide = _Problem(2048, 513, 1280, 2560, 2560, 640, 11, "no")
     assert Config.from_string("64_128_128_True").unsupported_reason(wide)
@@ -488,6 +554,240 @@ def test_block_scale_dispatch():
         expected = row if kept else "16_256_256_True:default:0"
         assert isinstance(row, str) and got == expected, (token, shape, got)
         assert kept or Config.from_string(row).BLOCK_M > 16, (token, shape, row)
+
+
+@contextlib.contextmanager
+def dispatch_host(arch):
+    """get_2stage_cfgs as a host of this arch resolves it (the caller patches
+    the CU count): the arch of the tuned lookup and of the config checks, and
+    the FP8 dtype aiter uses there."""
+    fp8 = torch.float8_e4m3fnuz if arch == "gfx942" else torch.float8_e4m3fn
+    with patch("aiter.fused_moe.get_gfx_runtime", return_value=arch), patch(
+        "aiter.fused_moe.get_gfx", return_value=arch
+    ), patch(
+        "aiter.ops.flydsl.fused_moe_gfx942.get_gfx_runtime", return_value=arch
+    ), patch.object(
+        dtypes, "fp8", fp8
+    ):
+        yield
+
+
+def gfx950_block_scale_rows():
+    """The shipped cu_num 256 per_1x128 rows on a FlyDSL config, per CSV."""
+    configs = Path(aiter.__file__).parent / "configs/model_configs"
+    for csv in sorted(configs.glob("*tuned_fmoe*.csv")):
+        df = pd.read_csv(csv)
+        if not {"cu_num", "q_type", "kernelName1"} <= set(df.columns):
+            continue
+        df = df[
+            (df["cu_num"] == 256)
+            & (df["q_type"] == "QuantType.per_1x128")
+            & df["kernelName1"].astype(str).str.startswith(f"impl__{IMPL}__")
+        ]
+        if len(df):
+            yield csv, [row for _, row in df.iterrows()]
+
+
+def gfx950_block_scale_dispatch(csv, row, **options):
+    """What get_2stage_cfgs resolves on gfx950 at 256 CUs for the call of one
+    row of a shipped CSV: the FlyDSL config string, or (CK stage-1 kernel, CK
+    stage-2 kernel, block_m)."""
+    with dispatch_host("gfx950"), patch.dict(
+        os.environ, {"AITER_CONFIG_FMOE": str(csv)}
+    ), patch("aiter.fused_moe.cfg_2stages", None), patch(
+        "aiter.fused_moe.get_cu_num", return_value=256
+    ), patch(
+        # Returns the chosen kernel name in place of its implementation.
+        "aiter.fused_moe.resolve_fused_moe_impl",
+        lambda name: name if name.startswith("impl__") else None,
+    ):
+        AITER_CONFIGS.get_config_file.cache_clear()
+        get_2stage_cfgs.cache_clear()
+        try:
+            metadata = get_2stage_cfgs(
+                int(row["token"]), int(row["model_dim"]), int(row["inter_dim"]),
+                int(row["expert"]), int(row["topk"]), dtypes.bf16, dtypes.fp8,
+                dtypes.fp8, QuantType.per_1x128, True, ActivationType.Silu,
+                bool(int(row["doweight_stage1"])), 0, 0, **options,
+            )  # fmt: skip
+        finally:
+            get_2stage_cfgs.cache_clear()
+            AITER_CONFIGS.get_config_file.cache_clear()
+    if metadata.full_impl is not None:
+        return metadata.full_impl.rpartition("__")[2]
+    return (
+        metadata.stage1.keywords["kernelName"],
+        metadata.stage2.keywords["kernelName"],
+        metadata.block_m,
+    )
+
+
+def gfx950_ck_block_scale_pair(block_m, inter_dim, doweight_stage1, split_k=False):
+    """The CK block-scale pair a cu_num 256 per_1x128 row of this block_m ran
+    before it moved to FlyDSL. A row tuned with a split-K stage 1 has no
+    non-split pair of its own: its calls off the row run the 16-row pair, or
+    the 64-row one where 256 does not divide inter_dim."""
+    wide_k = inter_dim % 256 == 0
+    if split_k:
+        block_m = 16 if wide_k else 64
+    tile1 = f"256x{block_m}x128x{256 if block_m == 16 else 128}_1x4"
+    tile2 = "128x16x128x128_1x2" if block_m == 16 and not wide_k else tile1
+    version = "v3" if block_m == 64 and not wide_k else "v1"
+    stem = f"_MulABScaleExpertWeightA8W8blkscale_{version}_Nswizzle0_Quant4"
+    weight = int(doweight_stage1)
+    return (
+        f"moe_ck2stages_gemm1_{tile1}{stem}_MulRoutedWeight{weight}_silu_F8_F8_B16",
+        f"moe_ck2stages_gemm2_{tile2}{stem}_MulRoutedWeight{1 - weight}_F8_F8_B16",
+        block_m,
+    )
+
+
+def test_gfx950_block_scale_dispatch():
+    """gfx950, 256 CUs: every shipped per_1x128 FlyDSL row resolves to its
+    config. A call the row does not run takes the CK pair the row replaced.
+    With num_local_tokens that is a row on a 128-row tile, a 256-column tile
+    from 32 rows up, or a tile from 32 rows up with weight streaming options,
+    whatever its block_m column says; every other row keeps the call."""
+    shipped = {}
+    for csv, rows in gfx950_block_scale_rows():
+        for row in rows:
+            config = str(row["kernelName1"]).rpartition("__")[2]
+            parsed = Config.from_string(config)
+            key = (csv.name, *(int(row[k]) for k in ("token", "model_dim", "inter_dim", "expert")), int(row["doweight_stage1"]))  # fmt: skip
+            shipped[key] = (csv, row)
+            assert gfx950_block_scale_dispatch(csv, row) == config, key
+            ck = gfx950_ck_block_scale_pair(
+                int(row["block_m"]),
+                int(row["inter_dim"]),
+                int(row["doweight_stage1"]),
+                int(row["ksplit"]) > 1,
+            )
+            leaves = (
+                parsed.use_prefill
+                and parsed.BLOCK_M > 16
+                and (
+                    parsed.BLOCK_M >= 128
+                    or parsed.BLOCK_N >= 256
+                    or parsed.has_stream_options
+                )
+            )
+            got = gfx950_block_scale_dispatch(csv, row, has_num_local_tokens=True)
+            assert got == (ck if leaves else config), (key, got)
+            # expert_mask (EP), a staged call, and the options no row takes.
+            for options in (
+                {"is_ep": True},
+                {"_two_stage_only": True},
+                {"has_stage2_bias": True},
+                {"has_activation_scales": True},
+                {"is_shuffled": False},
+            ):
+                got = gfx950_block_scale_dispatch(csv, row, **options)
+                assert got == ck, (key, options, got)
+    assert shipped, "no gfx950 per_1x128 FlyDSL row is shipped"
+    # Rows by name, so the rule above is not only checked against itself.
+    ds_v3 = "a8w8_blockscale_tuned_fmoe_ds_v3.csv"
+    qwen235 = "a8w8_blockscale_tuned_fmoe_qwen3_235b.csv"
+    v1_16 = gfx950_ck_block_scale_pair(16, 512, False)
+    v1_32 = gfx950_ck_block_scale_pair(32, 384, False)
+    v3_64 = gfx950_ck_block_scale_pair(64, 384, True)
+    assert v1_16[0].startswith("moe_ck2stages_gemm1_256x16x128x256_1x4_") and (
+        "blkscale_v1_" in v1_16[0]
+    )
+    assert v1_32[1].startswith("moe_ck2stages_gemm2_256x32x128x128_1x4_") and (
+        "blkscale_v1_" in v1_32[1]
+    )
+    assert v3_64[0].startswith("moe_ck2stages_gemm1_256x64x128x128_1x4_") and (
+        "blkscale_v3_" in v3_64[0]
+    )
+    for key, block_m, with_count in (
+        # 32-row streaming tile on rows of three row blocks: the row's CK pair.
+        ((ds_v3, 256, 4096, 384, 128, 1), 64, v3_64),
+        ((qwen235, 256, 4096, 384, 128, 0), 32, v1_32),
+        (
+            ("a8w8_blockscale_tuned_fmoe_qwen3_5_35b.csv", 256, 2048, 512, 256, 0),
+            16,
+            v1_16,
+        ),
+        # 16-row tiles keep the call, whatever the row block of their CK pair.
+        ((ds_v3, 64, 4096, 384, 128, 1), 64, None),
+        ((ds_v3, 64, 7168, 512, 257, 0), 16, None),
+        ((ds_v3, 256, 7168, 512, 257, 0), 16, v1_16),
+    ):
+        csv, row = shipped[key]
+        assert int(row["block_m"]) == block_m, key
+        config = str(row["kernelName1"]).rpartition("__")[2]
+        got = gfx950_block_scale_dispatch(csv, row, has_num_local_tokens=True)
+        assert got == (with_count or config), (key, got)
+    v1_64 = gfx950_ck_block_scale_pair(64, 1024, False)
+    assert "_256x64x128x128_1x4_" in v1_64[0] and "blkscale_v1_" in v1_64[0]
+    odd_16 = gfx950_ck_block_scale_pair(16, 640, False)
+    assert "_256x16x128x256_1x4_" in odd_16[0] and "_128x16x128x128_1x2_" in odd_16[1]
+    for key, options, expected in (
+        (
+            (
+                "a8w8_blockscale_tuned_fmoe_glm5_3_flash_gfx950.csv",
+                4096,
+                4096,
+                1024,
+                288,
+                0,
+            ),
+            {"is_shuffled": False},
+            v1_64,
+        ),
+        ((qwen235, 1024, 4096, 1536, 16, 0), {"is_ep": True}, v1_32[:2] + (32,)),
+        ((ds_v3, 512, 7168, 512, 257, 0), {"is_shuffled": False}, v1_32[:2] + (32,)),
+        ((ds_v3, 1024, 4096, 384, 128, 1), {"is_ep": True}, v3_64),
+        # A split-K row: the 16-row pair, as before.
+        (
+            ("a8w8_blockscale_tuned_fmoe_glm5.csv", 1, 6144, 256, 257, 0),
+            {"is_shuffled": False},
+            v1_16,
+        ),
+        (
+            (
+                "a8w8_blockscale_tuned_fmoe_qwen3_8_flash_next_gfx950.csv",
+                64,
+                2560,
+                640,
+                512,
+                0,
+            ),
+            {"is_shuffled": False},
+            odd_16,
+        ),
+    ):
+        got = gfx950_block_scale_dispatch(*shipped[key], **options)
+        assert got == expected, (key, options, got)
+
+
+def test_gfx950_bad_row_config_dispatch():
+    """gfx950: a row whose config cannot run at any token count (a malformed
+    config string, or streaming options the tile or shape does not take)
+    takes the CK pair the row replaced at dispatch, instead of failing at its
+    first call."""
+    csv, row = next(
+        (csv, row)
+        for csv, rows in gfx950_block_scale_rows()
+        for row in rows
+        if int(row["block_m"]) == 32 and int(row["ksplit"]) <= 1
+    )
+    row = row.copy()
+    ck = gfx950_ck_block_scale_pair(
+        32, int(row["inter_dim"]), int(row["doweight_stage1"])
+    )
+    for bad in (
+        "32_256_128_True:default:0:zz",  # unknown streaming option
+        "32_256_128_True:default:0:gx",  # block-major Gate/Up needs 16 rows
+        "32_256_128_True:default:0:dx",  # block-major Down needs a Down split
+        "32_256_128_Maybe:default:0",  # malformed algorithm flag
+    ):
+        row["kernelName1"] = f"impl__{IMPL}__{bad}"
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_csv = Path(tmp) / csv.name
+            pd.DataFrame([row]).to_csv(bad_csv, index=False)
+            got = gfx950_block_scale_dispatch(bad_csv, row)
+        assert got == ck, (bad, got)
 
 
 def test_gelu_doweight_dispatch():
@@ -915,7 +1215,15 @@ def check_moe(
             topk_ids=request.topk_ids[:rows],
             num_local_tokens=None,
         )
-        assert torch.equal(impl(alone), output), f"{config}: padding moved the result"
+        if parsed.atomic_sum:
+            # The atomic Down adds a token's routes in launch order: BF16
+            # rounding apart, not bit-equal.
+            diff = rms_error(impl(alone), output, rms)
+            assert diff < PATH_DIFF_LIMIT, f"{config}: padding moved the result"
+        else:
+            assert torch.equal(
+                impl(alone), output
+            ), f"{config}: padding moved the result"
     err = check_output(reference, output, config)
     # Decode kernels accumulate routes with atomics, so only prefill paths are compared.
     if parsed.use_prefill:
@@ -1348,6 +1656,96 @@ EDGE_CASES = [
 ]
 
 
+# gfx950 only, block-scale rows: (token, model_dim, inter_dim, experts, topk,
+# routing, config). Functional checks against the torch reference, not timed.
+GFX950_CASES = [
+    # The 16-row tile on an odd count of 128-wide scale blocks (the Down's
+    # tail round of activation loads), with the routing sum and the atomic
+    # Down, split Down, non-temporal weight loads and block-major launches.
+    *(
+        (300, 2048, inter_dim, 257, 9, routing, f"16_256_256_True:default:0{options}")
+        for inter_dim in (384, 512)
+        for routing, options in (
+            ("random", ""),
+            ("random", ":as"),
+            ("random", ":ds8_ntg_ntd"),
+            ("random", ":ds8_ntg_ntd_as_gx_dx"),
+            # Rows past num_local_tokens stay zero under the atomic Down.
+            ("local_tokens", ":as"),
+            ("local_tokens", ":ds8_ntg_ntd_as_gx_dx"),
+        )
+    ),
+    (300, 2560, 640, 257, 9, "random", "16_256_256_True:default:0:ds20_ntg_ntd_as_gx"),
+    (100, 2048, 128, 257, 9, "local_tokens", "16_256_256_True:default:0:ntg_as"),
+    # The Down looping over K outside its columns (a Down split leaving a
+    # workgroup at most four 64-column tiles), at 32 and 64 rows.
+    *(
+        (token, 2048, inter_dim, experts, 8, routing, f"{tile}_True:default:0{options}")
+        for token, inter_dim, experts, tile in (
+            (600, 384, 64, "32_128_128"),  # K of 512 or less: unrolled
+            (600, 1536, 16, "32_128_128"),
+            (1100, 1024, 16, "64_256_128"),
+        )
+        for routing, options in (
+            ("random", ""),
+            ("random", ":ds8"),
+            ("random", ":ds8_ntg_ntd_as"),
+            ("random", ":ds8_as_dx"),
+            ("local_tokens", ":ds8_ntg_ntd_as"),
+        )
+    ),
+]
+
+
+def test_gfx950_block_scale():
+    """The gfx950-only paths of the block-scale rows against the torch
+    reference (OCP e4m3fn weights and activations). A block-major launch (gx,
+    dx) only reorders workgroups: without the atomic Down its output is
+    bit-identical to the same config without it."""
+    for token, model_dim, inter_dim, experts, topk, routing, config in GFX950_CASES:
+        check_moe(
+            token, model_dim, inter_dim, experts, topk, "per_1x128", "silu", routing,
+            config,
+        )  # fmt: skip
+    for shape, config, launches in (
+        ((300, 2048, 512, 257, 9), "16_256_256_True:default:0:ds8_ntg_ntd", ("gx", "gx_dx")),
+        ((300, 2048, 384, 257, 9), "16_256_256_True:default:0:ds8", ("gx", "dx")),
+        ((600, 2048, 1536, 16, 8), "32_128_128_True:default:0:ds8", ("dx",)),
+    ):  # fmt: skip
+        request, reference, _ = make_case(*shape, "per_1x128", "silu", "random", True)
+        impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+        expected = impl(request)
+        check_output(reference, expected, config)
+        for launch in launches:
+            name = make_fused_moe_impl_kernel_name(IMPL, f"{config}_{launch}")
+            output = resolve_fused_moe_impl(name)(request)
+            assert torch.equal(output, expected), (config, launch)
+
+
+def test_gfx950_batch1_index_type():
+    """The batch-1 rows (up to 16 tokens) run no moe_sorting, which is where
+    the sorted paths and the CK pair reject topk_ids that are not int32: the
+    backend rejects them itself instead of reading 64-bit ids as 32-bit ones."""
+    for token, shape, config in (
+        (1, (7168, 512, 257, 9), "16_16_16_False:default:0"),
+        (3, (4096, 384, 128, 8), "16_16_16_False_True:default:0"),
+        (16, (7168, 256, 257, 9), "16_16_16_False_True:default:0"),
+    ):
+        request, reference, _ = make_case(
+            token, *shape, "per_1x128", "silu", "random", True
+        )
+        impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+        assert request.topk_ids.dtype == torch.int32
+        check_output(reference, impl(request), config)
+        wide = dataclasses.replace(request, topk_ids=request.topk_ids.to(torch.int64))
+        try:
+            impl(wide)
+        except RuntimeError as error:
+            assert "int32 topk_ids" in str(error), error
+        else:
+            raise AssertionError(f"{config} at {token} tokens ran int64 topk_ids")
+
+
 def summarize(name, rows):
     aiter.logger.info(
         "%s summary (markdown):\n%s", name, pd.DataFrame(rows).to_markdown(index=False)
@@ -1355,9 +1753,23 @@ def summarize(name, rows):
 
 
 def main():
+    # Host-side checks: they patch the arch and run on any device.
+    test_config_strings()
+    with dispatch_host("gfx942"):
+        test_num_local_tokens_dispatch()
+        test_gelu_doweight_dispatch()
+        test_block_scale_dispatch()
+    test_gfx950_block_scale_dispatch()
+    test_gfx950_bad_row_config_dispatch()
+    if get_gfx() == "gfx950":
+        test_gfx950_block_scale()
+        test_gfx950_batch1_index_type()
+        return
     if get_gfx() != "gfx942":
         aiter.logger.warning(
-            "gfx942 FlyDSL whole-MoE backend unsupported on %s; skipping", get_gfx()
+            "gfx942 FlyDSL whole-MoE backend unsupported on %s; "
+            "ran the host-side checks only",
+            get_gfx(),
         )
         return
     parser = argparse.ArgumentParser(
@@ -1374,10 +1786,6 @@ def main():
     )
     args = parser.parse_args()
 
-    test_config_strings()
-    test_num_local_tokens_dispatch()
-    test_gelu_doweight_dispatch()
-    test_block_scale_dispatch()
     test_block_scale_block_size_m()
     test_quant_per_tensor()
     summarize(

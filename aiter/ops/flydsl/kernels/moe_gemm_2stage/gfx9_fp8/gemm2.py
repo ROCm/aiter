@@ -39,6 +39,10 @@ def compile_moe_gemm2(
     down_output_padding_bytes=0,
     has_num_local_tokens=False,
     down_n_split=1,
+    nt_weight=False,
+    atomic_out=False,
+    atomic_clear_tail=False,
+    block_major=False,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -54,17 +58,32 @@ def compile_moe_gemm2(
         assert K % TILE_K == 0, "batch1 Down requires K divisible by 64"
     # The sorted algorithms bound the rows in moe_sorting.
     assert not has_num_local_tokens or alg == "batch1"
+    assert not nt_weight or (alg == "prefill_1x4" and down_path == "default")
     if alg == "prefill_1x4":
         assert K % 64 == 0, f"down prefill requires K to be divisible by 64, got K={K}"
         assert N % 256 == 0, (
             f"down prefill requires N to be divisible by 256 for paired "
             f"128-wide tiles, got N={N}"
         )
+    # gfx950: the block-scale prefill Down adds each route's rows into the
+    # token-major output [M, N] with packed BF16 atomics (the caller clears it
+    # and launches no routing sum).
+    assert not atomic_out or (
+        alg == "prefill_1x4"
+        and down_path == "default"
+        and weight_quant_type == "per_1x128"
+        and fxh.get_gfx_runtime() == "gfx950"
+    ), "the atomic Down output is the gfx950 block-scale prefill Down's"
+    # A call with a row count (num_local_tokens): the sort clears the output
+    # rows below the count only, so the atomic Down zeroes the others.
+    assert not atomic_clear_tail or atomic_out
     assert down_n_split == 1 or (
         alg == "prefill_1x4"
         and down_path == "default"
         and (N // 64) % (2 * down_n_split) == 0
     ), f"Down N split {down_n_split} needs an even count of 64-wide tiles per part"
+    # Row block on the grid's x axis (dispatched first) instead of the N part.
+    assert not block_major or down_n_split > 1
     if weight_quant_type == "per_1x128":
         assert down_path == "default", "per_1x128 uses the default Down path"
         assert K % 128 == 0, f"per_1x128 Down requires K divisible by 128, got K={K}"
@@ -135,6 +154,33 @@ def compile_moe_gemm2(
         and K % 512 == 0
         and (N // 64) // down_n_split <= _K_OUTER_MAX_TILES
     )
+    # gfx950: the 32- and 64-row block-scale Down take the same loop when their
+    # workgroup owns at most _K_OUTER_MAX_TILES tiles (a row tuned with a Down
+    # split). Unrolled, 32 rows of a long K fill the registers of a CU (one
+    # wave per SIMD), 64 rows spill, and every row block walks all of the
+    # expert's columns.
+    if (
+        alg == "prefill_1x4"
+        and BLOCK_TILE_SIZE_M in (32, 64)
+        and weight_quant_type == "per_1x128"
+        and K > 512
+        and (N // 64) // down_n_split <= _K_OUTER_MAX_TILES
+        and fxh.get_gfx_runtime() == "gfx950"
+    ):
+        k_outer = True
+
+    # gfx950: a 16-row block-scale Down whose K is an odd count of 128-wide
+    # scale blocks (inter_dim 128, 384, 640) loads its activations in rounds of
+    # 4 KiB and one 2 KiB tail round (elsewhere the host config rejects that K).
+    a_tail = (
+        alg == "prefill_1x4"
+        and BLOCK_TILE_SIZE_M == 16
+        and weight_quant_type == "per_1x128"
+        and K % 256 == 128
+    )
+    assert (
+        not a_tail or fxh.get_gfx_runtime() == "gfx950"
+    ), "the 16-row block-scale Down takes K % 256 == 128 on gfx950 only"
 
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(
         K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK
@@ -543,10 +589,50 @@ def compile_moe_gemm2(
         # The cache holds IR of one trace, and a launcher can be traced again.
         flyobj.clear_all()
         e_idx = fx.gpu.block_idx.y
+        n_part = fx.gpu.block_idx.x
+        if fx.const_expr(block_major):
+            e_idx = fx.gpu.block_idx.x
+            n_part = fx.gpu.block_idx.y
 
         flyobj.bid = e_idx
 
         max_valid_id = fxh.view_as_torch_tensor(p_num_valid_ids, (1,), fx.Int32)[0]
+
+        if fx.const_expr(atomic_clear_tail):
+            # No route adds to a row at or past the count the sort stored
+            # behind the valid ids, and the sort cleared none of them: the
+            # workgroups of block b zero row count + b, each its part of the
+            # columns (the caller keeps the grid at M blocks or more). One wave
+            # stores a BF16 pair per thread, 128 columns a round.
+            tail_row = (
+                fxh.view_as_torch_tensor(p_num_valid_ids, (2,), fx.Int32)[1] + e_idx
+            )
+            tail_cols = N // down_n_split
+            tail_live = (tail_row < M).select(
+                (fx.gpu.thread_idx.x < 64).select(fx.Int32(1), fx.Int32(0)),
+                fx.Int32(0),
+            )
+            if tail_live == 1:
+                tail_out = fx.make_view(
+                    fxh._as_ptr(p_output, fx.BFloat16)
+                    + (fx.Int64(tail_row) * N + fx.Int64(n_part * tail_cols)),
+                    fx.make_layout(tail_cols, 1),
+                )
+                tail_out = fx.rocdl.make_buffer_tensor(
+                    tail_out,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(tail_cols) * 2,
+                )
+                tail_atom = fx.make_copy_atom(fx.rocdl.BufferCopy(32), fx.BFloat16)
+                for tail_dst, _ in fxh.all_copy_atoms(
+                    tail_out,
+                    fx.make_view(0, fx.make_layout(tail_cols, 1)),
+                    atom_bits=32,
+                    num_threads=64,
+                ):
+                    tail_zero = fx.make_fragment_like(tail_dst)
+                    tail_zero.fill(0)
+                    fx.copy(tail_atom, tail_zero, tail_dst)
 
         if e_idx * BLOCK_TILE_SIZE_M < max_valid_id:
             arg_p_input = fxh.view_as_torch_tensor(p_input, (M, TOPK, K), weight_dtype)
@@ -580,7 +666,7 @@ def compile_moe_gemm2(
 
             arg_p_weight = fx.rocdl.make_buffer_tensor(arg_p_weight, max_size=False)
             arg_p_output = fx.rocdl.make_buffer_tensor(arg_p_output, max_size=False)
-            if fx.const_expr(BLOCK_TILE_SIZE_M == 16):
+            if fx.const_expr(BLOCK_TILE_SIZE_M == 16 and not atomic_out):
                 # sorted_sum reads only routed rows, and at 16 rows most of a
                 # block is padding: a thread whose row is padding stores out of
                 # the buffer's range, which drops the store. (The coalesced
@@ -609,7 +695,7 @@ def compile_moe_gemm2(
             act_dtype = weight_dtype
 
             if fx.const_expr(k_outer):
-                # Two buffers of one K block of the 16 rows, and the C staging.
+                # Two buffers of one K block of the rows, and the C staging.
                 @fx.struct
                 class SharedStorage:
                     A0: fx.Array[act_dtype, BLOCK_M * 128, 16]
@@ -668,41 +754,62 @@ def compile_moe_gemm2(
                 return fx.group(x, 0, -1)
 
             if fx.const_expr(k_outer):
-                # One 64-bit atom per thread and K block: thread -> (row, 8 K).
-                a_in_atom = flyobj.get_buffer_copy_atom(arg_p_input.dtype, 64)
-                a_lds_atom = flyobj.get_universal_copy_atom(act_dtype, 64)
-                a_stage = fx.make_rmem_tensor(fx.make_layout(8, 1), act_dtype)
+                # One atom per thread and K block: thread -> (row, 8 K) with
+                # 64-bit atoms at 16 rows, (row, 16 K) with 128-bit at 32 rows;
+                # 64 rows take two rounds of 128-bit atoms.
+                a_atom_k = min(BLOCK_M, 32) // 2
+                a_rounds = (BLOCK_M * 128) // (256 * a_atom_k)
+                a_in_atom = flyobj.get_buffer_copy_atom(arg_p_input.dtype, 8 * a_atom_k)
+                a_lds_atom = flyobj.get_universal_copy_atom(act_dtype, 8 * a_atom_k)
+                a_stage = [
+                    fx.make_rmem_tensor(fx.make_layout(a_atom_k, 1), act_dtype)
+                    for _ in fx.range_constexpr(a_rounds)
+                ]
                 a_lds_dst = []
+                a_row_id = [None] * a_rounds
+                a_col = [None] * a_rounds
                 for a_block in lds_a_blocks:
-                    for dst, row, col in fxh.all_copy_atoms(
-                        flatten_A(a_block),
-                        flatten_A(
-                            fxh.make_1d_coord_tensor(
-                                a_block, 0, fx.get_iter(arg_p_sorted_ids)
-                            )
-                        ),
-                        flatten_A(
-                            fxh.make_1d_coord_tensor(a_block, 1, fx.make_int_tuple(0))
-                        ),
-                        atom_bits=64,
-                        num_threads=256,
+                    a_lds_dst.append([])
+                    for a_round, (dst, row, col) in enumerate(
+                        fxh.all_copy_atoms(
+                            flatten_A(a_block),
+                            flatten_A(
+                                fxh.make_1d_coord_tensor(
+                                    a_block, 0, fx.get_iter(arg_p_sorted_ids)
+                                )
+                            ),
+                            flatten_A(
+                                fxh.make_1d_coord_tensor(
+                                    a_block, 1, fx.make_int_tuple(0)
+                                )
+                            ),
+                            atom_bits=8 * a_atom_k,
+                            num_threads=256,
+                        )
                     ):
-                        a_lds_dst.append(dst)
-                        a_row_id = row[0].bitcast(fx.Uint32)
-                        a_col = col[0]
+                        a_lds_dst[-1].append(dst)
+                        a_row_id[a_round] = row[0].bitcast(fx.Uint32)
+                        a_col[a_round] = col[0]
 
                 def fetch_a_block(kb):
-                    atom_ptr = (
-                        fx.get_iter(arg_p_input)
-                        + arg_p_input.layout(a_row_id & 0xFFFFFF, a_row_id >> 24, a_col)
-                        + kb * 128
-                    )
-                    fx.copy(
-                        a_in_atom, fx.make_view(atom_ptr, fx.make_layout(8, 1)), a_stage
-                    )
+                    for a_round in fx.range_constexpr(a_rounds):
+                        row_id = a_row_id[a_round]
+                        atom_ptr = (
+                            fx.get_iter(arg_p_input)
+                            + arg_p_input.layout(
+                                row_id & 0xFFFFFF, row_id >> 24, a_col[a_round]
+                            )
+                            + kb * 128
+                        )
+                        fx.copy(
+                            a_in_atom,
+                            fx.make_view(atom_ptr, fx.make_layout(a_atom_k, 1)),
+                            a_stage[a_round],
+                        )
 
                 def publish_a_block(buf):
-                    fx.copy(a_lds_atom, a_stage, a_lds_dst[buf])
+                    for a_round in fx.range_constexpr(a_rounds):
+                        fx.copy(a_lds_atom, a_stage[a_round], a_lds_dst[buf][a_round])
 
                 lds_a_tiles = [
                     fx.flat_divide(a_block, (BLOCK_M, BLOCK_K))
@@ -716,26 +823,65 @@ def compile_moe_gemm2(
                 cp_cols = flatten_A(
                     fxh.make_1d_coord_tensor(ldsA0, 1, fx.make_int_tuple(0))
                 )
-                for dst, row, col in fxh.all_copy_atoms(
-                    cp_ldsA0, cp_rows, cp_cols, atom_bits=128, num_threads=256
-                ):
-                    sorted_id = row[0].bitcast(fx.Uint32)
-                    atom_A = fxh.atom_tensor(
-                        arg_p_input,
-                        (sorted_id & 0xFFFFFF, sorted_id >> 24, col[0]),
-                        128,
-                    )
-                    fx.copy(cp_atom, atom_A, dst)
+                if fx.const_expr(a_tail):
+                    # 16 rows of a K with an odd count of 128-wide blocks: the
+                    # 256 threads copy 4 KiB per round of 128-bit atoms, which
+                    # leaves 2 KiB (16 rows x 128 of K, as bytes of the tile) for
+                    # one more round of 64-bit atoms.
+                    a_rounds = (BLOCK_M * K) // 4096
+                    a_tid = fx.gpu.thread_idx.x
+                    for a_bits, a_first, a_count in (
+                        (128, 0, a_rounds),
+                        (64, 2 * a_rounds, 1),
+                    ):
+                        a_atom = flyobj.get_buffer_copy_atom(arg_p_input.dtype, a_bits)
+                        a_parts = [
+                            fx.logical_divide(t, fx.make_layout(a_bits // 8, 1))
+                            for t in (cp_ldsA0, cp_rows, cp_cols)
+                        ]
+                        for a_round in fx.range_constexpr(a_count):
+                            dst, row, col = [
+                                t[[None, a_tid + 256 * (a_first + a_round)]]
+                                for t in a_parts
+                            ]
+                            sorted_id = row[0].bitcast(fx.Uint32)
+                            atom_A = fxh.atom_tensor(
+                                arg_p_input,
+                                (sorted_id & 0xFFFFFF, sorted_id >> 24, col[0]),
+                                a_bits,
+                            )
+                            fx.copy(a_atom, atom_A, dst)
+                else:
+                    for dst, row, col in fxh.all_copy_atoms(
+                        cp_ldsA0, cp_rows, cp_cols, atom_bits=128, num_threads=256
+                    ):
+                        sorted_id = row[0].bitcast(fx.Uint32)
+                        atom_A = fxh.atom_tensor(
+                            arg_p_input,
+                            (sorted_id & 0xFFFFFF, sorted_id >> 24, col[0]),
+                            128,
+                        )
+                        fx.copy(cp_atom, atom_A, dst)
                 fx.gpu.barrier()
 
                 ldsA = fx.flat_divide(ldsA0, (BLOCK_M, BLOCK_K))
             weight = fx.flat_divide(arg_p_weight, (BLOCK_N, BLOCK_K))
 
+            def load_weight_frag(*args):
+                # A row that reads each weight tile once per call streams it
+                # past the cache (non-temporal loads).
+                if fx.const_expr(nt_weight):
+                    return flyobj.load_tiled_mma_fragA(*args, cache_modifier=2)
+                return flyobj.load_tiled_mma_fragA(*args)
+
             # Each workgroup of a block's row runs one part of the N tiles.
             nBN = fxh.div_up(N, BLOCK_N) // down_n_split
             nBK = fxh.div_up(K, BLOCK_K)
             if fx.const_expr(down_n_split > 1):
-                n_base = fx.gpu.block_idx.x * nBN
+                if fx.const_expr(block_major):
+                    n_base = fx.gpu.block_idx.y * nBN
+                else:
+                    n_base = fx.gpu.block_idx.x * nBN
 
                 def n_tile(i):
                     return n_base + i
@@ -967,6 +1113,60 @@ def compile_moe_gemm2(
 
             thrv_ldsCt = flyobj.get_partition_D(tcopy, ldsCt)
 
+            if fx.const_expr(atomic_out):
+                # gfx950: the staged tile is added to the token rows of the
+                # output, one BF16 pair per thread and round. 32 threads cover
+                # the 64 columns of a row, so each atomic of a wave writes the
+                # whole 128-byte lines of two rows and no line twice (threads
+                # that share lines across waves or rounds take 2.3x the call).
+                tcopy_add, cp_add = flyobj.get_tiled_copy_coalesced_mn(
+                    ldsC[None, None, 0], copy_atom_bits=32, num_threads=256
+                )
+                thrv_add = tcopy_add.partition_S(ldsC)
+                frag_add = fx.make_fragment_like(thrv_add[None, None, None, 0])
+                # The thread's first row and column of the tile, from the copy's
+                # own thread layout.
+                add_pos = tcopy_add.partition_D(
+                    fx.make_view(
+                        fx.inttoptr(
+                            fx.PointerType.get(fx.Int8.ir_type, 1, 512), fx.Int32(0)
+                        ),
+                        fx.make_layout((BLOCK_M, BLOCK_N), (BLOCK_N, 1)),
+                    )
+                )
+                add_layout = fx.get_layout(add_pos)
+                add_rounds = fx.size(fx.get_shape(add_pos)[1]).to_py_value()
+                assert fx.size(fx.get_shape(add_pos)[2]).to_py_value() == 1
+                assert fx.crd2idx((1, 0, 0), add_layout).to_py_value() == 1
+                add_first = fx.Int32(fx.ptrtoint(fx.get_iter(add_pos)))
+                add_routes = []
+                for m in fx.range_constexpr(add_rounds):
+                    round_off = fx.crd2idx((0, m, 0), add_layout).to_py_value()
+                    assert round_off % BLOCK_N == 0
+                    sorted_id = arg_p_sorted_ids[
+                        add_first // BLOCK_N + round_off // BLOCK_N
+                    ]
+                    token = sorted_id & 0xFFFFFF
+                    # Sorting pads a block with rows of no token or no route.
+                    live = (token < M).select(
+                        (((sorted_id >> 24) & 0xFF) < TOPK).select(
+                            fx.Int32(1), fx.Int32(0)
+                        ),
+                        fx.Int32(0),
+                    )
+                    add_routes.append(
+                        (
+                            live,
+                            fxh._as_ptr(p_output, fx.BFloat16)
+                            + (fx.Int64(token) * N + fx.Int64(add_first % BLOCK_N)),
+                        )
+                    )
+
+                @flyc.jit
+                def add_route(live, ptr, values):
+                    if live == 1:
+                        fxh.atomic_add_bf16(ptr, values)
+
             def postprocess_store2lds(fragC, ldsc_idx):
                 if fx.const_expr(not block_scale):
                     for fc, fsw in fxh.all_elements(fragC, frag_sorted_weight):
@@ -980,6 +1180,15 @@ def compile_moe_gemm2(
             fragOut = fx.make_fragment_like(thrv_ldsC[None, None, None, 0])
 
             def postprocess_store2vmem(n, ldsc_idx):
+                if fx.const_expr(atomic_out):
+                    fx.copy(cp_add, thrv_add[None, None, None, ldsc_idx], frag_add)
+                    for m in fx.range_constexpr(add_rounds):
+                        add_route(
+                            add_routes[m][0],
+                            add_routes[m][1] + n * BLOCK_N,
+                            frag_add[None, m, 0].load(),
+                        )
+                    return
                 fx.copy(cp_ldsc, thrv_ldsC[None, None, None, ldsc_idx], fragOut)
                 fx.copy(cp_atom_out_128b, fragOut, thrv_out[None, None, None, 0, n])
 
@@ -1032,7 +1241,7 @@ def compile_moe_gemm2(
                 def fetch_w_block(kb, buf):
                     for t in fx.range_constexpr(nBN):
                         for k in fx.range_constexpr(128 // BLOCK_K):
-                            flyobj.load_tiled_mma_fragA(
+                            load_weight_frag(
                                 mm,
                                 weight,
                                 [
@@ -1117,7 +1326,7 @@ def compile_moe_gemm2(
             if fx.const_expr(not k_outer):
                 frag_weights = [None, None]
                 frag_pc_scales = [None, None]
-                frag_weights[0] = flyobj.load_tiled_mma_fragA(
+                frag_weights[0] = load_weight_frag(
                     mm, weight, [None, None, n_tile(0), None]
                 )
                 if fx.const_expr(arg_w_scale is not None):
@@ -1134,7 +1343,7 @@ def compile_moe_gemm2(
                     load_block_scales(n_tile(fx.Int32(1)), frag_pc_scales[1])
 
                 gemm_compute(frag_weights[0], frag_pc_scales[0], fragC[0])
-                frag_weights[1] = flyobj.load_tiled_mma_fragA(
+                frag_weights[1] = load_weight_frag(
                     mm, weight, [None, None, n_tile(1), None]
                 )
                 if fx.const_expr(arg_w_scale is not None):
@@ -1151,7 +1360,7 @@ def compile_moe_gemm2(
                     n = n_tile(n_local)
                     fxh.asm_mark("aaa")
                     postprocess_store2vmem(n, 0)
-                    flyobj.load_tiled_mma_fragA(
+                    load_weight_frag(
                         mm, weight, [None, None, n + 2, None], frag_weights[0]
                     )
                     if fx.const_expr(
@@ -1171,7 +1380,7 @@ def compile_moe_gemm2(
                     fxh.asm_mark("bbb")
 
                     postprocess_store2vmem(n + 1, 1)
-                    flyobj.load_tiled_mma_fragA(
+                    load_weight_frag(
                         mm, weight, [None, None, n + 3, None], frag_weights[1]
                     )
 
@@ -1303,7 +1512,11 @@ def compile_moe_gemm2(
             p_a_scale,
             M,
         ).launch(
-            grid=(down_n_split, task_num, 1),
+            grid=(
+                (task_num, down_n_split, 1)
+                if const_expr(block_major)
+                else (down_n_split, task_num, 1)
+            ),
             block=(256, 1, 1),
             stream=stream,
         )

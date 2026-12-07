@@ -133,8 +133,8 @@ def launcher_for(quant_type_str):
 
 
 def get_down_device_config():
-    if get_gfx_runtime() != "gfx942":
-        raise RuntimeError("specialized Down kernels require gfx942")
+    if get_gfx_runtime() not in ("gfx942", "gfx950"):
+        raise RuntimeError("specialized Down kernels require gfx942 or gfx950")
     is_mi308 = get_cu_num() == 80
     return is_mi308, 4 if is_mi308 else 8
 
@@ -579,8 +579,12 @@ class FlyObjCache:
         return fx.make_copy_atom(fx.UniversalCopy(copy_bits), dtype)
 
     @local_cache
-    def get_buffer_copy_atom(self, dtype, copy_bits):
+    def get_buffer_copy_atom(self, dtype, copy_bits, cache_modifier=0):
         assert copy_bits % dtype.width == 0
+        if cache_modifier:
+            return fx.make_copy_atom(
+                fx.rocdl.BufferCopy(copy_bits, cache_modifier), dtype
+            )
         return fx.make_copy_atom(fx.rocdl.BufferCopy(copy_bits), dtype)
 
     @local_cache
@@ -631,9 +635,17 @@ class FlyObjCache:
         return thrcopy.retile(frag)
 
     @flyc.jit
-    def load_tiled_mma_frag(self, mm, src, slice_coord, dst, abc, copy_atom_bits=128):
+    def load_tiled_mma_frag(
+        self, mm, src, slice_coord, dst, abc, copy_atom_bits=128, cache_modifier=0
+    ):
         assert abc in ["A", "B", "C"]
-        if fx.const_expr(src.address_space == rocdl.TargetAddressSpace.BufferDesc):
+        if fx.const_expr(cache_modifier != 0):
+            # Non-temporal (2) loads exist for buffer sources only.
+            assert src.address_space == rocdl.TargetAddressSpace.BufferDesc
+            copy_atom = self.get_buffer_copy_atom(
+                src.dtype, copy_atom_bits, cache_modifier
+            )
+        elif fx.const_expr(src.address_space == rocdl.TargetAddressSpace.BufferDesc):
             copy_atom = self.get_buffer_copy_atom(src.dtype, copy_atom_bits)
         else:
             copy_atom = self.get_universal_copy_atom(src.dtype, copy_atom_bits)
@@ -663,8 +675,12 @@ class FlyObjCache:
         return frag
 
     def load_tiled_mma_fragA(
-        self, mm, src, slice_coord=None, dst=None, copy_atom_bits=128
+        self, mm, src, slice_coord=None, dst=None, copy_atom_bits=128, cache_modifier=0
     ):
+        if cache_modifier:
+            return self.load_tiled_mma_frag(
+                mm, src, slice_coord, dst, "A", copy_atom_bits, cache_modifier
+            )
         return self.load_tiled_mma_frag(mm, src, slice_coord, dst, "A", copy_atom_bits)
 
     def load_tiled_mma_fragB(
@@ -784,6 +800,16 @@ def _cvt_fp8_bf16(src_tensor: fx.Tensor, dst_tensor: fx.Tensor):
 BLOCK_SCALE_K = 128
 # Largest float8_e4m3fnuz value (the gfx942 FP8 format).
 _E4M3_MAX = 240.0
+# Largest OCP float8_e4m3fn value (the gfx950 FP8 format).
+_E4M3FN_MAX = 448.0
+
+
+def e4m3_max():
+    """Largest value of the FP8 format of the arch the kernels are built for;
+    the in-kernel per-1x128 quant scales a group's absmax to it."""
+    return _E4M3FN_MAX if get_gfx_runtime() == "gfx950" else _E4M3_MAX
+
+
 # Floor of a group's absmax, as in the HIP per-group quant (csrc quant_amax_floor.h).
 _AMAX_FLOOR = 1e-10
 
@@ -864,7 +890,7 @@ def block_quant_to_lds(row, K, scale_lds, a_lds, lane, num_threads):
         for i in range_constexpr(1, 8):
             group_max = group_max.maximumf(fx.Float32(chunks[first + i]))
         scales[lane] = group_max.maximumf(fx.Float32(_AMAX_FLOOR)) * fx.Float32(
-            1.0 / _E4M3_MAX
+            1.0 / e4m3_max()
         )
     gpu.barrier()
     for r in range_constexpr(rounds):
@@ -881,12 +907,12 @@ def block_quant_to_lds(row, K, scale_lds, a_lds, lane, num_threads):
 
 
 def _round_bf16_to_e4m3(frag: fx.Tensor, inv_scale):
-    """Replace each BF16 value x by the e4m3fnuz value nearest x * inv_scale."""
+    """Replace each BF16 value x by the arch's e4m3 value nearest x * inv_scale."""
     layout = fx.get_layout(frag)
     count = fx.size(fx.get_shape(frag)).to_py_value()
     assert count % 4 == 0
-    lo = fx.Float32(-_E4M3_MAX)
-    hi = fx.Float32(_E4M3_MAX)
+    lo = fx.Float32(-e4m3_max())
+    hi = fx.Float32(e4m3_max())
     fm_fast = fx.arith.FastMathFlags.fast
     for base in range_constexpr(0, count, 4):
         crds = [fx.idx2crd(base + i, layout) for i in range_constexpr(4)]
