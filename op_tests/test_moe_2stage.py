@@ -3018,26 +3018,35 @@ def test_fused_moe_2stages_rejects_run_1stage():
             metadata, run_1stage=True, stage1=stage("stage1"), stage2=stage("stage2")
         )
 
-    try:
-        fused_moe_2stages(
-            torch.randn((token, model_dim), dtype=dtype),
-            torch.randn((E, inter_dim * 2, model_dim), dtype=dtype),
-            torch.randn((E, model_dim, inter_dim), dtype=dtype),
-            topk,
-            torch.arange(token, dtype=i32),
-            torch.ones(token, dtype=dtypes.fp32),
-            torch.zeros(token, dtype=i32),
-            torch.tensor([token], dtype=i32),
-            torch.empty((token, model_dim), dtype=dtype),
-            True,
-            32,
-            _metadata_transform=force_run_1stage,
-        )
-    except NotImplementedError as e:
-        assert "run_1stage" in str(e), e
-    else:
-        raise AssertionError("fused_moe_2stages accepted run_1stage metadata")
-    assert not calls, f"stages ran before the run_1stage check: {calls}"
+    # swiglu_limit=7.0: a bf16 SiLU limit passes get_2stage_cfgs unchecked
+    # (its limit gates cover per_1x128/per_Token/per_Tensor only), and a
+    # 1-stage kernel has no clamp, so the run_1stage check must catch it too.
+    for swiglu_limit in (None, 7.0):
+        try:
+            fused_moe_2stages(
+                torch.randn((token, model_dim), dtype=dtype),
+                torch.randn((E, inter_dim * 2, model_dim), dtype=dtype),
+                torch.randn((E, model_dim, inter_dim), dtype=dtype),
+                topk,
+                torch.arange(token, dtype=i32),
+                torch.ones(token, dtype=dtypes.fp32),
+                torch.zeros(token, dtype=i32),
+                torch.tensor([token], dtype=i32),
+                torch.empty((token, model_dim), dtype=dtype),
+                True,
+                32,
+                activation=aiter.ActivationType.Silu,
+                swiglu_limit=swiglu_limit,
+                _metadata_transform=force_run_1stage,
+            )
+        except NotImplementedError as e:
+            assert "run_1stage" in str(e), (swiglu_limit, e)
+        else:
+            raise AssertionError(
+                f"fused_moe_2stages accepted run_1stage metadata "
+                f"(swiglu_limit={swiglu_limit})"
+            )
+        assert not calls, f"stages ran before the run_1stage check: {calls}"
 
 
 def run_blockscale_limit_cases():
