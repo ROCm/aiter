@@ -19,7 +19,7 @@ import sys
 
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import (
     flydsl_gr_two_stage_combine_and_mix,
     fold_norm_weight,
@@ -170,7 +170,9 @@ def _validate_rdna(inp, tokens):
     )
     ex = (x.float() - xo).abs().max().item()
     if x.isnan().any() or ex > 0.2:
-        print(f"  [WARN] M={tokens}: x max-abs-err {ex:.3f} (nan={x.isnan().any().item()})")
+        print(
+            f"  [WARN] M={tokens}: x max-abs-err {ex:.3f} (nan={x.isnan().any().item()})"
+        )
 
 
 def _time_us_rdna(inp, iters, warmup_s):
@@ -239,7 +241,7 @@ def main():
     args = ap.parse_args()
     args.tokens_is_default = args.tokens == ap.get_default("tokens")
 
-    arch = get_gfx()
+    arch = get_gfx_runtime()
     if arch in RDNA_ARCHES:
         _bench_rdna(args, arch)
         return
