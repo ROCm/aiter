@@ -581,6 +581,16 @@ def test_template_plans(device):
     assert masked.identity != plans[1].identity
 
 
+def test_template_refuses_a_device_off_gfx950(device, monkeypatch):
+    """The engine resolves without `claims`: MegaMoEV2's GEMMs need gfx950."""
+    monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx942")
+    template = _v4_template(8192, routed=True)
+    for call in (template.bundle_plan, lambda: template.resolve(1, False)):
+        with pytest.raises(NotImplementedError, match="gfx950; this device is gfx942"):
+            call()
+    assert template._segment is None
+
+
 @pytest.mark.parametrize(
     "kw, route, dispatch",
     [

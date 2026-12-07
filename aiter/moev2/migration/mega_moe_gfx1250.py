@@ -147,8 +147,12 @@ def grouped_unsupported(dispatch: CommDispatchGfx1250, call) -> str | None:
     )
 
 
+def _supported_device() -> bool:
+    return get_gfx_runtime() in GFX1250
+
+
 def claims(call) -> bool:
-    if get_gfx_runtime() not in GFX1250:
+    if not _supported_device():
         return False
     mega = call["mega"]
     if not _op_floats_ok(mega, call):
@@ -342,6 +346,11 @@ class MegaMoEGfx1250Template(PlanSource):
         return dispatch.output_layout.value == "expert_grouped"
 
     def resolve(self, bucket: int, graph_capture: bool) -> BucketPlan:
+        if not _supported_device():
+            raise NotImplementedError(
+                f"{NAME}: MegaMoEGfx1250 runs on gfx1250; this device is "
+                f"{get_gfx_runtime()}"
+            )
         dispatch, combine = self._segments()
         wire = self._combine_wire(bucket)
         bound = self.recv_token_bound.get(bucket)

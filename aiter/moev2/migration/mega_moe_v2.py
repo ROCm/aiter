@@ -35,8 +35,13 @@ from ..segments.mega_moe_v2 import (
 NAME = "mega_moe_v2"
 
 
-def claims(call) -> bool:
+def _supported_device() -> bool:
+    """MegaMoEV2's GEMMs use CDNA4 MFMA_Scale: gfx950 only."""
     return get_gfx_runtime() == "gfx950"
+
+
+def claims(call) -> bool:
+    return _supported_device()
 
 
 def _torch_stream(stream):
@@ -264,16 +269,23 @@ class MegaMoEV2Template(PlanSource):
         )
 
     def bundle_plan(self):
-        """The instance's bundle plan on this device (as its constructor builds it)."""
+        """The instance's bundle plan on this device (as its constructor builds it);
+        off gfx950 (`claims`' device), NotImplementedError."""
         if self._plan is None:
+            if not _supported_device():
+                raise NotImplementedError(
+                    f"{NAME}: MegaMoEV2 runs on gfx950; this device is "
+                    f"{get_gfx_runtime()}"
+                )
             device = torch.device("cuda", torch.cuda.current_device())
             self._plan = self.spec().bundle_plan(get_gfx_runtime(), _num_cu(device))
         return self._plan
 
     def segment(self) -> MegaMoEV2Segment:
         if self._segment is None:
+            expected = structure(self.bundle_plan())
             self._segment = MegaMoEV2Segment.for_spec(self.spec(), self.weights)
-            self._segment.expected = structure(self.bundle_plan())
+            self._segment.expected = expected
         return self._segment
 
     def max_tokens(self, bucket: int):

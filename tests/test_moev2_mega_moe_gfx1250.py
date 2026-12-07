@@ -916,6 +916,7 @@ def test_engine_capture_warms_the_compact_plans(h, monkeypatch, bound):
 
 
 def test_template_plans(h, monkeypatch):
+    monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx1250")
     template = _template(
         _recipe(combine_wires=("bf16", "fp8")),
         combine_wire={8: "fp8"},
@@ -956,6 +957,14 @@ def test_template_plans(h, monkeypatch):
 def test_template_refuses(kw, match):
     with pytest.raises(ValueError, match=match):
         _template(**kw)
+
+
+def test_template_refuses_a_device_off_gfx1250(monkeypatch):
+    monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx950")
+    template = _template()
+    with pytest.raises(NotImplementedError, match="gfx1250; this device is gfx950"):
+        template.resolve(4, False)
+    assert template._dispatch is None
 
 
 def test_prepare_checks_the_group(h, monkeypatch):

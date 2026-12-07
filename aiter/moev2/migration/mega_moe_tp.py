@@ -36,8 +36,12 @@ TAIL = ("res_in", "res_out", "norm_w")
 TAIL_BF16 = "tail_bf16"
 
 
-def claims(call) -> bool:
+def _supported_device() -> bool:
     return get_gfx_runtime() == "gfx950"
+
+
+def claims(call) -> bool:
+    return _supported_device()
 
 
 def forward(small: MegaMoeTPSmall, bigm: MegaMoeTPBigM, call):
@@ -191,6 +195,11 @@ class MegaMoeTPTemplate(PlanSource):
     # PlanSource.
 
     def resolve(self, bucket: int, graph_capture: bool) -> BucketPlan:
+        if not _supported_device():
+            raise NotImplementedError(
+                f"{NAME}: MegaMoeTP runs on gfx950; this device is "
+                f"{get_gfx_runtime()}"
+            )
         parts = self._parts(bucket)
         describe = [
             (s, first, last, MoePlan((SegmentChoice(s, s.params()),), "default"))

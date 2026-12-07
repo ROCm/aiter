@@ -244,8 +244,10 @@ def _tail(m, seed=1):
     return res, res.clone(), torch.randn(H, generator=g).to(torch.bfloat16)
 
 
-def _gfx950():
-    return mock.patch.object(path, "get_gfx_runtime", return_value="gfx950")
+@pytest.fixture(autouse=True)
+def _on_gfx950(monkeypatch):
+    """The device the templates resolve for (`claims`' device)."""
+    monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx950")
 
 
 def _kcopy():
@@ -257,7 +259,7 @@ def _both(build, call):
     got = []
     for mode in ("off", "mega_moe_tp"):
         mtp = build()
-        with moev2_mode(mode), _gfx950(), _kcopy():
+        with moev2_mode(mode), _kcopy():
             try:
                 result = _value(call(mtp))
             except Exception as exc:  # noqa: BLE001
@@ -349,6 +351,12 @@ def test_off_gfx950_stays_legacy():
     ):
         mtp.forward(x, wts, ids)
     assert runs == [] and mtp.log[-1][0] == "small"
+
+
+def test_template_refuses_a_device_off_gfx950(monkeypatch):
+    monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx942")
+    with pytest.raises(NotImplementedError, match="gfx950; this device is gfx942"):
+        path.MegaMoeTPTemplate(_Fake()).resolve(1, False)
 
 
 def test_hook_passes_every_argument():
