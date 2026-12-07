@@ -910,6 +910,62 @@ def test_the_8wave_query_names_the_kernel_the_dispatch_runs(monkeypatch, case):
     )
 
 
+def _preshuffled_operands(m=300, n=512, k=512, dtype=torch.uint8):
+    """CPU operands with a pre-shuffled 1x32 scale pair: 1-D, rows padded to 256."""
+    pad = lambda r: -(-r // 256) * 256
+    x = torch.empty((m, k), dtype=torch.float8_e4m3fn)
+    w = torch.empty((n, k), dtype=torch.float8_e4m3fn)
+    xs = torch.empty(pad(m) * k // 32, dtype=dtype)
+    ws = torch.empty(pad(n) * k // 32, dtype=dtype)
+    return x, w, xs, ws
+
+
+@pytest.mark.parametrize("case", _8WAVE_QUERY_CASES)
+def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
+    monkeypatch, case
+):
+    """`gemm_a8w8_blockscale(isBpreshuffled=True)` with a pre-shuffled 1x32 pair
+    runs the 8-wave kernel `mxscale_bpreshuffle_8wave_kernel` names, on the
+    scales as given, into a bf16 [M, N]; ValueError where it names none."""
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
+
+    row, ran = _8wave_query_row(case), []
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
+    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
+    monkeypatch.setattr(
+        w8,
+        "run_gemm_a8w8_mxfp8_8wave",
+        lambda x, w, xs, ws, y, name: ran.append((xs, ws, y, name)) or y,
+    )
+    x, w, xs, ws = _preshuffled_operands()
+    if case != "8wave":
+        with pytest.raises(ValueError, match="8-wave kernel only"):
+            gemm_op_a8w8.gemm_a8w8_blockscale(x, w, xs, ws, isBpreshuffled=True)
+        assert not ran
+        return
+    out = gemm_op_a8w8.gemm_a8w8_blockscale(x, w, xs, ws, isBpreshuffled=True)
+    ((xs_run, ws_run, y, name),) = ran
+    assert name == row["kernelName"]
+    assert out is y and y.shape == (300, 512) and y.dtype == torch.bfloat16
+    assert xs_run.dtype == ws_run.dtype == torch.float8_e8m0fnu
+    assert (xs_run.data_ptr(), ws_run.data_ptr()) == (xs.data_ptr(), ws.data_ptr())
+
+
+def test_the_public_gemm_refuses_preshuffled_scales_off_bf16_or_split(monkeypatch):
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
+
+    row = _8wave_query_row("8wave")
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
+    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
+    args = _preshuffled_operands()
+    with pytest.raises(ValueError, match="bf16 output"):
+        gemm_op_a8w8.gemm_a8w8_blockscale(
+            *args, dtype=torch.float16, isBpreshuffled=True
+        )
+    with pytest.raises(AssertionError, match="split_k"):
+        gemm_op_a8w8.gemm_a8w8_blockscale(*args, isBpreshuffled=True, split_k=2)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or gemm_op_a8w8.get_gfx() != "gfx950",
     reason="the preshuffled e8m0 GEMM runs on gfx950",
@@ -917,10 +973,9 @@ def test_the_8wave_query_names_the_kernel_the_dispatch_runs(monkeypatch, case):
 @pytest.mark.parametrize("m", [1024, 3001, 8192])
 def test_the_8wave_kernel_it_names_reads_preshuffled_scales_bitwise(m):
     """On MiniMax-M3's tuned table: qkv (9856 x 6144) runs the 8-wave kernel from
-    1024 rows, and that kernel on `shuffle_scale` scales gives the public
-    GEMM's bytes on row-major ones; o_proj (6144 x 8192, bmm and 4-wave rows)
-    gets None."""
-    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import run_gemm_a8w8_mxfp8_8wave
+    1024 rows, and the public GEMM on its `shuffle_scale` scales gives the
+    public GEMM's bytes on row-major ones; o_proj (6144 x 8192, bmm and 4-wave
+    rows) gets None."""
     from aiter.ops.shuffle import shuffle_scale, shuffle_weight
     from aiter.utility import dtypes
 
@@ -938,13 +993,12 @@ def test_the_8wave_kernel_it_names_reads_preshuffled_scales_bitwise(m):
     want = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
         x, wq, xs.view(e8), ws.view(e8)
     )
-    got = run_gemm_a8w8_mxfp8_8wave(
+    got = gemm_op_a8w8.gemm_a8w8_blockscale(
         x,
         wq,
         shuffle_scale(xs.view(e8)).view(-1),
         shuffle_scale(ws.view(e8)).view(-1),
-        torch.empty((m, n), dtype=torch.bfloat16, device="cuda"),
-        name,
+        isBpreshuffled=True,
     )
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 

@@ -1700,8 +1700,8 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
     The 8-wave kernel also reads both scales pre-shuffled (1-D, the
     ``shuffle_scale_w4`` layout over rows padded to 256), faster than
     row-major. A caller that writes the activation scales itself can write that
-    layout for exactly the GEMMs this names, and run them with
-    ``run_gemm_a8w8_mxfp8_8wave(XQ, WQ, x_scale, w_scale, Y, kernel_name)``.
+    layout for exactly the GEMMs this names, and pass them to
+    ``gemm_a8w8_blockscale(..., isBpreshuffled=True)``, which runs this kernel.
     """
     config = get_mxscale_bpreshuffle_config(m, n, k, "1x32")
     if not _mxfp8_8wave_row(config) or config["libtype"] != "flydsl":
@@ -1709,6 +1709,44 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
     from .flydsl.gemm_a8w8_mxfp8_8wave import fits_shape
 
     return str(config["kernelName"]) if fits_shape(m, n, k) else None
+
+
+def _preshuffled_group32(XQ, WQ, x_scale, w_scale) -> bool:
+    """Whether the scales are a pre-shuffled 1x32 E8M0 pair: 1-D (typed or
+    uint8), ``shuffle_scale_w4`` over rows padded to 256."""
+    if not (
+        XQ.ndim == WQ.ndim == 2
+        and x_scale.ndim == w_scale.ndim == 1
+        and x_scale.dtype in (dtypes.fp8_e8m0, torch.uint8)
+        and w_scale.dtype in (dtypes.fp8_e8m0, torch.uint8)
+    ):
+        return False
+    (m, k), n = XQ.shape, WQ.shape[0]
+    padded_m, padded_n = -(-m // 256) * 256, -(-n // 256) * 256
+    return (
+        x_scale.numel() == padded_m * k // 32 and w_scale.numel() == padded_n * k // 32
+    )
+
+
+def _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, dtype):
+    """A pre-shuffled 1x32 pair on (16, 16)-preshuffled weights: the 8-wave
+    kernel of the tuned row (`mxscale_bpreshuffle_8wave_kernel`), the only one
+    that reads that layout."""
+    (m, k), n = XQ.shape, WQ.shape[0]
+    kernel = mxscale_bpreshuffle_8wave_kernel(m, n, k)
+    if kernel is None or dtype != dtypes.bf16:
+        raise ValueError(
+            f"pre-shuffled 1x32 e8m0 scales run the 8-wave kernel only: bf16 output "
+            f"and a GEMM mxscale_bpreshuffle_8wave_kernel names, got M={m} N={n} "
+            f"K={k} {dtype=} (kernel {kernel})"
+        )
+    from .flydsl.gemm_a8w8_mxfp8_8wave import run_gemm_a8w8_mxfp8_8wave
+
+    Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+    e8m0 = dtypes.fp8_e8m0
+    return run_gemm_a8w8_mxfp8_8wave(
+        XQ, WQ, x_scale.view(e8m0), w_scale.view(e8m0), Y, kernel
+    )
 
 
 def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
@@ -1824,6 +1862,9 @@ def _gemm_a8w8_blockscale_native(
     calls this one, so that its dry run reaches the FlyDSL kernels of the
     tuned rows, as the bpreshuffle replay names ``out=``.
     """
+    if isBpreshuffled and _preshuffled_group32(XQ, WQ, x_scale, w_scale):
+        assert split_k is None, "pre-shuffled scales take no split_k override"
+        return _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, dtype)
     is_group32 = _group32_w_scale_block(XQ, WQ, x_scale, w_scale) is not None
     # A malformed byte-scale layout must not fall through to FP32 CK dispatch.
     assert (
@@ -1950,7 +1991,11 @@ def gemm_a8w8_blockscale(
     partition count without changing configured backend selection.
     Group32 with isBpreshuffled (weights shuffled (16, 16)) goes to
     gemm_a8w8_blockscale_bpreshuffle's E8M0 route and its
-    AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE table.
+    AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE table. There a
+    pre-shuffled 1x32 pair (1-D, ``shuffle_scale_w4`` over rows padded to 256)
+    runs the tuned row's 8-wave kernel, the only one that reads it, with a bf16
+    output; a GEMM ``mxscale_bpreshuffle_8wave_kernel`` names no kernel for
+    raises ValueError.
 
     Returns a newly allocated ``[M, N]`` tensor of ``dtype``; there is no
     caller-owned output buffer on this contract. ``gemm_a8w8_blockscale_bpreshuffle``
