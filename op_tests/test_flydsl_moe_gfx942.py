@@ -27,6 +27,7 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
     AUX_SORT_OPUS,
     _staged_2stage_cfgs,
+    flydsl_fallback_tag,
     fused_topk,
     get_2stage_cfgs,
     moe_sorting,
@@ -285,6 +286,7 @@ def test_config_strings():
         "64_256_128_True:default:0:",
         "16_256_256_True:atomic:0:s04",
         "16_256_256_True:atomic:0:nt-s08",
+        "64_256_128_True:atomic:0:al-nt",
         "064_256_128_True:default:0",
         "64_256_128_True:default:00",
         "64_256_128_True:default:0:nt:",
@@ -323,12 +325,32 @@ def test_config_strings():
         "64_128_64_False_True:default:0",
         "64_256_128_True:atomic:128",
         "16_16_16_False:atomic:0",
+        # al: the atomic Down of the 32-row and 64-row tiles only.
+        "16_256_256_True:atomic:0:al",
+        "64_256_128_True:default:0:al",
+        "64_256_128_True:atomic:0:al-al",
     ):
         try:
             Config.from_string(invalid)
         except ValueError:
             continue
         raise AssertionError(f"accepted invalid config {invalid!r}")
+    # A malformed string names the config, not an unpacking error.
+    for malformed in (
+        "64_256_True",
+        "64_256_128_True_True_False",
+        "64_256_128_True:default:0:nt:x",
+        "64_256_128_True:default",
+        "x_256_128_True",
+        "64_256_128_True:default:-1",
+        "",
+    ):
+        try:
+            Config.from_string(malformed)
+        except ValueError as error:
+            assert "config" in str(error).lower(), (malformed, error)
+            continue
+        raise AssertionError(f"accepted malformed config {malformed!r}")
     # BF16 inter_dim 640 overflows the Down LDS at M64 and fits at M32.
     wide = _Problem(2048, 513, 1280, 2560, 2560, 640, 11, "no")
     assert Config.from_string("64_128_128_True").unsupported_reason(wide)
@@ -370,10 +392,32 @@ def test_config_strings():
     assert atomic.unsupported_reason(fp8)
     block_scale = dataclasses.replace(fp8, quant_type="per_1x128")
     assert atomic.unsupported_reason(block_scale) is None
-    # The atomic Down composes with the nt and s<n> options; the batch-1 /
-    # direct configs take nt and sk (split-K Down) on block-scale rows only.
+    # nt, s<n> and sk (and the atomic Down) were measured with block scales
+    # only: per-token, per-tensor and BF16 problems reject them.
+    for quant in ("ptpc", "per_tensor", "no", ""):
+        other = dataclasses.replace(fp8, quant_type=quant)
+        for encoded in (
+            "16_256_256_True:default:0:nt",
+            "16_256_256_True:default:0:s4",
+            "16_256_256_True:default:0:nt-s8",
+            "64_256_128_True:default:0:nt",
+            "32_128_128_True:default:0:nt",
+            "16_16_16_False:default:0:nt",
+            "16_16_16_False:default:0:sk",
+            "64_256_128_True:atomic:0:al",
+        ):
+            assert Config.from_string(encoded).unsupported_reason(other), (
+                quant,
+                encoded,
+            )
+    # The atomic Down composes with the nt and s<n> options, and on the 32-row
+    # and 64-row tiles with al; the batch-1 / direct configs take nt and sk
+    # (split-K Down) on block-scale rows only.
     for encoded in (
         "64_256_128_True:atomic:0:nt",
+        "64_128_128_True:atomic:0:al",
+        "64_256_128_True:atomic:0:nt-al",
+        "32_256_128_True:atomic:0:al",
         "16_256_256_True:atomic:0:nt-s8",
         "16_256_256_True:atomic:0:s4",
         "16_16_16_False:default:0:nt",
@@ -383,8 +427,23 @@ def test_config_strings():
     ):
         config = Config.from_string(encoded)
         assert config.to_string() == encoded, encoded
-    for encoded in ("16_256_256_True:atomic:0:nt-s8", "64_256_128_True:atomic:0:nt"):
+    for encoded in (
+        "16_256_256_True:atomic:0:nt-s8",
+        "64_256_128_True:atomic:0:nt",
+        "64_256_128_True:atomic:0:al",
+    ):
         assert Config.from_string(encoded).unsupported_reason(block_scale) is None
+    # al orders the atomics of the 32-row and 64-row atomic Down; the 16-row one
+    # always issues them after the next loads.
+    assert fused_moe_gfx942._atomic_after_loads(
+        Config.from_string("16_256_256_True:atomic:0")
+    )
+    assert fused_moe_gfx942._atomic_after_loads(
+        Config.from_string("64_128_128_True:atomic:0:al")
+    )
+    assert not fused_moe_gfx942._atomic_after_loads(
+        Config.from_string("64_128_128_True:atomic:0")
+    )
     # 7168 has 112 Down tiles: 16 parts of 7 are not even.
     assert Config.from_string("16_256_256_True:atomic:0:nt-s16").unsupported_reason(
         block_scale
@@ -459,14 +518,18 @@ def test_num_local_tokens_dispatch():
         assert kernel(v41, 1, limit, True) is None
 
 
-def block_scale_dispatch(token, shape, activation, doweight_stage1, **options):
+def block_scale_dispatch(
+    token, shape, activation, doweight_stage1, cu_num=80, **options
+):
     """What get_2stage_cfgs resolves for a per_1x128 call of the shipped tuned
-    table at 80 CUs: the FlyDSL config string, or (CK stage-1 kernel, CK
-    stage-2 kernel, block_m)."""
+    tables at ``cu_num`` CUs (80 by default): the FlyDSL config string, or (CK
+    stage-1 kernel, CK stage-2 kernel, block_m)."""
     env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
     with patch.dict(os.environ, env, clear=True), patch(
         "aiter.fused_moe.cfg_2stages", None
-    ), patch("aiter.fused_moe.get_cu_num", return_value=80), patch(
+    ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
+        "aiter.fused_moe.get_cu_num", return_value=cu_num
+    ), patch(
         # Returns the chosen kernel name in place of its implementation.
         "aiter.fused_moe.resolve_fused_moe_impl",
         lambda name: name if name.startswith("impl__") else None,
@@ -615,6 +678,78 @@ def test_block_scale_dispatch():
         expected = row if kept else "16_256_256_True:default:0"
         assert isinstance(row, str) and got == expected, (token, shape, got)
         assert kept or Config.from_string(row).BLOCK_M > 16, (token, shape, row)
+
+
+def shipped_304_rows():
+    """(FlyDSL row, the CK row it replaced, swiglu_limit) of every gfx942
+    per_1x128 row of cu_num 304 that names this backend in the shipped tables;
+    the replaced row follows it under flydsl_fallback_tag."""
+    configs = Path(aiter.__file__).parent / "configs/model_configs"
+    rows = []
+    for name in (
+        "a8w8_blockscale_tuned_fmoe_mistral_large4_gfx942.csv",
+        "a8w8_blockscale_tuned_swiglu_limit_fmoe_gfx942.csv",
+    ):
+        table = pd.read_csv(configs / name, dtype=str, keep_default_na=False)
+        table = table[
+            (table["cu_num"] == "304") & (table["q_type"] == "QuantType.per_1x128")
+        ]
+        for _, row in table[
+            table["kernelName1"].str.startswith(f"impl__{IMPL}__")
+        ].iterrows():
+            tag = row["_tag"]
+            replaced = table[
+                (table["token"] == row["token"])
+                & (table["model_dim"] == row["model_dim"])
+                & (table["_tag"] == flydsl_fallback_tag(tag))
+            ]
+            assert len(replaced) == 1, (name, row["token"], tag)
+            limit = float(tag.split("=")[1]) if tag else None
+            rows.append((row, replaced.iloc[0], limit))
+    return rows
+
+
+def test_replaced_row_dispatch_304():
+    """At 304 CUs every FlyDSL row keeps the CK row it replaced next to it
+    (_tag flydsl_fallback, or swiglu_limit=N;flydsl_fallback in the swiglu_limit
+    table): a call the FlyDSL row cannot run gets that row's kernels and row
+    block, which the table reads never return otherwise. The plain call and a
+    call with a row count keep the FlyDSL row."""
+    rows = shipped_304_rows()
+    assert len(rows) == 20, len(rows)
+    for row, replaced, limit in rows:
+        token = int(row["token"])
+        shape = tuple(int(row[c]) for c in ("model_dim", "inter_dim", "expert", "topk"))
+        config = row["kernelName1"].rpartition("__")[2]
+        ck = (
+            replaced["kernelName1"],
+            replaced["kernelName2"],
+            int(replaced["block_m"]),
+        )
+        assert ck[0].startswith("moe_ck2stages_gemm1_"), ck
+
+        resolve = functools.partial(
+            block_scale_dispatch,
+            token,
+            shape,
+            ActivationType.Silu,
+            False,
+            cu_num=304,
+            swiglu_limit=limit,
+        )
+
+        assert resolve() == config, (token, shape, limit)
+        assert resolve(has_num_local_tokens=True) == config, (token, shape, limit)
+        for options in (
+            {"is_ep": True},
+            {"staged": True},
+            {"has_stage2_bias": True},
+            {"has_activation_scales": True},
+            {"has_stage2_scatter": True},
+            {"is_shuffled": False},
+        ):
+            got = resolve(**options)
+            assert got == ck, (token, shape, limit, options, got)
 
 
 def limit_table_dispatch(token, limit, rows):
