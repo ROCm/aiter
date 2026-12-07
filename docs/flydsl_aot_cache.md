@@ -271,11 +271,7 @@ warm-up of a shape at its lookup alone (the other ops still warm up), as a
 prebuild leaves no stamp, so each shape's first lookup would start a replay
 that finds its entries built;
 `GPU_ARCHS=<gfx> python -m aiter.aot.flydsl.gemm [--cu-num <cu>]` does the
-same by hand. `op_tests/flydsl_gemm_warm_up_coverage.py` checks, without a
-GPU, that the warm-up of every tuned GEMM table leaves no row to build at a
-launch, and `op_tests/flydsl_gemm_warm_up_first_call.py` measures on a
-device what a shape's first call costs and counts what its later calls
-trace or compile (nothing), against a control with the warm-up off. The shape is what the lookup asks for: N, K and the
+same by hand. The shape is what the lookup asks for: N, K and the
 table's other key columns (the weight dtype, the scale block, bias and the
 dtypes of a BF16 GEMM). It runs the GEMM replay of those rows,
 
@@ -675,8 +671,6 @@ instead of the op, so a replay that calls the public name never reaches
 FlyDSL (its rows are reported `[UNREACHED]`). A replay therefore calls what
 does not route: `gemm_a8w8_blockscale_bpreshuffle` with `out=`, and for
 `gemm_a8w8_blockscale` the op's body, `_gemm_a8w8_blockscale_native`.
-`op_tests/flydsl_gemm_warm_up_coverage.py` lists the rows of any GEMM table
-that request no entry.
 
 ## 5. Validated cases
 
