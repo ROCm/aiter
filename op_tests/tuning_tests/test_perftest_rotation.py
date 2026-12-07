@@ -432,6 +432,13 @@ class TestMoeWorkingSet(unittest.TestCase):
         ws = self.tuner.working_set_bytes(self.info(4096), "stage1")
         self.assertGreaterEqual(ws, 256 * 2 * 1024 * 2048)
 
+    def test_packed_four_bit_weights_count_half_a_byte(self):
+        w1_expert = 2 * 1024 * 2048
+        for q_dtype_w in (dtypes.i4x2, dtypes.fp4x2):
+            info = self.info(1)[:10] + (q_dtype_w,) + self.info(1)[11:]
+            ws = self.tuner.working_set_bytes(info, "stage1", used=5, rows=0)
+            self.assertEqual(ws, 5 * w1_expert // 2, q_dtype_w)
+
     def test_task_kwargs_keep_their_own_options(self):
         task = (
             (self.info(1), "stage1", "k", 16), None, (), None, (), {"use_nt": 1}, None, (), {}, None,

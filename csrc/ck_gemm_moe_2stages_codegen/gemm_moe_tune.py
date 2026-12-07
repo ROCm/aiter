@@ -3477,8 +3477,9 @@ class FmoeTuner(TunerCommon):
             used = expert * (1 - (1 - topk / expert) ** token)
         if rows is not None:
             token = rows
-        packed = 2 if q_dtype_w in (dtypes.fp4x2, dtypes.i4x2) else 1
-        w_bpe = self.get_bpe(q_dtype_w) / packed
+        # get_bpe() says 1 for fp4x2 but 0.5 for i4x2 (it is torch.int4), so name both.
+        packed_4bit = q_dtype_w in (dtypes.fp4x2, dtypes.i4x2)
+        w_bpe = 0.5 if packed_4bit else self.get_bpe(q_dtype_w)
         w1 = (2 if use_g1u1 else 1) * inter_dim * model_dim * w_bpe
         w2 = model_dim * inter_dim * w_bpe
         per_expert = {"stage1": w1, "stage2": w2}.get(stage, w1 + w2)
