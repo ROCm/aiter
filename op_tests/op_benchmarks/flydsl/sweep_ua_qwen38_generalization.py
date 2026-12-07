@@ -47,7 +47,7 @@ SCALE = 0.0625
 MAX_CTX = 131072  # FlyDSL _MAX_KV_TILES (2048) * 64-token tiles
 BLOCK_M = 128  # router/kernel packed-BN64 query-row tile
 FORCED_SPLITS = (1, 2, 4, 8, 16)
-FAMILIES_WITH_ORACLE = ("extend", "vextend", "prefill")
+FAMILIES_WITH_ORACLE = ("extend", "vextend", "prefill", "mixed")
 
 
 def build_heldout_points():
@@ -124,9 +124,12 @@ def build_points(scenario_set="main"):
     return pts
 
 
-def select_points(smoke, scenario_set="main"):
+def select_points(smoke, scenario_set="main", scenarios="all"):
     keep, skipped = [], []
+    names = None if scenarios == "all" else set(scenarios.split(","))
     for p in build_points(scenario_set):
+        if names is not None and p[1] not in names:
+            continue
         (skipped if max(p[3]) > MAX_CTX else keep).append(p)
     if smoke:
         keep = [p for p in keep if p[1] in ("prefill_512", "extend_512_on_3000")]
@@ -264,7 +267,7 @@ def run_point(cfg, page, pt, args, K, B):
         gl_ok = False
         row["gl_status"] = f"error: {type(e).__name__}: {str(e)[:150]}"
 
-    # Forced-split variants (extend and single-sequence prefill). Patching the module global works because
+    # Forced-split variants (extend, vextend, prefill and mixed). Patching the module global works because
     # flydsl_unified_attention resolves _packed_kv_splits at call time.
     orig_splits = K._packed_kv_splits
     forced = []
@@ -334,7 +337,7 @@ def run_job(args):
     pages = (
         list(PAGES) if args.pages == "all" else [int(p) for p in args.pages.split(",")]
     )
-    pts, skipped = select_points(args.smoke, args.scenario_set)
+    pts, skipped = select_points(args.smoke, args.scenario_set, args.scenarios)
     for p in skipped:
         print(f"SKIP {p[1]}: max kv {max(p[3])} > {MAX_CTX}", flush=True)
     if args.smoke:
@@ -373,7 +376,7 @@ def dry_run(args):
     pages = (
         list(PAGES) if args.pages == "all" else [int(p) for p in args.pages.split(",")]
     )
-    pts, skipped = select_points(args.smoke, args.scenario_set)
+    pts, skipped = select_points(args.smoke, args.scenario_set, args.scenarios)
     if args.smoke:
         cfgs, pages = cfgs[:1], pages[:1]
     for cfg in cfgs:
@@ -529,6 +532,11 @@ def main():
         choices=("main", "heldout", "gaps", "all"),
         default="main",
         help="main: the 28 shapes the split rule was fitted on; heldout: shapes it was not; gaps: large batches, off-grid, near-cap, short-q, decode-heavy",
+    )
+    ap.add_argument(
+        "--scenarios",
+        default="all",
+        help="comma list of scenario names (within --scenario-set) or 'all'",
     )
     ap.add_argument("--out", default="sweep_ua_qwen38_generalization.csv")
     ap.add_argument(
