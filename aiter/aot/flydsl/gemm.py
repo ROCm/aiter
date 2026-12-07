@@ -57,6 +57,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from aiter.aot.flydsl import replay as _replay
+from aiter.aot.flydsl.common import PREBUILD_GEMM_ENV
 from aiter.jit.core import AITER_CONFIGS
 
 LABEL = "GEMM"
@@ -236,11 +237,15 @@ def _a8w8_blockscale_mxscale_bpreshuffle(job: dict) -> None:
         dtype=dtypes.bf16,
         out=_empty(m, n, dtype=dtypes.bf16),  # skips the routed op, as above
     )
-    if (rows, cols, x_block) == (1, 32, 32) and mxscale_bpreshuffle_8wave_kernel(
-        m, n, k
+    if (
+        (rows, cols, x_block) == (1, 32, 32)
+        and os.environ.get(PREBUILD_GEMM_ENV, "0").strip() == "1"
+        and mxscale_bpreshuffle_8wave_kernel(m, n, k)
     ):
         # A caller that writes the scales pre-shuffled runs the same 8-wave row
-        # as another kernel (scale_preshuffled), so that one is built too.
+        # as another kernel (scale_preshuffled). A prebuild builds it too; the
+        # runtime warm-up of a shape does not, so callers that pass row-major
+        # scales do not pay for it, and the first pre-shuffled call builds it.
         padded_m, padded_n = -(-m // 256) * 256, -(-n // 256) * 256
         gemm_a8w8_blockscale_bpreshuffle(
             _empty(m, k, dtype=dtypes.fp8),

@@ -1422,11 +1422,12 @@ def test_bmm_unrecognised_tuned_name_warns_and_runs_heuristic(tmp_path, caplog):
 
 
 def test_aot_replays_the_preshuffled_8wave_kernel(tmp_path):
-    """AOT's replay of a 1x32 8-wave row also requests the kernel the public
-    GEMM launches for it on pre-shuffled scales (the 8-wave kernel's
-    scale_preshuffled variant), not only the row-major one."""
+    """A prebuild's replay of a 1x32 8-wave row (AITER_FLYDSL_AOT_PREBUILD_GEMM=1)
+    also requests the kernel the public GEMM launches for it on pre-shuffled
+    scales (the 8-wave kernel's scale_preshuffled variant); the runtime
+    warm-up's replay does not, so row-major callers do not build it."""
     from aiter.aot.flydsl import gemm as aot
-    from aiter.aot.flydsl.common import override_env
+    from aiter.aot.flydsl.common import PREBUILD_GEMM_ENV, override_env
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.aot.flydsl.replay import identified_kernels
     from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import make_mxfp8_8wave_kernel_name
@@ -1455,7 +1456,16 @@ def test_aot_replays_the_preshuffled_8wave_kernel(tmp_path):
             dry_run("gfx950", 256, python_ops=True),
         ):
             assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k) == name
-            with identified_kernels() as replayed:
+            with (
+                override_env(PREBUILD_GEMM_ENV, "0"),
+                identified_kernels() as warmed,
+            ):
+                for job in aot.parse_csv(str(csv_path)):
+                    aot.replay(job)
+            with (
+                override_env(PREBUILD_GEMM_ENV, "1"),
+                identified_kernels() as replayed,
+            ):
                 for job in aot.parse_csv(str(csv_path)):
                     aot.replay(job)
             e8m0 = dtypes.fp8_e8m0
@@ -1468,6 +1478,7 @@ def test_aot_replays_the_preshuffled_8wave_kernel(tmp_path):
                     scales_preshuffled=True,
                 )
             assert launched and launched <= replayed
+            assert not launched <= warmed
     finally:
         for cache in caches:
             cache.cache_clear()
