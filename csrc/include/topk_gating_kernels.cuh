@@ -100,6 +100,27 @@ inline bool topk_gating_prefer_optn_e128()
     return v;
 }
 
+// The single-wave kernel and its dispatch are measured on gfx1250 only; other
+// wave32 targets (gfx1201, ...) keep the multiwave / reg kernels. Cached per
+// device: the kernel needs 32-lane waves, so a process driving gfx1250 and a
+// wave64 GPU must not reuse one device's answer for the other.
+inline bool topk_gating_vwave_arch()
+{
+    static SynchronizedCache<int, bool> cache;
+    int device = -1;
+    HIP_CALL(hipGetDevice(&device));
+    return cache.get_or_create(device, []() { return get_gpu_arch() == "gfx1250"; });
+}
+
+// The wave64 single-wave path is measured on gfx950 only.
+inline bool topk_gating_gfx950_vwave_arch()
+{
+    static SynchronizedCache<int, bool> cache;
+    int device = -1;
+    HIP_CALL(hipGetDevice(&device));
+    return cache.get_or_create(device, []() { return get_gpu_arch() == "gfx950"; });
+}
+
 // E=512 prefill_n is measured on gfx942 and gfx950. Other archs (gfx1201,
 // gfx1250, ...) stay on the smem fallback until benchmarked.
 // Cached: get_gpu_arch() re-queries the driver on every call.
@@ -146,6 +167,15 @@ constexpr float SOFTPLUS_LOGIT_CLAMP = FLT_MAX;
 // Keep it far below any real routing sum while still preventing division by 0.
 constexpr float RENORM_SUM_FLOOR = 1e-20f;
 
+// Marks an expert already selected, or a lane with no candidate left. NaN, so it
+// ranks below every score, -inf included: fmaxf and v_max_f32 (IEEE maxNum) drop
+// it, and `NaN > x` is false, so a scan seeded with -inf never picks it (and has
+// to look for a -inf expert itself once no finite score is left). Scores never
+// hold NaN: invalid experts (NaN or -inf input) are stored as -inf, so they
+// still outbid this when a row has fewer than topk of them valid, and every
+// finite score, -FLT_MAX included, outbids them.
+constexpr float TAKEN = __builtin_nanf("");
+
 // Fused DPP warp argmax: 6x v_max_f32+DPP + ballot + ctzll + readlane ~= 9 instr.
 // NaN-safe: if all lanes have NaN (val_o == max_val is always false), ballot is 0
 // and ctzll(0) is UB.  Detect this via the ballot result and fall back to lane 0.
@@ -163,7 +193,10 @@ __device__ __forceinline__ void warpReduceMax_softplus(float& val_o, int& idx)
     val_o           = max_val;
 }
 
-template <int SCORE_FUNC>
+// SELECT: evaluate the sqrtsoftplus tail for every x and select, same result.
+// Behind the ternary the compiler masks it off per score, which keeps several
+// scores per lane from overlapping; with one score per lane it only costs.
+template <int SCORE_FUNC, bool SELECT = false>
 __device__ __forceinline__ float compute_score(float x)
 {
     if constexpr(SCORE_FUNC == SCORE_SIGMOID)
@@ -192,7 +225,17 @@ __device__ __forceinline__ float compute_score(float x)
         // Highest-precision path: pure libm (expf + log1pf), <=1 ULP.
         // Faster alternatives (commented out, ~0.5-1 ULP extra error):
         //   float sp = x > 20.0f ? x : log1pf(exp2f(x * 1.4426950408889634f));   // exp2f HW
-        float sp = x > 20.0f ? x : log2f(1.0f + exp2f(x * 1.4426950408889634f)) * 0.6931471805599453f;  // both HW
+        float sp;
+        if constexpr(SELECT)
+        {
+            const float sp_small =
+                log2f(1.0f + exp2f(x * 1.4426950408889634f)) * 0.6931471805599453f;
+            sp = x > 20.0f ? x : sp_small;
+        }
+        else
+            sp = x > 20.0f ? x
+                           : log2f(1.0f + exp2f(x * 1.4426950408889634f)) *
+                                 0.6931471805599453f; // both HW
         return sqrtf(sp);
     }
 }
@@ -201,18 +244,42 @@ __device__ __forceinline__ float compute_score(float x)
 // Sorting network (descending, 3 arrays co-permuted: vals, orig, idxs)
 // ---------------------------------------------------------------------------
 
-#define _CAS_DESC(v, o, id, i, j)                                    \
-    do                                                               \
-    {                                                                \
-        if((v)[i] < (v)[j])                                          \
-        {                                                            \
-            float _tv = (v)[i]; (v)[i] = (v)[j]; (v)[j] = _tv;      \
-            float _to = (o)[i]; (o)[i] = (o)[j]; (o)[j] = _to;      \
-            int _ti   = (id)[i]; (id)[i] = (id)[j]; (id)[j] = _ti;  \
-        }                                                            \
-    } while(0)
+// SELECT: swap with selects rather than a branch around the swap, same result.
+// The branch gets masked off one compare-exchange at a time, which serializes
+// the networks of independent lists; with one list per lane it can cost.
+template <bool SELECT>
+__device__ __forceinline__ void cas_desc(float* v, float* o, int* id, int i, int j)
+{
+    if constexpr(SELECT)
+    {
+        const bool sw  = v[i] < v[j];
+        const float vi = v[i], vj = v[j];
+        const float oi = o[i], oj = o[j];
+        const int ii = id[i], ij = id[j];
+        v[i]  = sw ? vj : vi;
+        v[j]  = sw ? vi : vj;
+        o[i]  = sw ? oj : oi;
+        o[j]  = sw ? oi : oj;
+        id[i] = sw ? ij : ii;
+        id[j] = sw ? ii : ij;
+    }
+    else if(v[i] < v[j])
+    {
+        float tv = v[i];
+        v[i]     = v[j];
+        v[j]     = tv;
+        float to = o[i];
+        o[i]     = o[j];
+        o[j]     = to;
+        int ti   = id[i];
+        id[i]    = id[j];
+        id[j]    = ti;
+    }
+}
 
-template <int N>
+#define _CAS_DESC(v, o, id, i, j) cas_desc<SELECT>(v, o, id, i, j)
+
+template <int N, bool SELECT = false>
 __device__ __forceinline__ void sort_network_desc(float* vals, float* orig, int* idxs)
 {
     if constexpr(N <= 1)
@@ -285,6 +352,14 @@ __device__ __forceinline__ void sort_network_desc(float* vals, float* orig, int*
 
 #undef _CAS_DESC
 
+// The reg kernel's select-form sort is measured on gfx950 and gfx1250 only;
+// other targets keep the branch form.
+#if defined(__gfx950__) || defined(__gfx1250__)
+constexpr bool REG_SORT_SELECT = true;
+#else
+constexpr bool REG_SORT_SELECT = false;
+#endif
+
 // ---------------------------------------------------------------------------
 // Register-only kernel (for expert counts divisible by WARP_SIZE)
 //
@@ -344,7 +419,10 @@ __global__ void topk_gating_kernel_opt(
             vals[i] += static_cast<float>(correction_bias[e]);
         // A NaN selection score never wins the argmax and would stall this
         // lane's cursor in the k-way merge (blocking its remaining experts);
-        // push NaN to the bottom so it is simply excluded.
+        // push NaN to the bottom, as -inf. An exhausted lane bids TAKEN, below
+        // it, so a row with fewer than topk valid experts still gets distinct
+        // ids. Repeated ids are not inert even at weight 0: the fused MoE
+        // kernels queue every pair.
         // fmaxf: v_max_f32 is IEEE maxNum, so it returns the non-NaN operand.
         // NOTE: folded away under -ffast-math (-ffinite-math-only), which aiter
         // does not use; if that changes, test the exponent/mantissa bits.
@@ -358,7 +436,7 @@ __global__ void topk_gating_kernel_opt(
         return;
 
     // Step 2: sort thread-local partition descending
-    sort_network_desc<EPT>(vals, orig, idxs);
+    sort_network_desc<EPT, REG_SORT_SELECT>(vals, orig, idxs);
 
     // Step 3: warp-level k-way merge
     // Winning lane = expert_idx & (WARP_SIZE-1) -> readlane broadcasts
@@ -370,7 +448,7 @@ __global__ void topk_gating_kernel_opt(
 
     for(int k = 0; k < topk; ++k)
     {
-        float my_val = (cursor < EPT) ? vals[cursor] : -INFINITY;
+        float my_val = (cursor < EPT) ? vals[cursor] : TAKEN;
         int   my_idx = (cursor < EPT) ? idxs[cursor] : 0;
 
         warpReduceMax_softplus(my_val, my_idx);
@@ -480,7 +558,7 @@ __global__ void topk_gating_kernel_opt_multiwave(
             vals[i] += static_cast<float>(correction_bias[e]);
         // A NaN selection score never wins the argmax and would stall this
         // lane's cursor in the k-way merge (blocking its remaining experts);
-        // push NaN to the bottom so it is simply excluded.
+        // push NaN to the bottom, above an exhausted lane; see opt kernel.
         // fmaxf: IEEE maxNum returns the non-NaN operand; see opt kernel.
         vals[i] = fmaxf(vals[i], -INFINITY);
     }
@@ -499,7 +577,7 @@ __global__ void topk_gating_kernel_opt_multiwave(
     int cursor = 0;
     for(int k = 0; k < topk; ++k)
     {
-        float my_val = (cursor < EPT) ? vals[cursor] : -INFINITY;
+        float my_val = (cursor < EPT) ? vals[cursor] : TAKEN;
         int   my_idx = (cursor < EPT) ? idxs[cursor] : 0;
 
         warpReduceMax_softplus(my_val, my_idx);
@@ -539,7 +617,7 @@ __global__ void topk_gating_kernel_opt_multiwave(
             for(int w = 1; w < WAVES_PER_TOKEN; ++w)
             {
                 float v = sm_val[w][ptr[w]];
-                if(v > bv) { bv = v; bw = w; }
+                if(v > bv || bv != bv) { bv = v; bw = w; } // a wave out of experts bids TAKEN
             }
             out_weight[k] = sm_weight[bw][ptr[bw]];
             out_idx[k]    = sm_idx[bw][ptr[bw]];
@@ -571,6 +649,230 @@ __global__ void topk_gating_kernel_opt_multiwave(
 }
 
 // ---------------------------------------------------------------------------
+template <int BYTES>
+struct vec_of_bytes;
+template <>
+struct vec_of_bytes<4>
+{
+    using type = uint;
+};
+template <>
+struct vec_of_bytes<8>
+{
+    using type = uint2;
+};
+template <>
+struct vec_of_bytes<16>
+{
+    using type = uint4;
+};
+
+// out[0..N) = p[0..N); VEC: as vector loads of up to 16 bytes, p aligned to
+// N elements (or 16 bytes).
+template <bool VEC, int N, typename T>
+__device__ __forceinline__ void loadv(const T* p, T* out)
+{
+    constexpr int BYTES = N * static_cast<int>(sizeof(T));
+    if constexpr(VEC && BYTES > 16)
+    {
+        loadv<VEC, N / 2>(p, out);
+        loadv<VEC, N / 2>(p + N / 2, out + N / 2);
+    }
+    else if constexpr(VEC && BYTES >= 4)
+    {
+        const auto u = *reinterpret_cast<const typename vec_of_bytes<BYTES>::type*>(p);
+        __builtin_memcpy(out, &u, sizeof(u));
+    }
+    else
+    {
+#pragma unroll
+        for(int j = 0; j < N; j++)
+            out[j] = p[j];
+    }
+}
+
+// Single-wave form of topk_gating_kernel_opt_multiwave<.., NUM_EXPERTS, WPT, ..>
+// for wave32, with its results bit for bit. With C = 32*WPT, the multiwave
+// kernel gives wave w, lane l the experts l + 32*w + C*i (i < EPT), sorts them
+// with sort_network_desc<EPT>, and then orders all experts by (value desc, w,
+// l, position in that sorted list): its in-wave argmax takes the lowest lane on
+// a tie and its merge the lowest wave. 32*w + l is just e % C.
+//
+// Here lane p loads experts C*i + WPT*p + g (g < WPT) -- contiguous, so vector
+// loads. For each g those EPT experts are exactly one of the multiwave lists
+// (the one with e % C == WPT*p + g), sorted with the same network. The order
+// key e % C = WPT*p + g then makes the global pick an argmax over lanes, lowest
+// lane on a tie, of each lane's best list front, lowest g on a tie. A list
+// that runs out yields (-inf, id 0, weight 0), as an exhausted lane does in the
+// multiwave argmax. The renorm sum is summed in selection order. No LDS, no
+// barrier. Requires blockDim.x == WARP_SIZE and topk <= MAXK. VEC_LOAD: the logit
+// rows and the bias are aligned to WPT elements.
+//
+// WPT == 1 also serves wave64: it is the register kernel's strided layout,
+// with the same lowest-lane tie order and results. Fewer, longer lists
+// select faster; WPT only sets the order among equal scores (by e % C).
+template <typename DTYPE_I,
+          typename DTYPE_B,
+          int NUM_EXPERTS,
+          int WPT,
+          bool need_renorm,
+          int SCORE_FUNC = SCORE_SQRTSOFTPLUS,
+          bool VEC_LOAD  = false>
+__global__ void topk_gating_kernel_opt_vwave(const DTYPE_I* __restrict__ gating_output,
+                                             const DTYPE_B* __restrict__ correction_bias,
+                                             float* __restrict__ topk_weights,
+                                             int* __restrict__ topk_ids,
+                                             const size_t stride_tk,
+                                             const int topk,
+                                             const int num_tokens,
+                                             const float routed_scaling_factor,
+                                             const int gating_stride,
+                                             const int num_shared_experts,
+                                             const int* __restrict__ num_valid_rows)
+{
+    constexpr int LANES = WARP_SIZE;
+    constexpr int G     = WPT;             // lists per lane
+    constexpr int C     = G * LANES;       // experts per chunk
+    constexpr int EPT   = NUM_EXPERTS / C; // list length
+    constexpr int MAXK  = 8;
+    static_assert(NUM_EXPERTS % C == 0 && (G & (G - 1)) == 0);
+
+    const int token_idx   = blockIdx.x;
+    const int lane_id     = static_cast<int>(threadIdx.x) & (LANES - 1);
+    auto const* input_ptr = gating_output + token_idx * gating_stride;
+
+    // All loads go out before any compute.
+    DTYPE_I raw[EPT][G];
+    DTYPE_B bias[EPT][G];
+#pragma unroll
+    for(int i = 0; i < EPT; i++)
+        loadv<VEC_LOAD, G>(input_ptr + i * C + G * lane_id, raw[i]);
+    if(correction_bias != nullptr)
+    {
+#pragma unroll
+        for(int i = 0; i < EPT; i++)
+            loadv<VEC_LOAD, G>(correction_bias + i * C + G * lane_id, bias[i]);
+    }
+
+    // Preserve the wave64 register path's early exit for padded rows.
+    if constexpr(LANES == 64)
+    {
+        if(write_if_pad_row(num_valid_rows, token_idx, input_ptr,
+                            topk_weights + token_idx * stride_tk,
+                            topk_ids + token_idx * stride_tk,
+                            NUM_EXPERTS, topk, num_shared_experts))
+            return;
+    }
+
+    float vals[G][EPT];
+    float orig[G][EPT];
+    int idxs[G][EPT];
+#pragma unroll
+    for(int g = 0; g < G; g++)
+    {
+#pragma unroll
+        for(int i = 0; i < EPT; i++)
+        {
+            float score = compute_score<SCORE_FUNC, true>(static_cast<float>(raw[i][g]));
+            orig[g][i]  = ::isnan(score) ? 0.0f : score;
+            vals[g][i]  = score;
+            idxs[g][i]  = i * C + G * lane_id + g;
+            if(correction_bias != nullptr)
+                vals[g][i] += static_cast<float>(bias[i][g]);
+            vals[g][i] = fmaxf(vals[g][i], -INFINITY); // NaN to the bottom; see opt kernel
+        }
+    }
+#pragma unroll
+    for(int g = 0; g < G; g++)
+        sort_network_desc<EPT, true>(vals[g], orig[g], idxs[g]);
+
+    float my_w = 0.0f;
+    int my_i   = 0;
+    float sum  = 0.0f;
+#pragma unroll
+    for(int k = 0; k < MAXK; ++k)
+    {
+        if(k >= topk)
+            break;
+        float cv  = vals[0][0];
+        float cwt = orig[0][0];
+        int ci    = idxs[0][0];
+        int cg    = 0;
+#pragma unroll
+        for(int g = 1; g < G; g++)
+        {
+            if(vals[g][0] > cv || cv != cv) // an emptied list heads with TAKEN
+            {
+                cv  = vals[g][0];
+                cwt = orig[g][0];
+                ci  = idxs[g][0];
+                cg  = g;
+            }
+        }
+        const float max_val   = multithread_reduce_max_dpp<LANES>(cv);
+#if defined(__GFX9__)
+        const uint64_t at_max = __ballot(cv == max_val);
+        const int win_lane   = (at_max != 0) ? __builtin_ctzll(at_max) : 0;
+#else
+        const unsigned at_max = static_cast<unsigned>(__ballot(cv == max_val));
+        const int win_lane    = (at_max != 0) ? __builtin_ctz(at_max) : 0;
+#endif
+
+        const int wg       = __builtin_amdgcn_readlane(cg, win_lane);
+        const float weight = __builtin_bit_cast(
+            float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, cwt), win_lane));
+        const int id = __builtin_amdgcn_readlane(ci, win_lane);
+
+        if(lane_id == win_lane)
+        {
+#pragma unroll
+            for(int g = 0; g < G; g++)
+            {
+                if(wg == g)
+                {
+#pragma unroll
+                    for(int i = 0; i < EPT - 1; i++)
+                    {
+                        vals[g][i] = vals[g][i + 1];
+                        orig[g][i] = orig[g][i + 1];
+                        idxs[g][i] = idxs[g][i + 1];
+                    }
+                    vals[g][EPT - 1] = TAKEN;
+                    orig[g][EPT - 1] = 0.0f;
+                    idxs[g][EPT - 1] = 0;
+                }
+            }
+        }
+        if constexpr(need_renorm)
+            sum += weight;
+        if(lane_id == k)
+        {
+            my_w = weight;
+            my_i = id;
+        }
+    }
+
+    float out_scale = routed_scaling_factor;
+    if constexpr(need_renorm)
+        out_scale = routed_scaling_factor / fmaxf(sum, RENORM_SUM_FLOOR);
+
+    const bool pad = LANES == 64 ? false : is_pad_row(num_valid_rows, token_idx);
+    if(lane_id < topk)
+    {
+        topk_weights[token_idx * stride_tk + lane_id] = pad ? 0.0f : my_w * out_scale;
+        topk_ids[token_idx * stride_tk + lane_id]     = pad ? -1 : my_i;
+    }
+    if(num_shared_experts > 0 && threadIdx.x == 0)
+    {
+        store_shared_expert_sigmoid(gating_output + token_idx * gating_stride,
+                                    topk_weights + token_idx * stride_tk,
+                                    NUM_EXPERTS,
+                                    topk,
+                                    num_shared_experts);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Sub-warp argmax over THREADS_PER_ROW aligned lanes: DPP max + ballot, the
 // sub-group form of warpReduceMax_softplus above.
 //
@@ -588,10 +890,63 @@ __global__ void topk_gating_kernel_opt_multiwave(
 // reachable, where the ballot is empty and needs a guard.
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ float readlane_f32(float v, int lane)
+{
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), lane));
+}
+
+// __shfl_xor(v, OFF) without ds_bpermute for OFF < 32.
+template <int OFF>
+__device__ __forceinline__ float lane_xor(float v)
+{
+#if defined(__GFX9__)
+    const int x = __builtin_bit_cast(int, v);
+    if constexpr(OFF == 1)
+        return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(x, 0xb1, 0xf, 0xf, true));
+    else if constexpr(OFF == 2)
+        return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(x, 0x4e, 0xf, 0xf, true));
+    else if constexpr(OFF == 4) // row_shl:4 into banks 0 and 2, row_shr:4 into banks 1 and 3
+    {
+        const int r = __builtin_amdgcn_mov_dpp(x, 0x104, 0xf, 0x5, true);
+        return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(r, x, 0x114, 0xf, 0xa, true));
+    }
+    else if constexpr(OFF == 8) // row_ror:8
+        return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(x, 0x128, 0xf, 0xf, true));
+    else if constexpr(OFF == 16) // ds_swizzle bit mode, xor_mask 0x10
+        return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(x, 0x401f));
+    else
+#endif
+        return __shfl_xor(v, OFF);
+}
+
+// Same pairing order as the __shfl_xor butterfly from N / 2 down to 1.
+template <int N, typename Op>
+__device__ __forceinline__ float xor_butterfly(float v, Op op)
+{
+    if constexpr(N > 32)
+        v = op(v, lane_xor<32>(v));
+    if constexpr(N > 16)
+        v = op(v, lane_xor<16>(v));
+    if constexpr(N > 8)
+        v = op(v, lane_xor<8>(v));
+    if constexpr(N > 4)
+        v = op(v, lane_xor<4>(v));
+    if constexpr(N > 2)
+        v = op(v, lane_xor<2>(v));
+    if constexpr(N > 1)
+        v = op(v, lane_xor<1>(v));
+    return v;
+}
+
 template <int THREADS_PER_ROW>
 __device__ __forceinline__ int subwarpArgmaxLane(float& val)
 {
-    const float max_val = multithread_reduce_max_dpp<THREADS_PER_ROW>(val);
+    float max_val;
+    if constexpr(THREADS_PER_ROW == WARP_SIZE)
+        max_val = readlane_f32(multithread_reduce_max_dpp<THREADS_PER_ROW, false>(val),
+                               THREADS_PER_ROW - 1);
+    else
+        max_val = multithread_reduce_max_dpp<THREADS_PER_ROW>(val);
 
     constexpr uint64_t GROUP_MASK =
         (THREADS_PER_ROW >= 64) ? ~0ull : ((1ull << THREADS_PER_ROW) - 1);
@@ -609,8 +964,16 @@ template <int THREADS_PER_ROW>
 __device__ __forceinline__ int subwarpArgmax(float& val, float& orig, int& idx)
 {
     const int winner = subwarpArgmaxLane<THREADS_PER_ROW>(val);
-    orig             = __shfl(orig, winner, THREADS_PER_ROW);
-    idx              = __shfl(idx, winner, THREADS_PER_ROW);
+    if constexpr(THREADS_PER_ROW == WARP_SIZE)
+    {
+        orig = readlane_f32(orig, winner);
+        idx  = __builtin_amdgcn_readlane(idx, winner);
+    }
+    else
+    {
+        orig = __shfl(orig, winner, THREADS_PER_ROW);
+        idx  = __shfl(idx, winner, THREADS_PER_ROW);
+    }
     return winner;
 }
 
@@ -678,7 +1041,7 @@ __global__ void topk_gating_kernel_opt_n(
             vals[i] += static_cast<float>(correction_bias[e]);
         // A NaN selection score never wins the argmax and would stall this
         // lane's cursor in the k-way merge (blocking its remaining experts);
-        // push NaN to the bottom so it is simply excluded.
+        // push NaN to the bottom, above an exhausted lane; see opt kernel.
         // fmaxf: IEEE maxNum returns the non-NaN operand; see opt kernel.
         vals[i] = fmaxf(vals[i], -INFINITY);
     }
@@ -692,7 +1055,7 @@ __global__ void topk_gating_kernel_opt_n(
 
     for(int k = 0; k < topk; ++k)
     {
-        float my_val  = (cursor < EPT) ? vals[cursor] : -INFINITY;
+        float my_val  = (cursor < EPT) ? vals[cursor] : TAKEN;
         float my_orig = (cursor < EPT) ? orig[cursor] : 0.0f;
         int   my_idx  = (cursor < EPT) ? idxs[cursor] : 0;
 
@@ -829,6 +1192,7 @@ void topk_gating_kernel_prefill(
                 // experts are lost.  The other kernels scrub NaN at load for the
                 // same reason; softmax does its own below.
                 // NOTE: ::isnan() is compiled away under -ffast-math; see opt kernel.
+                // -INFINITY stays above the TAKEN that clears a winner; see opt kernel.
                 row_chunk[elt] = ::isnan(row_chunk[elt]) ? -INFINITY : row_chunk[elt];
                 // NaN weight -> 0 so it cannot poison the renorm sum; see opt
                 // kernel. Softmax needs no equivalent: it overwrites row_orig
@@ -867,9 +1231,13 @@ void topk_gating_kernel_prefill(
 #pragma unroll
         for(int i = 1; i < VPT; i++)
             local_max = fmaxf(local_max, row_chunk[i]);
-#pragma unroll
-        for(int off = THREADS_PER_ROW >> 1; off >= 1; off >>= 1)
-            local_max = fmaxf(local_max, __shfl_xor(local_max, off));
+        // NaNs are scrubbed above, so the max is order-independent.
+        if constexpr(THREADS_PER_ROW == WARP_SIZE)
+            local_max = readlane_f32(
+                multithread_reduce_max_dpp<THREADS_PER_ROW, false>(local_max), THREADS_PER_ROW - 1);
+        else
+            local_max = xor_butterfly<THREADS_PER_ROW>(local_max,
+                                                       [](float a, float b) { return fmaxf(a, b); });
 
         float local_sum = 0.0f;
 #pragma unroll
@@ -886,9 +1254,8 @@ void topk_gating_kernel_prefill(
             row_chunk[i] = ex;
             local_sum += ex;
         }
-#pragma unroll
-        for(int off = THREADS_PER_ROW >> 1; off >= 1; off >>= 1)
-            local_sum += __shfl_xor(local_sum, off);
+        local_sum =
+            xor_butterfly<THREADS_PER_ROW>(local_sum, [](float a, float b) { return a + b; });
 
         // local_max == -Inf means the row had no valid expert at all. Every diff
         // is then -Inf - -Inf = NaN, which the +Inf case above reads as ex = 1.0,
@@ -908,7 +1275,8 @@ void topk_gating_kernel_prefill(
                 row_chunk[i] += static_cast<float>(correction_bias[lane_in_group * VPT + i]);
             // A NaN expert's probability is 0.0, same as a genuinely low
             // finite expert's -- bias alone could otherwise win it a slot.
-            // Force it back below any real selection score.
+            // Force it back below any real selection score, but above the
+            // TAKEN that clears a winner; see opt kernel.
             if(is_nan[i]) row_chunk[i] = -INFINITY;
         }
     }
@@ -923,15 +1291,20 @@ void topk_gating_kernel_prefill(
 
     for(int k = 0; k < topk; ++k)
     {
-        float local_val  = row_chunk[0];
+        // The max, then the first expert holding it. fmaxf (IEEE maxNum) skips
+        // TAKEN, and a lane with only TAKEN left bids NaN, which the group
+        // argmax drops the same way.
+        float local_val = row_chunk[0];
+#pragma unroll
+        for(int i = 1; i < VPT; ++i)
+            local_val = fmaxf(local_val, row_chunk[i]);
         float local_orig = row_orig[0];
         int   local_idx  = lane_in_group * VPT;
 #pragma unroll
-        for(int i = 1; i < VPT; ++i)
+        for(int i = VPT - 1; i >= 0; --i)
         {
-            if(row_chunk[i] > local_val)
+            if(row_chunk[i] == local_val)
             {
-                local_val  = row_chunk[i];
                 local_orig = row_orig[i];
                 local_idx  = lane_in_group * VPT + i;
             }
@@ -952,7 +1325,7 @@ void topk_gating_kernel_prefill(
         // winner == best_idx / VPT, but VPT is not a power of 2 for every expert
         // count (E=384 -> 12), so reuse the lane instead of dividing.
         if(lane_in_group == winner)
-            row_chunk[best_idx - winner * VPT] = -INFINITY;
+            row_chunk[best_idx - winner * VPT] = TAKEN;
     }
 
     if constexpr(need_renorm)
@@ -1025,6 +1398,7 @@ __global__ void topk_gating_kernel(
             {
                 if(correction_bias != nullptr)
                     gating[i] += static_cast<float>(correction_bias[e * vec_size + i]);
+                gating[i] = fmaxf(gating[i], -INFINITY); // NaN to the bottom; see opt kernel
             }
         }
         scores_vec[e] = gating;
@@ -1036,6 +1410,7 @@ __global__ void topk_gating_kernel(
         {
             if(correction_bias != nullptr)
                 scores[e] += static_cast<float>(correction_bias[e]);
+            scores[e] = fmaxf(scores[e], -INFINITY);
         }
     }
     __syncthreads();
@@ -1081,7 +1456,8 @@ __global__ void topk_gating_kernel(
                 scores[e] += static_cast<float>(correction_bias[e]);
             // A NaN expert's probability is 0.0, same as a genuinely low
             // finite expert's -- bias alone could otherwise win it a slot.
-            // Force it back below any real selection score.
+            // Force it back below any real selection score, but above the
+            // TAKEN that clears a winner; see opt kernel.
             if(::isnan(static_cast<float>(input_ptr[e])))
                 scores[e] = -INFINITY;
         }
@@ -1093,6 +1469,7 @@ __global__ void topk_gating_kernel(
     float topk_value  = 0.0f;
     for(int k = 0; k < topk; ++k)
     {
+        // Seeded with -inf, so TAKEN never wins; see TAKEN.
         float max_val = -INFINITY;
         int max_idx   = k;
         for(int e = threadIdx.x; e < num_experts_vec; e += blockDim.x)
@@ -1105,11 +1482,30 @@ __global__ void topk_gating_kernel(
             }
         }
         warpReduceMax_softplus(max_val, max_idx);
+        if(__builtin_expect(max_val == -INFINITY, 0))
+        {
+            // Only -inf experts are left: take one not yet TAKEN.
+            float left = -1.0f;
+            for(int e = threadIdx.x; e < num_experts_vec && left < 0.0f; e += blockDim.x)
+            {
+                f32vec tmp = scores_vec[e];
+#pragma unroll
+                for(size_t i = 0; i < vec_size; i++)
+                {
+                    if(left < 0.0f && tmp[i] == -INFINITY)
+                    {
+                        left    = 0.0f;
+                        max_idx = e * vec_size + i;
+                    }
+                }
+            }
+            warpReduceMax_softplus(left, max_idx);
+        }
         if(correction_bias != nullptr)
             max_val -= static_cast<float>(correction_bias[max_idx]);
-        scores[max_idx] = -INFINITY;
-        // -Inf here means the row ran out of valid experts and this slot elected
-        // a sentinel (either a NaN scrubbed at load or an already-taken expert).
+        scores[max_idx] = TAKEN;
+        // -Inf here means the row ran out of valid experts and this slot
+        // elected an invalid one (a NaN or -inf scrubbed at load).
         // Weight it 0 rather than -Inf; see opt kernel for why the sum matters.
         if(!::isfinite(max_val))
             max_val = 0.0f;
@@ -1219,6 +1615,7 @@ __global__ void topk_gating_kernel_smem_n(
             {
                 if(correction_bias != nullptr)
                     gating[i] += static_cast<float>(correction_bias[e * vec_size + i]);
+                gating[i] = fmaxf(gating[i], -INFINITY); // NaN to the bottom; see opt kernel
             }
         }
         scores_vec[e] = gating;
@@ -1230,6 +1627,7 @@ __global__ void topk_gating_kernel_smem_n(
         {
             if(correction_bias != nullptr)
                 scores[e] += static_cast<float>(correction_bias[e]);
+            scores[e] = fmaxf(scores[e], -INFINITY);
         }
     }
     __syncthreads();  // both groups must finish writing before K-merge reads
@@ -1273,7 +1671,8 @@ __global__ void topk_gating_kernel_smem_n(
                 scores[e] += static_cast<float>(correction_bias[e]);
             // A NaN expert's probability is 0.0, same as a genuinely low
             // finite expert's -- bias alone could otherwise win it a slot.
-            // Force it back below any real selection score.
+            // Force it back below any real selection score, but above the
+            // TAKEN that clears a winner; see opt kernel.
             if(::isnan(static_cast<float>(input_ptr[e])))
                 scores[e] = -INFINITY;
         }
@@ -1289,6 +1688,7 @@ __global__ void topk_gating_kernel_smem_n(
 
     for(int k = 0; k < topk; ++k)
     {
+        // Seeded with -inf, so TAKEN never wins; see TAKEN.
         float max_val = -INFINITY;
         int   max_idx = lane_in_row;  // fallback (never written)
         for(int e = lane_in_row; e < num_experts_vec; e += THREADS_PER_ROW)
@@ -1302,16 +1702,35 @@ __global__ void topk_gating_kernel_smem_n(
         }
         // The clear below is keyed on max_idx, so the winner has to be uniform
         // across the group or every tied lane blanks a different expert.
-        const int winner = subwarpArgmaxLane<THREADS_PER_ROW>(max_val);
-        max_idx          = __shfl(max_idx, winner, THREADS_PER_ROW);
+        int winner = subwarpArgmaxLane<THREADS_PER_ROW>(max_val);
+        if(__builtin_expect(max_val == -INFINITY, 0))
+        {
+            // Only -inf experts are left: take one not yet TAKEN.
+            float left = -1.0f;
+            for(int e = lane_in_row; e < num_experts_vec && left < 0.0f; e += THREADS_PER_ROW)
+            {
+                f32vec tmp = scores_vec[e];
+#pragma unroll
+                for(int i = 0; i < vec_size; i++)
+                {
+                    if(left < 0.0f && tmp[i] == -INFINITY)
+                    {
+                        left    = 0.0f;
+                        max_idx = e * vec_size + i;
+                    }
+                }
+            }
+            winner = subwarpArgmaxLane<THREADS_PER_ROW>(left);
+        }
+        max_idx = __shfl(max_idx, winner, THREADS_PER_ROW);
 
         if(correction_bias != nullptr)
             max_val -= static_cast<float>(correction_bias[max_idx]);
 
         // Clear winner -- visible to all lanes in this group (LDS coherent in wavefront)
-        scores[max_idx] = -INFINITY;
+        scores[max_idx] = TAKEN;
 
-        // Sentinel elected because the row ran out of valid experts; see the
+        // Invalid expert elected because the row ran out of valid ones; see the
         // other smem kernel.
         if(!::isfinite(max_val))
             max_val = 0.0f;
@@ -1367,6 +1786,25 @@ __global__ void topk_gating_kernel_smem_n(
         p.weights,                                       \
         p.ids,                                         \
         stride_tk, topk, num_tokens, routed_scaling_factor, p.gating_stride, p.num_shared_experts, p.num_valid_rows);
+
+#define LAUNCH_TOPK_KERNEL_VWAVE(NE, WPT, RENORM, SF, VEC)                                        \
+    hipLaunchKernelGGL(                                                                           \
+        (aiter::topk_gating_kernel_opt_vwave<scalar_t, bias_scalar_t, NE, WPT, RENORM, SF, VEC>), \
+        dim3(grid),                                                                               \
+        dim3(block.x),                                                                            \
+        0,                                                                                        \
+        stream,                                                                                   \
+        reinterpret_cast<const scalar_t*>(p.gating),                                              \
+        reinterpret_cast<const bias_scalar_t*>(p.bias),                                           \
+        p.weights,                                                                                \
+        p.ids,                                                                                    \
+        stride_tk,                                                                                \
+        topk,                                                                                     \
+        num_tokens,                                                                               \
+        routed_scaling_factor,                                                                    \
+        p.gating_stride,                                                                          \
+        p.num_shared_experts,                                                                     \
+        p.num_valid_rows);
 
 #define LAUNCH_TOPK_KERNEL_OPT_MULTIWAVE(NE, WPT, RENORM, SF)                                   \
     hipLaunchKernelGGL(                                                                          \
@@ -1477,16 +1915,58 @@ void topk_gating_launch(const topk_gating_params& p)
         else            { LAUNCH_TOPK_KERNEL_OPT_MULTIWAVE(NE, WPT, false, SF) }     \
         return;                                                                      \
     }
-            // E=384 WPT=4 wins up to T=1024 (measured); above that the prefill_n
-            // multi-token path is given a chance (reg fallback is EPT=12 and slow).
+            // Single-wave kernel for topk <= 8: one lane holds WPT * EPT experts.
+            // VEC when the rows and bias allow WPT-element vector loads.
+            auto vwave_vec = [&](int wpt) {
+                return wpt > 1 &&
+                       reinterpret_cast<uintptr_t>(p.gating) % (wpt * sizeof(scalar_t)) == 0 &&
+                       p.gating_stride % wpt == 0 &&
+                       reinterpret_cast<uintptr_t>(p.bias) % (wpt * sizeof(bias_scalar_t)) == 0;
+            };
+#define _DISPATCH_WAVE32_VWAVE_KERNEL(NE, WPT)                              \
+        if(num_experts == NE && topk <= 8 && topk_gating_vwave_arch())      \
+        {                                                                   \
+            const bool vec = vwave_vec(WPT);                                \
+            if(need_renorm)                                                 \
+            {                                                               \
+                if(vec)                                                     \
+                {                                                           \
+                    LAUNCH_TOPK_KERNEL_VWAVE(NE, WPT, true, SF, (WPT > 1))  \
+                }                                                           \
+                else                                                        \
+                {                                                           \
+                    LAUNCH_TOPK_KERNEL_VWAVE(NE, WPT, true, SF, false)      \
+                }                                                           \
+            }                                                               \
+            else                                                            \
+            {                                                               \
+                if(vec)                                                     \
+                {                                                           \
+                    LAUNCH_TOPK_KERNEL_VWAVE(NE, WPT, false, SF, (WPT > 1)) \
+                }                                                           \
+                else                                                        \
+                {                                                           \
+                    LAUNCH_TOPK_KERNEL_VWAVE(NE, WPT, false, SF, false)     \
+                }                                                           \
+            }                                                               \
+            return;                                                         \
+        }
+            // E=384: WPT=2 (EPT=6) measured fastest on gfx1250 up to T=1024 (WPT=4
+            // and WPT=1 are 5-15% slower). The single-wave kernel takes every T on
+            // gfx1250: one wave per token and no cross-token work, so it stays ahead
+            // of prefill_n (TPW=1) at large T too, and E=384 gets one tie order at
+            // every T as E=64/128/256 do. Other wave32 targets keep the multiwave
+            // kernel to T=1024, then prefill_n.
+            _DISPATCH_WAVE32_VWAVE_KERNEL(384, 2)
             if(num_tokens <= 1024)
             {
                 _DISPATCH_WAVE32_MULTIWAVE_KERNEL(384, 4)
             }
-            // E=256 WPT=8 (EPT=1) is a low-token decode win across all topk on
-            // gfx1250 (measured ~4.1-6.0us @ T<=256 vs reg ~5.6-6.3us). Above
-            // T=256 the GPU saturates and reg is faster, so fall through.
-            if(num_tokens <= 256)
+            // E=256 WPT=8 (EPT=1) is a low-token decode win on gfx1250 (measured
+            // ~4.1-6.0us @ T<=256 vs reg ~5.6-6.3us); there the single-wave kernel
+            // takes topk <= 8. Above T=256 the GPU saturates and reg is faster, so
+            // fall through.
+            if(num_tokens <= 256 && (topk > 8 || !topk_gating_vwave_arch()))
             {
                 _DISPATCH_WAVE32_MULTIWAVE_KERNEL(256, 8)
             }
@@ -1503,6 +1983,23 @@ void topk_gating_launch(const topk_gating_params& p)
         else            { LAUNCH_TOPK_KERNEL_OPT(NE, false, SF) }         \
         return;                                                            \
     }
+            // On wave32, topk <= 8: the single-wave kernel in the reg layout
+            // (same results as reg), faster at every T measured on gfx1250.
+            _DISPATCH_WAVE32_VWAVE_KERNEL(64, 1)
+            _DISPATCH_WAVE32_VWAVE_KERNEL(128, 1)
+            _DISPATCH_WAVE32_VWAVE_KERNEL(256, 1)
+#undef _DISPATCH_WAVE32_VWAVE_KERNEL
+            // gfx950: shift the six-entry lane lists instead of indexing them
+            // with a runtime cursor. Same register layout and tie order.
+            if constexpr(SF == SCORE_SQRTSOFTPLUS)
+            {
+                if(num_experts == 384 && topk <= 8 && topk_gating_gfx950_vwave_arch())
+                {
+                    if(need_renorm) { LAUNCH_TOPK_KERNEL_VWAVE(384, 1, true, SF, false) }
+                    else            { LAUNCH_TOPK_KERNEL_VWAVE(384, 1, false, SF, false) }
+                    return;
+                }
+            }
             _DISPATCH_REG_KERNEL(64)
             _DISPATCH_REG_KERNEL(128)
             _DISPATCH_REG_KERNEL(256)
