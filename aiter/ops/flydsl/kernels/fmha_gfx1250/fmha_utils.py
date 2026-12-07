@@ -321,6 +321,16 @@ def _fake_use(vals):
         llvm_dialect.call_intrinsic(None, "llvm.fake.use", [op], [], [])
 
 
+def _to_vgpr(v):
+    """Copy a wave-uniform i32 into a VGPR. Inline asm: rocdl exposes only the opposite
+    direction (readfirstlane), and the result is caged to v0-v255."""
+    return fx.Int32(
+        llvm_dialect.inline_asm(
+            T.i32, [_raw(v)], "v_mov_b32 $0, $1", "=v,s", has_side_effects=True
+        )
+    )
+
+
 def _keepalive_sgpr(vals):
     """``_keepalive`` for uniform values. The wait the SMEM result needs lands HERE, not
     at the load, so placing this late is what buys the issue-to-wait distance."""
