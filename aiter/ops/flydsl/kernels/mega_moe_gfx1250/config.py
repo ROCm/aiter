@@ -140,15 +140,21 @@ def compact_plan_route_cap(plan_blocks: int) -> int | None:
     """The most routes a compact-plan launch of ``plan_blocks`` workgroups can
     carry, when the block count itself proves it; else None.
 
-    ``compact_plan_blocks`` gives a single workgroup only to a launch of at most
-    ``_LDS_ROUTE_CAP`` routes, so such a launch never needs the global route
-    path, whatever ``max_routes`` the arena was sized for. Every decode step is
-    one. With $AITER_TDM_COMPACT_PLAN_BLOCKS set the block count no longer
-    follows the routes, and nothing is proven.
+    ``compact_plan_blocks`` gives ``b < _PLAN_MAX_BLOCKS`` workgroups only to a
+    launch of at most ``b * _LDS_ROUTE_CAP`` routes, so each of its blocks
+    carries at most ``_LDS_ROUTE_CAP`` and the launch never needs the global
+    route path, whatever ``max_routes`` the arena was sized for. Every decode
+    step is one block; a prefill of up to 15 blocks' routes is covered too. At
+    ``_PLAN_MAX_BLOCKS`` the count is clamped and proves nothing, nor does it
+    with $AITER_TDM_COMPACT_PLAN_BLOCKS set (the count no longer follows the
+    routes).
     """
-    if os.environ.get("AITER_TDM_COMPACT_PLAN_BLOCKS") or int(plan_blocks) != 1:
+    blocks = int(plan_blocks)
+    if os.environ.get("AITER_TDM_COMPACT_PLAN_BLOCKS") or not (
+        1 <= blocks < _PLAN_MAX_BLOCKS
+    ):
         return None
-    return _LDS_ROUTE_CAP
+    return blocks * _LDS_ROUTE_CAP
 
 
 def compact_plan_route_table(

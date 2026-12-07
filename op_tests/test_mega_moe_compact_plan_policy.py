@@ -110,18 +110,31 @@ def test_every_launch_fits_the_table_its_build_sized():
             max_routes=ARENA_MAX_ROUTES, plan_blocks=blocks, route_cap=cap
         )
         assert _block_chunk(routes, blocks, route_vec) <= chunk_cap, routes
-        if blocks == 1:  # every decode step: the LDS route table
+        if blocks < cfg._PLAN_MAX_BLOCKS:  # decode, and prefill up to 15 blocks
             assert merge, (routes, chunk_cap)
-        else:  # prefill: the build (and kernel) it had before
+        else:  # the clamped count: the build (and kernel) it had before
             assert (route_vec, chunk_cap, merge) == _table_before_route_cap(
                 ARENA_MAX_ROUTES, blocks
             ), routes
 
 
-@pytest.mark.parametrize("blocks", [2, 3, 8, 16])
-def test_only_single_block_launches_are_capped(blocks):
-    """A multi-block (prefill) launch keeps its build, and its kernel, unchanged."""
-    assert cfg.compact_plan_route_cap(blocks) is None
+@pytest.mark.parametrize("blocks", [1, 2, 3, 8, 15])
+def test_a_launch_below_the_block_limit_is_capped_per_block(blocks):
+    """b blocks prove at most b * _LDS_ROUTE_CAP routes, so each block's chunk
+    fits the LDS route table whatever the arena's max_routes."""
+    cap = cfg.compact_plan_route_cap(blocks)
+    assert cap == blocks * cfg._LDS_ROUTE_CAP
+    _, chunk_cap, merge = cfg.compact_plan_route_table(
+        max_routes=ARENA_MAX_ROUTES, plan_blocks=blocks, route_cap=cap
+    )
+    assert merge and chunk_cap <= cfg._LDS_ROUTE_CAP
+
+
+def test_the_clamped_block_count_is_not_capped():
+    """At _PLAN_MAX_BLOCKS the count is clamped: a launch there may carry any
+    number of routes, so it keeps its build, and its kernel, unchanged."""
+    assert cfg.compact_plan_blocks(ARENA_MAX_ROUTES) == cfg._PLAN_MAX_BLOCKS
+    assert cfg.compact_plan_route_cap(cfg._PLAN_MAX_BLOCKS) is None
 
 
 @pytest.mark.parametrize("override", ["1", "2", "16"])

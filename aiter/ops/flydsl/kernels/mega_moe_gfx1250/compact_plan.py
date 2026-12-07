@@ -437,7 +437,8 @@ def compile_tdm_compact_plan(
 
     ``route_cap``: the most routes any launch of this build carries
     (``config.compact_plan_route_cap``), when below ``max_routes``. It only
-    sizes the LDS route table, so a decode launch of an arena sized for a large
+    sizes the LDS route table, so a decode launch (or a prefill of fewer than
+    ``PLAN_MAX_BLOCKS`` blocks) of an arena sized for a large
     ``max_tokens_per_rank`` keeps its routes and its staged send list in LDS
     instead of tallying through tok_map (two global round trips fewer). The
     caller must never launch more routes than this: the table has no room for

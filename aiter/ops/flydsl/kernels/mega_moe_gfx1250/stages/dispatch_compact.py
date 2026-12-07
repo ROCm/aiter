@@ -945,9 +945,10 @@ class _CompactDispatch(_Dispatch):
                 else int(token_count) * int(self.config.topk)
             )
             blocks = compact_plan_blocks(routes)
-            # A one-block launch carries at most _LDS_ROUTE_CAP routes, so its
-            # routes and send list stay in LDS even when the arena was sized for
-            # far more (decode at max_tokens_per_rank 32768: max_routes 131072).
+            # A launch of b < _PLAN_MAX_BLOCKS blocks carries at most
+            # b * _LDS_ROUTE_CAP routes, so each block's routes and send list
+            # stay in LDS even when the arena was sized for far more (decode at
+            # max_tokens_per_rank 32768: max_routes 131072).
             route_cap = compact_plan_route_cap(blocks)
             if route_cap is not None and route_cap >= self.compact.max_routes:
                 route_cap = None  # binds nothing: max_routes sizes the table
