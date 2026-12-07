@@ -29,8 +29,10 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl import flydsl_hgemm
 from aiter.ops.flydsl.gemm_a16w16_band import band_stream_config
 from aiter.ops.flydsl.gemm_kernels import (
+    SMALL_M_POLICIES,
     flydsl_hgemm_kernel_name,
     get_flydsl_hgemm_kernel_params,
+    small_m_hgemm_kwargs,
 )
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import (
@@ -313,6 +315,124 @@ def _atol_rtol(k, split_k, k_waves, dtype):
     if dtype is dtypes.bf16:
         return 2e-1 * k_scale, 2e-1
     return 5e-2 * k_scale, 5e-2
+
+
+# Small-M policies (smw: one wave per column group, smbm: a 4x4x4 MFMA block), compiled for an exact M = 1..5. They
+# are used only through tuned rows, so the checks below run every shipped row: the kernel itself, the dispatcher's
+# choice of the row, and the exact-M rule (a row of another M must not be applied through M padding).
+def _small_m_rows():
+    import csv
+    import glob
+    import os
+
+    configs = os.path.join(os.path.dirname(aiter.__file__), "configs")
+    rows = []
+    for path in sorted(
+        glob.glob(os.path.join(configs, "**", "*bf16_tuned_gemm.csv"), recursive=True)
+    ):
+        with open(path) as f:
+            for r in csv.DictReader(f):
+                params = (
+                    get_flydsl_hgemm_kernel_params(r["kernelName"])
+                    if r["libtype"] == "flydsl"
+                    else None
+                )
+                if (
+                    params is not None
+                    and params["policy"] in SMALL_M_POLICIES
+                    and r["gfx"] == get_gfx_runtime()
+                ):
+                    rows.append(
+                        (int(r["M"]), int(r["N"]), int(r["K"]), r["kernelName"])
+                    )
+    return rows
+
+
+@benchmark()
+def test_hgemm_small_m(m, n, k, name):
+    params = get_flydsl_hgemm_kernel_params(name)
+    torch.manual_seed(SEED)
+    a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    out = torch.randn(
+        (m, n), dtype=dtypes.bf16, device="cuda"
+    )  # dirty, as the model's buffer
+    ref = run_torch(a, w, dtypes.bf16)
+    extra = {
+        key: params[key] for key in ("k_stagger", "b_non_temporal") if key in params
+    }
+    extra.update(small_m_hgemm_kwargs(params))
+    kwargs = {
+        key: params[key]
+        for key in (
+            "block_m",
+            "block_n",
+            "block_k",
+            "stages",
+            "split_k",
+            "m_waves",
+            "n_waves",
+            "k_waves",
+            "group_m",
+        )
+    }
+    assert (
+        flydsl_hgemm_kernel_name(
+            dtype=dtypes.bf16, out_dtype=dtypes.bf16, config=params, has_bias=False
+        )
+        == name
+    ), f"name round trip of {name}"
+    y, us = run_perftest(
+        lambda: flydsl_hgemm(a, w, out=out, policy=params["policy"], **kwargs, **extra)
+    )
+    atol, rtol = _atol_rtol(k, 1, 1, dtypes.bf16)
+    err = checkAllclose(
+        ref.float(), y.float(), rtol=rtol, atol=atol, msg=f"small-M {params['policy']}"
+    )
+    assert err == 0, f"{name}: {err:.2%} of elements outside tolerance"
+
+    # The dispatcher must pick this row for its exact M, and tgemm.mm must give the same answer.
+    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config, tgemm
+
+    cfg = get_GEMM_A16W16_tuned_config(m, n, k, False, dtypes.bf16, dtypes.bf16)
+    assert (
+        cfg is not None and cfg.get("kernelName") == name
+    ), f"dispatcher did not pick {name}: {cfg}"
+    err = checkAllclose(
+        ref.float(),
+        tgemm.mm(a, w).float(),
+        rtol=rtol,
+        atol=atol,
+        msg="small-M tgemm.mm",
+    )
+    assert err == 0, f"tgemm.mm on {name}: {err:.2%} of elements outside tolerance"
+    return {
+        "policy": params["policy"],
+        "us": us,
+        "TB/s": (m * k + n * k + m * n) * 2 / us / 1e6,
+    }
+
+
+def check_small_m_exact_m():
+    """A small-M row is compiled for its M: a smaller M that pads up to it must not get that row."""
+    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+    shipped = {(m, n, k) for m, n, k, _ in _small_m_rows()}
+    checked = 0
+    for m, n, k in sorted(shipped):
+        for smaller in range(1, m):
+            if (smaller, n, k) in shipped:
+                continue
+            cfg = get_GEMM_A16W16_tuned_config(
+                smaller, n, k, False, dtypes.bf16, dtypes.bf16
+            )
+            if cfg is not None and cfg.get("libtype") == "flydsl":
+                params = get_flydsl_hgemm_kernel_params(cfg["kernelName"])
+                assert (
+                    params is None or params["policy"] not in SMALL_M_POLICIES
+                ), f"M={smaller} ({n},{k}) got the small-M row of M={m}: {cfg['kernelName']}"
+            checked += 1
+    aiter.logger.info("small-M exact-M rule holds for %d padded lookups", checked)
 
 
 @benchmark()
@@ -1726,6 +1846,12 @@ def main():
             )
         ],
     )
+    if get_gfx_runtime() == "gfx950" and dtypes.bf16 in args.dtype:
+        summarize(
+            "small-M hgemm rows (smw / smbm)",
+            [test_hgemm_small_m(*row) for row in _small_m_rows()],
+        )
+        check_small_m_exact_m()
     check_band_rejects()
     check_hgemm_memory_options()
     check_skinny_rejects()
