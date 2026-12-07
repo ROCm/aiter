@@ -20,7 +20,6 @@ from aiter.ops.triton.utils.config_utils import (
 
 _ARCHS = ("gfx1250", "gfx1250-strict")
 _PREFILL_NAME = "_gluon_mxfp4_mqa_logits_kernel"
-_PAGED_NAME = "_gluon_mxfp4_paged_mqa_logits_kernel"
 # buffer stores re-base per row block: offsets below this stay 32-bit
 _INT32_MAX = 2**31 - 1
 
@@ -31,10 +30,12 @@ def _kernels():
         raise NotImplementedError("MXFP4 MQA logits: gfx1250 only")
     from aiter.ops.triton._gluon_kernels.gfx1250.attention.fp8_mqa_logits import (
         _gluon_mqa_logits_rowsplit_kernel,
-        _gluon_paged_mqa_logits_kernel,
+    )
+    from aiter.ops.triton._gluon_kernels.gfx1250.attention.mxfp4_mqa_logits import (
+        _gluon_mxfp4_paged_mqa_logits_kernel,
     )
 
-    return _gluon_mqa_logits_rowsplit_kernel, _gluon_paged_mqa_logits_kernel
+    return _gluon_mqa_logits_rowsplit_kernel, _gluon_mxfp4_paged_mqa_logits_kernel
 
 
 @functools.cache
@@ -251,11 +252,11 @@ def mxfp4_paged_mqa_logits(
     paged[(batch, splits)](
         q,
         cache,
-        cache,
         weights,
         ctx,
         block_tables,
         out,
+        q_scale,
         stride_q_b=q.stride(0),
         stride_blk=cache.stride(0),
         stride_bt=block_tables.stride(0),
@@ -271,10 +272,6 @@ def mxfp4_paged_mqa_logits(
         NUM_WARPS=nw,
         SUB_N=cfg["SUB_N"],
         NUM_BUFFERS=cfg["NUM_BUFFERS"],
-        EARLY_Q=True,
-        q_scale_ptr=q_scale,
-        KV_FP4=True,
-        KERNEL_NAME=_PAGED_NAME,
         num_warps=nw,
     )
     return out
