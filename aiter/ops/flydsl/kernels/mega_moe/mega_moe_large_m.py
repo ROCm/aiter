@@ -873,6 +873,15 @@ def _plan_expert_slice(
             )
 
 
+def _tokens_ordered(tokens, big_tokens):
+    """1 from big_tokens tokens; (lo, hi, big): also from lo to hi tokens (gate_order_tokens)."""
+    if isinstance(big_tokens, tuple):
+        lo, hi, big = big_tokens
+        take = ((tokens >= fx.Int32(lo)) & (tokens <= fx.Int32(hi))) | (tokens >= fx.Int32(big))
+        return take.select(fx.Int32(1), fx.Int32(0))
+    return (tokens >= fx.Int32(big_tokens)).select(fx.Int32(1), fx.Int32(0))
+
+
 # fmt: off
 @flyc.jit
 def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, addr_disp, parity, expected, dispatch_blocks,
@@ -1010,7 +1019,7 @@ def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, add
     if const_expr(choice is not None and geo is None):
         # emit_ordered_choice's choice.
         _tile_m, min_tiles, big_tokens, tokens, presend_all = choice
-        ordered = (tokens >= fx.Int32(big_tokens)).select(fx.Int32(1), fx.Int32(0))
+        ordered = _tokens_ordered(tokens, big_tokens)
         for dd in range_constexpr(fz_npes):
             top = (maxima[dd] * fx.Int32(fz_npes) + fx.Int32(_tile_m - 1)) // fx.Int32(_tile_m)
             skewed = (top * fx.Int32(skew_den or ORDERED_SKEW_DEN) >= tile_counts[dd]) & (top >= fx.Int32(min_tiles))
@@ -1479,7 +1488,7 @@ def _spin_gate_word(addr_i64, epoch):
 
 def _ordered_choice(maxima, tile_counts, choice, fz_npes, skew_den):
     _tile_m, min_tiles, big_tokens, tokens, presend_all = choice
-    ordered = (tokens >= fx.Int32(big_tokens)).select(fx.Int32(1), fx.Int32(0))
+    ordered = _tokens_ordered(tokens, big_tokens)
     for dd in range(fz_npes):
         top = (maxima[dd] * fx.Int32(fz_npes) + fx.Int32(_tile_m - 1)) // fx.Int32(_tile_m)
         skewed = (top * fx.Int32(skew_den or ORDERED_SKEW_DEN) >= tile_counts[dd]) & (top >= fx.Int32(min_tiles))
@@ -1796,7 +1805,7 @@ def emit_ordered_choice(*, fz_total_experts, fz_npes, fz_tile_m, addr_disp, pari
     def _tiles(count):
         return (count * fx.Int32(fz_npes) + fx.Int32(fz_tile_m - 1)) // fx.Int32(fz_tile_m)
 
-    ordered = (tokens >= fx.Int32(big_tokens)).select(fx.Int32(1), fx.Int32(0))
+    ordered = _tokens_ordered(tokens, big_tokens)
     for d in range_constexpr(fz_npes):
         lane_max = fx.Int32(0)
         lane_tiles = fx.Int32(0)
@@ -3013,6 +3022,11 @@ CTL_WORDS = 8
 _SH_DONE, _SH_ALL, _SH_DONE1, _SH_OPEN = 0, 1, 2, 3
 _SH_HEAD1, _SH_HEAD2, _SH_CNT = 16, 16 + 8 * 16, 16 + 16 * 16
 _SH_TILE_ROWS = (32, 64, 128)
+
+
+def _sh_tile_done(mtpr):
+    # shared_comb_tile: the first of the per-m-tile "shared rows complete" words, past the m-tile counts.
+    return _SH_CNT + 3 * (ceildiv(mtpr, max(_SH_TILE_ROWS)) * max(_SH_TILE_ROWS) // min(_SH_TILE_ROWS))
 _AHEAD_NONE = -(1 << 30)
 
 
@@ -3270,6 +3284,10 @@ def large_m_kernel_specs(
         assert k1.skew_min_tiles > 0 and k1.big_tokens > 0 and k1.parallel_plan
         s2_spec += (("sched_gate", (int(k1.skew_min_tiles), int(k1.big_tokens), int(k2.early_p_base or k2.early_p))
             + ((int(k1.skew_den),) if k1.skew_den else ())),)
+        if k1.order_tokens or k1.order_tokens_sh:
+            assert k1.order_tokens_max > 0
+            s2_spec += (("gate_order_tokens", (int(k1.order_tokens), int(k1.order_tokens_sh),
+                int(k1.order_tokens_max))),)
     if k1.multi_tile_cached_w:
         assert k1.fold_tail and k1.short_tail_rows and k1.xcd_n
         s2_spec += (("g1_multi_cw", 1),)
@@ -3368,8 +3386,11 @@ def compile_mega_moe_stage1(
         (int(v) for v in v41_shared_plan[:13]) if SH else (64, 256, 512, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     # shared_fused_skew: the producer / plan-consumer counts of a launch with ordered sends.
     SH_SKEW = tuple(int(v) for v in v41_shared_plan[13:]) if SH else ()
+    # shared_comb_tile: one trailing element.
+    SH_COMB_TILE = len(SH_SKEW) in (1, 3)
+    SH_SKEW = SH_SKEW[:len(SH_SKEW) - 1] if SH_COMB_TILE else SH_SKEW
     assert len(SH_SKEW) in (0, 2)
-    assert SH_MID in (0, 1, 2) and SH_LOOP in (0, 1)
+    assert SH_MID in (0, 1, 2, 3, 4) and SH_LOOP in (0, 1)
     assert SH_BM in _SH_TILE_ROWS
     SH_N1, SH_N2 = inter_dim // SH_G1_COLS, model_dim // SH_G2_COLS
     assert not SH or (inter_dim % SH_G1_COLS == 0 and model_dim % SH_G2_COLS == 0)
@@ -3462,7 +3483,7 @@ def compile_mega_moe_stage1(
             "g1_fold_tail", "plan_par", "g1_epi_vec", "g1_dedup", "g1_team", "g1_pair_k", "g1_a_look", "g1_fa_align", "g1_rows_batch", "g1_srcmap_uni", "g1_claim_batch",
             "g1_w_early", "g1_fresh", "g1_under", "g1_as_wide", "g1_trim", "g1_xcd_n", "disp_merge_rel",
             "disp_no_ready", "g1_one_acq", "disp_no_rel", "g1_a_async", "g1_as_pack", "g1_epi_lean", "g2_a_uni", "g2_skip_pad", "disp_batch",
-            "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
+            "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128")
     }
@@ -3537,6 +3558,11 @@ def compile_mega_moe_stage1(
     if SCHED_GATE is not None:
         GATE_MIN_TILES, GATE_BIG_TOKENS, GATE_EARLY_P = (int(v) for v in SCHED_GATE[:3])
         GATE_DEN = int(SCHED_GATE[3]) if len(SCHED_GATE) > 3 else 0
+        # gate_order_tokens: (every kernel, the kernels with the in-kernel shared expert, last): the token range that
+        # takes the ordered-send choice below big_tokens (the plan keeps big_tokens alone).
+        _got = tuple(_s2.get("gate_order_tokens", (0, 0, 0)))
+        _got_lo = (SH and int(_got[1])) or int(_got[0])
+        GATE_ORDER_TOKENS = (_got_lo, int(_got[2]), GATE_BIG_TOKENS) if _got_lo else GATE_BIG_TOKENS
     # disp_pmb_small: (blocks, routes): a rank with at most that many routes gives each destination at least blocks
     # payload producers instead of payload_min_blocks.
     # disp_early_presend (early_counts, the skew gate's presend-all choice): the consumers presend from the epoch gate.
@@ -3982,6 +4008,9 @@ def compile_mega_moe_stage1(
                                 # The m-tile's last GEMM2 unit rewinds its ready flag, the rank's last sets all-done.
                                 if fx.Int32(comm_ops.atomic_add_agent(sh_cnt2, fx.Int32(1))) == fx.Int32(SH_N2 - 1):
                                     comm_ops.store_i32_global_agent_release(sh_cnt2 + fx.Int64(4), fx.Int32(0))
+                                    if const_expr(SH_COMB_TILE):
+                                        comm_ops.store_i32_global_agent_release(
+                                            _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + sh_m2), fx.Int32(1))
                                     comm_ops.atomic_add_agent(sh_cnt2, fx.Int32(-SH_N2))
                                 if fx.Int32(comm_ops.atomic_add_agent(_sh_word(_SH_DONE), fx.Int32(1))) == (
                                         sh_g2_units - fx.Int32(1)):
@@ -4016,7 +4045,7 @@ def compile_mega_moe_stage1(
                 payload_min_blocks=payload_min_blocks, payload_small=DISP_PMB_SMALL,
                 exact_chunks=DISP_EXACT_CHUNKS,
                 choice=None if SCHED_GATE is None else (
-                    fz_tile_m, GATE_MIN_TILES, GATE_BIG_TOKENS, i32_cur_tok, DISP_PRESEND_ALL),
+                    fz_tile_m, GATE_MIN_TILES, GATE_ORDER_TOKENS, i32_cur_tok, DISP_PRESEND_ALL),
                 skew_den=0 if SCHED_GATE is None else GATE_DEN,
                 broadcast=(gate_s_addr, gate_epoch) if DISP_SRC_PLAN else None,
                 payload_max_blocks=DISP_PMB_MAX, count_parity=DISP_FREE_LAUNCH,
@@ -4281,7 +4310,7 @@ def compile_mega_moe_stage1(
                     emit_ordered_choice(fz_total_experts=fz_total_experts, fz_npes=fz_npes, fz_tile_m=fz_tile_m,
                         addr_disp=addr_disp,
                         parity=parity_rsrc[fx.Int32(0)] ^ fx.Int32(1),
-                        dispatch_blocks=dispatch_blocks, min_tiles=GATE_MIN_TILES, big_tokens=GATE_BIG_TOKENS,
+                        dispatch_blocks=dispatch_blocks, min_tiles=GATE_MIN_TILES, big_tokens=GATE_ORDER_TOKENS,
                         tokens=i32_cur_tok, presend_all=DISP_PRESEND_ALL, skew_den=GATE_DEN)
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             if const_expr(not PLAN_EARLY_COUNTS):
@@ -5231,6 +5260,22 @@ def compile_mega_moe_stage1(
             if const_expr(SH_MID == 2 and G2_EARLY_K > 0 and G2_EARLY_XCD):
                 if ((fx.block_idx.x >> fx.Int32(3)) % fx.Int32(G2_EARLY_K)) != fx.Int32(0):
                     _sh_claims(SH_MID_UNITS, "open" if SH_LOOP else True)
+            elif const_expr(SH_MID == 3):
+                # 3: as 2, on a rank whose plan kept the base schedule.
+                assert SCHED_GATE is not None and G2_EARLY_K > 0 and G2_EARLY_XCD
+                if (((fx.block_idx.x >> fx.Int32(3)) % fx.Int32(G2_EARLY_K)) != fx.Int32(0)) & (fx.Int32(
+                        fx.rocdl.readfirstlane(T.i32, fx.Int32(fx.ptr_load(
+                            ctl + CTL_SCHED, result_type=T.i32)))) == fx.Int32(0)):
+                    _sh_claims(SH_MID_UNITS, "open" if SH_LOOP else True)
+            elif const_expr(SH_MID == 4):
+                # 4: as 2, on a launch of at most order_tokens_max tokens (above, the plan consumers took their second
+                # unit and one more ahead of GEMM2 delays it at some row counts).
+                # The first consumers took every shared GEMM1 unit of such a launch, so this copy holds GEMM2 units only.
+                assert isinstance(GATE_ORDER_TOKENS, tuple) and G2_EARLY_K > 0 and G2_EARLY_XCD and not SH_LOOP
+                assert not SH_FRONT_GATE and -(-GATE_ORDER_TOKENS[1] // SH_BM) * SH_N1 <= SH_FRONT * SH_FRONT_UNITS
+                if (((fx.block_idx.x >> fx.Int32(3)) % fx.Int32(G2_EARLY_K)) != fx.Int32(0)) & (
+                        i32_cur_tok <= fx.Int32(GATE_ORDER_TOKENS[1])):
+                    _sh_claims(SH_MID_UNITS, True, g1_too=False)
             else:
                 _sh_claims(SH_MID_UNITS, "open" if SH_LOOP else True)
 
@@ -5645,9 +5690,16 @@ def compile_mega_moe_stage1(
         if const_expr(SH):
             # What the claims above left, then every shared row before this workgroup's combine reads any.
             _sh_claims(0, True, (_sh_word(_SH_ALL), fx.Int32(1)))
-            if tid == fx.Int32(0):
-                comm_ops.wait_i32_until_equals(_sh_word(_SH_ALL), fx.Int32(1))
-            fx.barrier()
+            if const_expr(not SH_COMB_TILE):
+                if tid == fx.Int32(0):
+                    comm_ops.wait_i32_until_equals(_sh_word(_SH_ALL), fx.Int32(1))
+                fx.barrier()
+            else:
+                # Only a launch with ordered sends (a skewed rank) combines ahead of its last shared unit.
+                assert gate_choice is not None and C_TOK_WAIT
+                if (tid == fx.Int32(0)) & (gate_choice != fx.Int32(2)):
+                    comm_ops.wait_i32_until_equals(_sh_word(_SH_ALL), fx.Int32(1))
+                fx.barrier()
         if const_expr(not C_TOK_WAIT):
             c_gen = buf_copy_load(ptr_buf_tensor(c_comb_ctr, fx.Int32), fx.Int32(1), cache_modifier=_SC0_CACHE)
             fx.barrier()
@@ -5720,6 +5772,10 @@ def compile_mega_moe_stage1(
                         c_nvalid = c_nvalid + c_valid[c_k].select(fx.Int32(1), fx.Int32(0))
                     if c_lane == fx.Int32(0):
                         comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
+                        if const_expr(SH and SH_COMB_TILE):  # noqa: SIM102
+                            if c_tok < sh_rows:
+                                comm_ops.wait_i32_until_equals(
+                                    _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + c_tok // fx.Int32(SH_BM)), fx.Int32(1))
                 if const_expr(RET_MERGE > 0):
                     # The first RET_MERGE routes of a token to one remote rank came back as one row, in the lowest of
                     # their slots.
@@ -5757,6 +5813,9 @@ def compile_mega_moe_stage1(
                         comm_ops.store_i32_global(_sh_word(_SH_HEAD2 + sh_h * 16), fx.Int32(0))
                     comm_ops.store_i32_global(_sh_word(_SH_ALL), fx.Int32(0))
                     comm_ops.store_i32_global(_sh_word(_SH_OPEN), fx.Int32(0))
+                    if const_expr(SH_COMB_TILE):
+                        for sh_h in range_constexpr(ceildiv(fz_mtpr, SH_BM)):
+                            comm_ops.store_i32_global(_sh_word(_sh_tile_done(fz_mtpr) + sh_h), fx.Int32(0))
                     comm_ops.fence_agent_release()
             c_active = c_claim_b < c_blocks
 
@@ -6116,7 +6175,8 @@ class LargeMRuntime:
         if self._v41_shared and any(c.fused_stage1.shared_fused for c in self._bucket_configs):
             sh_rows = ceildiv(self.mtpr, max(_SH_TILE_ROWS)) * max(_SH_TILE_ROWS)
             self._sh_workspace = (
-                torch.zeros(_SH_CNT + 3 * sh_rows // min(_SH_TILE_ROWS), dtype=torch.int32, device=self.dev),
+                torch.zeros(_sh_tile_done(self.mtpr) + sh_rows // min(_SH_TILE_ROWS), dtype=torch.int32,
+                    device=self.dev),
                 torch.zeros(sh_rows * self.inter_dim, dtype=torch.uint8, device=self.dev),
                 torch.zeros(sh_rows * self.inter_dim // 32, dtype=torch.uint8, device=self.dev),
             )
@@ -6378,7 +6438,7 @@ class LargeMRuntime:
         if shared is not None:
             sh_split, sh_in, sh_rows = shared
             sh_kw = {"v41_shared": sh_split, "v41_shared_plan": tuple(config.fused_stage1.shared_fused) + tuple(
-                config.fused_stage1.shared_fused_skew)}
+                config.fused_stage1.shared_fused_skew) + ((1,) if config.fused_stage1.shared_comb_tile else ())}
             sh_tensors = () if sh_in is None else (
                 sh_in.x_fp8, sh_in.x_scale, sh_in.gate_up, sh_in.gate_up_scale, sh_in.down, sh_in.down_scale,
                 *self._sh_workspace)

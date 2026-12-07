@@ -117,10 +117,13 @@ class _Ring:
             [lo[i] for i in range(4)] + [hi[i] for i in range(4)], fx.Int32
         )
 
-    def run(self, *, issue, load_w, read_a, read_sa, mma, w_ring):
+    def run(self, *, issue, load_w, read_a, read_sa, mma, w_ring, a_ahead=True, sa_halves=False):
         """The unrolled K loop. ``load_w(k)`` returns step ``k``'s weight loads as
         thunks and a ``finish`` giving its weights; ``w_ring`` holds the first ``pf``
-        steps' weights, loaded by the caller."""
+        steps' weights, loaded by the caller. ``a_ahead`` False: a row tile's activation
+        operand is read at its own MFMAs, not one row tile ahead (one operand live).
+        ``sa_halves``: ``read_sa(k, lo, hi)`` reads the scales of row tiles lo..hi-1, half
+        of them at the step's head and half ahead of its second half."""
         kt, mr, pf, nbuf = self.kt, self.mr, self.pf, self.nbuf
         for t in range(nbuf - 1):
             issue(t)
@@ -130,23 +133,27 @@ class _Ring:
         ]
         rocdl.wait_asyncmark(nbuf - 2)
         fx.gpu.barrier()
-        nxt = read_a(0, 0)
+        nxt = read_a(0, 0) if a_ahead else None
         issue(nbuf - 1)
         for k in range(kt):
             w = w_ring.pop(0)
-            sa = read_sa(k)
+            sa = read_sa(k, 0, mr // 2) + [None] * (mr - mr // 2) if sa_halves else read_sa(k)
             pieces, finish = load_w(k + pf) if k + pf < kt else ([], None)
             gap = max(1, mr * self.n_mma // max(len(pieces), 1))
             n = 0
             for mi in range(mr):
-                cur = nxt
+                if sa_halves and mi == mr // 2 - 1:
+                    sa[mr // 2 :] = read_sa(k, mr // 2, mr)
+                cur = nxt if a_ahead else read_a(k, mi)
                 if mi + 1 < mr:
-                    nxt = read_a(k, mi + 1)
+                    if a_ahead:
+                        nxt = read_a(k, mi + 1)
                 elif k + 1 < kt:
                     rocdl.wait_asyncmark(min(nbuf - 2, kt - 2 - k))
                     rocdl.s_waitcnt(lgkmcnt=0)
                     fx.gpu.barrier()
-                    nxt = read_a(k + 1, 0)
+                    if a_ahead:
+                        nxt = read_a(k + 1, 0)
                     if k + nbuf < kt:
                         issue(k + nbuf)
                 for c in range(self.n_mma):
@@ -204,7 +211,9 @@ def make_ring_gemm1(
     swiglu_limit,
     act="silu",
     tile_rows=None,
-    tight=0
+    tight=0,
+    sw_cm=_G1_CM,
+    q_cm=_G1_CM
 ):
     """GEMM1 + ``act`` (gated_act_f32) + MXFP8 quant of one unit (``bm`` rows x ``tile_n // 2``
     intermediate columns), traced in the kernel by the returned ``tile``; its output
@@ -325,6 +334,15 @@ def make_ring_gemm1(
             for j in range(ni)
         ]
         sw_pairs = _w_scale_pairs(ring.kt)
+        # The FP8 unit of 8 row tiles has no register for an address a weight load: one lane offset for all of
+        # them, the block's (wave-uniform) offset in the load's scalar offset.
+        w_soff = not a_fp4 and ring.mr > 4
+        if w_soff:
+            w_blk = [
+                [(blk0 + fx.Int32(2 * j + gu)) * fx.Int32(model_dim * 2) for gu in range(2)]
+                for j in range(ni)
+            ]
+            sw_blk = [((blk0 >> fx.Int32(1)) + fx.Int32(j)) * fx.Int32(model_dim // 4) for j in range(ni)]
 
         def load_w(k):
             box = [[None] * 2 for _ in range(ni)]
@@ -333,14 +351,23 @@ def make_ring_gemm1(
                 for gu in range(2):
 
                     def piece(j=j, gu=gu):
-                        box[j][gu] = _load_w(wbuf, w_unit[j][gu], k * 256, w_cm)
+                        if w_soff:
+                            box[j][gu] = _load_w(wbuf, lane, w_blk[j][gu] + fx.Int32(k * 256), w_cm)
+                        else:
+                            box[j][gu] = _load_w(wbuf, w_unit[j][gu], k * 256, w_cm)
 
                     pieces.append(piece)
             if k % 2 == 0:
 
                 def scales():
+                    if w_soff:
+                        sw_pairs[k // 2] = [
+                            _load_w(swbuf, lane, sw_blk[j] + fx.Int32((k // 2) * 64), sw_cm, 1)
+                            for j in range(ni)
+                        ]
+                        return
                     sw_pairs[k // 2] = [
-                        _load_w(swbuf, sw_unit[j], (k // 2) * 64, _G1_CM, 1)
+                        _load_w(swbuf, sw_unit[j], (k // 2) * 64, sw_cm, 1)
                         for j in range(ni)
                     ]
 
@@ -389,7 +416,7 @@ def make_ring_gemm1(
                     )
             rocdl.asyncmark()
 
-        def read_sa(k):
+        def read_sa(k, lo=0, hi=ring.mr):
             return [
                 (
                     _lds_i32(
@@ -400,7 +427,7 @@ def make_ring_gemm1(
                     >> (q16 * 8)
                 )
                 & fx.Int32(255)
-                for mi in range(ring.mr)
+                for mi in range(lo, hi)
             ]
 
         def mma(k, mi, c, acc, wk, a, sa):
@@ -416,6 +443,8 @@ def make_ring_gemm1(
             read_sa=read_sa,
             mma=mma,
             w_ring=w_ring,
+            a_ahead=a_fp4 or ring.mr <= 4,
+            sa_halves=w_soff,
         )
 
         q_tile = ptr_buf_tensor(
@@ -476,7 +505,7 @@ def make_ring_gemm1(
                         ok.select(off, fx.Int32(bm * inter_dim // 4)),
                         pk,
                         fx.Int32,
-                        cache_modifier=_G1_CM,
+                        cache_modifier=q_cm,
                     )
                 sg = (c16_0 >> fx.Int32(1)) + fx.Int32(g)
                 s_off = (
@@ -492,7 +521,7 @@ def make_ring_gemm1(
                     ),
                     e8m0.to(fx.Int8),
                     fx.Int8,
-                    cache_modifier=_G1_CM,
+                    cache_modifier=q_cm,
                 )
 
     return tile

@@ -138,6 +138,9 @@ ROUTE_LARGE_M = "large_m"
 # Single-kernel small-input runtimes: power-of-two capacities up to this bound.
 SMALL_M_MAX_MTPR = 512
 DEFAULT_SMALL_M_MTPRS = (256, 512)
+# (layout, instance capacity) whose large-input kernel is faster than the small-input one from fewer than
+# SMALL_M_MAX_MTPR rows a rank: the small-input route's last max_tokens there (measured on gfx950).
+SMALL_M_ROUTE_MAX_TOKENS: dict = {(V41_FLASH_EP8_LAYOUT, 1024): 408}
 # Instance capacities the large-input persistent kernel is built for, on every fused layout. At 32768 every layout
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
@@ -313,6 +316,15 @@ class FusedStage1Knobs:
     # Small-input fused kernel (with n_major and early_k): a rank that takes the cached-weight bodies claims two
     # GEMM1 units at a time; the same column of two consecutive m-tiles of one expert runs as one 2 x 64-row unit.
     g1_pair: bool = False
+    # With g1_pair, in the kernel with the shared expert: the first units of such a rank's CTAs are claimed two at a
+    # time too.
+    g1_pair_first: bool = False
+    # Small-input fused kernel (shared_dispatch_xcd): on a rank without a hot expert an XCD that runs the shared
+    # GEMM1 units takes this many 64ths of a producer XCD's slice of the routed units (0: equal slices).
+    sh_slice_w: int = 0
+    # Small-input fused kernel: GEMM1 stores its output through the cache (the m-tile's ready release writes it back
+    # before GEMM2 reads it), and its cached-weight bodies read the weight scales through the cache too.
+    g1_cache_follow: bool = False
     # Large-input GEMM1: m-tiles with at most this many real rows (an expert's padded tail) run a
     # short_tail_rows-row tile (0: every m-tile runs sort_block_m rows).
     short_tail_rows: int = 0
@@ -426,6 +438,12 @@ class FusedStage1Knobs:
     skew_gate: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
+    # With skew_gate: a launch of order_tokens to order_tokens_max tokens also takes the ordered senders (and what
+    # follows their choice: shared_fused_skew); the plan's schedule keeps big_tokens alone (0: off).
+    order_tokens: int = 0
+    # order_tokens of the kernels that compute the shared expert (0: order_tokens).
+    order_tokens_sh: int = 0
+    order_tokens_max: int = 0
     # With skew_gate: a launch counts as skewed when its largest expert holds at least 1/skew_den of the m-tiles
     # (0: 1/7 at the sources, 1/8 at the destination's plan).
     skew_den: int = 0
@@ -498,7 +516,8 @@ class FusedStage1Knobs:
     # claims, loop): the first consumers claim GEMM1 units before the launch gate (0 units: all that are left;
     # front_gate: none once the gate is open), the first producers claim units (GEMM1, then GEMM2) after their
     # histogram, the first consumers claim units before the plan wait, the workgroups claim units between their
-    # routed GEMM1 and GEMM2 (mid 1: all of them, 2: not the ones that leave GEMM1 early), and every workgroup
+    # routed GEMM1 and GEMM2 (mid 1: all of them, 2: not the ones that leave GEMM1 early, 3: as 2 on a rank
+    # whose plan kept the base schedule, 4: as 2 on a launch of at most order_tokens_max tokens), and every workgroup
     # claims what is left after its routed GEMM2. loop: a workgroup also takes one GEMM2 unit before each of its
     # routed GEMM2 units once every GEMM1 unit is done, and the mid claims take GEMM2 units only then (no workgroup
     # waits for a GEMM1 unit there). Rank-local.
@@ -507,6 +526,9 @@ class FusedStage1Knobs:
     # sends (a skewed rank: what they leave runs in the tail the busiest rank's early workgroups idle in); the
     # producers then read the gate before they claim. () keeps shared_fused's counts on every launch.
     shared_fused_skew: tuple = ()
+    # With shared_fused and a comb_tok_wait runtime: a token's combine waits for its own shared m-tile, not for the
+    # rank's last shared unit (a skewed rank ends on its own combine otherwise).
+    shared_comb_tile: bool = False
     # With shared_fused: sixteenths of a shared_in call's rows whose shared expert the kernel computes (the first
     # ones, whole m-tiles); the dense launches ahead of the kernel compute the rest. The kernel's share costs its
     # workgroups' time, free only while they would wait for rows; the dense launches' cost a row is lower.
@@ -695,6 +717,8 @@ class MegaMoEBundlePlan:
     # Fused routes this instance builds: small-input capacities and the large-input kernel.
     small_m_mtprs: tuple[int, ...] = ()
     large_m: bool = False
+    # Largest max_tokens the small-input route takes when the instance also has the large-input kernel.
+    small_m_max_tokens: int = SMALL_M_MAX_MTPR
 
     def route_for(self, max_tokens: int, *, small_m: bool = True) -> tuple[str, int]:
         """(route, capacity) of a call whose largest EP rank has ``max_tokens`` rows.
@@ -705,9 +729,10 @@ class MegaMoEBundlePlan:
         if not 0 <= max_tokens <= self.mtpr:
             raise ValueError(f"max_tokens={max_tokens} must be in [0, {self.mtpr}]")
         if small_m:
-            for capacity in self.small_m_mtprs:
-                if max_tokens <= capacity:
-                    return ROUTE_SMALL_M, capacity
+            if max_tokens <= self.small_m_max_tokens or not self.large_m:
+                for capacity in self.small_m_mtprs:
+                    if max_tokens <= capacity:
+                        return ROUTE_SMALL_M, capacity
         if self.large_m:
             return ROUTE_LARGE_M, self.mtpr
         return ROUTE_STAGED, self.mtpr
@@ -806,6 +831,11 @@ def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
 def small_m_cu_supported(num_cu: int) -> bool:
     """The small-input kernel splits its work over 8 XCDs by XCC id (256-CU parts)."""
     return num_cu == 256
+
+
+def small_m_route_max_tokens(mtpr: int, layout: tuple, a_dtype: str) -> int:
+    """Largest max_tokens a routed instance gives the small-input route; more rows launch the large-input kernel."""
+    return SMALL_M_ROUTE_MAX_TOKENS.get((layout, mtpr), SMALL_M_MAX_MTPR)
 
 
 def small_m_mtprs_for(mtpr: int, mtprs=DEFAULT_SMALL_M_MTPRS) -> tuple[int, ...]:
@@ -1784,6 +1814,9 @@ def build_mega_moe_bundle_plan(
         stage2_variants=tuple(stage2_variants),
         small_m_mtprs=small_m_mtprs_for(mtpr, small_m_mtprs) if small_m_mtprs else (),
         large_m=large_m,
+        small_m_max_tokens=small_m_route_max_tokens(
+            mtpr, (world_size, experts_per_rank, model_dim, inter_dim), a_dtype
+        ),
     )
 
 
@@ -2408,7 +2441,9 @@ def _tune_v41_flash_ep8_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
                 config.fused_stage1,
                 n_major=2,
                 g1_pair=pair,
+                g1_pair_first=pair,
                 n_major_halves=pair,
+                sh_slice_w=60 if pair else 0,
                 shared_dispatch_cu=128 if pair else 0,
                 shared_dispatch_xcd=pair,
                 shared_tile=(128, 64, 128) if pair else (),
@@ -2471,7 +2506,8 @@ def _tune_v41_flash_ep8_small_512_epi(config: MegaMoEConfig, bucket: int, quant:
     if bucket not in (256, 512):
         return config
     tight = 27 if (bucket, quant) == (256, "a4w4") else 11
-    return replace(config, fused_stage1=replace(config.fused_stage1, epi_tight=tight))
+    # g1_cache_follow: recorded routing A4W4 -2 us, A8W4 -2 (in) to -5 (off), uniform -2 us (v10/memins_r11.txt).
+    return replace(config, fused_stage1=replace(config.fused_stage1, epi_tight=tight, g1_cache_follow=True))
 
 
 def _tune_v41_flash_ep8_a8w4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -2486,6 +2522,11 @@ def _tune_v41_flash_ep8_a8w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
             config.fused_stage1,
             n_major=2,
             n_major_halves=True,
+            # The FP8 pair unit in the kernel with the shared expert (the kernel without it loses 0.4 us on
+            # uniform routing to the larger code).
+            g1_pair=2,
+            g1_pair_first=True,
+            sh_slice_w=60,
             # An FP8 row is twice the bytes: 5 XCDs of producers (the shared GEMM1 units keep 3).
             shared_dispatch_cu=160,
             shared_dispatch_xcd=True,
@@ -2517,7 +2558,12 @@ def _tune_v41_flash_ep8_small_256_of_512(
         return replace(
             config_512,
             fused_stage1=replace(
-                config_512.fused_stage1, en_order=config.fused_stage1.en_order
+                config_512.fused_stage1,
+                en_order=config.fused_stage1.en_order,
+                # The pair unit loses 5 to 7 us at 320 / 376 rows when every rank has a hot expert.
+                g1_pair=False,
+                g1_pair_first=False,
+                sh_slice_w=0,
             ),
         )
     shared = config_512.fused_stage1
@@ -2611,8 +2657,17 @@ def _tune_v41_flash_ep8_a4w4_large(
             # one more before the plan wait; on a launch with ordered sends they skip the second, and the units
             # left run after the routed GEMM2 (the busiest rank's early workgroups idle there).
             # (fast_gate: the 40 ordered senders take no unit before the gate, their rows leave when it opens.)
-            shared_fused=(128, 128, 256, 159 - senders if free else 159, 1, 0, 0, 0, 159, 1, 0, 0, 0),
+            shared_fused=(128, 128, 256, 159 - senders if free else 159, 1, 0, 0, 0, 159, 1, 4 if free else 0, 1 if free else 0, 0),
             shared_fused_skew=(0, 0) if free else (),
+            # ... and such a launch combines each token once its own shared m-tile is done: the busiest rank's
+            # combine no longer starts behind its last shared unit (it ended 7 us after the other ranks).
+            shared_comb_tile=free,
+            # shared_in: a launch takes the ordered senders and what follows their choice whatever its routing (uniform:
+            # the consumers that send no rows reach GEMM1 with the plan, 20 us earlier); the plan's schedule keeps
+            # its own threshold.
+            order_tokens_sh=1 if free else 0,
+            # (up to 768 rows: six shared m-tiles, which the consumers ahead of the gate cover; above, +12 to +22 us.)
+            order_tokens_max=768 if free else 0,
             # With the 128-row unit's code in the kernel the lane-derived address vectors of the GEMM1 tiles
             # and GEMM2 units no longer fit in registers across it: computed per unit, not spilled and reloaded.
             unit_fresh=True,
@@ -2628,11 +2683,14 @@ def _tune_v41_flash_ep8_a4w4_large(
         fused_stage2=replace(
             config.fused_stage2,
             comb_tok_wait=free,
-            comb_split=2,
+            # Four waves a token on the per-token combine: a token's reduce is one load round, and the launch ends
+            # on the reduce of the last tokens to become ready.
+            comb_split=4 if free else 2,
             unit128=2,
             unit128_a_look=1,
             unit128_gate=True,
-            early_p=5,
+            # FP4 GEMM1 units are short: the early workgroups leave GEMM1 after 3/16 of it there.
+            early_p=3 if free else 5,
             unit_fresh=2,
         ),
     )
@@ -2661,9 +2719,13 @@ def _tune_v41_flash_ep8_a8w4_large(
             epi_lean=27,
             claim_under=2,
             presend_order=(senders, 1, 8, 0) if senders else (),
-            shared_fused=(128, 128, 256, 159 - senders if mtpr <= 1024 else 159, 1, 0, 20, 1, 159, 1, 0, 0, 0),
+            # FP8 rows: the workgroups that stay in GEMM1 take the unit between their routed GEMM1 and GEMM2 only on a
+            # rank whose plan kept the base schedule (a skewed rank's left units stay in its tail).
+            shared_fused=(128, 128, 256, 159 - senders if mtpr <= 1024 else 159, 1, 0, 20, 1, 159, 1,
+                          3 if mtpr <= 1024 else 0, 1 if mtpr <= 1024 else 0, 0),
             shared_fused_skew=(0, 0) if mtpr <= 1024 else (),
         ),
+        fused_stage2=replace(config.fused_stage2, early_p=5),
     )
 
 
