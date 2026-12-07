@@ -223,11 +223,16 @@ def _gemm_a16w16_bandwidth_bound_kernel(
     B2B_WMMA: gl.constexpr = 0,
     TDM_STORE: gl.constexpr = 0,
     SHARED_LAYOUT_C: gl.constexpr = None,
+    ADD_RESIDUAL: gl.constexpr = False,
 ):
     """NUM_CTAS > 1 runs one cluster-wide BLOCK_M x BLOCK_N tile per workgroup cluster (the
     layouts carry the CTA split). GROUP_SIZE_M > 0 orders the tiles in groups of that many tile
     rows. B2B_WMMA issues WMMAs back to back. TDM_STORE writes C through LDS with one TDM store.
+    ADD_RESIDUAL computes C += result in fp32 (one rounding), register store only.
     """
+    gl.static_assert(
+        not (ADD_RESIDUAL and TDM_STORE), "ADD_RESIDUAL needs the register store"
+    )
     # A cluster with a single LDS slot hangs under repeated launches.
     gl.static_assert(
         NUM_CTAS == 1 or NUM_BUFFERS >= 2, "a cluster needs NUM_BUFFERS >= 2"
@@ -580,6 +585,11 @@ def _gemm_a16w16_bandwidth_bound_kernel(
         )
 
         mask_c = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+
+        if ADD_RESIDUAL:
+            accumulator += gl.amd.gfx1250.buffer_load(
+                c_base, offs_c, mask=mask_c, other=0.0
+            ).to(gl.float32)
 
         # Store
         gl.amd.gfx1250.buffer_store(
@@ -1546,6 +1556,7 @@ def _gemm_a16w16_compute_bound_cluster_kernel(
     ADD_BIAS: gl.constexpr,
     RED_SMEM: gl.constexpr,
     RED_REG: gl.constexpr,
+    ADD_RESIDUAL: gl.constexpr = False,
 ):
     """compute_bound on a CLUSTER_M x CLUSTER_N workgroup cluster.
 
@@ -1740,11 +1751,11 @@ def _gemm_a16w16_compute_bound_cluster_kernel(
     offs_c = stride_cm * (offs_m[:, None] - pid_m * BLOCK_M) + stride_cn * (
         offs_n[None, :] - pid_n * BLOCK_N
     )
-    gl.store(
-        c_base + offs_c,
-        out.to(c_ptr.type.element_ty),
-        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
-    )
+    mask_c = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    if ADD_RESIDUAL:
+        # C += result in fp32: one rounding, as torch addmm_ with beta=1
+        out += gl.load(c_base + offs_c, mask=mask_c, other=0.0).to(gl.float32)
+    gl.store(c_base + offs_c, out.to(c_ptr.type.element_ty), mask=mask_c)
 
 
 _KERNEL_MAP = {

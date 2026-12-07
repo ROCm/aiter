@@ -84,6 +84,7 @@ def gemm_a16w16_fake_tensor(
     kernel_type: str = "bandwidth_bound",
     backend: str | None = None,
     persistent: bool = False,
+    add_residual: bool = False,
 ) -> torch.Tensor:
     M, K = x.shape
     N, _ = w.shape
@@ -111,6 +112,7 @@ def gemm_a16w16_(
     kernel_type: str = "bandwidth_bound",
     backend: str | None = None,
     persistent: bool = False,
+    add_residual: bool = False,
 ) -> torch.Tensor:
     """
     Computes 16 bit matrix multiplication Y = X @ W^T
@@ -134,12 +136,14 @@ def gemm_a16w16_(
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
             Only None lets a kernel plugin run the call.
         persistent (bool): Use the persistent kernel, NUM_SMS workgroups
+        add_residual (bool): [gluon only] Y += X @ W^T in fp32 (one rounding); needs y,
+            no bias/activation, and a bandwidth_bound or compute_bound_cluster config.
 
     Returns:
         torch.Tensor: Output with shape (M, N) or (NUM_KSPLIT, M, N) if skip_reduce=True.
     """
     # A call that sets backend gets that backend. Other calls go to the routed op.
-    if backend is None:
+    if backend is None and not add_residual:
         result = _gemm_a16w16_routed(
             x,
             w,
@@ -169,6 +173,7 @@ def gemm_a16w16_(
         kernel_type,
         backend,
         persistent,
+        add_residual,
     )
 
 
@@ -237,9 +242,15 @@ def _gemm_a16w16_native(
     kernel_type: str,
     backend: str | None,
     persistent: bool,
+    add_residual: bool = False,
 ) -> torch.Tensor:
     """Runs the kernels of gemm_a16w16_. config is the serialized string."""
     config = deserialize_str(config) if config is not None else None
+    if add_residual:
+        assert (
+            y is not None and bias is None and activation is None and not persistent
+        ), "add_residual needs y and no bias, activation or persistent"
+        backend = backend or "gluon"
 
     if backend is None:
         backend = "gluon" if _is_gluon_available() else "triton"
@@ -562,6 +573,11 @@ def _gemm_a16w16_native(
             "TDM_STORE": config.get("TDM_STORE", 0),
         }
 
+        assert not add_residual or (
+            kernel_type in ("bandwidth_bound", "compute_bound_cluster")
+            and not bw_options["TDM_STORE"]
+        ), f"add_residual has no {kernel_type} (TDM_STORE={bw_options['TDM_STORE']}) epilogue"
+
         num_k_tiles = triton.cdiv(K, BLOCK_K)
         _MIN_BUFFERS = {
             "bandwidth_bound": 1,
@@ -740,6 +756,8 @@ def _gemm_a16w16_native(
             x.shape,
             w.shape,
         )
+        if add_residual:
+            extra_kwargs["ADD_RESIDUAL"] = True
 
         _KERNEL_MAP[kernel_type][grid](
             x,
@@ -876,6 +894,7 @@ def gemm_a16w16(
     kernel_type: str = "bandwidth_bound",
     backend: str | None = None,
     persistent: bool = False,
+    add_residual: bool = False,
 ):
     """
     Computes 16 bit matrix multiplication Y = X @ W^T
@@ -902,4 +921,5 @@ def gemm_a16w16(
         kernel_type,
         backend,
         persistent,
+        add_residual,
     )
