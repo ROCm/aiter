@@ -106,6 +106,7 @@ _LAZY_IMPORTS = {
     "flydsl_mega_mhc": (".mega_mhc_kernels", "flydsl_mega_mhc"),
     "flydsl_mhc_seam": (".mhc_seam_kernels", "flydsl_mhc_seam"),
     "flydsl_mhc_seam_pack_fn": (".mhc_seam_kernels", "flydsl_mhc_seam_pack_fn"),
+    "index_query_quant": (".index_query_quant", "index_query_quant"),
     "flydsl_mla_reduce_v1": (".mla_reduce_kernels", "flydsl_mla_reduce_v1"),
     "flydsl_moe_stage1": (".moe_kernels", "flydsl_moe_stage1"),
     "flydsl_moe_stage2": (".moe_kernels", "flydsl_moe_stage2"),
