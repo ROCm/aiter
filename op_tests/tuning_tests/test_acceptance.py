@@ -18,6 +18,7 @@ from aiter.utility.acceptance import (
     accept,
     accumulation_error,
     bound_stats,
+    default_slope_cap,
     u_out_for,
 )
 
@@ -143,6 +144,29 @@ class TestGemmEmulation(unittest.TestCase):
         strict = _check(scaled, ref, mag, acc, slope_cap=1e-3)
         self.assertFalse(strict.passed)
         self.assertNotEqual(loose.reason, "slope")
+
+
+class TestSlopeCap(unittest.TestCase):
+    def test_default_cap_scales_with_output_size(self):
+        self.assertAlmostEqual(default_slope_cap(UB, 32), 4 * UB / math.sqrt(32))
+        self.assertEqual(default_slope_cap(UB, 1 << 20), SLOPE_CAP)
+        self.assertEqual(default_slope_cap(UB, 0), 4 * UB)
+
+    def test_small_output_has_a_wider_cap(self):
+        g = torch.Generator().manual_seed(5)
+        for n, expect in ((32, True), (1 << 16, False)):
+            with self.subTest(numel=n):
+                ref = torch.randn(1, n, generator=g)
+                out = ref * (1 + 2e-3)
+                v = accept(out, ref, ref.abs(), u_out=UB, acc=0.0)
+                self.assertEqual(v.passed, expect, v)
+                self.assertLess(v.max_z, 1.0)
+
+    def test_small_output_still_rejects_a_large_scale_error(self):
+        g = torch.Generator().manual_seed(6)
+        ref = torch.randn(1, 32, generator=g)
+        v = accept(ref * 1.02, ref, ref.abs(), u_out=UB, acc=0.0)
+        self.assertFalse(v.passed, v)
 
 
 class TestStage2Emulation(unittest.TestCase):

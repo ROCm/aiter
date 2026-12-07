@@ -14,7 +14,8 @@ The terms of the bound:
 
 * ``ref`` is the reference in fp32 before its last rounding. It must not be
   rounded to the output dtype first. A reference that is already rounded needs
-  ``2*u_out``.
+  ``2*u_out``. A reference that sums in fp32 has its own error, so give it
+  ``2*acc``. A reference that sums in fp64 needs no extra term.
 * ``mag`` is the same reference run on the absolute values of its inputs. For a
   GEMM it is ``|A| @ |B|.T``. For stage 2 of fused MoE it is ``sum(|w|*|y|)``.
 * ``u_out`` is the largest relative half ulp of the output dtype. ``U_OUT``
@@ -28,7 +29,10 @@ A candidate is accepted when all three checks hold:
 1. Every element of ``out`` and ``ref`` is finite. NaN and inf reject at once.
 2. ``max z <= 1``. No element may exceed its bound.
 3. ``|sum(e*ref) / sum(ref*ref)| <= slope_cap``. This finds a scale error that
-   stays inside every per-element bound. The default cap is ``1e-3``.
+   stays inside every per-element bound. The default cap is ``1e-3``. A tiny
+   output has a noisy slope, so the default cap is never below
+   ``4*u_out/sqrt(numel)``. At 32 elements and bf16 that is ``2.8e-3``. Above
+   about 250 elements the cap is ``1e-3``.
 
 The RMS of z is reported by ``bound_stats`` and is not a check.
 
@@ -46,12 +50,14 @@ For stage 2 with a bf16 atomic add over ``topk`` routes, pass
 Quantized stage 1 outputs keep their own check (half a step of the block scale).
 """
 
+import math
 from typing import NamedTuple
 
 import torch
 
 FLOOR = 2.0**-24
 SLOPE_CAP = 1e-3
+SLOPE_NOISE = 4.0
 _ACC_FP32_ULP = 2.0**-24
 _ACC_BF16_ULP = 2.0**-8
 
@@ -116,8 +122,12 @@ def bound_stats(out, ref, mag, u_out: float, acc: float) -> BoundStats:
     return BoundStats(z.amax().item(), z.square().mean().sqrt().item(), slope)
 
 
+def default_slope_cap(u_out: float, numel: int) -> float:
+    return max(SLOPE_CAP, SLOPE_NOISE * u_out / math.sqrt(max(numel, 1)))
+
+
 def accept(
-    out, ref, mag, *, u_out: float, acc: float, slope_cap: float = SLOPE_CAP
+    out, ref, mag, *, u_out: float, acc: float, slope_cap: float | None = None
 ) -> Verdict:
     """Accept or reject ``out`` against the bound. NaN and inf are a verdict, not an error."""
     out, ref, mag = out.float(), ref.float(), mag.float()
@@ -126,6 +136,8 @@ def accept(
     stats = bound_stats(out, ref, mag, u_out, acc)
     if not stats.max_z <= 1.0:
         return Verdict(False, stats.max_z, "bound")
+    if slope_cap is None:
+        slope_cap = default_slope_cap(u_out, ref.numel())
     if abs(stats.slope) > slope_cap:
         return Verdict(False, stats.max_z, "slope")
     return Verdict(True, stats.max_z, "ok")
