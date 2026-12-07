@@ -8,6 +8,7 @@ Covers: CSV I/O, merge/dedup, calculate, post_process (topk selection).
 
 import argparse
 import os
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -999,3 +1000,156 @@ class TestGroupedFmoeResultToCsv(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestFmoeResultToCsvKeepsReplacedRows(unittest.TestCase):
+    """FmoeTuner.result_to_csv on a copy of the shipped tuned_fmoe.csv. A FlyDSL row
+    that replaced a tuned CK / ASM row keeps that row next to it (_tag
+    flydsl_fallback): the runtime gives it to the calls the FlyDSL row cannot run.
+    A write-back keeps the replaced rows of the keys it does not tune, drops the one
+    of a key it tunes back to a CK row, keeps the one of a key it tunes to another
+    FlyDSL config, and makes one for a CK key it tunes to a gfx942 FlyDSL row."""
+
+    KEYS = (
+        "gfx",
+        "cu_num",
+        "token",
+        "model_dim",
+        "inter_dim",
+        "expert",
+        "topk",
+        "act_type",
+        "dtype",
+        "q_dtype_a",
+        "q_dtype_w",
+        "q_type",
+        "use_g1u1",
+        "doweight_stage1",
+    )
+    RESULTS = (
+        "block_m",
+        "ksplit",
+        "us1",
+        "kernelName1",
+        "err1",
+        "us2",
+        "kernelName2",
+        "err2",
+        "us",
+        "run_1stage",
+        "xbf16",
+        "flat",
+        "tflops",
+        "bw",
+        "nt",
+    )
+    FLYDSL = "impl__flydsl_gfx942__"
+
+    def _tuner(self):
+        import importlib
+        import sys
+
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+        tune_dir = os.path.join(root, "csrc", "ck_gemm_moe_2stages_codegen")
+        sys.path.insert(0, os.path.abspath(tune_dir))
+        try:
+            gemm_moe_tune = importlib.import_module("gemm_moe_tune")
+        except Exception as e:  # noqa: BLE001
+            self.skipTest(f"gemm_moe_tune not importable: {e}")
+        finally:
+            sys.path.pop(0)
+        tuner = gemm_moe_tune.FmoeTuner(
+            "fmoeTuner", list(self.KEYS), list(self.RESULTS), "fmoe tuner"
+        )
+        return tuner, os.path.join(root, "aiter", "configs", "tuned_fmoe.csv")
+
+    def _table(self, path):
+        """{key: row} of the live rows and of the replaced rows of a tuned file."""
+        df = pd.read_csv(path, keep_default_na=False)
+        if "gfx" not in df:
+            df.insert(0, "gfx", "gfx942")
+        live, replaced = {}, {}
+        for _, row in df.iterrows():
+            key = tuple(str(row[k]) for k in self.KEYS)
+            tag = str(row.get("_tag", "")).strip()
+            if tag == "flydsl_fallback":
+                replaced[key] = row
+            elif tag == "":
+                live[key] = row
+        return live, replaced
+
+    def _result(self, key, name1, name2, block_m):
+        row = dict(zip(self.KEYS, key))
+        for column in ("cu_num", "token", "model_dim", "inter_dim", "expert", "topk"):
+            row[column] = int(row[column])
+        row.update(dict.fromkeys(self.RESULTS, 0))
+        row.update(kernelName1=name1, kernelName2=name2, block_m=block_m, us=1.5)
+        return row
+
+    def test_write_back_keeps_the_replaced_rows(self):
+        tuner, shipped = self._tuner()
+        live, replaced = self._table(shipped)
+        gfx942 = [k for k in live if k[0] == "gfx942" and k[1] == "80"]
+        moved = [k for k in gfx942 if k in replaced]
+        if len(moved) < 2:
+            self.skipTest(
+                "the shipped table has no gfx942 FlyDSL row with a replaced row"
+            )
+        ck = [
+            k
+            for k in gfx942
+            if k not in replaced and "moe_ck2stages" in str(live[k]["kernelName1"])
+        ]
+        unrelated, to_flydsl = ck[0], ck[1]
+        to_ck, to_other_config = moved[0], moved[1]
+        ck_names = [str(live[unrelated][c]) for c in ("kernelName1", "kernelName2")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tuned_fmoe.csv")
+            shutil.copy(shipped, path)
+            results = pd.DataFrame(
+                [
+                    self._result(unrelated, *ck_names, 32),
+                    self._result(to_ck, *ck_names, 32),
+                    self._result(
+                        to_other_config,
+                        self.FLYDSL + "16_16_16_False:default:0",
+                        "",
+                        16,
+                    ),
+                    self._result(
+                        to_flydsl, self.FLYDSL + "64_128_128_True:default:0", "", 64
+                    ),
+                ],
+                columns=tuner.columns,
+            )
+            tuner.result_to_csv(results, path)
+            new_live, new_replaced = self._table(path)
+
+        self.assertEqual(set(new_live), set(live))
+        self.assertEqual(set(new_replaced), (set(replaced) - {to_ck}) | {to_flydsl})
+        # Every replaced row of a key this run did not tune names the same kernels.
+        names = ("kernelName1", "kernelName2")
+        for key, row in replaced.items():
+            if key != to_ck:
+                self.assertEqual(
+                    [str(new_replaced[key][c]) for c in names],
+                    [str(row[c]) for c in names],
+                    key,
+                )
+                self.assertEqual(
+                    int(float(new_replaced[key]["block_m"])), int(row["block_m"]), key
+                )
+        # The key tuned back to CK is a plain CK row; the one tuned to another
+        # FlyDSL config kept its replaced row; the CK key tuned to FlyDSL has
+        # the row it was as its replaced row.
+        self.assertEqual(str(new_live[to_ck]["kernelName1"]), ck_names[0])
+        self.assertTrue(
+            str(new_live[to_other_config]["kernelName1"]).endswith(
+                "16_16_16_False:default:0"
+            )
+        )
+        self.assertEqual(
+            [str(new_replaced[to_flydsl][c]) for c in names],
+            [str(live[to_flydsl][c]) for c in names],
+        )
+        self.assertEqual(str(new_live[unrelated]["us"]), "1.5")

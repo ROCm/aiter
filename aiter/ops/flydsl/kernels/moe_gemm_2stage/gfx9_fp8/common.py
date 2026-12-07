@@ -19,6 +19,7 @@ from flydsl.expr.meta import dsl_loc_tracing
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
+from flydsl.utils import env
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep
@@ -102,12 +103,14 @@ def launch_compiled(exe, stream, *args):
     The first launch compiles ``exe``, or loads its AOT entry, from typed
     pointers and keeps the function it gets. Later launches call that function
     with the tensors' addresses, which builds no argument object. Under
-    COMPILE_ONLY nothing is launched and nothing is kept."""
-    compiled = _COMPILED.get(exe)
+    COMPILE_ONLY (a prebuild, a preload, an AOT dry run) nothing is launched,
+    whether or not a function is kept, and nothing is kept: the kept function
+    is left for when execution resumes, as ``_run_compiled`` leaves its own."""
+    compiled = None if env.compile.compile_only else _COMPILED.get(exe)
     if compiled is None:
         typed = [_ptr(arg) if isinstance(arg, torch.Tensor) else arg for arg in args]
         compiled = _compile_and_keep(exe, *typed, stream)
-        if compiled is not None:
+        if compiled is not None and not env.compile.compile_only:
             _COMPILED[exe] = compiled
         return
     compiled(

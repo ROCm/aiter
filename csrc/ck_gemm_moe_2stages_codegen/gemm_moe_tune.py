@@ -987,6 +987,85 @@ _GEN_DATA_1STAGE_KEYS = [
 ]
 
 
+# `_tag` of a row that a FlyDSL row of the same key replaced. The runtime does not
+# dispatch it, but a call the FlyDSL row cannot run gets it back
+# (aiter.moev2.dispatch.tuned.read_table, Table.replaced).
+FLYDSL_FALLBACK_TAG = "flydsl_fallback"
+
+
+def _shape_key(row, keys):
+    """A row's key columns as text, with 512, 512.0 and "512" the same key."""
+
+    def text(value):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+        return str(int(number)) if number == int(number) else str(number)
+
+    return tuple(text(row[key]) for key in keys if key in row.index)
+
+
+def _keep_replaced_rows(resultdf, old_tunedf, keys):
+    """`resultdf` (the live rows about to be written) with the `flydsl_fallback`
+    rows of `old_tunedf` (the table as it was read) put back, each after the live
+    row of its key.
+
+    A key whose live row is still a FlyDSL row keeps its replaced row. A key
+    re-tuned to a CK / ASM row drops it: the live row is then what such a call
+    runs. A key that turns from a CK / ASM row into an
+    ``impl__flydsl_gfx942__`` row gets the row it had as its replaced row.
+    """
+    if old_tunedf is None or old_tunedf.empty or "kernelName1" not in old_tunedf:
+        return resultdf
+    old_tags = (
+        old_tunedf["_tag"].fillna("").astype(str).str.strip()
+        if "_tag" in old_tunedf
+        else pd.Series("", index=old_tunedf.index)
+    )
+
+    def is_flydsl(name):
+        return str(name).startswith(("impl__flydsl_", "flydsl_"))
+
+    replaced, previous = {}, {}
+    for (_, row), tag in zip(old_tunedf.iterrows(), old_tags):
+        if tag == FLYDSL_FALLBACK_TAG:
+            replaced[_shape_key(row, keys)] = row
+        elif tag == "" and not is_flydsl(row["kernelName1"]):
+            previous[_shape_key(row, keys)] = row
+    if not replaced and not any(
+        str(name).startswith("impl__flydsl_gfx942__")
+        for name in resultdf["kernelName1"]
+    ):
+        return resultdf
+    columns = list(resultdf.columns) + ([] if "_tag" in resultdf else ["_tag"])
+    result_tags = (
+        resultdf["_tag"].fillna("").astype(str).str.strip()
+        if "_tag" in resultdf
+        else pd.Series("", index=resultdf.index)
+    )
+    rows = []
+    for (_, row), tag in zip(resultdf.iterrows(), result_tags):
+        rows.append(row.reindex(columns).fillna(""))
+        if tag != "":
+            continue
+        key = _shape_key(row, keys)
+        name = str(row["kernelName1"])
+        twin = replaced.pop(key, None)
+        if twin is None and name.startswith("impl__flydsl_gfx942__"):
+            twin = previous.get(key)
+        if twin is not None and is_flydsl(name):
+            twin = twin.reindex(columns).fillna("")
+            twin["_tag"] = FLYDSL_FALLBACK_TAG
+            rows.append(twin)
+    # A replaced row whose key has no live row is kept as it is.
+    for twin in replaced.values():
+        twin = twin.reindex(columns).fillna("")
+        twin["_tag"] = FLYDSL_FALLBACK_TAG
+        rows.append(twin)
+    return pd.DataFrame(rows, columns=columns).reset_index(drop=True)
+
+
 class FmoeTuner(TunerCommon):
     SUPPORTS_FAST_SCAN = False
     SUPPORTS_POWER_SELECT = True
@@ -6178,6 +6257,8 @@ class FmoeTuner(TunerCommon):
 
     def result_to_csv(self, results, file, concat=False):
         old_tunedf = self.get_tuned_gemm_list(file)
+        # As read: the write-back below works on the live rows only.
+        read_tunedf = old_tunedf
         other_tag_df = None
         if self.swiglu_limit_tag:
             # Rows tuned for another swiglu_limit share the keys; keep them as is.
@@ -6233,6 +6314,9 @@ class FmoeTuner(TunerCommon):
         ordered_cols = [c for c in self.columns if c in resultdf.columns]
         ordered_cols += [c for c in resultdf.columns if c not in ordered_cols]
         resultdf = resultdf[ordered_cols]
+        if not self.swiglu_limit_tag:
+            # With a swiglu_limit tag the rows of every other tag were kept above.
+            resultdf = _keep_replaced_rows(resultdf, read_tunedf, self.keys)
         resultdf.to_csv(file, index=False)
 
     @staticmethod
@@ -7339,6 +7423,12 @@ class FmoeTuner(TunerCommon):
                     merged_df = pd.concat(
                         [existing_df[keep_mask], new_tunedf], ignore_index=True
                     )
+                    # The flydsl_fallback rows of the re-tuned keys went with
+                    # their live rows: put back those a FlyDSL row still needs.
+                    tags = merged_df["_tag"].fillna("").astype(str).str.strip()
+                    merged_df = _keep_replaced_rows(
+                        merged_df[tags != FLYDSL_FALLBACK_TAG], existing_df, key_cols
+                    )
                 else:
                     merged_df = new_tunedf
             else:
@@ -7348,7 +7438,10 @@ class FmoeTuner(TunerCommon):
                 [c for c in key_cols if c in merged_df.columns] if key_cols else []
             )
             if sort_cols:
-                merged_df = merged_df.sort_values(sort_cols, ignore_index=True)
+                # Stable: a replaced row stays behind the live row of its key.
+                merged_df = merged_df.sort_values(
+                    sort_cols, ignore_index=True, kind="stable"
+                )
             merged_df.to_csv(output_file, index=False)
             print(f"{output_file} has been updated with {len(tune_results)} entries!")
         else:

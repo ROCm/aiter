@@ -5,6 +5,7 @@ from functools import cache, lru_cache, partial
 from typing import Any
 
 import torch
+from flydsl.utils import env
 
 import aiter
 from aiter import ActivationType, QuantType
@@ -301,10 +302,12 @@ def _unit_weights(weights: torch.Tensor):
     Gate/Up has applied the routing weights. The buffers have power-of-two
     sizes and are never freed, so a captured graph's address stays valid."""
     size = max(4096, 1 << (weights.numel() - 1).bit_length())
-    if torch.cuda.is_current_stream_capturing():
+    if env.compile.compile_only or torch.cuda.is_current_stream_capturing():
         # A fill issued while capturing runs only when the graph replays, so a
         # buffer first built here would reach eager calls unfilled. The graph
-        # gets its own, filled on every replay.
+        # gets its own, filled on every replay. Under COMPILE_ONLY the buffer
+        # may be an AOT dry run's fake tensor, which has no memory: it is
+        # neither kept nor taken from the kept ones.
         return torch.ones(size, dtype=torch.float32, device=weights.device)
     return _ones(size, weights.device)
 

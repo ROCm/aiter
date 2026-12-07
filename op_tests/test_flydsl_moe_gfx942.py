@@ -510,6 +510,30 @@ def test_dp_shared_expert_replaced_rows():
     assert len(replaced) == 0 or (replaced.index.isin(whole.index)).all()
 
 
+def test_largest_tier_dispatch():
+    """A token count above a shape's largest tuned tier takes that tier's row:
+    (2560, 640, 513, 11) BF16 at 65536 and 131072 tokens runs the 32768 row,
+    the 32-row sorted tile (EDGE_CASES run it at 65536 tokens)."""
+    row = make_fused_moe_impl_kernel_name(IMPL, "32_128_128_True:default:0")
+    with patch("aiter.fused_moe.cfg_2stages", None), patch(
+        "aiter.fused_moe.get_cu_num", return_value=80
+    ), patch(
+        # Returns the chosen kernel name in place of its implementation.
+        "aiter.fused_moe.resolve_fused_moe_impl",
+        lambda name: name if name.startswith("impl__") else None,
+    ):
+        get_2stage_cfgs.cache_clear()
+        try:
+            for token in (4096, 32768, 65536, 131072):
+                chosen = get_2stage_cfgs(
+                    token, 2560, 640, 513, 11, dtypes.bf16, dtypes.bf16, dtypes.bf16,
+                    QuantType.No, True, ActivationType.Silu, False, 0, 0,
+                ).full_impl  # fmt: skip
+                assert chosen == row, (token, chosen)
+        finally:
+            get_2stage_cfgs.cache_clear()
+
+
 def stage_names(metadata):
     """(stage-1 kernel name, stage-2 kernel name, block_m) of a two-stage config."""
     return tuple(
@@ -1147,6 +1171,21 @@ EDGE_CASES = [
             (2048, 320, "ptpc", "random", "64_128_256_True:1x4_64x256:128"),
         )
     ),
+    # The 32-row sorted tile above 2048 tokens, on the shape whose shipped rows
+    # use it at 4096 to 32768 tokens (inter_dim 640 fits no 64-row BF16 tile):
+    # the largest tier, and 65536 tokens, which the tier fallback sends to that
+    # row (test_largest_tier_dispatch), with uniform routing, with every token on
+    # the same experts, with -1 pad rows and with a row count.
+    *(
+        (token, 2560, 640, 513, 11, "no", "silu", routing, "32_128_128_True:default:0")
+        for token, routing in (
+            (8192, "pad_rows"),
+            (32768, "random"),
+            (32768, "local_tokens"),
+            (65536, "random"),
+            (65536, "hot"),
+        )
+    ),
     # doweight_stage1 with -1 pad rows and with num_local_tokens: the batch-1
     # Gate/Up reads the routing weights and the row count from separate arguments.
     *(
@@ -1275,6 +1314,7 @@ def main():
     test_config_strings()
     test_num_local_tokens_dispatch()
     test_gelu_doweight_dispatch()
+    test_largest_tier_dispatch()
     test_replaced_row_dispatch()
     test_dp_shared_expert_replaced_rows()
     test_quant_per_tensor()
