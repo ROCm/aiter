@@ -167,7 +167,7 @@ def _launcher(
     # gqa: query heads per KV head (a power of two <= 32, so a wave's 32 columns hold
     # 32 // gqa tokens x gqa heads); hd: head size (64 or 128);
     # q_is_fp8: q is FP8 e4m3 whose per-tensor descale is the q_scale argument (true
-    # q = fp8 * q_scale), dequantized to f32 and then requantized by the same chain.
+    # q = fp8 * q_scale); its bytes feed the QK MFMA unchanged.
     BQ = NW * 32 // gqa  # query tokens per workgroup
     NPL = hd // PLANE  # K / V planes
     NDT = hd // 32  # 32-dim output tiles
@@ -295,11 +295,16 @@ def _launcher(
         tok_b = wave * (32 // gqa) + col // gqa  # token within the block
         tok = local * BQ + tok_b
         head = h * gqa + col % gqa
-        fq = []
+        q_res = None
         if fx.const_expr(q_is_fp8):
+            # The FP8 bytes are the QK MFMA operand as given (no second rounding).
+            # c = q_descale k_descale 8 log2(e) scale splits into the E8M0 B scale
+            # 2^e, e = floor(log2 c), and the residual q_res = c 2^-e in [1, 2),
+            # applied to the raw scores in softmax_step.
             # byte offsets (1 byte / element); loads 2 p, 2 p + 1 read plane p, 32
             # dims (8 words) each lane half, planes 64 bytes apart
             q_off = (tok_b * q_s0 + head * hd + hl * 32) // 4
+            qw = []
             for i4 in range_constexpr(2 * NPL):
                 v4 = _vec(
                     buffer_ops.buffer_load(
@@ -308,16 +313,20 @@ def _launcher(
                     4,
                     fx.Int32,
                 )
-                for e in range_constexpr(4):
-                    for half in (False, True):
-                        pk = _vec(
-                            _rocdl.cvt_pk_f32_fp8(
-                                T.vec(2, T.f32), _to_raw(v4[e]), half
-                            ),
-                            2,
-                        )
-                        fq.append(arith.mulf(_to_raw(pk[0]), q_scale))
-                        fq.append(arith.mulf(_to_raw(pk[1]), q_scale))
+                qw.extend(_to_raw(v4[e]) for e in range(4))
+            c_t = arith.mulf(arith.mulf(k_descale, _f32(code_scale)), q_scale)
+            t_bits = arith.bitcast(T.i32, c_t)
+            e_q = arith.subi(
+                arith.andi(arith.shrui(t_bits, _i32c(23)), _i32c(255)), _i32c(127)
+            )
+            e_q = arith.maxsi(arith.minsi(e_q, _i32c(126)), _i32c(-126))
+            q_res = arith.mulf(
+                c_t,
+                arith.bitcast(
+                    T.f32, arith.shli(arith.subi(_i32c(127), e_q), _i32c(23))
+                ),
+            )
+            q_sb = arith.addi(_i32c(127), e_q)
         else:
             q_off = (tok_b * q_s0 + (head * hd + hl * 32) * 2) // 4
             qd16: list = []
@@ -331,44 +340,49 @@ def _launcher(
                     fx.Int32,
                 )
                 qd16.extend(_to_raw(v4[e]) for e in range(4))
+            fq = []
             for d in qd16:
                 fq.append(arith.bitcast(T.f32, arith.shli(d, _i32c(16))))
                 fq.append(arith.bitcast(T.f32, arith.andi(d, _i32c(-65536))))
-        # S in code units needs Q pre-multiplied by c = 8 log2(e) scale k_descale.
-        # Q is cast as fp8(clamp(q c 2^-e)) with the smallest integer
-        # e >= log2(c q_scale), so queries within the static q scale's FP8 range
-        # (|q| <= 448 q_scale) are not clipped, and the QK MFMA's E8M0 B scale 2^e
-        # restores c exactly.
-        c_q = arith.mulf(k_descale, _f32(code_scale))
-        t_bits = arith.bitcast(T.i32, arith.mulf(c_q, q_scale))
-        t_exp = arith.subi(
-            arith.andi(arith.shrui(t_bits, _i32c(23)), _i32c(255)), _i32c(127)
-        )
-        t_frac = arith.andi(t_bits, _i32c(0x7FFFFF))
-        e_q = arith.select(
-            arith.cmpi(arith.CmpIPredicate.ne, t_frac, _i32c(0)),
-            arith.addi(t_exp, _i32c(1)),
-            t_exp,
-        )
-        e_q = arith.maxsi(arith.minsi(e_q, _i32c(126)), _i32c(-126))
-        inv_q = arith.mulf(
-            c_q,
-            arith.bitcast(T.f32, arith.shli(arith.subi(_i32c(127), e_q), _i32c(23))),
-        )
-        q_sb = arith.addi(_i32c(127), e_q)
-        fq = [
-            arith.maximumf(
-                arith.minimumf(arith.mulf(x, inv_q), _f32(448.0)), _f32(-448.0)
+            # S in code units needs Q pre-multiplied by c = 8 log2(e) scale k_descale.
+            # Q is cast as fp8(clamp(q c 2^-e)) with the smallest integer
+            # e >= log2(c q_scale), so queries within the static q scale's FP8 range
+            # (|q| <= 448 q_scale) are not clipped, and the QK MFMA's E8M0 B scale 2^e
+            # restores c exactly.
+            c_q = arith.mulf(k_descale, _f32(code_scale))
+            t_bits = arith.bitcast(T.i32, arith.mulf(c_q, q_scale))
+            t_exp = arith.subi(
+                arith.andi(arith.shrui(t_bits, _i32c(23)), _i32c(255)), _i32c(127)
             )
-            for x in fq
-        ]
-        qw = []
-        for w4 in range_constexpr(8 * NPL):
-            e0 = 4 * w4
-            hw = _rocdl.cvt_pk_fp8_f32(
-                T.i32, fq[e0], fq[e0 + 1], llvm.mlir_poison(T.i32), False
+            t_frac = arith.andi(t_bits, _i32c(0x7FFFFF))
+            e_q = arith.select(
+                arith.cmpi(arith.CmpIPredicate.ne, t_frac, _i32c(0)),
+                arith.addi(t_exp, _i32c(1)),
+                t_exp,
             )
-            qw.append(_rocdl.cvt_pk_fp8_f32(T.i32, fq[e0 + 2], fq[e0 + 3], hw, True))
+            e_q = arith.maxsi(arith.minsi(e_q, _i32c(126)), _i32c(-126))
+            inv_q = arith.mulf(
+                c_q,
+                arith.bitcast(
+                    T.f32, arith.shli(arith.subi(_i32c(127), e_q), _i32c(23))
+                ),
+            )
+            q_sb = arith.addi(_i32c(127), e_q)
+            fq = [
+                arith.maximumf(
+                    arith.minimumf(arith.mulf(x, inv_q), _f32(448.0)), _f32(-448.0)
+                )
+                for x in fq
+            ]
+            qw = []
+            for w4 in range_constexpr(8 * NPL):
+                e0 = 4 * w4
+                hw = _rocdl.cvt_pk_fp8_f32(
+                    T.i32, fq[e0], fq[e0 + 1], llvm.mlir_poison(T.i32), False
+                )
+                qw.append(
+                    _rocdl.cvt_pk_fp8_f32(T.i32, fq[e0 + 2], fq[e0 + 3], hw, True)
+                )
         qf = [
             _to_raw(
                 fx.Vector.from_elements(
@@ -564,7 +578,8 @@ def _launcher(
             # one MFMA per plane chained through the accumulator
             s = []
             for t in range_constexpr(mts):
-                acc = mref
+                # FP8 q: the offsets join after the residual scale, not as MFMA input
+                acc = zero16 if fx.const_expr(q_is_fp8) else mref
                 for pl in range_constexpr(NPL):
                     acc = mfma(kfr[t][pl], qf[pl], acc, q_sb)
                 s.append(acc)
@@ -573,6 +588,20 @@ def _launcher(
             for t in range_constexpr(mts):
                 mt = si * mts + t
                 x = _vec(s[t], 16)
+                if fx.const_expr(q_is_fp8):
+                    mv = _vec(mref, 16)
+                    x = [
+                        fx.Float32(
+                            llvm.call_intrinsic(
+                                T.f32,
+                                "llvm.fma.f32",
+                                [_to_raw(x[r]), q_res, _to_raw(mv[r])],
+                                [],
+                                [],
+                            )
+                        )
+                        for r in range(16)
+                    ]
                 if fx.const_expr(masked):
                     lim = qpos - j * TILE - 4 * hl
                     for r in range_constexpr(16):
