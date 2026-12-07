@@ -879,16 +879,6 @@ def flydsl_unified_attention(
         # B > 4096) runs on the fmha kernel below as 1-token varlen rows. Auto
         # causal decode reaches here only when forced.
 
-    # One query-length-1 row caps M at (B-1)*S+1, so a larger M has no decode rows.
-    # Possibly mixed: BN64 pads decode rows to full tiles, slower than the fallback.
-    # Non-causal has no fallback, so it stays on FlyDSL.
-    if (
-        causal
-        and max_seqlen_q != 1
-        and not (num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1)
-    ):
-        return None
-
     out_dtype_str = "f16" if out.dtype == torch.float16 else "bf16"
     target_num_prgms = _num_cu(q.device)
     block_m = _fp8_auto_block_m(

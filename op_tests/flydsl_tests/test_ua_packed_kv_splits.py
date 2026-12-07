@@ -77,5 +77,5 @@ def test_low_occupancy_decline_skips_head_256(monkeypatch, head_size, expected):
     monkeypatch.setattr(UA, "_device_info", lambda index: ("gfx950", 256))
     q = _FakeQ((512, 4, head_size))
     k = types.SimpleNamespace(dim=lambda: 4, shape=(8, 16, 1, head_size))
-    seqused_k = types.SimpleNamespace(shape=(1,))
+    seqused_k = None  # not read by the router any more
     assert UA._flydsl_auto_worthwhile(q, k, True, 512, seqused_k) is expected

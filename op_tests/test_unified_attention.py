@@ -305,14 +305,12 @@ PREFILL_CASES = {
     "base": ([512, 256], [512, 256], 16),
     # Uniform short prefill exercises graph capture without host synchronization.
     "small_sq": ([64, 64], [2048, 2048], 16),
-    # Ragged pure prefill: M=970 > (B-1)*S+1=961, so no row can have query length 1.
+    # Ragged pure prefill: no row has query length 1.
     "varlen": ([320, 300, 200, 150], [2048, 5000, 8192, 3000], 16),
     # Ragged causal prefill with partial KV pages.
     "varlen_causal": ([93, 80, 71, 60], [157, 100, 90, 70], 4),
     # Long group-2 paged prefill: 4096 KV tokens = 64 tiles > 48 selects the BM256
-    # tile; group 2 is not a packed-BN64 group. Single sequence also passes the
-    # causal no-decode proof, which the ragged rows cannot.
-    "long_g2": ([256], [4096], 2),
+    # tile; group 2 is not a packed-BN64 group.     "long_g2": ([256], [4096], 2),
     **{f"ragged_g{g}": ([93, 17, 41, 9], [157, 0, 70, 1], g) for g in (1, 2, 4, 8, 16)},
 }
 
@@ -362,8 +360,8 @@ def test_prefill(dtype, causal, kind, layout):
 
 
 # 16- and 32-token pages (vLLM ROCM_AITER_FA's cache) run on the packed body only,
-# so these cases use group 8. Causal batches are uniform in query length (the
-# no-decode proof); KV tails end mid-page.
+# so these cases use group 8. Causal batches are uniform in query length;
+# KV tails end mid-page.
 GEOMETRY_CASES = {
     "single": ([777], [2011]),
     "uniform": ([256, 256], [1000, 3001]),
@@ -855,8 +853,7 @@ def check_auto_occupancy_guard(dtype):
 
 def check_bucket_crossings(dtype):
     """Prefill at batch sizes on both sides of each batch_chunks bucket edge. Causal
-    batches are uniform (the no-decode proof rejects a ragged one, which has fewer
-    rows than (B - 1) * S + 1); non-causal ones are ragged with zero-length query
+    batches are uniform; non-causal ones are ragged with zero-length query
     sequences, which exercise the compact-slot scan."""
     for num_seqs in (63, 64, 128):
         for causal in (True, False):
@@ -1214,9 +1211,6 @@ def main():
                 for d, c, k, lay in itertools.product(
                     args.dtype, args.causal, list(PREFILL_CASES), args.layout
                 )
-                # These ragged query lengths do not satisfy the host-only no-decode
-                # proof; exercise them noncausally on FlyDSL.
-                if not (c and k.startswith("ragged"))
             ],
         ),
         (

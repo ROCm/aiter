@@ -37,11 +37,6 @@ def _flydsl_auto_worthwhile(q, k, causal, max_seqlen_q, seqused_k) -> bool:
         return False
     if not causal or max_seqlen_q == 1:
         return True
-    # FlyDSL's gate declines a causal batch that may hold decode rows: one
-    # length-1 row caps the total at (B - 1) * max_seqlen_q + 1.
-    num_seqs = seqused_k.shape[0]
-    if num_seqs > 1 and q.shape[0] <= (num_seqs - 1) * max_seqlen_q + 1:
-        return False
     num_kv_heads = k.shape[1] if k.dim() == 5 else k.shape[2]
     if num_kv_heads <= 0 or q.shape[1] % num_kv_heads:
         return True  # the FlyDSL gate declines it

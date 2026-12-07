@@ -190,9 +190,6 @@ def flydsl_decline_reason(case, query_lens, kv_lens, scale):
         packed = group in K._PACKED_BN64_GROUPS
         if page != K._PAGE_SIZE and not packed:
             return f"page_size {page} needs packed GQA group in {K._PACKED_BN64_GROUPS}, got group {group}"
-        mq = max(query_lens)
-        if mq != 1 and not (nseq == 1 or q.shape[0] > (nseq - 1) * mq + 1):
-            return "causal batch may hold decode rows (M <= (B-1)*max_seqlen_q+1)"
         return "declined after the gate (batch chunks / kernel route); see flydsl_unified_attention"
     except Exception as e:  # noqa: BLE001
         return f"reason lookup failed: {type(e).__name__}: {e}"

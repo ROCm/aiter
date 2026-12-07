@@ -206,7 +206,7 @@ def run_point(cfg, page, pt, args, K, B):
     if not worthwhile:
         row["auto_pick"], row["auto_reason"] = (
             "gluon",
-            "router pre-check (mixed or occupancy)",
+            "router pre-check (occupancy)",
         )
     elif not fly_ok:
         row["auto_pick"], row["auto_reason"] = "gluon", "flydsl declined"
