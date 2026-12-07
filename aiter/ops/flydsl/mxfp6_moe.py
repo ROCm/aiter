@@ -26,9 +26,11 @@ no host syncs, bitwise deterministic):
   3. stage 1 (grouped GEMM, "swiglu_q"): gathered x @ W1^T, SwiGLU, MX quantization of
      h in the epilogue
   4. stage 2 (grouped GEMM, "store"): h @ W2^T -> bf16 rows
-  5. combine: y[t] = sum_j w[t, j] * o[pos[t, j]] in fixed j order (fp32), no atomics
+  5. combine (aiter's moe_gather_reduce): y[t] = sum_j w[t, j] * o[pos[t, j]] in fixed
+     j order (fp32), no atomics
 Constraints: hidden and inter multiples of 128; 1 to 1024 experts (MAX_EXPERTS: one
-routing thread each); any top-k and token count; weights > 4 GiB ok.
+routing thread each); top-k 1 to 32 (MAX_GATHER_TOPK, the combine's); any token
+count; weights > 4 GiB ok.
 """
 
 from dataclasses import dataclass
@@ -41,6 +43,7 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from . import mxfp6_moe_quant as q
 from .mxfp6_moe_kernels import (
     MAX_EXPERTS,
+    MAX_GATHER_TOPK,
     flydsl_mxfp6_moe_combine,
     flydsl_mxfp6_moe_quant_rows,
     flydsl_mxfp6_moe_route,
@@ -309,13 +312,14 @@ def _check_call(x, weights, topk_weight, topk_ids, config) -> None:
     if (
         len(ids_shape) != 2
         or ids_shape[0] != shape[0]
-        or ids_shape[1] < 1
+        or not 1 <= ids_shape[1] <= MAX_GATHER_TOPK
         or topk_ids.dtype not in _ID_DTYPES
         or not topk_ids.is_contiguous()
     ):
         raise ValueError(
-            f"topk_ids must be contiguous int32 or int64 [{shape[0]}, topk], got "
-            f"{topk_ids.dtype} {tuple(ids_shape)} strides {topk_ids.stride()}"
+            f"topk_ids must be contiguous int32 or int64 [{shape[0]}, topk] with topk "
+            f"1 to {MAX_GATHER_TOPK}, got {topk_ids.dtype} {tuple(ids_shape)} strides "
+            f"{topk_ids.stride()}"
         )
     if (
         topk_weight.shape != ids_shape
@@ -350,8 +354,9 @@ def flydsl_mxfp6_moe(
         weights: the layer, from prepare_mxfp6_moe_weights or
             prepare_mxfp6_moe_packed_weights.
         topk_weight: contiguous float [T, topk] routing weights (cast to fp32).
-        topk_ids: contiguous int32 or int64 [T, topk] expert ids; a slot of an id
-            outside [0, E), such as -1, adds nothing to its token.
+        topk_ids: contiguous int32 or int64 [T, topk] expert ids, topk 1 to 32
+            (MAX_GATHER_TOPK); a slot of an id outside [0, E), such as -1, adds
+            nothing to its token.
         config: the kernels to run (mxfp6_moe_policy); None = the heuristic's
             (default_config).
 

@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Launch wrappers of the FlyDSL MXFP6 MoE kernels (gfx950): router, row quantizer,
-the two grouped GEMM stages and the combine.
+the two grouped GEMM stages and the combine (aiter's moe_gather_reduce).
 
 Every wrapper takes contiguous tensors on one device and launches on that device's
 current stream, with no host sync. The compiled launchers are cached per argument set
@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import functools
 
+import flydsl.compiler as flyc
+import flydsl.expr as fx
 import torch
 
 from .kernels import mxfp6_moe_aux as _aux
 from .kernels import mxfp6_moe_gemm as _gemm
+from .kernels.moe_gather_reduce import MAX_GATHER_TOPK, build_moe_gather_reduce_module
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from .mxfp6_moe_policy import H_LAYOUTS, Mxfp6StageConfig, route_tiles
 from .mxfp6_moe_quant import FORMATS, kq
@@ -41,8 +44,9 @@ def _get_compiled_quant_rows(K, fmt, dev):
 
 
 @functools.cache
-def _get_compiled_combine(H, K, dev):
-    return _aux.compile_mxfp6_moe_combine(H, K)
+def _get_compiled_combine(H, K, vec, dev):
+    # bf16 rows, fp32 weights, one slice per row, no addend
+    return build_moe_gather_reduce_module.lazy(H, K, "bf16", 1, vec, "f32", None)
 
 
 @functools.cache
@@ -186,7 +190,7 @@ def flydsl_mxfp6_moe_combine(
 ) -> torch.Tensor:
     """o [M, H] bf16, pos [T, K] int32 rows of o, w [T, K] fp32, all contiguous ->
     y [T, H] bf16, y[t] = sum_j w[t, j] * o[pos[t, j]] in fixed j order (fp32); pos -1
-    adds nothing."""
+    adds nothing. aiter's moe_gather_reduce, K up to MAX_GATHER_TOPK (32)."""
     # the kernel reads raw pointers: a copy made here would be freed before it runs
     if not (o.is_contiguous() and pos.is_contiguous() and w.is_contiguous()):
         raise ValueError(
@@ -194,15 +198,24 @@ def flydsl_mxfp6_moe_combine(
             f"{pos.stride()} and {w.stride()}"
         )
     T_, K = w.shape
+    if K > MAX_GATHER_TOPK:
+        raise ValueError(f"top-k {K}: the combine takes at most {MAX_GATHER_TOPK}")
     H = o.shape[1]
     y = torch.empty(T_, H, dtype=torch.bfloat16, device=o.device)
+    # 8-B accesses until the grid has 256 blocks of 16-B ones: small calls need the
+    # blocks more than the width
+    vec = 4 if T_ * -(-H // 2048) >= 256 else 2
+    null = flyc.from_c_void_p(fx.Uint8, 0)  # no valid-token count, no addend
     _run_compiled(
-        _get_compiled_combine(H, K, _device_index(o)),
+        _get_compiled_combine(H, K, vec, _device_index(o)),
         ptr_arg(o),
         ptr_arg(pos),
         ptr_arg(w),
         ptr_arg(y),
         T_,
+        0,
+        null,
+        null,
         current_stream_arg(o.device),
     )
     return y

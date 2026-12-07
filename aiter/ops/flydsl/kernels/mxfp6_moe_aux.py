@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""FlyDSL helper kernels of the MXFP6 MoE (gfx950): MX row quantization, routing
-(one-block and multi-block counting sort) and the deterministic combine. The launch
-wrappers are in aiter.ops.flydsl.mxfp6_moe_kernels.
+"""FlyDSL helper kernels of the MXFP6 MoE (gfx950): MX row quantization and routing
+(one-block and multi-block counting sort). The launch wrappers are in
+aiter.ops.flydsl.mxfp6_moe_kernels.
 
 Row quantizer: bf16 [R, K] -> "A" rows (mxfp6_moe_quant storage, MFMA K order) and
 [R, KQ, 4] int32 scales. One thread per 32-block, one wave per (row, 64 blocks); row
@@ -14,10 +14,8 @@ by the gfx950 hardware convert, by bit arithmetic for a block holding inf / NaN
 uses for h).
 
 Routers: counting sort of the (token, slot) entries by expert into BM-row tiles. An
-entry whose expert id is outside [0, E) is routed nowhere (pos -1).
-
-Combine: y[t, :] = sum_{j<K} w[t, j] * o[pos[t, j], :] in fixed j order (fp32), bf16
-out; an entry of pos -1 adds nothing.
+entry whose expert id is outside [0, E) is routed nowhere (pos -1), which the combine
+(aiter's moe_gather_reduce) skips.
 """
 
 import flydsl.compiler as flyc
@@ -37,10 +35,6 @@ QFMT = {
 
 def _i64(p):
     return fx.Int64(fx.ptrtoint(p))
-
-
-def _i2f(v):
-    return fx.Int32(v).bitcast(fx.Float32)
 
 
 def _abs_max_bits(words):
@@ -317,81 +311,6 @@ def compile_mxfp6_moe_quant_rows(K: int, fmt: str):
     ):
         qk(X, Y, S).launch(
             grid=((NB + WPB - 1) // WPB, rows, 1), block=(WPB, 1, 1), stream=stream
-        )
-
-    return launch
-
-
-def compile_mxfp6_moe_combine(H: int, K: int):
-    """Combine of K routed rows per token: launch(O, POS, W, Y, tokens, stream) writes
-    y[t, :] = sum_{j<K} w[t, j] * o[pos[t, j], :], H bf16 columns, summed in fp32 in
-    fixed j order (no atomics: deterministic); an entry of pos -1 adds nothing."""
-    if H % 8:
-        raise ValueError(f"mxfp6_moe_combine: H {H} must be a multiple of 8")
-    TPB = 256
-    CH = TPB * 8
-    name = f"mxfp6_moe_combine_h{H}_k{K}"
-
-    @flyc.kernel(name=name, known_block_size=[TPB, 1, 1])
-    def ck(O: fx.Pointer, POS: fx.Pointer, W: fx.Pointer, Y: fx.Pointer):
-        tid = fx.thread_idx.x
-        t = fx.block_idx.y
-        c0 = fx.block_idx.x * fx.Int32(CH) + tid * fx.Int32(8)
-        if c0 < fx.Int32(H):
-            i32pt = fx.PointerType.get(
-                T.i32, address_space=fx.AddressSpace.Global, alignment=4
-            )
-            f32pt = fx.PointerType.get(
-                T.f32, address_space=fx.AddressSpace.Global, alignment=4
-            )
-            posp = fx.inttoptr(i32pt, _i64(POS))
-            wp = fx.inttoptr(f32pt, _i64(W))
-            acc = [fx.Float32(0.0) for _ in range(8)]
-            for j in range_constexpr(K):
-                # rocdl.readfirstlane: pos[t, j] is the same in every lane (t is the
-                # block), and the buffer descriptor based on its row must be
-                # wave-uniform. flydsl.expr has no fx-level form of it
-                p = fx.Int32(
-                    rocdl.readfirstlane(
-                        T.i32,
-                        fx.Int32(posp[t * fx.Int32(K) + fx.Int32(j)]).ir_value(),
-                    )
-                )
-                # pos -1: an expert id outside [0, E), the slot adds nothing (a zero
-                # weight and zero data: 0 * inf would be NaN)
-                ok = p >= fx.Int32(0)
-                wj = ok.select(wp[t * fx.Int32(K) + fx.Int32(j)], fx.Float32(0.0))
-                ot = ptr_buf_tensor(
-                    _i64(O) + fx.Int64(ok.select(p, fx.Int32(0))) * fx.Int64(H * 2),
-                    fx.Int32,
-                    unit_elems=4,
-                    unit_stride=1,
-                )
-                v = buf_copy_load(ot, c0 // fx.Int32(2), fx.Int32, 4)
-                for i in range_constexpr(4):
-                    wd = ok.select(fx.Int32(v[i]), fx.Int32(0))
-                    acc[2 * i] = acc[2 * i] + wj * _i2f(wd << fx.Int32(16))
-                    acc[2 * i + 1] = acc[2 * i + 1] + wj * _i2f(wd & fx.Int32(-65536))
-            out = fx.Vector.from_elements(acc, fx.Float32).to(fx.BFloat16)
-            yt = ptr_buf_tensor(
-                _i64(Y) + fx.Int64(t) * fx.Int64(H * 2),
-                fx.BFloat16,
-                unit_elems=8,
-                unit_stride=1,
-            )
-            buf_copy_store(yt, c0, out, fx.BFloat16, 8)
-
-    @flyc.jit
-    def launch(
-        O: fx.Pointer,
-        POS: fx.Pointer,
-        W: fx.Pointer,
-        Y: fx.Pointer,
-        T_: fx.Int32,
-        stream: fx.Stream,
-    ):
-        ck(O, POS, W, Y).launch(
-            grid=((H + CH - 1) // CH, T_, 1), block=(TPB, 1, 1), stream=stream
         )
 
     return launch

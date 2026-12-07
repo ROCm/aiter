@@ -856,6 +856,10 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
         got["bf16 weights taken"] = taken(
             topk_weight=_empty(tokens, topk, dtype=dtypes.bf16)
         )
+        got["top-k 32 taken"] = taken(
+            topk_ids=_empty(tokens, 32, dtype=torch.int32),
+            topk_weight=_empty(tokens, 32, dtype=dtypes.fp32),
+        )
         got["config taken"] = taken(config=_config(st, tokens, topk))
         # half tiles write a 6-bit h only row-major (an 8-bit h has one layout)
         halves = _half_tiles(_config(st, tokens, topk, route_m=256))
@@ -905,6 +909,11 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
                 "topk_ids": _empty(tokens + 1, topk, dtype=torch.int32)
             },
             "1-D ids": {"topk_ids": _empty(tokens, dtype=torch.int32)},
+            # the combine (moe_gather_reduce) sums at most 32 slots
+            "top-k 33": {
+                "topk_ids": _empty(tokens, 33, dtype=torch.int32),
+                "topk_weight": _empty(tokens, 33, dtype=dtypes.fp32),
+            },
             "integer weights": {"topk_weight": good["topk_ids"]},
             "weights of another top-k": {
                 "topk_weight": _empty(tokens, topk + 1, dtype=dtypes.fp32)
