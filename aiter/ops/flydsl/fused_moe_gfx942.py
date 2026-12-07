@@ -25,6 +25,11 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
 
+def _decimal(text: str) -> bool:
+    """ASCII digits only (str.isdigit also takes superscripts int() rejects)."""
+    return text.isascii() and text.isdigit()
+
+
 @dataclass
 class Config:
     BLOCK_M: int
@@ -144,7 +149,7 @@ class Config:
                 f"Invalid gfx942 FlyDSL MoE config {data!r}: expected {layout}"
             )
         tile, down_path, padding, options = parts
-        if not all(x.isdigit() for x in fields[:3] + [padding]):
+        if not all(_decimal(x) for x in fields[:3] + [padding]):
             raise ValueError(
                 f"Invalid gfx942 FlyDSL MoE config {data!r}: the tile sizes and "
                 f"the padding are decimal integers ({layout})"
@@ -157,7 +162,7 @@ class Config:
                 splitk_down = True
             elif option == "al" and not after_loads:
                 after_loads = True
-            elif option[:1] == "s" and option[1:].isdigit() and not down_split:
+            elif option[:1] == "s" and _decimal(option[1:]) and not down_split:
                 if int(option[1:]) == 0:
                     raise ValueError(f"Invalid Down split {option!r} in {data!r}")
                 down_split = int(option[1:])
@@ -168,20 +173,29 @@ class Config:
             "True",
             "False",
         ):
-            raise ValueError(f"Invalid algorithm flags: {tile}")
-        config = cls(
-            int(block_m),
-            int(block_n),
-            int(block_k),
-            use_prefill == "True",
-            down_path,
-            int(padding),
-            use_batch1_algorithm=use_batch1_algorithm == "True",
-            weight_nt=weight_nt,
-            down_split=down_split,
-            batch1_splitk_down=splitk_down,
-            atomic_after_loads=after_loads,
-        )
+            raise ValueError(
+                f"Invalid gfx942 FlyDSL MoE config {data!r}: the algorithm flags "
+                f"of {tile!r} are True or False"
+            )
+        try:
+            config = cls(
+                int(block_m),
+                int(block_n),
+                int(block_k),
+                use_prefill == "True",
+                down_path,
+                int(padding),
+                use_batch1_algorithm=use_batch1_algorithm == "True",
+                weight_nt=weight_nt,
+                down_split=down_split,
+                batch1_splitk_down=splitk_down,
+                atomic_after_loads=after_loads,
+            )
+        except ValueError as error:
+            # __post_init__ checks (Down path, tile and option combinations).
+            raise ValueError(
+                f"Invalid gfx942 FlyDSL MoE config {data!r}: {error}"
+            ) from None
         # One spelling per config (option order, no empty field, no leading
         # zeros), so a kernel name names one config; a bare tile is the
         # legacy spelling of its default Down.

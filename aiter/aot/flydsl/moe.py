@@ -277,14 +277,18 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
             # row of the swiglu_limit table is `swiglu_limit=N;flydsl_fallback`).
             if tag == "flydsl_fallback" or tag.endswith(";flydsl_fallback"):
                 continue
-            # A row tuned with a swiglu_limit serves only callers that pass it.
-            swiglu_limit = (
-                float(tag[len(_SWIGLU_LIMIT_TAG) :])
-                if tag.startswith(_SWIGLU_LIMIT_TAG)
-                else None
-            )
             if not _reaches_flydsl(row):
                 continue
+            # A row tuned with a swiglu_limit serves only callers that pass it.
+            swiglu_limit = None
+            if tag.startswith(_SWIGLU_LIMIT_TAG):
+                try:
+                    swiglu_limit = float(tag[len(_SWIGLU_LIMIT_TAG) :])
+                except ValueError:
+                    raise ValueError(
+                        f"{csv_path}: _tag {tag!r} of a FlyDSL row is not "
+                        f"{_SWIGLU_LIMIT_TAG}<limit>"
+                    ) from None
             # The runtime picks these grouped rows only under a caller's expert
             # mask (topk -1) or MegaMoE's stage-2 scatter (ep_fused); the table
             # records neither the global expert count nor the real topk.

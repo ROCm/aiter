@@ -344,6 +344,10 @@ def test_config_strings():
         "x_256_128_True",
         "64_256_128_True:default:-1",
         "",
+        "6²_256_128_True",
+        "16_256_256_True:atomic:0:nt-s²",
+        "64_256_128_Yes",
+        "64_256_128_True:bogus:0",
     ):
         try:
             Config.from_string(malformed)
@@ -1651,6 +1655,51 @@ EDGE_CASES = [
                 None,
                 False,
             ),
+            # al: the atomics after the next tile's loads on the wider tiles.
+            (
+                300,
+                2560,
+                1024,
+                257,
+                9,
+                "local_tokens",
+                "64_128_128_True:atomic:0:al",
+                7.0,
+                False,
+            ),
+            (
+                1024,
+                2048,
+                768,
+                128,
+                8,
+                "padding",
+                "64_256_128_True:atomic:0:nt-al",
+                5.0,
+                False,
+            ),
+            (
+                300,
+                2560,
+                1024,
+                257,
+                9,
+                "oor_ids",
+                "32_256_128_True:atomic:0:al",
+                None,
+                True,
+            ),
+            (
+                1024,
+                2048,
+                768,
+                128,
+                8,
+                "zero_blocks",
+                "32_128_128_True:atomic:0:nt-al",
+                None,
+                False,
+            ),
         )
     ),
     # The 2048-expert limit of the compact task table, with all or 8 experts active.
@@ -2173,6 +2222,18 @@ def main():
     rows = shipped_rows()
     for case in cross_config_cases(rows) + EDGE_CASES:
         check_moe(*case)
+    # The cu_num=304 rows (tagged, so not in shipped_rows()) at their own token
+    # counts and limits.
+    for row, _, limit in shipped_304_rows():
+        check_moe(
+            int(row["token"]),
+            *(int(row[c]) for c in ("model_dim", "inter_dim", "expert", "topk")),
+            "per_1x128",
+            "silu",
+            "random",
+            row["kernelName1"].rpartition("__")[2],
+            limit,
+        )
     # The atomic Down's 64-bit output offsets (an output of 2^31 elements or
     # more), forced on small rows: the 16-row Down unrolled and K-outer, and
     # the wider tiles, with pad rows, out-of-range ids and a row count.
@@ -2192,6 +2253,7 @@ def main():
             (1024, 2048, 768, 128, 8, "padding", "64_256_128_True:atomic:0", 5.0),
             (300, 2560, 1024, 257, 9, "oor_ids", "32_128_128_True:atomic:0:nt", None),
             (300, 2560, 1024, 257, 9, "local_tokens", "64_128_128_True:atomic:0", 7.0),
+            (1024, 2048, 768, 128, 8, "pad_rows", "64_128_128_True:atomic:0:al", 5.0),
         ):
             check_moe(
                 token,
