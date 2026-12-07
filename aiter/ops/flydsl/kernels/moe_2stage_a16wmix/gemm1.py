@@ -171,7 +171,8 @@ def _gemm1_body_a16w4(
     # ---- A path (shared with gemm2, see utils.make_a_loader) -------------------
     # a_load_threads (256 at k_wave=1) cooperatively stage one k-group's BM x TILE_K bf16
     # tile into LDS; stage1's A-LDS is carved into k_wave groups x 2 pipeline slots, and
-    # is NOT XOR-swizzled (its DMA source is already conflict-free).
+    # is NOT XOR-swizzled (its DMA source is already conflict-free), except for routed
+    # bf16 weights on gfx950 at BM >= 64 (_a_swizzle below).
     c_k_div4 = (K * elem_bytes) // 4
 
     def _a_row_base_dwords(row_local):
@@ -191,6 +192,20 @@ def _gemm1_body_a16w4(
     else:
         k_grp_base_bytes = fx.Int32(0)
 
+    # bf16 on gfx950: A rows sit KH_TILE_BYTES (256 B at TILE_K 128) apart in LDS, a
+    # multiple of the 64 x 4 B bank period, so the 16 rows that one ds_read_b128 of an
+    # MFMA A operand fetches at one column share 4 banks and the read is serialized.
+    # The XOR swizzle (as in gemm2) spreads them over the banks. It masks the row with
+    # (KH_TILE_BYTES/16 - 1), hence the power-of-two TILE_K. BM 32 and below keep the
+    # linear layout (they lose with the swizzle), as do the dense prologue, the fp4 /
+    # int4 weights and gfx942.
+    _a_swizzle = (
+        w_dtype == "bf16"
+        and not dense
+        and not _is_gfx942
+        and BM >= 64
+        and TILE_K & (TILE_K - 1) == 0
+    )
     a_loader = make_a_loader(
         lds_raw_ptr,
         num_i32=k_wave * A_LDS_STAGES * BM * LDS_STRIDE // 2,
@@ -200,7 +215,7 @@ def _gemm1_body_a16w4(
         k_blocks16=k_blocks16,
         lane_div_16=lane_div_16,
         lane_mod_16=lane_mod_16,
-        swizzle=False,
+        swizzle=_a_swizzle,
         a_ptr=arg_x,
         a_num_bytes=fx.Int64(i32_ntok) * fx.Int64(c_k_div4) * 4,
         a_load_threads=a_load_threads,
