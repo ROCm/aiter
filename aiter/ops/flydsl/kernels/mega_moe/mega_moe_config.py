@@ -420,6 +420,9 @@ class FusedStage1Knobs:
     # Bit 3: bit 2 in the kernels without the in-kernel shared expert only.
     epi_lean: int = 0
     xcd_n: bool = False
+    # With xcd_n (12 GEMM1 n-tiles): each XCD claims its n-tile for 16-m-tile groups and one of n-tiles 8..11 for
+    # half of each group, so every W1 tile an XCD streams serves 8 or 16 of its m-tiles. Only the order changes.
+    xcd_n2: bool = False
     pair_k: bool = False
     # Large-input GEMM1: the full tile's K-steps read each A operand from LDS one MFMA group ahead of its use.
     a_look: bool = False

@@ -3026,6 +3026,9 @@ def large_m_kernel_specs(
     if k1.xcd_n:
         assert not k1.team and k1.fold_tail and k2.early_k and k2.early_xcd
         s2_spec += (("g1_xcd_n", 1),)
+    if k1.xcd_n2:
+        assert k1.xcd_n
+        s2_spec += (("g1_xcd_n2", 1),)
     if k1.team:
         assert k1.fold_tail and k1.dedup_rows and k2.early_k and k2.early_xcd
         s2_spec += (("g1_team", 1),)
@@ -3254,7 +3257,7 @@ def compile_mega_moe_stage1(
             "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "g2_u128",
-            "g1_khalf")
+            "g1_khalf", "g1_xcd_n2")
     }
     # g1_short_rows > 0: a GEMM1 m-tile whose row g1_short_rows is padding (an expert's tail tile) runs a
     # g1_short_rows-row tile; padding sits at the end of an expert's rows, so so does every later row.
@@ -3288,6 +3291,11 @@ def compile_mega_moe_stage1(
     # others (tile kinds 7, 8, 9); a tile of at most 64 rows is a mid or short one.
     G1_TRIM = (5, 6, 7) if _s2.get("g1_trim", 0) else ()
     G1_XCDN = bool(_s2.get("g1_xcd_n", 0))
+    # g1_xcd_n2 (with g1_xcd_n, 12 n-tiles): XCD y claims n-tile y of 16-m-tile groups and n-tile 8 + y // 2 of half
+    # of them, so every W1 tile an XCD reads serves 8 or 16 of its m-tiles (g1_xcd_n: n-tiles 8..11 serve one).
+    G1_XCDN2 = bool(_s2.get("g1_xcd_n2", 0))
+    assert not G1_XCDN2 or (G1_XCDN and N_TILES == 12)
+    XCDN_GROUP, XCDN_TASKS = (16, 24) if G1_XCDN2 else (8, N_TILES)
     assert not G1_XCDN or (8 <= N_TILES <= 15 and G1_FOLD and not bool(_s2.get("g1_team", 0)))
     G1_TEAM = bool(_s2.get("g1_team", 0))
     G1_TEAM_SIZE = 8
@@ -4455,7 +4463,7 @@ def compile_mega_moe_stage1(
                     early_p = (i32_cur_tok <= fx.Int32(G2_EARLY_MID_TOK)).select(fx.Int32(G2_EARLY_P_MID), early_p)
                 early_thr = early_cta.select(total_work * early_p // fx.Int32(16), total_work)
                 if const_expr(G1_XCDN):
-                    x_tasks = (num_m_tiles // fx.Int32(8)) * fx.Int32(N_TILES)
+                    x_tasks = (num_m_tiles // fx.Int32(XCDN_GROUP)) * fx.Int32(XCDN_TASKS)
                     if const_expr(SCHED_GATE is not None):
                         fx.ptr_store((_sched_new() != fx.Int32(0)).select(
                             early_cta.select(x_tasks * early_p // fx.Int32(16), x_tasks),
@@ -4476,7 +4484,7 @@ def compile_mega_moe_stage1(
             )
         def _claim_xcd_n():
             x_own = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
-            x_full = (num_m_tiles // fx.Int32(8)) * fx.Int32(N_TILES)
+            x_full = (num_m_tiles // fx.Int32(XCDN_GROUP)) * fx.Int32(XCDN_TASKS)
             x_head = _g1_head()
             work = fx.Int32(-1)
             if fx.Int32(fx.ptr_load(ctl + CTL_TEAM_LEAVE, result_type=T.i32)) == fx.Int32(0):
@@ -4486,17 +4494,23 @@ def compile_mega_moe_stage1(
                         x_t = fx.Int32(comm_ops.atomic_add_agent(
                             x_head + fx.Int64(x_y) * fx.Int64(64), fx.Int32(1)))
                         if x_t < x_full:
-                            x_q = x_t // fx.Int32(N_TILES)
-                            x_r = x_t - x_q * fx.Int32(N_TILES)
-                            x_m = x_q * fx.Int32(8) + (x_r < fx.Int32(8)).select(x_r, x_y)
-                            x_n = (x_r < fx.Int32(8)).select(x_y, x_r)
+                            x_q = x_t // fx.Int32(XCDN_TASKS)
+                            x_r = x_t - x_q * fx.Int32(XCDN_TASKS)
+                            if const_expr(G1_XCDN2):
+                                # n-tile x_y for the group's 16 m-tiles, then n-tile 8 + x_y / 2 for its half of them.
+                                x_m = x_q * fx.Int32(16) + (x_r < fx.Int32(16)).select(
+                                    x_r, (x_y & fx.Int32(1)) * fx.Int32(8) + x_r - fx.Int32(16))
+                                x_n = (x_r < fx.Int32(16)).select(x_y, fx.Int32(8) + (x_y >> fx.Int32(1)))
+                            else:
+                                x_m = x_q * fx.Int32(8) + (x_r < fx.Int32(8)).select(x_r, x_y)
+                                x_n = (x_r < fx.Int32(8)).select(x_y, x_r)
                             work = x_m * fx.Int32(N_TILES) + x_n
                             if const_expr(x_i == 0):  # noqa: SIM102
                                 if x_t >= fx.Int32(fx.ptr_load(early_word, result_type=T.i32)):
                                     fx.ptr_store(fx.Int32(1), ctl + CTL_TEAM_LEAVE)
                 if work < fx.Int32(0):
                     x_tt = fx.Int32(comm_ops.atomic_add_agent(x_head + fx.Int64(4), fx.Int32(1)))
-                    x_w = (num_m_tiles // fx.Int32(8)) * fx.Int32(8 * N_TILES) + x_tt
+                    x_w = (num_m_tiles // fx.Int32(XCDN_GROUP)) * fx.Int32(XCDN_GROUP * N_TILES) + x_tt
                     if x_w < total_work:
                         work = x_w
             return work
