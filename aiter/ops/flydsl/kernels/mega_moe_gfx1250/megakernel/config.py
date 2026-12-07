@@ -385,10 +385,18 @@ STREAM_RUN_ROWS = 8
 #: loads. EP4 simulating EP8, 640 tokens per rank: 64 producers -1.3% and the
 #: interleave -2.0% on their own against 282.9 us a layer. Real 2-node EP8, 640
 #: tokens per rank, interleaved with S1F (301.8): 48 producers 294.9, 32 299.6,
-#: 64 305.7, 128 306.2, 256 322.5.
+#: 64 305.7, 128 306.2, 256 322.5. Its GEMM2 runs four 128-deep stages
+#: instead of two 256-deep ones (same LDS): real EP4, 640 tokens per rank,
+#: interleaved, 274.5 -> 272.4 us a layer (three stages 276.4, five 273.8).
 STREAM_TILES = {
     (5120, 2304): dict(num_buffers=3, num_buffers2=3),  # noqa: C408
-    (3584, 3072): dict(num_buffers=3, producers=48, lds_interleave2=1),  # noqa: C408
+    (3584, 3072): dict(  # noqa: C408
+        num_buffers=3,
+        producers=48,
+        lds_interleave2=1,
+        tile_k2=128,
+        num_buffers2=4,
+    ),
     None: dict(num_buffers=3),  # noqa: C408
 }
 
