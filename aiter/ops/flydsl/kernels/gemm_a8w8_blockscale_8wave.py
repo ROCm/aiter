@@ -9,7 +9,9 @@ The blockscale contract is ScaleA[KB, M] and ScaleB[ceil(N/128), KB], KB=K/128.
 The kernel uses a 256x256 WG tile, eight waves, and ping-pong padded LDS.
 TILE_M=128 builds the same eight-wave pipeline over the top A half only (a
 128x256 WG tile: half the MFMAs per workgroup and K tile, twice the workgroups);
-the launch wrapper picks it for grids that leave compute units idle.
+TILE_M=TILE_N=128 keeps the top-left quadrant only (a 128x128 WG tile: a quarter
+of the MFMAs, four times the workgroups) over a ring of four LDS tiles per
+operand. The launch wrapper picks them for grids that leave compute units idle.
 Optional preshuffle_b consumes aiter.shuffle_weight(B, layout=(16, 16)) directly;
 B uses packed LDS tiles in that mode, while both scale layouts stay unchanged.
 Only the half-M single-FIFO pipeline is supported: each wave's 64x32
@@ -60,13 +62,23 @@ def compile_gemm_fp8_8wave(
     Its coalesced raw B DMA retains the plain path's load count and scheduling.
     B scales use scalar buffer loads directly, without LDS staging.
     """
-    assert (TILE_M, TILE_N, TILE_K) in ((256, 256, 128), (128, 256, 128))
+    assert (TILE_M, TILE_N, TILE_K) in (
+        (256, 256, 128),
+        (128, 256, 128),
+        (128, 128, 128),
+    )
     if preshuffle_b:
         assert N % 16 == 0 and K % 256 == 0
     # One 128-row A half per WG (TILE_M=128) or two (top and bottom).
     HALF_M = TILE_M == 128
+    # One 128-column B half per WG (TILE_N=128, the 128x128 tile) or two.
+    HALF_N = TILE_N == 128
+    # LDS tiles per operand, and K tiles a speculative prefetch runs ahead:
+    # a ping-pong pair, or a ring of four for the 128x128 tile, whose K tile
+    # is two short phases (a load issued one K tile ahead would not land).
+    LDS_SLOTS = 4 if HALF_N else 2
     BLOCK_M = 128
-    BLOCK_N = TILE_N // 2
+    BLOCK_N = 128
     BLOCK_K = TILE_K
     # BLOCK_M is split into two halves to reduce A VGPRs.
     M_SLICES = 2
@@ -74,8 +86,8 @@ def compile_gemm_fp8_8wave(
     assert N % 8 == 0
     # Only descriptor-relative WG spans, including speculative prefetches,
     # must fit signed i32. Whole matrices may extend past 4 GiB.
-    assert TILE_M * K + 2 * TILE_K < 2**31
-    assert TILE_N * K + 2 * TILE_K * (16 if preshuffle_b else 1) < 2**31
+    assert TILE_M * K + LDS_SLOTS * TILE_K < 2**31
+    assert TILE_N * K + LDS_SLOTS * TILE_K * (16 if preshuffle_b else 1) < 2**31
     assert TILE_M * N * 2 < 2**31
     element_type = fx.Float8E4M3FN
     elements_per_128b = 16  # 128bit / fp8(8bit)
@@ -122,7 +134,25 @@ def compile_gemm_fp8_8wave(
 
     # A/B ping-pong tiles use 132 KiB; ScaleA uses another 4 KiB.
     # ScaleB is wave-uniform and stays on the scalar global-memory path.
-    if HALF_M:
+    if HALF_N:
+        # Top-left quadrant only: four A and four B tiles (132 KiB) and four
+        # ScaleA tiles (8 KiB).
+        @fx.struct
+        class LDS:
+            a_t0: fx.Array[Float8E4M3FN, a_lds_elems, 16]
+            a_t1: fx.Array[Float8E4M3FN, a_lds_elems, 16]
+            a_t2: fx.Array[Float8E4M3FN, a_lds_elems, 16]
+            a_t3: fx.Array[Float8E4M3FN, a_lds_elems, 16]
+            b_l0: fx.Array[Float8E4M3FN, a_lds_elems, 16]
+            b_l1: fx.Array[Float8E4M3FN, a_lds_elems, 16]
+            b_l2: fx.Array[Float8E4M3FN, a_lds_elems, 16]
+            b_l3: fx.Array[Float8E4M3FN, a_lds_elems, 16]
+            scale_a0: fx.Array[Float32, 512, 4]
+            scale_a1: fx.Array[Float32, 512, 4]
+            scale_a2: fx.Array[Float32, 512, 4]
+            scale_a3: fx.Array[Float32, 512, 4]
+
+    elif HALF_M:
         # No bottom A half: 99 KiB of A/B tiles.
         @fx.struct
         class LDS:
@@ -236,13 +266,19 @@ def compile_gemm_fp8_8wave(
             ((8 * BLOCK_K + 16, 2 * (8 * BLOCK_K + 16) + 32, BLOCK_K), (1, 32)),
         )
         ### LDS A write layout and read layout.
-        ldsA_t_wr = [fx.make_view(lds.a_t0.ptr, _wr), fx.make_view(lds.a_t1.ptr, _wr)]
+        ldsA_t_wr = [
+            fx.make_view(getattr(lds, f"a_t{i}").ptr, _wr)
+            for i in range_constexpr(LDS_SLOTS)
+        ]
         if const_expr(not HALF_M):
             ldsA_b_wr = [
                 fx.make_view(lds.a_b0.ptr, _wr),
                 fx.make_view(lds.a_b1.ptr, _wr),
             ]
-        ldsA_t_rd = [fx.make_view(lds.a_t0.ptr, _rd), fx.make_view(lds.a_t1.ptr, _rd)]
+        ldsA_t_rd = [
+            fx.make_view(getattr(lds, f"a_t{i}").ptr, _rd)
+            for i in range_constexpr(LDS_SLOTS)
+        ]
         if const_expr(not HALF_M):
             ldsA_b_rd = [
                 fx.make_view(lds.a_b0.ptr, _rd),
@@ -260,16 +296,24 @@ def compile_gemm_fp8_8wave(
             )
         else:
             _b_rd = _rd
-        ldsB_l_wr = [fx.make_view(lds.b_l0.ptr, _wr), fx.make_view(lds.b_l1.ptr, _wr)]
-        ldsB_r_wr = [fx.make_view(lds.b_r0.ptr, _wr), fx.make_view(lds.b_r1.ptr, _wr)]
+        ldsB_l_wr = [
+            fx.make_view(getattr(lds, f"b_l{i}").ptr, _wr)
+            for i in range_constexpr(LDS_SLOTS)
+        ]
+        if const_expr(not HALF_N):
+            ldsB_r_wr = [
+                fx.make_view(lds.b_r0.ptr, _wr),
+                fx.make_view(lds.b_r1.ptr, _wr),
+            ]
         ldsB_l_rd = [
-            fx.make_view(lds.b_l0.ptr, _b_rd),
-            fx.make_view(lds.b_l1.ptr, _b_rd),
+            fx.make_view(getattr(lds, f"b_l{i}").ptr, _b_rd)
+            for i in range_constexpr(LDS_SLOTS)
         ]
-        ldsB_r_rd = [
-            fx.make_view(lds.b_r0.ptr, _b_rd),
-            fx.make_view(lds.b_r1.ptr, _b_rd),
-        ]
+        if const_expr(not HALF_N):
+            ldsB_r_rd = [
+                fx.make_view(lds.b_r0.ptr, _b_rd),
+                fx.make_view(lds.b_r1.ptr, _b_rd),
+            ]
 
         # MMA computes transposed C: B is operand A, A is operand B.
         # The (4,2) MMA wave grid therefore partitions four N and two M groups.
@@ -296,10 +340,13 @@ def compile_gemm_fp8_8wave(
         # In physical world, 2 waves on real M(logical N) dimension and 4 waves on real N(logical M) dimension.
         copy_a = fx.make_tiled_copy_B(lds_copy_atom, tiled_mma).get_slice(tid)
         copy_b = fx.make_tiled_copy_A(lds_copy_atom, tiled_mma).get_slice(tid)
-        s2r_src0_B_l = copy_b.partition_S(ldsB_l_rd[0])
-        s2r_src0_B_r = copy_b.partition_S(ldsB_r_rd[0])
-        s2r_src1_B_l = copy_b.partition_S(ldsB_l_rd[1])
-        s2r_src1_B_r = copy_b.partition_S(ldsB_r_rd[1])
+        if const_expr(HALF_N):
+            _s2r_Bl = [copy_b.partition_S(v) for v in ldsB_l_rd]
+        else:
+            s2r_src0_B_l = copy_b.partition_S(ldsB_l_rd[0])
+            s2r_src0_B_r = copy_b.partition_S(ldsB_r_rd[0])
+            s2r_src1_B_l = copy_b.partition_S(ldsB_l_rd[1])
+            s2r_src1_B_r = copy_b.partition_S(ldsB_r_rd[1])
 
         thr_mma = tiled_mma.thr_slice(tid)
 
@@ -312,7 +359,9 @@ def compile_gemm_fp8_8wave(
         # fragments stay 256x256.
         frag_A_t = thr_mma.make_fragment_B(_a_m_slice_view(ldsA_t_rd[0], 0))
         frag_B_l = thr_mma.make_fragment_A(ldsB_l_rd[0])
-        frag_B_r = thr_mma.make_fragment_A(ldsB_r_rd[0])
+        # TILE_N=128: the second B register set, so that the B tile of K
+        # tile k+1 is read while k's is still an MFMA operand.
+        frag_B_r = thr_mma.make_fragment_A(ldsB_l_rd[1] if HALF_N else ldsB_r_rd[0])
 
         dest_frag_A_t = copy_a.retile(frag_A_t)
         dest_frag_B_l = copy_b.retile(frag_B_l)
@@ -325,7 +374,8 @@ def compile_gemm_fp8_8wave(
         )
 
         frag_C_tl = thr_mma.make_fragment_C(bC_tl)
-        frag_C_tr = thr_mma.make_fragment_C(bC_tl)
+        if const_expr(not HALF_N):
+            frag_C_tr = thr_mma.make_fragment_C(bC_tl)
         if const_expr(not HALF_M):
             frag_C_bl = thr_mma.make_fragment_C(bC_tl)
             frag_C_br = thr_mma.make_fragment_C(bC_tl)
@@ -345,8 +395,8 @@ def compile_gemm_fp8_8wave(
         lane_id = tid % 64
         wave_m = wave_id // 4
         scale_a_lds = [
-            fx.make_view(lds.scale_a0.ptr, fx.make_layout(512, 1)),
-            fx.make_view(lds.scale_a1.ptr, fx.make_layout(512, 1)),
+            fx.make_view(getattr(lds, f"scale_a{i}").ptr, fx.make_layout(512, 1))
+            for i in range_constexpr(LDS_SLOTS)
         ]
         scale_lds_copy_atom = fx.make_copy_atom(fx.UniversalCopy32b(), fx.Float32)
         scale_wave_dst_offset = rocdl.readfirstlane(T.i32, (tid * 4).ir_value())
@@ -395,6 +445,20 @@ def compile_gemm_fp8_8wave(
                 fx.Float32,
             )
 
+        def load_scale_b_one(ki):
+            # TILE_N=128 has one ScaleB row per WG. Inline s_buffer_load_dword
+            # for the reason given below for load_scale_b_inline.
+            addr = (bid_y * scaleB_elems + ki) * 4
+            return fx.Float32(
+                _llvm.inline_asm(
+                    T.f32,
+                    [scaleB_rsrc, addr.ir_value()],
+                    "s_buffer_load_dword $0, $1, $2",
+                    "=&s,s,s,~{memory}",
+                    has_side_effects=True,
+                )
+            )
+
         from aiter.ops.flydsl.kernels import buffer_ops
 
         def load_scale_b_buffer(ki):
@@ -436,7 +500,7 @@ def compile_gemm_fp8_8wave(
                 )
                 scale_src = fx.make_view(
                     fx.add_offset(
-                        lds.scale_a0.ptr if buf == 0 else lds.scale_a1.ptr,
+                        getattr(lds, f"scale_a{buf}").ptr,
                         scale_offset,
                     ),
                     fx.make_layout(1, 1),
@@ -528,8 +592,9 @@ def compile_gemm_fp8_8wave(
             rocdl.s_barrier()
             rocdl.sched_barrier(0)
 
-        _s2r_Bl = [s2r_src0_B_l, s2r_src1_B_l]
-        _s2r_Br = [s2r_src0_B_r, s2r_src1_B_r]
+        if const_expr(not HALF_N):
+            _s2r_Bl = [s2r_src0_B_l, s2r_src1_B_l]
+            _s2r_Br = [s2r_src0_B_r, s2r_src1_B_r]
 
         def lds_rd_At(lds_idx, m_slice=0):
             src = copy_a.partition_S(_a_m_slice_view(ldsA_t_rd[lds_idx], m_slice))
@@ -544,6 +609,10 @@ def compile_gemm_fp8_8wave(
 
         def lds_rd_Br(lds_idx):
             fx.copy(lds_copy_atom, _s2r_Br[lds_idx], dest_frag_B_r, pred=None)
+
+        def lds_rd_Bl_alt(lds_idx):
+            # TILE_N=128: the left B tile into the second B register set.
+            fx.copy(lds_copy_atom, _s2r_Bl[lds_idx], dest_frag_B_r, pred=None)
 
         # Scalar LDS bases plus static chunk offsets avoid per-load address
         # VGPRs. A and unshuffled B share the grouped-row / dual-padding map.
@@ -576,23 +645,18 @@ def compile_gemm_fp8_8wave(
         )
         _b_wave_off_bytes = _a_wave_off_bytes  # Unshuffled B uses the same layout as A.
 
-        dma_aT_dst = [
-            dma_dst_ptr(ldsA_t_wr[0], _a_wave_off_bytes),
-            dma_dst_ptr(ldsA_t_wr[1], _a_wave_off_bytes),
-        ]
+        dma_aT_dst = [dma_dst_ptr(v, _a_wave_off_bytes) for v in ldsA_t_wr]
         if const_expr(not HALF_M):
             dma_aB_dst = [
                 dma_dst_ptr(ldsA_b_wr[0], _a_wave_off_bytes),
                 dma_dst_ptr(ldsA_b_wr[1], _a_wave_off_bytes),
             ]
-        dma_bL_dst = [
-            dma_dst_ptr(ldsB_l_wr[0], _b_wave_off_bytes),
-            dma_dst_ptr(ldsB_l_wr[1], _b_wave_off_bytes),
-        ]
-        dma_bR_dst = [
-            dma_dst_ptr(ldsB_r_wr[0], _b_wave_off_bytes),
-            dma_dst_ptr(ldsB_r_wr[1], _b_wave_off_bytes),
-        ]
+        dma_bL_dst = [dma_dst_ptr(v, _b_wave_off_bytes) for v in ldsB_l_wr]
+        if const_expr(not HALF_N):
+            dma_bR_dst = [
+                dma_dst_ptr(ldsB_r_wr[0], _b_wave_off_bytes),
+                dma_dst_ptr(ldsB_r_wr[1], _b_wave_off_bytes),
+            ]
 
         # Per-thread (row, k) source mapping, matching pyhip a_lane_row = tid//8.
         a_lane_row = tid // 8
@@ -694,15 +758,35 @@ def compile_gemm_fp8_8wave(
                     ki,
                 )
 
+        vm_load_cnt_a = 2
+        vm_load_cnt_b = 2
+        vm_load_cnt_scale_a = 1
+
+        def async_copy_quarter(lds_idx, ki, b):
+            # TILE_N=128: the B tile (b), or the A tile and its ScaleA, of K
+            # tile ki. The K loop issues A, B, A, B, ...; its vmcnt waits
+            # count on that.
+            if const_expr(b):
+                async_copy_Bl(lds_idx=lds_idx, ki=ki)
+            else:
+                async_copy_At(lds_idx=lds_idx, ki=ki)
+                rocdl.sched_barrier(0)
+                async_copy_scale_a(lds_idx=lds_idx, ki=fx.Int32(ki))
+            rocdl.sched_barrier(0)
+
         rocdl.sched_barrier(0)
-        async_copy_scale_a(lds_idx=0, ki=fx.Int32(0))
-        rocdl.sched_barrier(0)
-        async_copy_Bl(lds_idx=0, ki=0)
-        rocdl.sched_barrier(0)
-        async_copy_At(lds_idx=0, ki=0)
-        rocdl.sched_barrier(0)
-        async_copy_Br(lds_idx=0, ki=0)
-        rocdl.sched_barrier(0)
+        if const_expr(HALF_N):
+            async_copy_quarter(0, 0, True)
+            async_copy_quarter(0, 0, False)
+        else:
+            async_copy_scale_a(lds_idx=0, ki=fx.Int32(0))
+            rocdl.sched_barrier(0)
+            async_copy_Bl(lds_idx=0, ki=0)
+            rocdl.sched_barrier(0)
+            async_copy_At(lds_idx=0, ki=0)
+            rocdl.sched_barrier(0)
+            async_copy_Br(lds_idx=0, ki=0)
+            rocdl.sched_barrier(0)
         if const_expr(not HALF_M):
             async_copy_Ab(lds_idx=0, ki=0)
             rocdl.sched_barrier(0)
@@ -711,17 +795,21 @@ def compile_gemm_fp8_8wave(
         if wave_id >= 4:
             rocdl.s_barrier()
         frag_C_tl.fill(0)
-        frag_C_tr.fill(0)
+        if const_expr(not HALF_N):
+            frag_C_tr.fill(0)
         if const_expr(not HALF_M):
             frag_C_bl.fill(0)
             frag_C_br.fill(0)
 
-        vm_load_cnt_a = 2
-        vm_load_cnt_b = 2
-        vm_load_cnt_scale_a = 1
-
+        vm_load_cnt_quarter = vm_load_cnt_a + vm_load_cnt_b + vm_load_cnt_scale_a
         # ScaleA, B_l and A_t of tile 0 are complete; B_r (and A_b) may be pending.
-        if const_expr(HALF_M):
+        if const_expr(HALF_N):
+            # Tile 1 is issued first; pending at most: tile 1.
+            rocdl.sched_barrier(0)
+            async_copy_quarter(1, 1, True)
+            async_copy_quarter(1, 1, False)
+            vmcnt = vm_load_cnt_quarter
+        elif const_expr(HALF_M):
             vmcnt = vm_load_cnt_b
         else:
             vmcnt = vm_load_cnt_a + vm_load_cnt_b
@@ -729,7 +817,14 @@ def compile_gemm_fp8_8wave(
         rocdl.s_barrier()
 
         rocdl.sched_barrier(0)
-        if const_expr(HALF_M):
+        if const_expr(HALF_N):
+            # The ring's remaining tiles, up to where the K loop takes over
+            # (A of tile 3, then B of tile 4). No wait: the barrier below
+            # only puts tile 0's wait two barriers before its first read.
+            async_copy_quarter(2, 2, True)
+            async_copy_quarter(2, 2, False)
+            async_copy_quarter(3, 3, True)
+        elif const_expr(HALF_M):
             # Issue order of one tile's loads in the half-tile K loop:
             # B_l, B_r, A_t, ScaleA (its vmcnt waits count on it).
             async_copy_Bl(lds_idx=1, ki=1)
@@ -750,8 +845,9 @@ def compile_gemm_fp8_8wave(
             async_copy_Br(lds_idx=1, ki=1)
             rocdl.sched_barrier(0)
 
-        vmcnt = vm_load_cnt_a + vm_load_cnt_b * 2 + vm_load_cnt_scale_a
-        rocdl.s_waitcnt(vmcnt=vmcnt)
+        if const_expr(not HALF_N):
+            vmcnt = vm_load_cnt_a + vm_load_cnt_b * 2 + vm_load_cnt_scale_a
+            rocdl.s_waitcnt(vmcnt=vmcnt)
         rocdl.s_barrier()
         rocdl.sched_barrier(0)
 
@@ -764,7 +860,52 @@ def compile_gemm_fp8_8wave(
         fifo_scale_a_1 = Vec.filled(PHASE_M_REP, 0.0, fx.Float32)
         fifo_scale_b_1 = fx.Float32(0)
 
-        for kidx in range(0, num_tiles, 2):
+        def quarter_tile(ki, k_mod, fifo_scale_a, fifo_scale_b):
+            # TILE_N=128: one K128 tile k (k % 4 == k_mod) of the 128x128
+            # WG tile, the TL phases only, on a ring of four LDS tiles (slot
+            # = k % 4) and two B register sets (k % 2).
+            # | MFMA Phase | DQ phase    | LDS read (slot)          | wait / AC (slot,tile)       |
+            # |-------|-------------|--------------------------|-----------------------------|
+            # | TL s0 | TL s1 (k-1) | A00, SA00 (k)            | vmcnt(10), A0, SA (k+3,k+3) |
+            # | TL s1 | TL s0       | A01, SA01 (k), B0 (k+1)  | vmcnt(10), B0 (k,k+4)       |
+            # The wave groups run one barrier apart, so a slot is rewritten
+            # two barriers after its last read at the earliest and a vmcnt
+            # wait covers the reads two barriers later on. Loads are issued
+            # in the order A(k+3), B(k+4), A(k+4), B(k+5), ..., five phases
+            # before the wait that their first read relies on.
+            slot = k_mod
+            frag_B = frag_B_l if k_mod % 2 == 0 else frag_B_r
+            lds_rd_At(slot, 0)
+            scale_a_s0 = lds_rd_scale_a(slot, 0, 0)
+            scale_b = load_scale_b_one(ki)
+            # Pending at most: A(k+1), B(k+2), A(k+2), B(k+3), so B(k+1) is
+            # complete for the read before TL s1.
+            rocdl.s_waitcnt(vmcnt=2 * vm_load_cnt_quarter)
+            async_copy_quarter((k_mod + 3) % 4, ki + 3, False)
+
+            begin_compute_phase()
+            do_gemm(frag_C_tl, frag_B, frag_A_t, fifo_scale_a, fifo_scale_b, 1)
+            end_compute_phase()
+
+            lds_rd_At(slot, 1)
+            scale_a_s1 = lds_rd_scale_a(slot, 0, 1)
+            if const_expr(k_mod % 2 == 0):
+                lds_rd_Bl_alt((k_mod + 1) % 4)
+            else:
+                lds_rd_Bl((k_mod + 1) % 4)
+            # Pending at most: B(k+2), A(k+2), B(k+3), A(k+3), so A(k+1) and
+            # ScaleA(k+1) are complete for the reads before the next TL s0.
+            rocdl.s_waitcnt(vmcnt=2 * vm_load_cnt_quarter)
+            async_copy_quarter(slot, ki + 4, True)
+
+            begin_compute_phase()
+            do_gemm(frag_C_tl, frag_B, frag_A_t, scale_a_s0, scale_b, 0)
+            end_compute_phase()
+            return scale_a_s1, scale_b
+
+        # TILE_N=128 unrolls the ring; K % 512 == 256 leaves two K tiles.
+        quarter_tail = num_tiles % 4 if HALF_N else 0
+        for kidx in range(0, num_tiles - quarter_tail, 4 if HALF_N else 2):
             fifo_scale_a_0 = Vec.filled(PHASE_M_REP, 0.0, fx.Float32)
             fifo_scale_b_0 = fx.Float32(0)
             kiter = fx.Int32(kidx)
@@ -789,11 +930,15 @@ def compile_gemm_fp8_8wave(
             # B0(k=0) is read in the prologue; the first DQ retires zero.
             # BR s1's pending partial is retired by the next TL s0, or the epilogue.
 
-            for unroll_idx in range_constexpr(2):
+            for unroll_idx in range_constexpr(4 if HALF_N else 2):
                 tick = unroll_idx
                 tock = 1 - unroll_idx
                 ki = kiter + unroll_idx
-                if const_expr(HALF_M):
+                if const_expr(HALF_N):
+                    fifo_scale_a_1, fifo_scale_b_1 = quarter_tile(
+                        ki, unroll_idx, fifo_scale_a_1, fifo_scale_b_1
+                    )
+                elif const_expr(HALF_M):
                     # TILE_M=128: the TL / TR phases of the table only (A0s
                     # is the whole A tile), in the same two-barrier phases.
                     # | MFMA Phase | DQ phase    | LDS read (slot) | AC (slot,tile) / wait   |
@@ -938,20 +1083,34 @@ def compile_gemm_fp8_8wave(
                         )
                         end_compute_phase()
 
+        # The K tiles past the last whole ring turn; their prefetches are
+        # past K (empty descriptors), as the loop's last ones are.
+        for tail_idx in range_constexpr(quarter_tail):
+            fifo_scale_a_1, fifo_scale_b_1 = quarter_tile(
+                fx.Int32(num_tiles - quarter_tail + tail_idx),
+                tail_idx,
+                fifo_scale_a_1,
+                fifo_scale_b_1,
+            )
+
         c_store_rsrc = rocdl.get_buffer_rsrc(fx.get_iter(C))
-        bC_tr = fx.flat_divide(C, (BLOCK_M, BLOCK_N))[None, None, 0, 1]
+        if const_expr(not HALF_N):
+            bC_tr = fx.flat_divide(C, (BLOCK_M, BLOCK_N))[None, None, 0, 1]
         if const_expr(not HALF_M):
             bC_bl = fx.flat_divide(C, (BLOCK_M, BLOCK_N))[None, None, 1, 0]
             bC_br = fx.flat_divide(C, (BLOCK_M, BLOCK_N))[None, None, 1, 1]
         transposed_c_layout = fx.make_ordered_layout((BLOCK_N, BLOCK_M), (1, 0))
-        bC_tr = fx.composition(bC_tr, transposed_c_layout)
+        if const_expr(not HALF_N):
+            bC_tr = fx.composition(bC_tr, transposed_c_layout)
         if const_expr(not HALF_M):
             bC_bl = fx.composition(bC_bl, transposed_c_layout)
             bC_br = fx.composition(bC_br, transposed_c_layout)
 
-        # Drain the final BR[s1] (TILE_M=128: TR[s1]) partial using the state
-        # retained by the loop.
-        if const_expr(HALF_M):
+        # Drain the final BR[s1] (TILE_M=128: TR[s1], TILE_N=128: TL[s1])
+        # partial using the state retained by the loop.
+        if const_expr(HALF_N):
+            frag_C_last = frag_C_tl
+        elif const_expr(HALF_M):
             frag_C_last = frag_C_tr
         else:
             frag_C_last = frag_C_br
@@ -968,7 +1127,7 @@ def compile_gemm_fp8_8wave(
         out_dtype = argC.dtype
         assert out_dtype in (fx.BFloat16, fx.Float16)
         N_tail = N % TILE_N != 0
-        if const_expr((permlane_epilogue or N_tail) and TILE_N % 256 == 0):
+        if const_expr((permlane_epilogue or N_tail) and TILE_N % 128 == 0):
             # In physical C, lane_id % 16 selects a row within the MFMA tile;
             # lane_group selects four consecutive columns in that row.
             pair_type = ir.Type.parse("!llvm.struct<(i32, i32)>")
@@ -976,7 +1135,7 @@ def compile_gemm_fp8_8wave(
             wave_m = wave_id // 4
             wave_n = wave_id % 4
             lane_group = lane_id // 16
-            fragment_mode_0_repeat = TILE_N // 128
+            fragment_mode_0_repeat = BLOCK_N // 64
             fragment_mode_1_repeat = BLOCK_M // 32
 
             def store_c_quadrant(c_frag, quadrant_m, quadrant_n):
@@ -1074,7 +1233,8 @@ def compile_gemm_fp8_8wave(
                         )
 
             store_c_quadrant(frag_C_tl, 0, 0)
-            store_c_quadrant(frag_C_tr, 0, 1)
+            if const_expr(not HALF_N):
+                store_c_quadrant(frag_C_tr, 0, 1)
             if const_expr(not HALF_M):
                 store_c_quadrant(frag_C_bl, 1, 0)
                 store_c_quadrant(frag_C_br, 1, 1)
@@ -1093,7 +1253,8 @@ def compile_gemm_fp8_8wave(
                 )
 
             store_c_quadrant(frag_C_tl, bC_tl)
-            store_c_quadrant(frag_C_tr, bC_tr)
+            if const_expr(not HALF_N):
+                store_c_quadrant(frag_C_tr, bC_tr)
             if const_expr(not HALF_M):
                 store_c_quadrant(frag_C_bl, bC_bl)
                 store_c_quadrant(frag_C_br, bC_br)

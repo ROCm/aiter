@@ -35,6 +35,8 @@ _HALF_TILE_MAX_GRID = 256
 # is no longer than the host launch path (which runs the ScaleA transpose
 # copy for plain B), so back-to-back calls gain nothing from a shorter kernel.
 _HALF_TILE_MIN_K = (1024, 512)
+# ... and with its 128x128 tile while that grid is at most this too.
+_QUARTER_TILE_MAX_GRID = 256
 
 
 def _gfx_of(device: torch.device) -> str:
@@ -162,6 +164,7 @@ def _compile_gemm(
     w_nt: bool = False,
     a_nt: bool = False,
     tile_m: int = TILE_M,
+    tile_n: int = TILE_N,
 ):
     if out_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("FlyDSL blockscale requires BF16 or FP16 output")
@@ -186,7 +189,7 @@ def _compile_gemm(
 
     launch = compile_gemm_fp8_8wave(
         tile_m,
-        TILE_N,
+        tile_n,
         TILE_K,
         N,
         K,
@@ -376,9 +379,14 @@ def run_gemm_a8w8_blockscale(
             or (_GFX_OF_DEVICE.get(device) or _gfx_of(device)) != "gfx950"
         ):
             launcher = _compile_gemm.lazy(N, K, kernel_name, device, Out.dtype)
-        else:
+        elif ((M + 127) >> 7) * ((N + 127) >> 7) > _QUARTER_TILE_MAX_GRID:
             launcher = _compile_gemm.lazy(
                 N, K, kernel_name, device, Out.dtype, False, False, 128
+            )
+        else:
+            # The 128x128 tile: a quarter of the K loop's work per tile.
+            launcher = _compile_gemm.lazy(
+                N, K, kernel_name, device, Out.dtype, False, False, 128, 128
             )
         _run_compiled(
             launcher,
