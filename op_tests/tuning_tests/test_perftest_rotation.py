@@ -276,6 +276,31 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
                     perftest(num_iters=40, working_set_bytes=working_set)(func)(x, out)
                 self.assertEqual(len(set(trace[-40:])), copies)
 
+    def test_memory_capped_ring_warns_once(self):
+        test_common._warned_memory_capped.clear()
+        self.addCleanup(test_common._warned_memory_capped.clear)
+        x = torch.ones(16384, device="cuda")
+        out = torch.empty_like(x)
+        func = lambda x, out: out.copy_(x)
+        total = torch.cuda.mem_get_info()[1]
+        # 128 KiB passed against a 1 MiB LLC wants 16 copies; 512 KiB free fits 5.
+        with (
+            patch.object(test_common, "flush_llc"),
+            patch.object(test_common, "llc_bytes", return_value=1 << 20),
+        ):
+            with self.assertNoLogs(test_common.logger, "WARNING"):
+                perftest(num_iters=40)(func)(x, out)
+            with (
+                patch.object(
+                    torch.cuda, "mem_get_info", return_value=(512 << 10, total)
+                ),
+                self.assertLogs(test_common.logger, "WARNING") as logs,
+            ):
+                perftest(num_iters=40)(func)(x, out)
+                perftest(num_iters=40)(func)(x, out)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("fits 5 of the 16 input copies", logs.output[0])
+
     def test_one_slot_ring_takes_no_snapshot(self):
         x = torch.ones(16384, device="cuda")
         out = torch.empty_like(x)

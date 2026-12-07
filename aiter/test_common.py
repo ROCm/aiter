@@ -93,6 +93,7 @@ def perftest(
                     (free_memory - iter_used_memory + inputSize) * 0.9 / inputSize
                 )
                 num = math.ceil(max(min(wanted, copies_fit), 0))
+                warn_if_memory_capped(func, num, wanted)
             num = min(num, num_iters)
 
             rotate_args = input_copies(args, kwargs, num, pristine, num_iters)
@@ -274,18 +275,24 @@ def _device_tensor_bytes(args, kwargs, device_index=None):
 
 
 _warned_unrotatable = set()
+_warned_memory_capped = set()
+
+
+def _func_label(func):
+    """Name of `func` for a log line, and the key that makes a warning fire once per function."""
+    func = inspect.unwrap(func)
+    code = getattr(func, "__code__", None)
+    name = getattr(func, "__qualname__", type(func).__name__)
+    if code is not None:
+        name = f"{name} ({code.co_filename}:{code.co_firstlineno})"
+    return name, name if code is None else code
 
 
 def warn_if_unrotatable(func, args, kwargs):
     """Warn once per function when it gets no GPU tensors, since perftest cannot copy them."""
     if _device_tensor_bytes(args, kwargs):
         return
-    func = inspect.unwrap(func)
-    code = getattr(func, "__code__", None)
-    name = getattr(func, "__qualname__", type(func).__name__)
-    if code is not None:
-        name = f"{name} ({code.co_filename}:{code.co_firstlineno})"
-    key = name if code is None else code
+    name, key = _func_label(func)
     if key in _warned_unrotatable:
         return
     _warned_unrotatable.add(key)
@@ -293,6 +300,21 @@ def warn_if_unrotatable(func, args, kwargs):
         f"perftest: {name} takes no GPU tensors, so its inputs cannot be rotated "
         "and are timed warm. Pass the tensors as arguments, or num_rotate_args=1 "
         "to time without rotation."
+    )
+
+
+def warn_if_memory_capped(func, num, wanted):
+    """Warn once per function when free memory leaves fewer copies than keep its inputs cold."""
+    num = max(num, 1)
+    if num >= wanted:
+        return
+    name, key = _func_label(func)
+    if key in _warned_memory_capped:
+        return
+    _warned_memory_capped.add(key)
+    logger.warning(
+        f"perftest: free memory fits {num} of the {wanted} input copies {name} "
+        "needs, so later timed passes may read its inputs from the LLC and time warm."
     )
 
 
