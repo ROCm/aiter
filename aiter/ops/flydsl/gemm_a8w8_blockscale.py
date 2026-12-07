@@ -27,6 +27,14 @@ _FP8_STORAGE = (torch.float8_e4m3fn, torch.int8, torch.uint8)
 # has validated -> (launcher, rows of an m-block, preshuffled B, K / 128,
 # rows of w_scale, largest M the tile takes). launch_1wave serves them.
 _ONE_WAVE_LAUNCHES: dict = {}
+# The 8-wave kernel runs with its 128-row tile on gfx950 (MI355X, 256 compute
+# units) while the grid of 128x256 workgroups is at most this; larger grids
+# take 256x256.
+_HALF_TILE_MAX_GRID = 256
+# ... and only past this K (plain B, preshuffled B): up to it the 256x256 call
+# is no longer than the host launch path (which runs the ScaleA transpose
+# copy for plain B), so back-to-back calls gain nothing from a shorter kernel.
+_HALF_TILE_MIN_K = (1024, 512)
 
 
 def _gfx_of(device: torch.device) -> str:
@@ -153,6 +161,7 @@ def _compile_gemm(
     out_dtype: torch.dtype = torch.bfloat16,
     w_nt: bool = False,
     a_nt: bool = False,
+    tile_m: int = TILE_M,
 ):
     if out_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("FlyDSL blockscale requires BF16 or FP16 output")
@@ -176,7 +185,7 @@ def _compile_gemm(
     from .kernels.gemm_a8w8_blockscale_8wave import compile_gemm_fp8_8wave
 
     launch = compile_gemm_fp8_8wave(
-        TILE_M,
+        tile_m,
         TILE_N,
         TILE_K,
         N,
@@ -353,15 +362,33 @@ def run_gemm_a8w8_blockscale(
         # entry is shared by every device.
         # Keep matrix dimensions separate in the launch ABI: flattening a
         # >2**31-element matrix overflows a dynamic i32 FlyDSL extent.
+        # Tile rows, picked per call. A grid of 256x256 tiles that leaves
+        # compute units idle is latency bound: its time is one workgroup's K
+        # loop. The 128-row tile halves that loop's work per K tile and
+        # doubles the workgroups; gfx950 takes it past _HALF_TILE_MIN_K
+        # while its grid is at most _HALF_TILE_MAX_GRID workgroups. The pick
+        # is integer arithmetic on a launch path that is host bound for small
+        # problems; the arch is asked only when the shape qualifies.
+        device = XQ.device
+        if (
+            K <= _HALF_TILE_MIN_K[ki.preshuffle_b]
+            or ((M + 127) >> 7) * ((N + TILE_N - 1) // TILE_N) > _HALF_TILE_MAX_GRID
+            or (_GFX_OF_DEVICE.get(device) or _gfx_of(device)) != "gfx950"
+        ):
+            launcher = _compile_gemm.lazy(N, K, kernel_name, device, Out.dtype)
+        else:
+            launcher = _compile_gemm.lazy(
+                N, K, kernel_name, device, Out.dtype, False, False, 128
+            )
         _run_compiled(
-            _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype),
+            launcher,
             XQ.contiguous().view(torch.int8),
             WQ.contiguous().view(torch.int8),
             out_contiguous,
             sa,
             sb,
             M,
-            current_stream_arg(XQ.device),
+            current_stream_arg(device),
         )
         if out_contiguous is not Out:
             Out.copy_(out_contiguous)
