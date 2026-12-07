@@ -29,7 +29,6 @@ from ..dispatch.ops import Op
 from ..execute import executor
 from ..policy import quant_remap, resolve_activation_dtype
 from ..problem import CallFacts, FrozenMap
-from ..segments import grouped_gfx1250
 from ..segments.flydsl import _flydsl_stage2_fp8_enabled, _mxfp4_intermediate_enabled
 from ..segments.flydsl_fhmoe import _validate_fhmoe_metadata_consistency
 from ..segments.mxmoe import (
@@ -103,11 +102,19 @@ def call_facts(call) -> CallFacts:
         # `requires_flydsl_stage2_reduce` for 2-byte values, which legacy imports with
         # FlyDSL only once a FlyDSL stage 2 runs.
         topk_ids.shape[0] * model_dim * 2 > 0xFFFFFFFF,
+        *call_cache.environment().stage2,
+        fused_decode_inputs(hidden_states, topk_ids, call["topk_weight"]),
+    )
+
+
+def stage2_environment() -> tuple:
+    """The `CallFacts` fields read from the environment, in order (read once, through
+    `call_cache.environment()`)."""
+    return (
         os.environ.get("AITER_FLYDSL_FORCE_REDUCE", "0") == "1",
         _flydsl_stage2_fp8_enabled(),
         _mxfp4_intermediate_enabled(),
         _opus_stage2_fp8_enabled(),
-        fused_decode_inputs(hidden_states, topk_ids, call["topk_weight"]),
     )
 
 
@@ -229,9 +236,11 @@ def legacy_grouped_gfx1250(call) -> bool:
     """`grouped_gemm_gfx1250_a8w4` runs the call instead of returning None (its checks
     before the launch, for a per_1x32 g1u1 call of fp8 activations into MXFP4 weights
     with Silu, Swiglu or SiTUv2, or a call legacy rejects before that branch)."""
+    if GateMode(call["gate_mode"]) != GateMode.INTERLEAVE:
+        return False
+    enabled, arch_named = call_cache.grouped_gfx1250()
     return (
-        GateMode(call["gate_mode"]) == GateMode.INTERLEAVE
-        and grouped_gfx1250.enabled()
+        enabled
         and call["w1_scale"] is not None
         and call["w2_scale"] is not None
         and not (
@@ -239,7 +248,7 @@ def legacy_grouped_gfx1250(call) -> bool:
             and call["doweight_stage1"]
             and call["topk_ids"].shape[0]
         )
-        and grouped_gfx1250.arch_named()
+        and arch_named
     )
 
 

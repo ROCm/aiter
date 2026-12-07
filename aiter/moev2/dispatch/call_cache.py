@@ -24,10 +24,17 @@ output size, four stage 2 environment variables, and the layout of the activatio
 routing tensors, `topk_weight` included).
 What the dispatch caches read on a miss (tuned tables, `overrides`) they already freeze
 until `tuned.clear_cache()`, which clears these caches too (through `paths.reload()`).
+The cache mode and the environment variables the signature and `local.call_facts` read
+are read once (`environment()`) until then as well: a serving process does not change
+them, and a CUDA graph replay reads none of them. A process that changes one between
+calls without `tuned.clear_cache()` gets decisions that mix the old and new values.
 
-AITER_MOEV2_CALL_CACHE, read on every call: unset or "1" uses the cache, "0" decides
-every call afresh, "check" also decides every cache hit afresh and raises
-`CallCacheMismatch` where the two differ (the tests and the GPU harnesses set it).
+AITER_MOEV2_CALL_CACHE: unset or "1" uses the cache, "0" decides every call afresh,
+"check" also decides every cache hit afresh and raises `CallCacheMismatch` where the two
+differ (the tests and the GPU harnesses set it).
+AITER_MOEV2_ENV_READ: unset or "once" reads them once, "call" on every call, as the
+legacy code does (the GPU suites set it: their scripts change variables between calls).
+Itself read once, until `clear()`.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -55,6 +62,8 @@ logger = logging.getLogger("aiter")
 
 AITER_MOEV2_CALL_CACHE = "AITER_MOEV2_CALL_CACHE"
 OFF, ON, CHECK = "0", "1", "check"
+AITER_MOEV2_ENV_READ = "AITER_MOEV2_ENV_READ"
+ONCE, EACH_CALL = "once", "call"
 
 VALUE, PRESENT, WEIGHT, ROWS, EXEC = "value", "present", "weight", "rows", "exec"
 KINDS = (VALUE, PRESENT, WEIGHT, ROWS, EXEC)
@@ -146,10 +155,19 @@ MISS = _Miss()
 
 
 def mode() -> str:
+    return environment().mode
+
+
+def _read_mode() -> str:
     raw = os.environ.get(AITER_MOEV2_CALL_CACHE, ON).strip().lower()
     if raw in (OFF, "off", "false"):
         return OFF
     return CHECK if raw == CHECK else ON
+
+
+def _read_env_read() -> str:
+    raw = os.environ.get(AITER_MOEV2_ENV_READ, ONCE).strip().lower()
+    return EACH_CALL if raw == EACH_CALL else ONCE
 
 
 def entry_params(entry) -> tuple:
@@ -265,10 +283,10 @@ def _resolve_activation_dtype(
     )
 
 
-def _activation_dtype(call):
+def _activation_dtype(call, env):
     w1 = call["w1"]
     return _resolve_activation_dtype(
-        tuple(map(os.environ.get, ACTIVATION_ENV)),
+        env.activation,
         call["quant_type"],
         w1.dtype,
         call["activation"],
@@ -299,12 +317,66 @@ STATE = (
 )
 
 
-def _state(call):
+@dataclasses.dataclass(frozen=True)
+class Environment:
+    """What `route_to_v2`, `signature` and `local.call_facts` read from the
+    environment, as their readers parse it: `read`, AITER_MOEV2_ENV_READ; `mode`,
+    AITER_MOEV2_CALL_CACHE; `activation`, the values of `ACTIVATION_ENV`;
+    `online_tune`, `explain`: `overrides.online_tune()`, `overrides.explain()`;
+    `stage2`, `local.stage2_environment()`."""
+
+    read: str
+    mode: str
+    activation: tuple
+    online_tune: bool
+    explain: bool
+    stage2: tuple
+
+
+def _read_environment() -> Environment:
+    return Environment(
+        _read_env_read(),
+        _read_mode(),
+        tuple(map(os.environ.get, ACTIVATION_ENV)),
+        overrides.online_tune(),
+        overrides.explain(),
+        _local().stage2_environment(),
+    )
+
+
+_first_environment = functools.cache(_read_environment)
+
+
+def environment() -> Environment:
+    """The `Environment`, read at the first call after `clear()`, or on every call
+    where that read has AITER_MOEV2_ENV_READ=call."""
+    env = _first_environment()
+    return env if env.read == ONCE else _read_environment()
+
+
+def _read_grouped_gfx1250() -> tuple:
+    from ..segments import grouped_gfx1250
+
+    return grouped_gfx1250.enabled(), grouped_gfx1250.arch_named()
+
+
+_first_grouped_gfx1250 = functools.cache(_read_grouped_gfx1250)
+
+
+def grouped_gfx1250() -> tuple:
+    """`grouped_gfx1250.enabled()` and `arch_named()`, read as `environment()` is, at
+    the first call that asks (they import the grouped gfx1250 kernels)."""
+    if _first_environment().read == ONCE:
+        return _first_grouped_gfx1250()
+    return _read_grouped_gfx1250()
+
+
+def _state(call, env):
     return (
         get_gfx_runtime(),
         get_cu_num(),
-        overrides.online_tune(),
-        overrides.explain(),
+        env.online_tune,
+        env.explain,
         getattr(presorted_moe._PRESORTED_MOE, "aux", None) is not None,
         _local().legacy_grouped_gfx1250(call),
         _local().gfx942_a8w4_layout(call),
@@ -317,12 +389,13 @@ def signature(call, entry):
     projection = _projection(entry)
     if projection is None:
         return None
+    env = environment()
     try:
         key = (
             entry,
             projection(call),
-            _activation_dtype(call),
-            _state(call),
+            _activation_dtype(call, env),
+            _state(call, env),
             _local().call_facts(call),
         )
         hash(key)
@@ -399,6 +472,8 @@ def clear():
     for store in _STORES:
         store.clear()
     _resolve_activation_dtype.cache_clear()
+    _first_environment.cache_clear()
+    _first_grouped_gfx1250.cache_clear()
 
 
 def _differences(cached, fresh):

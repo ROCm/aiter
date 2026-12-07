@@ -13,7 +13,7 @@ aiter/moev2/README.md.
 """
 
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 
 import torch
 
@@ -198,7 +198,9 @@ class CallFacts:
     """What the legacy `fused_moe_2stages` reads on every call besides the dispatch key
     (`MoeProblem.call`). Its cached lookup does not read them, so neither does the
     resolution: they fix how a resolved plan runs (`resolver.for_call`). The defaults
-    are those of an unset environment.
+    are those of an unset environment; v2 reads the environment once
+    (`call_cache.environment()`, until `tuned.clear_cache()`), or on every call with
+    AITER_MOEV2_ENV_READ=call.
 
     - `out_over_4gib`: the stage 2 output of the call (`M x model_dim` 2-byte values)
       exceeds 32-bit byte offsets (`requires_flydsl_stage2_reduce`).
@@ -259,6 +261,26 @@ class MoeProblem:
         unknown = self.features - FEATURES
         if unknown:
             raise ValueError(f"unknown MoeProblem features: {sorted(unknown)}")
+
+    def __hash__(self):
+        try:
+            return self.__dict__["_hash"]
+        except KeyError:
+            value = hash(
+                tuple(
+                    getattr(self, f.name)
+                    for f in fields(self)
+                    if (f.compare if f.hash is None else f.hash)
+                )
+            )
+            object.__setattr__(self, "_hash", value)
+            return value
+
+    def __getstate__(self):
+        # str hashes differ between processes.
+        state = dict(self.__dict__)
+        state.pop("_hash", None)
+        return state
 
     # Derived predicates. Adding one changes no key.
 

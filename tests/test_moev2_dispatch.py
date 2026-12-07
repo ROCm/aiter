@@ -31,6 +31,7 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.moev2 import api
 from aiter.moev2.dispatch import (
     buf,
+    call_cache,
     kernel_names,
     ops,
     overrides,
@@ -2461,6 +2462,7 @@ def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
         "AITER_DISABLE_GROUPED_A8W4",
     ):
         monkeypatch.delenv(name, raising=False)
+    call_cache.clear()
     call = {
         **_a4w4_op_call(),
         "quant_dtype_a": dtypes.fp8,
@@ -2470,8 +2472,11 @@ def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     }
     assert a8w4.claims(call)
     monkeypatch.setenv("AITER_USE_GROUPED_GEMM", "1")
+    call_cache.clear()
     assert a8w4.claims(call)  # gfx950 alone: the grouped branch returns None
     monkeypatch.setenv("GPU_ARCHS", "gfx950;gfx1250")
+    assert a8w4.claims(call)  # read once, until `call_cache.clear()`
+    call_cache.clear()
     assert not a8w4.claims(call)
     assert a8w4.why_not(call) == "interleaved gate/up on legacy's grouped gfx1250 path"
     assert a8w4.claims({**call, "gate_mode": GateMode.SEPARATED.value})
@@ -2489,8 +2494,10 @@ def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     assert not a8w4.claims({**call, "expert_mask": ep})
     monkeypatch.delenv("GPU_ARCHS")
     monkeypatch.setattr(grouped_gfx1250, "get_gfx_runtime", lambda: "gfx1250-strict")
+    call_cache.clear()
     assert not a8w4.claims(call)
     monkeypatch.setenv("AITER_DISABLE_GROUPED_A8W4", "1")
+    call_cache.clear()
     assert a8w4.claims(call)
 
 
@@ -2590,6 +2597,7 @@ def test_call_facts_are_what_legacy_reads_on_every_call(monkeypatch):
         "AITER_OPUS_STAGE2_FP8",
     ):
         monkeypatch.delenv(name, raising=False)
+    call_cache.clear()
     assert local.call_facts(_decode_call()) == CallFacts(decode_inputs=True)
     for name, value, fact in (
         ("AITER_FLYDSL_FORCE_REDUCE", "1", {"force_reduce": True}),
@@ -2599,8 +2607,10 @@ def test_call_facts_are_what_legacy_reads_on_every_call(monkeypatch):
     ):
         with monkeypatch.context() as env:
             env.setenv(name, value)
+            call_cache.clear()
             facts = local.call_facts(_decode_call())
             assert facts == CallFacts(decode_inputs=True, **fact), name
+        call_cache.clear()
     # Stage 2's bf16 output of M x 4096 values passes 4 GiB at M = 2**19.
     for tokens, over in ((2**19 - 1, False), (2**19, True)):
         facts = local.call_facts(_decode_call(tokens))
@@ -3702,6 +3712,7 @@ def test_fhmoe_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     assert fhmoe.claims(call)
     monkeypatch.setenv("AITER_USE_GROUPED_GEMM", "1")
     monkeypatch.setenv("GPU_ARCHS", "gfx950;gfx1250")
+    call_cache.clear()
     assert not fhmoe.claims(call)
     assert fhmoe.why_not(call) == (
         "interleaved gate/up on legacy's grouped gfx1250 path"
