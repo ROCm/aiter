@@ -7,6 +7,9 @@ Use --check-only to check those shapes and backends without benchmarking.
 --backends asm runs mega_mhc with AITER_MEGA_MHC_ASM on, the gfx1250 default:
 shapes with an asm kernel run it, the others take the HIP fallback, and the
 asm_path column shows which one ran. hip forces AITER_MEGA_MHC_ASM=0.
+On gfx1250, --backends flydsl runs mega_mhc with AITER_FLYDSL_MEGA_MHC=1, the
+FlyDSL kernel of aiter/ops/flydsl/kernels/mega_mhc_gfx1250.py (H=5120, BF16 or
+--scale-row-major MXFP8; other calls keep the asm default).
 --asm-suite reuses one workspace per T across every mode, BF16 and both MXFP8
 scale layouts on both sides of the asm/HIP boundaries, then replays the same
 calls from one CUDA graph with new inputs.
@@ -42,6 +45,7 @@ MODES = ("post", "no_post", "identity_pre", "no_post_identity")
 BACKENDS = ("hip", "flydsl", "triton")
 # asm shares mega_mhc and its arguments with hip.
 NATIVE_BACKENDS = ("hip", "asm")
+FLYDSL_ENV = "AITER_FLYDSL_MEGA_MHC"
 OUT_DTYPES = ("bf16", "mxfp8")
 # M covers decode through prefill; the ragged prefill sizes cover the split tail.
 # 1152 and 1280 (72 and 80 token tiles) take the gfx1250 three-way split.
@@ -222,17 +226,47 @@ def check(out, reference, scale_row_major=False):
 
 
 @contextlib.contextmanager
-def asm_env(enabled):
-    """Set AITER_MEGA_MHC_ASM for one call, then restore it."""
-    previous = os.environ.get("AITER_MEGA_MHC_ASM")
-    os.environ["AITER_MEGA_MHC_ASM"] = "1" if enabled else "0"
+def _env(values):
+    """Set environment variables for one call, then restore them."""
+    previous = {name: os.environ.get(name) for name in values}
+    os.environ.update(values)
     try:
         yield
     finally:
-        if previous is None:
-            os.environ.pop("AITER_MEGA_MHC_ASM")
-        else:
-            os.environ["AITER_MEGA_MHC_ASM"] = previous
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name)
+            else:
+                os.environ[name] = value
+
+
+def asm_env(enabled):
+    """Set AITER_MEGA_MHC_ASM (and turn the FlyDSL gfx1250 path off)."""
+    return _env({"AITER_MEGA_MHC_ASM": "1" if enabled else "0", FLYDSL_ENV: "0"})
+
+
+def backend_env(name):
+    """Environment of a native backend: flydsl on gfx1250 is mega_mhc with
+    AITER_FLYDSL_MEGA_MHC=1 (calls it does not cover keep the asm default)."""
+    if name == "flydsl":
+        return _env({"AITER_MEGA_MHC_ASM": "1", FLYDSL_ENV: "1"})
+    return asm_env(name == "asm")
+
+
+def _flydsl_covers(m, hidden_size, scalar_args, out_dtype, row_major, shuffled):
+    """Whether mega_mhc with AITER_FLYDSL_MEGA_MHC=1 runs the FlyDSL kernel."""
+    with backend_env("flydsl"):
+        return mega_mhc_module._flydsl_gfx1250_selected(
+            m, hidden_size, scalar_args[4], out_dtype, row_major, shuffled
+        )
+
+
+@cache
+def is_native(name):
+    """Backends that call mega_mhc: hip, asm, and flydsl on gfx1250."""
+    return name in NATIVE_BACKENDS or (
+        name == "flydsl" and get_gfx_runtime() == "gfx1250"
+    )
 
 
 def _asm_tile_for(m, hidden_size, mode, out_dtype, scalar_args, scale_row_major):
@@ -252,7 +286,7 @@ def _asm_tile_for(m, hidden_size, mode, out_dtype, scalar_args, scale_row_major)
 
 @cache
 def backend_function(name):
-    if name in NATIVE_BACKENDS:
+    if is_native(name):
         return mega_mhc
     if name == "flydsl":
         from aiter.ops.flydsl.mega_mhc_kernels import flydsl_mega_mhc
@@ -362,7 +396,7 @@ class _BenchmarkBackend:
             "norm_weight": weight,
             "residual_out": residual_out,
         }
-        if self.name in NATIVE_BACKENDS:
+        if is_native(self.name):
             kw["workspace"] = self.workspace
             kw["w_preshuffle_bf16"] = True
             if self.res_preshuffle:
@@ -371,9 +405,9 @@ class _BenchmarkBackend:
                 kw["scale_row_major"] = True
         if self.name != "triton":
             kw["out_dtype"] = self.out_dtype
-        if self.name not in NATIVE_BACKENDS:
+        if not is_native(self.name):
             return self.backend(r, fn, scale, base, *self.scalar_args, **kw)
-        with asm_env(self.name == "asm"):
+        with backend_env(self.name):
             return self.backend(r, fn, scale, base, *self.scalar_args, **kw)
 
 
@@ -451,6 +485,17 @@ def benchmark_mega_mhc(
                 result[name] = "SKIP"
                 result[f"{name}_us"] = result[f"{name}_TB/s"] = float("nan")
                 continue
+        if (
+            name == "flydsl"
+            and is_native(name)
+            and not _flydsl_covers(
+                m, hidden_size, args[4:], out_dtype, scale_row_major, res_preshuffle
+            )
+        ):
+            # mega_mhc would silently take asm / HIP: not a FlyDSL result.
+            result[name] = "SKIP"
+            result[f"{name}_us"] = result[f"{name}_TB/s"] = float("nan")
+            continue
         path = None
         if name == "asm":
             tile = None
@@ -462,19 +507,19 @@ def benchmark_mega_mhc(
             result["asm_path"] = path
         backend_tensors = tensors
         workspace = None
-        shuffled = name in NATIVE_BACKENDS and res_preshuffle
-        if name in NATIVE_BACKENDS:
+        shuffled = is_native(name) and res_preshuffle
+        if is_native(name):
             # Rotate already-packed weights; deepcopy preserves their layout.
             fn_packed = mega_mhc_shuffle_fn(args[1])
             residual = shuffle_residual(tensors[0]) if shuffled else tensors[0]
             backend_tensors = (residual, fn_packed, *tensors[2:])
-            with asm_env(name == "asm"):
+            with backend_env(name):
                 workspace = prepare_mega_mhc(args[0].device, m, hidden_size)
             if name == "hip":
                 assert workspace.asm_partials is None
-            elif path != "hip":
+            elif name == "asm" and path != "hip":
                 assert workspace.asm_partials is not None
-        row_major = name in NATIVE_BACKENDS and scale_row_major
+        row_major = is_native(name) and scale_row_major
         caller = _BenchmarkBackend(
             name, args[4:], out_dtype, workspace, shuffled, row_major
         )
@@ -645,7 +690,8 @@ def main():
         choices=BACKENDS + ("asm",),
         nargs="+",
         help="default: HIP/FlyDSL/Triton on gfx950; HIP/Triton on gfx942/gfx1250; "
-        "Triton is omitted for MXFP8; asm: gfx1250 asm kernels",
+        "Triton is omitted for MXFP8; asm: gfx1250 asm kernels; flydsl on "
+        "gfx1250: mega_mhc with AITER_FLYDSL_MEGA_MHC=1",
     )
     parser.add_argument(
         "--res-preshuffle",
@@ -716,8 +762,8 @@ def main():
     backends = tuple(
         name for name in backends if any(name in names for names in selected.values())
     )
-    if "flydsl" in backends and arch != "gfx950":
-        parser.error("FlyDSL Mega-MHC requires gfx950")
+    if "flydsl" in backends and arch not in ("gfx950", "gfx1250"):
+        parser.error("FlyDSL Mega-MHC requires gfx950 or gfx1250")
     if "asm" in backends and arch != "gfx1250":
         parser.error("Mega-MHC asm kernels require gfx1250")
     for name in backends:

@@ -227,6 +227,46 @@ def _asm_scratch_tokens(tokens):
     )
 
 
+@cache
+def _flydsl_gfx1250_module():
+    """The FlyDSL gfx1250 Mega-MHC host module, None if FlyDSL cannot build it."""
+    try:
+        from .flydsl import mega_mhc_gfx1250 as flydsl_gfx1250
+        from .flydsl.kernels import mega_mhc_gfx1250 as _kernel  # noqa: F401
+        from .flydsl.kernels.tensor_shim import _run_compiled  # noqa: F401
+    except Exception as e:  # noqa: BLE001
+        # An unusable FlyDSL must not break the default path; warn once.
+        logger.warning("FlyDSL Mega-MHC unavailable, using asm/HIP: %s", e)
+        return None
+    return flydsl_gfx1250
+
+
+def _flydsl_gfx1250_selected(
+    tokens, hidden, sinkhorn_repeat, out_dtype, scale_row_major, res_preshuffle
+):
+    """AITER_FLYDSL_MEGA_MHC=1 on gfx1250: the FlyDSL kernel instead of asm/HIP.
+
+    It covers H=5120, any Sinkhorn repeat, BF16 and row-major MXFP8 output and
+    the plain residual layout (see flydsl/mega_mhc_gfx1250.py:supported) on the
+    unmasked 256-CU device its 16 x 16-workgroup cluster grid is sized for;
+    other calls keep asm/HIP. Off by default.
+    """
+    if os.environ.get("AITER_FLYDSL_MEGA_MHC", "0") != "1":
+        return False
+    if (
+        any(
+            os.environ.get(name) is not None
+            for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
+        )
+        or _device_cus(torch.cuda.current_device()) != _ASM_CUS
+    ):
+        return False
+    module = _flydsl_gfx1250_module()
+    return module is not None and module.supported(
+        tokens, hidden, sinkhorn_repeat, out_dtype, scale_row_major, res_preshuffle
+    )
+
+
 @compile_ops("module_mega_mhc_asm", fc_name="mega_mhc_asm_available", ffi_type="ctypes")
 def _mega_mhc_gfx1250_asm_available(
     tile_tokens: int,
@@ -483,7 +523,18 @@ def prepare_mega_mhc(
     with torch.cuda.device(device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("prepare_mega_mhc must run before graph capture")
-        return _prepare_scratch(device, tokens, hidden, split_k, reuse_scratch=False)
+        workspace = _prepare_scratch(
+            device, tokens, hidden, split_k, reuse_scratch=False
+        )
+        # AITER_FLYDSL_MEGA_MHC=1: the FlyDSL kernel keeps its own per-stream
+        # partials; size them now so later calls can be captured.
+        if (
+            split_k is None
+            and get_gfx_runtime() == "gfx1250"
+            and _flydsl_gfx1250_selected(tokens, hidden, 20, "bf16", False, False)
+        ):
+            _flydsl_gfx1250_module().reserve(device, tokens)
+        return workspace
 
 
 def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True):
@@ -669,6 +720,14 @@ def mega_mhc(
     RMS sum of squares the unrounded FP32 values, so results are not bitwise
     equal to the HIP kernels.
 
+    AITER_FLYDSL_MEGA_MHC=1 on gfx1250 runs the FlyDSL kernel
+    (aiter/ops/flydsl/kernels/mega_mhc_gfx1250.py) in place of asm/HIP for
+    H=5120, any Sinkhorn repeat, BF16 or row-major MXFP8 output and the plain
+    residual layout on 256 CUs without a CU mask. It reads the same pack and
+    keeps its own per-stream FP32 partials, which prepare_mega_mhc (with the
+    variable set) or a first call sizes; warm up before graph capture. The
+    gfx942-style w_preshuffle_bf16=False post/BF16 ASM route is unaffected.
+
     out_dtype="mxfp8" (gfx950 and gfx1250) returns (norm, q, e8m0) in place of
     norm: the BF16 norm (T, H), float8_e4m3fn q (T, H) and uint8 E8M0 exponent
     bytes, one per group of 32 columns. The call is the same on both
@@ -781,8 +840,12 @@ def mega_mhc(
                     residual_out,
                 )
             fn = mega_mhc_shuffle_fn(fn)
+        use_flydsl = arch == "gfx1250" and _flydsl_gfx1250_selected(
+            t, h, sinkhorn_repeat, out_dtype, scale_row_major, res_preshuffle
+        )
         if workspace is None:
-            scratch = _prepare_scratch(device, t, h)
+            # FlyDSL keeps its own partials: no asm / HIP scratch for it.
+            scratch = None if use_flydsl else _prepare_scratch(device, t, h)
         else:
             if workspace.partials.device != device or (
                 workspace.tokens,
@@ -808,6 +871,32 @@ def mega_mhc(
                 (scale_rows, h // 32), device=device, dtype=torch.uint8
             )
             layer_input = (norm, quant_out, quant_scale)
+        if use_flydsl:
+            _flydsl_gfx1250_module().launch(
+                residual_out,
+                post_out,
+                comb_out,
+                norm,
+                quant_out if out_dtype == "mxfp8" else None,
+                quant_scale if out_dtype == "mxfp8" else None,
+                next_pre,
+                residual,
+                fn,
+                hc_scale,
+                hc_base,
+                pre_mix,
+                sublayer_out,
+                post_layer_mix,
+                comb_res_mix,
+                norm_weight,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                norm_eps,
+                sinkhorn_repeat,
+            )
+            return residual_out, post_out, comb_out, layer_input, next_pre
         tile = (
             _asm_tile(
                 arch,
