@@ -1357,9 +1357,7 @@ def launch_gemm_a8w8_256x256(
                     1
                     if DENSE_MIDK
                     else (
-                        DS_PER_FRAG
-                        if mx32 or tile_m != 256 or ASM_PIPE_ACTIVE
-                        else 1
+                        DS_PER_FRAG if mx32 or tile_m != 256 or ASM_PIPE_ACTIVE else 1
                     )
                 )
                 return [
