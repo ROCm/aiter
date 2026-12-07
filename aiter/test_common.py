@@ -85,6 +85,10 @@ def perftest(
                 iter_used_memory, inputSize, _, _ = device_memory_profiling(
                     func, *args, **kwargs
                 )
+                # The timed loop ends on the caller's tensors, and that output is what
+                # gets validated, so it must not keep what the sizing call wrote.
+                if pristine is not None:
+                    restore_from_snapshot(args, kwargs, pristine)
 
                 free_memory = torch.cuda.mem_get_info(gpu_id)[0]
                 if pristine is not None:
@@ -316,6 +320,30 @@ def warn_if_memory_capped(func, num, wanted):
         f"perftest: free memory fits {num} of the {wanted} input copies {name} "
         "needs, so later timed passes may read its inputs from the LLC and time warm."
     )
+
+
+def _tensor_pairs(dst, src):
+    """Tensors of `dst` with their counterparts in `src`, a deep copy of it."""
+    if isinstance(dst, torch.Tensor):
+        yield dst, src
+    elif isinstance(dst, (list, tuple)):
+        for d, s in zip(dst, src):
+            yield from _tensor_pairs(d, s)
+    elif isinstance(dst, dict):
+        for key, d in dst.items():
+            yield from _tensor_pairs(d, src[key])
+
+
+def restore_from_snapshot(args, kwargs, pristine):
+    """Copy the snapshot's bytes back into the caller's tensors, one copy per storage."""
+    done = set()
+    for dst, src in _tensor_pairs((args, kwargs), pristine):
+        if dst.layout != torch.strided:
+            continue
+        storage = dst.untyped_storage()
+        if storage.data_ptr() not in done:
+            done.add(storage.data_ptr())
+            storage.copy_(src.untyped_storage())
 
 
 def input_copies(args, kwargs, num, pristine=None, num_iters=None):

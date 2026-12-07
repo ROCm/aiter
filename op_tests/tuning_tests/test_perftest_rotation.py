@@ -183,6 +183,38 @@ class TestPerftestCopiesStartAsPassed(unittest.TestCase):
                 self.assertFalse(torch.isnan(data[:8]).any())
                 self.assertTrue(torch.isnan(data[8:]).all())
 
+    def test_nan_survives_a_sizing_call_that_writes_everything(self):
+        # Only the first call, which is the sizing call, writes the whole output.
+        for aliased in (False, True):
+            with self.subTest(aliased=aliased):
+                calls = []
+
+                def func(x, out, tail=None, calls=calls):
+                    n = out.numel() // (2 if calls else 1)
+                    calls.append(n)
+                    out[:n] = x[:n] + 1
+                    return out
+
+                x = torch.ones(16, device="cuda")
+                out = torch.full_like(x, float("nan"))
+                kwargs = {"tail": out[8:]} if aliased else {}
+                data, _ = perftest(num_iters=5, num_warmup=2)(func)(x, out, **kwargs)
+                self.assertIs(data, out)
+                self.assertEqual(calls[0], 16)
+                self.assertFalse(torch.isnan(data[:8]).any())
+                self.assertTrue(torch.isnan(data[8:]).all())
+
+    def test_restore_copies_every_storage_back(self):
+        a = torch.zeros(8, device="cuda")
+        args, kwargs = (a, [a[2:4], 3]), {"b": torch.zeros(4, dtype=torch.uint8)}
+        pristine = test_common.copy.deepcopy((args, kwargs))
+        a.fill_(5)
+        kwargs["b"].fill_(7)
+        test_common.restore_from_snapshot(args, kwargs, pristine)
+        self.assertEqual(a.abs().sum().item(), 0)
+        self.assertEqual(kwargs["b"].sum().item(), 0)
+        self.assertEqual(args[1][0].data_ptr(), a.data_ptr() + 2 * a.element_size())
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestPerftestUnrotatableWarning(unittest.TestCase):
