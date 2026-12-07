@@ -62,6 +62,13 @@ def _library():
     lib.uniq_chain_replay.restype = ctypes.c_int
     lib.uniq_chain_destroy.argtypes = [ctypes.c_void_p]
     lib.uniq_chain_destroy.restype = ctypes.c_int
+    lib.uniq_fused_chain_create.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                          ctypes.POINTER(ctypes.c_void_p)]
+    lib.uniq_fused_chain_create.restype = ctypes.c_void_p
+    lib.uniq_fused_chain_replay.argtypes = [ctypes.c_void_p]
+    lib.uniq_fused_chain_replay.restype = ctypes.c_int
+    lib.uniq_fused_chain_destroy.argtypes = [ctypes.c_void_p]
+    lib.uniq_fused_chain_destroy.restype = ctypes.c_int
     _replay_library = lib
     return lib
 
@@ -70,6 +77,9 @@ class NativeReplayChain:
     """Retain graph and tensor owners while replaying two actual masked queues."""
 
     def __init__(self, main, shared, dispatch, layers):
+        if not layers or any(len(layer["graphs"]) != 5 or layer.get("fused_shared_dispatch")
+                             for layer in layers):
+            raise ValueError("Independent queue replay requires five unfused stage graphs per layer")
         self.layers = layers
         self.library = _library()
         handles = [graph.raw_cuda_graph_exec() for layer in layers for graph in layer["graphs"]]
@@ -93,4 +103,36 @@ class NativeReplayChain:
             self.handle = None
             if status:
                 raise RuntimeError(f"Independent unique-comm event destruction failed: {status}")
+        self.layers = None
+
+
+class NativeFusedReplayChain:
+    """Submit quant, shared/dispatch, routed work and combine on one real queue."""
+
+    def __init__(self, main, layers):
+        if not layers or any(len(layer["graphs"]) != 4 or not layer.get("fused_shared_dispatch")
+                             for layer in layers):
+            raise ValueError("Fused replay requires four ordered stage graphs per layer")
+        self.layers = layers
+        self.library = _library()
+        handles = [graph.raw_cuda_graph_exec() for layer in layers for graph in layer["graphs"]]
+        self._handles = (ctypes.c_void_p * len(handles))(*handles)
+        self.handle = self.library.uniq_fused_chain_create(
+            ctypes.c_void_p(main.cuda_stream), len(layers), self._handles)
+        if not self.handle:
+            raise RuntimeError("Fused unique-comm graph submission initialization failed")
+
+    def replay(self):
+        if not self.handle:
+            raise RuntimeError("The fused replay chain has been closed")
+        status = self.library.uniq_fused_chain_replay(self.handle)
+        if status:
+            raise RuntimeError(f"Fused unique-comm replay failed: {status}")
+
+    def close(self):
+        if self.handle:
+            status = self.library.uniq_fused_chain_destroy(self.handle)
+            self.handle = None
+            if status:
+                raise RuntimeError(f"Fused unique-comm replay destruction failed: {status}")
         self.layers = None

@@ -5,6 +5,7 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from aiter.ops.flydsl.kernels import communication_ops_utils as comm
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 
@@ -255,6 +256,48 @@ def build_quant_preshuffle(*, tokens, hidden, threads=256, unroll=False, tile_h=
     return run
 
 
+@flyc.jit
+def _store_quant_apre_async(staging: fx.Pointer, output: fx.Pointer,
+        base_offset: fx.Int32, units: fx.Constexpr[int], threads: fx.Constexpr[int],
+        group: fx.Constexpr[int]):
+    # CDNA5 ISA 10.8.1 adds INST_OFFSET to both GVS and LDS addresses.
+    # The swizzle repeats every 128 units, so a 512-unit step is affine
+    # in both addresses. One immutable operand set avoids address ALU and
+    # survives all XACKs without reusing any pending address register.
+    base = fx.Int64(buf_base_i64(output)) + fx.Int64(base_offset) * 4
+    tid = fx.thread_idx.x
+    logical = tid * 4
+    logical = logical ^ (((logical >> 6) & 7) << 2)
+    local = fx.Int32(fx.ptrtoint(staging)) + logical * 4
+    offset = fx.Uint32(tid * 16)
+    instructions = ["global_store_async_from_lds_b128 $0, $1, $2 "
+                    + f"offset:{part * threads * 16} th:TH_STORE_NT_WB scope:SCOPE_DEV"
+                    for part in range_constexpr(units // threads)]
+    instructions.append("s_wait_xcnt 0")
+    llvm.InlineAsmOp(res=None, operands_=[offset.ir_value(), local.ir_value(), base.ir_value()],
+        asm_string="\n".join(instructions), constraints="v,v,s,~{memory}",
+        has_side_effects=True, is_align_stack=False)
+    if const_expr(units % threads != 0):
+        if tid < units % threads:
+            llvm.InlineAsmOp(res=None, operands_=[offset.ir_value(), local.ir_value(), base.ir_value()],
+                asm_string=f"global_store_async_from_lds_b128 $0, $1, $2 offset:{units // threads * threads * 16} "
+                           + "th:TH_STORE_NT_WB scope:SCOPE_DEV\ns_wait_xcnt 0",
+                constraints="v,v,s,~{memory}", has_side_effects=True, is_align_stack=False)
+
+
+@flyc.jit
+def _typed_quant_input(x: fx.Pointer, row: fx.Int32, column: fx.Int32,
+                       hidden: fx.Constexpr[int]):
+    # The fixed T8192/H7168 input fits below 2**32 bytes.
+    # Zero-extend the uniform byte offset into the SGPR base;
+    # only the small within-row column enters GVS VADDR.
+    row_bytes = fx.Uint32(comm.wave_uniform_i32(row)) * (hidden * 2)
+    base = fx.Int64(buf_base_i64(x)) + fx.Int64(row_bytes)
+    ptype = fx.PointerType.get(fx.BFloat16.ir_type, fx.AddressSpace.Global, 16)
+    pointer = fx.inttoptr(ptype, base) + column
+    return fx.generic_load(pointer, count=8, nontemporal=True)
+
+
 def build_tiled_quant_preshuffle(*, tokens, hidden, threads=256, tile_h=1024, unroll=False, swizzle_lds=False, packed_amax=False, input_prefetch=0, tile_rows=16, raw_scale=False, data_cpol=False, input_tdm=False, scale_xor=False, q_vector=False, output_tdm=False, wave_input=False, input_fragment_h=0, input_fragment_buffers=1, input_reuse_wave_rows=False, branchless_scale=False, dispatch_system_stores=False, apre_scale_cpol=0, dispatch_store_cpol=0, reset_ready_chunks=0):
     """Use a small LDS transpose to coalesce the additional shared-APRE stores."""
     if not isinstance(reset_ready_chunks, int) or not 0 <= reset_ready_chunks <= threads:
@@ -285,7 +328,8 @@ def build_tiled_quant_preshuffle(*, tokens, hidden, threads=256, tile_h=1024, un
         and dispatch_store_cpol == 24 and apre_scale_cpol == 0)
 
     ready_tag = f"_resetready{reset_ready_chunks}" if reset_ready_chunks else ""
-    @flyc.kernel(name=f"uniq_quant_shared_preshuffle_lds_h{tile_h}_m{tile_rows}p{input_prefetch}_tdmin{int(input_tdm)}" + ready_tag,
+    quant_profile = "uc374_typed_gvs_nt" if defer_scale_output else "uc368_constoffset_scalefirst"
+    @flyc.kernel(name=f"uniq_quant_{quant_profile}_h{tile_h}_m{tile_rows}p{input_prefetch}_tdmin{int(input_tdm)}" + ready_tag,
                  known_block_size=(threads, 1, 1))
     def kernel(x: fx.Pointer, q: fx.Pointer, scales: fx.Pointer,
                shared_q: fx.Pointer, shared_scales: fx.Pointer, dispatch_ready: fx.Pointer):
@@ -383,8 +427,14 @@ def build_tiled_quant_preshuffle(*, tokens, hidden, threads=256, tile_h=1024, un
                             fx.slice(input_units, (input_offset, None)), fragment)
                         fragments.append(fragment.load())
                     else:
-                        fragments.append(load(xb, row * hidden + h_tile * tile_h + within,
-                                              fx.BFloat16, 8, cache_modifier=22 if data_cpol else 0))
+                        # Only the accepted T8192/H7168 geometry uses the
+                        # uniform u32 row base and typed NT GVS loads.
+                        if const_expr(defer_scale_output):
+                            fragments.append(_typed_quant_input(x, row,
+                                h_tile * tile_h + within, hidden))
+                        else:
+                            fragments.append(load(xb, row * hidden + h_tile * tile_h + within,
+                                                  fx.BFloat16, 8, cache_modifier=22 if data_cpol else 0))
                 if const_expr(defer_scale_output):
                     output_exponents = []
                     for part in range_constexpr(max(input_prefetch, 1)):
@@ -522,6 +572,15 @@ def build_tiled_quant_preshuffle(*, tokens, hidden, threads=256, tile_h=1024, un
                     scale_value = fx.Int32(sp.ptr[scale_column * tile_rows + scale_row])
                     scale_offset = (m_group * tile_rows + scale_row) * (hidden // 128) + h_tile * (tile_h // 128) + scale_column
                     store(sb, scale_offset, scale_value, cache_modifier=dispatch_cpol)
+        for part in range_constexpr((scale_words + threads - 1) // threads):
+            word_index = part * threads + tid
+            if word_index < scale_words:
+                k128, within_row = word_index // tile_rows, word_index % tile_rows
+                row = m_group * tile_rows + within_row
+                offset = ((row // 128 * (hidden // 128)
+                           + h_tile * (tile_h // 128) + k128) * 128
+                          + row % 128)
+                store(asc, offset, fx.Int32(sp.ptr[word_index]), cache_modifier=apre_scale_cpol)
         if const_expr(output_tdm):
             if const_expr(swizzle_lds):
                 raise ValueError("Tensor output requires the linear APRE LDS buffer")
@@ -544,26 +603,22 @@ def build_tiled_quant_preshuffle(*, tokens, hidden, threads=256, tile_h=1024, un
             fx.copy(out_atom, tensor_s[None, 0], tensor_g[None, 0])
             fx.rocdl.s_wait_tensorcnt(0)
         else:
-            for part in range_constexpr((payload_words // 4 + threads - 1) // threads):
-                unit = part * threads + tid
-                if unit < payload_words // 4:
-                    fragment = fx.make_rmem_tensor(4, fx.Int32)
-                    logical = unit * 4
-                    if const_expr(swizzle_lds):
-                        logical = logical ^ (((logical >> 6) & 7) << 2)
-                    fx.copy(shared_copy, fx.slice(lds_units, (logical, None)), fragment)
-                    m16, inner = unit // (tile_h // 32 * 16), unit % (tile_h // 32 * 16)
-                    store(aq, apre_base + m16 * (hidden // 32) * 16 * 4 + inner * 4,
-                          fragment.load(), fx.Int32, 4, cache_modifier=23 if data_cpol else 0)
-        for part in range_constexpr((scale_words + threads - 1) // threads):
-            word_index = part * threads + tid
-            if word_index < scale_words:
-                k128, within_row = word_index // tile_rows, word_index % tile_rows
-                row = m_group * tile_rows + within_row
-                offset = ((row // 128 * (hidden // 128)
-                           + h_tile * (tile_h // 128) + k128) * 128
-                          + row % 128)
-                store(asc, offset, fx.Int32(sp.ptr[word_index]), cache_modifier=apre_scale_cpol)
+            if const_expr(tokens == 8192 and hidden == 7168 and threads == 512 and tile_h == 3584 and tile_rows == 16 and swizzle_lds):
+                _store_quant_apre_async(qp.ptr, shared_q, apre_base, payload_words // 4, threads, 1)
+            else:
+                for part in range_constexpr((payload_words // 4 + threads - 1) // threads):
+                    unit = part * threads + tid
+                    if unit < payload_words // 4:
+                        fragment = fx.make_rmem_tensor(4, fx.Int32)
+                        logical = unit * 4
+                        if const_expr(swizzle_lds):
+                            logical = logical ^ (((logical >> 6) & 7) << 2)
+                        fx.copy(shared_copy, fx.slice(lds_units, (logical, None)), fragment)
+                        m16, inner = unit // (tile_h // 32 * 16), unit % (tile_h // 32 * 16)
+                        store(aq, apre_base + m16 * (hidden // 32) * 16 * 4 + inner * 4,
+                              fragment.load(), fx.Int32, 4, cache_modifier=23 if data_cpol else 0)
+        if const_expr(tokens == 8192 and hidden == 7168 and threads == 512 and tile_h == 3584 and tile_rows == 16 and swizzle_lds and not output_tdm):
+            fx.rocdl.s_wait_asynccnt(0)
 
     if reset_ready_chunks:
         @flyc.jit

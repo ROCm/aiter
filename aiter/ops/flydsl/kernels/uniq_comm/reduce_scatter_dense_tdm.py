@@ -7,9 +7,21 @@ import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
 from flydsl.expr import const_expr, range_constexpr
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm
-from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load as load, ptr_buf_tensor as view
+from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, buf_copy_load as load, ptr_buf_tensor as view
 from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter_direct_tdm import _ordered_add
 from aiter.ops.flydsl.kernels.uniq_comm.combine_routed import _mix_first_bf16
+
+
+@flyc.jit
+def _load_gvs_source(grouped: fx.Pointer, mapped: fx.Int32, column: fx.Int32,
+                       hidden: fx.Constexpr[int]):
+    # Typed generic loads let LLVM model LOADcnt retirement. Force only the
+    # source row uniform; columns retain their exact per-lane eight-BF16 ABI.
+    # CDNA5 ISA 10.5 permits SGPR base plus u32 VADDR byte offset (GVS).
+    base=fx.Int64(buf_base_i64(grouped))+fx.Int64(comm.wave_uniform_i32(mapped))*(hidden*2)
+    ptype=fx.PointerType.get(fx.BFloat16.ir_type,fx.AddressSpace.Global,16)
+    pointer=fx.inttoptr(ptype,base)+column
+    return fx.generic_load(pointer,count=8,nontemporal=True)
 
 
 def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
@@ -38,7 +50,7 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
         data: fx.Array[fx.BFloat16, pitch * ring_stages * task_buffers]
         live: fx.Array[fx.Int32, tile_m]
 
-    @flyc.kernel(name=f"uniq_reduce_uc342_cohort16_m{tile_m}h{chunk_h}hw{h_waves}g{group_parts}r{ring_stages}_p{task_buffers}_row{int(row_only)}",
+    @flyc.kernel(name=f"uniq_reduce_uc371_typed_gvs_nt_ilp_m{tile_m}h{chunk_h}hw{h_waves}g{group_parts}r{ring_stages}_p{task_buffers}_row{int(row_only)}",
                  known_block_size=(threads,1,1))
     def kernel(grouped: fx.Pointer, routes: fx.Pointer, arena: fx.Int64,
                counters: fx.Pointer, dev_comm: fx.Int64, sdma_epoch: fx.Pointer):
@@ -68,12 +80,16 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
             origin = task_id % world
             first_row = origin * tokens + task_id // world * tile_m
             row = first_row + wave_m
+            # Each wave checks both adjacent rows in one ballot. This avoids
+            # another LDS metadata exchange before deciding on the paired copy.
             mapped_lane = fx.Int32(-1)
-            if lane < route_k:
-                mapped_lane = fx.Int32(load(route_map, row * route_k + lane))
-            live_mask = fx.Int32(fx.rocdl.ballot(fx.Int32.ir_type, mapped_lane >= 0))
+            if lane < tile_m * route_k:
+                mapped_lane = fx.Int32(load(route_map, first_row * route_k + lane))
+            all_live_mask = fx.Int32(fx.rocdl.ballot(fx.Int32.ir_type, mapped_lane >= 0))
+            live_mask = (all_live_mask >> (wave_m * route_k)) & ((1 << route_k) - 1)
             live_count = comm.wave_uniform_i32(fx.Int32(fx.ctpop(live_mask)))
-            whole_live = fx.Int32(0) != 0
+            whole_live = comm.wave_uniform_i32(all_live_mask & ((1 << route_k) - 1)) != 0
+            whole_live = whole_live & (comm.wave_uniform_i32((all_live_mask >> route_k) & ((1 << route_k) - 1)) != 0)
             if const_expr(not row_only):
                 # Only one producer writes the row flag, even when H has several waves.
                 if (wave_h_index == 0) & (lane == 0):
@@ -90,10 +106,10 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
                 fx.make_layout((tokens,hidden),(hidden,1)))
             box = data_storage.view(fx.make_layout((tile,ring_stages * task_buffers),((chunk_h,1),pitch)))
             whole_atom, whole_coordinates = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                fx.rocdl.TensorStore(cache_modifier=25),plane,
+                fx.rocdl.TensorStore(cache_modifier=31),plane,
                 fx.make_layout(tile,(chunk_h,1)),tile,num_warps=1)
             row_atom, row_coordinates = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                fx.rocdl.TensorStore(cache_modifier=25),plane,
+                fx.rocdl.TensorStore(cache_modifier=31),plane,
                 fx.make_layout(tile,(chunk_h,1)),tile,num_warps=tile_m)
             token_tile = task_id // world
             whole_s, whole_g = fx.rocdl.cdna5.tdm_partition(whole_atom,fx.Int32(0),
@@ -114,13 +130,12 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
                                 first_values = [None for _ in range_constexpr(group_parts)]
                                 for live in range_constexpr(variant):
                                     slot = fx.Int32(fx.cttz(remaining))
-                                    mapped = fx.gpu.shuffle_idx(mapped_lane,slot,32)
+                                    mapped = fx.gpu.shuffle_idx(mapped_lane,slot + wave_m * route_k,32)
                                     remaining = remaining & (remaining-fx.Int32(1))
                                     values = []
                                     for part in range_constexpr(group_parts):
                                         within = (part_group*group_parts+part)*256 + lane*8
-                                        values.append(load(source,fx.Int32(mapped)*hidden + h_chunk*chunk_h
-                                            + wave_h_index*wave_h + within,fx.BFloat16,8,cache_modifier=input_cpol))
+                                        values.append(_load_gvs_source(grouped,fx.Int32(mapped),h_chunk*chunk_h + wave_h_index*wave_h + within,hidden))
                                     fx.rocdl.sched_barrier(0)
                                     for part in range_constexpr(group_parts):
                                         if variant == 1:
@@ -137,13 +152,12 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
                             first_values = [None for _ in range_constexpr(group_parts)]
                             for live in range_constexpr(2):
                                 slot = fx.Int32(fx.cttz(remaining))
-                                mapped = fx.gpu.shuffle_idx(mapped_lane,slot,32)
+                                mapped = fx.gpu.shuffle_idx(mapped_lane,slot + wave_m * route_k,32)
                                 remaining = remaining & (remaining-fx.Int32(1))
                                 values = []
                                 for part in range_constexpr(group_parts):
                                     within = (part_group*group_parts+part)*256 + lane*8
-                                    values.append(load(source,fx.Int32(mapped)*hidden + h_chunk*chunk_h
-                                        + wave_h_index*wave_h + within,fx.BFloat16,8,cache_modifier=input_cpol))
+                                    values.append(_load_gvs_source(grouped,fx.Int32(mapped),h_chunk*chunk_h + wave_h_index*wave_h + within,hidden))
                                 for part in range_constexpr(group_parts):
                                     if live == 0:
                                         first_values[part] = values[part]
@@ -152,13 +166,12 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
                                                                       values[part].bitcast(fx.Int32))
                             for _, state in range(fx.Int32(2),live_count,fx.Int32(1),init=[remaining]+totals):
                                 slot = fx.Int32(fx.cttz(state[0]))
-                                mapped = fx.gpu.shuffle_idx(mapped_lane,slot,32)
+                                mapped = fx.gpu.shuffle_idx(mapped_lane,slot + wave_m * route_k,32)
                                 next_state = [state[0] & (state[0]-fx.Int32(1))]
                                 values = []
                                 for part in range_constexpr(group_parts):
                                     within = (part_group*group_parts+part)*256 + lane*8
-                                    values.append(load(source,fx.Int32(mapped)*hidden + h_chunk*chunk_h
-                                        + wave_h_index*wave_h + within,fx.BFloat16,8,cache_modifier=input_cpol))
+                                    values.append(_load_gvs_source(grouped,fx.Int32(mapped),h_chunk*chunk_h + wave_h_index*wave_h + within,hidden))
                                 for part in range_constexpr(group_parts):
                                     next_state.append(_ordered_add(state[part+1],values[part],True))
                                 reduced = yield next_state
@@ -174,8 +187,12 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
                 # All H-wave producers have retired the current row's LDS writes.
                 # Rows are disjoint from every previously issued SYS transfer.
                 if const_expr(row_only):
-                    if (wave_h_index == 0) & (live_count != 0):
-                        fx.copy(row_atom,row_s[None,task_part * ring_stages + h_chunk],row_g[None,h_chunk])
+                    if whole_live:
+                        if wave == 0:
+                            fx.copy(whole_atom,whole_s[None,task_part * ring_stages + h_chunk],whole_g[None,h_chunk])
+                    else:
+                        if (wave_h_index == 0) & (live_count != 0):
+                            fx.copy(row_atom,row_s[None,task_part * ring_stages + h_chunk],row_g[None,h_chunk])
                 else:
                     # TDM ignores EXEC; issuer and live predicates remain scalar.
                     if whole_live:
@@ -192,4 +209,5 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
             counters: fx.Pointer,dev_comm: fx.Int64,sdma_epoch: fx.Pointer,stream: fx.Stream):
         kernel(grouped,routes,arena,counters,dev_comm,sdma_epoch).launch(
             grid=(workers,),block=(threads,),stream=stream)
+    run.compile_hints["llvm_options"]={"amdgpu-sched-strategy":"max-ilp"}
     return run

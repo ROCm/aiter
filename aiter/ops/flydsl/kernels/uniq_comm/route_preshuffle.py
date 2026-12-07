@@ -228,6 +228,7 @@ def _store_apre_async_gvs(output: fx.Pointer, staging: fx.Pointer,
     parts = 16 * vectors // threads
     base = fx.Int64(buf_base_i64(output)) + fx.Int64(destination) * (hidden // 2)
     local_base = fx.Int32(fx.ptrtoint(staging))
+    offset = fx.Uint32(tid * 16)
     for batch in range_constexpr((parts + group - 1) // group):
         operands = [base.ir_value()]
         instructions = []
@@ -237,10 +238,12 @@ def _store_apre_async_gvs(output: fx.Pointer, staging: fx.Pointer,
             column = unit // 16
             word = source_row * payload_dwords + column * 4
             local = local_base + (word + word // 256 * 8) * 4
-            offset = fx.Uint32(unit * 16)
+            # INST_OFFSET also applies to LDS; subtract it from the immutable local address.
+            immediate = (batch * group + item) * threads * 16
+            local = local - immediate
             operands.extend([offset.ir_value(), local.ir_value()])
             instructions.append(
-                f"global_store_async_from_lds_b128 ${1 + item * 2}, ${2 + item * 2}, $0 "
+                f"global_store_async_from_lds_b128 ${1 + item * 2}, ${2 + item * 2}, $0 offset:{immediate} "
                 "th:TH_STORE_NT scope:SCOPE_DEV")
         instructions.append("s_wait_xcnt 0")
         llvm.InlineAsmOp(res=None, operands_=operands,
@@ -978,7 +981,7 @@ def build_route_preshuffle(*, rank, world, tokens, hidden, experts=64, route_k=8
                       and adaptive_workers and experts == 64 and chunks == 128
                       and pack_threads == 256)
 
-    @flyc.kernel(name=f"uniq_route_prefix_preshuffle_q{payload_cpol}s{scale_cpol}_meta{metadata_prefetch}_vec{int(metadata_vector4)}_pad{tdm_pad}_wavescan{int(wave_scan)}",
+    @flyc.kernel(name=f"uniq_route_uc369_constoffset_q{payload_cpol}s{scale_cpol}_meta{metadata_prefetch}_vec{int(metadata_vector4)}_pad{tdm_pad}_wavescan{int(wave_scan)}",
                  known_block_size=(pack_threads, 1, 1))
     def pack_kernel(payload: fx.Pointer, scales: fx.Pointer, weights: fx.Pointer,
                     buckets: fx.Pointer, histogram: fx.Pointer, counts: fx.Pointer,

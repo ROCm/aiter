@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Receive-routed MegaMoE with separate dispatch and shared-expert streams."""
+"""Receive-routed MegaMoE with the accepted single-launch shared/dispatch stage."""
 
 import ctypes
 from dataclasses import dataclass
@@ -82,6 +82,7 @@ class UniqueCommTuning:
     shared_g2_cluster_m: int = 0
     shared_g2_cluster_n: int = 0
     independent_replay: bool = False
+    fused_shared_dispatch: bool = False
     dispatch_sdma_queues: int = 0
     dispatch_workers: int = 0
     dispatch_lane_metadata: bool = False
@@ -108,8 +109,9 @@ class UniqueCommTuning:
     reduce_wave_interleave_origins: bool = False
 
 
-# uc49_best_kernel_merge: keep uc48's independent queues and the best local
-# quant/route kernels; integrate direct M8/H1024 scatter and routed M4/H1792 combine.
+# Keep the accepted local quant/route kernels, direct scatter and routed combine.
+# S292/D268 replaces the two masked shared/dispatch queues with one complete
+# fused launch. Dataclass field defaults retain the recorded unfused controls.
 # Keep dataclass field defaults unchanged so recorded controls stay replayable.
 # uc93_task5_finite_tasks4096: one WG per accepted M8 scatter task.
 DEFAULT_TUNING = UniqueCommTuning(
@@ -131,6 +133,7 @@ DEFAULT_TUNING = UniqueCommTuning(
     shared_cluster_m=2, shared_cluster_n=4,
     shared_g2_cluster_m=1, shared_g2_cluster_n=1,
     independent_replay=True, dispatch_sdma_queues=4,
+    fused_shared_dispatch=True,
 )
 
 
@@ -237,7 +240,7 @@ class _MaskedStream:
 
 
 class UniqueCommMoE:
-    """Quant -> unique dispatch || shared FFN -> route -> copied G1/G2
+    """Quant -> shared/dispatch -> route -> copied G1/G2
     -> weighted-BF16 reduce + scatter -> final combine.
 
     Dispatch IDs use E65 per rank: E64 routed followed by the origin-local
@@ -249,6 +252,14 @@ class UniqueCommMoE:
         self.geometry = geometry
         self.tuning = DEFAULT_TUNING if tuning is None else tuning
         g, tune = geometry, self.tuning
+        if tune.fused_shared_dispatch and not (
+                tune.quant_shared_pack and tune.quant_shared_wave_resident
+                and tune.dispatch_sdma_queues == tune.reduce_sdma_queues == 4
+                and tune.reduce_direct_tdm and tune.boundary_rendezvous
+                and not tune.shared_no_preshuffle
+                and (g.world_size, g.max_tokens_per_rank, g.model_dim, g.inter_dim)
+                == (4, 8192, 7168, 2048)):
+            raise ValueError("Fused shared/dispatch requires the accepted S292/D268 EP4 profile")
         if tune.reduce_sdma_completion_in_combine and (
                 not tune.reduce_sdma_queues or not tune.boundary_rendezvous or not tune.partial_bf16):
             raise ValueError("Implicit scatter completion requires dense SDMA and boundary rendezvous")
@@ -324,10 +335,10 @@ class UniqueCommMoE:
         # Evenly interleave each role across the CU numbering; MI450 Programming
         # Guide §2.1.13 recommends equal CU counts per SE/XCC.
         shared_mask, dispatch_mask = role_cu_masks(cu_count, tune.shared_cus)
-        self._shared = _MaskedStream(shared_mask, self.device)
-        self._dispatch = _MaskedStream(dispatch_mask, self.device)
-        self.shared_event = torch.cuda.Event()
-        self.dispatch_event = torch.cuda.Event()
+        self._shared = None if tune.fused_shared_dispatch else _MaskedStream(shared_mask, self.device)
+        self._dispatch = None if tune.fused_shared_dispatch else _MaskedStream(dispatch_mask, self.device)
+        self.shared_event = None if tune.fused_shared_dispatch else torch.cuda.Event()
+        self.dispatch_event = None if tune.fused_shared_dispatch else torch.cuda.Event()
         self.kernels = build_kernels(
             rank=g.rank, world=g.world_size, tokens=self.tokens, hidden=self.hidden,
             experts=self.experts, route_k=self.route_k, capacity=self.capacity,
@@ -418,10 +429,14 @@ class UniqueCommMoE:
         self.dispatch_ready_storage = None
         self.dispatch_ready_reset = False
         self.dispatch_ready_chunks = 0
+        self.fused_dispatch_state = None
         if tune.dispatch_sdma_queues:
-            chunk, stage_rows = 1024, 128
+            chunk, stage_rows = (512, 64) if tune.fused_shared_dispatch else (1024, 128)
             self.dispatch_ready_chunks = (self.tokens + chunk - 1) // chunk
-            count = self.dispatch_ready_chunks + (self.tokens + stage_rows - 1) // stage_rows
+            # S292/D268 uses only the first sixteen counters. Retain all sixty-four
+            # reserved words without resetting them in quant or either fused role.
+            reserved = 64 if tune.fused_shared_dispatch else (self.tokens + stage_rows - 1) // stage_rows
+            count = self.dispatch_ready_chunks + reserved
             self.dispatch_ready_storage = torch.zeros(count, dtype=torch.int64, device=self.device)
             # Quant clears only the dense chunk counters on every replay.
             # Other profiles retain the monotonic metadata-ready protocol.
@@ -429,16 +444,29 @@ class UniqueCommMoE:
                 tune.quant_shared_pack and tune.quant_shared_wave_resident
                 and tune.dispatch_sdma_queues == 4 and tune.reduce_direct_tdm
                 and (g.world_size, self.tokens, self.hidden) == (4, 8192, 7168))
-            self.kernels["dispatch"] = build_sdma_dispatch(rank=g.rank, world=g.world_size,
-                tokens=self.tokens, hidden=self.hidden, experts=self.experts, route_k=self.route_k,
-                offsets=layout.offsets, chunk_rows=chunk, queues=4, threads=512, stage_rows=stage_rows,
-                copy_payload=False, boundary_ready=not self.dispatch_ready_reset,
-                dense_chunks=True, warp_comm=True,
-                payload_published=True, scales_published=True, metadata_vector=1,
-                # Direct TDM scatter never increments the shared SDMA epoch.
-                # Dispatch therefore owns one complete signal phase per replay.
-                paired_signal_phases=not tune.reduce_direct_tdm,
-                ready_reset_each_dispatch=self.dispatch_ready_reset)
+            if tune.fused_shared_dispatch:
+                from aiter.ops.flydsl.kernels.uniq_comm.shared_dispatch import (
+                    build_shared128_fused,
+                )
+                self.fused_dispatch_state = torch.zeros(2, dtype=torch.int64, device=self.device)
+                self.kernels["shared_dispatch"] = build_shared128_fused(
+                    rank=g.rank, world=g.world_size, tokens=self.tokens, hidden=self.hidden,
+                    inter=self.inter, experts=self.experts, route_k=self.route_k,
+                    offsets=layout.offsets, mode="sdma_uc48")
+                self.kernels.pop("dispatch", None)
+                logger.info("unique-comm shared/dispatch: S292/D268 one queue, one launch, "
+                            "shared_wg=128 dispatch_wg=128 C512/M64 ready_reset_bytes=128")
+            else:
+                self.kernels["dispatch"] = build_sdma_dispatch(rank=g.rank, world=g.world_size,
+                    tokens=self.tokens, hidden=self.hidden, experts=self.experts, route_k=self.route_k,
+                    offsets=layout.offsets, chunk_rows=chunk, queues=4, threads=512, stage_rows=stage_rows,
+                    copy_payload=False, boundary_ready=not self.dispatch_ready_reset,
+                    dense_chunks=True, warp_comm=True,
+                    payload_published=True, scales_published=True, metadata_vector=1,
+                    # Direct TDM scatter never increments the shared SDMA epoch.
+                    # Dispatch therefore owns one complete signal phase per replay.
+                    paired_signal_phases=not tune.reduce_direct_tdm,
+                    ready_reset_each_dispatch=self.dispatch_ready_reset)
             if self.dispatch_ready_reset:
                 self.kernels.pop("dispatch_ready", None)
             else:
@@ -497,9 +525,12 @@ class UniqueCommMoE:
                     tune.route_wave_scan)
 
         self._weight_key = None
-        logger.info("unique-comm: dispatch=%s CU shared=%s CU; recv rows=%s "
-                    "grouped capacity=%s; copied routed M256/C4x4; partial=%s",
-                    cu_count - tune.shared_cus, tune.shared_cus, rows, self.capacity,
+        assignment = ("fused shared=128 WG dispatch=128 WG, one unmasked queue"
+                      if tune.fused_shared_dispatch else
+                      f"masked dispatch={cu_count - tune.shared_cus} CU shared={tune.shared_cus} CU")
+        logger.info("unique-comm: %s; recv rows=%s grouped capacity=%s; "
+                    "copied routed M256/C4x4; partial=%s",
+                    assignment, rows, self.capacity,
                     "bf16" if tune.partial_bf16 else "fp32")
         logger.info("unique-comm config: route_chunk=%s route_workers=%s adaptive=%s coalesced=%s "
                     "quant_shared_h=%s dispatch_threads=%s dispatch_workers=%s "
@@ -508,7 +539,8 @@ class UniqueCommMoE:
                     tune.route_chunk, tune.route_pack_workers, tune.route_adaptive_workers,
                     tune.route_coalesced_input,
                     tune.quant_shared_tile_h if tune.quant_shared_pack else 0,
-                    tune.dispatch_threads, tune.dispatch_workers,
+                    128 if tune.fused_shared_dispatch else tune.dispatch_threads,
+                    128 if tune.fused_shared_dispatch else tune.dispatch_workers,
                     tune.reduce_tdm_m, tune.reduce_ring_h,
                     "oob" if tune.reduce_mask_oob_routes else "sparse" if tune.reduce_sparse_routes else "original",
                     tune.reduce_late_tensor_wait,
@@ -610,6 +642,14 @@ class UniqueCommMoE:
         w = self._weights(w1, w2, w1_scale, w2_scale)
         main = torch.cuda.current_stream(self.device)
         self._quantize(x)
+        if self.tuning.fused_shared_dispatch:
+            self._shared_dispatch_inputs(ids, weights, w)
+            self._route_inputs()
+            self._gemm(1, False, w)
+            self._gemm(2, False, w)
+            self._reduce_and_scatter()
+            self._final_combine(ids)
+            return self.output
         self._shared.stream.wait_stream(main)
         self._dispatch.stream.wait_stream(main)
         with torch.cuda.stream(self._shared.stream):
@@ -643,14 +683,51 @@ class UniqueCommMoE:
                           ptr_arg(self._sdma.epoch))
         _run_compiled(self.kernels["dispatch"], *arguments, current_stream_arg())
 
+    def _shared_dispatch_inputs(self, ids, weights, w):
+        """Quant and this complete fused stage share the caller's unmasked queue."""
+        arguments = (
+            # Scale words are recast to Int32 inside the copied GEMM body.
+            # Keep their natural alignment in PointerJitArg instead of erasing
+            # it through the default byte-pointer ABI.
+            ptr_arg(self.shared_a1), ptr_arg(self.shared_s1, fx.Int32),
+            ptr_arg(w[0][1]), ptr_arg(w[2][1], fx.Int32),
+            ptr_arg(self.shared_a2), ptr_arg(self.shared_s2, fx.Int32),
+            ptr_arg(w[1][1]), ptr_arg(w[3][1], fx.Int32),
+            ptr_arg(self.shared_out, fx.BFloat16), ptr_arg(self.shared_ends, fx.Int32),
+            ptr_arg(self.q), ptr_arg(self.qs), ptr_arg(ids, fx.Int32), ptr_arg(weights, fx.Float32),
+            self.arena.handle, ptr_arg(self.counters, fx.Int64), ptr_arg(self.fused_dispatch_state, fx.Int64),
+            ptr_arg(self.dispatch_ready_storage, fx.Int64), self._sdma.dev_comm.ptr,
+            ptr_arg(self._sdma.epoch, fx.Int64),
+            current_stream_arg(),
+        )
+        _run_compiled(self.kernels["shared_dispatch"], *arguments)
+
     def capture_independent_layer(self, x, weights, ids, *, w1, w2, w1_scale, w2_scale,
                                   input_transform=None, output_transform=None):
-        """Capture five stage graphs; no enclosing HIP graph merges their queues."""
+        """Capture complete fused stages or the recorded independent-queue control."""
         if not self.tuning.independent_replay or torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Independent queue capture must run outside another graph")
         w = self._weights(w1, w2, w1_scale, w2_scale)
         main = torch.cuda.Stream(device=self.device)
         main.wait_stream(torch.cuda.current_stream(self.device))
+        if self.tuning.fused_shared_dispatch:
+            graphs = [torch.cuda.CUDAGraph() for _ in range(4)]
+            with torch.cuda.graph(graphs[0], stream=main):
+                normalized = x if input_transform is None else input_transform(x)
+                self._quantize(normalized)
+            with torch.cuda.graph(graphs[1], stream=main):
+                self._shared_dispatch_inputs(ids, weights, w)
+            with torch.cuda.graph(graphs[2], stream=main):
+                self._route_inputs()
+                self._gemm(1, False, w)
+                self._gemm(2, False, w)
+                self._reduce_and_scatter()
+            with torch.cuda.graph(graphs[3], stream=main):
+                self._final_combine(ids)
+                output = self.output if output_transform is None else output_transform(x, self.output)
+            return dict(graphs=graphs, capture_stream=main, input=x,
+                        normalized=normalized, output=output, weights=w,
+                        fused_shared_dispatch=True)
         graphs = [torch.cuda.CUDAGraph() for _ in range(5)]
         with torch.cuda.graph(graphs[0], stream=main):
             normalized = x if input_transform is None else input_transform(x)
@@ -675,12 +752,16 @@ class UniqueCommMoE:
                     normalized=normalized, output=output, weights=w)
 
     def make_independent_replay(self, layers):
-        from aiter.ops.flydsl.uniq_native import NativeReplayChain
-        replay = NativeReplayChain(torch.cuda.current_stream(self.device), self._shared,
-                                   self._dispatch, layers)
+        from aiter.ops.flydsl.uniq_native import NativeFusedReplayChain, NativeReplayChain
+        if self.tuning.fused_shared_dispatch:
+            replay = NativeFusedReplayChain(torch.cuda.current_stream(self.device), layers)
+        else:
+            replay = NativeReplayChain(torch.cuda.current_stream(self.device), self._shared,
+                                       self._dispatch, layers)
         self._replay_chains.append(replay)
-        logger.info("unique-comm replay: independent masked queues; shared=64 dispatch=192 graphs=%s",
-                    len(layers) * 5)
+        logger.info("unique-comm replay: fused_shared_dispatch=%s graphs=%s",
+                    self.tuning.fused_shared_dispatch,
+                    len(layers) * (4 if self.tuning.fused_shared_dispatch else 5))
         return replay
 
     def _reduce_and_scatter(self):
@@ -733,8 +814,10 @@ class UniqueCommMoE:
         for replay in self._replay_chains:
             replay.close()
         self._replay_chains.clear()
-        self._shared.close()
-        self._dispatch.close()
+        if self._shared is not None:
+            self._shared.close()
+        if self._dispatch is not None:
+            self._dispatch.close()
         if self._sdma is not None:
             self._sdma.close()
         self.arena.close()

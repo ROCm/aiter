@@ -817,7 +817,7 @@ def test_origin_quant(tokens, hidden, configs):
 
 @benchmark()
 def test_origin_quant_ready_reset(tokens, hidden, configs):
-    """Time the accepted dual-layout quant including its 64-byte ready reset."""
+    """Time dual-layout quant and the exact ready prefix used by its dispatch."""
     from op_tests.uniq_gpu_timing import timed_native_group
 
     if (tokens, hidden) != (8192, 7168):
@@ -835,14 +835,23 @@ def test_origin_quant_ready_reset(tokens, hidden, configs):
     for name, shape in (("q", (tokens, hidden // 2)), ("s", (tokens, hidden // 32)),
                         ("apre", (tokens * hidden // 2,)), ("apre_s", (tokens * hidden // 32,))):
         storage[name], out[name] = guarded(shape, torch.uint8, device)
-    storage["ready"], ready = guarded((72,), torch.int64, device)
-    ready.fill_(0x13579)
+    default_chunks = 16 if DEFAULT_TUNING.fused_shared_dispatch else 8
     options = _quant_shared_options(DEFAULT_TUNING, tokens=tokens, hidden=hidden)
-    selected = select_candidates({"legacy": 0, "reset": 8}, configs)
+    candidates = {"legacy": (build_quant_preshuffle, {}, 0),
+                  "reset": (build_quant_preshuffle, {}, default_chunks)}
+    # Isolated tuning entries can inject a factory while retaining this
+    # independent reference, canaries and per-replay ready reset regression.
+    candidates.update(globals().get("_QUANT_READY_RESET_CASES", {}))
+    selected = select_candidates(candidates, configs)
+    ready_entries = max(default_chunks, *(item[2] for item in selected.values()))
+    storage["ready"], ready = guarded((ready_entries + 64,), torch.int64, device)
+    ready.fill_(0x13579)
     callbacks = {}
-    for name, chunks in selected.items():
-        exe = build_quant_preshuffle(tokens=tokens, hidden=hidden,
-                                    reset_ready_chunks=chunks, **options)
+    for name, (factory, overrides, chunks) in selected.items():
+        probe_chunks = chunks or default_chunks
+        launch_options = dict(options, **overrides)
+        exe = factory(tokens=tokens, hidden=hidden,
+                      reset_ready_chunks=chunks, **launch_options)
         arguments = tuple(ptr_arg(out[key]) for key in ("q", "s", "apre", "apre_s"))
         if chunks:
             arguments += (ptr_arg(ready),)
@@ -853,12 +862,13 @@ def test_origin_quant_ready_reset(tokens, hidden, configs):
 
         callbacks[name] = run
         for initial in (8, 16, 123):
-            ready[:8].fill_(initial)
+            ready.fill_(0x13579)
+            ready[:probe_chunks].fill_(initial)
             run()
             torch.cuda.synchronize()
-            expected = torch.zeros_like(ready[:8]) if chunks else torch.full_like(ready[:8], initial)
-            assert torch.equal(ready[:8], expected), f"{name}: ready prefix"
-            assert torch.all(ready[8:] == 0x13579).item(), f"{name}: reserved ready entries"
+            expected = torch.zeros_like(ready[:probe_chunks]) if chunks else torch.full_like(ready[:probe_chunks], initial)
+            assert torch.equal(ready[:probe_chunks], expected), f"{name}: ready prefix"
+            assert torch.all(ready[probe_chunks:] == 0x13579).item(), f"{name}: reserved ready entries"
             for field in out:
                 exact(reference[field].flatten(), out[field].flatten(), f"{name}: {field}")
             check_canaries(storage)
@@ -867,29 +877,39 @@ def test_origin_quant_ready_reset(tokens, hidden, configs):
         with torch.cuda.graph(graph):
             run()
         for initial in (8, 16, 123):
-            ready[:8].fill_(initial)
+            ready.fill_(0x13579)
+            ready[:probe_chunks].fill_(initial)
             graph.replay()
             torch.cuda.synchronize()
-            expected = torch.zeros_like(ready[:8]) if chunks else torch.full_like(ready[:8], initial)
-            assert torch.equal(ready[:8], expected), f"{name}: replay ready prefix"
-            assert torch.all(ready[8:] == 0x13579).item(), f"{name}: replay reserved entries"
+            expected = torch.zeros_like(ready[:probe_chunks]) if chunks else torch.full_like(ready[:probe_chunks], initial)
+            assert torch.equal(ready[:probe_chunks], expected), f"{name}: replay ready prefix"
+            assert torch.all(ready[probe_chunks:] == 0x13579).item(), f"{name}: replay reserved entries"
         graph.reset()
 
     # The regression above poisons before each replay. Timing contains only
     # the quant kernel, including all of its ready stores in the reset variant.
     measurements = timed_native_group(callbacks)
-    ret = {"gfx": get_gfx_runtime(), "ready_reset_bytes": 64, "reserved_entries": 64}
+    ret = {"gfx": get_gfx_runtime(), "ready_reset_bytes": max(item[2] for item in selected.values()) * 8,
+           "reserved_entries": 64}
     for name, (_, duration) in measurements.items():
+        chunks = selected[name][2]
+        probe_chunks = chunks or default_chunks
+        # Re-poison outside timing when historical overrides clear different
+        # prefix lengths while sharing this guarded allocation.
+        ready.fill_(0x13579)
+        ready[:probe_chunks].fill_(123)
         callbacks[name]()
         torch.cuda.synchronize()
-        if name == "reset":
-            assert torch.count_nonzero(ready[:8]).item() == 0
-        assert torch.all(ready[8:] == 0x13579).item()
+        if chunks:
+            assert torch.count_nonzero(ready[:chunks]).item() == 0
+        else:
+            assert torch.all(ready[:probe_chunks] == 123).item()
+        assert torch.all(ready[probe_chunks:] == 0x13579).item()
         for field in out:
             exact(reference[field].flatten(), out[field].flatten(), f"{name}: captured {field}")
         check_canaries(storage)
         add_metrics(ret, name, duration, 0, tokens * hidden * (2 + 2 * (0.5 + 1 / 32))
-                    + (64 if name == "reset" else 0), 0)
+                    + (selected[name][2] * 8), 0)
     return ret
 
 
