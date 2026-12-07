@@ -17,8 +17,6 @@ from aiter.ops.triton.gemm.basic.gemm_a8w8_blockscale import (
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
-torch.set_default_device("cuda")
-
 SUPPORTED_GFX = ["gfx1250"]
 SCALE_BLOCK_N = 128
 SCALE_BLOCK_K = 128
@@ -60,16 +58,22 @@ DEFAULT_CONFIGS = [
 
 
 def pad_rows(t):
-    wide = torch.empty((t.shape[0], 2 * t.shape[1]), dtype=t.dtype)
+    wide = torch.empty((t.shape[0], 2 * t.shape[1]), dtype=t.dtype, device=t.device)
     wide[:, : t.shape[1]] = t
     return wide[:, : t.shape[1]]
 
 
 def generate_inputs(m, n, k, layout="dense"):
-    x = (torch.rand((m, k)) / 10).to(dtypes.fp8)
-    w = (torch.rand((n, k)) / 10).to(dtypes.fp8)
-    x_scale = torch.rand((m, -(-k // SCALE_BLOCK_K)))
-    w_scale = torch.rand((-(-n // SCALE_BLOCK_N), -(-k // SCALE_BLOCK_K)))
+    x = (torch.rand((m, k), dtype=torch.float32, device="cuda") / 10).to(dtypes.fp8)
+    w = (torch.rand((n, k), dtype=torch.float32, device="cuda") / 10).to(dtypes.fp8)
+    x_scale = torch.rand(
+        (m, -(-k // SCALE_BLOCK_K)), dtype=torch.float32, device="cuda"
+    )
+    w_scale = torch.rand(
+        (-(-n // SCALE_BLOCK_N), -(-k // SCALE_BLOCK_K)),
+        dtype=torch.float32,
+        device="cuda",
+    )
     if layout == "padded":
         x, x_scale = pad_rows(x), pad_rows(x_scale)
     return x, w, x_scale, w_scale
@@ -159,7 +163,7 @@ def test_gemm_a8w8_blockscale_config(
     x, w, x_scale, w_scale = generate_inputs(m, n, k)
     ref = run_torch(x, w, x_scale, w_scale, dtype)
     w_fly = shuffle_weight_gfx1250(w)
-    parent = torch.full((m + tile_m, n + tile_n), SENTINEL, dtype=dtype)
+    parent = torch.full((m + tile_m, n + tile_n), SENTINEL, dtype=dtype, device="cuda")
     y = parent[:m, :n]
     cfg = {
         "y": y,
