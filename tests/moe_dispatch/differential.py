@@ -191,6 +191,7 @@ _LEGACY_2STAGE = {
     "CK 2-stage a16w4": ("fused_moe.ck_moe_stage1",),
     "CK 2-stage g1u0": ("fused_moe.ck_moe_stage1",),
     "ASM stage 1 + CK stage 2 g1u0": ("fused_moe.asm_stage1",),
+    "FlyDSL per_Token fp8 untuned default": ("fused_moe._flydsl_stage1_wrapper",),
     "FlyDSL 2-stage, interleaved gate/up": ("fused_moe._flydsl_stage1_wrapper",),
     "CK-Tile or CK 2-stage, interleaved gate/up": (_CKTILE, "fused_moe.ck_moe_stage1"),
     # A bypassed tuned row turns the MXMOE fallback off (AITER_BYPASS_TUNE_CONFIG).

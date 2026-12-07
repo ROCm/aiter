@@ -114,25 +114,32 @@ RANKING = (
             Region(when(fmoe_1stage=False), legacy=CK_G1U0),
         ],
     ),
-    # get_2stage_cfgs without a tuned row, per-token fp8 weights: a gfx942 SiLU it
-    # clamps where CK's clamping stage 1 cannot runs the default FlyDSL whole graph
-    # (`clamped_silu and not ck_can_clamp_silu`, with that branch's conditions); keys in
-    # fused_moe_1stage_dict run 1-stage ASM `fmoe` when `token > 16 or inter_dim % 128`;
-    # everything else takes the CK branch (fp8 weights, empty kernelName1), as does a
-    # clamped SiLU, which the 1-stage kernels do not apply. A Swiglu clamp other than
-    # 7.0 goes to the whole graph, as in fp8_per_tensor.
+    # The gfx942 whole graph takes SiLU clamps CK cannot apply. On gfx950
+    # with 256 CUs, hand the untuned per-token FP8 FlyDSL pair back to legacy.
+    # Otherwise use 1-stage ASM for its keys when token > 16 or inter_dim % 128,
+    # CK for the remaining calls and the whole graph for non-default Swiglu clamps.
     Entry(
         "fp8_per_token",
         match(quant_type=QuantType.per_Token, w1_dtype=FP8),
         regions=[
             Region(when(flydsl_clamps_by_default=True), prefer=[WHOLE_GRAPH]),
             Region(
-                when(flydsl_clamps_by_default=False, swiglu_other_clamp=True),
+                when(flydsl_clamps_by_default=False, pt_fp8_flydsl_default=True),
+                legacy="FlyDSL per_Token fp8 untuned default",
+                untuned_only=True,
+            ),
+            Region(
+                when(
+                    flydsl_clamps_by_default=False,
+                    pt_fp8_flydsl_default=False,
+                    swiglu_other_clamp=True,
+                ),
                 prefer=[WHOLE_GRAPH],
             ),
             Region(
                 when(
                     flydsl_clamps_by_default=False,
+                    pt_fp8_flydsl_default=False,
                     fmoe_1stage=True,
                     m__gt=16,
                     swiglu_other_clamp=False,
@@ -142,6 +149,7 @@ RANKING = (
             Region(
                 when(
                     flydsl_clamps_by_default=False,
+                    pt_fp8_flydsl_default=False,
                     fmoe_1stage=True,
                     m__le=16,
                     inter_dim_128=False,
