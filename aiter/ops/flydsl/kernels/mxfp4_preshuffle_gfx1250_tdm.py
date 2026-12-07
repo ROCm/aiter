@@ -850,6 +850,8 @@ def build_gemm_a8w4_tdm_task(
     _g1opt += "_c27rawsteadyb4" if s1f_pinned_prefill and (K, n_experts, num_buffers) == (7168, 65, 4) else ""
     _g1opt += "_g2Mgroup64" if fixed_n_ep and (static_n, K, n_experts, ep_slot_stride_bytes, ep_destination_stride, persistent_workers) == (7168, 2048, 65, 14336, 8192 * 9, 4096) else ""
     _g1opt += "_g2publishwm1" if ep_publish_one_row else ""
+    c47_target_g2 = bool(enable_ep_scatter and explicit_vgpr_partition and a_preshuffled and a_is_fp4 and not stage1_act and not ep_quant_bits and (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, static_n, K, n_experts, ep_world_size, ep_slot_stride_bytes, ep_destination_stride, persistent_workers) == (256, 256, 256, 2, 2, 4, 7168, 2048, 65, 4, 14336, 8192 * 9, 4096))
+    _g1opt += "_c47g2WindowKernel" if c47_target_g2 else ""
     _early_timeout = "_et0" if not tdm_early_timeout else ""
     _kwaves = f"_kw{k_waves}" if k_waves > 1 else ""
     _malign = f"_ma{m_align}" if m_align else ""
@@ -894,6 +896,8 @@ def build_gemm_a8w4_tdm_task(
         f32_situ_linear_beta: fx.Float32,
         task_id: task_index_type,
         schedule_rows: task_index_type,
+        cached_ep_base: fx.Int64 = 0,
+        cached_ep_stride: fx.Int64 = 0,
     ):
         A_KROW = K // A_PACK
         Kp16 = (K // 2) * 16
@@ -1224,7 +1228,14 @@ def build_gemm_a8w4_tdm_task(
             # from extending the final compute-to-scatter critical path.
             import mori.cco.device.flydsl as _cco
 
-            ep_win = _cco.Window(fx.Int64(ep_arena_handle))
+            # The persistent caller supplies immutable numeric values.
+            if const_expr(c47_target_g2):
+                _ep_lsa0 = cached_ep_base
+                _ep_lsa1 = cached_ep_base + cached_ep_stride
+            else:
+                ep_win = _cco.Window(fx.Int64(ep_arena_handle))
+                _ep_lsa0 = fx.Int64(ep_win.lsa_ptr(fx.Int32(0), 0))
+                _ep_lsa1 = fx.Int64(ep_win.lsa_ptr(fx.Int32(1), 0))
             _rm_i32 = fx.recast_iter(fx.Int32, arg_ep_row_map)
             _rm_addr = fx.Int64(fx.ptrtoint(_rm_i32))
             # get_iter is otherwise pure, so LLVM sinks its kernarg pointer load
@@ -1240,8 +1251,6 @@ def build_gemm_a8w4_tdm_task(
                 has_side_effects=True,
                 is_align_stack=False,
             )
-            _ep_lsa0 = fx.Int64(ep_win.lsa_ptr(fx.Int32(0), 0))
-            _ep_lsa1 = fx.Int64(ep_win.lsa_ptr(fx.Int32(1), 0))
         b_outer_row = eb64 * B_BATCH_ROWS + blk_n64 // 16
         a_off0 = blk_m64 * A_GROW
         b_off0 = b_outer_row * Kp16
@@ -3880,6 +3889,7 @@ def build_gemm_a8w4_tdm_task(
         "prologue_stages": _pro_stages,
         "c_ep_off": C_EP_OFF,
         "c_q_off": C_Q_OFF,
+        "cached_ep_bases": c47_target_g2,
     }
     return gemm_task, block, _kname, cluster_m, layout
 
@@ -4009,6 +4019,8 @@ def launch_gemm_a8w4_tdm(
         explicit_vgpr_partition=explicit_vgpr_partition,
     )
 
+    cache_ep_before_loop = layout.get("cached_ep_bases", False)
+
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     def kernel(
         arg_c: fx.Pointer,
@@ -4026,6 +4038,17 @@ def launch_gemm_a8w4_tdm(
         f32_situ_beta: fx.Float32,
         f32_situ_linear_beta: fx.Float32,
     ):
+        # Window geometry is fixed for every replay of this arena.
+        # Keep the object outside loop state; only Int64 values cross.
+        if const_expr(cache_ep_before_loop):
+            import mori.cco.device.flydsl as _cached_cco
+            cached_window = _cached_cco.CachedWindow(fx.Int64(ep_arena_handle))
+            cached_ep_base = cached_window.base
+            cached_ep_stride = cached_window.stride
+        else:
+            cached_ep_base = fx.Int64(0)
+            cached_ep_stride = fx.Int64(0)
+
         def run_task(task_id, rows):
             # i32_m remains the allocation capacity: the scale buffer's
             # descriptor must include the padding in its shuffled layout.
@@ -4046,6 +4069,8 @@ def launch_gemm_a8w4_tdm(
                 f32_situ_linear_beta,
                 task_id,
                 rows,
+                cached_ep_base,
+                cached_ep_stride,
             )
 
         if const_expr(persistent_workers > 0):
