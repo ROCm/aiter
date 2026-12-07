@@ -214,4 +214,13 @@ def test_unsupported():
     assert not il.supported(1152, 5120)  # 4.5 columns
     assert not il.supported(4096, 8320)  # 65 k-blocks
     assert il.supported(1280, 2560) and il.supported(2560, 640)
+    assert not il.supported(1280, 640)  # split column, 5 k-blocks
     assert not il.readable(384, 128) and not il.readable(256, 64)
+
+
+@pytest.mark.parametrize("ka", [1, 2, 3, 5, 6])
+@pytest.mark.parametrize("nc", range(1, 33))
+def test_supported_shapes_balance(nc, ka):
+    N, K = nc * il.UNIT_N, ka * il.UNIT_K
+    if il.supported(N, K):
+        il.Layout(2 * il.SC_PER_GRAN, N, K)

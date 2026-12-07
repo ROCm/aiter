@@ -633,15 +633,19 @@ class _Stage1Fusion:
         tdm_as_in_prologue=0,
         iod_loc=0,
     ):
-        from .s1f_stage1 import make_s1f_stage1
+        from .s1f_stage1 import make_s1f_stage1, s1f_domain_queues_fit
 
         producers, block_runs = self._variant(tokens)
+        # The domain queues hand each IOD domain half the n-tiles; with an odd
+        # count a placed W1 is still read placed, in the global order.
+        inter = self.d.config.geometry.inter_dim
+        loc_q = iod_loc if s1f_domain_queues_fit(inter, _S1F_TILE_N) else 0
         xcc_queues = _s1f_xcc_queues(tile_m)
-        loc_static = _s1f_loc_static(tile_m, tokens, xcc_queues) if iod_loc else 0
-        if iod_loc and not loc_static:
-            xcc_queues = _s1f_xcc_queues(tile_m, iod_loc)
+        loc_static = _s1f_loc_static(tile_m, tokens, xcc_queues) if loc_q else 0
+        if loc_q and not loc_static:
+            xcc_queues = _s1f_xcc_queues(tile_m, loc_q)
         loc_queues = (
-            int(loc_static or _s1f_loc_queues(tile_m, xcc_queues)) if iod_loc else 0
+            int(loc_static or _s1f_loc_queues(tile_m, xcc_queues)) if loc_q else 0
         )
         key = (
             tile_m,

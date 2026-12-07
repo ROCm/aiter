@@ -44,6 +44,7 @@ a tile's addresses follow from one entry per column and no page phases.
 """
 
 import logging
+import weakref
 
 import numpy as np
 import torch
@@ -67,14 +68,24 @@ GROUP = 4
 # run (lo, hi), of the domain-1 run (lo, hi), scale bits of each run, 6 spare.
 ENTRY = 16
 
-# Placed weight address -> (phase table, weight, scale, N, K).
-# Holding the tensors keeps their addresses, the key, from being reused.
+# Placed weight address -> (phase table, scale, N, K). The entry keeps the
+# placed scale alive while the weight's storage lives, and is dropped when
+# that storage is freed, before its address can be reused.
 _PLACED = {}
+
+
+def _drop(key, entry) -> None:
+    if _PLACED.get(key) is entry:
+        del _PLACED[key]
 
 
 def supported(N, K) -> bool:
     """Whether a weight of N x K per expert has a placed layout."""
-    return N % UNIT_N == 0 and K % UNIT_K == 0 and K // UNIT_K <= 64
+    if not (N % UNIT_N == 0 and K % UNIT_K == 0 and K // UNIT_K <= 64):
+        return False
+    # A split column's k-blocks alternate domains: an odd count of them leaves
+    # the domains a unit apart per expert.
+    return (K // UNIT_K) % 2 == 0 or not (column_domains(N // UNIT_N) < 0).any()
 
 
 def fits(E, N, K) -> bool:
@@ -371,9 +382,9 @@ def _place(w, w_scales, E, N, K):
 def mode() -> int:
     """1 on gfx1250 (place the MoE weights at load time and run the
     domain-parity persistent schedule on the IOD-local B), 0 elsewhere."""
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return 1 if get_gfx() == "gfx1250" else 0
+    return 1 if get_gfx_runtime() == "gfx1250" else 0
 
 
 def place(weight: torch.Tensor, scale: torch.Tensor, experts_cnt=None) -> bool:
@@ -435,7 +446,10 @@ def place(weight: torch.Tensor, scale: torch.Tensor, experts_cnt=None) -> bool:
                 u.numel() * u.element_size(),
             )
             t.data = u
-    _PLACED[weight.data_ptr()] = (tab, use[0], use[1], N, K)
+    key = weight.data_ptr()
+    entry = (tab, use[1], N, K)
+    _PLACED[key] = entry
+    weakref.finalize(use[0].untyped_storage(), _drop, key, entry)
     return True
 
 
@@ -452,15 +466,19 @@ def lookup(w, w_scales, N, K, tile_n, tile_k):
     hit = _PLACED.get(w.data_ptr())
     if hit is None:
         return None, 0, 0
-    tab, _, scale, pn, pk = hit
-    if (
-        scale.data_ptr() != w_scales.data_ptr()
-        or (pn, pk) != (N, K)
-        or not readable(tile_n, tile_k)
-    ):
+    tab, scale, pn, pk = hit
+    why = None
+    if scale.data_ptr() != w_scales.data_ptr():
+        why = "the scale tensor is not the one placed with it"
+    elif (pn, pk) != (N, K):
+        why = f"it is placed for N={pn} K={pk}, not N={N} K={K}"
+    elif not readable(tile_n, tile_k):
+        why = f"a {tile_n}x{tile_k} tile does not read 256 x 128 units"
+    elif N % tile_n:
+        why = f"tile_n {tile_n} does not divide N={N}"
+    if why:
         raise ValueError(
-            f"[iod_locality] weight {tuple(w.shape)} is IOD-placed for N={pn} "
-            f"K={pk}; a N={N} K={K} {tile_n}x{tile_k} GEMM (or a different "
-            "scale tensor) cannot read it"
+            f"[iod_locality] weight {tuple(w.shape)} is IOD-placed and this "
+            f"GEMM cannot read it: {why}"
         )
     return tab, 1, GROUP

@@ -4,8 +4,10 @@
 64 KiB aligned: it is moved to an aligned copy the caller's tensor is rebound
 to, and left untouched when placement fails."""
 
+import gc
 import importlib.util
 import sys
+import weakref
 from pathlib import Path
 
 import pytest
@@ -91,6 +93,49 @@ def test_misaligned_weight_is_realigned_and_rebound(iod):
     assert w.data_ptr() % 65536 == 0 and s.data_ptr() == s_ptr
     assert torch.equal(w, w_bytes)
     assert iod.is_placed(w)
+
+
+def test_lookup_rejects_partial_n_tiles(iod):
+    E, N, K = 8, 1280, 2560
+    w = _misaligned(E * N * K // 2, 0, shape=(E, N, K // 2))
+    s = _misaligned(E * N // 32 * K, 0, shape=(E, N // 32, K))
+    assert iod.place(w, s, E)
+    assert iod.lookup(w, s, N, K, 256, 256)[1] == 1
+    with pytest.raises(ValueError):
+        iod.lookup(w, s, N, K, 512, 256)
+
+
+def test_registry_entry_lives_with_the_storages(iod):
+    E, N, K = 4, 4608, 5120
+    w = _misaligned(E * N * K // 2, 0, shape=(E, N, K // 2))
+    s = _misaligned(E * N // 32 * K, 0, shape=(E, N // 32, K))
+    assert iod.place(w, s, E)
+    v = w.view(torch.int8)
+    del w
+    gc.collect()
+    assert iod.is_placed(v)
+    del v
+    gc.collect()
+    assert not iod._PLACED
+
+
+def test_scale_lives_with_the_weight(iod):
+    E, N, K = 4, 4608, 5120
+    w = _misaligned(E * N * K // 2, 0, shape=(E, N, K // 2))
+    s = _misaligned(E * N // 32 * K, 0, shape=(E, N // 32, K))
+    assert iod.place(w, s, E)
+    s_view = s.view(torch.uint8)
+    storage = weakref.ref(s.untyped_storage())
+    del s
+    gc.collect()
+    assert storage() is not None
+    assert iod.lookup(w, s_view, N, K, 256, 256)[1] == 1
+    del s_view
+    gc.collect()
+    assert storage() is not None and iod.is_placed(w)
+    del w
+    gc.collect()
+    assert not iod._PLACED and storage() is None
 
 
 def test_failed_placement_leaves_tensors_untouched(iod):

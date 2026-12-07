@@ -239,6 +239,11 @@ def s1f_block_runs(tokens_per_rank: int) -> int:
     return S1F_BLOCK_RUNS[_tpr_bucket(tokens_per_rank)]
 
 
+def s1f_domain_queues_fit(inter_dim: int, tile_n: int) -> bool:
+    """Whether GEMM1's n-tiles split evenly between the two IOD domain queues."""
+    return (2 * int(inter_dim) // tile_n) % 2 == 0
+
+
 def _now():
     """Constant-rate device clock (``s_sendmsg_rtn_b64 REALTIME``), i64 ticks."""
     return fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.readsteadycounter", [], [], []))
@@ -666,9 +671,10 @@ def make_s1f_stage1(
     # holds its n-tiles in the order of iod_locality.domain_tile. With
     # loc_queues and without xcc_queues, one queue per domain.
     LOC_GROUP = int(iod_loc) or 1
-    assert not LOC or (
-        tile_n == 256 and NT % 2 == 0
-    ), "iod_loc needs 256-column n-tiles, NT/2 per domain"
+    assert not LOC or tile_n == 256, "iod_loc needs 256-column n-tiles"
+    assert not LOCQ or s1f_domain_queues_fit(
+        inter_dim, tile_n
+    ), "loc_queues needs NT/2 n-tiles per domain"
     if NT > _ITEM_N_MASK + 1:
         raise ValueError(
             f"an item code packs the n-tile in {_ITEM_N_BITS} bits, got {NT} n-tiles"
