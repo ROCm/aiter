@@ -20,7 +20,7 @@ from chip_info import add_runtime_arch_variant, get_gfx, get_gfx_list, get_gfx_r
 # CK stage1 activation op values. swiglu (OAI swiglu_oai) maps to CK act value 3;
 # gelutanh (gelu_tanh_and_mul) maps to CK act value 4; value 2 is intentionally
 # skipped (reserved for a future activation variant).
-ACT_OP_MAP = {"gelu": 0, "silu": 1, "swiglu": 3, "gelutanh": 4}
+ACT_OP_MAP = {"gelu": 0, "silu": 1, "swiglu": 3, "gelutanh": 4, "relu2": 5}
 ACT_OP_NAME = {v: k for k, v in ACT_OP_MAP.items()}
 
 
