@@ -5,6 +5,7 @@ from functools import cache, lru_cache, partial
 from typing import Any
 
 import torch
+from flydsl.utils import env
 
 import aiter
 from aiter import ActivationType, QuantType
@@ -597,10 +598,12 @@ def _unit_weights(weights: torch.Tensor):
     Gate/Up has applied the routing weights. The buffers have power-of-two
     sizes and are never freed, so a captured graph's address stays valid."""
     size = max(4096, 1 << (weights.numel() - 1).bit_length())
-    if torch.cuda.is_current_stream_capturing():
+    if env.compile.compile_only or torch.cuda.is_current_stream_capturing():
         # A fill issued while capturing runs only when the graph replays, so a
         # buffer first built here would reach eager calls unfilled. The graph
-        # gets its own, filled on every replay.
+        # gets its own, filled on every replay. Under COMPILE_ONLY the buffer
+        # may be an AOT dry run's fake tensor, which has no memory: it is
+        # neither kept nor taken from the kept ones.
         return torch.ones(size, dtype=torch.float32, device=weights.device)
     return _ones(size, weights.device)
 
@@ -623,11 +626,23 @@ def _quant_per_tensor(
     return xq, amax[:1]
 
 
-@cache
-def _sort_workspace_bytes(batch, experts, topk, device_index):
+def _device_sort_workspace_bytes(batch, experts, topk, device_index):
     return aiter.moe_sorting_opus_get_workspace_size(
         batch, experts, topk, 0, device_index
     )
+
+
+_kept_sort_workspace_bytes = cache(_device_sort_workspace_bytes)
+
+
+def _sort_workspace_bytes(batch, experts, topk, device_index):
+    """The Opus sort's workspace size for the device, asked once per shape.
+    An AOT dry run answers this query itself (it launches no sort), so under
+    COMPILE_ONLY the size is neither kept nor read from what a real call kept:
+    a kept dry-run answer would leave a real sort without its workspace."""
+    if env.compile.compile_only:
+        return _device_sort_workspace_bytes(batch, experts, topk, device_index)
+    return _kept_sort_workspace_bytes(batch, experts, topk, device_index)
 
 
 def _sort_block_scale(

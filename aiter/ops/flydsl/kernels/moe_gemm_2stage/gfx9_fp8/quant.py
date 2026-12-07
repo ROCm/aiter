@@ -12,6 +12,7 @@ import torch
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.utils.arith import _to_raw as _raw
+from flydsl.utils import env
 
 from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
 from aiter.ops.flydsl.aot_launch import bind_aot
@@ -30,16 +31,21 @@ _WORKGROUP_BYTES = 8192
 _ABSMAX_LOADS = 8
 
 
-@functools.lru_cache(maxsize=64)
-def _max_workgroups(device: torch.device) -> int:
+def _device_workgroups(device: torch.device) -> int:
     return 8 * torch.cuda.get_device_properties(device).multi_processor_count
+
+
+_max_workgroups = functools.lru_cache(maxsize=64)(_device_workgroups)
 
 
 def absmax_workgroups(x: torch.Tensor) -> int:
     """Workgroups ``flydsl_absmax`` and ``flydsl_quant_per_tensor`` run for x:
     their ``Amax`` argument holds one f32 more than this."""
     num_bytes = x.numel() * x.element_size()
-    return min(max(-(-num_bytes // _WORKGROUP_BYTES), 1), _max_workgroups(x.device))
+    # An AOT dry run stands in for another device under the same torch.device:
+    # its CU count is neither kept nor read from what a real launch kept.
+    limit = _device_workgroups if env.compile.compile_only else _max_workgroups
+    return min(max(-(-num_bytes // _WORKGROUP_BYTES), 1), limit(x.device))
 
 
 def _wave_reduce_max(x, wave_size=64):
