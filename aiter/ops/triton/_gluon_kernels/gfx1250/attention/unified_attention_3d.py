@@ -1925,6 +1925,10 @@ class AttentionProgram:
             )
             output_buffers += (o_smem,)
             o_smem.store(part.reshape([BQ, cfg.NUM_QUERIES_PER_KV, PIECE]))
+            # With one warp, Triton puts only a wave barrier here and the TDM store can read LDS
+            # before the ds_stores complete (triton-lang/triton#13047). This barrier adds s_wait_dscnt.
+            if gl.num_warps() == 1:
+                gl.barrier()
             gl.amd.gfx1250.tdm.async_store(o_desc, [0, 0, n], o_smem)
         # Keep sources disjoint until kernel exit drains outstanding TDM stores.
         for i in gl.static_range(len(output_buffers)):
