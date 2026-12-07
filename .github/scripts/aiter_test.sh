@@ -10,9 +10,20 @@ export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 # byte for byte with the cached object, so an input missing from a cache key
 # fails here rather than loading a stale kernel in production. A failure to
 # load an entry also fails. A launch with no prebuilt entry builds it (a failed
-# build fails too), so a test shape the wheel's prebuild did not cover is not
+# build fails too), so a test shape nothing built before its launch is not
 # re-traced here.
+#
+# The wheel prebuilds the MoE tables only. The FlyDSL kernels of a tuned GEMM
+# shape are built here, on the runner's device, the first time a test looks
+# the shape up (aiter/ops/flydsl/aot_warm_up.py; on unless
+# AITER_FLYDSL_AOT_WARM_UP=0, which this script must not set): the launch
+# that follows loads those entries from disk, and so re-traces and compares
+# them like any other.
 export AITER_FLYDSL_AOT_CACHE="${AITER_FLYDSL_AOT_CACHE:-verify}"
+if [[ "${AITER_FLYDSL_AOT_WARM_UP:-}" == "0" ]]; then
+    echo "::warning::AITER_FLYDSL_AOT_WARM_UP=0: tuned GEMM shapes are not warmed up," \
+        "every FlyDSL GEMM kernel is built at its first launch"
+fi
 
 # Avoid per-invocation hipcc native arch probing (can timeout under heavy JIT
 # parallelism) by resolving the current GPU arch once for this job.
@@ -50,7 +61,6 @@ fi
 skip_tests=(
     "op_tests/multigpu_tests/bench_mega_moe_v2.py"
     "op_tests/multigpu_tests/bench_attention_a2a.py"
-    "op_tests/multigpu_tests/test_mega_moe_tp.py"
     "op_tests/multigpu_tests/test_megamoe_internode.py"
     "op_tests/multigpu_tests/test_wide_ep_moe.py"
     "op_tests/multigpu_tests/test_dispatch_combine.py"
@@ -61,6 +71,8 @@ skip_tests=(
     # torchrun CLI test with a required --check {draft,tables} argument; run manually, e.g.
     # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check draft
     "op_tests/multigpu_tests/test_mega_moe_v41.py"
+    # benchmark CLI with required --capture DIR --out FILE (captured M3.1 routing); run manually
+    "op_tests/multigpu_tests/bench_mega_moe_m31.py"
     "op_tests/multigpu_tests/test_fused_ar_rms.py"
     "op_tests/multigpu_tests/triton_test/test_reduce_scatter_all_gather.py"
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
@@ -180,8 +192,10 @@ for file in "${sharded_files[@]}"; do
             ;;
         op_tests/multigpu_tests/test_mega_moe_tp.py)
             {
-                echo "Running MegaMoE TP (MiniMax-M3, GLM-5) on 4 GPUs when supported"
+                echo "Running MegaMoE TP (MiniMax-M3, GLM-5) on 4, then 8 GPUs when supported"
             } | tee -a latest_test.log
+            # TP4: the big-M batches. TP8: the small-batch engine's ag_rs cases at 8 ranks
+            # (the fused tail after prepare() exists there only).
             test_cmd=(
                 timeout 60m
                 bash -c '
@@ -194,8 +208,15 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: requires 4 gfx950 GPUs, got $ngpu x $arch"
                         exit 0
                     fi
-                    exec torchrun --standalone --nproc_per_node=4 "$test_file" \
+                    torchrun --standalone --nproc_per_node=4 "$test_file" \
                         --models m3 glm5 --tokens 256 512 1024 2048
+                    if [[ "$ngpu" -lt 8 ]]; then
+                        echo "Skipping the TP8 pass of $test_file: $ngpu GPUs"
+                        exit 0
+                    fi
+                    exec torchrun --standalone --nproc_per_node=8 "$test_file" \
+                        --models m3 glm5 --modes ag_rs --tokens 64 256 --routes random \
+                        --seeds 0
                 '
                 _ "$file"
             )
