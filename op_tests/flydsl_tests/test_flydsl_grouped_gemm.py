@@ -150,6 +150,9 @@ def _torch_moe_ref(
     swiglu_limit: float,
     situ_beta: float,
     situ_linear_beta: float,
+    post_gemm2_rms_weight: torch.Tensor | None = None,
+    post_gemm2_rms_eps: float = 1e-6,
+    post_gemm2_rms_zero_centered: bool = False,
 ) -> torch.Tensor:
     """Two-stage MoE reference reusing ``aiter.fused_moe.torch_moe_stage{1,2}``."""
     if data_format not in ("a4w4", "a8w4"):
@@ -231,6 +234,9 @@ def _torch_moe_ref(
         a2_scale=a2_scale,
         w2_bias=w2_bias,
         doweight=True,
+        post_gemm2_rms_weight=post_gemm2_rms_weight,
+        post_gemm2_rms_eps=post_gemm2_rms_eps,
+        post_gemm2_rms_zero_centered=post_gemm2_rms_zero_centered,
     )
     return out
 
@@ -385,6 +391,9 @@ def _run_grouped_via_fused_moe(
     iters: int = 101,
     data_init: str = "uniform",
     scale_init: str = "auto",
+    post_gemm2_rmsnorm: bool = False,
+    post_gemm2_rms_eps: float = 1e-6,
+    post_gemm2_rms_zero_centered: bool = False,
     num_valid_tokens: int | None = None,
     shared_experts: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, float | None, dict | None]:
@@ -483,6 +492,11 @@ def _run_grouped_via_fused_moe(
         topk_id[real:] = -1
         topk_w[real:] = 0
         num_local_tokens = torch.tensor([real], dtype=torch.int32)
+    # zero-centred vs normal weight
+    post_gemm2_rms_weight = None
+    if post_gemm2_rmsnorm:
+        lo, hi = (-0.5, 0.5) if post_gemm2_rms_zero_centered else (0.5, 1.5)
+        post_gemm2_rms_weight = torch.linspace(lo, hi, model_dim, dtype=torch.bfloat16)
 
     # ---- prep grouped GEMM inputs ----
     # Stage1 weight/scale/bias are rearranged to the physical GUGU layout;
@@ -536,6 +550,9 @@ def _run_grouped_via_fused_moe(
             swiglu_limit=swiglu_limit,
             beta=situ_beta,
             linear_beta=situ_linear_beta,
+            post_gemm2_rms_weight=post_gemm2_rms_weight,
+            post_gemm2_rms_eps=post_gemm2_rms_eps,
+            post_gemm2_rms_zero_centered=post_gemm2_rms_zero_centered,
             num_local_tokens=num_local_tokens,
         )
 
@@ -595,6 +612,9 @@ def _run_grouped_via_fused_moe(
         swiglu_limit=swiglu_limit,
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
+        post_gemm2_rms_weight=post_gemm2_rms_weight,
+        post_gemm2_rms_eps=post_gemm2_rms_eps,
+        post_gemm2_rms_zero_centered=post_gemm2_rms_zero_centered,
     ).to(out.dtype)
     return out, ref, us, kernel_us
 
@@ -636,7 +656,8 @@ def _gemm_work_metrics(
     The byte model counts logical quantized inputs, weights and their E8M0 block
     scales, and the selected GEMM output formats. Weight and scale bytes use an
     active-expert count
-    of min(tokens * routed_topk, routed_experts) plus shared experts.
+    of min(tokens * routed_topk, routed_experts) plus shared experts, capped
+    by ``AITER_MOE_NUM_EXPERT_ACTIVATED`` when that override is set.
     GEMM1 writes MX payload plus scales when activation and requant are fused,
     BF16 gate/up when activation is separate, or BF16 post-activation output
     when only requant is separate. GEMM2 counts its BF16
@@ -652,6 +673,8 @@ def _gemm_work_metrics(
     active_experts = (
         min(tokens * (topk - shared_experts), experts - shared_experts) + shared_experts
     )
+    if AITER_MOE_NUM_EXPERT_ACTIVATED > 0:
+        active_experts = min(active_experts, AITER_MOE_NUM_EXPERT_ACTIVATED)
     if fuse_gemm1_act and fuse_gemm1_requant:
         # Match the MX output allocation, including padded E8M0 scale dwords.
         gemm1_output_bytes = routed_rows * (
@@ -711,9 +734,10 @@ def _rates(
     ],
 )
 def test_shared_expert_byte_accounting(
-    data_format, fuse_act, fuse_requant, gemm1_bytes, gemm2_bytes
+    data_format, fuse_act, fuse_requant, gemm1_bytes, gemm2_bytes, monkeypatch
 ):
     """Two tokens touch 16 routed weights plus one shared weight, not 18."""
+    monkeypatch.setattr(sys.modules[__name__], "AITER_MOE_NUM_EXPERT_ACTIVATED", 0)
     work = _gemm_work_metrics(
         experts=65,
         tokens=2,
@@ -773,7 +797,13 @@ def run_moe(
     seed: int = 0,
     data_init: str = "uniform",
     scale_init: str = "auto",
-    check_aot_cache: bool = True,
+    # Off by default: the unit tests run toy shapes that no tuned table holds,
+    # so run_aot() never builds their kernels (#7536). The CLI passes it
+    # explicitly and keeps the run-only check for its tuned rows.
+    check_aot_cache: bool = False,
+    post_gemm2_rmsnorm: bool = False,
+    post_gemm2_rms_eps: float = 1e-6,
+    post_gemm2_rms_zero_centered: bool = False,
     shared_experts: int = 0,
 ) -> dict:
     """Compare grouped FlyDSL MoE vs a PyTorch fp32 ref. ``bench`` selects the
@@ -817,6 +847,9 @@ def run_moe(
             iters=iters,
             data_init=data_init,
             scale_init=scale_init,
+            post_gemm2_rmsnorm=post_gemm2_rmsnorm,
+            post_gemm2_rms_eps=post_gemm2_rms_eps,
+            post_gemm2_rms_zero_centered=post_gemm2_rms_zero_centered,
         )
     mode = "kernel" if kernel_bench else ("graph" if bench else "eager")
     ld = _logits_diff(out, ref)
@@ -927,6 +960,16 @@ def test_grouped_a4w4_silu_matches_torch_ref():
     )
 
 
+def test_grouped_a4w4_post_gemm2_rmsnorm_matches_torch_ref():
+    run_moe(
+        "a4w4",
+        activation=ActivationType.Silu,
+        model_dim=512,
+        inter_dim=512,
+        post_gemm2_rmsnorm=True,
+    )
+
+
 def test_grouped_a4w4_swiglu_matches_torch_ref():
     run_moe(
         "a4w4",
@@ -984,6 +1027,9 @@ def test_grouped_skips_pad_rows_routed_to_minus_one(data_format, compact, monkey
         return original(*args, **kwargs)
 
     monkeypatch.setattr(moe_kernels, getter, counted)
+    if data_format == "a8w4":
+        # fused_moe takes the a8w4 path on gfx1250 only with this set.
+        monkeypatch.setenv("AITER_FORCE_A8W4", "1")
     if compact:
         # The compact-scale variant otherwise starts at 1024+ tokens.
         monkeypatch.setenv("AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS", "64")
@@ -1035,9 +1081,13 @@ def test_grouped_a4w4_situv2_matches_torch_ref():
     )
 
 
-def test_grouped_a8w4_situv2_matches_torch_ref():
+def test_grouped_a8w4_situv2_matches_torch_ref(monkeypatch):
     # a8w4 takes the fused stage1 quant epilogue (batched activation), which is
     # a separate code path from a4w4's bf16 intermediate (element-wise).
+    # fused_moe takes the a8w4 path on gfx1250 only with AITER_FORCE_A8W4=1.
+    # Without it the kernel quantizes activations to MXFP4 while the reference
+    # uses MXFP8.
+    monkeypatch.setenv("AITER_FORCE_A8W4", "1")
     run_moe(
         "a8w4",
         activation=ActivationType.Situv2,
@@ -1045,6 +1095,41 @@ def test_grouped_a8w4_situv2_matches_torch_ref():
         inter_dim=512,
         tol=VERIFY_TOL_A8W4,
     )
+
+
+@pytest.mark.parametrize("persistent_workers2", [0, 96])
+def test_grouped_a8w4_stage2_finer_tile_skips_alignment_gaps(
+    monkeypatch, persistent_workers2
+):
+    """Stage2 M16 must skip the three padding tiles in each M64 expert slab."""
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+
+    monkeypatch.setattr(sys.modules[__name__], "AITER_MOE_NUM_EXPERT_ACTIVATED", 64)
+    monkeypatch.setenv("AITER_FORCE_A8W4", "1")
+    monkeypatch.setenv("AITER_TDM_TILE_M2", "16")
+    monkeypatch.setenv("AITER_TDM_TILE_N2", "512")
+    monkeypatch.setenv("AITER_TDM_TILE_K2", "128")
+    monkeypatch.setenv("AITER_TDM_M_WARP2", "1")
+    monkeypatch.setenv("AITER_TDM_N_WARP2", "2")
+    monkeypatch.setenv("AITER_TDM_NUM_BUFFERS2", "1")
+    monkeypatch.setenv("AITER_FLYDSL_PERSISTENT_WORKERS2", str(persistent_workers2))
+    grouped._GROUPED_CONFIG_CACHE.clear()
+    grouped._find_grouped_config.cache_clear()
+    try:
+        run_moe(
+            "a8w4",
+            experts=384,
+            tokens=8,
+            topk=8,
+            model_dim=7168,
+            inter_dim=256,
+            activation=ActivationType.Silu,
+            use_bias=False,
+            check_aot_cache=False,
+        )
+    finally:
+        grouped._GROUPED_CONFIG_CACHE.clear()
+        grouped._find_grouped_config.cache_clear()
 
 
 # A 256x256x256 tile pins each A/B prefetch slot to 128 VGPRs. An a4w4 1x4
@@ -1720,6 +1805,15 @@ def main() -> None:
         "load the AOT-precompiled artifact and never JIT-compile, so a cache "
         "miss raises. Pass this flag to allow runtime JIT compilation.",
     )
+    parser.add_argument(
+        "--post-gemm2-rmsnorm",
+        choices=("none", "normal", "zero_centered"),
+        default="none",
+        help="post-GEMM2 RMSNorm rms(bf16(x * w)) on each route, with no gain "
+        "after: normal weight, or zero-centred weight (applies w + 1). "
+        "Default: none",
+    )
+    parser.add_argument("--post-gemm2-rms-eps", type=float, default=1e-6)
     args = parser.parse_args()
     if args.balanced_routing:
         AITER_MOE_EXPERT_BALANCE = True
@@ -1797,6 +1891,9 @@ def main() -> None:
                 seed=args.seed,
                 data_init=data_init,
                 scale_init=scale_init,
+                post_gemm2_rmsnorm=args.post_gemm2_rmsnorm != "none",
+                post_gemm2_rms_eps=args.post_gemm2_rms_eps,
+                post_gemm2_rms_zero_centered=args.post_gemm2_rmsnorm == "zero_centered",
             )
             rows.append(
                 {

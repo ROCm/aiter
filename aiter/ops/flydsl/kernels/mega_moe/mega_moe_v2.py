@@ -28,6 +28,7 @@ from .mega_moe_config import (
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
+    SMALL_M_ONLY_LAYOUTS,
     MegaMoEConfig,
     Stage1Config,
     build_mega_moe_bundle_plan,
@@ -38,6 +39,7 @@ from .mega_moe_config import (
 from .mega_moe_stage1 import stage1_output_nbytes
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
 from .quant import per_1x32_mx_quant
+from .v41_shared_expert import v41_shared_enabled
 from .weights import (
     check_bindable,
     check_forward_inputs,
@@ -92,8 +94,8 @@ class MegaMoEV2:
         self.act = act
         self.situ_beta = float(situ_beta)
         self.situ_linear_beta = float(situ_linear_beta)
-        if self.act not in ("silu", "situv2"):
-            raise ValueError(f"MegaMoEV2 act must be 'silu' or 'situv2', got {self.act!r}")
+        if self.act not in ("silu", "situv2", "swigluoai"):
+            raise ValueError(f"MegaMoEV2 act must be 'silu', 'situv2' or 'swigluoai', got {self.act!r}")
         if self.act == "situv2" and (self.situ_beta <= 0.0 or self.situ_linear_beta <= 0.0):
             raise ValueError("situv2 requires positive situ_beta / situ_linear_beta")
         self._initial_fanout_masks = tuple(int(mask) for mask in fanout_masks)
@@ -101,6 +103,8 @@ class MegaMoEV2:
             raise ValueError("fanout_masks must contain one mask per destination")
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
+        if self.act == "swigluoai" and self.swiglu_limit <= 0:
+            raise ValueError("swigluoai requires a positive swiglu_limit")
         self.dev = torch.device("cuda", rank)
         # routed=True: the caller passes forward(max_tokens=...), so the fused routes this layout supports are
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
@@ -136,6 +140,8 @@ class MegaMoEV2:
                 fused
                 and routed
                 and self.mtpr in LARGE_M_MTPRS
+                and (self.world_size, self.epr, self.model_dim, self.inter_dim)
+                not in SMALL_M_ONLY_LAYOUTS
             ),
         )
         self._active_bundle_entry = None
@@ -222,6 +228,7 @@ class MegaMoEV2:
                     w2_scale=self.w2_scale,
                     max_tok_per_rank=m,
                     swiglu_limit=self.swiglu_limit,
+                    act=self.act,
                     payload_arena=self._payload_arena if m in self._small_m_shared else None,
                     s1_output_arena=self._s1_output_arena,
                     combine_input=self._combine_input if m in self._small_m_shared else None,
@@ -278,6 +285,31 @@ class MegaMoEV2:
                 f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
             )
         return self._bundle_plan.route_for(max_tokens, small_m=small_m)
+
+    def _small_m_runtime(self, capacity):
+        return self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
+
+    def m_tile(self, max_tokens: int | None = None, run_tokens: int | None = None) -> int:
+        """Rows of one expert m-tile (the Stage1 sort_block_m) of the config forward(max_tokens=max_tokens)
+        launches on a rank with ``run_tokens`` rows (default: ``max_tokens``, the call's largest rank, or the
+        instance capacity when both are None).
+
+        The route and its config are selected as forward() selects them: the large-input route by
+        ``max_tokens`` (the same on every rank), the small-input and staged routes by this rank's rows;
+        ``max_tokens=None`` keeps forward()'s staged route. Describes forward() only, not forward_prequant().
+        """
+        max_tokens = None if max_tokens is None else int(max_tokens)
+        if run_tokens is None:
+            run_tokens = self.mtpr if max_tokens is None else max_tokens
+        run_tokens = int(run_tokens)
+        route, capacity = self._route(run_tokens, max_tokens)
+        if route == ROUTE_LARGE_M:
+            config = self._large_m.launch_config(max_tokens)
+        elif route == ROUTE_SMALL_M:
+            config = self._small_m_runtime(capacity).launch_config(run_tokens)
+        else:
+            config = self._staged_entry(run_tokens).config
+        return config.stage1.sort_block_m
 
     def _fused_runtimes(self):
         # Weights are first bound while __init__ is still building the routes.
@@ -835,8 +867,13 @@ class MegaMoEV2:
             out_dtype=self._a_dtype,
         )
 
+    def _staged_entry(self, run_tokens: int):
+        """The staged route's bundle entry for a call with ``run_tokens`` rows on
+        this rank: what `_select_config` launches and `m_tile` reads."""
+        return self._bundle_plan.entry_for_tokens(run_tokens)
+
     def _select_config(self, tokens: int) -> MegaMoEConfig:
-        entry = self._bundle_plan.entry_for_tokens(tokens)
+        entry = self._staged_entry(tokens)
         config = entry.config
         self._active_bundle_entry = entry
         self._active_config = config
@@ -1105,7 +1142,7 @@ class MegaMoEV2:
 
     def forward(
         self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
-        max_tokens=None,
+        max_tokens=None, shared_in=None,
     ):
         """``mask_invalid_slots``: ids may contain -1 (skipped, contributing zero).
         None or False leaves the check off (it costs prefill time); the small-
@@ -1120,12 +1157,58 @@ class MegaMoEV2:
         call. ``slice_output=False`` returns the whole buffer: as many rows as
         the route's capacity (the instance MTPR, or the small-input capacity the
         route took), of which rows past this rank's own are undefined.
+
+        ``shared_in`` (a weights.SharedExpertInput, V4.1-Flash's FP8 shared
+        expert): the output is ``routed + shared``, bit for bit
+        ``routed + shared_in.dense()`` on BF16 tensors. On the V4.1-Flash
+        main-model layouts the small-input kernel computes the shared expert
+        itself, and the large-input route runs its dense launches into the
+        call's output (a new tensor of this rank's rows), to which its combine
+        adds the routed sum; any other call runs ``shared_in.dense()`` and adds
+        it to the combine buffer (``shared_in.used_dense``). AITER_MEGA_SHARED_IN=0
+        takes the dense path everywhere.
         """
         route = self._route(int(x_bf16.shape[0]), max_tokens)
+        if shared_in is not None:
+            return self._forward_shared(
+                route, x_bf16, wts, topk_ids, shared_in, stream=stream, slice_output=slice_output,
+                mask_invalid_slots=mask_invalid_slots, max_tokens=max_tokens,
+            )
         return self._forward_route(
             route, x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output,
             mask_invalid_slots=mask_invalid_slots, max_tokens=max_tokens,
         )
+
+    def _forward_shared(
+        self, route, x_bf16, wts, topk_ids, shared_in, *, stream, slice_output, mask_invalid_slots, max_tokens,
+    ):
+        """forward(shared_in=): the routed call with the shared expert in a kernel where one takes it, else
+        ``shared_in.dense()`` added to the routed rows. Every launch runs on the caller's stream."""
+        rows = int(x_bf16.shape[0])
+        kind, capacity = route
+        launch_stream = torch_stream(stream)
+        # AITER_MEGA_SHARED_IN=0: dense everywhere. Read here only: it selects kernels, never changes one.
+        fused = v41_shared_enabled()
+        with torch.cuda.stream(launch_stream):
+            if fused and kind == ROUTE_SMALL_M:
+                runtime = self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
+                if runtime.shared_in_ready(rows, shared_in):
+                    return runtime.forward(x_bf16, wts, topk_ids, slice_output=slice_output, shared_in=shared_in)
+            elif fused and kind == ROUTE_LARGE_M and slice_output and self._large_m.shared_in_ready(rows, shared_in):
+                return self._large_m.forward(
+                    x_bf16, wts, topk_ids, slice_output=True, max_tokens=max_tokens, shared_in=shared_in
+                )
+            # A rank without rows has no shared rows to add (and a dense launch of none may fail).
+            shared = shared_in.dense() if rows else None
+            out = self._forward_route(
+                route, x_bf16, wts, topk_ids, stream=None, slice_output=slice_output,
+                mask_invalid_slots=mask_invalid_slots, max_tokens=max_tokens,
+            )
+            # In place into the routed rows: the same rounding as ``out + shared``, and the combine buffer's
+            # view as without shared_in.
+            if shared is not None:
+                out[:rows].add_(shared)
+            return out
 
     def _forward_route(
         self, route, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
@@ -1156,8 +1239,7 @@ class MegaMoEV2:
                 x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens
             )
         if route == ROUTE_SMALL_M:
-            runtime = self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
-            return runtime.forward(
+            return self._small_m_runtime(capacity).forward(
                 x_bf16, wts, topk_ids, slice_output=slice_output
             )
         run_tokens = check_forward_inputs(

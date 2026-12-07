@@ -190,9 +190,15 @@ review a launcher, look for each of these.
 
 Two more rules that are not about the key:
 
-- **Only a prebuild writes the cache.** A launch with no entry logs an error
-  and traces on the JIT path. So a launcher no replay under
-  `aiter/aot/flydsl/` covers never hits: add its shapes to a replay.
+- **A launch builds the entry it misses**, so its next process hits, unless
+  a declared source no longer has the contents the process
+  imported (`aiter/ops/flydsl/source_snapshot.py`), was imported again with
+  other contents or before it could be hashed, a declared variable changed
+  since, the cache directory cannot be written, or
+  `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the
+  JIT path, and the cache's first such miss logs a warning saying why. A launcher no replay
+  under `aiter/aot/flydsl/` covers therefore pays one build per shape in the
+  first process to run it: add its shapes to a replay.
 - **A variable is an input of the caches that declare it, and of no other.**
   Setting a variable a kernel's files read (an `AITER_FLYDSL_*` one too) to
   a value the prebuild did not have makes that kernel's entries miss. The
@@ -215,10 +221,11 @@ the conversion.
 
 1. **Build.** Prebuild: run the op's replay (`python -m aiter.aot.flydsl.<op>`)
    or the op once under `COMPILE_ONLY=1`. Expect one `built` line per
-   specialization and no fallback. A launch never builds: without an entry it
-   logs an error (`no prebuilt entry`) and traces on the JIT path.
+   specialization and no fallback. A launch without an entry builds it too
+   (a `built` line); one that may not logs a warning (`no prebuilt entry`,
+   with the cause) and traces on the JIT path.
 2. **Hit.** Run the op on the same directory in a new process. Expect no
-   `built` line and no `no prebuilt entry` error.
+   `built` line and no `no prebuilt entry` warning.
 3. **Verify.** Run it again with `AITER_FLYDSL_AOT_CACHE=verify`: every entry
    loaded from disk is re-traced and byte-compared. A mismatch means the key
    misses an input.
@@ -272,7 +279,7 @@ or `tensor_shim.py`, and after a FlyDSL pin bump.
 | `one launcher bound to keys ... and ...` | Two factories or keys return one launcher object | One factory per launcher; for shared launchers use `bind_aot` at the build |
 | `cannot bind a dict` / `tuple` | The factory returns several launchers | `bind_aot` each launcher where it is built |
 | `... launching through the JIT path` at bind time | A key element the cache cannot store | Convert it to a plain value at the call site |
-| `no prebuilt entry in ...; tracing it on the JIT path` | A launch found no entry: only a prebuild (`COMPILE_ONLY`) builds one | Run the op's replay in `aiter/aot/flydsl`, or add the shape to its list |
+| `no prebuilt entry in ..., and not built here: <why>` | A launch found no entry and did not build it (a source or variable changed since it was imported, a source reloaded or imported before it could be hashed, the cache directory cannot be written, `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`) | Restart the process, make the directory writable, or run the op's replay in `aiter/aot/flydsl` |
 | `changed after this process hashed it` | A declared source was edited while a prebuild ran | Rerun the prebuild |
 | `does not declare [...], which its sources import` | A declared kernel file imports a kernel file missing from the cache's `"sources"` in `aiter/aot/flydsl/sources.py` | Add it to the cache's `"sources"` |
 | `links [...], which it does not declare` | The kernel links bitcode missing from the cache's `"sources"` | Add its path there |
@@ -289,6 +296,12 @@ or `tensor_shim.py`, and after a FlyDSL pin bump.
 - `COMPILE_ONLY` is read for the whole process, so a launch on another thread
   during a preload compiles and does not run. Preload in tuner and prebuild
   workers, not beside inference.
-- Entries are built only by a prebuild: a replay under `aiter/aot/flydsl/`,
-  or the op run once under `COMPILE_ONLY=1`. A launcher no replay covers
-  never hits; add its shapes to a replay when converting it.
+- A launch builds the entry it misses (see above), so a launcher no replay
+  covers pays one build per shape in its first process; add its shapes to a
+  replay under `aiter/aot/flydsl/` when converting it. Unless a build runs
+  that replay (MoE and MegaMoE; `common.AOT_MODULES` is empty by default) or
+  the runtime warms its tuned shapes up at their lookups (GEMM:
+  `common.SHAPE_WARM_UP_MODULES`, with a `warm_up_tuned_shape` hook in every
+  lookup of its tables), list it with the caches it fills in
+  `WARM_UP_MODULES` in `sources.py`, so the first launch that misses an entry
+  runs it for the device.
