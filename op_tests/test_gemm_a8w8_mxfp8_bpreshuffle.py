@@ -7,10 +7,17 @@ back to a default shape list), or the shapes given by -mnk, through
 gemm_a8w8_mxfp8_bpreshuffle and checks it against an fp32 reference.
 
 Both gfx950 and gfx1250 read row-major x_scale [M, K/32]. gfx950 reads
-row-major w_scale [N, K/32]; gfx1250 reads 32x4 shuffled w_scale.
+row-major w_scale [N, K/32]; gfx1250 reads 32x4 shuffled w_scale, as laid out
+by shuffle_mxfp8_bpreshuffle_scale (whose layout test_w_scale_layout checks).
+
+On gfx950 it also runs the 8-wave kernel with preshuffled
+(aiter.ops.shuffle.shuffle_scale, flattened) x/w scales over the shapes given by
+-mnk_preshuffled: the result must equal the row-major-scale result bit for bit,
+rows of a partial 32-row scale group included.
 """
 
 import argparse
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -20,10 +27,11 @@ from aiter import dtypes
 from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
+from aiter.ops import shuffle
 from aiter.ops.gemm_op_a8w8 import _get_mxfp8_bpreshuffle_config
 from aiter.ops.quant import per_group_quant_hip
-from aiter.ops.shuffle import shuffle_mxfp8fp4_scale, shuffle_weight
-from aiter.test_common import benchmark, checkAllclose, perftest
+from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_weight
+from aiter.test_common import benchmark, checkAllclose, perftest, run_perftest
 
 # Shapes for a gfx950 without tuned rows: DeepSeek-V3 dense projections, ragged M included.
 DEFAULT_MNK_GFX950 = [
@@ -31,6 +39,18 @@ DEFAULT_MNK_GFX950 = [
     for n, k in ((2112, 7168), (7168, 2048), (24576, 1536), (7168, 16384))
     for m in (1, 16, 37, 64, 300, 1024, 4096)
 ]
+# MiniMax-M3.1 TP1 qkv, o_proj, shared gate_up / down, and M 1, 17, 37 in one M tile;
+# M % 32 != 0 (and N=6160 for w_scale) leaves rows in a partial 32-row scale group.
+PRESHUFFLED_MNK = [
+    (m, n, k)
+    for n, k in ((9856, 6144), (6144, 8192), (6144, 6144), (6144, 3072))
+    for m in (1000, 3001, 8191, 8192, 16384)
+] + [(1024, 6160, 3072), (1, 6144, 3072), (17, 7168, 2048), (37, 2112, 7168)]
+
+# gfx950, untuned K that 128 does not divide: no mxpsh tile runs it, so the
+# entry falls back to the batched GEMM's heuristic (DeepSeek-V4.1's
+# shared-expert down projection at TP8).
+RAGGED_K_MNK_GFX950 = [(6, 5120, 288), (2048, 5120, 288)]
 
 
 def run_torch(x, x_scale, weight, w_scale, w_block=(128, 128)):
@@ -64,7 +84,7 @@ def test_gemm(m, n, k, dtype=dtypes.bf16):
         xq,
         shuffle_weight(weight, layout=(16, 16)),
         x_scale,
-        shuffle_mxfp8fp4_scale(w_scale) if get_gfx() == "gfx1250" else w_scale,
+        shuffle_mxfp8_bpreshuffle_scale(w_scale),
         dtype,
     )
     err = checkAllclose(ref, out.float(), msg=f"M={m} N={n} K={k}: ")
@@ -78,6 +98,67 @@ def test_gemm(m, n, k, dtype=dtypes.bf16):
         "err": err,
         "kernelName": kernel_name,
     }
+
+
+@benchmark()
+def test_gemm_8wave_preshuffled_scales(m, n, k):
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import flydsl_mxfp8_8wave_gemm
+
+    x = torch.randn(m, k).to(dtypes.fp8)
+    weight = (torch.randn(n, k) * 0.02).to(dtypes.fp8)
+    # A scale per row and 32-K group: a row read with a wrong (or zero) scale shows.
+    x_scale = torch.randint(124, 131, (m, k // 32), dtype=torch.uint8)
+    w_scale = torch.randint(122, 127, (n, k // 32), dtype=torch.uint8)
+    x_scale, w_scale = x_scale.view(dtypes.fp8_e8m0), w_scale.view(dtypes.fp8_e8m0)
+    ref = run_torch(x, x_scale, weight, w_scale, (1, 32))
+    weight = shuffle_weight(weight, layout=(16, 16))
+    candidates = {
+        "row": (x_scale, w_scale),
+        "preshuffled": (
+            shuffle.shuffle_scale(x_scale).view(-1),
+            shuffle.shuffle_scale(w_scale).view(-1),
+        ),
+    }
+    ret, outs = {}, {}
+    for name, (xs, ws) in candidates.items():
+        out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+        outs[name], us = run_perftest(flydsl_mxfp8_8wave_gemm, x, weight, xs, ws, out)
+        err = checkAllclose(ref, outs[name].float(), msg=f"{name} M={m} N={n} K={k}: ")
+        assert err == 0, f"{name} M={m} N={n} K={k}: {err:.2%} off the fp32 reference"
+        ret[f"{name} us"] = round(us, 2)
+        ret[f"{name} TFLOPS"] = round(2 * m * n * k / us / 1e6, 1)
+        ret[f"{name} TB/s"] = round((m * k + n * k + m * n * 2) / us / 1e6, 2)
+        ret[f"{name} err"] = err
+    assert torch.equal(
+        outs["preshuffled"], outs["row"]
+    ), f"M={m} N={n} K={k}: preshuffled scales differ from row-major scales"
+    return ret
+
+
+def test_w_scale_layout(n=64, kb=16):
+    """[N, K/32] e8m0: gfx1250 family at n32k4 offsets, gfx950 unchanged; bad shapes raise."""
+    w_scale = torch.randint(0, 255, (n, kb), dtype=torch.uint8, device="cpu")
+    r = torch.arange(n, device="cpu")[:, None]
+    c = torch.arange(kb, device="cpu")[None, :]
+    n32k4 = (r // 32 * (kb // 4) + c // 4) * 128 + r % 32 * 4 + c % 4
+    for gfx, offset in (
+        ("gfx1250", n32k4),
+        ("gfx1250-strict", n32k4),
+        ("gfx950", None),
+    ):
+        with mock.patch.object(shuffle, "get_gfx_runtime", return_value=gfx):
+            out = shuffle_mxfp8_bpreshuffle_scale(w_scale.view(dtypes.fp8_e8m0))
+            for bad in ((48, 16), (64, 6)) if offset is not None else ():
+                try:
+                    shuffle_mxfp8_bpreshuffle_scale(torch.zeros(bad, device="cpu"))
+                    raise AssertionError(f"{gfx}: [N, K/32]={bad} must be refused")
+                except ValueError:
+                    pass
+        assert out.shape == w_scale.shape and out.dtype == dtypes.fp8_e8m0, gfx
+        flat = out.view(torch.uint8).flatten()
+        got = flat.view(n, kb) if offset is None else flat[offset]
+        assert torch.equal(got, w_scale), f"{gfx}: wrong w_scale layout"
+    aiter.logger.info("shuffle_mxfp8_bpreshuffle_scale layout: OK")
 
 
 def tuned_shapes():
@@ -102,10 +183,27 @@ if __name__ == "__main__":
         help="""M,N,K shapes; default: every tuned shape of this arch.
         e.g.: -mnk 512,7168,16384 1000,65536,1536""",
     )
+    parser.add_argument(
+        "-mnk_preshuffled",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=PRESHUFFLED_MNK,
+        help="""M,N,K shapes of the gfx950 8-wave preshuffled-scale check.
+        e.g.: -mnk_preshuffled 3001,9856,6144""",
+    )
     args = parser.parse_args()
 
+    test_w_scale_layout()
     if get_gfx() not in ("gfx950", "gfx1250"):
         print(f"skip: gfx950 / gfx1250 only, got {get_gfx()}")
     else:
-        df = pd.DataFrame([test_gemm(*mnk) for mnk in args.mnk or tuned_shapes()])
+        shapes = args.mnk or tuned_shapes()
+        if args.mnk is None and get_gfx() == "gfx950":
+            shapes = shapes + RAGGED_K_MNK_GFX950
+        df = pd.DataFrame([test_gemm(*mnk) for mnk in shapes])
         aiter.logger.info(f"gemm_a8w8_mxfp8_bpreshuffle summary:\n{df.to_markdown()}")
+    if get_gfx() == "gfx950":
+        df = pd.DataFrame(
+            [test_gemm_8wave_preshuffled_scales(*mnk) for mnk in args.mnk_preshuffled]
+        )
+        aiter.logger.info(f"8-wave preshuffled scales summary:\n{df.to_markdown()}")
