@@ -588,9 +588,26 @@ def compile_gemm2_a16w4_port(
     KH_TILE_BYTES = TILE_K * 2
 
     _a_bytes = BM * KH_TILE_BYTES
+    # gfx950 bf16 atomic: the epilog stages the f32 acc at the LDS base, after the
+    # barrier that ends the last K tile, so the A tile under it is dead and one
+    # region of the larger size serves both (t128x128x128: 96 -> 64 KB, two
+    # workgroups per CU instead of one). Not for the persistent loop (the next
+    # tile's A store has no barrier after the epilog's reads), the shared-expert
+    # prologue or the bias variant, which keep the separate regions.
+    _acc_over_a = (
+        w_dtype == "bf16"
+        and str(rocm_arch).startswith("gfx950")
+        and not _use_reduce
+        and not reuse_lds
+        and not persist
+        and shared_tile_n is None
+        and not enable_bias
+    )
     if _use_reduce:
         _lds_bytes = max(_a_bytes, BM * TILE_N * 2)
     elif reuse_lds:
+        _lds_bytes = max(_a_bytes, BM * TILE_N * 4)
+    elif _acc_over_a:
         _lds_bytes = max(_a_bytes, BM * TILE_N * 4)
     else:
         _lds_bytes = _a_bytes + BM * TILE_N * 4
