@@ -127,9 +127,9 @@ def test_bf16_and_fp16_without_a_tuned_row_rank_ck_2stage():
     from aiter.moev2.dispatch.resolver import feasible_plans
     from aiter.moev2.migration import a16w16
 
-    # 8192 tokens: more sorted rows per expert than the FlyDSL a16w16 default takes.
+    # gfx942: the FlyDSL a16w16 default is gfx950 with 256 CUs only.
     for p in (
-        _bf16(token=8192),
+        _bf16(token=8192, arch="gfx942"),
         _problem(quant=QuantType.No, w_dtype=dtypes.fp16, out=dtypes.fp16),
     ):
         plans = ranking.rankable(feasible_plans(p, a16w16.SEGMENTS)[0])

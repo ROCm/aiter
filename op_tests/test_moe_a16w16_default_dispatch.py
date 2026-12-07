@@ -737,7 +737,13 @@ def _a16w16_default(monkeypatch, *, gfx="gfx950", cu_num=256, **overrides):
         ((512, 8, 256, 2304, 512), "t16x32x128_kw2", "t16x128x256_atomic", 16),
         ((512, 8, 128, 4096, 512), "t32x64x256", "t32x128x256_atomic", 32),
         ((1024, 8, 128, 4096, 384), "t64x64x128", "t64x128x128_atomic", 64),
-        ((2048, 8, 128, 4096, 384), "t128x128x128_bnt0", "t128x128x128_atomic", 128),
+        (
+            (2048, 8, 128, 4096, 384),
+            "t128x128x128_bnt0_xcd1",
+            "t128x128x128_atomic",
+            128,
+        ),
+        ((8192, 4, 128, 3072, 3072), "t128x128x128_bnt0", "t128x128x128_atomic", 128),
     ],
 )
 def test_a16w16_untuned_tiles_follow_rows_per_expert(shape, stage1, stage2, tile_m):
@@ -752,7 +758,7 @@ def test_a16w16_untuned_tiles_follow_rows_per_expert(shape, stage1, stage2, tile
 
 
 @pytest.mark.parametrize("activation", [ActivationType.Silu, ActivationType.Swiglu])
-@pytest.mark.parametrize("token", [1, 128, 1024])
+@pytest.mark.parametrize("token", [1, 128, 1024, 2048, 16384])
 def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
     metadata = _a16w16_default(monkeypatch, token=token, activation=activation)
     kn1, kn2, tile_m = fused_moe_module._a16w16_untuned_tiles(
@@ -767,10 +773,9 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
 @pytest.mark.parametrize(
     "overrides",
     [
-        # More than 64 sorted rows per expert: CK is faster.
-        {"token": 2048},
-        # tile_m 32 on a problem that launches fewer workgroups than CUs.
+        # tile_m 32 and 128 on problems that launch fewer workgroups than CUs.
         {"token": 256, "model_dim": 1024, "inter_dim": 256, "expert": 16, "topk": 2},
+        {"token": 1024, "model_dim": 1024, "inter_dim": 256, "expert": 16, "topk": 2},
         {"token": 128, "is_ep": True},
         {"token": 128, "has_stage2_scatter": True},
         {"token": 128, "has_num_local_tokens": True},
@@ -784,8 +789,8 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
         {"token": 128, "gate_up_interleave": True},
     ],
     ids=[
-        "rows-per-expert",
         "small-problem",
+        "small-problem-128",
         "ep",
         "scatter",
         "local-tokens",

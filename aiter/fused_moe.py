@@ -2823,10 +2823,6 @@ def _can_reroute_bf16_to_a16wmix(
     return _swiglu_limit_is_active(swiglu_limit) or a16w16_flydsl_default
 
 
-# The untuned a16w16 FlyDSL default applies up to this many sorted rows per expert
-# (token * topk / expert). Above it CK 2-stage is faster on gfx950 even against
-# tuned FlyDSL tiles, so those calls keep CK.
-_A16W16_DEFAULT_MAX_ROWS_PER_EXPERT = 64
 # The CU count the tiles were measured on (the default is gated on it).
 _A16W16_CU = 256
 
@@ -2839,7 +2835,9 @@ def _a16w16_untuned_tiles(token, topk, expert, model_dim, inter_dim):
     run a small N tile with the K-wave split, many rows run larger M and N
     tiles. The stage-1 candidates are tried in order and the first one whose
     tiles divide ``inter_dim`` and ``model_dim`` is taken; ``t{m}x128x128`` fits
-    every shape the a16w16 port accepts. Stage 2 has one N tile (128).
+    every shape the a16w16 port accepts. More than 64 rows per expert run the
+    128-row tile without non-temporal B loads, below a 2048-wide ``inter_dim``
+    with the XCD tile map. Stage 2 has one N tile (128).
     """
     from aiter.ops.flydsl.moe_kernels import (
         flydsl_kernel_name,
@@ -2851,7 +2849,7 @@ def _a16w16_untuned_tiles(token, topk, expert, model_dim, inter_dim):
         tile_m = 16
     elif rows <= 32:
         tile_m = 32
-    elif rows < 128:
+    elif rows <= 64:
         tile_m = 64
     else:
         tile_m = 128
@@ -2873,6 +2871,10 @@ def _a16w16_untuned_tiles(token, topk, expert, model_dim, inter_dim):
         if get_flydsl_kernel_params(name) is not None:
             kn1 = name
             break
+    if tile_m == 128 and inter_dim < 2048:
+        # XCD tile map, where the device registers it (gfx950).
+        if get_flydsl_kernel_params(kn1 + "_xcd1") is not None:
+            kn1 += "_xcd1"
     tile_k2 = 256 if tile_m <= 32 and inter_dim % 256 == 0 else 128
     kn2 = flydsl_kernel_name(2, "bf16", "bf16", "bf16", tile_m, 128, tile_k2, "atomic")
     return kn1, kn2, tile_m
@@ -2900,17 +2902,14 @@ def _a16w16_flydsl_is_default(
     gfx950 with 256 CUs only, where the shape-picked tiles were measured against
     CK. A tuned row, EP masking, stage-2 scatter, a local-token count and
     interleaved gate/up weights keep their route. So does a caller ``block_size_M`` other than the picked
-    ``tile_m`` (the tile sizes moe_sorting), more than
-    ``_A16W16_DEFAULT_MAX_ROWS_PER_EXPERT`` rows per expert, and a problem too
-    small to fill the device with the picked tiles.
+    ``tile_m`` (the tile sizes moe_sorting), and a problem too small to fill the
+    device with the picked tiles.
     """
     if gfx != "gfx950" or cu_num != 256 or has_tuned_row:
         return False
     if is_ep or has_stage2_scatter or has_num_local_tokens:
         return False
     if gate_mode != GateMode.SEPARATED or gate_up_interleave is True:
-        return False
-    if token * topk > _A16W16_DEFAULT_MAX_ROWS_PER_EXPERT * expert:
         return False
     if model_dim % 128 or inter_dim % 128:
         return False
