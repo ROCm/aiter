@@ -6,7 +6,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.standard import _sum_combine
 
-from .topk_prefill import _pick
+from .topk_prefill import _hist_add, _pick
 
 LOG_NB = gl.constexpr(11)  # histogram bins: 2 ** LOG_NB, linear over a key range
 Z_SIGMA = gl.constexpr(
@@ -42,16 +42,14 @@ def _select(k, valid, need, lo, hi, hist, sm, LEVELS: gl.constexpr = 3):
             s = gl.maximum(e - LOG_NB, 0)
             m = valid & (k >= lo) & (k <= hi)
             d = ((k - lo) >> s).to(gl.int32)
-            # entries out of range count in bin NB + lane (never read): no masked branches
-            lane = (
-                gl.arange(0, d.shape[0], layout=d.type.layout)
-                // (d.shape[0] // (32 * gl.num_warps()))
-            ) % 32
-            hist.atomic_scatter_add(
-                gl.full(d.shape, 1, gl.int32, d.type.layout),
-                gl.where(m, d, (1 << LOG_NB) + lane),
-                0,
-            )
+            # a lane's entries in its first entry's bin add with one atomic (wide ties: few same-bin atomics)
+            W: gl.constexpr = gl.num_warps()
+            E: gl.constexpr = d.shape[0] // (32 * W)
+            B2: gl.constexpr = gl.BlockedLayout([1, E], [32, 1], [W, 1], [1, 0])
+            d2 = gl.convert_layout(gl.reshape(d, [32 * W, E]), B2, assert_trivial=True)
+            m2 = gl.convert_layout(gl.reshape(m, [32 * W, E]), B2, assert_trivial=True)
+            c2 = gl.arange(0, E, layout=gl.SliceLayout(0, B2))[None, :]
+            _hist_add(hist, d2, m2, (c2 == 0) & (d2 >= -1))
             b, above, cnt = _pick(sm[0], need, sm[1], sm[2], gl.num_warps())
             need = need - above
             lo = lo + (b.to(gl.uint32) << s)
