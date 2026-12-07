@@ -842,6 +842,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
             BlockTable: fx.Tensor,
             block_table_stride: fx.Int32,
             batch_size: fx.Int32,
+            kv_splits_rt: fx.Int32,
         ):
             ctx = DualwaveFp8KernelContext(
                 traits,
@@ -865,6 +866,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 BlockTable=BlockTable,
                 block_table_stride=block_table_stride,
                 batch_size=batch_size,
+                kv_splits_rt=kv_splits_rt,
             )
             _conventional_bn64_body(ctx)
 
@@ -1106,6 +1108,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
             BlockTable: fx.Tensor,
             block_table_stride: fx.Int32,
             total_q: fx.Int32,
+            kv_splits_rt: fx.Int32,
             stream: fx.Stream = fx.Stream(None),  # noqa: B008  framework idiom
         ):
             passthrough_entries = (
@@ -1146,6 +1149,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 BlockTable,
                 block_table_stride,
                 batch_size,
+                kv_splits_rt,
                 value_attrs={
                     # BN64 fits 3 waves/SIMD (<=168 VGPR, 3 WGs of LDS per CU) at D128. D256 fits 2 (253 VGPR, no
                     # spill) only with K reads paced through QK (op_gemm.qk) and V read per half (_pv_v_halves).
@@ -1154,6 +1158,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
                     "passthrough": passthrough_entries,
                 },
             ).launch(
+                # Grid y is S_cap (NUM_KV_SPLITS); splits >= kv_splits_rt are dead (pipeline.init_tile_bounds).
                 grid=(traits.NUM_HEADS_KV * num_slots, NUM_KV_SPLITS, 1),
                 block=(BLOCK_SIZE, 1, 1),
                 stream=stream,
@@ -1220,6 +1225,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         block_table=None,
         block_table_stride=None,
         total_q=None,
+        kv_splits=None,
         stream=None,
     ):
         """Normalise the launch arguments shared by the run and compile paths."""
@@ -1272,6 +1278,13 @@ def build_flash_attn_dualwave_swp_fp8_module(
                     raise ValueError(
                         "conventional_bn64 requires total_q (query rows, q.shape[0])"
                     )
+                # Runtime split count; defaults to the compile-time S_cap (every split live).
+                if kv_splits is None:
+                    kv_splits = NUM_KV_SPLITS
+                if not 1 <= kv_splits <= NUM_KV_SPLITS:
+                    raise ValueError(
+                        f"kv_splits={kv_splits} must lie in [1, {NUM_KV_SPLITS}] (S_cap)"
+                    )
                 if batch_size + 1 > traits.BATCH_CHUNKS * 64:
                     raise ValueError(
                         f"batch_size={batch_size} needs batch_chunks >= "
@@ -1303,7 +1316,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         if traits.PAGED:
             paged_args = (block_table, block_table_stride)
             if BN64_SCALAR_SOFTMAX:
-                paged_args += (total_q,)
+                paged_args += (total_q, kv_splits)
             args = args[:-1] + paged_args + (args[-1],)
         return args
 

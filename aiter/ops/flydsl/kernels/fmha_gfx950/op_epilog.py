@@ -260,7 +260,8 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
 
         l is the sum of P = exp2(scale * s + nsm), so -nsm (fp8 headroom included) is l's log2 reference and the
         combine's exp2(m_s - m_max) * l_s weights splits on one scale. An empty split leaves l = 0, which the
-        combine skips; its finite -nsm (-3e38) never wins the max.
+        combine skips; its finite -nsm (-3e38) never wins the max. Live splits (< s_rt) also write s_rt into the
+        row's first pad dword, the marker combine reduces by; dead splits store nothing.
         """
         traits = self.traits
         dv2 = traits.HEAD_DIM_V // 2
@@ -280,7 +281,7 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
         @flyc.jit
         def _store_if_row():
             # The sequence's own length, not max_seqlen_q: rows past it would land in the next sequence's slots.
-            if q_row < self.seqlen_q_v:
+            if (q_row < self.seqlen_q_v) & self.split_live:
                 for dc in range_constexpr(traits.D_CHUNKS):
                     for g in range_constexpr(2):
                         dw_col = (
@@ -292,6 +293,7 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
                 if self.lane < 32:
                     self.ws_store_f32(m_ref, ml_idx)
                     self.ws_store_f32(l_row, ml_idx + 1)
+                    self.ws_store_i32(self.kv_splits_rt, ml_idx + 2)
 
         _store_if_row()
 

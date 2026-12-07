@@ -191,20 +191,42 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
     def load_ml_rows(self):
         m_s = []
         l_s = []
+        live = None
+        if const_expr(self.token_mode):
+            # Every live split writes its runtime split count into pad dword ml+2; split 0 is always live, so its
+            # marker bounds the reduction and rows of dead splits (>= marker) are never read. Masked loads aim past
+            # num_records and return 0; rows outside the batch read no marker and reduce nothing.
+            marker = buffer_ops.buffer_load(
+                self.ws_rsrc,
+                as_mlir_value(
+                    fx.Int32(self.ws_row(0) * self.ws_row_dwords + self.ws_ml_dword + 2)
+                ),
+                vec_width=1,
+                dtype=T.i32,
+                mask=as_mlir_value(self.row_valid),
+            )
+            marker = fx.Int32(marker)
         for i in range_constexpr(self.traits.NUM_KV_SPLITS):
             ml_idx = self.ws_row(i) * self.ws_row_dwords + self.ws_ml_dword
+            if const_expr(self.token_mode):
+                live = fx.Int32(i) < marker
             m_f32 = buffer_ops.buffer_load(
                 self.ws_rsrc,
                 as_mlir_value(fx.Int32(ml_idx)),
                 vec_width=1,
                 dtype=T.f32,
+                mask=None if live is None else as_mlir_value(live),
             )
             l_f32 = buffer_ops.buffer_load(
                 self.ws_rsrc,
                 as_mlir_value(fx.Int32(ml_idx + 1)),
                 vec_width=1,
                 dtype=T.f32,
+                mask=None if live is None else as_mlir_value(live),
             )
+            if const_expr(live is not None):
+                # A dead split's 0 must not win the max; l = 0 already skips it in accumulate_split.
+                m_f32 = as_mlir_value(live.select(fx.Float32(m_f32), fx.Float32(-3e38)))
             m_s.append(m_f32)
             l_s.append(l_f32)
         return m_s, l_s

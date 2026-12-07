@@ -223,6 +223,16 @@ if _XCD_INTERLEAVE not in ("auto", "0", "1"):
         f"AITER_UA_XCD_INTERLEAVE must be auto, 0 or 1, got {_XCD_INTERLEAVE!r}"
     )
 
+# Test-only: AITER_UA_SPLIT_SCAP=<n> raises the split-KV grid's S_cap above the host's s so dead split workgroups
+# exist (0 = S_cap is s); AITER_UA_WS_NAN_FILL=1 NaN-fills the workspace before launch, proving unused rows are
+# never read. Read at import, like the XCD knobs, so S_cap reaches the kernel cache key.
+_SPLIT_SCAP_FORCE = int(os.environ.get("AITER_UA_SPLIT_SCAP", "0"))
+if _SPLIT_SCAP_FORCE not in (0, 1, 2, 4, 8, 16):
+    raise ValueError(
+        f"AITER_UA_SPLIT_SCAP must be one of 0,1,2,4,8,16, got {_SPLIT_SCAP_FORCE}"
+    )
+_WS_NAN_FILL = os.environ.get("AITER_UA_WS_NAN_FILL", "0") == "1"
+
 
 # Packed BN64 adds batch_chunks and interleaved to the key, so it is several times
 # the base config space; a thrash would retrace (~75 ms per flyc.compile).
@@ -1020,14 +1030,25 @@ def flydsl_unified_attention(
                 splits, int(q.shape[0]), num_query_heads, head_size
             )
             if splits > 1:
-                bn64_key["num_kv_splits"] = splits
-                bn64_args["workspace"] = torch.empty(
+                # Grid y is S_cap; every tile runs s splits (stage 1: s_rt = s for all tiles).
+                s_cap = max(
+                    splits,
+                    _cap_splits_for_workspace(
+                        _SPLIT_SCAP_FORCE, int(q.shape[0]), num_query_heads, head_size
+                    ),
+                )
+                bn64_key["num_kv_splits"] = s_cap
+                bn64_args["kv_splits"] = splits
+                workspace = torch.empty(
                     dualwave_splitk_workspace_elems(
-                        int(q.shape[0]), num_query_heads, splits, head_size
+                        int(q.shape[0]), num_query_heads, s_cap, head_size
                     ),
                     dtype=torch.float32,
                     device=q.device,
                 )
+                if _WS_NAN_FILL:
+                    workspace.fill_(float("nan"))
+                bn64_args["workspace"] = workspace
 
     with torch.cuda.device(q.device.index):
         kernel = _get_kernel(

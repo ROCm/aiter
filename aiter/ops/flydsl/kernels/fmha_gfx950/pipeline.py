@@ -1060,6 +1060,7 @@ class DualwaveFp8KernelContext:
         BlockTable=None,
         block_table_stride=None,
         batch_size=None,
+        kv_splits_rt=None,
     ):
         if isinstance(traits_or_ctx, DualwaveFp8KernelContext):
             self.__dict__.update(traits_or_ctx.__dict__)
@@ -1087,6 +1088,7 @@ class DualwaveFp8KernelContext:
         self.BlockTable = BlockTable
         self.block_table_stride = block_table_stride
         self.batch_size = batch_size
+        self.kv_splits_rt = kv_splits_rt
 
     def init_types_and_constants(self):
         traits = self.traits
@@ -1627,8 +1629,11 @@ class DualwaveFp8KernelContext:
             max_num_tiles = (max_num_tiles < 4).select(4, max_num_tiles)
         self.max_num_tiles = max_num_tiles
         if const_expr(traits.SPLITK and _bn64_compact_grid(traits)):
-            # Even split of this q-block's tiles; bn64 takes any tile count, so splits past the end stay empty.
-            n_split = fx.Int32(traits.NUM_KV_SPLITS)
+            # Even split of this q-block's tiles over the runtime count s_rt <= NUM_KV_SPLITS (grid y, S_cap);
+            # bn64 takes any tile count, so splits past the end stay empty. Splits >= s_rt are dead: lo clamps to
+            # the tile count, so their loop runs zero trips, and store_bn64_partial writes nothing.
+            n_split = fx.Int32(self.kv_splits_rt)
+            self.split_live = self.split_idx < n_split
             tiles_i32 = fx.Int32(max_num_tiles)
             chunk = (tiles_i32 + n_split - fx.Int32(1)) // n_split
             lo = self.split_idx * chunk
@@ -1697,6 +1702,16 @@ class DualwaveFp8KernelContext:
     def ws_store_f32(self, f32_val, elem_index):
         pack = Vec.from_elements([f32_val], fx.Float32).bitcast(fx.Int32)
         fx.memref_store_vec(pack, self.ws_store_reg_32)
+        fx.copy(
+            self.ws_store_atom_32,
+            self.ws_store_reg_32,
+            fx.slice(self.ws_div, (None, fx.Int32(elem_index))),
+        )
+
+    def ws_store_i32(self, i32_val, elem_index):
+        fx.memref_store_vec(
+            Vec.from_elements([fx.Int32(i32_val)], fx.Int32), self.ws_store_reg_32
+        )
         fx.copy(
             self.ws_store_atom_32,
             self.ws_store_reg_32,
