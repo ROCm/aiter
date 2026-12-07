@@ -9,6 +9,10 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.language.core import _aggregate as aggregate
 
+# tdm.async_gather with whichever signature this Triton has (see unified_attention_2d.py)
+from aiter.ops.triton._gluon_kernels.gfx1250.attention.unified_attention_2d import (
+    _tdm_gather,
+)
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.common_utils import strip_annotate
@@ -17,7 +21,7 @@ from aiter.ops.triton.utils.types import e4m3_dtype
 # from triton._C.libtriton.gluon_ir import make_cga_layout
 
 DEVICE_ARCH = arch_info.get_arch()
-IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250",)
+IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
 MMA_operation: gl.constexpr = (
     gl.amd.gfx1250.wmma if gl.constexpr(IS_DEVICE_ARCH_GFX12) else gl.amd.cdna4.mfma
 )
@@ -25,6 +29,10 @@ WARP_SIZE = 32 if IS_DEVICE_ARCH_GFX12 else 64
 WAPR_SIZE_LOG2 = int(math.log2(WARP_SIZE))
 
 float8_info = torch.finfo(e4m3_dtype)
+
+# A8K4V4PT (fp4pt V: e2m1 + one fp32 scale s per token and KV head) PV: sum_t (P[m, t] * s[t]) * v[t, :], the
+# softmax row sum L taken over the unscaled P. No V upcast: P * s in fp8 (one e8m0 power of two per tile keeps it
+# in range) x e2m1 V, one scaled WMMA (V scale 1.0).
 
 
 @gluon.jit
@@ -66,6 +74,7 @@ class AttentionConfig:
     Q_DOT_LAYOUT: gl.constexpr
     K_DOT_LAYOUT: gl.constexpr
     V_DOT_LAYOUT: gl.constexpr
+    V_DOT_UPCAST_LAYOUT: gl.constexpr
     P_DOT_LAYOUT: gl.constexpr
     Q_SCALES_DOT_LAYOUT: gl.constexpr
     K_SCALES_DOT_LAYOUT: gl.constexpr
@@ -91,17 +100,32 @@ class AttentionConfig:
     USE_SINKS: gl.constexpr
     USE_LOAD_BUFFER_OP: gl.constexpr
     USE_STORE_BUFFER_OP: gl.constexpr
+    USE_STORE_TDM: gl.constexpr
+    TDM_STORE_SPLIT: gl.constexpr
 
     NUM_STAGES: gl.constexpr
     SHUFFLED_KV_CACHE: gl.constexpr
     QUERY_DTYPE: gl.constexpr
     KV_CACHE_DTYPE: gl.constexpr
+    V_CACHE_DTYPE: gl.constexpr
+    SCALE_PRESHUFFLE: gl.constexpr
     K_WIDTH: gl.constexpr
     SCALE_K_WIDTH: gl.constexpr
+    FP8_PV: gl.constexpr
     ALL_DECODE: gl.constexpr
     BLOCK_SCALES_SIZE: gl.constexpr
 
     HEAD_SIZE_SPLIT: gl.constexpr
+
+    # V in e2m1 (NVFP4 V or A8K4V4PT's fp4pt V): the shuffled e2m1 page data, its second TDM op and the
+    # ds_load_tr4 repacking load
+    V_FP4: gl.constexpr
+    # A8K4V4PT: fp4pt V, e2m1 data in the NVFP4-V layout plus one fp32 scale per token at the page row's tail
+    V_FP4PT: gl.constexpr
+    # layout of the per-token fp32 scales: the columns of P
+    V_PT_SCALES_LAYOUT: gl.constexpr
+    # fp4pt: the e8m0 scales of the fp8 P operand (one power of two per tile)
+    P_SCALES_DOT_LAYOUT: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(
@@ -126,6 +150,7 @@ class AttentionConfig:
         USE_SINKS,
         USE_LOAD_BUFFER_OP,
         USE_STORE_BUFFER_OP,
+        USE_STORE_TDM,
         SHUFFLED_KV_CACHE,
         QUERY_DTYPE,
         KV_CACHE_DTYPE,
@@ -133,6 +158,9 @@ class AttentionConfig:
         K_WIDTH,
         SCALE_K_WIDTH,
         BLOCK_SCALES_SIZE,
+        FP8_PV=False,
+        HEAD_SIZE_SPLIT=1,
+        V_CACHE_DTYPE="",
     ):
         # Constants
         self.HEAD_SIZE = gl.constexpr(HEAD_SIZE)
@@ -147,11 +175,30 @@ class AttentionConfig:
         self.NUM_STAGES = gl.constexpr(NUM_STAGES)
         self.SHUFFLED_KV_CACHE = gl.constexpr(SHUFFLED_KV_CACHE)
         self.QUERY_DTYPE = gl.constexpr(QUERY_DTYPE)
+        # KV_CACHE_DTYPE is the K cache's; V_CACHE_DTYPE the V cache's (A8K4V8: nvfp4 K, fp8 V)
         self.KV_CACHE_DTYPE = gl.constexpr(KV_CACHE_DTYPE)
+        V_CACHE_DTYPE = V_CACHE_DTYPE or KV_CACHE_DTYPE
+        # A8K4V8 (fp8 V) and A8K4V4PT (fp4pt V) pair an NVFP4 K with another V format
+        assert V_CACHE_DTYPE == KV_CACHE_DTYPE or (
+            KV_CACHE_DTYPE == "nvfp4" and V_CACHE_DTYPE in ("fp8", "fp4pt")
+        )
+        self.V_CACHE_DTYPE = gl.constexpr(V_CACHE_DTYPE)
+        self.V_FP4 = gl.constexpr(V_CACHE_DTYPE in ("nvfp4", "fp4pt"))
+        self.V_FP4PT = gl.constexpr(V_CACHE_DTYPE == "fp4pt")
+        if self.V_FP4PT:
+            # A8K4V4PT: fp8 Q, one 128-token page per tile (the tail scales are per page row)
+            assert QUERY_DTYPE == "fp8", "A8K4V4PT needs an fp8 Q"
+            assert SHUFFLED_KV_CACHE and NUM_BLOCKS_GATHER_PER_TILE == 1
+            assert BLOCK_SIZE == 128 and TILE_SIZE == BLOCK_SIZE
+            assert not FP8_PV and HEAD_SIZE_SPLIT == 1
+        # NVFP4 scales are preshuffled in groups of this many page rows (128, or the page when shorter)
+        self.SCALE_PRESHUFFLE = gl.constexpr(min(128, BLOCK_SIZE))
         self.ALL_DECODE = gl.constexpr(ALL_DECODE)
         self.K_WIDTH = gl.constexpr(K_WIDTH)
         self.SCALE_K_WIDTH = gl.constexpr(SCALE_K_WIDTH)
         self.BLOCK_SCALES_SIZE = gl.constexpr(BLOCK_SCALES_SIZE)
+        # NVFP4 KV only: PV as an FP8 16x16x64 WMMA instead of BF16 16x16x32
+        self.FP8_PV = gl.constexpr(FP8_PV and V_CACHE_DTYPE == "nvfp4")
         # Derived constants
         self.NUM_QUERIES_PER_KV = gl.constexpr(NUM_QUERY_HEADS // NUM_KV_HEADS)
         self.BLOCK_Q = gl.constexpr(BLOCK_Q)
@@ -163,7 +210,19 @@ class AttentionConfig:
         self.USE_SINKS = gl.constexpr(USE_SINKS)
         self.USE_LOAD_BUFFER_OP = gl.constexpr(USE_LOAD_BUFFER_OP)
         self.USE_STORE_BUFFER_OP = gl.constexpr(USE_STORE_BUFFER_OP)
-        self.HEAD_SIZE_SPLIT = gl.constexpr(1)
+        # NVFP4 KV, BF16 PV only: process V (and the accumulator) in HEAD_SIZE_SPLIT head-dim pieces
+        assert HEAD_SIZE_SPLIT in (1, 2)
+        assert HEAD_SIZE_SPLIT == 1 or (V_CACHE_DTYPE == "nvfp4" and not FP8_PV)
+        self.HEAD_SIZE_SPLIT = gl.constexpr(HEAD_SIZE_SPLIT)
+        # Output through LDS + TDM store; takes priority over USE_STORE_BUFFER_OP. The rows of a query block
+        # must be whole tokens (BLOCK_M = BLOCK_Q x NUM_QUERIES_PER_KV) to map onto the [token, head, dim] box.
+        self.USE_STORE_TDM = gl.constexpr(
+            USE_STORE_TDM
+            and HEAD_SIZE_SPLIT == 1
+            and BLOCK_M == BLOCK_Q * (NUM_QUERY_HEADS // NUM_KV_HEADS)
+        )
+        # head-dim pieces of the TDM store: each piece's store starts before the next piece is written to LDS
+        self.TDM_STORE_SPLIT = gl.constexpr(2 if HEAD_SIZE >= 256 else 1)
 
         assert WARP_SIZE == 32
 
@@ -214,15 +273,24 @@ class AttentionConfig:
                 # A8W8
                 instr_width_qk = 64
                 instr_width_pv = 64
+            elif self.V_CACHE_DTYPE == "fp8":
+                # A8K4V8: QK as A8W4, PV as A8W8
+                instr_width_qk = 128 // 2  # packed
+                instr_width_pv = 64
+            elif self.V_FP4PT:
+                # A8K4V4PT: QK as A8W4; PV as a scaled 16x16x128 WMMA of fp8 P x e2m1 V (accumulator and P on
+                # the 16x16x128 layout, the packed V on a 16x16x64 one, as Q / K in the QK)
+                instr_width_qk = 128 // 2  # packed
+                instr_width_pv = 128
             else:
                 # A8W4
                 instr_width_qk = 128 // 2  # packed
-                instr_width_pv = 32
+                instr_width_pv = 64 if self.FP8_PV else 32
         else:
             # A4W4
             assert self.QUERY_DTYPE == "nvfp4"
             instr_width_qk = 128 // 2  # packed
-            instr_width_pv = 32
+            instr_width_pv = 64 if self.FP8_PV else 32
 
         if self.KV_CACHE_DTYPE == "bf16":
             assert K_WIDTH == 8
@@ -299,8 +367,8 @@ class AttentionConfig:
                 parent=self.PV_WMMA_LAYOUT,
                 k_width=(
                     self.K_WIDTH
-                    if self.KV_CACHE_DTYPE != "nvfp4"
-                    else (self.K_WIDTH * 2)
+                    if self.V_CACHE_DTYPE != "nvfp4"
+                    else (self.K_WIDTH * 2 if self.FP8_PV else self.K_WIDTH)
                 ),
             )
         )
@@ -310,9 +378,18 @@ class AttentionConfig:
                 parent=self.PV_WMMA_LAYOUT,
                 k_width=(
                     self.K_WIDTH
-                    if self.KV_CACHE_DTYPE != "nvfp4"
-                    else (self.K_WIDTH * 2)
+                    if self.V_CACHE_DTYPE != "nvfp4"
+                    else (self.K_WIDTH * 2 if self.FP8_PV else self.K_WIDTH)
                 ),
+            )
+        )
+        # layout scaled_upcast produces for the repacked fp4 V (two fp4 per byte along K);
+        # V is converted from it into V_DOT_LAYOUT for the PV WMMA
+        self.V_DOT_UPCAST_LAYOUT = gl.constexpr(
+            gl.DotOperandLayout(
+                operand_index=1,
+                parent=self.PV_WMMA_LAYOUT,
+                k_width=self.K_WIDTH * 2 if self.FP8_PV else self.K_WIDTH,
             )
         )
 
@@ -345,7 +422,13 @@ class AttentionConfig:
                             instr_shape=[16, 16, 64],
                         )
                     ),
-                    k_width=self.K_WIDTH,
+                    # packed bytes per lane: 16 (32 fp4) for the fp8 PV and the fp8 x e2m1 scaled PV, 8 (16 fp4)
+                    # for the bf16 PV
+                    k_width=(
+                        self.K_WIDTH
+                        if (self.FP8_PV or self.V_FP4PT)
+                        else self.K_WIDTH // 2
+                    ),
                 )
             )
 
@@ -355,20 +438,28 @@ class AttentionConfig:
             )
             log2_num_warps = int(math.log2(NUM_WARPS))
             self.V_SCALES_DOT_BROADCAST_LAYOUT = gl.constexpr(
-                gl.DistributedLinearLayout(
+                None  # NVFP4 V only (128-token pages)
+                if self.V_CACHE_DTYPE != "nvfp4"
+                else gl.DistributedLinearLayout(
                     reg_bases=[
                         [1, 0, 0],
                         [2, 0, 0],
                         [4, 0, 0],
                         [8, 0, 0],
-                        [16, 0, 0],
+                        [16 if self.FP8_PV else 32, 0, 0],
                         [64, 0, 0],
                     ]
                     + [
                         [0, 2**v, 0]
                         for v in range(log2_num_warps, log2_num_head_broadcast_chunk)
                     ],
-                    lane_bases=[[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [32, 0, 0]],
+                    lane_bases=[
+                        [0, 0, 1],
+                        [0, 0, 2],
+                        [0, 0, 4],
+                        [0, 0, 8],
+                        [32 if self.FP8_PV else 16, 0, 0],
+                    ],
                     warp_bases=[[0, 2**v, 0] for v in range(log2_num_warps)],
                     block_bases=[],
                     shape=[
@@ -384,11 +475,35 @@ class AttentionConfig:
             self.V_DOT_PACKED_LAYOUT = gl.constexpr(None)
             self.V_SCALES_DOT_BROADCAST_LAYOUT = gl.constexpr(None)
 
+        # A8K4V4PT: the page's [BLOCK_SIZE] fp32 scales are read from LDS straight into the layout they multiply:
+        # the columns of P, the S / P tile of the QK accumulator
+        if self.V_FP4PT:
+            self.V_PT_SCALES_LAYOUT = gl.constexpr(
+                gl.SliceLayout(0, self.QK_WMMA_UNPACKED_LAYOUT)
+            )
+        else:
+            self.V_PT_SCALES_LAYOUT = gl.constexpr(None)
+        if self.V_FP4PT:
+            # one e8m0 scale per (P row, 32 keys), all set to the tile's power of two
+            self.P_SCALES_DOT_LAYOUT = gl.constexpr(
+                gl.amd.gfx1250.get_wmma_scale_layout(
+                    self.P_DOT_LAYOUT,
+                    [self.BLOCK_M, self.TILE_SIZE // 32],
+                    scale_factor=32,
+                )
+            )
+        else:
+            self.P_SCALES_DOT_LAYOUT = gl.constexpr(None)
+
         assert (
             NUM_BLOCKS_GATHER_PER_TILE == 1
             or NUM_BLOCKS_GATHER_PER_TILE == 4
             or NUM_BLOCKS_GATHER_PER_TILE == 8
         )
+        # the NVFP4 scale descriptors and their loads exist only for one page per tile
+        assert (
+            KV_CACHE_DTYPE != "nvfp4" or NUM_BLOCKS_GATHER_PER_TILE == 1
+        ), "NVFP4 KV cache supports NUM_BLOCKS_GATHER_PER_TILE == 1 only"
 
         HEAD_SIZE_LOAD = HEAD_SIZE
         if self.QUERY_DTYPE == "nvfp4":
@@ -753,19 +868,6 @@ class AttentionProgram:
                         ),
                         layout=cfg.K_SHARED_LAYOUT,
                     )
-                    v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-                        base=value_cache_ptr,
-                        shape=(
-                            num_blocks * cfg.NUM_KV_HEADS,
-                            cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2,
-                        ),
-                        strides=(stride_v_cache_1, 1),
-                        block_shape=(
-                            gl.constexpr(1),
-                            cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2,
-                        ),
-                        layout=cfg.V_SHARED_LAYOUT,
-                    )
                     k_scales_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
                         base=key_cache_ptr + cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2,
                         shape=(
@@ -778,6 +880,31 @@ class AttentionProgram:
                             cfg.BLOCK_SIZE * cfg.HEAD_SIZE // cfg.BLOCK_SCALES_SIZE,
                         ),
                         layout=cfg.K_SHARED_LAYOUT,
+                    )
+                else:
+                    k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                        base=key_cache_ptr,
+                        shape=(
+                            num_blocks * cfg.NUM_KV_HEADS,
+                            cfg.BLOCK_SIZE * cfg.HEAD_SIZE,
+                        ),
+                        strides=(stride_k_cache_1, 1),
+                        block_shape=(gl.constexpr(1), cfg.BLOCK_SIZE * cfg.HEAD_SIZE),
+                        layout=cfg.K_SHARED_LAYOUT,
+                    )
+                if cfg.V_CACHE_DTYPE == "nvfp4":
+                    v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                        base=value_cache_ptr,
+                        shape=(
+                            num_blocks * cfg.NUM_KV_HEADS,
+                            cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2,
+                        ),
+                        strides=(stride_v_cache_1, 1),
+                        block_shape=(
+                            gl.constexpr(1),
+                            cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2,
+                        ),
+                        layout=cfg.V_SHARED_LAYOUT,
                     )
                     v_scales_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
                         base=value_cache_ptr + cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2,
@@ -792,17 +919,34 @@ class AttentionProgram:
                         ),
                         layout=cfg.V_SHARED_LAYOUT,
                     )
-                else:
-                    k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-                        base=key_cache_ptr,
+                elif cfg.V_FP4PT:
+                    # A8K4V4PT: a (block, kv head) row is [BLOCK_SIZE * HEAD_SIZE / 2 B e2m1, shuffled as NVFP4 V |
+                    # BLOCK_SIZE fp32 scales, one per token]; the scales are a second descriptor on the row's
+                    # tail, in fp32 elements (the row stride, in bytes, is a multiple of 4: 128 B aligned for
+                    # 128-token pages)
+                    v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                        base=value_cache_ptr,
                         shape=(
                             num_blocks * cfg.NUM_KV_HEADS,
-                            cfg.BLOCK_SIZE * cfg.HEAD_SIZE,
+                            cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2,
                         ),
-                        strides=(stride_k_cache_1, 1),
-                        block_shape=(gl.constexpr(1), cfg.BLOCK_SIZE * cfg.HEAD_SIZE),
-                        layout=cfg.K_SHARED_LAYOUT,
+                        strides=(stride_v_cache_1, 1),
+                        block_shape=(
+                            gl.constexpr(1),
+                            cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2,
+                        ),
+                        layout=cfg.V_SHARED_LAYOUT,
                     )
+                    v_scales_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                        base=(value_cache_ptr + cfg.BLOCK_SIZE * cfg.HEAD_SIZE // 2).to(
+                            gl.pointer_type(gl.float32), bitcast=True
+                        ),
+                        shape=(num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE),
+                        strides=(stride_v_cache_1 // 4, 1),
+                        block_shape=(gl.constexpr(1), cfg.BLOCK_SIZE),
+                        layout=cfg.V_SHARED_LAYOUT,
+                    )
+                else:
                     v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
                         base=value_cache_ptr,
                         shape=(
@@ -895,6 +1039,8 @@ class AttentionProgram:
                 [cfg.NUM_STAGES] + k_scales_desc.block_shape,
                 layout=cfg.K_SHARED_LAYOUT,
             )
+        if cfg.V_FP4:
+            # NVFP4 V: the e4m3 block scales; fp4pt V: the page's fp32 per-token scales
             v_scales_shared = gl.allocate_shared_memory(
                 v_scales_desc.dtype,
                 [cfg.NUM_STAGES] + v_scales_desc.block_shape,
@@ -927,7 +1073,8 @@ class AttentionProgram:
         # Tiles j < safe_tile_end have all KV positions within causal range
         # for every query row, so apply_mask_qk can be skipped.
         min_causal_pos = context_len + q_block_local_idx * cfg.BLOCK_Q
-        safe_tile_end = (min_causal_pos + 1) // cfg.BLOCK_SIZE
+        # (in tiles: a tile is NUM_BLOCKS_GATHER_PER_TILE pages, so TILE_SIZE, not BLOCK_SIZE; equal without gather)
+        safe_tile_end = (min_causal_pos + 1) // cfg.TILE_SIZE
         safe_tile_end = gl.minimum(safe_tile_end, tile_end)
         safe_tile_end = gl.maximum(safe_tile_end, tile_start)
 
@@ -1022,7 +1169,7 @@ class AttentionProgram:
             dtype=tl.float32,
             layout=gl.SliceLayout(1, self.cfg.QK_WMMA_UNPACKED_LAYOUT),
         )
-        if self.cfg.KV_CACHE_DTYPE == "nvfp4" and self.cfg.HEAD_SIZE_SPLIT == 2:
+        if self.cfg.V_CACHE_DTYPE == "nvfp4" and self.cfg.HEAD_SIZE_SPLIT == 2:
             acc0 = gl.zeros(
                 [self.cfg.BLOCK_M, self.cfg.HEAD_SIZE // self.cfg.HEAD_SIZE_SPLIT],
                 dtype=tl.float32,
@@ -1153,10 +1300,10 @@ class AttentionProgram:
             .reshape(
                 (
                     1,
-                    self.cfg.BLOCK_SIZE // 128,
+                    self.cfg.BLOCK_SIZE // self.cfg.SCALE_PRESHUFFLE,
                     (self.cfg.HEAD_SIZE // self.cfg.BLOCK_SCALES_SIZE)
                     // self.cfg.SCALE_K_WIDTH,
-                    128 // 4,
+                    self.cfg.SCALE_PRESHUFFLE // 4,
                     4,
                     self.cfg.SCALE_K_WIDTH,
                 )
@@ -1174,10 +1321,10 @@ class AttentionProgram:
             .reshape(
                 (
                     1,
-                    self.cfg.BLOCK_SIZE // 128,
+                    self.cfg.BLOCK_SIZE // self.cfg.SCALE_PRESHUFFLE,
                     (self.cfg.HEAD_SIZE // self.cfg.BLOCK_SCALES_SIZE)
                     // self.cfg.SCALE_K_WIDTH,
-                    128 // 4,
+                    self.cfg.SCALE_PRESHUFFLE // 4,
                     4,
                     self.cfg.SCALE_K_WIDTH,
                 )
@@ -1229,7 +1376,7 @@ class AttentionProgram:
 
     @gluon.jit
     def lds_unshuffle_v(self, buffer_id):
-        if self.cfg.KV_CACHE_DTYPE == "nvfp4":
+        if self.cfg.V_FP4:
             return (
                 self.v_shared.index(buffer_id)
                 .reshape(
@@ -1277,6 +1424,45 @@ class AttentionProgram:
             )
 
     @gluon.jit
+    def tdm_shared_load_v_pt_scales(self, wait_count, buffer_id):
+        # A8K4V4PT: the page's [BLOCK_SIZE] fp32 per-token scales, in the layout they multiply
+        gl.amd.gfx1250.tdm.async_wait(wait_count)
+        return (
+            self.v_scales_shared.index(buffer_id)
+            .reshape((self.cfg.BLOCK_SIZE,))
+            .load(layout=self.cfg.V_PT_SCALES_LAYOUT)
+        )
+
+    @gluon.jit
+    def mask_v_pt_scales(self, s, j, seq_len):
+        # Keys past the sequence end (the last page's unwritten slots) have P = 0, but their scale is whatever the
+        # page holds: zero it, so 0 * (NaN / inf) cannot reach the accumulator. Only on the masked tiles.
+        # (Against the tile-relative bound: a per-key j * TILE_SIZE + arange would be shared with the causal mask's
+        # key offsets, and the compiler then hoists those adds out of the masked branch into every tile.)
+        keys_left = seq_len - j * self.cfg.TILE_SIZE
+        offs = gl.arange(0, self.cfg.TILE_SIZE, layout=self.cfg.V_PT_SCALES_LAYOUT)
+        return gl.where(offs < keys_left, s, 0.0)
+
+    @gluon.jit
+    def scale_p_v_pt_fp8(self, p, s):
+        # A8K4V4PT: P[:, t] * s[t] for an fp8 P, after the row sum L took the unscaled P. The scales
+        # are normalized by the tile's power of two 2^E > max s, so P * s / 2^E < 1 keeps e4m3's range; 2^E goes
+        # to the scaled WMMA as P's e8m0 scale (V's scale stays 1.0).
+        s_max = gl.max(s, axis=0)
+        e = (s_max.to(gl.int32, bitcast=True) >> 23) & 0xFF
+        e = gl.minimum(e + 1, 253)  # biased exponent of 2^E
+        s = s * ((254 - e) << 23).to(gl.float32, bitcast=True)  # s * 2^-E
+        p_scales = (
+            gl.zeros(
+                [self.cfg.BLOCK_M, self.cfg.TILE_SIZE // 32],
+                gl.int32,
+                layout=self.cfg.P_SCALES_DOT_LAYOUT,
+            )
+            + e
+        ).to(gl.uint8)
+        return p * s[None, :], p_scales
+
+    @gluon.jit
     def tdm_shared_load_k(self, wait_count, buffer_id):
         gl.amd.gfx1250.tdm.async_wait(wait_count)
         if self.cfg.SHUFFLED_KV_CACHE:
@@ -1300,7 +1486,7 @@ class AttentionProgram:
     def tdm_shared_load_v(self, wait_count, buffer_id):
         gl.amd.gfx1250.tdm.async_wait(wait_count)
         if self.cfg.SHUFFLED_KV_CACHE:
-            if self.cfg.KV_CACHE_DTYPE == "nvfp4":
+            if self.cfg.V_FP4:
                 return gl.amd.gfx1250.load_shared_fp4_repacked(
                     self.lds_unshuffle_v(buffer_id), layout=self.cfg.V_DOT_PACKED_LAYOUT
                 )
@@ -1348,12 +1534,7 @@ class AttentionProgram:
             src_row_indices = (block_idx * self.cfg.NUM_KV_HEADS + self.kv_head_idx).to(
                 gl.int32
             )
-            gl.amd.gfx1250.tdm.async_gather(
-                self.k_desc,
-                src_row_indices,
-                0,
-                self.k_shared.index(buffer_id),
-            )
+            _tdm_gather(self.k_desc, src_row_indices, self.k_shared.index(buffer_id))
 
     @gluon.jit
     def tdm_load_global_to_shared_v(self, block_idx, buffer_id):
@@ -1366,7 +1547,8 @@ class AttentionProgram:
                 gl.amd.gfx1250.tdm.async_load(
                     self.v_desc, offsets, self.v_shared.index(buffer_id)
                 )
-                if self.cfg.KV_CACHE_DTYPE == "nvfp4":
+                if self.cfg.V_FP4:
+                    # the scales: NVFP4 V's e4m3 block scales, fp4pt V's per-token fp32 tail
                     gl.amd.gfx1250.tdm.async_load(
                         self.v_scales_desc,
                         offsets,
@@ -1385,12 +1567,7 @@ class AttentionProgram:
             src_row_indices = (block_idx * self.cfg.NUM_KV_HEADS + self.kv_head_idx).to(
                 gl.int32
             )
-            gl.amd.gfx1250.tdm.async_gather(
-                self.v_desc,
-                src_row_indices,
-                0,
-                self.v_shared.index(buffer_id),
-            )
+            _tdm_gather(self.v_desc, src_row_indices, self.v_shared.index(buffer_id))
 
     @gluon.jit
     def compute_qk(self, k, q_scales, k_scales):
@@ -1413,6 +1590,21 @@ class AttentionProgram:
             # A16W16 / A16W8 / A8A8
             k = k.to(self.q.dtype)  # no-op for A16W16 and A8W8
             return gl.amd.gfx1250.wmma(self.q, k, S)
+
+    @gluon.jit
+    def apply_causal_mask_tile(self, S, j):
+        # keys of tile j past each row's causal horizon -> -inf
+        tile_offset = (
+            j * self.cfg.TILE_SIZE
+            + gl.arange(
+                0,
+                self.cfg.TILE_SIZE,
+                layout=gl.SliceLayout(0, self.cfg.QK_WMMA_UNPACKED_LAYOUT),
+            )[None, :]
+        )
+        return gl.where(
+            tile_offset < self.context_len + self.query_pos_qk + 1, S, float("-inf")
+        )
 
     @gluon.jit
     def apply_softcap(self, S):
@@ -1491,23 +1683,34 @@ class AttentionProgram:
         return p, L, acc0, acc1
 
     @gluon.jit
+    def compute_pv_fp4pt(self, p, v, v_scales, acc):
+        # A8K4V4PT, P already carrying the per-token scales: fp8 P (e8m0 v_scales, P's) x the repacked e2m1 V
+        # (unit scale), one scaled WMMA.
+        p = gl.convert_layout(p.to(gl.float8e4nv), self.cfg.P_DOT_LAYOUT)
+        return gl.amd.gfx1250.wmma_scaled(p, v_scales, "e4m3", v, None, "e2m1", acc)
+
+    @gluon.jit
     def compute_pv(self, p, v, v_scales, acc):
-        if self.cfg.KV_CACHE_DTYPE == "nvfp4":
+        if self.cfg.V_CACHE_DTYPE == "nvfp4":
             # A8W4 / A4W4
             v_scales_dummy = gl.full(
                 (self.cfg.BLOCK_SIZE, self.cfg.HEAD_SIZE),
                 127,
                 dtype=tl.uint8,
-                layout=self.cfg.V_DOT_LAYOUT,
+                layout=self.cfg.V_DOT_UPCAST_LAYOUT,
             )  # 1.0 in e8m0
             v = gl.amd.gfx1250.scaled_upcast(v, v_scales_dummy, gl.bfloat16, axis=0)
             v = v.reshape((self.cfg.BLOCK_SIZE, self.cfg.HEAD_SIZE // 16, 16))
             v_scales = v_scales.to(gl.bfloat16)
             v = v * v_scales
             v = v.reshape((self.cfg.BLOCK_SIZE, self.cfg.HEAD_SIZE))
-            v = v.to(gl.bfloat16)
+            if self.cfg.FP8_PV:
+                v = v.to(gl.float8e4nv)
+                p = p.to(gl.float8e4nv)
+            else:
+                v = v.to(gl.bfloat16)
+                p = p.to(gl.bfloat16, fp_downcast_rounding="rtz")
             v = gl.convert_layout(v, self.cfg.V_DOT_LAYOUT, assert_trivial=True)
-            p = p.to(gl.bfloat16, fp_downcast_rounding="rtz")
         elif self.cfg.QUERY_DTYPE == "fp8":
             # A8W8
             p = p.to(v.dtype)
@@ -1531,7 +1734,7 @@ class AttentionProgram:
             (self.cfg.BLOCK_SIZE, self.cfg.HEAD_SIZE // self.cfg.HEAD_SIZE_SPLIT),
             127,
             dtype=tl.uint8,
-            layout=self.cfg.V_DOT_LAYOUT,
+            layout=self.cfg.V_DOT_UPCAST_LAYOUT,
         )
         p = p.to(gl.bfloat16, fp_downcast_rounding="rtz")
         p = gl.convert_layout(p, self.cfg.P_DOT_LAYOUT)
@@ -1564,9 +1767,9 @@ class AttentionProgram:
                     .reshape(
                         (
                             1,
-                            self.cfg.BLOCK_SIZE // 128,
+                            self.cfg.BLOCK_SIZE // self.cfg.SCALE_PRESHUFFLE,
                             (self.cfg.HEAD_SIZE // 16) // self.cfg.SCALE_K_WIDTH,
-                            128 // 4,
+                            self.cfg.SCALE_PRESHUFFLE // 4,
                             4,
                             self.cfg.SCALE_K_WIDTH,
                         )
@@ -1682,6 +1885,50 @@ class AttentionProgram:
                 acc.to(self.output_ptr.dtype.element_ty),
                 mask=mask,
             )
+
+        self.store_L_M(L, M, segm_idx)
+
+    @gluon.jit
+    def tdm_store_output_3D(self, acc, M, L, segm_idx, first_token, num_tokens):
+        # The BLOCK_M rows are BLOCK_Q tokens x NUM_QUERIES_PER_KV heads of one KV head: a [token, head, dim] box.
+        # The descriptor's token extent is the query block's remaining tokens, so rows past the query clip and
+        # the row mask goes away. Each of the TDM_STORE_SPLIT head-dim pieces is staged in LDS and its TDM store
+        # starts before the next piece is written; kernel exit drains the stores.
+        cfg = self.cfg
+        PIECE: gl.constexpr = cfg.HEAD_SIZE // cfg.TDM_STORE_SPLIT
+        BQ: gl.constexpr = cfg.BLOCK_M // cfg.NUM_QUERIES_PER_KV
+        ROW_STRIDE: gl.constexpr = cfg.NUM_SEGMENTS_PER_SEQ * cfg.HEAD_SIZE
+        out_ty = self.output_ptr.type.element_ty
+        # Unpadded: a padded layout on this 3D box puts columns in the wrong place once the head dim
+        # holds more than 4 query heads, and the TDM store then writes outside its box.
+        O_LAYOUT: gl.constexpr = gl.SwizzledSharedLayout(
+            vec=1, per_phase=1, max_phase=1, order=[2, 1, 0]
+        )
+        base = (
+            self.output_ptr
+            + first_token.to(gl.int64) * (cfg.NUM_QUERY_HEADS * ROW_STRIDE)
+            + self.kv_head_idx * (cfg.NUM_QUERIES_PER_KV * ROW_STRIDE)
+            + segm_idx * cfg.HEAD_SIZE
+        )
+        o_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+            base=base,
+            shape=(num_tokens, cfg.NUM_QUERIES_PER_KV, cfg.HEAD_SIZE),
+            strides=(cfg.NUM_QUERY_HEADS * ROW_STRIDE, ROW_STRIDE, 1),
+            block_shape=(BQ, cfg.NUM_QUERIES_PER_KV, PIECE),
+            layout=O_LAYOUT,
+        )
+        output_buffers = ()
+        for n in gl.static_range(0, cfg.HEAD_SIZE, PIECE):
+            part = gl.amd.slice(acc, [cfg.BLOCK_M, PIECE], [0, n]).to(out_ty)
+            o_smem = gl.allocate_shared_memory(
+                out_ty, [BQ, cfg.NUM_QUERIES_PER_KV, PIECE], O_LAYOUT
+            )
+            output_buffers += (o_smem,)
+            o_smem.store(part.reshape([BQ, cfg.NUM_QUERIES_PER_KV, PIECE]))
+            gl.amd.gfx1250.tdm.async_store(o_desc, [0, 0, n], o_smem)
+        # Keep sources disjoint until kernel exit drains outstanding TDM stores.
+        for i in gl.static_range(len(output_buffers)):
+            output_buffers[i]._keep_alive()
 
         self.store_L_M(L, M, segm_idx)
 
@@ -1839,13 +2086,19 @@ def get_seq_metadata(
     seq_idx,
     TILE_SIZE: gl.constexpr,
     NUM_SEGMENTS_PER_SEQ: gl.constexpr,
+    segm_tiles_ptr,
 ):
     # sequence len for this particular sequence
     seq_len = gl.load(seq_lens_ptr + seq_idx)
 
-    # number of segments for this particular sequence
-    num_segments = NUM_SEGMENTS_PER_SEQ
-    tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
+    if segm_tiles_ptr is not None:
+        # split rebalance: every sequence's segments cover the same number of tiles,
+        # so a long sequence gets more segments rather than longer ones
+        tiles_per_segment = gl.load(segm_tiles_ptr)
+    else:
+        # number of segments for this particular sequence
+        num_segments = NUM_SEGMENTS_PER_SEQ
+        tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
 
     return seq_len, tiles_per_segment
 
@@ -1904,7 +2157,7 @@ def e2m1_packed_to_fp(
     return y
 
 
-unified_attention_gluon_kernel_3d_repr = make_kernel_repr(
+_unified_attention_gluon_kernel_3d_base_repr = make_kernel_repr(
     "_unified_attention_gluon_kernel_3d",
     [
         "NUM_QUERY_HEADS",
@@ -1918,11 +2171,26 @@ unified_attention_gluon_kernel_3d_repr = make_kernel_repr(
         "waves_per_eu",
         "num_stages",
         "ALL_DECODE",
+        "SPEC_DECODE",
+        "SEQLEN_Q",
         "SHUFFLED_KV_CACHE",
         "QUERY_DTYPE",
         "KV_CACHE_DTYPE",
+        "FP8_PV",
+        "V_CACHE_DTYPE",
+        "HEAD_SIZE_SPLIT",
+        "USE_STORE_TDM",
     ],
 )
+
+
+def unified_attention_gluon_kernel_3d_repr(specialization):
+    """The kernel name; an fp4pt V (A8K4V4PT) is marked, so the other formats keep their names."""
+    name = _unified_attention_gluon_kernel_3d_base_repr(specialization)
+    constants = specialization.constants
+    if constants.get("V_CACHE_DTYPE") == "fp4pt":
+        name += "_V_FP4PT"
+    return name
 
 
 @gluon.jit(repr=unified_attention_gluon_kernel_3d_repr)
@@ -1943,6 +2211,7 @@ def _unified_attention_gluon_kernel_3d(
     k_scale_ptr,  # [1, ], float32
     v_scale_ptr,  # [1, ], float32v
     out_scale_ptr,  # [1, ], float32
+    segm_tiles_ptr,  # [1, ] int32 tiles a KV segment covers (split rebalance), or None
     softcap,  # float32
     num_seqs: gl.int32,  # int
     num_blocks: gl.int32,  # int
@@ -1983,18 +2252,27 @@ def _unified_attention_gluon_kernel_3d(
     num_ctas: gl.constexpr = 1,  # int
     NUM_BLOCKS_GATHER_PER_TILE: gl.constexpr = 1,  # int NUM_BLOCKS_GATHER_PER_TILE > 1 for TDM gather mode
     ALL_DECODE: gl.constexpr = False,  # bool
+    SPEC_DECODE: gl.constexpr = False,  # bool, every seq has SEQLEN_Q (> 1) queries
+    SEQLEN_Q: gl.constexpr = 1,  # int, the per-seq query count when SPEC_DECODE
     SHUFFLED_KV_CACHE: gl.constexpr = False,
     K_WIDTH: gl.constexpr = 0,  # int
     SCALE_K_WIDTH: gl.constexpr = 16,  # int
     USE_LOAD_BUFFER_OP: gl.constexpr = False,  # bool
     USE_STORE_BUFFER_OP: gl.constexpr = False,  # bool
+    USE_STORE_TDM: gl.constexpr = False,  # bool, output via LDS + TDM store; over USE_STORE_BUFFER_OP
     QUERY_DTYPE: gl.constexpr = "bf16",  # bool
     KV_CACHE_DTYPE: gl.constexpr = "bf16",  # bool
     BLOCK_SCALES_SIZE: gl.constexpr = 4,  # int
+    FP8_PV: gl.constexpr = False,  # bool, NVFP4 KV only: PV as an FP8 WMMA
+    HEAD_SIZE_SPLIT: gl.constexpr = 1,  # int, NVFP4 KV + BF16 PV only: V in head-dim pieces
+    V_CACHE_DTYPE: gl.constexpr = "",  # V cache dtype when it differs from KV_CACHE_DTYPE (the K's): A8K4V8, A8K4V4PT
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
-    assert num_stages == 2
+    gl.static_assert(
+        num_stages == 2,
+        "_unified_attention_gluon_kernel_3d requires num_stages==2; the pipeline is hard-wired for exactly one tile of prefetch",
+    )
     # Build config with all layouts and derived constants
     cfg = AttentionConfig(
         HEAD_SIZE,
@@ -2017,6 +2295,7 @@ def _unified_attention_gluon_kernel_3d(
         USE_SINKS,
         USE_LOAD_BUFFER_OP,
         USE_STORE_BUFFER_OP,
+        USE_STORE_TDM,
         SHUFFLED_KV_CACHE,
         QUERY_DTYPE,
         KV_CACHE_DTYPE,
@@ -2024,7 +2303,16 @@ def _unified_attention_gluon_kernel_3d(
         K_WIDTH,
         SCALE_K_WIDTH,
         BLOCK_SCALES_SIZE,
+        FP8_PV,
+        HEAD_SIZE_SPLIT,
+        V_CACHE_DTYPE,
     )
+    V_NVFP4: gl.constexpr = cfg.V_CACHE_DTYPE == "nvfp4"
+    # TDM loads per page: data, plus the scales of an NVFP4 cache. A wait lets the loads issued after the awaited
+    # one stay in flight.
+    K_OPS: gl.constexpr = 2 if KV_CACHE_DTYPE == "nvfp4" else 1
+    # (fp4pt V: the e2m1 data, then the per-token fp32 tail scales)
+    V_OPS: gl.constexpr = 2 if cfg.V_FP4 else 1
 
     # Workgroup offsets
     q_block_global_idx = gl.program_id(0)
@@ -2037,6 +2325,19 @@ def _unified_attention_gluon_kernel_3d(
         q_block_local_idx: gl.int32 = 0
         cur_batch_query_len: gl.int32 = 1
         cur_batch_in_all_start_index: gl.int32 = q_block_global_idx
+    elif SPEC_DECODE:
+        # Every seq holds SEQLEN_Q queries, so the launch has exactly
+        # Q_BLOCKS_PER_SEQ blocks per seq and the program id alone locates the
+        # seq and the query block: no binary search, and no empty blocks.
+        Q_BLOCKS_PER_SEQ: gl.constexpr = (SEQLEN_Q + BLOCK_Q - 1) // BLOCK_Q
+        if Q_BLOCKS_PER_SEQ == 1:
+            seq_idx = q_block_global_idx
+            q_block_local_idx: gl.int32 = 0
+        else:
+            seq_idx = q_block_global_idx // Q_BLOCKS_PER_SEQ
+            q_block_local_idx = q_block_global_idx % Q_BLOCKS_PER_SEQ
+        cur_batch_query_len: gl.int32 = SEQLEN_Q
+        cur_batch_in_all_start_index = seq_idx * SEQLEN_Q
     else:
         seq_idx = find_seq_idx(
             query_start_len_ptr, q_block_global_idx, num_seqs, cfg.BLOCK_Q, True
@@ -2060,6 +2361,7 @@ def _unified_attention_gluon_kernel_3d(
         seq_idx,
         cfg.TILE_SIZE,
         cfg.NUM_SEGMENTS_PER_SEQ,
+        segm_tiles_ptr,
     )
 
     if segm_idx * tiles_per_segment * cfg.TILE_SIZE >= seq_len:
@@ -2263,7 +2565,7 @@ def _unified_attention_gluon_kernel_3d(
     if cfg.USE_QQ_BIAS:
         qq_bias_row_ptrs = qq_bias_ptr + query_pos_qk[:, None] * qq_bias_stride_0
 
-    if KV_CACHE_DTYPE == "nvfp4" and cfg.HEAD_SIZE_SPLIT == 2:
+    if V_NVFP4 and cfg.HEAD_SIZE_SPLIT == 2:
         L, M, acc0, acc1 = pgm.allocate_accumulator(
             sink_ptr,
             segm_idx,
@@ -2304,75 +2606,83 @@ def _unified_attention_gluon_kernel_3d(
     pgm.tdm_load_global_to_shared_k(physical_block_idx, buffer_id=buffer_id)
     pgm.tdm_load_global_to_shared_v(physical_block_idx, buffer_id=buffer_id)
 
-    for j in range(pgm.tile_start, pgm.tile_end - (cfg.NUM_STAGES - 1)):
+    # One loop over every tile of the segment, with no peeled last tile, so the kernel holds a single copy of the
+    # tile body (a small code footprint: other kernels evict the instruction cache between attention layers).
+    # Tiles below safe_tile_end hold only keys that every row of the query block may see; the causal mask runs only
+    # from safe_tile_end on (at most the sequence's last one or two tiles), behind a branch. The last iteration's
+    # prefetch is the clamped (valid) last block again; it is drained after the loop.
+    for j in range(pgm.tile_start, pgm.tile_end):
         # physical_block_idx = physical_block_idx + 1 # no-paging expt
         physical_block_idx = next_physical_block_idx
         j_hbm, next_physical_block_idx = pgm.load_physical_block_idx_safe(
             j_hbm, block_tables_ptr_shifted, j_hbm_start, max_num_tiles_this_seg
         )
         if KV_CACHE_DTYPE == "nvfp4":
-            k = pgm.tdm_shared_load_k(wait_count=3, buffer_id=buffer_id)
+            k = pgm.tdm_shared_load_k(wait_count=K_OPS - 1 + V_OPS, buffer_id=buffer_id)
             k_scales = pgm.tdm_shared_load_k_scales(
-                wait_count=2, buffer_id=buffer_id
+                wait_count=V_OPS, buffer_id=buffer_id
             ).to(e4m3_dtype, bitcast=True)
         else:
-            k = pgm.tdm_shared_load_k(wait_count=1, buffer_id=buffer_id)
+            k = pgm.tdm_shared_load_k(wait_count=V_OPS, buffer_id=buffer_id)
             k_scales = None
         next_buffer_id = pgm.get_next_buffer_id(buffer_id)
         pgm.tdm_load_global_to_shared_k(physical_block_idx, buffer_id=next_buffer_id)
         pgm.tdm_load_global_to_shared_v(physical_block_idx, buffer_id=next_buffer_id)
 
         S = pgm.compute_qk(k, q_scales, k_scales)
-        S = S * qk_factor
-
-        S = pgm.apply_softcap(S)
-        if not cfg.ALL_DECODE:
-            # With q_len > 1 the rows of a query block have different causal
-            # horizons, so a tile before the last can hold keys past an early
-            # row's horizon. Decode has one query per block and skips this.
-            tile_offset = (
-                j * cfg.TILE_SIZE
-                + gl.arange(
-                    0,
-                    cfg.TILE_SIZE,
-                    layout=gl.SliceLayout(0, cfg.QK_WMMA_UNPACKED_LAYOUT),
-                )[None, :]
-            )
-            S = gl.where(
-                tile_offset < pgm.context_len + pgm.query_pos_qk + 1,
-                S,
-                float("-inf"),
-            )
+        if cfg.USE_SOFTCAP:
+            S = S * qk_factor
+            S = pgm.apply_softcap(S)
+            if j >= pgm.safe_tile_end:
+                S = pgm.apply_causal_mask_tile(S, j)
+        else:
+            # Mask the raw QK, before the scale (qk_factor > 0 keeps -inf): the scale and the softmax shift then
+            # stay one FMA on the unmasked tiles, as in a branch-free loop body.
+            if j >= pgm.safe_tile_end:
+                S = pgm.apply_causal_mask_tile(S, j)
+            S = S * qk_factor
         if need_addtional_mask:
-            seq_mask = seq_offset < pgm.context_len + pgm.query_pos_qk + 1
             S = pgm.apply_addtional_mask_qk(
                 S, seq_offset, alibi_slope, qq_bias_row_ptrs
             )
 
         p, alpha, M = pgm.softmax_part0(S, M)
-        if KV_CACHE_DTYPE == "nvfp4" and cfg.HEAD_SIZE_SPLIT == 2:
+        if V_NVFP4 and cfg.HEAD_SIZE_SPLIT == 2:
             p, L, acc0, acc1 = pgm.softmax_part1_split_head(p, L, acc0, acc1, alpha)
         else:
             p, L, acc = pgm.softmax_part1(p, L, acc, alpha)
 
-        if KV_CACHE_DTYPE == "nvfp4":
+        if cfg.V_FP4PT:
+            # A8K4V4PT: the tail scales are this page's second V op (wait K_OPS + V_OPS), the data its first.
+            # P * s after softmax_part1 summed the unscaled P into L.
+            v_pt_scales = pgm.tdm_shared_load_v_pt_scales(
+                wait_count=K_OPS + V_OPS, buffer_id=buffer_id
+            )
+            if j >= pgm.safe_tile_end:
+                v_pt_scales = pgm.mask_v_pt_scales(v_pt_scales, j, seq_len)
+            p, p_scales = pgm.scale_p_v_pt_fp8(p, v_pt_scales)
+            v = pgm.tdm_shared_load_v(wait_count=K_OPS + V_OPS, buffer_id=buffer_id)
+            acc = pgm.compute_pv_fp4pt(p, v, p_scales, acc)
+        elif V_NVFP4:
             if cfg.HEAD_SIZE_SPLIT == 2:
                 acc0, acc1 = pgm.tdm_shared_load_and_compute_pv_split_head(
                     p,
                     acc0,
                     acc1,
-                    wait_count=4,
+                    wait_count=K_OPS + V_OPS,
                     buffer_id=buffer_id,
                     scales_dtype=e4m3_dtype,
                 )
             else:
-                v = pgm.tdm_shared_load_v(wait_count=5, buffer_id=buffer_id)
+                v = pgm.tdm_shared_load_v(
+                    wait_count=K_OPS + V_OPS + 1, buffer_id=buffer_id
+                )
                 v_scales = pgm.tdm_shared_load_v_scales(
-                    wait_count=4, buffer_id=buffer_id
+                    wait_count=K_OPS + V_OPS, buffer_id=buffer_id
                 ).to(e4m3_dtype, bitcast=True)
                 acc = pgm.compute_pv(p, v, v_scales, acc)
         else:
-            v = pgm.tdm_shared_load_v(wait_count=2, buffer_id=buffer_id)
+            v = pgm.tdm_shared_load_v(wait_count=K_OPS + V_OPS, buffer_id=buffer_id)
             v_scales = None
             acc = pgm.compute_pv(p, v, v_scales, acc)
 
@@ -2380,62 +2690,16 @@ def _unified_attention_gluon_kernel_3d(
         if need_addtional_mask:
             seq_offset += cfg.TILE_SIZE
 
-    if not need_addtional_mask:
-        seq_offset = (pgm.tile_end - (cfg.NUM_STAGES - 1)) * cfg.TILE_SIZE + gl.arange(
-            0, cfg.TILE_SIZE, layout=gl.SliceLayout(0, cfg.QK_WMMA_UNPACKED_LAYOUT)
-        )[None, :]
-
-    if KV_CACHE_DTYPE == "nvfp4":
-        k = pgm.tdm_shared_load_k(wait_count=3, buffer_id=buffer_id)
-        k_scales = pgm.tdm_shared_load_k_scales(wait_count=2, buffer_id=buffer_id).to(
-            e4m3_dtype, bitcast=True
-        )
-    else:
-        k = pgm.tdm_shared_load_k(wait_count=1, buffer_id=buffer_id)
-        k_scales = None
-    S = pgm.compute_qk(k, q_scales, k_scales)
-    S = S * qk_factor
-
-    S = pgm.apply_softcap(S)
-    seq_mask = (seq_offset < pgm.context_len + pgm.query_pos_qk + 1) & (
-        pgm.tile_end > pgm.tile_start
-    )
-    S = gl.where(seq_mask, S, float("-inf"))
-    if need_addtional_mask:
-        S = pgm.apply_addtional_mask_qk(S, seq_offset, alibi_slope, qq_bias_row_ptrs)
-
-    p, alpha, M = pgm.softmax_part0(S, M)
-    if KV_CACHE_DTYPE == "nvfp4" and cfg.HEAD_SIZE_SPLIT == 2:
-        p, L, acc0, acc1 = pgm.softmax_part1_split_head(p, L, acc0, acc1, alpha)
-    else:
-        p, L, acc = pgm.softmax_part1(p, L, acc, alpha)
-
-    if KV_CACHE_DTYPE == "nvfp4":
-        if cfg.HEAD_SIZE_SPLIT == 2:
-            acc0, acc1 = pgm.tdm_shared_load_and_compute_pv_split_head(
-                p,
-                acc0,
-                acc1,
-                wait_count=0,
-                buffer_id=buffer_id,
-                scales_dtype=e4m3_dtype,
-            )
-        else:
-            v = pgm.tdm_shared_load_v(wait_count=1, buffer_id=buffer_id)
-            v_scales = pgm.tdm_shared_load_v_scales(
-                wait_count=0, buffer_id=buffer_id
-            ).to(e4m3_dtype, bitcast=True)
-            acc = pgm.compute_pv(p, v, v_scales, acc)
-    else:
-        v = pgm.tdm_shared_load_v(wait_count=0, buffer_id=buffer_id)
-        v_scales = None
-        acc = pgm.compute_pv(p, v, v_scales, acc)
+    gl.amd.gfx1250.tdm.async_wait(0)  # the last iteration's clamped prefetch
+    # A segment with no tile (tile_end <= tile_start) keeps L = 1 from allocate_accumulator; give it L = 0, as the
+    # first real tile (alpha = 0) does for every other row.
+    L = gl.where(M > float("-inf"), L, 0.0)
     # M = M * qk_factor
 
     if cfg.NUM_SEGMENTS_PER_SEQ == 1:
         one_over_L = 1.0 / L[:, None]
         one_over_L = gl.convert_layout(one_over_L, layout=cfg.PV_WMMA_LAYOUT)
-    if KV_CACHE_DTYPE == "nvfp4" and cfg.HEAD_SIZE_SPLIT > 1:
+    if V_NVFP4 and cfg.HEAD_SIZE_SPLIT > 1:
         acc0 = acc0 * out_factor
         acc1 = acc1 * out_factor
         if cfg.NUM_SEGMENTS_PER_SEQ == 1:
@@ -2458,9 +2722,19 @@ def _unified_attention_gluon_kernel_3d(
             if segm_output_ptr.type.element_ty.is_fp8():
                 acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
 
-        pgm.store_output_3D(
-            acc,
-            M,
-            L,
-            segm_idx,
-        )
+        if cfg.USE_STORE_TDM:
+            pgm.tdm_store_output_3D(
+                acc,
+                M,
+                L,
+                segm_idx,
+                cur_batch_in_all_start_index + q_block_local_idx * cfg.BLOCK_Q,
+                cur_batch_query_len - q_block_local_idx * cfg.BLOCK_Q,
+            )
+        else:
+            pgm.store_output_3D(
+                acc,
+                M,
+                L,
+                segm_idx,
+            )
