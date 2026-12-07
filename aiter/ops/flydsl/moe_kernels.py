@@ -822,6 +822,20 @@ def get_flydsl_stage2_kernels_int4_bf16(out_dtype: str) -> dict[str, dict]:
     return kernels
 
 
+def _a16w16_gfx950_names() -> bool:
+    """Whether the gfx950-only a16w16 names are registered (compile target gfx950).
+
+    Other targets keep the a16w16 name set they had: a tuner or AOT replay
+    there builds every registered name.
+    """
+    try:
+        from flydsl.runtime.device import get_rocm_arch
+
+        return str(get_rocm_arch()).startswith("gfx950")
+    except Exception:  # no GPU and no FLYDSL_GPU_ARCH: nothing to add
+        return False
+
+
 def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     """Return {kernelName: params} for a16w16 (bf16 A x bf16 W) stage1 configs.
 
@@ -832,6 +846,14 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     ``f16`` name would compile the same kernel and store bf16 bits into an
     fp16 buffer, so only ``out_dtype=="bf16"`` emits names. Tuner and AOT
     replay (``aiter.aot.flydsl.moe._caller_inputs``) use these bf16 names.
+
+    gfx950 also gets ``_xcd1`` names for tile_m 32 / 64 (the a16w4 tag, e.g.
+    ``..._t64x128x128_bnt0_xcd1``, ``..._t64x32x128_bnt0_xcd1_kw2``). Without
+    the tag stage 1 maps workgroup id -> tile directly, so the n-tiles of one
+    m-block (same A rows, same expert W rows) run on different XCDs and each
+    XCD's L2 fetches them again. ``_xcd1`` gives each XCD a contiguous run of
+    tiles (``xcd_tile_map``). It is opt-in per tuned row: it loses at
+    tile_m 128, and group sizes above 1 never beat 1.
     """
     if out_dtype != "bf16":
         return {}
@@ -841,11 +863,14 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     tile_ks = [128, 256]
     tile_ms = [16, 32, 64, 128]
     tile_ns = [16, 32, 64, 128]
+    xcd_tile_ms = (32, 64) if _a16w16_gfx950_names() else ()
 
-    def _emit(tm, tn, tk, *, kw=1, bnt=2):
+    def _emit(tm, tn, tk, *, kw=1, bnt=2, xcd=0):
         name = flydsl_kernel_name(1, a_dtype, b_dtype, out_dtype, tm, tn, tk)
         if bnt != 2:
             name += f"_bnt{bnt}"
+        if xcd > 0:
+            name += f"_xcd{xcd}"
         if kw != 1:
             name += f"_kw{kw}"
         kernels[name] = {
@@ -861,6 +886,8 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
             "k_wave": kw,
             "gate_mode": "separated",
         }
+        if xcd > 0:
+            kernels[name]["xcd_swizzle"] = xcd
 
     for tm in tile_ms:
         for tn in tile_ns:
@@ -875,6 +902,8 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
                         continue
                     for bnt in (0, 2):
                         _emit(tm, tn, tk, kw=kw, bnt=bnt)
+                        if tm in xcd_tile_ms:
+                            _emit(tm, tn, tk, kw=kw, bnt=bnt, xcd=1)
     return kernels
 
 
@@ -883,6 +912,12 @@ def get_flydsl_stage2_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
 
     Names look like ``flydsl_moe2_abf16_wbf16_bf16_t32x128x128_atomic``.
     ``f16`` is rejected: gemm2 stores through a ``T.bf16`` pointer.
+
+    gfx950 also gets tile_n 256 for tile_m 64 / 128 with tile_k 128
+    (``..._t64x256x128_atomic``, ``..._t128x256x128_atomic``): half the
+    workgroups, A re-staging and barrier pairs per output column of tile_n 128,
+    same output. t128x256x128 uses the whole LDS budget (32 KB A + 128 KB f32
+    acc). tile_k 256 with tile_n 256 is slower than tile_n 128 and stays out.
     """
     if out_dtype != "bf16":
         return {}
@@ -892,30 +927,35 @@ def get_flydsl_stage2_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     tile_ks = [128, 256]
     tile_ms = [16, 32, 64, 128]
     tile_ns = [128]
+    wide_n_tiles = (
+        [(tm, 256, 128) for tm in (64, 128)] if _a16w16_gfx950_names() else []
+    )
     # bf16 stage2 has no reduce epilogue (int4 only). A "reduce" name still
     # atomic-scatters into an unzeroed buffer. See ROCm/aiter#6724.
     modes = ["atomic"]
 
-    for tm in tile_ms:
-        for tn in tile_ns:
-            for tk in tile_ks:
-                for mode in modes:
-                    base_name = flydsl_kernel_name(
-                        2, a_dtype, b_dtype, out_dtype, tm, tn, tk, mode
-                    )
-                    kernels[base_name] = {
-                        "stage": 2,
-                        "a_dtype": a_dtype,
-                        "b_dtype": b_dtype,
-                        "out_dtype": out_dtype,
-                        "tile_m": tm,
-                        "tile_n": tn,
-                        "tile_k": tk,
-                        "mode": mode,
-                        "MPerBlock": tm,
-                        "b_nt": 0,
-                        "gate_mode": "separated",
-                    }
+    tiles = [(tm, tn, tk) for tm in tile_ms for tn in tile_ns for tk in tile_ks]
+    for tm, tn, tk in tiles + wide_n_tiles:
+        # A tile (bf16) + f32 acc for the atomic epilogue, as gemm2 allocates.
+        if tm * tk * 2 + tm * tn * 4 > _MAX_LDS_BYTES:
+            continue
+        for mode in modes:
+            base_name = flydsl_kernel_name(
+                2, a_dtype, b_dtype, out_dtype, tm, tn, tk, mode
+            )
+            kernels[base_name] = {
+                "stage": 2,
+                "a_dtype": a_dtype,
+                "b_dtype": b_dtype,
+                "out_dtype": out_dtype,
+                "tile_m": tm,
+                "tile_n": tn,
+                "tile_k": tk,
+                "mode": mode,
+                "MPerBlock": tm,
+                "b_nt": 0,
+                "gate_mode": "separated",
+            }
     return kernels
 
 

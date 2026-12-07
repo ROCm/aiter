@@ -614,6 +614,44 @@ def test_a16w16_flydsl_names_are_bf16_only():
     assert get_flydsl_stage2_kernels_a16w16("f16") == {}
 
 
+def test_a16w16_gfx950_opt_in_names():
+    """Stage 1 `_xcd1` (tile_m 32 / 64) and stage 2 tile_n 256 (tile_m 64 / 128,
+    tile_k 128) are gfx950 names; no other target registers them."""
+    from aiter.ops.flydsl import moe_kernels
+
+    s1 = "flydsl_moe1_abf16_wbf16_bf16_t{}_bnt0_xcd1{}"
+    s2 = "flydsl_moe2_abf16_wbf16_bf16_t{}_atomic"
+    get = moe_kernels.get_flydsl_kernel_params
+    new = [s1.format(t, "") for t in ("32x128x128", "64x128x128")]
+    new += [s1.format("64x32x128", "_kw2"), s1.format("32x32x128", "_kw2")]
+    new += [s2.format("64x256x128"), s2.format("128x256x128")]
+    if not moe_kernels._a16w16_gfx950_names():
+        assert all(get(n) is None for n in new)
+        return
+    for n in new:
+        p = get(n)
+        assert p is not None, n
+        if p["stage"] == 1:
+            assert p["xcd_swizzle"] == 1 and p["b_nt"] == 0
+            assert p["k_wave"] == (2 if n.endswith("_kw2") else 1)
+            assert get(n.replace("_xcd1", ""))["tile_n"] == p["tile_n"]
+        else:
+            assert p["tile_n"] == 256 and p["tile_k"] == 128 and p["mode"] == "atomic"
+    # Not registered: xcd at tile_m 16 / 128, other group sizes, the wide
+    # stage 2 tile with tile_m < 64 or tile_k 256, and any reduce name.
+    for n in (
+        s1.format("128x128x128", ""),
+        s1.format("16x128x128", ""),
+        s1.format("64x128x128", "").replace("_xcd1", "_xcd4"),
+        s2.format("32x256x128"),
+        s2.format("64x256x256"),
+        s2.format("64x256x128").replace("_atomic", "_reduce"),
+    ):
+        assert get(n) is None, n
+    # Names without the tags keep their params (no xcd_swizzle key).
+    assert "xcd_swizzle" not in get(_A16W16_S1)
+
+
 def test_a16w16_force_reduce_stays_atomic(monkeypatch):
     import functools
 
