@@ -53,6 +53,7 @@ def _atomic_bf16_epilog(
     is_gfx942=False,
     dense=False,
     wait_loads=False,
+    acc_phases=1,
 ):
     # dense (the shared-expert prologue): row m_row + r is the token and the weight is
     # 1.0. The sorted ids and weights are not read.
@@ -108,55 +109,67 @@ def _atomic_bf16_epilog(
             packed.append(load_scalar(load_i32, stids, sorted_pos, fx.Int32))
             weight.append(load_scalar(load_f32, sweights, sorted_pos, fx.Float32))
 
-    for i in range_constexpr(_kMChunks):
-        row_base = fx.Int32(i * 16) + lane_div_16 * fx.Int32(4)
-        for J in range_constexpr(num_acc_n):
-            col = wave * fx.Int32(_n_per_wave) + fx.Int32(J * 16) + lane_mod_16
-            vec = Vec(accm[i][J])
-            for v in range_constexpr(4):
-                idx = (row_base + fx.Int32(v)) * fx.Int32(BN) + col
-                lds_base_fptr[idx] = fx.Float32(vec[v])
+    # acc_phases > 1 stages BM // acc_phases rows of the acc at a time (stage,
+    # barrier, scatter, barrier), so the LDS scratch is that much smaller. Every LDS
+    # read of a phase is consumed by its atomic before the barrier that precedes
+    # the next phase's writes. acc_phases == 1 is the single pass.
+    _ph_rows = BM // acc_phases
+    for ph in range_constexpr(acc_phases):
+        if const_expr(ph > 0):
+            gpu.barrier()
+        for i in range_constexpr(
+            ph * (_kMChunks // acc_phases), (ph + 1) * (_kMChunks // acc_phases)
+        ):
+            row_base = fx.Int32(i * 16 - ph * _ph_rows) + lane_div_16 * fx.Int32(4)
+            for J in range_constexpr(num_acc_n):
+                col = wave * fx.Int32(_n_per_wave) + fx.Int32(J * 16) + lane_mod_16
+                vec = Vec(accm[i][J])
+                for v in range_constexpr(4):
+                    idx = (row_base + fx.Int32(v)) * fx.Int32(BN) + col
+                    lds_base_fptr[idx] = fx.Float32(vec[v])
 
-    gpu.barrier()
-    if const_expr(wait_loads):
-        # The id / weight loads above are consumed inside the per-row-group ifs
-        # below, after earlier groups' atomics. vmcnt counts in issue order, so a
-        # wait on one of them there would also wait for those atomics to return.
-        # Waiting here, where only the small loads are outstanding, removes that.
-        rocdl.s_waitcnt(vmcnt=0)
+        gpu.barrier()
+        if const_expr(wait_loads and ph == 0):
+            # The id / weight loads above are consumed inside the per-row-group ifs
+            # below, after earlier groups' atomics. vmcnt counts in issue order, so a
+            # wait on one of them there would also wait for those atomics to return.
+            # Waiting here, where only the small loads are outstanding, removes that.
+            rocdl.s_waitcnt(vmcnt=0)
 
-    for mr in range_constexpr(M_REPS):
-        row_in_block = fx.Int32(mr * 8) + m_lane
-        token_id = packed[mr] & fx.Int32(0x00FFFFFF)
-        if token_id < i32_M:
-            row_base_addr = (
-                token_id * fx.Int32(N_OUT) + n_block_idx * fx.Int32(BN) + col_start
-            )
-            for s in range_constexpr(_s_count):
-                idx0 = row_in_block * fx.Int32(BN) + col_start + fx.Int32(s * 64)
-                v2 = Vec(
-                    lds_vec_load(
-                        lds_acc_base_i32,
-                        idx0 * 4,
-                        Vec.make_type(2, fx.Float32),
-                        fx.Float32,
-                        align=8,
-                    )
+        for mr in range_constexpr(
+            ph * (M_REPS // acc_phases), (ph + 1) * (M_REPS // acc_phases)
+        ):
+            row_in_block = fx.Int32(mr * 8 - ph * _ph_rows) + m_lane
+            token_id = packed[mr] & fx.Int32(0x00FFFFFF)
+            if token_id < i32_M:
+                row_base_addr = (
+                    token_id * fx.Int32(N_OUT) + n_block_idx * fx.Int32(BN) + col_start
                 )
-                pk = Vec.from_elements(
-                    [v2[0] * weight[mr], v2[1] * weight[mr]], fx.Float32
-                ).to(fx.BFloat16)
-                out_off = row_base_addr + fx.Int32(s * 64)
-                if const_expr(is_gfx942):
-                    fx.atomic_add(
-                        fx.recast_iter(out_elems.type, out_elems + out_off),
-                        pk,
-                        syncscope=fx.rocdl.SyncScope.Agent,
+                for s in range_constexpr(_s_count):
+                    idx0 = row_in_block * fx.Int32(BN) + col_start + fx.Int32(s * 64)
+                    v2 = Vec(
+                        lds_vec_load(
+                            lds_acc_base_i32,
+                            idx0 * 4,
+                            Vec.make_type(2, fx.Float32),
+                            fx.Float32,
+                            align=8,
+                        )
                     )
-                else:
-                    out_frag = fx.make_rmem_tensor(2, fx.BFloat16)
-                    out_frag.store(pk)
-                    fx.copy(atomic_bf16x2, out_frag, out_bf16[None, out_off])
+                    pk = Vec.from_elements(
+                        [v2[0] * weight[mr], v2[1] * weight[mr]], fx.Float32
+                    ).to(fx.BFloat16)
+                    out_off = row_base_addr + fx.Int32(s * 64)
+                    if const_expr(is_gfx942):
+                        fx.atomic_add(
+                            fx.recast_iter(out_elems.type, out_elems + out_off),
+                            pk,
+                            syncscope=fx.rocdl.SyncScope.Agent,
+                        )
+                    else:
+                        out_frag = fx.make_rmem_tensor(2, fx.BFloat16)
+                        out_frag.store(pk)
+                        fx.copy(atomic_bf16x2, out_frag, out_bf16[None, out_off])
 
 
 @flyc.jit
@@ -295,6 +308,8 @@ def _gemm2_body_a16w4(
     dense=False,
     a_rows=None,
     arg_bias=None,
+    lazy_a=False,
+    acc_phases=1,
 ):
     """a16w4/a16wi4/a16w16 stage2 body. K=inter_dim (contraction), N=model_dim (N_OUT).
 
@@ -415,12 +430,35 @@ def _gemm2_body_a16w4(
         b_raw = [b_loader.load_raw(base_k, c) for c in cols]
         b_sc = [b_loader.load_scale(base_k, c) for c in cols]
         gpu.barrier()
-        for ni in range_constexpr(num_acc_n):
-            for ku in range_constexpr(k_unroll):
-                bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
-                for mi in range_constexpr(m_repeat):
-                    a8 = a_loader.load(mi, ku)
-                    _mma(accm[mi][ni], a8, bb)
+        if const_expr(lazy_a):
+            # K step outermost and one A read feeding every N group: an A fragment
+            # is dead after num_acc_n MFMAs instead of staying live until the last
+            # N group, so a K tile holds a few fragments, not all of them. Each
+            # accumulator still sums its K steps in the same order. The read of
+            # the next fragment is issued before this fragment's MFMAs.
+            _a_frag = {}
+            _n_frag = k_unroll * m_repeat
+            for j in range_constexpr(_n_frag):
+                ku = j // m_repeat
+                mi = j % m_repeat
+                for jj in range_constexpr(j, min(j + 2, _n_frag)):
+                    if const_expr(jj not in _a_frag):
+                        _a_frag[jj] = a_loader.load(jj % m_repeat, jj // m_repeat)
+                if const_expr(mi == 0):
+                    bbs = [
+                        b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
+                        for ni in range_constexpr(num_acc_n)
+                    ]
+                a8 = _a_frag.pop(j)
+                for ni in range_constexpr(num_acc_n):
+                    _mma(accm[mi][ni], a8, bbs[ni])
+        else:
+            for ni in range_constexpr(num_acc_n):
+                for ku in range_constexpr(k_unroll):
+                    bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
+                    for mi in range_constexpr(m_repeat):
+                        a8 = a_loader.load(mi, ku)
+                        _mma(accm[mi][ni], a8, bb)
         gpu.barrier()
 
     if const_expr(arg_bias is not None):
@@ -485,6 +523,7 @@ def _gemm2_body_a16w4(
             _is_gfx942,
             dense,
             _ep_wait,
+            acc_phases,
         )
 
 
@@ -622,12 +661,22 @@ def compile_gemm2_a16w4_port(
         and shared_tile_n is None
         and not enable_bias
     )
+    # At tile_m >= 64 the same kernels also read A lazily in the K loop and stage
+    # the acc in row phases no larger than the A tile (see _gemm2_body_a16w4 and
+    # _atomic_bf16_epilog): fewer VGPRs and LDS = the A tile, so more workgroups
+    # fit per CU (t128x128x128: 232 -> 146 VGPR, 64 -> 32 KB).
+    _lazy_a = bool(_acc_over_a and BM >= 64)
+    _acc_phases = 1
+    if _lazy_a:
+        _acc_phases = max(1, -(-(BM * TILE_N * 4) // _a_bytes))
+        if BM % (16 * _acc_phases):
+            _acc_phases = 1
     if _use_reduce:
         _lds_bytes = max(_a_bytes, BM * TILE_N * 2)
     elif reuse_lds:
         _lds_bytes = max(_a_bytes, BM * TILE_N * 4)
     elif _acc_over_a:
-        _lds_bytes = max(_a_bytes, BM * TILE_N * 4)
+        _lds_bytes = max(_a_bytes, BM * TILE_N * 4 // _acc_phases)
     else:
         _lds_bytes = _a_bytes + BM * TILE_N * 4
 
@@ -767,6 +816,8 @@ def compile_gemm2_a16w4_port(
                 rocm_arch=rocm_arch,
                 use_reduce=_use_reduce,
                 topk=_topk,
+                lazy_a=_lazy_a,
+                acc_phases=_acc_phases,
             )
 
         if const_expr(persist):
