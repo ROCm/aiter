@@ -1160,11 +1160,12 @@ def test_flydsl_situv2_1rcp_edge_values(
     """Verify _situ_mul_batch 1-rcp path and 3-rcp fallback on special FP32 values."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
+    from flydsl.expr.typing import T
+
     from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
         _situ_mul_batch,
         global_typed_ptr,
     )
-    from flydsl.expr.typing import T
 
     vals = [
         float("nan"),
@@ -1218,7 +1219,7 @@ def test_flydsl_situv2_1rcp_edge_values(
     }
     _k = flyc.kernel(_k_fn)
 
-    def _launch_fn(g_addr, u_addr, o_addr, stream=fx.Stream(None)):
+    def _launch_fn(g_addr, u_addr, o_addr, stream):
         _k(g_addr, u_addr, o_addr).launch(
             grid=(1, 1, 1), block=(n, 1, 1), stream=stream
         )
@@ -1231,7 +1232,9 @@ def test_flydsl_situv2_1rcp_edge_values(
     }
     _launch = flyc.jit(_launch_fn)
 
-    compiled = flyc.compile(_launch, gate.data_ptr(), up.data_ptr(), out.data_ptr())
+    compiled = flyc.compile(
+        _launch, gate.data_ptr(), up.data_ptr(), out.data_ptr(), fx.Stream(None)
+    )
     compiled(
         gate.data_ptr(), up.data_ptr(), out.data_ptr(), torch.cuda.current_stream()
     )
@@ -1257,8 +1260,8 @@ def test_flydsl_situv2_1rcp_edge_values(
         diff = out[valid].double() - ref[valid].double()
         rel_l2 = torch.linalg.norm(diff) / torch.linalg.norm(ref[valid].double())
         assert rel_l2.item() < 1e-4, f"rel_l2={rel_l2.item():.3e}"
-        # Per-element check catches underflow-to-zero on normal outputs (e.g. gate=-87 or -110).
-        # Skip tiny |gate/beta| or |up/linear_beta| < 1e-3 where 1-exp2(-x) loses bits identically.
+        # Per-element check catches underflow-to-zero on normal outputs (gate=-87).
+        # Skip tiny |x/beta| < 1e-3 where 1-exp2(-x) loses bits identically.
         nz = (
             valid
             & (ref.abs() >= 1e-37)

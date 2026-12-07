@@ -297,7 +297,7 @@ def _situ_mul_batch(gate_values, up_values, beta=1.0, linear_beta=1.0):
             * sigmoid_f32(gate)
             * lbeta_f32
             * tanh_f32(up * lbeta_rcp)
-            for gate, up in zip(gate_values, up_values)
+            for gate, up in zip(gate_values, up_values, strict=True)
         ]
 
     scale_f32 = fx.Float32(beta_val * lbeta_val)
@@ -318,11 +318,11 @@ def _situ_mul_batch(gate_values, up_values, beta=1.0, linear_beta=1.0):
     e_gates = [fx.exp2(ag * neg_log2e, fastmath="afn") for ag in abs_gates]
     rcps = [
         fx.Float32(fx.rocdl.rcp(T.f32, _raw((one + tg) * (one + tu) * (one + eg))))
-        for tg, tu, eg in zip(t_gates, t_ups, e_gates)
+        for tg, tu, eg in zip(t_gates, t_ups, e_gates, strict=True)
     ]
     out = []
     for gate, up, tg, tu, eg, rcp_val in zip(
-        gate_values, up_values, t_gates, t_ups, e_gates, rcps
+        gate_values, up_values, t_gates, t_ups, e_gates, rcps, strict=True
     ):
         sig_num = (gate >= zero).select(one, eg)
         mag = (scale_f32 * sig_num) * (one - tg) * (one - tu) * rcp_val
