@@ -330,22 +330,15 @@ def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool
     """:func:`warm_up_shape` as a tuned-table lookup calls it, at every size
     it looks up: a settled lookup returns at once, and nothing here raises
     into one. ``tuned_file`` is the table's path, or a function that names it
-    (naming a table of the runtime merges its per-model files, which a lookup
-    that warms nothing up must not do on that account). ``gfx`` and
-    ``cu_num`` are what the lookup reads rows for: a lookup for another
-    device than the current GPU warms nothing up, as the entries of a device
-    are filed under its own arch and CU count. ``has_jobs(tuned_file, arch,
-    cu_num, cells)`` says whether the replay would select a job: a process
-    is not started to build nothing.
-
-    On unless ``AITER_FLYDSL_AOT_WARM_UP=0`` or
-    ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``. Returns whether
-    the lookup is settled for this process (a caller that keeps its own
-    record need not ask again): not while the warm-up is off, which a tuner
-    may turn on again."""
+    (naming a runtime table merges its per-model files). A lookup for another
+    device (``gfx``, ``cu_num``) than the current GPU, or one whose shape has
+    no job (``has_jobs(tuned_file, arch, cu_num, cells)``), warms nothing up.
+    Returns whether the lookup is settled for this process: not while the
+    warm-up is off, which a tuner may turn on again."""
+    # Off for now (a prebuild, a tuner): nothing to read the table for.
+    if not shapes_enabled():
+        return False
     if callable(tuned_file):
-        if not shapes_enabled():
-            return False
         try:
             tuned_file = tuned_file()
         except Exception:  # noqa: BLE001  the lookup reports its own table
@@ -359,9 +352,6 @@ def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool
 
         from .aot_cache import _cu_num, _target_arch
 
-        # Off for now (a prebuild, a tuner): nothing to read the table for.
-        if not shapes_enabled():
-            return False
         arch, cu = _target_arch(), _cu_num()
         if (
             (gfx is not None and base_gfx_arch(gfx) != base_gfx_arch(arch))

@@ -4,34 +4,35 @@
 """The warm-up of the shape a tuned fused-MoE lookup asks for."""
 
 import functools
+import logging
 import os
 
-from . import aot_warm_up
+logger = logging.getLogger("aiter")
 
-_FLAGS = ("use_g1u1", "doweight_stage1")
+# Read before anything is imported, as the GEMM lookups read them.
+_SWITCHES = ("AITER_FLYDSL_AOT_WARM_UP", "AITER_FLYDSL_AOT_WARM_UP_SHAPES")
 
 
 def warm_up_tuned_shape(tuned_file, gfx=None, cu_num=None, **cells) -> None:
     """Unless ``AITER_FLYDSL_AOT_WARM_UP=0`` (or
     ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``), build the FlyDSL AOT entries of
-    the shape a tuned fused-MoE lookup asks for, the first time this process
-    looks it up (``aot_warm_up.settle_lookup``, which says what
-    ``tuned_file``, ``gfx`` and ``cu_num`` are): the rows of the table with
-    ``cells`` (``aiter.aot.flydsl.moe._SHAPE_CELLS``: ``model_dim``,
-    ``inter_dim``, ``expert``, ``topk``, ...), at every tuned token count and
-    with every caller-side choice the build's replay makes for them (bias,
-    gate/up layout, ``num_local_tokens``), for the current GPU. Not the
-    table's other shapes: by default the runtime reads the merged table of
-    every model. A shape with no FlyDSL row for the device has no replay: its
-    launches build what they miss."""
-    # No build prebuilds the MoE tables (unless AITER_FLYDSL_AOT_PREBUILD_MOE=1).
-    if not aot_warm_up.shapes_enabled():
+    the rows of ``tuned_file`` with ``cells`` (``moe._SHAPE_CELLS``), at every
+    tuned token count, for the current GPU, the first time this process looks
+    the shape up (``aot_warm_up.settle_lookup``). Nothing here raises into
+    the lookup."""
+    if any(os.environ.get(name, "").strip() == "0" for name in _SWITCHES):
         return
-    for name in _FLAGS:
-        # As the replay compares them: a lookup that passes 1 for True asks
-        # for the same shape.
-        if isinstance(cells.get(name), int):
-            cells[name] = bool(cells[name])
+    try:
+        from aiter.aot.flydsl import moe
+
+        from . import aot_warm_up
+
+        # As the replay compares them, so that one shape has one key however
+        # a lookup spells it (1 or True, torch.bfloat16 or "bfloat16").
+        cells = {name: moe._SHAPE_CELLS[name](value) for name, value in cells.items()}
+    except Exception as error:  # noqa: BLE001  no FlyDSL here (Windows, ...)
+        logger.debug(f"FlyDSL AOT warm-up of tuned MoE shapes is off: {error}")
+        return
     aot_warm_up.settle_lookup(
         "aiter.aot.flydsl.moe", tuned_file, gfx, cu_num, cells, _has_jobs
     )
@@ -48,10 +49,8 @@ def _table_rows(tuned_file: str) -> tuple:
 
 
 def _has_jobs(tuned_file: str, arch: str, cu_num: int, cells: dict) -> bool:
-    """Whether a replay of the shape has a job for the device, as the
-    replay's ``--arch``, ``--cu-num`` and ``--only`` select them. A shape
-    tuned for another device, or one whose rows are all of other backends,
-    would only make the lookup wait for a replay that builds nothing."""
+    """Whether the replay of the shape (``--arch``, ``--cu-num``,
+    ``--only``) has a job: no process is started to build nothing."""
     from aiter.aot.flydsl import moe
 
     if not os.path.isfile(tuned_file):

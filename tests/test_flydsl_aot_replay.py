@@ -1012,7 +1012,10 @@ def _run_aot_with(
         monkeypatch.setattr(common, "AOT_MODULES", common.SHAPE_WARM_UP_MODULES)
     # A build asked to prebuild the tuned MoE tables
     # (AITER_FLYDSL_AOT_PREBUILD_MOE=1); by default it runs MegaMoE only.
-    monkeypatch.setattr(common, "PREBUILD_MOE", prebuild_moe)
+    if prebuild_moe:
+        monkeypatch.setenv(common.PREBUILD_MOE_ENV, "1")
+    else:
+        monkeypatch.delenv(common.PREBUILD_MOE_ENV, raising=False)
     seen = []
     lock = threading.Lock()
     built = threading.Event()
@@ -1125,25 +1128,6 @@ def test_a_build_prebuilds_no_gemm_table_unless_asked(monkeypatch, tmp_path):
 def test_a_build_prebuilds_no_moe_table_unless_asked(monkeypatch, tmp_path):
     """The runtime warms a tuned MoE shape up at its first lookup, so a
     default build replays the MegaMoE profiles only."""
-    import subprocess
-    import sys
-
-    from aiter.aot.flydsl import common
-
-    read = "from aiter.aot.flydsl import common; print(common.PREBUILD_MOE)"
-    env = {**os.environ, "AITER_AOT_IMPORT": "1"}
-    for value, want in ((None, False), ("0", False), ("1", True)):
-        env.pop(common.PREBUILD_MOE_ENV, None)
-        if value is not None:
-            env[common.PREBUILD_MOE_ENV] = value
-        out = subprocess.run(
-            [sys.executable, "-c", read],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert out.stdout.strip().splitlines()[-1] == repr(want), out.stderr
     for workers in (8, 64):
         seen, error = _run_aot_with(
             monkeypatch, tmp_path, workers=workers, gemm=False, prebuild_moe=False
@@ -1943,7 +1927,6 @@ def shape_env(tmp_path, monkeypatch):
         monkeypatch.setattr(aot_warm_up, "_lookups", set())
         gemm_op_common._tuned_shapes.cache_clear()  # it reads a table once
         monkeypatch.setattr(aot_warm_up, "_lookup_errors", set())
-        monkeypatch.setattr(gemm_op_common, "_WARM_UP_ERRORS", set())
 
     new_process()
     state.new_process = new_process
@@ -2152,7 +2135,8 @@ def test_a_moe_replay_selects_the_rows_of_a_shape_and_a_device(moe_shape_env):
         _moe_row(token=16, inter_dim=2048),
         _moe_row(token=16, cu_num=80, gfx="gfx942"),
         _moe_row(token=16, cu_num=304),
-        _moe_row(token=16, expert=""),  # a blank cell serves every value
+        # A two-stage lookup keys on every cell: a blank one is no shape's.
+        _moe_row(token=16, expert=""),
         _moe_row(token=16, use_g1u1="True", dtype="torch.float16"),
         # No FlyDSL kernel.
         _moe_row(token=32, kernel1="moe_ck2stages").replace("flydsl_moe2", "ck2"),
@@ -2163,8 +2147,9 @@ def test_a_moe_replay_selects_the_rows_of_a_shape_and_a_device(moe_shape_env):
     assert {(job["token"], job["expert"]) for job in kept} == {
         ("16", "64"),
         ("64", "64"),
-        ("16", ""),
     }
+    # A flag cell of a frame written back with pandas, as the replay reads it.
+    assert moe._flag("1.0") and not moe._flag("0.0")
     # The cells compare as the lookups key them: number, name, flag.
     assert moe.arch_jobs(
         jobs, "gfx950", 256, {"use_g1u1": "1.0", "dtype": "bfloat16"}
@@ -2200,9 +2185,9 @@ def test_a_moe_lookup_warms_its_shape_up_once(moe_shape_env, monkeypatch):
         "inter_dim=1024",
         "expert=64",
         "topk=8",
-        "dtype=torch.bfloat16",
-        "q_dtype_w=torch.float8_e4m3fn",
-        "q_type=QuantType.per_1x128",
+        "dtype=bfloat16",
+        "q_dtype_w=float8_e4m3fn",
+        "q_type=per_1x128",
         "use_g1u1=True",
         "doweight_stage1=False",
     }
@@ -2219,7 +2204,7 @@ def test_a_moe_lookup_warms_its_shape_up_once(moe_shape_env, monkeypatch):
     assert len(moe_shape_env.commands) == 1
 
 
-@pytest.mark.parametrize("case", ["no flydsl row", "no table", "unreadable rows"])
+@pytest.mark.parametrize("case", ["no flydsl row", "no table"])
 def test_a_moe_lookup_with_nothing_to_build_starts_no_replay(moe_shape_env, case):
     from aiter.ops.flydsl import moe_warm_up
 
@@ -2236,8 +2221,8 @@ def test_a_moe_lookup_with_nothing_to_build_starts_no_replay(moe_shape_env, case
         table += ".missing"
     moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **_MOE_SHAPE)
     assert not moe_shape_env.commands and len(moe_shape_env.settled()) == 1
-    if case == "unreadable rows":
-        # They do not keep the table's other shapes from their warm-up.
+    if case == "no flydsl row":
+        # The unreadable rows do not keep the table's other shapes from theirs.
         shape = {**_MOE_SHAPE, "inter_dim": 2048}
         moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **shape)
         assert len(moe_shape_env.commands) == 1
@@ -2270,8 +2255,9 @@ def test_a_moe_lookup_s_own_values_name_its_rows(moe_shape_env):
     moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **shape)
     [(command, _env)] = moe_shape_env.commands
     only = command[command.index("--only") + 1 :]
-    assert {"q_type=QuantType.per_1x32", "use_g1u1=True"} <= set(only)
-    assert "q_dtype_w=torch.float4_e2m1fn_x2" in only
+    assert {"q_type=per_1x32", "use_g1u1=True", "q_dtype_w=float4_e2m1fn_x2"} <= set(
+        only
+    )
     # No row of the shape with another weight dtype.
     shape["q_dtype_w"] = dtypes.bf16
     moe_warm_up.warm_up_tuned_shape(table, "gfx950", 256, **shape)

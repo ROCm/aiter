@@ -112,8 +112,6 @@ def _has_shape_jobs(tuned_file: str, arch: str, cu_num: int, cells: dict) -> boo
 # The variables that turn the warm-up of a tuned shape off, read before
 # anything else: a lookup must not import FlyDSL to find that out.
 _WARM_UP_SWITCHES = ("AITER_FLYDSL_AOT_WARM_UP", "AITER_FLYDSL_AOT_WARM_UP_SHAPES")
-# Tuned files whose warm-up could not start: reported once, not at every shape.
-_WARM_UP_ERRORS: set = set()
 
 
 def warm_up_tuned_shape(
@@ -148,14 +146,6 @@ def warm_up_tuned_shape(
         # No FlyDSL (it is optional on some installs): no kernel to warm up,
         # and nothing to tell at every table of another backend.
         logger.debug(f"FlyDSL AOT warm-up of tuned GEMM shapes is off: {error}")
-        return True
-    except Exception as error:  # noqa: BLE001  a lookup goes on without it
-        if tuned_file not in _WARM_UP_ERRORS:
-            _WARM_UP_ERRORS.add(tuned_file)
-            logger.warning(
-                f"FlyDSL AOT warm-up of the shapes of {tuned_file} skipped: "
-                f"{type(error).__name__}: {error}"
-            )
         return True
     return aot_warm_up.settle_lookup(
         "aiter.aot.flydsl.gemm",

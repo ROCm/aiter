@@ -158,7 +158,8 @@ def _int(value, default=0) -> int:
 
 
 def _flag(value) -> bool:
-    return str(value or "").strip().lower() in ("1", "true", "yes")
+    # ``1.0``: the cell of a frame written back with pandas.
+    return str(value or "").strip().lower() in ("1", "1.0", "true", "yes")
 
 
 def _name(value) -> str:
@@ -325,12 +326,6 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
     return dedupe_jobs(jobs)
 
 
-def _truth(value) -> bool:
-    """A flag as a lookup's key has it (``_flag``, which reads a row's cell
-    for a build, does not take the ``1.0`` a rewritten frame has)."""
-    return str(value or "").strip().lower() in ("1", "1.0", "true", "yes")
-
-
 # The cells of a tuned row that name the shape a runtime lookup asks for
 # (``--only``), and how each compares: as the lookups do, which key on the
 # number, on the name a table writes (``torch.bfloat16``) or on the flag.
@@ -345,8 +340,8 @@ _SHAPE_CELLS = {
     "dtype": _name,
     "q_dtype_w": _name,
     "q_type": _name,
-    "use_g1u1": _truth,
-    "doweight_stage1": _truth,
+    "use_g1u1": _flag,
+    "doweight_stage1": _flag,
 }
 
 
@@ -390,9 +385,10 @@ def arch_jobs(
 ) -> list[dict]:
     """The jobs a replay for ``arch`` runs: those of rows of its kernel
     family, retargeted to it so that they compile for that arch (strict ->
-    0xeb); with ``cells``, of rows of that shape (``_SHAPE_CELLS``; a row with
-    a blank shape cell serves every value of it, as in the grouped table's
-    lookup); with ``cu_num``, those of a device of that CU count.
+    0xeb); with ``cells``, of rows of that shape (``_SHAPE_CELLS``; a grouped
+    row with a blank shape cell serves every value of it, as its lookup does,
+    while a two-stage lookup keys on the cells exactly); with ``cu_num``,
+    those of a device of that CU count.
 
     A two-stage lookup keys its rows on the CU count. The grouped lookup
     (``_find_grouped_config``) also takes a row without one, and, where the
@@ -411,9 +407,10 @@ def arch_jobs(
         # gfx1250-strict disables F4 WMMA (A0 errata): mxfp4 rows hollow.
         if is_strict_identity(arch) and _FP4 in str(job.get("q_dtype_a") or ""):
             continue
+        wildcard = _is_grouped(job)
         if any(
-            not _no_cell(job.get(key))
-            and _SHAPE_CELLS[key](job[key]) != _SHAPE_CELLS[key](value)
+            not (wildcard and _no_cell(job.get(key)))
+            and _SHAPE_CELLS[key](job.get(key)) != _SHAPE_CELLS[key](value)
             for key, value in cells.items()
         ):
             continue

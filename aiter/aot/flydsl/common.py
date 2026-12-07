@@ -662,8 +662,6 @@ PREBUILD_ENVS = {
     "aiter.aot.flydsl.gemm": PREBUILD_GEMM_ENV,
     "aiter.aot.flydsl.moe": PREBUILD_MOE_ENV,
 }
-# Whether setup.py replays the tuned MoE tables (``run_aot``).
-PREBUILD_MOE = os.environ.get(PREBUILD_MOE_ENV, "0").strip() == "1"
 # The FlyDSL AOT modules setup.py runs beside the MoE and MegaMoE replays,
 # each replaying the runtime of its ops.
 AOT_MODULES = (
@@ -819,17 +817,21 @@ def run_aot(cache_dir: str) -> None:
     os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = cache_dir
 
     from .mega_moe import run as run_mega_moe_replay
-    from .moe import DEFAULT_CSVS as MOE_CSVS
+    from .moe import default_csvs as moe_csvs
     from .moe import run as run_moe_replay
     from .replay import default_replay
     from .replay import run as run_replay
 
+    prebuild_moe = os.environ.get(PREBUILD_MOE_ENV, "0").strip() == "1"
+    # Named on this thread, and only for a build that replays them: naming a
+    # table merges its per-model files.
+    moe_tables = [p for p in moe_csvs() if os.path.isfile(p)] if prebuild_moe else []
     host_modules_built = threading.Event()
 
     def moe_stage() -> str | None:
         try:
             failed = run_moe_replay(
-                [p for p in MOE_CSVS if os.path.isfile(p)],
+                moe_tables,
                 prepared=host_modules_built.set,
             )
         finally:
@@ -844,7 +846,7 @@ def run_aot(cache_dir: str) -> None:
         label = module_name.rsplit(".", 1)[-1].upper()
         return f"FlyDSL {label} replay failed for {failed} arch(es)" if failed else None
 
-    stage_count = 1 + PREBUILD_MOE + len(AOT_MODULES)
+    stage_count = 1 + prebuild_moe + len(AOT_MODULES)
     workers = get_max_workers(sys.maxsize)
     side_by_side = stages_side_by_side(workers, stage_count)
     print(
@@ -860,7 +862,7 @@ def run_aot(cache_dir: str) -> None:
             # dies with the thread that started it (PR_SET_PDEATHSIG).
             pool = ThreadPoolExecutor(side_by_side)
             outcomes = []
-            if PREBUILD_MOE:
+            if prebuild_moe:
                 outcomes.append(pool.submit(moe_stage))
             else:
                 # Each replay process builds the C++ modules it imports.
