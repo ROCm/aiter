@@ -403,8 +403,8 @@ def _rank_main():
 
     skip = t._runtime_skip_reason()
     if skip is not None:
-        print(f"comm_fused differential skipped: {skip}")
-        return 0
+        print(f"comm_fused differential not run: {skip}")
+        return 1
     rank, world, device, group = t._setup_distributed(WORLD)
     if rank != 0:
         t.aiter.logger.setLevel("WARNING")
@@ -450,9 +450,10 @@ def main():
 
     if torch.cuda.device_count() < WORLD:
         print(
-            f"comm_fused differential needs {WORLD} GPUs, has {torch.cuda.device_count()}"
+            f"comm_fused differential not run: needs {WORLD} GPUs, has "
+            f"{torch.cuda.device_count()}"
         )
-        return 0
+        return 1
     cmd = [
         "torchrun",
         "--standalone",

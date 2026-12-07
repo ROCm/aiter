@@ -972,9 +972,10 @@ def main():
 
     if torch.cuda.device_count() < WORLD:
         print(
-            f"mega_moe_v2 differential needs {WORLD} GPUs, has {torch.cuda.device_count()}"
+            f"mega_moe_v2 differential not run: needs {WORLD} GPUs, has "
+            f"{torch.cuda.device_count()}"
         )
-        return 0
+        return 1
     cmd = [
         "torchrun",
         "--standalone",

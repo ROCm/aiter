@@ -23,6 +23,7 @@ creates the pipeline at `prepare`.
 
 import functools
 import numbers
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -39,6 +40,7 @@ from ..engine import (
     _canonical,
     _fused_moe_defaults,
     bucket_range,
+    file_digest,
 )
 from ..execute import executor
 from ..execute.output import _return_output
@@ -48,6 +50,7 @@ from ..segments.comm_gfx1250 import (
     CommCombineGfx1250,
     CommDispatchGfx1250,
     MegaSpec,
+    compact_geometry,
     stage_classes,
     weight_shapes,
 )
@@ -373,6 +376,7 @@ class MegaMoEGfx1250Template(PlanSource):
             "post_gemm2_rms_eps": self.post_gemm2_rms_eps,
             "combine_wire": wire,
             "recv_token_bound": bound,
+            "compact": compact_geometry(dispatch.spec, bound),
         }
         return BucketPlan(
             bucket,
@@ -391,6 +395,12 @@ class MegaMoEGfx1250Template(PlanSource):
             output_lifetime=combine.output_lifetime,
             supports=self._supports,
         )
+
+    def digests(self) -> dict:
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_config_path
+
+        files = [f for f in grouped_config_path().split(os.pathsep) if f]
+        return {"grouped_fmoe_tuned": [file_digest(f) for f in files]}
 
     def _supports(self, tokens: int) -> bool:
         """The pipeline takes at most `max_tokens_per_rank` rows (`forward` raises above,

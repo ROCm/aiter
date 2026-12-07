@@ -178,7 +178,9 @@ def _enum_name(value) -> str:
     return str(value)
 
 
-def _load_grouped_config_rows():
+def grouped_config_path() -> str:
+    """The grouped-GEMM tuning CSVs the tile resolution reads (``os.pathsep``-joined):
+    ``AITER_CONFIG_GROUPED_FMOE``, else aiter's configured file."""
     cfg_path = os.environ.get("AITER_CONFIG_GROUPED_FMOE")
     if not cfg_path:
         try:
@@ -187,6 +189,11 @@ def _load_grouped_config_rows():
             cfg_path = AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE
         except Exception:  # noqa: BLE001
             cfg_path = ""
+    return str(cfg_path)
+
+
+def _load_grouped_config_rows():
+    cfg_path = grouped_config_path()
     cached = _GROUPED_CONFIG_CACHE.get(cfg_path)
     if cached is not None:
         return cached

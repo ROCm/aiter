@@ -28,12 +28,14 @@ import aiter.fused_moe as fm
 from aiter import ActivationType, dtypes
 from aiter.moev2 import engine as eng
 from aiter.moev2 import paths
+from aiter.moev2.engine import _canonical
 from aiter.moev2.migration import mega_moe_gfx1250 as path
 from aiter.moev2.problem import ParallelSpec
-from aiter.moev2.segments.comm_gfx1250 import CommDispatchGfx1250
+from aiter.moev2.segments.comm_gfx1250 import CommDispatchGfx1250, compact_geometry
 from aiter.moev2.segments.grouped_gfx1250 import GROUPED_P2P
 from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe as mm
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import ExpertComputeConfig
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import (
     BatchLayout,
@@ -946,6 +948,42 @@ def test_template_plans(h, monkeypatch):
     assert "layout=expert_grouped" in compact.resolve(4, False).description
     mori = _template(_recipe(combine="mori"))
     assert "combine=mori" in mori.resolve(4, False).description
+
+
+def test_plans_agree_on_the_compact_geometry(h, monkeypatch):
+    """Each rank resolves its compact dispatch's step from its tuning rows and
+    `AITER_TDM_*`, and whether it runs the stage-1 kernel from its own environment: the
+    plans carry both, so ranks that differ disagree before any allocates."""
+    monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx1250")
+    compact = _template(_recipe(dispatch="compact"), recv_token_bound={8: 16})
+    plan = compact.resolve(8, False)
+    geometry = compact_geometry(compact.spec(), 16)
+    align = geometry["step"]["align_m"]
+    assert align > 0 and geometry["capacity"]["cap"] > 0
+    assert f"compact: {_canonical(geometry)}" in plan.identity
+    tile = 16 if align != 16 else 32
+    monkeypatch.setenv("AITER_TDM_TILE_M", str(tile))
+    assert compact_geometry(compact.spec(), 16)["step"]["align_m"] == tile
+    assert compact.resolve(8, False).identity != plan.identity
+    monkeypatch.delenv("AITER_TDM_TILE_M")
+    assert geometry["stage1"] is None  # the shape gate refuses these sizes
+    monkeypatch.setattr(s1f_ctl, "allocates_flags", lambda config: True)
+    stage1 = compact.resolve(8, False).identity
+    assert compact_geometry(compact.spec(), 16)["stage1"]["requant_disabled"] is False
+    monkeypatch.setenv("AITER_S1F_MAX_RECV", "1")
+    assert compact_geometry(compact.spec(), 16)["stage1"]["max_recv"] == 1
+    assert len({plan.identity, stage1, compact.resolve(8, False).identity}) == 3
+    assert compact_geometry(_template().spec(), 16) is None
+
+
+def test_template_digests_the_grouped_tuning_table(tmp_path, monkeypatch):
+    table = tmp_path / "grouped.csv"
+    table.write_text("token\n1\n")
+    monkeypatch.setenv("AITER_CONFIG_GROUPED_FMOE", str(table))
+    first = _template().digests()
+    assert first == {"grouped_fmoe_tuned": [eng.file_digest(table)]}
+    table.write_text("token\n2\n")
+    assert _template().digests() != first
 
 
 @pytest.mark.parametrize(

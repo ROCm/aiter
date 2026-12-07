@@ -50,6 +50,40 @@ def _compact_dispatch():
     return _CompactDispatch
 
 
+def compact_geometry(spec, recv_token_bound) -> dict | None:
+    """What the compact dispatch of `spec` (a `MegaSpec`) resolves in each process for
+    a step with `recv_token_bound`, and every peer's must match: the arena's row
+    geometry and the step's (from the grouped-GEMM tuning rows and the `AITER_TDM_*`
+    overrides), which peers' row offsets follow, and the inputs that decide whether the
+    step runs the stage-1 kernel, which peers run together or not at all. Nothing is
+    allocated. None off the compact dispatch."""
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import MegaMoEConfig
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl import (
+        allocates_flags,
+        gemm1_requant_disabled,
+        s1f_max_recv,
+    )
+
+    dispatch, _ = stage_classes(spec.recipe)
+    if not issubclass(dispatch, _compact_dispatch()):
+        return None
+    config = MegaMoEConfig(recipe=spec.recipe, geometry=spec.geometry())
+    stage = dispatch(config)
+    stage1 = None
+    if allocates_flags(config):
+        stage1 = {
+            "cu": int(get_cu_num()),
+            "max_recv": s1f_max_recv(config.world_size, config.topk),
+            "requant_disabled": gemm1_requant_disabled(),
+        }
+    return {
+        "capacity": dataclasses.asdict(stage.compact),
+        "step": dataclasses.asdict(stage.step_geometry(recv_token_bound)),
+        "stage1": stage1,
+    }
+
+
 def stage_classes(recipe) -> tuple:
     """The `(dispatch, combine)` stage classes `recipe` names."""
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import _stage_classes

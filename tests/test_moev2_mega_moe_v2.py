@@ -772,6 +772,8 @@ def _engine(
         seg_mod, "_mega", lambda: _fake_module(built, **kw)
     ), mock.patch.object(seg_mod, "instance_need", need), mock.patch.object(
         seg_mod, "_mori_pe", lambda: mori_pe
+    ), mock.patch.object(
+        seg_mod, "_weights_off_device", lambda weights, device: []
     ):
         engine = eng.MoeEngine.create(
             template,
@@ -964,6 +966,36 @@ def test_the_engines_group_must_be_mori_s_world(streams, device, monkeypatch):
     with pytest.raises(ValueError, match="rank 0 of a 4-rank group, MORI PE 4 of 8"):
         _engine(template, built, world=4, rank=0, mori_pe=(4, 8))
     assert built == [] and template.segment().mega is None
+
+
+def test_the_construction_weights_must_be_on_the_engines_device(device, monkeypatch):
+    """The staged GEMM2 reads them through their pointers on the launch device."""
+    monkeypatch.setattr(seg_mod, "_mori_pe", lambda: (3, 8))
+    template = path.MegaMoEV2Template(
+        _cpu_weights(4, MODEL),
+        world_size=8,
+        model_dim=MODEL,
+        inter_dim=INTER,
+        experts=32,
+        topk=TOPK,
+        max_tokens_per_rank=64,
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"weights.w1 is on cpu, .* weights.w2_scale is on cpu; the instance "
+        "runs on cuda:0",
+    ):
+        template.segment().check_context(eng.EngineContext(None, 3, 8, None, None))
+    assert template.segment().mega is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_weights_off_device_names_each_tensor_elsewhere():
+    on = torch.zeros(1, device="cuda:0")
+    weights = types.SimpleNamespace(w1=on, w1_scale=on, w2=torch.zeros(1), w2_scale=on)
+    assert seg_mod._weights_off_device(weights, 0) == [("w2", torch.device("cpu"))]
+    weights.w2 = on
+    assert seg_mod._weights_off_device(weights, 0) == []
 
 
 def test_the_instance_runs_on_the_engines_device_not_its_rank(

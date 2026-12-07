@@ -149,6 +149,19 @@ def _mori_pe() -> tuple:
     return ms.shmem_mype(), ms.shmem_npes()
 
 
+def _weights_off_device(weights, device: int) -> list:
+    """`(name, device)` of the construction weights not on `cuda:device`."""
+    on = torch.device("cuda", device)
+    return [
+        (name, t.device)
+        for name, t in zip(
+            ("w1", "w1_scale", "w2", "w2_scale"),
+            (weights.w1, weights.w1_scale, weights.w2, weights.w2_scale),
+        )
+        if t.device != on
+    ]
+
+
 def _device_index(ctx) -> int:
     """The CUDA device the engine runs on: `ctx.device`, else the current one. The
     group's rank need not be it (e.g. a group over GPUs 4 to 7)."""
@@ -339,6 +352,13 @@ class MegaMoEV2Segment(Segment):
                 f"the engine is rank {ctx.rank} of a {ctx.world_size}-rank group, "
                 f"MORI PE {pe} of {npes}: the instance's barriers and peers are "
                 "MORI's, so the engine's group must be MORI's world"
+            )
+        # Launches read the weights the instance is built with through their pointers.
+        off = _weights_off_device(self.weights, device)
+        if off:
+            raise ValueError(
+                ", ".join(f"weights.{name} is on {where}" for name, where in off)
+                + f"; the instance runs on cuda:{device}"
             )
 
     def prepare(self, ctx) -> None:
