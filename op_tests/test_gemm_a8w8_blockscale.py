@@ -291,7 +291,9 @@ def run_flydsl(
     )
 
 
-def test_splitk_deterministic(m, n, k, splitK, backend, kernel_name, repeats=20):
+def test_splitk_deterministic(
+    m, n, k, splitK, backend, kernel_name, preshuffle_b=False, repeats=20
+):
     """A tuned split-K kernel gives the same bits on every call.
 
     With more than two K batches the partials are reduced in K order instead of
@@ -304,12 +306,15 @@ def test_splitk_deterministic(m, n, k, splitK, backend, kernel_name, repeats=20)
     weight = (torch.randn((n, k), device="cuda") / 4).to(dtypes.fp8)
     x_scale = torch.rand([m, scale_k], dtype=dtypes.fp32, device="cuda") + 0.5
     w_scale = torch.rand([scale_n, scale_k], dtype=dtypes.fp32, device="cuda") + 0.5
+    if preshuffle_b:
+        weight = shuffle_weight(weight, layout=(16, 16))
+        x_scale = x_scale.transpose(0, 1).contiguous().view(*x_scale.shape)
 
     def run(split):
         out = torch.empty((m, n), dtype=dtypes.bf16, device="cuda")
         if backend == "cktile":
             return gemm_a8w8_blockscale_cktile(
-                x, weight, x_scale, w_scale, out, False, split, kernel_name
+                x, weight, x_scale, w_scale, out, preshuffle_b, split, kernel_name
             )
         return gemm_a8w8_blockscale_ck(
             x, weight, x_scale, w_scale, out, split, kernel_name
@@ -327,7 +332,8 @@ def test_splitk_deterministic(m, n, k, splitK, backend, kernel_name, repeats=20)
     )
     print(
         f"test_splitk_deterministic(m={m}, n={n}, k={k}, splitK={splitK}, "
-        f"{backend}): mismatching calls={mismatches}/{repeats}, err={err:.4g}"
+        f"{backend}, preshuffle_b={preshuffle_b}): "
+        f"mismatching calls={mismatches}/{repeats}, err={err:.4g}"
     )
     assert mismatches == 0, (
         f"{backend} {kernel_name} splitK={splitK} (m={m}, n={n}, k={k}) differed "
@@ -726,6 +732,8 @@ if get_gfx() == "gfx950":
         (64, 2048, 3072, 3, "cktile", _tile8w),
     ]:
         test_splitk_deterministic(m, n, k, splitK, backend, kernel_name)
+    # Preshuffled B: the CK-Tile K batches add into zeroed workspace slices.
+    test_splitk_deterministic(16, 2048, 3072, 2, "cktile", _tile4w, True)
     test_splitk_concurrent_graphs(16, 34816, 5120, 2, _ck16x64)
 
 # Save results from benchmarks
