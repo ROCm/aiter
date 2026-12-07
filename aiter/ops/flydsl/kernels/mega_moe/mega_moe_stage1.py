@@ -24,6 +24,7 @@ from ..tensor_shim import (
     ptr_buf_tensor,
 )
 from .dispatch import (
+    PAYLOAD_STEP_ROWS,
     DispatchSlot,
     emit_direct_fixed_slot_finalize,
     emit_direct_fixed_slot_payload,
@@ -297,7 +298,7 @@ def compile_mega_moe_stage1(
         # _ev8b / _fc: the epilogue width and the compact two-row payload copy,
         # fixed now; kept so kernel names (and AOT caches) stay stable.
         f"_ev{EPI_EVEC}b"
-        f"{'_fc' if compact_dispatch else ''}"
+        f"{f'_fc_fr{PAYLOAD_STEP_ROWS}h' if compact_dispatch else ''}"
         f"{'_kp2' if PAIR_K else ''}"
         f"{'_ac32' if NARROW_FINAL_A else ''}"
     )

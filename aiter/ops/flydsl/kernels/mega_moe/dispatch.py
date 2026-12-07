@@ -71,6 +71,8 @@ class DispatchSlot(IntEnum):
 
 
 DISPATCH_TABLE_SIZE = max(DispatchSlot) + 1
+# Rows a compact payload producer copies per step (see emit_dispatch_payload).
+PAYLOAD_STEP_ROWS = 4
 
 
 @flyc.jit
@@ -1725,7 +1727,7 @@ def emit_dispatch_payload(
                     scale_table[destination], fx.Int32, unit_elems=4
                 )
 
-        def _row_body(row, wk, token_vals):
+        def _row_body(row, wk, token_vals, pre=None):
             source_token = wk // fx.Int32(fz_k)
             topk_slot = wk % fx.Int32(fz_k)
             group_member_slots = (wk >> fx.Int32(24)) & fx.Int32(0xFF)
@@ -1736,8 +1738,8 @@ def emit_dispatch_payload(
             destination_row = destination_base + row
             source_key = rank * fx.Int32(fz_mtpr) + source_token
 
-            def _copy_route_header(route_index, route_row):
-                weight = weight_buffer[route_index]
+            def _copy_route_header(route_index, route_row, weight_pre=None):
+                weight = weight_buffer[route_index] if weight_pre is None else weight_pre
                 route_slot = route_index % fx.Int32(fz_k)
                 source_encoding = source_key | (route_slot << fx.Int32(24))
                 weight_bits = fx.Float32(weight).bitcast(fx.Int32)
@@ -1782,7 +1784,7 @@ def emit_dispatch_payload(
                             member_base = group_base[member_ge]
                             _copy_route_header(member_route, member_base + row)
                 else:
-                    _copy_route_header(wk, destination_row)
+                    _copy_route_header(wk, destination_row, None if pre is None else pre[0])
 
             payload_row = destination_row
             if const_expr(indexed_payload):
@@ -1795,12 +1797,15 @@ def emit_dispatch_payload(
                         scale_unit = (
                             source_token * fx.Int32(fz_scale_n_i32) + scale_offset
                         ) // fx.Int32(4)
-                        scale = buf_copy_load(
-                            source_scale_vec_buffer,
-                            scale_unit,
-                            fx.Int32,
-                            unit_elems=4,
-                        )
+                        if const_expr(pre is not None):
+                            scale = pre[1]
+                        else:
+                            scale = buf_copy_load(
+                                source_scale_vec_buffer,
+                                scale_unit,
+                                fx.Int32,
+                                unit_elems=4,
+                            )
                         if const_expr(hoist_remote_resources):
                             buf_copy_store(
                                 remote_scale_vec_buffer,
@@ -1883,24 +1888,38 @@ def emit_dispatch_payload(
                     if unit < fx.Int32(fz_n_i32 // 4):
                         buf_copy_store(destination_buffer, unit, vals[j], fx.Int32, unit_elems=4)
 
-        # Two rows per step: both route ids are read back to back and both
-        # rows' loads are in flight before either is stored, instead of one
-        # dependent id read plus ~4 load round trips per row.
-        for row in range(row_begin + row0, row_end, row_stride * 2):
-            row_b = row + row_stride
-            has_b = row_b < row_end
-            wk_a_lane = fx.Int32(0)
-            wk_b_lane = fx.Int32(0)
-            if lane == fx.Int32(0):
-                wk_a_lane = pair_order[source_base + row]
-                wk_b_lane = pair_order[source_base + has_b.select(row_b, row)]
-            wk_a = fx.Int32(fx.rocdl.readfirstlane(T.i32, wk_a_lane))
-            wk_b = fx.Int32(fx.rocdl.readfirstlane(T.i32, wk_b_lane))
-            vals_a = _load_token(wk_a)
-            vals_b = _load_token(wk_b)
-            _row_body(row, wk_a, vals_a)
-            if has_b:
-                _row_body(row_b, wk_b, vals_b)
+        # PAYLOAD_STEP_ROWS rows per step: all their route ids are read back to back and all their payload
+        # loads, and (with scales) the scale and weight loads, are in flight before the first store. A load
+        # issued after a remote store waits for the stores' acknowledgements (loads and stores share one
+        # in-order counter), so the per-row scale and weight loads would drain the link every row.
+        for row in range(row_begin + row0, row_end, row_stride * fx.Int32(PAYLOAD_STEP_ROWS)):
+            rows_k = [row + row_stride * fx.Int32(i) for i in range_constexpr(PAYLOAD_STEP_ROWS)]
+            has_k = [rows_k[i] < row_end for i in range_constexpr(PAYLOAD_STEP_ROWS)]
+            wk_k = []
+            for i in range_constexpr(PAYLOAD_STEP_ROWS):
+                wk_lane = fx.Int32(0)
+                if lane == fx.Int32(0):
+                    wk_lane = pair_order[source_base + has_k[i].select(rows_k[i], row)]
+                wk_k.append(fx.Int32(fx.rocdl.readfirstlane(T.i32, wk_lane)))
+            vals_k = [_load_token(wk_k[i]) for i in range_constexpr(PAYLOAD_STEP_ROWS)]
+            pre_k = [None] * PAYLOAD_STEP_ROWS
+            if const_expr(fz_enable_scales and fz_scale_n_i32 % 4 == 0):
+                for i in range_constexpr(PAYLOAD_STEP_ROWS):
+                    token_i = group_task.select(wk_k[i] & fx.Int32(0xFFFFFF), wk_k[i] // fx.Int32(fz_k))
+                    scale_offset = lane * fx.Int32(4)
+                    scale_ok = scale_offset < fx.Int32(fz_scale_n_i32)
+                    scale_unit = (
+                        token_i * fx.Int32(fz_scale_n_i32) + scale_ok.select(scale_offset, fx.Int32(0))
+                    ) // fx.Int32(4)
+                    scale_i = buf_copy_load(source_scale_vec_buffer, scale_unit, fx.Int32, unit_elems=4)
+                    weight_i = weight_buffer[group_task.select(fx.Int32(0), wk_k[i])]
+                    pre_k[i] = (weight_i, scale_i)
+            for i in range_constexpr(PAYLOAD_STEP_ROWS):
+                if const_expr(i == 0):
+                    _row_body(rows_k[0], wk_k[0], vals_k[0], pre_k[0])
+                else:
+                    if has_k[i]:
+                        _row_body(rows_k[i], wk_k[i], vals_k[i], pre_k[i])
 
         if chunk_active:
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
