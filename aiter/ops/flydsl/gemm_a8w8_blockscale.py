@@ -5,6 +5,7 @@
 plans each launch, compiles one launcher per plan, and owns split-K's
 workspace and tickets."""
 
+import dataclasses
 import functools
 
 import torch
@@ -12,6 +13,7 @@ from torch import Tensor
 
 from ...jit.utils.build_targets import torch_processor_count_to_cu
 from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from .aot_launch import aot_factory
 from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     kernel_fits_shape,
     kernelInstance,
@@ -118,21 +120,33 @@ def _split_tickets(device: torch.device, stream: torch.cuda.Stream) -> _Tickets:
         return _Tickets(device)
 
 
+_PLAN_TYPES = {cls.__name__: cls for cls in (Plan, SkinnyPlan)}
+
+
+def _plan_key(plan: Plan | SkinnyPlan) -> tuple:
+    # The AOT cache keys its disk entries by the factory's arguments, which
+    # must be plain values: a dataclass would keep the launch on the JIT path.
+    return (type(plan).__name__, *dataclasses.astuple(plan))
+
+
+@aot_factory("gemm_a8w8_blockscale")
 @functools.lru_cache(maxsize=1024)
 def _compile_gemm(
     N: int,
     K: int,
     kernel_name: str,
-    device_index: int,
+    device: torch.device,
     out_dtype: torch.dtype,
-    plan: Plan | SkinnyPlan,
+    plan_key: tuple,
 ):
     from .kernels.blockscale_8wave.skinny import compile_gemm_fp8_skinny
     from .kernels.blockscale_8wave.tile import compile_gemm_fp8_8wave
 
     # The output tensor specializes the epilogue and the plan the kernel. Keep
-    # separate launchers since _run_compiled caches the first typed
-    # CompiledFunction on each launcher.
+    # separate launchers since each caches the first typed CompiledFunction it
+    # compiles.
+    kind, *fields = plan_key
+    plan = _PLAN_TYPES[kind](*fields)
     ki = kernels_by_name[kernel_name]
     if isinstance(plan, SkinnyPlan):
         launch = compile_gemm_fp8_skinny(N, K, ki.preshuffle_b, plan)
@@ -183,14 +197,21 @@ def run_gemm_a8w8_blockscale(
 
     import flydsl.expr as fx
 
-    from .kernels.tensor_shim import _run_compiled, ptr_arg
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
     with torch.cuda.device(XQ.device):
         sa, sb = _prepare_scales(x_scale, w_scale, M, N, K, preshuffle_b)
-        launch = _compile_gemm(N, K, kernel_name, XQ.device.index, Out.dtype, plan)
         out_contiguous = Out.contiguous()
         out_type = fx.BFloat16 if Out.dtype == torch.bfloat16 else fx.Float16
-        stream = torch.cuda.current_stream(XQ.device)
+        # Only Out's dtype and the plan vary the launch arguments, so the
+        # compile arguments determine the launcher's argument signature. The
+        # device keeps one launcher per device on the JIT path; on disk the
+        # entry is shared by every device.
+        launch = _compile_gemm.lazy(
+            N, K, kernel_name, XQ.device, Out.dtype, _plan_key(plan)
+        )
+        # Keep matrix dimensions separate in the launch ABI: flattening a
+        # >2**31-element matrix overflows a dynamic i32 FlyDSL extent.
         args = [
             ptr_arg(XQ.contiguous()),
             ptr_arg(WQ.contiguous()),
@@ -207,13 +228,17 @@ def run_gemm_a8w8_blockscale(
                 dtype=torch.float32,
                 device=XQ.device,
             )
+            stream = torch.cuda.current_stream(XQ.device)
             tickets = _split_tickets(XQ.device, stream)
             args += [
                 ptr_arg(ws, fx.Float32),
                 ptr_arg(tickets.buf, fx.Int32),
                 tickets.next_half(),
             ]
-        _run_compiled(launch, *args, fx.Stream(stream))
+            args.append(fx.Stream(stream))
+        else:
+            args.append(current_stream_arg(XQ.device))
+        _run_compiled(launch, *args)
         if out_contiguous is not Out:
             Out.copy_(out_contiguous)
     return Out

@@ -1351,10 +1351,12 @@ def _described(record: _ProviderRecord) -> Mapping[str, Any]:
     """
 
     try:
-        op_versions: Any = {
-            name: sorted(versions)
-            for name, versions in record.provider.op_versions.items()
-        }
+        declared = record.provider.op_versions
+        op_versions: Any = (
+            {name: sorted(versions) for name, versions in declared.items()}
+            if isinstance(declared, Mapping)
+            else sorted(declared)
+        )
     except Exception as error:  # noqa: BLE001 - providers are an isolation boundary
         op_versions = f"<unavailable: {error}>"
     return MappingProxyType(

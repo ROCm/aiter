@@ -838,7 +838,7 @@ _DUMP_SCRIPT = textwrap.dedent("""
     import os, sys, torch
     import flydsl.compiler as flyc
     import flydsl.expr as fx
-    from aiter.ops.flydsl.gemm_a8w8_blockscale import _compile_gemm
+    from aiter.ops.flydsl.gemm_a8w8_blockscale import _compile_gemm, _plan_key
     from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
         kernelInstance,
     )
@@ -854,7 +854,14 @@ _DUMP_SCRIPT = textwrap.dedent("""
                 os.environ["FLYDSL_DUMP_DIR"] = os.path.join(
                     root, f"n{n}_k{k}_ps{ps}_{dt}_m{m}"
                 )
-                launch = _compile_gemm(n, k, kernelInstance(ps).name, 0, dt, plan)
+                launch = _compile_gemm(
+                    n,
+                    k,
+                    kernelInstance(ps).name,
+                    torch.device("cuda", 0),
+                    dt,
+                    _plan_key(plan),
+                )
                 out_type = fx.BFloat16 if dt == torch.bfloat16 else fx.Float16
                 split_args = []
                 if getattr(plan, "splits", 1) > 1:
