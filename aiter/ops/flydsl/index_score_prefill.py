@@ -291,7 +291,8 @@ def index_topk_prefill_nvfp4(
     in no order, 0 for no block. The 16 largest keys of row r's first
     ``ceil(blocks of r / chunk_blocks)`` chunks are its selection, in order:
     every one of its 16 best blocks is in its chunk's 16, though a chunk may
-    hold fewer than its own 16 best (blocks another chunk's rule out). The
+    hold fewer than its own 16 best (blocks another chunk's rule out). A row's
+    blocks are at most those a ``block_table`` row holds. The
     output is not initialised: r's later chunks hold no key or are not written
     (nor are rows past a request's ``cu_seqlens_q``), so the caller masks those
     chunks before taking a row's 16 largest keys.

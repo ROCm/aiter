@@ -145,9 +145,10 @@ def triton_selection(score, valid_blocks, init_blocks, local_blocks, k=16):
 
 
 @benchmark()
-def test_index_topk_prefill_nvfp4(case, pins, chunk_blocks=None):
+def test_index_topk_prefill_nvfp4(case, pins, chunk_blocks=None, table=0):
     """The 16 largest keys of a row are, index for index and in order, ATOM's
-    Triton selection of the scores ``index_score_prefill_nvfp4`` writes."""
+    Triton selection of the scores ``index_score_prefill_nvfp4`` writes.
+    ``table``: the fused op's block table is a view of that many columns."""
     from aiter.ops.flydsl.index_score_prefill import (
         index_score_prefill_nvfp4,
         index_topk_prefill_chunk_blocks,
@@ -164,9 +165,10 @@ def test_index_topk_prefill_nvfp4(case, pins, chunk_blocks=None):
     chunk = chunk_blocks or index_topk_prefill_chunk_blocks(
         q, max_q, len(reqs), max_block
     )
+    blocks = table or max_block  # the blocks the fused op is given
     keys, us = run_perftest(
-        index_topk_prefill_nvfp4, q, payload, scale, *meta, max_block, *pins,
-        chunk_blocks=chunk_blocks,
+        index_topk_prefill_nvfp4, q, payload, scale, bt[:, :blocks], *meta[1:],
+        max_block, *pins, chunk_blocks=chunk_blocks,
     )  # fmt: skip
     assert keys.shape == (heads, q.shape[0], -(-max_block // chunk) * 16)
     for b, (n, cached) in enumerate(reqs):
@@ -175,10 +177,10 @@ def test_index_topk_prefill_nvfp4(case, pins, chunk_blocks=None):
         # A row's lists: of the chunks it reaches (the others are not written).
         reached = (
             torch.arange(keys.shape[2], device="cuda")[None]
-            < ((vb + chunk - 1) // chunk * 16)[:, None]
+            < ((vb.clamp(max=blocks) + chunk - 1) // chunk * 16)[:, None]
         )
         for h in range(heads):
-            want = triton_selection(score[h, rows], vb, *pins)
+            want = triton_selection(score[h, rows, :blocks], vb, *pins)
             top = keys[h, rows].masked_fill(~reached, 0).sort(1, True)[0][:, :16]
             got = ((top & 0xFFFF) - 1).masked_fill(
                 torch.arange(16, device="cuda")[None] >= vb[:, None], -1
@@ -209,6 +211,14 @@ def check_refusals():
             except ValueError:
                 continue
             raise AssertionError(f"argument {at} was not refused")
+        fused = base[:3] + base[4:]  # the fused op takes no score
+        assert op.index_topk_prefill_nvfp4_supported(*fused, 16, 0xFFFF)
+        assert not op.index_topk_prefill_nvfp4_supported(*fused, 16, 0x10000)
+        try:  # a block id past the key's 16 bits
+            op.index_topk_prefill_nvfp4(*fused, 64, 0x10000, 0, 1)
+        except ValueError:
+            return
+        raise AssertionError("max_block 0x10000 was not refused")
     finally:
         host.get_gfx_runtime, op.launch = saved
 
@@ -238,6 +248,9 @@ def main():
     runs = [(p, None) for p in TOPK_PINS] + [(TOPK_PINS[0], 64)]
     cases = [c for c in args.case if c in TOPK_CASES]
     df = [test_index_topk_prefill_nvfp4(c, p, o) for c in cases for p, o in runs]
+    # A block table narrower than max_block: its second chunk holds one block.
+    if "ends_empty" in cases:
+        df.append(test_index_topk_prefill_nvfp4("ends_empty", (2, 3), table=33))
     aiter.logger.info(
         "index_topk_prefill_nvfp4:\n%s", pd.DataFrame(df).to_markdown(index=False)
     )
