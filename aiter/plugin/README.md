@@ -23,7 +23,7 @@ that cannot drift from what dispatch actually hands you:
 | `rmsnorm` | 2 |
 | `rmsnorm_with_add` | 1 |
 | `pertoken_quant` | 1 |
-| `gemm_a8w8_blockscale` | 2 |
+| `gemm_a8w8_blockscale` | 1 |
 | `gemm_a8w8_blockscale_bpreshuffle` | 1 |
 
 If your op is not in that file it is not routed — there is nothing to serve,

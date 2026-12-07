@@ -993,6 +993,58 @@ def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch
         gemm_op_a8w8.gemm_a8w8_blockscale(*flat, isBpreshuffled=True)
 
 
+def test_preshuffled_scales_never_reach_a_provider(monkeypatch):
+    """A provider naming `gemm_a8w8_blockscale` without a version is served the
+    current contract: it is offered row-major calls (v1, unchanged), never a
+    pre-shuffled pair it would read as row-major."""
+    from aiter import plugin
+
+    offered = []
+
+    class Provider:
+        name = "versionless"
+        api_versions = frozenset({plugin.API_VERSION})
+        op_versions = ("gemm_a8w8_blockscale",)
+
+        def select(self, op, args, kwargs):
+            offered.append(op)
+
+    class EntryPoint:
+        name, target = "versionless", Provider()
+
+        def load(self):
+            return self.target
+
+    ran = []
+    monkeypatch.delenv("AITER_PLUGINS", raising=False)
+    plugin._reset_for_testing()
+    monkeypatch.setattr(plugin, "_entry_points", lambda: (EntryPoint(),))
+    plugin.configure(enable=("versionless",), source="test")
+    monkeypatch.setattr(
+        gemm_op_a8w8,
+        "_gemm_mxscale_bpreshuffle_preshuffled",
+        lambda x, w, *a: ran.append("pre") or torch.empty(x.shape[0], w.shape[0]),
+    )
+    monkeypatch.setattr(
+        gemm_op_a8w8,
+        "_gemm_a8w8_blockscale_native",
+        lambda x, w, *a: ran.append("row") or torch.empty(x.shape[0], w.shape[0]),
+    )
+    try:
+        x, w, xs, ws = _preshuffled_operands()
+        gemm_op_a8w8.gemm_a8w8_blockscale(
+            x, w, xs, ws, isBpreshuffled=True, scales_preshuffled=True
+        )
+        assert ran == ["pre"] and offered == []
+        gemm_op_a8w8.gemm_a8w8_blockscale(
+            x, w, torch.empty(300, 16), torch.empty(512, 16), isBpreshuffled=True
+        )
+        assert ran == ["pre", "row"]
+        assert offered == [plugin.Op("gemm_a8w8_blockscale", 1)]
+    finally:
+        plugin._reset_for_testing()
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or gemm_op_a8w8.get_gfx() != "gfx950",
     reason="the preshuffled e8m0 GEMM runs on gfx950",
@@ -1365,7 +1417,7 @@ def test_aot_replays_the_preshuffled_8wave_kernel(tmp_path):
                     aot.replay(job)
             e8m0 = dtypes.fp8_e8m0
             with identified_kernels() as launched:
-                gemm_op_a8w8._gemm_a8w8_blockscale_native(
+                gemm_op_a8w8.gemm_a8w8_blockscale(
                     torch.empty((m, k), dtype=dtypes.fp8, device="cuda"),
                     torch.empty((n, k), dtype=dtypes.fp8, device="cuda"),
                     torch.empty(m * k // 32, dtype=e8m0, device="cuda"),

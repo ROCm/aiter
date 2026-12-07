@@ -1526,7 +1526,6 @@ def gemm_a8w8_blockscale_fake(
     dtype: torch.dtype = dtypes.bf16,
     isBpreshuffled=False,
     split_k: int | None = None,
-    scales_preshuffled: bool = False,
 ) -> torch.Tensor:
     m = XQ.shape[0]
     n = WQ.shape[0]
@@ -1704,7 +1703,9 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
     scales itself can write that layout for exactly the GEMMs this names and
     pass both with ``gemm_a8w8_blockscale(..., isBpreshuffled=True,
     scales_preshuffled=True)``. The 8-wave kernel runs a tail split only on
-    row-major scales, so a split row is left out.
+    row-major scales, so a split row is left out. For one weight the answer
+    can change with M (other rows run bmm or mxpsh on row-major scales), so
+    such a caller keeps the weight's scales in both layouts.
     """
     config = get_mxscale_bpreshuffle_config(m, n, k, "1x32")
     if not _mxfp8_8wave_row(config) or config["libtype"] != "flydsl":
@@ -1872,7 +1873,6 @@ def _gemm_a8w8_blockscale_native(
     dtype: torch.dtype = dtypes.bf16,
     isBpreshuffled: bool = False,
     split_k: int | None = None,
-    scales_preshuffled: bool = False,
 ) -> torch.Tensor:
     """The body of :func:`gemm_a8w8_blockscale`, which routes to no provider.
 
@@ -1881,10 +1881,6 @@ def _gemm_a8w8_blockscale_native(
     calls this one, so that its dry run reaches the FlyDSL kernels of the
     tuned rows, as the bpreshuffle replay names ``out=``.
     """
-    if scales_preshuffled:
-        assert isBpreshuffled, "pre-shuffled scales need (16, 16)-preshuffled weights"
-        assert split_k is None, "pre-shuffled scales take no split_k override"
-        return _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, dtype)
     is_group32 = _group32_w_scale_block(XQ, WQ, x_scale, w_scale) is not None
     # A malformed byte-scale layout must not fall through to FP32 CK dispatch.
     assert (
@@ -1987,15 +1983,41 @@ def _gemm_a8w8_blockscale_native(
         ) from e
 
 
-# v2: scales_preshuffled. A v1 provider is not offered v2 calls, so none reads
-# a pre-shuffled pair as row-major.
-@_route(
-    op="gemm_a8w8_blockscale",
-    version=2,
-    fake=gemm_a8w8_blockscale_fake,
-    mutates_args=[],
-)
-@torch_compile_guard(mutates_args=[], gen_fake=gemm_a8w8_blockscale_fake)
+@_route(op="gemm_a8w8_blockscale", fake=gemm_a8w8_blockscale_fake, mutates_args=[])
+def _gemm_a8w8_blockscale_routed(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    dtype: torch.dtype = dtypes.bf16,
+    isBpreshuffled: bool = False,
+    split_k: int | None = None,
+) -> torch.Tensor:
+    """:func:`gemm_a8w8_blockscale` on row-major scales -- the routed contract,
+    unchanged by ``scales_preshuffled``, which never reaches a provider.
+
+    Returns a newly allocated ``[M, N]`` tensor of ``dtype``; it writes through
+    none of its arguments, and a provider serving it allocates its result too.
+    """
+    return _gemm_a8w8_blockscale_native(
+        XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k
+    )
+
+
+def _gemm_a8w8_blockscale_guard_fake(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    dtype: torch.dtype = dtypes.bf16,
+    isBpreshuffled: bool = False,
+    split_k: int | None = None,
+    scales_preshuffled: bool = False,
+) -> torch.Tensor:
+    return gemm_a8w8_blockscale_fake(XQ, WQ, x_scale, w_scale, dtype)
+
+
+@torch_compile_guard(mutates_args=[], gen_fake=_gemm_a8w8_blockscale_guard_fake)
 def gemm_a8w8_blockscale(
     XQ: Tensor,
     WQ: Tensor,
@@ -2026,14 +2048,19 @@ def gemm_a8w8_blockscale(
     only one that reads it, with a bf16 output. A GEMM
     ``mxscale_bpreshuffle_8wave_kernel`` names no kernel for, or a pair of
     other sizes, raises ValueError. Without the flag a 1-D pair is refused as
-    before.
+    before. These calls do not route: a provider serves
+    :func:`_gemm_a8w8_blockscale_routed`'s contract, row-major scales only.
 
     Returns a newly allocated ``[M, N]`` tensor of ``dtype``; there is no
     caller-owned output buffer on this contract. ``gemm_a8w8_blockscale_bpreshuffle``
     is the one that takes an ``out=``.
     """
-    return _gemm_a8w8_blockscale_native(
-        XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k, scales_preshuffled
+    if scales_preshuffled:
+        assert isBpreshuffled, "pre-shuffled scales need (16, 16)-preshuffled weights"
+        assert split_k is None, "pre-shuffled scales take no split_k override"
+        return _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, dtype)
+    return _gemm_a8w8_blockscale_routed(
+        XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k
     )
 
 

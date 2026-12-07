@@ -91,11 +91,11 @@
   "version": 1
  },
  "gemm_a8w8_blockscale": {
-  "fingerprint": "e54e69e88aa87a17",
-  "signature": "XQ:positional:Tensor, WQ:positional:Tensor, x_scale:positional:Tensor, w_scale:positional:Tensor, dtype:positional:torch.dtype=dtypes.bf16, isBpreshuffled:positional:bool=False, split_k:positional:int | None=None, scales_preshuffled:positional:bool=False, -> torch.Tensor",
+  "fingerprint": "47ec95c460883544",
+  "signature": "XQ:positional:Tensor, WQ:positional:Tensor, x_scale:positional:Tensor, w_scale:positional:Tensor, dtype:positional:torch.dtype=dtypes.bf16, isBpreshuffled:positional:bool=False, split_k:positional:int | None=None, -> torch.Tensor",
   "source": "aiter/ops/gemm_op_a8w8.py",
   "supersedes": [],
-  "version": 2
+  "version": 1
  },
  "gemm_a8w8_blockscale_bpreshuffle": {
   "fingerprint": "51b544c5f32718a6",
