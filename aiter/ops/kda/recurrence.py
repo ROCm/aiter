@@ -108,25 +108,23 @@ def _triton_fwd(fwd_backend: str):
             backend = "flydsl" if supported else "triton"
         else:
             backend = fwd_backend
-        if backend == "triton" and kw["chunk_size"] is None and _flash_kda_blocker():
-            kw = dict(kw, chunk_size=_PIPELINE_CHUNK_SIZE)
         with torch.no_grad():
+            if backend == "flydsl":
+                from aiter.ops.flydsl.kda_chunk import chunk_kda_flydsl
+
+                return chunk_kda_flydsl(q, k, v, g, beta, fwd_backend="flydsl", **kw)
+            if kw["chunk_size"] is None and _flash_kda_blocker():
+                kw = dict(kw, chunk_size=_PIPELINE_CHUNK_SIZE)
             try:
-                return chunk_kimi_delta_attn(
-                    q, k, v, g, beta, fwd_backend=backend, **kw
-                )
+                return chunk_kimi_delta_attn(q, k, v, g, beta, **kw)
             except _gluon_errors() as e:
-                if (
-                    backend != "triton"
-                    or kw["chunk_size"] == _PIPELINE_CHUNK_SIZE
-                    or isinstance(e, torch.OutOfMemoryError)
+                if kw["chunk_size"] == _PIPELINE_CHUNK_SIZE or isinstance(
+                    e, torch.OutOfMemoryError
                 ):
                     raise
                 _disable_flash_kda(f"the FlashKDA forward raised {e!r}")
                 kw = dict(kw, chunk_size=_PIPELINE_CHUNK_SIZE)
-                return chunk_kimi_delta_attn(
-                    q, k, v, g, beta, fwd_backend=backend, **kw
-                )
+                return chunk_kimi_delta_attn(q, k, v, g, beta, **kw)
 
     return fwd
 
@@ -187,11 +185,15 @@ def _gluon_errors() -> tuple[type[BaseException], ...]:
 
 def _triton_bwd(bwd_backend: str):
     def bwd(do, dht, q, k, v, g, beta, *, chunk_size, **kw):
-        from aiter.ops.triton._triton_kernels.kimi_delta_attn import (
-            chunk_delta_attn_bwd,
-        )
+        if bwd_backend == "flydsl":
+            # Falls back to the Triton backward for calls FlyDSL does not serve.
+            from aiter.ops.flydsl.kda_chunk import chunk_kda_bwd as chunk_bwd
+        else:
+            from aiter.ops.triton._triton_kernels.kimi_delta_attn import (
+                chunk_delta_attn_bwd as chunk_bwd,
+            )
 
-        return chunk_delta_attn_bwd(
+        return chunk_bwd(
             do=do,
             dht=dht,
             q=q,
@@ -200,7 +202,6 @@ def _triton_bwd(bwd_backend: str):
             g=g,
             beta=beta,
             chunk_size=chunk_size or _BWD_DEFAULT_CHUNK_SIZE,
-            backend=bwd_backend,
             **kw,
         )
 
