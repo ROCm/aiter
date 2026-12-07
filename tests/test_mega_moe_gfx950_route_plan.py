@@ -930,6 +930,7 @@ _LATE_KNOBS = (
     "epi_tight",
     "khalf_pipe",
     "b_pp",
+    "xcd_n2",
 )
 
 
