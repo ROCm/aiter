@@ -118,14 +118,20 @@
         }
     },
     "paged": {
-        "NEXT_N_LEQ_2": {
+        "NEXT_N_LEQ_1": {
             "BM": 1,
             "TARGET_PROGRAMS": 4096,
             "NUM_BUFFERS": 3,
             "SUB_N": 32
         },
+        "NEXT_N_LEQ_2": {
+            "BM": 2,
+            "TARGET_PROGRAMS": 2048,
+            "NUM_BUFFERS": 3,
+            "SUB_N": 32
+        },
         "NEXT_N_LEQ_4": {
-            "BM": 1,
+            "BM": 2,
             "TARGET_PROGRAMS": 2048,
             "NUM_BUFFERS": 3,
             "SUB_N": 32
