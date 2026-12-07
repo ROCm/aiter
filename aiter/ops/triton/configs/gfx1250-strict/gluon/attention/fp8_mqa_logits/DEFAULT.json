@@ -1,0 +1,11 @@
+{
+  "any": {
+    "any": {
+      "BLOCK_KV": 128,
+      "NUM_WARPS": 4,
+      "LOOP_VARIANT": 1,
+      "NUM_CHAINS": 8,
+      "waves_per_eu": 1
+    }
+  }
+}
