@@ -2722,6 +2722,22 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+def _with_v4_pro_a8w4_g2_unit128(config: MegaMoEConfig) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4-Pro A8W4 large-input GEMM2 below MAX_MTPR_CLASS (every bucket, as the rest of the tune):
+    128-row GEMM2 units (unit128, the GEMM1-style A-major K-loop) with the A look-ahead (unit128_a_look). Half as
+    many units, so half the per-unit claim / wait / close work, and a longer K-loop per unit.
+
+    Measured on gfx950 at 16384 tokens a rank (MTPR 16384; 8 ranks; uniform, zipf 1.0 and hot-expert routing, 3
+    rounds; outputs unchanged bit for bit): 0.947x the 64-row units per call (uniform 0.947, zipf 0.944, hot expert
+    0.951). The deferred unit close (defer_close) on top measured 0.997x (zipf 1.000) and is not used. MTPR 32768
+    runs without ascale_lds, which unit128 needs, and keeps the 64-row units.
+    """
+    return replace(
+        config,
+        fused_stage2=replace(config.fused_stage2, unit128=1, unit128_a_look=1),
+    )
+
+
 def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP4 MiniMax-M3.1 small-input kernel (32 experts per rank, top-4), measured on gfx950 with captured routing:
     the EP4 DeepSeek-V4.1-Flash tune (_tune_v41_flash_ep4_small), both quants, with a BF16 combine wire at any
@@ -2771,7 +2787,7 @@ def _fused_config(
         ):
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
-                config = _with_v4_pro_a8w4_gemm_pipe(config)
+                config = _with_v4_pro_a8w4_g2_unit128(_with_v4_pro_a8w4_gemm_pipe(config))
             if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
                 # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
                 # give more m-blocks than those bytes hold.
