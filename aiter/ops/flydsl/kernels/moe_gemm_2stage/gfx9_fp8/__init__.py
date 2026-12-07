@@ -46,9 +46,14 @@ def compile_gemm(
     mul_routed_weight=False,
     fuse_quant=False,
     down_n_split=1,
+    atomic_output=False,
+    atomic_after_loads=False,
+    weight_nt=False,
+    batch1_splitk_down=False,
+    wide_output_offsets=False,
 ):
     if stage == "gateup":
-        if down_path != "default" or down_output_padding_bytes != 0:
+        if down_path != "default" or down_output_padding_bytes != 0 or atomic_output:
             raise ValueError("Down-specific options cannot be used for Gate/Up")
         return compile_moe_gemm1(
             N=N,
@@ -68,7 +73,10 @@ def compile_gemm(
             has_num_local_tokens=has_num_local_tokens,
             mul_routed_weight=mul_routed_weight,
             fuse_quant=fuse_quant,
+            weight_nt=weight_nt,
         )
+    if batch1_splitk_down and stage != "down":
+        raise ValueError("batch1_splitk_down is a Down option")
     if mul_routed_weight:
         raise ValueError("mul_routed_weight is a Gate/Up option")
     return compile_moe_gemm2(
@@ -90,4 +98,9 @@ def compile_gemm(
         down_output_padding_bytes=down_output_padding_bytes,
         has_num_local_tokens=has_num_local_tokens,
         down_n_split=down_n_split,
+        atomic_output=atomic_output,
+        atomic_after_loads=atomic_after_loads,
+        weight_nt=weight_nt,
+        batch1_splitk_down=batch1_splitk_down,
+        wide_output_offsets=wide_output_offsets,
     )

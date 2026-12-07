@@ -213,6 +213,18 @@ def swiglu_limit_tag(swiglu_limit):
     return f"swiglu_limit={float(swiglu_limit):g}" if swiglu_limit else ""
 
 
+FLYDSL_FALLBACK_TAG = "flydsl_fallback"
+
+
+def flydsl_fallback_tag(tag=""):
+    """`_tag` of a tuned row that a FlyDSL row replaced and keeps next to it in
+    its table: `flydsl_fallback`, which the runtime's table reads, the AOT
+    prebuild and the tuner skip; in a table whose rows carry a tag of their own
+    (the swiglu_limit table) that tag and `;flydsl_fallback`, so the replaced
+    rows of one limit stay apart from another's."""
+    return f"{tag};{FLYDSL_FALLBACK_TAG}" if tag else FLYDSL_FALLBACK_TAG
+
+
 _MOE_A8W4_BYPASS_QUANT = os.environ.get("AITER_MOE_A8W4_BYPASS_QUANT", "0") == "1"
 # Internal benchmark/test hook (not a public switch): set True to force the
 # generic sort+quant path so base-vs-head latency can be measured from one
@@ -2749,6 +2761,26 @@ def _deterministic_metadata(
     )
 
 
+def _limit_row_clamps_silu(cfg, gfx, q_type, q_dtype_w) -> bool:
+    """Whether the kernels a swiglu_limit table row names apply the runtime SiLU
+    clamp: CK's non-split 2-stage SiLU stage 1, or a gfx942 FlyDSL whole-graph
+    row whose pipeline clamps (``runs_clamped_silu``). Any other kernel would
+    run the call unclamped, so such a row is rejected rather than used."""
+    name1 = str(cfg.get("kernelName1", ""))
+    if name1.startswith("impl__flydsl_gfx942__"):
+        if gfx != "gfx942" or q_dtype_w != dtypes.fp8:
+            return False
+        from aiter.ops.flydsl.fused_moe_gfx942 import runs_clamped_silu
+
+        return runs_clamped_silu(name1, q_type)
+    return not (
+        cfg.get("run_1stage", False)
+        or int(cfg.get("ksplit", 0) or 0) > 1
+        or "_silu_" not in name1
+        or "Splitk" in name1
+    )
+
+
 def _swiglu_limit_is_active(swiglu_limit) -> bool:
     """True only when the caller asked for a finite positive clamp bound.
 
@@ -3157,6 +3189,8 @@ def get_2stage_cfgs(
         return result, tier
 
     cfg, cfg_tier = _lookup_cfg(active_cfg_2stages)
+    # The table the row comes from: the swiglu_limit table when it has one.
+    cfg_tables = active_cfg_2stages
     limit_tag = (
         swiglu_limit_tag(swiglu_limit)
         if config_file is None
@@ -3171,23 +3205,41 @@ def get_2stage_cfgs(
         if limit_cfgs is None:
             limit_cfgs = get_cfg_2stages(limit_tune_file, tag=limit_tag)
             cfg_2stages_by_limit_tag[(limit_tune_file, limit_tag)] = limit_cfgs
-        limit_cfg, _ = _lookup_cfg(limit_cfgs)
+        limit_cfg, limit_tier = _lookup_cfg(limit_cfgs)
         if limit_cfg is not None:
-            if (
-                limit_cfg.get("run_1stage", False)
-                or int(limit_cfg.get("ksplit", 0) or 0) > 1
-                or "_silu_" not in str(limit_cfg.get("kernelName1", ""))
-                or "Splitk" in str(limit_cfg.get("kernelName1", ""))
-            ):
+            if not _limit_row_clamps_silu(limit_cfg, gfx, q_type, q_dtype_w):
                 raise ValueError(
-                    "Incompatible runtime SiLU limit tuning row; retune with "
-                    "non-split CK SiLU instances"
+                    "Incompatible runtime SiLU limit tuning row "
+                    f"{limit_cfg.get('kernelName1')!r}: its kernels do not apply "
+                    "swiglu_limit; retune with non-split CK SiLU instances or a "
+                    "gfx942 FlyDSL config whose pipeline clamps"
                 )
-            cfg = limit_cfg
+            cfg, cfg_tier, cfg_tables = limit_cfg, limit_tier, limit_cfgs
         else:
             logger.info(
                 f"[fused_moe] no row for {keys} with {limit_tag}; using default config"
             )
+
+    def _replaced_ck_row():
+        """The tuned CK two-stage row that the row of this call replaced, kept
+        in the row's table under flydsl_fallback_tag (at the row's tier), or
+        None when the table keeps none."""
+        from_limit_table = cfg_tables is not active_cfg_2stages
+        table_file = limit_tune_file if from_limit_table else tune_file
+        tag = flydsl_fallback_tag(limit_tag if from_limit_table else "")
+        replaced_tables = cfg_2stages_by_limit_tag.get((table_file, tag))
+        if replaced_tables is None:
+            replaced_tables = get_cfg_2stages(table_file, tag=tag)
+            cfg_2stages_by_limit_tag[(table_file, tag)] = replaced_tables
+        row, tier = _lookup_cfg(replaced_tables)
+        if (
+            row is None
+            or tier != cfg_tier
+            or not str(row.get("kernelName1", "")).startswith("moe_ck2stages")
+        ):
+            return None
+        return dict(row)
+
     if config_file is None and not limit_tag and _flydsl_stage2_fp8_enabled():
         # Rows that are fastest when stage 2 writes FP8 route rows, e.g. a
         # FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
@@ -3565,8 +3617,9 @@ def get_2stage_cfgs(
     )
     bypass_tuned_config = int(os.environ.get("AITER_BYPASS_TUNE_CONFIG", "0"))
     cfg_name1 = str(cfg.get("kernelName1", "")) if cfg is not None else ""
-    # The block-scaled prefill Gate/Up clamps a SiLU; the block-scaled batch-1
-    # kernels do not.
+    # Every block-scaled FlyDSL pipeline clamps a SiLU (runs_clamped_silu), so
+    # swiglu_limit alone never moves such a row to CK; only the prefill ones run
+    # SwiGLU.
     blockscale_prefill_row = False
     # The CK block-scale pair a gfx942 per_1x128 FlyDSL row falls back to, as a
     # tuned row, for a call its kernels cannot run.
@@ -3579,9 +3632,9 @@ def get_2stage_cfgs(
         and not bypass_tuned_config
     )
     if blockscale_impl_row and not (
-        active_cfg_2stages
+        cfg_tables
         and keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
-        in active_cfg_2stages[0]
+        in cfg_tables[0]
     ):
         # A row of another activation, found through the act_type-agnostic
         # table. The CK rows these rows replace were never in that table (a CK
@@ -3601,7 +3654,9 @@ def get_2stage_cfgs(
         )
 
         blockscale_prefill_row = row_config(cfg_name1).use_prefill
-        blockscale_ck_cfg = _gfx942_blockscale_ck_cfg(
+        # The CK row this row replaced when its table keeps it (the cu_num=304
+        # rows), else the CK pair these shapes were tuned to (the 80-CU rows).
+        blockscale_ck_cfg = _replaced_ck_row() or _gfx942_blockscale_ck_cfg(
             cfg, model_dim, inter_dim, activation, doweight_stage1
         )
         if (
@@ -3624,10 +3679,8 @@ def get_2stage_cfgs(
         # What only these rows cannot run; the whole-graph checks below send
         # every other unsupported call to the same pair.
         row_unsupported = None
-        if clamp_silu_limit and not blockscale_prefill_row:
-            row_unsupported = "swiglu_limit (the batch-1 kernels do not clamp)"
-        elif activation == ActivationType.Swiglu and not blockscale_prefill_row:
-            row_unsupported = "SwiGLU (the batch-1 kernels do not clamp)"
+        if activation == ActivationType.Swiglu and not blockscale_prefill_row:
+            row_unsupported = "SwiGLU (the batch-1 kernels have no SwiGLU)"
         elif _staged_lookup.get():
             # fused_moe_prepare_stage2 / fused_moe_run_stage2 need a separate
             # stage 2, which a whole-graph implementation does not have.
@@ -3649,11 +3702,12 @@ def get_2stage_cfgs(
                 kn1, kn2 = cfg["kernelName1"], cfg["kernelName2"]
                 cfg_name1 = kn1
             blockscale_prefill_row = False
+    # The gfx942 FlyDSL per-token and block-scale pipelines all clamp a SiLU.
     flydsl_gfx942_row = (
         gfx == "gfx942"
         and q_dtype_w == dtypes.fp8
         and cfg_name1.startswith("impl__flydsl_gfx942__")
-        and (q_type == QuantType.per_Token or blockscale_prefill_row)
+        and q_type in (QuantType.per_Token, QuantType.per_1x128)
     )
     if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)

@@ -39,6 +39,11 @@ def compile_moe_gemm2(
     down_output_padding_bytes=0,
     has_num_local_tokens=False,
     down_n_split=1,
+    atomic_output=False,
+    atomic_after_loads=False,
+    weight_nt=False,
+    batch1_splitk_down=False,
+    wide_output_offsets=False,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -65,6 +70,16 @@ def compile_moe_gemm2(
         and down_path == "default"
         and (N // 64) % (2 * down_n_split) == 0
     ), f"Down N split {down_n_split} needs an even count of 64-wide tiles per part"
+    # The prefill Down can add each route's weighted rows straight into the
+    # [M, N] output (zeroed by the sort), like CK stage 2, with no routing sum.
+    assert not atomic_output or (
+        alg == "prefill_1x4" and down_path == "default"
+    ), "atomic output is an option of the default prefill Down"
+    # wide_output_offsets: the atomic output's element offsets are 64-bit, for
+    # an [M, N] output of 2^31 elements or more (the 32-bit ones save registers).
+    assert (
+        not wide_output_offsets or atomic_output
+    ), "wide_output_offsets is an atomic-output option"
     if weight_quant_type == "per_1x128":
         assert down_path == "default", "per_1x128 uses the default Down path"
         assert K % 128 == 0, f"per_1x128 Down requires K divisible by 128, got K={K}"
@@ -90,6 +105,14 @@ def compile_moe_gemm2(
         raise ValueError(f"Unsupported Down path: {down_path}")
     if down_output_padding_bytes != 0:
         raise ValueError("The default Down path does not support output padding")
+    # weight_nt: each expert's weights are read once per call (few rows per
+    # expert), so the prefill Down loads them non-temporally (cache_modifier 2)
+    # and leaves the caches to the activations; so does the split-K batch-1
+    # Down (batch1_splitk_down), whose routes each read their expert once.
+    assert (
+        not weight_nt or alg == "prefill_1x4" or batch1_splitk_down
+    ), "weight_nt is a prefill or split-K batch-1 Down option"
+    w_cache_modifier = 2 if weight_nt else 0
 
     if alg == "splitk":
         assert (
@@ -116,6 +139,25 @@ def compile_moe_gemm2(
             a_scale_lds: fx.Array[fx.Float32, TOPK * a_scale_lds_size, 16]
             a_lds: fx.Array[fx.BFloat16, TOPK * a_lds_size, 16]
             c_reduce_lds: fx.Array[fx.Float32, TOPK * 64, 16]
+
+        # Split-K variant: one workgroup per route and 64 output channels, its
+        # four waves split K and meet in LDS; the routes add up in the output
+        # with BF16 atomics (as CK stage 2), so the output starts cleared.
+        sk_scale_lds_size, sk_a_lds_size = fxh.block_scale_lds_sizes(K, 256)
+
+        @fx.struct
+        class SplitKBuffers:
+            a_scale_lds: fx.Array[fx.Float32, sk_scale_lds_size, 16]
+            a_lds: fx.Array[fx.BFloat16, sk_a_lds_size, 16]
+
+        @fx.union
+        class SplitKStorage:
+            c_reduce_lds: fx.Array[fx.Float32, 16 * 64 * 4, 16]
+            a: SplitKBuffers
+
+    assert not batch1_splitk_down or (
+        alg == "batch1" and weight_quant_type == "per_1x128" and K % 256 == 0
+    ), "the split-K batch1 Down is a per_1x128 option and needs K divisible by 256"
 
     if weight_dtype == "bf16":
         weight_dtype = fx.BFloat16
@@ -525,6 +567,87 @@ def compile_moe_gemm2(
                 out_frag.store(_f32_to_bf16(acc))
                 fx.copy(cp_atom_w, out_frag, dst)
 
+    @flyc.kernel
+    def moe_2stage_down_batch1_blockscale_splitk(
+        p_input: fx.Pointer,
+        p_weight: fx.Pointer,
+        p_output: fx.Pointer,
+        p_topk_ids: fx.Pointer,
+        p_topk_weights: fx.Pointer,
+        p_w_scale: fx.Pointer,
+        p_num_local_tokens: fx.Pointer,
+    ):
+        tid = gpu.thread_idx.x
+        blk_n = gpu.block_idx.x
+        e_idx = gpu.block_idx.y
+        batch_idx = gpu.block_idx.z
+        route_idx = batch_idx * TOPK + e_idx
+
+        arg_p_input = fx.make_view(
+            fxh._as_ptr(p_input) + fx.Int64(route_idx) * K,
+            fx.make_layout((BLOCK_TILE_SIZE_M, K), (0, 1)),
+        )
+        p_weight = fx.recast_iter(fx.Uint8, fxh._as_ptr(p_weight))
+        arg_p_topk_ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_topk_ids))
+        arg_p_topk_weights = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weights))
+        expert_id = arg_p_topk_ids[route_idx]
+        if const_expr(has_num_local_tokens):
+            # Rows at and past the count (CUDA-graph padding) run no route.
+            num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
+            expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
+        if const_expr(E is not None):
+            # An id at or past the expert count is no route, as sorting drops it.
+            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
+        lds = fx.SharedAllocator().allocate(SplitKStorage)
+        lds.c_reduce_lds = lds.c_reduce_lds.peek()
+        lds.a = lds.a.peek()
+        # Routing gives pad rows expert -1, which sorting would drop.
+        if expert_id >= 0:
+            topk_weight = fx.Float32(arg_p_topk_weights[route_idx])
+            arg_p_weight = _make_down_weight_view(p_weight, expert_id)
+            # a2 takes its per-1x128 e4m3 rounding here, not in a quant launch.
+            fxh.block_quant_to_lds(
+                arg_p_input, K, lds.a.a_scale_lds.ptr, lds.a.a_lds.ptr, tid, 256
+            )
+            block_scale = fxh.BlockScale(
+                lds.a.a_lds.ptr,
+                lds.a.a_scale_lds.ptr,
+                fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
+                + expert_id * ((N // 128) * (K // 128)),
+                lambda atom: (fx.Int32(blk_n) * BLOCK_TILE_SIZE_N + 16 * atom)
+                // fxh.BLOCK_SCALE_K,
+            )
+            c_frag = gemm_splitk(
+                BLOCK_TILE_SIZE_M,
+                BLOCK_TILE_SIZE_N,
+                TILE_K,
+                blk_n,
+                arg_p_input,
+                arg_p_weight,
+                lds,
+                splitk_waves=4,
+                a_with_index=False,
+                block_scale=block_scale,
+                weight_nt=weight_nt,
+            )
+            # After the reduction thread t < 16 holds tile row 0, channels
+            # 32 s + 2 t + v (v, s in {0, 1}) at element v + 2 s.
+            if tid < 16:
+                vals = c_frag.load() * topk_weight
+                out_bf16 = _f32_to_bf16(vals)
+                for sub in range_constexpr(BLOCK_TILE_SIZE_N // 32):
+                    pair = Vec.from_elements(
+                        [out_bf16[2 * sub], out_bf16[2 * sub + 1]], fx.BFloat16
+                    )
+                    ptr = (
+                        fxh._as_ptr(p_output)
+                        + fx.Int64(batch_idx) * N
+                        + fx.Int64(blk_n) * BLOCK_TILE_SIZE_N
+                        + sub * 32
+                        + fx.Int32(tid) * 2
+                    )
+                    fxh.atomic_add_bf16(ptr, pair)
+
     flyobj = fxh.FlyObjCache()
 
     @flyc.kernel
@@ -580,7 +703,7 @@ def compile_moe_gemm2(
 
             arg_p_weight = fx.rocdl.make_buffer_tensor(arg_p_weight, max_size=False)
             arg_p_output = fx.rocdl.make_buffer_tensor(arg_p_output, max_size=False)
-            if fx.const_expr(BLOCK_TILE_SIZE_M == 16):
+            if fx.const_expr(BLOCK_TILE_SIZE_M == 16 and not atomic_output):
                 # sorted_sum reads only routed rows, and at 16 rows most of a
                 # block is padding: a thread whose row is padding stores out of
                 # the buffer's range, which drops the store. (The coalesced
@@ -671,7 +794,14 @@ def compile_moe_gemm2(
                 # One 64-bit atom per thread and K block: thread -> (row, 8 K).
                 a_in_atom = flyobj.get_buffer_copy_atom(arg_p_input.dtype, 64)
                 a_lds_atom = flyobj.get_universal_copy_atom(act_dtype, 64)
-                a_stage = fx.make_rmem_tensor(fx.make_layout(8, 1), act_dtype)
+                # With streamed weights (weight_nt) the activations and weights
+                # are fetched two K blocks ahead: two register stages for the
+                # activations and three weight buffers.
+                k_ahead = 2 if weight_nt else 1
+                a_stages = [
+                    fx.make_rmem_tensor(fx.make_layout(8, 1), act_dtype)
+                    for _ in range(k_ahead)
+                ]
                 a_lds_dst = []
                 for a_block in lds_a_blocks:
                     for dst, row, col in fxh.all_copy_atoms(
@@ -698,11 +828,13 @@ def compile_moe_gemm2(
                         + kb * 128
                     )
                     fx.copy(
-                        a_in_atom, fx.make_view(atom_ptr, fx.make_layout(8, 1)), a_stage
+                        a_in_atom,
+                        fx.make_view(atom_ptr, fx.make_layout(8, 1)),
+                        a_stages[kb % k_ahead],
                     )
 
-                def publish_a_block(buf):
-                    fx.copy(a_lds_atom, a_stage, a_lds_dst[buf])
+                def publish_a_block(kb):
+                    fx.copy(a_lds_atom, a_stages[kb % k_ahead], a_lds_dst[kb % 2])
 
                 lds_a_tiles = [
                     fx.flat_divide(a_block, (BLOCK_M, BLOCK_K))
@@ -979,9 +1111,80 @@ def compile_moe_gemm2(
             thrv_out = tcopyLDS.partition_D(arg_p_output)
             fragOut = fx.make_fragment_like(thrv_ldsC[None, None, None, 0])
 
+            if fx.const_expr(atomic_output):
+                # The output is [M, N]: each thread adds its atoms of the
+                # coalesced copy to its routes' token rows. A thread's atoms
+                # share one column and step over rows; its offset in a fake
+                # column-major (BLOCK_M, BLOCK_N) tile gives both.
+                fake_tile = fx.make_view(
+                    fx.inttoptr(
+                        fx.PointerType.get(fx.Int8.ir_type, 1, 512), fx.Int32(0)
+                    ),
+                    fx.make_layout((BLOCK_M, BLOCK_N), (1, BLOCK_M)),
+                )
+                # 32-bit atoms: a wave's lanes add to consecutive words, two
+                # whole 128-byte output rows per atomic instruction.
+                tcopy_atomic, cp_ldsc_atomic = flyobj.get_tiled_copy_coalesced_mn(
+                    ldsC[None, None, 0], copy_atom_bits=32, num_threads=256
+                )
+                thrv_ldsC_atomic = tcopy_atomic.partition_S(ldsC)
+                frag_atomic = fx.make_fragment_like(
+                    thrv_ldsC_atomic[None, None, None, 0]
+                )
+                fake_thr = tcopy_atomic.partition_S(fake_tile)
+                thr_offset = fx.Int32(fx.ptrtoint(fx.get_iter(fake_thr)))
+                out_rep_m = fx.size(fx.get_shape(frag_atomic)[1]).to_py_value()
+                assert fx.size(fx.get_shape(frag_atomic)[2]).to_py_value() == 1
+                out_bf16 = fxh._as_ptr(p_output, fx.BFloat16)
+                # Element offset of each atom's output row and column, or -1
+                # for a padding route (past M, or a slot past TOPK), which
+                # adds nothing. 32-bit (fewer registers) unless the host says
+                # M * N reaches 2^31 elements (wide_output_offsets).
+                out_offsets = []
+                for m in fx.range_constexpr(out_rep_m):
+                    offset = (
+                        thr_offset
+                        + fx.crd2idx((0, m, 0), fx.get_layout(fake_thr)).to_py_value()
+                    )
+                    route = arg_p_sorted_ids[offset % BLOCK_M]
+                    token = route & 0xFFFFFF
+                    if fx.const_expr(wide_output_offsets):
+                        out_offsets.append(
+                            (token < M).select(
+                                (((route >> 24) & 0xFF) < TOPK).select(
+                                    fx.Int64(token) * N + fx.Int64(offset // BLOCK_M),
+                                    fx.Int64(-1),
+                                ),
+                                fx.Int64(-1),
+                            )
+                        )
+                    else:
+                        out_offsets.append(
+                            (token < M).select(
+                                (((route >> 24) & 0xFF) < TOPK).select(
+                                    token * N + offset // BLOCK_M, fx.Int32(-1)
+                                ),
+                                fx.Int32(-1),
+                            )
+                        )
+
             def postprocess_store2vmem(n, ldsc_idx):
-                fx.copy(cp_ldsc, thrv_ldsC[None, None, None, ldsc_idx], fragOut)
-                fx.copy(cp_atom_out_128b, fragOut, thrv_out[None, None, None, 0, n])
+                if fx.const_expr(atomic_output):
+                    fx.copy(
+                        cp_ldsc_atomic,
+                        thrv_ldsC_atomic[None, None, None, ldsc_idx],
+                        frag_atomic,
+                    )
+                    for m in fx.range_constexpr(out_rep_m):
+                        out_offset = out_offsets[m]
+                        if out_offset >= 0:
+                            fxh.atomic_add_bf16(
+                                out_bf16 + (out_offset + n * BLOCK_N),
+                                frag_atomic[None, m, 0].load(),
+                            )
+                else:
+                    fx.copy(cp_ldsc, thrv_ldsC[None, None, None, ldsc_idx], fragOut)
+                    fx.copy(cp_atom_out_128b, fragOut, thrv_out[None, None, None, 0, n])
 
             def hot_loop_scheduler():
                 num_mfma_inst = (BLOCK_M // 16) * (
@@ -1026,7 +1229,7 @@ def compile_moe_gemm2(
                         ]
                         for t in fx.range_constexpr(nBN)
                     ]
-                    for _ in fx.range_constexpr(2)
+                    for _ in fx.range_constexpr(k_ahead + 1)
                 ]
 
                 def fetch_w_block(kb, buf):
@@ -1042,6 +1245,7 @@ def compile_moe_gemm2(
                                     kb * (128 // BLOCK_K) + k,
                                 ],
                                 frag_w[buf][t][k],
+                                cache_modifier=w_cache_modifier,
                             )
 
                 folded_scales = []
@@ -1058,16 +1262,20 @@ def compile_moe_gemm2(
                         ]
                     )
 
+                w_bufs = k_ahead + 1
                 fetch_a_block(0)
                 fetch_w_block(0, 0)
+                if fx.const_expr(k_ahead == 2 and k_blocks > 1):
+                    fetch_a_block(1)
+                    fetch_w_block(1, 1)
                 publish_a_block(0)
                 fx.gpu.barrier()
                 frag_act = mm.make_fragment_B(lds_a_tiles[0])
                 for kb in fx.range_constexpr(k_blocks):
                     buf = kb % 2
-                    if fx.const_expr(kb + 1 < k_blocks):
-                        fetch_a_block(kb + 1)
-                        fetch_w_block(kb + 1, buf ^ 1)
+                    if fx.const_expr(kb + k_ahead < k_blocks):
+                        fetch_a_block(kb + k_ahead)
+                        fetch_w_block(kb + k_ahead, (kb + k_ahead) % w_bufs)
                     flyobj.load_tiled_mma_fragB(
                         mm, lds_a_tiles[buf], None, frag_act, copy_atom_bits=128
                     )
@@ -1077,7 +1285,7 @@ def compile_moe_gemm2(
                             fx.gemm(
                                 mm,
                                 fragP,
-                                frag_w[buf][t][k],
+                                frag_w[kb % w_bufs][t][k],
                                 frag_act[None, None, None, 0, k],
                                 fragP,
                             )
@@ -1101,7 +1309,7 @@ def compile_moe_gemm2(
                                         )
                                     )
                     if fx.const_expr(kb + 1 < k_blocks):
-                        publish_a_block(buf ^ 1)
+                        publish_a_block(kb + 1)
                         fx.rocdl.sched_barrier(0)
                         fx.gpu.barrier()
 
@@ -1118,7 +1326,10 @@ def compile_moe_gemm2(
                 frag_weights = [None, None]
                 frag_pc_scales = [None, None]
                 frag_weights[0] = flyobj.load_tiled_mma_fragA(
-                    mm, weight, [None, None, n_tile(0), None]
+                    mm,
+                    weight,
+                    [None, None, n_tile(0), None],
+                    cache_modifier=w_cache_modifier,
                 )
                 if fx.const_expr(arg_w_scale is not None):
                     frag_pc_scales[0] = flyobj.load_tiled_mma_fragC(
@@ -1135,7 +1346,10 @@ def compile_moe_gemm2(
 
                 gemm_compute(frag_weights[0], frag_pc_scales[0], fragC[0])
                 frag_weights[1] = flyobj.load_tiled_mma_fragA(
-                    mm, weight, [None, None, n_tile(1), None]
+                    mm,
+                    weight,
+                    [None, None, n_tile(1), None],
+                    cache_modifier=w_cache_modifier,
                 )
                 if fx.const_expr(arg_w_scale is not None):
                     frag_pc_scales[1] = flyobj.load_tiled_mma_fragC(
@@ -1150,9 +1364,14 @@ def compile_moe_gemm2(
                 for n_local, state in range(0, nBN - 2, 2, init=[]):
                     n = n_tile(n_local)
                     fxh.asm_mark("aaa")
-                    postprocess_store2vmem(n, 0)
+                    if fx.const_expr(not (atomic_output and atomic_after_loads)):
+                        postprocess_store2vmem(n, 0)
                     flyobj.load_tiled_mma_fragA(
-                        mm, weight, [None, None, n + 2, None], frag_weights[0]
+                        mm,
+                        weight,
+                        [None, None, n + 2, None],
+                        frag_weights[0],
+                        cache_modifier=w_cache_modifier,
                     )
                     if fx.const_expr(
                         arg_w_scale is not None and weight_quant_type != "per_tensor"
@@ -1162,6 +1381,11 @@ def compile_moe_gemm2(
                         )
                     if fx.const_expr(block_scale):
                         load_block_scales(n + 2, frag_pc_scales[0])
+                    if fx.const_expr(atomic_output and atomic_after_loads):
+                        # The atomics follow the next tile's loads, so waiting
+                        # on those loads does not wait on the atomics (the
+                        # host picks the order; see _atomic_after_loads).
+                        postprocess_store2vmem(n, 0)
                     gemm_compute(frag_weights[1], frag_pc_scales[1], fragC[1])
                     postprocess_store2lds(fragC[1], 1)
 
@@ -1170,9 +1394,14 @@ def compile_moe_gemm2(
 
                     fxh.asm_mark("bbb")
 
-                    postprocess_store2vmem(n + 1, 1)
+                    if fx.const_expr(not (atomic_output and atomic_after_loads)):
+                        postprocess_store2vmem(n + 1, 1)
                     flyobj.load_tiled_mma_fragA(
-                        mm, weight, [None, None, n + 3, None], frag_weights[1]
+                        mm,
+                        weight,
+                        [None, None, n + 3, None],
+                        frag_weights[1],
+                        cache_modifier=w_cache_modifier,
                     )
 
                     if fx.const_expr(
@@ -1183,6 +1412,8 @@ def compile_moe_gemm2(
                         )
                     if fx.const_expr(block_scale):
                         load_block_scales(n + 3, frag_pc_scales[1])
+                    if fx.const_expr(atomic_output and atomic_after_loads):
+                        postprocess_store2vmem(n + 1, 1)
                     gemm_compute(frag_weights[0], frag_pc_scales[0], fragC[0])
                     postprocess_store2lds(fragC[0], 0)
 
@@ -1244,6 +1475,21 @@ def compile_moe_gemm2(
         CompilationContext.get_current()
         num_n_blocks = fxh.div_up(N, BLOCK_TILE_SIZE_N)
         batch_size = task_num // TOPK
+        if const_expr(batch1_splitk_down):
+            moe_2stage_down_batch1_blockscale_splitk(
+                p_input,
+                p_weight,
+                p_output,
+                p_topk_ids,
+                p_topk_weights,
+                p_w_scale,
+                p_num_local_tokens,
+            ).launch(
+                grid=(num_n_blocks, TOPK, batch_size),
+                block=(256, 1, 1),
+                stream=stream,
+            )
+            return
         if const_expr(weight_quant_type == "per_1x128"):
             moe_2stage_down_batch1_blockscale(
                 p_input,

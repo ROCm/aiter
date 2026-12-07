@@ -125,6 +125,9 @@ def get_down_device_config():
 
 # gfx942 raw-buffer aux bit 1 selects the non-temporal policy for Down output stores.
 DOWN_STORE_CACHE_MODIFIER = 2
+# The same policy for weight loads that no other workgroup of the launch reads
+# again (weight_nt): they then neither fill nor evict the L2 and MALL.
+STREAM_LOAD_CACHE_MODIFIER = 2
 
 
 class BufferTensor(fx.Tensor):
@@ -563,9 +566,9 @@ class FlyObjCache:
         return fx.make_copy_atom(fx.UniversalCopy(copy_bits), dtype)
 
     @local_cache
-    def get_buffer_copy_atom(self, dtype, copy_bits):
+    def get_buffer_copy_atom(self, dtype, copy_bits, cache_modifier=0):
         assert copy_bits % dtype.width == 0
-        return fx.make_copy_atom(fx.rocdl.BufferCopy(copy_bits), dtype)
+        return fx.make_copy_atom(fx.rocdl.BufferCopy(copy_bits, cache_modifier), dtype)
 
     @local_cache
     def get_tiled_mma_copy(self, copy_atom, mm, abc, tid=None):
@@ -615,10 +618,14 @@ class FlyObjCache:
         return thrcopy.retile(frag)
 
     @flyc.jit
-    def load_tiled_mma_frag(self, mm, src, slice_coord, dst, abc, copy_atom_bits=128):
+    def load_tiled_mma_frag(
+        self, mm, src, slice_coord, dst, abc, copy_atom_bits=128, cache_modifier=0
+    ):
         assert abc in ["A", "B", "C"]
         if fx.const_expr(src.address_space == rocdl.TargetAddressSpace.BufferDesc):
-            copy_atom = self.get_buffer_copy_atom(src.dtype, copy_atom_bits)
+            copy_atom = self.get_buffer_copy_atom(
+                src.dtype, copy_atom_bits, cache_modifier
+            )
         else:
             copy_atom = self.get_universal_copy_atom(src.dtype, copy_atom_bits)
         tcopy = self.get_tiled_mma_copy(copy_atom, mm, abc)
@@ -647,9 +654,11 @@ class FlyObjCache:
         return frag
 
     def load_tiled_mma_fragA(
-        self, mm, src, slice_coord=None, dst=None, copy_atom_bits=128
+        self, mm, src, slice_coord=None, dst=None, copy_atom_bits=128, cache_modifier=0
     ):
-        return self.load_tiled_mma_frag(mm, src, slice_coord, dst, "A", copy_atom_bits)
+        return self.load_tiled_mma_frag(
+            mm, src, slice_coord, dst, "A", copy_atom_bits, cache_modifier
+        )
 
     def load_tiled_mma_fragB(
         self, mm, src, slice_coord=None, dst=None, copy_atom_bits=128
@@ -1015,14 +1024,23 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         return index_frag
 
     def _setup_b_operand(
-        arg_p_weight, arg_p_input, tiled_mma, blk_n, TILE_N, tile_k_per_wg, tid
+        arg_p_weight,
+        arg_p_input,
+        tiled_mma,
+        blk_n,
+        TILE_N,
+        tile_k_per_wg,
+        tid,
+        cache_modifier=0,
     ):
         if weight_dtype == fx.BFloat16:
             b_tensor = fx.rocdl.make_buffer_tensor(arg_p_weight, max_size=False)
             b_tile = fx.flat_divide(b_tensor, fx.make_tile(TILE_N, tile_k_per_wg))[
                 None, None, blk_n, None
             ]
-            b_cp_atom_r = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), weight_dtype)
+            b_cp_atom_r = fx.make_copy_atom(
+                fx.rocdl.BufferCopy128b(cache_modifier=cache_modifier), weight_dtype
+            )
             b_tiled_thr = fx.make_tiled_copy_B(b_cp_atom_r, tiled_mma).get_slice(tid)
             b_tensor_thr = b_tiled_thr.partition_S(b_tile)
             b_frag = [
@@ -1055,7 +1073,9 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         b_tile = fx.flat_divide(b_tensor_u32, fx.make_tile(TILE_N, tile_k_per_wg // 4))[
             None, None, blk_n, None
         ]
-        b_cp_atom_r = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Uint32)
+        b_cp_atom_r = fx.make_copy_atom(
+            fx.rocdl.BufferCopy128b(cache_modifier=cache_modifier), fx.Uint32
+        )
         # Preserve the preshuffled FP8 mapping while grouping four values per dword.
         n_mma = fx.get_scalar(fx.size(fx.select(tiled_mma.tile_size_mnk, [1])))
         _tvB = tiled_mma.tv_layout_B_tiled
@@ -1091,6 +1111,7 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         a_with_index=True,
         block_scale=None,
         tid=None,
+        weight_nt=False,
     ):
         if const_expr(tid is None):
             tid = gpu.thread_idx.x
@@ -1176,7 +1197,14 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         ]
 
         b_cp_atom_r, b_tensor_thr, b_frag, b_frag_retile = _setup_b_operand(
-            arg_p_weight, arg_p_input, tiled_mma, blk_n, TILE_N, tile_k_per_wg, tid
+            arg_p_weight,
+            arg_p_input,
+            tiled_mma,
+            blk_n,
+            TILE_N,
+            tile_k_per_wg,
+            tid,
+            STREAM_LOAD_CACHE_MODIFIER if weight_nt else 0,
         )
 
         c_fake_tensor = fx.make_view(

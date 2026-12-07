@@ -14,6 +14,7 @@ import dataclasses
 import functools
 import itertools
 import os
+import re
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -26,6 +27,7 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
     AUX_SORT_OPUS,
     _staged_2stage_cfgs,
+    flydsl_fallback_tag,
     fused_topk,
     get_2stage_cfgs,
     moe_sorting,
@@ -268,13 +270,49 @@ def test_config_strings():
     # Rows tuned before the Down suffix existed keep loading as the default Down.
     for legacy in ("16_16_16_False", "64_128_128_True", "64_256_128_True"):
         assert Config.from_string(legacy) == Config.from_string(f"{legacy}:default:0")
-    # Tiles without the direct-decoding flag keep their meaning.
-    assert Config.from_string("16_16_16_False_False:default:0") == Config.from_string(
-        "16_16_16_False:default:0"
-    )
+    # Every config named by a tuned row is spelled canonically.
+    tuned_names = 0
+    for path in (Path(aiter.__file__).parent / "configs").rglob("*.csv"):
+        for name in re.findall(rf"impl__{IMPL}__([^,\s\"]+)", path.read_text()):
+            Config.from_string(name)
+            tuned_names += 1
+    assert tuned_names, "no tuned row names this backend"
+    # One spelling per config: option order, empty fields, leading zeros and
+    # an explicit direct-decoding False are rejected, not normalized.
+    for noncanonical in (
+        "16_16_16_False_False:default:0",
+        "16_256_256_True:atomic:0:s4-nt",
+        "16_16_16_False:default:0:sk-nt",
+        "64_256_128_True:default:0:",
+        "16_256_256_True:atomic:0:s04",
+        "16_256_256_True:atomic:0:nt-s08",
+        "64_256_128_True:atomic:0:al-nt",
+        "064_256_128_True:default:0",
+        "64_256_128_True:default:00",
+        "64_256_128_True:default:0:nt:",
+    ):
+        try:
+            Config.from_string(noncanonical)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted non-canonical config {noncanonical!r}")
     for invalid in (
+        # nt is honored by the default and atomic Down only.
+        "64_256_128_True:1x4_64x256:128:nt",
+        "64_256_128_True:8x1_compact:128:nt",
+        "64_128_256_True:1x4_64x256:0:nt",
         "64_256_128_True:default",
         "64_256_128_True:default:0:0",
+        "64_256_128_True:default:0:nt-nt",
+        "64_256_128_True:default:0:s3",
+        "64_256_128_True:default:0:s4",
+        "16_16_16_False:default:0:s4",
+        "64_256_128_True:default:0:sk",
+        "64_256_128_True:atomic:0:sk",
+        "16_16_16_False:default:0:sk-sk",
+        "16_16_16_False:default:0:nt-sk-nt",
+        "16_256_256_True:atomic:0:s0",
+        "16_256_256_True:1x4_64x256:128:s4",
         "64_256_128_Maybe",
         "64_256_True",
         "64_256_128_True:default:128",
@@ -285,12 +323,38 @@ def test_config_strings():
         "16_16_16_True_True:default:0",
         "16_16_16_False_True:1x4_64x256:128",
         "64_128_64_False_True:default:0",
+        "64_256_128_True:atomic:128",
+        "16_16_16_False:atomic:0",
+        # al: the atomic Down of the 32-row and 64-row tiles only.
+        "16_256_256_True:atomic:0:al",
+        "64_256_128_True:default:0:al",
+        "64_256_128_True:atomic:0:al-al",
     ):
         try:
             Config.from_string(invalid)
         except ValueError:
             continue
         raise AssertionError(f"accepted invalid config {invalid!r}")
+    # A malformed string names the config, not an unpacking error.
+    for malformed in (
+        "64_256_True",
+        "64_256_128_True_True_False",
+        "64_256_128_True:default:0:nt:x",
+        "64_256_128_True:default",
+        "x_256_128_True",
+        "64_256_128_True:default:-1",
+        "",
+        "6²_256_128_True",
+        "16_256_256_True:atomic:0:nt-s²",
+        "64_256_128_Yes",
+        "64_256_128_True:bogus:0",
+    ):
+        try:
+            Config.from_string(malformed)
+        except ValueError as error:
+            assert "config" in str(error).lower(), (malformed, error)
+            continue
+        raise AssertionError(f"accepted malformed config {malformed!r}")
     # BF16 inter_dim 640 overflows the Down LDS at M64 and fits at M32.
     wide = _Problem(2048, 513, 1280, 2560, 2560, 640, 11, "no")
     assert Config.from_string("64_128_128_True").unsupported_reason(wide)
@@ -327,6 +391,77 @@ def test_config_strings():
     wide = dataclasses.replace(scaled, hidden_dim=8192, model_dim=8192)
     assert Config.from_string("128_256_128_True").unsupported_reason(wide)
     assert Config.from_string("64_256_128_True").unsupported_reason(wide) is None
+    # The atomic-output Down serves the block-scale rows only.
+    atomic = Config.from_string("16_256_256_True:atomic:0")
+    assert atomic.unsupported_reason(fp8)
+    block_scale = dataclasses.replace(fp8, quant_type="per_1x128")
+    assert atomic.unsupported_reason(block_scale) is None
+    # nt, s<n> and sk (and the atomic Down) were measured with block scales
+    # only: per-token, per-tensor and BF16 problems reject them.
+    for quant in ("ptpc", "per_tensor", "no", ""):
+        other = dataclasses.replace(fp8, quant_type=quant)
+        for encoded in (
+            "16_256_256_True:default:0:nt",
+            "16_256_256_True:default:0:s4",
+            "16_256_256_True:default:0:nt-s8",
+            "64_256_128_True:default:0:nt",
+            "32_128_128_True:default:0:nt",
+            "16_16_16_False:default:0:nt",
+            "16_16_16_False:default:0:sk",
+            "64_256_128_True:atomic:0:al",
+        ):
+            assert Config.from_string(encoded).unsupported_reason(other), (
+                quant,
+                encoded,
+            )
+    # The atomic Down composes with the nt and s<n> options, and on the 32-row
+    # and 64-row tiles with al; the batch-1 / direct configs take nt and sk
+    # (split-K Down) on block-scale rows only.
+    for encoded in (
+        "64_256_128_True:atomic:0:nt",
+        "64_128_128_True:atomic:0:al",
+        "64_256_128_True:atomic:0:nt-al",
+        "32_256_128_True:atomic:0:al",
+        "16_256_256_True:atomic:0:nt-s8",
+        "16_256_256_True:atomic:0:s4",
+        "16_16_16_False:default:0:nt",
+        "16_16_16_False:default:0:sk",
+        "16_16_16_False:default:0:nt-sk",
+        "16_16_16_False_True:default:0:nt-sk",
+    ):
+        config = Config.from_string(encoded)
+        assert config.to_string() == encoded, encoded
+    for encoded in (
+        "16_256_256_True:atomic:0:nt-s8",
+        "64_256_128_True:atomic:0:nt",
+        "64_256_128_True:atomic:0:al",
+    ):
+        assert Config.from_string(encoded).unsupported_reason(block_scale) is None
+    # al orders the atomics of the 32-row and 64-row atomic Down; the 16-row one
+    # always issues them after the next loads.
+    assert fused_moe_gfx942._atomic_after_loads(
+        Config.from_string("16_256_256_True:atomic:0")
+    )
+    assert fused_moe_gfx942._atomic_after_loads(
+        Config.from_string("64_128_128_True:atomic:0:al")
+    )
+    assert not fused_moe_gfx942._atomic_after_loads(
+        Config.from_string("64_128_128_True:atomic:0")
+    )
+    # 7168 has 112 Down tiles: 16 parts of 7 are not even.
+    assert Config.from_string("16_256_256_True:atomic:0:nt-s16").unsupported_reason(
+        block_scale
+    )
+    b1_block_scale = _Problem(1, 128, 1536, 2048, 2048, 768, 8, "per_1x128")
+    for encoded in ("16_16_16_False:default:0:nt", "16_16_16_False:default:0:nt-sk"):
+        config = Config.from_string(encoded)
+        assert config.unsupported_reason(b1_block_scale) is None, encoded
+        assert config.unsupported_reason(batch1), encoded
+    # The split-K batch-1 Down needs inter_dim divisible by 256.
+    b1_384 = _Problem(1, 128, 768, 2048, 2048, 384, 8, "per_1x128")
+    sk = Config.from_string("16_16_16_False:default:0:sk")
+    assert sk.unsupported_reason(b1_384)
+    assert Config.from_string("16_16_16_False").unsupported_reason(b1_384) is None
 
 
 def test_num_local_tokens_dispatch():
@@ -387,14 +522,18 @@ def test_num_local_tokens_dispatch():
         assert kernel(v41, 1, limit, True) is None
 
 
-def block_scale_dispatch(token, shape, activation, doweight_stage1, **options):
+def block_scale_dispatch(
+    token, shape, activation, doweight_stage1, cu_num=80, **options
+):
     """What get_2stage_cfgs resolves for a per_1x128 call of the shipped tuned
-    table at 80 CUs: the FlyDSL config string, or (CK stage-1 kernel, CK
-    stage-2 kernel, block_m)."""
+    tables at ``cu_num`` CUs (80 by default): the FlyDSL config string, or (CK
+    stage-1 kernel, CK stage-2 kernel, block_m)."""
     env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
     with patch.dict(os.environ, env, clear=True), patch(
         "aiter.fused_moe.cfg_2stages", None
-    ), patch("aiter.fused_moe.get_cu_num", return_value=80), patch(
+    ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
+        "aiter.fused_moe.get_cu_num", return_value=cu_num
+    ), patch(
         # Returns the chosen kernel name in place of its implementation.
         "aiter.fused_moe.resolve_fused_moe_impl",
         lambda name: name if name.startswith("impl__") else None,
@@ -492,9 +631,9 @@ def test_block_scale_dispatch():
                 default = block_scale_dispatch(token, narrow, silu, False, **options)
             assert not isinstance(default, str), (token, options, default)
             assert got == default, (token, options, got, default)
-    # A clamped SiLU (swiglu_limit): the prefill pipelines clamp and keep their
-    # row, with or without a row count; the batch-1 / direct rows do not clamp
-    # and take the CK pair, whose stage 1 does. GELU ignores the limit.
+    # A clamped SiLU (swiglu_limit): the prefill pipelines and the batch-1 /
+    # direct kernels clamp and keep their row, with or without a row count.
+    # GELU ignores the limit.
     prefill16 = block_scale_dispatch(512, wide, silu, True)
     assert Config.from_string(prefill16).use_prefill
     for options in ({}, {"has_num_local_tokens": True}):
@@ -506,8 +645,11 @@ def test_block_scale_dispatch():
     for token, shape, block_m in small:
         direct = block_scale_dispatch(token, shape, silu, True)
         assert not Config.from_string(direct).use_prefill, (token, direct)
-        got = block_scale_dispatch(token, shape, silu, True, swiglu_limit=7.0)
-        assert got == ck_block_scale_pair(block_m, "silu", True), (token, got)
+        for options in ({}, {"has_num_local_tokens": True}):
+            got = block_scale_dispatch(
+                token, shape, silu, True, swiglu_limit=7.0, **options
+            )
+            assert got == direct, (token, shape, options, got)
         assert (
             block_scale_dispatch(token, shape, silu, True, swiglu_limit=0.0) == direct
         )
@@ -540,6 +682,175 @@ def test_block_scale_dispatch():
         expected = row if kept else "16_256_256_True:default:0"
         assert isinstance(row, str) and got == expected, (token, shape, got)
         assert kept or Config.from_string(row).BLOCK_M > 16, (token, shape, row)
+
+
+def shipped_304_rows():
+    """(FlyDSL row, the CK row it replaced, swiglu_limit) of every gfx942
+    per_1x128 row of cu_num 304 that names this backend in the shipped tables;
+    the replaced row follows it under flydsl_fallback_tag."""
+    configs = Path(aiter.__file__).parent / "configs/model_configs"
+    rows = []
+    for name in (
+        "a8w8_blockscale_tuned_fmoe_mistral_large4_gfx942.csv",
+        "a8w8_blockscale_tuned_swiglu_limit_fmoe_gfx942.csv",
+    ):
+        table = pd.read_csv(configs / name, dtype=str, keep_default_na=False)
+        table = table[
+            (table["cu_num"] == "304") & (table["q_type"] == "QuantType.per_1x128")
+        ]
+        for _, row in table[
+            table["kernelName1"].str.startswith(f"impl__{IMPL}__")
+        ].iterrows():
+            tag = row["_tag"]
+            replaced = table[
+                (table["token"] == row["token"])
+                & (table["model_dim"] == row["model_dim"])
+                & (table["_tag"] == flydsl_fallback_tag(tag))
+            ]
+            assert len(replaced) == 1, (name, row["token"], tag)
+            limit = float(tag.split("=")[1]) if tag else None
+            rows.append((row, replaced.iloc[0], limit))
+    return rows
+
+
+def test_replaced_row_dispatch_304():
+    """At 304 CUs every FlyDSL row keeps the CK row it replaced next to it
+    (_tag flydsl_fallback, or swiglu_limit=N;flydsl_fallback in the swiglu_limit
+    table): a call the FlyDSL row cannot run gets that row's kernels and row
+    block, which the table reads never return otherwise. The plain call and a
+    call with a row count keep the FlyDSL row."""
+    rows = shipped_304_rows()
+    assert len(rows) == 20, len(rows)
+    for row, replaced, limit in rows:
+        token = int(row["token"])
+        shape = tuple(int(row[c]) for c in ("model_dim", "inter_dim", "expert", "topk"))
+        config = row["kernelName1"].rpartition("__")[2]
+        ck = (
+            replaced["kernelName1"],
+            replaced["kernelName2"],
+            int(replaced["block_m"]),
+        )
+        assert ck[0].startswith("moe_ck2stages_gemm1_"), ck
+
+        resolve = functools.partial(
+            block_scale_dispatch,
+            token,
+            shape,
+            ActivationType.Silu,
+            False,
+            cu_num=304,
+            swiglu_limit=limit,
+        )
+
+        assert resolve() == config, (token, shape, limit)
+        assert resolve(has_num_local_tokens=True) == config, (token, shape, limit)
+        for options in (
+            {"is_ep": True},
+            {"staged": True},
+            {"has_stage2_bias": True},
+            {"has_activation_scales": True},
+            {"has_stage2_scatter": True},
+            {"is_shuffled": False},
+        ):
+            got = resolve(**options)
+            assert got == ck, (token, shape, limit, options, got)
+
+
+def limit_table_dispatch(token, limit, rows):
+    """What get_2stage_cfgs resolves at 304 CUs for a per_1x128 SiLU call of
+    2048x768, 128 experts, topk 8 with swiglu_limit=limit, when the swiglu_limit
+    table holds ``rows`` ({token: (kernelName1, kernelName2, block_m)})."""
+    configs = Path(aiter.__file__).parent / "configs/model_configs"
+    table = pd.read_csv(configs / "a8w8_blockscale_tuned_swiglu_limit_fmoe_gfx942.csv")
+    table = table[
+        (table["model_dim"] == 2048) & (table["_tag"] == f"swiglu_limit={int(limit)}")
+    ].copy()
+    # A column of FlyDSL rows only (no stage 2 names) reads as float NaN.
+    for column in ("kernelName1", "kernelName2"):
+        table[column] = table[column].fillna("").astype(object)
+    for row_token, (name1, name2, block_m) in rows.items():
+        hit = table["token"] == row_token
+        assert hit.sum() == 1, row_token
+        table.loc[hit, ["kernelName1", "kernelName2", "block_m"]] = [
+            name1,
+            name2,
+            block_m,
+        ]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "limit_rows_tuned_swiglu_limit_fmoe.csv")
+        table.to_csv(path, index=False)
+        env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
+        env["AITER_CONFIG_FMOE_SWIGLU_LIMIT"] = path
+        with patch.dict(os.environ, env, clear=True), patch(
+            "aiter.fused_moe.cfg_2stages", None
+        ), patch.dict(
+            "aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True
+        ), patch(
+            "aiter.fused_moe.get_cu_num", return_value=304
+        ), patch(
+            "aiter.fused_moe.resolve_fused_moe_impl",
+            lambda name: name if name.startswith("impl__") else None,
+        ):
+            AITER_CONFIGS.get_config_file.cache_clear()
+            get_2stage_cfgs.cache_clear()
+            try:
+                metadata = get_2stage_cfgs(
+                    token, 2048, 768, 128, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+                    QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0,
+                    swiglu_limit=limit,
+                )  # fmt: skip
+            finally:
+                get_2stage_cfgs.cache_clear()
+                AITER_CONFIGS.get_config_file.cache_clear()
+    if metadata.full_impl is not None:
+        return metadata.full_impl.rpartition("__")[2]
+    return (
+        metadata.stage1.keywords["kernelName"],
+        metadata.stage2.keywords["kernelName"],
+        metadata.block_m,
+    )
+
+
+# The CK block-scale pair the swiglu_limit table named for 2048x768 before its
+# rows moved to FlyDSL.
+_LIMIT_CK_STEM = "256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight"
+LIMIT_CK_PAIR = (
+    f"moe_ck2stages_gemm1_{_LIMIT_CK_STEM}0_silu_F8_F8_B16",
+    f"moe_ck2stages_gemm2_{_LIMIT_CK_STEM}1_F8_F8_B16",
+    16,
+)
+
+
+def test_limit_table_dispatch():
+    """A swiglu_limit table row may name a gfx942 FlyDSL config whose pipeline
+    clamps (every block-scale config: the prefill pipelines, with the atomic
+    Down and the nt / s<n> options, and the batch-1 / direct kernels, with sk):
+    the call runs it. A row whose kernels do not clamp (a CK stage 1 without
+    the SiLU) is rejected, and a CK row of the table keeps its pair."""
+    for limit in (5.0, 7.0):
+        for token, config, block_m in (
+            (1024, "64_256_128_True:default:0", 64),
+            (1024, "64_256_128_True:atomic:0:nt", 64),
+            (32, "16_256_256_True:atomic:0:nt-s8", 16),
+            (1, "16_16_16_False:default:0", 16),
+            (1, "16_16_16_False:default:0:nt-sk", 16),
+        ):
+            name = make_fused_moe_impl_kernel_name(IMPL, config)
+            rows = {token: (name, "", block_m)}
+            assert limit_table_dispatch(token, limit, rows) == config, config
+        # A CK row of the table keeps its pair next to a FlyDSL row.
+        prefill = make_fused_moe_impl_kernel_name(IMPL, "64_256_128_True:default:0")
+        ck = limit_table_dispatch(
+            32, limit, {1024: (prefill, "", 64), 32: LIMIT_CK_PAIR}
+        )
+        assert ck == LIMIT_CK_PAIR, ck
+        unclamped = (ck[0].replace("_silu_", "_gelu_"), ck[1], ck[2])
+        try:
+            limit_table_dispatch(32, limit, {32: unclamped})
+        except ValueError as error:
+            assert "do not apply swiglu_limit" in str(error), error
+        else:
+            raise AssertionError("a limit row that does not clamp must be rejected")
 
 
 def test_gelu_doweight_dispatch():
@@ -1028,8 +1339,13 @@ def check_moe(
                         diff < PATH_DIFF_LIMIT
                     ), f"{config} at {cu_count} CUs: {diff=}"
         else:
+            if rows < token:
+                # An output buffer the call does not clear reuses these bytes.
+                stale = torch.full_like(request.hidden_states, 7.0)
+                del stale
             full_output = impl(request)
-    # Batch-1 and prefill write zeros past the count; decode leaves those rows.
+    # Batch-1 and prefill (the atomic Down too) write zeros past the count;
+    # decode leaves those rows.
     if rows < token and (parsed.use_prefill or parsed.use_batch1_algorithm):
         assert bool((full_output[rows:] == 0).all()), f"{config}: a padding row ran"
     output = full_output[:rows]
@@ -1042,7 +1358,16 @@ def check_moe(
             topk_ids=request.topk_ids[:rows],
             num_local_tokens=None,
         )
-        assert torch.equal(impl(alone), output), f"{config}: padding moved the result"
+        if parsed.down_path == "atomic":
+            # The atomic Down adds a token's routes in BF16 in whatever order
+            # they land (as CK stage 2 does), so a run matches another only to
+            # BF16 rounding; padding rows must still add nothing.
+            diff = rms_error(impl(alone), output, token_rms(reference))
+            assert diff < PATH_DIFF_LIMIT, f"{config}: padding moved the result"
+        else:
+            assert torch.equal(
+                impl(alone), output
+            ), f"{config}: padding moved the result"
     err = check_output(reference, output, config)
     # Decode kernels accumulate routes with atomics, so only prefill paths are compared.
     if parsed.use_prefill:
@@ -1171,6 +1496,211 @@ EDGE_CASES = [
             (24, "16_256_256_True"),
         )
         for routing in ("ids_i64", "w_bf16")
+    ),
+    # The clamped SiLU (swiglu_limit) on the block-scaled batch-1 and direct
+    # kernels, at the shape of the tuned clamped rows: pad rows, a row count
+    # and out-of-range ids skip their routes in the atomic split-K Down, with
+    # and without the routing weight in Gate/Up.
+    *(
+        (token, 2048, 768, 128, 8, "per_1x128", "silu", routing, config, limit, dw)
+        for token, routing, config, limit, dw in (
+            (1, "random", "16_16_16_False:default:0", 5.0, False),
+            (1, "oor_ids", "16_16_16_False:default:0", 7.0, True),
+            (2, "pad_rows", "16_16_16_False_True:default:0", 7.0, False),
+            (7, "local_tokens", "16_16_16_False_True:default:0", 5.0, False),
+            (8, "random", "16_16_16_False_True:default:0", 5.0, False),
+        )
+    ),
+    # ... with the split-K batch-1 Down (sk) and streamed weights (nt): the
+    # Gate/Up clears the output the routes are added into (or the output starts
+    # zeroed with the routing weight in Gate/Up).
+    *(
+        (token, model_dim, 768, 128, topk, "per_1x128", "silu", routing, cfg, limit, dw)
+        for token, model_dim, topk, routing, cfg, limit, dw in (
+            (1, 2048, 8, "random", "16_16_16_False:default:0:sk", 5.0, False),
+            (1, 2048, 8, "oor_ids", "16_16_16_False:default:0:nt-sk", 7.0, True),
+            (1, 2048, 8, "random", "16_16_16_False:default:0:nt", 5.0, False),
+            (1, 6144, 4, "random", "16_16_16_False:default:0:nt-sk", None, False),
+            (2, 2048, 8, "pad_rows", "16_16_16_False_True:default:0:nt-sk", 7.0, False),
+            (7, 2048, 8, "local_tokens", "16_16_16_False_True:default:0:sk", 5.0, True),
+            (8, 2048, 8, "random", "16_16_16_False_True:default:0:nt-sk", None, False),
+        )
+    ),
+    # The atomic Down with streamed weights (nt) and a set Down split (s<n>):
+    # the unrolled 16-row Down (inter 768), the K-outer one fetching two K
+    # blocks ahead (inter 1024) and the wider tiles, with the clamp, pad
+    # rows, out-of-range ids and a row count.
+    *(
+        (
+            token,
+            model_dim,
+            inter,
+            experts,
+            topk,
+            "per_1x128",
+            "silu",
+            routing,
+            cfg,
+            limit,
+            dw,
+        )
+        for token, model_dim, inter, experts, topk, routing, cfg, limit, dw in (
+            (
+                32,
+                2048,
+                768,
+                128,
+                8,
+                "random",
+                "16_256_256_True:atomic:0:nt-s8",
+                5.0,
+                False,
+            ),
+            (
+                32,
+                2048,
+                768,
+                128,
+                8,
+                "local_tokens",
+                "16_256_256_True:atomic:0:nt-s4",
+                7.0,
+                True,
+            ),
+            (
+                64,
+                6144,
+                768,
+                128,
+                4,
+                "pad_rows",
+                "16_256_256_True:atomic:0:nt",
+                None,
+                False,
+            ),
+            (
+                300,
+                2560,
+                1024,
+                257,
+                9,
+                "padding",
+                "16_256_256_True:atomic:0:nt",
+                5.0,
+                False,
+            ),
+            (
+                32,
+                2560,
+                1024,
+                257,
+                9,
+                "oor_ids",
+                "16_256_256_True:atomic:0:nt-s4",
+                None,
+                False,
+            ),
+            (
+                40,
+                2560,
+                1024,
+                257,
+                9,
+                "local_tokens",
+                "16_256_256_True:atomic:0:nt-s2",
+                7.0,
+                False,
+            ),
+            (
+                1024,
+                2048,
+                768,
+                128,
+                8,
+                "padding",
+                "64_256_128_True:atomic:0:nt",
+                5.0,
+                False,
+            ),
+            (
+                1024,
+                2048,
+                768,
+                128,
+                8,
+                "zero_blocks",
+                "32_256_128_True:atomic:0:nt",
+                None,
+                False,
+            ),
+            (
+                300,
+                2560,
+                1024,
+                257,
+                9,
+                "local_tokens",
+                "64_128_128_True:atomic:0:nt",
+                7.0,
+                True,
+            ),
+            (
+                300,
+                2560,
+                1024,
+                257,
+                9,
+                "oor_ids",
+                "32_128_128_True:atomic:0:nt",
+                None,
+                False,
+            ),
+            # al: the atomics after the next tile's loads on the wider tiles.
+            (
+                300,
+                2560,
+                1024,
+                257,
+                9,
+                "local_tokens",
+                "64_128_128_True:atomic:0:al",
+                7.0,
+                False,
+            ),
+            (
+                1024,
+                2048,
+                768,
+                128,
+                8,
+                "padding",
+                "64_256_128_True:atomic:0:nt-al",
+                5.0,
+                False,
+            ),
+            (
+                300,
+                2560,
+                1024,
+                257,
+                9,
+                "oor_ids",
+                "32_256_128_True:atomic:0:al",
+                None,
+                True,
+            ),
+            (
+                1024,
+                2048,
+                768,
+                128,
+                8,
+                "zero_blocks",
+                "32_128_128_True:atomic:0:nt-al",
+                None,
+                False,
+            ),
+        )
     ),
     # The 2048-expert limit of the compact task table, with all or 8 experts active.
     *(
@@ -1406,6 +1936,35 @@ EDGE_CASES = [
             (40, "silu", "local_tokens", 3.0, False),
         )
     ),
+    # Streamed weights (nt): non-temporal weight loads, the first Gate/Up
+    # weight tile issued early, and the K-outer Down fetching two K blocks
+    # ahead (20 column parts at model_dim 2560, 56 at 7168); s4 and s8 run
+    # the unrolled Down.
+    *(
+        (token, 2560, 1024, 257, 9, "per_1x128", act, routing, cfg, limit, doweight)
+        for token, act, routing, cfg, limit, doweight in (
+            (300, "silu", "padding", "16_256_256_True:default:0:nt", None, False),
+            (300, "silu", "zero_blocks", "16_256_256_True:default:0:nt", None, False),
+            (300, "gelu", "local_tokens", "16_256_256_True:default:0:nt", None, True),
+            (32, "silu", "random", "16_256_256_True:default:0:nt", 3.0, False),
+            (300, "silu", "padding", "16_256_256_True:default:0:nt-s4", None, False),
+            (9, "silu", "random", "16_256_256_True:default:0:nt-s4", 3.0, False),
+        )
+    ),
+    *(
+        (token, 7168, 2048, 33, 10, "per_1x128", "silu", routing, cfg)
+        for token, routing, cfg in (
+            (300, "padding", "16_256_256_True:default:0:nt"),
+            (40, "local_tokens", "16_256_256_True:default:0:nt-s8"),
+        )
+    ),
+    *(
+        (2048, 2560, 384, 257, 9, "per_1x128", "silu", routing, cfg, limit)
+        for routing, cfg, limit in (
+            ("padding", "64_256_128_True:default:0:nt", None),
+            ("local_tokens", "64_128_128_True:default:0:nt", 3.0),
+        )
+    ),
     # ... its unrolled form with two column parts: a long K that is not a
     # multiple of 512 on per_1x128, and any long K on the other FP8 scale modes.
     *(
@@ -1443,6 +2002,66 @@ EDGE_CASES = [
         "gelu",
         "zero_blocks",
         "32_256_128_True:default:0",
+        None,
+        True,
+    ),
+    # The atomic-output Down (per_1x128): every block-scale tile adds its
+    # routes into the output the sort zeroed, with padding routes, -1 pad rows,
+    # out-of-range ids, zero-scale blocks and a row count (whose tail rows
+    # must stay zero), GELU and the routing weight in Gate/Up, the clamp, the
+    # K-outer 16-row Down and the 7168-wide rows.
+    *(
+        (token, 2560, inter, 257, 9, "per_1x128", act, routing, cfg, limit, dw)
+        for token, inter, cfg in (
+            (300, 512, "16_256_256_True:atomic:0"),
+            (300, 1024, "16_256_256_True:atomic:0"),
+            (2048, 384, "32_256_128_True:atomic:0"),
+            (2048, 384, "64_256_128_True:atomic:0"),
+            (2048, 384, "64_128_128_True:atomic:0"),
+        )
+        for act, routing, limit, dw in (
+            ("silu", "random", None, False),
+            ("silu", "padding", None, False),
+            ("silu", "pad_rows", None, False),
+            ("silu", "oor_ids", None, False),
+            ("silu", "zero_blocks", None, False),
+            ("silu", "local_tokens", None, False),
+            ("gelu", "local_tokens", None, True),
+            ("silu", "padding", 3.0, True),
+        )
+    ),
+    (
+        2048,
+        2560,
+        384,
+        257,
+        9,
+        "per_1x128",
+        "silu",
+        "random",
+        "32_128_128_True:atomic:0",
+    ),
+    (
+        300,
+        7168,
+        2048,
+        33,
+        10,
+        "per_1x128",
+        "silu",
+        "local_tokens",
+        "16_256_256_True:atomic:0",
+    ),
+    (
+        2048,
+        7168,
+        512,
+        257,
+        8,
+        "per_1x128",
+        "gelu",
+        "zero_blocks",
+        "32_256_128_True:atomic:0",
         None,
         True,
     ),
@@ -1560,6 +2179,7 @@ def main():
     test_num_local_tokens_dispatch()
     test_gelu_doweight_dispatch()
     test_block_scale_dispatch()
+    test_limit_table_dispatch()
     test_block_scale_block_size_m()
     test_block_scale_row_count()
     test_quant_per_tensor()
@@ -1602,6 +2222,51 @@ def main():
     rows = shipped_rows()
     for case in cross_config_cases(rows) + EDGE_CASES:
         check_moe(*case)
+    # The cu_num=304 rows (tagged, so not in shipped_rows()) at their own token
+    # counts and limits.
+    for row, _, limit in shipped_304_rows():
+        check_moe(
+            int(row["token"]),
+            *(int(row[c]) for c in ("model_dim", "inter_dim", "expert", "topk")),
+            "per_1x128",
+            "silu",
+            "random",
+            row["kernelName1"].rpartition("__")[2],
+            limit,
+        )
+    # The atomic Down's 64-bit output offsets (an output of 2^31 elements or
+    # more), forced on small rows: the 16-row Down unrolled and K-outer, and
+    # the wider tiles, with pad rows, out-of-range ids and a row count.
+    with patch("aiter.ops.flydsl.fused_moe_gfx942._WIDE_OUTPUT_ELEMENTS", 0):
+        for token, model_dim, inter, experts, topk, routing, config, limit in (
+            (64, 6144, 768, 128, 4, "pad_rows", "16_256_256_True:atomic:0:nt-s2", None),
+            (
+                40,
+                2560,
+                1024,
+                257,
+                9,
+                "local_tokens",
+                "16_256_256_True:atomic:0:nt-s2",
+                7.0,
+            ),
+            (1024, 2048, 768, 128, 8, "padding", "64_256_128_True:atomic:0", 5.0),
+            (300, 2560, 1024, 257, 9, "oor_ids", "32_128_128_True:atomic:0:nt", None),
+            (300, 2560, 1024, 257, 9, "local_tokens", "64_128_128_True:atomic:0", 7.0),
+            (1024, 2048, 768, 128, 8, "pad_rows", "64_128_128_True:atomic:0:al", 5.0),
+        ):
+            check_moe(
+                token,
+                model_dim,
+                inter,
+                experts,
+                topk,
+                "per_1x128",
+                "silu",
+                routing,
+                config,
+                limit,
+            )
     # doweight_stage1 on the block-scaled batch-1 kernels: Gate/Up applies the
     # routing weight before the activation and Down adds the routes unweighted.
     for token, activation, config in (
