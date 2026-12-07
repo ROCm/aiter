@@ -38,6 +38,8 @@ CASES = [
 def _run(case, ql, kl, s, s_cap, fill, monkeypatch):
     """Run with s splits on an S_cap grid; return (out, workspace) after the launch."""
     monkeypatch.setattr(K, "_packed_kv_splits", lambda *a, **kw: s)
+    # Forces the host count s; the per-tile policy (test_ua_split_tile_device.py) picks its own.
+    monkeypatch.setattr(K, "_SPLIT_POLICY", "host")
     monkeypatch.setattr(K, "_SPLIT_SCAP_FORCE", s_cap)
     seen = {}
     get_kernel = _GET_KERNEL

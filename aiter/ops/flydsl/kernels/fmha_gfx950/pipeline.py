@@ -4,6 +4,7 @@
 
 """Per-block forward pass: shared primitives, traits, and the kernel context."""
 
+import math
 from dataclasses import dataclass
 
 import flydsl.compiler as flyc
@@ -484,6 +485,13 @@ class DualwaveSwpFp8Traits:
     INTERLEAVED: bool = False
     # Group XCD_GROUP adjacent slots (all KV heads) per XCD visit; 0 = hardware order (A/B prototype).
     XCD_GROUP: int = 0
+    # Per-tile split count from the batch's tile cost (unified_attention_kernels._split_tile_s); grid y is a host
+    # upper bound. Off: every tile runs the host's kv_splits_rt.
+    SPLIT_TILE: bool = False
+    SPLIT_TILE_F: float = 0.0
+    SPLIT_TILE_TMIN: int = 0
+    SPLIT_TILE_TMAX: int = 0
+    SPLIT_TILE_BIAS: float = 0.0
     # O stored through an LDS stage as 1 KB contiguous pieces (op_epilog.store_final_o).
     O_STAGED: bool = False
     # Non-temporal O stores.
@@ -526,6 +534,7 @@ def _make_dualwave_swp_fp8_traits(
     batch_chunks=1,
     interleaved=False,
     xcd_remap=0,
+    split_tile=None,
     o_staged=None,
     o_store_nt=None,
     kv_strides=None,
@@ -555,9 +564,9 @@ def _make_dualwave_swp_fp8_traits(
         dualwave_swp_enable_stagger = False
         if int(batch_chunks) < 1:
             raise RuntimeError(f"batch_chunks must be >= 1, got {batch_chunks}")
-    elif int(batch_chunks) != 1 or interleaved or int(xcd_remap):
+    elif int(batch_chunks) != 1 or interleaved or int(xcd_remap) or split_tile:
         raise RuntimeError(
-            "batch_chunks/interleaved/xcd_remap apply to conventional_bn64 only"
+            "batch_chunks/interleaved/xcd_remap/split_tile apply to conventional_bn64 only"
         )
     # The staged O epilogue writes 4 packed rows (1 KB) per store, contiguous in O only when the group is a
     # multiple of 4, and borrows the kv+vt region (4 waves x 8 KB).
@@ -825,6 +834,12 @@ def _make_dualwave_swp_fp8_traits(
         # Rank-major order is a causal longest-first heuristic; non-causal blocks cost the same.
         INTERLEAVED=bool(interleaved) and bool(causal),
         XCD_GROUP=int(xcd_remap),
+        # split_tile: (F, TMIN, TMAX, bias) of the host policy; only a causal split-KV kernel uses it.
+        SPLIT_TILE=bool(split_tile) and bool(causal) and num_kv_splits > 1,
+        SPLIT_TILE_F=float(split_tile[0]) if split_tile else 0.0,
+        SPLIT_TILE_TMIN=int(split_tile[1]) if split_tile else 0,
+        SPLIT_TILE_TMAX=int(split_tile[2]) if split_tile else 0,
+        SPLIT_TILE_BIAS=float(split_tile[3]) if split_tile else 0.0,
         O_STAGED=bool(o_staged),
         O_STORE_NT=bool(o_store_nt),
         O_STAGE_BYTES=o_stage_bytes,
@@ -916,6 +931,54 @@ def bn64_logical_block(traits):
         bx = lin % gx
         by = lin // gx
     return bx, by
+
+
+def _tile_cost128(q, kv, nb, bq, valid):
+    """128 x unified_attention_kernels._split_tile_cost_total's per-sequence term, in i64:
+    nb * (2 c + 64) + bq * nb * (nb - 1) + 2 * (q - bq * (nb - 1)), c = kv - q, nb = ceil(q / bq).
+    """
+    q, kv, nb = fx.Int64(q), fx.Int64(kv), fx.Int64(nb)
+    nbm1 = nb - fx.Int64(1)
+    v = (
+        nb * (fx.Int64(2) * (kv - q) + fx.Int64(64))
+        + fx.Int64(bq) * nb * nbm1
+        + fx.Int64(2) * (q - fx.Int64(bq) * nbm1)
+    )
+    return valid.select(v, fx.Int64(0))
+
+
+def _wave_sum_i64(v, warp):
+    """Butterfly sum of an i64 over the wave; each step shuffles both 32-bit halves (exact)."""
+    for k in range_constexpr(warp.bit_length() - 1):
+        lo = fx.Int32(v & fx.Int64(0xFFFFFFFF))
+        hi = fx.Int32(v >> fx.Int64(32))
+        o_lo = fx.Int64(fx.Int32(fx.shuffle_xor(lo, 1 << k, warp))) & fx.Int64(
+            0xFFFFFFFF
+        )
+        o_hi = fx.Int64(fx.Int32(fx.shuffle_xor(hi, 1 << k, warp)))
+        v = v + ((o_hi << fx.Int64(32)) | o_lo)
+    return v
+
+
+def _split_tile_s_dev(traits, c, tot, s_cap):
+    """Device mirror of unified_attention_kernels._split_tile_s: count the thresholds k = 1..4 that
+    max(min(F c / tot, c / TMIN), c / TMAX) reaches, s = min(2**e, s_cap). Each threshold constant is the host's
+    own f64 product, the c-only tests are exact integer compares, and F c >= t tot is one f64 compare, so the
+    result equals the host's bit for bit."""
+    c_i = fx.Int32(c)
+    c_f = fx.Float64(fx.Int64(c))
+    e = fx.Int32(0)
+    bias = 2.0**traits.SPLIT_TILE_BIAS
+    for k in range_constexpr(1, 5):
+        t = (2.0**k) / bias
+        # Integer c: c >= x <=> c >= ceil(x).
+        ge_max = c_i >= fx.Int32(math.ceil(t * traits.SPLIT_TILE_TMAX))
+        ge_min = c_i >= fx.Int32(math.ceil(t * traits.SPLIT_TILE_TMIN))
+        ge_f = fx.Float64(traits.SPLIT_TILE_F) * c_f >= fx.Float64(t) * tot
+        ge = (ge_f | ge_max) & (ge_min | ge_max)
+        e = e + ge.select(fx.Int32(1), fx.Int32(0))
+    s = fx.Int32(1) << e
+    return (s < s_cap).select(s, s_cap)
 
 
 def _init_dualwave_thread_mapping(ctx):
@@ -1202,6 +1265,8 @@ class DualwaveFp8KernelContext:
         n_bad = fx.Int32(0)
         carry = fx.Int32(0)
         cu_lanes, kv_lanes, start_lanes = [], [], []
+        # SPLIT_TILE: this lane's share of 128 * tot / Hkv (the closed-form tile cost, exact in i64).
+        cost128 = fx.Int64(0)
         # Entry i of the scan lives in lane i % warp of chunk i // warp.
         lane_chunk = fx.make_layout((warp, _UNBOUNDED), (1, warp))
         for c in range_constexpr(traits.BATCH_CHUNKS):
@@ -1239,6 +1304,29 @@ class DualwaveFp8KernelContext:
                 prev_last, fx.shuffle_up(cu_l, 1, warp)
             )
             start_l = _q_blocks(cu_l - cu_prev)
+            if const_expr(traits.SPLIT_TILE):
+                # Lane g = 64 c + l holds sequence g - 1's q length; its KV length comes from lane g - 1.
+                if const_expr(c == 0):
+                    kv_prev_last = kv_l
+                else:
+                    # Raw rocdl op: no stable uniform-broadcast API.
+                    kv_prev_last = fx.Int32(
+                        rocdl.readlane(
+                            T.i32,
+                            as_mlir_value(kv_lanes[c - 1]),
+                            as_mlir_value(fx.Int32(warp - 1)),
+                        )
+                    )
+                kv_prev = (lane == fx.Int32(0)).select(
+                    kv_prev_last, fx.shuffle_up(kv_l, 1, warp)
+                )
+                cost128 = cost128 + _tile_cost128(
+                    cu_l - cu_prev,
+                    kv_prev,
+                    start_l,
+                    block_q,
+                    (l_i32 >= fx.Int32(1)) & (l_i32 <= nb),
+                )
             # Inclusive log-step scan of the previous sequences' block counts.
             for k in range_constexpr(warp.bit_length() - 1):
                 off = 1 << k
@@ -1267,6 +1355,23 @@ class DualwaveFp8KernelContext:
                 n_bad = n_bad + fx.Int32(
                     fx.math.ctpop(fx.Int64(rocdl.ballot(T.i64, as_mlir_value(bad))))
                 )
+        if const_expr(traits.SPLIT_TILE):
+            # Wave sum, then tot = Hkv * sum / 128 exactly in f64 (the sum stays far below 2**53). The sum is
+            # wave-uniform; readfirstlane (raw rocdl op, no stable uniform-broadcast API) keeps it in SGPRs
+            # through the prologue instead of two VGPRs.
+            tot128 = _wave_sum_i64(cost128, warp)
+            lo = fx.Int32(rocdl.readfirstlane(T.i32, as_mlir_value(fx.Int32(tot128))))
+            hi = fx.Int32(
+                rocdl.readfirstlane(
+                    T.i32, as_mlir_value(fx.Int32(tot128 >> fx.Int64(32)))
+                )
+            )
+            tot128 = (fx.Int64(hi) << fx.Int64(32)) | (
+                fx.Int64(lo) & fx.Int64(0xFFFFFFFF)
+            )
+            self.split_tot = fx.Float64(
+                tot128 * fx.Int64(traits.NUM_HEADS_KV)
+            ) * fx.Float64(1.0 / 128)
         # Raw rocdl op: count is wave-uniform, but LLVM cannot prove it after the ctpop sum.
         b_i32 = fx.Int32(rocdl.readfirstlane(T.i32, as_mlir_value(count - fx.Int32(1))))
         if const_expr(traits.INTERLEAVED):
@@ -1639,6 +1744,12 @@ class DualwaveFp8KernelContext:
             # bn64 takes any tile count, so splits past the end stay empty. Splits >= s_rt are dead: lo clamps to
             # the tile count, so their loop runs zero trips, and store_bn64_partial writes nothing.
             n_split = fx.Int32(self.kv_splits_rt)
+            if const_expr(traits.SPLIT_TILE):
+                # This tile's own count, capped by the launch's S_cap (kv_splits_rt).
+                n_split = _split_tile_s_dev(
+                    traits, max_num_tiles, self.split_tot, n_split
+                )
+            self.split_n = n_split
             self.split_live = self.split_idx < n_split
             tiles_i32 = fx.Int32(max_num_tiles)
             chunk = (tiles_i32 + n_split - fx.Int32(1)) // n_split

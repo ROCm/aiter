@@ -166,6 +166,25 @@ def _split_tile_s(
     return min(1 << e, max(1, min(_SPLIT_S_MAX, s_cap)))
 
 
+def _split_tile_scap(max_seqlen_k, max_seqlen_q, total_q, num_seqs, hkv) -> int:
+    # Grid y for the per-tile policy: an upper bound on every tile's _split_tile_s from host scalars.
+    # _split_tile_s is monotone (non-decreasing in c, non-increasing in tot), so evaluate it at an upper bound
+    # on c and a lower bound on tot with the same thresholds and rounding.
+    # c: a tile's causal KV tile count is at most its sequence's, so c <= ceil(max_seqlen_k / 64).
+    # tot: write _split_tile_cost_total's per-sequence term with a = bq (nb - 1) as
+    # nb c / 64 + nb / 2 + a (nb - 2) / 128 + q / 64; a = 0 when nb = 1, so the third part is >= 0 and
+    # term >= c_b / 64 + 1/2 + q_b / 64 (nb >= 1, c_b = kv_b - q_b >= 0 under causal). The longest-KV sequence
+    # has c >= max_seqlen_k - max_seqlen_q, so
+    # tot >= Hkv * ((max_seqlen_k - max_seqlen_q) / 64 + num_seqs / 2 + total_q / 64).
+    # Tight when one sequence dominates the cost; loose (up to 8x) when many sequences carry long contexts,
+    # which only adds dead workgroups that exit at entry.
+    c_max = -(-max_seqlen_k // _PAGE_SIZE)
+    tot_lb = hkv * (
+        max(max_seqlen_k - max_seqlen_q, 0) / 64.0 + num_seqs / 2.0 + total_q / 64.0
+    )
+    return _split_tile_s(c_max, tot_lb, _SPLIT_S_MAX)
+
+
 def _cap_splits_for_workspace(
     splits: int, total_q: int, num_q_heads: int, head_dim: int
 ) -> int:
@@ -233,6 +252,20 @@ if _SPLIT_SCAP_FORCE not in (0, 1, 2, 4, 8, 16):
     )
 _WS_NAN_FILL = os.environ.get("AITER_UA_WS_NAN_FILL", "0") == "1"
 
+# AITER_UA_SPLIT_POLICY=host|tile. tile: causal multi-sequence split-KV batches pick a per-tile split count on
+# device (_split_tile_s); grid y is the host bound _split_tile_scap. Read at import into the kernel cache key.
+_SPLIT_POLICY = os.environ.get("AITER_UA_SPLIT_POLICY", "host")
+if _SPLIT_POLICY not in ("host", "tile"):
+    raise ValueError(
+        f"AITER_UA_SPLIT_POLICY must be host or tile, got {_SPLIT_POLICY!r}"
+    )
+_SPLIT_TILE_PARAMS = (
+    _SPLIT_TILE_F,
+    _SPLIT_TILE_TMIN,
+    _SPLIT_MAX_TILES,
+    _SPLIT_ROUND_BIAS,
+)
+
 
 # Packed BN64 adds batch_chunks and interleaved to the key, so it is several times
 # the base config space; a thrash would retrace (~75 ms per flyc.compile).
@@ -253,6 +286,7 @@ def _get_kernel(
     head_dim: int = _HEAD_DIM,
     num_kv_splits: int = 1,
     xcd_remap: int = 0,
+    split_tile: tuple | None = None,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -269,6 +303,7 @@ def _get_kernel(
             "batch_chunks": batch_chunks,
             "interleaved": interleaved,
             "xcd_remap": xcd_remap,
+            "split_tile": split_tile,
         }
         if packed_bn64
         else {}
@@ -1032,8 +1067,25 @@ def flydsl_unified_attention(
             splits = _cap_splits_for_workspace(
                 splits, int(q.shape[0]), num_query_heads, head_size
             )
+            split_tile = _SPLIT_POLICY == "tile" and bool(causal) and num_seqs > 1
+            if split_tile:
+                # Each tile picks its own s on device; grid y bounds them all (kv_splits_rt = S_cap).
+                splits = _cap_splits_for_workspace(
+                    _split_tile_scap(
+                        int(max_seqlen_k),
+                        int(max_seqlen_q),
+                        int(q.shape[0]),
+                        num_seqs,
+                        num_kv_heads,
+                    ),
+                    int(q.shape[0]),
+                    num_query_heads,
+                    head_size,
+                )
+                if splits > 1:
+                    bn64_key["split_tile"] = _SPLIT_TILE_PARAMS
             if splits > 1:
-                # Grid y is S_cap; every tile runs s splits (stage 1: s_rt = s for all tiles).
+                # Grid y is S_cap; host policy: every tile runs s splits (s_rt = s).
                 s_cap = max(
                     splits,
                     _cap_splits_for_workspace(

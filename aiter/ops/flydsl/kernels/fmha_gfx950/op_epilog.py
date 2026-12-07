@@ -293,7 +293,7 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
                 if self.lane < 32:
                     self.ws_store_f32(m_ref, ml_idx)
                     self.ws_store_f32(l_row, ml_idx + 1)
-                    self.ws_store_i32(self.kv_splits_rt, ml_idx + 2)
+                    self.ws_store_i32(self.split_n, ml_idx + 2)
 
         _store_if_row()
 

@@ -63,6 +63,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
     batch_chunks=1,
     interleaved=False,
     xcd_remap=0,
+    split_tile=None,
     o_staged=None,
     o_store_nt=None,
     kv_strides=None,
@@ -123,6 +124,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         batch_chunks=batch_chunks,
         interleaved=interleaved,
         xcd_remap=xcd_remap,
+        split_tile=split_tile,
         o_staged=o_staged,
         o_store_nt=o_store_nt,
         kv_strides=kv_strides,
@@ -417,15 +419,9 @@ def build_flash_attn_dualwave_swp_fp8_module(
             output_store.store_empty_split()
 
     @flyc.jit
-    def _conventional_bn64_body(ctx):
-        (
-            _q_loader,
-            gemm_helper,
-            softmax_helper,
-            kv_gmem_to_lds,
-            kv_lds_to_regs,
-            output_store,
-        ) = _init_fwd_helpers(ctx)
+    def _conventional_bn64_main(
+        ctx, gemm_helper, softmax_helper, kv_gmem_to_lds, kv_lds_to_regs, output_store
+    ):
         BN = traits.BLOCK_N
         D_CHUNKS = traits.D_CHUNKS
         t0 = fx.Int64(ctx.split_t0)
@@ -715,6 +711,35 @@ def build_flash_attn_dualwave_swp_fp8_module(
             # Paged has no LSE, so the epilogue needs neither m nor l.
             output_store.store_final_o(v_o, q_row)
 
+    @flyc.jit
+    def _conventional_bn64_body(ctx):
+        (
+            _q_loader,
+            gemm_helper,
+            softmax_helper,
+            kv_gmem_to_lds,
+            kv_lds_to_regs,
+            output_store,
+        ) = _init_fwd_helpers(ctx)
+
+        def _main():
+            _conventional_bn64_main(
+                ctx,
+                gemm_helper,
+                softmax_helper,
+                kv_gmem_to_lds,
+                kv_lds_to_regs,
+                output_store,
+            )
+
+        if const_expr(traits.SPLIT_TILE):
+            # A split past this tile's own count (known only after the sequence scan) skips the loads, loop
+            # and epilogue; the entry check already dropped splits past S_cap. Opaque closure: no carried state.
+            if ctx.split_live:
+                _main()
+        else:
+            _main()
+
     # BN128: two BLOCK_N=64 KV tiles per iteration, one merged softmax correction.
     @flyc.kernel(known_block_size=[BLOCK_SIZE, 1, 1])
     def flash_attn_dualwave_swp_fp8_bn128_kernel(
@@ -813,6 +838,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 "flash_attn_dualwave_swp_fp8_paged_bn64_kernel"
                 f"_bc{traits.BATCH_CHUNKS}_il{int(traits.INTERLEAVED)}"
                 + (f"_xcdg{traits.XCD_GROUP}" if traits.XCD_GROUP else "")
+                + ("_spt" if traits.SPLIT_TILE else "")
                 + (
                     f"_kv{traits.KV_PAGE_STRIDE}x{traits.KV_TOKEN_STRIDE}x{traits.KV_HEAD_STRIDE}"
                     if traits.KV_STRIDED
