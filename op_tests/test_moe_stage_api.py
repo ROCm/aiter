@@ -869,59 +869,6 @@ def test_mxmoe_v2_atomic_per_slot_rows(pin_m3_rows, m3_experts):
     _check_atomic_sum(fused_moe_run_stage2(inputs), per_slot)
 
 
-def test_mxmoe_v2_split_intermediate_gather(pin_m3_rows):
-    """TP2 below an intermediate of 1024 (GLM-5.3-Flash's 288 experts, 512
-    wide, BM 32): each rank prepares with its half of the intermediate. Their
-    a2 joined along it and their a2_scale joined band by band, with half of
-    w2's rows, give the sum of both ranks' per-slot rows on those rows."""
-    token, kernel_name2 = GLM288_ROW[0], GLM288_ROW[3]
-    pin_m3_rows(GLM288_ROW, shape=GLM288, inters=(256, 512))
-    e, h, inter, shard = GLM288.experts, GLM288.hidden, 512, 256
-    g = torch.Generator(device="cuda").manual_seed(7)
-    u8 = {"generator": g, "device": "cuda", "dtype": torch.uint8}
-    w1q = torch.randint(0, 256, (e, 2 * inter, h // 2), **u8)
-    w1s = torch.randint(118, 123, (e, 2 * inter, h // 32), **u8)
-    w2q = torch.randint(0, 256, (e, h, inter // 2), **u8)
-    w2s = torch.randint(118, 123, (e, h, inter // 32), **u8)
-    ranks = []
-    for r in range(2):
-        gate = torch.arange(r * shard, (r + 1) * shard, device="cuda")
-        rows = torch.cat((gate, gate + inter))  # [gate | up] of this shard
-        cols, groups = slice(r * shard // 2, (r + 1) * shard // 2), slice(
-            r * shard // 32, (r + 1) * shard // 32
-        )
-        experts = {
-            "w1": _mx_layout(
-                w1q[:, rows].contiguous(), w1s[:, rows].contiguous(), True
-            ),
-            "w2": _mx_layout(
-                w2q[..., cols].contiguous(), w2s[..., groups].contiguous(), False
-            ),
-        }
-        ranks.append(
-            _m3_inputs(experts, token, kernel_name2, dtypes.fp4x2, shape=GLM288)
-        )
-    ref = sum(fused_moe_run_stage2(inputs, per_slot=True).float() for inputs in ranks)
-    a2 = torch.cat([inputs.a2.view(torch.uint8) for inputs in ranks], dim=-1)
-    a2_scale = _cat_scale_columns([inputs.a2_scale for inputs in ranks])
-    half = h // 2
-    w2_rows, w2_rows_scale = _mx_layout(
-        w2q[:, :half].contiguous(), w2s[:, :half].contiguous(), False
-    )
-    out = fused_moe_run_stage2(
-        ranks[0],
-        per_slot=True,
-        w2=w2_rows,
-        w2_scale=w2_rows_scale,
-        a2=a2.view(ranks[0].a2.dtype),
-        a2_scale=a2_scale,
-    )
-    assert out.shape == (token, GLM288.topk, half)
-    ref = ref[..., :half]
-    err = ((out.float() - ref).norm() / ref.norm()).item()
-    assert err < 1e-2, f"relative error {err:.3g}"
-
-
 def test_mxmoe_v2_bm16_rows_take_no_overrides(pin_m3_rows, m3_experts):
     """A BM 16 MXMOE row (aiter's MiniMax-M3 decode pair, FP4 intermediate)
     sorts the routes inside its GEMM1, in no fixed order from one prepare to
@@ -1014,6 +961,94 @@ def test_mxmoe_v2_wider_a2_below_1024(pin_m3_rows):
         fused_moe_run_stage2(
             narrow_inputs, per_slot=True, a2_scale=narrow_inputs.a2_scale, **replaced
         )
+
+
+def _gather_scale_shards(scales: list[torch.Tensor], groups: int) -> torch.Tensor:
+    """The ranks' shuffled E8M0 scales [rows, cols] joined along the groups as
+    stage 1 writes them for the gathered width: each shard's ``groups`` real
+    columns without its pad groups, shuffled again. Bytes of ``shuffle_scale``:
+    [row / 32, group / 8, group % 4, row % 16, group / 4 % 2, row / 16]."""
+    from aiter.ops.shuffle import shuffle_scale
+
+    def unshuffle(scale):
+        rows, cols = scale.shape
+        tiles = scale.view(torch.uint8).view(rows // 32, cols // 8, 4, 16, 2, 2)
+        return tiles.permute(0, 5, 3, 1, 4, 2).reshape(rows, cols)[:, :groups]
+
+    joined = torch.cat([unshuffle(scale) for scale in scales], dim=1)
+    return shuffle_scale(joined.view(dtypes.fp8_e8m0))
+
+
+# MiniMax-M3's TP8 / TP4 widths (384 / 768): a 384-wide shard has 12 scale groups,
+# padded to 16, so its shuffled scale does not join band by band.
+M3_SHARD_ROW = (
+    4096,
+    64,
+    "flydsl_mxmoe_g1_a4w4_64x256x256_swiglu_xcd2",
+    "flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x128_reduce_persist_sbm64",
+)
+
+
+@pytest.mark.parametrize(
+    "shape, row, shard",
+    [(GLM288, GLM288_ROW, 256), (M3, M3_SHARD_ROW, 384)],
+    ids=["glm288_2x256", "m3_2x384"],
+)
+def test_mxmoe_v2_split_intermediate_gather(pin_m3_rows, shape, row, shard):
+    """TP2 below an intermediate of 1024: each rank prepares with its half.
+    Their a2 joined along the intermediate and their a2_scale joined as stage
+    1 writes it for the full width, with half of w2's rows, give the sum of
+    both ranks' per-slot rows on those rows. Shards of 256 join band by band;
+    at 384 the band-by-band join keeps each shard's pad groups and is refused."""
+    token, kernel_name2 = row[0], row[3]
+    e, h, inter = shape.experts, shape.hidden, 2 * shard
+    pin_m3_rows(row, shape=shape, inters=(shard, inter))
+    g = torch.Generator(device="cuda").manual_seed(7)
+    u8 = {"generator": g, "device": "cuda", "dtype": torch.uint8}
+    w1q = torch.randint(0, 256, (e, 2 * inter, h // 2), **u8)
+    w1s = torch.randint(118, 123, (e, 2 * inter, h // 32), **u8)
+    w2q = torch.randint(0, 256, (e, h, inter // 2), **u8)
+    w2s = torch.randint(118, 123, (e, h, inter // 32), **u8)
+    ranks = []
+    for r in range(2):
+        gate = torch.arange(r * shard, (r + 1) * shard, device="cuda")
+        rows = torch.cat((gate, gate + inter))  # [gate | up] of this shard
+        cols, groups = slice(r * shard // 2, (r + 1) * shard // 2), slice(
+            r * shard // 32, (r + 1) * shard // 32
+        )
+        experts = {
+            "w1": _mx_layout(
+                w1q[:, rows].contiguous(), w1s[:, rows].contiguous(), True
+            ),
+            "w2": _mx_layout(
+                w2q[..., cols].contiguous(), w2s[..., groups].contiguous(), False
+            ),
+        }
+        ranks.append(
+            _m3_inputs(experts, token, kernel_name2, dtypes.fp4x2, shape=shape)
+        )
+    ref = sum(fused_moe_run_stage2(inputs, per_slot=True).float() for inputs in ranks)
+    a2 = torch.cat([inputs.a2.view(torch.uint8) for inputs in ranks], dim=-1)
+    half = h // 2
+    w2_rows, w2_rows_scale = _mx_layout(
+        w2q[:, :half].contiguous(), w2s[:, :half].contiguous(), False
+    )
+    replaced = {
+        "w2": w2_rows,
+        "w2_scale": w2_rows_scale,
+        "a2": a2.view(ranks[0].a2.dtype),
+    }
+    banded = _cat_scale_columns([inputs.a2_scale for inputs in ranks])
+    if shard // 32 % 8:
+        with pytest.raises(ValueError, match="columns"):
+            fused_moe_run_stage2(ranks[0], per_slot=True, a2_scale=banded, **replaced)
+    scales = [inputs.a2_scale for inputs in ranks]
+    a2_scale = _gather_scale_shards(scales, shard // 32)
+    out = fused_moe_run_stage2(ranks[0], per_slot=True, a2_scale=a2_scale, **replaced)
+    assert out.shape == (token, shape.topk, half)
+    ref = ref[..., :half]
+    err = ((out.float() - ref).norm() / ref.norm()).item()
+    assert err < 1e-2, f"relative error {err:.3g}"
 
 
 @pytest.fixture(scope="module")

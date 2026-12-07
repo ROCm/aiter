@@ -2914,7 +2914,11 @@ def fused_moe_run_stage2(
     * ``w2`` / ``w2_scale``: use these down weights (same layout and experts,
       any ``model_dim``).
     * ``a2`` / ``a2_scale``: use this intermediate (same layout and rows, any
-      width), e.g. ``inputs.a2`` gathered across ranks.
+      width), e.g. ``inputs.a2`` gathered across ranks. A gathered ``a2_scale``
+      is the one stage 1 writes for the gathered width: the ranks' shuffled
+      scales join band by band only where each rank's scale groups are a
+      multiple of 8 (256 intermediate columns); else drop each rank's pad
+      groups first (unshuffle, join, ``aiter.ops.shuffle.shuffle_scale``).
 
     Replacing operands must be contiguous, on the same device, of the same
     dtype, with matching K for ``w2`` and ``a2``, E8M0 scales with enough
