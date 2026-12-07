@@ -26,6 +26,10 @@ A factory whose launcher is built inside a wrapper binds it where it is built::
         ...
         bind_aot(launch, _SORTED_SUM_AOT_CACHE, (TOPK, N, output_padding_bytes))
 
+and one not cached by its arguments returns ``lazy_launcher(cache, key,
+build)``, a handle like ``factory.lazy``'s whose ``build()`` runs only to
+build an entry or to fall back to the JIT.
+
 The cache key is the factory's arguments, so the factory's arguments must
 determine the launcher, which ``functools.cache`` on the factory already
 requires. The in-memory key is that key and ``_run_compiled``'s
@@ -67,7 +71,7 @@ from .aot_cache import (
     aot_cache_mode,
 )
 
-__all__ = ["aot_factory", "bind_aot", "preload_bound"]
+__all__ = ["aot_factory", "bind_aot", "lazy_launcher", "preload_bound"]
 
 _ATTR = "_aiter_aot"
 
@@ -231,9 +235,10 @@ def preload_bound(exe, args, specialization_key=None):
     torch stream too); later launches of the key through ``_run_compiled``
     use it as well. None if ``exe`` is not bound, in a prebuild (which builds
     entries by launching: ``_run_compiled``), while ``COMPILE_ONLY`` is on
-    for another reason (a preload of another thread: nothing is loaded
-    then), or when the key has no entry: the cache then logs one error and
-    the key takes the JIT path, where the caller preloads or compiles it.
+    for another reason (a preload of another thread: the entry is built,
+    not loaded), or when the key has no entry and the process may not build it
+    (``FlyDSLAotCache._runtime_build_refused``): the key then takes the JIT
+    path, where the caller preloads or compiles it.
     """
     binding = getattr(exe, _ATTR, None)
     if not binding or _prebuilding():
@@ -268,6 +273,47 @@ class _LazyLauncher:
 
     def __init__(self, binding: _AotBinding):
         setattr(self, _ATTR, binding)
+
+
+class _BuildOnce:
+    """``build()``, called at most once: the JIT path keeps its compiled
+    function in the launcher, so a key must have one launcher."""
+
+    __slots__ = ("build", "exe", "lock")
+
+    def __init__(self, build):
+        self.build = build
+        self.exe = None
+        self.lock = threading.Lock()
+
+    def __call__(self):
+        if self.exe is None:
+            with self.lock:
+                if self.exe is None:
+                    self.exe = self.build()
+        return self.exe
+
+
+def lazy_launcher(cache: FlyDSLAotCache, key, build, *, device: int | None = None):
+    """A handle that launches the launcher ``build()`` returns through
+    ``cache`` under ``key``, without calling ``build`` when the cache has the
+    entry: ``factory.lazy`` for a factory not cached by its arguments.
+
+    ``key`` must determine the launcher, as for ``bind_aot``; ``build`` runs
+    at most once per handle, to build the entry or to fall back to the JIT.
+    The JIT launcher holds one device's compiled function, so the handle is
+    for the CUDA device ``device`` (default: the current one): handles of
+    two devices share the entry on disk, never a JIT launcher.
+    Under ``AITER_FLYDSL_AOT_CACHE=0``, or for a key the cache cannot key on
+    disk, returns ``build()``.
+    """
+    if aot_cache_mode() == "0" or not _storable(cache, key):
+        return build()
+    if device is None and torch.cuda.is_available():
+        device = torch.cuda.current_device()
+    key = (key, torch.device("cuda", device))
+    build = _BuildOnce(build)
+    return _LazyLauncher(_AotBinding(cache, key, build, build))
 
 
 def aot_factory(name: str, *, sources=None, env=None):
