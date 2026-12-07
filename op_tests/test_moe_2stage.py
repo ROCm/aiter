@@ -974,6 +974,10 @@ def _str2enum(s, enum_cls):
 
 def _row_to_kwargs(row):
     q_type = _str2enum(row["q_type"], aiter.QuantType)
+    # The tuned tables name the FP8 blockscale class by its activation block,
+    # per_1x128; this test builds that case under its weight block, per_128x128.
+    if q_type == aiter.QuantType.per_1x128:
+        q_type = aiter.QuantType.per_128x128
     aq_dtype = _str2dtype(row["q_dtype_a"])
     wq_dtype = _str2dtype(row["q_dtype_w"])
     act_type = _str2enum(row["act_type"], aiter.ActivationType)
@@ -3252,9 +3256,12 @@ def test_plain_fp8_swiglu_limit_dispatch():
 
     for q in quant_types:
         # The runtime-limit CK instances are FP8 only, with inter_dim % 128 == 0.
-        # per_Token still has the gfx942 whole-graph backend for that shape.
-        # per_Tensor does not, so it raises.
-        if q == aiter.QuantType.per_Token and get_gfx_runtime() == "gfx942":
+        # per_Token still has the FlyDSL whole-graph backend for that shape
+        # (gfx942 and gfx950). per_Tensor does not, so it raises.
+        if q == aiter.QuantType.per_Token and get_gfx_runtime() in (
+            "gfx942",
+            "gfx950",
+        ):
             md = dispatch(64, q, 7.0, inter=192)
             assert md.full_impl is not None and md.stage1 is None, md
         else:

@@ -290,6 +290,12 @@ AOT_CACHES = {
         "sources": _GFX942_MOE,
         "env": _GFX942_MOE_ENV,
     },
+    "moe_blockscale_1wave": {
+        "sources": (
+            "kernels/moe_blockscale_1wave.py",
+            "kernels/act.py",
+        ),
+    },
     "moe_a16wmix_gemm1": {
         "sources": _A16WMIX_MOE,
     },

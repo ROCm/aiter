@@ -130,6 +130,10 @@ _ROW_KEY = ("csv_path", *(f for f in _ROW_FIELDS if f != "gate_mode"))
 _JOBS_PER_WORKER = 12
 _FP8 = ("float8_e4m3fn", "float8_e4m3fnuz")
 _FP4 = "float4_e2m1fn_x2"
+# The SiLU clamp serving passes to a per-token FP8 whole-graph row (the
+# DeepSeek-V4 routed experts, as mega_moe.SWIGLU_LIMIT). The limit is a
+# constant of the row's stage-1 kernels, so the clamped call is its own entry.
+WHOLE_GRAPH_SILU_LIMIT = 10.0
 
 
 def _int(value, default=0) -> int:
@@ -235,6 +239,19 @@ def _variants(row: dict) -> list[dict]:
             # A stage-2 bias rules out some stage-2 backends (Opus), and the
             # runtime then re-selects the whole config.
             biases += ["both", "stage1"]
+    # A per-token FP8 whole-graph row and a blockscale 1-wave stage 1 also
+    # serve the calls that clamp SiLU (fused_moe.get_2stage_cfgs keeps the row
+    # for them); the clamped stage 1 is its own kernel.
+    limits = [None]
+    if _name(row["act_type"]) == "Silu" and (
+        (
+            _name(row["kernelName1"]).startswith("impl__flydsl_gfx942__")
+            and _name(row["q_type"]) == "per_Token"
+            and _name(row["q_dtype_w"]) in _FP8
+        )
+        or _name(row["kernelName1"]).startswith("flydsl_moe1_blockscale_1w_")
+    ):
+        limits.append(WHOLE_GRAPH_SILU_LIMIT)
     betas = [(None, None)]
     if _name(row["act_type"]) == "Situv2":
         # Unset betas launch with the model defaults; plain SiTU (1.0) must be
@@ -249,12 +266,14 @@ def _variants(row: dict) -> list[dict]:
             "linear_beta": linear_beta,
             "local_tokens": local_tokens,
             "clamp_shared": clamp_shared,
+            "swiglu_limit": swiglu_limit,
         }
         for local_tokens in (False, True)
         for gate_mode in gate_modes
         for bias in biases
         for beta, linear_beta in betas
         for clamp_shared in clamps
+        for swiglu_limit in limits
     ]
 
 
@@ -406,6 +425,16 @@ def _caller_inputs(job: dict) -> dict:
         else:
             w1_scale = empty(experts, 1, dtype=dtypes.fp32)
             w2_scale = empty(experts, 1, dtype=dtypes.fp32)
+    elif q_type == QuantType.per_1x128 and q_dtype_w == dtypes.fp8:
+        # FP8 blockscale: one fp32 scale per 128x128 weight block.
+        w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
+        w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
+        w1_scale = empty(
+            experts, (w1_rows // 128) * (model_dim // 128), 1, dtype=dtypes.fp32
+        )
+        w2_scale = empty(
+            experts, (model_dim // 128) * (inter_dim // 128), 1, dtype=dtypes.fp32
+        )
     elif (
         q_type == QuantType.No and q_dtype_a == dtypes.bf16 and q_dtype_w == dtypes.bf16
     ):
@@ -484,6 +513,7 @@ def _replay(job: dict) -> None:
         beta=job["beta"],
         linear_beta=job["linear_beta"],
         quant_dtype_a=_dtype(job["q_dtype_a"]),
+        swiglu_limit=job["swiglu_limit"],
     )
     if _is_grouped(job):
         # Replay above skips the post-GEMM2 RMSNorm
@@ -544,6 +574,8 @@ def _describe(job: dict) -> str:
         variant.append("num_local_tokens")
     if not job["clamp_shared"]:
         variant.append("clamp_shared=False")
+    if job["swiglu_limit"]:
+        variant.append(f"swiglu_limit={job['swiglu_limit']:g}")
     return (
         f"{job['kernel_name']}  token={job['token']} m={job['m']} "
         f"dims=({job['model_dim']},{job['inter_dim']}) E={job['expert']} "

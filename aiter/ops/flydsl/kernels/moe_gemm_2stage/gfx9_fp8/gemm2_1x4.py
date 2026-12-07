@@ -17,6 +17,7 @@ from .common import (
     DOWN_STORE_CACHE_MODIFIER,
     FlyObjCache,
     _f32_to_bf16,
+    fp8_elem,
     get_down_device_config,
 )
 
@@ -200,7 +201,7 @@ def _build_moe_gemm2_1x4_n256(
     )
     output_row_stride = N + padding // (fx.BFloat16.width // 8)
 
-    weight_dtype = fx.Float8E4M3FNUZ
+    weight_dtype = fp8_elem()
     down_ops = FlyObjCache(cache_ir=False)
 
     @flyc.jit

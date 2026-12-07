@@ -165,6 +165,7 @@ from aiter.moev2.shapes import (  # noqa: F401
     get_padded_M,
     nextPow2,
 )
+from aiter.ops.flydsl import moe_blockscale_1wave as _moe_blockscale_1wave
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
@@ -2359,6 +2360,67 @@ def _normalize_moe_dispatch_contract(
     return quant_type, quant_type_a, swiglu_limit
 
 
+def _moe_blockscale_1wave_cfg_unsupported(
+    cfg,
+    names,
+    stages,
+    *,
+    gfx,
+    model_dim,
+    inter_dim,
+    dtype,
+    q_dtype_a,
+    q_dtype_w,
+    q_type,
+    use_g1u1,
+    activation,
+    weights_shuffled,
+    has_bias,
+    has_stage2_scatter,
+    q_dtype_a2,
+    input_dtype,
+):
+    """Why a tuned row that names a FlyDSL blockscale 1-wave stage (``stages[i]``
+    says whether ``names[i]`` is one) cannot serve this call; None when it can."""
+    if gfx != "gfx950":
+        return f"the kernels are gfx950-only, the device is {gfx}"
+    if cfg.get("run_1stage", False):
+        return "the row is a 1-stage row"
+    if (
+        q_type != QuantType.per_1x128
+        or q_dtype_a != dtypes.fp8
+        or q_dtype_w != dtypes.fp8
+        or dtype != dtypes.bf16
+    ):
+        return (
+            "they take per_1x128 FP8 activations and weights with a BF16 output, got "
+            f"{q_type}, {q_dtype_a}, {q_dtype_w}, {dtype}"
+        )
+    if activation != ActivationType.Silu or not use_g1u1:
+        return f"they take g1u1 SiLU, got {activation}, use_g1u1={use_g1u1}"
+    if not weights_shuffled:
+        return "both w1 and w2 must be in the shuffle_weight() layout"
+    if has_bias:
+        return "per-expert bias"
+    if has_stage2_scatter:
+        return "stage2_scatter"
+    if q_dtype_a2 not in (None, dtypes.fp8):
+        return f"stage-2 activation dtype {q_dtype_a2}"
+    if input_dtype not in (None, dtypes.bf16, dtypes.fp8):
+        return f"activation dtype {input_dtype}"
+    block_m = int(cfg.get("block_m", BLOCK_SIZE_M))
+    for stage, (name, is_1wave) in enumerate(zip(names, stages), start=1):
+        if is_1wave:
+            reason = _moe_blockscale_1wave.unsupported_reason(
+                name, stage, model_dim=model_dim, inter_dim=inter_dim, block_m=block_m
+            )
+            if reason is not None:
+                return reason
+        elif "moe_ck2stages" not in name:
+            return f"the other stage must be a CK kernel, got {name!r}"
+    return None
+
+
 def _mxmoe_opus_cfg_unsupported(
     p1: dict,
     kernel_name2: str,
@@ -2765,6 +2827,8 @@ _A16WMIX_BF16_ACTIVATIONS = (ActivationType.Silu, ActivationType.Swiglu)
 # "s_waitcnt is not supported on target arch 'gfx90a'". Same CDNA pair as the
 # a16w4 FlyDSL guard below.
 _A16WMIX_BF16_ARCHS = ("gfx942", "gfx950")
+# Archs the FlyDSL whole-graph backend (registered as "flydsl_gfx942") runs on.
+_FLYDSL_WHOLE_GRAPH_ARCHS = ("gfx942", "gfx950")
 
 
 def _can_reroute_bf16_to_a16wmix(
@@ -3498,22 +3562,73 @@ def get_2stage_cfgs(
                     "using default heuristics"
                 )
 
-    # Runtime SiLU clamping is supported only by the non-split CK stage-1 epilogue
-    # and, for gfx942 per-token FP8, the FlyDSL backend, so it must reject ASM
-    # 1-stage and other FlyDSL whole-graph rows before they resolve.
+    # A tuned row may give either stage of an FP8 blockscale MoE to the gfx950
+    # FlyDSL 1-wave kernels; the other stage is then that kernel or CK's.
+    blockscale_1w_stage1 = False
+    if cfg is not None:
+        bs_names = [
+            str(cfg.get(col, "") or "").strip()
+            for col in ("kernelName1", "kernelName2")
+        ]
+        bs_stages = [
+            _moe_blockscale_1wave.parse_kernel_name(name) is not None
+            for name in bs_names
+        ]
+        if any(bs_stages):
+            reject_reason = _moe_blockscale_1wave_cfg_unsupported(
+                cfg,
+                bs_names,
+                bs_stages,
+                gfx=gfx,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                dtype=dtype,
+                q_dtype_a=q_dtype_a,
+                q_dtype_w=q_dtype_w,
+                q_type=q_type,
+                use_g1u1=use_g1u1,
+                activation=activation,
+                weights_shuffled=(
+                    is_shuffled
+                    if opus_weights_shuffled is None
+                    else opus_weights_shuffled
+                ),
+                has_bias=has_stage1_bias or has_stage2_bias,
+                has_stage2_scatter=has_stage2_scatter,
+                q_dtype_a2=q_dtype_a2,
+                input_dtype=input_dtype,
+            )
+            if reject_reason is not None:
+                logger.warning(
+                    f"[fused_moe] discarding blockscale 1-wave config {bs_names}: "
+                    f"{reject_reason}; using default heuristics"
+                )
+                cfg = None
+            else:
+                blockscale_1w_stage1 = bs_stages[0]
+
+    # Runtime SiLU clamping is supported only by the non-split CK stage-1 epilogue,
+    # the FlyDSL blockscale 1-wave stage 1 and, for per-token FP8 on gfx942 / gfx950,
+    # the FlyDSL whole-graph backend, so it must reject ASM 1-stage and other FlyDSL
+    # whole-graph rows before they resolve.
     clamp_silu_limit = (
         bool(swiglu_limit)
         and q_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
         and activation == ActivationType.Silu
     )
     flydsl_gfx942_row = (
-        gfx == "gfx942"
+        gfx in _FLYDSL_WHOLE_GRAPH_ARCHS
         and q_type == QuantType.per_Token
         and q_dtype_w == dtypes.fp8
         and cfg is not None
         and str(cfg.get("kernelName1", "")).startswith("impl__flydsl_gfx942__")
     )
-    if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
+    if (
+        clamp_silu_limit
+        and cfg is not None
+        and not flydsl_gfx942_row
+        and not blockscale_1w_stage1
+    ):
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)
         if (
             cfg.get("run_1stage", False)
@@ -3544,7 +3659,7 @@ def get_2stage_cfgs(
     # Only the clamped SiLU takes num_local_tokens on a FlyDSL row; the other
     # rows keep the default heuristics for it.
     clamped_silu = (
-        gfx == "gfx942"
+        gfx in _FLYDSL_WHOLE_GRAPH_ARCHS
         and _swiglu_limit_is_active(swiglu_limit)
         and activation == ActivationType.Silu
     )
@@ -3979,6 +4094,39 @@ def get_2stage_cfgs(
             run_1stage,
             flat=cfg_flat,
             **route_bucket_metadata,
+        )
+    bs1 = _moe_blockscale_1wave.parse_kernel_name(kernelName1) is not None
+    bs2 = _moe_blockscale_1wave.parse_kernel_name(kernelName2) is not None
+    if bs1 or bs2:
+        # Validated with the row above; the other stage is CK's.
+        if bs1:
+            stage1_func = functools.partial(
+                _moe_blockscale_1wave.moe_blockscale_stage1, kernelName=kernelName1
+            )
+        else:
+            stage1_func = functools.partial(
+                ck_moe_stage1,
+                kernelName=kernelName1,
+                activation=activation,
+                quant_type=q_type,
+                dtype=dtype,
+                splitk=int(ksplit),
+                use_non_temporal_load=use_non_temporal_load,
+            )
+        if bs2:
+            stage2_func = functools.partial(
+                _moe_blockscale_1wave.moe_blockscale_stage2, kernelName=kernelName2
+            )
+        else:
+            stage2_func = functools.partial(
+                aiter.ck_moe_stage2_fwd,
+                kernelName=kernelName2,
+                activation=activation,
+                quant_type=q_type,
+                use_non_temporal_load=use_non_temporal_load,
+            )
+        return MOEMetadata(
+            stage1_func, stage2_func, block_m, 0 if bs1 else int(ksplit), run_1stage
         )
     is_flydsl1 = isinstance(kernelName1, str) and kernelName1.startswith("flydsl_")
     is_flydsl2 = isinstance(kernelName2, str) and kernelName2.startswith("flydsl_")
@@ -4915,7 +5063,11 @@ def fused_moe_2stages(
     elif stage1_func is _mxfp4_a4w4_stage1_fw:
         extra_stage1_args["swiglu_limit"] = normalized_swiglu_limit
     elif active_silu_limit is not None:
-        if stage1_func in (ck_moe_stage1, asm_stage1):
+        if stage1_func in (
+            ck_moe_stage1,
+            asm_stage1,
+            _moe_blockscale_1wave.moe_blockscale_stage1,
+        ):
             extra_stage1_args["swiglu_limit"] = active_silu_limit
         elif stage1_func is cktile_moe_stage1:
             raise NotImplementedError(

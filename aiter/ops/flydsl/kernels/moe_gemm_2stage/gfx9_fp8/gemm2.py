@@ -11,6 +11,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from . import common as fxh
 from .common import (
     _f32_to_bf16,
+    fp8_elem,
     make_gemm_helpers,
     validate_gemm_options,
 )
@@ -91,7 +92,7 @@ def compile_moe_gemm2(
     if weight_dtype == "bf16":
         weight_dtype = fx.BFloat16
     elif weight_dtype == "fp8":
-        weight_dtype = fx.Float8E4M3FNUZ
+        weight_dtype = fp8_elem()
 
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(
         K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK

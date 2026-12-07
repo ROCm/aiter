@@ -286,12 +286,19 @@ def test_num_local_tokens_dispatch():
     configs = Path(aiter.__file__).parent / "configs/model_configs"
     qwen_csv = configs / "qwen3_5_35b_fp8_ptpc_tuned_fmoe.csv"
     qwen, v41 = (2048, 512, 257, 9), (5120, 576, 385, 7)
+    fp8_gfx942 = torch.float8_e4m3fnuz
 
     def kernel(shape, token, limit, has_num_local_tokens, is_ep=False, bypass="0"):
         env = {"AITER_CONFIG_FMOE": str(qwen_csv), "AITER_BYPASS_TUNE_CONFIG": bypass}
+        # The table is the gfx942 one: look it up as that device does, whatever
+        # the device here is (the FP8 type of its rows is gfx942's).
         with patch.dict(os.environ, env), patch(
             "aiter.fused_moe.cfg_2stages", None
         ), patch("aiter.fused_moe.get_cu_num", return_value=80), patch(
+            "aiter.fused_moe.get_gfx_runtime", return_value="gfx942"
+        ), patch.object(
+            dtypes, "fp8", fp8_gfx942
+        ), patch(
             # Returns the chosen kernel name in place of its implementation.
             "aiter.fused_moe.resolve_fused_moe_impl",
             lambda name: name if name.startswith("impl__") else None,
@@ -300,7 +307,7 @@ def test_num_local_tokens_dispatch():
             get_2stage_cfgs.cache_clear()
             try:
                 return get_2stage_cfgs(
-                    token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+                    token, *shape, dtypes.bf16, fp8_gfx942, fp8_gfx942,
                     QuantType.per_Token, True, ActivationType.Silu, False, 0, 0,
                     is_ep=is_ep, swiglu_limit=limit,
                     has_num_local_tokens=has_num_local_tokens,
@@ -791,9 +798,9 @@ def summarize(name, rows):
 
 
 def main():
-    if get_gfx() != "gfx942":
+    if get_gfx() not in ("gfx942", "gfx950"):
         aiter.logger.warning(
-            "gfx942 FlyDSL whole-MoE backend unsupported on %s; skipping", get_gfx()
+            "FlyDSL whole-MoE backend unsupported on %s; skipping", get_gfx()
         )
         return
     parser = argparse.ArgumentParser(

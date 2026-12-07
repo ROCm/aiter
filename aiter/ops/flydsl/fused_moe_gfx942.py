@@ -703,8 +703,8 @@ def run_flydsl_moe_gfx942(
         and quant_type == QuantType.No
     )
     is_fp8 = (
-        w1.dtype == torch.float8_e4m3fnuz
-        and w2.dtype == torch.float8_e4m3fnuz
+        w1.dtype == aiter.dtypes.fp8
+        and w2.dtype == aiter.dtypes.fp8
         and quant_type in (QuantType.per_Token, QuantType.per_Tensor)
     )
     if (
@@ -824,7 +824,7 @@ def run_flydsl_moe_gfx942_impl(
             "gfx942 FlyDSL whole-graph backend does not support split-K"
         )
     quant_dtype = (
-        torch.bfloat16 if request.w1.dtype == torch.bfloat16 else torch.float8_e4m3fnuz
+        torch.bfloat16 if request.w1.dtype == torch.bfloat16 else aiter.dtypes.fp8
     )
     if request.q_dtype_a not in (None, quant_dtype):
         raise NotImplementedError(
