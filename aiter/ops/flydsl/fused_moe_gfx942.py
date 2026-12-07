@@ -34,8 +34,9 @@ class Config:
     down_path: str = "default"
     down_output_padding_bytes: int = 0
     use_batch1_algorithm: bool = False
-    # Prefill options, an optional fourth field of the config string ("nt",
-    # "s<n>" or both joined by "-"); strings without it are unchanged.
+    # Options, an optional fourth field of the config string ("nt", "s<n>",
+    # "sk", "al", joined by "-" in that order); strings without it are
+    # unchanged. They are per_1x128 options (unsupported_reason).
     # weight_nt: both GEMMs load the weights non-temporally (each expert's
     # weights are read once per call when its rows fit one row block), and
     # Gate/Up issues its first weight tile before the routing and scales.
@@ -50,6 +51,14 @@ class Config:
     # leave CUs idle. On these configs nt loads the Gate/Up weights (and the
     # split-K Down's) non-temporally.
     batch1_splitk_down: bool = False
+    # atomic_after_loads ("al", atomic Down on the 32-row and 64-row tiles):
+    # a tile's atomics go out after the next tile's weight loads, so waiting on
+    # those loads does not wait on the atomics, instead of before them. The
+    # 16-row atomic Down always orders them so. Measured on 304-CU MI300X
+    # (per_1x128, Down us before / after): after wins with many routes
+    # (2048x768 at 8192 tokens, M64: 558 / 533), before with fewer
+    # (2048x768 at 1024 tokens: M64 102 / 111, M32 133 / 143).
+    atomic_after_loads: bool = False
 
     def __post_init__(self):
         # "atomic" is the default Down adding each route into the output
@@ -87,6 +96,12 @@ class Config:
             raise ValueError(
                 "down_split is a power of two for the 16-row default or atomic Down"
             )
+        if self.atomic_after_loads and (
+            self.down_path != "atomic" or self.BLOCK_M == 16
+        ):
+            raise ValueError(
+                "al is an option of the atomic Down on the 32-row and 64-row tiles"
+            )
 
     @property
     def default_down(self) -> bool:
@@ -101,6 +116,8 @@ class Config:
             options.append(f"s{self.down_split}")
         if self.batch1_splitk_down:
             options.append("sk")
+        if self.atomic_after_loads:
+            options.append("al")
         suffix = ":" + "-".join(options) if options else ""
         return (
             f"{self.BLOCK_M}_{self.BLOCK_N}_{self.BLOCK_K}_{self.use_prefill}{batch1}:"
@@ -109,28 +126,43 @@ class Config:
 
     @classmethod
     def from_string(cls, data: str):
+        layout = (
+            "<BLOCK_M>_<BLOCK_N>_<BLOCK_K>_<prefill>[_<direct>]"
+            "[:<Down path>:<padding>[:<options>]]"
+        )
         parts = data.split(":")
         # Configs tuned before the Down suffix existed use the default Down path.
         if len(parts) == 1:
             parts += ["default", "0"]
         if len(parts) == 3:
             parts.append("")
+        fields = parts[0].split("_")
+        if len(fields) == 4:
+            fields.append("False")
+        if len(parts) != 4 or len(fields) != 5:
+            raise ValueError(
+                f"Invalid gfx942 FlyDSL MoE config {data!r}: expected {layout}"
+            )
         tile, down_path, padding, options = parts
-        weight_nt, down_split, splitk_down = False, 0, False
+        if not all(x.isdigit() for x in fields[:3] + [padding]):
+            raise ValueError(
+                f"Invalid gfx942 FlyDSL MoE config {data!r}: the tile sizes and "
+                f"the padding are decimal integers ({layout})"
+            )
+        weight_nt, down_split, splitk_down, after_loads = False, 0, False, False
         for option in options.split("-") if options else ():
             if option == "nt" and not weight_nt:
                 weight_nt = True
             elif option == "sk" and not splitk_down:
                 splitk_down = True
+            elif option == "al" and not after_loads:
+                after_loads = True
             elif option[:1] == "s" and option[1:].isdigit() and not down_split:
                 if int(option[1:]) == 0:
                     raise ValueError(f"Invalid Down split {option!r} in {data!r}")
                 down_split = int(option[1:])
             else:
                 raise ValueError(f"Invalid config option {option!r} in {data!r}")
-        fields = tile.split("_")
-        if len(fields) == 4:
-            fields.append("False")
         block_m, block_n, block_k, use_prefill, use_batch1_algorithm = fields
         if use_prefill not in ("True", "False") or use_batch1_algorithm not in (
             "True",
@@ -148,6 +180,7 @@ class Config:
             weight_nt=weight_nt,
             down_split=down_split,
             batch1_splitk_down=splitk_down,
+            atomic_after_loads=after_loads,
         )
         # One spelling per config (option order, no empty field, no leading
         # zeros), so a kernel name names one config; a bare tile is the
@@ -187,11 +220,10 @@ class Config:
             if 2 * self.BLOCK_M * self.BLOCK_K + scale_bytes > 64 * 1024:
                 return "per_1x128 Gate/Up exceeds the 64 KiB LDS capacity"
         elif (
-            not self.use_prefill
-            and (self.weight_nt or self.batch1_splitk_down)
-            and problem.quant_type != "per_1x128"
-        ):
-            return "nt and sk on the batch-1 kernels are per_1x128 options"
+            self.weight_nt or self.down_split or self.batch1_splitk_down
+        ) and problem.quant_type != "per_1x128":
+            # Measured and tested with block scales only.
+            return "nt, s<n> and sk are per_1x128 options"
         if problem.quant_type == "per_1x128" and not self.use_prefill:
             # Without the prefill pipeline only the batch-1 kernels fold them.
             if problem.batch != 1 and not self.use_batch1_algorithm:
@@ -394,6 +426,10 @@ def default_config(token: int) -> str:
 
 
 def get_tune_space():
+    """Configs gemm_moe_tune.py times for gfx942 FlyDSL rows (bf16, per-token
+    and per-tensor shapes). The per_1x128 options (atomic Down, nt, s<n>, sk,
+    al) are not in it: the tuner times no block-scale row, and those options
+    are rejected on the other quant types (unsupported_reason)."""
     prefill = [(256, 128), (128, 256), (128, 128)]
     configs = [
         Config(16, 16, 16, False),
@@ -405,69 +441,12 @@ def get_tune_space():
     # BF16 Down tile fits the 64 KiB LDS up to inter_dim 1024 (M64: 512). With
     # FP8 weights its Down tile needs inter_dim divisible by 128.
     configs.append(Config(32, 128, 128, True))
-    # Streamed weights for rows whose experts get at most one row block each;
-    # the 16-row tile also with fewer, wider Down parts for more row blocks.
-    configs.extend(
-        Config(block_m, block_n, block_k, True, weight_nt=True)
-        for block_m, block_n, block_k in (
-            (16, 256, 256),
-            (64, 256, 128),
-            (64, 128, 128),
-            (32, 128, 128),
-        )
-    )
-    configs.extend(
-        Config(16, 256, 256, True, weight_nt=True, down_split=split)
-        for split in (4, 8, 16)
-    )
     configs.extend(
         Config(
             64, block_n, block_k, True, down_path=path, down_output_padding_bytes=128
         )
         for path in ("1x4_64x256", "8x1_compact")
         for block_n, block_k in prefill
-    )
-    # per_1x128: the default Down adding each route into the output (atomic,
-    # as CK stage 2) in place of the routing sum, on every block-scale tile.
-    configs.extend(
-        Config(block_m, block_n, block_k, True, down_path="atomic")
-        for block_m, block_n, block_k in (
-            (16, 256, 256),
-            (32, 128, 128),
-            (32, 256, 128),
-            (64, 128, 128),
-            (64, 256, 128),
-        )
-    )
-    # ... with streamed weights, and on the 16-row tile with a set Down split.
-    configs.extend(
-        Config(block_m, block_n, block_k, True, down_path="atomic", weight_nt=True)
-        for block_m, block_n, block_k in (
-            (16, 256, 256),
-            (32, 128, 128),
-            (32, 256, 128),
-            (64, 128, 128),
-            (64, 256, 128),
-        )
-    )
-    configs.extend(
-        Config(16, 256, 256, True, down_path="atomic", weight_nt=nt, down_split=split)
-        for nt in (False, True)
-        for split in (2, 4, 8, 16)
-    )
-    # per_1x128 batch-1 / direct: the split-K Down (sk), streamed weights (nt).
-    configs.extend(
-        Config(
-            16,
-            16,
-            16,
-            False,
-            use_batch1_algorithm=direct,
-            weight_nt=nt,
-            batch1_splitk_down=sk,
-        )
-        for direct in (False, True)
-        for nt, sk in ((False, True), (True, False), (True, True))
     )
     return [config.to_string() for config in configs]
 
@@ -487,14 +466,6 @@ def _down_n_split(config: Config, problem: _Problem) -> int:
         split = 8
     elif problem.quant_type == "per_1x128" and problem.inter_dim % 512 == 0:
         split = problem.model_dim // 128
-    elif problem.quant_type == "per_1x128" and get_cu_num() > 80:
-        # Few routes leave most CUs idle at 2 parts: give each of the (at most
-        # batch * topk) blocks a power-of-two share of the CUs instead
-        # (measured on 304 CUs; the 80-CU rows keep 2 parts).
-        blocks = min(problem.experts, problem.batch * problem.topk)
-        split = 2
-        while split * 2 * blocks <= get_cu_num():
-            split *= 2
     else:
         split = 2
     while split > 1 and (problem.model_dim // 64) % (2 * split) != 0:
@@ -506,15 +477,13 @@ def _down_n_split(config: Config, problem: _Problem) -> int:
 _WIDE_OUTPUT_ELEMENTS = 1 << 31
 
 
-def _atomic_after_loads(config: Config, problem: _Problem) -> bool:
+def _atomic_after_loads(config: Config) -> bool:
     """Whether the atomic Down issues a tile's atomics after the next tile's
     weight loads (so waiting on those loads does not wait on the atomics) or
-    before them. Measured on 304-CU MI300X (per_1x128, Down us before/after):
-    after wins on the 16-row tile (6144x768 at 128 tokens: 158/148) and with
-    many routes (2048x768 at 8192 tokens, M64: 558/533); before wins on the
-    wider tiles with fewer routes (2048x768 at 1024 tokens: M64 102/111, M32
-    133/143)."""
-    return config.BLOCK_M == 16 or problem.batch * problem.topk >= 32768
+    before them: always on the 16-row tile (6144x768 at 128 tokens on 304-CU
+    MI300X, Down us before / after: 158 / 148), else as the config's ``al``
+    option says."""
+    return config.BLOCK_M == 16 or config.atomic_after_loads
 
 
 def _sum_parts(config: Config, problem: _Problem) -> int:
@@ -963,7 +932,7 @@ def _run_prefill(
         down_output_padding_bytes=config.down_output_padding_bytes,
         down_n_split=_down_n_split(config, problem),
         atomic_output=atomic_output,
-        atomic_after_loads=atomic_output and _atomic_after_loads(config, problem),
+        atomic_after_loads=atomic_output and _atomic_after_loads(config),
         weight_nt=config.weight_nt,
         # 64-bit output offsets only where 32-bit ones would wrap: they cost
         # the atomic Down registers (and ~1-3% time on the tuned rows).
