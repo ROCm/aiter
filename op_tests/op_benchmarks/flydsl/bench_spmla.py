@@ -234,7 +234,15 @@ def acc_gate(s, t):
 
 
 # ----------------------------------------------------------------------------- timing
-def run_timing(fns, iters, warmup, rounds, flush_buf):
+def flush_caches(flush_buf, mode):
+    """write: zero 512 MiB (leaves dirty lines draining); read: read 1 GiB, as attlas's ruler does."""
+    if mode == "read":
+        flush_buf.view(torch.int32).sum(dtype=torch.int64)
+    else:
+        flush_buf.zero_()
+
+
+def run_timing(fns, iters, warmup, rounds, flush_buf, flush_mode="write"):
     for fn in fns.values():
         for _ in range(warmup):
             fn()
@@ -246,7 +254,7 @@ def run_timing(fns, iters, warmup, rounds, flush_buf):
                   for _ in range(iters)]
             for s, e in ev:
                 if flush_buf is not None:
-                    flush_buf.zero_()  # evicts L2 (4 MiB per XCD) and MALL (256 MiB)
+                    flush_caches(flush_buf, flush_mode)  # evicts L2 (4 MiB per XCD) and MALL (256 MiB)
                 s.record()
                 fn()
                 e.record()
@@ -281,6 +289,8 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--no-flush", action="store_true", help="time back to back (not gated)")
+    ap.add_argument("--flush-mode", choices=["write", "read"], default="write",
+                    help="write: zero 512 MiB before each call; read: read 1 GiB before each call (attlas ruler)")
     ap.add_argument("--ref-rows", type=int, default=512, help="rows checked against fp32 (0 = skip)")
     ap.add_argument("--out", default=None, help="JSONL results (default: ./bench_spmla_<time>.jsonl)")
     a = ap.parse_args()
@@ -316,9 +326,10 @@ def main():
                    f"HIP_VISIBLE_DEVICES={os.environ.get('HIP_VISIBLE_DEVICES', '-')}"}
     print("\n".join(f"{k:>7}: {v}" for k, v in env.items()))
     print(f"   rows: {a.rows or 'all'}  iters x rounds: {a.iters} x {a.rounds}  "
-          f"{'L2+MALL flushed before every call (gated)' if flush else 'back to back (not gated)'}\n")
+          f"{f'L2+MALL flushed ({a.flush_mode}) before every call (gated)' if flush else 'back to back (not gated)'}\n")
 
-    flush_buf = torch.empty(512 << 20, dtype=torch.uint8, device=dev) if flush else None
+    flush_buf = torch.empty((1 << 30) if a.flush_mode == "read" else (512 << 20), dtype=torch.uint8,
+                            device=dev) if flush else None
     out_path = a.out or f"bench_spmla_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     summary = []
@@ -351,7 +362,7 @@ def main():
                           + ("" if s["acc_gate"] is None else f"  acc {'PASS' if s['acc_gate'] else 'FAIL'}"))
             rec["vs_triton_all_rows"] = {k: err_stats(o, outs["triton"]) for k, o in outs.items() if k != "triton"}
             del outs
-            t = run_timing(fns, a.iters, a.warmup, a.rounds, flush_buf)
+            t = run_timing(fns, a.iters, a.warmup, a.rounds, flush_buf, a.flush_mode)
             rec["timing"] = t
             base = t["triton"]["median_ms"]
             print(f"   {'arm':<20}{'median':>9}{'min':>9}{'p90':>9}  {'vs triton':>10}")
