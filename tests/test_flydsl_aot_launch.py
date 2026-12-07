@@ -601,6 +601,36 @@ def test_an_entries_only_prebuild_leaves_an_entry_on_disk_alone(monkeypatch, tmp
     assert len(list(tmp_path.glob("*.o"))) == 2 and len(launched) == 1
 
 
+def test_workers_of_a_job_build_its_entries_once_between_them(monkeypatch, tmp_path):
+    """Under build_share, each worker that replays a job builds every
+    count-th distinct entry its host code requests (a MegaMoE instance's tens
+    of kernels, side by side): together they build each entry once."""
+    from aiter.ops.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_build_share")
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    keys = [("k", i) for i in range(5)]
+    built = []
+    for index in range(2):
+        before = set(tmp_path.glob("*.o"))
+        with aot_cache.build_share(index, 2):
+            for key in keys:
+                cache._prebuild(key, _make_exe, ())
+                # A key requested again keeps the order of the others.
+                cache._prebuild(key, _make_exe, ())
+        built.append(set(tmp_path.glob("*.o")) - before)
+    assert [len(b) for b in built] == [3, 2]
+    assert len(list(tmp_path.glob("*.o"))) == len(keys)
+    with pytest.raises(ValueError), aot_cache.build_share(2, 2):
+        pass
+    with (
+        pytest.raises(RuntimeError, match="does not nest"),
+        aot_cache.build_share(0, 2),
+        aot_cache.build_share(1, 2),
+    ):
+        pass
+
+
 def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
     import importlib
     import importlib.machinery

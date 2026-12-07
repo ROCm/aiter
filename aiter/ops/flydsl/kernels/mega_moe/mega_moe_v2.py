@@ -106,6 +106,36 @@ class MegaMoEV2:
         if self.act == "swigluoai" and self.swiglu_limit <= 0:
             raise ValueError("swigluoai requires a positive swiglu_limit")
         self.dev = torch.device("cuda", rank)
+        # AITER_FLYDSL_AOT_WARM_UP=1: the first instance of a profile in this
+        # process builds the profile's kernels side by side (the MegaMoE replay,
+        # one worker a share of them), which its launches would build one
+        # after another. Only an instance as the replay builds it: another
+        # scheme, Stage2 quant, fanout or small-input capacities request other
+        # kernels, which its launches build.
+        if (
+            routed
+            and mega_scheme == "fixedslot"
+            and stage2_p2p_quant == "auto"
+            and not fanout_masks
+            and small_m_mtprs is None
+        ):
+            from aiter.ops.flydsl.aot_warm_up import warm_up_instance
+
+            warm_up_instance(
+                "aiter.aot.flydsl.mega_moe",
+                "gfx950",
+                world_size=self.world_size,
+                experts_per_rank=self.epr,
+                topk=self.topk,
+                model_dim=self.model_dim,
+                inter_dim=self.inter_dim,
+                mtpr=self.mtpr,
+                quant=quant,
+                swiglu_limit=self.swiglu_limit,
+                act=self.act,
+                situ_beta=self.situ_beta,
+                situ_linear_beta=self.situ_linear_beta,
+            )
         # routed=True: the caller passes forward(max_tokens=...), so the fused routes this layout supports are
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the

@@ -2229,6 +2229,62 @@ def test_a_shape_s_warm_up_replays_its_rows_once_and_stamps_it(shape_env, monkey
     assert len(shape_env.commands) == 4
 
 
+_MEGA = "aiter.aot.flydsl.mega_moe"
+
+
+def test_an_instance_s_warm_up_replays_its_profile_once(shape_env, monkeypatch):
+    """A MegaMoE instance warms its profile up: one replay of the module with
+    the instance's options, once per process and profile, stamped for the
+    next; another GPU arch has no job."""
+    from aiter.ops.flydsl import aot_cache, aot_warm_up
+
+    monkeypatch.setattr(aot_warm_up, "_instances", {})
+    monkeypatch.setenv(aot_warm_up.ENV, "1")  # opt-in, as a MoE shape is
+    profile = {"world_size": 8, "experts_per_rank": 48, "mtpr": 8192, "quant": "a8w4"}
+    warm = lambda **options: aot_warm_up.warm_up_instance(_MEGA, "gfx950", **options)
+    assert warm(**profile) == aot_warm_up.WARMED_UP
+    assert warm(**profile) == aot_warm_up.WARMED_UP  # settled: no second replay
+    [(command, env)] = shape_env.commands
+    argv = command[command.index(_MEGA) + 1 :]
+    assert argv == ["--arch", "gfx950", "--entries-only", "--cu-num", "256"] + [
+        "--experts-per-rank",
+        "48",
+        "--mtpr",
+        "8192",
+        "--quant",
+        "a8w4",
+        "--world-size",
+        "8",
+    ]
+    assert env["GPU_ARCHS"] == "gfx950" and env[aot_warm_up.ENV] == "0"
+    monkeypatch.setattr(aot_warm_up, "_instances", {})
+    assert warm(**profile) == aot_warm_up.ALREADY_WARMED_UP
+    assert warm(**{**profile, "mtpr": 16384}) == aot_warm_up.WARMED_UP
+    assert len(shape_env.commands) == 2
+    monkeypatch.setattr(aot_warm_up, "_instances", {})
+    monkeypatch.setattr(aot_cache, "_target_arch", lambda: "gfx942")
+    assert warm(**profile) == aot_warm_up.NO_JOB
+    monkeypatch.setenv(aot_warm_up.ENV, "0")
+    assert warm(**profile) == aot_warm_up.OFF
+    assert len(shape_env.commands) == 2
+
+
+def test_a_mega_moe_job_is_replayed_in_shares():
+    """A profile's job is replayed by up to MAX_SHARES workers, each building
+    its share; a build of every profile, with more jobs than workers, keeps
+    one worker a job."""
+    from aiter.aot.flydsl import mega_moe
+
+    jobs = mega_moe.default_jobs((8192,), (48,), quants=("a8w4",))
+    shared = mega_moe.shared_jobs(jobs, 3)
+    assert [job["share"] for job in shared] == [(0, 3), (1, 3), (2, 3)]
+    assert len({job["kernel_name"] for job in shared}) == 3
+    assert mega_moe.shared_jobs(jobs, 1) == jobs
+    assert mega_moe.share_count(1, 5) == 5
+    assert 1 <= mega_moe.share_count(1) <= mega_moe.MAX_SHARES
+    assert mega_moe.share_count(10_000) == 1
+
+
 @pytest.mark.parametrize("value", [None, "1", "true", "0", " 0 "])
 def test_a_shape_is_warmed_up_unless_switched_off(shape_env, monkeypatch, value):
     """No build prebuilds a tuned GEMM table, so its shapes warm up as a
