@@ -616,7 +616,7 @@ def _ring_drive(
         _release(i)
         refilling = issued < num_ld
         _target = starts[i + 1] + num_prefetch
-        _do_refill = (
+        _do_refill = issued < num_ld and (
             not refill_burst
             or _target - issued >= refill_burst
             or _target >= num_ld
