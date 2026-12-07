@@ -50,9 +50,9 @@ from .mxfp6_moe_kernels import (
 from .mxfp6_moe_policy import (
     Mxfp6MoeConfig,
     check_config,
+    default_config,
     row_config,
     row_results,
-    select_config,
     stage_bn,
 )
 
@@ -352,28 +352,26 @@ def flydsl_mxfp6_moe(
         topk_weight: contiguous float [T, topk] routing weights (cast to fp32).
         topk_ids: contiguous int32 or int64 [T, topk] expert ids; a slot of an id
             outside [0, E), such as -1, adds nothing to its token.
-        config: the kernels to run (mxfp6_moe_policy); None = the tuned row of this
-            call's shape where the tuned config has one, else the heuristic's
-            (select_config).
+        config: the kernels to run (mxfp6_moe_policy); None = the heuristic's
+            (default_config).
 
     Returns:
         bf16 [T, H] on the hidden_states device. Under torch.compile the call is
         one aiter custom op, flydsl_mxfp6_moe_.
 
     Raises:
-        RuntimeError: not on gfx950; tuned config files that repeat a shape.
+        RuntimeError: not on gfx950.
         TypeError: weights not a Mxfp6MoeWeights, config not a Mxfp6MoeConfig.
         ValueError: a tensor of another dtype, shape or device than above, or not
             contiguous; a layer of more than 1024 experts (MAX_EXPERTS); a config
             whose stages do not run on its routing tiles, or that the kernels
             cannot run with the layer's activations (mxfp6_moe_policy.check_config);
-            a tuned config file with a malformed row, or a row that does not fit
-            the layer, or that check_config refuses; from the stage wrappers
-            (flydsl_mxfp6_moe_stage1), a config that does not fit the prepared
-            weights, or token / routed rows of 4 GiB - 4 KiB or more.
+            from the stage wrappers (flydsl_mxfp6_moe_stage1), a config that does
+            not fit the prepared weights, or token / routed rows of 4 GiB - 4 KiB or
+            more.
     """
     if torch.compiler.is_compiling():
-        # the host code below reads raw pointers and the tuned config file
+        # the host code below reads raw pointers
         _check_types(weights, config)
         cells = row_results(config) if config is not None else {}
         return flydsl_mxfp6_moe_(
@@ -403,20 +401,18 @@ def flydsl_mxfp6_moe(
     if topk_weight.dtype != torch.float32:
         topk_weight = topk_weight.float()
     if config is None:
-        config = select_config(
+        config = default_config(
             tokens=T,
             topk=K,
             experts=E,
             model_dim=H,
             inter_dim=I,
             a_fmt=af,
-            w_fmt=wf,
             slab_n1=weights.slab_n1,
             slab_n2=weights.slab_n2,
             w1_bytes=weights.w1_bytes,
             w2_bytes=weights.w2_bytes,
             cu_num=get_cu_num(),
-            gfx=get_gfx_runtime(),
         )
     elif (
         config.stage1.route_m != config.route_m
@@ -491,8 +487,8 @@ def flydsl_mxfp6_moe_(
     kernel2: str = "",
 ) -> torch.Tensor:
     """flydsl_mxfp6_moe as the aiter custom op torch.compile records: the layer as
-    its four tensors and formats, the config as the cells of a tuned row that names
-    it (mxfp6_moe_policy.row_results; route_m 0 = None)."""
+    its four tensors and formats, the config as the four cells that name it
+    (mxfp6_moe_policy.row_results; route_m 0 = None)."""
     config = None
     if route_m:
         config = row_config(
