@@ -299,11 +299,17 @@ __global__ void hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restrict__
     int64_t row_offset     = blockIdx.x * m_block * stride;
     int64_t out_row_offset = blockIdx.x * m_block * out_stride;
     int load_offset        = threadIdx.x * vec_size;
-    int store_offset       = std::is_same_v<DTYPE_O, opus::fp4_t> ? load_offset / 2 : load_offset;
+    // A block holds m_block rows: each lane addresses its own row by the row
+    // stride, so a strided [..., head_num, dim] view reads and writes its rows.
+    const int32_t row_in_block = load_offset / dim;
+    const int32_t col_offset   = load_offset - row_in_block * dim;
+    const int in_offset        = row_in_block * stride + col_offset;
+    const int store_offset     = row_in_block * out_stride +
+                             (std::is_same_v<DTYPE_O, opus::fp4_t> ? col_offset / 2 : col_offset);
     auto g_a = opus::make_gmem<DTYPE_I>(input + row_offset, stride * sizeof(DTYPE_I) * m_oob);
-    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
+    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, in_offset);
     DTYPE_O_STORE* out_ptr = reinterpret_cast<DTYPE_O_STORE*>(out + out_row_offset);
-    auto g_o = opus::make_gmem<DTYPE_O_STORE>(out_ptr, dim * sizeof(DTYPE_O) * m_oob);
+    auto g_o = opus::make_gmem<DTYPE_O_STORE>(out_ptr, out_stride * sizeof(DTYPE_O_STORE) * m_oob);
 
     floatxvec_t af;
 #pragma unroll
@@ -379,12 +385,10 @@ __global__ void hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restrict__
         };
         uint8_t scale_e8m0 = ceil_pow2(absMax * inverted_DTYPE_MAX);
         float scale_f32 = __builtin_bit_cast(float, static_cast<uint32_t>(scale_e8m0) << 23);
-        const int32_t row_in_block = load_offset / dim;
         const int32_t row_idx      = blockIdx.x * m_block + row_in_block;
         if(row_idx < m && threadIdx.x % num_thread_per_group == 0)
         {
             const int32_t groups_per_row = dim >> log2_group_size;
-            const int32_t col_offset   = load_offset - row_in_block * dim;
             store_scale_e8m0(scale,
                              scale_e8m0,
                              row_idx,
@@ -399,7 +403,7 @@ __global__ void hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restrict__
     }
     else
     {
-        store_vector_nbytes<DTYPE_I, float, vec_size, 16>(g_o, af, load_offset);
+        store_vector_nbytes<DTYPE_I, float, vec_size, 16>(g_o, af, store_offset);
     }
 }
 
@@ -418,6 +422,28 @@ __global__ void hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restrict__
                                                         m, head_num, stride, out_stride, shuffle_scale, group_size); \
                                             });
 
+// The kernels walk a [..., head_num, dim] tensor as numel / size(-1) rows that
+// are stride(-2) elements apart, with 16-byte vector loads and stores. Refuse
+// views that are not laid out that way instead of reading the wrong rows.
+static void check_rows(const aiter_tensor_t& t, const char* name)
+{
+    AITER_CHECK(t.dim() >= 2, name, " must have at least 2 dims [..., head_num, dim]");
+    AITER_CHECK(t.stride(-1) == 1, name, " last dim must be contiguous");
+    const int64_t row_stride = t.stride(-2);
+    AITER_CHECK(row_stride >= t.size(-1),
+                name, " rows must not overlap: stride(-2) ", row_stride, " < last dim ", t.size(-1));
+    AITER_CHECK(row_stride * static_cast<int64_t>(t.element_size()) % 16 == 0,
+                name, " row stride must be a multiple of 16 bytes, got stride(-2) ", row_stride);
+    int64_t expected = row_stride * t.size(-2);
+    for(int d = t.dim() - 3; d >= 0; --d)
+    {
+        AITER_CHECK(t.size(d) == 1 || t.stride(d) == expected,
+                    name, " leading dims must continue the row stride (stride(", d, ") ",
+                    t.stride(d), " != ", expected, "): pass .contiguous() or a [..., head_num, dim] slice");
+        expected *= t.size(d);
+    }
+}
+
 void rotate_activation_fp4quant(aiter_tensor_t& out,
                                 aiter_tensor_t& scale,
                                         const aiter_tensor_t& input,
@@ -434,6 +460,8 @@ void rotate_activation_fp4quant(aiter_tensor_t& out,
     AITER_CHECK(out.size(-1) * 2 == dim, "out last dim must be input dim / 2");
     AITER_CHECK(out.numel() * 2 == input.numel(), "out must contain packed fp4 pairs");
     AITER_CHECK(input.dim() >= 2, "input must have at least 2 dims [..., head_num, dim]");
+    check_rows(input, "input");
+    check_rows(out, "out");
     const int32_t stride     = input.stride(-2);
     const int32_t out_stride = out.stride(-2);
     const int32_t m = input.numel() / dim;
@@ -494,6 +522,8 @@ void rotate_activation(aiter_tensor_t& out,
                         const aiter_tensor_t& input)
 {
     const int32_t dim = input.size(-1);
+    check_rows(input, "input");
+    check_rows(out, "out");
     const int32_t stride     = input.stride(-2);
     const int32_t out_stride = out.stride(-2);
     const int32_t m = input.numel() / dim;
@@ -565,16 +595,19 @@ __global__ void rope_hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restr
     const int64_t row_offset     = static_cast<int64_t>(row_base) * stride;
     const int64_t out_row_offset = static_cast<int64_t>(row_base) * out_stride;
     const int load_offset        = threadIdx.x * vec_size;
-    const int store_offset       = std::is_same_v<DTYPE_O, opus::fp4_t> ? load_offset / 2 : load_offset;
     const int row_in_block       = load_offset / dim;
     const int col_offset         = load_offset - row_in_block * dim;
+    // Each lane addresses its own row of the block by the row stride (strided views).
+    const int in_offset          = row_in_block * stride + col_offset;
+    const int store_offset       = row_in_block * out_stride +
+                             (std::is_same_v<DTYPE_O, opus::fp4_t> ? col_offset / 2 : col_offset);
     const int32_t row_idx      = row_base + row_in_block;
     const int32_t safe_row_idx = row_idx < m ? row_idx : m - 1;
     const int32_t token_id     = safe_row_idx >> log2_head_num;
     auto g_a = opus::make_gmem<DTYPE_I>(input + row_offset, stride * sizeof(DTYPE_I) * m_oob);
-    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
+    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, in_offset);
     DTYPE_O_STORE* out_ptr = reinterpret_cast<DTYPE_O_STORE*>(out + out_row_offset);
-    auto g_o = opus::make_gmem<DTYPE_O_STORE>(out_ptr, dim * sizeof(DTYPE_O) * m_oob);
+    auto g_o = opus::make_gmem<DTYPE_O_STORE>(out_ptr, out_stride * sizeof(DTYPE_O_STORE) * m_oob);
 
     floatxvec_t af;
     if(col_offset >= rope_start)
@@ -704,7 +737,7 @@ __global__ void rope_hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restr
     }
     else
     {
-        store_vector_nbytes<DTYPE_I, float, vec_size, 16>(g_o, af, load_offset);
+        store_vector_nbytes<DTYPE_I, float, vec_size, 16>(g_o, af, store_offset);
     }
 }
 
@@ -778,6 +811,8 @@ void rope_rotate_activation_fp4quant(aiter_tensor_t& out,
     AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
                 "cos/sin last dim must be at least rope_dim / 2");
 
+    check_rows(input, "input");
+    check_rows(out, "out");
     const int32_t stride     = input.stride(-2);
     const int32_t out_stride = out.stride(-2);
     const int32_t m = input.numel() / dim;
@@ -876,6 +911,8 @@ void rope_rotate_activation(aiter_tensor_t& out,
     AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
                 "cos/sin last dim must be at least rope_dim / 2");
 
+    check_rows(input, "input");
+    check_rows(out, "out");
     const int32_t stride     = input.stride(-2);
     const int32_t out_stride = out.stride(-2);
     const int32_t m = input.numel() / dim;
@@ -959,12 +996,15 @@ __global__ void rope_hadamard_rotate_activation_fp8quant_kernel(opus::fp8_t* __r
     const int load_offset      = threadIdx.x * vec_size;
     const int row_in_block     = load_offset / dim;
     const int col_offset       = load_offset - row_in_block * dim;
+    // Each lane addresses its own row of the block by the row stride (strided views).
+    const int in_offset        = row_in_block * stride + col_offset;
+    const int store_offset     = row_in_block * out_stride + col_offset;
     const int32_t row_idx      = row_base + row_in_block;
     const int32_t safe_row_idx = row_idx < m ? row_idx : m - 1;
     const int32_t token_id     = safe_row_idx >> log2_head_num;
     auto g_a = opus::make_gmem<DTYPE_I>(input + row_offset, stride * sizeof(DTYPE_I) * m_oob);
-    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
-    auto g_o = opus::make_gmem<opus::fp8_t>(out + out_offset, dim * sizeof(opus::fp8_t) * m_oob);
+    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, in_offset);
+    auto g_o = opus::make_gmem<opus::fp8_t>(out + out_offset, out_stride * sizeof(opus::fp8_t) * m_oob);
 
     floatxvec_t af;
     if(col_offset >= rope_start)
@@ -1063,7 +1103,7 @@ __global__ void rope_hadamard_rotate_activation_fp8quant_kernel(opus::fp8_t* __r
     }
 
     opus::vector_t<opus::fp8_t, vec_size> a_out = scaled_cast<opus::fp8_t>(af, 1.0f / scale);
-    store_vector_nbytes<opus::fp8_t, opus::fp8_t, vec_size, 8>(g_o, a_out, load_offset);
+    store_vector_nbytes<opus::fp8_t, opus::fp8_t, vec_size, 8>(g_o, a_out, store_offset);
 }
 
 #define ROPE_ROTATE_ACTIVATION_FP8QUANT_KERNEL_IMPL_(dim, do_rotate_act, vec_size, name)             \
@@ -1126,6 +1166,8 @@ void rope_rotate_activation_fp8quant(aiter_tensor_t& out,
     AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
                 "cos/sin last dim must be at least rope_dim / 2");
 
+    check_rows(input, "input");
+    check_rows(out, "out");
     const int32_t stride     = input.stride(-2);
     const int32_t out_stride = out.stride(-2);
     const int32_t m = input.numel() / dim;
@@ -1136,6 +1178,7 @@ void rope_rotate_activation_fp8quant(aiter_tensor_t& out,
     AITER_CHECK(out_scale.numel() == static_cast<size_t>(m) * num_groups,
                 "out_scale numel must equal m * (dim / group_size)");
     AITER_CHECK(out_scale.stride(-1) == 1, "out_scale last dim must be contiguous");
+    AITER_CHECK(out_scale.is_contiguous(), "out_scale must be contiguous [m, dim / group_size]");
 
     HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
@@ -1204,6 +1247,8 @@ __global__ void norm_rope_hadamard_rotate_activation_fp4quant_kvcache_kernel(DTY
     const int row_in_block     = load_offset / dim;
     const int col_offset       = load_offset - row_in_block * dim;
     const int store_offset     = std::is_same_v<DTYPE_O, opus::fp4_t> ? col_offset / 2 : col_offset;
+    // Each lane addresses its own row of the block by the row stride (strided views).
+    const int in_offset        = row_in_block * stride + col_offset;
     const int32_t row_idx      = row_base + row_in_block;
     const int32_t safe_row_idx = row_idx < m ? row_idx : m - 1;
     const int32_t token_id     = safe_row_idx >> log2_head_num;
@@ -1225,7 +1270,7 @@ __global__ void norm_rope_hadamard_rotate_activation_fp4quant_kvcache_kernel(DTY
     const int64_t block_idx    = cache_slot / kv_block_size;
     const int32_t pos_in_block = static_cast<int32_t>(cache_slot % kv_block_size);
     auto g_a = opus::make_gmem<DTYPE_I>(input + row_offset, stride * sizeof(DTYPE_I) * m_oob);
-    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
+    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, in_offset);
     auto g_w = opus::make_gmem<DTYPE_I>(norm_weight, dim * sizeof(DTYPE_I));
     auto w = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_w, col_offset);
     auto* kvcache_u8 = reinterpret_cast<uint8_t*>(kvcache);
@@ -1497,6 +1542,7 @@ void rmsnorm_rope_rotate_activation_fp4quant_kvcache(aiter_tensor_t& kvcache,
     AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
                 "cos/sin last dim must be at least rope_dim / 2");
 
+    check_rows(input, "input");
     const int32_t stride     = input.stride(-2);
     const int32_t m = input.numel() / dim;
     AITER_CHECK(m % head_num == 0, "num rows must be divisible by head_num");

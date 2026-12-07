@@ -2,6 +2,8 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import subprocess
+import sys
 
 import pandas as pd
 import torch
@@ -24,6 +26,41 @@ def tensor_nbytes(*tensors: torch.Tensor) -> int:
 
 def bandwidth_tbs(num_bytes: int, us: float) -> float:
     return num_bytes / us / 1e6
+
+
+# Byte the padding of a strided output holds; a kernel that honours the row
+# stride never writes it.
+PAD_BYTE = 0x5A
+
+
+def make_input(M, head_num, N, dtype, strided=False):
+    """[M, head_num, N]. strided: the first N columns of a [M, head_num, 2 * N]
+    tensor, so rows are 2 * N elements apart (a head slice of a wider tensor)."""
+    if not strided:
+        return torch.randn((M, head_num, N), dtype=dtype, device="cuda")
+    return torch.randn((M, head_num, 2 * N), dtype=dtype, device="cuda")[..., :N]
+
+
+def make_output(shape, dtype, strided=False):
+    """An output of `shape`, and its padding. strided: the first half of rows
+    twice as wide, the second half (the padding, uint8) set to PAD_BYTE."""
+    if not strided:
+        return torch.empty(shape, dtype=dtype, device="cuda"), None
+    row_bytes = shape[-1] * torch.empty((), dtype=dtype).element_size()
+    buf = torch.full(
+        (*shape[:-1], 2 * row_bytes), PAD_BYTE, dtype=torch.uint8, device="cuda"
+    )
+    return buf.view(dtype)[..., : shape[-1]], buf[..., row_bytes:]
+
+
+def check_pad(pad):
+    """Error ratio of the padding columns a strided output must leave alone."""
+    if pad is None:
+        return 0
+    got = pad.to(torch.int16)
+    return checkAllclose(
+        torch.full_like(got, PAD_BYTE), got, atol=0, rtol=0, msg="padding"
+    )
 
 
 def fp4_act_quant(x: torch.Tensor, block_size: int = 32):
@@ -220,15 +257,17 @@ def rmsnorm_rope_rotate_fp4quant_torch(
 
 
 @benchmark()
-def test_rotate_fp4quant(M, head_num, N, dtype=torch.bfloat16, shuffle_scale=False):
+def test_rotate_fp4quant(
+    M, head_num, N, dtype=torch.bfloat16, shuffle_scale=False, strided=False
+):
     if get_gfx() == "gfx942":
         aiter.logger.info("gfx942 is not supported")
         return {}
-    x = torch.randn((M, head_num, N), dtype=dtype, device="cuda")
+    x = make_input(M, head_num, N, dtype, strided)
     y_ref, scale_ref = rotate_fp4quant_torch(
         x.clone(), block_size=32, shuffle_scale=shuffle_scale
     )
-    y = torch.empty((*x.shape[:-1], N // 2), dtype=dtypes.fp4x2, device="cuda")
+    y, pad = make_output((*x.shape[:-1], N // 2), dtypes.fp4x2, strided)
     scale = torch.empty_like(scale_ref)
     _, us = run_perftest(
         aiter.rotate_activation,
@@ -255,15 +294,79 @@ def test_rotate_fp4quant(M, head_num, N, dtype=torch.bfloat16, shuffle_scale=Fal
     ret = {}
     ret["op"] = "rotate"
     ret["shuffle_scale"] = shuffle_scale
+    ret["strided"] = strided
     ret["err"] = err
+    ret["pad_err"] = check_pad(pad)
     ret["us"] = us
     ret["TB/s"] = bandwidth_tbs(tensor_nbytes(x, y, scale), us)
     return ret
 
 
 @benchmark()
+def test_rotate_bf16(M, head_num, N, dtype=torch.bfloat16, rope=False, strided=False):
+    """The plain (unquantized) path: out has the input's dtype. rope: RoPE on
+    the trailing 64 columns first (rope_rotate_activation)."""
+    rope_dim = 64
+    max_pos = 2048
+    x = make_input(M, head_num, N, dtype, strided)
+    y, pad = make_output(x.shape, dtype, strided)
+    if rope:
+        positions = torch.randint(0, max_pos, (M,), dtype=torch.int64, device="cuda")
+        freqs = torch.randn(
+            (max_pos, rope_dim // 2), dtype=torch.float32, device="cuda"
+        )
+        cos = torch.cos(freqs).to(dtype)
+        sin = torch.sin(freqs).to(dtype)
+        y_ref = rotate_activation(rope_torch(x.clone(), cos, sin, positions, rope_dim))
+        _, us = run_perftest(
+            aiter.rope_rotate_activation, y, x, cos, sin, positions, rope_dim
+        )
+    else:
+        y_ref = rotate_activation(x.clone())
+        _, us = run_perftest(aiter.rotate_activation, y, x)
+    err = checkAllclose(y_ref.to(dtype).float(), y.float(), msg="y")
+    return {
+        "op": "rope_rotate_bf16" if rope else "rotate_bf16",
+        "strided": strided,
+        "err": err,
+        "pad_err": check_pad(pad),
+        "us": us,
+    }
+
+
+def test_rows_must_continue_stride():
+    """Rows the kernels cannot reach with one row stride are refused: here
+    stride(0) is 16 rows apart while each prefix holds 8. A failed check in this
+    module ends the process, so the call runs in a child process."""
+    code = (
+        "import torch, aiter\n"
+        "x = torch.randn((4, 16, 128), dtype=torch.bfloat16, device='cuda')[:, :8, :]\n"
+        "y = torch.empty((4, 8, 128), dtype=torch.bfloat16, device='cuda')\n"
+        "aiter.rotate_activation(y, x)\n"
+    )
+    child = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    refused = (
+        child.returncode != 0
+        and "leading dims must continue the row stride" in child.stderr
+    )
+    if refused:
+        aiter.logger.info("non-collapsible input refused as expected")
+    else:
+        aiter.logger.error(
+            f"non-collapsible input was not refused (exit {child.returncode})"
+        )
+    return {"op": "refuse_non_collapsible", "err": 0 if refused else 1}
+
+
+@benchmark()
 def test_rope_fp4quant_round_rope(
-    M, head_num, N, dtype=torch.bfloat16, shuffle_scale=True
+    M, head_num, N, dtype=torch.bfloat16, shuffle_scale=True, strided=False
 ):
     """RoPE alone (no Hadamard) with round_rope: the rotated values rounded to
     the input dtype before the FP4 quant, as a model whose RoPE writes its
@@ -273,7 +376,7 @@ def test_rope_fp4quant_round_rope(
         return {}
     rope_dim = 64
     max_pos = 2048
-    x = torch.randn((M, head_num, N), dtype=dtype, device="cuda")
+    x = make_input(M, head_num, N, dtype, strided)
     positions = torch.randint(0, max_pos, (M,), dtype=torch.int64, device="cuda")
     freqs = torch.randn((max_pos, rope_dim // 2), dtype=torch.float32, device="cuda")
     cos = torch.cos(freqs).to(dtype)
@@ -282,7 +385,7 @@ def test_rope_fp4quant_round_rope(
     y_ref, scale_ref = fp4_act_quant(rotated.float(), 32)
     if shuffle_scale:
         scale_ref = dsv4_shuffle_scale(scale_ref)
-    y = torch.empty((*x.shape[:-1], N // 2), dtype=dtypes.fp4x2, device="cuda")
+    y, pad = make_output((*x.shape[:-1], N // 2), dtypes.fp4x2, strided)
     scale = torch.empty_like(scale_ref)
     _, us = run_perftest(
         aiter.rope_rotate_activation,
@@ -310,21 +413,23 @@ def test_rope_fp4quant_round_rope(
         "op": "rope_round_fp4quant",
         "head_num": head_num,
         "shuffle_scale": shuffle_scale,
+        "strided": strided,
         "err": err,
+        "pad_err": check_pad(pad),
         "us": us,
     }
 
 
 @benchmark()
 def test_rope_rotate_fp4quant(
-    M, head_num, N, dtype=torch.bfloat16, shuffle_scale=False
+    M, head_num, N, dtype=torch.bfloat16, shuffle_scale=False, strided=False
 ):
     if get_gfx() == "gfx942":
         aiter.logger.info("gfx942 is not supported")
         return {}
     rope_dim = 64
     max_pos = 2048
-    x = torch.randn((M, head_num, N), dtype=dtype, device="cuda")
+    x = make_input(M, head_num, N, dtype, strided)
     positions = torch.randint(0, max_pos, (M,), dtype=torch.int64, device="cuda")
     freqs = torch.randn((max_pos, rope_dim // 2), dtype=torch.float32, device="cuda")
     cos = torch.cos(freqs).to(dtype)
@@ -338,7 +443,7 @@ def test_rope_rotate_fp4quant(
         block_size=32,
         shuffle_scale=shuffle_scale,
     )
-    y = torch.empty((*x.shape[:-1], N // 2), dtype=dtypes.fp4x2, device="cuda")
+    y, pad = make_output((*x.shape[:-1], N // 2), dtypes.fp4x2, strided)
     scale = torch.empty_like(scale_ref)
     _, us = run_perftest(
         aiter.rope_rotate_activation,
@@ -371,7 +476,9 @@ def test_rope_rotate_fp4quant(
     ret["head_num"] = head_num
     ret["rope_dim"] = rope_dim
     ret["shuffle_scale"] = shuffle_scale
+    ret["strided"] = strided
     ret["err"] = err
+    ret["pad_err"] = check_pad(pad)
     ret["us"] = us
     rope_bytes = M * head_num * rope_dim * cos.element_size()
     position_bytes = M * positions.element_size()
@@ -391,6 +498,7 @@ def test_rmsnorm_rope_rotate_fp4quant_kvcache(
     do_rotate_act=False,
     epsilon=1e-6,
     kv_block_size=16,
+    strided=False,
 ):
     if get_gfx() == "gfx942":
         aiter.logger.info("gfx942 is not supported")
@@ -398,7 +506,7 @@ def test_rmsnorm_rope_rotate_fp4quant_kvcache(
     rope_dim = 64
     max_pos = 2048
     k_tiles = N // 128
-    x = torch.randn((M, head_num, N), dtype=dtype, device="cuda")
+    x = make_input(M, head_num, N, dtype, strided)
     norm_weight = torch.randn((N,), dtype=dtype, device="cuda")
     positions = torch.randint(0, max_pos, (M,), dtype=torch.int64, device="cuda")
     freqs = torch.randn((max_pos, rope_dim // 2), dtype=torch.float32, device="cuda")
@@ -495,6 +603,7 @@ def test_rmsnorm_rope_rotate_fp4quant_kvcache(
     ret["rope_dim"] = rope_dim
     ret["shuffle_scale"] = shuffle_scale
     ret["do_rotate_act"] = do_rotate_act
+    ret["strided"] = strided
     ret["err"] = err
     ret["us"] = us
     rope_bytes = M * head_num * rope_dim * cos.element_size()
@@ -529,11 +638,11 @@ def rope_rotate_fp8quant_torch(x, cos, sin, positions, rope_dim, group_size=128)
 
 
 @benchmark()
-def test_rope_rotate_fp8quant(M, head_num, N, dtype=torch.bfloat16):
+def test_rope_rotate_fp8quant(M, head_num, N, dtype=torch.bfloat16, strided=False):
     rope_dim = 64
     group_size = 128
     max_pos = 2048
-    x = torch.randn((M, head_num, N), dtype=dtype, device="cuda")
+    x = make_input(M, head_num, N, dtype, strided)
     positions = torch.randint(0, max_pos, (M,), dtype=torch.int64, device="cuda")
     freqs = torch.randn((max_pos, rope_dim // 2), dtype=torch.float32, device="cuda")
     cos = torch.cos(freqs).to(dtype)
@@ -544,7 +653,7 @@ def test_rope_rotate_fp8quant(M, head_num, N, dtype=torch.bfloat16):
     )
 
     g = N // group_size
-    q_fp8 = torch.empty_like(x, dtype=dtypes.fp8)
+    q_fp8, pad = make_output(x.shape, dtypes.fp8, strided)
     q_scale = torch.empty((M * head_num, g), dtype=torch.float32, device="cuda")
     _, us = run_perftest(
         aiter.rope_rotate_activation,
@@ -570,8 +679,10 @@ def test_rope_rotate_fp8quant(M, head_num, N, dtype=torch.bfloat16):
     ret["op"] = "rope_rotate_fp8"
     ret["head_num"] = head_num
     ret["rope_dim"] = rope_dim
+    ret["strided"] = strided
     ret["err"] = err
     ret["scale_err"] = scale_err
+    ret["pad_err"] = check_pad(pad)
     ret["us"] = us
     return ret
 
@@ -615,7 +726,7 @@ parser.add_argument(
     "--dim",
     type=int,
     nargs="*",
-    choices=[128, 256, 512],
+    choices=[128, 256, 512, 1024],
     default=[128],
     help="""dim.
     e.g.: -n 128""",
@@ -659,46 +770,83 @@ parser.add_argument(
     help="""shuffle scale. Default: False.
     --shuffle # True""",
 )
+parser.add_argument(
+    "--bf16-out",
+    dest="bf16_out",
+    action="store_true",
+    help="""the unquantized path (out in the input dtype); with --rope, rope +
+    hadamard. Default: False.""",
+)
+parser.add_argument(
+    "--strided",
+    type=int,
+    nargs="*",
+    choices=[0, 1],
+    default=[0, 1],
+    help="""1: input and out are head slices of wider tensors (rows 2 * dim
+    apart), checked against the same reference. Default: both.
+    e.g.: --strided 1""",
+)
 
 args = parser.parse_args()
 
-df = []
+df = [test_rows_must_continue_stride()]
 for dtype in args.dtype:
     for head_num in args.head_num:
         for dim in args.dim:
             for m in args.m:
-                if args.fp8:
-                    ret = test_rope_rotate_fp8quant(m, head_num, dim, dtype=dtype)
-                elif args.round_rope:
-                    ret = test_rope_fp4quant_round_rope(
-                        m, head_num, dim, dtype=dtype, shuffle_scale=args.shuffle_scale
-                    )
-                elif args.norm_cache:
-                    ret = test_rmsnorm_rope_rotate_fp4quant_kvcache(
-                        m,
-                        head_num,
-                        dim,
-                        dtype=dtype,
-                        shuffle_scale=args.shuffle_scale,
-                        do_rotate_act=args.rotate_act,
-                    )
-                elif args.rope:
-                    ret = test_rope_rotate_fp4quant(
-                        m,
-                        head_num,
-                        dim,
-                        dtype=dtype,
-                        shuffle_scale=args.shuffle_scale,
-                    )
-                else:
-                    ret = test_rotate_fp4quant(
-                        m,
-                        head_num,
-                        dim,
-                        dtype=dtype,
-                        shuffle_scale=args.shuffle_scale,
-                    )
-                df.append(ret)
+                for strided in map(bool, args.strided):
+                    if args.bf16_out:
+                        ret = test_rotate_bf16(
+                            m,
+                            head_num,
+                            dim,
+                            dtype=dtype,
+                            rope=args.rope,
+                            strided=strided,
+                        )
+                    elif args.fp8:
+                        ret = test_rope_rotate_fp8quant(
+                            m, head_num, dim, dtype=dtype, strided=strided
+                        )
+                    elif args.round_rope:
+                        ret = test_rope_fp4quant_round_rope(
+                            m,
+                            head_num,
+                            dim,
+                            dtype=dtype,
+                            shuffle_scale=args.shuffle_scale,
+                            strided=strided,
+                        )
+                    elif args.norm_cache:
+                        ret = test_rmsnorm_rope_rotate_fp4quant_kvcache(
+                            m,
+                            head_num,
+                            dim,
+                            dtype=dtype,
+                            shuffle_scale=args.shuffle_scale,
+                            do_rotate_act=args.rotate_act,
+                            strided=strided,
+                        )
+                    elif args.rope:
+                        ret = test_rope_rotate_fp4quant(
+                            m,
+                            head_num,
+                            dim,
+                            dtype=dtype,
+                            shuffle_scale=args.shuffle_scale,
+                            strided=strided,
+                        )
+                    else:
+                        ret = test_rotate_fp4quant(
+                            m,
+                            head_num,
+                            dim,
+                            dtype=dtype,
+                            shuffle_scale=args.shuffle_scale,
+                            strided=strided,
+                        )
+                    df.append(ret)
 
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
