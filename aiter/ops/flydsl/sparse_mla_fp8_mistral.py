@@ -9,7 +9,7 @@ import torch
 
 import flydsl.expr as fx
 
-from .kernels.sparse_mla_fp8_mistral import BN, D_ROPE, D_V, H, LOG2E, ROW, build
+from .kernels.sparse_mla_fp8_mistral import BN, D_ROPE, D_V, H, LOG2E, NGRP, ROW, build
 from .kernels.tensor_shim import _run_compiled, ptr_arg
 
 __all__ = ["sparse_mla_fp8_prefill_flydsl", "sparse_mla_fp8_prefill_flydsl_supported"]
@@ -47,6 +47,17 @@ def sparse_mla_fp8_prefill_flydsl_supported(q_nope, q_rope, kv, indices) -> bool
         and (idx.storage_offset() + _span(idx)) * 4 < _MAX_BYTES
         and t * H * D_V * 2 < _MAX_BYTES
     )
+
+
+_dummy = {}
+
+
+def _dummy_i32(device):
+    """The kernel's debug-ledger pointer (unused with BARRIER_COUNT off): one int32 per device."""
+    b = _dummy.get(device)
+    if b is None:
+        b = _dummy[device] = torch.zeros(1, dtype=torch.int32, device=device)
+    return b
 
 
 def _span(x):
@@ -89,6 +100,8 @@ def sparse_mla_fp8_prefill_flydsl(q_nope, q_rope, kv, indices, sm_scale, out=Non
         float(sm_scale) * LOG2E,
         kv.numel() // ROW,
         t,
+        (t + NGRP - 1) // NGRP,
+        ptr_arg(_dummy_i32(q_nope.device), fx.Int32),
         fx.Stream(stream.cuda_stream),
         specialization_key=(q_nope.device.index,),
     )
