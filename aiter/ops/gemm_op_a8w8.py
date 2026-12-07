@@ -1705,7 +1705,10 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
     scales_preshuffled=True)``. The 8-wave kernel runs a tail split only on
     row-major scales, so a split row is left out. For one weight the answer
     can change with M (other rows run bmm or mxpsh on row-major scales), so
-    such a caller keeps the weight's scales in both layouts.
+    such a caller keeps the weight's scales in both layouts. Pre-shuffled
+    calls run aiter's kernel and are not offered to a plugin provider, even
+    one enabled for ``gemm_a8w8_blockscale``; the answer does not depend on
+    the plugin state.
     """
     config = get_mxscale_bpreshuffle_config(m, n, k, "1x32")
     if not _mxfp8_8wave_row(config) or config["libtype"] != "flydsl":
@@ -2048,7 +2051,8 @@ def gemm_a8w8_blockscale(
     only one that reads it, with a bf16 output. A GEMM
     ``mxscale_bpreshuffle_8wave_kernel`` names no kernel for, or a pair of
     other sizes, raises ValueError. Without the flag a 1-D pair is refused as
-    before. These calls do not route: a provider serves
+    before. These calls do not route, so a provider enabled for this op does
+    not serve them and no plugin decision is recorded: a provider serves
     :func:`_gemm_a8w8_blockscale_routed`'s contract, row-major scales only.
 
     Returns a newly allocated ``[M, N]`` tensor of ``dtype``; there is no
