@@ -396,6 +396,12 @@ def _gemm1_body_a16w4(
                 a_frags = cur_slot
             else:
                 a_frags = preload_a(cur_slot)
+                if const_expr(_mfma_fence):
+                    # Keep every A LDS read of this tile ahead of the next tile's
+                    # direct-to-LDS loads: a read scheduled after one of them gets
+                    # an s_waitcnt vmcnt(0), which (in-order counter) also drains
+                    # this tile's W loads with no MFMA left to hide the wait.
+                    rocdl.sched_barrier(0)
             if const_expr(kt + 1 < K_TILES_TOTAL):
                 a_loader.store_tile(
                     k_base + fx.Int32((kt + 1) * TILE_K), slot=(kt + 1) % A_LDS_STAGES
