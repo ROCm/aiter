@@ -320,7 +320,9 @@ def slot_to_row(s, lst):
 
 
 @gluon.jit
-def resolve_row_ids(ix, r, KL: gl.constexpr):
+def resolve_row_ids(
+    ix, r, KL: gl.constexpr, MASK_KEYS: gl.constexpr, num_slots, extra_slots
+):
     """The row ids in layout KL, from load_row_ids' r."""
     if len(ix) > 1:
         main, extra, n_main = ix
@@ -337,10 +339,24 @@ def resolve_row_ids(ix, r, KL: gl.constexpr):
         n = r[3]
         keys = gl.arange(0, BN, layout=s_main.type.layout)
         in_main = gl.minimum(k + keys, n - 1) < n_main
-        rid = gl.where(in_main, slot_to_row(s_main, main), slot_to_row(s_extra, extra))
+        if MASK_KEYS:
+            slot = gl.where(in_main, s_main, s_extra)
+            bound = gl.where(in_main, num_slots, extra_slots)
+            valid = slot.to(gl.uint32, bitcast=True) < bound
+            safe_slot = gl.where(valid, slot, 0)
+            rid = gl.where(
+                in_main, slot_to_row(safe_slot, main), slot_to_row(safe_slot, extra)
+            )
+            rid = gl.where(valid, rid, -1)
+        else:
+            rid = gl.where(
+                in_main, slot_to_row(s_main, main), slot_to_row(s_extra, extra)
+            )
         rid = gl.convert_layout(rid, KL)
     else:
         rid = r[0]
+        if MASK_KEYS:
+            rid = gl.where(rid.to(gl.uint32, bitcast=True) < num_slots, rid, -1)
     return rid
 
 
@@ -374,11 +390,12 @@ def copy_rows(
 
 
 @gluon.jit
-def gather_tile(cfg, kv_dst, rope_dst, kv_ptr, ix, r, cols, bias_dst, num_slots):
+def gather_tile(
+    cfg, kv_dst, rope_dst, kv_ptr, ix, r, cols, bias_dst, num_slots, extra_slots
+):
     """One tile into a ring slot (latent and RoPE tail), as one commit group."""
-    rid = resolve_row_ids(ix, r, cfg.KEY_L)
+    rid = resolve_row_ids(ix, r, cfg.KEY_L, cfg.MASK_KEYS, num_slots, extra_slots)
     if cfg.MASK_KEYS:
-        rid = gl.where(rid.to(gl.uint32, bitcast=True) < num_slots, rid, -1)
         bias_dst.store(gl.where(rid >= 0, 0.0, float("-inf")))
     PITCH: gl.constexpr = D + cfg.ROPE_TAIL
     copy_rows(kv_dst, kv_ptr, rid, cols[0], PITCH, 0, cfg.ADDR64, cfg.MASK_KEYS)
@@ -682,7 +699,7 @@ class Program:
         return (q_dot, qr_dot), gl.convert_layout(s, cfg.ROW_L)
 
     @gluon.jit
-    def loop(self, q, kv_ptr, ix, start, n, t0, t1, c, init, num_slots=0):
+    def loop(self, q, kv_ptr, ix, start, n, t0, t1, c, init, num_slots, extra_slots):
         """Tiles t0 .. t1 of the n-key list ix, continuing from init = (acc, m, l)
         if given. q = None loads fp8 q here, behind the first gather."""
         cfg = self.cfg
@@ -732,7 +749,7 @@ class Program:
             # its latency hides behind the list bounds -> row ids -> gather chain
             q = self.q_fp8()
         r = load_row_ids(ix, kb, n_s, cfg.KEY_L)
-        gather_tile(cfg, kv0, rope0, kv_ptr, ix, r, cols, bias0, num_slots)
+        gather_tile(cfg, kv0, rope0, kv_ptr, ix, r, cols, bias0, num_slots, extra_slots)
         r = load_row_ids(ix, kb + BN, n_s, cfg.KEY_L)
 
         # Unrolled over the two slots. An odd tile count runs one fully masked
@@ -742,14 +759,18 @@ class Program:
             t = it * 2
             # tile t landed; the wait's barrier also retires the reads of the other slot
             gl.amd.cdna4.async_copy.wait_group(0)
-            gather_tile(cfg, kv1, rope1, kv_ptr, ix, r, cols, bias1, num_slots)
+            gather_tile(
+                cfg, kv1, rope1, kv_ptr, ix, r, cols, bias1, num_slots, extra_slots
+            )
             r = load_row_ids(ix, kb + (t + 2) * BN, n_s, cfg.KEY_L)
             acc, m_i, l_i = attend_tile(
                 cfg, kv0, rope0, p_smem, alpha_smem, q, c, acc, m_i, l_i,
                 start + kb + t * BN, end_s, bias0,
             )  # fmt: skip
             gl.amd.cdna4.async_copy.wait_group(0)
-            gather_tile(cfg, kv0, rope0, kv_ptr, ix, r, cols, bias0, num_slots)
+            gather_tile(
+                cfg, kv0, rope0, kv_ptr, ix, r, cols, bias0, num_slots, extra_slots
+            )
             r = load_row_ids(ix, kb + (t + 3) * BN, n_s, cfg.KEY_L)
             acc, m_i, l_i = attend_tile(
                 cfg, kv1, rope1, p_smem, alpha_smem, q, c, acc, m_i, l_i,
@@ -762,6 +783,7 @@ class Program:
     def loop_two_lists(
         self, q, kv_ptr, x_kv_ptr, indptr_ptr, idx_ptr, x_indptr_ptr, x_idx_ptr,
         main_row0, main_stride, extra_row0, extra_stride, c, k_scale, x_ks_ptr,
+        num_slots, extra_slots,
         MAIN_BLOCK_LOG2: gl.constexpr, EXTRA_BLOCK_LOG2: gl.constexpr,
     ):  # fmt: skip
         """The SWA list from kv, then the top-k list from x_kv. A split's tile range
@@ -783,14 +805,14 @@ class Program:
         u0, u1 = self.tiles(main_tiles + gl.cdiv(n_extra, BN))
         st = self.loop(
             q, kv_ptr, (main, main, n_main), 0, n_main, gl.minimum(u0, main_tiles),
-            gl.minimum(u1, main_tiles), c, None,
+            gl.minimum(u1, main_tiles), c, None, num_slots, num_slots,
         )  # fmt: skip
         if x_ks_ptr is not None:  # the first list's V in the second one's units
             st = (st[0] * (k_scale / x_scale), st[1], st[2])
         acc, m_i, l_i = self.loop(
             q, x_kv_ptr, (extra, extra, 0), 0, n_extra,
             gl.maximum(u0 - main_tiles, 0), gl.maximum(u1 - main_tiles, 0), c_extra,
-            st,
+            st, extra_slots, extra_slots,
         )  # fmt: skip
         return acc, m_i, l_i, x_scale
 
@@ -935,6 +957,7 @@ def _sparse_mla_fp8(
     HEAD_BLOCKS: gl.constexpr,
     NUM_XCDS: gl.constexpr,
     num_slots,
+    extra_slots,
     MASK_KEYS: gl.constexpr,
 ):
     cfg = Config(BLOCK_H, gl.num_warps(), ROPE_TAIL, LAZY_LOG2, ADDR64, MASK_KEYS)
@@ -974,6 +997,7 @@ def _sparse_mla_fp8(
         acc, m_i, l_i, v_scale = pgm.loop_two_lists(
             q, kv_ptr, x_kv_ptr, indptr_ptr, idx_ptr, x_indptr_ptr, x_idx_ptr,
             main_row0, main_stride, extra_row0, extra_stride, c, k_scale, x_ks_ptr,
+            num_slots, extra_slots,
             MAIN_BLOCK_LOG2, EXTRA_BLOCK_LOG2,
         )  # fmt: skip
     else:
@@ -984,7 +1008,7 @@ def _sparse_mla_fp8(
         )  # fmt: skip
         t0, t1 = pgm.tiles(gl.cdiv(end - start, BN))
         acc, m_i, l_i = pgm.loop(
-            q, kv_ptr, ix, start, end - start, t0, t1, c, None, num_slots
+            q, kv_ptr, ix, start, end - start, t0, t1, c, None, num_slots, extra_slots
         )
         v_scale = k_scale
     if not cfg.WHOLE_ROWS:

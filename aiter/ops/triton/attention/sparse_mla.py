@@ -678,7 +678,16 @@ def _sparse_mla_fwd_gfx950_fp8(
         EXTRA_BLOCK_LOG2=extra[2],
         HEAD_BLOCKS=head_blocks,
         NUM_XCDS=xcds,
-        num_slots=cache.shape[0],
+        num_slots=cache.shape[0] * block_size,
+        extra_slots=(
+            None
+            if not has_invalid
+            else (
+                extra_kv.shape[0] * extra_kv.shape[1]
+                if extra_kv is not None
+                else cache.shape[0] * block_size
+            )
+        ),
         MASK_KEYS=has_invalid,
         **epilogue,
         # the RoPE tile needs key waves: 64 heads take 8 waves there
@@ -1008,7 +1017,6 @@ def sparse_mla_fwd(
         and fmt == "fp8_scalar"
         and fp8_dots
         and not skip_reduce
-        and (not has_invalid or (block_size == 1 and extra_kv is None))
         and kv_lora_rank == 512
         and qk_rope_head_dim in (0, 64)
         and num_heads in (8, 16, 32, 64, 128)

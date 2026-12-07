@@ -671,7 +671,10 @@ def test_sparse_mla_fp8_masked(H, rope, q_fp8, topk, splits, monkeypatch):
         (False, False, False),
         (True, False, False),
         (False, True, False),
-        (False, True, True),
+        (True, True, False),
+        (False, True, "separate"),
+        (False, True, "shared"),
+        (True, True, "separate"),
     ],
 )
 @pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
@@ -711,11 +714,19 @@ def test_sparse_mla_masked_id_bounds(
             torch.randn(x_pool, KV_LORA, dtype=torch.bfloat16, device="cuda") * 0.2
         )
         x_cache, x_scale = quantize_flat_fp8(x_truth)
+        x_cache = x_cache.reshape(8, 16, KV_LORA)
+        if extra == "shared":
+            backing = torch.empty(24, 17, KV_LORA, dtype=cache.dtype, device="cuda")
+            backing[:16, :16].copy_(cache)
+            backing[16:, :16].copy_(x_cache)
+            cache, x_cache = backing[:16, :16], backing[16:, :16]
+            x_scale = scale
         x_truth = dequant_flat_fp8(x_cache, x_scale).to(torch.bfloat16)
+        x_truth = x_truth.reshape(x_pool, KV_LORA)
         x_ids = ids.clone()
         x_ids[(x_ids >= x_pool) & (x_ids < pool)] = x_pool + 7
         kwargs = {
-            "extra_kv": x_cache.reshape(8, 16, KV_LORA),
+            "extra_kv": x_cache,
             "extra_kv_scale": x_scale,
             "extra_indices": x_ids.flatten(),
             "extra_indptr": ptr,
@@ -730,6 +741,20 @@ def test_sparse_mla_masked_id_bounds(
         )
         ref_ptr = torch.cat([counts.new_zeros(1), counts.cumsum(0)]).to(torch.int32)
     ref = reference(q, truth, torch.cat(rows), ref_ptr, KV_LORA**-0.5)
+    check_paged_fast_path = (
+        paged and arch_info.get_arch() in FP8_ARCHS and smd._TRITON_GE_38
+    )
+    calls = []
+    if check_paged_fast_path:
+        fast_path = smd._sparse_mla_fwd_gfx950_fp8
+
+        def checked_fast_path(*args, **kwargs):
+            result = fast_path(*args, **kwargs)
+            assert result is not None, "masked padded pages must use the FP8 fast path"
+            calls.append(True)
+            return result
+
+        monkeypatch.setattr(smd, "_sparse_mla_fwd_gfx950_fp8", checked_fast_path)
     out, lse = sparse_mla_fwd(
         q,
         cache,
@@ -744,6 +769,8 @@ def test_sparse_mla_masked_id_bounds(
         return_lse=True,
         **kwargs,
     )
+    if check_paged_fast_path:
+        assert calls, "masked padded pages must use the FP8 fast path"
     assert torch.isfinite(out).all()
     assert (out[1] == 0).all()
     assert torch.isneginf(lse[1]).all()
@@ -820,15 +847,15 @@ def test_sparse_mla_fp8_legacy_triton(monkeypatch):
     _check_masked_zero(with_sink=True, valid_tail=False)
 
 
-def test_sparse_mla_fp8_masked_large_pool(monkeypatch):
+@pytest.mark.parametrize("paged", [False, True])
+def test_sparse_mla_fp8_masked_large_pool(monkeypatch, paged):
     _skip_unless_fp8_kernel()
     size = 5 << 30
     free, _ = torch.cuda.mem_get_info()
-    if free < size + (256 << 20):
+    if free < size + (size // 16 if paged else 0) + (256 << 20):
         pytest.skip("needs 5 GiB for the KV pool")
     torch.manual_seed(173)
     slots = size // KV_LORA
-    cache = torch.empty((slots, KV_LORA), dtype=torch.uint8, device="cuda")
     pages = torch.tensor(
         [1, slots // 2, (1 << 32) // KV_LORA - 1, (1 << 32) // KV_LORA, slots - 1],
         dtype=torch.int32,
@@ -837,8 +864,16 @@ def test_sparse_mla_fp8_masked_large_pool(monkeypatch):
     values = (torch.randn(5, KV_LORA, dtype=torch.float32, device="cuda") * 0.4).to(
         FP8_DTYPE
     )
-    cache[pages.long()] = values.view(torch.uint8)
-    cache[0].fill_(0x7F)
+    if paged:
+        cache = torch.empty(
+            (slots // 16, 17, KV_LORA), dtype=torch.uint8, device="cuda"
+        )[:, :16]
+        cache[pages.long() // 16, pages.long() % 16] = values.view(torch.uint8)
+        cache[0, 0].fill_(0x7F)
+    else:
+        cache = torch.empty((slots, KV_LORA), dtype=torch.uint8, device="cuda")
+        cache[pages.long()] = values.view(torch.uint8)
+        cache[0].fill_(0x7F)
     q = (torch.randn(2, 32, KV_LORA, dtype=torch.float32, device="cuda") * 0.4).to(
         FP8_DTYPE
     )
