@@ -4285,7 +4285,8 @@ class FmoeTuner(TunerCommon):
         )
 
         for blockM in blockMs:
-            if blockM not in [32, 64] or not use_g1u1:
+            # block_m=64 returned wrong results (ROCm/aiter#9099)
+            if blockM != 32 or not use_g1u1:
                 continue
 
             cktile_s1_name = f"cktile_a8w4_bm{blockM}"
