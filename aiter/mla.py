@@ -559,8 +559,19 @@ def _persistent_mla_decode_max_batch():
         return _MLA_DECODE_PERSISTENT_MAX_BATCH_DEFAULT
 
 
-def _fold_seqlen_indptr(indptr, fold_factor):
+def _fold_seqlen_indptr(indptr, fold_factor, *, total_q=None):
     """Repeat each batch's seqlen ``fold_factor`` times (head-folding pseudo-batches)."""
+    # A single query request has indptr [0, total_q]. For multiple requests,
+    # the total alone cannot prove uniformity, and max_seqlen_q can be a sparse
+    # scheduling granularity.
+    if total_q is not None and total_q > 0 and indptr.numel() == 2:
+        return torch.arange(
+            0,
+            (fold_factor + 1) * total_q,
+            total_q,
+            dtype=indptr.dtype,
+            device=indptr.device,
+        )
     lens = indptr[1:] - indptr[:-1]
     folded_lens = lens.repeat_interleave(fold_factor)
     cumsum = torch.cumsum(folded_lens, dim=0).to(indptr.dtype)
@@ -1625,13 +1636,7 @@ def mla_decode_fwd(
 
             o = o.view(total_s, nhead, -1)
 
-            qo_indptr = torch.arange(
-                0,
-                (bs * fold_factor + 1) * max_seqlen_q,
-                max_seqlen_q,
-                dtype=qo_indptr.dtype,
-                device=device,
-            )
+            qo_indptr = _fold_seqlen_indptr(qo_indptr, fold_factor, total_q=ori_total_s)
             if g_kv_indptr is not None:
                 g_kv_indptr = _fold_seqlen_indptr(g_kv_indptr, fold_factor)
                 # Each pseudo-batch shares the original batch's local kv begin.

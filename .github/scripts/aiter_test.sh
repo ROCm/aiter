@@ -334,11 +334,21 @@ for file in "${sharded_files[@]}"; do
                 _ "$file"
             )
             ;;
-        op_tests/test_mla_persistent.py|op_tests/test_mla_persistent_round_robin.py)
+        op_tests/test_mla_persistent.py)
             {
                 echo "Using AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 for $file"
             } | tee -a latest_test.log
             test_cmd=(env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m python3 "$file")
+            ;;
+        op_tests/test_mla_persistent_round_robin.py)
+            test_cmd=(
+                env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m
+                bash -ec '
+                    python3 "$1" --folded-fp8-regression
+                    exec python3 "$1"
+                '
+                _ "$file"
+            )
             ;;
         op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")

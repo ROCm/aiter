@@ -25,7 +25,7 @@ import torch
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import assertAllclose, benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
 torch.set_printoptions(sci_mode=False)
@@ -417,6 +417,7 @@ def test_mla_cp(
     cp_world_size,
     max_split_per_batch,
     return_lse=False,
+    strict=False,
 ):
     """Round-robin (interleave) context-parallel MLA decode test.
 
@@ -431,6 +432,7 @@ def test_mla_cp(
          (and per-rank vs the CP reference) -> validates the kernel.
     """
     ret = {}
+    compare = assertAllclose if strict else checkAllclose
     W = cp_world_size
     dev = "cuda"
     out_dtype = torch.bfloat16
@@ -605,7 +607,7 @@ def test_mla_cp(
         # per-rank comparison: aiter kernel vs CP reference (this rank's shard),
         # comparing the raw kernel outputs directly (no NaN sanitization).
         local_lens_r = (kv_indptr_r[1:] - kv_indptr_r[:-1]).tolist()
-        checkAllclose(
+        compare(
             o_r.float(),
             o_a,
             msg=f"mla_cp_round_robin W={W} qlen={qlen} rank{r} "
@@ -613,7 +615,7 @@ def test_mla_cp(
             f"[cp_ref vs aiter]:......",
         )
         if return_lse:
-            checkAllclose(
+            compare(
                 l_r.float(),
                 l_a,
                 msg=f"mla_cp_round_robin W={W} qlen={qlen} rank{r} "
@@ -624,12 +626,12 @@ def test_mla_cp(
 
     # ---- merged comparisons vs full-KV causal golden ----------------------- #
     cp_merged_out, cp_merged_lse = merge_cp_ranks(cp_outs, cp_lses, out_dtype)
-    err_ref = checkAllclose(
+    err_ref = compare(
         out_ref,
         cp_merged_out,
         msg=f"mla_cp_round_robin W={W} qlen={qlen} [golden vs cp_ref_merge out]:......",
     )
-    checkAllclose(
+    compare(
         lse_ref,
         cp_merged_lse,
         msg=f"mla_cp_round_robin W={W} qlen={qlen} [golden vs cp_ref_merge lse]:......",
@@ -638,13 +640,13 @@ def test_mla_cp(
     aiter_merged_out, aiter_merged_lse = merge_cp_ranks(
         aiter_outs, aiter_lses, out_dtype
     )
-    err = checkAllclose(
+    err = compare(
         out_ref,
         aiter_merged_out,
         msg=f"mla_cp_round_robin W={W} qlen={qlen} [golden vs aiter_merge out]:......",
     )
     if return_lse:
-        checkAllclose(
+        compare(
             lse_ref,
             aiter_merged_lse,
             msg=f"mla_cp_round_robin W={W} qlen={qlen} [golden vs aiter_merge lse]:......",
@@ -783,7 +785,35 @@ parser.add_argument(
     --lse # True""",
 )
 
+parser.add_argument(
+    "--folded-fp8-regression",
+    action="store_true",
+    help="Run the focused gfx950 FP8 head-folding checks with output and LSE assertions.",
+)
 args = parser.parse_args()
+if args.folded_fp8_regression:
+    if get_gfx() == "gfx950":
+        torch.manual_seed(0)
+        for batch_size in (1, 2):
+            test_mla_cp(
+                ctx_lens=513,
+                batch_size=batch_size,
+                nhead=96,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                v_head_dim=512,
+                dtype=dtypes.fp8,
+                kvtype=dtypes.fp8,
+                page_size=1,
+                varlen=False,
+                decode_qlen=8,
+                cp_world_size=2,
+                max_split_per_batch=32,
+                return_lse=True,
+                strict=True,
+            )
+    raise SystemExit(0)
+
 for nhead, decode_qlen in args.nhead:
     df = []
     for (

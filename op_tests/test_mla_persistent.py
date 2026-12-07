@@ -93,21 +93,33 @@ def check_support(dtype, kv_dtype, nhead):
 
 
 def check_fold_seqlen_indptr_cuda_graph_capture():
-    """_fold_seqlen_indptr must be capturable into a CUDA graph (see PR desc)."""
-    indptr = torch.zeros(9, dtype=torch.int32, device="cuda")
-    indptr[1:] = torch.cumsum(
-        torch.randint(0, 4096, (8,), dtype=torch.int32, device="cuda"), dim=0
+    """Keep single-request offsets and padded empty ranges under graph replay."""
+    cases = (
+        ([0, 2], 2, [0, 2, 4, 6]),
+        ([0, 2, 3, 3], 3, [0, 2, 4, 6, 7, 8, 9, 9, 9, 9]),
     )
+    inputs = [
+        (torch.tensor(indptr, dtype=torch.int32, device="cuda"), total_q)
+        for indptr, total_q, _ in cases
+    ]
 
     warmup_stream = torch.cuda.Stream()
     warmup_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(warmup_stream):
-        aiter.mla._fold_seqlen_indptr(indptr, 3)
+        for indptr, total_q in inputs:
+            aiter.mla._fold_seqlen_indptr(indptr, 3, total_q=total_q)
     torch.cuda.current_stream().wait_stream(warmup_stream)
     torch.cuda.synchronize()
 
-    with torch.cuda.graph(torch.cuda.CUDAGraph()):
-        aiter.mla._fold_seqlen_indptr(indptr, 3)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        folded = [
+            aiter.mla._fold_seqlen_indptr(indptr, 3, total_q=total_q)
+            for indptr, total_q in inputs
+        ]
+    graph.replay()
+    for actual, (_, _, expected) in zip(folded, cases):
+        torch.testing.assert_close(actual, actual.new_tensor(expected), atol=0, rtol=0)
 
 
 def init_3buffer_kv_cache(
