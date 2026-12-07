@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import inspect
 import itertools
 import os
@@ -80,6 +81,7 @@ import torch.distributed as dist
 import aiter
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.attn_res_acc_agg import attn_res_allreduce_router
 from aiter.ops.flydsl.one_shot_allreduce import (
     OneShotAllReduce,
     OneShotAllReduceAttnRes,
@@ -254,9 +256,9 @@ def _verify_case(eng, tokens, nvb, write_bank, out_norm, case_idx, rank, tp, dev
         ),
         "bank_untouched": bool(torch.equal(bank_got[:, untouched], bank[:, untouched])),
         "finite": bool(torch.isfinite(out.float()).all()),
-        # Doubles so a rank-to-rank comparison is exact rather than rounded.
-        "out_sig": float(out.float().double().sum()),
-        "prefix_sig": float(prefix_out.float().double().sum()),
+        # Digests of the bytes: equal sums would not prove equal tensors.
+        "out_sig": _digest(out),
+        "prefix_sig": _digest(prefix_out),
     }
     # Hand the graph back before it is collected, so its pool is released
     # before the next case captures.
@@ -292,6 +294,14 @@ def _verify_case(eng, tokens, nvb, write_bank, out_norm, case_idx, rank, tp, dev
         ),
         acc_finite=bool(torch.isfinite(out_acc.float()).all()),
     )
+    acc_misses, out_acc_g, pout_acc_g = _replay_matches(
+        eng, parts[rank], prefix_in, bank, nvb, cw, ow, write_bank, bank_acc
+    )
+    row.update(
+        acc_graph_misses=acc_misses,
+        acc_sig=(_digest(out_acc), _digest(prefix_acc)),
+        acc_graph_sig=(_digest(out_acc_g), _digest(pout_acc_g)),
+    )
 
     # SILOTIGER-1277 iter004 split ladder: the same acc-cache op with the decode
     # split auto-selected (AITER_FLY_AR_FUSED_SPLIT=1, no manual pin) must land on
@@ -318,6 +328,9 @@ def _verify_case(eng, tokens, nvb, write_bank, out_norm, case_idx, rank, tp, dev
             bank_acc=bank_acc_split,
         )
         torch.cuda.synchronize()
+        split_misses, out_split_g, pout_split_g = _replay_matches(
+            eng, parts[rank], prefix_in, bank, nvb, cw, ow, write_bank, bank_acc_split
+        )
     finally:
         if prev_split is None:
             os.environ.pop("AITER_FLY_AR_FUSED_SPLIT", None)
@@ -336,8 +349,70 @@ def _verify_case(eng, tokens, nvb, write_bank, out_norm, case_idx, rank, tp, dev
             torch.equal(bank_split_got[:, untouched], bank[:, untouched])
         ),
         split_finite=bool(torch.isfinite(out_split.float()).all()),
+        split_graph_misses=split_misses,
+        split_sig=(_digest(out_split), _digest(prefix_split)),
+        split_graph_sig=(_digest(out_split_g), _digest(pout_split_g)),
     )
     return row
+
+
+def _digest(t):
+    """SHA-256 of a tensor's bytes, for a bit-for-bit comparison across ranks."""
+    return hashlib.sha256(
+        t.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
+    ).hexdigest()
+
+
+def _replay_matches(eng, mine, prefix_in, bank, nvb, cw, ow, write_bank, bank_acc):
+    """Capture the acc-cache call in a CUDA graph, then replay it three times with
+    new input values (and so a new reduced sum each time); every replay must match
+    an eager call on the same values bit for bit. Returns the number of replays
+    that did not match, and the last replay's (out, prefix_out)."""
+    x = mine.clone()
+    out_g = torch.empty_like(prefix_in)
+    pout_g = torch.empty_like(prefix_in)
+    bank_g = bank.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        eng.allreduce_attn_res(
+            x,
+            prefix_in,
+            bank_g,
+            nvb,
+            cw,
+            ow,
+            SCORE_EPS,
+            OUT_EPS,
+            out=out_g,
+            prefix_out=pout_g,
+            write_bank=write_bank,
+            bank_acc=bank_acc,
+        )
+    misses = 0
+    for step, scale in enumerate((1.0, 0.5, -2.0)):
+        x.copy_(mine * scale)
+        graph.replay()
+        torch.cuda.synchronize()
+        bank_e = bank.clone()
+        out_e, pout_e = eng.allreduce_attn_res(
+            x.clone(),
+            prefix_in,
+            bank_e,
+            nvb,
+            cw,
+            ow,
+            SCORE_EPS,
+            OUT_EPS,
+            write_bank=write_bank,
+            bank_acc=bank_acc,
+        )
+        torch.cuda.synchronize()
+        same = torch.equal(out_g, out_e) and torch.equal(pout_g, pout_e)
+        if write_bank:
+            same = same and torch.equal(bank_g[:, nvb], bank_e[:, nvb])
+        misses += 0 if same else 1
+    del graph
+    return misses, out_g.clone(), pout_g.clone()
 
 
 def _time_graph(fn, group):
@@ -398,11 +473,53 @@ def _bench_case(eng, plain, tokens, nvb, case_idx, rank, tp, device, group):
     def ar_only():
         plain.allreduce(mine, reduced)
 
+    # The acc-cache path with the bank accumulation precomputed (outside the timed
+    # call, as when it is overlapped one layer ahead) ...
+    bank_acc = eng.precompute_bank_acc(bank, cw, nvb, SCORE_EPS)
+
+    def fused_acc():
+        eng.allreduce_attn_res(
+            mine,
+            prefix_in,
+            bank,
+            nvb,
+            cw,
+            ow,
+            SCORE_EPS,
+            OUT_EPS,
+            out=out,
+            prefix_out=prefix_out,
+            write_bank=True,
+            bank_acc=bank_acc,
+        )
+
+    # ... and the full default route that SGLang calls: producer plus router.
+    def router_full():
+        attn_res_allreduce_router(
+            eng,
+            mine,
+            prefix_in,
+            bank,
+            nvb,
+            cw,
+            ow,
+            SCORE_EPS,
+            OUT_EPS,
+            out=out,
+            prefix_out=prefix_out,
+            write_bank=True,
+            all_reduce_fn=lambda x: plain.allreduce(x, reduced) or reduced,
+        )
+
     fused_us, fused_spread = _time_graph(fused, group)
+    acc_us, _ = _time_graph(fused_acc, group)
+    router_us, _ = _time_graph(router_full, group)
     ar_us, _ = _time_graph(ar_only, group)
     return {
         "fused us": fused_us,
         "fused spread us": fused_spread,
+        "acc-cache us": acc_us,
+        "router us": router_us,
         "ar us": ar_us,
     }
 
@@ -592,7 +709,24 @@ def test_one_shot_allreduce_attn_res(tokens, nvb, write_bank, out_norm, tp):
             fails.append(f"rank {rank}: split bank[:, {nvb}] does not hold prefix_out")
         if not row["split_bank_untouched"]:
             fails.append(f"rank {rank}: split wrote a bank row other than {nvb}")
-    identical = len({(r["out_sig"], r["prefix_sig"]) for r in rows}) == 1
+    for row in rows:
+        for path in ("acc", "split"):
+            if row[f"{path}_graph_misses"]:
+                fails.append(
+                    f"rank {rank}: {path} graph replays with new inputs differ from "
+                    f"eager calls ({row[f'{path}_graph_misses']} of 3)"
+                )
+    identical = all(
+        len({r[k] for r in rows}) == 1
+        for k in (
+            "out_sig",
+            "prefix_sig",
+            "acc_sig",
+            "acc_graph_sig",
+            "split_sig",
+            "split_graph_sig",
+        )
+    )
     if not identical:
         fails.append("ranks do not agree bit for bit")
     _check(
@@ -623,6 +757,8 @@ def bench_one_shot_allreduce_attn_res(tokens, nvb, tp):
     return {
         "gfx": ARCH,
         "fused us": fused_us,
+        "acc-cache us": max(r["acc-cache us"] for r in rows),
+        "router us": max(r["router us"] for r in rows),
         "ar us": ar_us,
         "epilogue us": fused_us - ar_us,
         "fused TB/s": nbytes / fused_us / 1e6,

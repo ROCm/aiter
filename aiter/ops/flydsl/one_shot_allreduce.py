@@ -1117,6 +1117,13 @@ class OneShotAllReduceAttnRes(OneShotAllReduceRMSNorm):
                 f"bank {tuple(bank.shape)} does not match inp {tuple(inp.shape)}"
             )
         n_rows = int(bank.shape[1])
+        # The epilogue reads and writes the bank through one fixed-base buffer
+        # descriptor, whose 32-bit byte offsets cover at most 4 GiB.
+        if int(bank.numel()) * 2 >= 1 << 32:
+            raise ValueError(
+                f"bank {tuple(bank.shape)} exceeds the 4 GiB window of one buffer "
+                "descriptor"
+            )
         if not 1 <= int(nvb) <= n_rows - (1 if write_bank else 0):
             raise ValueError(
                 f"nvb={nvb} does not fit a bank of {n_rows} rows"
@@ -1276,9 +1283,26 @@ class OneShotAllReduceAttnRes(OneShotAllReduceRMSNorm):
             score_data, ms_data = int(acc.data_ptr()), int(ms.data_ptr())
         else:
             if bank_scores is None:
-                bank_scores = self._precompute_bank_scores(
-                    bank, cw, nvb, hidden, float(score_eps)
-                )
+                # The kernel launches on `stream` and reads the scores there, so
+                # they are produced (and allocated) on that stream too: no
+                # cross-stream wait and no early reuse of their memory.
+                if stream is None or (
+                    isinstance(stream, torch.cuda.Stream)
+                    and stream == torch.cuda.current_stream(self._device_index)
+                ):
+                    bank_scores = self._precompute_bank_scores(
+                        bank, cw, nvb, hidden, float(score_eps)
+                    )
+                elif isinstance(stream, torch.cuda.Stream):
+                    with torch.cuda.stream(stream):
+                        bank_scores = self._precompute_bank_scores(
+                            bank, cw, nvb, hidden, float(score_eps)
+                        )
+                else:
+                    raise ValueError(
+                        "allreduce_attn_res with a non-torch stream needs "
+                        "precomputed bank_scores or bank_acc"
+                    )
             score_data, ms_data = int(bank_scores.data_ptr()), 0
         # The RMSNorm launch passes zeros for the AttnRes arguments; swap in
         # this call's (they sit just before the stream).

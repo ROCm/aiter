@@ -181,6 +181,14 @@ class FlyQuickAllReduceAttnRes(FlyQuickAllReduceRMSNorm):
         out = torch.empty_like(inp) if out is None else out
         prefix_out = torch.empty_like(inp) if prefix_out is None else prefix_out
         live_bytes = int(inp.numel()) * 2
+        # An unpadded build reads the bank through one buffer descriptor of
+        # live_bytes * bank_nb bytes; its 32-bit record count caps that window
+        # below 4 GiB (a padded build rebases a descriptor per row instead).
+        if live_bytes * self.bank_nb >= 1 << 32:
+            raise ValueError(
+                f"bank of {live_bytes * self.bank_nb} bytes exceeds the 4 GiB window "
+                "of one buffer descriptor"
+            )
         num_tiles = max(1, -(-live_bytes // self._tile_bytes(hidden)))
         eng, spec = self._by_cfg[self._pick_cfg(hidden, live_bytes, num_tiles, False)]
         ptrs = tuple(int(t.data_ptr()) for t in (inp, out, prefix_in, prefix_out, ow))

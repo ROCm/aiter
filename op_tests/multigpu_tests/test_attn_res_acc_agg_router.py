@@ -14,6 +14,10 @@ fp32, the same math agg_reference uses):
      the one-shot fused result bit-identically; for T>t_fused it returns the
      acc_agg result bit-identically. Validates the router plumbing (no kernel risk).
 
+  3. The default route (no ``bank_acc``, default cutoff 6, ``write_bank=True``)
+     matches the torch reference within one ulp on both sides of the cutoff, with
+     a bit-exact prefix and the snapshot row written on every branch.
+
 Run:  TP=8 python op_tests/multigpu_tests/test_attn_res_acc_agg_router.py
 Exit 0 iff FAIL=0. Gates gfx942/gfx950 only.
 """
@@ -27,7 +31,7 @@ from multiprocessing import Pool, freeze_support, set_start_method
 import torch
 import torch.distributed as dist
 
-sys.path.insert(0, "/home/mvedenev/aiter")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.ops.flydsl.attn_res_acc_agg import (
     DEFAULT_T_FUSED,
@@ -202,7 +206,39 @@ def _run_rank(rank, tp, init_method, t_fused):
                         )
                         branch = "cdr+acc_agg"
 
-                    ok = bool(u <= 1.0 and pe and fin and route_match)
+                    # --- Gate 3: the default route, as SGLang calls it: no
+                    # precomputed bank_acc (online producer / fused producer+agg)
+                    # and the default cutoff (6), on both sides of it, with the
+                    # snapshot row written on every branch.
+                    bank_d = bank.clone()
+                    out_n, pout_n = attn_res_allreduce_router(
+                        eng,
+                        inp.clone(),
+                        prefix,
+                        bank_d,
+                        nvb,
+                        cw,
+                        owv,
+                        SCORE_EPS,
+                        OUT_EPS,
+                        write_bank=True,
+                        all_reduce_fn=all_reduce_fn,
+                    )
+                    u_n = _ulp(out_n, ref)
+                    pe_n = torch.equal(pout_n, pref)
+                    snap_n = torch.equal(bank_d[:, nvb], pout_n) and torch.equal(
+                        bank_d[:, :nvb], bank[:, :nvb]
+                    )
+
+                    ok = bool(
+                        u <= 1.0
+                        and pe
+                        and fin
+                        and route_match
+                        and u_n <= 1.0
+                        and pe_n
+                        and snap_n
+                    )
                     rows.append(
                         {
                             "t": t,
@@ -213,6 +249,9 @@ def _run_rank(rank, tp, init_method, t_fused):
                             "prefix_exact": pe,
                             "finite": fin,
                             "route_match": bool(route_match),
+                            "default_ulp": round(u_n, 3),
+                            "default_prefix_exact": pe_n,
+                            "default_snapshot": bool(snap_n),
                             "ok": ok,
                         }
                     )
@@ -255,6 +294,9 @@ def main():
                 cur["prefix_exact"] &= row["prefix_exact"]
                 cur["finite"] &= row["finite"]
                 cur["route_match"] &= row["route_match"]
+                cur["default_ulp"] = max(cur["default_ulp"], row["default_ulp"])
+                cur["default_prefix_exact"] &= row["default_prefix_exact"]
+                cur["default_snapshot"] &= row["default_snapshot"]
                 cur["ok"] &= row["ok"]
     out = []
     worst = 0.0
@@ -268,6 +310,8 @@ def main():
             f"T={row['t']:>2} nvb={row['nvb']} out_norm={int(row['out_norm'])} "
             f"[{row['branch']:>11}] ulp={row['ulp']:.3f} prefix_exact={row['prefix_exact']} "
             f"route_match={row['route_match']} finite={row['finite']} "
+            f"default: ulp={row['default_ulp']:.3f} prefix_exact={row['default_prefix_exact']} "
+            f"snapshot={row['default_snapshot']} "
             f"{'OK' if row['ok'] else 'FAIL'}"
         )
     print(

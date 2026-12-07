@@ -58,6 +58,11 @@ def _as_fp32_cached(w):
         return None
     if w.dtype == torch.float32 and w.is_contiguous():
         return w
+    # An inference tensor has no version counter (w._version raises), so there is
+    # nothing to guard a cached copy with: convert it every call, as
+    # aiter/ops/triton/conv/_prepack.py does.
+    if w.is_inference():
+        return w.to(torch.float32).contiguous()
     entry = _FP32_CACHE.get(w)
     if entry is None or entry[0] != w._version:
         c = w.to(torch.float32).contiguous()
@@ -411,6 +416,19 @@ def _nonoverlap_t_fused(nvb):
     return 6
 
 
+def _write_bank_row(bank, nvb, prefix_out, write_bank):
+    """With ``write_bank``, store the new prefix in ``bank[:, nvb]`` as the fused
+    one-shot branch does in its kernel, so a batch that crosses the cutoff leaves
+    the same bank behind on every branch. Returns ``prefix_out``."""
+    if write_bank:
+        if not 0 <= nvb < bank.shape[1]:
+            raise ValueError(
+                f"write_bank needs bank row {nvb}, but the bank has {bank.shape[1]} rows"
+            )
+        bank[:, nvb].copy_(prefix_out)
+    return prefix_out
+
+
 def attn_res_allreduce_router(
     ar,
     inp,
@@ -474,7 +492,7 @@ def attn_res_allreduce_router(
 
             all_reduce_fn = tensor_model_parallel_all_reduce
         addend = all_reduce_fn(inp)
-        return fused_producer_accagg(
+        out, prefix_out = fused_producer_accagg(
             prefix,
             addend,
             bank,
@@ -487,6 +505,7 @@ def attn_res_allreduce_router(
             prefix_out=prefix_out,
             write_prefix=True,
         )
+        return out, _write_bank_row(bank, nvb, prefix_out, write_bank)
 
     if bank_acc is None:
         # Fallback (producer NOT overlapped one layer ahead): use the single-read
@@ -521,7 +540,7 @@ def attn_res_allreduce_router(
 
         all_reduce_fn = tensor_model_parallel_all_reduce
     addend = all_reduce_fn(inp)
-    return acc_agg(
+    out, prefix_out = acc_agg(
         prefix,
         addend,
         acc,
@@ -534,3 +553,4 @@ def attn_res_allreduce_router(
         prefix_out=prefix_out,
         write_prefix=True,
     )
+    return out, _write_bank_row(bank, nvb, prefix_out, write_bank)

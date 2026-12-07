@@ -127,6 +127,10 @@ def make_quick_allreduce_ring_kernel(
     is where the ring's throughput goes to die.
     """
     check_fusion_args(fusion, hidden, h_pad, mxfp4=mxfp4)
+    # FUSIONS lists attn_res for the mesh factory; the ring builds no AttnRes
+    # epilogue (its fused branch is RMSNorm), so refuse it here.
+    if fusion == "attn_res":
+        raise ValueError("fusion='attn_res' is built by the mesh algorithm only")
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(
             f"world_size must be one of {SUPPORTED_WORLDS}, got {world_size}"
