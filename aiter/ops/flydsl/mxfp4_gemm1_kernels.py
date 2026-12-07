@@ -143,10 +143,11 @@ def _assert_supported(
             f"flydsl mxfp4 gemm1 requires BN in (64, 128, 256), got {BN}"
         )
     if BN == 64 and not (
-        BM == 32 and a_dtype == "fp4" and out_dtype == "fp4" and not inline_quant
+        (BM == 32 and a_dtype == "fp4" and out_dtype == "fp4" and not inline_quant)
+        or (BM == 16 and inline_quant)
     ):
         raise NotImplementedError(
-            "flydsl mxfp4 GEMM1 BN64 is restricted to BM32 A4W4 non-inline"
+            "flydsl mxfp4 GEMM1 BN64 requires BM32 A4W4 non-inline or BM16 inline"
         )
     if num_waves not in (2, 4):
         raise NotImplementedError(
@@ -165,13 +166,17 @@ def _assert_supported(
             f"flydsl mxfp4 GEMM1 requires k_wave in (1, 2, 4), got {k_wave}"
         )
     if k_wave > 1:
-        if BM != 32:
-            raise NotImplementedError("k_wave > 1 is currently restricted to BM32")
-        if inline_quant:
-            raise NotImplementedError("k_wave > 1 does not support inline quantization")
-        if num_waves * k_wave > 8:
+        if BM == 32 and not inline_quant:
+            max_waves = 8
+        elif BM == 16 and inline_quant:
+            max_waves = 16
+        else:
             raise NotImplementedError(
-                f"k_wave creates too many waves: {num_waves} * {k_wave} > 8"
+                "k_wave > 1 requires BM32 without inline quantization or BM16 inline"
+            )
+        if num_waves * k_wave > max_waves:
+            raise NotImplementedError(
+                f"k_wave creates too many waves: {num_waves} * {k_wave} > {max_waves}"
             )
         k_tiles = D_HIDDEN // BK
         if k_tiles % k_wave != 0:
