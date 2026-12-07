@@ -7,7 +7,7 @@ from aiter.ops.triton._gluon_kernels.gfx1250.topk.topk_decode import _topk_decod
 
 NUM_WARPS = 16
 CAP = 8192  # candidates a row's last block selects from
-SAMPLES = 4096  # threshold sample per row (half for rows up to 16 x SAMPLES)
+SAMPLES = 8192  # threshold sample of the longest rows (fewer for shorter rows)
 GMAX = 64  # blocks per row
 CH = 8192  # values a block loads at once
 BLOCKS = 192  # blocks of a launch to aim at (rows x blocks per row)

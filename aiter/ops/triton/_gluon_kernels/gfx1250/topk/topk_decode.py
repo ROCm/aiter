@@ -10,7 +10,7 @@ from .topk_prefill import _pick
 
 LOG_NB = gl.constexpr(11)  # histogram bins: 2 ** LOG_NB, linear over a key range
 Z_SIGMA = gl.constexpr(
-    3.0
+    4.5
 )  # sample rank margin, in deviations of the K-th value's sample rank
 _INT_MAX = gl.constexpr(0x7FFFFFFF)
 
@@ -298,9 +298,11 @@ def _topk_decode_kernel(
             )
 
             # ---- 1. sample threshold T, the same in every block (fewer samples for short rows) ----
-            if L <= S * 8:
+            if L <= S * 4:
+                T = _sample_threshold(row, L, K, S // 8, hist, sm)
+            elif L <= S * 8:
                 T = _sample_threshold(row, L, K, S // 4, hist, sm)
-            elif L <= S * 16:
+            elif L <= S * 32:
                 T = _sample_threshold(row, L, K, S // 2, hist, sm)
             else:
                 T = _sample_threshold(row, L, K, S, hist, sm)
