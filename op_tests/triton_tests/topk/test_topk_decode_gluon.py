@@ -28,10 +28,18 @@ def _logits(dist, rows, width, g):
         return torch.full((rows, width), 0.5, device="cuda")
     if dist == "ascending":  # every value a new maximum
         return torch.sort(x, dim=1)[0]
+    if (
+        dist == "hidden"
+    ):  # high values off the strided sample: too many candidates, the exact second chance
+        x = x * 0.01 - 5.0
+        off = torch.rand((rows, width), device="cuda", generator=g) < 0.05
+        for s in (1024, 2048, 4096, 8192):
+            off[:, (torch.arange(s, device="cuda") * width) // s] = False
+        return torch.where(off, x * 100.0 + 8.0, x)
     return x
 
 
-# one case a path: short rows (copy), one block (registers; LDS list), rows split over blocks, ties at the k-th value, a missed sample
+# one case a path: copy, one block (registers, LDS list), split rows, k-th ties, second chance, sorted rows
 @pytest.mark.parametrize(
     "dist,rows,width,next_n",
     [
@@ -43,6 +51,7 @@ def _logits(dist, rows, width, g):
         ("nan_inf", 8, 40000, 1),
         ("all_equal", 8, 40000, 1),
         ("ascending", 4, 40000, 1),
+        ("hidden", 4, 200000, 1),
     ],
 )
 def test_topk_decode_gluon(dist, rows, width, next_n):

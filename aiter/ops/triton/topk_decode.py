@@ -6,7 +6,8 @@ import triton
 from aiter.ops.triton._gluon_kernels.gfx1250.topk.topk_decode import _topk_decode_kernel
 
 NUM_WARPS = 16
-CAP = 8192  # candidates a row's last block selects from
+CAP = 16384  # candidates a row's last block selects from in LDS
+OVF = 4 * CAP  # candidates a row stores past the blocks' own segments
 SAMPLES = 8192  # threshold sample of the longest rows (fewer for shorter rows)
 GMAX = 64  # blocks per row
 CH = 8192  # values a block loads at once
@@ -48,7 +49,7 @@ def top_k_per_row_decode_gluon(
         n = max(rows, 64)
         sc = (
             torch.zeros((n, 2), dtype=torch.int32, device=key),
-            torch.empty((n, 2 * CAP + 32 * NUM_WARPS), dtype=torch.int64, device=key),
+            torch.empty((n, CAP + OVF + 32 * NUM_WARPS), dtype=torch.int64, device=key),
             torch.empty((n, 2 * GMAX), dtype=torch.int64, device=key),
             torch.empty((n, GMAX * NUM_WARPS), dtype=torch.int32, device=key),
         )
@@ -76,6 +77,7 @@ def top_k_per_row_decode_gluon(
         CAP=CAP,
         S=SAMPLES,
         GMAX=GMAX,
+        OVF=OVF,
         VEC=4 if width % 4 == 0 and logits.stride(0) % 4 == 0 else 1,
         HAS_VALS=values is not indices,
         SHORT=width <= k,  # every row a copy: a small block, no LDS
