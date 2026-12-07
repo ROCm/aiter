@@ -230,6 +230,42 @@ def _a16w16_flydsl_default(p) -> bool:
     )
 
 
+def _pt_fp8_flydsl_default(p) -> bool:
+    """The legacy untuned per_Token fp8 default runs the FlyDSL `_pt` pair instead of
+    CK 2-stage (gfx950 with 256 CUs, few tokens; `_pt_fp8_flydsl_is_default`). The
+    ranking regions in front of this one take the calls legacy runs 1-stage."""
+    # fused_moe imports this package, so it is imported here.
+    from aiter.fused_moe import _pt_fp8_flydsl_is_default
+
+    s = p.shape
+    return _pt_fp8_flydsl_is_default(
+        gfx=p.arch,
+        cu_num=p.cu_num,
+        has_tuned_row=False,
+        run_1stage=False,
+        token=s.m_bucket,
+        model_dim=s.model_dim,
+        inter_dim=s.inter_dim,
+        dtype=p.out_dtype,
+        q_dtype_a=p.act_in.dtype,
+        q_dtype_w=p.w1.dtype,
+        q_type=p.quant_type,
+        activation=p.activation.activation,
+        is_shuffled=p.fully_shuffled,
+        use_g1u1=p.layout.g1u1,
+        doweight_stage1="doweight_stage1" in p.features,
+        has_bias="bias1" in p.features or "bias2" in p.features,
+        hidden_pad=p.layout.hidden_pad,
+        intermediate_pad=p.layout.intermediate_pad,
+        is_ep=p.is_ep,
+        block_size_M=p.extras.get("block_size_M"),
+        has_stage2_scatter="scatter" in p.features,
+        has_num_local_tokens="num_local_tokens" in p.features,
+        gate_mode=p.gate_mode,
+        gate_up_interleave=p.layout.gate_up_interleave,
+    )
+
+
 def _padded(p) -> bool:
     """The hidden or intermediate dimension carries padding."""
     return bool(p.layout.hidden_pad or p.layout.intermediate_pad)
@@ -247,6 +283,7 @@ PREDICATES = {
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
     "a16w16_flydsl_default": _a16w16_flydsl_default,
+    "pt_fp8_flydsl_default": _pt_fp8_flydsl_default,
 }
 
 _GETTERS = {**MATCH_FIELDS, **SCALARS}

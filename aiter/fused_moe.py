@@ -2926,6 +2926,96 @@ def _a16w16_flydsl_is_default(
     return block_size_M is None or int(block_size_M) == tile_m
 
 
+# The per_Token fp8 untuned default covers the token counts the default sends to
+# the 2-stage path without a limit; the pair's 32-row tile was not measured above.
+_PT_FP8_DEFAULT_MAX_TOKEN = 16
+
+
+def _pt_fp8_untuned_kernels(model_dim, inter_dim):
+    """FlyDSL per_Token fp8 (`_pt`) pair for an untuned call with few tokens.
+
+    Returns ``(kernelName1, kernelName2, tile_m)``. Stage 1 widens its N tile with
+    ``inter_dim``, as the tuned single- and two-token rows do; stage 2 scatters
+    with atomics (one launch, no reduction pass), on the widest K tile that
+    divides ``inter_dim``.
+    """
+    tile_n = 128 if inter_dim >= 2048 else 64
+    tile_k = 256 if inter_dim % 256 == 0 else 128
+    return (
+        f"flydsl_moe1_afp8_wfp8_bf16_t32x{tile_n}x256_w3_pt",
+        f"flydsl_moe2_afp8_wfp8_bf16_t32x128x{tile_k}_atomic_pt",
+        32,
+    )
+
+
+def _pt_fp8_flydsl_is_default(
+    *,
+    gfx,
+    cu_num,
+    has_tuned_row,
+    run_1stage,
+    token,
+    model_dim,
+    inter_dim,
+    dtype,
+    q_dtype_a,
+    q_dtype_w,
+    q_type,
+    activation,
+    is_shuffled,
+    use_g1u1,
+    doweight_stage1,
+    has_bias,
+    hidden_pad,
+    intermediate_pad,
+    is_ep,
+    block_size_M,
+    has_stage2_scatter,
+    has_num_local_tokens,
+    gate_mode,
+    gate_up_interleave,
+):
+    """Whether an untuned per_Token fp8 call defaults to the FlyDSL `_pt` pair
+    instead of CK 2-stage.
+
+    gfx950 with 256 CUs only, where the pair was measured against CK, and only the
+    calls of up to ``_PT_FP8_DEFAULT_MAX_TOKEN`` tokens that the default sends to
+    the 2-stage path (more tokens run the 1-stage ASM kernel, or CK 2-stage under
+    a swiglu_limit). A tuned row, EP masking, stage-2 scatter, a local-token
+    count, interleaved gate/up weights, bias, padding, `doweight_stage1` and a
+    caller ``block_size_M`` other than the pair's tile keep their route. The
+    pair applies a runtime swiglu_limit itself.
+    """
+    if gfx != "gfx950" or cu_num != 256 or has_tuned_row or run_1stage:
+        return False
+    if token > _PT_FP8_DEFAULT_MAX_TOKEN:
+        return False
+    # Measured against CK 2-stage on 20 untuned shapes: the pair is not reliably
+    # within 2% for a single token at inter_dim >= 2048, nor for 3 to 8 tokens
+    # when inter_dim is not a multiple of 256 (stage 2 on the 128-wide K tile).
+    if (token == 1 and inter_dim >= 2048) or (2 < token <= 8 and inter_dim % 256):
+        return False
+    if not (
+        q_type == QuantType.per_Token
+        and q_dtype_a == dtypes.fp8
+        and q_dtype_w == dtypes.fp8
+        and dtype == dtypes.bf16
+        and activation == ActivationType.Silu
+        and use_g1u1
+        and is_shuffled
+    ):
+        return False
+    if doweight_stage1 or has_bias or hidden_pad or intermediate_pad:
+        return False
+    if is_ep or has_stage2_scatter or has_num_local_tokens:
+        return False
+    if gate_mode != GateMode.SEPARATED or gate_up_interleave is True:
+        return False
+    if model_dim % 256 or inter_dim % 128:
+        return False
+    return block_size_M is None or int(block_size_M) == 32
+
+
 # Shapes (the tuned-row keys without the token count) whose untuned FlyDSL
 # fallback this process reported.
 _untuned_flydsl_reported = set()
@@ -4139,6 +4229,58 @@ def get_2stage_cfgs(
             _tile_m,
             0,
             False,
+        )
+
+    if not kernelName1 and _pt_fp8_flydsl_is_default(
+        gfx=gfx,
+        cu_num=cu_num,
+        has_tuned_row=cfg is not None,
+        run_1stage=run_1stage,
+        token=token,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        dtype=dtype,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=q_dtype_w,
+        q_type=q_type,
+        activation=activation,
+        is_shuffled=bool(weights_shuffled),
+        use_g1u1=use_g1u1,
+        doweight_stage1=doweight_stage1,
+        has_bias=has_stage1_bias or has_stage2_bias,
+        hidden_pad=hidden_pad,
+        intermediate_pad=intermediate_pad,
+        is_ep=is_ep,
+        block_size_M=block_size_M,
+        has_stage2_scatter=has_stage2_scatter,
+        has_num_local_tokens=has_num_local_tokens,
+        gate_mode=gate_mode,
+        gate_up_interleave=gate_up_interleave,
+    ):
+        # Untuned per_Token fp8 with few tokens: the FlyDSL `_pt` pair instead of
+        # CK 2-stage. block_m is the pair's tile_m: it sizes moe_sorting.
+        kn1, kn2, _tile_m = _pt_fp8_untuned_kernels(model_dim, inter_dim)
+        _warn_untuned_flydsl(
+            keys, f"the per_Token fp8 untuned default (kn1={kn1}, kn2={kn2})"
+        )
+        return MOEMetadata(
+            functools.partial(
+                _flydsl_stage1_wrapper,
+                kernelName=kn1,
+                activation=activation,
+                inter_dim_pad=intermediate_pad,
+                model_dim_pad=hidden_pad,
+            ),
+            functools.partial(
+                _flydsl_stage2_wrapper,
+                kernelName=kn2,
+                inter_dim_pad=intermediate_pad,
+                model_dim_pad=hidden_pad,
+            ),
+            _tile_m,
+            0,
+            False,
+            **route_bucket_metadata,
         )
 
     if run_1stage:

@@ -114,7 +114,9 @@ RANKING = (
     ),
     # get_2stage_cfgs without a tuned row, per-token fp8 weights: keys in
     # fused_moe_1stage_dict run 1-stage ASM `fmoe` when `token > 16 or inter_dim % 128`;
-    # everything else takes the CK branch (fp8 weights, empty kernelName1).
+    # everything else takes the CK branch (fp8 weights, empty kernelName1), except
+    # where the FlyDSL `_pt` pair is the default (gfx950 with 256 CUs, up to 16
+    # tokens less two measured exceptions, `_pt_fp8_flydsl_is_default`).
     Entry(
         "fp8_per_token",
         match(quant_type=QuantType.per_Token, w1_dtype=FP8),
@@ -123,6 +125,11 @@ RANKING = (
             Region(
                 when(fmoe_1stage=True, m__le=16, inter_dim_128=False),
                 prefer=[ASM_1STAGE],
+            ),
+            Region(
+                when(pt_fp8_flydsl_default=True, m__le=16, inter_dim_128=True),
+                legacy="FlyDSL per_Token fp8 untuned default",
+                untuned_only=True,
             ),
         ],
         otherwise=[CK_2STAGE],

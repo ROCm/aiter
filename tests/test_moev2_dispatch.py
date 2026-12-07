@@ -1052,7 +1052,12 @@ def test_per_token_fp8_defaults_run_1stage_fmoe_in_its_region(monkeypatch):
     _assert_default_1stage(_default_resolve(monkeypatch, 17, QuantType.per_Token))
     res = _default_resolve(monkeypatch, 16, QuantType.per_Token, inter_dim=192)
     _assert_default_1stage(res)
+    # gfx950 with 256 CUs: legacy runs the FlyDSL `_pt` pair for up to 16 tokens.
     res = _default_resolve(monkeypatch, 16, QuantType.per_Token)
+    assert res.declined.endswith(
+        ": FlyDSL per_Token fp8 untuned default is not ported"
+    ), res.declined
+    res = _default_resolve(monkeypatch, 16, QuantType.per_Token, cu_num=128)
     assert res.plan.structure()[0] == (
         "sort", "quant.a1", "ck.gemm1", "quant.inter", "ck.gemm2"
     )  # fmt: skip

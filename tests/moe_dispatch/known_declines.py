@@ -98,6 +98,14 @@ KNOWN = (
         "shape-picked FlyDSL kernels for untuned bf16 calls on gfx950 with 256 CUs",
     ),
     Known(
+        "FlyDSL per_Token fp8 untuned default",
+        frozenset({"a8w8_ptok"}),
+        r"FlyDSL per_Token fp8 untuned default is not ported$",
+        lambda p: True,
+        "not ported: the per_Token fp8 path has no FlyDSL `_pt` segments; legacy runs "
+        "the `_pt` pair for untuned calls of up to 16 tokens on gfx950 with 256 CUs",
+    ),
+    Known(
         "CK 2-stage a16w4 (1f.2)",
         frozenset({"a16w4"}),
         r"CK 2-stage a16w4 is not ported$",
