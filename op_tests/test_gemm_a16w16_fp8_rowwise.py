@@ -96,7 +96,8 @@ def check_correctness(ms, tol):
     fails = 0
     for n, k in SHAPES:
         wq, ws, xq_all, xs_all = quantize(n, k, max(ms), "cuda")
-        worst = (0.0, None)
+        # An exact match (error 0.0) must not compare M against None.
+        worst = (-1.0, 0)
         for m in ms:
             xq, xs = xq_all[:m], xs_all[:m]
             out = tg.tgemm.mm(xq, wq, otype=dtypes.bf16, scale_a=xs, scale_b=ws)
