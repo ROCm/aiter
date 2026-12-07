@@ -426,11 +426,12 @@ def _compile_stage1(job):
         num_waves=job["num_waves"],
         k_wave=job["k_wave"],
         bf16_act_quant=job["bf16_act_quant"],
-        **(
-            dict(topk_weights=d, sorted_token_ids=d, sorted_weights=d, moe_buf=d)
-            if job.get("unsorted")
-            else {}
-        ),
+        # A tensor here selects the unsorted-routes GEMM1, which alone reads
+        # the three after it.
+        topk_weights=d if job.get("unsorted") else None,
+        sorted_token_ids=d,
+        sorted_weights=d,
+        moe_buf=d,
         stream=0,
     )
 
