@@ -981,9 +981,9 @@ def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch
     pre = {"isBpreshuffled": True, "scales_preshuffled": True}
     with pytest.raises(ValueError, match="bf16 output"):
         gemm_op_a8w8.gemm_a8w8_blockscale(*args, dtype=torch.float16, **pre)
-    with pytest.raises(AssertionError, match="split_k"):
+    with pytest.raises(ValueError, match="split_k"):
         gemm_op_a8w8.gemm_a8w8_blockscale(*args, split_k=2, **pre)
-    with pytest.raises(AssertionError, match="preshuffled weights"):
+    with pytest.raises(ValueError, match="preshuffled weights"):
         gemm_op_a8w8.gemm_a8w8_blockscale(*args, scales_preshuffled=True)
     x, w, xs, ws = args
     with pytest.raises(ValueError, match="takes a 1-D 1x32 e8m0 pair"):

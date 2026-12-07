@@ -2064,8 +2064,10 @@ def gemm_a8w8_blockscale(
     is the one that takes an ``out=``.
     """
     if scales_preshuffled:
-        assert isBpreshuffled, "pre-shuffled scales need (16, 16)-preshuffled weights"
-        assert split_k is None, "pre-shuffled scales take no split_k override"
+        if not isBpreshuffled:
+            raise ValueError("pre-shuffled scales need (16, 16)-preshuffled weights")
+        if split_k is not None:
+            raise ValueError("pre-shuffled scales take no split_k override")
         return _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, dtype)
     return _gemm_a8w8_blockscale_routed(
         XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k
