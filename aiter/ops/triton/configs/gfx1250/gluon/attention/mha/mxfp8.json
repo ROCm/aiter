@@ -6,6 +6,15 @@
         "NUM_BUFFERS": 2,
         "num_warps": 4
     },
+    "n_first_schedule": {
+        "default-M=256-N=128-BUF=2-W=4": {
+            "min_kv_tiles": {"96": 16, "128": 8}
+        },
+        "causal_unequal_seqs-M=128-N=256-BUF=2-W=4": {
+            "min_kv_tiles": {"128": 3},
+            "max_mean_visible_kv_tiles": 48
+        }
+    },
     "noncausal_shapes": {
         "B=32-HQ=8-HK=8-SQ=128-SK=128-D=64": {
             "USE_SHORT_SEQ_WARP_STAGES": false

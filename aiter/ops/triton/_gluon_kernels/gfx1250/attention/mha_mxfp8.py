@@ -373,6 +373,7 @@ def _mha_fwd_subtiled(
     PRESHUFFLE_FACTOR_V: gl.constexpr,
     WMMA_LAYOUT_QK: gl.constexpr,
     WMMA_LAYOUT_O: gl.constexpr,
+    USE_N_FIRST_SCHEDULE: gl.constexpr = False,
 ):
     # Long runs use scheduling barriers: fewer registers than the warp pipeline.
     # Older Triton wheels lack the scheduling hint; skip it there.
@@ -757,7 +758,8 @@ def _mha_fwd_subtiled(
                 p_quant, l_i = prepare_p(p0, p1, l_i, alpha, DOT_LAYOUT_P)
 
         if USE_SCHED_BARRIER:
-            gl.amd.hint.sched_barrier(SB_MASK)
+            # With N-first tiles, let VALU join LDS reads across the first PV boundary.
+            gl.amd.hint.sched_barrier(0x102 if USE_N_FIRST_SCHEDULE else SB_MASK)
         if not (NC_OPT or C_OPT):
             gl.barrier()
         with pipeline_stage("stage2"):

@@ -5,6 +5,7 @@ import triton
 import triton.experimental.gluon.language as gl
 
 from aiter.ops.triton._gluon_kernels.gfx1250.attention.mha_mxfp8 import (
+    _HAS_SCHED_BARRIER,
     _mha_fwd_subtiled,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
@@ -21,7 +22,7 @@ def get_mha_fwd_config(
     num_k_heads=None,
     head_dim=None,
 ) -> dict:
-    """Merge an exact shape's tuned values over the shared mode config."""
+    """Select the tile geometry and its measured WMMA schedule."""
     cfg_dir = resolve_config_dir("attention", "MHA", backend="gluon")
     configs = load_config_json(f"{cfg_dir}/mxfp8.json")
     if causal:
@@ -36,10 +37,26 @@ def get_mha_fwd_config(
     )
     config = dict(configs[key])
     config.update(configs.get(shapes, {}).get(shape_key, {}))
+    block_n = config["BLOCK_N"]
+    if not _HAS_SCHED_BARRIER or seqlen_k % block_n or "USE_N_FIRST_SCHEDULE" in config:
+        return config
+    geometry = (
+        f"{key}-M={config['BLOCK_M']}-N={block_n}"
+        f"-BUF={config['NUM_BUFFERS']}-W={config['num_warps']}"
+    )
+    rule = configs.get("n_first_schedule", {}).get(geometry, {})
+    min_tiles = rule.get("min_kv_tiles", {}).get(str(head_dim))
+    if min_tiles is not None:
+        # Bottom-right causal row i sees SK - SQ + i + 1 keys.
+        twice_mean_keys = 2 * seqlen_k - (seqlen_q - 1 if causal else 0)
+        max_mean = rule.get("max_mean_visible_kv_tiles")
+        config["USE_N_FIRST_SCHEDULE"] = seqlen_k >= min_tiles * block_n and (
+            max_mean is None or twice_mean_keys <= 2 * block_n * max_mean
+        )
     return config
 
 
-def get_wmma_layouts(BLOCK_M, head_dim_pow2, num_warps):
+def get_wmma_layouts(BLOCK_M, head_dim_pow2, num_warps, n_first_schedule=False):
     tiles_per_warp = BLOCK_M // num_warps // 16
     assert tiles_per_warp > 0
     num_warps_log2 = int(math.log2(num_warps))
@@ -53,6 +70,10 @@ def get_wmma_layouts(BLOCK_M, head_dim_pow2, num_warps):
     for i in range(num_warps_log2):
         warp_bases.append([base, 0])
         base *= 2
+
+    if n_first_schedule:
+        # Visit four 16-column fragments before stepping to the next row tile.
+        reg_bases = [[0, 1], [0, 2], *reg_bases]
 
     WMMA_LAYOUT_QK = gl.amd.AMDWMMALayout(
         3,
@@ -173,8 +194,9 @@ def mha_fwd(
     stride_k_n *= preshuffle_factor_k
     # stride_v_n *= preshuffle_factor_v
 
+    n_first_schedule = config.get("USE_N_FIRST_SCHEDULE", False)
     WMMA_LAYOUT_QK, WMMA_LAYOUT_O = get_wmma_layouts(
-        BLOCK_M, head_dim_pow2, config["num_warps"]
+        BLOCK_M, head_dim_pow2, config["num_warps"], n_first_schedule
     )
 
     short_seq = triton.cdiv(seqlen_k, BLOCK_N) < 3
@@ -240,6 +262,7 @@ def mha_fwd(
         PRESHUFFLE_FACTOR_V=preshuffle_factor_v,
         WMMA_LAYOUT_QK=WMMA_LAYOUT_QK,
         WMMA_LAYOUT_O=WMMA_LAYOUT_O,
+        USE_N_FIRST_SCHEDULE=n_first_schedule,
         num_warps=config["num_warps"],
         waves_per_eu=0,
     )
