@@ -14,6 +14,11 @@ for every ``.py`` below it. The file that creates a cache is always one of
 its sources, and so are ``COMMON_SOURCES``; ``COMMON_ENV`` are inputs of every
 cache.
 
+``WARM_UP_MODULES`` lists the replay modules no build runs (other than the
+GEMM one, whose tuned shapes the runtime warms up one by one), with the caches
+each fills: the first launch that finds no entry of one on disk runs that
+replay for the device (``aiter/ops/flydsl/aot_warm_up.py``).
+
 A file or a variable that is missing here invalidates nothing. A prebuild and
 ``tests/test_flydsl_aot_launch.py`` raise for the omissions they can see: a
 declared file under ``kernels/`` that imports an undeclared one, and a
@@ -79,6 +84,7 @@ ENV_NOT_CODE = frozenset(
         # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
         # its own factory arguments (v41_shared, its tile, shared_add).
         "AITER_MEGA_SHARED_IN",
+        "AITER_MEGA_SHARED_PLAN",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -530,4 +536,48 @@ AOT_CACHES = {
             "kernels/flydsl_dispatch_combine_intranode_kernel.py",
         ),
     },
+}
+
+# The replay modules under ``aiter/aot/flydsl`` that no build runs (a build
+# runs the MoE replays and ``common.AOT_MODULES``), other than those whose
+# tuned shapes are warmed up at their lookups
+# (``common.SHAPE_WARM_UP_MODULES``: GEMM). Each is run the first time
+# a process needs what it builds, for its device
+# (``aiter/ops/flydsl/aot_warm_up.py``):
+#
+# * ``caches``: the AOT caches it fills. The first launch that finds no entry
+#   of one on disk runs it.
+# * ``table``: the ``AITER_CONFIGS`` attribute naming the tuned table it
+#   replays the rows of. Without one it replays its own job list, which has
+#   jobs for ``archs`` (kernel families) only.
+# * ``jit``: it fills FlyDSL's own cache, for an op that has no AOT cache; the
+#   op asks for it itself.
+WARM_UP_MODULES = {
+    "pa_decode_plan": {
+        "caches": ("pa_decode_plan",),
+        "archs": ("gfx942", "gfx950", "gfx1250"),
+    },
+    "chunk_gdn_h": {
+        "caches": ("chunk_gated_delta_h",),
+        "table": "AITER_CONFIG_GDN_K5_OPT_FILE",
+    },
+    "gdn_fused_prefill": {"caches": ("gdn_fused_prefill",), "archs": ("gfx950",)},
+    "fmha_fp8": {"caches": ("flash_attn_fp8_gfx950",), "archs": ("gfx950",)},
+    "conv": {
+        "caches": (
+            "conv3d_implicit_gfx950",
+            "conv3d_implicit_gfx1250",
+            "conv3d_transpose_ncdhw_ndhwc",
+        ),
+        "table": "AITER_CONFIG_CONV3D_BF16_FILE",
+    },
+    "qkv_front": {
+        "caches": (
+            "qkv_chain_cooperative",
+            "qkv_reduce_insert",
+            "mxfp8_gemm_decode_splitk",
+        ),
+        "archs": ("gfx950",),
+    },
+    "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
 }
