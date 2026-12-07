@@ -16,6 +16,7 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_mp_tuner_fault.py` | 2 | Yes | `mp_tuner` when a candidate faults, kills its worker, or fails preparing inputs: only that candidate fails, for untyped and `return_status` callers |
 | `test_dispatch_verification.py` | 1 | No | `dispatch_verification` against a stub family: verified, wrong selection, wrong output, unchecked, other-GPU rows; `TunerCommon.run_config` against the config file's row, unchecked-row warning, model_configs merge |
 | `test_block_race.py` | 1 | No | Interleaved elimination race: incumbent protection, resume, tie-breaking, from synthetic latencies |
+| `test_a16w16_tuner_contract.py` | 1 | No (two tests use a GPU when present) | A16W16 tuning contract: both wrappers exit non-zero on a failed tune, `expected_selection` equals what `gemm_a16w16` records for every shipped row, the OPUS tuner keeps the 0.05 `errRatio`, half-NaN and 2x candidates are `mismatch` |
 | `test_online_tune.py` | 1 | No | `AITER_ONLINE_TUNE` decision logic, `mp_lock` synchronization, MainFunc CSV write, cfg_2stages reload |
 | `test_fmoe_winner_replay.py` | 1 | No | `FmoeTuner.post_process` winner on hand-made results: filters, stage pairing, ties, power ranking, fairness costs, FLAT head-to-head (timing replaced) |
 | `test_fmoe_tune_dispatch.py` | 1 | No | `FmoeTuner.tune()` generator dispatch, opus/FlyDSL shape filters, grouped and MXFP4 candidate selection, `result_to_csv` |

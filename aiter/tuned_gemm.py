@@ -30,6 +30,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.gemm_op_common import get_padded_m, warm_up_tuned_shape
 from aiter.plugin import route as _route
+from aiter.utility.dispatch_verification import record_selection
 
 try:
     from aiter.ops.opus import opus_gemm as _opus_launch
@@ -275,6 +276,18 @@ def get_GEMM_A16W16_tuned_config(
                 )
             return config
     return None
+
+
+def a16w16_selection(config) -> dict:
+    """What a tuned row or a resolved config selects: its backend and kernel.
+
+    The tuner's ``expected_selection`` and the dispatch below both use this.
+    """
+    name = config.get("kernelName")
+    return {
+        "libtype": str(config["libtype"]),
+        "kernelName": name if isinstance(name, str) else "",
+    }
 
 
 @functools.lru_cache(maxsize=4096)
@@ -566,6 +579,7 @@ def _gemm_a16w16(
     libtype = config["libtype"]
     solution_idx = config["solidx"]
     solfunc = solMap[libtype]
+    record_selection("gemm_a16w16", **a16w16_selection(config))
     out_2d = None if out is None else out.view(-1, n)
     result = solfunc(
         inp_view,

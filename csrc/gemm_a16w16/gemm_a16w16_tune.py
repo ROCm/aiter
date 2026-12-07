@@ -34,6 +34,7 @@ from aiter.ops.flydsl.gemm_kernels import (
 from aiter.ops.gemm_op_a16w16 import ASM_SPLITK_MAX_GRID
 from aiter.ops.opus._arch import _device_arch_and_cu
 from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16 as triton_gemm_a16w16
+from aiter.utility import dispatch_verification
 from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
 
@@ -466,6 +467,9 @@ def libtype_list(string):
 
 
 class GemmA16W16Tuner(GemmCommonTuner):
+    SELECTION_PROBE_MODULE = "csrc.gemm_a16w16.gemm_a16w16_tune"
+    SELECTION_FAMILY = "gemm_a16w16"
+
     def get_gfx(self):
         return _device_arch_and_cu(torch.cuda.current_device())[0]
 
@@ -568,81 +572,13 @@ class GemmA16W16Tuner(GemmCommonTuner):
     def calculate(self, results, bpes=(2, 2, 2)):
         return super().calculate(results, bpes=(2, 2, 2))
 
-    def run_config(self, args):
-        from aiter.test_common import checkAllclose, run_perftest
-        from aiter.tuned_gemm import gemm_a16w16
+    def expected_selection(self, row):
+        libtype = row.get("libtype")
+        if libtype is None or pd.isna(libtype) or str(libtype) == "":
+            return None
+        from aiter.tuned_gemm import a16w16_selection
 
-        untunedf = self.untunedf
-        results = []
-        for i in range(len(untunedf)):
-            row = untunedf.iloc[i]
-            M, N, K = int(row["M"]), int(row["N"]), int(row["K"])
-            bias = row["bias"]
-            indtype = str(row["dtype"])
-            outdtype = str(row["outdtype"])
-            scaleAB = row["scaleAB"]
-            bpreshuffle = row["bpreshuffle"]
-            shape_str = f"({M}, {N}, {K}, {indtype}, bias={bias})"
-            allowed_err_ratio, allowed_err_ratio_desc = (
-                self._get_run_config_err_ratio_limit(row, args)
-            )
-            try:
-                data = generate_data(
-                    M,
-                    N,
-                    K,
-                    eval(indtype),
-                    eval(outdtype),
-                    scaleAB,
-                    bpreshuffle,
-                    0,
-                    bias,
-                )
-                inp = data["inp"]
-                weights = data["weights"]
-                bias_tensor = data["bias"]
-                x_scale, w_scale = data["x_scale"], data["w_scale"]
-                shuffleweights = data["shuffleweights"]
-                w = shuffleweights if bpreshuffle else weights
-                scale_a = x_scale if scaleAB else None
-                scale_b = w_scale if scaleAB else None
-                out, us = run_perftest(
-                    gemm_a16w16,
-                    inp,
-                    w,
-                    bias=bias_tensor,
-                    otype=eval(outdtype),
-                    scale_a=scale_a,
-                    scale_b=scale_b,
-                    num_warmup=args.warmup,
-                    num_iters=args.iters,
-                )
-                ref = get_gemm_ref(
-                    inp,
-                    weights,
-                    bias_tensor,
-                    x_scale,
-                    w_scale,
-                    eval(indtype),
-                    eval(outdtype),
-                )
-                _rtol, _atol = _default_tol(eval(outdtype))
-                err_ratio = checkAllclose(
-                    out, ref, atol=_atol, rtol=_rtol, msg=f"run_config {shape_str}"
-                )
-                status = (
-                    "ok"
-                    if err_ratio <= allowed_err_ratio
-                    else f"mismatch:err_ratio={err_ratio:.6g}(>{allowed_err_ratio_desc})"
-                )
-                results.append({"shape": shape_str, "e2e_us": us, "status": status})
-            except Exception as e:  # noqa: BLE001
-                results.append(
-                    {"shape": shape_str, "e2e_us": -1, "status": f"error:{e}"}
-                )
-            finally:
-                torch.cuda.empty_cache()
-        return results
+        return a16w16_selection(row)
 
     def get_untuned_gemm_list(self, untuned_gemm_file):
         assert os.path.exists(
@@ -1180,10 +1116,71 @@ class GemmA16W16Tuner(GemmCommonTuner):
 
 
 # ---------------------------------------------------------------------------
+# Fresh-process dispatch verification
+# ---------------------------------------------------------------------------
+
+
+def selection_probe(row, warmup, iters):
+    """Run one row through the public op, as serving does, and time it.
+
+    Raises if the output is off the torch reference by more than the row's
+    err_ratio plus the run_config margin.
+    """
+    from aiter.test_common import checkAllclose, run_perftest
+    from aiter.tuned_gemm import gemm_a16w16
+
+    indtype, outdtype = eval(str(row["dtype"])), eval(str(row["outdtype"]))
+    scale_ab, preshuffle = row["scaleAB"], row["bpreshuffle"]
+    data = generate_data(
+        int(row["M"]),
+        int(row["N"]),
+        int(row["K"]),
+        indtype,
+        outdtype,
+        scale_ab,
+        preshuffle,
+        0,
+        row["bias"],
+    )
+    weights = data["shuffleweights"] if preshuffle else data["weights"]
+    out, us = run_perftest(
+        gemm_a16w16,
+        data["inp"],
+        weights,
+        bias=data["bias"],
+        otype=outdtype,
+        scale_a=data["x_scale"] if scale_ab else None,
+        scale_b=data["w_scale"] if scale_ab else None,
+        num_warmup=int(warmup),
+        num_iters=max(2, int(iters)),
+    )
+    ref = get_gemm_ref(
+        data["inp"],
+        data["weights"],
+        data["bias"],
+        data["x_scale"],
+        data["w_scale"],
+        indtype,
+        outdtype,
+    )
+    tol, _ = _default_tol(outdtype)
+    err_ratio = checkAllclose(out, ref, atol=tol, rtol=tol, msg="selection probe ")
+    limit = max(
+        GemmA16W16Tuner.ARG_DEFAULTS["errRatio"],
+        float(row.get("err_ratio", 0.0)) + GemmA16W16Tuner._ERR_RATIO_MARGIN,
+    )
+    if err_ratio > limit:
+        raise AssertionError(f"err_ratio {err_ratio:.6g} is above {limit:.6g}")
+    return {"latency_us": float(us), "err_ratio": float(err_ratio)}
+
+
+# ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    if sys.argv[1:] == [dispatch_verification.SELECTION_PROBE_FLAG]:
+        raise SystemExit(dispatch_verification.run_selection_probe(selection_probe))
     key = [
         "gfx",
         "cu_num",
