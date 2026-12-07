@@ -313,10 +313,12 @@ def _dq_dest(w, b):
     return _vgpr_at(w, _DQ_DEST[b % 2])
 
 
-def _dq_stage(v, b):
-    """The FP16 PV operand ``v`` of V dims block ``b`` in phase B's single-row
-    bodies, placed at VGPR _DQ_STAGE for odd ``b``: two staging buffers, the
-    register allocator's for even blocks and _DQ_STAGE for odd ones.
+def _dq_stage(v, b, pinned=1):
+    """The FP16 PV operand ``v`` of V dims block ``b`` in phase B's private
+    bodies, placed at VGPR _DQ_STAGE when ``b % 2 == pinned``: two staging
+    buffers, _DQ_STAGE for every second block and the register allocator's
+    for the others. The single-row bodies pin the odd blocks (below), the
+    paired body the even ones (see v_tile).
     With one buffer, block b + 1's converts overwrite the registers block b's
     PV WMMA still reads, and the compiler pads each block with v_nops (as in
     _dq_dest); with two, block b + 1's converts co-execute under block b's PV
@@ -328,7 +330,7 @@ def _dq_stage(v, b):
     (x1.013-1.017 instead of x1.018-1.019 on the quick cases). Register
     placement only: bit-exact (x1.006-1.010 on the M3.1 chunks, x1.024-1.046
     on less correlated picks, paired A/B)."""
-    if b % 2:
+    if b % 2 == pinned:
         return _vgpr_at(v, _DQ_STAGE)
     return v
 
@@ -366,6 +368,9 @@ _DQ_DEST = (80, 96)
 # VGPR base of the odd V dims blocks' FP16 PV operand in phase B's single-row
 # bodies at tile_rows 8 (see ``_dq_stage``).
 _DQ_STAGE = 248
+# share_v's LDS store groups at tile_rows 8: V dims blocks a group, in order
+# (see share_v).
+_SHARE_GROUPS = (3, 2, 3)
 # Item word: bounds of the wave's rows (8 bits each), the token quarter, A's page
 # head flag, the LDS frame and quarter slot it is read from, the A page's index
 # in the A list and (A items) "this wave dequantizes its quarter of the V".
@@ -400,6 +405,13 @@ _HASH_MUL = (-1640531535, -2048144777)
 # scope -0.06%).
 PREFETCH_TILES = 32
 _PREFETCH_SCOPE = 8
+# At tile_rows 8 it also prefetches the query rows of the tile
+# PREFETCH_TILES ahead, as non-speculative L2 prefetches to SE scope (cache
+# policy 9: SCOPE SE, TH 1 = RT non-speculative for an L2 prefetch, CDNA5 ISA
+# guide 4.1.1): the addresses are valid rows of the query. x1.001 on the M3.1
+# chunks, x1.004 on the quick cases (paired A/B, both orders); 64 tiles ahead
+# the same within noise.
+_QUERY_PREFETCH_POLICY = 9
 
 # Sorting network for the 8 rows' keys (Batcher's odd-even merge, 19
 # compare-exchanges, uniform values: SALU min/max).
@@ -1020,6 +1032,30 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 fx.as_ir_value(fx.to_llvm_ptr(p_ptr)),
                 cache_policy=_attr(f"{_PREFETCH_SCOPE} : i32"),
             )
+        if const_expr(rpw == 2):
+            # And its query rows: 2 128-B lines a (row, head), 256 a tile, 2 a
+            # thread (past the last row: row 0's). Only at tile_rows 8: the
+            # lines cover 8 rows.
+            query_pf = fx.recast_iter(fx.BFloat16, query)
+            for k in range_constexpr(2):
+                qline = tid + k * THREADS
+                q_r = qline // (2 * 16)
+                q_h = (qline // 2) % 16
+                q_row = (tile + PREFETCH_TILES) * tq + q_r
+                q_seq = (q_row < rows).select(q_row * kv_heads + kvh, kvh)
+                fx.rocdl.global_prefetch(
+                    fx.as_ir_value(
+                        fx.to_llvm_ptr(
+                            fx.add_offset(
+                                query_pf,
+                                fx.Int64(q_seq) * sq_row
+                                + q_h * sq_head
+                                + (qline % 2) * 64,
+                            )
+                        )
+                    ),
+                    cache_policy=_attr(f"{_QUERY_PREFETCH_POLICY} : i32"),
+                )
         e_bound = fx.max(fx.Int32(0), fx.min(fx.Int32(PAGE), e_ctx - e_slot * PAGE))
         e_live = e_live & (e_page >= 0) & (e_page < pages)
         e_bound = e_live.select(e_bound, fx.Int32(0))
@@ -1719,24 +1755,45 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 p, total = redo(ref)
             return ref, l, acc, p, total
 
-        def v_tile(v_raw, b, lane_zero, place=None):
-            """PV A operand of dims 16 b..: V^T dequantized by the selector WMMA.
-            At tile_rows 8, in share_v (``place`` "share") and in phase B's
-            single-row bodies ("single"), its result alternates between two
-            destinations (``_dq_dest``); in the latter its FP16 result also
-            alternates between two staging buffers (``_dq_stage``)."""
-            sel_scale = fx.Int64(_E4M3_ONE << (8 * b)) | lane_zero
+        def v_scale(b, lane_zero):
+            """The selector's scale operand for dims block ``b`` (``lane_zero``
+            keeps it in VGPRs)."""
+            return fx.Int64(_E4M3_ONE << (8 * b)) | lane_zero
+
+        def v_select(v_raw, b, sel_scale, place=None):
+            """The selector WMMA of dims block ``b`` (V^T dims 16 b.. in F32)
+            with scale operand ``sel_scale`` (``v_scale``); at tile_rows 8, in
+            share_v (``place`` "share") and in phase B's single-row bodies
+            ("single"), at one of two destinations (``_dq_dest``)."""
             a32 = fx.Vector.from_elements(
                 [v_raw[0][0][e] for e in range_constexpr(8)]
                 + [v_raw[1][0][e] for e in range_constexpr(8)],
                 dtype=fx.Int32,
             )
             w = _wmma_scale16_32x16(a32, selector, v_raw[2], sel_scale)
-            if const_expr(place is not None and rpw == 2):
+            if const_expr(place in ("share", "single") and rpw == 2):
                 w = _dq_dest(w, b)
-            v = w.to(fx.Float16)
+            return w
+
+        def v_tile(v_raw, b, lane_zero, place=None):
+            """PV A operand of dims 16 b..: V^T dequantized by the selector WMMA
+            (``v_select``). In phase B's single-row bodies ("single") at
+            tile_rows 8 its FP16 result alternates between two staging buffers
+            (``_dq_stage``).
+            Phase B's paired body ("pair") keeps one destination (16 more
+            VGPRs there spill) and alternates only the staging, its even
+            blocks at _DQ_STAGE: the allocator converts the odd ones in place,
+            into the destination, so WMMA b + 1 waited for block b's two PV
+            WMMAs to read it; with an even block staged apart it issues right
+            after the block's converts (B v_nop 41 -> 29, A walk renamed within
+            its segments). The paired body is WMMA-bound (one selector and two
+            PV WMMAs a block): x1.001 on the quick cases (paired A/B). Register
+            placement only: bit-exact."""
+            v = v_select(v_raw, b, v_scale(b, lane_zero), place).to(fx.Float16)
             if const_expr(place == "single" and rpw == 2):
                 v = _dq_stage(v, b)
+            if const_expr(place == "pair" and rpw == 2):
+                v = _dq_stage(v, b, pinned=0)
             return v
 
         def tail_mask(raw, bound, quarter):
@@ -1776,7 +1833,23 @@ def compile_pa_sparse_prefill_nvfp4_v3(
         def share_v(frame, k, v_raw=None):
             """Dequantize quarter ``warp`` of the V of the A page in the ring
             frame at ``frame`` into the shared V (the operands ``v_tile`` gives
-            each wave in the private walk)."""
+            each wave in the private walk).
+            At tile_rows 8 the order is fixed: block b + 1's selector WMMA
+            issues before block b's FP16 converts, and each group of
+            _SHARE_GROUPS blocks is stored right after its last block's
+            converts, while the next block's WMMA is in flight; the WMMA after
+            that one issues after the stores. A store group waits for the WMMA
+            in flight (thread trace: it issues once that WMMA has written its
+            result). LLVM issued one group right behind a WMMA it had just
+            issued, and the next block's converts after the stores, with no
+            WMMA left in flight; here a group waits only for the rest of a
+            WMMA issued 8 converts earlier, and the next block's converts
+            co-execute under the WMMA issued after the stores. The scheduling
+            barriers keep the WMMA ahead of the group's last converts and the
+            next one behind its stores (without them LLVM restores its order).
+            x1.001 on the quick cases (paired A/B); 3 + 3 + 2 the same, groups
+            of 4 + 4 or 2 + 3 + 3 re-allocate the kernel (+160-180
+            instructions). Instruction order only: bit-exact."""
             if const_expr(dbg == 1):
                 # Debug: no attention math, the shared V included.
                 return
@@ -1784,8 +1857,8 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 v_raw = v_quarter(frame)
             lane_zero = fx.Int64((lane + k) >> 31)
             dst = lay["vbuf"] + warp * V_QUARTER + lane * 16
-            for b in range_constexpr(8):
-                words = v_tile(v_raw, b, lane_zero, "share").bitcast(fx.Int32)
+
+            def store(b, words):
                 for j in range_constexpr(2):
                     lds_store(
                         dst + b * 1024 + j * 512,
@@ -1795,6 +1868,36 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                         ),
                         fx.Int32,
                     )
+
+            if const_expr(rpw != 2):
+                for b in range_constexpr(8):
+                    store(b, v_tile(v_raw, b, lane_zero, "share").bitcast(fx.Int32))
+                return
+            # Each group's first block, by its end (one past its last block).
+            firsts = {
+                sum(_SHARE_GROUPS[: g + 1]): sum(_SHARE_GROUPS[:g])
+                for g in range_constexpr(len(_SHARE_GROUPS))
+            }
+            ws = [v_select(v_raw, 0, v_scale(0, lane_zero), "share")]
+            scale = v_scale(1, lane_zero)
+            words = []
+            for b in range_constexpr(8):
+                if const_expr(b + 1 < 8):
+                    ws.append(v_select(v_raw, b + 1, scale, "share"))
+                    if const_expr(b + 2 < 8):
+                        scale = v_scale(b + 2, lane_zero)
+                    if const_expr(b + 1 in firsts):
+                        # WMMA b + 1 stays ahead of block b's converts (no
+                        # FlyDSL API places a single instruction; a full
+                        # scheduling barrier does).
+                        fx.rocdl.sched_barrier(0)
+                words.append(ws[b].to(fx.Float16).bitcast(fx.Int32))
+                if const_expr(b + 1 in firsts):
+                    for i in range_constexpr(firsts[b + 1], b + 1):
+                        store(i, words[i])
+                    if const_expr(b + 1 < 8):
+                        # WMMA b + 2 stays behind the group's stores.
+                        fx.rocdl.sched_barrier(0)
 
         def pv_pair(vts, vq, ps, accs):
             """PV of a paired step from the shared V at ``vq`` (``vts``: its
@@ -1910,9 +2013,8 @@ def compile_pa_sparse_prefill_nvfp4_v3(
                 accs = pv_pair(vts, v_src[1], ps, accs)
             for b in range_constexpr(0 if pair else 8):
                 if const_expr(v_src[0] == "private"):
-                    # A paired body keeps one destination and one staging
-                    # buffer (see _dq_dest).
-                    place = "single" if len(ts) == 1 else None
+                    # A paired body keeps one destination (see _dq_dest).
+                    place = "single" if len(ts) == 1 else "pair"
                     vt = v_tile(v_raw, b, v_src[3], place)
                 else:
                     # Block b + V_AHEAD loads while block b's PV runs.
