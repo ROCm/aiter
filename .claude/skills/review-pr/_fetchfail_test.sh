@@ -56,5 +56,18 @@ _run "$T/bin"
 _want "check gh auth/token" "a non-quota failure lost its generic cause"
 _deny "quota for this bot is spent" "" "a non-quota failure was mislabelled a quota"
 
+# 4) A fetch that SUCCEEDED must not be reported as a failure because its log carries binary
+# bytes. A PR with binary artifacts (OPUS .co blobs) puts NULs in the tee'd fetch output, and
+# the WORK extraction below runs grep on that log: without -a, grep answers "binary file
+# matches" instead of the match, W comes back empty, and a healthy fetch is reported as
+# "fetch produced no WORK dir" -- hit live on #8283/#7979/#7983 (2026-12-04), each failing
+# the same way on every retry.
+mkdir -p "$T/work/review-pr-bin123"
+printf '#!/usr/bin/env bash\nhead -c 64 /dev/zero\necho "WORK=%s/work/review-pr-bin123"\nexit 0\n' "$T" > "$T/skill/fetch.sh"
+_run "$T/bin"
+[ "$rc" -eq 0 ] || { echo "  ❌ a fetch that printed WORK= in a binary log was reported as a failure"; fails=1; }
+_want "WORK=$T/work/review-pr-bin123" "the WORK dir out of a binary log was not extracted"
+_deny "produced no WORK dir" "" "a successful fetch was misreported as no WORK dir"
+
 rm -rf "$T"
 [ "$fails" -eq 0 ] && echo "ok" || echo "FAILED"
