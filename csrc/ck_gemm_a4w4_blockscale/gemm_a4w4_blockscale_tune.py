@@ -128,9 +128,11 @@ def generate_data(m, n, k, seed, device="cuda", dtype=dtypes.bf16):
 
 def preshuffle_candidates(M, N, K, backends, split_k):
     """Reuse the FlyDSL catalog; sweep Triton tiles/splits with replayable names."""
-    if M < 32 or N % 16 or K % 256:
+    if N % 16 or K % 256:
         return []
     names = []
+    # The FlyDSL kernels take any M (ragged M tiles); the Triton sweep stays at
+    # M >= 32, where it was qualified.
     if "flydsl" in backends:
         from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
             candidates_for,
@@ -151,7 +153,7 @@ def preshuffle_candidates(M, N, K, backends, split_k):
             )
             if split_k or ki.split_k == 1
         )
-    if "triton" in backends:
+    if "triton" in backends and M >= 32:
         from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import _get_config
 
         config, _ = _get_config(M, N, K // 2, shuffle=True)

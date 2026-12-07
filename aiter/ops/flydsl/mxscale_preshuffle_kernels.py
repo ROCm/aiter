@@ -243,10 +243,15 @@ def flydsl_mxscale_preshuffle_gemm(
     prefetch: bool | int = False,
     b_nt: bool = False,
     l2_reduce: bool | None = None,
+    launch_record: list | None = None,
 ) -> torch.Tensor:
     """Run the gfx950 MXFP4/6/8 preshuffle GEMM. a8w8 = a_dtype="fp8", b_dtype="fp8".
 
     A is [M, K]; N is taken from Out ([M, N]); K from A. Returns Out.
+
+    ``launch_record``: a list that receives the launch handle when this call
+    is a single launch whose kernel does not depend on M (no split-K, no
+    16-row tile); ``launch_recorded`` repeats that launch for another M.
     """
     from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
         SCALE_BLOCKS_A,
@@ -423,8 +428,11 @@ def flydsl_mxscale_preshuffle_gemm(
 
     if split_k == 1:
         constexprs = (*spec, False, *pf_tail)
+        launcher = _gemm_launcher.lazy(constexprs)
+        if launch_record is not None and int(tile_m) != 16 and not pf_tail:
+            launch_record.append(launcher)
         _run_compiled(
-            _gemm_launcher.lazy(constexprs),
+            launcher,
             out_ptr,
             a_ptr,
             b_ptr,
@@ -513,6 +521,27 @@ def flydsl_mxscale_preshuffle_gemm(
 
 
 _HEURISTIC_MIN_TILE_N = 32
+
+
+def launch_recorded(launcher, A, B, a_scale, b_scale, Out, M: int, N: int) -> None:
+    """Repeat the launch ``flydsl_mxscale_preshuffle_gemm`` put in a
+    ``launch_record``, for operands the caller has checked as that call checks
+    them: same N, K, dtypes, scale blocks and layouts, any M, on the current
+    device (the launch goes to its current stream)."""
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    _run_compiled(
+        launcher,
+        ptr_arg(Out),
+        ptr_arg(A),
+        ptr_arg(B),
+        ptr_arg(a_scale),
+        ptr_arg(b_scale),
+        M,
+        N,
+        current_stream_arg(A.device),
+        specialization_key=A.device,
+    )
 
 
 @functools.lru_cache(maxsize=1024)

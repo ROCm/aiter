@@ -3,6 +3,7 @@
 
 import functools
 import importlib.util
+import os
 import re
 
 import pandas as pd
@@ -346,12 +347,70 @@ def gemm_a4w4_fake(
     return torch.empty((*A.shape[:-1], n), dtype=dtype, device=A.device)
 
 
+# (kernelName, N, K // 2, output dtype, device) -> (launch_recorded, launch
+# handle) of the FlyDSL calls _gemm_a4w4_preshuffle has served: a small-M GEMM
+# is host bound, so a call like one of them skips the name parsing, the
+# shape-fit checks and the wrapper.
+_A4W4_FLYDSL_LAUNCHES: dict = {}
+
+
+def _a4w4_flydsl_relaunch(known, A, B, A_scale, B_scale, out, m, n) -> bool:
+    """Launch a call like one the FlyDSL branch of ``_gemm_a4w4_preshuffle``
+    has served (same kernel, N, K, output dtype and device) and return True;
+    False when the call needs the checked path. Repeats that path's checks of
+    the operands; the kernel's own (N, K, tile) checks hold for any M."""
+    k_half = A.shape[-1]
+    scale_cols = k_half // 16
+    device = A.device
+    if (
+        m < 1
+        or B.dim() != 2
+        or B.shape[1] != k_half
+        or A_scale.dim() != 2
+        or B_scale.dim() != 2
+        or A_scale.shape[1] != scale_cols
+        or B_scale.shape[1] != scale_cols
+        or A_scale.shape[0] < (m + 255) // 256 * 256
+        or B_scale.shape[0] < (n + 255) // 256 * 256
+        or out.dim() != 2
+        or out.shape[0] < m
+        or out.shape[1] != n
+        or not (
+            A.is_contiguous()
+            and B.is_contiguous()
+            and A_scale.is_contiguous()
+            and B_scale.is_contiguous()
+            and out.is_contiguous()
+        )
+        or A.element_size() != 1
+        or B.element_size() != 1
+        or A_scale.element_size() != 1
+        or B_scale.element_size() != 1
+        or B.device != device
+        or A_scale.device != device
+        or B_scale.device != device
+        or out.device != device
+        or torch.cuda.current_device() != device.index
+    ):
+        return False
+    known[0](known[1], A, B, A_scale, B_scale, out, m, n)
+    return True
+
+
 def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
     """CSV/tuner adapter for gfx950 MXFP4 with default shuffled 1x32 scales.
 
     Only views change; no quantization or layout conversion. None means the
     call is unsupported. Compilation and kernel errors propagate.
     """
+    known = _A4W4_FLYDSL_LAUNCHES.get(
+        (kernel_name, B.shape[0], A.shape[-1], out.dtype, A.device)
+    )
+    if known is not None:
+        m, n = A.numel() // A.shape[-1], B.shape[0]
+        if _a4w4_flydsl_relaunch(known, A, B, A_scale, B_scale, out, m, n):
+            result = out if out.shape[0] == m else out[:m]
+            return result if A.dim() == 2 else result.view(*A.shape[:-1], n)
     name = str(kernel_name)
     if name.startswith("triton_"):
         params = dict(_parse_triton_a4w4_kernel(name))
@@ -377,8 +436,10 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
     else:
         return None
     m, n, k = A.numel() // A.shape[-1], B.shape[0], A.shape[-1] * 2
+    # Triton stays at M >= 32, where it was qualified; the FlyDSL kernels take
+    # any M (ragged M tiles, scales padded to whole 256-row groups).
     if not (
-        m >= 32
+        m >= (32 if name.startswith("triton_") else 1)
         and n % 16 == 0
         and k % 256 == 0
         and out.dtype == output_dtype
@@ -421,9 +482,13 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
             b_scale_layout="mfma_tile",
         ):
             return None
-        from .flydsl.mxscale_preshuffle_kernels import flydsl_mxscale_preshuffle_gemm
+        from .flydsl.mxscale_preshuffle_kernels import (
+            flydsl_mxscale_preshuffle_gemm,
+            launch_recorded,
+        )
 
         params.pop("out_dtype")
+        record: list = []
         flydsl_mxscale_preshuffle_gemm(
             A2,
             B2,
@@ -435,7 +500,14 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
             b_scale_block="1x32",
             a_scale_layout="mfma_tile",
             b_scale_layout="mfma_tile",
+            launch_record=record,
         )
+        # An AOT replay stands in for any arch: it keeps nothing.
+        if record and os.environ.get("AITER_AOT_REPLAY") != "1":
+            _A4W4_FLYDSL_LAUNCHES[kernel_name, n, k // 2, out.dtype, A.device] = (
+                launch_recorded,
+                record[0],
+            )
     return out[:m].view(*A.shape[:-1], n)
 
 
