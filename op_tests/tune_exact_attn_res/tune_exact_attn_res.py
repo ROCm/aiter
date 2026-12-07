@@ -2044,7 +2044,10 @@ def rank_main(rank, args, init_method):
     )
     sys.path.insert(0, TREE)
     sys.path.insert(0, HERE)
-    sys.path.insert(0, "/home/mvedenev/sglang/python")
+    # the production baseline imports sglang's attn_res_hip: point SGLANG_PYTHON at an
+    # sglang checkout's python/ directory when sglang is not installed
+    if os.environ.get("SGLANG_PYTHON"):
+        sys.path.insert(0, os.environ["SGLANG_PYTHON"])
     import torch
     import torch.distributed as dist
 
