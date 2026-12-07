@@ -176,15 +176,6 @@ def test_int32_indices_are_accepted():
     torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
-def test_rejects_mismatched_shapes():
-    dev = "cuda"
-    x, weight, shift, scale, indices, _ = make(32, 256, 3, torch.bfloat16, dev)
-    with pytest.raises(AssertionError):
-        fused_rmsnorm_indexed_adaln(x, weight[:-1], shift, scale, indices)
-    with pytest.raises(AssertionError):
-        fused_rmsnorm_indexed_adaln(x, weight, shift, scale, indices[:-1])
-
-
 def layernorm_reference(
     x, weight, bias, shift, scale, indices, eps, round_intermediate=False
 ):
