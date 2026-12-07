@@ -166,8 +166,32 @@ def flydsl_moe_router_topk_supported(
     )
 
 
-@functools.lru_cache(maxsize=256)
+# Whether this process asked for the warm-up of these kernels (or needs none).
+_warmed_up = False
+
+
+def _warm_up() -> None:
+    """No build prebuilds these kernels, and they have no AOT cache: the first
+    launch of a process runs the replay of the tuned table's fused rows into
+    FlyDSL's cache (``aiter.aot.flydsl.moe_router_topk``,
+    ``sources.WARM_UP_MODULES``), so each launcher then only traces. Not
+    settled under ``COMPILE_ONLY``: a later launch asks."""
+    global _warmed_up
+    from .aot_warm_up import warm_up_module
+
+    _warmed_up = warm_up_module("moe_router_topk") is not None
+
+
 def _router_launcher(**kwargs):
+    """The launcher of a key (``_build_router_launcher``), after this process's
+    warm-up."""
+    if not _warmed_up:
+        _warm_up()
+    return _build_router_launcher(**kwargs)
+
+
+@functools.lru_cache(maxsize=256)
+def _build_router_launcher(**kwargs):
     from aiter.ops.flydsl.kernels.moe_router_topk_gfx1250 import (
         build_moe_router_topk_module,
     )

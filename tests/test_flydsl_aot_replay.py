@@ -1311,6 +1311,7 @@ def warm_up_env(tmp_path, monkeypatch):
     tables = SimpleNamespace(
         AITER_CONFIG_CONV3D_BF16_FILE=str(table),
         AITER_CONFIG_GDN_K5_OPT_FILE=str(tmp_path / "no table"),
+        AITER_CONFIG_MOE_ROUTER_TOPK_FILE=str(tmp_path / "no table"),
     )
     monkeypatch.setattr(core, "AITER_CONFIGS", tables)
     monkeypatch.setattr(aot_cache, "_target_arch", lambda: "gfx950")
@@ -1786,6 +1787,7 @@ def test_warm_up_all_says_what_each_module_came_to(warm_up_env, monkeypatch, cap
     outcomes = aot_warm_up.warm_up_all()
     assert list(outcomes) == list(WARM_UP_MODULES)
     assert outcomes.pop("chunk_gdn_h") == aot_warm_up.NO_JOB  # no table here
+    assert outcomes.pop("moe_router_topk") == aot_warm_up.NO_JOB
     assert set(outcomes.values()) == {aot_warm_up.WARMED_UP}
     assert aot_warm_up.warm_up_all(["conv"]) == {"conv": aot_warm_up.WARMED_UP}
 

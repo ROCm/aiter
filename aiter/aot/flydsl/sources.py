@@ -574,4 +574,11 @@ WARM_UP_MODULES = {
         "archs": ("gfx950",),
     },
     "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
+    # The tuned router table's fused rows (``moe_front_gfx1250``), into
+    # FlyDSL's cache: the router top-k has no AOT cache.
+    "moe_router_topk": {
+        "caches": (),
+        "jit": True,
+        "table": "AITER_CONFIG_MOE_ROUTER_TOPK_FILE",
+    },
 }
