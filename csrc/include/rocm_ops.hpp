@@ -132,6 +132,14 @@ namespace py = pybind11;
           py::arg("out"),                                \
           py::arg("input"),                              \
           py::arg("scale"));                             \
+    m.def("silu_and_mul_mxfp8",                          \
+          &aiter::silu_and_mul_mxfp8,                    \
+          "silu_and_mul with a group-32 MXFP8 output "   \
+          "(E4M3 codes, E8M0 scales). gfx950 only.",     \
+          py::arg("out"),                                \
+          py::arg("input"),                              \
+          py::arg("scale"),                              \
+          py::arg("limit") = 0.0f);                      \
     m.def("silu_and_mul_quant",                          \
           &aiter::silu_and_mul_quant,                    \
           "Fused silu_and_mul with per-group "           \
@@ -182,7 +190,8 @@ namespace py = pybind11;
     m.def("add_", &aiter_add_, "apply for add_ with transpose and broadcast."); \
     m.def("mul_", &aiter_mul_, "apply for mul_ with transpose and broadcast."); \
     m.def("sub_", &aiter_sub_, "apply for sub_ with transpose and broadcast."); \
-    m.def("div_", &aiter_div_, "apply for div_ with transpose and broadcast.");
+    m.def("div_", &aiter_div_, "apply for div_ with transpose and broadcast."); \
+    m.def("binary_host_scalar", &binary_host_scalar, "apply add / sub / mul with a host scalar.");
 #define AITER_UNARY_PYBIND                                                        \
     AITER_SET_STREAM_PYBIND;                                                      \
     m.def(                                                                        \
@@ -756,6 +765,13 @@ namespace py = pybind11;
           &aiter::lamportAllReduce,                                                  \
           py::arg("_fa"),                                                            \
           py::arg("inp"),                                                            \
+          py::arg("out"),                                                            \
+          py::arg("kernel"));                                                        \
+    m.def("lamportAllReduceAdd",                                                     \
+          &aiter::lamportAllReduceAdd,                                               \
+          py::arg("_fa"),                                                            \
+          py::arg("inp"),                                                            \
+          py::arg("other"),                                                          \
           py::arg("out"),                                                            \
           py::arg("kernel"));                                                        \
     m.def("register_input_buffer",                                                   \
@@ -2407,7 +2423,17 @@ namespace py = pybind11;
           py::arg("kv_nope"),                        \
           py::arg("kv_aux"),                         \
           py::arg("cos_cache") = std::nullopt,       \
-          py::arg("sin_cache") = std::nullopt);
+          py::arg("sin_cache") = std::nullopt);      \
+    m.def("mla_nvfp4_prefill_update_cache",          \
+          &aiter::mla_nvfp4_prefill_update_cache,    \
+          py::arg("k_nope"),                         \
+          py::arg("k_rope"),                         \
+          py::arg("gather"),                         \
+          py::arg("page_ids"),                       \
+          py::arg("tile_ids"),                       \
+          py::arg("valid_tokens"),                   \
+          py::arg("kv_nope"),                        \
+          py::arg("kv_aux"));
 
 #define SMOOTHQUANT_PYBIND                      \
     m.def("smoothquant_fwd", &smoothquant_fwd); \
@@ -2747,6 +2773,9 @@ namespace py = pybind11;
           &topk_plain_reads_pitch,                \
           py::arg("numRows"),                     \
           py::arg("width"),                       \
+          py::arg("k"));                          \
+    m.def("topk_plain_merge_workspace_size",      \
+          &topk_plain_merge_workspace_size,       \
           py::arg("k"));
 
 #define RMSNORM_QUANT_PYBIND                 \
@@ -3210,3 +3239,13 @@ namespace py = pybind11;
           py::arg("decode_gate")               = py::none(),                                  \
           py::arg("decode_slot_mapping")       = py::none(),                                  \
           py::arg("decode_positions")          = py::none());
+
+#define FUSED_INDEXED_GATED_RESIDUAL_PYBIND        \
+    m.def("fused_indexed_gated_residual_hip",      \
+          &fused_indexed_gated_residual,           \
+          py::arg("residual"),                     \
+          py::arg("x"),                            \
+          py::arg("gate"),                         \
+          py::arg("indices"),                      \
+          py::arg("out"),                          \
+          py::arg("round_intermediate"));
