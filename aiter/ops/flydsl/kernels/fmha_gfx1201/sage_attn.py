@@ -481,7 +481,7 @@ def build_sage_attn_module(
                 item, row, chunk = k_item_coords(batch)
                 idx = crd2idx((row, chunk * (VEC_WIDTH // 4)), k_lds_layout)
 
-                def _store():
+                def _store(batch=batch, idx=idx):
                     for wi in range_constexpr(4):
                         fx.ptr_store(
                             Vec(vecs[batch])[wi],
@@ -519,7 +519,7 @@ def build_sage_attn_module(
             for batch in range_constexpr(V_BATCHES):
                 item, row, chunk = v_item_coords(batch)
 
-                def _store():
+                def _store(batch=batch, row=row, chunk=chunk):
                     if const_expr(V_TRANSPOSED):
                         # d row `row`, tokens chunk*16 .. +16: four dword stores.
                         idx_i32 = fx.Int32(row) * V_T_STRIDE_I32 + fx.Int32(chunk) * (
@@ -810,18 +810,14 @@ def build_sage_attn_module(
                     # running max in log2 units and l carries the 2^8 lift of
                     # P. Both lane halves hold the row's m and l; lanes 0-15
                     # store.
+                    m_final = fx.Float32(loop_results[rg * PER_RG])
+                    log2_l = fx.Float32(
+                        fx.rocdl.log(T.f32, fx.Float32(l_final).ir_value())
+                    )
+                    lse_val = (m_final + log2_l - c_lift) * c_ln2
+                    lse_idx = fx.Int32(scale_row_q * seq_len_v + q_rows[rg])
                     if klane == fx.Uint64(0):
-                        m_final = fx.Float32(loop_results[rg * PER_RG])
-                        log2_l = fx.Float32(
-                            fx.rocdl.log(T.f32, fx.Float32(l_final).ir_value())
-                        )
-                        lse_val = (m_final + log2_l - c_lift) * c_ln2
-                        buf_copy_store(
-                            lse_buf,
-                            fx.Int32(scale_row_q * seq_len_v + q_rows[rg]),
-                            lse_val,
-                            elem=fx.Float32,
-                        )
+                        buf_copy_store(lse_buf, lse_idx, lse_val, elem=fx.Float32)
 
     @flyc.jit
     def launch_sage_attn(

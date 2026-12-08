@@ -25,7 +25,7 @@ if arch_info.get_arch() != "gfx1201":
         "the FlyDSL Sage attention kernel is gfx1201 only", allow_module_level=True
     )
 
-from aiter.ops.flydsl.sage_attn_gfx1201 import (  # noqa: E402
+from aiter.ops.flydsl.sage_attn_gfx1201 import (
     flydsl_sage_attn_gfx1201,
     sage_v_transposed,
 )
@@ -195,13 +195,13 @@ def test_return_lse(batch, seq_q, seq_k, heads, kv_heads, head_dim, causal, layo
     q8, qs, k8, ks, v8, vs = sage_quant(
         q, k, v, FP8, torch.finfo(FP8).max, BLKQ=BLOCK_M, BLKK=BLOCK_N, layout=layout
     )
-    common = dict(
-        causal=causal,
-        block_m=BLOCK_M,
-        block_n=BLOCK_N,
-        v_transposed=True,
-        layout=layout,
-    )
+    common = {
+        "causal": causal,
+        "block_m": BLOCK_M,
+        "block_n": BLOCK_N,
+        "v_transposed": True,
+        "layout": layout,
+    }
     v_t = sage_v_transposed(v8, BLOCK_N, layout)
     out_plain = flydsl_sage_attn_gfx1201(q8, qs, k8, ks, v_t, vs, **common)
     out, lse = flydsl_sage_attn_gfx1201(
@@ -256,7 +256,7 @@ def test_bshd_v_path_matches_transposed():
     q8, qs, k8, ks, v8, vs = sage_quant(
         q, k, v, FP8, torch.finfo(FP8).max, BLKQ=BLOCK_M, BLKK=BLOCK_N, layout="bshd"
     )
-    common = dict(block_m=BLOCK_M, block_n=BLOCK_N)
+    common = {"block_m": BLOCK_M, "block_n": BLOCK_N}
     a = flydsl_sage_attn_gfx1201(q8, qs, k8, ks, v8, vs, **common)
     b = flydsl_sage_attn_gfx1201(
         q8, qs, k8, ks, sage_v_transposed(v8, BLOCK_N), vs, v_transposed=True, **common
