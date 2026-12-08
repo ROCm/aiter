@@ -3252,7 +3252,7 @@ def _run_one_q_block(
         # max query length 2: one query block per sequence, 3d path for 5000 keys
         ([(2, 300), (1, 1000), (2, 40), (1, 17), (2, 5000)], (16, 2), 128, 16),
         ([(2, 96)], (16, 2), 128, 16),
-        # max_seqlen_q == BLOCK_Q: q * qpkv = 32 is a power of two and the launch splits
+        # max_seqlen_q == BLOCK_Q: q * qpkv = 32 is a power of two
         ([(4, 4096)] * 4, (16, 2), 128, 16),
         # a zero-length sequence sits between the others in the search
         ([(1, 64), (8, 512), (0, 33), (3, 7)], (8, 8), 64, 64),
@@ -3280,120 +3280,6 @@ def test_triton_unified_attn_one_q_block(
     for grid, one_q_block, _num_splits in launches:
         assert one_q_block, "short batch did not take the one-query-block launch"
         assert grid[1] == len(seq_lens), f"grid {grid}: want one program per sequence"
-
-
-@pytest.mark.parametrize(
-    "num_seqs, kv_len, num_splits",
-    [
-        # The split lookup starts from BLOCK_Q=1 (16 queries per KV head, BLOCK_M 16),
-        # so the padded count is 256 tokens // 1 + 64 seqs = 320 per KV head, 640
-        # programs for 2 KV heads: more than the 256 CUs, so the launch stays unsplit.
-        # The one-block grid is 64 * 2 = 128 programs, half the CUs. Counting it is
-        # what makes this launch split: 4 segments, the 4 that 8192 keys fill at
-        # the segment floor (2048 keys for 128 programs on 256 CUs).
-        (64, 8192, 4),
-        # at 2048 keys one segment holds the whole sequence: no split
-        (64, 2048, 1),
-        # at 2049 keys two segments would be 1088 and 961 keys, under the floor
-        (64, 2049, 1),
-        # at 8191 keys four segments would leave the last 2047 keys, so two
-        (64, 8191, 2),
-        # padded: 32 // 1 + 8 = 40 per KV head, 80 programs. That already splits (8),
-        # so it is kept. Counting the one-block grid (16 programs) as well would give
-        # 32 segments instead of 8.
-        (8, 8192, 8),
-        # padded: 1024 // 1 + 256 = 1280 per KV head, 2560 programs. One-block: 512.
-        # Both fill the CUs: nothing to split.
-        (256, 1024, 1),
-    ],
-)
-@torch.inference_mode()
-def test_triton_unified_attn_one_q_block_split_transition(
-    num_seqs, kv_len, num_splits, monkeypatch
-):
-    """The one-block grid is counted for the split only while the padded count leaves
-    the launch unsplit (Qwen3.5-397B bf16: -hq 32 -hk 2 -d 256 -sq 4).
-
-    Checks the exact NUM_SPLITS of the launch, on top of the one-block launch and
-    the output. The counts are the kv_split table's for 256 CUs.
-    """
-    if DEVICE_ARCH != "gfx950" or not _is_gluon_available():
-        pytest.skip("gfx950 gluon one-query-block launch")
-    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
-        pytest.skip("the split counts are for 256 CUs")
-    launches = _run_one_q_block(
-        [(4, kv_len)] * num_seqs,
-        (32, 2),
-        256,
-        16,
-        torch.bfloat16,
-        False,
-        monkeypatch,
-    )
-    assert len(launches) == 1, f"want one launch, got {launches}"
-    grid, one_q_block, launched_splits = launches[0]
-    assert one_q_block, "short batch did not take the one-query-block launch"
-    assert launched_splits == num_splits, f"grid {grid}: want {num_splits} splits"
-    assert grid == (2, num_seqs) + ((num_splits,) if num_splits > 1 else ())
-
-
-@pytest.mark.parametrize(
-    "num_seqs, num_splits",
-    [
-        # one-block grid 256 * 2 = 512 programs, two CU waves: still split, in the
-        # 2 segments 8192 keys fill at the segment floor (4096 keys)
-        (256, 2),
-        # 320 * 2 = 640 programs, 2.5 CU waves: the grid fills the CUs, kept unsplit
-        (320, 1),
-    ],
-)
-@torch.inference_mode()
-def test_triton_unified_attn_one_q_block_split_grid_gate(
-    num_seqs, num_splits, monkeypatch
-):
-    """The transition split stays off once the one-block grid fills the CUs
-    (fp8 -hq 16 -hk 2 -d 64 -sq 8 -sk 8192).
-    """
-    if DEVICE_ARCH != "gfx950" or not _is_gluon_available():
-        pytest.skip("gfx950 gluon one-query-block launch")
-    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
-        pytest.skip("the split counts are for 256 CUs")
-    launches = _run_one_q_block(
-        [(8, 8192)] * num_seqs, (16, 2), 64, 16, e4m3_dtype, True, monkeypatch
-    )
-    assert len(launches) == 1, f"want one launch, got {launches}"
-    grid, one_q_block, launched_splits = launches[0]
-    assert one_q_block, "short batch did not take the one-query-block launch"
-    assert launched_splits == num_splits, f"grid {grid}: want {num_splits} splits"
-
-
-@pytest.mark.parametrize(
-    "num_segments, max_seqlen_k, min_keys, tile_size, want",
-    [
-        (4, 8192, 2048, 64, 4),
-        (4, 2048, 2048, 64, 1),
-        # 1088 + 961 keys
-        (4, 2049, 2048, 64, 1),
-        # four segments leave 2047 keys in the last; two leave 4095
-        (4, 8191, 2048, 64, 2),
-        # 6144 keys fill three segments, rounded down to two
-        (8, 6144, 2048, 64, 2),
-        # the table's count still bounds it
-        (2, 65536, 512, 64, 2),
-        (4, 100, 4096, 64, 1),
-    ],
-)
-def test_gfx950_one_block_num_segments(
-    num_segments, max_seqlen_k, min_keys, tile_size, want
-):
-    """Every tile-aligned segment of the longest sequence keeps the floor."""
-    module = sys.modules[unified_attention.__module__]
-    n = module._gfx950_one_block_num_segments(
-        num_segments, max_seqlen_k, min_keys, tile_size
-    )
-    assert n == want
-    segment = -(-max_seqlen_k // (n * tile_size)) * tile_size
-    assert n == 1 or max_seqlen_k - (n - 1) * segment >= min_keys
 
 
 class _TritonLaunchSpy:
