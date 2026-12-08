@@ -849,6 +849,12 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
         self.assertEqual(binding.key, ())
         self.assertEqual(binding.cache.name, "gemm_a16w16_gfx950")
 
+        # The workspace reduction has its own cache, one launcher per split_k.
+        reduce = kernel._split_k_reduce_launcher
+        self.assertEqual(reduce.aot_cache.name, "gemm_a16w16_splitk_reduce_gfx950")
+        self.assertIs(reduce.lazy(4), reduce.lazy(4))
+        self.assertIsNot(reduce.lazy(4), reduce.lazy(5))
+
     def test_catalog_safety_boundaries(self):
         from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950 as kernel
 

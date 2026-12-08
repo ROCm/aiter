@@ -13,7 +13,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.runtime.device import get_rocm_arch
 
 from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
-from aiter.ops.flydsl.aot_launch import bind_aot
+from aiter.ops.flydsl.aot_launch import aot_factory, bind_aot
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_gfx950_utils import (
@@ -1805,6 +1805,20 @@ def get_split_k_workspace(stream, device):
         )
 
 
+@aot_factory("gemm_a16w16_splitk_reduce_gfx950")
+@functools.cache
+def _split_k_reduce_launcher(split_k: int):
+    """The launcher that adds the BF16 partials of a workspace launch."""
+    from .gemm_a8w8_splitk_reduce_gfx1250 import compile_gemm_a8w8_splitk_reduce
+
+    return compile_gemm_a8w8_splitk_reduce(
+        split_k=split_k,
+        out_dtype_str="bf16",
+        partial_dtype_str="bf16",
+        unroll=1,
+    )
+
+
 def _dynamic_tensor_arg(tensor, leading_dim):
     tensor = tensor.detach()
     arg = flyc.from_dlpack(tensor).mark_layout_dynamic(leading_dim=leading_dim)
@@ -1987,18 +2001,11 @@ def gemm_a16w16(
         specialization_key=(_PARAM_ITEMS[id(param)], device),
     )
     if use_split_k_workspace:
-        from .gemm_a8w8_splitk_reduce_gfx1250 import (
-            compile_gemm_a8w8_splitk_reduce,
-        )
         from .tensor_shim import ptr_arg
 
+        # The device in the key: a JIT handle launches only on its device.
         _run_compiled(
-            compile_gemm_a8w8_splitk_reduce(
-                split_k=split_k,
-                out_dtype_str="bf16",
-                partial_dtype_str="bf16",
-                unroll=1,
-            ),
+            _split_k_reduce_launcher.lazy(split_k),
             ptr_arg(workspace),
             ptr_arg(out),
             m * n,
@@ -2006,5 +2013,6 @@ def gemm_a16w16(
             n,
             m * n * 2,
             fx.Stream(stream),
+            specialization_key=(device,),
         )
     return out
