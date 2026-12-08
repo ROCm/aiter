@@ -24,6 +24,10 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
 )
 from aiter.ops.flydsl.kernels.gfx1250_cluster import compute_mcast_masks_runtime
 from aiter.ops.flydsl.kernels.kernels_common import format_kernel_name
+from aiter.ops.flydsl.kernels.situ_e8m0_quant_gfx1250 import (
+    emit_situ_quant_pair_epilogue,
+    situ_consts,
+)
 from aiter.ops.flydsl.kernels.splitk_fused_epilogue_gfx1250 import (
     MAX_PARTIAL_VECTORS,
     UNROLL,
@@ -91,7 +95,19 @@ def launch_gemm_a8w8(
     quad_early: Constexpr[bool] = False,
     no_loop_cbar: Constexpr[bool] = False,
     rank0_splitk: Constexpr[bool] = False,
+    fuse_situ: Constexpr[bool] = False,
+    situ_beta: Constexpr[float] = 1.0,
+    situ_linear_beta: Constexpr[float] = 0.0,
+    situ_scale_transposed: Constexpr[bool] = True,
 ):
+    # fuse_situ: B is [gate; up] (each N // 2 rows) and the epilogue writes
+    # SiTUv2(gate) * up as per-1x128 E8M0 FP8 instead of the bf16 GEMM: arg_out
+    # carries the e4m3 [M, ldc] output (ldc = N // 2 at least), arg_scale_out
+    # the E8M0 scales ([N // 256, M] bytes when situ_scale_transposed, else
+    # [M, N // 256]) and arg_c the FP32 exchange scratch. Workgroups 2j / 2j + 1
+    # along grid.y compute gate / up columns [j * 128, j * 128 + 128) and finish
+    # them together (see emit_situ_quant_pair_epilogue). situ_linear_beta <= 0:
+    # no tanh on the up half.
     # i32_cm: runtime cluster_m; use_cluster is False only for a one-workgroup launch.
     # fused_splitk: the K splits of a tile are one cluster along grid.z and reduce
     # through arg_c (FP32 scratch) into arg_out, each split reducing a row stripe or,
@@ -166,6 +182,24 @@ def launch_gemm_a8w8(
             f"use_cluster={use_cluster}"
         )
     cluster_k = split_k if fused_splitk else 1
+    if fuse_situ and not (
+        mx128
+        and not batched
+        and not a_preshuffle
+        and not fuse_quant_out
+        and not rank0_splitk
+        and tile_n == 128
+        and use_cluster
+        and cluster_n % 2 == 0
+        and (split_k == 1 or (split_k == 2 and fused_splitk))
+        and tile_m % (2 * split_k) == 0
+    ):
+        raise ValueError(
+            "[FlyDSL gfx1250] fuse_situ needs a 2-D mxfp8_128 launch with tile_n "
+            "128, an even cluster_n, split_k 1 or 2 (fused in the cluster), and "
+            f"tile_m divisible by 2 * split_k; got tile {tile_m}x{tile_n}, cluster_n "
+            f"{cluster_n}, split_k {split_k}, fused_splitk {fused_splitk}"
+        )
     if rank0_splitk and not (fused_splitk and split_k > 1):
         raise ValueError("[FlyDSL gfx1250] rank0_splitk needs fused_splitk")
     if (
@@ -198,7 +232,7 @@ def launch_gemm_a8w8(
     n_acc = wmma_m_rep * wmma_n_rep
     num_waves = m_warp * n_warp
     block = num_waves * WAVE
-    if fused_splitk and not rank0_splitk:
+    if fused_splitk and not rank0_splitk and not fuse_situ:
         # Geometry of splitk_fused_epilogue_gfx1250 (see fused_splitk_ok).
         if block < 128:
             raise ValueError(
@@ -278,8 +312,9 @@ def launch_gemm_a8w8(
     SA_TDM_SHAPE = (tile_m, preload_ks) if preload else SA_SHAPE
     SB_TDM_SHAPE = (N_BLOCKS, preload_ks) if preload else SB_SHAPE
     out_elem = fx.Float16 if out_is_f16 else fx.BFloat16
-    out_cls = fx.Float32 if split_k > 1 else out_elem
-    c_bytes = 4 if split_k > 1 else 2
+    # fuse_situ stages and exchanges FP32 partials even without split-K.
+    out_cls = fx.Float32 if split_k > 1 or fuse_situ else out_elem
+    c_bytes = 4 if split_k > 1 or fuse_situ else 2
     C_PAD = c_pad if c_pad >= 0 else (8 if tile_n >= 128 else 0)
     C_LDS_ROW = tile_n + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128
@@ -319,6 +354,12 @@ def launch_gemm_a8w8(
         + ("_aspre" if a_scale_preshuffled else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
+        + (
+            f"_situq_b{situ_beta:g}_lb{situ_linear_beta:g}"
+            f"{'_st' if situ_scale_transposed else ''}"
+            if fuse_situ
+            else ""
+        )
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -387,7 +428,12 @@ def launch_gemm_a8w8(
         else:
             a_mask, b_mask = 0, 0
         blk_m = bid_x * tile_m
-        blk_n = bid_y * tile_n
+        if const_expr(fuse_situ):
+            # Gate tile j (bid_y 2j) and up tile j (bid_y 2j + 1): one cluster pair.
+            situ_q = bid_y % 2
+            blk_n = (bid_y // 2) * tile_n + situ_q * (i32_n // 2)
+        else:
+            blk_n = bid_y * tile_n
         blk_m64 = fx.Int64(blk_m)
         blk_n64 = fx.Int64(blk_n)
         mn_oob = i32_m - blk_m  # valid M rows (A / C, and mx128's per-row A-scale)
@@ -1191,9 +1237,17 @@ def launch_gemm_a8w8(
                         )
             return
         c_base_ptr = base_ptr + C_OFF
+        situ_part = None
+        if const_expr(fuse_situ):
+            # Part r = q * split_k + z of the pair finishes tile rows [r h, (r + 1) h).
+            situ_part = situ_q * split_k + (bid_z if const_expr(split_k > 1) else 0)
         for wm in range_constexpr(wmma_m_rep):
             row_rel = wmb + wm * 16 + lane16
-            if const_expr(fused_splitk):
+            if const_expr(fuse_situ):
+                # Rotate rows so this part's stripe is last (as fused split-K does).
+                situ_h = tile_m // (2 * split_k)
+                row_rel = (row_rel + tile_m - (situ_part + 1) * situ_h) % tile_m
+            elif const_expr(fused_splitk):
                 # Rotate rows so the locally reduced stripe is last.
                 row_rel = (
                     row_rel + tile_m - (bid_z + 1) * (tile_m // split_k)
@@ -1211,7 +1265,31 @@ def launch_gemm_a8w8(
             flush_addr = fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4
             flush_lds_store(flush_addr)
         workgroup_barrier(use_cluster=False)
-        if const_expr(fused_splitk):
+        if const_expr(fuse_situ):
+            emit_situ_quant_pair_epilogue(
+                tid=tid,
+                block=block,
+                tile_m=tile_m,
+                tile_n=tile_n,
+                lds_base_ptr=c_base_ptr,
+                c_lds_row=C_LDS_ROW,
+                partials=arg_c,
+                out=arg_out_k,
+                scale_out=arg_scale_out_k,
+                i32_m=i32_m,
+                ldo=i32_ldc,
+                groups=i32_n // 256,
+                blk_m=blk_m,
+                group_idx=bid_y // 2,
+                pair_flat=(bid_y // 2) * fx.grid_dim.x + bid_x,
+                split_k=split_k,
+                part=situ_part,
+                consts=situ_consts(
+                    situ_beta, situ_linear_beta if situ_linear_beta > 0 else None
+                ),
+                scale_transposed=situ_scale_transposed,
+            )
+        elif const_expr(fused_splitk):
             emit_fused_splitk_epilogue(
                 elem=out_elem,
                 tid=tid,
@@ -1346,7 +1424,7 @@ def launch_gemm_a8w8(
         stride_ascale_k,
         i32_lda,
         i32_ldc,
-        arg_scale_out if fuse_quant_out else arg_c,
+        arg_scale_out if fuse_quant_out or fuse_situ else arg_c,
         arg_out,
         i32_cm,
     ).launch(

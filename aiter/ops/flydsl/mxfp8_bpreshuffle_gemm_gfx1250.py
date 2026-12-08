@@ -1006,3 +1006,240 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         batch=batch,
         y_scale_out=y_scale_out,
     )
+
+
+SITU_QUANT_GROUP = 128
+
+
+def situ_quant_config(kernel_name: str) -> dict:
+    """The generic mxfp8_128 kernelName ``kernel_name`` as a fused gate_up +
+    SiTUv2 + per-1x128 quant launch (``run_gemm_a8w8_mxfp8_128_situ_quant_gfx1250``).
+
+    The fused epilogue pairs the gate and up tiles of one 128-column group in
+    one cluster, so the row must be a generic kernel with ``tile_n == 128``; an
+    odd ``cluster_n`` is doubled (a pair needs both tiles), and split-K always
+    runs fused in the cluster. Raises ValueError for a row it cannot serve.
+    """
+    if is_compute_wmma_kernel_name(kernel_name) or is_k128_sweep_kernel_name(
+        kernel_name
+    ):
+        raise ValueError(f"situ quant needs a generic mxfp8_128 kernel: {kernel_name}")
+    cfg = parse_wmma_kernel_name(kernel_name)
+    if cfg is None:
+        raise ValueError(f"unrecognised kernelName: {kernel_name!r}")
+    if cfg["tile_n"] != SITU_QUANT_GROUP or cfg["a_preshuffle"]:
+        raise ValueError(
+            f"situ quant needs tile_n {SITU_QUANT_GROUP} and a row-major A: {kernel_name}"
+        )
+    if cfg["cluster_n"] % 2:
+        cfg["cluster_n"] *= 2
+    cfg["fused_splitk"] = cfg["split_k"] > 1
+    # A pair is a cluster, which needs the loop barrier.
+    cfg["no_loop_cbar"] = False
+    if (
+        cfg["split_k"] not in (1, 2)
+        or cfg["tile_m"] % (2 * cfg["split_k"])
+        or cfg["cluster_m"] * cfg["cluster_n"] * cfg["split_k"] > 16
+    ):
+        raise ValueError(
+            f"situ quant needs split_k 1 or 2 dividing tile_m / 2 and a cluster "
+            f"of at most 16 workgroups: {kernel_name}"
+        )
+    return cfg
+
+
+def situ_quant_plain_kernel_name(kernel_name: str) -> str:
+    """The bf16 GEMM kernelName whose output the fused launch of ``kernel_name``
+    quantizes bit for bit: the same tile with its cluster_n doubled when odd
+    and split-K fused (the fused launch's K sums are those of this GEMM)."""
+    c = situ_quant_config(kernel_name)
+    return (
+        f"{WMMA_NAME_PREFIX}_t{c['tile_m']}x{c['tile_n']}x{c['tile_k']}"
+        f"_mw{c['m_warp']}_nw{c['n_warp']}_nb{c['num_buffers']}_sk{c['split_k']}"
+        f"_cm{c['cluster_m']}_cn{c['cluster_n']}"
+        + (f"_cp{c['c_pad']}" if c["c_pad"] >= 0 else "")
+        + ("_qe" if c["quad_early"] else "")
+        + ("_fsk" if c["fused_splitk"] else "")
+    )
+
+
+def run_situ_e8m0_quant_gfx1250(
+    x: Tensor,
+    beta: float,
+    linear_beta: float | None,
+    scale_transposed: bool = True,
+) -> tuple[Tensor, Tensor]:
+    """SiTUv2-and-mul + per-1x128 E8M0 FP8 quant of a bf16 ``[M, 2 d]`` x (gate,
+    up) as a standalone FlyDSL kernel; the bytes of ATOM's Triton
+    ``situ_and_mul_fp8_e8m0_quant``. Returns (e4m3 ``[M, d]``, ``(d // 128) * M``
+    E8M0 bytes, ``[d // 128, M]`` when ``scale_transposed`` else ``[M, d // 128]``)."""
+    import flydsl.expr as fx_mod
+
+    from .kernels.situ_e8m0_quant_gfx1250 import launch_situ_e8m0_quant
+    from .kernels.tensor_shim import _run_compiled as run_compiled
+    from .kernels.tensor_shim import ptr_arg
+
+    m, two_d = x.shape
+    d = two_d // 2
+    if x.dtype != torch.bfloat16 or not x.is_contiguous() or d % SITU_QUANT_GROUP:
+        raise ValueError("situ quant: x must be contiguous bf16 [M, 2 d], d % 128 == 0")
+    out = torch.empty((m, d), dtype=torch.float8_e4m3fn, device=x.device)
+    scale = torch.empty(
+        ((d // SITU_QUANT_GROUP) * m,), dtype=torch.uint8, device=x.device
+    )
+    lb = float(linear_beta) if linear_beta is not None else 0.0
+    if m:
+        run_compiled(
+            launch_situ_e8m0_quant,
+            ptr_arg(x),
+            ptr_arg(out),
+            ptr_arg(scale),
+            m,
+            d,
+            fx_mod.Stream(torch.cuda.current_stream(device=x.device)),
+            float(beta),
+            lb,
+            bool(scale_transposed),
+            specialization_key=(x.device, float(beta), lb, bool(scale_transposed)),
+        )
+    return out, scale
+
+
+def run_gemm_a8w8_mxfp8_128_situ_quant_gfx1250(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    out: Tensor,
+    out_scale: Tensor,
+    kernel_name: str,
+    *,
+    beta: float,
+    linear_beta: float | None,
+    scale_transposed: bool = True,
+) -> Tensor:
+    """gate_up GEMM, SiTUv2-and-mul and per-1x128 E8M0 FP8 quant in one launch.
+
+    XQ ``[M, K]`` e4m3 with x_scale ``(M, K // 128)`` E8M0 (column-major bytes,
+    as ``per_group_quant_hip(transpose_scale=True)`` writes them); WQ ``[N, K]``
+    e4m3, 16x16-preshuffled, rows ``[gate; up]``; w_scale ``(N // 128, K // 128)``
+    E8M0. Writes ``out`` e4m3 ``[M, N // 2]`` (unit column stride) and
+    ``out_scale``, ``(N // 256) * M`` E8M0 bytes: ``[N // 256, M]`` when
+    ``scale_transposed`` (the layout the next blockscale GEMM reads), else
+    ``[M, N // 256]``. The bytes equal those of ATOM's
+    ``situ_and_mul_fp8_e8m0_quant`` applied to the bf16 output of the same GEMM
+    configuration run without the fusion. Returns ``out``.
+    """
+    cfg = situ_quant_config(kernel_name)
+    if XQ.dim() != 2 or WQ.dim() != 2 or XQ.element_size() != 1:
+        raise RuntimeError("situ quant: A/B must be 2-D fp8")
+    M, K = XQ.shape
+    N = WQ.shape[0]
+    tile_m, tile_n, tile_k = cfg["tile_m"], cfg["tile_n"], cfg["tile_k"]
+    split_k, nb = cfg["split_k"], cfg["num_buffers"]
+    if WQ.shape[1] != K or K % BLOCK_K or N % (2 * SITU_QUANT_GROUP):
+        raise RuntimeError(
+            f"situ quant: K={K} must match and be a multiple of {BLOCK_K}, "
+            f"N={N} a multiple of {2 * SITU_QUANT_GROUP}"
+        )
+    pairs = N // (2 * tile_n)
+    if pairs % (cfg["cluster_n"] // 2):
+        raise RuntimeError(
+            f"situ quant: {pairs} gate/up tile pairs do not fill clusters of "
+            f"{cfg['cluster_n']} N tiles"
+        )
+    if K % (tile_k * split_k) or K // (tile_k * split_k) < nb:
+        raise RuntimeError(
+            f"situ quant: K={K} needs >= {nb} tiles of {tile_k} per split of {split_k}"
+        )
+    a_scale = _require_e8m0_scale(x_scale, (M, K // BLOCK_K), "x_scale")
+    b_scale = _require_e8m0_scale(w_scale, (N // _BLOCK_N, K // BLOCK_K), "w_scale")
+    if not (WQ.is_contiguous() and b_scale.is_contiguous() and XQ.stride(1) == 1):
+        raise RuntimeError("situ quant: WQ / w_scale must be dense, A rows contiguous")
+    groups = N // (2 * SITU_QUANT_GROUP)
+    if (
+        tuple(out.shape) != (M, N // 2)
+        or out.element_size() != 1
+        or out.stride(1) != 1
+        or out.stride(0) % 8
+        or out_scale.numel() != groups * M
+        or out_scale.element_size() != 1
+        or not out_scale.is_contiguous()
+    ):
+        raise RuntimeError(
+            f"situ quant: out must be 1-byte [{M}, {N // 2}] with 8-byte aligned rows "
+            f"and out_scale {groups * M} contiguous bytes"
+        )
+    cluster_m = resolve_cluster_m(M, tile_m, cfg["cluster_m"])
+    if cluster_m is None:
+        raise RuntimeError(f"situ quant: no cluster_m tiles M={M} with tile_m {tile_m}")
+    stride_ascale_k = a_scale.stride(1) if a_scale.stride(0) == 1 else M
+    parts = 2 * split_k
+    gx = (M + tile_m - 1) // tile_m
+    scratch = torch.empty(
+        (gx * pairs, parts, tile_m - tile_m // parts, tile_n),
+        dtype=torch.float32,
+        device=out.device,
+    )
+    _lazy_import()
+    stream = _fx.Stream(torch.cuda.current_stream(device=XQ.device))
+    lbeta = float(linear_beta) if linear_beta is not None else 0.0
+    if linear_beta is not None and lbeta <= 0:
+        raise ValueError(f"situ quant: linear_beta must be positive, got {linear_beta}")
+    specialization = (
+        tile_m,
+        tile_n,
+        tile_k,
+        cfg["m_warp"],
+        cfg["n_warp"],
+        0,  # out_is_f16
+        nb,
+        True,  # use_cluster: a pair is always a cluster
+        cfg["cluster_n"],
+        True,  # is_mxscale
+        BLOCK_K,
+        split_k,
+        cfg["fused_splitk"],
+        False,  # batched
+        0,  # preload_ks
+        False,  # a_preshuffle
+        False,  # a_scale_preshuffled
+        False,  # b_scale_32x32
+    )
+    situ = (True, float(beta), lbeta, bool(scale_transposed))
+    _run_compiled(
+        gemm_a8w8_launcher.lazy(),
+        _ptr_arg(scratch),
+        _ptr_arg(XQ),
+        _ptr_arg(WQ),
+        _ptr_arg(a_scale),
+        _ptr_arg(b_scale),
+        M,
+        stream,
+        N,
+        K,
+        stride_ascale_k,
+        XQ.stride(0),
+        out.stride(0),
+        _ptr_arg(out),
+        cluster_m,
+        *specialization[:15],
+        1,  # batch
+        *specialization[15:],
+        False,  # k_tail
+        _ptr_arg(out_scale),
+        False,  # fuse_quant_out
+        cfg["c_pad"],
+        cfg["quad_early"],
+        cfg["no_loop_cbar"],
+        False,  # rank0_splitk
+        *situ,
+        specialization_key=(
+            specialization,
+            cfg["c_pad"],
+            cfg["quad_early"],
+            cfg["no_loop_cbar"],
+            situ,
+        ),
+    )
+    return out
