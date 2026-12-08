@@ -39,7 +39,7 @@ def _logits(dist, rows, width, g):
     return x
 
 
-# one case a path: copy, one block (registers, LDS list), split rows, k-th ties, second chance, sorted rows
+# one case a path: copy, one block (registers, LDS list), split rows, radix dispatch, k-th ties, second chance, sorted rows
 @pytest.mark.parametrize(
     "dist,rows,width,next_n",
     [
@@ -47,6 +47,7 @@ def _logits(dist, rows, width, g):
         ("random", 300, 30000, 1),
         ("random", 16, 200000, 1),
         ("random", 14, 1 << 20, 7),
+        ("random", 80, 70000, 1),
         ("bf16", 8, 131072, 1),
         ("nan_inf", 8, 40000, 1),
         ("all_equal", 8, 40000, 1),

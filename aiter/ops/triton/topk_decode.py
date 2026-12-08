@@ -9,8 +9,13 @@ NUM_WARPS = 16
 CAP = 16384  # candidates a row's last block selects from in LDS
 OVF = 4 * CAP  # candidates a row stores past the blocks' own segments
 SAMPLES = 8192  # threshold sample of the longest rows (fewer for shorter rows)
+SCUT = (0, 262144, 262144)  # rows up to these lengths sample SAMPLES / 8, / 4, / 2
+SRUN = (1, 1, 1, 1)  # neighbours a sample position takes, per sample tier (runs fetch fewer lines)
 GMAX = 64  # blocks per row
 CH = 8192  # values a block loads at once
+SEGS = CAP // 2  # candidate slots of a row's blocks' own segments
+RADIX_ROWS = 64  # more rows of more than RADIX_WIDTH columns go to the radix kernel
+RADIX_WIDTH = 65536
 BLOCKS = 192  # blocks of a launch to aim at (rows x blocks per row)
 
 _scratch: dict = {}
@@ -39,6 +44,22 @@ def top_k_per_row_decode_gluon(
     rows, width = logits.shape
     assert width < 1 << 24
     if rows == 0:
+        return indices
+    if (
+        rows > RADIX_ROWS
+        and width > RADIX_WIDTH
+        and k == 2048
+        and indices.shape[1] == k
+        and indices.is_contiguous()
+        and (values is None or (values.shape[1] == k and values.is_contiguous()))
+    ):
+        # many long rows: the one-block radix kernel is faster (same output)
+        from aiter.ops.topk import top_k_per_row_decode
+
+        top_k_per_row_decode(
+            logits, next_n, seq_lens, indices, rows, logits.stride(0), 1, k,
+            stable=True, values=values,
+        )
         return indices
     grid0 = min(GMAX, max(1, BLOCKS // rows), triton.cdiv(width, CH))
     key = logits.device
@@ -76,8 +97,11 @@ def top_k_per_row_decode_gluon(
         CH=CH,
         CAP=CAP,
         S=SAMPLES,
+        SCUT=SCUT,
+        SRUN=SRUN,
         GMAX=GMAX,
         OVF=OVF,
+        SEGS=SEGS,
         VEC=4 if width % 4 == 0 and logits.stride(0) % 4 == 0 else 1,
         HAS_VALS=values is not indices,
         SHORT=width <= k,  # every row a copy: a small block, no LDS

@@ -6,7 +6,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.standard import _sum_combine
 
-from .topk_prefill import _hist_add, _pick
+from .topk_prefill import _chain, _hist_add, _pick, _wred, _wscan_ex
 
 LOG_NB = gl.constexpr(11)  # histogram bins: 2 ** LOG_NB, linear over a key range
 Z_SIGMA = gl.constexpr(
@@ -92,14 +92,55 @@ def _count_below(arr, x, N: gl.constexpr, STRICT: gl.constexpr):
 
 
 @gluon.jit
+def _prefix_packed(c, scr):
+    """Exclusive prefix sums of c (two packed 16-bit counts an entry) in index order: registers, one barrier."""
+    W: gl.constexpr = gl.num_warps()
+    ROWS: gl.constexpr = 32 * W
+    N: gl.constexpr = c.shape[0]
+    V: gl.constexpr = N // ROWS
+    LP: gl.constexpr = gl.BlockedLayout([1, V], [32, 1], [W, 1], [1, 0])
+    LV: gl.constexpr = gl.SliceLayout(1, LP)
+    WL: gl.constexpr = gl.BlockedLayout([1, W], [32, 1], [W, 1], [1, 0])
+    c2 = gl.convert_layout(gl.reshape(c, [ROWS, V]), LP, assert_trivial=True)
+    col = gl.arange(0, V, layout=gl.SliceLayout(0, LP))[None, :]
+    # the lane's running sum, a scan over the warp's lanes, then the warps' totals through LDS
+    run = gl.zeros_like(c2)
+    for i in gl.static_range(V - 1):
+        run += gl.where(col > i, gl.sum(gl.where(col == i, c2, 0), axis=1)[:, None], 0)
+    lex, wtot = _wscan_ex(gl.sum(c2, axis=1))
+    wid = gl.arange(0, ROWS, layout=LV) // 32
+    scr.scatter(wtot, wid, 0)
+    gl.barrier()
+    wcol = (
+        gl.zeros([ROWS, W], gl.int32, WL)
+        + gl.arange(0, W, layout=gl.SliceLayout(0, WL))[None, :]
+    )
+    cw = gl.reshape(scr.gather(gl.reshape(wcol, [ROWS * W]), 0), [ROWS, W])
+    myw = gl.convert_layout(wid, gl.SliceLayout(1, WL))
+    pre = gl.convert_layout(gl.sum(gl.where(wcol < myw[:, None], cw, 0), axis=1), LV)
+    ex2 = (pre + lex)[:, None] + run
+    return gl.convert_layout(gl.reshape(ex2, [N]), c.type.layout, assert_trivial=True)
+
+
+@gluon.jit
 def _emit(
-    k, valid, T, neq, ent, ob, out_row, val_row, K: gl.constexpr, HAS_VALS: gl.constexpr
+    k,
+    valid,
+    T,
+    neq,
+    ent,
+    ob,
+    out_row,
+    val_row,
+    scr,
+    K: gl.constexpr,
+    HAS_VALS: gl.constexpr,
 ):
     """Store entries above T and the first neq equal to T in index order: packed-count scan, LDS, wide stores."""
     gt = (valid & (k > T)).to(gl.int32)
     eq = (valid & (k == T)).to(gl.int32)
     c = gt | (eq << 16)
-    ex = gl.associative_scan(c, 0, _sum_combine) - c
+    ex = _prefix_packed(c, scr)
     eqb = ex >> 16
     o = (ex & 0xFFFF) + gl.minimum(eqb, neq)
     sel = ((gt != 0) | ((eq != 0) & (eqb < neq))) & (o < K)
@@ -117,18 +158,40 @@ def _emit(
 
 
 @gluon.jit
-def _sample_threshold(row, L, K: gl.constexpr, S: gl.constexpr, hist, sm):
-    """The m-th largest of S keys spread over the row (m: K's expected sample rank plus a margin), to 22 bits."""
+def _sample_threshold(
+    row, L, K: gl.constexpr, S: gl.constexpr, hist, sm, RUN: gl.constexpr = 1
+):
+    """The m-th largest of S keys spread over the row (m: K's expected sample rank plus a margin), to 22 bits.
+
+    RUN > 1 samples runs of RUN neighbours (a RUN-th of the lines fetched); L >= RUN.
+    """
     LS: gl.constexpr = gl.BlockedLayout(
         [S // (32 * gl.num_warps())], [32], [gl.num_warps()], [0]
     )
     si = gl.arange(0, S, layout=LS)
-    spos = ((si.to(gl.int64) * L) // S).to(gl.int32)
     lam = (K * S) / L.to(gl.float32)
     z = gl.where(lam < FEW_RANK, Z_SIGMA_FEW, Z_SIGMA)
     m = gl.minimum((lam + z * gl.sqrt(lam)).to(gl.int32) + 2, S)
-    sk = _key(gl.amd.gfx1250.buffer_load(row, spos))
-    T, _t = _kth(sk, si < S, m, (L * 0).to(gl.uint32), hist, sm, 2)
+    if RUN > 1 and S // RUN >= 32 * gl.num_warps():
+        NG: gl.constexpr = S // RUN
+        LR: gl.constexpr = gl.BlockedLayout(
+            [NG // (32 * gl.num_warps()), RUN], [32, 1], [gl.num_warps(), 1], [1, 0]
+        )
+        gi = gl.arange(0, NG, layout=gl.SliceLayout(1, LR))
+        # a run's start, clamped so the whole run is inside the row
+        g0 = gl.maximum(
+            gl.minimum(((gi.to(gl.int64) * L) // NG).to(gl.int32), L - RUN), 0
+        )
+        rp = g0[:, None] + gl.arange(0, RUN, layout=gl.SliceLayout(0, LR))[None, :]
+        xs2 = gl.amd.gfx1250.buffer_load(row, rp, mask=rp < L, other=0.0)
+        sk = _key(gl.convert_layout(gl.reshape(xs2, [S]), LS, assert_trivial=True))
+    else:
+        spos = ((si.to(gl.int64) * L) // S).to(gl.int32)
+        sk = _key(gl.amd.gfx1250.buffer_load(row, spos))
+    # bins over the whole key range: no max reduction
+    T, _t = _select(
+        sk, si < S, m, (L * 0).to(gl.uint32), ~(L * 0).to(gl.uint32), hist, sm, 2
+    )
     return T
 
 
@@ -153,7 +216,7 @@ def _select_list(
     e = lst.slice(0, N).load(LN)
     kc = _key(e.to(gl.uint32).to(gl.float32, bitcast=True))
     TS, need = _kth(kc, cv, K + 0 * n, T + 1, hist, sm, 3)
-    _emit(kc, cv, TS, need, e, lst, out_row, val_row, K, HAS_VALS)
+    _emit(kc, cv, TS, need, e, lst, out_row, val_row, sm[1], K, HAS_VALS)
 
 
 @gluon.jit
@@ -197,7 +260,7 @@ def _row_in_registers(
     T, neq = _kth(kx, inb, K + 0 * L, (L * 0).to(gl.uint32), hist, sm, 3)
     ent = x.to(gl.uint32, bitcast=True).to(gl.int64) | (offs.to(gl.int64) << 32)
     ob = gl.allocate_shared_memory(gl.int64, [2 * K], SL)
-    _emit(kx, inb, T, neq, ent, ob, out_row, val_row, K, HAS_VALS)
+    _emit(kx, inb, T, neq, ent, ob, out_row, val_row, sm[1], K, HAS_VALS)
 
 
 @gluon.jit
@@ -222,13 +285,46 @@ def _tile(
         eo = q - tp.gather(bc, 0)
         ph = gl.where(eo < seg, bc * seg + eo, CAP + tb.gather(bc, 0) + eo - seg)
         ph = gl.where(valid, gl.minimum(gl.maximum(ph, 0), CAP + OVF - 1), 0)
-        e = gl.atomic_load(cand + ph, sem="relaxed", scope="gpu")
+        e = gl.atomic_load(cand + ph, mask=valid, sem="relaxed", scope="gpu")
+        e = gl.where(valid, e, 0)
         x = e.to(gl.uint32).to(gl.float32, bitcast=True)
         idx = ((e >> 32) & 0xFFFFFF).to(gl.int32)
     else:
         x = gl.amd.gfx1250.buffer_load(row, q, mask=valid, other=0.0)
         idx = q
     return x, idx, valid
+
+
+@gluon.jit
+def _select_cand(
+    cand,
+    n,
+    T,
+    tp,
+    tb,
+    seg,
+    hist,
+    sm,
+    ob,
+    out_row,
+    val_row,
+    K: gl.constexpr,
+    N: gl.constexpr,
+    CAP: gl.constexpr,
+    OVF: gl.constexpr,
+    GMAX: gl.constexpr,
+    HAS_VALS: gl.constexpr,
+):
+    """Exact top-K of a row's n (< N) stored candidates (keys above T), loaded and stored in index order."""
+    LN: gl.constexpr = gl.BlockedLayout(
+        [N // (32 * gl.num_warps())], [32], [gl.num_warps()], [0]
+    )
+    q = gl.arange(0, N, layout=LN)
+    x, idx, cv = _tile(True, q, n, cand, cand, tp, tb, seg, CAP, OVF, GMAX)
+    kc = _key(x)
+    TS, need = _kth(kc, cv, K + 0 * n, T + 1, hist, sm, 3)
+    ent = x.to(gl.uint32, bitcast=True).to(gl.int64) | (idx.to(gl.int64) << 32)
+    _emit(kc, cv, TS, need, ent, ob, out_row, val_row, sm[1], K, HAS_VALS)
 
 
 @gluon.jit
@@ -250,8 +346,11 @@ def _topk_decode_kernel(
     CH: gl.constexpr,
     CAP: gl.constexpr,
     S: gl.constexpr,
+    SCUT: gl.constexpr,
+    SRUN: gl.constexpr,
     GMAX: gl.constexpr,
     OVF: gl.constexpr,
+    SEGS: gl.constexpr,
     VEC: gl.constexpr,
     HAS_VALS: gl.constexpr,
     SHORT: gl.constexpr,
@@ -313,7 +412,7 @@ def _topk_decode_kernel(
             )
             span = gl.cdiv(gl.cdiv(L, GE), 4) * 4
             # a block's own candidate slots; more go to the row's overflow
-            seg = CAP // 4 // GE
+            seg = SEGS // GE
             lst = gl.allocate_shared_memory(
                 gl.int64, [CAP], SL
             )  # slot CAP - 1 also takes lanes without an entry
@@ -330,18 +429,30 @@ def _topk_decode_kernel(
             )
 
             # ---- 1. sample threshold T, the same in every block (fewer samples for short rows) ----
-            if L <= S * 4:
-                T = _sample_threshold(row, L, K, S // 8, hist, sm)
-            elif L <= S * 8:
-                T = _sample_threshold(row, L, K, S // 4, hist, sm)
-            elif L <= S * 32:
-                T = _sample_threshold(row, L, K, S // 2, hist, sm)
+            if L <= SCUT[0]:
+                T = _sample_threshold(row, L, K, S // 8, hist, sm, SRUN[0])
+            elif L <= SCUT[1]:
+                T = _sample_threshold(row, L, K, S // 4, hist, sm, SRUN[1])
+            elif L <= SCUT[2]:
+                T = _sample_threshold(row, L, K, S // 2, hist, sm, SRUN[2])
             else:
-                T = _sample_threshold(row, L, K, S, hist, sm)
+                T = _sample_threshold(row, L, K, S, hist, sm, SRUN[3])
 
             # ---- 2. filter: key > T into the block's LDS list in index order, CH values a pass (next pass loading) ----
-            ngt = L * 0
-            neq = L * 0
+            EW: gl.constexpr = CH // ROWS
+            BE: gl.constexpr = gl.BlockedLayout([1, EW], [32, 1], [W, 1], [1, 0])
+            LVE: gl.constexpr = gl.SliceLayout(1, BE)
+            WL: gl.constexpr = gl.BlockedLayout([1, W], [32, 1], [W, 1], [1, 0])
+            fwid = gl.arange(0, ROWS, layout=LVE) // 32
+            fmyw = gl.convert_layout(fwid, gl.SliceLayout(1, WL))
+            fwcol = (
+                gl.zeros([ROWS, W], gl.int32, WL)
+                + gl.arange(0, W, layout=gl.SliceLayout(0, WL))[None, :]
+            )
+            xs = gl.allocate_shared_memory(gl.int32, [2 * W], SL)
+            xs.store(gl.zeros([2 * W], gl.int32, gl.BlockedLayout([2 * W], [32], [W], [0])))
+            # (above T, equal to T) counts so far, a lane
+            fcnt = gl.zeros([ROWS], gl.int64, LVE)
             for c0 in range(cs, ce, CH):
                 xn = gl.amd.gfx1250.buffer_load(
                     row, c0 + CH + vo, mask=(c0 + CH + gv < ce)[:, None], other=0.0
@@ -350,18 +461,45 @@ def _topk_decode_kernel(
                 offs = c0 + gl.arange(0, CH, layout=LX)
                 inb = offs < ce
                 kx = _key(x)
-                gt = (inb & (kx > T)).to(gl.int32)
-                pos = ngt + gl.associative_scan(gt, 0, _sum_combine) - gt
-                ent = x.to(gl.uint32, bitcast=True).to(gl.int64) | (
-                    offs.to(gl.int64) << 32
+                fgt = gl.convert_layout(
+                    gl.reshape((inb & (kx > T)).to(gl.int32), [ROWS, EW]),
+                    BE,
+                    assert_trivial=True,
                 )
-                lst.scatter(ent, gl.where((gt != 0) & (pos < CAP - 1), pos, CAP - 1), 0)
-                c2 = gl.sum(
-                    gt | ((inb & (kx == T)).to(gl.int32) << 16), axis=0
-                )  # both counts, one reduction
-                ngt += c2 & 0xFFFF
-                neq += c2 >> 16
+                feq = gl.convert_layout(
+                    gl.reshape((inb & (kx == T)).to(gl.int32), [ROWS, EW]),
+                    BE,
+                    assert_trivial=True,
+                )
+                fent = gl.convert_layout(
+                    gl.reshape(
+                        x.to(gl.uint32, bitcast=True).to(gl.int64)
+                        | (offs.to(gl.int64) << 32),
+                        [ROWS, EW],
+                    ),
+                    BE,
+                    assert_trivial=True,
+                )
+                # ranks in the warp (registers), then the warps' packed (above, equal) counts: one barrier a pass
+                fslot, fwn = _chain(fgt, EW)
+                fpar = ((c0 - cs) // CH) % 2 * W  # alternate slots: a pass reads while the next writes
+                xs.scatter(fwn | (_wred(gl.sum(feq, axis=1), "add") << 16), fwid + fpar, 0)
+                gl.barrier()
+                fcw = gl.reshape(
+                    xs.gather(gl.reshape(fwcol + fpar, [ROWS * W]), 0), [ROWS, W]
+                )
+                fpre = gl.convert_layout(
+                    gl.sum(gl.where(fwcol < fmyw[:, None], fcw, 0), axis=1), LVE
+                )
+                ftot = gl.convert_layout(gl.sum(fcw, axis=1), LVE)
+                fpos = (fcnt.to(gl.int32) + (fpre & 0xFFFF))[:, None] + fslot
+                fdst = gl.where((fgt != 0) & (fpos < CAP - 1), fpos, CAP - 1)
+                lst.scatter(gl.reshape(fent, [CH]), gl.reshape(fdst, [CH]), 0)
+                fcnt += (ftot & 0xFFFF).to(gl.int64) | ((ftot >> 16).to(gl.int64) << 32)
                 x2 = xn
+            fcall = gl.max(fcnt, axis=0)  # the same in every lane
+            ngt = fcall.to(gl.int32)
+            neq = (fcall >> 32).to(gl.int32)
             if (GE == 1) & (ngt >= K) & (ngt < CAP // 4):
                 # one block: the candidates are all in LDS already
                 _select_list(
@@ -410,11 +548,12 @@ def _topk_decode_kernel(
                 gl.barrier()
                 old = gl.atomic_add(ctr_ptr + 2 * r + 1, 1, sem="relaxed", scope="gpu")
                 if old == GE - 1:
-                    # ---- 3. last block: every segment slot loaded with the (base, count) table, one round trip ----
+                    # ---- 3. last block: the (base, count) table and the segments, then an exact select ----
                     LC2: gl.constexpr = gl.BlockedLayout(
-                        [CAP // 4 // ROWS], [32], [W], [0]
+                        [SEGS // ROWS], [32], [W], [0]
                     )
-                    ps = gl.arange(0, CAP // 4, layout=LC2)
+                    ps = gl.arange(0, SEGS, layout=LC2)
+                    # every segment slot, in one round trip with the table
                     eseg = gl.atomic_load(
                         cand_ptr + cbase + ps, sem="relaxed", scope="gpu"
                     )
@@ -440,66 +579,32 @@ def _topk_decode_kernel(
                     tb = gl.allocate_shared_memory(gl.int32, [GMAX], SL)
                     tp.store(gl.where(jm, pgt, _INT_MAX))
                     tb.store(cb)
-                    if (GT >= K) & (GT < CAP):
-                        # segment slot p -> logical (index order) position; overflow entries after, rarely
-                        tc = gl.allocate_shared_memory(gl.int32, [GMAX], SL)
-                        tc.store(gl.where(jm, cgt, 0))
-                        sb = gl.minimum(ps // seg, GMAX - 1)
-                        se = ps % seg
-                        lp = tp.gather(sb, 0) + se
-                        lst.scatter(
-                            eseg,
-                            gl.where(
-                                se < gl.minimum(tc.gather(sb, 0), seg), lp, CAP - 1
-                            ),
-                            0,
+                    tc = gl.allocate_shared_memory(gl.int32, [GMAX], SL)
+                    tc.store(gl.where(jm, cgt, 0))
+                    if (GT >= K) & (gl.max(cgt, axis=0) <= seg):
+                        # no overflow: the segments in slot order are the candidates in index order
+                        cv = (ps % seg) < tc.gather(gl.minimum(ps // seg, GMAX - 1), 0)
+                        kc = _key(eseg.to(gl.uint32).to(gl.float32, bitcast=True))
+                        TS, need = _kth(kc, cv, K + 0 * L, T + 1, hist, sm, 3)
+                        _emit(
+                            kc, cv, TS, need, eseg, lst, out_row, val_row, sm[1], K, HAS_VALS,
                         )
-                        if gl.sum(gl.maximum(cgt - seg, 0), axis=0) > 0:
-                            # overflow slot o -> its block, from the entry's tag
-                            ov = gl.sum(gl.maximum(cgt - seg, 0), axis=0)
-                            for o0 in range(0, ov, CAP // 4):
-                                eov = gl.atomic_load(
-                                    cand_ptr + cbase + CAP + o0 + ps,
-                                    sem="relaxed",
-                                    scope="gpu",
-                                )
-                                bo = ((eov >> 56) & (GMAX - 1)).to(gl.int32)
-                                lo2 = (
-                                    tp.gather(bo, 0) + seg + o0 + ps - tb.gather(bo, 0)
-                                )
-                                lst.scatter(
-                                    eov, gl.where(o0 + ps < ov, lo2, CAP - 1), 0
-                                )
-                        if GT < CAP // 4:
-                            _select_list(
-                                lst,
-                                GT,
-                                T,
-                                hist,
-                                sm,
-                                out_row,
-                                val_row,
-                                K,
-                                CAP // 4,
-                                HAS_VALS,
-                            )
-                        elif GT < CAP // 2:
-                            _select_list(
-                                lst,
-                                GT,
-                                T,
-                                hist,
-                                sm,
-                                out_row,
-                                val_row,
-                                K,
-                                CAP // 2,
-                                HAS_VALS,
-                            )
-                        else:
-                            _select_list(
-                                lst, GT, T, hist, sm, out_row, val_row, K, CAP, HAS_VALS
-                            )
+                    elif (GT >= K) & (GT < CAP // 4):
+                        # overflow: the candidates gathered in index order from segments and overflow
+                        _select_cand(
+                            cand_ptr + cbase, GT, T, tp, tb, seg, hist, sm, lst,
+                            out_row, val_row, K, CAP // 4, CAP, OVF, GMAX, HAS_VALS,
+                        )
+                    elif (GT >= K) & (GT < CAP // 2):
+                        _select_cand(
+                            cand_ptr + cbase, GT, T, tp, tb, seg, hist, sm, lst,
+                            out_row, val_row, K, CAP // 2, CAP, OVF, GMAX, HAS_VALS,
+                        )
+                    elif (GT >= K) & (GT < CAP):
+                        _select_cand(
+                            cand_ptr + cbase, GT, T, tp, tb, seg, hist, sm, lst,
+                            out_row, val_row, K, CAP, CAP, OVF, GMAX, HAS_VALS,
+                        )
                     elif (GT < K) & (GT + EQ >= K):
                         # T is the K-th key: every candidate, and the first K - GT entries equal to T in index order
                         need = K - GT
