@@ -1506,7 +1506,7 @@ def test_select_perf(rows, query_len, ctx, kind, init_blocks=1, local_blocks=2):
 
 def select_main(argv=None):
     parser = argparse.ArgumentParser(description="in-kernel top-16 selection tests")
-    parser.add_argument("-r", "--rows", type=int, nargs="*", default=[8, 64, 256])
+    parser.add_argument("-r", "--rows", type=int, nargs="*", default=[8, 64, 256, 512])
     parser.add_argument(
         "-c", "--ctx", type=int, nargs="*", default=[32768, 175000, 300000]
     )
@@ -1541,7 +1541,8 @@ def select_main(argv=None):
             splits=splits,
             xcds=xcds,
         )
-    assert decode_select_supported(8) and not decode_select_supported(512)
+    assert decode_select_supported(8) and decode_select_supported(512)
+    assert not decode_select_supported(513)
     # 300K rows (width 2352 > one 1792-block window) take the windowed loop; ties put equal scores
     # at the 16th place. A constant row is left out: it is the documented slow case (see the PR).
     perf = [

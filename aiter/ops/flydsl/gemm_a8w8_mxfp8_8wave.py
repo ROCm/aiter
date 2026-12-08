@@ -52,6 +52,12 @@ def lds_bytes(scale_preshuffled: bool = False) -> int:
     return _STAGE_LDS_BYTES + (0 if scale_preshuffled else _ROW_SCALE_LDS_BYTES)
 
 
+def fits_shape(M: int, N: int, K: int) -> bool:
+    """Whether M x N x K fits the buffer descriptors' 32-bit indexing (C is
+    bf16, so its byte count doubles), the bound ``_validate`` raises at."""
+    return M * N * 2 < _I32_MAX and M * K < _I32_MAX and N * K < _I32_MAX
+
+
 def _validate(
     *,
     K: int,
@@ -95,7 +101,7 @@ def _validate(
             raise ValueError(
                 f"[FlyDSL mxfp8 8wave] M and N must be positive, got M={M}, N={N}"
             )
-        if M * N * 2 >= _I32_MAX or M * K >= _I32_MAX or N * K >= _I32_MAX:
+        if not fits_shape(M, N, K):
             raise ValueError(
                 f"[FlyDSL mxfp8 8wave] M={M} N={N} K={K} overflows 32-bit buffer indexing"
             )
