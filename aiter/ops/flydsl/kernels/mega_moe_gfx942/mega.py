@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The persistent mega kernel of the main path and large_M: dispatch, GEMM1 and GEMM2
+"""The persistent mega kernel of the main and hybrid paths: dispatch, GEMM1 and GEMM2
 (with the combine) in one launch. Workgroups take tickets from 8 per-XCD queues, each an
 eighth of the blocks: first producers (P2P-write this rank's routes in the plan's send
 order, then add each to arrived[block] on its destination), then units of GEMM1(pair u)
 and GEMM2(pair u - lag). A task waits only for lower tickets of its queue or producers,
-which never wait, so the grid needs no co-residency. ``main.py`` / ``large_m/mega.py``
-supply the GEMM tasks.
+which never wait, so the grid needs no co-residency. ``main.py`` and
+``large_m/tasks.py`` supply the GEMM tasks (the hybrid path both).
 """
 
 from types import SimpleNamespace

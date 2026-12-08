@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """The hybrid path's mega kernel: per expert, every full 256 rows (and a tail past
-``tail_min`` rows) run as large_M tasks (``large_m/mega.py``, two 128-row blocks each)
+``tail_min`` rows) run as large_M tasks (``large_m/tasks.py``, two 128-row blocks each)
 and the rest as main tasks of up to 128 rows (``main.py``, 32 / 64 / 128-row variants),
 in one persistent kernel on the main path's 128-row blocks: prep and plan write the task
 list (``comm.hybrid_split``), ``mega.mega_kernel`` runs it. Both kinds have I / 128
@@ -13,7 +13,7 @@ import flydsl.expr as fx
 
 from . import main
 from .hw import NO_PACKED_FP32
-from .large_m import mega as large
+from .large_m import tasks as large
 from .mega import POINTERS, kernel_params, mega_kernel
 
 # Both engines' arguments; the large tasks' a2 scales ([I/128, rows]) apart from the
