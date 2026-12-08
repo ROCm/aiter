@@ -15,6 +15,10 @@ from aiter.ops.triton._triton_kernels.attention.unified_attention import (
     reduce_segments,
     unified_attention_3d_split_rebalance_kernel,
 )
+from aiter.ops.triton.attention.swa_split_attention import (
+    swa_split_attention,
+    swa_split_attention_supported,
+)
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
 from aiter.ops.triton.utils.device_info import get_num_sms
@@ -530,6 +534,45 @@ def unified_attention(
         assert (
             _is_gluon_available()
         ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+
+    # gfx1250: a short multi-token query over a causal sliding window (speculative-
+    # decode drafters) splits the window across programs instead of the 2d walk
+    if (
+        IS_DEVICE_ARCH_GFX12
+        and max_seqlen_q > 1
+        and not (shuffled_kv_cache or skip_reduce)
+        and swa_split_attention_supported(
+            q,
+            k,
+            v,
+            max_seqlen_q,
+            causal,
+            window_size,
+            softcap,
+            q_scales=q_scales,
+            alibi_slopes=alibi_slopes,
+            output_scale=output_scale,
+            qq_bias=qq_bias,
+            sinks=sinks,
+            output_gate=output_gate,
+            output_rows=output_rows,
+        )
+    ):
+        swa_split_attention(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            max_seqlen_q,
+            seqused_k,
+            max_seqlen_k,
+            softmax_scale,
+            causal,
+            window_size,
+            block_table,
+        )
+        return
 
     use_alibi_slopes = alibi_slopes is not None
     use_qq_bias = qq_bias is not None
