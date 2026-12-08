@@ -351,7 +351,7 @@ class TestGfx1250FlydslCandidates(unittest.TestCase):
 
 class TestGfx1250DefaultDispatch(unittest.TestCase):
     """gfx1250 shapes without a tuned row: Triton where the (N, K) has its own config, else FlyDSL where it beats
-    Triton's default config and can write C, else Triton's default config where it can write C, else torch.
+    Triton's default config and can write C, else Triton's default config.
     """
 
     def _default(self, m, n, k, dtype=BF16, otype=BF16, bias=False):
@@ -400,30 +400,34 @@ class TestGfx1250DefaultDispatch(unittest.TestCase):
             config = self._default(m, n, k, dtype, dtype)
             self.assertEqual(config["libtype"], "triton", (m, n, k, dtype))
 
-    def test_outputs_past_the_flydsl_offsets_take_torch(self):
+    def test_outputs_past_the_flydsl_offsets_stay_on_triton(self):
         fp32 = str(torch.float32)
         # The last 256-row tile of C must end below byte 2^32: 14081 rows of 151936 pad to 14336.
         cases = [
             (14080, 151936, 4096, BF16, "flydsl"),
-            (14081, 151936, 4096, BF16, "torch"),
-            (14134, 151936, 4096, BF16, "torch"),  # C itself is below 2^32
-            (16384, 151936, 4096, BF16, "torch"),
+            (14081, 151936, 4096, BF16, "triton"),
+            (14134, 151936, 4096, BF16, "triton"),  # C itself is below 2^32
+            (16384, 151936, 4096, BF16, "triton"),
             (21248, 50016, 6144, fp32, "flydsl"),
-            (21249, 50016, 6144, fp32, "torch"),
+            (21249, 50016, 6144, fp32, "triton"),
         ]
         for m, n, k, otype, libtype in cases:
             config = self._default(m, n, k, otype=otype)
             self.assertEqual(config["libtype"], libtype, (m, n, k, otype))
 
-    def test_outputs_past_the_triton_default_config_leave_it(self):
+    def test_outputs_past_byte_2_31_keep_the_backend(self):
         fp16, fp32 = str(torch.float16), str(torch.float32)
-        # Triton's default config writes C up to byte 2^31: 7067 rows of 151936 x 2 bytes, not 7068.
+        # C passes byte 2^31 at 7068 rows of 151936 x 2 bytes and at 3534 rows x 4 bytes; the backend does not change there.
         cases = [
             (7067, 151936, 4096, fp16, fp16, False, "triton"),
-            (7068, 151936, 4096, fp16, fp16, False, "torch"),
+            (7068, 151936, 4096, fp16, fp16, False, "triton"),
+            (7068, 151936, 4096, BF16, fp16, False, "triton"),
+            (7068, 151936, 256, BF16, BF16, False, "triton"),  # K below 512
             (3533, 151936, 4096, BF16, fp32, False, "triton"),  # 1024 < M <= 4096
-            (3534, 151936, 4096, BF16, fp32, False, "flydsl"),
-            (8192, 151936, 4096, BF16, fp32, True, "torch"),  # bias with FP32 output
+            (3534, 151936, 4096, BF16, fp32, False, "triton"),
+            (7067, 151936, 4096, BF16, BF16, False, "flydsl"),
+            (7068, 151936, 4096, BF16, BF16, False, "flydsl"),
+            (8192, 151936, 4096, BF16, fp32, True, "triton"),  # bias with FP32 output
         ]
         for m, n, k, dtype, otype, bias, libtype in cases:
             config = self._default(m, n, k, dtype, otype, bias)
