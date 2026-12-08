@@ -176,7 +176,7 @@ from aiter.ops.flydsl.moe_common import (
     _mxfp4_intermediate_enabled,
     get_flydsl_activation_name,
 )
-from aiter.ops.flydsl.moe_warm_up import warm_up_tuned_shape
+from aiter.ops.flydsl.call_warm_up import replayed_entry
 from aiter.ops.flydsl.mxfp4_kname import (  # noqa: F401
     _is_mxfp4_kname,
     _parse_mxfp4_g1_kname,
@@ -325,6 +325,10 @@ def get_topk_valid_mask(
     return expert_mask[topk_ids]
 
 
+# The first call of a call signature (every argument but the token count)
+# builds the FlyDSL kernels of that call at every token count before it
+# launches (aiter/ops/flydsl/call_warm_up.py).
+@replayed_entry("fused_moe")
 @drop_presort_after
 def fused_moe(
     hidden_states,
@@ -1035,6 +1039,7 @@ def fused_moe_(
 # aiter/moev2/execute/executor.py (prologue, run_two_stage, run_whole_graph) and
 # aiter/moev2/api.py (dispatch_key). Mirror changes there or coordinate with the moev2
 # owners (@qli88), then run the tests/moe_dispatch checks in aiter/moev2/README.md.
+@replayed_entry("fused_moe_impl")
 def _fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -3689,25 +3694,6 @@ def get_2stage_cfgs(
             cfg_2stages_by_file[tune_file] = active_cfg_2stages
     cu_num = get_cu_num()
     gfx = get_gfx_runtime()
-    # Unless AITER_FLYDSL_AOT_WARM_UP=0, the first lookup of a shape builds the
-    # FlyDSL AOT entries of its tuned rows (every token count) and of this
-    # caller's calls that no tuned row serves.
-    warm_up_cells = {
-        "model_dim": model_dim,
-        "inter_dim": inter_dim,
-        "expert": expert,
-        "topk": topk,
-        "dtype": dtype,
-        "q_dtype_w": q_dtype_w,
-        "q_type": q_type,
-        "use_g1u1": use_g1u1,
-        "doweight_stage1": doweight_stage1,
-        "act_type": activation,
-        "gate_mode": gate_mode,
-        "hidden_pad": hidden_pad,
-        "intermediate_pad": intermediate_pad,
-    }
-    warm_up_tuned_shape(tune_file, gfx, cu_num, **warm_up_cells)
     keys = (
         gfx,
         cu_num,
@@ -3818,9 +3804,6 @@ def get_2stage_cfgs(
     )
     if limit_tag:
         limit_tune_file = AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE
-        # Its FlyDSL rows build their kernels with the limit: warmed up as the
-        # rows of tune_file are, from the swiglu_limit table.
-        warm_up_tuned_shape(limit_tune_file, gfx, cu_num, **warm_up_cells)
         # Rows tuned by gemm_moe_tune.py --swiglu_limit, tagged with the limit.
         limit_cfgs = cfg_2stages_by_limit_tag.get((limit_tune_file, limit_tag))
         if limit_cfgs is None:
@@ -3864,12 +3847,6 @@ def get_2stage_cfgs(
     if config_file is None and not limit_tag and _flydsl_stage2_fp8_enabled():
         # Rows that are fastest when stage 2 writes FP8 route rows, e.g. a
         # FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
-        warm_up_tuned_shape(
-            lambda: AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE,
-            gfx,
-            cu_num,
-            **warm_up_cells,
-        )
         if cfg_2stages_stage2_fp8 is None:
             # Exact act_type only: through the act_type-agnostic dict, a Silu row
             # would replace the main row of another activation.

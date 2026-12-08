@@ -37,7 +37,6 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     current_stream_arg,
     ptr_arg,
 )
-from aiter.ops.flydsl.moe_warm_up import warm_up_tuned_shape
 
 # Opt-in switch for the gfx1250 FlyDSL grouped-GEMM path.
 _TRUTHY_ENV = ("1", "true", "True", "yes", "YES")
@@ -259,24 +258,6 @@ def _find_grouped_config(
         # away from the plain-GEMM one. Rows leaving this blank serve both paths.
         "ep_fused": "1" if ep_fused else "0",
     }
-    # Unless AITER_FLYDSL_AOT_WARM_UP=0, the first lookup of a shape builds the
-    # FlyDSL AOT entries of its tuned rows (every token count). Not an EP
-    # lookup's (an expert mask, a stage-2 scatter): the replay has no job of
-    # its rows, and would build the plain path's kernels for it.
-    paths = () if ep_fused or int(topk) < 0 else str(grouped_config_path())
-    for path in filter(None, str(paths or "").split(os.pathsep)):
-        warm_up_tuned_shape(
-            path,
-            keys["gfx"],
-            keys["cu_num"],
-            model_dim=keys["model_dim"],
-            inter_dim=keys["inter_dim"],
-            expert=keys["expert"],
-            topk=keys["topk"],
-            dtype=keys["dtype"],
-            q_dtype_w=keys["q_dtype_w"],
-            q_type=keys["q_type"],
-        )
     rows = _load_grouped_config_rows()
     # A0 bring-up: reuse gfx1250 family rows when strict has none of its own.
     if base_gfx_arch(keys["gfx"]) != keys["gfx"] and keys["gfx"] not in {

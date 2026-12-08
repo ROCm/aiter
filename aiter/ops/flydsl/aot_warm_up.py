@@ -3,7 +3,7 @@
 
 """Build the AOT entries of an op the first time a process needs them.
 
-A build prebuilds the MegaMoE profiles only. The replay modules of the
+A build prebuilds nothing unless asked. The replay modules of the
 ops without a tuned shape to warm up by (``WARM_UP_MODULES`` in
 ``aiter/aot/flydsl/sources.py``: the planner, GDN, conv, FP8 attention, QKV
 front and unified attention) run at first use instead: the first launch of a
@@ -62,23 +62,15 @@ shell), for a server to call while it starts, with ``AITER_CONFIG_GEMM_*``
 naming its model's tables: the lookups of a table warmed up so start no
 replay of their own.
 
-A tuned fused-MoE lookup warms its shape up the same way
-(``moe_warm_up.warm_up_tuned_shape``; both go through :func:`settle_lookup`):
-no build prebuilds the MoE tables either, unless
-``AITER_FLYDSL_AOT_PREBUILD_MOE=1`` asks for it.
-``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`` turns the lookups' warm-up off, GEMM
-and MoE, and leaves the modules' on. Such a replay also makes the calls
-of the lookup's caller that no tuned row serves (a token count the shape is
-not tuned for, a row of another activation dtype than the runtime derives,
-a weight layout or pads no row is tuned for), where the runtime's defaults
-launch FlyDSL kernels no row names
-(``aiter.aot.flydsl.moe.default_caller_jobs``).
-
-A MegaMoE instance loads every kernel it may launch, some tens of them, and
-a build prebuilds the production profiles only. The first instance of a
-profile in a process runs the MegaMoE replay of that profile
-(:func:`warm_up_instance`), whose workers build its kernels side by side;
-that of a profile a build prebuilt finds them on disk and builds none.
+A fused-MoE call and a MegaMoE instance are warmed up by their call
+signature instead (``call_warm_up.py``): the first call of a process with a
+signature replays that call (``aiter.aot.flydsl.call_replay``) at every
+token count, through :func:`_run_once` and :func:`_replay` as the shapes
+here are. No build prebuilds the MoE tables or MegaMoE profiles either,
+unless ``AITER_FLYDSL_AOT_PREBUILD_MOE=1`` or
+``AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`` asks for it.
+``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`` turns the GEMM lookups' and the MoE
+calls' warm-up off, and leaves the modules' and MegaMoE's on.
 
 ``--entries-only`` builds what a build's replay builds (and, for a GEMM
 shape, what the M that rows of other backends serve fall back to), but tells
@@ -163,8 +155,6 @@ SKIPPED = "skipped"
 _outcomes: dict = {}
 # The same for a tuned shape: (module, table, cells) -> outcome.
 _shapes: dict = {}
-# The same for an op instance (``warm_up_instance``): (module, options) -> outcome.
-_instances: dict = {}
 # The lookups whose warm-up is settled for this process (``settle_lookup``):
 # (module, table, gfx, cu_num, cells).
 _lookups: set = set()
@@ -187,10 +177,22 @@ def _unlock_in_child() -> None:
 os.register_at_fork(after_in_child=_unlock_in_child)
 
 
+def switched_off(name: str) -> bool:
+    """Whether the switch ``name`` is set off: ``0``, ``false``, ``no`` or
+    ``off`` (any case)."""
+    return os.environ.get(name, "").strip().lower() in ("0", "false", "no", "off")
+
+
+def switched_on(name: str) -> bool:
+    """Whether the switch ``name`` is set on: ``1``, ``true``, ``yes`` or
+    ``on`` (any case)."""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def shapes_enabled() -> bool:
     """Whether a tuned lookup warms its shape up: :func:`enabled`, and not
     ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``."""
-    return os.environ.get(SHAPES_ENV, "").strip() != "0" and enabled()
+    return not switched_off(SHAPES_ENV) and enabled()
 
 
 def _seconds(name: str, default: float) -> float:
@@ -205,8 +207,8 @@ def enabled(aot: bool = True) -> bool:
     """Whether this process warms up. ``aot`` is false for a replay that
     fills FlyDSL's own cache, which AOT mode ``0`` does not turn off."""
     return (
-        os.environ.get(ENV, "").strip() != "0"
-        and os.environ.get("AITER_FLYDSL_AOT_RUNTIME_BUILD", "1").strip() != "0"
+        not switched_off(ENV)
+        and not switched_off("AITER_FLYDSL_AOT_RUNTIME_BUILD")
         and (not aot or os.environ.get("AITER_FLYDSL_AOT_CACHE", "1").strip() != "0")
         and os.environ.get("AITER_AOT_REPLAY") != "1"
     )
@@ -416,7 +418,7 @@ def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool
         # A part of FlyDSL is missing (it is optional on some installs): no
         # kernel to warm up, and nothing to tell at every table. Told once
         # where the warm-up was asked for by name.
-        asked = os.environ.get(ENV, "").strip() == "1"
+        asked = switched_on(ENV)
         first = ImportError not in _lookup_errors
         _lookup_errors.add(ImportError)
         logger.log(
@@ -586,76 +588,6 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
         return outcome
 
     return _run_once(what, stamp, replay, table)
-
-
-def warm_up_instance(
-    module_name: str, arch: str, tables: tuple = (), **options
-) -> str | None:
-    """Unless ``AITER_FLYDSL_AOT_WARM_UP=0``, build the AOT entries of an op
-    instance that loads every kernel it may launch (a MegaMoE instance: every
-    Stage1/prepare variant at every token bucket, its Stage2, combine and
-    small- and large-input kernels) for the current GPU, the first time this
-    process makes an instance with these ``options``::
-
-        python -m <module_name> --arch <gfx> --entries-only --cu-num <cu> \
-            --<option> <value> ...
-
-    whose worker pool builds the instance's kernels side by side, where its
-    launches would build them one after another. ``arch`` is the one arch the
-    module replays: another GPU has no job. ``tables`` are the tuned tables
-    the instance's host code picks kernels by, which the replay reads as this
-    process does: the stamp holds their contents, as a shape's holds its
-    table. Once per process and options; returns as :func:`warm_up_module`
-    does, and nothing raises."""
-    if not enabled():
-        return OFF
-    profile = tuple(sorted((name, str(value)) for name, value in options.items()))
-    return _settle(
-        _instances,
-        (module_name, profile),
-        f"{module_name} {dict(profile)}",
-        lambda: _warm_up_instance(module_name, arch, tuple(tables), profile),
-    )
-
-
-def _warm_up_instance(
-    module_name: str, arch: str, tables: tuple, profile: tuple
-) -> str | None:
-    from aiter.jit.utils.build_targets import base_gfx_arch
-
-    what = " ".join([module_name, *(f"{name}={value}" for name, value in profile)])
-    device = _replay_device(what)
-    if not isinstance(device, tuple):
-        return device
-    target, cu = device
-    if base_gfx_arch(target) != arch:
-        return NO_JOB
-    args = tuple(
-        part
-        for name, value in profile
-        for part in (f"--{name.replace('_', '-')}", value)
-    )
-    tables = tuple(path for path in tables if os.path.isfile(path))
-    stamp = _stamp(module_name, tables, [arch, f"cu_num={cu}", *args], False)
-    stamped = _stamped(stamp)
-    if stamped:
-        return stamped
-    if not _writable(stamp):
-        from aiter.aot.flydsl.common import PREBUILD_ENVS
-
-        prebuild = (
-            f", or build the image with {PREBUILD_ENVS[module_name]}=1"
-            if module_name in PREBUILD_ENVS
-            else ""
-        )
-        return _read_only_skipped(what, stamp, prebuild)
-    return _run_once(
-        what,
-        stamp,
-        lambda: _replay(
-            module_name, (), arch, cu, stamp, workers=_workers(), extra=args
-        ),
-    )
 
 
 def warm_up_all(names=None) -> dict:

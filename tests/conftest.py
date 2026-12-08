@@ -31,6 +31,11 @@ import types
 # Every aiter.moev2 call cache hit is also decided afresh, and a difference raises
 # (aiter/moev2/dispatch/call_cache.py).
 os.environ.setdefault("AITER_MOEV2_CALL_CACHE", "check")
+# No fused-MoE call warms itself up (aiter.ops.flydsl.call_warm_up): the
+# dispatch tests call the entries under a simulated arch, where a replay for
+# the real device would only cost time (and log). The warm-up's own tests
+# turn it on.
+os.environ.setdefault("AITER_FLYDSL_AOT_WARM_UP_SHAPES", "0")
 
 _PLUGIN = (
     pathlib.Path(__file__).resolve().parents[1] / "aiter" / "plugin" / "__init__.py"

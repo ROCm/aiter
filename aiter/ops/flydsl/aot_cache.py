@@ -185,6 +185,16 @@ ENTRIES_ONLY_ENV = "AITER_FLYDSL_AOT_ENTRIES_ONLY"
 _requested: set | None = None
 
 
+class _Requested(set):
+    """The entries a naming pass requested; ``absent``: those of them with
+    no object on disk that serves the request's arguments (its constexpr
+    values: one digest may have several objects)."""
+
+    def __init__(self):
+        super().__init__()
+        self.absent = set()
+
+
 @contextlib.contextmanager
 def requested_entries():
     """Collect the entries the prebuilds under it request, as (cache name,
@@ -195,11 +205,23 @@ def requested_entries():
     global _requested
     if _requested is not None:
         raise RuntimeError("requested_entries() does not nest")
-    _requested = found = set()
+    _requested = found = _Requested()
     try:
         yield found
     finally:
         _requested = None
+
+
+# The entries a prebuild of this process failed to export, which it then
+# compiled on the JIT path (``take_export_failures``).
+_export_failures: list = []
+
+
+def take_export_failures() -> list:
+    """The exports that failed in this process since the last call."""
+    failures = list(_export_failures)
+    _export_failures.clear()
+    return failures
 
 
 # While a replay worker builds its share of a job's entries (``build_share``):
@@ -226,6 +248,22 @@ def build_share(index: int, count: int):
     _share = (index, count, {})
     try:
         yield
+    finally:
+        _share = None
+
+
+@contextlib.contextmanager
+def build_only(entries):
+    """Build only the entries of ``entries`` ((cache name, digest) pairs)
+    the prebuilds under it request; the others are only named, as under
+    ``requested_entries``. A replay that gives each entry to one worker
+    (``call_replay``) builds each once, side by side."""
+    global _share
+    if _share is not None:
+        raise RuntimeError("build_only() does not nest")
+    _share = ("only", frozenset(entries))
+    try:
+        yield None
     finally:
         _share = None
 
@@ -1224,17 +1262,31 @@ class FlyDSLAotCache:
         worker's share under ``build_share``.
         """
         if _requested is not None or _share is not None:
+            filed = True
             try:
                 entry = self._disk_key(key, args)
             except (TypeError, ValueError):  # a key the cache cannot file
-                entry = repr(key)
+                entry, filed = repr(key), False
             if _requested is not None:
                 _requested.add((self.name, entry))
+                if filed:
+                    # A key the cache cannot file takes the JIT path at a
+                    # launch too: nothing to build for it.
+                    try:
+                        found = self._find(self.directory(), entry, args)
+                    except Exception:  # noqa: BLE001  then build it
+                        found = None
+                    if found is None:
+                        _requested.absent.add((self.name, entry))
                 return
-            index, count, seen = _share
-            order = seen.setdefault((self.name, entry), len(seen))
-            if order % count != index:  # another worker's share
-                return
+            if _share[0] == "only":
+                if (self.name, entry) not in _share[1]:
+                    return
+            else:
+                index, count, seen = _share
+                order = seen.setdefault((self.name, entry), len(seen))
+                if order % count != index:  # another worker's share
+                    return
         with self._lock:
             # The export first: its compile is also the compile-only launch.
             if _MODE != "0" and _load_module is not None and not self._jit_only:
@@ -1302,6 +1354,10 @@ class FlyDSLAotCache:
                 f"[FlyDSL AOT] {self.name}: no exported entry for {key!r} ({e}); "
                 f"using the JIT path for it"
             )
+            if _prebuilding():
+                # A replay that fills the cache must not pass for one that
+                # built this entry (common._run_one_to_file fails its job).
+                _export_failures.append(f"{self.name} {key!r}: {e}")
             return _JitKernel(make_exe(), key)
 
     def _resolve(self, key, make_exe, args):
@@ -1325,6 +1381,11 @@ class FlyDSLAotCache:
             if prebuild:
                 found = self._find_or_build(make_exe, args, out_dir, sym, digest)
             else:
+                # AITER_FLYDSL_AOT_STRICT=1 inside a warmed-up entry call: a
+                # miss is a kernel its warm-up did not build.
+                from .call_warm_up import check_launch
+
+                check_launch(f"{self.name} {key!r}", "AOT cache miss of")
                 found = self._launch_build(make_exe, args, out_dir, sym, digest)
         elif _MODE == "verify":
             self._verify(make_exe(), args, sym, found)
@@ -1571,7 +1632,12 @@ class FlyDSLAotCache:
         trace, which imports more.
         """
         # Read at each miss: a tuner sets it after aiter is imported.
-        if os.environ.get("AITER_FLYDSL_AOT_RUNTIME_BUILD", "1").strip() == "0":
+        if os.environ.get("AITER_FLYDSL_AOT_RUNTIME_BUILD", "1").strip().lower() in (
+            "0",
+            "false",
+            "no",
+            "off",
+        ):
             return "AITER_FLYDSL_AOT_RUNTIME_BUILD=0"
         return self._imported_unlike()
 

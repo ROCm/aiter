@@ -7,12 +7,12 @@ compiles them up front so the runtime JIT path hits the cache.
 
 | Module | Description |
 | --- | --- |
-| `moe.py` | Every FlyDSL kernel the tuned fused-MoE / FHMoE / gfx1250 grouped rows reach, by replaying `fused_moe` itself (see below). No build runs it unless `AITER_FLYDSL_AOT_PREBUILD_MOE=1`: the runtime runs it for a shape at the shape's first tuned lookup (`aiter/ops/flydsl/moe_warm_up.py`) |
+| `moe.py` | Every FlyDSL kernel the tuned fused-MoE / FHMoE / gfx1250 grouped rows reach, by replaying `fused_moe` itself (see below). No build runs it unless `AITER_FLYDSL_AOT_PREBUILD_MOE=1`: the runtime replays a fused-MoE call itself at its first call (`call_replay.py`, `aiter/ops/flydsl/call_warm_up.py`) |
 | `gemm.py` | Every FlyDSL kernel the tuned GEMM tables reach, by replaying each table's public GEMM entry (see below). No build runs it unless `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`: the runtime runs it for a shape at the shape's first tuned lookup (`aiter/ops/flydsl/aot_warm_up.py`) |
 | `conv.py` | conv3d implicit-GEMM kernels and the NCDHW->NDHWC pre-transpose, by replaying `flydsl_conv_implicit` |
 | `chunk_gdn_h.py` | chunk-gdn-h opt (K5) kernels, by replaying `chunk_gated_delta_rule_fwd_h_flydsl_opt` |
 | `gdn_fused_prefill.py` | gfx950 single-kernel GDN prefill, by replaying `gdn_fused_prefill_fwd` per head shape in `DEFAULT_SHAPES` |
-| `mega_moe.py` | MegaMoE A8W4 and A4W4 bundles of every deployment profile, by preloading `MegaMoEV2` itself (see below). No build runs it unless `AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`: the runtime runs it for a profile at the profile's first `MegaMoEV2` instance (`aot_warm_up.warm_up_instance`) |
+| `mega_moe.py` | MegaMoE A8W4 and A4W4 bundles of every deployment profile, by preloading `MegaMoEV2` itself (see below). No build runs it unless `AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`: the runtime replays an instance's constructor call at the first `MegaMoEV2` with its arguments (`call_replay.py`) |
 | `fmha_fp8.py` | gfx950 FP8 flash-attention forward, by replaying `flydsl_flash_attn_fp8_func` per head shape in `DEFAULT_SHAPES` |
 | `qkv_front.py` | gfx950 MiniMax-M3.1 TP4 QKV front (one-launch and split-K tiers), by replaying `qkv_chain_insert` over 1-128 rows |
 | `unified_attention.py` | gfx950 FP8 unified-attention (prefill and decode, Hkv=4 GQA 4/8/16), by replaying `unified_attention(..., backend="flydsl")` per router key |

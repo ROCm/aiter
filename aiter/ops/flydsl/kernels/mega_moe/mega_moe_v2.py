@@ -11,6 +11,7 @@ import torch
 from aiter import logger
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.moev2 import paths as moev2_paths
+from aiter.ops.flydsl.call_warm_up import replayed_entry, strict_methods
 from aiter.utility import dtypes
 
 from ..flydsl_dispatch_combine_intranode_op import (
@@ -36,7 +37,6 @@ from .mega_moe_config import (
     fixed_stage1_epoch_slot_count,
     fused_layout_supported,
     small_m_cu_supported,
-    small_m_mtprs_for,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
@@ -52,6 +52,14 @@ from .weights import (
 __all__ = ["MegaMoEV2"]
 
 
+# The first instance of a call signature (every constructor argument; the
+# rank and device index aside, the kernels take them at launch) builds every
+# kernel such an instance may launch, its workers side by side, before the
+# instance is made (aiter/ops/flydsl/call_warm_up.py).
+@strict_methods(
+    "forward", "forward_small_m", "forward_prequant", "quantize",
+    "preload_aot_bundles", "preload_stage1_bundle", "preload_stage2_bundle",
+)
 class MegaMoEV2:
     """Fused dispatch, GEMM1, GEMM2, and combine with one in-flight launch per instance."""
 
@@ -59,6 +67,7 @@ class MegaMoEV2:
     supports_combine_mask = True
 
     # fmt: off
+    @replayed_entry("mega_moe_v2")
     def __init__(self, *, rank: int, world_size: int, model_dim: int, inter_dim: int, experts: int, topk: int,
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
         max_tok_per_rank: int, mega_scheme: str = "fixedslot", stage2_p2p_quant: str = "auto",
@@ -161,46 +170,6 @@ class MegaMoEV2:
             ),
             large_m=large_m and not self.large_m_dropped,
         )
-        # Unless AITER_FLYDSL_AOT_WARM_UP=0, the first instance of a profile in
-        # this process builds the profile's kernels side by side (the MegaMoE
-        # replay, one worker a share of them), which its launches would build
-        # one after another. Only an instance whose kernels the replay builds:
-        # another scheme, Stage2 quant or fanout requests other kernels, which
-        # its launches build. The replay's instance is a routed one with the
-        # default small-input capacities, whose kernels include those of an
-        # instance that never routes or has fewer of them.
-        if mega_scheme == "fixedslot" and stage2_p2p_quant == "auto" and not fanout_masks:
-            warmed_up = small_m_mtprs_for(self.mtpr)
-            launch_built = sorted(set(self._bundle_plan.small_m_mtprs) - set(warmed_up))
-            if launch_built:
-                logger.info(
-                    "MegaMoEV2: the small-input capacities %s are not the AOT warm-up's "
-                    "(%s): their kernels are built at their first launch",
-                    launch_built, warmed_up,
-                )
-            from aiter.jit.core import AITER_CONFIGS
-            from aiter.ops.flydsl.aot_warm_up import warm_up_instance
-
-            warm_up_instance(
-                "aiter.aot.flydsl.mega_moe",
-                "gfx950",
-                # The combine kernels are parameterized by the tuned rows of
-                # the device, which the table names by the name of device 0
-                # (flydsl_dispatch_combine_intranode_op._detect_gpu_model).
-                tables=(AITER_CONFIGS.AITER_CONFIG_DISPATCH_COMBINE_INTRANODE_FILE,),
-                device_name=torch.cuda.get_device_properties(0).name,
-                world_size=self.world_size,
-                experts_per_rank=self.epr,
-                topk=self.topk,
-                model_dim=self.model_dim,
-                inter_dim=self.inter_dim,
-                mtpr=self.mtpr,
-                quant=quant,
-                swiglu_limit=self.swiglu_limit,
-                act=self.act,
-                situ_beta=self.situ_beta,
-                situ_linear_beta=self.situ_linear_beta,
-            )
         self._active_bundle_entry = None
         self.max_recv = self.world_size * self.mtpr
         compact = not self._bundle_plan.fixed_slot_dispatch

@@ -259,6 +259,24 @@ def _run_one_to_file(
     os.environ.pop(_SLOTS_ENV, None)
     configure_worker_subprocesses()
     result = worker(**kwargs)
+    if os.environ.get("AITER_FLYDSL_AOT_ENTRIES_ONLY") == "1":
+        # A warm-up's replay: an entry whose export failed (and was compiled
+        # on the JIT path instead) fails the job, so that the replay is not
+        # stamped as if it had built it.
+        from aiter.ops.flydsl.aot_cache import take_export_failures
+
+        failures = take_export_failures()
+        if failures:
+            print(
+                f"  [FAIL] {kwargs.get('kernel_name', '?')}: export failed: "
+                + "; ".join(failures[:3]),
+                flush=True,
+            )
+            result = {
+                "kernel_name": kwargs.get("kernel_name", "?"),
+                "compile_time": None,
+                "error": f"export failed: {failures[0]}",
+            }
     tmp_path = out_path + ".tmp"
     with open(tmp_path, "w") as f:
         json.dump(result, f)
@@ -647,11 +665,11 @@ def run_jobs_parallel(
     return out
 
 
-# The replay modules whose tuned shapes the runtime warms up, each at its
-# first lookup on the device (``gemm_op_common.warm_up_tuned_shape``,
-# ``moe_warm_up.warm_up_tuned_shape``, ``aiter/ops/flydsl/aot_warm_up.py``),
-# and the MegaMoE replay, whose profile the first ``MegaMoEV2`` instance of a
-# process warms up (``aot_warm_up.warm_up_instance``): no build runs them, so
+# The replay modules whose kernels the runtime builds on the device instead:
+# a tuned GEMM shape at its first lookup (``gemm_op_common.warm_up_tuned_shape``,
+# ``aiter/ops/flydsl/aot_warm_up.py``), a fused-MoE call and a MegaMoE
+# instance at their first call with a call signature
+# (``aiter/ops/flydsl/call_warm_up.py``): no build runs them, so
 # a wheel carries no GEMM, MoE or MegaMoE kernel, unless
 # ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1`` (``AITER_FLYDSL_AOT_PREBUILD_MOE=1``,
 # ``AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1``) asks for it, e.g. for an image
@@ -669,8 +687,9 @@ PREBUILD_ENVS = {
 
 
 def prebuild_asked(env_name: str) -> bool:
-    """Whether a build was asked to prebuild what ``env_name`` names."""
-    return os.environ.get(env_name, "0").strip() == "1"
+    """Whether a build was asked to prebuild what ``env_name`` names:
+    ``1``, ``true``, ``yes`` or ``on`` (any case)."""
+    return os.environ.get(env_name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 # The FlyDSL AOT modules setup.py runs beside the MoE and MegaMoE replays,
@@ -802,6 +821,17 @@ def _failed_stage(error: Exception) -> Future:
     return outcome
 
 
+def _build_host_modules() -> None:
+    """Build the C++ modules ``import aiter`` builds, in a replay process of
+    one target arch (as the MoE stage does before its replays start)."""
+    import subprocess
+
+    targets = sorted(aot_target_archs() or ()) or ["gfx950"]
+    subprocess.run(
+        [sys.executable, "-c", "import aiter"], env=replay_env(targets[0]), check=True
+    )
+
+
 def run_aot(cache_dir: str) -> None:
     """Build the FlyDSL AOT cache a build ships, as ``setup.py`` does: by
     default nothing. The MegaMoE profiles only with
@@ -825,6 +855,12 @@ def run_aot(cache_dir: str) -> None:
     prebuild_moe = prebuild_asked(PREBUILD_MOE_ENV)
     prebuild_mega_moe = prebuild_asked(PREBUILD_MEGA_MOE_ENV)
     stage_count = prebuild_moe + prebuild_mega_moe + len(AOT_MODULES)
+    if os.path.isdir(cache_dir):
+        # An earlier build's (a reinstall in place): aiter takes the directory
+        # for FlyDSL's cache whenever it exists, so what this build does not
+        # prebuild must not be left there, built from other sources.
+        print(f"[aiter] FlyDSL AOT: removing an earlier build's {cache_dir}")
+        shutil.rmtree(cache_dir)
     if not stage_count:
         print(
             "[aiter] FlyDSL AOT: nothing to prebuild (the runtime builds the "
@@ -885,8 +921,13 @@ def run_aot(cache_dir: str) -> None:
             if prebuild_moe:
                 outcomes.append(pool.submit(moe_stage))
             else:
-                # Each replay process builds the C++ modules it imports.
-                host_modules_built.set()
+                # The MoE stage builds the C++ modules every replay imports;
+                # without it they are built here, once and with the whole
+                # budget, not by each replay with its own arch's flags.
+                try:
+                    _build_host_modules()
+                finally:
+                    host_modules_built.set()
             try:
                 host_modules_built.wait()
                 if prebuild_mega_moe:

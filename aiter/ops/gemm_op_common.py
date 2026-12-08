@@ -138,7 +138,7 @@ def warm_up_tuned_shape(
     that is not cached need not ask again): not while the warm-up is off,
     which a tuner may turn on again."""
     for switch in _WARM_UP_SWITCHES:
-        if os.environ.get(switch, "").strip() == "0":
+        if os.environ.get(switch, "").strip().lower() in ("0", "false", "no", "off"):
             return False
     try:
         from .flydsl import aot_warm_up
