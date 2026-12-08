@@ -1,0 +1,1799 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2025-2026 FlyDSL Project Contributors
+
+"""FP8, BF16 or MXFP4 paged-attention decode on gfx942/gfx950/gfx1250.
+
+MiniMax-M3.1 copy of the FlyDSL pa_decode kept beside ROCm/aiter#8819's
+``pa_decode``: the gfx1250 NVFP4 wave pipeline (``nvfp4_buffers``), ``page_groups``,
+plan-free cluster merges (``plan_free``, ``xcd_rows``, ``cluster_rows``) and the
+head-major (row, KV head) dispatch. Kernels live in ``kernels.pa_decode_m31*``
+under their own symbol names.
+
+Cache layouts are logical, not preshuffled. K/V use E4M3 FNUZ on gfx942 and
+OCP on gfx950/gfx1250. See ``kernels.pa_decode_m31_kernel`` for Q/P quantization and
+MFMA/WMMA specialization details. Native BF16 uses unscaled, 8-element packed
+K/V caches. gfx1250 also accepts FP16 queries and plain BF16 V caches. MXFP4 K/V
+(e2m1 data, e8m0 scale per 32 elements) run on gfx950, NVFP4 K/V (e2m1 data, E4M3
+scale per 16 elements) on gfx1250, see ``pa_decode_m31``.
+"""
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+import torch
+
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.triton.utils.device_info import get_num_xcds
+from aiter.utility import dtypes
+
+from .kernels.pa_decode_m31_kernel import (
+    CLUSTER_PARTITIONS,
+    KV_COMPUTE_BLOCK,
+    MERGE_HEAD_DIM,
+    MERGE_PARTITIONS,
+    compile_pa_decode_tile,
+    nvfp4_wave_tile,
+)
+from .kernels.pa_decode_m31_plan import (
+    PADecodePlan,
+    plan_pa_decode_m31,  # noqa: F401
+)
+from .kernels.pa_decode_m31_reduce import (
+    DUAL_REGISTER_PARTITIONS,
+    REGISTER_PARTITIONS,
+    SPLIT_GROUPS,
+    SPLIT_PARTITIONS,
+    compile_pa_decode_m31_ps_reduce,
+)
+from .kernels.tensor_shim import (
+    _run_compiled,
+    get_dtype_str,
+    ptr_arg,
+    torch_to_fx_dtype,
+)
+
+
+def launch_pa_decode_m31_ps_reduce(
+    output: torch.Tensor,
+    exp_sums: torch.Tensor,
+    max_logits: torch.Tensor,
+    logits: torch.Tensor,
+    sink_token: torch.Tensor | None,
+    stride_output_bs: int,
+    stride_output_len: int,
+    stride_output_kv_head: int,
+    stride_output_group_size: int,
+    stride_exp_sums_head: int,
+    stride_exp_sums_part: int,
+    stride_logits_head: int,
+    stride_logits_part: int,
+    stride_logits_group: int,
+    *,
+    query_seq_len: int,
+    query_group_size: int,
+    head_size: int,
+    max_partitions: int,
+    stream: torch.cuda.Stream,
+    reduce_info: torch.Tensor,
+    quantized_output: torch.Tensor | None = None,
+    output_scale: torch.Tensor | None = None,
+    store_output: bool = True,
+) -> None:
+    """Reduce packed partials; every sequence has at most ``max_partitions``.
+
+    ``quantized_output`` / ``output_scale`` (contiguous, the former with
+    ``output``'s strides) also take the MXFP8 output of the reduced rows
+    (``kernels.pa_decode_m31.op_mxfp8``); ``store_output=False`` then skips the
+    BF16/FP16 store."""
+    quant_mx = quantized_output is not None
+    props = torch.cuda.get_device_properties(output.device)
+    if max_partitions > props.multi_processor_count:
+        raise ImportError(
+            "FlyDSL pa_decode reduce supports at most "
+            f"{props.multi_processor_count} partitions"
+        )
+    arch = get_gfx_runtime()
+    wave = props.warp_size
+    register_partitions = min(REGISTER_PARTITIONS, wave)
+    max_cta_waves = 1024 // wave
+    batch, kv_heads = output.shape[0], output.shape[2]
+    rows = query_seq_len * query_group_size
+    # Exact bounds keep the register ladder short; above a wave a power of two
+    # bounds the specialization count. Per-sequence buffer bounds zero-fill
+    # partitions beyond the live count, so rounding past the bound is safe.
+    partitions = max_partitions
+    if partitions > register_partitions:
+        partitions = min(
+            props.multi_processor_count, 1 << (partitions - 1).bit_length()
+        )
+    # A per-sequence span <= INT32_MAX keeps every attempted byte offset,
+    # including inactive partitions, below 2**32, so out-of-bounds reads
+    # cannot wrap back into valid data.
+    if not (
+        stride_logits_group == head_size
+        and stride_logits_part == rows * head_size
+        and 0 <= stride_logits_head <= 2**31 - 1
+        and partitions * stride_logits_part * logits.element_size() <= 2**31 - 1
+    ):
+        raise NotImplementedError(
+            "FlyDSL pa_decode reduce requires packed partial rows spanning at "
+            "most 2**31 - 1 bytes per sequence"
+        )
+    # Paired loads need dword alignment; scalar output stores do not. The
+    # register-only kernel pairs only D128/D256: at larger heads, halving its
+    # waves costs more latency hiding than the wider loads save.
+    dual = partitions > register_partitions
+    pairs = (
+        (head_size % 128 == 0 if dual else head_size in (128, 256))
+        and logits.dtype in (torch.bfloat16, torch.float16)
+        and logits.data_ptr() % 4 == 0
+        and stride_logits_head % 2 == 0
+    )
+    ctas = batch * kv_heads * rows
+    groups, num_xcds = 1, 0
+    if (
+        not dual
+        and arch in ("gfx1250", "gfx1250-strict")
+        and partitions > SPLIT_PARTITIONS
+    ):
+        # Register rungs above 16 partitions split their loads over groups,
+        # within the same wave budget as the dual-mode CTA.
+        group_waves = head_size // wave // (2 if pairs else 1)
+        budget = max_cta_waves * props.multi_processor_count
+        while (
+            2 * groups <= SPLIT_GROUPS
+            and 2 * groups * group_waves <= max_cta_waves
+            and 2 * groups * group_waves * ctas <= budget
+        ):
+            groups *= 2
+    if dual:
+        # Partition groups fill the CTA while the grid stays within 16 waves
+        # per CU. D128 sequences averaging at most 32 partitions keep one, or
+        # on gfx1250 the four that split their 32-partition rung.
+        group_waves = head_size // wave // (2 if pairs else 1)
+        budget = max_cta_waves * props.multi_processor_count
+        max_groups = max_cta_waves // group_waves
+        if head_size == 128 and exp_sums.shape[1] <= DUAL_REGISTER_PARTITIONS * batch:
+            max_groups = SPLIT_GROUPS if arch in ("gfx1250", "gfx1250-strict") else 1
+        while 2 * groups <= max_groups and 2 * groups * group_waves * ctas <= budget:
+            groups *= 2
+        per_seq = rows * kv_heads
+        if (
+            arch not in ("gfx1250", "gfx1250-strict")
+            and ctas * group_waves >= budget
+            and batch * per_seq * per_seq <= 2**30
+        ):
+            num_xcds = get_num_xcds()
+    if quant_mx and batch * (rows * kv_heads) ** 2 <= 2**30:
+        # A token's E8M0 scale row (64 bytes at GQA16 D128) takes bytes from
+        # each of its rows' CTAs. Spread over the XCDs, those partial writes
+        # of one line cost the reducer of 512 sequences 2.7 us; a contiguous
+        # run of CTAs a XCD keeps a token's CTAs in one L2.
+        num_xcds = get_num_xcds()
+    num_xcds = num_xcds if num_xcds > 1 else 0
+    compiled = compile_pa_decode_m31_ps_reduce(
+        architecture=arch,
+        max_context_partition_num=partitions,
+        head_size=head_size,
+        output_dtype_str=get_dtype_str(output.dtype),
+        logits_dtype_str=get_dtype_str(logits.dtype),
+        sink_dtype_str=get_dtype_str(
+            output.dtype if sink_token is None else sink_token.dtype
+        ),
+        use_sinks=sink_token is not None,
+        query_group_size=query_group_size,
+        pairs=pairs,
+        parallel_groups=groups,
+        num_xcds=num_xcds,
+        **({"quant_mx": True, "store_output": store_output} if quant_mx else {}),
+    )
+    sink_ptr = (
+        flyc.from_c_void_p(torch_to_fx_dtype(output.dtype), 0)
+        if sink_token is None
+        else ptr_arg(sink_token, torch_to_fx_dtype(sink_token.dtype))
+    )
+    _run_compiled(
+        compiled["launch"],
+        ptr_arg(output, torch_to_fx_dtype(output.dtype)),
+        ptr_arg(exp_sums, fx.Float32),
+        ptr_arg(max_logits, fx.Float32),
+        ptr_arg(logits, torch_to_fx_dtype(logits.dtype)),
+        sink_ptr,
+        stride_output_bs,
+        stride_output_len,
+        stride_output_kv_head,
+        stride_output_group_size,
+        stride_exp_sums_head,
+        stride_exp_sums_part,
+        stride_logits_head,
+        stride_logits_part,
+        stride_logits_group,
+        query_seq_len,
+        batch,
+        kv_heads,
+        ptr_arg(reduce_info, fx.Int32),
+        -(-(1 << 30) // rows),
+        -(-(1 << 30) // (rows * kv_heads)),
+        ptr_arg(quantized_output, fx.Uint8),
+        ptr_arg(output_scale, fx.Uint8),
+        stream,
+    )
+
+
+def _pa_decode_mxfp4(
+    output,
+    query,
+    k_data,
+    v_data,
+    k_scale,
+    v_scale,
+    context_lengths,
+    block_tables,
+    softmax_scale,
+    exp_sums,
+    max_logits,
+    temporary_output,
+    work_plan,
+    max_context_length,
+):
+    """MXFP4 K/V on gfx950: ``kv_dtype=dtypes.fp4x2`` of the shared tile kernel."""
+    if get_gfx_runtime() != "gfx950":
+        raise NotImplementedError("MXFP4 pa_decode supports gfx950")
+    # fp4x2 data and fp8_e8m0 scale views are the same bytes as uint8 ones.
+    k_data, v_data, k_scale, v_scale = (
+        (
+            t.view(torch.uint8)
+            if isinstance(t, torch.Tensor)
+            and t.dtype in (dtypes.fp4x2, dtypes.fp8_e8m0)
+            else t
+        )
+        for t in (k_data, v_data, k_scale, v_scale)
+    )
+    dev = query.device
+    num_seqs, num_q_heads, head_dim = query.shape
+    num_kv_heads = k_data.shape[1]
+    group = num_q_heads // num_kv_heads
+    if head_dim != 128 or num_q_heads % num_kv_heads or group > 16:
+        raise NotImplementedError(
+            "MXFP4 pa_decode needs head_dim 128 and 1..16 query heads per KV head, "
+            f"got query {tuple(query.shape)} over {num_kv_heads} KV heads"
+        )
+    if query.dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+        raise TypeError(
+            f"MXFP4 pa_decode needs an e4m3 or bf16 query, got {query.dtype}"
+        )
+    if output.dtype != torch.bfloat16 or output.shape != query.shape:
+        raise TypeError("MXFP4 pa_decode needs a bf16 output shaped like the query")
+    if output.device != dev:
+        raise ValueError(f"output must be on the query device ({dev})")
+    if any(t.stride(2) != 1 for t in (query, output)) or any(
+        x * t.element_size() % 16 for t in (query, output) for x in t.stride()[:2]
+    ):
+        raise ValueError(
+            "MXFP4 pa_decode needs 16 B query and output row/head strides and a "
+            "contiguous head_dim axis"
+        )
+    # The kernel adds row and head offsets in i32 (query bytes, output elements);
+    # keep the end of the last head_dim chunk within 2**31 - 1 bytes for both.
+    for name, t in (("query", query), ("output", output)):
+        if (
+            (t.shape[0] - 1) * t.stride(0) + (t.shape[1] - 1) * t.stride(1) + t.shape[2]
+        ) * t.element_size() > 2**31 - 1:
+            raise ValueError(
+                f"MXFP4 pa_decode {name} must span at most 2**31 - 1 bytes"
+            )
+    # K and V are data views [pages, kv_heads, 128, 64] and e8m0 scale views
+    # [pages, kv_heads, 128, 4] of one page; the four share page and head strides.
+    page_head_strides = k_data.stride()[:2]
+    if any(x % 16 or x >= 2**31 for x in page_head_strides):
+        raise ValueError(
+            "MXFP4 page and head strides must be multiples of 16 and fit i32"
+        )
+    for name, t, tail in (
+        ("key_cache", k_data, 64),
+        ("value_cache", v_data, 64),
+        ("key_scale", k_scale, 4),
+        ("value_scale", v_scale, 4),
+    ):
+        if not isinstance(t, torch.Tensor):
+            raise TypeError(
+                f"{name} must be a uint8 torch.Tensor, got {type(t).__name__}"
+            )
+        if (
+            t.dtype != torch.uint8
+            or t.device != dev
+            or t.shape[0] != k_data.shape[0]
+            or tuple(t.shape[1:]) != (num_kv_heads, 128, tail)
+            or t.stride() != (*page_head_strides, tail, 1)
+        ):
+            raise ValueError(
+                f"{name} must be a uint8 [{k_data.shape[0]} pages, {num_kv_heads}, "
+                f"128, {tail}] view (or {'fp4x2' if tail == 64 else 'fp8_e8m0'}) "
+                f"on {dev} with the key cache's page count, page and head strides, "
+                f"got {t.dtype} {tuple(t.shape)} {t.stride()}"
+            )
+        # mxfp4_init loads data as 16 B and scale as 4 B aligned.
+        align = 16 if tail == 64 else 4
+        if t.data_ptr() % align:
+            raise ValueError(f"{name} base pointer must be {align} B aligned")
+    if block_tables.dtype != torch.int32 or context_lengths.dtype != torch.int32:
+        raise TypeError("block_tables and context_lengths must be int32")
+    if context_lengths.shape[0] != num_seqs or block_tables.shape[0] != num_seqs:
+        raise ValueError(
+            f"query.shape[0] ({num_seqs}) must match context_lengths.shape[0] "
+            f"({context_lengths.shape[0]}) and block_tables.shape[0] "
+            f"({block_tables.shape[0]})"
+        )
+    for name, t in (
+        ("block_tables", block_tables),
+        ("context_lengths", context_lengths),
+    ):
+        if t.device != dev or not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous on the query device ({dev})")
+    if num_seqs == 0:
+        return
+    max_blocks_per_seq = block_tables.shape[1]
+    schedule_context_length = max_blocks_per_seq * 128
+    if max_context_length is not None:
+        if not 0 <= max_context_length <= schedule_context_length:
+            raise ValueError("max_context_length must be within block-table capacity")
+        schedule_context_length = -(-max_context_length // 128) * 128
+    same_strides = query.stride()[:2] == output.stride()[:2]
+    if work_plan is None and not same_strides:
+        raise ValueError("without a work_plan the output needs the query's strides")
+    if work_plan is not None:
+        work_plan.validate(num_seqs, num_kv_heads, dev)
+        if work_plan.sliding_window:
+            raise ValueError("sliding_window must match work_plan.sliding_window")
+    # One task per sequence needs neither the plan nor the reducer.
+    direct = work_plan is None or (work_plan.max_partitions == 1 and same_strides)
+    capacity = num_seqs if direct else work_plan.capacity
+    with torch.cuda.device(dev):
+        compiled = compile_pa_decode_tile(
+            head_dim=head_dim,
+            query_group_size=group,
+            block_size=128,
+            num_seqs=num_seqs,
+            num_kv_heads=num_kv_heads,
+            num_compute_units=torch.cuda.get_device_properties(
+                dev
+            ).multi_processor_count,
+            num_partitions=1 if direct else work_plan.max_partitions,
+            softmax_scale=softmax_scale,
+            query_dtype=query.dtype,
+            kv_dtype=dtypes.fp4x2,
+            work_capacity=capacity,
+            max_context_length=schedule_context_length,
+            direct_output=direct,
+        )
+    pmax = psum = pout = output
+    if not direct:
+        shape = (num_kv_heads, capacity, group)
+        scratch = []
+        for name, t, expected, dtype in (
+            ("max_logits", max_logits, shape, torch.float32),
+            ("exp_sums", exp_sums, shape, torch.float32),
+            ("temporary_output", temporary_output, (*shape, head_dim), output.dtype),
+        ):
+            if t is None:
+                t = torch.empty(expected, dtype=dtype, device=dev)
+            if (
+                tuple(t.shape) != expected
+                or t.dtype != dtype
+                or t.device != dev
+                or not t.is_contiguous()
+            ):
+                raise ValueError(
+                    f"{name} must be contiguous {dtype} {expected} on {dev}"
+                )
+            scratch.append(t)
+        pmax, psum, pout = scratch
+    with torch.cuda.device(dev):
+        stream = torch.cuda.current_stream(dev)
+        _run_compiled(
+            compiled["launch"],
+            ptr_arg(pmax, fx.Float32),
+            ptr_arg(psum, fx.Float32),
+            ptr_arg(pout, torch_to_fx_dtype(pout.dtype)),
+            ptr_arg(query, torch_to_fx_dtype(query.dtype)),
+            ptr_arg(k_data, fx.Float4E2M1FN),
+            ptr_arg(v_data, fx.Float4E2M1FN),
+            ptr_arg(block_tables, fx.Int32),
+            ptr_arg(k_scale, fx.Float8E8M0FNU),
+            ptr_arg(v_scale, fx.Float8E8M0FNU),
+            max_blocks_per_seq,
+            num_seqs,
+            num_kv_heads,
+            *page_head_strides,
+            query.stride(0),
+            query.stride(1),
+            ptr_arg(context_lengths if direct else work_plan.work_info, fx.Int32),
+            capacity,
+            stream,
+        )
+        if direct:
+            return
+        output_5d = output.reshape(num_seqs, 1, num_kv_heads, group, head_dim)
+        launch_pa_decode_m31_ps_reduce(
+            output_5d,
+            psum,
+            pmax,
+            pout,
+            None,
+            *output_5d.stride()[:4],
+            pmax.stride(0),
+            pmax.stride(1),
+            pout.stride(0),
+            pout.stride(1),
+            pout.stride(2),
+            query_seq_len=1,
+            query_group_size=group,
+            head_size=head_dim,
+            # Not bounded by max_context_length: a task may own more tokens than it.
+            max_partitions=min(work_plan.max_partitions, capacity),
+            stream=stream,
+            reduce_info=work_plan.reduce_info,
+        )
+
+
+def _check_nvfp4_kv(key_cache, value_cache, key_scale, value_scale, head_dim, dev):
+    """Raise unless the four NVFP4 planes are what the gfx1250 tile reads.
+
+    Payload: contiguous [pages, kv_heads, 128, head_dim // 2] bytes. Scales: E4M3
+    [pages, kv_heads, 128, head_dim // 16] with contiguous rows and pages, page
+    and head strides shared by K and V, 16-byte aligned (the tile DMAs one
+    (page, KV head) of 128 rows as a single span).
+    """
+    if head_dim != 128:
+        raise NotImplementedError(f"NVFP4 pa_decode needs head_dim 128, got {head_dim}")
+    pages, heads = key_cache.shape[:2]
+    payload_shape = (pages, heads, 128, head_dim // 2)
+    for name, t in (("key_cache", key_cache), ("value_cache", value_cache)):
+        if (
+            t.dim() != 4
+            or tuple(t.shape) != payload_shape
+            or t.dtype not in (torch.uint8, dtypes.fp4x2)
+            or t.device != dev
+            or not t.is_contiguous()
+            or t.data_ptr() % 16
+        ):
+            raise ValueError(
+                f"NVFP4 {name} must be a contiguous, 16 B aligned uint8/fp4x2 "
+                f"{list(payload_shape)} on {dev}, got {t.dtype} {tuple(t.shape)} "
+                f"{t.stride()}"
+            )
+    if not isinstance(value_scale, torch.Tensor):
+        raise TypeError("NVFP4 value_scale must be a torch.Tensor")
+    scale_shape = (pages, heads, 128, head_dim // 16)
+    strides = key_scale.stride()
+    for name, t in (("key_scale", key_scale), ("value_scale", value_scale)):
+        if (
+            t.dim() != 4
+            or tuple(t.shape) != scale_shape
+            or t.dtype != torch.float8_e4m3fn
+            or t.device != dev
+            or t.stride() != strides
+            or t.stride()[2:] != (head_dim // 16, 1)
+            or any(x % 16 for x in t.stride()[:2])
+            or t.data_ptr() % 16
+        ):
+            raise ValueError(
+                f"NVFP4 {name} must be a float8_e4m3fn {list(scale_shape)} view on "
+                f"{dev} with contiguous 128-row pages, 16 B aligned page and head "
+                f"strides shared by K and V, got {t.dtype} {tuple(t.shape)} "
+                f"{t.stride()}"
+            )
+
+
+# Validated launches of the tile kernel that writes the final output (direct or
+# cluster merge, no reducer, no fallback quant), keyed by everything the checks
+# and the dispatch below read except tensor addresses (`_launch_signature`). A
+# repeated call with the same signature skips the checks and the dispatch and
+# only re-reads the addresses. Bounded: a full table is cleared.
+_VALIDATED_LAUNCHES: dict = {}
+_VALIDATED_LAUNCHES_MAX = 1024
+
+
+def _tensor_signature(t):
+    if t is None:
+        return None
+    if type(t) is not torch.Tensor:
+        raise TypeError
+    return (t.shape, t.stride(), t.dtype, t.get_device())
+
+
+def _launch_signature(
+    tensors,
+    scalars,
+    work_plan,
+):
+    """Hashable key of a call, or None when it must take the checked path
+    (non-tensor or subclass operands, a plan of another type)."""
+    if type(work_plan) is not PADecodePlan:
+        return None
+    try:
+        sigs = tuple(_tensor_signature(t) for t in tensors)
+        # The plan's fields, not its identity: a per-forward plan of the same
+        # shape (ATOM's sparse prefill builds one per forward) reuses the launch,
+        # which reads the plan's tensors and capacity at call time.
+        plan = (
+            work_plan.num_kv_heads,
+            work_plan.max_partitions,
+            work_plan.sliding_window,
+            work_plan.query_length,
+            work_plan.max_batch_size,
+            _tensor_signature(work_plan.work_info),
+            _tensor_signature(work_plan.reduce_info),
+            _tensor_signature(work_plan.arrival_counters),
+        )
+    except TypeError:
+        return None
+    return (sigs, scalars, plan, torch.cuda.current_device())
+
+
+def pa_decode_m31(
+    output: torch.Tensor,  # [num_seqs * query_length, num_query_heads, head_size]
+    query: torch.Tensor,  # [num_seqs * query_length, num_query_heads, head_size]
+    key_cache: torch.Tensor,  # [num_blocks, num_kv_heads, head_size // x, kv_block_size, x]
+    value_cache: torch.Tensor,  # [num_blocks, num_kv_heads, head_size, kv_block_size] or [num_blocks, num_kv_heads, kv_block_size // x, head_size, x]
+    context_lengths: torch.Tensor,  # [num_seqs]
+    block_tables: torch.Tensor,  # [num_seqs, max_num_blocks_per_seq]
+    softmax_scale: float,
+    query_length: int,
+    *,
+    context_partition_size: int = 256,
+    compute_type: torch.dtype | None = None,
+    query_scale: torch.Tensor = None,
+    key_scale: torch.Tensor = None,  # [num_blocks, num_kv_heads, kv_block_size, 1]
+    value_scale: torch.Tensor = None,  # [num_blocks, num_kv_heads, kv_block_size, 1]
+    exp_sums: torch.Tensor = None,  # [num_kv_heads, capacity, query_length * query_group_size]
+    max_logits: torch.Tensor = None,  # [num_kv_heads, capacity, query_length * query_group_size]
+    temporary_output: torch.Tensor = None,  # [num_kv_heads, capacity, query_length * query_group_size, head_size]
+    quantized_output: torch.Tensor = None,  # optional FP8, same shape/strides as output
+    output_scale: torch.Tensor = None,  # optional FP32 [num_seqs * query_length, 1], or E8M0 [.., H * D // 32]
+    alibi_slopes: torch.Tensor = None,
+    sinks: torch.Tensor = None,
+    sliding_window: int = 0,
+    work_plan: PADecodePlan | None = None,
+    max_context_length: int | None = None,
+    mask_unowned_kv: bool = True,
+    store_output: bool = True,
+    quantized_pad_rows: int = 0,
+    page_groups: int | None = None,
+    xcd_rows: int = 0,
+    plan_free: bool = False,
+    cluster_rows: int = 1,
+    head_rows: int = 0,
+    head_kv: int = 0,
+) -> None:
+    """Decode FP8 or BF16 K/V using 256-token compute tiles.
+
+    Supports page sizes 16/64/128. BF16 head dimensions are multiples of 64
+    up to 1024; FP8 supports 64 and multiples of 128 up to 1024.
+    K/V scales are [1] or [num_blocks, num_kv_heads, block_size, 1].
+    A non-transposed 4D key cache is not implemented.
+
+    The gfx950 FP8 head-256 page-16/64 pipe supports both packed V layouts,
+    per-tensor or per-token scales, and sliding windows, with at most 32
+    query rows (query_length times the GQA group size).
+
+    ``compute_type=None`` infers compute from the cache dtype. BF16 K/V requires
+    no K/V scales and uses x=8; FP8 uses x=16. gfx942/gfx950 require BF16 queries
+    and vectorized 5D BF16 caches. gfx1250 also supports FP16 queries and plain
+    BF16 V caches, with head dimensions 64 or multiples of 128 up to 1024.
+    BF16 Q/P operands stay
+    in BF16 and softmax statistics and MFMA accumulation stay in FP32.
+    gfx942/gfx950 BF16 automatically splits query positions to keep each CTA
+    within 64 KiB of LDS; a single query's GQA rows must fit that limit. gfx1250
+    splits BF16 D1024/G16/MTP4 with transposed page128 caches and full attention
+    into separate query CTAs. Q/K and V/output
+    head dimensions must match.
+    ALiBi and externally quantized queries are unsupported.
+
+    ``quantized_output`` and ``output_scale`` opt into the MiniMax-M3 sparse
+    output epilogue. They must be supplied together. The epilogue writes OCP
+    FP8 in the same logical layout as ``output`` and one contiguous FP32
+    descale per flattened query token, shape ``[num_seqs * query_length, 1]``;
+    dequantization is ``quantized_output.float() * output_scale``. It is
+    intentionally limited to gfx1250 page16 sparse PA (page128 with NVFP4 K/V),
+    query_length=1, one KV head, GQA16, head_dim=128, and the direct or cluster8
+    output modes. Calls
+    that omit both tensors retain the existing output and dispatch unchanged.
+    With the quantized output, ``store_output=False`` skips the BF16/FP16
+    store: ``output`` then only fixes the layout and its contents are left
+    unspecified. ``quantized_pad_rows`` extra rows of ``quantized_output`` and
+    ``output_scale`` past the query rows (a token bucket padded past the
+    scheduled tokens) are written as FP8 zeros with a unit descale by the same
+    launch, so a consumer of the whole bucket reads finite, inert rows.
+
+    An E8M0 ``output_scale`` (``dtypes.fp8_e8m0`` or uint8), shaped
+    ``[num_seqs * query_length (+ quantized_pad_rows), num_query_heads *
+    head_dim // 32]`` and contiguous, selects the MXFP8 output instead (the
+    activation of a native MXFP8 GEMM such as o_proj's): one E8M0 scale per 32
+    consecutive elements of a token's row, scales row-major, and padded rows FP8
+    zeros with E8M0 1.0 scales. The FP8 bytes and scales are bit for bit the
+    BF16/FP16 output of the same call quantized with ceil-power-of-two scales:
+    ``code = ceil_pow2(max(amax, 1e-10) / 448)``, values
+    ``e4m3(clamp(x / 2**(code - 127), +-448))`` (``kernels.pa_decode_m31.op_mxfp8``).
+    The NVFP4 wave tile writes it in every output mode, other tiles through the
+    reducer, whose epilogue writes it too; same shape restrictions as the
+    per-token output.
+
+    MTP lengths include the query tokens and use dense causal masking.
+    Independently selected sparse queries need separate table rows and
+    query_length=1. Positive ``sliding_window`` includes each query's own
+    position; nonpositive values disable it.
+
+    ``work_plan`` is required and must be built with ``plan_pa_decode_m31`` before
+    calling decode. ``pa_decode_m31_tuning.prepare_pa_decode_m31_plan`` uses native
+    FlyDSL autotune to select its budget before graph capture. A cache miss uses
+    the device CU count for the gfx950 head-256 pipe shapes and twice that
+    otherwise; ``tune=True`` forces a search during preparation.
+    Decode and graph replay use the explicit plan without accessing autotune. Set its
+    partition cap with ``plan_pa_decode_m31(max_partitions=...)``. On gfx1250, when
+    sinks are absent and query/output strides match, a cap of one writes output
+    directly. So do plans with one task slot per sequence (capacity equal to
+    the batch, at most 8 partitions per sequence, head_dim <= 512): sequences
+    that still own several tasks merge them in the tile kernel using the plan's
+    arrival counters when partial scratch is eight-byte aligned. Otherwise,
+    when P = min(partition bound, max_partitions)
+    is in [2, 16], P CTAs per sequence fit the plan capacity or two per CU,
+    and the sequences times KV heads stay within 15 per 16 CUs (head_dim <=
+    512), each sequence's tasks run as one cluster of P workgroups that merges
+    them on chip. Other plans use packed scratch and the separate reducer.
+
+    ``sinks`` is a contiguous [num_query_heads] BF16/FP16/FP32 tensor on the
+    query device: unscaled zero-value logits shared across batch/MTP positions.
+    Each contributes once, independently of the window; -inf disables it and
+    +inf suppresses the head's output.
+
+    MXFP4 K/V (gfx950): ``key_cache``/``value_cache`` are data views
+    [pages, kv_heads, 128, 64] (``dtypes.fp4x2`` or uint8) and
+    ``key_scale``/``value_scale`` e8m0 views [pages, kv_heads, 128, 4]
+    (``dtypes.fp8_e8m0`` or uint8) of the same pages (the four share page and head
+    byte strides, multiples of 16). ``query`` is float8_e4m3fn, used as stored, or
+    bf16, quantized to e4m3 per head row in the kernel; ``output`` is bf16.
+    Supported: head_dim 128, block size 128, ``query_length`` 1, at most 16 query
+    heads per KV head. Refused: other block sizes, head dims and output dtypes,
+    sliding windows and sinks (``mask_unowned_kv`` has no effect: tokens past the
+    context are always masked). Scale bytes 0 and 255 are not supported in valid
+    rows. V is staged as bf16, so a V element above the bf16 maximum (3.39e38: e8m0
+    byte 254 with an e2m1 magnitude of 2 or more, byte 253 with 4 or more) widens to
+    infinity even when the normalized output is finite. ``work_plan=None`` is accepted for MXFP4 only: one task per sequence
+    writes its row directly (the output needs the query's row and head strides,
+    a context-0 row is zero-filled) and nothing is specialized on ``num_seqs``; a
+    plan with ``max_partitions == 1`` is served the same way. A task may span at
+    most 4096 pages in ``max_context_length``: pass a smaller one otherwise. A
+    real context longer than that bound is still fully attended (up to 2**19
+    tokens a task, the bound of the fixed PV shift, unchecked on the GPU).
+
+    NVFP4 K/V (gfx1250): ``key_cache``/``value_cache`` are packed e2m1 views
+    [pages, kv_heads, 128, head_dim // 2] (uint8 or ``dtypes.fp4x2``; element 2j in
+    the low nibble of byte j) and ``key_scale``/``value_scale`` are
+    ``torch.float8_e4m3fn`` views [pages, kv_heads, 128, head_dim // 16], one E4M3
+    scale per 16 consecutive elements of a token's head row, no other scale. The
+    scale dtype is what selects NVFP4 over MXFP4. The caches are contiguous; the
+    scales share page and head strides (multiples of 16 bytes) and are contiguous
+    within a page. Supported: head_dim 128, block size 128, f16/bf16 query and
+    output, up to 48 query rows (query_length x GQA), the dense causal MTP mask,
+    every gfx1250 output mode (direct, last-arriver and cluster merges, reducer),
+    and the FP8 output (``quantized_output``) with its page16 restrictions save
+    the page size: page 128, query_length 1, one KV head, GQA 16. Refused: sinks,
+    sliding windows and ALiBi. With up to 16
+    query rows a tile, QK is FP32 over the dequantized K and the query, split into
+    FP8 terms that reproduce BF16/FP16 to 2^-21 of each 16-dim block's maximum; V
+    is dequantized exactly (e2m1 x E4M3 fits BF16) and PV takes BF16 V and P.
+    Wider tiles also round the query to BF16. Tokens at or past a sequence's
+    context are read as zeros. ``AITER_FLYDSL_NVFP4_PA_LEGACY=1`` (read at import)
+    selects the earlier BF16-widening tile for every NVFP4 shape.
+
+    Refresh ``work_plan`` on the current stream after changing lengths. Its
+    max_partitions is bounded by device CUs. Match sliding_window and, for
+    windowed plans, query_length. Scratch is [KV heads, capacity, query rows
+    (, D)], with query rows = query_length * query_group_size.
+
+    ``max_context_length`` selects the scheduling bound, rounded up to
+    whole pages as in tuning. This keeps the selected specialization independent
+    of extra block-table padding. It is the caller's contract, including for
+    graph replay: every context length that will run must be at most
+    ``max_context_length``. The reducer and in-kernel merges size their
+    partition bound from it, so a smaller value can drop partitions and
+    silently truncate attention, including on graph replay.
+
+    ``mask_unowned_kv`` (default True) zeroes, on gfx942/gfx950, V bytes and
+    K/V scales of tokens at or past each sequence's context length before PV,
+    so pinned block-0 pages and the unwritten tail of the last page may hold
+    any bytes, including NaN. False skips that masking (slightly faster on
+    tiny boundary-tile-only calls); the caller must then keep those bytes and
+    scales finite. gfx1250 ignores it and always requires finite bytes.
+
+    NVFP4 wave-tile launch options (MiniMax-M3 sparse decode, gfx1250):
+    ``plan_free=True`` drops the plan lookups from the tile prologue: in the
+    one-partition direct output a CTA is a sequence, in a cluster merge a
+    cluster of P CTAs (P = the plan's ``max_partitions``, the plan built with
+    ``workgroup_budget = P x sequences``) takes min(P, tiles) even tile ranges;
+    the context lengths are read directly, every wave preloads the sequence's
+    page ids (``block_tables.shape[1] <= 32``) and the CTA splits the query
+    once. ``cluster_rows`` (2 or 4, plan-free clusters only) puts that many
+    sequences in one cluster of ``cluster_rows x P`` CTAs, so more rows stay
+    within the resident-cluster bound. ``page_groups`` (1, 2, 4) runs that many
+    groups of four waves a CTA, splitting a task's pages and merging in LDS.
+    ``xcd_rows`` dispatches that many consecutive sequences (one request's MTP
+    rows, which share most selected pages) on one XCD so they share its L2.
+    ``head_rows`` / ``head_kv`` (plan-free, one sequence a cluster, with
+    ``xcd_rows``): the sequences are (row, KV head) pairs of ``head_kv`` KV
+    heads, row-major, ``head_rows`` rows a request (dividing the rows); they
+    dispatch head-major, so an XCD's ``xcd_rows`` share holds whole (request,
+    KV head) groups (a TP1 decode with several KV heads).
+    None of them changes the math of a row: the same split (one group, the
+    plan's tile ranges) gives the planned launch's bytes.
+
+    GPU lengths and table entries are not checked. Callers must ensure
+    0 <= context_lengths[i] <= block_tables.shape[1] * block_size and used
+    block indices in [0, min(key_cache.shape[0], value_cache.shape[0])).
+    """
+    fp4_kv = isinstance(key_cache, torch.Tensor) and key_cache.dtype in (
+        torch.uint8,
+        dtypes.fp4x2,
+    )
+    # E4M3 block scales make packed e2m1 caches NVFP4; anything else is MXFP4.
+    nvfp4 = (
+        fp4_kv
+        and isinstance(key_scale, torch.Tensor)
+        and key_scale.dtype == torch.float8_e4m3fn
+    )
+    mxfp4 = fp4_kv and not nvfp4
+    scale_tensors = (
+        key_scale if isinstance(key_scale, torch.Tensor) else None,
+        value_scale if isinstance(value_scale, torch.Tensor) else None,
+    )
+    launch_key = _launch_signature(
+        (
+            output,
+            query,
+            key_cache,
+            value_cache,
+            context_lengths,
+            block_tables,
+            *scale_tensors,
+            exp_sums,
+            max_logits,
+            temporary_output,
+            quantized_output,
+            output_scale,
+        ),
+        (
+            softmax_scale,
+            query_length,
+            context_partition_size,
+            compute_type,
+            query_scale is None,
+            alibi_slopes is None,
+            sinks is None,
+            key_scale is None or scale_tensors[0] is not None,
+            value_scale is None or scale_tensors[1] is not None,
+            sliding_window,
+            max_context_length,
+            mask_unowned_kv,
+            store_output,
+            quantized_pad_rows,
+            page_groups,
+            xcd_rows,
+            plan_free,
+            cluster_rows,
+            head_rows,
+            head_kv,
+            # The direct merge path requires 8-byte aligned partials.
+            (
+                temporary_output.data_ptr() % 8
+                if isinstance(temporary_output, torch.Tensor)
+                else None
+            ),
+        ),
+        work_plan,
+    )
+    if launch_key is not None:
+        launch = _VALIDATED_LAUNCHES.get(launch_key)
+        if launch is not None:
+            launch(
+                output,
+                query,
+                key_cache,
+                value_cache,
+                block_tables,
+                *scale_tensors,
+                max_logits,
+                exp_sums,
+                temporary_output,
+                work_plan,
+                quantized_output,
+                output_scale,
+                context_lengths,
+            )
+            return
+
+    if not isinstance(work_plan, PADecodePlan) and not (mxfp4 and work_plan is None):
+        raise TypeError("work_plan must be a PADecodePlan")
+    if context_partition_size != KV_COMPUTE_BLOCK:
+        raise NotImplementedError(
+            "pa_decode only supports context_partition_size=256, "
+            f"got {context_partition_size}"
+        )
+    quant_output = quantized_output is not None or output_scale is not None
+    if (quantized_output is None) != (output_scale is None):
+        raise ValueError(
+            "quantized_output and output_scale must either both be provided or both "
+            "be None"
+        )
+    if not isinstance(store_output, bool):
+        raise TypeError(
+            f"store_output must be a bool, got {type(store_output).__name__}"
+        )
+    if not (store_output or quant_output):
+        raise ValueError("store_output=False requires quantized_output")
+    if (
+        isinstance(quantized_pad_rows, bool)
+        or not isinstance(quantized_pad_rows, int)
+        or quantized_pad_rows < 0
+    ):
+        raise ValueError("quantized_pad_rows must be a nonnegative int")
+    if quantized_pad_rows and not quant_output:
+        raise ValueError("quantized_pad_rows requires quantized_output")
+    if query_scale is not None:
+        raise NotImplementedError(
+            "pa_decode does not support externally quantized FP8 queries"
+        )
+    if alibi_slopes is not None:
+        raise NotImplementedError("pa_decode does not support ALiBi")
+    if not isinstance(sliding_window, int):
+        raise TypeError("sliding_window must be an int")
+    sliding_window = max(sliding_window, 0)
+    if not isinstance(query_length, int):
+        raise TypeError("query_length must be an int")
+    if query_length < 1:
+        raise ValueError(f"query_length must be positive, got {query_length}")
+
+    required_tensors = (
+        ("output", output),
+        ("query", query),
+        ("key_cache", key_cache),
+        ("value_cache", value_cache),
+        ("context_lengths", context_lengths),
+        ("block_tables", block_tables),
+    )
+    for name, tensor in required_tensors:
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"{name} must be a torch.Tensor, got {type(tensor).__name__}"
+            )
+    if quant_output:
+        for name, tensor in (
+            ("quantized_output", quantized_output),
+            ("output_scale", output_scale),
+        ):
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(
+                    f"{name} must be a torch.Tensor, got {type(tensor).__name__}"
+                )
+
+    expected_ranks = (
+        ("output", output, (3,)),
+        ("query", query, (3,)),
+        ("key_cache", key_cache, (4, 5)),
+        ("value_cache", value_cache, (4, 5)),
+        ("context_lengths", context_lengths, (1,)),
+        ("block_tables", block_tables, (2,)),
+    )
+    for name, tensor, ranks in expected_ranks:
+        if tensor.dim() not in ranks:
+            expected = " or ".join(f"{rank}D" for rank in ranks)
+            raise ValueError(
+                f"{name} must be {expected}, got shape {tuple(tensor.shape)}"
+            )
+
+    if mxfp4:
+        if query_length != 1:
+            raise NotImplementedError(
+                f"MXFP4 KV supports query_length 1, got {query_length}"
+            )
+        if sliding_window:
+            raise NotImplementedError(
+                f"MXFP4 KV supports no sliding window, got sliding_window={sliding_window}"
+            )
+        if sinks is not None:
+            raise NotImplementedError("MXFP4 KV supports no sinks, got sinks")
+        if compute_type not in (None, torch.uint8, dtypes.fp4x2):
+            raise NotImplementedError(
+                "MXFP4 KV takes compute_type None, uint8 or fp4x2, "
+                f"got {compute_type}"
+            )
+        return _pa_decode_mxfp4(
+            output,
+            query,
+            key_cache,
+            value_cache,
+            key_scale,
+            value_scale,
+            context_lengths,
+            block_tables,
+            softmax_scale,
+            exp_sums,
+            max_logits,
+            temporary_output,
+            work_plan,
+            max_context_length,
+        )
+
+    if nvfp4:
+        if sinks is not None or sliding_window:
+            raise NotImplementedError("NVFP4 KV supports no sinks or sliding window")
+        if compute_type not in (None, torch.uint8, dtypes.fp4x2):
+            raise NotImplementedError(
+                "NVFP4 KV takes compute_type None, uint8 or fp4x2, "
+                f"got {compute_type}"
+            )
+    trans_k = key_cache.dim() == 5 or nvfp4
+    if not trans_k:
+        raise NotImplementedError("Non-transposed key cache is not implemented")
+
+    num_seqs = context_lengths.shape[0]
+    total_q_rows, num_q_heads, head_dim = query.shape
+    if query.device.type != "cuda":
+        raise ValueError(f"query must be on a CUDA device, got {query.device}")
+    if num_q_heads < 1:
+        raise ValueError(f"query must contain at least one head, got {num_q_heads}")
+    if total_q_rows != num_seqs * query_length:
+        raise ValueError(
+            f"query.shape[0] ({total_q_rows}) must equal "
+            f"context_lengths.shape[0] * query_length ({num_seqs} * {query_length})"
+        )
+    if output.shape != query.shape:
+        raise ValueError(
+            f"output shape {tuple(output.shape)} must match "
+            f"query shape {tuple(query.shape)}"
+        )
+    if block_tables.shape[0] != num_seqs:
+        raise ValueError(
+            f"block_tables.shape[0] ({block_tables.shape[0]}) must match "
+            f"context_lengths.shape[0] ({num_seqs})"
+        )
+
+    trans_v = value_cache.dim() == 5 or nvfp4
+    if nvfp4:
+        num_blocks, num_kv_heads, block_size = key_cache.shape[:3]
+        _check_nvfp4_kv(
+            key_cache, value_cache, key_scale, value_scale, head_dim, query.device
+        )
+    else:
+        num_blocks, num_kv_heads, num_hgroups, block_size, hgroup_width = (
+            key_cache.shape
+        )
+    if num_kv_heads < 1:
+        raise ValueError(
+            f"key_cache must contain at least one KV head, got {num_kv_heads}"
+        )
+
+    arch = get_gfx_runtime()
+    if arch not in ("gfx942", "gfx950", "gfx1250"):
+        raise NotImplementedError(
+            f"pa_decode only supports gfx942, gfx950 and gfx1250, got {arch}"
+        )
+    if nvfp4 and arch != "gfx1250":
+        raise NotImplementedError(f"NVFP4 pa_decode supports gfx1250, not {arch}")
+    is_bf16_kv = key_cache.dtype == torch.bfloat16
+    expected_kv_dtype = torch.bfloat16 if is_bf16_kv else dtypes.fp8
+    if nvfp4:
+        expected_kv_dtype = compute_type = key_cache.dtype
+    compute_type = key_cache.dtype if compute_type is None else compute_type
+    if compute_type != expected_kv_dtype:
+        raise NotImplementedError(
+            f"pa_decode requires compute_type={expected_kv_dtype} for the KV cache "
+            f"on {arch}, got {compute_type}"
+        )
+    vector_width = 8 if is_bf16_kv else 16
+
+    # Enforce tile Q-load constraints and the reducer's 1024-thread limit.
+    q_chunk = head_dim // 16
+    if nvfp4:
+        pass  # _check_nvfp4_kv checked the NVFP4 shapes.
+    elif not (
+        64 <= head_dim <= 1024
+        and head_dim % 64 == 0
+        and (
+            (is_bf16_kv and arch not in ("gfx1250", "gfx1250-strict"))
+            or q_chunk <= 8
+            or q_chunk % 8 == 0
+        )
+    ):
+        raise NotImplementedError(
+            f"pa_decode does not support head_dim={head_dim}; supported values "
+            + (
+                "are multiples of 64 in [64, 1024] for BF16 KV"
+                if is_bf16_kv and arch not in ("gfx1250", "gfx1250-strict")
+                else "are 64 and multiples of 128 in [128, 1024]"
+            )
+        )
+    if not nvfp4 and (
+        num_hgroups != head_dim // vector_width or hgroup_width != vector_width
+    ):
+        raise ValueError(
+            "key_cache shape must be "
+            f"[num_blocks, num_kv_heads, head_dim // {vector_width}, "
+            f"block_size, {vector_width}], "
+            f"got {tuple(key_cache.shape)} for head_dim={head_dim}"
+        )
+    if block_size not in (16, 64, 128):
+        raise ValueError(
+            f"pa_decode only supports block_size in (16, 64, 128), got {block_size}"
+        )
+
+    if is_bf16_kv and arch not in ("gfx1250", "gfx1250-strict") and not trans_v:
+        raise ValueError("BF16 KV requires the vectorized 5D value_cache layout")
+    if nvfp4:
+        v_num_blocks, v_num_kv_heads = value_cache.shape[:2]
+    elif trans_v:
+        v_num_blocks, v_num_kv_heads = value_cache.shape[:2]
+        expected_v_tail = (block_size // vector_width, head_dim, vector_width)
+        if tuple(value_cache.shape[2:]) != expected_v_tail:
+            raise ValueError(
+                "transposed value_cache shape must be "
+                f"[num_blocks, num_kv_heads, block_size // {vector_width}, "
+                f"head_dim, {vector_width}], "
+                f"got {tuple(value_cache.shape)} for block_size={block_size}, "
+                f"head_dim={head_dim}"
+            )
+    else:
+        v_num_blocks, v_num_kv_heads, v_head_dim, v_block_size = value_cache.shape
+        if v_head_dim != head_dim or v_block_size != block_size:
+            raise ValueError(
+                "value_cache shape must be "
+                "[num_blocks, num_kv_heads, head_dim, block_size], "
+                f"got {tuple(value_cache.shape)} for block_size={block_size}, "
+                f"head_dim={head_dim}"
+            )
+    # Packed V is a shifted view and may span fewer blocks than K.
+    if v_num_blocks > num_blocks:
+        raise ValueError(
+            f"value_cache must not span more blocks than key_cache, "
+            f"got {num_blocks} and {v_num_blocks}"
+        )
+    if v_num_kv_heads != num_kv_heads:
+        raise ValueError(
+            "key_cache and value_cache must have the same number of KV heads, "
+            f"got {num_kv_heads} and {v_num_kv_heads}"
+        )
+    if num_q_heads % num_kv_heads != 0:
+        raise ValueError(
+            f"num_q_heads ({num_q_heads}) must be divisible by "
+            f"num_kv_heads ({num_kv_heads})"
+        )
+
+    if block_tables.dtype != torch.int32:
+        raise TypeError(f"block_tables must be int32, got {block_tables.dtype}")
+    if context_lengths.dtype != torch.int32:
+        raise TypeError(f"context_lengths must be int32, got {context_lengths.dtype}")
+    query_group_size = num_q_heads // num_kv_heads
+    max_blocks_per_seq = block_tables.shape[1]
+    if query.dtype not in (torch.bfloat16, torch.float16):
+        raise TypeError(f"pa_decode only supports f16/bf16 query, got {query.dtype}")
+    if (
+        is_bf16_kv
+        and arch not in ("gfx1250", "gfx1250-strict")
+        and query.dtype != torch.bfloat16
+    ):
+        raise NotImplementedError("BF16 KV requires bfloat16 queries")
+    if output.dtype != query.dtype:
+        raise TypeError(
+            "pa_decode requires output.dtype == query.dtype, "
+            f"got {output.dtype} vs {query.dtype}"
+        )
+    # An E8M0 scale selects the MXFP8 output (one scale per 32 elements).
+    quant_mx = quant_output and output_scale.dtype in (torch.uint8, dtypes.fp8_e8m0)
+    if quant_output:
+        if arch != "gfx1250":
+            raise NotImplementedError("quantized PA output requires gfx1250")
+        if (
+            query_length != 1
+            or num_kv_heads != 1
+            or query_group_size != 16
+            or head_dim != 128
+            or block_size != (128 if nvfp4 else 16)
+            or sinks is not None
+            or sliding_window != 0
+        ):
+            raise NotImplementedError(
+                "quantized PA output requires query_length=1, one KV head, "
+                "GQA=16, head_dim=128, page16 (page128 for NVFP4 K/V), no sinks "
+                "and no sliding window"
+            )
+        expected_quant_shape = (
+            output.shape[0] + quantized_pad_rows,
+            *output.shape[1:],
+        )
+        if tuple(quantized_output.shape) != expected_quant_shape:
+            raise ValueError(
+                "quantized_output shape must be output's plus quantized_pad_rows "
+                f"rows, got {tuple(quantized_output.shape)} vs "
+                f"{expected_quant_shape}"
+            )
+        if quantized_output.dtype != dtypes.fp8:
+            raise TypeError(
+                f"quantized_output must use OCP FP8 ({dtypes.fp8}), "
+                f"got {quantized_output.dtype}"
+            )
+        expected_scale_shape = (
+            total_q_rows + quantized_pad_rows,
+            num_q_heads * head_dim // 32 if quant_mx else 1,
+        )
+        if output_scale.shape != expected_scale_shape:
+            raise ValueError(
+                f"output_scale shape {tuple(output_scale.shape)} must be "
+                f"{expected_scale_shape}"
+            )
+        if output_scale.dtype not in (torch.float32, torch.uint8, dtypes.fp8_e8m0):
+            raise TypeError(
+                "output_scale must be float32 (per token) or E8M0/uint8 (MXFP8), "
+                f"got {output_scale.dtype}"
+            )
+        if quantized_output.stride() != output.stride():
+            raise ValueError(
+                "quantized_output strides must match output, "
+                f"got {quantized_output.stride()} vs {output.stride()}"
+            )
+        if not (
+            query.is_contiguous()
+            and output.is_contiguous()
+            and quantized_output.is_contiguous()
+        ):
+            raise ValueError(
+                "quantized PA output requires contiguous query/output tensors"
+            )
+        if not output_scale.is_contiguous():
+            raise ValueError("output_scale must be contiguous")
+
+    if not nvfp4 and key_cache.dtype != expected_kv_dtype:
+        raise TypeError(
+            f"pa_decode requires {expected_kv_dtype} key cache on {arch}, "
+            f"got {key_cache.dtype}"
+        )
+    if not nvfp4 and value_cache.dtype != expected_kv_dtype:
+        raise TypeError(
+            f"pa_decode requires {expected_kv_dtype} value cache on {arch}, "
+            f"got {value_cache.dtype}"
+        )
+
+    if query.stride(2) != 1:
+        raise ValueError(
+            "pa_decode requires a contiguous query head_dim axis, "
+            f"got strides {query.stride()}"
+        )
+    if output.stride(2) != 1:
+        raise ValueError(
+            "pa_decode requires a contiguous output head_dim axis, "
+            f"got strides {output.stride()}"
+        )
+
+    dev = query.device
+    if sinks is not None:
+        if not isinstance(sinks, torch.Tensor):
+            raise TypeError("sinks must be a torch.Tensor")
+        if sinks.shape != (num_q_heads,):
+            raise ValueError("sinks must have shape [num_query_heads]")
+        if sinks.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            raise TypeError("sinks must have dtype bfloat16, float16, or float32")
+        if sinks.device != dev:
+            raise ValueError("sinks must be on the same device as query")
+        if not sinks.is_contiguous():
+            raise ValueError("sinks must be contiguous")
+    for name, tensor in (
+        ("output", output),
+        ("key_cache", key_cache),
+        ("value_cache", value_cache),
+        ("block_tables", block_tables),
+        ("context_lengths", context_lengths),
+    ):
+        if tensor.device != dev:
+            raise ValueError(
+                f"{name} must be on the same device as query ({dev}), "
+                f"got {tensor.device}"
+            )
+    if quant_output:
+        for name, tensor in (
+            ("quantized_output", quantized_output),
+            ("output_scale", output_scale),
+        ):
+            if tensor.device != dev:
+                raise ValueError(
+                    f"{name} must be on the same device as query ({dev}), "
+                    f"got {tensor.device}"
+                )
+    for name, tensor in (
+        ("key_cache", key_cache),
+        ("value_cache", value_cache),
+        ("block_tables", block_tables),
+        ("context_lengths", context_lengths),
+    ):
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+
+    def normalize_scale(scale, name):
+        if scale is None:
+            return torch.ones(1, dtype=torch.float32, device=dev)
+        if not isinstance(scale, torch.Tensor):
+            return torch.tensor([float(scale)], dtype=torch.float32, device=dev)
+        if scale.numel() == 1:
+            return scale.reshape(1)
+        if scale.dim() == 4:
+            if scale.shape[-1] != 1:
+                raise ValueError(
+                    f"{name} must have a trailing singleton dimension, "
+                    f"got shape {tuple(scale.shape)}"
+                )
+            return scale.squeeze(-1)
+        if scale.dim() != 3:
+            raise ValueError(
+                f"{name} must be scalar or have shape "
+                "[num_blocks, num_kv_heads, block_size, 1]"
+            )
+        return scale
+
+    if nvfp4:
+        # Byte views; the kernel DMAs each (page, KV head)'s scale rows.
+        key_scale_t, value_scale_t = key_scale, value_scale
+        per_token_kv = False
+        stride_ks_block = int(key_scale.stride(0))
+        stride_ks_head = int(key_scale.stride(1))
+    elif is_bf16_kv:
+        if key_scale is not None or value_scale is not None:
+            raise ValueError(
+                "BF16 KV is unscaled; key_scale and value_scale must be None"
+            )
+        # The native BF16 specialization never dereferences scale pointers.
+        # Null pointers avoid allocating dummy scales during graph capture.
+        key_scale_t = value_scale_t = None
+        per_token_kv = False
+        stride_ks_block = stride_ks_head = 0
+    else:
+        if (key_scale is None) != (value_scale is None):
+            raise ValueError(
+                "key_scale and value_scale must either both be provided or both be None"
+            )
+        key_scale_t = normalize_scale(key_scale, "key_scale")
+        value_scale_t = normalize_scale(value_scale, "value_scale")
+        per_token_kv = key_scale_t.numel() > 1
+        if per_token_kv != (value_scale_t.numel() > 1):
+            raise ValueError(
+                "key_scale and value_scale must both be per-tensor or both be per-token"
+            )
+        if per_token_kv:
+            if key_scale_t.shape != value_scale_t.shape:
+                raise ValueError(
+                    "key_scale/value_scale shape mismatch: "
+                    f"{tuple(key_scale_t.shape)} vs {tuple(value_scale_t.shape)}"
+                )
+            expected_scale_shape = (num_blocks, num_kv_heads, block_size)
+            if key_scale_t.shape != expected_scale_shape:
+                raise ValueError(
+                    "per-token key_scale/value_scale must be "
+                    "[num_blocks, num_kv_heads, block_size] matching the KV cache, "
+                    f"got {tuple(key_scale_t.shape)}"
+                )
+            stride_ks_block = int(key_scale_t.stride(0))
+            stride_ks_head = int(key_scale_t.stride(1))
+            if key_scale_t.stride(2) != 1:
+                raise ValueError(
+                    "per-token key_scale token dimension must be contiguous, "
+                    f"got strides {key_scale_t.stride()}"
+                )
+            if value_scale_t.stride() != key_scale_t.stride():
+                raise ValueError(
+                    "per-token key_scale and value_scale must have matching strides, "
+                    f"got {key_scale_t.stride()} vs {value_scale_t.stride()}"
+                )
+        else:
+            stride_ks_block = 0
+            stride_ks_head = 0
+        for name, scale in (("key_scale", key_scale_t), ("value_scale", value_scale_t)):
+            if scale.dtype != torch.float32:
+                raise TypeError(f"{name} tensor must be float32, got {scale.dtype}")
+            if scale.device != dev:
+                raise ValueError(
+                    f"{name} tensor must be on the same device as query ({dev}), "
+                    f"got {scale.device}"
+                )
+
+    schedule_context_length = int(max_blocks_per_seq) * int(block_size)
+    if max_context_length is not None:
+        if (
+            isinstance(max_context_length, bool)
+            or not isinstance(max_context_length, int)
+            or not 0 <= max_context_length <= max_blocks_per_seq * block_size
+        ):
+            raise ValueError(
+                "max_context_length must be a nonnegative host integer within "
+                "block-table capacity"
+            )
+        schedule_context_length = (
+            (max_context_length + block_size - 1) // block_size * block_size
+        )
+    work_plan.validate(num_seqs, num_kv_heads, dev)
+    if work_plan.sliding_window != sliding_window:
+        raise ValueError("sliding_window must match work_plan.sliding_window")
+    if sliding_window > 0 and work_plan.query_length != query_length:
+        raise ValueError("query_length must match work_plan.query_length")
+    num_partitions = work_plan.max_partitions
+    pmax = max_logits
+    psum = exp_sums
+    pout = temporary_output
+    # Bound this call's partitions without shrinking the reusable plan or scratch.
+    max_partitions = min(
+        num_partitions,
+        work_plan.capacity,
+        max(1, -(-schedule_context_length // KV_COMPUTE_BLOCK)),
+    )
+    if sliding_window > 0:
+        # Bound the unaligned MTP window without shrinking the reusable plan.
+        window_tiles = (
+            sliding_window + query_length - 2 + KV_COMPUTE_BLOCK - 1
+        ) // KV_COMPUTE_BLOCK + 1
+        max_partitions = min(max_partitions, window_tiles)
+    # gfx1250 tile kernels write final output for one-partition plans and for
+    # plans with one task slot per sequence: single tasks store directly, and
+    # sequences given slots freed by empty ones merge in their last-arriving
+    # CTA. That merge costs two device-scope round trips (sparse decode 64
+    # rows: 17.7 us vs 10.3 us for tile plus reducer), so wider plans merge
+    # within workgroup clusters instead.
+    # The MXFP8 output is in the NVFP4 wave tile's epilogue and the reducer's:
+    # other tiles leave the final rows to the reducer.
+    mx_reduce_only = quant_mx and not nvfp4_wave_tile(
+        torch.float8_e4m3fn if nvfp4 else None, query_length * query_group_size
+    )
+    direct_output = (
+        not mx_reduce_only
+        and arch in ("gfx1250", "gfx1250-strict")
+        and sinks is None
+        and output.stride() == query.stride()
+        and (
+            num_partitions == 1
+            or (
+                work_plan.capacity == num_seqs
+                and work_plan.arrival_counters is not None
+                and max_partitions <= MERGE_PARTITIONS
+                and head_dim <= MERGE_HEAD_DIM
+                # Last-arriver partials use naturally aligned 64-bit atomics.
+                # Internal torch allocations are aligned; supplied contiguous
+                # views may have only element alignment.
+                and (
+                    pout is None
+                    or (isinstance(pout, torch.Tensor) and pout.data_ptr() % 8 == 0)
+                )
+            )
+        )
+    )
+    one_partition_output = direct_output and num_partitions == 1
+    if head_rows > 1 and head_kv > 1 and num_seqs % (head_rows * head_kv):
+        raise ValueError(
+            f"head-major sequences need head_rows x head_kv ({head_rows} x {head_kv}) "
+            f"to divide the {num_seqs} sequences"
+        )
+    num_compute_units = torch.cuda.get_device_properties(dev).multi_processor_count
+    # Other gfx1250 plans merge each sequence's tasks, at most P of them, in a
+    # cluster of P CTAs. Its idle CTAs wait at the cluster barrier, so the grid
+    # stays within the plan's or the default two-per-CU budget. gfx1250 keeps
+    # 15 clusters resident per 16 CUs (240 on 256 CUs) whatever their size;
+    # later clusters run as a second wave, which is slower than the reducer.
+    # Plan-free clusters may hold ``cluster_rows`` sequences (R x P CTAs), so
+    # R times more sequences stay resident.
+    if cluster_rows not in (1, 2, 4) or (cluster_rows > 1 and not plan_free):
+        raise ValueError("cluster_rows must be 1, 2 or 4, and > 1 needs plan_free")
+    cluster_merge = (
+        max_partitions * cluster_rows
+        if (
+            arch in ("gfx1250", "gfx1250-strict")
+            and not direct_output
+            and not mx_reduce_only
+            and sinks is None
+            and output.stride() == query.stride()
+            and 2 <= max_partitions
+            and max_partitions * cluster_rows <= CLUSTER_PARTITIONS
+            and num_seqs * max_partitions
+            <= max(work_plan.capacity, -(-2 * num_compute_units // num_kv_heads))
+            and -(-num_seqs * num_kv_heads // cluster_rows)
+            <= num_compute_units * 15 // 16
+            and head_dim <= MERGE_HEAD_DIM
+        )
+        else 0
+    )
+    if plan_free and not (
+        (
+            one_partition_output
+            or (cluster_merge and work_plan.capacity >= num_seqs * max_partitions)
+        )
+        and nvfp4
+        and nvfp4_wave_tile(torch.float8_e4m3fn, query_length * query_group_size)
+        and max_blocks_per_seq <= 32
+    ):
+        raise NotImplementedError(
+            "plan_free takes the NVFP4 wave tile, a one-partition plan or a "
+            "cluster merge with sequences x P task slots, and at most 32 pages a "
+            "sequence"
+        )
+    # The quant epilogue exists only in the one-partition direct output and the
+    # cluster-of-8 merge. Any other output mode the plan picks (it depends on the
+    # batch and context) writes the BF16 output as usual and quantizes it after
+    # with the standalone per-token kernel, which is exactly the unfused path.
+    quant_after_output = (
+        quant_output
+        and not quant_mx
+        and not (one_partition_output or cluster_merge == 8)
+    )
+    padded_quantized = (quantized_output, output_scale)
+    if quant_after_output:
+        quant_output = False
+        if not store_output:
+            # Keep the caller's BF16 buffer untouched, as the fused path does.
+            output = torch.empty_like(output)
+    # The MXFP8 output takes every mode: the tile writes it with the final
+    # rows, the reducer when it writes them.
+    reduce_mx = quant_mx and not (direct_output or cluster_merge)
+    if reduce_mx:
+        quant_output = False
+    # Only the direct and cluster kernels launch CTAs for padded rows.
+    pad_after = (
+        quant_mx
+        and quantized_pad_rows > 0
+        and not (one_partition_output or cluster_merge)
+    )
+
+    # Bound byte offsets as well as element indices for 16-bit BF16 caches.
+    cache_extent = max(
+        key_cache.numel() * key_cache.element_size(),
+        value_cache.numel() * value_cache.element_size(),
+    )
+    wide_kv_addressing = cache_extent >= 2**31
+    kv_buffer_u32 = cache_extent < 2**32
+
+    with torch.cuda.device(dev):
+        compiled = compile_pa_decode_tile(
+            architecture=arch,
+            head_dim=head_dim,
+            query_group_size=query_group_size,
+            block_size=int(block_size),
+            num_seqs=num_seqs,
+            num_kv_heads=num_kv_heads,
+            num_compute_units=num_compute_units,
+            num_partitions=num_partitions,
+            softmax_scale=softmax_scale,
+            query_dtype=query.dtype,
+            kv_dtype=expected_kv_dtype,
+            kv_scale_dtype=torch.float8_e4m3fn if nvfp4 else None,
+            per_token_kv=per_token_kv,
+            query_length=query_length,
+            trans_v=trans_v,
+            wide_kv_addressing=wide_kv_addressing,
+            kv_buffer_u32=kv_buffer_u32,
+            work_capacity=work_plan.capacity,
+            max_context_length=schedule_context_length,
+            sliding_window=sliding_window,
+            direct_output=direct_output,
+            trans_k=trans_k,
+            mask_unowned_kv=mask_unowned_kv,
+            cluster_merge=cluster_merge,
+            **(
+                {"quant_output": True, "store_output": store_output}
+                if quant_output
+                else {}
+            ),
+            **({"quant_mx": True} if quant_output and quant_mx else {}),
+            **({"page_groups": page_groups} if nvfp4 and page_groups else {}),
+            **(
+                {
+                    "xcd_rows": max(
+                        1, xcd_rows // (cluster_rows if cluster_merge else 1)
+                    ),
+                    "xcds": get_num_xcds(),
+                }
+                if xcd_rows and (one_partition_output or cluster_merge)
+                else {}
+            ),
+            **({"plan_free": True} if plan_free else {}),
+            **(
+                {"cluster_rows": cluster_rows}
+                if cluster_merge and cluster_rows > 1
+                else {}
+            ),
+            **(
+                {"head_rows": head_rows, "head_kv": head_kv}
+                if head_rows > 1
+                and head_kv > 1
+                and plan_free
+                and xcd_rows
+                and (one_partition_output or cluster_merge)
+                and not (cluster_merge and cluster_rows > 1)
+                else {}
+            ),
+        )
+
+    total_rows = query_length * query_group_size
+    expected_scalar_shape = (num_kv_heads, work_plan.capacity, total_rows)
+    if pmax is None:
+        pmax = torch.empty(*expected_scalar_shape, dtype=torch.float32, device=dev)
+    if psum is None:
+        psum = torch.empty(*expected_scalar_shape, dtype=torch.float32, device=dev)
+    if pout is None:
+        pout = torch.empty(
+            *expected_scalar_shape, head_dim, dtype=output.dtype, device=dev
+        )
+    for name, tensor in (
+        ("max_logits", pmax),
+        ("exp_sums", psum),
+        ("temporary_output", pout),
+    ):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"{name} must be a torch.Tensor, got {type(tensor).__name__}"
+            )
+    if pmax.shape != expected_scalar_shape:
+        raise ValueError(
+            f"max_logits shape {tuple(pmax.shape)} != {expected_scalar_shape}"
+        )
+    if psum.shape != expected_scalar_shape:
+        raise ValueError(
+            f"exp_sums shape {tuple(psum.shape)} != {expected_scalar_shape}"
+        )
+    expected_output_shape = (*expected_scalar_shape, head_dim)
+    if pout.shape != expected_output_shape:
+        raise ValueError(
+            f"temporary_output shape {tuple(pout.shape)} != {expected_output_shape}"
+        )
+    if pmax.dtype != torch.float32:
+        raise TypeError(f"max_logits must be float32, got {pmax.dtype}")
+    if psum.dtype != torch.float32:
+        raise TypeError(f"exp_sums must be float32, got {psum.dtype}")
+    if pout.dtype != output.dtype:
+        raise TypeError(
+            f"temporary_output dtype {pout.dtype} must match output dtype "
+            f"{output.dtype}"
+        )
+    for name, tensor in (
+        ("max_logits", pmax),
+        ("exp_sums", psum),
+        ("temporary_output", pout),
+    ):
+        if tensor.device != dev:
+            raise ValueError(
+                f"{name} must be on the same device as query ({dev}), "
+                f"got {tensor.device}"
+            )
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    if (
+        launch_key is not None
+        and arch == "gfx1250"
+        and (direct_output or cluster_merge)
+        and not quant_after_output
+        and not pad_after
+        and exp_sums is not None
+        and max_logits is not None
+        and temporary_output is not None
+        and (is_bf16_kv or all(t is not None for t in scale_tensors))
+        and dev.index == torch.cuda.current_device()
+    ):
+        if len(_VALIDATED_LAUNCHES) >= _VALIDATED_LAUNCHES_MAX:
+            _VALIDATED_LAUNCHES.clear()
+        _VALIDATED_LAUNCHES[launch_key] = _validated_launch(
+            compiled["launch"],
+            one_partition_output=one_partition_output,
+            merged=direct_output and not one_partition_output,
+            quant_output=quant_output,
+            is_bf16_kv=is_bf16_kv,
+            nvfp4=nvfp4,
+            ints=(
+                int(max_blocks_per_seq),
+                int(num_seqs),
+                int(num_kv_heads),
+                stride_ks_block,
+                stride_ks_head,
+                int(query.stride(0)),
+                int(query.stride(1)),
+            ),
+            quant_rows=(
+                int(total_q_rows + quantized_pad_rows)
+                if quant_output
+                else int(num_seqs)
+            ),
+            plan_free=plan_free,
+        )
+    # NVFP4 caches and scales are byte planes whatever their torch view dtype,
+    # so the launch signature does not depend on the view.
+    kv_fx = fx.Uint8 if nvfp4 else torch_to_fx_dtype(key_cache.dtype)
+    scale_fx = fx.Uint8 if nvfp4 else fx.Float32
+    merge_args = ()
+    if arch in ("gfx1250", "gfx1250-strict"):
+        merged = direct_output and not one_partition_output
+        merge_args = (
+            ptr_arg(output, torch_to_fx_dtype(output.dtype)),
+            ptr_arg(work_plan.reduce_info, fx.Int32),
+            (
+                ptr_arg(work_plan.arrival_counters, fx.Int32)
+                if merged
+                else flyc.from_c_void_p(fx.Int32, 0)
+            ),
+            (
+                ptr_arg(quantized_output, torch_to_fx_dtype(quantized_output.dtype))
+                if quant_output
+                else flyc.from_c_void_p(fx.Float8E4M3FN, 0)
+            ),
+            (
+                ptr_arg(output_scale, fx.Float32)
+                if quant_output
+                else flyc.from_c_void_p(fx.Float32, 0)
+            ),
+            # Rows of the FP8 output, padded ones included.
+            int(total_q_rows + quantized_pad_rows) if quant_output else int(num_seqs),
+        )
+    with torch.cuda.device(dev):
+        s = torch.cuda.current_stream(dev)
+        _run_compiled(
+            compiled["launch"],
+            (
+                ptr_arg(work_plan.reduce_info, fx.Float32)
+                if one_partition_output
+                else ptr_arg(pmax, fx.Float32)
+            ),
+            ptr_arg(psum, fx.Float32),
+            ptr_arg(
+                output if one_partition_output else pout,
+                torch_to_fx_dtype(pout.dtype),
+            ),
+            ptr_arg(query, torch_to_fx_dtype(query.dtype)),
+            ptr_arg(key_cache, kv_fx),
+            ptr_arg(value_cache, kv_fx),
+            ptr_arg(block_tables, fx.Int32),
+            (
+                flyc.from_c_void_p(fx.Float32, 0)
+                if is_bf16_kv
+                else ptr_arg(key_scale_t, scale_fx)
+            ),
+            (
+                flyc.from_c_void_p(fx.Float32, 0)
+                if is_bf16_kv
+                else ptr_arg(value_scale_t, scale_fx)
+            ),
+            int(max_blocks_per_seq),
+            int(num_seqs),
+            int(num_kv_heads),
+            stride_ks_block,
+            stride_ks_head,
+            int(query.stride(0)),
+            int(query.stride(1)),
+            ptr_arg(context_lengths if plan_free else work_plan.work_info, fx.Int32),
+            work_plan.capacity,
+            *merge_args,
+            s,
+        )
+        if not (direct_output or cluster_merge):
+            output_5d = output.reshape(
+                num_seqs, query_length, num_kv_heads, query_group_size, head_dim
+            )
+            launch_pa_decode_m31_ps_reduce(
+                output_5d,
+                psum,
+                pmax,
+                pout,
+                sinks,
+                output_5d.stride(0),
+                output_5d.stride(1),
+                output_5d.stride(2),
+                output_5d.stride(3),
+                pmax.stride(0),
+                pmax.stride(1),
+                pout.stride(0),
+                pout.stride(1),
+                pout.stride(2),
+                query_seq_len=query_length,
+                query_group_size=query_group_size,
+                head_size=head_dim,
+                max_partitions=max_partitions,
+                stream=s,
+                reduce_info=work_plan.reduce_info,
+                **(
+                    {
+                        "quantized_output": quantized_output,
+                        "output_scale": output_scale,
+                        "store_output": store_output,
+                    }
+                    if reduce_mx
+                    else {}
+                ),
+            )
+        if pad_after:
+            rows = output.shape[0]
+            quantized_output[rows:].view(torch.uint8).zero_()
+            output_scale[rows:].view(torch.uint8).fill_(127)  # E8M0 1.0
+        if quant_after_output:
+            from ..quant import dynamic_per_token_scaled_quant
+
+            rows = output.shape[0]
+            quantized_output, output_scale = padded_quantized
+            dynamic_per_token_scaled_quant(
+                quantized_output[:rows].view(rows, -1),
+                output.view(rows, -1),
+                output_scale[:rows],
+            )
+            if quantized_pad_rows:
+                quantized_output[rows:].zero_()
+                output_scale[rows:].fill_(1.0)
+
+
+def _validated_launch(
+    launch_fn,
+    *,
+    one_partition_output,
+    merged,
+    quant_output,
+    is_bf16_kv,
+    ints,
+    quant_rows,
+    nvfp4=False,
+    plan_free=False,
+):
+    """The gfx1250 tile launch of a checked call (``pa_decode`` builds the same
+    arguments in the same order), taking only the operands' addresses."""
+    null_i32 = flyc.from_c_void_p(fx.Int32, 0)
+    null_f32 = flyc.from_c_void_p(fx.Float32, 0)
+    null_fp8 = flyc.from_c_void_p(fx.Float8E4M3FN, 0)
+    scale_fx = fx.Uint8 if nvfp4 else fx.Float32
+
+    def launch(
+        output,
+        query,
+        key_cache,
+        value_cache,
+        block_tables,
+        key_scale,
+        value_scale,
+        pmax,
+        psum,
+        pout,
+        work_plan,
+        quantized_output,
+        output_scale,
+        context_lengths=None,
+    ):
+        out_dtype = torch_to_fx_dtype(output.dtype)
+        kv_fx = fx.Uint8 if nvfp4 else torch_to_fx_dtype(key_cache.dtype)
+        _run_compiled(
+            launch_fn,
+            (
+                ptr_arg(work_plan.reduce_info, fx.Float32)
+                if one_partition_output
+                else ptr_arg(pmax, fx.Float32)
+            ),
+            ptr_arg(psum, fx.Float32),
+            ptr_arg(
+                output if one_partition_output else pout,
+                torch_to_fx_dtype(pout.dtype),
+            ),
+            ptr_arg(query, torch_to_fx_dtype(query.dtype)),
+            ptr_arg(key_cache, kv_fx),
+            ptr_arg(value_cache, kv_fx),
+            ptr_arg(block_tables, fx.Int32),
+            null_f32 if is_bf16_kv else ptr_arg(key_scale, scale_fx),
+            null_f32 if is_bf16_kv else ptr_arg(value_scale, scale_fx),
+            *ints,
+            ptr_arg(context_lengths if plan_free else work_plan.work_info, fx.Int32),
+            work_plan.capacity,
+            ptr_arg(output, out_dtype),
+            ptr_arg(work_plan.reduce_info, fx.Int32),
+            ptr_arg(work_plan.arrival_counters, fx.Int32) if merged else null_i32,
+            (
+                ptr_arg(quantized_output, torch_to_fx_dtype(quantized_output.dtype))
+                if quant_output
+                else null_fp8
+            ),
+            ptr_arg(output_scale, fx.Float32) if quant_output else null_f32,
+            quant_rows,
+            torch.cuda.current_stream(),
+        )
+
+    return launch
