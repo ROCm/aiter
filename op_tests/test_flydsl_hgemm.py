@@ -415,6 +415,32 @@ def test_hgemm_small_m(m, n, k, name):
     }
 
 
+def check_small_m_layout_fallback():
+    """A small-M row met with a B its kernels cannot read (strided rows) must fall back, not raise."""
+    from aiter.tuned_gemm import tgemm
+
+    rows = _small_m_rows()
+    if not rows:
+        return
+    m, n, k, _ = rows[0]
+    torch.manual_seed(SEED)
+    a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    w = torch.empty((n, k + 64), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)[
+        :, :k
+    ]
+    atol, rtol = _atol_rtol(k, 1, 1, dtypes.bf16)
+    err = checkAllclose(
+        run_torch(a, w, dtypes.bf16).float(),
+        tgemm.mm(a, w).float(),
+        rtol=rtol,
+        atol=atol,
+        msg="small-M row, strided B: fallback",
+    )
+    assert (
+        err == 0
+    ), f"strided B on the small-M row of {(m, n, k)}: {err:.2%} outside tolerance"
+
+
 def check_small_m_exact_m():
     """A small-M row is compiled for its M: a smaller M that pads up to it must not get that row."""
     from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
@@ -1669,6 +1695,7 @@ def _run_small_m_checks():
         [test_hgemm_small_m(*row) for row in _small_m_rows()],
     )
     check_small_m_exact_m()
+    check_small_m_layout_fallback()
 
 
 def main():

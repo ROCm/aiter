@@ -459,6 +459,19 @@ def gemm_a16w16_out(
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
+def _small_m_row_rejects_layout(config, a, b, bias, out) -> bool:
+    """Whether ``config`` is a small-M FlyDSL row whose kernels cannot read these operands."""
+    kernels = _get_flydsl_gemm_kernels()
+    params = kernels.get_flydsl_hgemm_kernel_params(str(config.get("kernelName", "")))
+    if params is None or params["policy"] not in kernels.SMALL_M_POLICIES:
+        return False
+    from aiter.ops.flydsl.gemm_a16w16_small_m import small_m_layout_supported
+
+    return not small_m_layout_supported(a, b, bias) or (
+        out is not None and not out.is_contiguous()
+    )
+
+
 def _opus_reads_layout(operand: Tensor, k: int) -> bool:
     """Whether the OPUS launcher accepts this 2D operand: K-contiguous rows
     with an optional padded leading dimension. It raises on any other layout."""
@@ -570,6 +583,12 @@ def _gemm_a16w16(
                 ),
                 "solidx": 0,
             }
+    if config["libtype"] == "flydsl" and _small_m_row_rejects_layout(
+        config, inp_view, B, bias, out
+    ):
+        # A small-M row is chosen from shape and dtype alone, but its kernels
+        # read only packed B / out and a row-major A: fall back, as for OPUS.
+        config = {"libtype": "torch", "solidx": 0}
     libtype = config["libtype"]
     solution_idx = config["solidx"]
     solfunc = solMap[libtype]
