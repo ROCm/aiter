@@ -6,9 +6,9 @@ Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp4x2 weights on gf
 whose activations are fp8 (the `policy.py` choice or `quant_dtype_a`), Silu, Swiglu or
 SiTUv2, separated or interleaved gate/up, outside AITER_ONLINE_TUNE, without
 `quant_dtype_a2`, global scales, scatter, HERD routing, deterministic mode or registered
-presort. Today these resolve to the FlyDSL heuristic (gate/up interleaved, or separated
-with w1 tagged `gate_up_interleave=False`), CK-Tile (Swiglu; split-K on preshuffled
-weights), CK 2-stage (Silu and SiTUv2 otherwise, unpadded), or a tuned
+presort. Today these resolve to the FlyDSL heuristic (gate/up interleaved), CK-Tile
+(Swiglu; split-K on preshuffled weights), CK 2-stage (Silu and SiTUv2 otherwise,
+unpadded), or a tuned
 FlyDSL, MXMOE or Opus row (FlyDSL, layout-v2, Opus or CK-Tile stage 2); legacy discards
 Opus rows for weights not both preshuffled, with expert_mask or a stage 2 bias, and MXMOE
 rows under EP that are BM16, not SiTUv2, or without a layout GEMM2. Interleaved keys
