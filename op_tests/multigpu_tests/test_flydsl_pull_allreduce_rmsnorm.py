@@ -333,29 +333,10 @@ def _worker_mxfp8(rank, port):
         group=group, device=device, rank=rank, world_size=WORLD, algorithm="pull"
     )
     eng.preload(HIDDEN, mxfp8=True)
-    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight
+    from test_fused_ar_rms_mxfp8_shuffled import _shuffled
 
     def shuffled(q, s, rows):
-        """row-major (codes, scales) -> the preshuffled operand of the zero-padded rows, and the masks of the
-        bytes that belong to rows < ``rows`` (the kernel leaves the padding rows unwritten)
-        """
-        r16, r32 = -(-rows // 16) * 16, -(-rows // 32) * 32
-        qp = torch.zeros(r16, HIDDEN, dtype=torch.uint8, device=device)
-        qp[:rows] = q.view(torch.uint8)
-        sp = torch.zeros(r32, HIDDEN // 32, dtype=torch.uint8, device=device)
-        sp[:rows] = s.view(torch.uint8)
-        qm, sm = torch.zeros_like(qp), torch.zeros_like(sp)
-        qm[:rows], sm[:rows] = 1, 1
-
-        def sq(t):
-            return shuffle_weight(t.view(dtypes.fp8), layout=(16, 16)).view(torch.uint8)
-
-        def ss(t):
-            return shuffle_scale_a16w4(t.view(dtypes.fp8_e8m0), 1, False).view(
-                torch.uint8
-            )
-
-        return (sq(qp), ss(sp)), (sq(qm).bool(), ss(sm).bool())
+        return _shuffled(q, s, rows, HIDDEN, device)
 
     weight = (
         (torch.randn(HIDDEN, generator=torch.Generator().manual_seed(7)) * 0.3)

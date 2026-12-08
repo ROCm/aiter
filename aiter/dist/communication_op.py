@@ -140,8 +140,8 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     ``shuffle`` (MXFP8 only) writes the same bytes in the preshuffled GEMM
     operand layout: values ``shuffle_weight(layout=(16, 16))`` of the rows padded
     to 16, scales ``shuffle_scale_a16w4`` of the rows padded to 32 (padding rows
-    unwritten), the activation layout the MiniMax-M3.1 QKV front chain reads
-    with ``activation_layout="shuffled"`` (1-64 rows, ROCm/aiter#9432). Hidden must be a multiple of 256.
+    unwritten; a fallback relayout zero-fills them). Hidden must be a multiple
+    of 256.
 
     ``hadamard_rotate`` (MXFP4 only) quantizes the normed output rotated per
     32-element group, as ``per_1x32_f4_quant_hip(..., hadamard_rotate=True)``
