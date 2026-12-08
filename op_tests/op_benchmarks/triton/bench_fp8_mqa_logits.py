@@ -85,7 +85,7 @@ def calculate_tflops(start_inds, end_inds, num_heads_q, head_dim, time_ms):
 
 
 def run_benchmark(args):
-    if not 0 < args.seq_q_l <= args.seq_kv_l:
+    if not args.long_kv_cases and not 0 < args.seq_q_l <= args.seq_kv_l:
         raise ValueError("query length must be positive and no larger than key length")
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
