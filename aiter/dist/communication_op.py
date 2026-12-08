@@ -111,7 +111,6 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     gemma_norm: bool = False,
     hadamard_rotate: bool = False,
     quant_dtype: torch.dtype | None = None,
-    shuffle: bool = False,
 ):
     """Fused tensor-parallel all-reduce + RMSNorm + quantization.
 
@@ -137,13 +136,6 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
 
     ``gemma_norm`` normalizes with ``x * (1 + w)`` from the raw ``weight_``.
 
-    ``shuffle`` (MXFP8 only) writes the same bytes in the preshuffled GEMM
-    operand layout: values ``shuffle_weight(layout=(16, 16))`` of the rows padded
-    to 16, scales ``shuffle_scale_a16w4`` of the rows padded to 32 (padding rows
-    unwritten), the activation layout of ``qkv_chain_insert(...,
-    activation_layout="shuffled")`` (which serves 1-64 rows; ask for it only
-    there). Hidden must be a multiple of 256.
-
     ``hadamard_rotate`` (MXFP4 only) quantizes the normed output rotated per
     32-element group, as ``per_1x32_f4_quant_hip(..., hadamard_rotate=True)``
     does; the bf16 side output stays unrotated.
@@ -153,8 +145,6 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     # Enum -> string up front (trace-safe) so downstream string guards match
     # under torch.compile instead of falling to the untraced pybind path.
     quant_type = ar_rms_quant.canonical_quant_type(quant_type, quant_dtype)
-    if shuffle:
-        quant_type = ar_rms_quant.shuffled_route(quant_type)
     if hadamard_rotate and quant_type != "mxfp4":
         raise ValueError("hadamard_rotate is MXFP4-only")
 

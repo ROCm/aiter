@@ -89,25 +89,6 @@ def _group_quant(x: torch.Tensor, spec: ar_rms_quant.GroupQuant):
     raise NotImplementedError(f"no separate quant for the group quant {spec}")
 
 
-def _shuffled_triplet(out, res_out, scale, spec: ar_rms_quant.GroupQuant):
-    """(values, residual_out, scales) with row-major ``out`` / ``scale`` relaid
-    out as the preshuffled GEMM operand (``spec.shuffled``): values
-    ``shuffle_weight(layout=(16, 16))`` and scales ``shuffle_scale_a16w4`` of
-    the rows zero-padded to 16 / 32."""
-    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight
-
-    rows = out.shape[0]
-    vals = out.new_zeros(ar_rms_quant.quant_shape(spec, out.shape))
-    vals[:rows] = out
-    scales = scale.new_zeros(ar_rms_quant.scale_shape(spec, out.shape))
-    scales[:rows] = scale
-    return (
-        shuffle_weight(vals, layout=(16, 16)),
-        res_out,
-        shuffle_scale_a16w4(scales, 1, False),
-    )
-
-
 def _gluon_ar_norm(comm, input_, res_inp_, weight_, eps, gemma_norm, quant):
     """all_reduce_rmsnorm_per_token_quant on the inboxes of the plain Gluon
     all-reduce: one launch instead of the all-reduce, the HIP add_rmsnorm and with
@@ -959,10 +940,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 ar_rms_quant.scale_shape(spec, input_.shape), dtype=spec.scale_dtype
             )
             return input_.to(spec.quant_dtype), torch.empty_like(res_inp_), scale
-        if spec.shuffled:
-            return self._fused_allreduce_rmsnorm_group_quant_shuffled(
-                input_, res_inp_, weight_, eps, quant, spec, prefill_support, gemma_norm
-            )
         route = "fused_allreduce_rmsnorm_group_quant"
         ca_comm = self.ca_comm
         if (
@@ -1013,35 +990,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
         out, scale = _group_quant(out, spec)
         return out, res_out, scale
-
-    def _fused_allreduce_rmsnorm_group_quant_shuffled(
-        self, input_, res_inp_, weight_, eps, quant, spec, prefill_support, gemma_norm
-    ):
-        """The preshuffled-operand group quant (``spec.shuffled``): one launch of the
-        pull AR + Gemma RMSNorm where it serves the call with its shuffled MXFP8
-        output (``should_fly_pull_rmsnorm(..., mxfp8="shuffled")``), else the
-        row-major route and then the shuffle."""
-        route = "fused_allreduce_rmsnorm_group_quant"
-        ca_comm = self.ca_comm
-        if (
-            quant == "mxfp8_shuffled"
-            and gemma_norm
-            and ca_comm is not None
-            and not ca_comm.disabled
-            and ca_comm.should_fly_pull_rmsnorm(
-                input_, res_inp_, weight_, mxfp8="shuffled"
-            )
-        ):
-            _route(route, "fly_pull_mxfp8_shuffled", input_, gemma_norm)
-            out, scale, res_out = ca_comm.fly_pull_rmsnorm_mxfp8(
-                input_, res_inp_, weight_, eps, shuffled=True
-            )
-            return out, res_out, scale
-        row = {v: k for k, v in ar_rms_quant.SHUFFLED_ROUTES.items()}[quant]
-        out, res_out, scale = self.fused_allreduce_rmsnorm_group_quant(
-            input_, res_inp_, weight_, eps, row, prefill_support, gemma_norm
-        )
-        return _shuffled_triplet(out, res_out, scale, spec)
 
     def fused_allreduce_rmsnorm_quant_per_group(
         self,

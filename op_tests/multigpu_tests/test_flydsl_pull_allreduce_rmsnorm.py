@@ -332,31 +332,7 @@ def _worker_mxfp8(rank, port):
     eng = FlyQuickAllReduceRMSNorm(
         group=group, device=device, rank=rank, world_size=WORLD, algorithm="pull"
     )
-    eng.preload(HIDDEN, mxfp8=True, mxfp8_shuffled=True)
-    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight
-
-    def shuffled(q, s, rows):
-        """row-major (codes, scales) -> the preshuffled operand of the zero-padded rows, and the masks of the
-        bytes that belong to rows < ``rows`` (the kernel leaves the padding rows unwritten)
-        """
-        r16, r32 = -(-rows // 16) * 16, -(-rows // 32) * 32
-        qp = torch.zeros(r16, HIDDEN, dtype=torch.uint8, device=device)
-        qp[:rows] = q.view(torch.uint8)
-        sp = torch.zeros(r32, HIDDEN // 32, dtype=torch.uint8, device=device)
-        sp[:rows] = s.view(torch.uint8)
-        qm, sm = torch.zeros_like(qp), torch.zeros_like(sp)
-        qm[:rows], sm[:rows] = 1, 1
-
-        def sq(t):
-            return shuffle_weight(t.view(dtypes.fp8), layout=(16, 16)).view(torch.uint8)
-
-        def ss(t):
-            return shuffle_scale_a16w4(t.view(dtypes.fp8_e8m0), 1, False).view(
-                torch.uint8
-            )
-
-        return (sq(qp), ss(sp)), (sq(qm).bool(), ss(sm).bool())
-
+    eng.preload(HIDDEN, mxfp8=True)
     weight = (
         (torch.randn(HIDDEN, generator=torch.Generator().manual_seed(7)) * 0.3)
         .to(torch.bfloat16)
@@ -378,13 +354,11 @@ def _worker_mxfp8(rank, port):
             with torch.cuda.graph(graph):
                 assert eng.accepts(x, r, weight, gemma_norm=True, mxfp8=True)
                 mx = eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS)
-                assert eng.accepts(x, r, weight, gemma_norm=True, mxfp8="shuffled")
-                sh = eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS, shuffled=True)
                 out, res = eng.allreduce_rmsnorm(x, r, weight, EPS, gemma_norm=True)
                 q, s = per_1x32_mx_quant_hip(
                     out, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
                 )
-            graphs.append((rows, x, r, graph, mx, (q, s, res), sh))
+            graphs.append((rows, x, r, graph, mx, (q, s, res)))
 
     if os.environ.get("AITER_PULL_MXFP8_PERF") == "1":
         # graph-replay time of the fused launch against bf16 + per_1x32_mx_quant_hip
@@ -395,13 +369,9 @@ def _worker_mxfp8(rank, port):
                 x = _data(rows, 3, rank, device)
                 r = _data(rows, 4, rank, device)
                 fused, split = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-                fused_sh = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(fused):
                     for _ in range(ITERS):
                         eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS)
-                with torch.cuda.graph(fused_sh):
-                    for _ in range(ITERS):
-                        eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS, shuffled=True)
                 with torch.cuda.graph(split):
                     for _ in range(ITERS):
                         out, _res = eng.allreduce_rmsnorm(
@@ -411,11 +381,11 @@ def _worker_mxfp8(rank, port):
                             out, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
                         )
                 # the registered inputs must outlive the capture's registration
-                timed.append((rows, fused, split, fused_sh, x, r))
+                timed.append((rows, fused, split, x, r))
         table = []
-        for rows, fused, split, fused_sh, _x, _r in timed:
+        for rows, fused, split, _x, _r in timed:
             us = []
-            for graph in (fused, split, fused_sh, fused, split, fused_sh):
+            for graph in (fused, split, fused, split):
                 torch.cuda.synchronize()
                 dist.barrier(group)
                 t0, t1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(True)
@@ -424,19 +394,16 @@ def _worker_mxfp8(rank, port):
                 t1.record()
                 t1.synchronize()
                 us.append(t0.elapsed_time(t1) * 1e3 / ITERS)
-            table.append(
-                (rows, min(us[0], us[3]), min(us[1], us[4]), min(us[2], us[5]))
-            )
+            table.append((rows, min(us[0], us[2]), min(us[1], us[3])))
         if rank == 0:
             print(
-                "\n| rows | MXFP8 fused us | bf16 + per_1x32_mx_quant_hip us | MXFP8 fused shuffled us |"
-                "\n|---|---|---|---|"
+                "\n| rows | MXFP8 fused us | bf16 + per_1x32_mx_quant_hip us |\n|---|---|---|"
             )
-            for rows, f, sp, fs in table:
-                print(f"| {rows} | {f:.1f} | {sp:.1f} | {fs:.1f} |")
+            for rows, f, sp in table:
+                print(f"| {rows} | {f:.1f} | {sp:.1f} |")
 
     bad = []
-    for rows, x, r, graph, mx, ref, sh in graphs:
+    for rows, x, r, graph, mx, ref in graphs:
         for it in range(3):
             x.copy_(_data(rows, 10 + it, rank, device))
             r.copy_(_data(rows, 20 + it, rank, device))
@@ -457,19 +424,6 @@ def _worker_mxfp8(rank, port):
                 )
                 if err:
                     bad.append((rows, it, name, err))
-            # the shuffled output: the same bytes relaid out (the bytes of rows < ``rows`` only)
-            (wq, ws), (mq, ms) = shuffled(ref[0], ref[1], rows)
-            for name, got, want, mask in (
-                ("shuffled codes", sh[0], wq, mq),
-                ("shuffled scales", sh[1], ws, ms),
-            ):
-                g = got.view(torch.uint8).reshape(-1)[mask.reshape(-1)]
-                if not torch.equal(g, want.reshape(-1)[mask.reshape(-1)]):
-                    bad.append((rows, it, name, "bytes differ"))
-            if not torch.equal(sh[2].view(torch.uint8), ref[2].view(torch.uint8)):
-                bad.append((rows, it, "shuffled residual_out", "bytes differ"))
-        assert sh[0].shape == (-(-rows // 16) * 16, HIDDEN)
-        assert sh[1].shape == (-(-rows // 32) * 32, HIDDEN // 32)
         assert mx[0].dtype == dtypes.fp8 and mx[0].shape == (rows, HIDDEN)
         assert mx[1].dtype == dtypes.fp8_e8m0 and mx[1].shape == (rows, HIDDEN // 32)
     eng.close()

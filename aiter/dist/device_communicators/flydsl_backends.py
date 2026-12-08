@@ -759,21 +759,11 @@ def pull_mxfp8_enabled() -> bool:
     return os.environ.get(PULL_MXFP8_ENV, "").strip() == "1"
 
 
-def pull_mxfp8_shuffled_enabled() -> bool:
-    """Whether the pull engine also builds its preshuffled-operand MXFP8 kernels: wherever it builds the
-    MXFP8-output ones (no switch of its own; a caller asking for ``shuffle=True`` gets the in-launch output
-    where every rank built them, else the AR + RMSNorm, the quant and the relayout)."""
-    return pull_mxfp8_enabled()
-
-
 def agree_pull_mxfp8(engine, group) -> None:
     """The MXFP8 output only where every rank built its kernels (collective)."""
     pull = engine._registered_engine
     if pull is not None:
         pull.mxfp8_enabled = all_ranks_agree(pull.mxfp8_loaded(), group)
-        pull.mxfp8_shuffled_enabled = all_ranks_agree(
-            pull_mxfp8_shuffled_enabled() and pull.mxfp8_loaded(shuffled=True), group
-        )
 
 
 def _pull_digest(*, link: str, arch: str, window, ladders) -> int:
@@ -892,11 +882,7 @@ class FlyDSLPullAllReduceRMSNorm:
                     h for h in self._hiddens if engine.supports_hidden(h)
                 )
                 for hidden in self._hiddens:
-                    engine.preload(
-                        hidden,
-                        mxfp8=pull_mxfp8_enabled(),
-                        mxfp8_shuffled=pull_mxfp8_shuffled_enabled(),
-                    )
+                    engine.preload(hidden, mxfp8=pull_mxfp8_enabled())
             except Exception:
                 logger.warning(
                     "%s disabled: compiling its kernels failed.",
@@ -940,13 +926,10 @@ class FlyDSLPullAllReduceRMSNorm:
             return False
         return self._engine.accepts(inp, residual, weight, gemma_norm=True, mxfp8=mxfp8)
 
-    def fly_pull_rms_mxfp8(self, inp, residual, weight, eps, shuffled=False):
-        """``(codes, scales, residual_out)``: the MXFP8 output (``shuffled``: in the
-        preshuffled GEMM operand layout). Only call when the predicate said yes
-        (``mxfp8="shuffled"``)."""
-        return self._engine.allreduce_rmsnorm_mxfp8(
-            inp, residual, weight, eps, shuffled=shuffled
-        )
+    def fly_pull_rms_mxfp8(self, inp, residual, weight, eps):
+        """``(codes, scales, residual_out)``: the MXFP8 output. Only call when the
+        predicate said yes."""
+        return self._engine.allreduce_rmsnorm_mxfp8(inp, residual, weight, eps)
 
     def fly_pull_rms(self, inp, residual, weight, eps):
         """``(out, residual_out)``. Only call when the predicate said yes."""

@@ -83,19 +83,8 @@ def test_mxfp8_loaded_is_false_before_any_preload(monkeypatch):
 
 
 @pytest.mark.parametrize("here, everywhere", [(True, True), (True, False)])
-@pytest.mark.parametrize("opted_in", [False, True])
-@pytest.mark.parametrize("shuffled_here", [False, True])
-def test_every_rank_serves_mxfp8_only_where_all_built_it(
-    monkeypatch, here, everywhere, opted_in, shuffled_here
-):
-    """Two votes, in this order on every rank: the MXFP8 output, then its
-    preshuffled-operand variant (only where the MXFP8 kernels are opted in and
-    this rank built the shuffled ones)."""
-    pull = SimpleNamespace(
-        mxfp8_enabled=True,
-        mxfp8_shuffled_enabled=True,
-        mxfp8_loaded=lambda shuffled=False: shuffled_here if shuffled else here,
-    )
+def test_every_rank_serves_mxfp8_only_where_all_built_it(monkeypatch, here, everywhere):
+    pull = SimpleNamespace(mxfp8_enabled=True, mxfp8_loaded=lambda: here)
     seen = []
 
     def agree(ok, group):
@@ -103,12 +92,8 @@ def test_every_rank_serves_mxfp8_only_where_all_built_it(
         return ok and everywhere
 
     monkeypatch.setattr(fb, "all_ranks_agree", agree)
-    monkeypatch.setenv(fb.PULL_MXFP8_ENV, "1" if opted_in else "0")
     fb.agree_pull_mxfp8(SimpleNamespace(_registered_engine=pull), "group")
-    shuffled_ok = opted_in and shuffled_here
-    assert seen == [here, shuffled_ok]
-    assert pull.mxfp8_enabled is everywhere
-    assert pull.mxfp8_shuffled_enabled is (shuffled_ok and everywhere)
+    assert seen == [here] and pull.mxfp8_enabled is everywhere
 
 
 @pytest.mark.parametrize("value, want", [("1", True), ("0", False), ("", False)])
