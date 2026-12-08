@@ -88,8 +88,9 @@ class AttentionOutputA2AIntraNodeOp:
       FP32 descale per destination rank, as TorchAO's dynamic per-tensor
       activation quantization does: ``payload = clamp(x / destination_scales[dst])``
       cast to FP8, and the result scale is ``destination_scales[rank]``. A NaN
-      input becomes an FP8 NaN, though not always with TorchAO's sign bit. It
-      is not aiter's static_per_tensor_quant, which multiplies by the hardware
+      input becomes an FP8 NaN: E4M3FNUZ's single NaN on gfx942, and on gfx950
+      an E4M3FN NaN, though not always with TorchAO's sign bit. It is not
+      aiter's static_per_tensor_quant, which multiplies by the hardware
       reciprocal of the scale and so rounds a few values differently.
     - ``mxfp4``: the A4W4 activation layout of aiter's per_1x32 quantizer: a
       row-major E2M1 payload and E8M0 per-1x32 scales shuffled by
@@ -179,11 +180,17 @@ class AttentionOutputA2AIntraNodeOp:
         device = torch.device("cuda", torch.cuda.current_device())
         arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
         if arch not in ATTENTION_OUTPUT_A2A_ARCH_CODECS:
-            raise RuntimeError(
-                f"attention output A2A requires gfx942 or gfx950, got {arch}"
-            )
+            served = " or ".join(sorted(ATTENTION_OUTPUT_A2A_ARCH_CODECS))
+            raise RuntimeError(f"attention output A2A requires {served}, got {arch}")
         if codec not in ATTENTION_OUTPUT_A2A_ARCH_CODECS[arch]:
-            raise RuntimeError(f"{codec} attention output requires gfx950")
+            serving = " or ".join(
+                sorted(
+                    name
+                    for name, codecs in ATTENTION_OUTPUT_A2A_ARCH_CODECS.items()
+                    if codec in codecs
+                )
+            )
+            raise RuntimeError(f"{codec} attention output requires {serving}")
         self.arch = arch
         self.fp8_fnuz = arch == "gfx942"
         self.codec = codec
