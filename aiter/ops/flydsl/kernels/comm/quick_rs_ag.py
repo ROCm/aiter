@@ -1,0 +1,707 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""gfx950 TP∈{2,4,8} **row-block** reduce-scatter and all-gather on the Lamport
+handshake.
+
+Each op is one lap of the mesh all-reduce (``quick_allreduce_mesh``) run on
+its own: every rank pushes straight to the ``N-1`` peers once. What differs
+from the all-reduce is only where each atom comes from in HBM and where it
+goes. Rank ``d`` owns a contiguous block of rows rather than ``ATOMS/N`` atoms
+of every tile.
+
+* **Reduce-scatter** (``op="rs"``). The input is this rank's ``[T, H]``
+  partial. Destination ``d``'s range is ``[d*B - h, (d+1)*B)`` bytes, or
+  ``[0, B + h)`` for ``d = 0``, where ``B`` is the block (``T/N`` rows) and
+  ``h`` the halo, so every range has the same length ``L = B + h``. A tile is
+  ``ATOMS/N`` atoms of every destination's range at the same offset. A rank
+  quantizes the ``N-1`` peer slices, pushes each to its owner, polls the
+  ``N-1`` slices pushed to it, and adds them to its own slice in rank order.
+* **All-gather** (``op="ag"``). The input is this rank's ``B`` bytes. A tile
+  is ``ATOMS/N`` atoms of it. A rank quantizes them once, pushes the same
+  packets to every peer, and writes every rank's slice of the tile into the
+  output at ``src * B``. It decodes its own slice from the packets it sends,
+  so every rank writes the same bits.
+
+Codecs are the mesh's (``int4``, ``int5``, ``int6``; packed fp16 arithmetic),
+``int8`` (the same nibble plane plus a 4-bit plane), ``bf16``, and ``raw`` for
+the all-gather. ``bf16`` sends the payload bits unchanged and reduces in fp32 in
+rank order, with one rounding at the end. That is exact and deterministic. A
+dword whose two halves are the NaN ``0xFFFF`` goes out as ``0x7FFF7FFF``, which
+is still two NaNs, so it is never the sentinel. ``raw`` moves bytes of any
+dtype bit for bit: an all-ones dword goes out as 0 with its bit set in an
+escape word, one per thread quartet, which the reader polls with the data.
+
+**Own share.** The reduce-scatter adds its own slice exactly by default. With
+``own_via_codec`` it quantizes and decodes the slice first, as a peer's would
+be. Halo rows need that: a halo row is reduced by its owner and by a
+neighbour, and both must see the same packets of every source to write the
+same bits. That also needs ``B`` and ``h`` to be whole scale groups (32 B), so
+both ranks quantize the same groups.
+
+**Inbox.** One inbox and one colour array serve every kernel an engine
+builds, whatever its op, codec or halo variant. The inbox is ``BUFFERS``
+regions. Each region has one slot per (block, source), sized for the widest
+codec, so round ``r`` only ever touches region ``r % BUFFERS``. The colour of
+a block is its next round's region. It persists across launches, so any
+sequence of calls is legal: RS after RS, AG after AG, any interleaving.
+
+Why three regions suffice. Per block, a round is: pack, push, poll and re-arm.
+A peer finishes round ``r`` only with our push of ``r``, so it pushes
+``r + 3`` (our region of ``r`` again) only after it has our push of ``r + 2``.
+We issue that push after the poll of ``r + 1``, whose ``vmcnt(0)``
+(``lamport_rearm_dwords``) drains our re-arm of ``r``. Across the waves of a
+block the order holds through the barrier after each pack: the wave that
+pushes ``r + 2`` passes it only once every wave has finished round ``r + 1``'s
+poll. Across launches, the kernel boundary orders a launch's last round
+before the next launch's first.
+
+Persistent: every block polls the same block of every peer, so the host sizes
+the grid to be resident (``clamp_grid_cap``, ``FlyQuickRsAg._load_checked``).
+"""
+
+import dataclasses
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.typing import T
+
+from ...allreduce_policy import SUPPORTED_WORLDS
+from .quick_allreduce_codec import (
+    _K_HALF2_1152,
+    GROUP,
+    SCALE_CODEC_TAG,
+    Codec,
+    _round_up_to_sector,
+    _atom_bf16_to_f16,
+    _atom_f16_to_bf16,
+    _clamp_fp16_overflow,
+    _codec_dequant,
+    _codec_quant,
+    _scale_from_word,
+    add_f16,
+    codecs_for_block,
+    lamport_safe_plane_words,
+    scale_slot_of,
+    thread_lane,
+)
+from .quick_allreduce_lamport import (
+    lamport_offsets,
+    lamport_packets,
+    lamport_poll,
+    lamport_pushed,
+    lamport_rearm_dwords,
+    lamport_rearm_modifier,
+)
+from .transport import (
+    _INBOX_POLICY,
+    ATOMS,
+    LAMPORT_FILL_BYTE,
+    LAMPORT_SENTINEL,
+    QUAD_LANES,
+    QUADS_PER_WAVE,
+    WAVE,
+    _buffer_ptr,
+    _buffer_store,
+    _color_io,
+    _global_ptr,
+    _lds_free,
+    atom_bf16_to_f32,
+    atom_f32_to_bf16,
+    fanout_striped,
+    fanout_stripes,
+    lds_write_packet,
+    make_pack_storage,
+)
+
+OPS = ("rs", "ag")
+# Wire formats. ``bf16`` is exact; the others are the mesh's quantized codecs.
+RS_AG_CODECS = ("bf16", "int4", "int5", "int6", "int8", "raw")
+# Wire formats the reduce-scatter takes: every one but the byte gather's.
+RS_CODECS = tuple(c for c in RS_AG_CODECS if c != "raw")
+# Inbox regions; see the module docstring.
+BUFFERS = 3
+# Every byte of an armed inbox.
+INBOX_FILL = LAMPORT_FILL_BYTE
+# The only inbox this build supports: gfx950 on xGMI.
+INBOX_MEMORY = "uncached"
+# Row and halo granularity in bytes: 16 B lanes for the exact codec, and for
+# a quantized one a scale group (two lanes), so that every rank that quantizes
+# a row sees the same groups.
+EXACT_GRAIN = 16
+GROUP_GRAIN = 32
+# Threads that share one escape word of the ``raw`` codec, 4 bits each: the
+# word's top half stays zero, so it is never the sentinel.
+RAW_SHARE = 4
+
+
+def rs_ag_codec(name: str, block: int):
+    """The ``Codec`` record of wire format *name* at *block* threads."""
+    if name not in RS_AG_CODECS:
+        raise ValueError(f"codec must be one of {RS_AG_CODECS}, got {name!r}")
+    table = codecs_for_block(block)
+    if name == "bf16":
+        # The fp16 passthrough's geometry (four dense planes), bits unchanged.
+        return dataclasses.replace(table["fp16"], name="bf16")
+    if name == "raw":
+        # The four dense planes, then the escape plane: one i32 per thread
+        # quartet (``_raw_escape``). 4.25*block i32, 4352 B and 68 sectors at
+        # block 256.
+        return dataclasses.replace(
+            table["fp16"], name="raw", rank_tile_i32=4 * block + block // RAW_SHARE
+        )
+    if name == "int8":
+        # INT4's nibble plane plus a dense 4-bit plane, one i32 per thread,
+        # then the group-16 scale: 8.5*block B, 2176 B and 34 sectors at 256.
+        nibble = block
+        return Codec(
+            name="int8",
+            bits=8,
+            bias=128,
+            dequant_bias=_K_HALF2_1152,
+            hi2_i32_off=nibble,
+            scale_i32_off=nibble + block,
+            rank_tile_i32=nibble + block + _round_up_to_sector(block // GROUP),
+            n_words_per_thread=2,
+            block=block,
+        )
+    return table[name]
+
+
+def rank_atoms_of(world_size: int) -> int:
+    return ATOMS // int(world_size)
+
+
+def chunk_bytes(world_size: int, block: int) -> int:
+    """HBM bytes of one rank's slice of a tile: ``ATOMS/N`` atoms."""
+    return rank_atoms_of(world_size) * int(block) * 16
+
+
+def slot_i32(world_size: int, block: int) -> int:
+    """i32 of one inbox slot: the widest codec's packets of one slice."""
+    widest = max(rs_ag_codec(n, block).rank_tile_i32 for n in RS_AG_CODECS)
+    return rank_atoms_of(world_size) * widest
+
+
+def inbox_bytes(world_size: int, grid: int, block: int) -> int:
+    return BUFFERS * int(grid) * int(world_size) * slot_i32(world_size, block) * 4
+
+
+def lds_bytes(world_size: int, block: int, codec: str) -> int:
+    """LDS of one workgroup: a packed slice per (peer, rank-atom)."""
+    c = rs_ag_codec(codec, block)
+    return (int(world_size) - 1) * rank_atoms_of(world_size) * c.rank_tile_bytes
+
+
+def grain_bytes(codec: str) -> int:
+    return EXACT_GRAIN if codec in ("bf16", "raw") else GROUP_GRAIN
+
+
+def _atom_view(addr, nbytes, num_tiles, atoms, block, tid):
+    """``(load, store)`` for this thread's 16 B of atom ``k`` of tile ``t`` in
+    the ``(num_tiles, atoms, block * 4)`` i32 tensor at *addr*, bounded by
+    *nbytes*: past it a load reads 0 and a store is dropped."""
+    row_i32 = block * 4
+    layout = fx.make_layout((num_tiles, atoms, row_i32), (atoms * row_i32, row_i32, 1))
+    row_layout = fx.make_layout((1, row_i32), (row_i32, 1))
+    copy_atom = fx.make_copy_atom(rocdl.BufferCopy128b(), fx.Int32)
+    thr_copy = fx.make_tiled_copy_tv(
+        copy_atom,
+        fx.make_layout((1, block), (1, 1)),
+        fx.make_layout((1, 4), (1, 1)),
+    ).get_slice(tid)
+    view = fx.make_view(_global_ptr(addr, T.i32, 16), layout)
+    buf = rocdl.make_buffer_tensor(view, max_size=False, num_records_bytes=nbytes)
+
+    def _row(tile, k):
+        return fx.make_view(fx.get_iter(fx.slice(buf, (tile, k, None))), row_layout)
+
+    def load(tile, k):
+        src = thr_copy.partition_S(_row(tile, k))
+        frag = fx.make_fragment_like(src)
+        fx.copy(copy_atom, src, frag)
+        return fx.Vector(frag.load())
+
+    def store(tile, k, vec):
+        dst = thr_copy.partition_D(_row(tile, k))
+        frag = fx.make_fragment_like(dst)
+        frag.store(vec)
+        fx.copy(copy_atom, frag, dst)
+
+    return load, store
+
+
+def make_quick_rs_ag_kernel(
+    *,
+    op: str,
+    world_size: int,
+    rank: int,
+    grid: int,
+    codec: str,
+    block: int = 256,
+    own_via_codec: bool = False,
+    stacked: bool = False,
+):
+    """Build the reduce-scatter (``op="rs"``) or all-gather (``op="ag"``)
+    kernel of *rank*, and return its spec (``launch`` and geometry).
+
+    The launch takes ``(nbytes, aux_bytes, num_tiles, inp, out, peer0..7,
+    colors, grid_x, stream)``. ``nbytes`` is the block ``B``: the bytes each
+    rank owns. ``aux_bytes`` is the reduce-scatter's halo ``h``, and the
+    stacked all-gather's segment; otherwise 0. ``num_tiles`` is
+    ``ceil((B + h) / chunk_bytes)``.
+
+    *stacked* (all-gather): the input is ``n`` segments of ``aux_bytes``
+    each, and segment ``s`` of rank ``r`` goes to ``(s * N + r) * aux_bytes``
+    of the output, as sglang's ``QuickRsAg.all_gather`` of an ``(n, S, H)``
+    block. Every segment must be a whole number of 16 B lanes.
+    """
+    if op not in OPS:
+        raise ValueError(f"op must be one of {OPS}, got {op!r}")
+    if world_size not in SUPPORTED_WORLDS:
+        raise ValueError(
+            f"world_size must be one of {SUPPORTED_WORLDS}, got {world_size}"
+        )
+    if not 0 <= int(rank) < world_size:
+        raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
+    if grid < 1:
+        raise ValueError(f"grid must be positive, got {grid}")
+    if own_via_codec and op != "rs":
+        raise ValueError("own_via_codec is a reduce-scatter option")
+    if stacked and op != "ag":
+        raise ValueError("stacked is an all-gather option")
+    if op == "rs" and codec not in RS_CODECS:
+        raise ValueError(f"the reduce-scatter takes {RS_CODECS}, got {codec!r}")
+    c = rs_ag_codec(codec, block)
+    raw = codec == "raw"
+    # Bits move unchanged: no fp16 arithmetic, no conversion at either end.
+    exact = codec in ("bf16", "raw")
+    # The exact own share already equals what a peer would decode.
+    own_via_codec = bool(own_via_codec) and not exact
+
+    rank_atoms = rank_atoms_of(world_size)
+    self_rank = int(rank)
+    push_peers = [p for p in range(world_size) if p != self_rank]
+    n_push = len(push_peers)
+    quads_per_block = block // QUAD_LANES
+    policy = _INBOX_POLICY[INBOX_MEMORY]
+    payload_policy = policy["payload"]
+    release_scope = policy["release"]
+    sector_fastest = policy["fanout"] != "peer"
+    rearm_cm = lamport_rearm_modifier(INBOX_MEMORY)
+    stripes = fanout_stripes(c.n_sectors, min(8, quads_per_block // n_push))
+    slot = slot_i32(world_size, block)
+    pack_rows = n_push * rank_atoms
+    PackStorage = make_pack_storage(pack_rows * c.rank_tile_i32)
+
+    @flyc.kernel(known_block_size=[block, 1, 1])
+    def quick_rs_ag(
+        nbytes: fx.Int64,
+        aux_bytes: fx.Int64,
+        num_tiles: fx.Int32,
+        inp_ptr: fx.Int64,
+        out_ptr: fx.Int64,
+        colors_ptr: fx.Int64,
+        n_blocks: fx.Int32,
+        peer0: fx.Int64,
+        peer1: fx.Int64,
+        peer2: fx.Int64,
+        peer3: fx.Int64,
+        peer4: fx.Int64,
+        peer5: fx.Int64,
+        peer6: fx.Int64,
+        peer7: fx.Int64,
+    ):
+        if const_expr(not exact):
+            _clamp_fp16_overflow()
+        tid = fx.Int32(gpu.thread_id("x"))
+        bid = fx.Int32(gpu.block_id("x"))
+
+        wave, lane = thread_lane(tid, block)
+        quad_layout = fx.make_layout((QUADS_PER_WAVE, QUAD_LANES), (QUAD_LANES, 1))
+        quad, lane_in_quad = fx.idx2crd(lane, quad_layout).unpack()
+        quad_id = wave * fx.Int32(QUADS_PER_WAVE) + quad
+        scale_slot, pair_in_slot = scale_slot_of(tid, block)
+
+        pack_layout = fx.make_layout((pack_rows, c.rank_tile_i32), (c.rank_tile_i32, 1))
+        wire_layout = fx.make_layout(
+            (BUFFERS, grid, world_size),
+            (grid * world_size * slot, world_size * slot, slot),
+        )
+        allocator = fx.SharedAllocator()
+        lds = allocator.allocate(PackStorage).peek()
+        pack = lds.pack.view(pack_layout)
+        smem_ptr = lds.pack.ptr
+        peers = [peer0, peer1, peer2, peer3, peer4, peer5, peer6, peer7][:world_size]
+        self_inbox = peers[self_rank]
+        inbox = _buffer_ptr(self_inbox, T.i32, 4)
+        _load_color, _store_color = _color_io(colors_ptr, bid)
+
+        # HBM views. A destination's range (rs) or a source's slice of the
+        # output (ag) is its own bounded tensor, so a partial last tile reads
+        # zeros and drops its stores instead of touching a neighbour's rows.
+        if const_expr(op == "rs"):
+            halo_bytes = aux_bytes
+            length = nbytes + halo_bytes
+            loads = []
+            for d in range_constexpr(world_size):
+                start = fx.Int64(0)
+                if const_expr(d != 0):
+                    start = fx.Int64(d) * nbytes - halo_bytes
+                ld, _ = _atom_view(
+                    inp_ptr + start, length, num_tiles, rank_atoms, block, tid
+                )
+                loads.append(ld)
+            _, store_out = _atom_view(
+                out_ptr, length, num_tiles, rank_atoms, block, tid
+            )
+        elif const_expr(stacked):
+            load_in, _ = _atom_view(inp_ptr, nbytes, num_tiles, rank_atoms, block, tid)
+            out_bytes = fx.Int64(world_size) * nbytes
+            out_buf = _buffer_ptr(out_ptr, T.i32, 16, num_records_bytes=out_bytes)
+            seg_bytes = aux_bytes
+
+            def _stacked_offset(tile, k):
+                """i32 offset of this lane's 16 B of slice atom *k* of *tile*
+                from source 0, and the stride between sources; a lane past
+                the input gets an offset past the output, so its store drops."""
+                x = (
+                    fx.Int64(tile * fx.Int32(rank_atoms) + fx.Int32(k))
+                    * fx.Int64(block * 16)
+                    + fx.Int64(tid) * fx.Int64(16)
+                )
+                seg = x // seg_bytes
+                off = seg * fx.Int64(world_size - 1) * seg_bytes + x
+                off = (x < nbytes).select(off, out_bytes)
+                return fx.Int32(off // fx.Int64(4)), fx.Int32(seg_bytes // fx.Int64(4))
+
+        else:
+            load_in, _ = _atom_view(inp_ptr, nbytes, num_tiles, rank_atoms, block, tid)
+            stores = []
+            for s in range_constexpr(world_size):
+                _, st = _atom_view(
+                    out_ptr + fx.Int64(s) * nbytes,
+                    nbytes,
+                    num_tiles,
+                    rank_atoms,
+                    block,
+                    tid,
+                )
+                stores.append(st)
+
+        def _to_math(raw):
+            """An HBM atom in the codec's arithmetic: raw bf16, or packed fp16."""
+            if const_expr(exact):
+                return raw
+            return _atom_bf16_to_f16(raw)
+
+        def _to_hbm(val):
+            if const_expr(exact):
+                return val
+            return _atom_f16_to_bf16(val)
+
+        def _wire_i32(buf, src):
+            return fx.get_scalar(fx.crd2idx((buf, bid, fx.Int32(src)), wire_layout))
+
+        esc_lane = tid & fx.Int32(RAW_SHARE - 1)
+        esc_leader = esc_lane == fx.Int32(0)
+        esc_i32 = fx.Int32(4 * block) + tid // fx.Int32(RAW_SHARE)
+
+        def _raw_escape(atom):
+            """``raw``: *atom*'s dwords with each all-ones one sent as 0, and
+            the quartet's escape word, bit ``4*q + j`` for dword ``j`` of
+            lane ``q``. Every lane of the quartet computes the same word."""
+            ones = fx.Int32(LAMPORT_SENTINEL)
+            words, mask = [], fx.Int32(0)
+            for j in range_constexpr(4):
+                hit = atom[j] == ones
+                words.append(hit.select(fx.Int32(0), atom[j]))
+                mask = mask | hit.select(fx.Int32(1 << j), fx.Int32(0))
+            esc = mask << (esc_lane * fx.Int32(4))
+            esc = esc | esc.shuffle_xor(1, WAVE)
+            esc = esc | esc.shuffle_xor(2, WAVE)
+            return tuple(words), esc
+
+        def _quant(atom):
+            """One packet of *atom*: ``(words, scale_word, is_leader)``, kept
+            off the sentinel. For ``raw`` the second and third are the escape
+            word and the lane that stores it."""
+            if const_expr(raw):
+                words, esc = _raw_escape(atom)
+                return words, esc, esc_leader
+            words, scale, is_leader = _codec_quant(c, atom, lane, tid)
+            return lamport_safe_plane_words(c, words, tid), scale, is_leader
+
+        def _decode(words, scale, acc=None):
+            """*words* as the codec's arithmetic, added into *acc* if given."""
+            if const_expr(exact):
+                return fx.Vector.from_elements(list(words[:4]), fx.Int32)
+            return _codec_dequant(c, words, scale, tid, acc)
+
+        def _write_packet(row, words, scale, is_leader):
+            lds_write_packet(
+                pack, c, fx.Int32(row), words, scale, is_leader, tid, scale_slot
+            )
+            if const_expr(raw):
+                if is_leader:
+                    fx.memref_store(scale, pack, (fx.Int32(row), esc_i32))
+
+        def _fanout(buf):
+            """Push the staged slices to every peer's slot for this rank in
+            region *buf*. No drain and no flag: the words are the flag."""
+
+            def _lds_ptr(j, k, vec_idx):
+                row = j
+                if const_expr(rank_atoms != 1):
+                    row = j * fx.Int32(rank_atoms) + fx.Int32(k)
+                return smem_ptr + fx.get_scalar(fx.crd2idx((row, vec_idx), pack_layout))
+
+            def _wire(k, vec_idx):
+                if const_expr(rank_atoms != 1):
+                    vec_idx = vec_idx + fx.Int32(k * c.rank_tile_i32)
+                return _wire_i32(buf, self_rank) + vec_idx
+
+            fanout_striped(
+                stripes,
+                rank_atoms,
+                push_peers,
+                peers,
+                sector_fastest,
+                quad_id,
+                lane_in_quad,
+                _lds_ptr,
+                _wire,
+                payload_policy,
+            )
+            lamport_pushed(release_scope)
+
+        def _recv_raw(buf, keys):
+            """``_recv`` for ``raw``: the four data dwords and the escape word
+            of each packet, the escaped dwords put back to all ones."""
+            offs, rearm = [], []
+            for src, k in keys:
+                base = _wire_i32(buf, src) + fx.Int32(k * c.rank_tile_i32)
+                for w in range_constexpr(4):
+                    off = base + fx.Int32(w * block) + tid
+                    offs.append(off)
+                    rearm.append((off, True))
+                # One lane of the quartet re-arms the shared word; all four
+                # are in one wave and leave the spin together.
+                offs.append(base + esc_i32)
+                rearm.append((base + esc_i32, esc_leader))
+            got = lamport_poll(inbox, self_inbox, offs)
+            lamport_rearm_dwords(inbox, rearm, rearm_cm)
+            polled = {}
+            for i, key in enumerate(keys):
+                mask = got[5 * i + 4].shrui(esc_lane * fx.Int32(4))
+                words = [
+                    ((mask & fx.Int32(1 << j)) != fx.Int32(0)).select(
+                        fx.Int32(LAMPORT_SENTINEL), got[5 * i + j]
+                    )
+                    for j in range_constexpr(4)
+                ]
+                polled[key] = (words, None)
+            return polled
+
+        def _recv(buf):
+            """Every peer's packets in region *buf*, ``{(src, k): (words,
+            scale)}``, once none of the dwords this thread reads is the
+            sentinel; then the sentinel goes back into them."""
+            keys = [(src, k) for src in push_peers for k in range_constexpr(rank_atoms)]
+            if const_expr(raw):
+                return _recv_raw(buf, keys)
+            offs, rearm = lamport_offsets(
+                c,
+                tid,
+                scale_slot,
+                (
+                    _wire_i32(buf, src) + fx.Int32(k * c.rank_tile_i32)
+                    for src, k in keys
+                ),
+            )
+            got = lamport_poll(inbox, self_inbox, offs)
+            lamport_rearm_dwords(inbox, rearm, rearm_cm)
+            return {
+                key: (words, _scale_from_word(c, word, pair_in_slot))
+                for key, (words, word) in zip(keys, lamport_packets(c, got, len(keys)))
+            }
+
+        def _reduce(own, polled):
+            """Every source's share of this rank's slice, in rank order."""
+            out = []
+            for k in range_constexpr(rank_atoms):
+                if const_expr(exact):
+                    acc = None
+                    for src in range_constexpr(world_size):
+                        if const_expr(src == self_rank):
+                            v = own[k]
+                        else:
+                            v = _decode(polled[(src, k)][0], None)
+                        f = atom_bf16_to_f32(v)
+                        acc = f if const_expr(acc is None) else acc + f
+                    out.append(atom_f32_to_bf16(acc))
+                else:
+                    acc = None
+                    for src in range_constexpr(world_size):
+                        if const_expr(src == self_rank):
+                            if const_expr(own_via_codec):
+                                words, sw, _ = _quant(own[k])
+                                acc = _decode(
+                                    words, _scale_from_word(c, sw, pair_in_slot), acc
+                                )
+                            elif const_expr(acc is None):
+                                acc = own[k]
+                            else:
+                                acc = add_f16(own[k], acc)
+                        else:
+                            words, scale = polled[(src, k)]
+                            acc = _decode(words, scale, acc)
+                    out.append(acc)
+            return out
+
+        def _next_buf(buf):
+            nxt = buf + fx.Int32(1)
+            return (nxt >= fx.Int32(BUFFERS)).select(fx.Int32(0), nxt)
+
+        n_block_tiles = (num_tiles - bid + n_blocks - fx.Int32(1)) // n_blocks
+        color = _load_color()
+        # Every wave has its colour before thread 0 can store the next one.
+        gpu.barrier()
+
+        for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
+            tile = bid + i * n_blocks
+            if const_expr(op == "rs"):
+                atoms = [
+                    [_to_math(loads[d](tile, k)) for k in range_constexpr(rank_atoms)]
+                    for d in range_constexpr(world_size)
+                ]
+                _lds_free()
+                for j, dest in enumerate(push_peers):
+                    for k in range_constexpr(rank_atoms):
+                        words, scale, lead = _quant(atoms[dest][k])
+                        _write_packet(j * rank_atoms + k, words, scale, lead)
+                gpu.barrier()
+                _fanout(color)
+                polled = _recv(color)
+                reduced = _reduce(atoms[self_rank], polled)
+                for k in range_constexpr(rank_atoms):
+                    store_out(tile, k, _to_hbm(reduced[k]))
+            else:
+                own = [_to_math(load_in(tile, k)) for k in range_constexpr(rank_atoms)]
+                _lds_free()
+                own_dec = []
+                for k in range_constexpr(rank_atoms):
+                    words, scale, lead = _quant(own[k])
+                    for j in range_constexpr(n_push):
+                        _write_packet(j * rank_atoms + k, words, scale, lead)
+                    # Decoded as a peer decodes it, so every rank writes the
+                    # same bits; the byte gather's own atom is already that.
+                    if const_expr(raw):
+                        own_dec.append(own[k])
+                    else:
+                        own_dec.append(
+                            _decode(words, _scale_from_word(c, scale, pair_in_slot))
+                        )
+                gpu.barrier()
+                _fanout(color)
+                polled = _recv(color)
+                for k in range_constexpr(rank_atoms):
+                    if const_expr(stacked):
+                        base_i32, src_i32 = _stacked_offset(tile, k)
+                    for src in range_constexpr(world_size):
+                        if const_expr(src == self_rank):
+                            val = own_dec[k]
+                        else:
+                            words, scale = polled[(src, k)]
+                            val = _decode(words, scale)
+                        if const_expr(stacked):
+                            # Segment s of source r sits at (s*N + r)*S: the
+                            # source-0 offset plus r segments.
+                            _buffer_store(
+                                out_buf,
+                                base_i32 + fx.Int32(src) * src_i32,
+                                _to_hbm(val),
+                            )
+                        else:
+                            stores[src](tile, k, _to_hbm(val))
+            color = _next_buf(color)
+        if tid == 0:
+            _store_color(color)
+
+    flat_wg = f"{block},{block}"
+
+    @flyc.jit
+    def launch_quick_rs_ag(
+        nbytes: fx.Int64,
+        aux_bytes: fx.Int64,
+        num_tiles: fx.Int32,
+        inp_ptr: fx.Int64,
+        out_ptr: fx.Int64,
+        peer0: fx.Int64,
+        peer1: fx.Int64,
+        peer2: fx.Int64,
+        peer3: fx.Int64,
+        peer4: fx.Int64,
+        peer5: fx.Int64,
+        peer6: fx.Int64,
+        peer7: fx.Int64,
+        colors_ptr: fx.Int64,
+        grid_x: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        quick_rs_ag(
+            nbytes,
+            aux_bytes,
+            num_tiles,
+            inp_ptr,
+            out_ptr,
+            colors_ptr,
+            grid_x,
+            peer0,
+            peer1,
+            peer2,
+            peer3,
+            peer4,
+            peer5,
+            peer6,
+            peer7,
+            value_attrs={"rocdl.flat_work_group_size": flat_wg},
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(block, 1, 1),
+            stream=stream,
+        )
+
+    tag = (
+        f"{op}_{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_g{grid}_{codec}_b{block}"
+        + ("_ownq" if own_via_codec else "")
+        + ("_stacked" if stacked else "")
+    )
+    launch_quick_rs_ag.func.__name__ = f"launch_quick_rs_ag_{tag}"
+    try:
+        quick_rs_ag.func.__name__ = f"quick_rs_ag_{tag}"
+    except AttributeError:
+        pass
+    return {
+        "launch": launch_quick_rs_ag,
+        "op": op,
+        "codec": codec,
+        "own_via_codec": own_via_codec,
+        "stacked": bool(stacked),
+        "world_size": world_size,
+        "rank": self_rank,
+        "grid": grid,
+        "block": block,
+        "super_tile": 1,
+        "flags_bytes": 0,
+        "data_bytes": inbox_bytes(world_size, grid, block),
+        "lds_bytes": lds_bytes(world_size, block, codec),
+        "tile_bytes": chunk_bytes(world_size, block),
+        "tile_fp16": chunk_bytes(world_size, block) // 2,
+        "rank_tile_bytes": c.rank_tile_bytes,
+        "wire_tile_bytes": slot * 4,
+        "inbox_fill": INBOX_FILL,
+        "device_colors": True,
+        "tag": tag,
+    }

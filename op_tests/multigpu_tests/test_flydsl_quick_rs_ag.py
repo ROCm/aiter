@@ -1,0 +1,458 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Correctness of ``FlyQuickRsAg``: the Lamport row-block reduce-scatter and
+all-gather (``aiter/ops/flydsl/quick_rs_ag.py``).
+
+Every case runs on every rank of a spawn, and each rank grades its own output:
+
+* ``rs`` -- ``reduce_scatter`` against the fp32 sum of every rank's input in
+  rank order. ``FP`` must equal it rounded once to bf16, bit for bit; INT8,
+  INT6 and INT4 must stay within sglang ``QuickRsAg``'s test tolerances (relative L2).
+* ``rs_int`` -- ``FP`` on integer-valued data must equal the torch sum.
+* ``ag`` -- ``all_gather``: ``FP`` must equal ``torch.cat`` of the shards bit
+  for bit; INT8, INT6 and INT4 within the tolerances. Every rank must hold the same
+  bits.
+* ``stacked`` -- ``all_gather`` of an ``(n, S, H)`` block into
+  ``(n, W*S, H)``, segment-major, graded as ``ag``.
+* ``halo`` -- ``reduce_scatter`` with halo rows: every halo row must equal its
+  owner's row bit for bit, at every level.
+* ``raw`` -- ``all_gather(level=RAW)`` of int32 data a third of whose
+  dwords, and every seventh row, are all ones (the inbox sentinel), and a
+  stacked uint8 gather mostly of ``0xFF``: bit for bit, on every rank.
+* ``seq`` -- reduce-scatters and all-gathers back to back in a mixed order
+  (two of a kind in a row included, and RAW gathers between them) with no
+  synchronization between them and
+  rank 0 late on every call, each on a fresh input and into its own output.
+  A slot overwritten while a peer still reads it shows as a wrong answer.
+* ``stress`` (``--stress N``, off by default) -- *N* calls per level drawn at
+  random from rs, halo rs, ag, stacked ag and RAW ag, the same draw on every
+  rank, on a small and a prefill shape. A GEMM on a side stream keeps
+  competing for CUs, and a random rank is late on a random call. Each output
+  must equal, bit for bit, the one the same call gave before the stress
+  started. A hang shows as a traceback dump and the spawn timeout.
+
+Shapes: an odd number of rows per rank, so the last tile is partial, at
+hiddens of whole and partial scale groups, and a prefill shape.
+"""
+
+import argparse
+import os
+from multiprocessing import get_context
+
+import torch
+
+from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
+
+# Relative L2 bounds of sglang's QuickRsAg tests, per level.
+TOLERANCE = {"FP": 0.0, "INT8": 0.03, "INT6": 0.08, "INT4": 0.3}
+LEVELS = ("FP", "INT8", "INT6", "INT4", "RAW")
+# (rows per rank, hidden)
+SHAPES = ((37, 960), (37, 2048), (512, 4608))
+HALO_ROWS = 5
+# Segments of the stacked all-gather.
+STACK_N = 3
+SEQ_ITERS = 20
+SEQ_PATTERN = ("rs", "rs", "ag", "ag", "raw", "ag", "rs", "raw", "raw", "ag")
+LATE_CYCLES = 200_000
+SPAWN_TIMEOUT_S = 1200
+# stress: input sets per op, the side GEMM's size and period, and how often
+# a rank logs progress.
+STRESS_SETS = 4
+STRESS_GEMM = 4096
+STRESS_GEMM_EVERY = 16
+STRESS_LOG_EVERY = 2000
+STRESS_SHAPES = ((37, 2048), (512, 4608))
+
+
+def _inputs(tp, rows, hidden, seed, device, integer=False):
+    """Every rank's input, the same on every rank."""
+    out = []
+    for r in range(tp):
+        g = torch.Generator().manual_seed(seed * 131 + r)
+        if integer:
+            x = torch.randint(-8, 9, (rows, hidden), generator=g).to(torch.float32)
+        else:
+            x = torch.randn((rows, hidden), generator=g)
+        out.append(x.to(torch.bfloat16).to(device))
+    return out
+
+
+def _raw_inputs(tp, rows, cols, seed, device, dtype):
+    """Every rank's ``[rows, cols]`` *dtype* input, all ones (the inbox
+    sentinel) in about a third of its elements and in every seventh row."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    info = torch.iinfo(dtype)
+    xs = []
+    for _ in range(tp):
+        x = torch.randint(info.min, info.max, (rows, cols), generator=g, dtype=dtype)
+        ones = torch.rand((rows, cols), generator=g) < 0.33
+        x[ones] = -1 if info.min < 0 else info.max
+        x[::7] = -1 if info.min < 0 else info.max
+        xs.append(x.to(device))
+    return xs
+
+
+def _sum_rank_order(xs):
+    acc = xs[0].float()
+    for x in xs[1:]:
+        acc = acc + x.float()
+    return acc
+
+
+def _rel_l2(out, ref):
+    ref = ref.float()
+    return float((out.float() - ref).norm() / ref.norm().clamp_min(1e-30))
+
+
+def _stress(eng, m, *, rank, tp, iters, rows, hidden, device, seed, log):
+    """Bit mismatches of *iters* random calls against each call's first
+    output; see ``stress`` in the module docstring."""
+    import random
+
+    lo, hi = rank * rows, (rank + 1) * rows
+    h = min(HALO_ROWS, rows)
+    xs = [_inputs(tp, rows * tp, hidden, seed + i, device) for i in range(STRESS_SETS)]
+    raws = [
+        _raw_inputs(tp, rows * tp, hidden // 2, seed + 100 + i, device, torch.int32)
+        for i in range(STRESS_SETS)
+    ]
+    calls = {
+        "rs": [lambda o, x=x: eng.reduce_scatter(x[rank], o) for x in xs],
+        "halo": [lambda o, x=x: eng.reduce_scatter(x[rank], o, halo_rows=h) for x in xs],
+        "ag": [lambda o, x=x: eng.all_gather(x[rank][lo:hi].contiguous(), o) for x in xs],
+        "stacked": [
+            lambda o, i=i: eng.all_gather(
+                torch.stack(
+                    [xs[(i + j) % STRESS_SETS][rank][lo:hi] for j in range(STACK_N)]
+                ).contiguous(),
+                o,
+            )
+            for i in range(STRESS_SETS)
+        ],
+        "raw": [
+            lambda o, x=x: eng.all_gather(x[rank][lo:hi].contiguous(), o, level=m.RAW)
+            for x in raws
+        ],
+    }
+    shapes = {
+        "rs": ((rows, hidden), torch.bfloat16),
+        "halo": ((rows + h, hidden), torch.bfloat16),
+        "ag": ((rows * tp, hidden), torch.bfloat16),
+        "stacked": ((STACK_N, rows * tp, hidden), torch.bfloat16),
+        "raw": ((rows * tp, hidden // 2), torch.int32),
+    }
+    outs = {k: torch.empty(sh, dtype=dt, device=device) for k, (sh, dt) in shapes.items()}
+    # Each call's answer, unstressed.
+    refs = {k: [] for k in calls}
+    for k, fns in calls.items():
+        for fn in fns:
+            refs[k].append(fn(torch.empty_like(outs[k])))
+    torch.cuda.synchronize()
+
+    side = torch.cuda.Stream(device)
+    a = torch.randn((STRESS_GEMM, STRESS_GEMM), device=device, dtype=torch.bfloat16)
+    c = torch.empty_like(a)
+    errs = torch.zeros((), dtype=torch.int64, device=device)
+    rng = random.Random(seed)
+    ops = sorted(calls)
+    for it in range(iters):
+        op, i = rng.choice(ops), rng.randrange(STRESS_SETS)
+        late, cycles = rng.randrange(tp), rng.choice((0, 0, 20_000, 200_000))
+        if it % STRESS_GEMM_EVERY == 0:
+            with torch.cuda.stream(side):
+                torch.mm(a, a, out=c)
+        if rank == late and cycles:
+            torch.cuda._sleep(cycles)
+        out = calls[op][i](outs[op])
+        errs += (out.view(torch.uint8) != refs[op][i].view(torch.uint8)).sum()
+        if (it + 1) % STRESS_LOG_EVERY == 0:
+            torch.cuda.synchronize()
+            log(f"stress {rows}x{hidden} {it + 1}/{iters}, {int(errs)} bad bytes")
+    torch.cuda.synchronize()
+    return int(errs)
+
+
+def _worker(*, rank, tp, init_method, cases):
+    import torch.distributed as dist
+
+    from aiter.ops.flydsl import quick_rs_ag as m
+
+    import faulthandler
+    import sys
+
+    faulthandler.enable()
+    faulthandler.dump_traceback_later(int(os.environ.get("RSAG_DUMP_S", "240")), repeat=True)
+
+    def _log(msg):
+        print(f"[rank{rank}] {msg}", file=sys.stderr, flush=True)
+
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=init_method,
+        world_size=tp,
+        rank=rank,
+        device_id=device,
+    )
+    gloo = dist.new_group(backend="gloo")
+    level_of = {"FP": m.FP, "INT8": m.INT8, "INT6": m.INT6, "INT4": m.INT4}
+    # RAW is a per-call all-gather level: it runs on the first engine.
+    eng_levels = [lv for lv in cases["levels"] if lv != "RAW"] or ["FP"]
+    rows_out = []
+
+    def _same_on_all_ranks(t):
+        got = [torch.empty_like(t) for _ in range(tp)]
+        dist.all_gather(got, t.contiguous())
+        return all(torch.equal(got[0], g) for g in got[1:])
+
+    _log("init done")
+    try:
+        engines = {
+            name: m.FlyQuickRsAg(gloo, 1 << 30, level=level_of[name], device=device)
+            for name in eng_levels
+        }
+        _log("engines built")
+        if "RAW" in cases["levels"] and not cases.get("only_stress"):
+            eng = next(iter(engines.values()))
+            for rows, hidden in cases["shapes"]:
+                _log(f"RAW {rows}x{hidden}")
+                lo, hi = rank * rows, (rank + 1) * rows
+                # As many bytes per row as the bf16 cases.
+                xs = _raw_inputs(tp, rows * tp, hidden // 2, rows + hidden, device, torch.int32)
+                out = eng.all_gather(xs[rank][lo:hi].contiguous(), level=m.RAW)
+                torch.cuda.synchronize()
+                want = torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xs)])
+                ok = torch.equal(out, want) and _same_on_all_ranks(out)
+                rows_out.append(dict(case="raw", level="RAW", shape=(rows, hidden), err=0.0, ok=ok))
+                # Stacked bytes.
+                sets = [
+                    _raw_inputs(tp, rows * tp, 2 * hidden, 9000 + rows + i, device, torch.uint8)
+                    for i in range(STACK_N)
+                ]
+                mine = torch.stack([sets[i][rank][lo:hi] for i in range(STACK_N)]).contiguous()
+                out = eng.all_gather(mine, level=m.RAW)
+                torch.cuda.synchronize()
+                want = torch.stack(
+                    [
+                        torch.cat([sets[i][r][r * rows:(r + 1) * rows] for r in range(tp)])
+                        for i in range(STACK_N)
+                    ]
+                )
+                ok = torch.equal(out, want) and _same_on_all_ranks(out)
+                rows_out.append(
+                    dict(case="raw_stacked", level="RAW", shape=(rows, hidden), err=0.0, ok=ok)
+                )
+
+        stress_runs = engines.items() if cases.get("stress") else ()
+        for name, eng in stress_runs:
+            for rows, hidden in STRESS_SHAPES:
+                _log(f"stress {name} {rows}x{hidden}")
+                bad = _stress(
+                    eng, m, rank=rank, tp=tp, iters=cases["stress"], rows=rows,
+                    hidden=hidden, device=device, seed=rows + hidden, log=_log,
+                )
+                rows_out.append(
+                    dict(case="stress", level=name, shape=(rows, hidden), err=float(bad),
+                         ok=bad == 0)
+                )
+        for name, eng in () if cases.get("only_stress") else engines.items():
+            tol = TOLERANCE[name]
+            for rows, hidden in cases["shapes"]:
+                _log(f"{name} {rows}x{hidden}")
+                full_rows = rows * tp
+                xs = _inputs(tp, full_rows, hidden, rows + hidden, device)
+                ref = _sum_rank_order(xs)
+                lo, hi = rank * rows, (rank + 1) * rows
+
+                # rs
+                out = eng.reduce_scatter(xs[rank])
+                torch.cuda.synchronize()
+                want = ref[lo:hi]
+                if name == "FP":
+                    ok = torch.equal(out, want.to(torch.bfloat16))
+                    err = _rel_l2(out, want)
+                else:
+                    err = _rel_l2(out, want)
+                    ok = err <= tol
+                rows_out.append(dict(case="rs", level=name, shape=(rows, hidden), err=err, ok=ok))
+
+                # rs_int
+                if name == "FP":
+                    xi = _inputs(tp, full_rows, hidden, 7, device, integer=True)
+                    out = eng.reduce_scatter(xi[rank])
+                    torch.cuda.synchronize()
+                    want = sum(x.float() for x in xi)[lo:hi].to(torch.bfloat16)
+                    rows_out.append(
+                        dict(case="rs_int", level=name, shape=(rows, hidden), err=0.0,
+                             ok=torch.equal(out, want))
+                    )
+
+                # ag
+                shard = xs[rank][lo:hi].contiguous()
+                out = eng.all_gather(shard)
+                torch.cuda.synchronize()
+                want = torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xs)])
+                same = _same_on_all_ranks(out)
+                if name == "FP":
+                    ok = torch.equal(out, want)
+                    err = _rel_l2(out, want)
+                else:
+                    err = _rel_l2(out, want)
+                    ok = err <= tol
+                rows_out.append(
+                    dict(case="ag", level=name, shape=(rows, hidden), err=err, ok=ok and same)
+                )
+
+                # stacked: n segments per rank, gathered segment-major.
+                # Rank r's segment i is rows [r*rows, (r+1)*rows) of input set i.
+                sets = [_inputs(tp, full_rows, hidden, 5000 + rows + i, device) for i in range(STACK_N)]
+                mine = torch.stack([sets[i][rank][lo:hi] for i in range(STACK_N)]).contiguous()
+                out = eng.all_gather(mine)
+                torch.cuda.synchronize()
+                want = torch.stack(
+                    [
+                        torch.cat([sets[i][r][r * rows:(r + 1) * rows] for r in range(tp)])
+                        for i in range(STACK_N)
+                    ]
+                )
+                same = _same_on_all_ranks(out)
+                if name == "FP":
+                    ok = torch.equal(out, want)
+                    err = _rel_l2(out, want)
+                else:
+                    err = _rel_l2(out, want)
+                    ok = err <= tol
+                rows_out.append(
+                    dict(case="stacked", level=name, shape=(rows, hidden), err=err, ok=ok and same)
+                )
+
+                # halo
+                h = min(HALO_ROWS, rows)
+                out_h = eng.reduce_scatter(xs[rank], halo_rows=h)
+                out_n = eng.reduce_scatter(xs[rank])
+                torch.cuda.synchronize()
+                alls = [torch.empty_like(out_h) for _ in range(tp)]
+                dist.all_gather(alls, out_h)
+                ok = True
+                for r in range(tp):
+                    o = alls[r]
+                    if r == 0:
+                        # rows [rows, rows + h): the first h rows rank 1 owns.
+                        own1 = alls[1][h:2 * h] if tp > 1 else None
+                        ok &= torch.equal(o[rows:rows + h], own1)
+                    else:
+                        prev = alls[r - 1]
+                        prev_own_tail = prev[rows - h:rows] if r - 1 == 0 else prev[rows:rows + h]
+                        ok &= torch.equal(o[:h], prev_own_tail)
+                # The block itself must still be within tolerance.
+                own = out_h[h:] if rank else out_h[:rows]
+                err = _rel_l2(own, ref[lo:hi])
+                if name == "FP":
+                    ok &= torch.equal(own, out_n)
+                else:
+                    ok &= err <= tol
+                rows_out.append(dict(case="halo", level=name, shape=(rows, hidden), err=err, ok=bool(ok)))
+
+            # seq: back to back, rank 0 late on every call.
+            rows, hidden = cases["shapes"][-1]
+            full_rows = rows * tp
+            outs, wants, raws = [], [], []
+            for it in range(SEQ_ITERS):
+                for j, op in enumerate(SEQ_PATTERN):
+                    seed = 1000 + it * 17 + j
+                    lo, hi = rank * rows, (rank + 1) * rows
+                    if op == "raw":
+                        xr = _raw_inputs(tp, full_rows, hidden // 2, seed, device, torch.int32)
+                    else:
+                        xs = _inputs(tp, full_rows, hidden, seed, device)
+                    if rank == 0:
+                        torch.cuda._sleep(LATE_CYCLES)
+                    if op == "raw":
+                        raws.append(
+                            (
+                                eng.all_gather(xr[rank][lo:hi].contiguous(), level=m.RAW),
+                                torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xr)]),
+                            )
+                        )
+                    elif op == "rs":
+                        outs.append(eng.reduce_scatter(xs[rank]))
+                        wants.append(_sum_rank_order(xs)[lo:hi])
+                    else:
+                        outs.append(eng.all_gather(xs[rank][lo:hi].contiguous()))
+                        wants.append(
+                            torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xs)])
+                        )
+            torch.cuda.synchronize()
+            worst = max(_rel_l2(o, w) for o, w in zip(outs, wants))
+            if name == "FP":
+                ok = all(
+                    torch.equal(o, w.to(torch.bfloat16)) for o, w in zip(outs, wants)
+                )
+            else:
+                ok = worst <= tol
+            ok = ok and all(torch.equal(o, w) for o, w in raws)
+            rows_out.append(dict(case="seq", level=name, shape=(rows, hidden), err=worst, ok=ok))
+        for eng in engines.values():
+            eng.close()
+    finally:
+        dist.destroy_process_group()
+    return rows_out
+
+
+def _spawn(tp, cases):
+    init_method = get_distributed_init_method(get_ip(), get_open_port())
+    pool = get_context("spawn").Pool(processes=tp)
+    try:
+        futs = [
+            pool.apply_async(
+                _worker, kwds=dict(rank=r, tp=tp, init_method=init_method, cases=cases)
+            )
+            for r in range(tp)
+        ]
+        return [f.get(timeout=SPAWN_TIMEOUT_S) for f in futs]
+    finally:
+        pool.terminate()
+        pool.join()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--tp", type=int, nargs="+", default=[2, 4, 8])
+    ap.add_argument("--level", nargs="+", default=list(LEVELS), choices=LEVELS)
+    ap.add_argument(
+        "--stress", type=int, default=0, help="calls per level and shape of the stress case"
+    )
+    ap.add_argument("--only-stress", action="store_true", help="run the stress case only")
+    args = ap.parse_args()
+    ngpu = torch.cuda.device_count()
+    failed = 0
+    for tp in args.tp:
+        if tp > ngpu:
+            print(f"skip tp={tp}: {ngpu} GPUs")
+            continue
+        per_rank = _spawn(
+            tp,
+            dict(
+                levels=args.level,
+                shapes=SHAPES,
+                stress=args.stress,
+                only_stress=args.only_stress,
+            ),
+        )
+        print(f"\n### tp={tp}\n")
+        print("| case | level | rows/rank x hidden | worst rel L2 | ok (all ranks) |")
+        print("|---|---|---|---|---|")
+        for i, row in enumerate(per_rank[0]):
+            ok = all(r[i]["ok"] for r in per_rank)
+            err = max(r[i]["err"] for r in per_rank)
+            failed += not ok
+            shape = f"{row['shape'][0]}x{row['shape'][1]}"
+            print(f"| {row['case']} | {row['level']} | {shape} | {err:.4g} | {'yes' if ok else '**NO**'} |")
+    print(f"\n{failed} failed")
+    raise SystemExit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
