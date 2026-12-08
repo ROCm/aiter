@@ -6,6 +6,7 @@ The --compare publication rules are tested in test_compare_logic.py.
 """
 
 import argparse
+import copy
 import importlib.util
 import json
 import math
@@ -19,6 +20,7 @@ import triton  # noqa: F401  # isort: skip  # Must precede torch on this ROCm en
 import pandas as pd
 import torch
 
+from aiter.ops import mha
 from aiter.ops.mha_fwd_policy import (
     MHA_FWD_RUNTIME_CSV_FIELDS,
     MHA_FWD_TUNER_SCRIPT,
@@ -236,6 +238,130 @@ class TestCandidateField(unittest.TestCase):
         self.assertEqual(
             self.field(_problem_row(), backends="triton,ck"), ["ck", "triton"]
         )
+
+
+V4_SHAPE = {"hdim_q": 256, "hdim_v": 256}
+
+
+class TestMhaV4Candidate(unittest.TestCase):
+    """gfx950 BF16 hd256 self-attention, the shapes mha_v4's THD route serves."""
+
+    def setUp(self):
+        self.v4 = mock.Mock(return_value=torch.zeros(512, 8, 256))
+        patch = mock.patch.object(
+            _TUNER, "_mha_v4_thd_entry", return_value=(self.v4, "bf16", 128)
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def field(self, **overrides):
+        with mock.patch("builtins.print"):
+            return _tuner("mha_v4,ck").candidate_field(
+                pd.Series(_problem_row(**{**V4_SHAPE, **overrides}))
+            )
+
+    def test_mha_v4_is_measured_only_where_its_thd_route_serves(self):
+        self.assertEqual(self.field(), ["ck", "mha_v4"])
+        self.assertEqual(self.field(causal=1, window_right=0), ["ck", "mha_v4"])
+        for name, overrides in (
+            ("gfx942", {"gfx": "gfx942"}),
+            ("float16", {"dtype": "float16"}),
+            ("hd128", {"hdim_q": 128, "hdim_v": 128}),
+            ("cross-attention", {"total_k": 1024, "max_seqlen_k": 512}),
+            ("sliding window", {"window_left": 64}),
+            ("soft-cap", {"logits_soft_cap": 30.0}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.field(**overrides), ["ck"])
+
+    def test_mha_v4_is_not_measured_where_it_is_off_or_missing(self):
+        with mock.patch.dict(os.environ, {"AITER_FMHA_V4_THD": "0"}):
+            self.assertEqual(self.field(), ["ck"])
+        with mock.patch.object(_TUNER, "_mha_v4_thd_entry", return_value=None):
+            self.assertEqual(self.field(), ["ck"])
+
+    def test_self_attention_gets_one_cu_seqlens_tensor(self):
+        for name, overrides, shared in (
+            ("self-attention", {}, True),
+            ("cross-attention", {"total_k": 1024, "max_seqlen_k": 512}, False),
+        ):
+            with self.subTest(name):
+                problem = MhaFwdProblem.from_mapping(_problem_row(**overrides))
+                data = _TUNER.generate_data(*_TUNER._data_args(problem), device="cpu")
+                self.assertIs(data["cu_q"] is data["cu_k"], shared)
+                # run_perftest deep-copies its inputs as one tuple per rotation.
+                cu_q, cu_k = copy.deepcopy((data["cu_q"], data["cu_k"]))
+                self.assertIs(cu_q is cu_k, shared)
+
+    def test_the_candidate_makes_the_thd_call_dispatch_makes(self):
+        q, k, v = (torch.zeros(512, 8, 256, dtype=torch.bfloat16) for _ in range(3))
+        cu = torch.tensor([0, 256, 512], dtype=torch.int32)
+        _TUNER._run_candidate(
+            q, k, v, cu, cu, "mha_v4", 256, 256, 0, 0.0, 0.0625, 0.0, 1,
+            False, -1, 0, False,
+        )  # fmt: skip
+        self.assertEqual(self.v4.call_args.args[3:], ("bf16", "bf16", "bf16"))
+        kwargs = self.v4.call_args.kwargs
+        self.assertIs(kwargs["cu_seqlens"], cu)
+        self.assertTrue(kwargs["causal"])  # window_right 0 is causal
+        self.assertEqual(
+            kwargs["kv_splits"], mha._fmha_v4_thd_kv_splits(256, True, 128)
+        )
+
+    def test_a_missing_mha_v4_is_reported_as_unsupported(self):
+        with (
+            mock.patch.object(_TUNER, "_mha_v4_thd_entry", return_value=None),
+            self.assertRaisesRegex(RuntimeError, "unsupported"),
+        ):
+            _TUNER._run_candidate(*([torch.zeros(1, 1, 1)] * 5), "mha_v4", *[0] * 11)
+
+    def test_the_screen_agrees_with_the_dispatch_gate(self):
+        """Run the screen and dispatch's own v4 gate on the inputs the tuner
+        builds: a shape the screen passes must reach mha_v4 in dispatch."""
+        entries = tuple(torch.empty(1) for _ in range(4))
+        for name, overrides in (
+            ("plain", {}),
+            ("causal", {"causal": 1, "window_right": 0}),
+            ("float16", {"dtype": "float16"}),
+            ("hd128", {"hdim_q": 128, "hdim_v": 128}),
+            ("cross-attention", {"total_k": 1024, "max_seqlen_k": 512}),
+            ("sliding window", {"window_left": 64}),
+            ("soft-cap", {"logits_soft_cap": 30.0}),
+        ):
+            problem = MhaFwdProblem.from_mapping(
+                _problem_row(**{**V4_SHAPE, **overrides})
+            )
+            data = _TUNER.generate_data(*_TUNER._data_args(problem), device="cpu")
+            self.v4.reset_mock()
+            with (
+                self.subTest(name),
+                mock.patch.object(mha, "_IS_GFX1250_ASM_DEVICE", False),
+                mock.patch.object(mha, "get_gfx", return_value=problem.gfx),
+                mock.patch.object(
+                    mha, "_mha_v4_thd_entry", return_value=(self.v4, "bf16", 128)
+                ),
+                mock.patch.object(mha, "fmha_v3_varlen_fwd", return_value=entries),
+                mock.patch.object(mha, "mha_varlen_fwd", return_value=entries),
+                mock.patch.object(mha, "warn_declined_mha_fwd_row") as declined,
+            ):
+                mha._flash_attn_varlen_forward(
+                    *(data[name] for name in _TUNER.INPUTS),
+                    None,
+                    None,
+                    problem.max_seqlen_q,
+                    problem.max_seqlen_k,
+                    problem.min_seqlen_q,
+                    problem.dropout_p,
+                    problem.hdim_q**-0.5,
+                    bool(problem.causal),
+                    logits_soft_cap=problem.logits_soft_cap,
+                    window_size_left=problem.window_left,
+                    window_size_right=problem.window_right,
+                    selected_backend="mha_v4",
+                )
+                screened = _TUNER.mha_v4_unsupported_reason(problem) is None
+                self.assertEqual(self.v4.called, screened)
+                self.assertEqual(declined.called, not screened)
 
 
 class TestEvidenceRows(unittest.TestCase):

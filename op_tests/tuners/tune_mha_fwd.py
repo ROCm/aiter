@@ -6,7 +6,8 @@ Each backend runs as shipped: this tuner never enumerates tiles. A Triton or
 Gluon row records the digest of the tile Triton resolved while it was
 measured, and dispatch drops the row once Triton resolves another. A Triton
 candidate's time includes the copy into ``out`` that dispatch does for it.
-A plain run writes the fastest correct backend per shape. Update the tuned
+A mha_v4 row serves only a call that passes one cu_seqlens tensor for Q and
+K; dispatch sends any other call to auto-select. A plain run writes the fastest correct backend per shape. Update the tuned
 CSV through ``--compare --update_improved``: it verifies each row's dispatch
 in a fresh process and keeps a row only if it beats both the current row and
 auto-select by ``--min_improvement_pct``.
@@ -27,6 +28,8 @@ import torch
 from aiter.jit.core import AITER_CONFIG_MHA_FWD
 from aiter.jit.utils import chip_info
 from aiter.ops.mha import (
+    _fmha_v4_thd_kv_splits,
+    _mha_v4_thd_entry,
     flash_attn_varlen_func,
     fmha_fwd_bf16_opus_varlen_fwd,
     fmha_v3_varlen_fwd,
@@ -130,8 +133,41 @@ def candidate_backends(gfx: str) -> tuple[str, ...]:
     screens its own inputs) comes back as ``unsupported``."""
     backends = ["asm_v3", "ck", "flydsl", "triton"]
     if gfx == "gfx950":
-        backends.extend(("opus", "gluon"))
+        backends.extend(("gluon", "mha_v4", "opus"))
     return tuple(sorted(backends))
+
+
+def mha_v4_unsupported_reason(problem: MhaFwdProblem) -> str | None:
+    """Why dispatch's mha_v4 THD route cannot serve this problem, else None.
+
+    The problem-level half of ``can_impl_fmha_v4_thd`` in
+    ``_flash_attn_varlen_forward``. Its call-level half (one cu_seqlens tensor
+    for Q and K, the layout of ``out``) holds for the inputs this tuner builds.
+    """
+    if problem.gfx != "gfx950" or problem.dtype != "bfloat16":
+        return "the THD route is gfx950 BF16 only"
+    if (problem.hdim_q, problem.hdim_v) != (256, 256):
+        return "the THD route has hd256 kernels only"
+    if (problem.total_q, problem.max_seqlen_q) != (
+        problem.total_k,
+        problem.max_seqlen_k,
+    ):
+        return "the THD route serves self-attention only"
+    if problem.window_left != -1 or problem.window_right not in (-1, 0):
+        return "the THD route has no sliding window"
+    if (
+        problem.dropout_p
+        or problem.logits_soft_cap
+        or problem.sink_size
+        or problem.min_seqlen_q
+        or problem.return_attn_probs
+    ):
+        return "the THD route has no dropout, soft-cap, sink tokens or min_seqlen_q"
+    if os.environ.get("AITER_FMHA_V4_THD", "1") == "0":
+        return "AITER_FMHA_V4_THD=0 turns the THD route off"
+    if _mha_v4_thd_entry() is None:
+        return "mha_v4 does not import here"
+    return None
 
 
 def _balanced_lengths(total: int, batch: int, maximum: int) -> list[int]:
@@ -185,12 +221,16 @@ def generate_data(
     def randn(*shape):
         return torch.randn(shape, dtype=dtype_obj, device=device, generator=generator)
 
+    cu_q = _prefix_sum(q_lengths, device)
+    # Self-attention gets one tensor for both, as its callers pass it: the
+    # mha_v4 THD route serves only that.
+    cu_k = cu_q if k_lengths == q_lengths else _prefix_sum(k_lengths, device)
     return {
         "q": randn(total_q, nhead_q, hdim_q),
         "k": randn(total_k, nhead_k, hdim_q),
         "v": randn(total_k, nhead_k, hdim_v),
-        "cu_q": _prefix_sum(q_lengths, device),
-        "cu_k": _prefix_sum(k_lengths, device),
+        "cu_q": cu_q,
+        "cu_k": cu_k,
     }
 
 
@@ -410,6 +450,28 @@ def _run_candidate(
             max_seqlen_q=int(max_seqlen_q),
             max_seqlen_k=int(max_seqlen_k),
             return_lse=bool(return_lse),
+        )
+        return _normalize_result(result, return_lse, total_q, nhead_q)
+    if backend == "mha_v4":
+        entry = _mha_v4_thd_entry()
+        if entry is None:
+            raise RuntimeError("mha_v4 is unsupported here: it does not import")
+        # The THD call dispatch makes, kv_splits included.
+        mha_v4, bf16, q_tile = entry
+        thd_causal = bool(causal) or int(window_right) == 0
+        result = mha_v4(
+            q,
+            k,
+            v,
+            bf16,
+            bf16,
+            bf16,
+            softmax_scale=float(softmax_scale),
+            return_lse=bool(return_lse),
+            kv_splits=_fmha_v4_thd_kv_splits(int(max_seqlen_q), thd_causal, q_tile),
+            cu_seqlens=cu_q,
+            max_seqlen=int(max_seqlen_q),
+            causal=thd_causal,
         )
         return _normalize_result(result, return_lse, total_q, nhead_q)
     raise ValueError(f"unknown backend {backend!r}")
@@ -675,6 +737,11 @@ class MhaFwdTuner(TunerCommon):
             if backend in SOFT_CAP_BLIND_BACKENDS and problem.logits_soft_cap:
                 print(f"not measuring {backend}: no logits soft-cap", flush=True)
                 continue
+            if backend == "mha_v4":
+                reason = mha_v4_unsupported_reason(problem)
+                if reason is not None:
+                    print(f"not measuring mha_v4: {reason}", flush=True)
+                    continue
             field.append(backend)
         return field
 
