@@ -23,8 +23,11 @@ RUN git clone --depth 1 --branch "${ROCM_SYSTEMS_REF}" --filter=blob:none --spar
     rm -rf /tmp/rocm-systems
 
 COPY extract_asm.py analyze_kernel.py roundtrip.sh /workspace/
-RUN chmod +x /workspace/roundtrip.sh
+RUN useradd --system --create-home --user-group --shell /bin/bash aiter && \
+    chmod +x /workspace/roundtrip.sh && \
+    chown aiter:aiter /workspace
 WORKDIR /workspace
+USER aiter
 
 # Sanity check: the tools the guide relies on
 RUN /opt/rocm/llvm/bin/llvm-objdump --version | grep -m1 -i version && \

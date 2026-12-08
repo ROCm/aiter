@@ -43,7 +43,9 @@ so exporting it in the shell does not redirect kernel loading; see the guide.
 
 ```bash
 docker build -t aiter-isa-opt .
-docker run -it --device=/dev/kfd --device=/dev/dri --group-add video \
+render_node=/dev/dri/renderD128  # Select the render node for your GPU.
+docker run -it --device=/dev/kfd --device="$render_node" \
+    --group-add "$(stat -c '%g' /dev/kfd)" --group-add "$(stat -c '%g' "$render_node")" \
     -v /path/to/aiter:/aiter aiter-isa-opt
 bash roundtrip.sh /aiter/hsa/gfx942/pa/pa_bf16_pertokenFp8_gqa16_2tg_4w.co
 ```
