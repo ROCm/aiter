@@ -242,11 +242,17 @@ if not 1 <= POLL_SLEEP <= 127:
 #: items. The last launch's values stay; ``s1f_ctl`` dumps them at exit.
 S1F_TRACE = os.environ.get("AITER_S1F_TRACE", "0") == "1"
 TRACE_ITEMS = 15
-#: Header words: 0 entry, 1 producer done, 2 exit, 3 items, 4 first item's
-#: flag polls; producers: 5 first claim, 6 first gather landed, 7 / 9 storer
-#: 0 / 1 first store issued, 8 / 10 their first flag published, 11 / 12 their
-#: last flag published, 13 runs in the table, 14 run blocks this CTA claimed.
-TRACE_HDR = 16
+#: Header words: 0 entry (after the ticket), 1 producer done, 2 exit, 3
+#: items, 4 first item's flag polls; producers: 5 first claim, 6 first gather
+#: retired (its rows landed and its rowmap pairs moved), 7 / 9 storer 0 / 1
+#: first store issued, 8 / 10 their first flag published, 11 / 12 their last
+#: flag published, 13 runs in the table, 14 run blocks this CTA claimed; per
+#: storer s (base 15 + 4 s), of its first op: destination + 1, retire start,
+#: TDM store done (tensorcnt), rowmap store done (storecnt); 23 W0's first
+#: gather issued, 24 W1's first records published (RSEQ), 25 W0's first gather
+#: landed (before the rowmap wait), 26 W1's first rowmap pairs published
+#: (WSEQ), 27 the CTA's start (before the entry ticket).
+TRACE_HDR = 28
 TRACE_STRIDE = TRACE_HDR + 4 * TRACE_ITEMS
 TRACE_OFF = (CTL_END + 63) // 64 * 64
 TRACE_CTAS = 1024
@@ -954,6 +960,11 @@ def s1f_produce(pc):
                 )
             if lane == fx.Int32(0):
                 _vst(ring + fx.Int32(MB_RSEQ), kb + m_ops)
+            tr(
+                24,
+                tr_now(),
+                (lane == fx.Int32(0)) & (kb == fx.Int32(0)) & (m_ops > fx.Int32(0)),
+            )
             # ---- rowmap payload (meta, w): the loader moves it into
             # the op's slot descriptor, the storer writes it ----
             wts = []
@@ -983,6 +994,11 @@ def s1f_produce(pc):
                     )
             if lane == fx.Int32(0):
                 _vst(ring + fx.Int32(MB_WSEQ), kb + m_ops)
+            tr(
+                26,
+                tr_now(),
+                (lane == fx.Int32(0)) & (kb == fx.Int32(0)) & (m_ops > fx.Int32(0)),
+            )
             ps = ps + n_pc
             kb = kb + m_ops
             nblk = nblk + fx.Int32(1)
@@ -1073,6 +1089,7 @@ def s1f_produce(pc):
                 )
                 rocdl.tensor_load_to_lds(g0, g1, g2, z4, z8, cache_policy=gather_policy)
                 s_nop(0)
+                tr(23, tr_now(), (lane == fx.Int32(0)) & (k == fx.Int32(0)))
                 dva = win_base + fx.Int64(dest) * win_stride + fx.Int64(off_out_tok)
                 if const_expr(not APRE):
                     dva = dva + fx.Int64(row0) * fx.Int64(row_stride)
@@ -1091,6 +1108,7 @@ def s1f_produce(pc):
                         TDM.tdm_wait(1)
                     if infl == fx.Int32(1):
                         TDM.tdm_wait(0)
+                    tr(25, tr_now(), (lane == fx.Int32(0)) & (h == fx.Int32(0)))
                     spin_until_ge(ring + fx.Int32(MB_WSEQ), h + fx.Int32(1))
                     if lane < fx.Int32(R // 2):
                         pr4 = _vld4(rec_at(h) + fx.Int32(32) + lane * fx.Int32(16))
@@ -1145,6 +1163,9 @@ def s1f_produce(pc):
             store and its rowmap store are done; free the slot,
             count it down on its piece, publish if last. Returns
             the VMEM stores issued here (0 or 1, the flag)."""
+            tr_first = (lane == fx.Int32(0)) & (hh == sid)
+            tr_base = fx.Int32(15) + sid * fx.Int32(4)
+            tr(tr_base + fx.Int32(1), tr_now(), tr_first)
             if const_expr(max(ST_CAP) >= 3):  # noqa: SIM102
                 if nin == fx.Int32(3):
                     TDM.tdm_wait(2)
@@ -1152,6 +1173,7 @@ def s1f_produce(pc):
                 TDM.tdm_wait(1)
             if nin == fx.Int32(1):
                 TDM.tdm_wait(0)
+            tr(tr_base + fx.Int32(2), tr_now(), tr_first)
             hs = _sidx(hh)
             smh = _vld4(sm_at(hh))
             # storecnt retires in order: at most d of this wave's
@@ -1168,6 +1190,13 @@ def s1f_produce(pc):
                 else:
                     if d >= fx.Int32(t_lo):
                         fx.rocdl.s_wait_storecnt(t_lo)
+            tr(tr_base + fx.Int32(3), tr_now(), tr_first)
+            tr(
+                tr_base,
+                ((_uniform(fx.Int32(smh[0])) >> fx.Int32(4)) & fx.Int32(15))
+                + fx.Int32(1),
+                tr_first,
+            )
             psl = _uniform(fx.Int32(smh[0])) >> fx.Int32(8)
             pinfo = _uniform(_vld(ring + fx.Int32(MB_PI) + psl * fx.Int32(4)))
             old = fx.Int32(0)
@@ -1805,6 +1834,8 @@ def make_s1f_stage1(
             win_stride = win.stride
             my_win = win_base + fx.Int64(rank) * win_stride
 
+            if const_expr(TRACE):
+                t_k0 = _i32_lo(_now())
             # ---- entry ticket (u64) -> generation, parity, ticket slot ----
             if tid == fx.Int32(0):
                 t64 = fx.Int64(
@@ -1848,6 +1879,8 @@ def make_s1f_stage1(
                 return fx.Int32(0)
 
             tr_put(0, tr_now(), tid == fx.Int32(0))
+            if const_expr(TRACE):
+                tr_put(27, t_k0, tid == fx.Int32(0))
             if const_expr(BPD):
                 t_entry = _now()
             xcc = bid & fx.Int32(N_XCC - 1)
