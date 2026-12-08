@@ -6,13 +6,8 @@ MXFP4, SiTUv2 beta 4 / linear_beta 25; ``AITER_SITUV2_A4W4=1`` as the model's
 recipe sets it), random MXFP4 weights.
 
 Against an fp32 torch MoE reference (``aiter.moev2.reference.torch_moe``, with
-the activations quantized to MXFP4 per 1x32 before each GEMM as the kernels do):
-
-  - the shared-exponential SiTUv2 epilogue (``AITER_MOE_SITUV2_FAST``, GEMM1
-    kernel ``..._situv2f_...``) and the exact epilogue are both within the A4W4
-    tolerance of the reference, and the fast call does select ``situv2f``;
-  - the fast epilogue stays within max abs 0.05 / relative L2 1e-2 of the
-    exact one (path against path: only a few MXFP4 roundings may flip).
+the activations quantized to MXFP4 per 1x32 before each GEMM as the kernels do),
+``fused_moe`` is within the A4W4 tolerance at the tier, 8K and 16K rows.
 
 Path against path (same arithmetic, so bitwise):
 
@@ -44,59 +39,10 @@ BETA, LBETA = 4.0, 25.0
 # the GEMM1 output to bf16 before its MXFP4 quant, so a few elements land on the
 # other side of an FP4 rounding boundary than in the reference.
 ATOL, RTOL, TOL_ERR_RATIO, MAX_REL_L2 = 0.05, 0.05, 1e-3, 0.05
-# situv2f against the exact epilogue (both through the same kernels otherwise):
-# only the MXFP4 rounding of a few GEMM1 outputs may flip.
-FAST_MAX_ABS, FAST_MAX_REL_L2 = 0.05, 1e-2
 STRIDED_TOKENS, TIER_TOKENS = (2304, 8193), (2049, 3000, 3584)
 SUPPORTED_GFX = ["gfx950"]
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-
-
-@pytest.mark.parametrize("a_dtype, act", [("fp4", "situv2f"), ("fp8", "situv2")])
-def test_situv2f_is_a4w4_only(monkeypatch, a_dtype, act):
-    """Beta-4 SiTUv2 takes situv2f on FP4 activations only; A8W4 keeps situv2."""
-    import aiter.ops.flydsl.mxfp4_gemm1_kernels as g1
-
-    class Picked(Exception):
-        pass
-
-    def pick(**kw):
-        raise Picked(kw["act"])
-
-    monkeypatch.setattr(g1, "_SITUV2_FAST", True)
-    monkeypatch.setattr(g1, "_assert_supported", pick)
-    # unused: the act is picked before any operand is read
-    args = dict.fromkeys(
-        (
-            "a_quant",
-            "a_scale_sorted_shuffled",
-            "w1_u8",
-            "w1_scale_u8",
-            "sorted_expert_ids",
-            "cumsum_tensor",
-            "m_indices",
-            "inter_sorted_quant",
-            "inter_sorted_shuffled_scale",
-            "hidden_states",
-        )
-    )
-    with pytest.raises(Picked) as picked:
-        g1.flydsl_mxfp4_gemm1(
-            **args,
-            n_tokens=1,
-            BM=32,
-            use_nt=False,
-            inline_quant=False,
-            NE=E,
-            D_HIDDEN=D,
-            D_INTER=INTER,
-            topk=TOPK,
-            a_dtype=a_dtype,
-            act="situv2",
-            situ_beta=BETA,
-        )
-    assert picked.value.args == (act,)
 
 
 def make_weights(seed=0):
@@ -207,92 +153,40 @@ def run_torch(x, tw, ti, raw):
     return out
 
 
-def gemm1_kernels(fn):
-    from torch.profiler import ProfilerActivity, profile
-
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        fn()
-        torch.cuda.synchronize()
-    return {
-        e.name
-        for e in prof.events()
-        if e.device_type.name == "CUDA" and "gemm1" in e.name
-    }
-
-
-class situv2_epilogue:
-    """Select the shared-exponential (``fast=True``) or the exact SiTUv2 epilogue."""
-
-    def __init__(self, fast):
-        self.fast = fast
-
-    def __enter__(self):
-        import aiter.fused_moe as fm
-        import aiter.ops.flydsl.mxfp4_gemm1_kernels as g1
-
-        self.saved = g1._SITUV2_FAST
-        g1._SITUV2_FAST = self.fast
-        fm.get_2stage_cfgs.cache_clear()
-
-    def __exit__(self, *exc):
-        import aiter.fused_moe as fm
-        import aiter.ops.flydsl.mxfp4_gemm1_kernels as g1
-
-        g1._SITUV2_FAST = self.saved
-        fm.get_2stage_cfgs.cache_clear()
-
-
 def rel_l2(out, ref):
     return float((out.float() - ref).norm() / ref.norm())
 
 
 @benchmark()
 def run_kimik3_a4w4_prefill(M, W=None, raw=None):
-    """fused_moe with each SiTUv2 epilogue: time, and error vs the fp32 reference."""
+    """fused_moe: time, and error vs the fp32 reference."""
     if W is None:
         W, raw = make_weights()
     x = activations(M)
     tw, ti = routing(M)
-    # every row: the fast epilogue changes only the few rows where an MXFP4
-    # rounding of the GEMM1 output flips
     ref = run_torch(x, tw, ti, raw)
-    outs = {}
     flops = 2 * M * TOPK * (D * 2 * INTER + INTER * D)
     nbytes = E * (2 * INTER * D + D * INTER) // 2 + 2 * M * D * x.element_size()
-    ret = {"gfx": get_gfx_runtime()}
-    for name, fast in (("situv2f", True), ("exact", False)):
-        with situv2_epilogue(fast):
-            kernels = gemm1_kernels(lambda: run_aiter(x, tw, ti, W))
-            assert any(
-                ("situv2f" in k) == fast for k in kernels
-            ), f"{name}: GEMM1 kernels {sorted(kernels)}"
-            assert all(("situv2f" in k) == fast for k in kernels), sorted(kernels)
-            out, us = run_perftest(run_aiter, x, tw, ti, W)
-        err = checkAllclose(
-            ref,
-            out.to(dtypes.fp32),
-            rtol=RTOL,
-            atol=ATOL,
-            tol_err_ratio=TOL_ERR_RATIO,
-            msg=f"{name}: Kimi-K3.1 A4W4 fused_moe M={M}",
-        )
-        rel = rel_l2(out, ref)
-        assert err <= TOL_ERR_RATIO, f"{name}: {err:.2%} of elements outside tolerance"
-        assert rel < MAX_REL_L2, f"{name}: relative L2 {rel:.4f} vs fp32 reference"
-        ret[f"{name} us"] = us
-        ret[f"{name} TFLOPS"] = flops / us / 1e6
-        ret[f"{name} TB/s"] = nbytes / us / 1e6
-        ret[f"{name} err"] = err
-        ret[f"{name} relL2"] = rel
-        outs[name] = out.float()
-    diff = outs["situv2f"] - outs["exact"]
-    fast_abs = float(diff.abs().max())
-    fast_rel = float(diff.norm() / outs["exact"].norm())
-    assert fast_abs < FAST_MAX_ABS, f"situv2f vs exact: max abs {fast_abs}"
-    assert fast_rel < FAST_MAX_REL_L2, f"situv2f vs exact: relative L2 {fast_rel}"
-    ret["situv2f vs exact maxabs"] = fast_abs
-    ret["situv2f vs exact relL2"] = fast_rel
-    return ret
+    out, us = run_perftest(run_aiter, x, tw, ti, W)
+    err = checkAllclose(
+        ref,
+        out.to(dtypes.fp32),
+        rtol=RTOL,
+        atol=ATOL,
+        tol_err_ratio=TOL_ERR_RATIO,
+        msg=f"Kimi-K3.1 A4W4 fused_moe M={M}",
+    )
+    rel = rel_l2(out, ref)
+    assert err <= TOL_ERR_RATIO, f"{err:.2%} of elements outside tolerance"
+    assert rel < MAX_REL_L2, f"relative L2 {rel:.4f} vs fp32 reference"
+    return {
+        "gfx": get_gfx_runtime(),
+        "us": us,
+        "TFLOPS": flops / us / 1e6,
+        "TB/s": nbytes / us / 1e6,
+        "err": err,
+        "relL2": rel,
+    }
 
 
 def check_row_strided_input_is_bitwise_dense(M, W):
@@ -346,8 +240,8 @@ def _recipe_env(monkeypatch):
     monkeypatch.setenv("AITER_SITUV2_A4W4", "1")
 
 
-@pytest.mark.parametrize("M", [2304, 16384])
-def test_situv2_epilogues_against_fp32_reference(weights, M):
+@pytest.mark.parametrize("M", [2304, 8193, 16384])
+def test_fused_moe_against_fp32_reference(weights, M):
     W, raw = weights
     run_kimik3_a4w4_prefill(M, W, raw)
 
@@ -371,7 +265,7 @@ def main():
         return
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="Kimi-K3.1 TP8 A4W4 MoE prefill: SiTUv2 epilogues",
+        description="Kimi-K3.1 TP8 A4W4 MoE prefill",
     )
     parser.add_argument(
         "-t",
@@ -392,10 +286,6 @@ def main():
     for M in TIER_TOKENS:
         check_tier_row_is_bitwise_the_bucket_row(M, W)
     aiter.logger.info("row-strided == dense and tier row == bucket row: bitwise")
-    for a_dtype, act in (("fp4", "situv2f"), ("fp8", "situv2")):
-        with pytest.MonkeyPatch.context() as mp:
-            test_situv2f_is_a4w4_only(mp, a_dtype, act)
-    aiter.logger.info("situv2f only for FP4 activations: checked")
     df = pd.DataFrame([run_kimik3_a4w4_prefill(M, W, raw) for M in args.tokens])
     df = df.drop(columns=["W", "raw"], errors="ignore")
     aiter.logger.info(
