@@ -460,6 +460,7 @@ def make_megakernel(
         ready1_holder = [None]
         meta2_holder = [None]
         ready2_holder = [None]
+        g2_queue_tail_holder = [None]
         common = dict(  # noqa: C408 - the builder's keyword names
             m_warp=1,
             n_warp=4,
@@ -493,6 +494,8 @@ def make_megakernel(
             tile_k=tile_k,
             num_buffers=min(num_buffers, max(1, H // tile_k)),
             stage1_act=stage1_act,
+            native_compact_regpart=int(NATIVE_TDM_DEFAULTS),
+            native_g1_sa_pair=int(NATIVE_TDM_DEFAULTS),
             # The accepted first-use schedule belongs to this native TDM
             # profile. Explicit serpentine/reuse opt-outs keep it off.
             native_g1_lds_first_use=2 if (
@@ -530,6 +533,8 @@ def make_megakernel(
             tile_k=tile_k2,
             num_buffers=min(num_buffers2, max(1, I // tile_k2)),
             stage1_act=0,
+            native_task_join_ready=g2_queue_tail_holder if NATIVE_TDM_DEFAULTS else None,
+            native_compact_regpart=int(NATIVE_TDM_DEFAULTS),
             native_weight_scale_resident=int(NATIVE_TDM_DEFAULTS),
             native_input_ready_ahead=int(NATIVE_TDM_DEFAULTS),
             native_ready_in_join=12 if NATIVE_TDM_DEFAULTS else 4,
@@ -598,7 +603,9 @@ def make_megakernel(
             + '_g2firstpoll8'
             + f"__{g1_name}__{g2_name}"
         )
-        kname += '_c30g2pollfirst8_c58g1expert32_c59g2cover12_c65g2sbresident'
+        kname += '_c30g2pollfirst8_c58g1expert32_c59g2cover12_c65g2sbresident_c69g1sapair'
+        kname += '_c71nativeCpin'
+        kname += '_c72g2queuejoinR2'
         # Keep the separate-kernel launcher in this cache key's dependency set.
         _ = launch_gemm_a8w4_tdm
 
@@ -609,6 +616,8 @@ def make_megakernel(
             G2_BOOTSTRAP_G1=NATIVE_TDM_DEFAULTS,
             G2_NQUEUES=4 if NATIVE_TDM_DEFAULTS else 1,
             G2_ROWMAP_AFTER_READY=NATIVE_TDM_DEFAULTS,
+            G2_QUEUE_JOIN_FUSED=NATIVE_TDM_DEFAULTS,
+            g2_queue_tail_holder=g2_queue_tail_holder,
             g1_task=g1_task,
             g2_task=g2_task,
             meta1_holder=meta1_holder,

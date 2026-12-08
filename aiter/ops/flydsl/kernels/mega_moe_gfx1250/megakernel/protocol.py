@@ -897,6 +897,11 @@ def gemm_queue(kc, n_mt):
         meta2_holder[0] = meta
         ready2_holder[0] = ready_fn
 
+    def set_queue2_tail(ready_fn):
+        # Match the compile-time holder setters above. Do not carry
+        # the host KCtx through the dynamic task branch.
+        kc.g2_queue_tail_holder[0] = ready_fn
+
     n1 = fx.Int32(N1)
     n2 = fx.Int32(H)
     rows_cap = i32_rows
@@ -994,6 +999,12 @@ def gemm_queue(kc, n_mt):
     if const_expr(G2_ROWMAP_AFTER_READY):
         assert STREAM and G2_NQUEUES == 4 and G2_BOOTSTRAP_G1
         assert TM == 128 and EPR == 65 and DEFER_SC and not SCATTER_ASYNC
+    G2_QUEUE_JOIN_FUSED = bool(getattr(kc, 'G2_QUEUE_JOIN_FUSED', False))
+    if const_expr(G2_QUEUE_JOIN_FUSED):
+        assert XQ and STREAM and COMPACT and G2_BOOTSTRAP_G1
+        assert G2_NQUEUES == 4 and kc.READY_MIX == 0
+        assert ROLE_G2_PER_XCC == 32 and ROLE_G1_HELP_G2 == 1
+        assert DEFER_SC and not SCATTER_ASYNC and G == 512 and TM == 128 and EPR == 65
     G2_ITEMS_PER_M = NT2 // G2_NQUEUES
     g2_queue = ((bid & fx.Int32(7)) >> fx.Int32(1)
                 if G2_NQUEUES == 4 else fx.Int32(0))
@@ -1248,6 +1259,14 @@ def gemm_queue(kc, n_mt):
                     spin_fail(4)
                 stamp(13)
 
+            if const_expr(G2_QUEUE_JOIN_FUSED):
+                def queue2_tail_ready():
+                    # G2 claims stay in the same queue forever. Publish its
+                    # existing successor before the body's closing WG join.
+                    if is_t0:
+                        comm_ops.store_i32_lds(bc_next, U1 + claim)
+
+                set_queue2_tail(queue2_tail_ready)
             set_meta2((e_, rows), a_ready)
             g2_task(
                 arg_disp,
@@ -1267,57 +1286,58 @@ def gemm_queue(kc, n_mt):
                 mt_idx,
                 n,
             )
-        if is_t0:
-            if const_expr(XQ):
-                if const_expr(MIX):
-                    pending1 = fx.Int32(comm_ops.load_i32_lds(mix_g1))
-                    pending2 = fx.Int32(comm_ops.load_i32_lds(mix_g2))
-                    burst = fx.Int32(comm_ops.load_i32_lds(mix_burst))
-                    ready_m = fx.Int32(comm_ops.load_i32_lds(mix_g2_m))
-                    new_g2 = fx.Int32(0)
-                    if u < U1:
-                        # The look-ahead G1 claim retains this XCC's N tiles.
-                        pending1 = claim
-                        burst = fx.Int32(0)
-                    else:
-                        pending2 = U1 + claim
-                        burst = burst + fx.Int32(1)
-                        new_g2 = fx.Int32(1)
-                    if (pending2 < U1) & (prefer_g2 | (pending1 >= U1)):
-                        pending2 = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
-                        new_g2 = fx.Int32(1)
-                    if (new_g2 != fx.Int32(0)) & (pending2 < U):
-                        ready_m, _ = order(pending2 - U1, NT2, kc.GM2)
-                        ready_m = rot(ready_m)
-                    ready = fx.Int32(0)
-                    if (pending2 >= U1) & (pending2 < U):
-                        ready = _load_i32_dev(rsrc_ctl,
-                            fx.Int32(CTL_G1 + G1_READY) + ready_m * fx.Int32(G1_STRIDE))
-                    take_g2 = prefer_g2 & (burst < fx.Int32(MIX_BURST)) & (ready == gen)
-                    nxq = fx.Int32(take_g2.select(pending2, pending1))
-                    if pending1 >= U1:
-                        # All this WG's G1 claims are consumed: use the ordinary
-                        # G2 path, whose original ready wait remains mandatory.
-                        nxq = pending2
-                    comm_ops.store_i32_lds(mix_g1, pending1)
-                    comm_ops.store_i32_lds(mix_g2, pending2)
-                    comm_ops.store_i32_lds(mix_burst, burst)
-                    comm_ops.store_i32_lds(mix_g2_m, ready_m)
-                    comm_ops.store_i32_lds(bc_next, nxq)
-                else:
-                    nxq = U1 + claim
-                    if u < U1:
-                        if const_expr(G2_BOOTSTRAP_G1):
-                            if not role_g2:
-                                nxq = xq_next(claim)
+        if (u < U1) | fx.Boolean(not G2_QUEUE_JOIN_FUSED):
+            if is_t0:
+                if const_expr(XQ):
+                    if const_expr(MIX):
+                        pending1 = fx.Int32(comm_ops.load_i32_lds(mix_g1))
+                        pending2 = fx.Int32(comm_ops.load_i32_lds(mix_g2))
+                        burst = fx.Int32(comm_ops.load_i32_lds(mix_burst))
+                        ready_m = fx.Int32(comm_ops.load_i32_lds(mix_g2_m))
+                        new_g2 = fx.Int32(0)
+                        if u < U1:
+                            # The look-ahead G1 claim retains this XCC's N tiles.
+                            pending1 = claim
+                            burst = fx.Int32(0)
                         else:
-                            nxq = xq_next(claim)
-                    comm_ops.store_i32_lds(bc_next, nxq)
-            else:
-                comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + claim)
-        rocdl.s_wait_dscnt(0)
-        rocdl.s_barrier_signal(-1)
-        rocdl.s_barrier_wait(-1)
+                            pending2 = U1 + claim
+                            burst = burst + fx.Int32(1)
+                            new_g2 = fx.Int32(1)
+                        if (pending2 < U1) & (prefer_g2 | (pending1 >= U1)):
+                            pending2 = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
+                            new_g2 = fx.Int32(1)
+                        if (new_g2 != fx.Int32(0)) & (pending2 < U):
+                            ready_m, _ = order(pending2 - U1, NT2, kc.GM2)
+                            ready_m = rot(ready_m)
+                        ready = fx.Int32(0)
+                        if (pending2 >= U1) & (pending2 < U):
+                            ready = _load_i32_dev(rsrc_ctl,
+                                fx.Int32(CTL_G1 + G1_READY) + ready_m * fx.Int32(G1_STRIDE))
+                        take_g2 = prefer_g2 & (burst < fx.Int32(MIX_BURST)) & (ready == gen)
+                        nxq = fx.Int32(take_g2.select(pending2, pending1))
+                        if pending1 >= U1:
+                            # All this WG's G1 claims are consumed: use the ordinary
+                            # G2 path, whose original ready wait remains mandatory.
+                            nxq = pending2
+                        comm_ops.store_i32_lds(mix_g1, pending1)
+                        comm_ops.store_i32_lds(mix_g2, pending2)
+                        comm_ops.store_i32_lds(mix_burst, burst)
+                        comm_ops.store_i32_lds(mix_g2_m, ready_m)
+                        comm_ops.store_i32_lds(bc_next, nxq)
+                    else:
+                        nxq = U1 + claim
+                        if u < U1:
+                            if const_expr(G2_BOOTSTRAP_G1):
+                                if not role_g2:
+                                    nxq = xq_next(claim)
+                            else:
+                                nxq = xq_next(claim)
+                        comm_ops.store_i32_lds(bc_next, nxq)
+                else:
+                    comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + claim)
+            rocdl.s_wait_dscnt(0)
+            rocdl.s_barrier_signal(-1)
+            rocdl.s_barrier_wait(-1)
         u = _uniform(comm_ops.load_i32_lds(bc_next))
     if const_expr(DEFER_SC):
         # The last GEMM2 item's scatter: every wave retires its own

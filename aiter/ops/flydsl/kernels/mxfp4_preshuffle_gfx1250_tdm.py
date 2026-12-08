@@ -242,6 +242,7 @@ def build_gemm_a8w4_tdm_task(
     scatter_cache_policy=0,
     defer_ep_wait=0,
     native_g1_lds_first_use=0,
+    native_g1_sa_pair=0,
     native_input_ready_ahead=0,
     native_ready_in_join=4,
     native_rowmap_after_ready=0,
@@ -250,6 +251,8 @@ def build_gemm_a8w4_tdm_task(
     ep_scatter_wave_split=0,
     native_mma_serpentine=0,
     native_mma_reuse=0,
+    native_compact_regpart=0,
+    native_task_join_ready=None,
     out_preshuffled=None,
     tdm_native_coordinates=0,
     tdm_native_scale_output_pack=0,
@@ -435,6 +438,29 @@ def build_gemm_a8w4_tdm_task(
         assert enable_ep_scatter and ep_scatter_wave_split and defer_ep_wait
         assert a_preshuffled and not ep_scatter_async and not next_stage_prefetch
         assert not tdm_as_in_prologue and not planar_lds_on
+    if native_g1_sa_pair:
+        assert row_major_ascale and not tdm_as_in_prologue and raw_drain
+        assert a_is_fp4 and explicit_tile and persistent_workers == 512
+        assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) == (128, 256, 256, 1, 4, 3)
+        assert K == 7168 and n_experts == 65 and native_g1_lds_first_use == 2
+        assert stage1_act and stage1_quant_out and not enable_ep_scatter
+        assert not next_stage_prefetch and k_waves == cluster_m == cluster_n == 1
+    assert native_compact_regpart in (0, 1, 2)
+    if native_compact_regpart:
+        assert callable(sched_vgpr) and a_is_fp4 and explicit_tile
+        assert persistent_workers == 512 and n_experts == 65
+        assert K in (7168, 2048) and raw_drain
+        assert (tile_m, tile_n, m_warp, n_warp) == (128, 256, 1, 4)
+        assert k_waves == cluster_m == cluster_n == 1
+        assert not tdm_as_in_prologue
+    if native_task_join_ready is not None:
+        # The callback publishes only the queue mailbox, outside the GEMM
+        # arena. The existing final LDS retirement and WG join cover it.
+        assert explicit_tile and a_is_fp4 and raw_drain
+        assert enable_ep_scatter and ep_scatter_wave_split and defer_ep_wait
+        assert not ep_scatter_async and not defer_c_wait
+        assert (K, n_experts, persistent_workers) == (2048, 65, 512)
+        assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) == (128, 256, 128, 1, 4, 3)
     WMMA_M = 16
     WMMA_N = 32 if a_is_fp4 else 16
     WMMA_K = 128
@@ -504,6 +530,17 @@ def build_gemm_a8w4_tdm_task(
     # Only fixed high-VGPR placement needs the relaxed occupancy target.
     # Attach it per kernel; a launcher-wide hint also changes ordinary tiles.
     kernel_attrs = {"rocdl.waves_per_eu": "1"} if USE_EXPLICIT_VGPR_PARTITION else {}
+    # CDNA5 ISA 3.3.2.3: S_SET_VGPR_MSB supplies each operand's
+    # upper register-address bits. Keep the native WMMA register
+    # domains constant while retaining the original opcode/order.
+    PIN_ACCUMULATORS = bool(USE_EXPLICIT_VGPR_PARTITION or native_compact_regpart)
+    PIN_OPERANDS = bool(USE_EXPLICIT_VGPR_PARTITION or native_compact_regpart == 2)
+    PIN_C_BASE = 256 if native_compact_regpart else 512
+    PIN_C_CAPACITY = 256 if native_compact_regpart else 512
+    PIN_AB_BASE = 0 if native_compact_regpart else 256
+    PIN_AB_STRIDE = 96 if native_compact_regpart else 128
+    if native_compact_regpart:
+        assert n_acc == 16 and _pin_slot == 96
     hyper_params = HYPER_PARAMS["a4w4" if a_is_fp4 else "a8w4"][
         "prefill" if is_prefill else "default"
     ]
@@ -818,6 +855,7 @@ def build_gemm_a8w4_tdm_task(
         f"{_malign}{_kwaves}{_cpol}"
         f"{'_dew' if defer_ep_wait else ''}"
         f"{'_g1firstuse' + str(native_g1_lds_first_use) if native_g1_lds_first_use else ''}"
+        f"{'_sapair' if native_g1_sa_pair else ''}"
         f"{'_readyahead3p4b' + str(native_ready_in_join) + 'roll' if native_input_ready_ahead else ''}"
         f"{'_rowmapready' if native_rowmap_after_ready else ''}"
         f"{'_sbresidentK' if native_weight_scale_resident else ''}"
@@ -825,6 +863,7 @@ def build_gemm_a8w4_tdm_task(
         f"{'_scw2pair' if ep_scatter_wave_split else ''}"
         f"{'_mmaserp' if native_mma_serpentine else ''}"
         f"{'_mmareuse' if native_mma_reuse else ''}"
+        f"{'_nregpart' + str(native_compact_regpart) if native_compact_regpart else ''}"
         f"{'_ipf' if INST_PREFETCH else ''}"
     )
 
@@ -1678,6 +1717,14 @@ def build_gemm_a8w4_tdm_task(
                 return lds_load_b32(as_base, fx.Int32(off))[0]
             return lds_load_b32(base, fx.Int32(off))[0]
 
+        def load_sa_pair(base, sm):
+            # The public typed ptr_load expresses one aligned b64 read. Both
+            # K128 dwords are adjacent in this row-major K256 scale stage.
+            off = sm * SA_ROWS_PER_LOAD * SA_KDW * 4
+            ptr_ty = fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Shared, 8)
+            ptr = fx.inttoptr(ptr_ty, fx.Int32(base) + fx.Int32(off))
+            return Vec(fx.ptr_load(ptr, result_type=fx.Vector.make_type(2, fx.Int32)))
+
         def load_sb(base, sn, ksl, kt):
             if const_expr(native_weight_scale_resident):
                 # Each lane reads its exact original packed dword from the
@@ -1716,10 +1763,10 @@ def build_gemm_a8w4_tdm_task(
             fx.make_rmem_tensor(WMMA_VECTOR_DWORDS, fx.Float32)
             for _ in range_constexpr(n_acc)
         ]
-        if const_expr(USE_EXPLICIT_VGPR_PARTITION):
-            assert n_acc * WMMA_VECTOR_DWORDS <= 512
+        if const_expr(PIN_ACCUMULATORS):
+            assert n_acc * WMMA_VECTOR_DWORDS <= PIN_C_CAPACITY
             for idx in range_constexpr(n_acc):
-                c_frags[idx] = place_vgpr(c_frags[idx], 512 + idx * WMMA_VECTOR_DWORDS)
+                c_frags[idx] = place_vgpr(c_frags[idx], PIN_C_BASE + idx * WMMA_VECTOR_DWORDS)
 
         def init_accumulators():
             # Cover prologue TDM latency before the first pipeline wait.
@@ -1727,8 +1774,8 @@ def build_gemm_a8w4_tdm_task(
             for idx in range_constexpr(n_acc):
                 cf = c_frags[idx]
                 zero = fx.constant_vector(0.0, T.vec(WMMA_VECTOR_DWORDS, T.f32))
-                if const_expr(USE_EXPLICIT_VGPR_PARTITION):
-                    start = 512 + idx * WMMA_VECTOR_DWORDS
+                if const_expr(PIN_ACCUMULATORS):
+                    start = PIN_C_BASE + idx * WMMA_VECTOR_DWORDS
                     end = start + WMMA_VECTOR_DWORDS - 1
                     # Uppercase names select LLVM's physical-register lookup;
                     # the AMDGPU lowercase "v" parser limits operands to v255.
@@ -1869,18 +1916,19 @@ def build_gemm_a8w4_tdm_task(
             ]
             sa = fx.make_rmem_tensor(SA_WIDTH, fx.Int32)
             sb = fx.make_rmem_tensor(SB_WIDTH, fx.Int32)
-            if const_expr(USE_EXPLICIT_VGPR_PARTITION):
+            if const_expr(PIN_OPERANDS):
                 slot_width = wmma_m_rep * ACT_NDW + wmma_n_rep * WMMA_VECTOR_DWORDS
-                assert slot_width <= 128
-                reg = 256 + slot_idx * 128
+                assert slot_width <= PIN_AB_STRIDE
+                reg = PIN_AB_BASE + slot_idx * PIN_AB_STRIDE
                 for wm in range_constexpr(wmma_m_rep):
                     a[wm] = place_vgpr(a[wm], reg)
                     reg += ACT_NDW
                 for wn in range_constexpr(wmma_n_rep):
                     b[wn] = place_vgpr(b[wn], reg)
                     reg += WMMA_VECTOR_DWORDS
-                assert reg <= 256 + (slot_idx + 1) * 128
-                # Scales remain free in v0-v255.
+                assert reg <= PIN_AB_BASE + (slot_idx + 1) * PIN_AB_STRIDE
+                # Native reserves v192-v255 for free scales/control;
+                # the original M256 layout retains its free v0-v255.
             return RmemSlot(
                 a=a,
                 b=b,
@@ -1906,12 +1954,25 @@ def build_gemm_a8w4_tdm_task(
                 sb_v = [
                     load_sb(lds_addr.sb, sn, ksl, kt) for sn in range_constexpr(sb_pairs)
                 ]
-                sa_v = [
-                    load_sa(lds_addr.sa, sm, ksl, kt)
-                    for sm in range_constexpr(sa_pairs)
-                ]
                 slot.sb.store(Vec.from_elements(sb_v + sb_v[: SB_WIDTH - sb_pairs]))
-                slot.sa.store(Vec.from_elements(sa_v + sa_v[: SA_WIDTH - sa_pairs]))
+                if const_expr(native_g1_sa_pair):
+                    assert SA_KDW == 2 and sa_pairs == SA_WIDTH == 4
+                    if const_expr(ksl == 0):
+                        pairs = [load_sa_pair(lds_addr.sa, sm) for sm in range_constexpr(sa_pairs)]
+                        slot.sa.store(Vec.from_elements([p[0] for p in pairs]))
+                        # slot1's previous stage has no remaining consumer:
+                        # there is no next-stage carry in this profile. Its
+                        # original scale storage holds this stage's KSL1.
+                        rmem_slots[1].sa.store(Vec.from_elements([p[1] for p in pairs]))
+                    else:
+                        assert ksl == 1
+                        # KSL0 has already filled this exact slot1.sa.
+                else:
+                    sa_v = [
+                        load_sa(lds_addr.sa, sm, ksl, kt)
+                        for sm in range_constexpr(sa_pairs)
+                    ]
+                    slot.sa.store(Vec.from_elements(sa_v + sa_v[: SA_WIDTH - sa_pairs]))
             if const_expr(a_is_fp4 and interleaved_lds_load):
                 # Alternate equal 32-byte A/B chunks. DS_GROUP controls only
                 # scheduling hints; it must not select the load order.
@@ -2124,7 +2185,9 @@ def build_gemm_a8w4_tdm_task(
                         mma_groups.append(count)
                         mma_total -= count
                 ds_groups = []
-                ds_total = STATE_DS if has_next else 0
+                # KSL1 reuses scales read with KSL0; payload/SB reads stay.
+                next_ds = STATE_DS - SA_DS if native_g1_sa_pair and ksl == 0 and kws > 1 else STATE_DS
+                ds_total = next_ds if has_next else 0
                 first_ds = min(sched_ds_first, ds_total)
                 if const_expr(first_ds > 0):
                     rocdl.sched_dsrd(first_ds)
@@ -3458,6 +3521,10 @@ def build_gemm_a8w4_tdm_task(
                 item_hooks[0]["epi_end"]()
 
         if const_expr(persistent_workers > 0):
+            if const_expr(native_task_join_ready is not None):
+                # Also run for an empty task: every wave participates in
+                # the same real mailbox/LDS handoff immediately below.
+                native_task_join_ready[0]()
             if const_expr(raw_drain or defer_c_wait):
                 # LDS hand-off only (S1F: the next item's slot). The output
                 # store no longer reads what the next prologue writes: either
