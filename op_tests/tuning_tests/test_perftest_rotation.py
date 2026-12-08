@@ -15,7 +15,7 @@ import torch
 
 from aiter import dtypes, smi_monitor, test_common
 from aiter.test_common import device_memory_profiling, input_copies, perftest
-from aiter.utility import measure
+from aiter.utility import benchmark_cache
 
 MiB = 1 << 20
 
@@ -355,16 +355,18 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
 
     def test_flush_buffer_is_twice_the_llc_and_kept(self):
         device = torch.cuda.current_device()
-        buf = measure.llc_flush_buffer(device)
-        self.assertEqual(buf.nbytes, 2 * measure.llc_bytes(device))
-        self.assertIs(measure.llc_flush_buffer(device), buf)
+        buf = benchmark_cache.llc_flush_buffer(device)
+        self.assertEqual(buf.nbytes, 2 * benchmark_cache.llc_bytes(device))
+        self.assertIs(benchmark_cache.llc_flush_buffer(device), buf)
 
     def test_flush_reads_the_whole_buffer(self):
         device = torch.cuda.current_device()
-        buf = measure.llc_flush_buffer(device)
+        buf = benchmark_cache.llc_flush_buffer(device)
         buf.fill_(1)
-        measure.flush_llc(device)
-        self.assertEqual(measure._flush_partials(device).sum().item(), buf.numel())
+        benchmark_cache.flush_llc(device)
+        self.assertEqual(
+            benchmark_cache._flush_partials(device).sum().item(), buf.numel()
+        )
 
 
 def _cache(level, kib, instances=1):
@@ -384,29 +386,33 @@ GFX1036_CACHES = [_cache(1, 16, 2), _cache(1, 128), _cache(2, 256)]
 
 class TestLlcFromCacheInfo(unittest.TestCase):
     def test_level_3_when_present(self):
-        self.assertEqual(measure.llc_from_cache_info(MI300A_CACHES), 256 * MiB)
+        self.assertEqual(benchmark_cache.llc_from_cache_info(MI300A_CACHES), 256 * MiB)
 
     def test_highest_level_when_no_level_3(self):
-        self.assertEqual(measure.llc_from_cache_info(GFX1036_CACHES), 256 * 1024)
+        self.assertEqual(
+            benchmark_cache.llc_from_cache_info(GFX1036_CACHES), 256 * 1024
+        )
 
     def test_instances_add_up(self):
         caches = [_cache(1, 16), _cache(2, 8192, instances=2)]
-        self.assertEqual(measure.llc_from_cache_info(caches), 16 * MiB)
+        self.assertEqual(benchmark_cache.llc_from_cache_info(caches), 16 * MiB)
 
 
 class TestLlcFallback(unittest.TestCase):
     def setUp(self):
-        measure.llc_bytes.cache_clear()
-        self.addCleanup(measure.llc_bytes.cache_clear)
+        benchmark_cache.llc_bytes.cache_clear()
+        self.addCleanup(benchmark_cache.llc_bytes.cache_clear)
 
     def _llc_without_amdsmi(self, arch_name):
         props = types.SimpleNamespace(gcnArchName=arch_name)
         with (
-            patch.object(measure, "_amdsmi_llc", side_effect=ImportError("no amdsmi")),
+            patch.object(
+                benchmark_cache, "_amdsmi_llc", side_effect=ImportError("no amdsmi")
+            ),
             patch.object(torch.cuda, "get_device_properties", return_value=props),
-            self.assertLogs(measure.logger, "WARNING") as logs,
+            self.assertLogs(benchmark_cache.logger, "WARNING") as logs,
         ):
-            llc = measure.llc_bytes(0)
+            llc = benchmark_cache.llc_bytes(0)
         return llc, logs.output
 
     def test_known_arch(self):
@@ -416,7 +422,7 @@ class TestLlcFallback(unittest.TestCase):
             ("gfx950:sramecc+:xnack-", 256 * MiB),
         ):
             with self.subTest(arch=arch):
-                measure.llc_bytes.cache_clear()
+                benchmark_cache.llc_bytes.cache_clear()
                 llc, logs = self._llc_without_amdsmi(arch)
                 self.assertEqual(llc, want)
                 self.assertIn("no amdsmi", logs[0])
@@ -430,13 +436,13 @@ class TestLlcFallback(unittest.TestCase):
         props = types.SimpleNamespace(gcnArchName="gfx1250")
         with (
             patch.object(
-                measure, "_amdsmi_llc", side_effect=RuntimeError("no handle")
+                benchmark_cache, "_amdsmi_llc", side_effect=RuntimeError("no handle")
             ) as smi,
             patch.object(torch.cuda, "get_device_properties", return_value=props),
-            self.assertLogs(measure.logger, "WARNING") as logs,
+            self.assertLogs(benchmark_cache.logger, "WARNING") as logs,
         ):
-            measure.llc_bytes(0)
-            measure.llc_bytes(0)
+            benchmark_cache.llc_bytes(0)
+            benchmark_cache.llc_bytes(0)
         self.assertEqual(smi.call_count, 1)
         self.assertEqual(len(logs.output), 1)
 
@@ -445,10 +451,10 @@ class TestLlcFallback(unittest.TestCase):
 @unittest.skipUnless(smi_monitor._AMDSMI_AVAILABLE, "needs amdsmi")
 class TestLlcOnDevice(unittest.TestCase):
     def test_amdsmi_answers_on_this_device(self):
-        measure.llc_bytes.cache_clear()
+        benchmark_cache.llc_bytes.cache_clear()
         device = torch.cuda.current_device()
-        with self.assertNoLogs(measure.logger, "WARNING"):
-            llc = measure.llc_bytes(device)
+        with self.assertNoLogs(benchmark_cache.logger, "WARNING"):
+            llc = benchmark_cache.llc_bytes(device)
         self.assertGreaterEqual(
             llc, torch.cuda.get_device_properties(device).L2_cache_size
         )

@@ -13,7 +13,7 @@ import torch
 import torch.profiler as tpf
 
 from aiter import logger
-from aiter.utility.measure import flush_llc, llc_bytes, llc_flush_buffer
+from aiter.utility.benchmark_cache import flush_llc, llc_bytes, llc_flush_buffer
 
 pd.set_option("display.max_rows", 200)
 ## debug ##

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Device facts that decide how a kernel timing reads its inputs."""
+"""Cache-size and eviction helpers that keep a kernel timing's inputs cold."""
 
 import functools
 
