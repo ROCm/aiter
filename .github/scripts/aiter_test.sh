@@ -131,14 +131,28 @@ for file in "${sharded_files[@]}"; do
         op_tests/test_gemm_group32_interface.py)
             # pytest-style with no __main__, so direct execution would only
             # import it. Run it under pytest on a gfx950 GPU (the live one, not
-            # the GPU_ARCHS build list), where its cases were checked. The three
-            # deselected cases fail on main too (ROCm/aiter#9441).
-            arch=$(python3 -c \
-                "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())" \
-                2>/dev/null || true)
-            if [[ "$arch" == gfx950 ]]; then
-                test_cmd=(timeout 60m python3 -m pytest -q "$file" -k "not test_aot_bmm_rows_cover_their_dispatch and not test_bmm_unrecognised_tuned_name_warns_and_runs_heuristic and not test_mxscale_bpreshuffle_table_reads_blank_and_merged_cells")
-            fi
+            # the GPU_ARCHS build list), where its cases were checked, and say
+            # so when skipping it elsewhere. A probe that fails fails the file:
+            # it must not fall back to an import that runs no case.
+            test_cmd=(
+                timeout 60m
+                bash -c '
+                    set -euo pipefail
+                    test_file=$1
+                    arch=$(python3 -c \
+                        "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())")
+                    if [[ -z "$arch" ]]; then
+                        echo "$test_file: the GPU arch probe printed nothing"
+                        exit 1
+                    fi
+                    if [[ "$arch" != "gfx950" ]]; then
+                        echo "Skipping $test_file: requires gfx950, got $arch"
+                        exit 0
+                    fi
+                    exec python3 -m pytest -q "$test_file"
+                '
+                _ "$file"
+            )
             ;;
         tests/test_*.py)
             # The focused regression suite is pytest-style with no runnable

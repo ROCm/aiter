@@ -228,31 +228,28 @@ def _a8w8_blockscale_mxscale_bpreshuffle(job: dict) -> None:
     from aiter.utility import dtypes
 
     m, n, k = job["m"], job["n"], job["k"]
-    if job.get("scales_preshuffled"):
-        # The lookup at this M may name no 8-wave kernel (past its 32-bit
-        # indexing): the public GEMM refuses the layout there, so build none.
-        if not mxscale_bpreshuffle_8wave_kernel(m, n, k):
-            return
-        padded_m, padded_n = -(-m // 256) * 256, -(-n // 256) * 256
-        gemm_a8w8_blockscale_bpreshuffle(
-            _empty(m, k, dtype=dtypes.fp8),
-            _empty(n, k, dtype=dtypes.fp8),
-            _empty(padded_m * k // 32, dtype=dtypes.fp8_e8m0),
-            _empty(padded_n * k // 32, dtype=dtypes.fp8_e8m0),
-            dtype=dtypes.bf16,
-            out=_empty(m, n, dtype=dtypes.bf16),
-            scales_preshuffled=True,
-        )
+    preshuffled = bool(job.get("scales_preshuffled"))
+    # The lookup at this M may name no 8-wave kernel (past its 32-bit
+    # indexing): the public GEMM refuses the layout there, so build none.
+    if preshuffled and not mxscale_bpreshuffle_8wave_kernel(m, n, k):
         return
-    rows, cols = _blocks(job["w_scale_block"], "128x128")
-    x_block = job["x_block"]
+    x, w = _empty(m, k, dtype=dtypes.fp8), _empty(n, k, dtype=dtypes.fp8)
+    if preshuffled:
+        pad = lambda rows: -(-rows // 256) * 256
+        x_scale = _empty(pad(m) * k // 32, dtype=dtypes.fp8_e8m0)
+        w_scale = _empty(pad(n) * k // 32, dtype=dtypes.fp8_e8m0)
+    else:
+        rows, cols = _blocks(job["w_scale_block"], "128x128")
+        x_scale = _empty(m, k // job["x_block"], dtype=dtypes.fp8_e8m0)
+        w_scale = _empty(-(-n // rows), k // cols, dtype=dtypes.fp8_e8m0)
     gemm_a8w8_blockscale_bpreshuffle(
-        _empty(m, k, dtype=dtypes.fp8),
-        _empty(n, k, dtype=dtypes.fp8),
-        _empty(m, k // x_block, dtype=dtypes.fp8_e8m0),
-        _empty(-(-n // rows), k // cols, dtype=dtypes.fp8_e8m0),
+        x,
+        w,
+        x_scale,
+        w_scale,
         dtype=dtypes.bf16,
         out=_empty(m, n, dtype=dtypes.bf16),  # skips the routed op, as above
+        scales_preshuffled=preshuffled,
     )
 
 
