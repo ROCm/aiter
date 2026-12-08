@@ -288,16 +288,7 @@ def _conv_qkv_roll(q_ptr, k_ptr, v_ptr, loads):
 
 
 @gluon.jit
-def _conv_qkv_finish(
-    raw,
-    loads,
-    hist_ptr,
-    pos_stride,
-    pos,
-    ROLL: gl.constexpr,
-    K_LAYOUT: gl.constexpr,
-    V_LAYOUT: gl.constexpr,
-):
+def _conv_qkv_apply(loads, hist_ptr, pos_stride, pos, ROLL: gl.constexpr):
     """Causal conv + SiLU of q/k/v; the input goes to tap pos, ROLL shifts the taps."""
     conv_out = ()
     for qkv in gl.static_range(3):
@@ -314,6 +305,92 @@ def _conv_qkv_finish(
             mask=mask,
         )
         conv_out = conv_out + (acc * sigmoid(acc),)
+    return conv_out
+
+
+@gluon.jit
+def _conv_staged(cq, ck, cv, ca, t, b, KROW, VROW, K_LAYOUT, V_LAYOUT):
+    """Token t's conv output and decay gate from LDS; beta passes through."""
+    q = gl.convert_layout(gl.sum(cq.index(t).load(KROW), axis=0), K_LAYOUT)
+    k = gl.convert_layout(gl.sum(ck.index(t).load(KROW), axis=0), K_LAYOUT)
+    v = gl.convert_layout(gl.sum(cv.index(t).load(VROW), axis=0), V_LAYOUT)
+    a = gl.convert_layout(gl.sum(ca.index(t).load(KROW), axis=0), K_LAYOUT)
+    return q, k, v, a, b
+
+
+@gluon.jit
+def _conv_qkv_ahead(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    stride_q,
+    stride_k,
+    stride_v,
+    loads,
+    hist_ptr,
+    pos_stride,
+    n_tok,
+    cq,
+    ck,
+    cv,
+    NUM_SLOTS: gl.constexpr,
+    W: gl.constexpr,
+):
+    """Every token's conv before the recurrence, staged in LDS."""
+    xs = ()
+    for t in gl.static_range(1, NUM_SLOTS):  # all inputs in flight at once
+        xt = ()
+        for qkv in gl.static_range(3):
+            if qkv == 2:
+                x_ptr = v_ptr + t * stride_v
+            else:
+                x_ptr = q_ptr + t * stride_q if qkv == 0 else k_ptr + t * stride_k
+            xt = xt + (
+                gl.amd.gfx1250.buffer_load(
+                    x_ptr, loads[qkv][10], mask=loads[qkv][9] & (t < n_tok), other=0
+                ),
+            )
+        xs = xs + (xt,)
+    for t in gl.static_range(NUM_SLOTS):
+        if t > 0:
+            rolled = ()
+            for qkv in gl.static_range(3):
+                x, _h0, h1, h2, w0, w1, w2, w3, hist_off, mask, x_off = loads[qkv]
+                rolled = rolled + (
+                    (
+                        xs[t - 1][qkv],
+                        h1,
+                        h2,
+                        x.to(h2.dtype),
+                        w0,
+                        w1,
+                        w2,
+                        w3,
+                        hist_off,
+                        mask & (t < n_tok),
+                        x_off,
+                    ),
+                )
+            loads = rolled
+        conv_out = _conv_qkv_apply(loads, hist_ptr, pos_stride, W - 2 + t, t == 0)
+        cq.index(t).store(conv_out[0])
+        ck.index(t).store(conv_out[1])
+        cv.index(t).store(conv_out[2])
+
+
+@gluon.jit
+def _conv_qkv_finish(
+    raw,
+    loads,
+    hist_ptr,
+    pos_stride,
+    pos,
+    ROLL: gl.constexpr,
+    K_LAYOUT: gl.constexpr,
+    V_LAYOUT: gl.constexpr,
+):
+    """_conv_qkv_apply, then q/k/v in the recurrence layouts."""
+    conv_out = _conv_qkv_apply(loads, hist_ptr, pos_stride, pos, ROLL)
     qk_dst = gl.join(
         raw[0], raw[1]
     )  # raw q, k are K_LAYOUT: their join names the target layout
@@ -325,6 +402,33 @@ def _conv_qkv_finish(
     k = gl.convert_layout(k, K_LAYOUT)
     v = gl.convert_layout(gl.sum(conv_out[2], axis=0), V_LAYOUT)
     return q, k, v, raw[3], raw[4]  # g and beta pass through from the raw token
+
+
+@gluon.jit
+def _gate(
+    g,
+    a_exp,
+    b_bias,
+    gate_c,
+    USE_GATE_IN_KERNEL: gl.constexpr,
+    HAS_DT_BIAS: gl.constexpr,
+    USE_LOWER_BOUND: gl.constexpr,
+):
+    """Per-channel decay from the raw gate."""
+    if USE_GATE_IN_KERNEL:
+        if USE_LOWER_BOUND:
+            if HAS_DT_BIAS:
+                th = libdevice.tanh(g * a_exp + b_bias)
+            else:
+                th = libdevice.tanh(g * a_exp)
+            a = gl.exp2(th * gate_c + gate_c)
+        else:
+            if HAS_DT_BIAS:
+                g = g + b_bias
+            a = exp_scaled(-a_exp, softplus(g))
+    else:
+        a = gl.exp(g)
+    return a
 
 
 @gluon.jit
@@ -340,6 +444,7 @@ def _process_token(
     USE_LOWER_BOUND: gl.constexpr,
     APPLY_BETA_SIGMOID: gl.constexpr,
     ALLOW_NEG_EIGVAL: gl.constexpr,
+    GATE_DONE: gl.constexpr,
 ):
     qr, kr, vr, gr, br = raw
     qv = qr.to(gl.float32)
@@ -351,20 +456,18 @@ def _process_token(
     else:
         qv = qv * scale
 
-    g = gr.to(gl.float32)
-    if USE_GATE_IN_KERNEL:
-        if USE_LOWER_BOUND:
-            if HAS_DT_BIAS:
-                th = libdevice.tanh(g * a_exp + b_bias)
-            else:
-                th = libdevice.tanh(g * a_exp)
-            a = gl.exp2(th * gate_c + gate_c)
-        else:
-            if HAS_DT_BIAS:
-                g = g + b_bias
-            a = exp_scaled(-a_exp, softplus(g))
+    if GATE_DONE:  # the staged token carries the decay itself
+        a = gr.to(gl.float32)
     else:
-        a = gl.exp(g)
+        a = _gate(
+            gr.to(gl.float32),
+            a_exp,
+            b_bias,
+            gate_c,
+            USE_GATE_IN_KERNEL,
+            HAS_DT_BIAS,
+            USE_LOWER_BOUND,
+        )
 
     b = br.to(gl.float32)
     if APPLY_BETA_SIGMOID:
@@ -512,6 +615,15 @@ def fused_recurrent_kda_packed_decode_kernel(
     V_LAYOUT: gl.constexpr = gl.SliceLayout(1 if STATE_V_FIRST else 0, STATE_LAYOUT)
 
     REPLAY_AHEAD: gl.constexpr = 1 < NUM_SLOTS <= 8 and NUM_SLOTS_P2 > 1
+    CONV_AHEAD: gl.constexpr = (
+        USE_CONV
+        and IS_SPEC_DECODING
+        and REPLAY_AHEAD
+        and CR == 1
+        and NUM_BUFFERS == 2
+        and USE_TDM_LOAD
+        and USE_INITIAL_STATE
+    )
     NV: gl.constexpr = V // BV
     pid = gl.program_id(0)
     i_v = pid % NV
@@ -646,10 +758,11 @@ def fused_recurrent_kda_packed_decode_kernel(
 
     if USE_TDM_STORE and STORE_FINAL_STATE:
         SMEM: gl.constexpr = _smem_layout(STATE_V_FIRST, K, BV)
+        NBUF: gl.constexpr = 1 if CACHE_STATE_UPDATES else TDM_STORE_BUFS  # one slab per call
         if STATE_V_FIRST:
-            smem = gl.allocate_shared_memory(gl.float32, [TDM_STORE_BUFS, BV, K], SMEM)
+            smem = gl.allocate_shared_memory(gl.float32, [NBUF, BV, K], SMEM)
         else:
-            smem = gl.allocate_shared_memory(gl.float32, [TDM_STORE_BUFS, K, BV], SMEM)
+            smem = gl.allocate_shared_memory(gl.float32, [NBUF, K, BV], SMEM)
         buf: gl.int32 = 0
 
     if USE_INITIAL_STATE:
@@ -696,6 +809,17 @@ def fused_recurrent_kda_packed_decode_kernel(
                 USE_TDM_STORE
             ):  # TDM-store buckets: state load in flight before the conv loads
                 _TDM.async_load(desc_in, [r_in, col], smem_in)
+        if CONV_AHEAD:
+            CROW_K: gl.constexpr = _k_row_layout(K, SK, NUM_WARPS)
+            CROW_V: gl.constexpr = gl.BlockedLayout(  # V lanes as in V_LAYOUT: no permute
+                [1, ROWS], [SK, 32 // SK], [1, NUM_WARPS], [0, 1]
+            )
+            CONV_SMEM: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
+            cq = gl.allocate_shared_memory(gl.float32, [NUM_SLOTS, 1, K], CONV_SMEM)
+            ck = gl.allocate_shared_memory(gl.float32, [NUM_SLOTS, 1, K], CONV_SMEM)
+            cv = gl.allocate_shared_memory(gl.float32, [NUM_SLOTS, 1, V], CONV_SMEM)
+            ca = gl.allocate_shared_memory(gl.float32, [NUM_SLOTS, 1, K], CONV_SMEM)
+            cg = gl.allocate_shared_memory(gl.float32, [NUM_SLOTS, 1, V], CONV_SMEM)
         if USE_CONV:
             FLATK: gl.constexpr = gl.BlockedLayout(
                 [1, (K * CR) // (32 * NUM_WARPS)],
@@ -772,7 +896,68 @@ def fused_recurrent_kda_packed_decode_kernel(
         if USE_TDM_LOAD:
             if not USE_TDM_STORE:  # plain-store buckets (T=1) keep the PR order
                 _TDM.async_load(desc_in, [r_in, col], smem_in)
-            if USE_CONV:
+            if CONV_AHEAD:  # all state-independent token work, under the slab load
+                _conv_qkv_ahead(
+                    q_p,
+                    k_p,
+                    v_p,
+                    stride_q_token,
+                    stride_k_token,
+                    stride_v_token,
+                    conv_loads,
+                    hb,
+                    stride_cs_pos,
+                    n_tok,
+                    cq,
+                    ck,
+                    cv,
+                    NUM_SLOTS,
+                    W,
+                )
+                ch_k = gl.arange(0, K, layout=gl.SliceLayout(0, FLATK))[None, :]
+                ch_v = gl.arange(0, V, layout=gl.SliceLayout(0, FLATV))[None, :]
+                if USE_GATE_IN_KERNEL and HAS_DT_BIAS:
+                    b_flat = gl.amd.gfx1250.buffer_load(
+                        dt_bias_ptr + i_hv * K, ch_k
+                    ).to(gl.float32)
+                    if USE_LOWER_BOUND:
+                        b_flat = a_exp * b_flat
+                else:
+                    b_flat = 0.0
+                for t in gl.static_range(NUM_SLOTS):
+                    g_t = gl.amd.gfx1250.buffer_load(
+                        g_p + t * stride_g_token,
+                        ch_k,
+                        mask=(ch_k >= 0) & (t < n_tok),
+                        other=0,
+                    )
+                    a_t = _gate(
+                        g_t.to(gl.float32),
+                        a_exp,
+                        b_flat,
+                        gate_c,
+                        USE_GATE_IN_KERNEL,
+                        HAS_DT_BIAS,
+                        USE_LOWER_BOUND,
+                    )
+                    ca.index(t).store(a_t)
+                    if USE_RMS_GATE:
+                        og_t = gl.amd.gfx1250.buffer_load(
+                            og_p + t * stride_og_token,
+                            ch_v,
+                            mask=(ch_v >= 0) & (t < n_tok),
+                            other=0,
+                        )
+                        cg.index(t).store(sigmoid(og_t.to(gl.float32)))
+                gl.barrier()
+                nxt = _conv_staged(
+                    cq, ck, cv, ca, 0, nxt[4], CROW_K, CROW_V, K_LAYOUT, V_LAYOUT
+                )
+                if USE_RMS_GATE:
+                    og_nxt = gl.convert_layout(
+                        gl.sum(cg.index(0).load(CROW_V), axis=0), V_LAYOUT
+                    )
+            elif USE_CONV:
                 nxt = _conv_qkv_finish(
                     nxt, conv_loads, hb, stride_cs_pos, W - 2, True, K_LAYOUT, V_LAYOUT
                 )
@@ -827,7 +1012,8 @@ def fused_recurrent_kda_packed_decode_kernel(
     PREFETCH_DEPTH: gl.constexpr = (
         2 if USE_TDM_FUSED_LOAD else (1 if NUM_BUFFERS >= 2 else 0)
     )
-    PHASES: gl.constexpr = 1 if PREFETCH_DEPTH == 0 else 2
+    UNROLL: gl.constexpr = CONV_AHEAD  # one straight-line body per token: no loop-carried state copies
+    PHASES: gl.constexpr = NUM_SLOTS if UNROLL else (1 if PREFETCH_DEPTH == 0 else 2)
     n_steady = gl.where(n_tok > PREFETCH_DEPTH, n_tok - PREFETCH_DEPTH, 0)
 
     if IS_CONTINUOUS_BATCHING and INPLACE_FINAL_STATE and PREFETCH_DEPTH == 1:
@@ -837,7 +1023,10 @@ def fused_recurrent_kda_packed_decode_kernel(
             slot_nxt = _slot(idx_p, row, cols, 0, NUM_SLOTS_P2)
 
     for PHASE in gl.static_range(PHASES):
-        if PHASE == 0:
+        if UNROLL:  # at most one trip: token PHASE, when the sequence has it
+            t_lo = PHASE
+            t_hi = gl.minimum(PHASE + 1, n_tok)
+        elif PHASE == 0:
             t_lo = 0
             t_hi = n_steady
         else:
@@ -887,7 +1076,13 @@ def fused_recurrent_kda_packed_decode_kernel(
                 raw = nxt
                 if USE_RMS_GATE:
                     og = og_nxt
-                if PHASE == 0:
+                if UNROLL and PHASE + 1 < NUM_SLOTS:  # only beta is read here, clamped to the sequence
+                    b_p += stride_beta_token * (t + 1 < n_tok).to(gl.int32)
+                    if IS_BETA_HEADWISE:
+                        b_n = gl.amd.gfx1250.buffer_load(b_p, off_v)
+                    else:
+                        b_n = gl.load(b_p)
+                if PHASE == 0 and not UNROLL:
                     q_p += stride_q_token
                     k_p += stride_k_token
                     v_p += stride_v_token
@@ -962,7 +1157,12 @@ def fused_recurrent_kda_packed_decode_kernel(
                 USE_LOWER_BOUND,
                 APPLY_BETA_SIGMOID,
                 ALLOW_NEG_EIGVAL,
+                CONV_AHEAD,
             )
+            if CONV_AHEAD and PHASE + 1 < NUM_SLOTS:  # after token t's operands die
+                nxt = _conv_staged(
+                    cq, ck, cv, ca, t + 1, b_n, CROW_K, CROW_V, K_LAYOUT, V_LAYOUT
+                )
 
             if STATE_V_FIRST:
                 S = S * a[None, :]  # decay:  Diag(alpha) S
@@ -977,7 +1177,9 @@ def fused_recurrent_kda_packed_decode_kernel(
 
             if IS_CONTINUOUS_BATCHING and STORE_FINAL_STATE:
                 if INPLACE_FINAL_STATE:
-                    if PREFETCH_DEPTH == 1 and PHASE == 0:
+                    if PREFETCH_DEPTH == 1 and (
+                        (PHASE + 1 < NUM_SLOTS) if UNROLL else (PHASE == 0)
+                    ):
                         out_slot = slot_nxt
                         slot_nxt = _slot(idx_p, row, cols, t + 1, NUM_SLOTS_P2)
                     else:
@@ -1073,9 +1275,16 @@ def fused_recurrent_kda_packed_decode_kernel(
             if USE_RMS_GATE:
                 o = o.to(o_ptr.dtype.element_ty).to(gl.float32)
                 o = o * gl.rsqrt(gl.sum(o * o, axis=0) / V + norm_eps) * nw
-                o = o * sigmoid(og.to(gl.float32))
+                if CONV_AHEAD:
+                    o = o * og
+                else:
+                    o = o * sigmoid(og.to(gl.float32))
             gl.amd.gfx1250.buffer_store(o.to(o_ptr.dtype.element_ty), o_p, off_v)
             o_p += stride_o_token
+            if CONV_AHEAD and USE_RMS_GATE and PHASE + 1 < NUM_SLOTS:
+                og_nxt = gl.convert_layout(
+                    gl.sum(cg.index(t + 1).load(CROW_V), axis=0), V_LAYOUT
+                )
 
     if USE_TDM_FUSED_LOAD:
         _TDM.async_wait(0)
