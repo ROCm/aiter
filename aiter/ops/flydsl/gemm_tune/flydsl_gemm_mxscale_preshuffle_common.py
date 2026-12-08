@@ -12,6 +12,7 @@ kernelName grammar (distinct `mxpsh` prefix, never collides with flydsl_bpreshuf
     flydsl_mxpsh_{tm}x{tn}x{tk}_{A}_{B}_{OUT}_w{wpe}_x{xcd}
 e.g. flydsl_mxpsh_64x128x128_F8_F8_B16_w0_x0   (a8w8)
      flydsl_mxpsh_64x128x256_F4_F4_B16_w2_x4   (a4w4)
+     flydsl_mxpsh_32x128x256_F8_F4_B16_w0_x0   (a8w4)
 """
 
 from __future__ import annotations
@@ -27,6 +28,9 @@ _SHORT_DTYPE = {v: k for k, v in _DTYPE_SHORT.items()}
 
 # a/b operand combos the kernel supports (a4w4 / a6w4 / a8w8).
 _COMBOS = [("fp4", "fp4"), ("fp6", "fp4"), ("fp8", "fp8")]
+# Combos added later (a8w4), enumerated after the whole base catalog so the
+# existing kernel ids keep their numbers.
+_APPENDED_COMBOS = [("fp8", "fp4")]
 # Keep 16 last so adding the M=1-specialized blockscale tile does not renumber
 # existing kernel IDs recorded in tuned CSVs.
 _TILE_M = (32, 64, 96, 128, 256, 16)
@@ -370,6 +374,15 @@ def fits_shape(
     by the caller. A row-layout operand's scale panel must fit LDS next to A."""
     if K % 128 != 0:
         return False
+    # Row-layout and coarse scales are a8w8-only (the kernel's row panels and
+    # the wrapper's coarse check): every other combo reads mfma_tile 1x32.
+    if (ki.a_dtype, ki.b_dtype) != ("fp8", "fp8") and (
+        a_scale_layout,
+        b_scale_layout,
+        a_scale_block,
+        b_scale_block,
+    ) != ("mfma_tile", "mfma_tile", "1x32", "1x32"):
+        return False
     row_row = (a_scale_layout, b_scale_layout) == ("row", "row")
     # An odd chunk count over one (tile_m 48: three 16-row chunks; tile_n 192:
     # three 16-col chunks a wave) half-fills its last scale word, which only
@@ -442,10 +455,9 @@ def fits_shape(
     return True
 
 
-def _build_kernels_list():
-    out = {}
-    idx = 0
-    for a_dtype, b_dtype in _COMBOS:
+def _combo_instances(combos):
+    """The valid base-grid instances of each (a_dtype, b_dtype), in id order."""
+    for a_dtype, b_dtype in combos:
         for tm in _TILE_M:
             for tn in _TILE_N:
                 for tk in _TILE_K:
@@ -456,8 +468,15 @@ def _build_kernels_list():
                                     tm, tn, tk, a_dtype, b_dtype, "bf16", wpe, xcd, sk
                                 )
                                 if instance_valid(ki):
-                                    out[idx] = ki
-                                    idx += 1
+                                    yield ki
+
+
+def _build_kernels_list():
+    out = {}
+    idx = 0
+    for ki in _combo_instances(_COMBOS):
+        out[idx] = ki
+        idx += 1
     for tm in _TILE_K_512_TILE_M:
         for tn in _TILE_N:
             for wpe in _WAVES_PER_EU:
@@ -483,6 +502,9 @@ def _build_kernels_list():
                         if instance_valid(ki):
                             out[idx] = ki
                             idx += 1
+    for ki in _combo_instances(_APPENDED_COMBOS):
+        out[idx] = ki
+        idx += 1
     for i, ki in list(out.items()):
         if ki.split_k > 1 and (ki.a_dtype, ki.b_dtype) == ("fp8", "fp8"):
             out[KERNEL_ID_BASE_FSK + i] = replace(ki, fused_split_k=True)
