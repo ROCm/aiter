@@ -1974,6 +1974,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
     __shared__ uint32_t amax_bits;
     const int lane = threadIdx.x % kLamportWave;
     const int wv   = threadIdx.x / kLamportWave;
+    const float inv_h = (float)(1.0 / hidden);
+    float lb[NBM], m_b = 0.f; // the block rows' logits and their max
     float st[NSTAT]; // dot_p, sq_p, then dot_b, sq_b of each row
 #pragma unroll
     for(int s = 0; s < NSTAT; ++s)
@@ -1988,24 +1990,32 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
                 const float w = upcast_s(nw[k][j]) * upcast_s(qw[k][j]);
 #pragma unroll
                 for(int r = 0; r < NBM; ++r)
-                {
-                    const float b = upcast_s(bv[r][k][j]);
-                    st[2 + 2 * r] = fmaf(b, w, st[2 + 2 * r]);
-                    st[3 + 2 * r] = fmaf(b, b, st[3 + 2 * r]);
-                }
+                    if(r < nb)
+                    {
+                        const float b = upcast_s(bv[r][k][j]);
+                        st[2 + 2 * r] = fmaf(b, w, st[2 + 2 * r]);
+                        st[3 + 2 * r] = fmaf(b, b, st[3 + 2 * r]);
+                    }
             }
 #pragma unroll
         for(int s = 2; s < NSTAT; ++s)
-        {
-            const float v = lamport_wave_sum(st[s]);
-            if(lane == 0)
-                partial[s][wv] = v;
-        }
-        // and their row sums, before the poll too
+            if(s < 2 + 2 * nb)
+            {
+                const float v = lamport_wave_sum(st[s]);
+                if(lane == 0)
+                    partial[s][wv] = v;
+            }
+        // and their row sums and logits, before the poll too
         lamport_lds_barrier();
 #pragma unroll
-        for(int s = 2; s < NSTAT; ++s)
-            st[s] = lamport_wave_sum(lane < block / kLamportWave ? partial[s][lane] : 0.f);
+        for(int r = 0; r < NBM; ++r)
+            if(r < nb)
+            {
+                const float dot = lamport_wave_sum(lane < block / kLamportWave ? partial[2 + 2 * r][lane] : 0.f);
+                const float sq  = lamport_wave_sum(lane < block / kLamportWave ? partial[3 + 2 * r][lane] : 0.f);
+                lb[r]           = dot * rsqrtf(sq * inv_h + eps);
+                m_b             = r == 0 ? lb[r] : fmaxf(m_b, lb[r]);
+            }
     }
 
     pack scratch[PACKS][ngpus - 1];
@@ -2061,6 +2071,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
 
     // p, its stores, and the per-thread partials of the logits
     float x[PACKS][pack_size];
+    P ps[PACKS], ds[PACKS];
 #pragma unroll
     for(int k = 0; k < PACKS; ++k)
     {
@@ -2087,13 +2098,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
             d[j] = downcast_s<T>(acc[j]);
             p[j] = has_prefix ? downcast_s<T>(upcast_s(pre[k][j]) + upcast_s(d[j])) : d[j];
         }
-        const int c = (threadIdx.x + k * block) * 16;
-        if(has_prefix)
-            st16(prow, c, p);
-        if(arow != nullptr)
-            st16(arow, c, has_prefix ? d : p);
-        if(widx >= 0)
-            st16(brow, widx * hbytes + c, p);
+        ps[k] = p;
+        ds[k] = d;
 #pragma unroll
         for(int j = 0; j < pack_size; ++j)
         {
@@ -2107,7 +2113,6 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
     // row sums of the statistics: wave butterflies, then every wave sums the
     // waves' partials
     const int waves = block / kLamportWave;
-    const float inv_h = (float)(1.0 / hidden);
     if(QUANT && threadIdx.x == 0)
         amax_bits = 0;
     float e_p = 1.f, e_b[NBM];
@@ -2128,15 +2133,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
             st[s] = lamport_wave_sum(lane < waves ? partial[s][lane] : 0.f);
         // the softmax of the Gluon kernel, lane-local
         const float logit_p = st[0] * rsqrtf(st[1] * inv_h + eps);
-        float m             = logit_p;
-        float lb[NBM];
-#pragma unroll
-        for(int r = 0; r < NBM; ++r)
-            if(r < nb)
-            {
-                lb[r] = st[2 + 2 * r] * rsqrtf(st[3 + 2 * r] * inv_h + eps);
-                m     = fmaxf(m, lb[r]);
-            }
+        const float m       = fmaxf(logit_p, m_b);
         constexpr float log2e = 1.4426950408889634f;
         e_p                   = exp2f((logit_p - m) * log2e);
         float den             = 0.f;
@@ -2166,6 +2163,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
                 mc = mc * e_p;
 #pragma unroll
                 for(int r = 0; r < NBM; ++r)
+                    if(r < nb)
                 {
                     // a fresh bf16 -> fp32 here, so the stats pass's fp32 rows
                     // are not kept live (they spilled); fp16 converts as usual
@@ -2183,7 +2181,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
                     }
                     else
                         b = upcast_s(bv[r][k][j]);
-                    mc = r < nb ? fmaf(b, e_b[r], mc) : mc;
+                    mc = fmaf(b, e_b[r], mc);
                 }
             }
             sq_o    = fmaf(mc, mc, sq_o);
@@ -2197,6 +2195,17 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
     lamport_lds_barrier();
     const float so = lamport_wave_sum(lane < waves ? partial_o[lane] : 0.f);
     const float rstd = rsqrtf(so * inv_h + out_eps);
+#pragma unroll
+    for(int k = 0; k < PACKS; ++k)
+    {
+        const int c = (threadIdx.x + k * block) * 16;
+        if(has_prefix)
+            st16(prow, c, ps[k]);
+        if(arow != nullptr)
+            st16(arow, c, has_prefix ? ds[k] : ps[k]);
+        if(widx >= 0)
+            st16(brow, widx * hbytes + c, ps[k]);
+    }
 
     P o[PACKS];
     uint32_t a = 0;
