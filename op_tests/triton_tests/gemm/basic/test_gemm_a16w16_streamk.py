@@ -9,9 +9,11 @@ from aiter.ops.triton.gemm.basic.gemm_a16w16_streamk import (
     _SPLIT_FLOOR_M,
     _SPLIT_FLOOR_N,
     _SUPPORTED_ARCHS,
+    _fit_buffers,
     _fit_rings,
     _plan_k_pipeline,
     _plan_tiles,
+    _ring_bytes,
     gemm_a16w16_streamk,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
@@ -207,6 +209,22 @@ def test_gemm_a16w16_streamk_out_tensor(M: int, N: int, K: int):
     assert_matches_torch(y, x, w)
 
 
+def test_gemm_a16w16_streamk_wide_row_stride_output():
+    """An output view whose row stride overflows int32 inside one tile.
+
+    Row 2 is 2**31 elements after row 0. An int32 index inside the tile wraps to -2**31
+    there and writes before y.
+    """
+    M, N, K = 3, 64, 256
+    x = torch.randn((M, K), dtype=torch.bfloat16, device="cuda")
+    w = torch.randn((N, K), dtype=torch.bfloat16, device="cuda")
+    stride = 2**30
+    base = torch.zeros((M - 1) * stride + N, dtype=torch.float32, device="cuda")
+    y = base.as_strided((M, N), (stride, 1))
+    gemm_a16w16_streamk(x, w, dtype=torch.float32, y=y)
+    assert_matches_torch(y, x, w)
+
+
 def test_gemm_a16w16_streamk_rejects_bad_inputs():
     """The wrapper must refuse what the kernel cannot do, and refuse it before the launch.
 
@@ -382,3 +400,15 @@ def test_fit_rings_picks_the_pad_of_a_transposed_a(
         _fit_rings(tile[0], tile[1], block_k, buffers, transpose_a, transpose_b)
         == expect
     )
+
+
+def test_ring_bytes_counts_a_native_b_wider_than_the_pad_cap():
+    """A native B with a per-CTA N above the pad interval cap has several pads in each row.
+
+    128x512 with BLOCK_K 64 and 4 buffers is 352256 bytes, which is over LDS, so the ring
+    must go to 3 buffers. Counting one interval for each row gave 212992 and kept 4.
+    """
+    assert _ring_bytes(128, 512, 64, 4, False, False) == 352256
+    assert _fit_buffers(128, 512, 64, 4, False, False) == 3
+    # At or below the cap the two counts are the same.
+    assert _ring_bytes(256, 256, 128, 2, False, False) == 278528
