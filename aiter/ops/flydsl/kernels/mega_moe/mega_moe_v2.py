@@ -1261,6 +1261,7 @@ class MegaMoEV2:
         ``post_gemm2_rms_weight`` / ``post_gemm2_rms_eps``: this layer's post-GEMM2 RMSNorm weight
         (bf16 ``[model_dim]``, required with ``post_gemm2_rmsnorm``) and epsilon.
         """
+        post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
         out = self._moev2(
             False, x_bf16, None, wts, topk_ids, stream, slice_output,
             mask_invalid_slots, max_tokens, shared_in,
@@ -1268,7 +1269,6 @@ class MegaMoEV2:
         if out is not None:
             return out
         route = self._route(int(x_bf16.shape[0]), max_tokens)
-        post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
         if shared_in is not None:
             return self._forward_shared(
                 route, x_bf16, wts, topk_ids, shared_in, stream=stream, slice_output=slice_output,
@@ -1407,6 +1407,7 @@ class MegaMoEV2:
         serve, forward() and forward_prequant() take different routes (and every
         rank must use the same entry for a call).
         """
+        post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
         out = self._moev2(
             True, x_q, scales, wts, topk_ids, stream, slice_output,
             mask_invalid_slots, max_tokens, None,
@@ -1417,7 +1418,6 @@ class MegaMoEV2:
         if run_tokens > self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
         route, _ = self._route(run_tokens, max_tokens, small_m=False)
-        post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
         if route == ROUTE_LARGE_M:
             return self._large_m.forward_prequant(
                 x_q,

@@ -358,6 +358,13 @@ CASES = {
         {"max_tokens": 100, "env": "0"},
         True,
     ),
+    "norm weight without the norm": (
+        "routed",
+        {},
+        7,
+        {"max_tokens": 600, "post_gemm2_rms_weight": torch.ones(MODEL).bfloat16()},
+        False,
+    ),
 }
 
 
@@ -403,6 +410,11 @@ PREQUANT = {
     "staged only, max_tokens": ("compact", 6, {"max_tokens": 100}),
     "too many tokens": ("fixed", 129, {}),
     "max_tokens below the rows": ("routed", 6, {"max_tokens": 5}),
+    "norm weight without the norm": (
+        "routed",
+        6,
+        {"max_tokens": 700, "post_gemm2_rms_weight": torch.ones(MODEL).bfloat16()},
+    ),
 }
 
 
