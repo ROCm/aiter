@@ -40,7 +40,6 @@ def _get_kernel(
     head_group: int | None,
     waves_per_eu: int | None,
     return_lse: bool,
-    batch_loads: bool,
     v_transposed: bool,
 ):
     # device_index participates in the cache key: the builder observes the
@@ -59,7 +58,6 @@ def _get_kernel(
         waves_per_eu=waves_per_eu,
         num_kv_heads=num_kv_heads,
         return_lse=return_lse,
-        batch_loads=batch_loads,
         v_transposed=v_transposed,
     )
 
@@ -82,7 +80,6 @@ def flydsl_sage_attn_gfx11(
     lse: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
     v_transposed: bool = False,
-    batch_loads: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Sage attention forward on gfx11 for pre-quantized inputs.
 
@@ -110,8 +107,6 @@ def flydsl_sage_attn_gfx11(
         out, lse: optional contiguous output tensors.
         out_dtype: f16 or bf16 output (default: V's type).
         v_transposed: V is given as ``[batch, kv_heads, head_dim, seq_pad]``.
-        batch_loads: issue each tile's LDS fragment loads together (slower on
-            gfx1151 in the measurements; kept for other parts).
 
     Returns ``out``, or ``(out, lse)`` with ``return_lse``.
     """
@@ -218,7 +213,6 @@ def flydsl_sage_attn_gfx11(
         head_group,
         waves_per_eu,
         return_lse,
-        batch_loads,
         v_transposed,
     )
     exe(

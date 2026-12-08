@@ -83,11 +83,7 @@ def build_sage_attn_module_gfx11(
     return_lse=False,
     unsafe_fp_math=True,
     fast_fp_math=True,
-    batch_loads=False,
     v_transposed=False,
-    qk_split=False,
-    lazy_rescale=False,
-    ablation=(),
 ):
     """Build the gfx11 Sage attention forward kernel.
 
@@ -152,18 +148,7 @@ def build_sage_attn_module_gfx11(
     is_bf16 = dtype_str == "bf16"
     elem = fx.BFloat16 if is_bf16 else fx.Float16
     o_elem = fx.BFloat16 if out_dtype_str == "bf16" else fx.Float16
-    # dev-only timing ablations (wrong results): no_qk, no_pv, no_exp, no_rescale,
-    # no_stage, qk_noload, pv_noload
-    ABL = frozenset(ablation)
-    BATCH_LOADS = bool(batch_loads)
     V_TRANSPOSED = bool(v_transposed)
-    # GEMM1 accumulates the even and odd d-chunks separately: twice the
-    # independent WMMA chains, so a dependent WMMA never waits on the previous
-    # one (BLOCK_N 32 has only two chains otherwise).
-    QK_SPLIT = bool(qk_split) and ND > 1
-    # Rescale the O^T accumulators only when the running max moved (a wave
-    # takes the branch when any of its lanes needs it).
-    LAZY_RESCALE = bool(lazy_rescale)
 
     if sage_lds_bytes(D, BLOCK_N, False) > LDS_LIMIT_BYTES:
         raise ValueError(
@@ -201,11 +186,7 @@ def build_sage_attn_module_gfx11(
         f"{'_gqa' + str(GROUP) if GROUP > 1 else ''}"
         f"{'_lse' if return_lse else ''}"
         f"{'_db' if double_buffer else ''}"
-        f"{'_bl' if BATCH_LOADS else ''}"
         f"{'_vt' if V_TRANSPOSED else ''}"
-        f"{'_qs' if QK_SPLIT else ''}"
-        f"{'_lz' if LAZY_RESCALE else ''}"
-        f"{'_abl_' + '_'.join(sorted(ABL)) if ABL else ''}"
     )
     KERNEL_NAME = (
         f"sage_attn_gfx11_h{H}_d{D}_{dtype_str}"
@@ -500,8 +481,7 @@ def build_sage_attn_module_gfx11(
 
             nxt = j32 + 1
             nxt = (nxt < n_tiles).select(nxt, j32)
-            if const_expr("no_stage" not in ABL):
-                next_regs = gload_tile(nxt)
+            next_regs = gload_tile(nxt)
             k_desc_next = fx.Float32(ks_buf[ks_row + nxt])
             # Keep the prefetch at the top of the body; the machine scheduler would
             # otherwise sink it next to its LDS store and lose the overlap.
@@ -510,47 +490,25 @@ def build_sage_attn_module_gfx11(
             # Dequantization of this tile's scores (includes softmax_scale * log2 e).
             score_scale = q_desc * k_desc
 
-            # ---- S^T = K Q^T on the IU8 WMMA. All K fragments are read first so
-            # the LDS latency is paid once, not once per WMMA; c outer so
-            # consecutive WMMAs hit independent accumulators ----
+            # ---- S^T = K Q^T on the IU8 WMMA; c outer so consecutive WMMAs hit
+            # independent accumulators. (Issuing a tile's fragment loads together
+            # behind a sched_barrier measured no faster at 32 keys and slower at
+            # 64 on gfx1151, so the scheduler is left to place them.) ----
             s_accs = [zero8i for _ in range_constexpr(NK)]
-            s_accs2 = [zero8i for _ in range_constexpr(NK)]
-            if const_expr("no_qk" not in ABL):
-                k_frags = [
-                    [
-                        Vec(
-                            lds_i32_view(
-                                (cur + (kb * 16 + l16) * K_ROW_B) // 4 + 4 * c, 4
-                            ).load()
-                        )
-                        for kb in range_constexpr(NK)
-                    ]
-                    for c in range_constexpr(ND)
-                ]
-                if const_expr(BATCH_LOADS):
-                    # Keep the loads issued together: the machine scheduler would
-                    # otherwise sink each one next to its WMMA.
-                    fx.rocdl.sched_barrier(0)
-                for c in range_constexpr(ND):
-                    for kb in range_constexpr(NK):
-                        a = k_frags[c][kb]
-                        if const_expr("qk_noload" in ABL):
-                            a = q_vecs[(c + kb) % ND]
-                        if const_expr(QK_SPLIT and c % 2 == 1):
-                            s_accs2[kb] = _wmma_qk(a, q_vecs[c], s_accs2[kb])
-                        else:
-                            s_accs[kb] = _wmma_qk(a, q_vecs[c], s_accs[kb])
-                if const_expr(QK_SPLIT):
-                    for kb in range_constexpr(NK):
-                        s_accs[kb] = (
-                            Vec(s_accs[kb], dtype=fx.Int32)
-                            + Vec(s_accs2[kb], dtype=fx.Int32)
-                        ).ir_value()
-            else:
-                for kb in range_constexpr(NK):
-                    s_accs[kb] = Vec(q_vecs[kb % ND]).shuffle(
-                        Vec(q_vecs[(kb + 1) % ND]), list(range(8))
+            k_frags = [
+                [
+                    Vec(
+                        lds_i32_view(
+                            (cur + (kb * 16 + l16) * K_ROW_B) // 4 + 4 * c, 4
+                        ).load()
                     )
+                    for kb in range_constexpr(NK)
+                ]
+                for c in range_constexpr(ND)
+            ]
+            for c in range_constexpr(ND):
+                for kb in range_constexpr(NK):
+                    s_accs[kb] = _wmma_qk(k_frags[c][kb], q_vecs[c], s_accs[kb])
 
             s_vals = []
             for kb in range_constexpr(NK):
@@ -578,44 +536,23 @@ def build_sage_attn_module_gfx11(
             alpha = _exp2(m_old - m_new)
             neg_m = fx.Float32(0.0) - m_new
             l_new = l_old * alpha
-            if const_expr("no_rescale" not in ABL):
-                if const_expr(LAZY_RESCALE):
-                    if m_new > m_old:
-                        o_acc = [
-                            Vec.from_elements(
-                                [
-                                    fx.Float32(o[si]) * alpha
-                                    for si in range_constexpr(8)
-                                ],
-                                fx.Float32,
-                            )
-                            for o in o_acc
-                        ]
-                else:
-                    o_acc = [
-                        Vec.from_elements(
-                            [fx.Float32(o[si]) * alpha for si in range_constexpr(8)],
-                            fx.Float32,
-                        )
-                        for o in o_acc
-                    ]
+            o_acc = [
+                Vec.from_elements(
+                    [fx.Float32(o[si]) * alpha for si in range_constexpr(8)], fx.Float32
+                )
+                for o in o_acc
+            ]
 
             v_base = (cur + K_SIZE_B) // 2
             for kb in range_constexpr(NK):
-                if const_expr("no_pv" not in ABL):
-                    # V^T fragments first: their LDS latency hides behind the exp2s.
-                    v_frags = [
-                        lds_v16(v_base + (dc * 16 + l16) * V_ROW + kb * 16)
-                        for dc in range_constexpr(ND)
-                    ]
-                    if const_expr(BATCH_LOADS):
-                        fx.rocdl.sched_barrier(0)
+                # V^T fragments first: their LDS latency hides behind the exp2s.
+                v_frags = [
+                    lds_v16(v_base + (dc * 16 + l16) * V_ROW + kb * 16)
+                    for dc in range_constexpr(ND)
+                ]
                 own = []
                 for si in range_constexpr(8):
-                    if const_expr("no_exp" in ABL):
-                        p = s_vals[kb][si] + neg_m
-                    else:
-                        p = _exp2(s_vals[kb][si] + neg_m)
+                    p = _exp2(s_vals[kb][si] + neg_m)
                     l_new = l_new + p
                     own.append(p)
                 ownp = [
@@ -633,25 +570,10 @@ def build_sage_attn_module_gfx11(
                         fx.Int32(fx.rocdl.perm_b32(partp[j2], ownp[j2], sel_odd))
                     )
                 p_vec = Vec.from_elements(dwords, fx.Int32).bitcast(elem)
-                if const_expr("no_pv" not in ABL):
-                    for dc in range_constexpr(ND):
-                        a = v_frags[dc]
-                        if const_expr("pv_noload" in ABL):
-                            a = p_vec
-                        o_acc[dc] = Vec(_wmma_pv(a, p_vec, o_acc[dc]))
-                else:
-                    pf = Vec(p_vec).bitcast(fx.Float32)
-                    o_acc[0] = Vec.from_elements(
-                        [
-                            fx.Float32(o_acc[0][si]) + fx.Float32(pf[si % 4])
-                            for si in range_constexpr(8)
-                        ],
-                        fx.Float32,
-                    )
+                for dc in range_constexpr(ND):
+                    o_acc[dc] = Vec(_wmma_pv(v_frags[dc], p_vec, o_acc[dc]))
 
-            if const_expr("no_stage" in ABL):
-                _lds_barrier()
-            elif const_expr(double_buffer):
+            if const_expr(double_buffer):
                 # The other buffer was last read in iteration j-1 and every wave has
                 # passed that iteration's barrier, so it is free to overwrite now.
                 store_tile(next_regs, BUF_B - cur)
