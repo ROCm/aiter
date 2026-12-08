@@ -385,6 +385,7 @@ def unified_attention_gluon_supported(
     v_cache_dtype: torch.dtype | None = None,
     all_decode: bool = False,
     sliding_window: bool = False,
+    causal: bool = True,
 ) -> bool:
     """Return True if `unified_attention` runs these arguments on a Gluon kernel on this device.
 
@@ -402,9 +403,12 @@ def unified_attention_gluon_supported(
         use_qq_bias (bool): True if the call gives qq_bias.
         v_cache_dtype (torch.dtype | None): Dtype of the V cache. Default: kv_cache_dtype.
         all_decode (bool): True if every sequence of the call has one query
-            (max_seqlen_q == 1). Read on gfx1250 only.
+            (max_seqlen_q == 1). Selects the 3D gate on gfx1250; on every arch, a
+            non-causal call runs on a Gluon kernel only if it is set.
         sliding_window (bool): True if the call gives a sliding window
             (window_size[0] >= 0). Read on gfx1250 only.
+        causal (bool): The causal argument of the call. A non-causal call runs on
+            the Triton kernels unless all_decode, and is rejected with alibi_slopes.
 
     Returns:
         bool: On gfx950, True if its Gluon kernel supports the call. On gfx1250, where
@@ -418,6 +422,8 @@ def unified_attention_gluon_supported(
         the 2D or the 3D kernel from the batch, which this function does not see.
         True means the call runs on a Gluon kernel; False does not mean it cannot.
     """
+    if not causal and (not all_decode or use_alibi_slopes):
+        return False
     if IS_DEVICE_ARCH_GFX12:
         if head_size_v is None:
             head_size_v = head_size
@@ -734,9 +740,6 @@ def unified_attention(
     the KV range is not split. Only decode (max_seqlen_q == 1) on gfx950 and
     gfx942 is supported.
     """
-    # Not an assert: `python -O` strips it and the kernel would mask causally.
-    if not causal:
-        raise ValueError("Only causal attention is supported")
     if deterministic:
         if int(max_seqlen_q) != 1:
             raise NotImplementedError(
@@ -767,6 +770,17 @@ def unified_attention(
     use_alibi_slopes = alibi_slopes is not None
     use_qq_bias = qq_bias is not None
     SLIDING_WINDOW = 1 + window_size[0]
+
+    causal = bool(causal)
+    if not causal:
+        if use_alibi_slopes:
+            raise ValueError("ALiBi is not supported with non-causal attention")
+        if int(max_seqlen_q) == 1:
+            # Causal and non-causal attention are equivalent for single-token decode.
+            causal = True
+        else:
+            # Non-causal attention is only supported by the Triton kernels.
+            backend = "triton"
 
     q_dtype = q.dtype
     kv_cache_dtype = k.dtype
@@ -1282,7 +1296,8 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
     if params.kv_cache_dtype == torch.uint8 or params.v_cache_dtype == torch.uint8:
         raise NotImplementedError(
             "an NVFP4 (uint8) KV cache runs only on the gfx1250 Gluon kernels, which do not support "
-            "softcap, ALiBi slopes or qq_bias; this call would fall back to the Triton kernels"
+            "softcap, ALiBi slopes, qq_bias or non-causal attention; this call would fall back to the "
+            "Triton kernels"
         )
 
 
@@ -1360,6 +1375,7 @@ def _unified_attention_2d_triton(params: _UAParams):
         ALL_DECODE=params.all_decode,
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
+        CAUSAL=params.causal,
         **config,
         enable_fp_fusion=True,
     )
@@ -1438,6 +1454,7 @@ def _unified_attention_3d_triton(
         ALL_DECODE=params.all_decode,
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
+        CAUSAL=params.causal,
         GRID_3D=True,
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         IS_Q_FP8=(params.q_dtype == e4m3_dtype),
