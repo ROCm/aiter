@@ -3358,18 +3358,19 @@ def test_triton_unified_attn_deterministic_rejects_extend() -> None:
 
 
 class _LaunchSpy:
-    """Forward each launch to the real kernel and record its grid, ONE_Q_BLOCK and NUM_SPLITS."""
+    """Forward each launch to the real kernel and record its grid and the kwargs in fields."""
 
-    def __init__(self, kernel, launches):
+    def __init__(self, kernel, launches, fields):
         self._kernel = kernel
         self._launches = launches
+        self._fields = fields
 
     def __getitem__(self, grid):
         launch = self._kernel[grid]
 
         def run(*args, **kwargs):
             self._launches.append(
-                (tuple(grid), kwargs["ONE_Q_BLOCK"], kwargs["NUM_SPLITS"])
+                (tuple(grid), *(kwargs[name] for name in self._fields))
             )
             return launch(*args, **kwargs)
 
@@ -3377,11 +3378,21 @@ class _LaunchSpy:
 
 
 def _run_one_q_block(
-    seq_lens, num_heads, head_size, block_size, q_dtype, use_descale, monkeypatch
+    seq_lens,
+    num_heads,
+    head_size,
+    block_size,
+    q_dtype,
+    use_descale,
+    monkeypatch,
+    kernel="_unified_attention_kernel_gfx950",
+    fields=("ONE_Q_BLOCK", "NUM_SPLITS"),
 ):
-    """Run unified_attention on the gfx950 gluon kernel and check it against the reference.
+    """Run unified_attention with a spy on kernel and check it against the reference.
 
-    Returns the recorded launches as (grid, ONE_Q_BLOCK, NUM_SPLITS).
+    kernel names the launched kernel in the unified_attention module: the gfx950
+    gluon kernel, or kernel_unified_attention for the Triton 2d and 3d grids.
+    Returns the recorded launches as (grid, *fields).
     """
     query_lens = [q for q, _ in seq_lens]
     kv_lens_list = [kv for _, kv in seq_lens]
@@ -3421,9 +3432,7 @@ def _run_one_q_block(
     module = sys.modules[unified_attention.__module__]
     launches = []
     monkeypatch.setattr(
-        module,
-        "_unified_attention_kernel_gfx950",
-        _LaunchSpy(module._unified_attention_kernel_gfx950, launches),
+        module, kernel, _LaunchSpy(getattr(module, kernel), launches, fields)
     )
     unified_attention(
         q=query,
@@ -3444,7 +3453,7 @@ def _run_one_q_block(
         v_descale=v_descale,
     )
 
-    assert launches, "the gfx950 gluon kernel did not launch"
+    assert launches, f"{kernel} did not launch"
 
     ref = ref_paged_attn(
         query=query,
@@ -3512,91 +3521,26 @@ def test_triton_unified_attn_one_q_block(
         assert grid[1] == len(seq_lens), f"grid {grid}: want one program per sequence"
 
 
-class _TritonLaunchSpy:
-    """Forward each launch and record the grid kind, grid, and ONE_Q_BLOCK.
+def _run_gfx942_one_q_block(seq_lens, num_heads, monkeypatch):
+    """bf16 on the Triton kernel; returns the launches as (grid kind, grid, ONE_Q_BLOCK).
 
     One kernel serves both grids: the 2d grid has two axes, the 3d grid three.
     """
-
-    def __init__(self, kernel, launches):
-        self._kernel = kernel
-        self._launches = launches
-
-    def __getitem__(self, grid):
-        launch = self._kernel[grid]
-        name = "3d" if len(grid) == 3 else "2d"
-
-        def run(*args, **kwargs):
-            self._launches.append((name, tuple(grid), kwargs["ONE_Q_BLOCK"]))
-            return launch(*args, **kwargs)
-
-        return run
-
-
-def _run_gfx942_one_q_block(seq_lens, num_heads, monkeypatch):
-    query_lens = [q for q, _ in seq_lens]
-    kv_lens_list = [kv for _, kv in seq_lens]
-    block_size = 16
-    (
-        query,
-        key_cache_orig,
-        value_cache_orig,
-        key_cache,
-        value_cache,
-        _sinks,
-        output,
-        cu_query_lens,
-        kv_lens,
-        max_query_len,
-        max_kv_len,
-        scale,
-        window_size,
-        block_tables,
-        *_,
-    ) = generate_data(
-        seq_lens=seq_lens,
-        num_blocks=len(seq_lens) * -(-max(kv_lens_list) // block_size),
-        block_size=block_size,
-        head_size=64,
-        num_heads=num_heads,
+    launches = _run_one_q_block(
+        seq_lens,
+        num_heads,
+        64,
+        16,
+        torch.bfloat16,
+        False,
+        monkeypatch,
+        kernel="kernel_unified_attention",
+        fields=("ONE_Q_BLOCK",),
     )
-    module = sys.modules[unified_attention.__module__]
-    launches = []
-    monkeypatch.setattr(
-        module,
-        "kernel_unified_attention",
-        _TritonLaunchSpy(module.kernel_unified_attention, launches),
-    )
-    unified_attention(
-        q=query,
-        k=key_cache,
-        v=value_cache,
-        out=output,
-        cu_seqlens_q=cu_query_lens,
-        seqused_k=kv_lens,
-        max_seqlen_q=max_query_len,
-        max_seqlen_k=max_kv_len,
-        softmax_scale=scale,
-        causal=True,
-        window_size=window_size,
-        block_table=block_tables,
-        softcap=0,
-        q_descale=None,
-        k_descale=None,
-        v_descale=None,
-    )
-    ref = ref_paged_attn(
-        query=query,
-        key_cache=key_cache_orig,
-        value_cache=value_cache_orig,
-        query_lens=query_lens,
-        kv_lens=kv_lens_list,
-        block_tables=block_tables,
-        scale=scale,
-        out_dtype=torch.bfloat16,
-    ).float()
-    torch.testing.assert_close(output.float(), ref, atol=1.5e-2, rtol=1e-2)
-    return launches
+    return [
+        ("3d" if len(grid) == 3 else "2d", grid, one_q_block)
+        for grid, one_q_block in launches
+    ]
 
 
 @pytest.mark.parametrize(
@@ -3620,7 +3564,6 @@ def test_triton_unified_attn_gfx942_one_q_block(seq_lens, monkeypatch):
     if DEVICE_ARCH != "gfx942":
         pytest.skip("gfx942 one-query-block launch")
     launches = _run_gfx942_one_q_block(seq_lens, (16, 2), monkeypatch)
-    assert launches, "neither Triton kernel launched"
     for name, grid, one_q_block in launches:
         assert one_q_block, f"{name} did not take the one-query-block launch"
         q_blocks = grid[1] if name == "2d" else grid[0]
@@ -3642,7 +3585,6 @@ def test_triton_unified_attn_gfx942_one_q_block_off(seq_lens, num_heads, monkeyp
     if DEVICE_ARCH != "gfx942":
         pytest.skip("gfx942 one-query-block launch")
     launches = _run_gfx942_one_q_block(seq_lens, num_heads, monkeypatch)
-    assert launches, "neither Triton kernel launched"
     for name, _grid, one_q_block in launches:
         assert not one_q_block, f"{name} took the one-query-block launch"
 
