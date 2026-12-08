@@ -1193,11 +1193,7 @@ def test_triton_unified_attn_sw_verify_split(
 @pytest.mark.parametrize("num_segments", [2, 16])
 @torch.inference_mode()
 def test_triton_unified_attn_split_masked_row(num_segments, monkeypatch):
-    """A split-KV segment that holds no key a query row may see must not set the
-    row max in reduce_segments. Two queries over 65 keys in one query block: the
-    second 64-key tile holds key 64, seen only by the second query. Every logit
-    of the first query is -128, so a 0 row max from the empty segment underflows
-    its real weights and the row comes out as zeros instead of ones."""
+    """Key 64 is seen only by query 1; all logits are -128, so the output is all 1."""
     module = sys.modules[unified_attention.__module__]
     monkeypatch.setattr(module, "use_2d_kernel", lambda params, backend="triton": False)
     monkeypatch.setattr(
