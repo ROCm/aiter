@@ -15,6 +15,7 @@ from flydsl.compiler.jit_executor import CallState
 from flydsl.compiler.jit_function import _build_call_spec
 
 from aiter.ops.flydsl import grouped_gemm_mxfp4 as grouped
+from aiter.ops.flydsl.kernels import mxfp4_preshuffle_gfx1250_tdm as tdm
 from aiter.ops.flydsl.kernels import tensor_shim
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
@@ -33,6 +34,83 @@ _ADDRESS_ARGS = (
     "arg_quant_scale",
     "arg_ep_row_map",
 )
+
+
+@pytest.mark.parametrize(
+    "capacity,tokens",
+    [
+        (4096, 4096),
+        (4097, 4097),
+        (8192, 8192),
+        (16384, 16384),
+        (65537, 65537),
+        (16384, 4095),
+    ],
+)
+def test_shared_prefill_workers_use_step_tokens(
+    dispatch, monkeypatch, capacity, tokens
+):
+    """Large steps use the panel scatter and persistent grid at every width;
+    a small step in the same arena keeps the original worker selection."""
+    monkeypatch.setattr(tdm, "SUPPORT_EXPLICIT_VGPR_PARTITION", True)
+    for name in ("AITER_FLYDSL_PERSISTENT_WORKERS", "AITER_FLYDSL_PERSISTENT_WORKERS2"):
+        monkeypatch.delenv(name, raising=False)
+    configs = []
+    original = tensor_shim._compile_and_run
+    names = tuple(inspect.signature(launch_gemm_a8w4_tdm.func).parameters)
+
+    def capture(exe, *args):
+        configs.append(dict(zip(names, args)))
+        return original(exe, *args)
+
+    monkeypatch.setattr(tensor_shim, "_compile_and_run", capture)
+
+    def meta(shape, dtype=torch.uint8):
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+    rows = (4 * capacity * 9 + 65 * 256 + 255) // 256 * 256
+    scatter = Stage2ScatterContext(
+        arena_handle=1,
+        combine_input_offset=0,
+        slot_stride_bytes=14336,
+        max_tokens_per_rank=capacity,
+        world_size=4,
+        source_token_map=meta((rows, 2), torch.int32),
+        source_token_count=tokens,
+        combine_panel_elems=256,
+    )
+    grouped.flydsl_grouped_gemm_a8w4_masked(
+        meta((rows, 7168), torch.bfloat16),
+        meta((rows, 1024)),
+        meta((65, 7168, 1024)),
+        meta((rows, 64)),
+        meta((65, 224, 64)),
+        meta((65,), torch.int32),
+        n_experts=65,
+        contiguous_m=rows,
+        N=7168,
+        K=2048,
+        stream=0,
+        tile_m=256,
+        tile_n=256,
+        tile_k=256,
+        m_warp=2,
+        n_warp=2,
+        num_buffers=4,
+        a_is_fp4=True,
+        a_preshuffled=True,
+        next_stage_prefetch=True,
+        gemm_stage=2,
+        cluster_m=1,
+        cluster_n=1,
+        stage2_scatter=scatter,
+        ep_destination_stride=capacity * 9,
+    )
+    assert len(configs) == 1
+    assert configs[0]["persistent_workers"] == (4096 if tokens >= 4096 else 0)
+    assert configs[0]["static_n"] == (7168 if tokens >= 4096 else 0)
+    assert configs[0]["ep_scatter_panel_elems"] == 256
+    assert configs[0]["ep_destination_stride"] == capacity * 9
 
 
 @pytest.fixture

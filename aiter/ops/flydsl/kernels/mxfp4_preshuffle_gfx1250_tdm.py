@@ -534,30 +534,17 @@ def build_gemm_a8w4_tdm_task(
     )
     assert static_n >= 0 and (not static_n or fixed_n_ep)
     streaming_ep_rows = fixed_n_ep
-    defer_ep_handoff = bool(
+    shared_prefill_ep = bool(
         fixed_n_ep
-        and (
-            static_n,
-            K,
-            n_experts,
-            ep_slot_stride_bytes,
-            ep_destination_stride,
-            persistent_workers,
-        )
-        == (7168, 2048, 65, 14336, 8192 * 9, 4096)
+        and (static_n, K, n_experts, ep_slot_stride_bytes, persistent_workers)
+        == (7168, 2048, 65, 14336, 4096)
+        # This is the arena's topk-slot capacity. The wrapper selects the
+        # persistent path from the step's actual source-token count.
+        and ep_destination_stride >= 4096 * 9
+        and ep_destination_stride % 9 == 0
     )
-    ep_publish_one_row = bool(
-        fixed_n_ep
-        and (
-            static_n,
-            K,
-            n_experts,
-            ep_slot_stride_bytes,
-            ep_destination_stride,
-            persistent_workers,
-        )
-        == (7168, 2048, 65, 14336, 8192 * 9, 4096)
-    )
+    defer_ep_handoff = shared_prefill_ep
+    ep_publish_one_row = shared_prefill_ep
     if persistent_workers:
         assert cluster_m == 1
         assert persistent_workers % (cluster_n * cluster_m) == 0
@@ -1017,46 +1004,10 @@ def build_gemm_a8w4_tdm_task(
         if s1f_pinned_prefill and (K, n_experts, num_buffers) == (7168, 65, 4)
         else ""
     )
-    _g1opt += (
-        "_g2Mgroup64"
-        if fixed_n_ep
-        and (
-            static_n,
-            K,
-            n_experts,
-            ep_slot_stride_bytes,
-            ep_destination_stride,
-            persistent_workers,
-        )
-        == (7168, 2048, 65, 14336, 8192 * 9, 4096)
-        else ""
-    )
+    _g1opt += "_g2Mgroup64" if shared_prefill_ep else ""
     _g1opt += "_g2publishwm1" if ep_publish_one_row else ""
     _g1opt += f"_g2panel{ep_scatter_panel_elems}" if ep_scatter_panel_elems else ""
-    cache_ep_bases = bool(
-        enable_ep_scatter
-        and explicit_vgpr_partition
-        and a_preshuffled
-        and a_is_fp4
-        and not stage1_act
-        and not ep_quant_bits
-        and (
-            tile_m,
-            tile_n,
-            tile_k,
-            m_warp,
-            n_warp,
-            num_buffers,
-            static_n,
-            K,
-            n_experts,
-            ep_world_size,
-            ep_slot_stride_bytes,
-            ep_destination_stride,
-            persistent_workers,
-        )
-        == (256, 256, 256, 2, 2, 4, 7168, 2048, 65, 4, 14336, 8192 * 9, 4096)
-    )
+    cache_ep_bases = shared_prefill_ep
     _g1opt += "_cachedwindow" if cache_ep_bases else ""
     _early_timeout = "_et0" if not tdm_early_timeout else ""
     _kwaves = f"_kw{k_waves}" if k_waves > 1 else ""
@@ -1180,20 +1131,7 @@ def build_gemm_a8w4_tdm_task(
         # DeepGEMM contiguous-M swizzle, run at physical-cluster granularity.
         TILES_PER_GROUP = 16
         if const_expr(use_spec_prefill_opt):
-            TILES_PER_GROUP = (
-                64
-                if fixed_n_ep
-                and (
-                    static_n,
-                    K,
-                    n_experts,
-                    ep_slot_stride_bytes,
-                    ep_destination_stride,
-                    persistent_workers,
-                )
-                == (7168, 2048, 65, 14336, 8192 * 9, 4096)
-                else 32
-            )
+            TILES_PER_GROUP = 64 if shared_prefill_ep else 32
         assert TILES_PER_GROUP % cluster_m == 0
         total_n_tiles = ceildiv(i32_n, tile_n)
         total_m_tiles = ceildiv(schedule_rows if persistent_workers else i32_m, tile_m)

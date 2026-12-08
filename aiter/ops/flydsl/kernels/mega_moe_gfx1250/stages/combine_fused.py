@@ -110,15 +110,15 @@ class _FusedScatterCombine:
             if (
                 config.stage1_fused
                 and not self._post_norm
+                and config.max_tokens_per_rank >= 4096
                 and (
                     config.hidden_dim,
                     config.geometry.inter_dim,
                     config.experts_per_rank,
                     config.topk,
                     config.world_size,
-                    config.max_tokens_per_rank,
                 )
-                == (7168, 2048, 65, 9, 4, 8192)
+                == (7168, 2048, 65, 9, 4)
                 and config.combine_slot_stride_for(0) == 14336
             )
             else 0

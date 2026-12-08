@@ -22,7 +22,8 @@ are resident first; the entry ticket only gives the generation.
   destination flag tile of FLAG_M rows) that start in its block and writes
   one op record per run; W0 gathers an op's (<= 8) whole wire rows (payload
   | e8m0 | pad, written by the sender quant at the wire pitch) with ONE
-  16-bit-index TDM load; W2 / W3 ship the op with one SCOPE_SYS 2-D TDM
+  TDM load (32-bit indices above 65536 tokens); W2 / W3 ship the op with one
+  SCOPE_SYS 2-D TDM
   store to the destination's disp_out plus its ep_rowmap pairs, and the op
   that completes its piece (LDS counter) stores the generation, relaxed,
   SCOPE_SYS, into the destination's ``tile_flag[tile][this rank]``. No fences
@@ -147,7 +148,7 @@ _VOLATILE = 1 << 31
 #: storers), control words, piece counters and piece info.
 MB_NREC = 32
 MB_NPC = 64
-#: REC entry: header, row0, tile, -, 8 x u16 tokens (the gather's index
+#: REC entry: header, row0, tile, -, 8 x u16 or u32 tokens (the gather's index
 #: group), then 8 x (meta, w) rowmap pairs. SM entry (per ring slot): header,
 #: destination address, row0, the 8 pairs, then the storecnt word.
 MB_REC_B = 128
@@ -529,7 +530,7 @@ def make_s1f_stage1(
     capacity), ``inp_cur_tok``, ``f32_swiglu_limit``, ``stream``.
 
     ``inp_tok`` holds whole ``row_stride`` wire rows (payload | e8m0 | pad,
-    written by the sender quant), so one 16-bit-index TDM gather fetches an
+    written by the sender quant), so one TDM gather fetches an
     op's rows.
 
     PRODUCER. The ``producers`` lowest role slots produce until the plan's run
@@ -579,7 +580,7 @@ def make_s1f_stage1(
     if pair_cluster_n not in (1, 2):
         raise ValueError("pair_cluster_n must be 1 or 2")
     if (
-        max_tok_per_rank == 8192
+        max_tok_per_rank >= 4096
         and out_preshuffled
         and (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers)
         == (256, 256, 256, 2, 2, 3)
@@ -704,8 +705,12 @@ def make_s1f_stage1(
     # (pieces one block starts), so a counter slot is always free again by
     # the time W1 reuses it: W1's reuse wait never depends on itself.
     assert MB_NPC > MB_NREC + S + RBK, (MB_NPC, MB_NREC, S, RBK)
-    if int(max_tok_per_rank) > 0xFFFF:
-        raise ValueError("the producer gathers with 16-bit token indices")
+    # Shader Programming Guide 4.10.3.2 / 4.10.4: GROUP0 bit 30 selects
+    # eight u32 gather indices instead of sixteen u16. Keep the smaller
+    # record layout when every source index still fits u16.
+    GATHER32 = int(max_tok_per_rank) > (1 << 16)
+    REC_ROWMAP_OFF = 16 + R * (4 if GATHER32 else 2)
+    assert REC_ROWMAP_OFF + R * 8 <= MB_REC_B
     if R != 8 or npes > 16:
         raise ValueError("the producer is laid out for 8-row runs")
     if FM % R or FM & (FM - 1) or int(tile_m) % FM or not 1 <= SUB <= 4:
@@ -894,6 +899,7 @@ def make_s1f_stage1(
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
             + (f"_pairq{CN}_raw" if CN == 2 else "")
+            + ("_gather32" if GATHER32 else "")
             + f"_{g1_name}"
         )
 
@@ -1273,14 +1279,21 @@ def make_s1f_stage1(
                                     fx.Int32(0),
                                 ],
                             )
-                            _vst4(
-                                rec + fx.Int32(16),
-                                [
-                                    (toks[2 * i] & fx.Int32(0xFFFF))
-                                    | (toks[2 * i + 1] << fx.Int32(16))
-                                    for i in range_constexpr(R // 2)
-                                ],
-                            )
+                            if const_expr(GATHER32):
+                                for i in range_constexpr(R // 4):
+                                    _vst4(
+                                        rec + fx.Int32(16 + 16 * i),
+                                        toks[4 * i : 4 * i + 4],
+                                    )
+                            else:
+                                _vst4(
+                                    rec + fx.Int32(16),
+                                    [
+                                        (toks[2 * i] & fx.Int32(0xFFFF))
+                                        | (toks[2 * i + 1] << fx.Int32(16))
+                                        for i in range_constexpr(R // 2)
+                                    ],
+                                )
                         if lane == fx.Int32(0):
                             _vst(ring + fx.Int32(MB_RSEQ), kb + m_ops)
                         # ---- rowmap payload (meta, w): the loader moves it into
@@ -1302,7 +1315,7 @@ def make_s1f_stage1(
                         if owned:
                             for h4 in range_constexpr(R // 2):
                                 _vst4(
-                                    rec + fx.Int32(32 + 16 * h4),
+                                    rec + fx.Int32(REC_ROWMAP_OFF + 16 * h4),
                                     [
                                         meta0 + routes[2 * h4],
                                         wts[2 * h4],
@@ -1375,6 +1388,15 @@ def make_s1f_stage1(
                                     for i in range_constexpr(4)
                                 ],
                             )
+                            g3 = z4
+                            if const_expr(GATHER32):
+                                e2 = _vld4(rec + fx.Int32(32))
+                                g3 = fx.Vector.from_elements(
+                                    [
+                                        arith.unwrap(_uniform(fx.Int32(e2[i])))
+                                        for i in range_constexpr(4)
+                                    ],
+                                )
                             n = hdr & fx.Int32(15)
                             dest = (hdr >> fx.Int32(4)) & fx.Int32(15)
                             if (
@@ -1388,7 +1410,7 @@ def make_s1f_stage1(
                             sl = slot_lds(k)
                             g0 = fx.Vector.from_elements(
                                 [
-                                    TDM._i32(0x80000001),
+                                    TDM._i32(0xC0000001 if GATHER32 else 0x80000001),
                                     arith.unwrap(_uniform(sl)),
                                     arith.unwrap(wire_lo),
                                     arith.unwrap(wire_hi),
@@ -1406,7 +1428,7 @@ def make_s1f_stage1(
                                     TDM._i32(0),
                                 ],
                             )
-                            rocdl.tensor_load_to_lds(g0, g1, g2, z4, z8)
+                            rocdl.tensor_load_to_lds(g0, g1, g2, g3, z8)
                             s_nop(0)
                             dva = (
                                 win_base
@@ -1433,7 +1455,9 @@ def make_s1f_stage1(
                                 spin_until_ge(ring + fx.Int32(MB_WSEQ), h + fx.Int32(1))
                                 if lane < fx.Int32(R // 2):
                                     pr4 = _vld4(
-                                        rec_at(h) + fx.Int32(32) + lane * fx.Int32(16)
+                                        rec_at(h)
+                                        + fx.Int32(REC_ROWMAP_OFF)
+                                        + lane * fx.Int32(16)
                                     )
                                     _vst4(
                                         sm_at(h) + fx.Int32(16) + lane * fx.Int32(16),

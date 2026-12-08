@@ -310,7 +310,9 @@ def blocking_reasons(config) -> list:
         reasons.append(f"world_size {config.world_size} > 16 (16-bit source mask)")
     if config.experts_per_rank > 255:
         reasons.append(f"{config.experts_per_rank} experts per rank > 255")
-    if config.max_tokens_per_rank > 0xFFFF:
+    if config.max_tokens_per_rank > 0xFFFF and not _s1f_shared_prefill(
+        config, config.max_recv
+    ):
         reasons.append(f"max_tokens_per_rank {config.max_tokens_per_rank} > 65535")
     wire = _wire_row(config)
     if wire > 0xFFFF:
