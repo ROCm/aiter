@@ -2999,7 +2999,7 @@ def _pt_fp8_flydsl_is_default(
 
     gfx950 with 256 CUs only, where the pair was measured against CK, and only the
     calls the default sends to the 2-stage path (``run_1stage`` is the default's
-    1-stage ASM choice). A tuned row, EP masking, stage-2 scatter, a local-token
+    1-stage ASM choice). A tuned row, stage-2 scatter, a local-token
     count, interleaved gate/up weights, bias, padding and a
     caller ``block_size_M`` other than the pair's tile keep their route. The
     pair applies a runtime swiglu_limit itself.
@@ -3018,7 +3018,7 @@ def _pt_fp8_flydsl_is_default(
         return False
     if has_bias or hidden_pad or intermediate_pad:
         return False
-    if is_ep or has_stage2_scatter or has_num_local_tokens:
+    if has_stage2_scatter or has_num_local_tokens:
         return False
     if gate_mode != GateMode.SEPARATED or gate_up_interleave is True:
         return False
