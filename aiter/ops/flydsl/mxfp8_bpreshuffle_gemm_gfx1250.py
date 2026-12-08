@@ -138,12 +138,12 @@ def gemm_a8w8_launcher():
     return launch_gemm_a8w8
 
 
-@aot_factory("gemm_a8w8_k128_sweep_gfx1250")
+@aot_factory("gemm_a8w8_n_sweep_gfx1250")
 @functools.cache
-def _k128_sweep_launcher():
-    from .kernels.gemm_a8w8_k128_sweep_gfx1250 import launch_k128_sweep
+def n_sweep_launcher():
+    from .kernels.gemm_a8w8_n_sweep_gfx1250 import launch_n_sweep
 
-    return launch_k128_sweep
+    return launch_n_sweep
 
 
 @aot_factory("gemm_a8w8_256x256_gfx1250")
@@ -811,18 +811,41 @@ def _resolved_wmma_config(
     return tuple(cfg.items())
 
 
+def sweep_tensors_supported(tensors) -> bool:
+    from .kernels.tensor_shim import data_ptr
+
+    for tensor in tensors:
+        # FakeTensor pointers are zero during AOT replay. Their base allocations
+        # are aligned, so the storage offset supplies the alignment check.
+        address = data_ptr(tensor) or tensor.storage_offset() * tensor.element_size()
+        if not tensor.is_contiguous() or address % 16:
+            return False
+    return True
+
+
+def run_n_sweep(tensors, *, tile_m: int, m_warp: int, sweep: int, scale_mode: str):
+    """Launch the shared sweep after the caller has checked its tensor layout."""
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    out, x, w, *_ = tensors
+    m, k = x.shape
+    spec = (w.shape[0], tile_m, m_warp, sweep, m % tile_m == 0, k, scale_mode)
+    _run_compiled(
+        n_sweep_launcher.lazy(),
+        *(ptr_arg(t) for t in tensors),
+        m,
+        current_stream_arg(x.device),
+        *spec,
+        specialization_key=(x.device, *spec),
+    )
+    return out
+
+
 def _try_run_k128_sweep(
     XQ: Tensor, WQ: Tensor, x_scale: Tensor, w_scale: Tensor, Out: Tensor, cfg: dict
 ) -> bool:
     """Launch the dense BF16 path when the operand layout fits the sweep."""
     from aiter.utility import dtypes
-
-    from .kernels.tensor_shim import (
-        _run_compiled,
-        current_stream_arg,
-        data_ptr,
-        ptr_arg,
-    )
 
     m, k = XQ.shape
     n = WQ.shape[0]
@@ -842,22 +865,15 @@ def _try_run_k128_sweep(
         return False
 
     tensors = (Out, XQ, WQ, x_scale, w_scale)
-    for tensor in tensors:
-        # FakeTensor pointers are zero during AOT replay. Their base allocations
-        # are aligned, so the storage offset supplies the alignment check.
-        address = data_ptr(tensor) or tensor.storage_offset() * tensor.element_size()
-        if not tensor.is_contiguous() or address % 16:
-            return False
+    if not sweep_tensors_supported(tensors):
+        return False
 
-    tile_m = cfg["tile_m"]
-    spec = (n, tile_m, cfg["m_warp"], cfg["persistent_n_tiles"], m % tile_m == 0)
-    _run_compiled(
-        _k128_sweep_launcher.lazy(),
-        *(ptr_arg(tensor) for tensor in tensors),
-        m,
-        current_stream_arg(XQ.device),
-        *spec,
-        specialization_key=(XQ.device, *spec),
+    run_n_sweep(
+        tensors,
+        tile_m=cfg["tile_m"],
+        m_warp=cfg["m_warp"],
+        sweep=cfg["persistent_n_tiles"],
+        scale_mode="mx128",
     )
     return True
 

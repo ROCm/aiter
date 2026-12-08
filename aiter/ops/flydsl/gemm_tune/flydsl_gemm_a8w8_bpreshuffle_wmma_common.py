@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 from aiter.jit.utils.chip_info import get_gfx, get_lds_capacity_bytes
+from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import K512_SWEEPS, k512_sweep_shape
 from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import fused_splitk_ok
 
 NAME_PREFIX = "flydsl_bpreshuffle_wmma"
@@ -47,6 +49,7 @@ class WmmaKernelInstance:
     m_warp: int = 2
     n_warp: int = 2
     fused_splitk: bool = False
+    n_sweep: int = 0
 
     @property
     def name(self) -> str:
@@ -55,6 +58,7 @@ class WmmaKernelInstance:
             f"mw{self.m_warp}_nw{self.n_warp}_nb{self.num_buffers}_sk{self.split_k}_"
             f"cm{self.cluster_m}_cn{self.cluster_n}"
             + ("_fsk" if self.fused_splitk else "")
+            + (f"_ps{self.n_sweep}" if self.n_sweep else "")
         )
 
 
@@ -86,6 +90,15 @@ def _cluster_valid(cm: int, cn: int) -> bool:
 
 def kernel_instance_estimated_lds_bytes(ki: WmmaKernelInstance) -> int:
     """Conservative LDS upper bound for ptpc FP8 WMMA candidates."""
+
+    if ki.n_sweep:
+        slots = min(ki.n_sweep, 2)
+        b_bytes = slots * ki.tile_n * ki.tile_k
+        a_bytes = ki.tile_m * (ki.tile_k + 16)
+        c_bytes = slots * ki.tile_m * (ki.tile_n + 8) * 2
+        # With two B slots, C reuses the prologue's A allocation after the barrier.
+        workspace = max(a_bytes, c_bytes) if slots == 2 else a_bytes + c_bytes
+        return b_bytes + workspace + _align_up(1024 + ki.m_warp * 4, 16)
 
     lds_a_data = ki.tile_m * (ki.tile_k + _LDS_PAD_A_BYTES)
     lds_b_data = ki.tile_n * ki.tile_k
@@ -121,11 +134,16 @@ def _build_kernels_list() -> dict[int, WmmaKernelInstance]:
                                     continue
                                 kl[idx] = ki
                                 idx += 1
-    # Fused twins go last so every existing kernelId keeps its kernel.
+    # Keep the original kernels, their fused twins and later additions in ID order.
     for ki in tuple(kl.values()):
         if ki.split_k > 1:
             kl[idx] = replace(ki, fused_splitk=True)
             idx += 1
+    for tile_m, waves, sweep in K512_SWEEPS.values():
+        kl[idx] = WmmaKernelInstance(
+            tile_m, 128, 512, 2, m_warp=waves, n_warp=1, n_sweep=sweep
+        )
+        idx += 1
     return kl
 
 
@@ -135,6 +153,8 @@ kernels_list: dict[int, WmmaKernelInstance] = _build_kernels_list()
 def kernel_fits_shape(ki: WmmaKernelInstance, M: int, N: int, K: int) -> bool:
     """Return True iff ``ki`` can be launched for runtime shape ``(M, N, K)``."""
 
+    if ki.n_sweep:
+        return k512_sweep_shape(M, N, K, ki.n_sweep)
     if ki.fused_splitk and not fused_splitk_ok(
         ki.tile_m,
         ki.tile_n,
@@ -172,3 +192,15 @@ def kernel_fits_shape(ki: WmmaKernelInstance, M: int, N: int, K: int) -> bool:
         if n_blocks % ki.cluster_n != 0:
             return False
     return True
+
+
+@lru_cache(maxsize=1024)
+def default_kernel_name(m: int, n: int, k: int) -> str | None:
+    """Pick the first legal PTPC kernel in the fallback's tile preference order."""
+    want_tm = min(256, max(16, 1 << (m - 1).bit_length()))
+    ordered = sorted(
+        # N sweeps are opt-in through tuned rows.
+        (ki for ki in kernels_list.values() if not ki.n_sweep),
+        key=lambda ki: (abs(ki.tile_m - want_tm), -ki.tile_n, -ki.tile_k),
+    )
+    return next((ki.name for ki in ordered if kernel_fits_shape(ki, m, n, k)), None)

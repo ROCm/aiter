@@ -103,6 +103,36 @@ def test_mx32_parse_cache_returns_private_copies():
     assert bmm.parse_bmm_mx32_kernel_name("not_a_kernel") is None
 
 
+def test_ptpc_default_matches_catalog_order():
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    with dry_run("gfx1250", 256):
+        from aiter.ops.flydsl.gemm_tune import (
+            flydsl_gemm_a8w8_bpreshuffle_wmma_common as ptpc,
+        )
+
+        for m, n, k in (
+            (1, 24576, 512),
+            (33, 256, 128),
+            (16383, 16384, 512),
+            (16384, 24576, 512),
+            (16385, 16384, 512),
+            (2, 16, 96),
+        ):
+            want_tm = min(256, max(16, 1 << (m - 1).bit_length()))
+            fits = [
+                ki
+                for ki in ptpc.kernels_list.values()
+                if not ki.n_sweep and ptpc.kernel_fits_shape(ki, m, n, k)
+            ]
+            best = min(
+                fits,
+                key=lambda ki: (abs(ki.tile_m - want_tm), -ki.tile_n, -ki.tile_k),
+                default=None,
+            )
+            assert ptpc.default_kernel_name(m, n, k) == (best.name if best else None)
+
+
 @pytest.fixture
 def mxscale_table(monkeypatch):
     table = {

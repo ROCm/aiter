@@ -179,7 +179,8 @@ def test_gemm_a8w8_bpreshuffle_pads_activation_for_ck(monkeypatch):
     w_scale = torch.ones((16, 1), device="cuda", dtype=torch.float32)
     seen = {}
 
-    def fake_config(m, n, k, q_dtype_w, tuned_file):
+    def fake_config(m, n, k, q_dtype_w, tuned_file, *, padded_k):
+        assert padded_k
         seen["config_shape"] = (m, n, k)
         return {"libtype": "ck", "splitK": 0}
 
@@ -209,7 +210,8 @@ def test_gemm_a8w8_bpreshuffle_pads_activation_for_cktile(monkeypatch):
     w_scale = torch.ones((16, 1), device="cuda", dtype=torch.float32)
     seen = {}
 
-    def fake_config(m, n, k, q_dtype_w, tuned_file):
+    def fake_config(m, n, k, q_dtype_w, tuned_file, *, padded_k):
+        assert padded_k
         seen["config_shape"] = (m, n, k)
         return {"libtype": "cktile", "splitK": 0}
 
@@ -239,7 +241,8 @@ def test_gemm_a8w8_bpreshuffle_falls_back_to_padded_k_config(monkeypatch):
     w_scale = torch.ones((16, 1), device="cuda", dtype=torch.float32)
     seen = {"config_shapes": []}
 
-    def fake_config(m, n, k, q_dtype_w, tuned_file):
+    def fake_config(m, n, k, q_dtype_w, tuned_file, *, padded_k):
+        assert padded_k
         seen["config_shapes"].append((m, n, k))
         if k == 128:
             return {"libtype": "cktile", "splitK": 0}
@@ -271,7 +274,8 @@ def test_gemm_a8w8_bpreshuffle_pads_activation_for_untuned_cktile(monkeypatch):
     w_scale = torch.ones((16, 1), device="cuda", dtype=torch.float32)
     seen = {"config_shapes": []}
 
-    def fake_config(m, n, k, q_dtype_w, tuned_file):
+    def fake_config(m, n, k, q_dtype_w, tuned_file, *, padded_k):
+        assert padded_k
         seen["config_shapes"].append((m, n, k))
 
     def fake_cktile(XQ, WQ, x_scale, w_scale, Y, splitK):
@@ -304,7 +308,8 @@ def test_gemm_a8w8_bpreshuffle_pads_activation_for_flydsl(monkeypatch):
     w_scale = torch.ones((16, 1), device="cuda", dtype=torch.float32)
     seen = {}
 
-    def fake_config(m, n, k, q_dtype_w, tuned_file):
+    def fake_config(m, n, k, q_dtype_w, tuned_file, *, padded_k):
+        assert padded_k
         seen["config_shape"] = (m, n, k)
         return {"libtype": "flydsl", "splitK": 0, "kernelName": "fake"}
 
@@ -337,13 +342,10 @@ def test_gemm_a8w8_bpreshuffle_rejects_short_weight_k():
 
 def _padded_k_backend(m, n, k, w_k):
     """(libtype, split-K?) the dispatcher picks for a K-padded weight, or None."""
-    for kk in (k, w_k):
-        config = gemm_mod.get_GEMM_config_with_quant_type(
-            m, n, kk, dtypes.fp8, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
-        )
-        if config is not None:
-            return config["libtype"], int(config["splitK"]) > 0
-    return None
+    x = torch.empty((m, k), device="meta", dtype=dtypes.fp8)
+    w = torch.empty((n, w_k), device="meta", dtype=dtypes.fp8)
+    config = gemm_mod._bpreshuffle_config(x, w)
+    return (config["libtype"], int(config["splitK"]) > 0) if config else None
 
 
 def run_torch(xq, x_scale, wq, w_scale, dtype=dtypes.bf16):

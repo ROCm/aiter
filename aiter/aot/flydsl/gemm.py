@@ -129,12 +129,22 @@ def _a8w8_bpreshuffle(job: dict) -> None:
 
     m, n, k = job["m"], job["n"], job["k"]
     q_dtype = dtypes.i8 if job["q_dtype_w"] == "torch.int8" else dtypes.fp8
+    # A one-element scale offset exercises the generic BF16 layout fallback.
+    scale = (
+        _empty(m + 1, 1, dtype=dtypes.fp32)[1:]
+        if job.get("offset_scale")
+        else _empty(m, 1, dtype=dtypes.fp32)
+    )
     gemm_a8w8_bpreshuffle(
         _empty(m, k, dtype=q_dtype),
         _empty(n, k, dtype=q_dtype),
-        _empty(m, 1, dtype=dtypes.fp32),
+        scale,
         _empty(n, 1, dtype=dtypes.fp32),
-        dtype=_out_dtype(job["kernel_name"]),
+        dtype=(
+            _dtype(job["outdtype"])
+            if "outdtype" in job
+            else _out_dtype(job["kernel_name"])
+        ),
     )
 
 
@@ -485,6 +495,12 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
         return ([{}] if flydsl else []) + [{"fused_quant": True}]
     if not flydsl:
         return []
+    if table.caller is _a8w8_bpreshuffle and job["k"] == 512:
+        from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import K512_SWEEPS
+
+        if job["kernel_name"] in K512_SWEEPS:
+            # The same row serves generic BF16 layouts and FP16 output.
+            return [{}, {"offset_scale": True}, {"outdtype": "float16"}]
     if table.caller is _a8w8_blockscale_mxscale_bpreshuffle:
         _, cols = _blocks(job["w_scale_block"], "128x128")
         dense = {"x_block": 128 if cols == 128 else 32}

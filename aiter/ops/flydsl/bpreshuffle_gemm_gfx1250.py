@@ -10,6 +10,8 @@ import re
 import torch
 from torch import Tensor
 
+from aiter.jit.utils.chip_info import get_gfx_runtime
+
 from .mxfp8_bpreshuffle_gemm_gfx1250 import BLOCK_K as SCALE_BLOCK_SIZE
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     cluster_m_grid_ok,
@@ -18,7 +20,9 @@ from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     gemm_a8w8_launcher,
     lean_stripe_fits,
     resolve_cluster_m,
+    run_n_sweep,
     splitk_reduce_launcher,
+    sweep_tensors_supported,
 )
 
 # Lazily bound flydsl symbols (kept out of import path when flydsl is absent).
@@ -30,6 +34,38 @@ _WMMA_K = 128
 _SUPPORTED_NUM_BUFFERS = (2, 3, 4)
 _OUT_DTYPE_NAME = {torch.bfloat16: "bf16", torch.float16: "f16"}
 _MAX_SPLIT_K = 8
+
+
+# Keep the three original 256-row configurations first to preserve their tuner IDs.
+K512_SWEEPS = {
+    f"flydsl_bpreshuffle_wmma_t{tile_m}x128x512_mw{waves}_nw1_nb2_sk1_cm1_cn1_ps{sweep}": (
+        tile_m,
+        waves,
+        sweep,
+    )
+    for tile_m, waves in (
+        (256, 4),
+        (16, 1),
+        (32, 1),
+        (32, 2),
+        (64, 2),
+        (64, 4),
+        (128, 2),
+        (128, 4),
+        (256, 8),
+    )
+    for sweep in (16, 32, 48, 1, 2, 3, 4, 6, 8, 12, 24)
+}
+
+
+def k512_sweep_shape(m: int, n: int, k: int, sweep: int) -> bool:
+    return (
+        m > 0
+        and n in (16384, 24576)
+        and k == 512
+        and sweep > 0
+        and n % (128 * sweep) == 0
+    )
 
 
 def _lazy_import():
@@ -279,6 +315,42 @@ def run_gemm_a8w8_bpreshuffle_gfx1250(
     kernel_name: str,
 ) -> Tensor:
     """Dispatch entry: decode a tuned wmma kernelName and run the kernel."""
+    if kernel_name in K512_SWEEPS:
+        tile_m, waves, sweep = K512_SWEEPS[kernel_name]
+        m, k = XQ.shape
+        n = WQ.shape[0]
+        if (
+            not k512_sweep_shape(m, n, k, sweep)
+            or WQ.shape != (n, k)
+            or Out.shape != (m, n)
+        ):
+            raise ValueError(f"Invalid shape for {kernel_name}")
+        tensors = (Out, XQ, WQ, x_scale, w_scale)
+        if not XQ.is_cuda or any(t.device != XQ.device for t in tensors):
+            raise ValueError(
+                "K512 PTPC inputs, scales and output must be on the same GPU"
+            )
+        # The tuned row is shared by different output dtypes and strides.
+        if (
+            get_gfx_runtime() == "gfx1250"
+            and XQ.dtype == WQ.dtype == torch.float8_e4m3fn
+            and Out.dtype == torch.bfloat16
+            and x_scale.dtype == w_scale.dtype == torch.float32
+            and x_scale.numel() == m
+            and w_scale.numel() == n
+            and sweep_tensors_supported(tensors)
+        ):
+            return run_n_sweep(
+                tensors, tile_m=tile_m, m_warp=waves, sweep=sweep, scale_mode="ptpc"
+            )
+        from .gemm_tune.flydsl_gemm_a8w8_bpreshuffle_wmma_common import (
+            default_kernel_name,
+        )
+
+        # Preserve the standard PTPC choice for tensors the sweep cannot handle.
+        kernel_name = default_kernel_name(m, n, k)
+        if kernel_name is None:
+            raise ValueError(f"No generic PTPC kernel for M={m}, N={n}, K={k}")
     cfg = parse_wmma_kernel_name(kernel_name)
     if cfg is None:
         raise ValueError(f"[FlyDSL gfx1250] unrecognised kernelName: {kernel_name!r}")

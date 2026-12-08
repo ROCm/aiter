@@ -795,6 +795,70 @@ def int8_4wave_reference(case):
 
 
 @torch.no_grad()
+@mock.patch.object(
+    type(AITER_CONFIGS),
+    "AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE",
+    os.path.join(
+        os.path.dirname(aiter.__file__),
+        "configs",
+        "model_configs",
+        "a8w8_bpreshuffle_tuned_gemm_kimik3.csv",
+    ),
+)
+def run_ptpc_k512_sweep_ci_correctness():
+    """The exact K512 rows must select the sweep and reproduce dense PTPC on replay."""
+    if get_gfx() != "gfx1250" or get_cu_num() != 256:
+        return
+    from aiter.ops import gemm_op_a8w8 as ops
+    from aiter.ops.flydsl import bpreshuffle_gemm_gfx1250 as ptpc
+
+    k = 512
+    torch.manual_seed(371)
+    for m, n in ((16, 24576), (315, 16384), (16384, 16384), (16384, 24576)):
+        x, sa = aiter.pertoken_quant(
+            torch.randn(m, k, device="cuda"), quant_dtype=dtypes.fp8
+        )
+        w, sb = aiter.pertoken_quant(
+            torch.randn(n, k, device="cuda"), quant_dtype=dtypes.fp8
+        )
+        packed = shuffle_weight(w, layout=(16, 16))
+        tile_m, _, sweep = ptpc.K512_SWEEPS[
+            ops._bpreshuffle_config(x, packed)["kernelName"]
+        ]
+        # A neighboring M or a padded K must not inherit this exact row.
+        assert (ops._bpreshuffle_config(x[:-1], packed) or {}).get(
+            "kernelName"
+        ) not in ptpc.K512_SWEEPS
+        assert (ops._bpreshuffle_config(x[:, :-128], packed) or {}).get(
+            "kernelName"
+        ) not in ptpc.K512_SWEEPS
+        with mock.patch.object(ptpc, "run_n_sweep", wraps=ptpc.run_n_sweep) as selected:
+            eager = aiter.gemm_a8w8_bpreshuffle(x, packed, sa, sb)
+            assert selected.call_count == 1
+        # Sample the boundaries of the workgroup, N strip and full matrix.
+        rows = torch.tensor(
+            sorted({0, m - 1, min(m - 1, tile_m - 1), min(m - 1, tile_m)}),
+            device=x.device,
+        )
+        cols = torch.tensor(
+            [0, 127, 128, 128 * sweep - 1, min(128 * sweep, n - 1), n - 1],
+            device=x.device,
+        )
+        xs = x.view(torch.uint8)[rows].view(x.dtype).float()
+        ws = w.view(torch.uint8)[cols].view(w.dtype).float()
+        reference = (xs @ ws.T) * sb.reshape(-1)[cols] * sa.reshape(-1)[rows, None]
+        assertAllclose(
+            reference, eager[rows[:, None], cols].float(), msg="PTPC K512 sweep"
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replay = aiter.gemm_a8w8_bpreshuffle(x, packed, sa, sb)
+        replay.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(replay, eager)
+
+
+@torch.no_grad()
 def run_ptpc_fused_splitk_ci_correctness():
     """gfx1250 PTPC fused split-K: one launch, FP32 reference, bytes of the unfused twin, graph replay."""
     if get_gfx() != "gfx1250":
@@ -1375,6 +1439,7 @@ args = parser.parse_args()
 
 run_int8_4wave_ci_correctness()
 run_int8_4wave_dispatch_checks()
+run_ptpc_k512_sweep_ci_correctness()
 run_ptpc_fused_splitk_ci_correctness()
 
 if not args.no_flydsl_csv:

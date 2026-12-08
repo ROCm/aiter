@@ -276,13 +276,46 @@ def test_k128_sweep_dispatch():
     if not torch.cuda.is_available() or get_gfx() != "gfx1250" or get_cu_num() != 256:
         pytest.skip("the K3 sweep rows target gfx1250 with 256 CUs")
 
-    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import _k128_sweep_launcher
+    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import n_sweep_launcher
 
-    with patch.object(
-        _k128_sweep_launcher, "lazy", wraps=_k128_sweep_launcher.lazy
-    ) as launch:
+    with patch.object(n_sweep_launcher, "lazy", wraps=n_sweep_launcher.lazy) as launch:
         benchmark_gemm(dtypes.bf16, 79, 12288, 128, use_flydsl=True)
         launch.assert_called()
+
+
+def test_n_sweep_scale_modes():
+    """Use identical K, tile geometry and ragged M for both scale ABIs."""
+    import pytest
+
+    if not torch.cuda.is_available() or get_gfx() != "gfx1250":
+        pytest.skip("requires gfx1250")
+
+    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import run_n_sweep
+
+    m, n, k = 79, 256, 128
+    x = torch.randint(-3, 4, (m, k), device="cuda").to(dtypes.fp8)
+    w = torch.randint(-3, 4, (n, k), device="cuda").to(dtypes.fp8)
+    packed = shuffle_weight(w, layout=(16, 16))
+    dot = x.float() @ w.float().T
+    out = torch.empty((m, n), device="cuda", dtype=dtypes.bf16)
+    for mode in ("ptpc", "mx128"):
+        block_n = 1 if mode == "ptpc" else 128
+        a_exp = torch.arange(m, device="cuda") % 3
+        b_exp = torch.arange(n // block_n, device="cuda") % 3
+        a_scale, b_scale = a_exp.float().exp2(), b_exp.float().exp2()
+        expected = dot * a_scale[:, None] * b_scale.repeat_interleave(block_n)
+        if mode == "mx128":
+            a_scale = (a_exp + 127).byte().view(dtypes.fp8_e8m0)
+            b_scale = (b_exp + 127).byte().view(dtypes.fp8_e8m0)
+        out.fill_(float("nan"))
+        run_n_sweep(
+            (out, x, packed, a_scale, b_scale),
+            tile_m=64,
+            m_warp=1,
+            sweep=2,
+            scale_mode=mode,
+        )
+        torch.testing.assert_close(out, expected.bfloat16(), atol=0, rtol=0)
 
 
 def test_k128_output_strides():
@@ -574,6 +607,7 @@ def main():
     else:
         if args.m is None and args.nk is None and get_gfx() == "gfx1250":
             test_k128_output_strides()
+            test_n_sweep_scale_modes()
             if get_cu_num() == 256:  # the installed K3 sweep rows
                 test_k128_sweep_dispatch()
             aiter.logger.info("K=128 blockscale regression checks passed")

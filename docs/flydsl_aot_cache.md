@@ -763,7 +763,7 @@ a8w8 and a4w4 caches also declare `AITER_FLYDSL_INST_PREFETCH`, which
 | Cache | Wrapper | Key |
 |---|---|---|
 | `gemm_a8w8_gfx1250`, `gemm_a8w8_256x256_gfx1250` | `mxfp8_bpreshuffle_gemm_gfx1250`, `bpreshuffle_gemm_gfx1250`, `batched_gemm_a8w8_gfx1250` | `specialization_key`: the launcher's constexprs |
-| `gemm_a8w8_k128_sweep_gfx1250` | `mxfp8_bpreshuffle_gemm_gfx1250` | `specialization_key` holds N, the M tile and wave count, N sweep length and M-tile divisibility. The device keys the in-memory launcher. |
+| `gemm_a8w8_n_sweep_gfx1250` | `mxfp8_bpreshuffle_gemm_gfx1250`, `bpreshuffle_gemm_gfx1250` | The specialization key includes device, N, M tile, wave count, N sweep length, M-tile divisibility, K and scale mode (`mx128` or `ptpc`). PTPC sweep rows also build the generic BF16 layout fallback and FP16 output variant. Rebuild sweep AOT bundles produced before the factory rename. |
 | `gemm_a8w8_splitk_reduce_gfx1250` | the first two wrappers above | `(split_k, out_dtype, partial_dtype)` |
 | `gemm_a4w4_gfx1250`, `gemm_a4w4_256x256_gfx1250` | `a4w4_mxscale_bpreshuffle_gemm_gfx1250` | `specialization_key`: the launcher's constexprs |
 | `gemm_a16w16_gfx1250` | `gemm_a16w16_gfx1250.gemm_a16w16` | the compile config (`N`, `K`, tiles, dtypes, ...) |
