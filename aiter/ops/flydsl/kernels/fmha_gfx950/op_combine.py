@@ -214,34 +214,61 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
         return m_f32, l_f32
 
     def combine_live_splits(self):
-        """Token mode: both passes run marker trips, so dead splits (>= marker, up to S_cap) cost no loads or math.
+        """Token mode: one online pass over marker trips, so dead splits (>= marker, up to S_cap) cost no loads or math.
 
-        Same split order as the unrolled path, and a dead split's -3e38 / l = 0 never changed its max or sums, so
-        the result is bit-identical to it. The second pass reloads m, l (cache hits) instead of carrying S_cap of
-        them."""
+        Running max, denominator and accumulator are merged two splits per trip (online_split rescales by
+        exp2(m_run - m_new)), so m, l and O are each loaded once. Split order matches the unrolled path, but the
+        rescaled sums round differently from its two-pass max-then-accumulate, so results are not bit-identical to it.
+        An odd marker's second slot repeats the last split with l = 0, which online_split skips.
+        """
         marker = self.load_marker()
         acc0, den0 = self.init_accumulators()
 
         @flyc.jit
         def _reduce(marker, acc0, den0):
-            m_max = fx.Float32(-3e38)
-            m_res = m_max
-            for i, carry in range(fx.Int32(0), marker, fx.Int32(1), init=[m_max]):
-                m_i, _ = self.load_ml(fx.Int64(fx.Int32(i)))
-                m_res = yield [fx.maxnumf(fx.Float32(carry[0]), fx.Float32(m_i))]
-            m_max = fx.Float32(m_res[0] if isinstance(m_res, (list, tuple)) else m_res)
-            acc_den = [acc0, den0]
-            for i, carry in range(fx.Int32(0), marker, fx.Int32(1), init=[acc0, den0]):
-                split_i = fx.Int64(fx.Int32(i))
-                m_i, l_i = self.load_ml(split_i)
-                acc_den = yield list(
-                    self.accumulate_split(
-                        carry[0], carry[1], split_i, m_i, l_i, m_max.ir_value()
-                    )
-                )
-            return m_max.ir_value(), acc_den[0], acc_den[1]
+            m_init = fx.Float32(-3e38)
+            res = [m_init.ir_value(), acc0, den0]
+            for i, carry in range(
+                fx.Int32(0), marker, fx.Int32(2), init=[m_init.ir_value(), acc0, den0]
+            ):
+                i0 = fx.Int32(i)
+                has1 = (i0 + fx.Int32(1)) < marker
+                i1 = has1.select(i0 + fx.Int32(1), i0)
+                s0 = fx.Int64(i0)
+                s1 = fx.Int64(i1)
+                m0, l0 = self.load_ml(s0)
+                m1, l1 = self.load_ml(s1)
+                l1 = has1.select(fx.Float32(l1), fx.Float32(0.0)).ir_value()
+                r = self.online_split(carry[0], carry[1], carry[2], s0, m0, l0)
+                res = yield list(self.online_split(r[0], r[1], r[2], s1, m1, l1))
+            return res[0], res[1], res[2]
 
         return _reduce(marker, acc0, den0)
+
+    def online_split(self, m_run, acc, den, split_i, m_i, l_i):
+        local_o_idx_i = self.ws_row(split_i) * self.ws_row_dwords + self.col // 2
+
+        @flyc.jit
+        def _step(m_run, acc, den):
+            m_new = fx.maxnumf(fx.Float32(m_run), fx.Float32(m_i))
+            if (fx.Float32(l_i) > 0.0) & (fx.Float32(l_i) < float("inf")):
+                a = fx.math.exp2(fx.Float32(m_run - m_new), fastmath="afn").ir_value()
+                w = fx.math.exp2(fx.Float32(m_i - m_new), fastmath="afn").ir_value()
+                wl = w * l_i
+                den = den * a + wl
+                o2_raw = buffer_ops.buffer_load(
+                    self.ws_rsrc,
+                    as_mlir_value(fx.Int32(local_o_idx_i)),
+                    vec_width=2,
+                    dtype=T.i32,
+                )
+                o4 = Vec(o2_raw, (2,), fx.Int32).bitcast(self.elem_dtype).to(fx.Float32)
+                a4 = fx.full(4, fx.Float32(a), fx.Float32)
+                w4 = fx.full(4, fx.Float32(wl), fx.Float32)
+                acc = acc * a4 + w4 * o4
+            return m_new.ir_value(), acc, den
+
+        return _step(m_run, acc, den)
 
     def load_ml_rows(self):
         m_s = []
