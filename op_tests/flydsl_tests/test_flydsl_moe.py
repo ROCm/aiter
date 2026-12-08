@@ -55,9 +55,9 @@ def _check_close(ref, out, label, atol=1.0, rtol=0.05, max_err_ratio=0.05):
     assert not out.isnan().any(), f"{label}: output has NaN"
     assert not out.isinf().any(), f"{label}: output has Inf"
     err = checkAllclose(ref, out, msg=label, atol=atol, rtol=rtol)
-    assert err == 0 or err <= max_err_ratio, (
-        f"{label}: checkAllclose failed (err={err}, max={max_err_ratio})"
-    )
+    assert (
+        err == 0 or err <= max_err_ratio
+    ), f"{label}: checkAllclose failed (err={err}, max={max_err_ratio})"
 
 
 def _generate_a8w4_gui_data(

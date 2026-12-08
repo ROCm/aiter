@@ -14,7 +14,7 @@ checking the 12 live scale columns in a padded row at inter 384.
 
 Run:
     pytest op_tests/test_flydsl_mxmoe_gemm1_bf16q.py -q
-    python op_tests/test_flydsl_mxmoe_gemm1_bf16q.py   # timing
+    python op_tests/test_flydsl_mxmoe_gemm1_bf16q.py --bench-fp32q   # M=32768
 """
 
 import csv
@@ -209,15 +209,12 @@ def test_fp32q_aot_specializes_only_epilogue(monkeypatch):
     assert _arg_signature((seen[0]["stream"],)) == _arg_signature((Stream(None),))
 
 
-@_GFX950
-def test_fp32q_matches_mixed_moe_on_live_routes(monkeypatch, tmp_path):
-    """Compare every payload/scale byte, excluding padded slots and columns."""
+def _kimi_stage1_arms(monkeypatch, tmp_path, tokens):
+    """Same prequantized activations, weights, routes, stage2 and beta pair."""
     import aiter.fused_moe as fm
-    from aiter.ops.flydsl import mxfp4_gemm1_kernels as g1
     from aiter.ops.flydsl.moe_common import GateMode
     from aiter.ops.quant import per_1x32_mx_quant_hip
 
-    tokens = 257  # partial tile, lookup at 512
     shape = (896, 3584, 384, 16)
     case = _case(tokens, 23, shape, interleave=True)
     for key in ("w1_scale", "w2_scale"):
@@ -242,17 +239,8 @@ def test_fp32q_matches_mixed_moe_on_live_routes(monkeypatch, tmp_path):
     def prepare(inputs):
         return fm.fused_moe_prepare_stage2(**inputs, **kwargs)
 
-    seen = []
-    launch = g1.flydsl_mxfp4_gemm1
-
-    def spy(**kw):
-        seen.append(kw["act"])
-        return launch(**kw)
-
-    monkeypatch.setattr(g1, "flydsl_mxfp4_gemm1", spy)
     monkeypatch.setenv("AITER_SITUV2_A8W4", "1")
     monkeypatch.setenv("AITER_FLYDSL_FORCE", "1")
-    outputs = []
     try:
         for kn in (
             "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w2_bnt0_gui_xcd4_fp8",
@@ -261,7 +249,7 @@ def test_fp32q_matches_mixed_moe_on_live_routes(monkeypatch, tmp_path):
             _select_row(
                 monkeypatch,
                 tmp_path,
-                512,
+                fm.get_padded_M(tokens),
                 kn,
                 "opus_moe2_layout_afp8_wfp4_fp8_t64x256x256_sbm64_rbn3584",
                 expert=shape[0],
@@ -272,10 +260,29 @@ def test_fp32q_matches_mixed_moe_on_live_routes(monkeypatch, tmp_path):
                 q_dtype_a=dtypes.fp8,
                 block_m=64,
             )
-            outputs.append(_gemm2_input(case, prepare))
+            yield kn, case, prepare
     finally:
         fm.AITER_CONFIGS.get_config_file.cache_clear()
         fm.get_2stage_cfgs.cache_clear()
+
+
+@_GFX950
+def test_fp32q_matches_mixed_moe_on_live_routes(monkeypatch, tmp_path):
+    """Compare every payload/scale byte, excluding padded slots and columns."""
+    from aiter.ops.flydsl import mxfp4_gemm1_kernels as g1
+
+    seen = []
+    launch = g1.flydsl_mxfp4_gemm1
+
+    def spy(**kw):
+        seen.append(kw["act"])
+        return launch(**kw)
+
+    monkeypatch.setattr(g1, "flydsl_mxfp4_gemm1", spy)
+    outputs = [
+        _gemm2_input(case, prepare)
+        for _, case, prepare in _kimi_stage1_arms(monkeypatch, tmp_path, 257)
+    ]
     assert seen == ["situv2_fp32q"], seen
     for ref, out in zip(*outputs, strict=True):
         assert checkAllclose(ref.float(), out.float(), rtol=0, atol=0) == 0
@@ -381,10 +388,28 @@ def test_bf16q_gemm2_input_equals_two_stage(monkeypatch, tmp_path, tokens, seed)
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bench-fp32q", action="store_true")
+    args = parser.parse_args()
     if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
         logger.info("Skipping MXMOE GEMM1 rounding tests (gfx950 required)")
         raise SystemExit(0)
     print("us per call of fused_moe_prepare_stage2 (sort + GEMM1 + quant)")
+    if args.bench_fp32q:
+        with pytest.MonkeyPatch.context() as mp, tempfile.TemporaryDirectory() as d:
+            for name, case, prepare in _kimi_stage1_arms(mp, d, 32768):
+                _, us = run_perftest(
+                    prepare,
+                    case,
+                    num_iters=20,
+                    num_warmup=3,
+                    num_rotate_args=1,
+                    use_cuda_event=True,
+                )
+                print(f"{name}: {us:.1f} us")
+        raise SystemExit(0)
     rows = (
         ("two-stage", TWO_STAGE),
         ("mxmoe", (G1, G2)),
