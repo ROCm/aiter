@@ -1,3 +1,5 @@
+import os
+
 import pytest
 import torch
 
@@ -7,7 +9,9 @@ from aiter.ops.triton.gemm.basic.gemm_a16wfp4 import (
     gemm_a16wfp4_preshuffle,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.config_utils import resolve_config_dir
 from aiter.ops.triton.utils.shuffle import shuffle_scale_gemm
+from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 
 # Note this is specified by the HW and cannot be changed.
 SCALE_GROUP_SIZE = 32
@@ -82,13 +86,6 @@ def generate_gemm_a16wfp4_inputs(
     return x, w, w_shuffed, x_scales, w_scales, w_scales_shuffled, y
 
 
-def get_x_vals():
-    x_vals = [(1024 * v, 1024 * v, 1024 * v) for v in (1, 2, 4, 5, 8)]
-    x_vals += [(v, 128, 512) for v in (128, 192, 4096, 8000)]
-    x_vals += [(v, 2112, 7168) for v in (128, 192, 4096, 8000)]
-    return x_vals
-
-
 def mxfp4_to_f32(x):
     # 2 because we pack fp4 in uint8.
     x = x.repeat_interleave(2, dim=-1)
@@ -134,7 +131,7 @@ def run_torch(x, w, w_scales, dtype):
     return torch.mm(x_f32, w_f32.T).to(dtype)
 
 
-@pytest.mark.parametrize("M, N, K", get_x_vals())
+@pytest.mark.parametrize("M, N, K", get_shapes(k_mult=256))
 @pytest.mark.parametrize("output", [True, False])
 @pytest.mark.parametrize(
     "atomic_add, shuffle, skip_reduce",
@@ -154,8 +151,21 @@ def test_gemm_a16wfp4(
     shuffle: bool,
     skip_reduce: bool,
 ):
-    if not (arch_info.is_fp4_avail()):
+    if not arch_info.is_any_fp4_avail():
         pytest.skip("MXFP4 not supported on this architecture")
+    if shuffle and (N % 16 != 0 or K % 512 != 0):
+        pytest.skip("Shuffled weight and scales need N % 16 == 0 and K % 512 == 0")
+
+    # Software-emulated FP4 archs run this family only where it has a config.
+    if arch_info.is_sw_emulated_fp4_avail() and not os.path.exists(
+        os.path.join(resolve_config_dir("gemm", "GEMM-A16WFP4"), "DEFAULT.json")
+    ):
+        pytest.skip(f"No GEMM-A16WFP4 config for {arch_info.get_arch()}.")
+
+    # Mirrors the arch gate in gemm_a16wfp4_preshuffle(): archs with software-emulated
+    # FP4 run only the unshuffled path.
+    if arch_info.is_sw_emulated_fp4_avail() and shuffle:
+        pytest.skip(f"Only the unshuffled path is supported on {arch_info.get_arch()}.")
 
     torch.cuda.empty_cache()  # Helps avoid hangs in large tests
 
@@ -210,4 +220,10 @@ def test_gemm_a16wfp4(
 
     torch_out = run_torch(x, w, w_scales, dtype).to(dtype)
 
-    torch.testing.assert_close(torch_out, y)
+    if arch_info.is_sw_emulated_fp4_avail():
+        # Same tolerance as test_gemm_afp4wfp4.py on these archs: the emulated
+        # dot_scaled result can differ from the reference by one ULP of the
+        # output dtype after rounding.
+        torch.testing.assert_close(torch_out, y, atol=1e-2, rtol=torch.finfo(dtype).eps)
+    else:
+        torch.testing.assert_close(torch_out, y)

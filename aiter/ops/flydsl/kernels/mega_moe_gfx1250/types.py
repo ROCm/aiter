@@ -108,6 +108,8 @@ class Stage2ScatterContext:
     # gemm2 epilogue quantize per 1x32 e8m0 before the P2P write and have
     # ep_combine_fused dequantize on the way out.
     combine_quant_bits: int = 0
+    # The combine applies the norm and route weights, so GEMM2 scatters unweighted rows.
+    post_norm_combine: bool = False
     # S1F (AITER_MEGA_S1F=1): a stand-in for the GEMM1 launch with the
     # signature of ``flydsl_grouped_gemm_a8w4_masked``; it runs the fused
     # dispatch + GEMM1 stage-1 kernel instead. None keeps the default GEMM1.
@@ -125,13 +127,11 @@ class Stage2ScatterContext:
                 f"combine_quant_bits must be 0, 8 or 4, got {self.combine_quant_bits}"
             )
         if self.combine_panel_elems and (
-            self.combine_panel_elems not in (256, 512)
+            self.combine_panel_elems != 256
             or self.combine_quant_bits != 0
             or self.slot_stride_bytes % (2 * self.combine_panel_elems)
         ):
-            raise ValueError(
-                'BF16 combine panels must divide the logical slot pitch'
-            )
+            raise ValueError("BF16 combine panels must divide the logical slot pitch")
         if self.compact_row_gather and not self.compact_layout:
             raise ValueError("compact_row_gather requires compact_layout")
         if self.arena_handle < 0:
@@ -146,15 +146,14 @@ class Stage2ScatterContext:
             self.combine_quant_bits == 0
             and self.world_size == 4
             and self.max_tokens_per_rank >= 4096
-            and self.slot_stride_bytes in (10240, 14336)
+            and self.slot_stride_bytes == 14336
         )
         if self.slot_stride_bytes <= 0 or (
-            self.slot_stride_bytes & (self.slot_stride_bytes - 1)
-            and not dense_ep4_bf16
+            self.slot_stride_bytes & (self.slot_stride_bytes - 1) and not dense_ep4_bf16
         ):
             raise ValueError(
                 "slot_stride_bytes must be a positive power of two or the "
-                "dense Flash or DSR1 EP4 BF16 pitch"
+                "dense DSR1 EP4 BF16 pitch"
             )
         if self.max_tokens_per_rank <= 0:
             raise ValueError("max_tokens_per_rank must be positive")
