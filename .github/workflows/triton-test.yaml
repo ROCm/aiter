@@ -379,7 +379,6 @@ jobs:
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
-      TRITON_WHEEL_DIR: ${{ github.workspace }}/triton_wheels
       TRITON_TEST: "op_tests/triton_tests/"
 
     steps:
@@ -434,6 +433,8 @@ jobs:
         run: |
           set -ex
           echo "Setting up Aiter and Triton..."
+          # GITHUB_WORKSPACE is the in-container path (github.workspace may be the host's).
+          export TRITON_WHEEL_DIR="${GITHUB_WORKSPACE}/triton_wheels"
           ./.github/scripts/build_aiter_triton.sh
 
       - name: Triton Tests

@@ -753,7 +753,6 @@ jobs:
     needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
     env:
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
-      TRITON_WHEEL_DIR: ${{ github.workspace }}/triton_wheels
     strategy:
       fail-fast: false
       matrix:
@@ -1050,6 +1049,9 @@ jobs:
               -o .github/scripts/install_triton.sh
             chmod +x .github/scripts/install_triton.sh
           fi
+          # The github.workspace expression can be the host path in a job container;
+          # GITHUB_WORKSPACE is the in-container path.
+          export TRITON_WHEEL_DIR="${GITHUB_WORKSPACE}/triton_wheels"
           ./.github/scripts/install_triton.sh
           pip show triton
 
