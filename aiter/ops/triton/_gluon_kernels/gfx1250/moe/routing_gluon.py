@@ -78,6 +78,53 @@ def _renorm_sum(ws, jj, TREE: gl.constexpr):
 
 
 @gluon.jit
+def _topk_from_candidates(
+    k64,
+    cand,
+    ci,
+    cnt_l,
+    lane_inc,
+    ii3,
+    s_cand,
+    s_top,
+    R: gl.constexpr,
+    K: gl.constexpr,
+    CAPX: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """The K largest of at most CAPX candidate keys per row, in column order: [R, K] in the L16 layout."""
+    L16: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [NUM_WARPS, 1], [1, 0])
+    LC: gl.constexpr = gl.BlockedLayout(
+        [1, CAPX // 32], [1, 32], [NUM_WARPS, 1], [1, 0]
+    )
+    L3R: gl.constexpr = gl.BlockedLayout(
+        [1, CAPX // 32, 32], [1, 32, 1], [NUM_WARPS, 1, 1], [2, 1, 0]
+    )
+    jb = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(1, L3R)))
+    cidx = gl.arange(0, CAPX, layout=gl.SliceLayout(0, LC))
+    # compact the candidates (column order) into LDS, then rank them
+    slot = (lane_inc - cnt_l)[:, :, None] + gl.associative_scan(ci, 2, _add) - ci
+    dst = gl.where(cand, slot, CAPX + ii3)
+    # each warp owns its rows of s_cand: in-order LDS within a wave, no CTA barrier needed
+    s_cand.scatter(gl.reshape(k64, [R, 1024]), gl.reshape(dst, [R, 1024]), 1)
+    ncr = gl.convert_layout(gl.sum(cnt_l, axis=1), gl.SliceLayout(1, LC))
+    ncb = gl.convert_layout(ncr, gl.SliceLayout(1, gl.SliceLayout(1, L3R)))
+    ck = gl.where(cidx[None, :] < ncr[:, None], s_cand.slice(0, CAPX, 1).load(LC), 0)
+    # rank of each candidate = number of larger keys (all candidates broadcast from LDS, 32 at a time)
+    cki = gl.convert_layout(ck, gl.SliceLayout(2, L3R))
+    gtc = gl.zeros([R, CAPX], gl.int32, gl.SliceLayout(2, L3R))
+    for hh in gl.static_range(CAPX // 32):
+        ckj = s_cand.slice(hh * 32, 32, 1).load(gl.SliceLayout(1, L3R))
+        ckj = gl.where((hh * 32 + jb)[None, :] < ncb[:, None], ckj, 0)
+        gtc += gl.sum((ckj[:, None, :] > cki[:, :, None]).to(gl.int32), axis=2)
+    # the K winners in column order (candidates are in column order) -> LDS slots 0..K-1
+    sel = gl.convert_layout(((gtc < K) & (cki != 0)).to(gl.int32), LC)
+    slot_c = gl.associative_scan(sel, 1, _add) - sel
+    s_top.scatter(ck, gl.where(sel != 0, slot_c, K + cidx[None, :]), 1)
+    return s_top.slice(0, K, 1).load(L16)
+
+
+@gluon.jit
 def routing_sigmoid_gluon(
     X,  # [T, E] logits (fp32 / bf16)
     stride_x,
@@ -116,6 +163,12 @@ def routing_sigmoid_gluon(
     LB_W0: gl.constexpr,
     CAP: gl.constexpr = 64,
     LOW_ID_TIES: gl.constexpr = False,  # equal scores: keep the lower expert id (torch.topk)
+    Hidden=None,  # [T, QD] bf16 activations to quantize per row to MXFP8 (QUANT_X)
+    stride_h=0,
+    HiddenQ=None,  # [T, QD] fp8 e4m3
+    HiddenS=None,  # [T, QD // 32] uint8 e8m0
+    QD: gl.constexpr = 0,
+    QUANT_X: gl.constexpr = False,  # also quantize this program's rows (dynamic_mxfp8_quant scale, as downcast_to_mxfp8_rows)
 ):
     gl.static_assert(K == 16)
     # Expert id in the low 16 key bits, inverted when lower ids win ties.
@@ -156,13 +209,8 @@ def routing_sigmoid_gluon(
     L3X: gl.constexpr = gl.BlockedLayout(
         [1, 1, 32], [1, 32, 1], [NUM_WARPS, 1, 1], [2, 1, 0]
     )
-    LC: gl.constexpr = gl.BlockedLayout([1, CAP // 32], [1, 32], [NUM_WARPS, 1], [1, 0])
     s_cand = gl.allocate_shared_memory(gl.uint64, [R, 2 * CAP], SH2)
     s_top = gl.allocate_shared_memory(gl.uint64, [R, 2 * CAP], SH2)
-    L3R: gl.constexpr = gl.BlockedLayout(
-        [1, CAP // 32, 32], [1, 32, 1], [NUM_WARPS, 1, 1], [2, 1, 0]
-    )
-    jb = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(1, L3R)))
     lane3 = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(2, L3X)))[
         None, :, None
     ]
@@ -174,6 +222,12 @@ def routing_sigmoid_gluon(
     ]
     col3 = lane3 * 32 + ii3
     cm3 = col3 < E
+    # first row tile's load goes out before the bias loads
+    xn = gl.load(
+        X + (r0 + rows3).to(gl.int64) * stride_x + col3,
+        mask=(rows3 < n_my) & cm3,
+        other=0.0,
+    )
     if HAS_BIAS:
         bias3 = gl.load(Bias + col3, mask=cm3, other=0.0)
         s_bias = gl.allocate_shared_memory(gl.float32, [EP], SH1)
@@ -184,15 +238,9 @@ def routing_sigmoid_gluon(
                 other=0.0,
             )
         )
-    cidx = gl.arange(0, CAP, layout=gl.SliceLayout(0, LC))
     jj = gl.arange(0, K, layout=gl.SliceLayout(0, L16))
     rows16 = gl.arange(0, R, layout=gl.SliceLayout(1, L16))
     sidx3 = gl.arange(0, K, layout=gl.SliceLayout(0, gl.SliceLayout(1, L3)))
-    xn = gl.load(
-        X + (r0 + rows3).to(gl.int64) * stride_x + col3,
-        mask=(rows3 < n_my) & cm3,
-        other=0.0,
-    )
     for c in range(0, n_my, R):
         x = xn.to(gl.float32)
         rl3n = c + R + rows3
@@ -211,7 +259,8 @@ def routing_sigmoid_gluon(
         lmb = gl.convert_layout(lm, gl.SliceLayout(1, L3X))
         gt = gl.sum((lmb[:, None, :] > lm[:, :, None]).to(gl.int32), axis=2)
         tau = gl.min(gl.where(gt < K, lm, 0xFFFFFFFF), axis=1)
-        cand = (k32 >= tau[:, None, None]) & cm3
+        # padding rows (all 0.5) would push every tile onto the serial path: no candidates there
+        cand = (k32 >= tau[:, None, None]) & cm3 & ((c + rows3) < n_my)
         ci = cand.to(gl.int32)
         cnt_l = gl.sum(ci, axis=2)
         lane_inc = gl.convert_layout(
@@ -220,31 +269,14 @@ def routing_sigmoid_gluon(
         )
         n_c = gl.max(gl.sum(cnt_l, axis=1), axis=0)
         k64 = (k32.to(gl.uint64) << 16) | (col3 ^ ID_XOR).to(gl.uint64)
-        if n_c <= CAP:
-            # compact the candidates (column order) into LDS, then rank them
-            slot = (
-                (lane_inc - cnt_l)[:, :, None] + gl.associative_scan(ci, 2, _add) - ci
+        if n_c <= 32:
+            topc = _topk_from_candidates(
+                k64, cand, ci, cnt_l, lane_inc, ii3, s_cand, s_top, R, K, 32, NUM_WARPS
             )
-            dst = gl.where(cand, slot, CAP + ii3)
-            # each warp owns its rows of s_cand: in-order LDS within a wave, no CTA barrier needed
-            s_cand.scatter(gl.reshape(k64, [R, 1024]), gl.reshape(dst, [R, 1024]), 1)
-            ncr = gl.convert_layout(gl.sum(cnt_l, axis=1), gl.SliceLayout(1, LC))
-            ncb = gl.convert_layout(ncr, gl.SliceLayout(1, gl.SliceLayout(1, L3R)))
-            ck = gl.where(
-                cidx[None, :] < ncr[:, None], s_cand.slice(0, CAP, 1).load(LC), 0
+        elif n_c <= CAP:
+            topc = _topk_from_candidates(
+                k64, cand, ci, cnt_l, lane_inc, ii3, s_cand, s_top, R, K, CAP, NUM_WARPS
             )
-            # rank of each candidate = number of larger keys (all candidates broadcast from LDS, 32 at a time)
-            cki = gl.convert_layout(ck, gl.SliceLayout(2, L3R))
-            gtc = gl.zeros([R, CAP], gl.int32, gl.SliceLayout(2, L3R))
-            for hh in gl.static_range(CAP // 32):
-                ckj = s_cand.slice(hh * 32, 32, 1).load(gl.SliceLayout(1, L3R))
-                ckj = gl.where((hh * 32 + jb)[None, :] < ncb[:, None], ckj, 0)
-                gtc += gl.sum((ckj[:, None, :] > cki[:, :, None]).to(gl.int32), axis=2)
-            # the K winners in column order (candidates are in column order) -> LDS slots 0..K-1
-            sel = gl.convert_layout(((gtc < K) & (cki != 0)).to(gl.int32), LC)
-            slot_c = gl.associative_scan(sel, 1, _add) - sel
-            s_top.scatter(ck, gl.where(sel != 0, slot_c, K + cidx[None, :]), 1)
-            topc = s_top.slice(0, K, 1).load(L16)
         else:
             kf = gl.where(cm3, k64, 0)
             top = gl.zeros([R, K], gl.uint64, L16)
@@ -308,6 +340,45 @@ def routing_sigmoid_gluon(
     # cross-program data carries a valid bit (VALID) and is written / read with device-scope atomics: no grid barrier,
     # no fence; each entry has exactly one reader, which clears it after use (zero between calls)
     gl.atomic_store(BlkCnt + pid * EP + ecols, cnt | VALID, sem="relaxed", scope="gpu")
+    if QUANT_X:
+        # while the other programs' counts arrive: MXFP8 rows, same math as _mxfp8_quant_op (power-of-two scale)
+        QG: gl.constexpr = QD // 32
+        QGP: gl.constexpr = 1 << (QG - 1).bit_length()
+        LQ: gl.constexpr = gl.BlockedLayout([1, 8], [8, 4], [NUM_WARPS, 1], [1, 0])
+        qg = gl.arange(0, QGP, layout=gl.SliceLayout(1, LQ))[:, None]
+        qi = gl.arange(0, 32, layout=gl.SliceLayout(0, LQ))[None, :]
+        qm = qg < QG
+        hn = gl.load(
+            Hidden + r0.to(gl.int64) * stride_h + qg * 32 + qi,
+            mask=qm & (n_my > 0),
+            other=0.0,
+        )
+        for qr in range(n_my):
+            hrow = (r0 + qr).to(gl.int64)
+            hf = hn.to(gl.float32)
+            # next row's load is in flight while this row is quantized
+            hn = gl.load(
+                Hidden + (hrow + 1) * stride_h + qg * 32 + qi,
+                mask=qm & (qr + 1 < n_my),
+                other=0.0,
+            )
+            amax = gl.max(gl.abs(hf), axis=1)
+            ai = (amax.to(gl.int32, bitcast=True) + 0x200000).to(
+                gl.uint32, bitcast=True
+            ) & 0xFF800000
+            su = gl.floor(gl.log2(ai.to(gl.float32, bitcast=True))) - 8
+            su = gl.minimum(gl.maximum(su, -127.0), 127.0)
+            qs = gl.exp2(-su)
+            gl.store(
+                HiddenQ + hrow * QD + qg * 32 + qi,
+                (hf * qs[:, None]).to(HiddenQ.dtype.element_ty),
+                mask=qm,
+            )
+            gl.store(
+                HiddenS + hrow * QG + gl.arange(0, QGP, layout=gl.SliceLayout(1, LQ)),
+                (su.to(gl.int32) + 127).to(gl.uint8),
+                mask=gl.arange(0, QGP, layout=gl.SliceLayout(1, LQ)) < QG,
+            )
 
     # ---------------- phase B: my expert slice over all programs ----------------
     LBB: gl.constexpr = gl.BlockedLayout(

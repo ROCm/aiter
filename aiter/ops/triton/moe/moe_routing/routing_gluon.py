@@ -105,10 +105,13 @@ def routing_sigmoid(
     config: dict | None = None,
     tree: int | None = None,
     low_id_ties: bool = False,
+    hidden: torch.Tensor | None = None,
 ):
     """Sigmoid(+bias) flat top-k + expert sort + ExptData in one launch. Returns (RoutingData, gather, scatter).
     On equal scores the higher expert id wins (as routing()); low_id_ties=True keeps the lower id (torch.topk,
-    biased_grouped_topk)."""
+    biased_grouped_topk). With hidden [T, D] bf16 the same launch also returns its MXFP8 rows (fp8 e4m3 values,
+    uint8 e8m0 scales; downcast_to_mxfp8_rows(hidden, fp8, pow2_scale=True) bit for bit).
+    """
     assert logits.dim() == 2 and logits.stride(1) == 1
     assert logits.dtype in (torch.float32, torch.bfloat16)
     assert n_expts_act == 16 and renorm, "only k=16 with renorm is implemented"
@@ -209,15 +212,38 @@ def routing_sigmoid(
         "CAP": 64,
         "LOW_ID_TIES": low_id_ties,
     }
+    if hidden is not None:
+        assert hidden.dim() == 2 and hidden.shape[0] == n_tokens
+        assert hidden.dtype == torch.bfloat16 and hidden.stride(1) == 1
+        assert hidden.shape[1] % 32 == 0
+        hidden_q = torch.empty(hidden.shape, dtype=torch.float8_e4m3fn, device=device)
+        hidden_s = torch.empty(
+            (n_tokens, hidden.shape[1] // 32), dtype=torch.uint8, device=device
+        )
+        qargs = (hidden, hidden.stride(0), hidden_q, hidden_s, hidden.shape[1], True)
+    else:
+        qargs = (logits, 0, logits, logits, 0, False)
     # cached launch: skips Triton's per-call argument binding; the key holds everything the binder specializes on
-    key = (device, tuple(meta.values())) + tuple(_spec(a) for a in args)
+    key = (device, tuple(meta.values()), qargs[4:]) + tuple(
+        _spec(a) for a in args + qargs[:4]
+    )
     ck = _LAUNCH.get(key)
     if ck is None:
-        ck = routing_sigmoid_gluon[(n_prog,)](*args, **meta, num_warps=num_warps)
+        ck = routing_sigmoid_gluon[(n_prog,)](
+            *args,
+            **meta,
+            Hidden=qargs[0],
+            stride_h=qargs[1],
+            HiddenQ=qargs[2],
+            HiddenS=qargs[3],
+            QD=qargs[4],
+            QUANT_X=qargs[5],
+            num_warps=num_warps,
+        )
         _LAUNCH[key] = ck
     else:
         stream = torch.cuda.current_stream(device).cuda_stream
-        allargs = args + tuple(meta.values())
+        allargs = args + tuple(meta.values()) + qargs
         ck.run(
             n_prog,
             1,
@@ -240,4 +266,6 @@ def routing_sigmoid(
         expt_data=expt_data,
         topk_ids=topk_ids,
     )
+    if hidden is not None:
+        return routing_data, gather_indx, scatter_indx, hidden_q, hidden_s
     return routing_data, gather_indx, scatter_indx

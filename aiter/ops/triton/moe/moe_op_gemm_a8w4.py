@@ -44,6 +44,10 @@ from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 from aiter.ops.triton.utils.shuffle import moe_weight_decode_view
 
+_ROUTING_QUANT_MAX_TOKENS = (
+    1024  # moe_a8w4_forward: routing also quantizes up to this many tokens
+)
+
 
 def can_overflow_int32(tensor: torch.Tensor):
     max_int32 = (1 << 31) - 1
@@ -370,6 +374,7 @@ def _omar_auto_options(
         "lpt_order": False,
         "fuse_w_scales": False,
         "fold_tdm_x": False,
+        "pn_ring": False,
     }
     block_m, block_k = config["block_m"], config["block_k"]
     split_ok = (
@@ -418,6 +423,7 @@ def _omar_auto_options(
                 x_res=True,
                 y_split=fixed + y_tile > budget,
                 fuse_w_scales=config["num_warps"] >= 4,
+                pn_ring=fixed + y_tile <= budget,
             )
             # No fold (fold_res) and no split of the last round: both slower under real K3.1
             # routing (graph, T=6912: 795 vs 766 us, 764 vs 756 us).
@@ -478,7 +484,6 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
     ctas_per_cga = get_gluon_a8w4_ctas_per_cga(m)
     num_ctas = ctas_per_cga[0] * ctas_per_cga[1]
     block_m = routing_data.block_m
-    num_xcds = 1
     w_cache_modifier = ".cg" if block_m <= 32 else None
     split_k = 1
 
@@ -496,6 +501,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
         cfg["persistent_iters"],
     )
 
+    # tuned entries may group consecutive row blocks per XCD (shared L2 for an expert's weights)
+    num_xcds = cfg.get("xcd_swizzle", 1)
     num_buffers = min(num_buffers, triton.cdiv(k, block_k))
     block_m *= ctas_per_cga[0]
     block_n *= ctas_per_cga[1]
@@ -656,6 +663,8 @@ def moe_gemm_a8w4(
     x_early: bool = False,
     # Tile overrides for the tail launch: block_n, block_k, num_buffers, num_warps.
     tail_config: dict | None = None,
+    # "omar" only, with persist_n: the TDM ring runs across N tiles (next N tile requested in the K loop).
+    pn_ring: bool = False,
 ):
     """
     Y[:, :] = 0.
@@ -1049,6 +1058,7 @@ def moe_gemm_a8w4(
             lpt_order = auto["lpt_order"]
             fuse_w_scales = auto["fuse_w_scales"] or fuse_w_scales
             fold_tdm_x = auto["fold_tdm_x"]
+            pn_ring = auto["pn_ring"] or pn_ring
             if gather_indx is None and not persist_n:
                 # Rows read in place and no resident path: the split-K options alone
                 # measure the same as the stock kernel there (GEMM2: 305 vs 307 us) and
@@ -1120,6 +1130,7 @@ def moe_gemm_a8w4(
                 "Y_SPLIT": 2 if y_split is True else int(y_split),
                 "XG": int(xg),
                 "FOLD_RES": int(fold_res) if persist_n else 0,
+                "PN_RING": bool(pn_ring) and bool(persist_n),
                 "FOLD_TDM_X": bool(fold_tdm_x)
                 and bool(fold_res)
                 and bool(fuse_w_scales),
@@ -1554,7 +1565,9 @@ def moe_a8w4_forward(
     # Row tile from the mean rows per expert: 16 below 4 rows (decode kernel), else 32..128
     # (measured crossover, graph: T=192 169 vs 174 us, T=256 186 vs 177 us).
     rows = router_logits.shape[0] * top_k // router_logits.shape[1]
-    rd, gather_indx, scatter_indx = routing_sigmoid(
+    # pow2_scale: the routing launch also quantizes the activations (few rows per routing program)
+    fuse_quant = pow2_scale and router_logits.shape[0] <= _ROUTING_QUANT_MAX_TOKENS
+    routed = routing_sigmoid(
         router_logits,
         top_k,
         bias=e_score_correction_bias,
@@ -1562,10 +1575,15 @@ def moe_a8w4_forward(
         routed_scaling_factor=routed_scaling_factor,
         block_m=(16 if rows < 4 else max(32, min(triton.next_power_of_2(rows), 128))),
         low_id_ties=True,
+        hidden=hidden_states if fuse_quant else None,
     )
-    xq, xs = downcast_to_mxfp8_rows(
-        hidden_states, torch.float8_e4m3fn, pow2_scale=pow2_scale
-    )
+    rd, gather_indx, scatter_indx = routed[:3]
+    if fuse_quant:
+        xq, xs = routed[3:]
+    else:
+        xq, xs = downcast_to_mxfp8_rows(
+            hidden_states, torch.float8_e4m3fn, pow2_scale=pow2_scale
+        )
     y1, y1s = moe_gemm_a8w4(
         xq,
         weights["w13"],
