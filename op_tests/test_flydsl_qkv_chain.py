@@ -651,7 +651,7 @@ def test_fused_front_is_bitwise_the_unfused_split_chain(m, ks):
 @needs_gfx950
 @pytest.mark.parametrize("m", [1, 8, 16, 17, 31, 32, 33, 48, 63, 64])
 def test_chain_shuffled_activation_is_bitwise_row(m):
-    """``activation_layout="shuffled"`` (the preshuffled operand the pull AR + RMSNorm writes with its shuffled MXFP8
+    """``shuffle=True`` (the preshuffled operand the pull AR + RMSNorm writes with its shuffled MXFP8
     output: ``shuffle_weight(layout=(16, 16))`` codes, ``shuffle_scale_a16w4`` scales, padding rows left as garbage)
     gives the row-major call's bytes: q, index q and the K / V / index-K pages."""
     from aiter.ops.flydsl.kernels.qkv_chain import qkv_chain_insert
@@ -670,7 +670,7 @@ def test_chain_shuffled_activation_is_bitwise_row(m):
     a_sh = shuffle_weight(cp.view(dtypes.fp8), layout=(16, 16))
     s_sh = shuffle_scale_a16w4(sp.view(dtypes.fp8_e8m0), 1, False)
     outs = []
-    for layout, a, s in (("row", codes, sc), ("shuffled", a_sh, s_sh)):
+    for shuffle, a, s in ((False, codes, sc), (True, a_sh, s_sh)):
         chain.kv.zero_()
         chain.ix.zero_()
         chain.q.zero_()
@@ -678,7 +678,7 @@ def test_chain_shuffled_activation_is_bitwise_row(m):
         qkv_chain_insert(
             a, s, wsh, chain_scale, m, qw, kw, iqw, ikw, cs, chain.pos, chain.slot,
             chain.slot, chain.kv, chain.ix, ks, vs, chain.q, chain.iq, eps=1e-6,
-            activation_layout=layout,
+            shuffle=shuffle,
         )  # fmt: skip
         torch.cuda.synchronize()
         outs.append(chain.outputs())

@@ -276,21 +276,20 @@ def _lds_wait(addr, target):
 def compile_qkv_cooperative(
     n_tokens: int,
     lookahead: tuple[int, int] | None = None,
-    a_layout: str = "row",
+    shuffle: bool = False,
 ):
     """The measured 32 / 48 / 64-row GEMM tiles; the tail assigns eight rows per owner.
 
-    ``a_layout="row"``: the activation is the public quantizer's row-major operand: e4m3 codes ``[m, K]`` and row-major
+    ``shuffle=False``: the activation is the public quantizer's row-major operand: e4m3 codes ``[m, K]`` and row-major
     E8M0 scales ``[m, K / 32]``, no padding and no relayout (a lane's 16 B of a 64-K block come from its own row, the
     scale bytes of a row pair are gathered and packed in registers, rows past m read as zero through the buffer bound;
-    scheme of ``mxfp8_gemm_decode_splitk``). ``a_layout="shuffled"``: the preshuffled operand, codes in (16, 16) tiles
+    scheme of ``mxfp8_gemm_decode_splitk``). ``shuffle=True``: the preshuffled operand, codes in (16, 16) tiles
     over 16-row-padded rows (``shuffle_weight(layout=(16, 16))``, a step's two 64-K blocks 1 KB apart) and scales as
     ``shuffle_scale_a16w4`` (one dword per lane and 32-row pair, fed to the MFMA as is), the layout the pull AR + RMSNorm
     writes with its shuffled MXFP8 output. ``lookahead`` = (W steps, A blocks) in flight, default the measured table.
     """
     assert 1 <= n_tokens <= 64
-    assert a_layout in ("row", "shuffled"), a_layout
-    SHUF = a_layout == "shuffled"
+    SHUF = bool(shuffle)
     RT = (n_tokens + 15) // 16
     OWNERS = 2 * RT
     ROWS_PER_OWNER = 8
