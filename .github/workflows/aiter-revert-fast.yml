@@ -20,7 +20,6 @@ on:
         type: choice
         options:
           - linux-aiter-do-mi350x-dpx-1
-          - linux-aiter-oci-mi300x-1
           - linux-aiter-do-mi350x-8
           - linux-aiter-do-mi350x-dpx-8
       test_files:
@@ -72,7 +71,6 @@ jobs:
 
           ALLOWED_RUNNERS = {
               "linux-aiter-do-mi350x-dpx-1",
-              "linux-aiter-oci-mi300x-1",
               "linux-aiter-do-mi350x-8",
               "linux-aiter-do-mi350x-dpx-8",
           }
