@@ -168,7 +168,10 @@ def _split_merge_kernel(
         den += w
     o = tl.where(den[:, None] > 0, acc / den[:, None], 0.0)
     tl.store(
-        out + t.to(tl.int64) * s_out_t + oh[:, None] * s_out_h + od[None, :],
+        out
+        + t.to(tl.int64) * s_out_t
+        + oh[:, None].to(tl.int64) * s_out_h
+        + od[None, :],
         o.to(out.dtype.element_ty),
         mask=mh[:, None],
     )
