@@ -286,9 +286,8 @@ def _tile(
         ph = gl.where(eo < seg, bc * seg + eo, CAP + tb.gather(bc, 0) + eo - seg)
         ph = gl.where(valid, gl.minimum(gl.maximum(ph, 0), CAP + OVF - 1), 0)
         e = gl.atomic_load(cand + ph, mask=valid, sem="relaxed", scope="gpu")
-        e = gl.where(valid, e, 0)
-        x = e.to(gl.uint32).to(gl.float32, bitcast=True)
-        idx = ((e >> 32) & 0xFFFFFF).to(gl.int32)
+        idx = gl.where(valid, gl.minimum(gl.maximum(e, 0), 0xFFFFFF), 0)
+        x = gl.amd.gfx1250.buffer_load(row, idx, mask=valid, other=0.0)
     else:
         x = gl.amd.gfx1250.buffer_load(row, q, mask=valid, other=0.0)
         idx = q
@@ -297,6 +296,7 @@ def _tile(
 
 @gluon.jit
 def _select_cand(
+    row,
     cand,
     n,
     T,
@@ -320,7 +320,7 @@ def _select_cand(
         [N // (32 * gl.num_warps())], [32], [gl.num_warps()], [0]
     )
     q = gl.arange(0, N, layout=LN)
-    x, idx, cv = _tile(True, q, n, cand, cand, tp, tb, seg, CAP, OVF, GMAX)
+    x, idx, cv = _tile(True, q, n, row, cand, tp, tb, seg, CAP, OVF, GMAX)
     kc = _key(x)
     TS, need = _kth(kc, cv, K + 0 * n, T + 1, hist, sm, 3)
     ent = x.to(gl.uint32, bitcast=True).to(gl.int64) | (idx.to(gl.int64) << 32)
@@ -334,6 +334,7 @@ def _topk_decode_kernel(
     out_ptr,
     val_ptr,
     cand_ptr,
+    cand32_ptr,
     tab_ptr,
     ctr_ptr,
     wslot_ptr,
@@ -517,6 +518,8 @@ def _topk_decode_kernel(
                         ctr_ptr + 2 * r, ngt - seg, sem="relaxed", scope="gpu"
                     )
                 cbase = r.to(gl.int64) * (CAP + OVF + ROWS)
+                # a candidate slot: its int32 index (the value is read back from the row)
+                c32 = cand32_ptr + 2 * cbase
                 # device-scope atomics (no L2 writeback), ordered by the store count wait; spare lanes: junk slots
                 tid = gl.arange(0, ROWS, layout=L1)
                 for i0 in range(0, ngt, ROWS):
@@ -526,8 +529,8 @@ def _topk_decode_kernel(
                         (q < ngt) & (base + q - seg < OVF), dq, CAP + OVF + tid
                     )
                     gl.atomic_xchg(
-                        cand_ptr + cbase + dq,
-                        lst.gather(gl.minimum(q, CAP - 1), 0) | (j.to(gl.int64) << 56),
+                        c32 + dq,
+                        (lst.gather(gl.minimum(q, CAP - 1), 0) >> 32).to(gl.int32),
                         sem="relaxed",
                         scope="gpu",
                     )
@@ -553,9 +556,26 @@ def _topk_decode_kernel(
                         [SEGS // ROWS], [32], [W], [0]
                     )
                     ps = gl.arange(0, SEGS, layout=LC2)
-                    # every segment slot, in one round trip with the table
-                    eseg = gl.atomic_load(
-                        cand_ptr + cbase + ps, sem="relaxed", scope="gpu"
+                    # every segment slot, two a load, in one round trip with the table
+                    LP2: gl.constexpr = gl.BlockedLayout(
+                        [SEGS // 2 // ROWS, 2], [32, 1], [W, 1], [1, 0]
+                    )
+                    pp = gl.arange(0, SEGS // 2, layout=gl.SliceLayout(1, LP2))
+                    epair = gl.atomic_load(
+                        cand_ptr + cbase + pp, sem="relaxed", scope="gpu"
+                    )
+                    half = gl.arange(0, 2, layout=gl.SliceLayout(0, LP2))[None, :]
+                    iseg = gl.convert_layout(
+                        gl.reshape(
+                            gl.where(
+                                half == 0,
+                                epair.to(gl.int32)[:, None],
+                                (epair >> 32).to(gl.int32)[:, None],
+                            ),
+                            [SEGS],
+                        ),
+                        LC2,
+                        assert_trivial=True,
                     )
                     jj = gl.arange(0, GMAX, layout=LG)
                     jm = jj < GE
@@ -584,25 +604,30 @@ def _topk_decode_kernel(
                     if (GT >= K) & (gl.max(cgt, axis=0) <= seg):
                         # no overflow: the segments in slot order are the candidates in index order
                         cv = (ps % seg) < tc.gather(gl.minimum(ps // seg, GMAX - 1), 0)
-                        kc = _key(eseg.to(gl.uint32).to(gl.float32, bitcast=True))
+                        ic = gl.where(cv, gl.minimum(gl.maximum(iseg, 0), L - 1), 0)
+                        xc = gl.amd.gfx1250.buffer_load(row, ic, mask=cv, other=0.0)
+                        kc = _key(xc)
                         TS, need = _kth(kc, cv, K + 0 * L, T + 1, hist, sm, 3)
+                        eseg = xc.to(gl.uint32, bitcast=True).to(gl.int64) | (
+                            ic.to(gl.int64) << 32
+                        )
                         _emit(
                             kc, cv, TS, need, eseg, lst, out_row, val_row, sm[1], K, HAS_VALS,
                         )
                     elif (GT >= K) & (GT < CAP // 4):
                         # overflow: the candidates gathered in index order from segments and overflow
                         _select_cand(
-                            cand_ptr + cbase, GT, T, tp, tb, seg, hist, sm, lst,
+                            row, c32, GT, T, tp, tb, seg, hist, sm, lst,
                             out_row, val_row, K, CAP // 4, CAP, OVF, GMAX, HAS_VALS,
                         )
                     elif (GT >= K) & (GT < CAP // 2):
                         _select_cand(
-                            cand_ptr + cbase, GT, T, tp, tb, seg, hist, sm, lst,
+                            row, c32, GT, T, tp, tb, seg, hist, sm, lst,
                             out_row, val_row, K, CAP // 2, CAP, OVF, GMAX, HAS_VALS,
                         )
                     elif (GT >= K) & (GT < CAP):
                         _select_cand(
-                            cand_ptr + cbase, GT, T, tp, tb, seg, hist, sm, lst,
+                            row, c32, GT, T, tp, tb, seg, hist, sm, lst,
                             out_row, val_row, K, CAP, CAP, OVF, GMAX, HAS_VALS,
                         )
                     elif (GT < K) & (GT + EQ >= K):
@@ -625,11 +650,10 @@ def _topk_decode_kernel(
                         ph = gl.where(
                             cv, gl.minimum(gl.maximum(ph, 0), CAP + OVF - 1), 0
                         )
-                        e = gl.atomic_load(
-                            cand_ptr + cbase + ph, sem="relaxed", scope="gpu"
-                        )
-                        v = e.to(gl.uint32).to(gl.float32, bitcast=True)
-                        ix = gl.where(cv, ((e >> 32) & 0xFFFFFF).to(gl.int32), _INT_MAX)
+                        e = gl.atomic_load(c32 + ph, mask=cv, sem="relaxed", scope="gpu")
+                        ixc = gl.where(cv, gl.minimum(gl.maximum(e, 0), L - 1), 0)
+                        v = gl.amd.gfx1250.buffer_load(row, ixc, mask=cv, other=0.0)
+                        ix = gl.where(cv, ixc, _INT_MAX)
                         aidx.store(ix)
                         ti = gl.arange(0, CAP, layout=LC)
                         for b in range(GE):
@@ -708,7 +732,7 @@ def _topk_decode_kernel(
                                             ti,
                                             n_src,
                                             row,
-                                            cand_ptr + cbase,
+                                            c32,
                                             tp,
                                             tb,
                                             seg,
@@ -722,7 +746,7 @@ def _topk_decode_kernel(
                                                 t0 + CAP + ti,
                                                 n_src,
                                                 row,
-                                                cand_ptr + cbase,
+                                                c32,
                                                 tp,
                                                 tb,
                                                 seg,
@@ -779,7 +803,7 @@ def _topk_decode_kernel(
                                     ti,
                                     n_src,
                                     row,
-                                    cand_ptr + cbase,
+                                    c32,
                                     tp,
                                     tb,
                                     seg,
@@ -793,7 +817,7 @@ def _topk_decode_kernel(
                                         t0 + CAP + ti,
                                         n_src,
                                         row,
-                                        cand_ptr + cbase,
+                                        c32,
                                         tp,
                                         tb,
                                         seg,

@@ -6,7 +6,7 @@ import triton
 from aiter.ops.triton._gluon_kernels.gfx1250.topk.topk_decode import _topk_decode_kernel
 
 NUM_WARPS = 16
-CAP = 16384  # candidates a row's last block selects from in LDS
+CAP = 16384  # candidates a row's last block selects from
 OVF = 4 * CAP  # candidates a row stores past the blocks' own segments
 SAMPLES = 8192  # threshold sample of the longest rows (fewer for shorter rows)
 SCUT = (0, 262144, 262144)  # rows up to these lengths sample SAMPLES / 8, / 4, / 2
@@ -14,8 +14,8 @@ SRUN = (1, 1, 1, 1)  # neighbours a sample position takes, per sample tier (runs
 GMAX = 64  # blocks per row
 CH = 8192  # values a block loads at once
 SEGS = CAP // 2  # candidate slots of a row's blocks' own segments
-RADIX_ROWS = 64  # more rows of more than RADIX_WIDTH columns go to the radix kernel
-RADIX_WIDTH = 65536
+# launches the one-block radix kernel is faster on, measured: (rows above, rows up to, width above, width up to)
+RADIX = ((64, 256, 65536, 1 << 30), (256, 1 << 30, 65536, 524288))
 BLOCKS = 192  # blocks of a launch to aim at (rows x blocks per row)
 
 _scratch: dict = {}
@@ -46,8 +46,7 @@ def top_k_per_row_decode_gluon(
     if rows == 0:
         return indices
     if (
-        rows > RADIX_ROWS
-        and width > RADIX_WIDTH
+        any(lo < rows <= hi and wlo < width <= whi for lo, hi, wlo, whi in RADIX)
         and k == 2048
         and indices.shape[1] == k
         and indices.is_contiguous()
@@ -85,6 +84,7 @@ def top_k_per_row_decode_gluon(
         indices,
         values,
         sc[1],
+        sc[1].view(torch.int32),
         sc[2],
         sc[0],
         sc[3],
