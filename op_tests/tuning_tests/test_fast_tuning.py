@@ -161,6 +161,43 @@ class TestMxfp4ActivationPrecision(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GEMM2 a_dtype must be fp8"):
             self.moe.build_staged_candidate_plan(self.row, [candidate])
 
+    def test_screening_uses_selected_epilogue_but_logical_activation_betas(self):
+        import torch
+
+        from aiter.ops.flydsl import mxfp4_gemm1_kernels as g1
+
+        name = "flydsl_mxmoe_g1_a8w4_64x256x256_fp8out_situv2_xcd2"
+        cfg = self.moe._parse_mxfp4_g1_kname(name)
+        buf = torch.empty(1, 1, dtype=torch.uint8, device="cpu")
+        data = {"input": buf, "w1_a16": buf, "w2_a16": buf, "w1s_a16": buf}
+        with (
+            mock.patch.object(self.moe, "_parse_mxfp4_g1_kname", return_value=cfg),
+            mock.patch.object(
+                self.tuner.__class__,
+                "_prequant",
+                return_value=(buf.view(self.moe.dtypes.fp8), buf),
+            ),
+            mock.patch.object(
+                self.moe, "_mxfp4_a4w4_stage1_fw", return_value=(buf, buf)
+            ),
+            mock.patch.object(g1, "flydsl_mxfp4_gemm1") as timed,
+        ):
+            for epilogue in ("situv2", "situv2_fp32q"):
+                if epilogue != "situv2":
+                    cfg["gemm1_epilogue"] = epilogue
+                launch, tensors, _, _ = self.tuner._prepare_gemm1_screening(
+                    data, (buf,) * 7, name, 2
+                )
+                launch(*tensors)
+                self.assertEqual(timed.call_args.kwargs["act"], epilogue)
+                self.assertEqual(
+                    timed.call_args.kwargs["situ_beta"], self.moe.DEFAULT_SITUV2_BETA
+                )
+                self.assertEqual(
+                    timed.call_args.kwargs["situ_linear_beta"],
+                    self.moe.DEFAULT_SITUV2_LINEAR_BETA,
+                )
+
     def test_ep_drops_scatter_and_partial_dispatch_buffers(self):
         from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 
