@@ -53,6 +53,8 @@ def _ref_markers(ql, kl, hq, hkv):
 
 def _run(case, ql, kl, policy, monkeypatch):
     monkeypatch.setattr(K, "_SPLIT_POLICY", policy)
+    # Keep tile coverage on cases the grid-fill gate would route to host: the grid-fill gate is tested separately.
+    monkeypatch.setattr(K, "_SPLIT_TILE_MAX_WGS", 1 << 30)
     seen = {}
 
     def _spy(*a, **kw):
@@ -93,3 +95,29 @@ def test_ua_split_tile_markers(hq, hkv, ql, kl, monkeypatch):
     host, _ = _run(case, ql, kl, "host", monkeypatch)
     # Different split boundaries round the bf16 partials differently; 2e-2 saw one 0.029 outlier in 2M.
     torch.testing.assert_close(out.float(), host.float(), atol=5e-2, rtol=5e-2)
+
+
+def _split_tile_routed(ql, kl, hq, hkv, monkeypatch, max_wgs):
+    monkeypatch.setattr(K, "_SPLIT_POLICY", "tile")
+    monkeypatch.setattr(K, "_SPLIT_TILE_MAX_WGS", max_wgs)
+    seen = {}
+
+    def _spy(*a, **kw):
+        seen["split_tile"] = kw.get("split_tile")
+        return _GET_KERNEL(*a, **kw)
+
+    monkeypatch.setattr(K, "_get_kernel", _spy)
+    case = B.make_case(ql, kl, hq, hkv, D, 16)
+    B.call_ua(case, "flydsl", ql, kl, SCALE)
+    torch.cuda.synchronize()
+    return seen["split_tile"]
+
+
+def test_ua_split_tile_grid_fill_gate(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("needs GPU")
+    ql, kl = [256, 8192], [70256, 10192]
+    num_wgs = 1 * -(-sum(ql) // (128 // 8))
+    # Grid at or below the threshold takes tile; a grid above it runs the host (single-pass or host-split) policy.
+    assert _split_tile_routed(ql, kl, 8, 1, monkeypatch, num_wgs) is not None
+    assert _split_tile_routed(ql, kl, 8, 1, monkeypatch, num_wgs - 1) is None

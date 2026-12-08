@@ -259,6 +259,13 @@ if _SPLIT_POLICY not in ("host", "tile"):
     raise ValueError(
         f"AITER_UA_SPLIT_POLICY must be host or tile, got {_SPLIT_POLICY!r}"
     )
+# AITER_UA_SPLIT_TILE_MAX_WGS: tile policy engages only when the host grid has at most this many WGs; default
+# 2 x num_cu (None). A full grid gains nothing from splitting and pays for the combine launch.
+_SPLIT_TILE_MAX_WGS = (
+    int(os.environ["AITER_UA_SPLIT_TILE_MAX_WGS"])
+    if "AITER_UA_SPLIT_TILE_MAX_WGS" in os.environ
+    else None
+)
 _SPLIT_TILE_PARAMS = (
     _SPLIT_TILE_F,
     _SPLIT_TILE_TMIN,
@@ -1067,7 +1074,17 @@ def flydsl_unified_attention(
             splits = _cap_splits_for_workspace(
                 splits, int(q.shape[0]), num_query_heads, head_size
             )
-            split_tile = _SPLIT_POLICY == "tile" and bool(causal) and num_seqs > 1
+            tile_max_wgs = (
+                2 * _num_cu(q.device)
+                if _SPLIT_TILE_MAX_WGS is None
+                else _SPLIT_TILE_MAX_WGS
+            )
+            split_tile = (
+                _SPLIT_POLICY == "tile"
+                and bool(causal)
+                and num_seqs > 1
+                and num_wgs <= tile_max_wgs
+            )
             if split_tile:
                 # Each tile picks its own s on device; grid y bounds them all (kv_splits_rt = S_cap).
                 splits = _cap_splits_for_workspace(
