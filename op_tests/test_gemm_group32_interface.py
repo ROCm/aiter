@@ -989,7 +989,8 @@ def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
 
 
 def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch):
-    """Off bf16, or with a pair of other sizes, the flag is refused."""
+    """Off bf16, with a pair of other sizes, or a scale on another device than
+    XQ, the flag is refused."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
 
     row = _8wave_query_row("8wave")
@@ -1005,6 +1006,12 @@ def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch
         gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
             x, w, xs[:-32], ws, scales_preshuffled=True
         )
+    # A scale on another device than XQ: the check itself, since a meta input
+    # would send the custom op to its fake.
+    assert gemm_op_a8w8._preshuffled_group32(x, w, xs, ws)
+    assert not gemm_op_a8w8._preshuffled_group32(
+        x, w, xs, torch.empty_like(ws, device="meta")
+    )
     with pytest.raises(ValueError, match="takes a 1-D 1x32 e8m0 pair"):
         gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
             x, w, xs.view(-1, 16), ws.view(-1, 16), scales_preshuffled=True

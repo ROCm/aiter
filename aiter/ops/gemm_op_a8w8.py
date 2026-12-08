@@ -1726,11 +1726,13 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
 
 
 def _preshuffled_group32(XQ, WQ, x_scale, w_scale) -> bool:
-    """Whether the scales are a pre-shuffled 1x32 E8M0 pair: 1-D (typed or
-    uint8), ``aiter.ops.shuffle.shuffle_scale``'s layout over rows padded to
-    256."""
+    """Whether the scales are a pre-shuffled 1x32 E8M0 pair on ``XQ``'s device:
+    1-D (typed or uint8), ``aiter.ops.shuffle.shuffle_scale``'s layout over rows
+    padded to 256. The 8-wave kernel takes their raw pointers, so a pair left
+    on another device is refused here rather than read by the GPU."""
     if not (
-        XQ.ndim == WQ.ndim == 2
+        x_scale.device == w_scale.device == XQ.device
+        and XQ.ndim == WQ.ndim == 2
         and x_scale.ndim == w_scale.ndim == 1
         and x_scale.dtype in (dtypes.fp8_e8m0, torch.uint8)
         and w_scale.dtype in (dtypes.fp8_e8m0, torch.uint8)
@@ -1751,9 +1753,10 @@ def _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, Y):
     if not _preshuffled_group32(XQ, WQ, x_scale, w_scale):
         raise ValueError(
             "scales_preshuffled=True takes a 1-D 1x32 e8m0 pair in "
-            "aiter.ops.shuffle.shuffle_scale's layout (rows padded to 256), got "
-            f"x_scale {tuple(x_scale.shape)} {x_scale.dtype}, w_scale "
-            f"{tuple(w_scale.shape)} {w_scale.dtype} for M={m} N={n} K={k}"
+            "aiter.ops.shuffle.shuffle_scale's layout (rows padded to 256) on "
+            f"XQ's device {XQ.device}, got x_scale {tuple(x_scale.shape)} "
+            f"{x_scale.dtype} on {x_scale.device}, w_scale {tuple(w_scale.shape)} "
+            f"{w_scale.dtype} on {w_scale.device} for M={m} N={n} K={k}"
         )
     kernel = mxscale_bpreshuffle_8wave_kernel(m, n, k)
     if kernel is None or Y.dtype != dtypes.bf16:
