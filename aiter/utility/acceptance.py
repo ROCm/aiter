@@ -21,8 +21,27 @@ The terms of the bound:
 * ``u_out`` is the largest relative half ulp of the output dtype. ``U_OUT``
   holds it per dtype. It is ``2**-(mantissa bits + 1)``.
 * ``acc`` is the accumulation error of the recipe. The caller passes it as a
-  relative number. ``accumulation_error`` builds it from the accumulation depth.
+  relative number. ``accumulation_error`` builds it from three plain values:
+  the accumulation depth, ``bf16_roundings`` and ``acc_floor``.
 * The last term is a floor. It keeps the bound above zero for a zero ref.
+
+The helper does not know any kernel. The kernel, or the code that picks the
+kernel, declares ``bf16_roundings`` and ``acc_floor`` and the tuner passes them
+in. A declaration names the evidence for its value. Fail loudly on a kernel
+that has no measured value. Do not pass a guess.
+
+Where each term comes from:
+
+* ``u_out*|ref|``: theory. It is the half ulp of the output rounding.
+* ``depth * 2**-24 * mag``: theory. It is the worst-case error of an fp32
+  accumulator.
+* ``bf16_roundings * 2**-8 * mag``: theory for the count, from the kernel
+  source. Each rounding of a partial sum to bf16 costs at most ``2**-8`` of the
+  partial. The absolute partials sum to at most ``mag``, so the cost of all
+  partials together is one rounding.
+* ``acc_floor * mag``: fitted. It is the error of a multiply-accumulate unit
+  that is worse than fp32. It has a measured value and a safety margin.
+* ``2**-24 * max|ref|``: theory. It keeps the bound above zero.
 
 A candidate is accepted when all three checks hold:
 
@@ -93,10 +112,22 @@ def u_out_for(dtype) -> float:
     return U_OUT[dtype]
 
 
-def accumulation_error(depth: int, bf16_roundings: int = 0) -> float:
-    """Relative accumulation error: depth * 2**-24 for the fp32 accumulator,
-    plus 2**-8 for each rounding of a partial or a sum to bf16."""
-    return depth * _ACC_FP32_ULP + bf16_roundings * _ACC_BF16_ULP
+def accumulation_error(
+    depth: int, bf16_roundings: int = 0, acc_floor: float = 0.0
+) -> float:
+    """Relative accumulation error of a recipe.
+
+    ``depth * 2**-24`` is the fp32 accumulator. ``bf16_roundings`` counts the
+    extra roundings of a partial or a sum to bf16, each ``2**-8``. ``acc_floor``
+    is a fitted relative error of the multiply-accumulate unit. The kernel
+    declares the last two. Negative values raise ``ValueError``.
+    """
+    if depth < 0 or bf16_roundings < 0 or acc_floor < 0:
+        raise ValueError(
+            f"negative term: depth={depth}, bf16_roundings={bf16_roundings}, "
+            f"acc_floor={acc_floor}"
+        )
+    return depth * _ACC_FP32_ULP + bf16_roundings * _ACC_BF16_ULP + acc_floor
 
 
 def element_bound(ref, mag, u_out: float, acc: float):
