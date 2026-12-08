@@ -174,6 +174,7 @@ class _Fake(legacy.MegaMoEV2):
         self.model_dim, self.inter_dim, self.topk = model, INTER, topk
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         self._s1_fixed_slot = plan.fixed_slot_dispatch
+        self.post_gemm2_rmsnorm, self.w1_gate_up_separated = False, False
         self._small_m_runtimes = [
             _Small(self.log, m, ready) for m in plan.small_m_mtprs
         ]
@@ -211,7 +212,9 @@ class _Fake(legacy.MegaMoEV2):
              prepared)
         )  # fmt: skip
 
-    def _run_stage2(self, run_tokens, stream, slice_output, config, combine_ids=None):
+    def _run_stage2(
+        self, run_tokens, stream, slice_output, config, combine_ids=None, post_norm=None
+    ):
         self.log.append(
             ("stage2", run_tokens, _value(stream), slice_output, config,
              _value(combine_ids))
@@ -458,6 +461,19 @@ def test_off_gfx950_stays_legacy(streams, monkeypatch):
     with moev2_mode(path.NAME), mock.patch.object(path, "run", runs.append):
         mega.forward(x, wts, ids)
     assert runs == [] and mega.log[-1][0] == "stage2"
+
+
+def test_post_norm_stays_legacy(streams):
+    """The path has no post-GEMM2 RMSNorm: a norm instance runs legacy."""
+    x, wts, ids = _inputs(3)
+    mega = INSTANCES["fixed"]()
+    mega.post_gemm2_rmsnorm, mega._unit_wts = True, torch.ones(mega.mtpr, TOPK)
+    streams.log = mega.log
+    weight = torch.ones(MODEL, dtype=torch.bfloat16)
+    with moev2_mode(path.NAME), mock.patch.object(paths, "route_to_v2") as route:
+        mega.forward(x, wts, ids, post_gemm2_rms_weight=weight)
+    route.assert_not_called()
+    assert mega.log[-1][0] == "stage2"
 
 
 def test_hook_passes_every_argument(streams):

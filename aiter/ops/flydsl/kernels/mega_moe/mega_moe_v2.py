@@ -1341,7 +1341,8 @@ class MegaMoEV2:
         route, capacity = route
         if route == ROUTE_LARGE_M:
             return self._large_m.forward(
-                x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens, post_norm=post_norm,
+                x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens,
+                **self._large_m_norm(post_norm),
             )
         if route == ROUTE_SMALL_M:
             return self._small_m_runtime(capacity).forward(
@@ -1426,7 +1427,7 @@ class MegaMoEV2:
                 stream=stream,
                 slice_output=slice_output,
                 max_tokens=max_tokens,
-                post_norm=post_norm,
+                **self._large_m_norm(post_norm),
             )
         wts, norm = self._staged_post_norm(wts, run_tokens, post_norm)
         launch_stream = torch_stream(stream)
@@ -1445,7 +1446,8 @@ class MegaMoEV2:
         self, prequant, x, scales, wts, topk_ids, stream, slice_output, mask_invalid_slots, max_tokens, shared_in,
     ):
         """The output of the moev2 path that claims this call, or None to run here."""
-        if not moev2_paths.any_active("mega_v2"):
+        # The moev2 path has no post-GEMM2 RMSNorm.
+        if self.post_gemm2_rmsnorm or not moev2_paths.any_active("mega_v2"):
             return None
         call = {
             "mega": self,
@@ -1486,6 +1488,12 @@ class MegaMoEV2:
         if not eps > 0:
             raise ValueError("post_gemm2_rms_eps must be positive")
         return weight, eps
+
+    @staticmethod
+    def _large_m_norm(post_norm):
+        """The large-input route's ``post_norm`` keyword: none without the norm, the call the moev2
+        mega_moe_v2 path makes (tests/moe_dispatch/mega_moe_v2_differential.py compares the two)."""
+        return {} if post_norm is None else {"post_norm": post_norm}
 
     def _staged_post_norm(self, wts, run_tokens, post_norm):
         """(dispatch weights, combine post_norm) of a staged call: under the norm the routes go out
