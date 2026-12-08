@@ -221,6 +221,48 @@ def test_pa_decode_plan(
             )
 
 
+@pytest.mark.parametrize("module", ["pa_decode_plan", "pa_decode_m31_plan"])
+@pytest.mark.parametrize("batch,heads", [(64, 4), (4096, 4), (65536, 1)])
+def test_pa_decode_plan_refresh_follows_reduce_info(
+    device, monkeypatch, module, batch, heads
+):
+    """The refresh fast path launches what the full path would. A plan with the
+    id and ``work_info`` of an earlier one but another ``reduce_info`` (a plan
+    freed and a new one made, the allocator moving only ``reduce_info``) must
+    write its own ``reduce_info``, not the earlier plan's. Emulated without
+    freeing: the plan's ``reduce_info`` swapped for a sentinel-filled buffer,
+    the old one kept alive and checked untouched."""
+    import importlib
+
+    if module == "pa_decode_m31_plan" and get_gfx_runtime() != "gfx1250":
+        pytest.skip("the MiniMax-M3.1 paged decode module is gfx1250's")
+    planner = importlib.import_module(f"aiter.ops.flydsl.kernels.{module}")
+    plan_fn = getattr(
+        planner,
+        "plan_pa_decode_m31" if module.endswith("m31_plan") else "plan_pa_decode",
+    )
+    monkeypatch.setattr(planner, "FAST_REFRESH", True)
+    monkeypatch.setattr(planner, "_FAST_REFRESH", {})
+    gen = torch.Generator(device="cpu").manual_seed(batch + heads)
+    lengths = torch.randint(1, 300_000, (batch,), generator=gen, dtype=torch.int32)
+    context = lengths.to(device)
+    cap = {"max_batch_size": batch} if batch > planner.DEFAULT_MAX_BATCH_SIZE else {}
+    plan = plan_fn(context, heads, **cap)
+    plan_fn(context, heads, plan=plan)  # a refresh: fills the fast-path entry
+    old_reduce = plan.reduce_info
+    old_copy = old_reduce.clone()
+    # same id, same work_info address, another reduce_info
+    object.__setattr__(plan, "reduce_info", torch.full_like(old_reduce, -7))
+    context.copy_(torch.randint(1, 300_000, (batch,), generator=gen, dtype=torch.int32))
+    plan_fn(context, heads, plan=plan)
+    fresh = plan_fn(context.clone(), heads, max_partitions=plan.max_partitions, **cap)
+    torch.cuda.synchronize()
+    assert torch.equal(plan.reduce_info, fresh.reduce_info)
+    tasks = int(fresh.reduce_info[:, 1].sum())
+    assert torch.equal(plan.work_info[:tasks], fresh.work_info[:tasks])
+    assert torch.equal(old_reduce, old_copy)
+
+
 @pytest.mark.parametrize(
     "head_size,dtype,with_sinks",
     [

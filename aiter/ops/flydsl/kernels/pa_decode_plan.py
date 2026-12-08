@@ -403,9 +403,14 @@ def plan_pa_decode(
             plan, context_lengths, num_kv_heads, sliding_window, query_length
         )
         hit = _FAST_REFRESH.get(fast_key)
-        if hit is not None and context_lengths.device.index == torch.cuda.current_device():
+        if (
+            hit is not None
+            and context_lengths.device.index == torch.cuda.current_device()
+        ):
             launch, args = hit
-            _run_compiled(launch, *args, torch.cuda.current_stream(context_lengths.device))
+            _run_compiled(
+                launch, *args, torch.cuda.current_stream(context_lengths.device)
+            )
             return plan
     if not isinstance(sliding_window, int):
         raise TypeError("sliding_window must be an int")
@@ -529,7 +534,9 @@ def plan_pa_decode(
     return plan
 
 
-def _fast_refresh_key(plan, context_lengths, num_kv_heads, sliding_window, query_length):
+def _fast_refresh_key(
+    plan, context_lengths, num_kv_heads, sliding_window, query_length
+):
     """The refresh fast path's key: every value the cached planner and its
     arguments were derived from, so a hit launches exactly what the full path
     would. Not the plan's ``id()``: a plan freed at the end of a step and a new
