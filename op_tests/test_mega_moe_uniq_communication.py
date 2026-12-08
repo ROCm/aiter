@@ -10,6 +10,7 @@ consume remote partials, exposing stale data or an omitted ready acquisition.
 
 import argparse
 import itertools
+import os
 import time
 
 import pandas as pd
@@ -293,6 +294,11 @@ def test_scatter(context, routing):
 def main():
     if get_gfx_runtime() != "gfx1250":
         aiter.logger.warning("unique-comm scatter requires gfx1250; skipping")
+        return
+    if os.environ.get("WORLD_SIZE") != "4":
+        aiter.logger.warning(
+            "unique-comm scatter requires torchrun --nproc_per_node=4; skipping"
+        )
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
