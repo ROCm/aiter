@@ -660,6 +660,29 @@ def test_spread_dispatch(S, H, batch, max_block, spread):
     assert kernel.work_map_capacity(batch, max_block, S, H) >= rows
 
 
+@pytest.mark.parametrize(
+    "batch, max_block, S, H, q_fp8, nvfp4, cp_world, scan",
+    [
+        (4, 8192, 8, 1, True, "e4m3", 1, True),  # served MiniMax-M3 TP4 decode
+        (2, 8192, 8, 1, True, "e4m3", 1, True),
+        (16, 16384, 4, 4, True, "e4m3", 1, True),
+        (1, 8192, 8, 1, True, "e4m3", 1, False),  # one request
+        (17, 8192, 8, 1, True, "e4m3", 1, False),
+        (4, 4096, 8, 1, True, "e4m3", 1, False),  # bound below SCAN_MIN_BLOCKS
+        (4, 8192, 8, 4, True, "e4m3", 1, False),  # two feature tiles
+        (4, 8192, 8, 1, False, "e4m3", 1, False),  # bf16 Q
+        (4, 8192, 8, 1, True, "exact", 1, False),
+        (4, 8192, 8, 1, True, None, 1, False),  # MXFP4
+        (4, 8192, 8, 1, True, "e4m3", 4, False),  # CP shard
+    ],
+)
+def test_scan_dispatch(
+    monkeypatch, batch, max_block, S, H, q_fp8, nvfp4, cp_world, scan
+):
+    monkeypatch.setattr(kernel, "_SCAN_ON", True)
+    assert kernel._scan_eligible(batch, max_block, S, H, q_fp8, nvfp4, cp_world) == scan
+
+
 @requires_gfx950
 def test_spread_declines_unpackable_bounds():
     """A spread row packs the first page in 16 bits and the page count in the
@@ -2664,6 +2687,88 @@ def check_nvfp4_bit_exact(S, H, lens, qdt, k_round):
     assert not torch.equal(got[live], other[live]), "data does not separate the modes"
 
 
+def check_nvfp4_scan_matches_work_map(S, H, lens, seed=0):
+    """The small-batch scan scorer (`SCAN_MAX_BATCH`) equals the work-map kernel bit for
+    bit on general (not exact-sum) data, on every live block, and writes nothing past a
+    request's blocks."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    B = len(lens)
+    seq = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    mb = max(1, max((L + P - 1) // P for L in lens)) + 3  # slack columns stay unwritten
+    pages = B * mb
+    qb = torch.randint(0, 256, (B * S, H, D), device="cuda", generator=g)
+    q8 = (
+        torch.where((qb & 0x7F) == 0x7F, qb & 0xF0, qb).to(torch.uint8).view(dtypes.fp8)
+    )
+    data = torch.randint(0, 256, (pages, P, 64), device="cuda", generator=g)
+    # every non-NaN e4m3 scale byte, the sign bit included (it is not read)
+    sb = torch.randint(0, 256, (pages, P, 8), device="cuda", generator=g)
+    sb = torch.where((sb & 0x7F) == 0x7F, sb & 0xF0, sb)
+    bt = torch.randperm(pages, device="cuda", dtype=torch.int32, generator=g).view(
+        B, mb
+    )
+    data, sb = data.to(torch.uint8), sb.to(torch.uint8)
+    keep = (kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS)
+    scan_on, kernel._SCAN_ON = kernel._SCAN_ON, True  # whatever the environment says
+    outs = []
+    try:
+        # first the work map (no batch qualifies), then the scan at any bound
+        for limits in ((1, 0, 0), (1, B, 0)):
+            kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS = (
+                limits
+            )
+            out = kernel.alloc_score(B, S, H, mb, q8.device).fill_(float("nan"))
+            outs.append(run_nvfp4(q8, data, sb, bt, seq, S, H, mb, "e4m3", out=out))
+    finally:
+        kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS = keep
+        kernel._SCAN_ON = scan_on
+    ref, got = outs
+    nb = (seq.clamp(min=0) + P - 1) // P
+    live = torch.arange(mb, device="cuda")[None, :] < nb.repeat_interleave(S)[:, None]
+    live = live[None].expand(H, -1, -1)
+    bad = int((got.view(torch.int32)[live] != ref.view(torch.int32)[live]).sum())
+    assert bad == 0, f"scan differs from the work map on {bad}/{int(live.sum())} slots"
+    assert bool(torch.isnan(got[~live]).all()), "scan wrote past a request's blocks"
+
+
+def check_nvfp4_scan_in_graph():
+    """The scan scorer in a replayed CUDA graph equals the eager work-map kernel bit
+    for bit; a capture that finds the scale table not built yet takes the work-map
+    kernel (same scores) instead of failing."""
+    from aiter.ops.flydsl.kernels import minimax_m3_index_score_scan as scan
+
+    q8, data, scale, _, _, bt, seq, mb = exact_sum_case(4, 8, 1, [9000, 129, 4096, 1])
+    keep = (kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS)
+    scan_on, kernel._SCAN_ON = kernel._SCAN_ON, True  # whatever the environment says
+    table = scan._TABLE.pop(q8.device, None)
+    try:
+        kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS = 1, 0, 0
+        ref = kernel.alloc_score(4, 8, 1, mb, q8.device).fill_(float("nan"))
+        run_nvfp4(q8, data, scale, bt, seq, 8, 1, mb, "e4m3", out=ref)
+        kernel.SCAN_MAX_BATCH = 4
+        for built in (False, True):
+            if built:
+                run_nvfp4(
+                    q8, data, scale, bt, seq, 8, 1, mb, "e4m3"
+                )  # eager: builds it
+            assert (q8.device in scan._TABLE) == built
+            out = kernel.alloc_score(4, 8, 1, mb, q8.device).fill_(float("nan"))
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    run_nvfp4(q8, data, scale, bt, seq, 8, 1, mb, "e4m3", out=out)
+            graph.replay()
+            torch.cuda.synchronize()
+            live = ~torch.isnan(ref)
+            assert torch.equal(out[live], ref[live]), f"graph (table built: {built})"
+    finally:
+        kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS = keep
+        kernel._SCAN_ON = scan_on
+        if table is not None:
+            scan._TABLE.setdefault(q8.device, table)
+
+
 def check_nvfp4_cp_shards_match_unsharded(S, H, lens, qdt, k_round, tied):
     """cp_world=4: rank r's shard scores (its blocks b % 4 == r, at local column b // 4)
     equal the cp_world=1 scores bit for bit on every block it owns, and it scores exactly
@@ -2953,9 +3058,29 @@ def build_nvfp4_checks():
         checks.append(
             (name, check_nvfp4_cp_shards_match_unsharded, (S, H, lens, qdt, r, tied))
         )
+    for S, H, lens in [
+        (8, 1, [140000]),
+        (8, 1, [100000, 3000]),
+        (8, 1, [240000, 129, 0, 70000]),
+        *[
+            (8, 1, tail_lengths(8)[i : i + 16])
+            for i in range(0, len(tail_lengths(8)), 16)
+        ],
+        *[
+            (1, 1, tail_lengths(1)[i : i + 16])
+            for i in range(0, len(tail_lengths(1)), 16)
+        ],
+        (4, 1, [9000, 1, 4096]),
+        (1, 1, [130, 4096]),
+        (2, 8, [20000, 1000]),
+        (4, 4, [5000, 300, 129, 8]),
+    ]:
+        name = f"scan_matches_work_map_S{S}H{H}_{'_'.join(map(str, lens[:4]))}_n{len(lens)}"
+        checks.append((name, check_nvfp4_scan_matches_work_map, (S, H, lens)))
     for r in K_ROUNDS:
         checks.append((f"tuned_geometry_map_{r}", check_nvfp4_tuned_geometry_map, (r,)))
     for fn in (
+        check_nvfp4_scan_in_graph,
         check_nvfp4_split_and_single_region_views_agree_bitwise,
         check_nvfp4_repeat_launches_are_bitwise_identical,
         check_nvfp4_default_k_round_is_e4m3,
