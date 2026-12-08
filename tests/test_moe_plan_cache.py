@@ -123,6 +123,7 @@ class Tensor:
 def _load_host_functions(scope, tree=TREE):
     names = {
         "_MoePlan",
+        "_resolve_quant_dtypes",
         "_prepare_moe_input",
         "_check_moe_plan",
         "_check_moe_plan_route",
