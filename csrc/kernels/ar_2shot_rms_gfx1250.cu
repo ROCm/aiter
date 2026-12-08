@@ -71,14 +71,28 @@ struct __align__(16) Peers
 using u32x4      = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
 using u32x4_gptr = __attribute__((address_space(1))) u32x4*;
 
+#if defined(__gfx1250__) || defined(__gfx1250_strict__)
+// System-scope 16 B store / load. Upstream LLVM has only the av builtins (a
+// memory-scope argument); ROCm's compiler also has the global pair, which it
+// plans to remove (ROCm/llvm-project#4184). Same instructions either way. Only
+// the gfx1250 kernel uses them, so no other pass parses them.
 __device__ __forceinline__ void st_sys(void* p, u32x4 v)
 {
+#if __has_builtin(__builtin_amdgcn_av_store_b128)
+    __builtin_amdgcn_av_store_b128((u32x4_gptr)p, v, __MEMORY_SCOPE_SYSTEM);
+#else
     __builtin_amdgcn_global_store_b128((u32x4_gptr)p, v, "");
+#endif
 }
 __device__ __forceinline__ u32x4 ld_sys(const void* p)
 {
+#if __has_builtin(__builtin_amdgcn_av_load_b128)
+    return __builtin_amdgcn_av_load_b128((u32x4_gptr)p, __MEMORY_SCOPE_SYSTEM);
+#else
     return __builtin_amdgcn_global_load_b128((u32x4_gptr)p, "");
+#endif
 }
+#endif // defined(__gfx1250__) || defined(__gfx1250_strict__)
 // gfx1250 asynchronous global -> LDS copy, 16 B a lane (counted by ASYNCcnt; SYS: system scope)
 typedef int i32x4v __attribute__((vector_size(16)));
 template <bool SYS>
