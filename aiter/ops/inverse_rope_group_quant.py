@@ -67,7 +67,7 @@ def _flydsl_kernel(*args):
             flydsl_inverse_rope_group_quant,
             flydsl_inverse_rope_group_quant_supported,
         )
-    except ImportError:  # no (or too old a) FlyDSL
+    except ImportError:  # no FlyDSL, or one below aiter's floor
         return None
     if not flydsl_inverse_rope_group_quant_supported(*args):
         return None

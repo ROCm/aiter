@@ -37,8 +37,10 @@ from flydsl.expr.typing import T
 
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
 from . import buffer_ops
+from .quant_utils import emit_mx_e8m0_scale
 from .tensor_shim import _run_compiled
 
 HEAD_DIM = 512
@@ -52,7 +54,6 @@ THREADS = 256
 LANES_PER_HEAD = HEAD_DIM // VEC
 ROPE_LANE0 = ROPE_START // VEC
 AMAX_FLOOR = 1e-10
-INV_E4M3_MAX = 1.0 / 448.0
 
 
 def _quad_swap(x):
@@ -67,13 +68,6 @@ def _quad_swap(x):
         True,
     )
     return fx.Int32(peer).bitcast(fx.Float32)
-
-
-def _e8m0_round_up(amax):
-    """Biased e8m0 exponent of ceil_pow2(amax / 448), as aiter's RoundUp."""
-    bits = (amax * fx.Float32(INV_E4M3_MAX)).bitcast(fx.Int32)
-    e = ((bits & 0x7FFFFFFF) + 0x7FFFFF) >> 23
-    return fx.min(e, fx.Int32(0xFF))
 
 
 def _quant_words(vals, scale):
@@ -200,7 +194,11 @@ def _build(heads: int, cos_f32: bool):
         for v in vals:
             amax = fx.maxnumf(amax, fx.absf(v))
         amax = fx.maxnumf(amax, _quad_swap(amax))
-        e8 = _e8m0_round_up(amax)
+        e8 = fx.Int32(
+            emit_mx_e8m0_scale(
+                amax, mode=MxScaleRoundModeInt.RoundUp, dtype=MxDtypeInt.FP8_E4M3
+            )
+        )
         scale = (e8 << 23).bitcast(fx.Float32)
         # One scale byte per group, from its even lane.
         buffer_ops.buffer_store(
@@ -263,7 +261,7 @@ def flydsl_inverse_rope_group_quant_supported(
         return False
     if sin_cache.dtype != cos_cache.dtype or cos_cache.dim() != 2:
         return False
-    if cos_cache.shape != (cos_cache.shape[0], ROPE_DIM // 2):
+    if cos_cache.shape[1] != ROPE_DIM // 2:
         return False
     if sin_cache.shape != cos_cache.shape or cos_cache.shape[0] == 0:
         return False
@@ -288,6 +286,9 @@ def flydsl_inverse_rope_group_quant_supported(
     return o.is_cuda and get_gfx_runtime() == "gfx950"
 
 
+# Dynamo must not trace into the launcher: a compiled caller passing its own
+# output buffers reaches here outside the routed custom op.
+@torch.compiler.disable
 def flydsl_inverse_rope_group_quant(
     o: torch.Tensor,
     positions: torch.Tensor,
