@@ -3011,8 +3011,8 @@ struct LamportArRms
     }
 
     // Lamport all-reduce + AttnRes (see lamport_ar_attn_res_gfx1250): a block a
-    // row of packs_per_thread packs a thread in row mode (1 or 2); 0 picks split
-    // mode for small calls, else row mode of 1 pack up to 64 rows, then 2
+    // row of packs_per_thread packs a thread (1 or 2); 0 picks split mode for
+    // small calls, else row mode of 1 pack up to 64 rows, then 2
     template <typename T, typename OutT>
     void run_attn_res(hipStream_t stream,
                       const T* input,
@@ -3053,10 +3053,13 @@ struct LamportArRms
         if(packs == 0)
             return;
         // split (sender blocks, then a row block of one pack a thread) while the
-        // call is small, as the AR + RMSNorm: TP4 up to 64 rows, else 32K packs
-        const bool split = world_size >= 4 ? rows <= 64 : packs <= 32768;
-        const int pk     = packs_per_thread > 0 ? packs_per_thread : (rows <= 64 ? 1 : 2);
-        int send_packs = std::min(256, row_packs);
+        // call is small: TP4 up to 128 rows, else 32K packs. Sender blocks grow
+        // with the rows, as one CU runs one block (MI455X TP4, 7168 nb8: 64 rows
+        // 12.8 -> 10.2 us at 448 packs, 128 rows 16.3 -> 14.1 us at 896)
+        const bool split = world_size >= 4 ? rows <= 128 : packs <= 32768;
+        const int pk =
+            packs_per_thread > 0 ? packs_per_thread : (split || rows <= 64 ? 1 : 2);
+        int send_packs = std::min(rows <= 32 ? 256 : rows <= 64 ? 512 : 1024, row_packs / pk);
         while(row_packs % send_packs != 0)
             send_packs -= kLamportWave;
         const int senders = split ? (int)(packs / send_packs) : 0;

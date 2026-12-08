@@ -137,10 +137,16 @@ def test_case(ca, tp, rank, T, name, timing):
     assert ca.should_lamport_ar_attn_res(x, case[1])
     p_ref, b_ref = prefix.clone(), blocks.clone()
     ref, d_ref = unfused(lambda: ca.custom_all_reduce(x), p_ref, b_ref, w, case)
-    p_got, b_got = prefix.clone(), blocks.clone()
-    got, d_got = fused(ca, x, p_got, b_got, w, case, ar_out=torch.empty_like(x))
+    # ar_out filled with NaN, then a finite value: same bits, all finite
+    runs = []
+    for fill in (float("nan"), 0.5):
+        p_got, b_got = prefix.clone(), blocks.clone()
+        got, d_got = fused(ca, x, p_got, b_got, w, case, ar_out=torch.full_like(x, fill))
+        runs.append((got if case[3] is None else got[0], d_got))
     ref_o, got_o = (ref, got) if case[3] is None else (ref[0], got[0])
     row = {"case": name, "T": T}
+    row["refill bitdiff"] = bits_off(runs[0][0], got_o) + bits_off(runs[0][1], d_got)
+    row["refill bitdiff"] += int((~got_o.float().isfinite()).sum().item())
     row["ar/prefix/block bitdiff"] = (
         bits_off(d_got, d_ref) + bits_off(p_got, p_ref) + bits_off(b_got, b_ref)
     )
@@ -215,7 +221,7 @@ def main():
         "lamport fused ar + attn_res (markdown):\n%s",
         pd.DataFrame(rows).to_markdown(index=False, floatfmt=".3g"),
     )
-    bad = [r for r in rows if r["ar/prefix/block bitdiff"] > 0]
+    bad = [r for r in rows if r["ar/prefix/block bitdiff"] + r["refill bitdiff"] > 0]
     assert not bad, f"all-reduce, prefix or block row off car+gluon: {bad}"
 
 
