@@ -3058,6 +3058,8 @@ struct LamportArRms
         if(nb < 0 || nb > kLamportAttnResMaxBlocks || widx >= 254)
             throw std::runtime_error("lamport allreduce attn_res: at most " +
                                      std::to_string(kLamportAttnResMaxBlocks) + " blocks");
+        if(packs_per_thread < 0 || packs_per_thread > 2)
+            throw std::runtime_error("lamport allreduce attn_res: packs_per_thread is 0, 1 or 2");
         const int row_packs = hidden / pack_size;
         const int64_t packs = rows * row_packs;
         if(packs > slot)
