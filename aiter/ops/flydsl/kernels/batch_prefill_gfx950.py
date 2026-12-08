@@ -42,7 +42,6 @@ LN2 = math.log(2.0)
 WAVE = 64
 NUM_WAVES = 4
 THREADS = NUM_WAVES * WAVE
-LANE_K = 8  # A/B operand elements per lane of the 16x16x32 and 32x32x16 MFMAs
 # Lazy rescale threshold (log2 units). At 0 a tile rescales whenever a row gets a new max,
 # which is bit-identical to eager rescaling: the row's top P is exactly 1.0 in bf16. 8 is
 # 1-3% faster but leaves the top P rounded while l sums it unrounded, up to 1.6x CK's error.
@@ -78,7 +77,12 @@ def build_batch_prefill(
     BLOCK_M, BLOCK_N = block_m, block_n
     M = BLOCK_M // NUM_WAVES  # MFMA M = N, also the query rows of one wave
     assert M in (16, 32)
-    KD = 512 // M  # MFMA K
+    # A/B operand elements per lane: 8 for the 16x16x32 and 32x32x16 MFMAs. fp8 at M = 32
+    # takes gfx950's f8f6f4 32x32x64 MFMA (32 a lane): its 32x32x16 runs at the bf16 rate.
+    SCALED = FP8 and M == 32
+    LANE_K = 32 if SCALED else 8
+    KD = LANE_K * WAVE // M  # MFMA K
+    K_RD = min(LANE_K, VEC)  # elements per LDS read of a K operand
     GROUPS = WAVE // M  # lanes sharing one query row
     ACC = M * M // WAVE  # accumulator values per lane
     CHUNKS = D // VEC  # 16-byte chunks per K/V row
@@ -159,7 +163,7 @@ def build_batch_prefill(
 
         def gload(base, off, n, ty=elem):
             view = fx.make_view(
-                gptr(base, off, ty, n * ty.width // 8), fx.make_layout(n, 1)
+                gptr(base, off, ty, min(n * ty.width // 8, 16)), fx.make_layout(n, 1)
             )
             return Vec(view.load())
 
@@ -212,14 +216,24 @@ def build_batch_prefill(
             )
             return Vec(frag.load())
 
-        mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(M, M, KD, elem))
-        a_frag = fx.make_rmem_tensor(LANE_K, elem)
-        b_frag = fx.make_rmem_tensor(LANE_K, elem)
+        if const_expr(SCALED):
+            # Unit block scales (E8M0 0 selects the unscaled f8f6f4 MFMA); operands are the
+            # lane's 32 fp8 values as 8 i32 words.
+            mma_atom = fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(M, M, KD, elem))
+            a_frag = fx.make_rmem_tensor(LANE_K // 4, fx.Int32)
+            b_frag = fx.make_rmem_tensor(LANE_K // 4, fx.Int32)
+        else:
+            mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(M, M, KD, elem))
+            a_frag = fx.make_rmem_tensor(LANE_K, elem)
+            b_frag = fx.make_rmem_tensor(LANE_K, elem)
         c_frag = fx.make_rmem_tensor(ACC, fx.Float32)
 
         def mfma(a, b, c):
-            a_frag.store(Vec(a))
-            b_frag.store(Vec(b))
+            a, b = Vec(a), Vec(b)
+            if const_expr(SCALED):
+                a, b = a.bitcast(fx.Int32), b.bitcast(fx.Int32)
+            a_frag.store(a)
+            b_frag.store(b)
             c_frag.store(Vec(c))
             fx.mma_atom_call(mma_atom, c_frag, a_frag, b_frag, c_frag)
             return Vec(c_frag.load())
@@ -240,7 +254,7 @@ def build_batch_prefill(
         wave_u = fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, wave))
         lane = tid % WAVE
         lm = lane % M  # query row in the wave, MFMA row of A / column of B
-        h = lane // M  # operand k slice [8h, 8h + 8)
+        h = lane // M  # operand k slice [LANE_K h, LANE_K h + LANE_K)
         l16 = lane % 16
 
         def acc_row(v):
@@ -322,8 +336,9 @@ def build_batch_prefill(
                 # completion; wait_asyncmark(n) waits for all but the last n groups.
                 rocdl.asyncmark()
 
-            # K read: row lm + b*M, chunk ks*KD/VEC + h*LANE_K/VEC (disjoint bits) XOR
-            # swz(row), from element k_half of the chunk (fp8: two lanes per chunk).
+            # K read: row lm + b*M, chunks ks*KD/VEC + h*LANE_K/VEC + j (disjoint bits) XOR
+            # swz(row), from element k_half of the chunk (fp8 at M = 16: two lanes per
+            # chunk; at M = 32: two chunks per lane).
             k_lane = (h * LANE_K // VEC) ^ swz(lm % SWZ)
             k_half = h * LANE_K % VEC
             # 64-bit transposed V^T read within a 16-lane group: lane l16 addresses row
@@ -424,9 +439,14 @@ def build_batch_prefill(
                 for b in range_constexpr(N_BLK):
                     s = zero_acc
                     for ks in range_constexpr(K_STEPS):
-                        k_chunk = fx.Int32(ks * (KD // VEC)) ^ k_lane
-                        k_off = (lm + b * M) * D + k_chunk * VEC + k_half
-                        k_a = lds_load(k_lds, k_off, LANE_K)
+                        parts = []
+                        for j in range_constexpr(LANE_K // K_RD):
+                            k_chunk = fx.Int32(ks * (KD // VEC) + j) ^ k_lane
+                            k_off = (lm + b * M) * D + k_chunk * VEC + k_half
+                            parts.append(lds_load(k_lds, k_off, K_RD))
+                        k_a = Vec.from_elements(
+                            [x[r] for x in parts for r in range_constexpr(K_RD)], elem
+                        )
                         s = mfma(k_a, q_frag[ks], s)
                     for v in range_constexpr(ACC):
                         if const_expr(masked):

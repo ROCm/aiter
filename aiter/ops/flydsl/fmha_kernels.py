@@ -1153,11 +1153,10 @@ def flydsl_mha_batch_prefill(
 
     # CK's batch prefill switch: fewer 128-row blocks than 80% of the CUs fall back to
     # 64-row tiles. At head_dim 256 a 128-row workgroup needs 290 registers, and 64 rows
-    # is faster on every measured shape. fp8 stays at 64 rows: at 128 its 32x32x16 MFMA
-    # runs at the bf16 rate and is slower than CK, while 64 rows beats CK by 1.09-1.42x.
+    # is faster on every measured shape.
     blocks_128 = batch * num_heads * ((max_seqlen_q + 127) // 128)
     small = blocks_128 < 0.8 * get_cu_num_device(q.device.index)
-    block_m = 128 if head_dim <= 128 and not small and not fp8 else 64
+    block_m = 128 if head_dim <= 128 and not small else 64
     block_n = block_m
     exe = build_batch_prefill(
         num_heads,

@@ -2755,9 +2755,10 @@ def run_batch_prefill_kv_blockscale(
 
 # mha_batch_prefill_func runs a FlyDSL kernel on gfx950 for bf16/fp16 and fp8 per-tensor
 # linear KV with the SGLang page table, at these head dims (aiter/ops/flydsl/fmha_kernels.py,
-# flydsl_mha_batch_prefill). (num_qo_heads, num_kv_heads): MHA and GQA 4.
+# flydsl_mha_batch_prefill). (num_qo_heads, num_kv_heads): MHA and GQA 4; 32 heads give
+# enough 128-row blocks (3 batches of seqlen 1024) for the 128-row kernel at head dim <= 128.
 _FLYDSL_BATCH_PREFILL_HEAD_DIMS = (64, 128, 256)
-_FLYDSL_BATCH_PREFILL_HEADS = ((8, 8), (8, 2))
+_FLYDSL_BATCH_PREFILL_HEADS = ((8, 8), (8, 2), (32, 8))
 _FLYDSL_BATCH_PREFILL_QUANTS = ("none", "pertensor")
 
 
