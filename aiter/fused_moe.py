@@ -2926,10 +2926,11 @@ def _a16w16_flydsl_is_default(
     return block_size_M is None or int(block_size_M) == tile_m
 
 
-# Token counts the per_Token fp8 default sends to the 2-stage path without a
-# limit. More tokens reach the untuned FlyDSL pair only under a swiglu_limit,
-# and pick their tiles by the sorted rows per expert.
-_PT_FP8_DEFAULT_MAX_TOKEN = 16
+# Where the untuned per_Token fp8 pair changes its tile rule. Up to this many
+# tokens the default runs 2-stage with or without a swiglu_limit; more tokens
+# reach the pair only under one, and pick their tiles by the sorted rows per
+# expert.
+_PT_FP8_FEW_TOKENS = 16
 
 
 def _pt_fp8_untuned_kernels(token, topk, expert, model_dim, inter_dim):
@@ -2937,14 +2938,14 @@ def _pt_fp8_untuned_kernels(token, topk, expert, model_dim, inter_dim):
 
     Returns ``(kernelName1, kernelName2, tile_m)``. Stage 2 scatters with atomics
     (one launch, no reduction pass), on the widest K tile that divides
-    ``inter_dim``. Up to ``_PT_FP8_DEFAULT_MAX_TOKEN`` tokens stage 1 widens its N
+    ``inter_dim``. Up to ``_PT_FP8_FEW_TOKENS`` tokens stage 1 widens its N
     tile with ``inter_dim``, as the tuned single- and two-token rows do; above,
     the M tile follows the sorted rows per expert, as the tuned rows do.
     """
     tile_k = 256 if inter_dim % 256 == 0 else 128
     name1 = "flydsl_moe1_afp8_wfp8_bf16_t{}_pt".format
     name2 = "flydsl_moe2_afp8_wfp8_bf16_t{}_pt".format
-    if token <= _PT_FP8_DEFAULT_MAX_TOKEN:
+    if token <= _PT_FP8_FEW_TOKENS:
         tile_n = 128 if inter_dim >= 2048 else 64
         return (
             name1(f"32x{tile_n}x256_w3"),
@@ -2997,9 +2998,8 @@ def _pt_fp8_flydsl_is_default(
     instead of CK 2-stage.
 
     gfx950 with 256 CUs only, where the pair was measured against CK, and only the
-    calls the default sends to the 2-stage path: up to
-    ``_PT_FP8_DEFAULT_MAX_TOKEN`` tokens, and any token count under a
-    swiglu_limit (without one, more tokens run the 1-stage ASM kernel). A tuned row, EP masking, stage-2 scatter, a local-token
+    calls the default sends to the 2-stage path (``run_1stage`` is the default's
+    1-stage ASM choice). A tuned row, EP masking, stage-2 scatter, a local-token
     count, interleaved gate/up weights, bias, padding, `doweight_stage1` and a
     caller ``block_size_M`` other than the pair's tile keep their route. The
     pair applies a runtime swiglu_limit itself.

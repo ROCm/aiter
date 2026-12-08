@@ -232,7 +232,7 @@ def _a16w16_flydsl_default(p) -> bool:
 
 def _pt_fp8_flydsl_default(p) -> bool:
     """The legacy untuned per_Token fp8 default runs the FlyDSL `_pt` pair instead of
-    CK 2-stage (gfx950 with 256 CUs, few tokens; `_pt_fp8_flydsl_is_default`). The
+    CK 2-stage (gfx950 with 256 CUs; `_pt_fp8_flydsl_is_default`). The
     ranking regions in front of this one take the calls legacy runs 1-stage."""
     # fused_moe imports this package, so it is imported here.
     from aiter.fused_moe import _pt_fp8_flydsl_is_default
