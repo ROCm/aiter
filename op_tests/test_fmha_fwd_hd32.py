@@ -28,6 +28,10 @@ torch.set_default_device("cuda")
 
 SUPPORTED_GFX = ["gfx942"]
 D = 32
+# P is truncated to bf16, which biases the output low: about -2.9e-3 (rms 3.3e-3) of the output on positive V,
+# while torch's CK SDPA shows -5.4e-3 (rms 5.6e-3). Pinned with headroom so the bias cannot regress unnoticed.
+_MAX_ABS_BIAS = 4e-3
+_MAX_REL_RMS = 4.5e-3
 
 # (batch, sq, sk, heads)
 _CORRECTNESS_SHAPES = [
@@ -209,7 +213,32 @@ def check_correctness():
             )
             > 0
         )
+    fails += check_bias()
     fails += check_invalid_inputs()
+    return fails
+
+
+def check_bias():
+    """Mean relative error and rms of the output on positive V (V in [1, 2], so nothing averages out).
+
+    A constant bias passes an allclose tolerance, so the truncation bias of P gets its own bound.
+    """
+    fails = 0
+    for sk in (5184, 36544):
+        torch.manual_seed(1)
+        q = torch.randn(2, 5184, 8, D, dtype=dtypes.bf16)
+        k = torch.randn(2, sk, 8, D, dtype=dtypes.bf16)
+        v = (torch.rand(2, sk, 8, D) + 1.0).to(dtypes.bf16)
+        ref = ref_attention(q, k, v, 1 / math.sqrt(D))
+        d = aiter.fmha_fwd_hd32(q, k, v).float() - ref
+        bias = (d.sum() / ref.sum()).item()
+        rms = (d.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
+        ok = abs(bias) < _MAX_ABS_BIAS and rms < _MAX_REL_RMS
+        print(
+            f"hd32 positive-V bias, kv {sk}: bias {bias:+.2e} (limit {_MAX_ABS_BIAS:.0e}), "
+            f"rms {rms:.2e} (limit {_MAX_REL_RMS:.1e}) {'ok' if ok else 'FAIL'}"
+        )
+        fails += int(not ok)
     return fails
 
 
