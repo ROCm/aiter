@@ -201,3 +201,8 @@ def check_input(name: str, quant: GroupQuant, x: torch.Tensor) -> None:
         raise ValueError(
             f"{name} takes a 2-D input with hidden divisible by {quant.group_size}"
         )
+    if quant.shuffled and x.shape[-1] % (8 * quant.group_size):
+        # shuffle_scale_a16w4 tiles the scale columns by 8 (256 values)
+        raise ValueError(
+            f"{name} with shuffle=True takes hidden divisible by {8 * quant.group_size}"
+        )

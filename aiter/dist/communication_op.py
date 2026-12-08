@@ -141,7 +141,8 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     operand layout: values ``shuffle_weight(layout=(16, 16))`` of the rows padded
     to 16, scales ``shuffle_scale_a16w4`` of the rows padded to 32 (padding rows
     unwritten), the activation layout of ``qkv_chain_insert(...,
-    activation_layout="shuffled")``.
+    activation_layout="shuffled")`` (which serves 1-64 rows; ask for it only
+    there). Hidden must be a multiple of 256.
 
     ``hadamard_rotate`` (MXFP4 only) quantizes the normed output rotated per
     32-element group, as ``per_1x32_f4_quant_hip(..., hadamard_rotate=True)``
