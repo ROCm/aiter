@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import os
 from typing import TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -509,6 +510,22 @@ def _per_group_quant_fake(
     )
 
 
+def _mxfp8_act_quant_use_flydsl(x: Tensor) -> bool:
+    """``AITER_FLYDSL_MXFP8_ACT_QUANT=1``: MXFP8 1x32 with row-major e8m0 scales
+    of a bf16 ``x`` runs the FlyDSL kernel on gfx1250
+    (``aiter.ops.flydsl.mxfp8_act_quant``, the same bytes; a non-contiguous ``x``
+    is copied first); unset or ``0`` keeps the HIP kernel, as does any input or
+    GPU the FlyDSL kernel does not take."""
+    env = os.environ.get("AITER_FLYDSL_MXFP8_ACT_QUANT", "").strip()
+    if env not in ("", "0", "1"):
+        raise ValueError(f"AITER_FLYDSL_MXFP8_ACT_QUANT must be 0 or 1, got {env!r}")
+    if env != "1":
+        return False
+    from .flydsl.mxfp8_act_quant import flydsl_mxfp8_act_quant_eligible
+
+    return flydsl_mxfp8_act_quant_eligible(x)
+
+
 @_route(op="per_group_quant", version=1, fake=_per_group_quant_fake)
 def _per_group_quant_routed(
     x: Tensor,
@@ -573,6 +590,17 @@ def _per_group_quant_routed(
         128,
     ], f"unsupported group size {group_size=}, only support [32, 64, 128]"
     y = torch.empty(shape, dtype=quant_dtype, device=device)
+    if (
+        quant_dtype == dtypes.fp8
+        and scale_type == dtypes.fp8_e8m0
+        and group_size == 32
+        and not transpose_scale
+        and num_rows is None
+        and _mxfp8_act_quant_use_flydsl(x)
+    ):
+        from .flydsl.mxfp8_act_quant import flydsl_mxfp8_act_quant
+
+        return flydsl_mxfp8_act_quant(x, y, scale)
     if scale_type == dtypes.fp8_e8m0:
         dynamic_per_group_scaled_quant(
             y,

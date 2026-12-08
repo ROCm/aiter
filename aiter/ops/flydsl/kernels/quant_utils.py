@@ -375,18 +375,10 @@ def emit_cvt_scalef32_pk8_fp4_bf16(src_v8bf16, scale_f32, *, i32_ty):
     )
 
 
-def emit_mxfp8_quant_bf16_words(words, reduce_amax=None):
-    """Group-32 MXFP8 (e4m3, RoundUp) quant of bf16 values two to an i32 dword: the fused
-    output-quant epilogue of the gfx950 4-wave and bmm GEMMs, bit-identical to
-    ``per_1x32_mx_quant_hip`` of the bf16 output.
-
-    ``words``: this lane's share of one 32-value group, an even count of ``fx.Int32``;
-    ``reduce_amax(amax)`` folds in the other lanes' amax when the group spans several.
-    Returns ``(codes, e8)``: the e4m3 bytes four to an ``fx.Int32`` (one per two words, in
-    order) and the group's e8m0 byte as ``fx.Int32``. The scale is capped at 2^127 (0xFE)
-    as ``mxfp8_cap_scale`` (csrc/include/mx_quant_utils.h) does, so a group holding an Inf
-    (bf16 overflow) still matches the standalone quant byte for byte."""
-    assert len(words) % 2 == 0, len(words)
+def _mxfp8_bf16_words_e8(words, reduce_amax):
+    """The group-32 MXFP8 (e4m3, RoundUp) exponent of bf16 values two to an i32
+    dword (``emit_mxfp8_quant_bf16_words``' contract): ``(e8, scale)``, the e8m0
+    byte as ``fx.Int32`` (capped at 0xFE) and the f32 power of two it encodes."""
     amax = fx.Float32(0.0)
     for w in words:
         # a bf16's f32 value: low half << 16, high half masked in place (exact)
@@ -399,7 +391,22 @@ def emit_mxfp8_quant_bf16_words(words, reduce_amax=None):
     amax = fx.maxnumf(amax, fx.Float32(1e-10))
     e8 = emit_mx_e8m0_scale(amax, mode=_M.RoundUp, dtype=_D.FP8_E4M3)
     e8 = fx.min(fx.Int32(e8), fx.Int32(254))
-    scale = (e8 << fx.Int32(23)).bitcast(fx.Float32)
+    return e8, (e8 << fx.Int32(23)).bitcast(fx.Float32)
+
+
+def emit_mxfp8_quant_bf16_words(words, reduce_amax=None):
+    """Group-32 MXFP8 (e4m3, RoundUp) quant of bf16 values two to an i32 dword: the fused
+    output-quant epilogue of the gfx950 4-wave and bmm GEMMs, bit-identical to
+    ``per_1x32_mx_quant_hip`` of the bf16 output.
+
+    ``words``: this lane's share of one 32-value group, an even count of ``fx.Int32``;
+    ``reduce_amax(amax)`` folds in the other lanes' amax when the group spans several.
+    Returns ``(codes, e8)``: the e4m3 bytes four to an ``fx.Int32`` (one per two words, in
+    order) and the group's e8m0 byte as ``fx.Int32``. The scale is capped at 2^127 (0xFE)
+    as ``mxfp8_cap_scale`` (csrc/include/mx_quant_utils.h) does, so a group holding an Inf
+    (bf16 overflow) still matches the standalone quant byte for byte."""
+    assert len(words) % 2 == 0, len(words)
+    e8, scale = _mxfp8_bf16_words_e8(words, reduce_amax)
     codes = []
     for d in range(len(words) // 2):
         pk = fx.full(2, 0, fx.Int16).ir_value()
@@ -414,4 +421,29 @@ def emit_mxfp8_quant_bf16_words(words, reduce_amax=None):
                 T.vec(2, T.i16), pk, pair.ir_value(), scale.ir_value(), half
             )
         codes.append(Vec(pk).bitcast(fx.Int32)[0])
+    return codes, e8
+
+
+def emit_mxfp8_quant_bf16_words_gfx1250(words, reduce_amax=None):
+    """:func:`emit_mxfp8_quant_bf16_words` on gfx1250: the same contract and the same
+    bytes (group-32 e4m3 RoundUp, scale capped at 2^127), with the eight-wide
+    ``v_cvt_scalef32_pk8_fp8_bf16`` instead of the two-wide gfx950 form.
+
+    ``words``: this lane's share of one 32-value group, bf16 two to an ``fx.Int32``, a
+    multiple of four words; ``reduce_amax(amax)`` folds in the other lanes' amax.
+    Returns ``(codes, e8)``: the e4m3 bytes four to an ``fx.Int32`` (one per two words,
+    in order) and the group's e8m0 byte as ``fx.Int32``."""
+    assert len(words) % 4 == 0, len(words)
+    e8, scale = _mxfp8_bf16_words_e8(words, reduce_amax)
+    codes = []
+    for k in range(len(words) // 4):
+        src = Vec.from_elements(words[4 * k : 4 * k + 4], fx.Int32).bitcast(fx.BFloat16)
+        # raw rocdl: the HW divides each bf16 by the power-of-two scale and RNE-packs
+        # eight e4m3 bytes (subnormals included) into two dwords
+        pk = Vec(
+            rocdl.cvt_scalef32_pk8_fp8_bf16(
+                T.vec(2, T.i32), src.ir_value(), scale.ir_value()
+            )
+        )
+        codes += [pk[0], pk[1]]
     return codes, e8
