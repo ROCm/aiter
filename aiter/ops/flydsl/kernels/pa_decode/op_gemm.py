@@ -206,7 +206,7 @@ class Gfx1250Gemm:
                 fx.as_ir_value(a),
                 fx.as_ir_value(b),
                 fx.as_ir_value(acc),
-                modC=ir.Attribute.parse("#rocdl<wmma_c_modifier none>"),
+                modC=ir.Attribute.parse("#rocdl.wmma_c_modifier<none>"),
                 reuseA=False,
                 reuseB=False,
             ).result
@@ -220,7 +220,7 @@ class Gfx1250Gemm:
                 fx.as_ir_value(a),
                 fx.as_ir_value(b),
                 fx.as_ir_value(acc),
-                modC=ir.Attribute.parse("#rocdl<wmma_c_modifier none>"),
+                modC=ir.Attribute.parse("#rocdl.wmma_c_modifier<none>"),
                 reuseA=False,
                 reuseB=False,
             ).result

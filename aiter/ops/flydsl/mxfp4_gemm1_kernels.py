@@ -45,6 +45,7 @@ def _get_compiled_mxfp4_gemm1_port(
     num_waves=4,
     k_wave=1,
     bf16_act_quant=False,
+    unsorted_topk=0,
 ):
     from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
 
@@ -71,6 +72,7 @@ def _get_compiled_mxfp4_gemm1_port(
         num_waves=num_waves,
         k_wave=k_wave,
         bf16_act_quant=bf16_act_quant,
+        unsorted_topk=unsorted_topk,
     )
 
 
@@ -253,8 +255,18 @@ def flydsl_mxfp4_gemm1(
     num_waves=4,
     k_wave=1,
     bf16_act_quant=False,
+    topk_weights=None,
+    sorted_token_ids=None,
+    sorted_weights=None,
+    moe_buf=None,
 ):
-    """Launch GEMM1; v2 output keeps payload rows in expert-sorted order."""
+    """Launch GEMM1; v2 output keeps payload rows in expert-sorted order.
+
+    With ``topk_weights`` the routes are not sorted: ``sorted_expert_ids`` is
+    topk_ids, and GEMM1 writes ``sorted_token_ids``, ``sorted_weights`` and
+    ``cumsum_tensor`` (one BM block per route) and zeroes ``moe_buf``.
+    """
+    unsorted = topk_weights is not None
     if (
         _SITUV2_FAST
         and act == "situv2"
@@ -309,6 +321,7 @@ def flydsl_mxfp4_gemm1(
         num_waves,
         k_wave,
         bf16_act_quant,
+        topk if unsorted else 0,
     )
     grid = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)
     _moe_kernels._run_compiled(
@@ -328,6 +341,10 @@ def flydsl_mxfp4_gemm1(
             hidden_states.data_ptr(),
             int(hidden_row_stride_bytes),
             0 if bias is None else bias.data_ptr(),
+            *(
+                t.data_ptr() if unsorted else 0
+                for t in (topk_weights, sorted_token_ids, sorted_weights, moe_buf)
+            ),
             torch.cuda.current_stream() if stream is None else stream,
         ),
     )
