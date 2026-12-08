@@ -172,10 +172,12 @@ CORRECTNESS = [
     ("prefill", 1000, 512, 128, True, True, None),
     ("prefill", 8192, 512, 128, False, False, None),
     ("prefill", 16384, 512, 128, False, False, None),
-    # (variant: no sink; 32 splits of a 1-tile token; indptrs not from 0)
+    # (variant: no sink; 32 splits of a 1-tile token; indptrs not from 0;
+    # whole tiles / splits / tokens of invalid slots, 4 splits)
     ("decode", 9, 512, 128, False, False, "nosink"),
     ("decode", 3, 13, 5, False, False, "split32"),
     ("decode", 11, 200, 77, True, True, "offset"),
+    ("decode", 4, 300, 128, False, False, "invalid"),
 ]
 
 PERF = [("decode", t) for t in (1, 8, 64, 512)] + [
@@ -204,9 +206,19 @@ def main():
                 ix = inp[f"kv_indices_{name}"]
                 inp[f"kv_indices_{name}"] = torch.cat([junk, ix]).contiguous()
                 inp[f"kv_indptr_{name}"] = inp[f"kv_indptr_{name}"] + 7
+        elif splits == "invalid":
+            # Token 1: no valid prefix slot; token 2: none at all; token 3:
+            # out-of-range prefix slots 64..191 (whole tiles, a whole split).
+            ipp = inp["kv_indptr_prefix"].tolist()
+            ipe = inp["kv_indptr_extend"].tolist()
+            ixp, ixe = inp["kv_indices_prefix"], inp["kv_indices_extend"]
+            ixp[ipp[1] : ipp[2]] = -1
+            ixp[ipp[2] : ipp[3]] = 1 << 30
+            ixe[ipe[2] : ipe[3]] = -1
+            ixp[ipp[3] + 64 : ipp[3] + 192] = inp["unified_kv"].shape[0]
         label = splits
         if isinstance(splits, str):
-            splits = 32 if splits == "split32" else None
+            splits = {"split32": 32, "invalid": 4}.get(splits)
         out = torch.full_like(inp["q"], float("nan"))
         run_fly(inp, scale, out, splits)
         torch.cuda.synchronize()

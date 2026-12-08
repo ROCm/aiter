@@ -90,13 +90,15 @@ def _lds_size(device_index: int) -> int:
     return int(lds) if lds else get_lds_capacity_bytes("gfx1250")
 
 
-def _auto_splits(num_tokens: int, avg_keys: float, num_cus: int) -> int:
+def _auto_splits(
+    num_tokens: int, avg_keys: float, num_cus: int, max_splits: int
+) -> int:
     """Splits a token. Up to half the CUs in work items, at most a split a tile: a
     split item writes a 128 KB fp32 partial, which past that costs more than the
     parallelism gains (gfx1250, 640 keys: T = 1, 8 -> 10, 16 -> 8, 32 -> 4,
     64 -> 2, 128.. -> 1)."""
     tiles = max(1, -(-int(avg_keys) // KV_TILE))
-    return max(1, min(tiles, num_cus // 2 // num_tokens, 32))
+    return max(1, min(tiles, num_cus // 2 // num_tokens, max_splits))
 
 
 def flydsl_sparse_attn_bf16(
@@ -120,9 +122,7 @@ def flydsl_sparse_attn_bf16(
     """
     from .kernels.sparse_attn_bf16_gfx1250 import (
         MAX_SPLITS,
-        flat_capacity,
         launch_sparse_attn_bf16,
-        launch_sparse_attn_prep,
         launch_sparse_attn_reduce,
     )
 
@@ -161,7 +161,7 @@ def flydsl_sparse_attn_bf16(
     num_cus = get_cu_num()
     nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
     if num_kv_splits is None:
-        num_splits = _auto_splits(num_tokens, nnz / num_tokens, num_cus)
+        num_splits = _auto_splits(num_tokens, nnz / num_tokens, num_cus, MAX_SPLITS)
     else:
         num_splits = int(num_kv_splits)
         if not 1 <= num_splits <= MAX_SPLITS:
@@ -171,17 +171,12 @@ def flydsl_sparse_attn_bf16(
 
     device = q.device
     num_items = num_tokens * num_splits
-    num_flat = flat_capacity(
-        kv_indices_prefix.numel(), kv_indices_extend.numel(), num_tokens
-    )
-    flat_indices = torch.empty(num_flat, dtype=torch.int32, device=device)
-    work_info = torch.empty(num_items, 8, dtype=torch.int32, device=device)
     num_workers = min(num_cus, num_items)
-    # The kernels' 32-bit counts and buffer extents.
-    if num_flat >= 2**29 or num_items * num_workers >= 2**31:
+    # The kernel's 32-bit byte offsets into the index lists and item counts.
+    if nnz >= 2**30 or num_items * num_workers >= 2**31:
         raise ValueError(
             f"flydsl_sparse_attn_bf16: {num_tokens} tokens with {nnz} indices "
-            "pass the kernels' 32-bit limits"
+            "pass the kernel's 32-bit limits"
         )
     if num_splits > 1:
         partial_o = torch.empty(
@@ -195,24 +190,6 @@ def flydsl_sparse_attn_bf16(
     stream = torch.cuda.current_stream(device)
     null_f32 = flyc.from_c_void_p(fx.Float32, 0)
 
-    _run_compiled(
-        launch_sparse_attn_prep,
-        ptr_arg(kv_indices_prefix, fx.Int32),
-        ptr_arg(kv_indptr_prefix, fx.Int32),
-        ptr_arg(kv_indices_extend, fx.Int32),
-        ptr_arg(kv_indptr_extend, fx.Int32),
-        ptr_arg(flat_indices, fx.Int32),
-        ptr_arg(work_info, fx.Int32),
-        kv_indices_prefix.numel(),
-        kv_indices_extend.numel(),
-        num_flat,
-        ukv_rows.size(0),
-        kv_rows.size(0),
-        num_tokens,
-        num_splits,
-        stream,
-        specialization_key=num_splits,
-    )
     lds_size = _lds_size(device_index)
     _run_compiled(
         launch_sparse_attn_bf16,
@@ -223,18 +200,22 @@ def flydsl_sparse_attn_bf16(
         ptr_arg(ukv_rows, fx.BFloat16),
         ptr_arg(kv_rows, fx.BFloat16),
         null_f32 if not has_sink else ptr_arg(attn_sink, fx.Float32),
-        ptr_arg(flat_indices, fx.Int32),
-        num_items,
-        ptr_arg(work_info, fx.Int32),
+        ptr_arg(kv_indices_prefix, fx.Int32),
+        ptr_arg(kv_indptr_prefix, fx.Int32),
+        ptr_arg(kv_indices_extend, fx.Int32),
+        ptr_arg(kv_indptr_extend, fx.Int32),
         float(softmax_scale),
         ukv_rows.size(0),
         kv_rows.size(0),
-        num_flat,
+        kv_indices_prefix.numel(),
+        kv_indices_extend.numel(),
+        num_tokens,
         num_workers,
+        num_splits,
         int(has_sink),
         lds_size,
         stream,
-        specialization_key=(int(has_sink), lds_size),
+        specialization_key=(num_splits, int(has_sink), lds_size),
     )
     if num_splits > 1:
         _run_compiled(
