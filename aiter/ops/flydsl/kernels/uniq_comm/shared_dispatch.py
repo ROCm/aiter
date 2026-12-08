@@ -11,8 +11,10 @@ output and activated MXFP4 intermediate. No extra GPU launch is introduced.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl import __version__ as flydsl_version
 from flydsl.expr import const_expr
 from flydsl.expr.rocdl import cluster
+from packaging.version import Version
 
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
@@ -342,6 +344,11 @@ def build_shared128_fused(
             "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
         }
     }
+    if Version(flydsl_version).release >= (0, 5, 5):
+        # Keep strict result placement without tying each source to that range.
+        # The 0.5.5 default introduces shared-role spills; this restores the
+        # validated spill-free register allocation. Older LLVM lacks the option.
+        compile_hints["llvm_options"]["amdgpu-strict-pin-tie-src-dst"] = False
     fused_info = {
         "config": "s292_d268_readyreset_c512_m64",
         "name": name,

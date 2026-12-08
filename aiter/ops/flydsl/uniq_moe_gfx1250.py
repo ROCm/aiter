@@ -149,7 +149,10 @@ class UniqueCommMoE:
                     f"{suffix}s{stage}",
                     self._empty((1, m // 8, k // 32 * 8), torch.uint8),
                 )
-        self.grouped = self._empty((1, self.capacity, self.hidden), torch.bfloat16)
+            if not suffix:
+                self.grouped = self._empty(
+                    (1, self.capacity, self.hidden), torch.bfloat16
+                )
         self.shared_out = self._empty((1, self.tokens, self.hidden), torch.bfloat16)
         self.shared_ends = torch.full(
             (1,), self.tokens, dtype=torch.int32, device=self.device
