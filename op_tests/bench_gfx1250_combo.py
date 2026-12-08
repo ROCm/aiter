@@ -2207,6 +2207,10 @@ def run_mega_moe(args):
     # different allocator. The same error also prints "Hint: Increase via
     # MORI_SHMEM_HEAP_SIZE" -- that hint is what points the wrong way.
     env.update({"MORI_V2_KERNEL_BACKEND": "hip", "MEGA_DISPATCH": "mori"})
+    # No IR dump (kernels=False reads no names from it): FlyDSL names the dump
+    # directory after the kernel, and the S1F prefill-tile kernels (tokens/rank
+    # 8192+) have names past NAME_MAX, so the dump's mkdir kills every rank.
+    env["FLYDSL_DUMP_IR"] = "0"
     # AITER_FORCE_A8W4 selects the grouped kernel's ACTIVATION dtype (0 -> fp4,
     # 1 -> fp8); the weights are mxfp4 either way and -q only picks their layout,
     # so the env var and the quant key have to move together.
