@@ -522,6 +522,9 @@ void rotate_activation(aiter_tensor_t& out,
                         const aiter_tensor_t& input)
 {
     const int32_t dim = input.size(-1);
+    AITER_CHECK(out.dtype() == input.dtype(), "input and out dtype must be the same");
+    AITER_CHECK(out.numel() == input.numel(), "input and out must have the same numel");
+    AITER_CHECK(out.size(-1) == dim, "out last dim must equal input dim");
     check_rows(input, "input");
     check_rows(out, "out");
     const int32_t stride     = input.stride(-2);
@@ -894,6 +897,7 @@ void rope_rotate_activation(aiter_tensor_t& out,
     AITER_CHECK(input.dim() >= 2, "input must have at least 2 dims [..., head_num, dim]");
     AITER_CHECK(out.numel() == input.numel(), "input and out must have the same numel");
     AITER_CHECK(out.dtype() == input.dtype(), "input and out dtype must be the same");
+    AITER_CHECK(out.size(-1) == input.size(-1), "out last dim must equal input dim");
     AITER_CHECK(cos.dtype() == input.dtype() && sin.dtype() == input.dtype(),
                 "cos/sin dtype must match input dtype");
     AITER_CHECK(positions.dtype() == AITER_DTYPE_i64, "positions must be int64");
@@ -1147,6 +1151,7 @@ void rope_rotate_activation_fp8quant(aiter_tensor_t& out,
     AITER_CHECK(input.dim() >= 2, "input must have at least 2 dims [..., head_num, dim]");
     AITER_CHECK(out.numel() == input.numel(), "input and out must have the same numel");
     AITER_CHECK(out.dtype() == AITER_DTYPE_fp8, "fp8 quant: out must be fp8");
+    AITER_CHECK(out.size(-1) == input.size(-1), "out last dim must equal input dim");
     AITER_CHECK(out_scale.dtype() == AITER_DTYPE_fp32, "out_scale must be fp32");
     AITER_CHECK(cos.dtype() == input.dtype() && sin.dtype() == input.dtype(),
                 "cos/sin dtype must match input dtype");

@@ -34,7 +34,8 @@ void rope_rotate_activation_fp4quant(aiter_tensor_t& out,
 // rope+hadamard, bf16/fp16, in place or into `out` (same dtype as input).
 // Here and in the other functions, input and out may be strided
 // [..., head_num, dim] views: each is read or written at its own row stride
-// (stride(-2)); leading dims must continue that stride.
+// (stride(-2)); leading dims must continue that stride, and out's last dim is
+// the input's (dim / 2 for packed fp4 out).
 void rope_rotate_activation(aiter_tensor_t& out,
                             const aiter_tensor_t& input,
                             const aiter_tensor_t& cos,

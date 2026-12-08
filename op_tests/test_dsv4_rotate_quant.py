@@ -334,34 +334,72 @@ def test_rotate_bf16(M, head_num, N, dtype=torch.bfloat16, rope=False, strided=F
     }
 
 
-def test_rows_must_continue_stride():
-    """Rows the kernels cannot reach with one row stride are refused: here
-    stride(0) is 16 rows apart while each prefix holds 8. A failed check in this
-    module ends the process, so the call runs in a child process."""
-    code = (
-        "import torch, aiter\n"
-        "x = torch.randn((4, 16, 128), dtype=torch.bfloat16, device='cuda')[:, :8, :]\n"
-        "y = torch.empty((4, 8, 128), dtype=torch.bfloat16, device='cuda')\n"
-        "aiter.rotate_activation(y, x)\n"
-    )
-    child = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        timeout=600,
-        check=False,
-    )
-    refused = (
-        child.returncode != 0
-        and "leading dims must continue the row stride" in child.stderr
-    )
-    if refused:
-        aiter.logger.info("non-collapsible input refused as expected")
-    else:
-        aiter.logger.error(
-            f"non-collapsible input was not refused (exit {child.returncode})"
+_REFUSE_SETUP = (
+    "import torch, aiter\n"
+    "from aiter import dtypes\n"
+    "x = torch.randn((1, 16, 128), dtype=torch.bfloat16, device='cuda')\n"
+    "pos = torch.zeros((1,), dtype=torch.int64, device='cuda')\n"
+    "cos = torch.ones((1, 32), dtype=torch.bfloat16, device='cuda')\n"
+    "sin = torch.zeros_like(cos)\n"
+)
+
+# (case, call, message the host check must give). Each output has as many
+# elements as the input but a last dim the kernel does not write, except the
+# first case, whose input rows cannot be reached with one row stride.
+_REFUSE_CASES = [
+    (
+        "non_collapsible_input",
+        (
+            "x = torch.randn((4, 16, 128), dtype=torch.bfloat16, device='cuda')[:, :8, :]\n"
+            "aiter.rotate_activation(torch.empty((4, 8, 128), dtype=x.dtype, device='cuda'), x)\n"
+        ),
+        "leading dims must continue the row stride",
+    ),
+    (
+        "rotate_out_last_dim",
+        "aiter.rotate_activation(torch.empty((1, 32, 64), dtype=x.dtype, device='cuda'), x)\n",
+        "out last dim must equal input dim",
+    ),
+    (
+        "rope_bf16_out_last_dim",
+        (
+            "y = torch.empty((1, 32, 64), dtype=x.dtype, device='cuda')\n"
+            "aiter.rope_rotate_activation(y, x, cos, sin, pos, 64)\n"
+        ),
+        "out last dim must equal input dim",
+    ),
+    (
+        "rope_fp8_out_last_dim",
+        (
+            "y = torch.empty((1, 32, 64), dtype=dtypes.fp8, device='cuda')\n"
+            "s = torch.empty((16, 1), dtype=torch.float32, device='cuda')\n"
+            "aiter.rope_rotate_activation(y, x, cos, sin, pos, 64, out_scale=s, group_size=128)\n"
+        ),
+        "out last dim must equal input dim",
+    ),
+]
+
+
+def test_refused_layouts():
+    """Layouts the kernels cannot write or read correctly are refused with the
+    host check's message. A failed check in this module ends the process, so
+    each call runs in a child process."""
+    rets = []
+    for case, call, message in _REFUSE_CASES:
+        child = subprocess.run(
+            [sys.executable, "-c", _REFUSE_SETUP + call],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
         )
-    return {"op": "refuse_non_collapsible", "err": 0 if refused else 1}
+        refused = child.returncode != 0 and message in child.stderr
+        if refused:
+            aiter.logger.info(f"{case}: refused as expected")
+        else:
+            aiter.logger.error(f"{case}: not refused (exit {child.returncode})")
+        rets.append({"op": f"refuse_{case}", "err": 0 if refused else 1})
+    return rets
 
 
 @benchmark()
@@ -790,7 +828,7 @@ parser.add_argument(
 
 args = parser.parse_args()
 
-df = [test_rows_must_continue_stride()]
+df = test_refused_layouts()
 for dtype in args.dtype:
     for head_num in args.head_num:
         for dim in args.dim:
