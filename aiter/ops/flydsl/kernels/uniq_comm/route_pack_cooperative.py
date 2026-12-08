@@ -37,16 +37,13 @@ def build_route_cooperative(
     *, rank, world, tokens, hidden, capacity, experts=64, route_k=8
 ):
     """Frozen M32 named-ASYNC route+pack with canonical M256 padding."""
-    if (world, tokens, hidden, capacity, experts, route_k) != (
-        4,
-        8192,
-        7168,
-        278528,
-        64,
-        8,
-    ):
+    if (world, hidden, experts, route_k) != (4, 7168, 64, 8) or tokens < 4096:
         raise ValueError(
-            "The retained route factory requires EP4/T8192/H7168/E64/topk8"
+            "The retained route factory requires EP4/T>=4096/H7168/E64/topk8"
+        )
+    if capacity != (world * tokens * route_k + experts * 255 + 255) // 256 * 256:
+        raise ValueError(
+            "Route capacity must include every origin and M256 expert padding"
         )
     if type(rank) is not int or not 0 <= rank < world:
         raise ValueError("rank must identify one of the four EP ranks")
@@ -55,15 +52,17 @@ def build_route_cooperative(
     atomic_bucket_shards = 4
     bucket_flags = 0
     bucket_gate = 128
-    chunk_size = 4096
     chunks = 64
+    entries = world * tokens * route_k
+    # Keep the accepted 64-producer prefix/publication ABI. Only each
+    # producer's entry span changes; vector8 tails use bounded buffer accesses.
+    chunk_size = (entries + chunks * 512 - 1) // (chunks * 512) * 512
     copy_rows = 32
     count_base = 64
     count_vector = 8
     early_hist_flags = 774
     early_hist_gate = 838
     end_base = 128
-    entries = 262144
     input_cpol = 20
     metadata_entries = 706
     output_banks = 8
@@ -86,7 +85,9 @@ def build_route_cooperative(
     tdm_pad = 4
     threads = 512
     ticket_base = 130
-    workers = 512
+    # Larger entry spans can consume more registers. One WG per CU keeps the
+    # cross-WG publication grid resident without changing its 64 producers.
+    workers = 512 if chunk_size <= 8192 else 256
 
     @flyc.kernel(
         name=f"uniq_route_pack_namedinput_async_i20_b8p2_liveprefix_m32_r{rank}",
@@ -268,6 +269,7 @@ def build_route_cooperative(
             source_radix,
             output_lds_lookahead,
             payload_scale_mode,
+            capacity * (hidden // 2) > 0xFFFFFFFF,
         )
         # The ordinary fixed-batch loop has no tasks in this backend.
         _dev_release()
@@ -324,15 +326,15 @@ def build_route_cooperative(
     return {
         "run": run,
         "backend": "cooperative",
-        "chunks": 64,
+        "chunks": chunks,
         "compile_hints": {"waves_per_eu": 8},
-        "chunk_size": 4096,
-        "bucket_entries": 16777216,
+        "chunk_size": chunk_size,
+        "bucket_entries": chunks * experts * chunk_size,
         "histogram_entries": 4096,
         "prefix_entries": 4096,
         "state_entries": 839,
         "lds_bytes": 125704,
-        "workers": 512,
+        "workers": workers,
         "threads": 512,
         "pack_batch": 16,
         "cooperative": True,

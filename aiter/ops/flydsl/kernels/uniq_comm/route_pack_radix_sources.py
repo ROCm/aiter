@@ -13,6 +13,9 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 
 from aiter.ops.flydsl.kernels.tensor_shim import (
+    buf_base_i64,
+)
+from aiter.ops.flydsl.kernels.tensor_shim import (
     buf_copy_load as load,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import (
@@ -137,10 +140,20 @@ def prepare_radix_sources(
                 before = lower
                 if producer > 0:
                     before = fx.Int32(metadata[producer - 1])
-                bucket_index = (
-                    producer * experts + fx.Uint32(expert)
-                ) * chunk_size + fx.Uint32(relative - before)
-                entry = fx.Int32(load(bb, bucket_index, cache_modifier=CPOL_DEV))
+                if const_expr(chunks * experts * chunk_size * 4 > 0xFFFFFFFF):
+                    wide_bucket_index = (
+                        fx.Int64(producer) * experts + fx.Int64(expert)
+                    ) * chunk_size + fx.Int64(relative - before)
+                    pointer = fx.inttoptr(
+                        fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
+                        buf_base_i64(buckets) + wide_bucket_index * 4,
+                    )
+                    entry = fx.Int32(fx.generic_load(pointer))
+                else:
+                    bucket_index = (
+                        producer * experts + fx.Uint32(expert)
+                    ) * chunk_size + fx.Uint32(relative - before)
+                    entry = fx.Int32(load(bb, bucket_index, cache_modifier=CPOL_DEV))
                 source = fx.Int32(fx.Uint32(entry) // route_k)
                 bits = fx.Int32(load(wb, entry, cache_modifier=CPOL_DEV))
                 store(rb, entry, dest, cache_modifier=CPOL_DEV)

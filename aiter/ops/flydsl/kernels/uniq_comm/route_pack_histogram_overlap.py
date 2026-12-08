@@ -13,6 +13,9 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 
 from aiter.ops.flydsl.kernels.tensor_shim import (
+    buf_base_i64,
+)
+from aiter.ops.flydsl.kernels.tensor_shim import (
     buf_copy_load as load,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import (
@@ -64,6 +67,8 @@ def produce_deferred_hist_ready(
         num_records_bytes=entries * 4,
     )
     bb, hb = view(buckets), view(histogram)
+    if const_expr(64 * experts * chunk_size * 4 > 0xFFFFFFFF):
+        bb = view(buf_base_i64(buckets) + fx.Int64(producer) * experts * chunk_size * 4)
     iterations = (chunk_size + threads * vector - 1) // (threads * vector)
     incoming = []
     for part in range_constexpr(iterations):
@@ -145,7 +150,16 @@ def produce_deferred_hist_ready(
                 before = fx.Int32(metadata[group * pitch + expert])
             store(
                 bb,
-                (producer * experts + expert) * chunk_size + before + slot,
+                (
+                    (
+                        expert
+                        if const_expr(64 * experts * chunk_size * 4 > 0xFFFFFFFF)
+                        else producer * experts + expert
+                    )
+                    * chunk_size
+                    + before
+                    + slot
+                ),
                 entry,
                 cache_modifier=CPOL_DEV,
             )

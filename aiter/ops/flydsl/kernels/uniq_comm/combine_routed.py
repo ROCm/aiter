@@ -58,8 +58,8 @@ def _mix_first_bf16(first, second):
 
 def build_routed_combine(*, world, tokens, hidden, experts, route_k):
     """One wave owns a token; missing rank contributions are exactly zero."""
-    if (world, tokens, hidden, experts, route_k) != (4, 8192, 7168, 64, 8):
-        raise ValueError("Unique communication requires EP4/T8192/H7168/E64/topk8")
+    if (world, hidden, experts, route_k) != (4, 7168, 64, 8) or tokens < 4096:
+        raise ValueError("Unique communication requires EP4/T>=4096/H7168/E64/topk8")
     rows = 4
     chunk_h = 1792
     skip_empty = True
@@ -69,6 +69,7 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
     shared_cpol = 18
     threads = rows * 32
     total = tokens * hidden
+    wide_planes = world * total * 2 > 0xFFFFFFFF
     fragments = chunk_h // 256
     h_chunks = hidden // chunk_h
 
@@ -92,18 +93,37 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
         token = fx.block_idx.x // h_chunks * rows + wave
         h = fx.block_idx.x % h_chunks * chunk_h
         gid = fx.Int32(-1)
-        if lane < route_k:
+        if (lane < route_k) & (token < tokens):
             gid = fx.Int32(load(view(ids), token * (route_k + 1) + lane))
         # Shader Programming Guide 4.2.1, Table 19: NT or RT_NT
         # lowers far-cache priority for the large partial planes, while
         # shared data keeps HT/NT_HT. Scope and completion stay DEV.
         source = view(partials, fx.Int32, unit_elems=4, unit_stride=1)
         shared_source = view(shared, fx.Int32, unit_elems=4, unit_stride=1)
+        if const_expr(wide_planes):
+            # A row-relative buffer keeps VADDR below 4 GiB. Rank/row bases
+            # are formed in 64 bits before multiplying by the byte stride.
+            token64 = fx.Int64(fx.rocdl.readfirstlane(fx.Int32.ir_type, token))
+            shared_source = view(
+                buf_base_i64(shared) + token64 * hidden * 2,
+                fx.Int32,
+                unit_elems=4,
+                unit_stride=1,
+            )
         packed = [[None for _ in range(fragments)] for _ in range(5)]
         totals = [None for _ in range(fragments)]
         # Keep the full H fragment group in flight while shortening the live
         # rank-plane set. Original rank order and BF16 rounding are unchanged.
         for peer in range_constexpr(rank_batch):
+            plane_source = source
+            if const_expr(wide_planes):
+                plane_source = view(
+                    buf_base_i64(partials)
+                    + (fx.Int64(peer) * tokens + token64) * hidden * 2,
+                    fx.Int32,
+                    unit_elems=4,
+                    unit_stride=1,
+                )
             present = fx.Int32(1)
             present = fx.Int32(
                 fx.rocdl.ballot(
@@ -114,11 +134,16 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
             )
             for fragment in range_constexpr(fragments):
                 col = token * hidden + h + fragment * 256 + lane * 8
+                index = (
+                    (h + fragment * 256 + lane * 8) // 2
+                    if const_expr(wide_planes)
+                    else (peer * total + col) // 2
+                )
                 value = fx.Vector.filled(4, 0, fx.Int32)
                 if present != 0:
                     value = load(
-                        source,
-                        (peer * total + col) // 2,
+                        plane_source,
+                        index,
                         fx.Int32,
                         4,
                         cache_modifier=load_cpol,
@@ -145,9 +170,19 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
                 col = token * hidden + h + fragment * 256 + lane * 8
                 value = fx.Vector.filled(4, 0, fx.Int32)
                 if const_expr(peer == 4):
-                    value = load(
-                        shared_source, col // 2, fx.Int32, 4, cache_modifier=shared_cpol
-                    )
+                    if const_expr(tokens % rows == 0) or token < tokens:
+                        index = (
+                            (h + fragment * 256 + lane * 8) // 2
+                            if const_expr(wide_planes)
+                            else col // 2
+                        )
+                        value = load(
+                            shared_source,
+                            index,
+                            fx.Int32,
+                            4,
+                            cache_modifier=shared_cpol,
+                        )
                 else:
                     if present != 0:
                         value = load(
@@ -176,8 +211,16 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
         first = fx.block_idx.x // h_chunks * rows
         address = buf_base_i64(out) + fx.Int64(first) * hidden * 2
         ptype = fx.PointerType.get(fx.BFloat16.ir_type, fx.AddressSpace.Global, 16)
+        # CDNA5 ISA 10.11.2/10.11.6 drops stores beyond tensor_dim. Limit the
+        # final descriptor to the live rows, while all waves still join LDS.
+        live_rows = (
+            rows
+            if const_expr(tokens % rows == 0)
+            else fx.min(fx.Int32(rows), tokens - first)
+        )
         global_rows = fx.make_view(
-            fx.inttoptr(ptype, address), fx.make_layout((rows, hidden), (hidden, 1))
+            fx.inttoptr(ptype, address),
+            fx.make_layout((live_rows, hidden), (hidden, 1)),
         )
         atom, coordinates = fx.rocdl.cdna5.make_tiled_tdm_atom(
             fx.rocdl.TensorStore(cache_modifier=23),
@@ -213,7 +256,9 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
         stream: fx.Stream,
     ):
         kernel(partials, shared, out, counters, ids).launch(
-            grid=(tokens // rows * h_chunks,), block=(threads,), stream=stream
+            grid=((tokens + rows - 1) // rows * h_chunks,),
+            block=(threads,),
+            stream=stream,
         )
 
     return run

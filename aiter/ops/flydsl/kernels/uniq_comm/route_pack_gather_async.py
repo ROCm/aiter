@@ -7,7 +7,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm, rocdl
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64
 
@@ -38,6 +38,7 @@ def gather_async(
     lookahead: fx.Constexpr[int],
     input_cpol: fx.Constexpr[int],
     output_cpol: fx.Constexpr[int],
+    wide_addresses: fx.Constexpr[bool] = False,
 ):
     first = allocate_named_barrier(8)
     second = allocate_named_barrier(8)
@@ -64,7 +65,8 @@ def gather_async(
     scale_vectors, scale_waves = sw // 4, 16 * (sw // 4) // 32
     for block in range(group, actual_rows // 16, 2):
         source = fx.Int32(sources[block * 16 + row])
-        base = fx.add_offset(gq, source * qw + column * 4)
+        source_index = fx.Int64(source) if const_expr(wide_addresses) else source
+        base = fx.add_offset(gq, source_index * qw + column * 4)
         for part in range_constexpr(vectors // 16):
             gp = fx.add_offset(base, part * 16 * 4).llvm_ptr
             lp = fx.recast_iter(
@@ -79,7 +81,10 @@ def gather_async(
         if wave < scale_waves:
             scale_row, scale_column = tid // scale_vectors, tid % scale_vectors * 4
             scale_source = fx.Int32(sources[block * 16 + scale_row])
-            gp = fx.add_offset(gs, scale_source * sw + scale_column).llvm_ptr
+            scale_index = (
+                fx.Int64(scale_source) if const_expr(wide_addresses) else scale_source
+            )
+            gp = fx.add_offset(gs, scale_index * sw + scale_column).llvm_ptr
             lp = fx.recast_iter(
                 fx.Int8, fx.add_offset(sp, scale_row * spitch + scale_column)
             ).llvm_ptr

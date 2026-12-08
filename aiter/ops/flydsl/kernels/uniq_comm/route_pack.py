@@ -3,7 +3,7 @@
 
 """Retained single-launch receive routing and canonical FP4 APRE packing.
 
-The E64/topk8 EP4 T8192/H7168 specialization preserves the independently
+The E64/topk8 EP4 T>=4096/H7168 specialization preserves the independently
 accepted namedinput_async_i20_b8p2_liveprefix_m32 implementation. Its copied
 helpers live beside this module; production imports do not load the isolated
 experimental package. The caller checks cooperative residency before use and
@@ -16,14 +16,11 @@ ROUTE_PACK_NAME = "namedinput_async_i20_b8p2_liveprefix_m32"
 
 
 def supports_route_pack(*, world, tokens, hidden, experts, route_k, capacity):
-    """Keep the accepted specialization's original dimension/capacity ABI."""
-    return (world, tokens, hidden, experts, route_k, capacity) == (
-        4,
-        8192,
-        7168,
-        64,
-        8,
-        278528,
+    """Keep canonical M256 padding and the model's dimension/capacity ABI."""
+    return (
+        (world, hidden, experts, route_k) == (4, 7168, 64, 8)
+        and tokens >= 4096
+        and capacity == (world * tokens * route_k + experts * 255 + 255) // 256 * 256
     )
 
 
@@ -40,9 +37,7 @@ def build_route_pack(*, rank, world, tokens, hidden, experts, route_k, capacity)
         route_k=route_k,
         capacity=capacity,
     ):
-        raise ValueError(
-            "Retained route+pack is validated for EP4/T8192/H7168/E64/topk8"
-        )
+        raise ValueError("Retained route+pack requires EP4/T>=4096/H7168/E64/topk8")
     result = build_route_cooperative(
         rank=rank,
         world=world,

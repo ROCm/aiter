@@ -33,15 +33,13 @@ BLOCK_THREADS = 128
 def build_shared128_fused(
     *, rank, world, tokens, hidden, inter, experts, route_k, offsets
 ):
-    if (world, tokens, hidden, inter, experts, route_k) != (
-        4,
-        8192,
-        7168,
-        2048,
-        64,
-        8,
-    ) or not 0 <= rank < world:
-        raise ValueError("Unique communication requires EP4/T8192/H7168/E64/topk8")
+    if (
+        (world, hidden, inter, experts, route_k) != (4, 7168, 2048, 64, 8)
+        or tokens < 4096
+        or not 0 <= rank < world
+    ):
+        raise ValueError("Unique communication requires EP4/T>=4096/H7168/E64/topk8")
+    shared_tokens = (tokens + 255) // 256 * 256
     mode = "sdma_uc48"
     strategy, expert_sched = "max-ilp", True
     g2_output_waves, deferred_output = 1, True
@@ -72,12 +70,12 @@ def build_shared128_fused(
     }
     cm, cn, bm, bn = (option[key] for key in ("cm", "cn", "bm", "bn"))
     bk, mw, nw, buffers = (option[key] for key in ("bk", "mw", "nw", "buffers"))
-    if world != 4 or not 0 <= rank < world or tokens <= 0 or tokens % (bm * cm):
-        raise ValueError("Dense inline shared tiles need full EP4 CM*M256 groups")
-    if SHARED_WORKERS % (cm * cn) or DISPATCH_WORKERS % (cm * cn):
+    shared_workers = min(SHARED_WORKERS, shared_tokens // bm * cn)
+    if shared_workers % (cm * cn) or DISPATCH_WORKERS % (cm * cn):
         raise ValueError("Physical clusters must not straddle role boundaries")
-    # Each of the 32 CN4 shared clusters owns exactly one M256 tile.
-    assert cm == 1 and tokens // bm == SHARED_WORKERS // cn
+    # At T8192 each CN4 cluster owns one M256 tile. Larger inputs revisit
+    # M tiles after the complete G1/G2 handoff; smaller inputs use fewer clusters.
+    assert cm == 1
     holder = [None]
     base = {
         "tile_m": bm,
@@ -122,7 +120,7 @@ def build_shared128_fused(
         cluster_m=cm,
         cluster_n=cn,
         inline_ring=1,
-        persistent_workers=SHARED_WORKERS,
+        persistent_workers=shared_workers,
         shared_a_hint=a_hint,
         shared_b_hint=b_hint,
         shared_acc_init=acc_init,
@@ -143,7 +141,7 @@ def build_shared128_fused(
         cluster_m=1,
         cluster_n=cn if option["g2_next"] else 1,
         inline_ring=int(option["ring"] > 1),
-        persistent_workers=SHARED_WORKERS if option["g2_next"] else 0,
+        persistent_workers=shared_workers if option["g2_next"] else 0,
         shared_a_hint=g2_a_hint,
         shared_b_hint=b_hint,
         shared_input_scope=2,
@@ -167,7 +165,7 @@ def build_shared128_fused(
         **info2["kernel_attrs"],
         "rocdl.cluster_dims": f"{cn},{cm},1",
     }
-    sdma, _chunks = build_communication(
+    sdma, chunks = build_communication(
         rank=rank,
         world=world,
         tokens=tokens,
@@ -214,7 +212,7 @@ def build_shared128_fused(
         skip_shared = fx.Int32(0)
         bx, by = fx.block_idx.x + skip_shared, fx.block_idx.y
         n_owner = bx % cn
-        if bx < SHARED_WORKERS // cm:
+        if bx < shared_workers // cm:
             if (role_mask & (13 if stage_masks else 1)) != 0:
                 if const_expr(option["prefetch"]):
                     prefetch_kernel_code(
@@ -234,13 +232,13 @@ def build_shared128_fused(
                                 ends,
                                 s2,
                                 ends,
-                                fx.Int32(tokens),
+                                fx.Int32(shared_tokens),
                                 fx.Int32(2 * inter),
                                 fx.Float32(float("inf")),
                                 fx.Float32(1),
                                 fx.Float32(0),
                                 panel * cn + n_owner,
-                                fx.Int32(tokens),
+                                fx.Int32(shared_tokens),
                                 fx.Int32(0),
                                 m_begin,
                                 (
@@ -284,13 +282,13 @@ def build_shared128_fused(
                                 ends,
                                 s2,
                                 ends,
-                                fx.Int32(tokens),
+                                fx.Int32(shared_tokens),
                                 fx.Int32(hidden),
                                 fx.Float32(float("inf")),
                                 fx.Float32(1),
                                 fx.Float32(0),
                                 panel * cn + n_owner,
-                                fx.Int32(tokens),
+                                fx.Int32(shared_tokens),
                                 fx.Int32(0),
                                 m_begin + by,
                                 (
@@ -319,10 +317,16 @@ def build_shared128_fused(
                     cluster.cluster_barrier()
 
                 m_owner = bx // cn
-                run_shared(m_owner * cm)
+                if const_expr(shared_tokens // bm == shared_workers // cn):
+                    run_shared(m_owner * cm)
+                else:
+                    for m_begin in range(
+                        m_owner * cm, shared_tokens // bm, shared_workers // cn * cm
+                    ):
+                        run_shared(m_begin)
         else:
             if (role_mask & 2) != 0:
-                worker = (bx - SHARED_WORKERS // cm) * cm + by
+                worker = (bx - shared_workers // cm) * cm + by
                 sdma(
                     ids,
                     weights,
@@ -352,12 +356,12 @@ def build_shared128_fused(
     fused_info = {
         "config": "s292_d268_readyreset_c512_m64",
         "name": name,
-        "shared_wg": 128,
+        "shared_wg": shared_workers,
         "dispatch_wg": 128,
-        "grid_wg": 256,
+        "grid_wg": shared_workers + DISPATCH_WORKERS,
         "cluster": "4,1,1",
         "lds_bytes": arena_bytes,
-        "ready_reset_entries": 16,
+        "ready_reset_entries": chunks,
         "metadata_ready_producers": 8,
         "sdma_queues": 4,
         "local_sdma_completion": True,
@@ -412,7 +416,7 @@ def build_shared128_fused(
             fx.Int32(3),
             value_attrs=attrs,
         ).launch(
-            grid=((SHARED_WORKERS + DISPATCH_WORKERS) // cm, cm),
+            grid=((shared_workers + DISPATCH_WORKERS) // cm, cm),
             block=(BLOCK_THREADS,),
             stream=stream,
         )

@@ -5,7 +5,7 @@
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64
@@ -53,16 +53,26 @@ def _load_gvs_source(
 def build_reduce_scatter_rendezvous(
     *, rank, world, tokens, hidden, route_k, partial_offset, flag_offset, source_rows
 ):
-    """Accepted EP4/T8192/H7168 profile, including scatter-ready completion."""
-    if (world, tokens, hidden, route_k) != (4, 8192, 7168, 8) or not 0 <= rank < world:
-        raise ValueError("Fused scatter profile requires EP4/T8192/H7168/topk8")
+    """EP4/T>=4096/H7168 profile, including scatter-ready completion."""
+    if (
+        (world, hidden, route_k) != (4, 7168, 8)
+        or tokens < 4096
+        or not 0 <= rank < world
+    ):
+        raise ValueError("Fused scatter profile requires EP4/T>=4096/H7168/topk8")
     if flag_offset <= 0 or flag_offset % 8 or partial_offset % 16:
         raise ValueError("Fused scatter needs aligned partials and ready flags")
-    if source_rows <= 0 or source_rows * hidden * 2 > 0xFFFFFFFF:
-        raise ValueError("Routed source extent exceeds the audited address range")
+    if not 0 < source_rows <= 0x7FFFFFFF:
+        raise ValueError("Routed row indices must fit the signed int32 route ABI")
     tile_m, chunk_h, group_parts, ring_stages, h_waves = 1, hidden, 4, 1, 7
     wave_h = chunk_h // h_waves
-    workers, task_buffers, cohort_size = (world * tokens, 1, 128)
+    # Keep the wrap-safe power-of-two arrival election. Tail WGs do no data
+    # work but retire normally; every real (origin, token) task remains unique.
+    workers, task_buffers, cohort_size = (
+        1 << (world * tokens - 1).bit_length(),
+        1,
+        128,
+    )
     output_cpol = 31
     fused_rendezvous, completion_group, arrival_bits = True, 0, 32
     padded_arrivals = False
@@ -120,7 +130,12 @@ def build_reduce_scatter_rendezvous(
             # Each wave checks both adjacent rows in one ballot. This avoids
             # another LDS metadata exchange before deciding on the paired copy.
             mapped_lane = fx.Int32(-1)
-            if lane < tile_m * route_k:
+            valid_task = (
+                fx.Boolean(True)
+                if const_expr(workers == world * tokens)
+                else tile_index < tokens
+            )
+            if (lane < tile_m * route_k) & valid_task:
                 mapped_lane = fx.Int32(load(route_map, first_row * route_k + lane))
             all_live_mask = fx.Int32(
                 fx.rocdl.ballot(fx.Int32.ir_type, mapped_lane >= 0)

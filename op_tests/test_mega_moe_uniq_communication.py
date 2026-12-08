@@ -57,16 +57,17 @@ def weighted_result(rows, slot, gids, weights, hidden):
 
 
 class ScatterCase:
-    def __init__(self, context, routing):
+    def __init__(self, context, routing, tokens=8192):
         self.rank, self.world = context.rank, context.world
         if self.world != 4:
             raise ValueError("Launch this test with four gfx1250 ranks")
-        self.tokens, self.hidden, self.capacity = 8192, 7168, 278528
+        self.tokens, self.hidden = tokens, 7168
+        self.capacity = (self.world * tokens * 8 + 64 * 255 + 255) // 256 * 256
         self.device = torch.device("cuda", context.local_rank)
         self.storages, self.guards = {}, {}
         layout = _ArenaLayout.of(
             [
-                ("partial", 4 * 8192 * 7168 * 2 + CANARY_BYTES),
+                ("partial", 4 * self.tokens * 7168 * 2 + CANARY_BYTES),
                 ("flags", 96 + CANARY_BYTES),
             ]
         )
@@ -82,38 +83,40 @@ class ScatterCase:
         )
         self.arena = SymmetricArena(self.communicator, layout)
         self.arena.zero("flags")
-        for key, size in (("partial", 4 * 8192 * 7168 * 2), ("flags", 96)):
+        for key, size in (("partial", 4 * self.tokens * 7168 * 2), ("flags", 96)):
             self.guards[key] = _from_gpu_ptr(
                 self.arena.local_ptr(key) + size, (CANARY_BYTES,), torch.uint8
             )
             self.guards[key].fill_(0xA5)
         self.partial = _from_gpu_ptr(
-            self.arena.local_ptr("partial"), (4, 8192, 7168), torch.bfloat16
+            self.arena.local_ptr("partial"), (4, self.tokens, 7168), torch.bfloat16
         )
         self.storages["grouped"], self.grouped = guarded(
             (self.capacity, 7168), torch.bfloat16, self.device
         )
         self.storages["routes"], self.routes = guarded(
-            (32768, 8), torch.int32, self.device
+            (self.world * self.tokens, 8), torch.int32, self.device
         )
         self.storages["output"], self.output = guarded(
-            (8192, 7168), torch.bfloat16, self.device
+            (self.tokens, 7168), torch.bfloat16, self.device
         )
         self.shared = torch.randn(
-            (8192, 7168), dtype=torch.bfloat16, device=self.device
+            (self.tokens, 7168), dtype=torch.bfloat16, device=self.device
         )
         self.counters = torch.tensor(
             [41, 0, 17, 0], dtype=torch.int64, device=self.device
         )
         self.sdma_epoch = torch.tensor([123], dtype=torch.int64, device=self.device)
         torch.manual_seed(0)
-        self.ids, self.weights = make_routing(32768, 64, 4, 8, self.device, routing)
-        local = self.ids[self.rank * 8192 : (self.rank + 1) * 8192]
+        self.ids, self.weights = make_routing(
+            self.world * self.tokens, 64, 4, 8, self.device, routing
+        )
+        local = self.ids[self.rank * self.tokens : (self.rank + 1) * self.tokens]
         self.local_ids = torch.cat(
             (
                 local,
                 torch.full(
-                    (8192, 1),
+                    (self.tokens, 1),
                     self.rank * 65 + 64,
                     dtype=torch.int32,
                     device=self.device,
@@ -124,7 +127,7 @@ class ScatterCase:
         self.scatter = build_reduce_scatter_rendezvous(
             rank=self.rank,
             world=4,
-            tokens=8192,
+            tokens=self.tokens,
             hidden=7168,
             route_k=8,
             source_rows=self.capacity,
@@ -132,7 +135,7 @@ class ScatterCase:
             flag_offset=layout.offsets["flags"],
         )
         self.combine = build_routed_combine(
-            world=4, tokens=8192, hidden=7168, experts=64, route_k=8
+            world=4, tokens=self.tokens, hidden=7168, experts=64, route_k=8
         )
         self.prepare(0)
 
@@ -145,7 +148,7 @@ class ScatterCase:
         self.routes.fill_(-1)
         self.routes.flatten()[owned] = destinations.to(torch.int32)
         self.grouped.fill_(float("nan"))
-        rows = torch.arange(32768, device=self.device)
+        rows = torch.arange(self.world * self.tokens, device=self.device)
         for slot in range(8):
             mapping = self.routes[:, slot]
             valid = mapping >= 0
@@ -160,11 +163,11 @@ class ScatterCase:
                 torch.bfloat16
             )
         self.reference = torch.zeros(
-            (4, 8192, 7168), dtype=torch.bfloat16, device=self.device
+            (4, self.tokens, 7168), dtype=torch.bfloat16, device=self.device
         )
-        rows = rows[self.rank * 8192 : (self.rank + 1) * 8192]
-        local_ids = self.ids[self.rank * 8192 : (self.rank + 1) * 8192]
-        weights = self.weights[self.rank * 8192 : (self.rank + 1) * 8192]
+        rows = rows[self.rank * self.tokens : (self.rank + 1) * self.tokens]
+        local_ids = self.ids[self.rank * self.tokens : (self.rank + 1) * self.tokens]
+        weights = self.weights[self.rank * self.tokens : (self.rank + 1) * self.tokens]
         self.present = torch.stack(
             [
                 ((local_ids >= 0) & (local_ids // 65 == peer)).any(-1)
@@ -172,7 +175,9 @@ class ScatterCase:
             ]
         )
         for peer in range(4):
-            acc = torch.zeros((8192, 7168), dtype=torch.float32, device=self.device)
+            acc = torch.zeros(
+                (self.tokens, 7168), dtype=torch.float32, device=self.device
+            )
             for slot in range(8):
                 valid = (local_ids[:, slot] >= 0) & (local_ids[:, slot] // 65 == peer)
                 values = weighted_result(
@@ -231,7 +236,10 @@ class ScatterCase:
         )
         if before is not None:
             assert int(self.counters[1].item()) == before[0] + 1
-            assert int(self.counters[3].item()) == (before[1] + 32768) & 0xFFFFFFFF
+            assert (
+                int(self.counters[3].item())
+                == (before[1] + self.scatter.scatter_completion_grid) & 0xFFFFFFFF
+            )
         for name, guard in self.guards.items():
             exact(torch.full_like(guard, 0xA5), guard, f"arena {name} canary")
         check_canaries(self.storages)
@@ -244,8 +252,8 @@ class ScatterCase:
 
 
 @benchmark()
-def test_scatter(context, routing):
-    case = ScatterCase(context, routing)
+def test_scatter(context, routing, tokens=8192):
+    case = ScatterCase(context, routing, tokens)
     graph = torch.cuda.CUDAGraph()
     try:
         case.run()
@@ -261,7 +269,7 @@ def test_scatter(context, routing):
             case.partial.fill_(float("nan"))
             case.output.fill_(float("nan"))
             if index == 2:
-                case.counters[3] = (1 << 32) - 32768
+                case.counters[3] = (1 << 32) - case.scatter.scatter_completion_grid
             torch.cuda.synchronize()
             dist.barrier()
             before = (int(case.counters[1].item()), int(case.counters[3].item()))
@@ -307,12 +315,13 @@ def main():
         choices=("uniform", "empty", "concentrated"),
         default=["uniform", "empty", "concentrated"],
     )
+    parser.add_argument("-t", "--tokens", type=int, nargs="+", default=[8192])
     args = parser.parse_args()
     context = Dist()
     try:
         rows = [
-            test_scatter(context, routing)
-            for (routing,) in itertools.product(args.routing)
+            test_scatter(context, routing, tokens)
+            for routing, tokens in itertools.product(args.routing, args.tokens)
         ]
         aiter.logger.info(
             "unique-comm scatter summary:\n%s",

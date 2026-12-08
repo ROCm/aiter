@@ -10,6 +10,7 @@ completion waits and publication protocol.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.expr import const_expr
 
 from .route_pack_gather_async import gather_async
 from .route_pack_gather_tail import gather_tail
@@ -53,6 +54,7 @@ def copy_expert_range(
     radix: fx.Constexpr[int],
     output_lds_lookahead: fx.Constexpr[int] = 0,
     payload_scale_mode: fx.Constexpr[int] = 0,
+    wide_addresses: fx.Constexpr[bool] = False,
 ):
     span = ((padded + quota * rows - 1) // (quota * rows)) * rows
     begin = start + worker * span
@@ -81,6 +83,21 @@ def copy_expert_range(
             radix,
             chunks,
         )
+        payload_output, scale_output, output_destination = (
+            output,
+            output_scales,
+            destination,
+        )
+        if const_expr(wide_addresses):
+            # M128 is a common boundary of the payload's M16 and scale's M128
+            # layouts. Rebase each batch in 64 bits; inner buffer offsets stay
+            # small even when the canonical APRE allocation exceeds 4 GiB.
+            base_rows = destination // 128 * 128
+            payload_output = fx.add_offset(output, fx.Int64(base_rows) * (hidden // 2))
+            scale_output = fx.add_offset(
+                output_scales, fx.Int64(base_rows) * (hidden // 32)
+            )
+            output_destination = destination - base_rows
         live_rows = total - (destination - start)
         stages = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, actual_rows // rows))
         first_stage = fx.Int32(0)
@@ -95,11 +112,11 @@ def copy_expert_range(
             gather_async(
                 payload,
                 scales,
-                output,
-                output_scales,
+                payload_output,
+                scale_output,
                 staging,
                 metadata + source_base,
-                destination,
+                output_destination,
                 named_rows,
                 hidden,
                 pad,
@@ -107,6 +124,7 @@ def copy_expert_range(
                 output_lds_lookahead,
                 input_cpol,
                 output_cpol,
+                wide_addresses,
             )
             first_stage = fx.Int32(
                 fx.rocdl.readfirstlane(fx.Int32.ir_type, named_rows // rows)
@@ -121,10 +139,10 @@ def copy_expert_range(
             )
             if stage_live <= 0:
                 fill_padding_stage(
-                    output,
-                    output_scales,
+                    payload_output,
+                    scale_output,
                     staging,
-                    destination + item * rows,
+                    output_destination + item * rows,
                     hidden,
                     rows,
                     threads,
@@ -135,11 +153,11 @@ def copy_expert_range(
                 gather_tail(
                     payload,
                     scales,
-                    output,
-                    output_scales,
+                    payload_output,
+                    scale_output,
                     staging,
                     metadata + source_base + item * rows,
-                    destination + item * rows,
+                    output_destination + item * rows,
                     stage_live,
                     hidden,
                     rows,
@@ -156,4 +174,5 @@ def copy_expert_range(
                     False,
                     output_lds_lookahead,
                     payload_scale_mode,
+                    wide_addresses,
                 )

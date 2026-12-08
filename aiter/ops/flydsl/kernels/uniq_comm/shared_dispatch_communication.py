@@ -57,14 +57,12 @@ SYS_NT = (3 << 3) | 1
 
 
 def build_communication(*, rank, world, tokens, hidden, experts, route_k, offsets):
-    if (world, tokens, hidden, experts, route_k) != (
-        4,
-        8192,
-        7168,
-        64,
-        8,
-    ) or not 0 <= rank < world:
-        raise ValueError("Unique communication requires EP4/T8192/H7168/E64/topk8")
+    if (
+        (world, hidden, experts, route_k) != (4, 7168, 64, 8)
+        or tokens < 4096
+        or not 0 <= rank < world
+    ):
+        raise ValueError("Unique communication requires EP4/T>=4096/H7168/E64/topk8")
     stage_rows = 64
     chunk_rows = 512
     dispatch_workers = 128
@@ -74,14 +72,11 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
     scale_first = True
     ready_release, self_dev_ht = True, False
     pair_scale_first, pair_same_queue = True, False
-    sticky_ready = True
     terminal_pause = 2
     _parallel_poll, _uniform_state = True, variant != "d76_counter_epoch"
     ready_order = (
         fx.AtomicOrdering.Release if ready_release else fx.AtomicOrdering.AcqRel
     )
-    single_ready_fence = True
-    assert tokens % (queues * chunk_rows) == 0
     chunk_rows = min(chunk_rows, tokens)
     chunks = (tokens + chunk_rows - 1) // chunk_rows
     peer_partition = variant == "d51_peer_vector4"
@@ -100,6 +95,32 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
         )
     )
     peers = world - 1
+
+    @flyc.jit
+    def await_metadata(ready_base: fx.Int64, first_chunk: fx.Int32, span: fx.Int32):
+        lane = fx.thread_idx.x % 32
+        target = fx.Int32(fx.Uint32(0xFFFFFFFF) >> (fx.Uint32(32) - fx.Uint32(span)))
+        completed = fx.Int32(0)
+        while completed != target:
+            observed = fx.Int64(0)
+            chunk = first_chunk + lane
+            if (lane < span) & ((completed & (fx.Int32(1) << lane)) == 0):
+                observed = comm.load_i64_acquire(ready_base + fx.Int64(chunk) * 8)
+            if const_expr(tokens % chunk_rows == 0):
+                producers = fx.Int32(chunk_rows // stage_rows * metadata_parts)
+            else:
+                # The final C512 chunk has ceil(live_rows/M64) producers;
+                # waiting for eight would hang when the token tail is shorter.
+                live_rows = fx.min(
+                    fx.Int32(chunk_rows), fx.Int32(tokens) - chunk * chunk_rows
+                )
+                producers = (live_rows + stage_rows - 1) // stage_rows * metadata_parts
+            complete_now = fx.Int32(
+                fx.rocdl.ballot(
+                    fx.Int32.ir_type, (lane < span) & (observed >= fx.Int64(producers))
+                )
+            )
+            completed = completed | complete_now
 
     @flyc.jit
     def wait_terminals(dev_comm: fx.Int64, phase: fx.Int64):
@@ -214,7 +235,6 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
         window = cco.Window(arena)
         # The preceding quant/fixture clears every current ready chunk.
         # No producer or communication WG may reset these counters here.
-        metadata_epoch = fx.Int64(1)
         ready_base = buf_base_i64(ready)
         if worker < peers:
             # SDMA completion phases remain independent, monotonic and
@@ -239,7 +259,15 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
             sdma = cco.DevComm(dev_comm).sdma()
             source_base = fx.Int64(window.lsa_ptr(fx.Int32(rank), 0))
             remote_base = fx.Int64(window.lsa_ptr(peer, 0))
-            lo, hi = tokens * wave // queues, tokens * (wave + 1) // queues
+            if const_expr(tokens % (queues * chunk_rows) == 0):
+                lo, hi = tokens * wave // queues, tokens * (wave + 1) // queues
+            else:
+                # Queue boundaries follow complete ready chunks, including
+                # exactly one truncated final chunk; COPY ranges remain disjoint.
+                lo = chunks * wave // queues * chunk_rows
+                hi = fx.min(
+                    fx.Int32(tokens), chunks * (wave + 1) // queues * chunk_rows
+                )
             position = fx.Int64(rank * tokens + lo)
 
             # Cached pointers avoid repeated Window address calculations. COPY
@@ -269,27 +297,20 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
                     signal_per_copy=False,
                     same_queue=pair_same_queue,
                 )
-            producers = chunk_rows // stage_rows * metadata_parts
-            span_chunks = tokens // queues // chunk_rows
-            assert 0 < span_chunks <= 32
-            completed = fx.Int32(0)
-            while completed != (1 << span_chunks) - 1:
-                observed = fx.Int64(0)
-                if (lane < span_chunks) & (
-                    ((completed & (fx.Int32(1) << lane)) == 0) if sticky_ready else True
+            if const_expr((chunks + queues - 1) // queues <= 32):
+                span_chunks = (hi + chunk_rows - 1) // chunk_rows - lo // chunk_rows
+                await_metadata(ready_base, lo // chunk_rows, span_chunks)
+            else:
+                # A ballot covers at most 32 chunks. Larger inputs keep Q4 and
+                # their terminal signal ABI while checking readiness in batches.
+                for first_chunk in range(
+                    lo // chunk_rows, (hi + chunk_rows - 1) // chunk_rows, 32
                 ):
-                    chunk = lo // chunk_rows + lane
-                    observed = comm.load_i64_acquire(ready_base + fx.Int64(chunk) * 8)
-                complete_now = fx.Int32(
-                    fx.rocdl.ballot(
-                        fx.Int32.ir_type,
-                        (lane < span_chunks)
-                        & (observed >= metadata_epoch * fx.Int64(producers)),
+                    span_chunks = fx.min(
+                        fx.Int32(32), (hi + chunk_rows - 1) // chunk_rows - first_chunk
                     )
-                )
-                completed = completed | complete_now if sticky_ready else complete_now
-            for _ in range_constexpr(1 if single_ready_fence else span_chunks):
-                comm.fence_agent_acquire()
+                    await_metadata(ready_base, first_chunk, span_chunks)
+            comm.fence_agent_acquire()
             # A terminal ATOMIC follows all COPY packets on each queue.
             # The no-quiet variants retain a full rank rendezvous: every
             # receiver has observed its terminal signals before any rank

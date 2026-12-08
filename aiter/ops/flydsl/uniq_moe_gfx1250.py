@@ -3,7 +3,7 @@
 
 """EP4 token/peer-deduplicated dispatch with a local shared expert.
 
-The accepted T8192/H7168/I2048 profile quantizes before dispatch, runs shared
+The EP4 T>=4096/H7168/I2048 profile quantizes before dispatch, runs shared
 GEMM1/GEMM2 beside SDMA dispatch in one fused launch, packs received routes,
 and reduces routed BF16 results before one partial per token/rank is returned.
 Routed weights are applied inside GEMM2. Other profiles use the existing
@@ -48,10 +48,10 @@ def supports_unique_comm(recipe, geometry):
             geometry.topk,
             geometry.model_dim,
             geometry.inter_dim,
-            geometry.max_tokens_per_rank,
             geometry.shared_experts_per_rank,
         )
-        == (4, 260, 9, 7168, 2048, 8192, 1)
+        == (4, 260, 9, 7168, 2048, 1)
+        and geometry.max_tokens_per_rank >= 4096
         and recipe.dispatch.value == "compact"
         and recipe.combine.value == "fused_scatter"
         and recipe.dispatch_wire == "fp4"
@@ -99,6 +99,7 @@ class UniqueCommMoE:
             g.inter_dim,
         )
         self.experts, self.route_k = 64, 8
+        self.shared_tokens = (self.tokens + 255) // 256 * 256
         rows = self.tokens * g.world_size
         # Worst case: all eight routes of all origins arrive here. Each expert
         # prefix is padded to M256; allocation capacity is not the live extent.
@@ -125,7 +126,7 @@ class UniqueCommMoE:
         self.routes = self._empty((rows, self.route_k), torch.int32)
         self.inverse = self._empty((self.capacity,), torch.int32)
         self.row_weights = self._empty((self.capacity, 2), torch.int32)
-        for suffix, m in (("", self.capacity), ("shared_", self.tokens)):
+        for suffix, m in (("", self.capacity), ("shared_", self.shared_tokens)):
             for stage, k in ((1, self.hidden), (2, self.inter)):
                 setattr(
                     self, f"{suffix}a{stage}", self._empty((1, m, k // 2), torch.uint8)
@@ -139,9 +140,11 @@ class UniqueCommMoE:
                 self.grouped = self._empty(
                     (1, self.capacity, self.hidden), torch.bfloat16
                 )
-        self.shared_out = self._empty((1, self.tokens, self.hidden), torch.bfloat16)
+        self.shared_out = self._empty(
+            (1, self.shared_tokens, self.hidden), torch.bfloat16
+        )
         self.shared_ends = torch.full(
-            (1,), self.tokens, dtype=torch.int32, device=self.device
+            (1,), self.shared_tokens, dtype=torch.int32, device=self.device
         )
         self.output = self._empty((self.tokens, self.hidden), torch.bfloat16)
         cu_count = torch.cuda.get_device_properties(self.device).multi_processor_count
@@ -186,10 +189,10 @@ class UniqueCommMoE:
         self.fused_dispatch_state = torch.zeros(
             2, dtype=torch.int64, device=self.device
         )
-        # Quant resets exactly the first 16 int64 chunk counters. The following
+        # Quant resets one int64 counter per C512 chunk (16 at T8192). The following
         # 64 reserved words and the independent, monotonic SDMA epoch are kept.
         self.dispatch_ready_storage = torch.zeros(
-            80, dtype=torch.int64, device=self.device
+            (self.tokens + 511) // 512 + 64, dtype=torch.int64, device=self.device
         )
         self.quant_pack = build_quant_preshuffle(tokens=self.tokens, hidden=self.hidden)
         dimensions = {
@@ -223,8 +226,10 @@ class UniqueCommMoE:
         )
         self._weight_views = self._weight_key = None
         logger.info(
-            "unique-comm: S292/D268 C512/M64, shared=128 WG dispatch=128 WG; "
-            "reset16; route=%s; SR02 scatter-ready fused",
+            "unique-comm: S292/D268 C512/M64, T=%d padded_shared=%d; "
+            "route=%s; SR02 scatter-ready fused",
+            self.tokens,
+            self.shared_tokens,
             self.route["configuration"],
         )
 
@@ -283,7 +288,9 @@ class UniqueCommMoE:
 
     def forward(self, x, weights, ids, *, w1, w2, w1_scale, w2_scale):
         if x.shape != (self.tokens, self.hidden):
-            raise ValueError("unique-comm requires the fixed T8192/H7168 profile")
+            raise ValueError(
+                f"unique-comm requires input shape {(self.tokens, self.hidden)}"
+            )
         w = self._weights(w1, w2, w1_scale, w2_scale)
         self._quantize(x)
         self._shared_dispatch_inputs(ids, weights, w)

@@ -31,8 +31,8 @@ def flydsl_grouped_gemm_a8w4_masked(
     applies each routed weight before rounding its local output to BF16.
     Raw pointers avoid the signed 32-bit tensor-shape ABI for the workspace.
     """
-    if stage1_act not in (0, 1) or contiguous_m != 278528:
-        raise ValueError("Routed GEMM requires the fixed unique-comm capacity")
+    if stage1_act not in (0, 1) or contiguous_m <= 0 or contiguous_m % 256:
+        raise ValueError("Routed GEMM requires a positive M256-aligned capacity")
     first = bool(stage1_act)
     if (N, K) != ((4096, 7168) if first else (7168, 2048)):
         raise ValueError("Routed GEMM requires H7168/I2048")

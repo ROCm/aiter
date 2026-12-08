@@ -238,22 +238,34 @@ def _store_quant_apre_async(
 
 @flyc.jit
 def _typed_quant_input(
-    x: fx.Pointer, row: fx.Int32, column: fx.Int32, hidden: fx.Constexpr[int]
+    x: fx.Pointer,
+    row: fx.Int32,
+    column: fx.Int32,
+    hidden: fx.Constexpr[int],
+    tokens: fx.Constexpr[int],
 ):
-    # The fixed T8192/H7168 input fits below 2**32 bytes.
-    # Zero-extend the uniform byte offset into the SGPR base;
-    # only the small within-row column enters GVS VADDR.
-    row_bytes = fx.Uint32(comm.wave_uniform_i32(row)) * (hidden * 2)
-    base = fx.Int64(buf_base_i64(x)) + fx.Int64(row_bytes)
+    # Preserve the accepted small-offset path and widen before multiplication
+    # when the input crosses 4 GiB. Only the within-row column enters VADDR.
+    if const_expr(tokens * hidden * 2 <= 0xFFFFFFFF):
+        row_bytes = fx.Int64(fx.Uint32(comm.wave_uniform_i32(row)) * (hidden * 2))
+    else:
+        row_bytes = fx.Int64(comm.wave_uniform_i32(row)) * (hidden * 2)
+    base = fx.Int64(buf_base_i64(x)) + row_bytes
     ptype = fx.PointerType.get(fx.BFloat16.ir_type, fx.AddressSpace.Global, 16)
     pointer = fx.inttoptr(ptype, base) + column
-    return fx.generic_load(pointer, count=8, nontemporal=True)
+    if const_expr(tokens % 256 == 0):
+        return fx.generic_load(pointer, count=8, nontemporal=True)
+    values = fx.Vector.filled(8, 0.0, fx.BFloat16)
+    if row < tokens:
+        values = fx.generic_load(pointer, count=8, nontemporal=True)
+    return values
 
 
 def build_quant_preshuffle(*, tokens, hidden):
     """Use a small LDS transpose to coalesce the additional shared-APRE stores."""
-    if (tokens, hidden) != (8192, 7168):
-        raise ValueError("Unique communication requires EP4/T8192/H7168/E64/topk8")
+    if tokens < 4096 or hidden != 7168:
+        raise ValueError("Unique communication requires T>=4096/H7168")
+    shared_tokens = (tokens + 255) // 256 * 256
     threads = 512
     tile_h = 3584
     unroll = True
@@ -271,12 +283,7 @@ def build_quant_preshuffle(*, tokens, hidden):
     dispatch_system_stores = True
     apre_scale_cpol = 0
     dispatch_store_cpol = 24
-    reset_ready_chunks = 16
-    if (
-        not isinstance(reset_ready_chunks, int)
-        or not 0 <= reset_ready_chunks <= threads
-    ):
-        raise ValueError("Ready reset must fit within the first quant workgroup")
+    reset_ready_chunks = (tokens + 511) // 512
     dispatch_cpol = dispatch_store_cpol or (
         25 if dispatch_system_stores else 23 if data_cpol else 0
     )
@@ -286,8 +293,7 @@ def build_quant_preshuffle(*, tokens, hidden):
     # uc222: three paired isolated rounds accepted batched scale stores.
     # Keep all shuffles at full EXEC; only publication shares one predicate.
     defer_scale_output = (
-        tokens == 8192
-        and hidden == 7168
+        hidden == 7168
         and threads == 512
         and tile_h == 3584
         and tile_rows == 16
@@ -325,8 +331,19 @@ def build_quant_preshuffle(*, tokens, hidden):
         dispatch_ready: fx.Pointer,
     ):
         tid = fx.thread_idx.x
-        if (fx.block_idx.x == 0) & (tid < reset_ready_chunks):
-            store(view(dispatch_ready, fx.Int64), tid, fx.Int64(0), fx.Int64)
+        if const_expr(reset_ready_chunks <= threads):
+            if (fx.block_idx.x == 0) & (tid < reset_ready_chunks):
+                store(view(dispatch_ready, fx.Int64), tid, fx.Int64(0), fx.Int64)
+        else:
+            if fx.block_idx.x == 0:
+                for part in range_constexpr(
+                    (reset_ready_chunks + threads - 1) // threads
+                ):
+                    index = part * threads + tid
+                    if index < reset_ready_chunks:
+                        store(
+                            view(dispatch_ready, fx.Int64), index, fx.Int64(0), fx.Int64
+                        )
         wave, lane = tid // 32, tid % 32
         m_group, h_tile = fx.block_idx.x // h_tiles, fx.block_idx.x % h_tiles
         _xb = view(x, fx.BFloat16, unit_elems=8, unit_stride=1)
@@ -351,7 +368,9 @@ def build_quant_preshuffle(*, tokens, hidden):
                 for part in range_constexpr(max(input_prefetch, 1)):
                     within = (group * max(input_prefetch, 1) + part) * 256 + lane * 8
                     fragments.append(
-                        _typed_quant_input(x, row, h_tile * tile_h + within, hidden)
+                        _typed_quant_input(
+                            x, row, h_tile * tile_h + within, hidden, tokens
+                        )
                     )
                 output_exponents = []
                 for part in range_constexpr(max(input_prefetch, 1)):
@@ -368,12 +387,13 @@ def build_quant_preshuffle(*, tokens, hidden):
                         )
                     )
                     output_exponents.append(exponent)
-                    store(
-                        qb,
-                        row * (hidden // 8) + col // 8,
-                        word,
-                        cache_modifier=dispatch_cpol,
-                    )
+                    if const_expr(shared_tokens == tokens) or row < tokens:
+                        store(
+                            qb,
+                            row * (hidden // 8) + col // 8,
+                            word,
+                            cache_modifier=dispatch_cpol,
+                        )
                     lds_word = (
                         (within_row // 16 * (tile_h // 32) + within_col // 32) * 16
                         + within_row % 16
@@ -422,7 +442,11 @@ def build_quant_preshuffle(*, tokens, hidden):
                     + h_tile * (tile_h // 128)
                     + scale_column
                 )
-                store(sb, scale_offset, scale_value, cache_modifier=dispatch_cpol)
+                if (
+                    const_expr(shared_tokens == tokens)
+                    or m_group * tile_rows + scale_row < tokens
+                ):
+                    store(sb, scale_offset, scale_value, cache_modifier=dispatch_cpol)
         for part in range_constexpr((scale_words + threads - 1) // threads):
             word_index = part * threads + tid
             if word_index < scale_words:
@@ -453,7 +477,9 @@ def build_quant_preshuffle(*, tokens, hidden):
         stream: fx.Stream,
     ):
         kernel(x, q, scales, shared_q, shared_scales, dispatch_ready).launch(
-            grid=(tokens // tile_rows * h_tiles,), block=(threads,), stream=stream
+            grid=(shared_tokens // tile_rows * h_tiles,),
+            block=(threads,),
+            stream=stream,
         )
 
     # uc116: three paired isolated rounds accepted direct VMEM input and

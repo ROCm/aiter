@@ -67,6 +67,7 @@ def gather_tail(
     q_then_s_input: fx.Constexpr[bool] = False,
     output_lds_lookahead: fx.Constexpr[int] = 0,
     payload_scale_mode: fx.Constexpr[int] = 0,
+    wide_addresses: fx.Constexpr[bool] = False,
 ):
     """Stage M16/M32/M64; store the exact M16 payload/M128 scale ABI."""
     tid = fx.Uint32(fx.thread_idx.x) if const_expr(unsigned_output) else fx.thread_idx.x
@@ -120,11 +121,16 @@ def gather_tail(
             # FlyDSL has no typed readfirstlane. This metadata address is
             # uniform inside a wave; its SGPR result controls whole-row loads.
             row_source = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, row_source))
+            source_index = (
+                fx.Int64(row_source) if const_expr(wide_addresses) else row_source
+            )
             if row_source >= 0:
                 for batch in range_constexpr((q_vectors + 31) // 32):
                     unit = batch * 32 + lane
                     if unit < q_vectors:
-                        gp = fx.add_offset(gq, row_source * q_words + unit * 4).llvm_ptr
+                        gp = fx.add_offset(
+                            gq, source_index * q_words + unit * 4
+                        ).llvm_ptr
                         lp = fx.recast_iter(
                             fx.Int8, fx.add_offset(qp, row * q_pitch + unit * 4)
                         ).llvm_ptr
@@ -139,7 +145,7 @@ def gather_tail(
                         unit = batch * 32 + lane
                         if unit < s_words // 4:
                             gp = fx.add_offset(
-                                gs, row_source * s_words + unit * 4
+                                gs, source_index * s_words + unit * 4
                             ).llvm_ptr
                             lp = fx.recast_iter(
                                 fx.Int8, fx.add_offset(sp, row * s_pitch + unit * 4)
@@ -152,7 +158,7 @@ def gather_tail(
                         unit = batch * 32 + lane
                         if unit < s_words // 2:
                             gp = fx.add_offset(
-                                gs, row_source * s_words + unit * 2
+                                gs, source_index * s_words + unit * 2
                             ).llvm_ptr
                             lp = fx.recast_iter(
                                 fx.Int8, fx.add_offset(sp, row * s_pitch + unit * 2)

@@ -4,6 +4,7 @@
 """Single-GPU checks for retained unique-communication MoE kernels."""
 
 import argparse
+import itertools
 import math
 
 import flydsl.compiler as flyc
@@ -67,9 +68,14 @@ def run_torch_quant(x):
 
 def exact(ref, out, name):
     assert ref.shape == out.shape, name
-    error = checkAllclose(ref.float(), out.float(), rtol=0, atol=0, msg=name)
-    assert error == 0 and torch.equal(ref, out), name
-    return error
+    # Bound reference temporaries when a route tail exercises >4 GiB APRE
+    # storage. Every element is still checked against the independent oracle.
+    left, right = ref.reshape(-1), out.reshape(-1)
+    for first in range(0, ref.numel(), 1 << 24):
+        a, b = left[first : first + (1 << 24)], right[first : first + (1 << 24)]
+        error = checkAllclose(a.float(), b.float(), rtol=0, atol=0, msg=name)
+        assert error == 0 and torch.equal(a, b), name
+    return 0
 
 
 def add_metrics(ret, name, us, nbytes, flops=0):
@@ -104,24 +110,26 @@ def measure(fn):
 
 
 class RouteCase:
-    def __init__(self, owner):
+    def __init__(self, owner, tokens=8192):
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.world, self.tokens, self.hidden, self.experts, self.topk = (
             4,
-            8192,
+            tokens,
             7168,
             64,
             8,
         )
-        self.owner, self.capacity = owner, 278528
+        self.owner = owner
+        rows = self.world * self.tokens
+        self.capacity = (rows * self.topk + self.experts * 255 + 255) // 256 * 256
         torch.manual_seed(0)
-        ids, self.weights = make_routing(32768, 64, 4, 8, self.device)
+        ids, self.weights = make_routing(rows, 64, 4, 8, self.device)
         self.ids = ids.masked_fill(ids // 65 != owner, -1)
         self.q = torch.randint(
-            0, 256, (32768, 3584), dtype=torch.uint8, device=self.device
+            0, 256, (rows, 3584), dtype=torch.uint8, device=self.device
         )
         self.scales = torch.randint(
-            113, 134, (32768, 224), dtype=torch.uint8, device=self.device
+            113, 134, (rows, 224), dtype=torch.uint8, device=self.device
         )
         self.storages, self.out = {}, {}
         shapes = {
@@ -129,7 +137,7 @@ class RouteCase:
             "starts": ((64,), torch.int32),
             "ends": ((64,), torch.int32),
             "cursors": ((64,), torch.int32),
-            "routes": ((32768, 8), torch.int32),
+            "routes": ((rows, 8), torch.int32),
             "inverse": ((self.capacity,), torch.int32),
             "row_weights": ((self.capacity, 2), torch.int32),
             "q": ((self.capacity, 3584), torch.uint8),
@@ -142,7 +150,7 @@ class RouteCase:
         dimensions = {
             "rank": self.owner,
             "world": 4,
-            "tokens": 8192,
+            "tokens": self.tokens,
             "hidden": 7168,
             "experts": 64,
             "route_k": 8,
@@ -276,25 +284,32 @@ class RouteCase:
 def test_quant(tokens=8192, hidden=7168):
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(0)
-    x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device)
+    input_storage, x = guarded((tokens, hidden), torch.bfloat16, device)
+    x.copy_(torch.randn_like(x))
     x[0].zero_()
     x[1].mul_(1e-4)
     x[-1].mul_(256)
     q, s = run_torch_quant(x)
+    padded_tokens = (tokens + 255) // 256 * 256
+    padded = torch.cat(
+        (x, torch.zeros((padded_tokens - tokens, hidden), dtype=x.dtype, device=device))
+    )
+    shared_q, shared_s = run_torch_quant(padded)
     reference = {
         "q": q,
         "s": s,
-        "apre": q.reshape(tokens // 16, 16, hidden // 32, 16)
+        "apre": shared_q.reshape(padded_tokens // 16, 16, hidden // 32, 16)
         .transpose(1, 2)
         .contiguous(),
-        "apre_s": s.reshape(tokens // 128, 128, hidden // 128, 4)
+        "apre_s": shared_s.reshape(padded_tokens // 128, 128, hidden // 128, 4)
         .transpose(1, 2)
         .contiguous(),
     }
-    storages, out = {}, {}
+    storages, out = {"input": input_storage}, {}
     for key, value in reference.items():
         storages[key], out[key] = guarded(value.shape, torch.uint8, device)
-    storages["ready"], ready = guarded((80,), torch.int64, device)
+    chunks = (tokens + 511) // 512
+    storages["ready"], ready = guarded((chunks + 64,), torch.int64, device)
     exe = build_quant_preshuffle(tokens=tokens, hidden=hidden)
 
     def run():
@@ -308,8 +323,10 @@ def test_quant(tokens=8192, hidden=7168):
         return out["q"]
 
     def check():
-        exact(torch.zeros_like(ready[:16]), ready[:16], "ready reset16")
-        exact(torch.full_like(ready[16:], 0x13579), ready[16:], "reserved ready64")
+        exact(torch.zeros_like(ready[:chunks]), ready[:chunks], "ready chunk reset")
+        exact(
+            torch.full_like(ready[chunks:], 0x13579), ready[chunks:], "reserved ready64"
+        )
         for key, value in reference.items():
             exact(value, out[key], f"quant {key}")
         check_canaries(storages)
@@ -322,23 +339,30 @@ def test_quant(tokens=8192, hidden=7168):
     with torch.cuda.graph(graph):
         run()
     for initial in (8, 16, 123):
-        ready[:16].fill_(initial)
+        ready[:chunks].fill_(initial)
         graph.replay()
         torch.cuda.synchronize()
         check()
     graph.reset()
-    ret = {"gfx": get_gfx_runtime(), "ready_reset_bytes": 128}
+    ret = {"gfx": get_gfx_runtime(), "ready_reset_bytes": chunks * 8}
     for name, fn in {"production": run}.items():
         us = measure(fn)
         torch.cuda.synchronize()
         check()
-        add_metrics(ret, name, us, tokens * hidden * (2 + 2 * (0.5 + 1 / 32)) + 128)
+        add_metrics(
+            ret,
+            name,
+            us,
+            tokens * hidden * (2 + 0.5 + 1 / 32)
+            + padded_tokens * hidden * (0.5 + 1 / 32)
+            + chunks * 8,
+        )
     return ret
 
 
 @benchmark()
-def test_route(owner):
-    case = RouteCase(owner)
+def test_route(owner, tokens=8192):
+    case = RouteCase(owner, tokens)
     fn = case.callback()
     original = {
         key: getattr(case, key).clone() for key in ("ids", "q", "scales", "weights")
@@ -442,12 +466,19 @@ def main():
     parser.add_argument(
         "--owners", type=int, nargs="+", choices=range(4), default=[0, 3]
     )
+    parser.add_argument("-t", "--tokens", type=int, nargs="+", default=[8192])
     args = parser.parse_args()
     for mode in args.modes:
         rows = (
-            [test_route(owner) for owner in args.owners]
+            [
+                test_route(owner, tokens)
+                for owner, tokens in itertools.product(args.owners, args.tokens)
+            ]
             if mode == "route"
-            else [(test_quant if mode == "quant" else test_combine)()]
+            else [
+                (test_quant if mode == "quant" else test_combine)(tokens)
+                for tokens in args.tokens
+            ]
         )
         aiter.logger.info(
             "unique-comm %s summary:\n%s",
