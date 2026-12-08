@@ -35,6 +35,18 @@ def supported(m: int) -> bool:
     return COOP_ROWS[0] <= m <= COOP_ROWS[1]
 
 
+# The rows where the shuffled activation pays: measured (gfx950, one GPU, cold cache) the chain's QKV kernel row vs
+# shuffled at m 8 / 16 / 32 / 64: 6.44 / 6.38, 7.00 / 6.56, 7.80 / 7.24, 10.28 / 8.68 us, while the pull AR's
+# shuffled output costs up to ~0.5 us more at 8 rows; from 17 rows (two row tiles) on the pair is faster.
+SHUFFLED_ROWS = (17, COOP_ROWS[1])
+
+
+def shuffled_activation_preferred(m: int) -> bool:
+    """Whether a producer that can write either layout should give the chain ``activation_layout="shuffled"`` at
+    ``m`` rows (the AR + RMSNorm's ``shuffle=True``); the row layout elsewhere."""
+    return SHUFFLED_ROWS[0] <= m <= SHUFFLED_ROWS[1]
+
+
 def supported_split(m: int) -> bool:
     return _splitk.supported(m)
 
