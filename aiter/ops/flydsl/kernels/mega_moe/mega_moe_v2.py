@@ -62,10 +62,20 @@ class MegaMoEV2:
         max_tok_per_rank: int, mega_scheme: str = "fixedslot", stage2_p2p_quant: str = "auto",
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-        large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False):
+        large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False,
+        combine_wire: str = "auto"):
     # fmt: on
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
+        # combine_wire="bf16": every route this instance builds sends its combine rows as BF16; a route that
+        # cannot is not built. "auto": each route's own choice (stage2_p2p_quant, the tuned configs).
+        if combine_wire not in ("auto", "bf16"):
+            raise ValueError(f"combine_wire must be 'auto' or 'bf16', got {combine_wire!r}")
+        self.combine_wire = combine_wire
+        if combine_wire == "bf16":
+            if stage2_p2p_quant not in ("auto", "none"):
+                raise ValueError(f"combine_wire='bf16' conflicts with stage2_p2p_quant={stage2_p2p_quant!r}")
+            stage2_p2p_quant = "none"
         if experts % world_size != 0:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
@@ -125,6 +135,15 @@ class MegaMoEV2:
             fanout_masks=self._initial_fanout_masks,
         )
         num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
+        large_m = (
+            fused
+            and routed
+            and self.mtpr in LARGE_M_MTPRS
+            and (self.world_size, self.epr, self.model_dim, self.inter_dim)
+            not in SMALL_M_ONLY_LAYOUTS
+        )
+        # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged.
+        self.large_m_dropped = large_m and combine_wire == "bf16"
         self._bundle_plan = build_mega_moe_bundle_plan(
             self.mtpr,
             a_dtype=self._a_dtype,
@@ -136,13 +155,7 @@ class MegaMoEV2:
             small_m_mtprs=(
                 tuple(small_m_mtprs) if fused and small_m_cu_supported(num_cu) else ()
             ),
-            large_m=(
-                fused
-                and routed
-                and self.mtpr in LARGE_M_MTPRS
-                and (self.world_size, self.epr, self.model_dim, self.inter_dim)
-                not in SMALL_M_ONLY_LAYOUTS
-            ),
+            large_m=large_m and not self.large_m_dropped,
         )
         self._active_bundle_entry = None
         self.max_recv = self.world_size * self.mtpr
@@ -232,6 +245,7 @@ class MegaMoEV2:
                     payload_arena=self._payload_arena if m in self._small_m_shared else None,
                     s1_output_arena=self._s1_output_arena,
                     combine_input=self._combine_input if m in self._small_m_shared else None,
+                    bf16_wire=combine_wire == "bf16",
                 )
                 for m in self._bundle_plan.small_m_mtprs
             ]
@@ -244,6 +258,8 @@ class MegaMoEV2:
                 f", small-input capacities {plan.small_m_mtprs}" if plan.small_m_mtprs else "",
                 ", large-input route" if plan.large_m else "",
             )
+            if self.large_m_dropped:
+                logger.warning("MegaMoEV2 combine_wire='bf16': large-input route not built (FP8 combine only)")
 
     @property
     def small_m_mtpr(self) -> int:
@@ -285,6 +301,31 @@ class MegaMoEV2:
                 f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
             )
         return self._bundle_plan.route_for(max_tokens, small_m=small_m)
+
+    def _small_m_runtime(self, capacity):
+        return self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
+
+    def m_tile(self, max_tokens: int | None = None, run_tokens: int | None = None) -> int:
+        """Rows of one expert m-tile (the Stage1 sort_block_m) of the config forward(max_tokens=max_tokens)
+        launches on a rank with ``run_tokens`` rows (default: ``max_tokens``, the call's largest rank, or the
+        instance capacity when both are None).
+
+        The route and its config are selected as forward() selects them: the large-input route by
+        ``max_tokens`` (the same on every rank), the small-input and staged routes by this rank's rows;
+        ``max_tokens=None`` keeps forward()'s staged route. Describes forward() only, not forward_prequant().
+        """
+        max_tokens = None if max_tokens is None else int(max_tokens)
+        if run_tokens is None:
+            run_tokens = self.mtpr if max_tokens is None else max_tokens
+        run_tokens = int(run_tokens)
+        route, capacity = self._route(run_tokens, max_tokens)
+        if route == ROUTE_LARGE_M:
+            config = self._large_m.launch_config(max_tokens)
+        elif route == ROUTE_SMALL_M:
+            config = self._small_m_runtime(capacity).launch_config(run_tokens)
+        else:
+            config = self._staged_entry(run_tokens).config
+        return config.stage1.sort_block_m
 
     def _fused_runtimes(self):
         # Weights are first bound while __init__ is still building the routes.
@@ -842,8 +883,13 @@ class MegaMoEV2:
             out_dtype=self._a_dtype,
         )
 
+    def _staged_entry(self, run_tokens: int):
+        """The staged route's bundle entry for a call with ``run_tokens`` rows on
+        this rank: what `_select_config` launches and `m_tile` reads."""
+        return self._bundle_plan.entry_for_tokens(run_tokens)
+
     def _select_config(self, tokens: int) -> MegaMoEConfig:
-        entry = self._bundle_plan.entry_for_tokens(tokens)
+        entry = self._staged_entry(tokens)
         config = entry.config
         self._active_bundle_entry = entry
         self._active_config = config
@@ -1209,8 +1255,7 @@ class MegaMoEV2:
                 x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens
             )
         if route == ROUTE_SMALL_M:
-            runtime = self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
-            return runtime.forward(
+            return self._small_m_runtime(capacity).forward(
                 x_bf16, wts, topk_ids, slice_output=slice_output
             )
         run_tokens = check_forward_inputs(

@@ -13,7 +13,8 @@ the staged, small-input (MTPR 256 and 512) and large-input routes side by side,
 each call's route picked by forward(max_tokens=...). Accuracy against the fp32
 reference and the pinned staged route (uneven, idle, padded ranks), per-layer
 weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
-rows, CUDA graph replay against eager, and paired timing against the staged route.
+rows, CUDA graph replay against eager, m_tile() against the m-tile each routed call
+launched, and paired timing against the staged route.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
 8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) or Kimi-K2.6 (--network kimi_k26, a8w4 only) on 8 ranks,
 DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
@@ -29,13 +30,11 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 2 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4
-    # MiniMax-M3.1 EP4 with its SwiGLU-OAI activation, staged route:
-    torchrun --nproc-per-node 4 test_mega_moe_v2.py --network m31 --bs-list 1,104,512 --accuracy-max-bs 512
     # V4.1-Flash's FP8 shared expert (shared_in) against routed + dense, bit for bit, and timed:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
-    # its fused small-input route (a call above 512 rows goes staged):
+    # MiniMax-M3.1 EP4 (SwiGLU-OAI), every built route on a BF16 combine wire:
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network m31 --mtpr 1024 \
-        --check-time-acc --time-bs 104,144,152
+        --combine-wire bf16 --check-time-acc --time-bs 104,144,152
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --max-tok-per-rank 16384 --quant a4w4 \
         --expect-large-m --compare-main --bs-list 513,4096,8192,16384 --accuracy-max-bs 16384
     # V4.1-Flash EP4 with R=16 EPLB redundant experts (400 physical, 100 a rank; R per world size:
@@ -56,6 +55,7 @@ import argparse
 import contextlib
 import os
 from dataclasses import replace
+from itertools import pairwise
 from types import SimpleNamespace
 
 os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "40G")
@@ -74,6 +74,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
+    TOKEN_BUCKETS,
     FusedStage1Knobs,
     FusedStage2Knobs,
     fused_layout_supported,
@@ -1467,6 +1468,7 @@ def _routes_instance(args, rank, world, device):
         large_m_state_slots=args.large_m_state_slots,
         small_m_mtprs=tuple(args.small_m_mtprs),
         routed=True,
+        combine_wire=args.combine_wire,
         **{k: v for k, v in net.items() if k != "logical_experts"},
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
@@ -1512,6 +1514,34 @@ def _routes_instance(args, rank, world, device):
         large_m=moe._large_m is not None,
         failures=[],
     )
+
+
+def _non_bf16_wire_routes(moe):
+    """Routes of the instance that can send a non-BF16 combine row (each token bucket they may launch)."""
+    bad = [
+        f"staged bucket {e.token_bucket} ({e.config.p2p_quant})"
+        for e in moe._bundle_plan.entries
+        if e.config.p2p_quant != "none"
+    ]
+    bad += [
+        f"small-input mtpr {rt.mtpr} bucket {bucket}"
+        for rt in moe._small_m_runtimes
+        for bucket, config in rt._configs.items()
+        if not (config.fused_stage1.bf16_rows_always or config.fused_stage1.tok_done)
+    ]
+    if moe._large_m is not None:
+        bad.append("large-input (FP8 combine only)")
+    return bad
+
+
+def _fp8_peers(moe, device):
+    """Small-input combine flags, over all ranks, whose sender sent FP8 rows in its last launch (each peer
+    publishes its flag as flag << 1 | FP8 rows)."""
+    n = sum(
+        int((rt.comb_op.shmem_xdev_bar_mem[: moe.world_size] & 1).sum())
+        for rt in moe._small_m_runtimes
+    )
+    return int(_reduce_float(n, device, dist.ReduceOp.SUM))
 
 
 def _routes_replicas(ctx, args):
@@ -1656,9 +1686,13 @@ def _routes_edges(ctx, args):
         _barrier()
         rel_ref = _rel_l2(out, _moe_reference(moe, xi, wi, ii, ctx.refw[0]))
         ok = rel_ref < args.rtol and _all_ranks(torch.isfinite(out).all(), device)
+        fp8_peers = _fp8_peers(moe, device)
+        if moe.combine_wire == "bf16":
+            ok = ok and fp8_peers == 0
         if rank == 0:
             print(
-                f"[EDGE] {name} tpr={n} relL2_vs_ref={rel_ref:.6f} {'PASS' if ok else 'FAIL'}",
+                f"[EDGE] {name} tpr={n} relL2_vs_ref={rel_ref:.6f} fp8_peers={fp8_peers} "
+                f"{'PASS' if ok else 'FAIL'}",
                 flush=True,
             )
         if not ok:
@@ -1810,6 +1844,66 @@ def _routes_graph(ctx, args):
     if not ok:
         ctx.failures.append("graph")
     del graph
+    _barrier()
+
+
+def _routes_m_tile(ctx, args):
+    """m_tile() against the m-tile of the config each routed call launched, at every route and token-bucket
+    boundary up to the capacity; rank r holds (world - r) / world of the call's max_tokens rows.
+    """
+    moe, rank, world, device, net = ctx.moe, ctx.rank, ctx.world, ctx.device, ctx.net
+    points = {1, moe.mtpr}
+    for buckets in (TOKEN_BUCKETS, FUSED_TOKEN_BUCKETS):
+        for lo, hi in pairwise(buckets):
+            # nearest_token_bucket takes hi from the midpoint up.
+            mid = (lo + hi + 1) // 2
+            points |= {mid - 1, mid}
+    for capacity in moe._bundle_plan.small_m_mtprs:
+        points |= {capacity, capacity + 1}
+    points = sorted(p for p in points if 1 <= p <= moe.mtpr)
+    x, w, ids = _make_inputs(
+        moe.mtpr,
+        net["model_dim"],
+        net["experts"],
+        net["topk"],
+        rank,
+        args.seed + 700,
+        device,
+        force_fanout_boundary=False,
+        inject_invalid_route=False,
+        force_padding_boundary=False,
+    )
+    ctx.bind(0, 0)
+    holders = (moe, *moe._fused_runtimes())
+    mism = []
+    for max_tokens in points:
+        rows = max(1, max_tokens * (world - rank) // world)
+        for holder in holders:
+            holder._active_config = None
+        _routed(moe, x[:rows], w[:rows], ids[:rows], max_tokens)
+        _barrier()
+        launched = [h._active_config for h in holders if h._active_config is not None]
+        expected = moe.m_tile(max_tokens, rows)
+        if len(launched) != 1 or launched[0].stage1.sort_block_m != expected:
+            mism.append(
+                (max_tokens, rows, expected, [c.stage1.sort_block_m for c in launched])
+            )
+    total = torch.tensor(len(mism), device=device)
+    dist.all_reduce(total)
+    ok = int(total.item()) == 0
+    if not ok:
+        print(
+            f"[M-TILE] rank {rank} mismatches (max_tokens, rows, m_tile, launched): {mism}",
+            flush=True,
+        )
+    if rank == 0:
+        print(
+            f"[M-TILE] max_tokens={points} mismatches={int(total.item())} "
+            f"{'PASS' if ok else 'FAIL'}",
+            flush=True,
+        )
+    if not ok:
+        ctx.failures.append("m_tile")
     _barrier()
 
 
@@ -2136,9 +2230,19 @@ def _run_routes(args, rank, world, device):
     if rank == 0:
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} small_m_mtpr={moe.small_m_mtpr} "
-            f"large_m={ctx.large_m} world={world} experts={moe.experts} redundant={args.redundant}",
+            f"large_m={ctx.large_m} world={world} experts={moe.experts} redundant={args.redundant} "
+            f"combine_wire={moe.combine_wire}"
+            f"{' (large-input route not built)' if moe.large_m_dropped else ''}",
             flush=True,
         )
+    if moe.combine_wire == "bf16":
+        bad = _non_bf16_wire_routes(moe)
+        if rank == 0:
+            print(
+                f"[WIRE] non-bf16 routes={bad} {'FAIL' if bad else 'PASS'}", flush=True
+            )
+        if bad:
+            ctx.failures.append("combine wire")
     if args.redundant and not args.time_only:
         _routes_replicas(ctx, args)
     if _shared_in_applies(args):
@@ -2169,6 +2273,7 @@ def _run_routes(args, rank, world, device):
             ctx.failures.append("epoch wrap")
         _routes_above_small_m(ctx, args)
         _routes_graph(ctx, args)
+        _routes_m_tile(ctx, args)
     _routes_timing(ctx, args)
     _barrier()
     if ctx.failures:
@@ -2401,6 +2506,12 @@ def main():
         type=_int_list,
         default=[256, 512],
         help="small-input runtime MTPRs",
+    )
+    routes.add_argument(
+        "--combine-wire",
+        choices=("auto", "bf16"),
+        default="auto",
+        help="MegaMoEV2(combine_wire=...); bf16 also checks no built route sends a non-BF16 combine row",
     )
     routes.add_argument("--alt-steps", type=int, default=600)
     routes.add_argument("--graph-layers", type=int, default=8)
