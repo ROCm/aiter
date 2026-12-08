@@ -758,30 +758,10 @@ requires_gfx950 = pytest.mark.skipif(
     get_arch() != "gfx950", reason="Gluon grouped GMM requires gfx950"
 )
 
-# Fprop: Y = X @ W^T. Requires N % 256 == 0, K % 64 == 0, K // 64 >= 2.
+# Shapes shared by fprop, dgrad, and wgrad tests.
+# N and K must be multiples of 256 (output tile) and 64 (contraction tile).
 # fmt: off
-FPROP_SHAPES: list[tuple[int, int, int, int]] = [
-    #  GM,    N,    K,   G
-    (16384, 8192, 4096,  16),
-    ( 8192, 4096, 4096,   8),
-    ( 4096, 4096, 4096,   4),
-    (  256, 4096, 4096,  16),
-]
-# fmt: on
-
-# Dgrad: dX = dY @ W. Requires K % 256 == 0, N % 64 == 0, N // 64 >= 2.
-# fmt: off
-DGRAD_SHAPES: list[tuple[int, int, int, int]] = [
-    #  GM,    N,    K,   G
-    (16384, 8192, 4096,  16),
-    ( 8192, 4096, 4096,   8),
-    ( 4096, 4096, 4096,   4),
-    (  256, 4096, 4096,  16),
-]
-# fmt: on
-
-# fmt: off
-WGRAD_SHAPES: list[tuple[int, int, int, int]] = [
+GLUON_GMM_SHAPES: list[tuple[int, int, int, int]] = [
     #  GM,    N,    K,   G
     (16384, 8192, 4096,  16),
     ( 8192, 4096, 4096,   8),
@@ -833,7 +813,7 @@ def _torch_dgrad_ref(
 
 
 @requires_gfx950
-@pytest.mark.parametrize("GM, N, K, G", FPROP_SHAPES)
+@pytest.mark.parametrize("GM, N, K, G", GLUON_GMM_SHAPES)
 def test_gmm_fprop(GM: int, N: int, K: int, G: int):
     device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(RNG_SEED)
@@ -855,7 +835,7 @@ def test_gmm_fprop(GM: int, N: int, K: int, G: int):
 
 
 @requires_gfx950
-@pytest.mark.parametrize("GM, N, K, G", DGRAD_SHAPES)
+@pytest.mark.parametrize("GM, N, K, G", GLUON_GMM_SHAPES)
 def test_gmm_dgrad(GM: int, N: int, K: int, G: int):
     device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(RNG_SEED)
@@ -897,7 +877,7 @@ def _torch_wgrad_ref(
 
 
 @requires_gfx950
-@pytest.mark.parametrize("GM, N, K, G", WGRAD_SHAPES)
+@pytest.mark.parametrize("GM, N, K, G", GLUON_GMM_SHAPES)
 @pytest.mark.parametrize("accum", [False, True])
 def test_gmm_wgrad(GM: int, N: int, K: int, G: int, accum: bool):
     device = torch.device("cuda")
