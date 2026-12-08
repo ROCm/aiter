@@ -3698,8 +3698,13 @@ def _flash_attn_varlen_forward(
             return_softmax=return_softmax,
         )
 
-    if (selected_backend == "opus" and not can_impl_fmha_fwd_bf16_opus_varlen()) or (
-        selected_backend == "asm_v3" and not (gfx1250_asm or can_impl_fmha_v3_fwd())
+    if (
+        (selected_backend == "opus" and not can_impl_fmha_fwd_bf16_opus_varlen())
+        or (
+            selected_backend == "asm_v3" and not (gfx1250_asm or can_impl_fmha_v3_fwd())
+        )
+        # The key cannot tell whether cu_seqlens_k is cu_seqlens_q, which v4 needs.
+        or (selected_backend == "mha_v4" and not can_impl_fmha_v4_thd())
     ):
         warn_declined_mha_fwd_row(
             selected_backend,
@@ -3803,10 +3808,11 @@ def _flash_attn_varlen_forward(
             softmax_lse = softmax_lse.contiguous()
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif selected_backend is None and can_impl_fmha_v4_thd():
+    elif selected_backend in (None, "mha_v4") and can_impl_fmha_v4_thd():
         # Packed self-attention documents on mha_v4's THD launcher. The backward needs only the
         # output and the LSE ([nhead_q, total_q], natural log), so it does not depend on which
         # launcher ran the forward.
+        record_mha_fwd_selection("mha_v4")
         mha_v4, bf16, q_tile = _mha_v4_thd_entry()
         thd_causal = causal or window_size_right == 0
         ret = mha_v4(

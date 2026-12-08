@@ -94,7 +94,7 @@ MHA_FWD_RUNTIME_CSV_FIELDS = (
 )
 MHA_FWD_TRITON_BACKENDS = frozenset({"triton", "gluon"})
 MHA_FWD_BACKENDS = frozenset(
-    {"asm_v3", "ck", "flydsl", "opus", *MHA_FWD_TRITON_BACKENDS}
+    {"asm_v3", "ck", "flydsl", "mha_v4", "opus", *MHA_FWD_TRITON_BACKENDS}
 )
 MHA_FWD_DTYPES = frozenset(
     {

@@ -293,6 +293,10 @@ class TestMhaFwdTable(_Table):
         self.assertEqual(list(table.values()), ["asm_v3"])
         self.assertEqual(len(logs.records), 7)
 
+    def test_a_mha_v4_row_loads(self):
+        table = policy._load_mha_fwd_tuning_table(self.use([_tuned_row("mha_v4")]))
+        self.assertEqual(list(table.values()), ["mha_v4"])
+
     def test_a_duplicate_key_keeps_the_first_row(self):
         rows = [_tuned_row("ck"), _tuned_row("asm_v3")]
         with self.assertLogs("aiter", level="WARNING"):
@@ -710,6 +714,62 @@ class TestMhaVarlenForward(unittest.TestCase):
             for hdim_q in (192, 192, 128):
                 mha.warn_declined_mha_fwd_row("opus", hdim_q=hdim_q)
         self.assertEqual(len(logs.records), 2)
+
+
+class TestMhaV4Rows(unittest.TestCase):
+    """gfx950 BF16 hd256 self-attention, the shapes mha_v4's THD route serves."""
+
+    def setUp(self):
+        patch = mock.patch.object(mha, "_IS_GFX1250_ASM_DEVICE", False)
+        patch.start()
+        self.addCleanup(patch.stop)
+        mha.warn_declined_mha_fwd_row.cache_clear()
+
+    def _forward(self, selected_backend, same_cu_seqlens=True):
+        """Dispatch once; return the selections and the mocked v4, v3 and CK entries."""
+        q, k, v = (torch.empty((16, 8, 256), dtype=torch.bfloat16) for _ in range(3))
+        cu_q = torch.tensor([0, 6, 16], dtype=torch.int32)
+        cu_k = cu_q if same_cu_seqlens else cu_q.clone()
+        v4 = mock.Mock(return_value=torch.empty_like(q))
+        entries = tuple(torch.empty(1) for _ in range(4))
+        with (
+            mock.patch.object(mha, "get_gfx", return_value="gfx950"),
+            mock.patch.object(mha, "_mha_v4_thd_entry", return_value=(v4, "bf16", 128)),
+            mock.patch.object(mha, "fmha_v3_varlen_fwd", return_value=entries) as v3,
+            mock.patch.object(mha, "mha_varlen_fwd", return_value=entries) as ck,
+            _recorded_selections() as selections,
+        ):
+            mha._flash_attn_varlen_forward(
+                q, k, v, cu_q, cu_k, None, None, 10, 10, 0, 0.0, 0.0625, False,
+                selected_backend=selected_backend,
+            )  # fmt: skip
+        return selections, v4, v3, ck
+
+    def test_auto_select_records_mha_v4(self):
+        selections, v4, _, _ = self._forward(None)
+        v4.assert_called_once()
+        self.assertEqual(selections, [{"backend": "mha_v4"}])
+
+    def test_a_mha_v4_row_runs_mha_v4(self):
+        selections, v4, v3, ck = self._forward("mha_v4")
+        v4.assert_called_once()
+        v3.assert_not_called()
+        ck.assert_not_called()
+        self.assertEqual(selections, [{"backend": "mha_v4"}])
+
+    def test_a_ck_row_keeps_a_v4_shape_off_mha_v4(self):
+        selections, v4, _, ck = self._forward("ck")
+        v4.assert_not_called()
+        ck.assert_called_once()
+        self.assertEqual(selections, [{"backend": "ck"}])
+
+    def test_a_mha_v4_row_with_its_own_cu_seqlens_k_runs_auto_select(self):
+        with self.assertLogs("aiter", level="WARNING") as logs:
+            selections, v4, v3, _ = self._forward("mha_v4", same_cu_seqlens=False)
+        self.assertIn("'mha_v4'", logs.output[0])
+        v4.assert_not_called()
+        v3.assert_called_once()
+        self.assertEqual(selections, [{"backend": "asm_v3"}])
 
 
 class TestFlashAttnVarlenFunc(_Table):
