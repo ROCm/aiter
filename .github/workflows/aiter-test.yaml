@@ -740,13 +740,19 @@ jobs:
     name: Standard Tests (1 GPU)
     needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
     env:
-      DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
+      TRITON_WHEEL_DIR: ${{ github.workspace }}/triton_wheels
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.split_aiter_tests.outputs.standard_matrix) }}
     runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
+      credentials:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_PASSWORD }}
+      options: --user root --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video --shm-size 16g --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
 
     steps:
       - name: Checkout code
@@ -910,58 +916,10 @@ jobs:
           speedtest_bin="$(python3 -m site --user-base)/bin/speedtest-cli"
           timeout 120 "$speedtest_bin" --simple --secure || true
 
-      - name: Docker login
-        if: ${{ !github.event.pull_request || !github.event.pull_request.head.repo.fork }}
-        env:
-          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
-        run: |
-          for attempt in 1 2 3; do
-            if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
-              echo "Docker login succeeded on attempt ${attempt}"
-              exit 0
-            fi
-            echo "Docker login attempt ${attempt} failed"
-            if [ "${attempt}" != 3 ]; then
-              sleep 10
-            fi
-          done
-          echo "Docker login failed after 3 attempts, continuing anyway"
-          exit 0
-
-      - name: Run the container
-        run: |
-          set -ex
-          echo "Starting container: aiter_test"
-
-          if [ -f "/etc/podinfo/gha-render-devices" ]; then
-            DEVICE_FLAG=$(cat /etc/podinfo/gha-render-devices)
-          else
-            DEVICE_FLAG="--device /dev/dri"
-          fi
-
-          IMAGE_TAG=${{ env.DOCKER_IMAGE }}
-
-          docker run -dt \
-          --device=/dev/kfd $DEVICE_FLAG \
-          --shm-size=16G \
-          --network=host \
-          --group-add $(getent group render | cut -d: -f3) \
-          --group-add $(getent group video | cut -d: -f3) \
-          -e AITER_TEST="${AITER_TEST}" \
-          -e TRITON_WHEEL_DIR=/workspace/triton_wheels \
-          -v "${{ github.workspace }}:/workspace" \
-          -w /workspace \
-          --name aiter_test \
-          $IMAGE_TAG
-
       - name: Check GPU visibility
         run: |
           set -euo pipefail
-          if docker exec \
-            -w /workspace \
-            aiter_test \
-            bash -lc './.github/scripts/aiter_gpu_visibility_check.sh'; then
+          if ./.github/scripts/aiter_gpu_visibility_check.sh; then
             echo "GPU visibility check completed"
           else
             status=$?
@@ -1018,28 +976,20 @@ jobs:
             echo "::error::Expected exactly one Aiter wheel artifact, found ${#wheels[@]}"
             exit 1
           fi
-          AITER_WHEEL_PATH="/workspace/${wheels[0]}"
+          AITER_WHEEL_PATH="${GITHUB_WORKSPACE}/${wheels[0]}"
           echo "Installing Aiter wheel: ${AITER_WHEEL_PATH}"
-          docker exec \
-          -w /workspace \
-          aiter_test \
-          bash -lc "
-            pip uninstall -y amd-aiter aiter || true
-            pip install -r requirements.txt
-            pip install --upgrade pandas pyzmq einops numpy==1.26.2
-            pip install --upgrade 'pybind11>=3.0.1'
-            pip install --upgrade 'ninja>=1.11.1'
-            pip install tabulate
-            pip install '${AITER_WHEEL_PATH}'
-            pip show amd-aiter
-          "
+          pip uninstall -y amd-aiter aiter || true
+          pip install -r requirements.txt
+          pip install --upgrade pandas pyzmq einops numpy==1.26.2
+          pip install --upgrade 'pybind11>=3.0.1'
+          pip install --upgrade 'ninja>=1.11.1'
+          pip install tabulate
+          pip install "${AITER_WHEEL_PATH}"
+          pip show amd-aiter
 
       - name: Sync prebuilt kernels into source tree
         run: |
           set -euo pipefail
-          docker exec -i \
-          -w /workspace \
-          aiter_test \
           python3 - <<'PY'
           from importlib.metadata import distribution
           from pathlib import Path
@@ -1047,7 +997,7 @@ jobs:
 
           dist = distribution("amd-aiter")
           installed_jit = Path(dist.locate_file("aiter/jit")).resolve()
-          workspace_jit = Path("/workspace/aiter/jit").resolve()
+          workspace_jit = Path("aiter/jit").resolve()
 
           kernels = sorted(installed_jit.glob("*.so"))
           if not kernels:
@@ -1088,16 +1038,13 @@ jobs:
               -o .github/scripts/install_triton.sh
             chmod +x .github/scripts/install_triton.sh
           fi
-          docker exec -w /workspace aiter_test \
-            bash -c "./.github/scripts/install_triton.sh && pip show triton"
+          ./.github/scripts/install_triton.sh
+          pip show triton
 
       - name: Show Aiter version
         run: |
           set -ex
-          docker exec \
-          -w /workspace \
-          aiter_test \
-          bash -c "pip show amd-aiter || true"
+          pip show amd-aiter || true
 
       - name: Tests
         timeout-minutes: 120
@@ -1108,11 +1055,7 @@ jobs:
               && 'true' || 'false' }}
         run: |
           set -ex
-          docker exec \
-          -w /workspace \
-          -e AITER_MOE_2STAGE_FULL_MATRIX \
-          aiter_test \
-          bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"
+          SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh
 
       - name: Collect test logs
         if: always()
@@ -1143,15 +1086,6 @@ jobs:
           path: full_matrix.log
           if-no-files-found: warn
           retention-days: 14
-
-      - name: Cleanup container
-        if: always()
-        run: |
-          docker rm -f aiter_test || true
-          # Self-hosted runners are persistent: drop the registry credentials
-          # written by the "Docker login" step so they do not outlive this job
-          # (SEC-00837 / ROCM-26712).
-          docker logout || true
 
   standard-test-finish:
     if: >-
