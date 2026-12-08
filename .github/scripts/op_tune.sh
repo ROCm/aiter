@@ -31,8 +31,25 @@ declare -a tune_jobs=(
   #"ck_gemm_a4w4_blockscale:csrc/ck_gemm_a4w4_blockscale:op_tests/test_gemm_a4w4_blockscale.py:python3 csrc/ck_gemm_a4w4_blockscale/gemm_a4w4_blockscale_tune.py -i aiter/configs/a4w4_blockscale_untuned_gemm.csv -o aiter/configs/a4w4_blockscale_tuned_gemm.csv"
 )
 
+# Jobs whose tuner covers only these archs. With no shape filter, other archs skip the job.
+# With a shape filter, the job runs on every arch, so a real failure still shows.
+declare -A tune_archs=(
+  [gemm_a8w8_mxfp8_bpreshuffle]="gfx950 gfx1250"
+  [gemm_a8w8_mxscale_bpreshuffle]="gfx950 gfx1250"
+)
+gfx=""
+
 for job in "${tune_jobs[@]}"; do
     IFS=':' read -r shape dir test_path tune_cmd <<< "$job"
+    if [ "$mode" == "tune" ] && [ -z "$shape_filter" ] && [ -n "${tune_archs[$shape]:-}" ]; then
+        if [ -z "$gfx" ]; then
+            gfx=$(python3 -c "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())" | tail -n 1)
+        fi
+        if [[ " ${tune_archs[$shape]} " != *" $gfx "* ]]; then
+            echo "⏭️ Skipping $shape: its tuner covers ${tune_archs[$shape]}, this GPU is $gfx. Name it in the shapes input to run it anyway."
+            continue
+        fi
+    fi
     # If shape_filter is not empty, check if the current shape exists in the filter list.
     # shape_filter is a comma-separated list, e.g. "ck_gemm_a8w8,ck_batched_gemm_a8w8"
     if [ -n "$shape_filter" ]; then
