@@ -693,7 +693,6 @@ def test_template_builds_no_small_input_route_on_a_large_input_only_layout(
         assert "route=large_m:2048" in template.resolve(tokens, False).description
 
 
-@requires_mori
 @pytest.mark.parametrize(
     "spec",
     [
@@ -712,7 +711,8 @@ def test_the_spec_plans_what_the_constructor_builds(spec):
     """The spec's plan is the plan the constructor builds (run dry, as `instance_need`
     runs it), or `MegaMoEV2Segment.prepare()` refuses the instance: on a layout with
     both fused routes, one with the small-input route only, and Muse Spark's, with the
-    large-input route only."""
+    large-input route only. It needs no mori: the dry run's shmem calls are
+    `_counting_shmem`'s."""
     from aiter.aot.flydsl.dry_run import dry_run
 
     weights = _meta_weights(
