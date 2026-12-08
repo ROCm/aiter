@@ -412,7 +412,8 @@ def flydsl_mxfp6_moe(
     if T == 0:  # nothing to launch: HIP refuses an empty grid
         return torch.empty(0, H, dtype=torch.bfloat16, device=x.device)
     if topk_ids.dtype != torch.int32:
-        topk_ids = topk_ids.to(torch.int32)
+        # an int64 id outside the int32 range would wrap onto a real expert
+        topk_ids = topk_ids.clamp(-1, E).to(torch.int32)
     if topk_weight.dtype != torch.float32:
         topk_weight = topk_weight.float()
     if config is None:

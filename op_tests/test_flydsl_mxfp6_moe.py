@@ -17,7 +17,8 @@ Correctness against torch references and timing, one markdown table per test fun
   test_moe_modes      the whole op with the row-major and the tile-step-major h (both
                       timed), under torch.inference_mode() and torch.no_grad(), with
                       an x that requires grad and with cast routing tensors: each
-                      against the torch reference and bitwise equal to the default call
+                      against the torch reference and bitwise equal to the default
+                      call; int64 ids outside the int32 range add nothing, as -1
   test_torch_compile  the op under torch.compile (fullgraph, dynamic shapes), with and
                       without config=: bitwise equal to the eager call; and on a
                       layer prepared from weights that are MXFP6 already: bitwise
@@ -1191,6 +1192,14 @@ def test_moe_modes(tokens, hidden, inter, experts, topk, wfmt, afmt):
             ret[f"{name} TFLOPS"] = flops / us / 1e6
             ret[f"{name} TB/s"] = nbytes / us / 1e6
         ret[f"{name} err"] = err
+    # int64 ids outside the int32 range add nothing, as -1 does (not as their low 32
+    # bits, expert 0)
+    dropped, far = ids.clone(), ids64.clone()
+    dropped[:, -1] = -1
+    far[0::2, -1], far[1::2, -1] = 2**32, -(2**32)
+    assert torch.equal(
+        op(x, st, w, far), op(x, st, w, dropped)
+    ), "int64 ids outside the int32 range changed the output"
     return ret
 
 
