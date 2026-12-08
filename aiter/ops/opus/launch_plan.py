@@ -18,6 +18,8 @@ from csrc.opus_gemm.opus_gemm_common import (
     OpusGemmInstance,
     a8w8_mxscale_flatmm_prefetch_k_iter,
     a16w16_flatmm_prefetch_k_iter,
+    a16w16_requires_even_k_tiles,
+    a16w16_requires_k_aligned,
     get_kernel_instance,
     group_kids,
 )
@@ -75,8 +77,20 @@ def _supports_a16w16_shape(
             return False
         return split_k <= (K + instance.B_K - 1) // instance.B_K
 
+    # gfx950 a16w16 pipelines in A16W16_K_TAIL_MASKED_TAGS zero the K tail of the
+    # A and B register fragments in the last K tile
+    # (opus_gemm_k_tail_mask_gfx950.cuh), so a partial last K tile is correct for
+    # them. Any other gfx950 tag still requires K % B_K == 0.
+    if a16w16_requires_k_aligned(instance) and K % instance.B_K != 0:
+        return False
+    # The split-barrier, persistent and mono_tile pipelines consume K tiles in
+    # pairs: ceil(K / B_K) must be even and at least 2.
+    if a16w16_requires_even_k_tiles(instance):
+        k_tiles = (K + instance.B_K - 1) // instance.B_K
+        if k_tiles < 2 or k_tiles % 2 != 0:
+            return False
     if instance.kernel_tag == "a16w16_mono_tile":
-        return N % instance.B_N == 0 and K % instance.B_K == 0
+        return N % instance.B_N == 0
 
     if not instance.has_oob:
         return M % instance.B_M == 0 and N % instance.B_N == 0
@@ -351,6 +365,19 @@ def _build_a16w16_launch_plan(
             "opus_gemm_a16w16_launch: gfx1250 workspace kids require "
             f"batch=1; got batch={batch}"
         )
+    if a16w16_requires_k_aligned(instance) and K % instance.B_K != 0:
+        raise ValueError(
+            f"OPUS kid {resolved_kid} ({instance.kernel_tag}) does not mask the "
+            f"K tail and requires K % {instance.B_K} == 0; got K={K}"
+        )
+    if a16w16_requires_even_k_tiles(instance):
+        k_tiles = (K + instance.B_K - 1) // instance.B_K
+        if k_tiles < 2 or k_tiles % 2 != 0:
+            raise ValueError(
+                f"OPUS kid {resolved_kid} ({instance.kernel_tag}) consumes K "
+                f"tiles in pairs and requires an even ceil(K / {instance.B_K}) "
+                f">= 2; got K={K} ({k_tiles} tiles)"
+            )
     if not _supports_a16w16_shape(instance, M=M, N=N, K=K):
         raise ValueError(
             f"OPUS kid {resolved_kid} is incompatible with "
@@ -502,6 +529,7 @@ _A8W8_FAMILY_BY_TAG = {
     "a8w8": _A8W8_FAMILY,
     "a8w8_scale": _A8W8_BLOCKSCALE_FAMILY,
     "a8w8_blockscale_bpreshuffle_singlebuf": _A8W8_BPRESHUFFLE_FAMILY,
+    "a8w8_blockscale_mxscale_gemm_bpreshuffle": _A8W8_BPRESHUFFLE_FAMILY,
     **{tag: _A8W8_MXSCALE_BMM_FAMILY for tag in _A8W8_MXSCALE_BMM_TAGS},
 }
 _A8W8_FAMILY_LAYOUT = {
@@ -532,7 +560,7 @@ class A8W8MxscaleBMMPlan:
 
 def _validate_a8w8_public_contract(
     *,
-    kernel_tag: str,
+    instance: OpusGemmInstance,
     kid: int,
     input_dtype: torch.dtype,
     weight_dtype: torch.dtype,
@@ -545,6 +573,7 @@ def _validate_a8w8_public_contract(
     split_k: int,
 ) -> str:
     """Validate immutable options for the public A8W8 operation routers."""
+    kernel_tag = instance.kernel_tag
     try:
         family = _A8W8_FAMILY_BY_TAG[kernel_tag]
     except KeyError as exc:
@@ -558,6 +587,14 @@ def _validate_a8w8_public_contract(
         )
     if input_dtype not in _FP8_DTYPES:
         raise ValueError(f"OPUS kid {kid} requires FP8 XQ/WQ; got {input_dtype}")
+    if (
+        kernel_tag == "a8w8_blockscale_mxscale_gemm_bpreshuffle"
+        and input_dtype != torch.float8_e4m3fn
+    ):
+        raise ValueError(
+            f"OPUS gfx950 MXFP8 bpreshuffle requires float8_e4m3fn XQ/WQ; "
+            f"got {input_dtype}"
+        )
 
     if family == _A8W8_MXSCALE_BMM_FAMILY:
         if output_dtype not in (torch.bfloat16, torch.float32):
@@ -592,7 +629,10 @@ def _validate_a8w8_public_contract(
             raise ValueError("OPUS a8w8_mxscale_bmm split_k=0 does not use workspace")
         return family
 
-    if has_workspace:
+    if has_workspace and not (
+        family == _A8W8_BPRESHUFFLE_FAMILY
+        and instance.splitk_workspace_dtype is not None
+    ):
         raise ValueError(f"OPUS family {family} does not use workspace")
     if split_k != 0:
         raise ValueError(f"OPUS family {family} does not accept split_k")
