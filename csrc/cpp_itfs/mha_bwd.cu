@@ -766,6 +766,13 @@ float fmha_v3_bwd(mha_bwd_args a, const ck_tile::stream_config& s)
             gdy = a.batch;
             gdz = batch_major ? 1 : ranks;
         }
+        if(arch_id == "gfx1250" || arch_id == "gfx1250-strict")
+        { // The batch-mode kernels deal their workgroups out to the XCDs: they map the launch
+          // index to a work item and split it back with gdx and nhead_q, so gdy has to stay
+          // nhead_q. mask_x = 0 keeps launch order; the other gfx1250 kernels read neither slot.
+            dqdkdv_args.mask_x = gdx;
+            dqdkdv_args.mask_y = gdx * gdy * gdz;
+        }
 
         impl_ptr_dqdkdv->launch_kernel(
             {&dqdkdv_args, &arg_size, gdx, gdy, gdz, bdx, 1, 1, s.stream_id_});

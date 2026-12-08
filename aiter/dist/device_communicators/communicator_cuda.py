@@ -8,10 +8,11 @@ import torch
 from torch.distributed import ProcessGroup
 
 from aiter import get_hip_quant, logger
+from aiter.dist import ar_rms_quant
 from aiter.dist.parallel_state import is_global_first_rank
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.enum import QuantType
-from aiter.utility.dtypes import fp8
+from aiter.utility.dtypes import fp8, fp8_e8m0
 
 from . import ar_route_trace
 from ._all_reduce_config import get_ar_1stage_max_bytes
@@ -59,6 +60,33 @@ def _use_gluon_ar_norm(comm, input_, res_inp_, weight_, lamport: bool) -> bool:
         and input_.device == res_inp_.device == weight_.device
         and input_.numel() * input_.element_size() <= _GLUON_PLAIN_AR_MAX_BYTES
     )
+
+
+# The group quants (ar_rms_quant.GROUP_QUANTS) the Lamport one-shot has the
+# epilogue of: its C++ entry picks the epilogue by the scale's dtype and shape.
+_LAMPORT_GROUP_QUANTS = frozenset({"mxfp8"})
+
+
+def _gluon_group_quant_op(quant: str):
+    """The Gluon AR + RMSNorm launch with the epilogue of group quant ``quant``,
+    or None where it has none."""
+    if quant == "mxfp8":
+        from aiter.ops.triton.comms.all_reduce import all_reduce_rmsnorm_mxfp8_quant
+
+        return all_reduce_rmsnorm_mxfp8_quant
+    return None
+
+
+def _group_quant(x: torch.Tensor, spec: ar_rms_quant.GroupQuant):
+    """``x`` quantized by group quant ``spec`` in a launch of its own: the split
+    route's second half."""
+    if spec.group_size == 32 and spec.scale_dtype == fp8_e8m0:
+        from aiter.ops.quant import per_1x32_mx_quant_hip
+
+        return per_1x32_mx_quant_hip(
+            x, quant_dtype=spec.quant_dtype, scale_type=spec.scale_dtype
+        )
+    raise NotImplementedError(f"no separate quant for the group quant {spec}")
 
 
 def _gluon_ar_norm(comm, input_, res_inp_, weight_, eps, gemma_norm, quant):
@@ -722,10 +750,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
         gemma_norm: bool = False,
         hadamard_rotate: bool = False,
     ):
-        # quant_type arrives already canonicalized to a string ("per_token"/
-        # "per_group"/"mxfp4") from the public API.
+        # quant_type arrives already canonicalized to a route key ("per_token"/
+        # "per_group"/"mxfp4"/"mxfp8") from the public API.
         if hadamard_rotate and quant_type != "mxfp4":
             raise ValueError("hadamard_rotate is MXFP4-only")
+        if quant_type in ar_rms_quant.GROUP_QUANTS:
+            return self.fused_allreduce_rmsnorm_group_quant(
+                input_, res_inp_, weight_, eps, quant_type, prefill_support, gemma_norm
+            )
         if quant_type == "per_group":
             return self.fused_allreduce_rmsnorm_quant_per_group(
                 input_,
@@ -879,6 +911,85 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert bf16_out is not None
             return out, res_out, scale_out, bf16_out
         return out, res_out, scale_out
+
+    def fused_allreduce_rmsnorm_group_quant(
+        self,
+        input_: torch.Tensor,
+        res_inp_: torch.Tensor,
+        weight_: torch.Tensor,
+        eps: float,
+        quant: str,
+        prefill_support: bool = False,
+        gemma_norm: bool = False,
+    ):
+        """(out, residual_out, scale) of the group quant ``quant`` (a key of
+        ar_rms_quant.GROUP_QUANTS): ``quant_dtype`` out and row-major
+        ``scale_dtype`` scales, one per ``group_size`` values of a row, the bytes
+        of the AR + RMSNorm it runs followed by that quant. One launch of the
+        Lamport one-shot where it has the epilogue and can take the call
+        (should_lamport_ar_rms), else of the Gluon kernel where that has it and
+        takes the call (_use_gluon_ar_norm), else, for Gemma MXFP8, of the pull
+        AR + RMSNorm where it serves the call (should_fly_pull_rmsnorm), else
+        fused_allreduce_rmsnorm and then the quant. Lamport goes first: its MXFP8 kernel was as fast as the Gluon
+        one or faster at every measured shape (TP4 graph replay, hidden 1024 to
+        8192, 1 to 256 rows, and up to the 8 MiB cap)."""
+        spec = ar_rms_quant.GROUP_QUANTS[quant]
+        ar_rms_quant.check_input(quant, spec, input_)
+        if input_.shape[0] == 0:
+            scale = input_.new_empty(
+                ar_rms_quant.scale_shape(spec, input_.shape), dtype=spec.scale_dtype
+            )
+            return input_.to(spec.quant_dtype), torch.empty_like(res_inp_), scale
+        route = "fused_allreduce_rmsnorm_group_quant"
+        ca_comm = self.ca_comm
+        if (
+            quant in _LAMPORT_GROUP_QUANTS
+            and ca_comm is not None
+            and ca_comm.should_lamport_ar_rms(
+                input_, res_inp_, weight_, input_.shape[-1]
+            )
+        ):
+            _route(route, f"lamport_{quant}", input_, gemma_norm)
+            return ca_comm.lamport_fused_ar_rms_quant(
+                input_, res_inp_, weight_, eps, gemma_norm, quant=spec
+            )
+        gluon_op = _gluon_group_quant_op(quant)
+        if gluon_op is not None and _use_gluon_ar_norm(
+            self, input_, res_inp_, weight_, False
+        ):
+            _route(route, f"gluon_ar_norm_{quant}", input_, gemma_norm)
+            return gluon_op(
+                input_,
+                res_inp_,
+                weight_,
+                eps,
+                gemma_norm,
+                self.cpu_group,
+                *self.gluon_ar_plain,
+            )
+        # Gemma on the exact bf16 pull schedule has the MXFP8 epilogue (gfx950
+        # TP4, graph captures entered through capture() only). Its predicate
+        # (the engine's ``accepts``) is the one source of the shapes, strides
+        # and dtypes it serves, as for the bf16 pull route.
+        if (
+            quant == "mxfp8"
+            and gemma_norm
+            and ca_comm is not None
+            and not ca_comm.disabled
+            and ca_comm.should_fly_pull_rmsnorm(input_, res_inp_, weight_, mxfp8=True)
+        ):
+            _route(route, "fly_pull_mxfp8", input_, gemma_norm)
+            out, scale, res_out = ca_comm.fly_pull_rmsnorm_mxfp8(
+                input_, res_inp_, weight_, eps
+            )
+            return out, res_out, scale
+        # the norm half is routed (and traced) as fused_allreduce_rmsnorm
+        _route(route, f"fused_allreduce_rmsnorm+hip_{quant}", input_, gemma_norm)
+        out, res_out = self.fused_allreduce_rmsnorm(
+            input_, res_inp_, weight_, eps, prefill_support, gemma_norm=gemma_norm
+        )
+        out, scale = _group_quant(out, spec)
+        return out, res_out, scale
 
     def fused_allreduce_rmsnorm_quant_per_group(
         self,
