@@ -1207,6 +1207,7 @@ def _gate_kernel_recorder(monkeypatch, force=None):
         attn_res_module._GATE_TDM_KERNEL: "tdm",
         attn_res_module._GATE_CHUNK_KERNEL: "chunk",
         attn_res_module._GATE_CHUNK_RT_KERNEL: "chunk_rt",
+        attn_res_module._GATE_BATCH_KERNEL: "batch",
         attn_res_module._GATE_STREAM_KERNEL: "stream",
     }
     launched = []
@@ -1290,6 +1291,41 @@ def test_attn_res_gate_chunk_and_stream_kernels_agree(
     else:
         atol, rtol = _TOL[dtype]
         torch.testing.assert_close(y.float(), y_ref, atol=atol, rtol=rtol)
+
+
+@_requires_gate_chunked
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("variant", _GATE_TDM_VARIANTS)
+@pytest.mark.parametrize("D", [1024, 7168])
+@pytest.mark.parametrize("B", [1, 3, 8])
+def test_attn_res_gate_batch_kernel_matches_chunk(monkeypatch, B, D, variant, dtype):
+    """The opt-in batch kernel (every block row in LDS, scores before the folds)
+    gives every token the chunk kernel's bits; the bank is a strided view."""
+    add_count, onorm, quant = variant
+    N, eps, out_eps, scale = 37, 1e-6, 1e-5, 0.8
+    prefix, _, weight, hidden, hidden2 = generate_attn_res_gate_inputs(
+        N, D, 1, dtype, with_add=add_count > 0, with_add2=add_count > 1
+    )
+    bank = torch.randn(N, 8, D, dtype=dtype, device="cuda")
+    block = bank[:, :B]
+    orw = torch.randn(D, dtype=dtype, device="cuda") if onorm else None
+    kwargs = {
+        "output_rms_weight": orw,
+        "output_rms_eps": out_eps,
+        "scale": scale,
+        "out_quant_dtype": get_fp8_e4m3_dtype() if quant else None,
+        "backend": "arch",
+    }
+    results = {}
+    for force, batch in (("chunk", False), ("batch", True)):
+        with monkeypatch.context() as m:
+            m.setattr(attn_res_module, "_GATE_BATCH_ENABLED", batch)
+            launched = _gate_kernel_recorder(m, "chunk")
+            results[force] = attn_res_gate(
+                prefix, block, weight, eps, hidden, hidden2, **kwargs
+            )
+            assert launched == [force]
+    _assert_same_bits(results["batch"], results["chunk"])
 
 
 @_requires_gate_chunked

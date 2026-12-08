@@ -237,6 +237,12 @@ def _score(x, qw, D: gl.constexpr, eps, scale, NCH: gl.constexpr):
 def _step(b_m, b_acc, b_o, v, qw, D: gl.constexpr, eps, scale, NCH: gl.constexpr):
     """Fold block row ``v`` into the online softmax."""
     s = _score(v, qw, D, eps, scale, NCH)
+    return _fold(b_m, b_acc, b_o, v, s, NCH)
+
+
+@gluon.jit
+def _fold(b_m, b_acc, b_o, v, s, NCH: gl.constexpr):
+    """Fold block row ``v`` with its score ``s`` into the online softmax."""
     b_mp = b_m
     b_m = gl.maximum(b_m, s)
     r = gl.exp(b_mp - b_m)
@@ -434,6 +440,127 @@ attn_res_gate_chunk_rt_kernel_gfx1250 = gluon.jit(
     repr=make_kernel_repr("attn_res_gate_chunk_rt_kernel_gfx1250", _CHUNK_KEYS),
     do_not_specialize=["B"],
 )(_attn_res_gate_chunk_kernel_gfx1250)
+
+
+_BATCH_KEYS = [
+    "D",
+    "NUM_WARPS",
+    "NB",
+    "HAS_ONORM",
+    "DO_ADD",
+    "DO_ADD2",
+    "WRITE_PREF",
+    "QUANT_FP8",
+]
+
+
+@gluon.jit(repr=make_kernel_repr("attn_res_gate_batch_kernel_gfx1250", _BATCH_KEYS))
+def attn_res_gate_batch_kernel_gfx1250(
+    res_packed,
+    prefix,
+    w,
+    ow,
+    o,
+    o_scale,
+    add_hidden,
+    add_hidden2,
+    prefix_out,
+    B,
+    stride_res_n,
+    stride_res_l,
+    eps,
+    out_eps,
+    scale,
+    FP8_MAX,
+    D: gl.constexpr,
+    BD: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    NB: gl.constexpr,
+    HAS_ONORM: gl.constexpr,
+    DO_ADD: gl.constexpr,
+    DO_ADD2: gl.constexpr,
+    WRITE_PREF: gl.constexpr,
+    QUANT_FP8: gl.constexpr,
+):
+    """The chunk kernel (same arguments, ``NB == B`` block rows instead of
+    PREFETCH) for a bank that fits LDS whole: every row's transfer is issued at
+    once, every score is reduced before the online softmax folds the rows in, in
+    row order, and the output-norm weight loads with the prefix. The rows' scores
+    no longer wait on each other's fold, and nothing refills a slot. The per-token
+    FP32 operations, and their order, are the chunk kernel's."""
+    CW: gl.constexpr = 256 * NUM_WARPS
+    NCH: gl.constexpr = D // CW
+    gl.static_assert(NCH * CW == D)
+    gl.static_assert(D <= BD)
+    gl.static_assert(NB >= 1)
+    layout: gl.constexpr = gl.BlockedLayout([8], [32], [NUM_WARPS], [0])
+    t = gl.program_id(0).to(gl.int64)
+    offs = gl.arange(0, CW, layout=layout)
+    b_qw = _chunks_f32(_chunks_global(w, offs, NCH, CW), NCH)
+    ps_raw = _chunks_global(prefix + t * D, offs, NCH, CW)
+    if DO_ADD:
+        hs_raw = _chunks_global(add_hidden + t * D, offs, NCH, CW)
+    if DO_ADD2:
+        hs2_raw = _chunks_global(add_hidden2 + t * D, offs, NCH, CW)
+    if HAS_ONORM:
+        # one row for all tokens; loaded now, it is in registers by the finish
+        ow_raw = _chunks_global(ow, offs, NCH, CW)
+
+    shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=res_packed + t * stride_res_n,
+        shape=(NB, D),
+        strides=(stride_res_l, 1),
+        block_shape=(1, BD),
+        layout=shared,
+    )
+    rows = gl.allocate_shared_memory(res_packed.dtype.element_ty, [NB, 1, BD], shared)
+    for j in gl.static_range(NB):
+        gl.amd.cdna5.tdm.async_load(desc, [j, 0], rows.index(j))
+
+    ps = _chunks_f32(ps_raw, NCH)
+    if DO_ADD:
+        ps = _chunks_add(ps, _chunks_f32(hs_raw, NCH), NCH)
+    if DO_ADD2:
+        ps = _chunks_add(ps, _chunks_f32(hs2_raw, NCH), NCH)
+    if WRITE_PREF:
+        for c in gl.static_range(NCH):
+            gl.amd.cdna5.buffer_store(
+                ps[c].to(prefix_out.dtype.element_ty), prefix_out + t * D, offs + c * CW
+            )
+    # The prefix is the first softmax term.
+    b_m = _score(ps, b_qw, D, eps, scale, NCH)
+    # Transfers retire in order: row j has landed once NB - 1 - j are outstanding.
+    scores = ()
+    for j in gl.static_range(NB):
+        gl.amd.cdna5.tdm.async_wait(NB - 1 - j)
+        v = _chunks_lds(rows.index(j), layout, NCH, CW, BD)
+        scores = scores + (_score(v, b_qw, D, eps, scale, NCH),)
+    b_acc = gl.full([], 1.0, dtype=gl.float32)
+    b_o = ps
+    for j in gl.static_range(NB):
+        v = _chunks_lds(rows.index(j), layout, NCH, CW, BD)
+        b_m, b_acc, b_o = _fold(b_m, b_acc, b_o, v, scores[j], NCH)
+    if HAS_ONORM:
+        b_ow = _chunks_f32(ow_raw, NCH)
+    else:
+        b_ow = b_o
+    _finish(
+        b_o,
+        b_acc,
+        b_ow,
+        t,
+        o,
+        o_scale,
+        offs,
+        D,
+        out_eps,
+        FP8_MAX,
+        HAS_ONORM,
+        QUANT_FP8,
+        NCH,
+        CW,
+    )
 
 
 @gluon.jit

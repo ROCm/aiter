@@ -441,6 +441,13 @@ _GATE_CHUNK_ARG_ORDER = (
     "PREFETCH",
     *_GATE_TDM_ARG_ORDER[19:],  # HAS_ONORM .. QUANT_FP8
 )
+# The batch kernel takes the block-row count NB (== B) where the chunk kernel
+# takes PREFETCH.
+_GATE_BATCH_ARG_ORDER = (
+    *_GATE_TDM_ARG_ORDER[:19],  # res_packed .. NUM_WARPS
+    "NB",
+    *_GATE_TDM_ARG_ORDER[19:],  # HAS_ONORM .. QUANT_FP8
+)
 _GATE_STREAM_ARG_ORDER = (
     *_GATE_TDM_ARG_ORDER[:9],  # res_packed .. prefix_out
     "N",
@@ -456,9 +463,11 @@ _GATE_TDM_KERNEL = None
 _GATE_TDM_NUM_WARPS = None
 _GATE_CHUNK_KERNEL = None
 _GATE_CHUNK_RT_KERNEL = None
+_GATE_BATCH_KERNEL = None
 _GATE_STREAM_KERNEL = None
 if _ARCH == "gfx1250":
     from aiter.ops.triton._gluon_kernels.gfx1250.fusions.attn_res import (
+        attn_res_gate_batch_kernel_gfx1250,
         attn_res_gate_chunk_kernel_gfx1250,
         attn_res_gate_chunk_rt_kernel_gfx1250,
         attn_res_gate_stream_kernel_gfx1250,
@@ -468,11 +477,13 @@ if _ARCH == "gfx1250":
     _GATE_TDM_KERNEL = attn_res_gate_tdm_kernel_gfx1250
     _GATE_CHUNK_KERNEL = attn_res_gate_chunk_kernel_gfx1250
     _GATE_CHUNK_RT_KERNEL = attn_res_gate_chunk_rt_kernel_gfx1250
+    _GATE_BATCH_KERNEL = attn_res_gate_batch_kernel_gfx1250
     _GATE_STREAM_KERNEL = attn_res_gate_stream_kernel_gfx1250
     for _kernel, _order in (
         (_GATE_TDM_KERNEL, _GATE_TDM_ARG_ORDER),
         (_GATE_CHUNK_KERNEL, _GATE_CHUNK_ARG_ORDER),
         (_GATE_CHUNK_RT_KERNEL, _GATE_CHUNK_ARG_ORDER),
+        (_GATE_BATCH_KERNEL, _GATE_BATCH_ARG_ORDER),
         (_GATE_STREAM_KERNEL, _GATE_STREAM_ARG_ORDER),
     ):
         if tuple(_kernel.arg_names) != _order:
@@ -526,6 +537,12 @@ def _use_gate_tdm(
 # Block rows the chunk kernel keeps in flight per CU. A pure-read microbenchmark
 # of 14 KiB rows on MI455X needs about eight in flight per CU to reach its peak.
 _GATE_CHUNK_ROWS_PER_CU = 8
+# The batch kernel holds every block row of its token in LDS at once: a bank of
+# up to this many rows (Kimi-K3 decode: 1 to 8). Opt-in
+# (AITER_ATTN_RES_GATE_BATCH=1): bit-identical to the chunk kernel, but measured
+# within -6%..+2% of it on MI455X at Kimi-K3 decode shapes (T 64-160, B 1-8).
+_GATE_BATCH_MAX_ROWS = 8
+_GATE_BATCH_ENABLED = os.environ.get("AITER_ATTN_RES_GATE_BATCH", "0") == "1"
 # Ring slots of the stream kernel: SLOTS - 1 rows in flight per program, so at its
 # four programs per CU that is the same eight per CU.
 _GATE_STREAM_SLOTS = 3
@@ -959,10 +976,22 @@ def _launch_gate_tdm(
             if prefetch > 2
             else (_GATE_CHUNK_RT_KERNEL, "gluon_chunk_rt")
         )
+        # Up to a CU's worth of tokens a program, the whole bank of B rows in LDS
+        # (the chunk kernel's PREFETCH + 1 row buffers or fewer): the batch kernel.
+        if (
+            _GATE_BATCH_ENABLED
+            and _GATE_BATCH_KERNEL is not None
+            and N <= cus
+            and 1 <= B <= _GATE_BATCH_MAX_ROWS
+            and B * bd * br.element_size() <= lds
+        ):
+            kernel, kernel_name, prefetch = _GATE_BATCH_KERNEL, "gluon_batch", B
     if key is not None:
         key = (kernel_name, prefetch, *key)
     if prefetch is None:
         argv, arg_order = (*head, *scalars, *tail), _GATE_TDM_ARG_ORDER
+    elif kernel is _GATE_BATCH_KERNEL:
+        argv, arg_order = (*head, *scalars, prefetch, *tail), _GATE_BATCH_ARG_ORDER
     else:
         argv, arg_order = (*head, *scalars, prefetch, *tail), _GATE_CHUNK_ARG_ORDER
     _launch_attn_res(
