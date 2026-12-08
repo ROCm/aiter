@@ -26,6 +26,98 @@ _CONFIG_NAME = "FAV3_SAGE"
 _FALLBACK_ARCH = "gfx942"
 
 
+_GFX11_FLYDSL_ENV = "AITER_SAGE_GFX11_FLYDSL"
+# gfx11 parts the FlyDSL Sage kernel was measured on (RDNA3.5 Radeon 8060S).
+_GFX11_FLYDSL_ARCHS = ("gfx1151",)
+_GFX11_LDS_BYTES = 64 * 1024
+
+
+def _gfx11_flydsl_route(
+    v,
+    q_descale,
+    k_descale,
+    bias,
+    causal,
+    window_size,
+    layout,
+    use_block_sparse,
+    head_size_qk,
+    head_size_v,
+    seqlen_q,
+    seqlen_k,
+    block_m,
+    block_n,
+) -> bool:
+    """True when the gfx11 FlyDSL Sage kernel serves this call.
+
+    It takes bshd int8 Q and K with a 16-bit V (any strides; the kernel gets
+    contiguous copies), equal head dims (a power of two, at least 16), optional
+    causal self-attention and GQA, with or without the LSE output; no bias,
+    sliding window or block-sparse LUT. A 16-bit V is passed through unscaled
+    by ``sage_quant``, so ``v_descale`` is not applied.
+    """
+    if arch_info.get_arch() not in _GFX11_FLYDSL_ARCHS:
+        return False
+    if os.environ.get(_GFX11_FLYDSL_ENV, "1") == "0":
+        return False
+    if bias is not None or tuple(window_size) != (-1, -1) or use_block_sparse:
+        return False
+    if layout != "bshd" or v.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if head_size_qk != head_size_v or head_size_qk % 16 or head_size_qk < 16:
+        return False
+    if head_size_qk & (head_size_qk - 1):
+        return False
+    if seqlen_q < 1 or seqlen_k < 1 or (causal and seqlen_q != seqlen_k):
+        return False
+    if block_m % 16 or not 16 <= block_m <= 512 or block_n % 16:
+        return False
+    if q_descale.dtype != torch.float32 or k_descale.dtype != torch.float32:
+        return False
+    from aiter.ops.flydsl.kernels.sage_attn_gfx11 import sage_lds_bytes
+
+    return sage_lds_bytes(head_size_qk, block_n, False) <= _GFX11_LDS_BYTES
+
+
+def _gfx11_fast_path(
+    layout,
+    v_dtype,
+    head_dim,
+    head_dim_v,
+    causal,
+    seqlen_q,
+    seqlen_k,
+    window_size,
+    use_block_sparse,
+    q_smooth,
+    hadamard_rotation,
+    block_m,
+    block_n,
+) -> bool:
+    """True when gfx11 quantizes with ``sage_quant_gfx11`` and runs the FlyDSL
+    kernel directly: the conditions of ``_gfx11_flydsl_route`` evaluated before
+    quantization (no Q smoothing or Hadamard rotation)."""
+    if arch_info.get_arch() not in _GFX11_FLYDSL_ARCHS:
+        return False
+    if os.environ.get(_GFX11_FLYDSL_ENV, "1") == "0":
+        return False
+    if q_smooth or hadamard_rotation or use_block_sparse:
+        return False
+    if tuple(window_size) != (-1, -1) or layout != "bshd":
+        return False
+    if v_dtype not in (torch.float16, torch.bfloat16) or head_dim != head_dim_v:
+        return False
+    if head_dim % 16 or head_dim < 16 or head_dim & (head_dim - 1):
+        return False
+    if seqlen_q < 1 or seqlen_k < 1 or (causal and seqlen_q != seqlen_k):
+        return False
+    if block_m % 16 or not 16 <= block_m <= 512 or block_n % 16:
+        return False
+    from aiter.ops.flydsl.kernels.sage_attn_gfx11 import sage_lds_bytes
+
+    return sage_lds_bytes(head_dim, block_n, False) <= _GFX11_LDS_BYTES
+
+
 def _load_sage_fwd_tables() -> dict[str, dict]:
     """Every shipped FAV3_SAGE table, keyed by architecture.
 
@@ -185,6 +277,56 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
         else:
             raise ValueError(f"v_dtype must be FP8, FP16 or BF16, got {v_dtype}")
 
+        if _gfx11_fast_path(
+            layout,
+            v_dtype,
+            head_dim,
+            v.shape[-1],
+            causal,
+            seqlen_q,
+            seqlen_k,
+            window_size,
+            use_block_sparse,
+            q_smooth,
+            hadamard_rotation,
+            BLKQ,
+            BLKK,
+        ):
+            from aiter.ops.flydsl.sage_attn_gfx11 import flydsl_sage_attn_gfx11
+            from aiter.ops.triton.quant.sage_quant_gfx11 import sage_quant_gfx11
+
+            quant = sage_quant_gfx11(
+                q,
+                k,
+                v,
+                BLKQ=BLKQ,
+                BLKK=BLKK,
+                sm_scale=softmax_scale,
+                smooth_k=smooth_k,
+                v_dtype=v_dtype,
+                return_lse=return_lse,
+            )
+            q_int8, q_descale, k_int8, k_descale, v_t = quant[:5]
+            result = flydsl_sage_attn_gfx11(
+                q_int8,
+                q_descale,
+                k_int8,
+                k_descale,
+                v_t,
+                causal=causal,
+                block_m=BLKQ,
+                block_n=BLKK,
+                waves_per_eu=int(config.get("waves_per_eu", 1)),
+                v_transposed=True,
+                out_dtype=torch.bfloat16,
+                return_lse=return_lse,
+            )
+            if return_lse:
+                # The kernel's LSE is against the smoothed K; the quantization
+                # returns the per-row term that shifts it back (see sage_quant).
+                out, softmax_lse = result
+                return out, softmax_lse + quant[5]
+            return result
         sq_result = sage_quant(
             q,
             k,
@@ -487,6 +629,43 @@ def fav3_sage_func(
 
     assert q_descale.shape == (batch, nheads_q, num_q_blocks)
     assert k_descale.shape == (batch, nheads_k, num_k_blocks)
+    if _gfx11_flydsl_route(
+        v,
+        q_descale,
+        k_descale,
+        bias,
+        causal,
+        window_size,
+        layout,
+        use_block_sparse,
+        head_size_qk,
+        head_size_v,
+        seqlen_q,
+        seqlen_k,
+        BLKQ,
+        BLKK,
+    ):
+        from aiter.ops.flydsl.sage_attn_gfx11 import flydsl_sage_attn_gfx11
+        from aiter.ops.triton.quant.sage_quant_gfx11 import sage_v_transposed_gfx11
+
+        # The kernel reads V as [batch, kv_heads, head_dim, padded seq] rows and
+        # dense Q / K; sage_quant keeps the strides of non-dense inputs, so the
+        # copies below are no-ops for the usual contiguous case.
+        result = flydsl_sage_attn_gfx11(
+            q.contiguous(),
+            q_descale.contiguous(),
+            k.contiguous(),
+            k_descale.contiguous(),
+            sage_v_transposed_gfx11(v, BLKK),
+            causal=causal,
+            block_m=BLKQ,
+            block_n=BLKK,
+            waves_per_eu=int(config.get("waves_per_eu", 1)),
+            v_transposed=True,
+            out_dtype=torch.bfloat16,
+            return_lse=return_lse,
+        )
+        return result if return_lse else (result, None)
 
     # --- 4. Output Allocation ---
     out_dtype = torch.bfloat16
