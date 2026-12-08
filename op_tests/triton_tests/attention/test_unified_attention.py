@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import math
 import os
 import random
 import sys
@@ -246,6 +247,7 @@ def generate_data(
     use_q_descale=None,
     use_kv_descale=None,
     use_out_scale=False,
+    v_mean=0.0,
     device="cuda",
 ):
     torch.manual_seed(0)
@@ -298,13 +300,16 @@ def generate_data(
         dtype=torch.float32,
         device=device,
     )
-    value_cache = torch.randn(
-        num_blocks,
-        block_size,
-        num_kv_heads,
-        v_head_size,
-        dtype=torch.float32,
-        device=device,
+    value_cache = (
+        torch.randn(
+            num_blocks,
+            block_size,
+            num_kv_heads,
+            v_head_size,
+            dtype=torch.float32,
+            device=device,
+        )
+        + v_mean
     )
     if kv_dtype == torch.uint8:
         key_cache_orig = key_cache.to(e4m3_dtype)
@@ -963,6 +968,220 @@ def test_triton_unified_attn(
             torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol),
             f"{torch.max(torch.abs(output - ref_output))}",
         )
+
+
+def ref_paged_attn_chunked(
+    query: torch.Tensor,
+    query_lens: list[int],
+    kv_lens: list[int],
+    block_tables: torch.Tensor,
+    q_chunk: int = 128,
+    **kwargs,
+) -> torch.Tensor:
+    """ref_paged_attn over chunks of query rows.
+
+    A long prefill needs a [heads, q, kv] fp32 score tensor of tens of GB in one
+    call. Rows [s, e) of a sequence see the keys of a sequence with e - s queries
+    and kv_len - q_len + e keys, so each chunk is one smaller call.
+    """
+    outputs = []
+    start = 0
+    for i, (q_len, kv_len) in enumerate(zip(query_lens, kv_lens)):
+        for s in range(0, q_len, q_chunk):
+            e = min(s + q_chunk, q_len)
+            outputs.append(
+                ref_paged_attn(
+                    query=query[start + s : start + e],
+                    query_lens=[e - s],
+                    kv_lens=[kv_len - q_len + e],
+                    block_tables=block_tables[i : i + 1],
+                    **kwargs,
+                )
+            )
+        start += q_len
+    return torch.cat(outputs)
+
+
+# gpt-oss-120b long-context prefill: 64 query heads, 8 KV heads, head size 64.
+# max_seqlen_q >= 9216 selects the Q_GEQ_9216 gfx1250 Gluon configs. The query
+# lengths are not multiples of the 256-row block, and the KV lengths are not
+# multiples of the page, so the tail masks run.
+_GPTOSS_SEQ_LENS = {
+    "q9216_k9216": [(9216, 9216)],
+    "q9300_k9300": [(9300, 9300)],
+    "q16384_k49999": [(16384, 49999)],
+    "q9216_k70000": [(9216, 70000)],
+    "two_seqs": [(9216, 20000), (9500, 30001)],
+}
+# (seq_lens name, sliding_window, quant, shuffled_kv_cache)
+_GPTOSS_CASES = [
+    # fp8 Q/K/V full attention: the LOOP_VARIANT 3 entry
+    *[(name, None, "fp8", True) for name in _GPTOSS_SEQ_LENS],
+    ("q9300_k9300", None, "fp8", False),
+    ("q9216_k70000", None, "fp8", False),
+    # bf16 full attention: the LOOP_VARIANT 2 entry
+    ("q9300_k9300", None, "bf16", True),
+    ("q16384_k49999", None, "bf16", True),
+    # gpt-oss sliding-window layers
+    ("q9300_k9300", 128, "fp8", True),
+    ("q9216_k70000", 128, "fp8", True),
+    ("q9300_k9300", 128, "bf16", True),
+]
+
+
+@pytest.mark.parametrize(
+    "seq_lens_name, sliding_window, quant, shuffled_kv_cache",
+    [
+        pytest.param(
+            *case,
+            id=f"{case[0]}-sw{case[1]}-{case[2]}-{'shuf' if case[3] else 'noshuf'}",
+        )
+        for case in _GPTOSS_CASES
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_gptoss_long_prefill(
+    seq_lens_name: str,
+    sliding_window: int | None,
+    quant: str,
+    shuffled_kv_cache: bool,
+) -> None:
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip(
+            f"gpt-oss long-context prefill configs are gfx1250 only: {DEVICE_ARCH}"
+        )
+    seq_lens = _GPTOSS_SEQ_LENS[seq_lens_name]
+    num_heads = (64, 8)
+    head_size = 64
+    block_size = 64
+    is_fp8 = quant == "fp8"
+    q_dtype = kv_dtype = e4m3_dtype if is_fp8 else torch.bfloat16
+    out_dtype = torch.bfloat16
+
+    use_gluon_2d = is_2d_gluon_available(
+        SimpleNamespace(
+            q_dtype=q_dtype,
+            kv_cache_dtype=kv_dtype,
+            v_cache_dtype=kv_dtype,
+            softcap=0,
+            use_qq_bias=False,
+            use_alibi_slopes=False,
+            head_size=head_size,
+            head_size_v=head_size,
+            shuffled_kv_cache=shuffled_kv_cache,
+            block_size=block_size,
+            k_width=16 // kv_dtype.itemsize,
+        ),
+        "gluon",
+    )
+    if not use_gluon_2d:
+        pytest.skip("2d gluon kernel not available for this configuration")
+
+    torch.cuda.empty_cache()
+    (
+        query,
+        key_cache_orig,
+        value_cache_orig,
+        key_cache,
+        value_cache,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        *_,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=2048,
+        block_size=block_size,
+        head_size=head_size,
+        num_heads=num_heads,
+        sliding_window=sliding_window,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        out_dtype=out_dtype,
+        shuffled_kv_cache=shuffled_kv_cache,
+        use_q_descale=False,
+        use_kv_descale=False,
+        # V with a non-zero mean gives an output of order 1. With a zero mean a
+        # long context averages the output to about 0.01 and no tolerance can
+        # tell a wrong output from a right one.
+        v_mean=1.0,
+        device="cuda",
+    )
+    assert max_query_len >= 9216
+
+    q_descale = k_descale = v_descale = None
+    if is_fp8:
+        # Fixed descales near 1. A random descale in [1e-4, 1] scales the output down to the tolerance.
+        q_descale = torch.tensor([0.9], dtype=torch.float32, device="cuda")
+        k_descale = torch.tensor([1.1], dtype=torch.float32, device="cuda")
+        v_descale = torch.tensor([0.8], dtype=torch.float32, device="cuda")
+
+    # The sink must carry weight against thousands of keys. Then a wrong scale
+    # of the sink term in the softmax denominator changes the output.
+    visible_keys = sliding_window or min(kv for _, kv in seq_lens)
+    sinks = sinks + math.log(visible_keys)
+
+    # Unwritten rows must fail the comparison.
+    output.fill_(float("nan"))
+
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        sinks=sinks,
+        shuffled_kv_cache=shuffled_kv_cache,
+        backend="gluon",
+    )
+
+    ref_output = ref_paged_attn_chunked(
+        query=query,
+        query_lens=[q for q, _ in seq_lens],
+        kv_lens=[kv for _, kv in seq_lens],
+        block_tables=block_tables,
+        key_cache=key_cache_orig,
+        value_cache=value_cache_orig,
+        scale=scale,
+        out_dtype=out_dtype,
+        sliding_window=sliding_window,
+        sinks=sinks,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+
+    # The tolerance is absolute. The output is of order 1 (see v_mean), so a
+    # relative tolerance would only loosen it near zero.
+    atol = 1e-1 if is_fp8 else 3e-2
+    output = output.to(torch.float32)
+    ref_output = ref_output.to(torch.float32)
+    max_diff = torch.max(torch.abs(output - ref_output)).item()
+    assert not torch.isnan(output).any(), "kernel left output rows unwritten"
+    torch.testing.assert_close(
+        output,
+        ref_output,
+        atol=atol,
+        rtol=0,
+        msg=lambda m: f"max abs diff {max_diff}, atol {atol}: {m}",
+    )
 
 
 # Query lengths that leave padded rows in the last query block (BLOCK_Q of 2/4/8),
