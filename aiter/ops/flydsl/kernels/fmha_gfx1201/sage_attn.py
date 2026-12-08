@@ -18,6 +18,9 @@ Structure (one workgroup per (batch, BLOCK_M query rows, head)):
     (Q carries softmax_scale * log2 e, so no further softmax scale is applied).
   - P is packed to fp8 with a 2^8 lift that cancels in P / l, and GEMM2 runs
     on the FP8 WMMA. The per-channel V scale is applied with 1 / l at the end.
+  - With ``return_lse`` the kernel also writes the row log-sum-exp (natural
+    log, fp32 ``[batch, heads, seq]``) of the scores it saw: ln 2 * (m + log2 l
+    - 8). Without it the LSE code is not compiled.
   - K and V tiles are double-buffered in LDS: one barrier per tile; the tile
     two ahead is loaded into registers while the current tile is computed.
   - V is read either as BSHD (transposed into LDS with byte stores) or, with
@@ -31,6 +34,8 @@ WMMA 16x16x16 register layout (wave32): A/B operands are two i32 registers with
 
 Requires head_dim % 32 == 0 and head_dim >= 64; Q heads a multiple of K/V heads.
 """
+
+import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -55,6 +60,7 @@ from .flash_attn_func_common import flatten_scores, mask_scores
 # E4M3FN tops out at 448, so 2**8 = 256 is the largest exact power-of-two lift
 # that keeps the maximum scaled softmax probability in range.
 _FP8_PROBABILITY_LOG2_SCALE = 8.0
+_LN2 = math.log(2.0)
 LDS_BUFFERS = 2
 LDS_PAD_BYTES = 8  # row strides stay multiples of 8 bytes (one WMMA fragment)
 
@@ -187,6 +193,7 @@ def build_sage_attn_module(
     qkv_layout="bshd",
     tail_mask=False,
     cross_attn=False,
+    return_lse=False,
     unsafe_fp_math=True,
     fast_fp_math=True,
     daz=True,
@@ -206,6 +213,7 @@ def build_sage_attn_module(
         tail_mask: the KV length may not be a multiple of block_n; K/V rows
             past it read the last real row and their scores are masked.
         cross_attn: the KV length differs from the Q length.
+        return_lse: also store the per-row log-sum-exp (fp32, natural log).
     """
     # ---- WMMA / wave32 constants ----
     WARP_SIZE = 32
@@ -250,6 +258,7 @@ def build_sage_attn_module(
     TAIL_MASK = tail_mask
     HAS_MASKED = CAUSAL or TAIL_MASK
     CROSS_ATTN = cross_attn
+    RETURN_LSE = bool(return_lse)
     V_TRANSPOSED = v_transposed
     assert qkv_layout in ("bshd", "bhsd"), qkv_layout
     BHSD = qkv_layout == "bhsd"
@@ -263,6 +272,7 @@ def build_sage_attn_module(
         f"{'_vt' if v_transposed else ''}"
         f"{'_bhsd' if BHSD else ''}"
         f"{'_gqa' + str(GROUP) if GROUP > 1 else ''}"
+        f"{'_lse' if RETURN_LSE else ''}"
     )
     KERNEL_NAME = (
         f"sage_attn_gfx1201_h{num_heads}_d{head_dim}"
@@ -311,6 +321,7 @@ def build_sage_attn_module(
         K: fx.Tensor,
         V: fx.Tensor,
         O: fx.Tensor,
+        LSE: fx.Tensor,
         seq_len: fx.Int32,
         seq_len_kv_real: fx.Int32,
         seq_len_kv: fx.Int32,
@@ -327,6 +338,8 @@ def build_sage_attn_module(
         qs_buf = ptr_buf_tensor(q_scale, fx.Float32)
         ks_buf = ptr_buf_tensor(k_scale, fx.Float32)
         vs_buf = ptr_buf_tensor(v_scale, fx.Float32, unit_elems=4, unit_stride=1)
+        if const_expr(RETURN_LSE):
+            lse_buf = ptr_buf_tensor(LSE, fx.Float32)
 
         wmma_fp8 = fx.make_mma_atom(
             fx.rocdl.WMMA(WMMA_M, WMMA_N, WMMA_K, fx.Float8E4M3FN, fx.Float32)
@@ -568,6 +581,7 @@ def build_sage_attn_module(
         c_zero_f = fx.Float32(0.0)
         c_one_f = fx.Float32(1.0)
         c_lift = fx.Float32(_FP8_PROBABILITY_LOG2_SCALE)
+        c_ln2 = fx.Float32(_LN2)
         c_zero_v8f32 = Vec.filled(8, 0.0, fx.Float32)
         c_zero_v8i32 = Vec.filled(8, 0, fx.Int32)
         scale_row_q = batch_idx * fx.Uint64(NUM_HEADS) + head_idx
@@ -791,6 +805,23 @@ def build_sage_attn_module(
                         elem=elem_dtype,
                         unit_elems=8,
                     )
+                if const_expr(RETURN_LSE):
+                    # lse = ln(sum exp s) = ln 2 * (m + log2 l - 8): m is the
+                    # running max in log2 units and l carries the 2^8 lift of
+                    # P. Both lane halves hold the row's m and l; lanes 0-15
+                    # store.
+                    if klane == fx.Uint64(0):
+                        m_final = fx.Float32(loop_results[rg * PER_RG])
+                        log2_l = fx.Float32(
+                            fx.rocdl.log(T.f32, fx.Float32(l_final).ir_value())
+                        )
+                        lse_val = (m_final + log2_l - c_lift) * c_ln2
+                        buf_copy_store(
+                            lse_buf,
+                            fx.Int32(scale_row_q * seq_len_v + q_rows[rg]),
+                            lse_val,
+                            elem=fx.Float32,
+                        )
 
     @flyc.jit
     def launch_sage_attn(
@@ -798,6 +829,7 @@ def build_sage_attn_module(
         K: fx.Tensor,
         V: fx.Tensor,
         O: fx.Tensor,
+        LSE: fx.Tensor,
         batch_size: fx.Int32,
         seq_len: fx.Int32,
         seq_len_kv_real: fx.Int32,
@@ -833,6 +865,7 @@ def build_sage_attn_module(
             K,
             V,
             O,
+            LSE,
             seq_len,
             seq_len_kv_real,
             seq_len_kv,
@@ -859,6 +892,7 @@ def build_sage_attn_module(
         K,
         V,
         O,
+        LSE,
         batch_size,
         seq_len,
         seq_len_kv_real,
@@ -875,6 +909,7 @@ def build_sage_attn_module(
             K,
             V,
             O,
+            LSE,
             batch_size,
             seq_len,
             seq_len_kv_real,

@@ -10,7 +10,9 @@ that path:
   smoothing mean) and column abs-max of V (for the per-channel FP8 scale), in
   one read of K and V, accumulated with atomics.
 - ``_sage_quant_gfx1201_kernel``: Q blocks of ``BLK_Q`` rows (softmax_scale *
-  log2 e folded in, one INT8 scale per block); K in groups of ``KB`` blocks of
+  log2 e folded in, one INT8 scale per block, and with ``RETURN_LSE`` the
+  per-row ``softmax_scale * q . mean(K)`` that K smoothing removes from the
+  attention kernel's log-sum-exp); K in groups of ``KB`` blocks of
   ``BLK_K`` rows (mean subtracted in fp32, one INT8 scale per block); V in the
   same groups, divided by the channel scale, cast to FP8 and stored transposed
   as ``[batch, kv_heads, head_dim, row_len]`` rows, zero past the sequence.
@@ -93,6 +95,7 @@ def _sage_quant_gfx1201_kernel(
     q_scale,
     k_scale,
     v_scale,
+    delta_lse,
     k_sum,
     v_amax,
     stride_qb,
@@ -120,7 +123,9 @@ def _sage_quant_gfx1201_kernel(
     v_t_row_len,
     num_q_heads,
     num_kv_heads,
+    q_heads_per_kv,
     inv_seq_k,
+    sm_scale,
     sm_scale_log2e,
     Q_NUM_BLKS,
     K_NUM_GROUPS,
@@ -133,6 +138,7 @@ def _sage_quant_gfx1201_kernel(
     BLK_K: tl.constexpr,
     KB: tl.constexpr,
     SMOOTH_K: tl.constexpr,
+    RETURN_LSE: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     offs_d = tl.arange(0, D)
@@ -152,6 +158,16 @@ def _sage_quant_gfx1201_kernel(
             mask=mask,
             other=0.0,
         ).to(tl.float32)
+        if RETURN_LSE:
+            # The attention kernel sees K - mean(K): its log-sum-exp is short
+            # of the un-smoothed one by sm_scale * q . mean(K) per row.
+            if SMOOTH_K:
+                kv_bh = b * num_kv_heads + h // q_heads_per_kv
+                mean = tl.load(k_sum + kv_bh * D + offs_d) * inv_seq_k
+                shift = tl.sum(x * mean[None, :], axis=1) * sm_scale
+            else:
+                shift = tl.zeros([BLK_Q], dtype=tl.float32)
+            tl.store(delta_lse + bh * seq_q + rows, shift, mask=rows < seq_q)
         x = x * sm_scale_log2e
         x_q, scale = _quant_int8_block(x, INT8_MAX)
         tl.store(

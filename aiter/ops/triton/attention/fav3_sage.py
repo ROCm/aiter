@@ -39,7 +39,6 @@ def _gfx1201_flydsl_route(
     bias,
     causal,
     window_size,
-    return_lse,
     layout,
     use_block_sparse,
     head_size_qk,
@@ -53,8 +52,8 @@ def _gfx1201_flydsl_route(
 
     It takes bshd / bhsd int8 Q and K with an fp8 e4m3 V (any strides; the
     kernel gets contiguous copies), equal head dims (a multiple of 32, at
-    least 64), optional causal self-attention and GQA; no bias, sliding
-    window, block-sparse LUT or LSE output.
+    least 64), optional causal self-attention and GQA, with or without the
+    LSE output; no bias, sliding window or block-sparse LUT.
     """
     if arch_info.get_arch() != "gfx1201":
         return False
@@ -62,7 +61,7 @@ def _gfx1201_flydsl_route(
         return False
     if bias is not None or tuple(window_size) != (-1, -1) or use_block_sparse:
         return False
-    if return_lse or layout not in ("bshd", "bhsd"):
+    if layout not in ("bshd", "bhsd"):
         return False
     if v.dtype != torch.float8_e4m3fn:
         return False
@@ -90,7 +89,6 @@ def _gfx1201_fast_path(
     seqlen_k,
     window_size,
     use_block_sparse,
-    return_lse,
     q_smooth,
     hadamard_rotation,
     block_m,
@@ -104,7 +102,7 @@ def _gfx1201_fast_path(
         return False
     if os.environ.get(_GFX1201_FLYDSL_ENV, "1") == "0":
         return False
-    if q_smooth or hadamard_rotation or use_block_sparse or return_lse:
+    if q_smooth or hadamard_rotation or use_block_sparse:
         return False
     if tuple(window_size) != (-1, -1) or layout not in ("bshd", "bhsd"):
         return False
@@ -291,7 +289,6 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
             seqlen_k,
             window_size,
             use_block_sparse,
-            return_lse,
             q_smooth,
             hadamard_rotation,
             BLKQ,
@@ -300,7 +297,7 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
             from aiter.ops.flydsl.sage_attn_gfx1201 import flydsl_sage_attn_gfx1201
             from aiter.ops.triton.quant.sage_quant_gfx1201 import sage_quant_gfx1201
 
-            q_int8, q_descale, k_int8, k_descale, v_t, v_descale = sage_quant_gfx1201(
+            quant = sage_quant_gfx1201(
                 q,
                 k,
                 v,
@@ -310,8 +307,10 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
                 layout=layout,
                 smooth_k=smooth_k,
                 v_dtype=v_dtype,
+                return_lse=return_lse,
             )
-            return flydsl_sage_attn_gfx1201(
+            q_int8, q_descale, k_int8, k_descale, v_t, v_descale = quant[:6]
+            result = flydsl_sage_attn_gfx1201(
                 q_int8,
                 q_descale,
                 k_int8,
@@ -324,7 +323,14 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
                 waves_per_eu=int(config.get("waves_per_eu", 2)),
                 v_transposed=True,
                 layout=layout,
+                return_lse=return_lse,
             )
+            if return_lse:
+                # The kernel's LSE is against the smoothed K; the quantization
+                # returns the per-row term that shifts it back (see sage_quant).
+                out, softmax_lse = result
+                return out, softmax_lse + quant[6]
+            return result
         sq_result = sage_quant(
             q,
             k,
@@ -637,7 +643,6 @@ def fav3_sage_func(
         bias,
         causal,
         window_size,
-        return_lse,
         layout,
         use_block_sparse,
         head_size_qk,
@@ -656,7 +661,7 @@ def fav3_sage_func(
         # dense Q / K; sage_quant keeps the strides of non-dense inputs, so the
         # copies below are no-ops for the usual contiguous case.
         v_t = sage_v_transposed(v, BLKK, layout)
-        out = flydsl_sage_attn_gfx1201(
+        result = flydsl_sage_attn_gfx1201(
             q.contiguous(),
             q_descale.contiguous(),
             k.contiguous(),
@@ -669,8 +674,9 @@ def fav3_sage_func(
             waves_per_eu=int(config.get("waves_per_eu", 2)),
             v_transposed=True,
             layout=layout,
+            return_lse=return_lse,
         )
-        return out, None
+        return result if return_lse else (result, None)
 
     # --- 4. Output Allocation ---
     out_dtype = torch.bfloat16

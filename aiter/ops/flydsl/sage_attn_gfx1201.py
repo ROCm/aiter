@@ -40,6 +40,7 @@ def _get_kernel(
     qkv_layout: str,
     tail_mask: bool,
     cross_attn: bool,
+    return_lse: bool,
 ):
     # device_index participates in the cache key: the builder observes the
     # active device.
@@ -57,6 +58,7 @@ def _get_kernel(
         qkv_layout=qkv_layout,
         tail_mask=tail_mask,
         cross_attn=cross_attn,
+        return_lse=return_lse,
     )
 
 
@@ -95,7 +97,9 @@ def flydsl_sage_attn_gfx1201(
     layout: str = "bshd",
     out_dtype: torch.dtype = torch.bfloat16,
     out: torch.Tensor | None = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+    lse: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Sage attention forward on gfx1201 for pre-quantized inputs.
 
     Args:
@@ -118,6 +122,12 @@ def flydsl_sage_attn_gfx1201(
             "bhsd" the shapes above read ``[batch, heads, seq, head_dim]``.
         out_dtype: bf16 or f16 output.
         out: optional contiguous output tensor of ``q.shape`` and ``out_dtype``.
+        return_lse: also return the fp32 ``[batch, heads, seq_q]`` log-sum-exp
+            (natural log) of the scores the kernel saw, that is of the
+            smoothed K; ``sage_quant`` returns the term that shifts it back.
+        lse: optional contiguous fp32 tensor for it.
+
+    Returns ``out``, or ``(out, lse)`` with ``return_lse``.
     """
     if q.dtype != torch.int8 or k.dtype != torch.int8:
         raise ValueError(f"q and k must be int8, got {q.dtype} / {k.dtype}")
@@ -201,6 +211,16 @@ def flydsl_sage_attn_gfx1201(
         or not out.is_contiguous()
     ):
         raise ValueError("out must be a contiguous tensor of q's shape and out_dtype")
+    if return_lse:
+        lse_shape = (batch, heads, seq_q)
+        if lse is None:
+            lse = torch.empty(lse_shape, dtype=torch.float32, device=q.device)
+        elif (
+            tuple(lse.shape) != lse_shape
+            or lse.dtype != torch.float32
+            or not lse.is_contiguous()
+        ):
+            raise ValueError(f"lse must be a contiguous fp32 tensor of {lse_shape}")
 
     exe = _get_kernel(
         q.device.index if q.device.index is not None else torch.cuda.current_device(),
@@ -217,12 +237,15 @@ def flydsl_sage_attn_gfx1201(
         layout,
         tail_mask,
         cross_attn,
+        return_lse,
     )
     exe(
         q,
         k,
         v,
         out,
+        # the kernel built without return_lse never touches this argument
+        lse if return_lse else out,
         batch,
         seq_q,
         seq_k,
@@ -233,4 +256,4 @@ def flydsl_sage_attn_gfx1201(
         v_scale,
         stream=current_stream_arg(q.device),
     )
-    return out
+    return (out, lse) if return_lse else out

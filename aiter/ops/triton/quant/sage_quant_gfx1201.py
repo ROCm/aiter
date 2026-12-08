@@ -38,6 +38,7 @@ def sage_quant_gfx1201(
     smooth_k: bool = True,
     v_dtype: torch.dtype = torch.float8_e4m3fn,
     blocks_per_program: int = 4,
+    return_lse: bool = False,
 ):
     """Quantize Q, K, V for ``flydsl_sage_attn_gfx1201``.
 
@@ -51,7 +52,10 @@ def sage_quant_gfx1201(
     in the input layout, fp32 scales ``[batch, heads, blocks]``, V as fp8
     ``[batch, kv_heads, head_dim, seq_pad]`` with ``seq_pad`` the sequence
     rounded up to ``BLKK`` and zeros in the padding, ``v_scale`` fp32
-    ``[batch, kv_heads, head_dim]``.
+    ``[batch, kv_heads, head_dim]``. With ``return_lse`` a seventh tensor, fp32
+    ``[batch, heads, seq_q]``: ``sm_scale * q . mean(K)`` per row, the term
+    that K smoothing takes out of the attention kernel's log-sum-exp (as
+    ``sage_quant`` returns it); zero without ``smooth_k``.
     """
     if layout not in ("bshd", "bhsd"):
         raise ValueError(f"layout must be bshd or bhsd, got {layout}")
@@ -65,6 +69,10 @@ def sage_quant_gfx1201(
         raise ValueError("k and v must share head_dim with q and each other")
     if head_dim & (head_dim - 1):
         raise ValueError(f"head_dim must be a power of two, got {head_dim}")
+    if heads % kv_heads:
+        raise ValueError(
+            f"q heads ({heads}) must be a multiple of kv heads ({kv_heads})"
+        )
     if sm_scale is None:
         sm_scale = head_dim**-0.5
     device = q.device
@@ -95,6 +103,11 @@ def sage_quant_gfx1201(
         (2, batch, kv_heads, head_dim), dtype=torch.float32, device=device
     )
     k_sum, v_amax = stats[0], stats[1]
+    delta_lse = (
+        torch.empty((batch, heads, seq_q), dtype=torch.float32, device=device)
+        if return_lse
+        else q_scale  # not touched without RETURN_LSE
+    )
 
     _sage_colstats_kernel[(batch * kv_heads, triton.cdiv(seq_k, _COLSTATS_ROWS))](
         k,
@@ -123,6 +136,7 @@ def sage_quant_gfx1201(
         q_scale,
         k_scale,
         v_scale,
+        delta_lse,
         k_sum,
         v_amax,
         *q_strides,
@@ -135,7 +149,9 @@ def sage_quant_gfx1201(
         seq_pad,
         heads,
         kv_heads,
+        heads // kv_heads,
         1.0 / seq_k,
+        sm_scale,
         sm_scale * _LOG2E,
         num_q_blocks,
         num_k_groups,
@@ -148,6 +164,9 @@ def sage_quant_gfx1201(
         BLK_K=BLKK,
         KB=blocks_per_program,
         SMOOTH_K=smooth_k,
+        RETURN_LSE=return_lse,
         num_warps=8,
     )
+    if return_lse:
+        return q_int8, q_scale, k_int8, k_scale, v_t, v_scale, delta_lse
     return q_int8, q_scale, k_int8, k_scale, v_t, v_scale
