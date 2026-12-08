@@ -433,8 +433,16 @@ def _kda_tok_loop(
     LK2: gl.constexpr,
     SH1: gl.constexpr,
     SH2: gl.constexpr,
+    s_o=None,
+    RPT: gl.constexpr = 8,
+    O_LDS: gl.constexpr = False,
 ):
-    """The serial token recurrence over n_t tokens of one chunk (token LDS already published)."""
+    """The serial token recurrence over n_t tokens of one chunk (token LDS already published).
+
+    With ``O_LDS`` (a bf16 ``o``) each token's output row goes to ``s_o`` (``[BT, V]`` bf16, token
+    ``t0 + i_t`` at row ``i_t``) instead of ``o``: the bf16 values the store would have written, in V
+    order, for an epilogue of the caller's (``RPT``: the rows a thread holds in ``o_v``'s layout).
+    """
     for i_t in range(n_t):
         g0, g1, g2, g3, g4, g5, g6, g7 = _kda_split8(
             s_eg.reinterpret(gl.float32, [BT, 2, KB, 4], SH2).index(i_t).load(LK2), LK
@@ -475,9 +483,22 @@ def _kda_tok_loop(
             b_o = _kda_dot8m(
                 S0, S1, S2, S3, S4, S5, S6, S7, q0, q1, q2, q3, q4, q5, q6, q7, m_b1, 2
             )
-            gl.store(
-                o + (tt * HV + i_hv) * V + o_vo, b_o.to(o.dtype.element_ty), mask=m_o
-            )
+            if O_LDS:
+                # Lane j of a row group's last row slot holds row j >> 1 (m_o, o_vo): keep those,
+                # sum out the slot and the lane pair (exact: one nonzero term), V in order.
+                gl.static_assert(2 * RPT == KB and V % RPT == 0)
+                SH_O: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+                row = gl.reshape(gl.where(m_o, b_o, 0.0), [V // RPT, RPT, KB // 2, 2])
+                row = gl.sum(gl.sum(row, axis=3), axis=1)
+                s_o.reinterpret(gl.bfloat16, [BT, V // RPT, KB // 2], SH_O).index(
+                    i_t
+                ).store(row.to(gl.bfloat16))
+            else:
+                gl.store(
+                    o + (tt * HV + i_hv) * V + o_vo,
+                    b_o.to(o.dtype.element_ty),
+                    mask=m_o,
+                )
         gl.store(
             buf_u
             + slot * stride_bufu_slot
