@@ -55,17 +55,19 @@ Distributed finish (``DIST_FINISH``, bf16, ``NUM_KSPLIT > 1``, ``BLOCK_M == 16``
 warps). The split-K finisher normally rescales the
 whole staged bf16 x1 of its token block alone (``BLOCK_M * H`` elements read and written
 by one workgroup, after the last arrival). With the knob every split keeps its own x1
-columns in LDS instead of staging them in HBM; the last arrival only sums the partials,
-computes the gates and the per-token x1 ``rstd``, writes the ``rstd`` row to the block's
-scratch line and publishes it; every other split waits for the publish and rescales its
-own columns. The publish word is slot 1 of the block's 128 B counter line: the low 8 bits
-count arrivals, the high 24 bits are a generation. An arrival is an atomic add of 1 whose
+columns in LDS instead of staging them in HBM; the last arrival sums the partials,
+computes the gates and the per-token x1 ``rstd`` and publishes; every other split
+waits until all splits have arrived (or the publish), sums the block's ``sum(x1^2)``
+partials itself in the finisher's order (the same ``rstd`` bits, without the
+finisher's sum and publish on its path) and rescales its own columns. The publish word
+is slot 1 of the block's 128 B counter line: the low 8 bits count arrivals, the high
+24 bits are a generation. An arrival is an atomic add of 1 whose
 old value tells a split its generation and whether it is last; the finisher publishes
 with an add of ``256 - NUM_KSPLIT`` (count back to 0, generation + 1), so the word
 re-arms itself, needs no memset and no pre-read, and the generation only has to change to
 release a waiter. Waiting splits spin, so all splits of a block should be resident at
-once (``dist_residency_error``). A split that has waited ``DIST_SPIN`` polls without a
-publish hands off instead of hanging: it stages its unscaled x1 in the output, registers
+once (``dist_residency_error``). A split that has waited ``DIST_SPIN`` polls before
+every split arrived hands off instead of hanging: it stages its unscaled x1 in the output, registers
 its bit in the block's mask word (slot 3: generation tag in the high byte, hand-off bits
 in the low 24; a compare-exchange that fails once the tag has moved on means "published")
 and exits, freeing its CU; the finisher's publish exchanges the mask word for the next
@@ -139,11 +141,10 @@ WAVES_PER_EU = 2
 
 # DIST_FINISH scratch line (128 B per token block, 32 ints): slot 0 = classic counter,
 # slot 1 = publish word (arrivals | generation << 8), slot 2 = spin time-out count,
-# slots 16..31 = x1 rstd of the block's 16 tokens (second 64 B, no atomics on it)
+# slot 3 = hand-off mask
 DIST_WORD = 1
 DIST_TMO = 2
 DIST_MASK = 3
-DIST_RSTD = 16
 DIST_SPIN = 1024  # default polls (~1 us each) a split waits before it hands off
 DIST_MAX_KS = 24  # hand-off bits in the low 24 bits of the mask word
 
@@ -657,9 +658,6 @@ def compile_mega_mhc(
             )
             LT.cnt_t = ptr_buf_tensor(
                 counters, I32, num_records_bytes=fx.Int64(n_blk) * 128
-            )
-            LT.rstdg_t = ptr_buf_tensor(
-                counters, F32, num_records_bytes=fx.Int64(n_blk) * 128
             )
 
         if fx.const_expr(not LATE_DESC):
@@ -1468,42 +1466,35 @@ def compile_mega_mhc(
                 gpu.barrier()
                 finish()
             elif fx.const_expr(DIST):
-                # the last arrival computes the gates and the x1 rstd, publishes
-                # the rstd row, and rescales its own columns; every other split waits
-                # for the publish and rescales its own columns from LDS.
+                # the last arrival computes the gates, publishes and rescales its own
+                # columns; every other split waits until all splits have arrived,
+                # derives the x1 rstd from the partials and rescales its own columns
+                # from LDS.
                 write_partials()
                 arrive(DIST_WORD)
                 old_w = flag[0]
                 if (old_w & I32(255)) == I32(KS - 1):
                     sum_partials()
 
-                    # publish the rstd row first: the waiting splits then rescale their
-                    # columns while this workgroup is still busy with the gates
-                    if wi == I32(0):
-                        if lane < I32(BM):
-                            _put(
-                                LT.rstdg_t,
-                                blk * 32 + DIST_RSTD + lane,
-                                x1_rstd(lane),
-                            )
-                        rocdl.s_waitcnt(vmcnt=0)
-                        if lane == I32(0):
-                            fence(fx.AtomicOrdering.Release)
-                            # close the hand-off window (next generation's tag),
-                            # then release the waiting splits
-                            snap = fx.llvm.atomic_xchg(
-                                word_ptr(DIST_MASK),
-                                (((old_w >> I32(8)) + I32(1)) & I32(255)) << I32(24),
-                                syncscope=rocdl.SyncScope.Agent,
-                                ordering=fx.AtomicOrdering.Monotonic,
-                            )
-                            fx.llvm.atomic_add(
-                                word_ptr(DIST_WORD),
-                                I32(256 - KS),
-                                syncscope=rocdl.SyncScope.Agent,
-                                ordering=fx.AtomicOrdering.Monotonic,
-                            )
-                            _put(flag, 2, snap & I32(0xFFFFFF))
+                    # publish first (re-arm the word, close the hand-off window): the
+                    # waiting splits derive the x1 rstd from the partials themselves
+                    if tid == I32(0):
+                        fence(fx.AtomicOrdering.Release)
+                        # close the hand-off window (next generation's tag),
+                        # then release the waiting splits
+                        snap = fx.llvm.atomic_xchg(
+                            word_ptr(DIST_MASK),
+                            (((old_w >> I32(8)) + I32(1)) & I32(255)) << I32(24),
+                            syncscope=rocdl.SyncScope.Agent,
+                            ordering=fx.AtomicOrdering.Monotonic,
+                        )
+                        fx.llvm.atomic_add(
+                            word_ptr(DIST_WORD),
+                            I32(256 - KS),
+                            syncscope=rocdl.SyncScope.Agent,
+                            ordering=fx.AtomicOrdering.Monotonic,
+                        )
+                        _put(flag, 2, snap & I32(0xFFFFFF))
                     if fx.const_expr(SEG128):
                         store_x1_lds(*load_x1_lds(), (x1_rstd(erow), x1_rstd(erow + 8)))
                     else:
@@ -1537,6 +1528,11 @@ def compile_mega_mhc(
                 else:
                     xs, wv = load_x1_lds()
                     gen = old_w >> I32(8)
+
+                    def waiting(cur):
+                        """same generation and not every split arrived yet"""
+                        return ((cur >> I32(8)) == gen) & ((cur & I32(255)) != I32(KS))
+
                     if tid == I32(0):
                         sp = word_ptr(DIST_WORD)
                         cur = fx.generic_load(
@@ -1546,7 +1542,7 @@ def compile_mega_mhc(
                             syncscope=rocdl.SyncScope.Agent,
                         )
                         n_spin = I32(0)
-                        while ((cur >> I32(8)) == gen) & (n_spin < I32(DIST_SPIN)):
+                        while waiting(cur) & (n_spin < I32(DIST_SPIN)):
                             rocdl.s_sleep(1)
                             cur = fx.generic_load(
                                 sp,
@@ -1555,7 +1551,7 @@ def compile_mega_mhc(
                                 syncscope=rocdl.SyncScope.Agent,
                             )
                             n_spin = n_spin + I32(1)
-                        _put(flag, 1, ((cur >> I32(8)) == gen).select(I32(1), I32(0)))
+                        _put(flag, 1, waiting(cur).select(I32(1), I32(0)))
                     gpu.barrier()
                     if flag[1] != I32(0):
                         # gave up waiting: stage the unscaled x1 in out, then try to
@@ -1598,26 +1594,48 @@ def compile_mega_mhc(
                             _put(flag, 1, state)
                         gpu.barrier()
                     if flag[1] != I32(3):
+                        # every split has arrived: sum the block's sum(x1^2) partials
+                        # in sum_partials' order (KGROUPS residue classes of splits,
+                        # then the classes in turn) into fin, so x1_rstd gives the
+                        # finisher's bits; red is free once the partials are written
                         fence(fx.AtomicOrdering.Acquire)
-                        if fx.const_expr(SEG128):
-                            r_e = [
+                        for it in range_constexpr(-(-KS * BM // THREADS)):
+                            jw = it * THREADS + tid  # split jw // BM, token jw % BM
+                            p_idx = (
+                                ((tok0 + jw % BM) * KS + jw // BM) * PSLOT + N_MIX + 1
+                            )
+                            p_live = jw < I32(KS * BM)
+                            _put(
+                                red,
+                                jw,
                                 buf_copy_load(
-                                    LT.rstdg_t,
-                                    blk * 32 + DIST_RSTD + erow + u * 8,
+                                    LT.part_t,
+                                    p_live.select(p_idx, n_tok * (KS * PSLOT)),
                                     F32,
                                     1,
                                     cache_modifier=CM_L1_BYPASS,
-                                )
-                                for u in range_constexpr(2)
-                            ]
-                        else:
-                            r_e = buf_copy_load(
-                                LT.rstdg_t,
-                                blk * 32 + DIST_RSTD + erow,
-                                F32,
-                                1,
-                                cache_modifier=CM_L1_BYPASS,
+                                ),
                             )
+                        gpu.barrier()
+                        if tid < I32(BM):
+                            sq_accs = []
+                            for gq in range_constexpr(KGROUPS):
+                                sq_acc = F32(0.0)
+                                for kq in range_constexpr(-(-KS // KGROUPS)):
+                                    if fx.const_expr(gq + kq * KGROUPS < KS):
+                                        sq_acc = (
+                                            sq_acc + red[(gq + kq * KGROUPS) * BM + tid]
+                                        )
+                                sq_accs.append(sq_acc)
+                            sq_v = sq_accs[0]
+                            for gq in range_constexpr(1, KGROUPS):
+                                sq_v = sq_v + sq_accs[gq]
+                            _put(fin, tid * PSLOT + N_MIX + 1, sq_v)
+                        gpu.barrier()
+                        if fx.const_expr(SEG128):
+                            r_e = (x1_rstd(erow), x1_rstd(erow + 8))
+                        else:
+                            r_e = x1_rstd(erow)
                         store_x1_lds(xs, wv, r_e)
             else:
                 write_partials()

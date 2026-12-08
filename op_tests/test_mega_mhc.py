@@ -10,6 +10,12 @@ asm_path column shows which one ran. hip forces AITER_MEGA_MHC_ASM=0.
 --asm-suite reuses one workspace per T across every mode, BF16 and both MXFP8
 scale layouts on both sides of the asm/HIP boundaries, then replays the same
 calls from one CUDA graph with new inputs.
+--backends flydsl_mega runs mega_mhc with AITER_FLYDSL_MEGA_MHC=1 (gfx950: the
+FlyDSL kernel behind the same entry); hip forces it off.
+--flydsl-suite (gfx950) checks that path against the HIP kernels on the same
+inputs: residual_out bit for bit, the norm within one BF16 ulp, packed and raw
+fn, shared and prepared scratch, graph replay with new inputs, and the HIP
+fallbacks.
 """
 
 import argparse
@@ -39,9 +45,9 @@ from aiter.test_common import benchmark, device_memory_profiling, run_perftest
 # rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult, sinkhorn_repeat
 ARGS = (1e-6, 1e-6, 1e-6, 2.0, 20)
 MODES = ("post", "no_post", "identity_pre", "no_post_identity")
-BACKENDS = ("hip", "flydsl", "triton")
-# asm shares mega_mhc and its arguments with hip.
-NATIVE_BACKENDS = ("hip", "asm")
+BACKENDS = ("hip", "flydsl", "triton", "flydsl_mega")
+# asm and flydsl_mega share mega_mhc and its arguments with hip.
+NATIVE_BACKENDS = ("hip", "asm", "flydsl_mega")
 OUT_DTYPES = ("bf16", "mxfp8")
 # M covers decode through prefill; the ragged prefill sizes cover the split tail.
 # 1152 and 1280 (72 and 80 token tiles) take the gfx1250 three-way split.
@@ -235,6 +241,27 @@ def asm_env(enabled):
             os.environ["AITER_MEGA_MHC_ASM"] = previous
 
 
+@contextlib.contextmanager
+def flydsl_env(enabled):
+    """Set AITER_FLYDSL_MEGA_MHC for one call, then restore it."""
+    previous = os.environ.get("AITER_FLYDSL_MEGA_MHC")
+    os.environ["AITER_FLYDSL_MEGA_MHC"] = "1" if enabled else "0"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("AITER_FLYDSL_MEGA_MHC")
+        else:
+            os.environ["AITER_FLYDSL_MEGA_MHC"] = previous
+
+
+@contextlib.contextmanager
+def native_env(name):
+    """The environment of one native backend: asm, FlyDSL or neither."""
+    with asm_env(name == "asm"), flydsl_env(name == "flydsl_mega"):
+        yield
+
+
 def _asm_tile_for(m, hidden_size, mode, out_dtype, scalar_args, scale_row_major):
     """Token tile of the asm kernel the asm backend runs, None if it has none."""
     with asm_env(True):
@@ -373,7 +400,7 @@ class _BenchmarkBackend:
             kw["out_dtype"] = self.out_dtype
         if self.name not in NATIVE_BACKENDS:
             return self.backend(r, fn, scale, base, *self.scalar_args, **kw)
-        with asm_env(self.name == "asm"):
+        with native_env(self.name):
             return self.backend(r, fn, scale, base, *self.scalar_args, **kw)
 
 
@@ -468,10 +495,15 @@ def benchmark_mega_mhc(
             fn_packed = mega_mhc_shuffle_fn(args[1])
             residual = shuffle_residual(tensors[0]) if shuffled else tensors[0]
             backend_tensors = (residual, fn_packed, *tensors[2:])
-            with asm_env(name == "asm"):
+            with native_env(name):
                 workspace = prepare_mega_mhc(args[0].device, m, hidden_size)
             if name == "hip":
                 assert workspace.asm_partials is None
+                assert workspace.flydsl_scratch is None
+            elif name == "flydsl_mega":
+                with torch.cuda.device(args[0].device):
+                    covered = mega_mhc_module._flydsl_config(m, hidden_size, out_dtype)
+                assert (workspace.flydsl_scratch is not None) == (covered is not None)
             elif path != "hip":
                 assert workspace.asm_partials is not None
         row_major = name in NATIVE_BACKENDS and scale_row_major
@@ -600,6 +632,263 @@ def asm_suite(hidden_size, seed):
     return rows
 
 
+# --flydsl-suite: DeepSeek-V4.1 decode (T = 6 per request with five draft tokens)
+# through prefill chunks, plus odd T and empty batches.
+FLYDSL_SUITE_TOKENS = (
+    0,
+    1,
+    4,
+    5,
+    32,
+    100,
+    128,
+    192,
+    512,
+    1000,
+    2048,
+    2049,
+    8192,
+    16384,
+)
+FLYDSL_SUITE_CALLS = tuple(
+    (mode, out_dtype) for out_dtype in OUT_DTYPES for mode in MODES
+)
+
+
+class _CountFlydsl:
+    """Count mega_mhc calls that take the FlyDSL path."""
+
+    def __enter__(self):
+        self.calls = 0
+        self.real = mega_mhc_module._mega_mhc_flydsl
+
+        def counted(*args, **kw):
+            self.calls += 1
+            return self.real(*args, **kw)
+
+        mega_mhc_module._mega_mhc_flydsl = counted
+        return self
+
+    def __exit__(self, *exc):
+        mega_mhc_module._mega_mhc_flydsl = self.real
+
+
+def _outputs(out):
+    """(name, tensor) of every mega_mhc output, the MXFP8 parts split out."""
+    names = ("residual_out", "post", "comb", "norm", "next_pre")
+    for name, value in zip(names, out):
+        if isinstance(value, tuple):
+            yield from zip(("norm", "q", "scale"), value)
+        else:
+            yield name, value
+
+
+def compare_flydsl_hip(fly, hip):
+    """Differences of the FlyDSL path from HIP on the same inputs, by output.
+
+    residual_out must be equal bit for bit and the norm within one BF16 ulp
+    (both round the same FP32 math; the reductions sum in another order).
+    MXFP8 codes and scales are checked against the FlyDSL norm by check();
+    here only the share of codes that differ from HIP's is reported.
+    post/comb/next_pre differ by FP32 summation order: relative 1e-4.
+    """
+    out = {}
+    for (name, a), (_, b) in zip(_outputs(fly), _outputs(hip)):
+        assert a.shape == b.shape and a.dtype == b.dtype, name
+        if name == "residual_out":
+            assert torch.equal(a, b), name
+        elif name == "norm":
+            # |a - b| in units of the BF16 ulp at max(|a|, |b|)
+            a32, b32 = a.float(), b.float()
+            ulp = torch.maximum(a32.abs(), b32.abs()).clamp_min(1e-30)
+            ulp = torch.exp2(torch.floor(torch.log2(ulp)) - 7)
+            out["norm_ulp_max"] = (
+                float(((a32 - b32).abs() / ulp).max()) if a.numel() else 0.0
+            )
+            out["norm_diff_%"] = (
+                100 * float((a != b).float().mean()) if a.numel() else 0.0
+            )
+            assert out["norm_ulp_max"] <= 1.0, out
+        elif name in ("q", "scale"):
+            diff = a.view(torch.uint8) != b.view(torch.uint8)
+            out[f"{name}_diff_%"] = (
+                100 * float(diff.float().mean()) if a.numel() else 0.0
+            )
+        else:
+            torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-5)
+    return out
+
+
+def _flydsl_suite_call(inputs, out_dtype, workspace=None, packed=True):
+    args, kw, fn_packed = inputs
+    return mega_mhc(
+        args[0],
+        fn_packed if packed else args[1],
+        *args[2:],
+        **kw,
+        workspace=workspace,
+        w_preshuffle_bf16=packed,
+        out_dtype=out_dtype,
+    )
+
+
+def _flydsl_counters_idle(workspace):
+    """Whether every token block line of the FlyDSL scratch is re-armed: classic
+    counter 0, no arrivals pending, no hand-off bits (synchronizing)."""
+    lines = workspace.flydsl_scratch[1].view(-1, 32)
+    return (
+        not bool(lines[:, 0].count_nonzero().item())
+        and not bool((lines[:, 1] & 255).count_nonzero().item())
+        and not bool((lines[:, 3] & 0xFFFFFF).count_nonzero().item())
+    )
+
+
+def _with_residual_out(inputs):
+    """Inputs with a residual_out buffer for the post calls (graph capture)."""
+    args, kw, fn_packed = inputs
+    if "sublayer_out" in kw:
+        kw = dict(kw, residual_out=torch.empty_like(args[0]))
+    return args, kw, fn_packed
+
+
+def flydsl_suite(hidden_size, seed):
+    """gfx950: mega_mhc under AITER_FLYDSL_MEGA_MHC=1 against the HIP kernels.
+
+    Per T and every (mode, out_dtype), twice with new inputs: the FlyDSL path
+    on the shared scratch, a prepared workspace and the raw FP32 fn (equal bit
+    for bit), against the reference and HIP. Then the same calls captured in
+    one graph on a side stream with a prepared workspace, replayed twice with
+    new inputs. Finally the HIP fallbacks: a workspace prepared without the
+    variable, and an H outside FlyDSL's launch policy.
+    """
+    device = torch.device("cuda")
+    rows = []
+    for t in FLYDSL_SUITE_TOKENS:
+        for (mode, out_dtype), round_ in itertools.product(FLYDSL_SUITE_CALLS, (0, 1)):
+            inputs, reference = _asm_suite_inputs(t, hidden_size, mode, seed + round_)
+            with flydsl_env(False):
+                hip = _flydsl_suite_call(inputs, out_dtype)
+            with flydsl_env(True), _CountFlydsl() as count:
+                fly = _flydsl_suite_call(inputs, out_dtype)
+                workspace = prepare_mega_mhc(device, t, hidden_size)
+                assert workspace.flydsl_scratch is not None
+                private = _flydsl_suite_call(inputs, out_dtype, workspace)
+                raw = _flydsl_suite_call(inputs, out_dtype, packed=False)
+            assert count.calls == 3, count.calls
+            assert _flydsl_counters_idle(workspace)
+            check(fly, reference)
+            for other in (private, raw):
+                for (name, a), (_, b) in zip(_outputs(fly), _outputs(other)):
+                    assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), name
+            if round_:
+                continue
+            row = {"m": t, "check": "eager", "mode": mode, "out_dtype": out_dtype}
+            row.update(compare_flydsl_hip(fly, hip))
+            rows.append(row)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with flydsl_env(True), _CountFlydsl() as count, torch.cuda.stream(stream):
+            graph_workspace = prepare_mega_mhc(device, t, hidden_size)
+            static = [
+                _with_residual_out(_asm_suite_inputs(t, hidden_size, mode, seed)[0])
+                for mode, _ in FLYDSL_SUITE_CALLS
+            ]
+            # Warm up (compile) on the capture stream before capture.
+            for (_, out_dtype), inputs in zip(FLYDSL_SUITE_CALLS, static):
+                _flydsl_suite_call(inputs, out_dtype, graph_workspace)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                outs = [
+                    _flydsl_suite_call(inputs, out_dtype, graph_workspace)
+                    for (_, out_dtype), inputs in zip(FLYDSL_SUITE_CALLS, static)
+                ]
+        torch.cuda.current_stream().wait_stream(stream)
+        assert count.calls == 2 * len(FLYDSL_SUITE_CALLS), count.calls
+        for replay_seed in (seed + 7, seed + 8):
+            references = []
+            for (mode, _), (args, kw, fn_packed) in zip(FLYDSL_SUITE_CALLS, static):
+                new_args, new_kw, reference = case(t, hidden_size, mode, replay_seed)
+                for old, new in zip(args[:4], new_args[:4]):
+                    old.copy_(new)
+                fn_packed.copy_(mega_mhc_shuffle_fn(new_args[1]))
+                for key, value in kw.items():
+                    if value is not None and key != "residual_out":
+                        value.copy_(new_kw[key])
+                references.append(reference)
+            graph.replay()
+            torch.cuda.synchronize()
+            for out, reference in zip(outs, references):
+                check(out, reference)
+        assert _flydsl_counters_idle(graph_workspace)
+        rows.append({"m": t, "check": "graph", "calls": len(FLYDSL_SUITE_CALLS)})
+        del graph, outs, static
+
+    # A raw FP32 fn in a capture: the pack is recorded, so a replay follows an
+    # in-place update of fn (as with HIP), also after an eager call cached it.
+    for t in (32, 2048):
+        inputs, _ = _asm_suite_inputs(t, hidden_size, "post", seed)
+        inputs = _with_residual_out(inputs)
+        args, kw, _ = inputs
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with flydsl_env(True), _CountFlydsl() as count, torch.cuda.stream(stream):
+            _flydsl_suite_call(inputs, "mxfp8", packed=False)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out = _flydsl_suite_call(inputs, "mxfp8", packed=False)
+        torch.cuda.current_stream().wait_stream(stream)
+        assert count.calls == 2, count.calls
+        new_args, new_kw, reference = case(t, hidden_size, "post", seed + 9)
+        for old, new in zip(args[:4], new_args[:4]):
+            old.copy_(new)
+        for key, value in kw.items():
+            if value is not None and key != "residual_out":
+                value.copy_(new_kw[key])
+        graph.replay()
+        torch.cuda.synchronize()
+        check(out, reference)
+        rows.append({"m": t, "check": "graph raw fn update", "calls": 1})
+        del graph, out
+
+    # Sinkhorn counts other than 20 (HIP: the generic kernel).
+    for t in (32, 2048):
+        r, y, fn, scale, base, post, comb, pre, w = make_inputs(
+            t, hidden_size, seed=seed
+        )
+        args = (r, fn, scale, base, *ARGS[:4], 7)
+        kw = {"pre_mix": pre, "norm_weight": w, "sublayer_out": y}
+        kw.update(post_layer_mix=post, comb_res_mix=comb)
+        reference = reference_for(args, kw)
+        inputs = (args, kw, mega_mhc_shuffle_fn(fn))
+        with flydsl_env(False):
+            hip = _flydsl_suite_call(inputs, "mxfp8")
+        with flydsl_env(True), _CountFlydsl() as count:
+            fly = _flydsl_suite_call(inputs, "mxfp8")
+        assert count.calls == 1, count.calls
+        check(fly, reference)
+        row = {"m": t, "check": "sinkhorn=7", "mode": "post", "out_dtype": "mxfp8"}
+        row.update(compare_flydsl_hip(fly, hip))
+        rows.append(row)
+
+    # HIP fallbacks: a workspace prepared without the variable, and an H the
+    # FlyDSL policy does not cover (its column split needs H % 256 == 0).
+    for t, h, prepared in ((32, hidden_size, True), (32, 1056, False)):
+        inputs, reference = _asm_suite_inputs(t, h, "post", seed)
+        with flydsl_env(False):
+            workspace = prepare_mega_mhc(device, t, h) if prepared else None
+            hip = _flydsl_suite_call(inputs, "bf16", workspace)
+        assert workspace is None or workspace.flydsl_scratch is None
+        with flydsl_env(True), _CountFlydsl() as count:
+            out = _flydsl_suite_call(inputs, "bf16", workspace)
+        assert count.calls == 0, (t, h)
+        check(out, reference)
+        for (name, a), (_, b) in zip(_outputs(out), _outputs(hip)):
+            assert torch.equal(a, b), name
+        rows.append({"m": t, "check": f"fallback H={h}", "calls": 1})
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Mega-MHC reference checks and HIP / FlyDSL / Triton timings",
@@ -675,6 +964,12 @@ def main():
         help="gfx1250, asm on: workspace reuse across modes and output layouts, "
         f"then graph replay, at M={ASM_SUITE_TOKENS}",
     )
+    parser.add_argument(
+        "--flydsl-suite",
+        action="store_true",
+        help="gfx950: mega_mhc with AITER_FLYDSL_MEGA_MHC=1 against HIP, eager and "
+        f"graph replay, at M={FLYDSL_SUITE_TOKENS}, then the HIP fallbacks",
+    )
     args = parser.parse_args()
     if args.tokens is None:
         asm = "asm" in (args.backends or ())
@@ -702,6 +997,18 @@ def main():
         print(pd.DataFrame(rows).to_string(index=False))
         print(f"\nPassed: {sum(row['calls'] for row in rows)} checked calls.")
         return
+    if args.flydsl_suite:
+        if arch != "gfx950":
+            parser.error("--flydsl-suite requires gfx950")
+        print(f"Mega-MHC FlyDSL suite | {arch} | {torch.cuda.get_device_name()}")
+        rows = [row for h in args.hidden for row in flydsl_suite(h, args.seed)]
+        print(
+            pd.DataFrame(rows).to_string(
+                index=False, float_format="{:.3f}".format, na_rep="-"
+            )
+        )
+        print(f"\nPassed: {len(rows)} FlyDSL suite checks.")
+        return
     backends = tuple(
         dict.fromkeys(
             args.backends or (BACKENDS if arch == "gfx950" else ("hip", "triton"))
@@ -716,7 +1023,7 @@ def main():
     backends = tuple(
         name for name in backends if any(name in names for names in selected.values())
     )
-    if "flydsl" in backends and arch != "gfx950":
+    if {"flydsl", "flydsl_mega"} & set(backends) and arch != "gfx950":
         parser.error("FlyDSL Mega-MHC requires gfx950")
     if "asm" in backends and arch != "gfx1250":
         parser.error("Mega-MHC asm kernels require gfx1250")

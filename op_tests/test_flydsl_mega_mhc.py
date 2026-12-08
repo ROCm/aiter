@@ -438,18 +438,19 @@ def test_mega_mhc_streams(T, H, ksplit, out_dtype):
 
 
 @benchmark()
-def test_mega_mhc_dist(T, H, ksplit, mode, out_dtype):
+def test_mega_mhc_dist(T, H, ksplit, mode, out_dtype, warps=8):
     """DIST_FINISH must give bit-identical outputs to the classic finisher, in a
-    normal run, with every split forced to hand off (DIST_SPIN=0), and with two
-    streams of DIST launches at once (per-stream scratch and publish words)."""
+    normal run, with every split that has not seen all arrivals at its first poll
+    handing off (DIST_SPIN=0), and with two streams of DIST launches at once
+    (per-stream scratch and publish words)."""
     from aiter.ops.flydsl import flydsl_mega_mhc
     from aiter.ops.flydsl.kernels.mega_mhc import dist_residency_error
 
     base = {
         "BLOCK_M": 16,
-        "WARPS_PER_WG": 8,
+        "WARPS_PER_WG": warps,
         "NUM_KSPLIT": ksplit,
-        "TILE_K": 64 if H % (ksplit * 8 * 64) == 0 else 32,
+        "TILE_K": 64 if H % (ksplit * warps * 64) == 0 else 32,
     }
     cu = torch.cuda.get_device_properties(0).multi_processor_count
     if dist_residency_error(T, dict(base, DIST_FINISH=True), cu):
@@ -798,11 +799,12 @@ def main():
     parser.add_argument(
         "--dist",
         type=int,
-        nargs=2,
+        nargs="+",
         action="append",
-        metavar=("T", "KSPLIT"),
+        metavar="T KSPLIT [WARPS]",
         default=None,
-        help="DIST_FINISH bit-exact checks: T NUM_KSPLIT (repeatable)",
+        help="DIST_FINISH bit-exact checks: T NUM_KSPLIT [WARPS_PER_WG, default 8] "
+        "(repeatable)",
     )
     parser.add_argument(
         "--capture_tokens",
@@ -812,6 +814,8 @@ def main():
         help="T_small T_large for the CUDA-graph capture-safety check",
     )
     args = parser.parse_args()
+    if any(len(case) not in (2, 3) for case in args.dist or ()):
+        parser.error("--dist takes T KSPLIT [WARPS]")
 
     rows = [
         test_mega_mhc(T, H, mode, d)
@@ -872,10 +876,12 @@ def main():
         [1024, 4],
         [1536, 2],
         [64, 10],
+        [512, 8, 4],  # the 4-warp policy splits
+        [1024, 4, 4],
     ]
     rows = [
-        test_mega_mhc_dist(T, H, ks, mode, d)
-        for (T, ks), H, mode, d in itertools.product(
+        test_mega_mhc_dist(case[0], H, case[1], mode, d, *case[2:])
+        for case, H, mode, d in itertools.product(
             dist_cases, args.hidden, args.mode, args.out_dtype
         )
     ]

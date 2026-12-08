@@ -15,7 +15,12 @@ import weakref
 
 import torch
 
-__all__ = ["MEGA_MHC_DEFAULTS", "flydsl_mega_mhc", "get_mega_mhc_config"]
+__all__ = [
+    "MEGA_MHC_DEFAULTS",
+    "flydsl_mega_mhc",
+    "get_mega_mhc_config",
+    "mega_mhc_scratch_size",
+]
 
 _GFX = ("gfx950",)
 _N = 4
@@ -58,8 +63,9 @@ _QUANT_SPLIT = (5, 0.73)
 # one-to-three-token rescale it replaces (+0.2-0.3 us); from T = 4 it wins.
 _DIST_MIN_T = 4
 
-# LATE_DESC pays only from nine token blocks up (T > 128) to ~24 blocks (T <= 384).
-_LATE_DESC_T = (128, 384)
+# LATE_DESC: the decode split up to 32 token blocks (T <= 512); CUDA-graph replay
+# (MI355X, H = 5120, MXFP8): -0.5 us at T = 32, -0.2 us at T = 512, neutral at 4 / 128.
+_LATE_DESC_MAX_T = 512
 
 # SEG128 + nt: nt on the stream loads pays only once the bytes the seam
 # moves (R, y read + R', out written) no longer fit the 256 MB MALL; below that the eager
@@ -89,7 +95,7 @@ def _with_seg128(T: int, H: int, cfg: dict, out_dtype: str, decode_split: bool) 
     ks = cfg["NUM_KSPLIT"]
     nt_ld = _seam_bytes(T, H, out_dtype) >= _NT_LD_MIN_BYTES[out_dtype]
     if decode_split:
-        if ks == 5 or (ks == 10 and T < _SEG128_BF16_DECODE_MIN_T):
+        if ks == 10 and T < _SEG128_BF16_DECODE_MIN_T:
             return cfg
         return dict(cfg, SEG128=True, NT_ST=True)
     if ks == 5 and not nt_ld:  # wave-quantization split at T = 2464..2559
@@ -119,7 +125,10 @@ def get_mega_mhc_config(
     * Up to ``64 * cu_num`` tokens: 16-token blocks, 8 warps splitting the columns, and
       the largest legal ``NUM_KSPLIT <= 20`` with ``blocks * NUM_KSPLIT <= cu_num``
       (decode: 20; T = 384: 10; T = 1024: 4; T >= 4096: 1). ``TILE_K = 64`` wherever H
-      divides, else 32.
+      divides, else 32. 4 column warps instead where they split more ways or take
+      ``TILE_K = 64`` at the same split, while each warp keeps >= 2 k-steps (MI355X,
+      H = 5120: T = 385..512 split 8, not 5; T = 817..1024 ``TILE_K`` 64, not 32;
+      -8% / -9% in CUDA-graph replay).
     * Wave quantization: with ``NUM_KSPLIT == 1`` and a last round of workgroups less
       than 73% full, a 5-way split-K kernel is used instead.
     * ``NUM_KSPLIT == 1`` with more than ~0.6 * cu_num token blocks keeps the largest
@@ -132,11 +141,11 @@ def get_mega_mhc_config(
       each fn tile through LDS, while the last 64-token wave is >= 95% full (else the
       column kernel above).
     * ``SHUFFLE_DPP`` everywhere except the ``NUM_KSPLIT == 1`` column kernel.
-    * ``LATE_DESC`` for the decode split at 129 <= T <= 384.
+    * ``LATE_DESC`` for the decode split at T <= 512.
     * ``TILE_K == 64`` kernels use ``SEG128`` + ``NT_ST``, and ``NT_LD`` once the seam's
       HBM footprint (``out_dtype`` counts its extra writes) reaches ``_NT_LD_MIN_BYTES``
       (about the 256 MB MALL; 230 MB for ``fp8_grid``); not
-      for the 5-way decode split, the 10-way split below T = 256, or the 5-way split
+      for the 10-way decode split below T = 256, or the 5-way wave-quantization split
       below the ``NT_LD`` footprint.
     """
     from aiter.ops.flydsl.kernels.mega_mhc import check_config, max_x1_lds_slots
@@ -153,11 +162,22 @@ def get_mega_mhc_config(
         check_config(H, cfg)
         return cfg
     nblk = -(-T // 16)
+
+    def split(w):
+        """(largest legal split, its TILE_K, k-steps per warp) with w column warps"""
+        ks = 1
+        for k in range(1, _MAX_SPLIT + 1):
+            if H % (k * w * 32) == 0 and nblk * k <= cu_num:
+                ks = k
+        tk = 64 if H % (ks * w * 64) == 0 else 32
+        return ks, tk, H // (ks * w * tk)
+
     w = cfg["WARPS_PER_WG"]
-    ks = 1
-    for k in range(1, _MAX_SPLIT + 1):
-        if H % (k * w * 32) == 0 and nblk * k <= cu_num:
-            ks = k
+    ks, tk8, _ = split(w)
+    ks4, tk4, steps4 = split(4)
+    if ks > 1 and steps4 >= 2 and (ks4, tk4) > (ks, tk8):
+        w, ks = 4, ks4
+        cfg["WARPS_PER_WG"] = w
     rounds = -(-nblk // cu_num)
     fill = nblk / (rounds * cu_num)  # how full the last round of WGs is at KS = 1
     decode_split = ks > 1  # the fill-the-GPU split, not the wave-quantization one
@@ -178,7 +198,7 @@ def get_mega_mhc_config(
         cfg = _with_dist_finish(T, H, cfg, cu_num)
     if ks == 1:
         cfg["SHUFFLE_DPP"] = False  # 0.8-1.2% slower with DPP
-    if decode_split and _LATE_DESC_T[0] < T <= _LATE_DESC_T[1]:
+    if decode_split and T <= _LATE_DESC_MAX_T:
         cfg["LATE_DESC"] = True
     cfg = _with_seg128(T, H, cfg, out_dtype, decode_split)
     try:
@@ -326,6 +346,29 @@ def _check_dist_guard(T: int, cfg: dict, cu_num: int) -> None:
         )
 
 
+def mega_mhc_scratch_size(T: int, cfg: dict) -> tuple[int, int]:
+    """(fp32 partials, int32 counters) the split-K finish of ``cfg`` needs for T tokens;
+    (0, 0) without split-K."""
+    from aiter.ops.flydsl.kernels.mega_mhc import grid_size
+
+    ks = cfg["NUM_KSPLIT"]
+    if ks == 1 or not T:
+        return 0, 0
+    _, n_wg = grid_size(T, cfg)
+    return T * ks * 32, n_wg // ks * 32  # counters include the XCD-mapping padding
+
+
+def _packed_fn_ok(fn: torch.Tensor, H: int) -> bool:
+    """Whether ``fn`` is the B-operand pack: ``aiter.ops.mega_mhc.mega_mhc_shuffle_fn``'s
+    int32 view or ``_prepack_fn``'s bf16, both (H/32, 4, 3, 4, 16, *) contiguous."""
+    lanes = {torch.int32: 4, torch.bfloat16: 8}.get(fn.dtype)
+    return (
+        lanes is not None
+        and tuple(fn.shape) == (H // 32, _N, 3, 4, 16, lanes)
+        and fn.is_contiguous()
+    )
+
+
 def _cu_num(device) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
 
@@ -354,6 +397,7 @@ def flydsl_mega_mhc(
     residual_out: torch.Tensor | None = None,
     out_dtype: str = "bf16",
     config: dict | None = None,
+    scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Single-launch delayed mHC seam.
 
@@ -376,6 +420,15 @@ def flydsl_mega_mhc(
     ``residual_out`` must be preallocated when ``sublayer_out`` is given; with no
     post-mix (Engram seam) the residual is returned as is and must not be passed.
 
+    ``fn`` is the fp32 (24, 4H) projection, packed on the first call and cached, or that
+    pack already made: ``aiter.ops.mega_mhc.mega_mhc_shuffle_fn(fn)`` (int32, the same
+    bytes), used as is.
+
+    ``scratch`` = (fp32 partials, int32 counters) is caller-owned split-K scratch in
+    place of the per-(device, stream) buffers: at least ``mega_mhc_scratch_size`` of the
+    launch's config, counters zeroed once (the kernel re-arms them). Calls sharing it
+    must run serially.
+
     CUDA graphs: before capturing, run one eager call on the capture stream with
     the largest token count and the same ``fn`` (as serving warm-up does). A call
     during capture that would need to pack ``fn`` or allocate split-K scratch
@@ -396,11 +449,21 @@ def flydsl_mega_mhc(
     T, n, H = residual.shape
     _require(n == _N, f"the Mega-mHC kernel is specialised for hc_mult=4, got {n}")
     _require(H % 32 == 0, f"H must be a multiple of 32, got {H}")
-    _require(
-        fn.shape == (24, _N * H), f"fn must be (24, {_N * H}), got {tuple(fn.shape)}"
-    )
-    _require(fn.dtype == torch.float32, "fn must be fp32", TypeError)
-    _require(fn.is_contiguous(), "fn must be contiguous")
+    fn_packed = fn.dim() == 6
+    if fn_packed:
+        _require(
+            _packed_fn_ok(fn, H),
+            f"a packed fn must be mega_mhc_shuffle_fn's contiguous int32 "
+            f"({H // 32}, 4, 3, 4, 16, 4) or its bf16 view, got "
+            f"{tuple(fn.shape)} {fn.dtype}",
+        )
+    else:
+        _require(
+            fn.shape == (24, _N * H),
+            f"fn must be (24, {_N * H}), got {tuple(fn.shape)}",
+        )
+        _require(fn.dtype == torch.float32, "fn must be fp32", TypeError)
+        _require(fn.is_contiguous(), "fn must be contiguous")
     _require(
         hc_scale.shape == (3,) and hc_base.shape == (24,),
         "hc_scale (3,) and hc_base (24,)",
@@ -525,15 +588,30 @@ def flydsl_mega_mhc(
         _check_dist_guard(T, cfg, _cu_num(device))
 
     capturing = torch.cuda.is_current_stream_capturing()
-    fn_arg = _prepack_fn(fn, capturing)
+    fn_arg = fn if fn_packed else _prepack_fn(fn, capturing)
     nblk, n_wg = grid_size(T, cfg)
     ks = cfg["NUM_KSPLIT"]
     stream = torch.cuda.current_stream(device)
     if ks > 1:
         n_cnt_blk = n_wg // ks  # includes the XCD-mapping padding blocks
-        partials, counters = _SCRATCH.get(
-            device, stream.stream_id, T * ks * 32, n_cnt_blk * 32, capturing
-        )
+        n_part, n_cnt = mega_mhc_scratch_size(T, cfg)
+        if scratch is None:
+            partials, counters = _SCRATCH.get(
+                device, stream.stream_id, n_part, n_cnt, capturing
+            )
+        else:
+            partials, counters = scratch
+            _require(
+                partials.dtype == torch.float32
+                and counters.dtype == torch.int32
+                and partials.device == counters.device == device
+                and partials.is_contiguous()
+                and counters.is_contiguous()
+                and partials.numel() >= n_part
+                and counters.numel() >= n_cnt,
+                f"scratch must be contiguous fp32 partials >= {n_part} and int32 "
+                f"counters >= {n_cnt} on {device}",
+            )
     else:
         n_cnt_blk = nblk
         partials, counters = next_pre, next_pre  # unused
