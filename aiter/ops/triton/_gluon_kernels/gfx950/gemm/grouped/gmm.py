@@ -24,6 +24,7 @@ from triton.experimental.gluon.language.amd.cdna4 import async_copy as cdna4_asy
 
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+from aiter.ops.triton.utils.device_info import get_num_xcds
 
 # ---------------------------------------------------------------------------
 # Config loading
@@ -540,7 +541,7 @@ def gmm_fprop(
         BLOCK_SIZE_M=bm,
         BLOCK_SIZE_N=bn,
         BLOCK_SIZE_K=bk,
-        NUM_XCDS=cfg["NUM_XCDS"],
+        NUM_XCDS=get_num_xcds(),
         NBUF=cfg["NBUF"],
         num_warps=cfg["num_warps"],
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
@@ -984,7 +985,7 @@ def gmm_dgrad(
         BLOCK_SIZE_M=bm,
         BLOCK_SIZE_N=bn,
         BLOCK_SIZE_K=bk,
-        NUM_XCDS=cfg["NUM_XCDS"],
+        NUM_XCDS=get_num_xcds(),
         NBUF=cfg["NBUF"],
         num_warps=cfg["num_warps"],
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
@@ -1403,7 +1404,7 @@ def gmm_wgrad(
         BLOCK_SIZE_M=bm,
         BLOCK_SIZE_N=bn,
         BLOCK_SIZE_K=bk,
-        NUM_XCDS=cfg["NUM_XCDS"],
+        NUM_XCDS=get_num_xcds(),
         NBUF=cfg["NBUF"],
         ACCUM=accum,
         L2_WINDOW=l2_window,
