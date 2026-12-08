@@ -3187,8 +3187,8 @@ def test_one_shot_allreduce_late_rank(tp, calls):
     except (RuntimeError, multiprocessing.TimeoutError) as e:
         ranks = None
         fails = [
-            f"hang: {e or 'timed out'}; a wave of an 8-wave block most likely read "
-            "the colour after thread 0 had stored the next one"
+            (f"hang: {e or 'timed out'}; a wave of an 8-wave block most likely read "
+            "the colour after thread 0 had stored the next one")
         ]
     _check(f"tp={tp} late rank", fails)
     return {"gfx": ARCH, "hung": ranks is None}
