@@ -63,6 +63,14 @@ _LAZY_IMPORTS = {
         "a16wfp4_shape_supported",
     ),
     "flydsl_conv_implicit": (".conv_kernels", "flydsl_conv_implicit"),
+    "flydsl_dual_rmsnorm_mxfp8_quant": (
+        ".kernels.dual_rmsnorm_mxfp8",
+        "flydsl_dual_rmsnorm_mxfp8_quant",
+    ),
+    "flydsl_dual_rmsnorm_mxfp8_quant_supported": (
+        ".kernels.dual_rmsnorm_mxfp8",
+        "flydsl_dual_rmsnorm_mxfp8_quant_supported",
+    ),
     "flydsl_flash_attn_fp8_func": (
         ".kernels.flash_attn_func_fp8_gfx950",
         "flydsl_flash_attn_fp8_func",
@@ -322,6 +330,8 @@ __all__ = [
     "dcp_query_gather",
     "decode_select_supported",
     "flydsl_conv_implicit",
+    "flydsl_dual_rmsnorm_mxfp8_quant",
+    "flydsl_dual_rmsnorm_mxfp8_quant_supported",
     "flydsl_flash_attn_fp8_func",
     "flydsl_flash_attn_fp8_supported",
     "flydsl_flash_attn_func",

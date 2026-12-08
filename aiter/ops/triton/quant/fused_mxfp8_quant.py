@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
+
 import torch
 import triton
 
@@ -106,6 +108,38 @@ def fused_rms_mxfp8_quant(
     return y, scale
 
 
+def _flydsl_dual_rmsnorm_mxfp8_enabled() -> bool:
+    """Opt-in gate for the FlyDSL port (``AITER_FLYDSL_DUAL_RMSNORM_MXFP8=1``).
+
+    Off by default, so Triton keeps serving every call. Not memoized, so the env
+    var can be toggled at runtime.
+    """
+    return os.environ.get("AITER_FLYDSL_DUAL_RMSNORM_MXFP8", "") == "1"
+
+
+def _fused_dual_rmsnorm_mxfp8_quant_flydsl(
+    q, k, q_weight, k_weight, eps_q, eps_k, yq, sq, yk, amax_floor
+):
+    """The FlyDSL gfx950 kernel's outputs when it is enabled and serves these
+    operands (bf16, unit column stride, ...), else None: the caller runs Triton."""
+    if not _flydsl_dual_rmsnorm_mxfp8_enabled():
+        return None
+    try:
+        from aiter.ops.flydsl.kernels.dual_rmsnorm_mxfp8 import (
+            flydsl_dual_rmsnorm_mxfp8_quant,
+            flydsl_dual_rmsnorm_mxfp8_quant_supported,
+        )
+    except ImportError:  # no FlyDSL in this environment
+        return None
+    if not flydsl_dual_rmsnorm_mxfp8_quant_supported(
+        q, k, q_weight, k_weight, yq, sq, yk
+    ):
+        return None
+    return flydsl_dual_rmsnorm_mxfp8_quant(
+        q, k, q_weight, k_weight, eps_q, eps_k, yq, sq, yk, amax_floor
+    )
+
+
 def _fused_dual_rmsnorm_mxfp8_quant_native(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -118,7 +152,11 @@ def _fused_dual_rmsnorm_mxfp8_quant_native(
     yk: torch.Tensor | None = None,
     amax_floor: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The Triton launch, with the output buffers settled. Not public."""
+    """The Triton launch, with the output buffers settled. Not public.
+
+    With ``AITER_FLYDSL_DUAL_RMSNORM_MXFP8=1`` the FlyDSL gfx950 kernel
+    (bit-identical outputs) serves the operands it supports instead.
+    """
     assert q.dim() == 2, f"q must be 2D, got {q.dim()}"
     assert k.dim() == 2, f"k must be 2D, got {k.dim()}"
     M, KQ = q.shape
@@ -131,6 +169,12 @@ def _fused_dual_rmsnorm_mxfp8_quant_native(
     ), f"KQ={KQ} must be a multiple of {_QUANT_BLOCK_SIZE}"
     if eps_k is None:
         eps_k = eps_q
+
+    out = _fused_dual_rmsnorm_mxfp8_quant_flydsl(
+        q, k, q_weight, k_weight, eps_q, eps_k, yq, sq, yk, amax_floor
+    )
+    if out is not None:
+        return out
 
     Ns = KQ // _QUANT_BLOCK_SIZE
     BLOCK_SIZE_KQ = triton.next_power_of_2(KQ)
