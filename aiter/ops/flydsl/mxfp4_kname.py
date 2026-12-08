@@ -20,6 +20,7 @@ _MXMOE_G1_FLAG_TOKENS = {
     # GEMM1 rounds the activation to bf16 before its fused MX quant and scales
     # the gate by alpha before exp2, as the two-stage path does (MXFP4 output).
     "BF16Q",
+    "FP32Q",
 }
 _MXMOE_G2_FLAG_TOKENS = {"NT", "ATOMIC", "F4OUT", "CSHUFFLE"}
 _MXMOE_NUMERIC_RE = re.compile(r"^([A-Z]+)(\d+)$")
@@ -115,6 +116,13 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
     if "BF16Q" in flags and (act != "swiglu" or "FP8OUT" in flags):
         # Defined and tested only for SwiGLU with MXFP4 output.
         raise ValueError(f"{kname}: _bf16q needs _swiglu and MXFP4 output")
+    if "FP32Q" in flags and (
+        parsed["mode"]["a_dtype"] != "fp8"
+        or "FP8OUT" not in flags
+        or act != "situv2"
+        or "SWIGLU" in flags
+    ):
+        raise ValueError(f"{kname}: _fp32q needs A8W4 with _situv2 and _fp8out")
     return {
         "BM": nums["BM"],
         "BN": nums["BN"],
@@ -128,6 +136,8 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
         "a_dtype": parsed["mode"].get("a_dtype", "fp4"),
         "out_dtype": "fp8" if "FP8OUT" in flags else "fp4",
         "act": act,
+        # Row eligibility uses the logical activation; only GEMM1 specializes it.
+        **({"gemm1_epilogue": "situv2_fp32q"} if "FP32Q" in flags else {}),
         "num_waves": 2 if "W2" in flags else 4,
         "k_wave": nums.get("k_wave", 1),
         "bf16_act_quant": "BF16Q" in flags,

@@ -328,7 +328,7 @@ def _mxfp4_a4w4_stage1(
         native_scale_layout=native_scale_layout,
         a_dtype=a_dtype,
         out_dtype=out_dtype,
-        act=act,
+        act=_p1.get("gemm1_epilogue", act),
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
         swiglu_limit=swiglu_limit,

@@ -235,7 +235,7 @@ def parse_csv(
                                 "xcd_swizzle": p1["xcd_swizzle"],
                                 "a_dtype": p1["a_dtype"],
                                 "out_dtype": p1["out_dtype"],
-                                "act": p1["act"],
+                                "act": p1.get("gemm1_epilogue", p1["act"]),
                                 "situ_beta": situ_beta,
                                 "situ_linear_beta": situ_linear_beta,
                                 # The limit is a compile-time closure scalar in
@@ -385,6 +385,8 @@ def _dummy(nbytes=256):
 
 
 def _compile_stage1(job):
+    from flydsl.expr import Stream
+
     from aiter.ops.flydsl.mxfp4_gemm1_kernels import flydsl_mxfp4_gemm1
 
     d = _dummy()
@@ -424,7 +426,8 @@ def _compile_stage1(job):
         num_waves=job["num_waves"],
         k_wave=job["k_wave"],
         bf16_act_quant=job["bf16_act_quant"],
-        stream=0,
+        # AOT key signatures distinguish a raw integer from the runtime stream.
+        stream=Stream(None),
     )
 
 

@@ -94,12 +94,14 @@ def _assert_supported(
         raise NotImplementedError(
             f"flydsl mxfp4 gemm1 requires out_dtype in ('fp4', 'fp8'), got {out_dtype!r}"
         )
-    if act not in ("silu", "swiglu", "situv2"):
+    if act not in ("silu", "swiglu", "situv2", "situv2_fp32q"):
         raise NotImplementedError(
             "flydsl mxfp4 gemm1 requires act in "
-            f"('silu', 'swiglu', 'situv2'), got {act!r}"
+            f"('silu', 'swiglu', 'situv2', 'situv2_fp32q'), got {act!r}"
         )
-    if act == "situv2":
+    if act == "situv2_fp32q" and (a_dtype, out_dtype) != ("fp8", "fp8"):
+        raise NotImplementedError("situv2_fp32q needs A8W4 and MXFP8 output")
+    if act in ("situv2", "situv2_fp32q"):
         if situ_beta <= 0.0:
             raise NotImplementedError(
                 f"flydsl mxfp4 gemm1 requires situ_beta > 0, got {situ_beta!r}"
@@ -268,7 +270,7 @@ def flydsl_mxfp4_gemm1(
     if hidden_row_stride_bytes is None:
         hidden_row_stride_bytes = hidden_states.stride(0) * hidden_states.element_size()
 
-    launch = _get_compiled_mxfp4_gemm1_port(
+    launch = _get_compiled_mxfp4_gemm1_port.lazy(
         BM,
         use_nt,
         inline_quant,

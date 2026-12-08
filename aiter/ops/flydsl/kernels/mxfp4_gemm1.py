@@ -9,6 +9,7 @@ from flydsl.expr.typing import T, as_ir_value
 
 from ..mxfp4_gemm1_kernels import _assert_supported
 from . import buffer_ops, dpp_utils
+from .act import situ_mul_batch
 from .mxfp4_gemm_common import (
     _activation_mul_batch,
     _buffer_rsrc,
@@ -1336,19 +1337,30 @@ def _gemm1_body(
                 if const_expr(enable_bias):
                     gate_vs[ee] = gate_vs[ee] + bias_gate[ee]
                     up_vs[ee] = up_vs[ee] + bias_up[ee]
-            result = _activation_mul_batch(
-                gate_vs,
-                up_vs,
-                act=act,
-                situ_beta=situ_beta,
-                situ_linear_beta=situ_linear_beta,
-                swiglu_limit=swiglu_limit,
-                swiglu_alpha_first=bf16_act_quant,
-            )
-            if const_expr(out_dtype == "fp8" or bf16_act_quant):
-                # Match the existing two-stage path: activation is materialized
-                # as BF16 before the inter-stage MX quantization.
-                result = [value.to(fx.BFloat16).to(fx.Float32) for value in result]
+            if const_expr(act == "situv2_fp32q"):
+                # The mixed-MoE FP8 producer quantizes this operation order
+                # directly from FP32. Even an equivalent SiTU can cross an FP8 tie.
+                result = situ_mul_batch(
+                    gate_vs,
+                    up_vs,
+                    fx.Float32(situ_beta),
+                    fx.Float32(1.0 / situ_beta),
+                    fx.Float32(situ_linear_beta),
+                    fx.Float32(1.0 / situ_linear_beta),
+                    fx.Float32(-swiglu_limit),
+                )
+            else:
+                result = _activation_mul_batch(
+                    gate_vs,
+                    up_vs,
+                    act=act,
+                    situ_beta=situ_beta,
+                    situ_linear_beta=situ_linear_beta,
+                    swiglu_limit=swiglu_limit,
+                    swiglu_alpha_first=bf16_act_quant,
+                )
+                if const_expr(out_dtype == "fp8" or bf16_act_quant):
+                    result = [value.to(fx.BFloat16).to(fx.Float32) for value in result]
 
             local_max = _fabs_f32(result[0])
             for ee in range_constexpr(1, 8):
@@ -1356,13 +1368,36 @@ def _gemm1_body(
             lm_i = _inline_dpp_quad_amax(local_max.bitcast(fx.Int32))
             local_max = lm_i.bitcast(fx.Float32)
 
-            e8m0, qscale = _e8m0_from_amax(
-                local_max, max_norm=448.0 if out_dtype == "fp8" else 6.0
-            )
+            if const_expr(act == "situv2_fp32q"):
+                # Mixed MoE switches E8M0 exponent at significand 1.5, not 1.75.
+                rounded = local_max.bitcast(fx.Uint32) + fx.Uint32(0x400000)
+                e8m0 = fx.max(
+                    fx.Int32(rounded >> fx.Int32(23)) - fx.Int32(8), fx.Int32(0)
+                )
+                qscale = ((fx.Int32(254) - e8m0) << fx.Int32(23)).bitcast(fx.Float32)
+            else:
+                e8m0, qscale = _e8m0_from_amax(
+                    local_max, max_norm=448.0 if out_dtype == "fp8" else 6.0
+                )
             scales_per_mr[mr] = e8m0
 
             qscale_raw = as_ir_value(qscale)
-            if const_expr(out_dtype == "fp8"):
+            if const_expr(act == "situv2_fp32q"):
+                scaled = [v * qscale for v in result]
+                packed = []
+                for w in range_constexpr(2):
+                    b = 4 * w
+                    # The mixed-MoE store converts pairs into the low/high half
+                    # of one VGPR; scalar fx.to(fp8) has no packed-word selector.
+                    pk = rocdl.cvt_pk_fp8_f32(
+                        T.i32, scaled[b], scaled[b + 1], fx.Int32(0), 0
+                    )
+                    pk = rocdl.cvt_pk_fp8_f32(
+                        T.i32, scaled[b + 2], scaled[b + 3], pk, 1
+                    )
+                    packed.append(fx.Int32(pk))
+                store_payload(row_local, packed[0], packed[1])
+            elif const_expr(out_dtype == "fp8"):
                 i16x2 = fx.Vector.make_type(2, fx.Int16)
                 zero16 = fx.full(2, 0, fx.Int16)
                 packed0 = rocdl.cvt_scalef32_pk_fp8_f32(
@@ -1605,6 +1640,8 @@ def compile_gemm1_a4w4_port(
     bf16_act_quant=False,
 ):
     """Compile GEMM1 with expert-sorted output."""
+    if act == "situv2_fp32q" and bf16_act_quant:
+        raise ValueError("situv2_fp32q cannot quantize a BF16 intermediate")
     try:
         _assert_supported(
             D_HIDDEN=D_HIDDEN,
@@ -1686,7 +1723,9 @@ def compile_gemm1_a4w4_port(
         name_suffix += "_native_scale"
     if out_dtype != "fp4":
         name_suffix += f"_o{out_dtype}"
-    if act != "silu":
+    if act == "situv2_fp32q":
+        name_suffix += "_situv2"
+    elif act != "silu":
         name_suffix += f"_{act}"
     if enable_bias:
         name_suffix += "_bias"
@@ -1702,6 +1741,8 @@ def compile_gemm1_a4w4_port(
         name_suffix += f"_es{epi_splits}"
     if bf16_act_quant:
         name_suffix += "_bf16q"
+    if act == "situv2_fp32q":
+        name_suffix += "_fp32q"
 
     block_threads = num_waves * k_wave * 64
 
