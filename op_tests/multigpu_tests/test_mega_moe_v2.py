@@ -30,13 +30,11 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 2 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4
-    # MiniMax-M3.1 EP4 with its SwiGLU-OAI activation, staged route:
-    torchrun --nproc-per-node 4 test_mega_moe_v2.py --network m31 --bs-list 1,104,512 --accuracy-max-bs 512
     # V4.1-Flash's FP8 shared expert (shared_in) against routed + dense, bit for bit, and timed:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
-    # its fused small-input route (a call above 512 rows goes staged):
+    # MiniMax-M3.1 EP4 (SwiGLU-OAI), every built route on a BF16 combine wire:
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network m31 --mtpr 1024 \
-        --check-time-acc --time-bs 104,144,152
+        --combine-wire bf16 --check-time-acc --time-bs 104,144,152
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --max-tok-per-rank 16384 --quant a4w4 \
         --expect-large-m --compare-main --bs-list 513,4096,8192,16384 --accuracy-max-bs 16384
     # V4.1-Flash EP4 with R=16 EPLB redundant experts (400 physical, 100 a rank; R per world size:
@@ -51,11 +49,14 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
 staged and large-input routes against the fp32 reference, with -1 slots carrying NaN
 weights and the norm weight and eps changing between calls, eps also alone (default --mtpr 2048), on
 the separated gate/up W1 Muse Spark serves (--w1-gate-up interleaved for the other).
-An instance without the large-input route at a LARGE_M_MTPRS capacity fails:
+An instance without the large-input route at a LARGE_M_MTPRS capacity fails, unless
+--combine-wire bf16 dropped it (the staged route alone, on BF16 combine rows):
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4
     # EP4 Muse Spark at TEP4's capacity (--max-num-batched-tokens 16384 over 4 ranks):
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 --mtpr 4096
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 \
+        --combine-wire bf16
 
 The routes suite takes the flags of the former test_mega_moe_small_m.py; its
 --mtpr and --slots are aliases of --max-tok-per-rank and --large-m-state-slots.
@@ -1539,6 +1540,7 @@ def _routes_instance(args, rank, world, device):
         large_m_state_slots=args.large_m_state_slots,
         small_m_mtprs=tuple(args.small_m_mtprs),
         routed=True,
+        combine_wire=args.combine_wire,
         **{k: v for k, v in net.items() if k != "logical_experts"},
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
@@ -1584,6 +1586,34 @@ def _routes_instance(args, rank, world, device):
         large_m=moe._large_m is not None,
         failures=[],
     )
+
+
+def _non_bf16_wire_routes(moe):
+    """Routes of the instance that can send a non-BF16 combine row (each token bucket they may launch)."""
+    bad = [
+        f"staged bucket {e.token_bucket} ({e.config.p2p_quant})"
+        for e in moe._bundle_plan.entries
+        if e.config.p2p_quant != "none"
+    ]
+    bad += [
+        f"small-input mtpr {rt.mtpr} bucket {bucket}"
+        for rt in moe._small_m_runtimes
+        for bucket, config in rt._configs.items()
+        if not (config.fused_stage1.bf16_rows_always or config.fused_stage1.tok_done)
+    ]
+    if moe._large_m is not None:
+        bad.append("large-input (FP8 combine only)")
+    return bad
+
+
+def _fp8_peers(moe, device):
+    """Small-input combine flags, over all ranks, whose sender sent FP8 rows in its last launch (each peer
+    publishes its flag as flag << 1 | FP8 rows)."""
+    n = sum(
+        int((rt.comb_op.shmem_xdev_bar_mem[: moe.world_size] & 1).sum())
+        for rt in moe._small_m_runtimes
+    )
+    return int(_reduce_float(n, device, dist.ReduceOp.SUM))
 
 
 def _routes_replicas(ctx, args):
@@ -1728,9 +1758,13 @@ def _routes_edges(ctx, args):
         _barrier()
         rel_ref = _rel_l2(out, _moe_reference(moe, xi, wi, ii, ctx.refw[0]))
         ok = rel_ref < args.rtol and _all_ranks(torch.isfinite(out).all(), device)
+        fp8_peers = _fp8_peers(moe, device)
+        if moe.combine_wire == "bf16":
+            ok = ok and fp8_peers == 0
         if rank == 0:
             print(
-                f"[EDGE] {name} tpr={n} relL2_vs_ref={rel_ref:.6f} {'PASS' if ok else 'FAIL'}",
+                f"[EDGE] {name} tpr={n} relL2_vs_ref={rel_ref:.6f} fp8_peers={fp8_peers} "
+                f"{'PASS' if ok else 'FAIL'}",
                 flush=True,
             )
         if not ok:
@@ -2267,9 +2301,19 @@ def _run_routes(args, rank, world, device):
     if rank == 0:
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} small_m_mtpr={moe.small_m_mtpr} "
-            f"large_m={ctx.large_m} world={world} experts={moe.experts} redundant={args.redundant}",
+            f"large_m={ctx.large_m} world={world} experts={moe.experts} redundant={args.redundant} "
+            f"combine_wire={moe.combine_wire}"
+            f"{' (large-input route not built)' if moe.large_m_dropped else ''}",
             flush=True,
         )
+    if moe.combine_wire == "bf16":
+        bad = _non_bf16_wire_routes(moe)
+        if rank == 0:
+            print(
+                f"[WIRE] non-bf16 routes={bad} {'FAIL' if bad else 'PASS'}", flush=True
+            )
+        if bad:
+            ctx.failures.append("combine wire")
     if args.redundant and not args.time_only:
         _routes_replicas(ctx, args)
     if _shared_in_applies(args):
@@ -2357,20 +2401,24 @@ def _run_norm(args, rank, world, device):
         post_gemm2_rmsnorm=True,
         post_gemm2_rms_zero_centered=True,
         w1_gate_up=args.w1_gate_up,
+        combine_wire=args.combine_wire,
         **net,
     )
     large_m = moe._large_m is not None
     if rank == 0:
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} "
-            f"w1_gate_up={args.w1_gate_up} large_m={large_m} world={world}",
+            f"w1_gate_up={args.w1_gate_up} large_m={large_m} world={world} "
+            f"combine_wire={moe.combine_wire}",
             flush=True,
         )
-    if not large_m and moe.mtpr in LARGE_M_MTPRS:
+    if not large_m and moe.mtpr in LARGE_M_MTPRS and not moe.large_m_dropped:
         raise AssertionError(
             f"no large-input route for {args.network} {args.quant} at mtpr={moe.mtpr}: "
             "the suite would test the staged route only"
         )
+    if moe.combine_wire == "bf16" and _non_bf16_wire_routes(moe):
+        raise AssertionError(f"non-bf16 combine routes: {_non_bf16_wire_routes(moe)}")
     if large_m:
         # Every bucket's large-input kernel of the norm instance builds (V4.1-Flash layouts also
         # preload their shared_in kernel unless the norm rules it out).
@@ -2696,6 +2744,12 @@ def main():
         type=_int_list,
         default=[256, 512],
         help="small-input runtime MTPRs",
+    )
+    routes.add_argument(
+        "--combine-wire",
+        choices=("auto", "bf16"),
+        default="auto",
+        help="MegaMoEV2(combine_wire=...); bf16 also checks no built route sends a non-BF16 combine row",
     )
     routes.add_argument("--alt-steps", type=int, default=600)
     routes.add_argument("--graph-layers", type=int, default=8)

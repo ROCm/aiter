@@ -64,7 +64,7 @@ class MegaMoEV2:
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
         large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False,
-        post_gemm2_rmsnorm: bool = False, post_gemm2_rms_zero_centered: bool = False,
+        combine_wire: str = "auto", post_gemm2_rmsnorm: bool = False, post_gemm2_rms_zero_centered: bool = False,
         w1_gate_up: str = "interleaved"):
     # fmt: on
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
@@ -80,6 +80,15 @@ class MegaMoEV2:
         ``gate_up_interleave`` tag says otherwise is refused."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
+        # combine_wire="bf16": every route this instance builds sends its combine rows as BF16; a route that
+        # cannot is not built. "auto": each route's own choice (stage2_p2p_quant, the tuned configs).
+        if combine_wire not in ("auto", "bf16"):
+            raise ValueError(f"combine_wire must be 'auto' or 'bf16', got {combine_wire!r}")
+        self.combine_wire = combine_wire
+        if combine_wire == "bf16":
+            if stage2_p2p_quant not in ("auto", "none"):
+                raise ValueError(f"combine_wire='bf16' conflicts with stage2_p2p_quant={stage2_p2p_quant!r}")
+            stage2_p2p_quant = "none"
         if w1_gate_up not in ("interleaved", "separated"):
             raise ValueError(f"MegaMoEV2 w1_gate_up must be 'interleaved' or 'separated', got {w1_gate_up!r}")
         self.w1_gate_up_separated = w1_gate_up == "separated"
@@ -156,6 +165,15 @@ class MegaMoEV2:
             fanout_masks=self._initial_fanout_masks,
         )
         num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
+        large_m = (
+            fused
+            and routed
+            and self.mtpr in LARGE_M_MTPRS
+            and (self.world_size, self.epr, self.model_dim, self.inter_dim)
+            not in SMALL_M_ONLY_LAYOUTS
+        )
+        # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged.
+        self.large_m_dropped = large_m and combine_wire == "bf16"
         self._bundle_plan = build_mega_moe_bundle_plan(
             self.mtpr,
             a_dtype=self._a_dtype,
@@ -172,13 +190,7 @@ class MegaMoEV2:
                 not in LARGE_M_ONLY_LAYOUTS
                 else ()
             ),
-            large_m=(
-                fused
-                and routed
-                and self.mtpr in LARGE_M_MTPRS
-                and (self.world_size, self.epr, self.model_dim, self.inter_dim)
-                not in SMALL_M_ONLY_LAYOUTS
-            ),
+            large_m=large_m and not self.large_m_dropped,
         )
         self._active_bundle_entry = None
         self.max_recv = self.world_size * self.mtpr
@@ -277,6 +289,7 @@ class MegaMoEV2:
                     payload_arena=self._payload_arena if m in self._small_m_shared else None,
                     s1_output_arena=self._s1_output_arena,
                     combine_input=self._combine_input if m in self._small_m_shared else None,
+                    bf16_wire=combine_wire == "bf16",
                 )
                 for m in self._bundle_plan.small_m_mtprs
             ]
@@ -289,6 +302,8 @@ class MegaMoEV2:
                 f", small-input capacities {plan.small_m_mtprs}" if plan.small_m_mtprs else "",
                 ", large-input route" if plan.large_m else "",
             )
+            if self.large_m_dropped:
+                logger.warning("MegaMoEV2 combine_wire='bf16': large-input route not built (FP8 combine only)")
 
     @property
     def small_m_mtpr(self) -> int:

@@ -129,7 +129,8 @@ V41_FLASH_DRAFT_MTPRS = (8192, 16384, 32768)
 # MiniMax-M3.1 EP4 deployment profile (epr32, top-4, d6144 / i3072, SwiGLU-OAI
 # clamped at 7). ATOM builds its capacity as max_num_batched_tokens a rank:
 # 512 (decode) and 16384 (the staged route plus the small-input route; M3.1 has
-# no large-input route).
+# no large-input route). ATOM asks for a BF16 combine wire: at 16384 that is
+# another staged Stage2 than the default FP8 one.
 M31_WORLD_SIZE = 4
 M31_EXPERTS_PER_RANKS = (32,)
 M31_TOPK = 4
@@ -138,6 +139,7 @@ M31_INTER_DIM = 3072
 M31_ACT = "swigluoai"
 M31_SWIGLU_LIMIT = 7.0
 M31_MTPRS = (512, 16384)
+M31_COMBINE_WIRE = "bf16"
 WORLD_SIZE = 8
 TOPK = 6
 MODEL_DIM = 7168
@@ -158,6 +160,7 @@ def default_jobs(
     act="silu",
     situ_beta=1.0,
     situ_linear_beta=1.0,
+    combine_wire="auto",
     post_gemm2_rmsnorm=False,
     post_gemm2_rms_zero_centered=False,
     w1_gate_up="interleaved",
@@ -173,6 +176,7 @@ def default_jobs(
     ):
         shape_suffix = f"_w{world_size}_k{topk}_d{model_dim}_i{inter_dim}"
     act_suffix = "" if act == "silu" else f"_{act}"
+    act_suffix += "" if combine_wire == "auto" else f"_{combine_wire}wire"
     norm_suffix = ""
     if post_gemm2_rmsnorm:
         norm_suffix = "_norm_zc" if post_gemm2_rms_zero_centered else "_norm"
@@ -194,6 +198,7 @@ def default_jobs(
             "act": act,
             "situ_beta": situ_beta,
             "situ_linear_beta": situ_linear_beta,
+            "combine_wire": combine_wire,
             "post_gemm2_rmsnorm": post_gemm2_rmsnorm,
             "post_gemm2_rms_zero_centered": post_gemm2_rms_zero_centered,
             "w1_gate_up": w1_gate_up,
@@ -296,6 +301,7 @@ def production_jobs(
         inter_dim=M31_INTER_DIM,
         swiglu_limit=M31_SWIGLU_LIMIT,
         act=M31_ACT,
+        combine_wire=M31_COMBINE_WIRE,
     )
     for muse_world_size, muse_experts_per_rank in MUSE_SPARK_PROFILES:
         jobs += default_jobs(
@@ -396,6 +402,7 @@ def _moe_kwargs(job: dict) -> dict:
         "act": job["act"],
         "situ_beta": job["situ_beta"],
         "situ_linear_beta": job["situ_linear_beta"],
+        "combine_wire": job["combine_wire"],
         "post_gemm2_rmsnorm": job["post_gemm2_rmsnorm"],
         "post_gemm2_rms_zero_centered": job["post_gemm2_rms_zero_centered"],
         "w1_gate_up": job["w1_gate_up"],
@@ -465,6 +472,7 @@ def main():
     )
     parser.add_argument("--situ-beta", type=float, default=1.0)
     parser.add_argument("--situ-linear-beta", type=float, default=1.0)
+    parser.add_argument("--combine-wire", default="auto", choices=("auto", "bf16"))
     parser.add_argument(
         "--quant",
         nargs="+",
@@ -519,6 +527,7 @@ def main():
             act=args.act,
             situ_beta=args.situ_beta,
             situ_linear_beta=args.situ_linear_beta,
+            combine_wire=args.combine_wire,
         )
     results = run_jobs_parallel(compile_one_config, jobs)
     failed = sum(result["compile_time"] is None for result in results)
