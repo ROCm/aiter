@@ -3087,6 +3087,8 @@ def _moe_gemm_a8w4_prefill_omar(
     # It requests the next N tile's first K tiles before the epilogue of the current
     # one, so the TDM also works during the epilogue.
     PERSIST_N: gl.constexpr = False,
+    # PERSIST_N: the next N tile's first K tiles go out as this tile's last K slots free up (TDM ring runs across N tiles)
+    PN_RING: gl.constexpr = False,
     # x of the whole K range stays in LDS (one slab per K tile, loaded once): for a
     # short K where one workgroup walks several N tiles (PERSIST_N) of the same rows.
     X_RES: gl.constexpr = False,
@@ -4132,6 +4134,7 @@ def _moe_gemm_a8w4_prefill_omar(
         gammas_res = gl.amd.gfx1250.buffer_load(
             Gammas + start_m, offs_m_g, mask=offs_m_g < M, other=0.0
         )
+    kb = 0
     for pn in range(n_lo, n_pn):
         if PERSIST_N:
             # This N tile; its first K tiles were requested before the loop (the
@@ -4139,8 +4142,21 @@ def _moe_gemm_a8w4_prefill_omar(
             pid_n = pn
             off_w_n_scale = pn * SCALE_BLOCK_N
             off_w_n = pn * PACKED_BLOCK_N_W
-            read_idx = 0
-            write_idx = NUM_BUFFERS
+            if PN_RING:
+                gl.static_assert(
+                    X_RES
+                    and UNIFIED_K_LOOP
+                    and SPLIT_K_PIPELINE
+                    and X_SCALE_RESIDENT == 1
+                )
+                gl.static_assert(
+                    (not Y_SPLIT) and (not FOLD_TAIL) and (not FOLD_RES) and XG == 0
+                )
+                kb = ((pn - n_lo) * num_k_iter) % NUM_BUFFERS
+            else:
+                kb = 0
+            read_idx = kb
+            write_idx = kb + NUM_BUFFERS
             if FOLD_RES:
                 acc_t = gl.zeros(
                     (FOLD_RES, BLOCK_N), dtype=gl.float32, layout=WMMA_LAYOUT
@@ -5078,14 +5094,14 @@ def _moe_gemm_a8w4_prefill_omar(
                     if X_DIRECT:
                         x_src = xd_ptrs + tl.minimum(read_idx, num_k_iter - 1) * BLOCK_K
                     elif X_RES:
-                        x_src = x_res.index(read_idx % X_SCALE_KT_POW2)
+                        x_src = x_res.index((read_idx - kb) % X_SCALE_KT_POW2)
                     else:
                         x_src = x_buffer.index(read_idx % NUM_BUFFERS)
                     ha_x, ha_w, ha_ws, ha_xs = _omar_load_k_half(
                         x_src,
                         w_buffer.index((read_idx % NUM_BUFFERS) * 2 + 0),
                         w_scales_buffer.index(read_idx % NUM_BUFFERS),
-                        XS_HALF_SRC.index(read_idx % XS_MOD),
+                        XS_HALF_SRC.index((read_idx - kb) % XS_MOD),
                         0,
                         BLOCK_N,
                         BLOCK_K,
@@ -6057,14 +6073,14 @@ def _moe_gemm_a8w4_prefill_omar(
                                 + tl.minimum((read_idx - 1), num_k_iter - 1) * BLOCK_K
                             )
                         elif X_RES:
-                            x_src = x_res.index((read_idx - 1) % X_SCALE_KT_POW2)
+                            x_src = x_res.index((read_idx - 1 - kb) % X_SCALE_KT_POW2)
                         else:
                             x_src = x_buffer.index((read_idx - 1) % NUM_BUFFERS)
                         hb_x, hb_w, hb_ws, hb_xs = _omar_load_k_half(
                             x_src,
                             w_buffer.index(((read_idx - 1) % NUM_BUFFERS) * 2 + 1),
                             w_scales_buffer.index((read_idx - 1) % NUM_BUFFERS),
-                            XS_HALF_SRC.index((read_idx - 1) % XS_MOD),
+                            XS_HALF_SRC.index((read_idx - 1 - kb) % XS_MOD),
                             1,
                             BLOCK_N,
                             BLOCK_K,
@@ -6155,6 +6171,14 @@ def _moe_gemm_a8w4_prefill_omar(
 
                     if UNIFIED_K_LOOP:
                         issue_now = k < num_k_iter - NUM_BUFFERS
+                        if PN_RING:
+                            if k == num_k_iter - NUM_BUFFERS:
+                                # this N tile is fully requested: start on the next one
+                                w_desc = w_desc_base
+                                w_scales_desc = w_scales_desc_base
+                                off_w_n = (pn + 1) * PACKED_BLOCK_N_W
+                                off_w_n_scale = (pn + 1) * SCALE_BLOCK_N
+                            issue_now = issue_now | (pn + 1 < n_pn)
                     else:
                         issue_now = True
                     if X_DIRECT or X_RES:
@@ -6371,7 +6395,9 @@ def _moe_gemm_a8w4_prefill_omar(
                     write_idx += 1
 
                     if UNIFIED_K_LOOP:
-                        if k >= num_k_iter - NUM_BUFFERS:
+                        if (k >= num_k_iter - NUM_BUFFERS) & (
+                            (not PN_RING) | (pn + 1 >= n_pn)
+                        ):
                             # No tile was requested: every load in flight belongs to a tile
                             # the loop still needs.
                             gl.amd.gfx1250.tdm.async_wait(0)
@@ -6394,14 +6420,14 @@ def _moe_gemm_a8w4_prefill_omar(
                                 xd_ptrs + tl.minimum(read_idx, num_k_iter - 1) * BLOCK_K
                             )
                         elif X_RES:
-                            x_src = x_res.index(read_idx % X_SCALE_KT_POW2)
+                            x_src = x_res.index((read_idx - kb) % X_SCALE_KT_POW2)
                         else:
                             x_src = x_buffer.index(read_idx % NUM_BUFFERS)
                         ha_x, ha_w, ha_ws, ha_xs = _omar_load_k_half(
                             x_src,
                             w_buffer.index((read_idx % NUM_BUFFERS) * 2 + 0),
                             w_scales_buffer.index(read_idx % NUM_BUFFERS),
-                            XS_HALF_SRC.index(read_idx % XS_MOD),
+                            XS_HALF_SRC.index((read_idx - kb) % XS_MOD),
                             0,
                             BLOCK_N,
                             BLOCK_K,
@@ -6496,14 +6522,16 @@ def _moe_gemm_a8w4_prefill_omar(
                                     * BLOCK_K
                                 )
                             elif X_RES:
-                                x_src = x_res.index((read_idx - 1) % X_SCALE_KT_POW2)
+                                x_src = x_res.index(
+                                    (read_idx - 1 - kb) % X_SCALE_KT_POW2
+                                )
                             else:
                                 x_src = x_buffer.index((read_idx - 1) % NUM_BUFFERS)
                             hb_x, hb_w, hb_ws, hb_xs = _omar_load_k_half(
                                 x_src,
                                 w_buffer.index(((read_idx - 1) % NUM_BUFFERS) * 2 + 1),
                                 w_scales_buffer.index((read_idx - 1) % NUM_BUFFERS),
-                                XS_HALF_SRC.index((read_idx - 1) % XS_MOD),
+                                XS_HALF_SRC.index((read_idx - 1 - kb) % XS_MOD),
                                 1,
                                 BLOCK_N,
                                 BLOCK_K,
@@ -6559,14 +6587,14 @@ def _moe_gemm_a8w4_prefill_omar(
                                     + tl.minimum(read_idx, num_k_iter - 1) * BLOCK_K
                                 )
                             elif X_RES:
-                                x_src = x_res.index(read_idx % X_SCALE_KT_POW2)
+                                x_src = x_res.index((read_idx - kb) % X_SCALE_KT_POW2)
                             else:
                                 x_src = x_buffer.index(read_idx % NUM_BUFFERS)
                             ha_x, ha_w, ha_ws, ha_xs = _omar_load_k_half(
                                 x_src,
                                 w_buffer.index((read_idx % NUM_BUFFERS) * 2 + 0),
                                 w_scales_buffer.index(read_idx % NUM_BUFFERS),
-                                XS_HALF_SRC.index(read_idx % XS_MOD),
+                                XS_HALF_SRC.index((read_idx - kb) % XS_MOD),
                                 0,
                                 BLOCK_N,
                                 BLOCK_K,
@@ -6631,14 +6659,14 @@ def _moe_gemm_a8w4_prefill_omar(
                                 + tl.minimum((read_idx - 1), num_k_iter - 1) * BLOCK_K
                             )
                         elif X_RES:
-                            x_src = x_res.index((read_idx - 1) % X_SCALE_KT_POW2)
+                            x_src = x_res.index((read_idx - 1 - kb) % X_SCALE_KT_POW2)
                         else:
                             x_src = x_buffer.index((read_idx - 1) % NUM_BUFFERS)
                         hb_x, hb_w, hb_ws, hb_xs = _omar_load_k_half(
                             x_src,
                             w_buffer.index(((read_idx - 1) % NUM_BUFFERS) * 2 + 1),
                             w_scales_buffer.index((read_idx - 1) % NUM_BUFFERS),
-                            XS_HALF_SRC.index((read_idx - 1) % XS_MOD),
+                            XS_HALF_SRC.index((read_idx - 1 - kb) % XS_MOD),
                             1,
                             BLOCK_N,
                             BLOCK_K,
@@ -6686,7 +6714,7 @@ def _moe_gemm_a8w4_prefill_omar(
                 )
                 acc = acc + bias[None, :]
 
-        if PERSIST_N and not Y_SPLIT:
+        if PERSIST_N and not Y_SPLIT and not PN_RING:
             # Request the first K tiles of the next N tile now (disabled after the last
             # N tile): all LDS reads of this N tile are done, and the TDM would otherwise
             # be idle during the epilogue.
