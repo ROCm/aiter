@@ -882,6 +882,11 @@ class AttentionProgram:
             + segm_idx
         )
         row_mask = self.query_mask_0 & self.query_mask_1
+        # A row that sees no key in this segment (q_len > 1: a segment past its
+        # causal horizon) leaves softmax_update's 0 shift in M. Store -inf so
+        # reduce_segments does not take that 0 as the row max, which would
+        # underflow the weights of the segments that do hold its keys.
+        M = tl.where(L > 0.0, M, float("-inf"))
         tl.store(segm_max_ptr + segm_offset, M, mask=row_mask)
         tl.store(segm_expsum_ptr + segm_offset, L, mask=row_mask)
 
