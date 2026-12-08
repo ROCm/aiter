@@ -247,16 +247,18 @@ def jagged_dense_bmm_dispatched(
         BIAS: ``(n_groups, N)`` or ``(n_groups * N,)`` bf16.
         SEQ_OFFSETS: ``(n_groups + 1,)`` int32 prefix sum of group lengths,
             read on the device only.
-        n_groups: Uniform path: at most the device's grid z limit (65536 on
-            gfx942). The skew path has no such limit.
-        max_seq_len: Uniform path: must be >= the longest group, which is
-            not checked; rows past it are not computed. Skew path: only a
-            tuning-table key.
+        n_groups: In the dense grid, this must fit the device's grid z limit
+            (65536 on gfx942). The compact grid does not use z for groups.
+        max_seq_len: For the dense grid, must bound the longest group. This
+            bound is not checked, and too small a value can omit rows.
+            For the compact grid, this is only a tuning-table key.
         stream: Defaults to the current torch stream on A's device. A
             ``torch.cuda.Stream`` must be on A's device. One launch and no
             host sync, so the call can be captured in a graph.
-        uniform_seqlen: True selects the dense ``(group, M-tile, N-tile)``
-            grid; False the compact grid that skips empty tiles.
+        uniform_seqlen: ``True`` (default) selects the dense grid and supports
+            unequal lengths. ``False`` selects the compact grid, which can
+            reduce the workgroup count for skewed lengths. The compact
+            grid uses z for N tiles, which must fit the device's grid z limit.
         xcd_c, xcd_w, block_k: Override the tuned config.
 
     Raises ``ValueError`` before launch, with C untouched, for a grid past

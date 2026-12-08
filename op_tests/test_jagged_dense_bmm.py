@@ -736,20 +736,21 @@ def test_jdbba_two_devices(B, D, Kout, Mi, dtype):
 
 @benchmark()
 def test_jdbba_size1_dim_strides(B, D, Kout, Mi, odd, dtype):
-    first = _build_inputs(1, D, Kout, 1, "uniform", dtype)
-    out = _nan_out(1, Kout, dtype)
-    if "A" in odd:
-        first["jagged"] = first["jagged"].as_strided((1, D), (1, 1))
-    if "C" in odd:
-        out = out.as_strided((1, Kout), (1, 1))
-    assert first["jagged"].is_contiguous() and out.is_contiguous()
-    _launch(first, out, 1, 1, True, **_PINNED_LAUNCHER_KEY)
-    err_first = _check(first, out, dtype, f"size-1 dim, odd {odd} strides")
+    with mock.patch.dict(_LAUNCHERS, clear=True):
+        first = _build_inputs(1, D, Kout, 1, "uniform", dtype)
+        out = _nan_out(1, Kout, dtype)
+        if "A" in odd:
+            first["jagged"] = first["jagged"].as_strided((1, D), (1, 1))
+        if "C" in odd:
+            out = out.as_strided((1, Kout), (1, 1))
+        assert first["jagged"].is_contiguous() and out.is_contiguous()
+        _launch(first, out, 1, 1, True, **_PINNED_LAUNCHER_KEY)
+        err_first = _check(first, out, dtype, f"size-1 dim, odd {odd} strides")
 
-    second = _build_inputs(B, D, Kout, Mi, "uniform", dtype)
-    out = _nan_out(second["L"], second["N"], dtype)
-    _launch(second, out, B, Mi, True, **_PINNED_LAUNCHER_KEY)
-    err = _check(second, out, dtype, f"canonical strides after odd {odd}")
+        second = _build_inputs(B, D, Kout, Mi, "uniform", dtype)
+        out = _nan_out(second["L"], second["N"], dtype)
+        _launch(second, out, B, Mi, True, **_PINNED_LAUNCHER_KEY)
+        err = _check(second, out, dtype, f"canonical strides after odd {odd}")
     return {"gfx": get_gfx_runtime(), "err odd": err_first, "err next": err}
 
 
