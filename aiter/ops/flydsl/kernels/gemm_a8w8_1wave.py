@@ -93,9 +93,7 @@ def compile_gemm_a8w8_1wave(
     if K % 128 or K <= 0:
         raise ValueError("a8w8 1-wave: need K % 128 == 0")
     if N % (16 if preshuffle_b else 4) or N <= 0:
-        raise ValueError(
-            "a8w8 1-wave: need N % 16 == 0 (preshuffled B) or N % 4 == 0"
-        )
+        raise ValueError("a8w8 1-wave: need N % 16 == 0 (preshuffled B) or N % 4 == 0")
     if preshuffle_b and int8:
         raise ValueError("a8w8 1-wave: a preshuffled B is FP8")
     if N * K >= 2**31:
