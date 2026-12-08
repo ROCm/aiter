@@ -26,7 +26,7 @@ import torch
 
 from .. import logger
 from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, ENABLE_CK
-from ..jit.utils.chip_info import get_gfx, get_gfx_runtime, get_gpu_model
+from ..jit.utils.chip_info import get_gfx_list, get_gfx_runtime, get_gpu_model
 from ..utility.dispatch_verification import record_selection
 
 # The hardware a tuned row is valid for, in tuned-CSV column order.
@@ -237,8 +237,17 @@ class MhaFwdProblem:
         )
 
     def key(self) -> tuple[str, ...]:
+        """The row as CSV cells, in column order."""
         return tuple(
             csv_scalar(getattr(self, field)) for field in MHA_FWD_TUNING_KEY_FIELDS
+        )
+
+    def native_key(self) -> tuple[Any, ...]:
+        """The lookup key: hardware as CSV cells (what the device reports),
+        then the problem as native values, so a call needs no string cells."""
+        return (
+            *(csv_scalar(getattr(self, field)) for field in TUNING_HARDWARE_FIELDS),
+            *(getattr(self, field) for field in MHA_FWD_PROBLEM_KEY_FIELDS),
         )
 
 
@@ -332,13 +341,13 @@ def _triton_row_rejection(row: dict, problem: MhaFwdProblem) -> str | None:
 
 
 @functools.lru_cache(maxsize=8)
-def _load_mha_fwd_tuning_table(path: str) -> dict[tuple[str, ...], str]:
-    """Exact key -> backend.
+def _load_mha_fwd_tuning_table(path: str) -> dict[tuple[Any, ...], str]:
+    """``MhaFwdProblem.native_key()`` -> backend.
 
     A bad row is skipped with a warning, so one row cannot break every MHA call.
     Only Triton and Gluon rows for this GPU's arch are checked against Triton.
     """
-    table: dict[tuple[str, ...], str] = {}
+    table: dict[tuple[Any, ...], str] = {}
     if not os.path.isfile(path):
         if os.environ.get(MHA_FWD_CONFIG_ENV):
             logger.warning(
@@ -363,11 +372,14 @@ def _load_mha_fwd_tuning_table(path: str) -> dict[tuple[str, ...], str]:
                 if backend not in MHA_FWD_BACKENDS:
                     raise ValueError(f"unknown backend {backend!r}")
                 problem = MhaFwdProblem.from_mapping({"gpu_model": "", **row})
-                if backend in MHA_FWD_TRITON_BACKENDS and problem.gfx == get_gfx():
+                if (
+                    backend in MHA_FWD_TRITON_BACKENDS
+                    and problem.gfx == get_gfx_runtime()
+                ):
                     reason = _triton_row_rejection(row, problem)
                     if reason is not None:
                         raise ValueError(reason)
-                key = problem.key()
+                key = problem.native_key()
             # Any error: the digest check imports and runs Triton's resolver.
             except Exception as error:  # noqa: BLE001
                 logger.warning("%s:%d: skipping MHA tuned row: %s", path, line, error)
@@ -397,7 +409,7 @@ def _mha_fwd_hardware_prefixes(path: str) -> frozenset[tuple[str, ...]]:
 
 
 @functools.lru_cache(maxsize=8)
-def _mha_fwd_coarse_keys(path: str) -> frozenset[tuple[str, ...]]:
+def _mha_fwd_coarse_keys(path: str) -> frozenset[tuple[Any, ...]]:
     span = len(TUNING_HARDWARE_FIELDS)
     positions = [MHA_FWD_TUNING_KEY_FIELDS.index(f) for f in _COARSE_FIELDS]
     return frozenset(
@@ -451,6 +463,7 @@ def clear_mha_fwd_tuning_cache() -> None:
     _mha_fwd_hardware_prefixes.cache_clear()
     _mha_fwd_coarse_keys.cache_clear()
     _mha_fwd_serving_hardware.cache_clear()
+    _mha_fwd_built_archs.cache_clear()
 
 
 def _mha_fwd_has_rows() -> bool:
@@ -458,25 +471,45 @@ def _mha_fwd_has_rows() -> bool:
     return bool(_mha_fwd_hardware_prefixes(_mha_fwd_table_path()))
 
 
-def _mha_fwd_has_coarse_rows(coarse: tuple[str, ...]) -> bool:
+def _mha_fwd_has_coarse_rows(coarse: tuple[Any, ...]) -> bool:
     return coarse in _mha_fwd_coarse_keys(_mha_fwd_table_path())
+
+
+@functools.lru_cache(maxsize=1)
+def _mha_fwd_built_archs() -> frozenset[str]:
+    return frozenset(get_gfx_list())
 
 
 def _mha_fwd_local_hardware(device_id: int) -> tuple[str, ...]:
     """This device's (gfx, gpu_model, cu_num) as row cells, or () when the
-    running arch is not the built one, which the kernel gates test."""
+    running arch is not one this build targets (GPU_ARCHS may list several)."""
     hardware = get_tuning_hardware(device_id)
-    if hardware["gfx"] != get_gfx():
+    if hardware["gfx"] not in _mha_fwd_built_archs():
         return ()
     return tuple(csv_scalar(hardware[field]) for field in TUNING_HARDWARE_FIELDS)
 
 
-def _mha_fwd_backend_for_key(key: tuple[str, ...]) -> str | None:
+def _mha_fwd_backend_for_key(key: tuple[Any, ...]) -> str | None:
     path = _mha_fwd_table_path()
     backend = _load_mha_fwd_tuning_table(path).get(key)
     if backend is not None and AITER_LOG_TUNED_CONFIG:
         logger.info("MHA fwd matched a tuned row in %s: %s", path, backend)
     return backend
+
+
+_DTYPE_NAMES = {
+    torch.bfloat16: "bfloat16",
+    torch.float16: "float16",
+    torch.float32: "float32",
+    torch.float8_e4m3fn: "float8_e4m3fn",
+    torch.float8_e4m3fnuz: "float8_e4m3fnuz",
+    torch.float8_e5m2: "float8_e5m2",
+    torch.float8_e5m2fnuz: "float8_e5m2fnuz",
+}
+
+
+def _dtype_name(dtype: torch.dtype) -> str:
+    return _DTYPE_NAMES.get(dtype) or str(dtype).removeprefix("torch.")
 
 
 def _mha_fwd_tuning_key(
@@ -486,7 +519,7 @@ def _mha_fwd_tuning_key(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    batch: int,
+    cu_seqlens_q: torch.Tensor,
     max_seqlen_q: int,
     max_seqlen_k: int,
     min_seqlen_q: int,
@@ -504,43 +537,45 @@ def _mha_fwd_tuning_key(
     q_descale: torch.Tensor | None,
     cu_seqlens_q_padded: torch.Tensor | None,
     cu_seqlens_k_padded: torch.Tensor | None,
-) -> tuple[str, ...]:
-    # Coerced as MhaFwdProblem coerces row cells, so dropout_p=0 and 0.0, or
-    # causal=1 and True, find the same row.
-    values = {
-        **dict(zip(TUNING_HARDWARE_FIELDS, hardware)),
-        "mode": mode,
-        "batch": int(batch),
-        "total_q": q.shape[0],
-        "total_k": k.shape[0],
-        "max_seqlen_q": int(max_seqlen_q),
-        "max_seqlen_k": int(max_seqlen_k),
-        "min_seqlen_q": int(min_seqlen_q),
-        "nhead_q": q.shape[-2],
-        "nhead_k": k.shape[-2],
-        "hdim_q": q.shape[-1],
-        "hdim_v": v.shape[-1],
-        "dtype": str(q.dtype).removeprefix("torch."),
-        "causal": bool(causal),
-        "window_left": int(window_size[0]),
-        "window_right": int(window_size[1]),
-        "sink_size": int(window_size[2]) if len(window_size) > 2 else 0,
-        "dropout_p": float(dropout_p),
-        "logits_soft_cap": float(logits_soft_cap),
-        "how_v3_bf16_cvt": int(how_v3_bf16_cvt),
-        "return_lse": bool(return_lse),
-        "return_attn_probs": bool(return_attn_probs),
-        "has_bias": bias is not None,
-        "has_alibi": alibi_slopes is not None,
-        "has_sink": sink_ptr is not None,
-        "has_block_table": block_table is not None,
-        "has_q_descale": q_descale is not None,
-        "has_physical_padding": (
-            cu_seqlens_q_padded is not None or cu_seqlens_k_padded is not None
-        ),
-        "is_grad": torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)),
-    }
-    return tuple(csv_scalar(values[field]) for field in MHA_FWD_TUNING_KEY_FIELDS)
+) -> tuple[Any, ...]:
+    """One flat tuple, in the order of ``MhaFwdProblem.native_key()``.
+
+    Equal numbers hash alike (``0 == 0.0 == False``), so dropout_p=0 and 0.0
+    find the same row without a cast. The casts left are those where a call
+    may pass a truthy non-bool or a tensor-like int.
+    """
+    return (
+        *hardware,
+        mode,
+        cu_seqlens_q.numel() - 1,
+        q.shape[0],
+        k.shape[0],
+        int(max_seqlen_q),
+        int(max_seqlen_k),
+        int(min_seqlen_q),
+        q.shape[-2],
+        k.shape[-2],
+        q.shape[-1],
+        v.shape[-1],
+        _dtype_name(q.dtype),
+        bool(causal),
+        window_size[0],
+        window_size[1],
+        window_size[2] if len(window_size) > 2 else 0,
+        dropout_p,
+        logits_soft_cap,
+        how_v3_bf16_cvt,
+        bool(return_lse),
+        bool(return_attn_probs),
+        bias is not None,
+        alibi_slopes is not None,
+        sink_ptr is not None,
+        block_table is not None,
+        q_descale is not None,
+        cu_seqlens_q_padded is not None or cu_seqlens_k_padded is not None,
+        torch.is_grad_enabled()
+        and (q.requires_grad or k.requires_grad or v.requires_grad),
+    )
 
 
 def get_mha_fwd_tuned_backend(**key_args) -> str | None:
@@ -556,9 +591,14 @@ def get_mha_fwd_tuned_backend(**key_args) -> str | None:
         return None
     if not ENABLE_CK or not _mha_fwd_has_rows():
         return None
-    if key_args["block_table"] is not None or not (
-        key_args["cu_seqlens_q_padded"] is None
-        and key_args["cu_seqlens_k_padded"] is None
+    # A row records the int its kernel ran with; None has no row to match.
+    if (
+        key_args["block_table"] is not None
+        or key_args["how_v3_bf16_cvt"] is None
+        or not (
+            key_args["cu_seqlens_q_padded"] is None
+            and key_args["cu_seqlens_k_padded"] is None
+        )
     ):
         return None
     q, v = key_args["q"], key_args["v"]
@@ -569,9 +609,9 @@ def get_mha_fwd_tuned_backend(**key_args) -> str | None:
     coarse = (
         *prefix,
         key_args["mode"],
-        str(q.shape[-1]),
-        str(v.shape[-1]),
-        str(q.dtype).removeprefix("torch."),
+        q.shape[-1],
+        v.shape[-1],
+        _dtype_name(q.dtype),
     )
     if not _mha_fwd_has_coarse_rows(coarse):
         return None
