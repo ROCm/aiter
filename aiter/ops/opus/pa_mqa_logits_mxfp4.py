@@ -61,6 +61,7 @@ scales; the gfx1250 TU is built with -fno-honor-nans).
 """
 
 import functools
+import os
 from dataclasses import dataclass
 
 import torch
@@ -772,6 +773,35 @@ def mqa_logits_mxfp4_schedule(
 
 
 # == the launch =====================================================================================
+# gfx950: AITER_FLYDSL_MQA_LOGITS_MXFP4=1 scores the configs the FlyDSL kernel takes (V4.1's 32
+# heads, the same MFMA-permuted operands) with it instead (aiter.ops.flydsl.pa_mqa_logits_mxfp4_kernels);
+# anything else, or a missing FlyDSL, stays here. Off by default.
+_FLYDSL_ENV = "AITER_FLYDSL_MQA_LOGITS_MXFP4"
+
+
+@functools.cache
+def _flydsl_op():
+    """(supported, launch) of the FlyDSL path, or None where FlyDSL does not import."""
+    try:
+        from ..flydsl.pa_mqa_logits_mxfp4_kernels import (
+            flydsl_mqa_logits_mxfp4,
+            flydsl_mqa_logits_mxfp4_supported,
+        )
+    except ImportError:
+        return None
+    return flydsl_mqa_logits_mxfp4_supported, flydsl_mqa_logits_mxfp4
+
+
+def _flydsl_launch(cfg: MqaLogitsConfig):
+    """The FlyDSL launch when the switch is on and it takes `cfg`, else None."""
+    if cfg.arch != GFX950 or os.environ.get(_FLYDSL_ENV, "0") != "1":
+        return None
+    op = _flydsl_op()
+    if op is None or not op[0](cfg.heads, cfg.page_size, cfg.pages_per_block):
+        return None
+    return op[1]
+
+
 def _prefill_parts(
     inst: _Instance, groups: int, width_tiles: int, arch: str | None = None
 ) -> int:
@@ -947,17 +977,43 @@ def mqa_logits_mxfp4(
     if out.dtype != torch.float32:
         raise ValueError(f"out must be fp32, got {out.dtype}")
 
+    if schedule is not None and (
+        schedule.cfg != cfg
+        or schedule.query_start_loc is not query_start_loc
+        or schedule.row_ends is not row_ends
+    ):
+        raise ValueError(
+            "the schedule was built for another config or other query_start_loc / row_ends "
+            "tensors; a schedule is bound to the very tensors it was built from"
+        )
+
+    flydsl = _flydsl_launch(cfg)
+    if flydsl is not None:
+        # Same windows, same stores; the FlyDSL kernel shares the work out itself, so a schedule
+        # (checked above) has nothing to add.
+        return flydsl(
+            q,
+            q_scale,
+            kv_cache,
+            kv_scale,
+            weights,
+            block_tables,
+            query_start_loc,
+            row_ends,
+            heads=cfg.heads,
+            page_size=cfg.page_size,
+            pages_per_block=cfg.pages_per_block,
+            max_rows=cfg.max_rows,
+            max_seqs=cfg.max_seqs,
+            max_qlen=cfg.max_qlen,
+            max_seq_len=cfg.max_seq_len,
+            out=out,
+            out_offsets=out_offsets,
+            weight_scale=weight_scale,
+        )
+
     cta_target, parts = 1, 1
     if schedule is not None:
-        if (
-            schedule.cfg != cfg
-            or schedule.query_start_loc is not query_start_loc
-            or schedule.row_ends is not row_ends
-        ):
-            raise ValueError(
-                "the schedule was built for another config or other query_start_loc / row_ends "
-                "tensors; a schedule is bound to the very tensors it was built from"
-            )
         mode, cta_info, grid = TABLE, schedule.cta_info, schedule.num_ctas
         if cta_info.numel() < grid * _SCHED_RECORD_INTS:
             raise ValueError(

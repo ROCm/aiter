@@ -35,6 +35,22 @@ run of keys, its waves ``rows_per_wave`` rows each (``tile_m / heads /
 rows_per_wave`` row groups walking the same steps), so a tile's rows read
 each key once rather than once a row.
 
+MFMA layout (``kv_layout="mfma"``), what the OPUS kernels and the gfx950
+KV writers lay the plane out in (ATOM ``model_ops/indexer/layout.py``): the
+plane permuted 64 rows (a group) at a time, the scales likewise, and the
+query scales by MFMA lane::
+
+    kv_cache [groups, 4 (K chunk), 64 (row), 16]
+    kv_scale [groups, 2 (chunk % 2), 32 (row % 32), 2 (chunk // 2), 2 (row // 32)]
+    q_scale  [rows, 2 (chunk % 2), 32 (head % 32), 2 (chunk // 2), H // 32]
+
+The values of a group are the page-64 preshuffle's byte for byte, so a group
+is read as a 64-row page (an 8-row page p is rows (p % 8) * 8 .. + 7 of group
+p // 8); only the scales sit elsewhere: a lane's four keys' e8m0 bytes come
+from two dwords (page 64) or four (page 8). Page 8 is read row-major there,
+tile nt two whole pages (lane l row l % 8 of page 2 nt + l // 8, so key
+16 nt + l as at page 64): every load fills whole lines.
+
 Reduction. A row's logit is a sum over heads, spread over the four 16-lane
 groups of the MFMA output. Two permlane32 swaps and one permlane16 swap reduce
 four tiles at once and leave group ``g`` holding tile ``g``'s total, which is
@@ -76,6 +92,11 @@ _DROPPED_KEY = 1 << 28
 # buffer cache_modifier: nontemporal (streams past the caches)
 CM_NT = 2
 SUPPORTED_PAGE_SIZES = (8, 64)
+KV_LAYOUTS = ("preshuffle", "mfma")
+# MFMA layout: a 64-row group's rows, value bytes and scale bytes
+MFMA_GROUP_ROWS = 64
+MFMA_GROUP_BYTES = 4096
+MFMA_GROUP_SCALE_BYTES = 256
 
 
 def page_bytes(page_size: int, head_dim: int) -> tuple[int, int]:
@@ -305,6 +326,11 @@ def _add(a, b):
     return _vop("v_add_f32 $0, $1, $2", a, b)
 
 
+def _zext64(v):
+    """A non-negative i32 as i64 with no sign word to compute."""
+    return fx.Int64(v) & fx.Int64(0xFFFFFFFF)
+
+
 def build_pa_mqa_logits_fp4_rowgroup_module(
     *,
     page_size: int,
@@ -323,6 +349,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
     wave_min_steps: int = 2,
     pages_per_block: int = 1,
     packed_out: bool = False,
+    kv_layout: str = "preshuffle",
 ):
     """The MQA as a GEMM: M a sequence's query rows (query_start_loc's, any
     count, 0 included) times the heads, cut into tiles of ``tile_m`` (whole
@@ -332,8 +359,13 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
     ``rows_per_wave`` rows a wave. ``pages_per_block``: a block-table entry
     names that many consecutive pages (its first's id divided by it).
     ``packed_out``: row r's logits at element ``out_offsets[r]`` of a flat out
-    rather than at ``r * stride_out``."""
+    rather than at ``r * stride_out``. ``kv_layout``: "preshuffle" (this
+    module's `pack_kv_cache` / `pack_q_scales`) or "mfma" (the OPUS gfx950
+    layout, see the module docstring; ``last_page`` then counts 8-row pages
+    at page 8, groups at page 64)."""
     assert page_size in SUPPORTED_PAGE_SIZES, page_size
+    assert kv_layout in KV_LAYOUTS, kv_layout
+    mfma_layout = kv_layout == "mfma"
     assert heads % MFMA_M == 0 and heads // MFMA_M <= 8, heads
     assert head_dim % 128 == 0, head_dim
     assert tile_m % heads == 0, (tile_m, heads)
@@ -342,6 +374,8 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
     assert tile_rows % rows_per_wave == 0, (tile_rows, rows_per_wave)
     m_tiles = heads // MFMA_M
     k_tiles = head_dim // 128
+    # the MFMA layout's D is one 128-dim K tile, its heads whole 32-head tiles
+    assert not mfma_layout or (k_tiles == 1 and heads % 32 == 0), (heads, head_dim)
     rows = rows_per_wave
     row_groups = tile_rows // rows
     assert num_warps % row_groups == 0, (num_warps, row_groups)
@@ -564,7 +598,14 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
         bt_bt = _addr_i32_buffer(bt_ptr)
         # a lane's page of a step: keys 4 l .. 4 l + 3 lane-major, one page
         # for the whole step tile-major
-        lane_page = l // lanes_per_page if lane_major else fx.Int32(0)
+        if fx.const_expr(mfma_layout and lane_major):
+            # MFMA layout: the table read lane-major (lane l: page l % 8),
+            # the tiles row-major (load_keys_mfma)
+            lane_page = l % fx.Int32(pages_per_step)
+        elif fx.const_expr(lane_major):
+            lane_page = l // lanes_per_page
+        else:
+            lane_page = fx.Int32(0)
 
         def step_page(st):
             """This lane's page index (in its sequence's pages) of step st."""
@@ -629,7 +670,26 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                             head * fx.Int32(head_dim // 8) + (fx.Int32(kt * 4) + g) * 4
                         )
                         raw.append(_load_vec4_i32(q_bt, off))
-                for kt in range_constexpr(k_tiles):
+                if fx.const_expr(mfma_layout):
+                    # head h's chunk g: byte (g % 2, h % 32, g // 2, h // 32) of
+                    # the row's [2, 32, 2, H / 32]; m-tile mi's to byte mi % 4
+                    m32 = heads // 32
+                    for i in range_constexpr(qs_dw):
+                        dw = None
+                        for mi in range_constexpr(4 * i, min(4 * i + 4, m_tiles)):
+                            h = fx.Int32(mi * MFMA_M) + l
+                            byte = (
+                                row * fx.Int32(heads * 4)
+                                + (g % 2) * fx.Int32(heads * 2)
+                                + (h % 32) * fx.Int32(2 * m32)
+                                + (g // 2) * fx.Int32(m32)
+                                + h // 32
+                            )
+                            v = (fx.Int32(qs_bt[byte >> 2]) >> ((byte & 3) * 8)) & 0xFF
+                            v = v << fx.Int32(8 * (mi % 4))
+                            dw = v if dw is None else dw | v
+                        raw.append(dw)
+                for kt in range_constexpr(0 if mfma_layout else k_tiles):
                     # [rows, K_TILES, 4 (g), 16 (l), qs_pad] bytes
                     lane_row = ((row * fx.Int32(k_tiles) + kt) * 4 + g) * 16 + l
                     for i in range_constexpr(qs_dw):
@@ -880,7 +940,20 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
             )
 
             # ---- the walk ----
-            if fx.const_expr(lane_major):
+            if fx.const_expr(mfma_layout and lane_major):
+                # K chunk g's 64 rows of the group, then the lane's row of the
+                # page (l % 8)
+                lane_kv_off = (
+                    g * fx.Int32(16 * MFMA_GROUP_ROWS) + (l % fx.Int32(page_size)) * 16
+                )
+                # chunk g's (g % 2) half of the group's scales, the lane's row
+                lane_kvs_off = (g % 2) * 128 + (l % fx.Int32(page_size)) * 4
+            elif fx.const_expr(mfma_layout):
+                # values: the page-64 preshuffle's; scales: row l's dword of
+                # chunk g's (g % 2) half (row 16 + l's 64 bytes on)
+                lane_kv_off = g * fx.Int32(16 * page_size) + l * 16
+                lane_kvs_off = (g % 2) * 128 + l * 4
+            elif fx.const_expr(lane_major):
                 # keys 4 l .. 4 l + 3: one page, at row 4 (l % lanes_per_page)
                 lane_kv_off = g * fx.Int32(4 * page_size) + (l % lanes_per_page) * 16
                 lane_kvs_off = g * fx.Int32(page_size) + (l % lanes_per_page) * 4
@@ -889,6 +962,11 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                 # (slot % 16) * 4 + slot // 16, i.e. one dword at 4 l
                 lane_kv_off = g * fx.Int32(16 * page_size) + l * 16
                 lane_kvs_off = g * fx.Int32(page_size) + l * 4
+            if fx.const_expr(mfma_layout and lane_major):
+                kv_lane_base = kv_ptr + fx.Int64(lane_kv_off)
+                kvs_lane_base = kvs_ptr + fx.Int64(lane_kvs_off)
+                # chunk g's byte pair of a scale dword (g // 2), a half on
+                half_shift = (g // 2) * 16
 
             # (on per-row tables a constant: contiguous runs either way)
             step_stride = mult * fx.Int32(streams) if interleave else fx.Int32(streams)
@@ -915,6 +993,8 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                     # 1 row a sequence, B = 64 at 16K keys: 26 -> 20 us, 165 ->
                     # 142 VGPRs)
                     phys = _uniform(phys)
+                if fx.const_expr(mfma_layout):
+                    return load_keys_mfma(phys)
                 kv_page_base = kv_ptr + fx.Int64(phys) * kv_page
                 kvs_page_base = kvs_ptr + fx.Int64(phys) * kvs_page
                 # the scales first: the MFMAs that wait on a step's keys wait on
@@ -944,6 +1024,87 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                         )
                 return kv, kvs
 
+            def load_keys_mfma(phys):
+                """load_keys on the MFMA layout: the values as the preshuffle's
+                (a group a 64-row page; an 8-row page a 128-byte slice of each
+                of its group's K chunks), the scales as raw dwords for
+                kv_scale_of: page 64 rows l and 16 + l (each holding both
+                32-row halves), page 8 each tile's row, then the byte shifts
+                of their chunk and half."""
+                if fx.const_expr(lane_major):
+                    # Tile nt: pages 2 nt and 2 nt + 1 of the step, whole (lane
+                    # l row l % 8 of page 2 nt + l // 8): a load reads 8 full
+                    # 128-byte lines, where four keys a lane spread every load
+                    # over 32. Each lane works out where its own table page
+                    # (lane_page) sits -- its 128-byte line in the plane, and
+                    # its scales' 32-byte unit x 2 + its 32-row half -- and a
+                    # tile's lanes take them from lane 2 nt + l // 8: per tile
+                    # two lane moves and a few adds, not the page's addresses
+                    # anew (ds_bpermute: no fx spelling; no LDS is touched).
+                    grp = phys >> 3
+                    line = phys + grp * fx.Int32(MFMA_GROUP_BYTES // 128 - 8)
+                    unit = ((grp << 3) + (phys & 3)) * 2 + ((phys >> 2) & 1)
+                    kv, kvs, shifts = [], [], []
+                    for nt in range_constexpr(TILES):
+                        src = as_ir_value((fx.Int32(2 * nt) + l // 8) * 4)
+                        line_t, unit_t = (
+                            fx.Int32(rocdl.ds_bpermute(T.i32, src, as_ir_value(v)))
+                            for v in (line, unit)
+                        )
+                        kv.append(
+                            _global_i32(kv_lane_base + (_zext64(line_t) << 7), 4, kv_nt)
+                        )
+                        kvs.append(
+                            fx.Vector(
+                                _global_i32(
+                                    kvs_lane_base + (_zext64(unit_t >> 1) << 5), 1
+                                )
+                            )[0]
+                        )
+                        shifts.append(half_shift + (unit_t & 1) * 8)
+                    return kv, kvs + shifts
+                else:
+                    kv_base = kv_ptr + fx.Int64(phys) * MFMA_GROUP_BYTES
+                    kvs_base = kvs_ptr + fx.Int64(phys) * MFMA_GROUP_SCALE_BYTES
+                    kvs = [
+                        fx.Vector(
+                            _global_i32(
+                                kvs_base + fx.Int64(lane_kvs_off + fx.Int32(h * 64)), 1
+                            )
+                        )[0]
+                        for h in range(2)
+                    ]
+                kv = [
+                    _global_i32(
+                        kv_base + fx.Int64(lane_kv_off + fx.Int32(nt * tile_stride)),
+                        4,
+                        kv_nt,
+                    )
+                    for nt in range_constexpr(TILES)
+                ]
+                return kv, kvs
+
+            def kv_scale_of(kvs, kt, nt):
+                """Tile nt's key scale for K tile kt (in the low byte, which the
+                MFMA reads) out of load_keys' scale words."""
+                if fx.const_expr(not mfma_layout):
+                    return (fx.Int32(kvs[kt]) >> fx.Int32(8 * nt)) & 0xFF
+                if fx.const_expr(lane_major):
+                    return fx.Int32(kvs[nt]) >> fx.Int32(kvs[TILES + nt])
+                # key 16 nt + l: row l's dword (nt even) or row 16 + l's, the
+                # 32-row half nt // 2
+                return fx.Int32(kvs[nt % 2]) >> (
+                    (g // 2) * 16 + fx.Int32(8 * (nt // 2))
+                )
+
+            # scale words load_keys returns a step
+            if fx.const_expr(not mfma_layout):
+                n_kvs = k_tiles
+            elif fx.const_expr(lane_major):
+                n_kvs = 2 * TILES
+            else:
+                n_kvs = 2
+
             def walk(depth):
                 """The rest, for depth steps of keys in flight."""
                 # `depth` key buffers, a trip computing one step from each. Once a
@@ -954,7 +1115,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                 # further ahead; a page waits only on keys its buffer has already
                 # been computed from.
                 n_kv = k_tiles * TILES
-                per_buf = n_kv + k_tiles
+                per_buf = n_kv + n_kvs
                 init = []
                 # (names bound out here must not be rebound in the loop body, or the
                 # rewriter carries them as loop state)
@@ -1120,10 +1281,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                         frag = fx.make_rmem_tensor(4, fx.Int32)
                         frag.store(fx.Vector(kv[kt * TILES + nt]))
                         b_frags.append(frag)
-                    kv_scales = [
-                        (fx.Int32(kvs[kt]) >> fx.Int32(8 * nt)) & 0xFF
-                        for kt in range(k_tiles)
-                    ]
+                    kv_scales = [kv_scale_of(kvs, kt, nt) for kt in range(k_tiles)]
                     accs = []
                     # Raised while the tile's MFMAs issue, so a SIMD's other wave is
                     # not interleaved into the burst (T = 768: 284 -> 277 us)
@@ -1183,7 +1341,8 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                             rocdl.sched_barrier(0)
                         per_tile.append(head_sums(accs))
                     # group g holds tile g: key 4 l + g lane-major, 16 g + l tile-major
-                    if fx.const_expr(lane_major):
+                    # (and on the MFMA layout, whose page-8 tiles are row-major)
+                    if fx.const_expr(lane_major and not mfma_layout):
                         key = st * fx.Int32(STEP_KEYS) + l * 4 + g
                     else:
                         key = st * fx.Int32(STEP_KEYS) + g * MFMA_N + l
@@ -1205,7 +1364,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                     bufs_in = [
                         (
                             [state[i * per_buf + e] for e in range(n_kv)],
-                            [state[i * per_buf + n_kv + e] for e in range(k_tiles)],
+                            [state[i * per_buf + n_kv + e] for e in range(n_kvs)],
                         )
                         for i in range(depth)
                     ]
@@ -1243,7 +1402,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                     if fx.Int32(i) < tail:
                         compute_step(
                             [carried[i * per_buf + e] for e in range(n_kv)],
-                            [carried[i * per_buf + n_kv + e] for e in range(k_tiles)],
+                            [carried[i * per_buf + n_kv + e] for e in range(n_kvs)],
                             step_of(trips * depth + i),
                             lambda: None,
                         )
@@ -1269,7 +1428,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                 for i in range_constexpr(depth):
                     for e in range_constexpr(n_kv):
                         pin = pin ^ fx.Vector(carried[i * per_buf + e])[0]
-                    for e in range_constexpr(k_tiles):
+                    for e in range_constexpr(n_kvs):
                         pin = pin ^ fx.Int32(carried[i * per_buf + n_kv + e])
                     pin = pin ^ fx.Int32(carried[depth * per_buf + i])
                 for r in range_constexpr(rows):
@@ -1310,6 +1469,7 @@ def compile_pa_mqa_logits_fp4_rowgroup(
     wave_min_steps: int,
     pages_per_block: int,
     packed_out: bool = False,
+    kv_layout: str = "preshuffle",
 ):
     kfn, row_groups = build_pa_mqa_logits_fp4_rowgroup_module(
         page_size=page_size,
@@ -1328,6 +1488,7 @@ def compile_pa_mqa_logits_fp4_rowgroup(
         wave_min_steps=wave_min_steps,
         pages_per_block=pages_per_block,
         packed_out=packed_out,
+        kv_layout=kv_layout,
     )
     block_threads = num_warps * WARP_SIZE
 
@@ -1621,6 +1782,7 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
     out: torch.Tensor | None = None,
     out_offsets: torch.Tensor | None = None,
     stream: torch.cuda.Stream | None = None,
+    kv_layout: str = "preshuffle",
 ) -> torch.Tensor:
     """Logits of every query row against its sequence's keys, from 8- or
     64-row pages, as ``plan`` (`make_fp4_mqa_plan`) launches it.
@@ -1647,6 +1809,11 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
                     the caller keeps the spans apart). Starts on a 256-byte
                     boundary store as fast as the plane's rows.
 
+    kv_layout       "preshuffle", or "mfma": q_scale, kv_cache and kv_scale
+                    in the OPUS gfx950 layout (module docstring), the plane a
+                    whole number of 64-row groups, contiguous; a page is a
+                    group (page 64) or an aligned eighth of one (page 8)
+
     Work is shared out by length, a long sequence's M tiles getting more
     workgroups than a short one's, by each workgroup from the lengths: no
     launch of its own.
@@ -1654,13 +1821,23 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
     num_rows, heads, half = q_fp4.shape
     batch = query_start_loc.shape[0] - 1
     head_dim = half * 2
-    assert heads == plan.heads and page_bytes(plan.page_size, head_dim) == (
-        kv_cache[0].numel(),
-        kv_scale[0].numel(),
-    ), "the plan's heads and page size must be the operands'"
-    for t in (kv_cache, kv_scale):
-        # the kernel addresses page i at i * page bytes
-        assert t[0].is_contiguous() and t.stride(0) == t[0].numel(), t.stride()
+    if kv_layout == "mfma":
+        groups = kv_cache.numel() // MFMA_GROUP_BYTES
+        assert heads == plan.heads and head_dim == 128, (heads, head_dim)
+        assert kv_cache.numel() == groups * MFMA_GROUP_BYTES
+        assert kv_scale.numel() == groups * MFMA_GROUP_SCALE_BYTES
+        assert kv_cache.is_contiguous() and kv_scale.is_contiguous()
+        assert q_scale.numel() == num_rows * heads * head_dim // 32
+        last_page = groups * (MFMA_GROUP_ROWS // plan.page_size) - 1
+    else:
+        assert heads == plan.heads and page_bytes(plan.page_size, head_dim) == (
+            kv_cache[0].numel(),
+            kv_scale[0].numel(),
+        ), "the plan's heads and page size must be the operands'"
+        for t in (kv_cache, kv_scale):
+            # the kernel addresses page i at i * page bytes
+            assert t[0].is_contiguous() and t.stride(0) == t[0].numel(), t.stride()
+        last_page = kv_cache.shape[0] - 1
     # callers may hand over buffers sized for a larger batch: rows past
     # the last sequence's are not read
     assert block_tables.dtype == torch.int32 and block_tables.stride(1) == 1
@@ -1687,6 +1864,7 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
         wave_min_steps=plan.wave_min_steps,
         pages_per_block=plan.pages_per_block,
         packed_out=out_offsets is not None,
+        kv_layout=kv_layout,
     )
     if out_offsets is not None:
         assert out is not None and out.dim() == 1 and out.is_contiguous()
@@ -1721,7 +1899,7 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
         query_start_loc.data_ptr(),
         stride_out,
         float(weight_scale),
-        kv_cache.shape[0] - 1,
+        last_page,
         batch,
         plan.workgroups,
         -(-plan.max_seq_len // STEP_KEYS),

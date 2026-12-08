@@ -8,6 +8,7 @@ correctness.
     python3 op_tests/test_pa_mqa_logits_mxfp4_opus.py --modes decode -m v41-full -b 1 64 --mtp 6
     python3 op_tests/test_pa_mqa_logits_mxfp4_opus.py --modes semantics --checks edges graph
     python3 op_tests/test_pa_mqa_logits_mxfp4_opus.py --all-kernels --modes decode -m v4 -b 64
+    python3 op_tests/test_pa_mqa_logits_mxfp4_opus.py --backend both -m v41-full v41-cand
 
 Models (``-m``): ``v4`` (DeepSeek-V4, 64 index heads, compression ratio 4, 64-row pages, one a
 table entry), ``v41-full`` (V4.1 full layers, 32 heads, 8-row pages, a table entry a 128-token PAGE
@@ -42,11 +43,18 @@ and mode, every mode bit for bit its instance's ``table``):
   pool     (gfx950) a kv_cache past 4 GiB: the case's groups copied across byte 4 GiB of a larger
            pool, the table moved with them, and every way bit for bit as on the original pool
   errors   the interface refuses what it cannot run (layouts, bounds, a foreign schedule, ...)
+
+``--backend`` (gfx950): ``opus`` (default), ``flydsl`` -- the same API with
+``AITER_FLYDSL_MQA_LOGITS_MXFP4=1``, which scores the configs the FlyDSL kernel takes (V4.1's 32
+heads) with it -- or ``both``: decode / prefill time both on the same data (``flydsl`` columns and
+``flydsl/opus``, the latency ratio) and semantics runs every check under each.
 """
 
 import argparse
 import bisect
+import contextlib
 import itertools
+import os
 from dataclasses import dataclass, replace
 
 import pandas as pd
@@ -79,6 +87,8 @@ PREFILL_ROWS = 16384
 SAMPLE_ROWS = 16  # rows checked against the reference in a perf shape
 # --all-kernels: every instance x schedule mode, not the API's own choice
 ALL_KERNELS = False
+# --backend: the paths every table runs ("opus", "flydsl")
+BACKENDS = ("opus",)
 REL_TOL = 1e-5  # of the largest finite |logit|; a misrouted E8M0 moves cells by 2x
 MODEL_HEADS = {"v4": 64, "v41-full": 32, "v41-cand": 32}
 
@@ -277,6 +287,20 @@ def inject_nans(rows: Rows, data):
 
 
 # == a call as the model makes it, every way the interface can run it ===============================
+@contextlib.contextmanager
+def backend(name):
+    """Calls inside run on `name`'s path: "flydsl" turns AITER_FLYDSL_MQA_LOGITS_MXFP4 on."""
+    old = os.environ.get(M._FLYDSL_ENV)
+    os.environ[M._FLYDSL_ENV] = "1" if name == "flydsl" else "0"
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ[M._FLYDSL_ENV]
+        else:
+            os.environ[M._FLYDSL_ENV] = old
+
+
 def _permuted():
     """gfx950 reads MFMA-permuted q_scale / kv_cache / kv_scale; gfx1250 the natural ones."""
     return get_gfx() == "gfx950"
@@ -540,15 +564,18 @@ def run_ways(model, rows: Rows):
         ret["schedule"] = builds_schedule(case)
     # Preallocated, as the model passes it.
     out = torch.empty(n, rows.width, dtype=torch.float32)
-    for name, (cfg, build) in ways(case).items():
+    for (name, (cfg, build)), path in itertools.product(ways(case).items(), BACKENDS):
         # Built once a forward, outside the layers (and the timing), as V4 does.
         schedule = schedule_for(cfg, case, build)
         out.fill_(float("-inf"))
         # Positional, so run_perftest's per-rotation deepcopy of the arguments keeps the schedule
         # bound to the very query_start_loc / row_ends tensors of its copy of the case.
-        _, us = run_perftest(
-            launch_scheduled, case, cfg, out, schedule, num_iters=50, num_warmup=10
-        )
+        with backend(path):
+            _, us = run_perftest(
+                launch_scheduled, case, cfg, out, schedule, num_iters=50, num_warmup=10
+            )
+        if len(BACKENDS) > 1 and path != "opus":
+            name = f"{name} {path}"
         got = torch.cat([out[r, : ref.numel()] for r, ref in zip(sample, refs)])
         err = checkAllclose(
             ref_cat, got, rtol=REL_TOL, atol=tol, msg=f"{rows.label} {name}: "
@@ -558,10 +585,14 @@ def run_ways(model, rows: Rows):
             aiter.logger.error("%s %s: wrote past a row's window", rows.label, name)
             err = 1.0
         col = f"{name} " if ALL_KERNELS else ""
+        if len(BACKENDS) > 1 and path != "opus":
+            col = f"{col}{path} "
         ret[f"{col}us"] = us
         ret[f"{col}TFLOPS"] = flops / us / 1e6
         ret[f"{col}TB/s"] = nbytes / us / 1e6
         ret[f"{col}err"] = err
+    if not ALL_KERNELS and "us" in ret and "flydsl us" in ret:
+        ret["flydsl/opus"] = ret["flydsl us"] / ret["us"]
     return ret
 
 
@@ -1129,8 +1160,9 @@ SEMANTIC_CHECKS = {
 
 
 @benchmark()
-def test_semantics(model, check):
-    results = SEMANTIC_CHECKS[check](model)
+def test_semantics(model, check, path="opus"):
+    with backend(path):
+        results = SEMANTIC_CHECKS[check](model)
     torch.cuda.synchronize()
     failed = [(label, bad) for label, bad in results if bad]
     for label, bad in failed:
@@ -1222,12 +1254,21 @@ def main():
         help="semantics: which checks",
     )
     parser.add_argument(
+        "--backend",
+        default="opus",
+        choices=["opus", "flydsl", "both"],
+        help="gfx950: OPUS, the FlyDSL path (AITER_FLYDSL_MQA_LOGITS_MXFP4=1), or both side by side",
+    )
+    parser.add_argument(
         "--all-kernels",
         action="store_true",
         help="kernel development: every registered instance x schedule mode, not the API's choice",
     )
     args = parser.parse_args()
     globals()["ALL_KERNELS"] = args.all_kernels
+    globals()["BACKENDS"] = (
+        ("opus", "flydsl") if args.backend == "both" else (args.backend,)
+    )
 
     def ratios(model):
         return [4] if model == "v4" else [1] if model == "v41-cand" else args.ratio
@@ -1260,8 +1301,10 @@ def main():
         df = summarize(
             "mqa_logits_mxfp4 semantics",
             [
-                test_semantics(model, check)
-                for model, check in itertools.product(args.model, args.checks)
+                test_semantics(model, check, path)
+                for model, check, path in itertools.product(
+                    args.model, args.checks, BACKENDS
+                )
             ],
         )
         failed |= bool((~df["result"].str.startswith("PASS")).any())
