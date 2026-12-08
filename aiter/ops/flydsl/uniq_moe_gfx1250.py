@@ -133,7 +133,6 @@ class UniqueCommMoE:
         first = g.rank * self.tokens
         self.q = self.recv_q[first : first + self.tokens]
         self.qs = self.recv_s[first : first + self.tokens]
-        self._replay_chains = []
         for name in ("counts", "starts", "ends", "cursors"):
             setattr(self, name, self._empty((self.experts,), torch.int32))
         self.routes = self._empty((rows, self.route_k), torch.int32)
@@ -354,60 +353,6 @@ class UniqueCommMoE:
         )
         _run_compiled(self.kernels["shared_dispatch"], *arguments)
 
-    def capture_independent_layer(
-        self,
-        x,
-        weights,
-        ids,
-        *,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        input_transform=None,
-        output_transform=None,
-    ):
-        """Capture four ordered stages; native replay submits one actual queue."""
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Stage capture must run outside another graph")
-        w = self._weights(w1, w2, w1_scale, w2_scale)
-        main = torch.cuda.Stream(device=self.device)
-        main.wait_stream(torch.cuda.current_stream(self.device))
-        graphs = [torch.cuda.CUDAGraph() for _ in range(4)]
-        with torch.cuda.graph(graphs[0], stream=main):
-            normalized = x if input_transform is None else input_transform(x)
-            self._quantize(normalized)
-        with torch.cuda.graph(graphs[1], stream=main):
-            self._shared_dispatch_inputs(ids, weights, w)
-        with torch.cuda.graph(graphs[2], stream=main):
-            self._route_inputs()
-            self._gemm(1, w)
-            self._gemm(2, w)
-            self._reduce_and_scatter()
-        with torch.cuda.graph(graphs[3], stream=main):
-            self._final_combine(ids)
-            output = (
-                self.output
-                if output_transform is None
-                else output_transform(x, self.output)
-            )
-        return {
-            "graphs": graphs,
-            "capture_stream": main,
-            "input": x,
-            "normalized": normalized,
-            "output": output,
-            "weights": w,
-            "fused_shared_dispatch": True,
-        }
-
-    def make_independent_replay(self, layers):
-        from aiter.ops.flydsl.uniq_native import NativeFusedReplayChain
-
-        replay = NativeFusedReplayChain(torch.cuda.current_stream(self.device), layers)
-        self._replay_chains.append(replay)
-        return replay
-
     def _reduce_and_scatter(self):
         _run_compiled(
             self.kernels["reduce_scatter"],
@@ -485,9 +430,5 @@ class UniqueCommMoE:
             )
 
     def close(self):
-        # The owner synchronizes outstanding graphs before releasing the op.
-        for replay in self._replay_chains:
-            replay.close()
-        self._replay_chains.clear()
         self._sdma.close()
         self.arena.close()

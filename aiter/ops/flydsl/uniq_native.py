@@ -1,18 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Native queue submission for the validated unique-communication profile."""
+"""Load MORI's ABI-matched Q4 implementation before its Python extension."""
 
 import ctypes
-import hashlib
 import os
-import subprocess
 import sys
-import tempfile
-from pathlib import Path
 
 _cco_owner = None
-_replay_library = None
 
 
 def preload_sdma_cco():
@@ -37,91 +32,3 @@ def preload_sdma_cco():
         return False
     _cco_owner = ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
     return True
-
-
-def _library():
-    global _replay_library
-    if _replay_library is not None:
-        return _replay_library
-    source = Path(__file__).with_name("kernels") / "uniq_comm/overlap_replay.cpp"
-    key = hashlib.sha256(source.read_bytes()).hexdigest()[:20]
-    directory = Path(tempfile.gettempdir()) / f"aiter_uniq_replay_{key}"
-    directory.mkdir(exist_ok=True)
-    output = directory / "overlap_replay.so"
-    if not output.is_file():
-        temporary = directory / f"overlap_replay_{os.getpid()}.so"
-        subprocess.run(
-            [
-                "g++",
-                "-O3",
-                "-std=c++17",
-                "-shared",
-                "-fPIC",
-                "-D__HIP_PLATFORM_AMD__",
-                "-I/opt/rocm/include",
-                str(source),
-                "-L/opt/rocm/lib",
-                "-lamdhip64",
-                "-Wl,-rpath,/opt/rocm/lib",
-                "-o",
-                str(temporary),
-            ],
-            check=True,
-        )
-        temporary.replace(output)
-    lib = ctypes.CDLL(str(output))
-    lib.uniq_fused_chain_create.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    lib.uniq_fused_chain_create.restype = ctypes.c_void_p
-    lib.uniq_fused_chain_replay.argtypes = [ctypes.c_void_p]
-    lib.uniq_fused_chain_replay.restype = ctypes.c_int
-    lib.uniq_fused_chain_destroy.argtypes = [ctypes.c_void_p]
-    lib.uniq_fused_chain_destroy.restype = ctypes.c_int
-    _replay_library = lib
-    return lib
-
-
-class NativeFusedReplayChain:
-    """Submit quant, shared/dispatch, routed work and combine on one real queue."""
-
-    def __init__(self, main, layers):
-        if not layers or any(
-            len(layer["graphs"]) != 4 or not layer.get("fused_shared_dispatch")
-            for layer in layers
-        ):
-            raise ValueError(
-                "Fused replay requires four ordered stage graphs per layer"
-            )
-        self.layers = layers
-        self.library = _library()
-        handles = [
-            graph.raw_cuda_graph_exec() for layer in layers for graph in layer["graphs"]
-        ]
-        self._handles = (ctypes.c_void_p * len(handles))(*handles)
-        self.handle = self.library.uniq_fused_chain_create(
-            ctypes.c_void_p(main.cuda_stream), len(layers), self._handles
-        )
-        if not self.handle:
-            raise RuntimeError(
-                "Fused unique-comm graph submission initialization failed"
-            )
-
-    def replay(self):
-        if not self.handle:
-            raise RuntimeError("The fused replay chain has been closed")
-        status = self.library.uniq_fused_chain_replay(self.handle)
-        if status:
-            raise RuntimeError(f"Fused unique-comm replay failed: {status}")
-
-    def close(self):
-        if self.handle:
-            status = self.library.uniq_fused_chain_destroy(self.handle)
-            self.handle = None
-            if status:
-                raise RuntimeError(
-                    f"Fused unique-comm replay destruction failed: {status}"
-                )
-        self.layers = None
