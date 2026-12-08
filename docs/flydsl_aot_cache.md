@@ -1102,9 +1102,9 @@ as their source; no file in it reads a variable.
 
 `aiter.aot.flydsl.moe` replays the backend's tuned rows
 (`impl__flydsl_gfx942_fp8_blockscale__<mode>`) with per-128x128 FP8 weights,
-`shuffle_weight` (16, 16) with FP32 `[E, N/128, K/128]` scales, the
-`QuantType.per_1x128` recipe `_caller_inputs` gained for them. Before, every
-such row failed the replay.
+`shuffle_weight` (16, 16) with FP32 `[E, N/128, K/128]` scales: the
+`QuantType.per_1x128` recipe of `_caller_inputs`, which the
+`impl__flydsl_gfx942__` block-scale rows use too.
 
 Validated on gfx942 (MI300X, FlyDSL 0.5.5):
 
