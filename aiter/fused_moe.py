@@ -3000,9 +3000,9 @@ def _pt_fp8_flydsl_is_default(
     gfx950 with 256 CUs only, where the pair was measured against CK, and only the
     calls the default sends to the 2-stage path (``run_1stage`` is the default's
     1-stage ASM choice). A tuned row, stage-2 scatter, a local-token
-    count, interleaved gate/up weights, bias, padding and a
-    caller ``block_size_M`` other than the pair's tile keep their route. The
-    pair applies a runtime swiglu_limit itself.
+    count, interleaved gate/up weights, bias and a caller ``block_size_M``
+    other than the pair's tile keep their route. The pair applies a runtime
+    swiglu_limit itself and, as CK, computes padded columns in full.
     """
     if gfx != "gfx950" or cu_num != 256 or has_tuned_row or run_1stage:
         return False
@@ -3016,7 +3016,7 @@ def _pt_fp8_flydsl_is_default(
         and is_shuffled
     ):
         return False
-    if has_bias or hidden_pad or intermediate_pad:
+    if has_bias:
         return False
     if has_stage2_scatter or has_num_local_tokens:
         return False
@@ -4280,18 +4280,20 @@ def get_2stage_cfgs(
             keys, f"the per_Token fp8 untuned default (kn1={kn1}, kn2={kn2})"
         )
         return MOEMetadata(
+            # No pads, as CK: the quant between the stages reads every column
+            # of the stage-1 output, so stage 1 must write the padded ones too.
             functools.partial(
                 _flydsl_stage1_wrapper,
                 kernelName=kn1,
                 activation=activation,
-                inter_dim_pad=intermediate_pad,
-                model_dim_pad=hidden_pad,
+                inter_dim_pad=0,
+                model_dim_pad=0,
             ),
             functools.partial(
                 _flydsl_stage2_wrapper,
                 kernelName=kn2,
-                inter_dim_pad=intermediate_pad,
-                model_dim_pad=hidden_pad,
+                inter_dim_pad=0,
+                model_dim_pad=0,
             ),
             _tile_m,
             0,
