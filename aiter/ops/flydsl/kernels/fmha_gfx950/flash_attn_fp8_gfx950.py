@@ -1350,7 +1350,11 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 raise ValueError(
                     "paged requires block_table, cu_seqlens_q and per-sequence KV lengths"
                 )
-            if seq_len_kv > traits.PAGED_BT_LDS_SIZE * traits.BLOCK_N:
+            # bn64 reads page ids directly, so only the default body's LDS window caps the length.
+            if (
+                not BN64_SCALAR_SOFTMAX
+                and seq_len_kv > traits.PAGED_BT_LDS_SIZE * traits.BLOCK_N
+            ):
                 raise ValueError(
                     "paged KV length exceeds the 2048-page LDS block-table limit"
                 )

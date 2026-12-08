@@ -173,7 +173,7 @@ def flydsl_decline_reason(case, query_lens, kv_lens, scale):
             ("dispatch_mode (window/block_table/skip_reduce)",
              lambda: K._dispatch_mode_ok((-1, -1), bt, False)),
             (f"page_geometry (block_size={page}, max_seqlen_k={mk})",
-             lambda: K._page_geometry_ok(page, mk)),
+             lambda: K._page_geometry_ok(page, mk, q.shape[1] // hkv in K._PACKED_BN64_GROUPS)),
             ("dtypes", lambda: K._dtypes_ok(q, k, v, out, cu, sk, bt)),
             ("descales", lambda: K._descales_ok(qd, kd, vd)),
             (f"geometry (head_size={q.shape[-1]}, Hq={q.shape[1]}, Hkv={hkv}; kernel head_dim={K._HEAD_DIM})",
