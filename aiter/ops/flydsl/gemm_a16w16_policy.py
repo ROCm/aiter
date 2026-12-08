@@ -612,7 +612,7 @@ def get_flydsl_a16w16_configs(
 
         # Atomic and workspace reductions trade launch count for traffic.
         # Validate workspace independently because an unsafe HTI atomic base
-        # can still have a safe FP32 workspace reduction.
+        # can still have a safe workspace reduction.
         workspace_config = {**validation_config, "use_split_k_workspace": True}
         if split_k_workspace_supported(
             m, n, config["split_k"], out_dtype_id, has_bias

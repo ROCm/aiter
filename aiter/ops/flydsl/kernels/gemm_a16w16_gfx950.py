@@ -1701,7 +1701,7 @@ def validate_gemm_a16w16_candidate(m, n, k, kwargs):
         return None
 
     # HTI packed atomics lose partial updates on large grids. Workspace
-    # reduction uses a separate FP32 path and remains safe.
+    # reduction has no atomics: it stores BF16 partials and adds them in FP32.
     if (
         result.use_half_tile_interleaved
         and result.is_split_k
