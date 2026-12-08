@@ -764,6 +764,21 @@ def test_h_layout(hidden, inter, experts, topk, tokens, afmt):
         got["tile across slabs refused"] = _refused(s2, **{**stage2, "config": narrow})
         odd = dataclasses.replace(config.stage2, tile_m=config.stage2.tile_m + 16)
         got["tile of 16 rows more refused"] = _refused(s2, **{**stage2, "config": odd})
+        # the four waves of a tile load the A scales of 64 rows each: buffers of the
+        # tile's rows, so that only the tile is outside the contract
+        for tm in (96, 384):
+            rows = (stage2["texp"].numel() - 1) * tm
+            sized = {
+                **stage2,
+                "config": dataclasses.replace(config.stage2, tile_m=tm),
+                "ridx": _empty(rows, dtype=torch.int32),
+                "h_rows": _empty(rows, stage2["h_rows"].shape[1]),
+                "h_scales": _empty(
+                    rows, *stage2["h_scales"].shape[1:], dtype=torch.int32
+                ),
+                "out": _empty(rows, hidden, dtype=dtypes.bf16),
+            }
+            got[f"stage 2 in {tm}-row tiles refused"] = _refused(s2, **sized)
         # 32-bit buffer offsets: the rows must stay below 4 GiB - 4 KiB
         unpadded = {
             **stage1,
@@ -997,6 +1012,13 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
             _empty(128, hidden, dtype=dtypes.bf16),
             _empty(tokens, topk, dtype=torch.int32),
             _empty(tokens, 2 * topk, dtype=dtypes.fp32)[:, ::2],
+        )
+        got["an output of 4 GiB refused by the combine"] = _raises(
+            ValueError,
+            mk.flydsl_mxfp6_moe_combine,
+            _empty(128, hidden, dtype=dtypes.bf16),
+            _empty(huge, topk, dtype=torch.int32),
+            _empty(huge, topk, dtype=dtypes.fp32),
         )
         fields = dataclasses.astuple(st)
         got["weights not a prepared layer refused"] = _raises(

@@ -205,6 +205,12 @@ def flydsl_mxfp6_moe_combine(
     if K > MAX_GATHER_TOPK:
         raise ValueError(f"top-k {K}: the combine takes at most {MAX_GATHER_TOPK}")
     H = o.shape[1]
+    # moe_gather_reduce writes y with 32-bit buffer offsets
+    if T_ * H * 2 >= 2**32:
+        raise ValueError(
+            f"y [{T_}, {H}]: the bf16 output must stay below 4 GiB, the combine "
+            "addresses it with 32-bit buffer offsets"
+        )
     y = torch.empty(T_, H, dtype=torch.bfloat16, device=o.device)
     # 8-B accesses until the grid has 256 blocks of 16-B ones: small calls need the
     # blocks more than the width
@@ -267,10 +273,11 @@ def _launch_gemm(
     launched; see the stage wrappers."""
     if h_layout not in H_LAYOUTS:
         raise ValueError(f"h_layout {h_layout!r}: use 'tile_step' or 'rows'")
-    if config.tile_m % 32 or config.tile_n % 32:
+    # the four waves of a tile load the A scales of 64 rows each
+    if config.tile_m not in (128, 256) or config.tile_n not in (128, 256):
         raise ValueError(
-            f"tile {config.tile_m}x{config.tile_n}: rows and columns must be "
-            "multiples of 32 (2 x 2 waves of 16x16 fragments)"
+            f"tile {config.tile_m}x{config.tile_n}: rows and columns must be 128 or "
+            "256"
         )
     E, m_tiles = b_frags.shape[0], texp.numel() - 1
     bits = FORMATS[a_fmt][3]
