@@ -1536,7 +1536,8 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                         == reference
                     ), (mtpr, bucket)
                     # A8W4 GEMM1 runs K-half-major from 8192 tokens.
-                    assert config.fused_stage1.khalf_pipe == (bucket >= 8192), (mtpr, bucket)
+                    khalf = config.fused_stage1.khalf_pipe
+                    assert khalf == (bucket >= 8192), (mtpr, bucket)
                     assert config.fused_stage1.plan_spread == prefill
                     assert config.fused_stage2.unit128 == (2 if prefill else 0)
                     assert not config.fused_stage2.ret_merge

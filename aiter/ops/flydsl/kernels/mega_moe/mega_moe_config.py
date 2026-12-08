@@ -2562,7 +2562,9 @@ def _tune_v41_flash_ep8_a8w4_large(
     0.996x (not taken); the 128-row GEMM2 units of mode 1 (unit128 1, against the tune's mode 2) lost 1.015x.
     """
     if bucket >= _V41_FLASH_EP8_A8W4_KHALF_MIN_BUCKET:
-        return replace(config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True))
+        return replace(
+            config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True)
+        )
     if mtpr > 1024 or bucket >= EP8_PREFILL_MIN_BUCKET:
         return config
     config = _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
