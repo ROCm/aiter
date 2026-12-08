@@ -209,8 +209,8 @@ def launch_gemm_a8w8_256x256(
     relocation needs.
     ``pygcn_loop`` (``_pgl``; nb4 256x256 mxfp8_32 ``_aspre`` clusters): the
     steady K loop is the PyGcn ASM kernel's (beat order, register plan, waits,
-    MSB switches, in-place TDM descriptor) inside an LLVM exact region; needs
-    the sandbox LLVM (llvm.amdgcn.exact.region.*)."""
+    MSB switches, in-place TDM descriptor) inside an LLVM exact schedule region;
+    needs the exact-schedule LLVM extension (llvm.amdgcn.exact.schedule.*)."""
 
     assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) in (
         (256, 256, 128, 2, 2, 4),
@@ -2030,11 +2030,11 @@ def launch_gemm_a8w8_256x256(
                         cluster.cluster_barrier()
 
         def _pgl_steady(wave_c):
-            """PyGcn ``softpipe_beat`` x 4 per revolution in an exact region: the
+            """PyGcn ``softpipe_beat`` x 4 per revolution in an exact schedule region: the
             author's waits, barriers and MSB switches in source order, pinned
             registers, and the TDM descriptor advanced in place (K-mux)."""
-            # Needs an LLVM with exact regions (sandbox branch exact-asm).
-            from flydsl.expr.rocdl.exact_schedule import exact_schedule, set_bank
+            # Needs an LLVM with exact-schedule extension.
+            from flydsl.expr.rocdl.experimental.exact_schedule import exact_schedule, set_bank
 
             par = wave_c % 2
             lead, foll = ("b", "a") if const_expr(par == 0) else ("a", "b")
@@ -2330,7 +2330,7 @@ def launch_gemm_a8w8_256x256(
                 if defer == 1:
                     _deferred_slots()
             if n_full > 0:  # (no loop guard inside the region)
-                # Emitted as written (sandbox LLVM exact region). dscnt / tensorcnt
+                # Emitted as written (LLVM exact schedule region). dscnt / tensorcnt
                 # are inherited: the first beat waits for the prologue's fills.
                 # The exit tag keeps MLIR from merging the waves' exit blocks.
                 with exact_schedule(exit_tag=f"pgl wave {wave_c}"):
