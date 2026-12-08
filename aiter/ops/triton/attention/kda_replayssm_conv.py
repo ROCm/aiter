@@ -15,7 +15,13 @@ elements back as ``[hist[1], hist[2], x_0 .. x_{T-1}]`` at the write line. One t
 Optionally (``f_a`` + ``f_b_weight``) the gate projection ``a = f_b_proj(f_a)`` runs in the kernel too, on the matrix
 cores: the CTA's [128, F] weight slice and the step's f_a rows are issued first, staged through row-padded LDS
 (alongside only the record tiles, so the LDS peak does not grow) and contracted with one WMMA chain, rounded to bf16
-as the unfused GEMM output is. That removes ATOM's f_a copy and f_b_proj GEMM from the verify step."""
+as the unfused GEMM output is. That removes ATOM's f_a copy and f_b_proj GEMM from the verify step.
+
+Optionally (``onorm``) the layer's output norm and its o_proj's quant run on the CTA's output rows too: the token loop
+keeps each row's bf16 values in LDS instead of storing them, and an epilogue (a warp a token) applies
+``rmsnorm(o) * w * sigmoid(gate)`` and the per-1x128 FP8 quant with an E8M0 scale -- one group per (token, head) --
+in the operation order of ATOM's o_norm kernel, so the bytes are the unfused pair's. That removes the o_norm launch
+and the bf16 output's round trip."""
 
 import functools
 import os
@@ -24,6 +30,7 @@ import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
+from triton.language import PropagateNan
 
 from aiter.ops.triton._gluon_kernels.gfx1250.attention.kda_replayssm import (
     _kda_cm_out,
@@ -36,6 +43,8 @@ from aiter.ops.triton._gluon_kernels.gfx1250.attention.kda_replayssm import (
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+
+_PROPAGATE_NAN = gl.constexpr(PropagateNan.ALL)  # keep NaN through the FP8 clamp
 
 
 @gluon.jit
@@ -169,6 +178,75 @@ def _gate_mma(t_w, t_a, BT: gl.constexpr, K: gl.constexpr, F: gl.constexpr, WARP
     return s_g.slice(0, BT).load(LT)
 
 @gluon.jit
+def _onorm_rows(LO: gl.constexpr, BT: gl.constexpr):
+    """Token rows, the 4 register slots and the 32 lanes of the o_norm epilogue's [BT, 4, 32] tile."""
+    o_r = gl.arange(0, BT, layout=gl.SliceLayout(1, gl.SliceLayout(2, LO)))
+    o_k = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, LO)))
+    o_l = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(1, LO)))
+    return o_r, o_k[None, :, None] * 32 + o_l[None, None, :]
+
+
+@gluon.jit
+def _onorm_e8m0(s_o, onw, og, oq, os_, bos, T, i_hv, on_eps, stride_og_tok, stride_os_t, stride_os_h,
+                HV: gl.constexpr, V: gl.constexpr, BT: gl.constexpr, WARPS: gl.constexpr, FP8_MAX: gl.constexpr):
+    """The KDA output norm on this CTA's rows: rmsnorm(o) * w * sigmoid(gate), rounded to bf16, then o_proj's
+    per-1x128 FP8 quant with an E8M0 scale -- one group per (token, head). ATOM's ``_rmsnorm_gated_e8m0_kernel``
+    (kimi_k3/rmsnorm_gated_gluon.py) operation for operation: a warp holds a token's row as [4, 32] (element
+    32 k + lane in register k), so the variance sum takes that kernel's order and the bytes are its."""
+    gl.static_assert(V == 128)
+    LO: gl.constexpr = gl.BlockedLayout([1, 4, 1], [1, 1, 32], [WARPS, 1, 1], [2, 1, 0])
+    SHO: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
+    o_r, cols = _onorm_rows(LO, BT)
+    ok = o_r < T
+    tok = (bos + o_r).to(gl.int64)
+    x = s_o.reinterpret(gl.bfloat16, [BT, 4, 32], SHO).load(LO).to(gl.float32)
+    part = gl.sum(x * x, axis=2)
+    k = gl.arange(0, 4, layout=gl.SliceLayout(0, part.type.layout))[None, :]
+    p0 = gl.sum(gl.where(k == 0, part, 0.0), axis=1)
+    p1 = gl.sum(gl.where(k == 1, part, 0.0), axis=1)
+    p2 = gl.sum(gl.where(k == 2, part, 0.0), axis=1)
+    p3 = gl.sum(gl.where(k == 3, part, 0.0), axis=1)
+    rstd = 1.0 / gl.sqrt(((p0 + p2) + (p1 + p3)) / V + on_eps)
+    w = gl.load(onw + cols).to(gl.float32)
+    m = ok[:, None, None] & (cols >= 0)
+    gate = gl.load(og + tok[:, None, None] * stride_og_tok + i_hv * V + cols, mask=m, other=0.0)
+    a = x * rstd[:, None, None] * w
+    sg = 1 / (1 + gl.exp(-gate.to(gl.float32)))
+    p = a * sg + 0.0  # as the +0 addend: a -0 product rounds to +0
+    err = gl.fma(a, sg, -p)
+    bits = p.to(gl.uint32, bitcast=True)
+    tie = ((bits & 0xFFFF) == 0x8000) & (err != 0.0)
+    bits = gl.where(tie, gl.where((err > 0.0) == (p > 0.0), bits + 1, bits - 1), bits)
+    y = bits.to(gl.float32, bitcast=True).to(gl.bfloat16).to(gl.float32)
+    amax = gl.max(gl.max(gl.abs(y), axis=2), axis=1)
+    amax = gl.minimum(gl.maximum(amax, 1e-10), 448.0 * 2.0**119)
+    bits = (amax * (1.0 / FP8_MAX)).to(gl.uint32, bitcast=True)
+    code = (bits >> 23) & 0xFF
+    code += ((code < 0xFF) & ((bits & 0x7FFFFF) != 0)).to(gl.uint32)
+    y = y * ((254 - code) << 23).to(gl.float32, bitcast=True)[:, None, None]
+    y = gl.maximum(y, -FP8_MAX, propagate_nan=_PROPAGATE_NAN)
+    y = gl.minimum(y, FP8_MAX, propagate_nan=_PROPAGATE_NAN)
+    gl.store(oq + tok[:, None, None] * (HV * V) + i_hv * V + cols, y.to(oq.dtype.element_ty), mask=m)
+    gl.store(os_ + tok * stride_os_t + i_hv * stride_os_h, code.to(gl.uint8), mask=ok)
+
+
+@gluon.jit
+def _onorm_zero(oq, os_, bos, T, i_hv, stride_os_t, stride_os_h, HV: gl.constexpr, V: gl.constexpr,
+                BT: gl.constexpr, WARPS: gl.constexpr):
+    """A padded request's rows (no state slot) as zeros with a unit scale, so its o_proj rows are zero."""
+    LO: gl.constexpr = gl.BlockedLayout([1, 4, 1], [1, 1, 32], [WARPS, 1, 1], [2, 1, 0])
+    o_r, cols = _onorm_rows(LO, BT)
+    for t0 in range(0, T, BT):
+        ok = (t0 + o_r) < T
+        tok = (bos + t0 + o_r).to(gl.int64)
+        zero = gl.zeros([BT, 4, 32], gl.float32, LO)
+        gl.store(oq + tok[:, None, None] * (HV * V) + i_hv * V + cols, zero.to(oq.dtype.element_ty),
+                 mask=ok[:, None, None] & (cols >= 0))
+        gl.store(os_ + tok * stride_os_t + i_hv * stride_os_h, gl.full([BT], 127, gl.uint8, o_r.type.layout),
+                 mask=ok)
+
+
+@gluon.jit
 def _replayssm_kda_conv_fwd_cta_kernel(
     x, cs, cw, cs_idx, cs_idx_in, n_acc,
     a, b, A_log, dt_bias, o, ckpt, buf_k, buf_u, buf_g, write_pos, slot_idx, cu_seqlens, fa, wfb,
@@ -183,6 +261,8 @@ def _replayssm_kda_conv_fwd_cta_kernel(
     stride_cs_pos: gl.constexpr, stride_csi: gl.constexpr, stride_csi_in: gl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: gl.constexpr, USE_LOWER_BOUND: gl.constexpr,
     TPW_K: gl.constexpr, WARPS: gl.constexpr, HAS_FB: gl.constexpr, F: gl.constexpr, stride_fa_tok: gl.constexpr,
+    onw=None, og=None, oq=None, os_=None, on_eps=0.0, stride_og_tok=0, stride_os_t=0, stride_os_h=0,
+    FUSE_ONORM: gl.constexpr = False, FP8_MAX: gl.constexpr = 448.0,
 ):
     TPW_V: gl.constexpr = 32 // TPW_K
     RPT: gl.constexpr = V // (TPW_V * WARPS)
@@ -219,6 +299,8 @@ def _replayssm_kda_conv_fwd_cta_kernel(
     if T == 0:
         return
     if slot < 0:
+        if FUSE_ONORM:
+            _onorm_zero(oq, os_, bos, T, i_hv, stride_os_t, stride_os_h, HV, V, BT, WARPS)
         return
     conv_ok = si >= 0
     o_sp = gl.arange(0, 32 * WARPS, layout=gl.BlockedLayout([1], [32], [WARPS], [0]))
@@ -329,10 +411,20 @@ def _replayssm_kda_conv_fwd_cta_kernel(
         gl.store(p_ckpt_hv, _kda_cm_out(_kda_join8(S0, S1, S2, S3, S4, S5, S6, S7, L3), L4).to(
             ckpt.dtype.element_ty))
     # ---- 2. this step's tokens, BT at a time ------------------------------------------------------
+    if FUSE_ONORM:
+        # the bf16 rows the o store would have written, for the o_norm epilogue below
+        s_o = gl.allocate_shared_memory(gl.bfloat16, [BT, V], SH)
+    else:
+        s_o = None
     S0, S1, S2, S3, S4, S5, S6, S7 = _kda_tok_loop(
         S0, S1, S2, S3, S4, S5, S6, S7, s_eg, s_kn, s_qn, s_v, s_beta, o, buf_u, bos, 0, gl.minimum(T, BT), slot,
         base, i_hv, o_v, o_k0, m_k0, m_b1, o_vo, m_o, stride_bufu_slot, stride_bufu_pos, stride_bufu_hv, HV, V, BT,
-        KB, NB, LK, LV, LK2, SH1, SH2)
+        KB, NB, LK, LV, LK2, SH1, SH2, s_o=s_o, RPT=RPT, O_LDS=FUSE_ONORM)
+    if FUSE_ONORM:
+        # ---- 3. o_norm + o_proj's quant on the rows in LDS ---------------------------------------
+        gl.barrier()
+        _onorm_e8m0(s_o, onw, og, oq, os_, bos, T, i_hv, on_eps, stride_og_tok, stride_os_t, stride_os_h, HV, V,
+                    BT, WARPS, FP8_MAX)
 
 
 @functools.lru_cache(maxsize=8)
@@ -344,14 +436,21 @@ def _config(arch, cu_num):
 def replayssm_kda_conv_gluon(
     x, conv_state, conv_weight, conv_state_indices, num_accepted_tokens, a, b, A_log, dt_bias, ckpt, buf_k, buf_u,
     buf_g, write_pos, slot_idx, cu_seqlens, max_query_len, num_heads, conv_state_indices_in=None, o=None,
-    scale=None, use_qk_l2norm_in_kernel=False, lower_bound=None, f_a=None, f_b_weight=None,
+    scale=None, use_qk_l2norm_in_kernel=False, lower_bound=None, f_a=None, f_b_weight=None, onorm=None,
 ):
     """Same call as ``aiter.ops.kda_replayssm.kda_replayssm_decode_conv`` (H == HV == num_heads, K = V = 128): the
     width-4 speculative conv + SiLU of x ``[T, 3 * H * 128]`` (read at ``conv_state_indices_in`` /
     ``num_accepted_tokens - 1``, rewritten at ``conv_state_indices``) fused with the ReplaySSM KDA step. Returns
     ``[T, HV, 128]`` (``o`` if given). With ``f_a`` ``[T, F]`` (rows dense, e.g. a column view of the in-proj output)
     and ``f_b_weight`` ``[H * 128, F]`` (bf16, contiguous) the gate ``a = f_b_proj(f_a)`` is computed in-kernel and ``a`` may
-    be None."""
+    be None.
+
+    ``onorm`` = ``(weight, gate, eps, out, out_scale, col_major)`` folds the KDA output norm and its consumer's quant
+    in (``onorm_supported``): each (token, head) row of the output becomes ``rmsnorm(o) * weight * sigmoid(gate)``
+    rounded to bf16 (``weight`` fp32 ``[128]``; ``gate`` ``[T, H * 128]`` bf16, unit column stride), quantized to
+    ``out`` (``[T, H * 128]`` fp8) with one E8M0 scale per row in ``out_scale`` (uint8, ``[H, T]`` with
+    ``col_major``, else ``[T, H]``) -- the bytes of ATOM's gated-norm + per-1x128 E8M0 quant of the bf16 output,
+    which is then not written. A padded request (no state slot) gets zero rows with a unit scale."""
     arch = get_arch()
     if arch not in ("gfx1250", "gfx1250-strict"):
         raise NotImplementedError("gfx1250 only")
@@ -400,6 +499,17 @@ def replayssm_kda_conv_gluon(
         return out
     cfg = _config(arch, torch.cuda.get_device_properties(x.device).multi_processor_count)
     BT = triton.next_power_of_2(max_query_len)
+    onorm_kwargs = {}
+    if onorm is not None:
+        on_w, on_gate, on_eps, on_out, on_scale, col_major = onorm
+        if not onorm_supported(out, on_w, on_gate, on_out, on_scale, col_major, BT, cfg["num_warps"]):
+            raise ValueError("onorm: see onorm_supported for the tensors the fused output norm takes")
+        onorm_kwargs = {
+            "onw": on_w, "og": on_gate, "oq": on_out, "os_": on_scale, "on_eps": float(on_eps),
+            "stride_og_tok": on_gate.stride(0), "stride_os_t": 1 if col_major else HV,
+            "stride_os_h": out.shape[0] if col_major else 1, "FUSE_ONORM": True,
+            "FP8_MAX": float(torch.finfo(on_out.dtype).max),
+        }
     _replayssm_kda_conv_fwd_cta_kernel[(n * HV,)](
         x, conv_state, conv_weight, conv_state_indices, conv_state_indices_in, num_accepted_tokens,
         a, b3, A_log, dt_bias, out4, ckpt, buf_k, buf_u, buf_g, write_pos, slot_idx, cu_seqlens,
@@ -417,8 +527,28 @@ def replayssm_kda_conv_gluon(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel, USE_LOWER_BOUND=lower_bound is not None,
         TPW_K=cfg["TPW_K"], WARPS=cfg["num_warps"], HAS_FB=has_fb, F=F, stride_fa_tok=stride_fa,
         num_warps=cfg["num_warps"], waves_per_eu=int(os.environ.get("KDA_CONV_GLUON_WPE", cfg["waves_per_eu"])),
+        **onorm_kwargs,
     )
     return out
+
+
+def onorm_supported(o, weight, gate, out, out_scale, col_major, BT=8, warps=8):
+    """Whether ``replayssm_kda_conv_gluon(onorm=...)`` takes these tensors (see there). Never raises."""
+    try:
+        T, HV, V = o.shape
+        return (
+            V == 128 and o.dtype == torch.bfloat16 and 1 <= BT <= 8 and warps == 8
+            and weight.dtype == torch.float32 and tuple(weight.shape) == (V,) and weight.is_contiguous()
+            and gate.dtype == torch.bfloat16 and gate.dim() == 2 and tuple(gate.shape) == (T, HV * V)
+            and gate.stride(-1) == 1
+            and out.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz) and tuple(out.shape) == (T, HV * V)
+            and out.is_contiguous()
+            and out_scale.dtype == torch.uint8 and out_scale.is_contiguous()
+            and tuple(out_scale.shape) == ((HV, T) if col_major else (T, HV))
+        )
+    except Exception:  # noqa: BLE001 -- a support probe
+        return False
+
 
 def replayssm_kda_conv_gluon_supported(x, conv_state, conv_weight, a, b, ckpt, buf_k, buf_u, buf_g, max_query_len, o):
     """Whether :func:`replayssm_kda_conv_gluon` covers the call (gate ``a`` precomputed). Never raises: False sends the
