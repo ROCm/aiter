@@ -571,21 +571,104 @@ def _topk_decode_kernel(
                             & (gl.sum(gl.maximum(cgt - seg, 0), axis=0) <= OVF)
                         )
                         n_src = gl.where(big, GT, L)
-                        lo = gl.where(big, T + 1, T * 0)
-                        hi = ~(lo * 0)
-                        need = K + 0 * L
-                        neq = need * 0 + _INT_MAX
-                        done = need * 0
-                        for lvl in gl.static_range((32 + LOG_NB - 1) // LOG_NB):
-                            if done == 0:
-                                e = (
-                                    ((hi - lo) >> 1)
-                                    .to(gl.int32)
-                                    .to(gl.float32)
-                                    .to(gl.int32, bitcast=True)
-                                    >> 23
-                                ) - 125
-                                s = gl.maximum(e - LOG_NB, 0)
+                        # too few candidates: one row pass keeps the keys above a sample threshold for 4 K
+                        # (a second, full select only if that misses too)
+                        T2 = T * 0
+                        if (GT + EQ < K) & (GT < K):
+                            T2 = _sample_threshold(row, L, 4 * K, S, hist, sm)
+                        retry = L * 0 + 1
+                        nl = L * 0
+                        lo = T * 0
+                        for attempt in gl.static_range(2):
+                            if retry != 0:
+                                lo = gl.where(big, T + 1, T * 0)
+                                hi = ~(lo * 0)
+                                need = K + 0 * L
+                                done = need * 0
+                                if (attempt == 0) & (GT + EQ < K) & (GT < K):
+                                    lo = T2
+                                    done = need * 0 + 1
+                                for lvl in gl.static_range((32 + LOG_NB - 1) // LOG_NB):
+                                    if done == 0:
+                                        e = (
+                                            ((hi - lo) >> 1)
+                                            .to(gl.int32)
+                                            .to(gl.float32)
+                                            .to(gl.int32, bitcast=True)
+                                            >> 23
+                                        ) - 125
+                                        s = gl.maximum(e - LOG_NB, 0)
+                                        xt, it, vt = _tile(
+                                            big,
+                                            ti,
+                                            n_src,
+                                            row,
+                                            cand_ptr + cbase,
+                                            tp,
+                                            tb,
+                                            seg,
+                                            CAP,
+                                            OVF,
+                                            GMAX,
+                                        )
+                                        for t0 in range(0, n_src, CAP):
+                                            xn, itn, vn = _tile(
+                                                big,
+                                                t0 + CAP + ti,
+                                                n_src,
+                                                row,
+                                                cand_ptr + cbase,
+                                                tp,
+                                                tb,
+                                                seg,
+                                                CAP,
+                                                OVF,
+                                                GMAX,
+                                            )
+                                            kt = _key(xt)
+                                            mt = vt & (kt >= lo) & (kt <= hi)
+                                            d = ((kt - lo) >> s).to(gl.int32)
+                                            BC: gl.constexpr = gl.BlockedLayout(
+                                                [1, CAP // ROWS],
+                                                [32, 1],
+                                                [W, 1],
+                                                [1, 0],
+                                            )
+                                            d2 = gl.convert_layout(
+                                                gl.reshape(d, [ROWS, CAP // ROWS]),
+                                                BC,
+                                                assert_trivial=True,
+                                            )
+                                            m2 = gl.convert_layout(
+                                                gl.reshape(mt, [ROWS, CAP // ROWS]),
+                                                BC,
+                                                assert_trivial=True,
+                                            )
+                                            c2 = gl.arange(
+                                                0,
+                                                CAP // ROWS,
+                                                layout=gl.SliceLayout(0, BC),
+                                            )[None, :]
+                                            _hist_add(
+                                                hist, d2, m2, (c2 == 0) & (d2 >= -1)
+                                            )
+                                            xt, it, vt = xn, itn, vn
+                                        b, above, cnt = _pick(
+                                            sm[0], need, sm[1], sm[2], W
+                                        )
+                                        need = need - above
+                                        lo = lo + (b.to(gl.uint32) << s)
+                                        top = lo + ((1 << s) - 1).to(gl.uint32)
+                                        hi = gl.minimum(
+                                            hi, gl.where(top < lo, ~(lo * 0), top)
+                                        )
+                                        if K - need + cnt < CAP - 1:
+                                            done = need * 0 + 1
+
+                                # entries >= lo (or above lo, and lo's first need) to LDS in index order, then select
+                                neq = gl.where(done == 0, need, _INT_MAX)
+                                nl = L * 0
+                                eqc = L * 0
                                 xt, it, vt = _tile(
                                     big,
                                     ti,
@@ -614,83 +697,34 @@ def _topk_decode_kernel(
                                         GMAX,
                                     )
                                     kt = _key(xt)
-                                    mt = vt & (kt >= lo) & (kt <= hi)
-                                    d = ((kt - lo) >> s).to(gl.int32)
-                                    BC: gl.constexpr = gl.BlockedLayout(
-                                        [1, CAP // ROWS], [32, 1], [W, 1], [1, 0]
+                                    gt2 = (vt & (kt > lo)).to(gl.int32)
+                                    eq2 = (vt & (kt == lo)).to(gl.int32)
+                                    c2 = gt2 | (eq2 << 16)
+                                    ex = gl.associative_scan(c2, 0, _sum_combine) - c2
+                                    eqb = eqc + (ex >> 16)
+                                    ct = ((gt2 != 0) | ((eq2 != 0) & (eqb < neq))).to(
+                                        gl.int32
                                     )
-                                    d2 = gl.convert_layout(
-                                        gl.reshape(d, [ROWS, CAP // ROWS]),
-                                        BC,
-                                        assert_trivial=True,
+                                    pt = (
+                                        nl
+                                        + gl.associative_scan(ct, 0, _sum_combine)
+                                        - ct
                                     )
-                                    m2 = gl.convert_layout(
-                                        gl.reshape(mt, [ROWS, CAP // ROWS]),
-                                        BC,
-                                        assert_trivial=True,
+                                    ent = xt.to(gl.uint32, bitcast=True).to(
+                                        gl.int64
+                                    ) | (it.to(gl.int64) << 32)
+                                    lst.scatter(
+                                        ent,
+                                        gl.where(
+                                            (ct != 0) & (pt < CAP - 1), pt, CAP - 1
+                                        ),
+                                        0,
                                     )
-                                    c2 = gl.arange(
-                                        0, CAP // ROWS, layout=gl.SliceLayout(0, BC)
-                                    )[None, :]
-                                    _hist_add(hist, d2, m2, (c2 == 0) & (d2 >= -1))
+                                    nl += gl.sum(ct, axis=0)
+                                    eqc += gl.sum(eq2, axis=0)
                                     xt, it, vt = xn, itn, vn
-                                b, above, cnt = _pick(sm[0], need, sm[1], sm[2], W)
-                                need = need - above
-                                lo = lo + (b.to(gl.uint32) << s)
-                                top = lo + ((1 << s) - 1).to(gl.uint32)
-                                hi = gl.minimum(hi, gl.where(top < lo, ~(lo * 0), top))
-                                if K - need + cnt < CAP - 1:
-                                    done = need * 0 + 1
-                        # entries >= lo (or above lo, and lo's first need) to LDS in index order, then select
-                        neq = gl.where(done == 0, need, _INT_MAX)
-                        nl = L * 0
-                        eqc = L * 0
-                        xt, it, vt = _tile(
-                            big,
-                            ti,
-                            n_src,
-                            row,
-                            cand_ptr + cbase,
-                            tp,
-                            tb,
-                            seg,
-                            CAP,
-                            OVF,
-                            GMAX,
-                        )
-                        for t0 in range(0, n_src, CAP):
-                            xn, itn, vn = _tile(
-                                big,
-                                t0 + CAP + ti,
-                                n_src,
-                                row,
-                                cand_ptr + cbase,
-                                tp,
-                                tb,
-                                seg,
-                                CAP,
-                                OVF,
-                                GMAX,
-                            )
-                            kt = _key(xt)
-                            gt2 = (vt & (kt > lo)).to(gl.int32)
-                            eq2 = (vt & (kt == lo)).to(gl.int32)
-                            c2 = gt2 | (eq2 << 16)
-                            ex = gl.associative_scan(c2, 0, _sum_combine) - c2
-                            eqb = eqc + (ex >> 16)
-                            ct = ((gt2 != 0) | ((eq2 != 0) & (eqb < neq))).to(gl.int32)
-                            pt = nl + gl.associative_scan(ct, 0, _sum_combine) - ct
-                            ent = xt.to(gl.uint32, bitcast=True).to(gl.int64) | (
-                                it.to(gl.int64) << 32
-                            )
-                            lst.scatter(
-                                ent,
-                                gl.where((ct != 0) & (pt < CAP - 1), pt, CAP - 1),
-                                0,
-                            )
-                            nl += gl.sum(ct, axis=0)
-                            eqc += gl.sum(eq2, axis=0)
-                            xt, it, vt = xn, itn, vn
+
+                                retry = ((nl < K) | (nl >= CAP - 1)).to(gl.int32)
                         _select_list(
                             lst,
                             gl.minimum(nl, CAP - 1),
