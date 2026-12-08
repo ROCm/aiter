@@ -90,15 +90,16 @@ def fp8_paged_mqa_logits(
                  block_size=64 takes the `shuffle_weight(layout=(16, 16))`
                  preshuffled one.
     weights      [batch*next_n, 32] f32
-    context_lens [batch] i32, or [batch, next_n] i32 with one length per query row
+    context_lens [batch] i32 ([batch, 1] is the same), or [batch, next_n] i32 with
+                 one length per query row
     block_tables [batch, max_blocks_per_seq] i32
 
-    The zero-valued tunables (ChunkK, SplitKV, num_warps, RowsPerBlock) mean "use
-    the host heuristic". Writes into `out` when given (and returns it), otherwise
-    allocates [batch*next_n, max_model_len] f32. Only the causal window is
-    written: p <= context_lens[b] - next_n + n for [batch] lengths, p <
-    context_lens[b, n] for [batch, next_n] ones. The -inf outside it is the
-    caller's, exactly as for `deepgemm_fp8_paged_mqa_logits`.
+    Every input must be contiguous. The zero-valued tunables (ChunkK, SplitKV,
+    num_warps, RowsPerBlock) mean "use the host heuristic". Writes into `out` when
+    given (and returns it), otherwise allocates [batch*next_n, max_model_len] f32.
+    Only the causal window is written: p <= context_lens[b] - next_n + n for
+    [batch] lengths, p < context_lens[b, n] for [batch, next_n] ones. The -inf
+    outside it is the caller's, exactly as for `deepgemm_fp8_paged_mqa_logits`.
     """
     gfx = get_gfx_runtime()
     if gfx not in SUPPORTED_GFX:
@@ -112,18 +113,20 @@ def fp8_paged_mqa_logits(
             dtype=torch.float32,
             device=q_fp8.device,
         )
-    _fp8_paged_mqa_logits(
-        out,
-        q_fp8,
-        kv_cache_fp8,
-        weights,
-        context_lens,
-        block_tables,
-        max_model_len,
-        ChunkK,
-        SplitKV,
-        num_warps,
-        TotalCuCount,
-        RowsPerBlock,
-    )
+    # The binding launches on the current device's stream: make that q_fp8's device.
+    with torch.cuda.device(q_fp8.device):
+        _fp8_paged_mqa_logits(
+            out,
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len,
+            ChunkK,
+            SplitKV,
+            num_warps,
+            TotalCuCount,
+            RowsPerBlock,
+        )
     return out
