@@ -252,9 +252,11 @@ SUITE_OPS = {
                 "64 query heads (DP attention), head dim 512, one KV head. "
                 "KV pool = compressed history (1K..64K tokens at ratio 2 or 1, "
                 "512..65536 rows); each token reads its top-512 plus a 128-token "
-                "window."
+                "window. DSpark draft table: 5 rows a sequence (batch = seqs x 5, "
+                "seqs 1..256), each reading its sequence's last 128 target rows "
+                "from a 133-row ring a sequence plus the 5 block rows."
             ),
-            "dtype": "bf16 (opus, triton); v41_fp4 (asm)",
+            "dtype": "bf16 (opus, triton); v41_fp4 (asm); draft bf16 (opus)",
             "ut": "op_tests/test_mla_sparse_prefill.py",
         },
         {

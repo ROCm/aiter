@@ -46,7 +46,7 @@ Run from the aiter repo root so `op_tests/` siblings import cleanly:
     python op_tests/bench_gfx1250_combo.py --dsv41                # all DSv4.1 ops
     python op_tests/bench_gfx1250_combo.py --dsv41 --ops moe      # grouped MoE FC1/FC2 (96 experts, a4w4)
     python op_tests/bench_gfx1250_combo.py --dsv41 --ops mega_moe # Mega MoE, default and recipe env, 4 GPUs
-    python op_tests/bench_gfx1250_combo.py --dsv41 --ops mla_v4_decode   # sparse MLA, H64 bf16 + v41_fp4
+    python op_tests/bench_gfx1250_combo.py --dsv41 --ops mla_v4_decode   # sparse MLA, H64 bf16 + v41_fp4, DSpark draft
     python op_tests/bench_gfx1250_combo.py --dsv41 --ops mla_v4_prefill  # same, prefill
     python op_tests/bench_gfx1250_combo.py --dsv41 --ops score_qk_fp4  # MXFP4 paged MQA logits (OPUS):
                                                                   # ratio-2 full layers + candidate layers
@@ -99,6 +99,8 @@ same thing to every op:
     --dsv41         the same plus 384/768/1536 (decode at max-num-seqs
     mla_v4_*        64/128/256, 6 tokens a sequence); decode stops at 2048.
                     KV pools 512..65536 rows. See _DSV41_TOKENS, _DSV41_MLA_POOLS.
+                    The DSpark draft decode case takes sequences 1..256 x 5
+                    rows instead; see _DSV41_DRAFT_SEQS.
     --dsv41 GEMMs   the same tiers plus 576/672, the decode graphs of the PD
                     c2560 trace; the LM heads take sequences 1..256 instead
                     and ignore the variable. See _DSV41_GEMM_TOKENS,
@@ -980,6 +982,16 @@ _MLA_V4_EP_KV_GROUPS = (
     ("HCA", (136, 138, 140, 142, 144), (0,)),
 )
 _MLA_V4_SWA_WINDOW = 128
+# DSpark's three draft layers (ATOM 950cbf58: deepseek_v41 DraftAttention ->
+# draft_attention -> sparse_attn_v4_paged_2src -> pa_sparse_prefill_opus, bf16
+# on gfx1250). Each sequence runs a block of 5 rows (dspark_block_size); every
+# row reads the last 128 target rows (sliding_window) of the sequence's
+# gathered ring, 128 + 5 speculative slots, plus all 5 block rows. No
+# compressed history and no top-k. Sequences: the suite's 64/128/256 and the
+# PD c2560 decode trace's 96/112 a rank.
+_DSV41_DRAFT_SEQS = (1, 16, 32, 64, 96, 112, 128, 256)
+_DSV41_DRAFT_WIDTH = 5
+_DSV41_DRAFT_RING = _MLA_V4_SWA_WINDOW + _DSV41_DRAFT_WIDTH
 
 _MLA_V4_COMPARE_KEEP = [
     "scenario",
@@ -2621,6 +2633,7 @@ def run_mla_v4_decode(args):
         backends,
         name,
         batches=(_MLA_V4_EP_BATCH,),
+        window=_MLA_V4_SWA_WINDOW,
     ):
         _run_child(
             name,
@@ -2638,7 +2651,7 @@ def run_mla_v4_decode(args):
                 "--topk",
                 *map(str, topks),
                 "--window",
-                str(_MLA_V4_SWA_WINDOW),
+                str(window),
                 "--prec",
                 *precs,
                 "--backend",
@@ -2671,6 +2684,22 @@ def run_mla_v4_decode(args):
                 backends,
                 f"mla_v4 decode (V4.1, H64, {prec}, top-512 + window 128)",
                 batches=_DSV41_DECODE_TOKENS,
+            )
+        # The ring pool scales with the batch, so one child per batch; the
+        # report merges tables that share a name. The extend CSR is each row's
+        # last 5 rows rather than its own block: the same 5 keys a row.
+        for seqs in _DSV41_DRAFT_SEQS:
+            run_ep_case(
+                "V4.1 draft",
+                (seqs * _DSV41_DRAFT_RING,),
+                (str(_MLA_V4_SWA_WINDOW),),
+                _MLA_V41_ASM_HEADS,
+                ("bf16",),
+                ("opus",),
+                "mla_v4 decode (V4.1 DSpark draft, H64, bf16 opus, "
+                "window 128 + block 5, batch = seqs x 5)",
+                batches=(seqs * _DSV41_DRAFT_WIDTH,),
+                window=_DSV41_DRAFT_WIDTH,
             )
         return
 

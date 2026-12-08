@@ -70,6 +70,9 @@ To add a model suite, see the `add-bench-suite` skill.
   route, IOD-local weights). It needs four GPUs, and mori main: with the 1111
   image's mori (47df0dad) the default (stage 1 unfused) rows hang.
 - MLA decode / prefill run bf16 (opus, triton) and v41_fp4 (asm) at 64 heads.
+  Decode adds the DSpark draft layers' bf16 opus call: 5 rows a sequence, each
+  over its sequence's 128-row window plus the 5 block rows; `batch` is
+  sequences x 5.
 - The GEMM ops call the entry points ATOM calls, so the tuned tables pick the
   kernels a server runs: `a8w8_blockscale` is every MXFP8 linear (32x32 e8m0
   weight scales) through the UT's bpreshuffle call, `a8w8_bmm` the attention's
