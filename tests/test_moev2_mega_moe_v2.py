@@ -670,6 +670,29 @@ def test_template_builds_no_large_input_route_on_a_small_input_only_layout(
     assert "route=small_m:256" in template.resolve(1, False).description
 
 
+@pytest.mark.parametrize("world", [8, 4])
+def test_template_builds_no_small_input_route_on_a_large_input_only_layout(
+    device, world
+):
+    """Muse Spark A4W4 (EP8 and EP4) has the fused large-input kernel only, which takes
+    every call of a routed instance."""
+    template = path.MegaMoEV2Template(
+        _meta_weights(256 // world, model=4096, inter=4096),
+        world_size=world,
+        model_dim=4096,
+        inter_dim=4096,
+        experts=256,
+        topk=8,
+        max_tokens_per_rank=2048,
+        quant="a4w4",
+        routed=True,
+    )
+    plan = template.bundle_plan()
+    assert plan.small_m_mtprs == () and plan.large_m
+    for tokens in (1, 512, 2048):
+        assert "route=large_m:2048" in template.resolve(tokens, False).description
+
+
 @pytest.mark.parametrize(
     "kw, match",
     [
