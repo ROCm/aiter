@@ -23,15 +23,17 @@
 namespace aiter {
 
 // Writes into `out` ([batch*next_n, max_model_len] f32, contiguous). Only the causal
-// window p <= context_lens[b] - next_n + n is written ([batch] lengths), or
-// p < context_lens[b][n] ([batch, next_n] lengths, one per query row); the -inf
+// window p <= context_lens[b] - next_n + n is written ([batch] lengths, or [batch, 1]),
+// or p < context_lens[b][n] ([batch, next_n] lengths, one per query row); the -inf
 // outside it is the caller's, exactly as for deepgemm_fp8_paged_mqa_logits.
+// Every input must be contiguous.
 void fp8_paged_mqa_logits(aiter_tensor_t& out,                // [batch*next_n, max_model_len] f32
                           const aiter_tensor_t& q_fp8,        // [batch, next_n, 32, 128] fp8
                           const aiter_tensor_t& kv_cache_fp8, // [blocks, bsz, 1, index_dim];
                                                               // bsz=1 plain, bsz=64 preshuffled
                           const aiter_tensor_t& weights,      // [batch*next_n, 32] f32
-                          const aiter_tensor_t& context_lens, // [batch] or [batch, next_n] i32
+                          const aiter_tensor_t& context_lens, // [batch], [batch, 1] or
+                                                              // [batch, next_n] i32
                           const aiter_tensor_t& block_tables, // [batch, max_blocks] i32
                           int64_t max_model_len,
                           int64_t ChunkK,

@@ -85,12 +85,27 @@ __device__ __forceinline__ float swap32_hi(float x) {
 // not keep the line for reuse, which suits a key stream read exactly once per request (one
 // row group). With several row groups every group streams the same keys, and the later
 // groups' reads should hit the cache, so they keep ordinary loads.
-template <bool NT, typename T>
-__device__ __forceinline__ T load_kv(const fp8* p) {
-    if constexpr (NT)
-        return __builtin_nontemporal_load(reinterpret_cast<const T*>(p));
+// ALIGNED: p is aligned to sizeof(T). The block-size-1 cache packs a page in 132 bytes, so
+// most pages' K there is only 4-byte aligned: that path loads through a 4-byte-aligned type
+// (the same dwordx4 load, without an alignment the address does not have).
+template <bool NT, typename T, bool ALIGNED = true>
+__device__ __forceinline__ T load_kv(const fp8* p)
+{
+    typedef T T_align4 __attribute__((aligned(4)));
+    if constexpr(ALIGNED)
+    {
+        if constexpr(NT)
+            return __builtin_nontemporal_load(reinterpret_cast<const T*>(p));
+        else
+            return *reinterpret_cast<const T*>(p);
+    }
     else
-        return *reinterpret_cast<const T*>(p);
+    {
+        if constexpr(NT)
+            return __builtin_nontemporal_load(reinterpret_cast<const T_align4*>(p));
+        else
+            return *reinterpret_cast<const T_align4*>(p);
+    }
 }
 
 // K staged in LDS by DMA (the R >= 3 ring in the kernel). One wave's 32-token K tile as the DMA
@@ -231,7 +246,7 @@ __launch_bounds__(NUM_WARPS* WAVE_SIZE,
             return base + (int64_t)off * HEAD_SIZE + d_hi * 16;
     };
     auto kv16 = [&](int blk, int token, int d_hi) -> f8x16 {
-        return load_kv<K_NT, f8x16>(kv_cache_ptr + kv_off(blk, token, d_hi));
+        return load_kv<K_NT, f8x16, PRESHUFFLE>(kv_cache_ptr + kv_off(blk, token, d_hi));
     };
     auto scale_addr = [&](int blk, int token) -> int64_t {
         const int off = token % KV_BLOCK_SIZE;
@@ -380,7 +395,8 @@ __launch_bounds__(NUM_WARPS* WAVE_SIZE,
             const int token = split_start + tt * TILE_N + nA;
             #pragma unroll
             for (int i = 0; i < 4; ++i)   // 16-dim runs dhalf, 2+dhalf, 4+dhalf, 6+dhalf
-                k[i] = load_kv<K_NT, u32x4>(kv_cache_ptr + kv_off(blk, token, 2 * i + dhalf));
+                k[i] = load_kv<K_NT, u32x4, PRESHUFFLE>(kv_cache_ptr +
+                                                        kv_off(blk, token, 2 * i + dhalf));
         };
         auto pack_u = [&](u32x4 lo, u32x4 hi) -> f8x32 {
             f8x32 v; *reinterpret_cast<u32x4*>(&v) = lo; *(reinterpret_cast<u32x4*>(&v) + 1) = hi; return v;
@@ -809,7 +825,7 @@ void fp8_paged_mqa_logits(
     const aiter_tensor_t& q_fp8,        // [batch, next_n, 32, 128]
     const aiter_tensor_t& kv_cache_fp8, // [num_blocks, block_size, 1, index_dim]
     const aiter_tensor_t& weights,      // [batch*next_n, 32]
-    const aiter_tensor_t& context_lens, // [batch], or [batch, next_n] per query row
+    const aiter_tensor_t& context_lens, // [batch] or [batch, 1], or [batch, next_n] per query row
     const aiter_tensor_t& block_tables, // [batch, max_blocks_per_seq]
     int64_t max_model_len,
     int64_t ChunkK,
@@ -833,15 +849,40 @@ void fp8_paged_mqa_logits(
     const int max_blocks_per_seq = block_tables.size(1);
     const int total_cu_i         = static_cast<int>(TotalCuCount);
 
+    AITER_CHECK(batch_size > 0 && next_n > 0, "batch and next_n must be positive");
     AITER_CHECK(n_heads == NUM_HEADS && head_dim == HEAD_SIZE,
                 "Only n_heads=32, head_dim=128 supported");
-    AITER_CHECK(kv_cache_fp8.is_contiguous(),
-                "kv_cache_fp8 must be contiguous for paged MQA logits");
-    const bool row_lens = context_lens.dim() == 2;
+    // The kernel reads every input as a dense array and takes no strides.
+    AITER_CHECK(q_fp8.dtype() == AITER_DTYPE_fp8 && q_fp8.is_contiguous(),
+                "q_fp8 must be a contiguous fp8 [batch, next_n, 32, 128] tensor");
+    AITER_CHECK(
+        (kv_cache_fp8.dtype() == AITER_DTYPE_fp8 || kv_cache_fp8.dtype() == AITER_DTYPE_u8) &&
+            kv_cache_fp8.is_contiguous() && kv_cache_fp8.size(2) == 1 &&
+            index_dim == HEAD_SIZE + static_cast<int>(sizeof(float)),
+        "kv_cache_fp8 must be a contiguous fp8 or uint8 [num_blocks, block_size, 1, 132] "
+        "tensor");
+    AITER_CHECK(weights.dtype() == AITER_DTYPE_fp32 && weights.is_contiguous() &&
+                    weights.dim() == 2 && weights.size(0) == (int64_t)batch_size * next_n &&
+                    weights.size(1) == NUM_HEADS,
+                "weights must be a contiguous f32 [batch*next_n, 32] tensor");
+    AITER_CHECK(block_tables.dtype() == AITER_DTYPE_i32 && block_tables.is_contiguous() &&
+                    block_tables.size(0) >= batch_size,
+                "block_tables must be a contiguous i32 [batch, max_blocks_per_seq] tensor");
+    // [batch, 1] lengths are [batch] ones, as for the Triton and FlyDSL kernels.
     AITER_CHECK(context_lens.dtype() == AITER_DTYPE_i32 && context_lens.is_contiguous() &&
-                    (context_lens.dim() == 1 || row_lens) && context_lens.size(0) == batch_size &&
-                    (!row_lens || context_lens.size(1) == next_n),
-                "context_lens must be a contiguous i32 [batch] or [batch, next_n] tensor");
+                    (context_lens.dim() == 1 || context_lens.dim() == 2) &&
+                    context_lens.size(0) == batch_size &&
+                    (context_lens.dim() == 1 || context_lens.size(1) == 1 ||
+                     context_lens.size(1) == next_n),
+                "context_lens must be a contiguous i32 [batch], [batch, 1] or [batch, next_n] "
+                "tensor");
+    const bool row_lens = context_lens.dim() == 2 && context_lens.size(1) != 1;
+    // A dropped PIPE store writes at row offset OOB_VOFFSET, which the hardware drops only while
+    // the row (max_model_len floats) ends before it. This also keeps the row's byte count, which
+    // the buffer descriptor holds, in 32 bits.
+    AITER_CHECK(max_model_len <= mqa_paged::OOB_VOFFSET / static_cast<int64_t>(sizeof(float)),
+                "max_model_len must be at most ",
+                mqa_paged::OOB_VOFFSET / static_cast<int64_t>(sizeof(float)));
 
     // ---- autotune ChunkK, num_warps, R, SplitKV ----
     // From the gfx950 reliable (cache-busting) sweep, the best config tracks the
@@ -933,6 +974,12 @@ void fp8_paged_mqa_logits(
                 "all tensors must be on the same GPU");
 
     const HipDeviceGuard guard(out.device_id);
+    // The other archs of a multi-arch build get __builtin_trap() stubs of the kernel, so the
+    // native entry checks the device as well as the Python wrapper. The guard above makes out's
+    // device the current one, which get_gpu_arch() reads.
+    AITER_CHECK(get_gpu_arch() == "gfx950",
+                "fp8_paged_mqa_logits (HIP) supports gfx950 only, got ",
+                get_gpu_arch());
     const hipStream_t stream = aiter::getCurrentHIPStream();
 
     dispatch_fp8_paged_mqa_logits(static_cast<const fp8*>(q_fp8.data_ptr()),

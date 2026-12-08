@@ -6,12 +6,17 @@ Candidates are the production Triton/Gluon kernel
 (`deepgemm_fp8_paged_mqa_logits`), the hand-written HIP one
 (`aiter.ops.fp8_paged_mqa_logits`) and the FlyDSL one
 (`aiter.ops.flydsl.flydsl_fp8_paged_mqa_logits`), graded against the same fp32
-torch reference on identical inputs.
+torch reference on identical inputs, the fp8 query included.
 
 The HIP kernel only covers nh=32/hd=128 on gfx950 and KVBlockSize in {1, 64}, and
 the FlyDSL one only nh=32/hd=128 on gfx950 over the KVBlockSize=64 preshuffled
 cache with next_n <= 8, so each is added per case rather than unconditionally;
-their cells stay NaN elsewhere.
+their cells stay NaN elsewhere. HIP must run every case it covers: a HIP
+kernel missing from such a case fails the test.
+
+A second, HIP-only sweep (`test_fp8_paged_mqa_logits_lens`) covers what the
+first does not: [batch, 1] and [batch, next_n] context_lens, KVBlockSize 1, and
+every RowsPerBlock, on short sequences that include empty ones.
 
 FlyDSL's one runtime knob is SplitKV; its build is fixed otherwise. By default it
 runs at its own auto split. --flydsl-tune sweeps SplitKV per case on the case's
@@ -30,6 +35,8 @@ import torch
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.fp8_paged_mqa_logits import fp8_paged_mqa_logits as hip_paged_logits
+from aiter.ops.fp8_paged_mqa_logits import is_supported as hip_supported
 from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
 from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 from aiter.test_common import benchmark, checkAllclose, run_perftest
@@ -41,16 +48,6 @@ SUPPORTED_GFX = ["gfx950"]
 # What the production Triton host uses for this op.
 REF_CHUNK_K = 256
 REF_WAVE_PER_EU = 2
-
-try:
-    from aiter.ops.fp8_paged_mqa_logits import fp8_paged_mqa_logits as hip_paged_logits
-    from aiter.ops.fp8_paged_mqa_logits import is_supported as hip_supported
-except ImportError:
-    hip_paged_logits = None
-
-    def hip_supported(num_heads, head_dim, kv_block_size=1):
-        return False
-
 
 try:
     from aiter.ops.flydsl import flydsl_fp8_paged_mqa_logits as flydsl_paged_logits
@@ -179,6 +176,11 @@ def run_torch(
     """Reference only: a torch port of vLLM's ``fp8_paged_mqa_logits_torch``.
     Not timed, not in the table.
 
+    ``q`` is the fp8 query the kernels get, so they are graded on their exact
+    inputs. ``context_lens`` is ``[batch]`` or ``[batch, 1]``, where row ``n`` keeps
+    the positions ``p <= L - next_n + n``, or ``[batch, next_n]``, where row ``n``
+    keeps ``p < context_lens[b, n]``.
+
     Dequantizes per sequence rather than up front. Materializing the whole cache
     in fp32 costs total_ctx * head_dim * 4 twice over (keys and keys*scales),
     which is several GiB at the long-context shapes; this way the fp32 peak is one
@@ -202,9 +204,14 @@ def run_torch(
         device=q.device,
         dtype=dtypes.fp32,
     )
+    row_lens = context_lens.dim() == 2 and context_lens.shape[1] != 1
+    lens = context_lens.reshape(batch_size, -1).to(torch.int64)
+    row_ids = torch.arange(next_n, device=q.device)
     for i in range(batch_size):
-        context_len = int(context_lens[i].item())
-        if context_len == 0:
+        # Row n keeps the positions p < ends[n].
+        ends = lens[i] if row_lens else lens[i, 0] - next_n + 1 + row_ids
+        context_len = int(ends.max().item())
+        if context_len <= 0:
             continue
         pos = torch.arange(context_len, device=q.device)
         blk = block_tables[i, pos // block_size]
@@ -213,8 +220,7 @@ def run_torch(
         s = torch.relu(torch.einsum("nhd,pd->nhp", qf[i], kx))
         wl = weights[i * next_n : (i + 1) * next_n, :]
         s = torch.einsum("nhp,nh->np", s, wl)
-        causal = context_len - next_n + torch.arange(next_n, device=q.device)
-        s = s.masked_fill(pos[None, :] > causal[:, None], float("-inf"))
+        s = s.masked_fill(pos[None, :] >= ends[:, None], float("-inf"))
         logits[i * next_n : (i + 1) * next_n, :context_len] = s
         del kx, s
     return logits
@@ -230,6 +236,7 @@ def _build_inputs(
     var_ratio=0.0,
     seed=0,
     max_model_len=None,
+    seq_lens=None,
 ):
     torch.manual_seed(seed)
     random.seed(seed)
@@ -237,7 +244,11 @@ def _build_inputs(
 
     if max_model_len is None:
         max_model_len = 2 * avg_kv_length
-    if var_ratio == 0.0:
+    if seq_lens is not None:
+        # Given lengths are kept as they are, empty ones included.
+        assert len(seq_lens) == batch_size
+        context_lens = torch.tensor(seq_lens, device="cuda", dtype=torch.int32)
+    elif var_ratio == 0.0:
         context_lens = torch.full(
             (batch_size,), avg_kv_length, device="cuda", dtype=torch.int32
         )
@@ -249,7 +260,8 @@ def _build_inputs(
         lo = max(1, int((1 - var_ratio) * avg_kv_length))
         hi = int((1 + var_ratio) * avg_kv_length) + 1
         context_lens = torch.randint(lo, hi, (batch_size,)).cuda().to(torch.int32)
-    context_lens = context_lens.clamp(min=next_n)
+    if seq_lens is None:
+        context_lens = context_lens.clamp(min=next_n)
     assert (
         int(context_lens.max().item()) <= max_model_len
     ), f"a context of {int(context_lens.max().item())} is past max_model_len={max_model_len}"
@@ -276,7 +288,6 @@ def _build_inputs(
     ).to(torch.int32)
 
     return (
-        q,
         q.to(fp8_dtype),
         kv_cache_cast_to_fp8(kv_cache, fp8_dtype),
         weights,
@@ -302,7 +313,6 @@ def test_fp8_paged_mqa_logits(
     max_model_len=None,
 ):
     (
-        q,
         q_fp8,
         kv_cache_fp8,
         weights,
@@ -322,7 +332,7 @@ def test_fp8_paged_mqa_logits(
     )
 
     ref = run_torch(
-        q,
+        q_fp8,
         kv_cache_fp8,
         weights,
         context_lens,
@@ -365,9 +375,13 @@ def test_fp8_paged_mqa_logits(
             WavePerEU=REF_WAVE_PER_EU,
         ),
     }
-    # gfx950-only, nh=32/hd=128-only, KVBlockSize in {1, 64}; NaN cells elsewhere
-    # rather than a wrong row.
-    if hip_paged_logits is not None and hip_supported(heads, head_dim, block_size):
+    # nh=32/hd=128-only, KVBlockSize in {1, 64}; NaN cells elsewhere rather than a
+    # wrong row. main() runs on gfx950 only, where HIP must take every such case.
+    hip_covers = (heads, head_dim) == (32, 128) and block_size in (1, 64)
+    assert (
+        hip_supported(heads, head_dim, block_size) == hip_covers
+    ), f"hip is_supported({heads}, {head_dim}, {block_size}) is not {hip_covers}"
+    if hip_covers:
         candidates["hip"] = lambda kv: hip_paged_logits(
             q_fp8,
             kv,
@@ -436,6 +450,7 @@ def test_fp8_paged_mqa_logits(
             msg=f"{name}: fp8_paged_mqa_logits",
             printLog=False,
         )
+        assert err == 0, f"{name}: {err:.3%} of the logits miss rtol=1e-2, atol=5"
         diff = calc_diff(out.masked_fill(out_mask, 0), ref.masked_fill(ref_mask, 0))
         assert diff < 1e-3, f"{name}: calc_diff={diff.item():.3e}"
 
@@ -445,6 +460,124 @@ def test_fp8_paged_mqa_logits(
         ret[f"{name} err"] = err
     if flydsl_split is not None:
         ret["flydsl SplitKV"] = flydsl_split
+    return ret
+
+
+# The sequences of the context_lens sweep: an empty one, one shorter than a 32-token
+# tile, one of exactly one 64-token page, one just past it, and two over several
+# splits. The longest is max_model_len, which is not a multiple of a tile.
+LENS_SEQ_LENS = (70, 0, 64, 29, 1000, 2049)
+LENS_MAX_MODEL_LEN = 2049
+
+
+@benchmark()
+def test_fp8_paged_mqa_logits_lens(layout, next_n, block_size, rows_per_block):
+    """HIP only: one context_lens layout, KV block size and RowsPerBlock.
+
+    layout "batch" passes [batch] lengths and "batch1" the same lengths as
+    [batch, 1]. "row" passes [batch, next_n] lengths, one per query row, drawn from
+    [0, L] for a sequence of length L, with the last row at L and an empty first
+    row in the first sequence.
+    """
+    heads, head_dim = 32, 128
+    batch_size = len(LENS_SEQ_LENS)
+    (
+        q_fp8,
+        kv_cache_fp8,
+        weights,
+        seq_lens,
+        block_tables,
+        max_model_len,
+        fp8_dtype,
+    ) = _build_inputs(
+        batch_size,
+        next_n,
+        heads,
+        head_dim,
+        None,
+        block_size,
+        max_model_len=LENS_MAX_MODEL_LEN,
+        seq_lens=LENS_SEQ_LENS,
+    )
+    if layout == "batch":
+        context_lens = seq_lens
+    elif layout == "batch1":
+        context_lens = seq_lens.view(batch_size, 1)
+    else:
+        upper = seq_lens[:, None].to(torch.float32) + 1
+        context_lens = (torch.rand((batch_size, next_n)) * upper).to(torch.int32)
+        context_lens = torch.minimum(context_lens, seq_lens[:, None])
+        context_lens[:, -1] = seq_lens
+        if next_n > 1:
+            context_lens[0, 0] = 0
+        context_lens = context_lens.contiguous()
+
+    ref = run_torch(
+        q_fp8,
+        kv_cache_fp8,
+        weights,
+        context_lens,
+        block_tables,
+        max_model_len,
+        fp8_dtype,
+        block_size,
+    )
+    ref_mask = ref == float("-inf")
+
+    rows = batch_size * next_n
+    kv_kernel = (
+        preshuffle_kv_data(kv_cache_fp8, head_dim) if block_size > 1 else kv_cache_fp8
+    )
+    # One spare row after the output: the kernel must leave it untouched.
+    buf = torch.full((rows + 1, max_model_len), float("-inf"), dtype=dtypes.fp32)
+    out = buf[:rows]
+    candidates = {
+        "hip": lambda: hip_paged_logits(
+            q_fp8,
+            kv_kernel,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len,
+            RowsPerBlock=rows_per_block,
+            out=out,
+        ),
+    }
+
+    positions = int((~ref_mask).sum().item())
+    flops = 2 * heads * head_dim * positions
+    nbytes = (
+        rows * heads * head_dim * q_fp8.element_size()  # Q
+        + sum(LENS_SEQ_LENS) * (head_dim + 4)  # K bytes + co-packed f32 scales
+        + rows * heads * 4  # weights
+        + positions * 4  # the logits written
+    )
+
+    ret = {"gfx": get_gfx_runtime()}
+    for name, fn in candidates.items():
+        _, us = run_perftest(fn)
+        assert torch.isneginf(buf[rows]).all(), f"{name}: wrote past the last row"
+        out_mask = out == float("-inf")
+        assert torch.equal(out_mask, ref_mask), (
+            f"{name}: -inf mask mismatch, "
+            f"{int((out_mask != ref_mask).sum())} of {ref.numel()} positions"
+        )
+        err = checkAllclose(
+            ref.masked_fill(ref_mask, 0),
+            out.masked_fill(out_mask, 0),
+            rtol=1e-2,
+            atol=5.0,
+            msg=f"{name}: fp8_paged_mqa_logits",
+            printLog=False,
+        )
+        assert err == 0, f"{name}: {err:.3%} of the logits miss rtol=1e-2, atol=5"
+        diff = calc_diff(out.masked_fill(out_mask, 0), ref.masked_fill(ref_mask, 0))
+        assert diff < 1e-3, f"{name}: calc_diff={diff.item():.3e}"
+
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
     return ret
 
 
@@ -514,6 +647,35 @@ def main():
         help="time every call on a KV cache that no cache holds (rotated copies), as\n"
         "in decode, where each layer's indexer reads its own cache once per step",
     )
+    parser.add_argument(
+        "--lens-layout",
+        nargs="*",
+        choices=["batch", "batch1", "row"],
+        default=["batch", "batch1", "row"],
+        help="context_lens sweep (HIP only): [batch], [batch, 1] or [batch, next_n]\n"
+        "lengths, on short sequences that include empty ones",
+    )
+    parser.add_argument(
+        "--lens-next-n",
+        type=int,
+        nargs="*",
+        default=[1, 6, 8],
+        help="next_n of the context_lens sweep (8 reaches RowsPerBlock=8)",
+    )
+    parser.add_argument(
+        "--lens-kv-block-size",
+        type=int,
+        nargs="*",
+        default=[1, 64],
+        help="KV block sizes of the context_lens sweep (1 plain, 64 preshuffled)",
+    )
+    parser.add_argument(
+        "--lens-rows-per-block",
+        type=int,
+        nargs="*",
+        default=[0, 1, 2, 3, 4, 6, 8],
+        help="RowsPerBlock of the context_lens sweep (0: the launcher's pick)",
+    )
     args = parser.parse_args()
 
     df = []
@@ -564,6 +726,24 @@ def main():
                 for b, nn, h, hd, kv, kvb, vr in skipped
             ),
         )
+
+    df = []
+    for layout, nn, kvb, rpb in itertools.product(
+        args.lens_layout,
+        args.lens_next_n,
+        args.lens_kv_block_size,
+        args.lens_rows_per_block,
+    ):
+        # The launcher clamps a RowsPerBlock past next_n (to next_n, or up to the
+        # next instantiated one), so skip those.
+        if rpb > nn:
+            continue
+        df.append(test_fp8_paged_mqa_logits_lens(layout, nn, kvb, rpb))
+    df = pd.DataFrame(df)
+    aiter.logger.info(
+        "fp8_paged_mqa_logits context_lens summary (markdown):\n%s",
+        df.to_markdown(index=False),
+    )
 
 
 if __name__ == "__main__":
