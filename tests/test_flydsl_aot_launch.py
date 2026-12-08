@@ -733,6 +733,125 @@ def test_launch_during_a_preload_builds_and_launches_nothing(monkeypatch, tmp_pa
     assert ("k",) not in cache._mem
 
 
+def test_kept_gfx942_moe_launch_is_not_called_under_compile_only(monkeypatch):
+    """`launch_compiled` keeps the function of a launcher's first launch. Under
+    COMPILE_ONLY (a prebuild, a preload, an AOT dry run, whose tensors have no
+    memory) a kept function must not be called, the launcher goes the compile
+    path again, and what that returns is not kept."""
+    import torch
+
+    from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common
+
+    calls, compiles = [], []
+    exe, tensor = _Launcher(), torch.zeros(4)
+    monkeypatch.setattr(common, "_COMPILED", {exe: lambda *args: calls.append(args)})
+
+    def compile_and_keep(launcher, *args):
+        compiles.append(launcher)
+        return lambda *a: None
+
+    monkeypatch.setattr(common, "_compile_and_keep", compile_and_keep)
+    monkeypatch.delenv("COMPILE_ONLY", raising=False)
+    common.launch_compiled(exe, "stream", tensor, 3)
+    assert calls == [(tensor.data_ptr(), 3, "stream")] and not compiles
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    kept = common._COMPILED[exe]
+    common.launch_compiled(exe, "stream", tensor, 3)
+    assert len(calls) == 1 and compiles == [exe]
+    assert common._COMPILED[exe] is kept
+    # A launcher first seen under COMPILE_ONLY keeps nothing either.
+    other = _Launcher()
+    common.launch_compiled(other, "stream", tensor, 3)
+    assert other not in common._COMPILED and compiles == [exe, other]
+    monkeypatch.delenv("COMPILE_ONLY")
+    common.launch_compiled(exe, "stream", tensor, 3)
+    assert len(calls) == 2
+    common.launch_compiled(other, "stream", tensor, 3)
+    assert other in common._COMPILED
+
+
+def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
+    """`_unit_weights` keeps one buffer of ones per size, and `absmax_workgroups`
+    the device's CU count. A buffer first asked for under COMPILE_ONLY may be
+    an AOT dry run's fake tensor (no memory, address 0), and the dry run's CU
+    count is another device's: neither is kept, and what a real call kept is
+    not handed to a dry run."""
+    import torch
+
+    from aiter.ops.flydsl import fused_moe_gfx942
+    from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import quant
+
+    made = []
+    monkeypatch.setattr(fused_moe_gfx942, "_ones", lambda *key: made.append(key) or key)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    weights = torch.zeros(5000)
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    fresh = fused_moe_gfx942._unit_weights(weights)
+    assert not made and fresh.shape == (8192,) and bool((fresh == 1).all())
+    monkeypatch.delenv("COMPILE_ONLY")
+    assert fused_moe_gfx942._unit_weights(weights) == (8192, weights.device)
+
+    cu_count = [304]
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: type("P", (), {"multi_processor_count": cu_count[0]}),
+    )
+    quant._max_workgroups.cache_clear()
+    x = torch.zeros(1 << 24, dtype=torch.float32)
+    try:
+        assert quant.absmax_workgroups(x) == 8 * 304  # kept for the device
+        cu_count[0] = 80
+        monkeypatch.setenv("COMPILE_ONLY", "1")
+        assert quant.absmax_workgroups(x) == 8 * 80  # the dry run's device
+        monkeypatch.delenv("COMPILE_ONLY")
+        assert quant.absmax_workgroups(x) == 8 * 304  # still the kept one
+    finally:
+        quant._max_workgroups.cache_clear()
+
+
+def test_gfx942_moe_keeps_no_sort_workspace_size_of_a_dry_run(monkeypatch):
+    """The block-scale 32/64-row pipelines keep the Opus sort's workspace size
+    per shape. An AOT dry run answers that query itself (0: it launches no
+    sort); a size first asked for there must not be kept, or the real sort of
+    the same shape would get no workspace, and a dry run takes its own answer
+    even when a real call kept one."""
+    import aiter
+    from aiter.ops.flydsl import fused_moe_gfx942
+
+    answer = [4096]
+    asked = []
+
+    def workspace_size(batch, experts, topk, policy, device_index):
+        asked.append((batch, experts, topk, policy, device_index))
+        return answer[0]
+
+    monkeypatch.setattr(aiter, "moe_sorting_opus_get_workspace_size", workspace_size)
+    fused_moe_gfx942._kept_sort_workspace_bytes.cache_clear()
+    shape = (2048, 128, 8, 0)
+    try:
+        answer[0] = 0
+        monkeypatch.setenv("COMPILE_ONLY", "1")
+        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 0
+        monkeypatch.delenv("COMPILE_ONLY")
+        answer[0] = 4096
+        assert (
+            fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
+        )  # not the dry run's
+        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
+        assert len(asked) == 2  # kept for the device
+        answer[0] = 0
+        monkeypatch.setenv("COMPILE_ONLY", "1")
+        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 0  # the dry run's own
+        monkeypatch.delenv("COMPILE_ONLY")
+        assert (
+            fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
+        )  # still the kept one
+        assert asked == [(2048, 128, 8, 0, 0)] * 3
+    finally:
+        fused_moe_gfx942._kept_sort_workspace_bytes.cache_clear()
+
+
 def test_failed_launch_build_logs_each_key(monkeypatch, tmp_path):
     from aiter.ops.flydsl import aot_cache
 
@@ -1578,13 +1697,13 @@ def child():
 
     picked = {}
     for row in t.shipped_rows():
-        if row[5] in QUANTS and Config.from_string(row[-1]).use_prefill:
+        if row[5] in QUANTS and Config.from_string(row[7]).use_prefill:
             picked.setdefault(row[5], row)
     prebuild = "COMPILE_ONLY" in os.environ
-    for token, md, inter, e, topk, quant, act, config in picked.values():
+    for token, md, inter, e, topk, quant, act, config, doweight in picked.values():
         try:
             impl, request, _, _ = t.check_moe(
-                token, md, inter, e, topk, quant, act, "random", config
+                token, md, inter, e, topk, quant, act, "random", config, None, doweight
             )
         except AssertionError:
             if not prebuild:
