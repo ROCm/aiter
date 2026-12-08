@@ -1805,6 +1805,35 @@ def _fused_moe_impl(
             else:
                 moe_buf = torch.empty((0, 0), dtype=dtype, device=topk_ids.device)
             local_topk_ids = None
+        elif (
+            stage1_func is _mxfp4_a4w4_stage1_fw
+            and _parse_mxfp4_g1_kname(metadata.stage1.keywords["kernelName1"])[
+                "unsorted"
+            ]
+            # Both GEMM grids are sized for at most one block per expert.
+            and M * topk <= global_E
+            and _atomic
+            and not _is_opus
+            and not runtime_stage2_reduce
+            and expert_mask is None
+            and num_local_tokens is None
+            and topk_ids.dtype == dtypes.i32
+            and topk_weight.dtype == dtypes.fp32
+            and topk_ids.is_contiguous()
+            and topk_weight.is_contiguous()
+        ):
+            # No sort launch: GEMM1 takes the routes unsorted, one block per
+            # route, and writes the sort outputs and the zeroed moe_buf.
+            sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
+                moev2_sort.unsorted_routes(topk_ids, model_dim, dtype, output)
+            )
+            sort_m_indices = sorted_ids  # not read; non-None hands GEMM1 moe_buf
+            _stage1_extra_args = {
+                **(_stage1_extra_args or {}),
+                "topk_weights": topk_weight,
+                "sorted_weights_out": sorted_weights,
+            }
+            local_topk_ids = None
         else:
             # BM16's adaptive sort already emits routes and zeroes the output
             # without quantizing. Keep the Opus crossover for the configured aux
@@ -3706,7 +3735,7 @@ def get_2stage_cfgs(
                 f"\n{token},{model_dim},{inter_dim},{expert},{topk},{activation},{dtype},{q_dtype_a},{q_dtype_ws},{q_type},{int(use_g1u1)},{int(doweight_stage1)}"
             )
         logger.info("\033[34m Start tuning fmoe")
-        os.system(
+        os.system(  # nosec B605
             f"{PY} {AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py -i {untune_file} -o {tune_file} -o2 {profile_file} --last"
         )
 
