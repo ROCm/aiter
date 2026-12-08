@@ -139,6 +139,7 @@ _GFX1250_MOE_ROUTE_QUANT = (
     "kernels/moe_route_maps.py",
     "kernels/quant_utils.py",
     "kernels/tdm_ops_gfx1250.py",
+    "kernels/topk/topk_common.py",
     "../../utility/mx_types.py",
 )
 _QKV_FRONT = (
@@ -417,8 +418,8 @@ AOT_CACHES = {
         ),
         "env": _GFX1250_GEMM_ENV,
     },
-    "moe_topids_to_rows": {},
-    "moe_topids_to_rows_lds": {},
+    "moe_topids_to_rows": {"sources": ("kernels/topk/topk_common.py",)},
+    "moe_topids_to_rows_lds": {"sources": ("kernels/topk/topk_common.py",)},
     "moe_contiguous_psum_remap": {
         "sources": (
             "kernels/dpp_utils.py",
