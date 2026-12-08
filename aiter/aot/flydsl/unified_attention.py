@@ -63,9 +63,10 @@ def _kv_lens() -> dict[float, int]:
     return lens
 
 
-def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens) -> list[dict]:
-    """The jobs of one (heads, mask, layout, page) point: every output dtype,
-    rescale threshold, batch_chunks bucket and interleaved hint."""
+def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens, cu_num) -> list[dict]:
+    """The jobs of one (heads, mask, layout, page) point for a device with
+    ``cu_num`` CUs: every output dtype, rescale threshold, batch_chunks bucket
+    and interleaved hint."""
     # The router's own bucket set: every key it can select needs an artifact.
     from aiter.ops.flydsl.unified_attention_kernels import _SCAN_LANES, _buckets_for
 
@@ -92,7 +93,7 @@ def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens) -> list[dict]:
                                 il=int(uniform),
                             ),
                             "gfx": AOT_ARCH_DEFAULT,
-                            "cu_num": _CU_NUM,
+                            "cu_num": cu_num,
                             "num_kv_heads": num_kv_heads,
                             "group": group,
                             "causal": causal,
@@ -109,8 +110,9 @@ def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens) -> list[dict]:
     return jobs
 
 
-def default_jobs() -> list[dict]:
-    """One job per kernel key the router can select for the enrolled shapes."""
+def default_jobs(cu_num: int = _CU_NUM) -> list[dict]:
+    """One job per kernel key the router can select for the enrolled shapes,
+    for a device with ``cu_num`` CUs."""
     from aiter.ops.flydsl.unified_attention_kernels import (
         _AOT_SUBPAGE_HEADS,
         _SUBPAGE_SIZES,
@@ -121,10 +123,14 @@ def default_jobs() -> list[dict]:
     for group in _GROUPS:
         for causal in (True, False):
             for layout in _KV_LAYOUTS:
-                jobs += _key_jobs(_NUM_KV_HEADS, group, causal, layout, _PAGE, kv_lens)
+                jobs += _key_jobs(
+                    _NUM_KV_HEADS, group, causal, layout, _PAGE, kv_lens, cu_num
+                )
     for page in _SUBPAGE_SIZES:
         for num_kv_heads, group in _AOT_SUBPAGE_HEADS:
-            jobs += _key_jobs(num_kv_heads, group, True, "packed", page, kv_lens)
+            jobs += _key_jobs(
+                num_kv_heads, group, True, "packed", page, kv_lens, cu_num
+            )
     return jobs
 
 
@@ -192,8 +198,8 @@ def describe(job: dict) -> str:
     )
 
 
-def collect_jobs(_csv_paths: list[str], _args) -> list:
-    return default_jobs()
+def collect_jobs(_csv_paths: list[str], args) -> list:
+    return default_jobs(_replay.job_cu_num(args, _CU_NUM))
 
 
 def main() -> None:

@@ -455,7 +455,11 @@ __global__ void radix_topk_one_block_kernel(
     }
     const IdxT row_len = rowEnd - rowStart;
 
-    const IdxT k_actual = (top_k_arr != nullptr) ? top_k_arr[batch_id] : k;
+    const IdxT requested_k = (top_k_arr != nullptr) ? top_k_arr[batch_id] : k;
+    // Sampling uses -1/0 to disable top-k. Normalize on-device for per-row k,
+    // without changing the behavior of the generic top-k selection API.
+    const IdxT k_actual = (renorm_pivot != nullptr && requested_k <= 0)
+                             ? row_len : requested_k;
 
     if (threadIdx.x == 0) {
         counter.k = k_actual;
@@ -1208,7 +1212,11 @@ __global__ void TopKTopPSamplingFromProbKernel(DType* probs,
     hiprandStatePhilox4_32_10_t state;
     hiprand_init(philox_seed, bx, philox_offset, &state);
     const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
-    const uint32_t k       = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+    const IdType raw_k     = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+    // k <= 0 disables top-k, matching top_k_renorm_probs. UINT32_MAX keeps the
+    // `count < k` acceptance test always true; -1 already wrapped to it, but 0
+    // used to reject every pivot.
+    const uint32_t k       = raw_k <= 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(raw_k);
     const float p          = top_p_arr == nullptr ? top_p_val : top_p_arr[row_idx];
 
     extern __shared__ __align__(
@@ -1425,7 +1433,8 @@ static void topk_renorm_from_probs(
     hipStream_t stream)
 {
     int max_k = top_k_val;
-    if (max_k <= 0) max_k = 50;
+    // Match the per-row disabled-top-k semantics for the scalar overload.
+    if (max_k <= 0) max_k = vocab_size;
     if (max_k > vocab_size) max_k = vocab_size;
 
     size_t radix_buf_size = 0;
