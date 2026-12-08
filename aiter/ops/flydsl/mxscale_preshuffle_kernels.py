@@ -253,7 +253,8 @@ def flydsl_mxscale_preshuffle_gemm(
     scale_prefetch: bool = False,
     kernarg_preload: bool = True,
 ) -> torch.Tensor:
-    """Run the gfx950 MXFP4/6/8 preshuffle GEMM. a8w8 = a_dtype="fp8", b_dtype="fp8".
+    """Run the gfx950 MXFP4/6/8 preshuffle GEMM. a8w8 = a_dtype="fp8", b_dtype="fp8";
+    a8w4 = "fp8" / "fp4", which (as a4w4 / a6w4) takes mfma_tile 1x32 scales only.
 
     A is [M, K]; N is taken from Out ([M, N]); K from A. Returns Out.
     ``kernarg_preload=False`` (a ``_npl`` row) compiles the GEMM kernel without
