@@ -3885,9 +3885,10 @@ constexpr long MXFP4_MOE_SORT_COALESCED_LDS_WORK_MAX = 700000;
 
 // On gfx950, rows of exactly this many scale bytes (scaleN_pad) take the
 // coalesced path whatever the grid: Kimi-K3.1's prefill MoE (dim 3584 -> 112
-// bytes, 896 experts, block_m 256, M = 16384) has a product of ~1.7M, and on
-// MI355X the per-byte scatter takes ~48 us against ~22 us coalesced. Only that
-// width and arch were timed; the rest keep the product gate above.
+// bytes, 896 experts, top-16, M = 16384) has a product of 1.3M (block_m 128)
+// to 1.7M (block_m 256), and on MI355X the per-byte scatter takes 50-52 us
+// against 33-35 us coalesced. Only that width and arch were timed; the rest
+// keep the product gate above.
 constexpr int MXFP4_MOE_SORT_COALESCE_COLS = 112;
 
 // Bytes per buffer load of a mxfp4_moe_sort_kernel thread's scale bytes.
