@@ -22,7 +22,9 @@ def _reference(x, res, gate, mul, add, eps):
 
 
 @pytest.mark.parametrize("rows", [1000, 9472])
-@pytest.mark.parametrize("mode", ["gated_mod", "plain_affine", "no_residual", "no_residual_add_one"])
+@pytest.mark.parametrize(
+    "mode", ["gated_mod", "plain_affine", "no_residual", "no_residual_add_one"]
+)
 @torch.no_grad()
 def test_residual_norm_quant(rows, mode):
     import flydsl.expr as fx
@@ -54,18 +56,38 @@ def test_residual_norm_quant(rows, mode):
     r_out = res.clone()  # in place
     if mode.startswith("no_residual"):
         _run_compiled(
-            compile_residual_norm_quant(D, eps, residual=False, add_one=scale is not None),
-            0, r_out.data_ptr(), 0, (mul if scale is None else scale).data_ptr(), add.data_ptr(), 0,
-            a.data_ptr(), s.data_ptr(), rows, fx.Stream(torch.cuda.current_stream()),
+            compile_residual_norm_quant(
+                D, eps, residual=False, add_one=scale is not None
+            ),
+            0,
+            r_out.data_ptr(),
+            0,
+            (mul if scale is None else scale).data_ptr(),
+            add.data_ptr(),
+            0,
+            a.data_ptr(),
+            s.data_ptr(),
+            rows,
+            fx.Stream(torch.cuda.current_stream()),
         )
     else:
         _run_compiled(
             compile_residual_norm_quant(D, eps),
-            x.data_ptr(), r_out.data_ptr(), gate.data_ptr(), mul.data_ptr(), add.data_ptr(), r_out.data_ptr(),
-            a.data_ptr(), s.data_ptr(), rows, fx.Stream(torch.cuda.current_stream()),
+            x.data_ptr(),
+            r_out.data_ptr(),
+            gate.data_ptr(),
+            mul.data_ptr(),
+            add.data_ptr(),
+            r_out.data_ptr(),
+            a.data_ptr(),
+            s.data_ptr(),
+            rows,
+            fx.Stream(torch.cuda.current_stream()),
         )
     torch.cuda.synchronize()
-    assert torch.equal(r_out.view(torch.int16), want_r.view(torch.int16)), "residual differs"
+    assert torch.equal(
+        r_out.view(torch.int16), want_r.view(torch.int16)
+    ), "residual differs"
     from op_tests.test_gemm_a6w6_host_consumer import _a_masks
 
     codes, scales = _a_masks(rows, D, a.numel(), s.numel())
