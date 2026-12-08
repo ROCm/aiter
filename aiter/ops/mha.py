@@ -27,6 +27,7 @@ from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from ..utility import dtypes
 from .mha_fwd_policy import (
+    MHA_FWD_TRITON_BACKENDS,
     get_mha_fwd_tuned_backend,
     record_mha_fwd_selection,
     warn_declined_mha_fwd_row,
@@ -3697,8 +3698,13 @@ def _flash_attn_varlen_forward(
             return_softmax=return_softmax,
         )
 
-    if (selected_backend == "opus" and not can_impl_fmha_fwd_bf16_opus_varlen()) or (
-        selected_backend == "asm_v3" and not (gfx1250_asm or can_impl_fmha_v3_fwd())
+    if (
+        (selected_backend == "opus" and not can_impl_fmha_fwd_bf16_opus_varlen())
+        or (
+            selected_backend == "asm_v3" and not (gfx1250_asm or can_impl_fmha_v3_fwd())
+        )
+        # The key cannot tell whether cu_seqlens_k is cu_seqlens_q, which v4 needs.
+        or (selected_backend == "mha_v4" and not can_impl_fmha_v4_thd())
     ):
         warn_declined_mha_fwd_row(
             selected_backend,
@@ -3802,10 +3808,11 @@ def _flash_attn_varlen_forward(
             softmax_lse = softmax_lse.contiguous()
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif selected_backend is None and can_impl_fmha_v4_thd():
+    elif selected_backend in (None, "mha_v4") and can_impl_fmha_v4_thd():
         # Packed self-attention documents on mha_v4's THD launcher. The backward needs only the
         # output and the LSE ([nhead_q, total_q], natural log), so it does not depend on which
         # launcher ran the forward.
+        record_mha_fwd_selection("mha_v4")
         mha_v4, bf16, q_tile = _mha_v4_thd_entry()
         thd_causal = causal or window_size_right == 0
         ret = mha_v4(
@@ -4719,7 +4726,7 @@ def flash_attn_varlen_func(
         )
         tuned_backend = None
 
-    if not ENABLE_CK:
+    if not ENABLE_CK or tuned_backend in MHA_FWD_TRITON_BACKENDS:
         if has_all_descales:
             raise RuntimeError(
                 "prequantized FP8 attention with descales requires ENABLE_CK=1"
@@ -4728,7 +4735,9 @@ def flash_attn_varlen_func(
             flash_attn_varlen_func as flash_attn_varlen_func_triton,
         )
 
-        return flash_attn_varlen_func_triton(
+        if tuned_backend is not None:
+            record_mha_fwd_selection(tuned_backend)
+        result = flash_attn_varlen_func_triton(
             q=q,
             k=k,
             v=v,
@@ -4748,7 +4757,13 @@ def flash_attn_varlen_func(
             block_table=block_table,
             out=out,
             sink=sink_ptr,
+            backend=tuned_backend,
         )
+        # Triton returns a tensor of its own, while a CK caller reads out.
+        if tuned_backend is not None and out is not None and result is not out:
+            out.copy_(result)
+            return out
+        return result
     return FlashAttnVarlenFunc.apply(
         q,
         k,
