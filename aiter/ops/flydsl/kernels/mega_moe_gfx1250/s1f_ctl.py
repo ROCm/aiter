@@ -457,6 +457,27 @@ class _Stage1Fusion:
                 f"s1f_trace_r{int(self.d.config.rank)}.pt",
             )
             torch.save(rows.view(TRACE_CTAS, TRACE_STRIDE).cpu(), out)
+            from .compact_plan import (
+                PLAN_TRACE,
+                PLAN_TRACE_WORDS,
+                compact_run_header_dwords,
+            )
+
+            if PLAN_TRACE:
+                # The plans' phase stamps (AITER_PLAN_TRACE), per run buffer.
+                hdr = compact_run_header_dwords(
+                    npes=self.d.config.world_size,
+                    experts_per_rank=self.d.config.experts_per_rank,
+                )
+                torch.save(
+                    torch.stack(
+                        [b[hdr - PLAN_TRACE_WORDS : hdr] for b in self.run_bufs]
+                    ).cpu(),
+                    os.path.join(
+                        os.path.dirname(out),
+                        f"plan_trace_r{int(self.d.config.rank)}.pt",
+                    ),
+                )
         except Exception as exc:  # noqa: BLE001 -- diagnostics only
             _log.warning("S1F trace dump failed: %s", exc)
 

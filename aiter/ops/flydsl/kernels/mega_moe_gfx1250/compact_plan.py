@@ -59,6 +59,23 @@ S1F_SHARED_FIRST = int(os.environ.get("AITER_S1F_SHARED_FIRST", "1"))
 #: local expert, hit by every token) with one LDS atomic per wave instead of
 #: one per lane. Tally 3.9 -> 2.6 us at tpr 1152. AITER_PLAN_SHAGG=0 turns it off.
 PLAN_SHAGG = os.environ.get("AITER_PLAN_SHAGG", "1") == "1"
+#: Diagnostic (AITER_PLAN_TRACE=1, run-emitting plans only): block 0 stamps its
+#: phases (steady counter, low 32 bits) into the last PLAN_TRACE_WORDS dwords of
+#: the run buffer's header pad: 0 entry, 1 tally done, 2 histogram pushed (peer
+#: wait starts), 3 peers' rows in (scan starts), 4 scan done, 5 run emission
+#: starts, 6 run emission done, 7 send list done (the body's end). The S1F
+#: trace dump (AITER_S1F_TRACE=1) saves them with its own, on one time base.
+PLAN_TRACE = os.environ.get("AITER_PLAN_TRACE", "0") == "1"
+PLAN_TRACE_WORDS = 8
+
+
+def _plan_now_lo():
+    """Low 32 bits of the constant-rate device clock (``llvm.readsteadycounter``,
+    the S1F trace's clock): no typed wrapper reads it."""
+    from flydsl._mlir.dialects import llvm as _llvm
+
+    t64 = fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.readsteadycounter", [], [], []))
+    return fx.Int32(arith.trunci(T.i32, arith.unwrap(t64)))
 
 PLAN_BLOCKS = 1
 PLAN_MAX_BLOCKS = 16
@@ -519,11 +536,20 @@ def compile_tdm_compact_plan(
     run_rows = int(run_rows)
     if emit_runs:
         kernel_name += "_s1f" if s1f else "_runs"
+        if PLAN_TRACE:
+            kernel_name += "_ptr"
         if not 1 <= run_rows <= 15:
             raise ValueError(f"run_rows={run_rows} must fit the 4-bit run field")
         if max_routes >= (1 << 27):
             raise ValueError(f"max_routes={max_routes} overflows the run send offset")
     run_hdr = compact_run_header_dwords(npes=npes, experts_per_rank=epr)
+    # The phase stamps sit in the header's pad, past the send offsets.
+    plan_tr = (
+        PLAN_TRACE
+        and emit_runs
+        and run_hdr - (RUN_HDR_SEND_OFF + int(npes) * epr) >= PLAN_TRACE_WORDS
+    )
+    plan_tr_base = run_hdr - PLAN_TRACE_WORDS
     run_cap = compact_run_capacity(max_routes=max_routes)
     run_buf_bytes = 4 * (run_hdr + (3 if s1f else 2) * run_cap)
     tile_cap = compact_tile_capacity(compact_cap=compact_cap, tile_m=tile_m)
@@ -871,11 +897,23 @@ def compile_tdm_compact_plan(
                 f"compact plan allocated {smem.allocated_bytes} B of LDS, but "
                 f"compact_plan_lds_bytes sized it at {lds_bytes} B"
             )
+
+        def _ptr(i):
+            """AITER_PLAN_TRACE: block 0's thread 0 stamps phase i."""
+            if const_expr(plan_tr):
+                buffer_store(
+                    _plan_now_lo(),
+                    rsrc_runs,
+                    fx.Int32(plan_tr_base + i),
+                    mask=(fx.Int32(bid) == fx.Int32(0)) & (fx.Int32(tid) == fx.Int32(0)),
+                )
+
         # Issued now so the round trip hides behind the tally; the previous
         # plan on this slot finished before this launch, so it is current.
         # Every block reads it before it arrives below, and block 0 advances it
         # only once all have arrived.
         gen = buffer_load(rsrc_bar, 2, vec_width=1, dtype=T.i32) + arith.constant(1)
+        _ptr(0)
         # hist_dwords, not segs: the pad tail ships with the dense row.
         for s in range(tid, hist_dwords, plan_threads):
             comm_ops.store_i32_lds(lds_hist + fx.Int64(s) * 4, arith.constant(0))
@@ -980,6 +1018,7 @@ def compile_tdm_compact_plan(
             # The rewrite reads the packed routes back from tok_map in
             # another thread order: the stores must land first.
             fx.barrier()
+        _ptr(1)
 
         def _stage_routes(slot_base):
             """This block's valid routes into lds_send[slot_base[seg] + intra]."""
@@ -1253,6 +1292,7 @@ def compile_tdm_compact_plan(
                     # 16 B per poll (row_dwords % 32 == 0): one round trip per
                     # thread for every row at EP <= 4 x 1K threads.
                     local_hist = lsa(my_lsa_rank, hist_off)
+                    _ptr(2)
                     for q in range(tid, matrix_n // 4, plan_threads):
                         w4 = _spin_until_tag4(
                             local_hist + fx.Int64(q) * fx.Int64(16), tag
@@ -1286,6 +1326,7 @@ def compile_tdm_compact_plan(
                             buffer_load(local_hist_rsrc, s, vec_width=1, dtype=T.i32),
                         )
                 _lds_barrier()
+            _ptr(3)
             for idx in range(tid, segs, plan_threads):
                 dest = idx // fx.Int32(epr)
                 e = idx - dest * fx.Int32(epr)
@@ -1410,6 +1451,7 @@ def compile_tdm_compact_plan(
                     for chunk in range(0, epr, WAVE):
                         carry = _scan_chunk(dest, chunk, carry)
             _lds_barrier()
+            _ptr(4)
 
         if const_expr(plan_blocks > 1):
             if const_expr(early_release):
@@ -1463,6 +1505,7 @@ def compile_tdm_compact_plan(
                 if const_expr(stage_send):
                     _copy_segments()
 
+        _ptr(5)
         if const_expr(emit_runs):  # noqa: SIM102
             if bid == 0:
                 # (a) per 32-position chunk (run order): each position's first
@@ -1612,6 +1655,7 @@ def compile_tdm_compact_plan(
                             fx.Int32(run_hdr + 2 * run_cap) + r,
                         )
 
+        _ptr(6)
         if const_expr(write_tok_map or not stage_send):
             for local in range(tid, r_n, plan_threads):
                 route = r0 + local
@@ -1648,6 +1692,7 @@ def compile_tdm_compact_plan(
                             comm_ops.load_i32_lds(_lds_at(lds_sendpos, segment))
                             + intra,
                         )
+        _ptr(7)
 
     if s1f:
 
