@@ -34,6 +34,12 @@ ARCHS = {
     "gfx950": ("gfx950", 256),
     "gfx1201": ("gfx1201", 32),
 }
+# Archs `simulated_arch` takes that the dispatch snapshot does not cover: their MoE
+# branches run before `get_2stage_cfgs` (the grouped gfx1250 kernel), so the tests
+# compare whole calls instead (tests/test_moev2_grouped_gfx1250.py).
+CALL_ONLY_ARCHS = {
+    "gfx1250": ("gfx1250", 256),
+}
 
 _KEEP_ENV = {
     "AITER_ROOT_DIR",
@@ -107,12 +113,21 @@ def _bound(module, func):
         return None
 
 
+def _chip_bindings(module, funcs):
+    """(bound_as, key) of each `_CHIP_FUNCS` name `module` binds to `funcs[key]`: a
+    module may import one under another's name (`get_gfx_runtime as get_gfx`)."""
+    for name in _CHIP_FUNCS:
+        bound = _bound(module, name)
+        for key, func in funcs.items():
+            if bound is func:
+                yield name, key
+
+
 def _unbind_fakes(fakes, originals):
     """Point modules still bound to `fakes` back at `originals`."""
     for module in list(sys.modules.values()):
-        for func, fake in fakes.items():
-            if _bound(module, func) is fake:
-                setattr(module, func, originals[func])
+        for bound_as, key in list(_chip_bindings(module, fakes)):
+            setattr(module, bound_as, originals[key])
 
 
 @contextlib.contextmanager
@@ -137,7 +152,7 @@ def simulated_arch(name):
     # Built-in paths bind chip-info helpers at import time. Load them before the module
     # scan so every alias is patched for this context and restored when it exits.
     paths.registered()
-    gfx, cu_num = ARCHS[name]
+    gfx, cu_num = {**ARCHS, **CALL_ONLY_ARCHS}[name]
     fakes = {
         "get_gfx": lambda: gfx,
         "get_gfx_runtime": lambda: gfx,
@@ -156,9 +171,8 @@ def simulated_arch(name):
 
     with contextlib.ExitStack() as stack:
         for module in list(sys.modules.values()):
-            for func, orig in originals.items():
-                if _bound(module, func) is orig:
-                    stack.enter_context(_patched(module, func, fakes[func]))
+            for bound_as, key in list(_chip_bindings(module, originals)):
+                stack.enter_context(_patched(module, bound_as, fakes[key]))
         stack.enter_context(_patched(dtypes, "fp8", arch_fp8))
         stack.enter_context(_patched(fm, "fused_moe_1stage_dict", one_stage))
         for probe, stub in PROBE_STUBS.items():
