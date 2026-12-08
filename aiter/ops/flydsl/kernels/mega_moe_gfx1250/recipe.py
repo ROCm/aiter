@@ -165,6 +165,9 @@ class MegaMoERecipe:
     dispatch_wire: str = "bf16"
     combine_wires: tuple = ("bf16",)
     compute: ExpertComputeConfig = field(default_factory=ExpertComputeConfig)
+    # Allow for post-GEMM2 RMSNorm on each route before the route weights.
+    post_expert_norm: bool = False
+    post_expert_norm_zero_centered: bool = False
 
     def __post_init__(self):
         def coerce(name, value):
@@ -215,6 +218,19 @@ class MegaMoERecipe:
                 f"combine={self.combine.value} offers the {combine.wires} wires, "
                 f"got combine_wires={self.combine_wires!r}"
             )
+        if self.post_expert_norm_zero_centered and not self.post_expert_norm:
+            raise ValueError("post_expert_norm_zero_centered needs post_expert_norm")
+        if self.post_expert_norm:
+            if not getattr(combine, "supports_post_norm", False):
+                raise ValueError(
+                    f"combine={self.combine.value} cannot apply the post-GEMM2 "
+                    "RMSNorm; it needs the fused scatter combine"
+                )
+            if self.combine_wires != ("bf16",):
+                raise ValueError(
+                    "the post-GEMM2 RMSNorm supports only the bf16 combine wire, "
+                    f"got combine_wires={self.combine_wires!r}"
+                )
 
     @classmethod
     def from_legacy(
@@ -231,6 +247,8 @@ class MegaMoERecipe:
         hidden_pad: int = 0,
         intermediate_pad: int = 0,
         swiglu_limit: float = 0.0,
+        post_gemm2_rmsnorm: bool = False,
+        post_gemm2_rms_zero_centered: bool = False,
     ) -> "MegaMoERecipe":
         """The recipe the old constructor flags describe.
 
@@ -274,6 +292,8 @@ class MegaMoERecipe:
                 intermediate_pad=intermediate_pad,
                 swiglu_limit=swiglu_limit,
             ),
+            post_expert_norm=bool(post_gemm2_rmsnorm),
+            post_expert_norm_zero_centered=bool(post_gemm2_rms_zero_centered),
         )
 
     @property
@@ -314,6 +334,8 @@ class MegaMoEGeometry:
     experts: int
     topk: int
     max_tokens_per_rank: int
+    # Shared experts are the final local weight rows and top-k columns.
+    shared_experts_per_rank: int = 0
 
     def __post_init__(self):
         for name in self.__dataclass_fields__:
@@ -336,6 +358,14 @@ class MegaMoEGeometry:
             raise ValueError(f"topk must be positive, got {self.topk}")
         if self.topk > self.experts:
             raise ValueError(f"topk={self.topk} cannot exceed experts={self.experts}")
+        if (
+            not 0
+            <= self.shared_experts_per_rank
+            < min(self.experts_per_rank, self.topk)
+        ):
+            raise ValueError(
+                "shared_experts_per_rank must leave at least one routed expert and route"
+            )
         if self.model_dim <= 0 or self.inter_dim <= 0:
             raise ValueError(
                 f"model_dim and inter_dim must be positive, got "
@@ -509,11 +539,8 @@ class MegaMoEConfig:
         return self.hidden_dim // 32 if self.is_quant_dispatch_wire else 0
 
     def combine_slot_stride_for(self, quant_bits: int) -> int:
-        """Slot pitch on the ``quant_bits`` wire, covering the whole payload.
-
-        Pinned Flash and DSR1 EP4 S1F instances use a dense BF16 pitch and a 2-KiB
-        TDM address unit. Other instances round to a power of two so one row
-        index addresses both peer and slot directly.
+        """Slot pitch on the ``quant_bits`` wire: the payload rounded up to a
+        power of two, so one row index addresses both peer and slot.
 
         Tight per wire, not shared across them. The scatter writes and the
         reduce reads one payload per slot at this pitch, so padding a quantized
@@ -522,26 +549,6 @@ class MegaMoEConfig:
         just won. The arena is what absorbs the difference instead: it is cut to
         the widest pitch (below) and a quantized wire packs into its front.
         """
-        if (
-            quant_bits == 0
-            and self.max_tokens_per_rank >= 4096
-            and self.recipe.combine == CombineKind.FUSED_SCATTER
-        ):
-            from .s1f_ctl import s1f_prefill_config
-
-            tuned = s1f_prefill_config(
-                hidden_dim=self.hidden_dim,
-                inter_dim=self.geometry.inter_dim,
-                experts_per_rank=self.experts_per_rank,
-                topk=self.topk,
-                world_size=self.world_size,
-                recv_bound=self.max_recv,
-                dispatch_wire=self.dispatch_wire,
-                stage1_fused=self.stage1_fused,
-                activation=self.recipe.compute.activation,
-            )
-            if tuned is not None:
-                return self.combine_wire_nbytes(0)
         stride = 1
         while stride < self.combine_wire_nbytes(quant_bits):
             stride <<= 1

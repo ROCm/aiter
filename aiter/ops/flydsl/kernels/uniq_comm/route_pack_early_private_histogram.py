@@ -10,19 +10,33 @@ completion waits and publication protocol.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import range_constexpr
+
 from aiter.ops.flydsl.kernels.tensor_shim import (
-    buf_copy_load as load, buf_copy_store as store, ptr_buf_tensor as view,
+    buf_copy_load as load,
 )
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    buf_copy_store as store,
+)
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    ptr_buf_tensor as view,
+)
+
 from .route_pack_barriers import stage_barrier
-from .route_pack_protocol import CPOL_DEV, _dev_acquire, _dev_release
+from .route_pack_protocol import CPOL_DEV, _dev_acquire
 
 
 @flyc.jit
-def await_histograms(state: fx.Pointer, ticket: fx.Int32,
-                      flags: fx.Constexpr[int], producers: fx.Constexpr[int],
-                      prefix_begin: fx.Constexpr[int], prefix_workers: fx.Constexpr[int],
-                      unused_gate: fx.Constexpr[int], sleep: fx.Constexpr[int]):
+def await_histograms(
+    state: fx.Pointer,
+    ticket: fx.Int32,
+    flags: fx.Constexpr[int],
+    producers: fx.Constexpr[int],
+    prefix_begin: fx.Constexpr[int],
+    prefix_workers: fx.Constexpr[int],
+    unused_gate: fx.Constexpr[int],
+    sleep: fx.Constexpr[int],
+):
     tid, bid = fx.thread_idx.x, fx.block_idx.x
     sb = view(state)
     if (bid == 0) & (tid == 0):
@@ -36,7 +50,9 @@ def await_histograms(state: fx.Pointer, ticket: fx.Int32,
                 _dev_acquire()
                 values = []
                 for part in range_constexpr((producers + 31) // 32):
-                    values.append(load(sb, flags + part * 32 + tid, cache_modifier=CPOL_DEV))
+                    values.append(
+                        load(sb, flags + part * 32 + tid, cache_modifier=CPOL_DEV)
+                    )
                 pending = fx.Int32(0)
                 for part in range_constexpr(len(values)):
                     if part * 32 + tid < producers:

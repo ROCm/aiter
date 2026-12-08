@@ -11,17 +11,28 @@ completion waits and publication protocol.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
+
 from aiter.ops.flydsl.kernels.tensor_shim import (
-    buf_copy_store as store, ptr_buf_tensor as view,
+    buf_copy_store as store,
+)
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    ptr_buf_tensor as view,
 )
 
 
 @flyc.jit
-def store_wave_scales(output: fx.Pointer, staging: fx.Pointer,
-                       destination: fx.Int32, rows: fx.Constexpr[int],
-                       hidden: fx.Constexpr[int], threads: fx.Constexpr[int],
-                       pad: fx.Constexpr[int], output_cpol: fx.Constexpr[int],
-                       zero: fx.Constexpr[bool], thread_offset: fx.Int32 = 0):
+def store_wave_scales(
+    output: fx.Pointer,
+    staging: fx.Pointer,
+    destination: fx.Int32,
+    rows: fx.Constexpr[int],
+    hidden: fx.Constexpr[int],
+    threads: fx.Constexpr[int],
+    pad: fx.Constexpr[int],
+    output_cpol: fx.Constexpr[int],
+    zero: fx.Constexpr[bool],
+    thread_offset: fx.Int32 = 0,
+):
     tid = fx.Uint32(fx.thread_idx.x - thread_offset)
     # FlyDSL 0.5 has no typed readfirstlane. Every supported ScaleA stripe
     # ends on a wave32 boundary; this condition changes SCC, not EXEC.
@@ -40,7 +51,16 @@ def store_wave_scales(output: fx.Pointer, staging: fx.Pointer,
                 if const_expr(not zero):
                     value = fx.Int32(staging[(row + word) * sp + column])
                 values.append(value)
-            offset = ((fx.Uint32(destination) // 128 * sw + column) * 128
-                      + fx.Uint32(destination) % 128 + row)
-            store(os, offset, fx.Vector.from_elements(values, fx.Int32),
-                  fx.Int32, 4, cache_modifier=output_cpol)
+            offset = (
+                (fx.Uint32(destination) // 128 * sw + column) * 128
+                + fx.Uint32(destination) % 128
+                + row
+            )
+            store(
+                os,
+                offset,
+                fx.Vector.from_elements(values, fx.Int32),
+                fx.Int32,
+                4,
+                cache_modifier=output_cpol,
+            )

@@ -92,20 +92,30 @@ class _EpDispatcher:
     def dispatch(self, hidden_states, topk_weights, topk_ids, **step) -> _DispatchBatch:
         """``step`` is recv_token_bound, next_topk_ids, next_recv_token_bound
         and begin_step, as the dispatch stage takes them."""
-        batch = self._dispatch.dispatch(hidden_states, topk_weights, topk_ids, **step)
-        # The fused reduce must not consume a stale slot for a route the
-        # compact plan rejected, including graph padding with expert ID -1.
-        batch.routing.topk_ids = topk_ids
-        return batch
+        return self._dispatch.dispatch(hidden_states, topk_weights, topk_ids, **step)
 
     def prepare(self, batch: _DispatchBatch, quant_bits: int) -> _ComputeTarget:
         return self._combine.prepare(batch, quant_bits)
 
     def combine(
-        self, routing: Routing, quant_bits: int, expert_out=None, shared_add=None
+        self,
+        routing: Routing,
+        quant_bits: int,
+        expert_out=None,
+        shared_add=None,
+        post_norm=None,
     ):
         """``shared_add``: bf16 rows added to the combined output. The fused
-        combine adds them inside its reduce; any other stage adds them after."""
+        combine adds them inside its reduce; any other stage adds them after.
+        ``post_norm``: ``(weight, eps, topk_weights)`` for the fused combine."""
+        if post_norm is not None:
+            return self._combine.finish(
+                routing,
+                quant_bits,
+                expert_out,
+                shared_add=shared_add,
+                post_norm=post_norm,
+            )
         if shared_add is None:
             return self._combine.finish(routing, quant_bits, expert_out)
         if getattr(self._combine, "adds_shared", False):

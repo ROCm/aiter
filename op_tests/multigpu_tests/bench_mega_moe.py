@@ -87,13 +87,13 @@ generated weights, never drawn independently.
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 import json
 import math
 import os
 import sys
 import tempfile
 import time
+from dataclasses import replace
 
 import pandas as pd
 import torch
@@ -106,6 +106,8 @@ from aiter import (
     dtypes,
     get_gfx,
     get_torch_quant,
+)
+from aiter import (
     rms_norm as aiter_rms_norm,
 )
 from aiter.benchmark_data_init import add_data_init_args, fill, make_generator
@@ -778,6 +780,7 @@ class DeviceMoEPipeline:
             experts=self.E + self.n_shared * self.dist_ctx.world,
             topk=self.topk + self.n_shared,
             max_tokens_per_rank=self.ct,
+            shared_experts_per_rank=self.n_shared,
         )
         # The communicator carries nothing but this op's arena.
         uid = Communicator.get_unique_id() if r == 0 else None
@@ -794,7 +797,9 @@ class DeviceMoEPipeline:
             DEFAULT_TUNING, route_single_launch=self.uniq_route_single_launch
         )
         self.mega = MegaMoEGfx1250.from_recipe(
-            recipe, geometry, communicator=self.comm,
+            recipe,
+            geometry,
+            communicator=self.comm,
             unique_comm_tuning=unique_comm_tuning,
         )
         unique = getattr(self.mega, "_uniq", None)
@@ -863,13 +868,21 @@ class DeviceMoEPipeline:
         self.comm.barrier()
 
         unique = getattr(self.mega, "_uniq", None)
-        if unique is not None and unique.tuning.independent_replay:
+        if unique is not None:
             layers, x = [], self.x0_static
             for index in range(self.n_layers):
                 ids, weights = self.routings[index]
-                layer = unique.capture_independent_layer(x, weights, ids,
-                    w1=self.w1_a, w2=self.w2_a, w1_scale=self.w1_s, w2_scale=self.w2_s,
-                    input_transform=self._rmsnorm, output_transform=lambda value, result: value + result)
+                layer = unique.capture_independent_layer(
+                    x,
+                    weights,
+                    ids,
+                    w1=self.w1_a,
+                    w2=self.w2_a,
+                    w1_scale=self.w1_s,
+                    w2_scale=self.w2_s,
+                    input_transform=self._rmsnorm,
+                    output_transform=lambda value, result: value + result,
+                )
                 layers.append(layer)
                 x = layer["output"]
             self.graph = unique.make_independent_replay(layers)
@@ -897,10 +910,17 @@ class DeviceMoEPipeline:
         self.comm.barrier()
 
         unique = getattr(self.mega, "_uniq", None)
-        if unique is not None and unique.tuning.independent_replay:
+        if unique is not None:
             ids, weights = self.routings[0]
-            layer = unique.capture_independent_layer(self.xn_megamoe_static, weights, ids,
-                w1=self.w1_a, w2=self.w2_a, w1_scale=self.w1_s, w2_scale=self.w2_s)
+            layer = unique.capture_independent_layer(
+                self.xn_megamoe_static,
+                weights,
+                ids,
+                w1=self.w1_a,
+                w2=self.w2_a,
+                w1_scale=self.w1_s,
+                w2_scale=self.w2_s,
+            )
             self.graph_megamoe = unique.make_independent_replay([layer])
             self.out_megamoe_static = layer["output"]
             torch.cuda.synchronize()
@@ -936,7 +956,9 @@ class DeviceMoEPipeline:
     def _bench_graph(self, graph, warmup, iters, replays_per_sample=1):
         assert graph is not None, "capture the graph before benchmarking it"
         assert iters >= 1, f"--iters must time at least one sample, got {iters}"
-        assert replays_per_sample >= 1, "each sample must replay the graph at least once"
+        assert (
+            replays_per_sample >= 1
+        ), "each sample must replay the graph at least once"
 
         for _ in range(warmup):
             for _ in range(replays_per_sample):

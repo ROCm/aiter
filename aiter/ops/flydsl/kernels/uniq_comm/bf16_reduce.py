@@ -6,6 +6,17 @@
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
 
+from .combine_routed import _mix_add_bf16
+
+
+def ordered_add(acc, values, mixed):
+    # Multiplication by exactly 1.0 preserves each routed slot's ordered FP32 sum.
+    return (
+        _mix_add_bf16(acc, values.bitcast(fx.Int32))
+        if mixed
+        else acc + values.to(fx.Float32)
+    )
+
 
 def packed_add_bf16(first, second):
     # FlyDSL 0.5 has no typed packed BF16 add atom. CDNA5 ISA 7.7 p83
@@ -22,7 +33,9 @@ def packed_add_bf16(first, second):
         value = llvm.inline_asm(
             fx.Int32.ir_type,
             [packed_first[index].ir_value(), packed_second[index].ir_value()],
-            "v_pk_add_bf16 $0, $1, $2", "=v,v,v", has_side_effects=False,
+            "v_pk_add_bf16 $0, $1, $2",
+            "=v,v,v",
+            has_side_effects=False,
         )
         values.append(fx.Int32(value))
     return fx.Vector.from_elements(values, fx.Int32).bitcast(fx.BFloat16)

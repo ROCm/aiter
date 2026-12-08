@@ -10,8 +10,8 @@ completion waits and publication protocol.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr
 from flydsl._mlir.dialects import llvm
+from flydsl.expr import const_expr
 
 
 @flyc.jit
@@ -21,9 +21,14 @@ def compiler_barrier():
     # before output, despite the source's four-vector groups. This empty
     # memory clobber keeps the next group's reads after the preceding
     # stores without imposing hardware completion or visibility semantics.
-    llvm.InlineAsmOp(res=None, operands_=[], asm_string="",
-                    constraints="~{memory}", has_side_effects=True,
-                    is_align_stack=False)
+    llvm.InlineAsmOp(
+        res=None,
+        operands_=[],
+        asm_string="",
+        constraints="~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+    )
 
 
 @flyc.jit
@@ -35,9 +40,13 @@ def stage_barrier(lds_only: fx.Constexpr[bool] = False):
         # the -1 WG barrier; explicit DScnt waits cover shared reads/writes.
         # The memory clobber prevents compiler motion. Callers still drain
         # DEV stores at publication/kernel completion with _dev_release().
-        llvm.InlineAsmOp(res=None, operands_=[],
-                        asm_string="s_wait_dscnt 0\ns_barrier_signal -1\ns_barrier_wait -1",
-                        constraints="~{memory}", has_side_effects=True,
-                        is_align_stack=False)
+        llvm.InlineAsmOp(
+            res=None,
+            operands_=[],
+            asm_string="s_wait_dscnt 0\ns_barrier_signal -1\ns_barrier_wait -1",
+            constraints="~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+        )
     else:
         fx.gpu.barrier()

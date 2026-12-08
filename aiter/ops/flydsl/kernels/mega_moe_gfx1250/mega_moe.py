@@ -124,6 +124,8 @@ class MegaMoEGfx1250:
         stage2_fused: bool = True,
         combine_quant: str | None = None,
         dispatch_backend: str | None = None,
+        post_gemm2_rmsnorm: bool = False,
+        post_gemm2_rms_zero_centered: bool = False,
     ):
         """Deprecated: build a ``MegaMoERecipe`` and a ``MegaMoEGeometry`` and use
         ``from_recipe``. This turns the flags into a recipe the same way
@@ -156,6 +158,8 @@ class MegaMoEGfx1250:
             hidden_pad=hidden_pad,
             intermediate_pad=intermediate_pad,
             swiglu_limit=swiglu_limit,
+            post_gemm2_rmsnorm=post_gemm2_rmsnorm,
+            post_gemm2_rms_zero_centered=post_gemm2_rms_zero_centered,
         )
         self._build(recipe, geometry, communicator, situ_beta, situ_linear_beta)
 
@@ -179,8 +183,14 @@ class MegaMoEGfx1250:
         """
         _require_gfx1250()
         self = cls.__new__(cls)
-        self._build(recipe, geometry, communicator, situ_beta, situ_linear_beta,
-                    unique_comm_tuning=unique_comm_tuning)
+        self._build(
+            recipe,
+            geometry,
+            communicator,
+            situ_beta,
+            situ_linear_beta,
+            unique_comm_tuning=unique_comm_tuning,
+        )
         return self
 
     @classmethod
@@ -211,8 +221,10 @@ class MegaMoEGfx1250:
         if recipe is None:
             return cls._legacy_vmm_bound(granularity, **legacy)
         from aiter.ops.flydsl.uniq_moe_gfx1250 import (
-            required_unique_vmm, supports_unique_comm,
+            required_unique_vmm,
+            supports_unique_comm,
         )
+
         if supports_unique_comm(recipe, geometry):
             return required_unique_vmm(geometry, granularity)
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
@@ -284,8 +296,15 @@ class MegaMoEGfx1250:
             )
         return _cco_alloc_bytes(max(sizes), granularity)
 
-    def _build(self, recipe, geometry, communicator, situ_beta, situ_linear_beta,
-               unique_comm_tuning=None):
+    def _build(
+        self,
+        recipe,
+        geometry,
+        communicator,
+        situ_beta,
+        situ_linear_beta,
+        unique_comm_tuning=None,
+    ):
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
         self.recipe = recipe
         self.geometry = geometry
@@ -299,10 +318,16 @@ class MegaMoEGfx1250:
         first_expert = geometry.rank * geometry.experts_per_rank
         self.expert_mask[first_expert : first_expert + geometry.experts_per_rank] = 1
         self._config = config
-        from aiter.ops.flydsl.uniq_moe_gfx1250 import UniqueCommMoE, supports_unique_comm
+        from aiter.ops.flydsl.uniq_moe_gfx1250 import (
+            UniqueCommMoE,
+            supports_unique_comm,
+        )
+
         self._uniq = None
         if supports_unique_comm(recipe, geometry):
-            self._uniq = UniqueCommMoE(geometry, communicator, tuning=unique_comm_tuning)
+            self._uniq = UniqueCommMoE(
+                geometry, communicator, tuning=unique_comm_tuning
+            )
             self._ep = None
         else:
             self._ep = _EpDispatcher(config, communicator)
@@ -333,6 +358,8 @@ class MegaMoEGfx1250:
         recv_counter_is_zero: bool = False,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        post_gemm2_rms_weight: torch.Tensor | None = None,
+        post_gemm2_rms_eps: float = 1e-6,
     ) -> torch.Tensor:
         """Run one MoE layer: dispatch, its expert GEMM, then combine.
 
@@ -366,6 +393,9 @@ class MegaMoEGfx1250:
         needs no separate add. ``shared_ready``, when given, is waited on by
         the current stream just before the combine: its producer may run on a
         side stream beside the dispatch and the expert GEMMs.
+
+        ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
+        It is required when the recipe enables ``post_expert_norm``.
         """
         if combine_wire is not None:
             if combine_quant is not None:
@@ -380,12 +410,23 @@ class MegaMoEGfx1250:
         self._check_inputs(
             hidden_states, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, a1_scale
         )
+        self._check_post_norm(hidden_states, post_gemm2_rms_weight, post_gemm2_rms_eps)
         if self._uniq is not None:
-            if any(v is not None for v in (bias1, bias2, a1_scale, a2_scale, shared_add, shared_ready)):
-                raise ValueError("unique-comm owns quantization and the local shared expert")
+            if any(
+                v is not None
+                for v in (bias1, bias2, a1_scale, a2_scale, shared_add, shared_ready)
+            ):
+                raise ValueError(
+                    "unique-comm owns quantization and the local shared expert"
+                )
             return self._uniq.forward(
-                hidden_states, topk_weights, topk_ids, w1=w1, w2=w2,
-                w1_scale=w1_scale, w2_scale=w2_scale,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                w1=w1,
+                w2=w2,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
             )
         ep = self._ep
         step_kw = {}
@@ -432,12 +473,25 @@ class MegaMoEGfx1250:
             bias2=bias2,
             a1_scale=a1_scale,
             a2_scale=a2_scale,
+            post_gemm2_rms_weight=post_gemm2_rms_weight,
+            post_gemm2_rms_eps=post_gemm2_rms_eps,
         )
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
         if shared_ready is not None:
             torch.cuda.current_stream().wait_event(shared_ready)
-        return ep.combine(batch.routing, quant_bits, expert_out, shared_add=shared_add)
+        post_norm = (
+            None
+            if post_gemm2_rms_weight is None
+            else (post_gemm2_rms_weight, post_gemm2_rms_eps, topk_weights)
+        )
+        return ep.combine(
+            batch.routing,
+            quant_bits,
+            expert_out,
+            shared_add=shared_add,
+            post_norm=post_norm,
+        )
 
     __call__ = forward
 
@@ -519,6 +573,30 @@ class MegaMoEGfx1250:
                 "caller-supplied one would be silently discarded"
             )
 
+    def _check_post_norm(self, hidden_states, weight, eps) -> None:
+        if not self.recipe.post_expert_norm:
+            if weight is not None:
+                raise ValueError(
+                    "post_gemm2_rms_weight needs a recipe with post_expert_norm"
+                )
+            return
+        if weight is None:
+            raise ValueError(
+                "post_gemm2_rms_weight is required: the recipe enables "
+                "post_expert_norm"
+            )
+        if weight.ndim != 1 or weight.numel() != self.model_dim:
+            raise ValueError(
+                f"post_gemm2_rms_weight must have shape ({self.model_dim},), "
+                f"got {tuple(weight.shape)}"
+            )
+        if weight.dtype != torch.bfloat16 or not weight.is_contiguous():
+            raise ValueError("post_gemm2_rms_weight must be contiguous bfloat16")
+        if weight.device != hidden_states.device:
+            raise ValueError("post_gemm2_rms_weight must be on the input device")
+        if eps <= 0:
+            raise ValueError("post_gemm2_rms_eps must be positive")
+
     def _compute(
         self,
         batch: _DispatchBatch,
@@ -532,6 +610,8 @@ class MegaMoEGfx1250:
         bias2,
         a1_scale,
         a2_scale,
+        post_gemm2_rms_weight=None,
+        post_gemm2_rms_eps=1e-6,
     ) -> torch.Tensor:
         """The expert GEMM over one dispatched batch, leaving its rows where
         ``target`` says. Knows nothing of the transport beyond those two."""
@@ -540,11 +620,10 @@ class MegaMoEGfx1250:
         )
 
         compute = self.recipe.compute
+        keys = self._gemm_keys()
         extra = {}
-        # A quantizing wire fixes the GEMM's A operand; bf16 leaves it to fused_moe.
-        quant_dtype_a = self._config.dispatch_wire_spec.quant_dtype
-        if quant_dtype_a is not None:
-            extra["quant_dtype_a"] = quant_dtype_a
+        if keys["quant_dtype_a"] is not None:
+            extra["quant_dtype_a"] = keys["quant_dtype_a"]
         if compute.activation == ActivationType.Situv2:
             extra["beta"] = self.situ_beta
             extra["linear_beta"] = self.situ_linear_beta
@@ -559,9 +638,9 @@ class MegaMoEGfx1250:
                 batch.topk_weights,
                 batch.topk_ids,
                 expert_mask=self.expert_mask,
-                activation=compute.activation,
-                gate_mode=compute.gate_mode,
-                quant_type=compute.quant_type,
+                activation=keys["activation"],
+                gate_mode=keys["gate_mode"],
+                quant_type=keys["quant_type"],
                 w1_scale=w1_scale,
                 w2_scale=w2_scale,
                 a1_scale=a1_scale if batch.scales is None else batch.scales,
@@ -570,11 +649,13 @@ class MegaMoEGfx1250:
                 bias2=bias2,
                 hidden_pad=compute.hidden_pad,
                 intermediate_pad=compute.intermediate_pad,
-                dtype=dtypes.bf16,
+                dtype=keys["dtype"],
                 num_local_tokens=batch.num_local_tokens,
                 swiglu_limit=compute.swiglu_limit,
                 stage2_scatter=target.scatter,
                 output=target.output,
+                post_gemm2_rms_weight=post_gemm2_rms_weight,
+                post_gemm2_rms_eps=post_gemm2_rms_eps,
                 **extra,
             )
         finally:
@@ -636,6 +717,76 @@ class MegaMoEGfx1250:
         """
         if self._uniq is None:
             self._ep.prefetch(topk_ids, recv_token_bound)
+
+    def _gemm_keys(self) -> dict:
+        """What `_compute` hands `fused_moe` to select the expert GEMM, and what
+        `m_tile` resolves that GEMM's tiles with."""
+        compute = self.recipe.compute
+        return {
+            "activation": compute.activation,
+            "gate_mode": compute.gate_mode,
+            "quant_type": compute.quant_type,
+            "dtype": dtypes.bf16,
+            # A quantizing wire fixes the GEMM's A operand; bf16 leaves it to
+            # fused_moe.
+            "quant_dtype_a": self._config.dispatch_wire_spec.quant_dtype,
+        }
+
+    def m_tile(self, recv_token_bound: int | None = None) -> int:
+        """Rows each local expert's routed rows are padded to by
+        ``forward(recv_token_bound=recv_token_bound)``: an expert's tile count is
+        ``ceil(rows / m_tile())``. Pure: resolves the same config forward() would
+        launch without touching dispatch state or the GPU.
+
+        On the compact dispatch this is the plan's row alignment
+        (``_CompactDispatch.align_m_for``). On mori's, the GEMM
+        (``grouped_gemm_gfx1250_a8w4``) aligns the bound's rows itself, and
+        ``resolve_grouped_tiles`` is that decision, given the keys `_compute`
+        hands ``fused_moe`` (`_gemm_keys`); on the bf16 wire ``fused_moe``'s
+        ``resolve_activation_dtype`` picks ``q_dtype_a`` first.
+        """
+        disp = self._ep._dispatch
+        if isinstance(disp, _CompactDispatch):
+            return disp.align_m_for(recv_token_bound)
+        # The live GPU, as fused_moe and grouped_gemm_gfx1250_a8w4 read it (this
+        # module's get_gfx is the build-time one).
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+        from aiter.moev2.policy import resolve_activation_dtype
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import resolve_grouped_tiles
+
+        config, keys = self._config, self._gemm_keys()
+        bound = config.max_recv if recv_token_bound is None else int(recv_token_bound)
+        gfx = get_gfx_runtime()
+        q_dtype_a = keys["quant_dtype_a"]
+        if q_dtype_a is None:
+            q_dtype_a = resolve_activation_dtype(
+                keys["quant_type"],
+                dtypes.fp4x2,
+                activation=keys["activation"],
+                gate_mode=keys["gate_mode"],
+                M=bound,
+                hidden_dtype=torch.bfloat16,
+                gfx=gfx,
+            )
+        return resolve_grouped_tiles(
+            q_dtype_a=q_dtype_a,
+            is_grouped_a4w4=q_dtype_a == dtypes.fp4x2,
+            gfx=gfx,
+            # The fp4/fp8 wires hand the GEMM their own scales with quantized
+            # rows; the bf16 wire hands it bf16 rows.
+            a1_scale_given=config.is_quant_dispatch_wire,
+            csv_token_count=bound,
+            split_m=None,
+            model_dim=config.hidden_dim,
+            inter_dim=config.geometry.inter_dim,
+            experts=config.experts_per_rank,
+            topk=-1,
+            activation=keys["activation"],
+            dtype=keys["dtype"],
+            q_dtype_w=dtypes.fp4x2,
+            quant_type=keys["quant_type"],
+            ep_fused=self.recipe.combine == CombineKind.FUSED_SCATTER,
+        ).align_m
 
     # -- for callers that drive the transport themselves (ATOM's Triton experts)
     @property

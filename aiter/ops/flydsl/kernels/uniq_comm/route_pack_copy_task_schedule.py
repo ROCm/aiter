@@ -19,12 +19,10 @@ def copy_task_number(physical: fx.Int32, order: fx.Constexpr[int]):
         return physical % 64 * 8 + physical // 64
     elif const_expr(order == 2):
         others = physical - 64
-        return (physical < 64).select(physical * 8 + 7,
-                                      others % 64 * 8 + others // 64)
+        return (physical < 64).select(physical * 8 + 7, others % 64 * 8 + others // 64)
     elif const_expr(order == 3):
         others = physical - 64
-        return (physical < 64).select(physical * 8 + 7,
-                                      others // 7 * 8 + others % 7)
+        return (physical < 64).select(physical * 8 + 7, others // 7 * 8 + others % 7)
     elif const_expr(order in (4, 5, 6)):
         group = {4: 32, 5: 16, 6: 8}[order]
         expert = physical % group + physical // (8 * group) * group

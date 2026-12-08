@@ -11,19 +11,31 @@ completion waits and publication protocol.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
+
 from aiter.ops.flydsl.kernels.tensor_shim import (
-    buf_copy_store as store, ptr_buf_tensor as view,
+    buf_copy_store as store,
 )
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    ptr_buf_tensor as view,
+)
+
 from .route_pack_barriers import compiler_barrier
 from .route_pack_output_banks import keep_fragments
 
 
 @flyc.jit
-def read_payload_part(staging: fx.Pointer, fragment, tid: fx.Uint32,
-                       part: fx.Constexpr[int], hidden: fx.Constexpr[int],
-                       rows: fx.Constexpr[int], threads: fx.Constexpr[int],
-                       pitch: fx.Constexpr[int], packed: fx.Constexpr[bool] = False,
-                       swizzled: fx.Constexpr[bool] = False):
+def read_payload_part(
+    staging: fx.Pointer,
+    fragment,
+    tid: fx.Uint32,
+    part: fx.Constexpr[int],
+    hidden: fx.Constexpr[int],
+    rows: fx.Constexpr[int],
+    threads: fx.Constexpr[int],
+    pitch: fx.Constexpr[int],
+    packed: fx.Constexpr[bool] = False,
+    swizzled: fx.Constexpr[bool] = False,
+):
     vectors = hidden // 32
     if const_expr(16 * vectors % threads == 0):
         per_tile = 16 * vectors // threads
@@ -39,8 +51,9 @@ def read_payload_part(staging: fx.Pointer, fragment, tid: fx.Uint32,
         # Shader Guide4.7.1:64 four-byte LDS banks. XOR the M16 row
         # with the vector column so contiguous input runs and transposed
         # output runs both spread their aligned B128 accesses across banks.
-        address = ((row // 16 * vectors + column) * 16
-                   + ((row % 16) ^ (column % 16))) * 4
+        address = (
+            (row // 16 * vectors + column) * 16 + ((row % 16) ^ (column % 16))
+        ) * 4
     elif const_expr(packed):
         address = (part * threads + tid) * 4
     else:
@@ -53,28 +66,55 @@ def read_payload_part(staging: fx.Pointer, fragment, tid: fx.Uint32,
 
 
 @flyc.jit
-def store_lds_pipeline(output: fx.Pointer, staging: fx.Pointer,
-                        destination: fx.Int32, hidden: fx.Constexpr[int],
-                        rows: fx.Constexpr[int], threads: fx.Constexpr[int],
-                        pitch: fx.Constexpr[int], banks: fx.Constexpr[int],
-                        lookahead: fx.Constexpr[int], output_cpol: fx.Constexpr[int],
-                        packed: fx.Constexpr[bool] = False,
-                        retain_tail: fx.Constexpr[int] = 0,
-                        swizzled: fx.Constexpr[bool] = False,
-                        thread_offset: fx.Int32 = 0):
+def store_lds_pipeline(
+    output: fx.Pointer,
+    staging: fx.Pointer,
+    destination: fx.Int32,
+    hidden: fx.Constexpr[int],
+    rows: fx.Constexpr[int],
+    threads: fx.Constexpr[int],
+    pitch: fx.Constexpr[int],
+    banks: fx.Constexpr[int],
+    lookahead: fx.Constexpr[int],
+    output_cpol: fx.Constexpr[int],
+    packed: fx.Constexpr[bool] = False,
+    retain_tail: fx.Constexpr[int] = 0,
+    swizzled: fx.Constexpr[bool] = False,
+    thread_offset: fx.Int32 = 0,
+):
     tid, dest = fx.Uint32(fx.thread_idx.x - thread_offset), fx.Uint32(destination)
     vectors = hidden // 32
     parts = (rows * vectors + threads - 1) // threads
     fragments = fx.make_rmem_tensor((4, parts), fx.Int32)
     out = view(output, fx.Int32, unit_elems=4, unit_stride=1)
     for part in range_constexpr(min(lookahead, parts)):
-        read_payload_part(staging, fx.slice(fragments, (None, part)),
-                          tid, part, hidden, rows, threads, pitch, packed, swizzled)
+        read_payload_part(
+            staging,
+            fx.slice(fragments, (None, part)),
+            tid,
+            part,
+            hidden,
+            rows,
+            threads,
+            pitch,
+            packed,
+            swizzled,
+        )
     previous = []
     for part in range_constexpr(parts):
         if const_expr(part + lookahead < parts):
-            read_payload_part(staging, fx.slice(fragments, (None, part + lookahead)),
-                              tid, part + lookahead, hidden, rows, threads, pitch, packed, swizzled)
+            read_payload_part(
+                staging,
+                fx.slice(fragments, (None, part + lookahead)),
+                tid,
+                part + lookahead,
+                hidden,
+                rows,
+                threads,
+                pitch,
+                packed,
+                swizzled,
+            )
         word_offset = (dest * vectors + part * threads + tid) * 4
         byte_offset = fx.Int32(word_offset * 4)
         offsets = fx.Vector.from_elements([byte_offset], fx.Int32)
@@ -89,8 +129,11 @@ def store_lds_pipeline(output: fx.Pointer, staging: fx.Pointer,
         else:
             if part * threads + tid < rows * vectors:
                 store(out, word_offset, value, fx.Int32, 4, cache_modifier=output_cpol)
-        previous.append(fx.Vector.from_elements(
-            [value[0], value[1], value[2], value[3], byte_offset], fx.Int32))
+        previous.append(
+            fx.Vector.from_elements(
+                [value[0], value[1], value[2], value[3], byte_offset], fx.Int32
+            )
+        )
         # Limit motion to the bounded preload window. This is the existing
         # compiler-only barrier, not an LDS or global completion fence.
         compiler_barrier()

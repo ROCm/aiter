@@ -128,22 +128,10 @@ DIRECT_ELEMS_PER_LANE = 8
 DIRECT_BLOCK_THREADS = 512
 
 
-def _combine_direct_threads(hidden_dim, block_threads=0):
-    """Keep whole waves inside one token when its row admits that geometry."""
-    lanes_per_tok = hidden_dim // DIRECT_ELEMS_PER_LANE
-    if block_threads:
-        if not (WAVE <= block_threads <= 1024 and block_threads % WAVE == 0
-                and lanes_per_tok % block_threads == 0):
-            raise ValueError("explicit combine threads must divide one token's lanes")
-        return block_threads
-    return DIRECT_BLOCK_THREADS
-
-
-def combine_direct_reduce_blocks(hidden_dim, token_count, block_threads=0):
+def combine_direct_reduce_blocks(hidden_dim, token_count):
     """Grid of ``_make_combine_direct_reduce`` for ``token_count`` tokens (>= 1)."""
     lanes = max(int(token_count), 1) * (hidden_dim // DIRECT_ELEMS_PER_LANE)
-    threads = _combine_direct_threads(hidden_dim, block_threads)
-    return (lanes + threads - 1) // threads
+    return (lanes + DIRECT_BLOCK_THREADS - 1) // DIRECT_BLOCK_THREADS
 
 
 def _make_combine_direct_reduce(
@@ -152,7 +140,6 @@ def _make_combine_direct_reduce(
     hidden_dim,
     slot_stride_nbytes,
     add_shared=False,
-    block_threads=0,
 ):
     """Stage B for the bf16 wire without the LDS round trip.
 
@@ -160,8 +147,7 @@ def _make_combine_direct_reduce(
     wire (and, with ``add_shared``, the same shared-expert add), element for
     element in the same order: an f32 zero, plus each slot k = 0..topk-1 in
     turn, rounded to bf16, then ``bf16(f32(that) + f32(shared))``. So the two
-    are bit-identical. Source IDs optionally mask dropped routes, including
-    stale arena slots, as on the quantized wire.
+    are bit-identical.
 
     Each lane owns 8 consecutive elements of one token: it loads them from all
     topk slots and the shared row straight into registers, sums, and stores
@@ -172,7 +158,7 @@ def _make_combine_direct_reduce(
     """
     topk = experts_per_token
     EPL = DIRECT_ELEMS_PER_LANE
-    lanes = _combine_direct_threads(hidden_dim, block_threads)
+    lanes = DIRECT_BLOCK_THREADS
     lanes_per_tok = hidden_dim // EPL
     if hidden_dim % EPL:
         raise ValueError(f"hidden_dim must be a multiple of {EPL}")
@@ -186,7 +172,6 @@ def _make_combine_direct_reduce(
         addr_out: Int64,
         cur_rank_num_token: Int32,
         addr_shared: Int64,
-        addr_topk_ids: Int64,
     ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -198,23 +183,10 @@ def _make_combine_direct_reduce(
         inp_iter = fx.inttoptr(i16_global, addr_comb_inp)
         out_iter = fx.inttoptr(i16_global, addr_out)
         sh_iter = fx.inttoptr(i16_global, addr_shared) if add_shared else None
-        ids_iter = fx.inttoptr(
-            fx.PointerType.get(
-                fx.Int32.ir_type, address_space=fx.AddressSpace.Global, alignment=4
-            ),
-            addr_topk_ids,
-        )
         g = bid * lanes + tid
         tok = g // lanes_per_tok
         e0 = (g % lanes_per_tok) * EPL
         if tok < cur_rank_num_token:
-            route_tok = tok
-            if const_expr(lanes_per_tok % lanes == 0):
-                # An aligned block belongs to one token. Make its route address
-                # uniform so the same IDs are not loaded per output lane.
-                route_tok = fx.Int32(
-                    fx.rocdl.readfirstlane(fx.Int32.ir_type, tok.ir_value())
-                )
             in_off = fx.Int64(tok) * fx.Int64(topk * stride_e) + fx.Int64(e0)
             row_off = fx.Int64(tok) * fx.Int64(hidden_dim) + fx.Int64(e0)
             # All loads first, so a lane has topk (+1) b128 in flight at once.
@@ -236,15 +208,7 @@ def _make_combine_direct_reduce(
                 )
             acc = fx.full(8, 0.0, fx.Float32)
             for k in range_constexpr(topk):
-                values = raws[k].bitcast(fx.BFloat16).to(fx.Float32)
-                if addr_topk_ids != 0:
-                    route = fx.Int32(
-                        fx.generic_load(
-                            fx.add_offset(ids_iter, fx.Int64(route_tok) * topk + k)
-                        )
-                    )
-                    values = (route >= 0).select(values, fx.full(8, 0.0, fx.Float32))
-                acc = acc + values
+                acc = acc + raws[k].bitcast(fx.BFloat16).to(fx.Float32)
             res = acc.to(fx.BFloat16)
             if const_expr(add_shared):
                 res = (res.to(fx.Float32) + sh.bitcast(fx.BFloat16).to(fx.Float32)).to(
@@ -262,14 +226,12 @@ def _make_combine_direct_reduce(
         addr_shared: Int64,
         n_blocks: Int32,
         stream=fx.Stream(None),  # noqa: B008
-        addr_topk_ids: Int64 = 0,
     ):
         ep_combine_fused(
             addr_comb_inp,
             addr_out,
             cur_rank_num_token,
             addr_shared,
-            addr_topk_ids,
         ).launch(
             grid=(n_blocks, 1, 1),
             block=[lanes, 1, 1],
@@ -313,6 +275,7 @@ def _make_combine_fused_reduce(
     quant_bits=0,
     tokens_per_block=2,
     chunks_per_iter=4,
+    apply_route_weight=False,
     add_shared=False,
 ):
     """Stage B of the GEMM2-fused scatter combine: the per-token topk sum.
@@ -322,12 +285,12 @@ def _make_combine_fused_reduce(
     shared)`` -- the same bits as the reduce followed by a separate bf16 add --
     so the caller's add launch and its round trip through memory go away.
 
-    gemm2 has already P2P-written each token's WEIGHTED per-expert result into
-    this rank's comb_inp[origin_lid*topk + k] (one contiguous topk-block per
-    token), so this is an unweighted sum: out[t] = sum_{k<topk} comb_inp[t*topk
-    + k]. Source topk IDs mask dropped routes, whose slots are not overwritten
-    by gemm2; an all-dropped token therefore sums to zero without clearing the
-    arena. Callers that omit source IDs retain the dropless full-topk contract.
+    gemm2 normally P2P-writes weighted per-expert results into this rank's
+    comb_inp[origin_lid*topk + k] (one contiguous topk-block per token), so this
+    is an unweighted sum: out[t] = sum_{k<topk} comb_inp[t*topk + k]. With
+    ``apply_route_weight`` the slots are unweighted and this kernel applies the
+    route weights.
+    The dropless pipeline overwrites every active slot each call.
     ``_make_combine_fused_sync`` must have run first to make the peers' writes
     visible.
 
@@ -447,9 +410,9 @@ def _make_combine_fused_reduce(
     def ep_combine_fused(
         addr_comb_inp: Int64,
         addr_out: Int64,
+        addr_topk_weights: Int64,
         cur_rank_num_token: Int32,
         addr_shared: Int64,
-        addr_topk_ids: Int64,
     ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -501,10 +464,13 @@ def _make_combine_fused_reduce(
         )
         inp_iter = fx.inttoptr(i8_global, addr_comb_inp)
         out_iter = fx.inttoptr(i16_global, addr_out)
-        sh_iter = fx.inttoptr(i16_global, addr_shared) if add_shared else None
-        rsrc_topk_ids = create_buffer_resource_from_addr(
-            addr_topk_ids, num_records_bytes=cur_rank_num_token * topk * 4
+        f32_global = fx.PointerType.get(
+            elem_ty=fx.Float32.ir_type,
+            address_space=fx.AddressSpace.Global,
+            alignment=4,
         )
+        weight_iter = fx.inttoptr(f32_global, addr_topk_weights)
+        sh_iter = fx.inttoptr(i16_global, addr_shared) if add_shared else None
 
         def global_view(base, off, shape, stride):
             return fx.Tensor(fx.make_view(base + off, fx.make_layout(shape, stride)))
@@ -596,9 +562,9 @@ def _make_combine_fused_reduce(
 
         def reduce_tile(buf, work):
             """-- dequantize and sum the topk slots out of LDS --"""
-            tok0, _ = tile_origin(work)
             in_idx = ptr_to_idx(in_buf_ptr(buf))
             out_idx = ptr_to_idx(out_buf_ptr(buf))
+            tok0, _ = tile_origin(work)
             if const_expr(add_shared):
                 sh_tok0, sh_q0 = tile_origin(work)
             for r in range_constexpr(ROUNDS):
@@ -624,20 +590,6 @@ def _make_combine_fused_reduce(
                         .to(fx.Float32)
                         for j in range_constexpr(2)
                     ]
-                tok = tok0 + lane_tok[r]
-                route_valid = []
-                for k_slot in range_constexpr(topk):
-                    valid = fx.Boolean(True)
-                    if addr_topk_ids != 0:
-                        route_id = buffer_load(
-                            rsrc_topk_ids,
-                            tok * topk + k_slot,
-                            vec_width=1,
-                            dtype=T.i32,
-                            mask=tok < cur_rank_num_token,
-                        )
-                        valid = (tok < cur_rank_num_token) & (route_id >= 0)
-                    route_valid.append(valid)
                 t_off = lane_tok[r] * (topk * P_ROW_BYTES)
                 chunk_off = t_off + lane_chunk[r] * IN_CHUNK_BYTES
                 accs = [fx.full(8, 0.0, fx.Float32) for _ in range_constexpr(2)]
@@ -655,13 +607,26 @@ def _make_combine_fused_reduce(
                     sc_dw = chunk_off + CHUNK_PAYLOAD_BYTES + (sc_i // 4) * 4
                     sc_sh = (sc_i % 4) * 8
                     for k_slot in range_constexpr(topk):
+                        route_weight = fx.Float32(1.0)
+                        if const_expr(apply_route_weight):
+                            weight_tok = tok0 + lane_tok[r]
+                            weight_valid = weight_tok < cur_rank_num_token
+                            weight_tok = weight_valid.select(weight_tok, fx.Int32(0))
+                            loaded_weight = fx.ptr_load(
+                                weight_iter
+                                + weight_tok * fx.Int32(topk)
+                                + fx.Int32(k_slot)
+                            )
+                            route_weight = weight_valid.select(
+                                loaded_weight, fx.Float32(0.0)
+                            )
                         payload = lds_load_payload(
                             in_idx, base_in + k_slot * P_ROW_BYTES
                         )
                         dw = lds_load_b32(in_idx, sc_dw + k_slot * P_ROW_BYTES)[0]
                         e8m0 = (dw >> sc_sh) & 0xFF
                         for j in range_constexpr(2):
-                            values = _dequant_pk8(
+                            accs[j] = accs[j] + route_weight * _dequant_pk8(
                                 (
                                     [payload[j * 2], payload[j * 2 + 1]]
                                     if quant_bits == 8
@@ -669,21 +634,30 @@ def _make_combine_fused_reduce(
                                 ),
                                 e8m0,
                             )
-                            accs[j] = accs[j] + route_valid[k_slot].select(
-                                values, fx.full(8, 0.0, fx.Float32)
-                            )
                 else:
                     # No scales, so the lane's 16 elements are a plain 32-byte
                     # run: one b128 per accumulator.
                     base_in = chunk_off + lane_elem[r] * 2
                     for k_slot in range_constexpr(topk):
+                        route_weight = fx.Float32(1.0)
+                        if const_expr(apply_route_weight):
+                            weight_tok = tok0 + lane_tok[r]
+                            weight_valid = weight_tok < cur_rank_num_token
+                            weight_tok = weight_valid.select(weight_tok, fx.Int32(0))
+                            loaded_weight = fx.ptr_load(
+                                weight_iter
+                                + weight_tok * fx.Int32(topk)
+                                + fx.Int32(k_slot)
+                            )
+                            route_weight = weight_valid.select(
+                                loaded_weight, fx.Float32(0.0)
+                            )
                         row_b = k_slot * P_ROW_BYTES
                         for j in range_constexpr(2):
                             raw = lds_load_b128(in_idx, base_in + row_b + j * 16)
-                            values = raw.bitcast(fx.BFloat16).to(fx.Float32)
-                            accs[j] = accs[j] + route_valid[k_slot].select(
-                                values, fx.full(8, 0.0, fx.Float32)
-                            )
+                            accs[j] = accs[j] + route_weight * raw.bitcast(
+                                fx.BFloat16
+                            ).to(fx.Float32)
 
                 out_b = (
                     lane_tok[r] * OUT_ROW_BYTES
@@ -765,17 +739,17 @@ def _make_combine_fused_reduce(
     def run(
         addr_comb_inp: Int64,
         addr_out: Int64,
+        addr_topk_weights: Int64,
         cur_rank_num_token: Int32,
         addr_shared: Int64,
         stream=fx.Stream(None),  # noqa: B008
-        addr_topk_ids: Int64 = 0,
     ):
         ep_combine_fused(
             addr_comb_inp,
             addr_out,
+            addr_topk_weights,
             cur_rank_num_token,
             addr_shared,
-            addr_topk_ids,
         ).launch(
             grid=(block_num, 1, 1),
             block=[lanes, 1, 1],

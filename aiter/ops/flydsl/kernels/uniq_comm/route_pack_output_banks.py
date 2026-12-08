@@ -10,16 +10,24 @@ completion waits and publication protocol.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
 from flydsl._mlir.dialects import llvm
+from flydsl.expr import const_expr, range_constexpr
+
 from aiter.ops.flydsl.kernels.tensor_shim import (
-    buf_copy_store as store, ptr_buf_tensor as view,
+    buf_copy_store as store,
+)
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    ptr_buf_tensor as view,
 )
 
 
 @flyc.jit
-def keep_fragments(values: fx.Vector, words: fx.Constexpr[int],
-                    offsets: fx.Vector, offset_words: fx.Constexpr[int]):
+def keep_fragments(
+    values: fx.Vector,
+    words: fx.Constexpr[int],
+    offsets: fx.Vector,
+    offset_words: fx.Constexpr[int],
+):
     # No instruction is emitted. The explicit operands extend SSA liveness
     # beyond the next LDS loads, and the memory clobber preserves that order.
     # LLVM must still protect XNACK replay operands when banks are reused;
@@ -29,18 +37,30 @@ def keep_fragments(values: fx.Vector, words: fx.Constexpr[int],
         operands.append(values[item].ir_value())
     for item in range_constexpr(offset_words):
         operands.append(offsets[item].ir_value())
-    llvm.InlineAsmOp(res=None, operands_=operands, asm_string="",
-                    constraints="v," * (words + offset_words) + "~{memory}",
-                    has_side_effects=True, is_align_stack=False)
+    llvm.InlineAsmOp(
+        res=None,
+        operands_=operands,
+        asm_string="",
+        constraints="v," * (words + offset_words) + "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+    )
 
 
 @flyc.jit
-def store_banked_payload(output: fx.Pointer, staging: fx.Pointer,
-                          destination: fx.Int32, hidden: fx.Constexpr[int],
-                          rows: fx.Constexpr[int], threads: fx.Constexpr[int],
-                          pitch: fx.Constexpr[int], group: fx.Constexpr[int],
-                          banks: fx.Constexpr[int], output_cpol: fx.Constexpr[int],
-                          keep_addresses: fx.Constexpr[bool] = False):
+def store_banked_payload(
+    output: fx.Pointer,
+    staging: fx.Pointer,
+    destination: fx.Int32,
+    hidden: fx.Constexpr[int],
+    rows: fx.Constexpr[int],
+    threads: fx.Constexpr[int],
+    pitch: fx.Constexpr[int],
+    group: fx.Constexpr[int],
+    banks: fx.Constexpr[int],
+    output_cpol: fx.Constexpr[int],
+    keep_addresses: fx.Constexpr[bool] = False,
+):
     # Named subgroups pass their own thread count. Full-WG calls fold this
     # modulo using known_block_size; every output owner stays unchanged.
     tid, dest = fx.Uint32(fx.thread_idx.x) % threads, fx.Uint32(destination)
@@ -80,8 +100,11 @@ def store_banked_payload(output: fx.Pointer, staging: fx.Pointer,
                 else:
                     tile, local = unit // (16 * vectors), unit % (16 * vectors)
                     row, column = tile * 16 + local % 16, local // 16
-                fx.copy(atom, fx.slice(units, (row * pitch + column * 4, None)),
-                        fx.slice(fragments, (None, item)))
+                fx.copy(
+                    atom,
+                    fx.slice(units, (row * pitch + column * 4, None)),
+                    fx.slice(fragments, (None, item)),
+                )
         word_offsets, byte_offsets = [], []
         for item in range_constexpr(group):
             unit = (batch * group + item) * threads + tid
@@ -92,9 +115,12 @@ def store_banked_payload(output: fx.Pointer, staging: fx.Pointer,
         # Retain up to banks-1 prior groups across these new LDS loads. No
         # payload crosses a WG or changes its exact APRE M16 destination.
         for keep in range_constexpr(min(banks - 1, batch)):
-            keep_fragments(previous[batch - 1 - keep],
-                           group * (5 if const_expr(keep_addresses) else 4),
-                           current_offsets, group if const_expr(keep_addresses) else 0)
+            keep_fragments(
+                previous[batch - 1 - keep],
+                group * (5 if const_expr(keep_addresses) else 4),
+                current_offsets,
+                group if const_expr(keep_addresses) else 0,
+            )
         retained = []
         for item in range_constexpr(group):
             unit = (batch * group + item) * threads + tid
@@ -108,6 +134,5 @@ def store_banked_payload(output: fx.Pointer, staging: fx.Pointer,
                 # data sources can remain available for XNACK replay.
                 retained.append(current_offsets[item])
             if unit < rows * vectors:
-                store(out, word_offset,
-                      value, fx.Int32, 4, cache_modifier=output_cpol)
+                store(out, word_offset, value, fx.Int32, 4, cache_modifier=output_cpol)
         previous.append(fx.Vector.from_elements(retained, fx.Int32))

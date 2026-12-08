@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Own the CCO SDMA queue bank used by receive-routed MegaMoE scatter."""
+"""Own the CCO SDMA queue bank used by token/peer-deduplicated dispatch."""
 
 import os
 import weakref
 
 import torch
 
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
-from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter_sdma import build_queue_probe
-
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    _run_compiled,
+    current_stream_arg,
+    ptr_arg,
+)
+from aiter.ops.flydsl.kernels.uniq_comm.shared_dispatch_communication import (
+    build_queue_probe,
+)
 
 _CONTEXTS = weakref.WeakKeyDictionary()
 
@@ -25,6 +30,7 @@ def prepare_sdma(queues):
     if queues not in (1, 2, 4, 8):
         raise ValueError("SDMA queue count must be 1/2/4/8")
     from aiter.ops.flydsl.uniq_native import preload_sdma_cco
+
     if preload_sdma_cco():
         os.environ.setdefault("UNIQ_SDMA_ENGINE_POLICY", "3")
     os.environ.setdefault("MORI_ENABLE_SDMA", "1")
@@ -37,7 +43,7 @@ class SdmaContext:
     """Share one queue bank and a monotonic epoch across sequential operators."""
 
     def __init__(self, communicator, device, world, rank, queues):
-        from mori.cco import CCODevCommRequirements, GDA_CONNECTION_NONE
+        from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
 
         prepare_sdma(queues)
         self.communicator, self.device = communicator, device
@@ -52,11 +58,20 @@ class SdmaContext:
             raise ValueError("SDMA scatter requires all ranks in the same LSA domain")
         self.epoch = torch.zeros((1,), dtype=torch.int64, device=device)
         slots = torch.empty((world * queues,), dtype=torch.int64, device=device)
-        _run_compiled(build_queue_probe(world=world, queues=queues), self.dev_comm.ptr,
-                      ptr_arg(slots), current_stream_arg())
+        _run_compiled(
+            build_queue_probe(world=world, queues=queues),
+            self.dev_comm.ptr,
+            ptr_arg(slots),
+            current_stream_arg(),
+        )
         torch.cuda.current_stream(device).synchronize()
         values = slots.cpu().view(world, queues).tolist()
-        if any(not value for peer, row in enumerate(values) if peer != rank for value in row):
+        if any(
+            not value
+            for peer, row in enumerate(values)
+            if peer != rank
+            for value in row
+        ):
             self.dev_comm.close()
             raise RuntimeError("MORI did not create all requested SDMA signal slots")
 
