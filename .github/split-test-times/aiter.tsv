@@ -103,7 +103,7 @@ op_tests/test_gemm_a8w8_blockscale_cktile_aq_rowmajor.py	92
 op_tests/test_gemm_a8w8_blockscale_fallback.py	8
 op_tests/test_gemm_a8w8_bpreshuffle_out.py	18
 op_tests/test_gemm_a8w8_bpreshuffle_pad_k.py	10
-op_tests/test_gemm_a8w8_mxfp8_bpreshuffle.py	145
+op_tests/test_gemm_a8w8_mxfp8_bpreshuffle.py	825
 op_tests/test_gemm_codegen.py	5
 op_tests/test_gemm_fusion_sp_qkv_op.py	5
 op_tests/test_gemm_group32_interface.py	5
