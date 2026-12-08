@@ -2827,7 +2827,6 @@ def attention_loop_tensor_subtile_split(
     return M, L, acc
 
 
-
 # LOOP_VARIANT 3 (attention_loop_fp8_folded)
 _P_FP8_SCALE = gl.constexpr(256.0)  # fp8 P is fed to the PV WMMA as P * 256
 _P_FP8_LOG2 = gl.constexpr(8.0)  # log2(_P_FP8_SCALE)
@@ -2880,7 +2879,9 @@ def attention_loop_fp8_folded(
     MERGE_EPI_TDM_WAITS: gl.constexpr = cfg.NUM_BUFFERS == 3
 
     QK_scale = pgm.QK_scale
-    FOLD: gl.constexpr = q.dtype.is_fp8()  # an NVFP4 K never gets here (static_assert: variants 0-2)
+    FOLD: gl.constexpr = (
+        q.dtype.is_fp8()
+    )  # an NVFP4 K never gets here (static_assert: variants 0-2)
     if FOLD:
         P_SHIFT: gl.constexpr = _P_FP8_LOG2
         L = L * _P_FP8_SCALE  # the sink term, in the units of the scaled P
