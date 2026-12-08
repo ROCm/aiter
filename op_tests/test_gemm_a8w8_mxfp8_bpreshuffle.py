@@ -215,6 +215,67 @@ FUSED_SPLITK_CASES = (
 )
 # M of each case: a single row, ragged tiles, and a tile count cluster_m divides or not.
 FUSED_SPLITK_M = (1, 7, 33, 300, 640)
+# (scale block, kernelName without _rsk, N, K, M list): register split-K at split_k
+# 2/3/4/6 (12 fragments per wave), 8 (8 fragments), the K3 decode tiles (96- and
+# 160-row tiles, 2 and 4 splits), mx32, an f16-free bf16 out with ragged M tiles.
+REG_SPLITK_CASES = (
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t96x128x256_mw2_nw2_nb4_sk2_cm1_cn1",
+        12288,
+        7168,
+        (1, 64, 80, 96),
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t96x128x256_mw2_nw2_nb4_sk4_cm1_cn1",
+        7168,
+        12288,
+        (7, 96, 200),
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t96x128x256_mw2_nw2_nb4_sk3_cm1_cn1",
+        1536,
+        12288,
+        (33, 96),
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t96x128x128_mw2_nw2_nb4_sk6_cm1_cn1",
+        1536,
+        7680,
+        (96,),
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x256_mw2_nw2_nb4_sk8_cm1_cn1",
+        2048,
+        16384,
+        (17, 64),
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t160x128x256_mw2_nw2_nb3_sk4_cm1_cn1",
+        7168,
+        12288,
+        (129, 160),
+    ),
+    (
+        128,
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x256_mw1_nw4_nb4_sk2_cm1_cn1",
+        14464,
+        7168,
+        (64, 100),
+    ),
+    (
+        32,
+        "flydsl_mxfp8_32_bpreshuffle_wmma_t64x128x256_mw2_nw2_nb4_sk4_cm1_cn1",
+        1536,
+        7168,
+        (33, 64),
+    ),
+)
 # (kernelName, N, K): the sk1 _qe kernels of the K3 rows.
 MX128_DIRECT_CASES = (
     (
@@ -307,6 +368,62 @@ def test_fused_splitk(block, kernel_name, m, n, k):
         "fused TFLOPS": round(flops / us_fused / 1e6, 1),
         "fused TB/s": round(nbytes / us_fused / 1e6, 2),
         "fused err": err,
+    }
+
+
+@benchmark()
+def test_register_splitk(block, kernel_name, m, n, k):
+    """Register split-K (_rsk) gives the bytes of fused split-K (_fsk: the row-stripe
+    or rank-0 epilogue; both sum the splits in split order), writes nothing outside
+    its M x N output, launches no reduce kernel and replays bitwise under a CUDA graph.
+    """
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as flydsl_gemm
+
+    flydsl_gemm._lazy_import()
+    mx128 = block == 128
+    entry = (
+        flydsl_gemm.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250
+        if mx128
+        else flydsl_gemm.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250
+    )
+    kw = {} if mx128 else {"w_scale_32x32": True}
+    xq, x_scale, weight, w_scale = _fused_splitk_operands(block, m, n, k)
+    ref = run_torch(xq, x_scale, weight, w_scale, (block, block), x_block=block)
+    if mx128:  # the kernel reads the A scale as K-major storage of an (M, K/128) view
+        x_scale = x_scale.t().contiguous().view(*x_scale.shape)
+    w_shuf = shuffle_weight(weight, layout=(16, 16))
+
+    def launch(name):
+        # A store past column N lands in the next row, past the last row in a guard row.
+        guarded = torch.full((m + 2, n), float("nan"), dtype=dtypes.bf16)
+        out = guarded[1 : m + 1]
+        with mock.patch.object(
+            flydsl_gemm.splitk_reduce_launcher,
+            "lazy",
+            wraps=flydsl_gemm.splitk_reduce_launcher.lazy,
+        ) as reduce:
+            res, us = run_flydsl(entry, xq, x_scale, w_shuf, w_scale, out, name, **kw)
+        assert reduce.call_count == 0, f"{name}: launched a reduce kernel"
+        assert guarded[[0, -1]].isnan().all(), f"{name}: wrote outside M={m} N={n}"
+        return res, us
+
+    reg, us_reg = launch(kernel_name + "_rsk")
+    err = assertAllclose(
+        ref, reg.float(), tol_err_ratio=0, msg=f"M={m} N={n} K={k} register: "
+    )
+    fused, us_fused = launch(kernel_name + "_fsk")
+    assert torch.equal(reg, fused), f"{kernel_name}: _rsk != _fsk at M={m}"
+
+    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        entry(xq, w_shuf, x_scale, w_scale, out, kernel_name + "_rsk", **kw)
+    graph.replay()
+    assert torch.equal(out, reg), f"{kernel_name}: graph replay differs at M={m}"
+    return {
+        "fused us": round(us_fused, 2),
+        "register us": round(us_reg, 2),
+        "register err": err,
     }
 
 
@@ -488,9 +605,18 @@ def test_tuner_catalog():
     )
 
     assert catalog.kernels_list.keys().isdisjoint(catalog.k128_sweep_kernels)
-    kernels_by_id = catalog.kernels_list | catalog.k128_sweep_kernels
+    kernels_by_id = (
+        catalog.kernels_list | catalog.k128_sweep_kernels | catalog.reg_splitk_kernels
+    )
     kernel = {ki.name: ki for ki in kernels_by_id.values()}
     prefix = "flydsl_mxfp8_128_bpreshuffle_wmma_"
+    # Register split-K twins: numbered after every earlier kernel, cluster = K splits.
+    assert min(catalog.reg_splitk_kernels) == len(catalog.kernels_list) + len(
+        catalog.k128_sweep_kernels
+    )
+    rsk = kernel[prefix + "t96x128x256_mw2_nw2_nb4_sk4_cm1_cn1_rsk"]
+    assert catalog.kernel_fits_shape(rsk, 96, 7168, 12288)
+    assert not catalog.kernel_fits_shape(rsk, 96, 7168, 7424)  # 29 K tiles over 4
     ki = kernel[prefix + "t16x64x256_mw1_nw4_nb4_sk5_cm1_cn1_fsk"]
     fits = lambda k: catalog.kernel_fits_shape(ki, 16, 1536, k)
     # 28 K tiles split unevenly over 5; not a tile_k multiple; one K tile per split
@@ -564,6 +690,14 @@ if __name__ == "__main__":
             ]
         )
         aiter.logger.info(f"fused split-K summary:\n{df.to_markdown(index=False)}")
+        df = pd.DataFrame(
+            [
+                test_register_splitk(block, name, m, n, k)
+                for block, name, n, k, ms in REG_SPLITK_CASES
+                for m in ms
+            ]
+        )
+        aiter.logger.info(f"register split-K summary:\n{df.to_markdown(index=False)}")
         for name, n, k in MX128_DIRECT_CASES:
             for m in FUSED_SPLITK_M:
                 test_mx128_kernel_direct(name, m, n, k)
