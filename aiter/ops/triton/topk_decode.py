@@ -15,7 +15,7 @@ GMAX = 64  # blocks per row
 CH = 8192  # values a block loads at once
 SEGS = CAP // 2  # candidate slots of a row's blocks' own segments
 # launches the one-block radix kernel is faster on, measured: (rows above, rows up to, width above, width up to)
-RADIX = ((64, 256, 65536, 1 << 30), (256, 1 << 30, 65536, 524288))
+RADIX = ((64, 256, 65536, 1 << 30), (256, 1 << 30, 262144, 524288))
 BLOCKS = 192  # blocks of a launch to aim at (rows x blocks per row)
 
 _scratch: dict = {}
