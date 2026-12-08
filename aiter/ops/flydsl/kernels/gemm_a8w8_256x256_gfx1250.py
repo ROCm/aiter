@@ -635,8 +635,6 @@ def launch_gemm_a8w8_256x256(
             )
             sb_gstride = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
             sa_bound = sa_oob
-            sa_step = SUPER_K if const_expr(a_scale_preshuffled) else SA_PANEL_WIDTH
-            sb_step = SUPER_K
         else:
             SA_SHAPE, SB_SHAPE = (SC_K, tile_m), (N_BLOCKS, SC_K)
             SA_LDS_STRIDE, SB_LDS_STRIDE = (
@@ -895,33 +893,6 @@ def launch_gemm_a8w8_256x256(
                 scale_b=sa_k[wm // 2],
             )
 
-        def _mma_block_range(
-            wm0,
-            wn0,
-            act,
-            wt,
-            sa_k,
-            sb_k,
-            start,
-            count,
-            n_index_fast=False,
-        ):
-            for linear in range_constexpr(count):
-                pos = start + linear
-                i, j = (
-                    (pos // len(wt), pos % len(wt))
-                    if n_index_fast
-                    else (pos % len(act), pos // len(act))
-                )
-                _mma_one(
-                    wm0 + i,
-                    wn0 + j,
-                    act[i],
-                    wt[j],
-                    sa_k,
-                    sb_k,
-                )
-
         if const_expr(c_relocate):
             if tile_idx == 0:
                 workgroup_barrier(use_cluster=use_cluster)
@@ -1043,10 +1014,7 @@ def launch_gemm_a8w8_256x256(
             rocdl.sched_mfma(1)
             rocdl.sched_dsrd(DS_PER_FRAG)
 
-        if const_expr(ASM_PIPE_ACTIVE):
-            WAR_Q0, WAR_Q1, WAR_Q2, WAR_Q3 = (4, 15), (0, 15), (4, 15), (3, 15)
-        else:
-            WAR_Q0, WAR_Q1, WAR_Q2, WAR_Q3 = (4, 15), (0, 11), (4, 11), (3, 10)
+        WAR_Q0, WAR_Q1, WAR_Q2, WAR_Q3 = (4, 15), (0, 11), (4, 11), (3, 10)
         WAR_WAIT_AT = 3
         WAR_PERM_AT = 11
 
@@ -1200,13 +1168,10 @@ def launch_gemm_a8w8_256x256(
         def _compute_stage_lean(
             stage,
             next_stage,
-            bank,
-            next_bank,
             future_slot,
             future_kt,
             fence_outstanding,
             has_next,
-            steady=False,
             boundary=True,
             parity=0,
             sa_super=0,
@@ -1265,7 +1230,6 @@ def launch_gemm_a8w8_256x256(
                 produce,
                 n_fast,
                 pre=None,
-                post=None,
             ):
                 if const_expr(pre is not None):
                     pre()
@@ -1277,7 +1241,12 @@ def launch_gemm_a8w8_256x256(
                 for pos in range_constexpr(half_m * half_n):
                     # MMA then load: the load refills a pinned fragment slot that
                     # this slot's WMMA may still read.
-                    _mma_block_range(wm0, wn0, act, wt, sa_k, sb_k, pos, 1, n_fast)
+                    i, j = (
+                        (pos // half_n, pos % half_n)
+                        if n_fast
+                        else (pos % half_m, pos // half_m)
+                    )
+                    _mma_one(wm0 + i, wn0 + j, act[i], wt[j], sa_k, sb_k)
                     if const_expr(pos in produce):
                         produce[pos]()
                         if const_expr(ASM_PIPE_ACTIVE):
@@ -1290,12 +1259,10 @@ def launch_gemm_a8w8_256x256(
                                 rocdl.sched_mfma(1)
                                 rocdl.sched_dsrd(DS_PER_FRAG // 2)
                             rocdl.sched_barrier(0)
-                if const_expr(post is not None):
-                    post()
 
             nxt = {}
 
-            def _mk(kind, half, key):
+            def _mk(kind, key):
                 """One thunk per WMMA slot. Only the 256-row tile has enough slots for
                 block128 to split per ds_load rather than per fragment."""
                 n = half_m if kind == "a" else half_n
@@ -1308,7 +1275,7 @@ def launch_gemm_a8w8_256x256(
                         Vec(
                             lds_load_b128(
                                 addr,
-                                (half * n + i) * row + span * j,
+                                (n + i) * row + span * j,
                             )
                         )
                     )
@@ -1431,35 +1398,16 @@ def launch_gemm_a8w8_256x256(
                     sa_next = _sa_next(sa_super, int(stage % KPAIR == KPAIR - 1))
                     for sm in range_constexpr(N_SA):
                         w = _stage_load_sa_raw(next_stage, sm, sa_next)
-                        if const_expr(PIN_SCALE_ACTIVE):
-                            w = _pin_scale_word(w, sm)
                         seed_sa[sm].store(Vec.from_elements([w], fx.Int32))
                     for sn in range_constexpr(N_SB):
                         w = _stage_load_sb_raw(next_stage, sn, sa_next)
-                        if const_expr(PIN_SCALE_ACTIVE):
-                            w = _pin_scale_word(w, N_SA + sn)
                         seed_sb[sn].store(Vec.from_elements([w], fx.Int32))
 
                 def _spread(thunks, lo, hi):
                     out = {}
                     if const_expr(len(thunks) == 0):
                         return out
-                    # ASM: ~4× ds_load_b128 per WMMA as one burst. Default: park
-                    # bursts on spaced MMA slots in [lo, hi]. Mid-K dense: park
-                    # consecutive slots from ``lo`` (tighter WMMA↔DS packing).
-                    if const_expr(ASM_PIPE_ACTIVE):
-                        n = len(thunks)
-                        n_bursts = (n + DS_PER_FRAG - 1) // DS_PER_FRAG
-                        span = hi - lo + 1
-                        for b in range_constexpr(n_bursts):
-                            if const_expr(DENSE_MIDK):
-                                slot = min(lo + b, hi)
-                            else:
-                                slot = lo + (b * span) // n_bursts
-                            beg = b * DS_PER_FRAG
-                            end = min(beg + DS_PER_FRAG, n)
-                            out.setdefault(slot, []).extend(thunks[beg:end])
-                        return out
+                    # Park the loads on spaced MMA slots in [lo, hi].
                     pos = list(range(lo, hi + 1))
                     for t_i, t in enumerate(thunks):
                         out.setdefault(pos[t_i * len(pos) // len(thunks)], []).append(t)
@@ -1488,14 +1436,6 @@ def launch_gemm_a8w8_256x256(
                         pre()
                     if const_expr(head is not None):
                         head()
-                    # Producer slots that issue ≥1 ds thunk (a4w4-style n_lead).
-                    lead = [p for p, ts in loads.items() if ts]
-                    n_lead = len(lead)
-                    last_lead = max(lead, default=-1)
-                    # Delimit a sched region so `_asm_sched_hint` can partition
-                    # WMMA vs ds_load inside this quadrant (a4w4 pattern).
-                    if const_expr(ASM_PIPE_ACTIVE):
-                        rocdl.sched_barrier(0)
                     for pos in range_constexpr(len(order)):
                         i, j = order[pos]
                         _mma_one(wm0 + i, wn0 + j, act[i], wt[j], sa_k, sb_k)
@@ -1503,10 +1443,7 @@ def launch_gemm_a8w8_256x256(
                             at[pos]()
                         for t in loads.get(pos, []):
                             t()
-                        # Closing a4w4-style region hint after the last producer.
-                        if const_expr(ASM_PIPE_ACTIVE and pos == last_lead):
-                            _asm_sched_hint(max(0, n_lead - 1))
-                        elif const_expr((not ASM_PIPE_ACTIVE) and pos >= free - 1):
+                        if const_expr(pos >= free - 1):
                             rocdl.sched_barrier(0)
 
                 def _perm_seeds():
@@ -1626,25 +1563,11 @@ def launch_gemm_a8w8_256x256(
             ), "tail seeds collide with the Q3 early seeds"
             q3.update(dict(zip(tail_at, tail)))
 
-            def _seq(thunks, extra=(), start=0):
-                # ASM_PIPE Q0 uses start=4 (WAR gap). Mid-K may bump 0→1 for a
-                # leading pure WMMA when producers leave a free slot.
-                n_slots = half_m * half_n
-                if const_expr(
-                    DENSE_MIDK and start == 0 and (1 + len(thunks) <= n_slots)
-                ):
-                    start = 1
+            def _seq(thunks, start=0):
                 assert (
                     start + len(thunks) <= n_slots
                 ), "producer thunks overflow the quadrant"
-                out = {start + i: t for i, t in enumerate(thunks)}
-                for k in range_constexpr(len(extra)):
-                    at = min(
-                        start + len(thunks) - 1,
-                        start + (len(thunks) // len(extra)) * (k + 1) - 1,
-                    )
-                    out[at] = lambda p=out[at], q=extra[k]: (p(), q())
-                return out
+                return {start + i: t for i, t in enumerate(thunks)}
 
             sched_fence = lambda: rocdl.sched_barrier(0)
             # Mid-K: dense from slot 0. Else WAR gap (start=4) on 256/half=4.
@@ -1661,7 +1584,7 @@ def launch_gemm_a8w8_256x256(
                     0,
                     a0,
                     b0,
-                    _seq(_mk("b", 1, "b1"), start=q0_start),
+                    _seq(_mk("b", "b1"), start=q0_start),
                     False,
                 )
                 _quad(
@@ -1669,7 +1592,7 @@ def launch_gemm_a8w8_256x256(
                     half_n,
                     a0,
                     nxt["b1"],
-                    _seq(_mk("a", 1, "a1")),
+                    _seq(_mk("a", "a1")),
                     q1_fast,
                     pre=sched_fence,
                 )
@@ -1698,7 +1621,7 @@ def launch_gemm_a8w8_256x256(
                     0,
                     a0,
                     b0,
-                    _seq(_mk("a", 1, "a1"), start=q0_start),
+                    _seq(_mk("a", "a1"), start=q0_start),
                     True,
                 )
                 _quad(
@@ -1706,7 +1629,7 @@ def launch_gemm_a8w8_256x256(
                     0,
                     nxt["a1"],
                     b0,
-                    _seq(_mk("b", 1, "b1")),
+                    _seq(_mk("b", "b1")),
                     q1_fast,
                     pre=sched_fence,
                 )
@@ -1866,15 +1789,7 @@ def launch_gemm_a8w8_256x256(
             slot = g // KPAIR
             delta = rev_delta + slot_delta[slot]
             delta = (delta < last_delta).select(delta, last_delta)
-            return (
-                g,
-                (g + 1) % UNROLL,
-                g % 2,
-                (g + 1) % 2,
-                slot,
-                delta,
-                fence_outstanding,
-            )
+            return (g, (g + 1) % UNROLL, slot, delta, fence_outstanding)
 
         def _run_steady(owner_parity):
             for rev in range(n_full):
@@ -1890,7 +1805,6 @@ def launch_gemm_a8w8_256x256(
                     boundary = g % KPAIR == KPAIR - 1
                     _compute_stage_lean(
                         *args,
-                        True,
                         True,
                         boundary,
                         owner_parity,
@@ -1925,8 +1839,6 @@ def launch_gemm_a8w8_256x256(
                 _compute_stage_lean(
                     g,
                     (g + 1) % UNROLL,
-                    g % 2,
-                    (g + 1) % 2,
                     g // KPAIR,
                     (
                         pref_delta[g // KPAIR]
@@ -1935,7 +1847,6 @@ def launch_gemm_a8w8_256x256(
                     ),
                     num_buffers - 2 - g // KPAIR,
                     g < UNROLL - 1,
-                    False,
                     g % KPAIR == KPAIR - 1,
                     0,
                     (fx.Int32(n_full), g // KPAIR),
