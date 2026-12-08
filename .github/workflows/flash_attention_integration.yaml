@@ -431,8 +431,8 @@ jobs:
     container:
       image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       credentials:
-        username: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-        password: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_PASSWORD }}
       options: --user root --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video --shm-size 32g --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
     steps:
       - name: Checkout aiter repo
