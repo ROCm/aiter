@@ -228,9 +228,12 @@ def err_stats(out, ref):
 
 
 def acc_gate(s, t):
-    """Section 0 accuracy gate of one arm's stats s against Triton's t."""
+    """Section 0 accuracy gate of one arm's stats s against Triton's t on the same rows: rel L2 within 1.05x Triton's,
+    cosine at most 1e-4 below, and gain <o,r>/<r,r> within 0.003 of Triton's gain. The gain bar is relative: on
+    layer 1's flat rows fp8 attention shrinks the output by up to 0.6 %, Triton's included (all 16384 rows of the 39
+    dumps: Triton's gain 0.9940-0.9997, three dumps outside 1 +/- 0.003)."""
     return (s["rel_l2"] <= GATE_ERR * t["rel_l2"] and s["cos"] >= t["cos"] - GATE_COS
-            and abs(s["gain"] - 1) <= GATE_GAIN)
+            and abs(s["gain"] - t["gain"]) <= GATE_GAIN)
 
 
 # ----------------------------------------------------------------------------- timing
