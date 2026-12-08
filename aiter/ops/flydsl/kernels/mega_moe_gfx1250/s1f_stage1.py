@@ -1402,6 +1402,7 @@ def make_s1f_stage1(
     trace=None,
     pref_kb=0,
     retire_idle=None,
+    poll_sleep=None,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1456,6 +1457,8 @@ def make_s1f_stage1(
     for every variant sharing one control block. ``ctas_per_cu``: how many
     CTAs of this grid share a CU, for the LDS residency check.
 
+    ``poll_sleep`` (default POLL_SLEEP): s_sleep units between flag polls.
+
     ``trace`` (default ``AITER_S1F_TRACE``): per-CTA timestamps in the control
     block (see TRACE_OFF). ``retire_idle`` (default ``AITER_S1F_RETIRE_IDLE``,
     0: off): idle polls after which a storer retires its oldest op.
@@ -1472,6 +1475,9 @@ def make_s1f_stage1(
     """
     TRACE = S1F_TRACE if trace is None else bool(trace)
     RETIRE_IDLE = int(S1F_RETIRE_IDLE if retire_idle is None else retire_idle)
+    PS = int(POLL_SLEEP if poll_sleep is None else poll_sleep)
+    if not 1 <= PS <= 127:
+        raise ValueError(f"poll_sleep={PS} must be in [1, 127] (a 7-bit s_sleep)")
     PREF_KB = int(pref_kb)
     if PREF_KB < 0:
         raise ValueError(f"pref_kb={pref_kb} must be >= 0")
@@ -1712,7 +1718,7 @@ def make_s1f_stage1(
                 f"{ctas_per_cu} CTAs of {ARENA_LDS + 256} B LDS do not fit one CU"
             )
         kname = (
-            f"s1f_stage1_p{P}_w{G}_gm{GM}_r{R}d{D}s{S}_ps{POLL_SLEEP}"
+            f"s1f_stage1_p{P}_w{G}_gm{GM}_r{R}d{D}s{S}_ps{PS}"
             + f"_mb{RBK}i{MB_ST_INFL}l{MB_LD_INFL}"
             + f"_poll{POLL}"
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
@@ -2441,7 +2447,7 @@ def make_s1f_stage1(
                                 while (ok == fx.Int32(0)) & (
                                     spent < fx.Int32(SPIN_LIMIT)
                                 ):
-                                    fx.rocdl.s_sleep(POLL_SLEEP)
+                                    fx.rocdl.s_sleep(PS)
                                     ok = ready_sub(flag_load_sub(m), ts)
                                     spent = spent + fx.Int32(1)
                             elif const_expr(POLL):
@@ -2449,7 +2455,7 @@ def make_s1f_stage1(
                                 bits = ready_bits(flag_load(m), mask)
                                 spent = fx.Int32(0)
                                 while (bits != full) & (spent < fx.Int32(SPIN_LIMIT)):
-                                    fx.rocdl.s_sleep(POLL_SLEEP)
+                                    fx.rocdl.s_sleep(PS)
                                     bits = ready_bits(flag_load(m), mask)
                                     spent = spent + fx.Int32(1)
                             else:
@@ -2467,7 +2473,7 @@ def make_s1f_stage1(
                                     lane,
                                     fx.Int32(npes - 1),
                                     fx.Int32(SPIN_LIMIT),
-                                    POLL_SLEEP,
+                                    PS,
                                 )
                             if (spent & fx.Int32(0xFFFFFF)) >= fx.Int32(SPIN_LIMIT):
                                 _trap()
