@@ -59,7 +59,7 @@ inline bool mla_ps1_rows_packed_shape(const std::string_view arch_id,
 {
     return flydsl_ps1 && (arch_id == "gfx1250" || arch_id == "gfx1250-strict") &&
            (q_dtype == AITER_DTYPE_fp8) && (kv_dtype == AITER_DTYPE_fp8) && (num_heads == 96) &&
-           (max_seqlen_qo == 5);
+           ((max_seqlen_qo == 4) || (max_seqlen_qo == 5));
 }
 
 // Unset selects automatically; 1 skips the profitability check and 0 disables packing.
