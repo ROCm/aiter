@@ -5,37 +5,14 @@
     "into gen_co/gfx950/a8w8_mxfp8_bpreshuffle/, with its build_info.json).",
     "",
     "gfx950 entries (tag a8w8_mxfp8_bpreshuffle_co: 2x2 waves, B_K 128):",
-    "  kid            local to the a8w8_mxfp8_bpreshuffle/gfx950/CU namespace: 0 256x256 \"nob\"; 1-6 \"np\" 256x256, 256x128,",
+    "  kid            local to the a8w8_mxfp8_bpreshuffle/gfx950/CU namespace: 1-6 \"np\" 256x256, 256x128,",
     "                 128x256, 128x128, 192x256, 256x192; 7-11 persistent, 12-16 \"sk\" 256x128 .. 256x192.",
     "  variant        \"\" persistent, \"np\" one tile per block, \"sk\" split-K (fp32 partials summed by",
-    "                 splitk_reduce_kernel) -- any M, N % 16; \"nob\" one tile per block without M/N boundary",
-    "                 handling (M % B_M, N % B_N).",
+    "                 splitk_reduce_kernel) -- any M, N % 16.",
     "  A kid has one image: opus_gemm_gfx950_a8w8_mxfp8_bpreshuffle_co_{B_M}x{B_N}x{B_K}[_{variant}].co.",
     "  block_size, tile, wave_layout [T_M, T_N], launch_bounds and device_flags as in co_kernels.json."
   ],
   "gfx950": [
-    {
-      "kid": 0,
-      "tag": "a8w8_mxfp8_bpreshuffle_co",
-      "block_size": 256,
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "launch_bounds": [
-        256,
-        1
-      ],
-      "device_flags": [
-        "-ffast-math"
-      ],
-      "variant": "nob"
-    },
     {
       "kid": 1,
       "tag": "a8w8_mxfp8_bpreshuffle_co",

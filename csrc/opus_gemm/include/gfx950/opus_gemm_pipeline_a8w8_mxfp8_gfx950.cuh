@@ -1789,10 +1789,20 @@ __device__ __forceinline__ void gemm_a8w8_mxfp8_body(opus_gemm_mxfp8_kargs_gfx95
     constexpr int VEC_OUT = 16 / sizeof(D_C);                                            // 8 bf16 = 16 B
     static_assert(T::B_M * c_lds_stride * sizeof(D_C) <= smem_all_bytes);
     auto s_c = make_smem(reinterpret_cast<D_C*>(smem_ab));
-    auto p_coord_c = opus::make_tuple(wave_id_m, lane_id % mma.grpn_c, wave_id_n, lane_id / mma.grpn_c);
+    // The shuffled-B 256x256 boundary image has no VGPR to keep the thread id through the main loop (it is spilled to
+    // scratch, about 1.5 % of a K = 1536 tile): its output offsets take the lane id from mbcnt over an opaque mask, so
+    // they are computed here.  The other images keep the thread id (the persistent ones would spill more SGPRs).
+    constexpr bool OUT_LANE_LATE = T::B_SHUF && T::BOUNDARY && !TILE_LIST && T::B_M == 256 && T::B_N == 256;
+    int out_lane = lane_id, output_thread_id = static_cast<int>(thread_id_x());
+    if constexpr (OUT_LANE_LATE) {
+        unsigned int out_mask = ~0u;
+        asm volatile("" : "+s"(out_mask));
+        out_lane = static_cast<int>(__builtin_amdgcn_mbcnt_hi(out_mask, __builtin_amdgcn_mbcnt_lo(out_mask, 0u)));
+        output_thread_id = wave_id * T::WARP_SIZE + out_lane;
+    }
+    auto p_coord_c = opus::make_tuple(wave_id_m, out_lane % mma.grpn_c, wave_id_n, out_lane / mma.grpn_c);
     auto u_sc = partition_layout_c<T::VEC_C>(mma, opus::make_tuple(opus::number<c_lds_stride>{}, 1_I), p_coord_c);
     auto sc_offset = [&](int half_tile_m, int half_tile_n) { return half_tile_m * T::HALF_B_M * c_lds_stride + half_tile_n * T::HALF_B_N; };
-    const int output_thread_id = static_cast<int>(thread_id_x());
     // bf16 C: LDS -> global, one quadrant.
     // BOUNDARY: columns past N go to an element offset past the tile's buffer range (byte offset 2^31).  When every copy of a
     // thread has the same column (BLOCK_SIZE * 8 a multiple of HALF_B_N) the offset is computed once per quadrant.

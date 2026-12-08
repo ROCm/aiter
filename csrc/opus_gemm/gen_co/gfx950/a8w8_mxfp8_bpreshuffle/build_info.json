@@ -8,42 +8,10 @@
     "-cuid=<symbol>"
   ],
   "device_clang": "clang version 24.0.0git (https://github.com/yuyzhang512/llvm-project.git 49c41889681640665400cb01c9fbb4c0a024cde4)",
-  "hip_clang_path": "/root/llvm-project/build/bin",
+  "hip_clang_path": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
   "kernels": [
     {
-      "co_sha256": "cb600cecd904ed6b1562bbc38648c1456b7af0946900a39acf4c044813da0334",
-      "device_flags": [
-        "-ffast-math"
-      ],
-      "elf_flags": 1359,
-      "elf_machine": 224,
-      "elf_processor_id": 79,
-      "group_segment_fixed_size": 163840,
-      "kernarg_segment_size": 112,
-      "kid": 0,
-      "launch_bounds": [
-        256,
-        1
-      ],
-      "layout": "nt",
-      "offload_arch": "gfx950",
-      "sgpr_count": 68,
-      "sgpr_spill_count": 0,
-      "status": "ready",
-      "symbol": "opus_gemm_gfx950_a8w8_mxfp8_bpreshuffle_co_256x256x128_nob",
-      "tile": [
-        256,
-        256,
-        128
-      ],
-      "traits_args": "256, 256, false, false, 1, false, true",
-      "undefined_symbols": [],
-      "variant": "nob",
-      "vgpr_count": 512,
-      "vgpr_spill_count": 0
-    },
-    {
-      "co_sha256": "b531da5fbdf580b020ea1a8748f4cc913d826e3e050303829688bd17050fe8e7",
+      "co_sha256": "792f899b82beed033409d153cb6078032df9647343eb2b4e3d72eefa72dfa02d",
       "device_flags": [
         "-ffast-math"
       ],
@@ -72,7 +40,7 @@
       "undefined_symbols": [],
       "variant": "np",
       "vgpr_count": 512,
-      "vgpr_spill_count": 2
+      "vgpr_spill_count": 0
     },
     {
       "co_sha256": "a8229ec37fabcedb29234a2202cf18a8c726a38b9193408b83cb5bbb82d205c4",

@@ -373,17 +373,12 @@ def test_opus_route(m, n, k, kid, split_k):
 
 def check_opus_route_fallbacks():
     """A libtype "opus" row beyond its own dense shape: a ragged M under a
-    padded-M "nob" row (its tile's "np" kid), a strided out and a strided XQ."""
+    padded-M row (the row's own kid runs it), a strided out and a strided XQ."""
     import aiter.ops.opus as opus_pkg
     from aiter.ops import gemm_op_a8w8
 
     kids = opus_registry(BPRESHUFFLE)
-    nob, inst = next((k, i) for k, i in kids.items() if i.co_variant == "nob")
-    np_kid = next(
-        k
-        for k, i in kids.items()
-        if i.co_variant == "np" and (i.B_M, i.B_N) == (inst.B_M, inst.B_N)
-    )
+    np_kid, inst = next((k, i) for k, i in kids.items() if i.co_variant == "np")
     n, k = 3 * inst.B_N, 768
     real_config, real_opus_gemm = (
         gemm_op_a8w8._get_mxfp8_bpreshuffle_config,
@@ -400,9 +395,9 @@ def check_opus_route_fallbacks():
     opus_pkg.opus_gemm = spy
     try:
         for case, m, want in (
-            ("ragged M under a nob row", 2 * inst.B_M + 1, np_kid),
-            ("strided out", 2 * inst.B_M, nob),
-            ("strided XQ", 2 * inst.B_M, nob),
+            ("ragged M under a padded-M row", 2 * inst.B_M + 1, np_kid),
+            ("strided out", 2 * inst.B_M, np_kid),
+            ("strided XQ", 2 * inst.B_M, np_kid),
         ):
             xq, x_scale, wq, w_scale, _, b = opus_inputs(m, n, k, "NT", BPRESHUFFLE)
             a = xq
@@ -827,15 +822,10 @@ def main():
     kids = opus_registry(BPRESHUFFLE)
     # Each row must be one the kid runs (K % (split_k * 256) for split-K):
     # the injected config skips the tuned-row check the real lookup makes.
+    np_kid = next(k for k, i in kids.items() if i.co_variant == "np")
     route = [
-        (
-            2048,
-            1536,
-            7168,
-            next(k for k, i in kids.items() if i.co_variant == "nob"),
-            0,
-        ),
-        (304, 416, 768, next(k for k, i in kids.items() if i.co_variant == "np"), 0),
+        (2048, 1536, 7168, np_kid, 0),
+        (304, 416, 768, np_kid, 0),
         (304, 416, 1024, next(k for k, i in kids.items() if i.co_variant == "sk"), 2),
     ]
     summarize(

@@ -2852,9 +2852,9 @@ gfx1250_4wave_co_kernels_declared = {
 #     [K, M]; TN both.  A [K, M] needs M % 16, B [K, N] N % 16.
 #   a8w8_mxfp8_bpreshuffle: NT, B = shuffle_weight([N, K], layout=(16, 16)) (aiter
 #     gemm_a8w8_mxfp8_bpreshuffle).
-# Both families have the same 17 tiles / variants (co_kernels_gfx950_<family>.json;
-# B_K 128), a8w8_mxfp8_bpreshuffle as kids 0-16, a8w8_mxfp8 as kids 100-116:
-#   0 / 100: 256x256 one tile per block without M/N boundary handling ("nob");
+# Both families have the same tiles / variants (co_kernels_gfx950_<family>.json;
+# B_K 128), a8w8_mxfp8_bpreshuffle as kids 1-16, a8w8_mxfp8 as kids 100-116:
+#   100: 256x256 one tile per block without M/N boundary handling ("nob"; a8w8_mxfp8 only);
 #   1-6 / 101-106: one tile per block ("np"): 256x256, 256x128, 128x256, 128x128, 192x256, 256x192;
 #   7-11 / 107-111: persistent, 12-16 / 112-116: split-K ("sk", fp32 partials summed by
 #   splitk_reduce_kernel): 256x128, 128x256, 128x128, 192x256, 256x192 (no persistent /

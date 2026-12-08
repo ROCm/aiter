@@ -3163,28 +3163,17 @@ _MXFP8_TUNED_KEYS = ["gfx", "cu_num", "M", "N", "K", "w_scale_block"]
 @functools.lru_cache(maxsize=1024)
 def _opus_mxfp8_kid(M: int, N: int, K: int, kernel_name: str, split_k: int = 0):
     """Local kid serving a libtype "opus" row that names the OPUS
-    a8w8_mxfp8_bpreshuffle instance ``kernel_name``, or None when none runs
-    (M, N, K) with ``split_k``. A "nob" kid runs whole tiles only, so a ragged
-    M under a padded-M row runs the "np" kid of the same tile."""
+    a8w8_mxfp8_bpreshuffle instance ``kernel_name``, or None when it does not
+    run (M, N, K) with ``split_k``."""
     from csrc.opus_gemm.opus_gemm_common import get_registry
 
     from .opus.gemm_op_a8w8 import a8w8_mxfp8_kid_runs
 
     kids = get_registry("a8w8_mxfp8_bpreshuffle", get_gfx(), get_cu_num())
-    named = next((inst for inst in kids.values() if inst.name == kernel_name), None)
-    if named is None:
-        raise ValueError(f"Invalid tuned OPUS kernel {kernel_name}")
-    tile = (named.B_M, named.B_N, named.B_K)
-    variants = ("nob", "np") if named.co_variant == "nob" else (named.co_variant,)
-    for variant in variants:
-        for kid, inst in kids.items():
-            if (
-                inst.co_variant == variant
-                and (inst.B_M, inst.B_N, inst.B_K) == tile
-                and a8w8_mxfp8_kid_runs(inst, M, N, K, split_k)
-            ):
-                return kid
-    return None
+    for kid, inst in kids.items():
+        if inst.name == kernel_name:
+            return kid if a8w8_mxfp8_kid_runs(inst, M, N, K, split_k) else None
+    raise ValueError(f"Invalid tuned OPUS kernel {kernel_name}")
 
 
 @functools.lru_cache(maxsize=1)
