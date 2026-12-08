@@ -96,6 +96,79 @@ def _flydsl_mla_reduce_supported(
     )
 
 
+def _flydsl_qh64_bf16_decode_supported(
+    q,
+    kv_buffer,
+    o,
+    kv_indptr,
+    kv_indices,
+    max_seqlen_q,
+    page_size,
+    nhead_kv,
+    q_scale,
+    kv_scale,
+    return_logits,
+    cp_world_size,
+    g_kv_indptr,
+) -> bool:
+    """Whether mla_decode_fwd runs the gfx950 FlyDSL BF16 64-head decode.
+
+    The kernel takes one query per batch. With max_seqlen_q == 1, total_q == B
+    means that every batch has exactly one query, so the check needs no read of
+    qo_indptr on the host.
+    """
+    if (
+        get_gfx_runtime() != "gfx950"
+        or isinstance(max_seqlen_q, bool)
+        or max_seqlen_q != 1
+        or page_size != 1
+        or nhead_kv != 1
+        or return_logits
+        or q_scale is not None
+        or kv_scale is not None
+        or cp_world_size != 1
+        or g_kv_indptr is not None
+    ):
+        return False
+    if q.dtype != dtypes.bf16 or kv_buffer.dtype != dtypes.bf16:
+        return False
+    if q.ndim != 3 or kv_buffer.ndim != 4 or o.ndim != 3:
+        return False
+    batch = kv_indptr.numel() - 1
+    return (
+        tuple(q.shape) == (batch, 64, 576)
+        and tuple(kv_buffer.shape[1:]) == (1, 1, 576)
+        and tuple(o.shape) == (batch, 64, 512)
+        and o.dtype == dtypes.bf16
+        and kv_indptr.dtype == dtypes.i32
+        and kv_indices.dtype == dtypes.i32
+        and q.is_contiguous()
+        and kv_buffer.is_contiguous()
+        and o.is_contiguous()
+        and _flydsl_qh64_faster(batch, kv_indices.numel())
+    )
+
+
+# (max mean KV length, min batch) where the FlyDSL kernel is faster than the
+# KV-split ASM path on MI355X. It runs one CTA per batch, so it needs enough
+# batches to fill the CUs, and more of them as each batch gets longer. Below
+# _FLYDSL_QH64_MIN_KV the two paths are within 2 us, so ASM stays.
+_FLYDSL_QH64_MIN_BATCH = ((256, 16), (640, 96), (1024, 128), (2048, 160))
+_FLYDSL_QH64_MIN_KV = 64
+
+
+def _flydsl_qh64_faster(batch: int, kv_capacity: int) -> bool:
+    """kv_capacity is the kv_indices length, an upper bound of the total KV
+    length, so the mean is not underestimated."""
+    if batch <= 0:
+        return False
+    mean_kv = -(-kv_capacity // batch)
+    return mean_kv >= _FLYDSL_QH64_MIN_KV and any(
+        mean_kv <= max_kv and batch >= min_batch
+        for max_kv, min_batch in _FLYDSL_QH64_MIN_BATCH
+    )
+
+
 def _flydsl_mla_reduce_enabled() -> bool:
     """Opt-in gate for the FlyDSL MLA reduce port.
 
@@ -1299,6 +1372,29 @@ def mla_decode_fwd(
     total_s, nhead, v_head_dim = o.shape
     bs = qo_indptr.shape[0] - 1
     total_kv = kv_indices.shape[0]
+
+    if not kv_shuffled_flag and _flydsl_qh64_bf16_decode_supported(
+        q,
+        kv_buffer,
+        o,
+        kv_indptr,
+        kv_indices,
+        max_seqlen_q,
+        page_size,
+        nhead_kv,
+        q_scale,
+        kv_scale,
+        return_logits,
+        cp_world_size,
+        g_kv_indptr,
+    ):
+        from aiter.ops.flydsl.mla_kernels import flydsl_mla_decode_qh64_bf16_gfx950
+
+        lse = torch.empty((bs, nhead), dtype=dtypes.fp32, device=device)
+        flydsl_mla_decode_qh64_bf16_gfx950(
+            q, kv_buffer, kv_indptr, kv_indices, o, lse, sm_scale
+        )
+        return o, (lse if return_lse else None)
 
     persistent_mode = work_meta_data is not None
 
