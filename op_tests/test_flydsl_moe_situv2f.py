@@ -8,9 +8,10 @@ experts, top-16, per_1x32 MXFP4, SiTUv2 beta 4 / linear_beta 25;
 
   - beta-4 SiTUv2 takes ``situv2f`` on FP4 activations only (A8W4 keeps
     ``situv2``);
-  - with ``AITER_MOE_SITUV2_FAST`` on and off, ``fused_moe`` launches only
-    ``situv2f`` / only ``situv2`` GEMM1 kernels, and both are within the A4W4
-    tolerance of an fp32 torch MoE reference
+  - at a decode and two prefill sizes, with ``AITER_MOE_SITUV2_FAST`` on and
+    off, ``fused_moe`` launches only ``situv2f`` / only ``situv2`` GEMM1
+    kernels, and both are within the A4W4 tolerance of an fp32 torch MoE
+    reference
     (``aiter.moev2.reference.torch_moe``, with the activations quantized to
     MXFP4 per 1x32 before each GEMM as the kernels do);
   - the fast epilogue stays within max abs 0.05 / relative L2 1e-2 of the
@@ -35,15 +36,16 @@ from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 E, TOPK, D, INTER = 896, 16, 3584, 384
 BETA, LBETA = 4.0, 25.0
-# A4W4 tolerance: both activations are rounded to MXFP4, and the kernels round
-# the GEMM1 output to bf16 before its MXFP4 quant, so a few elements land on the
-# other side of an FP4 rounding boundary than in the reference.
+# A4W4 tolerance: both activations are rounded to MXFP4, and the reference
+# quantizes the GEMM1 output from bf16 where the kernels quantize it from fp32,
+# so a few elements land on the other side of an FP4 rounding boundary.
 ATOL, RTOL, TOL_ERR_RATIO, MAX_REL_L2 = 0.05, 0.05, 1e-3, 0.05
 # situv2f against the exact epilogue (both through the same kernels otherwise):
 # only the MXFP4 rounding of a few GEMM1 outputs may flip.
 FAST_MAX_ABS, FAST_MAX_REL_L2 = 0.05, 1e-2
-# Token counts whose tuned rows run the FlyDSL MXFP4 GEMM1 (the 4096 and 8192 rows).
-TOKENS = (2304, 8000)
+# Token counts whose tuned rows run the FlyDSL MXFP4 GEMM1: a decode row (64,
+# block_m 16 with inline activation quant) and two prefill rows (4096, 8192).
+TOKENS = (64, 2304, 8000)
 SUPPORTED_GFX = ["gfx950"]
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

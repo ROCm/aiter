@@ -12,9 +12,11 @@ from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.mxfp4_kname import MXFP4_G1_VARIANTS
 
 # SiTUv2 with beta 4 on FP4 activations (A4W4) runs the shared-exponential
-# epilogue (act "situv2f"): 3 transcendentals per output instead of 6, small
-# numeric change, checked on Kimi-K3.1 A4W4 only (A8W4 keeps situv2). 0 keeps
-# the situv2 epilogue.
+# epilogue (act "situv2f"), at every token count: 3 transcendentals per output
+# instead of 6, small numeric change, checked on Kimi-K3.1 A4W4 only (A8W4 keeps
+# situv2). AITER_MOE_SITUV2_FAST=0, read at import, keeps the situv2 epilogue:
+# a rollback switch, to be removed with that path once a release has run with
+# situv2f.
 _SITUV2_FAST = os.environ.get("AITER_MOE_SITUV2_FAST", "1") == "1"
 
 
