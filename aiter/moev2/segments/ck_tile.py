@@ -630,9 +630,15 @@ class CktileGemm1(Stage1):
         kwargs = {}
         if "post_activation_layout" in options:
             kwargs["post_activation_layout"] = options["post_activation_layout"]
+        # CK-Tile skips the last n_pad_zeros rows of w1: only up's pad on "standard"
+        _n_pad_halves = (
+            2
+            if layout.g1u1 and options.get("post_activation_layout") != "standard"
+            else 1
+        )
         return functools.partial(
             cktile_moe_stage1,
-            n_pad_zeros=layout.intermediate_pad // 64 * 64 * (2 if layout.g1u1 else 1),
+            n_pad_zeros=layout.intermediate_pad // 64 * 64 * _n_pad_halves,
             k_pad_zeros=layout.hidden_pad // 128 * 128,
             activation=p.activation.activation,
             split_k=options["split_k"],
