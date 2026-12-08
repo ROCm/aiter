@@ -25,13 +25,23 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 
 from aiter.ops.flydsl.kernels.mxfp6_a_store import StoreAMxfp6
-from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
 
 WAVES = 4
 CHUNK = 512  # columns per chunk: 64 lanes x 8
 
 
-def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, residual: bool = True, add_one: bool = False):
+def compile_residual_norm_quant(
+    D: int,
+    eps: float,
+    rows_per_wave: int = 1,
+    residual: bool = True,
+    add_one: bool = False,
+):
     """Launcher ``(x, res, gate, mul, add, res_out, a_packed, a_scales, rows, stream)``;
     every argument but ``rows`` and ``stream`` is an Int64 device address. ``x``,
     ``res`` and ``res_out`` are BF16 [rows, D] (``res_out`` may be ``res``), the vectors
@@ -50,7 +60,12 @@ def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, resi
     UNITS = D // 8  # 8-element units per row
     R = rows_per_wave
 
-    @flyc.kernel(name=f"flydsl_residual_norm_quant_d{D}_r{R}" + ("" if residual else "_nores") + ("_p1" if add_one else ""), known_block_size=[WAVES * 64, 1, 1])
+    @flyc.kernel(
+        name=f"flydsl_residual_norm_quant_d{D}_r{R}"
+        + ("" if residual else "_nores")
+        + ("_p1" if add_one else ""),
+        known_block_size=[WAVES * 64, 1, 1],
+    )
     def kernel(
         x: fx.Int64,
         res: fx.Int64,
@@ -68,8 +83,15 @@ def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, resi
         nbytes = fx.Int64(rows) * (D * 2)
         xb = ptr_buf_tensor(x, fx.BFloat16, unit_elems=8, num_records_bytes=nbytes)
         rb = ptr_buf_tensor(res, fx.BFloat16, unit_elems=8, num_records_bytes=nbytes)
-        ob = ptr_buf_tensor(res_out, fx.BFloat16, unit_elems=8, num_records_bytes=nbytes)
-        vec = [ptr_buf_tensor(p, fx.Float32, unit_elems=4, num_records_bytes=fx.Int64(D * 4)) for p in (gate, mul, add)]
+        ob = ptr_buf_tensor(
+            res_out, fx.BFloat16, unit_elems=8, num_records_bytes=nbytes
+        )
+        vec = [
+            ptr_buf_tensor(
+                p, fx.Float32, unit_elems=4, num_records_bytes=fx.Int64(D * 4)
+            )
+            for p in (gate, mul, add)
+        ]
         store_a = StoreAMxfp6(a_packed, a_scales, rows, D, lane)
         rws = [row0 + i for i in range(R)]
         valid = [rw < rows for rw in rws]
@@ -87,7 +109,11 @@ def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, resi
         loaded = [
             [
                 (
-                    buf_copy_load(xb, base[i] + c * 64 + lane, fx.BFloat16, 8) if residual else None,
+                    (
+                        buf_copy_load(xb, base[i] + c * 64 + lane, fx.BFloat16, 8)
+                        if residual
+                        else None
+                    ),
                     buf_copy_load(rb, base[i] + c * 64 + lane, fx.BFloat16, 8),
                 )
                 for c in range(CHUNKS)
@@ -102,8 +128,16 @@ def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, resi
                     unit = base[i] + c * 64 + lane
                     xv = loaded[i][c][0].to(fx.Float32)
                     rv = loaded[i][c][1].to(fx.Float32)
-                    r = fx.Vector.from_elements([rv[k] + xv[k] * g[k] for k in range(8)], fx.Float32).to(fx.BFloat16)
-                    buf_copy_store(ob, valid[i].select(unit, fx.Int32(0x7FFFFFFF // 16)), r, fx.BFloat16, 8)
+                    r = fx.Vector.from_elements(
+                        [rv[k] + xv[k] * g[k] for k in range(8)], fx.Float32
+                    ).to(fx.BFloat16)
+                    buf_copy_store(
+                        ob,
+                        valid[i].select(unit, fx.Int32(0x7FFFFFFF // 16)),
+                        r,
+                        fx.BFloat16,
+                        8,
+                    )
                 else:
                     r = loaded[i][c][1]
                 kept[i].append(r)
@@ -132,10 +166,17 @@ def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, resi
                 m = [fx.Float32(1.0) + x for x in m]
             for i in range_constexpr(R):
                 rf = kept[i][c].to(fx.Float32)
-                y = fx.Vector.from_elements(
-                    [(rf[k] - means[i]) * rstds[i] * m[k] + a[k] for k in range(8)], fx.Float32
-                ).to(fx.BFloat16).to(fx.Float32)
-                store_a.store_row([y[k] for k in range(8)], rws[i], c * CHUNK + lane * 8)
+                y = (
+                    fx.Vector.from_elements(
+                        [(rf[k] - means[i]) * rstds[i] * m[k] + a[k] for k in range(8)],
+                        fx.Float32,
+                    )
+                    .to(fx.BFloat16)
+                    .to(fx.Float32)
+                )
+                store_a.store_row(
+                    [y[k] for k in range(8)], rws[i], c * CHUNK + lane * 8
+                )
 
     @flyc.jit
     def launch(
@@ -151,7 +192,9 @@ def compile_residual_norm_quant(D: int, eps: float, rows_per_wave: int = 1, resi
         stream: fx.Stream,
     ):
         kernel(x, res, gate, mul, add, res_out, a_packed, a_scales, rows).launch(
-            grid=((rows + WAVES * R - 1) // (WAVES * R), 1, 1), block=(WAVES * 64, 1, 1), stream=stream
+            grid=((rows + WAVES * R - 1) // (WAVES * R), 1, 1),
+            block=(WAVES * 64, 1, 1),
+            stream=stream,
         )
 
     return launch
