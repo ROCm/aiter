@@ -7,7 +7,7 @@
 #   run:        REPEATS x (config,page) gpuq jobs, each timing every arm in one process (--arms) on shared inputs and
 #               reference: private copy of $OUT/cache_both, --expect-cached (CACHE MISS + exit 3 on any compile or
 #               new entry), results in $OUT/<arm>/r<k>/, logs in $OUT/r<k>/.
-# Env: CONFIGS PAGES SCENARIO_SET SCENARIOS ARMS REPEATS DUR TMO MAXJOBS (shards in flight). AITER_UA_SPLIT_POLICY is set
+# Env: CONFIGS PAGES SCENARIO_SET SCENARIOS ARMS REPEATS DUR TMO (see LEASE table) MAXJOBS (shards in flight). AITER_UA_SPLIT_POLICY is set
 # per arm here, so do not set it yourself. Rebuild after any source edit.
 set -u
 MODE=${1:?usage: $0 <precompile|run> <outdir>}
@@ -18,8 +18,15 @@ SCENARIO_SET=${SCENARIO_SET:-main}
 SCENARIOS=${SCENARIOS:-all}
 ARMS=${ARMS:-"host tile"}
 REPEATS=${REPEATS:-3}
-DUR=${DUR:-1m}
-TMO=${TMO:-55}
+# Lease --time per (config,page), seconds: ceil-to-5s(1.3 x max both-arms estimate over 3 repeats), floor 20. The estimate is
+# host_total + tile_total - (import + reference + gluon_first) from single-arm /tmp/ab_full logs. DUR (e.g. 45s), if set,
+# overrides the table for every job; unlisted (config,page) fall back to 30s. gpuq never cancels an overrun, so the
+# lease only has to be accurate; TMO is the in-job hang guard, default max(2 x lease, 60s).
+declare -A LEASE=(
+  [h24k4_p16]=45 [h24k4_p64]=45 [h12k2_p16]=35 [h12k2_p64]=35 [h6k1_p16]=30 [h6k1_p64]=30 [h3k1_p16]=25 [h3k1_p64]=25
+  [h16k1_p16]=40 [h16k1_p64]=35 [h8k1_p16]=30 [h8k1_p64]=30 [h8k2_p16]=30 [h8k2_p64]=30)
+DUR=${DUR:-}
+TMO=${TMO:-}
 MAXJOBS=${MAXJOBS:-12}
 SCRIPT=op_tests/op_benchmarks/flydsl/sweep_ua_qwen38_generalization.py
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
@@ -74,10 +81,13 @@ for k in $(seq 1 "$REPEATS"); do
     # the arm order alternating per scenario and flipped by repeat parity. The policy is switched in-process.
     r=$OUT/r$k
     mkdir -p "$r"
-    gpuq --num-gpus=1 --time=$DUR env ENABLE_CK=0 PYTHONPATH=$PWD \
+    lease=${LEASE[${X}_p$P]:-30}
+    jdur=${DUR:-${lease}s}
+    jtmo=${TMO:-$(( 2 * ${jdur%[sm]} > 60 ? 2 * ${jdur%[sm]} : 60 ))}
+    gpuq --num-gpus=1 --time=$jdur env ENABLE_CK=0 PYTHONPATH=$PWD \
       FLYDSL_RUNTIME_ENABLE_CACHE=1 FLYDSL_RUNTIME_CACHE_DIR="$r/cache_${X}_p$P" \
       bash -c 'cp -r "$1" "$FLYDSL_RUNTIME_CACHE_DIR" && shift && exec "$@"' _ "$OUT/cache_both" \
-      timeout $TMO python3 $SCRIPT --expect-cached --configs $X --pages $P $COMMON --arms "$ARMLIST" --repeat $k \
+      timeout $jtmo python3 $SCRIPT --expect-cached --configs $X --pages $P $COMMON --arms "$ARMLIST" --repeat $k \
       --out "$OUT/{arm}/r$k/${X}_p$P.csv" > "$r/${X}_p$P.log" 2>&1 &
   done; done
   wait  # one repeat at a time so repeats are not queued behind each other
