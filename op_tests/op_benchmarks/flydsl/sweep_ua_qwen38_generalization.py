@@ -220,7 +220,9 @@ def _hook_flydsl_compile():
     )
 
 
-def run_point(cfg, page, pt, args, K, B):
+def run_point(cfg, page, pt, args, K, B, order=(None,)):
+    """One scenario. order: policy arms to time on the SAME inputs and reference (None = ambient policy).
+    Returns {arm: row}."""
     import torch
 
     from aiter.ops.unified_attention import _flydsl_auto_worthwhile
@@ -261,34 +263,6 @@ def run_point(cfg, page, pt, args, K, B):
     def gluon(c):
         return B.call_ua(c, "gluon", ql, kl, SCALE)
 
-    # FlyDSL gate / decline
-    fly_ok = True
-    try:
-        fly(case)
-        torch.cuda.synchronize()
-    except RuntimeError as e:
-        if "does not support this configuration" not in str(e):
-            raise
-        fly_ok = False
-        row["fly_status"] = "declined"
-        row["decline_reason"] = B.flydsl_decline_reason(case, ql, kl, SCALE)
-    if fly_ok:
-        row["fly_status"] = "ok"
-
-    # Router decision: _flydsl_auto_worthwhile is a pure host function, called as-is
-    # (causal prefill/extend, max_seqlen_q > 1, so the decode shortcut never applies).
-    k, _ = B.kv_views(case)
-    worthwhile = _flydsl_auto_worthwhile(case["q"], k, True, max(ql), case["seqused_k"])
-    if not worthwhile:
-        row["auto_pick"], row["auto_reason"] = (
-            "gluon",
-            "router pre-check (occupancy)",
-        )
-    elif not fly_ok:
-        row["auto_pick"], row["auto_reason"] = "gluon", "flydsl declined"
-    else:
-        row["auto_pick"], row["auto_reason"] = "flydsl", "router pre-check passed"
-
     ref = None
     if args.check:
         t0 = time.time()
@@ -297,7 +271,7 @@ def run_point(cfg, page, pt, args, K, B):
         T["reference_s"] += time.time() - t0
         atol = B.FP8_REL_ERR * ref.abs().max().item()
 
-    def check(fn, c, prefix):
+    def check(fn, c, row, prefix):
         c["out"].fill_(float("nan"))
         fn(c)
         torch.cuda.synchronize()
@@ -305,27 +279,31 @@ def run_point(cfg, page, pt, args, K, B):
         row[f"{prefix}_err"] = f"{err:.6g}"
         row[f"{prefix}_correct"] = bool(err <= atol)  # NaN compares False
 
-    # Gluon runs everywhere (including declined/mixed points).
+    # Gluon is policy-independent: checked once, shared by every arm's row. It runs everywhere (including
+    # declined/mixed points).
     gl_ok = True
+    gl_fields = {}
     t_gl = time.time()
     try:
         if ref is not None:
-            check(gluon, case, "gl")
+            check(gluon, case, gl_fields, "gl")
         else:
             gluon(case)
-        row["gl_status"] = "ok"
+        gl_fields["gl_status"] = "ok"
         if T["gluon_first_s"] is None:  # first call carries the Triton/Gluon JIT
             T["gluon_first_s"] = time.time() - t_gl
     except Exception as e:  # noqa: BLE001
         gl_ok = False
-        row["gl_status"] = f"error: {type(e).__name__}: {str(e)[:150]}"
+        gl_fields["gl_status"] = f"error: {type(e).__name__}: {str(e)[:150]}"
 
     # Forced-split variants (extend, vextend, prefill and mixed). Patching the module global works because
     # flydsl_unified_attention resolves _packed_kv_splits at call time.
     orig_splits = K._packed_kv_splits
-    forced = []
-    if fly_ok:
-        forced = forced_split_list(family, kl)
+    k_views, _ = B.kv_views(case)
+    worthwhile = _flydsl_auto_worthwhile(
+        case["q"], k_views, True, max(ql), case["seqused_k"]
+    )
+    rows, fly_oks, forceds = {}, {}, {}
 
     def fly_forced(s):
         def fn(c):
@@ -337,46 +315,91 @@ def run_point(cfg, page, pt, args, K, B):
 
         return fn
 
+    # Phase 1, per arm: FlyDSL gate, router decision and correctness against the shared reference.
     try:
-        if fly_ok and ref is not None:
-            check(fly, case, "fly")
-        for s in forced:
-            if ref is not None:
-                case["out"].fill_(float("nan"))
-                fly_forced(s)(case)
+        for arm in order:
+            if arm is not None:
+                K._SPLIT_POLICY = arm  # read at call time (line `split_tile = _SPLIT_POLICY == "tile"`)
+            r = dict(row)
+            r.update(gl_fields)
+            rows[arm] = r
+            fly_ok = True
+            try:
+                fly(case)
                 torch.cuda.synchronize()
-                err = (case["out"].float() - ref).abs().max().item()
-                row[f"s{s}_ok"] = bool(err <= atol)
+            except RuntimeError as e:
+                if "does not support this configuration" not in str(e):
+                    raise
+                fly_ok = False
+                r["fly_status"] = "declined"
+                r["decline_reason"] = B.flydsl_decline_reason(case, ql, kl, SCALE)
+            if fly_ok:
+                r["fly_status"] = "ok"
+            fly_oks[arm] = fly_ok
+            # Router decision: _flydsl_auto_worthwhile is a pure host function, called as-is
+            # (causal prefill/extend, max_seqlen_q > 1, so the decode shortcut never applies).
+            if not worthwhile:
+                r["auto_pick"], r["auto_reason"] = (
+                    "gluon",
+                    "router pre-check (occupancy)",
+                )
+            elif not fly_ok:
+                r["auto_pick"], r["auto_reason"] = "gluon", "flydsl declined"
+            else:
+                r["auto_pick"], r["auto_reason"] = "flydsl", "router pre-check passed"
+            forceds[arm] = forced_split_list(family, kl) if fly_ok else []
+            if fly_ok and ref is not None:
+                check(fly, case, r, "fly")
+            for s in forceds[arm]:
+                if ref is not None:
+                    case["out"].fill_(float("nan"))
+                    fly_forced(s)(case)
+                    torch.cuda.synchronize()
+                    err = (case["out"].float() - ref).abs().max().item()
+                    r[f"s{s}_ok"] = bool(err <= atol)
         ref = None  # free the fp32 reference before timing
-        variants = {}
-        if gl_ok:
-            variants["gl"] = gluon
-        if fly_ok:
-            variants["fly"] = fly
-            for s in forced:
-                variants[f"s{s}"] = fly_forced(s)
-        if variants:
-            case_bytes = sum(
-                t.nbytes for t in case.values() if isinstance(t, torch.Tensor)
-            )
-            n_rot = max(
-                1, min(args.max_rotate, math.ceil(args.rotate_mb * 2**20 / case_bytes))
-            )
-            cases = [case] + [B.clone_case(case) for _ in range(n_rot - 1)]
+
+        # Phase 2: timing, arms in `order` (alternated by the caller), identical per-arm region to the
+        # single-arm job: gluon, fly and forced splits interleaved round-robin over rotated buffer sets.
+        cases = None
+        for arm in order:
+            if arm is not None:
+                K._SPLIT_POLICY = arm
+            r, fly_ok, forced = rows[arm], fly_oks[arm], forceds[arm]
+            variants = {}
+            if gl_ok:
+                variants["gl"] = gluon
+            if fly_ok:
+                variants["fly"] = fly
+                for s in forced:
+                    variants[f"s{s}"] = fly_forced(s)
+            if not variants:
+                continue
+            if cases is None:
+                case_bytes = sum(
+                    t.nbytes for t in case.values() if isinstance(t, torch.Tensor)
+                )
+                n_rot = max(
+                    1,
+                    min(
+                        args.max_rotate, math.ceil(args.rotate_mb * 2**20 / case_bytes)
+                    ),
+                )
+                cases = [case] + [B.clone_case(case) for _ in range(n_rot - 1)]
             res = interleaved(variants, cases, args.rounds, args.warmup)
             if "fly" in res:
-                row["fly_med_us"], row["fly_min_us"] = (f"{x:.2f}" for x in res["fly"])
+                r["fly_med_us"], r["fly_min_us"] = (f"{x:.2f}" for x in res["fly"])
             if "gl" in res:
-                row["gl_med_us"], row["gl_min_us"] = (f"{x:.2f}" for x in res["gl"])
+                r["gl_med_us"], r["gl_min_us"] = (f"{x:.2f}" for x in res["gl"])
             if "fly" in res and "gl" in res:
-                row["speedup_med"] = f"{res['gl'][0] / res['fly'][0]:.3f}"
+                r["speedup_med"] = f"{res['gl'][0] / res['fly'][0]:.3f}"
             for s in forced:
-                row[f"s{s}_med_us"], row[f"s{s}_min_us"] = (
+                r[f"s{s}_med_us"], r[f"s{s}_min_us"] = (
                     f"{x:.2f}" for x in res[f"s{s}"]
                 )
     finally:
         K._packed_kv_splits = orig_splits
-    return row
+    return rows
 
 
 def _cache_entries():
@@ -407,31 +430,42 @@ def run_job(args):
     if args.smoke:
         cfgs = cfgs[:1]
         pages = pages[:1]
-    rows = []
+    arms = args.arms.split(",") if args.arms else [None]
+    rows = {arm: [] for arm in arms}
+    outs = {arm: args.out.format(arm=arm) for arm in arms}
+    idx = 0
     for cfg in cfgs:
         for page in pages:
             for pt in pts:
+                # Alternate the arm order per scenario and per repeat to cancel order effects.
+                order = arms if (idx + args.repeat) % 2 == 0 else arms[::-1]
+                idx += 1
                 try:
-                    row = run_point(cfg, page, pt, args, K, B)
+                    got = run_point(cfg, page, pt, args, K, B, order)
                 except Exception as e:  # noqa: BLE001
                     traceback.print_exc()
                     hq, hkv = CONFIGS[cfg]
-                    row = dict.fromkeys(COLUMNS, "")
-                    row.update(config=cfg, Hq=hq, Hkv=hkv, G=hq // hkv, page=page,
-                               family=pt[0], scenario=pt[1], fly_status="error",
-                               decline_reason=f"{type(e).__name__}: {str(e)[:200]}")  # fmt: skip
-                rows.append(row)
-                print(
-                    f"{cfg} p{page} {pt[1]}: fly={row['fly_status']} "
-                    f"fly={row['fly_med_us']} gl={row['gl_med_us']} "
-                    f"x={row['speedup_med']} ok={row['fly_correct']} "
-                    f"auto={row['auto_pick']} {row['decline_reason']}",
-                    flush=True,
-                )
-                with open(args.out, "w", newline="") as f:
-                    w = csv.DictWriter(f, COLUMNS)
-                    w.writeheader()
-                    w.writerows(rows)
+                    got = {}
+                    for arm in arms:
+                        row = dict.fromkeys(COLUMNS, "")
+                        row.update(config=cfg, Hq=hq, Hkv=hkv, G=hq // hkv, page=page,
+                                   family=pt[0], scenario=pt[1], fly_status="error",
+                                   decline_reason=f"{type(e).__name__}: {str(e)[:200]}")  # fmt: skip
+                        got[arm] = row
+                for arm in arms:
+                    row = got[arm]
+                    rows[arm].append(row)
+                    print(
+                        f"{cfg} p{page} {pt[1]} [{arm}]: fly={row['fly_status']} "
+                        f"fly={row['fly_med_us']} gl={row['gl_med_us']} "
+                        f"x={row['speedup_med']} ok={row['fly_correct']} "
+                        f"auto={row['auto_pick']} {row['decline_reason']}",
+                        flush=True,
+                    )
+                    with open(outs[arm], "w", newline="") as f:
+                        w = csv.DictWriter(f, COLUMNS)
+                        w.writeheader()
+                        w.writerows(rows[arm])
                 torch.cuda.empty_cache()
     T["total_s"] = time.time() - t_start
     T.pop("t_start")
@@ -691,7 +725,16 @@ def main():
         default="all",
         help="comma list of scenario names (within --scenario-set) or 'all'",
     )
-    ap.add_argument("--out", default="sweep_ua_qwen38_generalization.csv")
+    ap.add_argument("--out", default="sweep_ua_qwen38_generalization.csv",
+                    help="with --arms, a template containing {arm}")  # fmt: skip
+    ap.add_argument(
+        "--arms", default="",
+        help="comma list of split policies (host,tile) timed on the same inputs and reference in one job; "
+             "empty = the ambient AITER_UA_SPLIT_POLICY, single arm",
+    )  # fmt: skip
+    ap.add_argument(
+        "--repeat", type=int, default=1, help="repeat index; flips the arm order parity"
+    )
     ap.add_argument(
         "--merge", metavar="OUTDIR", help="merge OUTDIR/*.csv and write summary.md"
     )
