@@ -12,6 +12,7 @@ and device index.
 from __future__ import annotations
 
 import functools
+import inspect
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -45,8 +46,11 @@ def _get_compiled_quant_rows(K, fmt, dev):
 
 @functools.cache
 def _get_compiled_combine(H, K, vec, dev):
-    # bf16 rows, fp32 weights, one slice per row, no addend
-    return build_moe_gather_reduce_module.lazy(H, K, "bf16", 1, vec, "f32", None)
+    # bf16 rows, fp32 weights, one slice per row, no addend. The factory's cache (and
+    # its lazy handle) holds one launcher for every device, whose compiled function a
+    # second device cannot launch: a launcher of this device's own
+    build = inspect.unwrap(build_moe_gather_reduce_module)
+    return build(H, K, "bf16", 1, vec, "f32", None)
 
 
 @functools.cache
