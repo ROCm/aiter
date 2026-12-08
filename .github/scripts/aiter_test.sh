@@ -131,13 +131,13 @@ for file in "${sharded_files[@]}"; do
         op_tests/test_gemm_group32_interface.py)
             # pytest-style with no __main__, so direct execution would only
             # import it. Run it under pytest on a gfx950 GPU (the live one, not
-            # the GPU_ARCHS build list), where its cases were checked. The four
-            # deselected cases fail or abort on main too.
+            # the GPU_ARCHS build list), where its cases were checked. The three
+            # deselected cases fail on main too (ROCm/aiter#9441).
             arch=$(python3 -c \
                 "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())" \
                 2>/dev/null || true)
             if [[ "$arch" == gfx950 ]]; then
-                test_cmd=(timeout 60m python3 -m pytest -q "$file" -k "not test_aot_bmm_rows_cover_their_dispatch and not test_bmm_unrecognised_tuned_name_warns_and_runs_heuristic and not test_mxscale_bpreshuffle_table_reads_blank_and_merged_cells and not test_blockscale_preshuffled_group32_forwards_e8m0_views")
+                test_cmd=(timeout 60m python3 -m pytest -q "$file" -k "not test_aot_bmm_rows_cover_their_dispatch and not test_bmm_unrecognised_tuned_name_warns_and_runs_heuristic and not test_mxscale_bpreshuffle_table_reads_blank_and_merged_cells")
             fi
             ;;
         tests/test_*.py)

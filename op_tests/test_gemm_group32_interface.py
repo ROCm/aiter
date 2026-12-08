@@ -667,7 +667,11 @@ def test_blockscale_preshuffled_group32_forwards_e8m0_views(monkeypatch):
         calls.append((xs.dtype, ws.dtype, dtype))
         return forwarded
 
-    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_bpreshuffle", bpreshuffle)
+    # gemm_a8w8_blockscale forwards to the bpreshuffle op's native body, not to
+    # its public (routed) spelling, so the stub replaces that body.
+    monkeypatch.setattr(
+        gemm_op_a8w8, "_gemm_a8w8_blockscale_bpreshuffle_native", bpreshuffle
+    )
     out = gemm_op_a8w8.gemm_a8w8_blockscale(
         *_mxscale_operands(scale_dtype=torch.uint8),
         dtype=torch.bfloat16,
