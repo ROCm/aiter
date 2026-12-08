@@ -967,6 +967,7 @@ a8w8 and a4w4 caches also declare `AITER_FLYDSL_INST_PREFETCH`, which
 |---|---|---|
 | `gemm_a8w8_gfx1250`, `gemm_a8w8_256x256_gfx1250` | `mxfp8_bpreshuffle_gemm_gfx1250`, `bpreshuffle_gemm_gfx1250`, `batched_gemm_a8w8_gfx1250` | `specialization_key`: the launcher's constexprs |
 | `gemm_a8w8_splitk_reduce_gfx1250` | the first two wrappers above | `(split_k, out_dtype, partial_dtype)` |
+| `gemm_a8w8_mx32_stream_gfx1250`, `mxfp8_decode_gemm_gfx1250`, `mxfp8_skdec_gemm_gfx1250`, `mxfp8_fullm_gemm_gfx1250` | the mxfp8_32 B = 1 kernels of `batched_gemm_a8w8_gfx1250`: `mxfp8_bpreshuffle_gemm_gfx1250` (weight streaming), `mxfp8_decode_gemm_gfx1250` (decode, balanced decode, full M) | `specialization_key`: the launcher's constexprs and the device, which keys the launcher in memory only |
 | `gemm_a4w4_gfx1250`, `gemm_a4w4_256x256_gfx1250` | `a4w4_mxscale_bpreshuffle_gemm_gfx1250` | `specialization_key`: the launcher's constexprs |
 | `gemm_a16w16_gfx1250` | `gemm_a16w16_gfx1250.gemm_a16w16` | the compile config (`N`, `K`, tiles, dtypes, ...) |
 | `gemm_a16w16_tdm_gfx1250` | `gemm_a16w16_tdm` | `build_gemm_gfx1250`'s arguments; the device keys the launcher in memory only, one entry on disk serves every device |
