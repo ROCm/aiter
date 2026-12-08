@@ -4376,17 +4376,17 @@ if __name__ == "__main__":
                 3,
                 args.seqlen,
                 args.seqlen,
-                page_size,
+                page,
                 hq,
                 hk,
                 head_dim,
                 causal,
-                soft_cap,
+                cap,
                 dtype,
                 quant,
                 return_lse,
             )
-            for page_size, causal, soft_cap, dtype, quant, (hq, hk), head_dim, return_lse in (
+            for page, causal, cap, dtype, quant, (hq, hk), head_dim, return_lse in (
                 itertools.product(
                     args.pagesize,
                     args.causal,
@@ -4400,7 +4400,7 @@ if __name__ == "__main__":
             )
             # fp8 has a bf16 output, and its hd256 page 64 goes to the ASM kernel.
             if quant == "none"
-            or (dtype == torch.bfloat16 and (head_dim, page_size) != (256, 64))
+            or (dtype == torch.bfloat16 and (head_dim, page) != (256, 64))
         ]
         aiter.logger.info(
             "FlyDSL vs CK batch prefill (markdown):\n%s",
