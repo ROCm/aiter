@@ -90,6 +90,17 @@ def s1f_pull_step(token_count: int, quant_fused: bool = True) -> bool:
     return bool(S1F_PULL and quant_fused and 0 < int(token_count) <= S1F_PULL_MAX_TOK)
 
 
+#: Pull: per plan slot, one word per source: the source's plan generation once
+#: its rows are staged (block 0 pushes it to every peer after the pack); the
+#: S1F puller waits for it (bounded) before its first load from that source.
+#: Opt-in (AITER_S1F_PULL_EARLY_HIST=1); off, the pack precedes the histogram.
+S1F_PULL_EARLY_HIST = os.environ.get("AITER_S1F_PULL_EARLY_HIST", "0") == "1"
+
+
+def s1f_pull_ready_nbytes(*, npes: int, slots: int = 2) -> int:
+    return int(slots) * int(npes) * 4
+
+
 def s1f_pull_stage_nbytes(*, topk: int, wire_row: int) -> int:
     """The pull staging region: every route of S1F_PULL_MAX_TOK tokens."""
     return int(S1F_PULL_MAX_TOK) * int(topk) * int(wire_row)
@@ -452,6 +463,7 @@ def compile_tdm_compact_plan(
     pull: bool = False,
     off_pull_stage: int = 0,
     pull_meta_stride: int = 0,
+    off_pull_ready: int = -1,
 ):
     """Compile the compact-plan kernel. ``hist_stride`` is ``npes * row_dwords``.
 
@@ -571,7 +583,7 @@ def compile_tdm_compact_plan(
         if PLAN_TRACE:
             kernel_name += "_ptr"
         if pull:
-            kernel_name += "_pull"
+            kernel_name += "_pull" + ("e" if off_pull_ready >= 0 else "")
         if not 1 <= run_rows <= 15:
             raise ValueError(f"run_rows={run_rows} must fit the 4-bit run field")
         if max_routes >= (1 << 27):
@@ -1239,7 +1251,7 @@ def compile_tdm_compact_plan(
                             slot_addr, comm_ops.load_i32_lds(slot_addr) | tag
                         )
                     _lds_barrier()
-                if const_expr(pull):
+                if const_expr(pull and off_pull_ready < 0):
                     # Pull: peers read the staged rows once they have this
                     # row, so every quant block has to be done first. The
                     # quant blocks read gen at their start, so it advances
@@ -1883,6 +1895,19 @@ def compile_tdm_compact_plan(
                             + intra,
                         )
         _ptr(7)
+        if const_expr(pull and off_pull_ready >= 0):
+            # Pull, histogram first: the pack ran beside the exchange; once
+            # every quant block is done, tell every peer (and this rank) that
+            # this rank's rows are staged. gen advances only now (the quant
+            # blocks read it at their start).
+            if tid == 0:
+                _pull_wait_ge(PULL_DONE, fx.Int32(quant_blocks))
+                buffer_store(fx.Int32(0), rsrc_bar, PULL_DONE)
+                buffer_store(gen, rsrc_bar, 2)
+                for peer in range_constexpr(npes):
+                    comm_ops.store_i32_global_system_monotonic(
+                        lsa(peer, off_pull_ready) + fx.Int64(rank * 4), gen
+                    )
 
     if s1f:
 

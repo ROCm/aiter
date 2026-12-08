@@ -680,6 +680,9 @@ def s1f_produce(pc):
     # destination field and its send offset; rows load from the source's
     # staging and land in this rank's own disp_out / ep_rowmap / flags.
     PULL, off_pull_stage = pc.PULL, pc.off_pull_stage
+    # Pull with the histogram published first: addr_send carries this slot's
+    # staging-ready words (one a source, the source's plan generation).
+    PULL_RDY = pc.PULL_RDY
     VST, VST_ITERS = pc.VST, pc.VST_ITERS
     RETIRE_IDLE = pc.RETIRE_IDLE
     slot_bytes = R * row_stride
@@ -1074,6 +1077,7 @@ def s1f_produce(pc):
         infl = fx.Int32(0)
         live = fx.Int32(1)
         spin = fx.Int32(0)
+        rdy = fx.Int32(0)
         while live != fx.Int32(0):
             rseq = _uniform(_vld(ring + fx.Int32(MB_RSEQ)))
             fr = _uniform(_vld(ring + fx.Int32(MB_FREE) + _sidx(k) * fx.Int32(4)))
@@ -1104,6 +1108,45 @@ def s1f_produce(pc):
                     _trap()
                 sl = slot_lds(k)
                 if const_expr(PULL):
+                    if const_expr(PULL_RDY):
+                        # the source's rows are staged once its ready word
+                        # holds this step's plan generation (this rank's own
+                        # word, set by its own plan before this kernel)
+                        rbit = fx.Int32(1) << dest
+                        if (rdy & rbit) == fx.Int32(0):
+                            rs_rdy = create_buffer_resource_from_addr(
+                                addr_send, num_records_bytes=4 * npes
+                            )
+                            exp_r = _uniform(
+                                fx.Int32(
+                                    buffer_load(
+                                        rs_rdy, fx.Int32(rank), vec_width=1,
+                                        dtype=T.i32,
+                                        cache_modifier=SCOPE_SYS | _VOLATILE,
+                                    )
+                                )
+                            )
+                            v_r = _uniform(
+                                fx.Int32(
+                                    buffer_load(
+                                        rs_rdy, dest, vec_width=1, dtype=T.i32,
+                                        cache_modifier=SCOPE_SYS | _VOLATILE,
+                                    )
+                                )
+                            )
+                            it_r = fx.Int32(0)
+                            while (v_r < exp_r) & (it_r < fx.Int32(1 << 20)):
+                                fx.rocdl.s_sleep(1)
+                                v_r = _uniform(
+                                    fx.Int32(
+                                        buffer_load(
+                                            rs_rdy, dest, vec_width=1, dtype=T.i32,
+                                            cache_modifier=SCOPE_SYS | _VOLATILE,
+                                        )
+                                    )
+                                )
+                                it_r = it_r + fx.Int32(1)
+                            rdy = rdy | rbit
                     # n consecutive staged rows of the source (this op's
                     # destination field) from its send offset (word 3)
                     soff_k = _uniform(fx.Int32(e0[3]))
@@ -1555,6 +1598,7 @@ def make_s1f_stage1(
     bpro_delay_ns=None,
     pull=False,
     off_pull_stage=0,
+    pull_ready=False,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1900,6 +1944,7 @@ def make_s1f_stage1(
             + (f"_bp{BPD}" if BPD else "")
             + ("_pull" if pull else "")
             + ("_dl" if (pull and PULL_DIAG_LOCAL) else "")
+            + ("_rdy" if (pull and pull_ready) else "")
             + ("_tr" if TRACE else "")
             + f"_{g1_name}"
         )
@@ -2104,6 +2149,7 @@ def make_s1f_stage1(
                         tr_now=tr_now,
                         RETIRE_IDLE=RETIRE_IDLE,
                         PULL=bool(pull),
+                        PULL_RDY=bool(pull and pull_ready),
                         off_pull_stage=int(off_pull_stage),
                         VST=VST,
                         VST_ITERS=VST_ITERS,

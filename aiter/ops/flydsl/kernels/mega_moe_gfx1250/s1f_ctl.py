@@ -87,6 +87,12 @@ _S1F_STORECNT_MAX = 63
 _S1F_GROUP_M = 8
 
 
+def _pull_early_hist() -> bool:
+    from .compact_plan import S1F_PULL_EARLY_HIST
+
+    return bool(S1F_PULL_EARLY_HIST)
+
+
 def _env_int(name: str):
     v = os.environ.get(name, "").strip()
     return int(v) if v else None
@@ -828,6 +834,7 @@ class _Stage1Fusion:
                 poll_sleep=poll_sleep,
                 pull=bool(pull),
                 off_pull_stage=d.res.arena.offset("pull_stage") if pull else 0,
+                pull_ready=bool(pull) and _pull_early_hist(),
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -1026,7 +1033,7 @@ class _Stage1Fusion:
                 step["payload_ptr"],
                 step["scale_ptr"],
                 step["wts_ptr"],
-                send_t.data_ptr(),
+                send_t if isinstance(send_t, int) else send_t.data_ptr(),
                 runs_t.data_ptr(),
                 tsrc_t.data_ptr(),
                 self.ctl.data_ptr(),
@@ -1070,9 +1077,14 @@ class _Stage1Fusion:
             poll_sleep=poll_sleep,
             pull=bool(step.get("pull", False)),
         )
+        send_arg = bufs["send_list"]
+        if step.get("pull", False) and _pull_early_hist():
+            # pull: no send list; this slot's staging-ready words instead
+            send_arg = int(
+                self.d.res.arena.local_ptr("pull_ready")
+                + int(step["slot"]) * int(config.world_size) * 4
+            )
         self._run(
             launch,
-            launch_args(
-                m_tile_map, bufs["send_list"], bufs["runs"], bufs["tile_src"], tokens
-            ),
+            launch_args(m_tile_map, send_arg, bufs["runs"], bufs["tile_src"], tokens),
         )

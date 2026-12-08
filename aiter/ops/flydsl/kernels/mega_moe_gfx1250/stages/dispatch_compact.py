@@ -345,11 +345,18 @@ class _CompactDispatch(_Dispatch):
                 regions["tile_flag"] = tile_flag_nbytes(
                     compact_rows=geo.cap, world_size=config.world_size
                 )
-            from ..compact_plan import S1F_PULL, s1f_pull_stage_nbytes
+            from ..compact_plan import (
+                S1F_PULL,
+                s1f_pull_ready_nbytes,
+                s1f_pull_stage_nbytes,
+            )
 
             if S1F_PULL:
                 regions["pull_stage"] = s1f_pull_stage_nbytes(
                     topk=topk, wire_row=geo.wire_row
+                )
+                regions["pull_ready"] = s1f_pull_ready_nbytes(
+                    npes=config.world_size
                 )
         return regions
 
@@ -879,11 +886,19 @@ class _CompactDispatch(_Dispatch):
                 if plan_s1f:
                     extra.update(s1f=True, write_tok_map=write_tok_map, align_m=align_m)
                     if pull:
+                        from ..compact_plan import S1F_PULL_EARLY_HIST
+
                         extra.update(
                             pull=True,
                             off_pull_stage=arena.offset("pull_stage"),
                             pull_meta_stride=int(config.max_tokens_per_rank)
                             * int(config.topk),
+                            off_pull_ready=(
+                                arena.offset("pull_ready")
+                                + slot * int(config.world_size) * 4
+                                if S1F_PULL_EARLY_HIST
+                                else -1
+                            ),
                         )
             # Stage-1: runs and tile_info per producer flag tile; experts are
             # still padded to the step's GEMM1 tile (align_m).
