@@ -15,7 +15,13 @@ import aiter.ops.rmsnorm as rmsnorm_ops
 from aiter import dtypes
 from aiter.jit.utils import chip_info
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.test_common import benchmark, checkAllclose, kernels_launched, perftest, run_perftest
+from aiter.test_common import (
+    benchmark,
+    checkAllclose,
+    kernels_launched,
+    perftest,
+    run_perftest,
+)
 
 # rmsnorm() runs its whole-row kernels for bf16 rows of hidden <= 8192 (n % 8 == 0) on these archs, except rows that
 # are not whole 128-byte lines (n % 64 != 0 here) whose input (m * n * 2 bytes) fills the L2 (128 KiB per CU on
@@ -28,13 +34,20 @@ ROWS_MIN_ROWS_PER_CU = 8
 
 
 def cu_count():
-    return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    return torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
 
 
 def row_kernel_config(dtype, m, n):
     """(kernel, template arguments, summary label) of the whole-row kernel rms_norm runs for a contiguous or
     row-strided (m, n) input, or None when it runs another kernel."""
-    if dtype != dtypes.bf16 or n % 8 or n > 8192 or get_gfx_runtime() not in ROW_KERNEL_GFX:
+    if (
+        dtype != dtypes.bf16
+        or n % 8
+        or n > 8192
+        or get_gfx_runtime() not in ROW_KERNEL_GFX
+    ):
         return None
     cu_num = cu_count()
     if n % 64 and m * n * 2 >= cu_num * (128 << 10):
@@ -314,14 +327,17 @@ def test_rmsnorm2d_fuseAdd_deterministic(dtype, m, n, runs=5):
 
 def test_rmsnorm2d_repeatable(dtype, m, n, runs=5):
     """rms_norm gives the same bits on every call with the same input. A store whose data registers are overwritten
-    before it has read them gives a different wrong result from run to run, at large M."""
+    before it has read them gives a different wrong result from run to run, at large M.
+    """
     x = torch.randn((m, n), dtype=dtype, device="cuda")
     weight = torch.randn(n, dtype=dtype, device="cuda")
     first = aiter.rms_norm(x, weight, 1e-5).view(torch.int16)
     for i in range(1, runs):
         out = aiter.rms_norm(x, weight, 1e-5).view(torch.int16)
         bad = (out != first).sum().item()
-        assert bad == 0, f"[repeatable] dim: {(m, n)}, run {i}: {bad} elements differ from run 0"
+        assert (
+            bad == 0
+        ), f"[repeatable] dim: {(m, n)}, run {i}: {bad} elements differ from run 0"
 
 
 def test_rmsnorm2d_extremes(m, n):
@@ -400,15 +416,18 @@ def test_rmsnorm2d(dtype, m, n, strided=False, unaligned=None):
     """aiter.rms_norm and the Opus RMSNorm (rms_norm_cu) against torch in fp32, on a contiguous or a row-strided
     input (the first n columns of an (m, n + 64) tensor); asserts that the whole-row kernel runs exactly where it
     should, in the configuration the dispatch rule gives. unaligned breaks the whole-row kernel's alignment gate:
-    "x stride" (rows n + 4 elements apart), "x offset" or "w offset" (the tensor starts 8 bytes into its buffer)."""
+    "x stride" (rows n + 4 elements apart), "x offset" or "w offset" (the tensor starts 8 bytes into its buffer).
+    """
 
     def make_x():
         if unaligned == "x stride":
             return torch.randn((m, n + 4), dtype=dtype, device="cuda")[:, :n]
         if unaligned == "x offset":
             return torch.randn(m * n + 4, dtype=dtype, device="cuda")[4:].view(m, n)
-        return torch.randn((m, n + 64), dtype=dtype, device="cuda")[:, :n] if strided else torch.randn(
-            (m, n), dtype=dtype, device="cuda"
+        return (
+            torch.randn((m, n + 64), dtype=dtype, device="cuda")[:, :n]
+            if strided
+            else torch.randn((m, n), dtype=dtype, device="cuda")
         )
 
     x = make_x()
@@ -443,9 +462,20 @@ def test_rmsnorm2d(dtype, m, n, strided=False, unaligned=None):
         x2 = make_x()
         return lambda: aiter.rms_norm(x2, weight, 1e-5)
 
-    _, names = kernels_launched(lambda: aiter.rms_norm(x, weight, 1e-5), fresh, label=label, pattern="row_rmsnorm")
-    ok = not names if cfg is None else len(names) == 1 and is_kernel(names[0], cfg[0], cfg[1])
-    assert ok, f"{label}: expected {'no row kernel' if cfg is None else f'{cfg[0]}{list(cfg[1])}'}, got {names}"
+    _, names = kernels_launched(
+        lambda: aiter.rms_norm(x, weight, 1e-5),
+        fresh,
+        label=label,
+        pattern="row_rmsnorm",
+    )
+    ok = (
+        not names
+        if cfg is None
+        else len(names) == 1 and is_kernel(names[0], cfg[0], cfg[1])
+    )
+    assert (
+        ok
+    ), f"{label}: expected {'no row kernel' if cfg is None else f'{cfg[0]}{list(cfg[1])}'}, got {names}"
     return ret
 
 
@@ -520,14 +550,33 @@ def main():
     l_n_plain = (
         l_n
         if args.n is not None
-        else [512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 5376, 6144, 7168, 8192, 16384, 32768, 65536]
+        else [
+            512,
+            1024,
+            1536,
+            2048,
+            2560,
+            3072,
+            3584,
+            4096,
+            5120,
+            5376,
+            6144,
+            7168,
+            8192,
+            16384,
+            32768,
+            65536,
+        ]
     )
     l_m_plain = l_m if args.m is not None else [1, 2, 4, 8, 16, 32, 64, 128, 256, 1024]
     # row-strided inputs at fewer M, to keep the run short
     l_m_strided = l_m_plain if args.m is not None else [1, 16, 64, 128, 256, 1024]
     rows = [
         test_rmsnorm2d(dtype, m, n, strided)
-        for dtype, m, n, strided in itertools.product(l_dtype, l_m_plain, l_n_plain, (False, True))
+        for dtype, m, n, strided in itertools.product(
+            l_dtype, l_m_plain, l_n_plain, (False, True)
+        )
         if not strided or m in l_m_strided
     ]
     if args.m is None and args.n is None and dtypes.bf16 in l_dtype:
@@ -550,12 +599,22 @@ def main():
         m_rows = ROWS_MIN_ROWS_PER_CU * cu_count()
         rows += [
             test_rmsnorm2d(dtypes.bf16, m_rows + dm, n, strided)
-            for n, dm, strided in itertools.product((256, 264, 512), (-1, 0, 1, 2, 3), (False, True))
+            for n, dm, strided in itertools.product(
+                (256, 264, 512), (-1, 0, 1, 2, 3), (False, True)
+            )
         ]
-        rows += [test_rmsnorm2d(dtypes.bf16, m_rows, 520, strided) for strided in (False, True)]
+        rows += [
+            test_rmsnorm2d(dtypes.bf16, m_rows, 520, strided)
+            for strided in (False, True)
+        ]
         # inputs the alignment gate keeps off the whole-row kernel
-        rows += [test_rmsnorm2d(dtypes.bf16, 16, 4096, unaligned=u) for u in ("x stride", "x offset", "w offset")]
-    aiter.logger.info("rms_norm summary (markdown):\n%s", pd.DataFrame(rows).to_markdown(index=False))
+        rows += [
+            test_rmsnorm2d(dtypes.bf16, 16, 4096, unaligned=u)
+            for u in ("x stride", "x offset", "w offset")
+        ]
+    aiter.logger.info(
+        "rms_norm summary (markdown):\n%s", pd.DataFrame(rows).to_markdown(index=False)
+    )
 
 
 if __name__ == "__main__":

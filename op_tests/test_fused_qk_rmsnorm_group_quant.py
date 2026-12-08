@@ -885,7 +885,10 @@ def test_fused_qk_rmsnorm_no_quant(dtype, m, q_n, k_n, layout="merged", unaligne
 
     kind, args = qk_kernel_config(dtype, m, q_n, k_n, unaligned)
     nbytes = (2 * m * (q_n + k_n) + q_n + k_n) * q.element_size()
-    ret = {"gfx": get_gfx_runtime(), "kernel": kind if args is None else f"qk_row {args[0]}"}
+    ret = {
+        "gfx": get_gfx_runtime(),
+        "kernel": kind if args is None else f"qk_row {args[0]}",
+    }
     for name, fn in {"fused": fused, "rmsnorm_x2": rmsnorm_x2}.items():
         q_out, k_out = outputs()
         # run_perftest times on copies of the arguments' whole storage; the 2 GiB case has 4 GiB of it
@@ -969,7 +972,9 @@ def test_fused_qk_rmsnorm_no_quant_inplace(dtype, m, q_n, k_n):
         ref = F.rms_norm(ref_in.float(), (n,), w.float(), eps)
         err = checkAllclose(ref, out.float(), msg=f"{label} {name}")
         assert err == 0, f"{label} {name}: {err:.2%} of the elements out of tolerance"
-        assert torch.equal(out, sep), f"{label} {name}: differs from the out-of-place result"
+        assert torch.equal(
+            out, sep
+        ), f"{label} {name}: differs from the out-of-place result"
     assert torch.equal(
         row[:, q_n + k_n :], before[:, q_n + k_n :]
     ), f"{label}: the columns after k changed"
@@ -1016,8 +1021,12 @@ def test_fused_qk_rmsnorm_no_quant_special(dtype, q_n=1536, k_n=512):
         label = f"fused_qk_rmsnorm no quant special values {dtype} {name}"
         for r in range(x.shape[0]):
             o, e = out[r].float(), ref[r]
-            assert torch.equal(torch.isnan(o), torch.isnan(e)), f"{label} row {r}: NaN in other places"
-            assert torch.equal(torch.isinf(o), torch.isinf(e)), f"{label} row {r}: inf in other places"
+            assert torch.equal(
+                torch.isnan(o), torch.isnan(e)
+            ), f"{label} row {r}: NaN in other places"
+            assert torch.equal(
+                torch.isinf(o), torch.isinf(e)
+            ), f"{label} row {r}: inf in other places"
             ok = torch.isfinite(e)
             assert torch.allclose(
                 o[ok], e[ok], rtol=1e-2, atol=1e-2
@@ -1054,11 +1063,15 @@ def test_fused_qk_rmsnorm_no_quant_repeat(dtype, m, q_n, k_n, runs=5):
             for name, x, w, out in (("q", q, q_w, q_out), ("k", k, k_w, k_out)):
                 ref = F.rms_norm(x.float(), (x.shape[1],), w.float(), eps)
                 err = checkAllclose(ref, out.float(), msg=f"{label} {name}")
-                assert err == 0, f"{label} {name}: {err:.2%} of the elements out of tolerance"
+                assert (
+                    err == 0
+                ), f"{label} {name}: {err:.2%} of the elements out of tolerance"
         else:
             for name, a, b in (("q", first[0], q_out), ("k", first[1], k_out)):
                 bad = (a != b).any(dim=1).sum().item()
-                assert bad == 0, f"{label} {name}: run {run} differs from run 0 in {bad} rows"
+                assert (
+                    bad == 0
+                ), f"{label} {name}: run {run} differs from run 0 in {bad} rows"
 
 
 if __name__ == "__main__":
@@ -1327,7 +1340,9 @@ if __name__ == "__main__":
         test_fused_qk_rmsnorm_no_quant(dtypes.bf16, 2, 1536, 512, "separate", "2 GiB")
     )
     rows += [
-        test_fused_qk_rmsnorm_no_quant(dtypes.bf16, _FUSED_QK_FALLBACK_M + dm, 1536, 512)
+        test_fused_qk_rmsnorm_no_quant(
+            dtypes.bf16, _FUSED_QK_FALLBACK_M + dm, 1536, 512
+        )
         for dm in (-1, 0)
     ]
     aiter.logger.info(
