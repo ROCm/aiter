@@ -186,9 +186,9 @@ another process building the same entry, as a prebuild does. Every shape a
 process meets adds an entry and a lock file: nothing deletes them, so clear
 the directory if it grows too big.
 
-**Warming an op up that no build prebuilds.** A build prebuilds the MegaMoE
-deployment profiles only (and the tuned MoE and GEMM tables if it is asked
-to, below). The
+**Warming an op up that no build prebuilds.** A build prebuilds nothing by
+default: not the MegaMoE deployment profiles, nor the tuned MoE and GEMM
+tables, unless it is asked to (below). The
 planner, GDN, conv, FP8 attention, QKV front and unified attention replays
 run at first use instead
 (`aiter/ops/flydsl/aot_warm_up.py`). They are listed in
@@ -309,10 +309,12 @@ warm-up. What differs:
   and trace on the JIT path for the others, in every process, as nothing
   can be kept. That is the case of a wheel installed by another user than
   the one that serves: importing aiter points the cache at the package's
-  `aiter/jit/flydsl_cache` where a build left one (the MegaMoE prebuild), so
-  either point `AITER_FLYDSL_AOT_CACHE_DIR` at a writable directory or build
+  `aiter/jit/flydsl_cache` where a build left one (a build asked to prebuild),
+  so either point `AITER_FLYDSL_AOT_CACHE_DIR` at a writable directory or build
   that image with `AITER_FLYDSL_AOT_PREBUILD_GEMM=1` (and
-  `AITER_FLYDSL_AOT_PREBUILD_MOE=1`).
+  `AITER_FLYDSL_AOT_PREBUILD_MOE=1`, `AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`).
+  A default build leaves no such directory, so the cache is FlyDSL's own
+  (`~/.flydsl/cache`), which the serving user can write.
 - **A shape costs a process.** The replay of a shape imports aiter before it
   builds anything, some ten seconds, and the replays of a cache directory
   run one at a time: a model with sixty tuned shapes stalls its first
@@ -426,7 +428,10 @@ python -m aiter.aot.flydsl.moe --arch <gfx> --csv <table> --entries-only --cu-nu
   expert mask (`topk` -1) or MegaMoE's stage-2 scatter (`ep_fused`), as in a
   build: such a lookup warms nothing up. A row with a token count, `topk` or
   CU count that is no number is skipped, as no lookup finds it.
-- **MegaMoE: an instance's profile.** A MegaMoE instance loads every kernel
+- **MegaMoE: an instance's profile.** No build prebuilds the MegaMoE
+  deployment profiles either, unless `AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`
+  asks for it (for a read-only image, whose instances then warm nothing up
+  and load the prebuild). A MegaMoE instance loads every kernel
   it may launch (each Stage1/prepare variant at each token bucket, its Stage2,
   combine and small- and large-input kernels: 24 to 77 entries a profile),
   which one replay worker, or the instance's own first launches, build one
@@ -627,9 +632,10 @@ The cache root is `AITER_FLYDSL_AOT_CACHE_DIR`, or by default `aot` in
 FlyDSL's own cache directory (`FLYDSL_RUNTIME_CACHE_DIR`, else
 `~/.flydsl/cache`), so the entries and FlyDSL's JIT artifacts share one
 directory. A `PREBUILD_KERNELS` build writes both to `aiter/jit/flydsl_cache`
-(the MegaMoE profiles; the MoE and GEMM tables only with
-`AITER_FLYDSL_AOT_PREBUILD_MOE=1` and `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`),
-and importing aiter points `FLYDSL_RUNTIME_CACHE_DIR` there when it exists, so
+only when it is asked to (the MegaMoE profiles with
+`AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`, the MoE and GEMM tables with
+`AITER_FLYDSL_AOT_PREBUILD_MOE=1` and `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`;
+by default it builds nothing and writes no such directory), and importing aiter points `FLYDSL_RUNTIME_CACHE_DIR` there when it exists, so
 the entries ship with the package and a container image that copies the tree
 carries them:
 

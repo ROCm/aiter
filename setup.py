@@ -419,12 +419,13 @@ if PREBUILD_KERNELS != 0:
             get_worker_count(), len(all_opts_args_build)
         )
 
-        # --- FlyDSL AOT pre-compilation (MegaMoE, before CK) ---
-        # The tuned MoE and GEMM tables are not replayed here: the runtime
-        # builds the FlyDSL kernels of a shape on the device, the first time a
-        # process looks the shape up (aiter/ops/flydsl/aot_warm_up.py).
-        # AITER_FLYDSL_AOT_PREBUILD_MOE=1 / AITER_FLYDSL_AOT_PREBUILD_GEMM=1
-        # replay them here too.
+        # --- FlyDSL AOT pre-compilation (opt-in, before CK) ---
+        # Nothing is replayed here by default: the runtime builds the FlyDSL
+        # kernels of a tuned MoE or GEMM shape on the device the first time a
+        # process looks the shape up, and those of a MegaMoE profile at its
+        # first MegaMoEV2 instance (aiter/ops/flydsl/aot_warm_up.py).
+        # AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1 / AITER_FLYDSL_AOT_PREBUILD_MOE=1
+        # / AITER_FLYDSL_AOT_PREBUILD_GEMM=1 replay them here.
         if not IS_WINDOWS:
             _prev_aot_import = os.environ.get("AITER_AOT_IMPORT")
             os.environ["AITER_AOT_IMPORT"] = "1"

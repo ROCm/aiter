@@ -396,9 +396,10 @@ jobs:
           aot = [n for n in names if n.startswith(fly + "aot/") and n.endswith(".o")]
           print(f"FlyDSL JIT artifacts (flydsl_cache/<kernel>/*.pkl): {len(jit)}")
           print(f"FlyDSL AOT entries (flydsl_cache/aot/<fingerprint>/<cache>/*.o): {len(aot)}")
-          # The build replays the MoE tables only: a tuned GEMM shape is built
-          # on the device at its first lookup (aiter/ops/flydsl/aot_warm_up.py),
-          # so the wheel should carry no entry of a GEMM cache.
+          # By default the build prebuilds no FlyDSL kernel: a tuned GEMM or MoE
+          # shape is built on the device at its first lookup, a MegaMoE profile
+          # at its first instance (aiter/ops/flydsl/aot_warm_up.py), so the
+          # wheel should carry no entry of a GEMM cache.
           # The caches of aiter/aot/flydsl/gemm.py's tables (sources.py), not
           # the MoE ones nor the QKV front's mxfp8_gemm_decode_splitk.
           gemm_caches = ("preshuffle_gemm", "gemm_", "mxscale_preshuffle", "bmm_")

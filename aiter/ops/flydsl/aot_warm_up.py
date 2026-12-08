@@ -641,7 +641,14 @@ def _warm_up_instance(
     if stamped:
         return stamped
     if not _writable(stamp):
-        return _read_only_skipped(what, stamp, "")
+        from aiter.aot.flydsl.common import PREBUILD_ENVS
+
+        prebuild = (
+            f", or build the image with {PREBUILD_ENVS[module_name]}=1"
+            if module_name in PREBUILD_ENVS
+            else ""
+        )
+        return _read_only_skipped(what, stamp, prebuild)
     return _run_once(
         what,
         stamp,

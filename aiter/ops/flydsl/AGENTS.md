@@ -41,9 +41,9 @@ version below.
   imported it (or a source was reloaded, or imported before it could be
   hashed), the cache directory cannot be written, or
   `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the JIT path, and the
-  first such miss logs a warning saying why. A build prebuilds the MegaMoE
-  profiles only: a tuned GEMM or MoE shape is built on the device at its first
-  lookup (`gemm_op_common.warm_up_tuned_shape`,
+  first such miss logs a warning saying why. A build prebuilds nothing unless
+  asked (`AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`, `..._MOE=1`, `..._GEMM=1`): a
+  tuned GEMM or MoE shape is built on the device at its first lookup (`gemm_op_common.warm_up_tuned_shape`,
   `moe_warm_up.warm_up_tuned_shape`), and the replay of another
   op is listed there with the caches it fills (`WARM_UP_MODULES`), and the
   first launch of a process that misses an entry of one runs it for the

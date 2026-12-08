@@ -531,9 +531,9 @@ AOT_CACHES = {
     },
 }
 
-# The replay modules under ``aiter/aot/flydsl`` that no build runs (a build
-# runs the MegaMoE replay), other than those whose tuned shapes are warmed
-# up at their lookups (GEMM and MoE, ``common.PREBUILD_ENVS``). Each is run the first time
+# The replay modules under ``aiter/aot/flydsl`` that no build runs, other than
+# those the runtime warms up at a lookup or an instance (GEMM, MoE and
+# MegaMoE, ``common.PREBUILD_ENVS``). Each is run the first time
 # a process needs what it builds, for its device
 # (``aiter/ops/flydsl/aot_warm_up.py``):
 #

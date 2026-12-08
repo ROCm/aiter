@@ -997,6 +997,7 @@ def _run_aot_with(
     collect=None,
     gemm=True,
     prebuild_moe=True,
+    prebuild_mega_moe=True,
 ):
     """``run_aot`` over stand-in stages; returns what each saw when it ran."""
     import threading
@@ -1011,11 +1012,16 @@ def _run_aot_with(
         # (AITER_FLYDSL_AOT_PREBUILD_GEMM=1); by default it runs no module.
         monkeypatch.setattr(common, "AOT_MODULES", common.SHAPE_WARM_UP_MODULES)
     # A build asked to prebuild the tuned MoE tables
-    # (AITER_FLYDSL_AOT_PREBUILD_MOE=1); by default it runs MegaMoE only.
+    # (AITER_FLYDSL_AOT_PREBUILD_MOE=1); by default it runs nothing.
     if prebuild_moe:
         monkeypatch.setenv(common.PREBUILD_MOE_ENV, "1")
     else:
         monkeypatch.delenv(common.PREBUILD_MOE_ENV, raising=False)
+    # Likewise the MegaMoE profiles (AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1).
+    if prebuild_mega_moe:
+        monkeypatch.setenv(common.PREBUILD_MEGA_MOE_ENV, "1")
+    else:
+        monkeypatch.delenv(common.PREBUILD_MEGA_MOE_ENV, raising=False)
     seen = []
     lock = threading.Lock()
     built = threading.Event()
@@ -1040,8 +1046,8 @@ def _run_aot_with(
             together_barrier.wait()
 
     together_parties = (
-        1 + len(common.AOT_MODULES)
-        if workers >= 8 * (1 + prebuild_moe + len(common.AOT_MODULES))
+        prebuild_mega_moe + len(common.AOT_MODULES)
+        if workers >= 8 * (prebuild_mega_moe + prebuild_moe + len(common.AOT_MODULES))
         else 0
     )
     together_barrier = threading.Barrier(max(1, together_parties), timeout=30)
@@ -1126,14 +1132,47 @@ def test_a_build_prebuilds_no_gemm_table_unless_asked(monkeypatch, tmp_path):
 
 
 def test_a_build_prebuilds_no_moe_table_unless_asked(monkeypatch, tmp_path):
-    """The runtime warms a tuned MoE shape up at its first lookup, so a
-    default build replays the MegaMoE profiles only."""
+    """The runtime warms a tuned MoE shape up at its first lookup, so a build
+    asked for the MegaMoE profiles only replays those."""
     for workers in (8, 64):
         seen, error = _run_aot_with(
             monkeypatch, tmp_path, workers=workers, gemm=False, prebuild_moe=False
         )
         assert error is None
         assert [stage for stage, _, _ in seen] == ["mega_moe"]
+
+
+def test_a_build_prebuilds_no_mega_moe_profile_unless_asked(monkeypatch, tmp_path):
+    """The first MegaMoEV2 instance of a profile warms the profile up, so a
+    build replays it only with AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1."""
+    for workers in (8, 64):
+        seen, error = _run_aot_with(
+            monkeypatch,
+            tmp_path,
+            workers=workers,
+            gemm=False,
+            prebuild_moe=True,
+            prebuild_mega_moe=False,
+        )
+        assert error is None
+        assert [stage for stage, _, _ in seen] == ["moe"]
+
+
+def test_a_default_build_prebuilds_nothing(monkeypatch, tmp_path):
+    """Without a PREBUILD variable a build replays nothing and leaves no
+    cache directory in the package, where importing aiter would point the
+    runtime's cache."""
+    seen, error = _run_aot_with(
+        monkeypatch,
+        tmp_path,
+        workers=64,
+        gemm=False,
+        prebuild_moe=False,
+        prebuild_mega_moe=False,
+    )
+    assert error is None
+    assert seen == []
+    assert not (tmp_path / "cache").exists()
 
 
 def test_run_aot_runs_the_stages_in_turn_on_a_small_budget(monkeypatch, tmp_path):
