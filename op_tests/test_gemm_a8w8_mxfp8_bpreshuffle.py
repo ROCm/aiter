@@ -20,6 +20,7 @@ row is the 8-wave kernel (mxscale_bpreshuffle_8wave_kernel), bitwise equal.
 """
 
 import argparse
+import tempfile
 from unittest import mock
 
 import pandas as pd
@@ -51,13 +52,48 @@ PRESHUFFLED_MNK = [
 ] + [(1024, 6160, 3072), (1, 6144, 3072), (17, 7168, 2048), (37, 2112, 7168)]
 
 # MiniMax-M3.1 TP1 GEMMs whose tuned rows are the 8-wave kernel: qkv, the dense
-# MLP's gate / up and down, the shared expert's down.
-PUBLIC_PRESHUFFLED_MNK = [(m, 9856, 6144) for m in (1024, 4096, 8192, 16384)] + [
-    (4096, 24576, 6144),
-    (16384, 24576, 6144),
-    (8192, 6144, 12288),
-    (8192, 6144, 3072),
-]
+# MLP's gate / up and down, the shared expert's down; each with the 8-wave
+# variant (waves_per_eu, xcd_swizzle) MiniMax-M3's table names for it today.
+# The default run pins these rows in a table of its own, so a retune of the
+# shipped table neither fails it nor drops a shape.
+PUBLIC_PRESHUFFLED_ROWS = {
+    (1024, 9856, 6144): (2, 8),
+    (4096, 9856, 6144): (1, 4),
+    (8192, 9856, 6144): (1, 4),
+    (16384, 9856, 6144): (3, 4),
+    (4096, 24576, 6144): (2, 4),
+    (16384, 24576, 6144): (1, 4),
+    (8192, 6144, 12288): (1, 4),
+    (8192, 6144, 3072): (4, 4),
+}
+PUBLIC_PRESHUFFLED_MNK = list(PUBLIC_PRESHUFFLED_ROWS)
+
+
+def pin_public_preshuffled_rows(directory):
+    """Point the mxscale bpreshuffle lookup at a table holding only
+    PUBLIC_PRESHUFFLED_ROWS, for this GPU."""
+    import os
+
+    from aiter.ops import gemm_op_a8w8
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import make_mxfp8_8wave_kernel_name
+
+    path = os.path.join(directory, "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv")
+    with open(path, "w") as f:
+        f.write("gfx,cu_num,M,N,K,w_scale_block,libtype,kernelId,kernelName\n")
+        for (m, n, k), variant in PUBLIC_PRESHUFFLED_ROWS.items():
+            name = make_mxfp8_8wave_kernel_name(*variant)
+            f.write(
+                f"{get_gfx()},{get_cu_num()},{m},{n},{k},1x32,flydsl,mxfp8,{name}\n"
+            )
+    os.environ["AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE"] = path
+    for cache in (
+        AITER_CONFIGS.get_config_file,
+        gemm_op_a8w8._load_mxscale_bpreshuffle_tuned,
+        gemm_op_a8w8._mxscale_bpreshuffle_tuned_nk,
+        gemm_op_a8w8.get_mxscale_bpreshuffle_config,
+    ):
+        cache.cache_clear()
+
 
 # gfx950, untuned K that 128 does not divide: no mxpsh tile runs it, so the
 # entry falls back to the batched GEMM's heuristic (DeepSeek-V4.1's
@@ -268,13 +304,20 @@ if __name__ == "__main__":
             [test_gemm_8wave_preshuffled_scales(*mnk) for mnk in args.mnk_preshuffled]
         )
         aiter.logger.info(f"8-wave preshuffled scales summary:\n{df.to_markdown()}")
-        rows = [
-            test_public_gemm_preshuffled_scales(*mnk)
-            for mnk in args.mnk_public_preshuffled
-        ]
-        assert any(row["kernelName"] for row in rows), (
-            "no -mnk_public_preshuffled shape has an 8-wave row on this GPU, so "
-            "nothing ran the pre-shuffled path"
+        pinned = args.mnk_public_preshuffled == PUBLIC_PRESHUFFLED_MNK
+        with tempfile.TemporaryDirectory() as directory:
+            if pinned:
+                pin_public_preshuffled_rows(directory)
+            rows = [
+                test_public_gemm_preshuffled_scales(*mnk)
+                for mnk in args.mnk_public_preshuffled
+            ]
+        ran = [row["kernelName"] for row in rows]
+        # Pinned, every default shape has its row; other shapes read the shipped
+        # table, where at least one must name an 8-wave kernel.
+        assert all(ran) if pinned else any(ran), (
+            "a -mnk_public_preshuffled shape has no 8-wave row, so the "
+            f"pre-shuffled path did not run there: {ran}"
         )
         df = pd.DataFrame(rows)
         aiter.logger.info(

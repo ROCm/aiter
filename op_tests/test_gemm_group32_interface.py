@@ -1004,7 +1004,7 @@ def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
 @_needs_gpu
 def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch):
     """Off bf16, with a pair of other sizes, or with an operand off XQ's GPU
-    (all on the host, or WQ alone), the flag is refused."""
+    (all on the host, or WQ alone) or an output off it, the flag is refused."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
 
     row = _8wave_query_row("8wave")
@@ -1028,6 +1028,12 @@ def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch
             gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
                 *operands, scales_preshuffled=True
             )
+    # An output off XQ's device: the path's own check, which holds under
+    # `python -O` too (the public entry's out= assert does not).
+    with pytest.raises(ValueError, match="output on XQ's device"):
+        gemm_op_a8w8._gemm_mxscale_bpreshuffle_preshuffled(
+            x, w, xs, ws, torch.empty(300, 512, dtype=torch.bfloat16)
+        )
     with pytest.raises(ValueError, match="takes a 1-D 1x32 e8m0 pair"):
         gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
             x, w, xs.view(-1, 16), ws.view(-1, 16), scales_preshuffled=True

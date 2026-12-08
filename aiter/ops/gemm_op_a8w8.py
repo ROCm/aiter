@@ -1761,6 +1761,12 @@ def _gemm_mxscale_bpreshuffle_preshuffled(XQ, WQ, x_scale, w_scale, Y):
             f"{w_scale.dtype} on {w_scale.device}, XQ on {XQ.device}, WQ on "
             f"{WQ.device} for M={m} N={n} K={k}"
         )
+    if Y.device != XQ.device:
+        # Its raw pointer is the kernel's output, as the operands' are inputs.
+        raise ValueError(
+            f"scales_preshuffled=True writes an output on XQ's device {XQ.device}, "
+            f"got one on {Y.device}"
+        )
     kernel = mxscale_bpreshuffle_8wave_kernel(m, n, k)
     if kernel is None or Y.dtype != dtypes.bf16:
         raise ValueError(
