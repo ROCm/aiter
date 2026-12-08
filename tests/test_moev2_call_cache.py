@@ -190,16 +190,24 @@ def _decide(entry, call):
 
 
 def test_every_entry_parameter_has_one_class():
-    assert set(call_cache.ENTRY_FUNCTIONS) == set(paths.ENTRIES)
+    assert not set(call_cache.ENTRY_FUNCTIONS) & call_cache.UNCACHED_ENTRIES
+    assert set(call_cache.ENTRY_FUNCTIONS) | call_cache.UNCACHED_ENTRIES == set(
+        paths.ENTRIES
+    )
     assert set(call_cache.PARAMS.values()) <= set(call_cache.KINDS)
     seen = set()
-    for entry in paths.ENTRIES:
+    for entry in call_cache.ENTRY_FUNCTIONS:
         params = call_cache.entry_params(entry)
         assert not set(params) - set(call_cache.PARAMS), entry
         names = call_cache._projection(entry).names
         assert sorted(n for kind in names.values() for n in kind) == sorted(params)
         seen.update(params)
     assert not set(call_cache.PARAMS) - seen, "PARAMS names no entry parameter"
+
+
+def test_comm_fused_calls_are_not_cached():
+    call = {"runtime": object(), "moe_args": ()}
+    assert call_cache.signature(call, "comm_fused") is None
 
 
 def _changed(name, value, kind):

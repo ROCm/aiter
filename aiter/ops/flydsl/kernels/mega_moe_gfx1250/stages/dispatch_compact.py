@@ -709,11 +709,15 @@ class _CompactDispatch(_Dispatch):
             g1_tdm_b_th=b_th,
         )
 
+    def step_geometry(self, recv_token_bound: int | None) -> _CompactStep:
+        """The step geometry ``forward(recv_token_bound=recv_token_bound)`` runs,
+        without touching this dispatch's own step state."""
+        return self._step_for(self._recv_bound(recv_token_bound))
+
     def align_m_for(self, recv_token_bound: int | None) -> int:
         """The per-expert row alignment ``forward(recv_token_bound=recv_token_bound)``
-        writes (``_step_for``'s ``align_m``), without touching this dispatch's own
-        step state."""
-        return self._step_for(self._recv_bound(recv_token_bound)).align_m
+        writes (``step_geometry``'s ``align_m``)."""
+        return self.step_geometry(recv_token_bound).align_m
 
     def _precompile_s1f_plans(self) -> None:
         """Compile every stage-1 plan variant before serving.
