@@ -17,11 +17,11 @@ cores: the CTA's [128, F] weight slice and the step's f_a rows are issued first,
 (alongside only the record tiles, so the LDS peak does not grow) and contracted with one WMMA chain, rounded to bf16
 as the unfused GEMM output is. That removes ATOM's f_a copy and f_b_proj GEMM from the verify step.
 
-Optionally (``onorm``) the layer's output norm and its o_proj's quant run on the CTA's output rows too: the token loop
-keeps each row's bf16 values in LDS instead of storing them, and an epilogue (a warp a token) applies
+Optionally (``onorm``) the layer's output norm and its o_proj's quant run on the CTA's output rows too: after the
+token loop an epilogue (a warp a token) reads the CTA's own bf16 output rows back and applies
 ``rmsnorm(o) * w * sigmoid(gate)`` and the per-1x128 FP8 quant with an E8M0 scale -- one group per (token, head) --
 in the operation order of ATOM's o_norm kernel, so the bytes are the unfused pair's. That removes the o_norm launch
-and the bf16 output's round trip."""
+(its own grid and the gap before it)."""
 
 import functools
 import os
@@ -187,19 +187,22 @@ def _onorm_rows(LO: gl.constexpr, BT: gl.constexpr):
 
 
 @gluon.jit
-def _onorm_e8m0(s_o, onw, og, oq, os_, bos, T, i_hv, on_eps, stride_og_tok, stride_os_t, stride_os_h,
+def _onorm_e8m0(o, onw, og, oq, os_, bos, T, i_hv, on_eps, stride_og_tok, stride_os_t, stride_os_h,
                 HV: gl.constexpr, V: gl.constexpr, BT: gl.constexpr, WARPS: gl.constexpr, FP8_MAX: gl.constexpr):
     """The KDA output norm on this CTA's rows: rmsnorm(o) * w * sigmoid(gate), rounded to bf16, then o_proj's
     per-1x128 FP8 quant with an E8M0 scale -- one group per (token, head). ATOM's ``_rmsnorm_gated_e8m0_kernel``
     (kimi_k3/rmsnorm_gated_gluon.py) operation for operation: a warp holds a token's row as [4, 32] (element
-    32 k + lane in register k), so the variance sum takes that kernel's order and the bytes are its."""
+    32 k + lane in register k), so the variance sum takes that kernel's order and the bytes are its.
+
+    The rows are read back from ``o``, which this CTA alone wrote (its (token, head) rows, whole cache lines) after
+    the caller's barrier has drained its stores; no wave of the CTA read those lines before, so none is stale."""
     gl.static_assert(V == 128)
     LO: gl.constexpr = gl.BlockedLayout([1, 4, 1], [1, 1, 32], [WARPS, 1, 1], [2, 1, 0])
-    SHO: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
     o_r, cols = _onorm_rows(LO, BT)
     ok = o_r < T
     tok = (bos + o_r).to(gl.int64)
-    x = s_o.reinterpret(gl.bfloat16, [BT, 4, 32], SHO).load(LO).to(gl.float32)
+    m = ok[:, None, None] & (cols >= 0)
+    x = gl.load(o + (tok[:, None, None] * HV + i_hv) * V + cols, mask=m, other=0.0).to(gl.float32)
     part = gl.sum(x * x, axis=2)
     k = gl.arange(0, 4, layout=gl.SliceLayout(0, part.type.layout))[None, :]
     p0 = gl.sum(gl.where(k == 0, part, 0.0), axis=1)
@@ -208,7 +211,6 @@ def _onorm_e8m0(s_o, onw, og, oq, os_, bos, T, i_hv, on_eps, stride_og_tok, stri
     p3 = gl.sum(gl.where(k == 3, part, 0.0), axis=1)
     rstd = 1.0 / gl.sqrt(((p0 + p2) + (p1 + p3)) / V + on_eps)
     w = gl.load(onw + cols).to(gl.float32)
-    m = ok[:, None, None] & (cols >= 0)
     gate = gl.load(og + tok[:, None, None] * stride_og_tok + i_hv * V + cols, mask=m, other=0.0)
     a = x * rstd[:, None, None] * w
     sg = 1 / (1 + gl.exp(-gate.to(gl.float32)))
@@ -411,20 +413,15 @@ def _replayssm_kda_conv_fwd_cta_kernel(
         gl.store(p_ckpt_hv, _kda_cm_out(_kda_join8(S0, S1, S2, S3, S4, S5, S6, S7, L3), L4).to(
             ckpt.dtype.element_ty))
     # ---- 2. this step's tokens, BT at a time ------------------------------------------------------
-    if FUSE_ONORM:
-        # the bf16 rows the o store would have written, for the o_norm epilogue below
-        s_o = gl.allocate_shared_memory(gl.bfloat16, [BT, V], SH)
-    else:
-        s_o = None
     S0, S1, S2, S3, S4, S5, S6, S7 = _kda_tok_loop(
         S0, S1, S2, S3, S4, S5, S6, S7, s_eg, s_kn, s_qn, s_v, s_beta, o, buf_u, bos, 0, gl.minimum(T, BT), slot,
         base, i_hv, o_v, o_k0, m_k0, m_b1, o_vo, m_o, stride_bufu_slot, stride_bufu_pos, stride_bufu_hv, HV, V, BT,
-        KB, NB, LK, LV, LK2, SH1, SH2, s_o=s_o, RPT=RPT, O_LDS=FUSE_ONORM)
+        KB, NB, LK, LV, LK2, SH1, SH2)
     if FUSE_ONORM:
-        # ---- 3. o_norm + o_proj's quant on the rows in LDS ---------------------------------------
+        # ---- 3. o_norm + o_proj's quant on the rows just stored ---------------------------------
         gl.barrier()
-        _onorm_e8m0(s_o, onw, og, oq, os_, bos, T, i_hv, on_eps, stride_og_tok, stride_os_t, stride_os_h, HV, V,
-                    BT, WARPS, FP8_MAX)
+        _onorm_e8m0(o, onw, og, oq, os_, bos, T, i_hv, on_eps, stride_og_tok, stride_os_t, stride_os_h, HV, V, BT,
+                    WARPS, FP8_MAX)
 
 
 @functools.lru_cache(maxsize=8)
@@ -449,8 +446,8 @@ def replayssm_kda_conv_gluon(
     in (``onorm_supported``): each (token, head) row of the output becomes ``rmsnorm(o) * weight * sigmoid(gate)``
     rounded to bf16 (``weight`` fp32 ``[128]``; ``gate`` ``[T, H * 128]`` bf16, unit column stride), quantized to
     ``out`` (``[T, H * 128]`` fp8) with one E8M0 scale per row in ``out_scale`` (uint8, ``[H, T]`` with
-    ``col_major``, else ``[T, H]``) -- the bytes of ATOM's gated-norm + per-1x128 E8M0 quant of the bf16 output,
-    which is then not written. A padded request (no state slot) gets zero rows with a unit scale."""
+    ``col_major``, else ``[T, H]``) -- the bytes of ATOM's gated-norm + per-1x128 E8M0 quant of the bf16 output
+    (still written). A padded request (no state slot) gets zero rows with a unit scale."""
     arch = get_arch()
     if arch not in ("gfx1250", "gfx1250-strict"):
         raise NotImplementedError("gfx1250 only")
