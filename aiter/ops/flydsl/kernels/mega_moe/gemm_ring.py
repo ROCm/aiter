@@ -25,7 +25,7 @@ from flydsl.expr.typing import Vector as Vec
 from ..kernels_common import ceildiv
 from ..mxfp4_gemm_common import lds_vec_load
 from ..tensor_shim import buf_base_i64, buf_copy_atom, buf_copy_store, ptr_buf_tensor
-from .gemm_util import _e8m0_scale, _group_absmax, silu_mul_f32
+from .gemm_util import _e8m0_scale, _group_absmax, gated_act_f32
 
 _STEP_K = 128
 _SLOT = 1024
@@ -201,9 +201,10 @@ def make_ring_gemm1(
     nbuf,
     w_cm,
     swiglu_limit,
+    act="silu",
     tile_rows=None
 ):
-    """GEMM1 + SwiGLU + MXFP8 quant of one unit (``bm`` rows x ``tile_n // 2``
+    """GEMM1 + ``act`` (gated_act_f32) + MXFP8 quant of one unit (``bm`` rows x ``tile_n // 2``
     intermediate columns), traced in the kernel by the returned ``tile``; its output
     m-tiles are ``tile_rows`` (default ``bm``) rows apart."""
     tile_rows = tile_rows or bm
@@ -225,11 +226,11 @@ def make_ring_gemm1(
     sc_rounds = _rounds(bm * sc_row, nw)
     sc_base = nbuf * ring.pitch
     kt2 = inter_dim // _STEP_K
-    act = fx.Float4E2M1FN if a_fp4 else fx.Float8E4M3FN
+    a_type = fx.Float4E2M1FN if a_fp4 else fx.Float8E4M3FN
     atoms = [
         fx.make_mma_atom(
             fx.rocdl.cdna4.MFMA_Scale(
-                16, 16, 128, fx.Float4E2M1FN, act, opsel_a=o, opsel_b=0
+                16, 16, 128, fx.Float4E2M1FN, a_type, opsel_a=o, opsel_b=0
             )
         )
         for o in range(4)
@@ -254,12 +255,22 @@ def make_ring_gemm1(
         n_tile,
         tile_row_base,
         rows,
-        row_stride
+        row_stride,
+        slot_of=None,
+        row_ok=None
     ):
         """``x`` / ``sx``: the token rows and their scales (``x_token`` bytes /
         ``scale_token`` 16-byte groups into them, out of bounds from ``x_bytes``);
         ``srcmap``: the slot words; ``q`` / ``qs``: the GEMM1 output and scales. Tile
-        row r is slot ``tile_row_base + r * row_stride``, real below ``rows``."""
+        row r is slot ``tile_row_base + r * row_stride`` (``slot_of(r)`` when given), real below ``rows``
+        (where ``row_ok(r)`` when given)."""
+
+        def real(r):
+            return row_ok(r) if row_ok is not None else r < rows
+
+        def slot(r):
+            return slot_of(r) if slot_of is not None else tile_row_base + r * row_stride
+
         unit_zero = (m_tile < fx.Int32(0)).select(m_tile, fx.Int32(0))
         lane, l16, q16, wave = _lane_ids(unit_zero)
         x_view = _dma_view(x, x_bytes)
@@ -286,15 +297,9 @@ def make_ring_gemm1(
             sc_rows.append(
                 (fx.Int32(nw * qr) + wave, r, chunk - r * fx.Int32(sc_chunks))
             )
-        words = [
-            srcmap[tile_row_base + r * row_stride] & fx.Int32(0xFFFFFF)
-            for _d, r, _o in a_rows
-        ]
+        words = [srcmap[slot(r)] & fx.Int32(0xFFFFFF) for _d, r, _o in a_rows]
         words += [
-            srcmap[
-                tile_row_base
-                + (r < fx.Int32(bm)).select(r, fx.Int32(bm - 1)) * row_stride
-            ]
+            srcmap[slot((r < fx.Int32(bm)).select(r, fx.Int32(bm - 1)))]
             & fx.Int32(0xFFFFFF)
             for _c, r, _o in sc_rows
         ]
@@ -344,16 +349,14 @@ def make_ring_gemm1(
         a_src = [
             (
                 d,
-                (r < rows).select(
-                    x_token + word * fx.Int32(row_bytes) + k_off, x_bytes
-                ),
+                real(r).select(x_token + word * fx.Int32(row_bytes) + k_off, x_bytes),
             )
             for (d, r, k_off), word in zip(a_rows, words)
         ]
         sc_src = [
             (
                 c,
-                (r < rows).select(
+                real(r).select(
                     (scale_token + word * fx.Int32(sc_chunks) + col) * 16, x_bytes
                 ),
             )
@@ -426,13 +429,14 @@ def make_ring_gemm1(
         c16_0 = n_tile * fx.Int32(tile_n // 32) + wave * fx.Int32(n_wave // 32)
         c64 = fx.Int32(64)
         for mi in range(ring.mr):
-            ok = fx.Int32(mi * 16) + l16 < rows
+            ok = real(fx.Int32(mi * 16) + l16)
             for g in range(ni // 2):
                 y = [
                     [
-                        silu_mul_f32(
+                        gated_act_f32(
                             Vec(acc[mi][(2 * g + t) * 2])[v],
                             Vec(acc[mi][(2 * g + t) * 2 + 1])[v],
+                            act,
                             swiglu_limit,
                         )
                         for v in range(4)

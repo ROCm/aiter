@@ -647,17 +647,21 @@ def run_jobs_parallel(
     return out
 
 
-# The FlyDSL AOT modules setup.py runs, each replaying the runtime of its ops.
+# The replay modules whose tuned shapes the runtime warms up, each at its
+# first lookup on the device (``gemm_op_common.warm_up_tuned_shape``,
+# ``aiter/ops/flydsl/aot_warm_up.py``): no build runs them, so a wheel carries
+# no GEMM kernel, unless ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1`` asks for it,
+# e.g. for an image whose cache directory cannot be written at run time.
+SHAPE_WARM_UP_MODULES = ("aiter.aot.flydsl.gemm",)
+PREBUILD_GEMM_ENV = "AITER_FLYDSL_AOT_PREBUILD_GEMM"
+# The FlyDSL AOT modules setup.py runs beside the MoE and MegaMoE replays,
+# each replaying the runtime of its ops.
 AOT_MODULES = (
-    "aiter.aot.flydsl.gemm",
-    "aiter.aot.flydsl.conv",
-    "aiter.aot.flydsl.chunk_gdn_h",
-    "aiter.aot.flydsl.gdn_fused_prefill",
-    "aiter.aot.flydsl.fmha_fp8",
-    "aiter.aot.flydsl.qkv_front",
-    "aiter.aot.flydsl.pa_decode_plan",
-    "aiter.aot.flydsl.unified_attention",
+    SHAPE_WARM_UP_MODULES
+    if os.environ.get(PREBUILD_GEMM_ENV, "0").strip() == "1"
+    else ()
 )
+# The other replay modules run at first use: ``sources.WARM_UP_MODULES``.
 
 
 STRICT_ERRATA_TABLES = frozenset(
@@ -784,7 +788,10 @@ def _failed_stage(error: Exception) -> Future:
 
 
 def run_aot(cache_dir: str) -> None:
-    """Build the FlyDSL AOT cache of every module, as ``setup.py`` does. Each
+    """Build the FlyDSL AOT cache a build ships, as ``setup.py`` does: the MoE
+    and MegaMoE tables, and the modules of ``AOT_MODULES`` (none unless
+    ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1``: the runtime warms a tuned GEMM
+    shape up at its first lookup). Each
     replays aiter's runtime, which needs aiter fully imported for the target
     arch, so each arch replays in a process of its own.
 

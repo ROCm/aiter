@@ -98,6 +98,7 @@ def _gemm1_body(
     k_wave=1,
     epi_splits=1,
     k_stages=kStages,
+    bf16_act_quant=False,
 ):
     # A-code tile bytes/row: fp4 packs 2 codes/byte (BK/2); fp8 is 1 B/elem (BK).
     KH_TILE = BK if a_dtype == "fp8" else BK // 2
@@ -741,7 +742,9 @@ def _gemm1_body(
         # the split-64 fp8 read).
         r = fx.Int32(SUB * 16) + r_in_chunk
         mask_r = _lds_swizzle_mask(r)
-        row_off = fx.Int32(slot * (BM * KH_TILE)) + r * fx.Int32(KH_TILE)
+        row_off = (
+            aq_group_base + fx.Int32(slot * (BM * KH_TILE)) + r * fx.Int32(KH_TILE)
+        )
         if const_expr(a_dtype == "fp8"):
             blk_byte = (
                 fx.Int32(B128_IDX * 128)
@@ -1049,7 +1052,8 @@ def _gemm1_body(
                     )
 
                 issue_b_load_j(b[K_C_LOCAL], K_C, 0)
-                issue_b_load_j(b[K_C_LOCAL], K_C, 1)
+                if const_expr(N_REPS > 1):
+                    issue_b_load_j(b[K_C_LOCAL], K_C, 1)
                 if const_expr(prefetch_hidden):
                     scale_accum = _inline_quant_core_batch(
                         [(1, 0, h_v1)], K_C_LOCAL, scale_accum
@@ -1061,7 +1065,7 @@ def _gemm1_body(
                 if const_expr(N_REPS > 2):
                     issue_b_load_j(b[K_C_LOCAL], K_C, 2)
                     issue_b_load_j(b[K_C_LOCAL], K_C, 3)
-                inline_quant_pack_write(K_C_LOCAL, scale_accum)
+                inline_quant_pack_write(K_C, scale_accum)
             else:
                 issue_a_load_lds(K_C_LOCAL, K_C)
                 if const_expr(not _relax_prologue):
@@ -1339,10 +1343,11 @@ def _gemm1_body(
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
                 swiglu_limit=swiglu_limit,
+                swiglu_alpha_first=bf16_act_quant,
             )
-            if const_expr(out_dtype == "fp8"):
+            if const_expr(out_dtype == "fp8" or bf16_act_quant):
                 # Match the existing two-stage path: activation is materialized
-                # as BF16 before the inter-stage MXFP8 quantization.
+                # as BF16 before the inter-stage MX quantization.
                 result = [value.to(fx.BFloat16).to(fx.Float32) for value in result]
 
             local_max = _fabs_f32(result[0])
@@ -1597,6 +1602,7 @@ def compile_gemm1_a4w4_port(
     native_scale_layout=False,
     num_waves=4,
     k_wave=1,
+    bf16_act_quant=False,
 ):
     """Compile GEMM1 with expert-sorted output."""
     try:
@@ -1694,6 +1700,8 @@ def compile_gemm1_a4w4_port(
         name_suffix += f"_kw{k_wave}"
     if epi_splits > 1:
         name_suffix += f"_es{epi_splits}"
+    if bf16_act_quant:
+        name_suffix += "_bf16q"
 
     block_threads = num_waves * k_wave * 64
 
@@ -1794,6 +1802,7 @@ def compile_gemm1_a4w4_port(
                 k_wave=k_wave,
                 epi_splits=epi_splits,
                 k_stages=k_stages,
+                bf16_act_quant=bf16_act_quant,
             )
 
     @flyc.jit
@@ -1835,8 +1844,13 @@ def compile_gemm1_a4w4_port(
             stream=stream,
         )
 
+    llvm_opts = {}
     if k_stages == 1:
-        launch_gemm1.compile_hints = {
-            "llvm_options": {"amdgpu-sched-strategy": "iterative-minreg"},
-        }
+        llvm_opts["amdgpu-sched-strategy"] = "iterative-minreg"
+    if a_dtype == "fp8":
+        # a8w4 stage 1: FlyDSL >= 0.5.5 (new LLVM) loses 3-5% on large shapes; reverse
+        # local assignment recovers it. a4w4 keeps the defaults.
+        llvm_opts["greedy-reverse-local-assignment"] = True
+    if llvm_opts:
+        launch_gemm1.compile_hints = {"llvm_options": llvm_opts}
     return launch_gemm1
