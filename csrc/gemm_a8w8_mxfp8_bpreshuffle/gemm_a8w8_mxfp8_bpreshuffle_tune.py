@@ -37,8 +37,8 @@ shapes, and a row's kernelId is the kernel's id in that list.
 
 """
 
-import argparse
 import math
+import os
 import re
 import sys
 from collections import Counter, defaultdict
@@ -51,6 +51,7 @@ import torch
 import torch.nn.functional as F
 
 from aiter import dtypes, logger
+from aiter.jit.core import model_config_files
 from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
     KERNEL_ID_BASE_PF,
     MXFP8_ROW_PIPELINES,
@@ -70,6 +71,8 @@ from aiter.utility.mp_tuner import mp_tuner
 
 TUNED_FILE = "aiter/configs/model_configs/dsv4_a8w8_mxfp8_bpreshuffle_tuned_gemm.csv"
 MXSCALE_TUNED_FILE = "aiter/configs/model_configs/dsv4_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+MXFP8_FAMILY_TABLE = "a8w8_mxfp8_bpreshuffle_tuned_gemm"
+MXSCALE_FAMILY_TABLE = "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm"
 # The block of a shape list without a w_scale_block column, and of a tuned
 # table from before the column.
 W_SCALE_BLOCK = "1x32"
@@ -731,6 +734,16 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
             )
         return defaults
 
+    def _with_model_configs(self, config_file):
+        # The base method names the family after ARG_DEFAULTS["tune_file"].
+        # Here that is a model_configs file, and it ignores --mxscale_table.
+        if not config_file or config_file != self._substituted_config:
+            return config_file
+        family = MXSCALE_FAMILY_TABLE if self._mxscale_table else MXFP8_FAMILY_TABLE
+        own = os.path.realpath(config_file)
+        extra = [p for p in model_config_files(family) if os.path.realpath(p) != own]
+        return os.pathsep.join([config_file, *extra])
+
     def getKernelName(self, kernelId):
         # Pipeline id ranges are disjoint (8-wave ids start at 1_000_000).
         for pipe in MXFP8_ROW_PIPELINES:
@@ -906,6 +919,10 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
     def verify_dispatch(self, row, config_file, args):
         # The probe child does not see --mxscale_table: the row names the table.
         row = {**dict(row), "table": "mxscale" if self._mxscale_table else "mxfp8"}
+        # The child has no args: it gets the --errRatio limit in the row.
+        row["err_limit"], row["err_limit_desc"] = self._get_run_config_err_ratio_limit(
+            row, args
+        )
         return super().verify_dispatch(row, config_file, args)
 
     def tune(self, untunedf, tunedf, args):
@@ -1132,6 +1149,14 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
 LARGE_SHAPE_BYTES = 1 << 30
 
 
+def probe_rotate_args(tensors):
+    """run_perftest copies the operands to defeat the cache. Copies of a large
+    shape fill the GPU, so such a shape runs on one copy. 0 lets run_perftest
+    choose."""
+    nbytes = sum(t.numel() * t.element_size() for t in tensors)
+    return 1 if nbytes > LARGE_SHAPE_BYTES else 0
+
+
 def selection_probe(row, warmup, iters):
     """The child side of verify_dispatch: run one row through the public op,
     check it against the reference and time it."""
@@ -1156,9 +1181,6 @@ def selection_probe(row, warmup, iters):
         data["w_scale"] = shuffle_mxfp8fp4_scale(data["w_scale"])
     op = gemm_a8w8_blockscale_bpreshuffle if mxscale else gemm_a8w8_mxfp8_bpreshuffle
     operands = (data["x"], data["weight_shuffle"], data["x_scale"], data["w_scale"])
-    operand_bytes = sum(t.numel() * t.element_size() for t in (*operands, data["out"]))
-    # run_perftest copies the operands to defeat the cache. Copies of a large
-    # shape fill the GPU, so such a shape runs on one copy.
     # The profiler needs at least two iterations.
     output, latency_us = run_perftest(
         op,
@@ -1166,7 +1188,7 @@ def selection_probe(row, warmup, iters):
         out=data["out"],
         num_warmup=int(warmup),
         num_iters=max(2, int(iters)),
-        num_rotate_args=1 if operand_bytes > LARGE_SHAPE_BYTES else 0,
+        num_rotate_args=probe_rotate_args((*operands, data["out"])),
     )
     err = checkAllclose(
         run_torch(data["x_deq"], data["w_deq"]),
@@ -1174,11 +1196,8 @@ def selection_probe(row, warmup, iters):
         msg=f"selection probe ({m}, {n}, {k}, {block})",
         catastrophic_check=True,
     )
-    allowed, desc = GemmCommonTuner._get_run_config_err_ratio_limit(
-        GemmA8W8MXFP8BpreshuffleTuner, row, argparse.Namespace()
-    )
-    if err > allowed:
-        raise AssertionError(f"err_ratio={err:.6g} above {desc}")
+    if err > row["err_limit"]:
+        raise AssertionError(f"err_ratio={err:.6g} above {row['err_limit_desc']}")
     return {"latency_us": float(latency_us)}
 
 
