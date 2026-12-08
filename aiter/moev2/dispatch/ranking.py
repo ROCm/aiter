@@ -222,8 +222,6 @@ def _a16w16_flydsl_default(p) -> bool:
             inter_dim=s.inter_dim,
             is_ep=p.is_ep,
             block_size_M=p.extras.get("block_size_M"),
-            has_stage2_scatter="scatter" in p.features,
-            has_num_local_tokens="num_local_tokens" in p.features,
             gate_mode=p.gate_mode,
             gate_up_interleave=p.layout.gate_up_interleave,
         ),

@@ -2797,9 +2797,11 @@ def _can_reroute_bf16_to_a16wmix(
     A finite ``swiglu_limit`` is one gate: ``None`` / ``0.0`` / ``+inf`` stay on
     CK there, so those callers stay bit-identical. ``a16w16_flydsl_default`` is
     the other: the caller sets it for an untuned call that the FlyDSL default
-    serves (see ``_a16w16_flydsl_is_default``). There is no ``AITER_*``
-    override. Weights must be preshuffled; a16wmix consumes shuffle_weight
-    (16,16). ``gfx`` is the live device from ``get_gfx_runtime()``.
+    serves (see ``_a16w16_flydsl_is_default``); that default also takes padded
+    calls and calls with a stage-1 bias, which QuantType.No does not apply on
+    either route. There is no ``AITER_*`` override. Weights must be
+    preshuffled; a16wmix consumes shuffle_weight (16,16). ``gfx`` is the live
+    device from ``get_gfx_runtime()``.
     """
     # gfx90a and RDNA must not fall through to the gfx950 compile path.
     if gfx not in _A16WMIX_BF16_ARCHS:
@@ -2813,14 +2815,18 @@ def _can_reroute_bf16_to_a16wmix(
         and use_g1u1
         and is_shuffled
         and not doweight_stage1
-        and not has_stage1_bias
-        and not hidden_pad
-        and not intermediate_pad
         and model_dim % 128 == 0
         and inter_dim % 128 == 0
     ):
         return False
-    return _swiglu_limit_is_active(swiglu_limit) or a16w16_flydsl_default
+    if a16w16_flydsl_default:
+        return True
+    return (
+        not has_stage1_bias
+        and not hidden_pad
+        and not intermediate_pad
+        and _swiglu_limit_is_active(swiglu_limit)
+    )
 
 
 # The CU count the tiles were measured on (the default is gated on it).
@@ -2892,22 +2898,20 @@ def _a16w16_flydsl_is_default(
     inter_dim,
     is_ep,
     block_size_M,
-    has_stage2_scatter,
-    has_num_local_tokens,
     gate_mode,
     gate_up_interleave,
 ):
     """Whether an untuned a16w16 call defaults to FlyDSL instead of CK 2-stage.
 
     gfx950 with 256 CUs only, where the shape-picked tiles were measured against
-    CK. A tuned row, EP masking, stage-2 scatter, a local-token count and
-    interleaved gate/up weights keep their route. So does a caller ``block_size_M`` other than the picked
-    ``tile_m`` (the tile sizes moe_sorting), and a problem too small to fill the
-    device with the picked tiles.
+    CK. A tuned row, EP masking and interleaved gate/up weights keep their
+    route. So does a caller ``block_size_M`` other than the picked ``tile_m``
+    (the tile sizes moe_sorting), and a problem too small to fill the device
+    with the picked tiles.
     """
     if gfx != "gfx950" or cu_num != 256 or has_tuned_row:
         return False
-    if is_ep or has_stage2_scatter or has_num_local_tokens:
+    if is_ep:
         return False
     if gate_mode != GateMode.SEPARATED or gate_up_interleave is True:
         return False
@@ -3368,6 +3372,8 @@ def get_2stage_cfgs(
             or gate_up_interleave is True
             or (
                 (has_stage1_bias or has_stage2_bias)
+                # QuantType.No applies no bias on any route.
+                and not kn1.startswith("flydsl_moe1_abf16_wbf16_")
                 and not _a16w4_flydsl_row_takes_bias(
                     kn1, kn2, activation, has_stage2_bias
                 )
@@ -4031,8 +4037,6 @@ def get_2stage_cfgs(
             inter_dim=inter_dim,
             is_ep=is_ep,
             block_size_M=block_size_M,
-            has_stage2_scatter=has_stage2_scatter,
-            has_num_local_tokens=has_num_local_tokens,
             gate_mode=gate_mode,
             gate_up_interleave=gate_up_interleave,
         ),

@@ -777,13 +777,10 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
         {"token": 256, "model_dim": 1024, "inter_dim": 256, "expert": 16, "topk": 2},
         {"token": 1024, "model_dim": 1024, "inter_dim": 256, "expert": 16, "topk": 2},
         {"token": 128, "is_ep": True},
-        {"token": 128, "has_stage2_scatter": True},
-        {"token": 128, "has_num_local_tokens": True},
         # The sort runs with the caller's block size, not the picked tile_m (16).
         {"token": 128, "block_size_M": 32},
         {"token": 128, "gfx": "gfx942"},
         {"token": 128, "cu_num": 128},
-        {"token": 128, "hidden_pad": 128},
         {"token": 128, "activation": ActivationType.Gelu},
         {"token": 128, "gate_mode": "interleave"},
         {"token": 128, "gate_up_interleave": True},
@@ -792,12 +789,9 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
         "small-problem",
         "small-problem-128",
         "ep",
-        "scatter",
-        "local-tokens",
         "block-size",
         "gfx942",
         "128cu",
-        "padded",
         "gelu",
         "interleave-mode",
         "interleave-tag",
@@ -806,6 +800,27 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
 def test_a16w16_default_stays_on_ck(monkeypatch, overrides):
     metadata = _a16w16_default(monkeypatch, **overrides)
     assert _stage1(metadata) is ck_moe_stage1
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"has_stage2_scatter": True},
+        {"has_num_local_tokens": True},
+        {"hidden_pad": 128},
+        {"intermediate_pad": 128},
+        {"has_stage1_bias": True},
+    ],
+    ids=["scatter", "local-tokens", "hidden-pad", "inter-pad", "stage1-bias"],
+)
+def test_a16w16_default_takes_runtime_options(monkeypatch, overrides):
+    plain = _a16w16_default(monkeypatch, token=128)
+    metadata = _a16w16_default(monkeypatch, token=128, **overrides)
+    assert _stage1(metadata) is _flydsl_stage1_wrapper
+    assert metadata.stage1.keywords["kernelName"] == (
+        plain.stage1.keywords["kernelName"]
+    )
+    assert metadata.block_m == plain.block_m
 
 
 def test_a16w16_default_keeps_matching_block_size(monkeypatch):
