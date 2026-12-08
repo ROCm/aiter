@@ -1017,7 +1017,7 @@ def fused_recurrent_kda_packed_decode_kernel(
     PREFETCH_DEPTH: gl.constexpr = (
         2 if USE_TDM_FUSED_LOAD else (1 if NUM_BUFFERS >= 2 else 0)
     )
-    UNROLL: gl.constexpr = CONV_AHEAD  # one straight-line body per token: no loop-carried state copies
+    UNROLL: gl.constexpr = CONV_AHEAD and NUM_SLOTS <= 4  # straight-line bodies while the code stays small
     PHASES: gl.constexpr = NUM_SLOTS if UNROLL else (1 if PREFETCH_DEPTH == 0 else 2)
     n_steady = gl.where(n_tok > PREFETCH_DEPTH, n_tok - PREFETCH_DEPTH, 0)
 
@@ -1081,13 +1081,15 @@ def fused_recurrent_kda_packed_decode_kernel(
                 raw = nxt
                 if USE_RMS_GATE:
                     og = og_nxt
-                if UNROLL and PHASE + 1 < NUM_SLOTS:  # only beta is read here, clamped to the sequence
+                if CONV_AHEAD and (
+                    (PHASE + 1 < NUM_SLOTS) if UNROLL else (PHASE == 0)
+                ):  # only beta is read here, clamped to the sequence
                     b_p += stride_beta_token * (t + 1 < n_tok).to(gl.int32)
                     if IS_BETA_HEADWISE:
                         b_n = gl.amd.gfx1250.buffer_load(b_p, off_v)
                     else:
                         b_n = gl.load(b_p)
-                if PHASE == 0 and not UNROLL:
+                if PHASE == 0 and not CONV_AHEAD:
                     q_p += stride_q_token
                     k_p += stride_k_token
                     v_p += stride_v_token
@@ -1164,7 +1166,9 @@ def fused_recurrent_kda_packed_decode_kernel(
                 ALLOW_NEG_EIGVAL,
                 CONV_AHEAD,
             )
-            if CONV_AHEAD and PHASE + 1 < NUM_SLOTS:  # after token t's operands die
+            if CONV_AHEAD and (
+                (PHASE + 1 < NUM_SLOTS) if UNROLL else (PHASE == 0)
+            ):  # after token t's operands die
                 nxt = _conv_staged(
                     cq, ck, cv, ca, t + 1, b_n, CROW_K, CROW_V, K_LAYOUT, V_LAYOUT
                 )
@@ -1286,7 +1290,11 @@ def fused_recurrent_kda_packed_decode_kernel(
                     o = o * sigmoid(og.to(gl.float32))
             gl.amd.gfx1250.buffer_store(o.to(o_ptr.dtype.element_ty), o_p, off_v)
             o_p += stride_o_token
-            if CONV_AHEAD and USE_RMS_GATE and PHASE + 1 < NUM_SLOTS:
+            if (
+                CONV_AHEAD
+                and USE_RMS_GATE
+                and ((PHASE + 1 < NUM_SLOTS) if UNROLL else (PHASE == 0))
+            ):
                 og_nxt = gl.convert_layout(
                     gl.sum(cg.index(t + 1).load(CROW_V), axis=0), V_LAYOUT
                 )
