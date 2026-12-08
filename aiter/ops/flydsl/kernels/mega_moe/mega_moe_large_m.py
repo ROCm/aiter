@@ -5676,8 +5676,8 @@ class LargeMRuntime:
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
         max_tok_per_rank: int, mega_scheme: str = "fixedslot", swiglu_limit: float = 0.0,
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
-        quant_buffers=None, post_gemm2_rmsnorm: bool = False, post_gemm2_rms_zero_centered: bool = False,
-        w1_gate_up_separated: bool = False):
+        quant_buffers=None, device: int | None = None, post_gemm2_rmsnorm: bool = False,
+        post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
         storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
@@ -5742,7 +5742,7 @@ class LargeMRuntime:
             and v41_shared_in_layout(self.world_size, self.epr, self.model_dim, self.inter_dim)
         )
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
-        self.dev = torch.device("cuda", rank)
+        self.dev = torch.device("cuda", rank if device is None else device)
         self.max_recv = self.world_size * self.mtpr
         self._s1_scale_dim = self.model_dim // 32
         # fmt: off
@@ -5754,7 +5754,7 @@ class LargeMRuntime:
             gm_scheme=mega_scheme, gm_compact=self.GM_COMPACT,
             gm_indexed_payload=self.indexed_payload(world_size=self.world_size, model_dim=self.model_dim,
                 inter_dim=self.inter_dim, experts=self.experts, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype),
-            max_total_recv_tokens=self.world_size)
+            max_total_recv_tokens=self.world_size, device=self.dev.index)
         # fmt: on
         self.comb_op = FlyDSLDispatchCombineIntraNodeOp(
             self.comb_cfg, gm_payload_arena=payload_arena, combine_input=combine_input
